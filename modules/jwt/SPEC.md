@@ -407,12 +407,6 @@ the figures and is authoritative.
 
 ## Backlog / deferred
 
-- **`Key` is 68 KB, and `parseJwks` takes ~680 KiB of stack (measured 2026-11-27, ReleaseFast).** `MlDsa87.PublicKey`
-  holds its expanded matrix, so every `Key` (and `Jwk`) is that size, and `jwkFromValue` keeps about ten `Key`
-  temporaries in one frame. A thread with a small stack (< 1 MiB) cannot parse a JWKS, and `burn.jwks_burn` has to be
-  768 KiB to reach the `k` decoder below that frame. Fix: hold ML-DSA keys by pointer into the set's arena (or their
-  encoded 1312..2592-byte form, expanding at verify time), build each `Jwk` in place, then cut the burn to the body.
-  Reference shape: go-jose / jwx hold a pointer per key.
 
 ## Roadmap
 

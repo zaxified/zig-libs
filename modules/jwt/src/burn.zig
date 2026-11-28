@@ -70,10 +70,9 @@ pub const pem_key_burn = 48 * 1024;
 pub const mldsa_key_burn = .{ .ml_dsa_44 = 448 * 1024, .ml_dsa_65 = 704 * 1024, .ml_dsa_87 = 1280 * 1024 };
 
 /// `parseJwks` (a local set, which may hold `kty:"oct"` secrets): std.json's
-/// scanner and b64ct's decoder see `k`. The body dirtied 681 KiB in
-/// ReleaseFast (2026-11-27): `Key` is 68 KB (an ML-DSA-87 public key holds its
-/// expanded matrix) and `jwkFromValue`'s frame keeps about ten of them, so
-/// `k` is decoded ~680 KiB down. A 16 KiB burn left 547 B of that frame
-/// region unburned (residue rule). The burn reuses stack the body already
-/// took; shrinking the frame is SPEC Backlog.
-pub const jwks_burn = 768 * 1024;
+/// scanner and b64ct's decoder see `k`. The body dirtied 28.9 KiB in
+/// ReleaseFast (2026-11-28), rounded up by ~11 %. It was 681 KiB while `Key`
+/// held ML-DSA keys by value (68 KB, about ten in `jwkFromValue`'s frame) and
+/// 91 KiB with them borrowed but the AKP branch inlined (`akpKey`); a 16 KiB
+/// burn leaves ~525 B unburned (residue rule).
+pub const jwks_burn = 32 * 1024;

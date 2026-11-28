@@ -152,19 +152,19 @@ pub const PrivateKey = union(enum) {
 /// keys by `rsa` and the 2048-bit floor. A certificate is not read (golang-
 /// jwt's `ParseRSAPublicKeyFromPEM` also takes one): its SPKI comes from
 /// `x509.spkiOf`, whose DER `Key.fromSpki` reads.
-pub fn publicKeyFromPem(text: []const u8) KeyError!Key {
+pub fn publicKeyFromPem(storage: *Key.Storage, text: []const u8) KeyError!Key {
     var buf: [keycodec.max_public_der_len]u8 = undefined;
     const pk = keycodec.parsePublicKeyPem(text, &buf) catch return error.InvalidKey;
-    return fromParsed(pk);
+    return fromParsed(storage, pk);
 }
 
 /// `Key.fromSpki`: a SubjectPublicKeyInfo DER.
-pub fn publicKeyFromSpki(der: []const u8) KeyError!Key {
+pub fn publicKeyFromSpki(storage: *Key.Storage, der: []const u8) KeyError!Key {
     const pk = keycodec.parseSpki(der) catch return error.InvalidKey;
-    return fromParsed(pk);
+    return fromParsed(storage, pk);
 }
 
-fn fromParsed(pk: keycodec.PublicKey) KeyError!Key {
+fn fromParsed(storage: *Key.Storage, pk: keycodec.PublicKey) KeyError!Key {
     switch (pk.algorithm) {
         .ec_p256 => return .{ .ecdsa_p256 = root.EcdsaP256Sha256.PublicKey.fromSec1(pk.key) catch return error.InvalidKey },
         .ec_p384 => return .{ .ecdsa_p384 = root.EcdsaP384Sha384.PublicKey.fromSec1(pk.key) catch return error.InvalidKey },
@@ -174,9 +174,18 @@ fn fromParsed(pk: keycodec.PublicKey) KeyError!Key {
             const p = root.rsa.PublicKey.fromDer(pk.key) catch return error.InvalidKey;
             return Key.rsaFromPublicKey(&p);
         },
-        .ml_dsa_44 => return Key.mlDsa44FromBytes(pk.key[0..root.MlDsa44.PublicKey.encoded_length].*),
-        .ml_dsa_65 => return Key.mlDsa65FromBytes(pk.key[0..root.MlDsa65.PublicKey.encoded_length].*),
-        .ml_dsa_87 => return Key.mlDsa87FromBytes(pk.key[0..root.MlDsa87.PublicKey.encoded_length].*),
+        .ml_dsa_44 => {
+            storage.* = .{ .ml_dsa_44 = undefined };
+            return Key.mlDsa44FromBytes(&storage.ml_dsa_44, pk.key[0..root.MlDsa44.PublicKey.encoded_length].*);
+        },
+        .ml_dsa_65 => {
+            storage.* = .{ .ml_dsa_65 = undefined };
+            return Key.mlDsa65FromBytes(&storage.ml_dsa_65, pk.key[0..root.MlDsa65.PublicKey.encoded_length].*);
+        },
+        .ml_dsa_87 => {
+            storage.* = .{ .ml_dsa_87 = undefined };
+            return Key.mlDsa87FromBytes(&storage.ml_dsa_87, pk.key[0..root.MlDsa87.PublicKey.encoded_length].*);
+        },
         else => return error.InvalidKey,
     }
 }

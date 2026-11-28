@@ -767,9 +767,17 @@ pub const Key = union(enum) {
     /// types with distinct key lengths -- a mismatched pair is then a compile
     /// error here and an `AlgKeyMismatch` at the seam, never a length check
     /// somebody forgets.
-    ml_dsa_44: MlDsa44.PublicKey,
-    ml_dsa_65: MlDsa65.PublicKey,
-    ml_dsa_87: MlDsa87.PublicKey,
+    ///
+    /// Borrowed, like `hmac`: the pointee must outlive every `verify` with
+    /// this `Key`. std's `PublicKey` holds its expanded matrix (21 / 38 / 67
+    /// KB), which by value made every `Key` 68 KB and a JWKS parse take ~680
+    /// KiB of stack (2026-11-28); expanding at verify time instead would cost
+    /// 1.4-2.1x a verification. A `JwkSet` keeps its keys in its arena;
+    /// `mlDsa*FromBytes` and `fromPem`/`fromSpki` take the storage from the
+    /// caller (go-jose and jwx hold a pointer per key too).
+    ml_dsa_44: *const MlDsa44.PublicKey,
+    ml_dsa_65: *const MlDsa65.PublicKey,
+    ml_dsa_87: *const MlDsa87.PublicKey,
 
     /// P-256 key from raw big-endian affine coordinates — exactly a JWK's
     /// decoded `x`/`y` (RFC 7518 §6.2.1).
@@ -811,20 +819,36 @@ pub const Key = union(enum) {
     /// ML-DSA public key from the raw FIPS-204 encoding — exactly a JWK's
     /// decoded `pub` member (RFC 9964 §5), no extra framing. The length is
     /// carried by the array type, so a key of one parameter set cannot reach
-    /// another's variant.
-    pub fn mlDsa44FromBytes(bytes: [MlDsa44.PublicKey.encoded_length]u8) KeyError!Key {
-        return .{ .ml_dsa_44 = MlDsa44.PublicKey.fromBytes(bytes) catch return error.InvalidKey };
+    /// another's variant. The expanded key is written to `out`, which the
+    /// returned `Key` borrows (see the `ml_dsa_*` variants); `out` is
+    /// unspecified on error.
+    pub fn mlDsa44FromBytes(out: *MlDsa44.PublicKey, bytes: [MlDsa44.PublicKey.encoded_length]u8) KeyError!Key {
+        out.* = MlDsa44.PublicKey.fromBytes(bytes) catch return error.InvalidKey;
+        return .{ .ml_dsa_44 = out };
     }
 
-    /// ML-DSA-65 public key from its raw FIPS-204 encoding.
-    pub fn mlDsa65FromBytes(bytes: [MlDsa65.PublicKey.encoded_length]u8) KeyError!Key {
-        return .{ .ml_dsa_65 = MlDsa65.PublicKey.fromBytes(bytes) catch return error.InvalidKey };
+    /// ML-DSA-65 public key from its raw FIPS-204 encoding, into `out`.
+    pub fn mlDsa65FromBytes(out: *MlDsa65.PublicKey, bytes: [MlDsa65.PublicKey.encoded_length]u8) KeyError!Key {
+        out.* = MlDsa65.PublicKey.fromBytes(bytes) catch return error.InvalidKey;
+        return .{ .ml_dsa_65 = out };
     }
 
-    /// ML-DSA-87 public key from its raw FIPS-204 encoding.
-    pub fn mlDsa87FromBytes(bytes: [MlDsa87.PublicKey.encoded_length]u8) KeyError!Key {
-        return .{ .ml_dsa_87 = MlDsa87.PublicKey.fromBytes(bytes) catch return error.InvalidKey };
+    /// ML-DSA-87 public key from its raw FIPS-204 encoding, into `out`.
+    pub fn mlDsa87FromBytes(out: *MlDsa87.PublicKey, bytes: [MlDsa87.PublicKey.encoded_length]u8) KeyError!Key {
+        out.* = MlDsa87.PublicKey.fromBytes(bytes) catch return error.InvalidKey;
+        return .{ .ml_dsa_87 = out };
     }
+
+    /// Storage for the one kind of key `fromPem`/`fromSpki` cannot return by
+    /// value: an ML-DSA public key, which the returned `Key` then borrows.
+    /// Large (an ML-DSA-87 key is ~67 KB): keep it in static or heap storage,
+    /// not on a small stack, and do not move it while the `Key` is in use.
+    /// Untouched for every other key type.
+    pub const Storage = union {
+        ml_dsa_44: MlDsa44.PublicKey,
+        ml_dsa_65: MlDsa65.PublicKey,
+        ml_dsa_87: MlDsa87.PublicKey,
+    };
 
     /// RSA key from big-endian modulus + public-exponent bytes — exactly a
     /// JWK's decoded `n`/`e` (RFC 7518 §6.3.1); leading zero bytes are
@@ -847,15 +871,16 @@ pub const Key = union(enum) {
     /// KEY` (PKCS#1) block (golang-jwt's `ParseECPublicKeyFromPEM`,
     /// `ParseRSAPublicKeyFromPEM`, `ParseEdPublicKeyFromPEM` in one). EC,
     /// Ed25519, RSA (2048 bits or more) and ML-DSA; anything else, and any
-    /// malformed key, is `InvalidKey`.
-    pub fn fromPem(text: []const u8) KeyError!Key {
-        return pem_mod.publicKeyFromPem(text);
+    /// malformed key, is `InvalidKey`. An ML-DSA key is expanded into
+    /// `storage`, which the returned `Key` borrows (see `Storage`).
+    pub fn fromPem(storage: *Storage, text: []const u8) KeyError!Key {
+        return pem_mod.publicKeyFromPem(storage, text);
     }
 
     /// A public key from a SubjectPublicKeyInfo DER (`x509.spkiOf` of a
     /// certificate, a JWK-less key exchange), as `fromPem`.
-    pub fn fromSpki(der: []const u8) KeyError!Key {
-        return pem_mod.publicKeyFromSpki(der);
+    pub fn fromSpki(storage: *Storage, der: []const u8) KeyError!Key {
+        return pem_mod.publicKeyFromSpki(storage, der);
     }
 
     fn rsaFromVerifyKey(vk: rsa.VerifyKey) KeyError!Key {
@@ -954,13 +979,13 @@ pub fn verify(parsed: *const ParsedToken, key: Key) VerifyError!void {
 /// decode error that could be mistaken for a malformed token.
 fn verifyMlDsa(
     comptime Scheme: type,
-    pk: Scheme.PublicKey,
+    pk: *const Scheme.PublicKey,
     parsed: *const ParsedToken,
 ) VerifyError!void {
     const n = Scheme.Signature.encoded_length;
     if (parsed.signature.len != n) return error.BadSignature;
     const sig = Scheme.Signature.fromBytes(parsed.signature[0..n].*) catch return error.BadSignature;
-    sig.verify(parsed.signing_input, pk) catch return error.BadSignature;
+    sig.verify(parsed.signing_input, pk.*) catch return error.BadSignature;
 }
 
 /// Token issuance, the inverse of `parseAndVerify` (`encode.zig`): a
@@ -1503,30 +1528,7 @@ fn jwkFromValue(
             // this function, together with every other kty's private half.
             const alg = (try jwkString(obj, "alg")) orelse return error.MissingAlg;
             const pub_bytes = try jwkMaterial(arena, obj, "pub");
-            const set = Alg.fromString(alg);
-            switch (set) {
-                .@"ML-DSA-44" => {
-                    const n = MlDsa44.PublicKey.encoded_length;
-                    if (pub_bytes.len != n) return error.InvalidKeyMaterial;
-                    break :blk Key.mlDsa44FromBytes(pub_bytes[0..n].*) catch
-                        return error.InvalidKeyMaterial;
-                },
-                .@"ML-DSA-65" => {
-                    const n = MlDsa65.PublicKey.encoded_length;
-                    if (pub_bytes.len != n) return error.InvalidKeyMaterial;
-                    break :blk Key.mlDsa65FromBytes(pub_bytes[0..n].*) catch
-                        return error.InvalidKeyMaterial;
-                },
-                .@"ML-DSA-87" => {
-                    const n = MlDsa87.PublicKey.encoded_length;
-                    if (pub_bytes.len != n) return error.InvalidKeyMaterial;
-                    break :blk Key.mlDsa87FromBytes(pub_bytes[0..n].*) catch
-                        return error.InvalidKeyMaterial;
-                },
-                // An AKP key naming any other algorithm is a key type this
-                // module cannot verify with, not a malformed one.
-                else => return error.UnsupportedKty,
-            }
+            break :blk try akpKey(arena, Alg.fromString(alg), pub_bytes);
         }
         if (std.mem.eql(u8, kty, "oct")) {
             // RFC 7518 §6.4.1: k — the symmetric secret. A symmetric key in a
@@ -1563,6 +1565,31 @@ fn jwkFromValue(
 }
 
 /// Optional JWK member that, when present, must be a JSON string.
+/// The `kty:"AKP"` key of `jwkFromValue` (RFC 9964 §5), expanded into the
+/// set's arena, which the `Key` borrows (a skipped key's storage is freed with
+/// the arena). Its own frame on purpose: std's `fromBytes` builds the expanded
+/// key (up to 67 KB) by value, and inlined into `jwkFromValue` that temporary
+/// pushed the `oct` `k` decoder ~90 KiB down, all of it under `jwks_burn`.
+noinline fn akpKey(arena: std.mem.Allocator, set: Alg, pub_bytes: []const u8) (JwkFailure || error{OutOfMemory})!Key {
+    switch (set) {
+        inline .@"ML-DSA-44", .@"ML-DSA-65", .@"ML-DSA-87" => |a| {
+            const M, const make = switch (a) {
+                .@"ML-DSA-44" => .{ MlDsa44, Key.mlDsa44FromBytes },
+                .@"ML-DSA-65" => .{ MlDsa65, Key.mlDsa65FromBytes },
+                .@"ML-DSA-87" => .{ MlDsa87, Key.mlDsa87FromBytes },
+                else => comptime unreachable,
+            };
+            const n = M.PublicKey.encoded_length;
+            if (pub_bytes.len != n) return error.InvalidKeyMaterial;
+            const pk = try arena.create(M.PublicKey);
+            return make(pk, pub_bytes[0..n].*) catch error.InvalidKeyMaterial;
+        },
+        // An AKP key naming any other algorithm is a key type this module
+        // cannot verify with, not a malformed one.
+        else => return error.UnsupportedKty,
+    }
+}
+
 fn jwkString(obj: std.json.ObjectMap, name: []const u8) error{InvalidMember}!?[]const u8 {
     const v = obj.get(name) orelse return null;
     return switch (v) {
@@ -4968,13 +4995,40 @@ test {
     _ = @import("audit_test.zig");
 }
 
+test "Key holds no expanded ML-DSA key by value (68 KB Key, ~680 KiB parseJwks stack before 2026-11-28)" {
+    // The smallest expanded key (ML-DSA-44) is 21 KB; every by-value variant
+    // (RSA's modulus, the EC points) is far below a quarter of it.
+    try testing.expect(@sizeOf(Key) < @sizeOf(MlDsa44.PublicKey) / 4);
+    try testing.expect(@sizeOf(Jwk) < @sizeOf(MlDsa44.PublicKey) / 4);
+}
+
+test "parseJwks: an AKP key lives in the set's arena and verifies after the parse returns (2026-11-28)" {
+    const kp = try MlDsa87.KeyPair.generateDeterministic(@as([32]u8, @splat(0x52)));
+    var pub_b64: [std.base64.url_safe_no_pad.Encoder.calcSize(MlDsa87.PublicKey.encoded_length)]u8 = undefined;
+    _ = std.base64.url_safe_no_pad.Encoder.encode(&pub_b64, &kp.public_key.toBytes());
+    const json = try std.fmt.allocPrint(testing.allocator, "{{\"keys\":[{{\"kty\":\"AKP\",\"alg\":\"ML-DSA-87\",\"kid\":\"pq\",\"pub\":\"{s}\"}}]}}", .{&pub_b64});
+    defer testing.allocator.free(json);
+    var set = try parseJwks(testing.allocator, json);
+    defer set.deinit();
+    try testing.expectEqual(@as(usize, 1), set.keys.len);
+    const jwk = set.keyForKid("pq").?;
+    try testing.expect(jwk.key == .ml_dsa_87);
+    // The pointee is a copy in the arena, not the caller's key pair.
+    try testing.expect(@intFromPtr(jwk.key.ml_dsa_87) != @intFromPtr(&kp.public_key));
+    const token = try encode(testing.allocator, .{ .sub = "x" }, .{ .ml_dsa_87 = &kp }, .{ .kid = "pq" });
+    defer testing.allocator.free(token);
+    var parsed = try parseVerifyJwks(testing.allocator, token, set, .{ .now_s = 1000, .require_exp = false, .issuer = .any, .audience = .any });
+    parsed.deinit();
+}
+
 test "verify: ML-DSA-65 round-trip through a full token (RFC 9964)" {
     // Self-consistency for the WIRING, not for the algorithm: ML-DSA itself is
     // anchored by std's own FIPS-204 vectors, and what this file adds is the
     // JOSE binding (alg name, empty context, raw signature bytes). Those are
     // what this exercises.
     const kp = try MlDsa65.KeyPair.generateDeterministic(@as([32]u8, @splat(0x31)));
-    const key = try Key.mlDsa65FromBytes(kp.public_key.toBytes());
+    var pk_store: MlDsa65.PublicKey = undefined;
+    const key = try Key.mlDsa65FromBytes(&pk_store, kp.public_key.toBytes());
 
     // An ML-DSA-65 signature is 3309 bytes -> ~4412 base64url characters, so
     // the token buffer is an order of magnitude past what an ES256 test needs.
@@ -5008,12 +5062,12 @@ test "verify: ML-DSA-65 round-trip through a full token (RFC 9964)" {
 
     // A different key of the SAME parameter set -> BadSignature.
     const other = try MlDsa65.KeyPair.generateDeterministic(@as([32]u8, @splat(0x32)));
-    try testing.expectError(error.BadSignature, verify(&parsed, .{ .ml_dsa_65 = other.public_key }));
+    try testing.expectError(error.BadSignature, verify(&parsed, .{ .ml_dsa_65 = &other.public_key }));
 
     // A key of a DIFFERENT parameter set -> AlgKeyMismatch, not BadSignature:
     // the mismatch is caught by the alg/key pairing, before any verification.
     const kp44 = try MlDsa44.KeyPair.generateDeterministic(@as([32]u8, @splat(0x33)));
-    try testing.expectError(error.AlgKeyMismatch, verify(&parsed, .{ .ml_dsa_44 = kp44.public_key }));
+    try testing.expectError(error.AlgKeyMismatch, verify(&parsed, .{ .ml_dsa_44 = &kp44.public_key }));
 }
 
 test "verify: ML-DSA sizes are exactly FIPS 204's, which is what a JWS carries" {
@@ -5254,7 +5308,8 @@ test "verify: ML-DSA wrong-length signatures are BadSignature, never an OOB read
     // ReleaseFast, which this suite also builds, there is no bounds check and
     // it becomes a silent read of adjacent heap fed into `Signature.fromBytes`.
     const kp = try MlDsa65.KeyPair.generateDeterministic(@as([32]u8, @splat(0x31)));
-    const key = try Key.mlDsa65FromBytes(kp.public_key.toBytes());
+    var pk_store: MlDsa65.PublicKey = undefined;
+    const key = try Key.mlDsa65FromBytes(&pk_store, kp.public_key.toBytes());
 
     var buf: [8192]u8 = undefined;
     // Empty, tiny, one short, one long, and the sizes of the OTHER two
@@ -9388,7 +9443,7 @@ test "SECURITY: a valid signature with a byte appended is BadSignature, every al
 
     const ml = try MlDsa65.KeyPair.generateDeterministic(@as([32]u8, @splat(0x34)));
     const ml_sig = (try ml.sign(si, null)).toBytes();
-    try expectExactSigLength(.@"ML-DSA-65", si, &ml_sig, .{ .ml_dsa_65 = ml.public_key });
+    try expectExactSigLength(.@"ML-DSA-65", si, &ml_sig, .{ .ml_dsa_65 = &ml.public_key });
 }
 
 /// Parse a one-key JWKS `{"keys":[<prefix><b64(material)><suffix>]}` and

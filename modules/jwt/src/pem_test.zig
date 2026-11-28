@@ -26,6 +26,10 @@ fn signAndVerify(sk: root.SigningKey, vk: root.Key) !void {
     try testing.expectEqualStrings("user-1", parsed.claims.claimStr("sub").?);
 }
 
+/// `Key.fromPem`/`fromSpki` storage for an ML-DSA key (~67 KB, so static, not
+/// on the test's stack). Tests run one at a time and use one key from it at a time.
+var pem_test_storage: root.Key.Storage = undefined;
+
 test "pem: every OpenSSL key signs a token its OpenSSL public key verifies" {
     const k = try testing.allocator.create(root.PrivateKey); // ML-DSA pairs are large
     defer testing.allocator.destroy(k);
@@ -35,7 +39,7 @@ test "pem: every OpenSSL key signs a token its OpenSSL public key verifies" {
         defer k.deinit();
         const sk = k.signingKey();
         try testing.expectEqualStrings(c.alg, @tagName(sk.alg()));
-        const vk = try root.Key.fromPem(c.pub_pem);
+        const vk = try root.Key.fromPem(&pem_test_storage, c.pub_pem);
         try signAndVerify(sk, vk);
     }
 }
@@ -46,14 +50,14 @@ test "pem: a token signed with one key does not verify under another's public ke
     // p256-pkcs8 and p256-sec1 are the same key; p384 is another curve.
     try root.PrivateKey.fromPem(k, vectors.cases[0].key_pem);
     defer k.deinit();
-    const same = try root.Key.fromPem(vectors.cases[1].pub_pem);
+    const same = try root.Key.fromPem(&pem_test_storage, vectors.cases[1].pub_pem);
     try signAndVerify(k.signingKey(), same);
     const token = try root.encode(testing.allocator, Claims{}, k.signingKey(), .{});
     defer testing.allocator.free(token);
     const rsa_case = for (vectors.cases) |c| {
         if (std.mem.eql(u8, c.name, "rsa-pkcs8")) break c;
     } else unreachable;
-    try testing.expectError(error.AlgKeyMismatch, root.parseAndVerify(testing.allocator, token, try root.Key.fromPem(rsa_case.pub_pem), opts));
+    try testing.expectError(error.AlgKeyMismatch, root.parseAndVerify(testing.allocator, token, try root.Key.fromPem(&pem_test_storage, rsa_case.pub_pem), opts));
 }
 
 test "pem: RSA picks RS*/PS* by alg, PS* needs a CSPRNG" {
@@ -64,7 +68,7 @@ test "pem: RSA picks RS*/PS* by alg, PS* needs a CSPRNG" {
     } else unreachable;
     try root.PrivateKey.fromPem(k, c.key_pem);
     defer k.deinit();
-    const vk = try root.Key.fromPem(c.pub_pem);
+    const vk = try root.Key.fromPem(&pem_test_storage, c.pub_pem);
     var csprng = std.Random.DefaultCsprng.init(@splat(3)); // a fixed seed is fine for a test
     for ([_]root.Alg{ .RS256, .RS384, .RS512, .PS256, .PS384, .PS512 }) |alg| {
         const sk = try k.rsaSigningKey(alg, csprng.random());
@@ -114,21 +118,21 @@ test "pem: an ML-DSA both key whose halves disagree is refused" {
 }
 
 test "pem: public keys -- PKCS#1, SPKI DER, refusals" {
-    const pkcs1 = try root.Key.fromPem(vectors.rsa_pkcs1_pub_pem);
+    const pkcs1 = try root.Key.fromPem(&pem_test_storage, vectors.rsa_pkcs1_pub_pem);
     try testing.expect(pkcs1 == .rsa);
-    try testing.expectError(error.InvalidKey, root.Key.fromPem(vectors.rsa1024_pub_pem));
-    try testing.expectError(error.InvalidKey, root.Key.fromPem(vectors.cases[0].key_pem)); // a private key
-    try testing.expectError(error.InvalidKey, root.Key.fromPem(""));
+    try testing.expectError(error.InvalidKey, root.Key.fromPem(&pem_test_storage, vectors.rsa1024_pub_pem));
+    try testing.expectError(error.InvalidKey, root.Key.fromPem(&pem_test_storage, vectors.cases[0].key_pem)); // a private key
+    try testing.expectError(error.InvalidKey, root.Key.fromPem(&pem_test_storage, ""));
     // fromSpki reads the DER inside the PEM.
     const keycodec = @import("keycodec");
     var buf: [keycodec.max_public_der_len]u8 = undefined;
     const b = (try keycodec.pem.find(vectors.cases[0].pub_pem, "PUBLIC KEY")).?;
-    const k = try root.Key.fromSpki(try b.decode(&buf));
+    const k = try root.Key.fromSpki(&pem_test_storage, try b.decode(&buf));
     try testing.expect(k == .ecdsa_p256);
     // An off-curve point: valid SPKI shape, refused by the curve module.
     const der = try b.decode(&buf);
     der[der.len - 1] ^= 1;
-    try testing.expectError(error.InvalidKey, root.Key.fromSpki(der));
+    try testing.expectError(error.InvalidKey, root.Key.fromSpki(&pem_test_storage, der));
 }
 
 test "pem: PrivateKey.deinit leaves no copy of the secret scalar in the value" {
@@ -157,7 +161,7 @@ test "pem: an SPKI ML-DSA-44/65/87 public key reads as its own parameter set and
         const raw = kp.public_key.toBytes();
         var buf: [keycodec.max_public_der_len]u8 = undefined;
         const der = try keycodec.writeSpki(&buf, .{ .algorithm = c[1], .key = &raw });
-        const vk = try root.Key.fromSpki(der);
+        const vk = try root.Key.fromSpki(&pem_test_storage, der);
         try testing.expectEqualStrings(c[2], @tagName(vk));
         try signAndVerify(@unionInit(root.SigningKey, c[2], kp), vk);
     }
@@ -192,6 +196,6 @@ test "pem: an SPKI of an algorithm JWS has no use for is InvalidKey (X25519/X448
     for (cases) |c| {
         var buf: [keycodec.max_public_der_len]u8 = undefined;
         const der = keycodec.writeSpki(&buf, .{ .algorithm = c.a, .key = raw[0..c.len] }) catch continue;
-        try testing.expectError(error.InvalidKey, root.Key.fromSpki(der));
+        try testing.expectError(error.InvalidKey, root.Key.fromSpki(&pem_test_storage, der));
     }
 }

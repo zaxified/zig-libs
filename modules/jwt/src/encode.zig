@@ -128,9 +128,9 @@ pub const SigningKey = union(enum) {
             .es384 => |kp| .{ .ecdsa_p384 = kp.public_key },
             .es512 => |kp| .{ .ecdsa_p521 = kp.public_key },
             .ed25519 => |kp| .{ .ed25519 = kp.public_key },
-            .ml_dsa_44 => |kp| .{ .ml_dsa_44 = kp.public_key },
-            .ml_dsa_65 => |kp| .{ .ml_dsa_65 = kp.public_key },
-            .ml_dsa_87 => |kp| .{ .ml_dsa_87 = kp.public_key },
+            .ml_dsa_44 => |kp| .{ .ml_dsa_44 = &kp.public_key },
+            .ml_dsa_65 => |kp| .{ .ml_dsa_65 = &kp.public_key },
+            .ml_dsa_87 => |kp| .{ .ml_dsa_87 = &kp.public_key },
             .rs256, .rs384, .rs512 => |kp| root.Key.rsaFromPublicKey(&kp.public_key) catch .{ .hmac = "" },
             .ps256, .ps384, .ps512 => |p| root.Key.rsaFromPublicKey(&p.key.public_key) catch .{ .hmac = "" },
         };
