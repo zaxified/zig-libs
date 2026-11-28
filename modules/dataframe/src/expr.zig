@@ -3525,15 +3525,18 @@ fn joinAll(f: Frame, xs: []const *const Expr, steps: *usize) ?ColumnType {
     return t;
 }
 
-/// Whether a branch of the `if_else` / `coalesce` `e` is of a width type (or a UInt64 literal).
+/// Whether a branch of the `if_else` / `coalesce` `e`, met in Float64, holds cells that are not
+/// already Float64: a width type (or a UInt64 literal), or any integer — an Int64 branch beside a
+/// Float64 one gave `.int` cells under a Float64 column, so `+ 1` on `maxInt(i64)` overflowed to
+/// null where polars computes in Float64 (mutation 2026-11-28, ids 34/290).
 fn widthBranch(f: Frame, e: *const Expr) bool {
     var steps: usize = 0;
     switch (e.*) {
         .if_else => |c| {
-            for ([_]*const Expr{ c.then, c.otherwise }) |x| if (numOperand(f, x, &steps)) |o| if (dtype.isWidth(o.ty)) return true;
+            for ([_]*const Expr{ c.then, c.otherwise }) |x| if (numOperand(f, x, &steps)) |o| if (dtype.isWidth(o.ty) or dtype.isInteger(o.ty)) return true;
         },
         .coalesce => |xs| {
-            for (xs) |*x| if (numOperand(f, x, &steps)) |o| if (dtype.isWidth(o.ty)) return true;
+            for (xs) |*x| if (numOperand(f, x, &steps)) |o| if (dtype.isWidth(o.ty) or dtype.isInteger(o.ty)) return true;
         },
         else => {},
     }
@@ -3683,6 +3686,8 @@ fn evalBinaryW(a: std.mem.Allocator, op: Binary, ty: ColumnType, l: Value, r: Va
 /// The cell in the width type `t`: an integer type keeps a whole number in its range (else
 /// null), Float32 rounds to f32; any other type leaves the cell.
 fn fitCell(v: Value, t: ColumnType) Value {
+    // A NaN stays a NaN in a float column (polars); only an integer type has no NaN.
+    if (dtype.isFloat(t) and v == .float and std.math.isNan(v.float)) return v;
     if (keys.isMissing(v)) return .null;
     if (dtype.isInteger(t)) {
         const x = dtype.exactI128(v) orelse return .null;

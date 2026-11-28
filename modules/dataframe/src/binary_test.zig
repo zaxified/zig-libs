@@ -889,3 +889,37 @@ test "review H1/M2 2026-11-10: binary typing is bounded on a shared DAG; binary 
     const mn = try df.mutate(a, f, &.{.{ .out = "r", .expr = .{ .binary = .{ .op = .min, .l = &cb, .r = &cs } } }});
     try testing.expectEqual(df.ColumnType.binary, mn.columnType("r").?);
 }
+
+test "if_else and coalesce of an Int64 and a Float64 branch are Float64 in every cell; a NaN stays NaN" {
+    // Found by the 2026-11-28 whole-module mutation run (ids 34/290): the column was typed
+    // Float64 but a cell from the Int64 branch stayed an int, so `+ 1` on maxInt(i64)
+    // overflowed to null. polars meets the branches in Float64: 2^63 - 1 is 2^63 there.
+    var ar = arena();
+    defer ar.deinit();
+    const a = ar.allocator();
+    const cols = try a.dupe(df.Column, &.{
+        .{ .name = "c", .type = .bool },
+        .{ .name = "i", .type = .int },
+        .{ .name = "x", .type = .float },
+    });
+    const data = try a.dupe(df.ColumnData, &.{
+        try fm.columnFromCells(a, &.{ .{ .bool = true }, .{ .bool = false } }),
+        try fm.columnFromCells(a, &.{ ci(std.math.maxInt(i64)), .null }),
+        try fm.columnFromCells(a, &.{ .{ .float = 1.5 }, .{ .float = std.math.nan(f64) } }),
+    });
+    const f: Frame = .{ .columns = cols, .data = data, .len = 2 };
+    const cond: Expr = .{ .col = "c" };
+    const ce: Expr = .{ .col = "i" };
+    const xe: Expr = .{ .col = "x" };
+    const one: Expr = .{ .lit = ci(1) };
+    const pick: Expr = .{ .if_else = .{ .cond = &cond, .then = &ce, .otherwise = &xe } };
+    const plus: Expr = .{ .binary = .{ .op = .add, .l = &pick, .r = &one } };
+    const g = try df.mutate(a, f, &.{ .{ .out = "p", .expr = pick }, .{ .out = "q", .expr = plus } });
+    try testing.expectEqual(ColumnType.float, g.columnType("p").?);
+    try testing.expectEqual(@as(f64, 0x1p63), g.cell(0, "p").?.float);
+    try testing.expectEqual(@as(f64, 0x1p63), g.cell(0, "q").?.float);
+    try testing.expect(std.math.isNan(g.cell(1, "p").?.float));
+    const co = try df.mutate(a, f, &.{.{ .out = "r", .expr = .{ .coalesce = &.{ ce, xe } } }});
+    try testing.expectEqual(ColumnType.float, co.columnType("r").?);
+    try testing.expectEqual(@as(f64, 0x1p63), co.cell(0, "r").?.float);
+}
