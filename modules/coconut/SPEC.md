@@ -278,8 +278,12 @@ Run: `scripts/modtest coconut` (heavy: pairing arithmetic; ReleaseSafe is the us
   commitment point outside G2 and a wrong share are refused with the culprit named; sender, count and shape
   errors.
 - **Dead-stack probe:** `src/stackprobe_test.zig` for `keygen`, `dkg.part1`/`part2`/`part3`, the key-share derivations, `psSignWithSecret`,
-  `signPartial` and `proveCredential` (the `Entropy.io` arm is not probed; it differs from the seeded arm only
-  in `Fr.random`, swept in `bls12_381`).
+  `signPartial` and `proveCredential` over the seeded arm, and `elgamalKeyGen` over both arms. The `Entropy.io` arm of
+  the other entry points is not probed: it differs from the seeded arm only in `Fr.random`, swept in `bls12_381`.
+  `elgamalKeyGen`'s `.io` arm is a separate wrapper with its own `burn.run`, so it is probed (`runProbeFresh`: `d`
+  comes from `randomSecure`, so the needles are rebuilt from each call's output after its snapshot). Checked
+  2026-11-28: that arm without its burn fails the probe twice over (`eg d (io)` residue, 10 hits in 5 calls, and
+  burn presence).
 - **Mutation:** whole module, 145 mutants over `credential.zig` (codecs, signing exponent, `psVerifyPlain`, every item of the
   show-challenge transcript, `signPartial`, `aggregateCredential`, `proveCredential`, `verifyCredential` guards and equations),
   `keys.zig` (threshold checks, Shamir evaluation, key aggregation, deinit and polynomial wipes), `lagrange.zig` and
@@ -308,8 +312,9 @@ Run: `scripts/modtest coconut` (heavy: pairing arithmetic; ReleaseSafe is the us
   build): 181 mutants, 173 killed, 8 equivalent (a dead `errdefer`, `!inG2(r)` implied by the point equality after it,
   three burns with slack measured in plain ReleaseFast builds, three wipes inside an enclosing burn). New tests re-hash
   both challenges independently, pin the order of the random draws, and cover every refusal of `verifyBlindSignRequest`,
-  `part2` and `part3`; the stack probe got the missing part-2 sent-shares needle. Not mutated: the `Entropy.io` arm of
-  `elgamalKeyGen` (no probe calls it, see Backlog).
+  `part2` and `part3`; the stack probe got the missing part-2 sent-shares needle. The `Entropy.io` arm of
+  `elgamalKeyGen` was not in this run (no probe called it then); its probe followed the same day (Dead-stack probe
+  above).
 
 
 ## Public test-only entry points, unguarded
@@ -337,7 +342,5 @@ them. Do not use either outside a test.
 
 ## Backlog / deferred
 
-- **Stack probe of `elgamalKeyGen` with `Entropy.io`.** The probe drives only the seeded arm, so the `.io` arm
-  was left out of the 2026-11-28 mutation run. The burn constants (keygen/sign/prove 52/32/60 KiB) are 2-3x what
-  the probe needs; left as they are.
+- **Burn constants with slack.** keygen/sign/prove burn 52/32/60 KiB, 2-3x what the probe needs; left as they are.
 

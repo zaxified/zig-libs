@@ -31,9 +31,11 @@
 //! proof nonce), `dkg.part2` (the coefficients and the shares they evaluate
 //! to) and `dkg.part3` (the received shares and the summed key share).
 //!
-//! Not probed: the `Entropy.io`
-//! arm (it differs from the seeded arm only in `Fr.random`,
-//! which `bls12_381` already swept).
+//! The `Entropy.io` arm is probed for `elgamalKeyGen` (`runProbeFresh`: the
+//! secret comes from `randomSecure`, so the needles are rebuilt from each
+//! call's output after its snapshot). The other entry points' `.io` arms are
+//! not probed: they differ from the seeded arm only in `Fr.random`, which
+//! `bls12_381` already swept.
 //!
 //! ⛔ A zero is only readable next to the two controls in the same binary: a
 //! NEGATIVE control (a call that never sees a secret, must find 0) and a
@@ -320,6 +322,54 @@ fn runProbe(label: []const u8, call: *const fn () void, n: *const Needles) !usiz
     return sum + heap_hits;
 }
 
+/// `runProbe` for a call whose secret is drawn from `std.Io.randomSecure`:
+/// unknown before the call, so the needles cannot be built up front. Each
+/// measured call leaves its secret in static memory (`build` reads it from
+/// there), and the needles are rebuilt from it after that call's snapshot —
+/// the snapshot is taken before any needle work touches the stack.
+fn runProbeFresh(label: []const u8, call: *const fn () void, build: *const fn (*Needles) void) !usize {
+    region_hi = stackHere() - PAD;
+    region_lo = region_hi - WINDOW;
+
+    // The controls need one secret in the needle set: take the first call's.
+    call();
+    nd.reset();
+    build(&nd);
+    nd.sort();
+    const neg = measure(callInnocent, &nd);
+    const pos = measure(callLeaky, &nd);
+
+    var total: Hits = @splat(0);
+    for (0..5) |_| {
+        scrubCalleeSaved();
+        paint();
+        shim(call);
+        snapshot();
+        nd.reset();
+        build(&nd);
+        nd.sort();
+        for (&total, scan(&nd)) |*t, x| t.* += x;
+    }
+    const depth = dirtyDepth();
+
+    var sum: usize = 0;
+    for (total) |h| sum += h;
+    var neg_sum: usize = 0;
+    for (neg) |h| neg_sum += h;
+    var pos_sum: usize = 0;
+    for (pos) |h| pos_sum += h;
+    if (verbose or sum != 0 or neg_sum != 0 or pos_sum == 0) {
+        std.debug.print("\n=== STACKPROBE coconut: {s} ({t}, window {d} KiB): NEG={d} POS={d} dirty={d} B ===\n", .{ label, builtin.mode, WINDOW / 1024, neg_sum, pos_sum, depth });
+        for (nd.names[0..nd.n_names], 0..) |name, i| {
+            if (total[i] != 0) std.debug.print("    RESIDUE {s:<14} {d} (5 calls)\n", .{ name, total[i] });
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), neg_sum);
+    try std.testing.expect(pos_sum >= 1);
+    residueCheck(label);
+    return sum;
+}
+
 fn skipUnlessOptimized() !void {
     if (builtin.mode == .debug or builtin.mode == .safe) return error.SkipZigTest;
 }
@@ -447,6 +497,20 @@ noinline fn callElGamal() void {
     std.mem.doNotOptimizeAway(&eg_sink.gamma);
     eg_sink.deinit();
 }
+/// The production arm: `d` from `io`'s CSPRNG, kept in static `io_d` for the
+/// needle set (copied static-to-static before `deinit` wipes the output).
+var probe_io: std.Io = undefined;
+var io_d: Fr = undefined;
+noinline fn callElGamalIo() void {
+    blind.elgamalKeyGen(probe_io, &eg_sink);
+    io_d = eg_sink.d;
+    std.mem.doNotOptimizeAway(&eg_sink.gamma);
+    eg_sink.deinit();
+}
+fn needlesElGamalIo(n: *Needles) void {
+    n.addFr("eg d (io)", io_d);
+    leak_src = io_d.toBytes();
+}
 noinline fn callPrepare() void {
     const a = freshHeap();
     call_prng = .init(cur_seed + 3000);
@@ -556,6 +620,12 @@ test "STACKPROBE: no key, share, attribute or witness residue on the dead stack 
             leak_src = apiScalar(pr.random()).toBytes();
         }
         bad += try runProbe("elgamalKeyGen", callElGamal, &nd);
+        {
+            var threaded = std.Io.Threaded.init(gpa, .{});
+            defer threaded.deinit();
+            probe_io = threaded.io();
+            bad += try runProbeFresh("elgamalKeyGen (Entropy.io)", callElGamalIo, needlesElGamalIo);
+        }
 
         {
             var pr = std.Random.DefaultPrng.init(cur_seed + 4000);
