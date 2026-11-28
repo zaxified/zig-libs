@@ -1198,6 +1198,8 @@ test {
     _ = @import("extra_test.zig");
     _ = @import("cjk.zig");
     _ = @import("cjk_test.zig");
+    _ = @import("mutation_test.zig");
+    _ = @import("mutation_cjk_test.zig");
 }
 
 // ── fuzz: decode/encode never panic, OOB or leak on arbitrary bytes ────────
