@@ -281,6 +281,11 @@ pub fn parse(buf: []const u8) ParseError!ParseResult {
 }
 
 pub fn parseOpts(buf: []const u8, opts: Options) ParseError!ParseResult {
+    // Fast path for the common case, a whole v2 signature: one compare of a
+    // comptime length (a vector compare) instead of the two runtime-length
+    // prefix compares below. Same result: a v2 signature never starts like
+    // the v1 prefix ("PROXY "), so the order of the checks does not matter.
+    if (buf.len >= v2_signature.len and std.mem.eql(u8, buf[0..v2_signature.len], v2_signature)) return parseV2(buf, opts);
     if (buf.len == 0) return .{ .need_more = 1 };
     const m1 = @min(buf.len, v1_prefix.len);
     if (std.mem.eql(u8, buf[0..m1], v1_prefix[0..m1])) {
