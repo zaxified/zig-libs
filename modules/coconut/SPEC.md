@@ -6,7 +6,7 @@
 
 **Scope:** mvp — asonnino/coconut, public-attribute issuance only (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-11-28 (316/326, 10 eq) · src 63c5e40cd3df5a31
+**Audit:** review 2026-09-09 · mutation 2026-11-28 (316/326, 10 eq) · src 54754e8dde12c035
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (`coconut-protocol` at its scale, 200), COCONUT_FUZZ) · ct 2026-09-09 (ctgrind)
 
