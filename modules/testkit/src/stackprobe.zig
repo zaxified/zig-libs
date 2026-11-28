@@ -25,7 +25,7 @@
 //! check-secret-api.py` closes most of that statically (no by-value secret
 //! parameters or results on the public surface).
 //!
-//! Method (as the direct-region probes of): the region is
+//! Method (as the earlier direct-region probes): the region is
 //! addressed directly, `pad` bytes under the probe's own stack position; the
 //! call runs under a `pad`-deep frame (`shim`) so its frames start inside the
 //! region, and `paint`/`snapshot` run at the probe's depth with frames far
@@ -33,7 +33,7 @@
 //! fill `undefined` with 0xaa, so a dead frame cannot be read there. The
 //! skip is RUNTIME (`enabled`), so a probe body is type-checked in every
 //! mode — a comptime skip left probes compiled only by the ReleaseFast run,
-//! and half of all dead-stack builds of..09 failed on errors a
+//! and half of all dead-stack builds over two days failed on errors a
 //! Debug `zig build check` would have shown in seconds.
 //!
 //! Every `run` re-measures three controls in the same binary first: a
@@ -129,7 +129,9 @@ pub const Expect = struct {
 /// region was painted with `paint` before the call. Finds the longest zero
 /// run of at least `min_burn` bytes (the burn) and counts the bytes deeper
 /// than its top that are neither zero nor paint — frames the burn did not
-/// reach. No run that long: no burn, nothing judged (`burn_len == 0`).
+/// reach. Of two runs of the same length the deeper one is the burn (the
+/// less strict reading: a zeroed local above a burn is not taken for it).
+/// No run that long: no burn, nothing judged (`burn_len == 0`).
 /// Depths are bytes below the region top. For the hand-written probes that
 /// keep their own region and needle model (2026-11-23): they hand their
 /// snapshot here instead of re-running a call, so stateful calls (a
@@ -185,6 +187,31 @@ test "residueOf: residue below the burn counts, above it does not, no burn judge
     const none = residueOf(&snap, 0xC7, 32);
     try std.testing.expectEqual(@as(usize, 0), none.burn_len);
     try std.testing.expectEqual(@as(usize, 0), none.residue_bytes);
+}
+
+test "residueOf: a run of exactly min_burn is a burn; the longest run wins, the deeper on a tie" {
+    // Mutation 2026-11-28 (delta): `>=` to `>` on min_burn, and the run
+    // choice (`>` to `>=`, any later run) passed the test above, which has
+    // a single zero run.
+    var snap: [64]u8 = @splat(0xC7);
+    snap[2] = 0x11; // residue under both runs
+    @memset(snap[8..24], 0); // deeper run, 16 bytes
+    snap[30] = 0x22; // between the runs
+    @memset(snap[40..48], 0); // shallower run, 8 bytes
+    const exact = residueOf(&snap, 0xC7, 16);
+    try std.testing.expectEqual(@as(usize, 16), exact.burn_len);
+    try std.testing.expectEqual(@as(usize, 40), exact.burn_top);
+    try std.testing.expectEqual(@as(usize, 1), exact.residue_bytes);
+    // a shorter run above does not displace the longer one below it
+    const longest = residueOf(&snap, 0xC7, 4);
+    try std.testing.expectEqual(@as(usize, 16), longest.burn_len);
+    try std.testing.expectEqual(@as(usize, 1), longest.residue_bytes);
+    // two runs of 16: the deeper one is the burn, the byte between them is
+    // not residue
+    @memset(snap[40..56], 0);
+    const tie = residueOf(&snap, 0xC7, 16);
+    try std.testing.expectEqual(@as(usize, 40), tie.burn_top);
+    try std.testing.expectEqual(@as(usize, 1), tie.residue_bytes);
 }
 
 pub fn Probe(comptime cfg: Config) type {
@@ -454,7 +481,7 @@ pub fn Probe(comptime cfg: Config) type {
             if (total.unprobed_secrets != 0 and !expect.quiet)
                 std.debug.print("STACKPROBE {s}: {d} secret(s) too short or too uniform for a {d}-byte needle window; the needle check cannot see them\n", .{ label, total.unprobed_secrets, W });
             if (overflow) {
-                std.debug.print("\n=== STACKPROBE {s}: more than {d} needle windows — raise max_windows\n", .{ label, cfg.max_windows });
+                if (!expect.quiet) std.debug.print("\n=== STACKPROBE {s}: more than {d} needle windows — raise max_windows\n", .{ label, cfg.max_windows });
                 return error.TooManyNeedles;
             }
             const no_burn = expect.burn and total.burn_top == 0;
@@ -627,12 +654,15 @@ pub fn Probe(comptime cfg: Config) type {
             }
             if (worker_failed) return error.WorkerChanged;
             if (overflow) {
-                std.debug.print("\n=== STACKPROBE {s}: more than {d} needle windows — raise max_windows\n", .{ label, cfg.max_windows });
+                if (!expect.quiet) std.debug.print("\n=== STACKPROBE {s}: more than {d} needle windows — raise max_windows\n", .{ label, cfg.max_windows });
                 return error.TooManyNeedles;
             }
             // `burn_len`, not `run`'s `burn_top`: with no `shim` gap the
             // task's burn may start right at the region top (`burn_top` 0),
-            // as `burn.run` wrappers do.
+            // as `burn.run` wrappers do. Where the worker loop re-dirties
+            // the top after the task (x86_64: `idle_depth` bytes, before
+            // `workerSnapshot` runs) `burn_top` is never 0 and the two tests
+            // agree; a burn is then seen only below that depth.
             const no_burn = expect.burn and total.burn_len == 0;
             const bad = total.needle_hits != 0 or (expect.residue and total.residue_bytes != 0) or no_burn;
             if (cfg.verbose or (bad and !expect.quiet)) {
@@ -791,6 +821,88 @@ test "stackprobe: runWorker measures the stack of the task an entry point starts
     try std.testing.expectError(error.DeadStackResidue, T.runWorker("worker task unburned (expected to fail)", &threaded, entrySpawnsUnburned, .{io}, &.{ &t_secret, &t_out }, .{ .quiet = true }));
     // Work done on the calling thread only: nothing measured is not a pass.
     try std.testing.expectError(error.WorkerDidNotRun, T.runWorker("no task (expected to fail)", &threaded, entryStaysHome, .{io}, &.{ &t_secret, &t_out }, .{ .quiet = true }));
+}
+
+/// A 4 KiB public body under a 2 KiB burn: a burn present, residue under
+/// it. Not 1 KiB: the worker loop re-dirties the region's top few hundred
+/// bytes after the task (`idle_depth`, 439 B measured on x86_64), and what
+/// is left of a 1 KiB zero run is shorter than `min_burn`.
+fn taskShortBurned() void {
+    publicDeepBody();
+    burnStack(2048);
+}
+fn taskLeakAfterBurn() void {
+    leakAfterBurnEntry(&t_secret, &t_out);
+}
+fn taskPublic() void {
+    publicDeepBody();
+}
+/// A burn that starts at the task's own frame, as a `burn.run` wrapper's
+/// does: its zero run reaches the region top (`burn_top` 0).
+fn taskBurnFromTop() void {
+    burnStack(8192);
+}
+fn entrySpawnsShortBurned(io: std.Io) void {
+    spawnAndAwait(io, taskShortBurned);
+}
+fn entrySpawnsLeakAfterBurn(io: std.Io) void {
+    spawnAndAwait(io, taskLeakAfterBurn);
+}
+fn entrySpawnsPublic(io: std.Io) void {
+    spawnAndAwait(io, taskPublic);
+}
+fn entrySpawnsBurnFromTop(io: std.Io) void {
+    spawnAndAwait(io, taskBurnFromTop);
+}
+
+test "stackprobe: runWorker judges needles, residue and the burn like run" {
+    // Mutation 2026-11-28 (delta): dropping the needle images, the needle
+    // term, the residue term or `expect.burn`, and judging the burn by
+    // `burn_top` as `run` does, each passed the test above (its unburned
+    // task fails on "no burn" whatever else is broken).
+    try skipUnlessOptimized();
+    std.crypto.hash.sha2.Sha384.hash("testkit stackprobe worker 2", &t_secret, .{});
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const args: std.meta.ArgsTuple(@TypeOf(entrySpawnsGood)) = .{io};
+    const secrets: []const []const u8 = &.{ &t_secret, &t_out };
+    try std.testing.expectError(error.DeadStackResidue, T.runWorker("worker short burn (expected to fail)", &threaded, entrySpawnsShortBurned, args, secrets, .{ .quiet = true }));
+    try std.testing.expectError(error.DeadStackResidue, T.runWorker("worker secret after the burn (expected to fail)", &threaded, entrySpawnsLeakAfterBurn, args, secrets, .{ .residue = false, .quiet = true }));
+    _ = try T.runWorker("worker public task, no burn expected", &threaded, entrySpawnsPublic, args, secrets, .{ .burn = false });
+    const top = try T.runWorker("worker burn from the task's frame", &threaded, entrySpawnsBurnFromTop, args, secrets, .{});
+    try std.testing.expect(top.burn_len >= 4096);
+}
+
+var t_calls: usize = 0;
+/// Reaches the worker on its first call only.
+fn entryWorkerOnce(io: std.Io) void {
+    t_calls += 1;
+    if (t_calls == 1) spawnAndAwait(io, taskGood) else goodEntry(&t_secret, &t_out);
+}
+
+test "stackprobe: runWorker repaints the region for every repeat" {
+    // Mutation 2026-11-28 (delta): skipping the paint before each repeat
+    // passed every other test — a repeat that runs nothing on the worker
+    // then reads the previous repeat's frames as its own.
+    try skipUnlessOptimized();
+    std.crypto.hash.sha2.Sha384.hash("testkit stackprobe worker once", &t_secret, .{});
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    t_calls = 0;
+    try std.testing.expectError(error.WorkerDidNotRun, T.runWorker("worker on the first repeat only (expected to fail)", &threaded, entryWorkerOnce, .{threaded.io()}, &.{ &t_secret, &t_out }, .{ .quiet = true }));
+    try std.testing.expectEqual(@as(usize, 2), t_calls);
+}
+
+test "stackprobe: runWorker reports too many needle windows" {
+    // Mutation 2026-11-28 (delta): dropping the overflow check passed every
+    // other test (a 48-byte secret gives 33 windows, the limit here is 4).
+    try skipUnlessOptimized();
+    const P = Probe(.{ .window = 64 * 1024, .max_windows = 4 });
+    std.crypto.hash.sha2.Sha384.hash("testkit stackprobe worker overflow", &t_secret, .{});
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    try std.testing.expectError(error.TooManyNeedles, P.runWorker("overflow (expected to fail)", &threaded, entrySpawnsGood, .{threaded.io()}, &.{&t_secret}, .{ .quiet = true }));
 }
 
 test "analyse: residue counts bytes that are neither zero nor paint, below the burn" {
