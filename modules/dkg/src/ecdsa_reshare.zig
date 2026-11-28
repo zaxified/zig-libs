@@ -1286,3 +1286,435 @@ test "fuzz: EcdsaReshare.handle never panics, from any member, in any round" {
     }
     try testing.fuzz({}, fuzzReshareSmith, .{ .corpus = seeds.items });
 }
+
+// ── mutation 2026-11-28 (delta run over this file) ───────────────────────────
+
+test "mutation 2026-11-28: runTag is ecdsa_keygen.runTag(.reshare, SHA-256(domain || old t || old n || len || session id), new) (independent re-hash)" {
+    const old: types.Config = .{ .t = 2, .n = 3 };
+    const new: types.Config = .{ .t = 3, .n = 4 };
+    const sid = "pin-session";
+    var msg: [128]u8 = undefined;
+    var n: usize = 0;
+    const dom = "dkg/ecdsa/reshare-session/v1";
+    @memcpy(msg[n..][0..dom.len], dom);
+    n += dom.len;
+    for ([_]u32{ old.t, old.n, sid.len }) |v| {
+        std.mem.writeInt(u32, msg[n..][0..4], v, .big);
+        n += 4;
+    }
+    @memcpy(msg[n..][0..sid.len], sid);
+    n += sid.len;
+    var bound: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(msg[0..n], &bound, .{});
+    const want = ecdsa_keygen.runTag(.reshare, &bound, new);
+    try testing.expectEqualSlices(u8, &want, &runTag(sid, old, new));
+}
+
+test "mutation 2026-11-28: the key confirmation is SHA-256(domain || tag || group key || t' || n' || table), proofs are bound to the run tag, t', n' and the new id (independent)" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xEC_5E5A_0005);
+    const random = prng.random();
+    var run: Run = undefined;
+    try run.init(allocator, random, .{ .t = 3, .n = 3 }, "reshare-pin");
+    defer run.deinit(allocator);
+    // The aux context of a prover: the documented arguments of `keygenContext`.
+    var b1: [ecdsa_keygen.EcdsaKeygen.ctx_max]u8 = undefined;
+    var b2: [ecdsa_keygen.EcdsaKeygen.ctx_max]u8 = undefined;
+    const p0 = &run.procs[0].p;
+    try testing.expectEqualSlices(u8, ecdsa_keygen.keygenContext(&b2, &p0.tag, 3, 3, 2), p0.context(&b1, 2));
+
+    _ = try runAll(allocator, &run.procs, null);
+    for ([_]usize{ 0, 1, 3 }) |i| {
+        const p = &run.procs[i].p;
+        const share = p.share.?;
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("dkg/ecdsa/reshare-confirm/v1");
+        h.update(&p.tag);
+        h.update(&share.group_public_key.toBytes());
+        var u: [4]u8 = undefined;
+        std.mem.writeInt(u32, &u, 3, .big);
+        h.update(&u);
+        h.update(&u);
+        const table = try share.public_keys.toBytesAlloc(allocator);
+        defer allocator.free(table);
+        h.update(table);
+        try testing.expectEqualSlices(u8, &h.finalResult(), &p.own_confirm);
+    }
+    var new = try run.take();
+    freeShares(allocator, &new);
+}
+
+var dirty_heap: [4 << 20]u8 align(16) = undefined;
+
+test "mutation 2026-11-28: init refuses a table longer than n and a share of another t, n or index; its slot arrays start empty on dirty memory; deinit frees a pending outbox" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xEC_5E5A_0006);
+    const random = prng.random();
+    const kg = try tecdsa.signing.testKeygen(allocator, random, 2, 3);
+    defer kg.deinit(allocator);
+    var local = try quickLocal(allocator, random);
+    defer local.deinit(allocator);
+    const ks = kg.key_shares;
+    const dealers = [_]u32{ 1, 2 };
+    const params: Params = .{
+        .old = .{ .t = 2, .n = 3 },
+        .new = .{ .t = 2, .n = 3 },
+        .dealers = &dealers,
+        .group_public_key = ks[0].group_public_key,
+        .old_public_keys = ks[0].public_keys,
+    };
+    const seat: NewSeat = .{ .index = 1, .local = &local };
+
+    const longer = try allocator.alloc(tecdsa.PartyPublicKeys, 4);
+    defer allocator.free(longer);
+    @memcpy(longer[0..3], ks[0].public_keys.entries);
+    longer[3] = ks[0].public_keys.entries[2];
+    var long_params = params;
+    long_params.old_public_keys = .{ .entries = longer };
+    try testing.expectError(error.InvalidConfig, EcdsaReshare.init(allocator, long_params, "g", &ks[0], null, random));
+
+    var other = ks[0];
+    other.t = 3;
+    try testing.expectError(error.InvalidKeyShare, EcdsaReshare.init(allocator, params, "g", &other, null, random));
+    other = ks[0];
+    other.n = 4;
+    try testing.expectError(error.InvalidKeyShare, EcdsaReshare.init(allocator, params, "g", &other, null, random));
+    other = ks[0];
+    other.index = 0;
+    try testing.expectError(error.InvalidKeyShare, EcdsaReshare.init(allocator, params, "g", &other, null, random));
+    other.index = 4;
+    try testing.expectError(error.InvalidKeyShare, EcdsaReshare.init(allocator, params, "g", &other, null, random));
+
+    // The slot arrays are nulled, not left as the allocator handed them out.
+    // (Which byte reads as "present" depends on the optional's layout: try several.)
+    for ([_]u8{ 0x01, 0xaa, 0xff }) |fill| {
+        @memset(&dirty_heap, fill);
+        var fba = std.heap.FixedBufferAllocator.init(&dirty_heap);
+        var dirty = try EcdsaReshare.init(fba.allocator(), params, "g", &ks[0], null, random);
+        defer dirty.deinit();
+        for (dirty.announcements) |a| try testing.expect(a == null);
+        for (dirty.fac) |f| try testing.expect(f == null);
+        for (dirty.confirms) |c| try testing.expect(c == null);
+    }
+
+    // An announcement still queued at deinit is freed with the process.
+    var pending = try EcdsaReshare.init(allocator, params, "g", null, seat, random);
+    try pending.start();
+    try testing.expect(pending.outbox.items.len == 1);
+    pending.deinit();
+}
+
+test "mutation 2026-11-28: frames out of round, own old id, a second start, a missing announcement aborts and names its sender" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xEC_5E5A_0007);
+    const random = prng.random();
+    const kg = try tecdsa.signing.testKeygen(allocator, random, 2, 3);
+    defer kg.deinit(allocator);
+    var local = try quickLocal(allocator, random);
+    defer local.deinit(allocator);
+    const ks = kg.key_shares;
+    const dealers = [_]u32{ 1, 2 };
+    const params: Params = .{
+        .old = .{ .t = 2, .n = 3 },
+        .new = .{ .t = 2, .n = 3 },
+        .dealers = &dealers,
+        .group_public_key = ks[0].group_public_key,
+        .old_public_keys = ks[0].public_keys,
+    };
+    const seat: NewSeat = .{ .index = 1, .local = &local };
+    var fresh = try EcdsaReshare.init(allocator, params, "rounds", &ks[0], seat, random);
+    defer fresh.deinit();
+    var list: std.ArrayList(Outgoing) = .empty;
+    defer {
+        for (list.items) |m| m.deinit(allocator);
+        list.deinit(allocator);
+    }
+    const kinds = [_]wire.Kind{ .ecdsa_announcement, .ecdsa_fac_proof, .reshare_complaint, .reshare_defense, .ecdsa_confirm, .reshare_broadcast };
+    for (kinds) |k| try ecdsa_keygen.pushTagged(&list, allocator, fresh.tag, .broadcast, k, "x");
+    // Every kind, before `start`: not this round yet (peer = new 2 / old 2).
+    for (list.items[0..5]) |m| try testing.expectError(error.WrongRound, fresh.handle(.{ .old = 2, .new = 2 }, m.bytes));
+    // A frame from this process's own old id is not a peer's.
+    try fresh.start();
+    try testing.expectError(error.WrongRound, fresh.start());
+    try testing.expectError(error.UnknownSender, fresh.handle(.{ .old = 1 }, list.items[5].bytes));
+
+    // Peers' announcements never arrive: the round aborts, naming new id 2, and stays aborted.
+    try testing.expectError(error.MissingMessage, fresh.advance());
+    try testing.expectEqual(@as(?u32, 2), fresh.culprit());
+    try testing.expectEqual(Phase.aborted, fresh.phase());
+    try testing.expectError(error.Aborted, fresh.advance());
+    try testing.expectError(error.Aborted, fresh.handle(.{ .new = 2 }, list.items[0].bytes));
+}
+
+test "mutation 2026-11-28: handle refuses a frame without a kind and ids outside the committees" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xEC_5E5A_000B);
+    const random = prng.random();
+    const kg = try tecdsa.signing.testKeygen(allocator, random, 2, 3);
+    defer kg.deinit(allocator);
+    var local = try quickLocal(allocator, random);
+    defer local.deinit(allocator);
+    const ks = kg.key_shares;
+    const dealers = [_]u32{ 1, 2 };
+    const params: Params = .{
+        .old = .{ .t = 2, .n = 3 },
+        .new = .{ .t = 2, .n = 3 },
+        .dealers = &dealers,
+        .group_public_key = ks[0].group_public_key,
+        .old_public_keys = ks[0].public_keys,
+    };
+    var p = try EcdsaReshare.init(allocator, params, "ids", &ks[0], .{ .index = 1, .local = &local }, random);
+    defer p.deinit();
+    var list: std.ArrayList(Outgoing) = .empty;
+    defer {
+        for (list.items) |m| m.deinit(allocator);
+        list.deinit(allocator);
+    }
+    try ecdsa_keygen.pushTagged(&list, allocator, p.tag, .broadcast, .ecdsa_announcement, "x");
+    try ecdsa_keygen.pushTagged(&list, allocator, p.tag, .broadcast, .reshare_broadcast, "x");
+    // The run tag alone: no kind byte.
+    try testing.expectError(error.Malformed, p.handle(.{ .new = 2 }, &p.tag));
+    // New ids 0 and n' + 1, old ids 0 and n + 1.
+    try testing.expectError(error.UnknownSender, p.handle(.{ .new = 0 }, list.items[0].bytes));
+    try testing.expectError(error.UnknownSender, p.handle(.{ .new = 4 }, list.items[0].bytes));
+    try testing.expectError(error.UnknownSender, p.handle(.{ .old = 0 }, list.items[1].bytes));
+    try testing.expectError(error.UnknownSender, p.handle(.{ .old = 4 }, list.items[1].bytes));
+
+    // An old-only process drops a peer's announcement: it is not stored.
+    var old_only = try EcdsaReshare.init(allocator, params, "ids", &ks[1], null, random);
+    defer old_only.deinit();
+    try old_only.start();
+    try old_only.handle(.{ .new = 1 }, list.items[0].bytes);
+    try testing.expect(old_only.announcements[0] == null);
+}
+
+test "mutation 2026-11-28: an honest run raises no complaint; a repeated Πfac or confirmation is a duplicate; a finished process takes no frame" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xEC_5E5A_000C);
+    const random = prng.random();
+    var run: Run = undefined;
+    try run.init(allocator, random, .{ .t = 2, .n = 3 }, "reshare-honest");
+    defer run.deinit(allocator);
+    for (&run.procs) |*x| try x.p.start();
+    var rounds: usize = 0;
+    while (true) : (rounds += 1) {
+        try testing.expect(rounds < 16);
+        // A frame P1 sends to new party 2 this round, to be sent again.
+        var saved: ?[]u8 = null;
+        defer if (saved) |b| allocator.free(b);
+        const ph = run.procs[0].p.phase();
+        for (run.procs[0].p.outbox.items) |m| {
+            const want_kind: wire.Kind = if (ph == .factors) .ecdsa_fac_proof else .ecdsa_confirm;
+            const to_two = switch (m.to) {
+                .broadcast => true,
+                .party => |j| j == 2,
+            };
+            if (to_two and (ph == .factors or ph == .confirm) and kindOf(m.bytes) == want_kind) saved = try allocator.dupe(u8, m.bytes);
+        }
+        _ = try deliver(allocator, &run.procs, null);
+        if (saved) |b| try testing.expectError(error.DuplicateMessage, run.procs[1].p.handle(run.procs[0].m, b));
+        // A complaint or a defense in a round it does not belong to is refused by THIS machine's phase,
+        // also where an inner dealer or receiver (advanced earlier or finished) would answer differently.
+        if (ph == .shares or ph == .confirm) {
+            var odd: std.ArrayList(Outgoing) = .empty;
+            defer {
+                for (odd.items) |m| m.deinit(allocator);
+                odd.deinit(allocator);
+            }
+            try ecdsa_keygen.pushTagged(&odd, allocator, run.procs[1].p.tag, .broadcast, .reshare_complaint, "x");
+            try ecdsa_keygen.pushTagged(&odd, allocator, run.procs[1].p.tag, .broadcast, .reshare_defense, "x");
+            if (ph == .shares) {
+                // The old-only process has started dealing: its dealer would take the complaint.
+                try testing.expectError(error.WrongRound, run.procs[2].p.handle(.{ .new = 1 }, odd.items[0].bytes));
+            } else {
+                // Everyone's receiver is finished.
+                try testing.expectError(error.WrongRound, run.procs[1].p.handle(.{ .new = 1, .old = 1 }, odd.items[0].bytes));
+                try testing.expectError(error.WrongRound, run.procs[1].p.handle(.{ .new = 1, .old = 1 }, odd.items[1].bytes));
+            }
+        }
+        if (ph == .confirm) {
+            for (&run.procs) |*x| try x.p.advance();
+            // Done: the process takes no more frames.
+            try testing.expectError(error.Finished, run.procs[0].p.handle(run.procs[1].m, saved.?));
+            break;
+        }
+        for (&run.procs) |*x| try x.p.advance();
+        for (run.procs) |x| for (x.p.outbox.items) |m| try testing.expect(kindOf(m.bytes) != .reshare_complaint);
+    }
+}
+
+test "mutation 2026-11-28: an old table that reuses a modulus or message key of a new party: StaleAuxMaterial at start (own) and at advance (a peer, named)" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xEC_5E5A_0008);
+    const random = prng.random();
+    const kg = try tecdsa.signing.testKeygen(allocator, random, 2, 3);
+    defer kg.deinit(allocator);
+    var locals: [3]aux_info.LocalAux = undefined;
+    var made: usize = 0;
+    defer for (locals[0..made]) |*l| l.deinit(allocator);
+    while (made < 3) : (made += 1) locals[made] = try quickLocal(allocator, random);
+    const ks = kg.key_shares;
+    const dealers = [_]u32{ 1, 2 };
+    const clean: Params = .{
+        .old = .{ .t = 2, .n = 3 },
+        .new = .{ .t = 2, .n = 3 },
+        .dealers = &dealers,
+        .group_public_key = ks[0].group_public_key,
+        .old_public_keys = ks[0].public_keys,
+    };
+    // Old entry 1 carries new party 1's message key, old entry 2 new party 2's.
+    var ctx: [ecdsa_keygen.EcdsaKeygen.ctx_max]u8 = undefined;
+    const sid = "stale";
+    var tag_probe = try EcdsaReshare.init(allocator, clean, sid, null, .{ .index = 1, .local = &locals[0] }, random);
+    defer tag_probe.deinit();
+    const a1 = try locals[0].announce(allocator, tag_probe.context(&ctx, 1), random);
+    const a2 = try locals[1].announce(allocator, tag_probe.context(&ctx, 2), random);
+    const table = try allocator.dupe(tecdsa.PartyPublicKeys, ks[0].public_keys.entries);
+    defer allocator.free(table);
+    table[0].message_key = a1.message_key;
+    table[1].message_key = a2.message_key;
+    var stale = clean;
+    stale.old_public_keys = .{ .entries = table };
+
+    // Own material reused: refused at start.
+    var p1 = try EcdsaReshare.init(allocator, stale, sid, null, .{ .index = 1, .local = &locals[0] }, random);
+    defer p1.deinit();
+    try testing.expectError(error.StaleAuxMaterial, p1.start());
+
+    // A peer's reused: new 3 (clean table, valid announcement) sees new 2's... new 2 sits in a clean run; new 3 holds the stale table.
+    var p2 = try EcdsaReshare.init(allocator, clean, sid, null, .{ .index = 2, .local = &locals[1] }, random);
+    defer p2.deinit();
+    var p1c = try EcdsaReshare.init(allocator, clean, sid, null, .{ .index = 1, .local = &locals[0] }, random);
+    defer p1c.deinit();
+    var p3 = try EcdsaReshare.init(allocator, stale, sid, null, .{ .index = 3, .local = &locals[2] }, random);
+    defer p3.deinit();
+    try p1c.start();
+    try p2.start();
+    try p3.start();
+    for ([_]*EcdsaReshare{ &p1c, &p2 }, [_]Member{ .{ .new = 1 }, .{ .new = 2 } }) |src, who| {
+        const msgs = try src.takeOutgoing();
+        defer wire.freeOutgoing(allocator, msgs);
+        try p3.handle(who, msgs[0].bytes);
+    }
+    try testing.expectError(error.StaleAuxMaterial, p3.advance());
+    try testing.expectEqual(@as(?u32, 1), p3.culprit());
+}
+
+fn flipAnnouncementOf2(from: Member, _: Member, bytes: []u8) bool {
+    if (from.new != null and from.new.? == 2 and kindOf(bytes) == .ecdsa_announcement) bytes[bytes.len / 2] ^= 1;
+    return true;
+}
+
+fn dropFacOf2(from: Member, _: Member, bytes: []u8) bool {
+    return !(from.new != null and from.new.? == 2 and kindOf(bytes) == .ecdsa_fac_proof);
+}
+
+fn flipFacOf2(from: Member, _: Member, bytes: []u8) bool {
+    if (from.new != null and from.new.? == 2 and kindOf(bytes) == .ecdsa_fac_proof) bytes[bytes.len - 1] ^= 1;
+    return true;
+}
+
+fn dropConfirmOf3(from: Member, _: Member, bytes: []u8) bool {
+    return !(from.new != null and from.new.? == 3 and kindOf(bytes) == .ecdsa_confirm);
+}
+
+fn flipShareOf3To1(from: Member, to: Member, bytes: []u8) bool {
+    if (from.old != null and from.old.? == 3 and kindOf(bytes) == .reshare_share and to.new != null and to.new.? == 1) bytes[bytes.len - 1] ^= 1;
+    return true;
+}
+
+/// Start everyone and run rounds under `filter` until the phase is `goal`, then deliver that round's frames.
+fn driveTo(allocator: std.mem.Allocator, run: *Run, filter: ?Filter, goal: Phase) !void {
+    for (&run.procs) |*x| try x.p.start();
+    while (run.procs[0].p.phase() != goal) {
+        _ = try deliver(allocator, &run.procs, filter);
+        for (&run.procs) |*x| try x.p.advance();
+    }
+    _ = try deliver(allocator, &run.procs, filter);
+}
+
+/// Every NEW party but the culprit refuses to close the round (with `want`, or any error when null) and names the culprit.
+fn expectNewPartiesAbort(run: *Run, want: ?anyerror, culprit: u32) !void {
+    for (&run.procs) |*x| {
+        if (x.m.new == null or x.m.new.? == culprit) continue;
+        if (want) |w| try testing.expectError(w, x.p.advance()) else try testing.expect(std.meta.isError(x.p.advance()));
+        try testing.expectEqual(@as(?u32, culprit), x.p.culprit());
+        try testing.expectEqual(Phase.aborted, x.p.phase());
+    }
+}
+
+test "mutation 2026-11-28: a bad or missing announcement, Πfac or confirmation aborts the new parties and names the sender" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xEC_5E5A_0009);
+    const random = prng.random();
+    // A flipped announcement is refused at `handle` (then it is a missing one) or fails its proofs.
+    const cases = [_]struct { filter: Filter, goal: Phase, err: ?anyerror, culprit: u32 }{
+        .{ .filter = flipAnnouncementOf2, .goal = .announce, .err = null, .culprit = 2 },
+        .{ .filter = dropFacOf2, .goal = .factors, .err = error.MissingMessage, .culprit = 2 },
+        .{ .filter = flipFacOf2, .goal = .factors, .err = null, .culprit = 2 },
+        .{ .filter = dropConfirmOf3, .goal = .confirm, .err = error.MissingMessage, .culprit = 3 },
+    };
+    for (cases) |c| {
+        var run: Run = undefined;
+        try run.init(allocator, random, .{ .t = 2, .n = 3 }, "reshare-culprits");
+        defer run.deinit(allocator);
+        try driveTo(allocator, &run, c.filter, c.goal);
+        try expectNewPartiesAbort(&run, c.err, c.culprit);
+    }
+}
+
+test "mutation 2026-11-28: a share the dealer defends is accepted: all three dealers are used, nothing is dropped" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xEC_5E5A_000A);
+    const random = prng.random();
+    var run: Run = undefined;
+    try run.init(allocator, random, .{ .t = 2, .n = 3 }, "reshare-defended");
+    defer run.deinit(allocator);
+    _ = try runAll(allocator, &run.procs, flipShareOf3To1);
+    for (run.procs) |x| if (x.p.receiver) |r| try testing.expectEqual(@as(usize, 3), r.usedDealers().?.len);
+    // Done without taking the shares: `deinit` frees the untaken key shares (their Paillier secret and table).
+    // And a taken share is gone: a second take is refused.
+    var one: tecdsa.KeyShare = undefined;
+    try testing.expect(run.procs[0].p.takeKeyShare(&one));
+    one.paillier_secret.deinit();
+    allocator.free(one.public_keys.entries);
+    var again: tecdsa.KeyShare = undefined;
+    try testing.expect(!run.procs[0].p.takeKeyShare(&again));
+}
+
+test "mutation 2026-11-28: deinit of an untaken share wipes its secrets from the process's memory (ReleaseFast, scanning the struct)" {
+    // Safe builds write 0xaa over `self.* = undefined`, which would hide a missing wipe.
+    const mode = @import("builtin").mode;
+    if (mode == .debug or mode == .safe) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xEC_5E5A_000D);
+    const random = prng.random();
+    var run: Run = undefined;
+    try run.init(allocator, random, .{ .t = 2, .n = 3 }, "reshare-deinit");
+    defer run.deinit(allocator);
+    _ = try runAll(allocator, &run.procs, null);
+    // P1 is `.done` and its share is NOT taken.
+    const x = &run.procs[0].p;
+    const sh = x.share.?;
+    try testing.expect(sh.paillier_secret.crt != null);
+    const crt = sh.paillier_secret.crt.?;
+    const needles = [_][]const u8{
+        std.mem.asBytes(&sh.secret_share),
+        &sh.message_seed,
+        std.mem.asBytes(&sh.paillier_secret.lambda),
+        std.mem.asBytes(&sh.paillier_secret.mu),
+        std.mem.asBytes(&crt),
+    };
+    // Positive control: before deinit every needle is in the process's own memory.
+    for (needles) |n| try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(x), n) != null);
+    x.deinit();
+    for (needles, 0..) |n, i| {
+        testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, std.mem.asBytes(x), n)) catch |e| {
+            std.debug.print("needle {d} (0 secret_share, 1 message_seed, 2 lambda, 3 mu, 4 crt) survived deinit\n", .{i});
+            return e;
+        };
+    }
+    // The other processes are released as usual; `x` already was.
+    for (run.procs[1..]) |*p| p.p.deinit();
+    run.inited = 0;
+}
