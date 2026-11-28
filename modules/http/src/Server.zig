@@ -4777,6 +4777,16 @@ pub const ResponseWriter = struct {
         return rw.sent_head;
     }
 
+    /// `flush`, but the head goes out even with no body byte buffered (Go's
+    /// `http.Flusher.Flush`): a held or streamed response (SSE, long-poll)
+    /// whose client should see the status before the first event. Picks the
+    /// streaming framing as the first drain would (chunked unless a length
+    /// was declared). Set the status and headers first.
+    pub fn commitHead(rw: *ResponseWriter) Writer.Error!void {
+        if (!rw.sent_head and rw.body == .buffering) try rw.beginStreaming();
+        try rw.flush();
+    }
+
     /// Hand the response back to the embedder with its framing left OPEN —
     /// the handler returns, and the response is not ended.
     ///

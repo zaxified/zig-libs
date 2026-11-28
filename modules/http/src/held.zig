@@ -356,8 +356,9 @@ pub const Hold = struct {
         WriteFailed,
     };
 
-    /// Commit the response head (status and headers must be set: this
-    /// flushes) and start holding. Socket-free (`serveStream` without a
+    /// Commit the response head (status and headers must be set: the head
+    /// is on the wire when this returns, `ResponseWriter.commitHead`) and
+    /// start holding. Socket-free (`serveStream` without a
     /// socket, a test, `router`'s in-memory runs) the response is held with
     /// no peer detection. Lifts `response_timeout_ms` for this response
     /// (Go needs `ResponseController.SetWriteDeadline` for that); the
@@ -395,7 +396,10 @@ pub const Hold = struct {
         };
         h.source = src;
         errdefer h.detach();
-        rw.flush() catch return error.WriteFailed;
+        // `commitHead`, not `flush`: a flush with nothing buffered leaves the
+        // head unsent until the first `send` (an SSE client's `onopen` would
+        // wait for the first event).
+        rw.commitHead() catch return error.WriteFailed;
         h.last_send_ms.store(monoMs(), .monotonic);
     }
 
@@ -1079,4 +1083,33 @@ test "Hold: feeders racing end never touch the owner's eventfd or storage after 
         closeFd(pfd);
     }
     try testing.expectEqual(@as(u32, 0), stray);
+}
+
+fn pollReadable(fd: linux.fd_t, ms: i32) bool {
+    var fds = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    const rc = linux.poll(&fds, 1, ms);
+    return linux.errno(rc) == .SUCCESS and rc == 1 and fds[0].revents & linux.POLL.IN != 0;
+}
+
+test "Hold.begin commits the head: it is on the wire before any send (delta mutation 2026-11-28 finding)" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var probe: Probe = .{ .io = threaded.io() };
+    var f: Fixture = undefined;
+    if (!try f.start(&probe, .{ .handler = Probe.handler })) return;
+    defer f.stop();
+    const io = probe.io;
+    const stream = try f.server.boundAddress().connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    try writeAll(io, stream, "GET /hold HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    const h = try probe.waitHold();
+    const fd = stream.socket.handle;
+    // Before the fix nothing arrived until the first send or heartbeat.
+    try testing.expect(pollReadable(fd, 2000));
+    var head: [256]u8 = undefined;
+    const n = linux.read(fd, &head, head.len);
+    try testing.expect(linux.errno(n) == .SUCCESS and n > 12);
+    try testing.expect(std.mem.startsWith(u8, head[0..n], "HTTP/1.1 200"));
+    h.finish();
+    try testing.expectEqual(Hold.End.finished, try probe.waitEnd());
 }
