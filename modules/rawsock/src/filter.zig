@@ -1197,14 +1197,13 @@ const Parser = struct {
     /// The one stand-in node every leaf past the cap returns.
     cap_node: ?*const Node = null,
     opts: Options = .{},
-    /// A `vlan` primitive was seen, and how many leaves it made.
+    /// A `vlan` primitive was seen.
     saw_vlan: bool = false,
     /// Added to every link-relative offset: 4 per `vlan` seen so far (libpcap
     /// shifts the primitives that FOLLOW it), 2 for SLL, -14 for raw IP.
     shift: i32 = 0,
     /// A non-contiguous `net A mask M` mask, for the one primitive being built.
     mask_override: ?u32 = null,
-    vlan_leaves: usize = 0,
     /// Run-time form of the ancillary `vlan` (see `compileOpts`): the first
     /// `vlan` is a `.vlan_live` node and the primitives after it load through
     /// the shift in M[0].
@@ -1522,7 +1521,6 @@ const Parser = struct {
     fn vlan(p: *Parser) CompileError!*const Node {
         try p.ethernetOnly();
         if (p.in_mpls or p.in_pppoes or p.geneve) return error.UnsupportedExpression; // libpcap: "no VLAN match after MPLS"
-        const before = p.leaves;
         var id: ?u16 = null;
         if (try p.lex.peek()) |nxt| if (parseNum(u16, nxt) != null) {
             _ = try p.lex.next();
@@ -1548,7 +1546,6 @@ const Parser = struct {
         var inpkt = try p.both(.@"or", t8100, try p.both(.@"or", t88a8, t9100));
         if (id) |v| inpkt = try p.both(.@"and", inpkt, try p.t(.{ .size = .h, .off = 14, .mask = 0xfff, .k = v }));
         p.saw_vlan = true;
-        p.vlan_leaves += p.leaves - before;
         // libpcap shifts the primitives that follow by the tag's four bytes.
         p.shift += 4;
         return inpkt;
