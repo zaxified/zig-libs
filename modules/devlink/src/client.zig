@@ -144,749 +144,762 @@ pub const Reply = struct {
 // ── the command socket ─────────────────────────────────────────────────────
 
 /// devlink control client. One instance per thread/loop; no shared state.
-pub const Devlink = struct {
-    sock: genl.Socket,
-    /// The dynamically resolved `devlink` message-type id (0x19 on the
-    /// development machine — never hardcode it).
-    family_id: u16,
+pub const Devlink = Client(genl.Socket);
 
-    /// Open a `NETLINK_GENERIC` socket and resolve the devlink family.
-    /// `error.FamilyNotFound` means a kernel built without `CONFIG_NET_DEVLINK`
-    /// — which is rare; a kernel *with* it registers the family even when no
-    /// driver has created an instance, and answers every dump empty.
-    pub fn open(gpa: std.mem.Allocator) OpenError!Devlink {
-        var sock = try genl.Socket.open(gpa);
-        errdefer sock.close();
-        const family_id = try sock.resolveFamily(uapi.family_name);
-        return .{ .sock = sock, .family_id = family_id };
-    }
+/// `Devlink`'s body over any transport shaped like `genl.Socket` for what a
+/// method touches (`gpa`, `portid`, `ext_ack_buf`/`ext_ack_len`, `nextSeq`,
+/// `send`, `recvDatagram`, ...). Not public: the one instance is `Devlink`; a
+/// test instantiates it over a socket that replays scripted replies, so the
+/// reply checks of every command method run offline (mutation 2026-11-28:
+/// seven of them were reachable only through a kernel with a devlink port).
+fn Client(comptime Sock: type) type {
+    return struct {
+        const Self = @This();
+        const Walk = WalkOf(Self);
 
-    pub fn close(cl: *Devlink) void {
-        cl.sock.close();
-        cl.* = undefined;
-    }
+        sock: Sock,
+        /// The dynamically resolved `devlink` message-type id (0x19 on the
+        /// development machine — never hardcode it).
+        family_id: u16,
 
-    pub fn allocator(cl: *Devlink) std.mem.Allocator {
-        return cl.sock.gpa;
-    }
-
-    /// The kernel's own explanation of the most recent rejection
-    /// (`NLMSGERR_ATTR_MSG`), or null when it attached none. Valid until the
-    /// next request on this client. The buffer belongs to the shared netlink
-    /// transport; this module keeps no copy of its own.
-    pub fn lastErrorMessage(cl: *const Devlink) ?[]const u8 {
-        const s = cl.sock.lastErrorMessage();
-        return if (s.len == 0) null else s;
-    }
-
-    // ── devices ────────────────────────────────────────────────────────────
-
-    /// `DEVLINK_CMD_GET` (dump) — every registered devlink instance.
-    /// Unprivileged. **An empty slice is the normal answer** on a machine
-    /// without a SmartNIC or switch ASIC. Free with `gpa.free`.
-    pub fn devices(cl: *Devlink) RequestError![]dev_mod.Device {
-        const gpa = cl.allocator();
-        const seq = cl.startRequest();
-        try cl.sendBuilt(dev_mod.buildDevices(gpa, cl.family_id, seq));
-
-        var out: std.ArrayList(dev_mod.Device) = .empty;
-        errdefer out.deinit(gpa);
-        var walk: Walk = .{ .cl = cl, .seq = seq };
-        while (try walk.next()) |m| {
-            const d = dev_mod.parseDevice(m.attrs) catch return error.MalformedReply;
-            if (!d.handle.isComplete()) continue;
-            try out.append(gpa, d);
+        /// Open a `NETLINK_GENERIC` socket and resolve the devlink family.
+        /// `error.FamilyNotFound` means a kernel built without `CONFIG_NET_DEVLINK`
+        /// — which is rare; a kernel *with* it registers the family even when no
+        /// driver has created an instance, and answers every dump empty.
+        pub fn open(gpa: std.mem.Allocator) OpenError!Self {
+            var sock = try Sock.open(gpa);
+            errdefer sock.close();
+            const family_id = try sock.resolveFamily(uapi.family_name);
+            return .{ .sock = sock, .family_id = family_id };
         }
-        return out.toOwnedSlice(gpa);
-    }
 
-    /// `DEVLINK_CMD_INFO_GET` for one device — driver name, serial numbers and
-    /// the fixed/running/stored firmware versions. Unprivileged. Free with
-    /// `Info.deinit`.
-    pub fn info(cl: *Devlink, h: handle_mod.Handle) RequestError!dev_mod.Info {
-        const gpa = cl.allocator();
-        const seq = cl.startRequest();
-        try cl.sendBuilt(dev_mod.buildInfo(gpa, cl.family_id, seq, h));
-        var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
-        defer reply.deinit(gpa);
-        var out = dev_mod.parseInfo(gpa, reply.attrs) catch |e| return mapParse(e);
-        errdefer out.deinit(gpa);
-        try checkHandleEcho(h, out.handle);
-        return out;
-    }
+        pub fn close(cl: *Self) void {
+            cl.sock.close();
+            cl.* = undefined;
+        }
 
-    // ── ports ──────────────────────────────────────────────────────────────
+        pub fn allocator(cl: *Self) std.mem.Allocator {
+            return cl.sock.gpa;
+        }
 
-    /// `DEVLINK_CMD_PORT_GET` (dump). Unprivileged. `filter` selects one
-    /// device's ports **client-side** — see the note at the top of this file.
-    /// Free with `gpa.free`.
-    pub fn ports(cl: *Devlink, filter: ?handle_mod.Handle) RequestError![]port_mod.Port {
-        const gpa = cl.allocator();
-        if (filter) |h| try validate(h);
-        const seq = cl.startRequest();
-        try cl.sendBuilt(port_mod.buildPorts(gpa, cl.family_id, seq));
+        /// The kernel's own explanation of the most recent rejection
+        /// (`NLMSGERR_ATTR_MSG`), or null when it attached none. Valid until the
+        /// next request on this client. The buffer belongs to the shared netlink
+        /// transport; this module keeps no copy of its own.
+        pub fn lastErrorMessage(cl: *const Self) ?[]const u8 {
+            const s = cl.sock.lastErrorMessage();
+            return if (s.len == 0) null else s;
+        }
 
-        var out: std.ArrayList(port_mod.Port) = .empty;
-        errdefer out.deinit(gpa);
-        var walk: Walk = .{ .cl = cl, .seq = seq };
-        while (try walk.next()) |m| {
-            const p = port_mod.parse(m.attrs) catch return error.MalformedReply;
-            if (!p.handle.isComplete()) continue;
-            if (filter) |h| {
-                if (!p.handle.eql(h)) continue;
+        // ── devices ────────────────────────────────────────────────────────────
+
+        /// `DEVLINK_CMD_GET` (dump) — every registered devlink instance.
+        /// Unprivileged. **An empty slice is the normal answer** on a machine
+        /// without a SmartNIC or switch ASIC. Free with `gpa.free`.
+        pub fn devices(cl: *Self) RequestError![]dev_mod.Device {
+            const gpa = cl.allocator();
+            const seq = cl.startRequest();
+            try cl.sendBuilt(dev_mod.buildDevices(gpa, cl.family_id, seq));
+
+            var out: std.ArrayList(dev_mod.Device) = .empty;
+            errdefer out.deinit(gpa);
+            var walk: Walk = .{ .cl = cl, .seq = seq };
+            while (try walk.next()) |m| {
+                const d = dev_mod.parseDevice(m.attrs) catch return error.MalformedReply;
+                if (!d.handle.isComplete()) continue;
+                try out.append(gpa, d);
             }
-            try out.append(gpa, p);
+            return out.toOwnedSlice(gpa);
         }
-        return out.toOwnedSlice(gpa);
-    }
 
-    /// `DEVLINK_CMD_PORT_GET` for one port. Unprivileged.
-    pub fn port(cl: *Devlink, p: handle_mod.PortHandle) RequestError!port_mod.Port {
-        const gpa = cl.allocator();
-        const seq = cl.startRequest();
-        try cl.sendBuilt(port_mod.buildPort(gpa, cl.family_id, seq, p));
-
-        var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
-        defer reply.deinit(gpa);
-        const out = port_mod.parse(reply.attrs) catch return error.MalformedReply;
-        try checkPortHandleEcho(p, out.handle, out.index);
-        return out;
-    }
-
-    /// `DEVLINK_CMD_PORT_SET` — change a port's type. Needs **CAP_NET_ADMIN**.
-    pub fn setPortType(
-        cl: *Devlink,
-        p: handle_mod.PortHandle,
-        t: uapi.PortType,
-    ) RequestError!void {
-        const seq = cl.startRequest();
-        return cl.sendAndAck(seq, port_mod.buildSetPortType(cl.allocator(), cl.family_id, seq, p, t));
-    }
-
-    /// `DEVLINK_CMD_PORT_SPLIT` — split a port into `count` lanes. Needs
-    /// **CAP_NET_ADMIN**, and only works on a port with `splittable` set.
-    pub fn splitPort(cl: *Devlink, p: handle_mod.PortHandle, count: u32) RequestError!void {
-        const seq = cl.startRequest();
-        return cl.sendAndAck(seq, port_mod.buildSplitPort(cl.allocator(), cl.family_id, seq, p, count));
-    }
-
-    /// `DEVLINK_CMD_PORT_UNSPLIT` — undo a split. Needs **CAP_NET_ADMIN**.
-    pub fn unsplitPort(cl: *Devlink, p: handle_mod.PortHandle) RequestError!void {
-        const seq = cl.startRequest();
-        return cl.sendAndAck(seq, port_mod.buildUnsplitPort(cl.allocator(), cl.family_id, seq, p));
-    }
-
-    /// `DEVLINK_CMD_PORT_SET` with a function nest — change a subfunction's or VF's hardware address, state,
-    /// capabilities or IO event queues. Needs **CAP_NET_ADMIN**.
-    pub fn setPortFunction(cl: *Devlink, p: handle_mod.PortHandle, f: port_mod.FunctionSet) RequestError!void {
-        const seq = cl.startRequest();
-        return cl.sendAndAck(seq, port_mod.buildSetPortFunction(cl.allocator(), cl.family_id, seq, p, f));
-    }
-
-    /// `DEVLINK_CMD_PORT_NEW` — create a subfunction port; returns it as the kernel reports it. Needs
-    /// **CAP_NET_ADMIN** and a driver that supports subfunctions.
-    pub fn newPort(cl: *Devlink, h: handle_mod.Handle, n: port_mod.NewPort) RequestError!port_mod.Port {
-        const gpa = cl.allocator();
-        try validate(h);
-        const seq = cl.startRequest();
-        try cl.sendBuilt(port_mod.buildNewPort(gpa, cl.family_id, seq, h, n));
-        var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
-        defer reply.deinit(gpa);
-        const out = port_mod.parse(reply.attrs) catch return error.MalformedReply;
-        try checkHandleEcho(h, out.handle);
-        return out;
-    }
-
-    /// `DEVLINK_CMD_PORT_DEL` — delete a subfunction port (inactive and detached). Needs **CAP_NET_ADMIN**.
-    pub fn delPort(cl: *Devlink, p: handle_mod.PortHandle) RequestError!void {
-        const seq = cl.startRequest();
-        return cl.sendAndAck(seq, port_mod.buildDelPort(cl.allocator(), cl.family_id, seq, p));
-    }
-
-    // ── parameters ─────────────────────────────────────────────────────────
-
-    /// `DEVLINK_CMD_PORT_PARAM_GET` (dump) — the per-port parameters. Unprivileged. `filter` is applied
-    /// client-side. Free with `param.freeAll`.
-    pub fn portParams(cl: *Devlink, filter: ?handle_mod.Handle) RequestError![]param_mod.Param {
-        const gpa = cl.allocator();
-        if (filter) |h| try validate(h);
-        const seq = cl.startRequest();
-        try cl.sendBuilt(param_mod.buildPortParams(gpa, cl.family_id, seq));
-
-        var out: std.ArrayList(param_mod.Param) = .empty;
-        errdefer {
-            for (out.items) |*p| p.deinit(gpa);
-            out.deinit(gpa);
+        /// `DEVLINK_CMD_INFO_GET` for one device — driver name, serial numbers and
+        /// the fixed/running/stored firmware versions. Unprivileged. Free with
+        /// `Info.deinit`.
+        pub fn info(cl: *Self, h: handle_mod.Handle) RequestError!dev_mod.Info {
+            const gpa = cl.allocator();
+            const seq = cl.startRequest();
+            try cl.sendBuilt(dev_mod.buildInfo(gpa, cl.family_id, seq, h));
+            var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
+            defer reply.deinit(gpa);
+            var out = dev_mod.parseInfo(gpa, reply.attrs) catch |e| return mapParse(e);
+            errdefer out.deinit(gpa);
+            try checkHandleEcho(h, out.handle);
+            return out;
         }
-        var walk: Walk = .{ .cl = cl, .seq = seq };
-        while (try walk.next()) |m| {
-            var p = param_mod.parse(gpa, m.attrs) catch |e| return mapParse(e);
-            if (p.name_len == 0 or !p.handle.isComplete()) {
-                p.deinit(gpa);
-                continue;
+
+        // ── ports ──────────────────────────────────────────────────────────────
+
+        /// `DEVLINK_CMD_PORT_GET` (dump). Unprivileged. `filter` selects one
+        /// device's ports **client-side** — see the note at the top of this file.
+        /// Free with `gpa.free`.
+        pub fn ports(cl: *Self, filter: ?handle_mod.Handle) RequestError![]port_mod.Port {
+            const gpa = cl.allocator();
+            if (filter) |h| try validate(h);
+            const seq = cl.startRequest();
+            try cl.sendBuilt(port_mod.buildPorts(gpa, cl.family_id, seq));
+
+            var out: std.ArrayList(port_mod.Port) = .empty;
+            errdefer out.deinit(gpa);
+            var walk: Walk = .{ .cl = cl, .seq = seq };
+            while (try walk.next()) |m| {
+                const p = port_mod.parse(m.attrs) catch return error.MalformedReply;
+                if (!p.handle.isComplete()) continue;
+                if (filter) |h| {
+                    if (!p.handle.eql(h)) continue;
+                }
+                try out.append(gpa, p);
             }
-            if (filter) |h| if (!p.handle.eql(h)) {
-                p.deinit(gpa);
-                continue;
-            };
-            out.append(gpa, p) catch |e| {
-                p.deinit(gpa);
-                return e;
-            };
+            return out.toOwnedSlice(gpa);
         }
-        return out.toOwnedSlice(gpa);
-    }
 
-    /// `DEVLINK_CMD_PORT_PARAM_GET` for one named parameter of one port. Unprivileged. Free with `Param.deinit`.
-    pub fn portParam(cl: *Devlink, p: handle_mod.PortHandle, name: []const u8) RequestError!param_mod.Param {
-        const gpa = cl.allocator();
-        const seq = cl.startRequest();
-        try cl.sendBuilt(param_mod.buildPortParam(gpa, cl.family_id, seq, p, name));
+        /// `DEVLINK_CMD_PORT_GET` for one port. Unprivileged.
+        pub fn port(cl: *Self, p: handle_mod.PortHandle) RequestError!port_mod.Port {
+            const gpa = cl.allocator();
+            const seq = cl.startRequest();
+            try cl.sendBuilt(port_mod.buildPort(gpa, cl.family_id, seq, p));
 
-        var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
-        defer reply.deinit(gpa);
-        var out = param_mod.parse(gpa, reply.attrs) catch |e| return mapParse(e);
-        errdefer out.deinit(gpa);
-        try checkPortHandleEcho(p, out.handle, out.port_index);
-        if (!std.mem.eql(u8, out.name(), name)) return error.UnexpectedHandle;
-        return out;
-    }
-
-    /// `DEVLINK_CMD_PORT_PARAM_SET`. Needs **CAP_NET_ADMIN**; see `setParam` for the value rules.
-    pub fn setPortParam(
-        cl: *Devlink,
-        p: handle_mod.PortHandle,
-        name: []const u8,
-        cmode: uapi.ParamCmode,
-        value: param_mod.Value,
-    ) RequestError!void {
-        const seq = cl.startRequest();
-        return cl.sendAndAck(seq, param_mod.buildSetPortParam(cl.allocator(), cl.family_id, seq, p, name, cmode, value));
-    }
-
-    /// `DEVLINK_CMD_PARAM_GET` (dump). Unprivileged. `filter` is applied
-    /// client-side. Free with `param.freeAll`.
-    pub fn params(cl: *Devlink, filter: ?handle_mod.Handle) RequestError![]param_mod.Param {
-        const gpa = cl.allocator();
-        if (filter) |h| try validate(h);
-        const seq = cl.startRequest();
-        try cl.sendBuilt(param_mod.buildParams(gpa, cl.family_id, seq));
-
-        var out: std.ArrayList(param_mod.Param) = .empty;
-        errdefer {
-            for (out.items) |*p| p.deinit(gpa);
-            out.deinit(gpa);
+            var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
+            defer reply.deinit(gpa);
+            const out = port_mod.parse(reply.attrs) catch return error.MalformedReply;
+            try checkPortHandleEcho(p, out.handle, out.index);
+            return out;
         }
-        var walk: Walk = .{ .cl = cl, .seq = seq };
-        while (try walk.next()) |m| {
-            var p = param_mod.parse(gpa, m.attrs) catch |e| return mapParse(e);
-            const keep = p.name_len != 0 and p.handle.isComplete() and
-                (filter == null or p.handle.eql(filter.?));
-            if (!keep) {
-                p.deinit(gpa);
-                continue;
+
+        /// `DEVLINK_CMD_PORT_SET` — change a port's type. Needs **CAP_NET_ADMIN**.
+        pub fn setPortType(
+            cl: *Self,
+            p: handle_mod.PortHandle,
+            t: uapi.PortType,
+        ) RequestError!void {
+            const seq = cl.startRequest();
+            return cl.sendAndAck(seq, port_mod.buildSetPortType(cl.allocator(), cl.family_id, seq, p, t));
+        }
+
+        /// `DEVLINK_CMD_PORT_SPLIT` — split a port into `count` lanes. Needs
+        /// **CAP_NET_ADMIN**, and only works on a port with `splittable` set.
+        pub fn splitPort(cl: *Self, p: handle_mod.PortHandle, count: u32) RequestError!void {
+            const seq = cl.startRequest();
+            return cl.sendAndAck(seq, port_mod.buildSplitPort(cl.allocator(), cl.family_id, seq, p, count));
+        }
+
+        /// `DEVLINK_CMD_PORT_UNSPLIT` — undo a split. Needs **CAP_NET_ADMIN**.
+        pub fn unsplitPort(cl: *Self, p: handle_mod.PortHandle) RequestError!void {
+            const seq = cl.startRequest();
+            return cl.sendAndAck(seq, port_mod.buildUnsplitPort(cl.allocator(), cl.family_id, seq, p));
+        }
+
+        /// `DEVLINK_CMD_PORT_SET` with a function nest — change a subfunction's or VF's hardware address, state,
+        /// capabilities or IO event queues. Needs **CAP_NET_ADMIN**.
+        pub fn setPortFunction(cl: *Self, p: handle_mod.PortHandle, f: port_mod.FunctionSet) RequestError!void {
+            const seq = cl.startRequest();
+            return cl.sendAndAck(seq, port_mod.buildSetPortFunction(cl.allocator(), cl.family_id, seq, p, f));
+        }
+
+        /// `DEVLINK_CMD_PORT_NEW` — create a subfunction port; returns it as the kernel reports it. Needs
+        /// **CAP_NET_ADMIN** and a driver that supports subfunctions.
+        pub fn newPort(cl: *Self, h: handle_mod.Handle, n: port_mod.NewPort) RequestError!port_mod.Port {
+            const gpa = cl.allocator();
+            try validate(h);
+            const seq = cl.startRequest();
+            try cl.sendBuilt(port_mod.buildNewPort(gpa, cl.family_id, seq, h, n));
+            var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
+            defer reply.deinit(gpa);
+            const out = port_mod.parse(reply.attrs) catch return error.MalformedReply;
+            try checkHandleEcho(h, out.handle);
+            return out;
+        }
+
+        /// `DEVLINK_CMD_PORT_DEL` — delete a subfunction port (inactive and detached). Needs **CAP_NET_ADMIN**.
+        pub fn delPort(cl: *Self, p: handle_mod.PortHandle) RequestError!void {
+            const seq = cl.startRequest();
+            return cl.sendAndAck(seq, port_mod.buildDelPort(cl.allocator(), cl.family_id, seq, p));
+        }
+
+        // ── parameters ─────────────────────────────────────────────────────────
+
+        /// `DEVLINK_CMD_PORT_PARAM_GET` (dump) — the per-port parameters. Unprivileged. `filter` is applied
+        /// client-side. Free with `param.freeAll`.
+        pub fn portParams(cl: *Self, filter: ?handle_mod.Handle) RequestError![]param_mod.Param {
+            const gpa = cl.allocator();
+            if (filter) |h| try validate(h);
+            const seq = cl.startRequest();
+            try cl.sendBuilt(param_mod.buildPortParams(gpa, cl.family_id, seq));
+
+            var out: std.ArrayList(param_mod.Param) = .empty;
+            errdefer {
+                for (out.items) |*p| p.deinit(gpa);
+                out.deinit(gpa);
             }
-            errdefer p.deinit(gpa);
-            try out.append(gpa, p);
-        }
-        return out.toOwnedSlice(gpa);
-    }
-
-    /// `DEVLINK_CMD_PARAM_GET` for one named parameter. Unprivileged.
-    /// Free with `Param.deinit`.
-    pub fn param(
-        cl: *Devlink,
-        h: handle_mod.Handle,
-        name: []const u8,
-    ) RequestError!param_mod.Param {
-        const gpa = cl.allocator();
-        const seq = cl.startRequest();
-        try cl.sendBuilt(param_mod.buildParam(gpa, cl.family_id, seq, h, name));
-
-        var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
-        defer reply.deinit(gpa);
-        var out = param_mod.parse(gpa, reply.attrs) catch |e| return mapParse(e);
-        errdefer out.deinit(gpa);
-        try checkHandleEcho(h, out.handle);
-        if (!std.mem.eql(u8, out.name(), name)) return error.UnexpectedHandle;
-        return out;
-    }
-
-    /// `DEVLINK_CMD_PARAM_SET`. Needs **CAP_NET_ADMIN**.
-    ///
-    /// The `PARAM_TYPE` on the wire is derived from `value`, so it cannot
-    /// disagree with the width of the data — but it *can* disagree with what
-    /// the driver declared, and the kernel answers EINVAL when it does. Read
-    /// the parameter first if the type is not known statically.
-    pub fn setParam(
-        cl: *Devlink,
-        h: handle_mod.Handle,
-        name: []const u8,
-        cmode: uapi.ParamCmode,
-        value: param_mod.Value,
-    ) RequestError!void {
-        const seq = cl.startRequest();
-        return cl.sendAndAck(seq, param_mod.buildSetParam(
-            cl.allocator(),
-            cl.family_id,
-            seq,
-            h,
-            name,
-            cmode,
-            value,
-        ));
-    }
-
-    // ── resources ──────────────────────────────────────────────────────────
-
-    /// `DEVLINK_CMD_RESOURCE_DUMP` — the device's recursive resource tree.
-    /// Unprivileged. Free with `Resources.deinit`.
-    ///
-    /// Despite the name this is a `doit`, not a netlink dump: the whole tree
-    /// arrives in one message.
-    pub fn resources(cl: *Devlink, h: handle_mod.Handle) RequestError!resource_mod.Resources {
-        const gpa = cl.allocator();
-        const seq = cl.startRequest();
-        try cl.sendBuilt(resource_mod.buildResources(gpa, cl.family_id, seq, h));
-        var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
-        defer reply.deinit(gpa);
-        var out = resource_mod.parse(gpa, reply.attrs) catch |e| return mapParse(e);
-        errdefer out.deinit(gpa);
-        try checkHandleEcho(h, out.handle);
-        return out;
-    }
-
-    /// `DEVLINK_CMD_RESOURCE_SET` — request a new size for one resource.
-    /// Needs **CAP_NET_ADMIN**; takes effect at the next `devlink dev reload`.
-    pub fn setResourceSize(
-        cl: *Devlink,
-        h: handle_mod.Handle,
-        resource_id: u64,
-        size: u64,
-    ) RequestError!void {
-        const seq = cl.startRequest();
-        return cl.sendAndAck(seq, resource_mod.buildSetResourceSize(
-            cl.allocator(),
-            cl.family_id,
-            seq,
-            h,
-            resource_id,
-            size,
-        ));
-    }
-
-    // ── regions ────────────────────────────────────────────────────────────
-
-    /// `DEVLINK_CMD_REGION_GET` (dump). Unprivileged. `filter` is applied
-    /// client-side. Free with `gpa.free`.
-    pub fn regions(cl: *Devlink, filter: ?handle_mod.Handle) RequestError![]region_mod.Region {
-        const gpa = cl.allocator();
-        if (filter) |h| try validate(h);
-        const seq = cl.startRequest();
-        try cl.sendBuilt(region_mod.buildRegions(gpa, cl.family_id, seq));
-
-        var out: std.ArrayList(region_mod.Region) = .empty;
-        errdefer out.deinit(gpa);
-        var walk: Walk = .{ .cl = cl, .seq = seq };
-        while (try walk.next()) |m| {
-            const r = region_mod.parseRegion(m.attrs) catch return error.MalformedReply;
-            if (r.name_len == 0 or !r.handle.isComplete()) continue;
-            if (filter) |h| {
-                if (!r.handle.eql(h)) continue;
+            var walk: Walk = .{ .cl = cl, .seq = seq };
+            while (try walk.next()) |m| {
+                var p = param_mod.parse(gpa, m.attrs) catch |e| return mapParse(e);
+                if (p.name_len == 0 or !p.handle.isComplete()) {
+                    p.deinit(gpa);
+                    continue;
+                }
+                if (filter) |h| if (!p.handle.eql(h)) {
+                    p.deinit(gpa);
+                    continue;
+                };
+                out.append(gpa, p) catch |e| {
+                    p.deinit(gpa);
+                    return e;
+                };
             }
-            try out.append(gpa, r);
+            return out.toOwnedSlice(gpa);
         }
-        return out.toOwnedSlice(gpa);
-    }
 
-    /// `DEVLINK_CMD_REGION_GET` for one named region. Unprivileged.
-    pub fn region(
-        cl: *Devlink,
-        h: handle_mod.Handle,
-        name: []const u8,
-    ) RequestError!region_mod.Region {
-        const gpa = cl.allocator();
-        const seq = cl.startRequest();
-        try cl.sendBuilt(region_mod.buildRegion(gpa, cl.family_id, seq, h, name));
+        /// `DEVLINK_CMD_PORT_PARAM_GET` for one named parameter of one port. Unprivileged. Free with `Param.deinit`.
+        pub fn portParam(cl: *Self, p: handle_mod.PortHandle, name: []const u8) RequestError!param_mod.Param {
+            const gpa = cl.allocator();
+            const seq = cl.startRequest();
+            try cl.sendBuilt(param_mod.buildPortParam(gpa, cl.family_id, seq, p, name));
 
-        var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
-        defer reply.deinit(gpa);
-        const out = region_mod.parseRegion(reply.attrs) catch return error.MalformedReply;
-        try checkHandleEcho(h, out.handle);
-        if (!std.mem.eql(u8, out.name(), name)) return error.UnexpectedHandle;
-        return out;
-    }
-
-    /// `DEVLINK_CMD_REGION_NEW` — take a snapshot. Needs **CAP_NET_ADMIN**.
-    /// Returns the snapshot's id, which the kernel picks when `snapshot_id` is
-    /// null.
-    pub fn newSnapshot(
-        cl: *Devlink,
-        h: handle_mod.Handle,
-        name: []const u8,
-        snapshot_id: ?u32,
-    ) RequestError!u32 {
-        const gpa = cl.allocator();
-        const seq = cl.startRequest();
-        try cl.sendBuilt(region_mod.buildNewSnapshot(gpa, cl.family_id, seq, h, name, snapshot_id));
-
-        var reply = (try cl.collect(seq)) orelse
-            // No reply message: the kernel acknowledged without echoing the
-            // snapshot. Only an explicitly requested id is knowable then.
-            return snapshot_id orelse error.MalformedReply;
-        defer reply.deinit(gpa);
-        const r = region_mod.parseRegion(reply.attrs) catch return error.MalformedReply;
-        // ⛔ The one single-object method that took the reply's word for it.
-        // Seven siblings call `checkHandleEcho`; this one called neither that
-        // nor a region-name compare, so a reply naming a DIFFERENT device and
-        // a different region handed back its snapshot id — and that id then
-        // selects what `readRegion` reads (audit 2026-09-02; residue of the
-        // 2026-08 F4 fix, which this method was left out of).
-        try checkHandleEcho(h, r.handle);
-        if (!std.mem.eql(u8, r.name(), name)) return error.UnexpectedHandle;
-        if (r.snapshot_count == 0) return snapshot_id orelse error.MalformedReply;
-        return r.snapshot_ids[0];
-    }
-
-    /// `DEVLINK_CMD_REGION_DEL` — drop a snapshot. Needs **CAP_NET_ADMIN**.
-    pub fn delSnapshot(
-        cl: *Devlink,
-        h: handle_mod.Handle,
-        name: []const u8,
-        snapshot_id: u32,
-    ) RequestError!void {
-        const seq = cl.startRequest();
-        return cl.sendAndAck(seq, region_mod.buildDelSnapshot(
-            cl.allocator(),
-            cl.family_id,
-            seq,
-            h,
-            name,
-            snapshot_id,
-        ));
-    }
-
-    /// `DEVLINK_CMD_REGION_READ` — read a window of a region or one of its
-    /// snapshots, reassembling the chunked dump reply by address. Needs
-    /// **CAP_NET_ADMIN**. Free with `Data.deinit`.
-    ///
-    /// A short read is *not* an error: check `Data.isComplete`.
-    pub fn readRegion(
-        cl: *Devlink,
-        h: handle_mod.Handle,
-        req: region_mod.ReadRequest,
-    ) RequestError!region_mod.Data {
-        const gpa = cl.allocator();
-        if (req.length > std.math.maxInt(usize)) return error.InvalidRequest;
-
-        const seq = cl.startRequest();
-        const msg = region_mod.buildReadRegion(gpa, cl.family_id, seq, h, req) catch |e| return mapBuild(e);
-        defer gpa.free(msg);
-
-        var assembler = region_mod.Assembler.init(gpa, req.address, @intCast(req.length)) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidRequest => return error.InvalidRequest,
-        };
-        errdefer assembler.deinit(gpa);
-
-        try cl.send(msg);
-        var walk: Walk = .{ .cl = cl, .seq = seq };
-        while (try walk.next()) |m| {
-            assembler.feed(m.attrs) catch return error.MalformedReply;
+            var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
+            defer reply.deinit(gpa);
+            var out = param_mod.parse(gpa, reply.attrs) catch |e| return mapParse(e);
+            errdefer out.deinit(gpa);
+            try checkPortHandleEcho(p, out.handle, out.port_index);
+            if (!std.mem.eql(u8, out.name(), name)) return error.UnexpectedHandle;
+            return out;
         }
-        return assembler.finish(gpa);
-    }
 
-    // ── health reporters ───────────────────────────────────────────────────
+        /// `DEVLINK_CMD_PORT_PARAM_SET`. Needs **CAP_NET_ADMIN**; see `setParam` for the value rules.
+        pub fn setPortParam(
+            cl: *Self,
+            p: handle_mod.PortHandle,
+            name: []const u8,
+            cmode: uapi.ParamCmode,
+            value: param_mod.Value,
+        ) RequestError!void {
+            const seq = cl.startRequest();
+            return cl.sendAndAck(seq, param_mod.buildSetPortParam(cl.allocator(), cl.family_id, seq, p, name, cmode, value));
+        }
 
-    /// `DEVLINK_CMD_HEALTH_REPORTER_GET` (dump). Unprivileged. `filter` is
-    /// applied client-side. Free with `gpa.free`.
-    pub fn healthReporters(
-        cl: *Devlink,
-        filter: ?handle_mod.Handle,
-    ) RequestError![]health_mod.Reporter {
-        const gpa = cl.allocator();
-        if (filter) |h| try validate(h);
-        const seq = cl.startRequest();
-        try cl.sendBuilt(health_mod.buildHealthReporters(gpa, cl.family_id, seq));
+        /// `DEVLINK_CMD_PARAM_GET` (dump). Unprivileged. `filter` is applied
+        /// client-side. Free with `param.freeAll`.
+        pub fn params(cl: *Self, filter: ?handle_mod.Handle) RequestError![]param_mod.Param {
+            const gpa = cl.allocator();
+            if (filter) |h| try validate(h);
+            const seq = cl.startRequest();
+            try cl.sendBuilt(param_mod.buildParams(gpa, cl.family_id, seq));
 
-        var out: std.ArrayList(health_mod.Reporter) = .empty;
-        errdefer out.deinit(gpa);
-        var walk: Walk = .{ .cl = cl, .seq = seq };
-        while (try walk.next()) |m| {
-            const r = health_mod.parse(m.attrs) catch return error.MalformedReply;
-            if (r.name_len == 0 or !r.handle.isComplete()) continue;
-            if (filter) |h| {
-                if (!r.handle.eql(h)) continue;
+            var out: std.ArrayList(param_mod.Param) = .empty;
+            errdefer {
+                for (out.items) |*p| p.deinit(gpa);
+                out.deinit(gpa);
             }
-            try out.append(gpa, r);
+            var walk: Walk = .{ .cl = cl, .seq = seq };
+            while (try walk.next()) |m| {
+                var p = param_mod.parse(gpa, m.attrs) catch |e| return mapParse(e);
+                const keep = p.name_len != 0 and p.handle.isComplete() and
+                    (filter == null or p.handle.eql(filter.?));
+                if (!keep) {
+                    p.deinit(gpa);
+                    continue;
+                }
+                errdefer p.deinit(gpa);
+                try out.append(gpa, p);
+            }
+            return out.toOwnedSlice(gpa);
         }
-        return out.toOwnedSlice(gpa);
-    }
 
-    /// `DEVLINK_CMD_HEALTH_REPORTER_GET` for one named reporter.
-    /// Unprivileged.
-    pub fn healthReporter(
-        cl: *Devlink,
-        h: handle_mod.Handle,
-        name: []const u8,
-    ) RequestError!health_mod.Reporter {
-        const gpa = cl.allocator();
-        const seq = cl.startRequest();
-        try cl.sendBuilt(health_mod.buildHealthReporter(gpa, cl.family_id, seq, h, name));
+        /// `DEVLINK_CMD_PARAM_GET` for one named parameter. Unprivileged.
+        /// Free with `Param.deinit`.
+        pub fn param(
+            cl: *Self,
+            h: handle_mod.Handle,
+            name: []const u8,
+        ) RequestError!param_mod.Param {
+            const gpa = cl.allocator();
+            const seq = cl.startRequest();
+            try cl.sendBuilt(param_mod.buildParam(gpa, cl.family_id, seq, h, name));
 
-        var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
-        defer reply.deinit(gpa);
-        const out = health_mod.parse(reply.attrs) catch return error.MalformedReply;
-        try checkHandleEcho(h, out.handle);
-        if (!std.mem.eql(u8, out.name(), name)) return error.UnexpectedHandle;
-        return out;
-    }
+            var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
+            defer reply.deinit(gpa);
+            var out = param_mod.parse(gpa, reply.attrs) catch |e| return mapParse(e);
+            errdefer out.deinit(gpa);
+            try checkHandleEcho(h, out.handle);
+            if (!std.mem.eql(u8, out.name(), name)) return error.UnexpectedHandle;
+            return out;
+        }
 
-    /// `DEVLINK_CMD_HEALTH_REPORTER_RECOVER` — run the driver's recovery
-    /// routine now. Needs **CAP_NET_ADMIN**, and typically **resets the
-    /// device**. This is not a health check; `healthReporter` is.
-    pub fn recoverHealthReporter(
-        cl: *Devlink,
-        h: handle_mod.Handle,
-        name: []const u8,
-    ) RequestError!void {
-        const seq = cl.startRequest();
-        return cl.sendAndAck(seq, health_mod.buildRecoverHealthReporter(
-            cl.allocator(),
-            cl.family_id,
-            seq,
-            h,
-            name,
-        ));
-    }
+        /// `DEVLINK_CMD_PARAM_SET`. Needs **CAP_NET_ADMIN**.
+        ///
+        /// The `PARAM_TYPE` on the wire is derived from `value`, so it cannot
+        /// disagree with the width of the data — but it *can* disagree with what
+        /// the driver declared, and the kernel answers EINVAL when it does. Read
+        /// the parameter first if the type is not known statically.
+        pub fn setParam(
+            cl: *Self,
+            h: handle_mod.Handle,
+            name: []const u8,
+            cmode: uapi.ParamCmode,
+            value: param_mod.Value,
+        ) RequestError!void {
+            const seq = cl.startRequest();
+            return cl.sendAndAck(seq, param_mod.buildSetParam(
+                cl.allocator(),
+                cl.family_id,
+                seq,
+                h,
+                name,
+                cmode,
+                value,
+            ));
+        }
 
-    /// `DEVLINK_CMD_HEALTH_REPORTER_DIAGNOSE` — the reporter's own account of its state (what the driver chooses to
-    /// show), as a `health.Fmsg`. Needs **CAP_NET_ADMIN**. Free with `gpa.free(f.bytes)`.
-    pub fn healthDiagnose(cl: *Devlink, h: handle_mod.Handle, name: []const u8) RequestError!health_mod.Fmsg {
-        const gpa = cl.allocator();
-        const seq = cl.startRequest();
-        try cl.sendBuilt(health_mod.buildDiagnoseHealthReporter(gpa, cl.family_id, seq, h, name));
-        return cl.collectFmsg(seq);
-    }
+        // ── resources ──────────────────────────────────────────────────────────
 
-    /// `DEVLINK_CMD_HEALTH_REPORTER_DUMP_GET` — the dump the driver took when the reporter last tripped, as a
-    /// `health.Fmsg` (empty when none was taken). Needs **CAP_NET_ADMIN**. Free with `gpa.free(f.bytes)`.
-    pub fn healthDump(cl: *Devlink, h: handle_mod.Handle, name: []const u8) RequestError!health_mod.Fmsg {
-        const gpa = cl.allocator();
-        const seq = cl.startRequest();
-        try cl.sendBuilt(health_mod.buildDumpHealthReporter(gpa, cl.family_id, seq, h, name));
-        return cl.collectFmsg(seq);
-    }
+        /// `DEVLINK_CMD_RESOURCE_DUMP` — the device's recursive resource tree.
+        /// Unprivileged. Free with `Resources.deinit`.
+        ///
+        /// Despite the name this is a `doit`, not a netlink dump: the whole tree
+        /// arrives in one message.
+        pub fn resources(cl: *Self, h: handle_mod.Handle) RequestError!resource_mod.Resources {
+            const gpa = cl.allocator();
+            const seq = cl.startRequest();
+            try cl.sendBuilt(resource_mod.buildResources(gpa, cl.family_id, seq, h));
+            var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
+            defer reply.deinit(gpa);
+            var out = resource_mod.parse(gpa, reply.attrs) catch |e| return mapParse(e);
+            errdefer out.deinit(gpa);
+            try checkHandleEcho(h, out.handle);
+            return out;
+        }
 
-    /// `DEVLINK_CMD_HEALTH_REPORTER_DUMP_CLEAR` — discard the stored dump. Needs **CAP_NET_ADMIN**.
-    pub fn clearHealthDump(cl: *Devlink, h: handle_mod.Handle, name: []const u8) RequestError!void {
-        const seq = cl.startRequest();
-        return cl.sendAndAck(seq, health_mod.buildClearHealthDump(cl.allocator(), cl.family_id, seq, h, name));
-    }
+        /// `DEVLINK_CMD_RESOURCE_SET` — request a new size for one resource.
+        /// Needs **CAP_NET_ADMIN**; takes effect at the next `devlink dev reload`.
+        pub fn setResourceSize(
+            cl: *Self,
+            h: handle_mod.Handle,
+            resource_id: u64,
+            size: u64,
+        ) RequestError!void {
+            const seq = cl.startRequest();
+            return cl.sendAndAck(seq, resource_mod.buildSetResourceSize(
+                cl.allocator(),
+                cl.family_id,
+                seq,
+                h,
+                resource_id,
+                size,
+            ));
+        }
 
-    /// `DEVLINK_CMD_HEALTH_REPORTER_TEST` — make the reporter raise a test error. That can run its recovery, which
-    /// on many drivers resets part of the device. Needs **CAP_NET_ADMIN**.
-    pub fn testHealthReporter(cl: *Devlink, h: handle_mod.Handle, name: []const u8) RequestError!void {
-        const seq = cl.startRequest();
-        return cl.sendAndAck(seq, health_mod.buildTestHealthReporter(cl.allocator(), cl.family_id, seq, h, name));
-    }
+        // ── regions ────────────────────────────────────────────────────────────
 
-    /// `DEVLINK_CMD_HEALTH_REPORTER_SET` — graceful period, auto recovery, auto dump, burst period. Needs
-    /// **CAP_NET_ADMIN**.
-    pub fn setHealthReporter(cl: *Devlink, h: handle_mod.Handle, name: []const u8, s: health_mod.ReporterSet) RequestError!void {
-        const seq = cl.startRequest();
-        return cl.sendAndAck(seq, health_mod.buildSetHealthReporter(cl.allocator(), cl.family_id, seq, h, name, s));
-    }
+        /// `DEVLINK_CMD_REGION_GET` (dump). Unprivileged. `filter` is applied
+        /// client-side. Free with `gpa.free`.
+        pub fn regions(cl: *Self, filter: ?handle_mod.Handle) RequestError![]region_mod.Region {
+            const gpa = cl.allocator();
+            if (filter) |h| try validate(h);
+            const seq = cl.startRequest();
+            try cl.sendBuilt(region_mod.buildRegions(gpa, cl.family_id, seq));
 
-    /// Read a request's replies to the end and gather their `DEVLINK_ATTR_FMSG` nests.
-    fn collectFmsg(cl: *Devlink, seq: u32) RequestError!health_mod.Fmsg {
-        const gpa = cl.allocator();
-        var c: health_mod.FmsgCollector = .{};
-        errdefer c.deinit(gpa);
-        var walk: Walk = .{ .cl = cl, .seq = seq };
-        while (try walk.next()) |m| {
-            c.feed(gpa, m.attrs, health_mod.max_fmsg_bytes) catch |e| switch (e) {
+            var out: std.ArrayList(region_mod.Region) = .empty;
+            errdefer out.deinit(gpa);
+            var walk: Walk = .{ .cl = cl, .seq = seq };
+            while (try walk.next()) |m| {
+                const r = region_mod.parseRegion(m.attrs) catch return error.MalformedReply;
+                if (r.name_len == 0 or !r.handle.isComplete()) continue;
+                if (filter) |h| {
+                    if (!r.handle.eql(h)) continue;
+                }
+                try out.append(gpa, r);
+            }
+            return out.toOwnedSlice(gpa);
+        }
+
+        /// `DEVLINK_CMD_REGION_GET` for one named region. Unprivileged.
+        pub fn region(
+            cl: *Self,
+            h: handle_mod.Handle,
+            name: []const u8,
+        ) RequestError!region_mod.Region {
+            const gpa = cl.allocator();
+            const seq = cl.startRequest();
+            try cl.sendBuilt(region_mod.buildRegion(gpa, cl.family_id, seq, h, name));
+
+            var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
+            defer reply.deinit(gpa);
+            const out = region_mod.parseRegion(reply.attrs) catch return error.MalformedReply;
+            try checkHandleEcho(h, out.handle);
+            if (!std.mem.eql(u8, out.name(), name)) return error.UnexpectedHandle;
+            return out;
+        }
+
+        /// `DEVLINK_CMD_REGION_NEW` — take a snapshot. Needs **CAP_NET_ADMIN**.
+        /// Returns the snapshot's id, which the kernel picks when `snapshot_id` is
+        /// null.
+        pub fn newSnapshot(
+            cl: *Self,
+            h: handle_mod.Handle,
+            name: []const u8,
+            snapshot_id: ?u32,
+        ) RequestError!u32 {
+            const gpa = cl.allocator();
+            const seq = cl.startRequest();
+            try cl.sendBuilt(region_mod.buildNewSnapshot(gpa, cl.family_id, seq, h, name, snapshot_id));
+
+            var reply = (try cl.collect(seq)) orelse
+                // No reply message: the kernel acknowledged without echoing the
+                // snapshot. Only an explicitly requested id is knowable then.
+                return snapshot_id orelse error.MalformedReply;
+            defer reply.deinit(gpa);
+            const r = region_mod.parseRegion(reply.attrs) catch return error.MalformedReply;
+            // ⛔ The one single-object method that took the reply's word for it.
+            // Seven siblings call `checkHandleEcho`; this one called neither that
+            // nor a region-name compare, so a reply naming a DIFFERENT device and
+            // a different region handed back its snapshot id — and that id then
+            // selects what `readRegion` reads (audit 2026-09-02; residue of the
+            // 2026-08 F4 fix, which this method was left out of).
+            try checkHandleEcho(h, r.handle);
+            if (!std.mem.eql(u8, r.name(), name)) return error.UnexpectedHandle;
+            if (r.snapshot_count == 0) return snapshot_id orelse error.MalformedReply;
+            return r.snapshot_ids[0];
+        }
+
+        /// `DEVLINK_CMD_REGION_DEL` — drop a snapshot. Needs **CAP_NET_ADMIN**.
+        pub fn delSnapshot(
+            cl: *Self,
+            h: handle_mod.Handle,
+            name: []const u8,
+            snapshot_id: u32,
+        ) RequestError!void {
+            const seq = cl.startRequest();
+            return cl.sendAndAck(seq, region_mod.buildDelSnapshot(
+                cl.allocator(),
+                cl.family_id,
+                seq,
+                h,
+                name,
+                snapshot_id,
+            ));
+        }
+
+        /// `DEVLINK_CMD_REGION_READ` — read a window of a region or one of its
+        /// snapshots, reassembling the chunked dump reply by address. Needs
+        /// **CAP_NET_ADMIN**. Free with `Data.deinit`.
+        ///
+        /// A short read is *not* an error: check `Data.isComplete`.
+        pub fn readRegion(
+            cl: *Self,
+            h: handle_mod.Handle,
+            req: region_mod.ReadRequest,
+        ) RequestError!region_mod.Data {
+            const gpa = cl.allocator();
+            if (req.length > std.math.maxInt(usize)) return error.InvalidRequest;
+
+            const seq = cl.startRequest();
+            const msg = region_mod.buildReadRegion(gpa, cl.family_id, seq, h, req) catch |e| return mapBuild(e);
+            defer gpa.free(msg);
+
+            var assembler = region_mod.Assembler.init(gpa, req.address, @intCast(req.length)) catch |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return error.MalformedReply,
+                error.InvalidRequest => return error.InvalidRequest,
+            };
+            errdefer assembler.deinit(gpa);
+
+            try cl.send(msg);
+            var walk: Walk = .{ .cl = cl, .seq = seq };
+            while (try walk.next()) |m| {
+                assembler.feed(m.attrs) catch return error.MalformedReply;
+            }
+            return assembler.finish(gpa);
+        }
+
+        // ── health reporters ───────────────────────────────────────────────────
+
+        /// `DEVLINK_CMD_HEALTH_REPORTER_GET` (dump). Unprivileged. `filter` is
+        /// applied client-side. Free with `gpa.free`.
+        pub fn healthReporters(
+            cl: *Self,
+            filter: ?handle_mod.Handle,
+        ) RequestError![]health_mod.Reporter {
+            const gpa = cl.allocator();
+            if (filter) |h| try validate(h);
+            const seq = cl.startRequest();
+            try cl.sendBuilt(health_mod.buildHealthReporters(gpa, cl.family_id, seq));
+
+            var out: std.ArrayList(health_mod.Reporter) = .empty;
+            errdefer out.deinit(gpa);
+            var walk: Walk = .{ .cl = cl, .seq = seq };
+            while (try walk.next()) |m| {
+                const r = health_mod.parse(m.attrs) catch return error.MalformedReply;
+                if (r.name_len == 0 or !r.handle.isComplete()) continue;
+                if (filter) |h| {
+                    if (!r.handle.eql(h)) continue;
+                }
+                try out.append(gpa, r);
+            }
+            return out.toOwnedSlice(gpa);
+        }
+
+        /// `DEVLINK_CMD_HEALTH_REPORTER_GET` for one named reporter.
+        /// Unprivileged.
+        pub fn healthReporter(
+            cl: *Self,
+            h: handle_mod.Handle,
+            name: []const u8,
+        ) RequestError!health_mod.Reporter {
+            const gpa = cl.allocator();
+            const seq = cl.startRequest();
+            try cl.sendBuilt(health_mod.buildHealthReporter(gpa, cl.family_id, seq, h, name));
+
+            var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
+            defer reply.deinit(gpa);
+            const out = health_mod.parse(reply.attrs) catch return error.MalformedReply;
+            try checkHandleEcho(h, out.handle);
+            if (!std.mem.eql(u8, out.name(), name)) return error.UnexpectedHandle;
+            return out;
+        }
+
+        /// `DEVLINK_CMD_HEALTH_REPORTER_RECOVER` — run the driver's recovery
+        /// routine now. Needs **CAP_NET_ADMIN**, and typically **resets the
+        /// device**. This is not a health check; `healthReporter` is.
+        pub fn recoverHealthReporter(
+            cl: *Self,
+            h: handle_mod.Handle,
+            name: []const u8,
+        ) RequestError!void {
+            const seq = cl.startRequest();
+            return cl.sendAndAck(seq, health_mod.buildRecoverHealthReporter(
+                cl.allocator(),
+                cl.family_id,
+                seq,
+                h,
+                name,
+            ));
+        }
+
+        /// `DEVLINK_CMD_HEALTH_REPORTER_DIAGNOSE` — the reporter's own account of its state (what the driver chooses to
+        /// show), as a `health.Fmsg`. Needs **CAP_NET_ADMIN**. Free with `gpa.free(f.bytes)`.
+        pub fn healthDiagnose(cl: *Self, h: handle_mod.Handle, name: []const u8) RequestError!health_mod.Fmsg {
+            const gpa = cl.allocator();
+            const seq = cl.startRequest();
+            try cl.sendBuilt(health_mod.buildDiagnoseHealthReporter(gpa, cl.family_id, seq, h, name));
+            return cl.collectFmsg(seq);
+        }
+
+        /// `DEVLINK_CMD_HEALTH_REPORTER_DUMP_GET` — the dump the driver took when the reporter last tripped, as a
+        /// `health.Fmsg` (empty when none was taken). Needs **CAP_NET_ADMIN**. Free with `gpa.free(f.bytes)`.
+        pub fn healthDump(cl: *Self, h: handle_mod.Handle, name: []const u8) RequestError!health_mod.Fmsg {
+            const gpa = cl.allocator();
+            const seq = cl.startRequest();
+            try cl.sendBuilt(health_mod.buildDumpHealthReporter(gpa, cl.family_id, seq, h, name));
+            return cl.collectFmsg(seq);
+        }
+
+        /// `DEVLINK_CMD_HEALTH_REPORTER_DUMP_CLEAR` — discard the stored dump. Needs **CAP_NET_ADMIN**.
+        pub fn clearHealthDump(cl: *Self, h: handle_mod.Handle, name: []const u8) RequestError!void {
+            const seq = cl.startRequest();
+            return cl.sendAndAck(seq, health_mod.buildClearHealthDump(cl.allocator(), cl.family_id, seq, h, name));
+        }
+
+        /// `DEVLINK_CMD_HEALTH_REPORTER_TEST` — make the reporter raise a test error. That can run its recovery, which
+        /// on many drivers resets part of the device. Needs **CAP_NET_ADMIN**.
+        pub fn testHealthReporter(cl: *Self, h: handle_mod.Handle, name: []const u8) RequestError!void {
+            const seq = cl.startRequest();
+            return cl.sendAndAck(seq, health_mod.buildTestHealthReporter(cl.allocator(), cl.family_id, seq, h, name));
+        }
+
+        /// `DEVLINK_CMD_HEALTH_REPORTER_SET` — graceful period, auto recovery, auto dump, burst period. Needs
+        /// **CAP_NET_ADMIN**.
+        pub fn setHealthReporter(cl: *Self, h: handle_mod.Handle, name: []const u8, s: health_mod.ReporterSet) RequestError!void {
+            const seq = cl.startRequest();
+            return cl.sendAndAck(seq, health_mod.buildSetHealthReporter(cl.allocator(), cl.family_id, seq, h, name, s));
+        }
+
+        /// Read a request's replies to the end and gather their `DEVLINK_ATTR_FMSG` nests.
+        fn collectFmsg(cl: *Self, seq: u32) RequestError!health_mod.Fmsg {
+            const gpa = cl.allocator();
+            var c: health_mod.FmsgCollector = .{};
+            errdefer c.deinit(gpa);
+            var walk: Walk = .{ .cl = cl, .seq = seq };
+            while (try walk.next()) |m| {
+                c.feed(gpa, m.attrs, health_mod.max_fmsg_bytes) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.MalformedReply,
+                };
+            }
+            const f = try c.finish(gpa);
+            errdefer gpa.free(f.bytes);
+            f.validate() catch return error.MalformedReply;
+            return f;
+        }
+
+        // ── eswitch ────────────────────────────────────────────────────────────
+
+        /// `DEVLINK_CMD_ESWITCH_GET`. **Privileged** — the kernel marks this read
+        /// `GENL_ADMIN_PERM`, so it answers `EPERM`, not `EOPNOTSUPP`, to an
+        /// ordinary user.
+        pub fn eswitch(cl: *Self, h: handle_mod.Handle) RequestError!eswitch_mod.Eswitch {
+            const gpa = cl.allocator();
+            const seq = cl.startRequest();
+            try cl.sendBuilt(eswitch_mod.buildEswitch(gpa, cl.family_id, seq, h));
+            var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
+            defer reply.deinit(gpa);
+            const out = eswitch_mod.parse(reply.attrs) catch return error.MalformedReply;
+            try checkHandleEcho(h, out.handle);
+            return out;
+        }
+
+        /// `DEVLINK_CMD_ESWITCH_SET`. Needs **CAP_NET_ADMIN**, and changing the
+        /// mode tears down and re-creates the device's VF netdevs.
+        pub fn setEswitch(
+            cl: *Self,
+            h: handle_mod.Handle,
+            set: eswitch_mod.Set,
+        ) RequestError!void {
+            const seq = cl.startRequest();
+            return cl.sendAndAck(seq, eswitch_mod.buildSetEswitch(cl.allocator(), cl.family_id, seq, h, set));
+        }
+
+        // ── reload ─────────────────────────────────────────────────────────────
+
+        /// `DEVLINK_CMD_RELOAD` — `devlink dev reload`. Needs **CAP_NET_ADMIN**
+        /// and **re-instantiates the driver**: the device's netdevs and ports go
+        /// away and come back, and with `opts.netns` the instance moves to another
+        /// network namespace. Returns the actions the driver reports having
+        /// performed (empty when the kernel answered with a bare ACK).
+        pub fn reload(
+            cl: *Self,
+            h: handle_mod.Handle,
+            opts: reload_mod.Options,
+        ) RequestError!reload_mod.Performed {
+            const gpa = cl.allocator();
+            const seq = cl.startRequest();
+            try cl.sendBuilt(reload_mod.buildReload(gpa, cl.family_id, seq, h, opts));
+            var reply = (try cl.collect(seq)) orelse return .{};
+            defer reply.deinit(gpa);
+            return reload_mod.parseReply(reply.attrs) catch error.MalformedReply;
+        }
+
+        // ── multicast groups ───────────────────────────────────────────────────
+
+        /// Resolve one of the family's multicast group names — devlink publishes
+        /// exactly one, `config` — to its dynamic id. Unprivileged.
+        ///
+        /// This is the shared `genetlink` resolver; devlink carries no copy of the
+        /// nlctrl reply walk.
+        pub fn resolveMulticastGroup(cl: *Self, name: []const u8) SubscribeError!u32 {
+            return cl.sock.resolveMcastGroup(uapi.family_name, name) catch |e| return mapResolve(e);
+        }
+
+        // ── raw escape hatch ───────────────────────────────────────────────────
+
+        /// A command this module does not model, with attributes the caller
+        /// encoded itself. Everything devlink can do that is not in the typed API
+        /// above — rate objects, traps, DPIPE, shared buffers, flash update,
+        /// selftests, linecards, reload, port function — is reachable through this.
+        pub const RawRequest = struct {
+            cmd: u8,
+            /// Pre-encoded attribute TLVs, everything after the `genlmsghdr`.
+            attrs: []const u8 = &.{},
+            /// Add `NLM_F_DUMP` and collect every reply until `NLMSG_DONE`.
+            dump: bool = false,
+            /// Extra `NLM_F_*` bits beyond REQUEST|ACK (and DUMP when `dump`).
+            extra_flags: u16 = 0,
+            /// Clear `NLM_F_ACK`. The real `devlink` binary omits it on a few
+            /// commands (`RESOURCE_DUMP`, `RESOURCE_SET`); the typed API here
+            /// always asks for one.
+            no_ack: bool = false,
+            version: u8 = uapi.family_version,
+        };
+
+        pub fn freeRawReplies(gpa: std.mem.Allocator, list: []Reply) void {
+            for (list) |r| gpa.free(r.attrs);
+            gpa.free(list);
+        }
+
+        /// Send a raw request and collect every family reply. An ACK-only command
+        /// yields an empty list. Free with `freeRawReplies`.
+        pub fn raw(cl: *Self, req: RawRequest) RequestError![]Reply {
+            const gpa = cl.allocator();
+            const seq = cl.startRequest();
+            var flags = codec.NLM_F_REQUEST | req.extra_flags;
+            if (!req.no_ack) flags |= codec.NLM_F_ACK;
+            if (req.dump) flags |= codec.NLM_F_DUMP;
+            var b = try request.beginFlags(gpa, cl.family_id, seq, req.cmd, flags, req.version);
+            errdefer b.deinit();
+            try b.list.appendSlice(gpa, req.attrs);
+            try cl.sendBuilt(b.finish());
+
+            var out: std.ArrayList(Reply) = .empty;
+            errdefer {
+                for (out.items) |r| gpa.free(r.attrs);
+                out.deinit(gpa);
+            }
+            var walk: Walk = .{ .cl = cl, .seq = seq };
+            while (try walk.next()) |m| {
+                const copy = try gpa.dupe(u8, m.attrs);
+                errdefer gpa.free(copy);
+                try out.append(gpa, .{ .cmd = m.cmd, .attrs = copy });
+            }
+            return out.toOwnedSlice(gpa);
+        }
+
+        // ── plumbing ───────────────────────────────────────────────────────────
+
+        /// Open a request: take the next sequence number and drop the previous
+        /// extended-ACK message, which is only valid until the next request.
+        fn startRequest(cl: *Self) u32 {
+            cl.sock.ext_ack_len = 0;
+            return cl.sock.nextSeq();
+        }
+
+        /// Send a message one of the topic files' `buildX` functions produced, and
+        /// free it. Every command method goes through here, which is what keeps
+        /// the client and the public builders on **one** encoder per command
+        /// rather than two that can drift.
+        fn sendBuilt(cl: *Self, built: request.Error![]u8) RequestError!void {
+            return sendBuiltOver(cl, built);
+        }
+
+        /// `sendBuilt` for a command answered by a bare ACK: send, then read to
+        /// the end of the reply stream and discard whatever came with it.
+        fn sendAndAck(cl: *Self, seq: u32, built: request.Error![]u8) RequestError!void {
+            try cl.sendBuilt(built);
+            var reply = try cl.collect(seq);
+            if (reply) |*r| r.deinit(cl.allocator());
+        }
+
+        /// Read to the end of a request's replies, keeping the first family
+        /// message. A command answered with a bare ACK yields null.
+        fn collect(cl: *Self, seq: u32) RequestError!?Reply {
+            const gpa = cl.allocator();
+            var found: ?Reply = null;
+            errdefer if (found) |r| gpa.free(r.attrs);
+            var walk: Walk = .{ .cl = cl, .seq = seq };
+            while (try walk.next()) |m| {
+                if (found != null) continue; // drain the rest, keep the first
+                found = .{ .cmd = m.cmd, .attrs = try gpa.dupe(u8, m.attrs) };
+            }
+            return found;
+        }
+
+        fn send(cl: *Self, msg: []const u8) RequestError!void {
+            cl.sock.send(msg) catch |e| return switch (e) {
+                error.AccessDenied => error.AccessDenied,
+                error.SystemResources => error.SystemResources,
+                error.SendFailed => error.SendFailed,
             };
         }
-        const f = try c.finish(gpa);
-        errdefer gpa.free(f.bytes);
-        f.validate() catch return error.MalformedReply;
-        return f;
-    }
 
-    // ── eswitch ────────────────────────────────────────────────────────────
-
-    /// `DEVLINK_CMD_ESWITCH_GET`. **Privileged** — the kernel marks this read
-    /// `GENL_ADMIN_PERM`, so it answers `EPERM`, not `EOPNOTSUPP`, to an
-    /// ordinary user.
-    pub fn eswitch(cl: *Devlink, h: handle_mod.Handle) RequestError!eswitch_mod.Eswitch {
-        const gpa = cl.allocator();
-        const seq = cl.startRequest();
-        try cl.sendBuilt(eswitch_mod.buildEswitch(gpa, cl.family_id, seq, h));
-        var reply = (try cl.collect(seq)) orelse return error.MalformedReply;
-        defer reply.deinit(gpa);
-        const out = eswitch_mod.parse(reply.attrs) catch return error.MalformedReply;
-        try checkHandleEcho(h, out.handle);
-        return out;
-    }
-
-    /// `DEVLINK_CMD_ESWITCH_SET`. Needs **CAP_NET_ADMIN**, and changing the
-    /// mode tears down and re-creates the device's VF netdevs.
-    pub fn setEswitch(
-        cl: *Devlink,
-        h: handle_mod.Handle,
-        set: eswitch_mod.Set,
-    ) RequestError!void {
-        const seq = cl.startRequest();
-        return cl.sendAndAck(seq, eswitch_mod.buildSetEswitch(cl.allocator(), cl.family_id, seq, h, set));
-    }
-
-    // ── reload ─────────────────────────────────────────────────────────────
-
-    /// `DEVLINK_CMD_RELOAD` — `devlink dev reload`. Needs **CAP_NET_ADMIN**
-    /// and **re-instantiates the driver**: the device's netdevs and ports go
-    /// away and come back, and with `opts.netns` the instance moves to another
-    /// network namespace. Returns the actions the driver reports having
-    /// performed (empty when the kernel answered with a bare ACK).
-    pub fn reload(
-        cl: *Devlink,
-        h: handle_mod.Handle,
-        opts: reload_mod.Options,
-    ) RequestError!reload_mod.Performed {
-        const gpa = cl.allocator();
-        const seq = cl.startRequest();
-        try cl.sendBuilt(reload_mod.buildReload(gpa, cl.family_id, seq, h, opts));
-        var reply = (try cl.collect(seq)) orelse return .{};
-        defer reply.deinit(gpa);
-        return reload_mod.parseReply(reply.attrs) catch error.MalformedReply;
-    }
-
-    // ── multicast groups ───────────────────────────────────────────────────
-
-    /// Resolve one of the family's multicast group names — devlink publishes
-    /// exactly one, `config` — to its dynamic id. Unprivileged.
-    ///
-    /// This is the shared `genetlink` resolver; devlink carries no copy of the
-    /// nlctrl reply walk.
-    pub fn resolveMulticastGroup(cl: *Devlink, name: []const u8) SubscribeError!u32 {
-        return cl.sock.resolveMcastGroup(uapi.family_name, name) catch |e| return mapResolve(e);
-    }
-
-    // ── raw escape hatch ───────────────────────────────────────────────────
-
-    /// A command this module does not model, with attributes the caller
-    /// encoded itself. Everything devlink can do that is not in the typed API
-    /// above — rate objects, traps, DPIPE, shared buffers, flash update,
-    /// selftests, linecards, reload, port function — is reachable through this.
-    pub const RawRequest = struct {
-        cmd: u8,
-        /// Pre-encoded attribute TLVs, everything after the `genlmsghdr`.
-        attrs: []const u8 = &.{},
-        /// Add `NLM_F_DUMP` and collect every reply until `NLMSG_DONE`.
-        dump: bool = false,
-        /// Extra `NLM_F_*` bits beyond REQUEST|ACK (and DUMP when `dump`).
-        extra_flags: u16 = 0,
-        /// Clear `NLM_F_ACK`. The real `devlink` binary omits it on a few
-        /// commands (`RESOURCE_DUMP`, `RESOURCE_SET`); the typed API here
-        /// always asks for one.
-        no_ack: bool = false,
-        version: u8 = uapi.family_version,
+        /// Keep the kernel's own sentence out of an `NLMSG_ERROR`, in the shared
+        /// transport's buffer. Mirrors `netlink.Socket.captureExtAck`, which is
+        /// not reachable through the `genetlink` facade.
+        fn noteErrorMessage(cl: *Self, m: codec.Message) void {
+            cl.sock.ext_ack_len = 0;
+            const maybe = m.errorMessage() catch return;
+            const s = maybe orelse return;
+            const n = @min(s.len, cl.sock.ext_ack_buf.len);
+            @memcpy(cl.sock.ext_ack_buf[0..n], s[0..n]);
+            cl.sock.ext_ack_len = n;
+        }
     };
-
-    pub fn freeRawReplies(gpa: std.mem.Allocator, list: []Reply) void {
-        for (list) |r| gpa.free(r.attrs);
-        gpa.free(list);
-    }
-
-    /// Send a raw request and collect every family reply. An ACK-only command
-    /// yields an empty list. Free with `freeRawReplies`.
-    pub fn raw(cl: *Devlink, req: RawRequest) RequestError![]Reply {
-        const gpa = cl.allocator();
-        const seq = cl.startRequest();
-        var flags = codec.NLM_F_REQUEST | req.extra_flags;
-        if (!req.no_ack) flags |= codec.NLM_F_ACK;
-        if (req.dump) flags |= codec.NLM_F_DUMP;
-        var b = try request.beginFlags(gpa, cl.family_id, seq, req.cmd, flags, req.version);
-        errdefer b.deinit();
-        try b.list.appendSlice(gpa, req.attrs);
-        try cl.sendBuilt(b.finish());
-
-        var out: std.ArrayList(Reply) = .empty;
-        errdefer {
-            for (out.items) |r| gpa.free(r.attrs);
-            out.deinit(gpa);
-        }
-        var walk: Walk = .{ .cl = cl, .seq = seq };
-        while (try walk.next()) |m| {
-            const copy = try gpa.dupe(u8, m.attrs);
-            errdefer gpa.free(copy);
-            try out.append(gpa, .{ .cmd = m.cmd, .attrs = copy });
-        }
-        return out.toOwnedSlice(gpa);
-    }
-
-    // ── plumbing ───────────────────────────────────────────────────────────
-
-    /// Open a request: take the next sequence number and drop the previous
-    /// extended-ACK message, which is only valid until the next request.
-    fn startRequest(cl: *Devlink) u32 {
-        cl.sock.ext_ack_len = 0;
-        return cl.sock.nextSeq();
-    }
-
-    /// Send a message one of the topic files' `buildX` functions produced, and
-    /// free it. Every command method goes through here, which is what keeps
-    /// the client and the public builders on **one** encoder per command
-    /// rather than two that can drift.
-    fn sendBuilt(cl: *Devlink, built: request.Error![]u8) RequestError!void {
-        return sendBuiltOver(cl, built);
-    }
-
-    /// `sendBuilt` for a command answered by a bare ACK: send, then read to
-    /// the end of the reply stream and discard whatever came with it.
-    fn sendAndAck(cl: *Devlink, seq: u32, built: request.Error![]u8) RequestError!void {
-        try cl.sendBuilt(built);
-        var reply = try cl.collect(seq);
-        if (reply) |*r| r.deinit(cl.allocator());
-    }
-
-    /// Read to the end of a request's replies, keeping the first family
-    /// message. A command answered with a bare ACK yields null.
-    fn collect(cl: *Devlink, seq: u32) RequestError!?Reply {
-        const gpa = cl.allocator();
-        var found: ?Reply = null;
-        errdefer if (found) |r| gpa.free(r.attrs);
-        var walk: Walk = .{ .cl = cl, .seq = seq };
-        while (try walk.next()) |m| {
-            if (found != null) continue; // drain the rest, keep the first
-            found = .{ .cmd = m.cmd, .attrs = try gpa.dupe(u8, m.attrs) };
-        }
-        return found;
-    }
-
-    fn send(cl: *Devlink, msg: []const u8) RequestError!void {
-        cl.sock.send(msg) catch |e| return switch (e) {
-            error.AccessDenied => error.AccessDenied,
-            error.SystemResources => error.SystemResources,
-            error.SendFailed => error.SendFailed,
-        };
-    }
-
-    /// Keep the kernel's own sentence out of an `NLMSG_ERROR`, in the shared
-    /// transport's buffer. Mirrors `netlink.Socket.captureExtAck`, which is
-    /// not reachable through the `genetlink` facade.
-    fn noteErrorMessage(cl: *Devlink, m: codec.Message) void {
-        cl.sock.ext_ack_len = 0;
-        const maybe = m.errorMessage() catch return;
-        const s = maybe orelse return;
-        const n = @min(s.len, cl.sock.ext_ack_buf.len);
-        @memcpy(cl.sock.ext_ack_buf[0..n], s[0..n]);
-        cl.sock.ext_ack_len = n;
-    }
-};
+}
 
 fn validate(h: handle_mod.Handle) RequestError!void {
     h.validate() catch return error.InvalidRequest;
@@ -990,17 +1003,19 @@ const max_walk_messages: u32 = 65536;
 /// Walks a request's replies, hiding datagram boundaries. Terminates on the
 /// ACK (a `doit`), on `NLMSG_DONE` (a dump), or on `error.TooManyMessages`
 /// once `max_walk_messages` is exceeded.
-const Walk = struct {
-    cl: *Devlink,
-    seq: u32,
-    it: codec.MessageIterator = .{ .buf = &.{} },
-    finished: bool = false,
-    msgs: u32 = 0,
+fn WalkOf(comptime Cl: type) type {
+    return struct {
+        cl: *Cl,
+        seq: u32,
+        it: codec.MessageIterator = .{ .buf = &.{} },
+        finished: bool = false,
+        msgs: u32 = 0,
 
-    fn next(w: *Walk) RequestError!?WalkMessage {
-        return walkStep(w.cl, w.seq, &w.it, &w.finished, &w.msgs);
-    }
-};
+        fn next(w: *@This()) RequestError!?WalkMessage {
+            return walkStep(w.cl, w.seq, &w.it, &w.finished, &w.msgs);
+        }
+    };
+}
 
 /// The body of `Walk.next`, factored out so a mock transport can drive it in
 /// tests without a real socket (same technique as the sibling `conntrack`
@@ -1784,4 +1799,231 @@ test "newSnapshot's reply correlation: a snapshot id is only taken from the regi
     const right = try region_mod.parseRegion(attrs3.items);
     try checkHandleEcho(want, right.handle);
     try testing.expect(std.mem.eql(u8, right.name(), "cr-space"));
+}
+
+// ── the whole client over a scripted socket ────────────────────────────────
+// Mutation 2026-11-28: the reply checks of `newPort`, `portParams`, `portParam`
+// and `healthDiagnose`/`healthDump` were reachable only through a kernel with
+// a devlink port, a per-port parameter or a reporter with diagnose support —
+// seven mutants unobservable on a machine without one. `Client` is generic
+// over its socket, so here it runs over one that answers request 1 with a
+// scripted reply datagram, and every check is driven through the public
+// method itself.
+
+const ScriptSock = struct {
+    const pid: u32 = 100;
+    portid: u32 = pid,
+    seq: u32 = 0,
+    ext_ack_buf: @FieldType(genl.Socket, "ext_ack_buf") = @splat(0),
+    ext_ack_len: usize = 0,
+    gpa: std.mem.Allocator = testing.allocator,
+    reply: []const u8 = &.{},
+    served: bool = false,
+    sent: usize = 0,
+
+    fn nextSeq(s: *ScriptSock) u32 {
+        s.seq +%= 1;
+        return s.seq;
+    }
+
+    fn send(s: *ScriptSock, msg: []const u8) genl.SendError!void {
+        _ = msg;
+        s.sent += 1;
+    }
+
+    /// One datagram per request; a walk that reads past its terminator
+    /// fails instead of blocking.
+    fn recvDatagram(s: *ScriptSock) genl.RecvError![]const u8 {
+        if (s.served) return error.RecvFailed;
+        s.served = true;
+        return s.reply;
+    }
+};
+
+const ScriptClient = Client(ScriptSock);
+const script_family: u16 = 0x19;
+
+/// The reply datagram of request 1: one family message per entry of `msgs`
+/// (its attributes, under a genl header for `cmd`), then the terminator —
+/// `NLMSG_DONE` for a dump, an ACK for a `doit`.
+fn scriptReply(gpa: std.mem.Allocator, cmd: u8, msgs: []const []const u8, dump: bool) ![]u8 {
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    const flags: u16 = if (dump) codec.NLM_F_MULTI else 0;
+    for (msgs) |attrs| {
+        const hdr = try codec.appendHeader(gpa, &list, script_family, flags, 1, ScriptSock.pid);
+        try list.appendSlice(gpa, &.{ cmd, uapi.family_version, 0, 0 });
+        try list.appendSlice(gpa, attrs);
+        codec.finishHeader(&list, hdr);
+    }
+    const term = try codec.appendHeader(gpa, &list, if (dump) codec.NLMSG_DONE else codec.NLMSG_ERROR, flags, 1, ScriptSock.pid);
+    try list.appendSlice(gpa, &.{ 0, 0, 0, 0 }); // DONE's length word / the ACK's errno 0
+    codec.finishHeader(&list, term);
+    return list.toOwnedSlice(gpa);
+}
+
+fn scriptClient(reply: []const u8) ScriptClient {
+    return .{ .sock = .{ .reply = reply }, .family_id = script_family };
+}
+
+/// A port reply: the handle, the port index.
+fn portAttrs(gpa: std.mem.Allocator, h: handle_mod.Handle, index: u32) ![]u8 {
+    var l: std.ArrayList(u8) = .empty;
+    errdefer l.deinit(gpa);
+    try handle_mod.append(gpa, &l, h);
+    try codec.appendAttrU32(gpa, &l, uapi.ATTR.PORT_INDEX, index);
+    return l.toOwnedSlice(gpa);
+}
+
+/// A parameter reply: an optional handle, an optional port index, and a
+/// `PARAM` nest carrying `name` (no nest at all when `name` is null).
+fn paramAttrs(gpa: std.mem.Allocator, h: ?handle_mod.Handle, index: ?u32, name: ?[]const u8) ![]u8 {
+    var l: std.ArrayList(u8) = .empty;
+    errdefer l.deinit(gpa);
+    if (h) |hh| try handle_mod.append(gpa, &l, hh);
+    if (index) |i| try codec.appendAttrU32(gpa, &l, uapi.ATTR.PORT_INDEX, i);
+    if (name) |n| {
+        const nest = try codec.nestBegin(gpa, &l, uapi.ATTR.PARAM);
+        try codec.appendAttrString(gpa, &l, uapi.ATTR.PARAM_NAME, n);
+        try codec.nestEnd(&l, nest);
+    }
+    return l.toOwnedSlice(gpa);
+}
+
+test "scripted client: newPort takes the port only from a reply for the device it asked" {
+    const gpa = testing.allocator;
+    const asked: handle_mod.Handle = .pci("0000:65:00.0");
+    const n: port_mod.NewPort = .{ .pf_number = 0, .sf_number = 7 };
+    {
+        const attrs = try portAttrs(gpa, asked, 32768);
+        defer gpa.free(attrs);
+        const reply = try scriptReply(gpa, uapi.CMD.PORT_NEW, &.{attrs}, false);
+        defer gpa.free(reply);
+        var cl = scriptClient(reply);
+        const p = try cl.newPort(asked, n);
+        try testing.expectEqual(@as(?u32, 32768), p.index);
+        try testing.expectEqual(@as(usize, 1), cl.sock.sent);
+    }
+    {
+        const attrs = try portAttrs(gpa, .pci("0000:03:00.0"), 32768);
+        defer gpa.free(attrs);
+        const reply = try scriptReply(gpa, uapi.CMD.PORT_NEW, &.{attrs}, false);
+        defer gpa.free(reply);
+        var cl = scriptClient(reply);
+        try testing.expectError(error.UnexpectedHandle, cl.newPort(asked, n));
+    }
+}
+
+test "scripted client: portParams keeps whole parameters of the filtered device only" {
+    const gpa = testing.allocator;
+    const mine: handle_mod.Handle = .pci("0000:65:00.0");
+    const kept = try paramAttrs(gpa, mine, 1, "enable_roce");
+    defer gpa.free(kept);
+    const no_name = try paramAttrs(gpa, mine, 1, null); // no PARAM nest: not a parameter message
+    defer gpa.free(no_name);
+    const no_handle = try paramAttrs(gpa, null, 1, "io_eq_size"); // half a handle
+    defer gpa.free(no_handle);
+    const other_dev = try paramAttrs(gpa, .pci("0000:03:00.0"), 1, "event_eq_size");
+    defer gpa.free(other_dev);
+    const msgs: []const []const u8 = &.{ kept, no_name, no_handle, other_dev };
+    {
+        const reply = try scriptReply(gpa, uapi.CMD.PORT_PARAM_GET, msgs, true);
+        defer gpa.free(reply);
+        var cl = scriptClient(reply);
+        const got = try cl.portParams(mine);
+        defer param_mod.freeAll(gpa, got);
+        try testing.expectEqual(@as(usize, 1), got.len);
+        try testing.expectEqualStrings("enable_roce", got[0].name());
+    }
+    {
+        // Unfiltered: the other device's parameter is kept, the two
+        // incomplete messages still are not.
+        const reply = try scriptReply(gpa, uapi.CMD.PORT_PARAM_GET, msgs, true);
+        defer gpa.free(reply);
+        var cl = scriptClient(reply);
+        const got = try cl.portParams(null);
+        defer param_mod.freeAll(gpa, got);
+        try testing.expectEqual(@as(usize, 2), got.len);
+        try testing.expectEqualStrings("event_eq_size", got[1].name());
+    }
+}
+
+test "scripted client: portParam binds the reply to the port and the name it asked for" {
+    const gpa = testing.allocator;
+    const asked: handle_mod.PortHandle = .{ .handle = .pci("0000:65:00.0"), .index = 1 };
+    const cases = [_]struct { index: u32, name: []const u8, ok: bool }{
+        .{ .index = 1, .name = "enable_roce", .ok = true },
+        .{ .index = 2, .name = "enable_roce", .ok = false }, // another port of the device
+        .{ .index = 1, .name = "io_eq_size", .ok = false }, // another parameter
+    };
+    for (cases) |c| {
+        const attrs = try paramAttrs(gpa, asked.handle, c.index, c.name);
+        defer gpa.free(attrs);
+        const reply = try scriptReply(gpa, uapi.CMD.PORT_PARAM_GET, &.{attrs}, false);
+        defer gpa.free(reply);
+        var cl = scriptClient(reply);
+        if (c.ok) {
+            var p = try cl.portParam(asked, "enable_roce");
+            defer p.deinit(gpa);
+            try testing.expectEqualStrings("enable_roce", p.name());
+        } else {
+            try testing.expectError(error.UnexpectedHandle, cl.portParam(asked, "enable_roce"));
+        }
+    }
+}
+
+test "scripted client: healthDiagnose refuses a reporter message whose nesting does not balance" {
+    const gpa = testing.allocator;
+    const h: handle_mod.Handle = .pci("0000:65:00.0");
+    for ([_]bool{ true, false }) |balanced| {
+        var l: std.ArrayList(u8) = .empty;
+        defer l.deinit(gpa);
+        try handle_mod.append(gpa, &l, h);
+        const nest = try codec.nestBegin(gpa, &l, uapi.ATTR.FMSG);
+        try codec.appendAttr(gpa, &l, uapi.ATTR.FMSG_OBJ_NEST_START, &.{});
+        if (balanced) try codec.appendAttr(gpa, &l, uapi.ATTR.FMSG_NEST_END, &.{});
+        try codec.nestEnd(&l, nest);
+        const reply = try scriptReply(gpa, uapi.CMD.HEALTH_REPORTER_DIAGNOSE, &.{l.items}, false);
+        defer gpa.free(reply);
+        var cl = scriptClient(reply);
+        if (balanced) {
+            const f = try cl.healthDiagnose(h, "fw");
+            defer gpa.free(f.bytes);
+            try f.validate();
+        } else {
+            try testing.expectError(error.MalformedReply, cl.healthDiagnose(h, "fw"));
+        }
+    }
+}
+
+test "scripted client: param binds the reply to the name, and collect keeps the first reply" {
+    const gpa = testing.allocator;
+    const h: handle_mod.Handle = .pci("0000:65:00.0");
+    const right = try paramAttrs(gpa, h, null, "max_macs");
+    defer gpa.free(right);
+    const other = try paramAttrs(gpa, h, null, "region_snapshot_enable");
+    defer gpa.free(other);
+    {
+        // Two family messages before the ACK: the first is the answer, the
+        // second is drained and dropped.
+        const reply = try scriptReply(gpa, uapi.CMD.PARAM_GET, &.{ right, other }, false);
+        defer gpa.free(reply);
+        var cl = scriptClient(reply);
+        var p = try cl.param(h, "max_macs");
+        defer p.deinit(gpa);
+        try testing.expectEqualStrings("max_macs", p.name());
+    }
+    {
+        const reply = try scriptReply(gpa, uapi.CMD.PARAM_GET, &.{ other, right }, false);
+        defer gpa.free(reply);
+        var cl = scriptClient(reply);
+        try testing.expectError(error.UnexpectedHandle, cl.param(h, "max_macs"));
+    }
+    {
+        // A bare ACK carries no parameter at all.
+        const reply = try scriptReply(gpa, uapi.CMD.PARAM_GET, &.{}, false);
+        defer gpa.free(reply);
+        var cl = scriptClient(reply);
+        try testing.expectError(error.MalformedReply, cl.param(h, "max_macs"));
+    }
 }
