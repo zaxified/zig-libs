@@ -380,3 +380,29 @@ test "TEETH: the G2 point-at-infinity encoding is exercised" {
     // mutation to any part of it is caught, not just "something was written".
     try std.testing.expectEqualStrings("[[\"0\",\"0\"],[\"1\",\"0\"],[\"0\",\"0\"]]", aw.writer.buffered());
 }
+
+// ── mutation 2026-11-28 (delta run over the calldata writer) ─────────────────
+
+fn calldataOnce(allocator: std.mem.Allocator, proof: bn254.Groth16Proof, public_inputs: []const Fr) !void {
+    allocator.free(try solidityCalldata(allocator, proof, public_inputs));
+}
+
+test "mutation 2026-11-28: solidityCalldata writes a point at infinity as zeros whatever its stored coordinates; frees on allocation failure" {
+    const testing = std.testing;
+    const inf1: G1.Affine = .{ .x = Fp.one, .y = Fp.one, .infinity = true };
+    const both: bn254.Fp2 = .{ .c0 = Fp.one, .c1 = Fp.one };
+    const inf2: G2.Affine = .{ .x = both, .y = both, .infinity = true };
+    const public = [_]Fr{ Fr.one, Fr.one };
+    const odd: bn254.Groth16Proof = .{ .a = inf1, .b = inf2, .c = inf1 };
+    const clean: bn254.Groth16Proof = .{ .a = G1.Affine.identity, .b = G2.Affine.identity, .c = G1.Affine.identity };
+    const live: bn254.Groth16Proof = .{ .a = G1.Affine.generator, .b = G2.Affine.generator, .c = G1.Affine.generator };
+    const got = try solidityCalldata(testing.allocator, odd, &public);
+    defer testing.allocator.free(got);
+    const want = try solidityCalldata(testing.allocator, clean, &public);
+    defer testing.allocator.free(want);
+    try testing.expectEqualStrings(want, got);
+    const other = try solidityCalldata(testing.allocator, live, &public);
+    defer testing.allocator.free(other);
+    try testing.expect(!std.mem.eql(u8, want, other)); // control: a live point is not written as zeros
+    try testing.checkAllAllocationFailures(testing.allocator, calldataOnce, .{ live, @as([]const Fr, &public) });
+}

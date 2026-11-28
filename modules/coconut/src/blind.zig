@@ -620,3 +620,335 @@ test "blind issuance codecs: request and blind signature round-trip; bad bytes r
     sb[8 + 48 + 5] ^= 0x40;
     try testing.expectError(error.InvalidEncoding, BlindSignature.fromBytes(sb));
 }
+
+// ── mutation 2026-11-28 (delta run over blind.zig) ───────────────────────────
+
+fn sameG1(a: g1.Affine, b: g1.Affine) bool {
+    return std.mem.eql(u8, &g1.toBytesCompressed(a), &g1.toBytesCompressed(b));
+}
+
+fn ptAt(v: u64) g1.Affine {
+    return jac(g1.Affine.generator).scalarMul(frOf(v)).toAffine();
+}
+
+/// A point of order 3 on E(Fp) (`x = 0`, `y² = 4`): on the curve, not the
+/// identity, outside the order-r subgroup.
+fn orderThree() !g1.Affine {
+    var bytes: [g1.compressed_bytes]u8 = @splat(0);
+    bytes[0] = 0x80;
+    const t = try g1.fromBytesCompressedUnchecked(bytes);
+    try testing.expect(!jac(t).isIdentity() and !inG1(t));
+    return t;
+}
+
+fn putBytes(buf: []u8, off: *usize, bytes: []const u8) void {
+    @memcpy(buf[off.*..][0..bytes.len], bytes);
+    off.* += bytes.len;
+}
+
+test "mutation 2026-11-28: blindChallenge hashes the whole transcript in order (independent re-hash)" {
+    // Prover and verifier call the same function, so an item dropped from the
+    // hash is invisible to every round trip; only a hash computed apart from
+    // `blindChallenge` sees it.
+    const allocator = testing.allocator;
+    const p = try Parameters.generate(allocator, 3);
+    defer p.deinit(allocator);
+    const cts = [_]ElGamalCiphertext{ .{ .a = ptAt(5), .b = ptAt(6) }, .{ .a = ptAt(7), .b = ptAt(8) } };
+    const public = [_]Fr{frOf(41)};
+    const aw = [_]g1.Affine{ ptAt(11), ptAt(12) };
+    const bw = [_]g1.Affine{ ptAt(13), ptAt(14) };
+    const got = blindChallenge(p, ptAt(2), ptAt(3), ptAt(4), &cts, &public, ptAt(9), &aw, &bw);
+
+    var msg: [4096]u8 = undefined;
+    var n: usize = 0;
+    putBytes(&msg, &n, "COCONUT-BLS12381_XMD:SHA-512_BLINDSIGN-V01_CHALLENGE_");
+    var be: [8]u8 = undefined;
+    std.mem.writeInt(u64, &be, 3, .big); // q
+    putBytes(&msg, &n, &be);
+    std.mem.writeInt(u64, &be, 2, .big); // number of ciphertexts
+    putBytes(&msg, &n, &be);
+    putBytes(&msg, &n, &g1.toBytesCompressed(g1.Affine.generator));
+    putBytes(&msg, &n, &bls.g2.toBytesCompressed(bls.g2.Affine.generator));
+    for (p.hs) |hi| putBytes(&msg, &n, &g1.toBytesCompressed(hi));
+    putBytes(&msg, &n, &g1.toBytesCompressed(ptAt(2))); // gamma
+    putBytes(&msg, &n, &g1.toBytesCompressed(ptAt(3))); // cm
+    putBytes(&msg, &n, &g1.toBytesCompressed(ptAt(4))); // h
+    for (cts) |c| {
+        putBytes(&msg, &n, &g1.toBytesCompressed(c.a));
+        putBytes(&msg, &n, &g1.toBytesCompressed(c.b));
+    }
+    for (public) |m| putBytes(&msg, &n, &m.toBytes());
+    putBytes(&msg, &n, &g1.toBytesCompressed(ptAt(9))); // cw
+    for (aw) |x| putBytes(&msg, &n, &g1.toBytesCompressed(x));
+    for (bw) |x| putBytes(&msg, &n, &g1.toBytesCompressed(x));
+    var digest: [64]u8 = undefined;
+    std.crypto.hash.sha2.Sha512.hash(msg[0..n], &digest, .{});
+    try testing.expect(got.eql(Fr.reduceWide(&digest)));
+}
+
+test "mutation 2026-11-28: BlindSignRequest.fromBytes: header, p > q at the exact length, p == q, trailing byte" {
+    const allocator = testing.allocator;
+    var s = try Setup.init(allocator, 0xB21D);
+    defer s.deinit(allocator);
+    var prng = std.Random.DefaultPrng.init(21);
+
+    // p == q (every attribute private) decodes.
+    const private4 = [_]Fr{ frOf(1), frOf(2), frOf(3), frOf(4) };
+    var req4 = try prepareBlindSignSeededForTest(allocator, prng.random(), s.p, s.eg.gamma, &private4, &.{});
+    defer req4.deinit(allocator);
+    const bytes4 = try req4.toBytes(allocator);
+    defer allocator.free(bytes4);
+    var back4 = try BlindSignRequest.fromBytes(allocator, bytes4, 4);
+    defer back4.deinit(allocator);
+    try testing.expectEqual(@as(usize, 4), back4.ciphertexts.len);
+
+    // A trailing byte is refused (the length is exact).
+    const longer = try allocator.alloc(u8, bytes4.len + 1);
+    defer allocator.free(longer);
+    @memcpy(longer[0..bytes4.len], bytes4);
+    longer[bytes4.len] = 0;
+    try testing.expectError(error.InvalidEncoding, BlindSignRequest.fromBytes(allocator, longer, 4));
+
+    // Shorter than the 8-byte header.
+    try testing.expectError(error.InvalidEncoding, BlindSignRequest.fromBytes(allocator, bytes4[0..7], 4));
+
+    // p = 3 private of q = 4 encoded, then cut to the length `encodedLen(3, 2)`
+    // and read as q = 2: every field decodes, only `p > q` refuses it.
+    const private3 = [_]Fr{ frOf(5), frOf(6), frOf(7) };
+    var req3 = try prepareBlindSignSeededForTest(allocator, prng.random(), s.p, s.eg.gamma, &private3, &.{frOf(8)});
+    defer req3.deinit(allocator);
+    const bytes3 = try req3.toBytes(allocator);
+    defer allocator.free(bytes3);
+    const cut = bytes3[0 .. bytes3.len - 2 * Fr.encoded_bytes];
+    try testing.expectEqual(BlindSignRequest.encodedLen(3, 2), cut.len);
+    try testing.expectError(error.InvalidEncoding, BlindSignRequest.fromBytes(allocator, cut, 2));
+}
+
+test "mutation 2026-11-28: prepareBlindSign draws o, wr, k_i, wk_i, wm_j in that order and uses each" {
+    const allocator = testing.allocator;
+    var s = try Setup.init(allocator, 0xB22D);
+    defer s.deinit(allocator);
+    const private = [_]Fr{ frOf(21), frOf(22) };
+    const public = [_]Fr{ frOf(23), frOf(24) };
+    var prng = std.Random.DefaultPrng.init(0x5EEDB1);
+    var req = try prepareBlindSignSeededForTest(allocator, prng.random(), s.p, s.eg.gamma, &private, &public);
+    defer req.deinit(allocator);
+
+    // Replay the generator: the draws are o, wr, k[0..p], wk[0..p], wm[0..q].
+    var rp = std.Random.DefaultPrng.init(0x5EEDB1);
+    const ent = keys.Entropy{ .seeded_for_test = rp.random() };
+    var o: Fr = undefined;
+    var wr: Fr = undefined;
+    var k: [2]Fr = undefined;
+    var wk: [2]Fr = undefined;
+    var wm: [4]Fr = undefined;
+    ent.scalar(&o);
+    ent.scalar(&wr);
+    for (&k) |*x| ent.scalar(x);
+    for (&wk) |*x| ent.scalar(x);
+    for (&wm) |*x| ent.scalar(x);
+    const attrs = private ++ public;
+    const c = req.proof.challenge;
+
+    // cm = [o] g1 + Σ [m_i] h_i, the responses z = w − c·secret, a_i = [k_i] g1.
+    var cm = jac(g1.Affine.generator).scalarMul(o);
+    for (s.p.hs, attrs) |hi, m| cm = cm.add(jac(hi).scalarMul(m));
+    try testing.expect(sameG1(cm.toAffine(), req.cm));
+    try testing.expect(req.proof.rr.eql(wr.sub(c.mul(o))));
+    for (0..2) |i| {
+        try testing.expect(req.proof.rk[i].eql(wk[i].sub(c.mul(k[i]))));
+        try testing.expect(sameG1(req.ciphertexts[i].a, jac(g1.Affine.generator).scalarMul(k[i]).toAffine()));
+    }
+    for (0..4) |i| try testing.expect(req.proof.rm[i].eql(wm[i].sub(c.mul(attrs[i]))));
+}
+
+/// A generator that answers its first `zero_draws` calls with zero bytes.
+const ZeroFirst = struct {
+    prng: std.Random.DefaultPrng,
+    zero_draws: usize,
+
+    fn fill(ptr: *anyopaque, buf: []u8) void {
+        const self: *ZeroFirst = @ptrCast(@alignCast(ptr));
+        if (self.zero_draws > 0) {
+            self.zero_draws -= 1;
+            @memset(buf, 0);
+        } else self.prng.random().bytes(buf);
+    }
+
+    fn random(self: *ZeroFirst) std.Random {
+        return .{ .ptr = self, .fillFn = fill };
+    }
+};
+
+test "mutation 2026-11-28: elgamalKeyGen redraws a zero secret" {
+    var zf: ZeroFirst = .{ .prng = .init(0xE16A), .zero_draws = 1 };
+    var kp: ElGamalKeyPair = undefined;
+    elgamalKeyGenSeededForTest(zf.random(), &kp);
+    try testing.expectEqual(@as(usize, 0), zf.zero_draws); // the zero draw happened
+    try testing.expect(!kp.d.isZero());
+    try testing.expect(!jac(kp.gamma).isIdentity());
+    kp.deinit();
+    try testing.expect(kp.d.isZero()); // deinit wipes d
+}
+
+fn prepareOnce(allocator: std.mem.Allocator, parameters: Parameters, gamma: g1.Affine, private: []const Fr, public: []const Fr) !void {
+    var prng = std.Random.DefaultPrng.init(0xA110C);
+    var req = try prepareBlindSignSeededForTest(allocator, prng.random(), parameters, gamma, private, public);
+    req.deinit(allocator);
+}
+
+fn decodeOnce(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var req = try BlindSignRequest.fromBytes(allocator, bytes, 4);
+    req.deinit(allocator);
+}
+
+test "mutation 2026-11-28: prepareBlindSign and fromBytes free everything on every allocation failure" {
+    const allocator = testing.allocator;
+    var s = try Setup.init(allocator, 0xB23D);
+    defer s.deinit(allocator);
+    const private = [_]Fr{ frOf(31), frOf(32) };
+    const public = [_]Fr{ frOf(33), frOf(34) };
+    try testing.checkAllAllocationFailures(allocator, prepareOnce, .{ s.p, s.eg.gamma, @as([]const Fr, &private), @as([]const Fr, &public) });
+    var prng = std.Random.DefaultPrng.init(33);
+    var req = try prepareBlindSignSeededForTest(allocator, prng.random(), s.p, s.eg.gamma, &private, &public);
+    defer req.deinit(allocator);
+    const bytes = try req.toBytes(allocator);
+    defer allocator.free(bytes);
+    try testing.checkAllAllocationFailures(allocator, decodeOnce, .{@as([]const u8, bytes)});
+}
+
+const Variant = enum { none, cm, a, b };
+
+/// The sum of the bytes mod 3 is the big-endian value mod 3 (256 ≡ 1).
+fn mod3(x: Fr) u32 {
+    var sum: u32 = 0;
+    for (x.toBytes()) |byte| sum += byte;
+    return sum % 3;
+}
+
+/// A request for one private attribute, proven honestly except that `cm`, `a`
+/// or `b` carries an order-3 point `T`; the seed is searched until the
+/// challenge is ≡ 0 (mod 3), where `[c] T = 0` and every equation of π_s
+/// holds. Only the subgroup check can refuse it.
+fn forge(allocator: std.mem.Allocator, parameters: Parameters, gamma: g1.Affine, variant: Variant, private: []const Fr, public: []const Fr) !BlindSignRequest {
+    try testing.expectEqual(@as(usize, 1), private.len);
+    const t3 = try orderThree();
+    const q = parameters.q;
+    const g1gen = jac(g1.Affine.generator);
+    const gj = jac(gamma);
+    var seed: u64 = 0;
+    while (true) : (seed += 1) {
+        var prng = std.Random.DefaultPrng.init(0xF026E0 + seed);
+        const ent = keys.Entropy{ .seeded_for_test = prng.random() };
+        var o: Fr = undefined;
+        var wr: Fr = undefined;
+        var k: Fr = undefined;
+        var wk: Fr = undefined;
+        var wm: [8]Fr = undefined;
+        ent.scalar(&o);
+        ent.scalar(&wr);
+        ent.scalar(&k);
+        ent.scalar(&wk);
+        for (wm[0..q]) |*x| ent.scalar(x);
+        var cm_acc = g1gen.scalarMul(o);
+        var cw_acc = g1gen.scalarMul(wr);
+        for (parameters.hs, 0..) |hi, i| {
+            const m = if (i < 1) private[0] else public[i - 1];
+            cm_acc = cm_acc.add(jac(hi).scalarMul(m));
+            cw_acc = cw_acc.add(jac(hi).scalarMul(wm[i]));
+        }
+        const cm = (if (variant == .cm) cm_acc.add(jac(t3)) else cm_acc).toAffine();
+        const h = bls.hash_to_curve.hashToCurveG1(&g1.toBytesCompressed(cm), params_mod.base_dst);
+        const hj = jac(h);
+        var a = g1gen.scalarMul(k);
+        var b = gj.scalarMul(k).add(hj.scalarMul(private[0]));
+        if (variant == .a) a = a.add(jac(t3));
+        if (variant == .b) b = b.add(jac(t3));
+        const cts = [_]ElGamalCiphertext{.{ .a = a.toAffine(), .b = b.toAffine() }};
+        const aw = [_]g1.Affine{g1gen.scalarMul(wk).toAffine()};
+        const bw = [_]g1.Affine{gj.scalarMul(wk).add(hj.scalarMul(wm[0])).toAffine()};
+        const c = blindChallenge(parameters, gamma, cm, h, &cts, public, cw_acc.toAffine(), &aw, &bw);
+        if (variant != .none and mod3(c) != 0) continue;
+
+        const ciphertexts = try allocator.dupe(ElGamalCiphertext, &cts);
+        errdefer allocator.free(ciphertexts);
+        const rk = try allocator.alloc(Fr, 1);
+        errdefer allocator.free(rk);
+        const rm = try allocator.alloc(Fr, q);
+        errdefer allocator.free(rm);
+        rk[0] = wk.sub(c.mul(k));
+        for (rm, 0..) |*r, i| r.* = wm[i].sub(c.mul(if (i < 1) private[0] else public[i - 1]));
+        return .{ .cm = cm, .ciphertexts = ciphertexts, .proof = .{ .challenge = c, .rr = wr.sub(c.mul(o)), .rk = rk, .rm = rm } };
+    }
+}
+
+test "mutation 2026-11-28: verifyBlindSignRequest: proof lengths, identity or off-subgroup gamma, off-subgroup cm, a, b under a valid proof" {
+    const allocator = testing.allocator;
+    var s = try Setup.init(allocator, 0xB24D);
+    defer s.deinit(allocator);
+    var prng = std.Random.DefaultPrng.init(24);
+    const private = [_]Fr{frOf(5)};
+    const public = [_]Fr{ frOf(6), frOf(7), frOf(8) };
+    var req = try prepareBlindSignSeededForTest(allocator, prng.random(), s.p, s.eg.gamma, &private, &public);
+    defer req.deinit(allocator);
+    try testing.expect(try verifyBlindSignRequest(allocator, s.p, s.eg.gamma, &req, &public));
+
+    // Proof vectors of the wrong length are refused before any index.
+    const rk = req.proof.rk;
+    req.proof.rk = rk[0..0];
+    try testing.expectError(error.MismatchedAttributes, verifyBlindSignRequest(allocator, s.p, s.eg.gamma, &req, &public));
+    req.proof.rk = rk;
+    const rm = req.proof.rm;
+    req.proof.rm = rm[0..3];
+    try testing.expectError(error.MismatchedAttributes, verifyBlindSignRequest(allocator, s.p, s.eg.gamma, &req, &public));
+    req.proof.rm = rm;
+
+    // prepare refuses an off-subgroup key up front.
+    const t3 = try orderThree();
+    const gamma_bad = jac(s.eg.gamma).add(jac(t3)).toAffine();
+    try testing.expectError(error.InvalidEncoding, prepareBlindSignSeededForTest(allocator, prng.random(), s.p, gamma_bad, &private, &public));
+
+    // An honest proof for an identity or an off-subgroup key is still refused.
+    for ([_]g1.Affine{ g1.Affine.identity, gamma_bad }) |g| {
+        var r2 = try prepareBody(allocator, .{ .seeded_for_test = prng.random() }, s.p, g, &private, &public);
+        defer r2.deinit(allocator);
+        try testing.expect(!try verifyBlindSignRequest(allocator, s.p, g, &r2, &public));
+    }
+
+    // Without private attributes there is no ciphertext whose own subgroup check
+    // would shadow the key's: the key check alone must refuse.
+    const public4 = [_]Fr{ frOf(1), frOf(2), frOf(3), frOf(4) };
+    for ([_]g1.Affine{ g1.Affine.identity, gamma_bad }) |g| {
+        var r0 = try prepareBody(allocator, .{ .seeded_for_test = prng.random() }, s.p, g, &.{}, &public4);
+        defer r0.deinit(allocator);
+        try testing.expect(!try verifyBlindSignRequest(allocator, s.p, g, &r0, &public4));
+    }
+    // And the same request under the real key verifies (control).
+    {
+        var r0 = try prepareBody(allocator, .{ .seeded_for_test = prng.random() }, s.p, s.eg.gamma, &.{}, &public4);
+        defer r0.deinit(allocator);
+        try testing.expect(try verifyBlindSignRequest(allocator, s.p, s.eg.gamma, &r0, &public4));
+    }
+
+    // cm, a, b off the subgroup under an otherwise valid proof; `.none` is the
+    // control that the forged proofs are valid.
+    for ([_]Variant{ .none, .cm, .a, .b }) |v| {
+        var f = try forge(allocator, s.p, s.eg.gamma, v, &private, &public);
+        defer f.deinit(allocator);
+        try testing.expectEqual(v == .none, try verifyBlindSignRequest(allocator, s.p, s.eg.gamma, &f, &public));
+    }
+}
+
+test "mutation 2026-11-28: blindSign refuses a share with the wrong number of exponents" {
+    const allocator = testing.allocator;
+    var s = try Setup.init(allocator, 0xB25D);
+    defer s.deinit(allocator);
+    var prng = std.Random.DefaultPrng.init(25);
+    const private = [_]Fr{frOf(5)};
+    const public = [_]Fr{ frOf(6), frOf(7), frOf(8) };
+    var req = try prepareBlindSignSeededForTest(allocator, prng.random(), s.p, s.eg.gamma, &private, &public);
+    defer req.deinit(allocator);
+    var short = s.kk.sk_shares[0];
+    short.ys = short.ys[0..2];
+    try testing.expectError(error.MismatchedAttributes, blindSign(allocator, &short, s.p, s.eg.gamma, &req, &public));
+}

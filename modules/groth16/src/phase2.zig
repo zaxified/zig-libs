@@ -755,3 +755,52 @@ test "scaleAll equals scalarMul per point, across batch edges, with points at in
         }
     }
 }
+
+fn contributeOnce(allocator: Allocator) !void {
+    var z = try zkey_mod.parse(allocator, @embedFile("testdata/snarkjs/t0.zkey"));
+    defer z.deinit(allocator);
+    const x = Fr.reduceWide(&@as([32]u8, @splat(7)));
+    const s = Fr.reduceWide(&@as([32]u8, @splat(9)));
+    try contribute(allocator, &z, &x, &s, "oom");
+}
+
+test "mutation 2026-11-28: contribute frees what it allocated on every allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, contributeOnce, .{});
+}
+
+var scan_heap: [4 << 20]u8 align(16) = undefined;
+
+test "mutation 2026-11-28: contribute wipes the rescaling scratch (the Jacobian images of [1/x]P) before freeing it (ReleaseFast, scanning heap)" {
+    // `Allocator.free` poisons in safe builds, so only an optimized build can
+    // see a missing wipe; the heap is a fixed buffer that is scanned afterwards.
+    const mode = @import("builtin").mode;
+    if (mode == .debug or mode == .safe) return error.SkipZigTest;
+    const testing = std.testing;
+    @memset(&scan_heap, 0);
+    var fba = std.heap.FixedBufferAllocator.init(&scan_heap);
+    const a = fba.allocator();
+    var z = try zkey_mod.parse(a, @embedFile("testdata/snarkjs/t0.zkey"));
+    defer z.deinit(a);
+    const x = Fr.reduceWide(&@as([32]u8, @splat(7)));
+    const s = Fr.reduceWide(&@as([32]u8, @splat(9)));
+    const k_be = (x.inv() catch unreachable).toBytes();
+    var p0: G1.Affine = undefined;
+    // The scratch is reused: after `scaleAll(c)` and `scaleAll(h)` its first entries are H's.
+    for (z.h) |p| if (!p.infinity) {
+        p0 = p;
+        break;
+    };
+    // What the scratch holds for p0: the Jacobian product, before it is normalised.
+    const j0 = mulWindowed(G1.Jacobian.fromAffine(p0), &k_be);
+    const needles = [_][]const u8{ std.mem.asBytes(&j0.x), std.mem.asBytes(&j0.y), std.mem.asBytes(&j0.z) };
+
+    try contribute(a, &z, &x, &s, "scan");
+    for (needles) |n| try testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, &scan_heap, n));
+
+    // Positive control: the same scaling into a scratch nobody wipes is found.
+    const scratch = try a.create(ScaleScratch);
+    var pts = [_]G1.Affine{p0};
+    scaleAll(scratch, &pts, &k_be);
+    for (needles) |n| try testing.expect(std.mem.indexOf(u8, &scan_heap, n) != null);
+    a.destroy(scratch);
+}

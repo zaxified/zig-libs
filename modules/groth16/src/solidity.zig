@@ -173,3 +173,24 @@ test "writeVerifier: one input block per public input, constants in EIP-197 orde
     const x1 = try std.fmt.bufPrint(&want, "BETA_X1 = 0x{x};", .{&g2.x.c1.toBytes()});
     try std.testing.expect(std.mem.indexOf(u8, src, x1) != null);
 }
+
+fn verifierOnce(allocator: std.mem.Allocator, vk: bn254.Groth16VerifyingKey) !void {
+    allocator.free(try verifier(allocator, vk, "V"));
+}
+
+test "mutation 2026-11-28: writeVerifier writes a point at infinity as zeros whatever its stored coordinates; frees on allocation failure" {
+    const testing = std.testing;
+    const inf1: G1.Affine = .{ .x = bn254.Fp.one, .y = bn254.Fp.one, .infinity = true };
+    const both: bn254.Fp2 = .{ .c0 = bn254.Fp.one, .c1 = bn254.Fp.one };
+    const inf2: G2.Affine = .{ .x = both, .y = both, .infinity = true };
+    const odd_ic = [_]G1.Affine{ inf1, G1.Affine.generator };
+    const clean_ic = [_]G1.Affine{ G1.Affine.identity, G1.Affine.generator };
+    const odd: bn254.Groth16VerifyingKey = .{ .alpha_g1 = inf1, .beta_g2 = inf2, .gamma_g2 = inf2, .delta_g2 = inf2, .ic = &odd_ic };
+    const clean: bn254.Groth16VerifyingKey = .{ .alpha_g1 = G1.Affine.identity, .beta_g2 = G2.Affine.identity, .gamma_g2 = G2.Affine.identity, .delta_g2 = G2.Affine.identity, .ic = &clean_ic };
+    const got = try verifier(testing.allocator, odd, "V");
+    defer testing.allocator.free(got);
+    const want = try verifier(testing.allocator, clean, "V");
+    defer testing.allocator.free(want);
+    try testing.expectEqualStrings(want, got);
+    try testing.checkAllAllocationFailures(testing.allocator, verifierOnce, .{clean});
+}

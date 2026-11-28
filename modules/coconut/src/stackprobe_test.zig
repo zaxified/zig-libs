@@ -663,6 +663,9 @@ test "STACKPROBE: no polynomial, share or nonce residue on the dead stack or hea
         // part2: participant 1's coefficients and the shares they evaluate to.
         var sent_ref: [N - 1][]dkg.Round2Package = undefined;
         var s2_ref: [N]dkg.Round2SecretPackage = undefined;
+        // The shares participant 1 sends to the others are secret too (t of
+        // them rebuild its polynomials): needles for `freeRound2Packages`' wipe.
+        var sent_one: [(N - 1) * (Q + 1)]Fr = undefined;
         for (0..N) |i| {
             var rec: [N - 1]dkg.Round1Received = undefined;
             var k: usize = 0;
@@ -671,13 +674,21 @@ test "STACKPROBE: no polynomial, share or nonce residue on the dead stack or hea
                 k += 1;
             };
             const sent = try dkg.part2(gpa, &s2_ref[i], &dkg_s1[i], &rec, null);
-            if (i == 0) dkg.freeRound2Packages(gpa, sent) else sent_ref[i - 1] = sent;
+            if (i == 0) {
+                var w: usize = 0;
+                for (sent) |pk| for (pk.values) |v| {
+                    sent_one[w] = v;
+                    w += 1;
+                };
+                dkg.freeRound2Packages(gpa, sent);
+            } else sent_ref[i - 1] = sent;
         }
         defer for (&s2_ref) |*s| s.deinit(gpa);
         defer for (sent_ref) |s| dkg.freeRound2Packages(gpa, s);
         nd.reset();
         for (dkg_s1[0].coefficients) |c| nd.addFr("dkg coefficient", c);
         for (s2_ref[0].own_values) |v| nd.addFr("dkg own share", v);
+        for (sent_one) |v| nd.addFr("dkg sent share", v); // mutation 2026-11-28: freeRound2Packages' wipe
         nd.sort();
         leak_src = dkg_s1[0].coefficients[0].toBytes();
         heap_view = &heap_buf;

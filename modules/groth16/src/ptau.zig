@@ -292,3 +292,86 @@ test "readCut: reads a smaller power by position; what it returns parses and agr
     defer bad.close(io);
     try testing.expectError(error.BadMagic, readCut(testing.allocator, io, bad, 1));
 }
+
+// ── mutation 2026-11-28 (delta run over readCut) ─────────────────────────────
+
+const SynthSection = struct { ty: u32, size: u64, payload: []const u8 };
+
+/// A `.ptau` shaped file (magic, `version`, the section table) from `secs`.
+fn synth(allocator: Allocator, version: u32, secs: []const SynthSection) ![]u8 {
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+    var b4: [4]u8 = undefined;
+    var b8: [8]u8 = undefined;
+    try list.appendSlice(allocator, "ptau");
+    std.mem.writeInt(u32, &b4, version, .little);
+    try list.appendSlice(allocator, &b4);
+    std.mem.writeInt(u32, &b4, @intCast(secs.len), .little);
+    try list.appendSlice(allocator, &b4);
+    for (secs) |s| {
+        std.mem.writeInt(u32, &b4, s.ty, .little);
+        try list.appendSlice(allocator, &b4);
+        std.mem.writeInt(u64, &b8, s.size, .little);
+        try list.appendSlice(allocator, &b8);
+        try list.appendSlice(allocator, s.payload);
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+/// Section 1's payload: n8, the prime, `power`, `ceremony_power`.
+fn header44(power: u32) [44]u8 {
+    var h: [44]u8 = undefined;
+    std.mem.writeInt(u32, h[0..4], 32, .little);
+    @memcpy(h[4..36], &bin.q_le);
+    std.mem.writeInt(u32, h[36..40], power, .little);
+    std.mem.writeInt(u32, h[40..44], power, .little);
+    return h;
+}
+
+fn expectCutError(want: anyerror, version: u32, secs: []const SynthSection, power: u5) !void {
+    const testing = std.testing;
+    const io = testing.io;
+    const bytes = try synth(testing.allocator, version, secs);
+    defer testing.allocator.free(bytes);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "x.ptau", .data = bytes });
+    const file = try tmp.dir.openFile(io, "x.ptau", .{});
+    defer file.close(io);
+    try testing.expectError(want, readCut(testing.allocator, io, file, power));
+}
+
+test "mutation 2026-11-28: readCut refuses a wrong version, duplicate sections, a section table that overflows, a bad header" {
+    const h2 = header44(2);
+    const sec1 = SynthSection{ .ty = 1, .size = 44, .payload = &h2 };
+    try expectCutError(error.UnsupportedVersion, 2, &.{sec1}, 1);
+    // The version is checked first: a file with a second defect still names it.
+    try expectCutError(error.UnsupportedVersion, 2, &.{ sec1, sec1 }, 1);
+    // A section id past the table is skipped (here nothing else is present, so
+    // the cut lacks section 2 and `parse` says so — it also proves `parse` runs).
+    try expectCutError(error.MissingSection, 1, &.{ .{ .ty = 99, .size = 0, .payload = "" }, sec1 }, 1);
+    try expectCutError(error.DuplicateSection, 1, &.{ sec1, sec1 }, 1);
+    // A payload size that overflows the running offset.
+    try expectCutError(error.Truncated, 1, &.{ sec1, .{ .ty = 99, .size = 0xFFFF_FFFF_FFFF_FFF8, .payload = "" } }, 1);
+    // Section 1 of 40 bytes (the header is 44), and of 48 (an oversized one is refused, not trimmed).
+    try expectCutError(error.BadSectionSize, 1, &.{ .{ .ty = 1, .size = 40, .payload = h2[0..40] }, .{ .ty = 99, .size = 0, .payload = "" } }, 1);
+    var h48: [48]u8 = @splat(0);
+    @memcpy(h48[0..44], &h2);
+    try expectCutError(error.BadSectionSize, 1, &.{.{ .ty = 1, .size = 48, .payload = &h48 }}, 1);
+    // The file's own power outside 1..28.
+    const h0 = header44(0);
+    try expectCutError(error.BadIndex, 1, &.{.{ .ty = 1, .size = 44, .payload = &h0 }}, 1);
+    const h29 = header44(29);
+    try expectCutError(error.BadIndex, 1, &.{.{ .ty = 1, .size = 44, .payload = &h29 }}, 1);
+    // A section shorter than the cut needs: refused by size, not read past its end.
+    try expectCutError(error.BadSectionSize, 1, &.{ sec1, .{ .ty = 2, .size = 8, .payload = "12345678" } }, 2);
+    // Power 0 is refused as BadIndex before anything else is looked at.
+    try expectCutError(error.BadIndex, 1, &.{ sec1, .{ .ty = 2, .size = 8, .payload = "12345678" } }, 0);
+}
+
+test "mutation 2026-11-28: cutLen: section 12 has one level more except at 2^28 (the rule Ptau.parse states)" {
+    if (@sizeOf(usize) < 8) return error.SkipZigTest;
+    const g1w: usize = bin.g1_bytes;
+    try std.testing.expectEqual((4 * (@as(usize, 1) << 27) - 1) * g1w, try cutLen(12, 27, 44));
+    try std.testing.expectEqual((2 * (@as(usize, 1) << 28) - 1) * g1w, try cutLen(12, 28, 44));
+}

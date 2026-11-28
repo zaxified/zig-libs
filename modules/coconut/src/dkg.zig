@@ -903,3 +903,190 @@ test "dkg: the group key is the sum of the participants' constant terms" {
     for (idx) |i| rx = rx.add((try lagrange.coefficientAtZero(&idx, i)).mul(run.shares[@intCast(i - 1)].x));
     try testing.expect(rx.eql(x));
 }
+
+// ── mutation 2026-11-28 (delta run over dkg.zig) ─────────────────────────────
+
+/// A generator that answers its first `zero_draws` calls with zero bytes.
+const ZeroFirst = struct {
+    prng: std.Random.DefaultPrng,
+    zero_draws: usize,
+
+    fn fill(ptr: *anyopaque, buf: []u8) void {
+        const self: *ZeroFirst = @ptrCast(@alignCast(ptr));
+        if (self.zero_draws > 0) {
+            self.zero_draws -= 1;
+            @memset(buf, 0);
+        } else self.prng.random().bytes(buf);
+    }
+
+    fn random(self: *ZeroFirst) std.Random {
+        return .{ .ptr = self, .fillFn = fill };
+    }
+};
+
+fn g2At(v: u64) g2.Affine {
+    return g2.Jacobian.fromAffine(g2.Affine.generator).scalarMul(frOf(v)).toAffine();
+}
+
+test "mutation 2026-11-28: the proof-of-knowledge challenge is SHA-512(dst ‖ index ‖ component ‖ φ_0 ‖ R) (independent re-hash)" {
+    // The layout is the one the doc comment of `challenge` states; prover and
+    // verifier share the function, so only a hash computed apart from it sees a
+    // dropped item.
+    const got = challenge(3, 2, g2At(7), g2At(9));
+    var msg: [8 + 8 + 2 * g2.compressed_bytes + 64]u8 = undefined;
+    const dst = "COCONUT-BLS12381G2_XMD:SHA-512_DKG-V01_POK_";
+    var n: usize = 0;
+    @memcpy(msg[n..][0..dst.len], dst);
+    n += dst.len;
+    std.mem.writeInt(u64, msg[n..][0..8], 3, .big);
+    n += 8;
+    std.mem.writeInt(u64, msg[n..][0..8], 2, .big);
+    n += 8;
+    msg[n..][0..g2.compressed_bytes].* = g2.toBytesCompressed(g2At(7));
+    n += g2.compressed_bytes;
+    msg[n..][0..g2.compressed_bytes].* = g2.toBytesCompressed(g2At(9));
+    n += g2.compressed_bytes;
+    var digest: [64]u8 = undefined;
+    std.crypto.hash.sha2.Sha512.hash(msg[0..n], &digest, .{});
+    try testing.expect(got.eql(Fr.reduceWide(&digest)));
+}
+
+test "mutation 2026-11-28: part1 accepts n == t and redraws a zero coefficient or nonce" {
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xDE01);
+    var s1: Round1SecretPackage = undefined;
+    var r1 = try part1SeededForTest(allocator, prng.random(), &s1, 1, 2, 2, 1);
+    r1.deinit(allocator);
+    s1.deinit(allocator);
+
+    var zf: ZeroFirst = .{ .prng = .init(0xDE02), .zero_draws = 2 };
+    var r2 = try part1SeededForTest(allocator, zf.random(), &s1, 1, 3, 2, 1);
+    defer r2.deinit(allocator);
+    defer s1.deinit(allocator);
+    try testing.expectEqual(@as(usize, 0), zf.zero_draws); // both zero draws happened
+    for (s1.coefficients) |c| try testing.expect(!c.isZero());
+    for (r2.commitment) |phi| try testing.expect(!g2.Jacobian.fromAffine(phi).isIdentity());
+    for (r2.pok_r) |r| try testing.expect(!g2.Jacobian.fromAffine(r).isIdentity());
+}
+
+test "mutation 2026-11-28: verifyProofOfKnowledge: shapes, identity constant term, identity proof commitment" {
+    const allocator = testing.allocator;
+    var run = try Run.round1(allocator, 0xDA, 3, 2, 1);
+    defer run.deinit(allocator);
+    const pk = run.r1[0];
+    try testing.expect(verifyProofOfKnowledge(1, pk, 2, 1)); // control: the honest package passes
+
+    var short = pk;
+    short.commitment = pk.commitment[0 .. pk.commitment.len - 1];
+    try testing.expect(!verifyProofOfKnowledge(1, short, 2, 1));
+    short = pk;
+    short.pok_r = pk.pok_r[0..1];
+    try testing.expect(!verifyProofOfKnowledge(1, short, 2, 1));
+    short = pk;
+    short.pok_mu = pk.pok_mu[0..1];
+    try testing.expect(!verifyProofOfKnowledge(1, short, 2, 1));
+
+    const commitment = try allocator.dupe(g2.Affine, pk.commitment);
+    defer allocator.free(commitment);
+    const pok_r = try allocator.dupe(g2.Affine, pk.pok_r);
+    defer allocator.free(pok_r);
+    const pok_mu = try allocator.dupe(Fr, pk.pok_mu);
+    defer allocator.free(pok_mu);
+    const forged: Round1Package = .{ .commitment = commitment, .pok_r = pok_r, .pok_mu = pok_mu };
+    const g2base = g2.Jacobian.fromAffine(g2.Affine.generator);
+
+    // φ_0 = identity with the (valid) Schnorr proof of the secret 0: R = [r] g2, μ = r.
+    commitment[0] = g2.Affine.identity;
+    pok_r[0] = g2base.scalarMul(frOf(77)).toAffine();
+    pok_mu[0] = frOf(77);
+    try testing.expect(!verifyProofOfKnowledge(1, forged, 2, 1));
+
+    // R = identity with μ = c·a for the honest φ_0 = [a] g2: the equation holds.
+    const a = run.s1[0].coefficients[0];
+    commitment[0] = pk.commitment[0];
+    pok_r[0] = g2.Affine.identity;
+    pok_mu[0] = challenge(1, 0, commitment[0], pok_r[0]).mul(a);
+    try testing.expect(!verifyProofOfKnowledge(1, forged, 2, 1));
+}
+
+test "mutation 2026-11-28: part2 refuses sender 0 and short proof vectors" {
+    const allocator = testing.allocator;
+    var run = try Run.round1(allocator, 0xDB, 4, 3, 1);
+    defer run.deinit(allocator);
+    const rec = try run.received1(allocator, 1);
+    defer allocator.free(rec);
+    var s2: Round2SecretPackage = undefined;
+
+    rec[0].sender = 0;
+    try testing.expectError(error.UnknownIdentifier, part2(allocator, &s2, &run.s1[0], rec, null));
+    rec[0].sender = 2;
+
+    const full_r = rec[0].package.pok_r;
+    rec[0].package.pok_r = full_r[0..1];
+    try testing.expectError(error.IncorrectNumberOfCommitments, part2(allocator, &s2, &run.s1[0], rec, null));
+    rec[0].package.pok_r = full_r;
+    const full_mu = rec[0].package.pok_mu;
+    rec[0].package.pok_mu = full_mu[0..1];
+    try testing.expectError(error.IncorrectNumberOfCommitments, part2(allocator, &s2, &run.s1[0], rec, null));
+    rec[0].package.pok_mu = full_mu;
+
+    const out = try part2(allocator, &s2, &run.s1[0], rec, null);
+    freeRound2Packages(allocator, out);
+    s2.deinit(allocator);
+}
+
+test "mutation 2026-11-28: part3 counts, round-1 senders, commitment shape and every component's Feldman check" {
+    const allocator = testing.allocator;
+    var run = try Run.round1(allocator, 0xDC, 3, 2, 1);
+    defer run.deinit(allocator);
+    try run.round2(allocator);
+    const rec1 = try run.received1(allocator, 1);
+    defer allocator.free(rec1);
+    const rec2 = try run.received2(allocator, 1);
+    defer allocator.free(rec2);
+    var share: SecretKeyShare = undefined;
+
+    // Both lists one short: only the round-1 count check sees it.
+    try testing.expectError(error.IncorrectNumberOfPackages, part3(allocator, &share, &run.s2[0], rec1[0..1], rec2[0..1], null));
+    // A round-1 sender equal to the participant itself.
+    rec1[0].sender = 1;
+    try testing.expectError(error.UnknownIdentifier, part3(allocator, &share, &run.s2[0], rec1, rec2, null));
+    rec1[0].sender = 2;
+    // A round-1 commitment of the wrong length.
+    const full = rec1[0].package.commitment;
+    rec1[0].package.commitment = full[0 .. full.len - 1];
+    try testing.expectError(error.IncorrectNumberOfCommitments, part3(allocator, &share, &run.s2[0], rec1, rec2, null));
+    rec1[0].package.commitment = full;
+
+    // A share off by one in its FIRST component (not only the last).
+    const to1 = for (run.r2[2]) |pk| {
+        if (pk.recipient == 1) break pk;
+    } else unreachable;
+    to1.values[0] = to1.values[0].add(Fr.one);
+    var culprit: u64 = 0;
+    try testing.expectError(error.InvalidSecretShare, part3(allocator, &share, &run.s2[0], rec1, rec2, &culprit));
+    try testing.expectEqual(@as(u64, 3), culprit);
+    to1.values[0] = to1.values[0].sub(Fr.one);
+    var ok_pub = try part3(allocator, &share, &run.s2[0], rec1, rec2, null);
+    ok_pub.deinit(allocator);
+    share.deinit(allocator);
+}
+
+test "mutation 2026-11-28: part3 refuses constant terms that cancel (InvalidCommitment)" {
+    const allocator = testing.allocator;
+    var run = try Run.round1(allocator, 0xDD, 3, 2, 1);
+    defer run.deinit(allocator);
+    // a_3 := −(a_1 + a_2) on component 0, with its commitment and a valid proof of knowledge.
+    const a3 = run.s1[0].coefficients[0].add(run.s1[1].coefficients[0]).neg();
+    const g2base = g2.Jacobian.fromAffine(g2.Affine.generator);
+    const phi = g2base.scalarMul(a3).toAffine();
+    run.s1[2].coefficients[0] = a3;
+    run.s1[2].commitment[0] = phi;
+    run.r1[2].commitment[0] = phi;
+    const k = frOf(12345);
+    const r = g2base.scalarMul(k).toAffine();
+    run.r1[2].pok_r[0] = r;
+    run.r1[2].pok_mu[0] = k.add(a3.mul(challenge(3, 0, phi, r)));
+    try run.round2(allocator);
+    try testing.expectError(error.InvalidCommitment, run.round3(allocator));
+}
