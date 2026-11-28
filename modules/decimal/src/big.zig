@@ -1523,15 +1523,12 @@ pub const BigDecimal = struct {
             var tv = try Managed.init(allocator);
             defer tv.deinit();
             try tv.mul(&l.v, &yn.coeff);
-            const shift: i64 = @as(i64, yn.exponent) - @as(i64, dy);
-            if (shift >= 0) {
-                if (shift > max_align_shift) return error.Overflow;
-                var sh = try scaleUp(allocator, &tv, @intCast(shift));
-                tv.swap(&sh);
-                sh.deinit();
-            } else {
-                if (-shift > max_align_shift) return error.Overflow;
-                var d = try pow10(allocator, @intCast(-shift));
+            // Always a shift DOWN: yn.exponent <= adj_y < adj_y + 1 + 3 <= dy
+            // (adjusted = exponent + digits - 1, digits >= 1).
+            const down: i64 = @as(i64, dy) - @as(i64, yn.exponent);
+            if (down > max_align_shift) return error.Overflow;
+            {
+                var d = try pow10(allocator, @intCast(down));
                 defer d.deinit();
                 var rr = try Managed.init(allocator);
                 defer rr.deinit();

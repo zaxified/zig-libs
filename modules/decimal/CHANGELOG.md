@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-28** — NO CONSUMER-VISIBLE CHANGE: `BigDecimal.power` loses a branch that could never run (the working value is always scaled down, never up; found by the 2026-11-27 mutation run).
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** whole-module mutation run (843/974, 131 eq); 26 tests in `src/mutation_test.zig` and `big.zig`. Test only.
 - **2026-11-21** — **NO CONSUMER-VISIBLE CHANGE (speed only):** `BigDecimal.toFloat` of a coefficient wider than 800 digits reads the leading 800 digits plus a sticky digit instead of converting every digit (the result is the same correctly rounded `f64`; a 190,000-digit value took seconds, now milliseconds). Tests: ties, ties broken by a far digit and random wide values against `std.fmt.parseFloat` of the whole text.
 - **2026-11-20** — **Source-breaking (pub error set) / behaviour change:** `BigDecimal.toStringAlloc` refuses plain output needing more than `max_align_shift` padding zeros with the new `error.TooLarge` instead of `error.OutOfMemory` (a policy refusal is no longer reported as a failed allocation); its return type is the new `BigDecimal.ToStringError` = `Allocator.Error || error{TooLarge}`, so a `switch` over the old set needs the new value. `format` (`{f}`) still reports `WriteFailed`. Tests in `sweep_test.zig`.
