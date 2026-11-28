@@ -718,18 +718,31 @@ same thread).
 - **Auth, rate limiting, routing-level path normalization** — the sibling modules' (`aaa-gate`/`jwt`, `ratelimit`,
   `router`); see *Threat model / out of scope*.
 
+## Build options
+
+Consumer build options (CONVENTIONS §4.2), for a server that never terminates TLS itself:
+
+| option | values | default | `-Dprofile=small` |
+|---|---|---|---|
+| `http-tls` | `true` / `false` | `true` (graded) | `false` |
+
+- **`false`:** `Server.tls_enabled` is false and `Options.tls` has the type `?void`, so nothing of
+  `tls_listener`, `tlsserver` and the TLS stack behind it (`tls13`, x509 chain checks, `rsa`,
+  `p256`/`p521`, `ct25519`, `hpke`) is analysed or linked into a server. A TLS configuration does
+  not compile; `.tls = {}` is refused by `bind` with `error.InvalidOptions` (test "built without
+  TLS ..."). The client side (`http.Client` over `tlsclient`) is unaffected.
+- **Why it exists:** `Options.tls` (2026-11-21) is a runtime value, and a runtime-optional
+  listener is compiled whether or not it is ever set. Measured on a plaintext ICMP-monitor
+  service (ReleaseSafe, `-Ddns-doh=false -Ddns-dot=false`): `.text` 6.15 MB with the listener,
+  **1.84 MB** with `-Dhttp-tls=false` (no `tls_listener`/`tlsserver`/`certverify` symbol left).
+  Size probe `tools/sizeprobe.zig` (`init` + `bind` + an unreached `serve`; ReleaseSmall, native
+  x86_64, stripped): **2 061 448 → 358 272 B** under `-Dprofile=small`.
+- **What the consumer loses:** HTTPS served by the listener itself. A TLS-terminating proxy in
+  front, or a caller that runs its own TLS and hands the stream to `serveStream`/`serveByAlpn`,
+  still works.
+
 ## Backlog / deferred
 
-- **A plaintext server carries the whole TLS server (2026-11-28, from a consumer repin).**
-  Since `Server.Options.tls` (2026-11-21) `http` depends on `tlsserver`, and the option is a
-  runtime value, so every server binary links `tls_listener` and its closure (`tls13`,
-  `x509`/certverify, `rsa` up to 8192 bits, `p256`/`p521`, `ct25519`, `hpke`) whether it sets
-  `tls` or not. Measured on a plaintext ICMP-monitor service built with `-Ddns-doh=false
-  -Ddns-dot=false`: `.text` 1.50 MB → 6.15 MB between pins `33ce7a5d5` and `2026-11-25`, the
-  growth being exactly that closure. Wanted: a build option in the `dns-doh` / `dns-dot`
-  pattern (`-Dhttp-tls`, default `true`, `-Dprofile=small` → `false`; off, `Options.tls`
-  set is refused at `listen`), or a comptime switch, so a server that never terminates TLS
-  does not pay for it. Deferred by the owner (2026-11-28); consumers accept the size for now.
 
 ## Anchoring
 

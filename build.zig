@@ -646,6 +646,11 @@ pub fn build(b: *std.Build) void {
         "dns-dot",
         "dns: DNS over TLS in Resolver (default true; profile=small false = no tlsclient in the binary, transport .tls is refused)",
     ));
+    zl_options.addOption(?bool, "http_tls", b.option(
+        bool,
+        "http-tls",
+        "http: TLS termination in Server (Options.tls) via tlsserver (default true; profile=small false = no tlsserver in a server binary, Options.tls cannot be set)",
+    ));
     zl_options.addOption(?bool, "dns_idna", b.option(
         bool,
         "dns-idna",

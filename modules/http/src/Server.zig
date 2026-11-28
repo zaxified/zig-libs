@@ -93,6 +93,7 @@
 //! this — they remain the cleartext path.
 
 const std = @import("std");
+const zl_options = @import("zl_options");
 const testkit = @import("testkit");
 const builtin = @import("builtin");
 const http = @import("root.zig");
@@ -121,6 +122,39 @@ const datefmt = @import("datefmt");
 const netaddr = @import("netaddr");
 const proxyproto = @import("proxyproto");
 pub const tls_listener = @import("tls_listener.zig");
+
+/// Whether the TLS listener is compiled in: `-Dhttp-tls` (CONVENTIONS §4.2),
+/// default `true`, `false` under `-Dprofile=small`. Without it `tlsserver`
+/// and the TLS stack behind it are not analysed or linked into a server, and
+/// `Options.tls` has the type `?void`: a TLS configuration does not compile,
+/// and `.tls = {}` is refused by `bind` with `error.InvalidOptions`.
+/// `Options.tls` is a runtime value, so a server that never sets it still
+/// carried the whole TLS server before this option (SPEC § Build options).
+pub const tls_enabled: bool = zl_options.http_tls orelse switch (zl_options.profile) {
+    .default => true,
+    .small => false,
+};
+/// `Options.tls`'s payload: `tls_listener.Options`, or `void` without TLS.
+pub const TlsOptions = if (tls_enabled) tls_listener.Options else void;
+const TlsSession = if (tls_enabled) tls_listener.Session else NoTlsSession;
+
+/// Stands in for `tls_listener.Session` in a build without TLS: never made
+/// (the session pointer is always null there), so nothing here runs.
+const NoTlsSession = struct {
+    in_buf: []u8,
+    out_buf: []u8,
+    app_in: struct { reader: Reader },
+    app_out: struct { writer: Writer },
+    fn handshake(_: *NoTlsSession, _: *Reader, _: *Writer, _: []u8, _: []u8) error{Unsupported}!?[]const u8 {
+        unreachable;
+    }
+    fn close(_: *NoTlsSession) void {
+        unreachable;
+    }
+    fn destroy(_: *NoTlsSession) void {
+        unreachable;
+    }
+};
 const held_mod = @import("held.zig");
 /// Long-lived responses (see `held.zig`): Go's `Request.Context().Done()` +
 /// `context.AfterFunc` (`PeerWatch`) and a response held open and fed from
@@ -573,8 +607,9 @@ pub const Options = struct {
     /// before the handshake. Timeouts apply to the handshake as to any read.
     /// ⚠ `read_buffer_size` and `write_buffer_size` are the HTTP loops'
     /// buffers; the TLS record buffers are separate (about 16 KiB in, the
-    /// handshake flight out). See `tls_listener.Options`.
-    tls: ?tls_listener.Options = null,
+    /// handshake flight out). See `tls_listener.Options`. `?void` in a build
+    /// with `-Dhttp-tls=false` (`tls_enabled`).
+    tls: ?TlsOptions = null,
     /// Lend a connection its working memory one request at a time instead of
     /// taking the caller's for the whole connection. Null keeps the buffers
     /// the serving loop allocates per connection, which is what every caller
@@ -1086,6 +1121,7 @@ pub const BindError = error{ BadAddress, ListenFailed, Canceled, InvalidOptions,
 pub fn bind(s: *Server) BindError!void {
     if (s.listener != null) return error.AlreadyBound;
     if (s.options.read_buffer_size == 0 or slabSize(&s.options) == null) return error.InvalidOptions;
+    if (!tls_enabled and s.options.tls != null) return error.InvalidOptions;
     s.last_bind_error = null;
     const n = @max(1, s.options.accept_threads);
     // The multicore engine needs SO_REUSEPORT on every listener; the kernel
@@ -1669,7 +1705,10 @@ fn connMain(s: *Server, stream: net.Stream) void {
     };
 
     const o = &s.options;
-    const tls_sess: ?*tls_listener.Session = if (o.tls) |t| tls_listener.Session.create(s.gpa, s.io, t) catch return else null;
+    const tls_sess: ?*TlsSession = if (comptime tls_enabled)
+        (if (o.tls) |t| TlsSession.create(s.gpa, s.io, t) catch return else null)
+    else
+        null;
     defer if (tls_sess) |t| t.destroy();
     const total = slabSize(o) orelse return; // refused by `init`; `options` is a pub field
     const slab = s.gpa.alloc(u8, total) catch return; // overloaded: drop the connection
@@ -12285,6 +12324,16 @@ test "normalizePathInto refuses a short buffer (2026-11-07)" {
     var buf: [4]u8 = undefined;
     try testing.expectError(error.NoSpaceLeft, normalizePathInto(&buf, "/a/./b"));
     try testing.expectEqualStrings("/a/b", try normalizePathInto(&buf, "/a/b"));
+}
+
+test "built without TLS (-Dhttp-tls=false), Options.tls set is refused by bind" {
+    if (comptime tls_enabled) return error.SkipZigTest; // the listener has its own tests
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var s = Server.init(threaded.io(), testing.allocator, .{ .handler = testHandler, .tls = {} });
+    defer s.deinit();
+    try testing.expectError(error.InvalidOptions, s.bind());
+    try testing.expectEqual(@as(?[]const u8, null), s.bindErrorName());
 }
 
 test "Server: bad options, double bind, serve before bind are errors, not panics (2026-11-07)" {

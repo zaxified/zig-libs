@@ -289,6 +289,7 @@ fn tlsListenerHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror
 }
 
 fn tlsListenerRig(client_h2: bool) !void {
+    if (comptime !Server.tls_enabled) return error.SkipZigTest; // `-Dhttp-tls=false`: the refusal has its own test
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
