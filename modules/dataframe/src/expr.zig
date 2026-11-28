@@ -806,6 +806,9 @@ const Inst = union(enum) {
     if_else,
     coalesce: u32,
     cast: ColumnType,
+    /// `cast` of a nested operand to text or categorical: its JSON written with the operand's
+    /// declared schema `col` (an instant inside stays RFC 3339), as the column `cast` does.
+    cast_nested: struct { to: ColumnType, col: *const Column },
     replace: struct { from: []const u8, to: []const u8 },
     round: struct { decimals: i32, mode: fnx.RoundMode },
     round_sig_figs: u32,
@@ -1245,7 +1248,14 @@ const Compiler = struct {
                 } else {
                     try c.go(k.x, depth + 1);
                     if (src_bin and k.to != .binary) try c.push(.bin_to_text, 1);
-                    try c.push(.{ .cast = k.to }, 1);
+                    const sh = shapeOf(c.f, k.x);
+                    if ((k.to == .text or k.to == .categorical) and sh.inner.len > 0) {
+                        // The operand's schema: a struct column's fields, else a list's element.
+                        const is_struct = k.x.* == .col and c.f.columnType(k.x.col) == .@"struct";
+                        const col = try c.a.create(Column);
+                        col.* = .{ .name = "", .type = if (is_struct) .@"struct" else .list, .inner = sh.inner };
+                        try c.push(.{ .cast_nested = .{ .to = k.to, .col = col } }, 1);
+                    } else try c.push(.{ .cast = k.to }, 1);
                 }
             },
             .replace => |r| {
@@ -2522,6 +2532,15 @@ fn eval(tmp: std.mem.Allocator, last: std.mem.Allocator, one_a: std.mem.Allocato
                 sp = base + 1;
             },
             .cast => |to| stack[sp - 1] = try castValue(a, stack[sp - 1], to),
+            .cast_nested => |cn| {
+                const v = stack[sp - 1];
+                stack[sp - 1] = if (v == .list or v == .record) blk: {
+                    var out: std.Io.Writer.Allocating = .init(a);
+                    defer out.deinit();
+                    jsonio.writeValue(&out.writer, v, cn.col.*, 0) catch return error.OutOfMemory; // an Allocating writer fails only so
+                    break :blk Value{ .text = try out.toOwnedSlice() };
+                } else try castValue(a, v, cn.to);
+            },
             .replace => |r| {
                 const v = stack[sp - 1];
                 stack[sp - 1] = if (v == .text)
@@ -3103,10 +3122,18 @@ fn shapeOf(f: Frame, e: *const Expr) Shape {
         .list_sample => |r| asList(shapeOf(f, r.x)),
         .list_filter => |r| asList(shapeOf(f, r.x)),
         .field => |r| if (fieldColumn(f, r.x, r.name)) |c| .{ .inner = c.inner, .typed = c.type == .list or c.type == .array, .width = if (c.type == .array) c.array_width else null } else .{},
+        // The element type of the first part that declares one: a list part's element, or a
+        // plain column part's own type (polars `concat_list` of a Datetime column is
+        // List[Datetime]; without it a cast to text wrote raw microseconds, mutation 2026-11-28).
+        // A zone is not carried (the instant is, written in UTC), as `concat_arr` does.
         .concat_list => |xs| .{
             .inner = for (xs) |*x| {
                 const t = shapeOf(f, x).inner;
                 if (t.len > 0) break t;
+                if (x.* == .col) if (f.columnType(x.col)) |ct| switch (ct) {
+                    .list, .array, .@"struct" => {},
+                    else => break scalarItem(ct),
+                };
             } else &.{},
             .typed = true,
         },

@@ -923,3 +923,23 @@ test "if_else and coalesce of an Int64 and a Float64 branch are Float64 in every
     try testing.expectEqual(ColumnType.float, co.columnType("r").?);
     try testing.expectEqual(@as(f64, 0x1p63), co.cell(0, "r").?.float);
 }
+
+test "concat_list of a timestamp column declares the element type: its text is RFC 3339, not microseconds" {
+    // Found by the 2026-11-28 whole-module mutation run (agent H1b, id 365): the list carried
+    // no element column, so `cast(.text)` wrote `[1721044800000000]`. polars' `concat_list` of
+    // a Datetime column is List[Datetime]; 1721044800 s is 2024-07-15T12:00:00Z.
+    var ar = arena();
+    defer ar.deinit();
+    const a = ar.allocator();
+    const cols = try a.dupe(df.Column, &.{.{ .name = "ts", .type = .timestamp }});
+    const data = try a.dupe(df.ColumnData, &.{try fm.columnFromCells(a, &.{ci(1721044800000000)})});
+    const f: Frame = .{ .columns = cols, .data = data, .len = 1 };
+    const ts: Expr = .{ .col = "ts" };
+    const g = try df.mutate(a, f, &.{.{ .out = "l", .expr = .{ .concat_list = &.{ts} } }});
+    try testing.expectEqual(ColumnType.timestamp, g.columns[1].innerAt(0, "").?.type);
+    const l: Expr = .{ .col = "l" };
+    const h = try df.mutate(a, g, &.{.{ .out = "t", .expr = .{ .cast = .{ .x = &l, .to = .text } } }});
+    const t = h.cell(0, "t").?.text;
+    try testing.expect(std.mem.startsWith(u8, t, "[\"2024-07-15T12:00:00"));
+    try testing.expect(std.mem.endsWith(u8, t, "\"]"));
+}
