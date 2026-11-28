@@ -1858,7 +1858,9 @@ pub fn sortedRowsPer(a: std.mem.Allocator, f: Frame, idxs: []const usize, dirs: 
 fn appendValueKey(a: std.mem.Allocator, buf: *std.ArrayList(u8), v: Value) Error!void {
     switch (v) {
         .null => try buf.append(a, 0),
-        .bool => |b| try buf.append(a, if (b) '1' else '0'),
+        // pandas names the columns `True`/`False` (the module's own bool text, as `render`
+        // and the CSV writer's `true_text`); not `1`/`0`, which collide with int keys.
+        .bool => |b| try buf.appendSlice(a, if (b) "True" else "False"),
         .int => |i| try buf.print(a, "{d}", .{i}),
         .uint => |u| try buf.print(a, "{d}", .{u}),
         .float => |x| try buf.print(a, "{d}", .{x}),

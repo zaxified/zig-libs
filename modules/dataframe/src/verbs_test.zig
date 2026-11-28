@@ -461,3 +461,27 @@ test "frame pivot refuses an oversized matrix" {
     const spec: sp.PivotSpec = .{ .row_key = "r", .col_key = "c", .value_col = "r" };
     try testing.expectError(error.TooLarge, frame.pivot(a, f, spec));
 }
+
+test "pivot names boolean key columns True and False, in that order False first (pandas pivot_table)" {
+    // Mutation 2026-11-28 (whole run, id 10300): the key names were `1`/`0` and no test
+    // read them, so swapping the two names passed. pandas' `pivot_table(columns=b)` labels
+    // the columns False, True; the module writes bools as `True`/`False` everywhere else.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cols = try a.dupe(Column, &.{ .{ .name = "r", .type = .int }, .{ .name = "b", .type = .bool }, .{ .name = "v", .type = .int } });
+    const rows = try a.dupe([]const Value, &.{
+        try a.dupe(Value, &.{ .{ .int = 1 }, .{ .bool = true }, .{ .int = 10 } }),
+        try a.dupe(Value, &.{ .{ .int = 1 }, .{ .bool = false }, .{ .int = 20 } }),
+        try a.dupe(Value, &.{ .{ .int = 2 }, .{ .bool = true }, .{ .int = 30 } }),
+    });
+    const f = try F(a, .{ .columns = cols, .rows = rows });
+    const p = try frame.pivot(a, f, .{ .row_key = "r", .col_key = "b", .value_col = "v", .agg = .sum });
+    try testing.expectEqual(@as(usize, 3), p.columns.len);
+    try testing.expectEqualStrings("False", p.columns[1].name);
+    try testing.expectEqualStrings("True", p.columns[2].name);
+    try testing.expectEqual(@as(?f64, 20), p.data[1].get(0).asFloat()); // a sum with a missing cell is float, as in pandas
+    try testing.expectEqual(Value.null, p.data[1].get(1));
+    try testing.expectEqual(@as(?f64, 10), p.data[2].get(0).asFloat()); // a sum with a missing cell is float, as in pandas
+    try testing.expectEqual(@as(?f64, 30), p.data[2].get(1).asFloat()); // a sum with a missing cell is float, as in pandas
+}
