@@ -6,7 +6,7 @@
 
 **Scope:** core — rust-bitcoin `bip32` + rust-bip39 / bitcoinjs `bip39`+`bip32` (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-11-19 (266/287, 21 eq) · src abae98b642c6f00a
+**Audit:** review 2026-09-10 · mutation 2026-11-28 (310/334, 24 eq) · src 7711b693861ecb63
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BIP32_FUZZ; derive at 1/2 of it) · ct 2026-09-16 (ctgrind)
 
@@ -318,9 +318,18 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   against the private side, serialization round trip; scaled to half the budget), each with a
   reach test that every outcome is hit.
 - **Dead-stack probe** (`src/stackprobe_test.zig`): see *Threat model*; it needs a ReleaseFast
-  build and is usable in a schemata ReleaseFast build. It covers `mnemonicToSeedNormalized` (an ASCII mnemonic and passphrase, through the normalisation copies).
+  build and is usable in a schemata ReleaseFast build. It covers `mnemonicToSeedNormalized` (an ASCII mnemonic and passphrase, through the normalisation copies), `mnemonicToEntropyIn` and `validateMnemonicIn`.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last
   whole-module mutation run and the delta runs after it.
+- **Delta mutation 2026-11-28** (the multi-language and NFKD layer since 2026-11-19: the `*In` variants, the
+  separator, `nfkd`/`isAscii`, `mnemonicToSeedNormalized`, `wordIndexT`, the `wordlist.zig` table dispatch; the
+  word lists are data and `bip32.zig` changed only in comments): 47 mutants, 44 killed, 3 equivalent (the
+  separator guard's `<`/`<=`, whose boundary case fails the next guard with the same `BufferTooSmall`; the ASCII
+  shortcut forced or bypassed, cost-only since NFKD of ASCII is the identity). The three burn/wipe mutants ran in a
+  ReleaseFast schemata build. New tests in `src/mutation_test.zig`: a lone continuation byte is `InvalidUtf8`,
+  allocation failures in both normalisations, a segment past `unitext`'s `max_segment` is `TooLarge`,
+  `validateMnemonicIn` per language, and (ReleaseFast) the normalised copies wiped before they are freed; the stack
+  probe covers `mnemonicToEntropyIn` and `validateMnemonicIn`.
 
 ## What is deliberately not done
 

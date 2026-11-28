@@ -291,6 +291,18 @@ noinline fn callMnemonicToSeed() void {
 /// Static, so the normalised copies are never on the scanned stack.
 var normalize_heap: [64 * 1024]u8 = undefined;
 
+noinline fn callMnemonicToEntropyIn() void {
+    var out: [bip39.max_entropy_bytes]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&normalize_heap);
+    _ = bip39.mnemonicToEntropyIn(fba.allocator(), .english, mnemonic, &out) catch unreachable;
+    std.crypto.secureZero(u8, &out);
+}
+
+noinline fn callValidateMnemonicIn() void {
+    var fba = std.heap.FixedBufferAllocator.init(&normalize_heap);
+    bip39.validateMnemonicIn(fba.allocator(), .english, mnemonic) catch unreachable;
+}
+
 noinline fn callMnemonicToSeedNormalized() void {
     var out: [64]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&normalize_heap);
@@ -321,6 +333,8 @@ const probes = [_]struct { name: []const u8, call: *const fn () void, skip: []co
     .{ .name = "entropyToMnemonic", .call = callEntropyToMnemonic },
     .{ .name = "mnemonicToSeed", .call = callMnemonicToSeed },
     .{ .name = "mnemonicToSeedNormalized", .call = callMnemonicToSeedNormalized },
+    .{ .name = "mnemonicToEntropyIn", .call = callMnemonicToEntropyIn },
+    .{ .name = "validateMnemonicIn", .call = callValidateMnemonicIn },
 };
 
 fn buildNeedles(n: *Needles) !void {

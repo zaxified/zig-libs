@@ -100,6 +100,7 @@ test {
     _ = @import("slip132_test.zig");
     _ = @import("stackprobe_test.zig");
     _ = @import("stackprobe2_test.zig");
+    _ = @import("mutation_test.zig");
     _ = @import("fuzz_test.zig");
 }
 
