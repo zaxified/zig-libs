@@ -1127,3 +1127,70 @@ test "Parallel: SigningKey.initInPlaceParallel is the same key as initInPlace" {
     defer gpa.free(buf_b);
     try std.testing.expectEqualSlices(u8, try a.sign("x", buf_a), try b.sign("x", buf_b));
 }
+
+// ── mutation 2026-11-28: whole-module mutation run of lms ──
+
+const kat = @import("kat_vectors.zig");
+
+test "mutation 2026-11-28: the run-time Hasher gives SHA-256/192 and SHAKE256/192 as truncations, zero past the length" {
+    const Shake256 = std.crypto.hash.sha3.Shake256;
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    var s = core.Hasher.init(.{ .hash = .shake256, .len = 24 });
+    s.update("abc");
+    const got_s = s.final();
+    var want_s: [24]u8 = undefined;
+    Shake256.hash("abc", &want_s, .{});
+    try std.testing.expectEqualSlices(u8, &want_s, got_s[0..24]);
+    try std.testing.expectEqualSlices(u8, &@as([8]u8, @splat(0)), got_s[24..]);
+    var h = core.Hasher.init(.{ .hash = .sha256, .len = 24 });
+    h.update("abc");
+    const got_h = h.final();
+    var want_h: [32]u8 = undefined;
+    Sha256.hash("abc", &want_h, .{});
+    try std.testing.expectEqualSlices(u8, want_h[0..24], got_h[0..24]);
+    try std.testing.expectEqualSlices(u8, &@as([8]u8, @splat(0)), got_h[24..]);
+}
+
+test "mutation 2026-11-28: public-key lengths and the HSS public key's length and level checks" {
+    // peekLen needs the 4-octet typecode and nothing more.
+    try std.testing.expectEqual(@as(?usize, 56), core.LmsPublicKey.peekLen(&.{ 0, 0, 0, 5 }));
+    try std.testing.expectEqual(@as(?usize, null), core.LmsPublicKey.peekLen(&.{ 0, 0, 5 }));
+    const pk = try core.HssPublicKey.parse(&kat.bytes(kat.tc1_pub));
+    try std.testing.expectEqual(kat.bytes(kat.tc1_pub).len, pk.encodedLen());
+    var buf: [core.HssPublicKey.max_encoded_len]u8 = undefined;
+    try std.testing.expectEqual(pk.encodedLen(), pk.encode(&buf).len);
+    // Four octets are an HSS public key's level count: refused for its value first, else for the missing LMS key.
+    try std.testing.expectError(error.InvalidLevels, core.HssPublicKey.parse(&.{ 0, 0, 0, 0 }));
+    try std.testing.expectError(error.InvalidLevels, core.HssPublicKey.parse(&.{ 0, 0, 0, 9 }));
+    try std.testing.expectError(error.InvalidLength, core.HssPublicKey.parse(&.{ 0, 0, 0, 1 }));
+    try std.testing.expectError(error.InvalidLength, core.HssPublicKey.parse(&.{ 0, 0, 0 }));
+}
+
+test "mutation 2026-11-28: an HSS signature that ends inside the next public key is refused, not read" {
+    const pk = try core.HssPublicKey.parse(&kat.bytes(kat.tc1_pub));
+    const msg = kat.bytes(kat.tc1_msg);
+    const sig = kat.bytes(kat.tc1_sig);
+    try std.testing.expect(pk.verify(&msg, &sig));
+    const sl = core.lmsSignatureLength(pk.top.lms, pk.top.ots);
+    const pl = core.LmsPublicKey.peekLen(sig[4 + sl ..]).?;
+    // One octet short of the signature's own next public key.
+    try std.testing.expect(!pk.verify(&msg, sig[0 .. 4 + sl + pl - 1]));
+    try std.testing.expect(!pk.verify(&msg, sig[0 .. 4 + sl + 3]));
+}
+
+test "mutation 2026-11-28: a restored exhausted position needs no valid leaf indices; hssSignatureLength is 0 for 0 or 9 levels" {
+    const levels = [_]Level{.{ .lms = .sha256_m32_h5, .ots = .sha256_n32_w8 }};
+    var sk: lms.SecretKey = undefined;
+    const seed = seedOf(1);
+    try lms.SecretKey.init(&sk, gpa, &levels, &seed, idOf(2), .{ .q = @splat(99), .exhausted = true });
+    defer sk.deinit();
+    var out: [4096]u8 = undefined;
+    try std.testing.expectError(error.KeyExhausted, sk.sign("x", &out));
+    // Not exhausted: the same indices are InvalidPosition.
+    var sk2: lms.SecretKey = undefined;
+    try std.testing.expectError(error.InvalidPosition, lms.SecretKey.init(&sk2, gpa, &levels, &seed, idOf(2), .{ .q = @splat(99) }));
+    try std.testing.expectEqual(@as(usize, 0), lms.hssSignatureLength(&.{}));
+    const nine: [9]Level = @splat(.{ .lms = .sha256_m32_h5, .ots = .sha256_n32_w8 });
+    try std.testing.expectEqual(@as(usize, 0), lms.hssSignatureLength(&nine));
+    try std.testing.expect(lms.hssSignatureLength(&levels) > 0);
+}

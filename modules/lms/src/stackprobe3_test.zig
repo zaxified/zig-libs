@@ -8,6 +8,7 @@
 //! ReleaseSmall only. Coverage sweep 2026-11-26.
 
 const std = @import("std");
+const burn = @import("burn.zig");
 const lms = @import("root.zig");
 const sp = @import("testkit").stackprobe;
 
@@ -38,7 +39,13 @@ test "STACKPROBE: Tree.initCached / initParallel / initCachedParallel leave no S
     var h: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash("lms probe3 id", &h, .{});
     id = h[0..16].*;
-    _ = try P.run("Tree.initCached (c=2)", initCachedW, .{&seed}, &.{&seed}, .{});
-    _ = try P.run("Tree.initParallel (1 task)", initParallelW, .{&seed}, &.{&seed}, .{});
-    _ = try P.run("Tree.initCachedParallel (c=2, 1 task)", initCachedParallelW, .{&seed}, &.{&seed}, .{});
+    const r_initCachedW = try P.run("Tree.initCached (c=2)", initCachedW, .{&seed}, &.{&seed}, .{});
+    // The entry point burns burn.init_burn (F1 whole-module run, 2026-11-28): deriveX's 2 KiB burns do not.
+    try std.testing.expect(r_initCachedW.burn_len >= burn.init_burn);
+    const r_initParallelW = try P.run("Tree.initParallel (1 task)", initParallelW, .{&seed}, &.{&seed}, .{});
+    // The entry point burns burn.init_burn (F1 whole-module run, 2026-11-28): deriveX's 2 KiB burns do not.
+    try std.testing.expect(r_initParallelW.burn_len >= burn.init_burn);
+    const r_initCachedParallelW = try P.run("Tree.initCachedParallel (c=2, 1 task)", initCachedParallelW, .{&seed}, &.{&seed}, .{});
+    // The entry point burns burn.init_burn (F1 whole-module run, 2026-11-28): deriveX's 2 KiB burns do not.
+    try std.testing.expect(r_initCachedParallelW.burn_len >= burn.init_burn);
 }

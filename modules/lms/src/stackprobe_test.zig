@@ -29,6 +29,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const lms = @import("root.zig");
 const core = @import("core.zig");
+const burn = @import("burn.zig");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Tree = lms.Tree;
@@ -297,7 +298,7 @@ inline fn measure(call: *const fn () void, n: *const Needles) Hits {
 
 /// Returns stack residue; `heap` (when non-null) is scanned after the final
 /// call and its residue added to `heap_out`.
-fn runProbe(label: []const u8, call: *const fn () void, n: *const Needles, heap: ?[]const u8) !usize {
+fn runProbe(label: []const u8, call: *const fn () void, n: *const Needles, heap: ?[]const u8, min_burn: usize) !usize {
     region_hi = stackHere() - PAD;
     region_lo = region_hi - WINDOW;
 
@@ -339,7 +340,7 @@ fn runProbe(label: []const u8, call: *const fn () void, n: *const Needles, heap:
     }
     try std.testing.expectEqual(@as(usize, 0), neg_sum);
     try std.testing.expect(pos_sum >= 1); // the scan can see a parked secret
-    residueCheck(label);
+    residueCheck(label, min_burn);
     return sum + heap_sum;
 }
 
@@ -391,6 +392,12 @@ noinline fn callLmsSign() void {
     std.mem.doNotOptimizeAway(sig.ptr);
 }
 
+noinline fn callLmsSignRnd() void {
+    const rnd: [32]u8 = @splat(0x5a);
+    const sig = lsk.tree.signWithRandomizer(3, message, &rnd, &sig_buf) catch unreachable;
+    std.mem.doNotOptimizeAway(sig.ptr);
+}
+
 noinline fn callHssBuild() void {
     heap_fba.reset();
     skInit(&hsk, heap_fba.allocator(), &cur_seed) catch unreachable;
@@ -431,7 +438,7 @@ test "STACKPROBE: no seed, OTS private value or chain value on the dead stack or
         allLeavesNeedles(n, &cur_id, &cur_seed, null);
         n.sort();
         callLmsKeygen(); // warm
-        bad += try runProbe("Tree.init + deinit (h5/w4)", callLmsKeygen, n, &heap_buf);
+        bad += try runProbe("Tree.init + deinit (h5/w4)", callLmsKeygen, n, &heap_buf, burn.init_burn);
     }
     try lskInit(&lsk, key_fba.allocator(), &cur_seed);
     defer lsk.deinit();
@@ -440,7 +447,9 @@ test "STACKPROBE: no seed, OTS private value or chain value on the dead stack or
         n.addImage("SEED", &cur_seed);
         otsNeedles(n, ots_set, &cur_id, 3, &cur_seed, message);
         n.sort();
-        bad += try runProbe("LmsSecretKey.sign (h5/w4, leaf 3)", callLmsSign, n, null);
+        bad += try runProbe("LmsSecretKey.sign (h5/w4, leaf 3)", callLmsSign, n, null, burn.sign_burn);
+        // The caller-chosen randomizer is public: the same needles, the entry point without deriveRandomizer.
+        bad += try runProbe("Tree.signWithRandomizer (h5/w4, leaf 3)", callLmsSignRnd, n, null, burn.sign_burn);
     }
 
     // ── HSS (2 levels): init + first sign (builds the child), and a later sign ──
@@ -462,7 +471,7 @@ test "STACKPROBE: no seed, OTS private value or chain value on the dead stack or
         otsNeedles(n, ots_set, &cur_id, 0, &cur_seed, child_pk);
         otsNeedles(n, ots_set, &child.id, 0, &child.seed, message);
         n.sort();
-        bad += try runProbe("SecretKey.init + SigningKey.init/sign/deinit (HSS 2 levels, builds child)", callHssBuild, n, &heap_buf);
+        bad += try runProbe("SecretKey.init + SigningKey.init/sign/deinit (HSS 2 levels, builds child)", callHssBuild, n, &heap_buf, burn.hss_burn);
     }
     try skInit(&hsk_built, key_fba.allocator(), &cur_seed);
     defer hsk_built.deinit();
@@ -473,7 +482,7 @@ test "STACKPROBE: no seed, OTS private value or chain value on the dead stack or
         n.addImage("child SEED", &child.seed);
         otsNeedles(n, ots_set, &child.id, 0, &child.seed, message);
         n.sort();
-        bad += try runProbe("SecretKey.sign (HSS, child built)", callHssSign, n, null);
+        bad += try runProbe("SecretKey.sign (HSS, child built)", callHssSign, n, null, burn.sign_burn);
     }
     try std.testing.expectEqual(@as(usize, 0), bad);
 }
@@ -490,11 +499,19 @@ test "STACKPROBE: no seed, OTS private value or chain value on the dead stack or
 // such a run (a call that does not burn) is not judged. Failures print here
 // and are asserted by the last test in this file.
 var residue_failures: usize = 0;
-fn residueCheck(label: []const u8) void {
+fn residueCheck(label: []const u8, min_burn: usize) void {
     const r = @import("testkit").stackprobe.residueOf(&snap, 0xC7, 512);
     // Burn presence (2026-11-26): a snapshot with no zero run is "not judged" by the residue rule, so a
     // removed entry-point burn passed this probe unless a named needle survived (dtls 1.3, whole-module
     // mutation run). Every measured call must burn.
+    // Burn length (2026-11-28, F1 whole-module run): `burn.stack(n)` writes n contiguous zero bytes, so the longest
+    // zero run is at least the entry point's own burn constant. Without it the 2 KiB burns `deriveX` runs at every
+    // chain start satisfied the rule above and a removed or shrunk Tree.init / HSS entry burn passed.
+    if (r.burn_len != 0 and r.burn_len < min_burn) {
+        residue_failures += 1;
+        std.debug.print("\n=== STACKPROBE burn too short ({t}): {s}: longest zero run {d} B, the entry point burns {d} B ===\n", .{ builtin.mode, label, r.burn_len, min_burn });
+        return;
+    }
     if (r.burn_len == 0) {
         residue_failures += 1;
         std.debug.print("\n=== STACKPROBE burn missing ({t}): {s}: no zero run of the minimum burn length in the snapshot ===\n", .{ builtin.mode, label });
