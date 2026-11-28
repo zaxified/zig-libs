@@ -671,6 +671,8 @@ test {
     _ = @import("mut_ma_test.zig");
     _ = @import("mut_mb_test.zig");
     _ = @import("mut_m3_test.zig");
+    _ = @import("mut_h1_test.zig");
+    _ = @import("mut_h2_test.zig");
     _ = @import("catdur_test.zig");
     _ = @import("listfn.zig");
     _ = nestverbs;
