@@ -292,11 +292,10 @@ pub fn parseOpts(buf: []const u8, opts: Options) ParseError!ParseResult {
         if (buf.len < v1_prefix.len) return .{ .need_more = v1_prefix.len - buf.len };
         return parseV1(buf);
     }
-    const m2 = @min(buf.len, v2_signature.len);
-    if (std.mem.eql(u8, buf[0..m2], v2_signature[0..m2])) {
-        if (buf.len < v2_signature.len) return .{ .need_more = v2_signature.len - buf.len };
-        return parseV2(buf, opts);
-    }
+    // A whole v2 signature took the fast path above; only a short prefix of
+    // one is left.
+    if (buf.len < v2_signature.len and std.mem.eql(u8, buf, v2_signature[0..buf.len]))
+        return .{ .need_more = v2_signature.len - buf.len };
     return .absent;
 }
 

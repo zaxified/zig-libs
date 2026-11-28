@@ -5,7 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-11-28** — **Performance (no consumer-visible change):** `parseOpts` checks for a whole v2 signature first with one compare of a comptime length, before the two runtime-length prefix compares (v1 `PROXY `, then v2). Results are identical (a v2 signature never starts like the v1 prefix; partial prefixes still take the old path). Measured, instructions per parse (ReleaseFast, `perf stat`): TCP4 191 → 147, TCP6 with two TLVs 235 → 208, LOCAL 146 → 84. Validation (TLV bounds, CRC32C) is unchanged.
+- **2026-11-28** — **Performance (no consumer-visible change):** `parseOpts` checks for a whole v2 signature first with one compare of a comptime length, before the two runtime-length prefix compares (v1 `PROXY `, then v2). Results are identical (a v2 signature never starts like the v1 prefix; partial prefixes still answer `need_more`; the old whole-signature branch behind them, now unreachable, is removed). Measured, instructions per parse (ReleaseFast, `perf stat`): TCP4 191 → 147, TCP6 with two TLVs 235 → 208, LOCAL 146 → 84. Validation (TLV bounds, CRC32C) is unchanged.
 - **2026-11-21** — ADDED `Header.awsVpceId`, `azureLinkId` and `gcpPscConnectionId`: typed decoders for the cloud-provider TLVs, layouts from the providers' documentation (AWS: sub-type 0x01 + ASCII endpoint id; Azure: sub-type 0x01 + little-endian UINT32; GCP: 8 bytes network order). The raw `aws`/`azure`/`gcp` accessors are unchanged.
 - **2026-11-16** — Independent review fixes. **Behaviour change:** `default_max_v2_len` is 16 + 4096 (go-proxyproto's cap)
   instead of the specification's 536, which is a sender's guideline and refused legitimate TLV-heavy headers (set

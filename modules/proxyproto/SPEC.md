@@ -6,7 +6,7 @@
 
 **Scope:** core — pires/go-proxyproto v0.16.0 (surveyed 2026-11-15)
 
-**Audit:** review 2026-11-16 · mutation 2026-11-25 (251/255, 4 eq) · src 651f7c0a01c4caf3
+**Audit:** review 2026-11-16 · mutation 2026-11-28 (262/266, 4 eq) · src 4096b8fa9e316a55
 
 **Hardening:** fuzz 2026-11-15 (40,000,000 runs, clean, PROXYPROTO_FUZZ, all 17 reach labels hit) · ct n/a — the header is public data, no secret · panic 2026-11-15 (no-panic sweep, `tests.zig`: 20,000 hostile inputs through every pub entry point, safety checks on; plus the fuzz harness)
 
@@ -94,6 +94,10 @@ the test step; see Anchoring).
 - **Delta mutation 2026-11-25** (the AWS / Azure / GCP TLV accessors): 17 mutants, 17 killed, 0 open. Five length
   edges first survived; a new test covers the empty AWS id, the empty and the over-long Azure LinkID, and a nine-byte GCP
   id.
+- **Delta mutation 2026-11-28** (`parseOpts` whole, after the fixed-length v2 fast path): 11 mutants, 11 killed (one
+  as a HANG: a v1 prefix of exactly six bytes answered `need_more = 0`, and `read` asks for nothing forever), 0 open.
+  The fast path left the old whole-signature branch unreachable; it was removed before the run, so only a short v2
+  prefix reaches the second compare.
 
 ## What is deliberately not done
 
