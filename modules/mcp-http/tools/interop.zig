@@ -332,6 +332,13 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         const old = std.Io.Dir.cwd().readFileAlloc(io, out_path, arena, .limited(16 << 20)) catch "";
         if (!transcriptEqual(old, text)) {
             std.debug.print("interop-mcp-http: {s} is stale: the SDK or the transport moved -- re-take and read the diff\n", .{out_path});
+            // Where, so a CI run that cannot be re-taken by hand still names the change
+            // (full lane 46087003094 was stale on CI and fresh locally, with nothing printed).
+            const at = firstDifference(old, text);
+            const lo = at -| 160;
+            std.debug.print("  lengths: committed {d}, taken {d}; first difference at byte {d}\n", .{ old.len, text.len, at });
+            std.debug.print("  committed: ...{s}...\n", .{old[@min(lo, old.len)..@min(at + 160, old.len)]});
+            std.debug.print("  taken:     ...{s}...\n", .{text[@min(lo, text.len)..@min(at + 160, text.len)]});
             return 1;
         }
         std.debug.print("interop-mcp-http: SDK oracle fresh\n", .{});
@@ -352,6 +359,18 @@ fn transcriptEqual(a: []const u8, b: []const u8) bool {
         if (!std.ascii.isHex(a[i]) or !std.ascii.isHex(b[i])) return false;
     }
     return true;
+}
+
+/// The first byte `transcriptEqual` would refuse (hex digits on both sides are
+/// session ids and match), or the shorter length.
+fn firstDifference(a: []const u8, b: []const u8) usize {
+    const n = @min(a.len, b.len);
+    for (0..n) |i| {
+        if (a[i] == b[i]) continue;
+        if (std.ascii.isHex(a[i]) and std.ascii.isHex(b[i])) continue;
+        return i;
+    }
+    return n;
 }
 
 fn zstr(w: *std.Io.Writer, bytes: []const u8) !void {
