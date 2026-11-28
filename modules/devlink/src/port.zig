@@ -909,3 +909,29 @@ test "buildNewPort asks for a pci_sf port and buildDelPort names the port" {
     try testing.expectEqual(@as(?u32, 0x10058), (try parse(dpl.attrs)).index);
     try testing.expectError(error.InvalidRequest, buildNewPort(gpa, 0x19, 4, .{ .bus = "", .dev = "x" }, .{ .pf_number = 0 }));
 }
+
+test "mutation 2026-11-28: a function nest with no address has none; each FunctionSet field alone is a request, in an inactive state too; the port commands are not dumps" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const none = try parseFunction(&.{});
+    try testing.expect(none.hwAddr() == null);
+    const ph: handle.PortHandle = .{ .handle = .pci("0000:65:00.0"), .index = 3 };
+    const sets = [_]FunctionSet{
+        .{ .hw_addr = &.{ 2, 0, 0, 0, 0, 1 } },
+        .{ .state = .inactive },
+        .{ .state = .active },
+        .{ .caps = .{ .value = 1, .selector = 1 } },
+        .{ .max_io_eqs = 4 },
+    };
+    for (sets) |s| {
+        const msg = try buildSetPortFunction(gpa, 0x19, 3, ph, s);
+        defer gpa.free(msg);
+        try testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, msg[6..8], .little) & codec.NLM_F_DUMP);
+    }
+    const new = try buildNewPort(gpa, 0x19, 4, .pci("0000:06:00.0"), .{ .pf_number = 0 });
+    defer gpa.free(new);
+    try testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, new[6..8], .little) & codec.NLM_F_DUMP);
+    const del = try buildDelPort(gpa, 0x19, 5, ph);
+    defer gpa.free(del);
+    try testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, del[6..8], .little) & codec.NLM_F_DUMP);
+}

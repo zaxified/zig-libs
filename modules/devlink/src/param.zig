@@ -1135,3 +1135,15 @@ test "port parameter requests carry the port index; the set body is the device p
 
     try testing.expectError(error.InvalidRequest, buildPortParam(gpa, 0x19, 2, ph, ""));
 }
+
+test "mutation 2026-11-28: a single port parameter is read and set by a request that is not a dump" {
+    if (@import("builtin").cpu.arch.endian() != .little) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const ph: handle.PortHandle = .{ .handle = .pci("0000:65:00.0"), .index = 3 };
+    const get = try buildPortParam(gpa, 0x19, 2, ph, "enable_roce");
+    defer gpa.free(get);
+    try testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, get[6..8], .little) & codec.NLM_F_DUMP);
+    const set = try buildSetPortParam(gpa, 0x19, 3, ph, "enable_roce", .driverinit, .{ .flag = true });
+    defer gpa.free(set);
+    try testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, set[6..8], .little) & codec.NLM_F_DUMP);
+}

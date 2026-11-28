@@ -221,3 +221,13 @@ test "buildNotifyFilter names a device, a port of it, or nothing" {
     try testing.expectError(error.InvalidRequest, buildNotifyFilter(gpa, 0x19, 1, .{ .port_index = 9 }));
     try testing.expectError(error.InvalidRequest, buildNotifyFilter(gpa, 0x19, 1, .{ .handle = .{ .bus = "", .dev = "x" } }));
 }
+
+test "mutation 2026-11-28: the notification filter is a request that asks for an acknowledgement" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const msg = try buildNotifyFilter(gpa, 0x19, 1, .{});
+    defer gpa.free(msg);
+    const flags = std.mem.readInt(u16, msg[6..8], .little);
+    try testing.expect(flags & codec.NLM_F_REQUEST != 0);
+    try testing.expect(flags & codec.NLM_F_ACK != 0);
+}

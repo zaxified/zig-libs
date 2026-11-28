@@ -617,3 +617,10 @@ test {
     _ = request;
     _ = @import("goldens.zig");
 }
+
+test "mutation 2026-11-28: live: portParams refuses a malformed filter, a multicast group the kernel does not have is GroupNotFound" {
+    var dl = try openOrSkip();
+    defer dl.close();
+    try testing.expectError(error.InvalidRequest, dl.portParams(.{ .bus = "", .dev = "x" }));
+    try testing.expectError(error.GroupNotFound, EventSocket.openWith(&dl, &.{"no_such_group"}));
+}

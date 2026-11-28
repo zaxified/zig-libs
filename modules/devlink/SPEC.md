@@ -6,7 +6,7 @@
 
 **Scope:** mvp — iproute2 `devlink` 7.2.0 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-02 · mutation 2026-11-17 (48/52, 2 eq) · src 22b7625d73a75f40
+**Audit:** review 2026-09-02 · mutation 2026-11-28 (142/155, 11 eq) · src b0eb3594967d043a
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DEVLINK_FUZZ) · ct n/a — netlink device info (keyword review, 2026-10-07)
 
@@ -249,6 +249,9 @@ trip.
   each `NETNS_*` selector, the action value and the limit bitfield). Two paths have no offline test for want of a seam:
   `param`'s name-echo compare in `client.zig` and `collect` keeping the first family message run only on a `*Devlink`
   with a real socket, and so does `Devlink.reload` itself like the other client methods.
+- **Delta mutation 2026-11-28** (everything since 2026-11-17: health reporters, port functions and params, the
+  notification filter): 103 mutants, 94 killed, 2 equivalent, 7 unobservable (reply-dependent checks in
+  `client.zig`: `Devlink` holds a concrete `genl.Socket`, so there is no transport to inject). 9 new tests.
 - **UAPI constants:** `scripts/checks/check-uapi-consts.py` checks the module's kernel-ABI enum values against the
   kernel header.
 - **Bounds pinned by tests:** `value_max` (128) at `value_max` and `value_max + 1` on both the `.binary` and the unknown
@@ -460,6 +463,10 @@ survey's value to an operator or fleet agent; all fit CONVENTIONS §2 (pure Zig,
 | **shared buffers** (`SB_*`, 20 commands) | *BOUNCED (hardware):* Pool/port-pool/TC-bind matrix plus occupancy snapshots; coherent as a unit, untestable without a switch ASIC. Large. |
 | **selftests** | *BOUNCED (hardware):* `SELFTESTS_GET`/`RUN`; running one takes the device down. |
 | **linecards** | *BOUNCED (hardware):* Modular-chassis only; carries a `NESTED_DEVLINK` handle whose semantics deserve their own treatment. |
+
+- **Not a feature gap — an injectable transport for `Devlink`** (mutation 2026-11-28): the client holds a concrete `genl.Socket`, so its
+  reply-dependent checks in `client.zig` (name echo, family-message collection, 7 mutants) are tested only against a
+  real kernel. A reply-replay seam would make them offline-testable.
 
 ## Anchoring
 

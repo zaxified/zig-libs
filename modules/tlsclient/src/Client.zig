@@ -5013,3 +5013,125 @@ test "re-audit 2026-10-28: end: close_notify goes out on a minimal output; a too
         try std.testing.expectError(error.WriteFailed, c.end());
     }
 }
+
+// ── mutation 2026-11-28: delta mutation audit of the ECH confirmation, the hybrid shares ──
+
+/// RFC 9849 §7.2: HKDF-Expand-Label(HKDF-Extract(0, random), label, th, 8) with SHA-256, by hand
+/// (the HKDF extract is HMAC(salt, ikm); the 8-octet expansion is the first octets of T(1)).
+fn mutConfirm(random: *const [32]u8, label: []const u8, th: []const u8) [8]u8 {
+    const Hmac = crypto.auth.hmac.sha2.HmacSha256;
+    var prk: [32]u8 = undefined;
+    Hmac.create(&prk, random, &@as([32]u8, @splat(0)));
+    var info: [2 + 1 + 6 + 64 + 1 + 64 + 1]u8 = undefined;
+    var n: usize = 0;
+    mem.writeInt(u16, info[0..2], 8, .big);
+    info[2] = @intCast(6 + label.len);
+    @memcpy(info[3..9], "tls13 ");
+    @memcpy(info[9..][0..label.len], label);
+    n = 9 + label.len;
+    info[n] = @intCast(th.len);
+    @memcpy(info[n + 1 ..][0..th.len], th);
+    n += 1 + th.len;
+    info[n] = 1;
+    var t1: [32]u8 = undefined;
+    Hmac.create(&t1, info[0 .. n + 1], &prk);
+    return t1[0..8].*;
+}
+
+test "mutation 2026-11-28: echShConfirmed checks the last 8 random octets over the transcript, the inner hello and the ServerHello with them zero" {
+    const P = @FieldType(cipher.HandshakeCipher, "AES_128_GCM_SHA256").A;
+    const Sha256 = crypto.hash.sha2.Sha256;
+    const inner_random: [32]u8 = @splat(0x42);
+    var sh: [4 + 2 + 32 + 1 + 32 + 10]u8 = undefined;
+    for (&sh, 0..) |*b, i| b.* = @truncate(i * 3 + 1);
+    const inner = "the inner hello's bytes";
+    var prior = Sha256.init(.{});
+    prior.update("transcript so far");
+    var h = prior;
+    h.update(inner);
+    h.update(sh[0..30]);
+    h.update(&@as([8]u8, @splat(0)));
+    h.update(sh[38..]);
+    const conf = mutConfirm(&inner_random, "ech accept confirmation", &h.peek());
+    @memcpy(sh[30..38], &conf);
+    try std.testing.expect(echShConfirmed(P, prior, inner, &sh, &inner_random));
+    // Every part counts.
+    try std.testing.expect(!echShConfirmed(P, prior, "another inner hello", &sh, &inner_random));
+    try std.testing.expect(!echShConfirmed(P, Sha256.init(.{}), inner, &sh, &inner_random));
+    for ([_]usize{ 0, 29, 30, 37, 38, 60 }) |at| {
+        sh[at] ^= 1;
+        try std.testing.expect(!echShConfirmed(P, prior, inner, &sh, &inner_random));
+        sh[at] ^= 1;
+    }
+    var other = inner_random;
+    other[0] ^= 1;
+    try std.testing.expect(!echShConfirmed(P, prior, inner, &sh, &other));
+    // A ServerHello too short to hold the random is not a confirmation.
+    try std.testing.expect(!echShConfirmed(P, prior, inner, sh[0..37], &inner_random));
+}
+
+test "mutation 2026-11-28: echHrrConfirmed checks the extension's 8 octets over message_hash(inner hello 1) and the HelloRetryRequest with them zero" {
+    const P = @FieldType(cipher.HandshakeCipher, "AES_128_GCM_SHA256").A;
+    const Sha256 = crypto.hash.sha2.Sha256;
+    const inner_random: [32]u8 = @splat(0x24);
+    var hrr: [60]u8 = undefined;
+    for (&hrr, 0..) |*b, i| b.* = @truncate(i * 5 + 3);
+    const inner1 = "the first inner hello";
+    var h1: [32]u8 = undefined;
+    Sha256.hash(inner1, &h1, .{});
+    var t = Sha256.init(.{});
+    t.update(&.{ 254, 0, 0, 32 }); // message_hash, RFC 8446 §4.4.1
+    t.update(&h1);
+    t.update(hrr[0..20]);
+    t.update(&@as([8]u8, @splat(0)));
+    t.update(hrr[28..]);
+    const conf = mutConfirm(&inner_random, "hrr ech accept confirmation", &t.peek());
+    @memcpy(hrr[20..28], &conf);
+    const fresh = Sha256.init(.{});
+    try std.testing.expect(echHrrConfirmed(P, fresh, inner1, &hrr, hrr[20..28], &inner_random));
+    try std.testing.expect(!echHrrConfirmed(P, fresh, "another first hello", &hrr, hrr[20..28], &inner_random));
+    for ([_]usize{ 0, 19, 20, 27, 28, 59 }) |at| {
+        hrr[at] ^= 1;
+        try std.testing.expect(!echHrrConfirmed(P, fresh, inner1, &hrr, hrr[20..28], &inner_random));
+        hrr[at] ^= 1;
+    }
+}
+
+test "mutation 2026-11-28: encryptedExtensionsEch finds the retry configs among other extensions, and a second one is illegal_parameter" {
+    var none = [_]u8{ 0, 5, 0, 0 };
+    try std.testing.expect((try encryptedExtensionsEch(.fromTheirSlice(&none))) == null);
+    var one = [_]u8{ 0, 5, 0, 1, 9, 0xfe, 0x0d, 0, 2, 7, 8 };
+    try std.testing.expectEqualSlices(u8, &.{ 7, 8 }, (try encryptedExtensionsEch(.fromTheirSlice(&one))).?);
+    var two = [_]u8{ 0xfe, 0x0d, 0, 1, 7, 0xfe, 0x0d, 0, 1, 8 };
+    try std.testing.expectError(error.TlsIllegalParameter, encryptedExtensionsEch(.fromTheirSlice(&two)));
+}
+
+test "mutation 2026-11-28: the NIST hybrid shares are exactly the ECDH share and the ML-KEM ciphertext, nothing after it" {
+    var seed: [176]u8 = undefined;
+    for (&seed, 0..) |*b, i| b.* = @truncate(i *% 13 +% 5);
+    var seed2: [176]u8 = undefined;
+    for (&seed2, 0..) |*b, i| b.* = @truncate(i *% 17 +% 9);
+    var other = KeyShare.init(&seed2);
+    // P-256 + ML-KEM-768: 65 + 1088 octets.
+    {
+        var ks = KeyShare.init(&seed);
+        try ks.ensure(secp256r1_mlkem768);
+        try other.ensure(.secp256r1);
+        var share: [65 + mlkem.MLKem768.ciphertext_length + 1]u8 = @splat(0);
+        @memcpy(share[0..65], other.publicKey(.secp256r1));
+        try ks.exchange(secp256r1_mlkem768, share[0 .. share.len - 1]);
+        try std.testing.expectError(error.TlsIllegalParameter, ks.exchange(secp256r1_mlkem768, &share));
+        try std.testing.expectError(error.TlsIllegalParameter, ks.exchange(secp256r1_mlkem768, share[1 .. share.len - 1]));
+    }
+    // P-384 + ML-KEM-1024: 97 + 1568 octets.
+    {
+        var ks = KeyShare.init(&seed);
+        try ks.ensure(secp384r1_mlkem1024);
+        try other.ensure(.secp384r1);
+        var share: [97 + mlkem.MLKem1024.ciphertext_length + 1]u8 = @splat(0);
+        @memcpy(share[0..97], other.publicKey(.secp384r1));
+        try ks.exchange(secp384r1_mlkem1024, share[0 .. share.len - 1]);
+        try std.testing.expectError(error.TlsIllegalParameter, ks.exchange(secp384r1_mlkem1024, &share));
+        try std.testing.expectError(error.TlsIllegalParameter, ks.exchange(secp384r1_mlkem1024, share[1 .. share.len - 1]));
+    }
+}

@@ -1017,3 +1017,71 @@ test "diagnose, dump, clear, test and set requests" {
     try testing.expectEqual(@as(u8, 15), seen);
     try testing.expectError(error.InvalidRequest, buildSetHealthReporter(gpa, 0x19, 3, h, "fw", .{}));
 }
+
+test "mutation 2026-11-28: parseNest keeps the burst period" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    try codec.appendAttrString(gpa, &list, uapi.ATTR.HEALTH_REPORTER_NAME, "fw");
+    try uapi.appendAttrU64(gpa, &list, uapi.ATTR.HEALTH_REPORTER_BURST_PERIOD, 5000);
+    try testing.expectEqual(@as(?u64, 5000), (try parseNest(list.items)).burst_period);
+}
+
+test "mutation 2026-11-28: the Fmsg iterator names arrays and decodes every value width; a value with no type before it is binary" {
+    const gpa = testing.allocator;
+    const A = uapi.ATTR;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    try codec.appendAttr(gpa, &list, A.FMSG_ARR_NEST_START, "");
+    try codec.appendAttr(gpa, &list, A.FMSG_PAIR_NEST_START, "");
+    try codec.appendAttrString(gpa, &list, A.FMSG_OBJ_NAME, "a");
+    try codec.appendAttrU8(gpa, &list, A.FMSG_OBJ_VALUE_TYPE, 1);
+    try codec.appendAttrU8(gpa, &list, A.FMSG_OBJ_VALUE_DATA, 7);
+    // No type before this one: it is binary (the type of the value before it is spent).
+    try codec.appendAttr(gpa, &list, A.FMSG_OBJ_VALUE_DATA, &.{ 1, 2, 3 });
+    try codec.appendAttr(gpa, &list, A.FMSG_NEST_END, "");
+    try codec.appendAttrU8(gpa, &list, A.FMSG_OBJ_VALUE_TYPE, 2);
+    try codec.appendAttrU16(gpa, &list, A.FMSG_OBJ_VALUE_DATA, 300);
+    try codec.appendAttrU8(gpa, &list, A.FMSG_OBJ_VALUE_TYPE, 3);
+    try codec.appendAttrU32(gpa, &list, A.FMSG_OBJ_VALUE_DATA, 70000);
+    try codec.appendAttrU8(gpa, &list, A.FMSG_OBJ_VALUE_TYPE, 4);
+    try uapi.appendAttrU64(gpa, &list, A.FMSG_OBJ_VALUE_DATA, 1 << 40);
+    try codec.appendAttr(gpa, &list, A.FMSG_NEST_END, "");
+    var it = (Fmsg{ .bytes = list.items }).iterator();
+    try testing.expectEqual(FmsgItem.arr_start, (try it.next()).?);
+    try testing.expectEqual(FmsgItem.pair_start, (try it.next()).?);
+    try testing.expectEqualStrings("a", (try it.next()).?.name);
+    try testing.expectEqual(@as(u8, 7), (try it.next()).?.value.u8);
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, (try it.next()).?.value.binary);
+    try testing.expectEqual(FmsgItem.end, (try it.next()).?);
+    try testing.expectEqual(@as(u16, 300), (try it.next()).?.value.u16);
+    try testing.expectEqual(@as(u32, 70000), (try it.next()).?.value.u32);
+    try testing.expectEqual(@as(u64, 1 << 40), (try it.next()).?.value.u64);
+    try testing.expectEqual(FmsgItem.end, (try it.next()).?);
+    try testing.expect((try it.next()) == null);
+}
+
+test "mutation 2026-11-28: the Fmsg collector keeps exactly max_bytes, not one fewer" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    try codec.appendAttr(gpa, &list, uapi.ATTR.FMSG, "abcd");
+    var c: FmsgCollector = .{};
+    defer c.deinit(gpa);
+    try c.feed(gpa, list.items, 4);
+    try testing.expectError(error.BadLength, c.feed(gpa, list.items, 7));
+    try c.feed(gpa, list.items, 8);
+    const f = try c.finish(gpa);
+    defer gpa.free(f.bytes);
+    try testing.expectEqualStrings("abcdabcd", f.bytes);
+}
+
+test "mutation 2026-11-28: each ReporterSet field alone is a request; an empty one is not" {
+    const gpa = testing.allocator;
+    const sets = [_]ReporterSet{ .{ .graceful_period = 1 }, .{ .auto_recover = false }, .{ .auto_dump = true }, .{ .burst_period = 9 } };
+    for (sets) |s| {
+        const msg = try buildSetHealthReporter(gpa, 0x19, 1, .pci("0000:65:00.0"), "fw", s);
+        gpa.free(msg);
+    }
+    try testing.expectError(error.InvalidRequest, buildSetHealthReporter(gpa, 0x19, 1, .pci("0000:65:00.0"), "fw", .{}));
+}

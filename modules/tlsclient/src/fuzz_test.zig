@@ -141,6 +141,7 @@ var tm_ready = false;
 var in_buf: [Client.min_buffer_len]u8 = undefined;
 var read_buf: [Client.min_buffer_len]u8 = undefined;
 var write_buf: [Client.min_buffer_len]u8 = undefined;
+var big_out: [2 * Client.min_buffer_len]u8 = undefined; // mutation 2026-11-28: room for a whole handshake's output
 var out_buf: [Client.min_buffer_len]u8 = undefined; // a Discarding output must hold a record (init: BufferTooSmall)
 var sink: Client = undefined;
 var info_storage: [16 * 1024]u8 = undefined;
@@ -170,6 +171,11 @@ const Override = struct {
     alpn: []const []const u8 = &.{},
     host: ?[]const u8 = null,
     cache: ?*Client.SessionCache = null,
+    /// mutation 2026-11-28: an `ECHConfigList`, a connection hook, a key log.
+    ech: ?[]const u8 = null,
+    verify: ?Client.VerifyConnection = null,
+    key_log: ?*Client.SslKeyLog = null,
+    select: Client.ClientAuthSelect = .{ .select = selectNone },
 };
 var ov: Override = .{};
 
@@ -185,7 +191,7 @@ fn runClientHook(input: []const u8, out_copy: ?*Writer, hook: ?*const fn () void
     var reader = Reader.fixed(&in_buf);
     reader.end = input.len;
     var dw: Writer.Discarding = .init(&out_buf);
-    var fw = Writer.fixed(&out_buf);
+    var fw = Writer.fixed(&big_out);
     const w: *Writer = if (out_copy != null) &fw else &dw.writer;
     // The session view and a client-certificate selector are on (2026-10-13)
     // so the OCSP/SCT, chain-copy and CertificateRequest parsers see the
@@ -199,12 +205,15 @@ fn runClientHook(input: []const u8, out_copy: ?*Writer, hook: ?*const fn () void
         .entropy = &tm.entropy,
         .realtime_now = .{ .nanoseconds = 0 },
         .connection_info = &info,
-        .client_auth_select = .{ .select = selectNone },
+        .client_auth_select = ov.select,
         .groups = ov.groups orelse &Client.default_groups,
         .key_share_groups = ov.key_share orelse &Client.default_key_share_groups,
         .min_version = ov.min_version,
         .alpn_protocols = ov.alpn,
         .session_cache = ov.cache,
+        .ech_config_list = ov.ech,
+        .verify_connection = ov.verify,
+        .ssl_key_log = ov.key_log,
     };
     var o: Outcome = .{};
     if (Client.initInto(&sink, &reader, w, opts)) |_| {
@@ -430,7 +439,49 @@ const V13 = struct {
     /// middlebox-compatibility one) and after the EncryptedExtensions.
     ccs_after_sh: usize = 1,
     ccs_after_ee: usize = 0,
+    /// mutation 2026-11-28: the server's certificate is `leaf.pem` (SAN good.example.test), not the
+    /// SAN-less client-p256 one.
+    leaf: bool = false,
+    /// mutation 2026-11-28: the EncryptedExtensions' extensions block (with its length).
+    ee: []const u8 = &.{ 0, 0 },
+    /// mutation 2026-11-28: empty handshake records after the EncryptedExtensions' record.
+    empties: usize = 0,
+    /// mutation 2026-11-28: this many first octets of the Certificate ride in the EncryptedExtensions'
+    /// record, the rest in the next; and the same for the CertificateVerify after the Certificate.
+    frag_cert: usize = 0,
+    frag_cv: usize = 0,
+    /// mutation 2026-11-28: a CertificateRequest (context "", signature_algorithms [ecdsa_secp256r1_sha256])
+    /// right after the EncryptedExtensions, in its record (RFC 8446 §4.3.2).
+    cr_before_cert: bool = false,
 };
+
+/// mutation 2026-11-28: handshake bytes waiting for the next encrypted record.
+const Pending = struct {
+    buf: [4096]u8 = undefined,
+    len: usize = 0,
+
+    fn add(p: *Pending, bytes: []const u8) void {
+        @memcpy(p.buf[p.len..][0..bytes.len], bytes);
+        p.len += bytes.len;
+    }
+
+    fn flush(p: *Pending, w: *Writer, key: [16]u8, iv: [12]u8, seq: *u64) void {
+        if (p.len == 0) return;
+        putEncrypted(w, key, iv, seq.*, .handshake, p.buf[0..p.len]);
+        seq.* += 1;
+        p.len = 0;
+    }
+};
+
+const leaf_cert_der = derFromPem(@embedFile("testdata/leaf.pem"));
+const leaf_key_der = derFromPem(@embedFile("testdata/leaf.key.pem"));
+
+/// The P-256 scalar of a PKCS#8 key.
+fn pkcs8Scalar(der: []const u8) [32]u8 {
+    const marker = [_]u8{ 0x04, 0x20 };
+    const at = std.mem.find(u8, der, &marker).?;
+    return der[at + 2 ..][0..32].*;
+}
 
 fn buildFlight13(out: []u8, prefix: []const u8, th0: Sha256, server_hello: []const u8, srv_sk: [32]u8, client_x25519_pub: [32]u8, v: V13) !usize {
     var th = th0;
@@ -452,22 +503,36 @@ fn buildFlight13(out: []u8, prefix: []const u8, th0: Sha256, server_hello: []con
     for (0..v.ccs_after_sh) |_| putRecord(&w13, .change_cipher_spec, &.{1});
     var buf: [2048]u8 = undefined;
     var body: [2048]u8 = undefined;
-    const ee = hsMsg(&buf, .encrypted_extensions, &.{ 0, 0 });
+    var cert_buf: [2048]u8 = undefined;
+    var pend: Pending = .{};
+    var seq: u64 = 0;
+    const ee = hsMsg(&buf, .encrypted_extensions, v.ee);
     th.update(ee);
-    putEncrypted(&w13, key, iv, 0, .handshake, ee);
-    for (0..v.ccs_after_ee) |_| putRecord(&w13, .change_cipher_spec, &.{1});
+    var cr_buf: [32]u8 = undefined;
+    const cr_early = if (v.cr_before_cert) hsMsg(&cr_buf, .certificate_request, &.{ 0, 0, 8, 0, 13, 0, 4, 0, 2, 4, 3 }) else cr_buf[0..0];
+    th.update(cr_early);
 
-    const der = server_cert_der;
+    const der = if (v.leaf) leaf_cert_der else server_cert_der;
     body[0] = 0;
     std.mem.writeInt(u24, body[1..4], @intCast(3 + der.len + 2), .big);
     std.mem.writeInt(u24, body[4..7], @intCast(der.len), .big);
     @memcpy(body[7..][0..der.len], der);
     std.mem.writeInt(u16, body[7 + der.len ..][0..2], 0, .big);
-    const cert = hsMsg(&buf, .certificate, body[0 .. 7 + der.len + 2]);
+    const cert = hsMsg(&cert_buf, .certificate, body[0 .. 7 + der.len + 2]);
     th.update(cert);
-    putEncrypted(&w13, key, iv, 1, .handshake, cert);
-    var seq: u64 = 2;
+
+    pend.add(ee);
+    pend.add(cr_early);
+    if (v.frag_cert != 0) pend.add(cert[0..v.frag_cert]);
+    pend.flush(&w13, key, iv, &seq);
+    for (0..v.ccs_after_ee) |_| putRecord(&w13, .change_cipher_spec, &.{1});
+    for (0..v.empties) |_| {
+        putEncrypted(&w13, key, iv, seq, .handshake, "");
+        seq += 1;
+    }
+    pend.add(cert[v.frag_cert..]);
     if (v.cr_after_cert) {
+        pend.flush(&w13, key, iv, &seq);
         // context "", signature_algorithms [ecdsa_secp256r1_sha256]
         const cr = hsMsg(&buf, .certificate_request, &.{ 0, 0, 8, 0, 13, 0, 4, 0, 2, 4, 3 });
         th.update(cr);
@@ -475,7 +540,7 @@ fn buildFlight13(out: []u8, prefix: []const u8, th0: Sha256, server_hello: []con
         seq += 1;
     }
 
-    const kp = try Es256.KeyPair.fromSecretKey(try Es256.SecretKey.fromBytes(server_key_der[7..39].*));
+    const kp = try Es256.KeyPair.fromSecretKey(try Es256.SecretKey.fromBytes(if (v.leaf) pkcs8Scalar(leaf_key_der) else server_key_der[7..39].*));
     const signed = strRepeat(" ", 64) ++ "TLS 1.3, server CertificateVerify\x00";
     var cv_msg: [signed.len + 32]u8 = undefined;
     cv_msg[0..signed.len].* = signed.*;
@@ -487,8 +552,10 @@ fn buildFlight13(out: []u8, prefix: []const u8, th0: Sha256, server_hello: []con
     @memcpy(body[4..][0..sig.len], sig);
     const cv = hsMsg(&buf, .certificate_verify, body[0 .. 4 + sig.len]);
     th.update(cv);
-    putEncrypted(&w13, key, iv, seq, .handshake, cv);
-    seq += 1;
+    pend.add(cv[0..v.frag_cv]);
+    pend.flush(&w13, key, iv, &seq);
+    pend.add(cv[v.frag_cv..]);
+    pend.flush(&w13, key, iv, &seq);
 
     const fin_key = tls.hkdfExpandLabel(Hkdf, s_ts, "finished", "", HmacSha256.key_length);
     var verify_data = tls.hmac(HmacSha256, &th.peek(), fin_key);
@@ -1216,4 +1283,523 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
         break :blk (flat ++ [_:0]u8{})[0 .. s.len * n :0].*;
     };
     return &rep_result;
+}
+
+// ── mutation 2026-11-28: delta mutation audit of tlsclient (ECH, reassembly, handshake budget) ──
+// A scripted server: ECH's HPKE receiver (the server's private key is `ech_kp`), the genuine TLS 1.3
+// flight over the transcript the client must have kept, the acceptance confirmation of RFC 9849 §7.2.
+
+const hpke = @import("hpke");
+const aesgcm = @import("aesgcm");
+const ech = @import("ech.zig");
+
+fn echKp() X25519.KeyPair {
+    return X25519.KeyPair.generateDeterministic(@splat(3));
+}
+const EchCtx = hpke.Context(aesgcm.Aes128Gcm, 32);
+
+/// An `ECHConfigList` of one config: id 9, X25519, HKDF-SHA256 with AES-128-GCM, maximum_name_length 64,
+/// public name `name`.
+fn echList(buf: []u8, name: []const u8) []const u8 {
+    var w = Writer.fixed(buf);
+    const contents_len = 1 + 2 + (2 + 32) + (2 + 4) + 1 + (1 + name.len) + 2;
+    w.writeInt(u16, @intCast(4 + contents_len), .big) catch unreachable;
+    w.writeAll(&.{ 0xfe, 0x0d }) catch unreachable;
+    w.writeInt(u16, @intCast(contents_len), .big) catch unreachable;
+    w.writeByte(9) catch unreachable;
+    w.writeInt(u16, 0x0020, .big) catch unreachable;
+    w.writeInt(u16, 32, .big) catch unreachable;
+    w.writeAll(&echKp().public_key) catch unreachable;
+    w.writeAll(&.{ 0, 4, 0, 1, 0, 1 }) catch unreachable;
+    w.writeByte(64) catch unreachable;
+    w.writeByte(@intCast(name.len)) catch unreachable;
+    w.writeAll(name) catch unreachable;
+    w.writeInt(u16, 0, .big) catch unreachable;
+    return w.buffered();
+}
+
+/// RFC 9849 §7.2: HKDF-Expand-Label(HKDF-Extract(0, random), label, th, 8) by hand (SHA-256).
+fn echConfirm(random: []const u8, label: []const u8, th: [32]u8) [8]u8 {
+    var prk: [32]u8 = undefined;
+    HmacSha256.create(&prk, random, &@as([32]u8, @splat(0)));
+    var ibuf: [2 + 1 + 6 + 64 + 1 + 32 + 1]u8 = undefined;
+    std.mem.writeInt(u16, ibuf[0..2], 8, .big);
+    ibuf[2] = @intCast(6 + label.len);
+    @memcpy(ibuf[3..9], "tls13 ");
+    @memcpy(ibuf[9..][0..label.len], label);
+    var n: usize = 9 + label.len;
+    ibuf[n] = 32;
+    @memcpy(ibuf[n + 1 ..][0..32], &th);
+    n += 33;
+    ibuf[n] = 1;
+    var t1: [32]u8 = undefined;
+    HmacSha256.create(&t1, ibuf[0 .. n + 1], &prk);
+    return t1[0..8].*;
+}
+
+const EchParts = struct { enc: []const u8, payload: []const u8, aad: []const u8 };
+
+/// The `enc`, the payload and the additional data (the outer hello body, payload zero) of the outer
+/// ClientHello message `msg`.
+fn echParts(msg: []const u8, aad_out: []u8) EchParts {
+    const data = ech.findExt(msg, ech.ext_encrypted_client_hello).?;
+    const enc_len = std.mem.readInt(u16, data[6..8], .big);
+    const off: usize = 8 + enc_len;
+    const pl = std.mem.readInt(u16, data[off..][0..2], .big);
+    const poff = @intFromPtr(data.ptr) - @intFromPtr(msg.ptr) + off + 2;
+    @memcpy(aad_out[0 .. msg.len - 4], msg[4..]);
+    @memset(aad_out[poff - 4 ..][0..pl], 0);
+    return .{ .enc = data[8..][0..enc_len], .payload = data[off + 2 ..][0..pl], .aad = aad_out[0 .. msg.len - 4] };
+}
+
+fn echReceiver(ctx: *EchCtx, msg: []const u8, cfg: []const u8) !void {
+    var aad: [hello_max]u8 = undefined;
+    const parts = echParts(msg, &aad);
+    var ibuf: [8 + 128]u8 = undefined;
+    @memcpy(ibuf[0..8], "tls ech\x00");
+    @memcpy(ibuf[8..][0..cfg.len], cfg);
+    const rkp: hpke.X25519Kem.KeyPair = .{ .public_key = echKp().public_key, .secret_key = echKp().secret_key };
+    try hpke.setupBaseR(hpke.X25519Kem, aesgcm.Aes128Gcm, 32, ctx, parts.enc[0..32].*, &rkp, ibuf[0 .. 8 + cfg.len]);
+}
+
+const hello_max = 8 * 1024 + 64;
+
+/// Opens the outer hello `msg`'s payload (the receiver context is at the matching sequence number).
+fn echOpen(ctx: *EchCtx, msg: []const u8, pt: []u8) ![]u8 {
+    var aad: [hello_max]u8 = undefined;
+    const parts = echParts(msg, &aad);
+    const n = parts.payload.len - tls_tag;
+    try ctx.open(parts.aad, parts.payload, pt[0..n]);
+    return pt[0..n];
+}
+
+const tls_tag = 16;
+
+/// The ClientHelloInner message of an EncodedClientHelloInner (the session id is the client's, entropy[32..64]);
+/// `unpadded` gets the encoding's length before its zero padding.
+fn echInnerMsg(out: []u8, encoded: []const u8, unpadded: ?*usize) []u8 {
+    var i: usize = 35; // version, random, session_id<0>
+    i += 2 + std.mem.readInt(u16, encoded[i..][0..2], .big);
+    i += 1 + encoded[i];
+    const end = i + 2 + std.mem.readInt(u16, encoded[i..][0..2], .big);
+    if (unpadded) |u| u.* = end;
+    const rest = encoded[35..end];
+    const body_len = 34 + 1 + 32 + rest.len;
+    out[0] = 1;
+    std.mem.writeInt(u24, out[1..4], @intCast(body_len), .big);
+    @memcpy(out[4..][0..34], encoded[0..34]);
+    out[38] = 32;
+    @memcpy(out[39..][0..32], tm.entropy[32..64]);
+    @memcpy(out[71..][0..rest.len], rest);
+    return out[0 .. 4 + body_len];
+}
+
+/// The template ServerHello with `extra` extensions whose last 8 random octets confirm ECH over `prior`,
+/// `inner` and the ServerHello itself (RFC 9849 §7.2).
+fn echAcceptHello(buf: []u8, extra: []const u8, prior: Sha256, inner: []const u8) []const u8 {
+    const sh = serverHello13(buf, .AES_128_GCM_SHA256, extra);
+    @memset(buf[30..38], 0);
+    var t = prior;
+    t.update(inner);
+    t.update(sh);
+    @memcpy(buf[30..38], &echConfirm(tm.entropy[0..32], "ech accept confirmation", t.peek()));
+    return sh;
+}
+
+const EchRun = struct {
+    list: []const u8,
+    /// The outer ClientHello of the first run (a handshake message), copied.
+    outer: [hello_max]u8 = undefined,
+    outer_len: usize = 0,
+    /// Its record, with the second hello when a HelloRetryRequest was answered.
+    fn msg(r: *const EchRun) []const u8 {
+        return r.outer[0..r.outer_len];
+    }
+};
+
+fn echFirstHello(r: *EchRun) !void {
+    var hw: Writer = undefined;
+    try testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), runClient("", &hw).init_err);
+    const rec = hw.buffered();
+    r.outer_len = rec.len - tls.record_header_len;
+    @memcpy(r.outer[0..r.outer_len], rec[tls.record_header_len..]);
+}
+
+const srv_sk_ech: [32]u8 = @splat(0x5c);
+
+fn echClientX25519() [32]u8 {
+    return X25519.KeyPair.generateDeterministic(tm.entropy[208..240].*).public_key;
+}
+
+const EchHook = struct {
+    var calls: usize = 0;
+    fn verify(_: ?*anyopaque, _: *const Client.ConnectionInfo) anyerror!void {
+        calls += 1;
+    }
+};
+
+test "mutation 2026-11-28: ECH declined: the outer hello is the transcript, the public name is checked, hook and cache are left alone, ech_required follows" {
+    try ensureTemplates();
+    scratchRecords();
+    defer restoreRecords();
+    var lb: [256]u8 = undefined;
+    ov = .{ .ech = echList(&lb, "good.example.test"), .host = "inner.example" };
+    defer ov = .{};
+    var r: EchRun = .{ .list = ov.ech.? };
+    try echFirstHello(&r);
+    var th0 = Sha256.init(.{});
+    th0.update(r.msg());
+    const retry_variants = [_][]const u8{ &.{ 0, 0 }, &.{ 0, 7, 0xfe, 0x0d, 0, 3, 'R', 'C', '1' } };
+    for (retry_variants, 0..) |ee, k| {
+        var flight: [8192]u8 = undefined;
+        const n = try buildFlight13(&flight, "", th0, tm.server_hello[0..tm.server_hello_len], srv_sk_ech, echClientX25519(), .{ .leaf = true, .ee = ee });
+        var kl_buf: [8192]u8 = undefined;
+        var klw = Writer.fixed(&kl_buf);
+        var kl: Client.SslKeyLog = .{ .client_key_seq = 0, .server_key_seq = 0, .client_random = undefined, .writer = &klw };
+        var entries: [1]Client.ClientSession = undefined;
+        var cache: Client.SessionCache = .init(&entries, null);
+        defer cache.deinit();
+        EchHook.calls = 0;
+        ov.key_log = &kl;
+        ov.cache = &cache;
+        ov.verify = .{ .verify = EchHook.verify };
+        var out_w: Writer = undefined;
+        const o = runClient(flight[0..n], &out_w);
+        try testing.expectEqual(@as(?anyerror, error.EchRejected), o.init_err);
+        // Go: the handshake completes and `ech_required` goes out after the client Finished; nothing of it is kept.
+        try testing.expectEqualSlices(u8, r.msg(), out_w.buffered()[tls.record_header_len..][0..r.outer_len]);
+        try testing.expect(out_w.buffered().len > tls.record_header_len + r.outer_len + 2 * (tls.record_header_len + 17));
+        try testing.expectEqual(@as(usize, 0), EchHook.calls);
+        try testing.expect(cache.find("inner.example") == null);
+        try testing.expect(!info.ech_accepted);
+        if (k == 1) try testing.expectEqualStrings("RC1", info.ech_retry_configs) else try testing.expectEqual(@as(usize, 0), info.ech_retry_configs.len);
+        // The key log names the random on the wire (RFC 9849 §6.1.6), not the inner one.
+        const outer_hex = std.fmt.bytesToHex(r.msg()[6..38].*, .lower);
+        const inner_hex = std.fmt.bytesToHex(tm.entropy[0..32].*, .lower);
+        var needle: [80]u8 = undefined;
+        const want = try std.fmt.bufPrint(&needle, " {s} ", .{&outer_hex});
+        // Two handshake secrets and two application secrets, all under the random on the wire.
+        try testing.expectEqual(@as(usize, 4), std.mem.count(u8, klw.buffered(), want));
+        try testing.expect(std.mem.find(u8, klw.buffered(), &inner_hex) == null);
+    }
+}
+
+test "mutation 2026-11-28: ECH declined: the public name is checked against the certificate even without host verification; a declined offer's server may not accept a PSK" {
+    try ensureTemplates();
+    scratchRecords();
+    defer restoreRecords();
+    var lb: [256]u8 = undefined;
+    ov = .{ .ech = echList(&lb, "good.example.test") };
+    defer ov = .{};
+    var r: EchRun = .{ .list = ov.ech.? };
+    try echFirstHello(&r);
+    var th0 = Sha256.init(.{});
+    th0.update(r.msg());
+    var flight: [8192]u8 = undefined;
+    // The SAN-less certificate does not name good.example.test.
+    var n = try buildFlight13(&flight, "", th0, tm.server_hello[0..tm.server_hello_len], srv_sk_ech, echClientX25519(), .{});
+    try testing.expectEqual(@as(?anyerror, error.CertificateHostMismatch), runClient(flight[0..n], null).init_err);
+    // The certificate that does is accepted, and ech_required follows.
+    n = try buildFlight13(&flight, "", th0, tm.server_hello[0..tm.server_hello_len], srv_sk_ech, echClientX25519(), .{ .leaf = true });
+    try testing.expectEqual(@as(?anyerror, error.EchRejected), runClient(flight[0..n], null).init_err);
+}
+
+test "mutation 2026-11-28: ECH accepted: the inner hello is the transcript and carries the inner marker and the §6.1.3 padding; ech_accepted; no ECH extension in ServerHello or EncryptedExtensions" {
+    try ensureTemplates();
+    scratchRecords();
+    defer restoreRecords();
+    var lb: [256]u8 = undefined;
+    const list = echList(&lb, "public.example");
+    ov = .{ .ech = list, .host = "good.example.test" };
+    defer ov = .{};
+    var r: EchRun = .{ .list = list };
+    try echFirstHello(&r);
+    // The server's side: open the payload, rebuild the inner hello.
+    var ctx: EchCtx = undefined;
+    try echReceiver(&ctx, r.msg(), list[2..]);
+    var pt: [hello_max]u8 = undefined;
+    const encoded = try echOpen(&ctx, r.msg(), &pt);
+    var inner_buf: [hello_max]u8 = undefined;
+    var unpadded: usize = 0;
+    const inner = echInnerMsg(&inner_buf, encoded, &unpadded);
+    // §6.1.3: the name is padded to maximum_name_length (64): 64 - 17; then the whole to a multiple of 32.
+    var pad: usize = 64 - "good.example.test".len;
+    pad += 31 - ((unpadded + pad - 1) % 32);
+    try testing.expectEqual(unpadded + pad, encoded.len);
+    try testing.expect(std.mem.allEqual(u8, encoded[unpadded..], 0));
+    // The inner hello names the real host and marks itself (RFC 9849 §5: type inner).
+    try testing.expectEqualStrings("good.example.test", ech.findExt(inner, @backingInt(tls.ExtensionType.server_name)).?[5..]);
+    try testing.expectEqualSlices(u8, &.{1}, ech.findExt(inner, ech.ext_encrypted_client_hello).?);
+    var th0 = Sha256.init(.{});
+    var flight: [8192]u8 = undefined;
+    var sh_buf: [256]u8 = undefined;
+    // The accepting server.
+    var sh = echAcceptHello(&sh_buf, "", th0, inner);
+    th0.update(inner);
+    var n = try buildFlight13(&flight, "", th0, sh, srv_sk_ech, echClientX25519(), .{ .leaf = true });
+    var o = runClient(flight[0..n], null);
+    try testing.expectEqual(@as(?anyerror, null), o.init_err);
+    try testing.expect(info.ech_accepted);
+    // An ECH extension in the accepted ServerHello (Go: unsupported_extension).
+    sh = echAcceptHello(&sh_buf, &.{ 0xfe, 0x0d, 0, 0 }, Sha256.init(.{}), inner);
+    n = try buildFlight13(&flight, "", th0, sh, srv_sk_ech, echClientX25519(), .{ .leaf = true });
+    try testing.expectEqual(@as(?anyerror, error.TlsIllegalParameter), runClient(flight[0..n], null).init_err);
+    // Retry configs in the EncryptedExtensions of an accepted offer.
+    sh = echAcceptHello(&sh_buf, "", Sha256.init(.{}), inner);
+    n = try buildFlight13(&flight, "", th0, sh, srv_sk_ech, echClientX25519(), .{ .leaf = true, .ee = &.{ 0, 8, 0xfe, 0x0d, 0, 4, 1, 2, 3, 4 } });
+    o = runClient(flight[0..n], null);
+    try testing.expectEqual(@as(?anyerror, error.TlsIllegalParameter), o.init_err);
+    // A ServerHello that does not confirm is a declined offer: the outer hello is the transcript, so this flight fails.
+    sh = serverHello13(&sh_buf, .AES_128_GCM_SHA256, "");
+    n = try buildFlight13(&flight, "", th0, sh, srv_sk_ech, echClientX25519(), .{ .leaf = true });
+    try testing.expect(runClient(flight[0..n], null).init_err != null);
+}
+
+/// A HelloRetryRequest record naming TLS_AES_128_GCM_SHA256 with a cookie and, when `conf` is given, an
+/// `encrypted_client_hello` extension of those octets.
+fn echHrr(buf: []u8, conf: ?[]const u8) []const u8 {
+    var w = Writer.fixed(buf);
+    var body: [160]u8 = undefined;
+    var bw = Writer.fixed(&body);
+    bw.writeInt(u16, 0x0303, .big) catch unreachable;
+    bw.writeAll(&tls.hello_retry_request_sequence) catch unreachable;
+    bw.writeByte(32) catch unreachable;
+    bw.writeAll(tm.entropy[32..64]) catch unreachable;
+    bw.writeInt(u16, @backingInt(tls.CipherSuite.AES_128_GCM_SHA256), .big) catch unreachable;
+    bw.writeByte(0) catch unreachable;
+    const extra: usize = if (conf) |c| 4 + c.len else 0;
+    bw.writeInt(u16, @intCast(14 + extra), .big) catch unreachable;
+    bw.writeAll(&.{ 0, 43, 0, 2, 3, 4, 0, 44, 0, 4, 0, 2, 0xab, 0xcd }) catch unreachable;
+    if (conf) |c| {
+        bw.writeAll(&.{ 0xfe, 0x0d, 0, @intCast(c.len) }) catch unreachable;
+        bw.writeAll(c) catch unreachable;
+    }
+    var m: [200]u8 = undefined;
+    putPlain(&w, hsMsg(&m, .server_hello, body[0..bw.end]));
+    return buf[0..w.end];
+}
+
+test "mutation 2026-11-28: ECH with a HelloRetryRequest: declined (no extension), accepted (confirmed), confirmation of the wrong length or value" {
+    try ensureTemplates();
+    scratchRecords();
+    defer restoreRecords();
+    var lb: [256]u8 = undefined;
+    const list = echList(&lb, "good.example.test");
+    ov = .{ .ech = list, .host = "inner.example" };
+    defer ov = .{};
+    var r: EchRun = .{ .list = list };
+    try echFirstHello(&r);
+    const hello1 = r.msg();
+    var h1: [32]u8 = undefined;
+    var flight: [8192]u8 = undefined;
+    var rec_buf: [400]u8 = undefined;
+    var two: Writer = undefined;
+    var sh_buf: [256]u8 = undefined;
+    // A confirmation of 7 octets is not one (TlsDecodeError).
+    try testing.expectEqual(@as(?anyerror, error.TlsDecodeError), runClient(echHrr(&rec_buf, &@as([7]u8, @splat(1))), null).init_err);
+    // Declined: the HelloRetryRequest has no extension. Transcript: message_hash(outer 1), HRR, outer 2.
+    {
+        const hrr_rec = echHrr(&rec_buf, null);
+        try testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), runClient(hrr_rec, &two).init_err);
+        const hello2 = two.buffered()[tls.record_header_len + hello1.len + tls.record_header_len ..];
+        try testing.expectEqualSlices(u8, hello1, two.buffered()[tls.record_header_len..][0..hello1.len]);
+        Sha256.hash(hello1, &h1, .{});
+        var th = Sha256.init(.{});
+        th.update(&.{ 254, 0, 0, 32 });
+        th.update(&h1);
+        th.update(hrr_rec[tls.record_header_len..]);
+        th.update(hello2);
+        const n = try buildFlight13(&flight, hrr_rec, th, tm.server_hello[0..tm.server_hello_len], srv_sk_ech, echClientX25519(), .{ .leaf = true });
+        // The outer hello 2 is the one on the wire and in the transcript.
+        try testing.expectEqual(@as(?anyerror, error.EchRejected), runClient(flight[0..n], null).init_err);
+    }
+    // Accepted at the HelloRetryRequest. The inner hellos come out of the two payloads (one HPKE context).
+    ov.host = "good.example.test";
+    r.outer_len = 0;
+    try echFirstHello(&r);
+    const hello1b = r.msg();
+    var ctx: EchCtx = undefined;
+    try echReceiver(&ctx, hello1b, list[2..]);
+    var pt: [hello_max]u8 = undefined;
+    var inner1_buf: [hello_max]u8 = undefined;
+    const inner1 = echInnerMsg(&inner1_buf, try echOpen(&ctx, hello1b, &pt), null);
+    Sha256.hash(inner1, &h1, .{});
+    // HRR transcript: message_hash(inner 1), HRR with the confirmation octets zero (RFC 9849 §7.2.1).
+    var zero_conf = echHrr(&rec_buf, &@as([8]u8, @splat(0)));
+    var th = Sha256.init(.{});
+    th.update(&.{ 254, 0, 0, 32 });
+    th.update(&h1);
+    th.update(zero_conf[tls.record_header_len..]);
+    const conf = echConfirm(tm.entropy[0..32], "hrr ech accept confirmation", th.peek());
+    const hrr_rec = echHrr(&rec_buf, &conf);
+    th = Sha256.init(.{});
+    th.update(&.{ 254, 0, 0, 32 });
+    th.update(&h1);
+    th.update(hrr_rec[tls.record_header_len..]);
+    try testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), runClient(hrr_rec, &two).init_err);
+    const hello2 = two.buffered()[tls.record_header_len + hello1b.len + tls.record_header_len ..];
+    var inner2_buf: [hello_max]u8 = undefined;
+    const inner2 = echInnerMsg(&inner2_buf, try echOpen(&ctx, hello2, &pt), null);
+    th.update(inner2);
+    var sh = echAcceptHello(&sh_buf, "", th, "");
+    var n = try buildFlight13(&flight, hrr_rec, th, sh, srv_sk_ech, echClientX25519(), .{ .leaf = true });
+    try testing.expectEqual(@as(?anyerror, null), runClient(flight[0..n], null).init_err);
+    try testing.expect(info.ech_accepted);
+    // The ServerHello after an accepted HelloRetryRequest confirms too: this one does not.
+    sh = serverHello13(&sh_buf, .AES_128_GCM_SHA256, "");
+    n = try buildFlight13(&flight, hrr_rec, th, sh, srv_sk_ech, echClientX25519(), .{ .leaf = true });
+    try testing.expectEqual(@as(?anyerror, error.TlsIllegalParameter), runClient(flight[0..n], null).init_err);
+    // The extension of another value is a declined offer (the transcript is the outer hellos').
+    var bad = conf;
+    bad[0] ^= 1;
+    zero_conf = echHrr(&rec_buf, &bad);
+    try testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), runClient(zero_conf, null).init_err);
+}
+
+// ── reassembly of handshake messages across records, and the handshake budget ──
+
+test "mutation 2026-11-28: a Certificate or CertificateVerify split across encrypted records is joined; a CCS or the wrong cipher state in between is unexpected_message" {
+    try ensureTemplates();
+    scratchRecords();
+    defer restoreRecords();
+    var flight: [8192]u8 = undefined;
+    const cx = echClientX25519();
+    const sh = tm.server_hello[0..tm.server_hello_len];
+    // The Certificate's first 2 octets (a partial header) and 100 octets after the EncryptedExtensions; a
+    // CertificateVerify's first 10 after the Certificate (the buffers flip meanwhile).
+    for ([_]V13{ .{ .frag_cert = 2 }, .{ .frag_cert = 100 }, .{ .frag_cv = 10 }, .{ .frag_cert = 100, .frag_cv = 10 } }) |v| {
+        scratchRecords();
+        const n = try buildFlight13(&flight, "", tm.th0, sh, srv_sk_ech, cx, v);
+        const o = runClient(flight[0..n], null);
+        try testing.expectEqual(@as(?anyerror, null), o.init_err);
+        try testing.expectEqual(@as(u64, 8), o.app_octets);
+    }
+    // A ChangeCipherSpec between the two parts of a message (RFC 8446 §5.1).
+    scratchRecords();
+    var n = try buildFlight13(&flight, "", tm.th0, sh, srv_sk_ech, cx, .{ .frag_cert = 100, .ccs_after_ee = 1 });
+    try testing.expectEqual(@as(?anyerror, error.TlsUnexpectedMessage), runClient(flight[0..n], null).init_err);
+    // Empty handshake records: 16 are ignored, the 17th is unexpected_message; with a partial message pending too.
+    for ([_]usize{ 0, 100 }) |frag| {
+        scratchRecords();
+        n = try buildFlight13(&flight, "", tm.th0, sh, srv_sk_ech, cx, .{ .empties = 16, .frag_cert = frag });
+        try testing.expectEqual(@as(?anyerror, null), runClient(flight[0..n], null).init_err);
+        scratchRecords();
+        n = try buildFlight13(&flight, "", tm.th0, sh, srv_sk_ech, cx, .{ .empties = 17, .frag_cert = frag });
+        try testing.expectEqual(@as(?anyerror, error.TlsUnexpectedMessage), runClient(flight[0..n], null).init_err);
+    }
+}
+
+test "mutation 2026-11-28: a partial cleartext handshake message grows only up to the buffer: record_overflow" {
+    try ensureTemplates();
+    var in: [17 * 1024]u8 = undefined;
+    // A ServerHello header announcing 65535 octets, then a full record: 4 + 16384 does not fit in 16385.
+    var w = Writer.fixed(&in);
+    putPlainBody(&w, &.{ 2, 0, 0xff, 0xff });
+    const zeros: [16384]u8 = @splat(0);
+    putPlainBody(&w, &zeros);
+    try testing.expectEqual(@as(?anyerror, error.TlsRecordOverflow), runClient(w.buffered(), null).init_err);
+    // One record of 16500 octets whose message is not complete: more than a buffer holds.
+    w = Writer.fixed(&in);
+    putPlainBody(&w, &([_]u8{ 2, 0xff, 0xff, 0xff } ++ @as([16496]u8, @splat(0))));
+    try testing.expectEqual(@as(?anyerror, error.TlsRecordOverflow), runClient(w.buffered(), null).init_err);
+}
+
+/// A plaintext handshake record carrying `body` as is (not necessarily a whole message).
+fn putPlainBody(w: *Writer, body: []const u8) void {
+    w.writeByte(@backingInt(tls.ContentType.handshake)) catch unreachable;
+    w.writeAll(&.{ 3, 3 }) catch unreachable;
+    w.writeInt(u16, @intCast(body.len), .big) catch unreachable;
+    w.writeAll(body) catch unreachable;
+}
+
+fn selectP256(_: ?*anyopaque, _: *const Client.CertificateRequestInfo) ?Client.ClientAuth {
+    const S = struct {
+        var key: Client.ClientAuth.PrivateKey = undefined;
+        var chain: [1][]const u8 = undefined;
+    };
+    S.key = .{ .ecdsa_secp256r1_sha256 = server_key_der[7..39].* };
+    S.chain = .{server_cert_der};
+    return .{ .certificate_chain = &S.chain, .key = &S.key };
+}
+
+test "mutation 2026-11-28: ECH declined: a CertificateRequest is answered by an empty Certificate even when a credential is configured" {
+    try ensureTemplates();
+    scratchRecords();
+    defer restoreRecords();
+    var lb: [256]u8 = undefined;
+    ov = .{ .ech = echList(&lb, "good.example.test"), .host = "inner.example" };
+    defer ov = .{};
+    var r: EchRun = .{ .list = ov.ech.? };
+    try echFirstHello(&r);
+    var th0 = Sha256.init(.{});
+    th0.update(r.msg());
+    var flight: [8192]u8 = undefined;
+    const n = try buildFlight13(&flight, "", th0, tm.server_hello[0..tm.server_hello_len], srv_sk_ech, echClientX25519(), .{ .leaf = true, .cr_before_cert = true });
+    const none = runClient(flight[0..n], null);
+    try testing.expectEqual(@as(?anyerror, error.EchRejected), none.init_err);
+    ov.select = .{ .select = selectP256 };
+    const cred = runClient(flight[0..n], null);
+    try testing.expectEqual(@as(?anyerror, error.EchRejected), cred.init_err);
+    // Nothing of the credential goes out: the same octets as with none (an empty Certificate, no CertificateVerify).
+    try testing.expectEqual(none.written, cred.written);
+    // Control: an accepted offer's server does get the credential (a Certificate and a CertificateVerify).
+    var inner_buf: [hello_max]u8 = undefined;
+    var ctx: EchCtx = undefined;
+    try echReceiver(&ctx, r.msg(), ov.ech.?[2..]);
+    var pt: [hello_max]u8 = undefined;
+    ov.host = "good.example.test";
+    r.outer_len = 0;
+    try echFirstHello(&r);
+    try echReceiver(&ctx, r.msg(), ov.ech.?[2..]);
+    const inner = echInnerMsg(&inner_buf, try echOpen(&ctx, r.msg(), &pt), null);
+    var sh_buf: [256]u8 = undefined;
+    const sh = echAcceptHello(&sh_buf, "", Sha256.init(.{}), inner);
+    th0 = Sha256.init(.{});
+    th0.update(inner);
+    const n2 = try buildFlight13(&flight, "", th0, sh, srv_sk_ech, echClientX25519(), .{ .leaf = true, .cr_before_cert = true });
+    const accepted = runClient(flight[0..n2], null);
+    try testing.expectEqual(@as(?anyerror, null), accepted.init_err);
+    try testing.expect(accepted.written > none.written + 300);
+}
+
+test "mutation 2026-11-28: ECH offered with a cached ticket: the outer hello carries no PSK, and a server that declines ECH may not accept one" {
+    try ensureTemplates();
+    scratchRecords();
+    defer restoreRecords();
+    var entries: [1]Client.ClientSession = undefined;
+    var cache: Client.SessionCache = .init(&entries, null);
+    defer cache.deinit();
+    const e = cache.reserve("psk.test").?;
+    e.hash = .sha256;
+    e.psk = @splat(0x11);
+    @memcpy(e.ticket_buf[0..4], "tkt!");
+    e.ticket_len = 4;
+    e.ticket_lifetime_s = 3600;
+    e.received_ms = 0;
+    e.usable = true;
+    var lb: [256]u8 = undefined;
+    ov = .{ .ech = echList(&lb, "good.example.test"), .host = "psk.test", .cache = &cache };
+    defer ov = .{};
+    var r: EchRun = .{ .list = ov.ech.? };
+    try echFirstHello(&r);
+    // The PSK is the inner hello's (RFC 9849 §6.1.2 on the outer hello: no resumption secrets).
+    try testing.expect(ech.findExt(r.msg(), @backingInt(tls.ExtensionType.pre_shared_key)) == null);
+    // Selected identity 0 in a ServerHello of a server that declined ECH: illegal_parameter.
+    var sh_buf: [256]u8 = undefined;
+    var rec: [300]u8 = undefined;
+    const msg = serverHello13(&sh_buf, .AES_128_GCM_SHA256, &.{ 0, 41, 0, 2, 0, 0 });
+    try testing.expectEqual(@as(?anyerror, error.TlsIllegalParameter), runClient(plainRecord(&rec, msg), null).init_err);
+}
+
+test "mutation 2026-11-28: a message started at the end of the cleartext ServerHello record cannot be continued by an encrypted record" {
+    try ensureTemplates();
+    scratchRecords();
+    defer restoreRecords();
+    var sh_plus: [160]u8 = undefined;
+    const sh = tm.server_hello[0..tm.server_hello_len];
+    @memcpy(sh_plus[0..sh.len], sh);
+    @memcpy(sh_plus[sh.len..][0..4], &[_]u8{ 8, 0, 0, 10 }); // the header of an EncryptedExtensions, no body
+    var flight: [8192]u8 = undefined;
+    const n = try buildFlight13(&flight, "", tm.th0, sh_plus[0 .. sh.len + 4], srv_sk_ech, echClientX25519(), .{ .ccs_after_sh = 0 });
+    try testing.expectEqual(@as(?anyerror, error.TlsUnexpectedMessage), runClient(flight[0..n], null).init_err);
 }

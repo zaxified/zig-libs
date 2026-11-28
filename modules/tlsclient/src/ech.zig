@@ -422,3 +422,197 @@ test "ech Sealer: what the server side opens (hpke setupBaseR with the config's 
     try r.open("aad", &ct, &pt);
     try testing.expectEqualStrings("hello", &pt);
 }
+
+// ── mutation 2026-11-28: delta mutation audit of the ECH client ──────────────
+
+/// `n` octets of dot-separated labels of at most 63 'a's.
+fn longName(buf: []u8, n: usize) []u8 {
+    var i: usize = 0;
+    var run: usize = 0;
+    while (i < n) : (i += 1) {
+        if (run == 63) {
+            buf[i] = '.';
+            run = 0;
+        } else {
+            buf[i] = 'a';
+            run += 1;
+        }
+    }
+    return buf[0..n];
+}
+
+test "mutation 2026-11-28: validPublicName accepts 253 octets and refuses 254; upper case letters are LDH" {
+    var b: [260]u8 = undefined;
+    try testing.expect(validPublicName(longName(&b, 253)));
+    try testing.expect(!validPublicName(longName(&b, 254)));
+    try testing.expect(validPublicName("Public.EXAMPLE"));
+}
+
+test "mutation 2026-11-28: ech pick refuses a list whose length field is not the list's, an odd suites vector, a key of another size, an oversized config" {
+    const pk: [32]u8 = @splat(7);
+    var cb: [3200]u8 = undefined;
+    var lb: [3300]u8 = undefined;
+    const good = testConfig(&cb, version, 5, kem_x25519, &pk, &.{ 0, 1, 0, 1 }, "public.example", "");
+    // RFC 9849 §4: ECHConfigList is a length-prefixed vector: the prefix is the rest of the list.
+    var list = testList(&lb, &.{good});
+    std.mem.writeInt(u16, list[0..2], @intCast(good.len - 1), .big);
+    try testing.expectError(error.EchConfigInvalid, pick(list));
+    std.mem.writeInt(u16, list[0..2], @intCast(good.len + 1), .big);
+    try testing.expectError(error.EchConfigInvalid, pick(list));
+    // cipher_suites is a vector of 4-octet HpkeSymmetricCipherSuite.
+    for ([_][]const u8{ &.{ 0, 1, 0, 1, 0, 1 }, &.{ 0, 1 } }) |suites| {
+        const odd = testConfig(&cb, version, 5, kem_x25519, &pk, suites, "public.example", "");
+        try testing.expectError(error.EchConfigInvalid, pick(testList(&lb, &.{odd})));
+    }
+    // An X25519 public key is 32 octets (RFC 9180 §7.1: Npk = 32).
+    const pk33: [33]u8 = @splat(7);
+    const long_pk = testConfig(&cb, version, 5, kem_x25519, &pk33, &.{ 0, 1, 0, 1 }, "public.example", "");
+    try testing.expectError(error.EchConfigUnsupported, pick(testList(&lb, &.{long_pk})));
+    // A config over max_config_len is not used (its HPKE info is built on the stack).
+    var ext: [4 + 2100]u8 = undefined;
+    @memset(&ext, 0);
+    ext[1] = 1; // a non-mandatory extension type 1, length 2100
+    std.mem.writeInt(u16, ext[2..4], 2100, .big);
+    var big: [2400]u8 = undefined;
+    var biglist: [2500]u8 = undefined;
+    const huge = testConfig(&big, version, 5, kem_x25519, &pk, &.{ 0, 1, 0, 1 }, "public.example", &ext);
+    try testing.expect(huge.len > max_config_len);
+    try testing.expectError(error.EchConfigUnsupported, pick(testList(&biglist, &.{huge})));
+    // The AES-256-GCM suite alone is usable.
+    const a256 = testConfig(&cb, version, 5, kem_x25519, &pk, &.{ 0, 1, 0, 2 }, "public.example", "");
+    try testing.expectEqual(aead_aes256_gcm, (try pick(testList(&lb, &.{a256}))).aead);
+}
+
+/// `Sealer.setup` on a config offering only `aead_id`, opened by the HPKE receiver of the same suite.
+fn sealOpens(comptime Aead: type, aead_id: u16) !void {
+    const kp = std.crypto.dh.X25519.KeyPair.generateDeterministic(@splat(3));
+    var cb: [128]u8 = undefined;
+    const cfg = testConfig(&cb, version, 5, kem_x25519, &kp.public_key, &.{ 0, 1, @intCast(aead_id >> 8), @intCast(aead_id & 0xff) }, "public.example", "");
+    var lb: [256]u8 = undefined;
+    const p = try pick(testList(&lb, &.{cfg}));
+    try testing.expectEqual(aead_id, p.aead);
+    var s: Sealer = undefined;
+    const ikm: [32]u8 = @splat(1);
+    try s.setup(&p, &ikm);
+    defer s.wipe();
+    var ct: [5 + tag_len]u8 = undefined;
+    try s.seal("aad", "hello", &ct);
+    var info: [8 + 128]u8 = undefined;
+    @memcpy(info[0..8], "tls ech\x00");
+    @memcpy(info[8..][0..cfg.len], cfg);
+    var r: hpke.Context(Aead, 32) = undefined;
+    const rkp: X25519Kem.KeyPair = .{ .public_key = kp.public_key, .secret_key = kp.secret_key };
+    try hpke.setupBaseR(X25519Kem, Aead, 32, &r, s.enc().*, &rkp, info[0 .. 8 + cfg.len]);
+    var pt: [5]u8 = undefined;
+    try r.open("aad", &ct, &pt);
+    try testing.expectEqualStrings("hello", &pt);
+}
+
+test "mutation 2026-11-28: ech Sealer for AES-256-GCM and ChaCha20-Poly1305 is what the HPKE receiver opens; a config over max_config_len is refused" {
+    try sealOpens(aesgcm.Aes256Gcm, aead_aes256_gcm);
+    try sealOpens(hpke.ChaCha20Poly1305, aead_chacha20_poly1305);
+    const pk: [32]u8 = @splat(7);
+    const raw: [max_config_len + 1]u8 = @splat(0);
+    const p: Picked = .{ .raw = &raw, .config_id = 1, .public_key = &pk, .kdf = kdf_hkdf_sha256, .aead = aead_aes128_gcm, .maximum_name_length = 0, .public_name = "a.example" };
+    var s: Sealer = undefined;
+    const ikm: [32]u8 = @splat(1);
+    try testing.expectError(error.EchConfigUnsupported, s.setup(&p, &ikm));
+}
+
+test "mutation 2026-11-28: ech encodeInner refuses a short hello or a session id that is not 32 octets; padding follows RFC 9849 §6.1.3" {
+    var msg: [200]u8 = undefined;
+    @memset(&msg, 0xaa);
+    msg[0] = 1;
+    msg[4 + 34] = 32;
+    var out: [512]u8 = undefined;
+    try testing.expectError(error.NoSpaceLeft, encodeInner(&out, msg[0..70], 0, 0));
+    msg[4 + 34] = 31;
+    try testing.expectError(error.NoSpaceLeft, encodeInner(&out, &msg, 0, 0));
+    msg[4 + 34] = 32;
+    // L = 164 octets of EncodedClientHelloInner before padding. No server_name:
+    // padding_len = maximum_name_length + 9 = 29, then padding_len += 31 - ((L + padding_len - 1) % 32)
+    // = 29 + 31 = 60: 224 octets in all. (One octet less of name padding gives 192.)
+    const e = try encodeInner(&out, &msg, 0, 20);
+    try testing.expectEqual(@as(usize, 224), e.len);
+    // The output room is exactly that, or one short.
+    try testing.expectEqual(@as(usize, 224), (try encodeInner(out[0..224], &msg, 0, 20)).len);
+    try testing.expectError(error.NoSpaceLeft, encodeInner(out[0..223], &msg, 0, 20));
+}
+
+test "mutation 2026-11-28: ech outerExt layout, exact room, and the 16-bit length limit" {
+    const pk: [32]u8 = @splat(7);
+    const p: Picked = .{ .raw = "", .config_id = 9, .public_key = &pk, .kdf = 1, .aead = 2, .maximum_name_length = 0, .public_name = "a.example" };
+    var buf: [128]u8 = undefined;
+    const enc: [32]u8 = @splat(3);
+    const ext = try outerExt(&buf, &p, &enc, 40);
+    // type(2) length(2), then ECHClientHello: outer(0), kdf_id(2), aead_id(2), config_id(1), enc<2>, payload<2>.
+    try testing.expectEqual(@as(u8, 0), ext[4]);
+    try testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, ext[5..7], .big));
+    try testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, ext[7..9], .big));
+    try testing.expectEqual(@as(u16, 32), std.mem.readInt(u16, ext[10..12], .big));
+    try testing.expectEqual(@as(u16, 40), std.mem.readInt(u16, ext[12 + 32 ..][0..2], .big));
+    try testing.expectEqual(@as(u16, @intCast(ext.len - 4)), std.mem.readInt(u16, ext[2..4], .big));
+    try testing.expectEqual(@as(usize, 86), (try outerExt(buf[0..86], &p, &enc, 40)).len);
+    try testing.expectError(error.NoSpaceLeft, outerExt(buf[0..85], &p, &enc, 40));
+    const gpa = testing.allocator;
+    const big = try gpa.alloc(u8, 70000);
+    defer gpa.free(big);
+    try testing.expectError(error.NoSpaceLeft, outerExt(big, &p, &enc, 65536));
+}
+
+/// A ClientHello message: 32 zero random, no session id, one suite, null compression, `exts_len` as the
+/// extensions field's value over `exts`.
+fn testHello(buf: []u8, exts_len: u16, exts: []const u8) []u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    w.writeAll(&.{ 1, 0, 0, 0 }) catch unreachable;
+    w.writeAll(&.{ 3, 3 }) catch unreachable;
+    w.splatByteAll(0, 32) catch unreachable;
+    w.writeByte(0) catch unreachable;
+    w.writeAll(&.{ 0, 2, 0x13, 0x01 }) catch unreachable;
+    w.writeAll(&.{ 1, 0 }) catch unreachable;
+    w.writeInt(u16, exts_len, .big) catch unreachable;
+    w.writeAll(exts) catch unreachable;
+    return w.buffered();
+}
+
+test "mutation 2026-11-28: ech findExt on well-formed and truncated hellos" {
+    var b: [128]u8 = undefined;
+    // An empty extension (4 octets) at the very end is found.
+    const m = testHello(&b, 4, &.{ 0x12, 0x34, 0, 0 });
+    try testing.expectEqual(@as(usize, 0), findExt(m, 0x1234).?.len);
+    try testing.expect(findExt(m, 0x1235) == null);
+    // The second of two extensions.
+    const m2 = testHello(&b, 11, &.{ 0, 1, 0, 1, 9, 0x12, 0x34, 0, 2, 7, 8 });
+    try testing.expectEqualSlices(u8, &.{ 7, 8 }, findExt(m2, 0x1234).?);
+    // Truncated before each length field: null, never a read past the end.
+    for ([_]usize{ 38, 39, 41, 43, 44, 45 }) |cut| try testing.expect(findExt(m2[0..cut], 0x1234) == null);
+    // The extensions field longer than the message.
+    const m3 = testHello(&b, 100, &.{ 0x12, 0x34, 0, 0 });
+    try testing.expect(findExt(m3, 0x1234) == null);
+    // An extension longer than the extensions field (the message holds the octets).
+    const m4 = testHello(&b, 6, &.{ 0x12, 0x34, 0, 20, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+    try testing.expect(findExt(m4, 0x1234) == null);
+}
+
+test "mutation 2026-11-28: ech confirmation is RFC 9849 §7.2's HKDF-Expand-Label over the extract of the inner random" {
+    const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
+    const random: [32]u8 = @splat(0x42);
+    var th: [32]u8 = undefined;
+    for (&th, 0..) |*x, i| x.* = @intCast(i * 7 + 1);
+    const label = "ech accept confirmation";
+    // HKDF-Extract(salt = 0^32, ikm = random) = HMAC(salt, ikm); the expansion of 8 octets is T(1) = HMAC(prk, info || 0x01).
+    var prk: [32]u8 = undefined;
+    Hmac.create(&prk, &random, &@as([32]u8, @splat(0)));
+    var info: [2 + 1 + 6 + label.len + 1 + 32 + 1]u8 = undefined;
+    std.mem.writeInt(u16, info[0..2], 8, .big);
+    info[2] = 6 + label.len;
+    @memcpy(info[3..9], "tls13 ");
+    @memcpy(info[9..][0..label.len], label);
+    info[9 + label.len] = 32;
+    @memcpy(info[10 + label.len ..][0..32], &th);
+    info[info.len - 1] = 1;
+    var t1: [32]u8 = undefined;
+    Hmac.create(&t1, &info, &prk);
+    const got = confirmation(std.crypto.kdf.hkdf.HkdfSha256, &random, label, &th);
+    try testing.expectEqualSlices(u8, t1[0..8], &got);
+}
