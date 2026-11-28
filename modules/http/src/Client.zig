@@ -10467,3 +10467,275 @@ test "wave4: requestStreaming: a canceled head write on the redialed connection 
     try testing.expect(reached);
     try testing.expectError(error.Canceled, result);
 }
+
+// ── mutation 2026-11-28 (delta audit): shared h2 connections ────────────────
+
+test "mutation 2026-11-28: h2Accepts: alive, and strictly under the server's concurrent-stream limit" {
+    var h: H2Conn = undefined;
+    h.accepting = .init(true);
+    h.streams = .init(0);
+    h.limit = .init(1);
+    try testing.expect(h2Accepts(&h));
+    h.streams.store(1, .release); // at the limit: no room
+    try testing.expect(!h2Accepts(&h));
+    h.limit.store(2, .release);
+    try testing.expect(h2Accepts(&h));
+    h.accepting.store(false, .release); // GOAWAY or a dead session
+    try testing.expect(!h2Accepts(&h));
+}
+
+test "mutation 2026-11-28: http2: a pooled h2 connection that takes no stream is passed by, whether its state was noted or is still stale" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var lb: H2ClientLoopback = undefined;
+    try lb.start(io);
+    defer lb.finish();
+    var client = Client.init(io, gpa, .{ .http2 = .alpn(), .total_timeout_ms = 5000 });
+    defer client.deinit();
+    try primeH2c(&client, lb.url("/"));
+    const url = try http.Url.parse(lb.url("/"));
+    const idle = client.pool.idle.items[0].conn;
+
+    // Alive: the pool offers an exchange on it, which counts as a reuse.
+    {
+        var r0 = false;
+        const ex = try client.acquireConn(url, &r0, null, false);
+        try testing.expect(r0);
+        try testing.expect(ex.h2_stream != null);
+        ex.destroy();
+    }
+    // Noted dead: the pool does not offer it.
+    idle.h2.?.accepting.store(false, .release);
+    switch (try client.pool.checkout(url.scheme, url.host, url.port, client.nowMs(), true, false)) {
+        .dial => |evicted| if (evicted) |e| e.destroy(),
+        else => return error.TestUnexpectedResult,
+    }
+    // Alive as last noted, but its session saw GOAWAY since: the pool offers
+    // it, `open_stream` declines, and the checkout dials instead of failing.
+    idle.h2.?.accepting.store(true, .release);
+    idle.h2.?.session.goaway = .{ .last_stream_id = 0, .code = .no_error };
+    var reused = true;
+    const fresh = try client.acquireConn(url, &reused, null, false);
+    defer fresh.destroy();
+    try testing.expect(!reused);
+    try testing.expectEqual(@as(usize, 2), client.dialCount());
+}
+
+test "mutation 2026-11-28: http2: a connection in regular use is not reaped as idle" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var lb: H2ClientLoopback = undefined;
+    try lb.start(io);
+    defer lb.finish();
+    var client = Client.init(io, gpa, .{ .http2 = .alpn(), .total_timeout_ms = 5000, .pool = .{ .idle_timeout_ms = 400 } });
+    defer client.deinit();
+    try primeH2c(&client, lb.url("/"));
+    for (0..6) |_| {
+        io.sleep(.fromMilliseconds(150), .awake) catch {};
+        var res = try client.request(.get, lb.url("/hello"), .{});
+        defer res.deinit();
+        const body = try res.readAllAlloc(gpa, 64);
+        defer gpa.free(body);
+        try testing.expectEqualStrings("hello h2", body);
+    }
+    // 900 ms in all against a 400 ms idle bound: each use refreshed the clock.
+    try testing.expectEqual(@as(usize, 1), client.dialCount());
+}
+
+test "mutation 2026-11-28: http2: a request canceled while it reads for the shared session leaves the session to the others, and no stream state stays" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    mx_io = io;
+    mx_fast_done.store(false, .release);
+    var td: H2ThreadDispatcher = .{};
+    var server = Server.init(io, gpa, .{ .handler = mxHandler, .enable_h2c = true, .h2_dispatcher = td.iface() });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    const st = try std.Thread.spawn(.{}, h2ServeWrap, .{&server});
+    defer td.join();
+    defer st.join();
+    defer server.shutdown();
+    var url_buf: [3][64]u8 = undefined;
+    const port = server.boundAddress().getPort();
+    const root = try std.mem.print(&url_buf[0], "http://127.0.0.1:{d}/", .{port});
+    const slow_url = try std.mem.print(&url_buf[1], "http://127.0.0.1:{d}/slow", .{port});
+    const fast_url = try std.mem.print(&url_buf[2], "http://127.0.0.1:{d}/fast", .{port});
+    var client = Client.init(io, gpa, .{ .http2 = .alpn(), .total_timeout_ms = 10_000 });
+    defer client.deinit();
+    try primeH2c(&client, root);
+
+    // /slow waits in the shared session's read; its task is canceled there.
+    var slow: MxCaller = .{ .client = &client, .url = slow_url };
+    var fut = try io.concurrent(MxCaller.run, .{&slow});
+    io.sleep(.fromMilliseconds(120), .awake) catch {};
+    fut.cancel(io);
+    // The connection is alive for the next request: no second dial.
+    var fast: MxCaller = .{ .client = &client, .url = fast_url };
+    MxCaller.run(&fast);
+    try testing.expectEqual(@as(?anyerror, null), fast.failed);
+    try testing.expectEqualStrings("fast", fast.body[0..fast.len]);
+    try testing.expectEqual(@as(usize, 1), client.dialCount());
+    // Both exchanges are over: the session holds no stream state.
+    try testing.expectEqual(@as(usize, 1), client.pool.idle.items.len);
+    try testing.expectEqual(@as(usize, 0), client.pool.idle.items[0].conn.h2.?.session.streams.count());
+}
+
+/// A one-connection h2c origin that answers every request completely (8000
+/// octets in one DATA frame with END_STREAM) and notes whether the client ever resets a stream.
+const RstOrigin = struct {
+    io: std.Io,
+    listener: *net.Server,
+    stop: std.atomic.Value(u32) = .init(0),
+    accepted: std.atomic.Value(u32) = .init(0),
+    rst_seen: std.atomic.Value(bool) = .init(false),
+
+    fn run(p: *RstOrigin) void {
+        p.serve() catch {};
+    }
+
+    fn release(p: *RstOrigin, port: u16) void {
+        p.stop.store(1, .release);
+        if (p.accepted.load(.acquire) != 0) return;
+        const addr = net.IpAddress.parse("127.0.0.1", port) catch return;
+        const s = addr.connect(p.io, .{ .mode = .stream }) catch return;
+        s.close(p.io);
+    }
+
+    fn flush(w: *std.Io.Writer, wire: *std.ArrayList(u8)) !void {
+        if (wire.items.len == 0) return;
+        try w.writeAll(wire.items);
+        try w.flush();
+        wire.clearRetainingCapacity();
+    }
+
+    fn serve(p: *RstOrigin) !void {
+        const gpa = testing.allocator;
+        const s = try p.listener.accept(p.io);
+        p.accepted.store(1, .release);
+        defer s.close(p.io);
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [4096]u8 = undefined;
+        var sr = s.reader(p.io, &rbuf);
+        var sw = s.writer(p.io, &wbuf);
+        const r = &sr.interface;
+        const w = &sw.interface;
+        var conn: h2.Connection = .init(gpa, .server, .{});
+        defer conn.deinit();
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(gpa);
+        var events: std.ArrayList(h2.Event) = .empty;
+        defer {
+            for (events.items) |*ev| ev.deinit(gpa);
+            events.deinit(gpa);
+        }
+        try conn.sendPreface(&wire);
+        try flush(w, &wire);
+        const ok = [_]hpack.Field{.{ .name = ":status", .value = "200" }};
+        const big: [8000]u8 = @splat('x'); // one DATA frame, larger than the reader's buffer
+        while (true) {
+            _ = try r.peekGreedy(1);
+            const bytes = r.buffered();
+            try conn.recv(bytes, &wire, &events);
+            r.toss(bytes.len);
+            for (events.items) |*ev| {
+                switch (ev.*) {
+                    .headers => |hd| {
+                        try conn.sendHeaders(&wire, hd.stream_id, &ok, false);
+                        try conn.sendData(&wire, hd.stream_id, &big, true);
+                    },
+                    .stream_reset => p.rst_seen.store(true, .release),
+                    else => {},
+                }
+                ev.deinit(gpa);
+            }
+            events.clearRetainingCapacity();
+            try flush(w, &wire);
+        }
+    }
+};
+
+fn awaitRstSeen(o: *const RstOrigin) bool {
+    var waited: u32 = 0;
+    while (waited < 2000) : (waited += 5) {
+        if (o.rst_seen.load(.acquire)) return true;
+        std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    return false;
+}
+
+test "mutation 2026-11-28: http2: a response abandoned with body left resets its stream, one read to the end only releases it" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_]bool{ true, false }) |read_all| {
+        const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+        var listener = addr.listen(io, .{ .reuse_address = true }) catch |err| return testkit.loopbackSkip("loopback listen failed ({t})", .{err});
+        defer listener.deinit(io);
+        const port = listener.socket.address.getPort();
+        var origin: RstOrigin = .{ .io = io, .listener = &listener };
+        const th = try std.Thread.spawn(.{}, RstOrigin.run, .{&origin});
+        defer th.join();
+        defer origin.release(port);
+        var client = Client.init(io, gpa, .{ .http2 = .alpn(), .total_timeout_ms = 5000 });
+        defer client.deinit();
+        var url_buf: [64]u8 = undefined;
+        const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{port});
+        try primeH2c(&client, url);
+        {
+            var res = try client.request(.get, url, .{});
+            defer res.deinit();
+            if (read_all) {
+                const body = try res.readAllAlloc(gpa, 10_000);
+                defer gpa.free(body);
+                try testing.expectEqual(@as(usize, 8000), body.len);
+            } else {
+                // The reader takes its buffer's worth (4096 of the 8000): the
+                // whole response is in (END_STREAM seen), part of it unread.
+                const first = try res.reader().take(1);
+                try testing.expectEqualStrings("x", first);
+            }
+        }
+        if (read_all) {
+            io.sleep(.fromMilliseconds(300), .awake) catch {};
+            if (origin.rst_seen.load(.acquire)) return error.ResetAfterFullRead;
+        } else {
+            if (!awaitRstSeen(&origin)) return error.NoResetForUnreadBody;
+        }
+    }
+}
+
+test "mutation 2026-11-28: http2: the pool keeps the server's SETTINGS_MAX_CONCURRENT_STREAMS and its stream count" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = Server.init(io, gpa, .{ .handler = h2ClientHandler, .enable_h2c = true, .h2_limits = .{ .max_concurrent_streams = 7 } });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    const st = try std.Thread.spawn(.{}, h2ServeWrap, .{&server});
+    defer st.join();
+    defer server.shutdown();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/hello", .{server.boundAddress().getPort()});
+    var client = Client.init(io, gpa, .{ .http2 = .alpn(), .total_timeout_ms = 5000 });
+    defer client.deinit();
+    try primeH2c(&client, url);
+    {
+        var res = try client.request(.get, url, .{});
+        defer res.deinit();
+        const body = try res.readAllAlloc(gpa, 64);
+        defer gpa.free(body);
+        try testing.expectEqualStrings("hello h2", body);
+    }
+    const h = client.pool.idle.items[0].conn.h2.?;
+    try testing.expectEqual(@as(u32, 7), h.limit.load(.acquire));
+    try testing.expect(h.accepting.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), h.streams.load(.acquire));
+}

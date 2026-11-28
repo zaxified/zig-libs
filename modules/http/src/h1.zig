@@ -1039,12 +1039,9 @@ pub const ChunkedReader = struct {
 ///     chunk-ext-name = token
 ///     chunk-ext-val  = token / quoted-string
 ///
-/// One deliberate narrowing: the first `;` must follow the size directly.
-/// The grammar allows BWS there (`5 ;a`), but whitespace after a chunk size
-/// is refused as before -- Go's server refuses `5 ;a=b` too (go oracle
-/// `chunk-ext-ws`), and `5 ` is a judged divergence already
-/// (`chunk-size-trailing-space`). Between and inside extensions BWS is
-/// accepted as RFC 9110 §5.6.3 asks; whitespace that ends the line is not.
+/// BWS is accepted wherever the grammar allows it, before the first `;`
+/// too (`5 ;a`, RFC 9110 §5.6.3); whitespace alone after the size, or
+/// whitespace that ends the line, is no extension and is refused.
 fn isChunkExt(ext: []const u8) bool {
     // `chunk-ext = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )`
     // (RFC 9112 §7.1.1): whitespace may precede the first ';' too, but a size
@@ -2682,5 +2679,58 @@ test "mutation-a: head and chunk parsing refuse an empty or bare-LF line, and a 
         var sink_buf: [64]u8 = undefined;
         var sink: std.Io.Writer = .fixed(&sink_buf);
         try testing.expectError(error.ReadFailed, cr.reader.streamRemaining(&sink));
+    }
+}
+
+test "mutation 2026-11-28: skipped blank lines are counted in bytes against the head limit, a head that follows them is judged by it" {
+    // Eight bytes of blank lines in an eight-byte buffer are allowed, a ninth
+    // is not -- and a short valid head after the fifth one does not rescue it.
+    var small: [8]u8 = undefined;
+    var r1: Reader = .fixed("\r\n\r\n\r\n\r\n\r\nGET /\r\n\r\n");
+    try testing.expectError(error.HeadTooLarge, readHead(&r1, &small));
+    var r2: Reader = .fixed("\r\n\r\n\r\n\r\nGET /\r\n\r\n");
+    try testing.expectEqualStrings("GET /\r\n", try readHead(&r2, &small));
+    // A blank line after the first line of a head ends it: it is not skipped.
+    var buf: [64]u8 = undefined;
+    var r3: Reader = .fixed("GET / HTTP/1.1\r\n\r\nGET /next HTTP/1.1\r\n\r\n");
+    try testing.expectEqualStrings("GET / HTTP/1.1\r\n", try readHead(&r3, &buf));
+    try testing.expectEqualStrings("GET /next HTTP/1.1\r\n", try readHead(&r3, &buf));
+}
+
+test "mutation 2026-11-28: a trailer line cut by a small capture buffer is not judged on its missing colon" {
+    // The trailer buffer holds eight bytes: the field name is longer, so the
+    // line is cut before any colon shows. Nothing is wrong with it yet.
+    var src: Reader = .fixed("3\r\nabc\r\n0\r\nX-Long-Trailer-Name: v\r\n\r\n");
+    var cbuf: [64]u8 = undefined;
+    var tbuf: [8]u8 = undefined;
+    var cr: ChunkedReader = .initCapturingTrailers(&src, &cbuf, &tbuf);
+    var out: [64]u8 = undefined;
+    var w: Writer = .fixed(&out);
+    _ = try cr.reader.streamRemaining(&w);
+    try testing.expectEqualStrings("abc", w.buffered());
+    // The same cut line with an invalid byte among the kept ones is refused.
+    var src2: Reader = .fixed("3\r\nabc\r\n0\r\nX Long-Trailer-Name: v\r\n\r\n");
+    var cr2: ChunkedReader = .initCapturingTrailers(&src2, &cbuf, &tbuf);
+    var w2: Writer = .fixed(&out);
+    try testing.expectError(error.ReadFailed, cr2.reader.streamRemaining(&w2));
+}
+
+test "mutation 2026-11-28: chunk-ext BWS after the semicolon is accepted (RFC 9112 7.1.1), whitespace alone is not an extension" {
+    for ([_][]const u8{
+        "3; a\r\nabc\r\n0\r\n\r\n",
+        "3 ;\ta=b\r\nabc\r\n0\r\n\r\n",
+        "3;a;b=c\r\nabc\r\n0\r\n\r\n",
+    }) |wire| try expectChunkedDecode(wire, "abc");
+    for ([_][]const u8{
+        "3\t\r\nabc\r\n0\r\n\r\n",
+        "3 ; \r\nabc\r\n0\r\n\r\n", // a ';' with no name
+        "3 x\r\nabc\r\n0\r\n\r\n",
+    }) |wire| {
+        var src: Reader = .fixed(wire);
+        var cbuf: [64]u8 = undefined;
+        var cr: ChunkedReader = .init(&src, &cbuf);
+        var out: [64]u8 = undefined;
+        var w: Writer = .fixed(&out);
+        try testing.expectError(error.ReadFailed, cr.reader.streamRemaining(&w));
     }
 }

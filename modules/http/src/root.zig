@@ -727,6 +727,52 @@ test "serveByAlpn: h2 gets the HTTP/2 loop, http/1.1 and no ALPN get HTTP/1.1" {
     try testing.expectEqual(@as(u8, 0x00), wire[4]); // not an ACK
 }
 
+const IsTlsProbe = struct {
+    var seen: ?bool = null;
+    fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        seen = req.is_tls;
+        try rw.writeAll("ok");
+    }
+};
+
+test "mutation 2026-11-28: serveByAlpn marks every request it serves as TLS, on h1 and on h2" {
+    var head: [1024]u8 = undefined;
+    var req_body: [64]u8 = undefined;
+    var resp_body: [256]u8 = undefined;
+    var chunk: [64]u8 = undefined;
+    const serve: AlpnServe = .{
+        .gpa = testing.allocator,
+        .h1 = .{ .handler = IsTlsProbe.handler, .server_name = null },
+        .h1_buffers = .{ .head = &head, .request_body = &req_body, .response_body = &resp_body, .chunk = &chunk },
+        .h2 = .{ .handler = IsTlsProbe.handler },
+    };
+    IsTlsProbe.seen = null;
+    var in: std.Io.Reader = .fixed("GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    var out_buf: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    serveByAlpn("http/1.1", &in, &out, null, serve);
+    try testing.expectEqual(@as(?bool, true), IsTlsProbe.seen);
+
+    // h2: a client connection's preface and one GET.
+    IsTlsProbe.seen = null;
+    var peer: h2.Connection = .init(testing.allocator, .client, .{});
+    defer peer.deinit();
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(testing.allocator);
+    try peer.sendPreface(&wire);
+    _ = try peer.startStream(&wire, &.{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "t" },
+        .{ .name = ":path", .value = "/" },
+    }, true);
+    var in2: std.Io.Reader = .fixed(wire.items);
+    var out2_buf: [2048]u8 = undefined;
+    var out2: std.Io.Writer = .fixed(&out2_buf);
+    serveByAlpn("h2", &in2, &out2, null, serve);
+    try testing.expectEqual(@as(?bool, true), IsTlsProbe.seen);
+}
+
 test "Url.parse: happy paths" {
     const a = try Url.parse("http://example.com/x/y?q=1#frag");
     try testing.expectEqual(Url.Scheme.http, a.scheme);

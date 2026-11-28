@@ -599,6 +599,9 @@ fn backendHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!voi
         _ = try req.reader().streamRemaining(&w);
         try rw.setHeader("X-Echoed", "1");
         try rw.writeAll(w.buffered());
+    } else if (std.mem.eql(u8, req.path, "/meta")) {
+        var buf: [128]u8 = undefined;
+        try rw.writeAll(try std.mem.print(&buf, "host={s} x={s}", .{ req.header("host") orelse "-", req.header("x-probe") orelse "-" }));
     } else if (std.mem.eql(u8, req.path, "/hello")) {
         try rw.setHeader("Content-Type", "text/plain");
         try rw.writeAll("hello from h2 backend");
@@ -1186,18 +1189,30 @@ const wave4_hpack = @import("hpack.zig");
 
 /// A one-connection h2c backend: finishes the handshake, takes the first
 /// request and answers it by `script`, then reads until the client hangs up.
+const w5_ok = [_]hpack.Field{.{ .name = ":status", .value = "200" }};
+
 const Wave4Origin = struct {
     io: std.Io,
     listener: *std.Io.net.Server,
     script: Script,
     stop: std.atomic.Value(u32) = .init(0),
     accepted: std.atomic.Value(u32) = .init(0),
+    /// A RST_STREAM from the client arrived.
+    rst_seen: std.atomic.Value(bool) = .init(false),
 
     const Script = enum {
         /// RST_STREAM(CANCEL): a lone stream reset, the session stays usable.
         reset,
         /// GOAWAY (the stream is still covered by it), then RST_STREAM(CANCEL).
         goaway_then_reset,
+        /// 200 HEADERS, the stream left open.
+        head_only,
+        /// 200 HEADERS and "ok" with END_STREAM, whatever the request did.
+        complete_early,
+        /// The connection is closed at once.
+        hangup,
+        /// 200 HEADERS, then the connection is closed.
+        head_then_hangup,
     };
 
     fn run(p: *Wave4Origin) void {
@@ -1253,6 +1268,7 @@ const Wave4Origin = struct {
                     .headers => |h| {
                         if (request_sid == null) request_sid = h.stream_id;
                     },
+                    .stream_reset => p.rst_seen.store(true, .release),
                     else => {},
                 }
                 ev.deinit(gpa);
@@ -1269,6 +1285,17 @@ const Wave4Origin = struct {
                     .goaway_then_reset => {
                         try conn.sendGoaway(&wire, .no_error, "");
                         try conn.sendRstStream(&wire, id, .cancel);
+                    },
+                    .head_only => try conn.sendHeaders(&wire, id, &w5_ok, false),
+                    .complete_early => {
+                        try conn.sendHeaders(&wire, id, &w5_ok, false);
+                        try conn.sendData(&wire, id, "ok", true);
+                    },
+                    .hangup => return,
+                    .head_then_hangup => {
+                        try conn.sendHeaders(&wire, id, &w5_ok, false);
+                        try flush(w, &wire);
+                        return;
                     },
                 }
             }
@@ -1385,5 +1412,204 @@ test "wave4: h2_upstream: a burst against a cold backend dials once (23013)" {
     tb.join();
     try testing.expect(a.ok);
     try testing.expect(b.ok);
+    try testing.expectEqual(@as(usize, 1), pool.dialCount());
+}
+
+// ── mutation 2026-11-28 (delta audit): the streaming lifecycle ───────────────
+
+fn w5Case(script: Wave4Origin.Script, comptime body: anytype) !void {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = addr.listen(io, .{}) catch |err| {
+        return testkit.loopbackSkip("w5 h2 origin listen failed ({t})", .{err});
+    };
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    var origin: Wave4Origin = .{ .io = io, .listener = &listener, .script = script };
+    const origin_thread = try std.Thread.spawn(.{}, Wave4Origin.run, .{&origin});
+    defer origin_thread.join();
+    defer origin.release(port);
+    var client = Client.init(io, gpa, .{});
+    defer client.deinit();
+    var pool = Pool.init(gpa, .{ .client = &client });
+    defer pool.deinit();
+    const be: Backend = .{ .host = "127.0.0.1", .port = port };
+    try body(&pool, be, &origin);
+}
+
+fn w5AwaitRst(o: *const Wave4Origin) bool {
+    var waited: u32 = 0;
+    while (waited < 2000) : (waited += 5) {
+        if (o.rst_seen.load(.acquire)) return true;
+        std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    return false;
+}
+
+const w5_get: RequestParts = .{ .method = .get, .path = "/x", .authority = "backend" };
+
+fn w5HeadOnly(pool: *Pool, be: Backend, o: *Wave4Origin) !void {
+    const call = try pool.begin(be, w5_get);
+    _ = try pool.awaitHead(&call);
+    // The response is still open: finishing the call resets the stream.
+    pool.finish(call);
+    try testing.expect(w5AwaitRst(o));
+    try testing.expectEqual(@as(usize, 1), pool.liveSessionCount());
+}
+
+fn w5BodyUnread(pool: *Pool, be: Backend, o: *Wave4Origin) !void {
+    const call = try pool.begin(be, w5_get);
+    _ = try pool.awaitHead(&call);
+    // One of the two body octets: the whole response has arrived (END_STREAM
+    // included), one octet of it is still unread.
+    var one: [1]u8 = undefined;
+    try testing.expectEqual(@as(usize, 1), try pool.readBody(&call, &one));
+    pool.finish(call);
+    try testing.expect(w5AwaitRst(o));
+}
+
+fn w5SendOpen(pool: *Pool, be: Backend, o: *Wave4Origin) !void {
+    const call = try pool.beginStream(be, .{ .method = .post, .path = "/x", .authority = "backend" });
+    _ = try pool.awaitHead(&call);
+    var buf: [16]u8 = undefined;
+    while (true) {
+        if (try pool.readBody(&call, &buf) == 0) break;
+    }
+    // The response is complete and read, our request body was never ended.
+    pool.finish(call);
+    try testing.expect(w5AwaitRst(o));
+}
+
+fn w5Released(pool: *Pool, be: Backend, o: *Wave4Origin) !void {
+    const call = try pool.begin(be, w5_get);
+    _ = try pool.awaitHead(&call);
+    var buf: [16]u8 = undefined;
+    while (true) {
+        if (try pool.readBody(&call, &buf) == 0) break;
+    }
+    pool.finish(call);
+    std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(300), .awake) catch {};
+    try testing.expect(!o.rst_seen.load(.acquire));
+}
+
+test "mutation 2026-11-28: h2_upstream finish: an open response, an unread body, an unended request are reset; a finished stream is released" {
+    try w5Case(.head_only, w5HeadOnly);
+    try w5Case(.complete_early, w5BodyUnread);
+    try w5Case(.complete_early, w5SendOpen);
+    try w5Case(.complete_early, w5Released);
+}
+
+fn w5HangAwaitHead(pool: *Pool, be: Backend, _: *Wave4Origin) !void {
+    const call = try pool.begin(be, w5_get);
+    try testing.expectError(error.ConnectionClosed, pool.awaitHead(&call));
+    // The dead session is out of the entry as soon as the call saw it die.
+    try testing.expectEqual(@as(usize, 0), pool.liveSessionCount());
+    try testing.expect(call.shared.retired);
+    try testing.expect(pool.entries.items[0].current == null);
+    pool.finish(call);
+}
+
+fn w5HangReadBody(pool: *Pool, be: Backend, _: *Wave4Origin) !void {
+    const call = try pool.begin(be, w5_get);
+    _ = try pool.awaitHead(&call);
+    var buf: [16]u8 = undefined;
+    try testing.expectError(error.ConnectionClosed, pool.readBody(&call, &buf));
+    try testing.expectEqual(@as(usize, 0), pool.liveSessionCount());
+    pool.finish(call);
+}
+
+fn w5HangSendBody(pool: *Pool, be: Backend, _: *Wave4Origin) !void {
+    const call = try pool.beginStream(be, .{ .method = .post, .path = "/x", .authority = "backend" });
+    const piece: [4096]u8 = @splat('z');
+    // Past the 64 KiB window the send waits for the peer, which is gone.
+    var failed: ?anyerror = null;
+    for (0..40) |_| pool.sendBody(&call, &piece, false) catch |e| {
+        failed = e;
+        break;
+    };
+    try testing.expect(failed != null);
+    try testing.expectEqual(@as(usize, 0), pool.liveSessionCount());
+    pool.finish(call);
+}
+
+fn w5ResetStreamed(pool: *Pool, be: Backend, _: *Wave4Origin) !void {
+    const call = try pool.begin(be, w5_get);
+    try testing.expectError(error.StreamReset, pool.awaitHead(&call));
+    // A lone reset keeps the session; finish does not retire it.
+    try testing.expectEqual(@as(usize, 1), pool.liveSessionCount());
+    pool.finish(call);
+    try testing.expectEqual(@as(usize, 1), pool.liveSessionCount());
+}
+
+fn w5GoawayStreamed(pool: *Pool, be: Backend, _: *Wave4Origin) !void {
+    const call = try pool.begin(be, w5_get);
+    try testing.expectError(error.StreamReset, pool.awaitHead(&call));
+    // The GOAWAY latched while the stream was collected: finish retires.
+    pool.finish(call);
+    try testing.expectEqual(@as(usize, 0), pool.liveSessionCount());
+}
+
+test "mutation 2026-11-28: h2_upstream finish: a latched GOAWAY retires the session, a lone reset does not (streaming API)" {
+    try w5Case(.reset, w5ResetStreamed);
+    try w5Case(.goaway_then_reset, w5GoawayStreamed);
+}
+
+test "mutation 2026-11-28: h2_upstream: a call that finds its connection dead retires the session at once (awaitHead, readBody, sendBody)" {
+    try w5Case(.hangup, w5HangAwaitHead);
+    try w5Case(.head_then_hangup, w5HangReadBody);
+    try w5Case(.hangup, w5HangSendBody);
+}
+
+test "mutation 2026-11-28: h2_upstream: beginStream keeps a session after an error that is not its death, honours the per-call cap and sends authority and headers" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const backend = try h2Backend(io);
+    defer testing.allocator.destroy(backend);
+    defer backend.deinit();
+    const bt = try std.Thread.spawn(.{}, serveWrap, .{backend});
+    defer bt.join();
+    defer backend.shutdown();
+    const port = backend.boundAddress().getPort();
+    var client = Client.init(io, gpa, .{});
+    defer client.deinit();
+    var pool = Pool.init(gpa, .{ .client = &client });
+    defer pool.deinit();
+    const be: Backend = .{ .host = "127.0.0.1", .port = port };
+
+    // authority and a custom header reach the backend.
+    {
+        const call = pool.beginStream(be, .{
+            .method = .get,
+            .path = "/meta",
+            .authority = "backend.example",
+            .headers = &.{.{ .name = "x-probe", .value = "abc" }},
+        }) catch |err| return testkit.loopbackSkip("loopback h2c beginStream failed ({t})", .{err});
+        try pool.sendBody(&call, "", true);
+        var res = try pool.complete(call);
+        defer res.deinit(gpa);
+        try testing.expectEqualStrings("host=backend.example x=abc", res.body);
+    }
+    // An error that is not the session's death keeps it: one dial in all.
+    try testing.expectError(error.InvalidHeader, pool.beginStream(be, .{
+        .method = .get,
+        .path = "/meta",
+        .authority = "backend",
+        .headers = &.{.{ .name = "x-bad", .value = "a\r\nb" }},
+    }));
+    try testing.expectEqual(@as(usize, 1), pool.liveSessionCount());
+    try testing.expectEqual(@as(usize, 1), pool.dialCount());
+    // ... and the failed call gave its reference back: the entry's alone.
+    try testing.expectEqual(@as(usize, 1), pool.entries.items[0].current.?.refs);
+    // The per-call response cap travels with a streamed call to `complete`.
+    {
+        const call = try pool.beginStream(be, .{ .method = .get, .path = "/hello", .authority = "backend", .max_response_body_bytes = 3 });
+        try pool.sendBody(&call, "", true);
+        try testing.expectError(error.BodyTooLarge, pool.complete(call));
+    }
     try testing.expectEqual(@as(usize, 1), pool.dialCount());
 }

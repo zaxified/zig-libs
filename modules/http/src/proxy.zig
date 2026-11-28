@@ -3059,3 +3059,179 @@ test "proxy: an allocation failure in the h2 upstream pool is not a 502" {
     }
     try testing.expect(saw500);
 }
+
+// ── mutation 2026-11-28 (delta audit): the h2 upstream body caps ────────────
+
+fn capOrigin(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+    const n: usize = if (std.mem.startsWith(u8, req.query, "n=")) (std.fmt.parseInt(usize, req.query[2..], 10) catch 0) else 0;
+    if (std.mem.eql(u8, req.path, "/sink")) {
+        var sink: [4096]u8 = undefined;
+        const r = req.reader();
+        while (true) {
+            const got = r.readSliceShort(&sink) catch return error.ReadFailed;
+            if (got < sink.len) break;
+        }
+        return rw.writeAll("ok");
+    }
+    if (std.mem.eql(u8, req.path, "/sinklen")) {
+        var total: usize = 0;
+        var sink: [4096]u8 = undefined;
+        const r = req.reader();
+        while (true) {
+            const got = r.readSliceShort(&sink) catch return error.ReadFailed;
+            total += got;
+            if (got < sink.len) break;
+        }
+        var nb: [16]u8 = undefined;
+        return rw.writeAll(try std.mem.print(&nb, "{d}", .{total}));
+    }
+    const piece: [50]u8 = @splat('x');
+    if (std.mem.eql(u8, req.path, "/gen")) {
+        // Small enough to be buffered: a Content-Length response.
+        const buf: [256]u8 = @splat('x');
+        return rw.writeAll(buf[0..n]);
+    }
+    if (std.mem.eql(u8, req.path, "/genlen")) {
+        // Announces more than the proxy may carry, then sends it in pieces.
+        try rw.setHeader("Content-Length", "300");
+        var left: usize = 300;
+        while (left > 0) {
+            const k = @min(left, piece.len);
+            try rw.writeAll(piece[0..k]);
+            try rw.flush();
+            left -= k;
+        }
+        return;
+    }
+    if (std.mem.eql(u8, req.path, "/genstream")) {
+        // Flushed in pieces: no Content-Length, the body streams.
+        try rw.setHeader("X-Note", "abc");
+        var left = n;
+        while (left > 0) {
+            const k = @min(left, piece.len);
+            try rw.writeAll(piece[0..k]);
+            try rw.flush();
+            left -= k;
+        }
+        return;
+    }
+    rw.setStatus(404);
+}
+
+test "mutation 2026-11-28: reverse proxy over h2: h2_max_body_bytes is the exact bound of both bodies, announced or streamed" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var backend = Server.init(io, gpa, .{ .handler = capOrigin, .enable_h2c = true });
+    defer backend.deinit();
+    backend.bind() catch |err| return testkit.loopbackSkip("h2 backend bind failed ({t})", .{err});
+    const bt = try std.Thread.spawn(.{}, serveWrap, .{&backend});
+    defer bt.join();
+    defer backend.shutdown();
+    var proxy_client = Client.init(io, gpa, .{});
+    defer proxy_client.deinit();
+    var up = http.h2_upstream.Pool.init(gpa, .{ .client = &proxy_client });
+    defer up.deinit();
+    var ph = try ProxyHandler.init(.{
+        .client = &proxy_client,
+        .h2_upstream = &up,
+        .h2_max_body_bytes = 100,
+        .backend = .{ .host = "127.0.0.1", .port = backend.boundAddress().getPort(), .protocol = .h2c },
+    });
+    var proxy = Server.init(io, gpa, .{ .handler = ProxyHandler.handler, .context = &ph });
+    defer proxy.deinit();
+    proxy.bind() catch |err| return testkit.loopbackSkip("proxy bind failed ({t})", .{err});
+    const pt = try std.Thread.spawn(.{}, serveWrap, .{&proxy});
+    defer pt.join();
+    defer proxy.shutdown();
+    const proxy_port = proxy.boundAddress().getPort();
+    var client = Client.init(io, gpa, .{});
+    defer client.deinit();
+    var url_buf: [96]u8 = undefined;
+
+    // A request body of exactly the bound passes, one octet more is a 502.
+    const body: [101]u8 = @splat('r');
+    {
+        const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/sink", .{proxy_port});
+        var ok = try client.request(.post, url, .{ .body = body[0..100] });
+        defer ok.deinit();
+        try testing.expectEqual(@as(u16, 200), ok.status);
+        var over = try client.request(.post, url, .{ .body = body[0..101] });
+        defer over.deinit();
+        try testing.expectEqual(@as(u16, 502), over.status);
+    }
+    // A response announcing exactly the bound passes, one more is a 502, and
+    // a plain response carries neither a Trailer declaration nor a chunked body.
+    {
+        const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/gen?n=100", .{proxy_port});
+        var ok = try client.request(.get, url, .{});
+        defer ok.deinit();
+        try testing.expectEqual(@as(u16, 200), ok.status);
+        try testing.expectEqualStrings("100", ok.header("content-length").?);
+        try testing.expectEqual(@as(?[]const u8, null), ok.header("trailer"));
+        const got = try ok.readAllAlloc(gpa, 1000);
+        defer gpa.free(got);
+        try testing.expectEqual(@as(usize, 100), got.len);
+        const url2 = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/gen?n=101", .{proxy_port});
+        var over = try client.request(.get, url2, .{});
+        defer over.deinit();
+        try testing.expectEqual(@as(u16, 502), over.status);
+    }
+    // An announced length past the bound is refused before any of it flows.
+    {
+        const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/genlen", .{proxy_port});
+        var over = try client.request(.get, url, .{});
+        defer over.deinit();
+        try testing.expectEqual(@as(u16, 502), over.status);
+    }
+    // A chunked request body is forwarded, not dropped.
+    {
+        const s = try backend_and_proxy_connect(io, &proxy);
+        defer s.close(io);
+        var wbuf: [256]u8 = undefined;
+        var sw = s.writer(io, &wbuf);
+        try sw.interface.writeAll("POST /sinklen HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+        try sw.interface.flush();
+        var rbuf: [512]u8 = undefined;
+        var sr = s.reader(io, &rbuf);
+        var out: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&out);
+        _ = sr.interface.streamRemaining(&w) catch {};
+        try testing.expect(std.mem.startsWith(u8, w.buffered(), "HTTP/1.1 200"));
+        try testing.expect(std.mem.endsWith(u8, w.buffered(), "5"));
+    }
+    // A streamed response (no Content-Length): the bound is enforced as it
+    // flows. Exactly the bound arrives whole; past it the client never gets
+    // more than the bound (a 502, or a response cut short).
+    {
+        const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/genstream?n=100", .{proxy_port});
+        var ok = try client.request(.get, url, .{});
+        defer ok.deinit();
+        try testing.expectEqual(@as(u16, 200), ok.status);
+        // "X-Note: abc" is an ordinary header, not a trailer announcement.
+        try testing.expectEqual(@as(?[]const u8, null), ok.header("trailer"));
+        const got = try ok.readAllAlloc(gpa, 1000);
+        defer gpa.free(got);
+        try testing.expectEqual(@as(usize, 100), got.len);
+        const url2 = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/genstream?n=400", .{proxy_port});
+        if (client.request(.get, url2, .{})) |r| {
+            var over = r;
+            defer over.deinit();
+            if (over.status == 200) {
+                if (over.readAllAlloc(gpa, 1000)) |all| {
+                    defer gpa.free(all);
+                    try testing.expect(all.len <= 100); // ended early, never past the bound
+                } else |_| {}
+            } else try testing.expectEqual(@as(u16, 502), over.status);
+        } else |_| {}
+    }
+    // Every call was finished: one live session, held by the entry alone.
+    io.sleep(.fromMilliseconds(150), .awake) catch {};
+    try testing.expectEqual(@as(usize, 1), up.liveSessionCount());
+    try testing.expectEqual(@as(usize, 1), up.entries.items[0].current.?.refs);
+}
+
+fn backend_and_proxy_connect(io: std.Io, proxy: *Server) !std.Io.net.Stream {
+    return proxy.boundAddress().connect(io, .{ .mode = .stream });
+}

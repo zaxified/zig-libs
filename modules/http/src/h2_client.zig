@@ -2665,3 +2665,154 @@ test "Session.readBody with an empty buffer is EmptyBuffer, not a panic (2026-11
     const sid = try s.request(.get, "/t", .{ .authority = "t" });
     try testing.expectError(error.EmptyBuffer, s.readBody(sid, &.{}));
 }
+
+// ── mutation 2026-11-28 (delta audit) ───────────────────────────────────────
+
+/// Bounded wait for the shared session's reader flag.
+fn awaitReading(io: std.Io, sync: *Session.Sync, want: bool, reads: usize) !void {
+    var waited: usize = 0;
+    while (true) : (waited += 1) {
+        sync.lock();
+        const ok = sync.reading == want and sync.reads >= reads;
+        sync.unlock();
+        if (ok) return;
+        if (waited == 2000) return error.TestTimedOut;
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+}
+
+test "mutation 2026-11-28: a shared session has one reader at a time; the follower waits for the leader's fold" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var gate: GatedIn = undefined;
+    gate.init(io);
+    defer gate.deinit();
+    var out_buf: [16384]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var s: Session = try .init(gpa, &gate.reader, &out, .{});
+    defer s.deinit();
+    var sync: Session.Sync = .init(io);
+    s.share(&sync);
+
+    sync.lock();
+    const sid_a = try s.request(.get, "/a", .{ .authority = "t" });
+    const sid_b = try s.request(.get, "/b", .{ .authority = "t" });
+    var srv: ScriptedServer = try .init(out.buffered());
+    sync.unlock();
+    defer srv.deinit();
+
+    var a: SharedWaiter = .{ .s = &s, .sync = &sync, .sid = sid_a };
+    var b: SharedWaiter = .{ .s = &s, .sync = &sync, .sid = sid_b };
+    const ta = try std.Thread.spawn(.{}, SharedWaiter.run, .{&a});
+    defer ta.join();
+    errdefer gate.close();
+    try awaitReading(io, &sync, true, 1);
+    const tb = try std.Thread.spawn(.{}, SharedWaiter.run, .{&b});
+    defer tb.join();
+    errdefer gate.close();
+    // B is behind A: it does not read, it waits for A's progress.
+    io.sleep(.fromMilliseconds(60), .awake) catch {};
+    sync.lock();
+    try testing.expect(sync.reading);
+    try testing.expectEqual(@as(usize, 1), sync.reads);
+    sync.unlock();
+    try testing.expect(!b.done.load(.acquire));
+
+    // A's read brings B's whole response: A folds it and wakes B (broadcast),
+    // B returns without a read of its own; A, whose stream is open, reads again.
+    try srv.conn.sendHeaders(&srv.wire, sid_b, &ok_fields, false);
+    try srv.conn.sendData(&srv.wire, sid_b, "BB", true);
+    try gate.push(srv.wire.items);
+    srv.wire.clearRetainingCapacity();
+    try awaitTrue(io, &b.done);
+    try testing.expectEqual(@as(?Error, null), b.err);
+    try testing.expectEqualStrings("BB", b.body[0..b.len]);
+    try awaitReading(io, &sync, true, 2);
+    sync.lock();
+    try testing.expectEqual(@as(usize, 2), sync.reads);
+    sync.unlock();
+    try testing.expect(!a.done.load(.acquire));
+
+    try srv.conn.sendHeaders(&srv.wire, sid_a, &ok_fields, false);
+    try srv.conn.sendData(&srv.wire, sid_a, "AA", true);
+    try gate.push(srv.wire.items);
+    try awaitTrue(io, &a.done);
+    try testing.expectEqual(@as(?Error, null), a.err);
+    try testing.expectEqualStrings("AA", a.body[0..a.len]);
+}
+
+test "mutation 2026-11-28: a shared session whose transport dies latches ConnectionClosed for later calls too" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var gate: GatedIn = undefined;
+    gate.init(io);
+    defer gate.deinit();
+    var out_buf: [16384]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var s: Session = try .init(gpa, &gate.reader, &out, .{});
+    defer s.deinit();
+    var sync: Session.Sync = .init(io);
+    s.share(&sync);
+    sync.lock();
+    const sid_a = try s.request(.get, "/a", .{ .authority = "t" });
+    sync.unlock();
+    var a: SharedWaiter = .{ .s = &s, .sync = &sync, .sid = sid_a };
+    const ta = try std.Thread.spawn(.{}, SharedWaiter.run, .{&a});
+    try awaitReading(io, &sync, true, 1);
+    gate.close();
+    ta.join();
+    try testing.expectEqual(@as(?Error, error.ConnectionClosed), a.err);
+    // Latched: the session is broken for whoever asks next, with no read.
+    try testing.expectEqual(@as(?Error, error.ConnectionClosed), s.broken);
+    sync.lock();
+    defer sync.unlock();
+    const reads = sync.reads;
+    try testing.expectError(error.ConnectionClosed, s.awaitResponse(sid_a));
+    try testing.expectEqual(reads, sync.reads);
+}
+
+fn alwaysCanceled(_: *anyopaque) bool {
+    return true;
+}
+
+test "mutation 2026-11-28: a reader whose own task was canceled fails Canceled and the session lives; a canceled follower stops waiting" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var gate: GatedIn = undefined;
+    gate.init(io);
+    defer gate.deinit();
+    var out_buf: [16384]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var s: Session = try .init(gpa, &gate.reader, &out, .{});
+    defer s.deinit();
+    var sync: Session.Sync = .init(io);
+    s.share(&sync);
+    var flag: u8 = 0;
+    sync.read_canceled = .{ .ctx = &flag, .func = alwaysCanceled };
+    sync.lock();
+    const sid_a = try s.request(.get, "/a", .{ .authority = "t" });
+    const sid_b = try s.request(.get, "/b", .{ .authority = "t" });
+    sync.unlock();
+
+    var a: SharedWaiter = .{ .s = &s, .sync = &sync, .sid = sid_a };
+    var b: SharedWaiter = .{ .s = &s, .sync = &sync, .sid = sid_b };
+    const ta = try std.Thread.spawn(.{}, SharedWaiter.run, .{&a});
+    try awaitReading(io, &sync, true, 1);
+    // A follower behind the reader, canceled while it waits: it just stops.
+    var fb = try io.concurrent(SharedWaiter.run, .{&b});
+    io.sleep(.fromMilliseconds(60), .awake) catch {};
+    fb.cancel(io);
+    try testing.expectEqual(@as(?Error, error.Canceled), b.err);
+    // The reader's read fails with its own cancelation: that call fails
+    // Canceled, nothing is latched.
+    gate.close();
+    ta.join();
+    try testing.expectEqual(@as(?Error, error.Canceled), a.err);
+    try testing.expectEqual(@as(?Error, null), s.broken);
+}

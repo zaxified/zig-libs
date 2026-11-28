@@ -129,3 +129,263 @@ test "synthetic: an interceptor answers by itself" {
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("short-circuited", body);
 }
+
+// ── mutation 2026-11-28 (delta audit) ───────────────────────────────────────
+//
+// Expected values are RFC 9110 §15.4 / Go's `net/http` `redirectBehavior`: a
+// 301, 302 or 303 turns a POST into a GET without its body, a 307 or 308
+// keeps method and body; the redirect chain is bounded; a downgrade from
+// https to http is refused unless allowed.
+
+const Trace = struct {
+    const max = 8;
+    calls: u32 = 0,
+    methods: [max]http.Method = undefined,
+    tokens: [max][16]u8 = undefined,
+    token_lens: [max]usize = undefined,
+    body_lens: [max]?usize = undefined,
+    header_counts: [max]usize = undefined,
+    first_header_value: [max][16]u8 = undefined,
+    first_header_len: [max]usize = undefined,
+    paths: [max][32]u8 = undefined,
+    path_lens: [max]usize = undefined,
+
+    fn path(t: *const Trace, i: usize) []const u8 {
+        return t.paths[i][0..t.path_lens[i]];
+    }
+
+    fn token(t: *const Trace, i: usize) []const u8 {
+        return t.tokens[i][0..t.token_lens[i]];
+    }
+
+    fn trip(ctx: ?*anyopaque, c: *Client, req: Client.RoundTripRequest) Client.Error!Client.Response {
+        const t: *Trace = @ptrCast(@alignCast(ctx.?));
+        const i = t.calls;
+        t.calls += 1;
+        t.methods[i] = req.method;
+        t.token_lens[i] = req.method_token.len;
+        @memcpy(t.tokens[i][0..req.method_token.len], req.method_token);
+        t.body_lens[i] = if (req.body) |b| b.len else null;
+        t.header_counts[i] = req.headers.len;
+        t.first_header_len[i] = if (req.headers.len != 0) req.headers[0].value.len else 0;
+        if (req.headers.len != 0) @memcpy(t.first_header_value[i][0..req.headers[0].value.len], req.headers[0].value);
+        t.path_lens[i] = req.url.path.len;
+        @memcpy(t.paths[i][0..req.url.path.len], req.url.path);
+        const p = req.url.path;
+        const to_new: []const http.Header = &.{.{ .name = "Location", .value = "/new" }};
+        if (std.mem.eql(u8, p, "/r301")) return c.synthetic(.{ .status = 301, .headers = to_new });
+        if (std.mem.eql(u8, p, "/r302")) return c.synthetic(.{ .status = 302, .headers = to_new });
+        if (std.mem.eql(u8, p, "/r303")) return c.synthetic(.{ .status = 303, .headers = to_new });
+        if (std.mem.eql(u8, p, "/r307")) return c.synthetic(.{ .status = 307, .headers = to_new });
+        if (std.mem.eql(u8, p, "/r308")) return c.synthetic(.{ .status = 308, .headers = to_new });
+        if (std.mem.eql(u8, p, "/chain")) return c.synthetic(.{ .status = 302, .headers = &.{.{ .name = "Location", .value = "/r307" }} });
+        if (std.mem.eql(u8, p, "/noloc301")) return c.synthetic(.{ .status = 301 });
+        if (std.mem.eql(u8, p, "/noloc307")) return c.synthetic(.{ .status = 307 });
+        if (std.mem.eql(u8, p, "/noloc308")) return c.synthetic(.{ .status = 308 });
+        if (std.mem.eql(u8, p, "/dg")) return c.synthetic(.{ .status = 302, .headers = &.{.{ .name = "Location", .value = "http://example.invalid/after" }} });
+        if (std.mem.eql(u8, p, "/tohttps")) return c.synthetic(.{ .status = 302, .headers = &.{.{ .name = "Location", .value = "https://example.invalid/secure" }} });
+        return c.synthetic(.{ .body = "end" });
+    }
+};
+
+fn traceClient(io: std.Io, t: *Trace, max_redirects: u8) Client {
+    return Client.init(io, testing.allocator, .{ .max_redirects = max_redirects, .round_tripper = .{ .ctx = t, .round_trip = Trace.trip } });
+}
+
+test "mutation 2026-11-28: round_tripper redirects: 301/302/303 POST becomes GET without a body, 307/308 keep both" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    inline for (.{ .{ "/r301", false }, .{ "/r302", false }, .{ "/r303", false }, .{ "/r307", true }, .{ "/r308", true } }) |case| {
+        var t: Trace = .{};
+        var c = traceClient(threaded.io(), &t, 10);
+        defer c.deinit();
+        var res = try c.request(.post, "http://example.invalid" ++ case[0], .{ .body = "payload" });
+        defer res.deinit();
+        try testing.expectEqual(@as(u16, 200), res.status);
+        try testing.expectEqual(@as(u32, 2), t.calls);
+        try testing.expectEqual(http.Method.post, t.methods[0]);
+        try testing.expectEqual(@as(?usize, 7), t.body_lens[0]);
+        try testing.expectEqualStrings("/new", t.path(1));
+        if (case[1]) {
+            try testing.expectEqual(http.Method.post, t.methods[1]);
+            try testing.expectEqual(@as(?usize, 7), t.body_lens[1]);
+        } else {
+            try testing.expectEqual(http.Method.get, t.methods[1]);
+            try testing.expectEqual(@as(?usize, null), t.body_lens[1]);
+        }
+    }
+}
+
+test "mutation 2026-11-28: round_tripper redirects: a later hop is judged against the method the chain has by then" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var t: Trace = .{};
+    var c = traceClient(threaded.io(), &t, 10);
+    defer c.deinit();
+    // POST -302-> GET -307-> GET: the 307 keeps the GET it finds, it does not
+    // go back to the caller's POST.
+    var res = try c.request(.post, "http://example.invalid/chain", .{ .body = "payload" });
+    defer res.deinit();
+    try testing.expectEqual(@as(u32, 3), t.calls);
+    try testing.expectEqual(http.Method.post, t.methods[0]);
+    try testing.expectEqual(http.Method.get, t.methods[1]);
+    try testing.expectEqual(http.Method.get, t.methods[2]);
+    try testing.expectEqual(@as(?usize, null), t.body_lens[2]);
+    try testing.expectEqualStrings("/new", t.path(2));
+}
+
+test "mutation 2026-11-28: round_tripper redirects: a missing Location, the hop budget, follow_redirects = false" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var t: Trace = .{};
+    var c = traceClient(threaded.io(), &t, 2);
+    defer c.deinit();
+    // 301 without Location is a refusal; 307 and 308 without one are answers.
+    try testing.expectError(error.BadRedirect, c.request(.get, "http://example.invalid/noloc301", .{}));
+    for ([_][]const u8{ "http://example.invalid/noloc307", "http://example.invalid/noloc308" }) |url| {
+        var res = try c.request(.get, url, .{});
+        defer res.deinit();
+        try testing.expect(res.status == 307 or res.status == 308);
+    }
+    // follow_redirects = false: the 3xx is the answer, one call.
+    var t2: Trace = .{};
+    var c2 = traceClient(threaded.io(), &t2, 2);
+    defer c2.deinit();
+    var r2 = try c2.request(.get, "http://example.invalid/r302", .{ .follow_redirects = false });
+    defer r2.deinit();
+    try testing.expectEqual(@as(u16, 302), r2.status);
+    try testing.expectEqual(@as(u32, 1), t2.calls);
+}
+
+test "mutation 2026-11-28: round_tripper sees the request as the caller made it, on every hop" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var t: Trace = .{};
+    var c = traceClient(threaded.io(), &t, 10);
+    defer c.deinit();
+    const hdrs = [_]http.Header{.{ .name = "X-Probe", .value = "abc" }};
+    var res = try c.request(.other, "http://example.invalid/r307", .{ .method_token = "PURGE", .headers = &hdrs, .body = "zz" });
+    defer res.deinit();
+    try testing.expectEqual(@as(u32, 2), t.calls);
+    for (0..2) |i| {
+        try testing.expectEqual(http.Method.other, t.methods[i]);
+        try testing.expectEqualStrings("PURGE", t.token(i));
+        try testing.expectEqual(@as(usize, 1), t.header_counts[i]);
+        try testing.expectEqualStrings("abc", t.first_header_value[i][0..t.first_header_len[i]]);
+        try testing.expectEqual(@as(?usize, 2), t.body_lens[i]);
+    }
+    // Validation happens before the first hop.
+    var t2: Trace = .{};
+    var c2 = traceClient(threaded.io(), &t2, 10);
+    defer c2.deinit();
+    const bad = [_]http.Header{.{ .name = "Bad Name", .value = "x" }};
+    try testing.expectError(error.InvalidHeader, c2.request(.get, "http://example.invalid/", .{ .headers = &bad }));
+    try testing.expectError(error.InvalidHeader, c2.request(.other, "http://example.invalid/", .{}));
+    try testing.expectError(error.InvalidHeader, c2.request(.get, "http://example.invalid/", .{ .method_token = "GET" }));
+    try testing.expectEqual(@as(u32, 0), t2.calls);
+}
+
+test "mutation 2026-11-28: round_tripper redirects: scheme downgrade, plain-only, redirect filter" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    {
+        var t: Trace = .{};
+        var c = traceClient(threaded.io(), &t, 10);
+        defer c.deinit();
+        try testing.expectError(error.RedirectRefused, c.request(.get, "https://example.invalid/dg", .{}));
+        try testing.expectEqual(@as(u32, 1), t.calls);
+        var res = try c.request(.get, "https://example.invalid/dg", .{ .allow_https_to_http_redirect = true });
+        defer res.deinit();
+        try testing.expectEqual(@as(u16, 200), res.status);
+    }
+    {
+        // requestPlain never reaches https, not even through a redirect.
+        var t: Trace = .{};
+        var c = traceClient(threaded.io(), &t, 10);
+        defer c.deinit();
+        try testing.expectError(error.UnsupportedScheme, c.requestPlain(.get, "http://example.invalid/tohttps", .{}));
+        try testing.expectEqual(@as(u32, 1), t.calls);
+        // `request` follows it.
+        var res = try c.request(.get, "http://example.invalid/tohttps", .{});
+        defer res.deinit();
+        try testing.expectEqual(@as(u16, 200), res.status);
+    }
+    {
+        const F = struct {
+            var deny_first: bool = false;
+            fn allow(_: ?*anyopaque, from: http.Url, to: http.Url) bool {
+                const first = std.mem.eql(u8, from.path, to.path);
+                return if (first) !deny_first else false;
+            }
+        };
+        const filt: Client.RedirectFilter = .{ .allow = F.allow };
+        var t: Trace = .{};
+        var c = traceClient(threaded.io(), &t, 10);
+        defer c.deinit();
+        F.deny_first = true;
+        try testing.expectError(error.RedirectRefused, c.request(.get, "http://example.invalid/r302", .{ .redirect_filter = filt }));
+        try testing.expectEqual(@as(u32, 0), t.calls);
+        F.deny_first = false;
+        try testing.expectError(error.RedirectRefused, c.request(.get, "http://example.invalid/r302", .{ .redirect_filter = filt }));
+        try testing.expectEqual(@as(u32, 1), t.calls);
+    }
+}
+
+test "mutation 2026-11-28: synthetic: reason, framing headers, bodiless statuses, header validation" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var c = Client.init(threaded.io(), testing.allocator, .{});
+    defer c.deinit();
+    // Reason: given, else the standard phrase.
+    {
+        var r = try c.synthetic(.{ .status = 418, .reason = "Short and Stout" });
+        defer r.deinit();
+        try testing.expectEqualStrings("Short and Stout", r.reason);
+        var r2 = try c.synthetic(.{ .status = 404 });
+        defer r2.deinit();
+        try testing.expectEqualStrings("Not Found", r2.reason);
+    }
+    // Content-Length is added; a caller's own or a Transfer-Encoding replaces it.
+    {
+        var r = try c.synthetic(.{ .body = "abcdefg" });
+        defer r.deinit();
+        try testing.expectEqualStrings("7", r.header("content-length").?);
+        var own = try c.synthetic(.{ .headers = &.{.{ .name = "content-length", .value = "3" }}, .body = "abc" });
+        defer own.deinit();
+        var n_len: usize = 0;
+        var it = own.head.iterate();
+        while (it.next()) |f| {
+            if (std.ascii.eqlIgnoreCase(f.name, "content-length")) n_len += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), n_len);
+        var te = try c.synthetic(.{ .headers = &.{.{ .name = "Transfer-Encoding", .value = "chunked" }}, .body = "3\r\nabc\r\n0\r\n\r\n" });
+        defer te.deinit();
+        try testing.expect(te.header("content-length") == null);
+    }
+    // 1xx, 204 and 304 carry no body and no Content-Length; 200 and 404 do.
+    inline for (.{ .{ 100, false }, .{ 199, false }, .{ 204, false }, .{ 304, false }, .{ 200, true }, .{ 404, true }, .{ 205, true } }) |case| {
+        var r = try c.synthetic(.{ .status = case[0], .body = "xy" });
+        defer r.deinit();
+        const body = try r.readAllAlloc(testing.allocator, 10);
+        defer testing.allocator.free(body);
+        try testing.expectEqual(case[1], body.len == 2);
+        try testing.expectEqual(case[1], r.header("content-length") != null);
+    }
+    // A header that cannot be framed is refused, each way it can be wrong.
+    for ([_]http.Header{
+        .{ .name = "a:b", .value = "x" },
+        .{ .name = "a b", .value = "x" },
+        .{ .name = "a\r", .value = "x" },
+        .{ .name = "a\n", .value = "x" },
+        .{ .name = "ok", .value = "x\ry" },
+        .{ .name = "ok", .value = "x\ny" },
+        .{ .name = "", .value = "x" },
+    }) |bad| {
+        try testing.expectError(error.InvalidHeader, c.synthetic(.{ .headers = &.{bad} }));
+    }
+    // Several headers and a body: the head is sized for all of them.
+    var r = try c.synthetic(.{ .headers = &.{ .{ .name = "A", .value = "1" }, .{ .name = "B", .value = "22" }, .{ .name = "C", .value = "333" } }, .body = "z" });
+    defer r.deinit();
+    try testing.expectEqualStrings("333", r.header("c").?);
+    try testing.expectEqualStrings("1", r.header("content-length").?);
+}

@@ -4783,7 +4783,9 @@ pub const ResponseWriter = struct {
     /// streaming framing as the first drain would (chunked unless a length
     /// was declared). Set the status and headers first.
     pub fn commitHead(rw: *ResponseWriter) Writer.Error!void {
-        if (!rw.sent_head and rw.body == .buffering) try rw.beginStreaming();
+        // `body` leaves `.buffering` exactly when the head goes out
+        // (`beginStreaming`), so `sent_head` alone decides.
+        if (!rw.sent_head) try rw.beginStreaming();
         try rw.flush();
     }
 
@@ -6012,6 +6014,15 @@ fn testHandler(req: *Request, rw: *ResponseWriter) anyerror!void {
         try rw.writeAll(big_body);
         try rw.flush();
         try rw.setTrailer("X-Checksum", "deadbeef");
+    } else if (std.mem.eql(u8, req.path, "/commit-head")) {
+        // commitHead with nothing buffered puts the head out; once it is out,
+        // commitHead is a plain flush (no second head).
+        try rw.setHeader("Content-Type", "text/event-stream");
+        try rw.commitHead();
+        try testing.expect(rw.headSent());
+        try rw.writeAll("A");
+        try rw.commitHead();
+        try rw.commitHead();
     } else if (std.mem.eql(u8, req.path, "/stream")) {
         // Incremental streaming: each write+flush becomes its own chunk on the
         // wire (proves flush() reaches the socket mid-handler — the SSE path).
@@ -6190,6 +6201,19 @@ test "serveStream: golden chunked response when the body outgrows the buffer" {
         "Transfer-Encoding: chunked\r\n" ++
         "\r\n" ++
         "57\r\n" ++ big_body ++ "\r\n0\r\n\r\n", got);
+}
+
+test "serveStream: commitHead sends the head with nothing buffered, once" {
+    var out_buf: [4096]u8 = undefined;
+    const got = runStream(null, "GET /commit-head HTTP/1.1\r\nHost: t\r\n\r\n", &out_buf);
+    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\n" ++
+        "Content-Type: text/event-stream\r\n" ++
+        "Date: " ++ test_date ++ "\r\n" ++
+        "Server: test\r\n" ++
+        "Transfer-Encoding: chunked\r\n" ++
+        "\r\n" ++
+        "1\r\nA\r\n" ++
+        "0\r\n\r\n", got);
 }
 
 test "serveStream: flush() streams each write as its own chunk (SSE path)" {
@@ -10560,6 +10584,198 @@ test "integration: PROXY protocol refuses an untrusted peer, a missing header an
     try testing.expect((try proxyProtocolProbe(.{ .handler = testHandler, .proxy_protocol = .{ .trusted = &trusted } }, "PROXY TCP4 not-an-ip x 1 2\r\n", &buf)) == null);
     // Off by default: the bytes are just a bad request, and the peer is the socket's.
     try testing.expect((try proxyProtocolProbe(.{ .handler = testHandler }, line, &buf)) == null);
+}
+
+test "mutation 2026-11-28: PROXY protocol: a refused header is reported to on_error as request_refused with the proxyproto error and status 0" {
+    const trusted = [_]netaddr.Prefix{netaddr.parsePrefix("127.0.0.0/8").?};
+    const line = "PROXY TCP4 203.0.113.9 10.0.0.1 4321 80\r\n";
+    var buf: [128]u8 = undefined;
+    const Case = struct { opts: Options, wire: []const u8, want: anyerror };
+    const cases = [_]Case{
+        // Nobody trusted: the claimed address is never believed.
+        .{ .opts = .{ .handler = testHandler, .proxy_protocol = .{ .trusted = &.{} } }, .wire = line, .want = error.UntrustedPeer },
+        // Trusted and required, none sent.
+        .{ .opts = .{ .handler = testHandler, .proxy_protocol = .{ .trusted = &trusted } }, .wire = "", .want = error.Missing },
+    };
+    for (cases) |case| {
+        var log: ErrorLogForTest = .{};
+        var o = case.opts;
+        o.on_error = ErrorLogForTest.record;
+        o.on_error_ctx = &log;
+        try testing.expect((try proxyProtocolProbe(o, case.wire, &buf)) == null);
+        try testing.expectEqual(@as(usize, 1), log.n);
+        try testing.expectEqual(ErrorKind.request_refused, log.events[0].kind);
+        try testing.expectEqual(@as(?anyerror, case.want), log.events[0].err);
+        try testing.expectEqual(@as(u16, 0), log.events[0].status);
+    }
+}
+
+test "mutation 2026-11-28: PROXY protocol: a header for a non-TCP family leaves the socket peer, a trusted TCP one replaces it" {
+    const trusted = [_]netaddr.Prefix{netaddr.parsePrefix("127.0.0.0/8").?};
+    var buf: [128]u8 = undefined;
+    const opts: Options = .{ .handler = testHandler, .proxy_protocol = .{ .trusted = &trusted } };
+    // UDP over IPv4: an address, but not a TCP connection's.
+    var hdr: [128]u8 = undefined;
+    var hw: Writer = .fixed(&hdr);
+    try proxyproto.writeV2(&hw, .{
+        .family = .udp4,
+        .source = .{ .inet = .{ .ip = netaddr.parseIp("203.0.113.9").?, .port = 4321 } },
+        .destination = .{ .inet = .{ .ip = netaddr.parseIp("10.0.0.1").?, .port = 53 } },
+    }, "");
+    const udp = (try proxyProtocolProbe(opts, hw.buffered(), &buf)) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.startsWith(u8, udp, "127.0.0.1:"));
+    var hw6: Writer = .fixed(&hdr);
+    try proxyproto.writeV2(&hw6, .{
+        .family = .udp6,
+        .source = .{ .inet = .{ .ip = netaddr.parseIp("2001:db8::7").?, .port = 5555 } },
+        .destination = .{ .inet = .{ .ip = netaddr.parseIp("2001:db8::1").?, .port = 53 } },
+    }, "");
+    const udp6 = (try proxyProtocolProbe(opts, hw6.buffered(), &buf)) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.startsWith(u8, udp6, "127.0.0.1:"));
+    // And TCP over IPv4 in the binary form replaces it.
+    var hw4: Writer = .fixed(&hdr);
+    try proxyproto.writeV2(&hw4, .{
+        .family = .tcp4,
+        .source = .{ .inet = .{ .ip = netaddr.parseIp("203.0.113.9").?, .port = 4321 } },
+        .destination = .{ .inet = .{ .ip = netaddr.parseIp("10.0.0.1").?, .port = 80 } },
+    }, "");
+    const tcp4 = (try proxyProtocolProbe(opts, hw4.buffered(), &buf)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("203.0.113.9:4321 #0", tcp4);
+}
+
+test "mutation 2026-11-28: a server draining or closing ends held responses at once and wakes the ones held" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var s = Server.init(threaded.io(), testing.allocator, .{ .handler = testHandler });
+    defer s.deinit();
+    var h: Hold = .{};
+    h.node = .{};
+    try s.registerHold(&h);
+    try testing.expectEqual(@as(usize, 1), s.heldResponses());
+    try testing.expect(!h.shutdown.load(.acquire));
+    s.close();
+    try testing.expect(h.shutdown.load(.acquire)); // woken by close
+    s.unregisterHold(&h);
+    try testing.expectEqual(@as(usize, 0), s.heldResponses());
+    // Begun while draining: admitted, and already told to end.
+    var late: Hold = .{};
+    try s.registerHold(&late);
+    try testing.expect(late.shutdown.load(.acquire));
+    s.unregisterHold(&late);
+}
+
+fn connectOrMetaHandler(req: *Request, rw: *ResponseWriter) anyerror!void {
+    if (req.method == .connect) {
+        rw.setStatus(200);
+        try rw.flush();
+        return;
+    }
+    return testHandler(req, rw);
+}
+
+/// One h2c request on a fresh connection to a server started with `opts`
+/// (`preamble` first: a PROXY header): the status and the body of the answer.
+fn h2cProbe(opts: Options, preamble: []const u8, connect: bool, body_buf: []u8) !struct { status: u16, body: []const u8 } {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var o = opts;
+    o.handler = connectOrMetaHandler;
+    o.enable_h2c = true;
+    var server = init(io, testing.allocator, o);
+    defer server.deinit();
+    server.bind() catch |err| {
+        return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    };
+    const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+    defer thread.join();
+    defer server.shutdown();
+    const stream = server.boundAddress().connect(io, .{ .mode = .stream }) catch |err| {
+        return testkit.loopbackSkip("loopback connect failed ({t})", .{err});
+    };
+    defer stream.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+
+    var conn: h2.Connection = .init(testing.allocator, .client, .{});
+    defer conn.deinit();
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(testing.allocator);
+    try conn.sendPreface(&wire);
+    const sid = if (connect)
+        try conn.startStream(&wire, &.{
+            .{ .name = ":method", .value = "CONNECT" },
+            .{ .name = ":authority", .value = "backend.example:443" },
+        }, true)
+    else
+        try conn.startStream(&wire, &.{
+            .{ .name = ":method", .value = "GET" },
+            .{ .name = ":scheme", .value = "http" },
+            .{ .name = ":path", .value = "/connmeta" },
+            .{ .name = ":authority", .value = "t" },
+        }, true);
+    try sw.interface.writeAll(preamble);
+    try sw.interface.writeAll(wire.items);
+    try sw.interface.flush();
+    wire.clearRetainingCapacity();
+
+    var events: std.ArrayList(h2.Event) = .empty;
+    defer {
+        for (events.items) |*ev| ev.deinit(testing.allocator);
+        events.deinit(testing.allocator);
+    }
+    var status: u16 = 0;
+    var n: usize = 0;
+    var done = false;
+    while (!done) {
+        _ = sr.interface.peekGreedy(1) catch break;
+        const bytes = sr.interface.buffered();
+        try conn.recv(bytes, &wire, &events);
+        sr.interface.toss(bytes.len);
+        for (events.items) |*ev| {
+            switch (ev.*) {
+                .headers => |hd| if (hd.stream_id == sid) {
+                    for (hd.headers.fields) |f| if (std.mem.eql(u8, f.name, ":status")) {
+                        status = std.fmt.parseInt(u16, f.value, 10) catch 0;
+                    };
+                    if (hd.end_stream) done = true;
+                },
+                .data => |d| if (d.stream_id == sid) {
+                    @memcpy(body_buf[n..][0..d.data.len], d.data);
+                    n += d.data.len;
+                    if (d.end_stream) done = true;
+                },
+                .stream_reset => done = true,
+                else => {},
+            }
+            ev.deinit(testing.allocator);
+        }
+        events.clearRetainingCapacity();
+        if (wire.items.len != 0) {
+            try sw.interface.writeAll(wire.items);
+            try sw.interface.flush();
+            wire.clearRetainingCapacity();
+        }
+    }
+    return .{ .status = status, .body = body_buf[0..n] };
+}
+
+test "mutation 2026-11-28: h2c behind a PROXY header: the h2 request's peer is the header's address" {
+    const trusted = [_]netaddr.Prefix{netaddr.parsePrefix("127.0.0.0/8").?};
+    var buf: [128]u8 = undefined;
+    const r = try h2cProbe(.{ .handler = testHandler, .proxy_protocol = .{ .trusted = &trusted } }, "PROXY TCP4 203.0.113.9 10.0.0.1 4321 80\r\n", false, &buf);
+    try testing.expectEqual(@as(u16, 200), r.status);
+    try testing.expectEqualStrings("203.0.113.9:4321 #0", r.body);
+}
+
+test "mutation 2026-11-28: Options.h2_allow_connect hands an h2 CONNECT to the handler, off it is 501" {
+    var buf: [128]u8 = undefined;
+    const on = try h2cProbe(.{ .handler = testHandler, .h2_allow_connect = true }, "", true, &buf);
+    try testing.expectEqual(@as(u16, 200), on.status);
+    const off = try h2cProbe(.{ .handler = testHandler }, "", true, &buf);
+    try testing.expectEqual(@as(u16, 501), off.status);
 }
 
 test "integration: activeConnections reflects an in-flight request" {

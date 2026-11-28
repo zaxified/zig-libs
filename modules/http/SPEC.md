@@ -8,7 +8,7 @@
 
 **Ahead:** speed — the HTTP/1.1 server codec is faster than every measured server on every workload of `zig build bench-http` (16 keep-alive requests per connection, socket-free: a browser-like GET, a 1 KiB POST, a chunked POST, a 64 KiB response, a 40-header proxied GET): 0.32–0.68× hyper 1.11.0 (Rust, the fastest measured, its `http1` server connection over the same wire in memory) and 0.12–0.27× Go 1.26 `net/http`'s request reader (`tools/rust_fast_bench`, `tools/go_bench`, 5 rounds) (measured 2026-10-25)
 
-**Audit:** review 2026-11-13 · mutation 2026-11-19 (235/260, 24 eq) · src 426673ca3d838822
+**Audit:** review 2026-11-13 · mutation 2026-11-28 (594/684, 89 eq) · src 172f99552fe193c1
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, HTTP_FUZZ) · ct n/a — HTTP codec; creds pass through (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point in four file groups: an Accept-Language range overflowed conneg's u8 subtag count; setHeader let a reflected control byte reach the h2 framer's assert, now refused like the inbound parser does; dispatched h2 streams shared one deflate state; buffered h2 request and upstream response bodies were unbounded by default, now capped; u31 stream ids and the request counter no longer overflow; interim 1xx heads capped at 8; caller-contract asserts → checked panics; HTTP_FUZZ after it; 2026-11-07 the h2 encoder/window/role, ChunkedWriter, ProxyHandler, normalizePathInto and initCompress contract panics, then every remaining one (Server/Client options checked at bind/request, bind/serve order, BYO stream buffers, pools, cleanPath, readBody, proxy credentials) → errors at the API boundary; no `@panic` left in production code) · wipe 2026-11-15 (h1 half: `serveStep` zeroes the used prefix of the request head, request-body scratch and trailer buffer on every exit before a `buffers_provider` slab is released or caller-owned buffers are reused; h2 half 2026-11-13; the gunzip scratch and the caller's own `Reader` buffer are not covered)
 
@@ -621,6 +621,14 @@ under *Anchoring*.
   (*Threat model*).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it; the grade line names what still caps it.
+- **Delta mutation 2026-11-28** (the 18 commits since the 2026-11-19 card: `held.zig` and `tls_listener.zig` whole, PROXY
+  protocol on accept, the h2 client's shared sessions, h2 CONNECT, h2 upstream trailers and retirement, the Client round
+  tripper, the h1 framing fixes, `Request.is_tls`, the on_head hook; the two pure refactors got no mutants): 423 mutants
+  plus one over the fix below, 359 killed (28 of them hangs), 35 equivalent, 30 unobservable (each naming the injection
+  it needs), 0 open. 62 new tests (`mutation 2026-11-28: …`); expected values from the RFCs, Go and the docs. Finding,
+  fixed: `Hold.begin` left the head unsent until the first `send` (it called `flush`, a no-op with nothing buffered);
+  `ResponseWriter.commitHead` puts it out. Noted: a sequential h2 server (no dispatcher) writes its frames when the
+  handler returns, so `flush` does not stream over h2 in that mode.
 
 ## Hardening: ReleaseSafe vs ReleaseFast for the exposed binary (HD7)
 This module's entire job is turning fully attacker-controlled bytes (request line, headers, chunked
@@ -743,6 +751,11 @@ Consumer build options (CONVENTIONS §4.2), for a server that never terminates T
 
 ## Backlog / deferred
 
+- **Test gaps the 2026-11-28 delta left as unobservable** (ids in that run's verdict table): the three wipes in
+  `tls_listener.Session.create`/`destroy` (seed, state) need a ReleaseFast stack/heap probe of the TLS session; a
+  backend sending a non-numeric `content-length` over h2 to the proxy needs a raw h2 origin (`h2_upstream`'s
+  `Wave4Origin` can script one); an h2 `Upload` dropped before `finish`; `open_stream` failing or declining on a freshly
+  dialed connection (a failing allocator in the h2 glue, or a server advertising zero streams).
 
 ## Anchoring
 

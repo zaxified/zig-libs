@@ -9837,6 +9837,7 @@ const LiveProbe = struct {
     saw_gone: std.atomic.Value(bool) = .init(false),
     hook_ran: std.atomic.Value(bool) = .init(false),
     hold: std.atomic.Value(?*Server.Hold) = .init(null),
+    held: std.atomic.Value(bool) = .init(false),
     end: std.atomic.Value(u8) = .init(0xff),
     done: std.atomic.Value(bool) = .init(false),
     err: ?anyerror = null,
@@ -9863,6 +9864,26 @@ const LiveProbe = struct {
                 d.sleep(p.io) catch {};
             }
             p.saw_gone.store(pw.gone(), .release);
+        } else if (std.mem.eql(u8, req.path, "/latewatch")) {
+            const d: std.Io.Clock.Duration = .{ .raw = .fromMilliseconds(250), .clock = .awake };
+            d.sleep(p.io) catch {};
+            var pw: Server.PeerWatch = .{};
+            pw.start(req, .{ .ctx = p, .f = onGone }) catch |e| {
+                p.err = e;
+                return;
+            };
+            defer pw.stop();
+            p.saw_gone.store(pw.gone(), .release);
+        } else if (std.mem.eql(u8, req.path, "/watchstop")) {
+            var pw: Server.PeerWatch = .{};
+            pw.start(req, .{ .ctx = p, .f = onGone }) catch |e| {
+                p.err = e;
+                return;
+            };
+            pw.stop();
+            p.started.store(true, .release);
+            const d: std.Io.Clock.Duration = .{ .raw = .fromMilliseconds(250), .clock = .awake };
+            d.sleep(p.io) catch {};
         } else {
             try rw.setHeader("content-type", "text/event-stream");
             var q: [64]u8 = undefined;
@@ -9873,6 +9894,7 @@ const LiveProbe = struct {
             };
             defer h.end();
             p.hold.store(&h, .release);
+            p.held.store(true, .release);
             const e = h.run();
             p.hold.store(null, .release);
             p.end.store(@backingInt(e), .release);
@@ -9982,4 +10004,352 @@ test "Hold over h2 (dispatcher): sends from another thread become DATA, finish e
     try testing.expectEqual(@as(u16, 200), r.status);
     try testing.expectEqualStrings("data: one\n\ndata: two\n\n", r.body.items);
     try testing.expect(r.data_end_stream);
+}
+
+// ── mutation 2026-11-28 (delta audit) ───────────────────────────────────────
+
+const ConnectRec = struct {
+    var calls: u32 = 0;
+    var method: http.Method = .get;
+    var target_buf: [64]u8 = undefined;
+    var target_len: usize = 0;
+    var path_len: usize = 0;
+    var query_len: usize = 0;
+
+    fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        calls += 1;
+        method = req.method;
+        target_len = req.target.len;
+        @memcpy(target_buf[0..req.target.len], req.target);
+        path_len = req.path.len;
+        query_len = req.query.len;
+        rw.setStatus(200);
+        try rw.flush();
+    }
+};
+
+test "mutation 2026-11-28: h2 CONNECT (allow_connect): target is the authority, path and query empty; :scheme or :path alone are malformed" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    ConnectRec.calls = 0;
+    // §8.5: the target is :authority.
+    const ok = try peer.conn.startStream(&peer.wire, &.{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "backend.example:443" },
+    }, true);
+    const only_scheme = try peer.conn.startStream(&peer.wire, &.{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "x:1" },
+        .{ .name = ":scheme", .value = "https" },
+    }, true);
+    const only_path = try peer.conn.startStream(&peer.wire, &.{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "x:1" },
+        .{ .name = ":path", .value = "/" },
+    }, true);
+    var out_buf: [8192]u8 = undefined;
+    try runOffline(&peer, .{ .handler = ConnectRec.handler, .allow_connect = true }, &out_buf);
+    try testing.expectEqual(@as(u32, 1), ConnectRec.calls);
+    try testing.expectEqual(http.Method.connect, ConnectRec.method);
+    try testing.expectEqualStrings("backend.example:443", ConnectRec.target_buf[0..ConnectRec.target_len]);
+    try testing.expectEqual(@as(usize, 0), ConnectRec.path_len);
+    try testing.expectEqual(@as(usize, 0), ConnectRec.query_len);
+    try testing.expectEqual(@as(u16, 200), peer.resp(ok).status);
+    try testing.expectEqual(@as(?h2.ErrorCode, .protocol_error), peer.resp(only_scheme).rst);
+    try testing.expectEqual(@as(?h2.ErrorCode, .protocol_error), peer.resp(only_path).rst);
+    try testing.expectEqual(@as(?h2.ErrorCode, null), peer.goaway);
+}
+
+test "mutation 2026-11-28: allow_connect streams CONNECT only: another request waits for its whole body" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    ConnectRec.calls = 0;
+    const sid = try peer.conn.startStream(&peer.wire, &.{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = ":scheme", .value = "http" },
+        .{ .name = ":path", .value = "/up" },
+        .{ .name = ":authority", .value = "t" },
+    }, false);
+    try peer.conn.sendData(&peer.wire, sid, "partial", false); // never ended
+    var out_buf: [8192]u8 = undefined;
+    try runOffline(&peer, .{ .handler = ConnectRec.handler, .allow_connect = true }, &out_buf);
+    // The body is incomplete: the buffered path never ran the handler.
+    try testing.expectEqual(@as(u32, 0), ConnectRec.calls);
+}
+
+test "mutation 2026-11-28: h2 CONNECT (allow_connect) runs the handler at HEADERS: the tunnel answers before the client half-closes" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try peer.conn.startStream(&peer.wire, &.{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "backend.example:443" },
+    }, false);
+    try peer.conn.sendData(&peer.wire, sid, "ping", false); // no END_STREAM: the tunnel stays open
+    var out_buf: [8192]u8 = undefined;
+    try runOffline(&peer, .{ .handler = connectEchoHandler, .allow_connect = true }, &out_buf);
+    const c = peer.resp(sid);
+    try testing.expectEqual(@as(u16, 200), c.status);
+    try testing.expectEqualStrings("PING", c.body.items);
+    // Without allow_connect the same CONNECT is refused and nothing runs.
+    var peer2: TestPeer = .init(gpa, .{});
+    defer peer2.deinit();
+    try peer2.conn.sendPreface(&peer2.wire);
+    const sid2 = try peer2.conn.startStream(&peer2.wire, &.{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "backend.example:443" },
+    }, true);
+    try runOffline(&peer2, .{ .handler = connectEchoHandler }, &out_buf);
+    try testing.expectEqual(@as(u16, 501), peer2.resp(sid2).status);
+}
+
+test "mutation 2026-11-28: PeerWatch over h2 (dispatcher): the connection ending fires the hook" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    _ = try stageGet(&peer, "/watch");
+    const stage0 = try gpa.dupe(u8, peer.wire.items);
+    defer gpa.free(stage0);
+
+    var probe: LiveProbe = .{ .io = io };
+    var rbuf: [4096]u8 = undefined;
+    // EOF once the handler watches: no RST_STREAM, the hook must come from
+    // the connection ending.
+    var sr: StagedReader = .init(io, &.{
+        .{ .bytes = stage0 },
+        .{ .gate = &probe.started, .bytes = "" },
+    }, &rbuf);
+    var wbuf: [4096]u8 = undefined;
+    var fw: FrameWatcher = .init(gpa, &wbuf);
+    defer fw.deinit();
+    var pd = try PoolDispatcher.init(gpa, io, 2, 4);
+    defer pd.deinit();
+    serve(gpa, .{ .handler = LiveProbe.handler, .context = &probe, .dispatcher = pd.iface(4) }, &sr.reader, &fw.writer);
+
+    try testing.expectEqual(@as(?anyerror, null), probe.err);
+    try testing.expect(probe.saw_gone.load(.acquire));
+    try testing.expect(probe.hook_ran.load(.acquire));
+}
+
+test "mutation 2026-11-28: PeerWatch over h2 (dispatcher): after stop the hook does not fire for a later reset" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try stageGet(&peer, "/watchstop");
+    const stage0 = try gpa.dupe(u8, peer.wire.items);
+    defer gpa.free(stage0);
+    peer.wire.clearRetainingCapacity();
+    try peer.conn.sendRstStream(&peer.wire, sid, .cancel);
+    const stage1 = try gpa.dupe(u8, peer.wire.items);
+    defer gpa.free(stage1);
+
+    var probe: LiveProbe = .{ .io = io };
+    var rbuf: [4096]u8 = undefined;
+    var sr: StagedReader = .init(io, &.{
+        .{ .bytes = stage0 },
+        .{ .gate = &probe.started, .bytes = stage1 },
+        .{ .gate = &probe.done, .bytes = "" },
+    }, &rbuf);
+    var wbuf: [4096]u8 = undefined;
+    var fw: FrameWatcher = .init(gpa, &wbuf);
+    defer fw.deinit();
+    var pd = try PoolDispatcher.init(gpa, io, 2, 4);
+    defer pd.deinit();
+    serve(gpa, .{ .handler = LiveProbe.handler, .context = &probe, .dispatcher = pd.iface(4) }, &sr.reader, &fw.writer);
+
+    try testing.expectEqual(@as(?anyerror, null), probe.err);
+    // The reset arrived while the handler was still running, after it had
+    // stopped watching: the watcher was unhooked, the hook must not run.
+    try testing.expect(!probe.hook_ran.load(.acquire));
+}
+
+test "mutation 2026-11-28: Hold over h2 (dispatcher): a reset on the stream wakes the owner out of its wait with peer_gone" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try stageGet(&peer, "/hold");
+    const stage0 = try gpa.dupe(u8, peer.wire.items);
+    defer gpa.free(stage0);
+    peer.wire.clearRetainingCapacity();
+    try peer.conn.sendRstStream(&peer.wire, sid, .cancel);
+    const stage1 = try gpa.dupe(u8, peer.wire.items);
+    defer gpa.free(stage1);
+
+    var probe: LiveProbe = .{ .io = io };
+    var rbuf: [4096]u8 = undefined;
+    var sr: StagedReader = .init(io, &.{
+        .{ .bytes = stage0 },
+        .{ .gate = &probe.held, .bytes = stage1 },
+        .{ .gate = &probe.done, .bytes = "" },
+    }, &rbuf);
+    var wbuf: [4096]u8 = undefined;
+    var fw: FrameWatcher = .init(gpa, &wbuf);
+    defer fw.deinit();
+    var pd = try PoolDispatcher.init(gpa, io, 2, 4);
+    defer pd.deinit();
+    serve(gpa, .{ .handler = LiveProbe.handler, .context = &probe, .dispatcher = pd.iface(4) }, &sr.reader, &fw.writer);
+
+    try testing.expectEqual(@as(?anyerror, null), probe.err);
+    try testing.expectEqual(@backingInt(Server.Hold.End.peer_gone), probe.end.load(.acquire));
+}
+
+const HeadHookRec = struct {
+    var calls: u32 = 0;
+    var status: u16 = 0;
+
+    fn hook(_: ?*anyopaque, rw: *Server.ResponseWriter) void {
+        calls += 1;
+        status = rw.status;
+    }
+
+    fn handler(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        rw.on_head = .{ .func = hook };
+        rw.setStatus(202);
+        try rw.writeAll("body");
+    }
+};
+
+test "mutation 2026-11-28: ResponseWriter.on_head fires once on h2, as the head is written, with the final status" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try stageGet(&peer, "/x");
+    HeadHookRec.calls = 0;
+    var out_buf: [8192]u8 = undefined;
+    try runOffline(&peer, .{ .handler = HeadHookRec.handler }, &out_buf);
+    try testing.expectEqual(@as(u16, 202), peer.resp(sid).status);
+    try testing.expectEqual(@as(u32, 1), HeadHookRec.calls);
+    try testing.expectEqual(@as(u16, 202), HeadHookRec.status);
+}
+
+const FiberLiveProbe = struct {
+    io: std.Io,
+    started: std.Io.Event = .unset,
+    hook_ran: bool = false,
+    saw_gone: bool = false,
+    hold_err: ?anyerror = null,
+    err: ?anyerror = null,
+
+    fn onGone(ctx: ?*anyopaque) void {
+        const p: *FiberLiveProbe = @ptrCast(@alignCast(ctx.?));
+        p.hook_ran = true;
+    }
+
+    fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+        const p: *FiberLiveProbe = @ptrCast(@alignCast(req.context.?));
+        if (std.mem.eql(u8, req.path, "/hold")) {
+            var q: [8]u8 = undefined;
+            var h: Server.Hold = .{};
+            h.begin(req, rw, &q, .{}) catch |e| {
+                p.hold_err = e;
+                return;
+            };
+            h.end();
+            return;
+        }
+        var pw: Server.PeerWatch = .{};
+        pw.start(req, .{ .ctx = p, .f = onGone }) catch |e| {
+            p.err = e;
+            return;
+        };
+        defer pw.stop();
+        p.started.set(p.io);
+        var waited: u32 = 0;
+        while (!pw.gone() and waited < 5000) : (waited += 2) p.io.sleep(.fromMilliseconds(2), .awake) catch {};
+        p.saw_gone = pw.gone();
+    }
+};
+
+test "mutation 2026-11-28: PeerWatch over h2 (fiber dispatcher): the connection ending fires the hook; a Hold, which would block the thread, is refused" {
+    const gpa = testing.allocator;
+    var bio: BatonIo = undefined;
+    bio.init(gpa);
+    defer bio.deinit();
+    const io = bio.io();
+
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    _ = try stageGet(&peer, "/hold");
+    _ = try stageGet(&peer, "/watch");
+
+    var wbuf: [512]u8 = undefined;
+    var fw: FrameWatcher = .init(gpa, &wbuf);
+    defer fw.deinit();
+    fw.fiber = .{ .io = io };
+    var probe: FiberLiveProbe = .{ .io = io };
+    var rbuf: [4096]u8 = undefined;
+    var sr: StagedReader = .init(io, &.{
+        .{ .bytes = peer.wire.items },
+        .{ .event = &probe.started, .bytes = "" },
+    }, &rbuf);
+    var fd: BatonDispatcher = .{ .b = &bio };
+    serve(gpa, .{ .handler = FiberLiveProbe.handler, .context = &probe, .dispatcher = fd.iface(8) }, &sr.reader, &fw.writer);
+    fd.join();
+
+    try testing.expectEqual(@as(?anyerror, null), probe.err);
+    try testing.expectEqual(@as(?anyerror, error.Unsupported), probe.hold_err);
+    try testing.expect(probe.saw_gone);
+    try testing.expect(probe.hook_ran);
+}
+
+test "mutation 2026-11-28: PeerWatch over h2 (dispatcher): a stream reset or a connection that ended before start is gone at start" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_]bool{ true, false }) |reset| {
+        var peer: TestPeer = .init(gpa, .{});
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        const sid = try stageGet(&peer, "/latewatch");
+        const stage0 = try gpa.dupe(u8, peer.wire.items);
+        defer gpa.free(stage0);
+        peer.wire.clearRetainingCapacity();
+        try peer.conn.sendRstStream(&peer.wire, sid, .cancel);
+        const stage1 = try gpa.dupe(u8, peer.wire.items);
+        defer gpa.free(stage1);
+
+        var probe: LiveProbe = .{ .io = io };
+        var rbuf: [4096]u8 = undefined;
+        // The handler sleeps before it starts watching: the reset (or the end
+        // of the input) is long handled by then.
+        const reset_stages = [_]StagedReader.Stage{
+            .{ .bytes = stage0 },
+            .{ .bytes = stage1 },
+            .{ .gate = &probe.done, .bytes = "" },
+        };
+        const eof_stages = [_]StagedReader.Stage{.{ .bytes = stage0 }};
+        var sr: StagedReader = .init(io, if (reset) &reset_stages else &eof_stages, &rbuf);
+        var wbuf: [4096]u8 = undefined;
+        var fw: FrameWatcher = .init(gpa, &wbuf);
+        defer fw.deinit();
+        var pd = try PoolDispatcher.init(gpa, io, 2, 4);
+        defer pd.deinit();
+        serve(gpa, .{ .handler = LiveProbe.handler, .context = &probe, .dispatcher = pd.iface(4) }, &sr.reader, &fw.writer);
+        try testing.expectEqual(@as(?anyerror, null), probe.err);
+        try testing.expect(probe.saw_gone.load(.acquire));
+        try testing.expect(probe.hook_ran.load(.acquire));
+    }
 }

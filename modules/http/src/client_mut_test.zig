@@ -213,6 +213,10 @@ test "request: allow_https_to_http_redirect follows the same redirect (control f
 // h2 start were only compiled.
 
 fn tlsRig(origin_alpn: []const []const u8, client_h2: bool, expect_h2: bool, expect_chosen: ?[]const u8) !void {
+    return tlsRigPool(origin_alpn, client_h2, expect_h2, expect_chosen, true);
+}
+
+fn tlsRigPool(origin_alpn: []const []const u8, client_h2: bool, expect_h2: bool, expect_chosen: ?[]const u8, pool_enabled: bool) !void {
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
@@ -234,6 +238,7 @@ fn tlsRig(origin_alpn: []const []const u8, client_h2: bool, expect_h2: bool, exp
     var client = Client.init(io, gpa, .{
         .tls = .{ .verify = .insecure_no_verify },
         .http2 = if (client_h2) .alpn() else null,
+        .pool = .{ .enabled = pool_enabled },
         .connect_timeout_ms = 3000,
         .total_timeout_ms = 6000,
     });
@@ -261,6 +266,10 @@ test "https over TLS: http2 client against an ALPN h2 origin speaks h2" {
     try tlsRig(&.{ "h2", "http/1.1" }, true, true, "h2");
 }
 
+test "mutation 2026-11-28: https over TLS with the pool off: an h2 exchange outlives the connection's own reference, and everything is freed" {
+    try tlsRigPool(&.{ "h2", "http/1.1" }, true, true, "h2", false);
+}
+
 test "https over TLS: http2 client against an http/1.1-only origin stays on HTTP/1.1" {
     try tlsRig(&.{"http/1.1"}, true, false, "http/1.1");
 }
@@ -276,6 +285,14 @@ fn tlsListenerHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror
         return;
     }
     if (std.mem.eql(u8, req.path, "/tls")) return rw.writeAll(if (req.is_tls) "tls=1" else "tls=0");
+    if (std.mem.eql(u8, req.path, "/stream")) {
+        // A flushed chunk, then a pause: the client must get "a" during the pause.
+        try rw.writeAll("a");
+        try rw.flush();
+        std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(700), .awake) catch {};
+        try rw.writeAll("b");
+        return;
+    }
     var total: usize = 0;
     var buf: [4096]u8 = undefined;
     const r = req.reader();
@@ -340,6 +357,22 @@ fn tlsListenerRig(client_h2: bool) !void {
         defer gpa.free(body);
         try testing.expectEqualStrings("tls=1", body);
     }
+    // A flushed chunk is sealed and sent at once, not when the record fills
+    // (h1: the sequential h2 loop writes its frames when the handler returns).
+    if (!client_h2) {
+        var s_buf: [64]u8 = undefined;
+        const stream_url = try std.mem.print(&s_buf, "https://127.0.0.1:{d}/stream", .{port});
+        const t0 = std.Io.Clock.awake.now(io).nanoseconds;
+        var res = try client.request(.get, stream_url, .{});
+        defer res.deinit();
+        const first = try res.reader().take(1);
+        try testing.expectEqualStrings("a", first);
+        const took_ms = @divFloor(std.Io.Clock.awake.now(io).nanoseconds - t0, std.time.ns_per_ms);
+        try testing.expect(took_ms < 500);
+        const rest = try res.readAllAlloc(gpa, 16);
+        defer gpa.free(rest);
+        try testing.expectEqualStrings("b", rest);
+    }
     // A body spread over several records, both ways.
     {
         var res = try client.request(.get, big_url, .{});
@@ -362,6 +395,8 @@ fn tlsListenerRig(client_h2: bool) !void {
         defer gpa.free(body);
         try testing.expectEqualStrings("n=50000", body);
     }
+    // One connection served them all: the dialed h2 connection was pooled.
+    if (client_h2) try testing.expectEqual(@as(usize, 1), client.dialCount());
 }
 
 test "Server.Options.tls: HTTP/1.1 over TLS, bodies across records both ways" {
@@ -370,4 +405,138 @@ test "Server.Options.tls: HTTP/1.1 over TLS, bodies across records both ways" {
 
 test "Server.Options.tls: ALPN h2 serves HTTP/2 over TLS with the same handler" {
     try tlsListenerRig(true);
+}
+
+// ── mutation 2026-11-28 (delta audit): the TLS listener's edges ─────────────
+
+const ErrLog = struct {
+    n: std.atomic.Value(u32) = .init(0),
+    kind: Server.ErrorKind = .handler_failed,
+    err: ?anyerror = null,
+    status: u16 = 999,
+
+    fn record(ctx: ?*anyopaque, kind: Server.ErrorKind, err: ?anyerror, status: u16, _: ?net.IpAddress) void {
+        const l: *ErrLog = @ptrCast(@alignCast(ctx.?));
+        l.kind = kind;
+        l.err = err;
+        l.status = status;
+        _ = l.n.fetchAdd(1, .release);
+    }
+};
+
+fn tlsEdgeServe(s: *Server) void {
+    s.serve() catch {};
+}
+
+test "mutation 2026-11-28: Server.Options.tls: a failed handshake is reported as request_refused, and a close ends with close_notify" {
+    if (comptime !Server.tls_enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const kv = comptime tlsserver.testKeyVector("p256-pkcs8");
+    var pair: tlsserver.keys.CertKeyPair = undefined;
+    try tlsserver.keys.CertKeyPair.fromPem(&pair, gpa, kv.cert_pem, kv.key_pem);
+    defer pair.deinit(gpa);
+    const ck = pair.certifiedKey();
+    var prng = std.Random.DefaultPrng.init(0x7155);
+    const cfg: tlsserver.Config = .{ .certificate = .{ .fixed = &ck }, .random = prng.random() };
+    var log: ErrLog = .{};
+    var server = Server.init(io, gpa, .{ .handler = tlsListenerHandler, .tls = .{ .config = &cfg }, .on_error = ErrLog.record, .on_error_ctx = &log });
+    defer server.deinit();
+    server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+    const t = try std.Thread.spawn(.{}, tlsEdgeServe, .{&server});
+    defer t.join();
+    defer server.shutdown();
+    const addr = server.boundAddress();
+
+    // Plain HTTP at the TLS port: the handshake fails, the connection ends,
+    // on_error hears it (refused, status 0, an error).
+    {
+        const s = try addr.connect(io, .{ .mode = .stream });
+        defer s.close(io);
+        var wbuf: [64]u8 = undefined;
+        var sw = s.writer(io, &wbuf);
+        try sw.interface.writeAll("GET / HTTP/1.1\r\nHost: t\r\n\r\n");
+        try sw.interface.flush();
+        var rbuf: [256]u8 = undefined;
+        var sr = s.reader(io, &rbuf);
+        var sink: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&sink);
+        _ = sr.interface.streamRemaining(&w) catch {};
+        var waited: u32 = 0;
+        while (log.n.load(.acquire) == 0 and waited < 2000) : (waited += 5) io.sleep(.fromMilliseconds(5), .awake) catch {};
+        try testing.expectEqual(@as(u32, 1), log.n.load(.acquire));
+        try testing.expectEqual(Server.ErrorKind.request_refused, log.kind);
+        try testing.expect(log.err != null);
+        try testing.expectEqual(@as(u16, 0), log.status);
+    }
+
+    // A client that refuses truncation sees a clean end: close_notify.
+    {
+        const s = try addr.connect(io, .{ .mode = .stream });
+        defer s.close(io);
+        const tls = @import("tlsclient");
+        var sock_r: [tls.Client.min_buffer_len]u8 = undefined;
+        var sock_w: [tls.Client.min_buffer_len]u8 = undefined;
+        var tls_r: [tls.Client.min_buffer_len + 4096]u8 = undefined;
+        var tls_w: [1024]u8 = undefined;
+        var sr = s.reader(io, &sock_r);
+        var sw = s.writer(io, &sock_w);
+        var entropy: [tls.Client.Options.entropy_len]u8 = undefined;
+        try io.randomSecure(&entropy);
+        var cli: tls.Client = undefined;
+        try tls.Client.initInto(&cli, &sr.interface, &sw.interface, .{
+            .host = .no_verification,
+            .ca = .no_verification,
+            .read_buffer = &tls_r,
+            .write_buffer = &tls_w,
+            .entropy = &entropy,
+            .realtime_now = std.Io.Clock.real.now(io),
+            .allow_truncation_attacks = false,
+        });
+        try cli.writer.writeAll("GET /tls HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+        try cli.writer.flush();
+        try sw.interface.flush(); // the record sits in the socket writer until flushed
+        var out: [1024]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&out);
+        _ = try cli.reader.streamRemaining(&w); // no error: the stream ended with close_notify
+        try testing.expect(std.mem.endsWith(u8, w.buffered(), "tls=1"));
+    }
+}
+
+fn zeroFill(_: *anyopaque, buf: []u8) void {
+    @memset(buf, 0);
+}
+
+test "mutation 2026-11-28: tls_listener.Session.create: every session has its own CSPRNG, the config's random is replaced, output_buffer_len is honoured" {
+    if (comptime !Server.tls_enabled) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const kv = comptime tlsserver.testKeyVector("p256-pkcs8");
+    var pair: tlsserver.keys.CertKeyPair = undefined;
+    try tlsserver.keys.CertKeyPair.fromPem(&pair, gpa, kv.cert_pem, kv.key_pem);
+    defer pair.deinit(gpa);
+    const ck = pair.certifiedKey();
+    var dummy: u8 = 0;
+    // A config whose own random is a constant zero: a session must not use it.
+    const cfg: tlsserver.Config = .{ .certificate = .{ .fixed = &ck }, .random = .{ .ptr = &dummy, .fillFn = zeroFill } };
+    const tl = Server.tls_listener;
+    const s1 = try tl.Session.create(gpa, io, .{ .config = &cfg });
+    defer s1.destroy();
+    const s2 = try tl.Session.create(gpa, io, .{ .config = &cfg, .output_buffer_len = 70_000 });
+    defer s2.destroy();
+    var a: [32]u8 = undefined;
+    var b: [32]u8 = undefined;
+    s1.cfg.random.bytes(&a);
+    s2.cfg.random.bytes(&b);
+    try testing.expect(!std.mem.allEqual(u8, &a, 0));
+    try testing.expect(!std.mem.allEqual(u8, &b, 0));
+    try testing.expect(!std.mem.eql(u8, &a, &b));
+    try testing.expectEqual(@as(usize, 70_000), s2.out_buf.len);
+    try testing.expect(s1.out_buf.len >= tlsserver.server.full_record_output_len);
+    try testing.expect(s1.out_buf.len != 70_000);
 }

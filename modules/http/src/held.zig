@@ -580,6 +580,14 @@ fn sleepMs(io: std.Io, ms: u32) void {
     d.sleep(io) catch {};
 }
 
+/// The lowest free descriptor seen by `/watchquick`, first and last request
+/// (one server thread, one connection: no race).
+const FdTrace = struct {
+    var n: u32 = 0;
+    var first: linux.fd_t = -1;
+    var last: linux.fd_t = -1;
+};
+
 /// Shared between a test, its server's handler and the feeder.
 const Probe = struct {
     io: std.Io,
@@ -643,6 +651,24 @@ const Probe = struct {
             var waited: u32 = 0;
             while (!pw.gone() and waited < p.watch_ms) : (waited += 5) sleepMs(p.io, 5);
             try rw.writeAll(if (pw.gone()) "gone" else "alive");
+        } else if (std.mem.eql(u8, req.path, "/watchquick")) {
+            const now_free = lowestFreeFd();
+            if (FdTrace.n == 0) FdTrace.first = now_free;
+            FdTrace.last = now_free;
+            FdTrace.n += 1;
+            var pw: PeerWatch = .{};
+            pw.start(req, null) catch {};
+            pw.stop();
+            try rw.writeAll("q");
+        } else if (std.mem.eql(u8, req.path, "/holdunread")) {
+            var q: [16]u8 = undefined;
+            var h: Hold = .{};
+            h.begin(req, rw, &q, .{}) catch |e| {
+                try rw.writeAll(@errorName(e));
+                return;
+            };
+            h.end();
+            try rw.writeAll("began");
         } else {
             try rw.writeAll("plain");
         }
@@ -1085,10 +1111,859 @@ test "Hold: feeders racing end never touch the owner's eventfd or storage after 
     try testing.expectEqual(@as(u32, 0), stray);
 }
 
+// ── mutation 2026-11-28 (delta audit) ───────────────────────────────────────
+//
+// Socket-free rigs: a hand-built `Request` (no connection control, so the
+// Hold has no peer detection), a `StreamLiveness` whose attach/detach the
+// test counts (the HTTP/2 seam), and a response sink that can fail or run a
+// hook at its flush.
+
+const FakeLive = struct {
+    attach_ok: bool = true,
+    attached: u32 = 0,
+    detached: u32 = 0,
+    watcher: ?*Watcher = null,
+
+    fn attach(ctx: *anyopaque, id: u31, w: *Watcher) bool {
+        _ = id;
+        const f: *FakeLive = @ptrCast(@alignCast(ctx));
+        f.attached += 1;
+        f.watcher = w;
+        return f.attach_ok;
+    }
+
+    fn detach(ctx: *anyopaque, id: u31) void {
+        _ = id;
+        const f: *FakeLive = @ptrCast(@alignCast(ctx));
+        f.detached += 1;
+    }
+
+    fn live(f: *FakeLive, server: ?*Server, can_block: bool) StreamLiveness {
+        return .{ .ctx = f, .id = 1, .server = server, .can_block = can_block, .attachFn = attach, .detachFn = detach };
+    }
+};
+
+/// The sink under a `ResponseWriter`: collects what reaches it, can fail its
+/// drain or its flush, and runs a hook at every flush.
+const Sink = struct {
+    writer: std.Io.Writer,
+    buf: [64]u8 = undefined,
+    sunk: std.ArrayList(u8) = .empty,
+    fail_drain: bool = false,
+    fail_flush: bool = false,
+    flushes: u32 = 0,
+    hook: ?*const fn (ctx: ?*anyopaque) void = null,
+    hook_ctx: ?*anyopaque = null,
+
+    fn setup(f: *Sink) void {
+        f.writer = .{ .vtable = &.{ .drain = drain, .flush = flush }, .buffer = &f.buf };
+    }
+
+    fn deinit(f: *Sink) void {
+        f.sunk.deinit(testing.allocator);
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const f: *Sink = @alignCast(@fieldParentPtr("writer", w));
+        if (f.fail_drain) return error.WriteFailed;
+        f.sunk.appendSlice(testing.allocator, w.buffered()) catch return error.WriteFailed;
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            f.sunk.appendSlice(testing.allocator, d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| f.sunk.appendSlice(testing.allocator, last) catch return error.WriteFailed;
+        return n + last.len * splat;
+    }
+
+    fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const f: *Sink = @alignCast(@fieldParentPtr("writer", w));
+        f.flushes += 1;
+        if (f.hook) |h| h(f.hook_ctx);
+        if (f.fail_flush) return error.WriteFailed;
+        try std.Io.Writer.defaultFlush(w);
+    }
+};
+
+/// The lowest free descriptor number: a leaked eventfd shows as a higher one.
+fn lowestFreeFd() linux.fd_t {
+    const fd = newEventFd() catch return -1;
+    closeFd(fd);
+    return fd;
+}
+
+fn eventCount(fd: linux.fd_t) ?u64 {
+    var v: u64 = 0;
+    if (linux.errno(linux.read(fd, std.mem.asBytes(&v), 8)) != .SUCCESS) return null;
+    return v;
+}
+
+fn fdOpen(fd: linux.fd_t) bool {
+    return linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)) == .SUCCESS;
+}
+
+const Rig = struct {
+    rb: Server.RequestBody = .{ .none = .fixed("") },
+    req: Server.Request = undefined,
+    sink: Sink = undefined,
+    body_buf: [64]u8 = undefined,
+    chunk_buf: [32]u8 = undefined,
+    rw: Server.ResponseWriter = undefined,
+
+    /// In place (the writer must not move once handed out).
+    fn setup(r: *Rig) void {
+        r.rb = .{ .none = .fixed("") };
+        r.req = .{ .method = .get, .target = "/", .path = "/", .query = "", .head = undefined, .body = &r.rb, .context = null };
+        r.sink = .{ .writer = undefined };
+        r.sink.setup();
+        r.rw = .init(&r.sink.writer, &r.body_buf, &r.chunk_buf, .{});
+    }
+
+    fn deinit(r: *Rig) void {
+        r.sink.deinit();
+    }
+};
+
+fn countHook(ctx: ?*anyopaque) void {
+    const p: *u32 = @ptrCast(@alignCast(ctx.?));
+    p.* += 1;
+}
+
+test "mutation 2026-11-28: hungUp reads exactly the peer-gone revents (RDHUP, HUP, ERR), nothing else" {
+    try testing.expect(hungUp(pollrdhup));
+    try testing.expect(hungUp(linux.POLL.HUP));
+    try testing.expect(hungUp(linux.POLL.ERR));
+    try testing.expect(!hungUp(linux.POLL.IN));
+    try testing.expect(!hungUp(0));
+}
+
+test "mutation 2026-11-28: eventfd helpers: flags, wake adds one, drain empties, close closes, monoMs is milliseconds" {
+    const fd = try newEventFd();
+    defer if (fdOpen(fd)) closeFd(fd);
+    // The descriptor is close-on-exec and non-blocking.
+    const fdflags = linux.fcntl(fd, linux.F.GETFD, 0);
+    try testing.expect(fdflags & 1 != 0); // FD_CLOEXEC
+    const flflags = linux.fcntl(fd, linux.F.GETFL, 0);
+    try testing.expect(flflags & linux.EFD.NONBLOCK != 0);
+    // Empty and non-blocking: a read says "again", it does not block.
+    try testing.expectEqual(@as(?u64, null), eventCount(fd));
+    wake(fd);
+    wake(fd);
+    try testing.expectEqual(@as(?u64, 2), eventCount(fd));
+    wake(fd);
+    drainEventFd(fd);
+    try testing.expectEqual(@as(?u64, null), eventCount(fd));
+    closeFd(fd);
+    try testing.expect(!fdOpen(fd));
+    // monoMs: milliseconds of the monotonic clock.
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    const want: i64 = @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+    const got: i64 = @intCast(monoMs());
+    try testing.expect(@abs(got - want) < 100);
+}
+
+test "mutation 2026-11-28: Watcher.fire runs the hook once and wakes its eventfd once" {
+    var ran: u32 = 0;
+    const efd = try newEventFd();
+    defer closeFd(efd);
+    var w: Watcher = .{ .hook = .{ .ctx = &ran, .f = countHook }, .efd = efd };
+    try testing.expect(!w.gone.load(.acquire));
+    w.fire();
+    w.fire();
+    try testing.expect(w.gone.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), ran);
+    try testing.expectEqual(@as(?u64, 1), eventCount(efd));
+    // No eventfd (-1): the hook still runs, nothing is written anywhere.
+    var w2: Watcher = .{ .hook = .{ .ctx = &ran, .f = countHook } };
+    w2.fire();
+    try testing.expectEqual(@as(u32, 2), ran);
+}
+
+test "mutation 2026-11-28: PeerWatch over a stream liveness: attach decides gone, stop detaches once" {
+    var rig: Rig = undefined;
+    rig.setup();
+    defer rig.deinit();
+    var fl: FakeLive = .{};
+    var live = fl.live(null, true);
+    rig.req.h2_live = &live;
+    var ran: u32 = 0;
+
+    var pw: PeerWatch = .{};
+    try pw.start(&rig.req, .{ .ctx = &ran, .f = countHook });
+    try testing.expectEqual(@as(u32, 1), fl.attached);
+    try testing.expect(!pw.gone());
+    try testing.expectEqual(@as(u32, 0), ran);
+    // The connection task reports the reset through the watcher it was given.
+    fl.watcher.?.fire();
+    try testing.expect(pw.gone());
+    try testing.expectEqual(@as(u32, 1), ran);
+    pw.stop();
+    pw.stop(); // idempotent
+    try testing.expectEqual(@as(u32, 1), fl.detached);
+
+    // A stream that is already gone when the watch starts: gone at once.
+    fl.attach_ok = false;
+    try pw.start(&rig.req, .{ .ctx = &ran, .f = countHook });
+    try testing.expect(pw.gone());
+    try testing.expectEqual(@as(u32, 2), ran);
+    pw.stop();
+    try testing.expectEqual(@as(u32, 2), fl.detached);
+}
+
+test "mutation 2026-11-28: Hold.begin refusals: NoQueue, Unsupported on a stream that cannot block, h2 without liveness" {
+    var rig: Rig = undefined;
+    rig.setup();
+    defer rig.deinit();
+    var h: Hold = .{};
+    var q: [8]u8 = undefined;
+    // An empty queue.
+    try testing.expectError(error.NoQueue, h.begin(&rig.req, &rig.rw, q[0..0], .{}));
+    // An h2 stream whose task must not block (fiber dispatcher).
+    var fl: FakeLive = .{};
+    var live = fl.live(null, false);
+    rig.req.h2_live = &live;
+    try testing.expectError(error.Unsupported, h.begin(&rig.req, &rig.rw, &q, .{}));
+    try testing.expectEqual(@as(u32, 0), fl.attached);
+    // An h2 stream without a dispatcher (stream id, no liveness).
+    rig.req.h2_live = null;
+    rig.req.stream_id = 3;
+    try testing.expectError(error.Unsupported, h.begin(&rig.req, &rig.rw, &q, .{}));
+    // Socket-free HTTP/1.1: held, no peer detection.
+    rig.req.stream_id = null;
+    try h.begin(&rig.req, &rig.rw, &q, .{});
+    h.end();
+}
+
+test "mutation 2026-11-28: Hold.begin that fails to commit the head leaves nothing behind (fd, registry, watcher)" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var srv = Server.init(threaded.io(), testing.allocator, .{ .handler = Probe.handler, .max_held_responses = 2 });
+    defer srv.deinit();
+    var rig: Rig = undefined;
+    rig.setup();
+    defer rig.deinit();
+    rig.sink.fail_flush = true;
+    var fl: FakeLive = .{};
+    var live = fl.live(&srv, true);
+    rig.req.h2_live = &live;
+    const before = lowestFreeFd();
+    var h: Hold = .{};
+    var q: [8]u8 = undefined;
+    try testing.expectError(error.WriteFailed, h.begin(&rig.req, &rig.rw, &q, .{}));
+    try testing.expectEqual(@as(linux.fd_t, -1), h.efd);
+    try testing.expectEqual(before, lowestFreeFd());
+    try testing.expectEqual(@as(usize, 0), srv.heldResponses());
+    try testing.expectEqual(@as(u32, 1), fl.attached);
+    try testing.expectEqual(@as(u32, 1), fl.detached);
+}
+
+test "mutation 2026-11-28: Hold over a stream liveness: registry count, cap, detach on end, a dead stream is gone, a reset wakes the owner" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var srv = Server.init(threaded.io(), testing.allocator, .{ .handler = Probe.handler, .max_held_responses = 2 });
+    defer srv.deinit();
+    var rig: Rig = undefined;
+    rig.setup();
+    defer rig.deinit();
+    var fl: FakeLive = .{};
+    var live = fl.live(&srv, true);
+    rig.req.h2_live = &live;
+    var q: [8]u8 = undefined;
+    const before = lowestFreeFd();
+
+    var h1: Hold = .{};
+    try h1.begin(&rig.req, &rig.rw, &q, .{});
+    try testing.expectEqual(@as(usize, 1), srv.heldResponses());
+    try testing.expect(!h1.gone());
+    try testing.expectEqual(@as(u32, 1), fl.attached);
+    var rig2: Rig = undefined;
+    rig2.setup();
+    defer rig2.deinit();
+    rig2.req.h2_live = &live;
+    var q2: [8]u8 = undefined;
+    var h2: Hold = .{};
+    try h2.begin(&rig2.req, &rig2.rw, &q2, .{});
+    try testing.expectEqual(@as(usize, 2), srv.heldResponses());
+    // The cap: a third one is refused, and the refusal leaves no trace.
+    var rig3: Rig = undefined;
+    rig3.setup();
+    defer rig3.deinit();
+    rig3.req.h2_live = &live;
+    var q3: [8]u8 = undefined;
+    var h3: Hold = .{};
+    try testing.expectError(error.TooManyHeld, h3.begin(&rig3.req, &rig3.rw, &q3, .{}));
+    try testing.expectEqual(@as(usize, 2), srv.heldResponses());
+    try testing.expectEqual(@as(linux.fd_t, -1), h3.efd);
+
+    // A reset on the stream wakes the owner out of its wait: run returns
+    // peer_gone (the idle bound only keeps a regression from hanging).
+    const Fire = struct {
+        fn run(f: *FakeLive, io: std.Io) void {
+            sleepMs(io, 80);
+            f.watcher.?.fire();
+        }
+    };
+    var h4: Hold = .{};
+    var rig4: Rig = undefined;
+    rig4.setup();
+    defer rig4.deinit();
+    var fl4: FakeLive = .{};
+    var live4 = fl4.live(null, true);
+    rig4.req.h2_live = &live4;
+    var q4: [8]u8 = undefined;
+    try h4.begin(&rig4.req, &rig4.rw, &q4, .{ .idle_timeout_ms = 3000 });
+    const th = try std.Thread.spawn(.{}, Fire.run, .{ &fl4, threaded.io() });
+    try testing.expectEqual(Hold.End.peer_gone, h4.run());
+    th.join();
+    h4.end();
+    try testing.expectEqual(@as(u32, 1), fl4.detached);
+
+    h1.end();
+    try testing.expectEqual(@as(usize, 1), srv.heldResponses());
+    try testing.expectEqual(@as(u32, 1), fl.detached);
+    h1.detach(); // already detached: no second call into the connection task
+    try testing.expectEqual(@as(u32, 1), fl.detached);
+    h2.end();
+    try testing.expectEqual(@as(usize, 0), srv.heldResponses());
+    try testing.expectEqual(@as(u32, 2), fl.detached);
+    try testing.expectEqual(before, lowestFreeFd());
+
+    // A stream already gone when the hold begins: gone at once.
+    fl.attach_ok = false;
+    var h5: Hold = .{};
+    var q5: [8]u8 = undefined;
+    try h5.begin(&rig.req, &rig.rw, &q5, .{});
+    try testing.expect(h5.gone());
+    try testing.expectEqual(Hold.End.peer_gone, h5.run());
+    h5.end();
+}
+
+test "mutation 2026-11-28: a server that is closing or draining ends held responses, also those that begin later" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var srv = Server.init(io, testing.allocator, .{ .handler = Probe.handler });
+    defer srv.deinit();
+    var fl: FakeLive = .{};
+    var live = fl.live(&srv, true);
+    var rig: Rig = undefined;
+    rig.setup();
+    defer rig.deinit();
+    rig.req.h2_live = &live;
+    var q: [8]u8 = undefined;
+    var h: Hold = .{};
+    try h.begin(&rig.req, &rig.rw, &q, .{ .idle_timeout_ms = 3000 });
+    const Closer = struct {
+        fn run(s: *Server, i: std.Io) void {
+            sleepMs(i, 60);
+            s.close();
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Closer.run, .{ &srv, io });
+    try testing.expectEqual(Hold.End.shutdown, h.run());
+    th.join();
+    h.end();
+    // A hold that begins on a draining server is admitted and ends at once.
+    var rig2: Rig = undefined;
+    rig2.setup();
+    defer rig2.deinit();
+    rig2.req.h2_live = &live;
+    var h2: Hold = .{};
+    try h2.begin(&rig2.req, &rig2.rw, &q, .{ .idle_timeout_ms = 3000 });
+    try testing.expectEqual(Hold.End.shutdown, h2.run());
+    h2.end();
+}
+
+test "mutation 2026-11-28: shutdownGraceful wakes a held response" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var srv = Server.init(io, testing.allocator, .{ .handler = Probe.handler });
+    defer srv.deinit();
+    var fl: FakeLive = .{};
+    var live = fl.live(&srv, true);
+    var rig: Rig = undefined;
+    rig.setup();
+    defer rig.deinit();
+    rig.req.h2_live = &live;
+    var q: [8]u8 = undefined;
+    var h: Hold = .{};
+    try h.begin(&rig.req, &rig.rw, &q, .{ .idle_timeout_ms = 3000 });
+    const Stopper = struct {
+        fn run(s: *Server, i: std.Io) void {
+            sleepMs(i, 60);
+            s.shutdownGraceful(2000) catch {};
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Stopper.run, .{ &srv, io });
+    try testing.expectEqual(Hold.End.shutdown, h.run());
+    h.end();
+    th.join();
+}
+
+test "mutation 2026-11-28: Hold queue: exact fit, Full vs Closed, reject keeps the stream, an empty send is nothing" {
+    var rig: Rig = undefined;
+    rig.setup();
+    defer rig.deinit();
+    var q: [8]u8 = undefined;
+    var h: Hold = .{};
+    try h.begin(&rig.req, &rig.rw, &q, .{ .on_full = .end_stream });
+    // An empty message queues nothing and leaves the idle clock alone.
+    const clock = h.last_send_ms.load(.monotonic);
+    sleepMs(std.Io.Threaded.global_single_threaded.io(), 20);
+    try h.send("");
+    try testing.expectEqual(@as(usize, 0), h.len);
+    try testing.expectEqual(clock, h.last_send_ms.load(.monotonic));
+    // 8 bytes exactly fill the 8-byte queue; one more does not fit.
+    try h.send("12345678");
+    try testing.expectEqual(@as(usize, 8), h.len);
+    try testing.expect(h.last_send_ms.load(.monotonic) > clock);
+    try testing.expectError(error.Full, h.send("9"));
+    // end_stream: the overflow is final, later sends are Closed, not Full.
+    try testing.expect(h.overflow);
+    try testing.expectError(error.Closed, h.send("9"));
+    try testing.expectEqual(Hold.End.overflow, h.run());
+    h.end();
+    // After end: Closed.
+    try testing.expectError(error.Closed, h.send("x"));
+
+    // reject: Full leaves the stream usable.
+    var rig2: Rig = undefined;
+    rig2.setup();
+    defer rig2.deinit();
+    var h2: Hold = .{};
+    try h2.begin(&rig2.req, &rig2.rw, &q, .{ .on_full = .reject });
+    try h2.send("12345678");
+    try testing.expectError(error.Full, h2.send("9"));
+    try testing.expect(!h2.overflow);
+    try testing.expectEqual(Hold.Drained.wrote, h2.writeQueued());
+    try h2.send("ab");
+    // finish: Closed for later sends, once.
+    h2.finish();
+    h2.finish();
+    try testing.expect(h2.finished);
+    try testing.expectError(error.Closed, h2.send("c"));
+    try testing.expectEqual(Hold.End.finished, h2.run());
+    h2.end();
+    // The queued tail was written before the end.
+    try testing.expect(std.mem.indexOf(u8, rig2.sink.sunk.items, "12345678") != null);
+    try testing.expect(std.mem.indexOf(u8, rig2.sink.sunk.items, "ab") != null);
+}
+
+test "mutation 2026-11-28: Hold ring wraps around the end of the caller's buffer, in order" {
+    var rig: Rig = undefined;
+    rig.setup();
+    defer rig.deinit();
+    var q: [8]u8 = undefined;
+    var h: Hold = .{};
+    try h.begin(&rig.req, &rig.rw, &q, .{});
+    try h.send("123456");
+    try testing.expectEqual(Hold.Drained.wrote, h.writeQueued());
+    try testing.expectEqual(@as(usize, 6), h.head);
+    try testing.expectEqual(@as(usize, 0), h.len);
+    // 5 bytes from offset 6 of 8: two go at the end, three wrap to the start.
+    try h.send("abcde");
+    try testing.expectEqualSlices(u8, "cde456ab", &q);
+    try testing.expectEqual(Hold.Drained.wrote, h.writeQueued());
+    try testing.expectEqual(@as(usize, 3), h.head);
+    try testing.expectEqual(@as(usize, 0), h.len);
+    const out = rig.sink.sunk.items;
+    const p1 = std.mem.indexOf(u8, out, "123456").?;
+    const p2 = std.mem.indexOfPos(u8, out, p1, "ab").?;
+    const p3 = std.mem.indexOfPos(u8, out, p2, "cde").?;
+    try testing.expect(p1 < p2 and p2 < p3);
+    // Nothing queued: nothing written.
+    try testing.expectEqual(Hold.Drained.none, h.writeQueued());
+    h.end();
+}
+
+test "mutation 2026-11-28: Hold.end closes the eventfd and the fire path, and a finish after end touches nothing" {
+    var rig: Rig = undefined;
+    rig.setup();
+    defer rig.deinit();
+    const before = lowestFreeFd();
+    var q: [8]u8 = undefined;
+    var h: Hold = .{};
+    try h.begin(&rig.req, &rig.rw, &q, .{});
+    try testing.expect(h.efd >= 0);
+    try testing.expectEqual(h.efd, h.w.efd);
+    h.end();
+    try testing.expectEqual(@as(linux.fd_t, -1), h.efd);
+    try testing.expectEqual(@as(linux.fd_t, -1), h.w.efd);
+    try testing.expect(h.closed);
+    try testing.expectEqual(before, lowestFreeFd());
+    h.end(); // idempotent
+    // The window `end` leaves open to a racing feeder: closed is set, the
+    // descriptor number may still be live and reused. Neither `send` nor
+    // `finish` may write to it.
+    const probe = try newEventFd();
+    defer closeFd(probe);
+    h.efd = probe;
+    try testing.expectError(error.Closed, h.send("x"));
+    h.finish();
+    try testing.expectEqual(@as(?u64, null), eventCount(probe));
+    h.efd = -1;
+}
+
+test "mutation 2026-11-28: Hold.run: heartbeat pacing, the idle clock and the idle bound alone" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // idle_timeout_ms alone (no heartbeat): the wait must carry a timeout.
+    {
+        var rig: Rig = undefined;
+        rig.setup();
+        defer rig.deinit();
+        var q: [8]u8 = undefined;
+        var h: Hold = .{};
+        try h.begin(&rig.req, &rig.rw, &q, .{ .idle_timeout_ms = 100 });
+        const T = struct {
+            /// A guard: only when `run` never ended on its own does it finish the stream.
+            fn run(hh: *Hold, i: std.Io, stop: *std.atomic.Value(bool)) void {
+                var waited: u32 = 0;
+                while (!stop.load(.acquire) and waited < 3000) : (waited += 5) sleepMs(i, 5);
+                if (!stop.load(.acquire)) hh.finish();
+            }
+        };
+        var stop: std.atomic.Value(bool) = .init(false);
+        const th = try std.Thread.spawn(.{}, T.run, .{ &h, io, &stop });
+        const t0 = monoMs();
+        const end = h.run();
+        const took = monoMs() - t0;
+        stop.store(true, .release);
+        th.join();
+        try testing.expectEqual(Hold.End.idle, end);
+        try testing.expect(took < 2500);
+        h.end();
+    }
+    // The idle clock is the last send, not the last heartbeat or the begin.
+    {
+        var rig: Rig = undefined;
+        rig.setup();
+        defer rig.deinit();
+        var q: [64]u8 = undefined;
+        var h: Hold = .{};
+        try h.begin(&rig.req, &rig.rw, &q, .{ .idle_timeout_ms = 400, .heartbeat_ms = 50, .heartbeat = ": p\n\n" });
+        const T = struct {
+            fn run(hh: *Hold, i: std.Io, at: *std.atomic.Value(u64)) void {
+                sleepMs(i, 250);
+                hh.send("data: x\n\n") catch {};
+                at.store(monoMs(), .release);
+            }
+        };
+        var sent_at: std.atomic.Value(u64) = .init(0);
+        const th = try std.Thread.spawn(.{}, T.run, .{ &h, io, &sent_at });
+        const end = h.run();
+        const ended = monoMs();
+        th.join();
+        try testing.expectEqual(Hold.End.idle, end);
+        // 400 ms of silence after the send at ~250 ms: well past 500 ms.
+        try testing.expect(ended - sent_at.load(.acquire) >= 300);
+        h.end();
+    }
+    // Pacing: a heartbeat every 300 ms of output silence; a send at 200 ms
+    // counts as output, so none is due before 500 ms; the stream ends at 400.
+    {
+        var rig: Rig = undefined;
+        rig.setup();
+        defer rig.deinit();
+        var q: [64]u8 = undefined;
+        var h: Hold = .{};
+        try h.begin(&rig.req, &rig.rw, &q, .{ .heartbeat_ms = 300, .heartbeat = ": p\n\n" });
+        const T = struct {
+            fn run(hh: *Hold, i: std.Io) void {
+                sleepMs(i, 200);
+                hh.send("data: x\n\n") catch {};
+                sleepMs(i, 200);
+                hh.finish();
+            }
+        };
+        const th = try std.Thread.spawn(.{}, T.run, .{ &h, io });
+        try testing.expectEqual(Hold.End.finished, h.run());
+        th.join();
+        h.end();
+        try testing.expect(std.mem.indexOf(u8, rig.sink.sunk.items, ": p") == null);
+        try testing.expect(std.mem.indexOf(u8, rig.sink.sunk.items, "data: x") != null);
+    }
+    // And a heartbeat does come when the silence lasts, once per interval.
+    {
+        var rig: Rig = undefined;
+        rig.setup();
+        defer rig.deinit();
+        var q: [64]u8 = undefined;
+        var h: Hold = .{};
+        try h.begin(&rig.req, &rig.rw, &q, .{ .heartbeat_ms = 100, .heartbeat = ": p\n\n" });
+        const T = struct {
+            fn run(hh: *Hold, i: std.Io) void {
+                sleepMs(i, 480);
+                hh.finish();
+            }
+        };
+        const th = try std.Thread.spawn(.{}, T.run, .{ &h, io });
+        try testing.expectEqual(Hold.End.finished, h.run());
+        th.join();
+        h.end();
+        const pings = std.mem.count(u8, rig.sink.sunk.items, ": p");
+        try testing.expect(pings >= 2 and pings <= 6);
+    }
+}
+
+const Late = struct {
+    h: *Hold,
+    sink: *Sink,
+    shutdown: bool,
+
+    /// Runs once, at the flush that follows the first write: a feeder queues a
+    /// message and ends the stream (finish, or the server's shutdown) just
+    /// after `writeQueued` saw an empty queue and before `run` locks it.
+    fn hook(ctx: ?*anyopaque) void {
+        const l: *Late = @ptrCast(@alignCast(ctx.?));
+        l.sink.hook = null;
+        l.h.send("late") catch {};
+        if (l.shutdown) l.h.wakeForShutdown() else l.h.finish();
+    }
+};
+
+test "mutation 2026-11-28: Hold.run writes what a feeder queued while it was flushing, before it ends (finish, shutdown)" {
+    for ([_]bool{ false, true }) |shutdown| {
+        var rig: Rig = undefined;
+        rig.setup();
+        defer rig.deinit();
+        var q: [16]u8 = undefined;
+        var h: Hold = .{};
+        try h.begin(&rig.req, &rig.rw, &q, .{ .idle_timeout_ms = 3000 });
+        try h.send("first");
+        var late: Late = .{ .h = &h, .sink = &rig.sink, .shutdown = shutdown };
+        rig.sink.hook = Late.hook;
+        rig.sink.hook_ctx = &late;
+        const end = h.run();
+        h.end();
+        try testing.expectEqual(if (shutdown) Hold.End.shutdown else Hold.End.finished, end);
+        try testing.expect(std.mem.indexOf(u8, rig.sink.sunk.items, "first") != null);
+        try testing.expect(std.mem.indexOf(u8, rig.sink.sunk.items, "late") != null);
+    }
+}
+
+test "mutation 2026-11-28: Hold.run reports a failing sink: write_failed from a drain, from a flush, from a heartbeat" {
+    // A drain that fails: the message is larger than the response's buffer.
+    {
+        var rig: Rig = undefined;
+        rig.setup();
+        defer rig.deinit();
+        var q: [256]u8 = undefined;
+        var h: Hold = .{};
+        try h.begin(&rig.req, &rig.rw, &q, .{ .idle_timeout_ms = 2000 });
+        rig.sink.fail_drain = true;
+        var big: [200]u8 = undefined;
+        @memset(&big, 'x');
+        try h.send(&big);
+        try testing.expectEqual(Hold.End.write_failed, h.run());
+        h.end();
+    }
+    // A flush that fails.
+    {
+        var rig: Rig = undefined;
+        rig.setup();
+        defer rig.deinit();
+        var q: [16]u8 = undefined;
+        var h: Hold = .{};
+        try h.begin(&rig.req, &rig.rw, &q, .{ .idle_timeout_ms = 2000 });
+        rig.sink.fail_flush = true;
+        try h.send("abc");
+        try testing.expectEqual(Hold.End.write_failed, h.run());
+        h.end();
+    }
+    // A heartbeat that cannot be written (too large for the buffer: the
+    // write itself fails, then the flush would not even be reached).
+    {
+        var rig: Rig = undefined;
+        rig.setup();
+        defer rig.deinit();
+        var q: [16]u8 = undefined;
+        var h: Hold = .{};
+        const hb: []const u8 = &@as([200]u8, @splat('x'));
+        try h.begin(&rig.req, &rig.rw, &q, .{ .idle_timeout_ms = 2000, .heartbeat_ms = 30, .heartbeat = hb });
+        rig.sink.fail_drain = true;
+        try testing.expectEqual(Hold.End.write_failed, h.run());
+        h.end();
+    }
+    // A heartbeat whose flush fails.
+    {
+        var rig: Rig = undefined;
+        rig.setup();
+        defer rig.deinit();
+        var q: [16]u8 = undefined;
+        var h: Hold = .{};
+        try h.begin(&rig.req, &rig.rw, &q, .{ .idle_timeout_ms = 2000, .heartbeat_ms = 30, .heartbeat = ": p\n\n" });
+        rig.sink.fail_flush = true;
+        try testing.expectEqual(Hold.End.write_failed, h.run());
+        h.end();
+    }
+}
+
+test "mutation 2026-11-28: a closed Hold wakes nobody: wakeForShutdown and the owner's wait" {
+    var rig: Rig = undefined;
+    rig.setup();
+    defer rig.deinit();
+    var q: [8]u8 = undefined;
+    var h: Hold = .{};
+    try h.begin(&rig.req, &rig.rw, &q, .{ .idle_timeout_ms = 3000 });
+    // `wait` returns on the eventfd and drains it: the next wait would block.
+    wake(h.efd);
+    h.wait(2000);
+    try testing.expectEqual(@as(?u64, null), eventCount(h.efd));
+    // wakeForShutdown sets the flag and wakes.
+    h.wakeForShutdown();
+    try testing.expect(h.shutdown.load(.acquire));
+    try testing.expectEqual(@as(?u64, 1), eventCount(h.efd));
+    h.end();
+}
+
+test "mutation 2026-11-28: Hold over HTTP/1.1: begin lifts response_timeout_ms, a send wakes the owner, finish ends the stream, begin refuses an unread body" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var probe: Probe = .{ .io = threaded.io() };
+    var f: Fixture = undefined;
+    if (!try f.start(&probe, .{ .handler = Probe.handler, .response_timeout_ms = 200 })) return;
+    defer f.stop();
+    const io = probe.io;
+
+    const stream = try f.server.boundAddress().connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    try writeAll(io, stream, "GET /hold HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    const h = try probe.waitHold();
+    const fd = stream.socket.handle;
+    // Past response_timeout_ms the response is still open (begin lifts it).
+    sleepMs(io, 500);
+    try testing.expect(!h.gone());
+    // A send reaches the client at once (head and event), with nothing else
+    // to wake the owner.
+    try h.send("data: now\n\n");
+    try testing.expect(pollReadable(fd, 2000));
+    var head: [512]u8 = undefined;
+    const m = linux.read(fd, &head, head.len);
+    try testing.expect(linux.errno(m) == .SUCCESS and m > 0);
+    try testing.expect(std.mem.startsWith(u8, head[0..m], "HTTP/1.1 200"));
+    if (std.mem.indexOf(u8, head[0..m], "data: now") == null) {
+        try testing.expect(pollReadable(fd, 2000));
+        const m2 = linux.read(fd, head[m..].ptr, head.len - m);
+        try testing.expect(std.mem.indexOf(u8, head[0 .. m + m2], "data: now") != null);
+    }
+    // finish alone ends the owner (which is waiting by now).
+    sleepMs(io, 100);
+    h.finish();
+    try testing.expectEqual(Hold.End.finished, try probe.waitEnd());
+}
+
+test "mutation 2026-11-28: Hold.begin on an HTTP/1.1 request whose body is unread: BodyUnread" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var probe: Probe = .{ .io = threaded.io() };
+    var f: Fixture = undefined;
+    if (!try f.start(&probe, .{ .handler = Probe.handler })) return;
+    defer f.stop();
+    const io = probe.io;
+    const stream = try f.server.boundAddress().connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    try writeAll(io, stream, "POST /holdunread HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc");
+    var buf: [1024]u8 = undefined;
+    const got = readAll(io, stream, &buf);
+    try testing.expect(std.mem.endsWith(u8, got, "BodyUnread"));
+}
+
 fn pollReadable(fd: linux.fd_t, ms: i32) bool {
     var fds = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
     const rc = linux.poll(&fds, 1, ms);
     return linux.errno(rc) == .SUCCESS and rc == 1 and fds[0].revents & linux.POLL.IN != 0;
+}
+
+test "mutation 2026-11-28: bodyDone: a chunked body is done once its last chunk was read, not before" {
+    inline for (.{ "chunked", "capped" }) |kind| {
+        var src: std.Io.Reader = .fixed("3\r\nabc\r\n0\r\n\r\n");
+        var scratch: [32]u8 = undefined;
+        var rb: Server.RequestBody = if (comptime std.mem.eql(u8, kind, "chunked"))
+            .{ .chunked = .init(&src, &scratch) }
+        else
+            .{ .capped = .init(&src, 100, &scratch) };
+        var req: Server.Request = .{ .method = .post, .target = "/a", .path = "/a", .query = "", .head = undefined, .body = &rb, .context = null };
+        try testing.expect(!bodyDone(&req));
+        _ = try rb.reader().discardRemaining();
+        try testing.expect(bodyDone(&req));
+    }
+}
+
+test "mutation 2026-11-28: a request whose connection has no timeout reader cannot be watched" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var srv = Server.init(threaded.io(), testing.allocator, .{ .handler = Probe.handler });
+    defer srv.deinit();
+    // A connection control without a transport reader (the h2 shape): there
+    // is nothing to poll, whatever the request says.
+    var control: Server.ConnControl = .{ .server = &srv, .stream = undefined };
+    var rig: Rig = undefined;
+    rig.setup();
+    defer rig.deinit();
+    rig.req.control = &control;
+    var pw: PeerWatch = .{};
+    try testing.expectError(error.Unsupported, pw.start(&rig.req, null));
+    pw.stop();
+    // A Hold on it is a socket-free one.
+    var q: [8]u8 = undefined;
+    var h: Hold = .{};
+    try h.begin(&rig.req, &rig.rw, &q, .{});
+    try testing.expectEqual(@as(linux.fd_t, -1), h.sock);
+    h.end();
+}
+
+test "mutation 2026-11-28: PeerWatch.stop releases its eventfd: many watched requests leave no descriptor behind" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var probe: Probe = .{ .io = threaded.io() };
+    var f: Fixture = undefined;
+    if (!try f.start(&probe, .{ .handler = Probe.handler })) return;
+    defer f.stop();
+    const io = probe.io;
+    const stream = try f.server.boundAddress().connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    FdTrace.n = 0;
+    const one = "GET /watchquick HTTP/1.1\r\nHost: t\r\n\r\n";
+    const last = "GET /watchquick HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+    var wire: [one.len * 40 + last.len]u8 = undefined;
+    for (0..40) |i| @memcpy(wire[i * one.len ..][0..one.len], one);
+    @memcpy(wire[one.len * 40 ..], last);
+    try writeAll(io, stream, &wire);
+    var buf: [16384]u8 = undefined;
+    const got = readAll(io, stream, &buf);
+    try testing.expectEqual(@as(usize, 41), std.mem.count(u8, got, "HTTP/1.1 200"));
+    // A leaked eventfd per request would lift the lowest free number by one
+    // each time (measured on the server thread, the connection still open).
+    try testing.expectEqual(@as(u32, 41), FdTrace.n);
+    try testing.expect(FdTrace.last - FdTrace.first < 10);
+}
+
+test "mutation 2026-11-28: a Full send under end_stream wakes the owner out of its wait: run ends overflow, not idle" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var rig: Rig = undefined;
+    rig.setup();
+    defer rig.deinit();
+    var q: [4]u8 = undefined;
+    var h: Hold = .{};
+    try h.begin(&rig.req, &rig.rw, &q, .{ .idle_timeout_ms = 3000 });
+    const T = struct {
+        fn run(hh: *Hold, i: std.Io) void {
+            sleepMs(i, 80);
+            hh.send("too long for four") catch {};
+        }
+    };
+    const th = try std.Thread.spawn(.{}, T.run, .{ &h, io });
+    const t0 = monoMs();
+    const end = h.run();
+    const took = monoMs() - t0;
+    th.join();
+    h.end();
+    try testing.expectEqual(Hold.End.overflow, end);
+    try testing.expect(took < 2000);
 }
 
 test "Hold.begin commits the head: it is on the wire before any send (delta mutation 2026-11-28 finding)" {
