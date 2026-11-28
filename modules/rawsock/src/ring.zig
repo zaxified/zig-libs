@@ -1582,8 +1582,11 @@ test "mutation 2026-11-27: a V2 frame of exactly the header size, with nothing c
 }
 
 test "mutation 2026-11-27: RingV2.fromMap accepts 2^32 - 1 frames and refuses 2^32 + 65536 (fabricated slice, never touched)" {
+    // 2^32 frames need a 2^40-byte map: a 64-bit address space only. The
+    // branch is comptime-known, so a 32-bit target never analyses the length.
+    const big_len: usize = if (@sizeOf(usize) >= 8) @as(u64, 1) << 40 else return error.SkipZigTest;
     const base: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(std.heap.page_size_min);
-    const big = base[0 .. 1 << 40];
+    const big = base[0..big_len];
     // 4_194_368 B blocks of 64 B frames: 65_537 frames per block.
     const r = try RingV2.fromMap(big, 4_194_368, 65_535, 64);
     try testing.expectEqual(@as(u32, std.math.maxInt(u32)), r.frame_nr);
