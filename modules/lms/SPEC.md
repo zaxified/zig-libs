@@ -6,7 +6,7 @@
 
 **Scope:** core — cisco/hash-sigs (RFC 8554 reference), pyhsslms, hbs-lms-rust, Bouncy Castle (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-03 · mutation 2026-11-28 (239/255, 16 eq) · src e474732dfa0801b9
+**Audit:** review 2026-10-03 · mutation 2026-11-28 (241/255, 14 eq) · src 56a9040b0cdf17dd
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `lms-sign-verify` at scale 100 = 2,000 runs and `hss-sign-verify` at scale 200 = 1,000 runs, each a real signature, LMS_FUZZ) · ct 2026-10-10 (ctgrind: seed through LMS H5/W4 and 2-level HSS keygen + sign; `lms` 4 / `hss` 4 in-file (6 before 2026-11-23: two inlined copies of the same loop) = chain lengths from the message digest over the PUBLISHED randomizer C, an artefact)
 **Performance:** not measured
@@ -286,8 +286,11 @@ and every cached node against §5.3's recursive definition.
   The stack probes were blind to a skipped entry-point burn: "burn present" asked only for a zero run of the
   minimum length, and `deriveX`'s own 2 KiB burn supplied it. Each measured call now requires a run of its entry
   point's burn constant (`stackprobe_test.zig`, `stackprobe3_test.zig`), and `Tree.signWithRandomizer` got a probe;
-  that killed 8 burn mutants. Unobservable: the `BuildJob.work` burn on an `Io.Threaded` worker (see Backlog), the
-  HSS `ensureTrees` burn beside `Tree.init`'s, and five internal wipes covered by both the entry burn and `deriveX`'s.
+  that killed 8 burn mutants. Unobservable: the HSS `ensureTrees` burn beside `Tree.init`'s, and five internal wipes
+  covered by both the entry burn and `deriveX`'s. The two `BuildJob.work` burn mutants (skipped, an eighth) were
+  unobservable in the run itself (the probes read only the calling thread) and were killed the same day by the
+  worker-thread probe (`stackprobe3_test.zig`, testkit `Probe.runWorker`: `Tree.initCachedParallel` with two tasks on
+  an `Io.Threaded` limited to one worker, whose stack is measured); the card counts them killed.
   4 new tests in `src/unit_test.zig` (truncated hashers, public-key lengths, an HSS signature cut inside the next
   public key, a restored exhausted position).
 
@@ -302,10 +305,7 @@ and every cached node against §5.3's recursive definition.
 
 ## Backlog / deferred
 
-- **A stack probe of a worker thread.** With `Parallel`, `BuildJob.work` runs as a `std.Io.Group.concurrent` task
-  on an `Io.Threaded` worker, whose stack only its own `init_burn` wipes; the probes read the calling thread's stack
-  only, so a skipped or shortened burn there passes (mutants 2026-11-28). Needs a probe that snapshots the worker's
-  stack after the task (a testkit feature).
+_(none)_
 
 ## Anchoring
 

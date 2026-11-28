@@ -471,8 +471,186 @@ pub fn Probe(comptime cfg: Config) type {
             if (bad) return error.DeadStackResidue;
             return total;
         }
+
+        // ── a worker thread's stack ───────────────────────────────────────
+
+        /// Wait until `threaded`'s worker has returned from its last task:
+        /// it drops `busy_count` only after the task's future/group has been
+        /// signalled, so an `await` can return while the worker still counts
+        /// as busy, and a `concurrent` call in that gap fails with
+        /// `ConcurrencyUnavailable` under a limit of 1. Reads a field of
+        /// `std.Io.Threaded` (stable since 0.16; a rename breaks the build,
+        /// not the probe's verdict).
+        fn settle(threaded: *std.Io.Threaded) void {
+            while (@atomicLoad(usize, &threaded.busy_count, .acquire) != 0) std.Thread.yield() catch {};
+        }
+
+        /// Run `task` as a `concurrent` task of `io` (on the single worker)
+        /// and wait for it.
+        fn onWorker(threaded: *std.Io.Threaded, comptime task: fn () void) !void {
+            settle(threaded);
+            const io = threaded.io();
+            var group: std.Io.Group = .init;
+            group.concurrent(io, task, .{}) catch return error.WorkerUnavailable;
+            group.await(io) catch {};
+            settle(threaded);
+        }
+
+        var worker_id: std.Thread.Id = 0;
+        var worker_failed: bool = false;
+
+        /// The entry point's task starts at the depth of our tasks, not
+        /// `PAD` below them (no `shim` here: the call is not ours to run), so
+        /// a `PAD`-deep gap would hide the top of its frames and of its burn.
+        /// `WORKER_PAD` only clears `paint`'s and `snapshot`'s own frames,
+        /// which sit at `stackHere`'s depth (all three are callees of a task
+        /// of ours) and are a few dozen bytes each.
+        const WORKER_PAD = 256;
+        fn workerRegion() void {
+            worker_id = std.Thread.getCurrentId();
+            const region_hi = stackHere() - WORKER_PAD;
+            region_lo = region_hi - WINDOW;
+        }
+        fn workerPaint() void {
+            if (std.Thread.getCurrentId() != worker_id) worker_failed = true;
+            paint();
+        }
+        fn workerSnapshot() void {
+            if (std.Thread.getCurrentId() != worker_id) worker_failed = true;
+            snapshot();
+        }
+
+        var ctl: enum { innocent, leaky, under, burned } = .innocent;
+        fn workerControl() void {
+            if (std.Thread.getCurrentId() != worker_id) worker_failed = true;
+            measureOnce(switch (ctl) {
+                .innocent => callInnocent,
+                .leaky => callLeaky,
+                .under => callUnderBurned,
+                .burned => callBurned,
+            });
+        }
+
+        fn workerControls(threaded: *std.Io.Threaded) !void {
+            var seed: [8]u8 = undefined;
+            std.mem.writeInt(u64, &seed, @intCast(region_lo), .little);
+            std.crypto.hash.sha2.Sha512.hash(&seed, &leak_src, .{});
+            resetNeedles();
+            addImage(&leak_src);
+            sortNeedles();
+            var res: [4]Report = undefined;
+            for (&res, [_]@TypeOf(ctl){ .innocent, .leaky, .under, .burned }) |*r, c| {
+                ctl = c;
+                try onWorker(threaded, workerControl);
+                r.* = analyse();
+            }
+            const neg, const pos, const under, const burned = res;
+            if (neg.needle_hits != 0 or pos.needle_hits == 0 or under.residue_bytes == 0 or
+                burned.residue_bytes != 0 or burned.burn_top == 0)
+            {
+                std.debug.print(
+                    "\n=== STACKPROBE worker controls FAILED ({t}): neg hits {d} (want 0), pos hits {d} (want >0), " ++
+                        "short-burn residue {d} (want >0), long-burn residue {d} (want 0, burn top {d})\n",
+                    .{ builtin.mode, neg.needle_hits, pos.needle_hits, under.residue_bytes, burned.residue_bytes, burned.burn_top },
+                );
+                return error.ProbeControlFailed;
+            }
+        }
+
+        /// `run` for the frames a call leaves on a WORKER thread's stack: the
+        /// tasks an entry point starts with `io.concurrent` /
+        /// `Group.concurrent` and that wipe their own stack (`run` sees only
+        /// the calling thread's). `threaded` must be an `std.Io.Threaded`
+        /// initialised with `.concurrent_limit = .limited(1)`: it then never
+        /// has more than one worker thread, so the region painted from a task
+        /// of ours is the stack the entry point's task runs on, at the same
+        /// depth (both start from the worker loop). `f(args...)` runs on the
+        /// calling thread and must hand its concurrent work to `threaded.io()`.
+        ///
+        /// Fails with `error.WorkerDidNotRun` when the region stays painted:
+        /// the call did not reach the worker (it fell back to the caller, or
+        /// its task found no work), so nothing was measured. Make the call's
+        /// work large enough that the worker always takes a share.
+        pub fn runWorker(
+            comptime label: []const u8,
+            threaded: *std.Io.Threaded,
+            comptime f: anytype,
+            args: std.meta.ArgsTuple(@TypeOf(f)),
+            secrets: []const []const u8,
+            expect: Expect,
+        ) !Report {
+            std.debug.assert(threaded.concurrent_limit == Io.Limit.limited(1));
+            const Args = @TypeOf(args);
+            const Call = struct {
+                var a: Args = undefined;
+                noinline fn call() void {
+                    const r = @call(.never_inline, f, a);
+                    switch (@typeInfo(@TypeOf(r))) {
+                        .error_union => if (r) |v| std.mem.doNotOptimizeAway(&v) else |_| {},
+                        else => std.mem.doNotOptimizeAway(&r),
+                    }
+                }
+            };
+            Call.a = args;
+            worker_failed = false;
+
+            try onWorker(threaded, workerRegion);
+            try workerControls(threaded);
+
+            // The worker's own loop dirties the top of the region between two
+            // tasks (it waits in `condWait` at the depth our tasks run at):
+            // the depth an idle gap reaches is the floor a call must go below.
+            try onWorker(threaded, workerPaint);
+            try onWorker(threaded, workerSnapshot);
+            const idle_depth = blk: {
+                var lo: usize = 0;
+                while (lo < WINDOW and snap[lo] == PAINT) : (lo += 1) {}
+                break :blk WINDOW - lo;
+            };
+
+            var total: Report = .{};
+            for (0..cfg.repeats) |_| {
+                try onWorker(threaded, workerPaint);
+                settle(threaded);
+                Call.call();
+                settle(threaded);
+                try onWorker(threaded, workerSnapshot);
+                resetNeedles();
+                for (secrets) |s| addImage(s);
+                sortNeedles();
+                const r = analyse();
+                if (r.dirty_depth <= idle_depth) {
+                    if (!expect.quiet) std.debug.print("\n=== STACKPROBE {s} ({t}): the worker's stack was dirtied only as deep as an idle gap ({d} B): the call ran nothing on the worker ===\n", .{ label, builtin.mode, idle_depth });
+                    return error.WorkerDidNotRun;
+                }
+                total.add(r);
+            }
+            if (worker_failed) return error.WorkerChanged;
+            if (overflow) {
+                std.debug.print("\n=== STACKPROBE {s}: more than {d} needle windows — raise max_windows\n", .{ label, cfg.max_windows });
+                return error.TooManyNeedles;
+            }
+            // `burn_len`, not `run`'s `burn_top`: with no `shim` gap the
+            // task's burn may start right at the region top (`burn_top` 0),
+            // as `burn.run` wrappers do.
+            const no_burn = expect.burn and total.burn_len == 0;
+            const bad = total.needle_hits != 0 or (expect.residue and total.residue_bytes != 0) or no_burn;
+            if (cfg.verbose or (bad and !expect.quiet)) {
+                std.debug.print(
+                    "\n=== STACKPROBE {s} (worker, {t}): needles {d} ({d} windows, {d}..{d} B deep), residue {d} B (to {d} B), " ++
+                        "burn {d} B from {d} B, dirty {d} B ===\n",
+                    .{ label, builtin.mode, total.needle_hits, n_win, total.needle_shallowest, total.needle_deepest, total.residue_bytes, total.residue_deepest, total.burn_len, total.burn_top, total.dirty_depth },
+                );
+                if (no_burn) std.debug.print("    no zero run: the worker's task does not burn\n", .{});
+                if (total.residue_bytes != 0) std.debug.print("    the task reached {d} B below the region top; the burn ends at {d} B\n", .{ total.residue_deepest, total.burn_top + total.burn_len });
+            }
+            if (bad) return error.DeadStackResidue;
+            return total;
+        }
     };
 }
+
+const Io = std.Io;
 
 // ── self-test: the engine against hand-made entry points ─────────────────
 
@@ -576,6 +754,43 @@ test "stackprobe: `residue = false` lets public residue pass, never a needle" {
     try std.testing.expectError(error.DeadStackResidue, T.run("public residue (expected to fail)", publicResidueEntry, .{ &t_secret, &t_out }, &.{ &t_secret, &t_out }, .{ .quiet = true }));
     _ = try T.run("public residue allowed", publicResidueEntry, .{ &t_secret, &t_out }, &.{ &t_secret, &t_out }, .{ .residue = false });
     try std.testing.expectError(error.DeadStackResidue, T.run("secret after the burn (expected to fail)", leakAfterBurnEntry, .{ &t_secret, &t_out }, &.{ &t_secret, &t_out }, .{ .residue = false, .quiet = true }));
+}
+
+fn taskGood() void {
+    goodEntry(&t_secret, &t_out);
+}
+fn taskUnburned() void {
+    unburnedEntry(&t_secret, &t_out);
+}
+fn spawnAndAwait(io: std.Io, comptime task: fn () void) void {
+    var g: std.Io.Group = .init;
+    g.concurrent(io, task, .{}) catch return;
+    g.await(io) catch {};
+}
+fn entrySpawnsGood(io: std.Io) void {
+    spawnAndAwait(io, taskGood);
+}
+fn entrySpawnsUnburned(io: std.Io) void {
+    spawnAndAwait(io, taskUnburned);
+}
+fn entryStaysHome(io: std.Io) void {
+    _ = io;
+    goodEntry(&t_secret, &t_out);
+}
+
+test "stackprobe: runWorker measures the stack of the task an entry point starts" {
+    try skipUnlessOptimized();
+    std.crypto.hash.sha2.Sha384.hash("testkit stackprobe worker", &t_secret, .{});
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const r = try T.runWorker("worker task burns", &threaded, entrySpawnsGood, .{io}, &.{ &t_secret, &t_out }, .{});
+    // The task's 4 KiB burn is seen inside the region, under its callers' frames
+    // (measured: 3368 B of zeros from 455 B deep), not cut off at the region top.
+    try std.testing.expect(r.burn_top != 0 and r.burn_len >= 2048);
+    try std.testing.expectError(error.DeadStackResidue, T.runWorker("worker task unburned (expected to fail)", &threaded, entrySpawnsUnburned, .{io}, &.{ &t_secret, &t_out }, .{ .quiet = true }));
+    // Work done on the calling thread only: nothing measured is not a pass.
+    try std.testing.expectError(error.WorkerDidNotRun, T.runWorker("no task (expected to fail)", &threaded, entryStaysHome, .{io}, &.{ &t_secret, &t_out }, .{ .quiet = true }));
 }
 
 test "analyse: residue counts bytes that are neither zero nor paint, below the burn" {
