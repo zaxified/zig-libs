@@ -154,3 +154,16 @@ test "writeCsv's output reads back: the null row of a one-column frame is an emp
     const back = try df.readCsv(a, aw.written(), .{});
     try testing.expectEqual(@as(usize, 4), back.len);
 }
+
+test "mutation 2026-11-29: the chunk reader refuses an empty header line after skip_rows too (bl1 18)" {
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    for ([_]usize{ 1, 100 }) |n| for ([_]usize{ 1, 0 }) |step| {
+        try testing.expectError(error.EmptyInput, chunked(ar.allocator(), "x\n\na,b\n1,2\n", .{ .skip_rows = 1 }, n, step));
+    };
+}
+
+test "mutation 2026-11-29: with quoting off an empty line is still a row of nulls (bl1 28)" {
+    try expectRead("a\n1\n\n2\n", .{ .quote = 0 }, "a\n1\n" ++ null_text ++ "\n2\n");
+    try expectRead("a\n1\n\n2\n", .{ .quote = 0, .skip_blank_lines = true }, "a\n1\n2\n");
+}

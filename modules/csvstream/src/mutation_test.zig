@@ -166,3 +166,21 @@ test "mutation 2026-11-25: a delimiter of 0 with quote 0 is not a dialect clash"
     var sr = try stream.StreamReader.init(t.io, t.allocator, f, .{ .delimiter = 0, .quote = 0 });
     sr.deinit();
 }
+
+test "mutation 2026-11-29: StreamReader line numbers of blank records across chunks, both modes (bl1 24)" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Lines: 1 a,1 · 2 blank · 3 blank · 4 b,2 · 5 blank · 6 c,3 · 7 blank (the final \n ends it).
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "in.csv", .data = "a,1\n\n\nb,2\r\n\r\nc,3\n\n" });
+    const want = [_]u64{ 1, 2, 3, 4, 5, 6, 7 };
+    for ([_]line.QuotedNewlines{ .end_record, .span }) |mode| {
+        for ([_]usize{ 5, 6, 64 }) |chunk| {
+            var f = try tmp.dir.openFile(t.io, "in.csv", .{});
+            defer f.close(t.io);
+            var sr = try stream.StreamReader.init(t.io, t.allocator, f, .{ .chunk_size = chunk, .quoted_newlines = mode, .blank_lines = .as_record });
+            defer sr.deinit();
+            for (want) |w| try t.expectEqual(w, ((try sr.next()) orelse return error.TestUnexpectedResult).line_number);
+            try t.expect((try sr.next()) == null);
+        }
+    }
+}
