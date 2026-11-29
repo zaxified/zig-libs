@@ -1277,7 +1277,27 @@ test "mutation 2026-11-28: a list cast to categorical is its JSON text (h1 365)"
     try testing.expectEqualStrings("[1,2]", g.cell(0, "o").?.text);
 }
 
-test "mutation 2026-11-28: a field of a struct keeps the zone of a timestamp it declares (h1 249)" {
+test "mutation 2026-11-29: an element taken out of a list of zoned instants keeps the zone its schema declares (h1 249, the `.list` arm of zoneOf)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lfx = @import("listfn.zig");
+    const inner = try a.dupe(df.Column, &.{.{ .name = "", .type = .timestamp, .time_zone = "Europe/Prague" }});
+    const lst = try lfx.makeList(a, &.{.{ .int = 1721044800 * 1_000_000 }});
+    const cols = [_]df.Column{.{ .name = "l", .type = .list, .inner = inner }};
+    const f = try st.mk(a, &cols, &.{&.{lst}});
+    const l: Expr = .{ .col = "l" };
+    // `coalesce` types its column from its parts' zone (`zoneOf`), so the zone of `list.first` decides it.
+    for ([_]df.ListOp{ .first, .last, .min, .max }) |op| {
+        const elem: Expr = .{ .list = .{ .x = &l, .op = op } };
+        const parts = [_]Expr{ elem, elem };
+        const g = try evalOne(a, f, .{ .coalesce = &parts });
+        try testing.expectEqual(df.ColumnType.timestamp, g.columnType("o").?);
+        try testing.expectEqualStrings("Europe/Prague", g.columns[g.columnIndex("o").?].time_zone.?);
+    }
+}
+
+test "mutation 2026-11-28: a field of a struct keeps the zone of a timestamp it declares (the `.field` arm of zoneOf)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
