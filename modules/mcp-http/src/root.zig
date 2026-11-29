@@ -1057,14 +1057,20 @@ fn handleGet(t: *const Transport, ctx: *router.Ctx) anyerror!void {
         return notFound(ctx);
 
     var es = try http.sse.EventStream.start(ctx.res);
-    if (batch.items.len == 0) {
+    try writeDrained(t, sessions, sid, &es, batch.items, closing);
+}
+
+/// The drain-and-close body: every event of `batch` on `es`, or a heartbeat when
+/// it is empty, then the session goes if it was closing.
+fn writeDrained(t: *const Transport, sessions: *Sessions, sid: []const u8, es: *http.sse.EventStream, batch: []const Sessions.StoredEvent, closing: bool) anyerror!void {
+    if (batch.len == 0) {
         // Nothing queued: a heartbeat keeps the response well-formed; the
         // client's EventSource reconnects (with Last-Event-ID) for later events.
         try es.comment("keep-alive");
         if (closing) forgetSession(t, sessions, sid);
         return;
     }
-    for (batch.items) |e| {
+    for (batch) |e| {
         var idbuf: [24]u8 = undefined;
         const idstr = std.mem.print(&idbuf, "{d}", .{e.id}) catch unreachable;
         try es.send(.{ .id = idstr, .data = e.data });
@@ -1078,8 +1084,9 @@ fn handleGet(t: *const Transport, ctx: *router.Ctx) anyerror!void {
 /// keep the stream and write every message the session is sent
 /// (`Sessions.enqueue`) until the client leaves, the session ends (`DELETE`,
 /// `Sessions.close`, eviction), the server shuts down or the queue overflows.
-/// False: not held (no real connection, or the server refuses a hold): the
-/// caller drains and closes instead.
+/// Without a real connection it drains and closes on the stream it opened.
+/// False: the server refuses a hold (nothing committed): the caller drains and
+/// closes instead.
 fn heldGet(t: *const Transport, ctx: *router.Ctx, sessions: *Sessions, sid: []const u8, after: u64) anyerror!bool {
     switch (sessions.heldNow(sid) orelse {
         try notFound(ctx);
@@ -1100,15 +1107,22 @@ fn heldGet(t: *const Transport, ctx: *router.Ctx, sessions: *Sessions, sid: []co
     var opts = t.listen_hold;
     opts.on_full = .end_stream;
     hold.begin(ctx.req, ctx.res, queue, opts) catch return false;
-    if (hold.source == null) {
-        hold.end();
-        return false;
-    }
-    defer hold.end();
-
     var arena_state = std.heap.ArenaAllocator.init(t.gpa);
     defer arena_state.deinit();
     var batch: std.ArrayList(Sessions.StoredEvent) = .empty;
+    if (hold.source == null) {
+        // Socket-free (a test, `router`'s in-memory runs): no peer detection, so
+        // drain and close as `handleGet` does -- on this stream, whose head
+        // `begin` has already committed (`http` `Hold.begin` since 2026-11-28),
+        // so `handleGet` could not start another.
+        hold.end();
+        const closing = (try sessions.drainAfter(sid, after, arena_state.allocator(), &batch)) orelse
+            return true; // gone in the meantime: the head is out, the stream ends empty
+        try writeDrained(t, sessions, sid, &es, batch.items, closing);
+        return true;
+    }
+    defer hold.end();
+
     const attached = try sessions.attachHold(sid, &hold, after, arena_state.allocator(), &batch);
     var closing = false;
     switch (attached) {
