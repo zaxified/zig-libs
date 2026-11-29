@@ -84,6 +84,24 @@ from the header alone, so a hostile length never makes the caller buffer or allo
   The iterators of a decoded value (row columns, row fields, error fields, SASL mechanisms,
   unrecognized protocol options) therefore cannot fail.
 
+**Startup** (`startup.zig`): a sans-I/O state machine from the StartupMessage to the first
+ReadyForQuery. It is fed decoded messages and writes its answers to the caller's writer.
+
+- It accepts only what the protocol allows in each state:
+  - NegotiateProtocolVersion: once, before authentication, same major, not above the request;
+  - Authentication;
+  - after AuthenticationOk only ParameterStatus, one BackendKeyData (exactly 4 bytes on 3.0) and
+    ReadyForQuery;
+  - NoticeResponse and ErrorResponse at any point.
+
+  Anything else fails the machine for good.
+- It answers cleartext and MD5 challenges, but only for a method in `Options.allowed` and only
+  with a password given; the policy check comes before a byte is written. Disallowing `none`
+  refuses a server that skips authentication altogether (libpq's `require_auth` semantics).
+- Like libpq, it requests protocol 3.0 unless told otherwise and accepts a downgrade within
+  `min_protocol`.
+- SCRAM and GSS are reported as `AuthMethodUnsupported` for now (Backlog).
+
 **Where the server and the documentation differ.** The documentation calls NegotiateProtocolVersion's
 first field the "newest minor protocol version". PostgreSQL 19.0 sends the FULL version number
 there (0x00030002 for 3.2). `newest_version` holds that number, and the replay test pins it.
@@ -128,8 +146,19 @@ on a loopback port and drives a scripted session with this module's encoders:
 Every reply goes through this module's decoder. `--capture` keeps the server's bytes as
 `src/testdata/session_trust.bin` (an observation of the black box, like the tables).
 `session_replay.zig` replays it and checks the values the session asked for, message by message.
-It found the NegotiateProtocolVersion difference above. Authentication and TLS will get their own
-recorded sessions.
+It found the NegotiateProtocolVersion difference above.
+
+Two more recorded sessions drive the startup state machine against servers that ask for a
+password: `session_password.bin` (cleartext) and `session_md5.bin`. The initdb host lines are set
+to the method, and the md5 password is stored as md5. The interop program refuses a session in
+which the server did not really challenge with the method under test.
+
+The replays check that the machine's answer equals what that server accepted:
+- the password message;
+- the MD5 response computed from the recorded salt.
+
+PostgreSQL 19.0 follows a successful MD5 login with a WARNING notice that MD5 passwords are
+deprecated; the replay counts it. TLS and SCRAM will get their own sessions.
 
 **Anchor grade:** class A · oracle MIXED
 
@@ -145,7 +174,17 @@ recorded sessions.
 - the message tests (encoders against hand-assembled bytes, decoder fields, a list of malformed
   messages, every truncation of valid ones, 20,000 seeded random payloads per run with their
   iterators walked);
-- the session replay (the recorded PostgreSQL 19.0 bytes).
+- the session replay (the recorded PostgreSQL 19.0 bytes);
+- the startup machine:
+  - cleartext and MD5 answers;
+  - the method policy before any password leaves;
+  - a server skipping authentication;
+  - protocol negotiation (downgrade, minimum, once, before authentication, same major, only
+    options we sent);
+  - messages out of state;
+  - kept server errors;
+  - allocation failure at every point;
+  - replays of the recorded trust, password and md5 startups.
 
 `zig build interop-pg` is the live oracle (needs podman and the pinned image, see the header of
 `tools/interop.zig`). It fails when the committed `src/gen/` tables differ from what the pinned

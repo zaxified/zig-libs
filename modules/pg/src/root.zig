@@ -40,6 +40,10 @@ pub const frame = @import("frame.zig");
 /// The protocol's messages: frontend encoders and the validating backend decoder.
 pub const wire = @import("wire.zig");
 
+/// The connection startup state machine (StartupMessage to the first
+/// ReadyForQuery), sans I/O.
+pub const startup = @import("startup.zig");
+
 /// What the pinned libpq reports about itself, observed from the running
 /// library by `tools/interop.zig` (never taken from PostgreSQL's source):
 /// its connection options with their environment variables and compiled-in
@@ -63,6 +67,7 @@ pub const libpq_sync = @import("libpq_sync.zig");
 test {
     _ = @import("frame.zig");
     _ = @import("wire.zig");
+    _ = @import("startup.zig");
     _ = @import("session_replay.zig");
     _ = @import("coverage.zig");
     _ = @import("libpq_sync.zig");

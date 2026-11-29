@@ -5,6 +5,19 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — The startup state machine (`startup.Startup`), sans I/O, from StartupMessage to
+  the first ReadyForQuery:
+  - message order enforced per state, so a server cannot skip authentication, negotiate after
+    it, or send a second or oversized cancel key;
+  - protocol negotiation like libpq (3.0 by default, downgrade within `min_protocol`);
+  - cleartext and MD5 answers only by an allowed method and with a password given;
+  - server errors and parameters kept, owned.
+
+  Anchored on two more recorded PostgreSQL 19.0 sessions (cleartext password, md5). The interop
+  program refuses a session in which the server did not really challenge with the method under
+  test (initdb's own pg_hba lines trust loopback, which first made both sessions silently
+  trust).
+
 - **2026-11-29** — Protocol messages (`wire`) and the first recorded server session:
   - Encoders for every frontend message the client sends: startup, SSL/GSS requests, cancel
     (3.2 keys), the simple and extended query messages, the password/SASL responses, COPY. They

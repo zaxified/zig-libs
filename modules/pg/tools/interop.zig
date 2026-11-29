@@ -18,9 +18,11 @@
 //! It also checks that the container's `PQlibVersion()` is the version the
 //! module pins (`pg.libpq_version`), so a pin and an image cannot drift apart.
 //!
-//! And it runs a **server session**: PostgreSQL of the same image on a
-//! loopback port (trust authentication), driven with this module's own
-//! encoders, every reply decoded by this module's decoder. The session is a 3.2
+//! And it runs **server sessions**: PostgreSQL of the same image on a
+//! loopback port, driven with this module's own encoders, every reply decoded
+//! by this module's decoder. Three servers: trust (the protocol session below),
+//! password and md5 (a startup through `pg.startup`, which must really be
+//! challenged with that method; `session_password.bin`, `session_md5.bin`). The session is a 3.2
 //! startup with one unknown `_pq_.` option, a simple query, an error, an
 //! extended-protocol round trip in binary, and LISTEN + NOTIFY. `--capture`
 //! records the server's bytes to `src/testdata/session_trust.bin`, which
@@ -67,7 +69,18 @@ const work_dir = ".zig-cache/pg-interop";
 const oracle_bin = work_dir ++ "/pgoracle";
 const gen_conndefaults = "modules/pg/src/gen/conndefaults.zig";
 const gen_exports = "modules/pg/src/gen/exports.zig";
-const transcript_path = "modules/pg/src/testdata/session_trust.bin";
+/// The password of the `postgres` user in the password and md5 servers: a
+/// throwaway test credential, also known to the replay tests.
+const test_password = "pw-zig-libs";
+
+const Auth = enum { trust, password, md5 };
+
+const Session = struct { auth: Auth, path: []const u8 };
+const sessions = [_]Session{
+    .{ .auth = .trust, .path = "modules/pg/src/testdata/session_trust.bin" },
+    .{ .auth = .password, .path = "modules/pg/src/testdata/session_password.bin" },
+    .{ .auth = .md5, .path = "modules/pg/src/testdata/session_md5.bin" },
+};
 const net = std.Io.net;
 
 /// Bounds the silence of each child (`std.process.run` applies it per read).
@@ -136,31 +149,37 @@ pub fn main(init: std.process.Init) !u8 {
     const exports_zig = try renderExports(gpa, lib_version, exports_out);
     defer gpa.free(exports_zig);
 
-    std.debug.print("interop-pg: step server session\n", .{});
-    var server = try Server.start(gpa, io, env);
-    defer server.stop(gpa, io, env);
-    const transcript = try session(gpa, io, server.port);
-    defer gpa.free(transcript);
-
     var bad: usize = 0;
-    {
-        // The session's bytes differ run to run (process id, cancel key), so
-        // the check compares the message sequence; --capture keeps the bytes.
+    var session_messages: usize = 0;
+    for (sessions) |sess| {
+        std.debug.print("interop-pg: step server session ({s})\n", .{@tagName(sess.auth)});
+        var server = try Server.start(gpa, io, env, sess.auth);
+        defer server.stop(gpa, io, env);
+        const transcript = switch (sess.auth) {
+            .trust => try session(gpa, io, server.port),
+            .password => try authSession(gpa, io, server.port, .password),
+            .md5 => try authSession(gpa, io, server.port, .md5),
+        };
+        defer gpa.free(transcript);
+        session_messages += try messageCount(transcript);
+
+        // The session's bytes differ run to run (process id, cancel key, salt),
+        // so the check compares the message sequence; --capture keeps the bytes.
         const live_tags = try tagSequence(gpa, transcript);
         defer gpa.free(live_tags);
         if (capture) {
-            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = transcript_path, .data = transcript });
-            std.debug.print("interop-pg: wrote {s} ({d} bytes, messages {s})\n", .{ transcript_path, transcript.len, live_tags });
-        } else if (std.Io.Dir.cwd().readFileAlloc(io, transcript_path, gpa, .limited(1 << 20))) |committed| {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = sess.path, .data = transcript });
+            std.debug.print("interop-pg: wrote {s} ({d} bytes, messages {s})\n", .{ sess.path, transcript.len, live_tags });
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, sess.path, gpa, .limited(1 << 20))) |committed| {
             defer gpa.free(committed);
             const committed_tags = try tagSequence(gpa, committed);
             defer gpa.free(committed_tags);
             if (!std.mem.eql(u8, live_tags, committed_tags)) {
-                std.debug.print("FAIL: the server answered the session with {s}, the committed transcript has {s}\n", .{ live_tags, committed_tags });
+                std.debug.print("FAIL: {s}: the server answered with {s}, the committed transcript has {s}\n", .{ sess.path, live_tags, committed_tags });
                 bad += 1;
             }
         } else |e| {
-            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ transcript_path, @errorName(e) });
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ sess.path, @errorName(e) });
             bad += 1;
         }
     }
@@ -186,7 +205,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     if (bad != 0) return 1;
-    std.debug.print("interop-pg: OK — libpq {d}, {d} connection options, {d} exports; server session of {d} messages decoded\n", .{ lib_version, countLines(defaults_out), countLines(exports_out), try messageCount(transcript) });
+    std.debug.print("interop-pg: OK — libpq {d}, {d} connection options, {d} exports; {d} server sessions, {d} messages decoded\n", .{ lib_version, countLines(defaults_out), countLines(exports_out), sessions.len, session_messages });
     return 0;
 }
 
@@ -311,15 +330,26 @@ const Server = struct {
     id: []u8,
     port: u16,
 
-    fn start(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !Server {
+    fn start(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, auth: Auth) !Server {
         const port = try freePort(io);
         var port_arg: [16]u8 = undefined;
         const port_set = try std.fmt.bufPrint(&port_arg, "port={d}", .{port});
-        const raw_id = try run(gpa, io, env, &.{
-            "podman",                     "run",                             "-d",     "--rm",                     "--network", "host",
-            "-e",                         "POSTGRES_HOST_AUTH_METHOD=trust", "-e",     "POSTGRES_PASSWORD=unused", image,       "-c",
-            "listen_addresses=127.0.0.1", "-c",                              port_set,
-        });
+        var auth_arg: [64]u8 = undefined;
+        const auth_set = try std.fmt.bufPrint(&auth_arg, "POSTGRES_HOST_AUTH_METHOD={s}", .{@tagName(auth)});
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(gpa);
+        try argv.appendSlice(gpa, &.{ "podman", "run", "-d", "--rm", "--network", "host", "-e", auth_set, "-e", "POSTGRES_PASSWORD=" ++ test_password });
+        // initdb's own pg_hba lines come first and trust 127.0.0.1, so the
+        // method goes to initdb (--auth-host), not only to the image's appended
+        // line. md5 also needs the password STORED as md5 (initdb sets it);
+        // otherwise the server answers an md5 line with SCRAM.
+        switch (auth) {
+            .trust => {},
+            .password => try argv.appendSlice(gpa, &.{ "-e", "POSTGRES_INITDB_ARGS=--auth-host=password" }),
+            .md5 => try argv.appendSlice(gpa, &.{ "-e", "POSTGRES_INITDB_ARGS=--auth-host=md5 -c password_encryption=md5" }),
+        }
+        try argv.appendSlice(gpa, &.{ image, "-c", "listen_addresses=127.0.0.1", "-c", port_set });
+        const raw_id = try run(gpa, io, env, argv.items);
         defer gpa.free(raw_id);
         const id = try gpa.dupe(u8, std.mem.trim(u8, raw_id, " \n"));
         errdefer {
@@ -353,16 +383,16 @@ const Server = struct {
         return l.socket.address.getPort();
     }
 
-    /// A startup that reaches ReadyForQuery.
+    /// The final server answers a startup with an Authentication message
+    /// (trust: AuthenticationOk); while starting up it answers ErrorResponse.
     fn ready(gpa: std.mem.Allocator, io: std.Io, port: u16) bool {
+        _ = gpa;
         var c = Conn.open(io, port) catch return false;
         defer c.close(io);
         c.wire(io);
         c.startup(&.{ .{ .name = "user", .value = "postgres" }, .{ .name = "database", .value = "postgres" } }) catch return false;
-        var sink: std.ArrayList(u8) = .empty;
-        defer sink.deinit(gpa);
-        const last = c.readUntilReady(gpa, &sink, .startup) catch return false;
-        return last == 'Z';
+        const h = c.reader.interface.takeArray(pg.frame.header_len) catch return false;
+        return h[0] == 'R';
     }
 };
 
@@ -462,6 +492,52 @@ fn session(gpa: std.mem.Allocator, io: std.Io, port: u16) ![]u8 {
     try w.flush();
     _ = try c.readUntilReady(gpa, &out, .query);
 
+    try pg.wire.writeTerminate(w);
+    try w.flush();
+    return out.toOwnedSlice(gpa);
+}
+
+/// Startup driven by this module's state machine against a server that asks
+/// for a password (cleartext or md5): every reply the machine writes goes to
+/// the server, every server byte is recorded. Then one query and Terminate.
+fn authSession(gpa: std.mem.Allocator, io: std.Io, port: u16, expect: pg.startup.Method) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var c = try Conn.open(io, port);
+    defer c.close(io);
+    c.wire(io);
+    const w = &c.writer.interface;
+    var s = pg.startup.Startup.init(gpa, .{
+        .params = &.{ .{ .name = "user", .value = "postgres" }, .{ .name = "database", .value = "postgres" } },
+        .password = test_password,
+    });
+    defer s.deinit();
+    try s.begin(w);
+    try w.flush();
+    while (true) {
+        const h = try c.reader.interface.takeArray(pg.frame.header_len);
+        const hdr = try pg.frame.parseHeader(h);
+        if (hdr.payload_len > c.rbuf.len - pg.frame.header_len) return error.MessageTooLarge;
+        const payload = try c.reader.interface.take(hdr.payload_len);
+        try out.appendSlice(gpa, h);
+        try out.appendSlice(gpa, payload);
+        const msg = try pg.wire.decode(.{ .tag = hdr.tag, .payload = payload });
+        const ev = s.handle(msg, w) catch |e| {
+            if (s.serverError()) |se| std.debug.print("interop-pg: server refused the startup: {s} {s}\n", .{ se.code, se.message });
+            return e;
+        };
+        try w.flush();
+        if (ev == .ready) break;
+    }
+    // The server must really have challenged with the method under test; a
+    // pg_hba line that trusts loopback would otherwise record nothing useful.
+    if (s.method != expect or !s.used_password) {
+        std.debug.print("FAIL: expected a {s} challenge, the server used {s}\n", .{ @tagName(expect), if (s.method) |m| @tagName(m) else "none" });
+        return error.WrongAuthMethod;
+    }
+    try pg.wire.writeQuery(w, "SELECT current_user");
+    try w.flush();
+    _ = try c.readUntilReady(gpa, &out, .query);
     try pg.wire.writeTerminate(w);
     try w.flush();
     return out.toOwnedSlice(gpa);
