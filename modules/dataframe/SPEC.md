@@ -1320,11 +1320,7 @@ the end cell with 0).
 
 ## Backlog / deferred
 
-- **NaN/null semantics to polars (owner 2026-11-29, in progress):** per § Reference roles, missing becomes null only (NaN a
-  float value) and pandas' "NaN is missing" an explicit runtime `nan_is_missing` option on the missing-value, key and
-  aggregation verbs. Inventory of the 129 decision sites (8 behaviour groups) and the threading plan: the campaign notes.
-  Waves: oracle vectors for polars and pandas → core rule and key family → the pandas options → Expr `Program` capture →
-  I/O defaults and texts (`true`/`false`, NaN written as `NaN`) → mutation delta.
+- **NaN/null semantics to polars (owner 2026-11-29): defaults and the `nan_is_missing` options landed** (§ Reference roles). Left: the option on `pivotMany`, `pivotKeys`, `joinAsof`, `joinWhere`, `mergeOrdered`, `resample`, `groupByDynamic`, `upsample`, `cast`, `concat_str`, the JSON writers and `render`; polars APIs the replay needs (a mode returning every value, polars' 1-based `cum_count`, the box-table repr); a blank line as a null row in `readCsv` (csvstream backlog); the 64 pandas-side known entries in `src/oracle_nan_test.zig` (pandas raising where the module answers null, `ewm` over a missing row, Python-repr names in pivot/dummies, …). Under `nan_is_missing` the columns a verb reads come back with a null where the input held a NaN (pandas has one missing value; the module spells it null).
 
 Open items only; everything here is LOW unless marked, and none is a known wrong answer without a refusal or a note in the sections above.
 
