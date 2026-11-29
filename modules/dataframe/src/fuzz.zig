@@ -1465,7 +1465,7 @@ fn runVerb(src: anytype, a: Allocator, cur: Frame, v: Verb) !Frame {
         },
         .join => blk: {
             const right = try genFrame(src, a, below(src, 3), genRows(src));
-            var spec: df.JoinSpec = .{ .how = pickEnum(src, df.JoinHow), .null_keys = pickEnum(src, @FieldType(df.JoinSpec, "null_keys")), .coalesce_keys = chance(src, 50) };
+            var spec: df.JoinSpec = .{ .how = pickEnum(src, df.JoinHow), .nulls_equal = chance(src, 50), .coalesce_keys = chance(src, 50) };
             if (chance(src, 50)) spec.on = pickCol(src, f) else spec.keys = try pickCols1(src, a, f, 2);
             if (chance(src, 25)) spec.right_on = try pickCols(src, a, right, 2);
             if (chance(src, 50)) spec.suffix = pickOf(src, []const u8, &.{ "_r", "", "c0" });

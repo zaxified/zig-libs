@@ -231,29 +231,45 @@ test "w10 offset_by on a zoned column: calendar units keep the wall clock, sub-d
     try testing.expectEqual(t + 24 * us_h, nd.series("o").?.get(0).int);
 }
 
-test "w10 bin_*: NaN is missing, infinite breaks, orderable types, caps" {
+test "w10 bin_*: NaN is the greatest value (polars), missing with nan_is_missing; infinite breaks, orderable types, caps" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const nan = std.math.nan(f64);
     const f = try frame1(a, "x", .float, &.{ .{ .float = 1 }, .{ .float = nan }, .null, .{ .float = 3 }, .{ .float = 2 } });
-    // NaN and null have no bin and are not counted among the ranks.
+    // polars: the NaN sorts last and is counted among the ranks (1, 2, 3, NaN: bins of 2, 1, 1); the null has no bin.
     const r = try df.binRanks(a, f, .{ .col = "x", .out = "o", .ranks = .{ .count = 3 } });
     const s = r.series("o").?;
     try expectCell(.{ .int = 0 }, s.get(0));
-    try expectCell(.null, s.get(1));
+    try expectCell(.{ .int = 2 }, s.get(1));
     try expectCell(.null, s.get(2));
-    try expectCell(.{ .int = 2 }, s.get(3));
-    try expectCell(.{ .int = 1 }, s.get(4));
-    // An infinite breakpoint is a break like any other.
+    try expectCell(.{ .int = 1 }, s.get(3));
+    try expectCell(.{ .int = 0 }, s.get(4));
+    // pandas: a NaN is missing: no bin, not counted (1, 2, 3: one each).
+    const rp = try df.binRanks(a, f, .{ .col = "x", .out = "o", .ranks = .{ .count = 3 }, .nan_is_missing = true });
+    const sp = rp.series("o").?;
+    try expectCell(.{ .int = 0 }, sp.get(0));
+    try expectCell(.null, sp.get(1));
+    try expectCell(.null, sp.get(2));
+    try expectCell(.{ .int = 2 }, sp.get(3));
+    try expectCell(.{ .int = 1 }, sp.get(4));
+    // An infinite breakpoint is a break like any other; a NaN is above it.
     const inf = std.math.inf(f64);
     const g = try df.binIntervals(a, f, .{ .col = "x", .out = "o", .breaks = .{ .at = &.{ .{ .float = -inf }, .{ .float = inf } } } });
     try expectCell(.{ .int = 1 }, g.series("o").?.get(0));
-    try expectCell(.null, g.series("o").?.get(1));
-    // A count of bins over a column with no present cell: every row null.
+    try expectCell(.{ .int = 2 }, g.series("o").?.get(1));
+    const gp = try df.binIntervals(a, f, .{ .col = "x", .out = "o", .breaks = .{ .at = &.{ .{ .float = -inf }, .{ .float = inf } } }, .nan_is_missing = true });
+    try expectCell(.null, gp.series("o").?.get(1));
+    // A count of bins: the range is that of the numbers (1..3), the NaN falls in the last bin (polars).
+    const cnt = try df.binIntervals(a, f, .{ .col = "x", .out = "o", .breaks = .{ .count = 2 } });
+    try expectCell(.{ .int = 0 }, cnt.series("o").?.get(0));
+    try expectCell(.{ .int = 1 }, cnt.series("o").?.get(1));
+    // A count of bins over a column with no present cell: every row null; with nothing but NaN there is no range.
     const none = try frame1(a, "x", .float, &.{ .null, .{ .float = nan } });
-    const n = try df.binIntervals(a, none, .{ .col = "x", .out = "o", .breaks = .{ .count = 4 } });
+    const n = try df.binIntervals(a, none, .{ .col = "x", .out = "o", .breaks = .{ .count = 4 }, .nan_is_missing = true });
     try expectCell(.null, n.series("o").?.get(0));
+    try expectCell(.null, n.series("o").?.get(1));
+    try testing.expectError(error.BadEdges, df.binIntervals(a, none, .{ .col = "x", .out = "o", .breaks = .{ .count = 4 } }));
     // Errors.
     try testing.expectError(error.NotOrderable, df.binRanks(a, try frame1(a, "x", .bool, &.{.{ .bool = true }}), .{ .col = "x", .out = "o", .ranks = .{ .count = 2 } }));
     try testing.expectError(error.NotOrderable, df.binQuantiles(a, try frame1(a, "x", .text, &.{.{ .text = "a" }}), .{ .col = "x", .out = "o", .quantiles = .{ .count = 2 } }));

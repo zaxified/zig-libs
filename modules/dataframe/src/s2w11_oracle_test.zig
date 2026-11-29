@@ -31,10 +31,7 @@ const known = [_]Known{
     .{ .id = "cast-nonstrict-str-", .cell = "7.0", .why = "polars refuses `7.0` as an int; `castValue` reads a whole number with a zero fraction (its rule since D1)" },
     .{ .id = "cast-strict-str-", .cell = "7.0", .why = "as cast-nonstrict-str: a zero fraction is read" },
     .{ .id = "cast-wrap-str-", .cell = "7.0", .why = "as cast-nonstrict-str: a zero fraction is read" },
-    .{ .id = "wr-csv-f", .cell = "nan", .why = "polars writes NaN as `NaN` in CSV; this module writes a NaN as the null text, its one rule for missing (D1)" },
     .{ .id = "wr-csv-", .cell = "null", .why = "a null in a one-column CSV is written `\"\"` (pandas' form: a blank line is a skipped line to every reader, polars' own included); polars writes the blank line. Checked by the CSV writer's own tests" },
-    .{ .id = "cast-", .cell = "nan", .why = "NaN is missing here, the module's one rule: `castValue` gives null for it, so a strict cast does not refuse it and a float cast keeps it null (polars keeps NaN, and refuses it to an int)" },
-    .{ .id = "f32-f64_to_f32", .cell = "nan", .why = "as cast-: NaN is missing, the cast gives null" },
     .{ .id = "rd-json-", .why = "polars' `read_json` with a schema casts each value leniently (out of range null, `1.0` and `true` 1, a quoted `\"5\"` refused); `readJson` reads a cell as `readCsv` reads the same text, its documented rule before W11 (the Int64 and Float64 cases differ the same way): out of range or not an integer's text is `error.BadValue`, as polars' `read_csv` answers" },
     .{ .id = "-str-u", .cell = "-0", .why = "`-0` is the integer 0, which an unsigned type holds; polars refuses the sign" },
 };

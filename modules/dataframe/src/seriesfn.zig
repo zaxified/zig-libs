@@ -304,8 +304,8 @@ pub fn asofIndex(s: Series, v: Value) ?usize {
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         const c = s.get(mid);
-        // Missing cells sort first as `Value.order` puts null; NaN would go last.
-        const le = if (c == .null) true else if (isNullCell(c)) false else c.order(v) != .gt;
+        // A null sorts first as `Value.order` puts it; a NaN is a value and goes last.
+        const le = if (c == .null) true else c.order(v) != .gt;
         if (le) lo = mid + 1 else hi = mid;
     }
     var i = lo;

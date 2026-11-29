@@ -315,7 +315,7 @@ fn battery(a: std.mem.Allocator, f: Frame, v: *Viol, full: bool) !void {
     for (std.enums.values(df.JoinHow)) |how| {
         const tag = @tagName(how);
         ck(v, "join x", tag, df.join(a, f, f, .{ .on = "x", .how = how }));
-        ck(v, "join x suffix", tag, df.join(a, f, f, .{ .keys = &.{ "x", "k" }, .how = how, .suffix = "_r", .coalesce_keys = true, .null_keys = .no_match }));
+        ck(v, "join x suffix", tag, df.join(a, f, f, .{ .keys = &.{ "x", "k" }, .how = how, .suffix = "_r", .coalesce_keys = true, .nulls_equal = false }));
         ck(v, "join x=k", tag, df.join(a, f, f, .{ .keys = &.{"x"}, .right_on = &.{"k"}, .how = how, .suffix = "_r" }));
         ck(v, "join k=x", tag, df.join(a, f, f, .{ .keys = &.{"k"}, .right_on = &.{"x"}, .how = how, .suffix = "_r", .indicator = "m" }));
     }
@@ -899,7 +899,7 @@ test "UInt64 above 2^63 joins, groups, sorts and dedups by its exact value (swee
         .{ "k", .float, &.{ fv(9223372036854775808.0), fv(18446744073709551616.0), fv(5), fv(nan), .null } },
         .{ "r", .int, &.{ iv(10), iv(20), iv(30), iv(40), iv(50) } },
     }, 5);
-    const j = try df.join(a, left, right, .{ .on = "k", .how = .inner, .null_keys = .no_match });
+    const j = try df.join(a, left, right, .{ .on = "k", .how = .inner, .nulls_equal = false });
     try testing.expect(fm.widthsConform(j));
     // 2^63 equals the float 2^63, 5 equals 5.0; 2^64-1 is not the float 2^64.
     try testing.expectEqual(@as(usize, 2), j.len);

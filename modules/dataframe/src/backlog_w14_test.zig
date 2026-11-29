@@ -106,11 +106,11 @@ test "join: validate on a cross join, under no_match, and an indicator that name
     // cross: a side is unique only with one row (pandas merges on one constant key)
     _ = try df.join(a, two, one, .{ .how = .cross, .validate = .many_to_one });
     try testing.expectError(error.ValidationFailed, df.join(a, two, one, .{ .how = .cross, .validate = .one_to_many }));
-    // two null keys: equal under .match, nothing under .no_match
+    // two null keys: equal under `nulls_equal`, nothing by default (polars)
     const nl = try st.mk(a, &.{.{ .name = "k", .type = .int }}, &.{ &.{.null}, &.{.null}, &.{i(1)} });
     const r = try st.mk(a, &.{ .{ .name = "k", .type = .int }, .{ .name = "v", .type = .int } }, &.{&.{ i(1), i(5) }});
-    try testing.expectError(error.ValidationFailed, df.join(a, nl, r, .{ .on = "k", .validate = .one_to_many }));
-    const ok = try df.join(a, nl, r, .{ .on = "k", .how = .left, .validate = .one_to_many, .null_keys = .no_match });
+    try testing.expectError(error.ValidationFailed, df.join(a, nl, r, .{ .on = "k", .validate = .one_to_many, .nulls_equal = true }));
+    const ok = try df.join(a, nl, r, .{ .on = "k", .how = .left, .validate = .one_to_many, .nulls_equal = false });
     try testing.expectEqual(@as(usize, 3), ok.len);
     // an indicator may not take a column's name
     try testing.expectError(error.DuplicateColumn, df.join(a, nl, r, .{ .on = "k", .indicator = "v" }));

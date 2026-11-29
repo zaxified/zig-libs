@@ -177,8 +177,9 @@ pub const SortSpec = struct {
     /// Additional tie-break keys, applied in order after `key`/`dir`.
     then_by: []const SortKey = &.{},
     /// `.auto`: `Value.order` (null lowest, NaN the highest number), reversed by
-    /// `.desc` (historical). `.first`/`.last`: every missing cell (null, NaN) goes
-    /// there whatever the direction (pandas' `na_position`).
+    /// `.desc` (historical). `.first`/`.last`: every null goes there whatever the direction
+    /// (polars' `nulls_last`); a NaN is a value and stays among the numbers (the greatest), unless `nan_is_missing`
+    /// (pandas' `na_position`: it goes there with the nulls).
     missing: MissingPlace = .auto,
     /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN key is a missing cell like a
     /// null, so it is placed as one (`missing`) and not as the greatest number (polars). The key columns of the
@@ -195,6 +196,8 @@ pub const PivotSpec = struct {
     agg: AggFn = .sum,
     /// Probability when `agg = .quantile`.
     q: f64 = 0.5,
+    /// `quantile`'s method between two order statistics: polars' `nearest` (pandas' `linear` is asked for).
+    interpolation: Interpolation = .nearest,
     /// `AggregateSpec.skip_na` for the cells (pandas' `pivot_table` skips).
     skip_na: bool = false,
     /// Written into a cell no row fell into; null leaves it null.
@@ -257,7 +260,7 @@ pub const FilterSpec = struct {
     nan_is_missing: bool = false,
 };
 
-/// Missing = null, or a NaN float (pandas' `isna`).
+/// Missing = a null (polars); with `nan_is_missing` a NaN float too (pandas' `isna`).
 pub const DropNaSpec = struct {
     /// Columns to inspect; empty = every column.
     subset: []const []const u8 = &.{},
@@ -300,9 +303,10 @@ pub const JoinSpec = struct {
     /// Appended to a right column whose name the left side also has. null keeps
     /// both under the one name (historical; `columnIndex` finds only the left).
     suffix: ?[]const u8 = null,
-    /// `.match`: a missing key (null, NaN) equals a missing key (historical, and
-    /// pandas). `.no_match`: it equals nothing (SQL, and polars' default).
-    null_keys: enum { match, no_match } = .match,
+    /// polars `nulls_equal`: false (the default, SQL and polars) a null key equals nothing, not even another null; true
+    /// (pandas) a null key equals a null key. A NaN is a value: it matches a NaN, never a null; `nan_is_missing` makes it a
+    /// null and (pandas' one missing key matches itself) implies `nulls_equal`.
+    nulls_equal: bool = false,
     /// Fill the key columns of a right-only row from the right side (`right`,
     /// `full`), as pandas does. false leaves them null (historical).
     coalesce_keys: bool = false,
@@ -312,7 +316,7 @@ pub const JoinSpec = struct {
     indicator: ?[]const u8 = null,
     /// Check the key cardinality (pandas `validate`): `error.ValidationFailed` when a side
     /// that must be unique repeats a key (a missing key counts as a key, except under
-    /// `null_keys = .no_match`, where it equals nothing; a cross join is unique with one row). polars'
+    /// `nulls_equal = false`, where it equals nothing; a cross join is unique with one row). polars'
     /// `validate` names the same four shapes.
     validate: JoinValidate = .none,
     /// Appended to a left column whose name a kept right column also has (the left half of

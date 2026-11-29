@@ -115,8 +115,10 @@ fn matrix(a: std.mem.Allocator, f: Frame, cols_in: []const []const u8, min_perio
         const col = f.columnAt(ci);
         for (v.*, nl.*, 0..) |*x, *m, ri| {
             const cell = col.get(ri);
-            m.* = keys.isMissingIn(cell, nan_is_missing);
-            x.* = if (m.*) 0 else cell.asFloat() orelse std.math.nan(f64);
+            const fl = cell.asFloat();
+            // A null (a NaN too with `nan_is_missing`) and a cell that is no number (text in a boxed column) leave the row out.
+            m.* = keys.isMissingIn(cell, nan_is_missing) or fl == null;
+            x.* = if (m.*) 0 else fl.?;
         }
     }
 

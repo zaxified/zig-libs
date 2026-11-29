@@ -191,8 +191,9 @@ pub const RankNa = enum { keep, top, bottom };
 
 /// The rank of a row's value among the present values of its window (pandas
 /// `rolling(w).rank()` and `expanding().rank()`, polars `rolling_rank`; survey row 29).
-/// Numbers only, as the other window functions: a null, NaN or non-numeric cell is
-/// missing, does not count, and a row whose own value is missing gets null. The result is
+/// Numbers only, as the other window functions: a null or non-numeric cell is
+/// missing, does not count, and a row whose own value is missing gets null (a NaN is a value:
+/// it ranks last; with `nan_is_missing` it is missing). The result is
 /// float whatever the method (pandas).
 pub const RollingRank = struct {
     /// Rows in the window, ending at the row (or around it with `center`); null = the
@@ -1413,9 +1414,14 @@ fn winStat(vals: []f64, func: WinFn, o: StatOpts) Value {
         .first => return .{ .float = vals[0] },
         .last => return .{ .float = vals[n - 1] },
         .nunique => {
-            std.mem.sort(f64, vals, {}, std.sort.asc(f64));
+            // polars' total order: every NaN is one value (the greatest).
+            std.mem.sort(f64, vals, {}, struct {
+                fn lt(_: void, x: f64, y: f64) bool {
+                    return ltTotal(x, y);
+                }
+            }.lt);
             var u: usize = 0;
-            for (vals, 0..) |x, i| u += @intFromBool(i == 0 or x != vals[i - 1]);
+            for (vals, 0..) |x, i| u += @intFromBool(i == 0 or !(x == vals[i - 1] or (std.math.isNan(x) and std.math.isNan(vals[i - 1]))));
             return .{ .float = @floatFromInt(u) };
         },
         .quantile => {
@@ -1627,8 +1633,9 @@ fn expanding(a: std.mem.Allocator, cells: []const Value, func: WinFn, min_p: usi
         return;
     }
     var sum: f64 = 0;
-    var mn = std.math.inf(f64);
-    var mx = -std.math.inf(f64);
+    // NaN seeds: `@min`/`@max` pass over a NaN while another value is there, an all-NaN prefix stays NaN (as `winStat`).
+    var mn = std.math.nan(f64);
+    var mx = std.math.nan(f64);
     var mean: f64 = 0;
     var m2: f64 = 0;
     var k: f64 = 0;

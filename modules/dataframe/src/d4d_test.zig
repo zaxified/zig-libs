@@ -387,7 +387,7 @@ test "d4d join: unique build keys take the one-pass pairs and equal the cell pat
             .on = on,
             .how = pick(rng, df.JoinHow, &hows),
             .suffix = "_r",
-            .null_keys = if (rng.boolean()) .match else .no_match,
+            .nulls_equal = rng.boolean(),
             .coalesce_keys = rng.boolean(),
         };
         expectSameResult(vb.join(a, l, r, spec), vb.test_hooks.joinCells(a, l, r, spec)) catch |e| {

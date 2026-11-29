@@ -21,7 +21,6 @@ const vectors = @embedFile("oracle2i_vectors.json");
 /// Deliberate differences from what the engines answered: id substring and why.
 const known = [_]struct { id: []const u8, why: []const u8 }{
     .{ .id = "json-float-exp", .why = "polars writes a small float as `1e-7`, the JSON writer of this module (`writeJson`, which `json_encode` reuses; pandas and the CSV writer agree with it) as `1e-07`; both are valid JSON numbers and the shared writer is kept" },
-    .{ .id = "nan-", .why = "polars bins a NaN with the largest values (and counts it in the positions of `bin_quantiles` and `bin_ranks`); NaN is missing here, the module's one rule, so it gets no bin and is not counted; the NaN row of these cases is sent as null and checked by the plain tests" },
     .{ .id = "find-lit", .why = "pandas `str.find` is a literal search that counts characters and answers -1; `find_regex` follows polars (a regex or literal pattern, a byte offset, null when absent)" },
 };
 
@@ -263,7 +262,16 @@ fn sameBin(want: J, got: Value) bool {
 
 fn runBins(a: std.mem.Allocator, c: J) !void {
     const id = strOf(c, "id").?;
-    const f = try frameOf(a, c.object.get("frame").?);
+    var f = try frameOf(a, c.object.get("frame").?);
+    // The vector's NaN rows travel as null in the JSON (it has no NaN); the engines saw a NaN there.
+    if (c.object.get("nan_at")) |at| {
+        const cells = try a.alloc(Value, f.len);
+        for (cells, 0..) |*v, i| v.* = f.columnAt(0).get(i);
+        for (at.array.items) |i| cells[@intCast(i.integer)] = .{ .float = std.math.nan(f64) };
+        const data = try a.dupe(fm.ColumnData, f.data);
+        data[0] = try fm.columnFromCells(a, cells);
+        f.data = data;
+    }
     const sj = c.object.get("spec").?;
     const op = strOf(sj, "op").?;
     var labels: std.ArrayList([]const u8) = .empty;

@@ -282,7 +282,7 @@ pub fn toMarkdown(a: std.mem.Allocator, f: Frame, opts: MarkdownOptions) RenderE
 // ── toHtml and glimpse ──────────────────────────────────────────────────────
 
 pub const HtmlOptions = struct {
-    /// What a null cell and a NaN show (pandas `na_rep`, default `NaN`).
+    /// What a null cell shows (pandas `na_rep`, default `NaN`); a NaN float always shows `NaN`.
     null_text: []const u8 = "NaN",
     /// Floats with this many fixed decimals (pandas `float_format="%.Nf"`); `null`: the
     /// shortest digits that read back (pandas pads a column to one common number of digits).
@@ -365,7 +365,7 @@ pub fn toHtml(a: std.mem.Allocator, f: Frame, opts: HtmlOptions) RenderError![]u
 // ── toLatex ─────────────────────────────────────────────────────────────────
 
 pub const LatexOptions = struct {
-    /// What a null cell and a NaN show (pandas `na_rep`, default `NaN`).
+    /// What a null cell shows (pandas `na_rep`, default `NaN`); a NaN float always shows `NaN`.
     null_text: []const u8 = "NaN",
     /// Escape the LaTeX specials in cells and names (pandas `escape`; its default is `False`
     /// since 2.0, so it is here).

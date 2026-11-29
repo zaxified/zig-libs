@@ -926,8 +926,8 @@ pub const ElemOp = union(enum) {
     std: u32,
     @"var": u32,
     /// `q` in [0, 1] (else `error.BadExpr`); `interpolation` as the `quantile` aggregate (polars'
-    /// default is `nearest`, which here rounds an exact half to even, numpy's rule).
-    quantile: struct { q: f64, interpolation: specs.Interpolation = .linear },
+    /// default, `nearest`, rounds an exact half to even, numpy's rule; pandas' `linear` is asked for).
+    quantile: struct { q: f64, interpolation: specs.Interpolation = .nearest },
     arg_min,
     arg_max,
     // one value per element
@@ -2975,10 +2975,15 @@ fn winCells(a: std.mem.Allocator, cells: []const Value, op: wn.WindowOp, out: []
     };
 }
 
+fn hasNanCell(cells: []const Value) bool {
+    for (cells) |c| if (c == .float and std.math.isNan(c.float)) return true;
+    return false;
+}
+
 /// An aggregating `ElemOp` over the cells of one list, by `listfn`'s reductions where it has them.
 fn elemAgg(a: std.mem.Allocator, op: ElemOp, cells_in: []const Value, nan_is_missing: bool) Error!Value {
     // pandas' view: a NaN element is a null one.
-    const cells = if (nan_is_missing) blk: {
+    const cells = if (nan_is_missing and hasNanCell(cells_in)) blk: {
         const cs = try a.dupe(Value, cells_in);
         for (cs) |*c| if (c.* == .float and std.math.isNan(c.float)) {
             c.* = .null;

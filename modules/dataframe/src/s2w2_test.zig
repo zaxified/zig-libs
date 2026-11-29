@@ -219,11 +219,15 @@ test "quantiles: a row per probability, polars' equiprobable (W2-3)" {
     const f = try mk(a, &.{ .{ .name = "a", .type = .float }, .{ .name = "b", .type = .float }, .{ .name = "s", .type = .text } }, &.{
         &.{ fl(1), fl(2), t("x") }, &.{ fl(2), fl(4), t("y") }, &.{ fl(3), fl(6), t("z") }, &.{ fl(4), fl(8), nul }, &.{ fl(10), fl(20), nul },
     });
-    const q = try df.quantiles(a, f, .{ .qs = &.{ 0.1, 0.5 } });
+    const q = try df.quantiles(a, f, .{ .qs = &.{ 0.1, 0.5 }, .interpolation = .linear });
     try testing.expectEqual(@as(usize, 3), q.columns.len);
     try expectCol(q, "quantile", &.{ fl(0.1), fl(0.5) });
     try expectCol(q, "a", &.{ fl(1.4), fl(3) });
     try expectCol(q, "b", &.{ fl(2.8), fl(6) });
+    // polars' default is `nearest`: h = 4 * 0.1 = 0.4 picks the first order statistic, h = 2 the third
+    const qn = try df.quantiles(a, f, .{ .qs = &.{ 0.1, 0.5 } });
+    try expectCol(qn, "a", &.{ fl(1), fl(3) });
+    try expectCol(qn, "b", &.{ fl(2), fl(6) });
     const e = try df.quantiles(a, f, .{ .cols = &.{"a"}, .qs = &.{ 0.3, 0.5, 0.1, 0, 1 }, .interpolation = .equiprobable });
     try expectCol(e, "a", &.{ fl(2), fl(3), fl(1), fl(1), fl(10) });
     try testing.expectError(error.BadArgument, df.quantiles(a, f, .{ .qs = &.{-0.1} }));

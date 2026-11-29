@@ -645,14 +645,8 @@ fn describeNames(a: std.mem.Allocator, f: Frame, nm: *const fm.NameIndex, cols_i
 
 const polars_rows = [_][]const u8{ "count", "null_count", "mean", "std", "min", "25%", "50%", "75%", "max" };
 
-/// polars' ordering for the percentiles: NaN is the greatest value.
-fn nanGreatest(_: void, x: f64, y: f64) bool {
-    if (std.math.isNan(x)) return false;
-    return std.math.isNan(y) or x < y;
-}
-
 /// The nine statistics of the present values `xs` (row order; NaN included) and `nulls` null cells.
-/// Sorts `xs`. Both paths of `describe` end here, so they differ only in how they read the column.
+/// Reorders `xs`. Both paths of `describe` end here, so they differ only in how they read the column.
 fn polarsStats(xs: []f64, nulls: usize, cells: *[9]Value) void {
     const n = xs.len;
     cells[0] = .{ .float = @floatFromInt(n) };
@@ -681,13 +675,15 @@ fn polarsStats(xs: []f64, nulls: usize, cells: *[9]Value) void {
     if (core.momentResult(mo, .std, 1).asFloat()) |s| cells[3] = .{ .float = s };
     cells[4] = .{ .float = if (have) lo else std.math.nan(f64) };
     cells[8] = .{ .float = if (have) hi else std.math.nan(f64) };
-    std.mem.sort(f64, xs, {}, nanGreatest);
+    // The three order statistics by selection (O(n), NaN the greatest value): the median first, then the quartiles in
+    // the halves it leaves. `nearest`: the order statistic at round-half-away((n - 1) q).
     const qs = [3]f64{ 0.25, 0.5, 0.75 };
-    for (qs, 5..) |q, at| {
-        // `nearest`: the order statistic at round-half-away((n - 1) q).
-        const idx: usize = @intFromFloat(@round(@as(f64, @floatFromInt(n - 1)) * q));
-        cells[at] = .{ .float = xs[idx] };
-    }
+    var idx: [3]usize = undefined;
+    for (&idx, qs) |*i, q| i.* = @intFromFloat(@round(@as(f64, @floatFromInt(n - 1)) * q));
+    keys.selectKth(xs, idx[1]);
+    if (idx[0] < idx[1]) keys.selectKth(xs[0..idx[1]], idx[0]);
+    if (idx[2] > idx[1]) keys.selectKth(xs[idx[1] + 1 ..], idx[2] - (idx[1] + 1));
+    for (idx, 5..) |i, at| cells[at] = .{ .float = xs[i] };
 }
 
 fn describeImpl(a: std.mem.Allocator, f: Frame, cols_in: []const []const u8, comptime typed: bool) Error!Frame {
@@ -1055,7 +1051,7 @@ pub const QuantilesSpec = struct {
     cols: []const []const u8 = &.{},
     /// The probabilities, each in [0, 1]: one output row each, in this order.
     qs: []const f64,
-    interpolation: sp.Interpolation = .linear,
+    interpolation: sp.Interpolation = .nearest,
     /// The first output column, holding the probabilities.
     q_name: []const u8 = "quantile",
     /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN is a missing cell and left out
@@ -1512,6 +1508,9 @@ pub const BinIntervalsSpec = struct {
     include_intervals: bool = false,
     /// `(left, right]` bins instead of polars' default `[left, right)`.
     right_closed: bool = false,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN is a missing cell and gets no bin and no
+    /// place in the counts; polars (the default): a NaN is the greatest value, binned last and counted.
+    nan_is_missing: bool = false,
 };
 
 pub const BinQuantilesSpec = struct {
@@ -1521,6 +1520,9 @@ pub const BinQuantilesSpec = struct {
     labels: []const []const u8 = &.{},
     include_intervals: bool = false,
     right_closed: bool = false,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN is a missing cell and gets no bin and no
+    /// place in the counts; polars (the default): a NaN is the greatest value, binned last and counted.
+    nan_is_missing: bool = false,
 };
 
 pub const BinRanksSpec = struct {
@@ -1529,6 +1531,9 @@ pub const BinRanksSpec = struct {
     ranks: BinFractions,
     labels: []const []const u8 = &.{},
     include_intervals: bool = false,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN is a missing cell and gets no bin and no
+    /// place in the counts; polars (the default): a NaN is the greatest value, binned last and counted.
+    nan_is_missing: bool = false,
 };
 
 fn orderableType(t: ColumnType) bool {
@@ -1561,13 +1566,13 @@ fn checkFractions(xs: []const f64) BinError!void {
 /// The present (non-missing) cells of column `ci` as `Value`s, the row of each in `rows`.
 const BinPresent = struct { vals: []Value, rows: []u32 };
 
-fn binPresent(a: std.mem.Allocator, f: Frame, ci: usize) Error!BinPresent {
+fn binPresent(a: std.mem.Allocator, f: Frame, ci: usize, nan_is_missing: bool) Error!BinPresent {
     const col = f.columnAt(ci);
     var vals: std.ArrayList(Value) = .empty;
     var rows: std.ArrayList(u32) = .empty;
     for (0..f.len) |ri| {
         const v = col.get(ri);
-        if (keys.isNa(v)) continue;
+        if (keys.isMissingIn(v, nan_is_missing)) continue;
         try vals.append(a, v);
         try rows.append(a, @intCast(ri)); // `checkRows` holds the length
     }
@@ -1680,8 +1685,8 @@ fn compatible(col_type: ColumnType, v: Value) bool {
 /// they are floats. The column is `int`, `float`, `timestamp`, `duration`, `date` or `text`
 /// (a count needs a numeric one, with finite extremes: else `error.BadEdges`); breakpoints
 /// must be non-decreasing and of the column's kind (`error.BadEdges`; a timestamp or duration
-/// takes int breakpoints, a float one is refused). Null and NaN cells (the module's one missing rule; polars bins
-/// a NaN last) give null. A result of `include_intervals` is a record column. Bins are capped
+/// takes int breakpoints, a float one is refused). A null cell gives null; a NaN is the greatest value and falls in the last
+/// bin (polars; `nan_is_missing`: null, as a null), the range of a count leaves it out. A result of `include_intervals` is a record column. Bins are capped
 /// at `max_bins` (`error.TooLarge`). Unlike `cut` there is no pandas finite-range edge: the
 /// outer bins are open.
 pub fn binIntervals(a: std.mem.Allocator, f: Frame, spec: BinIntervalsSpec) BinError!Frame {
@@ -1695,7 +1700,7 @@ fn binIntervalsImpl(a: std.mem.Allocator, f: Frame, spec: BinIntervalsSpec) BinE
     const ci = try mustIndex(f, spec.col);
     const ty = f.columns[ci].type;
     if (!orderableType(ty)) return error.NotOrderable;
-    const pr = try binPresent(a, f, ci);
+    const pr = try binPresent(a, f, ci, spec.nan_is_missing);
     const breaks: []const Value = switch (spec.breaks) {
         .at => |bs| blk: {
             if (bs.len >= max_bins) return error.TooLarge;
@@ -1714,11 +1719,13 @@ fn binIntervalsImpl(a: std.mem.Allocator, f: Frame, spec: BinIntervalsSpec) BinE
                 @memset(out, .null);
                 break :blk out;
             }
+            // The extremes are those of the numbers: a NaN (polars bins it last) has no place in the range.
             var mn = pr.vals[0];
             var mx = pr.vals[0];
             for (pr.vals) |v| {
-                if (Value.order(v, mn) == .lt) mn = v;
-                if (Value.order(v, mx) == .gt) mx = v;
+                if (v == .float and std.math.isNan(v.float)) continue;
+                if (Value.order(v, mn) == .lt or (mn == .float and std.math.isNan(mn.float))) mn = v;
+                if (Value.order(v, mx) == .gt or (mx == .float and std.math.isNan(mx.float))) mx = v;
             }
             for (out, 1..) |*o, i| {
                 // A float column, or an int-declared one whose storage holds another kind (a
@@ -1755,8 +1762,8 @@ fn binIntervalsImpl(a: std.mem.Allocator, f: Frame, spec: BinIntervalsSpec) BinE
 /// each quantile `q` (a count `k`: at `floor(i * (n - 1) / k)` for `i = 1..k-1`, in integer
 /// arithmetic), and the cells are binned as in `binIntervals`; equal quantiles delimit an
 /// empty bin and equal values stay in one bin. The column is `int` or `float`
-/// (`error.NotOrderable`); quantiles outside [0, 1] or decreasing are `error.BadEdges`. Null and
-/// NaN cells give null and are not counted in `n`.
+/// (`error.NotOrderable`); quantiles outside [0, 1] or decreasing are `error.BadEdges`. A null cell gives null and is not
+/// counted in `n`; a NaN is the greatest value, counted and binned last (`nan_is_missing`: as a null).
 pub fn binQuantiles(a: std.mem.Allocator, f: Frame, spec: BinQuantilesSpec) BinError!Frame {
     const ci = try mustIndex(f, spec.col);
     const g = (try widened(a, f, ci)) orelse return binQuantilesImpl(a, f, spec);
@@ -1780,7 +1787,7 @@ fn binQuantilesImpl(a: std.mem.Allocator, f: Frame, spec: BinQuantilesSpec) BinE
     };
     if (nb >= max_bins) return error.TooLarge;
     try checkLabels(a, spec.labels, nb + 1);
-    const pr = try binPresent(a, f, ci);
+    const pr = try binPresent(a, f, ci, spec.nan_is_missing);
     const sorted = try a.dupe(Value, pr.vals);
     std.mem.sort(Value, sorted, {}, valueLess);
     const breaks = try a.alloc(Value, nb);
@@ -1809,7 +1816,7 @@ fn binQuantilesImpl(a: std.mem.Allocator, f: Frame, spec: BinQuantilesSpec) BinE
 /// sorted order, equal values in row order, so equal values can land in different bins. With
 /// `include_intervals`, `left` and `right` are the values at the bin's first and the next
 /// bin's first position (null where there is none). Column types as `binIntervals`; fractions
-/// as `binQuantiles`. Null and NaN cells give null and are not counted.
+/// as `binQuantiles`. A null cell gives null and is not counted; a NaN sorts last and is counted (`nan_is_missing`: as a null).
 pub fn binRanks(a: std.mem.Allocator, f: Frame, spec: BinRanksSpec) BinError!Frame {
     const ci = try mustIndex(f, spec.col);
     const g = (try widened(a, f, ci)) orelse return binRanksImpl(a, f, spec);
@@ -1833,7 +1840,7 @@ fn binRanksImpl(a: std.mem.Allocator, f: Frame, spec: BinRanksSpec) BinError!Fra
     };
     if (nb >= max_bins) return error.TooLarge;
     try checkLabels(a, spec.labels, nb + 1);
-    const pr = try binPresent(a, f, ci);
+    const pr = try binPresent(a, f, ci, spec.nan_is_missing);
     const n = pr.vals.len;
     const order = try a.alloc(u32, n);
     for (order, 0..) |*o, i| o.* = @intCast(i);

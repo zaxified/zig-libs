@@ -413,14 +413,21 @@ fn categoricalCodes(a: std.mem.Allocator, col: ColumnData, rows: usize) Error!?[
 const pos_zero = [_]usize{0};
 
 fn factorColumn(a: std.mem.Allocator, f: Frame, ci: usize) Error!keys.Factors {
+    return factorColumnMode(a, f, ci, .own);
+}
+
+/// `factorColumn` with the NaN mode of the keys: a nested column (list, struct) under `.as_null` has its NaN elements read
+/// as null by the row path (`keys.encode`), as the typed paths cannot see inside it.
+fn factorColumnMode(a: std.mem.Allocator, f: Frame, ci: usize, nan: keys.Nan) Error!keys.Factors {
     const col = colOf(f, ci);
-    if (f.len > 0) {
+    const nested = col == .list or col == .@"struct";
+    if (f.len > 0 and !(nested and nan == .as_null)) {
         if (try intsWithMissing(a, col, f.len)) |xs| return keys.factorizeInts(a, xs);
         if (try plainTexts(a, col, f.len)) |xs| return keys.factorizeTexts(a, xs);
         if (try categoricalCodes(a, col, f.len)) |xs| return keys.factorizeInts(a, xs);
         if (try structFactors(a, col, f.len)) |fz| return fz;
     }
-    return keys.factorize(a, try keyRows(a, f, &.{ci}), &pos_zero, .own);
+    return keys.factorize(a, try keyRows(a, f, &.{ci}), &pos_zero, nan);
 }
 
 /// A struct key column as its fields' factors combined (with the struct's own null as one more
@@ -461,12 +468,16 @@ fn structFactors(a: std.mem.Allocator, col: ColumnData, rows: usize) Error!?keys
 
 /// Dense group ids, first-seen order, as `keys.factorizeMany` gives a row verb.
 pub fn factorKeys(a: std.mem.Allocator, f: Frame, idxs: []const usize) Error!keys.Factors {
-    if (idxs.len == 0) return keys.factorize(a, try keyRows(a, f, idxs), idxs, .own);
-    const first = try factorColumn(a, f, idxs[0]);
+    return factorKeysMode(a, f, idxs, .own);
+}
+
+fn factorKeysMode(a: std.mem.Allocator, f: Frame, idxs: []const usize, nan: keys.Nan) Error!keys.Factors {
+    if (idxs.len == 0) return keys.factorize(a, try keyRows(a, f, idxs), idxs, nan);
+    const first = try factorColumnMode(a, f, idxs[0], nan);
     if (idxs.len == 1) return first;
     const more = try a.alloc(keys.Factors, idxs.len - 1);
     defer a.free(more);
-    for (more, idxs[1..]) |*m, ci| m.* = try factorColumn(a, f, ci);
+    for (more, idxs[1..]) |*m, ci| m.* = try factorColumnMode(a, f, ci, nan);
     return keys.combine(a, first.ids, first.groups(), more);
 }
 
@@ -540,7 +551,7 @@ pub fn nanAsNullAll(a: std.mem.Allocator, f: Frame) Error!Frame {
 /// `factorKeys` with pandas' key rule when `nan_is_missing`: a NaN and a null are one key.
 pub fn factorKeysIn(a: std.mem.Allocator, f: Frame, idxs: []const usize, nan_is_missing: bool) Error!keys.Factors {
     if (!nan_is_missing) return factorKeys(a, f, idxs);
-    return factorKeys(a, try nanAsNull(a, f, idxs), idxs);
+    return factorKeysMode(a, try nanAsNull(a, f, idxs), idxs, .as_null);
 }
 
 // ── distinct ────────────────────────────────────────────────────────────────
@@ -730,7 +741,9 @@ fn aggregateImpl(a: std.mem.Allocator, f: Frame, spec: sp.AggregateSpec, typed: 
     for (spec.aggs, sidx) |ag, *ci| ci.* = try mustIndex(f, ag.src);
     const rate_idx: ?usize = if (spec.fx) |fx| try mustIndex(f, fx.rate_col) else null;
 
-    const fac = try factorKeysIn(a, f, gidx, spec.nan_is_missing);
+    // pandas' view: the group columns come back with a null where the input held a NaN (one key, spelled null).
+    const kf = if (spec.nan_is_missing) try nanAsNull(a, f, gidx) else f;
+    const fac = if (spec.nan_is_missing) try factorKeysMode(a, kf, gidx, .as_null) else try factorKeys(a, f, gidx);
     const n = fac.groups();
     try core.aggregateCellsWithin(n, spec.aggs.len);
 
@@ -756,7 +769,7 @@ fn aggregateImpl(a: std.mem.Allocator, f: Frame, spec: sp.AggregateSpec, typed: 
     try keys.uniqueNames(a, cols);
 
     const data = try a.alloc(ColumnData, cols.len);
-    for (gidx, data[0..gidx.len]) |ci, *d| d.* = try take(a, colOf(f, ci), fac.firsts, false);
+    for (gidx, data[0..gidx.len]) |ci, *d| d.* = try take(a, colOf(kf, ci), fac.firsts, false);
     for (spec.aggs, sidx, data[gidx.len..], 0..) |ag, ci, *d, ai| {
         const cells = try a.alloc(Value, n);
         const sink: core.Sink = .{ .cells = cells, .stride = 1, .offset = 0 };
@@ -764,7 +777,7 @@ fn aggregateImpl(a: std.mem.Allocator, f: Frame, spec: sp.AggregateSpec, typed: 
         const clean = if (rate_idx == null and !spec.nan_is_missing and core.cleanFn(ag.func)) try cleanValues(a, colOf(f, ci), f.len) else null;
         const opts: core.Opts = .{ .q = ag.q, .ddof = ag.ddof, .interp = ag.interpolation, .nan_is_missing = spec.nan_is_missing };
         if (typed and rate_idx == null and !(spec.nan_is_missing and ag.func == .count) and (ag.func == .count or ag.func == .size) and
-            countFromIds(colOf(f, ci), fac.ids, ag.func == .size, spec.skip_na, cells))
+            countFromIds(colOf(f, ci), fac.ids, ag.func == .size, true, cells))
         {
             // counted from the ids
         } else if (clean) |vals| {
@@ -1426,7 +1439,8 @@ fn joinImpl(a: std.mem.Allocator, left_in: Frame, right_in: Frame, spec_in: sp.J
         left = try nanAsNull(a, left, lk);
         right = try nanAsNull(a, right, rk);
     }
-    const skip_null = spec.null_keys == .no_match;
+    // pandas' view (`nan_is_missing`) is pandas' join too: its one missing key matches itself.
+    const skip_null = !(spec.nulls_equal or spec.nan_is_missing);
 
     if (spec.validate != .none) {
         const need_left = spec.validate == .one_to_one or spec.validate == .one_to_many;
@@ -1731,7 +1745,7 @@ fn subsetIdxs(a: std.mem.Allocator, f: Frame, subset: []const []const u8) Error!
     return idxs;
 }
 
-/// Drop the rows with a missing cell (null, or a NaN float) in `subset` (pandas
+/// Drop the rows with a missing cell (a null; a NaN float too with `nan_is_missing`) in `subset` (pandas
 /// `dropna`, polars `drop_nulls`); `how = .all` drops only a row missing in all of them,
 /// `thresh` keeps a row with at least that many present cells (pandas `thresh`).
 pub fn dropna(a: std.mem.Allocator, f: Frame, spec: sp.DropNaSpec) Error!Frame {
@@ -1841,7 +1855,7 @@ fn sortKeyColumn(a: std.mem.Allocator, f: Frame, ci: usize, dir: sp.SortDir, out
 const MissingPos = @FieldType(sp.SortSpec, "missing");
 
 /// Stable sort by `key`/`dir`, ties broken by `then_by` in order (pandas
-/// `sort_values`, polars `sort`); `missing` places null and NaN. LSD over the key
+/// `sort_values`, polars `sort`); `missing` places the nulls (the NaNs too with `nan_is_missing`). LSD over the key
 /// columns: a radix pass per key, and one for its missing cells where there are any.
 pub fn sort(a: std.mem.Allocator, f: Frame, spec: sp.SortSpec) Error!Frame {
     return sortImpl(a, f, spec, true);
@@ -2102,7 +2116,7 @@ fn pivotImpl(a: std.mem.Allocator, f_in: Frame, spec: sp.PivotSpec, typed: bool)
     const tmp = try a.alloc(Value, n_cells);
     defer a.free(tmp);
     const sink: core.Sink = .{ .cells = tmp, .stride = 1, .offset = 0 };
-    const opts: core.Opts = .{ .q = spec.q, .nan_is_missing = spec.nan_is_missing };
+    const opts: core.Opts = .{ .q = spec.q, .interp = spec.interpolation, .nan_is_missing = spec.nan_is_missing };
     const clean = if (typed and core.cleanFn(spec.agg)) try cleanValues(a, colOf(f, vi), f.len) else null;
     const Acc = struct {
         a: std.mem.Allocator,
@@ -2261,7 +2275,7 @@ pub fn rename(a: std.mem.Allocator, f: Frame, renames: []const sp.Rename) sp.Col
     return .{ .columns = cols, .data = data, .len = f.len };
 }
 
-/// Write `spec.value` into every missing cell (null, NaN) of `subset`, or each of
+/// Write `spec.value` into every missing cell (a null; a NaN too with `nan_is_missing`) of `subset`, or each of
 /// `per_column`'s values into its column (pandas `fillna`, polars `fill_null` +
 /// `fill_nan`), at most `limit` cells per column (pandas `limit`). A column with nothing
 /// missing is shared.

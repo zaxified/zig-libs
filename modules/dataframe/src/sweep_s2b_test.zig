@@ -553,7 +553,7 @@ test "aggregate, pivot, join, concat and the structure verbs over extreme frames
             .{ .on = "k", .how = .inner },
             .{ .on = "k", .how = .left, .indicator = "ind", .sort = true },
             .{ .on = "k", .how = .right, .coalesce_keys = true, .left_suffix = "_l", .keep_right_keys = true },
-            .{ .on = "k", .how = .full, .indicator = "ind", .sort = true, .null_keys = .no_match },
+            .{ .on = "k", .how = .full, .indicator = "ind", .sort = true, .nulls_equal = false },
             .{ .on = "k", .how = .semi, .validate = .one_to_one },
             .{ .on = "k", .how = .anti, .validate = .many_to_one },
             .{ .how = .cross, .suffix = "_r" },

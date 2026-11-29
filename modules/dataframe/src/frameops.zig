@@ -193,6 +193,11 @@ fn resultCell(a: std.mem.Allocator, op: ex.Binary, l: Value, r: Value, t: ?Colum
     if (overflow == .wrap) if (t) |w| if (dtype.isInteger(w)) if (exactInt(op, l, r)) |x| {
         return dtype.wrapInt(x, w);
     };
+    // `widen`: the declared type holds every in-range result exactly (UInt32 * UInt32 is a UInt64 past Int64's top, which
+    // the i64 arithmetic of `binary` cannot say); a result past even that (Int64 has no wider type) is null.
+    if (overflow == .widen) if (t) |w| if (dtype.isInteger(w)) if (exactInt(op, l, r)) |x| {
+        return dtype.fitInt(x, w) orelse .null;
+    };
     return binary(a, op, l, r);
 }
 
@@ -1321,7 +1326,7 @@ pub fn upsample(a: std.mem.Allocator, f: Frame, spec: UpsampleSpec) Error!Frame 
     const rcols = try a.dupe(Column, f.columns);
     rcols[ti].name = "\x00time";
     const right: Frame = .{ .columns = rcols, .data = f.data, .len = f.len };
-    const j = try verbs.joinChecked(a, g, right, .{ .on = f.columns[ti].name, .right_on = &.{"\x00time"}, .how = .left, .null_keys = .no_match });
+    const j = try verbs.joinChecked(a, g, right, .{ .on = f.columns[ti].name, .right_on = &.{"\x00time"}, .how = .left, .nulls_equal = false });
     const names = try a.alloc([]const u8, f.columns.len);
     for (names, f.columns) |*n, c| n.* = c.name;
     return verbs.select(a, j, names);

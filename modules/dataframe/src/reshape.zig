@@ -684,7 +684,7 @@ pub fn scatter(a: std.mem.Allocator, f: Frame, spec: ScatterSpec) Error!Frame {
 }
 
 /// polars `drop_nans`: drop the rows with a NaN float in `subset` (empty = every
-/// column); a null is kept (`dropna` drops both).
+/// column); a null is kept (`dropna` with `nan_is_missing` drops both).
 pub fn dropNans(a: std.mem.Allocator, f: Frame, subset: []const []const u8) Error!Frame {
     try checkRows(f);
     const idxs: []const usize = if (subset.len == 0) blk: {

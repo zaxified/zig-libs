@@ -1440,7 +1440,7 @@ test "mutation 2026-11-28: a full join of two categoricals of one dictionary: 65
     // a null key on the left (null keys do not match) beside a right-only row: the null stays null.
     const ln = try df.readCsv(a, "c\nNA\n", .{ .enums = &decl, .null_values = &df.pandas_na_values }); // `NA` a null: pandas' list, explicit
     const r1 = try df.readCsv(a, "c\nk1\n", .{ .enums = &decl });
-    const jn = try df.join(a, ln, r1, .{ .on = "c", .how = .full, .coalesce_keys = true, .null_keys = .no_match });
+    const jn = try df.join(a, ln, r1, .{ .on = "c", .how = .full, .coalesce_keys = true, .nulls_equal = false });
     try testing.expectEqual(@as(usize, 2), jn.len);
     try testing.expect(cell(jn, 0, 0) == .null);
     try testing.expectEqualStrings("k1", cell(jn, 0, 1).text);

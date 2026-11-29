@@ -331,7 +331,7 @@ pub const FillNullSpec = struct {
     nan_is_missing: bool = false,
 };
 
-/// Fill the missing cells (null, NaN) of `subset` by a strategy (polars
+/// Fill the missing cells (null; a NaN too with `nan_is_missing`) of `subset` by a strategy (polars
 /// `fill_null(strategy=...)`, pandas `ffill`/`bfill`/`fillna(df.mean())`). A column
 /// with nothing to fill, or nothing to fill it with, is shared. `mean`, `min`, `max`
 /// read only the numbers of a column (`min`/`max` any kind for text); `mean` of a timestamp,
@@ -415,8 +415,9 @@ fn fillNullImpl(a: std.mem.Allocator, f_in: Frame, spec: FillNullSpec, typed: bo
                         if (n == 0 or f.columns[ci].type == .bool) break :blk .null;
                         const m = s / @as(f64, @floatFromInt(n));
                         // The mean of instants, spans or times of day is one of them (pandas): the column keeps its type.
+                        // A NaN or infinite mean (a NaN is a value, polars) has no instant: nothing to fill with.
                         switch (f.columns[ci].type) {
-                            .timestamp, .duration, .time => break :blk .{ .int = @intFromFloat(@trunc(m)) },
+                            .timestamp, .duration, .time => break :blk if (Value.floatToInt(i64, @trunc(m))) |i| .{ .int = i } else .null,
                             else => {},
                         }
                         // An int column stays int, the mean cut toward zero (polars: the
@@ -814,6 +815,7 @@ pub const TopKSpec = struct {
 /// The `n` best rows by several keys, best first; a row with a null key is never
 /// chosen (polars `top_k_by`). A NaN is the greatest value, so it comes first with `largest`.
 pub fn topK(a: std.mem.Allocator, f: Frame, spec: TopKSpec) Error!Frame {
+    if (spec.by.len == 0) return error.NoSuchColumn; // before the pandas view reads (every column of) the frame
     return topKImpl(a, try verbs.pandasView(a, f, spec.nan_is_missing, spec.by), spec, true);
 }
 

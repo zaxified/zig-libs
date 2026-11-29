@@ -94,10 +94,13 @@ test "dropna, fillna, distinct, join and sort treat a NaN as the missing cell wi
     try testing.expect(s.cell(3, "x").? == .null);
     const sp = try df.sort(a, f, .{ .key = "x", .missing = .last, .nan_is_missing = true });
     try testing.expectEqual(@as(f64, 4), sp.cell(1, "x").?.float);
-    // join: a NaN key matches a NaN key under both; with the option it also matches a null key.
+    // join: a null key matches nothing by default (polars) and a null key with `nulls_equal`; with the option a NaN
+    // key is a null key too (pandas' one missing key matches itself): the null and the NaN row both match.
     const right = try st.mk(a, &.{ .{ .name = "x", .type = .float }, .{ .name = "r", .type = .int } }, &.{&.{ .null, .{ .int = 9 } }});
     const j = try df.join(a, f, right, .{ .on = "x", .how = .inner });
-    try testing.expectEqual(@as(usize, 1), j.len);
+    try testing.expectEqual(@as(usize, 0), j.len);
+    const jn = try df.join(a, f, right, .{ .on = "x", .how = .inner, .nulls_equal = true });
+    try testing.expectEqual(@as(usize, 1), jn.len);
     const jp = try df.join(a, f, right, .{ .on = "x", .how = .inner, .nan_is_missing = true });
     try testing.expectEqual(@as(usize, 2), jp.len);
 }

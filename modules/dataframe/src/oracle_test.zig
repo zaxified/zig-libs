@@ -264,7 +264,7 @@ fn runCase(a: std.mem.Allocator, c: J, tables: std.json.ObjectMap) !Frame {
             .on = "",
             .right_on = try strs(a, s.object.get("right_on")),
             .suffix = if (jopt(s, "suffix")) |x| x.string else null,
-            .null_keys = if (jopt(s, "null_keys")) |x| (if (eq(u8, x.string, "match")) .match else .no_match) else .match,
+            .nulls_equal = if (jopt(s, "null_keys")) |x| eq(u8, x.string, "match") else true,
             .coalesce_keys = jbool(s, "coalesce", false),
         });
     }

@@ -577,11 +577,10 @@ test "fixed array: A6 filter, group keys, distinct, join keys, value counts on a
     // join on the array key: (1,[1,1]) twice on each side is four rows, plus (3,[2,1]) and (None,[0,9])
     const side = try df.select(a, f, &.{"a"});
     const j = try df.join(a, f, side, .{ .on = "a", .how = .inner });
-    // (polars joins no null key; a null array row matches the other one here, as a null key of
-    // any type does in this module, so seven rows)
-    try testing.expectEqual(@as(usize, 7), j.len);
-    const jn = try df.join(a, f, side, .{ .on = "a", .how = .inner, .null_keys = .no_match });
-    try testing.expectEqual(@as(usize, 6), jn.len); // polars: no null key joins
+    // (polars joins no null key: six rows; with `nulls_equal` (pandas) the null array row matches the other one: seven)
+    try testing.expectEqual(@as(usize, 6), j.len);
+    const jn = try df.join(a, f, side, .{ .on = "a", .how = .inner, .nulls_equal = true });
+    try testing.expectEqual(@as(usize, 7), jn.len);
     try keptArray(j);
     const vc = try df.valueCounts(a, f, .{ .cols = &.{"a"} });
     try testing.expect(fm.arraysConform(vc));

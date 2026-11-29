@@ -614,10 +614,10 @@ fn groupE(x: *Ctx) !Out {
     if (std.mem.startsWith(u8, n, "join_") and !eq(u8, n, "join_validate_unique")) {
         const how: sp.JoinHow = if (std.mem.startsWith(u8, n[5..], "inner")) .inner else if (std.mem.startsWith(u8, n[5..], "left")) .left else .full;
         const ne = std.mem.endsWith(u8, n, "nulls_equal");
-        const r = try verbs.join(a, f, x.frames[1], .{ .on = "k", .how = how, .null_keys = if (ne or pd_mode) .match else .no_match, .coalesce_keys = how == .full, .nan_is_missing = pd_mode });
+        const r = try verbs.join(a, f, x.frames[1], .{ .on = "k", .how = how, .nulls_equal = ne or pd_mode, .coalesce_keys = how == .full, .nan_is_missing = pd_mode });
         return frameOut(a, r);
     }
-    if (eq(u8, n, "join_validate_unique")) return frameOut(a, try verbs.join(a, f, x.frames[1], .{ .on = "k", .how = .inner, .validate = .one_to_one, .null_keys = if (pd_mode) .match else .no_match, .nan_is_missing = pd_mode }));
+    if (eq(u8, n, "join_validate_unique")) return frameOut(a, try verbs.join(a, f, x.frames[1], .{ .on = "k", .how = .inner, .validate = .one_to_one, .nulls_equal = pd_mode, .nan_is_missing = pd_mode }));
     if (std.mem.startsWith(u8, n, "is_in_")) {
         const nan = std.math.nan(f64);
         const vals: []const Value = if (eq(u8, n, "is_in_nan")) &.{.{ .float = nan }} else if (eq(u8, n, "is_in_one_nan")) &.{ .{ .float = 1 }, .{ .float = nan } } else if (eq(u8, n, "is_in_none")) &.{.null} else &.{.{ .float = 1 }};

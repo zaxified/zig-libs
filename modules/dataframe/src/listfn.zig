@@ -20,9 +20,8 @@ const Value = vm.Value;
 pub const Error = error{ OutOfMemory, TooLarge };
 
 /// One `list.*` function. A cell that is not a list (null, or any other kind) gives null.
-/// "Missing" is null or NaN, as in every reduction of this module: the reductions skip
-/// both (polars skips null but lets a NaN through `sum`/`mean`/`std`; pandas' `skipna`
-/// skips NaN too).
+/// "Missing" is a null, as in every reduction of this module: the reductions skip it; a NaN is a value (polars lets it
+/// through `sum`/`mean`/`std`; pandas' `skipna`, `listCellIn` with `nan_is_missing`, skips it too).
 pub const ListOp = union(enum) {
     /// The element count, null elements included (polars `list.len`).
     len,
@@ -687,7 +686,7 @@ pub const SetOp = enum {
 /// (`x.list.set_*(y)`): a null in either cell, or a cell that is not a list, gives null. The
 /// result holds each element once, in the order described at `SetOp`; a null element is a
 /// value like any other (it is in the result once if either side has it where the operation
-/// keeps it), and every missing cell (null, NaN) is that one value.
+/// keeps it), and a NaN is one value equal to itself (polars; keyed `.own`).
 pub fn setCell(a: std.mem.Allocator, x: Value, y: Value, op: SetOp) Error!Value {
     if (x != .list or y != .list) return .null;
     const xl = x.list;

@@ -73,8 +73,8 @@ table model, so the card measures the one path that exists); `dataset`'s private
 
 **Storage follows the cells, not the declared `ColumnType`.** All cells of one `Value` tag
 (or null) get that tag's array; a mix gets `.boxed`, a plain `[]Value`. A null cell holds 0
-in its array and has its bit clear; NaN is a value in storage, but every verb counts it as
-missing (pandas' `isna`). `storage_test.zig` checks, array by array, that `FrameBuilder`
+in its array and has its bit clear; NaN is a value in storage and in every verb (polars'
+rule, § Reference roles); only a null is missing, and pandas' `isna` view is the `nan_is_missing` option. `storage_test.zig` checks, array by array, that `FrameBuilder`
 and `columnFromCells` build exactly what `dataset.Frame.fromDataset` builds.
 
 **Categorical and duration columns (rows 100, 101; tests in
@@ -221,7 +221,7 @@ column has, or that repeat each other: `DuplicateColumn` (polars `DuplicateError
 `precision` is read only with `interval_labels`, as pandas' `labels` over `precision`); `describeWith` that selects no column:
 `BadArgument` (pandas `ValueError`); `join` with an `indicator` that names a result column: `DuplicateColumn` (pandas raises);
 `join` `validate` on `how = .cross` counts the single constant key (a side is unique with at most one row), and under
-`null_keys = .no_match` a row with a missing key part cannot repeat a key; `interpolate` of a text, bool, categorical, binary or
+the default `nulls_equal = false` a row with a null key part cannot repeat a key; `interpolate` of a text, bool, categorical, binary or
 nested column, `scatter` of a value of another kind than the column's, `pivotMany` with more `aggs` than `values`, `binIntervals`
 with a float breakpoint on an instant or duration column or a bin count over an infinite extreme, `writeJsonOpts` with
 `double_precision` past 15 (pandas' limit): `BadArgument` / `BadEdges` / `BadOptions`; `window` `transform` with a `mapping`,
@@ -296,7 +296,7 @@ digit is lost; a caller who wants a float asks with `types`), and `writeJson` ke
 (unambiguous and zone-explicit, where pandas' epoch milliseconds lose the type and polars' form drops the zone).
 
 **`writeCsv(a, w, frame, CsvWriteOptions)`** writes pandas' spelling: floats as Python's `repr`
-(`1.0`, `1e-05`, `inf`; NaN is the null text), bools `True`/`False` (`true_text`, `false_text`),
+(`1.0`, `1e-05`, `inf`; NaN is written `NaN`, the null text is for a null; `nan_is_missing` writes it as the null text), bools `True`/`False` (`true_text`, `false_text`),
 dates as ISO text, timestamps `YYYY-MM-DD HH:MM:SS` with a 3- or 6-digit fraction on every cell
 of a column when one cell has a fraction (pandas), decimals exact, `\n` line ends (`line_terminator`),
 `float_precision` rounding the exact binary value as `%.Nf` does (`2.675` to two digits is
@@ -475,8 +475,8 @@ matters"; each was asked of the engines first (`tools/oracle2i.py`, 231 cases, r
   integer arithmetic); rank cuts are at `round(r * n)` positions in stable sorted order (a count: near-equal bins,
   the remainder to the first ones), so equal values can split; derived equal-width breakpoints of an int-like
   column are rounded to the side that keeps the bins' integers those of the exact ones (up for `[a, b)`, down
-  for `(a, b]`). Differences: NaN is missing (this module's one rule) and gets no bin, polars bins it last
-  and counts it; the bin count is capped at `max_bins` (2^20, `error.TooLarge`); columns are `int`, `float`,
+  for `(a, b]`). A NaN is the greatest value as in polars (the last bin; the quantile and rank cuts count it; the range of a
+  bin count leaves it out), a null has no bin; `nan_is_missing` (pandas' view) gives a NaN no bin and no count. Differences: the bin count is capped at `max_bins` (2^20, `error.TooLarge`); columns are `int`, `float`,
   `timestamp`, `duration`, `date`, `text` (quantiles and a count: numeric only), others `error.NotOrderable`;
   `error.BadEdges` for decreasing breakpoints or fractions, fractions outside [0, 1], a count of 0, and
   `error.BadLabels` for a label count that is not the bin count or a repeated label.
@@ -515,8 +515,8 @@ a frame of all eight widths)). Design in one place: `src/dtype.zig` (predicates,
   its digits; type names in `info`/`show_dtypes` are polars' short ones (`i8` … `u64`, `f32`).
 - **Differences kept, each with its reason in the replay's `known` list:** an integer result outside its type is
   **null** (both engines wrap; the module's Int64 rule before W11); Int64 or a narrower signed type with UInt64
-  meets in **Float64** (polars Int128, which this module does not have; pandas float64); NaN stays missing (a NaN
-  cast is null); `readJson` reads a typed cell as `readCsv` reads its text (polars' `read_json` casts leniently);
+  meets in **Float64** (polars Int128, which this module does not have; pandas float64); a NaN is a value in a cast
+  (the replay's `known` list names where it differs); `readJson` reads a typed cell as `readCsv` reads its text (polars' `read_json` casts leniently);
   joins accept keys of any two numeric types by exact value (polars refuses Int64 with Float64), the key keeping the
   left type and widening to the supertype when a right-only key does not fit it; `n_unique`/counts stay Int64 (polars
   UInt32); Float32 aggregates add in f64 and round once (within one f32 ulp of polars); the bin verbs give Int64/Float64
@@ -696,6 +696,9 @@ inconsistent the module is inconsistent the same way:
 - `corr`, `cov`: a null leaves its row out of the pair, a NaN makes the pair NaN.
 - `replace_strict`: a NaN key matches a NaN cell and a null key a null cell; a null no key maps takes `default`.
 - `first`/`last` of `aggregate` with `skip_na = true` skip nulls (pandas' skipna); polars' return the cell as it is (`skip_na = false`, the default).
+- `aggregate`: every function but `first`/`last` leaves a null cell out whatever `skip_na` says (`mean([1, null])` is 1, `count` counts the non-null cells, `min` ignores a null, an all-null group has `mean`/`min` null and `sum` 0); `skip_na` is pandas' skipna for `first`/`last` and, with `nan_is_missing`, `skip_na = false` makes a missing cell poison the group's result (pandas `skipna=False`).
+- `binIntervals`/`binQuantiles`/`binRanks`: a NaN is the greatest value and falls in the last bin (the quantile and rank cuts count it; the range of a bin count leaves it out); a null has no bin. `nan_is_missing`: a NaN has no bin, as a null.
+- `window` with `nan_is_missing` reads the value, partition, order and second-series columns as pandas does; `times_col` and `weights` (`rolling_time`, `ewm_by`, weighted windows) are left as they are (a NaN there stays a value).
 - CSV reading: the default null marker is the empty field only; a float column is inferred from digits, `NaN`, `inf`, `+inf` and `-inf`
   (`nan`, `-nan`, `Infinity`... make it text); a column declared float reads every spelling and refuses `NA`. CSV writing: a NaN is
   `NaN`, a null is `null_text` (an empty line in a one-column file), a bool `true`/`false`; `render.format` prints `true`/`false`, the
@@ -916,7 +919,7 @@ values); always float (pandas); a missing row null. `rolling_corr`/`rolling_cov`
 `rolling_corr`/`rolling_cov`): the window's pairwise-complete rows, then `corr.zig`'s two-pass
 `pearson`/`comoment` (shared with `corr`/`cov`, not copied), `cov` over `n - ddof` and null at
 `n <= ddof`, a side with no spread a NaN correlation (pandas). `min_periods` null = the window
-(pandas), 1 for an expanding window; a null, NaN or non-numeric cell does not count. The values
+(pandas), 1 for an expanding window; a null or non-numeric cell does not count (a NaN is a value: the pair's result is NaN, as `corr`; with `nan_is_missing` it does not count). The values
 are pandas' documented examples (`Rolling.rank`, `Expanding.rank`) and hand-worked windows.
 
 ### Windows and dynamic groups (wave W5; survey rows 26, 29, 25, 33, 71)
@@ -1010,9 +1013,8 @@ element; `unique` changes the length and is accepted only as the whole body (pol
 another length). A body made only of aggregates gives a one-element list, for an empty list too (polars: sum `[0]`,
 mean `[null]`); in `list_filter` a scalar predicate keeps all or none. Each node's result is computed once per list,
 in the list's arena, under the same budget; outside an element scope the arm is `error.BadExpr`. The kernels are the
-`list` and window ones (`window.cellVector`, `core.quantileInterp`). Kept differences: a NaN is a missing cell, as
-everywhere in this module (polars keeps it, so its sum is NaN); `quantile` defaults to `linear` (pandas; polars
-`nearest`); a sum of text is null (polars raises); ranks and counts are Int64 (polars UInt32).
+`list` and window ones (`window.cellVector`, `core.quantileInterp`). Kept differences: a NaN is a value as everywhere in this module
+(its sum is NaN, polars'; `nan_is_missing` skips it); `quantile` defaults to polars' `nearest` (pandas' `linear` is asked for); a sum of text is null (polars raises); ranks and counts are Int64 (polars UInt32).
 `list.agg(pl.element().sum())` is still also a `list` reduction (`ListOp.sum`, `mean`, `min`, ...) of the
 `list_eval` (oracle case `list-agg_sum`). `.col` inside a body is
 `error.NoSuchColumn`, `.element` outside one `error.BadExpr`. Frame verbs: `explodeAll` (every list column,
@@ -1196,8 +1198,8 @@ block of 2 MiB or more (`src/frame.zig`).
   where polars computes in Float64), a NaN fitted into a float type turned null, and `Expr.cast` of a nested value to
   text wrote instants as microseconds (plus `concat_list` declaring no element type for a column part). Open
   questions left with the owner: an Int8 `declared` sum whose every cell overflows becomes Float64 (pandas wraps,
-  polars errors); the JSON writer can overshoot `max_indent_bytes` by one token; `coalesce` treats NaN as missing
-  (pandas' view; polars keeps NaN as a value).
+  polars errors); the JSON writer can overshoot `max_indent_bytes` by one token; `coalesce` keeps a NaN as a value
+  (polars; `Assign.nan_is_missing` treats it as missing, pandas).
 - **ctgrind:** none, the module holds table data and no secret.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 
@@ -1320,6 +1322,7 @@ the end cell with 0).
 
 ## Backlog / deferred
 
+- *FX1 review (2026-11-29), deferred:* the window `quantile` (`rolling`, `expanding`, `transform` over a window) still interpolates `linear`, polars' `rolling_quantile` defaults to `nearest`; `WinFn.quantile` has no interpolation field yet (needs one on `Rolling`/`expanding` and the `winStat` call).
 - **NaN/null semantics to polars (owner 2026-11-29): defaults and the `nan_is_missing` options landed** (§ Reference roles). Left: the option on `pivotMany`, `pivotKeys`, `joinAsof`, `joinWhere`, `mergeOrdered`, `resample`, `groupByDynamic`, `upsample`, `cast`, `concat_str`, the JSON writers and `render`; polars APIs the replay needs (a mode returning every value, polars' 1-based `cum_count`, the box-table repr); a blank line as a null row in `readCsv` (csvstream backlog); the 64 pandas-side known entries in `src/oracle_nan_test.zig` (pandas raising where the module answers null, `ewm` over a missing row, Python-repr names in pivot/dummies, …). Under `nan_is_missing` the columns a verb reads come back with a null where the input held a NaN (pandas has one missing value; the module spells it null).
 
 Open items only; everything here is LOW unless marked, and none is a known wrong answer without a refusal or a note in the sections above.

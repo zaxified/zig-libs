@@ -107,7 +107,7 @@ pub fn accumulate(
     skip: bool,
     out: Sink,
 ) Error!void {
-    try accumulateSkipping(a, rows, ids, n, ci, rate_idx, func, o, skip, out);
+    try accumulateSkipping(a, rows, ids, n, ci, rate_idx, func, o, effSkip(func, skip), out);
     // pandas `skipna=False`: one missing cell (a null, or a NaN: one thing there) makes the group's result NaN.
     if (o.nan_is_missing and !skip and poisons(func)) {
         const bad = try a.alloc(bool, n);
@@ -116,6 +116,16 @@ pub fn accumulate(
         for (rows, ids) |r, g| bad[g] = bad[g] or keys.isNa(r[ci]);
         for (bad, 0..) |b, g| if (b) out.set(g, .{ .float = std.math.nan(f64) });
     }
+}
+
+/// polars (SPEC § Reference roles): every aggregation but `first`/`last` leaves a null cell out (`mean([1, null])` is 1,
+/// `count` counts the non-null cells, `min` ignores the null) whatever `skip_na` says; `first`/`last` return the cell as
+/// it is unless `skip_na` (pandas' `skipna`) asks for the first/last non-missing one.
+pub fn effSkip(func: AggFn, skip: bool) bool {
+    return switch (func) {
+        .first, .last => skip,
+        else => true,
+    };
 }
 
 fn poisons(func: AggFn) bool {
@@ -275,7 +285,7 @@ fn accumulateSkipping(
 pub const Opts = struct {
     q: f64 = 0.5,
     ddof: u32 = 1,
-    interp: spec.Interpolation = .linear,
+    interp: spec.Interpolation = .nearest,
     /// pandas' view (`AggregateSpec.nan_is_missing`): a NaN is a missing cell, skipped like a null.
     nan_is_missing: bool = false,
 };
@@ -539,7 +549,7 @@ fn quantileSorted(xs: []f64, q: f64, interp: spec.Interpolation) Value {
             break :blk if (c < 1) 0 else @min(@as(usize, @intFromFloat(c)) - 1, last);
         },
         .midpoint => return if (hi_i == lo) .{ .float = xs[lo] } else .{ .float = (xs[lo] + xs[hi_i]) / 2 },
-        .linear => return if (frac == 0 or lo + 1 >= xs.len) .{ .float = xs[lo] } else .{ .float = xs[lo] + frac * (xs[lo + 1] - xs[lo]) },
+        .linear => return if (frac == 0 or lo + 1 >= xs.len) .{ .float = xs[lo] } else .{ .float = lerp(xs[lo], xs[lo + 1], frac) },
     };
     return .{ .float = xs[pick] };
 }
@@ -547,6 +557,13 @@ fn quantileSorted(xs: []f64, q: f64, interp: spec.Interpolation) Value {
 fn nanLast(_: void, a: f64, b: f64) bool {
     if (std.math.isNan(a)) return false;
     return std.math.isNan(b) or a < b;
+}
+
+/// `lo + frac * (hi - lo)`, and an infinite neighbour gives that infinity (inf - inf and -inf + inf are NaN).
+fn lerp(lo: f64, hi: f64, frac: f64) f64 {
+    if (lo == hi) return lo;
+    const v = lo + frac * (hi - lo);
+    return if (std.math.isNan(v)) lo * (1 - frac) + hi * frac else v;
 }
 
 fn quantileLinear(xs: []f64, q: f64) Value {
@@ -558,7 +575,7 @@ fn quantileLinear(xs: []f64, q: f64) Value {
     if (frac == 0 or lo + 1 >= xs.len) return .{ .float = xs[lo] };
     var hi = xs[lo + 1];
     for (xs[lo + 2 ..]) |x| hi = @min(hi, x);
-    return .{ .float = xs[lo] + frac * (hi - xs[lo]) };
+    return .{ .float = lerp(xs[lo], hi, frac) };
 }
 
 /// `error.TooLarge` once `groups x aggs` exceeds `max_aggregate_cells`.
