@@ -631,13 +631,16 @@ const Count = struct {
     }
 };
 
-test "mapElements: skip_missing skips a NaN as it skips a null (mut 20332)" {
+test "mapElements: skip_missing skips a null and hands a NaN over (polars skip_nulls; mut 20332)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    // Row 1 is a null, row 2 a NaN: the null is skipped, the NaN is a value and is handed over (polars, SPEC § Reference roles;
+    // no vector for the callback verb).
+    const valid = [_]u64{0b101};
     const f: Frame = .{
         .columns = &.{.{ .name = "x", .type = .float }},
-        .data = &.{.{ .float = .{ .values = &.{ 1.0, std.math.nan(f64), 2.0 } } }},
+        .data = &.{.{ .float = .{ .values = &.{ 1.0, 0.0, std.math.nan(f64) }, .valid = &valid } }},
         .len = 3,
     };
     var c: Count = .{};

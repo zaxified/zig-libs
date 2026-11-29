@@ -79,7 +79,7 @@ test "aggregate: a quantile of an empty group is null for every interpolation (m
     defer arena.deinit();
     const a = arena.allocator();
     const f = try build(a, &.{ .{ .name = "g", .type = .int }, .{ .name = "x", .type = .float } }, &.{
-        &.{ .{ .int = 1 }, .{ .float = std.math.nan(f64) } },
+        &.{ .{ .int = 1 }, .null }, // an empty group is a null (a NaN is a value now: polars, SPEC § Reference roles)
     });
     const r = try df.aggregate(a, f, .{ .group_by = &.{"g"}, .aggs = &.{.{ .src = "x", .out = "q", .func = .quantile, .interpolation = .lower }} });
     try testing.expect(isNull(r.cell(0, "q")));
@@ -539,8 +539,11 @@ test "interpolate: NaN and text cells are interpolated over, the points are sort
     defer arena.deinit();
     const a = arena.allocator();
     const nan = std.math.nan(f64);
-    const r1 = try interp(a, &.{ .{ .float = 1 }, .{ .float = nan }, .{ .float = 3 } }, null, .linear);
+    const r1 = try interp(a, &.{ .{ .float = 1 }, .null, .{ .float = 3 } }, null, .linear);
     try testing.expectEqual(Value{ .float = 2 }, r1.cell(1, "y").?);
+    // A NaN is a known point, not a gap (polars, vector C-interpolate; SPEC § Reference roles): it stays NaN.
+    const r1n = try interp(a, &.{ .{ .float = 1 }, .{ .float = nan }, .{ .float = 3 } }, null, .linear);
+    try testing.expect(std.math.isNan(r1n.cell(1, "y").?.float));
     const r2 = try interp(a, &.{ .{ .float = 1 }, .{ .text = "x" }, .{ .float = 3 } }, null, .linear);
     try testing.expectEqual(Value{ .float = 2 }, r2.cell(1, "y").?);
     const r3 = try interp(a, &.{ .{ .float = 30 }, .{ .float = 10 }, .null }, &.{ 3, 1, 2 }, .linear);

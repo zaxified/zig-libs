@@ -320,6 +320,13 @@ fn fx(vals: []const f64, a: std.mem.Allocator) !Frame {
     return st.mk(a, &.{.{ .name = "x", .type = .float }}, rows);
 }
 
+/// `fx` with nulls (`null` entries).
+fn fxn(vals: []const ?f64, a: std.mem.Allocator) !Frame {
+    const rows = try a.alloc([]const Value, vals.len);
+    for (rows, vals) |*r, v| r.* = try a.dupe(Value, &.{if (v) |x| .{ .float = x } else .null});
+    return st.mk(a, &.{.{ .name = "x", .type = .float }}, rows);
+}
+
 fn ix(vals: []const i64, a: std.mem.Allocator) !Frame {
     const rows = try a.alloc([]const Value, vals.len);
     for (rows, vals) |*r, v| r.* = try a.dupe(Value, &.{.{ .int = v }});
@@ -651,27 +658,27 @@ test "rle: NaN runs, rleId refuses an existing name (mut 10500 10505)" {
     try testing.expectError(error.DuplicateColumn, df.rleId(a, f, "x", "x"));
 }
 
-test "autocorr: a NaN in one of the two series skips the pair; a constant side is null (mut 10522 10525 10526)" {
+test "autocorr: a null in one of the two series skips the pair; a constant side is null (mut 10522 10525 10526)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const nan = std.math.nan(f64);
-    const f = try fx(&.{ 1, 2, nan, 4, 5, 7 }, a);
+    // A NaN here is a value and no vector says what autocorr does with it: the null path is what is asserted (SPEC § Reference roles).
+    const f = try fxn(&.{ 1, 2, null, 4, 5, 7 }, a);
     const r = df.autocorr(series(f), 1).?;
     try testing.expectApproxEqAbs(@as(f64, 0.9862), r, 1e-3);
     try testing.expectEqual(@as(?f64, null), df.autocorr(series(try fx(&.{ 1, 2, 2, 2 }, a)), 1));
     try testing.expectEqual(@as(?f64, null), df.autocorr(series(try fx(&.{ 2, 2, 2, 1 }, a)), 1));
 }
 
-test "entropy: nothing present, a zero sum, a zero term, NaN skipped (mut 10528 10529 10530 10533)" {
+test "entropy: nothing present, a zero sum, a zero term, null skipped (mut 10528 10529 10530 10533)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const nan = std.math.nan(f64);
-    try testing.expectEqual(@as(?f64, null), df.entropy(series(try fx(&.{ nan, nan }, a)), std.math.e, false));
+    // The NaN cases are not asserted: no vector says what entropy does with a NaN (SPEC § Reference roles).
+    try testing.expectEqual(@as(?f64, null), df.entropy(series(try fxn(&.{ null, null }, a)), std.math.e, false));
     try testing.expectEqual(@as(?f64, null), df.entropy(series(try fx(&.{ 0, 0 }, a)), std.math.e, true));
     try testing.expectEqual(@as(f64, 0), df.entropy(series(try fx(&.{ 0, 1 }, a)), std.math.e, true).?);
-    try testing.expectApproxEqAbs(@as(f64, @log(2.0)), df.entropy(series(try fx(&.{ 1, nan, 1 }, a)), std.math.e, true).?, 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, @log(2.0)), df.entropy(series(try fxn(&.{ 1, null, 1 }, a)), std.math.e, true).?, 1e-12);
 }
 
 test "nanExtreme: NaN wins, text has no extreme, ties keep the first (mut 10534 10535 10536 10537)" {
@@ -691,11 +698,11 @@ test "firstValid, lastValid, asofIndex, extendConstant at their edges (mut 10545
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const nan = std.math.nan(f64);
     const lead = try st.mk(a, &.{.{ .name = "x", .type = .int }}, &.{ &.{.{ .int = 7 }}, &.{.null}, &.{.null} });
     try testing.expectEqual(@as(?usize, 0), df.lastValid(series(lead)));
     try testing.expectEqual(@as(?usize, 0), df.firstValid(series(lead)));
-    try testing.expectEqual(@as(?usize, null), df.asofIndex(series(try fx(&.{ 1, 2, 3 }, a)), .{ .float = nan }));
+    // A null `v` finds nothing (a NaN `v` is searchable now, sorted last; no vector pins asof, so it is not asserted).
+    try testing.expectEqual(@as(?usize, null), df.asofIndex(series(try fx(&.{ 1, 2, 3 }, a)), .null));
     const nulls_first = try st.mk(a, &.{.{ .name = "x", .type = .int }}, &.{ &.{.null}, &.{.null}, &.{.null}, &.{.{ .int = 1 }}, &.{.{ .int = 2 }} });
     try testing.expectEqual(@as(?usize, 4), df.asofIndex(series(nulls_first), .{ .int = 5 }));
     try testing.expectEqual(@as(?usize, 2), df.asofIndex(series(try ix(&.{ 1, 2, 2, 3 }, a)), .{ .int = 2 }));

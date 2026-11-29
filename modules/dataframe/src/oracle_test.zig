@@ -25,6 +25,13 @@ const vectors = @embedFile("oracle_vectors.json");
 /// A case listed here must still DIFFER, or the entry is stale and the test fails.
 const known = [_]struct { id: []const u8, why: []const u8, always: bool = true }{
     .{ .id = "-cast-text-int", .why = "text \"1e2\" to int: a whole number here (and pandas' to_numeric), null in polars. Not every seed draws it", .always = false },
+    // The module now follows polars (SPEC § Reference roles, 2026-11-29); these vectors hold the pandas answer (engine
+    // "pandas"), the polars one is in oracle_nan_vectors.json (A-ewm_mean-*, A-sum-*, A-n_unique-*, E-group_by_sum).
+    // Not always: a seed without a null row (ewm), or with the key verbs not yet migrated, can still agree.
+    .{ .id = "-win-ewm-", .why = "ewm on a null row: polars gives null (A-ewm_mean-nullonly), the vector is pandas' running value", .always = false },
+    .{ .id = "-nan-group-sum", .why = "NaN in a group sum propagates (A-sum-*), NaN and null are two keys (E-group_by_sum); the vector is pandas'", .always = false },
+    .{ .id = "-nan-sum-propagates", .why = "polars skips only null, a NaN propagates (A-sum-mixed); the vector is pandas'", .always = false },
+    .{ .id = "-nan-nunique", .why = "a NaN is a distinct value (A-n_unique-mixed); the vector is pandas' dropna count", .always = false },
 };
 
 /// Deliberate differences in output TYPE from BOTH engines, listed the same way.
@@ -188,6 +195,9 @@ fn runCase(a: std.mem.Allocator, c: J, tables: std.json.ObjectMap) !Frame {
             .out = jstr(x, "out"),
             .func = std.meta.stringToEnum(sp.AggFn, jstr(x, "func")).?,
             .q = if (jopt(x, "q")) |q| jnum(q) else 0.5,
+            // The vectors were asked of both engines with linear interpolation (numpy's/pandas' default); the module's
+            // default is polars' `nearest` (SPEC § Reference roles): linear, explicit.
+            .interpolation = .linear,
         };
         return verbs.aggregate(a, d, .{
             .group_by = try strs(a, s.object.get("by")),

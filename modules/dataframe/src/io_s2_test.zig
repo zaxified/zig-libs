@@ -106,8 +106,8 @@ test "readCsv: null markers, per column markers, na_filter, empty_string_is_null
     try expectNull(f, 1, "a");
     try expectNull(f, 2, "b");
     try expectText(f, 1, "b", "y");
-    // `NA` stays a marker (the pandas default list is kept) and `-` is added.
-    const g = try df.readCsv(a, "a\nNA\n-\n1\n", .{ .extra_null_values = &.{"-"} });
+    // `NA` is a marker in pandas' list (explicit: the default list is polars', the empty field only) and `-` is added.
+    const g = try df.readCsv(a, "a\nNA\n-\n1\n", .{ .null_values = &df.pandas_na_values, .extra_null_values = &.{"-"} });
     try expectNull(g, 0, "a");
     try expectNull(g, 1, "a");
     // na_filter off: nothing is null; a hole makes the column text.
@@ -116,7 +116,7 @@ test "readCsv: null markers, per column markers, na_filter, empty_string_is_null
     try expectText(h, 1, "a", "");
     try expectText(h, 0, "b", "NA");
     // empty_string_is_null off: the empty cell is an empty text, `NA` is still null.
-    const k = try df.readCsv(a, "a,b\nx,NA\n,y\n", .{ .empty_string_is_null = false });
+    const k = try df.readCsv(a, "a,b\nx,NA\n,y\n", .{ .null_values = &df.pandas_na_values, .empty_string_is_null = false });
     try expectText(k, 1, "a", "");
     try expectNull(k, 0, "b");
     try testing.expectError(error.NoSuchColumn, df.readCsv(a, "a\n1\n", .{ .column_null_values = &.{.{ .name = "zz", .values = &.{"x"} }} }));

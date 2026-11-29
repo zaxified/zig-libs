@@ -678,6 +678,26 @@ has no such function, pandas decides. **Performance** is still measured against 
 unchanged. The migration of the existing pandas-semantics verbs to this rule is in progress (§ Backlog, "NaN/null
 semantics"); until it lands, the list below says which engine each verb still follows.
 
+Where polars is inconsistent the module is inconsistent the same way (measured, `src/oracle_nan_vectors.json`). Part P2
+(aggregations, windows, queries, fills, readers and writers):
+
+- `min`, `max`, `arg_min`, `arg_max`, `cum_min`, `cum_max`, horizontal `min`/`max` and `max_by` pass over a NaN while any other value is
+  there (all-NaN gives NaN); `sum`, `mean`, `std`, `var`, `prod`, `cum_sum`, `diff`, `pct_change`, `ewm` and horizontal `sum`/`mean`
+  carry a NaN into their result.
+- `median` and `quantile` sort a NaN last (the greatest value); the edges of `qcut` and the range of `hist` skip it, and `hist` counts it
+  in no bin. `AggCol.interpolation` defaults to polars' `nearest` (`median` is `linear`).
+- `count`, `null_count`, `has_nulls`, `info`'s `non_null` and `first_valid`/`last_valid` treat a NaN as a value: only a null is missing.
+- `ewm` gives a null output row for a null input row (the state moves on); a NaN poisons every later row.
+- `fill_null` strategies, `ffill`/`bfill` carry a NaN on; `fill_null(min/max)` skip it, `fill_null(mean)` of a column with a NaN is NaN;
+  `interpolate` takes a NaN for a known point (a gap next to it fills to NaN).
+- `corr`, `cov`: a null leaves its row out of the pair, a NaN makes the pair NaN.
+- `replace_strict`: a NaN key matches a NaN cell and a null key a null cell; a null no key maps takes `default`.
+- `first`/`last` of `aggregate` with `skip_na = true` skip nulls (pandas' skipna); polars' return the cell as it is (`skip_na = false`).
+- CSV reading: the default null marker is the empty field only; a float column is inferred from digits, `NaN`, `inf`, `+inf` and `-inf`
+  (`nan`, `-nan`, `Infinity`... make it text); a column declared float reads every spelling and refuses `NA`. CSV writing: a NaN is
+  `NaN`, a null is `null_text` (an empty line in a one-column file), a bool `true`/`false`; `render.format` prints `true`/`false`, the
+  glimpse and the pandas-style tables `True`/`False`.
+
 Where pandas and polars disagree the verb says which it follows: missing is null or NaN
 throughout (pandas' `isna`; polars' `null_count` counts null only); `find` is polars'
 (byte offset, null when absent; pandas gives -1 and counts characters); `round` scales

@@ -104,7 +104,8 @@ test "fillNull strategies, limit; dropna thresh; replaceStrict" {
     const pairs: []const df.ReplacePair = &.{ .{ .from = .{ .int = 1 }, .to = .{ .text = "one" } }, .{ .from = .{ .int = 4 }, .to = .{ .text = "four" } } };
     try testing.expectError(error.Unmatched, df.replaceStrict(a, try ints(a, "x", &.{ 1, 2 }), .{ .col = "x", .pairs = pairs }));
     const r = try df.replaceStrict(a, f, .{ .col = "x", .pairs = pairs, .default = .{ .text = "?" }, .type = .text });
-    try expectCol(r, "x", &.{ .{ .text = "one" }, .null, .null, .{ .text = "four" }, .null });
+    // A null that no pair maps takes the default (polars, vector E-replace_strict_nan_null; SPEC § Reference roles).
+    try expectCol(r, "x", &.{ .{ .text = "one" }, .{ .text = "?" }, .{ .text = "?" }, .{ .text = "four" }, .{ .text = "?" } });
     try testing.expectEqual(df.ColumnType.text, r.columns[0].type);
 }
 

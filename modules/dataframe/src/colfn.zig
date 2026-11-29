@@ -78,6 +78,7 @@ pub const max_hist_bins: usize = 1 << 20;
 
 fn numberText(a: std.mem.Allocator, x: f64) std.mem.Allocator.Error![]const u8 {
     // polars labels bins with up to six decimals, trailing zeros trimmed down to one.
+    if (std.math.isNan(x)) return "NaN";
     const t = try a.print("{d:.6}", .{x});
     if (std.mem.findScalar(u8, t, '.') == null) return t;
     var end = t.len;
@@ -104,17 +105,30 @@ pub fn hist(a: std.mem.Allocator, f: Frame, spec: HistSpec) ColfnError!Frame {
         if (spec.bin_count == 0 or spec.bin_count > max_hist_bins) return error.BadArgument;
         var lo: f64 = std.math.inf(f64);
         var hi: f64 = -std.math.inf(f64);
+        var saw_nan = false;
         for (0..f.len) |ri| {
             const v = col.get(ri);
-            if (keys.isMissing(v)) continue;
+            if (keys.isMissingIn(v, false)) continue; // W3: nan_is_missing
             const x = v.asFloat() orelse continue;
+            // polars: a NaN is in no bin and takes no part in the range; a column of nothing else has NaN edges.
+            if (std.math.isNan(x)) {
+                saw_nan = true;
+                continue;
+            }
             lo = @min(lo, x);
             hi = @max(hi, x);
         }
-        if (lo <= hi and !(std.math.isFinite(lo) and std.math.isFinite(hi))) return error.BadArgument;
+        if (lo > hi and saw_nan) {
+            lo = std.math.nan(f64);
+            hi = lo;
+        }
+        const nan_edges = std.math.isNan(lo);
+        if (!nan_edges and lo <= hi and !(std.math.isFinite(lo) and std.math.isFinite(hi))) return error.BadArgument;
         // Finite ends whose distance overflows (-1e308 .. 1e308) would make NaN edges.
-        if (lo <= hi and !std.math.isFinite(hi - lo)) return error.BadArgument;
-        if (lo > hi) {
+        if (!nan_edges and lo <= hi and !std.math.isFinite(hi - lo)) return error.BadArgument;
+        if (nan_edges) {
+            // every edge NaN
+        } else if (lo > hi) {
             lo = 0;
             hi = 1;
         } else if (lo == hi) {
@@ -134,9 +148,9 @@ pub fn hist(a: std.mem.Allocator, f: Frame, spec: HistSpec) ColfnError!Frame {
     @memset(counts, 0);
     for (0..f.len) |ri| {
         const v = col.get(ri);
-        if (keys.isMissing(v)) continue;
+        if (keys.isMissingIn(v, false)) continue; // W3: nan_is_missing
         const x = v.asFloat() orelse continue;
-        if (x < edges[0] or x > edges[nbins]) continue;
+        if (std.math.isNan(x) or x < edges[0] or x > edges[nbins]) continue; // a NaN is in no bin (polars)
         // The first edge at or above x is e[b + 1] for x in (e[b], e[b + 1]]; x == e[0] falls in bin 0.
         var lo: usize = 0;
         var hi: usize = edges.len;

@@ -35,14 +35,15 @@ test "corr: Pearson, perfect and inverse, pairwise-complete rows, text skipped, 
     try testing.expectEqual(@as(usize, 5), r.columns.len);
     try testing.expectEqualStrings("column", r.columns[0].name);
     try testing.expectEqualStrings("z", cell(r, 2, "column").text);
-    try testing.expectEqual(@as(f64, 1), cell(r, 0, "y").float); // rows 0,1,2,4
-    try testing.expectEqual(@as(f64, -1), cell(r, 0, "z").float); // rows 0..3
-    try testing.expectEqual(@as(f64, 1), cell(r, 1, "y").float);
+    // A NaN is a value and poisons its pair (polars, vector A-corr-ab; SPEC § Reference roles); only a null leaves its row out.
+    try testing.expect(std.math.isNan(cell(r, 0, "y").float)); // rows 0..4, y has the NaN
+    try testing.expectEqual(@as(f64, -1), cell(r, 0, "z").float); // rows 0..3 (z null at 4); x, z hold no NaN
+    try testing.expect(std.math.isNan(cell(r, 1, "y").float));
     try testing.expect(std.math.isNan(cell(r, 0, "k").float));
-    // min_periods: y and z share rows 0..2 only.
-    const m = try df.corr(a, f, .{ .cols = &.{ "y", "z" }, .min_periods = 4 });
+    // min_periods: y and z share rows 0..3 (the NaN row counts, z is null at 4); y with itself has all 5.
+    const m = try df.corr(a, f, .{ .cols = &.{ "y", "z" }, .min_periods = 5 });
     try testing.expect(cell(m, 0, "z") == .null);
-    try testing.expectEqual(@as(f64, 1), cell(m, 0, "y").float);
+    try testing.expect(std.math.isNan(cell(m, 0, "y").float));
     try testing.expectError(error.NotNumeric, df.corr(a, f, .{ .cols = &.{"s"} }));
     try testing.expectError(error.NoSuchColumn, df.corr(a, f, .{ .cols = &.{"q"} }));
     try testing.expectError(error.DuplicateColumn, df.corr(a, f, .{ .cols = &.{ "x", "x" } }));

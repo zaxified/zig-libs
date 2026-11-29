@@ -4,8 +4,8 @@
 //! `DataFrame.cov(min_periods=, ddof=)`, polars `DataFrame.corr()`.
 //!
 //! Each pair uses the rows where both cells are present (pandas' pairwise-complete
-//! rule; polars `corr` has no missing values to skip). Missing is null or NaN, the
-//! module's one rule. A pair with fewer than `min_periods` such rows, or none left after
+//! rule). A null is missing and its row is left out of the pair; a NaN is a float value
+//! (polars): a pair holding one is NaN. A pair with fewer than `min_periods` such rows, or none left after
 //! `ddof`, is null; a column with no spread gives a NaN correlation (pandas). The result
 //! is one row per column: a text column `column` with the names (pandas puts them in the
 //! index; this module has none), then one float column per selected column, in order.
@@ -102,14 +102,17 @@ fn matrix(a: std.mem.Allocator, f: Frame, cols_in: []const []const u8, min_perio
     const work = std.math.mul(usize, pairs / 2, f.len) catch return error.TooLarge;
     if (work > max_corr_work) return error.TooLarge;
 
-    // The columns as floats, NaN for a missing cell (the one missing rule).
+    // The columns as floats; `isnull` marks the null cells (a NaN cell stays a NaN value).
     const vals = try a.alloc([]f64, k);
-    for (vals, idx.items) |*v, ci| {
+    const isnull = try a.alloc([]bool, k);
+    for (vals, isnull, idx.items) |*v, *nl, ci| {
         v.* = try a.alloc(f64, f.len);
+        nl.* = try a.alloc(bool, f.len);
         const col = f.columnAt(ci);
-        for (v.*, 0..) |*x, ri| {
+        for (v.*, nl.*, 0..) |*x, *m, ri| {
             const cell = col.get(ri);
-            x.* = if (keys.isMissing(cell)) std.math.nan(f64) else cell.asFloat() orelse std.math.nan(f64);
+            m.* = keys.isMissingIn(cell, false); // W3: nan_is_missing
+            x.* = if (m.*) 0 else cell.asFloat() orelse std.math.nan(f64);
         }
     }
 
@@ -121,14 +124,19 @@ fn matrix(a: std.mem.Allocator, f: Frame, cols_in: []const []const u8, min_perio
     const need = @max(min_periods, 1);
     for (0..k) |i| for (i..k) |j| {
         var n: usize = 0;
-        for (vals[i], vals[j]) |x, y| {
-            if (std.math.isNan(x) or std.math.isNan(y)) continue;
+        for (vals[i], vals[j], isnull[i], isnull[j]) |x, y, xm, ym| {
+            if (xm or ym) continue;
             xs[n] = x;
             ys[n] = y;
             n += 1;
         }
         const v: Value = blk: {
             if (n < need) break :blk .null;
+            if (anyNan(xs[0..n]) or anyNan(ys[0..n])) {
+                // polars: a NaN in the pair is a NaN result, cov of one pair needs `n > ddof` as ever.
+                if (stat == .cov and n <= ddof) break :blk .null;
+                break :blk .{ .float = std.math.nan(f64) };
+            }
             if (stat == .corr and method == .spearman) {
                 rankAverage(xs[0..n], order[0..n]);
                 rankAverage(ys[0..n], order[0..n]);
@@ -237,15 +245,18 @@ pub fn corrWith(a: std.mem.Allocator, left: Frame, right: Frame, spec: CorrWithS
         for (0..left.len) |ri| {
             const x = lcol.get(ri);
             const y = rcol.get(ri);
-            if (keys.isMissing(x) or keys.isMissing(y)) continue;
+            if (keys.isMissingIn(x, false) or keys.isMissingIn(y, false)) continue; // W3: nan_is_missing
             const fx = x.asFloat() orelse continue;
             const fy = y.asFloat() orelse continue;
-            if (std.math.isNan(fx) or std.math.isNan(fy)) continue;
             xs[n] = fx;
             ys[n] = fy;
             n += 1;
         }
         if (n < 1) continue;
+        if (anyNan(xs[0..n]) or anyNan(ys[0..n])) {
+            oc.* = .{ .float = std.math.nan(f64) }; // polars: a NaN in the pair
+            continue;
+        }
         if (spec.method == .spearman) {
             rankAverage(xs[0..n], order[0..n]);
             rankAverage(ys[0..n], order[0..n]);
@@ -324,4 +335,9 @@ fn rankAverage(v: []f64, order: []u32) void {
         for (order[i..j]) |o| v[o] = r;
         i = j;
     }
+}
+
+fn anyNan(xs: []const f64) bool {
+    for (xs) |x| if (std.math.isNan(x)) return true;
+    return false;
 }

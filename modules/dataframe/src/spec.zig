@@ -111,9 +111,9 @@ pub const AggCol = struct {
     /// Probability for `func = .quantile`, in [0, 1]; anything else (or NaN)
     /// gives null. Ignored by the other functions.
     q: f64 = 0.5,
-    /// `quantile`'s method between two order statistics (pandas and polars
-    /// `interpolation`).
-    interpolation: Interpolation = .linear,
+    /// `quantile`'s method between two order statistics (pandas and polars `interpolation`).
+    /// The default is polars' `nearest` (SPEC § Reference roles); pandas' is `linear`.
+    interpolation: Interpolation = .nearest,
     /// Delta degrees of freedom of `std`, `var`, `sem`: the divisor is `n - ddof`
     /// (pandas' and polars' `ddof`, default 1); null once it is not positive.
     ddof: u32 = 1,

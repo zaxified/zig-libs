@@ -234,7 +234,7 @@ pub fn mapElements(a: std.mem.Allocator, f: Frame, spec: MapElementsSpec, ctx: a
     var b: fm.ColBuilder = .{ .a = a, .hint = @min(f.len, fm.max_row_hint) };
     for (0..f.len) |ri| {
         const v = col.get(ri);
-        if (spec.skip_missing and keys.isMissing(v)) {
+        if (spec.skip_missing and keys.isMissingIn(v, false)) { // W3: nan_is_missing
             try b.appendNull();
             continue;
         }
@@ -313,7 +313,7 @@ pub fn rollingMap(a: std.mem.Allocator, f: Frame, spec: RollingMapSpec, ctx: any
         const m = parts.sizeOf(g);
         for (cells[0..m], 0..) |*c, k| c.* = col.get(parts.row(g, k));
         present[0] = 0;
-        for (cells[0..m], 0..) |c, k| present[k + 1] = present[k] + @intFromBool(!keys.isMissing(c));
+        for (cells[0..m], 0..) |c, k| present[k + 1] = present[k] + @intFromBool(!keys.isMissingIn(c, false)); // W3: nan_is_missing
         for (0..m) |k| {
             const end = @min(m, k +| lead +| 1);
             const start = @min((k +| lead +| 1) -| spec.window, end);

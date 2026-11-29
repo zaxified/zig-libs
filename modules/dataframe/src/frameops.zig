@@ -24,7 +24,11 @@ const ColumnType = vm.ColumnType;
 const Value = vm.Value;
 const ColumnData = fm.ColumnData;
 const Frame = fm.Frame;
-const isMissing = keys.isMissing;
+/// polars (SPEC § Reference roles): only a null is missing; a NaN is a float value (a known point of
+/// `interpolate`, carried into the cells it touches).
+inline fn isMissing(v: Value) bool {
+    return keys.isMissingIn(v, false); // W3: nan_is_missing
+}
 
 pub const FrameOpsError = sp.ColumnsError || error{
     /// Frames whose shape or columns the verb needs to agree, and do not.
@@ -1012,7 +1016,7 @@ fn groupByDynamicNaive(a: std.mem.Allocator, f: Frame, spec: DynamicSpec, zone: 
         const pos = try a.alloc(usize, nby);
         defer a.free(pos);
         for (pos, 0..) |*p, i| p.* = i;
-        const fac = try keys.factorize(a, rows, pos, .as_null);
+        const fac = try keys.factorize(a, rows, pos, keys.nanMode(false)); // W3: nan_is_missing
         @memcpy(ids, fac.ids);
         ng = fac.groups();
     }

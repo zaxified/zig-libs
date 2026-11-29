@@ -2436,7 +2436,7 @@ fn chunkCellSame(x: Value, y: Value) bool {
 }
 
 fn csvRoundTrip(a: Allocator, f: Frame, o: csvio.CsvReadOptions) !void {
-    const default_na: [*]const []const u8 = &df.pandas_na_values;
+    const default_na: [*]const []const u8 = &df.polars_na_values;
     const skip = o.null_values.ptr != default_na or o.quote != '"' or std.mem.findScalar(u8, ",;\t|", o.delimiter) == null or f.columns.len == 0;
     var has_nan = false;
     // `readCsv` strips a leading BOM from the first header name, so a name that starts with

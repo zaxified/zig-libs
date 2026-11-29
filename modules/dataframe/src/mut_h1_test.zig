@@ -569,17 +569,22 @@ test "mutation 2026-11-28: resample buckets a dated series by month and aggregat
     try testing.expectEqual(@as(f64, 2), y.cell(0, "value").?.float);
 }
 
-test "mutation 2026-11-28: horizontal: NaN is missing; float32 columns give float32 and round to it (h1 931 949 950 951)" {
+test "mutation 2026-11-28: horizontal: a null is missing, a NaN a value; float32 columns give float32 and round to it (h1 931 949 950 951)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const nan = std.math.nan(f64);
     const fc = [_]df.Column{ .{ .name = "a", .type = .float }, .{ .name = "b", .type = .float } };
     const f = try st.mk(a, &fc, &.{&.{ .{ .float = nan }, .{ .float = 1 } }});
+    // (NaN, 1): the NaN propagates through the sum and counts as present (polars, vectors A-hz_sum-ab, A-hz_count_notnull-ab).
     const s = try df.horizontal(a, f, .{ .func = .sum, .out = "o" });
-    try testing.expectEqual(@as(f64, 1), s.cell(0, "o").?.float);
+    try testing.expect(std.math.isNan(s.cell(0, "o").?.float));
     const c = try df.horizontal(a, f, .{ .func = .count, .out = "o" });
-    try testing.expectEqual(@as(i64, 1), c.cell(0, "o").?.int);
+    try testing.expectEqual(@as(i64, 2), c.cell(0, "o").?.int);
+    // (null, 1): the null is skipped.
+    const fn_ = try st.mk(a, &fc, &.{&.{ .null, .{ .float = 1 } }});
+    try testing.expectEqual(@as(f64, 1), (try df.horizontal(a, fn_, .{ .func = .sum, .out = "o" })).cell(0, "o").?.float);
+    try testing.expectEqual(@as(i64, 1), (try df.horizontal(a, fn_, .{ .func = .count, .out = "o" })).cell(0, "o").?.int);
     const gc = [_]df.Column{ .{ .name = "a", .type = .float32 }, .{ .name = "b", .type = .float32 } };
     const g = try st.mk(a, &gc, &.{&.{ .{ .float = 16777216 }, .{ .float = 1 } }});
     const gs = try df.horizontal(a, g, .{ .func = .sum, .out = "o" });
@@ -701,16 +706,18 @@ test "mutation 2026-11-28: lastValid of a series with no present cell is null (h
     try testing.expectEqual(@as(?usize, null), df.firstValid(f.series("x").?));
 }
 
-test "mutation 2026-11-28: ffill across columns leaves a leading NaN a NaN (h1 973)" {
+test "mutation 2026-11-28: ffill across columns leaves a leading null a null and carries a NaN on (h1 973)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const nan = std.math.nan(f64);
     const cols = [_]df.Column{ .{ .name = "a", .type = .float }, .{ .name = "b", .type = .float } };
-    const f = try st.mk(a, &cols, &.{ &.{ .{ .float = nan }, .{ .float = 2 } }, &.{ .{ .float = 1 }, .{ .float = nan } } });
+    const f = try st.mk(a, &cols, &.{ &.{ .null, .{ .float = 2 } }, &.{ .{ .float = 1 }, .null }, &.{ .{ .float = nan }, .null } });
     const g = try df.fillNull(a, f, .{ .strategy = .forward, .across_columns = true });
-    try testing.expect(g.cell(0, "a").? == .float and std.math.isNan(g.cell(0, "a").?.float));
+    try testing.expect(g.cell(0, "a").? == .null);
     try testing.expectEqual(@as(f64, 1), g.cell(1, "b").?.float);
+    // A NaN is a value and is carried to the right like any other (polars forward fill, SPEC § Reference roles).
+    try testing.expect(std.math.isNan(g.cell(2, "b").?.float));
 }
 
 test "mutation 2026-11-28: bin.slice at offset 0 starts at the first byte (h1 1321)" {

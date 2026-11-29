@@ -64,7 +64,7 @@ fn cellText(a: std.mem.Allocator, v: Value, col: value.Column, null_text: []cons
     var ub: [value.max_duration_len]u8 = undefined;
     const s: []const u8 = switch (v) {
         .null => return null_text,
-        .bool => |b| if (b) "True" else "False",
+        .bool => |b| if (b) "True" else "False", // glimpse, to_html, markdown, latex: Python's spelling (polars and pandas); `format` prints polars' table `true`/`false`
         .int => |i| if (ty == .timestamp)
             textio.formatStampZoned(&sb, i, if (textio.hasFraction(i)) 6 else 0, textio.zoneOf(col.time_zone))
         else if (ty == .duration)
@@ -188,7 +188,10 @@ pub fn formatTo(a: std.mem.Allocator, w: *std.Io.Writer, f: Frame, opts: FormatO
             const idx = (i + extra) * nc + j;
             grid[idx] = if (maybe == null or mr == null) marker else blk: {
                 const ci = maybe.?;
-                break :blk try cellText(al, f.columnAt(ci).get(mr.?), f.columns[ci], opts.null_text, opts.max_cell_chars, false);
+                const cell = f.columnAt(ci).get(mr.?);
+                // polars' table repr spells a Boolean `true`/`false` (its glimpse and pandas' tables say `True`).
+                if (cell == .bool) break :blk try al.dupe(u8, if (cell.bool) "true" else "false");
+                break :blk try cellText(al, cell, f.columns[ci], opts.null_text, opts.max_cell_chars, false);
             };
         }
         for (0..rows.items.len + extra) |i| widths[j] = @max(widths[j], cpLen(grid[i * nc + j]));
@@ -343,7 +346,7 @@ pub fn htmlTo(a: std.mem.Allocator, w: *std.Io.Writer, f: Frame, opts: HtmlOptio
             else
                 try cellText(al, v, c, opts.null_text, opts.max_cell_chars, false);
             try w.writeAll("      <td>");
-            try htmlText(w, if (v == .float and std.math.isNan(v.float)) opts.null_text else s, opts.escape);
+            try htmlText(w, s, opts.escape); // a NaN is the text `NaN` (polars), only a null is `null_text`
             try w.writeAll("</td>\n");
         }
         try w.writeAll("    </tr>\n");
@@ -481,11 +484,11 @@ pub fn latexTo(a: std.mem.Allocator, w: *std.Io.Writer, f: Frame, opts: LatexOpt
             if (ci != 0) try w.writeAll(" & ");
             _ = arena.reset(.retain_capacity);
             const v = f.columnAt(ci).get(ri);
-            if (v == .null or (v == .float and std.math.isNan(v.float))) {
+            if (v == .null) {
                 try w.writeAll(opts.null_text);
             } else switch (v) {
                 .text => |t| try latexText(w, t, opts.escape),
-                .float => |x| if (std.math.isInf(x)) try w.writeAll(if (x > 0) "inf" else "-inf") else {
+                .float => |x| if (std.math.isNan(x)) try w.writeAll("NaN") else if (std.math.isInf(x)) try w.writeAll(if (x > 0) "inf" else "-inf") else {
                     try fixed6(al, w, x);
                 },
                 else => try latexText(w, try cellText(al, v, c, opts.null_text, std.math.maxInt(usize), false), opts.escape),

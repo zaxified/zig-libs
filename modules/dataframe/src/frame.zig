@@ -1006,12 +1006,12 @@ pub const Series = struct {
         return if (row < self.len) self.data.get(row) else .null;
     }
 
-    /// Cells that are null, or a NaN float: the module's one rule for "missing".
+    /// Cells that are null (polars' `null_count`; a NaN is a float value, SPEC § Reference roles).
+    /// W3: nan_is_missing
     pub fn nullCount(self: Series) usize {
         var n: usize = 0;
         for (0..self.len) |ri| {
-            const v = self.data.get(ri);
-            n += @intFromBool(v == .null or (v == .float and std.math.isNan(v.float)));
+            n += @intFromBool(self.data.get(ri) == .null);
         }
         return n;
     }

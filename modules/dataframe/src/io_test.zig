@@ -37,7 +37,7 @@ test "readCsv: types are inferred from all cells, int then float then bool then 
         \\-2,2,2.5,FALSE,y,
         \\+3,.5,z,True,"a,b",NA
         \\
-    , .{});
+    , .{ .null_values = &df.pandas_na_values }); // pandas' markers, explicit (the default is polars': the empty field only)
     try testing.expectEqual(@as(usize, 3), f.len);
     try expectType(f, "i", .int);
     try expectType(f, "f", .float);
@@ -56,7 +56,7 @@ test "readCsv: types are inferred from all cells, int then float then bool then 
 test "readCsv: null markers, blanks around numbers, big ints, specials" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const f = try df.readCsv(arena.allocator(), "a,b,c,d\n1,x,1e3,\nNA, y ,Infinity,2\n 4 ,null,-inf,3\n9223372036854775808,z,.,4\n", .{});
+    const f = try df.readCsv(arena.allocator(), "a,b,c,d\n1,x,1e3,\nNA, y ,Infinity,2\n 4 ,null,-inf,3\n9223372036854775808,z,.,4\n", .{ .null_values = &df.pandas_na_values }); // pandas' markers, explicit
     // 9223372036854775808 does not fit i64 -> text (pandas: uint64/object, polars: i128)
     try expectType(f, "a", .text);
     try expectType(f, "c", .text); // "." is not a number
@@ -68,9 +68,13 @@ test "readCsv: null markers, blanks around numbers, big ints, specials" {
     try expectType(g, "a", .int);
     try expectCell(g, 0, "a", .{ .int = 4 });
     try expectCell(g, 2, "a", .null);
-    try expectType(g, "c", .float);
-    try expectCell(g, 1, "c", .{ .float = std.math.inf(f64) });
-    try expectCell(g, 2, "c", .{ .float = -std.math.inf(f64) });
+    // polars infers a float column from digits and `NaN`/`inf`/`-inf` only (vectors IO-read_csv_*_16, _17: `Infinity` makes the
+    // column String); a column DECLARED float reads every spelling.
+    try expectType(g, "c", .text);
+    const gd = try df.readCsv(arena.allocator(), "a,c\n 4 ,1e3\n-7,Infinity\n,-INF\n", .{ .types = &.{.{ .name = "c", .type = .float }} });
+    try expectType(gd, "c", .float);
+    try expectCell(gd, 1, "c", .{ .float = std.math.inf(f64) });
+    try expectCell(gd, 2, "c", .{ .float = -std.math.inf(f64) });
 }
 
 test "readCsv: header handling, BOM, CRLF, quoted newlines, ragged rows" {
@@ -202,11 +206,11 @@ test "writeCsv: pandas' spelling, quoting, null text, header, line ends" {
     const a = arena.allocator();
     const f = try df.readCsv(a, "i,f,b,s,e\n1,1.0,true,\"a,b\",x\nNA,0.1,false,\"q\"\"x\",\"\"\n-3,1e-5,NA,\"l\nb\",y\n", .{ .null_values = &.{"NA"} });
     try testing.expectEqualStrings(
-        "i,f,b,s,e\n1,1.0,True,\"a,b\",x\n,0.1,False,\"q\"\"x\",\"\"\n-3,1e-05,,\"l\nb\",y\n",
+        "i,f,b,s,e\n1,1.0,true,\"a,b\",x\n,0.1,false,\"q\"\"x\",\"\"\n-3,1e-05,,\"l\nb\",y\n", // `true`/`false`: polars (vector IO-write_csv)
         try csvOf(a, f, .{}),
     );
     try testing.expectEqualStrings(
-        "1;1.0;True;a,b;x\r\nNA;0.1;False;\"q\"\"x\";\"\"\r\n-3;1e-05;NA;\"l\nb\";y\r\n",
+        "1;1.0;true;a,b;x\r\nNA;0.1;false;\"q\"\"x\";\"\"\r\n-3;1e-05;NA;\"l\nb\";y\r\n",
         try csvOf(a, f, .{ .delimiter = ';', .header = false, .null_text = "NA", .line_terminator = .crlf }),
     );
     try testing.expectEqualStrings("\"i\",\"f\"\n\"1\",\"1.0\"\n", try csvOf(a, try df.take(a, try df.select(a, f, &.{ "i", "f" }), &[_]i64{0}), .{ .quote_style = .always }));
@@ -231,9 +235,9 @@ test "writeCsv then readCsv round-trips every column kind" {
     const a = arena.allocator();
     const text =
         "i,f,b,s,d,t,m\n" ++
-        "1,1.5,True,hello,2021-01-02,2021-01-02 03:04:05.123456,1.25\n" ++
-        ",1e-07,False,\"a,\"\"b\"\"\n\",1999-12-31,2000-02-29 00:00:00.000000,-0.5\n" ++
-        "9223372036854775807,1e+16,True,é€ü,2020-02-29,1970-01-01 00:00:00.000000,3\n";
+        "1,1.5,true,hello,2021-01-02,2021-01-02 03:04:05.123456,1.25\n" ++
+        ",1e-07,false,\"a,\"\"b\"\"\n\",1999-12-31,2000-02-29 00:00:00.000000,-0.5\n" ++
+        "9223372036854775807,1e+16,true,é€ü,2020-02-29,1970-01-01 00:00:00.000000,3\n";
     const types = [_]df.TypeOverride{.{ .name = "m", .type = .decimal }};
     const f = try df.readCsv(a, text, .{ .parse_dates = true, .types = &types });
     const out = try csvOf(a, f, .{});
@@ -252,7 +256,7 @@ test "writeJson and writeNdjson" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const f = try df.readCsv(a, "i,f,b,s,d\n1,1.0,true,\"a\"\"b\\\",2021-01-02\n,nan,,\"é\ttab\",\n", .{ .parse_dates = true });
+    const f = try df.readCsv(a, "i,f,b,s,d\n1,1.0,true,\"a\"\"b\\\",2021-01-02\n,NaN,,\"é\ttab\",\n", .{ .parse_dates = true });
     try testing.expectEqualStrings(
         "[{\"i\":1,\"f\":1.0,\"b\":true,\"s\":\"a\\\"b\\\\\",\"d\":\"2021-01-02\"},{\"i\":null,\"f\":null,\"b\":null,\"s\":\"é\\ttab\",\"d\":null}]",
         try jsonOf(a, f, .records),

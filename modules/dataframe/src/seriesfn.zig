@@ -17,7 +17,16 @@ const Value = vm.Value;
 const ColumnData = fm.ColumnData;
 const Frame = fm.Frame;
 const Series = fm.Series;
-const isMissing = keys.isMissing;
+/// polars (SPEC § Reference roles): only a null is missing; a NaN is a float value.
+inline fn isMissing(v: Value) bool {
+    return keys.isMissingIn(v, false); // W3: nan_is_missing
+}
+
+/// `x > y` in polars' total order for floats: a NaN is the greatest value.
+fn gtTotal(x: f64, y: f64) bool {
+    if (std.math.isNan(x)) return !std.math.isNan(y);
+    return !std.math.isNan(y) and x > y;
+}
 
 pub const Error = sp.ColumnsError;
 
@@ -91,8 +100,7 @@ pub const Peak = enum { max, min };
 /// cell is null, a comparison with a missing neighbour is unknown, and the cell is a peak
 /// when no comparison is false and none is unknown. (polars 2.1 compares an END cell with
 /// 0 instead of leaving the missing neighbour out, so there its answer depends on the
-/// sign; and it counts NaN as the greatest number, this module as missing. Both differ
-/// on purpose, `oracle2_test.zig`.)
+/// sign; a NaN is the greatest number, as in polars.)
 pub fn peaks(a: std.mem.Allocator, f: Frame, col: []const u8, which: Peak, out: []const u8) Error!Frame {
     const s = f.series(col) orelse return error.NoSuchColumn;
     const cells = try a.alloc(Value, f.len);
@@ -115,7 +123,7 @@ pub fn peaks(a: std.mem.Allocator, f: Frame, col: []const u8, which: Peak, out: 
                 unknown = true;
                 continue;
             };
-            ok = ok and (if (which == .max) x > y else x < y);
+            ok = ok and (if (which == .max) gtTotal(x, y) else gtTotal(y, x));
         }
         c.* = if (!ok) .{ .bool = false } else if (unknown) .null else .{ .bool = true };
     }
@@ -123,7 +131,7 @@ pub fn peaks(a: std.mem.Allocator, f: Frame, col: []const u8, which: Peak, out: 
 }
 
 /// pandas `Series.autocorr(lag)`: Pearson's correlation of `x[t]` with `x[t - lag]` over
-/// the pairs where both are numbers; null below two pairs or with no variance.
+/// the pairs where both are numbers (a NaN is one and poisons the result, polars); null below two pairs or with no variance.
 pub fn autocorr(s: Series, lag: usize) ?f64 {
     if (lag >= s.len) return null;
     var n: f64 = 0;
@@ -164,6 +172,7 @@ pub fn entropy(s: Series, base: f64, normalize: bool) ?f64 {
         n += 1;
     }
     if (n == 0 or (normalize and sum == 0)) return null;
+    if (std.math.isNan(sum)) return sum; // a NaN poisons the result (polars)
     var h: f64 = 0;
     for (0..s.len) |i| {
         const v = s.get(i);
@@ -203,8 +212,11 @@ pub fn extremeBy(f: Frame, col: []const u8, by: []const u8, which: Peak) Error!V
         const v = b.get(i);
         if (isMissing(v)) continue;
         if (best) |k| {
+            // polars: as `max`/`min`, a NaN `by` loses to any other value (an all-NaN `by` keeps the first row).
             const o = v.order(b.get(k));
-            if ((which == .max and o == .gt) or (which == .min and o == .lt)) best = i;
+            const v_nan = v == .float and std.math.isNan(v.float);
+            const k_nan = b.get(k) == .float and std.math.isNan(b.get(k).float);
+            if ((which == .max and !v_nan and (k_nan or o == .gt)) or (which == .min and o == .lt)) best = i;
         } else best = i;
     }
     return if (best) |k| c.get(k) else .null;
