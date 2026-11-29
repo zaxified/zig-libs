@@ -1992,13 +1992,18 @@ fn keyLen(n: usize) Error!u32 {
     return std.math.cast(u32, n) orelse error.TooLarge;
 }
 
-/// `concat_str` of one row: see `Expr.concat_str`.
-fn concatStr(a: std.mem.Allocator, parts: []const Value, sep: []const u8, ignore_nulls: bool, na_rep: ?[]const u8) Error!Value {
+fn isNanValue(v: Value) bool {
+    return v == .float and std.math.isNan(v.float);
+}
+
+/// `concat_str` of one row: see `Expr.concat_str`. `nan_is_missing` (`Assign.nan_is_missing`, pandas `str.cat`): a
+/// NaN part is a missing part, as a null (`na_rep`, `ignore_nulls`); polars writes it `NaN`.
+fn concatStr(a: std.mem.Allocator, parts: []const Value, sep: []const u8, ignore_nulls: bool, na_rep: ?[]const u8, nan_is_missing: bool) Error!Value {
     var out: std.ArrayList(u8) = .empty;
     var first = true;
     for (parts) |p| {
         var piece: []const u8 = undefined;
-        if (p == .null) {
+        if (p == .null or (nan_is_missing and isNanValue(p))) {
             if (na_rep) |r| {
                 piece = r;
             } else if (ignore_nulls) {
@@ -2585,7 +2590,8 @@ fn eval(tmp: std.mem.Allocator, last: std.mem.Allocator, one_a: std.mem.Allocato
                 stack[base] = res;
                 sp = base + 1;
             },
-            .cast => |to| stack[sp - 1] = try castValue(a, stack[sp - 1], to),
+            // `Assign.nan_is_missing`: a NaN is the missing value and casts as a null does (pandas' nullable `astype`).
+            .cast => |to| stack[sp - 1] = if (p.nan_is_missing and isNanValue(stack[sp - 1])) .null else try castValue(a, stack[sp - 1], to),
             .cast_nested => |cn| {
                 const v = stack[sp - 1];
                 stack[sp - 1] = if (v == .list or v == .record) blk: {
@@ -2719,7 +2725,7 @@ fn eval(tmp: std.mem.Allocator, last: std.mem.Allocator, one_a: std.mem.Allocato
             },
             .concat_str => |r| {
                 const base = sp - r.n;
-                stack[base] = try concatStr(a, stack[base..sp], r.separator, r.ignore_nulls, r.na_rep);
+                stack[base] = try concatStr(a, stack[base..sp], r.separator, r.ignore_nulls, r.na_rep, p.nan_is_missing);
                 sp = base + 1;
             },
             .business_day_count => |r| {
@@ -4163,6 +4169,11 @@ pub const CastSpec = struct {
     /// With `to = .categorical`: pandas `ordered=True`, polars `Enum` (always ordered).
     /// Without `categories` the dictionary is the observed values, lexically ordered.
     ordered: bool = false,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN cell is the missing value and
+    /// casts as a null does: null in any target, never `error.CastFailed` (pandas' nullable `astype("Int64")`,
+    /// `astype("string")`). polars: a NaN is a value: `"NaN"` as text, unconvertible to an integer (null, or
+    /// `CastFailed` under `.fail`; 0 under `.wrap`), NaN as a float.
+    nan_is_missing: bool = false,
 };
 
 pub const CastError = Error || error{CastFailed};
@@ -4214,7 +4225,8 @@ pub fn cast(a: std.mem.Allocator, f: Frame, spec: CastSpec) CastError!Frame {
     // cell here, `CastFailed` under `on_error = .fail`); to nothing but text and binary.
     const from_bin = from == .binary;
     for (vals, 0..) |*o, ri| {
-        const src = col.get(ri);
+        const src0 = col.get(ri);
+        const src: Value = if (spec.nan_is_missing and isNanValue(src0)) .null else src0;
         const v = if (from_bin) blk: {
             if (src != .text or (spec.to != .binary and spec.to != .text and spec.to != .categorical)) break :blk Value.null;
             break :blk if (spec.to == .binary or std.unicode.utf8ValidateSlice(src.text)) src else Value.null;

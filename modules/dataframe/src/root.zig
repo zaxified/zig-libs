@@ -402,6 +402,7 @@ pub const BetweenTimeSpec = reshape.BetweenTimeSpec;
 pub const groupFilter = reshape.groupFilter;
 pub const ngroup = reshape.ngroup;
 pub const joinWhere = reshape.joinWhere;
+pub const joinWhereIn = reshape.joinWhereIn;
 pub const mergeOrdered = reshape.mergeOrdered;
 pub const mergeSorted = reshape.mergeSorted;
 pub const pivotMany = reshape.pivotMany;
@@ -636,6 +637,7 @@ test {
     _ = @import("oracle2_test.zig");
     _ = @import("oracle_nan_test.zig");
     _ = @import("nan_option_test.zig");
+    _ = @import("nan_option2_test.zig");
     _ = @import("fx1_test.zig");
     _ = @import("review2_test.zig");
     _ = @import("textio.zig");

@@ -1893,6 +1893,11 @@ pub const AsofSpec = struct {
     allow_exact: bool = true,
     /// As `JoinSpec.suffix`.
     suffix: ?[]const u8 = null,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN in `on` or `by` is a missing
+    /// cell, as a null (a left row with a NaN `on` matches nothing, a right one is skipped, a NaN `by` key is the
+    /// null key); those columns come back with a null where the input held a NaN. polars: a NaN is a value, the
+    /// greatest. (pandas itself refuses a missing `on`; the module answers as for a null.)
+    nan_is_missing: bool = false,
 };
 
 pub const AsofError = Error || error{NotSorted};
@@ -1934,11 +1939,13 @@ pub const test_hooks = struct {
     }
 };
 
-fn joinAsofImpl(a: std.mem.Allocator, left: Frame, right: Frame, spec: AsofSpec, comptime typed: bool) AsofError!Frame {
-    try checkRows(left);
-    try checkRows(right);
-    const lk = try nameIdxs(a, left, try mustIndex(left, spec.on), spec.by);
-    const rk = try nameIdxs(a, right, try mustIndex(right, spec.on), spec.by);
+fn joinAsofImpl(a: std.mem.Allocator, left_in: Frame, right_in: Frame, spec: AsofSpec, comptime typed: bool) AsofError!Frame {
+    try checkRows(left_in);
+    try checkRows(right_in);
+    const lk = try nameIdxs(a, left_in, try mustIndex(left_in, spec.on), spec.by);
+    const rk = try nameIdxs(a, right_in, try mustIndex(right_in, spec.on), spec.by);
+    const left = if (spec.nan_is_missing) try verbs.nanAsNull(a, left_in, lk) else left_in;
+    const right = if (spec.nan_is_missing) try verbs.nanAsNull(a, right_in, rk) else right_in;
 
     const rmask = try a.alloc(bool, right.columns.len);
     @memset(rmask, false);
@@ -2188,6 +2195,12 @@ pub const ResampleSpec = struct {
     agg: ResampleAgg = .sum,
     out_date: []const u8 = "period",
     out_value: []const u8 = "value",
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a missing value (a null, or a NaN) is
+    /// skipped, as pandas' `resample` does, instead of counting as 0: `mean` and `count` leave it out, `first`/`last`
+    /// take the first/last present value; a bucket with no present value is 0 for `sum`, `count` and `compound`
+    /// (pandas' empty sum and product) and NaN for the others. The default keeps the verb's historical rule (a
+    /// missing value counts as 0, a NaN is a value and carries into the result).
+    nan_is_missing: bool = false,
 };
 
 const ResAcc = struct {
@@ -2211,6 +2224,11 @@ const ResAcc = struct {
         self.count += 1;
     }
     fn result(self: ResAcc, agg: ResampleAgg) f64 {
+        // Only `nan_is_missing` makes a bucket with no observed value (every row of it was skipped).
+        if (!self.has) return switch (agg) {
+            .sum, .count, .compound => 0,
+            else => std.math.nan(f64),
+        };
         return switch (agg) {
             .sum => self.sum,
             .mean => if (self.count == 0) 0 else self.sum / @as(f64, @floatFromInt(self.count)),
@@ -2243,7 +2261,11 @@ pub fn resample(a: std.mem.Allocator, f: Frame, spec: ResampleSpec) Error!Frame 
         const label = try bucketLabel(a, date, spec.freq);
         const bop = try buckets.getOrPut(a, label);
         if (!bop.found_existing) bop.value_ptr.* = .{};
-        bop.value_ptr.observe(vcol.get(ri).asFloat() orelse 0);
+        const v = vcol.get(ri).asFloat();
+        if (spec.nan_is_missing) {
+            if (v == null or std.math.isNan(v.?)) continue; // pandas skips a missing value
+        }
+        bop.value_ptr.observe(v orelse 0);
     }
 
     const labels = try a.alloc([]const u8, buckets.count());

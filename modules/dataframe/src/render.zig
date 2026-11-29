@@ -31,7 +31,15 @@ pub const FormatOptions = struct {
     show_dtypes: bool = false,
     /// A first line `shape: (rows, columns)` (polars).
     show_shape: bool = false,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN cell shows `null_text`, as
+    /// pandas' `na_rep` does; polars shows a NaN as `NaN`, `null_text` being for a null only.
+    nan_is_missing: bool = false,
 };
+
+/// A top-level NaN cell as the null it is under `nan_is_missing` (the renderers' `null_text`, pandas `na_rep`).
+fn asShown(v: Value, nan_is_missing: bool) Value {
+    return if (nan_is_missing and v == .float and std.math.isNan(v.float)) .null else v;
+}
 
 pub const MarkdownOptions = struct {
     null_text: []const u8 = "null",
@@ -188,7 +196,7 @@ pub fn formatTo(a: std.mem.Allocator, w: *std.Io.Writer, f: Frame, opts: FormatO
             const idx = (i + extra) * nc + j;
             grid[idx] = if (maybe == null or mr == null) marker else blk: {
                 const ci = maybe.?;
-                const cell = f.columnAt(ci).get(mr.?);
+                const cell = asShown(f.columnAt(ci).get(mr.?), opts.nan_is_missing);
                 // polars' table repr spells a Boolean `true`/`false` (its glimpse and pandas' tables say `True`).
                 if (cell == .bool) break :blk try al.dupe(u8, if (cell.bool) "true" else "false");
                 break :blk try cellText(al, cell, f.columns[ci], opts.null_text, opts.max_cell_chars, false);
@@ -282,7 +290,7 @@ pub fn toMarkdown(a: std.mem.Allocator, f: Frame, opts: MarkdownOptions) RenderE
 // ── toHtml and glimpse ──────────────────────────────────────────────────────
 
 pub const HtmlOptions = struct {
-    /// What a null cell shows (pandas `na_rep`, default `NaN`); a NaN float always shows `NaN`.
+    /// What a null cell shows (pandas `na_rep`, default `NaN`); a NaN float shows `NaN` (unless `nan_is_missing`).
     null_text: []const u8 = "NaN",
     /// Floats with this many fixed decimals (pandas `float_format="%.Nf"`); `null`: the
     /// shortest digits that read back (pandas pads a column to one common number of digits).
@@ -297,6 +305,8 @@ pub const HtmlOptions = struct {
     escape: bool = true,
     /// A cell longer than this (in code points) ends in `…`.
     max_cell_chars: usize = 1 << 20,
+    /// As `FormatOptions.nan_is_missing`: a NaN shows `null_text` (pandas `na_rep` applies to a NaN).
+    nan_is_missing: bool = false,
 };
 
 fn htmlText(w: *std.Io.Writer, s: []const u8, escape: bool) std.Io.Writer.Error!void {
@@ -340,13 +350,13 @@ pub fn htmlTo(a: std.mem.Allocator, w: *std.Io.Writer, f: Frame, opts: HtmlOptio
         _ = arena.reset(.retain_capacity);
         try w.writeAll("    <tr>\n");
         for (f.columns, 0..) |c, ci| {
-            const v = f.columnAt(ci).get(ri);
+            const v = asShown(f.columnAt(ci).get(ri), opts.nan_is_missing);
             const s: []const u8 = if (v == .float and std.math.isFinite(v.float) and opts.float_precision != null)
                 textio.formatFloatFixed(&fb, v.float, @min(opts.float_precision.?, 22))
             else
                 try cellText(al, v, c, opts.null_text, opts.max_cell_chars, false);
             try w.writeAll("      <td>");
-            try htmlText(w, s, opts.escape); // a NaN is the text `NaN` (polars), only a null is `null_text`
+            try htmlText(w, s, opts.escape); // a NaN is the text `NaN` (polars), only a null is `null_text` (unless `nan_is_missing`)
             try w.writeAll("</td>\n");
         }
         try w.writeAll("    </tr>\n");
@@ -365,8 +375,10 @@ pub fn toHtml(a: std.mem.Allocator, f: Frame, opts: HtmlOptions) RenderError![]u
 // ── toLatex ─────────────────────────────────────────────────────────────────
 
 pub const LatexOptions = struct {
-    /// What a null cell shows (pandas `na_rep`, default `NaN`); a NaN float always shows `NaN`.
+    /// What a null cell shows (pandas `na_rep`, default `NaN`); a NaN float shows `NaN` (unless `nan_is_missing`).
     null_text: []const u8 = "NaN",
+    /// As `FormatOptions.nan_is_missing`: a NaN shows `null_text` (pandas `na_rep` applies to a NaN).
+    nan_is_missing: bool = false,
     /// Escape the LaTeX specials in cells and names (pandas `escape`; its default is `False`
     /// since 2.0, so it is here).
     escape: bool = false,
@@ -483,7 +495,7 @@ pub fn latexTo(a: std.mem.Allocator, w: *std.Io.Writer, f: Frame, opts: LatexOpt
         for (f.columns, 0..) |c, ci| {
             if (ci != 0) try w.writeAll(" & ");
             _ = arena.reset(.retain_capacity);
-            const v = f.columnAt(ci).get(ri);
+            const v = asShown(f.columnAt(ci).get(ri), opts.nan_is_missing);
             if (v == .null) {
                 try w.writeAll(opts.null_text);
             } else switch (v) {

@@ -713,6 +713,10 @@ pub const DynamicSpec = struct {
     /// Group columns before the window (polars `group_by`).
     by: []const []const u8 = &.{},
     aggs: []const sp.AggCol,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"), as `AggregateSpec.nan_is_missing`: the
+    /// aggregations skip a NaN value, and a NaN `by` key is one group with the null key (its window grid included).
+    /// polars: a NaN is a value and a key of its own.
+    nan_is_missing: bool = false,
 };
 
 /// Most (row, window) pairs one `groupByDynamic` call makes (overlapping windows put a row
@@ -1028,7 +1032,7 @@ fn groupByDynamicNaive(a: std.mem.Allocator, f: Frame, spec: DynamicSpec, zone: 
         const pos = try a.alloc(usize, nby);
         defer a.free(pos);
         for (pos, 0..) |*p, i| p.* = i;
-        const fac = try keys.factorize(a, rows, pos, keys.nanMode(false));
+        const fac = try keys.factorize(a, rows, pos, keys.nanMode(spec.nan_is_missing));
         @memcpy(ids, fac.ids);
         ng = fac.groups();
     }
@@ -1163,7 +1167,7 @@ fn groupByDynamicNaive(a: std.mem.Allocator, f: Frame, spec: DynamicSpec, zone: 
     const aggs = try a.alloc(sp.AggCol, naggs + 1);
     @memcpy(aggs[0..naggs], spec.aggs);
     aggs[naggs] = .{ .src = ts_name, .out = "\x00dp", .func = .min };
-    const g = try verbs.aggregate(a, with, .{ .group_by = gb, .aggs = aggs, .skip_na = true, .sort_groups = true });
+    const g = try verbs.aggregate(a, with, .{ .group_by = gb, .aggs = aggs, .skip_na = true, .sort_groups = true, .nan_is_missing = spec.nan_is_missing });
 
     // Assemble: by columns, [boundaries], the index column, the aggregates.
     const n = g.len;
@@ -1263,7 +1267,7 @@ pub fn groupByDynamic(a: std.mem.Allocator, f: Frame, spec: DynamicSpec) Error!F
     const gb = try a.alloc([]const u8, spec.by.len + 1);
     @memcpy(gb[0..spec.by.len], spec.by);
     gb[spec.by.len] = win_name;
-    const g = try verbs.aggregate(a, with, .{ .group_by = gb, .aggs = spec.aggs, .skip_na = true, .sort_groups = true });
+    const g = try verbs.aggregate(a, with, .{ .group_by = gb, .aggs = spec.aggs, .skip_na = true, .sort_groups = true, .nan_is_missing = spec.nan_is_missing });
     return verbs.rename(a, g, &.{.{ .from = win_name, .to = spec.index }});
 }
 

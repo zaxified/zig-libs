@@ -154,15 +154,25 @@ fn compareHolds(op: sp.CmpOp, l: Value, r: Value) bool {
 /// comparisons and are `error.BadArgument`. Pairs looked at are capped at
 /// `max_join_where_pairs`, output cells at `max_join_cells`.
 pub fn joinWhere(a: std.mem.Allocator, left: Frame, right: Frame, preds: []const JoinPredicate, suffix: []const u8) Error!Frame {
-    try checkRows(left);
-    try checkRows(right);
+    return joinWhereIn(a, left, right, preds, suffix, false);
+}
+
+/// `joinWhere` with pandas' view when `nan_is_missing` (pandas has no `join_where`; its
+/// cross merge and `query` compare by IEEE): a NaN in a predicate column satisfies no
+/// comparison, as a null; those columns come back with a null where the input held a NaN.
+/// polars: a NaN is a value, the greatest, equal to itself.
+pub fn joinWhereIn(a: std.mem.Allocator, left_in: Frame, right_in: Frame, preds: []const JoinPredicate, suffix: []const u8, nan_is_missing: bool) Error!Frame {
+    try checkRows(left_in);
+    try checkRows(right_in);
     const li = try a.alloc(usize, preds.len);
     const ri = try a.alloc(usize, preds.len);
     for (preds, li, ri) |p, *l, *r| {
         if (p.op == .is_null or p.op == .not_null) return error.BadArgument;
-        l.* = try mustIndex(left, p.left);
-        r.* = try mustIndex(right, p.right);
+        l.* = try mustIndex(left_in, p.left);
+        r.* = try mustIndex(right_in, p.right);
     }
+    const left = if (nan_is_missing) try verbs.nanAsNull(a, left_in, li) else left_in;
+    const right = if (nan_is_missing) try verbs.nanAsNull(a, right_in, ri) else right_in;
     const pairs = std.math.mul(usize, left.len, right.len) catch return error.TooLarge;
     if (pairs > max_join_where_pairs) return error.TooLarge;
     var lrows: std.ArrayList(u32) = .empty;
@@ -210,6 +220,11 @@ pub const MergeOrderedSpec = struct {
     /// Appended to a right column whose name the left has (pandas' `"_y"`; the left
     /// keeps its name, where pandas would write `"_x"`).
     suffix: []const u8 = "_y",
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN key and a null key are one
+    /// missing key, which matches itself (`JoinSpec.nan_is_missing`) and sorts last with the missing keys; the key
+    /// columns come back with a null where the input held a NaN. polars-style default: a NaN is a key of its own,
+    /// sorted as the greatest number.
+    nan_is_missing: bool = false,
 };
 
 /// pandas `merge_ordered(left, right, on, how="outer")`: a full outer join on `on`,
@@ -220,10 +235,10 @@ pub fn mergeOrdered(a: std.mem.Allocator, left: Frame, right: Frame, spec: Merge
     // empty from the cells the side had empty itself.
     const l = if (spec.fill_forward) try withMarker(a, left, left_mark) else left;
     const r = if (spec.fill_forward) try withMarker(a, right, right_mark) else right;
-    const j = try verbs.joinChecked(a, l, r, .{ .keys = spec.on, .how = .full, .suffix = spec.suffix, .coalesce_keys = true });
+    const j = try verbs.joinChecked(a, l, r, .{ .keys = spec.on, .how = .full, .suffix = spec.suffix, .coalesce_keys = true, .nan_is_missing = spec.nan_is_missing });
     const then = try a.alloc(sp.SortKey, spec.on.len - 1);
     for (then, spec.on[1..]) |*t, k| t.* = .{ .key = k };
-    var out = try verbs.sort(a, j, .{ .key = spec.on[0], .then_by = then, .missing = .last });
+    var out = try verbs.sort(a, j, .{ .key = spec.on[0], .then_by = then, .missing = .last, .nan_is_missing = spec.nan_is_missing });
     if (spec.fill_forward) out = try fillGaps(a, out, left, spec.on);
     return out;
 }
@@ -305,6 +320,8 @@ pub const PivotManySpec = struct {
     margins: bool = false,
     margins_name: []const u8 = "All",
     sort_columns: bool = true,
+    /// As `PivotSpec.nan_is_missing`, for every value column.
+    nan_is_missing: bool = false,
 };
 
 /// `pivot` with several value columns (pandas `pivot_table(values=[...])`, polars
@@ -332,6 +349,7 @@ pub fn pivotMany(a: std.mem.Allocator, f: Frame, spec: PivotManySpec) Error!Fram
             .margins = spec.margins,
             .margins_name = spec.margins_name,
             .sort_columns = spec.sort_columns,
+            .nan_is_missing = spec.nan_is_missing,
         });
         const block = std.math.mul(usize, p.len, p.columns.len - 1) catch return error.TooLarge;
         cells = std.math.add(usize, cells, block) catch return error.TooLarge;
@@ -341,12 +359,13 @@ pub fn pivotMany(a: std.mem.Allocator, f: Frame, spec: PivotManySpec) Error!Fram
         p.columns = cols;
         if (out) |o| {
             // The row keys come out in one order for one frame, but a join on the key
-            // does not lean on that.
+            // does not lean on that. Each block holds every row key once, the null one
+            // included, so the null key matches its own row (`nulls_equal`).
             const rk = try a.alloc(Column, cols.len);
             @memcpy(rk, cols);
             rk[0].name = try std.mem.concat(a, u8, &.{ spec.row_key, "\x00right" });
             p.columns = rk;
-            const j = try verbs.joinChecked(a, o, p, .{ .on = spec.row_key, .right_on = &.{rk[0].name}, .how = .left });
+            const j = try verbs.joinChecked(a, o, p, .{ .on = spec.row_key, .right_on = &.{rk[0].name}, .how = .left, .nulls_equal = true });
             out = j;
         } else out = p;
     }
@@ -365,14 +384,18 @@ pub const PivotKeysSpec = struct {
     /// A number for an empty cell; `fill` of a number is the same and `fill_value` wins when both are set.
     fill_value: ?f64 = null,
     separator: []const u8 = "_",
+    /// As `PivotSpec.nan_is_missing`: a NaN row or column key is a missing key as a null is (the key columns come
+    /// back with a null where the input held a NaN, a NaN column key is named as a null one), the cells skip a NaN value.
+    nan_is_missing: bool = false,
 };
 
 /// `pivotMany` with several row and column key columns: the row keys come out as
 /// their own columns (pandas' MultiIndex rows, flattened), then
 /// `{value}{sep}{key1}{sep}{key2}…` per value and column-key combination.
-pub fn pivotKeys(a: std.mem.Allocator, f: Frame, spec: PivotKeysSpec) Error!Frame {
-    try checkRows(f);
+pub fn pivotKeys(a: std.mem.Allocator, f_in: Frame, spec: PivotKeysSpec) Error!Frame {
+    try checkRows(f_in);
     if (spec.row_keys.len == 0 or spec.col_keys.len == 0) return error.NoSuchColumn;
+    const f = if (spec.nan_is_missing) try verbs.nanAsNull(a, f_in, try nameIdxs(a, f_in, try std.mem.concat(a, []const u8, &.{ spec.row_keys, spec.col_keys }))) else f_in;
     const rk_name = "\x00rk";
     const ck_name = "\x00ck";
     const fac = an.factorize(a, f, .{ .cols = spec.row_keys, .out = rk_name }) catch |e| return liftAnalysis(e);
@@ -397,7 +420,7 @@ pub fn pivotKeys(a: std.mem.Allocator, f: Frame, spec: PivotKeysSpec) Error!Fram
     for (data[0..w], 0..) |*d, i| d.* = fac.frame.columnAt(i);
     data[w] = try fm.columnFromCells(a, texts);
     const work: Frame = .{ .columns = cols, .data = data, .len = f.len };
-    const p = try pivotMany(a, work, .{ .row_key = rk_name, .col_key = ck_name, .values = spec.values, .agg = spec.agg, .q = spec.q, .skip_na = spec.skip_na, .fill_value = spec.fill_value, .separator = spec.separator });
+    const p = try pivotMany(a, work, .{ .row_key = rk_name, .col_key = ck_name, .values = spec.values, .agg = spec.agg, .q = spec.q, .skip_na = spec.skip_na, .fill_value = spec.fill_value, .separator = spec.separator, .nan_is_missing = spec.nan_is_missing });
     // Code `i` is row `i` of the uniques; -1 (a missing key cell) reads as nulls.
     const idx = try a.alloc(u32, p.len);
     const codes = p.columnAt(0);

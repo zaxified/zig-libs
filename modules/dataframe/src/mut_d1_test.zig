@@ -545,6 +545,22 @@ test "mutation 2026-11-29: list_eval bodies read nan_is_missing: is_null of an e
     try testing.expectEqual(@as(f64, 4), (if (c1 == .list) c1.list.get(0) else c1).float);
 }
 
+test "mutation 2026-11-29: list_eval over a list that is no column: struct_fields on the element (col \"\") reads the scope's storage at compile time and refuses (d1 339)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try oneRow(a);
+    // The sub-scope of a literal list has no storage of its own: its one column is `.nulls`, which is no record,
+    // so `struct_fields` over it is `BadExpr` at compile time (the storage tag is read with zero rows in scope).
+    const lit_list: Expr = .{ .lit = try lf.makeList(a, &.{ .{ .int = 1 }, .{ .int = 2 } }) };
+    const el: Expr = .{ .col = "" };
+    const sf: Expr = .{ .struct_fields = .{ .x = &el, .fields = &.{} } };
+    const ev: Expr = .{ .list_eval = .{ .x = &lit_list, .body = &sf } };
+    try testing.expectError(error.BadExpr, evalOne(a, f, ev, false));
+    const ev2: Expr = .{ .list_filter = .{ .x = &lit_list, .pred = &sf } };
+    try testing.expectError(error.BadExpr, evalOne(a, f, ev2, false));
+}
+
 test "mutation 2026-11-29: a width-typed operation inside another one leaves one value on the stack; a width pow of a null is a missing operand under nan_is_missing (d1 395 396 397 398)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
