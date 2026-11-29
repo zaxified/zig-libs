@@ -17,7 +17,6 @@ const std = @import("std");
 const datefmt = @import("datefmt");
 const tz = @import("tz");
 const vm = @import("value.zig");
-const keys = @import("keys.zig");
 const Value = vm.Value;
 
 const us_per_s: i64 = vm.timestamp_units_per_second;
@@ -665,10 +664,6 @@ pub fn fromLocal(a: std.mem.Allocator, v: Value, zone: *const tz.Zone, policy: T
     // the product only overflows at the very edge of the range.
     const us = std.math.add(i64, std.math.mul(i64, utc, us_per_s) catch return .null, frac) catch return .null;
     return write(a, us, in.shape);
-}
-
-pub fn isMissing(v: Value) bool {
-    return keys.isMissing(v);
 }
 
 /// `roundTo` of a zoned instant (polars `dt.truncate`/`dt.round`, pandas `dt.floor`/`dt.ceil`

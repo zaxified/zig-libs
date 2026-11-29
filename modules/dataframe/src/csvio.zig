@@ -1422,6 +1422,9 @@ pub const CsvWriteOptions = struct {
     header: bool = true,
     /// What a null cell is written as (polars `null_value`, pandas `na_rep`); a NaN is written `NaN`.
     null_text: []const u8 = "",
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN is a missing cell and is written as
+    /// `null_text` (pandas' `na_rep`), like a null; polars writes it as `NaN`.
+    nan_is_missing: bool = false,
     quote_style: CsvQuote = .necessary,
     /// pandas ends a line with LF on Linux, and so does polars; RFC 4180 says CRLF.
     line_terminator: csvstream.LineTerminator = .lf,
@@ -1608,7 +1611,7 @@ pub fn writeCsv(a: std.mem.Allocator, w: *std.Io.Writer, f: Frame, opts: CsvWrit
                     break :blk ub[0..t.len];
                 } else std.fmt.bufPrint(&nb, "{d}", .{i}) catch unreachable,
                 .float => |x| if (std.math.isNan(x))
-                    "NaN" // polars: a NaN is a value and is written as one; `null_text` is for the null only
+                    (if (opts.nan_is_missing) opts.null_text else "NaN") // polars: a NaN is a value and is written as one; `null_text` is for the null only
                 else if (std.math.isInf(x))
                     (if (x > 0) "inf" else "-inf")
                 else if (opts.float_scientific) |sci|

@@ -93,6 +93,24 @@ pub const ListOp = union(enum) {
     item,
 };
 
+/// `listCell` with pandas' view when `nan_is_missing` (`Assign.nan_is_missing`): for the reductions, a NaN element
+/// is a null element (skipped); polars: a NaN is a value (`sum`/`mean` carry it, `min`/`max` pass over it).
+pub fn listCellIn(a: std.mem.Allocator, v: Value, op: ListOp, nan_is_missing: bool) Error!Value {
+    if (!nan_is_missing or v != .list) return listCell(a, v, op);
+    switch (op) {
+        .sum, .mean, .min, .max, .arg_min, .arg_max, .median, .std, .@"var", .n_unique => {},
+        else => return listCell(a, v, op),
+    }
+    const l = v.list;
+    const cells = try a.alloc(Value, l.len());
+    defer a.free(cells);
+    for (cells, 0..) |*c, i| {
+        const e = l.get(i);
+        c.* = if (e == .float and std.math.isNan(e.float)) .null else e;
+    }
+    return listCell(a, try makeList(a, cells), op);
+}
+
 /// `op` over the cell `v`.
 pub fn listCell(a: std.mem.Allocator, v: Value, op: ListOp) Error!Value {
     if (v != .list) return .null;

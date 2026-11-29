@@ -494,6 +494,11 @@ pub const Partition = struct {
 /// `for key, group in df.groupby(...)`): the escape hatch for per-group logic no verb
 /// says. A missing key is a partition of its own.
 pub fn partitionBy(a: std.mem.Allocator, f: Frame, by: []const []const u8) Error![]const Partition {
+    return partitionByIn(a, f, by, false);
+}
+
+/// `partitionBy` with pandas' view when `nan_is_missing`: a NaN key and a null key are one partition.
+pub fn partitionByIn(a: std.mem.Allocator, f: Frame, by: []const []const u8, nan_is_missing: bool) Error![]const Partition {
     try checkRows(f);
     const idxs = try a.alloc(usize, by.len);
     var nm = try fm.NameIndex.init(a, f.columns);
@@ -502,7 +507,7 @@ pub fn partitionBy(a: std.mem.Allocator, f: Frame, by: []const []const u8) Error
     const rows = try verbs.keyRows(a, f, idxs);
     const pos = try a.alloc(usize, idxs.len);
     for (pos, 0..) |*p, i| p.* = i;
-    const fac = try keys.factorize(a, rows, pos, .own);
+    const fac = try keys.factorize(a, rows, pos, keys.nanMode(nan_is_missing));
     const mem = try keys.members(a, fac.ids, fac.groups());
     const out = try a.alloc(Partition, fac.groups());
     for (out, fac.firsts, 0..) |*p, first, g| {
@@ -528,6 +533,8 @@ pub const ValueCountsSpec = struct {
     sort: bool = true,
     /// Fewest first (pandas `ascending=True`; polars `sort` is descending only).
     ascending: bool = false,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN key and a null key are one missing key (pandas `value_counts(dropna=...)`); polars: a NaN is a key of its own.
+    nan_is_missing: bool = false,
 };
 
 /// Rows per distinct key, most frequent first, ties in first-seen order (pandas and
@@ -542,6 +549,7 @@ fn valueCountsImpl(a: std.mem.Allocator, f: Frame, spec: ValueCountsSpec, compti
         .group_by = spec.cols,
         .aggs = &.{.{ .src = spec.cols[0], .out = spec.out, .func = .size }},
         .drop_missing_keys = !spec.keep_missing,
+        .nan_is_missing = spec.nan_is_missing,
     });
     // By position: `out` may be numbered if a key column has that name.
     const last = g.columns.len - 1;
@@ -565,7 +573,7 @@ fn groupSizes(a: std.mem.Allocator, f: Frame, spec: ValueCountsSpec) Error!Frame
     var nm = try fm.NameIndex.init(a, f.columns);
     defer nm.deinit(a);
     for (gidx, spec.cols) |*ci, name| ci.* = try nm.must(name);
-    const fac = try verbs.factorKeys(a, f, gidx);
+    const fac = try verbs.factorKeysIn(a, f, gidx, spec.nan_is_missing);
     const n = fac.groups();
     try core.aggregateCellsWithin(n, 1);
     const cols = try a.alloc(Column, gidx.len + 1);
@@ -584,7 +592,7 @@ fn groupSizes(a: std.mem.Allocator, f: Frame, spec: ValueCountsSpec) Error!Frame
         data[gidx.len] = .{ .int = .{ .values = counts } };
     }
     var out: Frame = .{ .columns = cols, .data = data, .len = n };
-    if (!spec.keep_missing) out = try verbs.dropna(a, out, .{ .subset = spec.cols });
+    if (!spec.keep_missing) out = try verbs.dropna(a, out, .{ .subset = spec.cols, .nan_is_missing = spec.nan_is_missing });
     return out;
 }
 
@@ -593,8 +601,8 @@ fn groupSizes(a: std.mem.Allocator, f: Frame, spec: ValueCountsSpec) Error!Frame
 /// column per numeric column (`cols` empty) or per named column. `count` is the non-null cells
 /// (a NaN is a value and is counted), `null_count` the null ones. NaN propagates through `mean`
 /// and `std`; `min` and `max` ignore it (all NaN: NaN); the percentiles are polars' default
-/// `nearest` over the values with NaN the greatest. When no described column holds a value, only
-/// the `count` and `null_count` rows are answered. Pandas' shape (eight rows, linear percentiles,
+/// `nearest` over the values with NaN the greatest. Where no column holds a value the nine rows are still
+/// answered (`count` 0, `null_count`, the rest null: `DataFrame.describe()`, not `Series.describe()`). Pandas' shape (eight rows, linear percentiles,
 /// NaN skipped, `include`/`exclude`) stays in `describeWith`.
 pub fn describe(a: std.mem.Allocator, f: Frame, cols_in: []const []const u8) Error!Frame {
     return describeImpl(a, f, cols_in, true);
@@ -690,7 +698,6 @@ fn describeImpl(a: std.mem.Allocator, f: Frame, cols_in: []const []const u8, com
     defer a.free(per);
     const vals = try a.alloc(f64, f.len);
     defer a.free(vals);
-    var any_present = false;
     for (names, per) |n, *cells| {
         const col = f.columnAt(try nm.must(n));
         var m: usize = 0;
@@ -709,11 +716,11 @@ fn describeImpl(a: std.mem.Allocator, f: Frame, cols_in: []const []const u8, com
                 m += 1;
             } else if (col.get(i) == .null) nulls += 1;
         }
-        if (m > 0) any_present = true;
         polarsStats(vals[0..m], nulls, cells);
     }
-    // Nothing present anywhere: polars answers `count` and `null_count` only.
-    const rows: usize = if (any_present or names.len == 0) polars_rows.len else 2;
+    // The frame verb follows `DataFrame.describe()` (O2): nine rows even where no column holds a value
+    // (`count` 0, `null_count`, the rest null); `Series.describe()` answers two rows there, and does not apply.
+    const rows: usize = polars_rows.len;
     const cols = try a.alloc(Column, 1 + names.len);
     cols[0] = .{ .name = "statistic", .type = .text };
     for (cols[1..], names) |*c, n| c.* = .{ .name = n, .type = .float };
@@ -727,7 +734,8 @@ fn describeImpl(a: std.mem.Allocator, f: Frame, cols_in: []const []const u8, com
 
 /// pandas' `describe()`: one row per statistic (`count`, `mean`, `std`, `min`, `25%`,
 /// `50%`, `75%`, `max`), linear percentiles, missing values (NaN included) skipped. The pandas
-/// shape behind `describeWith`; W3 gives `describe` an explicit option for it.
+/// shape behind `describeWith`, which is the pandas entry point (`describe` follows polars' `DataFrame.describe`, with no
+/// `nan_is_missing` option: asking for pandas is asking for `describeWith`).
 fn describePandas(a: std.mem.Allocator, f_in: Frame, cols_in: []const []const u8) Error!Frame {
     const f = try floatStorageAsFloat(a, f_in);
     var nm = try fm.NameIndex.init(a, f.columns);
@@ -757,7 +765,7 @@ fn describePandas(a: std.mem.Allocator, f_in: Frame, cols_in: []const []const u8
         // pandas: linear quantiles, NaN skipped; `describe` reports floats of the stored value: a
         // duration or timestamp quantile must not be cut to whole microseconds (fuzz seed 1841).
         for (aggs, stats) |*ag, st| ag.* = .{ .src = n, .out = st.name, .func = st.func, .q = st.q, .interpolation = .linear };
-        const one = try verbs.aggregate(a, f, .{ .group_by = &.{}, .aggs = aggs, .skip_na = true, .temporal_results = false });
+        const one = try verbs.aggregate(a, f, .{ .group_by = &.{}, .aggs = aggs, .skip_na = true, .temporal_results = false, .nan_is_missing = true });
         for (&cells, 0..) |*c, si| {
             // No rows: every statistic stays null.
             const v: Value = if (one.len == 0) .null else one.columnAt(si).get(0);
@@ -1050,6 +1058,9 @@ pub const QuantilesSpec = struct {
     interpolation: sp.Interpolation = .linear,
     /// The first output column, holding the probabilities.
     q_name: []const u8 = "quantile",
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN is a missing cell and left out
+    /// of the quantile (pandas); polars: a NaN is the greatest value.
+    nan_is_missing: bool = false,
 };
 
 pub const QuantilesError = Error || error{BadArgument};
@@ -1100,7 +1111,7 @@ pub fn quantiles(a: std.mem.Allocator, f: Frame, spec: QuantilesSpec) QuantilesE
         var m: usize = 0;
         for (0..f.len) |ri| {
             const v = col.get(ri);
-            if (v == .null) continue; // a NaN is a value, the greatest (polars quantile); W3: nan_is_missing
+            if (keys.isMissingIn(v, spec.nan_is_missing)) continue; // a NaN is a value, the greatest (polars quantile), unless `nan_is_missing`
             const x = v.asFloat() orelse continue;
             vals[m] = x;
             m += 1;
@@ -1125,6 +1136,8 @@ pub const OhlcSpec = struct {
     sort_groups: bool = false,
     /// As `AggregateSpec.drop_missing_keys`.
     drop_missing_keys: bool = false,
+    /// As `AggregateSpec.nan_is_missing`.
+    nan_is_missing: bool = false,
 };
 
 /// The four aggregations of an open-high-low-close bar over `value_col`, named as `OhlcSpec`
@@ -1151,6 +1164,7 @@ pub fn ohlc(a: std.mem.Allocator, f: Frame, spec: OhlcSpec) Error!Frame {
         .skip_na = true,
         .sort_groups = spec.sort_groups,
         .drop_missing_keys = spec.drop_missing_keys,
+        .nan_is_missing = spec.nan_is_missing,
     });
 }
 
@@ -1213,7 +1227,13 @@ pub fn clip(a: std.mem.Allocator, f: Frame, spec: ClipSpec) Error!Frame {
 }
 
 pub const ReplacePair = struct { from: Value, to: Value };
-pub const ReplaceSpec = struct { col: []const u8, pairs: []const ReplacePair };
+pub const ReplaceSpec = struct {
+    col: []const u8,
+    pairs: []const ReplacePair,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN and a null are one key, so a `from` NaN
+    /// matches a null cell too (pandas `replace(nan, x)`); polars: a NaN key matches a NaN cell only.
+    nan_is_missing: bool = false,
+};
 
 /// Map values of a column by key equality (pandas `replace`, polars `replace`); the
 /// first matching pair wins, and a missing `from` matches missing cells. The declared
@@ -1229,7 +1249,7 @@ pub fn replace(a: std.mem.Allocator, f: Frame, spec: ReplaceSpec) Error!Frame {
     var n: u32 = 0;
     for (spec.pairs) |p| {
         scratch.clearRetainingCapacity();
-        try keys.encode(a, &scratch, p.from, .own);
+        try keys.encode(a, &scratch, p.from, keys.nanMode(spec.nan_is_missing));
         const id = try t.getOrPutBytes(a, scratch.items);
         if (id == n) {
             tos[id] = p.to;
@@ -1242,7 +1262,7 @@ pub fn replace(a: std.mem.Allocator, f: Frame, spec: ReplaceSpec) Error!Frame {
     for (cells, 0..) |*o, ri| {
         const v = col.get(ri);
         scratch.clearRetainingCapacity();
-        try keys.encode(a, &scratch, v, .own);
+        try keys.encode(a, &scratch, v, keys.nanMode(spec.nan_is_missing));
         o.* = if (try t.getBytes(scratch.items)) |id| tos[id] else v;
     }
     // A replacement may not fit a declared width (`conform` makes the storage agree with it).
@@ -1277,7 +1297,7 @@ pub const CutSpec = struct {
     /// pandas' `_round_frac` does (more of them when two edges would print alike). Without
     /// `labels`; the text is the one pandas prints, with `inf` for an infinite edge.
     interval_labels: bool = false,
-    /// pandas' `precision`, the decimals the interval labels keep (default 3; `.pandas` style only).
+    /// pandas' `precision`, the decimals the interval labels keep (default 3; read for the `.pandas` style and for a bin count, which only pandas has).
     precision: u8 = 3,
     /// Also write each row's bin right edge as a float column of this name: polars `include_breaks`
     /// (its `breakpoint` field; give `-inf`/`inf` as outer edges for polars' open ends).
@@ -1306,7 +1326,7 @@ pub fn binEdges(a: std.mem.Allocator, f: Frame, col: []const u8, bins: usize, ri
     var have = false;
     for (0..f.len) |ri| {
         const v = c.get(ri);
-        if (keys.isNa(v)) continue; // the range of the numbers (W3: nan_is_missing)
+        if (keys.isNa(v)) continue; // the range of the numbers: a NaN has no place in it under either engine
         const x = v.asFloat() orelse continue;
         if (!have) {
             mn = x;
@@ -1404,6 +1424,8 @@ pub fn cut(a: std.mem.Allocator, f: Frame, spec: CutSpec) CutError!Frame {
     // Interval texts (two prints per bin and the precision search) are built for every bin,
     // used or not: with `bins` as a count, bound them by the rows (or 4096 bins).
     if (spec.edges.len == 0 and spec.interval_labels and spec.labels.len == 0 and spec.bins > @max(f.len, 4096)) return error.TooLarge;
+    // A bin COUNT has no polars counterpart (polars' `cut` takes breaks), so pandas decides: its edges (`binEdges`) and its
+    // rounded interval labels, under every `style` (SPEC § Reference roles).
     const e = if (spec.edges.len > 0) spec.edges else try binEdges(a, f, spec.col, spec.bins, spec.right);
     if (e.len < 2) return error.BadEdges;
     for (e[0 .. e.len - 1], e[1..]) |l, m| {
@@ -1411,7 +1433,7 @@ pub fn cut(a: std.mem.Allocator, f: Frame, spec: CutSpec) CutError!Frame {
     }
     if (spec.labels.len != 0 and spec.labels.len != e.len - 1) return error.BadEdges;
     const labels: []const []const u8 = if (spec.labels.len != 0) spec.labels else if (spec.interval_labels)
-        (if (spec.style == .polars) try polarsIntervalLabels(a, e, spec.right) else try intervalLabels(a, e, spec.right, spec.include_lowest, spec.precision))
+        (if (spec.style == .polars and spec.edges.len > 0) try polarsIntervalLabels(a, e, spec.right) else try intervalLabels(a, e, spec.right, spec.include_lowest, spec.precision))
     else
         &.{};
     const col = f.columnAt(ci);

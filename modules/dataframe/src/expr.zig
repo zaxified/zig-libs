@@ -993,6 +993,8 @@ const RegexInst = struct {
 const Program = struct {
     code: []const Inst,
     stack: usize,
+    /// `Assign.nan_is_missing`, captured at compile time (nested bodies too): the cell evaluators read it here.
+    nan_is_missing: bool = false,
 };
 
 const Compiler = struct {
@@ -1003,6 +1005,8 @@ const Compiler = struct {
     /// expression: a body reached through a node shared by several parents is walked once per
     /// path, and each nested compiler had a budget of its own (sweep A-2).
     visits: *usize,
+    /// `Assign.nan_is_missing`, handed to every program this compiler (and the ones nested in it) makes.
+    nim: bool = false,
     code: std.ArrayList(Inst) = .empty,
     max: usize = 0,
     cur: usize = 0,
@@ -1115,9 +1119,9 @@ const Compiler = struct {
         const progs = try c.a.alloc(Program, fields.len);
         for (fields, progs) |*nf, *pr| {
             if ((try seen.getOrPut(c.a, nf.name)).found_existing) return error.BadExpr;
-            var sub: Compiler = .{ .a = c.a, .f = .{ .columns = cols, .data = sc.children, .len = sc.len }, .visits = c.visits };
+            var sub: Compiler = .{ .a = c.a, .f = .{ .columns = cols, .data = sc.children, .len = sc.len }, .visits = c.visits, .nim = c.nim };
             try sub.go(&nf.x, depth + 1);
-            pr.* = .{ .code = sub.code.items, .stack = sub.max };
+            pr.* = .{ .code = sub.code.items, .stack = sub.max, .nan_is_missing = c.nim };
         }
         var names: std.ArrayList([]const u8) = .empty;
         var src: std.ArrayList(FieldSrc) = .empty;
@@ -1845,12 +1849,12 @@ const Compiler = struct {
                     .list => |lc| data[0] = lc.items.*,
                     else => {},
                 };
-                var sub: Compiler = .{ .a = c.a, .f = .{ .columns = cols, .data = data, .len = 0 }, .element_scope = true, .visits = c.visits };
+                var sub: Compiler = .{ .a = c.a, .f = .{ .columns = cols, .data = data, .len = 0 }, .element_scope = true, .visits = c.visits, .nim = c.nim };
                 if (e.* == .list_eval) sub.body_root = r.body;
                 try sub.go(r.body, depth + 1);
                 const root: ?*ElemVec = if (r.body.* == .element_op and r.body.element_op.op == .unique) sub.vecs.items[sub.vecs.items.len - 1] else null;
                 try c.push(.{ .list_map = .{
-                    .body = .{ .code = sub.code.items, .stack = sub.max },
+                    .body = .{ .code = sub.code.items, .stack = sub.max, .nan_is_missing = c.nim },
                     .filter = e.* == .list_filter,
                     .elem = elem,
                     .vecs = sub.vecs.items,
@@ -1870,10 +1874,10 @@ const Compiler = struct {
                     .unique => if (c.body_root != e) return error.BadExpr,
                     else => {},
                 }
-                var arg: Compiler = .{ .a = c.a, .f = c.f, .element_scope = true, .visits = c.visits };
+                var arg: Compiler = .{ .a = c.a, .f = c.f, .element_scope = true, .visits = c.visits, .nim = c.nim };
                 try arg.go(r.x, depth + 1);
                 const v = try c.a.create(ElemVec);
-                v.* = .{ .arg = .{ .code = arg.code.items, .stack = arg.max }, .op = r.op };
+                v.* = .{ .arg = .{ .code = arg.code.items, .stack = arg.max, .nan_is_missing = c.nim }, .op = r.op };
                 // The argument's own `element_op` nodes are reset with this one.
                 for (arg.vecs.items) |nested| try c.vecs.append(c.a, nested);
                 try c.vecs.append(c.a, v);
@@ -1957,11 +1961,11 @@ fn holidayDays(a: std.mem.Allocator, hs: []const ds.Date) Error![]const i64 {
     return days[0..k];
 }
 
-fn compile(a: std.mem.Allocator, f: Frame, e: *const Expr) Error!Program {
+fn compile(a: std.mem.Allocator, f: Frame, e: *const Expr, nan_is_missing: bool) Error!Program {
     var visits: usize = 0;
-    var c: Compiler = .{ .a = a, .f = f, .visits = &visits };
+    var c: Compiler = .{ .a = a, .f = f, .visits = &visits, .nim = nan_is_missing };
     try c.go(e, 0);
-    return .{ .code = c.code.items, .stack = c.max };
+    return .{ .code = c.code.items, .stack = c.max, .nan_is_missing = nan_is_missing };
 }
 
 /// The value set of `is_in`: each canonical key, u32 length prefixed. A short scan
@@ -1971,7 +1975,7 @@ fn encodeSet(a: std.mem.Allocator, values: []const Value) Error![]const u8 {
     var one: std.ArrayList(u8) = .empty;
     defer one.deinit(a);
     for (values) |v| {
-        if (v == .null) continue; // null is in no set; NaN is a value (polars)
+        if (v == .null) continue; // null is in no set (polars; pandas `isin([None])` finds nothing in a float column either); NaN is a value
         one.clearRetainingCapacity();
         try keys.encode(a, &one, v, .own);
         const n = try keyLen(one.items.len);
@@ -2035,9 +2039,21 @@ fn roundHalfEven(x: f64) f64 {
 }
 
 fn evalUnary(a: std.mem.Allocator, op: Unary, v: Value) Error!Value {
+    return evalUnaryIn(a, op, v, false);
+}
+
+/// `evalUnary` with `Program.nan_is_missing`: it changes `is_null` / `not_null` only; `is_nan` and every
+/// arithmetic function stay IEEE.
+fn evalUnaryIn(a: std.mem.Allocator, op: Unary, v: Value, nan_is_missing: bool) Error!Value {
+    // pandas: a null in a float column is a NaN, so `is_nan` holds for it.
+    if (nan_is_missing and v == .null) switch (op) {
+        .is_nan => return .{ .bool = true },
+        .is_not_nan, .is_finite, .is_infinite => return .{ .bool = false },
+        else => {},
+    };
     switch (op) {
-        .is_null => return .{ .bool = keys.isNull(v) },
-        .not_null => return .{ .bool = !keys.isNull(v) },
+        .is_null => return .{ .bool = keys.isMissingIn(v, nan_is_missing) },
+        .not_null => return .{ .bool = !keys.isMissingIn(v, nan_is_missing) },
         .is_nan, .is_not_nan, .is_finite, .is_infinite => {
             const x: f64 = switch (v) {
                 .float => |f| f,
@@ -2158,6 +2174,24 @@ fn evalUnary(a: std.mem.Allocator, op: Unary, v: Value) Error!Value {
         .radians => .{ .float = x * (std.math.pi / 180.0) },
         else => unreachable, // handled above
     };
+}
+
+/// A comparison with a NaN (or null: one missing value there) operand under `Program.nan_is_missing`: IEEE's (pandas),
+/// false, and `ne` true; a power of a missing operand is IEEE's too (`nan ** 0` and `1 ** nan` are 1). null when the pair
+/// is none of that (`evalBinary` answers). polars' total order (NaN the greatest, equal to itself; null null) is the default.
+fn pdBinary(a: std.mem.Allocator, op: Binary, l: Value, r: Value) Error!?Value {
+    const ln = l == .null or (l == .float and std.math.isNan(l.float));
+    const rn = r == .null or (r == .float and std.math.isNan(r.float));
+    if (!(ln or rn)) return null;
+    switch (op) {
+        .eq, .lt, .le, .gt, .ge => return .{ .bool = false },
+        .ne => return .{ .bool = true },
+        .pow => {
+            const nan: Value = .{ .float = std.math.nan(f64) };
+            return try evalBinary(a, op, if (l == .null) nan else l, if (r == .null) nan else r);
+        },
+        else => return null,
+    }
 }
 
 fn evalBinary(a: std.mem.Allocator, op: Binary, l: Value, r: Value) Error!Value {
@@ -2511,19 +2545,20 @@ fn eval(tmp: std.mem.Allocator, last: std.mem.Allocator, one_a: std.mem.Allocato
                 stack[sp] = v;
                 sp += 1;
             },
-            .unary => |op| stack[sp - 1] = try evalUnary(a, op, stack[sp - 1]),
+            .unary => |op| stack[sp - 1] = try evalUnaryIn(a, op, stack[sp - 1], p.nan_is_missing),
             .binary => |op| {
-                stack[sp - 2] = try evalBinary(a, op, stack[sp - 2], stack[sp - 1]);
+                stack[sp - 2] = (if (p.nan_is_missing) try pdBinary(a, op, stack[sp - 2], stack[sp - 1]) else null) orelse try evalBinary(a, op, stack[sp - 2], stack[sp - 1]);
                 sp -= 1;
             },
             .binary_w => |b| {
-                stack[sp - 2] = try evalBinaryW(a, b.op, b.ty, stack[sp - 2], stack[sp - 1]);
+                stack[sp - 2] = (if (p.nan_is_missing) try pdBinary(a, b.op, stack[sp - 2], stack[sp - 1]) else null) orelse try evalBinaryW(a, b.op, b.ty, stack[sp - 2], stack[sp - 1]);
                 sp -= 1;
             },
             .unary_w => |u| stack[sp - 1] = try evalUnaryW(a, u.op, u.ty, stack[sp - 1]),
             .fit => |t| stack[sp - 1] = fitCell(stack[sp - 1], t),
             .is_in => |set| {
-                const v = stack[sp - 1];
+                // pandas: a null cell is a NaN, which `isin` finds when the set has one.
+                const v = if (p.nan_is_missing and stack[sp - 1] == .null) Value{ .float = std.math.nan(f64) } else stack[sp - 1];
                 if (v == .null) {
                     stack[sp - 1] = .null;
                 } else {
@@ -2541,7 +2576,7 @@ fn eval(tmp: std.mem.Allocator, last: std.mem.Allocator, one_a: std.mem.Allocato
                 const base = sp - n;
                 var res: Value = .null;
                 for (stack[base..sp]) |v| {
-                    if (v != .null) {
+                    if (!keys.isMissingIn(v, p.nan_is_missing)) {
                         res = v;
                         break;
                     }
@@ -2569,7 +2604,10 @@ fn eval(tmp: std.mem.Allocator, last: std.mem.Allocator, one_a: std.mem.Allocato
             .round => |r| stack[sp - 1] = if (stack[sp - 1] == .null) .null else fnx.round(stack[sp - 1], r.decimals, r.mode),
             .round_sig_figs => |d| stack[sp - 1] = if (stack[sp - 1] == .null) .null else fnx.roundSigFigs(stack[sp - 1], d),
             .is_close => |r| {
-                stack[sp - 2] = fnx.isClose(stack[sp - 2], stack[sp - 1], r.rel_tol, r.abs_tol, r.nans_equal);
+                const nan: Value = .{ .float = std.math.nan(f64) };
+                const l = if (p.nan_is_missing and stack[sp - 2] == .null) nan else stack[sp - 2];
+                const rv = if (p.nan_is_missing and stack[sp - 1] == .null) nan else stack[sp - 1];
+                stack[sp - 2] = fnx.isClose(l, rv, r.rel_tol, r.abs_tol, r.nans_equal);
                 sp -= 1;
             },
             .pad, .slice, .strip_chars, .translate, .to_integer, .contains_any, .replace_many => {
@@ -2635,7 +2673,7 @@ fn eval(tmp: std.mem.Allocator, last: std.mem.Allocator, one_a: std.mem.Allocato
                     else => unreachable, // the prong names these five
                 };
             },
-            .list => |op| stack[sp - 1] = try lf.listCell(a, stack[sp - 1], op),
+            .list => |op| stack[sp - 1] = try lf.listCellIn(a, stack[sp - 1], op, p.nan_is_missing),
             .bin => |op| {
                 const v = stack[sp - 1];
                 stack[sp - 1] = if (v == .text) try bf.cell(a, v.text, op) else .null;
@@ -2874,7 +2912,7 @@ fn elemFill(v: *ElemVec, a: std.mem.Allocator, one_a: std.mem.Allocator, f: Fram
     for (cells, 0..) |*c, i| c.* = try eval(a, a, one_a, v.arg, f, v.start + i, stack, one);
     v.done = true;
     if (v.op.isAgg()) {
-        v.one = try elemAgg(a, v.op, cells);
+        v.one = try elemAgg(a, v.op, cells, v.arg.nan_is_missing);
         return;
     }
     switch (v.op) {
@@ -2938,7 +2976,15 @@ fn winCells(a: std.mem.Allocator, cells: []const Value, op: wn.WindowOp, out: []
 }
 
 /// An aggregating `ElemOp` over the cells of one list, by `listfn`'s reductions where it has them.
-fn elemAgg(a: std.mem.Allocator, op: ElemOp, cells: []const Value) Error!Value {
+fn elemAgg(a: std.mem.Allocator, op: ElemOp, cells_in: []const Value, nan_is_missing: bool) Error!Value {
+    // pandas' view: a NaN element is a null one.
+    const cells = if (nan_is_missing) blk: {
+        const cs = try a.dupe(Value, cells_in);
+        for (cs) |*c| if (c.* == .float and std.math.isNan(c.float)) {
+            c.* = .null;
+        };
+        break :blk cs;
+    } else cells_in;
     switch (op) {
         .count => {
             var k: i64 = 0;
@@ -3007,6 +3053,12 @@ pub const Assign = struct {
     /// all float; decimal and int: decimal), no results is `.float`, and text or bool
     /// among other kinds is `error.BadExpr`, since no type holds them.
     type: ?ColumnType = null,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN counts as a missing cell for
+    /// `is_null` / `not_null` and `coalesce`, and as a skipped element for the list and `list.eval` reductions
+    /// (`sum`, `mean`, `min`, `max`, `median`, `std`, `var`, `n_unique`, `arg_min`, `arg_max`), and a comparison with
+    /// a NaN operand is IEEE's (false, `ne` true). It never changes arithmetic (IEEE always) or `is_nan`. polars: a NaN
+    /// is a value everywhere (the total order: the greatest, equal to itself).
+    nan_is_missing: bool = false,
 };
 
 /// What the schema says about a nested expression: the inner columns it declares (a list's
@@ -3899,13 +3951,13 @@ fn textPredicate(a: std.mem.Allocator, f: Frame, p: Program) Error!?Typed {
 }
 
 fn mutateOne(a: std.mem.Allocator, f: Frame, as: Assign, typed: bool) Error!Frame {
-    const p = try compile(a, f, &as.expr);
+    const p = try compile(a, f, &as.expr, as.nan_is_missing);
     const existing = f.columnIndex(as.out);
     const width = if (existing == null) f.columns.len + 1 else f.columns.len;
     const at = existing orelse f.columns.len;
     const cols = try a.alloc(Column, width);
     @memcpy(cols[0..f.columns.len], f.columns);
-    if (typed and as.type == null) if (try textPredicate(a, f, p)) |res| {
+    if (typed and !as.nan_is_missing and as.type == null) if (try textPredicate(a, f, p)) |res| {
         cols[at] = .{ .name = as.out, .type = res.ty };
         const data = try a.alloc(ColumnData, width);
         for (data[0..f.columns.len], 0..) |*d, ci| d.* = f.columnAt(ci);
@@ -4041,8 +4093,13 @@ fn mutateOne(a: std.mem.Allocator, f: Frame, as: Assign, typed: bool) Error!Fram
 /// Keep the rows where `e` is true: nested AND/OR/NOT, column against column,
 /// anything `Expr` can say. A null condition drops the row.
 pub fn where(a: std.mem.Allocator, f: Frame, e: *const Expr) Error!Frame {
+    return whereIn(a, f, e, false);
+}
+
+/// `where` with `Assign.nan_is_missing`'s rule for the condition.
+pub fn whereIn(a: std.mem.Allocator, f: Frame, e: *const Expr, nan_is_missing: bool) Error!Frame {
     try core.checkRowsU32(f.len);
-    const p = try compile(a, f, e);
+    const p = try compile(a, f, e, nan_is_missing);
     const stack = try a.alloc(Value, p.stack);
     defer a.free(stack);
     var one: std.ArrayList(u8) = .empty;
@@ -4192,8 +4249,13 @@ pub fn cast(a: std.mem.Allocator, f: Frame, spec: CastSpec) CastError!Frame {
 /// null or non-bool condition is false. Same evaluation (and errors) as `where`, which keeps
 /// the rows instead. The slice is owned by `a`.
 pub fn argWhere(a: std.mem.Allocator, f: Frame, e: *const Expr) Error![]const u32 {
+    return argWhereIn(a, f, e, false);
+}
+
+/// `argWhere` with `Assign.nan_is_missing`'s rule for the condition.
+pub fn argWhereIn(a: std.mem.Allocator, f: Frame, e: *const Expr, nan_is_missing: bool) Error![]const u32 {
     try core.checkRowsU32(f.len);
-    const p = try compile(a, f, e);
+    const p = try compile(a, f, e, nan_is_missing);
     const stack = try a.alloc(Value, p.stack);
     defer a.free(stack);
     var one: std.ArrayList(u8) = .empty;

@@ -330,11 +330,31 @@ pub const WindowSpec = struct {
     reverse: bool = false,
     /// `transform` takes only `group_to_rows` (`error.BadOption` otherwise).
     mapping: Mapping = .group_to_rows,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN in the value column, the
+    /// partition and order columns or the second series of a pair is a missing cell like a null (skipped by
+    /// every window, one partition key with null). Those columns come back with the NaN as a null. polars: a
+    /// NaN is a float value (`cum_sum` carries it, a rank puts it last).
+    nan_is_missing: bool = false,
 };
 
-/// polars (SPEC § Reference roles): only a null is missing; a NaN is a float value in every window.
+/// polars (SPEC § Reference roles): only a null is missing; a NaN is a float value in every window. With
+/// `WindowSpec.nan_is_missing` the window runs on a view whose NaN cells are nulls (`windowReads`).
 inline fn missing(v: Value) bool {
-    return keys.isMissingIn(v, false); // W3: nan_is_missing
+    return keys.isNull(v);
+}
+
+/// The columns a window reads, for the pandas view.
+fn windowReads(a: std.mem.Allocator, spec: WindowSpec) Error![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    try names.append(a, spec.value_col);
+    try names.appendSlice(a, spec.partition_by);
+    try names.appendSlice(a, spec.order_by);
+    switch (spec.op) {
+        .rolling_corr, .rolling_cov => |rp| try names.append(a, rp.other),
+        .ewm_cov, .ewm_corr => |ep| try names.append(a, ep.other),
+        else => {},
+    }
+    return names.items;
 }
 
 /// The type an aggregate of a column of the width type `st` has (W11), where it is not the
@@ -468,8 +488,9 @@ pub const test_hooks = struct {
     }
 };
 
-fn windowImpl(a: std.mem.Allocator, f: Frame, spec: WindowSpec, typed: bool) Error!Frame {
-    try core.checkRowsU32(f.len);
+fn windowImpl(a: std.mem.Allocator, f_in: Frame, spec: WindowSpec, typed: bool) Error!Frame {
+    try core.checkRowsU32(f_in.len);
+    const f = if (spec.nan_is_missing) try verbs.pandasView(a, f_in, true, try windowReads(a, spec)) else f_in;
     const vi = f.columnIndex(spec.value_col) orelse return error.NoSuchColumn;
     const pidx = try a.alloc(usize, spec.partition_by.len);
     defer a.free(pidx);
@@ -1111,7 +1132,7 @@ fn partitions(a: std.mem.Allocator, f: Frame, pidx: []const usize) Error!keys.Fa
     const rows = try verbs.keyRows(a, f, pidx);
     const pos = try a.alloc(usize, pidx.len);
     for (pos, 0..) |*p, i| p.* = i;
-    return keys.factorize(a, rows, pos, keys.nanMode(false)); // W3: nan_is_missing
+    return keys.factorize(a, rows, pos, .own);
 }
 
 /// `fill` in the column's type, if it stays the same value there.

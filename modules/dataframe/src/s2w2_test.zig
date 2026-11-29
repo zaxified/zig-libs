@@ -408,9 +408,10 @@ test "pivot margins (W2-7)" {
     const f = try pivotSample(a);
     const p = try df.pivot(a, f, .{ .row_key = "r", .col_key = "c", .value_col = "v", .margins = true });
     try expectCol(p, "r", &.{ t("a"), t("b"), t("All") });
-    try expectCol(p, "x", &.{ fl(1), fl(3), fl(4) });
-    try expectCol(p, "y", &.{ fl(2), fl(4), fl(6) });
-    try expectCol(p, "All", &.{ fl(3), fl(7), fl(10) });
+    // int sums are Int64 cells, margins included (W3: polars E-pivot_nan_key_sum-pl, pandas int64)
+    try expectCol(p, "x", &.{ i(1), i(3), i(4) });
+    try expectCol(p, "y", &.{ i(2), i(4), i(6) });
+    try expectCol(p, "All", &.{ i(3), i(7), i(10) });
     // A mean margin is the mean of the rows, not of the means.
     const g = try mk(a, &.{ .{ .name = "r", .type = .text }, .{ .name = "c", .type = .text }, .{ .name = "v", .type = .float } }, &.{
         &.{ t("a"), t("x"), fl(1) }, &.{ t("a"), t("x"), fl(2) }, &.{ t("a"), t("y"), fl(6) }, &.{ t("b"), t("x"), fl(3) },
@@ -430,11 +431,13 @@ test "pivot fill of any kind and first-seen column order (W2-7)" {
         &.{ t("a"), t("y"), i(1) }, &.{ t("b"), t("x"), i(4) },
     });
     const p = try df.pivot(a, g, .{ .row_key = "r", .col_key = "c", .value_col = "v", .fill = t("n/a") });
-    try expectCol(p, "x", &.{ t("n/a"), fl(4) });
-    try expectCol(p, "y", &.{ fl(1), t("n/a") });
+    // int sums are Int64 cells, also beside a text fill (W3, as above)
+    try expectCol(p, "x", &.{ t("n/a"), i(4) });
+    try expectCol(p, "y", &.{ i(1), t("n/a") });
     try testing.expectEqualStrings("x", p.columns[1].name);
     const z = try df.pivot(a, g, .{ .row_key = "r", .col_key = "c", .value_col = "v", .fill = i(0) });
-    try expectCol(z, "x", &.{ fl(0), fl(4) });
+    // an int sum with an int fill stays Int64 (W3, as above)
+    try expectCol(z, "x", &.{ i(0), i(4) });
     const o = try df.pivot(a, g, .{ .row_key = "r", .col_key = "c", .value_col = "v", .sort_columns = false });
     try testing.expectEqualStrings("y", o.columns[1].name);
     try testing.expectEqualStrings("x", o.columns[2].name);
@@ -446,12 +449,13 @@ test "pivotMany: a function per value and margins (W2-7)" {
     const a = ar.allocator();
     const f = try pivotSample(a);
     const p = try df.pivotMany(a, f, .{ .row_key = "r", .col_key = "c", .values = &.{ "v", "w" }, .aggs = &.{ .sum, .max }, .separator = "|" });
-    try expectCol(p, "v|x", &.{ fl(1), fl(3) });
+    // int sums are Int64 cells (W3: polars E-pivot_nan_key_sum-pl, pandas int64, oracle2 pivot_many-sum)
+    try expectCol(p, "v|x", &.{ i(1), i(3) });
     try expectCol(p, "w|y", &.{ i(6), i(8) });
     const m = try df.pivotMany(a, f, .{ .row_key = "r", .col_key = "c", .values = &.{ "v", "w" }, .margins = true });
     try expectCol(m, "r", &.{ t("a"), t("b"), t("All") });
-    try expectCol(m, "v_All", &.{ fl(3), fl(7), fl(10) });
-    try expectCol(m, "w_All", &.{ fl(11), fl(15), fl(26) });
+    try expectCol(m, "v_All", &.{ i(3), i(7), i(10) });
+    try expectCol(m, "w_All", &.{ i(11), i(15), i(26) });
 }
 
 // ── interpolate ─────────────────────────────────────────────────────────────

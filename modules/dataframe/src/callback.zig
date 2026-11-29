@@ -78,6 +78,8 @@ pub const MapElementsSpec = struct {
     /// A missing cell (null or NaN) gives null without a call (polars' `skip_nulls`,
     /// its default). false: the callback sees it (pandas' `na_action=None`).
     skip_missing: bool = true,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN cell is a missing cell too, skipped like a null (pandas `Series.map(na_action='ignore')`); polars: a NaN is a value the callback sees.
+    nan_is_missing: bool = false,
 };
 
 pub const MapRowsSpec = struct {
@@ -119,12 +121,16 @@ pub const RollingMapSpec = struct {
     center: bool = false,
     /// Windows per partition (polars `rolling_map(...).over(...)`); empty = one.
     partition_by: []const []const u8 = &.{},
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN cell is not present (pandas' `min_periods` counts non-NaN), and a NaN partition key is one with null.
+    nan_is_missing: bool = false,
 };
 
 /// The groups of `mapGroups` and `filterGroups`: rows with equal cells in `by`, a
 /// missing key a group of its own, first-seen order; empty `by` = one group of every row.
 pub const GroupsSpec = struct {
     by: []const []const u8,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN key and a null key are one group (pandas `groupby`); polars: a NaN is a key of its own.
+    nan_is_missing: bool = false,
 };
 
 /// Most element visits `rollingMap` makes (window x rows, summed over partitions): the
@@ -234,7 +240,7 @@ pub fn mapElements(a: std.mem.Allocator, f: Frame, spec: MapElementsSpec, ctx: a
     var b: fm.ColBuilder = .{ .a = a, .hint = @min(f.len, fm.max_row_hint) };
     for (0..f.len) |ri| {
         const v = col.get(ri);
-        if (spec.skip_missing and keys.isMissingIn(v, false)) { // W3: nan_is_missing
+        if (spec.skip_missing and keys.isMissingIn(v, spec.nan_is_missing)) {
             try b.appendNull();
             continue;
         }
@@ -294,7 +300,7 @@ pub fn rollingMap(a: std.mem.Allocator, f: Frame, spec: RollingMapSpec, ctx: any
     const ci = f.columnIndex(spec.col) orelse return error.NoSuchColumn;
     const name = if (spec.out.name.len > 0) spec.out.name else spec.col;
     const n = f.len;
-    const parts = try groupsOf(a, f, spec.partition_by);
+    const parts = try groupsOf(a, f, spec.partition_by, spec.nan_is_missing);
     // The whole call's work, before any callback runs.
     var work: usize = 0;
     for (0..parts.count) |g| {
@@ -313,7 +319,7 @@ pub fn rollingMap(a: std.mem.Allocator, f: Frame, spec: RollingMapSpec, ctx: any
         const m = parts.sizeOf(g);
         for (cells[0..m], 0..) |*c, k| c.* = col.get(parts.row(g, k));
         present[0] = 0;
-        for (cells[0..m], 0..) |c, k| present[k + 1] = present[k] + @intFromBool(!keys.isMissingIn(c, false)); // W3: nan_is_missing
+        for (cells[0..m], 0..) |c, k| present[k + 1] = present[k] + @intFromBool(!keys.isMissingIn(c, spec.nan_is_missing));
         for (0..m) |k| {
             const end = @min(m, k +| lead +| 1);
             const start = @min((k +| lead +| 1) -| spec.window, end);
@@ -352,13 +358,13 @@ const Groups = struct {
     }
 };
 
-fn groupsOf(a: std.mem.Allocator, f: Frame, by: []const []const u8) CallbackError!Groups {
+fn groupsOf(a: std.mem.Allocator, f: Frame, by: []const []const u8, nan_is_missing: bool) CallbackError!Groups {
     if (by.len == 0) return .{ .count = @intFromBool(f.len > 0), .all = f.len };
     const idx = try a.alloc(usize, by.len);
     var names = try fm.NameIndex.init(a, f.columns);
     defer names.deinit(a);
     for (by, idx) |nm, *ix| ix.* = names.get(nm) orelse return error.NoSuchColumn;
-    const fac = try verbs.factorKeys(a, f, idx);
+    const fac = try verbs.factorKeysIn(a, f, idx, nan_is_missing);
     return .{ .count = fac.groups(), .ids = fac.ids, .mem = try keys.members(a, fac.ids, fac.groups()), .all = f.len };
 }
 
@@ -372,7 +378,7 @@ fn groupsOf(a: std.mem.Allocator, f: Frame, by: []const []const u8) CallbackErro
 pub fn mapGroups(a: std.mem.Allocator, f: Frame, spec: GroupsSpec, ctx: anytype, comptime func: anytype) ErrorOf(func)!Frame {
     const E = ErrorOf(func);
     try core.checkRowsU32(f.len);
-    const gs = try groupsOf(a, f, spec.by);
+    const gs = try groupsOf(a, f, spec.by, spec.nan_is_missing);
     if (gs.count == 0) {
         const data = try a.alloc(ColumnData, f.columns.len);
         @memset(data, .nulls);
@@ -415,7 +421,7 @@ pub fn mapGroups(a: std.mem.Allocator, f: Frame, spec: GroupsSpec, ctx: anytype,
 pub fn filterGroups(a: std.mem.Allocator, f: Frame, spec: GroupsSpec, ctx: anytype, comptime pred: anytype) ErrorOf(pred)!Frame {
     const E = ErrorOf(pred);
     try core.checkRowsU32(f.len);
-    const gs = try groupsOf(a, f, spec.by);
+    const gs = try groupsOf(a, f, spec.by, spec.nan_is_missing);
     const keep = try a.alloc(bool, gs.count);
     for (keep, 0..) |*k, g| {
         const sub = try verbs.takeRows(a, f, try gs.rowsOf(a, g));

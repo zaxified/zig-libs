@@ -17,9 +17,10 @@ const Value = vm.Value;
 const ColumnData = fm.ColumnData;
 const Frame = fm.Frame;
 const Series = fm.Series;
-/// polars (SPEC § Reference roles): only a null is missing; a NaN is a float value.
-inline fn isMissing(v: Value) bool {
-    return keys.isMissingIn(v, false); // W3: nan_is_missing
+/// polars (SPEC § Reference roles): only a null is missing; a NaN is a float value. The functions with a
+/// `...In` form take pandas' view as an argument (`nan_is_missing`).
+inline fn isNullCell(v: Value) bool {
+    return keys.isNull(v);
 }
 
 /// `x > y` in polars' total order for floats: a NaN is the greatest value.
@@ -106,7 +107,7 @@ pub fn peaks(a: std.mem.Allocator, f: Frame, col: []const u8, which: Peak, out: 
     const cells = try a.alloc(Value, f.len);
     const num = struct {
         fn get(v: Value) ?f64 {
-            if (isMissing(v)) return null;
+            if (isNullCell(v)) return null;
             return v.asFloat();
         }
     }.get;
@@ -143,7 +144,7 @@ pub fn autocorr(s: Series, lag: usize) ?f64 {
     for (lag..s.len) |t| {
         const xv = s.get(t);
         const yv = s.get(t - lag);
-        if (isMissing(xv) or isMissing(yv)) continue;
+        if (isNullCell(xv) or isNullCell(yv)) continue;
         const x = xv.asFloat() orelse continue;
         const y = yv.asFloat() orelse continue;
         n += 1;
@@ -167,7 +168,7 @@ pub fn entropy(s: Series, base: f64, normalize: bool) ?f64 {
     var n: usize = 0;
     for (0..s.len) |i| {
         const v = s.get(i);
-        if (isMissing(v)) continue;
+        if (isNullCell(v)) continue;
         sum += v.asFloat() orelse continue;
         n += 1;
     }
@@ -176,7 +177,7 @@ pub fn entropy(s: Series, base: f64, normalize: bool) ?f64 {
     var h: f64 = 0;
     for (0..s.len) |i| {
         const v = s.get(i);
-        if (isMissing(v)) continue;
+        if (isNullCell(v)) continue;
         const x = v.asFloat() orelse continue;
         const p = if (normalize) x / sum else x;
         if (p > 0) h -= p * @log(p);
@@ -205,12 +206,17 @@ pub fn nanExtreme(s: Series, which: Peak) Value {
 /// polars `max_by`/`min_by`: the `col` cell of the first row where `by` is largest
 /// (smallest) among its present values; null when `by` has none.
 pub fn extremeBy(f: Frame, col: []const u8, by: []const u8, which: Peak) Error!Value {
+    return extremeByIn(f, col, by, which, false);
+}
+
+/// `extremeBy` with pandas' view when `nan_is_missing`: a NaN `by` is missing and skipped (pandas `idxmax`).
+pub fn extremeByIn(f: Frame, col: []const u8, by: []const u8, which: Peak, nan_is_missing: bool) Error!Value {
     const c = f.series(col) orelse return error.NoSuchColumn;
     const b = f.series(by) orelse return error.NoSuchColumn;
     var best: ?usize = null;
     for (0..f.len) |i| {
         const v = b.get(i);
-        if (isMissing(v)) continue;
+        if (keys.isMissingIn(v, nan_is_missing)) continue;
         if (best) |k| {
             // polars: as `max`/`min`, a NaN `by` loses to any other value (an all-NaN `by` keeps the first row).
             const o = v.order(b.get(k));
@@ -226,12 +232,18 @@ pub fn extremeBy(f: Frame, col: []const u8, by: []const u8, which: Peak) Error!V
 /// same count, exact here). Missing cells count as one value when `count_missing`
 /// (polars), not at all otherwise (pandas' `dropna=True`).
 pub fn nUnique(a: std.mem.Allocator, f: Frame, col: []const u8, count_missing: bool) Error!usize {
+    return nUniqueIn(a, f, col, count_missing, false);
+}
+
+/// `nUnique` with pandas' view when `nan_is_missing`: a NaN and a null are one missing value (pandas
+/// `nunique(dropna=False)` counts them once, `dropna=True` not at all); polars: a NaN is a value of its own.
+pub fn nUniqueIn(a: std.mem.Allocator, f: Frame, col: []const u8, count_missing: bool, nan_is_missing: bool) Error!usize {
     const ci = try mustIndex(f, col);
-    const fac = try verbs.factorKeys(a, f, &.{ci});
+    const fac = try verbs.factorKeysIn(a, f, &.{ci}, nan_is_missing);
     var n = fac.groups();
     if (!count_missing) {
         for (fac.firsts) |r| {
-            if (isMissing(f.columnAt(ci).get(r))) n -= 1;
+            if (keys.isMissingIn(f.columnAt(ci).get(r), nan_is_missing)) n -= 1;
         }
     }
     return n;
@@ -240,15 +252,25 @@ pub fn nUnique(a: std.mem.Allocator, f: Frame, col: []const u8, count_missing: b
 /// pandas `first_valid_index`/`last_valid_index` over one column: the first (last) row
 /// that is not missing.
 pub fn firstValid(s: Series) ?usize {
-    for (0..s.len) |i| if (!isMissing(s.get(i))) return i;
+    return firstValidIn(s, false);
+}
+
+/// `firstValid` with pandas' view when `nan_is_missing`: a NaN is not valid (pandas `first_valid_index`).
+pub fn firstValidIn(s: Series, nan_is_missing: bool) ?usize {
+    for (0..s.len) |i| if (!keys.isMissingIn(s.get(i), nan_is_missing)) return i;
     return null;
 }
 
 pub fn lastValid(s: Series) ?usize {
+    return lastValidIn(s, false);
+}
+
+/// `lastValid` with pandas' view when `nan_is_missing`.
+pub fn lastValidIn(s: Series, nan_is_missing: bool) ?usize {
     var i = s.len;
     while (i > 0) {
         i -= 1;
-        if (!isMissing(s.get(i))) return i;
+        if (!keys.isMissingIn(s.get(i), nan_is_missing)) return i;
     }
     return null;
 }
@@ -276,20 +298,20 @@ pub fn argUnique(a: std.mem.Allocator, f: Frame, col: []const u8) Error![]const 
 /// pandas `Series.asof(where)` without an index: the last row whose cell in the sorted
 /// (ascending) column `s` is at most `v`, missing cells skipped; null when none.
 pub fn asofIndex(s: Series, v: Value) ?usize {
-    if (isMissing(v)) return null;
+    if (isNullCell(v)) return null;
     var lo: usize = 0;
     var hi: usize = s.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         const c = s.get(mid);
         // Missing cells sort first as `Value.order` puts null; NaN would go last.
-        const le = if (c == .null) true else if (isMissing(c)) false else c.order(v) != .gt;
+        const le = if (c == .null) true else if (isNullCell(c)) false else c.order(v) != .gt;
         if (le) lo = mid + 1 else hi = mid;
     }
     var i = lo;
     while (i > 0) {
         i -= 1;
-        if (!isMissing(s.get(i))) return i;
+        if (!isNullCell(s.get(i))) return i;
     }
     return null;
 }

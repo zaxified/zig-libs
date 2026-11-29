@@ -48,6 +48,8 @@ pub const CorrSpec = struct {
     method: CorrMethod = .pearson,
     /// Fewest complete rows a pair needs, else null (pandas `min_periods`; at least 1).
     min_periods: usize = 1,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN cell is a missing cell, so its row is left out of the pair (pandas' pairwise complete rows); polars: a NaN is a value and the result is NaN.
+    nan_is_missing: bool = false,
 };
 
 pub const CovSpec = struct {
@@ -56,6 +58,8 @@ pub const CovSpec = struct {
     /// Delta degrees of freedom: the sum of products is divided by `n - ddof`
     /// (pandas default 1, the sample covariance).
     ddof: u32 = 1,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN cell is a missing cell, so its row is left out of the pair (pandas' pairwise complete rows); polars: a NaN is a value and the result is NaN.
+    nan_is_missing: bool = false,
 };
 
 /// Most element visits one call may make (pairs times rows): a frame of many columns
@@ -70,18 +74,18 @@ pub const max_corr_cells: usize = 1 << 26;
 const Stat = enum { corr, cov };
 
 pub fn corr(a: std.mem.Allocator, f: Frame, spec: CorrSpec) Error!Frame {
-    return matrix(a, f, spec.cols, spec.min_periods, .corr, spec.method, 0);
+    return matrix(a, f, spec.cols, spec.min_periods, .corr, spec.method, 0, spec.nan_is_missing);
 }
 
 pub fn cov(a: std.mem.Allocator, f: Frame, spec: CovSpec) Error!Frame {
-    return matrix(a, f, spec.cols, spec.min_periods, .cov, .pearson, spec.ddof);
+    return matrix(a, f, spec.cols, spec.min_periods, .cov, .pearson, spec.ddof, spec.nan_is_missing);
 }
 
 fn isNumeric(t: ColumnType) bool {
     return dtype.isNumeric(t) or t == .decimal;
 }
 
-fn matrix(a: std.mem.Allocator, f: Frame, cols_in: []const []const u8, min_periods: usize, stat: Stat, method: CorrMethod, ddof: u32) Error!Frame {
+fn matrix(a: std.mem.Allocator, f: Frame, cols_in: []const []const u8, min_periods: usize, stat: Stat, method: CorrMethod, ddof: u32, nan_is_missing: bool) Error!Frame {
     try core.checkRowsU32(f.len);
     var idx: std.ArrayList(usize) = .empty;
     if (cols_in.len == 0) {
@@ -111,7 +115,7 @@ fn matrix(a: std.mem.Allocator, f: Frame, cols_in: []const []const u8, min_perio
         const col = f.columnAt(ci);
         for (v.*, nl.*, 0..) |*x, *m, ri| {
             const cell = col.get(ri);
-            m.* = keys.isMissingIn(cell, false); // W3: nan_is_missing
+            m.* = keys.isMissingIn(cell, nan_is_missing);
             x.* = if (m.*) 0 else cell.asFloat() orelse std.math.nan(f64);
         }
     }
@@ -183,6 +187,8 @@ pub const CorrWithSpec = struct {
     /// pandas `drop`: only the columns both frames have; false lists every column of either
     /// frame, a one-sided one with a null correlation.
     drop: bool = false,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN cell is a missing cell, so its row is left out of the pair (pandas' pairwise complete rows); polars: a NaN is a value and the result is NaN.
+    nan_is_missing: bool = false,
 };
 
 /// pandas `DataFrame.corrwith(other, axis=0, drop=, method=)` of two frames: each column
@@ -245,7 +251,7 @@ pub fn corrWith(a: std.mem.Allocator, left: Frame, right: Frame, spec: CorrWithS
         for (0..left.len) |ri| {
             const x = lcol.get(ri);
             const y = rcol.get(ri);
-            if (keys.isMissingIn(x, false) or keys.isMissingIn(y, false)) continue; // W3: nan_is_missing
+            if (keys.isMissingIn(x, spec.nan_is_missing) or keys.isMissingIn(y, spec.nan_is_missing)) continue;
             const fx = x.asFloat() orelse continue;
             const fy = y.asFloat() orelse continue;
             xs[n] = fx;

@@ -115,11 +115,12 @@ test "pivotMany and dummies" {
     const p = try df.pivotMany(a, f, .{ .row_key = "r", .col_key = "c", .values = &.{ "v1", "v2" }, .skip_na = true });
     try testing.expectEqual(@as(usize, 5), p.columns.len);
     try expectCol(p, "r", &.{ t("x"), t("y") });
-    try expectCol(p, "v1_p", &.{ fl(1), fl(3) });
+    // `sum` of an int column is an Int64 cell (W3, polars E-pivot_nan_key_sum-pl and pandas int64; oracle2 pivot_many-sum)
+    try expectCol(p, "v1_p", &.{ i(1), i(3) });
     // `sum` fills an empty cell with 0 (polars, E-pivot_nan_key_sum-pl; pandas left null)
-    try expectCol(p, "v1_q", &.{ fl(2), fl(0) });
-    try expectCol(p, "v2_p", &.{ fl(10), fl(30) });
-    try expectCol(p, "v2_q", &.{ fl(20), fl(0) });
+    try expectCol(p, "v1_q", &.{ i(2), i(0) });
+    try expectCol(p, "v2_p", &.{ i(10), i(30) });
+    try expectCol(p, "v2_q", &.{ i(20), i(0) });
 
     const k = try mk(a, &.{ .{ .name = "r1", .type = .text }, .{ .name = "r2", .type = .int }, .{ .name = "c1", .type = .text }, .{ .name = "c2", .type = .int }, .{ .name = "v", .type = .int } }, &.{
         &.{ t("x"), i(1), t("p"), i(0), i(1) },
@@ -132,8 +133,9 @@ test "pivotMany and dummies" {
     try testing.expectEqual(@as(usize, 4), pk.columns.len);
     try expectCol(pk, "r1", &.{ t("x"), t("x"), .null });
     try expectCol(pk, "r2", &.{ i(1), i(2), .null });
-    try expectCol(pk, "v_p_0", &.{ fl(5), fl(3), fl(5) });
-    try expectCol(pk, "v_p_1", &.{ fl(2), fl(0), fl(0) }); // empty `sum` cells are 0 (polars, E-pivot_nan_key_sum-pl)
+    // int sums are Int64 cells (W3, as above)
+    try expectCol(pk, "v_p_0", &.{ i(5), i(3), i(5) });
+    try expectCol(pk, "v_p_1", &.{ i(2), i(0), i(0) }); // empty `sum` cells are 0 (polars, E-pivot_nan_key_sum-pl)
 
     const d = try mk(a, &.{ .{ .name = "n", .type = .int }, .{ .name = "c", .type = .text } }, &.{ &.{ i(1), t("b") }, &.{ i(2), t("a") }, &.{ i(3), .null }, &.{ i(4), t("b") } });
     const dd = try df.dummies(a, d, .{});

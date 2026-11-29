@@ -675,8 +675,8 @@ types and texts (`true`/`false`) are polars'. **The API is the union of both** (
 option** at the call where a pandas user states it (`nan_is_missing = true` on the missing-value verbs, the key verbs and
 the aggregations), never a build option (build options are for size and speed only) and never hidden state. Where polars
 has no such function, pandas decides. **Performance** is still measured against pandas (`ref`) and polars (`fastest`),
-unchanged. The migration of the existing pandas-semantics verbs to this rule is in progress (§ Backlog, "NaN/null
-semantics"); until it lands, the list below says which engine each verb still follows.
+unchanged. The migration to this rule is done (2026-11-29: waves W2, W2c, W3); the lists below say where polars is inconsistent and
+where a rule is deliberately not polars'.
 
 **Where polars is inconsistent, followed as is (2026-11-29).** Measured, `src/oracle_nan_vectors.json`; where polars is
 inconsistent the module is inconsistent the same way:
@@ -701,12 +701,41 @@ inconsistent the module is inconsistent the same way:
   `NaN`, a null is `null_text` (an empty line in a one-column file), a bool `true`/`false`; `render.format` prints `true`/`false`, the
   glimpse and the pandas-style tables `True`/`False`.
 - `cut`/`qcut` give a NaN and a null no bin (null). The interval texts are polars': each edge as it is (`1`, `2.5`, `0.0000001`, `inf`; Rust's `Display`), no rounding, `(a, b]`; `qcut` breaks at the quantiles of the present non-NaN numbers (`probs`, or `k / bins`) between open ends `-inf` and `inf`, so `bins` bins however the data lie, and no number to cut leaves every row null. `CutSpec.style`/`QcutSpec.style = .pandas` is the explicit pandas form (Python's `repr`, `precision` rounding, the lowest edge included, edges from the minimum to the maximum); a `bins` count (pandas' equal-width rule, which polars has no counterpart of) takes `.pandas` for its rounded labels, else it prints the raw edges.
-- `describe` is polars' shape: the rows `count` (non-null cells, a NaN counted), `null_count`, `mean`, `std`, `min`, `25%`, `50%`, `75%`, `max`; `mean` and `std` carry a NaN, `min`/`max` skip it (all NaN gives NaN), the percentiles are `nearest` (`round-half-away((n - 1) q)`) over the values with NaN greatest; a column (or every described column) with no value answers only `count` and `null_count`. Pandas' eight rows with linear percentiles and NaN skipped stay in `describeWith` (with `include`/`exclude`/`all`, custom percentiles and the text kinds), whose default W3 makes an option of `describe`.
-- `pivot` with `sum` fills an empty cell with 0 (polars), not null (pandas' `pivot_table`); any other function leaves null; `fill`/`fill_value` win. The cells are floats here (the `sum` result type of `aggregate`, § D2), where both engines keep an int column int.
+- `describe` is polars' shape: the rows `count` (non-null cells, a NaN counted), `null_count`, `mean`, `std`, `min`, `25%`, `50%`, `75%`, `max`; `mean` and `std` carry a NaN, `min`/`max` skip it (all NaN gives NaN), the percentiles are `nearest` (`round-half-away((n - 1) q)`) over the values with NaN greatest; a column with no value still answers the nine rows (`count` 0, `null_count`, the rest null: `DataFrame.describe()`; `Series.describe()`'s two rows do not apply to the frame verb, O2). Pandas' eight rows with linear percentiles and NaN skipped stay in `describeWith` (with `include`/`exclude`/`all`, custom percentiles and the text kinds), which is the pandas entry point (`describe` takes no `nan_is_missing`: asking for pandas is asking for `describeWith`).
+- `pivot` with `sum` fills an empty cell with 0 (polars), not null (pandas' `pivot_table`); any other function leaves null; `fill`/`fill_value` win. The cells of a `sum`/`prod` of an integer column are integers (`aggregate`'s rule: Int64; both engines keep an int column int, W3); an empty cell of a pandas-style pivot is the 0 fill.
 - `top_k`/`bottom_k` (`topK`): a NaN is the greatest value (first with `largest`), a null is never chosen; polars documents the order of the result as unspecified, this module gives the sort's.
 
-Where pandas and polars disagree the verb says which it follows: missing is null or NaN
-throughout (pandas' `isna`; polars' `null_count` counts null only); `find` is polars'
+**Deliberate deviations from polars (2026-11-29).**
+
+- `entropy` of a distribution with a zero probability: `0 * ln 0` is 0 (scipy's and pandas' convention, mathematically the limit), where polars computes it literally and returns NaN (O2). Deliberate; `mut_mb_test.zig` pins it.
+- `cut` with a bin COUNT (`CutSpec.bins`) has no polars counterpart (polars cuts at breaks): pandas decides, so its edges (`binEdges`: min..max, widened by 0.1 %) and its rounded interval labels (`precision`) are used under every `style`. `describe` is the frame verb: nine rows (`DataFrame.describe()`), also for a column with no value (O2).
+- The `sum`/`prod` of an integer column (`aggregate`, `pivot`, `transform`) is Int64, as in both engines; an overflow is null here (polars wraps in release, panics in debug).
+
+**pandas compatibility options (W3, 2026-11-29).** `nan_is_missing: bool = false` on the spec of every verb family where a
+pandas user decides about missing values; true makes a NaN a missing cell, one with null, as pandas has one missing value.
+Never a build option, never hidden state: the flag is read where the call is made (for `Expr` it is captured into the compiled
+`Program`). Where a verb follows polars' rule through typed fast paths, the option takes the cell path (or reads a view whose NaN
+cells are nulls, `verbs.pandasView`); that view is made of the columns the verb reads, so those columns come back with a null
+where the input had a NaN (the other columns are shared untouched). The flag never changes arithmetic (IEEE always) or
+`is_nan`. New API, one line each:
+
+- `AggregateSpec.nan_is_missing`: NaN skipped by the skipping aggregations (`skip_na`), one key with null in `group_by`, ignored by `nunique`/`quantile`/`std`/…; with `skip_na = false`, one missing cell makes `sum`/`mean`/`prod`/`std`/`var`/`sem`/`skew`/`kurt`/`min`/`max`/`median`/`quantile` of its group NaN (pandas `skipna=False`).
+- `FilterSpec.nan_is_missing`, `GroupFilterSpec.nan_is_missing`: `is_null` holds for a NaN, no comparison does.
+- `DropNaSpec.nan_is_missing`, `FillNaSpec.nan_is_missing`, `FillNullSpec.nan_is_missing` (strategies `ffill`/`bfill`/`mean`/`min`/`max`/`zero`/`one`), `InterpolateSpec.nan_is_missing`.
+- `DistinctSpec.nan_is_missing`, `DupMaskSpec.nan_is_missing`, `FactorizeSpec.nan_is_missing`, `NgroupSpec.nan_is_missing`, `DummiesSpec.nan_is_missing`, `JoinSpec.nan_is_missing`, `PivotSpec.nan_is_missing`, `ValueCountsSpec.nan_is_missing`: NaN and null are one key.
+- `SortSpec.nan_is_missing` (also `argSort`, `isSorted`): a NaN key is placed as a missing cell (`missing`), not as the greatest number. `TopKSpec.nan_is_missing`: a NaN key is never chosen.
+- `WindowSpec.nan_is_missing`: the value, partition, order and pair columns' NaN as null (skipped by every window, one partition key with null).
+- `HorizontalSpec.nan_is_missing`, `CorrSpec`/`CovSpec`/`CorrWithSpec.nan_is_missing`, `QuantilesSpec.nan_is_missing`, `OhlcSpec.nan_is_missing`, `ReplaceSpec.nan_is_missing`, `ReplaceStrictSpec.nan_is_missing` (a NaN key and a null are one key), `MapElementsSpec`/`RollingMapSpec`/`GroupsSpec.nan_is_missing`, `ArithSpec.nan_is_missing` (`fill_value` replaces a NaN too), `CsvWriteOptions.nan_is_missing` (a NaN is written as `null_text`).
+- `Assign.nan_is_missing` (`mutate`), `whereIn(a, f, e, nan_is_missing)`, `argWhereIn`: `is_null`/`not_null` and `coalesce` see a NaN as missing; a null is a NaN for `is_nan`/`is_finite`/`pow`/`is_close`/`is_in`; a comparison with a NaN or null operand is IEEE's (false, `ne` true); the list and `list.eval` reductions (`sum`, `mean`, `min`, `max`, `median`, `std`, `var`, `n_unique`, `arg_min`, `arg_max`) skip a NaN element.
+- Functions with an `...In` form (the old name is the default): `nUniqueIn`, `firstValidIn`/`lastValidIn`, `nullCountIn`, `hasNullsIn`, `equalsIn`, `Series.nullCountIn`, `indexOfIn`, `extremeByIn`, `partitionByIn`, `combineFirstIn`, `updateIn`.
+- `describe` has no option: pandas' shape is `describeWith` (eight rows, linear percentiles, NaN skipped).
+
+The pandas half of `oracle_nan_vectors.json` (812 cases, `oracle_nan_test.zig`) is replayed through these options; what still differs is
+the `known_pd` list there, each entry with its reason (names that pandas prints as Python reprs, `ewm` over a missing input row,
+`mode`, `cum_count`, the CSV/JSON writer details, a few readers).
+
+Where pandas and polars disagree the verb says which it follows: missing is null only
+(polars; pandas' `isna` is the `nan_is_missing` option); `find` is polars'
 (byte offset, null when absent; pandas gives -1 and counts characters); `round` scales
 as numpy and polars do (`2.675` to 2 decimals is 2.68), ties to even by default;
 `transpose` names columns `column_0`… (polars) and a text/number mix is a boxed column

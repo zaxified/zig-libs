@@ -20,9 +20,10 @@ const Value = vm.Value;
 const ColumnData = fm.ColumnData;
 const Frame = fm.Frame;
 const Series = fm.Series;
-/// polars (SPEC § Reference roles): only a null is missing here; a NaN is a float value.
-inline fn isMissing(v: Value) bool {
-    return keys.isMissingIn(v, false); // W3: nan_is_missing
+/// polars (SPEC § Reference roles): only a null is missing here; a NaN is a float value. A verb of this file
+/// with `nan_is_missing` reads a view whose NaN cells are nulls (`verbs.pandasView`), or asks `isMissingIn`.
+inline fn isNullCell(v: Value) bool {
+    return keys.isNull(v);
 }
 
 /// A float cell holding NaN.
@@ -110,6 +111,8 @@ pub const DupMaskSpec = struct {
     mask: DupMask = .duplicated_first,
     /// Name of the appended `.bool` column.
     out: []const u8 = "duplicated",
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN and a null are one key (pandas `duplicated`); polars: a NaN is a key of its own.
+    nan_is_missing: bool = false,
 };
 
 /// A `.bool` column per row saying how its key repeats. Missing cells are one key
@@ -117,7 +120,7 @@ pub const DupMaskSpec = struct {
 pub fn duplicateMask(a: std.mem.Allocator, f: Frame, spec: DupMaskSpec) Error!Frame {
     try checkRows(f);
     const idxs = try subsetIdxs(a, f, spec.keys);
-    const fac = try verbs.factorKeys(a, f, idxs);
+    const fac = try verbs.factorKeysIn(a, f, idxs, spec.nan_is_missing);
     const n = fac.groups();
     const counts = try a.alloc(u32, n);
     defer a.free(counts);
@@ -160,6 +163,8 @@ pub const HorizontalSpec = struct {
     skip_na: bool = true,
     /// `sum` of fewer than this many present values is null (pandas `min_count`).
     min_count: usize = 0,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN cell is a missing cell (pandas); polars: a NaN is a value (`sum`/`mean` carry it, `min`/`max` pass over it).
+    nan_is_missing: bool = false,
 };
 
 /// One value per row across `cols` (pandas `sum(axis=1)` …, polars
@@ -193,7 +198,7 @@ pub fn horizontal(a: std.mem.Allocator, f: Frame, spec: HorizontalSpec) Error!Fr
         for (idxs) |ci| {
             const v = f.columnAt(ci).get(ri);
             if (spec.func == .all or spec.func == .any or spec.func == .count) {
-                if (keys.isMissingIn(v, false)) { // W3: nan_is_missing
+                if (keys.isMissingIn(v, spec.nan_is_missing)) {
                     missing += 1;
                     continue;
                 }
@@ -203,7 +208,7 @@ pub fn horizontal(a: std.mem.Allocator, f: Frame, spec: HorizontalSpec) Error!Fr
                 continue;
             }
             // polars: a NaN is a value; `sum`/`mean` carry it, `min`/`max` pass over it unless nothing else is there.
-            if (keys.isMissingIn(v, false) or v.asFloat() == null) { // W3: nan_is_missing
+            if (keys.isMissingIn(v, spec.nan_is_missing) or v.asFloat() == null) {
                 missing += 1;
                 continue;
             }
@@ -322,6 +327,8 @@ pub const FillNullSpec = struct {
     /// `limit` then counts cells in a row. The filled column keeps its declared type, so
     /// the columns should share one. Other strategies ignore it.
     across_columns: bool = false,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN is a missing cell and is filled, and left out of `mean`/`min`/`max` (pandas); polars' `fill_null` fills nulls only.
+    nan_is_missing: bool = false,
 };
 
 /// Fill the missing cells (null, NaN) of `subset` by a strategy (polars
@@ -344,7 +351,8 @@ pub const test_hooks = struct {
     }
 };
 
-fn fillNullImpl(a: std.mem.Allocator, f: Frame, spec: FillNullSpec, typed: bool) Error!Frame {
+fn fillNullImpl(a: std.mem.Allocator, f_in: Frame, spec: FillNullSpec, typed: bool) Error!Frame {
+    const f = try verbs.pandasView(a, f_in, spec.nan_is_missing, spec.subset);
     const idxs = try subsetIdxs(a, f, spec.subset);
     if (spec.across_columns and (spec.strategy == .forward or spec.strategy == .backward)) return fillAcross(a, f, idxs, spec);
     const cols = try a.dupe(Column, f.columns);
@@ -372,7 +380,7 @@ fn fillNullImpl(a: std.mem.Allocator, f: Frame, spec: FillNullSpec, typed: bool)
         var any = false;
         for (cells, 0..) |*c, ri| {
             c.* = col.get(ri);
-            any = any or isMissing(c.*);
+            any = any or isNullCell(c.*);
         }
         if (!any) continue;
         switch (spec.strategy) {
@@ -383,7 +391,7 @@ fn fillNullImpl(a: std.mem.Allocator, f: Frame, spec: FillNullSpec, typed: bool)
                 var k: usize = 0;
                 while (k < cells.len) : (k += 1) {
                     const i = if (spec.strategy == .forward) k else cells.len - 1 - k;
-                    if (!isMissing(cells[i])) {
+                    if (!isNullCell(cells[i])) {
                         last = cells[i];
                         run = 0;
                     } else if (last != .null and run < limit) {
@@ -398,7 +406,7 @@ fn fillNullImpl(a: std.mem.Allocator, f: Frame, spec: FillNullSpec, typed: bool)
                         var s: f64 = 0;
                         var n: usize = 0;
                         for (cells) |c| {
-                            if (isMissing(c)) continue;
+                            if (isNullCell(c)) continue;
                             const x = c.asFloat() orelse continue;
                             s += x;
                             n += 1;
@@ -419,7 +427,7 @@ fn fillNullImpl(a: std.mem.Allocator, f: Frame, spec: FillNullSpec, typed: bool)
                     .min, .max => blk: {
                         var best: Value = .null;
                         for (cells) |c| {
-                            if (isMissing(c)) continue;
+                            if (isNullCell(c)) continue;
                             if (best == .null) {
                                 best = c;
                                 continue;
@@ -446,7 +454,7 @@ fn fillNullImpl(a: std.mem.Allocator, f: Frame, spec: FillNullSpec, typed: bool)
                 };
                 if (fill == .null) continue;
                 for (cells) |*c| {
-                    if (isMissing(c.*)) c.* = fill;
+                    if (isNullCell(c.*)) c.* = fill;
                 }
                 if (spec.strategy == .mean and fill == .float and f.columns[ci].type != .float and f.columns[ci].type != .float32 and !dtype.isInteger(f.columns[ci].type)) {
                     cols[ci].type = .float;
@@ -484,7 +492,7 @@ fn fillAcross(a: std.mem.Allocator, f: Frame, idxs: []const usize, spec: FillNul
             const j = if (forward) k else n - 1 - k;
             const v = f.columnAt(idxs[j]).get(ri);
             var out = v;
-            if (!isMissing(v)) {
+            if (!isNullCell(v)) {
                 last = v;
                 run = 0;
             } else if (last != .null and run < limit) {
@@ -592,7 +600,13 @@ pub const ReplaceStrictSpec = struct {
     default: ?Value = null,
     /// The output column's declared type; null keeps the input's.
     type: ?ColumnType = null,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN cell and a NaN key are a null (pandas has one missing value); polars: a NaN key matches a NaN cell only.
+    nan_is_missing: bool = false,
 };
+
+fn nanAsNullCell(v: Value, nan_is_missing: bool) Value {
+    return if (nan_is_missing and isNanCell(v)) .null else v;
+}
 
 /// Every cell mapped through `pairs` (polars `replace_strict`): unlike `replace`, a
 /// cell no pair names is not kept but becomes `default`, or is an error.
@@ -602,11 +616,11 @@ pub fn replaceStrict(a: std.mem.Allocator, f: Frame, spec: ReplaceStrictSpec) Er
     const cells = try a.alloc(Value, f.len);
     defer a.free(cells);
     for (cells, 0..) |*o, ri| {
-        const v = col.get(ri);
+        const v = nanAsNullCell(col.get(ri), spec.nan_is_missing);
         var hit: ?Value = null;
         for (spec.pairs) |p| {
             // polars: a NaN key matches a NaN cell only, a null key a null cell only.
-            if (sameKey(v, p.from)) {
+            if (sameKey(v, nanAsNullCell(p.from, spec.nan_is_missing))) {
                 hit = p.to;
                 break;
             }
@@ -653,8 +667,9 @@ fn sortIdxs(a: std.mem.Allocator, f: Frame, spec: sp.SortSpec) Error!struct { id
 
 /// The row positions `sort` would put in order (pandas `argsort`, polars `arg_sort`):
 /// the same keys, directions, tie order and missing placement.
-pub fn argSort(a: std.mem.Allocator, f: Frame, spec: sp.SortSpec) Error![]const u32 {
-    try checkRows(f);
+pub fn argSort(a: std.mem.Allocator, f_in: Frame, spec: sp.SortSpec) Error![]const u32 {
+    try checkRows(f_in);
+    const f = if (spec.nan_is_missing) try verbs.nanAsNull(a, f_in, try verbs.sortKeyIdxs(a, f_in, spec)) else f_in;
     const s = try sortIdxs(a, f, spec);
     return verbs.sortedRowsPer(a, f, s.idxs, s.dirs, s.places, true);
 }
@@ -694,8 +709,17 @@ pub fn searchSorted(s: Series, v: Value, side: SearchSide) usize {
 /// The first row whose cell equals `v` by key equality, null when none (polars
 /// `index_of`; a null `v` finds the first null cell, a NaN `v` the first NaN).
 pub fn indexOf(s: Series, v: Value) ?usize {
+    return indexOfIn(s, v, false);
+}
+
+/// `indexOf` with pandas' view when `nan_is_missing`: a NaN and a null are one missing value, so either `v` finds
+/// the first missing cell.
+pub fn indexOfIn(s: Series, v: Value, nan_is_missing: bool) ?usize {
+    const vm_ = keys.isMissingIn(v, nan_is_missing);
     for (0..s.len) |ri| {
-        if (sameKey(s.get(ri), v)) return ri;
+        const c = s.get(ri);
+        if (vm_ and keys.isMissingIn(c, nan_is_missing)) return ri;
+        if (sameKey(c, v)) return ri;
     }
     return null;
 }
@@ -709,6 +733,8 @@ pub const FactorizeSpec = struct {
     sort: bool = false,
     /// A missing key's code: -1 (pandas' `use_na_sentinel=True`), or null.
     missing: enum { minus_one, null } = .minus_one,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN key is a missing key like a null (pandas `factorize`: no code); polars: a NaN is a key with a code.
+    nan_is_missing: bool = false,
 };
 
 pub const Factorized = struct {
@@ -724,7 +750,7 @@ pub fn factorize(a: std.mem.Allocator, f: Frame, spec: FactorizeSpec) Error!Fact
     try checkRows(f);
     if (spec.cols.len == 0) return error.NoSuchColumn;
     const idxs = try subsetIdxs(a, f, spec.cols);
-    const fac = try verbs.factorKeys(a, f, idxs);
+    const fac = try verbs.factorKeysIn(a, f, idxs, spec.nan_is_missing);
     const n = fac.groups();
     // A group whose first row has a missing key cell is the missing group(s).
     const code = try a.alloc(i64, n);
@@ -732,7 +758,7 @@ pub fn factorize(a: std.mem.Allocator, f: Frame, spec: FactorizeSpec) Error!Fact
     var firsts: std.ArrayList(u32) = .empty;
     for (fac.firsts, 0..) |r, g| {
         var miss = false;
-        for (idxs) |ci| miss = miss or isMissing(f.columnAt(ci).get(r));
+        for (idxs) |ci| miss = miss or keys.isMissingIn(f.columnAt(ci).get(r), spec.nan_is_missing);
         if (miss) {
             code[g] = -1;
         } else {
@@ -781,12 +807,14 @@ pub const TopKSpec = struct {
     /// Ties at the cut (pandas `keep`): `first` keeps the earlier rows, `last` the later
     /// ones, `all` every row tied with the `n`-th (so more than `n` may come back).
     keep: enum { first, last, all } = .first,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN key is missing, so its row is never chosen (pandas `nlargest`); polars: a NaN is the greatest value.
+    nan_is_missing: bool = false,
 };
 
 /// The `n` best rows by several keys, best first; a row with a null key is never
 /// chosen (polars `top_k_by`). A NaN is the greatest value, so it comes first with `largest`.
 pub fn topK(a: std.mem.Allocator, f: Frame, spec: TopKSpec) Error!Frame {
-    return topKImpl(a, f, spec, true);
+    return topKImpl(a, try verbs.pandasView(a, f, spec.nan_is_missing, spec.by), spec, true);
 }
 
 fn topKImpl(a: std.mem.Allocator, f: Frame, spec: TopKSpec, typed: bool) Error!Frame {
@@ -985,7 +1013,7 @@ pub fn qcutEdges(a: std.mem.Allocator, f: Frame, spec: QcutSpec) (Error || more.
     const col = f.columnAt(ci);
     for (0..f.len) |ri| {
         const v = col.get(ri);
-        if (isMissing(v)) continue;
+        if (isNullCell(v)) continue;
         // polars: the edges are quantiles of the numbers; a NaN takes no part (vector F-qcut-mixed: "(-inf, 2]").
         if (v.asFloat()) |x| if (!std.math.isNan(x)) try vals.append(a, x);
     }

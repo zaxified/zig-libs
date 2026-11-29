@@ -153,6 +153,8 @@ pub const AggregateSpec = struct {
     /// (pandas `timedelta64`/`datetime64`, polars `Duration`/`Datetime`; the default). false
     /// keeps the float of microseconds the accumulator made, uncut (what `describe` reports).
     temporal_results: bool = true,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN is a missing cell: skipped by the aggregations that skip (`skip_na`), one key with null in the group columns, ignored by `nunique`/`mode`/`quantile`/`std`… (polars, the default: a NaN is a value that propagates and a key of its own).
+    nan_is_missing: bool = false,
 };
 
 // ── sort ────────────────────────────────────────────────────────────────────
@@ -178,6 +180,10 @@ pub const SortSpec = struct {
     /// `.desc` (historical). `.first`/`.last`: every missing cell (null, NaN) goes
     /// there whatever the direction (pandas' `na_position`).
     missing: MissingPlace = .auto,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN key is a missing cell like a
+    /// null, so it is placed as one (`missing`) and not as the greatest number (polars). The key columns of the
+    /// result hold a null where the input had a NaN.
+    nan_is_missing: bool = false,
 };
 
 // ── pivot / unpivot ─────────────────────────────────────────────────────────
@@ -209,6 +215,8 @@ pub const PivotSpec = struct {
     /// does. false keeps the order the keys first appear in, which is polars' `pivot`
     /// default (`sort_columns=False`).
     sort_columns: bool = true,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN row key / column key is a missing key like a null (pandas), and the cells skip a NaN value as `AggregateSpec.nan_is_missing` says.
+    nan_is_missing: bool = false,
 };
 
 pub const UnpivotSpec = struct {
@@ -245,6 +253,8 @@ pub const FilterSpec = struct {
     /// `where` keeps every row). `.any`: when at least one holds (OR; an
     /// empty `where` keeps none).
     mode: enum { all, any } = .all,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN cell is a missing cell: `is_null` holds for it and no comparison does (polars: a NaN is a value, the greatest, equal to itself).
+    nan_is_missing: bool = false,
 };
 
 /// Missing = null, or a NaN float (pandas' `isna`).
@@ -257,6 +267,8 @@ pub const DropNaSpec = struct {
     /// Keep a row with at least this many non-missing cells in `subset`, whatever
     /// `how` says (pandas' `thresh`). null: `how` decides.
     thresh: ?usize = null,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN counts as missing (pandas `dropna`); polars' `drop_nulls` drops nulls only.
+    nan_is_missing: bool = false,
 };
 
 // ── cumsum / rolling ────────────────────────────────────────────────────────
@@ -315,6 +327,8 @@ pub const JoinSpec = struct {
     /// except with `keep_right_keys` (polars `coalesce=False`): that left key stays null and
     /// sorts last. A categorical key sorts by its category order.
     sort: bool = false,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN key and a null key are one missing key (pandas `merge`: NaN keys match each other); polars: a NaN is a key that equals itself.
+    nan_is_missing: bool = false,
 };
 
 /// `JoinSpec.validate`: the sides that must have unique keys.
@@ -331,6 +345,8 @@ pub const DistinctSpec = struct {
     /// output keeps one row per key, in first-seen key order. `.none` keeps
     /// only the keys that occur once (pandas' `keep=False`).
     keep: enum { first, last, none } = .first,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN and a null are one key (pandas `drop_duplicates`); polars: a NaN is a key of its own.
+    nan_is_missing: bool = false,
 };
 
 // ── columns ─────────────────────────────────────────────────────────────────
@@ -355,6 +371,8 @@ pub const FillNaSpec = struct {
     /// Fill at most this many missing cells per column, the first ones from the top
     /// (pandas `limit` with a value); null = all.
     limit: ?usize = null,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN is a missing cell and is filled (pandas `fillna`); polars' `fill_null` fills nulls only.
+    nan_is_missing: bool = false,
 };
 
 pub const ColumnFill = struct { col: []const u8, value: Value };

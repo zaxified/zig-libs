@@ -107,6 +107,36 @@ pub fn accumulate(
     skip: bool,
     out: Sink,
 ) Error!void {
+    try accumulateSkipping(a, rows, ids, n, ci, rate_idx, func, o, skip, out);
+    // pandas `skipna=False`: one missing cell (a null, or a NaN: one thing there) makes the group's result NaN.
+    if (o.nan_is_missing and !skip and poisons(func)) {
+        const bad = try a.alloc(bool, n);
+        defer a.free(bad);
+        @memset(bad, false);
+        for (rows, ids) |r, g| bad[g] = bad[g] or keys.isNa(r[ci]);
+        for (bad, 0..) |b, g| if (b) out.set(g, .{ .float = std.math.nan(f64) });
+    }
+}
+
+fn poisons(func: AggFn) bool {
+    return switch (func) {
+        .sum, .mean, .prod, .std, .@"var", .sem, .skew, .kurt, .median, .quantile, .min, .max => true,
+        else => false,
+    };
+}
+
+fn accumulateSkipping(
+    a: std.mem.Allocator,
+    rows: []const []const Value,
+    ids: []const u32,
+    n: usize,
+    ci: usize,
+    rate_idx: ?usize,
+    func: AggFn,
+    o: Opts,
+    skip: bool,
+    out: Sink,
+) Error!void {
     switch (func) {
         .sum, .mean, .prod => {
             const acc = try a.alloc(f64, n);
@@ -118,8 +148,9 @@ pub fn accumulate(
             const miss_skips = skip or func == .prod;
             for (rows, ids) |r, g| {
                 const raw = r[ci].asFloat();
-                // polars (SPEC § Reference roles): a null is skipped, a NaN is a value and propagates.
-                if (miss_skips and raw == null) continue;
+                // polars (SPEC § Reference roles): a null is skipped, a NaN is a value and propagates;
+                // with `nan_is_missing` (pandas) a NaN is skipped too.
+                if (miss_skips and (raw == null or (o.nan_is_missing and std.math.isNan(raw.?)))) continue;
                 const x = (raw orelse 0) * fxRate(r, rate_idx);
                 if (func == .prod) acc[g] *= x else acc[g] += x;
                 if (func == .mean) cnt[g] += 1;
@@ -138,8 +169,7 @@ pub fn accumulate(
             @memset(cnt, 0);
             const miss_skips = skip and func == .count;
             for (rows, ids) |r, g| {
-                // W3: nan_is_missing
-                if (miss_skips and keys.isMissingIn(r[ci], false)) continue;
+                if (miss_skips and keys.isMissingIn(r[ci], o.nan_is_missing)) continue;
                 cnt[g] += 1;
             }
             for (cnt, 0..) |x, g| out.set(g, .{ .int = @intCast(x) });
@@ -149,7 +179,7 @@ pub fn accumulate(
             defer a.free(res);
             @memset(res, func == .all);
             for (rows, ids) |r, g| {
-                if (keys.isMissingIn(r[ci], false)) continue; // W3: nan_is_missing
+                if (keys.isMissingIn(r[ci], o.nan_is_missing)) continue;
                 const t = truthy(r[ci]) orelse (r[ci] == .text and r[ci].text.len != 0);
                 if (func == .any) res[g] = res[g] or t else res[g] = res[g] and t;
             }
@@ -163,12 +193,12 @@ pub fn accumulate(
             @memset(have, false);
             for (rows, ids) |r, g| {
                 const v = fxCell(r, ci, rate_idx);
-                if (skip and keys.isMissingIn(v, false)) continue; // W3: nan_is_missing
+                if (skip and keys.isMissingIn(v, o.nan_is_missing)) continue;
                 // polars: `min` and `max` ignore a NaN while any other value is there (an all-NaN column gives
                 // NaN); `first` and `last` return the cell as it is.
                 const take = !have[g] or switch (func) {
                     .min => v.order(best[g]) == .lt,
-                    .max => if (isNanCell(v)) false else isNanCell(best[g]) or v.order(best[g]) == .gt,
+                    .max => if (!o.nan_is_missing and isNanCell(v)) false else (!o.nan_is_missing and isNanCell(best[g])) or v.order(best[g]) == .gt,
                     .first => false,
                     else => true,
                 };
@@ -185,11 +215,11 @@ pub fn accumulate(
             const none = std.math.maxInt(u32);
             @memset(best, none);
             for (rows, ids, 0..) |r, g, ri| {
-                if (keys.isMissingIn(r[ci], false)) continue; // W3: nan_is_missing
+                if (keys.isMissingIn(r[ci], o.nan_is_missing)) continue;
                 // As `min`/`max` (polars): a NaN loses to any other value, the first of equals wins.
                 const take = best[g] == none or switch (func) {
                     .arg_min => r[ci].order(rows[best[g]][ci]) == .lt,
-                    else => if (isNanCell(r[ci])) false else isNanCell(rows[best[g]][ci]) or r[ci].order(rows[best[g]][ci]) == .gt,
+                    else => if (!o.nan_is_missing and isNanCell(r[ci])) false else (!o.nan_is_missing and isNanCell(rows[best[g]][ci])) or r[ci].order(rows[best[g]][ci]) == .gt,
                 };
                 if (take) best[g] = @intCast(ri);
             }
@@ -202,13 +232,14 @@ pub fn accumulate(
             const high = func == .skew or func == .kurt;
             for (rows, ids) |r, g| {
                 const x = fxCell(r, ci, rate_idx).asFloat() orelse continue; // polars: a NaN stays in and propagates
+                if (o.nan_is_missing and skip and std.math.isNan(x)) continue;
                 if (high) st[g].add4(x) else st[g].add2(x);
             }
             for (st, 0..) |s, g| out.set(g, momentResult(s, func, o.ddof));
         },
         .implode => try accumulateImplode(a, rows, ids, n, ci, out),
-        .median, .quantile => try accumulateQuantile(a, rows, ids, n, ci, rate_idx, if (func == .median) 0.5 else o.q, if (func == .median) .linear else o.interp, out),
-        .nunique, .mode => try accumulateDistinct(a, rows, ids, n, ci, rate_idx, func, out),
+        .median, .quantile => try accumulateQuantile(a, rows, ids, n, ci, rate_idx, if (func == .median) 0.5 else o.q, if (func == .median) .linear else o.interp, o.nan_is_missing and skip, out),
+        .nunique, .mode => try accumulateDistinct(a, rows, ids, n, ci, rate_idx, func, o.nan_is_missing, out),
         .sum_exact => {
             const acc = try a.alloc(i128, n);
             defer a.free(acc);
@@ -218,7 +249,7 @@ pub fn accumulate(
             @memset(over, false);
             for (rows, ids) |r, g| {
                 const v = fxCell(r, ci, rate_idx);
-                if (keys.isMissingIn(v, false) or v.asFloat() == null) continue; // W3: nan_is_missing
+                if (keys.isMissingIn(v, o.nan_is_missing) or v.asFloat() == null) continue;
                 // A rate of exactly 1 (a null rate included) keeps the stored cell.
                 const term: ?i128 = switch (if (fxRate(r, rate_idx) == 1) r[ci] else v) {
                     .decimal => |d| d,
@@ -245,6 +276,8 @@ pub const Opts = struct {
     q: f64 = 0.5,
     ddof: u32 = 1,
     interp: spec.Interpolation = .linear,
+    /// pandas' view (`AggregateSpec.nan_is_missing`): a NaN is a missing cell, skipped like a null.
+    nan_is_missing: bool = false,
 };
 
 pub fn momentResult(s: Moments, func: AggFn, ddof: u32) Value {
@@ -274,7 +307,7 @@ pub fn momentResult(s: Moments, func: AggFn, ddof: u32) Value {
 
 /// Type-7 quantile per group (numpy's and pandas' default): the values of every
 /// group in one block, then a selection per group, not a sort.
-pub fn accumulateQuantile(a: std.mem.Allocator, rows: []const []const Value, ids: []const u32, n: usize, ci: usize, rate_idx: ?usize, q: f64, interp: spec.Interpolation, out: Sink) Error!void {
+pub fn accumulateQuantile(a: std.mem.Allocator, rows: []const []const Value, ids: []const u32, n: usize, ci: usize, rate_idx: ?usize, q: f64, interp: spec.Interpolation, nan_is_missing: bool, out: Sink) Error!void {
     if (!(q >= 0 and q <= 1)) {
         for (0..n) |g| out.set(g, .null);
         return;
@@ -283,8 +316,9 @@ pub fn accumulateQuantile(a: std.mem.Allocator, rows: []const []const Value, ids
     defer a.free(offs);
     @memset(offs, 0);
     for (rows, ids) |r, g| {
-        _ = fxCell(r, ci, rate_idx).asFloat() orelse continue;
-        offs[g + 1] += 1; // polars: a NaN is a value, the greatest
+        const x = fxCell(r, ci, rate_idx).asFloat() orelse continue;
+        if (nan_is_missing and std.math.isNan(x)) continue; // pandas; polars: a NaN is a value, the greatest
+        offs[g + 1] += 1;
     }
     for (0..n) |g| offs[g + 1] += offs[g];
     const vals = try a.alloc(f64, offs[n]);
@@ -293,6 +327,7 @@ pub fn accumulateQuantile(a: std.mem.Allocator, rows: []const []const Value, ids
     defer a.free(next);
     for (rows, ids) |r, g| {
         const x = fxCell(r, ci, rate_idx).asFloat() orelse continue;
+        if (nan_is_missing and std.math.isNan(x)) continue;
         vals[next[g]] = x;
         next[g] += 1;
     }
@@ -326,7 +361,7 @@ pub fn accumulateImplode(a: std.mem.Allocator, rows: []const []const Value, ids:
 }
 
 /// `nunique` and `mode`: a table over (group, value).
-pub fn accumulateDistinct(a: std.mem.Allocator, rows: []const []const Value, ids: []const u32, n: usize, ci: usize, rate_idx: ?usize, func: AggFn, out: Sink) Error!void {
+pub fn accumulateDistinct(a: std.mem.Allocator, rows: []const []const Value, ids: []const u32, n: usize, ci: usize, rate_idx: ?usize, func: AggFn, nan_is_missing: bool, out: Sink) Error!void {
     var t = try keys.Table.initBytes(a, rows.len, keys.freshSeed(@intFromPtr(rows.ptr)));
     var scratch: std.ArrayList(u8) = .empty;
     defer scratch.deinit(a);
@@ -338,10 +373,10 @@ pub fn accumulateDistinct(a: std.mem.Allocator, rows: []const []const Value, ids
     defer owner.deinit(a);
     for (rows, ids) |r, g| {
         const v = fxCell(r, ci, rate_idx);
-        if (keys.isMissingIn(v, false)) continue; // W3: nan_is_missing
+        if (keys.isMissingIn(v, nan_is_missing)) continue;
         scratch.clearRetainingCapacity();
         try scratch.appendSlice(a, std.mem.asBytes(&g));
-        try keys.encode(a, &scratch, v, .own); // W3: nan_is_missing (`.as_null`)
+        try keys.encode(a, &scratch, v, keys.nanMode(nan_is_missing));
         const id = try t.getOrPutBytes(a, scratch.items);
         if (id == counts.items.len) {
             try counts.append(a, 0);
@@ -607,7 +642,9 @@ pub inline fn cmpHolds(op: CmpOp, comptime T: type, x: T, y: T) bool {
     };
 }
 
-pub fn holds(p: Predicate, cell: Value) bool {
+/// Whether `cell` satisfies `p`. `nan_is_missing` (`FilterSpec.nan_is_missing`) is pandas' view: a NaN
+/// is a missing cell, never equal or ordered, `is_null` true for it.
+pub fn holds(p: Predicate, cell: Value, nan_is_missing: bool) bool {
     if (p.op != .is_null and p.op != .not_null) {
         // The usual pairs, without the exact cross-kind order.
         if (cell == .int and p.value == .int) return cmpHolds(p.op, i64, cell.int, p.value.int);
@@ -616,15 +653,16 @@ pub fn holds(p: Predicate, cell: Value) bool {
             const y = p.value.float;
             // polars: NaN is a value, the greatest, equal to itself (`Value.order`, the general path below).
             if (!std.math.isNan(x) and !std.math.isNan(y)) return cmpHolds(p.op, f64, x, y);
+            if (nan_is_missing) return false;
         }
     }
-    const missing = keys.isMissingIn(cell, false); // W3: nan_is_missing
+    const missing = keys.isMissingIn(cell, nan_is_missing);
     switch (p.op) {
         .is_null => return missing,
         .not_null => return !missing,
         else => {},
     }
-    if (missing or keys.isMissingIn(p.value, false)) return false;
+    if (missing or keys.isMissingIn(p.value, nan_is_missing)) return false;
     if (kindOf(cell) != kindOf(p.value)) return false;
     const o = cell.order(p.value);
     return switch (p.op) {

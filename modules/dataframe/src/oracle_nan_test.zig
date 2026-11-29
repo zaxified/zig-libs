@@ -48,12 +48,24 @@ const Allocator = std.mem.Allocator;
 
 const vectors = @embedFile("oracle_nan_vectors.json");
 
+/// The pandas replay is on: every verb below is called WITH pandas' options (`nan_is_missing = true`, `.interpolation =
+/// .linear`, …). A file-level switch of this test only (the module has no such state): the replay of one case
+/// runs on one thread, `runOp` reads it.
+var pd_mode: bool = false;
+
 /// The one tolerance for computed floats (relative, with an absolute floor of the same size at 1).
 const rel_tol: f64 = 1e-12;
 
 /// Polars vectors with no module equivalent at all, by op name (the part of the id after the group), and why.
 /// (The vectors flagged `na` by the generator, 79 of them, are skipped without an entry here.)
-const skipped = [_]struct { name: []const u8, why: []const u8 }{};
+const skipped = [_]struct { name: []const u8, why: []const u8 }{
+    // The pandas half only (the polars cases of these are `na`).
+    .{ .name = "peaks", .why = "pandas has no peak finder; the vector is a hand-built scipy-style neighbour test (all false), not a missing-value rule" },
+    .{ .name = "cast_str_nullable", .why = "pandas astype('string') (nullable dtype: NaN becomes <NA>): `CastSpec` has no nullable-string target" },
+    .{ .name = "bool_cast_str_nullable", .why = "pandas astype('string') of a bool: no nullable-string target (as cast_str_nullable)" },
+    .{ .name = "np_minimum", .why = "numpy `minimum` (NaN-propagating) is not a pandas verb; `Binary.min` is polars' rule (a NaN loses to a number)" },
+    .{ .name = "np_fmin", .why = "numpy `fmin` is not a pandas verb; `Binary.min` is the nearest thing and answers polars' rule" },
+};
 
 /// Differences from polars as the module answers today: vector id and what it does instead.
 /// Generated from a run, grouped by inventory group (A reductions, B missing queries, C fills, D dropna, E keys,
@@ -63,12 +75,12 @@ const Known = struct { id: []const u8, why: []const u8 };
 const known: []const Known = &[_]Known{
     // ── group A: A reductions (101) ──
     .{ .id = "A-cum_count-pl", .why = "no public API: `WindowOp.cum_count` is pandas' 0-based `cumcount`; polars' `cum_count` counts the non-null cells so far (1-based) and has no WindowOp (W3: add it, or name the pandas one apart)" },
+    .{ .id = "A-describe-allnull-pl", .why = "vector is Series.describe (two rows); the frame verb follows DataFrame.describe (nine rows, O2)" },
     .{ .id = "A-mode-pl", .why = "no public API: `AggFn.mode` is one value; polars `mode` returns every most frequent value (a list-valued mode, W3)" },
     // ── group B: B missing queries (43) ──
     // ── group C: C fills (45) ──
     // ── group D: D dropna (7) ──
     // ── group E: E keys (30) ──
-    .{ .id = "E-pivot_nan_key_sum-pl", .why = "result type: `sum` of an int column is a float column in the module (SPEC § D2 note, `aggregate`-wide; both engines give int); the 0 fill is polars'" },
     .{ .id = "E-mode-pl", .why = "no public API: one mode per group, polars returns every mode (as A-mode-pl; W3)" },
     // ── group F: F order (42) ──
     // ── group G: G element-wise (63) ──
@@ -78,6 +90,78 @@ const known: []const Known = &[_]Known{
     .{ .id = "IO-read_csv_keepdefault_4-pl", .why = "W3: `null_values = &.{}` is pandas' `keep_default_na=False` and keeps an empty cell as text; polars reads it as null whatever the null list" },
 };
 // END KNOWN
+
+/// The same for the pandas half, called with the pandas options (`nan_is_missing = true`, `.interpolation = .linear`,
+/// `null_values = pandas_na_values`, …). Missing-ness is compared as "missing" (a null and a NaN are one thing in pandas); the
+/// number dtypes are not compared (see `dtypeOk`); everything else exactly.
+// BEGIN KNOWN PD
+const known_pd: []const Known = &[_]Known{
+    .{ .id = "A-arg_min-allnan-pd", .why = "pandas raises `ValueError` on `idxmin`/`idxmax` of an all-missing column; the module answers null (polars' arg_min of nothing, a deliberate total answer, SPEC § Reference roles)" },
+    .{ .id = "A-arg_min-allnull-pd", .why = "pandas raises `ValueError` on `idxmin`/`idxmax` of an all-missing column; the module answers null (polars' arg_min of nothing, a deliberate total answer, SPEC § Reference roles)" },
+    .{ .id = "A-arg_min-nannull-pd", .why = "pandas raises `ValueError` on `idxmin`/`idxmax` of an all-missing column; the module answers null (polars' arg_min of nothing, a deliberate total answer, SPEC § Reference roles)" },
+    .{ .id = "A-arg_max-allnan-pd", .why = "pandas raises `ValueError` on `idxmin`/`idxmax` of an all-missing column; the module answers null (polars' arg_min of nothing, a deliberate total answer, SPEC § Reference roles)" },
+    .{ .id = "A-arg_max-allnull-pd", .why = "pandas raises `ValueError` on `idxmin`/`idxmax` of an all-missing column; the module answers null (polars' arg_min of nothing, a deliberate total answer, SPEC § Reference roles)" },
+    .{ .id = "A-arg_max-nannull-pd", .why = "pandas raises `ValueError` on `idxmin`/`idxmax` of an all-missing column; the module answers null (polars' arg_min of nothing, a deliberate total answer, SPEC § Reference roles)" },
+    .{ .id = "A-ewm_mean-mixed-pd", .why = "`ewm`: pandas repeats the last average over a missing input row; the module follows polars (a missing input row gives a null output, the state moves on): no pandas option on `Ewm`" },
+    .{ .id = "A-ewm_mean-nanonly-pd", .why = "`ewm`: pandas repeats the last average over a missing input row; the module follows polars (a missing input row gives a null output, the state moves on): no pandas option on `Ewm`" },
+    .{ .id = "A-ewm_mean-nullonly-pd", .why = "`ewm`: pandas repeats the last average over a missing input row; the module follows polars (a missing input row gives a null output, the state moves on): no pandas option on `Ewm`" },
+    .{ .id = "A-cum_count-pd", .why = "no public API: `WindowOp.cum_count` is pandas' 0-based `cumcount`; the vector is `x.notna().cumsum()` (1-based count of the present cells so far), which has no WindowOp" },
+    .{ .id = "A-mode-pd", .why = "no public API: `AggFn.mode` returns one value (the smallest of a tie); pandas `mode()` returns every most frequent value" },
+    .{ .id = "E-pivot_nan_key-pd", .why = "pandas `pivot` refuses duplicate index entries (`ValueError`); the module's `pivot` aggregates them (`pivot_table`'s behaviour)" },
+    .{ .id = "E-pivot_nan_null_keys_nodup-pd", .why = "column NAMES: pandas prints the Python repr of a key (`nan`, `False`, `<NA>`, `c_nan`) where the module prints the polars/text form (`NaN`, `false`, `null`, `c_NaN`); the cells are not in question" },
+    .{ .id = "E-pivot_nan_key_sum-pd", .why = "column NAMES: pandas prints the Python repr of a key (`nan`, `False`, `<NA>`, `c_nan`) where the module prints the polars/text form (`NaN`, `false`, `null`, `c_NaN`); the cells are not in question" },
+    .{ .id = "E-dummies-pd", .why = "column NAMES: pandas prints the Python repr of a key (`nan`, `False`, `<NA>`, `c_nan`) where the module prints the polars/text form (`NaN`, `false`, `null`, `c_NaN`); the cells are not in question" },
+    .{ .id = "E-ngroup-pd", .why = "the vector is `groupby(dropna=False).ngroup()`; `ngroup` follows the default `dropna=True` (a missing key has no group number, null)" },
+    .{ .id = "F-search_sorted_nan-mixed-pd", .why = "`searchsorted(NaN)`: pandas sorts NaN last and returns the first NaN's slot; `searchSorted` is a binary search over the module's order (missing first, NaN the greatest) and has no pandas placement" },
+    .{ .id = "F-top_k2-nannull-pd", .why = "pandas `nlargest`/`nsmallest` of an all-missing column returns its first `n` rows (NaN); `topK` never chooses a missing key and answers no rows" },
+    .{ .id = "F-bottom_k2-nannull-pd", .why = "pandas `nlargest`/`nsmallest` of an all-missing column returns its first `n` rows (NaN); `topK` never chooses a missing key and answers no rows" },
+    .{ .id = "F-is_sorted-nannull-pd", .why = "pandas `is_monotonic_increasing` of an all-missing column is false; `isSorted` puts the missing cells where `missing` says and finds them in order" },
+    .{ .id = "F-search_sorted_nan-nannull-pd", .why = "`searchsorted(NaN)`: pandas sorts NaN last and returns the first NaN's slot; `searchSorted` is a binary search over the module's order (missing first, NaN the greatest) and has no pandas placement" },
+    .{ .id = "F-search_sorted_nan-nanonly-pd", .why = "`searchsorted(NaN)`: pandas sorts NaN last and returns the first NaN's slot; `searchSorted` is a binary search over the module's order (missing first, NaN the greatest) and has no pandas placement" },
+    .{ .id = "F-join_asof-pd", .why = "pandas `merge_asof` refuses a null key (`ValueError`); `joinAsof` skips the missing keys and answers" },
+    .{ .id = "G-cast_bool-mixed-pd", .why = "pandas `astype(bool)` of a NaN is `True` (a non-zero float); `cast` makes a missing cell null, with no pandas option on `CastSpec`" },
+    .{ .id = "G-to_str_replace-mixed-pd", .why = "pandas `x + '!'` of a NaN is NaN (missing); `concat_str` writes the NaN as `NaN` and gives `NaN!`: no pandas option on `Expr.concat_str`" },
+    .{ .id = "IO-latex_or_html_nan-pd", .why = "`toHtml` ends the table with a newline; pandas' `to_html()` string has none (the cells, NaN written `NaN`, are the same)" },
+    .{ .id = "IO-write_csv-pd", .why = "writer: an empty STRING cell is written as `\"\"` (kept apart from a null, a lossless round trip); pandas writes it bare" },
+    .{ .id = "IO-write_csv_null_value-pd", .why = "writer: an empty STRING cell is written as `\"\"` (kept apart from a null, a lossless round trip); pandas writes it bare" },
+    .{ .id = "IO-write_csv_float_only-pd", .why = "writer: pandas quotes the sole empty field of a one-column file (`\"\"`) so the line is not blank; the module writes a blank line (csvstream reads blank lines as no record, SPEC backlog)" },
+    .{ .id = "IO-write_csv_f32_only-pd", .why = "writer: pandas quotes the sole empty field of a one-column file (`\"\"`) so the line is not blank; the module writes a blank line (csvstream reads blank lines as no record, SPEC backlog)" },
+    .{ .id = "IO-write_csv_bool_only-pd", .why = "writer: pandas quotes the sole empty field of a one-column file (`\"\"`) so the line is not blank; the module writes a blank line (csvstream reads blank lines as no record, SPEC backlog)" },
+    .{ .id = "IO-write_json-pd", .why = "Float32 digits: pandas widens the f32 (`0.1000000015`), the module writes the shortest f32 digits (`0.1`); `JsonWriteOptions` has no widening option" },
+    .{ .id = "IO-write_ndjson-pd", .why = "Float32 digits: pandas widens the f32 (`0.1000000015`), the module writes the shortest f32 digits (`0.1`); `JsonWriteOptions` has no widening option" },
+    .{ .id = "IO-repr_str-pd", .why = "`str(frame)`: pandas' repr layout (index column, no dtype row) is not the polars box layout the renderer writes; a `render` option for it is not built" },
+    .{ .id = "IO-bool_cast_str-pd", .why = "pandas `astype(str)` of a bool is `True`/`False` (Python); `cast` to text writes `true`/`false`" },
+    .{ .id = "IO-pivot_bool_key-pd", .why = "column NAMES: pandas prints the Python repr of a key (`nan`, `False`, `<NA>`, `c_nan`) where the module prints the polars/text form (`NaN`, `false`, `null`, `c_NaN`); the cells are not in question" },
+    .{ .id = "IO-pivot_bool_key_null-pd", .why = "column NAMES: pandas prints the Python repr of a key (`nan`, `False`, `<NA>`, `c_nan`) where the module prints the polars/text form (`NaN`, `false`, `null`, `c_NaN`); the cells are not in question" },
+    .{ .id = "IO-pivot_float_key_names-pd", .why = "column NAMES: pandas prints the Python repr of a key (`nan`, `False`, `<NA>`, `c_nan`) where the module prints the polars/text form (`NaN`, `false`, `null`, `c_NaN`); the cells are not in question" },
+    .{ .id = "IO-read_csv_float_16-pd", .why = "the cell `Infinity` / `-Infinity`: pandas' C parser reads it as ±inf; the module (as polars) keeps it text (its float parse takes `inf`, `NaN` only)" },
+    .{ .id = "IO-read_csv_float_17-pd", .why = "the cell `Infinity` / `-Infinity`: pandas' C parser reads it as ±inf; the module (as polars) keeps it text (its float parse takes `inf`, `NaN` only)" },
+    .{ .id = "IO-read_csv_int_16-pd", .why = "the cell `Infinity` / `-Infinity`: pandas' C parser reads it as ±inf; the module (as polars) keeps it text (its float parse takes `inf`, `NaN` only)" },
+    .{ .id = "IO-read_csv_int_17-pd", .why = "the cell `Infinity` / `-Infinity`: pandas' C parser reads it as ±inf; the module (as polars) keeps it text (its float parse takes `inf`, `NaN` only)" },
+    .{ .id = "IO-read_csv_only_0-pd", .why = "a column of nothing but missing markers: pandas types it float64 (all NaN); the module types a column with no value text (polars: String)" },
+    .{ .id = "IO-read_csv_only_1-pd", .why = "a column of nothing but missing markers: pandas types it float64 (all NaN); the module types a column with no value text (polars: String)" },
+    .{ .id = "IO-read_csv_only_3-pd", .why = "a column of nothing but missing markers: pandas types it float64 (all NaN); the module types a column with no value text (polars: String)" },
+    .{ .id = "IO-read_csv_only_5-pd", .why = "a column of nothing but missing markers: pandas types it float64 (all NaN); the module types a column with no value text (polars: String)" },
+    .{ .id = "IO-read_csv_only_6-pd", .why = "a column of nothing but missing markers: pandas types it float64 (all NaN); the module types a column with no value text (polars: String)" },
+    .{ .id = "IO-read_csv_only_7-pd", .why = "a column of nothing but missing markers: pandas types it float64 (all NaN); the module types a column with no value text (polars: String)" },
+    .{ .id = "IO-read_csv_only_8-pd", .why = "a column of nothing but missing markers: pandas types it float64 (all NaN); the module types a column with no value text (polars: String)" },
+    .{ .id = "IO-read_csv_only_9-pd", .why = "a column of nothing but missing markers: pandas types it float64 (all NaN); the module types a column with no value text (polars: String)" },
+    .{ .id = "IO-read_csv_only_10-pd", .why = "a column of nothing but missing markers: pandas types it float64 (all NaN); the module types a column with no value text (polars: String)" },
+    .{ .id = "IO-read_csv_only_11-pd", .why = "a column of nothing but missing markers: pandas types it float64 (all NaN); the module types a column with no value text (polars: String)" },
+    .{ .id = "IO-read_csv_only_12-pd", .why = "a column of nothing but missing markers: pandas types it float64 (all NaN); the module types a column with no value text (polars: String)" },
+    .{ .id = "IO-read_csv_only_13-pd", .why = "a column of nothing but missing markers: pandas types it float64 (all NaN); the module types a column with no value text (polars: String)" },
+    .{ .id = "IO-read_csv_only_16-pd", .why = "the cell `Infinity` / `-Infinity`: pandas' C parser reads it as ±inf; the module (as polars) keeps it text (its float parse takes `inf`, `NaN` only)" },
+    .{ .id = "IO-read_csv_only_17-pd", .why = "the cell `Infinity` / `-Infinity`: pandas' C parser reads it as ±inf; the module (as polars) keeps it text (its float parse takes `inf`, `NaN` only)" },
+    .{ .id = "IO-read_csv_first_16-pd", .why = "the cell `Infinity` / `-Infinity`: pandas' C parser reads it as ±inf; the module (as polars) keeps it text (its float parse takes `inf`, `NaN` only)" },
+    .{ .id = "IO-read_csv_first_17-pd", .why = "the cell `Infinity` / `-Infinity`: pandas' C parser reads it as ±inf; the module (as polars) keeps it text (its float parse takes `inf`, `NaN` only)" },
+    .{ .id = "IO-read_csv_floatschema_2-pd", .why = "pandas refuses the cell `NAN` under a float64 dtype (its `na_values` have `NaN` and `nan`, not `NAN`); the module's float parse accepts `NAN`" },
+    .{ .id = "IO-read_csv_keepdefault_0-pd", .why = "`keep_default_na=False`: pandas reads the column with a `NaN` cell as text; the module infers a float column (`NaN` parses as a float whatever the null list)" },
+    .{ .id = "IO-read_csv_keepdefault_16-pd", .why = "the cell `Infinity` / `-Infinity`: pandas' C parser reads it as ±inf; the module (as polars) keeps it text (its float parse takes `inf`, `NaN` only)" },
+    .{ .id = "IO-read_csv_keepdefault_17-pd", .why = "the cell `Infinity` / `-Infinity`: pandas' C parser reads it as ±inf; the module (as polars) keeps it text (its float parse takes `inf`, `NaN` only)" },
+    .{ .id = "IO-read_ndjson_nan_token-pd", .why = "the bare token `NaN` is not JSON: pandas' parser accepts it, the module's reader refuses it (`BadJson`, as polars')" },
+    .{ .id = "IO-read_ndjson_str_nan-pd", .why = "a JSON string `\"NaN\"`: pandas reads it as the float NaN (an object column of floats); the module keeps the text" },
+};
+// END KNOWN PD
 
 // ── json helpers ────────────────────────────────────────────────────────────
 
@@ -245,23 +329,28 @@ fn bn(a: Allocator, op: ex.Binary, l: Expr, r: Expr) !Expr {
 }
 
 fn evalCol(a: Allocator, f: Frame, e: Expr, ty: ?ColumnType) !Out {
-    const g = try ex.mutate(a, f, &.{.{ .out = "o_", .expr = e, .type = ty }});
+    const g = try ex.mutate(a, f, &.{.{ .out = "o_", .expr = e, .type = ty, .nan_is_missing = pd_mode }});
     return seriesOut(a, g, "o_");
 }
 
 fn aggOut(a: Allocator, f: Frame, src: []const u8, func: sp.AggFn) !Out {
+    return aggOutSkip(a, f, src, func, func != .first and func != .last);
+}
+
+fn aggOutSkip(a: Allocator, f: Frame, src: []const u8, func: sp.AggFn, skip: bool) !Out {
     const r = try verbs.aggregate(a, f, .{
         .group_by = &.{},
-        .aggs = &.{.{ .src = src, .out = "o", .func = func }},
+        .aggs = &.{.{ .src = src, .out = "o", .func = func, .interpolation = if (pd_mode) .linear else .nearest }},
         // polars `first` / `last` return the cell as it is, a null included: the module's default (`skip_na = false`).
-        // Every other reduction here asks for the skipping one.
-        .skip_na = func != .first and func != .last,
+        // Every other reduction here asks for the skipping one (`skip`; pandas `skipna=False` is the other).
+        .skip_na = skip,
+        .nan_is_missing = pd_mode,
     });
     return scalarOut(r, "o");
 }
 
 fn winOut(a: Allocator, f: Frame, op: win.WindowOp) !Out {
-    const r = try win.window(a, f, .{ .value_col = "x", .out = "o", .op = op });
+    const r = try win.window(a, f, .{ .value_col = "x", .out = "o", .op = op, .nan_is_missing = pd_mode });
     return seriesOut(a, r, "o");
 }
 
@@ -306,18 +395,27 @@ fn groupA(x: *Ctx) !Out {
         .{ .n = "product", .f = .prod },  .{ .n = "count_with_len", .f = .size },
     };
     for (aggs) |g| if (eq(u8, n, g.n)) return aggOut(a, f, "x", g.f);
+    // pandas `skipna=False`: the same reductions, `skip_na` off.
+    if (std.mem.endsWith(u8, n, "_skipna_false")) {
+        const base = n[0 .. n.len - "_skipna_false".len];
+        for (aggs) |g| if (eq(u8, base, g.n)) return aggOutSkip(a, f, "x", g.f, false);
+    }
     if (eq(u8, n, "quantile05")) {
-        const r = try verbs.aggregate(a, f, .{ .group_by = &.{}, .aggs = &.{.{ .src = "x", .out = "o", .func = .quantile, .q = 0.5 }}, .skip_na = true });
+        const r = try verbs.aggregate(a, f, .{ .group_by = &.{}, .aggs = &.{.{ .src = "x", .out = "o", .func = .quantile, .q = 0.5, .interpolation = if (pd_mode) .linear else .nearest }}, .skip_na = true, .nan_is_missing = pd_mode });
         return scalarOut(r, "o");
     }
-    if (eq(u8, n, "n_unique")) return scalarInt(try sf.nUnique(a, f, "x", true));
+    // pandas `nunique()` drops the missing value, `nunique(dropna=False)` counts it once; polars counts it.
+    if (eq(u8, n, "n_unique")) return scalarInt(try sf.nUniqueIn(a, f, "x", !pd_mode, pd_mode));
+    if (eq(u8, n, "nunique_dropna_false")) return scalarInt(try sf.nUniqueIn(a, f, "x", true, true));
     if (eq(u8, n, "cum_sum")) return winOut(a, f, .cum_sum);
     if (eq(u8, n, "cum_max")) return winOut(a, f, .cum_max);
     if (eq(u8, n, "cum_count")) return winOut(a, f, .cum_count);
     if (eq(u8, n, "rolling_mean2")) return winOut(a, f, .{ .rolling = .{ .window = 2, .func = .mean } });
     if (eq(u8, n, "rolling_sum2")) return winOut(a, f, .{ .rolling = .{ .window = 2, .func = .sum } });
     if (eq(u8, n, "ewm_mean")) return winOut(a, f, .{ .ewm = .{ .alpha = 0.5 } });
-    if (eq(u8, n, "value_counts")) return frameOut(a, try more.valueCounts(a, f, .{ .cols = &.{"x"}, .keep_missing = true }));
+    if (eq(u8, n, "value_counts")) return frameOut(a, try more.valueCounts(a, f, .{ .cols = &.{"x"}, .keep_missing = !pd_mode, .nan_is_missing = pd_mode }));
+    if (eq(u8, n, "value_counts_dropna_false")) return frameOut(a, try more.valueCounts(a, f, .{ .cols = &.{"x"}, .keep_missing = true, .nan_is_missing = true }));
+    if (eq(u8, n, "describe") and pd_mode) return frameOut(a, try more.describeWith(a, f, .{ .cols = &.{"x"} }));
     if (eq(u8, n, "describe")) {
         // polars' `Series.describe` names the value column `value`; the module names it after the column.
         var o = try frameOut(a, try more.describe(a, f, &.{"x"}));
@@ -336,16 +434,17 @@ fn groupA(x: *Ctx) !Out {
     if (eq(u8, n, "hist")) return frameOut(a, try cf.hist(a, f, .{ .col = "x", .bin_count = 2 }));
     if (eq(u8, n, "corr") or eq(u8, n, "cov") or eq(u8, n, "corr_matrix")) {
         const cols: []const []const u8 = if (eq(u8, x.input, "ab")) &.{ "a", "b" } else &.{ "c", "e" };
-        const m = if (eq(u8, n, "cov")) try cr.cov(a, f, .{ .cols = cols }) else try cr.corr(a, f, .{ .cols = cols });
+        const m = if (eq(u8, n, "cov")) try cr.cov(a, f, .{ .cols = cols, .nan_is_missing = pd_mode }) else try cr.corr(a, f, .{ .cols = cols, .nan_is_missing = pd_mode });
         if (eq(u8, n, "corr_matrix")) return frameOut(a, m);
         const ci = m.columnIndex(cols[1]) orelse return error.NoSuchColumn;
         return .{ .scalar = .{ .v = m.columnAt(ci).get(0), .ty = m.columns[ci].type } };
     }
     if (std.mem.startsWith(u8, n, "hz_")) {
         const cols: []const []const u8 = if (eq(u8, x.input, "ab")) &.{ "a", "b" } else &.{ "c", "e" };
-        const fn_name = n[3..];
+        const skipna_false = std.mem.endsWith(u8, n, "_skipna_false");
+        const fn_name = if (skipna_false) n[3 .. n.len - "_skipna_false".len] else n[3..];
         const func: an.HorizontalFn = if (eq(u8, fn_name, "sum")) .sum else if (eq(u8, fn_name, "min")) .min else if (eq(u8, fn_name, "max")) .max else if (eq(u8, fn_name, "mean")) .mean else if (eq(u8, fn_name, "count_notnull")) .count else return error.Unmapped;
-        const r = try an.horizontal(a, f, .{ .cols = cols, .func = func, .out = "o", .skip_na = true });
+        const r = try an.horizontal(a, f, .{ .cols = cols, .func = func, .out = "o", .skip_na = !skipna_false, .nan_is_missing = pd_mode });
         return seriesOut(a, r, "o");
     }
     if (std.mem.startsWith(u8, n, "list_")) {
@@ -365,7 +464,11 @@ fn groupA(x: *Ctx) !Out {
         if (eq(u8, w, "count_matches_nan")) return listOut(a, f, .{ .count_matches = .{ .float = std.math.nan(f64) } });
     }
     if (eq(u8, n, "agg_sum_group_all_nan")) {
-        const r = try verbs.aggregate(a, f, .{ .group_by = &.{"k"}, .aggs = &.{.{ .src = "v", .out = "v", .func = .sum }}, .skip_na = true });
+        const r = try verbs.aggregate(a, f, .{ .group_by = &.{"k"}, .aggs = &.{.{ .src = "v", .out = "v", .func = .sum }}, .skip_na = true, .nan_is_missing = pd_mode });
+        return frameOut(a, r);
+    }
+    if (eq(u8, n, "agg_min_count")) {
+        const r = try verbs.aggregate(a, f, .{ .group_by = &.{"k"}, .aggs = &.{.{ .src = "v", .out = "v", .func = .sum, .min_count = 1 }}, .skip_na = true, .nan_is_missing = pd_mode });
         return frameOut(a, r);
     }
     return error.Unmapped;
@@ -380,29 +483,31 @@ fn groupB(x: *Ctx) !Out {
         .{ .n = "is_not_nan", .op = .is_not_nan }, .{ .n = "is_finite", .op = .is_finite },
     };
     for (un_ops) |u| if (eq(u8, n, u.n)) return evalCol(a, f, try un(a, u.op, col("x")), .bool);
-    if (eq(u8, n, "null_count")) return scalarOut(try st.nullCount(a, f), "x");
+    if (eq(u8, n, "null_count")) return scalarOut(try st.nullCountIn(a, f, pd_mode), "x");
     if (std.mem.startsWith(u8, n, "filter_")) {
         const w = n[7..];
         const e: Expr = if (eq(u8, w, "gt1")) try bn(a, .gt, col("x"), flit(1)) else if (eq(u8, w, "lt3")) try bn(a, .lt, col("x"), flit(3)) else if (eq(u8, w, "eq_nan")) try bn(a, .eq, col("x"), flit(std.math.nan(f64))) else if (eq(u8, w, "is_null")) try un(a, .is_null, col("x")) else if (eq(u8, w, "not_null")) try un(a, .not_null, col("x")) else if (eq(u8, w, "ne1")) try bn(a, .ne, col("x"), flit(1)) else return error.Unmapped;
-        const r = try ex.where(a, f, try bx(a, e));
+        const r = try ex.whereIn(a, f, try bx(a, e), pd_mode);
         return seriesOut(a, r, "x");
     }
     if (eq(u8, n, "first_valid") or eq(u8, n, "last_valid")) {
         const s = f.series("x").?;
-        const idx = if (eq(u8, n, "first_valid")) sf.firstValid(s) else sf.lastValid(s);
+        const idx = if (eq(u8, n, "first_valid")) sf.firstValidIn(s, pd_mode) else sf.lastValidIn(s, pd_mode);
+        // pandas `first_valid_index`: the row label; polars' answer is the first valid value.
+        if (pd_mode) return .{ .scalar = .{ .v = if (idx) |i| .{ .int = @intCast(i) } else .null, .ty = .int } };
         return .{ .scalar = .{ .v = if (idx) |i| s.get(i) else .null, .ty = .float } };
     }
-    if (eq(u8, n, "has_nulls")) return scalarBool(st.hasNulls(f));
+    if (eq(u8, n, "has_nulls")) return scalarBool(st.hasNullsIn(f, pd_mode));
     if (eq(u8, n, "eq_missing")) return evalCol(a, f, try bn(a, .eq_missing, col("f"), col("g")), .bool);
     if (eq(u8, n, "ne_missing")) return evalCol(a, f, try bn(a, .ne_missing, col("f"), col("g")), .bool);
     if (eq(u8, n, "eq")) return evalCol(a, f, try bn(a, .eq, col("f"), col("g")), .bool);
-    if (eq(u8, n, "equals")) return scalarBool(st.equals(try renamedCol(a, f, "f", "f"), try renamedCol(a, f, "g", "f")));
+    if (eq(u8, n, "equals")) return scalarBool(st.equalsIn(try renamedCol(a, f, "f", "f"), try renamedCol(a, f, "g", "f"), pd_mode));
     if (eq(u8, n, "frame_equals")) {
         const one = try renamedCol(a, f, "f", "f");
-        return scalarBool(st.equals(one, one));
+        return scalarBool(st.equalsIn(one, one, pd_mode));
     }
-    if (eq(u8, n, "null_count_frame")) return frameOut(a, try st.nullCount(a, f));
-    if (eq(u8, n, "describe_null_count")) return frameOut(a, try more.describe(a, f, &.{"a"}));
+    if (eq(u8, n, "null_count_frame")) return frameOut(a, try st.nullCountIn(a, f, pd_mode));
+    if (eq(u8, n, "describe_null_count")) return frameOut(a, if (pd_mode) try more.describeWith(a, f, .{ .cols = &.{"a"} }) else try more.describe(a, f, &.{"a"}));
     return error.Unmapped;
 }
 
@@ -410,7 +515,9 @@ fn groupC(x: *Ctx) !Out {
     const a = x.a;
     const f = x.frames[0];
     const n = x.name;
-    if (eq(u8, n, "fill_null0")) return seriesOut(a, try verbs.fillna(a, f, .{ .value = .{ .float = 0 } }), "x");
+    if (eq(u8, n, "fill_null0")) return seriesOut(a, try verbs.fillna(a, f, .{ .value = .{ .float = 0 }, .nan_is_missing = pd_mode }), "x");
+    // pandas has `fillna(0)` for both: NaN and None are one missing value.
+    if (eq(u8, n, "fill_nan0") and pd_mode) return seriesOut(a, try verbs.fillna(a, f, .{ .value = .{ .float = 0 }, .nan_is_missing = true }), "x");
     if (eq(u8, n, "fill_nan0")) return evalCol(a, f, try bn(a, .fill_nan, col("x"), flit(0)), null);
     if (eq(u8, n, "fill_nan_none")) return evalCol(a, f, try bn(a, .fill_nan, col("x"), .{ .lit = .null }), .float);
     const strat = [_]struct { n: []const u8, s: an.FillStrategy, limit: ?usize = null }{
@@ -419,20 +526,23 @@ fn groupC(x: *Ctx) !Out {
         .{ .n = "fill_null_max", .s = .max },                .{ .n = "fill_null_min", .s = .min },
         .{ .n = "fill_null_zero", .s = .zero },              .{ .n = "fill_between_null_nan", .s = .forward },
     };
-    for (strat) |s| if (eq(u8, n, s.n)) return seriesOut(a, try an.fillNull(a, f, .{ .strategy = s.s, .limit = s.limit }), "x");
-    if (eq(u8, n, "interpolate") or eq(u8, n, "interp_nan_inside")) return seriesOut(a, try fo.interpolate(a, f, .{ .col = "x", .out = "o" }), "o");
+    for (strat) |s| if (eq(u8, n, s.n)) return seriesOut(a, try an.fillNull(a, f, .{ .strategy = s.s, .limit = s.limit, .nan_is_missing = pd_mode }), "x");
+    if (eq(u8, n, "interpolate") or eq(u8, n, "interp_nan_inside")) return seriesOut(a, try fo.interpolate(a, f, .{ .col = "x", .out = "o", .nan_is_missing = pd_mode, .limit_direction = if (pd_mode) .forward else null }), "o");
     if (eq(u8, n, "shift1_fill0")) return winOut(a, f, .{ .shift = .{ .n = 1, .fill = .{ .float = 0 } } });
     if (eq(u8, n, "shift1")) return winOut(a, f, .{ .shift = .{ .n = 1 } });
     if (eq(u8, n, "diff")) return winOut(a, f, .{ .diff = 1 });
     if (eq(u8, n, "pct_change")) return winOut(a, f, .{ .pct_change = 1 });
     if (eq(u8, n, "coalesce_fg") or eq(u8, n, "fill_null_column")) return evalCol(a, f, .{ .coalesce = try a.dupe(Expr, &.{ col("f"), col("g") }) }, .float);
     if (eq(u8, n, "coalesce_fg_lit")) return evalCol(a, f, .{ .coalesce = try a.dupe(Expr, &.{ col("f"), col("g"), flit(0) }) }, .float);
-    if (eq(u8, n, "update")) return frameOut(a, try rs.update(a, try renamedCol(a, f, "f", "f"), try renamedCol(a, f, "g", "f")));
+    if (eq(u8, n, "update")) return frameOut(a, try rs.updateIn(a, try renamedCol(a, f, "f", "f"), try renamedCol(a, f, "g", "f"), pd_mode));
+    if (eq(u8, n, "combine_first")) return seriesOut(a, try rs.combineFirstIn(a, try renamedCol(a, f, "f", "f"), try renamedCol(a, f, "g", "f"), pd_mode), "f");
+    if (eq(u8, n, "arith_fill_value")) return seriesOut(a, try fo.arith(a, try renamedCol(a, f, "f", "f"), try renamedCol(a, f, "g", "f"), .add, .{ .fill_value = .{ .float = 0 }, .nan_is_missing = pd_mode }), "f");
     if (eq(u8, n, "when_is_null_then")) {
         const e: Expr = .{ .if_else = .{ .cond = try bx(a, try un(a, .is_null, col("f"))), .then = try bx(a, flit(0)), .otherwise = try bx(a, col("f")) } };
         return evalCol(a, f, e, .float);
     }
-    if (eq(u8, n, "fillna_frame")) return frameOut(a, try verbs.fillna(a, f, .{ .value = .{ .float = 0 } }));
+    if (eq(u8, n, "fillna_frame")) return frameOut(a, try verbs.fillna(a, f, .{ .value = .{ .float = 0 }, .nan_is_missing = pd_mode }));
+    if (eq(u8, n, "fillna_frame_nan") and pd_mode) return frameOut(a, try verbs.fillna(a, f, .{ .value = .{ .float = 0 }, .nan_is_missing = true }));
     if (eq(u8, n, "fillna_frame_nan")) {
         const g = try ex.mutate(a, f, &.{
             .{ .out = "f_", .expr = try bn(a, .fill_nan, col("f"), flit(0)), .type = .float },
@@ -444,7 +554,7 @@ fn groupC(x: *Ctx) !Out {
         o = .{ .frame = .{ .names = keep_names, .cols = keep_cols } };
         return o;
     }
-    if (eq(u8, n, "fillna_value_inf")) return seriesOut(a, try verbs.fillna(a, f, .{ .subset = &.{"f"}, .value = .{ .float = std.math.inf(f64) } }), "f");
+    if (eq(u8, n, "fillna_value_inf")) return seriesOut(a, try verbs.fillna(a, f, .{ .subset = &.{"f"}, .value = .{ .float = std.math.inf(f64) }, .nan_is_missing = pd_mode }), "f");
     return error.Unmapped;
 }
 
@@ -452,11 +562,14 @@ fn groupD(x: *Ctx) !Out {
     const a = x.a;
     const f = x.frames[0];
     const n = x.name;
-    if (eq(u8, n, "drop_nulls")) return seriesOut(a, try verbs.dropna(a, f, .{}), "x");
+    if (eq(u8, n, "drop_nulls")) return seriesOut(a, try verbs.dropna(a, f, .{ .nan_is_missing = pd_mode }), "x");
+    // pandas has one `dropna()` for NaN and None alike.
+    if (eq(u8, n, "drop_nans") and pd_mode) return seriesOut(a, try verbs.dropna(a, f, .{ .nan_is_missing = true }), "x");
     if (eq(u8, n, "drop_nans")) return seriesOut(a, try rs.dropNans(a, f, &.{}), "x");
-    if (eq(u8, n, "frame_drop_nulls")) return frameOut(a, try verbs.dropna(a, f, .{}));
-    if (eq(u8, n, "frame_drop_nulls_subset")) return frameOut(a, try verbs.dropna(a, f, .{ .subset = &.{"a"} }));
-    if (eq(u8, n, "frame_drop_nulls_all")) return frameOut(a, try verbs.dropna(a, f, .{ .how = .all }));
+    if (eq(u8, n, "frame_drop_nulls")) return frameOut(a, try verbs.dropna(a, f, .{ .nan_is_missing = pd_mode }));
+    if (eq(u8, n, "frame_drop_nulls_subset")) return frameOut(a, try verbs.dropna(a, f, .{ .subset = &.{"a"}, .nan_is_missing = pd_mode }));
+    if (eq(u8, n, "frame_drop_nulls_all")) return frameOut(a, try verbs.dropna(a, f, .{ .how = .all, .nan_is_missing = pd_mode }));
+    if ((eq(u8, n, "frame_drop_nans") or eq(u8, n, "frame_drop_nans_native")) and pd_mode) return frameOut(a, try verbs.dropna(a, f, .{ .nan_is_missing = true }));
     if (eq(u8, n, "frame_drop_nans") or eq(u8, n, "frame_drop_nans_native")) return frameOut(a, try rs.dropNans(a, f, &.{}));
     return error.Unmapped;
 }
@@ -465,11 +578,13 @@ fn groupE(x: *Ctx) !Out {
     const a = x.a;
     const f = x.frames[0];
     const n = x.name;
-    if (eq(u8, n, "group_by_sum")) {
+    // pandas `groupby(k)` drops the missing key; `dropna=False` keeps it as one group (polars: NaN and null two groups).
+    const drop_keys = pd_mode and !std.mem.endsWith(u8, n, "_dropna_false");
+    if (eq(u8, n, "group_by_sum") or eq(u8, n, "group_by_sum_dropna_false")) {
         const r = try verbs.aggregate(a, f, .{ .group_by = &.{"k"}, .aggs = &.{
             .{ .src = "v", .out = "v", .func = .sum },
             .{ .src = "v", .out = "n", .func = .size },
-        }, .skip_na = true });
+        }, .skip_na = true, .nan_is_missing = pd_mode, .drop_missing_keys = drop_keys });
         return frameOut(a, r);
     }
     if (eq(u8, n, "group_by_count_nan_vals")) {
@@ -478,25 +593,31 @@ fn groupE(x: *Ctx) !Out {
             .{ .src = "v", .out = "c", .func = .count },
             .{ .src = "v", .out = "s", .func = .sum },
             .{ .src = "v", .out = "m", .func = .mean },
-        }, .skip_na = true });
+        }, .skip_na = true, .nan_is_missing = pd_mode, .drop_missing_keys = drop_keys });
         return frameOut(a, r);
     }
-    if (eq(u8, n, "unique")) return seriesOut(a, try verbs.distinct(a, f, .{ .keys = &.{"k"} }), "k");
-    if (eq(u8, n, "n_unique_key")) return scalarInt(try sf.nUnique(a, f, "k", true));
-    if (eq(u8, n, "distinct_frame")) return frameOut(a, try verbs.distinct(a, f, .{ .keys = &.{"k"} }));
-    if (eq(u8, n, "is_duplicated")) return seriesOut(a, try an.duplicateMask(a, f, .{ .keys = &.{"k"}, .mask = .is_duplicated, .out = "o" }), "o");
+    if (eq(u8, n, "unique")) return seriesOut(a, try verbs.distinct(a, f, .{ .keys = &.{"k"}, .nan_is_missing = pd_mode }), "k");
+    if (eq(u8, n, "n_unique_key")) return scalarInt(try sf.nUniqueIn(a, f, "k", !pd_mode, pd_mode));
+    if (eq(u8, n, "n_unique_key_dropna_false")) return scalarInt(try sf.nUniqueIn(a, f, "k", true, true));
+    if (eq(u8, n, "distinct_frame")) return frameOut(a, try verbs.distinct(a, f, .{ .keys = &.{"k"}, .nan_is_missing = pd_mode }));
+    if (eq(u8, n, "is_duplicated")) return seriesOut(a, try an.duplicateMask(a, f, .{ .keys = &.{"k"}, .mask = .is_duplicated, .out = "o", .nan_is_missing = pd_mode }), "o");
+    if (eq(u8, n, "ngroup")) return seriesOut(a, try rs.ngroup(a, f, .{ .by = &.{"k"}, .out = "o", .nan_is_missing = pd_mode }), "o");
+    if (eq(u8, n, "factorize") and pd_mode) {
+        const r = try an.factorize(a, f, .{ .cols = &.{"k"}, .out = "o", .nan_is_missing = true });
+        return seriesOut(a, r.frame, "o");
+    }
     if (eq(u8, n, "factorize")) {
         const r = try win.window(a, f, .{ .value_col = "k", .out = "o", .op = .{ .rank = .{ .method = .dense } } });
         return seriesOut(a, r, "o");
     }
-    if (eq(u8, n, "value_counts_key")) return frameOut(a, try more.valueCounts(a, f, .{ .cols = &.{"k"}, .keep_missing = true }));
+    if (eq(u8, n, "value_counts_key")) return frameOut(a, try more.valueCounts(a, f, .{ .cols = &.{"k"}, .keep_missing = true, .nan_is_missing = pd_mode }));
     if (std.mem.startsWith(u8, n, "join_") and !eq(u8, n, "join_validate_unique")) {
         const how: sp.JoinHow = if (std.mem.startsWith(u8, n[5..], "inner")) .inner else if (std.mem.startsWith(u8, n[5..], "left")) .left else .full;
         const ne = std.mem.endsWith(u8, n, "nulls_equal");
-        const r = try verbs.join(a, f, x.frames[1], .{ .on = "k", .how = how, .null_keys = if (ne) .match else .no_match, .coalesce_keys = how == .full });
+        const r = try verbs.join(a, f, x.frames[1], .{ .on = "k", .how = how, .null_keys = if (ne or pd_mode) .match else .no_match, .coalesce_keys = how == .full, .nan_is_missing = pd_mode });
         return frameOut(a, r);
     }
-    if (eq(u8, n, "join_validate_unique")) return frameOut(a, try verbs.join(a, f, x.frames[1], .{ .on = "k", .how = .inner, .validate = .one_to_one, .null_keys = .no_match }));
+    if (eq(u8, n, "join_validate_unique")) return frameOut(a, try verbs.join(a, f, x.frames[1], .{ .on = "k", .how = .inner, .validate = .one_to_one, .null_keys = if (pd_mode) .match else .no_match, .nan_is_missing = pd_mode }));
     if (std.mem.startsWith(u8, n, "is_in_")) {
         const nan = std.math.nan(f64);
         const vals: []const Value = if (eq(u8, n, "is_in_nan")) &.{.{ .float = nan }} else if (eq(u8, n, "is_in_one_nan")) &.{ .{ .float = 1 }, .{ .float = nan } } else if (eq(u8, n, "is_in_none")) &.{.null} else &.{.{ .float = 1 }};
@@ -504,39 +625,41 @@ fn groupE(x: *Ctx) !Out {
     }
     if (eq(u8, n, "replace_nan0") or eq(u8, n, "replace_none0")) {
         const from: Value = if (eq(u8, n, "replace_nan0")) .{ .float = std.math.nan(f64) } else .null;
-        return seriesOut(a, try more.replace(a, f, .{ .col = "k", .pairs = &.{.{ .from = from, .to = .{ .float = 0 } }} }), "k");
+        return seriesOut(a, try more.replace(a, f, .{ .col = "k", .pairs = &.{.{ .from = from, .to = .{ .float = 0 } }}, .nan_is_missing = pd_mode }), "k");
     }
     if (eq(u8, n, "replace_strict_nan") or eq(u8, n, "replace_strict_nan_null")) {
         const r = try an.replaceStrict(a, f, .{
             .col = "k",
             .pairs = &.{ .{ .from = .{ .float = std.math.nan(f64) }, .to = .{ .float = 9 } }, .{ .from = .{ .float = 1 }, .to = .{ .float = 8 } } },
             .default = if (eq(u8, n, "replace_strict_nan_null")) .{ .float = -1 } else null,
+            .nan_is_missing = pd_mode,
         });
         return seriesOut(a, r, "k");
     }
     if (eq(u8, n, "index_of_nan") or eq(u8, n, "index_of_null")) {
         const v: Value = if (eq(u8, n, "index_of_nan")) .{ .float = std.math.nan(f64) } else .null;
-        const idx = an.indexOf(f.series("k").?, v);
+        const idx = an.indexOfIn(f.series("k").?, v, pd_mode);
         return .{ .scalar = .{ .v = if (idx) |i| .{ .int = @intCast(i) } else .null, .ty = .int } };
     }
     if (std.mem.startsWith(u8, n, "pivot_")) {
         const sum = std.mem.endsWith(u8, n, "_sum");
-        return frameOut(a, try verbs.pivot(a, f, .{ .row_key = "i", .col_key = "c", .value_col = "v", .agg = if (sum) .sum else .first }));
+        return frameOut(a, try verbs.pivot(a, f, .{ .row_key = "i", .col_key = "c", .value_col = "v", .agg = if (sum) .sum else .first, .nan_is_missing = pd_mode, .skip_na = pd_mode }));
     }
-    if (eq(u8, n, "dummies")) return frameOut(a, try rs.dummies(a, f, .{ .cols = &.{"c"}, .dummy_na = true }));
+    if (eq(u8, n, "dummies")) return frameOut(a, try rs.dummies(a, f, .{ .cols = &.{"c"}, .dummy_na = true, .nan_is_missing = pd_mode }));
+    if (eq(u8, n, "dummies_nona")) return frameOut(a, try rs.dummies(a, f, .{ .cols = &.{"c"}, .dummy_na = false, .nan_is_missing = true }));
     if (eq(u8, n, "partition_by")) {
-        const parts = try more.partitionBy(a, f, &.{"k"});
+        const parts = try more.partitionByIn(a, f, &.{"k"}, pd_mode);
         const sizes = try a.alloc(usize, parts.len);
         for (sizes, parts) |*s, p| s.* = p.frame.len;
         const o = try intSeries(a, sizes);
         return .{ .frame = .{ .names = try a.dupe([]const u8, &.{"n"}), .cols = try a.dupe(Cells, &.{o.series}) } };
     }
     if (eq(u8, n, "over_sum")) {
-        const r = try win.window(a, f, .{ .value_col = "v", .out = "o", .op = .{ .transform = .{ .func = .sum } }, .partition_by = &.{"k"} });
+        const r = try win.window(a, f, .{ .value_col = "v", .out = "o", .op = .{ .transform = .{ .func = .sum } }, .partition_by = &.{"k"}, .nan_is_missing = pd_mode });
         return seriesOut(a, r, "o");
     }
     if (eq(u8, n, "list_unique")) return listOut(a, f, .n_unique);
-    if (eq(u8, n, "cat_nan")) return scalarInt((try verbs.distinct(a, f, .{ .keys = &.{ "a", "k" } })).len);
+    if (eq(u8, n, "cat_nan")) return scalarInt((try verbs.distinct(a, f, .{ .keys = &.{ "a", "k" }, .nan_is_missing = pd_mode })).len);
     if (eq(u8, n, "mode")) return aggOut(a, f, "k", .mode);
     return error.Unmapped;
 }
@@ -548,7 +671,7 @@ fn groupF(x: *Ctx) !Out {
     if (std.mem.startsWith(u8, n, "sort_asc_") or std.mem.startsWith(u8, n, "sort_desc_")) {
         const desc = std.mem.startsWith(u8, n, "sort_desc_");
         const last = std.mem.endsWith(u8, n, "nl1");
-        const r = try verbs.sort(a, f, .{ .key = "x", .dir = if (desc) .desc else .asc, .missing = if (last) .last else .first });
+        const r = try verbs.sort(a, f, .{ .key = "x", .dir = if (desc) .desc else .asc, .missing = if (last) .last else .first, .nan_is_missing = pd_mode });
         return seriesOut(a, r, "x");
     }
     const ranks = [_]struct { n: []const u8, m: win.RankMethod }{
@@ -556,42 +679,44 @@ fn groupF(x: *Ctx) !Out {
         .{ .n = "rank_dense", .m = .dense },     .{ .n = "rank_ordinal", .m = .first },
     };
     for (ranks) |r| if (eq(u8, n, r.n)) return winOut(a, f, .{ .rank = .{ .method = r.m } });
-    if (eq(u8, n, "arg_sort")) return intSeries(a, try u32s(a, try an.argSort(a, f, .{ .key = "x", .missing = .first })));
-    if (eq(u8, n, "arg_sort_desc_nl")) return intSeries(a, try u32s(a, try an.argSort(a, f, .{ .key = "x", .dir = .desc, .missing = .last })));
-    if (eq(u8, n, "top_k2")) return seriesOut(a, try an.topK(a, f, .{ .by = &.{"x"}, .n = 2 }), "x");
-    if (eq(u8, n, "bottom_k2")) return seriesOut(a, try an.topK(a, f, .{ .by = &.{"x"}, .n = 2, .largest = false }), "x");
-    if (eq(u8, n, "is_sorted")) return scalarBool(try an.isSorted(a, f, .{ .key = "x" }));
+    if (eq(u8, n, "rank_na_top")) return winOut(a, f, .{ .rank = .{ .na_option = .top } });
+    if (eq(u8, n, "rank_na_bottom")) return winOut(a, f, .{ .rank = .{ .na_option = .bottom } });
+    if (eq(u8, n, "arg_sort")) return intSeries(a, try u32s(a, try an.argSort(a, f, .{ .key = "x", .missing = if (pd_mode) .last else .first, .nan_is_missing = pd_mode })));
+    if (eq(u8, n, "arg_sort_desc_nl")) return intSeries(a, try u32s(a, try an.argSort(a, f, .{ .key = "x", .dir = .desc, .missing = .last, .nan_is_missing = pd_mode })));
+    if (eq(u8, n, "top_k2")) return seriesOut(a, try an.topK(a, f, .{ .by = &.{"x"}, .n = 2, .nan_is_missing = pd_mode }), "x");
+    if (eq(u8, n, "bottom_k2")) return seriesOut(a, try an.topK(a, f, .{ .by = &.{"x"}, .n = 2, .largest = false, .nan_is_missing = pd_mode }), "x");
+    if (eq(u8, n, "is_sorted")) return scalarBool(try an.isSorted(a, f, .{ .key = "x", .nan_is_missing = pd_mode }));
     if (eq(u8, n, "search_sorted_nan")) {
-        const s = try verbs.sort(a, f, .{ .key = "x", .missing = .first });
+        const s = try verbs.sort(a, f, .{ .key = "x", .missing = .first, .nan_is_missing = pd_mode });
         return scalarInt(an.searchSorted(s.series("x").?, .{ .float = std.math.nan(f64) }, .left));
     }
     if (eq(u8, n, "cum_max_order")) return winOut(a, f, .cum_max);
-    if (eq(u8, n, "cut")) return seriesOut(a, try more.cut(a, f, .{ .col = "x", .out = "o", .edges = &.{ -std.math.inf(f64), 1, 2, std.math.inf(f64) }, .interval_labels = true }), "o");
-    if (eq(u8, n, "qcut")) return seriesOut(a, try an.qcut(a, f, .{ .col = "x", .out = "o", .probs = &.{0.5}, .interval_labels = true }), "o"); // polars `qcut(2)`: one break, the median
+    if (eq(u8, n, "cut")) return seriesOut(a, try more.cut(a, f, .{ .col = "x", .out = "o", .edges = &.{ -std.math.inf(f64), 1, 2, std.math.inf(f64) }, .interval_labels = true, .style = if (pd_mode) .pandas else .polars }), "o");
+    if (eq(u8, n, "qcut")) return seriesOut(a, try an.qcut(a, f, .{ .col = "x", .out = "o", .probs = if (pd_mode) &.{ 0, 0.5, 1 } else &.{0.5}, .interval_labels = true, .style = if (pd_mode) .pandas else .polars }), "o"); // polars `qcut(2)`: one break, the median
     if (eq(u8, n, "hist")) return frameOut(a, try cf.hist(a, f, .{ .col = "x", .bin_count = 2 }));
-    if (eq(u8, n, "sort_by_frame")) return frameOut(a, try verbs.sort(a, f, .{ .key = "a", .then_by = &.{.{ .key = "b" }}, .missing = .last }));
+    if (eq(u8, n, "sort_by_frame")) return frameOut(a, try verbs.sort(a, f, .{ .key = "a", .then_by = &.{.{ .key = "b" }}, .missing = .last, .nan_is_missing = pd_mode }));
     if (eq(u8, n, "join_asof")) {
         const l = try verbs.sort(a, try verbs.dropna(a, f, .{ .subset = &.{"t"} }), .{ .key = "t" });
         const r = try verbs.sort(a, x.frames[1], .{ .key = "t" });
         return frameOut(a, try more.joinAsof(a, l, r, .{ .on = "t" }));
     }
     if (eq(u8, n, "extreme_by")) {
-        const hi = try sf.extremeBy(f, "x", "y", .max);
-        const lo = try sf.extremeBy(f, "x", "y", .min);
+        const hi = try sf.extremeByIn(f, "x", "y", .max, pd_mode);
+        const lo = try sf.extremeByIn(f, "x", "y", .min, pd_mode);
         return .{ .frame = .{
             .names = try a.dupe([]const u8, &.{ "max_by", "min_by" }),
             .cols = try a.dupe(Cells, &.{ .{ .ty = .int, .cells = try a.dupe(Value, &.{hi}) }, .{ .ty = .int, .cells = try a.dupe(Value, &.{lo}) } }),
         } };
     }
     if (eq(u8, n, "window_rank_over")) {
-        const r = try win.window(a, f, .{ .value_col = "x", .out = "o", .op = .{ .rank = .{} }, .partition_by = &.{"g"} });
+        const r = try win.window(a, f, .{ .value_col = "x", .out = "o", .op = .{ .rank = .{} }, .partition_by = &.{"g"}, .nan_is_missing = pd_mode });
         return seriesOut(a, r, "o");
     }
     if (eq(u8, n, "nan_max_min")) {
         const r = try verbs.aggregate(a, f, .{ .group_by = &.{}, .aggs = &.{
             .{ .src = "x", .out = "mx", .func = .max },
             .{ .src = "x", .out = "mn", .func = .min },
-        }, .skip_na = true });
+        }, .skip_na = true, .nan_is_missing = pd_mode });
         return frameOut(a, r);
     }
     return error.Unmapped;
@@ -655,7 +780,7 @@ fn groupG(x: *Ctx) !Out {
         return evalCol(a, f, e, null);
     }
     if (eq(u8, n, "min_horizontal") or eq(u8, n, "max_horizontal")) {
-        const r = try an.horizontal(a, f, .{ .cols = &.{ "p", "q" }, .func = if (eq(u8, n, "min_horizontal")) .min else .max, .out = "o", .skip_na = true });
+        const r = try an.horizontal(a, f, .{ .cols = &.{ "p", "q" }, .func = if (eq(u8, n, "min_horizontal")) .min else .max, .out = "o", .skip_na = true, .nan_is_missing = pd_mode });
         return seriesOut(a, r, "o");
     }
     if (eq(u8, n, "add_cols")) return evalCol(a, f, try bn(a, .add, col("p"), col("q")), null);
@@ -706,7 +831,13 @@ fn groupIO(x: *Ctx) !Out {
     const n = x.name;
     if (std.mem.startsWith(u8, n, "write_csv")) {
         var aw: std.Io.Writer.Allocating = .init(a);
-        const opts: csvio.CsvWriteOptions = if (eq(u8, n, "write_csv_null_value")) .{ .null_text = "NULL" } else .{};
+        var opts: csvio.CsvWriteOptions = if (eq(u8, n, "write_csv_null_value")) .{ .null_text = "NULL" } else .{};
+        // pandas: `True`/`False`, a NaN written as `na_rep`.
+        if (pd_mode) {
+            opts.true_text = "True";
+            opts.false_text = "False";
+            opts.nan_is_missing = true;
+        }
         try csvio.writeCsv(a, &aw.writer, x.frames[0], opts);
         return .{ .text = try aw.toOwnedSlice() };
     }
@@ -715,17 +846,20 @@ fn groupIO(x: *Ctx) !Out {
         if (eq(u8, n, "write_json")) try jsonio.writeJson(&aw.writer, x.frames[0], .records) else try jsonio.writeNdjson(&aw.writer, x.frames[0]);
         return .{ .text = try aw.toOwnedSlice() };
     }
+    if (eq(u8, n, "latex_or_html_nan")) return .{ .text = try render.toHtml(a, x.frames[0], .{}) };
     if (eq(u8, n, "repr_str")) return .{ .text = try render.format(a, x.frames[0], .{ .show_dtypes = true, .show_shape = true }) };
     const f = x.frames[0];
     if (eq(u8, n, "bool_cast_str")) return seriesOut(a, try ex.cast(a, f, .{ .col = "b", .to = .text, .on_error = .null }), "b");
     if (eq(u8, n, "bool_to_int")) return seriesOut(a, try ex.cast(a, f, .{ .col = "b", .to = .int, .on_error = .null }), "b");
     if (std.mem.startsWith(u8, n, "pivot_")) {
-        return frameOut(a, try verbs.pivot(a, f, .{ .row_key = "i", .col_key = "c", .value_col = "v", .agg = .first }));
+        return frameOut(a, try verbs.pivot(a, f, .{ .row_key = "i", .col_key = "c", .value_col = "v", .agg = .first, .nan_is_missing = pd_mode }));
     }
-    if (eq(u8, n, "value_counts_bool")) return frameOut(a, try more.valueCounts(a, f, .{ .cols = &.{"b"}, .keep_missing = true }));
+    if (eq(u8, n, "value_counts_bool")) return frameOut(a, try more.valueCounts(a, f, .{ .cols = &.{"b"}, .keep_missing = true, .nan_is_missing = pd_mode }));
     if (std.mem.startsWith(u8, n, "read_csv_")) {
         var opts: csvio.CsvReadOptions = .{};
         if (std.mem.startsWith(u8, n, "read_csv_floatschema_")) opts.types = &.{.{ .name = "b", .type = .float }};
+        // pandas: `na_values` = its default list (NaN, NA, N/A, … `pandas_na_values`); `keep_default_na=False` is the empty list.
+        if (pd_mode) opts.null_values = &csvio.pandas_na_values;
         if (std.mem.startsWith(u8, n, "read_csv_keepdefault_")) opts.null_values = &.{};
         return frameOut(a, try csvio.readCsv(a, textOf(x), opts));
     }
@@ -763,12 +897,20 @@ fn isFloatDt(dt: []const u8) bool {
 }
 
 fn isStrDt(dt: []const u8) bool {
-    return eq(u8, dt, "String") or eq(u8, dt, "Utf8");
+    return eq(u8, dt, "String") or eq(u8, dt, "Utf8") or (pd_mode and (eq(u8, dt, "str") or eq(u8, dt, "string") or eq(u8, dt, "object")));
 }
 
 /// polars dtype name against the column type. The integer widths other than Int64 accept any integer column
 /// (counts and indexes are UInt32 in polars and Int64 here, `window.aggWidthType` documents it as deliberate).
 fn dtypeOk(dt: []const u8, ty: ColumnType) bool {
+    // pandas dtypes: `bool` and the text kinds are checked; the number kinds are not (float64 against int64 is pandas'
+    // NaN promotion of a column that has an empty cell, not a missing-value rule: the cells are compared by value).
+    if (pd_mode) {
+        if (eq(u8, dt, "bool")) return ty == .bool;
+        if (isStrDt(dt)) return ty == .text;
+        if (eq(u8, dt, "float64") or eq(u8, dt, "float32") or eq(u8, dt, "int64") or eq(u8, dt, "Int64") or eq(u8, dt, "UInt8")) return dtype.isNumeric(ty);
+        return true;
+    }
     if (eq(u8, dt, "Float64")) return ty == .float;
     if (eq(u8, dt, "Float32")) return ty == .float32;
     if (eq(u8, dt, "Int64")) return ty == .int;
@@ -786,7 +928,22 @@ fn sameFloat(w: f64, g: f64, tol: bool) bool {
     return tol and @abs(w - g) <= rel_tol * @max(1.0, @max(@abs(w), @abs(g)));
 }
 
+/// pandas has one missing value, NaN: a null and a NaN cell are the same thing there.
+fn pdMissing(v: Value) bool {
+    return v == .null or (v == .float and std.math.isNan(v.float));
+}
+
 fn matchCell(want: J, dt: []const u8, got: Value, tol: bool) bool {
+    if (pd_mode) {
+        const want_missing = switch (want) {
+            .null => true,
+            // A "NaN" in a text column of pandas is its float NaN (an object column holds it): a missing cell.
+            .string => |s| eq(u8, s, "NaN") and (!isStrDt(dt) or got != .text),
+            else => false,
+        };
+        if (want_missing) return pdMissing(got);
+        if (pdMissing(got)) return false;
+    }
     switch (want) {
         .null => return got == .null,
         .bool => |b| return got == .bool and got.bool == b,
@@ -959,6 +1116,23 @@ fn compareOut(x: *Ctx, out_in: Out) !?[]const u8 {
         if (wv != .null and !dtypeOk(dt, out.scalar.ty)) return try a.print("type is {s}, polars {s}", .{ @tagName(out.scalar.ty), pt });
         return null;
     }
+    if (exp.object.get("index")) |ij| if (out == .frame and exp.object.get("values") != null) {
+        const vj = exp.object.get("values").?;
+        if (out.frame.cols.len == ij.array.items.len and out.frame.cols[0].cells.len == 1) {
+            // A pandas Series indexed by column name (`isna().sum()`): the module's one-row frame.
+            for (ij.array.items, vj.array.items, out.frame.names, out.frame.cols) |nm, w, gn, gc| {
+                if (!eq(u8, nm.string, gn)) return try a.print("column {s}, pandas {s}", .{ gn, nm.string });
+                if (!matchCell(w, "", gc.cells[0], tol)) return try a.print("{s}: pandas {s}, module {s}", .{ gn, try jsonText(a, w), try fmtVal(a, gc.cells[0]) });
+            }
+            return null;
+        }
+        if (out.frame.cols.len == 2) {
+            // pandas value_counts / describe: the labels are the index, the numbers the values (the module: two columns).
+            if (try cmpSeries(a, ij.array.items, "", out.frame.cols[0], tol)) |why| return try a.print("index: {s}", .{why});
+            if (try cmpSeries(a, vj.array.items, "", out.frame.cols[1], tol)) |why| return try a.print("values: {s}", .{why});
+            return null;
+        }
+    };
     if (exp.object.get("values")) |vj| {
         const dt = if (exp.object.get("dtype")) |d| d.string else "";
         if (out == .scalar) {
@@ -980,8 +1154,8 @@ fn skipReason(c: J, name: []const u8) ?[]const u8 {
     return null;
 }
 
-fn knownIndex(id: []const u8) ?usize {
-    for (known, 0..) |k, i| if (eq(u8, k.id, id)) return i;
+fn knownIndex(list: []const Known, id: []const u8) ?usize {
+    for (list, 0..) |k, i| if (eq(u8, k.id, id)) return i;
     return null;
 }
 
@@ -1026,12 +1200,16 @@ test "oracle_nan: the comparison tells null from NaN, a wrong cell, a wrong dtyp
     try testing.expect((try cmpSeries(a, &w, "Float64", .{ .ty = .float, .cells = good[0..1] }, false)) != null);
 }
 
-test "oracle_nan: polars vectors through the current API" {
+/// One engine's half of the vectors through the module: polars' at the default options, pandas' WITH the pandas
+/// options (`pd_mode`). `known_list` holds what still differs; a stale entry fails.
+fn replayEngine(comptime engine: []const u8, known_list: []const Known) !void {
+    pd_mode = comptime eq(u8, engine, "pandas");
+    defer pd_mode = false;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const root = try std.json.parseFromSliceLeaky(J, arena.allocator(), vectors, .{});
     const cases = root.object.get("cases").?.array.items;
-    const hit = try arena.allocator().alloc(bool, known.len);
+    const hit = try arena.allocator().alloc(bool, known_list.len);
     @memset(hit, false);
     var total: usize = 0;
     var passed: usize = 0;
@@ -1042,14 +1220,14 @@ test "oracle_nan: polars vectors through the current API" {
     for (&group_tally) |*row| row.* = .{ 0, 0, 0, 0 };
     const group_names = [_][]const u8{ "A", "B", "C", "D", "E", "F", "G", "IO" };
     for (cases) |c| {
-        if (!eq(u8, jstr(c, "engine"), "polars")) continue;
+        if (!eq(u8, jstr(c, "engine"), engine)) continue;
         total += 1;
         const id = jstr(c, "id");
         // "<group>-<name>[-<input>]-pl"
         var it = std.mem.splitScalar(u8, id, '-');
         const grp = it.next().?;
         const name = it.next().?;
-        const input = if (it.next()) |p| (if (eq(u8, p, "pl")) "" else p) else "";
+        const input = if (it.next()) |p| (if (eq(u8, p, "pl") or eq(u8, p, "pd")) "" else p) else "";
         var gi: usize = 0;
         while (!eq(u8, group_names[gi], grp)) gi += 1;
         if (skipReason(c, name) != null) {
@@ -1065,7 +1243,7 @@ test "oracle_nan: polars vectors through the current API" {
             std.debug.print("NANORACLE {s}: not wired in the replay ({s})\n", .{ id, @errorName(e) });
             continue;
         };
-        const k = knownIndex(id);
+        const k = knownIndex(known_list, id);
         if (why) |w| {
             if (k) |i| {
                 hit[i] = true;
@@ -1081,26 +1259,34 @@ test "oracle_nan: polars vectors through the current API" {
             // A stale entry is one failed case (counted once, as `bad`), not also a pass.
             hit[i] = true;
             bad += 1;
-            std.debug.print("NANORACLE stale known entry (now matches polars): {s}\n", .{known[i].id});
+            std.debug.print("NANORACLE stale known entry (now matches {s}): {s}\n", .{ engine, known_list[i].id });
         } else {
             passed += 1;
             group_tally[gi][1] += 1;
         }
     }
-    for (known, hit) |k, h| {
+    for (known_list, hit) |k, h| {
         if (!h) {
             bad += 1;
-            std.debug.print("NANORACLE known entry without a polars case or skipped: {s}\n", .{k.id});
+            std.debug.print("NANORACLE known entry without a case or skipped: {s}\n", .{k.id});
         }
     }
     // A passing test writes nothing to stderr (modtest and CI fail on it); the counts are printed on a failure
     // or when DF_ORACLE_NAN_SUMMARY is set.
     if (bad != 0 or testkit.getEnv("DF_ORACLE_NAN_SUMMARY") != null) {
         for (group_names, group_tally) |g, t| {
-            std.debug.print("NANORACLE group {s}: compared {d} (passed {d}, known {d}), skipped {d}\n", .{ g, t[1] + t[2], t[1], t[2], t[3] });
+            std.debug.print("NANORACLE {s} group {s}: compared {d} (passed {d}, known {d}), skipped {d}\n", .{ engine, g, t[1] + t[2], t[1], t[2], t[3] });
         }
-        std.debug.print("NANORACLE cases={d} compared={d} passed={d} known={d} skipped={d}\n", .{ total, passed + known_n, passed, known_n, skipped_n });
+        std.debug.print("NANORACLE {s} cases={d} compared={d} passed={d} known={d} skipped={d}\n", .{ engine, total, passed + known_n, passed, known_n, skipped_n });
     }
     try testing.expectEqual(total, passed + known_n + skipped_n + bad);
     try testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "oracle_nan: polars vectors through the current API" {
+    try replayEngine("polars", known);
+}
+
+test "oracle_nan: pandas vectors through the pandas options" {
+    try replayEngine("pandas", known_pd);
 }

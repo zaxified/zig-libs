@@ -108,7 +108,7 @@ pub fn hist(a: std.mem.Allocator, f: Frame, spec: HistSpec) ColfnError!Frame {
         var saw_nan = false;
         for (0..f.len) |ri| {
             const v = col.get(ri);
-            if (keys.isMissingIn(v, false)) continue; // W3: nan_is_missing
+            if (keys.isNull(v)) continue; // a NaN is skipped just below (in no bin, in no range): the pandas view changes nothing here
             const x = v.asFloat() orelse continue;
             // polars: a NaN is in no bin and takes no part in the range; a column of nothing else has NaN edges.
             if (std.math.isNan(x)) {
@@ -148,7 +148,7 @@ pub fn hist(a: std.mem.Allocator, f: Frame, spec: HistSpec) ColfnError!Frame {
     @memset(counts, 0);
     for (0..f.len) |ri| {
         const v = col.get(ri);
-        if (keys.isMissingIn(v, false)) continue; // W3: nan_is_missing
+        if (keys.isNull(v)) continue; // a NaN is skipped just below (in no bin, in no range): the pandas view changes nothing here
         const x = v.asFloat() orelse continue;
         if (std.math.isNan(x) or x < edges[0] or x > edges[nbins]) continue; // a NaN is in no bin (polars)
         // The first edge at or above x is e[b + 1] for x in (e[b], e[b + 1]]; x == e[0] falls in bin 0.

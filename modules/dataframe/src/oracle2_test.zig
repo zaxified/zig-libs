@@ -53,7 +53,6 @@ const known = [_]struct { id: []const u8, why: []const u8, always: bool = true }
     .{ .id = "str-uni-swapcase", .why = "Arrow-backed pandas swaps by the simple mapping (ß is ẞ); Python's swapcase, followed here, uses the full one (SS)" },
     .{ .id = "str-is-", .why = "a missing text is null here, False in pandas' Arrow-backed str dtype" },
     // typed sums
-    .{ .id = "pivot_many-sum", .why = "the `sum` of an int column is a float column (as `aggregate`'s, SPEC D2 note); both engines int" },
     // polars' empty `sum` pivot cell
     .{ .id = "w2-pivot-margins-sum-", .why = "an empty cell of a `sum` pivot is 0 (polars, E-pivot_nan_key_sum-pl); the vector is pandas' pivot_table, null" },
     .{ .id = "w2-pivot-many-aggs", .why = "as w2-pivot-margins-sum (the `sum` block)" },

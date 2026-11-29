@@ -82,6 +82,8 @@ pub const GroupFilterSpec = struct {
     agg: sp.AggCol,
     op: sp.CmpOp,
     value: Value = .null,
+    /// pandas' view, as `AggregateSpec.nan_is_missing`: for the group keys, the aggregate and the comparison.
+    nan_is_missing: bool = false,
 };
 
 /// The rows of the groups whose aggregate satisfies `agg op value` (pandas
@@ -91,15 +93,15 @@ pub const GroupFilterSpec = struct {
 pub fn groupFilter(a: std.mem.Allocator, f: Frame, spec: GroupFilterSpec) Error!Frame {
     try checkRows(f);
     const idxs = try nameIdxs(a, f, spec.by);
-    const g = try verbs.aggregate(a, f, .{ .group_by = spec.by, .aggs = &.{spec.agg}, .skip_na = true });
-    const fac = try verbs.factorKeys(a, f, idxs);
+    const g = try verbs.aggregate(a, f, .{ .group_by = spec.by, .aggs = &.{spec.agg}, .skip_na = true, .nan_is_missing = spec.nan_is_missing });
+    const fac = try verbs.factorKeysIn(a, f, idxs, spec.nan_is_missing);
     const vals = g.columnAt(spec.by.len);
     const p: sp.Predicate = .{ .col = "", .op = spec.op, .value = spec.value };
     const kept = try a.alloc(u32, f.len);
     var n: usize = 0;
     for (fac.ids, 0..) |gid, ri| {
         kept[n] = @intCast(ri);
-        n += @intFromBool(core.holds(p, vals.get(gid)));
+        n += @intFromBool(core.holds(p, vals.get(gid), spec.nan_is_missing));
     }
     return verbs.takeRows(a, f, kept[0..n]);
 }
@@ -109,12 +111,15 @@ pub const NgroupSpec = struct {
     out: []const u8 = "ngroup",
     /// Numbered in key order (pandas' `groupby(sort=True)` default); false: first seen.
     sort: bool = true,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN key is missing like a null (no group
+    /// number); polars: a NaN is a key of its own.
+    nan_is_missing: bool = false,
 };
 
 /// pandas `groupby(...).ngroup()`: the group's number on every row of it; a row with a
 /// missing key gets null (pandas' `dropna=True`).
 pub fn ngroup(a: std.mem.Allocator, f: Frame, spec: NgroupSpec) Error!Frame {
-    const r = an.factorize(a, f, .{ .cols = spec.by, .out = spec.out, .sort = spec.sort, .missing = .null }) catch |e| return liftAnalysis(e);
+    const r = an.factorize(a, f, .{ .cols = spec.by, .out = spec.out, .sort = spec.sort, .missing = .null, .nan_is_missing = spec.nan_is_missing }) catch |e| return liftAnalysis(e);
     return r.frame;
 }
 
@@ -426,6 +431,9 @@ pub const DummiesSpec = struct {
     drop_first: bool = false,
     /// A column for missing cells too (pandas `dummy_na`).
     dummy_na: bool = false,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN is a missing value like a null
+    /// (no dummy of its own, one `dummy_na` column for both); polars: a NaN is a value with a dummy column.
+    nan_is_missing: bool = false,
 };
 
 /// pandas `get_dummies`, polars `to_dummies`: each encoded column replaced by one int
@@ -453,13 +461,13 @@ pub fn dummies(a: std.mem.Allocator, f: Frame, spec: DummiesSpec) Error!Frame {
         try data.append(a, f.columnAt(i));
     }
     for (enc.items) |ci| {
-        const fac = try verbs.factorKeys(a, f, &.{ci});
+        const fac = try verbs.factorKeysIn(a, f, &.{ci}, spec.nan_is_missing);
         const col = f.columnAt(ci);
         // Present values, sorted.
         var firsts: std.ArrayList(u32) = .empty;
         var has_missing = false;
         for (fac.firsts) |r| {
-            if (col.get(r) == .null) has_missing = true else try firsts.append(a, r);
+            if (keys.isMissingIn(col.get(r), spec.nan_is_missing)) has_missing = true else try firsts.append(a, r);
         }
         const Ctx = struct {
             col: ColumnData,
@@ -489,7 +497,7 @@ pub fn dummies(a: std.mem.Allocator, f: Frame, spec: DummiesSpec) Error!Frame {
         }
         if (spec.dummy_na and has_missing) {
             const bits = try a.alloc(i64, f.len);
-            for (bits, 0..) |*b, ri| b.* = @intFromBool(col.get(ri) == .null);
+            for (bits, 0..) |*b, ri| b.* = @intFromBool(keys.isMissingIn(col.get(ri), spec.nan_is_missing));
             try cols.append(a, .{ .name = try std.mem.concat(a, u8, &.{ f.columns[ci].name, spec.separator, "null" }), .type = .int });
             try data.append(a, .{ .int = .{ .values = bits } });
         }
@@ -509,6 +517,12 @@ pub fn dummies(a: std.mem.Allocator, f: Frame, spec: DummiesSpec) Error!Frame {
 /// it is present, else `g`'s of the same column; `f`'s columns then `g`'s new ones, as
 /// many rows as the longer frame. `f`'s declared types.
 pub fn combineFirst(a: std.mem.Allocator, f: Frame, g: Frame) Error!Frame {
+    return combineFirstIn(a, f, g, false);
+}
+
+/// `combineFirst` with pandas' view when `nan_is_missing`: `f`'s NaN is absent too, `g`'s cell takes its place
+/// (polars `coalesce` keeps a NaN).
+pub fn combineFirstIn(a: std.mem.Allocator, f: Frame, g: Frame, nan_is_missing: bool) Error!Frame {
     try checkRows(f);
     try checkRows(g);
     const rows = @max(f.len, g.len);
@@ -530,7 +544,7 @@ pub fn combineFirst(a: std.mem.Allocator, f: Frame, g: Frame) Error!Frame {
         const fc = f.columnAt(ci);
         for (cells, 0..) |*o, ri| {
             const v: Value = if (ri < f.len) fc.get(ri) else .null;
-            o.* = if (!keys.isMissingIn(v, false)) v else if (other) |gi| (if (ri < g.len) g.columnAt(gi).get(ri) else .null) else v; // W3: nan_is_missing (polars `coalesce`: a NaN stays)
+            o.* = if (!keys.isMissingIn(v, nan_is_missing)) v else if (other) |gi| (if (ri < g.len) g.columnAt(gi).get(ri) else .null) else v;
         }
         try cols.append(a, c);
         try data.append(a, try fm.conformColumn(a, try fm.columnFromCells(a, cells), c, rows));
@@ -549,6 +563,12 @@ pub fn combineFirst(a: std.mem.Allocator, f: Frame, g: Frame) Error!Frame {
 /// cell of the same column and row; `g`'s other columns and rows past `f` are ignored.
 /// A new frame (pandas updates in place).
 pub fn update(a: std.mem.Allocator, f: Frame, g: Frame) Error!Frame {
+    return updateIn(a, f, g, false);
+}
+
+/// `update` with pandas' view when `nan_is_missing`: a NaN cell of `g` is absent and does not overwrite (polars'
+/// `update` lets a NaN overwrite).
+pub fn updateIn(a: std.mem.Allocator, f: Frame, g: Frame, nan_is_missing: bool) Error!Frame {
     try checkRows(f);
     const data = try shared(a, f);
     const cells = try a.alloc(Value, f.len);
@@ -561,7 +581,7 @@ pub fn update(a: std.mem.Allocator, f: Frame, g: Frame) Error!Frame {
         const gc = g.columnAt(gi);
         for (cells, 0..) |*o, ri| {
             const v: Value = if (ri < g.len) gc.get(ri) else .null;
-            o.* = if (!keys.isMissingIn(v, false)) v else fc.get(ri); // W3: nan_is_missing (polars `update` lets a NaN overwrite)
+            o.* = if (!keys.isMissingIn(v, nan_is_missing)) v else fc.get(ri);
         }
         data[ci] = try fm.conformColumn(a, try fm.columnFromCells(a, cells), c, f.len);
     }

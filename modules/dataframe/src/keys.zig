@@ -24,14 +24,6 @@ const Value = ds.Value;
 
 pub const Error = error{ OutOfMemory, TooLarge };
 
-/// pandas' `isna`: a null or a NaN. MIGRATION (SPEC § Reference roles, 2026-11-29): the module's
-/// rule is becoming polars' — missing is `isNull` only, NaN a float value — with pandas' view
-/// behind an explicit `nan_is_missing` option (`isMissingIn`). Call sites move off this one; it
-/// is deleted when none is left.
-pub fn isMissing(v: Value) bool {
-    return isNa(v);
-}
-
 /// polars: only a null is missing; a NaN is a float value.
 pub inline fn isNull(v: Value) bool {
     return v == .null;

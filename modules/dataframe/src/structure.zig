@@ -430,15 +430,19 @@ pub fn selectBy(a: std.mem.Allocator, f: Frame, sel: Selector) Error!Frame {
 
 // ── summaries ───────────────────────────────────────────────────────────────
 
-/// Missing cells (null or NaN, the module's one rule; polars' `null_count` counts
-/// null only, pandas' `isna().sum()` counts NaN too) per column: one row, one `.int`
-/// column per input column (polars `null_count`).
+/// Null cells (polars' `null_count`; a NaN is a float value) per column: one row, one `.int`
+/// column per input column.
 pub fn nullCount(a: std.mem.Allocator, f: Frame) Error!Frame {
+    return nullCountIn(a, f, false);
+}
+
+/// `nullCount` with pandas' view when `nan_is_missing` (`isna().sum()`: a NaN counts too).
+pub fn nullCountIn(a: std.mem.Allocator, f: Frame, nan_is_missing: bool) Error!Frame {
     const data = try a.alloc(ColumnData, f.columns.len);
     const cols = try a.alloc(Column, f.columns.len);
     for (cols, data, 0..) |*c, *d, ci| {
         c.* = .{ .name = f.columns[ci].name, .type = .int };
-        const n = (Series{ .name = c.name, .type = c.type, .data = f.columnAt(ci), .len = f.len }).nullCount();
+        const n = (Series{ .name = c.name, .type = c.type, .data = f.columnAt(ci), .len = f.len }).nullCountIn(nan_is_missing);
         d.* = try fm.columnFromCells(a, &.{.{ .int = @intCast(n) }});
     }
     return .{ .columns = cols, .data = data, .len = 1 };
@@ -446,9 +450,14 @@ pub fn nullCount(a: std.mem.Allocator, f: Frame) Error!Frame {
 
 /// Some cell of some column is missing (polars `has_nulls`, pandas `isna().any().any()`).
 pub fn hasNulls(f: Frame) bool {
+    return hasNullsIn(f, false);
+}
+
+/// `hasNulls` with pandas' view when `nan_is_missing`.
+pub fn hasNullsIn(f: Frame, nan_is_missing: bool) bool {
     for (0..f.columns.len) |ci| {
         const s: Series = .{ .name = "", .type = f.columns[ci].type, .data = f.columnAt(ci), .len = f.len };
-        if (s.nullCount() > 0) return true;
+        if (s.nullCountIn(nan_is_missing) > 0) return true;
     }
     return false;
 }
@@ -557,6 +566,11 @@ fn sameCell(x: Value, y: Value) bool {
 /// not NaN; numbers compare by value (`1` and `1.0` in two `.float` columns are equal,
 /// `-0.0` equals `0.0`).
 pub fn equals(f: Frame, g: Frame) bool {
+    return equalsIn(f, g, false);
+}
+
+/// `equals` with pandas' view when `nan_is_missing`: a null and a NaN are the same missing value, equal to each other.
+pub fn equalsIn(f: Frame, g: Frame, nan_is_missing: bool) bool {
     if (f.len != g.len or f.columns.len != g.columns.len) return false;
     for (f.columns, g.columns) |x, y| {
         if (x.type != y.type or !std.mem.eql(u8, x.name, y.name)) return false;
@@ -564,7 +578,12 @@ pub fn equals(f: Frame, g: Frame) bool {
     for (0..f.columns.len) |ci| {
         const xc = f.columnAt(ci);
         const yc = g.columnAt(ci);
-        for (0..f.len) |ri| if (!sameCell(xc.get(ri), yc.get(ri))) return false;
+        for (0..f.len) |ri| {
+            const l = xc.get(ri);
+            const r = yc.get(ri);
+            if (nan_is_missing and keys.isNa(l) and keys.isNa(r)) continue;
+            if (!sameCell(l, r)) return false;
+        }
     }
     return true;
 }

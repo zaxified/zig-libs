@@ -397,19 +397,21 @@ test "mutation 2026-11-28: ewm refuses a NaN or infinite alpha; win_type refuses
     _ = try df.window(a, f, .{ .value_col = "x", .out = "o", .op = .{ .rolling = .{ .window = 3, .win_type = .{ .kaiser = .{ .beta = 700 } } } } });
 }
 
-test "mutation 2026-11-28: describe of a column without values answers count and null_count only, no read of an empty slice (h1 663)" {
+test "mutation 2026-11-28: describe of a column without values answers the nine rows, no read of an empty slice (h1 663)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const f = try xFrame(a, .float, &.{ .null, .null });
     const g = try df.describe(a, f, &.{"x"});
-    // polars (A-describe-allnull-pl, SPEC § Reference roles): two rows, count 0 and null_count 2.
-    try testing.expectEqual(@as(usize, 2), g.len);
+    // polars `DataFrame.describe()` (O2, SPEC § Reference roles): nine rows, count 0 and null_count 2, the rest null.
+    // (`Series.describe()` answers two rows; the module's describe is the frame verb.)
+    try testing.expectEqual(@as(usize, 9), g.len);
     const lab = g.columns[0].name;
     try testing.expectEqualStrings("count", g.cell(0, lab).?.text);
     try testing.expectEqualStrings("null_count", g.cell(1, lab).?.text);
     try testing.expectEqual(@as(f64, 0), g.cell(0, "x").?.float);
     try testing.expectEqual(@as(f64, 2), g.cell(1, "x").?.float);
+    for (2..9) |r| try testing.expect(g.cell(r, "x").? == .null);
     // pandas' shape (`describeWith`): eight rows, every statistic past `count` null.
     const p = try df.describeWith(a, f, .{ .cols = &.{"x"} });
     var seen: usize = 0;

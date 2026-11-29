@@ -1007,11 +1007,16 @@ pub const Series = struct {
     }
 
     /// Cells that are null (polars' `null_count`; a NaN is a float value, SPEC § Reference roles).
-    /// W3: nan_is_missing
     pub fn nullCount(self: Series) usize {
+        return self.nullCountIn(false);
+    }
+
+    /// `nullCount` with pandas' view when `nan_is_missing`: a NaN cell counts too (pandas `isna().sum()`).
+    pub fn nullCountIn(self: Series, nan_is_missing: bool) usize {
         var n: usize = 0;
         for (0..self.len) |ri| {
-            n += @intFromBool(self.data.get(ri) == .null);
+            const v = self.data.get(ri);
+            n += @intFromBool(v == .null or (nan_is_missing and v == .float and std.math.isNan(v.float)));
         }
         return n;
     }

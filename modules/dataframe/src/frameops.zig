@@ -25,9 +25,10 @@ const Value = vm.Value;
 const ColumnData = fm.ColumnData;
 const Frame = fm.Frame;
 /// polars (SPEC § Reference roles): only a null is missing; a NaN is a float value (a known point of
-/// `interpolate`, carried into the cells it touches).
-inline fn isMissing(v: Value) bool {
-    return keys.isMissingIn(v, false); // W3: nan_is_missing
+/// `interpolate`, carried into the cells it touches). `InterpolateSpec.nan_is_missing` runs the verb on a view
+/// whose NaN cells are nulls.
+inline fn isNullCell(v: Value) bool {
+    return keys.isNull(v);
 }
 
 pub const FrameOpsError = sp.ColumnsError || error{
@@ -127,7 +128,7 @@ fn literalMeet(op: ex.Binary, col: ColumnType, v: Value) ?ColumnType {
 fn declared(old: ColumnType, want: ?ColumnType, cells: []const Value) ColumnType {
     const w = want orelse return old;
     const none = for (cells) |c| {
-        if (!isMissing(c)) break false;
+        if (!isNullCell(c)) break false;
     } else true;
     if (none) return w;
     if (dtype.isInteger(w) and old == .int) return w;
@@ -208,6 +209,8 @@ pub const ArithSpec = struct {
     fill_value: ?Value = null,
     /// An integer result past the column type's range: null (default), wrapped, or a wider type.
     overflow: Overflow = .null,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN counts as missing for `fill_value` (pandas `add(other, fill_value=0)`: a NaN on one side is replaced); the arithmetic itself stays IEEE.
+    nan_is_missing: bool = false,
 };
 
 /// `f op g` cell by cell (pandas `df.add(other)`, `df1 + df2`, … `pow`; polars'
@@ -248,8 +251,9 @@ pub fn arith(a: std.mem.Allocator, f: Frame, g: Frame, op: ex.Binary, spec: Arit
             var l: Value = if (fi != null and ri < f.len) f.columnAt(fi.?).get(ri) else .null;
             var r: Value = if (gi != null and ri < g.len) g.columnAt(gi.?).get(ri) else .null;
             if (spec.fill_value) |fv| {
-                if (isMissing(l) and !isMissing(r)) l = fv;
-                if (isMissing(r) and !isMissing(l)) r = fv;
+                const nm = spec.nan_is_missing;
+                if (keys.isMissingIn(l, nm) and !keys.isMissingIn(r, nm)) l = fv;
+                if (keys.isMissingIn(r, nm) and !keys.isMissingIn(l, nm)) r = fv;
             }
             o.* = try resultCell(a, op, l, r, typ, spec.overflow);
         }
@@ -426,6 +430,8 @@ pub const InterpolateSpec = struct {
     /// without (`outside`, which repeats the nearest present value; pandas
     /// `limit_area`). null = both kinds.
     limit_area: ?enum { inside, outside } = null,
+    /// pandas' view (SPEC § Reference roles, "pandas compatibility options"): a NaN in `col` or `by` is a gap to fill like a null (pandas); polars: a NaN is a value that the cells beside it interpolate with.
+    nan_is_missing: bool = false,
 };
 
 const Pt = struct { x: f64, y: f64 };
@@ -435,11 +441,11 @@ fn ptLess(_: void, l: Pt, r: Pt) bool {
 }
 
 fn isPresentNum(v: Value) bool {
-    return !isMissing(v) and v.asFloat() != null;
+    return !isNullCell(v) and v.asFloat() != null;
 }
 
 fn xOf(v: Value) ?f64 {
-    if (isMissing(v)) return null;
+    if (isNullCell(v)) return null;
     if (v.asFloat()) |x| return x;
     return if (dtf.instantOf(v)) |us| @floatFromInt(us) else null;
 }
@@ -448,8 +454,9 @@ fn xOf(v: Value) ?f64 {
 /// after the last present x stays null (polars; pandas' `limit_direction` default fills
 /// the trailing gap by repeating). The output is float. A text, bool, categorical, binary or
 /// nested column is `error.BadArgument`.
-pub fn interpolate(a: std.mem.Allocator, f: Frame, spec: InterpolateSpec) Error!Frame {
-    try checkRows(f);
+pub fn interpolate(a: std.mem.Allocator, f_in: Frame, spec: InterpolateSpec) Error!Frame {
+    try checkRows(f_in);
+    const f = try verbs.pandasView(a, f_in, spec.nan_is_missing, if (spec.by) |b| &.{ spec.col, b } else &.{spec.col});
     const ci = try mustIndex(f, spec.col);
     // A text, bool, categorical, binary or nested column has no numbers to fill from (polars refuses
     // it too): not an all-null float column.
@@ -463,7 +470,7 @@ pub fn interpolate(a: std.mem.Allocator, f: Frame, spec: InterpolateSpec) Error!
     const ys = f.columnAt(ci);
     for (0..f.len) |ri| {
         const v = ys.get(ri);
-        if (isMissing(v)) continue;
+        if (isNullCell(v)) continue;
         const y = v.asFloat() orelse continue;
         const x = if (bi) |b| xOf(f.columnAt(b).get(ri)) orelse continue else @as(f64, @floatFromInt(ri));
         try pts.append(a, .{ .x = x, .y = y });
@@ -532,7 +539,7 @@ pub fn interpolate(a: std.mem.Allocator, f: Frame, spec: InterpolateSpec) Error!
     defer a.free(out);
     for (out, 0..) |*o, ri| {
         const v = ys.get(ri);
-        if (!isMissing(v) and v.asFloat() != null) {
+        if (!isNullCell(v) and v.asFloat() != null) {
             o.* = .{ .float = v.asFloat().? };
             continue;
         }
@@ -879,7 +886,7 @@ fn groupByDynamicGeneral(a: std.mem.Allocator, f: Frame, spec: DynamicSpec) Erro
     defer a.free(wall);
     for (wall, 0..) |*c, ri| {
         const v = f.columnAt(ii).get(ri);
-        c.* = if (isMissing(v)) .null else try dtf.toLocal(a, v, zone);
+        c.* = if (isNullCell(v)) .null else try dtf.toLocal(a, v, zone);
     }
     data[ii] = try fm.conformColumn(a, try fm.columnFromCells(a, wall), f.columns[ii], f.len);
     const out = try groupByDynamicNaive(a, .{ .columns = cols, .data = data, .len = f.len }, spec, null);
@@ -904,7 +911,7 @@ fn groupByDynamicGeneral(a: std.mem.Allocator, f: Frame, spec: DynamicSpec) Erro
         if (!is_time or c.type != .timestamp) continue;
         for (back, 0..) |*b, ri| {
             const v = d.get(ri);
-            b.* = if (isMissing(v)) .null else try dtf.fromLocal(a, v, zone, .compatible);
+            b.* = if (isNullCell(v)) .null else try dtf.fromLocal(a, v, zone, .compatible);
         }
         d.* = try fm.conformColumn(a, try fm.columnFromCells(a, back), c.*, out.len);
         c.time_zone = zn;
@@ -1016,7 +1023,7 @@ fn groupByDynamicNaive(a: std.mem.Allocator, f: Frame, spec: DynamicSpec, zone: 
         const pos = try a.alloc(usize, nby);
         defer a.free(pos);
         for (pos, 0..) |*p, i| p.* = i;
-        const fac = try keys.factorize(a, rows, pos, keys.nanMode(false)); // W3: nan_is_missing
+        const fac = try keys.factorize(a, rows, pos, keys.nanMode(false));
         @memcpy(ids, fac.ids);
         ng = fac.groups();
     }
@@ -1237,7 +1244,7 @@ pub fn groupByDynamic(a: std.mem.Allocator, f: Frame, spec: DynamicSpec) Error!F
     const zone: ?*const tz.Zone = if (f.columns[ii].time_zone) |zn| (tz.find(zn) orelse return error.BadArgument) else null;
     for (cells, 0..) |*c, ri| {
         const v = f.columnAt(ii).get(ri);
-        c.* = if (isMissing(v)) .null else if (zone) |z| try dtf.roundToZoned(a, v, d, .floor, z) else try dtf.truncate(a, v, d);
+        c.* = if (isNullCell(v)) .null else if (zone) |z| try dtf.roundToZoned(a, v, d, .floor, z) else try dtf.truncate(a, v, d);
     }
     const w = f.columns.len;
     const cols = try a.alloc(Column, w + 1);
