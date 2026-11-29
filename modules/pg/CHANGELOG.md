@@ -5,6 +5,19 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-29** — Protocol messages (`wire`) and the first recorded server session:
+  - Encoders for every frontend message the client sends: startup, SSL/GSS requests, cancel
+    (3.2 keys), the simple and extended query messages, the password/SASL responses, COPY. They
+    refuse an embedded NUL, oversized counts and invalid arguments before writing.
+  - A validating, zero-copy decoder for every backend message. Each message is checked whole
+    (counts, terminators, enumerated bytes, no trailing bytes), so its iterators cannot fail; a
+    malformed message is an error, never a panic.
+  - `tools/interop.zig` now also drives PostgreSQL 19.0 from the pinned image with these encoders
+    and records the server's bytes (`src/testdata/session_trust.bin`), which
+    `session_replay.zig` checks value by value.
+  - Found by the replay: NegotiateProtocolVersion carries the full version number (0x00030002),
+    not the bare minor the documentation describes. The field is `newest_version`.
+
 - **2026-11-29** — Version binding:
   - `coverage` is the parity ledger: all 211 libpq exports and 51 connection options, each `done`,
     `planned` (phase 1 or 2) or `refused` with a reason. Tests hold it to the reference tables

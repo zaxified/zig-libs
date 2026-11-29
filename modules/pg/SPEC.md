@@ -63,6 +63,31 @@ length below 4 or above the Int32 range is malformed. `next` splits the first me
 buffer, or says how many bytes it needs in total. It refuses a payload over the caller's limit
 from the header alone, so a hostile length never makes the caller buffer or allocate for it.
 
+**Messages** (`wire.zig`), from the documentation's "Message Formats" for protocols 3.0 and 3.2.
+
+- **Frontend encoders** write one complete message to a `std.Io.Writer`:
+  - StartupMessage, SSLRequest, GSSENCRequest, CancelRequest (3.2 keys up to 256 bytes);
+  - Query, Parse, Bind, Describe, Execute, Close, Sync, Flush, Terminate;
+  - PasswordMessage, SASLInitialResponse, SASLResponse;
+  - CopyData, CopyDone, CopyFail.
+
+  Each one refuses an embedded NUL, a list over its count field, a startup packet without `user`
+  and a cancel key outside 4..256 bytes before it writes anything.
+- **The backend decoder** `decode` takes one framed message to a `Backend` value borrowing from
+  the payload. It validates the WHOLE message:
+  - counts against bytes;
+  - every terminator;
+  - every enumerated byte (transaction status, format codes, authentication codes);
+  - the cancel key length;
+  - no trailing bytes.
+
+  The iterators of a decoded value (row columns, row fields, error fields, SASL mechanisms,
+  unrecognized protocol options) therefore cannot fail.
+
+**Where the server and the documentation differ.** The documentation calls NegotiateProtocolVersion's
+first field the "newest minor protocol version". PostgreSQL 19.0 sends the FULL version number
+there (0x00030002 for 3.2). `newest_version` holds that number, and the replay test pins it.
+
 ## Limits and refusals
 
 - **Length field:** 4 ≤ length ≤ 2³¹ − 1 (protocol: Int32 counting itself), so the payload is
@@ -70,6 +95,11 @@ from the header alone, so a hostile length never makes the caller buffer or allo
   range is refused".
 - **Caller's payload limit:** enforced before the payload arrives. Pinned by "a payload over the
   caller's limit is refused from the header alone".
+- **Cancel key:** 4..256 bytes in BackendKeyData and CancelRequest (protocol 3.2; 3.0 keys are
+  4 bytes). Pinned by "the untagged requests use their documented codes" and by the malformed
+  message list.
+- **Parameter and format counts:** at most 65535 per message (the protocol's Int16 count
+  fields, read as unsigned as the server reads them). Execute's row limit at most 2³¹ − 1.
 
 ## Anchoring
 
@@ -87,8 +117,19 @@ It also fails when the container's `PQlibVersion()` is not the module's pin. The
 "the reference tables were generated from the pinned libpq" catches a pin moved without a new
 capture, with no container needed.
 
-The protocol behaviour itself (connection, authentication, queries) will be checked the same
-way, against a server in the same image, with transcripts replayed by the hermetic tests.
+**External, recorded: the server session.** The same program runs PostgreSQL 19.0 from that image
+on a loopback port and drives a scripted session with this module's encoders:
+- a 3.2 startup with an unknown `_pq_.` option;
+- a simple query;
+- an error;
+- an extended round trip in binary;
+- LISTEN + NOTIFY.
+
+Every reply goes through this module's decoder. `--capture` keeps the server's bytes as
+`src/testdata/session_trust.bin` (an observation of the black box, like the tables).
+`session_replay.zig` replays it and checks the values the session asked for, message by message.
+It found the NegotiateProtocolVersion difference above. Authentication and TLS will get their own
+recorded sessions.
 
 **Anchor grade:** class A · oracle MIXED
 
@@ -100,11 +141,16 @@ way, against a server in the same image, with transcripts replayed by the hermet
 - the pin and reference-table consistency tests;
 - the coverage-ledger tests (each export and option exactly once, nothing else, with a negative
   test of the check itself);
-- the sync-ledger test (nothing open).
+- the sync-ledger test (nothing open);
+- the message tests (encoders against hand-assembled bytes, decoder fields, a list of malformed
+  messages, every truncation of valid ones, 20,000 seeded random payloads per run with their
+  iterators walked);
+- the session replay (the recorded PostgreSQL 19.0 bytes).
 
 `zig build interop-pg` is the live oracle (needs podman and the pinned image, see the header of
 `tools/interop.zig`). It fails when the committed `src/gen/` tables differ from what the pinned
-libpq reports. `-- --capture` rewrites them.
+libpq reports, or when the live server answers the session with a different message sequence
+than the recorded one. `-- --capture` rewrites the tables and the transcript.
 
 ## What is deliberately not done
 

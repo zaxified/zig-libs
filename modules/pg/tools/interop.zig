@@ -18,6 +18,16 @@
 //! It also checks that the container's `PQlibVersion()` is the version the
 //! module pins (`pg.libpq_version`), so a pin and an image cannot drift apart.
 //!
+//! And it runs a **server session**: PostgreSQL of the same image on a
+//! loopback port (trust authentication), driven with this module's own
+//! encoders, every reply decoded by this module's decoder. The session is a 3.2
+//! startup with one unknown `_pq_.` option, a simple query, an error, an
+//! extended-protocol round trip in binary, and LISTEN + NOTIFY. `--capture`
+//! records the server's bytes to `src/testdata/session_trust.bin`, which
+//! `src/session_replay.zig` replays with no server. The check compares the
+//! live message sequence with the recorded one (the bytes differ run to run:
+//! process id, cancel key).
+//!
 //! ## Usage
 //!
 //!     zig build interop-pg                 # regenerate in memory, fail if the committed files differ
@@ -57,6 +67,8 @@ const work_dir = ".zig-cache/pg-interop";
 const oracle_bin = work_dir ++ "/pgoracle";
 const gen_conndefaults = "modules/pg/src/gen/conndefaults.zig";
 const gen_exports = "modules/pg/src/gen/exports.zig";
+const transcript_path = "modules/pg/src/testdata/session_trust.bin";
+const net = std.Io.net;
 
 /// Bounds the silence of each child (`std.process.run` applies it per read).
 const peer_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(180), .clock = .awake } };
@@ -124,7 +136,35 @@ pub fn main(init: std.process.Init) !u8 {
     const exports_zig = try renderExports(gpa, lib_version, exports_out);
     defer gpa.free(exports_zig);
 
+    std.debug.print("interop-pg: step server session\n", .{});
+    var server = try Server.start(gpa, io, env);
+    defer server.stop(gpa, io, env);
+    const transcript = try session(gpa, io, server.port);
+    defer gpa.free(transcript);
+
     var bad: usize = 0;
+    {
+        // The session's bytes differ run to run (process id, cancel key), so
+        // the check compares the message sequence; --capture keeps the bytes.
+        const live_tags = try tagSequence(gpa, transcript);
+        defer gpa.free(live_tags);
+        if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = transcript_path, .data = transcript });
+            std.debug.print("interop-pg: wrote {s} ({d} bytes, messages {s})\n", .{ transcript_path, transcript.len, live_tags });
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, transcript_path, gpa, .limited(1 << 20))) |committed| {
+            defer gpa.free(committed);
+            const committed_tags = try tagSequence(gpa, committed);
+            defer gpa.free(committed_tags);
+            if (!std.mem.eql(u8, live_tags, committed_tags)) {
+                std.debug.print("FAIL: the server answered the session with {s}, the committed transcript has {s}\n", .{ live_tags, committed_tags });
+                bad += 1;
+            }
+        } else |e| {
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ transcript_path, @errorName(e) });
+            bad += 1;
+        }
+    }
+
     for ([_]struct { []const u8, []const u8 }{
         .{ gen_conndefaults, conndefaults_zig },
         .{ gen_exports, exports_zig },
@@ -146,7 +186,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     if (bad != 0) return 1;
-    std.debug.print("interop-pg: OK — libpq {d}, {d} connection options, {d} exports\n", .{ lib_version, countLines(defaults_out), countLines(exports_out) });
+    std.debug.print("interop-pg: OK — libpq {d}, {d} connection options, {d} exports; server session of {d} messages decoded\n", .{ lib_version, countLines(defaults_out), countLines(exports_out), try messageCount(transcript) });
     return 0;
 }
 
@@ -261,4 +301,196 @@ fn renderExports(gpa: std.mem.Allocator, lib_version: u32, list: []const u8) ![]
     }
     try w.writeAll("};\n");
     return aw.toOwnedSlice();
+}
+
+// ── the server session ──────────────────────────────────────────────────────
+
+/// PostgreSQL of the pinned image on a loopback port, trust authentication
+/// (the session exercises the protocol, not authentication).
+const Server = struct {
+    id: []u8,
+    port: u16,
+
+    fn start(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !Server {
+        const port = try freePort(io);
+        var port_arg: [16]u8 = undefined;
+        const port_set = try std.fmt.bufPrint(&port_arg, "port={d}", .{port});
+        const raw_id = try run(gpa, io, env, &.{
+            "podman",                     "run",                             "-d",     "--rm",                     "--network", "host",
+            "-e",                         "POSTGRES_HOST_AUTH_METHOD=trust", "-e",     "POSTGRES_PASSWORD=unused", image,       "-c",
+            "listen_addresses=127.0.0.1", "-c",                              port_set,
+        });
+        defer gpa.free(raw_id);
+        const id = try gpa.dupe(u8, std.mem.trim(u8, raw_id, " \n"));
+        errdefer {
+            kill(gpa, io, env, id);
+            gpa.free(id);
+        }
+        // initdb and a temporary socket-only server run first; TCP answers only
+        // once the final server is up.
+        for (0..300) |_| {
+            if (ready(gpa, io, port)) return .{ .id = id, .port = port };
+            try io.sleep(.fromMilliseconds(200), .awake);
+        }
+        return error.ServerNotReady;
+    }
+
+    fn stop(s: *Server, gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) void {
+        kill(gpa, io, env, s.id);
+        gpa.free(s.id);
+    }
+
+    fn kill(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, id: []const u8) void {
+        if (run(gpa, io, env, &.{ "podman", "rm", "-f", "-t", "0", id })) |o| gpa.free(o) else |_| {
+            std.debug.print("interop-pg: could not remove container {s}\n", .{id});
+        }
+    }
+
+    fn freePort(io: std.Io) !u16 {
+        const ip = try net.IpAddress.parse("127.0.0.1", 0);
+        var l = try ip.listen(io, .{ .reuse_address = true });
+        defer l.deinit(io);
+        return l.socket.address.getPort();
+    }
+
+    /// A startup that reaches ReadyForQuery.
+    fn ready(gpa: std.mem.Allocator, io: std.Io, port: u16) bool {
+        var c = Conn.open(io, port) catch return false;
+        defer c.close(io);
+        c.wire(io);
+        c.startup(&.{ .{ .name = "user", .value = "postgres" }, .{ .name = "database", .value = "postgres" } }) catch return false;
+        var sink: std.ArrayList(u8) = .empty;
+        defer sink.deinit(gpa);
+        const last = c.readUntilReady(gpa, &sink, .startup) catch return false;
+        return last == 'Z';
+    }
+};
+
+/// A raw protocol connection: our encoders out, every backend byte recorded.
+const Conn = struct {
+    stream: net.Stream,
+    rbuf: [1 << 16]u8 = undefined,
+    wbuf: [1 << 12]u8 = undefined,
+    reader: net.Stream.Reader = undefined,
+    writer: net.Stream.Writer = undefined,
+
+    fn open(io: std.Io, port: u16) !Conn {
+        const addr = try net.IpAddress.parse("127.0.0.1", port);
+        return .{ .stream = try addr.connect(io, .{ .mode = .stream }) };
+    }
+
+    /// The reader and writer point into the struct, so they are set up once it
+    /// has its final address.
+    fn wire(c: *Conn, io: std.Io) void {
+        c.reader = c.stream.reader(io, &c.rbuf);
+        c.writer = c.stream.writer(io, &c.wbuf);
+    }
+
+    fn close(c: *Conn, io: std.Io) void {
+        c.stream.close(io);
+    }
+
+    fn startup(c: *Conn, params: []const pg.wire.StartupParam) !void {
+        try pg.wire.writeStartup(&c.writer.interface, .v3_2, params);
+        try c.writer.interface.flush();
+    }
+
+    /// Reads whole messages, appending their bytes to `out`, until
+    /// ReadyForQuery. During `startup` an ErrorResponse also ends it (the
+    /// server closes the connection after one); after startup an error is
+    /// followed by ReadyForQuery like any other reply. Returns the tag of the
+    /// last message.
+    fn readUntilReady(c: *Conn, gpa: std.mem.Allocator, out: *std.ArrayList(u8), phase: enum { startup, query }) !u8 {
+        while (true) {
+            const h = try c.reader.interface.takeArray(pg.frame.header_len);
+            const hdr = try pg.frame.parseHeader(h);
+            if (hdr.payload_len > c.rbuf.len - pg.frame.header_len) return error.MessageTooLarge;
+            const payload = try c.reader.interface.take(hdr.payload_len);
+            try out.appendSlice(gpa, h);
+            try out.appendSlice(gpa, payload);
+            // Our own decoder must accept every message the real server sends.
+            const m = try pg.wire.decode(.{ .tag = hdr.tag, .payload = payload });
+            switch (m) {
+                .ready_for_query => return 'Z',
+                .error_response => if (phase == .startup) return 'E',
+                else => {},
+            }
+        }
+    }
+};
+
+/// The scripted exchange. Returns every byte the server sent, in order.
+fn session(gpa: std.mem.Allocator, io: std.Io, port: u16) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var c = try Conn.open(io, port);
+    defer c.close(io);
+    c.wire(io);
+    const w = &c.writer.interface;
+
+    // 1. Startup at 3.2 with one protocol option the server cannot know, so it
+    //    answers with NegotiateProtocolVersion naming it.
+    try c.startup(&.{
+        .{ .name = "user", .value = "postgres" },
+        .{ .name = "database", .value = "postgres" },
+        .{ .name = "application_name", .value = "pg-interop" },
+        .{ .name = "_pq_.zig_libs_unknown", .value = "1" },
+    });
+    if (try c.readUntilReady(gpa, &out, .startup) != 'Z') return error.StartupRefused;
+
+    // 2. A simple query: an int4, a NULL and an empty string.
+    try pg.wire.writeQuery(w, "SELECT 1::int4 AS n, NULL::text AS t, ''::text AS e");
+    try w.flush();
+    _ = try c.readUntilReady(gpa, &out, .query);
+
+    // 3. An error.
+    try pg.wire.writeQuery(w, "SELECT * FROM no_such_table");
+    try w.flush();
+    _ = try c.readUntilReady(gpa, &out, .query);
+
+    // 4. The extended protocol, binary in and out: $1 = int8 5, result 5 + 1.
+    try pg.wire.writeParse(w, "", "SELECT $1::int8 + 1 AS r", &.{20});
+    try pg.wire.writeBind(w, "", "", &.{.binary}, &.{"\x00\x00\x00\x00\x00\x00\x00\x05"}, &.{.binary});
+    try pg.wire.writeDescribe(w, .portal, "");
+    try pg.wire.writeExecute(w, "", 0);
+    try pg.wire.writeSync(w);
+    try w.flush();
+    _ = try c.readUntilReady(gpa, &out, .query);
+
+    // 5. LISTEN and NOTIFY on the same connection.
+    try pg.wire.writeQuery(w, "LISTEN ch; NOTIFY ch, 'hi'");
+    try w.flush();
+    _ = try c.readUntilReady(gpa, &out, .query);
+
+    try pg.wire.writeTerminate(w);
+    try w.flush();
+    return out.toOwnedSlice(gpa);
+}
+
+fn messageCount(stream: []const u8) !usize {
+    var n: usize = 0;
+    var rest = stream;
+    while (rest.len > 0) switch (try pg.frame.next(rest, pg.frame.max_payload_len)) {
+        .need => return error.TruncatedTranscript,
+        .message => |m| {
+            n += 1;
+            rest = rest[m.consumed..];
+        },
+    };
+    return n;
+}
+
+/// The message tags of a recorded stream, e.g. "vRSSSKZ…".
+fn tagSequence(gpa: std.mem.Allocator, stream: []const u8) ![]u8 {
+    var tags: std.ArrayList(u8) = .empty;
+    errdefer tags.deinit(gpa);
+    var rest = stream;
+    while (rest.len > 0) switch (try pg.frame.next(rest, pg.frame.max_payload_len)) {
+        .need => return error.TruncatedTranscript,
+        .message => |m| {
+            try tags.append(gpa, m.msg.tag);
+            rest = rest[m.consumed..];
+        },
+    };
+    return tags.toOwnedSlice(gpa);
 }

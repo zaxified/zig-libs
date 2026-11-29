@@ -37,6 +37,9 @@ pub const libpq_commit = "5c839a2a08b9b87a349be97371fac6c5a2873b10";
 /// Message boundaries of the frontend/backend protocol.
 pub const frame = @import("frame.zig");
 
+/// The protocol's messages: frontend encoders and the validating backend decoder.
+pub const wire = @import("wire.zig");
+
 /// What the pinned libpq reports about itself, observed from the running
 /// library by `tools/interop.zig` (never taken from PostgreSQL's source):
 /// its connection options with their environment variables and compiled-in
@@ -59,6 +62,8 @@ pub const libpq_sync = @import("libpq_sync.zig");
 
 test {
     _ = @import("frame.zig");
+    _ = @import("wire.zig");
+    _ = @import("session_replay.zig");
     _ = @import("coverage.zig");
     _ = @import("libpq_sync.zig");
 }
