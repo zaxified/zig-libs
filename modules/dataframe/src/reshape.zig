@@ -24,7 +24,6 @@ const ColumnType = vm.ColumnType;
 const Value = vm.Value;
 const ColumnData = fm.ColumnData;
 const Frame = fm.Frame;
-const isMissing = keys.isMissing;
 
 pub const ReshapeError = sp.ColumnsError || error{
     /// A frame whose schema `matchToSchema` cannot make the asked one.
@@ -127,7 +126,7 @@ pub const JoinPredicate = struct { left: []const u8, op: sp.CmpOp, right: []cons
 pub const max_join_where_pairs: usize = 1 << 26;
 
 fn compareHolds(op: sp.CmpOp, l: Value, r: Value) bool {
-    if (isMissing(l) or isMissing(r)) return false;
+    if (l == .null or r == .null) return false; // a NaN is a value, the greatest (polars)
     const ln = l.asFloat() != null; // .int, .uint, .float, .decimal
     const rn = r.asFloat() != null;
     if (ln != rn) return false;
@@ -460,7 +459,7 @@ pub fn dummies(a: std.mem.Allocator, f: Frame, spec: DummiesSpec) Error!Frame {
         var firsts: std.ArrayList(u32) = .empty;
         var has_missing = false;
         for (fac.firsts) |r| {
-            if (isMissing(col.get(r))) has_missing = true else try firsts.append(a, r);
+            if (col.get(r) == .null) has_missing = true else try firsts.append(a, r);
         }
         const Ctx = struct {
             col: ColumnData,
@@ -483,14 +482,14 @@ pub fn dummies(a: std.mem.Allocator, f: Frame, spec: DummiesSpec) Error!Frame {
             const bits = try a.alloc(i64, f.len);
             for (bits, 0..) |*b, ri| {
                 const c = col.get(ri);
-                b.* = @intFromBool(!isMissing(c) and c.eql(v));
+                b.* = @intFromBool(c != .null and (c.eql(v) or (keys.isNa(c) and keys.isNa(v))));
             }
             try cols.append(a, .{ .name = try std.mem.concat(a, u8, &.{ f.columns[ci].name, spec.separator, label }), .type = .int });
             try data.append(a, .{ .int = .{ .values = bits } });
         }
         if (spec.dummy_na and has_missing) {
             const bits = try a.alloc(i64, f.len);
-            for (bits, 0..) |*b, ri| b.* = @intFromBool(isMissing(col.get(ri)));
+            for (bits, 0..) |*b, ri| b.* = @intFromBool(col.get(ri) == .null);
             try cols.append(a, .{ .name = try std.mem.concat(a, u8, &.{ f.columns[ci].name, spec.separator, "null" }), .type = .int });
             try data.append(a, .{ .int = .{ .values = bits } });
         }
@@ -531,7 +530,7 @@ pub fn combineFirst(a: std.mem.Allocator, f: Frame, g: Frame) Error!Frame {
         const fc = f.columnAt(ci);
         for (cells, 0..) |*o, ri| {
             const v: Value = if (ri < f.len) fc.get(ri) else .null;
-            o.* = if (!isMissing(v)) v else if (other) |gi| (if (ri < g.len) g.columnAt(gi).get(ri) else .null) else v;
+            o.* = if (!keys.isMissingIn(v, false)) v else if (other) |gi| (if (ri < g.len) g.columnAt(gi).get(ri) else .null) else v; // W3: nan_is_missing (polars `coalesce`: a NaN stays)
         }
         try cols.append(a, c);
         try data.append(a, try fm.conformColumn(a, try fm.columnFromCells(a, cells), c, rows));
@@ -562,7 +561,7 @@ pub fn update(a: std.mem.Allocator, f: Frame, g: Frame) Error!Frame {
         const gc = g.columnAt(gi);
         for (cells, 0..) |*o, ri| {
             const v: Value = if (ri < g.len) gc.get(ri) else .null;
-            o.* = if (!isMissing(v)) v else fc.get(ri);
+            o.* = if (!keys.isMissingIn(v, false)) v else fc.get(ri); // W3: nan_is_missing (polars `update` lets a NaN overwrite)
         }
         data[ci] = try fm.conformColumn(a, try fm.columnFromCells(a, cells), c, f.len);
     }
@@ -596,7 +595,7 @@ pub fn repeatRows(a: std.mem.Allocator, f: Frame, how: Repeat) Error!Frame {
             .times => |t| t,
             .by => blk: {
                 const v = bc.?.get(ri);
-                if (isMissing(v)) break :blk 0;
+                if (v == .null) break :blk 0;
                 const k = v.asInt() orelse return error.BadArgument;
                 if (k < 0) return error.BadArgument;
                 break :blk std.math.cast(usize, k) orelse return error.TooLarge;
@@ -788,7 +787,7 @@ pub fn hashRows(a: std.mem.Allocator, f: Frame, seed: u64, out: []const u8) Erro
     defer buf.deinit(a);
     for (hs, 0..) |*h, ri| {
         buf.clearRetainingCapacity();
-        for (0..f.columns.len) |ci| try keys.encode(a, &buf, f.columnAt(ci).get(ri), .as_null);
+        for (0..f.columns.len) |ci| try keys.encode(a, &buf, f.columnAt(ci).get(ri), .own);
         h.* = @bitCast(std.hash.Wyhash.hash(seed, buf.items));
     }
     if (f.columnIndex(out) != null) return error.DuplicateColumn;
@@ -920,7 +919,7 @@ pub fn unstack(a: std.mem.Allocator, f: Frame, spec: UnstackSpec) Error!Frame {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.BadArgument,
             };
-            if (fill == .null and !isMissing(raw)) return error.BadArgument;
+            if (fill == .null and raw != .null) return error.BadArgument;
         }
         for (0..parts) |j| {
             cols[at] = f.columns[ci];
@@ -1032,7 +1031,7 @@ pub fn wideToLong(a: std.mem.Allocator, f: Frame, spec: WideToLongSpec) WideToLo
             for (cells, iidx) |*c, ii| c.* = f.columnAt(ii).get(ri);
             kr.* = cells;
         }
-        const fac = try keys.factorize(a, keyrows, idx_all, .as_null);
+        const fac = try keys.factorize(a, keyrows, idx_all, .own);
         if (fac.groups() != f.len) return error.NotUnique;
     }
 

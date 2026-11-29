@@ -329,7 +329,8 @@ test "group by a struct key: the fields' factors give the groups of the flat key
     const g = try df.aggregate(a, withs, .{ .group_by = &.{"k"}, .aggs = aggs });
     const flat = try df.aggregate(a, raw, .{ .group_by = &.{ "i", "x", "t" }, .aggs = aggs });
     try testing.expectEqual(flat.len, g.len);
-    try testing.expectEqual(@as(usize, 5), g.len);
+    // a NaN and a null are different keys (polars, SPEC § Reference roles): six groups
+    try testing.expectEqual(@as(usize, 6), g.len);
     for (0..g.len) |ri| try testing.expect(st.same(flat.cell(ri, "s").?, g.cell(ri, "s").?));
     // a struct of one field
     const one = try df.mutate(a, raw, &.{.{ .out = "k", .expr = .{ .struct_of = &.{.{ .name = "t", .x = .{ .col = "t" } }} } }});

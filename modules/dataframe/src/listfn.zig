@@ -16,7 +16,6 @@ const keys = @import("keys.zig");
 const core = @import("core.zig");
 const fnx = @import("exprfn.zig");
 const Value = vm.Value;
-const isMissing = keys.isMissing;
 
 pub const Error = error{ OutOfMemory, TooLarge };
 
@@ -129,22 +128,34 @@ pub fn listCell(a: std.mem.Allocator, v: Value, op: ListOp) Error!Value {
             return if (c == 0) .null else .{ .float = s / @as(f64, @floatFromInt(c)) };
         },
         .min, .max => {
+            // polars: null and NaN are both skipped; a list of nothing but NaN (and nulls) has NaN.
             var best: ?Value = null;
+            var nan: ?Value = null;
             for (0..n) |i| {
                 const e = l.get(i);
-                if (isMissing(e)) continue;
+                if (e == .null) continue;
+                if (keys.isNa(e)) {
+                    nan = nan orelse e;
+                    continue;
+                }
                 if (best == null or e.order(best.?) == (if (op == .min) std.math.Order.lt else .gt)) best = e;
             }
-            return best orelse .null;
+            return best orelse nan orelse .null;
         },
         .arg_min, .arg_max => {
+            // As min/max: NaN is skipped unless nothing else is there (then its first position).
             var best: ?usize = null;
+            var nan: ?usize = null;
             for (0..n) |i| {
                 const e = l.get(i);
-                if (isMissing(e)) continue;
+                if (e == .null) continue;
+                if (keys.isNa(e)) {
+                    nan = nan orelse i;
+                    continue;
+                }
                 if (best == null or e.order(l.get(best.?)) == (if (op == .arg_min) std.math.Order.lt else .gt)) best = i;
             }
-            return if (best) |b| .{ .int = @intCast(b) } else .null;
+            return if (best orelse nan) |b| .{ .int = @intCast(b) } else .null;
         },
         .median => {
             const xs = try a.alloc(f64, n);
@@ -288,13 +299,14 @@ fn view(l: vm.ListView, lo: usize, hi: usize) Value {
 
 fn matches(e: Value, item: Value) bool {
     if (item == .null) return e == .null;
+    if (item == .float and std.math.isNan(item.float)) return e == .float and std.math.isNan(e.float); // polars: NaN == NaN, a null is not a NaN
     return e.eql(item);
 }
 
-/// An element as a reduction reads it: a number (a bool as 1 or 0), missing (null, NaN),
+/// An element as a reduction reads it: a number (a bool as 1 or 0, a NaN a number), missing (null),
 /// or anything else, which makes every numeric reduction null, as `sum` (review R2 L7).
 fn number(e: Value) union(enum) { x: f64, missing, not_a_number } {
-    if (isMissing(e)) return .missing;
+    if (e == .null) return .missing;
     return switch (e) {
         .bool => |b| .{ .x = if (b) 1 else 0 },
         else => if (e.asFloat()) |x| .{ .x = x } else .not_a_number,
@@ -312,7 +324,7 @@ fn sum(l: vm.ListView) Value {
     var over_d = false;
     for (0..l.len()) |i| {
         const e = l.get(i);
-        if (isMissing(e)) continue;
+        if (e == .null) continue;
         switch (e) {
             .int, .bool => {
                 const x: i64 = if (e == .int) e.int else @intFromBool(e.bool);
@@ -412,7 +424,7 @@ fn markFirsts(a: std.mem.Allocator, l: vm.ListView, first: []bool) Error!usize {
     defer a.free(offs);
     for (0..n) |i| {
         offs[i] = buf.items.len;
-        try keys.encode(a, &buf, l.get(i), .as_null);
+        try keys.encode(a, &buf, l.get(i), .own);
     }
     offs[n] = buf.items.len;
     const order = try a.alloc(u32, n);
@@ -507,7 +519,7 @@ pub fn dot(x: Value, y: Value) Value {
     for (0..n) |i| {
         const p = xl.get(i);
         const q = yl.get(i);
-        if (isMissing(p) or isMissing(q)) continue;
+        if (p == .null or q == .null) continue;
         if (p == .text or q == .text or p == .bool or q == .bool or p == .list or q == .list or p == .record or q == .record) return .null;
         if (!(p == .int and q == .int)) any_float = true;
     }
@@ -516,7 +528,7 @@ pub fn dot(x: Value, y: Value) Value {
     for (0..n) |i| {
         const p = xl.get(i);
         const q = yl.get(i);
-        if (isMissing(p) or isMissing(q)) continue;
+        if (p == .null or q == .null) continue;
         if (any_float) {
             fsum += (p.asFloat() orelse return .null) * (q.asFloat() orelse return .null);
         } else {
@@ -628,7 +640,7 @@ pub const max_list_result: usize = 1 << 24;
 /// int or decimal stays decimal, anything else numeric goes through f64; a missing or
 /// non-numeric operand gives null.
 fn subtract(x: Value, y: Value) Value {
-    if (isMissing(x) or isMissing(y)) return .null;
+    if (x == .null or y == .null) return .null;
     if (x == .int and y == .int) return if (std.math.sub(i64, x.int, y.int)) |d| .{ .int = d } else |_| .null;
     if ((x == .decimal or y == .decimal) and (x == .decimal or x == .int) and (y == .decimal or y == .int)) {
         const xd: i128 = if (x == .decimal) x.decimal else @as(i128, x.int) * vm.decimal_scale;
@@ -670,11 +682,11 @@ pub fn setCell(a: std.mem.Allocator, x: Value, y: Value, op: SetOp) Error!Value 
     defer a.free(offs);
     for (0..nx) |i| {
         offs[i] = buf.items.len;
-        try keys.encode(a, &buf, xl.get(i), .as_null);
+        try keys.encode(a, &buf, xl.get(i), .own);
     }
     for (0..ny) |i| {
         offs[nx + i] = buf.items.len;
-        try keys.encode(a, &buf, yl.get(i), .as_null);
+        try keys.encode(a, &buf, yl.get(i), .own);
     }
     offs[nx + ny] = buf.items.len;
     const key = struct {

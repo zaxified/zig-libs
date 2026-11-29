@@ -156,7 +156,8 @@ test "list.median skips the missing elements it did not store (mut 20043)" {
     const a = p.allocator();
     const l = try list(arena.allocator(), &.{ int(1), .null, int(3), flt(std.math.nan(f64)) });
     const r = try lf.listCell(a, l, .median);
-    try testing.expectEqual(@as(f64, 2), r.float);
+    // [1, null, 3, NaN]: the null is skipped, the NaN is the greatest value: median of 1, 3, NaN is 3 (polars, SPEC § Reference roles)
+    try testing.expectEqual(@as(f64, 3), r.float);
 }
 
 test "list.unique and n_unique initialise their first-seen marks (mut 20051)" {

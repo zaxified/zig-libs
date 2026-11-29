@@ -18,7 +18,6 @@ const keys = @import("keys.zig");
 const knobs = @import("knobs.zig");
 const ut = knobs.ut;
 const Value = vm.Value;
-const isMissing = keys.isMissing;
 
 /// Most bytes one text function may build (`repeat`, `pad`, `zfill`): a width or count
 /// is cell data, and past this the cell is `error.TooLarge`, not an allocation of
@@ -257,8 +256,8 @@ pub fn isClose(l: Value, r: Value, rel_tol: f64, abs_tol: f64, nans_equal: bool)
 /// missing and a present one are not, numbers by value, text and bool by kind; any
 /// other pair is not equal (never null).
 pub fn eqMissing(l: Value, r: Value) bool {
-    const lm = isMissing(l);
-    const rm = isMissing(r);
+    const lm = l == .null;
+    const rm = r == .null;
     if (lm or rm) return lm and rm;
     const ln = l == .int or l == .uint or l == .float or l == .decimal;
     const rn = r == .int or r == .uint or r == .float or r == .decimal;

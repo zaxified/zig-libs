@@ -678,6 +678,12 @@ has no such function, pandas decides. **Performance** is still measured against 
 unchanged. The migration of the existing pandas-semantics verbs to this rule is in progress (§ Backlog, "NaN/null
 semantics"); until it lands, the list below says which engine each verb still follows.
 
+**Polars rules the P1 part follows exactly, inconsistent ones included (2026-11-29):**
+- `min`/`max` of two cells and `list.min`/`max`/`arg_min`/`arg_max` ignore NaN and null (all NaN gives NaN, `arg_*` its first position), while `sum`/`mean`/`std`/`var`/`median` propagate it and `sort`, `rank`, comparisons, `join_where`, `search_sorted` treat NaN as the greatest value; `list.median` of `[1, NaN, null, 3]` is 3.
+- `cut`/`qcut` give a NaN and a null no bin (null); the interval texts stay pandas' repr (`1.0`), see the open items for polars' `1`.
+- `eq_missing`: NaN equals NaN only, never a null; `is_in([NaN])` of a null is null; `replace(NaN, x)` does not touch nulls.
+- `join`: NaN matches NaN, a null matches nothing unless `nulls_equal`; `pivot` names its columns by the key's text (`true`, `1.0`, `NaN`, `null`).
+
 Where pandas and polars disagree the verb says which it follows: missing is null or NaN
 throughout (pandas' `isna`; polars' `null_count` counts null only); `find` is polars'
 (byte offset, null when absent; pandas gives -1 and counts characters); `round` scales
@@ -698,8 +704,7 @@ a missing cell and unknown next to one (polars); `dummies` with `dummy_na` names
 column `_null`; `%Z` writes `UTC` and `[`, `]` are literals in a layout; the callback verbs follow polars
 (`skip_nulls`, first-seen group order, a missing key a group, the callback's result type) and
 window `rank` pandas (float, `average` default), both said in their paragraphs below. The list namespace
-follows polars (pandas has none) except: a list reduction skips NaN as well as null, as every
-reduction here (polars lets NaN through `sum`/`mean`/`std`); `list.get` out of range is null
+follows polars (pandas has none), NaN included (`sum`/`mean`/`std` let it through, `min`/`max` skip it), except: `list.get` out of range is null
 (polars' `null_on_oob=True`; its default raises); `split_regex` does not splice captured groups
 into the pieces (Rust's `Regex::split`; Python's `re.split` does).
 A temporal cell is an `.int` (microseconds since the epoch, UTC), a `YYYY-MM-DD`

@@ -220,11 +220,13 @@ test "mutation 2026-11-28: filter comparisons at the equal element, every storag
     const f3 = try frameOf(a, &fcols, &.{ &.{ flt(1), int(0) }, &.{ flt(2), int(1) }, &.{ flt(3), int(2) } });
     try expectKept(a, f3, flt(2), want);
     const f_nan = try frameOf(a, &fcols, &.{ &.{ flt(1), int(0) }, &.{ flt(2), int(1) }, &.{ flt(3), int(2) }, &.{ flt(nan), int(3) } });
-    try expectKept(a, f_nan, flt(2), want);
+    // a NaN cell is a value, greater than every number (polars, SPEC § Reference roles): id 3 joins ne, gt, ge.
+    const want_nan: [6][]const i64 = .{ &.{1}, &.{ 0, 2, 3 }, &.{0}, &.{ 0, 1 }, &.{ 2, 3 }, &.{ 1, 2, 3 } };
+    try expectKept(a, f_nan, flt(2), want_nan);
     const f_null = try frameOf(a, &fcols, &.{ &.{ flt(1), int(0) }, &.{ flt(2), int(1) }, &.{ flt(3), int(2) }, &.{ .null, int(3) } });
     try expectKept(a, f_null, flt(2), want);
-    // a NaN value matches nothing, whatever the operator.
-    try expectKept(a, f3, flt(nan), .{ &.{}, &.{}, &.{}, &.{}, &.{}, &.{} });
+    // against a NaN value every number is smaller (polars): ne, lt, le keep all three, eq, gt, ge none.
+    try expectKept(a, f3, flt(nan), .{ &.{}, &.{ 0, 1, 2 }, &.{ 0, 1, 2 }, &.{ 0, 1, 2 }, &.{}, &.{} });
     // text, bytewise.
     const t3 = try frameOf(a, &tcols, &.{ &.{ txt("a"), int(0) }, &.{ txt("b"), int(1) }, &.{ txt("c"), int(2) }, &.{ .null, int(3) } });
     try expectKept(a, t3, txt("b"), want);
@@ -238,7 +240,7 @@ test "mutation 2026-11-28: filter comparisons at the equal element, every storag
     try testing.expectEqualSlices(i64, &.{ 0, 1, 2 }, try keptIds(a, int3, .not_null, int(1)));
     try testing.expectEqualSlices(i64, &.{3}, try keptIds(a, int_null, .is_null, int(1)));
     try testing.expectEqualSlices(i64, &.{ 0, 1, 2 }, try keptIds(a, int_null, .not_null, int(1)));
-    try testing.expectEqualSlices(i64, &.{3}, try keptIds(a, f_nan, .is_null, flt(0)));
+    try testing.expectEqualSlices(i64, &.{}, try keptIds(a, f_nan, .is_null, flt(0))); // a NaN is not a null (polars)
     // `any` mode over two predicates keeps the union, `all` the intersection.
     const both = [_]df.Predicate{ .{ .col = "x", .op = .lt, .value = int(2) }, .{ .col = "x", .op = .gt, .value = int(2) } };
     const any_r = try df.filter(a, int3, .{ .where = &both, .mode = .any });
@@ -1069,9 +1071,9 @@ test "mutation 2026-11-28: aggregate min_count, ordered categoricals under fx, g
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // sum / prod of fewer than min_count non-missing values are null; NaN is missing.
+    // sum / prod of fewer than min_count non-missing values are null (a NaN would count as a value, polars).
     const cols = [_]Column{.{ .name = "x", .type = .float }};
-    const holes = try frameOf(a, &cols, &.{ &.{.null}, &.{flt(std.math.nan(f64))} });
+    const holes = try frameOf(a, &cols, &.{ &.{.null}, &.{.null} });
     for ([_]df.AggFn{ .sum, .prod }) |func| {
         const r = try aggOne(a, holes, .{ .src = "x", .out = "r", .func = func, .min_count = 1 }, null);
         try testing.expect(cell(r, 0, 0) == .null);
@@ -2087,13 +2089,13 @@ test "mutation 2026-11-28: a missing cell satisfies only is_null; a ragged row i
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // filter ne 5 over [NaN, 3]: the NaN cell is missing and is not "not equal to 5" (spec: a missing cell satisfies only is_null).
-    const f = try frameOf(a, &.{.{ .name = "x", .type = .float }}, &.{ &.{flt(std.math.nan(f64))}, &.{flt(3)} });
+    // filter ne 5 over [null, 3]: the null cell is missing and is not "not equal to 5" (spec: a missing cell satisfies only is_null).
+    const f = try frameOf(a, &.{.{ .name = "x", .type = .float }}, &.{ &.{.null}, &.{flt(3)} });
     const kept = try df.filter(a, f, .{ .where = &.{.{ .col = "x", .op = .ne, .value = flt(5) }} });
     try testing.expectEqual(@as(usize, 1), kept.len);
     try testing.expectEqual(@as(f64, 3), cell(kept, 0, 0).float);
     // the same through the cell path (a boxed column).
-    const cells = try a.dupe(Value, &.{ flt(std.math.nan(f64)), flt(3) });
+    const cells = try a.dupe(Value, &.{ .null, flt(3) });
     const bf: Frame = .{ .columns = &.{.{ .name = "x", .type = .float }}, .data = &.{.{ .boxed = cells }}, .len = 2 };
     const bkept = try df.filter(a, bf, .{ .where = &.{.{ .col = "x", .op = .ne, .value = flt(5) }} });
     try testing.expectEqual(@as(usize, 1), bkept.len);

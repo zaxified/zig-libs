@@ -692,24 +692,25 @@ test "groupFilter: the group statistic skips missing cells (mut 1001)" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const nan = std.math.nan(f64);
+    // A null is skipped by the count; a NaN would count (polars, SPEC § Reference roles).
     const f = try build(a, &.{ .{ .name = "g", .type = .int }, .{ .name = "x", .type = .float } }, &.{
         &.{ .{ .int = 1 }, .{ .float = 1 } },
-        &.{ .{ .int = 1 }, .{ .float = nan } },
-        &.{ .{ .int = 1 }, .{ .float = nan } },
+        &.{ .{ .int = 1 }, .null },
+        &.{ .{ .int = 1 }, .null },
     });
     const r = try df.groupFilter(a, f, .{ .by = &.{"g"}, .agg = .{ .src = "x", .out = "c", .func = .count }, .op = .ge, .value = .{ .int = 2 } });
     try testing.expectEqual(@as(usize, 0), r.len);
 }
 
-test "joinWhere: NaN satisfies no comparison, not_null is refused, 2^24 cells are allowed (mut 1002, 1010, 1015)" {
+test "joinWhere: a NaN is the greatest value, not_null is refused, 2^24 cells are allowed (mut 1002, 1010, 1015)" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const l = try build(a, &.{.{ .name = "x", .type = .float }}, &.{&.{.{ .float = std.math.nan(f64) }}});
     const r = try build(a, &.{.{ .name = "y", .type = .float }}, &.{&.{.{ .float = 1 }}});
     const j = try df.joinWhere(a, l, r, &.{.{ .left = "x", .op = .gt, .right = "y" }}, "_r");
-    try testing.expectEqual(@as(usize, 0), j.len);
+    // NaN > 1 holds (polars, SPEC § Reference roles)
+    try testing.expectEqual(@as(usize, 1), j.len);
     try testing.expectError(error.BadArgument, df.joinWhere(a, l, r, &.{.{ .left = "x", .op = .not_null, .right = "y" }}, "_r"));
     const lv = try a.alloc(i64, 4096);
     @memset(lv, 1);

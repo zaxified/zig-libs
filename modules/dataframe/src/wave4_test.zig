@@ -199,7 +199,8 @@ test "matchToSchema, toFloatMatrix, hashRows, betweenTime" {
     const hr = try df.hashRows(a, h, 7, "h");
     try testing.expectEqual(hr.cell(0, "h").?.int, hr.cell(1, "h").?.int);
     try testing.expect(hr.cell(0, "h").?.int != hr.cell(2, "h").?.int);
-    try testing.expectEqual(hr.cell(3, "h").?.int, hr.cell(4, "h").?.int);
+    // a null and a NaN are different keys (polars, SPEC § Reference roles)
+    try testing.expect(hr.cell(3, "h").?.int != hr.cell(4, "h").?.int);
     const hr2 = try df.hashRows(a, h, 8, "h");
     try testing.expect(hr.cell(0, "h").?.int != hr2.cell(0, "h").?.int);
 

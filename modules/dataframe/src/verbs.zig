@@ -23,6 +23,7 @@ const win = @import("window.zig");
 const ex = @import("expr.zig");
 const jsonio = @import("jsonio.zig");
 const catfn = @import("catfn.zig");
+const textio = @import("textio.zig");
 const Column = vm.Column;
 const ColumnType = vm.ColumnType;
 const Value = vm.Value;
@@ -263,14 +264,17 @@ inline fn markFn(comptime all: bool, keep: *u8, h: bool) void {
 
 fn markTyped(comptime T: type, comptime op: sp.CmpOp, comptime all: bool, keep: []u8, xs: []const T, y: T) void {
     for (keep, xs) |*k, x| {
+        // A float compares in polars' total order: a NaN equals itself and is greater than every
+        // number (SPEC § Reference roles); the twin of `core.holds`' float pair.
+        const xn = T == f64 and x != x;
+        const yn = T == f64 and y != y;
         const h = switch (op) {
-            .eq => x == y,
-            // A NaN cell is missing, and `ne` holds for no missing cell.
-            .ne => x != y and x == x,
-            .lt => x < y,
-            .le => x <= y,
-            .gt => x > y,
-            .ge => x >= y,
+            .eq => x == y or (xn and yn),
+            .ne => !(x == y or (xn and yn)),
+            .lt => if (xn) false else if (yn) true else x < y,
+            .le => if (yn) true else if (xn) false else x <= y,
+            .gt => if (yn) false else if (xn) true else x > y,
+            .ge => if (xn) true else if (yn) false else x >= y,
             .is_null, .not_null => unreachable,
         };
         markFn(all, k, h);
@@ -282,10 +286,6 @@ fn markPredicate(comptime all: bool, keep: []u8, col: ColumnData, p: sp.Predicat
     if (typed_op and col == .float and p.value == .float and col.float.valid == null and col.float.values.len == keep.len) {
         const xs = col.float.values;
         const y = p.value.float;
-        if (std.math.isNan(y)) {
-            if (all) @memset(keep, 0);
-            return;
-        }
         switch (p.op) {
             .is_null, .not_null => unreachable,
             inline else => |op| markTyped(f64, op, all, keep, xs, y),
@@ -341,8 +341,8 @@ pub fn filter(a: std.mem.Allocator, f: Frame, spec: sp.FilterSpec) Error!Frame {
 
 // ── keys of a whole column ──────────────────────────────────────────────────
 
-/// A numeric column as ints, a missing cell (null, NaN) as one value no cell has: that
-/// one key is its own group, as `.as_null` says, and the int table still fits. null when
+/// A numeric column as ints, a null cell as one value no cell has: that
+/// one key is its own group, as `.own` says, and the int table still fits. null when
 /// a cell is not a whole number or the whole i64 range is taken.
 fn intsWithMissing(a: std.mem.Allocator, col: ColumnData, rows: usize) Error!?[]const i64 {
     switch (col) {
@@ -363,7 +363,7 @@ fn intsWithMissing(a: std.mem.Allocator, col: ColumnData, rows: usize) Error!?[]
     var any_missing = false;
     for (out, 0..) |*o, ri| {
         const v = col.get(ri);
-        if (keys.isMissing(v)) {
+        if (v == .null) {
             clearBit(missing, ri);
             any_missing = true;
             continue;
@@ -419,7 +419,7 @@ fn factorColumn(a: std.mem.Allocator, f: Frame, ci: usize) Error!keys.Factors {
         if (try categoricalCodes(a, col, f.len)) |xs| return keys.factorizeInts(a, xs);
         if (try structFactors(a, col, f.len)) |fz| return fz;
     }
-    return keys.factorize(a, try keyRows(a, f, &.{ci}), &pos_zero, .as_null);
+    return keys.factorize(a, try keyRows(a, f, &.{ci}), &pos_zero, .own);
 }
 
 /// A struct key column as its fields' factors combined (with the struct's own null as one more
@@ -438,7 +438,7 @@ fn structFactors(a: std.mem.Allocator, col: ColumnData, rows: usize) Error!?keys
     if (sc.valid != null) {
         for (0..rows) |ri| {
             if (sc.isValid(ri)) continue;
-            for (sc.children) |ch| if (!keys.isMissing(ch.get(ri))) return null;
+            for (sc.children) |ch| if (ch.get(ri) != .null) return null;
         }
     }
     const extra: usize = if (sc.valid != null) 1 else 0;
@@ -460,7 +460,7 @@ fn structFactors(a: std.mem.Allocator, col: ColumnData, rows: usize) Error!?keys
 
 /// Dense group ids, first-seen order, as `keys.factorizeMany` gives a row verb.
 pub fn factorKeys(a: std.mem.Allocator, f: Frame, idxs: []const usize) Error!keys.Factors {
-    if (idxs.len == 0) return keys.factorize(a, try keyRows(a, f, idxs), idxs, .as_null);
+    if (idxs.len == 0) return keys.factorize(a, try keyRows(a, f, idxs), idxs, .own);
     const first = try factorColumn(a, f, idxs[0]);
     if (idxs.len == 1) return first;
     const more = try a.alloc(keys.Factors, idxs.len - 1);
@@ -550,7 +550,7 @@ fn countFromIds(col: ColumnData, ids: []const u32, size: bool, skip: bool, cells
     for (ids, 0..) |g, ri| {
         if (!size and skip) {
             const present = switch (col) {
-                .float => |c| c.isValid(ri) and !std.math.isNan(c.values[ri]),
+                .float => |c| c.isValid(ri), // polars counts a NaN (W3: nan_is_missing)
                 .int => |c| c.isValid(ri),
                 .bool => |c| c.isValid(ri),
                 .decimal => |c| c.isValid(ri),
@@ -710,7 +710,8 @@ fn aggregateImpl(a: std.mem.Allocator, f: Frame, spec: sp.AggregateSpec, typed: 
             const col = colOf(f, ci);
             for (fac.ids, 0..) |g, ri| {
                 const v = col.get(ri);
-                present[g] += @intFromBool(!keys.isMissing(v) and v.asFloat() != null);
+                // W3: nan_is_missing
+                present[g] += @intFromBool(!keys.isNull(v) and v.asFloat() != null);
             }
             for (cells, present) |*c, p| {
                 if (p < ag.min_count) c.* = .null;
@@ -1062,8 +1063,8 @@ fn lookupKeys(a: std.mem.Allocator, build: Frame, bk: []const usize, probe: Fram
     };
     const bpos = try positions.of(a, bk.len);
     const ppos = try positions.of(a, pk.len);
-    const g = try keys.factorize(a, try keyRows(a, build, bk), bpos, .as_null);
-    try keys.probeAll(a, &g.table, try keyRows(a, probe, pk), ppos, .as_null, skip_null, hits);
+    const g = try keys.factorize(a, try keyRows(a, build, bk), bpos, .own);
+    try keys.probeAll(a, &g.table, try keyRows(a, probe, pk), ppos, .own, skip_null, hits);
     return .{ .hits = hits, .ids = g.ids, .groups = g.groups() };
 }
 
@@ -1317,7 +1318,7 @@ fn keysUnique(a: std.mem.Allocator, f: Frame, fk: []const usize, other: Frame, o
     defer present.deinit(a);
     for (0..f.len) |ri| {
         var missing = false;
-        for (fk) |ci| missing = missing or keys.isMissing(colOf(f, ci).get(ri));
+        for (fk) |ci| missing = missing or colOf(f, ci).get(ri) == .null;
         if (!missing) try present.append(a, @intCast(ri));
     }
     if (present.items.len == f.len) return false;
@@ -1659,7 +1660,7 @@ pub fn dropna(a: std.mem.Allocator, f: Frame, spec: sp.DropNaSpec) Error!Frame {
     @memset(missing, 0);
     for (idxs) |ci| {
         const col = colOf(f, ci);
-        for (missing, 0..) |*m, ri| m.* += @intFromBool(keys.isMissing(col.get(ri)));
+        for (missing, 0..) |*m, ri| m.* += @intFromBool(keys.isMissingIn(col.get(ri), false)); // W3: nan_is_missing
     }
     const kept = try a.alloc(u32, f.len);
     var n: usize = 0;
@@ -1794,17 +1795,11 @@ fn sortedRowsImpl(a: std.mem.Allocator, f: Frame, idxs: []const usize, dirs: []c
 }
 
 /// False only when no cell of `col` is one `missing` places apart: an int array or a float
-/// array of the frame's length with no null, and (unless `.auto`, where a NaN is a value)
-/// no NaN.
-fn mayHaveMissing(col: ColumnData, rows: usize, missing: MissingPos) bool {
+/// array of the frame's length with no null (a NaN is a value that sorts greatest, polars).
+fn mayHaveMissing(col: ColumnData, rows: usize) bool {
     switch (col) {
         .int => |c| return c.valid != null or c.values.len != rows,
-        .float => |c| {
-            if (c.valid != null or c.values.len != rows) return true;
-            if (missing == .auto) return false;
-            for (c.values) |x| if (std.math.isNan(x)) return true;
-            return false;
-        },
+        .float => |c| return c.valid != null or c.values.len != rows,
         else => return true,
     }
 }
@@ -1837,11 +1832,11 @@ pub fn sortedRowsPer(a: std.mem.Allocator, f: Frame, idxs: []const usize, dirs: 
         const col = colOf(f, ci);
         // A plain typed column with nothing the pass would flag: the pass would only
         // rewrite keys the next one overwrites, after a random read of every cell.
-        if (typed and !mayHaveMissing(col, f.len, missing)) continue;
+        if (typed and !mayHaveMissing(col, f.len)) continue;
         var flagged = false;
         for (pairs) |*p| {
             const c = col.get(p.idx);
-            const hit = if (missing == .auto) c == .null else keys.isMissing(c);
+            const hit = c == .null; // a NaN keeps its value rank, greatest (polars `nulls_last`)
             flagged = flagged or hit;
             p.key = if (hit == front) 0 else 1;
         }
@@ -1857,13 +1852,16 @@ pub fn sortedRowsPer(a: std.mem.Allocator, f: Frame, idxs: []const usize, dirs: 
 /// A key cell's canonical text, the name of a pivot column.
 fn appendValueKey(a: std.mem.Allocator, buf: *std.ArrayList(u8), v: Value) Error!void {
     switch (v) {
-        .null => try buf.append(a, 0),
-        // pandas names the columns `True`/`False` (the module's own bool text, as `render`
-        // and the CSV writer's `true_text`); not `1`/`0`, which collide with int keys.
-        .bool => |b| try buf.appendSlice(a, if (b) "True" else "False"),
+        // polars names the columns by the key's text: `null`, `true`/`false`, `1.0`, `NaN`
+        // (SPEC § Reference roles); `true`/`false`, not `1`/`0`, which collide with int keys.
+        .null => try buf.appendSlice(a, "null"),
+        .bool => |b| try buf.appendSlice(a, if (b) "true" else "false"),
         .int => |i| try buf.print(a, "{d}", .{i}),
         .uint => |u| try buf.print(a, "{d}", .{u}),
-        .float => |x| try buf.print(a, "{d}", .{x}),
+        .float => |x| if (std.math.isNan(x)) try buf.appendSlice(a, "NaN") else if (std.math.isInf(x)) try buf.appendSlice(a, if (x > 0) "inf" else "-inf") else {
+            var fb: [textio.max_float_len]u8 = undefined;
+            try buf.appendSlice(a, textio.formatFloat(&fb, x));
+        },
         .text => |t| try buf.appendSlice(a, t),
         .decimal => |r| try buf.print(a, "d{d}", .{r}), // raw i128, exact key
         .list, .record => {
@@ -1913,9 +1911,9 @@ fn pivotImpl(a: std.mem.Allocator, f: Frame, spec: sp.PivotSpec, typed: bool) Er
     // as numbers where `aggregate` does, and builds no rows at all.
     const rows: []const []const Value = if (typed) &.{} else try keyRows(a, f, &.{ rki, cki, vi });
 
-    const rf = if (typed) try factorColumn(a, f, rki) else try keys.factorize(a, rows, &.{0}, .as_null);
+    const rf = if (typed) try factorColumn(a, f, rki) else try keys.factorize(a, rows, &.{0}, .own);
     defer a.free(rf.ids);
-    const cf = if (typed) try factorColumn(a, f, cki) else try keys.factorize(a, rows, &.{1}, .as_null);
+    const cf = if (typed) try factorColumn(a, f, cki) else try keys.factorize(a, rows, &.{1}, .own);
     defer a.free(cf.ids);
     const nr = rf.groups();
     const nc = cf.groups();
@@ -2179,7 +2177,7 @@ pub fn fillna(a: std.mem.Allocator, f: Frame, spec: sp.FillNaSpec) Error!Frame {
 fn fillColumn(a: std.mem.Allocator, col: ColumnData, decl: Column, rows: usize, value: Value, limit: ?usize) Error!ColumnData {
     var any = false;
     for (0..rows) |ri| {
-        if (keys.isMissing(col.get(ri))) {
+        if (keys.isMissingIn(col.get(ri), false)) { // W3: nan_is_missing
             any = true;
             break;
         }
@@ -2190,7 +2188,7 @@ fn fillColumn(a: std.mem.Allocator, col: ColumnData, decl: Column, rows: usize, 
     var left = limit orelse std.math.maxInt(usize);
     for (cells, 0..) |*c, ri| {
         const v = col.get(ri);
-        if (left > 0 and keys.isMissing(v)) {
+        if (left > 0 and keys.isMissingIn(v, false)) { // W3: nan_is_missing
             c.* = value;
             left -= 1;
         } else c.* = v;

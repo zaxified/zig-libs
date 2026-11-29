@@ -889,7 +889,7 @@ test "expr: casts of text (mut 11136 11137 11138 11139 11140 11141)" {
     try testing.expectEqual(@as(f64, 1.5), (try cv(a, " 1.5 ", .float)).float);
 }
 
-test "expr: round of NaN is null, the text kernel only for an untyped plain predicate (mut 11147 11151 11152 11153 11154 11155 11162)" {
+test "expr: round of NaN is NaN, the text kernel only for an untyped plain predicate (mut 11147 11151 11152 11153 11154 11155 11162)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -897,7 +897,8 @@ test "expr: round of NaN is null, the text kernel only for an untyped plain pred
     const fl = try fx(&.{nan}, a);
     const xc: Expr = .{ .col = "x" };
     const r = try evalOne(a, fl, .{ .round = .{ .x = &xc } });
-    try expectCell(r, 0, "o", .null);
+    // polars: round(NaN) is NaN, not null (polars, SPEC § Reference roles)
+    try testing.expect(std.math.isNan(r.cell(0, "o").?.float));
     const f = try txt(a, &.{ "abc", "xyz" });
     const col: Expr = .{ .col = "s" };
     const pat = lit(.{ .text = "a" });

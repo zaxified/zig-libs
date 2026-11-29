@@ -223,13 +223,12 @@ test "element operations treat NaN as missing, as every aggregation of the modul
     const cols = try a.dupe(df.Column, &.{.{ .name = "l", .type = .list, .inner = &.{.{ .name = "", .type = .float }} }});
     const data = try a.dupe(df.ColumnData, &.{try df.columnFromCells(a, &.{lst})});
     const f: Frame = .{ .columns = cols, .data = data, .len = 1 };
-    // DIFFERENCE from polars 2.1, which keeps NaN as a value on [1.5, 2.5, nan]: sum nan, mean nan, median 2.5,
-    // count 3, n_unique 3, last nan, rank [1,2,3], cum_sum [1.5,4,nan], diff [null,1,nan]. Here NaN is a missing
-    // cell, as in `list.sum` and the window functions (SPEC: NaN is missing).
-    try check(a, f, .sum, &.{"[4]"});
+    // polars 2.1 keeps NaN as a value on [1.5, 2.5, nan] (polars, SPEC § Reference roles): sum nan, min/max skip it,
+    // count 3. The window kernels (rank, cum_sum) below still treat NaN as missing until the window wave.
+    try check(a, f, .sum, &.{"[nan]"});
     try check(a, f, .min, &.{"[1.5]"});
     try check(a, f, .max, &.{"[2.5]"});
-    try check(a, f, .count, &.{"[2]"});
+    try check(a, f, .count, &.{"[3]"});
     try check(a, f, .{ .rank = .{} }, &.{"[1,2,null]"});
     try check(a, f, .{ .cum = .{ .kind = .sum } }, &.{"[1.5,4,null]"});
 }

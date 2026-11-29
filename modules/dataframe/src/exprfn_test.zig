@@ -133,7 +133,8 @@ test "NaN tests, eq_missing, fill_nan, is_close" {
     try expectV(.null, try un(a, .is_infinite, txt("inf")));
 
     try expectV(.{ .bool = true }, try bin(a, .eq_missing, .null, .null));
-    try expectV(.{ .bool = true }, try bin(a, .eq_missing, nan, .null));
+    try expectV(.{ .bool = false }, try bin(a, .eq_missing, nan, .null)); // polars: a NaN is not a null (SPEC § Reference roles)
+    try expectV(.{ .bool = true }, try bin(a, .eq_missing, nan, nan));
     try expectV(.{ .bool = false }, try bin(a, .eq_missing, .{ .int = 1 }, .null));
     try expectV(.{ .bool = true }, try bin(a, .eq_missing, .{ .int = 1 }, .{ .float = 1 }));
     try expectV(.{ .bool = false }, try bin(a, .eq_missing, .{ .int = 1 }, txt("1")));

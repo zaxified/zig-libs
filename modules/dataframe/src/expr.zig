@@ -32,6 +32,7 @@ const core = @import("core.zig");
 const verbs = @import("verbs.zig");
 const fnx = @import("exprfn.zig");
 const dtf = @import("dtfn.zig");
+const textio = @import("textio.zig");
 const jsonio = @import("jsonio.zig");
 const regex = @import("knobs.zig").regex;
 const tz = @import("tz");
@@ -1728,7 +1729,7 @@ const Compiler = struct {
                         var first: ?Value = null;
                         for (0..c.f.len) |ri| {
                             const v = colv.get(ri);
-                            if (!keys.isMissing(v)) {
+                            if (!keys.isNa(v)) {
                                 first = v;
                                 break;
                             }
@@ -1970,9 +1971,9 @@ fn encodeSet(a: std.mem.Allocator, values: []const Value) Error![]const u8 {
     var one: std.ArrayList(u8) = .empty;
     defer one.deinit(a);
     for (values) |v| {
-        if (keys.isMissing(v)) continue; // missing is in no set
+        if (v == .null) continue; // null is in no set; NaN is a value (polars)
         one.clearRetainingCapacity();
-        try keys.encode(a, &one, v, .as_null);
+        try keys.encode(a, &one, v, .own);
         const n = try keyLen(one.items.len);
         try out.appendSlice(a, std.mem.asBytes(&n));
         try out.appendSlice(a, one.items);
@@ -1992,7 +1993,7 @@ fn concatStr(a: std.mem.Allocator, parts: []const Value, sep: []const u8, ignore
     var first = true;
     for (parts) |p| {
         var piece: []const u8 = undefined;
-        if (keys.isMissing(p)) {
+        if (p == .null) {
             if (na_rep) |r| {
                 piece = r;
             } else if (ignore_nulls) {
@@ -2035,8 +2036,8 @@ fn roundHalfEven(x: f64) f64 {
 
 fn evalUnary(a: std.mem.Allocator, op: Unary, v: Value) Error!Value {
     switch (op) {
-        .is_null => return .{ .bool = keys.isMissing(v) },
-        .not_null => return .{ .bool = !keys.isMissing(v) },
+        .is_null => return .{ .bool = keys.isNull(v) },
+        .not_null => return .{ .bool = !keys.isNull(v) },
         .is_nan, .is_not_nan, .is_finite, .is_infinite => {
             const x: f64 = switch (v) {
                 .float => |f| f,
@@ -2052,7 +2053,7 @@ fn evalUnary(a: std.mem.Allocator, op: Unary, v: Value) Error!Value {
         },
         else => {},
     }
-    if (keys.isMissing(v)) return .null;
+    if (v == .null) return .null;
     switch (op) {
         .count_ones, .count_zeros, .leading_zeros, .trailing_zeros, .leading_ones, .trailing_ones, .bit_not => {
             if (v != .int) return .null;
@@ -2133,7 +2134,7 @@ fn evalUnary(a: std.mem.Allocator, op: Unary, v: Value) Error!Value {
         .exp => .{ .float = @exp(x) },
         .log => .{ .float = @log(x) },
         .log10 => .{ .float = std.math.log10(x) },
-        .sign => .{ .float = if (x > 0) 1 else if (x < 0) -1 else 0 },
+        .sign => .{ .float = if (std.math.isNan(x)) x else if (x > 0) 1 else if (x < 0) -1 else 0 },
         .sin => .{ .float = @sin(x) },
         .cos => .{ .float = @cos(x) },
         .tan => .{ .float = @tan(x) },
@@ -2172,9 +2173,20 @@ fn evalBinary(a: std.mem.Allocator, op: Binary, l: Value, r: Value) Error!Value 
         .eq_missing => return .{ .bool = fnx.eqMissing(l, r) },
         .ne_missing => return .{ .bool = !fnx.eqMissing(l, r) },
         .fill_nan => return if (l == .float and std.math.isNan(l.float)) r else l,
+        // polars min/max of two (`min_horizontal`): a null and a NaN lose to a number, two nulls are null.
+        .min, .max => {
+            const ln = l == .null;
+            const rn = r == .null;
+            if (ln or rn) {
+                const o = if (ln) r else l;
+                return if (o == .null or o.asFloat() != null) o else .null;
+            }
+            if (keys.isNa(l) and r.asFloat() != null) return r;
+            if (keys.isNa(r) and l.asFloat() != null) return l;
+        },
         else => {},
     }
-    if (keys.isMissing(l) or keys.isMissing(r)) return .null;
+    if (l == .null or r == .null) return .null;
     switch (op) {
         .bit_and, .bit_or, .bit_xor => {
             if (l != .int or r != .int) return .null;
@@ -2352,13 +2364,19 @@ pub fn parseNumber(s: []const u8) ?f64 {
 /// bool counts as 0/1. Text to `.decimal` is null here: parsing
 /// money is `numparse`'s, with its locale rules, and this module does not pull it in.
 pub fn castValue(a: std.mem.Allocator, v: Value, to: ColumnType) Error!Value {
-    if (keys.isMissing(v)) return .null;
+    if (v == .null) return .null;
     switch (to) {
         .text, .date, .categorical => switch (v) {
             .text => return v,
             .int => |i| return .{ .text = try a.print("{d}", .{i}) },
             .uint => |u| return .{ .text = try a.print("{d}", .{u}) },
-            .float => |f| return .{ .text = try a.print("{d}", .{f}) },
+            // polars: "1.0", "NaN", "inf" (SPEC § Reference roles); a NaN is a value, not a hole.
+            .float => |f| {
+                if (std.math.isNan(f)) return .{ .text = "NaN" };
+                if (std.math.isInf(f)) return .{ .text = if (f > 0) "inf" else "-inf" };
+                var fb: [textio.max_float_len]u8 = undefined;
+                return .{ .text = try a.dupe(u8, textio.formatFloat(&fb, f)) };
+            },
             .bool => |b| return .{ .text = if (b) "true" else "false" },
             .decimal => |r| return .{ .text = try decimalText(a, r) },
             .null => return .null,
@@ -2506,11 +2524,11 @@ fn eval(tmp: std.mem.Allocator, last: std.mem.Allocator, one_a: std.mem.Allocato
             .fit => |t| stack[sp - 1] = fitCell(stack[sp - 1], t),
             .is_in => |set| {
                 const v = stack[sp - 1];
-                if (keys.isMissing(v)) {
+                if (v == .null) {
                     stack[sp - 1] = .null;
                 } else {
                     one.clearRetainingCapacity();
-                    try keys.encode(one_a, one, v, .as_null);
+                    try keys.encode(one_a, one, v, .own);
                     stack[sp - 1] = .{ .bool = inSet(set, one.items) };
                 }
             },
@@ -2523,7 +2541,7 @@ fn eval(tmp: std.mem.Allocator, last: std.mem.Allocator, one_a: std.mem.Allocato
                 const base = sp - n;
                 var res: Value = .null;
                 for (stack[base..sp]) |v| {
-                    if (!keys.isMissing(v)) {
+                    if (v != .null) {
                         res = v;
                         break;
                     }
@@ -2548,8 +2566,8 @@ fn eval(tmp: std.mem.Allocator, last: std.mem.Allocator, one_a: std.mem.Allocato
                 else
                     .null;
             },
-            .round => |r| stack[sp - 1] = if (keys.isMissing(stack[sp - 1])) .null else fnx.round(stack[sp - 1], r.decimals, r.mode),
-            .round_sig_figs => |d| stack[sp - 1] = if (keys.isMissing(stack[sp - 1])) .null else fnx.roundSigFigs(stack[sp - 1], d),
+            .round => |r| stack[sp - 1] = if (stack[sp - 1] == .null) .null else fnx.round(stack[sp - 1], r.decimals, r.mode),
+            .round_sig_figs => |d| stack[sp - 1] = if (stack[sp - 1] == .null) .null else fnx.roundSigFigs(stack[sp - 1], d),
             .is_close => |r| {
                 stack[sp - 2] = fnx.isClose(stack[sp - 2], stack[sp - 1], r.rel_tol, r.abs_tol, r.nans_equal);
                 sp -= 1;
@@ -2586,29 +2604,29 @@ fn eval(tmp: std.mem.Allocator, last: std.mem.Allocator, one_a: std.mem.Allocato
             },
             .truncate_zoned => |r| {
                 const v = stack[sp - 1];
-                stack[sp - 1] = if (keys.isMissing(v)) .null else try dtf.roundToZoned(a, v, r.d, r.mode, r.zone);
+                stack[sp - 1] = if (v == .null) .null else try dtf.roundToZoned(a, v, r.d, r.mode, r.zone);
             },
             .offset_by_zoned => |r| {
                 const v = stack[sp - 1];
-                stack[sp - 1] = if (keys.isMissing(v)) .null else try dtf.offsetByZoned(a, v, r.d, r.zone);
+                stack[sp - 1] = if (v == .null) .null else try dtf.offsetByZoned(a, v, r.d, r.zone);
             },
             .strftime_tz => |r| {
                 const v = stack[sp - 1];
-                stack[sp - 1] = if (keys.isMissing(v)) .null else try dtf.strftimeZoned(a, v, r.fmt, r.layout, r.zone);
+                stack[sp - 1] = if (v == .null) .null else try dtf.strftimeZoned(a, v, r.fmt, r.layout, r.zone);
             },
             .strftime_frac => |r| {
                 const v = stack[sp - 1];
-                stack[sp - 1] = if (keys.isMissing(v)) .null else try dtf.strftimeFrac(a, v, r.fmt, r.zone);
+                stack[sp - 1] = if (v == .null) .null else try dtf.strftimeFrac(a, v, r.fmt, r.zone);
             },
             .to_local => |zone| stack[sp - 1] = try dtf.toLocal(a, stack[sp - 1], zone),
             .from_local => |r| stack[sp - 1] = try dtf.fromLocal(a, stack[sp - 1], r.zone, r.policy),
             .add_business_days => |r| {
                 const v = stack[sp - 1];
-                stack[sp - 1] = if (keys.isMissing(v)) .null else if (r.plain) try dtf.addBusinessDays(a, v, r.n) else try dtf.addBusinessDaysMask(a, v, r.n, r.mask, r.holidays, r.roll);
+                stack[sp - 1] = if (v == .null) .null else if (r.plain) try dtf.addBusinessDays(a, v, r.n) else try dtf.addBusinessDaysMask(a, v, r.n, r.mask, r.holidays, r.roll);
             },
             .dt, .strptime, .strftime, .offset_by, .truncate => {
                 const v = stack[sp - 1];
-                stack[sp - 1] = if (keys.isMissing(v)) .null else switch (inst) {
+                stack[sp - 1] = if (v == .null) .null else switch (inst) {
                     .dt => |part| try dtf.part(a, v, part),
                     .strptime => |r| try dtf.strptime(a, v, r.layout, r.to),
                     .strftime => |layout| try dtf.strftime(a, v, layout),
@@ -2742,7 +2760,7 @@ fn eval(tmp: std.mem.Allocator, last: std.mem.Allocator, one_a: std.mem.Allocato
                     at += 1;
                 }
                 const x = stack[base];
-                stack[base] = if (!ok or keys.isMissing(x)) .null else try dtf.replaceParts(a, x, set);
+                stack[base] = if (!ok or x == .null) .null else try dtf.replaceParts(a, x, set);
                 sp = base + 1;
             },
             .tz_offset => |r| stack[sp - 1] = dtf.zoneOffset(stack[sp - 1], r.zone, r.kind),
@@ -2871,7 +2889,7 @@ fn elemFill(v: *ElemVec, a: std.mem.Allocator, one_a: std.mem.Allocator, f: Fram
             if (c.kind == .count) {
                 var seen: i64 = 0;
                 for (cells, out) |x, *o| {
-                    if (!keys.isMissing(x)) seen += 1;
+                    if (x != .null) seen += 1;
                     o.* = .{ .int = seen };
                 }
             } else try winCells(a, cells, switch (c.kind) {
@@ -2924,14 +2942,14 @@ fn elemAgg(a: std.mem.Allocator, op: ElemOp, cells: []const Value) Error!Value {
     switch (op) {
         .count => {
             var k: i64 = 0;
-            for (cells) |c| k += @intFromBool(!keys.isMissing(c));
+            for (cells) |c| k += @intFromBool(c != .null);
             return .{ .int = k };
         },
         .median, .quantile => {
             const xs = try a.alloc(f64, cells.len);
             var k: usize = 0;
             for (cells) |c| {
-                if (keys.isMissing(c)) continue;
+                if (c == .null) continue;
                 const x = (if (c == .bool) @as(?f64, if (c.bool) 1 else 0) else c.asFloat()) orelse return .null;
                 xs[k] = x;
                 k += 1;
@@ -3682,7 +3700,7 @@ fn powInt(x: i128, y: i128) ?i128 {
 /// operands and the result to f32 (a literal first, as polars casts it). Other operators
 /// and cells (a text, a missing cell) as `evalBinary`.
 fn evalBinaryW(a: std.mem.Allocator, op: Binary, ty: ColumnType, l: Value, r: Value) Error!Value {
-    if (keys.isMissing(l) or keys.isMissing(r)) return .null;
+    if (l == .null or r == .null) return .null;
     if (dtype.isInteger(ty)) {
         const x = dtype.exactI128(l) orelse return .null;
         const y = dtype.exactI128(r) orelse return .null;
@@ -3715,7 +3733,7 @@ fn evalBinaryW(a: std.mem.Allocator, op: Binary, ty: ColumnType, l: Value, r: Va
 fn fitCell(v: Value, t: ColumnType) Value {
     // A NaN stays a NaN in a float column (polars); only an integer type has no NaN.
     if (dtype.isFloat(t) and v == .float and std.math.isNan(v.float)) return v;
-    if (keys.isMissing(v)) return .null;
+    if (v == .null) return .null;
     if (dtype.isInteger(t)) {
         const x = dtype.exactI128(v) orelse return .null;
         return dtype.fitInt(x, t) orelse .null;
@@ -3739,7 +3757,7 @@ fn bitsOf(x: i128, t: ColumnType) u64 {
 /// `ceil`, `round` leave an integer as it is, polars' `round`; the bit counts are those of
 /// the type's own width), a Float32 gives f32 again. Other operators as `evalUnary`.
 fn evalUnaryW(a: std.mem.Allocator, op: Unary, ty: ColumnType, v: Value) Error!Value {
-    if (dtype.isInteger(ty) and !keys.isMissing(v)) {
+    if (dtype.isInteger(ty) and v != .null) {
         const x = dtype.exactI128(v) orelse return .null;
         switch (op) {
             .neg => return dtype.fitInt(-x, ty) orelse .null, // |x| < 2^64: no overflow
@@ -3915,7 +3933,7 @@ fn mutateOne(a: std.mem.Allocator, f: Frame, as: Assign, typed: bool) Error!Fram
     for (vals, 0..) |*o, ri| {
         var v = try keepRow(&bud, &row, try evalBudget(&bud, &row, p, f, ri, stack, &one));
         if (as.type) |ty| {
-            if (!keys.isMissing(v)) v = castValue(bud.allocator(), v, ty) catch |e| return if (e == error.OutOfMemory and bud.hit) error.TooLarge else e;
+            if (v != .null) v = castValue(bud.allocator(), v, ty) catch |e| return if (e == error.OutOfMemory and bud.hit) error.TooLarge else e;
         } else switch (v) {
             .int => |i| {
                 any_int = true;
@@ -3925,7 +3943,7 @@ fn mutateOne(a: std.mem.Allocator, f: Frame, as: Assign, typed: bool) Error!Fram
                 any_int = true;
                 any_uint = true;
             },
-            .float => |x| any_float = any_float or !std.math.isNan(x),
+            .float => |x| any_float = any_float or !std.math.isNan(x), // a NaN alone does not make a float column (kind inference)
             .decimal => any_decimal = true,
             .text => any_text = true,
             .bool => any_bool = true,
@@ -3945,7 +3963,7 @@ fn mutateOne(a: std.mem.Allocator, f: Frame, as: Assign, typed: bool) Error!Fram
     } else null;
     if (as.type != null and as.type.? == .array and arr_shape == null) return error.BadExpr;
     if (arr_shape) |sh| for (vals) |v| {
-        if (keys.isMissing(v)) continue;
+        if (v == .null) continue;
         if (v != .list or v.list.len() != sh.width.?) return error.BadExpr;
     };
     if (any_list or any_record or arr_shape != null or (as.type != null and (as.type.? == .list or as.type.? == .@"struct"))) {
@@ -3974,7 +3992,7 @@ fn mutateOne(a: std.mem.Allocator, f: Frame, as: Assign, typed: bool) Error!Fram
             ty = t;
             // `dur / 2` evaluates to a float: whole microseconds, as polars truncates.
             if ((t != .date and any_float) or t == .time) for (vals) |*c| {
-                c.* = if (keys.isMissing(c.*)) .null else c.cast(t) orelse .null;
+                c.* = if (c.* == .null) .null else c.cast(t) orelse .null;
             };
             cols[at] = .{ .name = as.out, .type = ty, .time_zone = if (ty == .timestamp) zoneOf(f, &as.expr) else null };
             const data = try a.alloc(ColumnData, width);
@@ -3995,7 +4013,7 @@ fn mutateOne(a: std.mem.Allocator, f: Frame, as: Assign, typed: bool) Error!Fram
     }
     if (as.type == null and kinds > 1 and !static_width) {
         for (vals) |*c| {
-            if (keys.isMissing(c.*)) continue;
+            if (keys.isNa(c.*)) continue;
             const promoted: Value = c.cast(ty) orelse .null;
             c.* = promoted;
         }
@@ -4005,7 +4023,7 @@ fn mutateOne(a: std.mem.Allocator, f: Frame, as: Assign, typed: bool) Error!Fram
     if (as.type == null and ty == .int and any_uint) {
         if (any_neg_int) {
             ty = .float;
-            for (vals) |*c| if (!keys.isMissing(c.*)) {
+            for (vals) |*c| if (!keys.isNa(c.*)) {
                 const promoted: Value = c.cast(.float) orelse .null;
                 c.* = promoted;
             };
@@ -4144,7 +4162,7 @@ pub fn cast(a: std.mem.Allocator, f: Frame, spec: CastSpec) CastError!Frame {
             jsonio.writeValue(&out.writer, src, f.columns[ci], 0) catch return error.OutOfMemory; // an Allocating writer fails only so
             break :blk Value{ .text = try out.toOwnedSlice() };
         } else if (spec.to == .array) (if (src == .list and src.list.len() == spec.array_width) src else Value.null) else try castValue(a, src, spec.to);
-        if (spec.on_error == .fail and v == .null and !keys.isMissing(src)) return error.CastFailed;
+        if (spec.on_error == .fail and v == .null and src != .null) return error.CastFailed;
         o.* = if (spec.on_error == .wrap and v == .null and dtype.isInteger(spec.to)) wrapCell(src, spec.to) else v;
     }
     const data = try a.alloc(ColumnData, cols.len);

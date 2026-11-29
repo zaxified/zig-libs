@@ -24,6 +24,11 @@ const vectors = @embedFile("oracle_vectors.json");
 /// Deliberate differences from what the engines answered: id substring, and why.
 /// A case listed here must still DIFFER, or the entry is stale and the test fails.
 const known = [_]struct { id: []const u8, why: []const u8, always: bool = true }{
+    // The module's default is polars' now (SPEC § Reference roles); these vectors hold the pandas answer, the
+    // polars one is in `oracle_nan_vectors.json` (E-group_by_sum, E-join_inner, G-filter_ge...).
+    .{ .id = "-nan-group-sum", .why = "polars keeps NaN and null apart (pandas: one missing key)" },
+    .{ .id = "-nan-join", .why = "polars: NaN matches NaN, null matches nothing (pandas: one missing class)" },
+    .{ .id = "-nan-where", .why = "polars: NaN >= 0 is true, NaN the largest float (pandas: false)" },
     .{ .id = "-cast-text-int", .why = "text \"1e2\" to int: a whole number here (and pandas' to_numeric), null in polars. Not every seed draws it", .always = false },
 };
 

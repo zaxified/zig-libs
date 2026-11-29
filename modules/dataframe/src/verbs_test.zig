@@ -200,7 +200,7 @@ test "frame group keys: missing as one group next to the whole i64 range" {
     }
 }
 
-test "frame filter: all rows kept shares, a NaN literal keeps nothing" {
+test "frame filter: all rows kept shares, a NaN literal compares in polars' total order" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -213,13 +213,17 @@ test "frame filter: all rows kept shares, a NaN literal keeps nothing" {
     const f = try F(a, d);
     const k = try frame.filter(a, f, .{ .where = &.{} });
     try testing.expectEqual(f.data[0].float.values.ptr, k.data[0].float.values.ptr);
-    // A missing cell (here the NaN) satisfies only `is_null`, whatever the literal.
+    // A NaN is a value, the greatest, equal to itself (polars, SPEC § Reference roles): against a NaN
+    // literal `==`, `<=` and `>=` keep the NaN cell, `<` and `!=` keep the 1, `>` keeps nothing.
     for (std.enums.values(sp.CmpOp)) |op| {
-        if (op == .is_null) continue;
+        if (op == .is_null or op == .not_null) continue;
         const p: sp.Predicate = .{ .col = "v", .op = op, .value = .{ .float = std.math.nan(f64) } };
+        const keep_one = op == .ne or op == .lt or op == .le;
+        const keep_nan = op == .eq or op == .le or op == .ge;
         for ([_]sp.FilterSpec{ .{ .where = &.{p} }, .{ .where = &.{p}, .mode = .any } }) |spec| {
             const got = try frame.filter(a, f, spec);
-            for (0..got.len) |ri| try testing.expect(!std.math.isNan(got.data[0].get(ri).float));
+            try testing.expectEqual(@as(usize, @intFromBool(keep_one)) + @intFromBool(keep_nan), got.len);
+            for (0..got.len) |ri| try testing.expectEqual(std.math.isNan(got.data[0].get(ri).float), keep_nan and !(keep_one and ri == 0));
         }
     }
 }
@@ -462,7 +466,7 @@ test "frame pivot refuses an oversized matrix" {
     try testing.expectError(error.TooLarge, frame.pivot(a, f, spec));
 }
 
-test "pivot names boolean key columns True and False, in that order False first (pandas pivot_table)" {
+test "pivot names boolean key columns false and true, in that order false first" {
     // Mutation 2026-11-28 (whole run, id 10300): the key names were `1`/`0` and no test
     // read them, so swapping the two names passed. pandas' `pivot_table(columns=b)` labels
     // the columns False, True; the module writes bools as `True`/`False` everywhere else.
@@ -478,8 +482,9 @@ test "pivot names boolean key columns True and False, in that order False first 
     const f = try F(a, .{ .columns = cols, .rows = rows });
     const p = try frame.pivot(a, f, .{ .row_key = "r", .col_key = "b", .value_col = "v", .agg = .sum });
     try testing.expectEqual(@as(usize, 3), p.columns.len);
-    try testing.expectEqualStrings("False", p.columns[1].name);
-    try testing.expectEqualStrings("True", p.columns[2].name);
+    // polars names a boolean key's columns `false`/`true` (polars, SPEC § Reference roles)
+    try testing.expectEqualStrings("false", p.columns[1].name);
+    try testing.expectEqualStrings("true", p.columns[2].name);
     try testing.expectEqual(@as(?f64, 20), p.data[1].get(0).asFloat()); // a sum with a missing cell is float, as in pandas
     try testing.expectEqual(Value.null, p.data[1].get(1));
     try testing.expectEqual(@as(?f64, 10), p.data[2].get(0).asFloat()); // a sum with a missing cell is float, as in pandas

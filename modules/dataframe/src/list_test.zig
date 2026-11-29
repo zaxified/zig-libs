@@ -115,9 +115,9 @@ test "list: reductions skip missing; an int sum stays int, null on overflow" {
 
     // Hand-built lists, one frame each (`mutate` would promote a column of mixed results).
     try testing.expect((try oneList(a, &.{ .{ .int = std.math.maxInt(i64) }, .{ .int = 1 } }, .sum)) == .null); // overflow
-    // NaN is missing here (polars would let it through `sum`).
-    try testing.expectEqual(@as(f64, 3.5), (try oneList(a, &.{ .{ .float = 1.5 }, .{ .float = std.math.nan(f64) }, .{ .int = 2 } }, .sum)).float);
-    try testing.expectEqual(@as(f64, 1.75), (try oneList(a, &.{ .{ .float = 1.5 }, .{ .float = std.math.nan(f64) }, .{ .int = 2 } }, .mean)).float);
+    // A NaN goes through `sum` and `mean` (polars, SPEC § Reference roles); `max` skips it.
+    try testing.expect(std.math.isNan((try oneList(a, &.{ .{ .float = 1.5 }, .{ .float = std.math.nan(f64) }, .{ .int = 2 } }, .sum)).float));
+    try testing.expect(std.math.isNan((try oneList(a, &.{ .{ .float = 1.5 }, .{ .float = std.math.nan(f64) }, .{ .int = 2 } }, .mean)).float));
     try testing.expectEqual(@as(f64, 2), (try oneList(a, &.{ .{ .float = 1.5 }, .{ .float = std.math.nan(f64) }, .{ .int = 2 } }, .max)).asFloat().?);
     // 2.5 + 1 = 3.5, exact in decimal.
     try testing.expectEqual(@as(i128, 35 * df.decimal_scale / 10), (try oneList(a, &.{ .{ .decimal = 25 * df.decimal_scale / 10 }, .{ .int = 1 } }, .sum)).decimal);
@@ -181,8 +181,8 @@ test "list: sort, reverse, unique, drop_nulls, slice, head, tail keep the list t
     try expectList(&.{ 1, 2 }, (try evalCol(a, f, listOf(.{ .tail = 2 })))[0]);
     try expectList(&.{ 3, 1, 2 }, (try evalCol(a, f, listOf(.{ .tail = std.math.maxInt(usize) })))[0]);
 
-    // First appearance order, missing as one value.
-    const items: df.ColumnData = .{ .boxed = &.{ .{ .int = 2 }, .null, .{ .int = 1 }, .{ .int = 2 }, .{ .float = std.math.nan(f64) }, .{ .int = 1 } } };
+    // First appearance order, a null (not a NaN: that is a value of its own, polars) one value.
+    const items: df.ColumnData = .{ .boxed = &.{ .{ .int = 2 }, .null, .{ .int = 1 }, .{ .int = 2 }, .null, .{ .int = 1 } } };
     const lc: df.ColumnData = .{ .list = .{ .offsets = &.{ 0, 6 }, .items = &items } };
     const g: Frame = .{ .columns = &.{.{ .name = "xs", .type = .list }}, .data = &.{lc}, .len = 1 };
     try expectList(&.{ 2, null, 1 }, (try evalCol(a, g, listOf(.unique)))[0]);

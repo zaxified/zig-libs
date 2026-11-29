@@ -22,7 +22,6 @@ const Value = vm.Value;
 const ColumnData = fm.ColumnData;
 const Frame = fm.Frame;
 const Error = sp.Error;
-const isMissing = keys.isMissing;
 
 fn mustIndex(f: Frame, name: []const u8) Error!usize {
     return f.columnIndex(name) orelse error.NoSuchColumn;
@@ -503,7 +502,7 @@ pub fn partitionBy(a: std.mem.Allocator, f: Frame, by: []const []const u8) Error
     const rows = try verbs.keyRows(a, f, idxs);
     const pos = try a.alloc(usize, idxs.len);
     for (pos, 0..) |*p, i| p.* = i;
-    const fac = try keys.factorize(a, rows, pos, .as_null);
+    const fac = try keys.factorize(a, rows, pos, .own);
     const mem = try keys.members(a, fac.ids, fac.groups());
     const out = try a.alloc(Partition, fac.groups());
     for (out, fac.firsts, 0..) |*p, first, g| {
@@ -867,10 +866,10 @@ fn describeText(a: std.mem.Allocator, col: ColumnData, rows: usize, out: *std.Ar
     var present: i64 = 0;
     for (0..rows) |i| {
         const v = col.get(i);
-        if (isMissing(v)) continue;
+        if (v == .null) continue;
         present += 1;
         scratch.clearRetainingCapacity();
-        try keys.encode(a, &scratch, v, .as_null);
+        try keys.encode(a, &scratch, v, .own);
         const id = try t.getOrPutBytes(a, scratch.items);
         if (id == counts.items.len) {
             try counts.append(a, 0);
@@ -897,7 +896,7 @@ fn describeNumberLike(a: std.mem.Allocator, col: ColumnData, rows: usize, kind: 
     var mo: core.Moments = .{};
     for (0..rows) |i| {
         const v = col.get(i);
-        if (isMissing(v)) continue;
+        if (keys.isNa(v)) continue;
         const x = v.asFloat() orelse continue;
         if (std.math.isNan(x)) continue;
         vals[m] = x;
@@ -1120,9 +1119,8 @@ pub fn quantiles(a: std.mem.Allocator, f: Frame, spec: QuantilesSpec) QuantilesE
         var m: usize = 0;
         for (0..f.len) |ri| {
             const v = col.get(ri);
-            if (isMissing(v)) continue;
+            if (v == .null) continue; // a NaN is a value, the greatest (polars quantile); W3: nan_is_missing
             const x = v.asFloat() orelse continue;
-            if (std.math.isNan(x)) continue;
             vals[m] = x;
             m += 1;
         }
@@ -1220,7 +1218,7 @@ pub fn clip(a: std.mem.Allocator, f: Frame, spec: ClipSpec) Error!Frame {
     for (cells, 0..) |*o, ri| {
         const v = col.get(ri);
         o.* = v;
-        if (isMissing(v)) continue;
+        if (v == .null) continue; // a NaN passes both comparisons unchanged (polars clip keeps it)
         const x = v.asFloat() orelse continue;
         if (to_float) o.* = .{ .float = x };
         if (spec.lower) |lo| {
@@ -1250,7 +1248,7 @@ pub fn replace(a: std.mem.Allocator, f: Frame, spec: ReplaceSpec) Error!Frame {
     var n: u32 = 0;
     for (spec.pairs) |p| {
         scratch.clearRetainingCapacity();
-        try keys.encode(a, &scratch, p.from, .as_null);
+        try keys.encode(a, &scratch, p.from, .own);
         const id = try t.getOrPutBytes(a, scratch.items);
         if (id == n) {
             tos[id] = p.to;
@@ -1263,7 +1261,7 @@ pub fn replace(a: std.mem.Allocator, f: Frame, spec: ReplaceSpec) Error!Frame {
     for (cells, 0..) |*o, ri| {
         const v = col.get(ri);
         scratch.clearRetainingCapacity();
-        try keys.encode(a, &scratch, v, .as_null);
+        try keys.encode(a, &scratch, v, .own);
         o.* = if (try t.getBytes(scratch.items)) |id| tos[id] else v;
     }
     // A replacement may not fit a declared width (`conform` makes the storage agree with it).
@@ -1318,9 +1316,8 @@ pub fn binEdges(a: std.mem.Allocator, f: Frame, col: []const u8, bins: usize, ri
     var have = false;
     for (0..f.len) |ri| {
         const v = c.get(ri);
-        if (isMissing(v)) continue;
+        if (keys.isNa(v)) continue; // the range of the numbers (W3: nan_is_missing)
         const x = v.asFloat() orelse continue;
-        if (std.math.isNan(x)) continue;
         if (!have) {
             mn = x;
             mx = x;
@@ -1421,7 +1418,7 @@ pub fn cut(a: std.mem.Allocator, f: Frame, spec: CutSpec) CutError!Frame {
         o.* = .null;
         if (spec.break_out != null) brk[ri] = .null;
         const v = col.get(ri);
-        if (isMissing(v)) continue;
+        if (keys.isNa(v)) continue; // polars: a NaN is in no bin (null), as a null
         const x = v.asFloat() orelse continue;
         const bin: ?usize = blk: {
             // First edge above x (or at or above it, for right-closed bins).
@@ -1543,7 +1540,7 @@ fn binPresent(a: std.mem.Allocator, f: Frame, ci: usize) Error!BinPresent {
     var rows: std.ArrayList(u32) = .empty;
     for (0..f.len) |ri| {
         const v = col.get(ri);
-        if (isMissing(v)) continue;
+        if (keys.isNa(v)) continue;
         try vals.append(a, v);
         try rows.append(a, @intCast(ri)); // `checkRows` holds the length
     }
@@ -1941,7 +1938,7 @@ fn joinAsofImpl(a: std.mem.Allocator, left: Frame, right: Frame, spec: AsofSpec,
     const rrows = try verbs.keyRows(a, right, rk);
     const by_pos = try a.alloc(usize, spec.by.len);
     for (by_pos, 1..) |*p, i| p.* = i;
-    const fac = try keys.factorize(a, rrows, by_pos, .as_null);
+    const fac = try keys.factorize(a, rrows, by_pos, .own);
     fac.table.allow(left.len);
     const mem = try keys.members(a, fac.ids, fac.groups());
     // Each group's rows with a present `on`, checked ascending.
@@ -1950,7 +1947,7 @@ fn joinAsofImpl(a: std.mem.Allocator, left: Frame, right: Frame, spec: AsofSpec,
         var list: std.ArrayList(u32) = .empty;
         for (mem.of(g)) |ri| {
             const c = rrows[ri][0];
-            if (isMissing(c)) continue;
+            if (c == .null) continue;
             if (list.items.len > 0 and rrows[list.items[list.items.len - 1]][0].order(c) == .gt) return error.NotSorted;
             try list.append(a, ri);
         }
@@ -1962,12 +1959,12 @@ fn joinAsofImpl(a: std.mem.Allocator, left: Frame, right: Frame, spec: AsofSpec,
     defer scratch.deinit(a);
     for (lrows, picks) |lr, *pk| {
         const t = lr[0];
-        const g: ?u32 = if (isMissing(t) or (spec.by.len > 0 and fac.groups() == 0))
+        const g: ?u32 = if (t == .null or (spec.by.len > 0 and fac.groups() == 0))
             null
         else if (spec.by.len == 0)
             (if (fac.groups() > 0) 0 else null)
         else
-            try fac.table.lookup(a, &scratch, lr, by_pos, .as_null);
+            try fac.table.lookup(a, &scratch, lr, by_pos, .own);
         var pick: ?u32 = null;
         if (g) |gi| pick = asofPick(rrows, usable[gi], t, spec);
         pk.* = pick orelse keys.none;
@@ -1986,7 +1983,7 @@ fn asofFinish(a: std.mem.Allocator, left: Frame, right: Frame, cols: []Column, k
 /// The typed as-of match for a single `on` key without `by`, when both `on` columns are
 /// plain int or plain float arrays of one kind. Returns false (nothing allocated that
 /// matters) when the storage is anything else: the caller takes the cell path.
-/// Same decisions as `asofPick`: NaN and null are missing, a missing left key matches
+/// Same decisions as `asofPick`: a null is missing (a NaN key takes the cell path), a missing left key matches
 /// nothing, a missing right row is skipped, the right keys must ascend.
 fn asofPicksTyped(a: std.mem.Allocator, lcol: ColumnData, rcol: ColumnData, n: usize, spec: AsofSpec, out: *[]u32, any_none: *bool) AsofError!bool {
     if (lcol == .int and rcol == .int) {
@@ -1994,6 +1991,7 @@ fn asofPicksTyped(a: std.mem.Allocator, lcol: ColumnData, rcol: ColumnData, n: u
         return true;
     }
     if (lcol == .float and rcol == .float) {
+        if (hasNanKey(lcol.float) or hasNanKey(rcol.float)) return false;
         out.* = try asofRun(f64, a, lcol.float, rcol.float, n, spec, any_none);
         return true;
     }
@@ -2001,8 +1999,14 @@ fn asofPicksTyped(a: std.mem.Allocator, lcol: ColumnData, rcol: ColumnData, n: u
 }
 
 inline fn asofMissing(comptime T: type, c: fm.TypedColumn(T), i: usize) bool {
-    if (!c.isValid(i)) return true;
-    return T == f64 and std.math.isNan(c.values[i]);
+    return !c.isValid(i);
+}
+
+/// A float key array holding a NaN: the typed search compares with `<`, which has no place for
+/// the polars order (NaN greatest, a usable key); the cell path (`Value.order`) has.
+fn hasNanKey(c: fm.TypedColumn(f64)) bool {
+    for (c.values) |x| if (std.math.isNan(x)) return true;
+    return false;
 }
 
 inline fn asofDist(comptime T: type, p: T, q: T) f64 {

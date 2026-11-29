@@ -1160,7 +1160,7 @@ test "mutation 2026-11-28: ewm_corr starts at the first row where both columns a
 
 // ── H1b: expr evaluation and output typing ───────────────────────────────────
 
-test "mutation 2026-11-28: a NaN right operand is missing: the result is null, min/max of a number and a text is null (h1 162 166)" {
+test "mutation 2026-11-28: a NaN right operand propagates: the result is NaN, min/max of a number and a text is null (h1 162 166)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1170,14 +1170,14 @@ test "mutation 2026-11-28: a NaN right operand is missing: the result is null, m
     const n: Expr = .{ .col = "n" };
     const t: Expr = .{ .col = "t" };
     const g = try evalOne(a, f, .{ .binary = .{ .op = .add, .l = &i, .r = &n } });
-    try testing.expect(g.cell(0, "o").? == .null);
+    try testing.expect(std.math.isNan(g.cell(0, "o").?.float)); // polars: 5 + NaN is NaN (SPEC § Reference roles)
     const lo = try evalOne(a, f, .{ .binary = .{ .op = .min, .l = &i, .r = &t } });
     try testing.expect(lo.cell(0, "o").? == .null);
     const hi = try evalOne(a, f, .{ .binary = .{ .op = .max, .l = &i, .r = &t } });
     try testing.expect(hi.cell(0, "o").? == .null);
 }
 
-test "mutation 2026-11-28: float32 arithmetic: a NaN operand is null, and an f32 sum cast to Float64 is the f32 sum (h1 305 309)" {
+test "mutation 2026-11-28: float32 arithmetic: a NaN operand gives NaN, and an f32 sum cast to Float64 is the f32 sum (h1 305 309)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1190,7 +1190,7 @@ test "mutation 2026-11-28: float32 arithmetic: a NaN operand is null, and an f32
     const y: Expr = .{ .col = "y" };
     const sum: Expr = .{ .binary = .{ .op = .add, .l = &x, .r = &y } };
     const g = try evalOne(a, f, sum);
-    try testing.expect(g.cell(0, "o").? == .null);
+    try testing.expect(std.math.isNan(g.cell(0, "o").?.float)); // polars (SPEC § Reference roles)
     // 2^24 + 1 is not a float32: the f32 sum is 2^24, and a cast keeps it
     const c = try evalOne(a, f, .{ .cast = .{ .x = &sum, .to = .float } });
     try testing.expectEqual(@as(f64, 16777216), c.cell(1, "o").?.float);
