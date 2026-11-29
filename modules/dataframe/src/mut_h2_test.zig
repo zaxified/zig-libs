@@ -220,12 +220,12 @@ test "mutation 2026-11-28: filter comparisons at the equal element, every storag
     const f3 = try frameOf(a, &fcols, &.{ &.{ flt(1), int(0) }, &.{ flt(2), int(1) }, &.{ flt(3), int(2) } });
     try expectKept(a, f3, flt(2), want);
     const f_nan = try frameOf(a, &fcols, &.{ &.{ flt(1), int(0) }, &.{ flt(2), int(1) }, &.{ flt(3), int(2) }, &.{ flt(nan), int(3) } });
-    // a NaN cell is a value, greater than every number (polars, SPEC § Reference roles): id 3 joins ne, gt, ge.
-    const want_nan: [6][]const i64 = .{ &.{1}, &.{ 0, 2, 3 }, &.{0}, &.{ 0, 1 }, &.{ 2, 3 }, &.{ 1, 2, 3 } };
-    try expectKept(a, f_nan, flt(2), want_nan);
+    // A NaN is the greatest value (polars total order, SPEC § Reference roles; vectors B-filter_gt1-*): against 2 the NaN row (id 3)
+    // is in ne, gt and ge. eq {1}, ne {0,2,3}, lt {0}, le {0,1}, gt {2,3}, ge {1,2,3}.
+    try expectKept(a, f_nan, flt(2), .{ &.{1}, &.{ 0, 2, 3 }, &.{0}, &.{ 0, 1 }, &.{ 2, 3 }, &.{ 1, 2, 3 } });
     const f_null = try frameOf(a, &fcols, &.{ &.{ flt(1), int(0) }, &.{ flt(2), int(1) }, &.{ flt(3), int(2) }, &.{ .null, int(3) } });
     try expectKept(a, f_null, flt(2), want);
-    // against a NaN value every number is smaller (polars): ne, lt, le keep all three, eq, gt, ge none.
+    // a NaN value is above every number and equal to itself: eq {}, ne {0,1,2}, lt {0,1,2}, le {0,1,2}, gt {}, ge {}.
     try expectKept(a, f3, flt(nan), .{ &.{}, &.{ 0, 1, 2 }, &.{ 0, 1, 2 }, &.{ 0, 1, 2 }, &.{}, &.{} });
     // text, bytewise.
     const t3 = try frameOf(a, &tcols, &.{ &.{ txt("a"), int(0) }, &.{ txt("b"), int(1) }, &.{ txt("c"), int(2) }, &.{ .null, int(3) } });
@@ -1438,7 +1438,7 @@ test "mutation 2026-11-28: a full join of two categoricals of one dictionary: 65
     try testing.expectEqualStrings("k0", cell(j, 0, 0).text);
     try testing.expectEqualStrings("k64", cell(j, 0, 64).text);
     // a null key on the left (null keys do not match) beside a right-only row: the null stays null.
-    const ln = try df.readCsv(a, "c\nNA\n", .{ .enums = &decl });
+    const ln = try df.readCsv(a, "c\nNA\n", .{ .enums = &decl, .null_values = &df.pandas_na_values }); // `NA` a null: pandas' list, explicit
     const r1 = try df.readCsv(a, "c\nk1\n", .{ .enums = &decl });
     const jn = try df.join(a, ln, r1, .{ .on = "c", .how = .full, .coalesce_keys = true, .null_keys = .no_match });
     try testing.expectEqual(@as(usize, 2), jn.len);
@@ -1745,9 +1745,11 @@ test "mutation 2026-11-28: filter over a column with a NaN and a null; columnByt
     const cols = [_]Column{ .{ .name = "x", .type = .float }, .{ .name = "id", .type = .int } };
     const nan = std.math.nan(f64);
     const f = try frameOf(a, &cols, &.{ &.{ flt(1), int(0) }, &.{ flt(2), int(1) }, &.{ flt(3), int(2) }, &.{ flt(nan), int(3) }, &.{ .null, int(4) } });
-    // ne holds for no missing cell, NaN included; this column takes the general path (it has a null).
-    try expectKept(a, f, flt(2), .{ &.{1}, &.{ 0, 2 }, &.{0}, &.{ 0, 1 }, &.{2}, &.{ 1, 2 } });
-    try expectKept(a, f, flt(nan), .{ &.{}, &.{}, &.{}, &.{}, &.{}, &.{} });
+    // ne holds for no null cell; a NaN is the greatest value, equal to itself (polars total order, SPEC § Reference roles); this
+    // column takes the general path (it has a null). Against 2: eq {1}, ne {0,2,3}, lt {0}, le {0,1}, gt {2,3}, ge {1,2,3}.
+    try expectKept(a, f, flt(2), .{ &.{1}, &.{ 0, 2, 3 }, &.{0}, &.{ 0, 1 }, &.{ 2, 3 }, &.{ 1, 2, 3 } });
+    // Against NaN: eq {3}, ne {0,1,2}, lt {0,1,2}, le {0,1,2,3}, gt {}, ge {3}.
+    try expectKept(a, f, flt(nan), .{ &.{3}, &.{ 0, 1, 2 }, &.{ 0, 1, 2 }, &.{ 0, 1, 2, 3 }, &.{}, &.{3} });
     // 64 nested list levels count 8 bytes each (2 offsets of 4), the 65th is not looked at.
     const top = try nestedLists(a, vm.max_nesting_depth + 6);
     const tf: Frame = .{ .columns = &.{.{ .name = "l", .type = .list }}, .data = &.{top}, .len = 1 };
@@ -1938,12 +1940,11 @@ test "mutation 2026-11-28: Float32 over Int16 stays Float32 (h2b 10700)" {
     try testing.expectEqual(@as(f64, 0.75), cell(r, 0, 0).float);
 }
 
-test "mutation 2026-11-28: a quadratic interpolation fills a NaN gap from the three present points (h2b 10744)" {
+test "mutation 2026-11-28: a quadratic interpolation fills a null gap from the three present points (h2b 10744)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const nan = std.math.nan(f64);
-    const f = try frameOf(a, &.{.{ .name = "y", .type = .float }}, &.{ &.{flt(1)}, &.{flt(nan)}, &.{flt(3)}, &.{flt(10)} });
+    const f = try frameOf(a, &.{.{ .name = "y", .type = .float }}, &.{ &.{flt(1)}, &.{.null}, &.{flt(3)}, &.{flt(10)} });
     const r = try df.interpolate(a, f, .{ .col = "y", .method = .quadratic });
     // The parabola through (0,1), (2,3), (3,10): Lagrange at x = 1 is 1/3 + 3 - 10/3 = 0.
     try testing.expectApproxEqAbs(@as(f64, 0), cell(r, 0, 1).asFloat().?, 1e-9);
@@ -2089,11 +2090,14 @@ test "mutation 2026-11-28: a missing cell satisfies only is_null; a ragged row i
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // filter ne 5 over [null, 3]: the null cell is missing and is not "not equal to 5" (spec: a missing cell satisfies only is_null).
+    // filter ne 5 over [null, 3]: the null cell is missing and is not "not equal to 5" (a missing cell satisfies only is_null). A
+    // NaN is a value now and is not equal to 5 (polars, SPEC § Reference roles): [NaN, 3] keeps both rows.
     const f = try frameOf(a, &.{.{ .name = "x", .type = .float }}, &.{ &.{.null}, &.{flt(3)} });
     const kept = try df.filter(a, f, .{ .where = &.{.{ .col = "x", .op = .ne, .value = flt(5) }} });
     try testing.expectEqual(@as(usize, 1), kept.len);
     try testing.expectEqual(@as(f64, 3), cell(kept, 0, 0).float);
+    const fnan = try frameOf(a, &.{.{ .name = "x", .type = .float }}, &.{ &.{flt(std.math.nan(f64))}, &.{flt(3)} });
+    try testing.expectEqual(@as(usize, 2), (try df.filter(a, fnan, .{ .where = &.{.{ .col = "x", .op = .ne, .value = flt(5) }} })).len);
     // the same through the cell path (a boxed column).
     const cells = try a.dupe(Value, &.{ .null, flt(3) });
     const bf: Frame = .{ .columns = &.{.{ .name = "x", .type = .float }}, .data = &.{.{ .boxed = cells }}, .len = 2 };

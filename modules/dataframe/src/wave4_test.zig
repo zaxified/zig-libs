@@ -256,7 +256,8 @@ test "series functions: rle, peaks, autocorr, entropy, extremes, positions" {
     try testing.expectEqual(@as(usize, 2), try df.nUnique(a, u, "x", false));
     try testing.expectEqual(@as(usize, 3), try df.nUnique(a, u, "x", true));
     const fv = try col1(a, "x", .float, &.{ .null, fl(std.math.nan(f64)), fl(3), .null });
-    try testing.expectEqual(@as(?usize, 2), df.firstValid(fv.series("x").?));
+    // A NaN is a value, so it is the first valid cell (polars, vectors B-first_valid-nannull/-allnan).
+    try testing.expectEqual(@as(?usize, 1), df.firstValid(fv.series("x").?));
     try testing.expectEqual(@as(?usize, 2), df.lastValid(fv.series("x").?));
     const b = try col1(a, "x", .bool, &.{ .{ .bool = true }, .{ .bool = false }, .null, .{ .bool = true } });
     try testing.expectEqualSlices(usize, &.{ 0, 3 }, try df.argTrue(a, b.series("x").?));

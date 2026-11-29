@@ -20,6 +20,31 @@ fn jget(o: J, k: []const u8) ?J {
     return if (v == .null) null else v;
 }
 
+/// Cases whose followed engine was pandas where the module follows polars now (SPEC § Reference roles, 2026-11-29): the vector's
+/// `polars` answer is the expectation. The other pandas-followed cases stay (float spelling, timestamps, blanks, `+1`, names...).
+const follow_polars_read = [_][]const u8{
+    "read-infer-infinity",   "read-infer-infinityneg", "read-infer-infupper",  "read-infer-nan1",      "read-infer-nulls",
+    "read-infer-nulls_each", "read-infer-allnull",     "read-infer-nacolumns", "read-infer-quoted_na",
+};
+const follow_polars_write = [_][]const u8{
+    "write-csv-float_nan_inf", "write-csv-float_null", "write-csv-bools", "write-csv-bools_null",  "write-csv-single_null",
+    "write-csv-names",         "write-csv-dates",      "write-csv-mixed", "write-csv-nonnum_bool", "write-csv-s2-datefmt",
+    "write-csv-s2-dtfmt",
+};
+
+/// pandas-followed texts whose only difference left is the lone null: pandas writes `""` so the row survives a read, polars (and now
+/// the module) an empty line. The expectation is pandas' text with that line.
+const lone_null_blank = [_][]const u8{ "write-csv-ts_nofrac", "write-csv-ts_frac", "write-csv-ts_ms" };
+
+fn listedId(list: []const []const u8, id: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, id)) return true;
+    return false;
+}
+
+fn jstr0(o: J, k: []const u8) []const u8 {
+    return if (jget(o, k)) |v| v.string else "";
+}
+
 fn kindOf(s: []const u8) ColumnType {
     return std.meta.stringToEnum(ColumnType, s).?;
 }
@@ -191,7 +216,10 @@ test "oracle3 io: read_csv against pandas and polars" {
             checked += 1;
             continue;
         }
-        const exp = c.object.get("expect") orelse {
+        // The module follows polars (SPEC § Reference roles): where pandas was the engine followed and the vector keeps polars' read,
+        // that is the answer (`Infinity` makes a column text).
+        const polars_read: ?J = if (std.mem.eql(u8, jstr0(c, "engine"), "pandas") and listedId(&follow_polars_read, id)) jget(c, "polars") else null;
+        const exp = polars_read orelse c.object.get("expect") orelse {
             std.debug.print("{s}: no expectation\n", .{id});
             return error.TestUnexpectedResult;
         };
@@ -287,7 +315,11 @@ test "oracle3 io: to_csv / write_csv against pandas and polars" {
         try df.writeCsv(a, &aw.writer, f, opts);
         // pandas (Python's csv) leaves a field bare when it only needs its quote escaped;
         // csvstream quotes it (`"q\"x"`), which reads back the same. Kept on purpose.
-        const want = if (std.mem.eql(u8, id, "write-csv-s2-esc")) "s\n\"q\\\"x\"\nplain\n" else jget(c, "expect").?.string;
+        // The module follows polars (SPEC § Reference roles): where pandas was the engine followed and the vector keeps polars' text, that is
+        // the answer (NaN written `NaN`, `true`/`false`).
+        const polars_text: ?[]const u8 = if (std.mem.eql(u8, jstr0(c, "engine"), "pandas") and listedId(&follow_polars_write, id)) (if (jget(c, "polars")) |p| p.string else null) else null;
+        const blank_lone = listedId(&lone_null_blank, id);
+        const want = if (blank_lone) try std.mem.replaceOwned(u8, a, jget(c, "expect").?.string, "\n\"\"\n", "\n\n") else if (std.mem.eql(u8, id, "write-csv-s2-esc")) "s\n\"q\\\"x\"\nplain\n" else (polars_text orelse jget(c, "expect").?.string);
         testing.expectEqualStrings(want, aw.written()) catch |e| {
             std.debug.print("case {s}\n", .{id});
             return e;

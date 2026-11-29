@@ -332,7 +332,10 @@ pub const WindowSpec = struct {
     mapping: Mapping = .group_to_rows,
 };
 
-const missing = keys.isMissing;
+/// polars (SPEC § Reference roles): only a null is missing; a NaN is a float value in every window.
+inline fn missing(v: Value) bool {
+    return keys.isMissingIn(v, false); // W3: nan_is_missing
+}
 
 /// The type an aggregate of a column of the width type `st` has (W11), where it is not the
 /// plain `aggOutType`'s: polars' table. `sum` of Int8, Int16, UInt8, UInt16 is Int64 and of
@@ -826,12 +829,6 @@ fn windowTyped(a: std.mem.Allocator, f: Frame, vi: usize, pidx: []const usize, o
     };
 }
 
-fn noNan(xs: []const f64) bool {
-    var bad = false;
-    for (xs) |x| bad = bad or x != x;
-    return !bad;
-}
-
 fn plainTyped(comptime T: type, c: fm.TypedColumn(T), n: usize) bool {
     if (c.values.len != n) return false;
     if (c.valid) |v| return v.len * 64 >= n;
@@ -912,7 +909,7 @@ fn runTyped(comptime T: type, a: std.mem.Allocator, c: fm.TypedColumn(T), part: 
             if (r.window == 0) return out.finish(); // every cell null
             const buf = try a.alloc(f64, @min(r.window, n));
             defer a.free(buf);
-            const clean = c.valid == null and (T != f64 or noNan(c.values));
+            const clean = c.valid == null;
             for (0..ng) |g| {
                 const idx: []const u32 = if (mem) |m| m.of(g) else &.{};
                 const cnt = if (mem != null) idx.len else n;
@@ -958,32 +955,29 @@ fn cumIntKernel(comptime contig: bool, comptime kind: std.meta.Tag(WindowOp), va
     }
 }
 
-/// The float `cum_*` branch of `computeOne`: a missing cell (null, NaN) is null and
-/// does not move the running value.
+/// The float `cum_*` branch of `computeOne`: a null cell is null and does not move the running value;
+/// a NaN is a value (polars): `cum_sum`/`cum_prod` carry it on, `cum_min`/`cum_max` ignore it (`@min`/`@max`).
 fn cumFloatKernel(comptime T: type, comptime contig: bool, comptime kind: std.meta.Tag(WindowOp), c: fm.TypedColumn(T), idx: []const u32, m: usize, out: *Out(f64)) void {
     var acc: f64 = 0;
     var have = false;
     var from: usize = 0;
     if (contig and T == f64 and c.valid == null and m > 0) {
-        // The run of numbers before the first NaN: no bit tests, the bitmap set at once.
-        if (c.values[0] == c.values[0]) {
-            acc = c.values[0];
-            have = true;
-            out.vals[0] = acc;
-            from = 1;
-            while (from < m) : (from += 1) {
-                const x = c.values[from];
-                if (x != x) break;
-                acc = switch (kind) {
-                    .cum_sum => acc + x,
-                    .cum_prod => acc * x,
-                    .cum_min => @min(acc, x),
-                    else => @max(acc, x),
-                };
-                out.vals[from] = acc;
-            }
-            out.markValid(0, from);
+        // No nulls: no bit tests, the bitmap set at once.
+        acc = c.values[0];
+        have = true;
+        out.vals[0] = acc;
+        from = 1;
+        while (from < m) : (from += 1) {
+            const x = c.values[from];
+            acc = switch (kind) {
+                .cum_sum => acc + x,
+                .cum_prod => acc * x,
+                .cum_min => @min(acc, x),
+                else => @max(acc, x),
+            };
+            out.vals[from] = acc;
         }
+        out.markValid(0, from);
     }
     for (from..m) |k| {
         const r = rowOf(contig, idx, k);
@@ -992,10 +986,6 @@ fn cumFloatKernel(comptime T: type, comptime contig: bool, comptime kind: std.me
             continue;
         }
         const x: f64 = if (T == f64) c.values[r] else @floatFromInt(c.values[r]);
-        if (x != x) {
-            out.putNull(r);
-            continue;
-        }
         acc = if (have) switch (kind) {
             .cum_sum => acc + x,
             .cum_prod => acc * x,
@@ -1043,7 +1033,6 @@ fn rollingKernel(comptime T: type, comptime contig: bool, c: fm.TypedColumn(T), 
                     const sr = rowOf(contig, ix, j);
                     if (!isV(cc.valid, sr)) continue;
                     const x: f64 = if (T == f64) cc.values[sr] else @floatFromInt(cc.values[sr]);
-                    if (x != x) continue;
                     if (sl) {
                         s += x;
                     } else bf[k] = x;
@@ -1122,7 +1111,7 @@ fn partitions(a: std.mem.Allocator, f: Frame, pidx: []const usize) Error!keys.Fa
     const rows = try verbs.keyRows(a, f, pidx);
     const pos = try a.alloc(usize, pidx.len);
     for (pos, 0..) |*p, i| p.* = i;
-    return keys.factorize(a, rows, pos, .as_null);
+    return keys.factorize(a, rows, pos, keys.nanMode(false)); // W3: nan_is_missing
 }
 
 /// `fill` in the column's type, if it stays the same value there.
@@ -1174,9 +1163,24 @@ fn transform(a: std.mem.Allocator, f: Frame, vi: usize, ids: []const u32, ng: us
     for (ids, out) |g, *o| o.* = r.get(g);
 }
 
+/// The cell as a number; null for a null (or a non-number). A NaN is a number: it propagates through the
+/// sums and means that see it (polars), where pandas skips it.
 fn numOrNull(v: Value) ?f64 {
-    const x = v.asFloat() orelse return null;
-    return if (std.math.isNan(x)) null else x;
+    return v.asFloat();
+}
+
+/// polars' total order on floats: a NaN is the greatest value and equals itself.
+fn ltTotal(x: f64, y: f64) bool {
+    if (std.math.isNan(x)) return false;
+    return std.math.isNan(y) or x < y;
+}
+
+fn eqTotal(x: f64, y: f64) bool {
+    return x == y or (std.math.isNan(x) and std.math.isNan(y));
+}
+
+fn nanLast(_: void, x: f64, y: f64) bool {
+    return ltTotal(x, y);
 }
 
 fn transformIntSum(a: std.mem.Allocator, vcol: ColumnData, fac: keys.Factors, out: []Value) Error!void {
@@ -1589,7 +1593,7 @@ fn expanding(a: std.mem.Allocator, cells: []const Value, func: WinFn, min_p: usi
         for (cells, out) |c, *o| {
             if (numOrNull(c)) |x| {
                 var j = k;
-                while (j > 0 and buf[j - 1] > x) : (j -= 1) buf[j] = buf[j - 1];
+                while (j > 0 and (buf[j - 1] > x or (std.math.isNan(buf[j - 1]) and !std.math.isNan(x)))) : (j -= 1) buf[j] = buf[j - 1];
                 buf[j] = x;
                 k += 1;
             }
@@ -1719,7 +1723,8 @@ fn ewm(cells: []const Value, times: []const ?i64, e: Ewm, out: []Value) Error!vo
             sum_w2 = 1;
             old_w = 1;
         }
-        if (mean == null or seen < @max(e.min_periods, 1)) {
+        // polars: a null input row has a null output (the state moves on), where pandas repeats the last value.
+        if (x == null or mean == null or seen < @max(e.min_periods, 1)) {
             o.* = .null;
             continue;
         }
@@ -1827,9 +1832,9 @@ fn rollingRank(a: std.mem.Allocator, cells: []const Value, times: []const ?i64, 
             const y = vy orelse continue;
             if (r.method == .dense) buf[nobs] = y;
             nobs += 1;
-            if (if (r.descending) y > x else y < x) {
+            if (if (r.descending) ltTotal(x, y) else ltTotal(y, x)) {
                 before += 1;
-            } else if (y == x) {
+            } else if (eqTotal(y, x)) {
                 ties += 1;
                 ties_earlier += @intFromBool(j < i);
             }
@@ -1845,13 +1850,13 @@ fn rollingRank(a: std.mem.Allocator, cells: []const Value, times: []const ?i64, 
                 // Distinct values ahead of x, and in all; the window sorted (the log
                 // factor `max_window_work` leaves out, as for `quantile`).
                 const vs = buf[0..nobs];
-                std.mem.sort(f64, vs, {}, std.sort.asc(f64));
+                std.mem.sort(f64, vs, {}, nanLast);
                 var distinct: usize = 0;
                 var ahead: usize = 0;
                 for (vs, 0..) |y, k| {
-                    if (k > 0 and y == vs[k - 1]) continue;
+                    if (k > 0 and eqTotal(y, vs[k - 1])) continue;
                     distinct += 1;
-                    if (if (r.descending) y > x else y < x) ahead += 1;
+                    if (if (r.descending) ltTotal(x, y) else ltTotal(y, x)) ahead += 1;
                 }
                 denom = @floatFromInt(distinct);
                 break :blk @floatFromInt(ahead + 1);

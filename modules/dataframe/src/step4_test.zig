@@ -277,9 +277,10 @@ test "rollingMap: windows, min_periods over present cells, center, partitions" {
         &.{ fl(1), .{ .text = "a" }, int(1) },   &.{ fl(2), .{ .text = "b" }, int(2) }, &.{ fl(3), .{ .text = "a" }, int(3) },
         &.{ fl(nan), .{ .text = "b" }, int(4) }, &.{ fl(5), .{ .text = "a" }, int(5) },
     });
-    // Window 3, min_periods 3: [1,2,3] -> 2; [2,3,NaN] and [3,NaN,5] have two present.
+    // Window 3, min_periods 3: [1,2,3] -> 2; [2,3,NaN] and [3,NaN,5] have three present (a NaN is a value, polars, SPEC
+    // § Reference roles; no vector): `spread` skips the NaN itself, so 1 and 2.
     const r = try df.rollingMap(a, f, .{ .col = "x", .out = .{ .name = "s" }, .window = 3 }, {}, spread);
-    try expectFloats(r, "s", &.{ null, null, 2, null, null });
+    try expectFloats(r, "s", &.{ null, null, 2, 1, 2 });
     // min_periods 2: [1,2] 1, [1,2,3] 2, [2,3,NaN] 1, [3,NaN,5] 2; the NaN is handed in.
     const r2 = try df.rollingMap(a, f, .{ .col = "x", .out = .{ .name = "s" }, .window = 3, .min_periods = 2 }, {}, spread);
     try expectFloats(r2, "s", &.{ null, 1, 2, 1, 2 });
@@ -499,10 +500,11 @@ test "rolling_rank: pandas doc examples, methods, descending, pct, missing cells
     const g = try st.mk(a, &.{.{ .name = "x", .type = .float }}, &.{
         &.{fl(1)}, &.{.null}, &.{fl(3)}, &.{fl(std.math.nan(f64))}, &.{fl(2)},
     });
-    // window 2, min_periods 1: [1] 1; null; [null,3] 1; NaN; [NaN,2] 1.
-    try expectFloats(try win(a, g, .{ .rolling_rank = .{ .window = 2, .min_periods = 1 } }), "r", &.{ 1, null, 1, null, 1 });
-    // expanding: [1] 1; null; [1,3] 2; NaN; [1,3,2] 2.
-    try expectFloats(try win(a, g, .{ .rolling_rank = .{ .window = null } }), "r", &.{ 1, null, 2, null, 2 });
+    // A NaN is a value, the greatest (polars, SPEC § Reference roles; no vector), derived by hand:
+    // window 2, min_periods 1: [1] 1; null; [null,3] 1; [3,NaN] NaN is 2nd; [NaN,2] 2 is 1st.
+    try expectFloats(try win(a, g, .{ .rolling_rank = .{ .window = 2, .min_periods = 1 } }), "r", &.{ 1, null, 1, 2, 1 });
+    // expanding: [1] 1; null; [1,3] 2; [1,3,NaN] NaN is 3rd; [1,3,NaN,2] 2 is 2nd.
+    try expectFloats(try win(a, g, .{ .rolling_rank = .{ .window = null } }), "r", &.{ 1, null, 2, 3, 2 });
 }
 
 test "rolling_corr and rolling_cov: two-pass values, pairwise-complete rows, ddof, partitions" {

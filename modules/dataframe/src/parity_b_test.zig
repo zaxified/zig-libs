@@ -199,7 +199,7 @@ test "readFwf: cells with commas and quotes survive, types and nulls go through 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const f = try df.readFwf(a, "t     n\n\"a,b\" NA\nx\"y   5\n", .{ .spec = .{ .widths = &.{ 6, 2 } }, .csv = .{ .types = &.{.{ .name = "n", .type = .float }} } });
+    const f = try df.readFwf(a, "t     n\n\"a,b\" NA\nx\"y   5\n", .{ .spec = .{ .widths = &.{ 6, 2 } }, .csv = .{ .types = &.{.{ .name = "n", .type = .float }}, .null_values = &df.pandas_na_values } }); // `NA` a null: pandas' list, explicit
     try testing.expectEqualStrings("\"a,b\"", f.cell(0, "t").?.text);
     try testing.expectEqualStrings("x\"y", f.cell(1, "t").?.text);
     try testing.expect(f.cell(0, "n").? == .null);

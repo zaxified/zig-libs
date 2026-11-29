@@ -213,17 +213,23 @@ test "frame filter: all rows kept shares, a NaN literal compares in polars' tota
     const f = try F(a, d);
     const k = try frame.filter(a, f, .{ .where = &.{} });
     try testing.expectEqual(f.data[0].float.values.ptr, k.data[0].float.values.ptr);
-    // A NaN is a value, the greatest, equal to itself (polars, SPEC § Reference roles): against a NaN
-    // literal `==`, `<=` and `>=` keep the NaN cell, `<` and `!=` keep the 1, `>` keeps nothing.
-    for (std.enums.values(sp.CmpOp)) |op| {
-        if (op == .is_null or op == .not_null) continue;
-        const p: sp.Predicate = .{ .col = "v", .op = op, .value = .{ .float = std.math.nan(f64) } };
-        const keep_one = op == .ne or op == .lt or op == .le;
-        const keep_nan = op == .eq or op == .le or op == .ge;
+    // A NaN is a value (polars, SPEC § Reference roles; no vector for the frame verb): the total order with NaN the greatest
+    // and equal to itself, derived by hand for the column [1, NaN] against a NaN literal. Rows kept per op:
+    const want = [_]struct { op: sp.CmpOp, rows: usize }{
+        .{ .op = .eq, .rows = 1 }, // NaN
+        .{ .op = .ne, .rows = 1 }, // 1
+        .{ .op = .lt, .rows = 1 }, // 1
+        .{ .op = .le, .rows = 2 },
+        .{ .op = .gt, .rows = 0 },
+        .{ .op = .ge, .rows = 1 }, // NaN
+        .{ .op = .is_null, .rows = 0 },
+        .{ .op = .not_null, .rows = 2 },
+    };
+    for (want) |w| {
+        const p: sp.Predicate = .{ .col = "v", .op = w.op, .value = .{ .float = std.math.nan(f64) } };
         for ([_]sp.FilterSpec{ .{ .where = &.{p} }, .{ .where = &.{p}, .mode = .any } }) |spec| {
             const got = try frame.filter(a, f, spec);
-            try testing.expectEqual(@as(usize, @intFromBool(keep_one)) + @intFromBool(keep_nan), got.len);
-            for (0..got.len) |ri| try testing.expectEqual(std.math.isNan(got.data[0].get(ri).float), keep_nan and !(keep_one and ri == 0));
+            try testing.expectEqual(w.rows, got.len);
         }
     }
 }

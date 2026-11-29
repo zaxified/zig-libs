@@ -188,7 +188,7 @@ test "nullCount, hasNulls, info, estimatedSize" {
     const n = try df.nullCount(a, f);
     try testing.expectEqual(@as(usize, 1), n.len);
     try expectCol(n, "i", &.{.{ .int = 1 }});
-    try expectCol(n, "f", &.{.{ .int = 2 }}); // null and NaN: the module's one rule
+    try expectCol(n, "f", &.{.{ .int = 1 }}); // the null only; a NaN is a value (polars, vector B-null_count_frame)
     try expectCol(n, "t", &.{.{ .int = 0 }});
     try testing.expect(df.hasNulls(f));
     const ok = try mk(a, &.{.{ .name = "x", .type = .int }}, &.{ &.{.{ .int = 1 }}, &.{.{ .int = 2 }}, &.{.{ .int = 3 }} });
@@ -198,7 +198,8 @@ test "nullCount, hasNulls, info, estimatedSize" {
     try testing.expectEqual(@as(usize, 3), i.len);
     try expectCol(i, "column", &.{ .{ .text = "i" }, .{ .text = "f" }, .{ .text = "t" } });
     try expectCol(i, "type", &.{ .{ .text = "int" }, .{ .text = "float" }, .{ .text = "text" } });
-    try expectCol(i, "non_null", &.{ .{ .int = 2 }, .{ .int = 1 }, .{ .int = 3 } });
+    // non_null counts the cells that are not null: the NaN of `f` is one (polars, vector B-null_count; SPEC § Reference roles).
+    try expectCol(i, "non_null", &.{ .{ .int = 2 }, .{ .int = 2 }, .{ .int = 3 } });
     // 3 ints + one bitmap word; 3 floats + a word; 4 offsets + 4 bytes.
     try expectCol(i, "bytes", &.{ .{ .int = 32 }, .{ .int = 32 }, .{ .int = 4 * @sizeOf(usize) + 4 } });
 }

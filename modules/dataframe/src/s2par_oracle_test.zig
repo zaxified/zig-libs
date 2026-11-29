@@ -41,6 +41,7 @@ const known = [_]Known{
     .{ .id = "fwf-zero-width", .cell = "names", .why = "as fwf-docs-noheader-nonames" },
     .{ .id = "fwf-blank-short", .cell = "dtype", .why = "an int column with a missing cell stays Int64 with a null here; pandas' default numpy backend turns it into float64 NaN (the cells equal numerically)" },
     .{ .id = "fwf-cjk", .cell = "dtype", .why = "as fwf-blank-short: a short line leaves a null in an int column" },
+    .{ .id = "fwf-na-default-pd", .why = "pandas' default NA list makes `NA` a null; the default here is polars' (the empty field only, SPEC § Reference roles): `NA` is text, the numeric column text. The polars twin of the case holds the text" },
     .{ .id = "fwf-na-default", .cell = "dtype", .why = "as fwf-blank-short: `NA` is a null in an int column" },
     .{ .id = "fwf-na-values", .cell = "dtype", .why = "as fwf-blank-short: a `na_values` cell is a null in an int column" },
     .{ .id = "fwf-past-end", .cell = "dtype", .why = "a column of nothing but empty cells is text here (`readCsv`'s rule for an all-null column); pandas types it float64 NaN" },

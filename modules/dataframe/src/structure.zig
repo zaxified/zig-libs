@@ -21,7 +21,6 @@ const Value = vm.Value;
 const ColumnData = fm.ColumnData;
 const Frame = fm.Frame;
 const Series = fm.Series;
-const isMissing = keys.isMissing;
 
 pub const StructureError = sp.ColumnsError || error{
     /// A row or column position past the end.

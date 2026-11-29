@@ -69,7 +69,8 @@ const known = [_]struct { id: []const u8, why: []const u8, always: bool = true }
     .{ .id = "peaks-inf-min", .why = "as peaks-asc-min" },
     .{ .id = "peaks-int-min", .why = "as peaks-asc-min" },
     .{ .id = "peaks-null_mid-min", .why = "as peaks-asc-min, at the first cell" },
-    .{ .id = "peaks-nan-", .why = "polars counts NaN as the greatest number, this module as missing (SPEC)" },
+    .{ .id = "peaks-nan-", .why = "polars counts NaN as the greatest number; the module does too now (SPEC § Reference roles), listed only where a case still differs", .always = false },
+    .{ .id = "nunique-skip-missing", .why = "pandas' dropna count drops the NaN; a NaN is a value (polars, A-n_unique-nanonly = 4), `count_missing = false` concerns null only", .always = false },
 };
 
 // ── json helpers ────────────────────────────────────────────────────────────
@@ -695,8 +696,15 @@ const Tally = struct {
     known_hit: usize = 0,
     shown: usize = 0,
     flip: usize = 0,
+    followed_polars: usize = 0,
 
     fn report(t: *Tally, id: []const u8, why: []const u8, c: J, other_ok: bool) void {
+        // The module follows polars (SPEC § Reference roles, 2026-11-29): a vector whose followed engine was pandas and whose
+        // `other` (polars) answer the module gives is in agreement with the reference, not a failure.
+        if (other_ok and std.mem.eql(u8, jstr(c, "engine"), "pandas")) {
+            t.followed_polars += 1;
+            return;
+        }
         t.failed += 1;
         if (other_ok) t.flip += 1;
         if (t.shown < 120) {

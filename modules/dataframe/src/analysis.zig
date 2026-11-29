@@ -20,7 +20,22 @@ const Value = vm.Value;
 const ColumnData = fm.ColumnData;
 const Frame = fm.Frame;
 const Series = fm.Series;
-const isMissing = keys.isMissing;
+/// polars (SPEC § Reference roles): only a null is missing here; a NaN is a float value.
+inline fn isMissing(v: Value) bool {
+    return keys.isMissingIn(v, false); // W3: nan_is_missing
+}
+
+/// A float cell holding NaN.
+inline fn isNanCell(v: Value) bool {
+    return v == .float and std.math.isNan(v.float);
+}
+
+/// Key equality as the polars verbs use it: a NaN equals a NaN (`Value.eql` says no), a null a null.
+fn sameKey(x: Value, y: Value) bool {
+    if (x == .null or y == .null) return x == .null and y == .null;
+    if (isNanCell(x) or isNanCell(y)) return isNanCell(x) and isNanCell(y);
+    return x.eql(y);
+}
 
 pub const AnalysisError = sp.ColumnsError || error{
     /// `qcut` edges that repeat with `duplicates = .raise`, or no values to cut.
@@ -178,7 +193,7 @@ pub fn horizontal(a: std.mem.Allocator, f: Frame, spec: HorizontalSpec) Error!Fr
         for (idxs) |ci| {
             const v = f.columnAt(ci).get(ri);
             if (spec.func == .all or spec.func == .any or spec.func == .count) {
-                if (isMissing(v)) {
+                if (keys.isMissingIn(v, false)) { // W3: nan_is_missing
                     missing += 1;
                     continue;
                 }
@@ -187,7 +202,8 @@ pub fn horizontal(a: std.mem.Allocator, f: Frame, spec: HorizontalSpec) Error!Fr
                 if (tv) t_seen = true else f_seen = true;
                 continue;
             }
-            if (isMissing(v) or v.asFloat() == null) {
+            // polars: a NaN is a value; `sum`/`mean` carry it, `min`/`max` pass over it unless nothing else is there.
+            if (keys.isMissingIn(v, false) or v.asFloat() == null) { // W3: nan_is_missing
                 missing += 1;
                 continue;
             }
@@ -203,7 +219,7 @@ pub fn horizontal(a: std.mem.Allocator, f: Frame, spec: HorizontalSpec) Error!Fr
                     fsum += v.asFloat().?;
                 },
                 .min => best = if (best == .null or v.order(best) == .lt) v else best,
-                .max => best = if (best == .null or v.order(best) == .gt) v else best,
+                .max => best = if (best == .null or (isNanCell(best) and !isNanCell(v)) or (!isNanCell(v) and v.order(best) == .gt)) v else best,
                 else => unreachable, // the branch above took the boolean ones
             }
         }
@@ -408,8 +424,10 @@ fn fillNullImpl(a: std.mem.Allocator, f: Frame, spec: FillNullSpec, typed: bool)
                                 best = c;
                                 continue;
                             }
+                            // polars: `min`/`max` pass over a NaN unless nothing else is there.
                             const o = c.order(best);
-                            if ((spec.strategy == .min and o == .lt) or (spec.strategy == .max and o == .gt)) best = c;
+                            if (spec.strategy == .min and o == .lt) best = c;
+                            if (spec.strategy == .max and (isNanCell(best) or (!isNanCell(c) and o == .gt))) best = c;
                         }
                         break :blk best;
                     },
@@ -488,31 +506,25 @@ fn fillAcross(a: std.mem.Allocator, f: Frame, idxs: []const usize, spec: FillNul
 const FillResult = union(enum) { unchanged, filled: ColumnData };
 
 /// `forward` / `backward` over a plain int or float column, on the array and its bits:
-/// the cells the cell path ends with. A missing cell (null, NaN) takes the last present
-/// value if within `limit` rows of it; one it does not fill stays what it was (a null stays
-/// null, a NaN stays NaN). null when the storage is not a plain array of `n` cells.
+/// the cells the cell path ends with. A null cell takes the last present value if within
+/// `limit` rows of it (a NaN is a value, polars: it is carried forward like any other); one
+/// it does not fill stays null. null when the storage is not a plain array of `n` cells.
 fn fillDirTyped(comptime T: type, a: std.mem.Allocator, c: fm.TypedColumn(T), n: usize, forward: bool, limit: usize) Error!?FillResult {
     if (c.values.len != n) return null;
     if (c.valid) |v| if (v.len * 64 < n) return null;
     const words = (n + 63) / 64;
-    // Anything missing? A clear bit is, and so is a NaN.
+    // Anything missing? A clear bit is (a NaN is a value, polars).
     const valid: []const u64 = c.valid orelse &.{};
     var set: usize = n;
     if (c.valid != null) {
         set = 0;
         for (valid[0..words], 0..) |w, wi| set += @popCount(w & lastMask(n, wi));
     }
-    if (set == n and (T == i64 or !hasNan(c.values))) return .unchanged;
+    if (set == n) return .unchanged;
     const all_set = try a.alloc(u64, if (c.valid == null) words else 0);
     if (c.valid == null) @memset(all_set, ~@as(u64, 0));
     const src_bits = if (c.valid != null) valid[0..words] else all_set;
     return if (forward) try fillWords(T, true, a, c.values, src_bits, n, limit) else try fillWords(T, false, a, c.values, src_bits, n, limit);
-}
-
-fn hasNan(xs: []const f64) bool {
-    var bad = false;
-    for (xs) |x| bad = bad or x != x;
-    return bad;
 }
 
 /// The bits of word `wi` that name rows below `n`.
@@ -522,7 +534,7 @@ fn lastMask(n: usize, wi: usize) u64 {
 }
 
 /// `fillDirTyped`, a word of validity bits at a time: a word with no null (and no NaN)
-/// is copied whole.
+/// is copied whole (a NaN is a value that is carried on).
 fn fillWords(comptime T: type, comptime forward: bool, a: std.mem.Allocator, values: []const T, valid: []const u64, n: usize, limit: usize) Error!FillResult {
     const words = valid.len;
     const vals = try a.alloc(T, n);
@@ -537,7 +549,7 @@ fn fillWords(comptime T: type, comptime forward: bool, a: std.mem.Allocator, val
         const cnt = @min(64, n - base);
         const mask = lastMask(n, wi);
         const w = valid[wi];
-        if (w & mask == mask and (T == i64 or !hasNan(values[base..][0..cnt]))) {
+        if (w & mask == mask) {
             @memcpy(vals[base..][0..cnt], values[base..][0..cnt]);
             last = values[if (forward) base + cnt - 1 else base];
             have = true;
@@ -549,7 +561,7 @@ fn fillWords(comptime T: type, comptime forward: bool, a: std.mem.Allocator, val
             const bi = if (forward) b else cnt - 1 - b;
             const i = base + bi;
             const x = values[i];
-            if ((w >> @as(u6, @intCast(bi))) & 1 == 1 and !(T == f64 and x != x)) {
+            if ((w >> @as(u6, @intCast(bi))) & 1 == 1) {
                 vals[i] = x;
                 last = x;
                 have = true;
@@ -593,15 +605,15 @@ pub fn replaceStrict(a: std.mem.Allocator, f: Frame, spec: ReplaceStrictSpec) Er
         const v = col.get(ri);
         var hit: ?Value = null;
         for (spec.pairs) |p| {
-            const both_missing = isMissing(v) and isMissing(p.from);
-            if (both_missing or (!isMissing(v) and v.eql(p.from))) {
+            // polars: a NaN key matches a NaN cell only, a null key a null cell only.
+            if (sameKey(v, p.from)) {
                 hit = p.to;
                 break;
             }
         }
         if (hit) |h| {
             o.* = h;
-        } else if (isMissing(v)) {
+        } else if (v == .null and spec.default == null) {
             o.* = .null;
         } else {
             o.* = spec.default orelse return error.Unmatched;
@@ -680,14 +692,10 @@ pub fn searchSorted(s: Series, v: Value, side: SearchSide) usize {
 }
 
 /// The first row whose cell equals `v` by key equality, null when none (polars
-/// `index_of`; a missing `v` finds the first missing cell).
+/// `index_of`; a null `v` finds the first null cell, a NaN `v` the first NaN).
 pub fn indexOf(s: Series, v: Value) ?usize {
-    const vm_ = isMissing(v);
     for (0..s.len) |ri| {
-        const c = s.get(ri);
-        if (vm_) {
-            if (isMissing(c)) return ri;
-        } else if (!isMissing(c) and c.eql(v)) return ri;
+        if (sameKey(s.get(ri), v)) return ri;
     }
     return null;
 }
@@ -969,7 +977,8 @@ pub fn qcutEdges(a: std.mem.Allocator, f: Frame, spec: QcutSpec) (Error || more.
     for (0..f.len) |ri| {
         const v = col.get(ri);
         if (isMissing(v)) continue;
-        if (v.asFloat()) |x| try vals.append(a, x);
+        // polars: the edges are quantiles of the numbers; a NaN takes no part (vector F-qcut-mixed: "(-inf, 2]").
+        if (v.asFloat()) |x| if (!std.math.isNan(x)) try vals.append(a, x);
     }
     if (vals.items.len == 0) return error.BadEdges;
     // Sorted once, each edge then read by index: a selection per edge was

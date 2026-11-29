@@ -232,7 +232,7 @@ test "duration: ts - ts, ts + dur, total_*, cast, writers and reader" {
     const only = try df.select(a, m, &.{"x"});
     var cb: std.Io.Writer.Allocating = .init(a);
     try df.writeCsv(a, &cb.writer, only, .{});
-    try testing.expectEqualStrings("x\nPT97200S\n-PT97200S\n\"\"\n", cb.written()); // a lone null field is `""`
+    try testing.expectEqualStrings("x\nPT97200S\n-PT97200S\n\n", cb.written()); // a lone null field is an empty line (polars, vector IO-write_csv_float_only)
     var jb: std.Io.Writer.Allocating = .init(a);
     try df.writeJson(&jb.writer, only, .records);
     try testing.expectEqualStrings("[{\"x\":\"PT97200S\"},{\"x\":\"-PT97200S\"},{\"x\":null}]", jb.written());

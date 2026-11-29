@@ -142,8 +142,9 @@ pub const CsvReadOptions = struct {
     /// `dtype=CategoricalDtype(categories, ordered)`): the dictionary is the list, in its order,
     /// and a value outside it is `error.BadValue`. Applied after `types`.
     enums: []const catfn.EnumDecl = &.{},
-    /// Cells equal to one of these (before any trimming) are null. The default is pandas'.
-    null_values: []const []const u8 = &pandas_na_values,
+    /// Cells equal to one of these (before any trimming) are null. The default is polars': the empty
+    /// field only (SPEC § Reference roles); `pandas_na_values` is pandas' list, `NaN` among them.
+    null_values: []const []const u8 = &polars_na_values,
     /// Off: every column is text (pandas `dtype=str`, polars `infer_schema=False`).
     infer_types: bool = true,
     /// A column of ISO dates becomes `.date`, of ISO instants `.timestamp` (pandas
@@ -500,6 +501,18 @@ fn isIsoDate(s: []const u8) bool {
     return s.len == 10 and value.parseIsoDate(s) != null;
 }
 
+/// Whether a token that has the float grammar is a number to INFER a column from. polars infers a float
+/// column only from digits and the spellings `NaN`, `inf` and `-inf` (`nan`, `NAN`, `-nan`, `Infinity`
+/// make the column text); a column DECLARED float takes every spelling the grammar has.
+fn inferredFloat(t: []const u8) bool {
+    if (t.len == 0) return false;
+    const c = t[0];
+    if (c == '.' or (c >= '0' and c <= '9')) return true;
+    if ((c == '+' or c == '-') and t.len > 1 and (t[1] == '.' or (t[1] >= '0' and t[1] <= '9'))) return true;
+    // polars: `NaN`, and `inf` with a sign or none (`+inf` too, vector read-infer-inf2); `nan`, `-nan`, `Infinity` are text.
+    return std.mem.eql(u8, t, "NaN") or std.mem.eql(u8, t, "inf") or std.mem.eql(u8, t, "-inf") or std.mem.eql(u8, t, "+inf");
+}
+
 /// The set of types a non-null token can be read as.
 fn kindsOf(s: []const u8, parse_dates: bool) u8 {
     const t = textio.trimBlank(s);
@@ -510,7 +523,7 @@ fn kindsOf(s: []const u8, parse_dates: bool) u8 {
     if (textio.isIntGrammar(t)) {
         // An integer that does not fit i64 is text: a float would lose its digits.
         if (std.fmt.parseInt(i64, t, 10)) |_| m |= k_int | k_float else |_| {}
-    } else if (textio.isFloatGrammar(t) and textio.parseFloatToken(t) != null) {
+    } else if (textio.isFloatGrammar(t) and textio.parseFloatToken(t) != null and inferredFloat(t)) {
         // The same parse pass 2 makes, so an inferred float column never ends in BadValue.
         m |= k_float;
     }
@@ -574,7 +587,7 @@ fn floatOnly(t: []const u8) ?f64 {
         // here it is at most 15 digits, so it fits): the caller has already ruled it out.
         if (std.mem.findScalar(u8, t, '.') != null) return v;
     }
-    if (textio.isIntGrammar(t) or !textio.isFloatGrammar(t)) return null;
+    if (textio.isIntGrammar(t) or !textio.isFloatGrammar(t) or !inferredFloat(t)) return null;
     return textio.parseFloatToken(t);
 }
 
@@ -1407,13 +1420,13 @@ pub const CsvWriteOptions = struct {
     delimiter: u8 = ',',
     quote: u8 = '"',
     header: bool = true,
-    /// What a null cell, and a NaN, is written as (pandas `na_rep`, polars `null_value`).
+    /// What a null cell is written as (polars `null_value`, pandas `na_rep`); a NaN is written `NaN`.
     null_text: []const u8 = "",
     quote_style: CsvQuote = .necessary,
     /// pandas ends a line with LF on Linux, and so does polars; RFC 4180 says CRLF.
     line_terminator: csvstream.LineTerminator = .lf,
-    true_text: []const u8 = "True",
-    false_text: []const u8 = "False",
+    true_text: []const u8 = "true",
+    false_text: []const u8 = "false",
     /// Fixed fractional digits for floats (pandas `float_format="%.Nf"`, polars
     /// `float_precision`; at most 22, more is 22); `null`: the shortest digits that read back exactly.
     float_precision: ?u8 = null,
@@ -1516,13 +1529,13 @@ pub fn writeCsv(a: std.mem.Allocator, w: *std.Io.Writer, f: Frame, opts: CsvWrit
         .crlf => "\r\n",
         .lf => "\n",
     };
-    const single = sel.len == 1;
     if (opts.header) {
         for (sel, 0..) |fi, i| {
             const c = f.columns[fi];
             if (i != 0) try w.writeByte(opts.delimiter);
             const comment_like = i == 0 and opts.comment != 0 and opts.quote != 0 and c.name.len != 0 and c.name[0] == opts.comment and opts.quote_style != .never;
-            if (single and c.name.len == 0) try csvstream.writeFieldQuoted(w, "", base) else try csvstream.writeField(w, c.name, if (opts.quote_style == .non_numeric or comment_like) always else base);
+            // polars quotes an empty column name
+            if (c.name.len == 0) try csvstream.writeFieldQuoted(w, "", base) else try csvstream.writeField(w, c.name, if (opts.quote_style == .non_numeric or comment_like) always else base);
         }
         try w.writeAll(term);
     }
@@ -1573,7 +1586,10 @@ pub fn writeCsv(a: std.mem.Allocator, w: *std.Io.Writer, f: Frame, opts: CsvWrit
                 break :blk t;
             } else switch (v) {
                 .null => opts.null_text,
-                .bool => |b| if (b) opts.true_text else opts.false_text,
+                .bool => |b| blk: {
+                    text_like = true; // polars' `non_numeric` quotes a Boolean (pandas leaves it bare)
+                    break :blk if (b) opts.true_text else opts.false_text;
+                },
                 .int => |i| if (c.type == .timestamp) blk: {
                     text_like = true;
                     break :blk textio.formatStampZoned(&sb, i, stamp_cols[ci], stamp_zones[ci]);
@@ -1592,7 +1608,7 @@ pub fn writeCsv(a: std.mem.Allocator, w: *std.Io.Writer, f: Frame, opts: CsvWrit
                     break :blk ub[0..t.len];
                 } else std.fmt.bufPrint(&nb, "{d}", .{i}) catch unreachable,
                 .float => |x| if (std.math.isNan(x))
-                    opts.null_text
+                    "NaN" // polars: a NaN is a value and is written as one; `null_text` is for the null only
                 else if (std.math.isInf(x))
                     (if (x > 0) "inf" else "-inf")
                 else if (opts.float_scientific) |sci|
@@ -1635,9 +1651,9 @@ pub fn writeCsv(a: std.mem.Allocator, w: *std.Io.Writer, f: Frame, opts: CsvWrit
                 };
                 s = copy;
             }
-            const missing = v == .null or (v == .float and std.math.isNan(v.float));
-            if (missing) {
-                if (single and s.len == 0) try csvstream.writeFieldQuoted(w, "", base) else try csvstream.writeField(w, s, base);
+            if (v == .null) {
+                // polars writes the null text as it is, an empty line for a one-column frame too.
+                try csvstream.writeField(w, s, base);
             } else if (is_text_value and s.len == 0) {
                 try csvstream.writeFieldQuoted(w, "", base);
             } else if (ci == 0 and opts.comment != 0 and opts.quote != 0 and s.len != 0 and s[0] == opts.comment and opts.quote_style != .never) {

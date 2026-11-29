@@ -118,7 +118,7 @@ fn expectAgree(a: std.mem.Allocator, d: Rows) !void {
         for (0..d.rows.len) |r| {
             try testing.expect(sameCell(d.rows[r][ci], s.get(r)));
             const v = s.get(r);
-            nulls += @intFromBool(v == .null or (v == .float and std.math.isNan(v.float)));
+            nulls += @intFromBool(v == .null); // a NaN is a value (polars, SPEC § Reference roles)
         }
         try testing.expectEqual(nulls, s.nullCount());
         try testing.expectEqual(Value.null, s.get(f.len));
@@ -181,8 +181,8 @@ test "Frame: a null is not an empty string, nor NaN, nor zero" {
     try testing.expectEqual(@as(i64, 0), f.cell(0, "i").?.int);
     try testing.expect(f.cell(1, "i").? == .null);
     try testing.expectEqual(@as(?[]const u8, null), f.column("t").?.text.at(1));
-    // NaN counts as missing in a `Series`, as it does in every verb.
-    try testing.expectEqual(@as(usize, 2), f.series("f").?.nullCount());
+    // A NaN is a value, not a null (polars null_count, vector B-null_count; SPEC § Reference roles).
+    try testing.expectEqual(@as(usize, 1), f.series("f").?.nullCount());
     try testing.expectEqual(@as(usize, 1), f.series("t").?.nullCount());
 }
 
