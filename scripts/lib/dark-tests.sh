@@ -79,7 +79,10 @@
 # with `--summary <file>`. That mode reads a log and runs nothing, so the check
 # costs milliseconds. The default mode (build it myself) exists for running this
 # by hand and for `zig build check-dark-tests`; it is honest work, not a cache
-# hit, and it is deliberately NOT what the gate invokes.
+# hit, and it is deliberately NOT what the gate invokes. It passes `-Dfresh-run`
+# like `scripts/test.sh` does: without it a repeat run under Zig 0.17 prints
+# `run test <m> cached` with no count, and the module reads as DARK, 0 ran
+# (seen 2026-11-29 on a module whose 9 tests all ran fresh).
 #
 #   usage:
 #     scripts/lib/dark-tests.sh [module...]              build + check (default: all)
@@ -174,17 +177,17 @@ if [[ -z "$summary_file" ]]; then
     summary_file="$(mktemp)"
     trap 'rm -f "$summary_file"' EXIT
     if [[ ${#plain[@]} -gt 0 ]]; then
-        "$SCRIPT_DIR/capped" zig build "${plain[@]}" --summary all >>"$summary_file" 2>&1
+        "$SCRIPT_DIR/capped" zig build "${plain[@]}" -Dfresh-run --summary all >>"$summary_file" 2>&1
     fi
     if [[ ${#loopback[@]} -gt 0 ]]; then
         netns_run_prefix || exit 1
-        "$SCRIPT_DIR/capped" "${NETNS_RUN[@]}" zig build "${loopback[@]}" --summary all >>"$summary_file" 2>&1
+        "$SCRIPT_DIR/capped" "${NETNS_RUN[@]}" zig build "${loopback[@]}" -Dfresh-run --summary all >>"$summary_file" 2>&1
     fi
     if [[ ${#netns[@]} -gt 0 ]]; then
         if command -v unshare >/dev/null 2>&1 && unshare -rn true >/dev/null 2>&1; then
-            "$SCRIPT_DIR/capped" unshare -rn zig build "${netns[@]}" --summary all >>"$summary_file" 2>&1
+            "$SCRIPT_DIR/capped" unshare -rn zig build "${netns[@]}" -Dfresh-run --summary all >>"$summary_file" 2>&1
         else
-            "$SCRIPT_DIR/capped" zig build "${netns[@]}" --summary all >>"$summary_file" 2>&1
+            "$SCRIPT_DIR/capped" zig build "${netns[@]}" -Dfresh-run --summary all >>"$summary_file" 2>&1
         fi
     fi
     # One invocation per module, for the reason spelled out in test.sh's
@@ -194,7 +197,7 @@ if [[ -z "$summary_file" ]]; then
     # true without anyone noticing.
     if [[ ${#live[@]} -gt 0 ]]; then
         for t in "${live[@]}"; do
-            "$SCRIPT_DIR/capped" zig build "$t" --summary all >>"$summary_file" 2>&1
+            "$SCRIPT_DIR/capped" zig build "$t" -Dfresh-run --summary all >>"$summary_file" 2>&1
         done
     fi
 fi
