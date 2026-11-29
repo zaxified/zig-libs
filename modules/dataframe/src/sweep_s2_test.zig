@@ -29,7 +29,9 @@ test "a header of wide columns over blank lines does not reserve rows x columns 
     // One real row, then thousands of blank lines: `lines + 1` rows were reserved for each column.
     for (0..w) |_| try csv.append(a, '\n');
     const before = arena.queryCapacity();
-    const f = try df.readCsv(a, csv.items, .{});
+    // `skip_blank_lines` (pandas): under the default (polars) each blank line is a real row of nulls,
+    // 3001 rows x 3000 columns that the cell cap, not the reservation, bounds.
+    const f = try df.readCsv(a, csv.items, .{ .skip_blank_lines = true });
     try testing.expectEqual(@as(usize, 1), f.len);
     try testing.expectEqual(@as(usize, w), f.columns.len);
     try testing.expectEqual(@as(i64, 1), f.cell(0, "c7").?.int);

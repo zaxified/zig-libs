@@ -644,6 +644,7 @@ test {
     _ = csvchunk;
     _ = ndjsonchunk;
     _ = @import("s2w9_test.zig");
+    _ = @import("blank_lines_test.zig");
     _ = @import("s2w9_oracle_test.zig");
     _ = @import("s2w10_test.zig");
     _ = @import("s2w10_oracle_test.zig");

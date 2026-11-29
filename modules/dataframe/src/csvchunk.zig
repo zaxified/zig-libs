@@ -123,6 +123,10 @@ pub const CsvChunkReader = struct {
     pending: ?[]const u8 = null,
     pending_line: u64 = 0,
     pending_unbalanced: bool = false,
+    /// Empty lines that start a header-less file: null rows ahead of `pending` (polars), and the
+    /// input line of the first.
+    lead_blanks: usize = 0,
+    lead_line: u64 = 0,
     /// Scratch for a re-encoded record.
     enc: std.ArrayList(u8) = .empty,
     skip_left: usize = 0,
@@ -530,7 +534,11 @@ pub const CsvChunkReader = struct {
         while (true) {
             var rec: Rec = undefined;
             var unbalanced = false;
-            if (s.pending) |p| {
+            if (s.lead_blanks > 0) {
+                s.lead_blanks -= 1;
+                rec = .{ .bytes = "", .line = s.lead_line, .unbalanced = false };
+                s.lead_line +|= 1;
+            } else if (s.pending) |p| {
                 s.pending = null;
                 unbalanced = s.pending_unbalanced;
                 rec = .{ .bytes = p, .line = s.pending_line, .unbalanced = unbalanced };
@@ -564,8 +572,23 @@ pub const CsvChunkReader = struct {
 
     fn begin(s: *CsvChunkReader) ChunkError!void {
         if (s.started) return;
-        for (0..s.opts.skip_rows) |_| _ = (try s.nextRecord()) orelse return error.EmptyInput;
-        const rec = (try s.nextRecord()) orelse return error.EmptyInput;
+        const keep_blank = !s.opts.skip_blank_lines;
+        // As `readCsv`: empty lines before a header are no records, `skip_rows` counts what follows.
+        var first = (try s.nextRecord()) orelse return error.EmptyInput;
+        if (keep_blank and s.opts.has_header) {
+            while (first.bytes.len == 0) first = (try s.nextRecord()) orelse return error.EmptyInput;
+        }
+        for (0..s.opts.skip_rows) |_| first = (try s.nextRecord()) orelse return error.EmptyInput;
+        var rec = first;
+        // A header-less file may start with empty lines: null rows, the width is the first
+        // non-empty record's (polars). An empty header line (after `skip_rows`) is `EmptyInput`.
+        if (keep_blank and rec.bytes.len == 0) {
+            if (s.opts.has_header) return error.EmptyInput;
+            s.lead_blanks = 1;
+            s.lead_line = rec.line_number;
+            rec = (try s.nextRecord()) orelse return error.EmptyInput;
+            while (rec.bytes.len == 0) : (s.lead_blanks += 1) rec = (try s.nextRecord()) orelse return error.EmptyInput;
+        }
         if (s.opts.has_header and rec.bytes.len > s.opts.max_bytes) return error.InputTooLarge;
         s.width = csvstream.countFieldsOpts(rec.bytes, s.opts.delimiter, s.opts.quote, csvio.recordSplitOptions(&s.opts));
         if (s.width > s.opts.max_columns) return error.TooManyColumns;

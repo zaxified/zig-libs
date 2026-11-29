@@ -140,8 +140,8 @@ test "readCsv: skipinitialspace, skipfooter, skip_rows_after_header, row index" 
     // More footer than rows: nothing is left.
     const k = try df.readCsv(a, "a\n1\n2\n", .{ .skipfooter = 5 });
     try testing.expectEqual(@as(usize, 0), k.len);
-    // Comments and blank lines are not records.
-    const c = try df.readCsv(a, "a\n1\n#x\n\n2\n3\n", .{ .comment = '#', .skipfooter = 1 });
+    // Comments are not records; an empty line is (polars' reading), unless `skip_blank_lines` (pandas').
+    const c = try df.readCsv(a, "a\n1\n#x\n\n2\n3\n", .{ .comment = '#', .skipfooter = 1, .skip_blank_lines = true });
     try testing.expectEqual(@as(usize, 2), c.len);
     // No header: the first data row is skipped too.
     const nh = try df.readCsv(a, "1\n2\n3\n", .{ .has_header = false, .skip_rows_after_header = 1 });

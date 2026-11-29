@@ -210,7 +210,7 @@ pub const CsvReadOptions = struct {
     /// `skipinitialspace`, csvstream's `Trim.leading`).
     skipinitialspace: bool = false,
     /// Rows dropped at the end of the data (pandas `skipfooter`; counted in records,
-    /// comments and blank lines not among them).
+    /// comments not among them; empty lines are, unless `skip_blank_lines`).
     skipfooter: usize = 0,
     /// Data rows dropped right after the header (polars `skip_rows_after_header`).
     skip_rows_after_header: usize = 0,
@@ -233,9 +233,20 @@ pub const CsvReadOptions = struct {
     escape_char: u8 = 0,
     /// A doubled quote inside a quoted field is one quote (pandas `doublequote`; off needs `escape_char`).
     double_quote: bool = true,
+    /// Off (polars' reading, the default): an empty line after the header is a row of nulls, in a
+    /// one-column file and in a wide one (`a\n1\n\n2\n` has three rows; so does a trailing blank
+    /// line, but the single `\n` that ends the last record is no row). Empty lines before the
+    /// header are skipped, and with `has_header = false` a leading one is a null row. On: empty
+    /// lines are dropped wherever they are (pandas `skip_blank_lines=True`, its default). A line of
+    /// blanks is no empty line in either reading. Comment lines are skipped in both.
+    skip_blank_lines: bool = false,
 };
 
 // ── the record scanner both passes share ────────────────────────────────────
+
+fn blankLines(opts: *const CsvReadOptions) csvstream.BlankLines {
+    return if (opts.skip_blank_lines) .skip else .as_record;
+}
 
 /// The record scanner configuration `readCsv` cuts records with (null: quoting is off,
 /// so every newline ends a record). Shared with `csvchunk.zig`, whose stream reader must
@@ -248,6 +259,7 @@ pub fn recordSpanConfig(opts: *const CsvReadOptions) ?csvstream.SpanConfig {
         .max_quoted_lines = opts.max_quoted_lines orelse
             if (opts.strict_quotes) std.math.maxInt(usize) else csvstream.default_max_quoted_lines,
         .comment = opts.comment,
+        .blank_lines = blankLines(opts),
         .escape = opts.escape_char,
         .double_quote = opts.double_quote,
         .trim = if (opts.skipinitialspace) .leading else .none,
@@ -257,7 +269,7 @@ pub fn recordSpanConfig(opts: *const CsvReadOptions) ?csvstream.SpanConfig {
 /// The record iterator over `bytes` (BOM already stripped) that both passes of `readCsv` use.
 pub fn recordIterator(bytes: []const u8, opts: *const CsvReadOptions) csvstream.LineIterator {
     if (recordSpanConfig(opts)) |cfg| return csvstream.LineIterator.initSpan(bytes, opts.quote, 0, cfg);
-    return csvstream.LineIterator.initOpts(bytes, 0, .{ .quote = 0, .comment = opts.comment });
+    return csvstream.LineIterator.initOpts(bytes, 0, .{ .quote = 0, .comment = opts.comment, .blank_lines = blankLines(opts) });
 }
 
 /// The field split options `readCsv` reads records with.
@@ -301,6 +313,15 @@ const Scanner = struct {
     fn open(a: std.mem.Allocator, bytes_in: []const u8, opts: *const CsvReadOptions) CsvReadError!Scanner {
         const bytes = csvstream.stripBom(bytes_in);
         var it = recordIterator(bytes, opts);
+        // Empty lines before a header are no records (polars); `skip_rows` counts what follows.
+        if (opts.has_header and !opts.skip_blank_lines) {
+            while (true) {
+                var c = it;
+                const r = c.next() orelse break;
+                if (r.bytes.len != 0) break;
+                it = c;
+            }
+        }
         for (0..opts.skip_rows) |_| _ = it.next() orelse return error.EmptyInput;
         var s: Scanner = .{ .it = it, .opts = opts, .scratch = std.heap.ArenaAllocator.init(a), .skip_left = opts.skip_rows_after_header };
         if (opts.skipfooter > 0) {
@@ -334,12 +355,25 @@ const Scanner = struct {
     /// Reads the header (or, without one, the first row) and fixes the width.
     fn header(s: *Scanner, a: std.mem.Allocator) CsvReadError![]const []const u8 {
         const rec = s.it.next() orelse return error.EmptyInput;
-        const width = csvstream.countFieldsOpts(rec.bytes, s.opts.delimiter, s.opts.quote, splitOpts(s.opts));
+        // The width is the first non-empty record's: a header-less file may start with empty
+        // lines, which are null rows (polars); an empty header line (after `skip_rows`) is none.
+        var wrec = rec;
+        if (rec.bytes.len == 0 and !s.opts.skip_blank_lines) {
+            if (s.opts.has_header) return error.EmptyInput;
+            var c = s.it;
+            while (c.next()) |r| {
+                if (r.bytes.len != 0) {
+                    wrec = r;
+                    break;
+                }
+            } else return error.EmptyInput;
+        }
+        const width = csvstream.countFieldsOpts(wrec.bytes, s.opts.delimiter, s.opts.quote, splitOpts(s.opts));
         if (width > s.opts.max_columns) return error.TooManyColumns;
         s.width = width;
         s.buf = try a.alloc([]const u8, width + 1);
         // The split and the count agree; if they ever did not, the split is what rows get.
-        s.width = try s.record(rec, s.buf);
+        s.width = try s.record(wrec, s.buf);
         if (!s.opts.has_header) {
             s.pending = rec;
             return &.{};

@@ -71,7 +71,7 @@ position.
   `toMarkdown`, `toHtml` (pandas `to_html`) and `glimpse` (polars). `readCsv` also takes
   `thousands`, `decimal`, `true_values`/`false_values`, per-column null markers, `na_filter`,
   `skipinitialspace`, `skipfooter`, `skip_rows_after_header`, a row index column, `on_bad_lines`,
-  `date_format`, `escape_char`. `SPEC.md` § Input and output.
+  `date_format`, `escape_char`, `skip_blank_lines` (an empty line is a row of nulls, as polars; true drops it, as pandas). `SPEC.md` § Input and output.
 - **Column types:** int, float, bool, text, decimal, date, timestamp (optionally carrying an
   IANA zone, `Column.time_zone`; `convert_time_zone`/`replace_time_zone` in `Expr`), duration,
   time of day, categorical (dictionary-encoded, optionally ordered), binary, list, struct and

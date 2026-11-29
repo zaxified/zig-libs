@@ -21,10 +21,11 @@ fn jget(o: J, k: []const u8) ?J {
 }
 
 /// Cases whose followed engine was pandas where the module follows polars now (SPEC § Reference roles, 2026-11-29): the vector's
-/// `polars` answer is the expectation. The other pandas-followed cases stay (float spelling, timestamps, blanks, `+1`, names...).
+/// `polars` answer is the expectation. The other pandas-followed cases stay (float spelling, timestamps, `+1`, names...).
 const follow_polars_read = [_][]const u8{
-    "read-infer-infinity",   "read-infer-infinityneg", "read-infer-infupper",  "read-infer-nan1",      "read-infer-nulls",
-    "read-infer-nulls_each", "read-infer-allnull",     "read-infer-nacolumns", "read-infer-quoted_na",
+    "read-infer-infinity",          "read-infer-infinityneg", "read-infer-infupper",  "read-infer-nan1",      "read-infer-nulls",
+    "read-infer-nulls_each",        "read-infer-allnull",     "read-infer-nacolumns", "read-infer-quoted_na", "read-struct-blank",
+    "read-struct-single_col_blank",
 };
 const follow_polars_write = [_][]const u8{
     "write-csv-float_nan_inf", "write-csv-float_null", "write-csv-bools", "write-csv-bools_null",  "write-csv-single_null",
@@ -56,16 +57,6 @@ const read_ours = [_]struct { id: []const u8, why: []const u8 }{
     .{ .id = "read-infer-u64", .why = "18446744073709551615 does not fit i64: text here (pandas uint64, polars Int128)" },
     .{ .id = "read-infer-bigneg", .why = "-9223372036854775809 does not fit i64: text here (pandas object, polars Int128)" },
 };
-
-/// One-column files whose polars answer has a null *row* where the file has a blank line:
-/// csvstream, like pandas, skips blank lines: the rows expected are polars' without its
-/// all-null rows (every such row in these files is a blank line).
-const blank_line_ids = [_][]const u8{ "read-infer-intna", "read-infer-boolna", "read-infer-emptyfield", "read-opts-nullcol-int" };
-
-fn isBlankLineCase(id: []const u8) bool {
-    for (blank_line_ids) |b| if (std.mem.eql(u8, b, id)) return true;
-    return false;
-}
 
 fn ourRead(id: []const u8) ?[]const u8 {
     for (read_ours) |k| if (std.mem.eql(u8, k.id, id)) return k.why;
@@ -225,12 +216,7 @@ test "oracle3 io: read_csv against pandas and polars" {
         };
         const cols = exp.object.get("columns").?.array.items;
         const kinds = exp.object.get("kinds").?.array.items;
-        var rows = exp.object.get("rows").?.array.items;
-        if (isBlankLineCase(id)) {
-            var kept: std.ArrayList(J) = .empty;
-            for (rows) |r| if (!allNull(&.{r}, 0)) try kept.append(a, r);
-            rows = kept.items;
-        }
+        const rows = exp.object.get("rows").?.array.items;
         errdefer std.debug.print("case {s}\n", .{id});
         try testing.expectEqual(cols.len, got.columns.len);
         try testing.expectEqual(rows.len, got.len);

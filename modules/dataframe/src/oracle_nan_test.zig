@@ -86,7 +86,6 @@ const known: []const Known = &[_]Known{
     // ── group G: G element-wise (63) ──
     // ── group IO: IO text and readers (100) ──
     .{ .id = "IO-repr_str-pl", .why = "no public API: polars' box-drawn table layout (`shape:` header, dtype row) is a new `render` option" },
-    .{ .id = "IO-read_csv_only_4-pl", .why = "csvstream (zig-libs) skips blank lines, documented in SPEC; polars reads one in a one-column file as a null row: needs a csvstream option" },
     .{ .id = "IO-read_csv_keepdefault_4-pl", .why = "W3: `null_values = &.{}` is pandas' `keep_default_na=False` and keeps an empty cell as text; polars reads it as null whatever the null list" },
 };
 // END KNOWN
@@ -860,6 +859,8 @@ fn groupIO(x: *Ctx) !Out {
         if (std.mem.startsWith(u8, n, "read_csv_floatschema_")) opts.types = &.{.{ .name = "b", .type = .float }};
         // pandas: `na_values` = its default list (NaN, NA, N/A, … `pandas_na_values`); `keep_default_na=False` is the empty list.
         if (pd_mode) opts.null_values = &csvio.pandas_na_values;
+        // pandas drops blank lines (`skip_blank_lines=True`); polars reads one as a row of nulls (the default).
+        if (pd_mode) opts.skip_blank_lines = true;
         if (std.mem.startsWith(u8, n, "read_csv_keepdefault_")) opts.null_values = &.{};
         return frameOut(a, try csvio.readCsv(a, textOf(x), opts));
     }

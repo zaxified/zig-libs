@@ -2232,6 +2232,7 @@ fn rawBytes(src: anytype, a: Allocator) ![]u8 {
 
 fn genCsvOptions(src: anytype, a: Allocator, p: CsvPlan, in_len: usize, header_names: []const []const u8) !csvio.CsvReadOptions {
     var o: csvio.CsvReadOptions = .{ .delimiter = p.delim, .quote = p.quote, .has_header = p.has_header, .comment = p.comment, .skip_rows = p.skip };
+    if (chance(src, 10)) o.skip_blank_lines = true; // pandas' reading; the default (polars) keeps empty lines as null rows
     if (chance(src, 15)) {
         const n = if (chance(src, 70)) p.ncols else range(src, usize, 0, 9);
         const names = try a.alloc([]const u8, n);

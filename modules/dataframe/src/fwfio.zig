@@ -244,6 +244,7 @@ pub fn readFwf(a: std.mem.Allocator, bytes: []const u8, opts: FwfReadOptions) Cs
     o.delimiter = ',';
     o.quote = '"';
     o.comment = 0;
+    o.skip_blank_lines = true;
     o.skip_rows = 0;
     o.escape_char = 0;
     o.double_quote = true;
