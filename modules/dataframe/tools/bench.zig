@@ -29,8 +29,8 @@
 //! (`v` shifted by 1 / ranked by `average`, per `k_int`; count: sum of the new column),
 //! `value_counts` (`k_txt`, most frequent first; count: sum of the counts), `describe`
 //! (`v`, `w`; the engines' statistic tables differ (polars adds `null_count` and
-//! interpolates quartiles differently), so the count is 8 statistics + the sum of
-//! `count`, `min`, `max` of `v`), `concat` (L vertically with itself), `str_contains`
+//! interpolates quartiles differently; ours is polars' table since 2026-11-29), so the count is
+//! the 8 shared statistics + the sum of `count`, `min`, `max` of `v`), `concat` (L vertically with itself), `str_contains`
 //! (`k_txt` contains "99", literal; count: rows + the rows that do) and `strptime`
 //! (D: 1 M rows of ISO date text, parsed with `%Y-%m-%d` to a date column; count: rows
 //! + sum of the days of month).
@@ -169,11 +169,13 @@ fn run(a: std.mem.Allocator, c: *Ctx) !u64 {
         .describe => {
             const o = try df.describe(a, c.l, &.{ "v", "w" });
             var s: f64 = 0;
+            var shared: usize = 0; // polars' table (the default) adds `null_count`: not counted, as on the polars side
             for (0..o.len) |ri| {
                 const st = o.cell(ri, "statistic").?.asText() orelse continue;
+                if (!std.mem.eql(u8, st, "null_count")) shared += 1;
                 if (std.mem.eql(u8, st, "count") or std.mem.eql(u8, st, "min") or std.mem.eql(u8, st, "max")) s += o.cell(ri, "v").?.asFloat() orelse 0;
             }
-            return cnt(o.len, s);
+            return cnt(shared, s);
         },
         .concat => {
             const o = try df.concat(a, &.{ c.l, c.l }, .vertical);

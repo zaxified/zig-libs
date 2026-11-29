@@ -365,7 +365,23 @@ pub const ParseTo = enum { date, timestamp, time };
 /// timestamp is UTC; a date drops the time of day.
 pub fn strptime(a: std.mem.Allocator, v: Value, layout: []const u8, to: ParseTo) error{OutOfMemory}!Value {
     if (v != .text) return .null;
-    const m = datefmt.parsePrefix(v.text, layout) catch return .null;
+    var l = compileLayout(layout);
+    return strptimeWith(a, v, if (l) |*p| p else null, to);
+}
+
+/// A `translateFormat` layout tokenized once, for `strptimeWith` over a whole column
+/// (`strptime` tokenizes it again for every cell). Literal tokens point into `layout`,
+/// which must outlive it. Null: `datefmt` cannot tokenize it, and every text is null.
+pub const Layout = datefmt.Layout;
+pub fn compileLayout(layout: []const u8) ?Layout {
+    return Layout.compile(layout) catch null;
+}
+
+/// `strptime` with the layout already compiled (null: one `compileLayout` refused).
+pub fn strptimeWith(a: std.mem.Allocator, v: Value, layout: ?*const Layout, to: ParseTo) error{OutOfMemory}!Value {
+    if (v != .text) return .null;
+    const l = layout orelse return .null;
+    const m = l.parsePrefix(v.text) catch return .null;
     if (m.len != v.text.len) return .null;
     if (to == .time) {
         // polars `str.to_time(format)`: only the clock fields count; an offset in the text is ignored.

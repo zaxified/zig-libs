@@ -723,6 +723,8 @@ fn layoutHasTime(fmt: []const u8) bool {
 const Cx = struct {
     o: *const CsvReadOptions,
     layout: ?[]const u8,
+    /// `layout` tokenized once (`dtfn.compileLayout`), not per cell.
+    compiled: ?dtfn.Layout,
     stamp: bool,
     col_nulls: []const []const []const u8,
     buf: std.ArrayList(u8) = .empty,
@@ -750,6 +752,7 @@ const Cx = struct {
         return .{
             .o = o,
             .layout = layout,
+            .compiled = if (layout) |l| dtfn.compileLayout(l) else null,
             .stamp = if (o.date_format) |f| layoutHasTime(f) else false,
             .col_nulls = cn,
             .a = a,
@@ -797,7 +800,7 @@ const Cx = struct {
 
     /// The `Value` is a `.text` allocated in `x.scratch`: valid until `rowReset`.
     fn date(x: *Cx, to: dtfn.ParseTo, s: []const u8) CsvReadError!?Value {
-        const v = dtfn.strptime(x.scratch.allocator(), .{ .text = s }, x.layout.?, to) catch return error.OutOfMemory;
+        const v = dtfn.strptimeWith(x.scratch.allocator(), .{ .text = s }, if (x.compiled) |*l| l else null, to) catch return error.OutOfMemory;
         return if (v == .null) null else v;
     }
 

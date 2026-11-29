@@ -823,7 +823,8 @@ const Inst = union(enum) {
     replace_many: struct { patterns: []const []const u8, with: []const []const u8, fold: bool },
     many: struct { patterns: []const []const u8, fold: bool, mode: fnx.ManyMode, offsets: bool },
     dt: dtf.DtPart,
-    strptime: struct { layout: []const u8, to: dtf.ParseTo },
+    /// `compiled` is `layout` tokenized once at compile time (null: `datefmt` refused it).
+    strptime: struct { layout: []const u8, compiled: ?*const dtf.Layout, to: dtf.ParseTo },
     strftime: []const u8,
     /// `strftime` of a zoned instant: the zone's wall clock with its offset (`%z`) and, with
     /// `layout` null (the format has `%Z`), its abbreviation, translated per cell.
@@ -1386,7 +1387,7 @@ const Compiler = struct {
             .strptime => |r| {
                 const layout = (if (r.to == .time) dtf.translateTimeParse(c.a, r.format) else dtf.translateFormat(c.a, r.format)) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.BadExpr;
                 try c.go(r.x, depth + 1);
-                try c.push(.{ .strptime = .{ .layout = layout, .to = r.to } }, 1);
+                try c.push(.{ .strptime = .{ .layout = layout, .compiled = try compiledLayout(c.a, layout), .to = r.to } }, 1);
             },
             .strftime => |r| {
                 try c.go(r.x, depth + 1); // first: `zoneOf` walks only an operand `go` has bounded
@@ -1749,7 +1750,7 @@ const Compiler = struct {
                         }
                         for (layouts.items) |l| {
                             if ((try dtf.strptime(c.a, v, l, r.to)) != .null) {
-                                try c.push(.{ .strptime = .{ .layout = l, .to = r.to } }, 1);
+                                try c.push(.{ .strptime = .{ .layout = l, .compiled = try compiledLayout(c.a, l), .to = r.to } }, 1);
                                 return;
                             }
                         }
@@ -2666,7 +2667,7 @@ fn eval(tmp: std.mem.Allocator, last: std.mem.Allocator, one_a: std.mem.Allocato
                 const v = stack[sp - 1];
                 stack[sp - 1] = if (v == .null) .null else switch (inst) {
                     .dt => |part| try dtf.part(a, v, part),
-                    .strptime => |r| try dtf.strptime(a, v, r.layout, r.to),
+                    .strptime => |r| try dtf.strptimeWith(a, v, r.compiled, r.to),
                     .strftime => |layout| try dtf.strftime(a, v, layout),
                     .offset_by => |d| try dtf.offsetBy(a, v, d),
                     .truncate => |r| try dtf.roundTo(a, v, r.d, r.mode),
@@ -3250,6 +3251,14 @@ fn localPart(p: dtf.DtPart) bool {
 /// `replace_time_zone` or a zoned `cast`, and the operand's zone through the arithmetic and
 /// selection that keep an instant an instant. `to_local`/`from_local` give naive wall clocks
 /// and instants of no zone.
+/// `layout` tokenized once, on the program's arena, for the `strptime` instruction.
+fn compiledLayout(a: std.mem.Allocator, layout: []const u8) error{OutOfMemory}!?*const dtf.Layout {
+    const l = dtf.compileLayout(layout) orelse return null;
+    const p = try a.create(dtf.Layout);
+    p.* = l;
+    return p;
+}
+
 fn zoneOf(f: Frame, e: *const Expr) ?[]const u8 {
     return switch (e.*) {
         .col => |name| blk: {

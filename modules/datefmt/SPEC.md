@@ -187,7 +187,12 @@ engine with a layout Go does not special-case (`fmt_rfc3339_tokens`).
 - **Leap-second `:60` in RFC 3339 / RFC 5322** — refused by design (the grammar leads on the card).
 
 ## Backlog / deferred
-- none.
+- **(2026-11-29, measure) `parseTokens` after the 2026-11-21 parse options.** A `perf` profile of `dataframe`'s
+  `strptime` bench row (1 M `%Y-%m-%d` dates, the same calls on both sides) shows `parseTokens` at 2957 samples on
+  today's main against 2250 at 2026-11-08, before `abc5f34e6` (flexible width, strict). Not yet a measurement: A/B
+  `bench-datefmt`'s parse rows across `abc5f34e6` in the shield; if the default path (no options) pays for
+  `fieldLen`/`flexible_width`, give it a branch-free fast path. `dataframe` no longer tokenizes per cell, so the
+  card there does not wait on this.
 
 ## Anchoring
 
