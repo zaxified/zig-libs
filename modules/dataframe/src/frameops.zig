@@ -98,41 +98,97 @@ fn operandMeet(op: ex.Binary, l: ColumnType, r: ColumnType) ?ColumnType {
     return dtype.supertype(l, r);
 }
 
-/// The smallest signed type that holds `x` (UInt64 above Int64's top).
-fn smallestFor(x: i128) ColumnType {
-    inline for (.{ ColumnType.int8, .int16, .int32, .int }) |t| if (dtype.fits(x, t)) return t;
-    return .uint64;
-}
-
-/// polars' weak literal (D6): an integer literal that fits the column's width leaves it, one
-/// that does not widens it to the smaller type holding it; a float literal gives a Float32
-/// column Float32 and an integer one Float64. This is the rule of the frame arithmetic, which
-/// differs from `Expr`'s (`expr.weakJoin`) for an unsigned column: polars' `df + 1000` of a
-/// UInt8 column is Int16 here (the signed ladder), its `col + 1000` expression UInt16.
+/// polars' frame arithmetic with a scalar (probed against polars 2.1.0, 2026-11-29): the literal
+/// is an Int64 (an integer) or a Float64 (a float), and the result is the supertype of the column
+/// and the literal — `df + 1` of an Int8 column is Int64 (127 + 1 is 128, nothing wraps), of a
+/// Float32 column Float64, of a UInt64 column Float64 here (polars Int128, which this module does
+/// not have); `/` is Float64. polars' `//` keeps an Int8 (its `%` does not): here every operator
+/// follows the one rule, the wider type. pandas keeps the column's width and wraps (`int8` 127 + 1
+/// is -128); polars' rule is the safer of the two references. `Expr`'s `col + 1000` is another
+/// rule (`expr.weakJoin`: polars' expression literal is weak).
 fn literalMeet(op: ex.Binary, col: ColumnType, v: Value) ?ColumnType {
     if (!dtype.isWidth(col)) return null;
-    if (op == .div) return switch (v) { // as `Expr`: a literal is weak, beside Float32 it stays Float32
-        .int, .uint, .float => if (col == .float32) .float32 else .float,
-        else => null,
-    };
-    switch (v) {
-        .int, .uint => {
-            if (dtype.isFloat(col)) return col;
-            const x = dtype.exactI128(v) orelse return null;
-            if (dtype.fits(x, col)) return col;
-            return dtype.supertype(col, smallestFor(x));
-        },
-        .float => return if (col == .float32) .float32 else if (dtype.isInteger(col)) .float else null,
+    const lit: ColumnType = switch (v) {
+        .int, .uint => .int,
+        .float => .float,
         else => return null,
-    }
+    };
+    if (op == .div) return .float;
+    return dtype.supertype(col, lit);
 }
 
-/// `old` (what the cells say) with the width `want` applied where it agrees with them.
-fn declared(old: ColumnType, want: ?ColumnType) ColumnType {
+/// `old` (what the cells say) with the width `want` applied where it agrees with them. A
+/// column whose every result is missing (all of them overflowed) still takes `want`: its type
+/// follows from the operand types, never from which cells happened to fit.
+fn declared(old: ColumnType, want: ?ColumnType, cells: []const Value) ColumnType {
     const w = want orelse return old;
+    const none = for (cells) |c| {
+        if (!isMissing(c)) break false;
+    } else true;
+    if (none) return w;
     if (dtype.isInteger(w) and old == .int) return w;
     if (w == .float32 and old == .float) return w;
     return old;
+}
+
+/// What an integer result past its column type's range becomes.
+pub const Overflow = enum {
+    /// null: the module's rule, where both reference engines wrap (a missing cell is a visible
+    /// loss, a wrapped one a silently wrong number).
+    null,
+    /// Wrapped into the type, two's complement: pandas/numpy (`int8` 127 + 1 is -128) and
+    /// polars' column arithmetic.
+    wrap,
+    /// The result type grows so that `+`, `-` and `*` of two in-range values never overflow:
+    /// Int8 + Int8 and Int8 * Int8 are Int16, Int32 * Int32 is Int64, an unsigned subtraction
+    /// is signed (UInt8 - UInt8 is Int16). Int64 has no wider type here (no Int128): past it
+    /// the cell is still null. The other operators keep their type.
+    widen,
+};
+
+/// Whether `int op int` is an integer (not `/`, not `**`, which are float).
+fn intResult(op: ex.Binary) bool {
+    return op != .div and op != .pow;
+}
+
+/// `t` grown for `op` under `Overflow.widen`.
+fn widened(op: ex.Binary, t: ColumnType) ColumnType {
+    if (!dtype.isInteger(t)) return t;
+    switch (op) {
+        .add, .sub, .mul => {},
+        else => return t,
+    }
+    const n = dtype.bits(t);
+    if (n >= 64) return t;
+    if (dtype.isSigned(t) or op == .sub) return dtype.signedOf(n * 2);
+    return dtype.unsignedOf(n * 2);
+}
+
+/// The exact integer `l op r` for `+`, `-`, `*` of two integer cells (null otherwise, or past
+/// i128): what `Overflow.wrap` wraps, also where the i64 arithmetic already overflowed.
+fn exactInt(op: ex.Binary, l: Value, r: Value) ?i128 {
+    const x = switch (l) {
+        .int, .uint => dtype.exactI128(l) orelse return null,
+        else => return null,
+    };
+    const y = switch (r) {
+        .int, .uint => dtype.exactI128(r) orelse return null,
+        else => return null,
+    };
+    return switch (op) {
+        .add => x + y, // |x|, |y| <= 2^64: no i128 overflow
+        .sub => x - y,
+        .mul => std.math.mul(i128, x, y) catch null,
+        else => null,
+    };
+}
+
+/// One result cell under `overflow`: the plain one, or the exact integer wrapped into `t`.
+fn resultCell(a: std.mem.Allocator, op: ex.Binary, l: Value, r: Value, t: ?ColumnType, overflow: Overflow) Error!Value {
+    if (overflow == .wrap) if (t) |w| if (dtype.isInteger(w)) if (exactInt(op, l, r)) |x| {
+        return dtype.wrapInt(x, w);
+    };
+    return binary(a, op, l, r);
 }
 
 fn binary(a: std.mem.Allocator, op: ex.Binary, l: Value, r: Value) Error!Value {
@@ -146,6 +202,8 @@ pub const ArithSpec = struct {
     /// Used for a cell missing on one side only (pandas' `fill_value`); a cell missing
     /// on both stays missing. null: a missing operand gives null.
     fill_value: ?Value = null,
+    /// An integer result past the column type's range: null (default), wrapped, or a wider type.
+    overflow: Overflow = .null,
 };
 
 /// `f op g` cell by cell (pandas `df.add(other)`, `df1 + df2`, … `pow`; polars'
@@ -177,6 +235,11 @@ pub fn arith(a: std.mem.Allocator, f: Frame, g: Frame, op: ex.Binary, spec: Arit
     for (names.items, cols, data) |n, *c, *d| {
         const fi = f_names.get(n);
         const gi = g_names.get(n);
+        const meet: ?ColumnType = if (fi != null and gi != null) operandMeet(op, f.columns[fi.?].type, g.columns[gi.?].type) else null;
+        const want: ?ColumnType = if (spec.overflow == .widen) (if (meet) |m| widened(op, m) else null) else meet;
+        // Two plain Int64 columns: the result is Int64 too, also when every cell overflowed.
+        const plain = fi != null and gi != null and f.columns[fi.?].type == .int and g.columns[gi.?].type == .int;
+        const typ: ?ColumnType = want orelse (if (plain and intResult(op)) ColumnType.int else null);
         for (cells, 0..) |*o, ri| {
             var l: Value = if (fi != null and ri < f.len) f.columnAt(fi.?).get(ri) else .null;
             var r: Value = if (gi != null and ri < g.len) g.columnAt(gi.?).get(ri) else .null;
@@ -184,10 +247,9 @@ pub fn arith(a: std.mem.Allocator, f: Frame, g: Frame, op: ex.Binary, spec: Arit
                 if (isMissing(l) and !isMissing(r)) l = fv;
                 if (isMissing(r) and !isMissing(l)) r = fv;
             }
-            o.* = try binary(a, op, l, r);
+            o.* = try resultCell(a, op, l, r, typ, spec.overflow);
         }
-        const want: ?ColumnType = if (fi != null and gi != null) operandMeet(op, f.columns[fi.?].type, g.columns[gi.?].type) else null;
-        c.* = .{ .name = n, .type = declared(resultType(cells), want) };
+        c.* = .{ .name = n, .type = declared(resultType(cells), typ, cells) };
         d.* = try fm.conformColumn(a, try fm.columnFromCells(a, cells), c.*, rows);
     }
     return .{ .columns = cols, .data = data, .len = rows };
@@ -199,6 +261,9 @@ pub const ArithScalarSpec = struct {
     cols: []const []const u8 = &.{},
     /// `value op cell` (pandas `radd`, `rsub`, …) rather than `cell op value`.
     reverse: bool = false,
+    /// An integer result past the column type's range (only Int64 and UInt64 can, the literal
+    /// widens every narrower one): null (default) or wrapped; `.widen` has no wider type to give.
+    overflow: Overflow = .null,
 };
 
 /// Every chosen column `op value` (pandas `df + 1`, `df.mul(2)`, `df.rsub(1)`).
@@ -215,11 +280,13 @@ pub fn arithScalar(a: std.mem.Allocator, f: Frame, op: ex.Binary, value: Value, 
     for (data, 0..) |*d, ci| {
         d.* = f.columnAt(ci);
         if (!pick[ci]) continue;
+        const want = literalMeet(op, f.columns[ci].type, value);
+        const int_t: ?ColumnType = want orelse (if (f.columns[ci].type == .int and (value == .int or value == .uint) and intResult(op)) ColumnType.int else null);
         for (cells, 0..) |*o, ri| {
             const v = f.columnAt(ci).get(ri);
-            o.* = if (spec.reverse) try binary(a, op, value, v) else try binary(a, op, v, value);
+            o.* = if (spec.reverse) try resultCell(a, op, value, v, int_t, spec.overflow) else try resultCell(a, op, v, value, int_t, spec.overflow);
         }
-        cols[ci].type = declared(resultType(cells), literalMeet(op, f.columns[ci].type, value));
+        cols[ci].type = declared(resultType(cells), int_t, cells);
         if (cols[ci].type != .timestamp) cols[ci].time_zone = null;
         d.* = try fm.conformColumn(a, try fm.columnFromCells(a, cells), cols[ci], f.len);
     }

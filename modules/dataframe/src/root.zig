@@ -438,6 +438,7 @@ const frameops = @import("frameops.zig");
 pub const FrameOpsError = frameops.FrameOpsError;
 pub const ArithSpec = frameops.ArithSpec;
 pub const ArithScalarSpec = frameops.ArithScalarSpec;
+pub const ArithOverflow = frameops.Overflow;
 pub const InterpolateSpec = frameops.InterpolateSpec;
 pub const DynamicSpec = frameops.DynamicSpec;
 pub const DynamicClosed = frameops.DynamicClosed;

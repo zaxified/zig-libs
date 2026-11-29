@@ -140,3 +140,60 @@ test "arith: a result column of int and decimal cells reads each int before reta
     try testing.expectEqual(df.ColumnType.decimal, r.columns[0].type);
     try expectCol(r, "x", &.{ .{ .decimal = 25 * @divExact(scale, 10) }, .{ .decimal = 3 * scale } });
 }
+
+test "frame arithmetic overflow: the type never depends on the cells; null, wrap (pandas, polars columns) or widen" {
+    // pandas 3.1.0 and polars 2.1.0 (probed 2026-11-29): Int8 127 + 127 is Int8 -2, UInt8 1 - 2
+    // is UInt8 255, Int64 max + 1 wraps to min. Before this, a column whose every cell overflowed
+    // was declared Float64 (the cells decided).
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try mk(a, &.{
+        .{ .name = "b", .type = .int8 },
+        .{ .name = "u", .type = .uint8 },
+        .{ .name = "q", .type = .int },
+    }, &.{&.{ i(127), i(1), i(std.math.maxInt(i64)) }});
+    const g = try mk(a, &.{
+        .{ .name = "b", .type = .int8 },
+        .{ .name = "u", .type = .uint8 },
+        .{ .name = "q", .type = .int },
+    }, &.{&.{ i(127), i(2), i(1) }});
+
+    const n = try df.arith(a, f, g, .add, .{});
+    try testing.expectEqual(df.ColumnType.int8, n.columnType("b").?);
+    try testing.expectEqual(Value.null, n.cell(0, "b").?);
+    try testing.expectEqual(df.ColumnType.int, n.columnType("q").?);
+    try testing.expectEqual(Value.null, n.cell(0, "q").?);
+    const ns = try df.arith(a, f, g, .sub, .{});
+    try testing.expectEqual(df.ColumnType.uint8, ns.columnType("u").?);
+    try testing.expectEqual(Value.null, ns.cell(0, "u").?);
+
+    const w = try df.arith(a, f, g, .add, .{ .overflow = .wrap });
+    try testing.expectEqual(df.ColumnType.int8, w.columnType("b").?);
+    try testing.expectEqual(@as(i64, -2), w.cell(0, "b").?.int);
+    try testing.expectEqual(@as(i64, std.math.minInt(i64)), w.cell(0, "q").?.int);
+    const ws = try df.arith(a, f, g, .sub, .{ .overflow = .wrap });
+    try testing.expectEqual(@as(i64, 255), ws.cell(0, "u").?.int);
+
+    const x = try df.arith(a, f, g, .add, .{ .overflow = .widen });
+    try testing.expectEqual(df.ColumnType.int16, x.columnType("b").?);
+    try testing.expectEqual(@as(i64, 254), x.cell(0, "b").?.int);
+    try testing.expectEqual(df.ColumnType.int, x.columnType("q").?); // no wider type than Int64
+    try testing.expectEqual(Value.null, x.cell(0, "q").?);
+    const xs = try df.arith(a, f, g, .sub, .{ .overflow = .widen });
+    try testing.expectEqual(df.ColumnType.int16, xs.columnType("u").?); // an unsigned difference is signed
+    try testing.expectEqual(@as(i64, -1), xs.cell(0, "u").?.int);
+    const xm = try df.arith(a, f, g, .mul, .{ .overflow = .widen });
+    try testing.expectEqual(df.ColumnType.int16, xm.columnType("b").?);
+    try testing.expectEqual(@as(i64, 16129), xm.cell(0, "b").?.int);
+    try testing.expectEqual(df.ColumnType.uint16, xm.columnType("u").?);
+
+    // With a scalar: polars' Int64 literal widens the column, so 127 + 1 is 128 (no overflow);
+    // an Int64 column overflows: null, or wrapped.
+    const s = try df.arithScalar(a, f, .add, i(1), .{});
+    try testing.expectEqual(df.ColumnType.int, s.columnType("b").?);
+    try testing.expectEqual(@as(i64, 128), s.cell(0, "b").?.int);
+    try testing.expectEqual(Value.null, s.cell(0, "q").?);
+    const sw = try df.arithScalar(a, f, .add, i(1), .{ .overflow = .wrap });
+    try testing.expectEqual(@as(i64, std.math.minInt(i64)), sw.cell(0, "q").?.int);
+}

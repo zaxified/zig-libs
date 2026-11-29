@@ -493,24 +493,23 @@ fn sweepFrameopsZig(a: std.mem.Allocator) !void {
         try has(mn, "u16", .uint16);
     }
     {
+        // polars 2.1.0's frame arithmetic with a scalar (probed 2026-11-29): the literal is an
+        // Int64 or a Float64 and the result their supertype with the column — `df + 1` of an Int8
+        // column is Int64, of a Float32 one Float64 (this test pinned a weak literal until then).
         const g = try frameops.arithScalar(a, num, .add, .{ .int = 1 }, .{});
         try testing.expect(fm.widthsConform(g));
-        try has(g, "i8", .int8);
-        // (u64 + 1: the type of a UInt64 operand's results is `expr.binaryValue`'s, part A.)
-        try testing.expect(fm.widthsConform(g));
-        try has(g, "u32", .uint32);
-        try has(g, "f32", .float32);
-        // An int literal that does not fit widens the type (polars' weak literal).
+        try has(g, "i8", .int);
+        try has(g, "u32", .int);
+        try has(g, "f32", .float);
         const w = try frameops.arithScalar(a, num, .add, .{ .int = 1000 }, .{ .cols = &.{ "i8", "u8" } });
-        try has(w, "i8", .int16);
+        try has(w, "i8", .int);
         try testing.expectEqual(@as(i64, 872), w.cell(0, "i8").?.int);
-        try has(w, "u8", .int16); // a UInt8 and the smallest signed type holding 1000
-        // A float literal: Float32 stays Float32, an integer column becomes Float64.
+        try has(w, "u8", .int);
         const fl = try frameops.arithScalar(a, num, .mul, .{ .float = 1.5 }, .{ .cols = &.{ "f32", "i8" } });
-        try has(fl, "f32", .float32);
+        try has(fl, "f32", .float);
         try has(fl, "i8", .float);
         const rev = try frameops.arithScalar(a, num, .sub, .{ .int = 3 }, .{ .reverse = true, .cols = &.{"i16"} });
-        try has(rev, "i16", .int16);
+        try has(rev, "i16", .int);
     }
     {
         const other = try verbs.fillna(a, num, .{ .subset = &.{ "i8", "f32" }, .value = .{ .int = 0 } });

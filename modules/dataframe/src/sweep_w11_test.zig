@@ -1157,17 +1157,18 @@ test "aggregate with fx over an integer width keeps the converted cell (sweep W1
     }
 }
 
-test "frame arithmetic on a Float32 column divides to Float32 as Expr does (sweep W11-9 M4)" {
+test "frame arithmetic on a Float32 column: a scalar gives Float64, a Float32 frame Float32 (sweep W11-9 M4)" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const f = try frameOf(a, &.{.{ "x", .float32, &.{ fv(1), fv(0.1), .null } }}, 3);
+    // polars 2.1.0 (probed 2026-11-29): `df / 3` of a Float32 column is Float64 (the frame's
+    // literal is a Float64/Int64), while the expression `col / 3` keeps Float32 (a weak literal).
     const s = try df.arithScalar(a, f, .div, iv(3), .{});
-    try testing.expectEqual(ColumnType.float32, s.columns[0].type);
+    try testing.expectEqual(ColumnType.float, s.columns[0].type);
     try testing.expect(fm.widthsConform(s));
     const e = try df.mutate(a, f, &.{.{ .out = "r", .expr = .{ .binary = .{ .op = .div, .l = try colx(a, "x"), .r = try litx(a, iv(3)) } } }});
-    try testing.expectEqual(e.columns[1].type, s.columns[0].type);
-    try testing.expectEqual(cellAt(e, "r", 1).float, cellAt(s, "x", 1).float);
+    try testing.expectEqual(ColumnType.float32, e.columns[1].type);
     const g = try df.arith(a, f, f, .div, .{});
     try testing.expectEqual(ColumnType.float32, g.columns[0].type);
     // Float32 over Int32 is Float64, as in Expr.

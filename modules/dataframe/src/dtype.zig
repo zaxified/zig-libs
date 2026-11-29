@@ -121,7 +121,7 @@ pub fn name(t: ColumnType) []const u8 {
 }
 
 /// The signed integer type of `n` bits (8..64), Int64 past that.
-fn signedOf(n: u8) ColumnType {
+pub fn signedOf(n: u8) ColumnType {
     return switch (n) {
         0...8 => .int8,
         9...16 => .int16,
@@ -130,7 +130,7 @@ fn signedOf(n: u8) ColumnType {
     };
 }
 
-fn unsignedOf(n: u8) ColumnType {
+pub fn unsignedOf(n: u8) ColumnType {
     return switch (n) {
         0...8 => .uint8,
         9...16 => .uint16,
