@@ -121,6 +121,12 @@ fields are opt-in, not the default; the vector search covers event finding only,
   - *Comment lines* (`comment`, Go `Comment`, rust-csv `comment`): a record whose first byte is the comment byte is
     skipped, never a record, and its quotes never open a field; it still counts in `line_number`. It applies only at
     a record start, so never inside a `.span` quote.
+  - *Blank lines* (`blank_lines`, `BlankLines`): an empty line (after a `\r` before its `\n`) is skipped by default
+    (Go, Python `csv.DictReader`). `.as_record` returns it as a record with empty `bytes` (polars `read_csv` reads one as a
+    row of nulls; Python `csv.reader` yields `[]`), in both quoted-newline modes and across `StreamReader` chunks and
+    `seekTo`. The `\n` that ends the last record is no blank record (`a\n` is one record, `a\n\n` two); comment lines stay
+    skipped; a blank line inside a `.span` quote is part of the field. The reader does not know about headers: a caller
+    that wants "blank lines before the header do not count" skips leading empty records itself.
   - *Trim* (`Trim.leading`, `Trim.all`; Go `TrimLeadingSpace`, rust-csv `Trim`, Python `skipinitialspace`): whitespace
     is space and tab, never the delimiter itself. `.leading` skips blanks before a field, so ` "a,b"` still opens a
     quoted field (the `.span` scanner's field-start rule takes the option too); `.all` adds trailing blanks and the
@@ -281,7 +287,7 @@ Ids are those of the scope survey; the card's Scope line cites them.
 
 ## Backlog / deferred
 
-- **Blank lines as records (requested by `dataframe`, 2026-11-29):** the reader always skips an empty line. polars' `read_csv` reads a blank line of a one-column file as a row with a null; `dataframe` now follows polars' semantics (its SPEC § Reference roles) and cannot without an option here, e.g. `blank_lines: enum { skip, as_record } = .skip`. Until then `dataframe`'s oracle entry `IO-read_csv_only_4` stays known.
+None open. ("Blank lines as records", requested by `dataframe` 2026-11-29, is `blank_lines = .as_record`.)
 
 ## Anchoring
 

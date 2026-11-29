@@ -387,6 +387,19 @@ pub const QuotedNewlines = enum {
     span,
 };
 
+/// What an empty line (after a `\r` before its `\n` is stripped) is.
+pub const BlankLines = enum {
+    /// Skipped: no record (the default, and what the module always did).
+    skip,
+    /// A record with empty `bytes` (polars `read_csv`, Python `csv.reader`
+    /// yielding `[]`). The `\n` that ends the last record is not a blank
+    /// record (`"a\n"` is one record), but `"a\n\n"` is two. Comment lines
+    /// stay skipped, and a blank line inside a quoted `.span` field is part of
+    /// that field. A caller that wants polars' rule of "blank lines before the
+    /// header do not count" skips the leading empty records itself.
+    as_record,
+};
+
 /// Default cap on the newlines one quoted field may contain in `.span` mode.
 pub const default_max_quoted_lines: usize = 64;
 
@@ -441,6 +454,8 @@ pub const SpanConfig = struct {
     /// A record whose first byte is this is a comment line: skipped, and its
     /// quotes never open a field (Go `Comment`, rust-csv `comment`). `0` = none.
     comment: u8 = 0,
+    /// Empty lines: skipped (default) or records. See `BlankLines`.
+    blank_lines: BlankLines = .skip,
 
     /// The split options that read fields the way this scanner cut them.
     pub fn splitOptions(self: SpanConfig) SplitOptions {
@@ -784,7 +799,8 @@ fn trimCr(rec: []const u8) []const u8 {
 /// streamed from a file this is `ChunkReader.chunk_start_in_file` at the time
 /// the chunk was returned, so emitted offsets are absolute file offsets.
 ///
-/// Empty records (consecutive `\n` or trailing `\n` at EOF) are skipped, and
+/// Empty records (consecutive `\n`; the `\n` ending the last record never
+/// makes one) are skipped unless `blank_lines = .as_record`, and
 /// so are comment lines when `Options.comment` / `SpanConfig.comment` is set.
 /// Returns `null` once the buffer is exhausted.
 ///
@@ -802,6 +818,7 @@ pub const LineIterator = struct {
     /// scanner's `SpanConfig`): see `Options`.
     escape: u8 = 0,
     comment: u8 = 0,
+    blank_lines: BlankLines = .skip,
     /// Line number of `bytes[pos]` and the index the next record gets —
     /// `LineSlice.line_number` / `record_index`. A caller resuming in the
     /// middle of an input sets them (`StreamReader` does, chunk to chunk).
@@ -817,6 +834,8 @@ pub const LineIterator = struct {
         escape: u8 = 0,
         /// As `SpanConfig.comment`: a record starting with this byte is skipped.
         comment: u8 = 0,
+        /// Empty lines: skipped (default) or records. See `BlankLines`.
+        blank_lines: BlankLines = .skip,
     };
 
     pub fn init(bytes: []const u8, quote: u8, base_offset: u64) LineIterator {
@@ -831,6 +850,7 @@ pub const LineIterator = struct {
             .pos = 0,
             .escape = if (opts.escape == opts.quote) 0 else opts.escape,
             .comment = opts.comment,
+            .blank_lines = opts.blank_lines,
         };
     }
 
@@ -872,7 +892,7 @@ pub const LineIterator = struct {
                 self.line +|= 1;
             }
             if (rec.len > 0 and rec[rec.len - 1] == '\r') rec = rec[0 .. rec.len - 1];
-            if (rec.len == 0) continue; // skip empty record, try next
+            if (rec.len == 0 and self.blank_lines == .skip) continue; // skip empty record, try next
             defer self.record +|= 1;
             return .{
                 .bytes = rec,
@@ -897,7 +917,7 @@ pub const LineIterator = struct {
             if (r.next > r.end) self.line +|= 1; // the terminating '\n'
             if (r.comment) continue;
             const rec = trimCr(self.bytes[rec_start..r.end]);
-            if (rec.len == 0) continue;
+            if (rec.len == 0 and scanner.cfg.blank_lines == .skip) continue;
             defer self.record +|= 1;
             return .{
                 .bytes = rec,
@@ -1189,6 +1209,95 @@ test "LineIterator: consecutive newlines skip empty records" {
     const r2 = it.next().?;
     try t.expectEqualStrings("b", r2.bytes);
     try t.expectEqual(@as(u64, 4), r2.byte_offset);
+}
+
+const BlankWant = struct { bytes: []const u8, offset: u64, line: u64, spanned: bool = false };
+
+/// Reads `input` with `blank_lines = .as_record` in `.end_record` and `.span`
+/// mode and checks both against the same hand-derived records.
+fn expectBlankRecords(input: []const u8, comment: u8, want: []const BlankWant) !void {
+    for ([_]bool{ false, true }) |span| {
+        var it = if (span)
+            LineIterator.initSpan(input, '"', 0, .{ .comment = comment, .blank_lines = .as_record })
+        else
+            LineIterator.initOpts(input, 0, .{ .comment = comment, .blank_lines = .as_record });
+        for (want, 0..) |w, i| {
+            const r = it.next() orelse return error.TestUnexpectedResult;
+            try t.expectEqualStrings(w.bytes, r.bytes);
+            try t.expectEqual(w.offset, r.byte_offset);
+            try t.expectEqual(w.line, r.line_number);
+            try t.expectEqual(@as(u64, i), r.record_index);
+            if (span) try t.expectEqual(w.spanned, r.spanned);
+        }
+        try t.expectEqual(@as(?LineSlice, null), it.next());
+    }
+}
+
+test "LineIterator: blank_lines = .as_record returns each empty line as a record" {
+    try expectBlankRecords("a\n\n\nb\n", 0, &.{
+        .{ .bytes = "a", .offset = 0, .line = 1 },
+        .{ .bytes = "", .offset = 2, .line = 2 },
+        .{ .bytes = "", .offset = 3, .line = 3 },
+        .{ .bytes = "b", .offset = 4, .line = 4 },
+    });
+}
+
+test "LineIterator: blank_lines = .as_record reads a CRLF blank line as a record" {
+    try expectBlankRecords("a\r\n\r\nb\r\n", 0, &.{
+        .{ .bytes = "a", .offset = 0, .line = 1 },
+        .{ .bytes = "", .offset = 3, .line = 2 },
+        .{ .bytes = "b", .offset = 5, .line = 3 },
+    });
+}
+
+test "LineIterator: blank_lines = .as_record: the final newline is no record, a second one is" {
+    try expectBlankRecords("a\n", 0, &.{.{ .bytes = "a", .offset = 0, .line = 1 }});
+    try expectBlankRecords("a", 0, &.{.{ .bytes = "a", .offset = 0, .line = 1 }});
+    try expectBlankRecords("a\n\n", 0, &.{
+        .{ .bytes = "a", .offset = 0, .line = 1 },
+        .{ .bytes = "", .offset = 2, .line = 2 },
+    });
+    try expectBlankRecords("a\r\n\r\n", 0, &.{
+        .{ .bytes = "a", .offset = 0, .line = 1 },
+        .{ .bytes = "", .offset = 3, .line = 2 },
+    });
+    try expectBlankRecords("\n", 0, &.{.{ .bytes = "", .offset = 0, .line = 1 }});
+    try expectBlankRecords("", 0, &.{});
+}
+
+test "LineIterator: blank_lines = .as_record leaves comment lines skipped" {
+    try expectBlankRecords("#c\n\na\n#d\n\n", '#', &.{
+        .{ .bytes = "", .offset = 3, .line = 2 },
+        .{ .bytes = "a", .offset = 4, .line = 3 },
+        .{ .bytes = "", .offset = 9, .line = 5 },
+    });
+}
+
+test "LineIterator: blank_lines = .as_record: a blank line inside a quoted span is part of the field" {
+    // `.end_record` ends the quoted field at every newline; only `.span` keeps it whole.
+    const input = "a\n\"x\n\ny\"\n\nb\n";
+    var it = LineIterator.initSpan(input, '"', 0, .{ .blank_lines = .as_record });
+    try t.expectEqualStrings("a", it.next().?.bytes);
+    const q = it.next().?;
+    try t.expectEqualStrings("\"x\n\ny\"", q.bytes);
+    try t.expect(q.spanned);
+    try t.expectEqual(@as(u64, 2), q.line_number);
+    const blank = it.next().?;
+    try t.expectEqualStrings("", blank.bytes);
+    try t.expectEqual(@as(u64, 5), blank.line_number);
+    try t.expectEqualStrings("b", it.next().?.bytes);
+    try t.expectEqual(@as(?LineSlice, null), it.next());
+}
+
+test "LineIterator: blank_lines defaults to skip in both modes" {
+    var a = LineIterator.initOpts("a\n\n\r\nb\n", 0, .{});
+    try t.expectEqualStrings("a", a.next().?.bytes);
+    try t.expectEqualStrings("b", a.next().?.bytes);
+    try t.expectEqual(@as(?LineSlice, null), a.next());
+    var b = LineIterator.initSpan("a\n\n\r\nb\n", '"', 0, .{});
+    try t.expectEqualStrings("a", b.next().?.bytes);
+    try t.expectEqualStrings("b", b.next().?.bytes);
+    try t.expectEqual(@as(?LineSlice, null), b.next());
 }
 
 test "LineIterator: quote=0 disables quoting (embedded quote is plain data)" {

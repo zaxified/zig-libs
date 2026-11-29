@@ -84,6 +84,7 @@ pub const QuoteError = line.QuoteError;
 /// How a newline inside a quoted field is read: `.end_record` (default, every
 /// `\n` ends a record) or `.span` (RFC 4180 multi-line fields, bounded).
 pub const QuotedNewlines = line.QuotedNewlines;
+pub const BlankLines = line.BlankLines;
 
 /// `.span` mode's bound: max newlines per quoted field, max record bytes, and
 /// an optional field-count check; past it an opening quote is declared stray.

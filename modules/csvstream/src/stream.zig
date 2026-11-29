@@ -370,6 +370,9 @@ pub const StreamReader = struct {
         /// A record starting with this byte is a comment line and skipped
         /// (Go `Comment`, rust-csv `comment`). 0 = none.
         comment: u8 = 0,
+        /// Empty lines: skipped (default) or returned as records with empty
+        /// `bytes` (`line.BlankLines`). Applies to both quoted-newline modes.
+        blank_lines: line.BlankLines = .skip,
         /// `nextFields` refuses malformed quoting (`line.SplitOptions.strict`).
         strict: bool = false,
         /// `nextFields` refuses a row whose field count differs with
@@ -391,7 +394,7 @@ pub const StreamReader = struct {
     pub fn init(io: std.Io, alloc: std.mem.Allocator, file: std.Io.File, opts: Options) !StreamReader {
         try validateDialect(opts);
         var chunks = try ChunkReader.initMax(io, alloc, file, opts.chunk_size, opts.max_record_len);
-        var lines = LineIterator.initOpts("", 0, .{ .quote = opts.quote, .escape = opts.escape, .comment = opts.comment });
+        var lines = LineIterator.initOpts("", 0, .{ .quote = opts.quote, .escape = opts.escape, .comment = opts.comment, .blank_lines = opts.blank_lines });
         if (opts.quoted_newlines == .span) {
             chunks.setSpan(opts.quote, .{
                 .delimiter = opts.delimiter,
@@ -401,6 +404,7 @@ pub const StreamReader = struct {
                 .double_quote = opts.double_quote,
                 .trim = opts.trim,
                 .comment = opts.comment,
+                .blank_lines = opts.blank_lines,
             });
             lines = LineIterator.initSpanScanner("", 0, chunks.span.?);
         }
@@ -445,7 +449,7 @@ pub const StreamReader = struct {
         self.lines = if (self.chunks.span) |scanner|
             LineIterator.initSpanScanner("", 0, scanner)
         else
-            LineIterator.initOpts("", 0, .{ .quote = self.quote, .escape = self.lines.escape, .comment = self.lines.comment });
+            LineIterator.initOpts("", 0, .{ .quote = self.quote, .escape = self.lines.escape, .comment = self.lines.comment, .blank_lines = self.lines.blank_lines });
     }
 
     /// Returns the next CSV record with its absolute file byte offset, or null
@@ -477,7 +481,7 @@ pub const StreamReader = struct {
             var lines = if (self.lines.span) |scanner|
                 LineIterator.initSpanScanner(bytes, base_offset, scanner)
             else
-                LineIterator.initOpts(bytes, base_offset, .{ .quote = self.quote, .escape = self.lines.escape, .comment = self.lines.comment });
+                LineIterator.initOpts(bytes, base_offset, .{ .quote = self.quote, .escape = self.lines.escape, .comment = self.lines.comment, .blank_lines = self.lines.blank_lines });
             lines.line = self.lines.line;
             lines.record = self.lines.record;
             self.lines = lines;
@@ -771,6 +775,45 @@ test "StreamReader: empty file yields no records" {
     defer f.close(t.io);
     var sr = try StreamReader.init(t.io, t.allocator, f, .{});
     defer sr.deinit();
+    try t.expect((try sr.next()) == null);
+}
+
+test "StreamReader: blank_lines = .as_record across chunk boundaries, both quoted-newline modes" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const body = "a,1\n\n\nb,2\r\n\r\nc,3\n\n"; // 3 blank lines between, one after the last record
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "in.csv", .data = body });
+    const want = [_][]const u8{ "a,1", "", "", "b,2", "", "c,3", "" };
+    for ([_]line.QuotedNewlines{ .end_record, .span }) |mode| {
+        for ([_]usize{ 5, 6, 64 }) |chunk| {
+            var f = try tmp.dir.openFile(t.io, "in.csv", .{});
+            defer f.close(t.io);
+            var sr = try StreamReader.init(t.io, t.allocator, f, .{ .chunk_size = chunk, .quoted_newlines = mode, .blank_lines = .as_record });
+            defer sr.deinit();
+            for (want, 0..) |w, i| {
+                const r = (try sr.next()) orelse return error.TestUnexpectedResult;
+                try t.expectEqualStrings(w, r.bytes);
+                try t.expectEqual(@as(u64, i), r.record_index);
+            }
+            try t.expect((try sr.next()) == null);
+            // seekTo keeps the option: offset 5 is the second blank line.
+            sr.seekTo(5);
+            try t.expectEqualStrings("", (try sr.next()).?.bytes);
+            try t.expectEqualStrings("b,2", (try sr.next()).?.bytes);
+        }
+    }
+}
+
+test "StreamReader: blank lines are skipped by default" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "in.csv", .data = "a\n\n\r\nb\n\n" });
+    var f = try tmp.dir.openFile(t.io, "in.csv", .{});
+    defer f.close(t.io);
+    var sr = try StreamReader.init(t.io, t.allocator, f, .{ .chunk_size = 2 });
+    defer sr.deinit();
+    try t.expectEqualStrings("a", (try sr.next()).?.bytes);
+    try t.expectEqualStrings("b", (try sr.next()).?.bytes);
     try t.expect((try sr.next()) == null);
 }
 

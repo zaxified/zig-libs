@@ -191,6 +191,7 @@ var sr = try csv.StreamReader.init(io, gpa, file, .{
     .escape = '\\', .double_quote = false, // `"a\"b"` dialects (rust-csv escape, Python escapechar)
     .trim = .leading,                       // Go TrimLeadingSpace / Python skipinitialspace; `.all` also trailing
     .comment = '#',                         // skip lines starting with '#' (Go Comment)
+    .blank_lines = .as_record,              // an empty line is a record with empty bytes (polars); default .skip
     .strict = true,                         // BareQuote / ExtraneousQuote / UnterminatedQuote instead of lazy
     .fields_per_record = .first_record,     // error.FieldCountMismatch on a ragged row (Go FieldsPerRecord)
 });
