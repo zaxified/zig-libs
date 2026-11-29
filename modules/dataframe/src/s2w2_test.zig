@@ -126,7 +126,7 @@ test "cut with a bin count: pandas' edges and interval labels (W2-2)" {
     const e = try df.binEdges(a, f, "x", 3, true);
     try testing.expectEqual(@as(usize, 4), e.len);
     for (e, [_]f64{ 0.991, 4, 7, 10 }) |x, w| try testing.expectApproxEqAbs(w, x, 1e-12);
-    const c = try df.cut(a, f, .{ .col = "x", .out = "o", .bins = 3, .interval_labels = true });
+    const c = try df.cut(a, f, .{ .col = "x", .out = "o", .bins = 3, .style = .pandas, .interval_labels = true }); // pandas, explicit
     try expectCol(c, "o", &.{ t("(0.991, 4.0]"), t("(0.991, 4.0]"), t("(0.991, 4.0]"), t("(0.991, 4.0]"), t("(4.0, 7.0]"), t("(7.0, 10.0]"), nul });
     const n = try df.cut(a, f, .{ .col = "x", .out = "o", .bins = 3, .break_out = "brk" });
     try expectCol(n, "o", &.{ i(0), i(0), i(0), i(0), i(1), i(2), nul });
@@ -139,12 +139,12 @@ test "cut precision, left-closed bins and a constant column (W2-2)" {
     defer ar.deinit();
     const a = ar.allocator();
     const f = try col1(a, "x", .float, &.{ fl(0), fl(1), fl(2), fl(3), fl(4) });
-    const p = try df.cut(a, f, .{ .col = "x", .out = "o", .bins = 4, .precision = 2, .interval_labels = true });
+    const p = try df.cut(a, f, .{ .col = "x", .out = "o", .bins = 4, .precision = 2, .style = .pandas, .interval_labels = true }); // pandas, explicit
     try expectCol(p, "o", &.{ t("(-0.004, 1.0]"), t("(-0.004, 1.0]"), t("(1.0, 2.0]"), t("(2.0, 3.0]"), t("(3.0, 4.0]") });
-    const l = try df.cut(a, f, .{ .col = "x", .out = "o", .bins = 4, .right = false, .interval_labels = true });
+    const l = try df.cut(a, f, .{ .col = "x", .out = "o", .bins = 4, .right = false, .style = .pandas, .interval_labels = true });
     try expectCol(l, "o", &.{ t("[0.0, 1.0)"), t("[1.0, 2.0)"), t("[2.0, 3.0)"), t("[3.0, 4.004)"), t("[3.0, 4.004)") });
     const k = try col1(a, "x", .float, &.{ fl(3), fl(3), fl(3) });
-    const c = try df.cut(a, k, .{ .col = "x", .out = "o", .bins = 2, .interval_labels = true });
+    const c = try df.cut(a, k, .{ .col = "x", .out = "o", .bins = 2, .style = .pandas, .interval_labels = true });
     try expectCol(c, "o", &.{ t("(2.997, 3.0]"), t("(2.997, 3.0]"), t("(2.997, 3.0]") });
 }
 
@@ -155,7 +155,8 @@ test "cut with infinite outer edges gives polars' breakpoints (W2-2)" {
     const f = try col1(a, "x", .float, &.{ fl(1), fl(2), fl(3), fl(4), fl(10) });
     const inf = std.math.inf(f64);
     const c = try df.cut(a, f, .{ .col = "x", .out = "o", .edges = &.{ -inf, 2, 5, inf }, .interval_labels = true, .break_out = "b" });
-    try expectCol(c, "o", &.{ t("(-inf, 2.0]"), t("(-inf, 2.0]"), t("(2.0, 5.0]"), t("(2.0, 5.0]"), t("(5.0, inf]") });
+    // polars prints the edges as they are (F-cut-nanonly-pl: "(-inf, 1]", "(1, 2]", "(2, inf]"), not Python's repr
+    try expectCol(c, "o", &.{ t("(-inf, 2]"), t("(-inf, 2]"), t("(2, 5]"), t("(2, 5]"), t("(5, inf]") });
     try expectCol(c, "b", &.{ fl(2), fl(2), fl(5), fl(5), fl(inf) });
 }
 
@@ -164,11 +165,29 @@ test "qcut interval labels step the lowest edge down (W2-2)" {
     defer ar.deinit();
     const a = ar.allocator();
     const f = try col1(a, "x", .float, &.{ fl(1), fl(2), fl(3), fl(4), fl(5), fl(10) });
-    const q = try df.qcut(a, f, .{ .col = "x", .out = "o", .bins = 3, .interval_labels = true });
+    const q = try df.qcut(a, f, .{ .col = "x", .out = "o", .bins = 3, .style = .pandas, .interval_labels = true }); // pandas, explicit
     try expectCol(q, "o", &.{ t("(0.999, 2.667]"), t("(0.999, 2.667]"), t("(2.667, 4.333]"), t("(2.667, 4.333]"), t("(4.333, 10.0]"), t("(4.333, 10.0]") });
     const e = try df.qcutEdges(a, f, .{ .col = "x", .out = "o", .bins = 3 });
     try testing.expectEqual(@as(usize, 4), e.len);
     try testing.expectApproxEqAbs(@as(f64, 8.0 / 3.0), e[1], 1e-12);
+}
+
+test "qcut breaks at the quantiles between open ends, labels as polars prints them (polars, SPEC § Reference roles)" {
+    var ar = arena();
+    defer ar.deinit();
+    const a = ar.allocator();
+    const f = try col1(a, "x", .float, &.{ fl(1), fl(2), fl(3), fl(4), fl(5), fl(10) });
+    // One quantile 0.5 (polars `qcut([0.5])`, F-qcut-mixed-pl "(-inf, 2]", "(2, inf]"): the median of 1..5, 10 is 3.5 by hand.
+    const q = try df.qcut(a, f, .{ .col = "x", .out = "o", .probs = &.{0.5}, .interval_labels = true });
+    try expectCol(q, "o", &.{ t("(-inf, 3.5]"), t("(-inf, 3.5]"), t("(-inf, 3.5]"), t("(3.5, inf]"), t("(3.5, inf]"), t("(3.5, inf]") });
+    const e = try df.qcutEdges(a, f, .{ .col = "x", .out = "o", .probs = &.{0.5} });
+    try testing.expectEqual(@as(usize, 3), e.len);
+    try testing.expect(std.math.isInf(e[0]) and e[0] < 0 and e[1] == 3.5 and std.math.isInf(e[2]));
+    // `bins = 2` is the same break; `bins = 1` has none: one open bin.
+    const two = try df.qcut(a, f, .{ .col = "x", .out = "o", .bins = 2, .interval_labels = true });
+    try expectCol(two, "o", &.{ t("(-inf, 3.5]"), t("(-inf, 3.5]"), t("(-inf, 3.5]"), t("(3.5, inf]"), t("(3.5, inf]"), t("(3.5, inf]") });
+    const one = try df.qcut(a, f, .{ .col = "x", .out = "o", .bins = 1 });
+    try expectCol(one, "o", &.{ i(0), i(0), i(0), i(0), i(0), i(0) });
 }
 
 // ── rank / quantiles ────────────────────────────────────────────────────────

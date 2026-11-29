@@ -678,14 +678,12 @@ has no such function, pandas decides. **Performance** is still measured against 
 unchanged. The migration of the existing pandas-semantics verbs to this rule is in progress (§ Backlog, "NaN/null
 semantics"); until it lands, the list below says which engine each verb still follows.
 
-**Polars rules the P1 part follows exactly, inconsistent ones included (2026-11-29):**
+**Where polars is inconsistent, followed as is (2026-11-29).** Measured, `src/oracle_nan_vectors.json`; where polars is
+inconsistent the module is inconsistent the same way:
+
 - `min`/`max` of two cells and `list.min`/`max`/`arg_min`/`arg_max` ignore NaN and null (all NaN gives NaN, `arg_*` its first position), while `sum`/`mean`/`std`/`var`/`median` propagate it and `sort`, `rank`, comparisons, `join_where`, `search_sorted` treat NaN as the greatest value; `list.median` of `[1, NaN, null, 3]` is 3.
-- `cut`/`qcut` give a NaN and a null no bin (null); the interval texts stay pandas' repr (`1.0`), see the open items for polars' `1`.
 - `eq_missing`: NaN equals NaN only, never a null; `is_in([NaN])` of a null is null; `replace(NaN, x)` does not touch nulls.
 - `join`: NaN matches NaN, a null matches nothing unless `nulls_equal`; `pivot` names its columns by the key's text (`true`, `1.0`, `NaN`, `null`).
-Where polars is inconsistent the module is inconsistent the same way (measured, `src/oracle_nan_vectors.json`). Part P2
-(aggregations, windows, queries, fills, readers and writers):
-
 - `min`, `max`, `arg_min`, `arg_max`, `cum_min`, `cum_max`, horizontal `min`/`max` and `max_by` pass over a NaN while any other value is
   there (all-NaN gives NaN); `sum`, `mean`, `std`, `var`, `prod`, `cum_sum`, `diff`, `pct_change`, `ewm` and horizontal `sum`/`mean`
   carry a NaN into their result.
@@ -697,11 +695,15 @@ Where polars is inconsistent the module is inconsistent the same way (measured, 
   `interpolate` takes a NaN for a known point (a gap next to it fills to NaN).
 - `corr`, `cov`: a null leaves its row out of the pair, a NaN makes the pair NaN.
 - `replace_strict`: a NaN key matches a NaN cell and a null key a null cell; a null no key maps takes `default`.
-- `first`/`last` of `aggregate` with `skip_na = true` skip nulls (pandas' skipna); polars' return the cell as it is (`skip_na = false`).
+- `first`/`last` of `aggregate` with `skip_na = true` skip nulls (pandas' skipna); polars' return the cell as it is (`skip_na = false`, the default).
 - CSV reading: the default null marker is the empty field only; a float column is inferred from digits, `NaN`, `inf`, `+inf` and `-inf`
   (`nan`, `-nan`, `Infinity`... make it text); a column declared float reads every spelling and refuses `NA`. CSV writing: a NaN is
   `NaN`, a null is `null_text` (an empty line in a one-column file), a bool `true`/`false`; `render.format` prints `true`/`false`, the
   glimpse and the pandas-style tables `True`/`False`.
+- `cut`/`qcut` give a NaN and a null no bin (null). The interval texts are polars': each edge as it is (`1`, `2.5`, `0.0000001`, `inf`; Rust's `Display`), no rounding, `(a, b]`; `qcut` breaks at the quantiles of the present non-NaN numbers (`probs`, or `k / bins`) between open ends `-inf` and `inf`, so `bins` bins however the data lie, and no number to cut leaves every row null. `CutSpec.style`/`QcutSpec.style = .pandas` is the explicit pandas form (Python's `repr`, `precision` rounding, the lowest edge included, edges from the minimum to the maximum); a `bins` count (pandas' equal-width rule, which polars has no counterpart of) takes `.pandas` for its rounded labels, else it prints the raw edges.
+- `describe` is polars' shape: the rows `count` (non-null cells, a NaN counted), `null_count`, `mean`, `std`, `min`, `25%`, `50%`, `75%`, `max`; `mean` and `std` carry a NaN, `min`/`max` skip it (all NaN gives NaN), the percentiles are `nearest` (`round-half-away((n - 1) q)`) over the values with NaN greatest; a column (or every described column) with no value answers only `count` and `null_count`. Pandas' eight rows with linear percentiles and NaN skipped stay in `describeWith` (with `include`/`exclude`/`all`, custom percentiles and the text kinds), whose default W3 makes an option of `describe`.
+- `pivot` with `sum` fills an empty cell with 0 (polars), not null (pandas' `pivot_table`); any other function leaves null; `fill`/`fill_value` win. The cells are floats here (the `sum` result type of `aggregate`, § D2), where both engines keep an int column int.
+- `top_k`/`bottom_k` (`topK`): a NaN is the greatest value (first with `largest`), a null is never chosen; polars documents the order of the result as unspecified, this module gives the sort's.
 
 Where pandas and polars disagree the verb says which it follows: missing is null or NaN
 throughout (pandas' `isna`; polars' `null_count` counts null only); `find` is polars'

@@ -54,6 +54,11 @@ const known = [_]struct { id: []const u8, why: []const u8, always: bool = true }
     .{ .id = "str-is-", .why = "a missing text is null here, False in pandas' Arrow-backed str dtype" },
     // typed sums
     .{ .id = "pivot_many-sum", .why = "the `sum` of an int column is a float column (as `aggregate`'s, SPEC D2 note); both engines int" },
+    // polars' empty `sum` pivot cell
+    .{ .id = "w2-pivot-margins-sum-", .why = "an empty cell of a `sum` pivot is 0 (polars, E-pivot_nan_key_sum-pl); the vector is pandas' pivot_table, null" },
+    .{ .id = "w2-pivot-many-aggs", .why = "as w2-pivot-margins-sum (the `sum` block)" },
+    // the polars side of these vectors was made with `fill_nan(None)`
+    .{ .id = "factorize-flt-", .why = "NaN is a value with its own code, null stays null (polars' rank dense, E-factorize-pl); the vectors' answers come from pandas' NaN sentinel and from `fill_nan(None)` in tools/oracle2.py", .always = false },
     // skew and kurtosis without spread
     .{ .id = "agg-skew-small", .why = "a group of equal values: both engines NaN, here (and in `tabular`, the twin) 0" },
     .{ .id = "agg-kurt-small", .why = "as agg-skew-small" },
@@ -343,6 +348,7 @@ fn runFrame(a: std.mem.Allocator, c: J) !Frame {
             .out = jstr(s, "out"),
             .bins = if (jopt(s, "bins")) |b| @intCast(b.integer) else 4,
             .probs = probs,
+            .style = .pandas, // the vectors hold pandas' edges (min..max); explicit
             .labels = try strs(a, s.object.get("labels")),
             .duplicates = enumOf(@FieldType(an.QcutSpec, "duplicates"), jstr(s, "duplicates")),
         });
@@ -465,6 +471,7 @@ fn runW2(a: std.mem.Allocator, verb: []const u8, s: J, d: Frame, right: ?Frame) 
         .out = jstr(s, "out"),
         .edges = try floats(a, s.object.get("edges"), &.{}),
         .bins = if (jopt(s, "bins")) |b| @intCast(b.integer) else 0,
+        .style = .pandas, // the vector holds pandas' texts and edges (explicit; the default is polars', SPEC § Reference roles)
         .interval_labels = jbool(s, "interval_labels", false),
         .precision = @intCast(s.object.get("precision").?.integer),
         .right = jbool(s, "right", true),
@@ -474,6 +481,7 @@ fn runW2(a: std.mem.Allocator, verb: []const u8, s: J, d: Frame, right: ?Frame) 
         .col = jstr(s, "col"),
         .out = jstr(s, "out"),
         .bins = @intCast(s.object.get("bins").?.integer),
+        .style = .pandas, // the vector holds pandas' edges (explicit)
         .interval_labels = jbool(s, "interval_labels", false),
     });
     if (eq(u8, verb, "rank_w2")) return win.window(a, d, .{ .value_col = "x", .out = "r", .op = .{ .rank = .{

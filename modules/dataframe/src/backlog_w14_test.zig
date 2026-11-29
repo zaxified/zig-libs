@@ -36,8 +36,11 @@ test "cut: interval edges print as Python's repr (more b)" {
     defer ar.deinit();
     const a = ar.allocator();
     const f = try st.mk(a, &.{.{ .name = "x", .type = .float }}, &.{&.{.{ .float = 0.5e-7 }}});
-    const g = try df.cut(a, f, .{ .col = "x", .out = "o", .edges = &.{ 0, 1e-7, 1e300 }, .interval_labels = true });
+    const g = try df.cut(a, f, .{ .col = "x", .out = "o", .edges = &.{ 0, 1e-7, 1e300 }, .style = .pandas, .interval_labels = true }); // pandas, explicit
     try testing.expectEqualStrings("(0.0, 1e-07]", g.cell(0, "o").?.text);
+    // polars prints the edge as Rust's `Display` does, never in an exponent form
+    const p = try df.cut(a, f, .{ .col = "x", .out = "o", .edges = &.{ 0, 1e-7, 1e300 }, .interval_labels = true });
+    try testing.expectEqualStrings("(0, 0.0000001]", p.cell(0, "o").?.text);
 }
 
 test "describeWith: no column to describe is BadArgument (more f)" {

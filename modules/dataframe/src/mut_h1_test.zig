@@ -397,18 +397,26 @@ test "mutation 2026-11-28: ewm refuses a NaN or infinite alpha; win_type refuses
     _ = try df.window(a, f, .{ .value_col = "x", .out = "o", .op = .{ .rolling = .{ .window = 3, .win_type = .{ .kaiser = .{ .beta = 700 } } } } });
 }
 
-test "mutation 2026-11-28: describe of a column without values has null quantiles, no read of an empty slice (h1 663)" {
+test "mutation 2026-11-28: describe of a column without values answers count and null_count only, no read of an empty slice (h1 663)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const f = try xFrame(a, .float, &.{ .null, .null });
     const g = try df.describe(a, f, &.{"x"});
+    // polars (A-describe-allnull-pl, SPEC § Reference roles): two rows, count 0 and null_count 2.
+    try testing.expectEqual(@as(usize, 2), g.len);
     const lab = g.columns[0].name;
+    try testing.expectEqualStrings("count", g.cell(0, lab).?.text);
+    try testing.expectEqualStrings("null_count", g.cell(1, lab).?.text);
+    try testing.expectEqual(@as(f64, 0), g.cell(0, "x").?.float);
+    try testing.expectEqual(@as(f64, 2), g.cell(1, "x").?.float);
+    // pandas' shape (`describeWith`): eight rows, every statistic past `count` null.
+    const p = try df.describeWith(a, f, .{ .cols = &.{"x"} });
     var seen: usize = 0;
-    for (0..g.len) |r| {
-        const l = g.cell(r, lab).?;
+    for (0..p.len) |r| {
+        const l = p.cell(r, p.columns[0].name).?;
         if (l == .text and (std.mem.eql(u8, l.text, "50%") or std.mem.eql(u8, l.text, "max") or std.mem.eql(u8, l.text, "min"))) {
-            try testing.expect(g.cell(r, "x").? == .null);
+            try testing.expect(p.cell(r, "x").? == .null);
             seen += 1;
         }
     }
@@ -431,10 +439,15 @@ test "mutation 2026-11-28: cut: interval labels get more decimals when two edges
     defer arena.deinit();
     const a = arena.allocator();
     const f = try xFrame(a, .float, &.{ .{ .float = 0.5 }, .{ .float = 1.00015 }, .{ .float = 1.5 } });
-    const g = try df.cut(a, f, .{ .col = "x", .out = "b", .edges = &.{ 0, 1.0001, 1.0002, 2 }, .interval_labels = true });
+    const g = try df.cut(a, f, .{ .col = "x", .out = "b", .edges = &.{ 0, 1.0001, 1.0002, 2 }, .style = .pandas, .interval_labels = true }); // pandas, explicit
     try testing.expectEqualStrings("(0.0, 1.0001]", g.cell(0, "b").?.text);
     try testing.expectEqualStrings("(1.0001, 1.0002]", g.cell(1, "b").?.text);
     try testing.expectEqualStrings("(1.0002, 2.0]", g.cell(2, "b").?.text);
+    // polars: the edges as they are, no rounding to a precision
+    const pg = try df.cut(a, f, .{ .col = "x", .out = "b", .edges = &.{ 0, 1.0001, 1.0002, 2 }, .interval_labels = true });
+    try testing.expectEqualStrings("(0, 1.0001]", pg.cell(0, "b").?.text);
+    try testing.expectEqualStrings("(1.0001, 1.0002]", pg.cell(1, "b").?.text);
+    try testing.expectEqualStrings("(1.0002, 2]", pg.cell(2, "b").?.text);
     const h = try xFrame(a, .float, &.{ .{ .float = 0.5 }, .{ .float = 1.5 } });
     const k = try df.cut(a, h, .{ .col = "x", .out = "b", .edges = &.{ 0, 1, 2 }, .break_out = "br" });
     try testing.expectEqual(@as(f64, 1), k.cell(0, "br").?.float);
@@ -1008,7 +1021,7 @@ test "mutation 2026-11-28: qcut with an infinite value: a probability on a data 
     const a = arena.allocator();
     const inf = std.math.inf(f64);
     const f = try xFrame(a, .float, &.{ .{ .float = 1 }, .{ .float = 2 }, .{ .float = inf } });
-    const g = try df.qcut(a, f, .{ .col = "x", .out = "q", .probs = &.{ 0, 0.5, 1 }, .break_out = "b" });
+    const g = try df.qcut(a, f, .{ .col = "x", .out = "q", .probs = &.{ 0, 0.5, 1 }, .style = .pandas, .break_out = "b" }); // pandas, explicit
     try testing.expectEqual(@as(f64, 2), g.cell(0, "b").?.float);
     try testing.expectEqual(@as(f64, 2), g.cell(1, "b").?.float);
     try testing.expectEqual(inf, g.cell(2, "b").?.float);

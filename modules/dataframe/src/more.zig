@@ -588,9 +588,14 @@ fn groupSizes(a: std.mem.Allocator, f: Frame, spec: ValueCountsSpec) Error!Frame
     return out;
 }
 
-/// pandas' `describe()`: one row per statistic (`count`, `mean`, `std`, `min`, `25%`,
-/// `50%`, `75%`, `max`), a first column `statistic`, then one float column per
-/// numeric column (`cols` empty) or per named column, missing values skipped.
+/// polars' `describe` (SPEC § Reference roles): one row per statistic (`count`, `null_count`,
+/// `mean`, `std`, `min`, `25%`, `50%`, `75%`, `max`), a first column `statistic`, then one float
+/// column per numeric column (`cols` empty) or per named column. `count` is the non-null cells
+/// (a NaN is a value and is counted), `null_count` the null ones. NaN propagates through `mean`
+/// and `std`; `min` and `max` ignore it (all NaN: NaN); the percentiles are polars' default
+/// `nearest` over the values with NaN the greatest. When no described column holds a value, only
+/// the `count` and `null_count` rows are answered. Pandas' shape (eight rows, linear percentiles,
+/// NaN skipped, `include`/`exclude`) stays in `describeWith`.
 pub fn describe(a: std.mem.Allocator, f: Frame, cols_in: []const []const u8) Error!Frame {
     return describeImpl(a, f, cols_in, true);
 }
@@ -598,7 +603,7 @@ pub fn describe(a: std.mem.Allocator, f: Frame, cols_in: []const []const u8) Err
 /// `f` with every column whose storage holds floats declared `.float`: a frame built cell by
 /// cell can declare a duration or timestamp column over float storage, and `aggregate` would
 /// convert its `min`/`max` to the declared kind (whole microseconds, losing a `-0.0`) where
-/// `describeTyped` reads the floats as they are (fuzz seed 14963). Other columns unchanged.
+/// `describe` reads the floats as they are (fuzz seed 14963). Other columns unchanged.
 fn floatStorageAsFloat(a: std.mem.Allocator, f: Frame) Error!Frame {
     var any = false;
     for (f.columns, 0..) |c, ci| {
@@ -614,22 +619,121 @@ fn floatStorageAsFloat(a: std.mem.Allocator, f: Frame) Error!Frame {
     return g;
 }
 
-fn describeImpl(a: std.mem.Allocator, f_in: Frame, cols_in: []const []const u8, comptime typed: bool) Error!Frame {
-    const f = try floatStorageAsFloat(a, f_in);
+/// The columns `describe` / `describePandas` take: the named ones, else every numeric one by declared type.
+fn describeNames(a: std.mem.Allocator, f: Frame, nm: *const fm.NameIndex, cols_in: []const []const u8) Error![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
-    var nm = try fm.NameIndex.init(a, f.columns);
-    defer nm.deinit(a);
     if (cols_in.len > 0) {
         for (cols_in) |c| {
             _ = try nm.must(c);
             try names.append(a, c);
         }
     } else {
-        // Chosen by the declared types (`f_in`), not by `floatStorageAsFloat`'s view.
-        for (f_in.columns) |c| {
+        for (f.columns) |c| {
             if (dtype.isNumeric(c.type) or c.type == .decimal) try names.append(a, c.name);
         }
     }
+    return names.items;
+}
+
+const polars_rows = [_][]const u8{ "count", "null_count", "mean", "std", "min", "25%", "50%", "75%", "max" };
+
+/// polars' ordering for the percentiles: NaN is the greatest value.
+fn nanGreatest(_: void, x: f64, y: f64) bool {
+    if (std.math.isNan(x)) return false;
+    return std.math.isNan(y) or x < y;
+}
+
+/// The nine statistics of the present values `xs` (row order; NaN included) and `nulls` null cells.
+/// Sorts `xs`. Both paths of `describe` end here, so they differ only in how they read the column.
+fn polarsStats(xs: []f64, nulls: usize, cells: *[9]Value) void {
+    const n = xs.len;
+    cells[0] = .{ .float = @floatFromInt(n) };
+    cells[1] = .{ .float = @floatFromInt(nulls) };
+    for (cells[2..]) |*c| c.* = .null;
+    if (n == 0) return;
+    var sum: f64 = 0;
+    var mo: core.Moments = .{};
+    var lo: f64 = undefined;
+    var hi: f64 = undefined;
+    var have = false;
+    for (xs) |x| {
+        sum += x;
+        mo.add2(x);
+        if (std.math.isNan(x)) continue; // min and max ignore NaN (polars)
+        if (!have) {
+            lo = x;
+            hi = x;
+            have = true;
+        } else {
+            if (x < lo) lo = x;
+            if (x > hi) hi = x;
+        }
+    }
+    cells[2] = .{ .float = sum / @as(f64, @floatFromInt(n)) };
+    if (core.momentResult(mo, .std, 1).asFloat()) |s| cells[3] = .{ .float = s };
+    cells[4] = .{ .float = if (have) lo else std.math.nan(f64) };
+    cells[8] = .{ .float = if (have) hi else std.math.nan(f64) };
+    std.mem.sort(f64, xs, {}, nanGreatest);
+    const qs = [3]f64{ 0.25, 0.5, 0.75 };
+    for (qs, 5..) |q, at| {
+        // `nearest`: the order statistic at round-half-away((n - 1) q).
+        const idx: usize = @intFromFloat(@round(@as(f64, @floatFromInt(n - 1)) * q));
+        cells[at] = .{ .float = xs[idx] };
+    }
+}
+
+fn describeImpl(a: std.mem.Allocator, f: Frame, cols_in: []const []const u8, comptime typed: bool) Error!Frame {
+    var nm = try fm.NameIndex.init(a, f.columns);
+    defer nm.deinit(a);
+    const names = try describeNames(a, f, &nm, cols_in);
+    const per = try a.alloc([9]Value, names.len);
+    defer a.free(per);
+    const vals = try a.alloc(f64, f.len);
+    defer a.free(vals);
+    var any_present = false;
+    for (names, per) |n, *cells| {
+        const col = f.columnAt(try nm.must(n));
+        var m: usize = 0;
+        var nulls: usize = 0;
+        for (0..f.len) |i| {
+            // The typed read of an int, float or decimal column, else the cell read.
+            const x: ?f64 = if (typed) switch (col) {
+                .int => |c| if (c.isValid(i)) @as(f64, @floatFromInt(c.values[i])) else null,
+                .float => |c| if (c.isValid(i)) c.values[i] else null,
+                .decimal => |c| if (c.isValid(i)) (Value{ .decimal = c.values[i] }).asFloat() else null,
+                .nulls => null,
+                else => col.get(i).asFloat(),
+            } else col.get(i).asFloat();
+            if (x) |v| {
+                vals[m] = v;
+                m += 1;
+            } else if (col.get(i) == .null) nulls += 1;
+        }
+        if (m > 0) any_present = true;
+        polarsStats(vals[0..m], nulls, cells);
+    }
+    // Nothing present anywhere: polars answers `count` and `null_count` only.
+    const rows: usize = if (any_present or names.len == 0) polars_rows.len else 2;
+    const cols = try a.alloc(Column, 1 + names.len);
+    cols[0] = .{ .name = "statistic", .type = .text };
+    for (cols[1..], names) |*c, n| c.* = .{ .name = n, .type = .float };
+    const data = try a.alloc(ColumnData, cols.len);
+    var cells: [polars_rows.len]Value = undefined;
+    for (cells[0..rows], polars_rows[0..rows]) |*c, nme| c.* = .{ .text = nme };
+    data[0] = try fm.columnFromCells(a, cells[0..rows]);
+    for (per, data[1..]) |p, *d| d.* = try fm.columnFromCells(a, p[0..rows]);
+    return .{ .columns = cols, .data = data, .len = rows };
+}
+
+/// pandas' `describe()`: one row per statistic (`count`, `mean`, `std`, `min`, `25%`,
+/// `50%`, `75%`, `max`), linear percentiles, missing values (NaN included) skipped. The pandas
+/// shape behind `describeWith`; W3 gives `describe` an explicit option for it.
+fn describePandas(a: std.mem.Allocator, f_in: Frame, cols_in: []const []const u8) Error!Frame {
+    const f = try floatStorageAsFloat(a, f_in);
+    var nm = try fm.NameIndex.init(a, f.columns);
+    defer nm.deinit(a);
+    // Chosen by the declared types (`f_in`), not by `floatStorageAsFloat`'s view.
+    const names = try describeNames(a, f_in, &nm, cols_in);
     const stats = [_]struct { name: []const u8, func: sp.AggFn, q: f64 = 0.5 }{
         .{ .name = "count", .func = .count },
         .{ .name = "mean", .func = .mean },
@@ -640,25 +744,19 @@ fn describeImpl(a: std.mem.Allocator, f_in: Frame, cols_in: []const []const u8, 
         .{ .name = "75%", .func = .quantile, .q = 0.75 },
         .{ .name = "max", .func = .max },
     };
-    const cols = try a.alloc(Column, 1 + names.items.len);
+    const cols = try a.alloc(Column, 1 + names.len);
     cols[0] = .{ .name = "statistic", .type = .text };
-    for (cols[1..], names.items) |*c, n| c.* = .{ .name = n, .type = .float };
+    for (cols[1..], names) |*c, n| c.* = .{ .name = n, .type = .float };
     const data = try a.alloc(ColumnData, cols.len);
     var cells: [stats.len]Value = undefined;
     for (&cells, stats) |*c, st| c.* = .{ .text = st.name };
     data[0] = try fm.columnFromCells(a, &cells);
     const aggs = try a.alloc(sp.AggCol, stats.len);
     defer a.free(aggs);
-    for (names.items, data[1..]) |n, *d| {
-        if (typed and f.len < keys.none) {
-            if (try describeTyped(a, f.columnAt(try nm.must(n)), f.len, &cells)) {
-                d.* = try fm.columnFromCells(a, &cells);
-                continue;
-            }
-        }
-        for (aggs, stats) |*ag, st| ag.* = .{ .src = n, .out = st.name, .func = st.func, .q = st.q };
-        // `describe` reports floats of the stored value, as `describeTyped` does: a duration or
-        // timestamp quantile must not be cut to whole microseconds (fuzz seed 1841).
+    for (names, data[1..]) |n, *d| {
+        // pandas: linear quantiles, NaN skipped; `describe` reports floats of the stored value: a
+        // duration or timestamp quantile must not be cut to whole microseconds (fuzz seed 1841).
+        for (aggs, stats) |*ag, st| ag.* = .{ .src = n, .out = st.name, .func = st.func, .q = st.q, .interpolation = .linear };
         const one = try verbs.aggregate(a, f, .{ .group_by = &.{}, .aggs = aggs, .skip_na = true, .temporal_results = false });
         for (&cells, 0..) |*c, si| {
             // No rows: every statistic stays null.
@@ -797,7 +895,7 @@ pub fn describeWith(a: std.mem.Allocator, f: Frame, spec: DescribeSpec) Describe
         const names = try a.alloc([]const u8, sel.items.len);
         for (names, sel.items) |*n, ci| n.* = f.columns[ci].name;
         // `describe` reads an empty list as "every numeric column": say the empty selection here.
-        if (names.len > 0) return describe(a, f, names);
+        if (names.len > 0) return describePandas(a, f, names);
     }
 
     const per = try a.alloc(std.ArrayList(NamedStat), sel.items.len);
@@ -942,123 +1040,6 @@ fn describeNumberLike(a: std.mem.Allocator, col: ColumnData, rows: usize, kind: 
         try out.append(a, .{ .name = try percentLabel(a, p), .v = v });
     }
     try out.append(a, .{ .name = "max", .v = if (m == 0) .null else try mk(a, kind, xs[m - 1]) });
-}
-
-/// `describe`'s eight statistics of one numeric column straight from its typed array,
-/// into `cells`, with the arithmetic of the `aggregate` loops it replaces: the present,
-/// non-NaN values in row order, summed and folded by Welford in that order, min and max by
-/// strict `<` / `>`, the quantiles by `core.quantileInterp` over a fresh copy each (it
-/// reorders, and a tie between 0.0 and -0.0 depends on the order). Returns false for any
-/// other storage (bool, text, boxed): the aggregate path decides.
-fn describeTyped(a: std.mem.Allocator, col: ColumnData, rows: usize, cells: *[8]Value) Error!bool {
-    switch (col) {
-        .int => |c| try describeRun(i64, a, c, rows, cells),
-        .float => |c| try describeRun(f64, a, c, rows, cells),
-        .decimal => |c| try describeRun(i128, a, c, rows, cells),
-        .nulls => {
-            for (cells) |*c| c.* = .null;
-            // No cell is present: `count` is 0, the rest are null.
-            if (rows > 0) cells[0] = .{ .float = 0 };
-        },
-        else => return false,
-    }
-    return true;
-}
-
-fn describeRun(comptime T: type, a: std.mem.Allocator, c: fm.TypedColumn(T), rows: usize, cells: *[8]Value) Error!void {
-    // No rows: the aggregate has no group, so every statistic is null.
-    if (rows == 0) {
-        for (cells) |*x| x.* = .null;
-        return;
-    }
-    const vals = try a.alloc(f64, rows);
-    defer a.free(vals);
-    var m: usize = 0;
-    var sum: f64 = 0;
-    var mo: core.Moments = .{};
-    var lo: T = undefined;
-    var hi: T = undefined;
-    var have = false;
-    var neg_zero = false;
-    for (0..rows) |i| {
-        if (!c.isValid(i)) continue;
-        const raw = c.values[i];
-        const x: f64 = switch (T) {
-            f64 => raw,
-            i64 => @floatFromInt(raw),
-            else => (Value{ .decimal = raw }).asFloat().?,
-        };
-        if (std.math.isNan(x)) continue;
-        if (x == 0 and std.math.signbit(x)) neg_zero = true;
-        vals[m] = x;
-        m += 1;
-        sum += x;
-        mo.add2(x);
-        if (!have) {
-            lo = raw;
-            hi = raw;
-            have = true;
-        } else {
-            if (raw < lo) lo = raw;
-            if (raw > hi) hi = raw;
-        }
-    }
-    const toF = struct {
-        fn f(v: Value) Value {
-            return if (v.asFloat()) |x| .{ .float = x } else .null;
-        }
-    }.f;
-    cells[0] = .{ .float = @floatFromInt(m) };
-    cells[1] = if (m == 0) .null else .{ .float = sum / @as(f64, @floatFromInt(m)) };
-    cells[2] = toF(core.momentResult(mo, .std, 1));
-    cells[3] = if (have) toF(switch (T) {
-        f64 => Value{ .float = lo },
-        i64 => Value{ .int = lo },
-        else => Value{ .decimal = lo },
-    }) else .null;
-    cells[7] = if (have) toF(switch (T) {
-        f64 => Value{ .float = hi },
-        i64 => Value{ .int = hi },
-        else => Value{ .decimal = hi },
-    }) else .null;
-    const buf = try a.alloc(f64, m);
-    defer a.free(buf);
-    const qs = [3]f64{ 0.25, 0.5, 0.75 };
-    if (m == 0) {
-        cells[4] = .null;
-        cells[5] = .null;
-        cells[6] = .null;
-    } else if (neg_zero) {
-        // A -0.0 among the values: which zero a selection returns depends on the order
-        // it started from, so each quantile selects from its own copy of the input order.
-        for (qs, 4..) |q, at| {
-            @memcpy(buf, vals[0..m]);
-            cells[at] = toF(core.quantileInterp(buf, q, .linear));
-        }
-    } else {
-        // Without -0.0 equal values are the same bits, so the order statistics do not
-        // depend on the order: select the median, then the quartiles inside its halves.
-        @memcpy(buf, vals[0..m]);
-        var ks: [3]usize = undefined;
-        var fr: [3]f64 = undefined;
-        for (qs, &ks, &fr) |q, *l, *f| {
-            const h = @as(f64, @floatFromInt(m - 1)) * q;
-            l.* = @intFromFloat(@floor(h));
-            f.* = h - @floor(h);
-        }
-        keys.selectKth(buf, ks[1]);
-        if (ks[0] < ks[1]) keys.selectKth(buf[0..ks[1]], ks[0]);
-        if (ks[2] > ks[1]) keys.selectKth(buf[ks[1] + 1 ..], ks[2] - ks[1] - 1);
-        for (ks, fr, 4..) |l, f, at| {
-            var v = buf[l];
-            if (f != 0 and l + 1 < m) {
-                var top = buf[l + 1];
-                for (buf[l + 2 ..]) |x| top = @min(top, x);
-                v = buf[l] + f * (top - buf[l]);
-            }
-            cells[at] = .{ .float = v };
-        }
-    }
 }
 
 pub const QuantilesSpec = struct {
@@ -1269,9 +1250,18 @@ pub fn replace(a: std.mem.Allocator, f: Frame, spec: ReplaceSpec) Error!Frame {
     return withColumn(a, f, ci, ty, try fm.conform(a, try fm.columnFromCells(a, cells), ty, f.len));
 }
 
+/// Whose texts and edge rules `cut` / `qcut` follow: polars' (the default, SPEC § Reference roles) or
+/// pandas'. Polars prints each edge as it is (`1`, `2.5`, `inf`), never rounded, and `qcut` breaks at
+/// the quantiles with open ends (`-inf`, `inf`); pandas prints Python's `repr` of edges rounded to
+/// `precision` and `qcut` takes its edges from the minimum to the maximum.
+pub const BinStyle = enum { polars, pandas };
+
 pub const CutSpec = struct {
     col: []const u8,
     out: []const u8,
+    /// Interval label texts: see `BinStyle`. `precision` and the lowered first edge of `include_lowest` are
+    /// pandas' and are read only with `.pandas`.
+    style: BinStyle = .polars,
     /// Ascending bin edges, at least two: `edges.len - 1` bins. Empty: `bins` decides.
     edges: []const f64 = &.{},
     /// pandas `cut(x, bins=n)`: that many equal-width bins over the column's min..max, the
@@ -1287,7 +1277,7 @@ pub const CutSpec = struct {
     /// pandas' `_round_frac` does (more of them when two edges would print alike). Without
     /// `labels`; the text is the one pandas prints, with `inf` for an infinite edge.
     interval_labels: bool = false,
-    /// pandas' `precision`, the decimals the interval labels keep (default 3).
+    /// pandas' `precision`, the decimals the interval labels keep (default 3; `.pandas` style only).
     precision: u8 = 3,
     /// Also write each row's bin right edge as a float column of this name: polars `include_breaks`
     /// (its `breakpoint` field; give `-inf`/`inf` as outer edges for polars' open ends).
@@ -1358,6 +1348,21 @@ fn edgeText(a: std.mem.Allocator, x: f64) std.mem.Allocator.Error![]const u8 {
     return a.dupe(u8, textio.formatFloat(&buf, x));
 }
 
+/// An edge as polars prints it (Rust's `Display` of an `f64`): `1`, `2.5`, `0.0000001`, `inf`.
+fn polarsEdgeText(a: std.mem.Allocator, x: f64) std.mem.Allocator.Error![]const u8 {
+    if (std.math.isInf(x)) return if (x > 0) "inf" else "-inf";
+    return a.print("{d}", .{x});
+}
+
+/// The texts polars gives the bins: `(a, b]` / `[a, b)` of the edges as they are.
+fn polarsIntervalLabels(a: std.mem.Allocator, e: []const f64, right: bool) std.mem.Allocator.Error![]const []const u8 {
+    const out = try a.alloc([]const u8, e.len - 1);
+    for (out, 0..) |*l, i| {
+        l.* = try a.print("{s}{s}, {s}{s}", .{ if (right) "(" else "[", try polarsEdgeText(a, e[i]), try polarsEdgeText(a, e[i + 1]), if (right) "]" else ")" });
+    }
+    return out;
+}
+
 /// The texts pandas gives the bins: `(a, b]` / `[a, b)` of the rounded edges.
 fn intervalLabels(a: std.mem.Allocator, e: []const f64, right: bool, include_lowest: bool, precision: u8) std.mem.Allocator.Error![]const []const u8 {
     var p: i32 = precision;
@@ -1406,7 +1411,7 @@ pub fn cut(a: std.mem.Allocator, f: Frame, spec: CutSpec) CutError!Frame {
     }
     if (spec.labels.len != 0 and spec.labels.len != e.len - 1) return error.BadEdges;
     const labels: []const []const u8 = if (spec.labels.len != 0) spec.labels else if (spec.interval_labels)
-        try intervalLabels(a, e, spec.right, spec.include_lowest, spec.precision)
+        (if (spec.style == .polars) try polarsIntervalLabels(a, e, spec.right) else try intervalLabels(a, e, spec.right, spec.include_lowest, spec.precision))
     else
         &.{};
     const col = f.columnAt(ci);

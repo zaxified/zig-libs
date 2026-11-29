@@ -534,10 +534,19 @@ test "describe: a quartile that lands on an infinity is the infinity, not NaN (m
     const a = arena.allocator();
     const inf = std.math.inf(f64);
     const f = try fx(&.{ 1, 2, inf, inf, inf }, a);
-    const d = try df.describe(a, f, &.{});
+    // pandas' shape (`describeWith`, linear): the 25 % is 2, the median and 75 % the infinity.
+    const d = try df.describeWith(a, f, .{});
     try expectCell(d, 4, "x", .{ .float = 2 });
     try expectCell(d, 5, "x", .{ .float = inf });
     try expectCell(d, 6, "x", .{ .float = inf });
+    // polars' shape (`describe`, SPEC § Reference roles): nine rows, `nearest` percentiles, so row 5 is the
+    // order statistic at round(4 * 0.25) = 1 (2), rows 6 and 7 the ones at 2 and 3 (inf); min 1, max inf.
+    const p = try df.describe(a, f, &.{});
+    try expectCell(p, 4, "x", .{ .float = 1 });
+    try expectCell(p, 5, "x", .{ .float = 2 });
+    try expectCell(p, 6, "x", .{ .float = inf });
+    try expectCell(p, 7, "x", .{ .float = inf });
+    try expectCell(p, 8, "x", .{ .float = inf });
 }
 
 test "cut: label count and the closed upper edge of a left-closed last bin (mut 14074 14079)" {
@@ -1127,10 +1136,15 @@ test "qcut: bins cap, probability bounds, NaN skipped, an existing output name (
     try testing.expectError(error.TooLarge, df.qcut(a, f, .{ .col = "x", .out = "b", .bins = (1 << 20) + 1 }));
     const many = try df.qcut(a, f, .{ .col = "x", .out = "b", .bins = 1 << 20 });
     try testing.expectEqual(@as(usize, 5), many.len);
-    const ok = try df.qcut(a, f, .{ .col = "x", .out = "b", .probs = &.{ 0, 0.5, 1 } });
+    const ok = try df.qcut(a, f, .{ .col = "x", .out = "b", .probs = &.{ 0, 0.5, 1 }, .style = .pandas }); // pandas, explicit
     try expectCell(ok, 0, "b", .{ .int = 0 });
     try expectCell(ok, 3, "b", .{ .int = 1 });
     try expectCell(ok, 4, "b", .null);
+    // polars: the break at 0.5 (2.5 of 1..4, the NaN takes no part), NaN in no bin
+    const pl = try df.qcut(a, f, .{ .col = "x", .out = "b", .probs = &.{0.5} });
+    try expectCell(pl, 1, "b", .{ .int = 0 });
+    try expectCell(pl, 2, "b", .{ .int = 1 });
+    try expectCell(pl, 4, "b", .null);
     try testing.expectError(error.BadEdges, df.qcut(a, f, .{ .col = "x", .out = "b", .probs = &.{ 0, 0.5, 0.5, 1 }, .duplicates = .drop }));
     try testing.expectError(error.DuplicateColumn, df.qcut(a, f, .{ .col = "x", .out = "x", .bins = 2 }));
 }

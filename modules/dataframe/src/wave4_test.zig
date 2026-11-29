@@ -116,9 +116,10 @@ test "pivotMany and dummies" {
     try testing.expectEqual(@as(usize, 5), p.columns.len);
     try expectCol(p, "r", &.{ t("x"), t("y") });
     try expectCol(p, "v1_p", &.{ fl(1), fl(3) });
-    try expectCol(p, "v1_q", &.{ fl(2), .null });
+    // `sum` fills an empty cell with 0 (polars, E-pivot_nan_key_sum-pl; pandas left null)
+    try expectCol(p, "v1_q", &.{ fl(2), fl(0) });
     try expectCol(p, "v2_p", &.{ fl(10), fl(30) });
-    try expectCol(p, "v2_q", &.{ fl(20), .null });
+    try expectCol(p, "v2_q", &.{ fl(20), fl(0) });
 
     const k = try mk(a, &.{ .{ .name = "r1", .type = .text }, .{ .name = "r2", .type = .int }, .{ .name = "c1", .type = .text }, .{ .name = "c2", .type = .int }, .{ .name = "v", .type = .int } }, &.{
         &.{ t("x"), i(1), t("p"), i(0), i(1) },
@@ -132,7 +133,7 @@ test "pivotMany and dummies" {
     try expectCol(pk, "r1", &.{ t("x"), t("x"), .null });
     try expectCol(pk, "r2", &.{ i(1), i(2), .null });
     try expectCol(pk, "v_p_0", &.{ fl(5), fl(3), fl(5) });
-    try expectCol(pk, "v_p_1", &.{ fl(2), .null, .null });
+    try expectCol(pk, "v_p_1", &.{ fl(2), fl(0), fl(0) }); // empty `sum` cells are 0 (polars, E-pivot_nan_key_sum-pl)
 
     const d = try mk(a, &.{ .{ .name = "n", .type = .int }, .{ .name = "c", .type = .text } }, &.{ &.{ i(1), t("b") }, &.{ i(2), t("a") }, &.{ i(3), .null }, &.{ i(4), t("b") } });
     const dd = try df.dummies(a, d, .{});

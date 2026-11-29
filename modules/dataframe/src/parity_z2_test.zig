@@ -213,7 +213,7 @@ test "element operations over floats, text and nested lists" {
     try check(a, nf, .len, &.{ "[2]", "[1]", "null" });
 }
 
-test "element operations treat NaN as missing, as every aggregation of the module" {
+test "element operations treat NaN as a value, as polars (sum and cum_sum propagate it, min/max skip it, rank puts it last)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -224,13 +224,14 @@ test "element operations treat NaN as missing, as every aggregation of the modul
     const data = try a.dupe(df.ColumnData, &.{try df.columnFromCells(a, &.{lst})});
     const f: Frame = .{ .columns = cols, .data = data, .len = 1 };
     // polars 2.1 keeps NaN as a value on [1.5, 2.5, nan] (polars, SPEC § Reference roles): sum nan, min/max skip it,
-    // count 3. The window kernels (rank, cum_sum) below still treat NaN as missing until the window wave.
+    // count 3. rank gives NaN the greatest rank (A-rank vectors F-rank_average-nanonly: [1, 4, 2, 3]); cum_sum
+    // propagates it (A-cum_sum-nanonly: [1, NaN, NaN, NaN]).
     try check(a, f, .sum, &.{"[nan]"});
     try check(a, f, .min, &.{"[1.5]"});
     try check(a, f, .max, &.{"[2.5]"});
     try check(a, f, .count, &.{"[3]"});
-    try check(a, f, .{ .rank = .{} }, &.{"[1,2,null]"});
-    try check(a, f, .{ .cum = .{ .kind = .sum } }, &.{"[1.5,4,null]"});
+    try check(a, f, .{ .rank = .{} }, &.{"[1,2,3]"});
+    try check(a, f, .{ .cum = .{ .kind = .sum } }, &.{"[1.5,4,nan]"});
 }
 
 test "element operations outside an element scope and malformed bodies are BadExpr" {

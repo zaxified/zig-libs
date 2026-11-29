@@ -62,30 +62,20 @@ const Known = struct { id: []const u8, why: []const u8 };
 // BEGIN KNOWN
 const known: []const Known = &[_]Known{
     // ── group A: A reductions (101) ──
-    .{ .id = "A-describe-mixed-pl", .why = "row count: 8 rows, polars 9" },
-    .{ .id = "A-describe-allnan-pl", .why = "row count: 8 rows, polars 9" },
-    .{ .id = "A-describe-allnull-pl", .why = "row count: 8 rows, polars 2" },
-    .{ .id = "A-describe-nannull-pl", .why = "row count: 8 rows, polars 9" },
-    .{ .id = "A-describe-plain-pl", .why = "row count: 8 rows, polars 9" },
-    .{ .id = "A-describe-nanonly-pl", .why = "row count: 8 rows, polars 9" },
-    .{ .id = "A-describe-nullonly-pl", .why = "row count: 8 rows, polars 9" },
+    .{ .id = "A-cum_count-pl", .why = "no public API: `WindowOp.cum_count` is pandas' 0-based `cumcount`; polars' `cum_count` counts the non-null cells so far (1-based) and has no WindowOp (W3: add it, or name the pandas one apart)" },
+    .{ .id = "A-mode-pl", .why = "no public API: `AggFn.mode` is one value; polars `mode` returns every most frequent value (a list-valued mode, W3)" },
     // ── group B: B missing queries (43) ──
-    .{ .id = "B-describe_null_count-pl", .why = "row count: 8 rows, polars 9" },
     // ── group C: C fills (45) ──
     // ── group D: D dropna (7) ──
     // ── group E: E keys (30) ──
-    .{ .id = "E-group_by_count_nan_vals-pl", .why = "row set differs: [1, 2, 0, \"NaN\", \"NaN\"]" },
-    .{ .id = "E-pivot_nan_key_sum-pl", .why = "no such result column (NaN): other naming/shape" },
-    .{ .id = "E-mode-pl", .why = "row count: 1 rows, polars 3" },
+    .{ .id = "E-pivot_nan_key_sum-pl", .why = "result type: `sum` of an int column is a float column in the module (SPEC § D2 note, `aggregate`-wide; both engines give int); the 0 fill is polars'" },
+    .{ .id = "E-mode-pl", .why = "no public API: one mode per group, polars returns every mode (as A-mode-pl; W3)" },
     // ── group F: F order (42) ──
-    .{ .id = "F-top_k2-mixed-pl", .why = "NaN skipped/filled, polars propagates it: 1 of 2 cells differ; row 1: polars \"NaN\", module 1" },
-    .{ .id = "F-cut-mixed-pl", .why = "2 of 4 cells differ; row 0: polars \"(-inf, 1]\", module \"(-inf, 1.0]\"" },
-    .{ .id = "F-top_k2-nannull-pl", .why = "row count: 0 rows, polars 2" },
-    .{ .id = "F-bottom_k2-nannull-pl", .why = "row count: 0 rows, polars 2" },
-    .{ .id = "F-top_k2-nanonly-pl", .why = "NaN skipped/filled, polars propagates it: 2 of 2 cells differ; row 0: polars \"NaN\", module 3" },
-    .{ .id = "F-cut-nanonly-pl", .why = "3 of 4 cells differ; row 0: polars \"(-inf, 1]\", module \"(-inf, 1.0]\"" },
     // ── group G: G element-wise (63) ──
     // ── group IO: IO text and readers (100) ──
+    .{ .id = "IO-repr_str-pl", .why = "no public API: polars' box-drawn table layout (`shape:` header, dtype row) is a new `render` option" },
+    .{ .id = "IO-read_csv_only_4-pl", .why = "csvstream (zig-libs) skips blank lines, documented in SPEC; polars reads one in a one-column file as a null row: needs a csvstream option" },
+    .{ .id = "IO-read_csv_keepdefault_4-pl", .why = "W3: `null_values = &.{}` is pandas' `keep_default_na=False` and keeps an empty cell as text; polars reads it as null whatever the null list" },
 };
 // END KNOWN
 
@@ -263,7 +253,9 @@ fn aggOut(a: Allocator, f: Frame, src: []const u8, func: sp.AggFn) !Out {
     const r = try verbs.aggregate(a, f, .{
         .group_by = &.{},
         .aggs = &.{.{ .src = src, .out = "o", .func = func }},
-        .skip_na = true,
+        // polars `first` / `last` return the cell as it is, a null included: the module's default (`skip_na = false`).
+        // Every other reduction here asks for the skipping one.
+        .skip_na = func != .first and func != .last,
     });
     return scalarOut(r, "o");
 }
@@ -575,7 +567,7 @@ fn groupF(x: *Ctx) !Out {
     }
     if (eq(u8, n, "cum_max_order")) return winOut(a, f, .cum_max);
     if (eq(u8, n, "cut")) return seriesOut(a, try more.cut(a, f, .{ .col = "x", .out = "o", .edges = &.{ -std.math.inf(f64), 1, 2, std.math.inf(f64) }, .interval_labels = true }), "o");
-    if (eq(u8, n, "qcut")) return seriesOut(a, try an.qcut(a, f, .{ .col = "x", .out = "o", .probs = &.{ 0, 0.5, 1 }, .interval_labels = true }), "o");
+    if (eq(u8, n, "qcut")) return seriesOut(a, try an.qcut(a, f, .{ .col = "x", .out = "o", .probs = &.{0.5}, .interval_labels = true }), "o"); // polars `qcut(2)`: one break, the median
     if (eq(u8, n, "hist")) return frameOut(a, try cf.hist(a, f, .{ .col = "x", .bin_count = 2 }));
     if (eq(u8, n, "sort_by_frame")) return frameOut(a, try verbs.sort(a, f, .{ .key = "a", .then_by = &.{.{ .key = "b" }}, .missing = .last }));
     if (eq(u8, n, "join_asof")) {
@@ -859,6 +851,27 @@ fn cmpSeries(a: Allocator, want: []const J, dt: []const u8, got: Cells, tol: boo
     return null;
 }
 
+/// As `cmpSeries`, the order of the cells not part of the answer (polars: `top_k` is "not guaranteed to be in any
+/// particular order"): every polars cell must meet a distinct cell of the module's.
+fn cmpSeriesUnordered(a: Allocator, want: []const J, dt: []const u8, got: Cells, tol: bool) !?[]const u8 {
+    if (want.len != got.cells.len) return try a.print("{d} rows, polars {d}", .{ got.cells.len, want.len });
+    const used = try a.alloc(bool, got.cells.len);
+    @memset(used, false);
+    for (want) |w| {
+        var found = false;
+        for (got.cells, 0..) |g, gi| {
+            if (!used[gi] and matchCell(w, dt, g, tol)) {
+                used[gi] = true;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return try a.print("no cell like {s}", .{try jsonText(a, w)});
+    }
+    if (!dtypeOk(dt, got.ty)) return try a.print("dtype is {s}, polars {s}", .{ @tagName(got.ty), dt });
+    return null;
+}
+
 fn rowText(a: Allocator, row: []const J) ![]const u8 {
     var parts: std.ArrayList(u8) = .empty;
     for (row, 0..) |c, i| {
@@ -953,6 +966,7 @@ fn compareOut(x: *Ctx, out_in: Out) !?[]const u8 {
             out = .{ .series = .{ .ty = sc.ty, .cells = try a.dupe(Value, &.{sc.v}) } };
         }
         if (out != .series) return "polars gives a column, module another shape";
+        if (std.mem.startsWith(u8, x.name, "top_k") or std.mem.startsWith(u8, x.name, "bottom_k")) return cmpSeriesUnordered(a, vj.array.items, dt, out.series, tol);
         return cmpSeries(a, vj.array.items, dt, out.series, tol);
     }
     return error.BadVector;
@@ -1063,14 +1077,14 @@ test "oracle_nan: polars vectors through the current API" {
                 bad += 1;
                 std.debug.print("NANORACLE {s} :: {s}\n", .{ id, w });
             }
+        } else if (k) |i| {
+            // A stale entry is one failed case (counted once, as `bad`), not also a pass.
+            hit[i] = true;
+            bad += 1;
+            std.debug.print("NANORACLE stale known entry (now matches polars): {s}\n", .{known[i].id});
         } else {
             passed += 1;
             group_tally[gi][1] += 1;
-            if (k) |i| {
-                hit[i] = true;
-                bad += 1;
-                std.debug.print("NANORACLE stale known entry (now matches polars): {s}\n", .{known[i].id});
-            }
         }
     }
     for (known, hit) |k, h| {

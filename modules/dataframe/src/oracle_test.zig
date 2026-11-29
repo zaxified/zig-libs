@@ -36,6 +36,7 @@ const known = [_]struct { id: []const u8, why: []const u8, always: bool = true }
     .{ .id = "-win-ewm-", .why = "ewm on a null row: polars gives null (A-ewm_mean-nullonly), the vector is pandas' running value", .always = false },
     .{ .id = "-nan-group-sum", .why = "NaN in a group sum propagates (A-sum-*), NaN and null are two keys (E-group_by_sum); the vector is pandas'", .always = false },
     .{ .id = "-nan-sum-propagates", .why = "polars skips only null, a NaN propagates (A-sum-mixed); the vector is pandas'", .always = false },
+    .{ .id = "-pivot-sum", .why = "polars fills an empty cell of a `sum` pivot with 0 (E-pivot_nan_key_sum-pl); the vector is pandas' pivot_table, null", .always = false },
     .{ .id = "-nan-nunique", .why = "a NaN is a distinct value (A-n_unique-mixed); the vector is pandas' dropna count", .always = false },
 };
 
@@ -286,7 +287,8 @@ fn runCase(a: std.mem.Allocator, c: J, tables: std.json.ObjectMap) !Frame {
     });
     if (eq(u8, verb, "fillna")) return verbs.fillna(a, d, .{ .subset = try strs(a, s.object.get("subset")), .value = .{ .float = jnum(s.object.get("value").?) } });
     if (eq(u8, verb, "value_counts")) return more.valueCounts(a, d, .{ .cols = try strs(a, s.object.get("cols")) });
-    if (eq(u8, verb, "describe")) return more.describe(a, d, try strs(a, s.object.get("cols")));
+    // pandas answers (SPEC § Reference roles): the pandas shape of `describe` is `describeWith`.
+    if (eq(u8, verb, "describe")) return more.describeWith(a, d, .{ .cols = try strs(a, s.object.get("cols")) });
     if (eq(u8, verb, "clip")) return more.clip(a, d, .{ .col = jstr(s, "col"), .lower = jnum(s.object.get("lower").?), .upper = jnum(s.object.get("upper").?) });
     if (eq(u8, verb, "replace")) {
         const pj = s.object.get("pairs").?.array.items;

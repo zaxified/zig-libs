@@ -444,7 +444,7 @@ test "small cell functions: affixes, replace n, is_ascii, replace_regex n" {
     try testing.expectError(error.BadExpr, ex.mutate(a, f, &.{.{ .out = "o", .expr = .{ .replace_regex = .{ .x = x, .pattern = "a", .with = "X", .n = 0 } } }}));
 }
 
-test "describe: a duration or timestamp quantile stays a float of microseconds on both paths (fuzz seed 1841)" {
+test "describe: a duration or timestamp percentile stays a float of microseconds on both paths (fuzz seed 1841)" {
     var ar = std.heap.ArenaAllocator.init(testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -453,8 +453,9 @@ test "describe: a duration or timestamp quantile stays a float of microseconds o
     for ([_]vm.ColumnType{ .duration, .timestamp }) |ty| {
         const f = try colFrame(a, "t", ty, &.{ .{ .int = 1 }, .{ .int = 2 }, .{ .int = 3 }, .{ .int = 4 } });
         const typed = try more.describe(a, f, &.{"t"});
-        // linear 25 % of 1..4 is 1.75; the aggregate path once cut it to 1 µs.
-        try testing.expectEqual(@as(f64, 1.75), typed.columnAt(1).get(4).float);
+        // The 25 % of 1..4 is the order statistic at round(0.75 * 3) = 1, that is 2 (polars' `nearest`, SPEC § Reference
+        // roles; derived by hand). Row 5 of the nine; it stays a float of microseconds, once cut to whole µs.
+        try testing.expectEqual(@as(f64, 2), typed.columnAt(1).get(5).float);
         try d4b.agree("describe temporal", more.describe(a, f, &.{"t"}), more.test_hooks.describeCells(a, f, &.{"t"}));
     }
     // `aggregate` itself still keeps the time by default.
@@ -493,7 +494,7 @@ test "describe: a duration column over float storage keeps -0.0 on both paths (f
     const f: Frame = .{ .columns = cols, .data = data, .len = 1 };
     try d4b.agree("describe float storage", more.describe(a, f, &.{"d"}), more.test_hooks.describeCells(a, f, &.{"d"}));
     const t = try more.describe(a, f, &.{"d"});
-    try testing.expect(std.math.signbit(t.columnAt(1).get(3).float));
+    try testing.expect(std.math.signbit(t.columnAt(1).get(4).float)); // row 4: `min` (polars rows: count, null_count, mean, std, min, ...)
     // The default selection still goes by the declared type: a duration is not described.
     try testing.expectEqual(@as(usize, 1), (try more.describe(a, f, &.{})).columns.len);
 }

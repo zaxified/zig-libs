@@ -168,12 +168,21 @@ test "qcut: type-7 edges, lowest included, duplicates" {
     const f = try ints(a, "x", &.{ 1, 2, 3, 4, 5, 6, 7, 8 });
     // pandas.qcut(range(1, 9), 4, labels=False) == [0, 0, 1, 1, 2, 2, 3, 3].
     try expectCol(try df.qcut(a, f, .{ .col = "x", .out = "q" }), "q", &.{ .{ .int = 0 }, .{ .int = 0 }, .{ .int = 1 }, .{ .int = 1 }, .{ .int = 2 }, .{ .int = 2 }, .{ .int = 3 }, .{ .int = 3 } });
-    const l = try df.qcut(a, f, .{ .col = "x", .out = "q", .probs = &.{ 0, 0.5, 1 }, .labels = &.{ "lo", "hi" } });
+    const l = try df.qcut(a, f, .{ .col = "x", .out = "q", .probs = &.{ 0, 0.5, 1 }, .style = .pandas, .labels = &.{ "lo", "hi" } }); // pandas' list form, explicit
     try expectCol(l, "q", &.{ .{ .text = "lo" }, .{ .text = "lo" }, .{ .text = "lo" }, .{ .text = "lo" }, .{ .text = "hi" }, .{ .text = "hi" }, .{ .text = "hi" }, .{ .text = "hi" } });
     const d = try ints(a, "x", &.{ 1, 1, 1, 1, 2 });
     try testing.expectError(error.BadEdges, df.qcut(a, d, .{ .col = "x", .out = "q" }));
-    try expectCol(try df.qcut(a, d, .{ .col = "x", .out = "q", .duplicates = .drop }), "q", &.{ .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 } });
-    try testing.expectError(error.BadEdges, df.qcut(a, try ints(a, "x", &.{null}), .{ .col = "x", .out = "q" }));
+    // polars (`allow_duplicates`): the breaks 1, 1, 1 are one break between the open ends, so the 2 is in the bin above it
+    // (by hand: type-7 quartiles of 1 1 1 1 2 are 1, 1, 1; pandas' edges 1..2 gave one bin).
+    try expectCol(try df.qcut(a, d, .{ .col = "x", .out = "q", .duplicates = .drop }), "q", &.{ .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 1 } });
+    try expectCol(try df.qcut(a, d, .{ .col = "x", .out = "q", .duplicates = .drop, .style = .pandas }), "q", &.{ .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 }, .{ .int = 0 } });
+    // polars: nothing to take a quantile of leaves every row null (F-qcut-nannull-pl); pandas' answer is an error
+    const none = try df.qcut(a, try ints(a, "x", &.{ null, null }), .{ .col = "x", .out = "q" });
+    try expectCol(none, "q", &.{ .null, .null });
+    try testing.expectError(error.BadEdges, df.qcut(a, try ints(a, "x", &.{null}), .{ .col = "x", .out = "q", .style = .pandas }));
+    // polars: `probs` are the breaks themselves, two bins from {0.5}
+    const m = try df.qcut(a, f, .{ .col = "x", .out = "q", .probs = &.{0.5}, .labels = &.{ "lo", "hi" } });
+    try expectCol(m, "q", &.{ .{ .text = "lo" }, .{ .text = "lo" }, .{ .text = "lo" }, .{ .text = "lo" }, .{ .text = "hi" }, .{ .text = "hi" }, .{ .text = "hi" }, .{ .text = "hi" } });
     try testing.expectError(error.BadArgument, df.qcut(a, f, .{ .col = "x", .out = "q", .bins = 0 }));
 }
 

@@ -783,8 +783,8 @@ pub const TopKSpec = struct {
     keep: enum { first, last, all } = .first,
 };
 
-/// The `n` best rows by several keys, best first; a row missing any key is never
-/// chosen (pandas drops NaN in `nlargest`).
+/// The `n` best rows by several keys, best first; a row with a null key is never
+/// chosen (polars `top_k_by`). A NaN is the greatest value, so it comes first with `largest`.
 pub fn topK(a: std.mem.Allocator, f: Frame, spec: TopKSpec) Error!Frame {
     return topKImpl(a, f, spec, true);
 }
@@ -860,7 +860,7 @@ fn topKScan(comptime T: type, c: fm.TypedColumn(T), spec: TopKSpec, heap: []Heap
         const row = if (spec.keep == .last) n - 1 - k else k;
         if (!c.isValid(row)) continue;
         const x = c.values[row];
-        if (T == f64 and x != x) continue;
+        // A NaN is a value, the greatest (polars, SPEC § Reference roles): its key is the largest.
         var key = if (T == f64) keys.floatKey(x) else keys.intKey(x);
         if (spec.largest) key = ~key;
         const item: HeapItem = .{ .key = key, .pos = pos, .row = @intCast(row) };
@@ -919,8 +919,8 @@ pub const QcutSpec = struct {
     out: []const u8,
     /// Equal-frequency bins (pandas `qcut(x, q=4)`); ignored when `probs` is set.
     bins: usize = 4,
-    /// Quantile probabilities, ascending in [0, 1], e.g. `{0, 0.1, 0.5, 1}` (pandas'
-    /// list form; polars' `quantiles`).
+    /// Quantile probabilities, ascending in [0, 1], e.g. `{0.1, 0.5}` (polars' `quantiles`;
+    /// pandas' list form is `{0, 0.1, 0.5, 1}`, see `style`).
     probs: []const f64 = &.{},
     /// One per bin; empty: the bin's number (pandas `labels=False`).
     labels: []const []const u8 = &.{},
@@ -932,6 +932,12 @@ pub const QcutSpec = struct {
     interval_labels: bool = false,
     /// As `CutSpec.precision`.
     precision: u8 = 3,
+    /// `.polars` (default): the edges are the quantiles at `probs` (or at `k / bins`, `k = 1 .. bins - 1`)
+    /// between the open ends `-inf` and `inf`, so `bins` bins however the data lie, and no number to
+    /// cut leaves every row null; labels as polars prints them. `.pandas`: the edges are the quantiles at
+    /// `probs` (or `0, 1/bins .. 1`), the first edge included, the labels pandas'; `probs` then
+    /// holds at least two values, the first usually 0 and the last 1.
+    style: more.BinStyle = .polars,
     /// As `CutSpec.break_out` (polars `qcut(include_breaks=True)`'s `breakpoint`).
     break_out: ?[]const u8 = null,
 };
@@ -951,22 +957,25 @@ fn sortedQuantile7(xs: []const f64, q: f64) f64 {
 pub fn qcut(a: std.mem.Allocator, f: Frame, spec: QcutSpec) (Error || more.CutError)!Frame {
     const edges = try qcutEdges(a, f, spec);
     if (f.columnIndex(spec.out) != null) return error.DuplicateColumn;
-    return more.cut(a, f, .{ .col = spec.col, .out = spec.out, .edges = edges, .labels = spec.labels, .include_lowest = true, .interval_labels = spec.interval_labels, .precision = spec.precision, .break_out = spec.break_out });
+    return more.cut(a, f, .{ .col = spec.col, .out = spec.out, .edges = edges, .labels = spec.labels, .include_lowest = spec.style == .pandas, .style = spec.style, .interval_labels = spec.interval_labels, .precision = spec.precision, .break_out = spec.break_out });
 }
 
 /// The edges `qcut` cuts at (pandas `qcut(..., retbins=True)`): the type-7 quantiles of the
-/// present numbers at the probabilities, repeated ones dropped or refused per `duplicates`.
+/// present numbers at the probabilities (between `-inf` and `inf` in the polars `style`), repeated
+/// ones dropped or refused per `duplicates`.
 pub fn qcutEdges(a: std.mem.Allocator, f: Frame, spec: QcutSpec) (Error || more.CutError)![]const f64 {
     const ci = try mustIndex(f, spec.col);
+    const polars = spec.style == .polars;
     var probs: []const f64 = spec.probs;
     if (probs.len == 0) {
         if (spec.bins == 0) return error.BadArgument;
         if (spec.bins > 1 << 20) return error.TooLarge;
-        const p = try a.alloc(f64, spec.bins + 1);
-        for (p, 0..) |*x, i| x.* = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(spec.bins));
+        // polars `qcut(n)`: the inner quantiles `k / n`; pandas: also 0 and 1.
+        const p = try a.alloc(f64, if (polars) spec.bins - 1 else spec.bins + 1);
+        for (p, @intFromBool(polars)..) |*x, i| x.* = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(spec.bins));
         probs = p;
     }
-    if (probs.len < 2) return error.BadEdges;
+    if (probs.len < 2 and !polars) return error.BadEdges;
     for (probs, 0..) |p, i| {
         if (!(p >= 0 and p <= 1)) return error.BadEdges;
         if (i > 0 and !(p > probs[i - 1])) return error.BadEdges;
@@ -980,12 +989,20 @@ pub fn qcutEdges(a: std.mem.Allocator, f: Frame, spec: QcutSpec) (Error || more.
         // polars: the edges are quantiles of the numbers; a NaN takes no part (vector F-qcut-mixed: "(-inf, 2]").
         if (v.asFloat()) |x| if (!std.math.isNan(x)) try vals.append(a, x);
     }
+    const inf = std.math.inf(f64);
+    // polars: no number to take a quantile of gives no break: one open bin, every row null.
+    if (vals.items.len == 0 and polars) {
+        const open = try a.dupe(f64, &.{ -inf, inf });
+        if (spec.labels.len != 0 and spec.labels.len != 1) return error.BadEdges;
+        return open;
+    }
     if (vals.items.len == 0) return error.BadEdges;
     // Sorted once, each edge then read by index: a selection per edge was
     // O(bins x rows), a hang at 2^20 bins over a million rows (review
     // MED 5). Same type-7 formula as `core.quantileInPlace`.
     std.mem.sort(f64, vals.items, {}, std.sort.asc(f64));
     var edges: std.ArrayList(f64) = .empty;
+    if (polars) try edges.append(a, -inf);
     for (probs) |p| {
         const e = sortedQuantile7(vals.items, p);
         if (edges.items.len > 0 and e == edges.items[edges.items.len - 1]) {
@@ -993,6 +1010,11 @@ pub fn qcutEdges(a: std.mem.Allocator, f: Frame, spec: QcutSpec) (Error || more.
             continue;
         }
         try edges.append(a, e);
+    }
+    if (polars) {
+        if (edges.items[edges.items.len - 1] == inf) {
+            if (spec.duplicates == .raise) return error.BadEdges;
+        } else try edges.append(a, inf);
     }
     if (edges.items.len < 2) return error.BadEdges;
     if (spec.labels.len != 0 and spec.labels.len != edges.items.len - 1) return error.BadEdges;

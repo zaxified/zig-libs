@@ -1876,7 +1876,7 @@ fn appendValueKey(a: std.mem.Allocator, buf: *std.ArrayList(u8), v: Value) Error
 /// `row_key` x `col_key` -> `agg(value_col)` (pandas `pivot_table`, polars `pivot`).
 /// Output: `row_key` first (rows in first-seen order), then one column per distinct
 /// `col_key`, numeric-aware ascending, named by the key's text. A cell no row fell
-/// into is null, or `fill_value`. Two keys printing alike get numbered names.
+/// into is null (0 under `sum`, as polars), or `fill_value`. Two keys printing alike get numbered names.
 pub fn pivot(a: std.mem.Allocator, f: Frame, spec: sp.PivotSpec) Error!Frame {
     return pivotImpl(a, f, spec, true);
 }
@@ -1952,7 +1952,8 @@ fn pivotImpl(a: std.mem.Allocator, f: Frame, spec: sp.PivotSpec, typed: bool) Er
     var cell_type = core.aggOutType(f.columns, vi, spec.agg, false);
     var fill: Value = .null;
     var promote = false;
-    const fv: ?f64 = spec.fill_value orelse spec.fill.asFloat();
+    // polars: an empty cell of a `sum` pivot is 0 (E-pivot_nan_key_sum), not null (pandas `pivot_table` leaves NaN).
+    const fv: ?f64 = spec.fill_value orelse spec.fill.asFloat() orelse if (spec.agg == .sum and spec.fill == .null) @as(f64, 0) else null;
     if (fv) |x| {
         if (dtype.isFloat(cell_type)) {
             fill = .{ .float = x };

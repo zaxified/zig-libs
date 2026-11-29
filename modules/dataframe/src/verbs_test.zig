@@ -492,7 +492,8 @@ test "pivot names boolean key columns false and true, in that order false first"
     try testing.expectEqualStrings("false", p.columns[1].name);
     try testing.expectEqualStrings("true", p.columns[2].name);
     try testing.expectEqual(@as(?f64, 20), p.data[1].get(0).asFloat()); // a sum with a missing cell is float, as in pandas
-    try testing.expectEqual(Value.null, p.data[1].get(1));
+    // polars fills an empty cell of a `sum` pivot with 0 (E-pivot_nan_key_sum-pl; pandas' pivot_table left null)
+    try testing.expectEqual(@as(?f64, 0), p.data[1].get(1).asFloat());
     try testing.expectEqual(@as(?f64, 10), p.data[2].get(0).asFloat()); // a sum with a missing cell is float, as in pandas
     try testing.expectEqual(@as(?f64, 30), p.data[2].get(1).asFloat()); // a sum with a missing cell is float, as in pandas
 }
