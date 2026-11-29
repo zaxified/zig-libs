@@ -83,6 +83,28 @@ test "pivotKeys: a NaN row or column key is the null key with the option" {
     try testing.expectEqual(p.columns.len - 1, q.columns.len);
 }
 
+test "pivotKeys: the cells skip a NaN value with the option (delta 2026-11-29)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // One row key, one column key; the values 1 and NaN fall into the one cell.
+    const fr = try st.mk(a, &.{ .{ .name = "r", .type = .float }, .{ .name = "c", .type = .text }, .{ .name = "v", .type = .float } }, &.{
+        &.{ f(1), t("x"), f(1) },
+        &.{ f(1), t("x"), f(nan) },
+    });
+    // `skip_na`: without it a missing value carries into the sum in both views (pandas `skipna=False`).
+    const spec: df.PivotKeysSpec = .{ .row_keys = &.{"r"}, .col_keys = &.{"c"}, .values = &.{"v"}, .agg = .sum, .skip_na = true };
+    var opt = spec;
+    opt.nan_is_missing = true;
+    const p = try df.pivotKeys(a, fr, spec);
+    const q = try df.pivotKeys(a, fr, opt);
+    try testing.expectEqual(@as(usize, 1), p.len);
+    try testing.expectEqual(@as(usize, 1), q.len);
+    // polars: `skip_na` skips a null only, a NaN is a value and carries into the sum; pandas skips it: 1.
+    try testing.expect(isNan(p.columnAt(p.columns.len - 1).get(0)));
+    try testing.expectEqual(@as(f64, 1), q.columnAt(q.columns.len - 1).get(0).asFloat().?);
+}
+
 test "joinAsof: a NaN `on` matches nothing on the left and is skipped on the right with the option" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -118,6 +140,19 @@ test "joinWhereIn: a NaN satisfies no comparison with the option" {
     // `ne` too: a missing cell is unknown, not different (FilterSpec's rule); 0 != 1 holds either way.
     try testing.expectEqual(@as(usize, 2), (try df.joinWhereIn(a, left, right, &ne, "_r", false)).len);
     try testing.expectEqual(@as(usize, 1), (try df.joinWhereIn(a, left, right, &ne, "_r", true)).len);
+    // A NaN on the right side (delta 2026-11-29): polars, 0 < NaN; pandas, no match, and the right column
+    // comes back with a null where it held a NaN.
+    const left2 = try st.mk(a, &.{.{ .name = "x", .type = .float }}, &.{&.{f(0)}});
+    const right2 = try st.mk(a, &.{.{ .name = "y", .type = .float }}, &.{ &.{f(nan)}, &.{f(-1)} });
+    const lt = [_]df.JoinPredicate{.{ .left = "x", .op = .lt, .right = "y" }};
+    const p2 = try df.joinWhereIn(a, left2, right2, &lt, "_r", false);
+    try testing.expectEqual(@as(usize, 1), p2.len);
+    try testing.expect(isNan(p2.cell(0, "y")));
+    try testing.expectEqual(@as(usize, 0), (try df.joinWhereIn(a, left2, right2, &lt, "_r", true)).len);
+    const gt = [_]df.JoinPredicate{.{ .left = "x", .op = .gt, .right = "y" }};
+    const q2 = try df.joinWhereIn(a, left2, right2, &gt, "_r", true);
+    try testing.expectEqual(@as(usize, 1), q2.len);
+    try testing.expectEqual(@as(f64, -1), q2.cell(0, "y").?.asFloat().?);
 }
 
 test "mergeOrdered: a NaN key and a null key are one key with the option" {
