@@ -666,6 +666,18 @@ and `arithScalar` (19), `compare` and `dot` (20), `group_by_dynamic` and sub-dai
 `asfreq` (26), `interpolate` by another column (`interpolate_by`, pandas `"values"`/
 `"time"`) and `nearest` (51), several row and column keys in `pivotKeys` (53).
 
+**Reference roles (owner, 2026-11-29).** Until this date each verb said which engine it followed, and the choices
+contradicted each other (`True` in `render`, `true` in `cast`; NaN missing in `fillna`, a value in `sort`). The rule now:
+**polars is the reference for semantics and types** — this module's table model is polars' (typed columns, a real null,
+nullable integers, no index), so its behaviour follows that model: missing is **null only**, NaN is a float value, result
+types and texts (`true`/`false`) are polars'. **The API is the union of both** (axis S unchanged): pandas' vocabulary
+(`fillna`, `dropna`, `pivot_table`, …) stays, with polars semantics. **pandas compatibility is an explicit runtime
+option** at the call where a pandas user states it (`nan_is_missing = true` on the missing-value verbs, the key verbs and
+the aggregations), never a build option (build options are for size and speed only) and never hidden state. Where polars
+has no such function, pandas decides. **Performance** is still measured against pandas (`ref`) and polars (`fastest`),
+unchanged. The migration of the existing pandas-semantics verbs to this rule is in progress (§ Backlog, "NaN/null
+semantics"); until it lands, the list below says which engine each verb still follows.
+
 Where pandas and polars disagree the verb says which it follows: missing is null or NaN
 throughout (pandas' `isna`; polars' `null_count` counts null only); `find` is polars'
 (byte offset, null when absent; pandas gives -1 and counts characters); `round` scales
@@ -1252,6 +1264,12 @@ engines), and polars' `peak_min`/`peak_max` at the ends of a column, where 2.1.0
 the end cell with 0).
 
 ## Backlog / deferred
+
+- **NaN/null semantics to polars (owner 2026-11-29, in progress):** per § Reference roles, missing becomes null only (NaN a
+  float value) and pandas' "NaN is missing" an explicit runtime `nan_is_missing` option on the missing-value, key and
+  aggregation verbs. Inventory of the 129 decision sites (8 behaviour groups) and the threading plan: the campaign notes.
+  Waves: oracle vectors for polars and pandas → core rule and key family → the pandas options → Expr `Program` capture →
+  I/O defaults and texts (`true`/`false`, NaN written as `NaN`) → mutation delta.
 
 Open items only; everything here is LOW unless marked, and none is a known wrong answer without a refusal or a note in the sections above.
 
