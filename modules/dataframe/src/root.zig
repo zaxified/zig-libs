@@ -621,6 +621,7 @@ test {
     _ = frameops;
     _ = @import("frameops_test.zig");
     _ = @import("oracle2_test.zig");
+    _ = @import("oracle_nan_test.zig");
     _ = @import("review2_test.zig");
     _ = @import("textio.zig");
     _ = csvio;
