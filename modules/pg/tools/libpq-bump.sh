@@ -5,6 +5,8 @@
 # (a minor release such as REL_19_1, or a major such as REL_20_0), as far as a
 # machine can:
 #
+#   0. pull `postgres:<version>` and refuse, before changing anything, an image
+#      whose libpq5 is not that version (PGDG ships the newest libpq everywhere),
 #   1. fetch the tag into tools/pg-upstream/ (gitignored, outside modules/:
 #      check-copyleft walks module dirs; a sparse, blobless clone of the
 #      libpq-relevant paths only),
@@ -12,7 +14,7 @@
 #      pin, and the release notes' "Libpq" section, for review (printed, never
 #      copied into the repository),
 #   3. append each commit to src/libpq_sync.zig as `.open`,
-#   4. pull `postgres:<version>`, record its multi-architecture index digest in
+#   4. record the image's multi-architecture index digest in
 #      tools/interop.zig and scripts/lib/ci-environment.sh,
 #   5. rewrite the pin (`libpq_version`, `libpq_tag`, `libpq_commit`) in
 #      src/root.zig,
@@ -49,6 +51,17 @@ old_tag="$(sed -n 's/^pub const libpq_tag = "\(REL_[0-9_]*\)";$/\1/p' "$root")"
 # The paths libpq is built from, plus the release notes.
 paths=(src/interfaces/libpq src/interfaces/libpq-oauth src/include/libpq src/common src/include/common src/include/mb src/include/postgres_ext.h)
 
+echo "── 0. image postgres:$new_version"
+podman pull -q "docker.io/library/postgres:$new_version" >/dev/null
+# The official images take libpq5 from PGDG, which ships the NEWEST major for
+# every server version (postgres:18.7 carried libpq 19.0 on 2026-11-29). The
+# oracle observes the image's libpq, so it must be the new pin, or nothing
+# below may change.
+image_libpq="$(podman run --rm --network none --entrypoint dpkg-query "docker.io/library/postgres:$new_version" -W -f '${Version}' libpq5)"
+if [[ "${image_libpq%%-*}" != "$new_version" ]]; then
+    echo "libpq-bump: postgres:$new_version carries libpq5 $image_libpq, not $new_version — no image of that libpq to observe; nothing was changed" >&2
+    exit 1
+fi
 echo "── 1. upstream $old_tag → $new_tag"
 if [[ ! -d "$up/.git" ]]; then
     git init -q "$up"
@@ -87,8 +100,7 @@ if [[ ${#commits[@]} -gt 0 ]]; then
     rm -f "$tmp"
 fi
 
-echo "── 4. image postgres:$new_version"
-podman pull -q "docker.io/library/postgres:$new_version" >/dev/null
+echo "── 4. image digest"
 platform_digest="$(podman image inspect "docker.io/library/postgres:$new_version" --format '{{.Digest}}')"
 index_digest="$(podman image inspect "docker.io/library/postgres:$new_version" --format '{{range .RepoDigests}}{{println .}}{{end}}' \
     | sed -n 's/^docker.io\/library\/postgres@//p' | grep -v -x "$platform_digest" | head -1)"
@@ -96,8 +108,7 @@ index_digest="$(podman image inspect "docker.io/library/postgres:$new_version" -
 old_digest="$(sed -n 's/^const image = "docker.io\/library\/postgres@\(sha256:[0-9a-f]*\)";$/\1/p' "$interop")"
 [[ -n "$old_digest" ]] || { echo "libpq-bump: no image digest in $interop" >&2; exit 1; }
 sed -i "s/$old_digest/$index_digest/g" "$interop" "$cienv"
-sed -i "s/postgres:[0-9]*\.[0-9]* (Debian/postgres:$new_version (Debian/; s/of postgres:[0-9]*\.[0-9]*/of postgres:$new_version/" "$interop" "$cienv"
-echo "   index $index_digest"
+echo "   index $index_digest (libpq5 $image_libpq)"
 
 echo "── 5. pin"
 sed -i -e "s/^pub const libpq_version = \"[0-9.]*\";/pub const libpq_version = \"$new_version\";/" \

@@ -32,8 +32,13 @@
 //!
 //!         podman pull docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
 //!
-//!     That is the multi-architecture index of `postgres:19.0` (Debian trixie, glibc 2.41,
-//!     libpq.so.5.19), pinned 2026-11-29.
+//!     That is the multi-architecture index of the official `postgres` image
+//!     whose libpq is the module's pin (`pg.libpq_version`); `tools/libpq-bump.sh`
+//!     rewrites it. ⚠ The image's libpq is NOT always its server's version: the
+//!     Debian images take `libpq5` from PGDG, which ships the newest major for
+//!     every server (postgres:18.7 carried libpq 19.0 on 2026-11-29). That is
+//!     why this program checks `PQlibVersion()` against the pin and the bump
+//!     tool checks the image's `libpq5` before it changes anything.
 //!   - `zig` on PATH (or `ZIG=<path>`): `pgoracle` is built here for glibc into
 //!     the droppable `.zig-cache/pg-interop/`, because `dlopen` needs a dynamic libc
 //!     and this program does not link one.

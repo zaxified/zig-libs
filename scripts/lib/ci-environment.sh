@@ -370,7 +370,8 @@ echo "::endgroup::"
 echo "::group::interop: pg (postgres container)"
 if needs pg; then
 # Pulled here, not by tools/interop.zig: a first pull from docker.io is the slow
-# one. The multi-architecture index of postgres:19.0 (libpq 19.0, the module's pin).
+# one. The multi-architecture index of the postgres image whose libpq is pg's
+# pin (modules/pg/tools/libpq-bump.sh rewrites the digest).
 podman pull -q docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e >/dev/null 2>&1 \
     && echo "postgres image: OK" || echo "postgres image: pull failed"
 else not_needed pg; fi
