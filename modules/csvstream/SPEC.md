@@ -281,7 +281,7 @@ Ids are those of the scope survey; the card's Scope line cites them.
 
 ## Backlog / deferred
 
-None open.
+- **Blank lines as records (requested by `dataframe`, 2026-11-29):** the reader always skips an empty line. polars' `read_csv` reads a blank line of a one-column file as a row with a null; `dataframe` now follows polars' semantics (its SPEC § Reference roles) and cannot without an option here, e.g. `blank_lines: enum { skip, as_record } = .skip`. Until then `dataframe`'s oracle entry `IO-read_csv_only_4` stays known.
 
 ## Anchoring
 
