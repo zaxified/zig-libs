@@ -48,8 +48,19 @@ pub const libpq_reference = struct {
     pub const exports = @import("gen/exports.zig");
 };
 
+/// The parity ledger: every libpq export and connection option of the pinned
+/// release, with what this module does about it (done, planned, or refused
+/// with a reason). Its tests hold it to `libpq_reference`.
+pub const coverage = @import("coverage.zig");
+
+/// Every upstream libpq commit between pins, with what this module did about
+/// it. Filled by `tools/libpq-bump.sh`; a commit left open is a red test.
+pub const libpq_sync = @import("libpq_sync.zig");
+
 test {
     _ = @import("frame.zig");
+    _ = @import("coverage.zig");
+    _ = @import("libpq_sync.zig");
 }
 
 /// `libpq_version` ("19.0") as libpq's PQlibVersion number (190000).
@@ -63,7 +74,12 @@ const pinned_lib_version: u32 = blk: {
 test "the reference tables were generated from the pinned libpq" {
     // A pin bumped without `interop-pg -- --capture` (or the reverse) is caught here,
     // with no container needed.
-    try std.testing.expectEqual(@as(u32, 190000), pinned_lib_version);
+    // Derived a second way, from the tag's REL_<major>_<minor>.
+    var it = std.mem.splitScalar(u8, libpq_tag["REL_".len..], '_');
+    const major = try std.fmt.parseInt(u32, it.next().?, 10);
+    const minor = try std.fmt.parseInt(u32, it.next().?, 10);
+    try std.testing.expectEqual(major * 10000 + minor, pinned_lib_version);
+    try std.testing.expect(major >= 19);
     try std.testing.expectEqual(pinned_lib_version, libpq_reference.conndefaults.lib_version);
     try std.testing.expectEqual(pinned_lib_version, libpq_reference.exports.lib_version);
 }

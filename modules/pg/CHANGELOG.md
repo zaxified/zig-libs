@@ -5,6 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-29** — Version binding:
+  - `coverage` is the parity ledger: all 211 libpq exports and 51 connection options, each `done`,
+    `planned` (phase 1 or 2) or `refused` with a reason. Tests hold it to the reference tables
+    exactly.
+  - `libpq_sync` is the upstream-commit ledger. Its test is red while a commit is open.
+  - `tools/libpq-bump.sh <tag>` moves the pin: fetch, review list, ledger entries, image digest,
+    pin constants, table regeneration.
+  - The pin test now derives the version a second way, from the tag, instead of a literal.
+
 - **2026-11-29** — Live black-box oracle: `tools/interop.zig` runs the pinned libpq inside the
   digest-pinned `postgres:19.0` container (`tools/pgoracle.zig`, `dlopen` of the container's
   `libpq.so.5`). It generates and checks `libpq_reference.conndefaults` (51 connection options
