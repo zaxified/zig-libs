@@ -165,6 +165,49 @@ const SpinLock = struct {
     }
 };
 
+fn sessionOf(ex: *const Exchange) ?[]const u8 {
+    const key = "mcp-session-id: ";
+    const at = std.mem.find(u8, ex.headers, key) orelse return null;
+    const rest = ex.headers[at + key.len ..];
+    return rest[0 .. std.mem.find(u8, rest, "\r\n") orelse rest.len];
+}
+
+/// The transcript in an order that does not depend on the race between the SDK's
+/// two requests after `initialize`: it sends `notifications/initialized` and opens
+/// the session's held `GET` stream concurrently, and they reach the recorder in
+/// either order (full lane 46316609612: `GET` first; the committed transcript:
+/// `notifications/initialized` first). Each `GET` is written right after its
+/// session's `notifications/initialized`. The replay skips the held `GET`
+/// (`src/sdk_oracle.zig`), so this changes what `--check` compares, not what is
+/// replayed.
+fn canonicalOrder(items: []*Exchange) void {
+    var i: usize = 0;
+    while (i < items.len) {
+        const ex = items[i];
+        const init_at = initializedAfter(items, ex, i) orelse {
+            i += 1;
+            continue;
+        };
+        // Move the GET from `i` to just after `init_at`; slot `i` then holds the
+        // next exchange, so `i` stays.
+        std.mem.copyForwards(*Exchange, items[i..init_at], items[i + 1 .. init_at + 1]);
+        items[init_at] = ex;
+    }
+}
+
+/// The index of `ex`'s session's `notifications/initialized` when `ex` is a `GET`
+/// recorded before it (at `at`); null otherwise.
+fn initializedAfter(items: []*Exchange, ex: *const Exchange, at: usize) ?usize {
+    if (!std.mem.eql(u8, ex.method, "GET")) return null;
+    const sid = sessionOf(ex) orelse return null;
+    for (items[at + 1 ..], at + 1..) |o, j| {
+        if (!std.mem.eql(u8, o.method, "POST")) continue;
+        const osid = sessionOf(o) orelse continue;
+        if (std.mem.eql(u8, osid, sid) and std.mem.find(u8, o.body, "\"method\":\"notifications/initialized\"") != null) return j;
+    }
+    return null;
+}
+
 fn serveWrap(s: *http.Server) void {
     s.serve() catch {};
 }
@@ -308,6 +351,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     try w.print("pub const sdk_version = \"{s}\";\n\n", .{std.mem.trim(u8, version, " \n")});
     try w.writeAll("pub const Exchange = struct { method: []const u8, target: []const u8, headers: []const u8, body: []const u8, status: u16, content_type: []const u8, minted_sid: []const u8, response: []const u8 };\n\n");
     try w.writeAll("pub const exchanges = [_]Exchange{\n");
+    canonicalOrder(rec.list.items);
     for (rec.list.items) |ex| {
         if (!ex.done) continue;
         try w.writeAll("    .{ .method = ");
