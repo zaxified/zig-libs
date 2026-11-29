@@ -24,9 +24,33 @@ const Value = ds.Value;
 
 pub const Error = error{ OutOfMemory, TooLarge };
 
-/// A NaN cell: the second half of "missing" (`.null` is the first).
+/// pandas' `isna`: a null or a NaN. MIGRATION (SPEC § Reference roles, 2026-11-29): the module's
+/// rule is becoming polars' — missing is `isNull` only, NaN a float value — with pandas' view
+/// behind an explicit `nan_is_missing` option (`isMissingIn`). Call sites move off this one; it
+/// is deleted when none is left.
 pub fn isMissing(v: Value) bool {
+    return isNa(v);
+}
+
+/// polars: only a null is missing; a NaN is a float value.
+pub inline fn isNull(v: Value) bool {
+    return v == .null;
+}
+
+/// pandas' `isna`: a null or a NaN.
+pub inline fn isNa(v: Value) bool {
     return v == .null or (v == .float and std.math.isNan(v.float));
+}
+
+/// The missing test a verb with a `nan_is_missing` option applies: polars' (`false`, the
+/// default) or pandas' (`true`).
+pub inline fn isMissingIn(v: Value, nan_is_missing: bool) bool {
+    return if (nan_is_missing) isNa(v) else isNull(v);
+}
+
+/// The key mode for `nan_is_missing`: NaN a key of its own (polars) or one with null (pandas).
+pub inline fn nanMode(nan_is_missing: bool) Nan {
+    return if (nan_is_missing) .as_null else .own;
 }
 
 pub const Nan = enum {
