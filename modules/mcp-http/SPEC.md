@@ -6,7 +6,7 @@
 
 **Scope:** parity — the official MCP SDKs' Streamable HTTP servers (python-sdk v2.3.0 the reference, typescript-sdk 2.4.0, go-sdk v1.8.0): the 2026-07-28 stateless transport and the 2025-11-25/2025-06-18 session shape (held GET stream, `Last-Event-ID` replay, DELETE), JSON or SSE responses, held `subscriptions/listen`, cancellation on disconnect, the DNS-rebinding defense (Origin allowlist, `Host` guard, the Go SDK's default localhost protection), and MCP authorization on the resource-server side (RFC 9728 metadata, RFC 6750 challenges, RFC 8707 audience, required and per-operation scopes, `AuthInfo` to handlers); deliberately not: a pluggable event store / cross-node bus, the legacy HTTP+SSE transport, the RFC 8414 mirror (surveyed 2026-11-25; raised from core)
 
-**Audit:** review 2026-09-02 · mutation 2026-11-27 (376/408, 22 eq) · src 5d8ccddabb5d47bf
+**Audit:** review 2026-09-02 · mutation 2026-11-29 (388/421, 23 eq) · src 7182579d34859842
 
 **Hardening:** fuzz 2026-11-25 (MCP_HTTP_FUZZ, ReleaseSafe, clean: `mcp-http-pre-parse` and `mcp-http-top-level-id` 200,000 runs each, `mcp-http-wire` at `.scale` 2 = 100,000 runs — raw HTTP requests against two live sessions: forged session id → 404, foreign Origin → 403, DELETE takes only its own session, damaged requests answered or dropped —, `mcp-http-auth` 200,000 runs — damaged bearer-gated requests, long keys before `method`, repeated and odd `Authorization` fields: a token without the tool scope never runs a tool, every answer one of the gate's statuses) · ct 2026-10-10 (ctgrind: Mcp-Session-Id bytes through the id encoding; 0 in-file after replacing std.fmt `{x}`) · panic 2026-11-25 (independent sweep of every pub entry point, HS-1..HS-5: depth-bounded pre-parse of unauthenticated bodies, scope checks a long key cannot evade (an unreadable body is 400 under `scope_for`), `replay_depth = 0`, header lookups without a null unwrap, indexed session tags)
 **Performance:** ref 0.021–0.061× modelcontextprotocol/python-sdk v2.3.0 (uvicorn; `zig build bench-mcp-http`: stateless JSON `tools/call` and `tools/list` over 20 tools at 1 and 4 keep-alive connections, one Go load generator for every server, bench shield) (measured 2026-11-25)
@@ -275,6 +275,7 @@ Run: `scripts/modtest mcp-http`; the example (`example/main.zig`) is built by
   body, and the annotation-chain depth ceiling.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last
   whole-module mutation run and the delta runs after it.
+- **Delta mutation 2026-11-29** (the socket-free held GET fix: `writeDrained`, `heldGet`'s socket-free branch, `handleGet`'s call): 13 mutants, 12 killed (1 hang), 1 unobservable (the session gone between `heldNow` and `drainAfter`: needs an injected destroy between the two). New tests: a closing session's socket-free held GET ends after its events and frees its eventfd; the connection serves a second request (handled once); `hold_get = false` forgets a closing session.
 - **Delta mutation 2026-11-27 (auth.zig whole; HostGuard, held GET/listen, cancellation in root.zig and
   modern.zig — additive, ~34 % of production lines):** 227 mutants, 207 killed, 20 equivalent or unobservable,
   0 open. Every authorization and host-guard decision is pinned; two were gaps (a non-Bearer header reached the

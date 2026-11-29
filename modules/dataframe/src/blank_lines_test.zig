@@ -167,3 +167,14 @@ test "mutation 2026-11-29: with quoting off an empty line is still a row of null
     try expectRead("a\n1\n\n2\n", .{ .quote = 0 }, "a\n1\n" ++ null_text ++ "\n2\n");
     try expectRead("a\n1\n\n2\n", .{ .quote = 0, .skip_blank_lines = true }, "a\n1\n2\n");
 }
+
+test "mutation 2026-11-29: strptime to a time keeps only the clock of a text with a date (bl1 d2 6)" {
+    // polars `str.to_time("%Y-%m-%d %H:%M")` of "2024-05-06 12:00" is 12:00:00.
+    const dtfn = @import("dtfn.zig");
+    var ar = std.heap.ArenaAllocator.init(testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const layout = try dtfn.translateTimeParse(a, "%Y-%m-%d %H:%M");
+    const v = try dtfn.strptime(a, .{ .text = "2024-05-06 12:00" }, layout, .time);
+    try testing.expectEqual(@as(i64, 12 * 3600 * 1_000_000), v.int);
+}

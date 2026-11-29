@@ -5211,6 +5211,73 @@ test "mutation 2026-11-27: the drain-and-close GET of a session marked closing s
     try testing.expect(!sessions.exists(created.id));
 }
 
+test "mutation 2026-11-29: a socket-free held GET of a closing session ends after its events and frees its eventfd (d2 7, 11)" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var sessions = Sessions.init(gpa);
+    defer sessions.deinit();
+    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    const created = try sessions.create();
+    try testing.expect(try sessions.push(created.id, "{\"n\":1}"));
+    sessions.close(created.id);
+    // The lowest free descriptor before and after: a Hold left un-ended keeps its eventfd.
+    const before: i32 = @intCast(std.os.linux.eventfd(0, 0));
+    _ = std.os.linux.close(before);
+    var wbuf: [256]u8 = undefined;
+    var buf: [4096]u8 = undefined;
+    const got = runWire(&r, getWithSession(&wbuf, created.id, null), &buf);
+    const after: i32 = @intCast(std.os.linux.eventfd(0, 0));
+    _ = std.os.linux.close(after);
+    try testing.expectEqual(before, after);
+    try testing.expect(std.mem.find(u8, got, "data: {\"n\":1}") != null);
+    // Handled once: no second pass of handleGet over the forgotten session.
+    try testing.expect(std.mem.find(u8, got, "Session Not Found") == null);
+}
+
+test "mutation 2026-11-29: a socket-free held GET is handled once, so the connection serves the next request (d2 11)" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var sessions = Sessions.init(gpa);
+    defer sessions.deinit();
+    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    const created = try sessions.create();
+    try testing.expect(try sessions.push(created.id, "{\"n\":1}"));
+    var wbuf: [512]u8 = undefined;
+    const two = try std.mem.print(&wbuf, "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nMcp-Session-Id: {s}\r\n\r\n" ++
+        "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nMcp-Session-Id: {s}\r\nConnection: close\r\n\r\n", .{ created.id, created.id });
+    var buf: [8192]u8 = undefined;
+    const got = runWire(&r, two, &buf);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, got, "HTTP/1.1 200"));
+}
+
+test "mutation 2026-11-29: with hold_get off, the drain-and-close GET of a closing session forgets it (d2 12)" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var sessions = Sessions.init(gpa);
+    defer sessions.deinit();
+    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions, .hold_get = false };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+    const created = try sessions.create();
+    try testing.expect(try sessions.push(created.id, "{\"n\":1}"));
+    sessions.close(created.id);
+    var wbuf: [256]u8 = undefined;
+    var buf: [4096]u8 = undefined;
+    const got = runWire(&r, getWithSession(&wbuf, created.id, null), &buf);
+    try testing.expect(std.mem.find(u8, got, "data: {\"n\":1}") != null);
+    try testing.expect(!sessions.exists(created.id));
+}
+
 test "mutation 2026-11-27: with Transport.listens set, closing the connection of a tools/call still cancels it" {
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
