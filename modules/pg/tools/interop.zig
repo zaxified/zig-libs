@@ -2094,7 +2094,7 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
                 try out.writeAll("CONNECTED\n");
                 continue;
             },
-            .query => |sql| conn.?.exec(sql),
+            .query => |sql| conn.?.pqExec(sql),
             .exec_params => |x| conn.?.execParams(x.sql, .{ .types = x.types, .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
             .prepare => |x| conn.?.prepare(x.name, x.sql, x.types),
             .exec_prepared => |x| conn.?.execPrepared(x.name, .{ .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
@@ -2340,12 +2340,12 @@ fn waitCheck(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, inf
     defer listener.close();
     const sender = try pg.conn.connect(gpa, io, &r, options, null);
     defer sender.close();
-    var res = try listener.exec("LISTEN pgq_wait");
+    var res = try listener.pqExec("LISTEN pgq_wait");
     res.deinit();
     const Later = struct {
         fn send(c: *pg.conn.Conn, io2: std.Io) void {
             io2.sleep(.fromMilliseconds(300), .awake) catch return;
-            var x = c.exec("NOTIFY pgq_wait, 'later'") catch return;
+            var x = c.pqExec("NOTIFY pgq_wait, 'later'") catch return;
             x.deinit();
         }
     };
@@ -2395,7 +2395,7 @@ fn cancelCheck(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, i
         code: [5]u8 = @splat('?'),
         status: ?pg.query.Status = null,
         fn go(self: *@This()) void {
-            var res = self.c.exec("SELECT pg_sleep(30)") catch return;
+            var res = self.c.pqExec("SELECT pg_sleep(30)") catch return;
             defer res.deinit();
             self.status = res.status;
             if (res.errorField('C')) |code| if (code.len == 5) @memcpy(&self.code, code);

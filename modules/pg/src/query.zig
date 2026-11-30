@@ -164,35 +164,13 @@ pub const Result = struct {
     /// PQcmdTuples: the row count of the command tag, "" when the command
     /// reports none (or the tag cannot be read).
     pub fn commandTuples(r: *const Result) []const u8 {
-        const s = r.command_status;
-        var p: []const u8 = undefined;
-        if (std.mem.startsWith(u8, s, "INSERT ")) {
-            const rest = s[7..];
-            const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse return "";
-            p = rest[sp + 1 ..];
-        } else if (std.mem.startsWith(u8, s, "SELECT ") or std.mem.startsWith(u8, s, "DELETE ") or std.mem.startsWith(u8, s, "UPDATE ")) {
-            p = s[7..];
-        } else if (std.mem.startsWith(u8, s, "FETCH ") or std.mem.startsWith(u8, s, "MERGE ")) {
-            p = s[6..];
-        } else if (std.mem.startsWith(u8, s, "MOVE ") or std.mem.startsWith(u8, s, "COPY ")) {
-            p = s[5..];
-        } else return "";
-        if (p.len == 0) return "";
-        for (p) |ch| if (!std.ascii.isDigit(ch)) return "";
-        return p;
+        return tagRows(r.command_status);
     }
 
     /// PQoidValue: the OID of an INSERT of one row into a table with OIDs,
     /// else 0 (InvalidOid).
     pub fn oidValue(r: *const Result) u32 {
-        const s = r.command_status;
-        if (!std.mem.startsWith(u8, s, "INSERT ") or s.len < 8 or !std.ascii.isDigit(s[7])) return 0;
-        var end: usize = 7;
-        while (end < s.len and std.ascii.isDigit(s[end])) end += 1;
-        if (end < s.len and s[end] != ' ') return 0;
-        // strtoul: an overflow saturates at ULONG_MAX, then truncates to Oid.
-        const v = std.fmt.parseInt(u64, s[7..end], 10) catch std.math.maxInt(u64);
-        return @truncate(v);
+        return tagOid(r.command_status);
     }
 
     pub const NotAnError = error{
@@ -228,6 +206,71 @@ pub const Result = struct {
     pub fn errorField(r: *const Result, code: u8) ?[]const u8 {
         for (r.error_fields) |f| if (f.code == code) return f.value;
         return null;
+    }
+};
+
+/// The row count of a command tag, as PQcmdTuples reads it: the digits after
+/// INSERT's OID, or after SELECT, DELETE, UPDATE, FETCH, MERGE, MOVE, COPY;
+/// "" otherwise.
+fn tagRows(s: []const u8) []const u8 {
+    var p: []const u8 = undefined;
+    if (std.mem.startsWith(u8, s, "INSERT ")) {
+        const rest = s[7..];
+        const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse return "";
+        p = rest[sp + 1 ..];
+    } else if (std.mem.startsWith(u8, s, "SELECT ") or std.mem.startsWith(u8, s, "DELETE ") or std.mem.startsWith(u8, s, "UPDATE ")) {
+        p = s[7..];
+    } else if (std.mem.startsWith(u8, s, "FETCH ") or std.mem.startsWith(u8, s, "MERGE ")) {
+        p = s[6..];
+    } else if (std.mem.startsWith(u8, s, "MOVE ") or std.mem.startsWith(u8, s, "COPY ")) {
+        p = s[5..];
+    } else return "";
+    if (p.len == 0) return "";
+    for (p) |ch| if (!std.ascii.isDigit(ch)) return "";
+    return p;
+}
+
+/// The OID of a command tag, as PQoidValue reads it.
+fn tagOid(s: []const u8) u32 {
+    if (!std.mem.startsWith(u8, s, "INSERT ") or s.len < 8 or !std.ascii.isDigit(s[7])) return 0;
+    var end: usize = 7;
+    while (end < s.len and std.ascii.isDigit(s[end])) end += 1;
+    if (end < s.len and s[end] != ' ') return 0;
+    // strtoul: an overflow saturates at ULONG_MAX, then truncates to Oid.
+    const v = std.fmt.parseInt(u64, s[7..end], 10) catch std.math.maxInt(u64);
+    return @truncate(v);
+}
+
+/// How a command ended (CommandComplete), by value: the command tag as
+/// libpq keeps it (at most 63 bytes) and what it reports.
+pub const Complete = struct {
+    tag_buf: [max_command_status_len]u8 = undefined,
+    tag_len: u8 = 0,
+
+    pub fn init(command_tag: []const u8) Complete {
+        var c: Complete = .{};
+        const t = command_tag[0..@min(command_tag.len, max_command_status_len)];
+        @memcpy(c.tag_buf[0..t.len], t);
+        c.tag_len = @intCast(t.len);
+        return c;
+    }
+
+    /// The command tag ("INSERT 0 3", "SELECT 2", "CREATE TABLE", …).
+    pub fn tag(c: *const Complete) []const u8 {
+        return c.tag_buf[0..c.tag_len];
+    }
+
+    /// The rows the command reports (inserted, selected, deleted, updated,
+    /// fetched, merged, moved, copied); null when its tag carries no count.
+    pub fn rowsAffected(c: *const Complete) ?u64 {
+        const digits = tagRows(c.tag());
+        if (digits.len == 0) return null;
+        return std.fmt.parseInt(u64, digits, 10) catch null;
+    }
+
+    /// The OID of an INSERT of one row into a table with OIDs, else 0.
+    pub fn oid(c: *const Complete) u32 {
+        return tagOid(c.tag());
     }
 };
 
@@ -336,6 +379,44 @@ const Builder = struct {
         for (r.error_fields, b.errors.items) |*e, src| e.* = .{ .code = src.code, .value = r.bytes[src.off..][0..src.len] };
         r.copy_column_formats = try b.copy_formats.toOwnedSlice(gpa);
         return r;
+    }
+};
+
+/// Builds a query's result from its columns and rows one at a time (what
+/// `conn.Rows.collect` materialises a stream into): the same `Result` a
+/// query gives without streaming.
+pub const Collector = struct {
+    b: Builder = .{ .status = .tuples_ok },
+
+    pub fn init(gpa: Allocator, fields: []const Field) Error!Collector {
+        var c: Collector = .{};
+        errdefer c.b.deinit(gpa);
+        try c.b.fields.ensureTotalCapacity(gpa, fields.len);
+        for (fields) |f| {
+            const off = try c.b.put(gpa, f.name);
+            var copy = f;
+            copy.name = "";
+            c.b.fields.appendAssumeCapacity(.{ .name_off = off, .name_len = @intCast(f.name.len), .f = copy });
+        }
+        return c;
+    }
+
+    pub fn deinit(c: *Collector, gpa: Allocator) void {
+        c.b.deinit(gpa);
+    }
+
+    /// One row; its width must be the columns'.
+    pub fn addRow(c: *Collector, gpa: Allocator, row: wire.DataRow) Error!void {
+        return c.b.addRow(gpa, row);
+    }
+
+    /// The result, with `tag` as its command status; `c` is consumed.
+    pub fn finish(c: *Collector, gpa: Allocator, tag: []const u8) Error!Result {
+        c.b.setCommand(gpa, tag) catch |e| {
+            c.b.deinit(gpa);
+            return e;
+        };
+        return c.b.finish(gpa);
     }
 };
 
@@ -490,6 +571,10 @@ pub const Machine = struct {
     /// The error text of the current command cycle (libpq's
     /// conn->errorMessage, for PQerrorMessage): the messages of its errors.
     conn_error: std.ArrayList(u8) = .empty,
+    /// Rows go to the caller one at a time (`streamRow`) instead of into the
+    /// result: the result of a query then holds its columns, its row count
+    /// and its tag, and no cells.
+    stream_rows: bool = false,
 
     pub fn deinit(m: *Machine, gpa: Allocator) void {
         m.clearResults(gpa);
@@ -509,6 +594,22 @@ pub const Machine = struct {
     /// The command whose replies are being read.
     pub fn current(m: *const Machine) ?Command {
         return m.queue.first();
+    }
+
+    /// The query text of that command (what an error position refers to).
+    pub fn currentQuery(m: *const Machine) ?[]const u8 {
+        return m.queue.firstQuery();
+    }
+
+    /// A DataRow taken by the caller instead of `feed` (with `stream_rows`):
+    /// checked as `feed` checks it (a query's result is open and the row has
+    /// its width) and counted, not kept.
+    pub fn streamRow(m: *Machine, row: wire.DataRow) Error!void {
+        if (m.status != .busy) @panic("pg.query.Machine.streamRow: no reply is awaited (status is not busy)");
+        const b = if (m.pending) |*p| p else return error.ProtocolViolation;
+        if (b.status != .tuples_ok) return error.ProtocolViolation;
+        if (row.count != b.fields.items.len) return error.ProtocolViolation;
+        b.ntuples += 1;
     }
 
     /// The number of commands sent and not finished.
@@ -768,6 +869,7 @@ pub const Machine = struct {
                 try m.finishPending(gpa);
             },
             .data_row => |row| {
+                if (m.stream_rows) return m.streamRow(row);
                 const b = if (m.pending) |*p| p else return error.ProtocolViolation;
                 if (b.status != .tuples_ok) return error.ProtocolViolation;
                 try b.addRow(gpa, row);
@@ -1344,7 +1446,26 @@ test "commandTuples and oidValue read the tag as libpq does" {
         const r: Result = .{ .gpa = testing.allocator, .status = .command_ok, .command_status = case.tag };
         try testing.expectEqualStrings(case.tuples, r.commandTuples());
         try testing.expectEqual(case.oid, r.oidValue());
+        // The typed Complete reads the same tag the same way.
+        const c: Complete = .init(case.tag);
+        try testing.expectEqualStrings(case.tag, c.tag());
+        try testing.expectEqual(case.oid, c.oid());
+        if (case.tuples.len == 0) {
+            try testing.expectEqual(@as(?u64, null), c.rowsAffected());
+        } else try testing.expectEqual(try std.fmt.parseInt(u64, case.tuples, 10), c.rowsAffected().?);
     }
+}
+
+test "Complete keeps at most 63 bytes of the tag, as libpq; a count past u64 is none" {
+    const long = "CREATE TABLE a_very_long_tag_that_goes_on_and_on_past_the_sixty_three_byte_limit";
+    const c: Complete = .init(long);
+    try testing.expectEqual(@as(usize, max_command_status_len), c.tag().len);
+    try testing.expectEqualStrings(long[0..max_command_status_len], c.tag());
+    const huge: Complete = .init("SELECT 99999999999999999999999");
+    try testing.expectEqual(@as(?u64, null), huge.rowsAffected());
+    const empty: Complete = .init("");
+    try testing.expectEqualStrings("", empty.tag());
+    try testing.expectEqual(@as(?u64, null), empty.rowsAffected());
 }
 test "fieldNumber folds unquoted names, keeps quoted ones" {
     var fields = [_]Field{

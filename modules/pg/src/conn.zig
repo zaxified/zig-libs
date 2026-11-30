@@ -72,8 +72,10 @@ const frame = @import("frame.zig");
 const tlsname = @import("tlsname.zig");
 const x509 = @import("x509");
 const scram = @import("scram.zig");
-const query = @import("query.zig");
+/// The result machinery (`query.zig`); `pgq` because `Conn.query` is a method.
+const pgq = @import("query.zig");
 const message = @import("message.zig");
+const ServerError = @import("server_error.zig").ServerError;
 
 const net = std.Io.net;
 const Reader = std.Io.Reader;
@@ -155,7 +157,7 @@ pub const Options = struct {
 
 pub const NoticeHandler = struct {
     ctx: ?*anyopaque = null,
-    handle: *const fn (ctx: ?*anyopaque, notice: *const query.Result) void,
+    handle: *const fn (ctx: ?*anyopaque, notice: *const pgq.Result) void,
 };
 
 /// A NOTIFY delivered to this connection (PQnotifies), owned.
@@ -181,6 +183,288 @@ pub const Params = struct {
     /// Empty: all text; else one per value.
     formats: []const wire.Format = &.{},
     result_format: wire.Format = .text,
+};
+
+/// The parameters of `Conn.query` / `Conn.exec`.
+pub const Args = struct {
+    /// Null is SQL NULL.
+    values: []const ?[]const u8 = &.{},
+    /// Type OIDs, 0 to let the server infer one; empty for all inferred.
+    types: []const u32 = &.{},
+    /// The values' formats: empty (all text), one (for all) or one per value.
+    formats: []const wire.Format = &.{},
+    /// The result columns' formats, by the same rule: empty is all text
+    /// (libpq's default).
+    result_formats: []const wire.Format = &.{},
+};
+
+/// Why a request was refused before anything was sent (the connection is
+/// as it was).
+pub const RequestError = error{
+    /// SQL text or a name with an embedded NUL.
+    EmbeddedNul,
+    /// More parameters or bytes than the protocol's fields hold.
+    TooLarge,
+    /// Formats that do not match the values.
+    InvalidArgument,
+};
+
+/// What reading the replies can fail with.
+pub const ReplyError = Allocator.Error || error{
+    /// The server refused the command (`Conn.serverError()` has it); the
+    /// connection is usable.
+    ServerError,
+    /// An earlier transport or protocol failure ended the connection.
+    ConnectionBroken,
+    /// The connection failed now; it is broken from here on.
+    ConnectionLost,
+    /// The server sent something the protocol does not allow here.
+    ProtocolViolation,
+    /// A backend message over `Options.max_message_len`.
+    MessageTooLarge,
+    /// The statement started a COPY. The COPY calls come in P2.2; until
+    /// then the connection is closed, since it cannot leave the COPY here.
+    CopyNotSupported,
+};
+
+/// What `query`, `exec` and `simpleQuery` fail with.
+pub const CallError = RequestError || ReplyError;
+
+/// What `Rows.next` and `Results.next` fail with.
+pub const RowsError = ReplyError || error{
+    /// Another call on the connection drained these rows (D3).
+    RowsClosed,
+};
+
+/// One row, borrowed: valid until the next `next()` (or another call on the
+/// connection).
+pub const Row = struct {
+    values: []const ?[]const u8,
+    /// The DataRow it was read from.
+    raw: wire.DataRow,
+
+    /// The value of column `i` (null: SQL NULL, or no such column).
+    pub fn get(r: Row, i: usize) ?[]const u8 {
+        return if (i < r.values.len) r.values[i] else null;
+    }
+
+    pub fn isNull(r: Row, i: usize) bool {
+        return r.get(i) == null;
+    }
+
+    pub fn len(r: Row) usize {
+        return r.values.len;
+    }
+};
+
+/// The rows of one result, streamed (`Conn.query`, and each statement of
+/// `Conn.simpleQuery`). Nothing is allocated per row. It borrows the
+/// connection: `deinit` it before `Conn.close`.
+pub const Rows = struct {
+    c: *Conn,
+    gen: u32,
+    /// Part of a simple query: its end is a result's end, not the command's.
+    multi: bool = false,
+    state: State = .start,
+    fields: []pgq.Field = &.{},
+    names: []u8 = &.{},
+    values: []?[]const u8 = &.{},
+    complete_: ?pgq.Complete = null,
+
+    const State = enum { start, rows, finished, failed };
+
+    /// Reads up to the start of the result (or its end, or the command's).
+    fn begin(r: *Rows) ReplyError!void {
+        while (true) switch (try r.c.pump()) {
+            .columns => |rd| return r.setColumns(rd),
+            .row => unreachable, // streamRow refuses a row before columns
+            .result => |res| return r.finishWith(res),
+            .done => {
+                r.c.cursor_open = false;
+                r.state = .failed;
+                r.c.desync();
+                return error.ProtocolViolation;
+            },
+        };
+    }
+
+    fn setColumns(r: *Rows, rd: wire.RowDescription) Allocator.Error!void {
+        const gpa = r.c.gpa;
+        var name_len: usize = 0;
+        var it = rd.iterator();
+        while (it.next()) |col| name_len += col.name.len;
+        r.freeColumns();
+        errdefer r.freeColumns();
+        r.names = try gpa.alloc(u8, name_len);
+        r.fields = try gpa.alloc(pgq.Field, rd.count);
+        r.values = try gpa.alloc(?[]const u8, rd.count);
+        var off: usize = 0;
+        it = rd.iterator();
+        var i: usize = 0;
+        while (it.next()) |col| : (i += 1) {
+            @memcpy(r.names[off..][0..col.name.len], col.name);
+            r.fields[i] = .{
+                .name = r.names[off..][0..col.name.len],
+                .table_oid = col.table_oid,
+                .column = col.attnum,
+                .type_oid = col.type_oid,
+                .type_size = col.typlen,
+                .type_modifier = col.typmod,
+                .format = col.format,
+            };
+            off += col.name.len;
+        }
+        r.state = .rows;
+    }
+
+    /// A finished result ends this one: its tag, or its error.
+    fn finishWith(r: *Rows, res0: pgq.Result) ReplyError!void {
+        var res = res0;
+        defer res.deinit();
+        switch (res.status) {
+            .tuples_ok, .command_ok, .empty_query => {
+                r.complete_ = .init(res.command_status);
+                r.state = .finished;
+                if (!r.multi) try r.toEnd();
+            },
+            .fatal_error => {
+                r.state = .failed;
+                // The command is over at the server: read to its end, so the
+                // connection is ready for the next one.
+                try r.toEnd();
+                return error.ServerError;
+            },
+            .copy_in, .copy_out, .copy_both => {
+                r.state = .failed;
+                r.c.cursor_open = false;
+                r.c.m.lost(r.c.gpa);
+                r.c.desync();
+                return error.CopyNotSupported;
+            },
+            .nonfatal_error, .pipeline_sync, .pipeline_aborted => {
+                r.state = .failed;
+                r.c.desync();
+                return error.ProtocolViolation;
+            },
+        }
+    }
+
+    /// Reads the rest of the command (to ReadyForQuery).
+    fn toEnd(r: *Rows) ReplyError!void {
+        try r.c.drainCursor();
+        r.gen = r.c.cursor_gen;
+    }
+
+    /// The columns (empty for a command without a result set).
+    pub fn columns(r: *const Rows) []const pgq.Field {
+        return r.fields;
+    }
+
+    /// The next row; null at the end of the result (then `complete()`).
+    pub fn next(r: *Rows) RowsError!?Row {
+        if (r.gen != r.c.cursor_gen) return error.RowsClosed;
+        switch (r.state) {
+            .finished, .failed => return null,
+            .start => unreachable, // begin() ran
+            .rows => {},
+        }
+        r.state = .failed; // until this read ends well
+        switch (try r.c.pump()) {
+            .row => |row| {
+                var it = row.iterator();
+                var i: usize = 0;
+                while (it.next()) |v| : (i += 1) r.values[i] = v;
+                r.state = .rows;
+                return .{ .values = r.values, .raw = row };
+            },
+            .result => |res| {
+                try r.finishWith(res);
+                return null;
+            },
+            .columns, .done => {
+                r.c.desync();
+                return error.ProtocolViolation;
+            },
+        }
+    }
+
+    /// How the command ended, once `next()` returned null.
+    pub fn complete(r: *const Rows) ?pgq.Complete {
+        return r.complete_;
+    }
+
+    /// The rows not yet read, materialised into one result (libpq's
+    /// PGresult shape, `query.Result`), owned by the caller.
+    pub fn collect(r: *Rows, gpa: Allocator) RowsError!pgq.Result {
+        var col = try pgq.Collector.init(gpa, r.fields);
+        errdefer col.deinit(gpa);
+        while (try r.next()) |row| try col.addRow(gpa, row.raw);
+        return col.finish(gpa, if (r.complete_) |*cpl| cpl.tag() else "");
+    }
+
+    /// Drains what is left of the command (unless another call already
+    /// did) and frees the columns. A failure while draining leaves the
+    /// connection broken.
+    pub fn deinit(r: *Rows) void {
+        if (r.gen == r.c.cursor_gen and r.c.cursor_open and !r.multi) r.c.drainCursor() catch {};
+        r.freeColumns();
+        r.* = undefined;
+    }
+
+    fn freeColumns(r: *Rows) void {
+        const gpa = r.c.gpa;
+        gpa.free(r.fields);
+        gpa.free(r.names);
+        gpa.free(r.values);
+        r.fields = &.{};
+        r.names = &.{};
+        r.values = &.{};
+    }
+};
+
+/// The results of a simple query, one per statement.
+pub const Results = struct {
+    rows: Rows,
+    started: bool = false,
+
+    /// The next statement's rows; null once the command is done. Rows of
+    /// the previous statement not yet read are skipped.
+    pub fn next(res: *Results) RowsError!?*Rows {
+        const r = &res.rows;
+        if (r.gen != r.c.cursor_gen) return error.RowsClosed;
+        if (res.started) {
+            while (r.state == .rows) _ = try r.next();
+            if (r.state == .failed) return null;
+        }
+        res.started = true;
+        r.complete_ = null;
+        r.state = .start;
+        while (true) switch (try r.c.pump()) {
+            .columns => |rd| {
+                try r.setColumns(rd);
+                return r;
+            },
+            .row => unreachable, // streamRow refuses a row before columns
+            .result => |x| {
+                r.freeColumns();
+                try r.finishWith(x);
+                return r;
+            },
+            .done => {
+                r.c.cursor_open = false;
+                r.state = .failed;
+                return null;
+            },
+        };
+    }
+
+    /// Drains the rest of the command and frees.
+    pub fn deinit(res: *Results) void {
+        const r = &res.rows;
+        if (r.gen == r.c.cursor_gen and r.c.cursor_open) r.c.drainCursor() catch {};
+        r.freeColumns();
+        res.* = undefined;
+    }
 };
 
 /// What a query call fails with. A server's ErrorResponse is not one of
@@ -382,7 +666,7 @@ pub const Conn = struct {
     /// NOTIFYs dropped because that many were already waiting, oldest first.
     notifications_dropped: u64 = 0,
     /// The commands sent and their replies (libpq's async state).
-    m: query.Machine = .{},
+    m: pgq.Machine = .{},
     /// A transport or protocol failure ended the connection (libpq's
     /// CONNECTION_BAD): every later call fails with `ConnectionBroken`.
     broken: bool = false,
@@ -392,6 +676,15 @@ pub const Conn = struct {
     /// `sslkeylogfile`: the TLS secrets, appended as libpq appends them.
     key_log_file: KeyLogFile = undefined,
     key_log: tlsclient.Client.SslKeyLog = undefined,
+    /// The message a streamed row or column list borrows from, until the
+    /// next read.
+    held: ?Message = null,
+    /// The last server error a call reported (`serverError`).
+    last_error: ?ServerError = null,
+    /// A `Rows`/`Results` is reading this connection's replies; another call
+    /// drains it first (D3). `cursor_gen` tells a drained cursor apart.
+    cursor_open: bool = false,
+    cursor_gen: u32 = 0,
 
     /// The protocol stream from the server (decrypted when TLS is in use).
     pub fn reader(c: *Conn) *Reader {
@@ -431,7 +724,7 @@ pub const Conn = struct {
     /// from then on; `error.ConnectionLost` means the request could not be
     /// sent (libpq: NULL). Results of an earlier `send…` not taken yet are
     /// dropped first, as libpq's PQexecStart drops them.
-    pub fn exec(c: *Conn, sql: []const u8) QueryError!query.Result {
+    pub fn pqExec(c: *Conn, sql: []const u8) QueryError!pgq.Result {
         try c.execStart();
         try c.sendQuery(sql);
         return c.execFinish();
@@ -439,49 +732,49 @@ pub const Conn = struct {
 
     /// PQexecParams: the unnamed statement, through Parse, Bind, Describe
     /// portal, Execute and Sync, as libpq sends them.
-    pub fn execParams(c: *Conn, sql: []const u8, p: Params) QueryError!query.Result {
+    pub fn execParams(c: *Conn, sql: []const u8, p: Params) QueryError!pgq.Result {
         try c.execStart();
         try c.sendQueryParams(sql, p);
         return c.execFinish();
     }
 
     /// PQprepare: Parse and Sync; the result is ParseComplete's.
-    pub fn prepare(c: *Conn, name: []const u8, sql: []const u8, types: []const u32) QueryError!query.Result {
+    pub fn prepare(c: *Conn, name: []const u8, sql: []const u8, types: []const u32) QueryError!pgq.Result {
         try c.execStart();
         try c.sendPrepare(name, sql, types);
         return c.execFinish();
     }
 
     /// PQexecPrepared: Bind, Describe portal, Execute, Sync.
-    pub fn execPrepared(c: *Conn, name: []const u8, p: Params) QueryError!query.Result {
+    pub fn execPrepared(c: *Conn, name: []const u8, p: Params) QueryError!pgq.Result {
         try c.execStart();
         try c.sendQueryPrepared(name, p);
         return c.execFinish();
     }
 
     /// PQdescribePrepared: parameter types and columns of a statement.
-    pub fn describePrepared(c: *Conn, name: []const u8) QueryError!query.Result {
+    pub fn describePrepared(c: *Conn, name: []const u8) QueryError!pgq.Result {
         try c.execStart();
         try c.sendDescribePrepared(name);
         return c.execFinish();
     }
 
     /// PQdescribePortal: the columns of a portal (an open cursor).
-    pub fn describePortal(c: *Conn, name: []const u8) QueryError!query.Result {
+    pub fn describePortal(c: *Conn, name: []const u8) QueryError!pgq.Result {
         try c.execStart();
         try c.sendDescribePortal(name);
         return c.execFinish();
     }
 
     /// PQclosePrepared.
-    pub fn closePrepared(c: *Conn, name: []const u8) QueryError!query.Result {
+    pub fn closePrepared(c: *Conn, name: []const u8) QueryError!pgq.Result {
         try c.execStart();
         try c.sendClosePrepared(name);
         return c.execFinish();
     }
 
     /// PQclosePortal.
-    pub fn closePortal(c: *Conn, name: []const u8) QueryError!query.Result {
+    pub fn closePortal(c: *Conn, name: []const u8) QueryError!pgq.Result {
         try c.execStart();
         try c.sendClosePortal(name);
         return c.execFinish();
@@ -507,8 +800,8 @@ pub const Conn = struct {
     }
 
     /// PQexecFinish: the last result; a COPY's stops the collection.
-    fn execFinish(c: *Conn) QueryError!query.Result {
-        var last: ?query.Result = null;
+    fn execFinish(c: *Conn) QueryError!pgq.Result {
+        var last: ?pgq.Result = null;
         errdefer if (last) |*l| l.deinit();
         while (try c.getResult()) |r| {
             if (last) |*l| l.deinit();
@@ -629,7 +922,7 @@ pub const Conn = struct {
     /// each command gives its result and a null; a sync point gives
     /// `.pipeline_sync` and no null; after an error every command up to the
     /// sync point gives `.pipeline_aborted`.
-    pub fn getResult(c: *Conn) QueryError!?query.Result {
+    pub fn getResult(c: *Conn) QueryError!?pgq.Result {
         while (true) {
             try c.parseBuffered();
             // What arrived before the connection ended is handed out first
@@ -648,7 +941,7 @@ pub const Conn = struct {
                 // the module's own, then the end.
                 c.m.lost(c.gpa);
                 try c.m.conn_error.appendSlice(c.gpa, lost_text);
-                return query.connectionLost(c.gpa, try c.gpa.dupe(u8, c.m.conn_error.items));
+                return pgq.connectionLost(c.gpa, try c.gpa.dupe(u8, c.m.conn_error.items));
             }
             // Unsent requests first: the reply may wait on them.
             c.flush() catch {
@@ -734,7 +1027,7 @@ pub const Conn = struct {
     }
 
     /// PQpipelineStatus.
-    pub fn pipelineStatus(c: *const Conn) query.PipelineStatus {
+    pub fn pipelineStatus(c: *const Conn) pgq.PipelineStatus {
         return c.m.pipeline;
     }
 
@@ -807,18 +1100,237 @@ pub const Conn = struct {
         };
     }
 
+    // ── the query API: streamed rows, typed outcomes ────────────────────────
+
+    /// The server error the last call reported with `error.ServerError`;
+    /// valid until the next call.
+    pub fn serverError(c: *const Conn) ?*const ServerError {
+        return if (c.last_error) |*e| e else null;
+    }
+
+    /// One statement through the extended protocol (Parse, Bind, Describe,
+    /// Execute, Sync, as PQexecParams sends it), its rows streamed: the call
+    /// returns once the server has described the result (or finished the
+    /// command, or refused it). `rows.next()` gives each row borrowed from
+    /// the connection's read buffer; `rows.deinit()` drains what is left.
+    ///
+    /// A server error is `error.ServerError` with `serverError()`; the
+    /// connection stays usable. A `Rows` or `Results` still open on this
+    /// connection is drained first.
+    pub fn query(c: *Conn, sql: []const u8, args: Args) CallError!Rows {
+        try c.beginCall();
+        try c.sendExtended(sql, args);
+        var rows: Rows = .{ .c = c, .gen = c.cursor_gen };
+        errdefer rows.deinit();
+        try rows.begin();
+        return rows;
+    }
+
+    /// `query`, its rows dropped: how the command ended.
+    pub fn exec(c: *Conn, sql: []const u8, args: Args) CallError!pgq.Complete {
+        var rows = try c.query(sql, args);
+        defer rows.deinit();
+        while (rows.next() catch |e| return switch (e) {
+            error.RowsClosed => unreachable, // nothing else ran
+            else => |x| x,
+        }) |_| {}
+        return rows.complete().?;
+    }
+
+    /// The simple protocol (one Query message, as PQexec sends it): any
+    /// number of statements separated by semicolons, no parameters, text
+    /// results. `results.next()` gives each statement's `Rows` in turn. The
+    /// server stops at the first error (`error.ServerError`); statements
+    /// before it are done (and committed, outside a transaction block).
+    pub fn simpleQuery(c: *Conn, sql: []const u8) CallError!Results {
+        try c.beginCall();
+        c.sendStart() catch |e| return callError(e);
+        if (std.mem.indexOfScalar(u8, sql, 0) != null) return error.EmbeddedNul;
+        const text = try c.gpa.dupe(u8, sql);
+        wire.writeQuery(c.writer(), sql) catch |e| {
+            c.gpa.free(text);
+            return callError(c.encodeFailed(e));
+        };
+        c.m.stream_rows = true;
+        c.sendDone(.simple, text) catch |e| return callError(e);
+        c.cursor_open = true;
+        return .{ .rows = .{ .c = c, .gen = c.cursor_gen, .multi = true } };
+    }
+
+    /// Before a call: an open cursor is drained (D3), and the previous
+    /// server error is gone.
+    fn beginCall(c: *Conn) CallError!void {
+        if (c.cursor_open) try c.drainCursor();
+        if (c.last_error) |*e| e.deinit();
+        c.last_error = null;
+    }
+
+    /// Reads the open cursor's replies to the end of its command, dropping
+    /// them; a cursor of that generation then sees `RowsClosed`.
+    fn drainCursor(c: *Conn) ReplyError!void {
+        c.cursor_gen +%= 1;
+        defer c.cursor_open = false;
+        while (true) switch (try c.pump()) {
+            .done => return,
+            .result => |r0| {
+                var r = r0;
+                r.deinit();
+            },
+            .columns, .row => {},
+        };
+    }
+
+    fn sendExtended(c: *Conn, sql: []const u8, args: Args) CallError!void {
+        c.sendStart() catch |e| return callError(e);
+        if (std.mem.indexOfScalar(u8, sql, 0) != null) return error.EmbeddedNul;
+        if (args.types.len > std.math.maxInt(u16)) return error.TooLarge;
+        // Checked whole before the Parse ahead of the Bind is buffered.
+        _ = wire.bindLen("", "", args.formats, args.values, args.result_formats) catch |e| return switch (e) {
+            error.WriteFailed => unreachable, // nothing is written
+            error.EmbeddedNul => error.EmbeddedNul,
+            error.TooLarge => error.TooLarge,
+            error.InvalidArgument => error.InvalidArgument,
+        };
+        const text = try c.gpa.dupe(u8, sql);
+        c.writeExtended(sql, args) catch |e| {
+            c.gpa.free(text);
+            return callError(e);
+        };
+        c.m.stream_rows = true;
+        c.sendDone(.extended, text) catch |e| return callError(e);
+        c.cursor_open = true;
+    }
+
+    /// A send's failure, for the query API. The libpq-shaped calls' states
+    /// (a command of theirs in progress, pipeline mode) cannot be met here:
+    /// `beginCall` drained this API's own command, and the two are not
+    /// mixed on one connection.
+    fn callError(e: QueryError) CallError {
+        return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.ConnectionBroken => error.ConnectionBroken,
+            error.ConnectionLost => error.ConnectionLost,
+            error.ProtocolViolation => error.ProtocolViolation,
+            error.MessageTooLarge => error.MessageTooLarge,
+            error.EmbeddedNul => error.EmbeddedNul,
+            error.TooLarge => error.TooLarge,
+            error.InvalidArgument => error.InvalidArgument,
+            error.CopyInProgress, error.CommandInProgress, error.NotAllowedInPipelineMode, error.NotInPipelineMode, error.UncollectedResults => @panic("pg: Conn.query while a libpq-shaped call (send…, pipeline mode) is in progress"),
+        };
+    }
+
+    fn writeExtended(c: *Conn, sql: []const u8, args: Args) QueryError!void {
+        const w = c.writer();
+        wire.writeParse(w, "", sql, args.types) catch |e| return c.encodeFailed(e);
+        wire.writeBind(w, "", "", args.formats, args.values, args.result_formats) catch |e| return c.encodeFailed(e);
+        wire.writeDescribe(w, .portal, "") catch |e| return c.encodeFailed(e);
+        wire.writeExecute(w, "", 0) catch |e| return c.encodeFailed(e);
+    }
+
+    const Event = union(enum) {
+        /// A RowDescription opened a query's result (borrowed: `held`).
+        columns: wire.RowDescription,
+        /// A row of it (borrowed: `held`).
+        row: wire.DataRow,
+        /// A finished result (owned); `.fatal_error` with `last_error` set.
+        result: pgq.Result,
+        /// The command's results are all taken.
+        done,
+    };
+
+    /// The next thing the replies to the open command hold, reading as
+    /// needed. Rows and column lists are not kept by the Machine
+    /// (`stream_rows`); each borrows the message until the next call.
+    fn pump(c: *Conn) ReplyError!Event {
+        c.releaseHeld();
+        while (true) {
+            switch (c.m.take(c.gpa)) {
+                .result => |r| return .{ .result = r },
+                .done => return .done,
+                .need_input => {},
+            }
+            if (c.broken) return c.lostCommand();
+            c.flush() catch {
+                c.broken = true;
+                return c.lostCommand();
+            };
+            var msg = c.readBackend() catch |e| switch (e) {
+                error.ConnectionLost => return c.lostCommand(),
+                else => return replyError(e),
+            };
+            if (c.m.status == .busy) switch (msg.msg) {
+                .row_description => |rd| {
+                    c.dispatch(msg.msg) catch |e| {
+                        msg.deinit(c.gpa);
+                        return replyError(e);
+                    };
+                    c.held = msg;
+                    return .{ .columns = rd };
+                },
+                .data_row => |row| {
+                    c.m.streamRow(row) catch {
+                        msg.deinit(c.gpa);
+                        c.desync();
+                        return error.ProtocolViolation;
+                    };
+                    c.held = msg;
+                    return .{ .row = row };
+                },
+                .error_response => |f| c.keepServerError(f) catch |e| {
+                    msg.deinit(c.gpa);
+                    return e;
+                },
+                else => {},
+            };
+            defer msg.deinit(c.gpa);
+            c.dispatch(msg.msg) catch |e| return replyError(e);
+        }
+    }
+
+    /// The connection ended under the open command: the command is gone.
+    fn lostCommand(c: *Conn) ReplyError {
+        c.m.lost(c.gpa);
+        c.cursor_open = false;
+        c.broken = true;
+        return error.ConnectionLost;
+    }
+
+    fn replyError(e: QueryError) ReplyError {
+        return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.ConnectionLost => error.ConnectionLost,
+            error.ConnectionBroken => error.ConnectionBroken,
+            error.MessageTooLarge => error.MessageTooLarge,
+            else => error.ProtocolViolation,
+        };
+    }
+
+    fn keepServerError(c: *Conn, fields: wire.Fields) Allocator.Error!void {
+        const se = try ServerError.init(c.gpa, fields, true, c.m.currentQuery(), c.m.settings.display.encoding);
+        if (c.last_error) |*e| e.deinit();
+        c.last_error = se;
+    }
+
+    fn releaseHeld(c: *Conn) void {
+        if (c.held) |*h| h.deinit(c.gpa);
+        c.held = null;
+    }
+
     /// PQsendQueryStart's checks, before anything is buffered.
     fn sendStart(c: *Conn) QueryError!void {
         if (c.broken) return error.ConnectionBroken;
         try c.m.checkSend();
         try c.m.reserve(c.gpa);
+        // The libpq-shaped calls keep rows in their results; `query` and
+        // `simpleQuery` set it again after this.
+        c.m.stream_rows = false;
     }
 
     /// The request is buffered: queued, and sent unless in pipeline mode
     /// (where the writer sends once its buffer fills, as libpq's
     /// pqPipelineFlush does past its threshold).
     /// `text` (owned) is the query an error position refers to.
-    fn sendDone(c: *Conn, cmd: query.Command, text: ?[]u8) QueryError!void {
+    fn sendDone(c: *Conn, cmd: pgq.Command, text: ?[]u8) QueryError!void {
         if (c.m.pipeline == .off and cmd != .simple) wire.writeSync(c.writer()) catch {
             if (text) |t| c.gpa.free(t);
             return c.lost();
@@ -832,7 +1344,7 @@ pub const Conn = struct {
         try c.bindExecute("", p);
     }
 
-    fn sendTyped(c: *Conn, cmd: query.Command, target: wire.Target, name: []const u8) QueryError!void {
+    fn sendTyped(c: *Conn, cmd: pgq.Command, target: wire.Target, name: []const u8) QueryError!void {
         try c.sendStart();
         try checkText(name);
         const w = c.writer();
@@ -904,6 +1416,9 @@ pub const Conn = struct {
     /// messages wait.
     fn parsable(c: *const Conn, tag: u8) bool {
         if (tag == 'N' or tag == 'A') return true;
+        // A streamed command's replies are the cursor's to read (`pump`):
+        // only what may come at any time is taken here.
+        if (c.m.stream_rows and c.m.status != .idle) return tag == 'S';
         return c.m.status == .busy or c.m.status == .idle;
     }
 
@@ -1060,7 +1575,7 @@ pub const Conn = struct {
 
     fn notice(c: *Conn, fields: wire.Fields) Allocator.Error!void {
         const h = c.notice_handler orelse return;
-        var r = query.noticeFields(c.gpa, fields) catch |e| switch (e) {
+        var r = pgq.noticeFields(c.gpa, fields) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.ProtocolViolation => unreachable, // building fields only
         };
@@ -1106,6 +1621,9 @@ pub const Conn = struct {
 
     /// Sends Terminate (and TLS close_notify), closes, frees.
     pub fn close(c: *Conn) void {
+        c.releaseHeld();
+        if (c.last_error) |*e| e.deinit();
+        c.last_error = null;
         c.terminate();
         c.dropConnection();
         c.freeSession();
@@ -2046,7 +2564,7 @@ fn boolParameter(c: *const Conn, name: []const u8) ?bool {
 /// One query that must answer one row; whether its value starts with
 /// `yes`, null when it did not answer so.
 fn askOne(c: *Conn, sql: []const u8, yes: []const u8) Error!?bool {
-    var res = c.exec(sql) catch |e| return switch (e) {
+    var res = c.pqExec(sql) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.ConnectionLost,
     };

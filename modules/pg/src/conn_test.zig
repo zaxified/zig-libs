@@ -494,7 +494,7 @@ test "exec: rows, notices to the hook, NOTIFY queued, ParameterStatus kept, an e
         .{ .send = msg('E', "SERROR\x00C22012\x00Mdivision by zero\x00\x00") ++ msg('Z', "E") },
     }, .{ .notice_handler = .{ .ctx = &notices, .handle = Notices.handle } });
     {
-        var r = try c.exec("SELECT 42");
+        var r = try c.pqExec("SELECT 42");
         defer r.deinit();
         try testing.expectEqualStrings("42", r.value(0, 0).?);
         try testing.expectEqual(conn.TransactionStatus.in_transaction, c.transactionStatus());
@@ -510,7 +510,7 @@ test "exec: rows, notices to the hook, NOTIFY queued, ParameterStatus kept, an e
     n.deinit(testing.allocator);
     try testing.expect((try c.nextNotification()) == null);
     {
-        var r = try c.exec("SELECT 1/0");
+        var r = try c.pqExec("SELECT 1/0");
         defer r.deinit();
         try testing.expectEqual(@import("query.zig").Status.fatal_error, r.status);
         try testing.expectEqualStrings("22012", r.errorField('C').?);
@@ -532,13 +532,13 @@ test "exec: a FATAL error and the server gone give libpq's field-less error; the
     }, .{});
     // The fake server closes after its script.
     {
-        var r = try c.exec("SELECT pg_terminate_backend(pg_backend_pid())");
+        var r = try c.pqExec("SELECT pg_terminate_backend(pg_backend_pid())");
         defer r.deinit();
         try testing.expectEqual(@import("query.zig").Status.fatal_error, r.status);
         try testing.expectEqual(@as(usize, 0), r.error_fields.len);
     }
     try testing.expect(c.broken);
-    try testing.expectError(error.ConnectionBroken, c.exec("SELECT 1"));
+    try testing.expectError(error.ConnectionBroken, c.pqExec("SELECT 1"));
     c.close();
     finishQueries(&f);
 }
@@ -576,7 +576,7 @@ test "refusals before anything is sent leave the connection usable" {
         .{ .read = 'Q' },
         .{ .send = one_row ++ msg('Z', "I") },
     }, .{});
-    try testing.expectError(error.EmbeddedNul, c.exec("SELECT \x00"));
+    try testing.expectError(error.EmbeddedNul, c.pqExec("SELECT \x00"));
     try testing.expectError(error.EmbeddedNul, c.execParams("SELECT 1", .{ .types = &.{}, .values = &.{"a"}, .formats = &.{ .text, .text } }) catch |e| switch (e) {
         error.InvalidArgument => error.EmbeddedNul,
         else => e,
@@ -584,7 +584,7 @@ test "refusals before anything is sent leave the connection usable" {
     try testing.expectError(error.InvalidArgument, c.execPrepared("s", .{ .types = &.{23} }));
     try testing.expectError(error.EmbeddedNul, c.prepare("s\x00", "SELECT 1", &.{}));
     // Only the next query reaches the server.
-    var r = try c.exec("SELECT 42");
+    var r = try c.pqExec("SELECT 42");
     r.deinit();
     c.close();
     finishQueries(&f);
@@ -614,14 +614,14 @@ test "a value larger than the read buffer; the message limit; COPY pauses the co
             .{ .read = 'Q' },
             .{ .send = msg('H', "\x00\x00\x01\x00\x00") },
         }, .{});
-        var r = try c.exec("SELECT repeat('x', 200000)");
+        var r = try c.pqExec("SELECT repeat('x', 200000)");
         try testing.expectEqual(@as(usize, big_len), r.value(0, 0).?.len);
         r.deinit();
-        var copy = try c.exec("COPY (SELECT 1) TO STDOUT");
+        var copy = try c.pqExec("COPY (SELECT 1) TO STDOUT");
         try testing.expectEqual(@import("query.zig").Status.copy_out, copy.status);
         try testing.expectEqual(@as(usize, 1), copy.nfields());
         copy.deinit();
-        try testing.expectError(error.CopyInProgress, c.exec("SELECT 1"));
+        try testing.expectError(error.CopyInProgress, c.pqExec("SELECT 1"));
         c.close();
         finishQueries(&f);
     }
@@ -631,7 +631,7 @@ test "a value larger than the read buffer; the message limit; COPY pauses the co
             .{ .read = 'Q' },
             .{ .send = msg('T', rd_one_int) ++ big_row },
         }, .{ .max_message_len = 1000 });
-        try testing.expectError(error.MessageTooLarge, c.exec("SELECT repeat('x', 200000)"));
+        try testing.expectError(error.MessageTooLarge, c.pqExec("SELECT repeat('x', 200000)"));
         try testing.expect(c.broken);
         c.close();
         finishQueries(&f);
@@ -647,7 +647,7 @@ test "a reply out of protocol breaks the connection" {
         .{ .read = 'Q' },
         .{ .send = msg('D', "\x00\x01\x00\x00\x00\x011") },
     }, .{});
-    try testing.expectError(error.ProtocolViolation, c.exec("SELECT 1"));
+    try testing.expectError(error.ProtocolViolation, c.pqExec("SELECT 1"));
     try testing.expect(c.broken);
     c.close();
     finishQueries(&f);
@@ -874,7 +874,7 @@ test "sendQuery and getResult: a result per statement, then null; one command at
     try testing.expect((try c.getResult()) == null);
     // Sent and not taken: the next exec drops it.
     try c.sendQuery("SELECT 42");
-    var r = try c.exec("SELECT 7");
+    var r = try c.pqExec("SELECT 7");
     defer r.deinit();
     try testing.expectEqualStrings("7", r.value(0, 0).?);
     c.close();
@@ -899,7 +899,7 @@ test "pipeline: no Sync per command, nothing sent before the sync point, aborted
     try c.sendQueryParams("SELECT 1/0", .{});
     try c.sendPrepare("p", "SELECT 3", &.{});
     try testing.expectError(error.NotAllowedInPipelineMode, c.sendQuery("SELECT 1"));
-    try testing.expectError(error.NotAllowedInPipelineMode, c.exec("SELECT 1"));
+    try testing.expectError(error.NotAllowedInPipelineMode, c.pqExec("SELECT 1"));
     try testing.expectError(error.CommandInProgress, c.exitPipelineMode());
     try c.pipelineSync();
     try expectNext(c, .tuples_ok);
@@ -1131,7 +1131,7 @@ test "error texts: the cursor from the query sent, the connection's text, the ve
     }, .{});
     const at_frm = "ERROR:  syntax error at or near \"FRM\"\nLINE 1: SELECT 1 FRM t\n                 ^\n";
     {
-        var r = try c.exec("SELECT 1 FRM t");
+        var r = try c.pqExec("SELECT 1 FRM t");
         defer r.deinit();
         try testing.expectEqualStrings(at_frm, r.error_message);
         try testing.expectEqualStrings(at_frm, c.errorMessage());
@@ -1143,7 +1143,7 @@ test "error texts: the cursor from the query sent, the connection's text, the ve
         try testing.expectEqualStrings("ERROR:  42601\n", q);
     }
     {
-        var r = try c.exec("SELECT 42");
+        var r = try c.pqExec("SELECT 42");
         defer r.deinit();
         // A new command cycle clears the connection's text.
         try testing.expectEqualStrings("", c.errorMessage());
@@ -1152,7 +1152,7 @@ test "error texts: the cursor from the query sent, the connection's text, the ve
     }
     try testing.expectEqual(@import("message.zig").Verbosity.default, c.setErrorVerbosity(.terse));
     {
-        var r = try c.exec("SELECT 1 FRM t");
+        var r = try c.pqExec("SELECT 1 FRM t");
         defer r.deinit();
         try testing.expectEqualStrings("ERROR:  syntax error at or near \"FRM\" at character 10\n", r.error_message);
     }
@@ -1178,10 +1178,10 @@ test "error texts follow the client_encoding the server reports" {
         .{ .read = 'Q' },
         .{ .send = msg('E', "SERROR\x00Mbad\x00P3\x00\x00") ++ msg('Z', "I") },
     }, .{});
-    var set = try c.exec("SET client_encoding = 'LATIN1'");
+    var set = try c.pqExec("SET client_encoding = 'LATIN1'");
     set.deinit();
     // By byte: character 3 is the line break, so the cursor stays on line 1.
-    var r = try c.exec("\xc3\xa9\nx");
+    var r = try c.pqExec("\xc3\xa9\nx");
     defer r.deinit();
     try testing.expectEqualStrings("ERROR:  bad\nLINE 1: \xc3\xa9\n          ^\n", r.error_message);
     c.close();
@@ -1198,7 +1198,7 @@ test "a lost connection's result has a text of its own, after the server's" {
         .{ .send = msg('E', "SFATAL\x00C57P01\x00Mterminating\x00\x00") },
         .hangup,
     }, .{});
-    var r = try c.exec("SELECT 1");
+    var r = try c.pqExec("SELECT 1");
     defer r.deinit();
     try testing.expectEqualStrings("FATAL:  terminating\nconnection to the server lost\n", r.error_message);
     const v = try r.verboseErrorMessage(testing.allocator, .verbose, .always);
@@ -1218,7 +1218,7 @@ test "limits a server cannot push past: pending NOTIFYs, distinct parameters" {
             .{ .read = 'Q' },
             .{ .send = msg('A', "\x00\x00\x00\x01ch\x001\x00") ++ msg('A', "\x00\x00\x00\x01ch\x002\x00") ++ msg('A', "\x00\x00\x00\x01ch\x003\x00") ++ one_row ++ msg('Z', "I") },
         }, .{ .max_pending_notifications = 2 });
-        var r = try c.exec("SELECT 1");
+        var r = try c.pqExec("SELECT 1");
         r.deinit();
         try testing.expectEqual(@as(u64, 1), c.notifications_dropped);
         var n = (try c.nextNotification()).?;
@@ -1246,7 +1246,7 @@ test "limits a server cannot push past: pending NOTIFYs, distinct parameters" {
             .{ .read = 'Q' },
             .{ .send = many.items },
         }, .{});
-        try testing.expectError(error.ProtocolViolation, c.exec("SELECT 1"));
+        try testing.expectError(error.ProtocolViolation, c.pqExec("SELECT 1"));
         try testing.expect(c.broken);
         c.close();
         finishQueries(&f);
@@ -1268,7 +1268,7 @@ test "caller mistakes: a value out of range, a Bind over the protocol's size, a 
     const huge = @as([*]const u8, &small)[0 .. 1 << 30];
     try testing.expectError(error.TooLarge, c.execParams("SELECT $1, $2, $3", .{ .values = &.{ huge, huge, huge } }));
     // The connection is clean: the next query goes alone.
-    var r = try c.exec("SELECT 42");
+    var r = try c.pqExec("SELECT 42");
     defer r.deinit();
     try testing.expectEqualStrings("42", r.value(0, 0).?);
     try testing.expect(r.value(1, 0) == null);
@@ -1515,7 +1515,7 @@ test "a header or message the protocol does not allow breaks the connection, sma
     inline for (bad) |reply| {
         var f: Fake = undefined;
         const c = try withQueries(io, &f, &.{ .{ .read = 'Q' }, .{ .send = reply } }, .{});
-        try testing.expectError(error.ProtocolViolation, c.exec("SELECT 1"));
+        try testing.expectError(error.ProtocolViolation, c.pqExec("SELECT 1"));
         try testing.expect(c.broken);
         c.close();
         finishQueries(&f);
@@ -1524,7 +1524,7 @@ test "a header or message the protocol does not allow breaks the connection, sma
     // script waits for an X that must not come.
     var f: Fake = undefined;
     const c = try withQueries(io, &f, &.{ .{ .read = 'Q' }, .{ .send = "Z\x00\x00\x00\x02" }, .{ .read = 'X' } }, .{});
-    try testing.expectError(error.ProtocolViolation, c.exec("SELECT 1"));
+    try testing.expectError(error.ProtocolViolation, c.pqExec("SELECT 1"));
     c.close();
     finishQueries(&f);
     try testing.expect(!f.seen[0].done);
@@ -1555,7 +1555,7 @@ test "max_message_len: a message of exactly that size is taken, one byte more is
             .{ .read = 'Q' },
             .{ .send = msg('T', rd_one_int) ++ msg('D', "\x00\x01\x00\x00\x03\xe2" ++ &v994) ++ msg('C', "SELECT 1\x00") ++ msg('Z', "I") },
         }, .{ .max_message_len = 1000 });
-        var r = try c.exec("SELECT 1");
+        var r = try c.pqExec("SELECT 1");
         defer r.deinit();
         try testing.expectEqual(@as(usize, 994), r.value(0, 0).?.len);
         c.close();
@@ -1567,7 +1567,7 @@ test "max_message_len: a message of exactly that size is taken, one byte more is
             .{ .read = 'Q' },
             .{ .send = msg('T', rd_one_int) ++ msg('D', "\x00\x01\x00\x00\x03\xe3" ++ &v995) },
         }, .{ .max_message_len = 1000 });
-        try testing.expectError(error.MessageTooLarge, c.exec("SELECT 1"));
+        try testing.expectError(error.MessageTooLarge, c.pqExec("SELECT 1"));
         try testing.expect(c.broken);
         c.close();
         finishQueries(&f);
@@ -1601,13 +1601,13 @@ test "at most 256 distinct ParameterStatus names: the 256th is kept, a 257th is 
         var f: Fake = undefined;
         const c = try withQueries(io, &f, &.{ .{ .read = 'Q' }, .{ .send = many.items } }, .{});
         if (count == room) {
-            var r = try c.exec("SELECT 1");
+            var r = try c.pqExec("SELECT 1");
             r.deinit();
             try testing.expectEqual(@as(usize, x_startup.max_parameters), c.parameters.count());
             try testing.expectEqualStrings("w", c.parameter("p0").?);
             try testing.expect(!c.broken);
         } else {
-            try testing.expectError(error.ProtocolViolation, c.exec("SELECT 1"));
+            try testing.expectError(error.ProtocolViolation, c.pqExec("SELECT 1"));
             try testing.expect(c.broken);
         }
         c.close();
@@ -1653,14 +1653,14 @@ test "transaction status after an error in a transaction; the context setting ap
     }, .{});
     try testing.expectEqual(x_message.ContextVisibility.errors, c.setErrorContextVisibility(.never));
     {
-        var r = try c.exec("SELECT 1");
+        var r = try c.pqExec("SELECT 1");
         defer r.deinit();
         try testing.expectEqualStrings("ERROR:  boom\n", r.error_message);
         try testing.expectEqual(conn.TransactionStatus.in_error, c.transactionStatus());
     }
     try testing.expectEqual(x_message.ContextVisibility.never, c.setErrorContextVisibility(.errors));
     {
-        var r = try c.exec("SELECT 1");
+        var r = try c.pqExec("SELECT 1");
         defer r.deinit();
         try testing.expectEqualStrings("ERROR:  boom\nCONTEXT:  ctx\n", r.error_message);
         try testing.expectEqual(conn.TransactionStatus.idle, c.transactionStatus());
@@ -2577,7 +2577,7 @@ test "options on the connection: error verbosity, and at least one pending NOTIF
             .{ .read = 'Q' },
             .{ .send = syntax_error ++ msg('Z', "I") },
         }, .{ .verbosity = .terse });
-        var r = try c.exec("SELECT 1 FRM t");
+        var r = try c.pqExec("SELECT 1 FRM t");
         defer r.deinit();
         try testing.expectEqualStrings("ERROR:  syntax error at or near \"FRM\" at character 10\n", r.error_message);
         c.close();
@@ -2589,7 +2589,7 @@ test "options on the connection: error verbosity, and at least one pending NOTIF
             .{ .read = 'Q' },
             .{ .send = msg('A', "\x00\x00\x00\x01ch\x00pl\x00") ++ one_row ++ msg('Z', "I") },
         }, .{ .max_pending_notifications = 0 });
-        var r = try c.exec("SELECT 1");
+        var r = try c.pqExec("SELECT 1");
         r.deinit();
         try testing.expectEqual(@as(u64, 0), c.notifications_dropped);
         var n = (try c.nextNotification()).?;
@@ -2626,7 +2626,7 @@ test "before the server reports client_encoding the error cursor counts bytes, a
         .{ .read = 'Q' },
         .{ .send = msg('E', "SERROR\x00Mbad\x00P3\x00\x00") ++ msg('Z', "I") },
     }, .{});
-    var r = try c.exec("\xc3\xa9\nx");
+    var r = try c.pqExec("\xc3\xa9\nx");
     defer r.deinit();
     // By byte, character 3 is the line break: the cursor stays on line 1.
     try testing.expectEqualStrings("ERROR:  bad\nLINE 1: \xc3\xa9\n          ^\n", r.error_message);
@@ -2668,10 +2668,315 @@ test "after a protocol violation nothing more is parsed from the stream" {
         .{ .read = 'Q' },
         .{ .send = msg('D', "\x00\x01\x00\x00\x00\x011") ++ msg('A', "\x00\x00\x00\x01ch\x00after\x00") },
     }, .{});
-    try testing.expectError(error.ProtocolViolation, c.exec("SELECT 1"));
+    try testing.expectError(error.ProtocolViolation, c.pqExec("SELECT 1"));
     try testing.expect(c.broken);
     // The stream is out of step: what follows is not read as messages.
     try testing.expect((try c.nextNotification()) == null);
+    c.close();
+    finishQueries(&f);
+}
+
+// ── the streamed query API (Conn.query / exec / simpleQuery) ────────────────
+
+const col_int = "\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x17" ++ "\x00\x04" ++ "\xff\xff\xff\xff" ++ "\x00\x00";
+const col_text = "\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x19" ++ "\xff\xff" ++ "\xff\xff\xff\xff" ++ "\x00\x00";
+/// Two columns, `id` int4 and `name` text.
+const rd_id_name = "\x00\x02" ++ "id\x00" ++ col_int ++ "name\x00" ++ col_text;
+const row_1_ann = msg('D', "\x00\x02\x00\x00\x00\x011\x00\x00\x00\x03ann");
+const row_2_null = msg('D', "\x00\x02\x00\x00\x00\x012\xff\xff\xff\xff");
+/// ParseComplete, BindComplete: the extended protocol's acknowledgements.
+const parsed_bound = msg('1', "") ++ msg('2', "");
+/// What `query` sends: Parse, Bind, Describe, Execute, Sync.
+const extended_reads = [_]Step{ .{ .read = 'P' }, .{ .read = 'B' }, .{ .read = 'D' }, .{ .read = 'E' }, .{ .read = 'S' } };
+
+fn startThreaded() std.Io.Threaded {
+    return std.Io.Threaded.init(testing.allocator, .{});
+}
+
+test "query streams rows borrowed from the read buffer; the tag at the end" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &(extended_reads ++ [_]Step{
+        .{ .send = parsed_bound ++ msg('T', rd_id_name) ++ row_1_ann ++ row_2_null ++ msg('C', "SELECT 2\x00") ++ msg('Z', "I") },
+    }), .{});
+    {
+        var rows = try c.query("SELECT id, name FROM t WHERE id < $1", .{ .values = &.{"3"} });
+        defer rows.deinit();
+        try testing.expectEqual(@as(usize, 2), rows.columns().len);
+        try testing.expectEqualStrings("id", rows.columns()[0].name);
+        try testing.expectEqualStrings("name", rows.columns()[1].name);
+        try testing.expectEqual(@as(u32, 25), rows.columns()[1].type_oid);
+        const r1 = (try rows.next()).?;
+        try testing.expectEqualStrings("1", r1.get(0).?);
+        try testing.expectEqualStrings("ann", r1.get(1).?);
+        try testing.expectEqual(@as(?[]const u8, null), r1.get(2));
+        const r2 = (try rows.next()).?;
+        try testing.expectEqualStrings("2", r2.get(0).?);
+        try testing.expect(r2.isNull(1));
+        try testing.expectEqual(@as(?pg_query.Row, null), try rows.next());
+        try testing.expectEqualStrings("SELECT 2", rows.complete().?.tag());
+        try testing.expectEqual(@as(?u64, 2), rows.complete().?.rowsAffected());
+        // Past the end: null again.
+        try testing.expectEqual(@as(?pg_query.Row, null), try rows.next());
+    }
+    try testing.expectEqual(conn.TransactionStatus.idle, c.transactionStatus());
+    c.close();
+    finishQueries(&f);
+    try testing.expectEqual(@as(usize, 5), f.seen[0].reads.load(.monotonic));
+}
+
+const pg_query = struct {
+    const Row = conn.Row;
+};
+
+test "exec: a command without rows gives its Complete; columns are empty" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &(extended_reads ++ [_]Step{
+        .{ .send = parsed_bound ++ msg('n', "") ++ msg('C', "INSERT 0 3\x00") ++ msg('Z', "I") },
+    } ++ extended_reads ++ [_]Step{
+        .{ .send = parsed_bound ++ msg('n', "") ++ msg('C', "CREATE TABLE\x00") ++ msg('Z', "I") },
+    }), .{});
+    const done = try c.exec("INSERT INTO t SELECT generate_series(1, 3)", .{});
+    try testing.expectEqualStrings("INSERT 0 3", done.tag());
+    try testing.expectEqual(@as(?u64, 3), done.rowsAffected());
+    try testing.expectEqual(@as(u32, 0), done.oid());
+    var rows = try c.query("CREATE TABLE u ()", .{});
+    try testing.expectEqual(@as(usize, 0), rows.columns().len);
+    try testing.expectEqual(@as(?pg_query.Row, null), try rows.next());
+    try testing.expectEqual(@as(?u64, null), rows.complete().?.rowsAffected());
+    rows.deinit();
+    c.close();
+    finishQueries(&f);
+}
+
+test "a server error: error.ServerError with the typed error; the connection goes on" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &(extended_reads ++ [_]Step{
+        // Refused at Parse: the server skips to the Sync.
+        .{ .send = msg('E', "SERROR\x00VERROR\x00C42601\x00Msyntax error at or near \"FRM\"\x00P10\x00\x00") ++ msg('Z', "I") },
+    } ++ extended_reads ++ [_]Step{
+        // Failed after a row was sent.
+        .{ .send = parsed_bound ++ msg('T', rd_id_name) ++ row_1_ann ++ msg('E', "SERROR\x00VERROR\x00C22012\x00Mdivision by zero\x00\x00") ++ msg('Z', "I") },
+    } ++ extended_reads ++ [_]Step{
+        .{ .send = parsed_bound ++ msg('n', "") ++ msg('C', "SET\x00") ++ msg('Z', "I") },
+    }), .{});
+    try testing.expectError(error.ServerError, c.query("SELECT 1 FRM t", .{}));
+    {
+        const se = c.serverError().?;
+        try testing.expectEqualStrings("42601", &se.sqlstate.code);
+        try testing.expectEqual(@as(?u32, 10), se.position());
+        // The statement an error position refers to is kept with it.
+        try testing.expectEqualStrings("SELECT 1 FRM t", se.query.?);
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try se.write(testing.allocator, &out.writer, .{});
+        try testing.expectEqualStrings("ERROR:  syntax error at or near \"FRM\"\nLINE 1: SELECT 1 FRM t\n                 ^\n", out.written());
+    }
+    try testing.expectEqual(conn.TransactionStatus.idle, c.transactionStatus());
+    {
+        var rows = try c.query("SELECT id, 1/0 FROM t", .{});
+        defer rows.deinit();
+        _ = (try rows.next()).?;
+        try testing.expectError(error.ServerError, rows.next());
+        try testing.expectEqualStrings("22012", &c.serverError().?.sqlstate.code);
+        try testing.expectEqual(@as(?pg_query.Row, null), try rows.next());
+        try testing.expectEqual(@as(?@import("query.zig").Complete, null), rows.complete());
+    }
+    // Usable, and the previous error is gone with the next call.
+    _ = try c.exec("SET x = 1", .{});
+    try testing.expectEqual(@as(?*const @import("server_error.zig").ServerError, null), c.serverError());
+    try testing.expect(!c.broken);
+    c.close();
+    finishQueries(&f);
+}
+
+test "a new call drains open rows first (D3); the drained rows say RowsClosed" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &(extended_reads ++ [_]Step{
+        .{ .send = parsed_bound ++ msg('T', rd_id_name) ++ row_1_ann ++ row_2_null ++ msg('C', "SELECT 2\x00") ++ msg('Z', "I") },
+    } ++ extended_reads ++ [_]Step{
+        .{ .send = parsed_bound ++ msg('n', "") ++ msg('C', "SET\x00") ++ msg('Z', "I") },
+    }), .{});
+    var rows = try c.query("SELECT id, name FROM t", .{});
+    _ = (try rows.next()).?;
+    const done = try c.exec("SET x = 1", .{});
+    try testing.expectEqualStrings("SET", done.tag());
+    try testing.expectError(error.RowsClosed, rows.next());
+    rows.deinit(); // drains nothing more
+    c.close();
+    finishQueries(&f);
+}
+
+test "collect materialises the rest into a result; notices and NOTIFY between rows" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var notices: Notices = .{};
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &(extended_reads ++ [_]Step{
+        .{ .send = parsed_bound ++ msg('T', rd_id_name) ++ row_1_ann ++ msg('N', "SWARNING\x00C01000\x00Mcareful\x00\x00") ++
+            msg('A', "\x00\x00\x30\x39ch\x00hi\x00") ++ msg('S', "TimeZone\x00UTC\x00") ++ row_2_null ++ msg('C', "SELECT 2\x00") ++ msg('Z', "I") },
+    }), .{ .notice_handler = .{ .ctx = &notices, .handle = Notices.handle } });
+    var rows = try c.query("SELECT id, name FROM t", .{});
+    var r = try rows.collect(testing.allocator);
+    defer r.deinit();
+    rows.deinit();
+    try testing.expectEqual(@import("query.zig").Status.tuples_ok, r.status);
+    try testing.expectEqual(@as(usize, 2), r.ntuples);
+    try testing.expectEqualStrings("name", r.fields[1].name);
+    try testing.expectEqualStrings("ann", r.value(0, 1).?);
+    try testing.expect(r.isNull(1, 1));
+    try testing.expectEqualStrings("SELECT 2", r.command_status);
+    try testing.expectEqual(@as(usize, 1), notices.count);
+    try testing.expectEqualStrings("UTC", c.parameter("TimeZone").?);
+    var n = (try c.nextNotification()).?;
+    defer n.deinit(testing.allocator);
+    try testing.expectEqualStrings("hi", n.payload);
+    c.close();
+    finishQueries(&f);
+}
+
+test "simpleQuery: one Rows per statement; an empty query; an error stops the rest" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .{ .send = msg('T', rd_id_name) ++ row_1_ann ++ msg('C', "SELECT 1\x00") ++ msg('C', "INSERT 0 1\x00") ++
+            msg('T', rd_id_name) ++ row_2_null ++ msg('C', "SELECT 1\x00") ++ msg('Z', "T") },
+        .{ .read = 'Q' },
+        .{ .send = msg('I', "") ++ msg('Z', "I") },
+        .{ .read = 'Q' },
+        .{ .send = msg('C', "UPDATE 2\x00") ++ msg('E', "SERROR\x00VERROR\x00C23505\x00Mduplicate\x00\x00") ++ msg('Z', "I") },
+    }, .{});
+    {
+        var res = try c.simpleQuery("SELECT 1, 'ann'; INSERT INTO t VALUES (2); SELECT 2, NULL");
+        defer res.deinit();
+        const a = (try res.next()).?;
+        try testing.expectEqualStrings("ann", (try a.next()).?.get(1).?);
+        try testing.expectEqual(@as(?pg_query.Row, null), try a.next());
+        try testing.expectEqualStrings("SELECT 1", a.complete().?.tag());
+        const b = (try res.next()).?;
+        try testing.expectEqual(@as(usize, 0), b.columns().len);
+        try testing.expectEqualStrings("INSERT 0 1", b.complete().?.tag());
+        // The third one's rows are left unread: the end of the command
+        // skips them.
+        const third = (try res.next()).?;
+        try testing.expectEqual(@as(usize, 2), third.columns().len);
+        try testing.expectEqual(@as(?*conn.Rows, null), try res.next());
+    }
+    try testing.expectEqual(conn.TransactionStatus.in_transaction, c.transactionStatus());
+    {
+        var res = try c.simpleQuery("");
+        defer res.deinit();
+        const e = (try res.next()).?;
+        try testing.expectEqualStrings("", e.complete().?.tag());
+        try testing.expectEqual(@as(?*conn.Rows, null), try res.next());
+    }
+    {
+        var res = try c.simpleQuery("UPDATE t SET a = 1; INSERT INTO t VALUES (1)");
+        defer res.deinit();
+        try testing.expectEqualStrings("UPDATE 2", (try res.next()).?.complete().?.tag());
+        try testing.expectError(error.ServerError, res.next());
+        try testing.expectEqualStrings("23505", &c.serverError().?.sqlstate.code);
+        try testing.expectEqual(@as(?*conn.Rows, null), try res.next());
+    }
+    try testing.expect(!c.broken);
+    c.close();
+    finishQueries(&f);
+}
+
+test "query: a row of the wrong width breaks the connection; a COPY is refused for now" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        var f: Fake = undefined;
+        const c = try withQueries(io, &f, &(extended_reads ++ [_]Step{
+            .{ .send = parsed_bound ++ msg('T', rd_id_name) ++ msg('D', "\x00\x01\x00\x00\x00\x011") ++ msg('C', "SELECT 1\x00") ++ msg('Z', "I") },
+        }), .{});
+        var rows = try c.query("SELECT id, name FROM t", .{});
+        try testing.expectError(error.ProtocolViolation, rows.next());
+        rows.deinit();
+        try testing.expect(c.broken);
+        try testing.expectError(error.ConnectionBroken, c.exec("SELECT 1", .{}));
+        c.close();
+        finishQueries(&f);
+    }
+    {
+        var f: Fake = undefined;
+        const c = try withQueries(io, &f, &(extended_reads ++ [_]Step{
+            .{ .send = parsed_bound ++ msg('H', "\x00\x00\x00") },
+        }), .{});
+        try testing.expectError(error.CopyNotSupported, c.query("COPY t TO STDOUT", .{}));
+        try testing.expect(c.broken);
+        c.close();
+        finishQueries(&f);
+    }
+}
+
+test "query: the connection lost under the rows; refusals send nothing" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &(extended_reads ++ [_]Step{
+        .{ .send = parsed_bound ++ msg('T', rd_id_name) ++ row_1_ann },
+        .hangup,
+    }), .{});
+    try testing.expectError(error.EmbeddedNul, c.query("SELECT \x00", .{}));
+    try testing.expectError(error.InvalidArgument, c.query("SELECT $1, $2", .{ .values = &.{ "1", "2", "3" }, .formats = &.{ .text, .binary } }));
+    var rows = try c.query("SELECT id, name FROM t", .{ .values = &.{ "1", "2" }, .formats = &.{.binary}, .result_formats = &.{ .text, .binary } });
+    _ = (try rows.next()).?;
+    try testing.expectError(error.ConnectionLost, rows.next());
+    rows.deinit();
+    try testing.expect(c.broken);
+    try testing.expectEqual(conn.TransactionStatus.unknown, c.transactionStatus());
+    c.close();
+    finishQueries(&f);
+    // Only the one query reached the server.
+    try testing.expectEqual(@as(usize, 5), f.seen[0].reads.load(.monotonic));
+}
+
+test "while rows are open, nextNotification takes a NOTIFY but leaves rows, columns and errors to the cursor" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .{ .send = msg('T', rd_id_name) ++ row_1_ann ++ msg('A', "\x00\x00\x30\x39ch\x00x\x00") ++ row_2_null ++ msg('C', "SELECT 2\x00") ++
+            msg('T', rd_id_name) ++ msg('E', "SERROR\x00VERROR\x00C22012\x00Mdivision by zero\x00\x00") ++ msg('Z', "I") },
+    }, .{});
+    var res = try c.simpleQuery("SELECT 1; SELECT 1/0");
+    const rows = (try res.next()).?;
+    _ = (try rows.next()).?;
+    // Wait for the whole reply to be buffered, then let the notification
+    // read take what it may.
+    var n: ?conn.Notification = null;
+    while (n == null) n = try c.nextNotification();
+    n.?.deinit(testing.allocator);
+    try testing.expectEqual(@as(?conn.Notification, null), try c.nextNotification());
+    try testing.expectEqualStrings("2", (try rows.next()).?.get(0).?);
+    try testing.expectEqual(@as(?pg_query.Row, null), try rows.next());
+    const second = (try res.next()).?;
+    try testing.expectEqual(@as(usize, 2), second.columns().len);
+    try testing.expectError(error.ServerError, second.next());
+    try testing.expectEqualStrings("22012", &c.serverError().?.sqlstate.code);
+    try testing.expectEqual(@as(?*conn.Rows, null), try res.next());
+    res.deinit();
     c.close();
     finishQueries(&f);
 }

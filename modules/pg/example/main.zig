@@ -58,14 +58,14 @@ pub fn main(init: std.process.Init) !void {
 
     // A server error is a result, with libpq's text (cursor included).
     {
-        var r = try c.exec("SELECT 1 FRM nowhere");
+        var r = try c.pqExec("SELECT 1 FRM nowhere");
         defer r.deinit();
         if (r.status == .fatal_error) try out.print("SQLSTATE {s}:\n{s}", .{ r.errorField('C') orelse "?", r.error_message });
     }
 
     // LISTEN, a NOTIFY to ourselves, and a bounded wait for it.
     {
-        var listen = try c.exec("LISTEN example_channel; NOTIFY example_channel, 'hello'");
+        var listen = try c.pqExec("LISTEN example_channel; NOTIFY example_channel, 'hello'");
         listen.deinit();
         if (try c.waitNotification(.fromSeconds(1))) |n0| {
             var n = n0;

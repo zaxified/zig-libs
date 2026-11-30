@@ -5,6 +5,18 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **ADDITIVE (P2.0, the reshaped API, first part):**
+  - `Conn.query` / `exec` / `simpleQuery` with streamed `Rows` (borrowed rows, no allocation
+    per row; `columns`, `complete`, `collect`), typed `Complete` (tag, `rowsAffected`, `oid`)
+    and `ServerError` (`error.ServerError` + `Conn.serverError()`, libpq's text on demand),
+    per-column result formats, open rows drained by the next call (D3).
+  - `query.Machine.stream_rows` / `streamRow` / `currentQuery`, `query.Collector`.
+  - The coverage ledger has a `subsumed` status; libpq's polling family is subsumed by
+    std.Io (D2), PQreset* by a new connect, PQsetNoticeProcessor by the notice handler;
+    PQbinaryTuples is refused (deprecated).
+  - **BREAKING (unreleased API):** `Conn.exec` (PQexec) is now `Conn.pqExec`; the
+    libpq-shaped calls move to a `tools/` adapter later in P2.0.
+
 - **2026-11-30** — **BEHAVIOURAL, not breaking:** findings of the whole-module mutation run.
   - After a lost connection, messages already received are still taken (a NOTIFY or a result
     that arrived before the loss), as libpq parses its buffer whatever the status; after a

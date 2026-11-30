@@ -8,7 +8,10 @@
 //!
 //! `planned` phases are the ones in SPEC.md's Backlog: phase 1 aims at grade 3,
 //! phase 2 at grade 2. A `refused` reason restates the decision recorded in
-//! SPEC.md, "What is deliberately not done".
+//! SPEC.md, "What is deliberately not done". `subsumed` names a capability
+//! this module has in another shape (libpq's polling family is std.Io's job,
+//! a reconnect is a new connect from the same configuration); `refused` then
+//! means only "not provided at all".
 
 const std = @import("std");
 
@@ -21,6 +24,9 @@ pub const Status = union(enum) {
     planned: Phase,
     /// Deliberately not done, and why.
     refused: []const u8,
+    /// The capability exists in another shape: where, and why the libpq
+    /// shape is not kept.
+    subsumed: struct { by: []const u8, why: []const u8 },
 };
 
 pub const Entry = struct { name: []const u8, status: Status };
@@ -30,28 +36,34 @@ const p2: Status = .{ .planned = .phase2 };
 fn no(comptime why: []const u8) Status {
     return .{ .refused = why };
 }
+fn by(comptime what: []const u8, comptime why: []const u8) Status {
+    return .{ .subsumed = .{ .by = what, .why = why } };
+}
 
 const openssl = "OpenSSL-specific; there is no OpenSSL, tlsclient's session view and this module's own key-passphrase option take its place";
 const legacy_copy = "the obsolete line-based COPY interface; superseded by the CopyData calls (phase 2)";
 const expbuffer = "libpq's internal string builder, exported for its own tools; std.Io.Writer.Allocating fills that role";
 const printer = "a legacy pretty-printer for psql-style output";
 const cancel_obsolete = "obsolete since PostgreSQL 17 (libpq: \"Obsolete Functions for Sending Cancel Requests\"): a blocking call over an unencrypted socket; PQcancelCreate and the cancel-connection calls are the parity bar";
-const nonblocking = "std.Io decides whether a call blocks the thread (an evented Io never does); there is no blocking flag on the connection";
+const polling = "a C library cannot own the event loop, so libpq hands out sockets and poll steps; in Zig the event loop is std.Io: a call on an evented Io does not block a thread, and concurrency is io.async / Io.Group";
+const io_wait = "std.Io (a blocking-style call; an evented Io suspends the task)";
+const io_cancel = "conn.cancel (blocking-style over std.Io; a CancelToken from another task)";
+const reconnect = "conn.connect again from the same configuration (a Conn is not reused across connections)";
 const thread_hook = "libpq's global-state locking hooks; this module keeps no global state";
 
 pub const exports = [_]Entry{
     .{ .name = "PQbackendPID", .status = .{ .done = "conn.Conn.backend_pid" } },
-    .{ .name = "PQbinaryTuples", .status = p1 },
+    .{ .name = "PQbinaryTuples", .status = no("deprecated in libpq's documentation (formats can differ per column); each column's format is query.Field.format") },
     .{ .name = "PQcancel", .status = no(cancel_obsolete) },
     .{ .name = "PQcancelBlocking", .status = .{ .done = "conn.cancel" } },
     .{ .name = "PQcancelCreate", .status = .{ .done = "conn.Conn.cancelToken" } },
-    .{ .name = "PQcancelErrorMessage", .status = p1 },
-    .{ .name = "PQcancelFinish", .status = p1 },
-    .{ .name = "PQcancelPoll", .status = p1 },
-    .{ .name = "PQcancelReset", .status = p1 },
-    .{ .name = "PQcancelSocket", .status = p1 },
-    .{ .name = "PQcancelStart", .status = p1 },
-    .{ .name = "PQcancelStatus", .status = p1 },
+    .{ .name = "PQcancelErrorMessage", .status = by("conn.cancel's error and Diagnostic", "the cancel object's own status and text belong to the poll-driven cancel connection") },
+    .{ .name = "PQcancelFinish", .status = by(io_cancel, polling) },
+    .{ .name = "PQcancelPoll", .status = by(io_cancel, polling) },
+    .{ .name = "PQcancelReset", .status = by(io_cancel, polling) },
+    .{ .name = "PQcancelSocket", .status = by(io_cancel, polling) },
+    .{ .name = "PQcancelStart", .status = by(io_cancel, polling) },
+    .{ .name = "PQcancelStatus", .status = by(io_cancel, polling) },
     .{ .name = "PQchangePassword", .status = p2 },
     .{ .name = "PQclear", .status = .{ .done = "query.Result.deinit" } },
     .{ .name = "PQclientEncoding", .status = p1 },
@@ -60,9 +72,9 @@ pub const exports = [_]Entry{
     .{ .name = "PQcmdStatus", .status = .{ .done = "query.Result.command_status" } },
     .{ .name = "PQcmdTuples", .status = .{ .done = "query.Result.commandTuples" } },
     .{ .name = "PQconndefaults", .status = p1 },
-    .{ .name = "PQconnectPoll", .status = p1 },
-    .{ .name = "PQconnectStart", .status = p1 },
-    .{ .name = "PQconnectStartParams", .status = p1 },
+    .{ .name = "PQconnectPoll", .status = by("conn.connect over " ++ io_wait, polling) },
+    .{ .name = "PQconnectStart", .status = by("conn.connect over " ++ io_wait, polling) },
+    .{ .name = "PQconnectStartParams", .status = by("conn.connect over " ++ io_wait, polling) },
     .{ .name = "PQconnectdb", .status = .{ .done = "conn.connect (after conninfo.parse + config.resolve)" } },
     .{ .name = "PQconnectdbParams", .status = p1 },
     .{ .name = "PQconnectionNeedsPassword", .status = p1 },
@@ -92,14 +104,14 @@ pub const exports = [_]Entry{
     .{ .name = "PQescapeLiteral", .status = p2 },
     .{ .name = "PQescapeString", .status = no("the connection-less escape, unsafe without the connection's encoding; the Conn variant is the parity bar") },
     .{ .name = "PQescapeStringConn", .status = p2 },
-    .{ .name = "PQexec", .status = .{ .done = "conn.Conn.exec" } },
+    .{ .name = "PQexec", .status = .{ .done = "conn.Conn.pqExec" } },
     .{ .name = "PQexecParams", .status = .{ .done = "conn.Conn.execParams" } },
     .{ .name = "PQexecPrepared", .status = .{ .done = "conn.Conn.execPrepared" } },
     .{ .name = "PQexitPipelineMode", .status = .{ .done = "conn.Conn.exitPipelineMode" } },
     .{ .name = "PQfformat", .status = .{ .done = "query.Field.format" } },
     .{ .name = "PQfinish", .status = .{ .done = "conn.Conn.close" } },
     .{ .name = "PQfireResultCreateEvents", .status = p2 },
-    .{ .name = "PQflush", .status = .{ .done = "conn.Conn.flush" } },
+    .{ .name = "PQflush", .status = by(io_wait, "libpq's flush answers \"not all sent yet\" in nonblocking mode; a write through std.Io completes or fails") },
     .{ .name = "PQfmod", .status = .{ .done = "query.Field.type_modifier" } },
     .{ .name = "PQfn", .status = no("the fast-path interface, obsolete per libpq's documentation (a prepared statement does the same); large objects go through the server's lo_* SQL functions instead") },
     .{ .name = "PQfname", .status = .{ .done = "query.Result.fields[i].name" } },
@@ -115,7 +127,7 @@ pub const exports = [_]Entry{
     .{ .name = "PQgetAuthDataHook", .status = p2 },
     .{ .name = "PQgetCancel", .status = no(cancel_obsolete) },
     .{ .name = "PQgetCopyData", .status = p2 },
-    .{ .name = "PQgetCurrentTimeUSec", .status = no("a clock helper for PQsocketPoll; waiting goes through std.Io and its clocks") },
+    .{ .name = "PQgetCurrentTimeUSec", .status = by("std.Io.Clock", "a clock helper for PQsocketPoll's caller loop") },
     .{ .name = "PQgetResult", .status = .{ .done = "conn.Conn.getResult" } },
     .{ .name = "PQgetSSLKeyPassHook_OpenSSL", .status = no(openssl) },
     .{ .name = "PQgetThreadLock", .status = no(thread_hook) },
@@ -133,7 +145,7 @@ pub const exports = [_]Entry{
     .{ .name = "PQinitSSL", .status = no(openssl) },
     .{ .name = "PQinstanceData", .status = p2 },
     .{ .name = "PQisBusy", .status = .{ .done = "conn.Conn.isBusy" } },
-    .{ .name = "PQisnonblocking", .status = no(nonblocking) },
+    .{ .name = "PQisnonblocking", .status = by(io_wait, polling) },
     .{ .name = "PQisthreadsafe", .status = no("there is no build without thread safety to report; a connection is single-owner, see meta.concurrency") },
     .{ .name = "PQlibVersion", .status = .{ .done = "libpq_version" } },
     .{ .name = "PQmakeEmptyPGresult", .status = p2 },
@@ -166,9 +178,9 @@ pub const exports = [_]Entry{
     .{ .name = "PQregisterThreadLock", .status = no(thread_hook) },
     .{ .name = "PQrequestCancel", .status = no("deprecated: not thread-safe; the cancel-connection calls are the parity bar") },
     .{ .name = "PQresStatus", .status = .{ .done = "query.Status.name" } },
-    .{ .name = "PQreset", .status = p1 },
-    .{ .name = "PQresetPoll", .status = p1 },
-    .{ .name = "PQresetStart", .status = p1 },
+    .{ .name = "PQreset", .status = by(reconnect, "a reset is a close and a new connect with the same options") },
+    .{ .name = "PQresetPoll", .status = by(reconnect, polling) },
+    .{ .name = "PQresetStart", .status = by(reconnect, polling) },
     .{ .name = "PQresultAlloc", .status = p2 },
     .{ .name = "PQresultErrorField", .status = .{ .done = "query.Result.errorField" } },
     .{ .name = "PQresultErrorMessage", .status = .{ .done = "query.Result.error_message" } },
@@ -194,17 +206,17 @@ pub const exports = [_]Entry{
     .{ .name = "PQsetErrorContextVisibility", .status = .{ .done = "conn.Conn.setErrorContextVisibility" } },
     .{ .name = "PQsetErrorVerbosity", .status = .{ .done = "conn.Conn.setErrorVerbosity" } },
     .{ .name = "PQsetInstanceData", .status = p2 },
-    .{ .name = "PQsetNoticeProcessor", .status = p1 },
+    .{ .name = "PQsetNoticeProcessor", .status = by("conn.Options.notice_handler", "the historical second level under the notice receiver, which formats a text and hands only that over") },
     .{ .name = "PQsetNoticeReceiver", .status = .{ .done = "conn.Options.notice_handler" } },
     .{ .name = "PQsetResultAttrs", .status = p2 },
     .{ .name = "PQsetSSLKeyPassHook_OpenSSL", .status = no(openssl) },
     .{ .name = "PQsetSingleRowMode", .status = p2 },
     .{ .name = "PQsetTraceFlags", .status = p2 },
     .{ .name = "PQsetdbLogin", .status = no("the legacy positional connect call; PQconnectdbParams' equivalent is the parity bar") },
-    .{ .name = "PQsetnonblocking", .status = no(nonblocking) },
+    .{ .name = "PQsetnonblocking", .status = by(io_wait, polling) },
     .{ .name = "PQsetvalue", .status = p2 },
-    .{ .name = "PQsocket", .status = no("the socket is the connection's own; waiting goes through std.Io (consumeInput / waitNotification take a bound)") },
-    .{ .name = "PQsocketPoll", .status = no("a poll(2) helper for the caller's loop; waiting goes through std.Io") },
+    .{ .name = "PQsocket", .status = by(io_wait, polling) },
+    .{ .name = "PQsocketPoll", .status = by(io_wait, polling) },
     .{ .name = "PQsslAttribute", .status = p1 },
     .{ .name = "PQsslAttributeNames", .status = p1 },
     .{ .name = "PQsslInUse", .status = .{ .done = "conn.Conn.sslInUse" } },
@@ -326,12 +338,14 @@ fn expectExact(ledger: []const Entry, reference: []const []const u8, what: []con
             if (report) std.debug.print("coverage: ledger names `{s}`, which the pinned libpq does not have as a {s}\n", .{ e.name, what });
             bad += 1;
         }
-        switch (e.status) {
-            .done, .refused => |s| if (s.len == 0) {
-                if (report) std.debug.print("coverage: `{s}` has an empty identifier or reason\n", .{e.name});
-                bad += 1;
-            },
-            .planned => {},
+        const empty = switch (e.status) {
+            .done, .refused => |s| s.len == 0,
+            .subsumed => |s| s.by.len == 0 or s.why.len == 0,
+            .planned => false,
+        };
+        if (empty) {
+            if (report) std.debug.print("coverage: `{s}` has an empty identifier or reason\n", .{e.name});
+            bad += 1;
         }
     }
     if (bad != 0) return error.CoverageLedgerOutOfDate;
@@ -358,4 +372,27 @@ test "the ledger check fails on a missing, a doubled and an unknown name" {
         .{ .name = "a", .status = p1 }, .{ .name = "b", .status = p1 }, .{ .name = "c", .status = p1 },
     }, &reference, "t", false));
     try expectExact(&.{ .{ .name = "b", .status = p1 }, .{ .name = "a", .status = p2 } }, &reference, "t", false);
+    // An empty reason is a red ledger, for each kind that carries one.
+    try std.testing.expectError(error.CoverageLedgerOutOfDate, expectExact(&.{
+        .{ .name = "a", .status = .{ .subsumed = .{ .by = "x", .why = "" } } }, .{ .name = "b", .status = p1 },
+    }, &reference, "t", false));
+    try std.testing.expectError(error.CoverageLedgerOutOfDate, expectExact(&.{
+        .{ .name = "a", .status = .{ .subsumed = .{ .by = "", .why = "y" } } }, .{ .name = "b", .status = p1 },
+    }, &reference, "t", false));
+    try std.testing.expectError(error.CoverageLedgerOutOfDate, expectExact(&.{
+        .{ .name = "a", .status = no("") }, .{ .name = "b", .status = p1 },
+    }, &reference, "t", false));
+    try expectExact(&.{ .{ .name = "a", .status = by("x", "y") }, .{ .name = "b", .status = p1 } }, &reference, "t", false);
+}
+
+test "the polling family is subsumed by std.Io, not planned (decision D2)" {
+    const polling_family = [_][]const u8{ "PQconnectStart", "PQconnectPoll", "PQresetStart", "PQresetPoll", "PQcancelStart", "PQcancelPoll", "PQcancelSocket", "PQcancelStatus", "PQcancelReset", "PQsocket", "PQsocketPoll", "PQsetnonblocking", "PQisnonblocking", "PQflush", "PQgetCurrentTimeUSec" };
+    for (polling_family) |name| {
+        var found = false;
+        for (exports) |e| if (std.mem.eql(u8, e.name, name)) {
+            found = true;
+            try std.testing.expect(e.status == .subsumed);
+        };
+        try std.testing.expect(found);
+    }
 }

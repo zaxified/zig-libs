@@ -59,6 +59,11 @@ pub const config = @import("config.zig");
 pub const tlsname = @import("tlsname.zig");
 pub const conn = @import("conn.zig");
 pub const query = @import("query.zig");
+/// A server's error or notice, typed, with libpq's text on demand.
+pub const server_error = @import("server_error.zig");
+pub const ServerError = server_error.ServerError;
+/// How a command ended: its tag, the rows it reports, an INSERT's OID.
+pub const Complete = query.Complete;
 /// Error and notice texts (PQresultErrorMessage's layout).
 pub const message = @import("message.zig");
 
@@ -93,6 +98,7 @@ test {
     _ = @import("conn.zig");
     _ = @import("query.zig");
     _ = @import("message.zig");
+    _ = @import("server_error.zig");
     _ = @import("fuzz_test.zig");
     // Scripted servers run on a thread of their own.
     if (!@import("builtin").single_threaded) {
