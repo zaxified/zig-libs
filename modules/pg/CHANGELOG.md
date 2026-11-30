@@ -5,6 +5,24 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — Queries, with libpq's results.
+  - Calls: `conn.Conn.exec` (PQexec), `execParams`, `prepare`, `execPrepared`,
+    `describePrepared` / `describePortal`, `closePrepared` / `closePortal`.
+  - `query.Result`, libpq's PGresult: status, columns, rows as the server's bytes, the command
+    tag (63 bytes), `commandTuples`, `oidValue`, `fieldNumber`, every error field.
+  - A server error is a result, not a Zig error.
+  - Between results: notices go to `conn.Options.notice_handler` (dropped by default), NOTIFY is
+    queued (`nextNotification`), ParameterStatus is kept, the transaction status is tracked.
+  - A FATAL followed by the server going away gives libpq's field-less error result and a broken
+    connection.
+  - A COPY response pauses the connection until the COPY calls (phase 2).
+  - Values larger than the read buffer are read into an allocation, up to
+    `Options.max_message_len`.
+  - Live: a 73-operation script through libpq and through `conn`, the same summary formatting
+    on both sides, 0 differences after two fixes the run found (libpq's own connection-lost
+    result, the COPY columns). libpq's results are recorded in `src/testdata/query_libpq.txt`.
+  - 23 mutants: 22 killed after 5 new tests, 1 argued equivalent. 32 exports marked done.
+
 - **2026-11-30** — NO CONSUMER-VISIBLE CHANGE: hermetic TLS tests (`src/conn_tls_test.zig`).
   - A scripted server on loopback runs `tlsserver` (a new test dependency). It covers roots in
     memory, verify-full against `host`, direct ALPN, `sslcertmode=require`, a revoking CRL and

@@ -26,6 +26,7 @@ certificates and cryptography come from sibling modules.
 
 **Status: in development.** There is so far (client certificates and CRLs included):
 - the protocol codec and the startup machine (password, MD5, SCRAM-SHA-256);
+- queries over the simple and extended protocols, with libpq's results;
 - the connection string, the effective options, the password file;
 - connecting over TCP or a Unix socket, with TLS, in libpq's order of hosts and encryption
   methods.
@@ -274,6 +275,43 @@ and from this collection's `x509.hostname`:
   application_name (else fallback_application_name), client_encoding, then `PGDATESTYLE`,
   `PGTZ`, `PGGEQO` unless `default`.
 
+**Queries** (`conn.Conn` over `query.Collector`, libpq's pqParseInput3 rules):
+- **Calls.** `exec` (PQexec: one Query message, any number of statements, the last result);
+  `execParams` (Parse of the unnamed statement, Bind, Describe portal, Execute, Sync);
+  `prepare` (Parse, Sync); `execPrepared`; `describePrepared` / `describePortal`;
+  `closePrepared` / `closePortal`.
+- **A server error is a result** (`.fatal_error`, every field it sent), not a Zig error, as in
+  libpq. Zig errors are for the transport and the protocol, and for arguments refused before
+  any byte is buffered (an embedded NUL, too many parameters, formats that do not match the
+  values), so a refusal never leaves half a request for the next call to send.
+- **Results.** Each result owns one allocation. It holds:
+  - the columns (name, table OID and column number, type OID, size, modifier, format);
+  - the rows as the server's bytes, text or binary (`pgtypes` will decode them);
+  - the command tag, cut at 63 bytes as libpq's CMDSTATUS_LEN cuts it;
+  - `commandTuples` and `oidValue` read the tag as PQcmdTuples and PQoidValue do;
+  - `fieldNumber` folds unquoted names as PQfnumber does.
+- **Which message makes a result:**
+  - CommandComplete, EmptyQueryResponse and ErrorResponse each complete one;
+  - ParseComplete only for `prepare`, CloseComplete only for `close`;
+  - ParameterDescription and RowDescription or NoData make the result of a describe;
+  - a RowDescription opens a tuples result;
+  - an error drops the rows being built, and rows after it are ignored;
+  - a COPY response gives a result with one nameless, untyped column per format code and
+    pauses the connection (the COPY calls come in phase 2; until then queries are refused with
+    `CopyInProgress`).
+- **The connection ends mid-reply** (a FATAL error closes it behind itself): the result is
+  libpq's own `.fatal_error` without fields (`query.connectionLost`), and the connection is
+  broken from then on.
+- **Between results:**
+  - NoticeResponse goes to `Options.notice_handler`, or is dropped; libpq's default prints to
+    stderr, a library prints nothing;
+  - NotificationResponse is queued for `nextNotification` (PQnotifies);
+  - ParameterStatus updates `parameter`;
+  - ReadyForQuery sets `transactionStatus`.
+- **Large messages.** A message that fits the read buffer is decoded in place. A larger one (a
+  big value) is read into an allocation, up to `Options.max_message_len` (1 GiB, PostgreSQL's
+  own value limit).
+
 **Where the server and the documentation differ.** The documentation calls NegotiateProtocolVersion's
 first field the "newest minor protocol version". PostgreSQL 19.0 sends the FULL version number
 there (0x00030002 for 3.2). `newest_version` holds that number, and the replay test pins it.
@@ -388,6 +426,32 @@ aside).
 libpq checks. libpq's outcomes are recorded in
 `src/testdata/tls_libpq.txt` and checked against the live run. They cannot be replayed without a
 server; the hermetic suite covers the negotiation with scripted servers instead.
+
+**Queries, live: the query differential.** One script (`tools/query_script.zig`) runs on
+PostgreSQL 19.0 twice: through libpq (`pgoracle exec`) and through `conn`. Both print one
+summary per operation with the same formatting code: status, columns, parameter types,
+values (hex), command tag and its row count, OID, every error field, notices, notifications,
+transaction status and five ParameterStatus values. The table OID and the inserted OID are
+printed only as zero or not, because they differ run to run.
+
+The 73 operations cover:
+- single and multiple statements, empty queries;
+- errors with position, detail and constraint fields; an error in a transaction;
+- NULLs, bytea, UTF-8, numeric and dates, binary results;
+- a 300 kB value, 500 rows;
+- notices with hints, LISTEN/NOTIFY;
+- SET of watched parameters and DateStyle;
+- `execParams` with typed, inferred, NULL, binary and miscounted parameters;
+- prepared statements (duplicates, describe, close, reuse after close);
+- cursors with describe and close;
+- a terminated backend;
+- COPY.
+
+0 differences at first capture after two fixes found by the run:
+- libpq's own error result when the connection dies;
+- the nameless COPY columns.
+
+libpq's lines are recorded in `src/testdata/query_libpq.txt`, which is stable from run to run.
 
 **SCRAM-SHA-256** has two anchors:
 - RFC 7677's example, message for message;
@@ -510,6 +574,11 @@ sessions to come.
     a CRL, a missing file beside a directory) and `checkCrls` (covered, revoked, expired, another
     CA's only, none);
   - in-memory credentials winning over the files, `Environment.none`;
+- queries: the collector (rows and NULLs, several statements, an error dropping rows, empty
+  query, prepare, describe with and without columns, close, COPY, violations, the tag rules,
+  `fieldNumber`, allocation failure); over a scripted server: notices, NOTIFY, ParameterStatus,
+  an error as a result, a FATAL with the server gone, the extended message sequence, refusals
+  that send nothing, a 200 kB value, the message limit, COPY pausing, a reply out of protocol;
 - connecting with TLS (`conn_tls_test.zig`): a scripted server on loopback runs the collection's
   TLS 1.3 server (`tlsserver`, a test dependency):
   - roots in memory verify the chain, another CA's are refused;
@@ -531,6 +600,11 @@ Mutants on the connection guards (2026-11-30, schemata): 11 ran, 10 KILLED and 1
   authentication request's body.
 - One mutant first SURVIVED: hosts shuffled without `load_balance_hosts=random`. The
   "tried in the configured order" test now kills it.
+- A fifth run on queries (2026-11-30): 23 mutants. 13 were KILLED at once (2 by HANG); the 9
+  survivors asked for 5 new tests (the 63-byte tag, `INSERT 12x 1`, one result per completion,
+  a second ParameterDescription, rows in a describe) and for a real `errored` flag in place of
+  a dead check; all 9 were then KILLED. 1 is EQUIVALENT: the NUL check before an encoder that
+  checks first and is the request's first message.
 - The TLS-only guards (roots present → verify, the verify-full hook, direct ALPN) were first
   anchored live by the matrix only. A fourth run (2026-11-30), after the hermetic TLS tests:
   12 mutants on them, all KILLED, among them the `cert_sent` arm.
@@ -616,9 +690,12 @@ Planned, in this order (phase 1 aims at grade 3):
 - **TLS, what is left** (every `sslmode`, both `sslnegotiation`s, roots incl. the system store,
   SNI and version bounds are done):
   - OpenSSL's legacy encrypted keys (`Proc-Type: 4,ENCRYPTED`), which `keycodec` does not read.
-- **Queries:** the simple and extended protocols, prepare/describe/close, text and binary
-  formats, all error and notice fields, ParameterStatus, LISTEN/NOTIFY. Then pipeline mode,
-  streaming of one large value, a zero-copy row view.
+- **Queries, what is left** (simple and extended, prepare/describe/close, results, notices,
+  NOTIFY, ParameterStatus are done):
+  - PQresultErrorMessage / PQerrorMessage text with libpq's verbosity and context settings;
+  - the asynchronous calls (PQsendQuery…, PQgetResult, PQconsumeInput, waiting for NOTIFY);
+  - pipeline mode;
+  - single-row and chunked results, streaming of one large value, a zero-copy row view.
 - **Cancel** with protocol-3.2 keys; per-operation timeouts.
 - **Hardening:**
   - a deterministic fuzz driver over the backend stream, SCRAM, the connection string and the

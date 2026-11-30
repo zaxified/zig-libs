@@ -32,11 +32,14 @@
 //!                                 container can do, still counts as `OK`)
 //!     pgoracle connect <file>     for each hex-encoded connection string: PQconnectdb's
 //!                                 outcome, `OK\t<PQsslInUse>` or `ERR\t<hex error message>`
+//!     pgoracle exec <file>        a query script (`query_script.zig`) through libpq, one
+//!                                 summary line per operation
 //!     pgoracle exports [path]     the defined global functions and objects in libpq's
 //!                                 dynamic symbol table, sorted (default path: the
 //!                                 Debian location of libpq.so.5)
 
 const std = @import("std");
+const script = @import("query_script.zig");
 
 const default_libpq = "/usr/lib/x86_64-linux-gnu/libpq.so.5";
 
@@ -183,6 +186,9 @@ pub fn main(init: std.process.Init) !u8 {
                     try out.print("ERR\t{x}\n", .{msg});
                 }
             }
+        } else if (std.mem.eql(u8, cmd, "exec")) {
+            const path = args.next() orelse return usage();
+            try execScript(io, init.gpa, &lib, path, out);
         } else if (std.mem.eql(u8, cmd, "conninfo")) {
             const path = args.next() orelse return usage();
             const parse = lib.lookup(*const fn ([*:0]const u8, *?[*:0]u8) callconv(.c) ?[*]ConninfoOption, "PQconninfoParse") orelse return missing("PQconninfoParse");
@@ -311,4 +317,230 @@ fn rd(comptime T: type, data: []const u8, offset: usize) ?T {
 
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
+}
+
+// ── exec: a query script through libpq ──────────────────────────────────────
+
+const PGconn = opaque {};
+const PGresult = opaque {};
+/// `PGnotify` as libpq-fe.h documents it.
+const PGnotify = extern struct {
+    relname: [*:0]const u8,
+    be_pid: c_int,
+    extra: [*:0]const u8,
+    next: ?*PGnotify,
+};
+
+const Lq = struct {
+    connectdb: *const fn ([*:0]const u8) callconv(.c) ?*PGconn,
+    status: *const fn (?*PGconn) callconv(.c) c_int,
+    errmsg: *const fn (?*PGconn) callconv(.c) ?[*:0]const u8,
+    finish: *const fn (?*PGconn) callconv(.c) void,
+    exec: *const fn (?*PGconn, [*:0]const u8) callconv(.c) ?*PGresult,
+    execParams: *const fn (?*PGconn, [*:0]const u8, c_int, ?[*]const u32, ?[*]const ?[*]const u8, ?[*]const c_int, ?[*]const c_int, c_int) callconv(.c) ?*PGresult,
+    prepare: *const fn (?*PGconn, [*:0]const u8, [*:0]const u8, c_int, ?[*]const u32) callconv(.c) ?*PGresult,
+    execPrepared: *const fn (?*PGconn, [*:0]const u8, c_int, ?[*]const ?[*]const u8, ?[*]const c_int, ?[*]const c_int, c_int) callconv(.c) ?*PGresult,
+    describePrepared: *const fn (?*PGconn, [*:0]const u8) callconv(.c) ?*PGresult,
+    describePortal: *const fn (?*PGconn, [*:0]const u8) callconv(.c) ?*PGresult,
+    closePrepared: *const fn (?*PGconn, [*:0]const u8) callconv(.c) ?*PGresult,
+    closePortal: *const fn (?*PGconn, [*:0]const u8) callconv(.c) ?*PGresult,
+    resultStatus: *const fn (?*const PGresult) callconv(.c) c_int,
+    resStatus: *const fn (c_int) callconv(.c) [*:0]const u8,
+    nfields: *const fn (?*const PGresult) callconv(.c) c_int,
+    ntuples: *const fn (?*const PGresult) callconv(.c) c_int,
+    fname: *const fn (?*const PGresult, c_int) callconv(.c) ?[*:0]const u8,
+    ftype: *const fn (?*const PGresult, c_int) callconv(.c) u32,
+    fsize: *const fn (?*const PGresult, c_int) callconv(.c) c_int,
+    fmod: *const fn (?*const PGresult, c_int) callconv(.c) c_int,
+    fformat: *const fn (?*const PGresult, c_int) callconv(.c) c_int,
+    ftable: *const fn (?*const PGresult, c_int) callconv(.c) u32,
+    ftablecol: *const fn (?*const PGresult, c_int) callconv(.c) c_int,
+    nparams: *const fn (?*const PGresult) callconv(.c) c_int,
+    paramtype: *const fn (?*const PGresult, c_int) callconv(.c) u32,
+    getisnull: *const fn (?*const PGresult, c_int, c_int) callconv(.c) c_int,
+    getvalue: *const fn (?*const PGresult, c_int, c_int) callconv(.c) [*]const u8,
+    getlength: *const fn (?*const PGresult, c_int, c_int) callconv(.c) c_int,
+    cmdStatus: *const fn (?*const PGresult) callconv(.c) [*:0]const u8,
+    cmdTuples: *const fn (?*const PGresult) callconv(.c) [*:0]const u8,
+    oidValue: *const fn (?*const PGresult) callconv(.c) u32,
+    errorField: *const fn (?*const PGresult, c_int) callconv(.c) ?[*:0]const u8,
+    clear: *const fn (?*PGresult) callconv(.c) void,
+    setNoticeReceiver: *const fn (?*PGconn, *const fn (?*anyopaque, ?*const PGresult) callconv(.c) void, ?*anyopaque) callconv(.c) ?*const anyopaque,
+    notifies: *const fn (?*PGconn) callconv(.c) ?*PGnotify,
+    freemem: *const fn (?*anyopaque) callconv(.c) void,
+    transactionStatus: *const fn (?*const PGconn) callconv(.c) c_int,
+    parameterStatus: *const fn (?*const PGconn, [*:0]const u8) callconv(.c) ?[*:0]const u8,
+
+    fn load(lib: *std.DynLib) !Lq {
+        var l: Lq = undefined;
+        inline for (comptime std.meta.fieldNames(Lq)) |field_name| {
+            const name = comptime if (std.mem.eql(u8, field_name, "errmsg")) "PQerrorMessage" else if (std.mem.eql(u8, field_name, "errorField")) "PQresultErrorField" else "PQ" ++ field_name;
+            @field(l, field_name) = lib.lookup(@FieldType(Lq, field_name), name) orelse {
+                std.debug.print("pgoracle: libpq has no symbol {s}\n", .{name});
+                return error.MissingSymbol;
+            };
+        }
+        return l;
+    }
+};
+
+/// The summary's view of a PGresult (`script.summary` is duck-typed).
+const LibpqResult = struct {
+    l: *const Lq,
+    r: ?*PGresult,
+
+    pub fn status(x: LibpqResult) []const u8 {
+        if (x.r == null) return "NULL";
+        return std.mem.span(x.l.resStatus(x.l.resultStatus(x.r)));
+    }
+    pub fn nfields(x: LibpqResult) usize {
+        return @intCast(x.l.nfields(x.r));
+    }
+    pub fn ntuples(x: LibpqResult) usize {
+        return @intCast(x.l.ntuples(x.r));
+    }
+    pub fn fieldName(x: LibpqResult, i: usize) []const u8 {
+        return if (x.l.fname(x.r, @intCast(i))) |p| std.mem.span(p) else "";
+    }
+    pub fn fieldType(x: LibpqResult, i: usize) u32 {
+        return x.l.ftype(x.r, @intCast(i));
+    }
+    pub fn fieldSize(x: LibpqResult, i: usize) i32 {
+        return x.l.fsize(x.r, @intCast(i));
+    }
+    pub fn fieldMod(x: LibpqResult, i: usize) i32 {
+        return x.l.fmod(x.r, @intCast(i));
+    }
+    pub fn fieldFormat(x: LibpqResult, i: usize) u32 {
+        return @intCast(x.l.fformat(x.r, @intCast(i)));
+    }
+    pub fn fieldTable(x: LibpqResult, i: usize) u32 {
+        return x.l.ftable(x.r, @intCast(i));
+    }
+    pub fn fieldColumn(x: LibpqResult, i: usize) i32 {
+        return x.l.ftablecol(x.r, @intCast(i));
+    }
+    pub fn nparams(x: LibpqResult) usize {
+        return @intCast(x.l.nparams(x.r));
+    }
+    pub fn paramType(x: LibpqResult, i: usize) u32 {
+        return x.l.paramtype(x.r, @intCast(i));
+    }
+    pub fn value(x: LibpqResult, row: usize, col: usize) ?[]const u8 {
+        const r: c_int = @intCast(row);
+        const c: c_int = @intCast(col);
+        if (x.l.getisnull(x.r, r, c) != 0) return null;
+        return x.l.getvalue(x.r, r, c)[0..@intCast(x.l.getlength(x.r, r, c))];
+    }
+    pub fn cmdStatus(x: LibpqResult) []const u8 {
+        if (x.r == null) return "";
+        return std.mem.span(x.l.cmdStatus(x.r));
+    }
+    pub fn cmdTuples(x: LibpqResult) []const u8 {
+        if (x.r == null) return "";
+        return std.mem.span(x.l.cmdTuples(x.r));
+    }
+    pub fn oid(x: LibpqResult) u32 {
+        return x.l.oidValue(x.r);
+    }
+    pub fn errorField(x: LibpqResult, code: u8) ?[]const u8 {
+        return if (x.l.errorField(x.r, code)) |p| std.mem.span(p) else null;
+    }
+};
+
+const Notices = struct {
+    gpa: std.mem.Allocator,
+    l: *const Lq,
+    list: std.ArrayList([]const u8) = .empty,
+
+    fn receive(arg: ?*anyopaque, res: ?*const PGresult) callconv(.c) void {
+        const self: *Notices = @ptrCast(@alignCast(arg.?));
+        const v = if (self.l.errorField(res, 'V')) |p| std.mem.span(p) else "";
+        const c = if (self.l.errorField(res, 'C')) |p| std.mem.span(p) else "";
+        const m = if (self.l.errorField(res, 'M')) |p| std.mem.span(p) else "";
+        const line = std.fmt.allocPrint(self.gpa, "{s}:{s}:{x}", .{ v, c, m }) catch return;
+        self.list.append(self.gpa, line) catch {};
+    }
+};
+
+fn cstr(a: std.mem.Allocator, s: []const u8) ![*:0]const u8 {
+    return (try a.dupeSentinel(u8, s, 0)).ptr;
+}
+
+fn execScript(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, path: []const u8, out: *std.Io.Writer) !void {
+    const l = try Lq.load(lib);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
+    const ops = try script.parse(a, text);
+    var conn: ?*PGconn = null;
+    defer if (conn) |c| l.finish(c);
+    var notices: Notices = .{ .gpa = a, .l = &l };
+    for (ops) |op| {
+        notices.list.clearRetainingCapacity();
+        const res: ?*PGresult = switch (op) {
+            .connect => |ci| {
+                if (conn) |c| l.finish(c);
+                conn = l.connectdb(try cstr(a, ci));
+                if (l.status(conn) != 0) {
+                    try out.print("CONNECT-FAILED {x}\n", .{if (l.errmsg(conn)) |m| std.mem.span(m) else ""});
+                    return;
+                }
+                _ = l.setNoticeReceiver(conn, Notices.receive, &notices);
+                try out.writeAll("CONNECTED\n");
+                continue;
+            },
+            .query => |sql| l.exec(conn, try cstr(a, sql)),
+            .exec_params => |x| blk: {
+                const vals, const lens, const fmts = try paramArrays(a, x.values, x.formats);
+                break :blk l.execParams(conn, try cstr(a, x.sql), @intCast(x.values.len), if (x.types.len == 0) null else x.types.ptr, vals, lens, fmts, x.result_format);
+            },
+            .prepare => |x| l.prepare(conn, try cstr(a, x.name), try cstr(a, x.sql), @intCast(x.types.len), if (x.types.len == 0) null else x.types.ptr),
+            .exec_prepared => |x| blk: {
+                const vals, const lens, const fmts = try paramArrays(a, x.values, x.formats);
+                break :blk l.execPrepared(conn, try cstr(a, x.name), @intCast(x.values.len), vals, lens, fmts, x.result_format);
+            },
+            .describe_prepared => |n| l.describePrepared(conn, try cstr(a, n)),
+            .describe_portal => |n| l.describePortal(conn, try cstr(a, n)),
+            .close_prepared => |n| l.closePrepared(conn, try cstr(a, n)),
+            .close_portal => |n| l.closePortal(conn, try cstr(a, n)),
+        };
+        defer l.clear(res);
+        try script.summary(out, LibpqResult{ .l = &l, .r = res });
+        var notifies: std.ArrayList([]const u8) = .empty;
+        while (l.notifies(conn)) |n| {
+            try notifies.append(a, try std.fmt.allocPrint(a, "{x}:{x}", .{ std.mem.span(n.relname), std.mem.span(n.extra) }));
+            l.freemem(@ptrCast(n));
+        }
+        // PQTRANS_IDLE 0, ACTIVE 1, INTRANS 2, INERROR 3, UNKNOWN 4.
+        const tx: u8 = switch (l.transactionStatus(conn)) {
+            0 => 'I',
+            2 => 'T',
+            3 => 'E',
+            else => '?',
+        };
+        var params: [script.watched_parameters.len]?[]const u8 = undefined;
+        for (script.watched_parameters, &params) |name, *p| {
+            p.* = if (l.parameterStatus(conn, try cstr(a, name))) |v| std.mem.span(v) else null;
+        }
+        try script.trailer(out, notices.list.items, notifies.items, tx, &params);
+    }
+}
+
+/// paramValues / paramLengths / paramFormats as PQexecParams takes them.
+fn paramArrays(a: std.mem.Allocator, values: []const ?[]u8, formats: []const u16) !struct { ?[*]const ?[*]const u8, ?[*]const c_int, ?[*]const c_int } {
+    if (values.len == 0) return .{ null, null, null };
+    const vals = try a.alloc(?[*]const u8, values.len);
+    const lens = try a.alloc(c_int, values.len);
+    for (values, vals, lens) |v, *p, *n| {
+        p.* = if (v) |b| (try a.dupeSentinel(u8, b, 0)).ptr else null;
+        n.* = if (v) |b| @intCast(b.len) else 0;
+    }
+    const fmts: ?[*]const c_int = if (formats.len == 0) null else blk: {
+        const f = try a.alloc(c_int, formats.len);
+        for (formats, f) |x, *y| y.* = x;
+        break :blk f.ptr;
+    };
+    return .{ vals.ptr, lens.ptr, fmts };
 }

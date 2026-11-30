@@ -58,6 +58,7 @@ pub const config = @import("config.zig");
 /// its wildcard, inet_aton addresses).
 pub const tlsname = @import("tlsname.zig");
 pub const conn = @import("conn.zig");
+pub const query = @import("query.zig");
 
 /// What the pinned libpq reports about itself, observed from the running
 /// library by `tools/interop.zig` (never taken from PostgreSQL's source):
@@ -88,6 +89,7 @@ test {
     _ = @import("config.zig");
     _ = @import("tlsname.zig");
     _ = @import("conn.zig");
+    _ = @import("query.zig");
     // Scripted servers run on a thread of their own.
     if (!@import("builtin").single_threaded) {
         _ = @import("conn_test.zig");

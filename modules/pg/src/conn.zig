@@ -64,6 +64,7 @@ const frame = @import("frame.zig");
 const tlsname = @import("tlsname.zig");
 const x509 = @import("x509");
 const scram = @import("scram.zig");
+const query = @import("query.zig");
 
 const net = std.Io.net;
 const Reader = std.Io.Reader;
@@ -113,6 +114,66 @@ pub const Options = struct {
     /// Where the TLS secrets go, instead of `sslkeylogfile` (NSS key-log
     /// lines, written as `tlsclient` derives them). Must outlive the `Conn`.
     key_log: ?*Writer = null,
+    /// libpq's notice receiver: called with each NoticeResponse after
+    /// startup, as a result holding the notice's fields (valid during the
+    /// call). Null (the default): notices are dropped (libpq's default
+    /// prints them to stderr; a library prints nothing).
+    notice_handler: ?NoticeHandler = null,
+    /// The largest backend message taken after startup (a DataRow, an
+    /// error). PostgreSQL's own limit for a value is 1 GiB.
+    max_message_len: u32 = 1 << 30,
+};
+
+pub const NoticeHandler = struct {
+    ctx: ?*anyopaque = null,
+    handle: *const fn (ctx: ?*anyopaque, notice: *const query.Result) void,
+};
+
+/// A NOTIFY delivered to this connection (PQnotifies), owned.
+pub const Notification = struct {
+    pid: i32,
+    channel: []u8,
+    payload: []u8,
+
+    pub fn deinit(n: *Notification, gpa: Allocator) void {
+        gpa.free(n.channel);
+        gpa.free(n.payload);
+        n.* = undefined;
+    }
+};
+
+/// Parameters of `execParams` / `execPrepared` (PQexecParams'
+/// paramTypes, paramValues, paramFormats, resultFormat).
+pub const Params = struct {
+    /// Type OIDs, 0 to let the server infer; empty for all inferred.
+    types: []const u32 = &.{},
+    /// null is SQL NULL.
+    values: []const ?[]const u8 = &.{},
+    /// Empty: all text; else one per value.
+    formats: []const wire.Format = &.{},
+    result_format: wire.Format = .text,
+};
+
+/// What a query call fails with. A server's ErrorResponse is not one of
+/// these: it is a result (`.fatal_error`), as in libpq.
+pub const QueryError = Allocator.Error || error{
+    /// An earlier transport or protocol failure ended the connection.
+    ConnectionBroken,
+    /// The connection failed now; it is broken from here on.
+    ConnectionLost,
+    /// The server sent something the protocol does not allow here.
+    ProtocolViolation,
+    /// A backend message over `Options.max_message_len`.
+    MessageTooLarge,
+    /// A COPY is in progress (the COPY calls come in phase 2).
+    CopyInProgress,
+    /// SQL text or a name with an embedded NUL (the protocol's strings are
+    /// NUL-terminated); nothing was sent.
+    EmbeddedNul,
+    /// More parameters or bytes than the protocol's fields hold.
+    TooLarge,
+    /// Formats that do not match the values, or types for `execPrepared`.
+    InvalidArgument,
 };
 
 pub const Error = Allocator.Error || std.Io.Cancelable || error{
@@ -244,6 +305,16 @@ pub const Conn = struct {
     /// certificate was there to answer it (libpq's `sslcertmode` check).
     cert_requested: bool = false,
     cert_sent: bool = false,
+    /// After startup: what libpq's PGconn keeps between queries.
+    notice_handler: ?NoticeHandler = null,
+    max_message_len: u32 = 1 << 30,
+    notifications: std.ArrayList(Notification) = .empty,
+    /// A transport or protocol failure ended the connection (libpq's
+    /// CONNECTION_BAD): every later call fails with `ConnectionBroken`.
+    broken: bool = false,
+    /// A COPY began and is not finished (the COPY calls come in phase 2):
+    /// queries are refused (`CopyInProgress`).
+    in_copy: bool = false,
     /// `sslkeylogfile`: the TLS secrets, appended as libpq appends them.
     key_log_file: KeyLogFile = undefined,
     key_log: tlsclient.Client.SslKeyLog = undefined,
@@ -277,15 +348,266 @@ pub const Conn = struct {
         return c.cancel_key_buf[0..c.cancel_key_len];
     }
 
+    /// PQexec: one Query message, any number of statements; the last result
+    /// (a server error is a result, `.fatal_error`). Owned by the caller.
+    /// A connection that ends while the reply is read gives libpq's
+    /// `.fatal_error` without fields (`query.connectionLost`) and is broken
+    /// from then on; `error.ConnectionLost` means the request could not be
+    /// sent (libpq: NULL).
+    pub fn exec(c: *Conn, sql: []const u8) QueryError!query.Result {
+        try c.ready();
+        wire.writeQuery(c.writer(), sql) catch |e| return c.encodeFailed(e);
+        return c.cycle(.simple);
+    }
+
+    /// PQexecParams: the unnamed statement, through Parse, Bind, Describe
+    /// portal, Execute and Sync, as libpq sends them.
+    pub fn execParams(c: *Conn, sql: []const u8, p: Params) QueryError!query.Result {
+        try c.ready();
+        try checkText(sql);
+        if (p.types.len > std.math.maxInt(u16)) return error.TooLarge;
+        try checkParams(p);
+        const w = c.writer();
+        wire.writeParse(w, "", sql, p.types) catch |e| return c.encodeFailed(e);
+        try c.bindExecute("", p);
+        return c.cycle(.extended);
+    }
+
+    /// PQprepare: Parse and Sync; the result is ParseComplete's.
+    pub fn prepare(c: *Conn, name: []const u8, sql: []const u8, types: []const u32) QueryError!query.Result {
+        try c.ready();
+        try checkText(name);
+        try checkText(sql);
+        if (types.len > std.math.maxInt(u16)) return error.TooLarge;
+        const w = c.writer();
+        wire.writeParse(w, name, sql, types) catch |e| return c.encodeFailed(e);
+        wire.writeSync(w) catch |e| return c.encodeFailed(e);
+        return c.cycle(.prepare);
+    }
+
+    /// PQexecPrepared: Bind, Describe portal, Execute, Sync.
+    pub fn execPrepared(c: *Conn, name: []const u8, p: Params) QueryError!query.Result {
+        try c.ready();
+        if (p.types.len != 0) return error.InvalidArgument;
+        try checkText(name);
+        try checkParams(p);
+        try c.bindExecute(name, p);
+        return c.cycle(.extended);
+    }
+
+    /// PQdescribePrepared: parameter types and columns of a statement.
+    pub fn describePrepared(c: *Conn, name: []const u8) QueryError!query.Result {
+        return c.simpleRequest(.describe, .statement, name);
+    }
+
+    /// PQdescribePortal: the columns of a portal (an open cursor).
+    pub fn describePortal(c: *Conn, name: []const u8) QueryError!query.Result {
+        return c.simpleRequest(.describe, .portal, name);
+    }
+
+    /// PQclosePrepared.
+    pub fn closePrepared(c: *Conn, name: []const u8) QueryError!query.Result {
+        return c.simpleRequest(.close, .statement, name);
+    }
+
+    /// PQclosePortal.
+    pub fn closePortal(c: *Conn, name: []const u8) QueryError!query.Result {
+        return c.simpleRequest(.close, .portal, name);
+    }
+
+    /// PQnotifies: the oldest NOTIFY received so far, owned by the caller
+    /// (`deinit` with the connection's allocator); null when none waits.
+    /// Notifications arrive with any query's replies.
+    pub fn nextNotification(c: *Conn) ?Notification {
+        if (c.notifications.items.len == 0) return null;
+        return c.notifications.orderedRemove(0);
+    }
+
+    /// PQtransactionStatus after the last completed request.
+    pub fn transactionStatus(c: *const Conn) wire.TransactionStatus {
+        return c.transaction_status;
+    }
+
+    fn ready(c: *Conn) QueryError!void {
+        if (c.broken) return error.ConnectionBroken;
+        if (c.in_copy) return error.CopyInProgress;
+    }
+
+    fn encodeFailed(c: *Conn, e: wire.EncodeError) QueryError {
+        return switch (e) {
+            error.WriteFailed => c.lost(),
+            // Refused before anything was written: the connection is fine.
+            error.EmbeddedNul => error.EmbeddedNul,
+            error.TooLarge => error.TooLarge,
+            error.InvalidArgument => error.InvalidArgument,
+        };
+    }
+
+    fn lost(c: *Conn) QueryError {
+        c.broken = true;
+        return error.ConnectionLost;
+    }
+
+    /// Everything a request's encoders would refuse, checked before the
+    /// first byte is buffered: a refusal must not leave half a request
+    /// behind for the next one to send.
+    fn checkText(s: []const u8) QueryError!void {
+        if (std.mem.indexOfScalar(u8, s, 0) != null) return error.EmbeddedNul;
+    }
+
+    fn checkParams(p: Params) QueryError!void {
+        const max16 = std.math.maxInt(u16);
+        if (p.values.len > max16 or p.formats.len > max16) return error.TooLarge;
+        // As PQexecParams takes them: none (all text), or one per value.
+        if (p.formats.len != 0 and p.formats.len != p.values.len) return error.InvalidArgument;
+        for (p.values) |v| if (v) |bytes| if (bytes.len > std.math.maxInt(i32)) return error.TooLarge;
+    }
+
+    fn bindExecute(c: *Conn, statement: []const u8, p: Params) QueryError!void {
+        const w = c.writer();
+        wire.writeBind(w, "", statement, p.formats, p.values, &.{p.result_format}) catch |e| return c.encodeFailed(e);
+        wire.writeDescribe(w, .portal, "") catch |e| return c.encodeFailed(e);
+        wire.writeExecute(w, "", 0) catch |e| return c.encodeFailed(e);
+        wire.writeSync(w) catch |e| return c.encodeFailed(e);
+    }
+
+    fn simpleRequest(c: *Conn, kind: query.Kind, target: wire.Target, name: []const u8) QueryError!query.Result {
+        try c.ready();
+        try checkText(name);
+        const w = c.writer();
+        (if (kind == .describe) wire.writeDescribe(w, target, name) else wire.writeClose(w, target, name)) catch |e| return c.encodeFailed(e);
+        wire.writeSync(w) catch |e| return c.encodeFailed(e);
+        return c.cycle(kind);
+    }
+
+    /// Sends what is buffered and collects the replies up to ReadyForQuery
+    /// (or a COPY response).
+    fn cycle(c: *Conn, kind: query.Kind) QueryError!query.Result {
+        c.flush() catch return c.lost();
+        var col = query.Collector.init(c.gpa, kind);
+        defer col.deinit();
+        while (true) {
+            var m = c.readBackend() catch |e| {
+                if (e == error.ConnectionLost) {
+                    // The request went out and the connection ended (a FATAL
+                    // error closes it behind itself): libpq's last result is
+                    // then its own "server closed the connection" error,
+                    // without fields, whatever came before.
+                    c.broken = true;
+                    return query.connectionLost(c.gpa);
+                }
+                return e;
+            };
+            defer m.deinit(c.gpa);
+            switch (m.msg) {
+                .notice_response => |f| try c.notice(f),
+                .notification_response => |n| try c.queueNotification(n.pid, n.channel, n.payload),
+                .parameter_status => |ps| try c.keepParameter(ps.name, ps.value),
+                else => {
+                    const step = col.handle(m.msg) catch |e| {
+                        c.broken = true;
+                        return e;
+                    };
+                    switch (step) {
+                        .more => {},
+                        .copy => {
+                            c.in_copy = true;
+                            return col.takeLast() orelse error.ProtocolViolation;
+                        },
+                        .ready => {
+                            c.transaction_status = col.transaction_status;
+                            return col.takeLast() orelse error.ProtocolViolation;
+                        },
+                    }
+                },
+            }
+        }
+    }
+
+    const Message = struct {
+        msg: wire.Backend,
+        heap: ?[]u8 = null,
+
+        fn deinit(m: *Message, gpa: Allocator) void {
+            if (m.heap) |h| gpa.free(h);
+        }
+    };
+
+    /// One backend message. One that fits the reader's buffer is decoded
+    /// in place; a larger one (a big value) is read into an allocation.
+    fn readBackend(c: *Conn) QueryError!Message {
+        const rd = c.reader();
+        const h = rd.takeArray(frame.header_len) catch return c.lost();
+        const hdr = frame.parseHeader(h) catch {
+            c.broken = true;
+            return error.ProtocolViolation;
+        };
+        if (hdr.payload_len > c.max_message_len) {
+            c.broken = true;
+            return error.MessageTooLarge;
+        }
+        if (hdr.payload_len <= rd.buffer.len) {
+            const payload = rd.take(hdr.payload_len) catch return c.lost();
+            const msg = wire.decode(.{ .tag = hdr.tag, .payload = payload }) catch {
+                c.broken = true;
+                return error.ProtocolViolation;
+            };
+            return .{ .msg = msg };
+        }
+        const buf = try c.gpa.alloc(u8, hdr.payload_len);
+        errdefer c.gpa.free(buf);
+        rd.readSliceAll(buf) catch return c.lost();
+        const msg = wire.decode(.{ .tag = hdr.tag, .payload = buf }) catch {
+            c.broken = true;
+            return error.ProtocolViolation;
+        };
+        return .{ .msg = msg, .heap = buf };
+    }
+
+    fn notice(c: *Conn, fields: wire.Fields) Allocator.Error!void {
+        const h = c.notice_handler orelse return;
+        var r = query.noticeFields(c.gpa, fields) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ProtocolViolation => unreachable, // building fields only
+        };
+        defer r.deinit();
+        h.handle(h.ctx, &r);
+    }
+
+    fn queueNotification(c: *Conn, pid: i32, channel: []const u8, payload: []const u8) Allocator.Error!void {
+        const ch = try c.gpa.dupe(u8, channel);
+        errdefer c.gpa.free(ch);
+        const pl = try c.gpa.dupe(u8, payload);
+        errdefer c.gpa.free(pl);
+        try c.notifications.append(c.gpa, .{ .pid = pid, .channel = ch, .payload = pl });
+    }
+
+    fn keepParameter(c: *Conn, name: []const u8, value: []const u8) Allocator.Error!void {
+        const v = try c.gpa.dupe(u8, value);
+        errdefer c.gpa.free(v);
+        const gop = try c.parameters.getOrPut(c.gpa, name);
+        if (gop.found_existing) {
+            c.gpa.free(gop.value_ptr.*);
+        } else {
+            gop.key_ptr.* = c.gpa.dupe(u8, name) catch |e| {
+                _ = c.parameters.pop();
+                return e;
+            };
+        }
+        gop.value_ptr.* = v;
+    }
+
     /// Sends Terminate (and TLS close_notify), closes, frees.
     pub fn close(c: *Conn) void {
-        if (c.stream != null) {
+        if (c.stream != null and !c.broken) {
             wire.writeTerminate(c.writer()) catch {};
             if (c.tls) |*t| t.end() catch {};
             c.flush() catch {};
         }
         c.dropConnection();
         c.freeSession();
+        for (c.notifications.items) |*n| n.deinit(c.gpa);
+        c.notifications.deinit(c.gpa);
         std.crypto.secureZero(u8, &c.cancel_key_buf);
         const gpa = c.gpa;
         gpa.free(c.slab);
@@ -820,6 +1142,8 @@ fn attempt(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, hi:
         switch (try runStartup(c, r, options, hi, d)) {
             .ready => {
                 c.host_index = hi;
+                c.notice_handler = options.notice_handler;
+                c.max_message_len = options.max_message_len;
                 return .ready;
             },
             .cannot_connect_now => {

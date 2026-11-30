@@ -5,7 +5,7 @@ A PostgreSQL client in Zig. Its goal is **libpq parity**, with no external depen
 **Status: in development** (a new module, not an extraction). So far: the protocol codec, the
 connection string with its environment and password file, and connecting over TCP or a Unix
 socket with TLS and password/MD5/SCRAM authentication, in libpq's order and with libpq's
-fallbacks. Queries come next. The plan and the deliberate refusals are in [SPEC.md](SPEC.md).
+fallbacks, and queries over the simple and extended protocols with libpq's results. The plan and the deliberate refusals are in [SPEC.md](SPEC.md).
 
 **Model after:** libpq, PostgreSQL 19.0 (`pg.libpq_version`). libpq is the behaviour reference,
 and the protocol documentation defines the wire format.
@@ -24,8 +24,14 @@ defer resolved.deinit();
 var diag: pg.conn.Diagnostic = .{};
 const c = try pg.conn.connect(gpa, io, &resolved, .{ .env = env }, &diag);
 defer c.close();
-// c.parameter("server_version"), c.sslInUse(); c.reader()/c.writer()/c.flush()
-// carry the protocol from here (pg.wire encodes and decodes it).
+var r = try c.execParams("SELECT name FROM users WHERE id = $1", .{ .values = &.{"42"} });
+defer r.deinit();
+if (r.status == .fatal_error) {
+    // r.errorField('C') is the SQLSTATE, r.errorField('M') the message.
+} else if (r.ntuples == 1) {
+    const name = r.value(0, 0); // null is SQL NULL; text as the server sent it
+    _ = name;
+}
 ```
 
 Provenance: original work of the zig-libs authors (MIT). The wire format comes from the public

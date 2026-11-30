@@ -37,11 +37,16 @@ const Step = union(enum) {
     ssl_request,
     startup,
     send: []const u8,
+    /// One frontend message with this tag (its body is skipped).
+    read: u8,
+    /// Close the connection at once (the server went away).
+    hangup,
 };
 
 const Seen = struct {
     done: bool = false,
     ssl_requests: usize = 0,
+    reads: usize = 0,
     user: [32]u8 = undefined,
     user_len: usize = 0,
 };
@@ -142,6 +147,17 @@ const Fake = struct {
                 try w.interface.writeAll(bytes);
                 try w.interface.flush();
             },
+            .hangup => {
+                seen.done = true;
+                return;
+            },
+            .read => |tag| {
+                const got = try r.interface.takeByte();
+                if (got != tag) return error.UnexpectedMessage;
+                const len = try r.interface.takeInt(u32, .big);
+                try r.interface.discardAll(len - 4);
+                seen.reads += 1;
+            },
         };
         seen.done = true;
         // Wait for the client to hang up (Terminate, or a plain close).
@@ -160,10 +176,16 @@ const Env = struct {
 };
 
 fn connectTo(io: std.Io, info: []const u8, diag: *conn.Diagnostic) !*conn.Conn {
+    return connectWith(io, info, diag, .{});
+}
+
+fn connectWith(io: std.Io, info: []const u8, diag: *conn.Diagnostic, options: conn.Options) !*conn.Conn {
     const env: Env = .{};
     var r = try env.resolve(info);
     defer r.deinit();
-    return conn.connect(testing.allocator, io, &r, .{ .env = env.sc.environment("tester") }, diag);
+    var o = options;
+    o.env = env.sc.environment("tester");
+    return conn.connect(testing.allocator, io, &r, o, diag);
 }
 
 test "sslmode=disable: startup, parameters, key; Terminate on close" {
@@ -395,4 +417,211 @@ test "no password: libpq sends no empty one, it reports none was supplied" {
     // AuthenticationCleartextPassword; the client must hang up without a 'p'.
     try expectRefused(&.{&.{ .startup, .{ .send = msg('R', "\x00\x00\x00\x03") } }}, "host=127.0.0.1 port={d} sslmode=disable", error.PasswordRequired);
     try expectRefused(&.{&.{ .startup, .{ .send = msg('R', "\x00\x00\x00\x03") } }}, "host=127.0.0.1 port={d} sslmode=disable password=", error.PasswordRequired);
+}
+
+// ── queries ──────────────────────────────────────────────────────────────────
+
+const rd_one_int = "\x00\x01" ++ "n\x00" ++ "\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x17" ++ "\x00\x04" ++ "\xff\xff\xff\xff" ++ "\x00\x00";
+const one_row = msg('T', rd_one_int) ++ msg('D', "\x00\x01\x00\x00\x00\x0242") ++ msg('C', "SELECT 1\x00");
+
+/// A connection to a server playing `after` once startup is done.
+fn withQueries(io: std.Io, f: *Fake, after: []const Step, options: conn.Options) !*conn.Conn {
+    var steps: [32]Step = undefined;
+    steps[0] = .startup;
+    steps[1] = .{ .send = trust_ok };
+    @memcpy(steps[2..][0..after.len], after);
+    const scripts = try testing.allocator.alloc([]const Step, 1);
+    scripts[0] = try testing.allocator.dupe(Step, steps[0 .. 2 + after.len]);
+    try f.start(io, scripts);
+    var buf: [128]u8 = undefined;
+    var d: conn.Diagnostic = .{};
+    return connectWith(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable", .{f.port()}), &d, options);
+}
+
+fn finishQueries(f: *Fake) void {
+    f.finish();
+    testing.allocator.free(f.scripts[0]);
+    testing.allocator.free(f.scripts);
+}
+
+const Notices = struct {
+    count: usize = 0,
+    last_code: [5]u8 = @splat(' '),
+    fn handle(ctx: ?*anyopaque, n: *const @import("query.zig").Result) void {
+        const self: *Notices = @ptrCast(@alignCast(ctx.?));
+        self.count += 1;
+        if (n.errorField('C')) |c| @memcpy(&self.last_code, c[0..5]);
+    }
+};
+
+test "exec: rows, notices to the hook, NOTIFY queued, ParameterStatus kept, an error is a result" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var notices: Notices = .{};
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .{ .send = msg('N', "SWARNING\x00C01000\x00Mcareful\x00\x00") ++ msg('A', "\x00\x00\x30\x39ch\x00hello\x00") ++
+            msg('S', "application_name\x00x\x00") ++ one_row ++ msg('Z', "T") },
+        .{ .read = 'Q' },
+        .{ .send = msg('E', "SERROR\x00C22012\x00Mdivision by zero\x00\x00") ++ msg('Z', "E") },
+    }, .{ .notice_handler = .{ .ctx = &notices, .handle = Notices.handle } });
+    {
+        var r = try c.exec("SELECT 42");
+        defer r.deinit();
+        try testing.expectEqualStrings("42", r.value(0, 0).?);
+        try testing.expectEqual(@import("wire.zig").TransactionStatus.in_transaction, c.transactionStatus());
+    }
+    try testing.expectEqual(@as(usize, 1), notices.count);
+    try testing.expectEqualStrings("01000", &notices.last_code);
+    try testing.expectEqualStrings("x", c.parameter("application_name").?);
+    var n = c.nextNotification().?;
+    try testing.expectEqualStrings("ch", n.channel);
+    try testing.expectEqualStrings("hello", n.payload);
+    try testing.expectEqual(@as(i32, 12345), n.pid);
+    n.deinit(testing.allocator);
+    try testing.expect(c.nextNotification() == null);
+    {
+        var r = try c.exec("SELECT 1/0");
+        defer r.deinit();
+        try testing.expectEqual(@import("query.zig").Status.fatal_error, r.status);
+        try testing.expectEqualStrings("22012", r.errorField('C').?);
+        try testing.expect(!c.broken);
+    }
+    c.close();
+    finishQueries(&f);
+}
+
+test "exec: a FATAL error and the server gone give libpq's field-less error; the connection is broken" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .{ .send = msg('E', "SFATAL\x00C57P01\x00Mterminating\x00\x00") },
+        .hangup,
+    }, .{});
+    // The fake server closes after its script.
+    {
+        var r = try c.exec("SELECT pg_terminate_backend(pg_backend_pid())");
+        defer r.deinit();
+        try testing.expectEqual(@import("query.zig").Status.fatal_error, r.status);
+        try testing.expectEqual(@as(usize, 0), r.error_fields.len);
+    }
+    try testing.expect(c.broken);
+    try testing.expectError(error.ConnectionBroken, c.exec("SELECT 1"));
+    c.close();
+    finishQueries(&f);
+}
+
+test "execParams sends Parse, Bind, Describe, Execute, Sync; prepare Parse, Sync" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'P' },                                                      .{ .read = 'B' }, .{ .read = 'D' }, .{ .read = 'E' },                           .{ .read = 'S' },
+        .{ .send = msg('1', "") ++ msg('2', "") ++ one_row ++ msg('Z', "I") }, .{ .read = 'P' }, .{ .read = 'S' }, .{ .send = msg('1', "") ++ msg('Z', "I") },
+    }, .{});
+    {
+        var r = try c.execParams("SELECT $1::int", .{ .types = &.{23}, .values = &.{"42"} });
+        defer r.deinit();
+        try testing.expectEqualStrings("42", r.value(0, 0).?);
+    }
+    {
+        var r = try c.prepare("s", "SELECT 1", &.{});
+        defer r.deinit();
+        try testing.expectEqual(@import("query.zig").Status.command_ok, r.status);
+    }
+    c.close();
+    finishQueries(&f);
+    try testing.expectEqual(@as(usize, 7), f.seen[0].reads);
+}
+
+test "refusals before anything is sent leave the connection usable" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .{ .send = one_row ++ msg('Z', "I") },
+    }, .{});
+    try testing.expectError(error.EmbeddedNul, c.exec("SELECT \x00"));
+    try testing.expectError(error.EmbeddedNul, c.execParams("SELECT 1", .{ .types = &.{}, .values = &.{"a"}, .formats = &.{ .text, .text } }) catch |e| switch (e) {
+        error.InvalidArgument => error.EmbeddedNul,
+        else => e,
+    });
+    try testing.expectError(error.InvalidArgument, c.execPrepared("s", .{ .types = &.{23} }));
+    try testing.expectError(error.EmbeddedNul, c.prepare("s\x00", "SELECT 1", &.{}));
+    // Only the next query reaches the server.
+    var r = try c.exec("SELECT 42");
+    r.deinit();
+    c.close();
+    finishQueries(&f);
+    try testing.expectEqual(@as(usize, 1), f.seen[0].reads);
+}
+
+test "a value larger than the read buffer; the message limit; COPY pauses the connection" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const big_len = 200_000;
+    const big_row = comptime blk: {
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, 4 + 2 + 4 + big_len, .big);
+        var vlen: [4]u8 = undefined;
+        std.mem.writeInt(u32, &vlen, big_len, .big);
+        break :blk "D" ++ len ++ "\x00\x01" ++ vlen;
+    };
+    const big_value: [big_len]u8 = @splat('x');
+    {
+        var f: Fake = undefined;
+        const c = try withQueries(io, &f, &.{
+            .{ .read = 'Q' },
+            .{ .send = msg('T', rd_one_int) ++ big_row },
+            .{ .send = &big_value },
+            .{ .send = msg('C', "SELECT 1\x00") ++ msg('Z', "I") },
+            .{ .read = 'Q' },
+            .{ .send = msg('H', "\x00\x00\x01\x00\x00") },
+        }, .{});
+        var r = try c.exec("SELECT repeat('x', 200000)");
+        try testing.expectEqual(@as(usize, big_len), r.value(0, 0).?.len);
+        r.deinit();
+        var copy = try c.exec("COPY (SELECT 1) TO STDOUT");
+        try testing.expectEqual(@import("query.zig").Status.copy_out, copy.status);
+        try testing.expectEqual(@as(usize, 1), copy.nfields());
+        copy.deinit();
+        try testing.expectError(error.CopyInProgress, c.exec("SELECT 1"));
+        c.close();
+        finishQueries(&f);
+    }
+    {
+        var f: Fake = undefined;
+        const c = try withQueries(io, &f, &.{
+            .{ .read = 'Q' },
+            .{ .send = msg('T', rd_one_int) ++ big_row },
+        }, .{ .max_message_len = 1000 });
+        try testing.expectError(error.MessageTooLarge, c.exec("SELECT repeat('x', 200000)"));
+        try testing.expect(c.broken);
+        c.close();
+        finishQueries(&f);
+    }
+}
+
+test "a reply out of protocol breaks the connection" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .{ .send = msg('D', "\x00\x01\x00\x00\x00\x011") },
+    }, .{});
+    try testing.expectError(error.ProtocolViolation, c.exec("SELECT 1"));
+    try testing.expect(c.broken);
+    c.close();
+    finishQueries(&f);
 }

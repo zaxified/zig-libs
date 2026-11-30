@@ -62,6 +62,7 @@
 
 const std = @import("std");
 const pg = @import("pg");
+const script = @import("query_script.zig");
 
 const image = "docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e";
 const oracle_src = "modules/pg/tools/pgoracle.zig";
@@ -79,6 +80,7 @@ const config_verdicts = "modules/pg/src/testdata/config_libpq.txt";
 const tlsname_verdicts = "modules/pg/src/testdata/tlsname_libpq.txt";
 const tls_fixtures = "modules/pg/src/testdata/tls";
 const tls_verdicts = "modules/pg/src/testdata/tls_libpq.txt";
+const query_verdicts = "modules/pg/src/testdata/query_libpq.txt";
 
 const Auth = enum {
     trust,
@@ -305,6 +307,32 @@ pub fn main(init: std.process.Init) !u8 {
             bad += 1;
         }
         std.debug.print("interop-pg: TLS connection matrix: {d} outcomes, {d} differ\n", .{ n, mismatches });
+    }
+
+    std.debug.print("interop-pg: step query differential\n", .{});
+    {
+        var recorded: std.Io.Writer.Allocating = .init(gpa);
+        defer recorded.deinit();
+        const n, const mismatches = try queryDifferential(gpa, io, env, mount, &recorded.writer);
+        if (mismatches != 0) {
+            std.debug.print("FAIL: {d} of {d} query results differ from libpq\n", .{ mismatches, n });
+            bad += 1;
+        }
+        if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = query_verdicts, .data = recorded.written() });
+            std.debug.print("interop-pg: wrote {s} ({d} results)\n", .{ query_verdicts, n });
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, query_verdicts, gpa, .limited(16 << 20))) |committed| {
+            defer gpa.free(committed);
+            if (!std.mem.eql(u8, committed, recorded.written())) {
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work_dir ++ "/query_live.txt", .data = recorded.written() });
+                std.debug.print("FAIL: {s} differs from libpq's live results (live copy: " ++ work_dir ++ "/query_live.txt) — run with --capture and review\n", .{query_verdicts});
+                bad += 1;
+            }
+        } else |e| {
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ query_verdicts, @errorName(e) });
+            bad += 1;
+        }
+        std.debug.print("interop-pg: query differential: {d} results, {d} differ\n", .{ n, mismatches });
     }
 
     var session_messages: usize = 0;
@@ -1517,5 +1545,305 @@ fn hostNameDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.proc
             }
         }
     }
+    return .{ n, mismatches };
+}
+
+// ── the query differential ──────────────────────────────────────────────────
+
+/// The script, one operation per line (`query_script.zig`). `{C}` is the
+/// connection string.
+fn queryScript(a: std.mem.Allocator, ci: []const u8) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(a);
+    const S = struct {
+        w: *std.Io.Writer,
+        fn c(self: @This(), info: []const u8) !void {
+            try self.w.print("C\t{x}\n", .{info});
+        }
+        fn q(self: @This(), sql: []const u8) !void {
+            try self.w.print("Q\t{x}\n", .{sql});
+        }
+        fn x(self: @This(), sql: []const u8, types: []const u8, values: []const ?[]const u8, formats: []const u8, rf: u8) !void {
+            try self.w.print("X\t{x}\t{s}\t", .{ sql, types });
+            try vals(self.w, values);
+            try self.w.print("\t{s}\t{d}\n", .{ formats, rf });
+        }
+        fn p(self: @This(), name: []const u8, sql: []const u8, types: []const u8) !void {
+            try self.w.print("P\t{x}\t{x}\t{s}\n", .{ name, sql, types });
+        }
+        fn e(self: @This(), name: []const u8, values: []const ?[]const u8, formats: []const u8, rf: u8) !void {
+            try self.w.print("E\t{x}\t", .{name});
+            try vals(self.w, values);
+            try self.w.print("\t{s}\t{d}\n", .{ formats, rf });
+        }
+        fn op(self: @This(), kind: []const u8, name: []const u8) !void {
+            try self.w.print("{s}\t{x}\n", .{ kind, name });
+        }
+        fn vals(w2: *std.Io.Writer, values: []const ?[]const u8) !void {
+            if (values.len == 0) return w2.writeAll("-");
+            for (values, 0..) |v, i| {
+                if (i != 0) try w2.writeByte(',');
+                if (v) |b| try w2.print("{x}", .{b}) else try w2.writeByte('~');
+            }
+        }
+    };
+    const s: S = .{ .w = &w.writer };
+    try s.c(ci);
+    // The simple protocol.
+    try s.q("SELECT 1 AS one, 'x'::text AS t, NULL::int AS n");
+    try s.q("");
+    try s.q("  ;  ");
+    try s.q("SELECT 1; SELECT 2 AS two");
+    try s.q("SELECT 1/0");
+    try s.q("SELECT 1; SELECT 1/0; SELECT 3");
+    try s.q("SELECT 'x'::int");
+    try s.q("SELECT * FROM no_such_table");
+    try s.q("SELEC 1");
+    try s.q("DROP TABLE IF EXISTS pgq_t, pgq_u");
+    try s.q("CREATE TABLE pgq_t (a int, b text, c bytea)");
+    try s.q("CREATE TABLE pgq_u (a int PRIMARY KEY)");
+    try s.q("INSERT INTO pgq_t VALUES (1, 'a', '\\x00ff'), (2, NULL, NULL)");
+    try s.q("INSERT INTO pgq_u VALUES (1), (1)");
+    try s.q("INSERT INTO pgq_t (a) VALUES ('q')");
+    try s.q("UPDATE pgq_t SET b = 'z' WHERE a = 2");
+    try s.q("SELECT * FROM pgq_t ORDER BY a");
+    try s.q("SELECT a FROM pgq_t WHERE false");
+    try s.q("DELETE FROM pgq_t WHERE a = 1");
+    try s.q("VALUES (1), (2)");
+    try s.q("SELECT 'a' AS \"Mixed\", 2 AS \"x\"\"y\", 3");
+    try s.q("SELECT E'\\\\x00'::bytea, 'ünï'::text, 1.5::numeric(4,2), '2026-11-30'::date, true, NULL");
+    try s.q("SELECT generate_series(1, 500)");
+    try s.q("SELECT repeat('x', 300000)");
+    try s.q("SELECT pg_sleep(0)");
+    try s.q("BEGIN");
+    try s.q("SELECT 1/0");
+    try s.q("SELECT 1");
+    try s.q("ROLLBACK");
+    try s.q("DO $$BEGIN RAISE NOTICE 'hello'; RAISE WARNING 'careful' USING HINT = 'h', DETAIL = 'd'; END$$");
+    try s.q("LISTEN pgq_ch; NOTIFY pgq_ch, 'payload'; NOTIFY pgq_ch");
+    try s.q("UNLISTEN *");
+    try s.q("SET application_name = 'pgq-x'");
+    try s.q("SET DateStyle = 'German, DMY'");
+    try s.q("SELECT '2026-11-30'::date");
+    try s.q("RESET DateStyle");
+    // The extended protocol.
+    try s.x("SELECT $1::int + $2", "23,23", &.{ "1", "2" }, "-", 0);
+    try s.x("SELECT $1::bytea", "-", &.{"\x00\xff\x01"}, "1", 1);
+    try s.x("SELECT $1", "-", &.{"x"}, "-", 0);
+    try s.x("SELECT $1::int", "-", &.{null}, "-", 0);
+    try s.x("SELECT 1; SELECT 2", "-", &.{}, "-", 0);
+    try s.x("SELECT * FROM pgq_t WHERE a = $1", "23", &.{"2"}, "-", 0);
+    try s.x("SELECT $1, $2", "-", &.{"1"}, "-", 0);
+    try s.x("SELECT 1::int8, 'abc'::text, 1.5::float8", "-", &.{}, "-", 1);
+    try s.x("", "-", &.{}, "-", 0);
+    try s.x("INSERT INTO pgq_t VALUES ($1, $2, $3)", "23,25,17", &.{ "7", null, "\\x01" }, "-", 0);
+    try s.x("SELECT $1::int", "-", &.{"\x00\x00\x00\x2a"}, "1", 0);
+    try s.x("SELECT $1::int", "-", &.{"\x00\x2a"}, "1", 0);
+    try s.p("s1", "SELECT $1::int * 2 AS doubled", "23");
+    try s.e("s1", &.{"21"}, "-", 0);
+    try s.e("s1", &.{"21"}, "-", 1);
+    try s.op("DS", "s1");
+    try s.p("s1", "SELECT 1", "-");
+    try s.op("CS", "s1");
+    try s.e("s1", &.{"21"}, "-", 0);
+    try s.op("DS", "nope");
+    try s.p("s2", "INSERT INTO pgq_t (a, b) VALUES ($1, $2)", "-");
+    try s.op("DS", "s2");
+    try s.e("s2", &.{ "9", "nine" }, "-", 0);
+    try s.p("", "SELECT $1::text || 'y'", "-");
+    try s.e("", &.{"x"}, "-", 0);
+    try s.q("BEGIN");
+    try s.q("DECLARE pgq_c CURSOR FOR SELECT 1 AS a, 'b'::text AS b");
+    try s.op("DP", "pgq_c");
+    try s.op("CP", "pgq_c");
+    try s.op("DP", "pgq_c");
+    try s.q("COMMIT");
+    try s.q("DROP TABLE pgq_t, pgq_u");
+    // A FATAL error ends the connection behind its result.
+    try s.c(ci);
+    try s.q("SELECT pg_terminate_backend(pg_backend_pid())");
+    // COPY pauses the connection (the COPY calls come in phase 2): last.
+    try s.c(ci);
+    try s.q("COPY (SELECT 1, 2) TO STDOUT");
+    return w.written();
+}
+
+/// The summary's view of a `pg.query.Result`.
+const OursResult = struct {
+    r: ?*const pg.query.Result,
+
+    pub fn status(x: OursResult) []const u8 {
+        const r = x.r orelse return "NULL";
+        return switch (r.status) {
+            .empty_query => "PGRES_EMPTY_QUERY",
+            .command_ok => "PGRES_COMMAND_OK",
+            .tuples_ok => "PGRES_TUPLES_OK",
+            .copy_out => "PGRES_COPY_OUT",
+            .copy_in => "PGRES_COPY_IN",
+            .copy_both => "PGRES_COPY_BOTH",
+            .fatal_error => "PGRES_FATAL_ERROR",
+        };
+    }
+    pub fn nfields(x: OursResult) usize {
+        return if (x.r) |r| r.fields.len else 0;
+    }
+    pub fn ntuples(x: OursResult) usize {
+        return if (x.r) |r| r.ntuples else 0;
+    }
+    pub fn fieldName(x: OursResult, i: usize) []const u8 {
+        return x.r.?.fields[i].name;
+    }
+    pub fn fieldType(x: OursResult, i: usize) u32 {
+        return x.r.?.fields[i].type_oid;
+    }
+    pub fn fieldSize(x: OursResult, i: usize) i32 {
+        return x.r.?.fields[i].type_size;
+    }
+    pub fn fieldMod(x: OursResult, i: usize) i32 {
+        return x.r.?.fields[i].type_modifier;
+    }
+    pub fn fieldFormat(x: OursResult, i: usize) u32 {
+        return @backingInt(x.r.?.fields[i].format);
+    }
+    pub fn fieldTable(x: OursResult, i: usize) u32 {
+        return x.r.?.fields[i].table_oid;
+    }
+    pub fn fieldColumn(x: OursResult, i: usize) i32 {
+        return x.r.?.fields[i].column;
+    }
+    pub fn nparams(x: OursResult) usize {
+        return if (x.r) |r| r.param_types.len else 0;
+    }
+    pub fn paramType(x: OursResult, i: usize) u32 {
+        return x.r.?.param_types[i];
+    }
+    pub fn value(x: OursResult, row: usize, col: usize) ?[]const u8 {
+        return x.r.?.value(row, col);
+    }
+    pub fn cmdStatus(x: OursResult) []const u8 {
+        return if (x.r) |r| r.command_status else "";
+    }
+    pub fn cmdTuples(x: OursResult) []const u8 {
+        return if (x.r) |r| r.commandTuples() else "";
+    }
+    pub fn oid(x: OursResult) u32 {
+        return if (x.r) |r| r.oidValue() else 0;
+    }
+    pub fn errorField(x: OursResult, code: u8) ?[]const u8 {
+        return if (x.r) |r| r.errorField(code) else null;
+    }
+};
+
+const OurNotices = struct {
+    a: std.mem.Allocator,
+    list: std.ArrayList([]const u8) = .empty,
+
+    fn handle(ctx: ?*anyopaque, n: *const pg.query.Result) void {
+        const self: *OurNotices = @ptrCast(@alignCast(ctx.?));
+        const line = std.fmt.allocPrint(self.a, "{s}:{s}:{x}", .{ n.errorField('V') orelse "", n.errorField('C') orelse "", n.errorField('M') orelse "" }) catch return;
+        self.list.append(self.a, line) catch {};
+    }
+};
+
+/// The script through this module, in the oracle's output form.
+fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io.Writer) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ops = try script.parse(a, text);
+    var notices: OurNotices = .{ .a = a };
+    var conn: ?*pg.conn.Conn = null;
+    defer if (conn) |c| c.close();
+    for (ops) |op| {
+        notices.list.clearRetainingCapacity();
+        var res: anyerror!pg.query.Result = switch (op) {
+            .connect => |ci| {
+                if (conn) |c| c.close();
+                conn = null;
+                var p = try pg.conninfo.parse(gpa, ci);
+                defer p.deinit();
+                var r = try pg.config.resolve(gpa, &p, .none, null);
+                defer r.deinit();
+                conn = pg.conn.connect(gpa, io, &r, .{ .notice_handler = .{ .ctx = &notices, .handle = OurNotices.handle } }, null) catch |e| {
+                    try out.print("CONNECT-FAILED {s}\n", .{@errorName(e)});
+                    return;
+                };
+                try out.writeAll("CONNECTED\n");
+                continue;
+            },
+            .query => |sql| conn.?.exec(sql),
+            .exec_params => |x| conn.?.execParams(x.sql, .{ .types = x.types, .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
+            .prepare => |x| conn.?.prepare(x.name, x.sql, x.types),
+            .exec_prepared => |x| conn.?.execPrepared(x.name, .{ .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
+            .describe_prepared => |n| conn.?.describePrepared(n),
+            .describe_portal => |n| conn.?.describePortal(n),
+            .close_prepared => |n| conn.?.closePrepared(n),
+            .close_portal => |n| conn.?.closePortal(n),
+        };
+        defer if (res) |*r| r.deinit() else |_| {};
+        if (res) |*r| {
+            try script.summary(out, OursResult{ .r = r });
+        } else |e| {
+            // libpq answers a dead connection with a NULL-less error result;
+            // print what we got so a difference shows.
+            try out.print("ERROR-{s} nf=0 nt=0 f= p= v= cmd= tup= oid=0 e=", .{@errorName(e)});
+        }
+        const c = conn.?;
+        var notifies: std.ArrayList([]const u8) = .empty;
+        while (c.nextNotification()) |n0| {
+            var n = n0;
+            defer n.deinit(gpa);
+            try notifies.append(a, try std.fmt.allocPrint(a, "{x}:{x}", .{ n.channel, n.payload }));
+        }
+        const tx: u8 = if (c.broken or c.in_copy) '?' else @backingInt(c.transactionStatus());
+        var params: [script.watched_parameters.len]?[]const u8 = undefined;
+        for (script.watched_parameters, &params) |name, *pp| pp.* = c.parameter(name);
+        try script.trailer(out, notices.list.items, notifies.items, tx, &params);
+    }
+}
+
+fn wireFormats(a: std.mem.Allocator, f: []const u16) ![]pg.wire.Format {
+    const out = try a.alloc(pg.wire.Format, f.len);
+    for (f, out) |x, *y| y.* = @fromBackingInt(x);
+    return out;
+}
+
+fn queryDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, oracle_mount: []const u8, recorded: *std.Io.Writer) !struct { usize, usize } {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var server = try Server.start(gpa, io, env, .trust);
+    defer server.stop(gpa, io, env);
+    const ci = try std.fmt.allocPrint(a, "host=127.0.0.1 port={d} user=postgres dbname=postgres sslmode=disable application_name=pgq", .{server.port});
+    const text = try queryScript(a, ci);
+    const work = work_dir ++ "/query";
+    try std.Io.Dir.cwd().createDirPath(io, work);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work ++ "/script.txt", .data = text });
+    const work_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, work, a);
+    const theirs = try run(a, io, env, &.{
+        "podman", "run",        "--rm", "--network",                                            "host", "--security-opt", "label=disable",    "--entrypoint", "/pgoracle",
+        "-v",     oracle_mount, "-v",   try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), image,  "exec",           "/work/script.txt",
+    });
+    var ours: std.Io.Writer.Allocating = .init(a);
+    try oursScript(gpa, io, text, &ours.writer);
+    try recorded.writeAll(theirs);
+    var tl = std.mem.splitScalar(u8, theirs, '\n');
+    var ol = std.mem.splitScalar(u8, ours.written(), '\n');
+    var ops = std.mem.splitScalar(u8, text, '\n');
+    var n: usize = 0;
+    var mismatches: usize = 0;
+    while (tl.next()) |t| {
+        const o = ol.next() orelse "";
+        const op = ops.next() orelse "";
+        if (t.len == 0 and o.len == 0) continue;
+        n += 1;
+        if (!std.mem.eql(u8, t, o)) {
+            mismatches += 1;
+            if (mismatches <= 12) std.debug.print("FAIL: query op {s}\n  libpq {s}\n  ours  {s}\n", .{ op[0..@min(op.len, 160)], t[0..@min(t.len, 600)], o[0..@min(o.len, 600)] });
+        }
+    }
+    if (ol.next()) |extra| if (extra.len != 0) {
+        mismatches += 1;
+        std.debug.print("FAIL: ours printed more lines than libpq\n", .{});
+    };
     return .{ n, mismatches };
 }
