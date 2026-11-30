@@ -5,6 +5,19 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — **BEHAVIOURAL, not breaking:** findings of the whole-module mutation run.
+  - After a lost connection, messages already received are still taken (a NOTIFY or a result
+    that arrived before the loss), as libpq parses its buffer whatever the status; after a
+    protocol violation, or a loss mid-message, nothing more is parsed.
+  - `getResult` hands out a result already received before the lost connection's error result;
+    `exec` on a broken connection first takes that result, then fails, as libpq's PQexecStart.
+  - Fixed: a host lookup's task leaked its future; a failed `target_session_attrs` check left
+    the socket open and the query machine's memory behind.
+  - The error cursor's encoding is SQL_ASCII until the server reports `client_encoding` (libpq's
+    start; a real server always reports it).
+  - An `N` answer to SSLRequest with bytes behind it is refused (stricter than libpq).
+  - Tests for the run, batch B.
+
 - **2026-11-30** — **BEHAVIOURAL, not breaking:** SCRAM refuses any attribute after the
   iteration count and after the server's verifier, as libpq does (it accepted RFC 5802
   extensions before; PostgreSQL sends none); `scram.tlsServerEndPoint` refuses a certificate

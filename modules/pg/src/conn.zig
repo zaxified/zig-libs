@@ -386,6 +386,9 @@ pub const Conn = struct {
     /// A transport or protocol failure ended the connection (libpq's
     /// CONNECTION_BAD): every later call fails with `ConnectionBroken`.
     broken: bool = false,
+    /// The stream is out of step (a protocol violation): unlike a lost
+    /// connection, what is buffered is not parsed any more.
+    desynced: bool = false,
     /// `sslkeylogfile`: the TLS secrets, appended as libpq appends them.
     key_log_file: KeyLogFile = undefined,
     key_log: tlsclient.Client.SslKeyLog = undefined,
@@ -487,7 +490,8 @@ pub const Conn = struct {
     /// PQexecStart: not in pipeline mode; what an earlier `send…` left
     /// untaken is dropped.
     fn execStart(c: *Conn) QueryError!void {
-        if (c.broken) return error.ConnectionBroken;
+        // A broken connection still hands over what it holds (a lost
+        // command's result) before the send fails, as libpq's PQexecStart.
         if (c.m.pipeline != .off) return error.NotAllowedInPipelineMode;
         while (try c.getResult()) |r0| {
             var r = r0;
@@ -628,17 +632,23 @@ pub const Conn = struct {
     pub fn getResult(c: *Conn) QueryError!?query.Result {
         while (true) {
             try c.parseBuffered();
-            if (c.broken and c.m.status != .idle) {
+            // What arrived before the connection ended is handed out first
+            // (as libpq's READY state does); a COPY's results would repeat.
+            const copying = switch (c.m.status) {
+                .copy_in, .copy_out, .copy_both => true,
+                else => false,
+            };
+            if (!(c.broken and copying)) switch (c.m.take(c.gpa)) {
+                .result => |r| return r,
+                .done => return null,
+                .need_input => {},
+            };
+            if (c.broken) {
                 // The connection ended under a command: an error result of
                 // the module's own, then the end.
                 c.m.lost(c.gpa);
                 try c.m.conn_error.appendSlice(c.gpa, lost_text);
                 return query.connectionLost(c.gpa, try c.gpa.dupe(u8, c.m.conn_error.items));
-            }
-            switch (c.m.take(c.gpa)) {
-                .result => |r| return r,
-                .done => return null,
-                .need_input => {},
             }
             // Unsent requests first: the reply may wait on them.
             c.flush() catch {
@@ -840,6 +850,18 @@ pub const Conn = struct {
         };
     }
 
+    /// A protocol violation: broken, and the stream out of step, so nothing
+    /// more is parsed from it.
+    fn desync(c: *Conn) void {
+        c.broken = true;
+        c.desynced = true;
+    }
+
+    fn lostMidMessage(c: *Conn) QueryError {
+        c.desynced = true;
+        return c.lost();
+    }
+
     /// The connection failed: broken from here on. A command in progress
     /// gets libpq's connection-lost result from `getResult`.
     fn lost(c: *Conn) QueryError {
@@ -889,7 +911,10 @@ pub const Conn = struct {
     /// waiting (libpq's parseInput). One larger than the read buffer is read
     /// in full here.
     fn parseBuffered(c: *Conn) QueryError!void {
-        if (c.broken or c.stream == null) return;
+        // After a lost connection what was received is still taken (libpq
+        // parses its buffer whatever the status); after a protocol violation
+        // the stream is out of step and nothing more is read.
+        if (c.desynced or c.stream == null) return;
         const rd = c.reader();
         while (true) {
             const b = rd.buffered();
@@ -969,7 +994,7 @@ pub const Conn = struct {
             .parameter_status => |ps| try c.keepParameter(ps.name, ps.value),
             else => switch (c.m.status) {
                 .busy => c.m.feed(c.gpa, msg) catch |e| {
-                    c.broken = true;
+                    c.desync();
                     return e;
                 },
                 // libpq while idle: an ErrorResponse (likely why the server
@@ -996,17 +1021,19 @@ pub const Conn = struct {
         const rd = c.reader();
         const h = rd.takeArray(frame.header_len) catch return c.lost();
         const hdr = frame.parseHeader(h) catch {
-            c.broken = true;
+            c.desync();
             return error.ProtocolViolation;
         };
         if (hdr.payload_len > c.max_message_len) {
-            c.broken = true;
+            c.desync();
             return error.MessageTooLarge;
         }
         if (hdr.payload_len <= rd.buffer.len) {
-            const payload = rd.take(hdr.payload_len) catch return c.lost();
+            // Lost after the header: the stream stops mid-message, so what
+            // is left buffered is not a message start.
+            const payload = rd.take(hdr.payload_len) catch return c.lostMidMessage();
             const msg = wire.decode(.{ .tag = hdr.tag, .payload = payload }) catch {
-                c.broken = true;
+                c.desync();
                 return error.ProtocolViolation;
             };
             return .{ .msg = msg };
@@ -1019,13 +1046,13 @@ pub const Conn = struct {
             const want = @min(hdr.payload_len - list.items.len, @max(list.items.len, 1 << 16));
             try list.ensureUnusedCapacity(c.gpa, want);
             const dst = list.unusedCapacitySlice()[0..want];
-            rd.readSliceAll(dst) catch return c.lost();
+            rd.readSliceAll(dst) catch return c.lostMidMessage();
             list.items.len += want;
         }
         const buf = try list.toOwnedSlice(c.gpa);
         errdefer c.gpa.free(buf);
         const msg = wire.decode(.{ .tag = hdr.tag, .payload = buf }) catch {
-            c.broken = true;
+            c.desync();
             return error.ProtocolViolation;
         };
         return .{ .msg = msg, .heap = buf };
@@ -1059,7 +1086,7 @@ pub const Conn = struct {
 
     fn keepParameter(c: *Conn, name: []const u8, value: []const u8) QueryError!void {
         if (c.parameters.count() >= startup.max_parameters and !c.parameters.contains(name)) {
-            c.broken = true;
+            c.desync();
             return error.ProtocolViolation;
         }
         const v = try c.gpa.dupe(u8, value);
@@ -1148,6 +1175,7 @@ pub const Conn = struct {
         c.cert_requested = false;
         c.cert_sent = false;
         c.broken = false;
+        c.desynced = false;
         c.m.deinit(c.gpa);
         c.m = .{};
         var off: usize = 0;
@@ -1515,6 +1543,9 @@ pub fn connect(gpa: Allocator, io: std.Io, r: *const config.Resolved, options: O
     errdefer gpa.destroy(c);
     c.* = .{ .gpa = gpa, .io = io, .slab = try gpa.alloc(u8, slab_len) };
     errdefer gpa.free(c.slab);
+    // What a failed connect leaves in the query machine (a target check's
+    // query) goes with it.
+    errdefer c.m.deinit(gpa);
 
     var tls: Tls = .{};
     defer tls.deinit(gpa);
@@ -1726,7 +1757,12 @@ const AddressList = struct {
                     error.Closed => {},
                     error.Canceled => return error.Canceled,
                 }
-                if (task) |*t| {
+                if (task) |t0| {
+                    // Awaited through a copy: clearing `task` first would
+                    // leave the defer nothing to cancel, and awaiting the
+                    // cleared payload would leak the future (a mutation-run
+                    // finding).
+                    var t = t0;
                     task = null;
                     try t.await(io);
                 }
@@ -1795,11 +1831,20 @@ fn attempt(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, hi:
         switch (try runStartup(c, r, options, hi, d)) {
             .ready => {
                 c.max_message_len = options.max_message_len;
-                c.m.settings = .{ .verbosity = options.verbosity, .show_context = options.show_context, .display = .{
-                    .encoding = .of(c.parameter("client_encoding") orelse "UTF8"),
-                    .wide = options.wide_char,
-                } };
-                if (!try checkTarget(c, target)) {
+                c.m.settings = .{
+                    .verbosity = options.verbosity,
+                    .show_context = options.show_context,
+                    .display = .{
+                        // libpq starts at SQL_ASCII until the server says
+                        // otherwise (a real server always does).
+                        .encoding = .of(c.parameter("client_encoding") orelse "SQL_ASCII"),
+                        .wide = options.wide_char,
+                    },
+                };
+                // A failed check (the connection lost, a reply out of
+                // protocol, the timeout) closes like any failed attempt.
+                const fits = checkTarget(c, target) catch |e| return fail(c, e);
+                if (!fits) {
                     // libpq closes politely and tries the next host (not
                     // the next address of this one).
                     c.terminate();
@@ -2502,4 +2547,273 @@ test "a wait far in the future is clamped, not overflowed" {
     const d = clampWait(.{ .nanoseconds = std.math.maxInt(i96) });
     try testing.expectEqual(std.Io.Duration.fromSeconds(366 * 24 * 3600).nanoseconds, d.nanoseconds);
     try testing.expectEqual(@as(i96, 5), clampWait(.{ .nanoseconds = 5 }).nanoseconds);
+}
+
+// ── mutation run 2026-11-30, batch B: connecting, TLS, cancel (part Y) ──
+
+/// An environment over a `Scripted` one whose reads can be made to fail (the
+/// scripted files are only ever missing, never unreadable).
+const FlakyEnv = struct {
+    base: config.Environment,
+    bad_file: []const u8 = "\x00",
+    bad_dir: []const u8 = "\x00",
+    no_home: bool = false,
+
+    fn environment(f: *const FlakyEnv) config.Environment {
+        var e = f.base;
+        e.ctx = @constCast(f);
+        e.getenvFn = getenv;
+        e.readFileFn = readFile;
+        e.listDirFn = listDir;
+        if (f.base.statFn != null) e.statFn = stat;
+        if (f.no_home) e.os_home = null;
+        return e;
+    }
+
+    fn getenv(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
+        const f: *const FlakyEnv = @ptrCast(@alignCast(ctx.?));
+        if (f.no_home and std.mem.eql(u8, name, "HOME")) return null;
+        return f.base.getenvFn(f.base.ctx, name);
+    }
+
+    fn readFile(ctx: ?*anyopaque, gpa: Allocator, path: []const u8) config.ReadFileError!?[]u8 {
+        const f: *const FlakyEnv = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.eql(u8, path, f.bad_file)) return error.ReadFailed;
+        return f.base.readFileFn(f.base.ctx, gpa, path);
+    }
+
+    fn listDir(ctx: ?*anyopaque, gpa: Allocator, path: []const u8) config.ReadFileError!?[][]u8 {
+        const f: *const FlakyEnv = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.eql(u8, path, f.bad_dir)) return error.ReadFailed;
+        return f.base.listDirFn.?(f.base.ctx, gpa, path);
+    }
+
+    fn stat(ctx: ?*anyopaque, path: []const u8) ?config.FileInfo {
+        const f: *const FlakyEnv = @ptrCast(@alignCast(ctx.?));
+        return f.base.statFn.?(f.base.ctx, path);
+    }
+};
+
+fn testLoadEnv(info: []const u8, env: config.Environment, options: Options) !Tls {
+    var p = try @import("conninfo.zig").parse(testing.allocator, info);
+    defer p.deinit();
+    var r = try config.resolve(testing.allocator, &p, env, null);
+    defer r.deinit();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var t: Tls = .{};
+    var o = options;
+    o.env = env;
+    t.load(testing.allocator, threaded.io(), &r, o);
+    if (t.load_error) |e| {
+        t.deinit(testing.allocator);
+        return e;
+    }
+    return t;
+}
+
+test "Tls.load: the files are read once however many attempts load; the client pair read is the one in use" {
+    const home = "/home/t/.postgresql/";
+    const sc: config.Scripted = .{
+        .vars = &.{.{ "HOME", "/home/t" }},
+        .files = &.{
+            .{ home ++ "root.crt", fx.ca },
+            .{ home ++ "root.crl", fx.ca_crl },
+            .{ home ++ "postgresql.crt", fx.client_cert },
+            .{ home ++ "postgresql.key", fx.client_key },
+        },
+        .infos = &.{.{ home ++ "postgresql.key", private }},
+    };
+    var r = try testResolved("host=h sslmode=require", &sc);
+    defer r.deinit();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var t: Tls = .{};
+    defer t.deinit(testing.allocator);
+    const o: Options = .{ .env = sc.environment("tester") };
+    t.load(testing.allocator, threaded.io(), &r, o);
+    t.load(testing.allocator, threaded.io(), &r, o);
+    try testing.expect(t.load_error == null);
+    try testing.expectEqual(@as(usize, 1), t.crls.items.len);
+    try testing.expectEqual(@as(u32, 1), t.bundle.map.count());
+    try testing.expect(t.have_client);
+    try testing.expect(t.client_ref == &t.client);
+}
+
+test "CRL files are read beside a root file or in-memory roots, never beside the system store" {
+    const sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }}, .files = &.{.{ "/crl", fx.ca_crl }} };
+    var roots: Certificate.Bundle = .empty;
+    defer roots.deinit(testing.allocator);
+    _ = try addPemCertificates(&roots, testing.allocator, fx.ca, 0);
+    // libpq's initialize_SSL: the CRL branch sits in the root-file branch, not the "system" one.
+    var sys = try testLoadWith("host=h sslrootcert=system sslmode=verify-full sslcrl=/crl", &sc, .{ .system_roots = &roots });
+    defer sys.deinit(testing.allocator);
+    try testing.expect(!sys.crl_check);
+    try testing.expectEqual(@as(usize, 0), sys.crls.items.len);
+    // Roots handed over in memory stand for the root file (SPEC, "CRLs, only next to a root file").
+    var mem = try testLoadWith("host=h sslmode=verify-ca sslcrl=/crl", &sc, .{ .roots = &roots });
+    defer mem.deinit(testing.allocator);
+    try testing.expect(mem.crl_check);
+    try testing.expectEqual(@as(usize, 1), mem.crls.items.len);
+}
+
+test "verify-ca and verify-full need a root certificate, the other modes go without" {
+    const sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }} };
+    inline for (.{ "verify-ca", "verify-full" }) |mode| {
+        try testing.expectError(error.RootCertificateMissing, testLoad("host=h sslmode=" ++ mode, &sc));
+    }
+    inline for (.{ "require", "prefer" }) |mode| {
+        var t = try testLoad("host=h sslmode=" ++ mode, &sc);
+        defer t.deinit(testing.allocator);
+        try testing.expect(!t.have_root);
+    }
+}
+
+test "a root file that is not PEM is refused, not counted as one certificate" {
+    const home = "/home/t/.postgresql/";
+    const sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }}, .files = &.{.{ home ++ "root.crt", "-----BEGIN CERTIFICATE-----\n!!!!\n" }} };
+    try testing.expectError(error.RootCertificateInvalid, testLoad("host=h sslmode=verify-ca", &sc));
+}
+
+test "unreadable files: each kind has its own refusal, a CRL source only leaves CRLs off" {
+    const home = "/home/t/.postgresql/";
+    const vars: []const [2][]const u8 = &.{.{ "HOME", "/home/t" }};
+    {
+        const sc: config.Scripted = .{ .vars = vars, .files = &.{.{ home ++ "root.crt", fx.ca }} };
+        const fe: FlakyEnv = .{ .base = sc.environment("tester"), .bad_file = home ++ "root.crt" };
+        try testing.expectError(error.RootCertificateInvalid, testLoadEnv("host=h sslmode=verify-ca", fe.environment(), .{}));
+    }
+    {
+        const sc: config.Scripted = .{ .vars = vars, .files = &.{ .{ "/c", fx.client_cert }, .{ "/k", fx.client_key } }, .infos = &.{.{ "/k", private }} };
+        const fc: FlakyEnv = .{ .base = sc.environment("tester"), .bad_file = "/c" };
+        try testing.expectError(error.ClientCertificateInvalid, testLoadEnv("host=h sslcert=/c sslkey=/k", fc.environment(), .{}));
+        const fk: FlakyEnv = .{ .base = sc.environment("tester"), .bad_file = "/k" };
+        try testing.expectError(error.ClientKeyInvalid, testLoadEnv("host=h sslcert=/c sslkey=/k", fk.environment(), .{}));
+    }
+    const root: [2][]const u8 = .{ home ++ "root.crt", fx.ca };
+    {
+        // OpenSSL: a CRL file that cannot be loaded leaves CRLs unchecked.
+        const sc: config.Scripted = .{ .vars = vars, .files = &.{ root, .{ "/crl", fx.ca_crl } } };
+        const fe: FlakyEnv = .{ .base = sc.environment("tester"), .bad_file = "/crl" };
+        var t = try testLoadEnv("host=h sslmode=require sslcrl=/crl", fe.environment(), .{});
+        defer t.deinit(testing.allocator);
+        try testing.expect(!t.crl_check);
+        try testing.expectEqual(@as(usize, 0), t.crls.items.len);
+    }
+    {
+        // A named directory turns checking on without being read (X509_LOOKUP_add_dir).
+        const sc: config.Scripted = .{ .vars = vars, .files = &.{root} };
+        const fe: FlakyEnv = .{ .base = sc.environment("tester"), .bad_dir = "/d" };
+        var t = try testLoadEnv("host=h sslmode=require sslcrldir=/d", fe.environment(), .{});
+        defer t.deinit(testing.allocator);
+        try testing.expect(t.crl_check);
+        try testing.expectEqual(@as(usize, 0), t.crls.items.len);
+    }
+    {
+        // One hashed file of the directory unreadable: the others still load.
+        const sc: config.Scripted = .{ .vars = vars, .files = &.{ root, .{ "/d/7b1c2bb2.r0", fx.ca_crl }, .{ "/d/7b1c2bb3.r0", fx.ca_crl } } };
+        const fe: FlakyEnv = .{ .base = sc.environment("tester"), .bad_file = "/d/7b1c2bb2.r0" };
+        var t = try testLoadEnv("host=h sslmode=require sslcrldir=/d", fe.environment(), .{});
+        defer t.deinit(testing.allocator);
+        try testing.expect(t.crl_check);
+        try testing.expectEqual(@as(usize, 1), t.crls.items.len);
+    }
+}
+
+test "a TRUSTED CERTIFICATE block is a PEM object OpenSSL counts in a CRL file" {
+    const home = "/home/t/.postgresql/";
+    const trusted = try std.mem.replaceOwned(u8, testing.allocator, fx.ca, "CERTIFICATE", "TRUSTED CERTIFICATE");
+    defer testing.allocator.free(trusted);
+    const sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }}, .files = &.{ .{ home ++ "root.crt", fx.ca }, .{ "/crl", trusted } } };
+    var t = try testLoad("host=h sslmode=require sslcrl=/crl", &sc);
+    defer t.deinit(testing.allocator);
+    try testing.expect(t.crl_check);
+    try testing.expectEqual(@as(usize, 0), t.crls.items.len);
+}
+
+test "client key: no home directory and no sslkey is a missing key; a key that vanished after stat too" {
+    {
+        const sc: config.Scripted = .{ .files = &.{.{ "/c", fx.client_cert }} };
+        const fe: FlakyEnv = .{ .base = sc.environment("tester"), .no_home = true };
+        try testing.expectError(error.ClientKeyMissing, testLoadEnv("host=h sslcert=/c", fe.environment(), .{}));
+    }
+    {
+        const sc: config.Scripted = .{ .files = &.{.{ "/c", fx.client_cert }}, .infos = &.{.{ "/k", private }} };
+        try testing.expectError(error.ClientKeyMissing, testLoad("host=h sslcert=/c sslkey=/k", &sc));
+    }
+}
+
+test "isHashedCrlName: the suffix is exactly .r and digits" {
+    try testing.expect(!isHashedCrlName("7b1c2bb2.x0"));
+    try testing.expect(!isHashedCrlName("7b1c2bb2.r0x"));
+    try testing.expect(!isHashedCrlName("7b1c2bb2.r1a"));
+    try testing.expect(isHashedCrlName("7B1C2BB2.r007"));
+}
+
+test "PeerCheck: verify-full with no certificate, or no host, is a name mismatch" {
+    var pc: PeerCheck = .{ .host_check = true, .host = "db.example.com", .crls = &.{}, .crl_check = false, .now_sec = 0 };
+    try testing.expectError(error.ServerNameMismatch, pc.check(&.{}, &.{}));
+    pc.host = null;
+    try testing.expectError(error.ServerNameMismatch, pc.check(&.{"x"}, &.{}));
+    pc.host_check = false;
+    try pc.check(&.{}, &.{});
+}
+
+test "KeyLogFile.drain: each element once, the last one splat times" {
+    const Sink = struct {
+        buf: [64]u8 = undefined,
+        len: usize = 0,
+        fn append(ctx: ?*anyopaque, _: []const u8, bytes: []const u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            @memcpy(s.buf[s.len..][0..bytes.len], bytes);
+            s.len += bytes.len;
+        }
+    };
+    var sink: Sink = .{};
+    var k: KeyLogFile = .{ .env_ctx = &sink, .append = Sink.append, .path = "log", .writer = .{ .vtable = &.{ .drain = KeyLogFile.drain }, .buffer = &.{} } };
+    const n = try KeyLogFile.drain(&k.writer, &.{ "a", "bc" }, 3);
+    try testing.expectEqual(@as(usize, 7), n);
+    try testing.expectEqualStrings("abcbcbc", sink.buf[0..sink.len]);
+}
+
+test "addPemCertificates: only a block labelled CERTIFICATE counts, whatever the others hold" {
+    const other = try std.mem.replaceOwned(u8, testing.allocator, fx.ca, "CERTIFICATE", "PRIVATE KEY");
+    defer testing.allocator.free(other);
+    var b: Certificate.Bundle = .empty;
+    defer b.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), try addPemCertificates(&b, testing.allocator, other, 0));
+    try testing.expectEqual(@as(u32, 0), b.map.count());
+}
+
+test "connect_timeout: whole seconds, none for zero, negative or unset" {
+    const sc: config.Scripted = .{};
+    const Case = struct { info: []const u8, secs: ?i64 };
+    for ([_]Case{
+        .{ .info = "host=h connect_timeout=7", .secs = 7 },
+        .{ .info = "host=h connect_timeout=1", .secs = 1 },
+        .{ .info = "host=h connect_timeout=' 3 '", .secs = 3 },
+        .{ .info = "host=h connect_timeout=0", .secs = null },
+        .{ .info = "host=h connect_timeout=-4", .secs = null },
+        .{ .info = "host=h", .secs = null },
+    }) |c| {
+        var r = try testResolved(c.info, &sc);
+        defer r.deinit();
+        const got = try connectTimeout(&r);
+        if (c.secs) |s| {
+            try testing.expectEqual(std.Io.Duration.fromSeconds(s).nanoseconds, got.?.nanoseconds);
+        } else try testing.expect(got == null);
+    }
+    var bad = try testResolved("host=h connect_timeout=soon", &sc);
+    defer bad.deinit();
+    try testing.expectError(error.InvalidConnectTimeout, connectTimeout(&bad));
+}
+
+test "tlsVersion: libpq's four names, case-insensitive" {
+    const V = std.crypto.tls.ProtocolVersion;
+    try testing.expectEqual(@as(?V, .tls_1_3), tlsVersion("TLSv1.3"));
+    try testing.expectEqual(@as(?V, .tls_1_2), tlsVersion("tlsv1.2"));
+    try testing.expectEqual(@as(?V, .tls_1_1), tlsVersion("TLSv1.1"));
+    try testing.expectEqual(@as(?V, .tls_1_0), tlsVersion("TLSv1"));
+    try testing.expectEqual(@as(?V, null), tlsVersion(""));
+    try testing.expectEqual(@as(?V, null), tlsVersion(null));
 }

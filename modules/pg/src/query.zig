@@ -1360,3 +1360,234 @@ test "fieldNumber folds unquoted names, keeps quoted ones" {
     try testing.expectEqual(@as(?usize, 2), r.fieldNumber("\"a\"\"b\""));
     try testing.expectEqual(@as(?usize, null), r.fieldNumber(""));
 }
+
+// ── mutation run 2026-11-30, batch B: queries and replies (part X) ──
+
+fn plainField(name: []const u8) Field {
+    return .{ .name = name, .table_oid = 0, .column = 0, .type_oid = 0, .type_size = 0, .type_modifier = 0, .format = .text };
+}
+
+test "value: one column past the last is NULL, not the next row's first (PQgetvalue)" {
+    var m = try started(false, &.{.simple});
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{
+        tmsg('T', rd_two),
+        tmsg('D', "\x00\x02\x00\x00\x00\x011\x00\x00\x00\x012"),
+        tmsg('D', "\x00\x02\x00\x00\x00\x013\x00\x00\x00\x014"),
+        tmsg('C', "SELECT 2\x00"),
+    });
+    var r = try expectResult(&m, .tuples_ok);
+    defer r.deinit();
+    try testing.expectEqualStrings("2", r.value(0, 1).?);
+    try testing.expectEqualStrings("4", r.value(1, 1).?);
+    try testing.expect(r.value(0, 2) == null);
+    try testing.expect(r.value(1, 2) == null);
+    try testing.expect(r.value(2, 0) == null);
+}
+
+test "RowDescription: every field the server sends is kept (protocol documentation)" {
+    var m = try started(false, &.{.simple});
+    defer m.deinit(gpa_t);
+    // name "c"; table 16385, attribute 3; type 1043 (varchar); typlen -2;
+    // typmod 20; binary.
+    try feedAll(&m, &.{
+        tmsg('T', "\x00\x01" ++ "c\x00" ++ "\x00\x00\x40\x01" ++ "\x00\x03" ++ "\x00\x00\x04\x13" ++ "\xff\xfe" ++ "\x00\x00\x00\x14" ++ "\x00\x01"),
+        tmsg('C', "SELECT 0\x00"),
+    });
+    var r = try expectResult(&m, .tuples_ok);
+    defer r.deinit();
+    const f = r.fields[0];
+    try testing.expectEqualStrings("c", f.name);
+    try testing.expectEqual(@as(u32, 16385), f.table_oid);
+    try testing.expectEqual(@as(i16, 3), f.column);
+    try testing.expectEqual(@as(u32, 1043), f.type_oid);
+    try testing.expectEqual(@as(i16, -2), f.type_size);
+    try testing.expectEqual(@as(i32, 20), f.type_modifier);
+    try testing.expectEqual(wire.Format.binary, f.format);
+}
+
+test "a notice is a PGRES_NONFATAL_ERROR; its message is formatted again like an error's (PQresultVerboseErrorMessage)" {
+    const n = tmsg('N', "SWARNING\x00C01000\x00Mcareful\x00Wctx\x00\x00").notice_response;
+    var notice = try noticeFields(gpa_t, n);
+    defer notice.deinit();
+    try testing.expectEqual(Status.nonfatal_error, notice.status);
+    // CONTEXT under `errors` is for errors; `always` adds it to a notice.
+    const plain = try notice.verboseErrorMessage(gpa_t, .default, .errors);
+    defer gpa_t.free(plain);
+    try testing.expectEqualStrings("WARNING:  careful\n", plain);
+    const always = try notice.verboseErrorMessage(gpa_t, .default, .always);
+    defer gpa_t.free(always);
+    try testing.expectEqualStrings("WARNING:  careful\nCONTEXT:  ctx\n", always);
+
+    var m = try started(false, &.{.simple});
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{tmsg('E', "SERROR\x00Mboom\x00Wctx\x00\x00")});
+    var err = try expectResult(&m, .fatal_error);
+    defer err.deinit();
+    const with_ctx = try err.verboseErrorMessage(gpa_t, .default, .errors);
+    defer gpa_t.free(with_ctx);
+    try testing.expectEqualStrings("ERROR:  boom\nCONTEXT:  ctx\n", with_ctx);
+    const never = try err.verboseErrorMessage(gpa_t, .default, .never);
+    defer gpa_t.free(never);
+    try testing.expectEqualStrings("ERROR:  boom\n", never);
+}
+
+test "a notice with a statement position while nothing is queued has no query to point into" {
+    var m: Machine = .{};
+    defer m.deinit(gpa_t);
+    const n = tmsg('N', "SNOTICE\x00Mx\x00P3\x00\x00").notice_response;
+    var r = try noticeFields(gpa_t, n);
+    defer r.deinit();
+    try m.describe(gpa_t, &r);
+    try testing.expect(r.error_query == null);
+    try testing.expectEqualStrings("NOTICE:  x at character 3\n", r.error_message);
+}
+
+test "the queue releases its entries: empty once drained, the dead prefix never past half" {
+    var q: Queue = .{};
+    defer q.deinit(gpa_t);
+    try q.items.append(gpa_t, .{ .cmd = .simple });
+    q.pop(gpa_t);
+    try testing.expectEqual(@as(usize, 0), q.items.items.len);
+    try testing.expectEqual(@as(usize, 0), q.head);
+    // 128 entries: the 64th pop leaves a dead prefix of exactly half.
+    for (0..128) |_| try q.items.append(gpa_t, .{ .cmd = .extended });
+    while (q.len() != 0) {
+        q.pop(gpa_t);
+        try testing.expect(q.head < 64 or q.head * 2 < q.items.items.len);
+    }
+    try testing.expectEqual(@as(usize, 0), q.items.items.len);
+    // Longer, with the compaction at a different point.
+    for (0..300) |_| try q.items.append(gpa_t, .{ .cmd = .extended });
+    while (q.len() != 0) {
+        q.pop(gpa_t);
+        try testing.expect(q.head < 64 or q.head * 2 < q.items.items.len);
+    }
+}
+
+test "pipeline: a command sent while a result is being built leaves it alone (PQsendQueryStart)" {
+    var m = try started(true, &.{.extended});
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{ tmsg('T', rd_two), tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff") });
+    try m.checkSend();
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .extended);
+    try feedAll(&m, &.{tmsg('C', "SELECT 1\x00")});
+    var r = try expectResult(&m, .tuples_ok);
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 1), r.ntuples);
+}
+
+test "pipeline: the error text stays while commands are queued (only an empty queue starts a cycle)" {
+    var m = try started(true, &.{ .extended, .extended });
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{tmsg('E', "SERROR\x00Mfirst\x00\x00")});
+    try testing.expectEqualStrings("ERROR:  first\n", m.conn_error.items);
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .extended);
+    try testing.expectEqualStrings("ERROR:  first\n", m.conn_error.items);
+}
+
+test "pipeline: a command sent into an aborted pipeline whose last command was just taken moves on at once (pqAppendCmdQueueEntry)" {
+    var m = try started(true, &.{ .extended, .sync });
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{tmsg('E', "SERROR\x00Mx\x00\x00")});
+    try expectStatus(&m, .fatal_error);
+    try testing.expectEqual(AsyncStatus.pipeline_idle, m.status);
+    try testing.expectEqual(PipelineStatus.aborted, m.pipeline);
+    try m.checkSend();
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .extended);
+    // The sync is next in the queue: its reply is read, no null first.
+    try testing.expectEqual(AsyncStatus.busy, m.status);
+    try feedAll(&m, &.{tmsg('Z', "I")});
+    try expectStatus(&m, .pipeline_sync);
+}
+
+test "pipeline: what an earlier command left being built is dropped when the next one starts (pqPipelineProcessQueue)" {
+    var m = try started(true, &.{ .extended, .extended });
+    defer m.deinit(gpa_t);
+    // A second RowDescription finishes the first result and opens another.
+    try feedAll(&m, &.{ tmsg('T', rd_two), tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff"), tmsg('T', rd_two) });
+    try expectStatus(&m, .tuples_ok);
+    try expectTake(&m, .done);
+    try feedAll(&m, &.{tmsg('C', "SELECT 0\x00")});
+    var r = try expectResult(&m, .command_ok);
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 0), r.nfields());
+}
+
+test "exitPipeline outside pipeline mode: busy with the queue empty, then an uncollected result (PQexitPipelineMode)" {
+    var m = try started(false, &.{.extended});
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{tmsg('C', "SELECT 0\x00")});
+    try expectStatus(&m, .command_ok);
+    try testing.expectEqual(@as(usize, 0), m.queued());
+    try testing.expectEqual(AsyncStatus.busy, m.status);
+    try testing.expectError(error.CommandInProgress, m.exitPipeline());
+    try feedAll(&m, &.{tmsg('E', "SERROR\x00Mx\x00\x00")});
+    try testing.expectEqual(AsyncStatus.ready, m.status);
+    try testing.expectError(error.UncollectedResults, m.exitPipeline());
+}
+
+test "the empty COPY results after the first are of the COPY's own kind (getCopyResult)" {
+    {
+        var m = try started(false, &.{.simple});
+        defer m.deinit(gpa_t);
+        try feedAll(&m, &.{tmsg('G', "\x00\x00\x00")});
+        try expectStatus(&m, .copy_in);
+        try expectStatus(&m, .copy_in);
+    }
+    {
+        var m = try started(false, &.{.simple});
+        defer m.deinit(gpa_t);
+        try feedAll(&m, &.{tmsg('W', "\x00\x00\x00")});
+        try expectStatus(&m, .copy_both);
+        try expectStatus(&m, .copy_both);
+    }
+}
+
+test "oidValue: no digits after the tag, a number past the unsigned long (PQoidValue)" {
+    const Case = struct { tag: []const u8, oid: u32 };
+    for ([_]Case{
+        // strtoul finds no digits and returns 0.
+        .{ .tag = "INSERT  ", .oid = 0 },
+        // ULONG_MAX, as the 32-bit Oid keeps it.
+        .{ .tag = "INSERT 99999999999999999999999 1", .oid = 0xFFFF_FFFF },
+        .{ .tag = "INSERT 4294967295 1", .oid = 0xFFFF_FFFF },
+    }) |case| {
+        const r: Result = .{ .gpa = testing.allocator, .status = .command_ok, .command_status = case.tag };
+        try testing.expectEqual(case.oid, r.oidValue());
+    }
+}
+
+test "fieldNumber: the empty name, quotes closing early, a quote in the name, long names (PQfnumber)" {
+    {
+        // A zero-length name is rejected; the way to name an empty column is "".
+        var fields = [_]Field{ plainField(""), plainField("x") };
+        const r: Result = .{ .gpa = testing.allocator, .status = .tuples_ok, .fields = &fields };
+        try testing.expectEqual(@as(?usize, null), r.fieldNumber(""));
+        try testing.expectEqual(@as(?usize, 0), r.fieldNumber("\"\""));
+    }
+    {
+        // A closing quote that is not doubled ends the quoting: "a"B is a + lower(B).
+        var fields = [_]Field{plainField("ab")};
+        const r: Result = .{ .gpa = testing.allocator, .status = .tuples_ok, .fields = &fields };
+        try testing.expectEqual(@as(?usize, 0), r.fieldNumber("\"a\"B"));
+    }
+    {
+        // A column that is literally called "abc" (quotes included) is not what "abc" in quotes names.
+        var fields = [_]Field{ plainField("\"abc\""), plainField("abc") };
+        const r: Result = .{ .gpa = testing.allocator, .status = .tuples_ok, .fields = &fields };
+        try testing.expectEqual(@as(?usize, 1), r.fieldNumber("\"abc\""));
+    }
+    {
+        const long: [256]u8 = @splat('a');
+        const longer: [300]u8 = @splat('a');
+        var fields = [_]Field{plainField(&long)};
+        const r: Result = .{ .gpa = testing.allocator, .status = .tuples_ok, .fields = &fields };
+        try testing.expectEqual(@as(?usize, 0), r.fieldNumber(&long));
+        // No column has this name: -1, whatever its length.
+        try testing.expectEqual(@as(?usize, null), r.fieldNumber(&longer));
+    }
+}

@@ -940,3 +940,254 @@ test "the pinned libpq's effective options in the recorded scenarios are ours, l
     try testing.expect(n > 100);
     try testing.expectEqual(@as(usize, 0), bad);
 }
+
+// ── mutation run 2026-11-30, batch B: connecting, TLS, cancel (part Y) ──
+
+fn resolveEnv(s: []const u8, env: Environment, diag: ?*Diagnostic) Error!Resolved {
+    var p = try conninfo.parse(testing.allocator, s);
+    defer p.deinit();
+    return resolve(testing.allocator, &p, env, diag);
+}
+
+/// An allocator that notes whether a buffer still holding `needle` is given back.
+const WipeSpy = struct {
+    backing: std.mem.Allocator,
+    needle: []const u8,
+    found: bool = false,
+
+    fn allocator(s: *WipeSpy) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const s: *WipeSpy = @ptrCast(@alignCast(ctx));
+        return s.backing.rawAlloc(len, a, ra);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const s: *WipeSpy = @ptrCast(@alignCast(ctx));
+        return s.backing.rawResize(memory, a, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const s: *WipeSpy = @ptrCast(@alignCast(ctx));
+        return s.backing.rawRemap(memory, a, new_len, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ra: usize) void {
+        const s: *WipeSpy = @ptrCast(@alignCast(ctx));
+        if (std.mem.indexOf(u8, memory, s.needle) != null) s.found = true;
+        s.backing.rawFree(memory, a, ra);
+    }
+};
+
+test "homeDir: HOME when set and non-empty, else the password database's home" {
+    const empty: Scripted = .{ .vars = &.{.{ "HOME", "" }} };
+    try testing.expectEqualStrings("/home/os", empty.environment("u").homeDir().?);
+    const set: Scripted = .{ .vars = &.{.{ "HOME", "/h" }} };
+    try testing.expectEqualStrings("/h", set.environment("u").homeDir().?);
+}
+
+test "Resolved.password: an index past the hosts falls back to the option" {
+    const sc: Scripted = .{};
+    var r = try resolveStr("host=h password=given", &sc);
+    defer r.deinit();
+    try testing.expectEqualStrings("given", r.password(0));
+    try testing.expectEqualStrings("given", r.password(r.hosts.len));
+}
+
+test "the password file's bytes and the copy kept for the host are wiped before the memory goes back" {
+    const secret = "s3cr3t-pgpass-4711";
+    const sc: Scripted = .{
+        .vars = &.{.{ "HOME", "/home/t" }},
+        .files = &.{.{ "/home/t/.pgpass", "localhost:5432:*:osuser:" ++ secret ++ "\n" }},
+        .infos = &.{.{ "/home/t/.pgpass", .{ .regular = true, .mode = 0o600 } }},
+    };
+    // A suffix: the stale prefixes a growing list leaves behind cannot hold it.
+    var spy: WipeSpy = .{ .backing = testing.allocator, .needle = secret[6..] };
+    // The control: the spy does see an unwiped buffer. (`Allocator.free` would
+    // poison it first; an arena gives its blocks back through `rawFree`.)
+    const probe = try spy.allocator().alloc(u8, secret.len);
+    @memcpy(probe, secret);
+    spy.allocator().rawFree(probe, .of(u8), @returnAddress());
+    try testing.expect(spy.found);
+    spy.found = false;
+    var p = try conninfo.parse(testing.allocator, "host=localhost");
+    defer p.deinit();
+    var r = try resolve(spy.allocator(), &p, sc.environment("osuser"), null);
+    try testing.expectEqualStrings(secret, r.password(0));
+    r.deinit();
+    try testing.expect(!spy.found);
+}
+
+test "the service search ends at the first file that has the group; PGSYSCONFDIR, else the compiled directory" {
+    {
+        // The system file also defines the service, with another host: libpq never reads it.
+        const sc: Scripted = .{
+            .vars = &.{ .{ "PGSERVICEFILE", "/s.conf" }, .{ "PGSYSCONFDIR", "/etc/x" } },
+            .files = &.{ .{ "/s.conf", "[svc]\nport=7\n" }, .{ "/etc/x/pg_service.conf", "[svc]\nhost=sys\n" } },
+        };
+        var r = try resolveStr("service=svc", &sc);
+        defer r.deinit();
+        try testing.expectEqualStrings("7", r.get("port").?);
+        try testing.expect(!std.mem.eql(u8, r.hosts[0].host.?, "sys"));
+        // And a system file without the group does not turn a found service into a missing one.
+        const other: Scripted = .{
+            .vars = &.{ .{ "PGSERVICEFILE", "/s.conf" }, .{ "PGSYSCONFDIR", "/etc/x" } },
+            .files = &.{ .{ "/s.conf", "[svc]\nport=7\n" }, .{ "/etc/x/pg_service.conf", "[else]\nhost=sys\n" } },
+        };
+        var r2 = try resolveStr("service=svc", &other);
+        defer r2.deinit();
+        try testing.expectEqualStrings("7", r2.get("port").?);
+    }
+    {
+        // No PGSYSCONFDIR: the directory libpq was built with.
+        const sc: Scripted = .{ .files = &.{.{ "/etc/postgresql-common/pg_service.conf", "[svc]\nport=9\n" }} };
+        var env = sc.environment("u");
+        env.sysconfdir = "/etc/postgresql-common";
+        var r = try resolveEnv("service=svc", env, null);
+        defer r.deinit();
+        try testing.expectEqualStrings("9", r.get("port").?);
+    }
+}
+
+test "service file: a group header is exactly [name]; comments inside a group are skipped" {
+    const Case = struct { file: []const u8, want: ?[]const u8 };
+    for ([_]Case{
+        .{ .file = "[svc\nport=7\n", .want = null },
+        .{ .file = "[svcx]\nport=7\n", .want = null },
+        .{ .file = "[sv]\nport=7\n", .want = null },
+        .{ .file = "[svc]\n# a note\nport=7\n", .want = "7" },
+    }) |c| {
+        const sc: Scripted = .{ .vars = &.{.{ "PGSERVICEFILE", "/s.conf" }}, .files = &.{.{ "/s.conf", c.file }} };
+        if (c.want) |w| {
+            var r = try resolveStr("service=svc", &sc);
+            defer r.deinit();
+            try testing.expectEqualStrings(w, r.get("port").?);
+        } else try testing.expectError(error.ServiceNotFound, resolveStr("service=svc", &sc));
+    }
+}
+
+test "service file: a line of 1023 bytes with its newline is too long (fgets' buffer), 1022 is not; the line is reported" {
+    const head = "[svc]\nport=7\n";
+    for ([_]struct { usize, bool }{ .{ 1022, true }, .{ 1023, false } }) |c| {
+        var content: [head.len + 1023]u8 = undefined;
+        @memcpy(content[0..head.len], head);
+        const line = content[head.len..][0..c[0]];
+        @memcpy(line[0..5], "host=");
+        @memset(line[5 .. line.len - 1], 'a');
+        line[line.len - 1] = '\n';
+        const sc: Scripted = .{ .vars = &.{.{ "PGSERVICEFILE", "/s.conf" }}, .files = &.{.{ "/s.conf", content[0 .. head.len + c[0]] }} };
+        var dg: Diagnostic = .{};
+        if (c[1]) {
+            var r = try resolveEnv("service=svc", sc.environment("u"), &dg);
+            r.deinit();
+        } else {
+            try testing.expectError(error.ServiceFileLineTooLong, resolveEnv("service=svc", sc.environment("u"), &dg));
+            try testing.expectEqual(@as(usize, 3), dg.line);
+        }
+    }
+    // A line without '=' is a syntax error, reported with its number.
+    const sc: Scripted = .{ .vars = &.{.{ "PGSERVICEFILE", "/s.conf" }}, .files = &.{.{ "/s.conf", "[svc]\nport=7\nbogus\n" }} };
+    var dg: Diagnostic = .{};
+    try testing.expectError(error.ServiceFileSyntax, resolveEnv("service=svc", sc.environment("u"), &dg));
+    try testing.expectEqual(@as(usize, 3), dg.line);
+}
+
+test "PGREQUIRESSL: only a value starting with 1 means require" {
+    for ([_]struct { []const u8, SslMode }{ .{ "1", .require }, .{ "1x", .require }, .{ "0", .prefer }, .{ "", .prefer }, .{ "yes", .prefer } }) |c| {
+        const sc: Scripted = .{ .vars = &.{.{ "PGREQUIRESSL", c[0] }} };
+        var r = try resolveStr("host=h", &sc);
+        defer r.deinit();
+        try testing.expectEqual(c[1], r.ssl_mode);
+    }
+}
+
+test "values taken from the environment are copied into the result" {
+    var port_buf = "6543".*;
+    const sc: Scripted = .{ .vars = &.{.{ "PGPORT", &port_buf }} };
+    var r = try resolveStr("host=h", &sc);
+    defer r.deinit();
+    port_buf[0] = 'X';
+    try testing.expectEqualStrings("6543", r.get("port").?);
+}
+
+test "no host at all is one host; no user name at all is NoUserName" {
+    const sc: Scripted = .{};
+    var r = try resolveStr("user=u", &sc);
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 1), r.hosts.len);
+    try testing.expectError(error.NoUserName, resolveEnv("host=h", sc.environment(null), null));
+}
+
+test "TLS version bounds: equal is a range, names compare without case" {
+    const sc: Scripted = .{};
+    var r = try resolveStr("ssl_min_protocol_version=TLSv1.2 ssl_max_protocol_version=TLSv1.2", &sc);
+    r.deinit();
+    var r2 = try resolveStr("ssl_min_protocol_version=tlsv1.2 ssl_max_protocol_version=TLSV1.3", &sc);
+    r2.deinit();
+    try testing.expectError(error.InvalidSslVersionRange, resolveStr("ssl_min_protocol_version=TLSv1.3 ssl_max_protocol_version=tlsv1.2", &sc));
+}
+
+test "scram keys: the characters are checked, not only the length" {
+    const sc: Scripted = .{};
+    var key: [44]u8 = @splat('A');
+    key[43] = '=';
+    var buf: [64]u8 = undefined;
+    var r = try resolveStr(try std.fmt.bufPrint(&buf, "scram_client_key={s}", .{key}), &sc);
+    r.deinit();
+    key[20] = '!';
+    try testing.expectError(error.InvalidScramKey, resolveStr(try std.fmt.bufPrint(&buf, "scram_client_key={s}", .{key}), &sc));
+}
+
+test "require_auth=oauth allows oauth and nothing else" {
+    const sc: Scripted = .{};
+    var r = try resolveStr("require_auth=oauth", &sc);
+    defer r.deinit();
+    try testing.expect(r.allowed_auth.contains(.oauth));
+    try testing.expect(!r.allowed_auth.contains(.none));
+    try testing.expectEqual(@as(usize, 1), r.allowed_auth.count());
+}
+
+test "client_encoding=auto: LC_ALL, then LC_CTYPE, then LANG; a modifier is dropped; UTF-8 in either spelling" {
+    const Case = struct { vars: []const [2][]const u8, want: []const u8 };
+    for ([_]Case{
+        .{ .vars = &.{.{ "LC_ALL", "en_US.UTF-8" }}, .want = "UTF8" },
+        .{ .vars = &.{ .{ "LC_ALL", "C" }, .{ "LANG", "en_US.UTF-8" } }, .want = "SQL_ASCII" },
+        .{ .vars = &.{.{ "LC_CTYPE", "de_DE.utf8" }}, .want = "UTF8" },
+        .{ .vars = &.{ .{ "LC_CTYPE", "C" }, .{ "LANG", "de_DE.UTF-8" } }, .want = "SQL_ASCII" },
+        .{ .vars = &.{.{ "LANG", "de_DE.UTF-8@euro" }}, .want = "UTF8" },
+        .{ .vars = &.{.{ "LANG", "en_US.ISO-8859-1" }}, .want = "SQL_ASCII" },
+        .{ .vars = &.{.{ "LANG", "C" }}, .want = "SQL_ASCII" },
+        .{ .vars = &.{}, .want = "SQL_ASCII" },
+    }) |c| {
+        const sc: Scripted = .{ .vars = c.vars };
+        var r = try resolveStr("host=h client_encoding=auto", &sc);
+        defer r.deinit();
+        try testing.expectEqualStrings(c.want, r.get("client_encoding").?);
+    }
+}
+
+test "passwordFromFile and its field matching: libpq's defaults, comments, wildcards and escapes" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sc: Scripted = .{};
+    const env = sc.environment("u");
+    var abstract = env;
+    abstract.default_socket_dir = "@pgsock";
+    // No host and no port: localhost and 5432.
+    try testing.expectEqualStrings("a", (try passwordFromFile(a, &env, "localhost:5432:db:user:a\n", null, null, "db", "user")).?);
+    // The default socket directory, abstract or not, stands for localhost.
+    try testing.expectEqualStrings("b", (try passwordFromFile(a, &abstract, "localhost:5432:db:user:b\n", "@pgsock", "5432", "db", "user")).?);
+    // A comment is no record, even where its text would match.
+    try testing.expect((try passwordFromFile(a, &env, "#x:5432:db:user:pw\n", "#x", "5432", "db", "user")) == null);
+    // A wildcard as the last field before an empty password.
+    try testing.expectEqualStrings("", (try passwordFromFile(a, &env, "h:5432:db:*:\n", "h", "5432", "db", "user")).?);
+    // matchField: '*' wants its ':'; an escaped ':' is no separator.
+    try testing.expect(matchField("*oo:p", "foo") == null);
+    try testing.expect(matchField("a\\:b:rest", "a") == null);
+    try testing.expectEqualStrings("rest", matchField("a\\:b:rest", "a:b").?);
+    // A password ending in a backslash keeps it.
+    try testing.expectEqualStrings("ab\\", try unescapePassword(a, "ab\\"));
+}

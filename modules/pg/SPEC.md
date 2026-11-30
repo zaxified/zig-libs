@@ -227,7 +227,9 @@ and from this collection's `x509.hostname`:
 - **SSLRequest.** Exactly one byte is read:
   - `S` starts the handshake. A byte already buffered behind it is an injection in the clear and
     is refused (CVE-2021-23222).
-  - `N` continues on the same connection with the next method.
+  - `N` continues on the same connection with the next method. A byte already buffered behind it
+    is refused too (`ProtocolViolation`): the server has nothing to say before our startup packet,
+    so it is injected. libpq does not check this; stricter on purpose.
   - `E` ends the connect without reading the text, which is not authenticated
     (CVE-2024-10977).
   - `sslnegotiation=direct` starts TLS at once and needs the server's ALPN answer
