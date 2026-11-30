@@ -2503,6 +2503,9 @@ test "target_session_attrs: a connection lost during the check query fails the c
     for ([_]Case{
         // SPEC: "a connection lost during it fails the connect".
         .{ .name = "hangup", .script = &.{ .startup, .{ .send = silent_ok }, .{ .read = 'Q' }, .hangup } },
+        // The same with a parameter kept from startup: it must be given back
+        // (leak-checked), as the attempt ends through `fail`.
+        .{ .name = "hangup, a parameter kept", .script = &.{ .startup, .{ .send = trust_ok }, .{ .read = 'Q' }, .hangup } },
         // A reply out of protocol: a lost connection to the check, not an allocation failure.
         .{ .name = "out of protocol", .script = &.{ .startup, .{ .send = silent_ok }, .{ .read = 'Q' }, .{ .send = msg('D', "\x00\x01\x00\x00\x00\x011") }, .hangup } },
     }) |case| {
