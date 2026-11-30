@@ -337,7 +337,6 @@ test "options refused before connecting" {
     defer threaded.deinit();
     const io = threaded.io();
     var d: conn.Diagnostic = .{};
-    try testing.expectError(error.TargetSessionAttrsUnsupported, connectTo(io, "host=127.0.0.1 target_session_attrs=read-write", &d));
     try testing.expectError(error.GssEncryptionRequired, connectTo(io, "host=127.0.0.1 gssencmode=require", &d));
     try testing.expectError(error.InvalidConnectTimeout, connectTo(io, "host=127.0.0.1 connect_timeout=soon", &d));
 }
@@ -624,4 +623,111 @@ test "a reply out of protocol breaks the connection" {
     try testing.expect(c.broken);
     c.close();
     finishQueries(&f);
+}
+
+// ── target_session_attrs ─────────────────────────────────────────────────────
+
+inline fn serverOk(comptime hot_standby: ?[]const u8, comptime read_only: ?[]const u8) []const u8 {
+    comptime {
+        var out: []const u8 = msg('R', "\x00\x00\x00\x00");
+        if (hot_standby) |v| out = out ++ msg('S', "in_hot_standby\x00" ++ v ++ "\x00");
+        if (read_only) |v| out = out ++ msg('S', "default_transaction_read_only\x00" ++ v ++ "\x00");
+        return out ++ msg('K', "\x00\x00\x30\x39\x01\x02\x03\x04") ++ msg('Z', "I");
+    }
+}
+
+const standby_ok = serverOk("on", "off");
+const primary_ok = serverOk("off", "off");
+const readonly_ok = serverOk("off", "on");
+/// A server too old to report the two, answering the check query.
+const silent_ok = serverOk(null, null);
+
+/// Connects to a standby (A) and a primary (B) with `attrs`; returns which
+/// host answered, or the error. A rejected server gets Terminate.
+fn twoServers(io: std.Io, a_script: []const []const Step, b_script: []const []const Step, comptime attrs: []const u8) !struct { anyerror!usize, Fake, Fake } {
+    var a: Fake = undefined;
+    try a.start(io, a_script);
+    var b: Fake = undefined;
+    try b.start(io, b_script);
+    var buf: [192]u8 = undefined;
+    var d: conn.Diagnostic = .{};
+    const got = connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1,127.0.0.1 port={d},{d} sslmode=disable target_session_attrs=" ++ attrs, .{ a.port(), b.port() }), &d);
+    var which: anyerror!usize = undefined;
+    if (got) |c| {
+        which = c.host_index;
+        c.close();
+    } else |e| which = e;
+    a.finish();
+    b.finish();
+    return .{ which, a, b };
+}
+
+test "target_session_attrs from ParameterStatus: the wrong server is closed politely, the next host taken" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const rejected: []const Step = &.{ .startup, .{ .send = standby_ok }, .{ .read = 'X' } };
+    const standby: []const Step = &.{ .startup, .{ .send = standby_ok } };
+    const primary: []const Step = &.{ .startup, .{ .send = primary_ok } };
+    {
+        const which, const a, _ = try twoServers(io, &.{rejected}, &.{primary}, "primary");
+        try testing.expectEqual(@as(usize, 1), try which);
+        try testing.expectEqual(@as(usize, 1), a.seen[0].reads); // the Terminate
+    }
+    {
+        const which, _, const b = try twoServers(io, &.{standby}, &.{}, "standby");
+        try testing.expectEqual(@as(usize, 0), try which);
+        try testing.expectEqual(@as(usize, 0), b.accepted);
+    }
+    {
+        const which, _, _ = try twoServers(io, &.{rejected}, &.{primary}, "read-write");
+        try testing.expectEqual(@as(usize, 1), try which);
+    }
+    {
+        const which, _, _ = try twoServers(io, &.{standby}, &.{}, "read-only");
+        try testing.expectEqual(@as(usize, 0), try which);
+    }
+    {
+        // Two primaries and standby: no host fits.
+        const which, _, _ = try twoServers(io, &.{&.{ .startup, .{ .send = primary_ok }, .{ .read = 'X' } }}, &.{&.{ .startup, .{ .send = primary_ok }, .{ .read = 'X' } }}, "standby");
+        try testing.expectError(error.TargetSessionAttrsNotMet, which);
+    }
+    {
+        // prefer-standby: no standby on the first pass, the first host on the second.
+        const which, const a, _ = try twoServers(io, &.{
+            &.{ .startup, .{ .send = primary_ok }, .{ .read = 'X' } },
+            &.{ .startup, .{ .send = primary_ok } },
+        }, &.{&.{ .startup, .{ .send = primary_ok }, .{ .read = 'X' } }}, "prefer-standby");
+        try testing.expectEqual(@as(usize, 0), try which);
+        try testing.expectEqual(@as(usize, 2), a.accepted);
+    }
+    {
+        // default_transaction_read_only alone makes a session read-only.
+        const which, _, _ = try twoServers(io, &.{&.{ .startup, .{ .send = readonly_ok }, .{ .read = 'X' } }}, &.{primary}, "read-write");
+        try testing.expectEqual(@as(usize, 1), try which);
+    }
+}
+
+const rd_text = "\x00\x01" ++ "transaction_read_only\x00" ++ "\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x19" ++ "\xff\xff" ++ "\xff\xff\xff\xff" ++ "\x00\x00";
+
+test "target_session_attrs without the parameters: SHOW transaction_read_only, pg_is_in_recovery(); a failed check moves on" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const answer_on = msg('T', rd_text) ++ msg('D', "\x00\x01\x00\x00\x00\x02on") ++ msg('C', "SHOW\x00") ++ msg('Z', "I");
+    const answer_t = msg('T', rd_text) ++ msg('D', "\x00\x01\x00\x00\x00\x01t") ++ msg('C', "SELECT 1\x00") ++ msg('Z', "I");
+    {
+        const which, _, _ = try twoServers(io, &.{&.{ .startup, .{ .send = silent_ok }, .{ .read = 'Q' }, .{ .send = answer_on } }}, &.{}, "read-only");
+        try testing.expectEqual(@as(usize, 0), try which);
+    }
+    {
+        const which, _, _ = try twoServers(io, &.{&.{ .startup, .{ .send = silent_ok }, .{ .read = 'Q' }, .{ .send = answer_t }, .{ .read = 'X' } }}, &.{&.{ .startup, .{ .send = primary_ok } }}, "primary");
+        try testing.expectEqual(@as(usize, 1), try which);
+    }
+    {
+        // The check query fails: that server is rejected.
+        const err = msg('E', "SERROR\x00C42883\x00Mno such function\x00\x00") ++ msg('Z', "I");
+        const which, _, _ = try twoServers(io, &.{&.{ .startup, .{ .send = silent_ok }, .{ .read = 'Q' }, .{ .send = err }, .{ .read = 'X' } }}, &.{&.{ .startup, .{ .send = standby_ok } }}, "standby");
+        try testing.expectEqual(@as(usize, 1), try which);
+    }
 }

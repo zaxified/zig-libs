@@ -81,6 +81,7 @@ const tlsname_verdicts = "modules/pg/src/testdata/tlsname_libpq.txt";
 const tls_fixtures = "modules/pg/src/testdata/tls";
 const tls_verdicts = "modules/pg/src/testdata/tls_libpq.txt";
 const query_verdicts = "modules/pg/src/testdata/query_libpq.txt";
+const target_verdicts = "modules/pg/src/testdata/target_libpq.txt";
 
 const Auth = enum {
     trust,
@@ -333,6 +334,31 @@ pub fn main(init: std.process.Init) !u8 {
             bad += 1;
         }
         std.debug.print("interop-pg: query differential: {d} results, {d} differ\n", .{ n, mismatches });
+    }
+
+    std.debug.print("interop-pg: step target_session_attrs (primary, standby, read-only)\n", .{});
+    {
+        var recorded: std.Io.Writer.Allocating = .init(gpa);
+        defer recorded.deinit();
+        const n, const mismatches = try targetDifferential(gpa, io, env, mount, &recorded.writer);
+        if (mismatches != 0) {
+            std.debug.print("FAIL: {d} of {d} target_session_attrs outcomes differ from libpq\n", .{ mismatches, n });
+            bad += 1;
+        }
+        if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_verdicts, .data = recorded.written() });
+            std.debug.print("interop-pg: wrote {s} ({d} outcomes)\n", .{ target_verdicts, n });
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, target_verdicts, gpa, .limited(1 << 20))) |committed| {
+            defer gpa.free(committed);
+            if (!std.mem.eql(u8, committed, recorded.written())) {
+                std.debug.print("FAIL: {s} differs from libpq's live outcomes — run with --capture and review\n", .{target_verdicts});
+                bad += 1;
+            }
+        } else |e| {
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ target_verdicts, @errorName(e) });
+            bad += 1;
+        }
+        std.debug.print("interop-pg: target_session_attrs: {d} outcomes, {d} differ\n", .{ n, mismatches });
     }
 
     var session_messages: usize = 0;
@@ -1844,6 +1870,111 @@ fn queryDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process
     if (ol.next()) |extra| if (extra.len != 0) {
         mismatches += 1;
         std.debug.print("FAIL: ours printed more lines than libpq\n", .{});
+    };
+    return .{ n, mismatches };
+}
+
+// ── target_session_attrs: a primary, its hot standby, a read-only primary ────
+
+/// A hot standby of the primary on `primary_port`: a base backup with
+/// standby.signal (`pg_basebackup -R`), run as the image's postgres user.
+fn startStandby(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, primary_port: u16) !struct { u16, []const u8 } {
+    const port = try Server.freePort(io);
+    const start = try std.fmt.allocPrint(a, "mkdir -p /tmp/sb && chown postgres /tmp/sb && chmod 700 /tmp/sb && " ++
+        "gosu postgres pg_basebackup -h 127.0.0.1 -p {d} -U postgres -D /tmp/sb -R -X stream && " ++
+        "exec gosu postgres postgres -D /tmp/sb -c port={d} -c listen_addresses=127.0.0.1", .{ primary_port, port });
+    const raw_id = try run(a, io, env, &.{ "podman", "run", "-d", "--rm", "--network", "host", "--entrypoint", "sh", image, "-c", start });
+    const id = std.mem.trim(u8, raw_id, " \n");
+    errdefer Server.kill(a, io, env, id);
+    for (0..300) |_| {
+        if (Server.ready(a, io, port)) return .{ port, id };
+        try io.sleep(.fromMilliseconds(200), .awake);
+    }
+    return error.StandbyNotReady;
+}
+
+const target_attrs = [_][]const u8{ "any", "read-write", "read-only", "primary", "standby", "prefer-standby" };
+/// P: primary, S: its standby, R: a primary whose sessions are read-only.
+const target_hosts = [_][]const u8{ "P", "S", "R", "PS", "SP", "RP", "PR", "SR", "RS", "RSP", "PP" };
+
+fn targetDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, oracle_mount: []const u8, recorded: *std.Io.Writer) !struct { usize, usize } {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var primary = try Server.start(gpa, io, env, .trust);
+    defer primary.stop(gpa, io, env);
+    var ro = try Server.start(gpa, io, env, .trust);
+    defer ro.stop(gpa, io, env);
+    a.free(try adminQuery(a, io, ro.port, "ALTER SYSTEM SET default_transaction_read_only = on"));
+    a.free(try adminQuery(a, io, ro.port, "SELECT pg_reload_conf()"));
+    for (0..100) |_| {
+        const v = try adminQuery(a, io, ro.port, "SHOW default_transaction_read_only");
+        if (std.mem.eql(u8, v, "on")) break;
+        try io.sleep(.fromMilliseconds(100), .awake);
+    } else return error.ConfigurationNotReloaded;
+    const standby_port, const standby_id = try startStandby(a, io, env, primary.port);
+    defer Server.kill(gpa, io, env, standby_id);
+
+    var cases: std.ArrayList([]const u8) = .empty;
+    for (target_hosts) |hosts| for (target_attrs) |attrs| {
+        var hl: std.ArrayList(u8) = .empty;
+        var pl: std.ArrayList(u8) = .empty;
+        for (hosts, 0..) |h, i| {
+            if (i != 0) {
+                try hl.append(a, ',');
+                try pl.append(a, ',');
+            }
+            try hl.appendSlice(a, "127.0.0.1");
+            try pl.print(a, "{d}", .{switch (h) {
+                'P' => primary.port,
+                'S' => standby_port,
+                else => ro.port,
+            }});
+        }
+        try cases.append(a, try std.fmt.allocPrint(a, "host={s} port={s} user=postgres dbname=postgres sslmode=disable connect_timeout=10 target_session_attrs={s}", .{ hl.items, pl.items, attrs }));
+    };
+    var inputs: std.Io.Writer.Allocating = .init(a);
+    for (cases.items) |ci| try inputs.writer.print("{x}\n", .{ci});
+    const work = work_dir ++ "/target";
+    try std.Io.Dir.cwd().createDirPath(io, work);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work ++ "/in.hex", .data = inputs.written() });
+    const work_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, work, a);
+    const out = try run(a, io, env, &.{
+        "podman", "run",        "--rm", "--network",                                            "host", "--security-opt", "label=disable", "--entrypoint", "/pgoracle",
+        "-v",     oracle_mount, "-v",   try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), image,  "target",         "/work/in.hex",
+    });
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    var n: usize = 0;
+    var mismatches: usize = 0;
+    var case_i: usize = 0;
+    for (target_hosts) |hosts| for (target_attrs) |attrs| {
+        const ci = cases.items[case_i];
+        case_i += 1;
+        const line = lines.next() orelse return error.OracleShort;
+        // The port as the role it plays, so the record does not depend on
+        // which free ports this run got.
+        const role = struct {
+            fn of(p: []const u8, pp: u16, sp: u16, rp: u16) []const u8 {
+                const v = std.fmt.parseInt(u16, p, 10) catch return "?";
+                return if (v == pp) "P" else if (v == sp) "S" else if (v == rp) "R" else "?";
+            }
+        };
+        const libpq = if (std.mem.startsWith(u8, line, "OK\t")) role.of(line[3..], primary.port, standby_port, ro.port) else "ERR";
+        const ours: []const u8 = blk: {
+            var p = try pg.conninfo.parse(gpa, ci);
+            defer p.deinit();
+            var r = try pg.config.resolve(gpa, &p, .none, null);
+            defer r.deinit();
+            const c = pg.conn.connect(gpa, io, &r, .{}, null) catch break :blk "ERR";
+            defer c.close();
+            break :blk role.of(r.hosts[c.host_index].port.?, primary.port, standby_port, ro.port);
+        };
+        try recorded.print("{s}\t{s}\t{s}\n", .{ hosts, attrs, libpq });
+        n += 1;
+        if (!std.mem.eql(u8, libpq, ours)) {
+            mismatches += 1;
+            std.debug.print("FAIL: target_session_attrs={s} hosts={s}: libpq {s}, ours {s}\n", .{ attrs, hosts, libpq, ours });
+        }
     };
     return .{ n, mismatches };
 }

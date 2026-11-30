@@ -50,7 +50,10 @@
 //! - SCRAM-SHA-256-PLUS over TLS (`channel_binding`), bound to the server
 //!   certificate's `tls-server-end-point` hash.
 //!
-//! Not here yet (SPEC.md, Backlog): `target_session_attrs` other than `any`, `requirepeer`, TCP keepalives,
+//! - `target_session_attrs` as libpq's CONNECTION_CHECK_TARGET decides it,
+//!   with the second pass of `prefer-standby`.
+//!
+//! Not here yet (SPEC.md, Backlog): `requirepeer`, TCP keepalives,
 //! and `connect_timeout` (checked, not enforced: libpq bounds each address's
 //! whole attempt, which needs the per-operation timeouts).
 
@@ -213,8 +216,8 @@ pub const Error = Allocator.Error || std.Io.Cancelable || error{
     /// `gssencmode=require`: GSSAPI encryption needs a `GssProvider`, which
     /// is not wired in (SPEC.md).
     GssEncryptionRequired,
-    /// `target_session_attrs` other than `any` (not done yet).
-    TargetSessionAttrsUnsupported,
+    /// No host is the kind of server `target_session_attrs` asks for.
+    TargetSessionAttrsNotMet,
     /// `requirepeer` on a Unix socket (not done yet).
     RequirePeerUnsupported,
     /// The system has no secure random source.
@@ -599,11 +602,7 @@ pub const Conn = struct {
 
     /// Sends Terminate (and TLS close_notify), closes, frees.
     pub fn close(c: *Conn) void {
-        if (c.stream != null and !c.broken) {
-            wire.writeTerminate(c.writer()) catch {};
-            if (c.tls) |*t| t.end() catch {};
-            c.flush() catch {};
-        }
+        c.terminate();
         c.dropConnection();
         c.freeSession();
         for (c.notifications.items) |*n| n.deinit(c.gpa);
@@ -612,6 +611,13 @@ pub const Conn = struct {
         const gpa = c.gpa;
         gpa.free(c.slab);
         gpa.destroy(c);
+    }
+
+    fn terminate(c: *Conn) void {
+        if (c.stream == null or c.broken) return;
+        wire.writeTerminate(c.writer()) catch {};
+        if (c.tls) |*t| t.end() catch {};
+        c.flush() catch {};
     }
 
     fn dropConnection(c: *Conn) void {
@@ -636,6 +642,8 @@ pub const Conn = struct {
         c.stream = stream;
         c.cert_requested = false;
         c.cert_sent = false;
+        c.broken = false;
+        c.in_copy = false;
         var off: usize = 0;
         c.sock_r = stream.reader(c.io, c.slab[off..][0..sock_read_len]);
         off += sock_read_len;
@@ -987,7 +995,6 @@ pub fn connect(gpa: Allocator, io: std.Io, r: *const config.Resolved, options: O
     var d_local: Diagnostic = .{};
     const d = diag orelse &d_local;
     d.* = .{};
-    if (r.target_session_attrs != .any) return error.TargetSessionAttrsUnsupported;
     if (r.gss_enc_mode == .require) return error.GssEncryptionRequired;
     // Checked as libpq checks it; not enforced yet (SPEC.md, Backlog).
     _ = try connectTimeout(r);
@@ -1006,6 +1013,24 @@ pub fn connect(gpa: Allocator, io: std.Io, r: *const config.Resolved, options: O
     if (r.load_balance_hosts == .random) shuffle(io, usize, order);
 
     var last: Error = error.ConnectionFailed;
+    // prefer-standby: a second pass over every host takes any server when
+    // the first found no standby (libpq's SERVER_TYPE_PREFER_STANDBY_PASS2).
+    var target = r.target_session_attrs;
+    pass: while (true) {
+        try onePass(c, r, options, &tls, order, target, d, &last) orelse {
+            if (target == .prefer_standby and r.hosts.len > 0) {
+                target = .any;
+                continue :pass;
+            }
+            return last;
+        };
+        return c;
+    }
+}
+
+/// One pass over the hosts; null when none took the connection.
+fn onePass(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, order: []const usize, target: config.TargetSessionAttrs, d: *Diagnostic, last: *Error) Error!?void {
+    const io = c.io;
     for (order) |hi| {
         d.host_index = hi;
         const h = r.hosts[hi];
@@ -1017,17 +1042,21 @@ pub fn connect(gpa: Allocator, io: std.Io, r: *const config.Resolved, options: O
         addrs.resolve(io, h, port) catch continue;
         if (r.load_balance_hosts == .random) shuffle(io, net.IpAddress, addrs.ip[0..addrs.len]);
         for (0..addrs.count()) |ai| {
-            switch (try attempt(c, r, options, &tls, hi, addrs.get(ai), d)) {
-                .ready => return c,
-                .next_address => last = error.ConnectionFailed,
+            switch (try attempt(c, r, options, tls, hi, addrs.get(ai), target, d)) {
+                .ready => return {},
+                .next_address => last.* = error.ConnectionFailed,
                 .next_host => {
-                    last = error.ServerError;
+                    last.* = error.ServerError;
+                    break;
+                },
+                .wrong_server => {
+                    last.* = error.TargetSessionAttrsNotMet;
                     break;
                 },
             }
         }
     }
-    return last;
+    return null;
 }
 
 const Address = union(enum) {
@@ -1094,11 +1123,11 @@ const AddressList = struct {
     }
 };
 
-const Outcome = enum { ready, next_address, next_host };
+const Outcome = enum { ready, next_address, next_host, wrong_server };
 
 /// One address: the encryption methods in libpq's order, reconnecting where
 /// libpq does.
-fn attempt(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, hi: usize, addr: Address, d: *Diagnostic) Error!Outcome {
+fn attempt(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, hi: usize, addr: Address, target: config.TargetSessionAttrs, d: *Diagnostic) Error!Outcome {
     const io = c.io;
     var methods = Methods.init(r.ssl_mode, addr == .unix);
     if (addr == .unix and nonEmpty(r.get("requirepeer")) != null) return error.RequirePeerUnsupported;
@@ -1141,9 +1170,17 @@ fn attempt(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, hi:
         }
         switch (try runStartup(c, r, options, hi, d)) {
             .ready => {
+                c.max_message_len = options.max_message_len;
+                if (!try checkTarget(c, target)) {
+                    // libpq closes politely and tries the next host (not
+                    // the next address of this one).
+                    c.terminate();
+                    c.dropConnection();
+                    c.freeSession();
+                    return .wrong_server;
+                }
                 c.host_index = hi;
                 c.notice_handler = options.notice_handler;
-                c.max_message_len = options.max_message_len;
                 return .ready;
             },
             .cannot_connect_now => {
@@ -1294,6 +1331,55 @@ fn handshake(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, h
     }
     const certs = c.tls_info.peerCertificates();
     if (certs.len > 0) c.peer_certificate = try c.gpa.dupe(u8, certs[0]);
+}
+
+/// libpq's CONNECTION_CHECK_TARGET: whether this server is the kind
+/// `target_session_attrs` asks for. From ParameterStatus when the server
+/// reported `default_transaction_read_only` and `in_hot_standby` (14+), else
+/// by asking (`SHOW transaction_read_only`, `pg_is_in_recovery()`). A query
+/// that does not answer with one row rejects the server; a failed connection
+/// fails the connect.
+fn checkTarget(c: *Conn, target: config.TargetSessionAttrs) Error!bool {
+    switch (target) {
+        .any => return true,
+        .read_write, .read_only => {
+            var ro = boolParameter(c, "default_transaction_read_only");
+            var hs = boolParameter(c, "in_hot_standby");
+            if (ro == null or hs == null) {
+                // "on" proves one of the two; for the test, both.
+                const on = (try askOne(c, "SHOW transaction_read_only", "on")) orelse return false;
+                ro = on;
+                hs = on;
+            }
+            const read_only = ro.? or hs.?;
+            return if (target == .read_write) !read_only else read_only;
+        },
+        .primary, .standby, .prefer_standby => {
+            const hs = boolParameter(c, "in_hot_standby") orelse
+                (try askOne(c, "SELECT pg_catalog.pg_is_in_recovery()", "t")) orelse return false;
+            return if (target == .primary) !hs else hs;
+        },
+    }
+}
+
+/// A ParameterStatus as libpq reads these two: "on" is yes, anything else no.
+fn boolParameter(c: *const Conn, name: []const u8) ?bool {
+    const v = c.parameter(name) orelse return null;
+    return std.mem.eql(u8, v, "on");
+}
+
+/// One query that must answer one row; whether its value starts with
+/// `yes`, null when it did not answer so.
+fn askOne(c: *Conn, sql: []const u8, yes: []const u8) Error!?bool {
+    var res = c.exec(sql) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ConnectionLost,
+    };
+    defer res.deinit();
+    if (c.broken) return error.ConnectionLost;
+    if (res.status != .tuples_ok or res.ntuples != 1 or res.fields.len == 0) return null;
+    const v = res.value(0, 0) orelse return false;
+    return std.mem.startsWith(u8, v, yes);
 }
 
 const StartupOutcome = enum { ready, refused, cannot_connect_now };

@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — `target_session_attrs` (any, read-write, read-only, primary, standby,
+  prefer-standby), as libpq's CONNECTION_CHECK_TARGET decides it.
+  - The server's kind comes from ParameterStatus, else from `SHOW transaction_read_only` /
+    `pg_is_in_recovery()`.
+  - The wrong server is closed with Terminate and the next host tried; prefer-standby makes a
+    second pass.
+  - New error `TargetSessionAttrsNotMet` replaces `TargetSessionAttrsUnsupported`.
+  - Live: a primary, its hot standby and a read-only primary, 66 outcomes against libpq's
+    PQport, 0 differences (`src/testdata/target_libpq.txt`). 8 mutants killed.
+
 - **2026-11-30** — Queries, with libpq's results.
   - Calls: `conn.Conn.exec` (PQexec), `execParams`, `prepare`, `execPrepared`,
     `describePrepared` / `describePortal`, `closePrepared` / `closePortal`.

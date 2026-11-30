@@ -294,7 +294,7 @@ pub const options = [_]Entry{
     .{ .name = "gsslib", .status = p1 },
     .{ .name = "gssdelegation", .status = p1 },
     .{ .name = "replication", .status = p2 },
-    .{ .name = "target_session_attrs", .status = p1 },
+    .{ .name = "target_session_attrs", .status = .{ .done = "conn.connect (CONNECTION_CHECK_TARGET)" } },
     .{ .name = "load_balance_hosts", .status = .{ .done = "conn.connect" } },
     .{ .name = "scram_client_key", .status = p2 },
     .{ .name = "scram_server_key", .status = p2 },

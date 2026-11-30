@@ -32,6 +32,8 @@
 //!                                 container can do, still counts as `OK`)
 //!     pgoracle connect <file>     for each hex-encoded connection string: PQconnectdb's
 //!                                 outcome, `OK\t<PQsslInUse>` or `ERR\t<hex error message>`
+//!     pgoracle target <file>      for each hex-encoded connection string: `OK\t<PQport>`
+//!                                 (the host it settled on) or `ERR`
 //!     pgoracle exec <file>        a query script (`query_script.zig`) through libpq, one
 //!                                 summary line per operation
 //!     pgoracle exports [path]     the defined global functions and objects in libpq's
@@ -185,6 +187,27 @@ pub fn main(init: std.process.Init) !u8 {
                     const msg = if (errmsg(conn)) |m| std.mem.span(m) else "";
                     try out.print("ERR\t{x}\n", .{msg});
                 }
+            }
+        } else if (std.mem.eql(u8, cmd, "target")) {
+            const path = args.next() orelse return usage();
+            const Conn = opaque {};
+            const connectdb = lib.lookup(*const fn ([*:0]const u8) callconv(.c) ?*Conn, "PQconnectdb") orelse return missing("PQconnectdb");
+            const status = lib.lookup(*const fn (?*Conn) callconv(.c) c_int, "PQstatus") orelse return missing("PQstatus");
+            const finish = lib.lookup(*const fn (?*Conn) callconv(.c) void, "PQfinish") orelse return missing("PQfinish");
+            const port = lib.lookup(*const fn (?*Conn) callconv(.c) ?[*:0]const u8, "PQport") orelse return missing("PQport");
+            const data = try std.Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .limited(1 << 20));
+            defer init.gpa.free(data);
+            const body = if (std.mem.endsWith(u8, data, "\n")) data[0 .. data.len - 1] else data;
+            var lines = std.mem.splitScalar(u8, body, '\n');
+            while (lines.next()) |hex| {
+                const raw = try init.gpa.allocSentinel(u8, hex.len / 2, 0);
+                defer init.gpa.free(raw);
+                _ = try std.fmt.hexToBytes(raw, hex);
+                const conn = connectdb(raw.ptr);
+                defer finish(conn);
+                if (status(conn) == 0) {
+                    try out.print("OK\t{s}\n", .{if (port(conn)) |p| std.mem.span(p) else ""});
+                } else try out.writeAll("ERR\n");
             }
         } else if (std.mem.eql(u8, cmd, "exec")) {
             const path = args.next() orelse return usage();

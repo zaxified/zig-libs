@@ -271,6 +271,18 @@ and from this collection's `x509.hostname`:
   Go, logs only the four traffic secrets, which decrypt the session.
 - **Versions.** TLS 1.2 and 1.3. A minimum below 1.2 is raised to 1.2; a maximum below 1.2 cannot
   connect (there is nothing older in `tlsclient`).
+- **`target_session_attrs`**, as libpq's CONNECTION_CHECK_TARGET decides it, after startup:
+  - `read-write` / `read-only` read `default_transaction_read_only` and `in_hot_standby` from
+    ParameterStatus (reported since PostgreSQL 14), else ask `SHOW transaction_read_only`;
+  - `primary` / `standby` / `prefer-standby` read `in_hot_standby`, else ask
+    `pg_catalog.pg_is_in_recovery()`;
+  - a server of the wrong kind gets Terminate, and the next host is tried (not the next
+    address);
+  - a check query that does not answer one row rejects the server; a connection lost during
+    it fails the connect;
+  - `prefer-standby` makes a second pass over all hosts, taking any server, when the first
+    found no standby;
+  - libpq's assumption for servers before 9.0 (no standby) is historical and not ported.
 - **Startup packet**, as libpq builds it: user, database, replication, options,
   application_name (else fallback_application_name), client_encoding, then `PGDATESTYLE`,
   `PGTZ`, `PGGEQO` unless `default`.
@@ -427,6 +439,15 @@ libpq checks. libpq's outcomes are recorded in
 `src/testdata/tls_libpq.txt` and checked against the live run. They cannot be replayed without a
 server; the hermetic suite covers the negotiation with scripted servers instead.
 
+**`target_session_attrs`, live.** Three servers run:
+- a primary;
+- its hot standby (`pg_basebackup -R`);
+- a primary whose sessions are read-only (`default_transaction_read_only`).
+
+11 host lists over them × the 6 values: 66 outcomes. The host connected to (or a failure) is
+compared with libpq's PQport, recorded by role in `src/testdata/target_libpq.txt`. 0
+differences.
+
 **Queries, live: the query differential.** One script (`tools/query_script.zig`) runs on
 PostgreSQL 19.0 twice: through libpq (`pgoracle exec`) and through `conn`. Both print one
 summary per operation with the same formatting code: status, columns, parameter types,
@@ -574,6 +595,9 @@ sessions to come.
     a CRL, a missing file beside a directory) and `checkCrls` (covered, revoked, expired, another
     CA's only, none);
   - in-memory credentials winning over the files, `Environment.none`;
+- `target_session_attrs` against scripted primaries and standbys: from ParameterStatus, from
+  the check queries, a failing check query, the wrong server closed with Terminate, no host
+  fitting, prefer-standby's second pass;
 - queries: the collector (rows and NULLs, several statements, an error dropping rows, empty
   query, prepare, describe with and without columns, close, COPY, violations, the tag rules,
   `fieldNumber`, allocation failure); over a scripted server: notices, NOTIFY, ParameterStatus,
@@ -600,6 +624,7 @@ Mutants on the connection guards (2026-11-30, schemata): 11 ran, 10 KILLED and 1
   authentication request's body.
 - One mutant first SURVIVED: hosts shuffled without `load_balance_hosts=random`. The
   "tried in the configured order" test now kills it.
+- A sixth run on `target_session_attrs` (2026-11-30): 8 mutants, all KILLED.
 - A fifth run on queries (2026-11-30): 23 mutants. 13 were KILLED at once (2 by HANG); the 9
   survivors asked for 5 new tests (the 63-byte tag, `INSERT 12x 1`, one result per completion,
   a second ParameterDescription, rows in a describe) and for a real `errored` flag in place of
@@ -675,8 +700,6 @@ Planned, in this order (phase 1 aims at grade 3):
     std's `Io.Threaded` panics on a connect timeout ("TODO implement netConnectIpPosix with
     timeout"), so the bound has to cancel the attempt from outside, as `http`'s `runBounded`
     does. This comes with the per-operation timeouts.
-  - `target_session_attrs` other than `any` (refused today with
-    `error.TargetSessionAttrsUnsupported`);
   - `requirepeer` (refused today);
   - TCP_NODELAY and keepalives;
   - PQconnectStart/PQconnectPoll (non-blocking).
