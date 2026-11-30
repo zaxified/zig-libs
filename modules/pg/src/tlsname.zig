@@ -62,8 +62,10 @@ pub fn verify(leaf_der: []const u8, host: []const u8) Error!void {
         }
     }
     if (check_cn) {
+        // The FIRST commonName, as libpq takes it (std's `commonName` keeps
+        // the last one; a review finding, 2026-11-30).
         const parsed = std.crypto.Certificate.parse(cert) catch return error.InvalidCertificate;
-        const cn = parsed.commonName();
+        const cn = (x509.names.nameAttribute(parsed.subject(), &x509.names.oid_common_name) catch return error.InvalidCertificate) orelse "";
         if (cn.len > 0 and try nameMatches(cn, host)) return;
     }
     return error.HostNameMismatch;
@@ -242,7 +244,7 @@ test "the pinned libpq's verify-full verdicts against a real TLS server are ours
     // `<fixture>\t<hex host>\t<OK|ERR>`, libpq connecting with sslmode=verify-full
     // to PostgreSQL 19.0 presenting that fixture's certificate.
     const recorded = @embedFile("testdata/tlsname_libpq.txt");
-    const names = [_][]const u8{ "san_dns", "san_ip", "cn_only", "cn_wild", "dns_san_ip_cn", "ip_san_name_cn" };
+    const names = [_][]const u8{ "san_dns", "san_ip", "cn_only", "cn_wild", "dns_san_ip_cn", "ip_san_name_cn", "cn_two" };
     var n: usize = 0;
     var lines = std.mem.splitScalar(u8, recorded, '\n');
     var host_buf: [256]u8 = undefined;

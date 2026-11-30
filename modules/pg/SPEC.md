@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation none · src ?
+**Audit:** review 2026-11-30 (independent adversarial review of the logic security: TLS downgrade, authentication policy, SCRAM, certificate checks, protocol confusion, cancel, connection string and files, secret exposure; no critical or high finding; four low ones — verify-full took the last commonName where libpq takes the first, in-memory CRLs were ignored with the system root store, the permission checks fail open without `statFn` (now documented), the buffers were freed unwiped — fixed; seven informational ones recorded in SPEC, Verification) · mutation none · src ?
 
 **Hardening:** fuzz 2026-11-30 (deterministic driver, PG_FUZZ: `pg-startup` 160,000 runs over the recorded cleartext, MD5 and SCRAM sessions, damaged — a SCRAM session gets in only with every authentication message intact; `pg-replies` 1,600,000 runs of generated reply streams for random commands, one at a time and pipelined, damaged or a message dropped — the genuine stream answers every command with its results; `pg-conninfo` 1,600,000 connection strings with damaged password and service files; `pg-message` 1,600,000 error texts; reach 100 %, every outcome label hit; 8 jobs, 37 s, clean. The first runs found the overflow of a server's absurd error position, also found by the sweep. Harness check by planted mutants: a skipped server-signature check, a sync popped by an error at the sync point, a frame length under 4, a DataRow of the wrong width, an abort that swallows the sync — all 5 found within 20,000 seeds, after two misses asked for an error at the sync point, a wrong-width row and a result-shape oracle) · ct 2026-11-30 (ctgrind: `scram` PBKDF2, keys, proof and the server-signature check with the password tainted, `md5` the MD5 response; in-file 0 for both, the proof, the MD5 response and the verdict declassified where they go on the wire or are the call's answer; found and fixed: the MD5 inner digest — password-equivalent — went through std's table hex; positive control: a branch on the verdict and std's hex add 1 and 2 contexts) · panic 2026-11-30 (independent sweep of every pub entry point: a server's position of 20+ digits overflowed the error cursor; malformed root certificates reached std's parser; an announced 1 GiB message was allocated from its header; endless ParameterStatus names, startup messages and unread NOTIFYs grew without bound, now capped (256 names, 10,000 startup messages, 65,536 NOTIFYs with the oldest dropped and counted); a password file was read once per host; a lookup with over 256 addresses deadlocked; a 65–82 kB message over TLS stalled `consumeInput`; a Bind over 2 GiB left a Parse half sent; caller-contract asserts → checked panics or totals (`Result.value` out of range is null, as PQgetvalue's NULL), a hand-made cancel token and a year-plus wait are checked)
 
@@ -799,6 +799,34 @@ Mutants on the connection guards (2026-11-30, schemata): 11 ran, 10 KILLED and 1
 - A seventh run on `connect_timeout` and cancel (2026-11-30): 9 mutants, 8 KILLED and 1 HANG
   (the deadline check removed: the test waits on the silent server), after two new tests: a
   cancel to an address nobody listens on, and `connect_timeout` 0 / negative.
+**Review (2026-11-30, independent, logic security).** Eight classes, each with a verdict from the
+code: TLS downgrade and stripping, authentication policy, SCRAM, certificate verification,
+protocol confusion after startup, cancel, connection string / service / password files, secret
+exposure. No path sends credentials in plaintext under `require` / `verify-*`; the method policy,
+channel binding, SCRAM checks and the SSLRequest answers match libpq or are stricter. Fixed:
+- verify-full's commonName fallback took the LAST commonName (std's `commonName`); libpq takes the
+  first. A two-CN fixture joins the live host-name differential (`cn_two`: libpq accepts the first
+  name only), now 168 verdicts;
+- CRLs handed over in memory were ignored with `sslrootcert=system`; they are checked with any
+  roots now;
+- the connection's buffers (the password, the SCRAM messages, TLS plaintext) are wiped before they
+  are freed;
+- `Environment.statFn` documents that without it the key and password-file permission checks do
+  not run.
+
+Recorded, not changed (each is libpq's behaviour):
+- under `prefer` / `allow` a password refused over TLS is offered again over plaintext;
+- a cancel request negotiates encryption from `sslmode`, not from the connection's own;
+- no lower bound on the SCRAM iteration count (a cost reduction for an offline guess, not a bypass);
+- a connection string or service file can name any file path, read through the consumer's
+  `readFileFn`;
+- the defaults are libpq's (`prefer`, any method): a hardened configuration is `verify-full`,
+  `require_auth=scram-sha-256`, `channel_binding=require`;
+- ParameterStatus is trusted for display only; escaping (phase 2) must not rely on a server's
+  `client_encoding` or `standard_conforming_strings` unchecked (CVE-2025-1094's class);
+- `target_session_attrs` trusts the server's word, and a cancel dropped by a man-in-the-middle looks
+  like one that arrived.
+
 - An eighth run on the asynchronous calls and pipeline mode (2026-11-30): 58 mutants on
   `query.Machine` and the `conn` calls over it, 50 KILLED and 7 HANG after five new tests
   (the send-time flush, read-ahead behind a result, an idle ErrorResponse, a partly arrived

@@ -97,6 +97,7 @@ leaf cn_only "/CN=cn.example.com"
 leaf cn_wild "/CN=*.cnwild.example.com"
 leaf dns_san_ip_cn "/CN=127.0.0.1" "DNS:only.example.com"
 leaf ip_san_name_cn "/CN=name.example.com" "IP:10.0.0.1"
+leaf cn_two "/CN=first.example.com/CN=second.example.com"
 
 # The server certificate of the TLS sessions (PEM chain + key), and a client certificate.
 key "$out/server.key"

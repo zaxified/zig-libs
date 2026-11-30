@@ -1124,13 +1124,13 @@ fn runScenario(
 
 // ── verify-full host names: libpq against a TLS server ──────────────────────
 
-const name_fixtures = [_][]const u8{ "san_dns", "san_ip", "cn_only", "cn_wild", "dns_san_ip_cn", "ip_san_name_cn" };
+const name_fixtures = [_][]const u8{ "san_dns", "san_ip", "cn_only", "cn_wild", "dns_san_ip_cn", "ip_san_name_cn", "cn_two" };
 const name_hosts = [_][]const u8{
-    "db.example.com",      "DB.EXAMPLE.COM",       "x.wild.example.com", "wild.example.com", "a.b.wild.example.com",
-    "ignored.example.com", "db.example.com.",      "127.0.0.1",          "127.1",            "0x7f.0.0.1",
-    "::1",                 "0:0:0:0:0:0:0:1",      "127.0.0.2",          "cn-ip",            "cn.example.com",
-    "CN.example.com",      "a.cnwild.example.com", "cnwild.example.com", "only.example.com", "name.example.com",
-    "10.0.0.1",            "localhost",
+    "db.example.com",      "DB.EXAMPLE.COM",       "x.wild.example.com", "wild.example.com",   "a.b.wild.example.com",
+    "ignored.example.com", "db.example.com.",      "127.0.0.1",          "127.1",              "0x7f.0.0.1",
+    "::1",                 "0:0:0:0:0:0:0:1",      "127.0.0.2",          "cn-ip",              "cn.example.com",
+    "CN.example.com",      "a.cnwild.example.com", "cnwild.example.com", "only.example.com",   "name.example.com",
+    "10.0.0.1",            "localhost",            "first.example.com",  "second.example.com",
 };
 
 /// One simple query as the `postgres` superuser over plain TCP (trust).

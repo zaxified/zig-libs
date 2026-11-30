@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — Review fixes.
+  - verify-full's commonName fallback now takes the FIRST commonName, as libpq does (std's
+    `commonName` gave the last); a two-CN certificate joins the live differential.
+  - CRLs passed in `conn.Options.crls` are checked with `sslrootcert=system` too.
+  - The connection's buffers are wiped before they are freed.
+
 - **2026-11-30** — Hardening: fuzz driver, ctgrind, the no-panic sweep.
   - Fixed: a server's error position of 20+ digits overflowed the error cursor (UB in
     ReleaseFast); malformed root certificate blocks reached std's parser (now skipped, checked

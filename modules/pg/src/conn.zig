@@ -1087,6 +1087,9 @@ pub const Conn = struct {
         c.m.deinit(c.gpa);
         std.crypto.secureZero(u8, &c.cancel_key_buf);
         const gpa = c.gpa;
+        // The buffers held the password or the SCRAM messages, and the
+        // TLS plaintext: wiped before they go back.
+        std.crypto.secureZero(u8, c.slab);
         gpa.free(c.slab);
         gpa.destroy(c);
     }
@@ -1231,10 +1234,12 @@ const Tls = struct {
     fn loadAll(t: *Tls, gpa: Allocator, io: std.Io, r: *const config.Resolved, options: Options) Error!void {
         const env = options.env;
         const system = try t.loadRoots(gpa, io, r, options);
-        // libpq reads CRLs only beside a root file, not with the system store.
-        if (t.have_root and !system) {
-            if (options.crls != null) t.crl_check = true else try t.loadCrls(gpa, r, env);
-        }
+        // CRLs handed over in memory are checked with any roots, the system
+        // store included (a review finding: they were ignored there); libpq
+        // reads CRL FILES only beside a root file, not with the system store.
+        if (options.crls != null) {
+            if (t.have_root) t.crl_check = true;
+        } else if (t.have_root and !system) try t.loadCrls(gpa, r, env);
         if (options.client_certificate) |kp| {
             if (r.ssl_cert_mode != .disable) {
                 t.client_ref = kp;
@@ -1619,7 +1624,10 @@ pub fn cancel(gpa: Allocator, io: std.Io, r: *const config.Resolved, options: Op
     const c = try gpa.create(Conn);
     defer gpa.destroy(c);
     c.* = .{ .gpa = gpa, .io = io, .slab = try gpa.alloc(u8, slab_len) };
-    defer gpa.free(c.slab);
+    defer {
+        std.crypto.secureZero(u8, c.slab);
+        gpa.free(c.slab);
+    }
     defer {
         c.dropConnection();
         c.freeSession();
@@ -2452,6 +2460,11 @@ test "in-memory credentials win over the files; the system store comes from the 
     var t = try testLoadWith("host=h sslrootcert=system", &.{}, .{ .system_roots = &roots });
     defer t.deinit(testing.allocator);
     try testing.expect(t.roots == &roots and !t.crl_check);
+    // CRLs handed over in memory are checked with the system store too (a
+    // review finding: they were silently ignored there).
+    var ts = try testLoadWith("host=h sslrootcert=system", &.{}, .{ .system_roots = &roots, .crls = &crls });
+    defer ts.deinit(testing.allocator);
+    try testing.expect(ts.crl_check and ts.crl_list.len == 1);
 }
 
 test "Environment.none: no variables, no files, no socket directory" {

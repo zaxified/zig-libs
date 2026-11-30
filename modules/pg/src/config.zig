@@ -62,8 +62,11 @@ pub const Environment = struct {
     readFileFn: *const fn (ctx: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8) ReadFileError!?[]u8,
     /// A file's type and permission bits, null when it cannot be examined.
     /// Used for the password file, which libpq ignores unless it is a regular
-    /// file without group or world access. Null function: no check (as libpq
-    /// on Windows, where the directory protects the file).
+    /// file without group or world access, and for the client key, which it
+    /// refuses unless 0600 (0640 when owned by root). Null function: NO check
+    /// (as libpq on Windows, where the directory protects the file). A POSIX
+    /// consumer that reads real files should supply it: without it a group-
+    /// or world-readable key or password file is used as it is.
     statFn: ?*const fn (ctx: ?*anyopaque, path: []const u8) ?FileInfo = null,
     /// Appends `bytes` to the file at `path`, creating it with mode 0600 (for
     /// `sslkeylogfile`); failures are ignored, as libpq ignores them. Null
