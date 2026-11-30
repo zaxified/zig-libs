@@ -149,6 +149,11 @@ marked `zig-libs tlsclient` in `Client.zig`:
   (`127.0.0.1`, `[::1]`) is matched against iPAddress SANs and sent without
   SNI (RFC 6066 §3 forbids an address there; std sent it and could not match
   an IP at all).
+- **A name sent but not checked** (`Options.server_name`, Go `ServerName` with
+  `InsecureSkipVerify` and a `VerifyConnection` of the caller's own): with
+  `host = .no_verification` the name goes in SNI and the host check is the
+  caller's, in `verify_connection`, for a protocol with host-name rules of its
+  own (libpq's commonName fallback). Nothing is cached or resumed under it.
 - **std defects fixed on the way** (all remotely triggerable by a server,
   found by `TLSCLIENT_FUZZ`, regression tests in place): a
   ServerHello session-id echo of 253..255 bytes overflowed a `u8` sum; a TLS

@@ -297,6 +297,16 @@ pub const Options = struct {
     /// configs: DHKEM(X25519, HKDF-SHA256) with HKDF-SHA256 and AES-128-GCM,
     /// AES-256-GCM or ChaCha20-Poly1305. Borrowed during `init`.
     ech_config_list: ?[]const u8 = null,
+    /// The name sent in SNI when `host` is `.no_verification` (Go:
+    /// `ServerName` with `InsecureSkipVerify` and a `VerifyConnection` of the
+    /// caller's own). It is sent, never checked here: for a protocol whose
+    /// host-name rules are not RFC 9525's (libpq's commonName fallback, for
+    /// one), the check goes in `verify_connection`. It is not a session-cache
+    /// key, so with `.no_verification` nothing is cached or resumed, as
+    /// before. An IP literal sends no SNI, as for `host`. Empty (the
+    /// default): no SNI unless `host` names one. Set with `host = .explicit`,
+    /// or longer than 255 bytes: `error.HostNameInvalid`.
+    server_name: []const u8 = "",
 
     pub const entropy_len = 240;
 };
@@ -810,6 +820,9 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     // zig-libs tlsclient: a caller-supplied name too long for the hello
     // reached `catch unreachable` / an `@intCast` (review F5, 2026-10-26).
     if (host.len > 255) return error.HostNameInvalid;
+    // zig-libs tlsclient: `server_name` only names an unverified host.
+    if (options.server_name.len > 255 or (options.server_name.len != 0 and options.host == .explicit)) return error.HostNameInvalid;
+    const sni_name = if (options.host == .no_verification) options.server_name else host;
 
     const client_hello_rand = options.entropy[0..32].*;
     var key_seq: u64 = 0;
@@ -856,12 +869,12 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     const alpn_ext = try alpnExtension(&alpn_ext_buf, options.alpn_protocols);
     // zig-libs tlsclient: an IP literal is not a server name -- RFC 6066 §3
     // forbids it in SNI (Go sends none); it is checked against iPAddress SANs.
-    const host_is_ip = if (x509.hostname.parseHost(host)) |h| h != .dns else false;
+    const host_is_ip = if (x509.hostname.parseHost(sni_name)) |h| h != .dns else false;
     var hello_params: hello.Params = .{
         .random = &client_hello_rand,
         .session_id = &legacy_session_id,
         .cipher_suites = &cipher_suites,
-        .host = if (host_is_ip) "" else host,
+        .host = if (host_is_ip) "" else sni_name,
         .versions = versions,
         .groups = options.groups,
         .shares = &.{},
@@ -4874,6 +4887,49 @@ test "init with ech_config_list: TLS 1.3 only, the list checked; the outer hello
     // The outer random is not the inner one (entropy[0..32]).
     try std.testing.expect(!mem.eql(u8, msg[6..38], entropy[0..32]));
     base.ech_config_list = null;
+}
+
+test "init: server_name goes in SNI under .no_verification only; an IP literal sends none" {
+    var entropy: [Options.entropy_len]u8 = @splat(7);
+    var in_buf: [min_buffer_len]u8 = undefined;
+    var out_buf: [min_buffer_len]u8 = undefined;
+    var buf: [64]u8 = undefined;
+    var rbuf: [max_ciphertext_len]u8 = undefined;
+    const base: Options = .{ .host = .no_verification, .ca = .no_verification, .write_buffer = &buf, .read_buffer = &rbuf, .entropy = &entropy, .realtime_now = .zero };
+    const Case = struct { name: []const u8, sni: ?[]const u8 };
+    for ([_]Case{
+        .{ .name = "db.example.com", .sni = "db.example.com" },
+        .{ .name = "", .sni = null },
+        .{ .name = "127.0.0.1", .sni = null },
+        .{ .name = "::1", .sni = null },
+    }) |case| {
+        var input: Reader = .fixed(&in_buf);
+        input.end = 0;
+        var w: Writer = .fixed(&out_buf);
+        var o = base;
+        o.server_name = case.name;
+        // The hello on the wire (the server never answers).
+        try std.testing.expectError(error.TlsConnectionTruncated, init(&input, &w, o));
+        const msg = w.buffered()[tls.record_header_len..];
+        const sni = ech.findExt(msg, @backingInt(tls.ExtensionType.server_name));
+        if (case.sni) |want| {
+            try std.testing.expectEqualStrings(want, sni.?[5..]);
+        } else try std.testing.expect(sni == null);
+    }
+    // Only for an unverified host, and no longer than a host may be.
+    var input: Reader = .fixed(&in_buf);
+    input.end = 0;
+    var w: Writer = .fixed(&out_buf);
+    var o = base;
+    o.host = .{ .explicit = "a.example" };
+    o.server_name = "b.example";
+    try std.testing.expectError(error.HostNameInvalid, init(&input, &w, o));
+    const long: [256]u8 = @splat('a');
+    o = base;
+    o.server_name = &long;
+    try std.testing.expectError(error.HostNameInvalid, init(&input, &w, o));
+    o.server_name = long[0..255];
+    try std.testing.expectError(error.TlsConnectionTruncated, init(&input, &w, o));
 }
 
 test "encryptedExtensionsAlpn: one answer, or none; twice is refused" {
