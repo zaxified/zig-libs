@@ -7,7 +7,7 @@
 **Scope:** ahead — Go `crypto/tls` client, go1.26.0 (surveyed 2026-09-30, re-surveyed 2026-10-13 against `go doc` Config/ConnectionState/Conn; gaps closed 2026-10-13: Go's default ClientHello + HelloRetryRequest, version bounds, group preferences incl. P-521, TLS 1.2 ECDHE_ECDSA, Ed25519 server certificates, session view + verification hook, OCSP/SCT, extended master secret, keying-material exporter, KeyUpdate, RSA client keys, certificate selection, TLS 1.2 client certificates, TLS 1.3 resumption, TLS 1.2 resumption (2026-11-13), IP hosts, ECH (2026-11-21)); live Go oracle `zig build interop-tlsclient` since 2026-10-26, the lead on the `**Ahead:**` line
 **Ahead:** correctness — two server chains Go 1.26.8's client accepts and this one refuses, each on an RFC 5280 rule `x509` enforces and Go's x509 does not: a leaf subject inside an intermediate's excluded directoryName subtree (§4.2.1.10; Go does not process directoryName constraints) and an empty extendedKeyUsage (§4.2.1.12 `SIZE (1..MAX)`; Go reads it as no restriction); out of 90 cases `zig build interop-tlsclient` runs against Go's server and judges with Go's client, the other 88 agree or are listed gaps (rows `chain-nc-dirname-excluded`, `chain-empty-eku`) (measured 2026-10-26)
 
-**Audit:** review 2026-11-13 · mutation 2026-11-28 (324/354, 30 eq) · src 85caac07acfed77b
+**Audit:** review 2026-11-13 · mutation 2026-11-30 (342/372, 30 eq) · src 244568525e410fec
 
 **Hardening:** fuzz 2026-10-13 (`tlsclient-chain` 200,000-run budget clean; `tlsclient-flight` 200,000 runs clean — genuine TLS 1.3 flights, plain and after a cookie HelloRetryRequest, read to close_notify across a KeyUpdate, and a plaintext TLS 1.2 flight, damaged, with the session view and a certificate selector on; the first runs found five server-triggerable std crashes, fixed; TLSCLIENT_FUZZ) · ct 2026-10-13 (ctgrind: key-share secrets through key generation (std's derivation in `keygen.zig`, public points from the `p256`/`p384` combs), ECDHE + key schedule, client-auth key through signCertificateVerify; `kex` 3 / `cv` 30 in-file (`kex` 15 until 2026-11-01: the 12 std ML-KEM `sampleUniformRejection` contexts left with the switch to `mlkem`, full CI 41323098008; `kex` 17 until 2026-10-26: X25519 on `ct25519`, the std ladder's two identity contexts gone; `kex` 18 until 2026-10-13: p256's `rejectIdentity` now one jump; `cv` 32 until Zig 0.17.0, whose std Ed25519 signing path has no context left) (cv incl. the TLS 1.2 prehashed path), all std keygen/ECDSA identity and range verdicts (P-384 via `p384`: 0), none a Client.zig branch; 2026-10-11 positive control: a secret-indexed comb table load adds a context; encrypted flight not measured) · panic 2026-10-28 (independent sweep of every pub entry point: buffer asserts on `input`/`output` and a `read_buffer` under a record now `BufferTooSmall`, `flush` dropped plaintext past `output`'s room, `realtime_now` range, a KeyUpdate ends its record (RFC 8446 §5.1, also bounds per-record work), `fresh` subtraction checked; chain 200,000 + flight 20,000 driver runs clean after it)
 **Performance:** ref 0.60–0.67× Go 1.26.8 crypto/tls client · fastest 1.09× rustls 0.23.43 + aws-lc-rs 1.18.0 (measured 2026-10-26)
@@ -149,6 +149,11 @@ marked `zig-libs tlsclient` in `Client.zig`:
   (`127.0.0.1`, `[::1]`) is matched against iPAddress SANs and sent without
   SNI (RFC 6066 §3 forbids an address there; std sent it and could not match
   an IP at all).
+- **A name sent but not checked** (`Options.server_name`, Go `ServerName` with
+  `InsecureSkipVerify` and a `VerifyConnection` of the caller's own): with
+  `host = .no_verification` the name goes in SNI and the host check is the
+  caller's, in `verify_connection`, for a protocol with host-name rules of its
+  own (libpq's commonName fallback). Nothing is cached or resumed under it.
 - **std defects fixed on the way** (all remotely triggerable by a server,
   found by `TLSCLIENT_FUZZ`, regression tests in place): a
   ServerHello session-id echo of 253..255 bytes overflowed a `u8` sum; a TLS
@@ -195,6 +200,14 @@ marked `zig-libs tlsclient` in `Client.zig`:
   `secureZero` of our locals never reached. `stackprobe_test.zig`
   (ReleaseFast) checks all three key types for 0 residue.
   `max_client_auth_len` (16 KiB) bounds our messages.
+- **Client certificates from PEM** (`ClientKeyPair`, Go `tls.X509KeyPair`, 2026-11-30). The chain is
+  every `CERTIFICATE` block, leaf first, each one's public key readable. The key is the first
+  private-key block (PKCS#8, SEC1, PKCS#1), an `ENCRYPTED PRIVATE KEY` opened with a password
+  (`keycodec`, PBES2), or, when there is no PEM key block, the bytes as DER, as OpenSSL falls back
+  to it. The key types are P-256, P-384, Ed25519 and RSA. The key must belong to the leaf: the
+  same algorithm OID, curve and public key, or `KeyMismatch` (Go's and OpenSSL's rule).
+  OpenSSL's legacy `Proc-Type: 4,ENCRYPTED` keys are `UnsupportedKey` (keycodec does not read
+  them). The loader runs under a dead-stack burn and wipes every buffer that held the key.
 
 **TLS 1.2 resumption, the rules** (Go go1.26 `handshake_client.go` `loadSession`, `processServerHello`,
 `readSessionTicket`, `saveSessionTicket`, and `ticket.go`, followed here):
@@ -403,6 +416,12 @@ Run `scripts/modtest tlsclient` (Debug; the OpenSSL tests skip when `openssl` is
   records: `fuzz_test.zig` has no TLS 1.2 flight past ServerHelloDone). 17 new tests, most over a scripted-server ECH
   harness in `fuzz_test.zig` (declined, accepted and HelloRetryRequest flows, reassembly, the handshake budget); the
   confirmation values follow RFC 9849 §7.2.
+- **Delta mutation 2026-11-30** (`Options.server_name`: its checks, the SNI choice, the IP-literal test on it): 5
+  mutants, 5 killed by "init: server_name goes in SNI under .no_verification only; an IP literal sends none".
+- **Delta mutation 2026-11-30, `keypair.zig` whole** (13 mutants: the chain walk, the DER fallback,
+  the password, every match check): 11 KILLED at once, 2 SURVIVED (the algorithm-OID checks before
+  the Ed25519 and EC comparisons, masked by the comparison itself). "the right key bits under
+  another algorithm do not match" now kills both (a certificate with its OID relabelled). 13/13.
 - **Bench:** `zig build bench-tlsclient` (`tools/bench.zig`) measures the client's CPU per handshake
   against the same Go server, beside `tools/go_bench` (Go's client) and `tools/rust_fast_bench` (a rustls +
   aws-lc-rs client); the card's Performance line has the figures.
