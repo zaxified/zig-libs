@@ -89,7 +89,10 @@ test {
     _ = @import("tlsname.zig");
     _ = @import("conn.zig");
     // Scripted servers run on a thread of their own.
-    if (!@import("builtin").single_threaded) _ = @import("conn_test.zig");
+    if (!@import("builtin").single_threaded) {
+        _ = @import("conn_test.zig");
+        _ = @import("conn_tls_test.zig");
+    }
     _ = @import("session_replay.zig");
     _ = @import("coverage.zig");
     _ = @import("libpq_sync.zig");

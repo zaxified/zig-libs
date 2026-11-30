@@ -508,7 +508,17 @@ sessions to come.
     an engine;
   - the CRL loading rules (file, default file, hashed directory, empty directory, a file without
     a CRL, a missing file beside a directory) and `checkCrls` (covered, revoked, expired, another
-    CA's only, none).
+    CA's only, none);
+  - in-memory credentials winning over the files, `Environment.none`;
+- connecting with TLS (`conn_tls_test.zig`): a scripted server on loopback runs the collection's
+  TLS 1.3 server (`tlsserver`, a test dependency):
+  - roots in memory verify the chain, another CA's are refused;
+  - verify-full checks `host`, not `hostaddr`;
+  - direct negotiation needs the server's ALPN answer;
+  - `sslcertmode=require` with and without a certificate, and against a server that asks for
+    none;
+  - a revoking CRL in memory;
+  - the key-log writer receives the four traffic secrets.
 
 `zig build interop-pg` is the live oracle (needs podman and the pinned image, see the header of
 `tools/interop.zig`). It fails when the committed `src/gen/` tables differ from what the pinned
@@ -521,10 +531,10 @@ Mutants on the connection guards (2026-11-30, schemata): 11 ran, 10 KILLED and 1
   authentication request's body.
 - One mutant first SURVIVED: hosts shuffled without `load_balance_hosts=random`. The
   "tried in the configured order" test now kills it.
-- The TLS-only guards (roots present → verify, the verify-full hook, direct ALPN) are anchored
-  live by the matrix. A hermetic TLS server for them is in the Backlog.
+- The TLS-only guards (roots present → verify, the verify-full hook, direct ALPN) were first
+  anchored live by the matrix only. A fourth run (2026-11-30), after the hermetic TLS tests:
+  12 mutants on them, all KILLED, among them the `cert_sent` arm.
 - A second run on the client-certificate and CRL guards (2026-11-30): 17 mutants, all KILLED.
-  The `cert_sent` arm of the `sslcertmode` check needs a TLS handshake and is anchored live.
 - A third run on channel binding (2026-11-30): 14 mutants, 11 KILLED (one after a new case) and
   1 HANG (an empty password sent, then waiting for an answer). Two are EQUIVALENT:
   - The bound-exchange check on AuthenticationOk under `require`: the selection reaches the
@@ -605,7 +615,6 @@ Planned, in this order (phase 1 aims at grade 3):
   - The GSS provider interface.
 - **TLS, what is left** (every `sslmode`, both `sslnegotiation`s, roots incl. the system store,
   SNI and version bounds are done):
-  - a hermetic TLS test server (`tlsserver`) for the TLS-only guards;
   - OpenSSL's legacy encrypted keys (`Proc-Type: 4,ENCRYPTED`), which `keycodec` does not read.
 - **Queries:** the simple and extended protocols, prepare/describe/close, text and binary
   formats, all error and notice fields, ParameterStatus, LISTEN/NOTIFY. Then pipeline mode,

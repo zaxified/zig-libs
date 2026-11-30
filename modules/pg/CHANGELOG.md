@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — NO CONSUMER-VISIBLE CHANGE: hermetic TLS tests (`src/conn_tls_test.zig`).
+  - A scripted server on loopback runs `tlsserver` (a new test dependency). It covers roots in
+    memory, verify-full against `host`, direct ALPN, `sslcertmode=require`, a revoking CRL and
+    the key-log writer.
+  - 12 mutants on the TLS-only guards, all killed.
+
 - **2026-11-30** — A library first, on every zig-libs target:
   - `meta.targets` now claims linux32 (big-endian), windows and wasm32 besides linux64; the
     scripted-server tests are left out of single-threaded builds.
