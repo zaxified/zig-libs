@@ -5,6 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — The password file in `config.resolve`: `passfile` or `~/.pgpass`, looked up per
+  host as libpq does.
+  - Fields with `*` and `\` escapes; `localhost` stands for an empty host or the default socket
+    directory; port 5432 when unset; skipped when the user or database is empty.
+  - A non-regular or group/world-accessible file is ignored (`Environment.statFn`).
+  - New: `Host.password`, `Resolved.password(i)` (PQpass), `config.FileInfo`.
+  - A ninth recorded scenario compares PQpass on every result: 909 results, 0 differences. The
+    recording now keeps file modes and directories.
+
 - **2026-11-30** — Effective connection options (`config.resolve`), as libpq completes a string
   before connecting:
   - service files;

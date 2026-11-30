@@ -781,8 +781,13 @@ fn conninfoCorpus(gpa: std.mem.Allocator) ![][]u8 {
 const Scenario = struct {
     name: []const u8,
     vars: []const [2][]const u8 = &.{},
-    /// Files under /cfg in the container (path relative to /cfg, content).
+    /// Files under /cfg in the container (path relative to /cfg, content),
+    /// mode 0644 unless listed in `private`.
     files: []const [2][]const u8 = &.{},
+    /// Files (paths relative to /cfg) given mode 0600.
+    private: []const []const u8 = &.{},
+    /// Directories to create under /cfg.
+    dirs: []const []const u8 = &.{},
 };
 
 const long_line = "host=" ++ @as([1100]u8, @splat('h'));
@@ -812,6 +817,26 @@ const scenarios = [_]Scenario{
             "[requiressl]\nrequiressl=1\n",
     }} },
     .{ .name = "service-missing-file", .vars = &.{.{ "PGSERVICEFILE", "/cfg/nope.conf" }} },
+    .{
+        .name = "password-file",
+        .vars = &.{.{ "PGPASSFILE", "/cfg/pgpass" }},
+        .files = &.{
+            .{ "pgpass", "# comment:*:*:*:no\n" ++
+                "localhost:5432:root:root:localpw\n" ++
+                "h:*:*:*:hpw\n" ++
+                "h2:6000:db2:u2:pw\\:with\\\\colon:ignored\n" ++
+                "*:*:*:u3:wildpw\r\n" ++
+                "h\\:x:*:*:*:escapedhost\n" ++
+                "127.0.0.1:5432:*:*:addrpw\n" ++
+                "/tmp:5432:*:*:tmppw\n" ++
+                "h3:5432:*:*:\n" ++
+                " h4:*:*:*:leadingspace\n" ++
+                "h5\\\n" },
+            .{ "pgpass_open", "*:*:*:*:openpw\n" },
+        },
+        .private = &.{"pgpass"},
+        .dirs = &.{"pgpassdir"},
+    },
     .{ .name = "service-sysconf-and-home", .vars = &.{ .{ "PGSYSCONFDIR", "/cfg/sys" }, .{ "HOME", "/cfg/home" } }, .files = &.{
         .{ "sys/pg_service.conf", "[base]\nport=8888\n[sysonly]\nhost=syshost\n" },
         .{ "home/.pg_service.conf", "[base]\nport=9999\n[homeonly]\nhost=homehost\n" },
@@ -848,6 +873,12 @@ const effective_inputs = [_][]const u8{
     "scram_client_key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",     "scram_client_key=abc",                                            "scram_server_key=AAAA",
     "client_encoding=auto",                                              "client_encoding=LATIN1",                                          "postgresql://u@h1,h2:5433/db?sslmode=require",
     "postgresql:///?host=%2Ftmp&port=6000",                              "connect_timeout=10 keepalives=0",                                 "options='-c search_path=s'",
+    "host=h2 port=6000 dbname=db2 user=u2",                              "host=h2 port=6001 dbname=db2 user=u2",                            "host=zz user=u3",
+    "host=h:x",                                                          "host=/tmp",                                                       "host=/var/run/postgresql",
+    "host=h3",                                                           "host=h4",                                                         "host= h4",
+    "host=h5",                                                           "host=h password=given",                                           "host=h passfile=/cfg/pgpass_open",
+    "host=h passfile=/cfg/pgpassdir",                                    "host=h passfile=/cfg/nope",                                       "host=h,h2 port=1,6000 dbname=db2 user=u2",
+    "host=h dbname= user=",                                              "host=h password=",
 };
 
 fn hexFile(gpa: std.mem.Allocator, items: []const []const u8) ![]u8 {
@@ -869,6 +900,15 @@ const ScenarioEnv = struct {
         for (e.vars) |kv| if (std.mem.eql(u8, kv[0], name)) return kv[1];
         return null;
     }
+    fn stat(ctx: ?*anyopaque, path: []const u8) ?pg.config.FileInfo {
+        const e: *const ScenarioEnv = @ptrCast(@alignCast(ctx.?));
+        if (!std.mem.startsWith(u8, path, "/cfg/")) return null;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const host_path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ e.root, path["/cfg/".len..] }) catch return null;
+        const st = std.Io.Dir.cwd().statFile(e.io, host_path, .{}) catch return null;
+        return .{ .regular = st.kind == .file, .mode = @intCast(@backingInt(st.permissions) & 0o7777) };
+    }
+
     fn readFile(ctx: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8) pg.config.ReadFileError!?[]u8 {
         const e: *const ScenarioEnv = @ptrCast(@alignCast(ctx.?));
         if (!std.mem.startsWith(u8, path, "/cfg/")) return null; // nothing else of interest exists in the image
@@ -901,7 +941,11 @@ fn runScenario(
         const path = try std.fs.path.join(a, &.{ dir, f[0] });
         if (std.fs.path.dirname(path)) |d| try std.Io.Dir.cwd().createDirPath(io, d);
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = f[1] });
+        var private = false;
+        for (sc.private) |p| private = private or std.mem.eql(u8, p, f[0]);
+        try std.Io.Dir.cwd().setFilePermissions(io, path, @fromBackingInt(if (private) 0o600 else 0o644), .{});
     }
+    for (sc.dirs) |d| try std.Io.Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ dir, d }));
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/in.hex", .{dir}), .data = try hexFile(a, &effective_inputs) });
     const dir_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, dir, a);
     const cfg_mount = try std.fmt.allocPrint(a, "{s}:/cfg:ro", .{dir_abs});
@@ -934,7 +978,12 @@ fn runScenario(
         try vars.append(a, .{ l[0..eq], try std.fmt.hexToBytes(v, l[eq + 1 ..]) });
         try recorded.print("V {s}\n", .{l});
     }
-    for (sc.files) |f| try recorded.print("F /cfg/{s}\t{x}\n", .{ f[0], f[1] });
+    for (sc.files) |f| {
+        var private = false;
+        for (sc.private) |p| private = private or std.mem.eql(u8, p, f[0]);
+        try recorded.print("F /cfg/{s}\t{o}\t{x}\n", .{ f[0], @as(u32, if (private) 0o600 else 0o644), f[1] });
+    }
+    for (sc.dirs) |d| try recorded.print("D /cfg/{s}\n", .{d});
 
     argv.items.len = base;
     try argv.appendSlice(a, &.{ "effective", "/cfg/in.hex" });
@@ -945,6 +994,7 @@ fn runScenario(
         .ctx = @constCast(&scenario_env),
         .getenvFn = ScenarioEnv.getenv,
         .readFileFn = ScenarioEnv.readFile,
+        .statFn = ScenarioEnv.stat,
         .os_user = "root",
         .os_home = "/root",
         .sysconfdir = "/etc/postgresql-common",

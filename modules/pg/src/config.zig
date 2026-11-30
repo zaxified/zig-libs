@@ -24,8 +24,15 @@
 //! code runs on the real process environment and on a scripted one (the
 //! differential oracle feeds it exactly what libpq saw).
 //!
-//! Not here yet: the password file lookup (`.pgpass`), `client_encoding=auto`
-//! beyond UTF-8 and C locales, LDAP service entries.
+//! 4. **The password file** (when no password is given): `passfile`, or
+//!    `~/.pgpass`, looked up for each host (`Host.password`), as libpq does it:
+//!    `host:port:dbname:user:password` lines, `*` matching any one field, `\`
+//!    escaping; an empty or default-socket host matches `localhost`, an empty
+//!    port 5432. A file that is not regular or that the group or others can
+//!    access is ignored, as libpq ignores it (it warns on stderr).
+//!
+//! Not here yet: `client_encoding=auto` beyond UTF-8 and C locales, LDAP
+//! service entries.
 
 const std = @import("std");
 const conninfo = @import("conninfo.zig");
@@ -37,12 +44,24 @@ const option_count = conninfo.option_count;
 
 pub const ReadFileError = error{ OutOfMemory, ReadFailed };
 
+pub const FileInfo = struct {
+    /// A regular file (not a directory, device, socket…).
+    regular: bool,
+    /// The permission bits (st_mode & 0o7777).
+    mode: u32,
+};
+
 pub const Environment = struct {
     ctx: ?*anyopaque = null,
     /// An environment variable, null when unset (an empty value is set).
     getenvFn: *const fn (ctx: ?*anyopaque, name: []const u8) ?[]const u8,
     /// A whole file, null when it does not exist.
     readFileFn: *const fn (ctx: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8) ReadFileError!?[]u8,
+    /// A file's type and permission bits, null when it cannot be examined.
+    /// Used for the password file, which libpq ignores unless it is a regular
+    /// file without group or world access. Null function: no check (as libpq
+    /// on Windows, where the directory protects the file).
+    statFn: ?*const fn (ctx: ?*anyopaque, path: []const u8) ?FileInfo = null,
     /// The effective user's name (libpq: getpwuid(geteuid())), the default `user`.
     os_user: ?[]const u8 = null,
     /// The effective user's home directory from the password database, used
@@ -112,6 +131,8 @@ pub const Host = struct {
     hostaddr: ?[]const u8,
     port: ?[]const u8,
     kind: Kind,
+    /// From the password file, when the string gave no password.
+    password: ?[]const u8 = null,
 };
 
 pub const SslMode = enum { disable, allow, prefer, require, verify_ca, verify_full };
@@ -145,7 +166,15 @@ pub const Resolved = struct {
         return r.values[conninfo.optionIndex(keyword) orelse return null];
     }
 
+    /// The password for host `i`: from the password file, else the
+    /// `password` option, else empty (libpq's PQpass).
+    pub fn password(r: *const Resolved, i: usize) []const u8 {
+        if (i < r.hosts.len) if (r.hosts[i].password) |p| return p;
+        return r.values[idx("password")] orelse "";
+    }
+
     pub fn deinit(r: *Resolved) void {
+        for (r.hosts) |h| if (h.password) |p| std.crypto.secureZero(u8, @constCast(p));
         r.arena.deinit();
         r.* = undefined;
     }
@@ -346,8 +375,16 @@ fn derive(r: *Resolved, env: *const Environment, dg: *Diagnostic) Error!void {
 
     if (nonEmpty(V[idx("user")]) == null) V[idx("user")] = if (env.os_user) |u| try a.dupe(u8, u) else return error.NoUserName;
     if (nonEmpty(V[idx("dbname")]) == null) V[idx("dbname")] = V[idx("user")];
-    if (nonEmpty(V[idx("password")]) == null and nonEmpty(V[idx("passfile")]) == null) {
-        if (env.home()) |h| V[idx("passfile")] = try std.fmt.allocPrint(a, "{s}/.pgpass", .{h});
+    if (nonEmpty(V[idx("password")]) == null) {
+        if (nonEmpty(V[idx("passfile")]) == null) {
+            if (env.home()) |h| V[idx("passfile")] = try std.fmt.allocPrint(a, "{s}/.pgpass", .{h});
+        }
+        if (nonEmpty(V[idx("passfile")])) |file| {
+            for (hosts) |*h| {
+                const pwhost = nonEmpty(h.host) orelse h.hostaddr;
+                h.password = try passwordFromFile(a, env, file, pwhost, h.port, V[idx("dbname")], V[idx("user")]);
+            }
+        }
     }
 
     r.allowed_auth = try requireAuth(V[idx("require_auth")], dg);
@@ -471,6 +508,73 @@ fn localeEncoding(env: *const Environment) []const u8 {
     return "SQL_ASCII";
 }
 
+// ── 4. the password file ────────────────────────────────────────────────────
+
+fn passwordFromFile(a: std.mem.Allocator, env: *const Environment, path: []const u8, host_in: ?[]const u8, port_in: ?[]const u8, dbname: ?[]const u8, user_name: ?[]const u8) Error!?[]const u8 {
+    const db = nonEmpty(dbname) orelse return null;
+    const user = nonEmpty(user_name) orelse return null;
+    var host = nonEmpty(host_in) orelse "localhost";
+    if ((host[0] == '/' or host[0] == '@') and std.mem.eql(u8, host, env.default_socket_dir)) host = "localhost";
+    const port = nonEmpty(port_in) orelse "5432";
+
+    if (env.statFn) |stat| {
+        const info = stat(env.ctx, path) orelse return null;
+        if (!info.regular) return null; // libpq: warns "not a plain file"
+        if (info.mode & 0o077 != 0) return null; // libpq: warns "group or world access"
+    }
+    const data = (try env.readFileFn(env.ctx, a, path)) orelse return null;
+    defer std.crypto.secureZero(u8, data);
+
+    var rest: []const u8 = data;
+    while (rest.len > 0) {
+        const nl = std.mem.indexOfScalar(u8, rest, '\n');
+        var line = rest[0 .. nl orelse rest.len];
+        rest = if (nl) |n| rest[n + 1 ..] else rest[rest.len..];
+        if (line.len > 0 and line[0] == '#') continue;
+        while (line.len > 0 and (line[line.len - 1] == '\n' or line[line.len - 1] == '\r')) line = line[0 .. line.len - 1];
+        if (line.len == 0) continue;
+        const pw = matched: {
+            var t = line;
+            for ([_][]const u8{ host, port, db, user }) |field| t = matchField(t, field) orelse break :matched null;
+            break :matched t;
+        } orelse continue;
+        return try unescapePassword(a, pw);
+    }
+    return null;
+}
+
+/// One `.pgpass` field against `token`: `*:` matches anything, `\` escapes
+/// the next byte. Returns the rest of the line after the field's `:`.
+fn matchField(buf: []const u8, token: []const u8) ?[]const u8 {
+    if (buf.len >= 2 and buf[0] == '*' and buf[1] == ':') return buf[2..];
+    var i: usize = 0;
+    var t: usize = 0;
+    while (i < buf.len) {
+        var escaped = false;
+        if (buf[i] == '\\') {
+            i += 1;
+            escaped = true;
+            if (i >= buf.len) return null;
+        }
+        if (buf[i] == ':' and !escaped and t == token.len) return buf[i + 1 ..];
+        if (t == token.len or buf[i] != token[t]) return null;
+        i += 1;
+        t += 1;
+    }
+    return null;
+}
+
+/// The password field: up to the first unescaped `:` or the end, `\x` → `x`.
+fn unescapePassword(a: std.mem.Allocator, field: []const u8) Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < field.len and field[i] != ':') : (i += 1) {
+        if (field[i] == '\\' and i + 1 < field.len) i += 1;
+        try out.append(a, field[i]);
+    }
+    return out.items;
+}
+
 // ── tests ───────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -479,9 +583,24 @@ const testing = std.testing;
 pub const Scripted = struct {
     vars: []const [2][]const u8 = &.{},
     files: []const [2][]const u8 = &.{},
+    /// When set, `stat` answers from here (paths not listed cannot be
+    /// examined); when null, the environment has no `statFn`.
+    infos: ?[]const struct { []const u8, FileInfo } = null,
 
     pub fn environment(s: *const Scripted, os_user: ?[]const u8) Environment {
-        return .{ .ctx = @constCast(s), .getenvFn = getenv, .readFileFn = readFile, .os_user = os_user, .os_home = "/home/os" };
+        return .{
+            .ctx = @constCast(s),
+            .getenvFn = getenv,
+            .readFileFn = readFile,
+            .statFn = if (s.infos != null) stat else null,
+            .os_user = os_user,
+            .os_home = "/home/os",
+        };
+    }
+    fn stat(ctx: ?*anyopaque, path: []const u8) ?FileInfo {
+        const s: *const Scripted = @ptrCast(@alignCast(ctx.?));
+        for (s.infos.?) |kv| if (std.mem.eql(u8, kv[0], path)) return kv[1];
+        return null;
     }
     fn getenv(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
         const s: *const Scripted = @ptrCast(@alignCast(ctx.?));
@@ -595,6 +714,65 @@ test "validation: enumerations, combinations, require_auth" {
     }
 }
 
+test "the password file: fields, wildcards, escapes, localhost for the default socket, per host" {
+    const pgpass =
+        "# comment:*:*:*:no\n" ++
+        "localhost:5432:osuser:osuser:localpw\n" ++
+        "h:*:*:*:hpw\n" ++
+        "h2:6000:db2:u2:pw\\:with\\\\colon:ignored\n" ++
+        "*:*:*:u3:wildpw\r\n" ++
+        "h\\:x:*:*:*:escapedhost\n";
+    const sc: Scripted = .{ .vars = &.{.{ "PGPASSFILE", "/p" }}, .files = &.{.{ "/p", pgpass }} };
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "", "localpw" }, // empty host and default port: localhost:5432
+        .{ "host=/var/run/postgresql", "localpw" }, // the default socket directory counts as localhost
+        .{ "host=/tmp", "" }, // another socket directory does not
+        .{ "host=h port=1", "hpw" },
+        .{ "host=h2 port=6000 dbname=db2 user=u2", "pw:with\\colon" },
+        .{ "host=h2 port=6001 dbname=db2 user=u2", "" }, // port differs: the next lines do not match either
+        .{ "host=zz user=u3", "wildpw" }, // CR stripped
+        .{ "host=h:x", "escapedhost" },
+        .{ "host=h password=given", "given" }, // a given password wins; the file is not read
+    };
+    for (cases) |c| {
+        var r = try resolveStr(c[0], &sc);
+        defer r.deinit();
+        try testing.expectEqualStrings(c[1], r.password(0));
+    }
+    {
+        var r = try resolveStr("host=h,h2 port=1,6000 dbname=db2 user=u2", &sc);
+        defer r.deinit();
+        try testing.expectEqualStrings("hpw", r.password(0));
+        try testing.expectEqualStrings("pw:with\\colon", r.password(1));
+    }
+}
+
+test "the password file is ignored unless regular and private" {
+    const sc: Scripted = .{ .vars = &.{.{ "PGPASSFILE", "/p" }}, .files = &.{.{ "/p", "*:*:*:*:pw\n" }} };
+    for ([_]struct { FileInfo, []const u8 }{
+        .{ .{ .regular = true, .mode = 0o600 }, "pw" },
+        .{ .{ .regular = true, .mode = 0o400 }, "pw" },
+        .{ .{ .regular = true, .mode = 0o640 }, "" },
+        .{ .{ .regular = true, .mode = 0o604 }, "" },
+        .{ .{ .regular = false, .mode = 0o600 }, "" },
+    }) |c| {
+        const S = struct {
+            var info: FileInfo = undefined;
+            fn stat(_: ?*anyopaque, _: []const u8) ?FileInfo {
+                return info;
+            }
+        };
+        S.info = c[0];
+        var env = sc.environment("u");
+        env.statFn = S.stat;
+        var p = try conninfo.parse(testing.allocator, "host=h");
+        defer p.deinit();
+        var r = try resolve(testing.allocator, &p, env, null);
+        defer r.deinit();
+        try testing.expectEqualStrings(c[1], r.password(0));
+    }
+}
+
 test "allocation failure at any point leaks nothing" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(gpa: std.mem.Allocator) !void {
@@ -629,6 +807,9 @@ pub fn effectiveLine(gpa: std.mem.Allocator, input: []const u8, env: Environment
         for (r.values, 0..) |v, i| if (v) |val| {
             w.print("\t{s}={x}", .{ conndefaults.options[i].keyword, val }) catch return error.OutOfMemory;
         };
+        // libpq's PQpass after it tried every host (the oracle's container
+        // reaches none): the last host's password.
+        w.print("\tPQpass={x}", .{r.password(r.hosts.len - 1)}) catch return error.OutOfMemory;
         return aw.toOwnedSlice() catch error.OutOfMemory;
     }
     w.writeAll("ERR") catch return error.OutOfMemory;
@@ -639,7 +820,8 @@ test "the pinned libpq's effective options in the recorded scenarios are ours, l
     // testdata/config_libpq.txt, recorded by `zig build interop-pg -- --capture`:
     //   S <scenario>             a new scenario
     //   V <name>=<hex>           an environment variable libpq saw
-    //   F <path>\t<hex>          a file libpq could read
+    //   F <path>\t<mode>\t<hex>  a file libpq could read (octal permission bits)
+    //   D <path>                 a directory
     //   I <hex input>\t<line>    libpq's verdict on a connection string
     const recorded = @embedFile("testdata/config_libpq.txt");
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -647,6 +829,7 @@ test "the pinned libpq's effective options in the recorded scenarios are ours, l
     const a = arena.allocator();
     var vars: std.ArrayList([2][]const u8) = .empty;
     var files: std.ArrayList([2][]const u8) = .empty;
+    var infos: std.ArrayList(struct { []const u8, FileInfo }) = .empty;
     var n: usize = 0;
     var bad: usize = 0;
     var lines = std.mem.splitScalar(u8, recorded, '\n');
@@ -659,6 +842,7 @@ test "the pinned libpq's effective options in the recorded scenarios are ours, l
                 scenario = body;
                 vars = .empty;
                 files = .empty;
+                infos = .empty;
             },
             'V' => {
                 const eq = std.mem.indexOfScalar(u8, body, '=') orelse return error.BadRecording;
@@ -666,15 +850,20 @@ test "the pinned libpq's effective options in the recorded scenarios are ours, l
                 try vars.append(a, .{ body[0..eq], try std.fmt.hexToBytes(v, body[eq + 1 ..]) });
             },
             'F' => {
-                const tab = std.mem.indexOfScalar(u8, body, '\t') orelse return error.BadRecording;
-                const c = try a.alloc(u8, (body.len - tab - 1) / 2);
-                try files.append(a, .{ body[0..tab], try std.fmt.hexToBytes(c, body[tab + 1 ..]) });
+                var f = std.mem.splitScalar(u8, body, '\t');
+                const path = f.next() orelse return error.BadRecording;
+                const mode = try std.fmt.parseInt(u32, f.next() orelse return error.BadRecording, 8);
+                const hex = f.next() orelse return error.BadRecording;
+                const c = try a.alloc(u8, hex.len / 2);
+                try files.append(a, .{ path, try std.fmt.hexToBytes(c, hex) });
+                try infos.append(a, .{ path, .{ .regular = true, .mode = mode } });
             },
+            'D' => try infos.append(a, .{ body, .{ .regular = false, .mode = 0o755 } }),
             'I' => {
                 const tab = std.mem.indexOfScalar(u8, body, '\t') orelse return error.BadRecording;
                 const input = try a.alloc(u8, tab / 2);
                 _ = try std.fmt.hexToBytes(input, body[0..tab]);
-                const sc: Scripted = .{ .vars = vars.items, .files = files.items };
+                const sc: Scripted = .{ .vars = vars.items, .files = files.items, .infos = infos.items };
                 var env = sc.environment("root");
                 env.os_home = "/root";
                 env.sysconfdir = "/etc/postgresql-common";

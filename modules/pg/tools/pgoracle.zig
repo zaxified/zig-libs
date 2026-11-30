@@ -112,6 +112,7 @@ pub fn main(init: std.process.Init) !u8 {
             const info = lib.lookup(*const fn (?*Conn) callconv(.c) ?[*]ConninfoOption, "PQconninfo") orelse return missing("PQconninfo");
             const finish = lib.lookup(*const fn (?*Conn) callconv(.c) void, "PQfinish") orelse return missing("PQfinish");
             const free = lib.lookup(*const fn (?[*]ConninfoOption) callconv(.c) void, "PQconninfoFree") orelse return missing("PQconninfoFree");
+            const pass = lib.lookup(*const fn (?*Conn) callconv(.c) ?[*:0]const u8, "PQpass") orelse return missing("PQpass");
             const data = try std.Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .limited(64 << 20));
             defer init.gpa.free(data);
             const body = if (std.mem.endsWith(u8, data, "\n")) data[0 .. data.len - 1] else data;
@@ -151,6 +152,8 @@ pub fn main(init: std.process.Init) !u8 {
                     const v = o[i].val orelse continue;
                     try out.print("\t{s}={x}", .{ std.mem.span(kw), std.mem.span(v) });
                 }
+                // The password libpq would send (the password file's, else the option's).
+                try out.print("\tPQpass={x}", .{if (pass(conn)) |p| std.mem.span(p) else ""});
                 try out.writeByte('\n');
             }
         } else if (std.mem.eql(u8, cmd, "conninfo")) {

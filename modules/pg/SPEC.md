@@ -144,8 +144,17 @@ result has one slot per option in libpq's order.
 
 The environment and the files come through `config.Environment`. Build-dependent paths are
 `Environment` fields set to the pinned Debian build's values: the default socket directory
-`/var/run/postgresql` and sysconfdir `/etc/postgresql-common`. The password-file lookup comes
-next (Backlog).
+`/var/run/postgresql` and sysconfdir `/etc/postgresql-common`.
+
+4. When no password is given, the password file (`passfile`, else `~/.pgpass`) is looked up for
+   each host and stored as `Host.password`; `Resolved.password(i)` gives libpq's PQpass.
+   - The rules are libpq's: `host:port:dbname:user:password` lines, `#` comments, trailing CR/LF
+     stripped.
+   - `*` matches a whole field, and `\` escapes in every field and in the password.
+   - An empty host, or the default socket directory, matches `localhost`; an empty port matches
+     5432. An empty user or database skips the lookup.
+   - A file that is not regular, or that grants group or world access, is ignored, as libpq
+     ignores it (`Environment.statFn`).
 
 **Where the server and the documentation differ.** The documentation calls NegotiateProtocolVersion's
 first field the "newest minor protocol version". PostgreSQL 19.0 sends the FULL version number
@@ -252,6 +261,15 @@ saw and the files it could read, so the hermetic replay rebuilds both. First rec
 results, 328 accepted and 344 refused, 0 differences. On the way it found `sslcertmode`, which
 libpq's connection pass fills although it has no compiled-in default.
 
+A ninth scenario covers the password file, and `PQpass` is compared on every result:
+- a private file with exact, wildcard, escaped, CRLF, leading-space and dangling-backslash lines;
+- a world-readable file;
+- a directory;
+- a missing file;
+- per-host lookup over two hosts (after its attempts libpq reports the last host's password).
+
+The recording keeps each file's mode. 9 scenarios, 909 results, 0 differences.
+
 **Anchor grade:** class A · oracle MIXED
 
 ## Verification
@@ -283,7 +301,8 @@ libpq's connection pass fills although it has no compiled-in default.
   strings without a panic; allocation failure at every point; the replay of libpq's recorded
   verdicts;
 - effective options: defaults, host lists, the service file and its errors, the validations,
-  allocation failure, and the replay of the recorded scenarios.
+  the password file (fields, wildcards, escapes, per host, permissions), allocation failure, and
+  the replay of the recorded scenarios.
 
 `zig build interop-pg` is the live oracle (needs podman and the pinned image, see the header of
 `tools/interop.zig`). It fails when the committed `src/gen/` tables differ from what the pinned
@@ -327,7 +346,6 @@ Planned, in this order (phase 1 aims at grade 3):
   - the message codec for every frontend and backend message;
   - a driver over `std.Io`.
 - **Connection string, what is left** (both forms parse as libpq does):
-  - the password file (`.pgpass`) lookup per host;
   - `client_encoding=auto` for codesets other than UTF-8 and C; LDAP service entries;
   - `dbname` expansion (a connection string in dbname, PQconnectdbParams' expand_dbname);
   - each checked differentially against libpq.
