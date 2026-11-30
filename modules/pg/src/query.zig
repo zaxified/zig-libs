@@ -1225,6 +1225,78 @@ test "pipeline: no command can be queued during a COPY" {
     try expectStatus(&m, .copy_in);
 }
 
+fn sendText(m: *Machine, cmd: Command, text: []const u8) !void {
+    try m.checkSend();
+    try m.reserve(gpa_t);
+    m.sentQuery(gpa_t, cmd, try gpa_t.dupe(u8, text));
+}
+
+test "error texts: the query kept only for a statement position, the encoding of the moment, the cycle's text" {
+    var m: Machine = .{};
+    defer m.deinit(gpa_t);
+    m.settings.display.encoding = .single_byte;
+    try sendText(&m, .simple, "é\nx");
+    try feedAll(&m, &.{tmsg('E', "SERROR\x00Mbad\x00P3\x00\x00")});
+    var r = try expectResult(&m, .fatal_error);
+    defer r.deinit();
+    try testing.expectEqualStrings("é\nx", r.error_query.?);
+    try testing.expectEqualStrings("ERROR:  bad\nLINE 1: é\n          ^\n", r.error_message);
+    try testing.expectEqualStrings(r.error_message, m.conn_error.items);
+    // Formatted again later, still by the encoding it arrived under.
+    m.settings.display.encoding = .utf8;
+    const again = try r.verboseErrorMessage(gpa_t, .default, .errors);
+    defer gpa_t.free(again);
+    try testing.expectEqualStrings(r.error_message, again);
+    try feedAll(&m, &.{tmsg('Z', "I")});
+    try expectTake(&m, .done);
+    // No statement position: no query kept.
+    try sendText(&m, .simple, "SELECT 1/0");
+    try feedAll(&m, &.{tmsg('E', "SERROR\x00Mdivision by zero\x00\x00")});
+    var z = try expectResult(&m, .fatal_error);
+    defer z.deinit();
+    try testing.expect(z.error_query == null);
+    try testing.expectEqualStrings("ERROR:  division by zero\n", m.conn_error.items);
+}
+
+test "pipeline: each command's error text alone; a sync sent into an empty queue keeps the text before it" {
+    var m = try started(true, &.{ .extended, .sync, .extended });
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{tmsg('E', "SERROR\x00Mfirst\x00\x00")});
+    try expectStatus(&m, .fatal_error);
+    try expectTake(&m, .done);
+    try feedAll(&m, &.{tmsg('Z', "I")});
+    var sync = try expectResult(&m, .pipeline_sync);
+    sync.deinit();
+    try feedAll(&m, &.{tmsg('E', "SERROR\x00Msecond\x00\x00")});
+    try expectStatus(&m, .fatal_error);
+    try testing.expectEqualStrings("ERROR:  second\n", m.conn_error.items);
+    try expectTake(&m, .done);
+    // Into the aborted pipeline: the sync starts a new command, which
+    // clears the text.
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .sync);
+    try feedAll(&m, &.{tmsg('Z', "I")});
+    var cleared = try expectResult(&m, .pipeline_sync);
+    cleared.deinit();
+    try testing.expectEqualStrings("", m.conn_error.items);
+    try m.exitPipeline();
+    // An error outside pipeline mode, then a sync alone in a new pipeline:
+    // a sync does not start a cycle, so its result carries the old text
+    // (libpq's empty result of a non-success kind copies it).
+    try sendText(&m, .simple, "SELECT 1/0");
+    try feedAll(&m, &.{tmsg('E', "SERROR\x00Mold\x00\x00")});
+    try expectStatus(&m, .fatal_error);
+    try feedAll(&m, &.{tmsg('Z', "I")});
+    try expectTake(&m, .done);
+    try testing.expect(m.enterPipeline());
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .sync);
+    try feedAll(&m, &.{tmsg('Z', "I")});
+    var last = try expectResult(&m, .pipeline_sync);
+    defer last.deinit();
+    try testing.expectEqualStrings("ERROR:  old\n", last.error_message);
+}
+
 test "allocation failure while collecting leaks nothing" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn f(gpa: Allocator) !void {

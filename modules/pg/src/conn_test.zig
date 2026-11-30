@@ -1164,6 +1164,27 @@ test "error texts: the cursor from the query sent, the connection's text, the ve
     finishQueries(&f);
 }
 
+test "error texts follow the client_encoding the server reports" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .{ .send = msg('S', "client_encoding\x00LATIN1\x00") ++ msg('C', "SET\x00") ++ msg('Z', "I") },
+        .{ .read = 'Q' },
+        .{ .send = msg('E', "SERROR\x00Mbad\x00P3\x00\x00") ++ msg('Z', "I") },
+    }, .{});
+    var set = try c.exec("SET client_encoding = 'LATIN1'");
+    set.deinit();
+    // By byte: character 3 is the line break, so the cursor stays on line 1.
+    var r = try c.exec("\xc3\xa9\nx");
+    defer r.deinit();
+    try testing.expectEqualStrings("ERROR:  bad\nLINE 1: \xc3\xa9\n          ^\n", r.error_message);
+    c.close();
+    finishQueries(&f);
+}
+
 test "a lost connection's result has a text of its own, after the server's" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();

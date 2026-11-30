@@ -122,7 +122,7 @@ pub fn write(gpa: std.mem.Allocator, w: *Writer, src: Source, verbosity_in: Verb
     try w.writeByte('\n');
     if (verbosity == .terse) return;
 
-    if (cursor_query) |q| if (cursor_pos > 0) try writeCursor(gpa, w, q, cursor_pos, display);
+    if (cursor_query) |q| try writeCursor(gpa, w, q, cursor_pos, display);
     for (lines) |l| {
         if (l.verbose_only and verbosity != .verbose) continue;
         if (l.code == 'W') switch (show_context) {
@@ -264,9 +264,13 @@ const Fields = struct {
 };
 
 fn render(f: *const Fields, query: ?[]const u8, v: Verbosity, ctx: ContextVisibility, display: Display) ![]u8 {
+    return renderAs(true, f, query, v, ctx, display);
+}
+
+fn renderAs(is_error: bool, f: *const Fields, query: ?[]const u8, v: Verbosity, ctx: ContextVisibility, display: Display) ![]u8 {
     var out: Writer.Allocating = .init(testing.allocator);
     errdefer out.deinit();
-    try write(testing.allocator, &out.writer, .{ .is_error = true, .fields = Fields.get, .ctx = f, .query = query }, v, ctx, display);
+    try write(testing.allocator, &out.writer, .{ .is_error = is_error, .fields = Fields.get, .ctx = f, .query = query }, v, ctx, display);
     return out.toOwnedSlice();
 }
 
@@ -346,6 +350,29 @@ test "an internal position points into the internal query" {
     try expectRender("ERROR:  relation \"nope\" does not exist\nLINE 1: SELECT 1 FROM nope\n                      ^\nQUERY:  SELECT 1 FROM nope\n" ++
         "CONTEXT:  PL/pgSQL function inline_code_block line 1 at PERFORM\n", &f, "DO $$…$$", .default, .errors);
     try expectRender("ERROR:  relation \"nope\" does not exist at character 15\n", &f, null, .terse, .errors);
+}
+
+test "a notice's context only under always; a location without a line number" {
+    const f: Fields = .{ .pairs = &.{ .{ 'S', "NOTICE" }, .{ 'M', "m" }, .{ 'W', "ctx" }, .{ 'R', "fn" }, .{ 'F', "file.c" } } };
+    const errors = try renderAs(false, &f, null, .default, .errors, .{});
+    defer testing.allocator.free(errors);
+    try testing.expectEqualStrings("NOTICE:  m\n", errors);
+    const always = try renderAs(false, &f, null, .default, .always, .{});
+    defer testing.allocator.free(always);
+    try testing.expectEqualStrings("NOTICE:  m\nCONTEXT:  ctx\n", always);
+    const verbose = try renderAs(false, &f, null, .verbose, .never, .{});
+    defer testing.allocator.free(verbose);
+    try testing.expectEqualStrings("NOTICE:  m\nLOCATION:  fn, \n", verbose);
+}
+
+test "UTF-8 characters of two and four bytes count once before a line break" {
+    const f: Fields = .{ .pairs = &.{ .{ 'M', "m" }, .{ 'P', "3" } } };
+    try expectRender("m\nLINE 2: x\n        ^\n", &f, "é\nx", .default, .errors);
+    try expectRender("m\nLINE 2: x\n        ^\n", &f, "\u{1f600}\nx", .default, .errors);
+    // By byte in a single-byte encoding: the same bytes end on line 1.
+    const lat = try render(&f, "é\nx", .default, .errors, .{ .encoding = .single_byte });
+    defer testing.allocator.free(lat);
+    try testing.expectEqualStrings("m\nLINE 1: é\n          ^\n", lat);
 }
 
 test "leadingInt reads a field as atoi does" {

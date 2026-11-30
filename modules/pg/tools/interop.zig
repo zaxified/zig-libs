@@ -1773,6 +1773,14 @@ fn errorTextScript(s: anytype) !void {
     try s.w.writeAll("W\t200\n");
     try s.k("G", 5);
     try s.k("PX", 1);
+    // An error outside pipeline mode, then a sync alone: its result carries
+    // that error's text (a sync does not start a command cycle).
+    try s.q("SELECT 1/0");
+    try s.k("PE", 1);
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.k("PX", 1);
     try s.q("DROP TABLE pgq_e");
 }
 
