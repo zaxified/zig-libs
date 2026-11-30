@@ -1500,6 +1500,9 @@ fn tlsMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
         const tl = try labels.of(a, theirs_log);
         const ol = try labels.of(a, ours_log);
         try recorded.print("keylog\t{x}\t{s}\n", .{ "sslkeylogfile", tl });
+        // Cancel over TLS (verify-full, protocol 3.2).
+        n += 1;
+        if (!try cancelCheck(gpa, io, host_env.environment(), try std.fmt.allocPrint(a, "host=localhost port={d} user=postgres dbname=template1 sslmode=verify-full sslrootcert={s}/ca.pem max_protocol_version=3.2", .{ port, certs_abs }), "tls")) mismatches += 1;
         if (!std.mem.startsWith(u8, out, "OK") or !std.mem.startsWith(u8, ours, "OK") or tl.len == 0 or !std.mem.eql(u8, tl, ol)) {
             mismatches += 1;
             std.debug.print("FAIL: sslkeylogfile: libpq {s} [{s}], ours {s} [{s}]\n", .{ std.mem.trim(u8, out, "\n"), tl, ours, ol });
@@ -1871,6 +1874,11 @@ fn queryDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process
         mismatches += 1;
         std.debug.print("FAIL: ours printed more lines than libpq\n", .{});
     };
+    // Cancel, protocol 3.0 (a 4-byte key) and 3.2 (32 bytes).
+    for ([_][2][]const u8{ .{ "", "3.0" }, .{ " max_protocol_version=3.2", "3.2" } }) |v| {
+        n += 1;
+        if (!try cancelCheck(gpa, io, .none, try std.fmt.allocPrint(a, "{s}{s}", .{ ci, v[0] }), v[1])) mismatches += 1;
+    }
     return .{ n, mismatches };
 }
 
@@ -1977,4 +1985,49 @@ fn targetDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.proces
         }
     };
     return .{ n, mismatches };
+}
+
+// ── cancel, live ────────────────────────────────────────────────────────────
+
+/// A long query on one thread, our cancel from this one: PostgreSQL must end
+/// the query with SQLSTATE 57014 (query_canceled) well before it would end.
+/// Returns whether it did; prints why not.
+fn cancelCheck(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, info: []const u8, label: []const u8) !bool {
+    var p = try pg.conninfo.parse(gpa, info);
+    defer p.deinit();
+    var r = try pg.config.resolve(gpa, &p, env, null);
+    defer r.deinit();
+    const options: pg.conn.Options = .{ .env = env, .system_roots = &system_roots };
+    const c = try pg.conn.connect(gpa, io, &r, options, null);
+    defer c.close();
+    const token = c.cancelToken() orelse {
+        std.debug.print("FAIL: cancel [{s}]: no cancel key\n", .{label});
+        return false;
+    };
+    const Run = struct {
+        c: *pg.conn.Conn,
+        code: [5]u8 = @splat('?'),
+        status: ?pg.query.Status = null,
+        fn go(self: *@This()) void {
+            var res = self.c.exec("SELECT pg_sleep(30)") catch return;
+            defer res.deinit();
+            self.status = res.status;
+            if (res.errorField('C')) |code| if (code.len == 5) @memcpy(&self.code, code);
+        }
+    };
+    var job: Run = .{ .c = c };
+    const started = std.Io.Clock.awake.now(io);
+    const t = try std.Thread.spawn(.{}, Run.go, .{&job});
+    try io.sleep(.fromMilliseconds(500), .awake);
+    pg.conn.cancel(gpa, io, &r, options, &token, null) catch |e| {
+        std.debug.print("FAIL: cancel [{s}]: {s}\n", .{ label, @errorName(e) });
+        t.join();
+        return false;
+    };
+    t.join();
+    const took = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    const ok = job.status == .fatal_error and std.mem.eql(u8, &job.code, "57014") and took < 10_000;
+    if (!ok) std.debug.print("FAIL: cancel [{s}]: status {?} code {s} after {d} ms\n", .{ label, job.status, &job.code, took });
+    std.debug.print("interop-pg: cancel [{s}] key {d} bytes: {s} in {d} ms\n", .{ label, token.key_len, if (ok) "57014" else "NOT canceled", took });
+    return ok;
 }

@@ -283,6 +283,24 @@ and from this collection's `x509.hostname`:
   - `prefer-standby` makes a second pass over all hosts, taking any server, when the first
     found no standby;
   - libpq's assumption for servers before 9.0 (no standby) is historical and not ported.
+- **`connect_timeout`** bounds each address's whole attempt, as libpq's timer restarts for
+  each host and address: every reconnect for another encryption method and the target check
+  are inside it. Expiry moves to the next address. Zero or negative means no bound.
+  - std's `Io.Threaded` cannot time out a connect or a read, so the attempt runs as a
+    concurrent task, canceled at the deadline (`http`'s `runBounded` pattern).
+  - On an `Io` that cannot run a task concurrently (single-threaded builds), it connects
+    unbounded.
+- **Cancel** (`Conn.cancelToken`, `conn.cancel`: PQcancelCreate + PQcancelBlocking).
+  - The token is a value (pid, key of 4..256 bytes, the exact address), so another thread
+    can use it while this one waits on a query.
+  - `cancel` opens a new connection to that host and address. It negotiates encryption as
+    `connect` does (a cancel goes over TLS when the configuration says so) and obeys
+    `connect_timeout`.
+  - It sends the CancelRequest and takes the server's close as the answer; a TLS close
+    without close_notify counts as a close, as in libpq. A byte instead is
+    `UnexpectedCancelResponse`.
+  - Whether a query was canceled shows on its own connection (SQLSTATE 57014). libpq's
+    obsolete PQcancel/PQrequestCancel are not ported.
 - **Startup packet**, as libpq builds it: user, database, replication, options,
   application_name (else fallback_application_name), client_encoding, then `PGDATESTYLE`,
   `PGTZ`, `PGGEQO` unless `default`.
@@ -448,6 +466,13 @@ server; the hermetic suite covers the negotiation with scripted servers instead.
 compared with libpq's PQport, recorded by role in `src/testdata/target_libpq.txt`. 0
 differences.
 
+**Cancel, live.** A `pg_sleep(30)` runs on one thread and is canceled from another:
+- over plaintext with protocol 3.0 (a 4-byte key);
+- over plaintext with 3.2 (a 32-byte key);
+- over TLS with verify-full and 3.2.
+
+PostgreSQL 19.0 ends the query with 57014 after about 0.5 s every time.
+
 **Queries, live: the query differential.** One script (`tools/query_script.zig`) runs on
 PostgreSQL 19.0 twice: through libpq (`pgoracle exec`) and through `conn`. Both print one
 summary per operation with the same formatting code: status, columns, parameter types,
@@ -598,6 +623,10 @@ sessions to come.
 - `target_session_attrs` against scripted primaries and standbys: from ParameterStatus, from
   the check queries, a failing check query, the wrong server closed with Terminate, no host
   fitting, prefer-standby's second pass;
+- `connect_timeout` against a silent server (the next host is taken after about 1 s; alone,
+  the connect fails), 0 and negative values;
+- cancel against a scripted server: the key on a new connection, the close as the answer, a
+  byte instead, a token for an unknown host, an address nobody listens on;
 - queries: the collector (rows and NULLs, several statements, an error dropping rows, empty
   query, prepare, describe with and without columns, close, COPY, violations, the tag rules,
   `fieldNumber`, allocation failure); over a scripted server: notices, NOTIFY, ParameterStatus,
@@ -625,6 +654,9 @@ Mutants on the connection guards (2026-11-30, schemata): 11 ran, 10 KILLED and 1
 - One mutant first SURVIVED: hosts shuffled without `load_balance_hosts=random`. The
   "tried in the configured order" test now kills it.
 - A sixth run on `target_session_attrs` (2026-11-30): 8 mutants, all KILLED.
+- A seventh run on `connect_timeout` and cancel (2026-11-30): 9 mutants, 8 KILLED and 1 HANG
+  (the deadline check removed: the test waits on the silent server), after two new tests: a
+  cancel to an address nobody listens on, and `connect_timeout` 0 / negative.
 - A fifth run on queries (2026-11-30): 23 mutants. 13 were KILLED at once (2 by HANG); the 9
   survivors asked for 5 new tests (the 63-byte tag, `INSERT 12x 1`, one result per completion,
   a second ParameterDescription, rows in a describe) and for a real `errored` flag in place of
@@ -696,10 +728,8 @@ Planned, in this order (phase 1 aims at grade 3):
   - each checked differentially against libpq.
 - **Transport, what is left** (TCP, Unix sockets, multi-host order, `load_balance_hosts` are
   done):
-  - `connect_timeout` is checked, not enforced. libpq bounds each address's whole attempt.
-    std's `Io.Threaded` panics on a connect timeout ("TODO implement netConnectIpPosix with
-    timeout"), so the bound has to cancel the attempt from outside, as `http`'s `runBounded`
-    does. This comes with the per-operation timeouts.
+  - one shared bounded-call helper: `conn.bounded` and `http`'s `runBounded` are the same
+    pattern;
   - `requirepeer` (refused today);
   - TCP_NODELAY and keepalives;
   - PQconnectStart/PQconnectPoll (non-blocking).
@@ -719,7 +749,8 @@ Planned, in this order (phase 1 aims at grade 3):
   - the asynchronous calls (PQsendQuery…, PQgetResult, PQconsumeInput, waiting for NOTIFY);
   - pipeline mode;
   - single-row and chunked results, streaming of one large value, a zero-copy row view.
-- **Cancel** with protocol-3.2 keys; per-operation timeouts.
+- **Cancel, what is left:** the non-blocking calls (PQcancelStart, PQcancelPoll,
+  PQcancelSocket, PQcancelStatus, PQcancelReset).
 - **Hardening:**
   - a deterministic fuzz driver over the backend stream, SCRAM, the connection string and the
     password and service files;

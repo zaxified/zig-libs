@@ -41,12 +41,17 @@ const Step = union(enum) {
     read: u8,
     /// Close the connection at once (the server went away).
     hangup,
+    /// A CancelRequest; its pid and key are kept in `Seen`.
+    cancel_request,
 };
 
 const Seen = struct {
     done: bool = false,
     ssl_requests: usize = 0,
     reads: usize = 0,
+    cancel_pid: i32 = 0,
+    cancel_key: [256]u8 = undefined,
+    cancel_key_len: usize = 0,
     user: [32]u8 = undefined,
     user_len: usize = 0,
 };
@@ -150,6 +155,14 @@ const Fake = struct {
             .hangup => {
                 seen.done = true;
                 return;
+            },
+            .cancel_request => {
+                const len = try r.interface.takeInt(u32, .big);
+                if (len < 16 or len > 12 + 256) return error.BadCancel;
+                if (try r.interface.takeInt(u32, .big) != 80877102) return error.BadCancel;
+                seen.cancel_pid = try r.interface.takeInt(i32, .big);
+                seen.cancel_key_len = len - 12;
+                try r.interface.readSliceAll(seen.cancel_key[0..seen.cancel_key_len]);
             },
             .read => |tag| {
                 const got = try r.interface.takeByte();
@@ -729,5 +742,86 @@ test "target_session_attrs without the parameters: SHOW transaction_read_only, p
         const err = msg('E', "SERROR\x00C42883\x00Mno such function\x00\x00") ++ msg('Z', "I");
         const which, _, _ = try twoServers(io, &.{&.{ .startup, .{ .send = silent_ok }, .{ .read = 'Q' }, .{ .send = err }, .{ .read = 'X' } }}, &.{&.{ .startup, .{ .send = standby_ok } }}, "standby");
         try testing.expectEqual(@as(usize, 1), try which);
+    }
+}
+
+test "connect_timeout: a silent server times out and the next host is taken" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    // A reads the startup packet and never answers.
+    var a: Fake = undefined;
+    try a.start(io, &.{&.{.startup}});
+    var b: Fake = undefined;
+    try b.start(io, &.{&.{ .startup, .{ .send = trust_ok } }});
+    var buf: [192]u8 = undefined;
+    var d: conn.Diagnostic = .{};
+    const started = std.Io.Clock.awake.now(io);
+    const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1,127.0.0.1 port={d},{d} sslmode=disable connect_timeout=1", .{ a.port(), b.port() }), &d);
+    const took = started.durationTo(std.Io.Clock.awake.now(io));
+    try testing.expectEqual(@as(usize, 1), c.host_index);
+    c.close();
+    a.finish();
+    b.finish();
+    try testing.expect(took.toMilliseconds() >= 900);
+    try testing.expect(took.toMilliseconds() < 5000);
+    // Without another host, the timeout is the connect's failure.
+    var s: Fake = undefined;
+    try s.start(io, &.{&.{.startup}});
+    try testing.expectError(error.ConnectionFailed, connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable connect_timeout=1", .{s.port()}), &d));
+    s.finish();
+}
+
+// ── cancel ───────────────────────────────────────────────────────────────────
+
+test "cancel: a new connection to the same address sends the key; the close is the answer" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    // The first connection, then the cancel connection on the same server.
+    var f: Fake = undefined;
+    try f.start(io, &.{
+        &.{ .startup, .{ .send = trust_ok } },
+        &.{ .cancel_request, .hangup },
+        &.{ .cancel_request, .{ .send = "?" }, .hangup },
+    });
+    const env: Env = .{};
+    var buf: [128]u8 = undefined;
+    var r = try env.resolve(try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable", .{f.port()}));
+    defer r.deinit();
+    var d: conn.Diagnostic = .{};
+    const options: conn.Options = .{ .env = env.sc.environment("tester") };
+    const c = try conn.connect(testing.allocator, io, &r, options, &d);
+    const token = c.cancelToken().?;
+    // The token is a value: it outlives the connection (and the scripted
+    // server serves one connection at a time).
+    c.close();
+    try conn.cancel(testing.allocator, io, &r, options, &token, &d);
+    // A server that answers with a byte instead of closing.
+    try testing.expectError(error.UnexpectedCancelResponse, conn.cancel(testing.allocator, io, &r, options, &token, &d));
+    f.finish();
+    try testing.expectEqual(@as(i32, 12345), f.seen[1].cancel_pid);
+    try testing.expectEqualSlices(u8, "\x01\x02\x03\x04", f.seen[1].cancel_key[0..f.seen[1].cancel_key_len]);
+    try testing.expectEqual(@as(usize, 0), f.unexpected);
+    // A token for a host this configuration does not have.
+    var bad = token;
+    bad.host_index = 5;
+    try testing.expectError(error.InvalidCancelToken, conn.cancel(testing.allocator, io, &r, options, &bad, &d));
+    // Nobody listens at the token's address any more.
+    try testing.expectError(error.ConnectionFailed, conn.cancel(testing.allocator, io, &r, options, &token, &d));
+}
+
+test "connect_timeout=0 and negative mean no bound" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_][]const u8{ "0", "-5" }) |t| {
+        var f: Fake = undefined;
+        try f.start(io, &.{&.{ .startup, .{ .send = trust_ok } }});
+        var buf: [128]u8 = undefined;
+        var d: conn.Diagnostic = .{};
+        const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable connect_timeout={s}", .{ f.port(), t }), &d);
+        c.close();
+        f.finish();
     }
 }

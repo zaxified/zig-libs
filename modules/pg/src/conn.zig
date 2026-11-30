@@ -52,10 +52,10 @@
 //!
 //! - `target_session_attrs` as libpq's CONNECTION_CHECK_TARGET decides it,
 //!   with the second pass of `prefer-standby`.
+//! - `connect_timeout` per address, the whole attempt (on an `Io` that can
+//!   run a task concurrently; a single-threaded one connects unbounded).
 //!
-//! Not here yet (SPEC.md, Backlog): `requirepeer`, TCP keepalives,
-//! and `connect_timeout` (checked, not enforced: libpq bounds each address's
-//! whole attempt, which needs the per-operation timeouts).
+//! Not here yet (SPEC.md, Backlog): `requirepeer` and TCP keepalives.
 
 const std = @import("std");
 const tlsclient = @import("tlsclient");
@@ -218,6 +218,10 @@ pub const Error = Allocator.Error || std.Io.Cancelable || error{
     GssEncryptionRequired,
     /// No host is the kind of server `target_session_attrs` asks for.
     TargetSessionAttrsNotMet,
+    /// The server answered a cancel request with data instead of closing.
+    UnexpectedCancelResponse,
+    /// A cancel token for a host the configuration does not have.
+    InvalidCancelToken,
     /// `requirepeer` on a Unix socket (not done yet).
     RequirePeerUnsupported,
     /// The system has no secure random source.
@@ -308,6 +312,11 @@ pub const Conn = struct {
     /// certificate was there to answer it (libpq's `sslcertmode` check).
     cert_requested: bool = false,
     cert_sent: bool = false,
+    /// The address connected to, kept for a cancel request (which must go
+    /// to that exact address, as libpq's PQcancelCreate copies `raddr`).
+    peer_ip: ?net.IpAddress = null,
+    peer_unix_buf: [net.UnixAddress.max_len + 1]u8 = undefined,
+    peer_unix_len: usize = 0,
     /// After startup: what libpq's PGconn keeps between queries.
     notice_handler: ?NoticeHandler = null,
     max_message_len: u32 = 1 << 30,
@@ -611,6 +620,30 @@ pub const Conn = struct {
         const gpa = c.gpa;
         gpa.free(c.slab);
         gpa.destroy(c);
+    }
+
+    fn rememberAddress(c: *Conn, addr: Address) void {
+        switch (addr) {
+            .ip => |ip| c.peer_ip = ip,
+            .unix => |p| {
+                c.peer_ip = null;
+                @memcpy(c.peer_unix_buf[0..p.len], p);
+                c.peer_unix_len = p.len;
+            },
+        }
+    }
+
+    /// PQcancelCreate: what a cancel request for this connection needs, by
+    /// value, so another thread can send it while this one waits on a query.
+    /// Null when the server gave no key (libpq: "no cancellation key
+    /// received").
+    pub fn cancelToken(c: *const Conn) ?CancelToken {
+        if (c.cancel_key_len == 0) return null;
+        const pid = c.backend_pid orelse return null;
+        var t: CancelToken = .{ .host_index = c.host_index, .pid = pid, .key_len = c.cancel_key_len, .peer_ip = c.peer_ip, .unix_len = c.peer_unix_len };
+        @memcpy(t.key_buf[0..c.cancel_key_len], c.cancelKey());
+        @memcpy(t.unix_buf[0..c.peer_unix_len], c.peer_unix_buf[0..c.peer_unix_len]);
+        return t;
     }
 
     fn terminate(c: *Conn) void {
@@ -996,8 +1029,7 @@ pub fn connect(gpa: Allocator, io: std.Io, r: *const config.Resolved, options: O
     const d = diag orelse &d_local;
     d.* = .{};
     if (r.gss_enc_mode == .require) return error.GssEncryptionRequired;
-    // Checked as libpq checks it; not enforced yet (SPEC.md, Backlog).
-    _ = try connectTimeout(r);
+    const timeout = try connectTimeout(r);
 
     const c = try gpa.create(Conn);
     errdefer gpa.destroy(c);
@@ -1017,7 +1049,7 @@ pub fn connect(gpa: Allocator, io: std.Io, r: *const config.Resolved, options: O
     // the first found no standby (libpq's SERVER_TYPE_PREFER_STANDBY_PASS2).
     var target = r.target_session_attrs;
     pass: while (true) {
-        try onePass(c, r, options, &tls, order, target, d, &last) orelse {
+        try onePass(c, r, options, &tls, order, target, timeout, d, &last) orelse {
             if (target == .prefer_standby and r.hosts.len > 0) {
                 target = .any;
                 continue :pass;
@@ -1029,7 +1061,7 @@ pub fn connect(gpa: Allocator, io: std.Io, r: *const config.Resolved, options: O
 }
 
 /// One pass over the hosts; null when none took the connection.
-fn onePass(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, order: []const usize, target: config.TargetSessionAttrs, d: *Diagnostic, last: *Error) Error!?void {
+fn onePass(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, order: []const usize, target: config.TargetSessionAttrs, timeout: ?std.Io.Duration, d: *Diagnostic, last: *Error) Error!?void {
     const io = c.io;
     for (order) |hi| {
         d.host_index = hi;
@@ -1042,7 +1074,21 @@ fn onePass(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, ord
         addrs.resolve(io, h, port) catch continue;
         if (r.load_balance_hosts == .random) shuffle(io, net.IpAddress, addrs.ip[0..addrs.len]);
         for (0..addrs.count()) |ai| {
-            switch (try attempt(c, r, options, tls, hi, addrs.get(ai), target, d)) {
+            // connect_timeout bounds each address's whole attempt (every
+            // reconnect for another encryption method, the target check
+            // included); a timeout moves to the next address.
+            const deadline: ?std.Io.Clock.Timestamp = if (timeout) |t| std.Io.Clock.Timestamp.fromNow(io, .{ .raw = t, .clock = .awake }) else null;
+            const outcome = bounded(io, deadline, attempt, .{ c, r, options, tls, hi, addrs.get(ai), target, d, Purpose.startup }) catch |e| switch (e) {
+                error.Timeout => blk: {
+                    c.dropConnection();
+                    c.freeSession();
+                    break :blk Outcome.next_address;
+                },
+                // A single-threaded Io: unbounded, as before.
+                error.ConcurrencyUnavailable => try attempt(c, r, options, tls, hi, addrs.get(ai), target, d, .startup),
+                else => |x| return x,
+            };
+            switch (outcome) {
                 .ready => return {},
                 .next_address => last.* = error.ConnectionFailed,
                 .next_host => {
@@ -1057,6 +1103,79 @@ fn onePass(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, ord
         }
     }
     return null;
+}
+
+/// A cancel request's target (`Conn.cancelToken`).
+pub const CancelToken = struct {
+    /// The host (in the same `Resolved`) the connection went to.
+    host_index: usize,
+    pid: i32,
+    key_buf: [wire.max_cancel_key_len]u8 = undefined,
+    key_len: usize,
+    peer_ip: ?net.IpAddress,
+    unix_buf: [net.UnixAddress.max_len + 1]u8 = undefined,
+    unix_len: usize = 0,
+
+    pub fn key(t: *const CancelToken) []const u8 {
+        return t.key_buf[0..t.key_len];
+    }
+
+    fn address(t: *const CancelToken) Address {
+        if (t.peer_ip) |ip| return .{ .ip = ip };
+        return .{ .unix = t.unix_buf[0..t.unix_len] };
+    }
+};
+
+/// PQcancelBlocking: asks the server to cancel what the connection the
+/// token came from is running. A new connection to that host and address,
+/// with the same encryption negotiation as `connect` (so a cancel goes over
+/// TLS when the configuration says so) and `connect_timeout`; then the
+/// CancelRequest, and the server's close as the answer. `r` and `options`
+/// must be the ones the connection was made with. Whether a query was
+/// actually canceled shows on that connection (SQLSTATE 57014).
+pub fn cancel(gpa: Allocator, io: std.Io, r: *const config.Resolved, options: Options, token: *const CancelToken, diag: ?*Diagnostic) Error!void {
+    var d_local: Diagnostic = .{};
+    const d = diag orelse &d_local;
+    d.* = .{ .host_index = token.host_index };
+    if (token.host_index >= r.hosts.len) return error.InvalidCancelToken;
+    const timeout = try connectTimeout(r);
+    const c = try gpa.create(Conn);
+    defer gpa.destroy(c);
+    c.* = .{ .gpa = gpa, .io = io, .slab = try gpa.alloc(u8, slab_len) };
+    defer gpa.free(c.slab);
+    defer {
+        c.dropConnection();
+        c.freeSession();
+    }
+    var tls: Tls = .{};
+    defer tls.deinit(gpa);
+    const deadline: ?std.Io.Clock.Timestamp = if (timeout) |t| std.Io.Clock.Timestamp.fromNow(io, .{ .raw = t, .clock = .awake }) else null;
+    const args = .{ c, r, options, &tls, token.host_index, token.address(), config.TargetSessionAttrs.any, d, Purpose{ .cancel = token } };
+    const outcome = bounded(io, deadline, attempt, args) catch |e| switch (e) {
+        error.Timeout => return error.ConnectionFailed,
+        error.ConcurrencyUnavailable => try @call(.auto, attempt, args),
+        else => |x| return x,
+    };
+    if (outcome != .ready) return error.ConnectionFailed;
+}
+
+/// The CancelRequest, then libpq's PQcancelPoll: the server's close is the
+/// answer; any byte instead is an unexpected response.
+fn sendCancel(c: *Conn, t: *const CancelToken) Error!void {
+    const w = c.writer();
+    wire.writeCancelRequest(w, t.pid, t.key()) catch return fail(c, error.ConnectionLost);
+    c.flush() catch return fail(c, error.ConnectionLost);
+    const rd = c.reader();
+    _ = rd.takeByte() catch |e| switch (e) {
+        error.EndOfStream => return,
+        error.ReadFailed => {
+            // A TLS close without close_notify is the server's normal
+            // answer here (libpq takes the SSL EOF as success).
+            if (c.tls) |*tc| if (tc.read_err != null and tc.read_err.? == error.TlsConnectionTruncated) return;
+            return fail(c, error.ConnectionLost);
+        },
+    };
+    return fail(c, error.UnexpectedCancelResponse);
 }
 
 const Address = union(enum) {
@@ -1127,7 +1246,14 @@ const Outcome = enum { ready, next_address, next_host, wrong_server };
 
 /// One address: the encryption methods in libpq's order, reconnecting where
 /// libpq does.
-fn attempt(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, hi: usize, addr: Address, target: config.TargetSessionAttrs, d: *Diagnostic) Error!Outcome {
+/// What an attempt opens the connection for.
+const Purpose = union(enum) {
+    startup,
+    /// Send this CancelRequest, then wait for the server to close.
+    cancel: *const CancelToken,
+};
+
+fn attempt(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, hi: usize, addr: Address, target: config.TargetSessionAttrs, d: *Diagnostic, purpose: Purpose) Error!Outcome {
     const io = c.io;
     var methods = Methods.init(r.ssl_mode, addr == .unix);
     if (addr == .unix and nonEmpty(r.get("requirepeer")) != null) return error.RequirePeerUnsupported;
@@ -1168,6 +1294,10 @@ fn attempt(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, hi:
             }
             break :negotiate;
         }
+        if (purpose == .cancel) {
+            try sendCancel(c, purpose.cancel);
+            return .ready;
+        }
         switch (try runStartup(c, r, options, hi, d)) {
             .ready => {
                 c.max_message_len = options.max_message_len;
@@ -1180,6 +1310,7 @@ fn attempt(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, hi:
                     return .wrong_server;
                 }
                 c.host_index = hi;
+                c.rememberAddress(addr);
                 c.notice_handler = options.notice_handler;
                 return .ready;
             },
@@ -1493,11 +1624,62 @@ fn parsePort(p: ?[]const u8) error{ InvalidPort, OutOfRange }!u16 {
     return @intCast(n);
 }
 
-fn connectTimeout(r: *const config.Resolved) Error!std.Io.Timeout {
-    const s = nonEmpty(r.get("connect_timeout")) orelse return .none;
+/// libpq's connect_timeout: seconds, 0 or negative for none.
+fn connectTimeout(r: *const config.Resolved) Error!?std.Io.Duration {
+    const s = nonEmpty(r.get("connect_timeout")) orelse return null;
     const n = std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\n\r\x0b\x0c"), 10) catch return error.InvalidConnectTimeout;
-    if (n <= 0) return .none;
-    return .{ .duration = .{ .raw = .fromSeconds(n), .clock = .awake } };
+    if (n <= 0) return null;
+    return .fromSeconds(n);
+}
+
+fn BoundedResult(comptime func: anytype) type {
+    const eu = @typeInfo(@typeInfo(@TypeOf(func)).@"fn".return_type.?).error_union;
+    return (eu.error_set || error{ ConcurrencyUnavailable, Timeout })!eu.payload;
+}
+
+/// `func(args)` on a concurrent task, given until `deadline` (null: no
+/// bound), then canceled: std's `Io.Threaded` cannot put a timeout on a
+/// connect or a read ("TODO implement netConnectIpPosix with timeout"), but
+/// it can cancel the task blocked in one. The pattern is `http`'s
+/// `runBounded` (SPEC.md, Backlog: one shared helper). A success that lands
+/// in the cancelation window is still a success.
+fn bounded(io: std.Io, deadline: ?std.Io.Clock.Timestamp, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) BoundedResult(func) {
+    const Result = @typeInfo(@TypeOf(func)).@"fn".return_type.?;
+    const Ctx = struct {
+        io: std.Io,
+        args: std.meta.ArgsTuple(@TypeOf(func)),
+        result: Result = undefined,
+        /// 0 while the task runs, 1 once `result` is set; the futex word.
+        state: std.atomic.Value(u32) = .init(0),
+
+        fn run(ctx: *@This()) void {
+            ctx.result = @call(.auto, func, ctx.args);
+            ctx.state.store(1, .release);
+            ctx.io.futexWake(u32, &ctx.state.raw, 1);
+        }
+    };
+    const d = deadline orelse return @call(.auto, func, args);
+    var ctx: Ctx = .{ .io = io, .args = args };
+    var future = io.concurrent(Ctx.run, .{&ctx}) catch return error.ConcurrencyUnavailable;
+    var expired = false;
+    var canceled = false;
+    while (ctx.state.load(.acquire) == 0) {
+        if (d.durationFromNow(io).raw.nanoseconds <= 0) {
+            expired = true;
+            break;
+        }
+        io.futexWaitTimeout(u32, &ctx.state.raw, 0, .{ .deadline = d }) catch {
+            canceled = true;
+            break;
+        };
+    }
+    if (!expired and !canceled) {
+        future.await(io);
+        return ctx.result;
+    }
+    future.cancel(io);
+    if (ctx.result) |v| return v else |_| {}
+    return if (expired) error.Timeout else error.Canceled;
 }
 
 fn shuffle(io: std.Io, comptime T: type, items: []T) void {

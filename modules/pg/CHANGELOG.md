@@ -5,6 +5,18 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — `connect_timeout` and cancel.
+  - `connect_timeout` is now enforced, per address, over the whole attempt as libpq's timer
+    is (a concurrent task canceled at the deadline; single-threaded `Io`s connect unbounded);
+    expiry moves to the next address.
+  - `conn.Conn.cancelToken` (PQcancelCreate) and `conn.cancel` (PQcancelBlocking): a new
+    connection to the same address with the same encryption negotiation and timeout, the
+    CancelRequest, the close as the answer.
+  - New errors `UnexpectedCancelResponse`, `InvalidCancelToken`.
+  - Live: `pg_sleep(30)` canceled from another thread over plaintext 3.0 and 3.2 and over
+    TLS (32-byte keys): 57014 after about 0.5 s.
+  - 9 mutants killed after two new tests.
+
 - **2026-11-30** — `target_session_attrs` (any, read-write, read-only, primary, standby,
   prefer-standby), as libpq's CONNECTION_CHECK_TARGET decides it.
   - The server's kind comes from ParameterStatus, else from `SHOW transaction_read_only` /
