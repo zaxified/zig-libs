@@ -368,7 +368,8 @@ stamps_pending() {
     fi
     # A VOLATILE stamp (5th column `v`: live peer or environment gap, see
     # stamps_record) counts for 24 hours, and not at all under
-    # ZIGLIBS_STRICT_STAMPS=1 -- which CI sets on tags and scheduled runs.
+    # ZIGLIBS_STRICT_STAMPS=1 -- which CI sets on every full run (scheduled and
+    # dispatched alike, since 2026-11-30); only pushes are lenient.
     local cutoff=""
     [[ "${ZIGLIBS_STRICT_STAMPS:-0}" == 1 ]] || cutoff="$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)"
     awk -F'\t' -v lane="$lane" -v mods="$mods" -v cutoff="$cutoff" '

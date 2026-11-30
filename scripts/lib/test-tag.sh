@@ -19,6 +19,13 @@ set -u
 # repository on 2026-11-15 (core.bare=true, user t@t, scratch commits on main).
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
     GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX GIT_NAMESPACE
+# Same for what auto-release.sh reads to decide whether a run is live: each case
+# sets the ones it means. A `release: live` dispatch exports ZIGLIBS_RELEASE=live
+# to every step, so the dispatch case that "did not ask" saw it asking and the
+# self-test failed only on the one run that releases (2026-11-29).
+unset ZIGLIBS_RELEASE ZIGLIBS_DRY_RUN ZIGLIBS_STRICT_STAMPS AUTO_TAG_LIVE GITHUB_EVENT_NAME \
+    GITHUB_REF GITHUB_OUTPUT AUTO_RELEASE_DAY GIT_AUTHOR_EMAIL GIT_AUTHOR_NAME \
+    GIT_COMMITTER_EMAIL GIT_COMMITTER_NAME
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 

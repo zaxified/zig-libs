@@ -286,11 +286,17 @@ env:
   # not a repository variable, so the commit a run tested says what that run did.
   AUTO_TAG_LIVE: "1"
   # Volatile stamps (a live peer, or an environment gap that made tests skip)
-  # count for 24 hours on pushes and dispatches, and never where a tag can come
-  # out: the tag is the claim that every lane passed, so those modules run for
-  # real there, and test.sh re-takes every interop anchor. Green stamps of an
+  # count for 24 hours on pushes only, and never on a full run: a dispatch and a
+  # scheduled run are the same run (owner 2026-11-30: "full CI and the tag are
+  # one thing"), the tag only adds the release jobs. Those modules run for real
+  # there, and test.sh re-takes every interop anchor. Green stamps of an
   # unchanged fingerprint still count, so this is not the whole matrix again.
-  ZIGLIBS_STRICT_STAMPS: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.release == 'live')) && '1' || '0' }}
+  # ⛔ Until 2026-11-30 a dispatch without `release: live` was lenient: anchors
+  # re-taken only when their fingerprint moved or once a week, volatile stamps
+  # credited for 24 h, so a green full CI did not run what the tag runs (4 of 9
+  # release runs green 11-17..11-29). Strict, the interop lane takes ~32 min
+  # instead of ~9, in parallel with `small` (~65 min), so the run is no longer.
+  ZIGLIBS_STRICT_STAMPS: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '1' || '0' }}
   # What a dispatch asked for; empty on every other event. auto-release.sh
   # `is_live` reads it, so a dispatch is live only when it said so.
   ZIGLIBS_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.release || '' }}
