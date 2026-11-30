@@ -463,10 +463,17 @@ fn finishQueries(f: *Fake) void {
 const Notices = struct {
     count: usize = 0,
     last_code: [5]u8 = @splat(' '),
+    last_text: [64]u8 = undefined,
+    last_text_len: usize = 0,
     fn handle(ctx: ?*anyopaque, n: *const @import("query.zig").Result) void {
         const self: *Notices = @ptrCast(@alignCast(ctx.?));
         self.count += 1;
         if (n.errorField('C')) |c| @memcpy(&self.last_code, c[0..5]);
+        self.last_text_len = @min(n.error_message.len, self.last_text.len);
+        @memcpy(self.last_text[0..self.last_text_len], n.error_message[0..self.last_text_len]);
+    }
+    fn text(self: *const Notices) []const u8 {
+        return self.last_text[0..self.last_text_len];
     }
 };
 
@@ -491,6 +498,7 @@ test "exec: rows, notices to the hook, NOTIFY queued, ParameterStatus kept, an e
     }
     try testing.expectEqual(@as(usize, 1), notices.count);
     try testing.expectEqualStrings("01000", &notices.last_code);
+    try testing.expectEqualStrings("WARNING:  careful\n", notices.text());
     try testing.expectEqualStrings("x", c.parameter("application_name").?);
     var n = (try c.nextNotification()).?;
     try testing.expectEqualStrings("ch", n.channel);
@@ -1099,6 +1107,79 @@ test "isBusy does not wait on a message that has only partly arrived" {
     defer r.deinit();
     try testing.expectEqualStrings("42", r.value(0, 0).?);
     try testing.expect((try c.getResult()) == null);
+    c.close();
+    finishQueries(&f);
+}
+
+const syntax_error = msg('E', "SERROR\x00VERROR\x00C42601\x00Msyntax error at or near \"FRM\"\x00P10\x00\x00");
+
+test "error texts: the cursor from the query sent, the connection's text, the verbosity, no query for a prepared execution" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },                           .{ .send = syntax_error ++ msg('Z', "I") },
+        .{ .read = 'Q' },                           .{ .send = one_row ++ msg('Z', "I") },
+        .{ .read = 'Q' },                           .{ .send = syntax_error ++ msg('Z', "I") },
+        .{ .read = 'B' },                           .{ .read = 'D' },
+        .{ .read = 'E' },                           .{ .read = 'S' },
+        .{ .send = syntax_error ++ msg('Z', "I") },
+    }, .{});
+    const at_frm = "ERROR:  syntax error at or near \"FRM\"\nLINE 1: SELECT 1 FRM t\n                 ^\n";
+    {
+        var r = try c.exec("SELECT 1 FRM t");
+        defer r.deinit();
+        try testing.expectEqualStrings(at_frm, r.error_message);
+        try testing.expectEqualStrings(at_frm, c.errorMessage());
+        const v = try r.verboseErrorMessage(testing.allocator, .verbose, .always);
+        defer testing.allocator.free(v);
+        try testing.expectEqualStrings("ERROR:  42601: syntax error at or near \"FRM\"\nLINE 1: SELECT 1 FRM t\n                 ^\n", v);
+        const q = try r.verboseErrorMessage(testing.allocator, .sqlstate, .never);
+        defer testing.allocator.free(q);
+        try testing.expectEqualStrings("ERROR:  42601\n", q);
+    }
+    {
+        var r = try c.exec("SELECT 42");
+        defer r.deinit();
+        // A new command cycle clears the connection's text.
+        try testing.expectEqualStrings("", c.errorMessage());
+        try testing.expectEqualStrings("", r.error_message);
+        try testing.expectError(error.NotAnErrorResult, r.verboseErrorMessage(testing.allocator, .default, .errors));
+    }
+    try testing.expectEqual(@import("message.zig").Verbosity.default, c.setErrorVerbosity(.terse));
+    {
+        var r = try c.exec("SELECT 1 FRM t");
+        defer r.deinit();
+        try testing.expectEqualStrings("ERROR:  syntax error at or near \"FRM\" at character 10\n", r.error_message);
+    }
+    _ = c.setErrorVerbosity(.default);
+    {
+        // libpq keeps no query text for a prepared statement's execution.
+        var r = try c.execPrepared("s", .{});
+        defer r.deinit();
+        try testing.expectEqualStrings("ERROR:  syntax error at or near \"FRM\" at character 10\n", r.error_message);
+    }
+    c.close();
+    finishQueries(&f);
+}
+
+test "a lost connection's result has a text of its own, after the server's" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .{ .send = msg('E', "SFATAL\x00C57P01\x00Mterminating\x00\x00") },
+        .hangup,
+    }, .{});
+    var r = try c.exec("SELECT 1");
+    defer r.deinit();
+    try testing.expectEqualStrings("FATAL:  terminating\nconnection to the server lost\n", r.error_message);
+    const v = try r.verboseErrorMessage(testing.allocator, .verbose, .always);
+    defer testing.allocator.free(v);
+    try testing.expectEqualStrings(r.error_message, v);
     c.close();
     finishQueries(&f);
 }

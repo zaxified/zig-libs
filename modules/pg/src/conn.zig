@@ -73,6 +73,7 @@ const tlsname = @import("tlsname.zig");
 const x509 = @import("x509");
 const scram = @import("scram.zig");
 const query = @import("query.zig");
+const message = @import("message.zig");
 
 const net = std.Io.net;
 const Reader = std.Io.Reader;
@@ -81,6 +82,9 @@ const Allocator = std.mem.Allocator;
 const Certificate = std.crypto.Certificate;
 
 pub const default_port: u16 = 5432;
+
+/// The text of the error result for a connection lost under a command.
+const lost_text = "connection to the server lost\n";
 /// The ALPN protocol PostgreSQL 17+ servers speak.
 pub const alpn_protocol = "postgresql";
 
@@ -130,6 +134,14 @@ pub const Options = struct {
     /// The largest backend message taken after startup (a DataRow, an
     /// error). PostgreSQL's own limit for a value is 1 GiB.
     max_message_len: u32 = 1 << 30,
+    /// How error and notice texts are written (PQsetErrorVerbosity,
+    /// PQsetErrorContextVisibility; libpq's defaults).
+    verbosity: message.Verbosity = .default,
+    show_context: message.ContextVisibility = .errors,
+    /// Which characters take two columns under the error cursor (libpq:
+    /// East Asian wide and fullwidth). The module ships no Unicode tables;
+    /// null counts every character as one column.
+    wide_char: ?*const fn (cp: u21) bool = null,
 };
 
 pub const NoticeHandler = struct {
@@ -493,6 +505,31 @@ pub const Conn = struct {
         return last orelse error.ProtocolViolation;
     }
 
+    // ── error texts ─────────────────────────────────────────────────────────
+
+    /// PQerrorMessage, for commands: the error texts of the current command
+    /// cycle (cleared when a new one starts), as `query.Result.error_message`
+    /// has them. libpq's own sentences for its refusals are not kept here:
+    /// those are this module's Zig errors.
+    pub fn errorMessage(c: *const Conn) []const u8 {
+        return c.m.conn_error.items;
+    }
+
+    /// PQsetErrorVerbosity: for the results that arrive from now on; the
+    /// previous setting.
+    pub fn setErrorVerbosity(c: *Conn, v: message.Verbosity) message.Verbosity {
+        const old = c.m.settings.verbosity;
+        c.m.settings.verbosity = v;
+        return old;
+    }
+
+    /// PQsetErrorContextVisibility; the previous setting.
+    pub fn setErrorContextVisibility(c: *Conn, v: message.ContextVisibility) message.ContextVisibility {
+        const old = c.m.settings.show_context;
+        c.m.settings.show_context = v;
+        return old;
+    }
+
     // ── asynchronous commands (PQsendQuery and its siblings) ────────────────
 
     /// PQsendQuery: the Query message, sent; `getResult` takes the results,
@@ -502,8 +539,12 @@ pub const Conn = struct {
         try c.sendStart();
         if (c.m.pipeline != .off) return error.NotAllowedInPipelineMode;
         try checkText(sql);
-        wire.writeQuery(c.writer(), sql) catch |e| return c.encodeFailed(e);
-        return c.sendDone(.simple);
+        const text = try c.gpa.dupe(u8, sql);
+        wire.writeQuery(c.writer(), sql) catch |e| {
+            c.gpa.free(text);
+            return c.encodeFailed(e);
+        };
+        return c.sendDone(.simple, text);
     }
 
     /// PQsendQueryParams.
@@ -512,9 +553,12 @@ pub const Conn = struct {
         try checkText(sql);
         if (p.types.len > std.math.maxInt(u16)) return error.TooLarge;
         try checkParams(p);
-        wire.writeParse(c.writer(), "", sql, p.types) catch |e| return c.encodeFailed(e);
-        try c.bindExecute("", p);
-        return c.sendDone(.extended);
+        const text = try c.gpa.dupe(u8, sql);
+        c.writeParseBind(sql, p) catch |e| {
+            c.gpa.free(text);
+            return e;
+        };
+        return c.sendDone(.extended, text);
     }
 
     /// PQsendPrepare.
@@ -523,8 +567,12 @@ pub const Conn = struct {
         try checkText(name);
         try checkText(sql);
         if (types.len > std.math.maxInt(u16)) return error.TooLarge;
-        wire.writeParse(c.writer(), name, sql, types) catch |e| return c.encodeFailed(e);
-        return c.sendDone(.prepare);
+        const text = try c.gpa.dupe(u8, sql);
+        wire.writeParse(c.writer(), name, sql, types) catch |e| {
+            c.gpa.free(text);
+            return c.encodeFailed(e);
+        };
+        return c.sendDone(.prepare, text);
     }
 
     /// PQsendQueryPrepared.
@@ -534,7 +582,8 @@ pub const Conn = struct {
         try checkText(name);
         try checkParams(p);
         try c.bindExecute(name, p);
-        return c.sendDone(.extended);
+        // libpq keeps no query text for a prepared statement's execution.
+        return c.sendDone(.extended, null);
     }
 
     /// PQsendDescribePrepared.
@@ -567,10 +616,11 @@ pub const Conn = struct {
         while (true) {
             try c.parseBuffered();
             if (c.broken and c.m.status != .idle) {
-                // The connection ended under a command: libpq's own error
-                // result, then the end.
+                // The connection ended under a command: an error result of
+                // the module's own, then the end.
                 c.m.lost(c.gpa);
-                return query.connectionLost(c.gpa);
+                try c.m.conn_error.appendSlice(c.gpa, lost_text);
+                return query.connectionLost(c.gpa, try c.gpa.dupe(u8, c.m.conn_error.items));
             }
             switch (c.m.take(c.gpa)) {
                 .result => |r| return r,
@@ -744,10 +794,19 @@ pub const Conn = struct {
     /// The request is buffered: queued, and sent unless in pipeline mode
     /// (where the writer sends once its buffer fills, as libpq's
     /// pqPipelineFlush does past its threshold).
-    fn sendDone(c: *Conn, cmd: query.Command) QueryError!void {
-        if (c.m.pipeline == .off and cmd != .simple) wire.writeSync(c.writer()) catch return c.lost();
-        c.m.sent(c.gpa, cmd);
+    /// `text` (owned) is the query an error position refers to.
+    fn sendDone(c: *Conn, cmd: query.Command, text: ?[]u8) QueryError!void {
+        if (c.m.pipeline == .off and cmd != .simple) wire.writeSync(c.writer()) catch {
+            if (text) |t| c.gpa.free(t);
+            return c.lost();
+        };
+        c.m.sentQuery(c.gpa, cmd, text);
         if (c.m.pipeline == .off) c.flush() catch return c.lost();
+    }
+
+    fn writeParseBind(c: *Conn, sql: []const u8, p: Params) QueryError!void {
+        wire.writeParse(c.writer(), "", sql, p.types) catch |e| return c.encodeFailed(e);
+        try c.bindExecute("", p);
     }
 
     fn sendTyped(c: *Conn, cmd: query.Command, target: wire.Target, name: []const u8) QueryError!void {
@@ -755,7 +814,7 @@ pub const Conn = struct {
         try checkText(name);
         const w = c.writer();
         (if (cmd == .describe) wire.writeDescribe(w, target, name) else wire.writeClose(w, target, name)) catch |e| return c.encodeFailed(e);
-        return c.sendDone(cmd);
+        return c.sendDone(cmd, null);
     }
 
     fn encodeFailed(c: *Conn, e: wire.EncodeError) QueryError {
@@ -943,6 +1002,7 @@ pub const Conn = struct {
             error.ProtocolViolation => unreachable, // building fields only
         };
         defer r.deinit();
+        try c.m.describe(c.gpa, &r);
         h.handle(h.ctx, &r);
     }
 
@@ -967,6 +1027,7 @@ pub const Conn = struct {
             };
         }
         gop.value_ptr.* = v;
+        if (std.mem.eql(u8, name, "client_encoding")) c.m.settings.display.encoding = .of(value);
     }
 
     /// Sends Terminate (and TLS close_notify), closes, frees.
@@ -1663,6 +1724,10 @@ fn attempt(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, hi:
         switch (try runStartup(c, r, options, hi, d)) {
             .ready => {
                 c.max_message_len = options.max_message_len;
+                c.m.settings = .{ .verbosity = options.verbosity, .show_context = options.show_context, .display = .{
+                    .encoding = .of(c.parameter("client_encoding") orelse "UTF8"),
+                    .wide = options.wide_char,
+                } };
                 if (!try checkTarget(c, target)) {
                     // libpq closes politely and tries the next host (not
                     // the next address of this one).

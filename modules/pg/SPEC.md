@@ -381,8 +381,36 @@ sans I/O):
     error at the sync point itself (a deferred constraint at the implicit commit) keeps the
     sync queued;
   - the queue of commands sent is a ring, so a long pipeline does not grow it without bound.
-- **A lost connection under a command:** `getResult` gives libpq's field-less `.fatal_error`
-  once, then null; later sends fail with `ConnectionBroken`.
+- **A lost connection under a command:** `getResult` gives a field-less `.fatal_error` once
+  (as libpq does; its text is this module's own, after the server's), then null; later sends
+  fail with `ConnectionBroken`.
+- **Error and notice texts** (`message.zig`, libpq's layout, this module's code):
+  - every error and notice result carries `error_message` (PQresultErrorMessage), formatted
+    when it arrives with the connection's settings: `Options.verbosity` / `show_context`,
+    changed by `setErrorVerbosity` / `setErrorContextVisibility` (libpq's defaults: default,
+    errors); `verboseErrorMessage` (PQresultVerboseErrorMessage) formats it again with
+    others;
+  - the layout: severity, the SQLSTATE (verbose), the message; the position as a cursor
+    (`LINE n:` and a caret) when the query is known and the form is not terse, else " at
+    character N"; DETAIL, HINT, QUERY, CONTEXT (by visibility: notices only under
+    `always`); the object names and the source location (verbose); `sqlstate` gives the
+    severity and the code only;
+  - the query a statement position refers to is the one sent (simple, `execParams`,
+    `prepare`), kept with the command as libpq keeps it; none for a prepared execution,
+    a describe or a close; an internal position points into the QUERY field;
+  - the cursor line: lines split at ``, `
+` (a `
+` pair once), tabs shown as spaces,
+    the line cut to 60 columns keeping the caret 10 from the right end;
+  - characters by the client_encoding: UTF-8 by code point, single-byte encodings by byte;
+    the other multibyte encodings by byte for now (Backlog);
+  - libpq counts East Asian wide characters as two columns from Unicode data. The module
+    ships no Unicode tables (no third-party data in a consumer's binary):
+    `Options.wide_char` takes the test from the caller, else every character is one
+    column;
+  - `errorMessage` (PQerrorMessage) holds the error texts of the current command cycle,
+    cleared when a new one starts. libpq's own sentences for its refusals ("another command
+    is already in progress", …) are not reproduced: they are Zig errors here.
 - **Large messages.** A message that fits the read buffer is decoded in place. A larger one (a
   big value) is read into an allocation, up to `Options.max_message_len` (1 GiB, PostgreSQL's
   own value limit).
@@ -554,6 +582,16 @@ ReadyForQuery after the abort.
 0 differences at first capture after two fixes found by the run:
 - libpq's own error result when the connection dies;
 - the nameless COPY columns.
+
+The error texts (2026-11-30) add 112 operations: eleven errors and a notice under seven
+verbosity × context settings (the cursor over one and several lines with `\r\n` and a tab,
+UTF-8 and wide characters, a check and a unique constraint, a PL/pgSQL internal query, an
+extended and a prepare error), long lines cut on the right and on both sides, a LATIN1
+client_encoding, and asynchronous and pipelined errors. Each result prints
+PQresultErrorMessage and PQresultVerboseErrorMessage (verbose, context always), each notice
+its text, and an error's operation PQerrorMessage. Ours runs with a `wide_char` test from
+`unitext` (the interop tool may use Unicode data: it is not shipped). 409 operations, 0
+differences at first capture, stable across runs.
 
 The asynchronous script found one more: PQnotifies (and PQisBusy) parse what is already
 received before answering, so `nextNotification` does too.
@@ -826,7 +864,9 @@ Planned, in this order (phase 1 aims at grade 3):
   - OpenSSL's legacy encrypted keys (`Proc-Type: 4,ENCRYPTED`), which `keycodec` does not read.
 - **Queries, what is left** (simple and extended, prepare/describe/close, results, notices,
   NOTIFY, ParameterStatus are done):
-  - PQresultErrorMessage / PQerrorMessage text with libpq's verbosity and context settings;
+  - the error cursor over the multibyte encodings other than UTF-8 (EUC_*, SJIS, BIG5, GBK,
+    UHC, GB18030, JOHAB): character lengths from the encodings' standards (with the
+    escaping work of phase 2);
   - single-row and chunked results, streaming of one large value, a zero-copy row view;
   - libpq makes an error result of an unexpected message; here it is `ProtocolViolation`
     (kept: a broken stream should not look like a server error).

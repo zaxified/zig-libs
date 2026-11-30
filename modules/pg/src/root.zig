@@ -59,6 +59,8 @@ pub const config = @import("config.zig");
 pub const tlsname = @import("tlsname.zig");
 pub const conn = @import("conn.zig");
 pub const query = @import("query.zig");
+/// Error and notice texts (PQresultErrorMessage's layout).
+pub const message = @import("message.zig");
 
 /// What the pinned libpq reports about itself, observed from the running
 /// library by `tools/interop.zig` (never taken from PostgreSQL's source):
@@ -90,6 +92,7 @@ test {
     _ = @import("tlsname.zig");
     _ = @import("conn.zig");
     _ = @import("query.zig");
+    _ = @import("message.zig");
     // Scripted servers run on a thread of their own.
     if (!@import("builtin").single_threaded) {
         _ = @import("conn_test.zig");

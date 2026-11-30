@@ -63,6 +63,7 @@
 const std = @import("std");
 const pg = @import("pg");
 const script = @import("query_script.zig");
+const unitext = @import("unitext");
 
 const image = "docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e";
 const oracle_src = "modules/pg/tools/pgoracle.zig";
@@ -1718,6 +1719,7 @@ fn queryScript(a: std.mem.Allocator, ci: []const u8) ![]u8 {
     try s.q("COMMIT");
     try s.q("DROP TABLE pgq_t, pgq_u");
     try asyncScript(s);
+    try errorTextScript(s);
     // A FATAL error ends the connection behind its result.
     try s.c(ci);
     try s.q("SELECT pg_terminate_backend(pg_backend_pid())");
@@ -1725,6 +1727,53 @@ fn queryScript(a: std.mem.Allocator, ci: []const u8) ![]u8 {
     try s.c(ci);
     try s.q("COPY (SELECT 1, 2) TO STDOUT");
     return w.written();
+}
+
+/// Error and notice texts (PQresultErrorMessage, PQresultVerboseErrorMessage,
+/// PQerrorMessage) under each verbosity and context setting.
+fn errorTextScript(s: anytype) !void {
+    const wide_line = "SELECT '" ++ "\u{4e2d}\u{6587}" ++ "' FRM t";
+    const long_tail: [80]u8 = @splat('a');
+    try s.q("DROP TABLE IF EXISTS pgq_e");
+    try s.q("CREATE TABLE pgq_e (a int CONSTRAINT pgq_e_a UNIQUE, b int CHECK (b > 0))");
+    for ([_][2]u8{ .{ 1, 1 }, .{ 0, 1 }, .{ 2, 2 }, .{ 3, 1 }, .{ 1, 0 }, .{ 2, 0 }, .{ 0, 2 } }) |v| {
+        try s.w.print("V\t{d}\t{d}\n", .{ v[0], v[1] });
+        try s.q("SELECT 1 FRM t");
+        try s.q("SELECT 1,\r\n  2,\n\t3 FRM t");
+        try s.q("SELECT 'é', 'ü', x FROM (SELECT 1) AS q");
+        try s.q(wide_line);
+        try s.q("SELECT 1/0");
+        try s.q("INSERT INTO pgq_e VALUES (1, 1), (1, 1)");
+        try s.q("INSERT INTO pgq_e VALUES (2, -1)");
+        try s.q("DO $$BEGIN PERFORM 1 FROM nope; END$$");
+        try s.q("DO $$BEGIN RAISE NOTICE 'n' USING HINT = 'h'; RAISE EXCEPTION 'boom' USING DETAIL = 'd', HINT = 'hh'; END$$");
+        try s.x("SELECT $1::int FRM t", "-", &.{"1"}, "-", 0);
+        try s.p("pgq_bad", "SELECT 1 FRM t", "-");
+    }
+    try s.w.writeAll("V\t1\t1\n");
+    // Long lines cut on the right, and on both sides.
+    try s.q("SELECT nope1, " ++ long_tail);
+    try s.q("SELECT " ++ long_tail ++ ", nope2 FROM (SELECT 1) AS q, " ++ long_tail ++ " AS b");
+    try s.q("SELECT " ++ long_tail ++ " " ++ long_tail ++ " FRM t");
+    // A position past a line break that ends the query, and on line 1 of many.
+    try s.q("SELECT\n1 FRM\n");
+    try s.q("SELECT x\nFROM (SELECT 1) AS q\n-- c\n");
+    // A single-byte client encoding counts bytes.
+    try s.q("SET client_encoding = 'LATIN1'");
+    try s.q("SELECT '\xe9\xe9', y FROM (SELECT 1) AS q");
+    try s.q("RESET client_encoding");
+    // Asynchronous and pipelined errors carry their texts too.
+    try s.sq("SELECT 1; SELECT 1 FRM t");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 3);
+    try s.k("PE", 1);
+    try s.sx("SELECT 1 FRM t", "-", &.{}, "-", 0);
+    try s.sx("SELECT 2", "-", &.{}, "-", 0);
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 5);
+    try s.k("PX", 1);
+    try s.q("DROP TABLE pgq_e");
 }
 
 /// PQsend… with PQgetResult, and pipeline mode.
@@ -1949,6 +1998,12 @@ const OursResult = struct {
     pub fn errorField(x: OursResult, code: u8) ?[]const u8 {
         return if (x.r) |r| r.errorField(code) else null;
     }
+    pub fn errorMessage(x: OursResult) []const u8 {
+        return if (x.r) |r| r.error_message else "";
+    }
+    pub fn verboseMessage(x: OursResult, a: std.mem.Allocator) ![]const u8 {
+        return x.r.?.verboseErrorMessage(a, .verbose, .always);
+    }
 };
 
 const OurNotices = struct {
@@ -1957,7 +2012,7 @@ const OurNotices = struct {
 
     fn handle(ctx: ?*anyopaque, n: *const pg.query.Result) void {
         const self: *OurNotices = @ptrCast(@alignCast(ctx.?));
-        const line = std.fmt.allocPrint(self.a, "{s}:{s}:{x}", .{ n.errorField('V') orelse "", n.errorField('C') orelse "", n.errorField('M') orelse "" }) catch return;
+        const line = std.fmt.allocPrint(self.a, "{s}:{s}:{x}:{x}", .{ n.errorField('V') orelse "", n.errorField('C') orelse "", n.errorField('M') orelse "", n.error_message }) catch return;
         self.list.append(self.a, line) catch {};
     }
 };
@@ -1983,22 +2038,37 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
             .flush_request => conn.?.sendFlushRequest(),
             .flush => conn.?.flush(),
             .wait => |ms| io.sleep(.fromMilliseconds(ms), .awake),
+            .error_settings => |x| blk: {
+                _ = conn.?.setErrorVerbosity(switch (x.verbosity) {
+                    0 => .terse,
+                    1 => .default,
+                    2 => .verbose,
+                    3 => .sqlstate,
+                });
+                _ = conn.?.setErrorContextVisibility(switch (x.context) {
+                    0 => .never,
+                    1 => .errors,
+                    else => .always,
+                });
+                break :blk {};
+            },
             else => null,
         };
         if (done) |d| {
             try out.writeAll(if (d) |_| "OK" else |_| "FAIL");
-            try oursTrailer(a, gpa, conn.?, &notices, out);
+            try oursTrailer(a, gpa, conn.?, &notices, false, out);
             continue;
         }
         if (op == .get_result) {
             var res = conn.?.getResult() catch |e| {
                 try out.print("ERROR-{s} nf=0 nt=0 f= p= v= cmd= tup= oid=0 e=", .{@errorName(e)});
-                try oursTrailer(a, gpa, conn.?, &notices, out);
+                try oursTrailer(a, gpa, conn.?, &notices, false, out);
                 continue;
             };
             defer if (res) |*r| r.deinit();
-            try script.summary(out, OursResult{ .r = if (res) |*r| r else null });
-            try oursTrailer(a, gpa, conn.?, &notices, out);
+            const view: OursResult = .{ .r = if (res) |*r| r else null };
+            try script.summary(out, a, view);
+            try oursTrailer(a, gpa, conn.?, &notices, res != null and script.showsConnError(view), out);
             continue;
         }
         var res: anyerror!pg.query.Result = switch (op) {
@@ -2009,7 +2079,7 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
                 defer p.deinit();
                 var r = try pg.config.resolve(gpa, &p, .none, null);
                 defer r.deinit();
-                conn = pg.conn.connect(gpa, io, &r, .{ .notice_handler = .{ .ctx = &notices, .handle = OurNotices.handle } }, null) catch |e| {
+                conn = pg.conn.connect(gpa, io, &r, .{ .notice_handler = .{ .ctx = &notices, .handle = OurNotices.handle }, .wide_char = wideChar }, null) catch |e| {
                     try out.print("CONNECT-FAILED {s}\n", .{@errorName(e)});
                     return;
                 };
@@ -2027,17 +2097,19 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
             else => unreachable,
         };
         defer if (res) |*r| r.deinit() else |_| {};
+        var conn_error = false;
         if (res) |*r| {
-            try script.summary(out, OursResult{ .r = r });
+            try script.summary(out, a, OursResult{ .r = r });
+            conn_error = script.showsConnError(OursResult{ .r = r });
         } else |e| if (e == error.NotAllowedInPipelineMode) {
             // libpq's PQexec answers NULL.
-            try script.summary(out, OursResult{ .r = null });
+            try script.summary(out, a, OursResult{ .r = null });
         } else {
             // libpq answers a dead connection with a NULL-less error result;
             // print what we got so a difference shows.
             try out.print("ERROR-{s} nf=0 nt=0 f= p= v= cmd= tup= oid=0 e=", .{@errorName(e)});
         }
-        try oursTrailer(a, gpa, conn.?, &notices, out);
+        try oursTrailer(a, gpa, conn.?, &notices, conn_error, out);
     }
 }
 
@@ -2055,7 +2127,16 @@ fn sendRequest(a: std.mem.Allocator, c: *pg.conn.Conn, op: script.Op) !void {
     };
 }
 
-fn oursTrailer(a: std.mem.Allocator, gpa: std.mem.Allocator, c: *pg.conn.Conn, notices: *const OurNotices, out: *std.Io.Writer) !void {
+/// libpq's wide characters (from Unicode data, which this tool may use: it
+/// is not shipped).
+fn wideChar(cp: u21) bool {
+    return switch (unitext.eastAsianWidth(cp)) {
+        .w, .f => true,
+        else => false,
+    };
+}
+
+fn oursTrailer(a: std.mem.Allocator, gpa: std.mem.Allocator, c: *pg.conn.Conn, notices: *const OurNotices, conn_error: bool, out: *std.Io.Writer) !void {
     var notifies: std.ArrayList([]const u8) = .empty;
     while (try c.nextNotification()) |n0| {
         var n = n0;
@@ -2071,7 +2152,7 @@ fn oursTrailer(a: std.mem.Allocator, gpa: std.mem.Allocator, c: *pg.conn.Conn, n
     };
     var params: [script.watched_parameters.len]?[]const u8 = undefined;
     for (script.watched_parameters, &params) |name, *pp| pp.* = c.parameter(name);
-    try script.trailer(out, notices.list.items, notifies.items, tx, @backingInt(c.pipelineStatus()), &params);
+    try script.trailer(out, notices.list.items, notifies.items, tx, @backingInt(c.pipelineStatus()), &params, if (conn_error) c.errorMessage() else null);
 }
 
 fn wireFormats(a: std.mem.Allocator, f: []const u16) ![]pg.wire.Format {

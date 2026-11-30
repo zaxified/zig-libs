@@ -287,7 +287,7 @@ pub const module_list = [_]Module{
     .{ .name = "iec104", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "fleetsim", .libs = &.{"net"}, .deps = &.{ "modbus", "dnp3", "iec104", "s7comm", "bacnet", "enip", "opcua", "netsim", "clock" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "smtp", .libs = &.{"net"}, .deps = &.{ "netaddr", "b64ct", "datefmt" }, .test_deps = &.{"testkit"}, .timing = true },
-    .{ .name = "pg", .libs = &.{"net"}, .deps = &.{ "x509", "tlsclient", "keycodec" }, .test_deps = &.{ "testkit", "tlsserver" } }, // PostgreSQL client, libpq parity (in development on branch `pg`); x509: the verify-full host check; tlsclient: TLS; keycodec: PEM root certificates
+    .{ .name = "pg", .libs = &.{"net"}, .deps = &.{ "x509", "tlsclient", "keycodec" }, .test_deps = &.{ "testkit", "tlsserver" }, .interop_deps = &.{"unitext"} }, // PostgreSQL client, libpq parity (in development on branch `pg`); x509: the verify-full host check; tlsclient: TLS; keycodec: PEM root certificates
     .{ .name = "imap", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .live = true },
     .{ .name = "iec61850", .libs = &.{"net"}, .deps = &.{"xml"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "iec62351", .libs = &.{"net"}, .deps = &.{ "x509", "rsa", "p256", "aesgcm" }, .test_deps = &.{ "testkit", "iec61850" } },

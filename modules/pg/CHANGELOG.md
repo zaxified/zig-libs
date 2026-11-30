@@ -5,6 +5,17 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — Error and notice texts, with libpq's layout.
+  - `query.Result.error_message` (PQresultErrorMessage) on every error and notice result,
+    `query.Result.verboseErrorMessage` (PQresultVerboseErrorMessage), `conn.Conn.errorMessage`
+    (PQerrorMessage, for commands), `setErrorVerbosity` / `setErrorContextVisibility` and
+    `conn.Options.verbosity` / `show_context`.
+  - The error cursor (`LINE n:` and a caret) from the query sent, by the client_encoding;
+    `conn.Options.wide_char` lets the caller count wide characters as two columns (no
+    Unicode tables are shipped).
+  - New module file `message.zig` (`pg.message`); a lost connection's result has a text.
+  - Live: 112 more operations in the query differential (409), 0 differences.
+
 - **2026-11-30** — The asynchronous calls and pipeline mode, with libpq's result order.
   - `conn.Conn.sendQuery`, `sendQueryParams`, `sendPrepare`, `sendQueryPrepared`,
     `sendDescribePrepared` / `sendDescribePortal`, `sendClosePrepared` / `sendClosePortal`,

@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const wire = @import("wire.zig");
+const message = @import("message.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -84,9 +85,20 @@ pub const Result = struct {
     copy_column_formats: []wire.Format = &.{},
     /// Every byte the slices above point into.
     bytes: []u8 = &.{},
+    /// PQresultErrorMessage: an error's or notice's text, formatted with the
+    /// connection's settings when it arrived ("" for other results). Owned.
+    error_message: []u8 = &.{},
+    /// The query an error's statement position refers to (libpq's
+    /// errQuery), owned.
+    error_query: ?[]u8 = null,
+    /// How the error cursor lays out the query (the connection's
+    /// client_encoding when the result arrived).
+    display: message.Display = .{},
 
     pub fn deinit(r: *Result) void {
         const gpa = r.gpa;
+        gpa.free(r.error_message);
+        if (r.error_query) |q| gpa.free(q);
         gpa.free(r.fields);
         gpa.free(r.param_types);
         gpa.free(r.cells);
@@ -179,6 +191,35 @@ pub const Result = struct {
         // strtoul: an overflow saturates at ULONG_MAX, then truncates to Oid.
         const v = std.fmt.parseInt(u64, s[7..end], 10) catch std.math.maxInt(u64);
         return @truncate(v);
+    }
+
+    pub const NotAnError = error{
+        /// PQresultVerboseErrorMessage of a result that is not an error or
+        /// a notice.
+        NotAnErrorResult,
+    };
+
+    /// PQresultVerboseErrorMessage: the message again, with other settings.
+    /// Owned by the caller.
+    pub fn verboseErrorMessage(r: *const Result, gpa: Allocator, verbosity: message.Verbosity, show_context: message.ContextVisibility) (Allocator.Error || NotAnError)![]u8 {
+        if (r.status != .fatal_error and r.status != .nonfatal_error) return error.NotAnErrorResult;
+        // A result of this module's own (a lost connection) has no fields:
+        // its text as it is.
+        if (r.error_fields.len == 0) return gpa.dupe(u8, r.error_message);
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        r.writeMessage(gpa, &out.writer, verbosity, show_context) catch return error.OutOfMemory;
+        return out.toOwnedSlice();
+    }
+
+    fn writeMessage(r: *const Result, gpa: Allocator, w: *std.Io.Writer, verbosity: message.Verbosity, show_context: message.ContextVisibility) std.Io.Writer.Error!void {
+        const Fields = struct {
+            fn get(ctx: *const anyopaque, code: u8) ?[]const u8 {
+                const self: *const Result = @ptrCast(@alignCast(ctx));
+                return self.errorField(code);
+            }
+        };
+        try message.write(gpa, w, .{ .is_error = r.status == .fatal_error, .fields = Fields.get, .ctx = r, .query = r.error_query }, verbosity, show_context, r.display);
     }
 
     /// PQresultErrorField: the first field with this code.
@@ -299,8 +340,8 @@ const Builder = struct {
 /// libpq's result for a connection lost in the middle of a request
 /// (pqSaveErrorResult over its own message): `.fatal_error` with no server
 /// fields, whatever the server said before it closed.
-pub fn connectionLost(gpa: Allocator) Result {
-    return .{ .gpa = gpa, .status = .fatal_error };
+pub fn connectionLost(gpa: Allocator, text: []u8) Result {
+    return .{ .gpa = gpa, .status = .fatal_error, .error_message = text };
 }
 
 /// A notice (NoticeResponse) as a Result of the notice's fields, for a
@@ -366,24 +407,33 @@ pub const SendError = error{
     CopyInProgress,
 };
 
-/// The commands sent and not yet answered, oldest first.
+/// The commands sent and not yet answered, oldest first, each with the
+/// query text an error position refers to (owned; libpq keeps it too).
 const Queue = struct {
-    items: std.ArrayList(Command) = .empty,
+    items: std.ArrayList(Entry) = .empty,
     head: usize = 0,
 
+    const Entry = struct { cmd: Command, query: ?[]u8 = null };
+
     fn deinit(q: *Queue, gpa: Allocator) void {
+        q.clear(gpa);
         q.items.deinit(gpa);
     }
 
     fn first(q: *const Queue) ?Command {
-        return if (q.head < q.items.items.len) q.items.items[q.head] else null;
+        return if (q.head < q.items.items.len) q.items.items[q.head].cmd else null;
+    }
+
+    fn firstQuery(q: *const Queue) ?[]const u8 {
+        return if (q.head < q.items.items.len) q.items.items[q.head].query else null;
     }
 
     fn len(q: *const Queue) usize {
         return q.items.items.len - q.head;
     }
 
-    fn pop(q: *Queue) void {
+    fn pop(q: *Queue, gpa: Allocator) void {
+        if (q.items.items[q.head].query) |t| gpa.free(t);
         q.head += 1;
         if (q.head == q.items.items.len) {
             q.items.clearRetainingCapacity();
@@ -391,13 +441,14 @@ const Queue = struct {
         } else if (q.head >= 64 and q.head * 2 >= q.items.items.len) {
             // Keep a long pipeline's queue from growing without bound.
             const rest = q.items.items[q.head..];
-            std.mem.copyForwards(Command, q.items.items[0..rest.len], rest);
+            std.mem.copyForwards(Entry, q.items.items[0..rest.len], rest);
             q.items.shrinkRetainingCapacity(rest.len);
             q.head = 0;
         }
     }
 
-    fn clear(q: *Queue) void {
+    fn clear(q: *Queue, gpa: Allocator) void {
+        for (q.items.items[q.head..]) |e| if (e.query) |t| gpa.free(t);
         q.items.clearRetainingCapacity();
         q.head = 0;
     }
@@ -431,10 +482,17 @@ pub const Machine = struct {
     ready: ?Result = null,
     /// The status of the last ReadyForQuery.
     transaction_status: wire.TransactionStatus = .idle,
+    /// How error messages are formatted (the connection's settings and
+    /// client_encoding).
+    settings: message.Settings = .{},
+    /// The error text of the current command cycle (libpq's
+    /// conn->errorMessage, for PQerrorMessage): the messages of its errors.
+    conn_error: std.ArrayList(u8) = .empty,
 
     pub fn deinit(m: *Machine, gpa: Allocator) void {
         m.clearResults(gpa);
         m.queue.deinit(gpa);
+        m.conn_error.deinit(gpa);
         m.* = undefined;
     }
 
@@ -477,8 +535,17 @@ pub const Machine = struct {
     /// The request for `cmd` is written (pqAppendCmdQueueEntry). Needs
     /// `reserve` first.
     pub fn sent(m: *Machine, gpa: Allocator, cmd: Command) void {
+        m.sentQuery(gpa, cmd, null);
+    }
+
+    /// `sent`, keeping the request's query text (owned from here on) for the
+    /// error cursor.
+    pub fn sentQuery(m: *Machine, gpa: Allocator, cmd: Command, query: ?[]u8) void {
+        // A new command cycle starts with the connection's error text
+        // cleared (pqClearConnErrorState), unless commands are queued.
+        if (cmd != .sync and m.queue.len() == 0) m.conn_error.clearRetainingCapacity();
         if (m.pipeline == .off) m.clearResults(gpa);
-        m.queue.items.appendAssumeCapacity(cmd);
+        m.queue.items.appendAssumeCapacity(.{ .cmd = cmd, .query = query });
         switch (m.pipeline) {
             .off, .on => if (m.status == .idle) {
                 m.status = .busy;
@@ -520,7 +587,7 @@ pub const Machine = struct {
     /// the queue with the connection).
     pub fn lost(m: *Machine, gpa: Allocator) void {
         m.clearResults(gpa);
-        m.queue.clear();
+        m.queue.clear(gpa);
         m.status = .idle;
     }
 
@@ -540,7 +607,7 @@ pub const Machine = struct {
                 const r = m.ready.?;
                 m.ready = null;
                 const sync = r.status == .pipeline_sync;
-                m.advance(false, sync);
+                m.advance(gpa, false, sync);
                 if (m.pipeline != .off) {
                     m.status = .pipeline_idle;
                     // No null after a sync point.
@@ -565,11 +632,11 @@ pub const Machine = struct {
 
     /// pqCommandQueueAdvance: a simple query ends with its ReadyForQuery, a
     /// sync only with a sync result; anything else with its first result.
-    fn advance(m: *Machine, ready_for_query: bool, got_sync: bool) void {
+    fn advance(m: *Machine, gpa: Allocator, ready_for_query: bool, got_sync: bool) void {
         const head = m.queue.first() orelse return;
         if (head == .simple and !ready_for_query) return;
         if (head == .sync and !got_sync) return;
-        m.queue.pop();
+        m.queue.pop(gpa);
     }
 
     /// pqPipelineProcessQueue: on to the next queued command. In an aborted
@@ -589,6 +656,7 @@ pub const Machine = struct {
             return;
         };
         m.clearResults(gpa);
+        m.conn_error.clearRetainingCapacity();
         if (m.pipeline == .aborted and head != .sync) {
             m.ready = .{ .gpa = gpa, .status = .pipeline_aborted };
             m.status = .ready;
@@ -610,6 +678,21 @@ pub const Machine = struct {
         m.status = .ready;
     }
 
+    /// Fills in an error or notice result's message (PQresultErrorMessage)
+    /// with the connection's settings, and the query its position refers
+    /// to (only when the server sent a statement position, as libpq keeps
+    /// it).
+    pub fn describe(m: *const Machine, gpa: Allocator, r: *Result) Allocator.Error!void {
+        r.display = m.settings.display;
+        if (r.errorField('P') != null) if (m.queue.firstQuery()) |q| {
+            r.error_query = try gpa.dupe(u8, q);
+        };
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        r.writeMessage(gpa, &out.writer, m.settings.verbosity, m.settings.show_context) catch return error.OutOfMemory;
+        r.error_message = try out.toOwnedSlice();
+    }
+
     /// One message, taken while `status == .busy` (pqParseInput3's BUSY
     /// branch). Notices, notifications and ParameterStatus are not fed.
     pub fn feed(m: *Machine, gpa: Allocator, msg: wire.Backend) Error!void {
@@ -627,6 +710,8 @@ pub const Machine = struct {
                 m.pending = .{ .status = .fatal_error };
                 try m.pending.?.setErrors(gpa, f);
                 try m.finishPending(gpa);
+                try m.describe(gpa, &m.ready.?);
+                try m.conn_error.appendSlice(gpa, m.ready.?.error_message);
             },
             .ready_for_query => |t| {
                 m.transaction_status = t;
@@ -634,10 +719,12 @@ pub const Machine = struct {
                 m.pending = null;
                 if (m.pipeline != .off) {
                     m.pipeline = .on;
-                    m.ready = .{ .gpa = gpa, .status = .pipeline_sync };
+                    // libpq gives the sync result the connection's error
+                    // text, as every result not of a success status.
+                    m.ready = .{ .gpa = gpa, .status = .pipeline_sync, .error_message = try gpa.dupe(u8, m.conn_error.items) };
                     m.status = .ready;
                 } else {
-                    m.advance(true, false);
+                    m.advance(gpa, true, false);
                     m.status = .idle;
                 }
             },
@@ -1119,12 +1206,12 @@ test "the queue keeps its order over a long pipeline" {
         try m.reserve(gpa_t);
         m.sent(gpa_t, if (i == 250) .sync else .extended);
     }
-    for (0..200) |_| m.queue.pop();
+    for (0..200) |_| m.queue.pop(gpa_t);
     try testing.expectEqual(@as(usize, 100), m.queued());
     try testing.expectEqual(@as(?Command, .extended), m.current());
-    for (0..50) |_| m.queue.pop();
+    for (0..50) |_| m.queue.pop(gpa_t);
     try testing.expectEqual(@as(?Command, .sync), m.current());
-    m.queue.pop();
+    m.queue.pop(gpa_t);
     try testing.expectEqual(@as(?Command, .extended), m.current());
     try testing.expectEqual(@as(usize, 49), m.queued());
 }

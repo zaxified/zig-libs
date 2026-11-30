@@ -409,6 +409,10 @@ const Lq = struct {
     sendFlushRequest: *const fn (?*PGconn) callconv(.c) c_int,
     flush: *const fn (?*PGconn) callconv(.c) c_int,
     pipelineStatus: *const fn (?*const PGconn) callconv(.c) c_int,
+    resultErrorMessage: *const fn (?*const PGresult) callconv(.c) [*:0]const u8,
+    resultVerboseErrorMessage: *const fn (?*const PGresult, c_int, c_int) callconv(.c) ?[*:0]u8,
+    setErrorVerbosity: *const fn (?*PGconn, c_int) callconv(.c) c_int,
+    setErrorContextVisibility: *const fn (?*PGconn, c_int) callconv(.c) c_int,
 
     fn load(lib: *std.DynLib) !Lq {
         var l: Lq = undefined;
@@ -485,6 +489,15 @@ const LibpqResult = struct {
     pub fn errorField(x: LibpqResult, code: u8) ?[]const u8 {
         return if (x.l.errorField(x.r, code)) |p| std.mem.span(p) else null;
     }
+    pub fn errorMessage(x: LibpqResult) []const u8 {
+        return std.mem.span(x.l.resultErrorMessage(x.r));
+    }
+    /// PQERRORS_VERBOSE (2), PQSHOW_CONTEXT_ALWAYS (2).
+    pub fn verboseMessage(x: LibpqResult, a: std.mem.Allocator) ![]const u8 {
+        const p = x.l.resultVerboseErrorMessage(x.r, 2, 2) orelse return error.OutOfMemory;
+        defer x.l.freemem(@ptrCast(p));
+        return a.dupe(u8, std.mem.span(p));
+    }
 };
 
 const Notices = struct {
@@ -497,7 +510,7 @@ const Notices = struct {
         const v = if (self.l.errorField(res, 'V')) |p| std.mem.span(p) else "";
         const c = if (self.l.errorField(res, 'C')) |p| std.mem.span(p) else "";
         const m = if (self.l.errorField(res, 'M')) |p| std.mem.span(p) else "";
-        const line = std.fmt.allocPrint(self.gpa, "{s}:{s}:{x}", .{ v, c, m }) catch return;
+        const line = std.fmt.allocPrint(self.gpa, "{s}:{s}:{x}:{x}", .{ v, c, m, std.mem.span(self.l.resultErrorMessage(res)) }) catch return;
         self.list.append(self.gpa, line) catch {};
     }
 };
@@ -527,6 +540,11 @@ fn execScript(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, path: []cons
             .send_pipeline_sync => l.sendPipelineSync(conn),
             .flush_request => l.sendFlushRequest(conn),
             .flush => @intFromBool(l.flush(conn) == 0),
+            .error_settings => |x| blk: {
+                _ = l.setErrorVerbosity(conn, x.verbosity);
+                _ = l.setErrorContextVisibility(conn, x.context);
+                break :blk 1;
+            },
             .wait => |ms| blk: {
                 try io.sleep(.fromMilliseconds(ms), .awake);
                 break :blk 1;
@@ -535,7 +553,7 @@ fn execScript(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, path: []cons
         };
         if (done) |ok| {
             try out.writeAll(if (ok == 1) "OK" else "FAIL");
-            try trailer(a, &l, conn, &notices, out);
+            try trailer(a, &l, conn, &notices, false, out);
             continue;
         }
         const res: ?*PGresult = switch (op) {
@@ -568,8 +586,9 @@ fn execScript(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, path: []cons
             else => unreachable,
         };
         defer l.clear(res);
-        try script.summary(out, LibpqResult{ .l = &l, .r = res });
-        try trailer(a, &l, conn, &notices, out);
+        const view: LibpqResult = .{ .l = &l, .r = res };
+        try script.summary(out, a, view);
+        try trailer(a, &l, conn, &notices, res != null and script.showsConnError(view), out);
     }
 }
 
@@ -596,7 +615,7 @@ fn sendRequest(a: std.mem.Allocator, l: *const Lq, conn: ?*PGconn, op: script.Op
 
 /// The notices, notifications, transaction and pipeline status, and the
 /// watched parameters after an operation.
-fn trailer(a: std.mem.Allocator, l: *const Lq, conn: ?*PGconn, notices: *const Notices, out: *std.Io.Writer) !void {
+fn trailer(a: std.mem.Allocator, l: *const Lq, conn: ?*PGconn, notices: *const Notices, conn_error: bool, out: *std.Io.Writer) !void {
     {
         var notifies: std.ArrayList([]const u8) = .empty;
         while (l.notifies(conn)) |n| {
@@ -615,7 +634,8 @@ fn trailer(a: std.mem.Allocator, l: *const Lq, conn: ?*PGconn, notices: *const N
         for (script.watched_parameters, &params) |name, *p| {
             p.* = if (l.parameterStatus(conn, try cstr(a, name))) |v| std.mem.span(v) else null;
         }
-        try script.trailer(out, notices.list.items, notifies.items, tx, @intCast(l.pipelineStatus(conn)), &params);
+        const em: ?[]const u8 = if (conn_error) (if (l.errmsg(conn)) |m| std.mem.span(m) else "") else null;
+        try script.trailer(out, notices.list.items, notifies.items, tx, @intCast(l.pipelineStatus(conn)), &params, em);
     }
 }
 

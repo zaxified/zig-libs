@@ -20,6 +20,9 @@
 //!     PE  PX                                 PQenter / PQexitPipelineMode
 //!     PS  PSS                                PQpipelineSync / PQsendPipelineSync
 //!     PF  FL                                 PQsendFlushRequest / PQflush
+//!     V   <verbosity> <context>              PQsetErrorVerbosity +
+//!                                            PQsetErrorContextVisibility
+//!                                            (libpq's enum numbers)
 //!     W   <ms>                               sleep (the whole reply arrives,
 //!                                            so what libpq has read is fixed)
 //!
@@ -48,6 +51,7 @@ pub const Op = union(enum) {
     flush_request,
     flush,
     wait: u32,
+    error_settings: struct { verbosity: u2, context: u2 },
 };
 
 const simple_ops = [_]struct { []const u8, Op }{
@@ -76,6 +80,7 @@ fn parseLine(a: std.mem.Allocator, line: []const u8) !Op {
     const kind = f.next().?;
     for (simple_ops) |so| if (std.mem.eql(u8, kind, so[0])) return so[1];
     if (std.mem.eql(u8, kind, "W")) return .{ .wait = try std.fmt.parseInt(u32, f.next().?, 10) };
+    if (std.mem.eql(u8, kind, "V")) return .{ .error_settings = .{ .verbosity = try std.fmt.parseInt(u2, f.next().?, 10), .context = try std.fmt.parseInt(u2, f.next().?, 10) } };
     if (kind.len > 1 and kind[0] == 'S') {
         const inner = try a.create(Op);
         inner.* = try parseLine(a, line[1..]);
@@ -165,11 +170,14 @@ fn value(w: *std.Io.Writer, v: ?[]const u8) !void {
 ///   fieldMod(i) i32, fieldFormat(i) u32, fieldTable(i) u32,
 ///   fieldColumn(i) i32, nparams() usize, paramType(i) u32,
 ///   value(row, col) ?[]const u8, cmdStatus() []const u8,
-///   cmdTuples() []const u8, oid() u32, errorField(code) ?[]const u8.
+///   cmdTuples() []const u8, oid() u32, errorField(code) ?[]const u8,
+///   errorMessage() []const u8 (PQresultErrorMessage),
+///   verboseMessage(allocator) ![]const u8 (PQresultVerboseErrorMessage,
+///   verbose with context always).
 /// A null `r` is "no result" (libpq's NULL PGresult).
 /// The table OID and the inserted OID are printed only as zero or not:
 /// they differ between runs.
-pub fn summary(w: *std.Io.Writer, r: anytype) !void {
+pub fn summary(w: *std.Io.Writer, a: std.mem.Allocator, r: anytype) !void {
     try w.print("{s} nf={d} nt={d} f=", .{ r.status(), r.nfields(), r.ntuples() });
     for (0..r.nfields()) |i| {
         if (i != 0) try w.writeByte(',');
@@ -195,13 +203,31 @@ pub fn summary(w: *std.Io.Writer, r: anytype) !void {
         first = false;
         try w.print("{c}={x}", .{ code, v });
     };
+    // The texts. A field-less error is the client's own (a lost
+    // connection): its wording is the library's, not compared.
+    if (fieldlessError(r)) return w.writeAll(" m=*");
+    try w.print(" m={x}", .{r.errorMessage()});
+    const st = r.status();
+    if (std.mem.eql(u8, st, "PGRES_FATAL_ERROR") or std.mem.eql(u8, st, "PGRES_NONFATAL_ERROR"))
+        try w.print(" vm={x}", .{try r.verboseMessage(a)});
+}
+
+pub fn fieldlessError(r: anytype) bool {
+    return std.mem.eql(u8, r.status(), "PGRES_FATAL_ERROR") and r.errorField('S') == null;
+}
+
+/// Whether the connection's error text (PQerrorMessage) is printed after
+/// the operation: when it gave an error result with fields.
+pub fn showsConnError(r: anytype) bool {
+    return std.mem.eql(u8, r.status(), "PGRES_FATAL_ERROR") and r.errorField('S') != null;
 }
 
 /// After the summary: the notices of the operation, its notifications, the
 /// transaction status and the watched parameters. Ends the line.
 /// `tx` is the transaction status (I, A, T, E, U: libpq's PQTRANS_*), `pl`
 /// the pipeline status (0 off, 1 on, 2 aborted).
-pub fn trailer(w: *std.Io.Writer, notices: []const []const u8, notifies: []const []const u8, tx: u8, pl: u8, params: []const ?[]const u8) !void {
+/// `conn_error` is PQerrorMessage when `showsConnError`, else null.
+pub fn trailer(w: *std.Io.Writer, notices: []const []const u8, notifies: []const []const u8, tx: u8, pl: u8, params: []const ?[]const u8, conn_error: ?[]const u8) !void {
     try w.writeAll(" n=");
     for (notices, 0..) |n, i| {
         if (i != 0) try w.writeByte(',');
@@ -217,5 +243,6 @@ pub fn trailer(w: *std.Io.Writer, notices: []const []const u8, notifies: []const
         if (i != 0) try w.writeByte(',');
         if (p) |v| try w.print("{x}", .{v}) else try w.writeByte('~');
     }
+    if (conn_error) |e| try w.print(" em={x}", .{e});
     try w.writeByte('\n');
 }
