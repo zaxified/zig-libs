@@ -1281,3 +1281,7 @@ test "caller mistakes: a value out of range, a Bind over the protocol's size, a 
     finishQueries(&f);
     try testing.expectEqual(@as(usize, 1), f.seen[0].reads.load(.monotonic));
 }
+
+// ── mutation run 2026-11-30, batch B: queries and replies (part X) ──
+
+// ── mutation run 2026-11-30, batch B: connecting, TLS, cancel (part Y) ──
