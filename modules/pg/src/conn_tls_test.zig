@@ -60,12 +60,21 @@ const Server = struct {
     handshake_ok: bool = false,
     got_client_cert: bool = false,
     startup_seen: bool = false,
+    /// Sent after startup, after `later_ms`.
+    later: []const u8 = "",
+    later_ms: u32 = 0,
 
-    const StartOptions = struct { direct: bool = false, alpn: []const []const u8 = &.{"postgresql"}, request_cert: bool = false };
+    const StartOptions = struct {
+        direct: bool = false,
+        alpn: []const []const u8 = &.{"postgresql"},
+        request_cert: bool = false,
+        later: []const u8 = "",
+        later_ms: u32 = 0,
+    };
 
     fn start(s: *Server, io: std.Io, opts: StartOptions) !void {
         const ip = try net.IpAddress.parse("127.0.0.1", 0);
-        s.* = .{ .io = io, .direct = opts.direct, .alpn = opts.alpn, .request_cert = opts.request_cert, .listener = ip.listen(io, .{ .reuse_address = true }) catch |e|
+        s.* = .{ .io = io, .direct = opts.direct, .alpn = opts.alpn, .request_cert = opts.request_cert, .later = opts.later, .later_ms = opts.later_ms, .listener = ip.listen(io, .{ .reuse_address = true }) catch |e|
             return testkit.loopbackSkip("listen failed ({t})", .{e}) };
         s.thread = try std.Thread.spawn(.{ .stack_size = 8 << 20 }, run, .{s});
     }
@@ -139,6 +148,11 @@ const Server = struct {
         s.startup_seen = true;
         try c.writer().writeAll(trust_ok);
         try c.flush();
+        if (s.later.len != 0) {
+            try s.io.sleep(.fromMilliseconds(s.later_ms), .awake);
+            try c.writer().writeAll(s.later);
+            try c.flush();
+        }
         // Until the client hangs up.
         _ = rd.discardRemaining() catch {};
     }
@@ -291,4 +305,20 @@ test "TLS: CRLs in memory, and the key-log writer" {
     for ([_][]const u8{ "CLIENT_HANDSHAKE_TRAFFIC_SECRET ", "SERVER_HANDSHAKE_TRAFFIC_SECRET ", "CLIENT_TRAFFIC_SECRET_0 ", "SERVER_TRAFFIC_SECRET_0 " }) |label| {
         try testing.expect(std.mem.indexOf(u8, log.written(), label) != null);
     }
+}
+
+test "TLS: waitNotification takes a NOTIFY from a record received while waiting" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var s: Server = undefined;
+    try s.start(io, .{ .later = msg('A', "\x00\x00\x30\x39ch\x00over tls\x00"), .later_ms = 150 });
+    var buf: [256]u8 = undefined;
+    const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} user=u sslmode=require", .{s.port()}), .{});
+    var n = (try c.waitNotification(.fromSeconds(5))).?;
+    try testing.expectEqualStrings("over tls", n.payload);
+    n.deinit(testing.allocator);
+    try testing.expect((try c.waitNotification(.fromMilliseconds(30))) == null);
+    c.close();
+    s.finish();
 }

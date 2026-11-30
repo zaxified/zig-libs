@@ -50,7 +50,8 @@ const Step = union(enum) {
 const Seen = struct {
     done: bool = false,
     ssl_requests: usize = 0,
-    reads: usize = 0,
+    /// Read from the test thread while the server runs, hence atomic.
+    reads: std.atomic.Value(usize) = .init(0),
     cancel_pid: i32 = 0,
     cancel_key: [256]u8 = undefined,
     cancel_key_len: usize = 0,
@@ -172,7 +173,7 @@ const Fake = struct {
                 if (got != tag) return error.UnexpectedMessage;
                 const len = try r.interface.takeInt(u32, .big);
                 try r.interface.discardAll(len - 4);
-                seen.reads += 1;
+                _ = seen.reads.fetchAdd(1, .monotonic);
             },
         };
         seen.done = true;
@@ -552,7 +553,7 @@ test "execParams sends Parse, Bind, Describe, Execute, Sync; prepare Parse, Sync
     }
     c.close();
     finishQueries(&f);
-    try testing.expectEqual(@as(usize, 7), f.seen[0].reads);
+    try testing.expectEqual(@as(usize, 7), f.seen[0].reads.load(.monotonic));
 }
 
 test "refusals before anything is sent leave the connection usable" {
@@ -576,7 +577,7 @@ test "refusals before anything is sent leave the connection usable" {
     r.deinit();
     c.close();
     finishQueries(&f);
-    try testing.expectEqual(@as(usize, 1), f.seen[0].reads);
+    try testing.expectEqual(@as(usize, 1), f.seen[0].reads.load(.monotonic));
 }
 
 test "a value larger than the read buffer; the message limit; COPY pauses the connection" {
@@ -688,7 +689,7 @@ test "target_session_attrs from ParameterStatus: the wrong server is closed poli
     {
         const which, const a, _ = try twoServers(io, &.{rejected}, &.{primary}, "primary");
         try testing.expectEqual(@as(usize, 1), try which);
-        try testing.expectEqual(@as(usize, 1), a.seen[0].reads); // the Terminate
+        try testing.expectEqual(@as(usize, 1), a.seen[0].reads.load(.monotonic)); // the Terminate
     }
     {
         const which, _, const b = try twoServers(io, &.{standby}, &.{}, "standby");
@@ -867,7 +868,7 @@ test "sendQuery and getResult: a result per statement, then null; one command at
     try testing.expectEqualStrings("7", r.value(0, 0).?);
     c.close();
     finishQueries(&f);
-    try testing.expectEqual(@as(usize, 3), f.seen[0].reads);
+    try testing.expectEqual(@as(usize, 3), f.seen[0].reads.load(.monotonic));
 }
 
 test "pipeline: no Sync per command, nothing sent before the sync point, aborted up to it" {
@@ -911,7 +912,7 @@ test "pipeline: no Sync per command, nothing sent before the sync point, aborted
     try testing.expectError(error.NotInPipelineMode, c.pipelineSync());
     c.close();
     finishQueries(&f);
-    try testing.expectEqual(@as(usize, 12), f.seen[0].reads);
+    try testing.expectEqual(@as(usize, 12), f.seen[0].reads.load(.monotonic));
 }
 
 test "waitNotification: one that comes later, none in time, then the server gone" {
@@ -981,6 +982,123 @@ test "a connection lost under a command: its error result once, then null; sends
     try testing.expectError(error.ConnectionBroken, c.sendQuery("SELECT 1"));
     try testing.expectError(error.ConnectionBroken, c.enterPipelineMode());
     try testing.expectEqual(conn.TransactionStatus.unknown, c.transactionStatus());
+    c.close();
+    finishQueries(&f);
+}
+
+/// Waits up to 2 s for the server to have read `n` messages.
+fn expectReads(f: *Fake, n: usize) !void {
+    for (0..200) |_| {
+        if (f.seen[0].reads.load(.monotonic) >= n) return;
+        try f.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    return error.TestExpectedReads;
+}
+
+test "a request goes out when sent, and so does a flush request outside pipeline mode" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'H' },
+        .{ .read = 'Q' },
+        .{ .send = one_row ++ msg('Z', "I") },
+    }, .{});
+    try c.sendFlushRequest();
+    try expectReads(&f, 1);
+    try c.sendQuery("SELECT 42");
+    // Nothing waited on the reply: the query went out with the send.
+    try expectReads(&f, 2);
+    try testing.expectError(error.CommandInProgress, c.sendFlushRequest());
+    try expectNext(c, .tuples_ok);
+    try testing.expect((try c.getResult()) == null);
+    c.close();
+    finishQueries(&f);
+}
+
+test "the extended synchronous calls are refused in pipeline mode before anything is sent" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{}, .{});
+    try c.enterPipelineMode();
+    try testing.expectError(error.NotAllowedInPipelineMode, c.execParams("SELECT 1", .{}));
+    try testing.expectError(error.NotAllowedInPipelineMode, c.prepare("s", "SELECT 1", &.{}));
+    try testing.expectError(error.NotAllowedInPipelineMode, c.execPrepared("s", .{}));
+    try testing.expectError(error.NotAllowedInPipelineMode, c.describePrepared("s"));
+    try testing.expectError(error.NotAllowedInPipelineMode, c.closePortal("p"));
+    try testing.expectEqual(@as(usize, 0), c.m.queued());
+    try c.exitPipelineMode();
+    c.close();
+    finishQueries(&f);
+    try testing.expectEqual(@as(usize, 0), f.seen[0].reads.load(.monotonic));
+}
+
+test "read-ahead: a notice behind a finished result, ReadyForQuery taken by nextNotification" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var notices: Notices = .{};
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .{ .send = one_row ++ msg('N', "SNOTICE\x00C00000\x00Mbehind\x00\x00") ++ msg('Z', "T") },
+    }, .{ .notice_handler = .{ .ctx = &notices, .handle = Notices.handle } });
+    try c.sendQuery("SELECT 42");
+    try expectNext(c, .tuples_ok);
+    // The notice came behind the result and is taken at once (pqParseInput3
+    // takes notices in any state); the ReadyForQuery waits.
+    try testing.expectEqual(@as(usize, 1), notices.count);
+    try testing.expectEqual(conn.TransactionStatus.active, c.transactionStatus());
+    try testing.expect((try c.nextNotification()) == null);
+    try testing.expectEqual(conn.TransactionStatus.in_transaction, c.transactionStatus());
+    try testing.expect((try c.getResult()) == null);
+    c.close();
+    finishQueries(&f);
+}
+
+test "idle: an ErrorResponse goes to the notice handler" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var notices: Notices = .{};
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .send = msg('E', "SFATAL\x00C57P01\x00Mterminating connection due to administrator command\x00\x00") },
+        .hangup,
+    }, .{ .notice_handler = .{ .ctx = &notices, .handle = Notices.handle } });
+    try testing.expectError(error.ConnectionLost, c.waitNotification(null));
+    try testing.expectEqual(@as(usize, 1), notices.count);
+    try testing.expectEqualStrings("57P01", &notices.last_code);
+    c.close();
+    finishQueries(&f);
+}
+
+const d_row = msg('D', "\x00\x01\x00\x00\x00\x0242");
+
+test "isBusy does not wait on a message that has only partly arrived" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .{ .send = msg('T', rd_one_int) ++ d_row[0..6] },
+        .{ .sleep = 400 },
+        .{ .send = d_row[6..] ++ msg('C', "SELECT 1\x00") ++ msg('Z', "I") },
+    }, .{});
+    try c.sendQuery("SELECT 42");
+    try c.consumeInput(.fromMilliseconds(150));
+    const t0 = std.Io.Clock.awake.now(io);
+    try testing.expect(try c.isBusy());
+    try testing.expect(t0.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 150);
+    while (try c.isBusy()) try c.consumeInput(null);
+    var r = (try c.getResult()).?;
+    defer r.deinit();
+    try testing.expectEqualStrings("42", r.value(0, 0).?);
+    try testing.expect((try c.getResult()) == null);
     c.close();
     finishQueries(&f);
 }

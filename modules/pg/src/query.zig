@@ -964,6 +964,15 @@ test "describe: a second ParameterDescription, a DataRow are protocol violations
     }
 }
 
+test "CopyData and CopyDone left over from a COPY OUT are dropped" {
+    var m = try started(false, &.{.simple});
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{ tmsg('d', "1\t2\n"), tmsg('c', ""), tmsg('C', "COPY 1\x00") });
+    var r = try expectResult(&m, .command_ok);
+    defer r.deinit();
+    try testing.expectEqualStrings("1", r.commandTuples());
+}
+
 test "a second RowDescription finishes the result being built" {
     var m = try started(false, &.{.simple});
     defer m.deinit(gpa_t);
