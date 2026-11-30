@@ -5,6 +5,19 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — SCRAM-SHA-256 (`scram.Client`, RFC 5802/7677) in the startup machine:
+  - the nonce comes from `std.Io.randomSecure`; the user name is empty as libpq sends it;
+  - the server nonce must extend ours, the salt must decode, mandatory extensions are refused;
+  - the iteration count is capped (`scram.Limits`, default 1,000,000; libpq has no cap);
+  - the server signature is compared in constant time, and AuthenticationOk counts only after it
+    verified;
+  - secrets are wiped;
+  - `channel_binding=require` is refused until TLS exists.
+
+  Anchored on RFC 7677's example and on a recorded PostgreSQL 19.0 SCRAM session, replayed with
+  the recorded nonce, plus negative cases on the same recording. SASLprep is not done yet (the
+  identity for ASCII passwords).
+
 - **2026-11-30** — The startup state machine (`startup.Startup`), sans I/O, from StartupMessage to
   the first ReadyForQuery:
   - message order enforced per state, so a server cannot skip authentication, negotiate after

@@ -100,7 +100,20 @@ ReadyForQuery. It is fed decoded messages and writes its answers to the caller's
   refuses a server that skips authentication altogether (libpq's `require_auth` semantics).
 - Like libpq, it requests protocol 3.0 unless told otherwise and accepts a downgrade within
   `min_protocol`.
-- SCRAM and GSS are reported as `AuthMethodUnsupported` for now (Backlog).
+- SCRAM-SHA-256 runs through `scram.zig`:
+  - the nonce comes from `std.Io.randomSecure`;
+  - the user name is empty, as libpq sends it (PostgreSQL takes the startup user);
+  - the server's nonce must extend ours;
+  - the salt must decode;
+  - unknown mandatory extensions are refused;
+  - the iteration count is capped;
+  - the server signature is compared in constant time;
+  - AuthenticationOk counts only after the server signature verified, so a server that skips
+    SASLFinal is refused;
+  - secrets (salted password, keys, proof) are wiped.
+- `channel_binding = require` refuses every authentication until TLS exists, as libpq does
+  without channel binding. GSS/SSPI are `AuthMethodUnsupported` until the provider seam
+  (Backlog).
 
 **Where the server and the documentation differ.** The documentation calls NegotiateProtocolVersion's
 first field the "newest minor protocol version". PostgreSQL 19.0 sends the FULL version number
@@ -116,6 +129,13 @@ there (0x00030002 for 3.2). `newest_version` holds that number, and the replay t
 - **Cancel key:** 4..256 bytes in BackendKeyData and CancelRequest (protocol 3.2; 3.0 keys are
   4 bytes). Pinned by "the untagged requests use their documented codes" and by the malformed
   message list.
+- **SCRAM iterations:** at most `scram.Limits.max_iterations`, default 1,000,000. PostgreSQL's
+  default is 4096; libpq accepts any count. A deliberate deviation: the server chooses the count,
+  and without a cap a hostile server makes the client do any amount of PBKDF2 work (a mutant
+  without the cap hangs the test on 4,294,967,295 iterations). Pinned by "hostile or malformed
+  server-first messages are refused before any PBKDF2 work".
+- **SCRAM message sizes:** nonce ≤ 64 characters, client-first-bare ≤ 512 bytes, server-first ≤
+  1024 bytes, salt ≤ 128 bytes; over them is refused (fixed buffers, no allocation).
 - **Parameter and format counts:** at most 65535 per message (the protocol's Int16 count
   fields, read as unsigned as the server reads them). Execute's row limit at most 2³¹ − 1.
 
@@ -158,7 +178,17 @@ The replays check that the machine's answer equals what that server accepted:
 - the MD5 response computed from the recorded salt.
 
 PostgreSQL 19.0 follows a successful MD5 login with a WARNING notice that MD5 passwords are
-deprecated; the replay counts it. TLS and SCRAM will get their own sessions.
+deprecated; the replay counts it.
+
+**SCRAM-SHA-256** has two anchors:
+- RFC 7677's example, message for message;
+- a recorded PostgreSQL 19.0 session (`session_scram.bin`). The server accepted our proof there,
+  and the replay re-derives the session with the recorded nonce and verifies the server's
+  signature against the password. The negative cases run on the same recording: a wrong
+  password, a forged signature, SASLFinal dropped, `channel_binding=require`, an iteration cap
+  below the server's, no nonce source.
+
+TLS will get its own sessions.
 
 **Anchor grade:** class A · oracle MIXED
 
@@ -184,7 +214,9 @@ deprecated; the replay counts it. TLS and SCRAM will get their own sessions.
   - messages out of state;
   - kept server errors;
   - allocation failure at every point;
-  - replays of the recorded trust, password and md5 startups.
+  - replays of the recorded trust, password, md5 and SCRAM startups;
+- SCRAM itself: RFC 7677's vector, user-name escaping, a wrong password, forged and rejected
+  server-finals, a table of hostile server-first messages, out-of-order calls.
 
 `zig build interop-pg` is the live oracle (needs podman and the pinned image, see the header of
 `tools/interop.zig`). It fails when the committed `src/gen/` tables differ from what the pinned
@@ -231,9 +263,15 @@ Planned, in this order (phase 1 aims at grade 3):
   file and the service file, checked differentially against libpq's parser.
 - **Transport:** TCP and Unix sockets, peer-credential check, keepalives, connect timeout,
   multi-host with `target_session_attrs` and `load_balance_hosts`.
-- **Authentication:** cleartext, MD5, SCRAM-SHA-256 and SCRAM-SHA-256-PLUS with SASLprep
-  (RFC 4013), `channel_binding`, `require_auth`. Server-chosen SCRAM iteration counts are capped.
-  Then the GSS provider interface.
+- **Authentication, what is left** (cleartext, MD5 and SCRAM-SHA-256 are done):
+  - **SASLprep (RFC 4013) of the SCRAM password.** It is the identity for ASCII passwords, and
+    where it fails libpq and the server use the raw bytes; so today a non-ASCII password that
+    SASLprep would change does not authenticate. It needs stringprep predicates in `unitext`.
+  - SCRAM-SHA-256-PLUS (channel binding), with TLS.
+  - Parsing `require_auth` and `channel_binding` from the connection string, which come with the
+    connection string.
+  - ctgrind on the SCRAM proof and signature compare.
+  - The GSS provider interface.
 - **TLS** over `tlsclient`: every `sslmode`, `sslnegotiation` (incl. direct TLS with ALPN), root
   certificates incl. the system store, CRLs, client certificates and encrypted keys, SNI,
   version bounds. Nothing buffered past the one-byte SSL answer is accepted.

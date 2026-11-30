@@ -73,13 +73,27 @@ const gen_exports = "modules/pg/src/gen/exports.zig";
 /// throwaway test credential, also known to the replay tests.
 const test_password = "pw-zig-libs";
 
-const Auth = enum { trust, password, md5 };
+const Auth = enum {
+    trust,
+    password,
+    md5,
+    scram,
+
+    /// The pg_hba method name.
+    fn hba(a: Auth) []const u8 {
+        return switch (a) {
+            .scram => "scram-sha-256",
+            else => @tagName(a),
+        };
+    }
+};
 
 const Session = struct { auth: Auth, path: []const u8 };
 const sessions = [_]Session{
     .{ .auth = .trust, .path = "modules/pg/src/testdata/session_trust.bin" },
     .{ .auth = .password, .path = "modules/pg/src/testdata/session_password.bin" },
     .{ .auth = .md5, .path = "modules/pg/src/testdata/session_md5.bin" },
+    .{ .auth = .scram, .path = "modules/pg/src/testdata/session_scram.bin" },
 };
 const net = std.Io.net;
 
@@ -159,6 +173,7 @@ pub fn main(init: std.process.Init) !u8 {
             .trust => try session(gpa, io, server.port),
             .password => try authSession(gpa, io, server.port, .password),
             .md5 => try authSession(gpa, io, server.port, .md5),
+            .scram => try authSession(gpa, io, server.port, .scram_sha_256),
         };
         defer gpa.free(transcript);
         session_messages += try messageCount(transcript);
@@ -335,7 +350,7 @@ const Server = struct {
         var port_arg: [16]u8 = undefined;
         const port_set = try std.fmt.bufPrint(&port_arg, "port={d}", .{port});
         var auth_arg: [64]u8 = undefined;
-        const auth_set = try std.fmt.bufPrint(&auth_arg, "POSTGRES_HOST_AUTH_METHOD={s}", .{@tagName(auth)});
+        const auth_set = try std.fmt.bufPrint(&auth_arg, "POSTGRES_HOST_AUTH_METHOD={s}", .{auth.hba()});
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
         try argv.appendSlice(gpa, &.{ "podman", "run", "-d", "--rm", "--network", "host", "-e", auth_set, "-e", "POSTGRES_PASSWORD=" ++ test_password });
@@ -347,6 +362,7 @@ const Server = struct {
             .trust => {},
             .password => try argv.appendSlice(gpa, &.{ "-e", "POSTGRES_INITDB_ARGS=--auth-host=password" }),
             .md5 => try argv.appendSlice(gpa, &.{ "-e", "POSTGRES_INITDB_ARGS=--auth-host=md5 -c password_encryption=md5" }),
+            .scram => try argv.appendSlice(gpa, &.{ "-e", "POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256" }),
         }
         try argv.appendSlice(gpa, &.{ image, "-c", "listen_addresses=127.0.0.1", "-c", port_set });
         const raw_id = try run(gpa, io, env, argv.items);
@@ -510,6 +526,7 @@ fn authSession(gpa: std.mem.Allocator, io: std.Io, port: u16, expect: pg.startup
     var s = pg.startup.Startup.init(gpa, .{
         .params = &.{ .{ .name = "user", .value = "postgres" }, .{ .name = "database", .value = "postgres" } },
         .password = test_password,
+        .io = io,
     });
     defer s.deinit();
     try s.begin(w);

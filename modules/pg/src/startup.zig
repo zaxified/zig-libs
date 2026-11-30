@@ -22,7 +22,9 @@
 //! NegotiateProtocolVersion within `min_protocol`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const wire = @import("wire.zig");
+const scram = @import("scram.zig");
 
 const Writer = std.Io.Writer;
 
@@ -44,6 +46,16 @@ pub const Options = struct {
     /// Sent only if the server asks for it, by an allowed method.
     password: ?[]const u8 = null,
     allowed: Methods = .full,
+    /// libpq's `channel_binding`. Channel binding needs TLS, which this
+    /// machine does not run yet, so `require` refuses every authentication.
+    channel_binding: enum { disable, prefer, require } = .prefer,
+    /// Where the SCRAM client nonce comes from (`std.Io.randomSecure`).
+    /// Required only when the server asks for SCRAM.
+    io: ?std.Io = null,
+    scram_limits: scram.Limits = .{},
+    /// Tests only (ignored outside `zig test`): a fixed SCRAM client nonce,
+    /// so a recorded session can be replayed.
+    test_nonce: ?[]const u8 = null,
 };
 
 pub const Event = union(enum) {
@@ -68,6 +80,14 @@ pub const Error = wire.EncodeError || std.mem.Allocator.Error || error{
     AuthMethodUnsupported,
     /// The server asked for a password and none was given.
     PasswordRequired,
+    /// `channel_binding = require`, and the authentication offered none.
+    ChannelBindingRequired,
+    /// SCRAM: the server's signature does not prove it knows the password.
+    ServerAuthenticationFailed,
+    /// SCRAM: the server asked for more PBKDF2 iterations than allowed.
+    ScramIterationsRefused,
+    /// SCRAM needs a random nonce and `Options.io` is not set, or it failed.
+    RandomUnavailable,
 };
 
 const State = enum { idle, awaiting_auth, authenticating, after_auth, ready, failed };
@@ -98,6 +118,7 @@ pub const Startup = struct {
     /// ParameterStatus values, owned.
     parameters: std.StringArrayHashMapUnmanaged([]u8) = .empty,
     server_error: ?ServerError = null,
+    scram_client: ?scram.Client = null,
 
     pub fn init(gpa: std.mem.Allocator, options: Options) Startup {
         return .{ .gpa = gpa, .options = options, .protocol = options.max_protocol };
@@ -111,6 +132,7 @@ pub const Startup = struct {
         }
         s.parameters.deinit(s.gpa);
         if (s.server_error) |e| freeServerError(s.gpa, e);
+        if (s.scram_client) |*c| c.deinit();
         std.crypto.secureZero(u8, &s.cancel_key_buf);
         s.* = undefined;
     }
@@ -171,7 +193,21 @@ pub const Startup = struct {
             .authenticating => switch (msg) {
                 .authentication => |a| switch (a) {
                     .ok => {
+                        // After SCRAM, only a server that proved itself.
+                        if (s.scram_client) |*c| if (!c.verified()) return error.ProtocolViolation;
                         s.state = .after_auth;
+                        return .more;
+                    },
+                    .sasl_continue => |data| {
+                        const c = if (s.scram_client) |*c| c else return error.ProtocolViolation;
+                        var buf: [512]u8 = undefined;
+                        const final = c.clientFinal(data, s.options.password orelse return error.PasswordRequired, s.options.scram_limits, &buf) catch |e| return scramError(e);
+                        try wire.writeSaslResponse(w, final);
+                        return .more;
+                    },
+                    .sasl_final => |data| {
+                        const c = if (s.scram_client) |*c| c else return error.ProtocolViolation;
+                        c.verifyServerFinal(data) catch |e| return scramError(e);
                         return .more;
                     },
                     // A second challenge after the first answer: not a
@@ -226,6 +262,7 @@ pub const Startup = struct {
         switch (a) {
             .ok => {
                 if (!s.options.allowed.contains(.none)) return error.AuthMethodNotAllowed;
+                if (s.options.channel_binding == .require) return error.ChannelBindingRequired;
                 s.method = .none;
                 s.state = .after_auth;
                 return .more;
@@ -245,12 +282,28 @@ pub const Startup = struct {
             },
             .sasl => |mechs| {
                 var it = mechs.iterator();
-                var scram = false;
-                while (it.next()) |m| scram = scram or std.mem.eql(u8, m, "SCRAM-SHA-256");
-                if (!scram) return error.AuthMethodUnsupported;
-                if (!s.options.allowed.contains(.scram_sha_256)) return error.AuthMethodNotAllowed;
-                // SCRAM-SHA-256 is the next piece of this module (SPEC.md, Backlog).
-                return error.AuthMethodUnsupported;
+                var offered = false;
+                while (it.next()) |m| offered = offered or std.mem.eql(u8, m, scram.mechanism);
+                // Channel binding (-PLUS) needs TLS, which is not here yet.
+                if (s.options.channel_binding == .require) return error.ChannelBindingRequired;
+                if (!offered) return error.AuthMethodUnsupported;
+                const pw = try s.passwordFor(.scram_sha_256);
+                _ = pw;
+                var raw: [scram.nonce_raw_len]u8 = undefined;
+                defer std.crypto.secureZero(u8, &raw);
+                var nonce_buf: [scram.nonce_len]u8 = undefined;
+                const nonce = if (builtin.is_test and s.options.test_nonce != null) s.options.test_nonce.? else blk: {
+                    const io = s.options.io orelse return error.RandomUnavailable;
+                    io.randomSecure(&raw) catch return error.RandomUnavailable;
+                    break :blk scram.nonceFromRandom(&raw, &nonce_buf);
+                };
+                // PostgreSQL takes the user from the startup packet and ignores
+                // the SCRAM user name; libpq sends it empty.
+                s.scram_client = scram.Client.init("", nonce) catch return error.InvalidArgument;
+                var first_buf: [600]u8 = undefined;
+                const first = s.scram_client.?.clientFirst(&first_buf) catch return error.InvalidArgument;
+                try wire.writeSaslInitialResponse(w, scram.mechanism, first);
+                s.used_password = true;
             },
             .gss, .sspi => {
                 if (!s.options.allowed.contains(if (a == .gss) .gss else .sspi)) return error.AuthMethodNotAllowed;
@@ -267,6 +320,7 @@ pub const Startup = struct {
 
     fn passwordFor(s: *Startup, method: Method) Error![]const u8 {
         if (!s.options.allowed.contains(method)) return error.AuthMethodNotAllowed;
+        if (method != .scram_sha_256 and s.options.channel_binding == .require) return error.ChannelBindingRequired;
         s.method = method;
         return s.options.password orelse error.PasswordRequired;
     }
@@ -307,6 +361,15 @@ pub const Startup = struct {
         s.server_error = .{ .severity = sev, .code = code, .message = message, .detail = detail, .hint = hint };
     }
 };
+
+fn scramError(e: scram.Error) Error {
+    return switch (e) {
+        error.ServerSignatureMismatch => error.ServerAuthenticationFailed,
+        error.IterationCountRefused => error.ScramIterationsRefused,
+        error.MalformedServerMessage, error.NonceMismatch, error.ServerRejected, error.InvalidState => error.ProtocolViolation,
+        error.NoSpaceLeft => error.TooLarge,
+    };
+}
 
 fn freeServerError(gpa: std.mem.Allocator, e: ServerError) void {
     gpa.free(e.severity);
@@ -570,7 +633,12 @@ test "methods not implemented yet are reported as such, after the policy check" 
     var w: Writer = .fixed(&buf);
     try s.begin(&w);
     w = .fixed(&buf);
-    try testing.expectError(error.AuthMethodUnsupported, drive(&s, comptime tmsg('R', "\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00"), &w));
+    try testing.expectError(error.AuthMethodUnsupported, drive(&s, comptime tmsg('R', "\x00\x00\x00\x07"), &w)); // GSS
+    var t = Startup.init(testing.allocator, .{ .params = &user_params, .password = "x" });
+    defer t.deinit();
+    try t.begin(&w);
+    w = .fixed(&buf);
+    try testing.expectError(error.AuthMethodUnsupported, drive(&t, comptime tmsg('R', "\x00\x00\x00\x0aOTHER-MECH\x00\x00"), &w));
     try testing.expectEqual(@as(usize, 0), w.buffered().len);
 }
 
@@ -658,4 +726,140 @@ test "the recorded PostgreSQL 19.0 md5 startup: the server accepted the response
     try testing.expectEqualStrings(&want, r.reply[5 .. r.reply.len - 1]);
     // PostgreSQL 19.0 warns once the md5 login succeeded: MD5 passwords are deprecated.
     try testing.expectEqual(@as(usize, 1), r.notices);
+}
+
+const scram_transcript = @embedFile("testdata/session_scram.bin");
+
+/// The recorded SCRAM session's messages, split, and the client nonce the
+/// machine used when it was recorded (the first 24 characters of the
+/// server's r=, which must extend ours).
+const ScramRecording = struct {
+    msgs: [32]frame.Message = undefined,
+    n: usize = 0,
+    nonce: []const u8 = "",
+
+    fn load() !ScramRecording {
+        var r: ScramRecording = .{};
+        var rest: []const u8 = scram_transcript;
+        while (rest.len > 0) {
+            const m = switch (try frame.next(rest, frame.max_payload_len)) {
+                .need => return error.TranscriptTruncated,
+                .message => |m| m,
+            };
+            rest = rest[m.consumed..];
+            r.msgs[r.n] = m.msg;
+            r.n += 1;
+            if (r.n == r.msgs.len) break;
+        }
+        // msgs[1] is AuthenticationSASLContinue: code 11, then "r=<nonce>,s=…,i=…".
+        const data = r.msgs[1].payload[4..];
+        if (!std.mem.startsWith(u8, data, "r=")) return error.UnexpectedTranscript;
+        r.nonce = data[2..][0..scram.nonce_len];
+        return r;
+    }
+
+    /// Drives a machine over the recorded messages, `skip` left out and
+    /// `final_override` in place of the server-final data, until ready or error.
+    fn drive(r: *const ScramRecording, s: *Startup, w: *Writer, skip: ?usize, final_override: ?[]const u8) Error!Event {
+        for (r.msgs[0..r.n], 0..) |m, i| {
+            if (skip == i) continue;
+            var msg = wire.decode(m) catch return error.ProtocolViolation;
+            if (final_override) |f| if (msg == .authentication and msg.authentication == .sasl_final) {
+                msg = .{ .authentication = .{ .sasl_final = f } };
+            };
+            const ev = try s.handle(msg, w);
+            if (ev == .ready) return ev;
+        }
+        return .more;
+    }
+};
+
+fn scramStartup(r: *const ScramRecording, password: []const u8) Startup {
+    return Startup.init(testing.allocator, .{ .params = &user_params, .password = password, .test_nonce = r.nonce });
+}
+
+test "the recorded PostgreSQL 19.0 SCRAM-SHA-256 startup: the server accepted our proof and we verified its signature" {
+    const r = try ScramRecording.load();
+    var s = scramStartup(&r, "pw-zig-libs");
+    defer s.deinit();
+    var buf: [512]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    try testing.expectEqual(Event.ready, try r.drive(&s, &w, null, null));
+    try testing.expectEqual(Method.scram_sha_256, s.method.?);
+    try testing.expect(s.scram_client.?.verified());
+    try testing.expect(s.used_password);
+    // What the machine sent: SASLInitialResponse (n,,n=,r=<nonce>) and SASLResponse (c=biws,…,p=…).
+    var sent = w.buffered();
+    const first = switch (try frame.next(sent, frame.max_payload_len)) {
+        .message => |m| m,
+        .need => return error.TestExpectedMessage,
+    };
+    try testing.expectEqual(@as(u8, 'p'), first.msg.tag);
+    try testing.expect(std.mem.startsWith(u8, first.msg.payload, "SCRAM-SHA-256\x00"));
+    try testing.expect(std.mem.endsWith(u8, first.msg.payload, r.nonce));
+    try testing.expect(std.mem.indexOf(u8, first.msg.payload, "n,,n=,r=") != null);
+    sent = sent[first.consumed..];
+    const second = switch (try frame.next(sent, frame.max_payload_len)) {
+        .message => |m| m,
+        .need => return error.TestExpectedMessage,
+    };
+    try testing.expect(std.mem.startsWith(u8, second.msg.payload, "c=biws,r="));
+    try testing.expect(std.mem.indexOf(u8, second.msg.payload, ",p=") != null);
+    try testing.expectEqual(second.consumed, sent.len);
+}
+
+test "SCRAM: a wrong password, a forged server signature, or an Ok without the server's proof are refused" {
+    const r = try ScramRecording.load();
+    var buf: [512]u8 = undefined;
+    {
+        // With another password our expected server signature differs from the recorded one.
+        var s = scramStartup(&r, "wrong");
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        try testing.expectError(error.ServerAuthenticationFailed, r.drive(&s, &w, null, null));
+    }
+    {
+        var s = scramStartup(&r, "pw-zig-libs");
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        try testing.expectError(error.ServerAuthenticationFailed, r.drive(&s, &w, null, "v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="));
+    }
+    {
+        // The SASLFinal (message 2) dropped: AuthenticationOk alone must not let us in.
+        var s = scramStartup(&r, "pw-zig-libs");
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        try testing.expectError(error.ProtocolViolation, r.drive(&s, &w, 2, null));
+    }
+    {
+        // channel_binding=require cannot be met without TLS.
+        var s = Startup.init(testing.allocator, .{ .params = &user_params, .password = "pw-zig-libs", .test_nonce = r.nonce, .channel_binding = .require });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        w = .fixed(&buf);
+        try testing.expectError(error.ChannelBindingRequired, r.drive(&s, &w, null, null));
+        try testing.expectEqual(@as(usize, 0), w.buffered().len);
+    }
+    {
+        // A server's iteration count over the caller's cap: refused before any PBKDF2 work.
+        var s = Startup.init(testing.allocator, .{ .params = &user_params, .password = "pw-zig-libs", .test_nonce = r.nonce, .scram_limits = .{ .max_iterations = 4095 } });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        try testing.expectError(error.ScramIterationsRefused, r.drive(&s, &w, null, null));
+    }
+    {
+        // No nonce source outside tests' fixed nonce.
+        var s = Startup.init(testing.allocator, .{ .params = &user_params, .password = "pw-zig-libs" });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        try testing.expectError(error.RandomUnavailable, r.drive(&s, &w, null, null));
+    }
 }
