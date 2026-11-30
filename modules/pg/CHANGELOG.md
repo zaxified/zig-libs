@@ -14,7 +14,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
     `conn.Options.wide_char` lets the caller count wide characters as two columns (no
     Unicode tables are shipped).
   - New module file `message.zig` (`pg.message`); a lost connection's result has a text.
-  - Live: 112 more operations in the query differential (409), 0 differences.
+  - Live: 119 more operations in the query differential (416), 0 differences; 39 mutants killed.
 
 - **2026-11-30** — The asynchronous calls and pipeline mode, with libpq's result order.
   - `conn.Conn.sendQuery`, `sendQueryParams`, `sendPrepare`, `sendQueryPrepared`,

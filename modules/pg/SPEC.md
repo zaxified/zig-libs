@@ -398,7 +398,8 @@ sans I/O):
   - the query a statement position refers to is the one sent (simple, `execParams`,
     `prepare`), kept with the command as libpq keeps it; none for a prepared execution,
     a describe or a close; an internal position points into the QUERY field;
-  - the cursor line: lines split at ``, `
+  - the cursor line: lines split at `
+`, `
 ` (a `
 ` pair once), tabs shown as spaces,
     the line cut to 60 columns keeping the caret 10 from the right end;
@@ -583,14 +584,17 @@ ReadyForQuery after the abort.
 - libpq's own error result when the connection dies;
 - the nameless COPY columns.
 
-The error texts (2026-11-30) add 112 operations: eleven errors and a notice under seven
+The error texts (2026-11-30) add 119 operations: eleven errors and a notice under seven
 verbosity × context settings (the cursor over one and several lines with `\r\n` and a tab,
 UTF-8 and wide characters, a check and a unique constraint, a PL/pgSQL internal query, an
 extended and a prepare error), long lines cut on the right and on both sides, a LATIN1
-client_encoding, and asynchronous and pipelined errors. Each result prints
+client_encoding, asynchronous and pipelined errors, and a sync point sent alone after an
+error outside pipeline mode (libpq's sync result carries that old text: a sync starts no
+command cycle, and an empty result of a non-success kind copies the connection's text).
+Each result prints
 PQresultErrorMessage and PQresultVerboseErrorMessage (verbose, context always), each notice
 its text, and an error's operation PQerrorMessage. Ours runs with a `wide_char` test from
-`unitext` (the interop tool may use Unicode data: it is not shipped). 409 operations, 0
+`unitext` (the interop tool may use Unicode data: it is not shipped). 416 operations, 0
 differences at first capture, stable across runs.
 
 The asynchronous script found one more: PQnotifies (and PQisBusy) parse what is already
@@ -770,6 +774,13 @@ Mutants on the connection guards (2026-11-30, schemata): 11 ran, 10 KILLED and 1
   hid a skipped compaction). 1 is EQUIVALENT: the `.ready` refusal in `exitPipeline`, since a
   result waiting to be taken always has its command still queued (the queue advances when it
   is taken), so the queue check refuses the same cases.
+- A ninth run on the error texts (2026-11-30): 40 mutants on `message.zig` and the text
+  state in `Machine` and `conn`. 30 were KILLED at once; 9 survivors asked for tests (a
+  notice's context under `errors`, a location without a line number, two- and four-byte
+  UTF-8 before a line break, each pipeline command's own text, the encoding kept for a later
+  `verboseErrorMessage`, the query kept only with a statement position, client_encoding
+  from ParameterStatus, a sync alone keeping the earlier text) and are KILLED; one was a
+  redundant guard (a position ≤ 0 is refused by the cursor itself), now removed.
   The `errored` flag of the fifth run is gone with `query.Collector`: libpq takes a
   RowDescription after an error result is taken as a new result (it holds parsing only while
   the error waits), and so does `Machine`; the server never sends one.
