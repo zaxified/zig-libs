@@ -1845,9 +1845,11 @@ test "a message as large as the read buffer allows is waited for; one byte more 
         }, .{});
         try testing.expectEqual(room + 5, c.reader().buffer.len);
         try c.sendQuery("SELECT 1");
-        try c.consumeInput(.fromSeconds(2));
-        // The message is awaited, not read now: isBusy does not block.
+        // The message is awaited, not read now: neither consumeInput (once
+        // the first part is in) nor isBusy waits for the rest, which comes
+        // 300 ms later.
         const t0 = std.Io.Clock.awake.now(io);
+        try c.consumeInput(.fromSeconds(2));
         try testing.expect(try c.isBusy());
         try testing.expect(xSince(io, t0) < 150);
         while (try c.isBusy()) try c.consumeInput(.fromMilliseconds(100));
@@ -2119,12 +2121,9 @@ test "a host starting with @ is the abstract namespace" {
 test "a host name is looked up: the addresses found are tried, on an Io with tasks and on one without" {
     var server_threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer server_threaded.deinit();
-    // The lookup task's future is never released by `AddressList.resolve` (a
-    // finding of the mutation run, part Y: `task = null` clears the payload
-    // `t` points to before `t.await`), so the connecting Io must not be
-    // leak-checked.
-    // global-alloc-ok: see above
-    var tasks = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    // Leak-checked: the lookup task's future is released (a finding of the
+    // mutation run fixed: it was cleared before it was awaited).
+    var tasks = std.Io.Threaded.init(testing.allocator, .{});
     defer tasks.deinit();
     var plain = std.Io.Threaded.init(testing.allocator, .{ .concurrent_limit = .nothing });
     defer plain.deinit();
@@ -2447,10 +2446,7 @@ test "target_session_attrs: the answer to the check query decides as libpq reads
     }
 }
 
-/// `connect` on `gpa`. When the target check's query fails hard (or is cut off
-/// by connect_timeout), `connect` returns its error but leaves the query
-/// machine's buffers behind (a finding of the mutation run, part Y):
-/// `testing.allocator` would fail the test for it.
+/// `connect` on `gpa`.
 fn connectOn(gpa: std.mem.Allocator, io: std.Io, info: []const u8) !*conn.Conn {
     const env: Env = .{};
     var r = try env.resolve(info);
@@ -2459,9 +2455,11 @@ fn connectOn(gpa: std.mem.Allocator, io: std.Io, info: []const u8) !*conn.Conn {
     return conn.connect(gpa, io, &r, .{ .env = env.sc.environment("tester") }, &d);
 }
 
+/// Leak-checked: a failed target check gives everything back (a finding of
+/// the mutation run fixed: the socket and the query machine's buffers were
+/// left behind).
 fn connectUnchecked(io: std.Io, info: []const u8) !*conn.Conn {
-    // global-alloc-ok: see `connectOn`
-    return connectOn(std.heap.page_allocator, io, info);
+    return connectOn(testing.allocator, io, info);
 }
 
 /// An allocator that notes whether a buffer of `needle`'s length was freed
@@ -2535,8 +2533,7 @@ test "connect_timeout during the target check: the attempt's connection and para
     var a: Fake = undefined;
     try a.start(io, &.{&.{ .startup, .{ .send = trust_ok }, .{ .read = 'Q' } }});
     var buf: [192]u8 = undefined;
-    // global-alloc-ok: the cut-off check query's buffers are left behind (see `connectOn`)
-    var spy: FreeSpy = .{ .backing = std.heap.page_allocator, .needle = "server_version" };
+    var spy: FreeSpy = .{ .backing = testing.allocator, .needle = "server_version" };
     const got = connectOn(spy.allocator(), io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable target_session_attrs=read-write connect_timeout=1", .{a.port()}));
     if (got) |c| c.close() else |_| {}
     a.finish();
@@ -2614,4 +2611,64 @@ test "cancel refuses a token that does not fit the configuration" {
     tok.host_index = 0;
     tok.unix_len = net.UnixAddress.max_len + 2;
     try testing.expectError(error.InvalidCancelToken, conn.cancel(testing.allocator, io, &res, .{}, &tok, null));
+}
+
+test "before the server reports client_encoding the error cursor counts bytes, as libpq starts at SQL_ASCII" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    // trust_ok reports no client_encoding.
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .{ .send = msg('E', "SERROR\x00Mbad\x00P3\x00\x00") ++ msg('Z', "I") },
+    }, .{});
+    var r = try c.exec("\xc3\xa9\nx");
+    defer r.deinit();
+    // By byte, character 3 is the line break: the cursor stays on line 1.
+    try testing.expectEqualStrings("ERROR:  bad\nLINE 1: \xc3\xa9\n          ^\n", r.error_message);
+    c.close();
+    finishQueries(&f);
+}
+
+test "a connection lost during a COPY ends the COPY's results with the lost-connection result" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .{ .send = msg('H', "\x00\x00\x00") },
+        .hangup,
+    }, .{});
+    try c.sendQuery("COPY t TO STDOUT");
+    try expectNext(c, .copy_out);
+    // The end of the stream is seen; libpq's getCopyResult then answers the
+    // lost connection's error, not another COPY result.
+    try c.consumeInput(.fromSeconds(2));
+    while (!c.broken) try c.consumeInput(.fromSeconds(2));
+    var r = (try c.getResult()).?;
+    defer r.deinit();
+    try testing.expectEqual(Status.fatal_error, r.status);
+    try testing.expect((try c.getResult()) == null);
+    c.close();
+    finishQueries(&f);
+}
+
+test "after a protocol violation nothing more is parsed from the stream" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    // A DataRow without a description, then a NOTIFY in the same packet.
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .{ .send = msg('D', "\x00\x01\x00\x00\x00\x011") ++ msg('A', "\x00\x00\x00\x01ch\x00after\x00") },
+    }, .{});
+    try testing.expectError(error.ProtocolViolation, c.exec("SELECT 1"));
+    try testing.expect(c.broken);
+    // The stream is out of step: what follows is not read as messages.
+    try testing.expect((try c.nextNotification()) == null);
+    c.close();
+    finishQueries(&f);
 }
