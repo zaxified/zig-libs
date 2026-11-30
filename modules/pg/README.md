@@ -5,7 +5,8 @@ A PostgreSQL client in Zig. Its goal is **libpq parity**, with no external depen
 **Status: in development** (a new module, not an extraction). So far: the protocol codec, the
 connection string with its environment and password file, and connecting over TCP or a Unix
 socket with TLS and password/MD5/SCRAM authentication, in libpq's order and with libpq's
-fallbacks, and queries over the simple and extended protocols with libpq's results. The plan and the deliberate refusals are in [SPEC.md](SPEC.md).
+fallbacks, and queries over the simple and extended protocols with libpq's results, synchronous,
+asynchronous and in pipeline mode. The plan and the deliberate refusals are in [SPEC.md](SPEC.md).
 
 **Model after:** libpq, PostgreSQL 19.0 (`pg.libpq_version`). libpq is the behaviour reference,
 and the protocol documentation defines the wire format.

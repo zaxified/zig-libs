@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-//! Query results, sans I/O: `Collector` takes the backend messages of one
-//! request cycle (up to ReadyForQuery) and builds `Result`s from them, with
-//! libpq's rules (pqParseInput3): which message opens a result, which
-//! completes it, and what a result of each kind holds.
+//! Query results, sans I/O: `Machine` takes the backend messages of the
+//! commands sent (one at a time, or queued in pipeline mode) and builds
+//! `Result`s from them, with libpq's rules (pqParseInput3, PQgetResult):
+//! which message opens a result, which completes it, what a result of each
+//! kind holds, and where a command's results end.
 //!
 //! A `Result` is libpq's PGresult: a status, the column descriptions, the
 //! rows as bytes (text or binary, as the server sent them; typed decoding is
@@ -23,7 +24,29 @@ pub const Status = enum {
     copy_out,
     copy_in,
     copy_both,
+    /// A notice (the notice handler's result).
+    nonfatal_error,
     fatal_error,
+    /// Pipeline mode: the sync point was reached.
+    pipeline_sync,
+    /// Pipeline mode: the command was skipped after an earlier error.
+    pipeline_aborted,
+
+    /// libpq's PQresStatus name.
+    pub fn name(s: Status) []const u8 {
+        return switch (s) {
+            .empty_query => "PGRES_EMPTY_QUERY",
+            .command_ok => "PGRES_COMMAND_OK",
+            .tuples_ok => "PGRES_TUPLES_OK",
+            .copy_out => "PGRES_COPY_OUT",
+            .copy_in => "PGRES_COPY_IN",
+            .copy_both => "PGRES_COPY_BOTH",
+            .nonfatal_error => "PGRES_NONFATAL_ERROR",
+            .fatal_error => "PGRES_FATAL_ERROR",
+            .pipeline_sync => "PGRES_PIPELINE_SYNC",
+            .pipeline_aborted => "PGRES_PIPELINE_ABORTED",
+        };
+    }
 };
 
 pub const Field = struct {
@@ -170,20 +193,6 @@ fn isAllLower(name: []const u8) bool {
     return true;
 }
 
-/// What a request cycle was, which decides what some messages mean.
-pub const Kind = enum {
-    /// Query (simple protocol): any number of statements.
-    simple,
-    /// Parse/Bind/Describe portal/Execute/Sync (PQexecParams, PQexecPrepared).
-    extended,
-    /// Parse/Sync (PQprepare): ParseComplete is the result.
-    prepare,
-    /// Describe/Sync (PQdescribePrepared, PQdescribePortal).
-    describe,
-    /// Close/Sync (PQclosePrepared, PQclosePortal): CloseComplete is the result.
-    close,
-};
-
 pub const Error = Allocator.Error || error{
     /// A message that does not belong in a query cycle here (a DataRow
     /// without a RowDescription, a second ParameterDescription, …).
@@ -298,133 +307,385 @@ pub fn connectionLost(gpa: Allocator) Result {
 /// caller's hook (libpq's notice receiver gets a PGRES_NONFATAL_ERROR
 /// result).
 pub fn noticeFields(gpa: Allocator, fields: wire.Fields) Error!Result {
-    var b: Builder = .{ .status = .command_ok };
+    var b: Builder = .{ .status = .nonfatal_error };
     errdefer b.deinit(gpa);
     try b.setErrors(gpa, fields);
     return b.finish(gpa);
 }
 
-pub const Step = enum {
-    /// Read on.
-    more,
-    /// A COPY response: the cycle pauses for the data transfer (the last
-    /// result is the COPY's).
-    copy,
-    /// ReadyForQuery: the cycle is over.
-    ready,
+/// What a request sent to the server was, which decides what some of its
+/// replies mean (libpq's PGQueryClass).
+pub const Command = enum {
+    /// Query (simple protocol): any number of statements, one result each.
+    simple,
+    /// Parse/Bind/Describe portal/Execute (PQsendQueryParams,
+    /// PQsendQueryPrepared).
+    extended,
+    /// Parse (PQsendPrepare): ParseComplete is the result.
+    prepare,
+    /// Describe (PQsendDescribePrepared, PQsendDescribePortal).
+    describe,
+    /// Close (PQsendClosePrepared, PQsendClosePortal): CloseComplete is the
+    /// result.
+    close,
+    /// A pipeline's Sync (PQpipelineSync): ReadyForQuery is its result.
+    sync,
 };
 
-pub const Collector = struct {
-    gpa: Allocator,
-    kind: Kind,
+/// libpq's PGpipelineStatus.
+pub const PipelineStatus = enum {
+    off,
+    on,
+    /// An error in the current pipeline: every command up to the next sync
+    /// point gives `.pipeline_aborted`.
+    aborted,
+};
+
+/// libpq's PGAsyncStatusType: where the reading of replies stands.
+pub const AsyncStatus = enum {
+    /// Nothing is expected from the server.
+    idle,
+    /// A reply is awaited: messages are taken.
+    busy,
+    /// A result is waiting to be taken; messages wait behind it.
+    ready,
+    /// Pipeline mode: a command's result was taken, its end (the null of
+    /// `take`) is next.
+    pipeline_idle,
+    copy_in,
+    copy_out,
+    copy_both,
+};
+
+pub const SendError = error{
+    /// A command is in progress outside pipeline mode (libpq: "another
+    /// command is already in progress").
+    CommandInProgress,
+    /// Pipeline mode and a COPY in progress ("cannot queue commands during
+    /// COPY").
+    CopyInProgress,
+};
+
+/// The commands sent and not yet answered, oldest first.
+const Queue = struct {
+    items: std.ArrayList(Command) = .empty,
+    head: usize = 0,
+
+    fn deinit(q: *Queue, gpa: Allocator) void {
+        q.items.deinit(gpa);
+    }
+
+    fn first(q: *const Queue) ?Command {
+        return if (q.head < q.items.items.len) q.items.items[q.head] else null;
+    }
+
+    fn len(q: *const Queue) usize {
+        return q.items.items.len - q.head;
+    }
+
+    fn pop(q: *Queue) void {
+        q.head += 1;
+        if (q.head == q.items.items.len) {
+            q.items.clearRetainingCapacity();
+            q.head = 0;
+        } else if (q.head >= 64 and q.head * 2 >= q.items.items.len) {
+            // Keep a long pipeline's queue from growing without bound.
+            const rest = q.items.items[q.head..];
+            std.mem.copyForwards(Command, q.items.items[0..rest.len], rest);
+            q.items.shrinkRetainingCapacity(rest.len);
+            q.head = 0;
+        }
+    }
+
+    fn clear(q: *Queue) void {
+        q.items.clearRetainingCapacity();
+        q.head = 0;
+    }
+};
+
+/// What `take` has for the caller (PQgetResult without reading).
+pub const Take = union(enum) {
+    /// The next result, owned by the caller.
+    result: Result,
+    /// The current command is done: libpq's null.
+    done,
+    /// Nothing yet: more messages are needed.
+    need_input,
+};
+
+/// libpq's result machinery, sans I/O: the queue of commands sent, the
+/// state of the replies (`AsyncStatus`), the pipeline status and the result
+/// being built, with pqParseInput3's rules for what each message does and
+/// PQgetResult's for what the caller gets.
+///
+/// The driver feeds a message only while `status == .busy`; NoticeResponse,
+/// NotificationResponse and ParameterStatus are the driver's (they may come
+/// at any time). Everything is allocated with the `gpa` passed in.
+pub const Machine = struct {
+    status: AsyncStatus = .idle,
+    pipeline: PipelineStatus = .off,
+    queue: Queue = .{},
+    /// The result being built (libpq's conn->result before READY).
     pending: ?Builder = null,
-    results: std.ArrayList(Result) = .empty,
-    /// An ErrorResponse came in this cycle: rows after it are ignored, as
-    /// libpq ignores them (`error_result`).
-    errored: bool = false,
+    /// The finished result `take` hands out next.
+    ready: ?Result = null,
+    /// The status of the last ReadyForQuery.
     transaction_status: wire.TransactionStatus = .idle,
 
-    pub fn init(gpa: Allocator, kind: Kind) Collector {
-        return .{ .gpa = gpa, .kind = kind };
+    pub fn deinit(m: *Machine, gpa: Allocator) void {
+        m.clearResults(gpa);
+        m.queue.deinit(gpa);
+        m.* = undefined;
     }
 
-    pub fn deinit(c: *Collector) void {
-        if (c.pending) |*b| b.deinit(c.gpa);
-        for (c.results.items) |*r| r.deinit();
-        c.results.deinit(c.gpa);
-        c.* = undefined;
+    /// pqClearAsyncResult.
+    fn clearResults(m: *Machine, gpa: Allocator) void {
+        if (m.pending) |*b| b.deinit(gpa);
+        m.pending = null;
+        if (m.ready) |*r| r.deinit();
+        m.ready = null;
     }
 
-    /// The last result, owned by the caller (libpq's PQexec); the others
-    /// are freed. Null when the cycle produced none.
-    pub fn takeLast(c: *Collector) ?Result {
-        const last = c.results.pop() orelse return null;
-        for (c.results.items) |*r| r.deinit();
-        c.results.clearRetainingCapacity();
-        return last;
+    /// The command whose replies are being read.
+    pub fn current(m: *const Machine) ?Command {
+        return m.queue.first();
     }
 
-    /// Every result, in order, owned by the caller.
-    pub fn takeAll(c: *Collector) Allocator.Error![]Result {
-        return c.results.toOwnedSlice(c.gpa);
+    /// The number of commands sent and not finished.
+    pub fn queued(m: *const Machine) usize {
+        return m.queue.len();
     }
 
-    fn open(c: *Collector, status: Status) *Builder {
-        if (c.pending == null) c.pending = .{ .status = status };
-        return &c.pending.?;
+    /// PQsendQueryStart's state check, before anything is written.
+    pub fn checkSend(m: *const Machine) SendError!void {
+        if (m.pipeline == .off) {
+            if (m.status != .idle) return error.CommandInProgress;
+            return;
+        }
+        switch (m.status) {
+            .copy_in, .copy_out, .copy_both => return error.CopyInProgress,
+            else => {},
+        }
     }
 
-    fn complete(c: *Collector) Error!void {
-        if (c.pending == null) return;
-        // Room first: on failure the builder stays pending, freed by deinit.
-        try c.results.ensureUnusedCapacity(c.gpa, 1);
-        var b = c.pending.?;
-        c.pending = null;
-        c.results.appendAssumeCapacity(try b.finish(c.gpa));
+    /// Room for one more command, so that `sent` cannot fail after the
+    /// request's bytes are written.
+    pub fn reserve(m: *Machine, gpa: Allocator) Allocator.Error!void {
+        try m.queue.items.ensureUnusedCapacity(gpa, 1);
     }
 
-    /// One backend message of the cycle. Notices, notifications and
-    /// ParameterStatus are the caller's (they may come at any time).
-    pub fn handle(c: *Collector, msg: wire.Backend) Error!Step {
-        const gpa = c.gpa;
+    /// The request for `cmd` is written (pqAppendCmdQueueEntry). Needs
+    /// `reserve` first.
+    pub fn sent(m: *Machine, gpa: Allocator, cmd: Command) void {
+        if (m.pipeline == .off) m.clearResults(gpa);
+        m.queue.items.appendAssumeCapacity(cmd);
+        switch (m.pipeline) {
+            .off, .on => if (m.status == .idle) {
+                m.status = .busy;
+            },
+            .aborted => if (m.status == .idle or m.status == .pipeline_idle) m.processQueue(gpa),
+        }
+    }
+
+    /// PQenterPipelineMode: false when the connection is not idle.
+    pub fn enterPipeline(m: *Machine) bool {
+        if (m.pipeline != .off) return true;
+        if (m.status != .idle) return false;
+        m.pipeline = .on;
+        return true;
+    }
+
+    pub const ExitError = error{
+        /// A result is waiting to be taken, or commands are queued.
+        UncollectedResults,
+        /// A reply is still being read.
+        CommandInProgress,
+    };
+
+    /// PQexitPipelineMode.
+    pub fn exitPipeline(m: *Machine) ExitError!void {
+        if (m.pipeline == .off and (m.status == .idle or m.status == .pipeline_idle) and m.queue.len() == 0) return;
+        switch (m.status) {
+            .ready => return error.UncollectedResults,
+            .busy => return error.CommandInProgress,
+            // libpq notes the COPY case and goes on to the queue check.
+            .idle, .pipeline_idle, .copy_in, .copy_out, .copy_both => {},
+        }
+        if (m.queue.len() != 0) return error.UncollectedResults;
+        m.pipeline = .off;
+        m.status = .idle;
+    }
+
+    /// The connection ended: nothing more comes (libpq sets IDLE and drops
+    /// the queue with the connection).
+    pub fn lost(m: *Machine, gpa: Allocator) void {
+        m.clearResults(gpa);
+        m.queue.clear();
+        m.status = .idle;
+    }
+
+    /// PQgetResult, short of reading: the next result, the end of the
+    /// current command, or the need for more input.
+    pub fn take(m: *Machine, gpa: Allocator) Take {
+        switch (m.status) {
+            .busy => return .need_input,
+            .idle => return .done,
+            .pipeline_idle => {
+                // The null that ends the current command; the next one's
+                // results follow.
+                m.processQueue(gpa);
+                return .done;
+            },
+            .ready => {
+                const r = m.ready.?;
+                m.ready = null;
+                const sync = r.status == .pipeline_sync;
+                m.advance(false, sync);
+                if (m.pipeline != .off) {
+                    m.status = .pipeline_idle;
+                    // No null after a sync point.
+                    if (sync) m.processQueue(gpa);
+                } else m.status = .busy;
+                return .{ .result = r };
+            },
+            .copy_in, .copy_out, .copy_both => {
+                // getCopyResult: the COPY's own result once, then empty ones.
+                if (m.ready) |r| {
+                    m.ready = null;
+                    return .{ .result = r };
+                }
+                return .{ .result = .{ .gpa = gpa, .status = switch (m.status) {
+                    .copy_in => .copy_in,
+                    .copy_out => .copy_out,
+                    else => .copy_both,
+                } } };
+            },
+        }
+    }
+
+    /// pqCommandQueueAdvance: a simple query ends with its ReadyForQuery, a
+    /// sync only with a sync result; anything else with its first result.
+    fn advance(m: *Machine, ready_for_query: bool, got_sync: bool) void {
+        const head = m.queue.first() orelse return;
+        if (head == .simple and !ready_for_query) return;
+        if (head == .sync and !got_sync) return;
+        m.queue.pop();
+    }
+
+    /// pqPipelineProcessQueue: on to the next queued command. In an aborted
+    /// pipeline each command before the sync point is answered at once with
+    /// `.pipeline_aborted` (the server skips it).
+    fn processQueue(m: *Machine, gpa: Allocator) void {
+        switch (m.status) {
+            .copy_in, .copy_out, .copy_both, .ready, .busy => return,
+            .idle => {
+                if (m.queue.len() == 0) return;
+                m.status = .pipeline_idle;
+            },
+            .pipeline_idle => {},
+        }
+        const head = m.queue.first() orelse {
+            m.status = .idle;
+            return;
+        };
+        m.clearResults(gpa);
+        if (m.pipeline == .aborted and head != .sync) {
+            m.ready = .{ .gpa = gpa, .status = .pipeline_aborted };
+            m.status = .ready;
+        } else m.status = .busy;
+    }
+
+    fn open(m: *Machine, status: Status) *Builder {
+        if (m.pending == null) m.pending = .{ .status = status };
+        return &m.pending.?;
+    }
+
+    /// The pending result is finished; `take` hands it out.
+    fn finishPending(m: *Machine, gpa: Allocator) Error!void {
+        var b = m.pending.?;
+        m.pending = null;
+        // On failure `finish` has freed the builder; the caller breaks the
+        // connection.
+        m.ready = try b.finish(gpa);
+        m.status = .ready;
+    }
+
+    /// One message, taken while `status == .busy` (pqParseInput3's BUSY
+    /// branch). Notices, notifications and ParameterStatus are not fed.
+    pub fn feed(m: *Machine, gpa: Allocator, msg: wire.Backend) Error!void {
+        std.debug.assert(m.status == .busy);
+        const head = m.queue.first();
         switch (msg) {
             .command_complete => |tag| {
-                const b = c.open(.command_ok);
-                try b.setCommand(gpa, tag);
-                try c.complete();
+                try m.open(.command_ok).setCommand(gpa, tag);
+                try m.finishPending(gpa);
             },
             .error_response => |f| {
+                if (m.pipeline != .off) m.pipeline = .aborted;
                 // libpq drops what was being built (rows of a failed query).
-                if (c.pending) |*p| p.deinit(gpa);
-                c.pending = .{ .status = .fatal_error };
-                c.errored = true;
-                try c.pending.?.setErrors(gpa, f);
-                try c.complete();
+                if (m.pending) |*p| p.deinit(gpa);
+                m.pending = .{ .status = .fatal_error };
+                try m.pending.?.setErrors(gpa, f);
+                try m.finishPending(gpa);
+            },
+            .ready_for_query => |t| {
+                m.transaction_status = t;
+                if (m.pending) |*p| p.deinit(gpa);
+                m.pending = null;
+                if (m.pipeline != .off) {
+                    m.pipeline = .on;
+                    m.ready = .{ .gpa = gpa, .status = .pipeline_sync };
+                    m.status = .ready;
+                } else {
+                    m.advance(true, false);
+                    m.status = .idle;
+                }
             },
             .empty_query_response => {
-                _ = c.open(.empty_query);
-                try c.complete();
+                _ = m.open(.empty_query);
+                try m.finishPending(gpa);
             },
-            .parse_complete => if (c.kind == .prepare) {
-                _ = c.open(.command_ok);
-                try c.complete();
+            .parse_complete => if (head == .prepare) {
+                _ = m.open(.command_ok);
+                try m.finishPending(gpa);
             },
             .bind_complete => {},
-            .close_complete => if (c.kind == .close) {
-                _ = c.open(.command_ok);
-                try c.complete();
+            .close_complete => if (head == .close) {
+                _ = m.open(.command_ok);
+                try m.finishPending(gpa);
             },
             .parameter_description => |pd| {
-                const b = c.open(.command_ok);
+                const b = m.open(.command_ok);
                 if (b.param_types.items.len != 0) return error.ProtocolViolation;
                 try b.param_types.ensureTotalCapacity(gpa, pd.count);
                 for (0..pd.count) |i| b.param_types.appendAssumeCapacity(std.mem.readInt(u32, pd.oids[4 * i ..][0..4], .big));
             },
             .row_description => |rd| {
-                if (c.errored) return .more;
-                if (c.kind == .describe) {
-                    try c.open(.command_ok).setFields(gpa, rd);
-                    try c.complete();
+                if (head == .describe) {
+                    try m.open(.command_ok).setFields(gpa, rd);
+                    try m.finishPending(gpa);
+                } else if (m.pending != null) {
+                    // A RowDescription opens another result: the one being
+                    // built is finished first.
+                    try m.finishPending(gpa);
+                    try m.open(.tuples_ok).setFields(gpa, rd);
                 } else {
-                    // A RowDescription opens a new result.
-                    try c.complete();
-                    try c.open(.tuples_ok).setFields(gpa, rd);
+                    try m.open(.tuples_ok).setFields(gpa, rd);
                 }
             },
-            .no_data => if (c.kind == .describe) {
-                _ = c.open(.command_ok);
-                try c.complete();
+            .no_data => if (head == .describe) {
+                _ = m.open(.command_ok);
+                try m.finishPending(gpa);
             },
             .data_row => |row| {
-                if (c.errored) return .more;
-                const b = if (c.pending) |*p| p else return error.ProtocolViolation;
+                const b = if (m.pending) |*p| p else return error.ProtocolViolation;
                 if (b.status != .tuples_ok) return error.ProtocolViolation;
                 try b.addRow(gpa, row);
             },
-            .portal_suspended => try c.complete(),
             .copy_in_response, .copy_out_response, .copy_both_response => |cr| {
-                try c.complete();
-                const b = c.open(switch (msg) {
+                if (m.pending) |*p| p.deinit(gpa);
+                m.pending = null;
+                const b = m.open(switch (msg) {
                     .copy_in_response => .copy_in,
                     .copy_out_response => .copy_out,
                     else => .copy_both,
@@ -439,17 +700,17 @@ pub const Collector = struct {
                     b.copy_formats.appendAssumeCapacity(f);
                     b.fields.appendAssumeCapacity(.{ .name_off = 0, .name_len = 0, .f = .{ .name = "", .table_oid = 0, .column = 0, .type_oid = 0, .type_size = 0, .type_modifier = 0, .format = f } });
                 }
-                try c.complete();
-                return .copy;
+                try m.finishPending(gpa);
+                m.status = switch (msg) {
+                    .copy_in_response => .copy_in,
+                    .copy_out_response => .copy_out,
+                    else => .copy_both,
+                };
             },
-            .ready_for_query => |t| {
-                try c.complete();
-                c.transaction_status = t;
-                return .ready;
-            },
+            // Left over from a COPY OUT the caller stopped reading: dropped.
+            .copy_data, .copy_done => {},
             else => return error.ProtocolViolation,
         }
-        return .more;
     }
 };
 
@@ -470,24 +731,72 @@ fn tmsg(comptime tag: u8, comptime payload: []const u8) wire.Backend {
 const rd_two = "\x00\x02" ++ "n\x00" ++ "\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x17" ++ "\x00\x04" ++ "\xff\xff\xff\xff" ++ "\x00\x00" ++
     "T\x00" ++ "\x00\x00\x40\x00\x00\x02" ++ "\x00\x00\x00\x19" ++ "\xff\xff" ++ "\xff\xff\xff\xff" ++ "\x00\x00";
 
-test "simple query: rows, NULL, command tag; several statements give several results" {
-    var c = Collector.init(testing.allocator, .simple);
-    defer c.deinit();
-    try testing.expectEqual(Step.more, try c.handle(tmsg('T', rd_two)));
-    _ = try c.handle(tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff"));
-    _ = try c.handle(tmsg('D', "\x00\x02\x00\x00\x00\x012\x00\x00\x00\x00"));
-    _ = try c.handle(tmsg('C', "SELECT 2\x00"));
-    _ = try c.handle(tmsg('C', "SET\x00"));
-    try testing.expectEqual(Step.ready, try c.handle(tmsg('Z', "T")));
-    try testing.expectEqual(wire.TransactionStatus.in_transaction, c.transaction_status);
-    const all = try c.takeAll();
-    defer {
-        for (all) |*r| r.deinit();
-        testing.allocator.free(all);
+const gpa_t = testing.allocator;
+
+/// A machine with `cmds` sent (in pipeline mode when `pipeline`).
+fn started(pipeline: bool, cmds: []const Command) !Machine {
+    var m: Machine = .{};
+    if (pipeline) try testing.expect(m.enterPipeline());
+    for (cmds) |c| {
+        try m.checkSend();
+        try m.reserve(gpa_t);
+        m.sent(gpa_t, c);
     }
-    try testing.expectEqual(@as(usize, 2), all.len);
-    const r = all[0];
-    try testing.expectEqual(Status.tuples_ok, r.status);
+    return m;
+}
+
+/// Feeds messages, checking that the machine takes each one (it is busy).
+fn feedAll(m: *Machine, msgs: []const wire.Backend) !void {
+    for (msgs) |msg| {
+        try testing.expectEqual(AsyncStatus.busy, m.status);
+        try m.feed(gpa_t, msg);
+    }
+}
+
+/// The next result, which must have `status`; owned by the caller.
+fn expectResult(m: *Machine, status: Status) !Result {
+    switch (m.take(gpa_t)) {
+        .result => |r| {
+            if (r.status != status) {
+                var x = r;
+                x.deinit();
+                std.debug.print("expected {t}, got {t}\n", .{ status, r.status });
+                return error.TestUnexpectedResult;
+            }
+            return r;
+        },
+        else => |t| {
+            std.debug.print("expected a {t} result, got {t}\n", .{ status, t });
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+fn expectStatus(m: *Machine, status: Status) !void {
+    var r = try expectResult(m, status);
+    r.deinit();
+}
+
+fn expectTake(m: *Machine, want: std.meta.Tag(Take)) !void {
+    const t = m.take(gpa_t);
+    if (t == .result) {
+        var r = t.result;
+        defer r.deinit();
+        std.debug.print("expected {t}, got a {t} result\n", .{ want, r.status });
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectEqual(want, std.meta.activeTag(t));
+}
+
+test "simple query: one result per statement, then the end" {
+    var m = try started(false, &.{.simple});
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{ tmsg('T', rd_two), tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff"), tmsg('D', "\x00\x02\x00\x00\x00\x012\x00\x00\x00\x00") });
+    try expectTake(&m, .need_input);
+    try m.feed(gpa_t, tmsg('C', "SELECT 2\x00"));
+    try testing.expectEqual(AsyncStatus.ready, m.status);
+    var r = try expectResult(&m, .tuples_ok);
+    defer r.deinit();
     try testing.expectEqual(@as(usize, 2), r.ntuples);
     try testing.expectEqualStrings("n", r.fields[0].name);
     try testing.expectEqual(@as(u32, 23), r.fields[0].type_oid);
@@ -497,114 +806,335 @@ test "simple query: rows, NULL, command tag; several statements give several res
     try testing.expect(r.isNull(0, 1));
     try testing.expectEqualStrings("", r.value(1, 1).?);
     try testing.expectEqualStrings("2", r.commandTuples());
-    try testing.expectEqual(Status.command_ok, all[1].status);
-    try testing.expectEqualStrings("SET", all[1].command_status);
-    try testing.expectEqualStrings("", all[1].commandTuples());
+    // The simple query stays the current command until its ReadyForQuery.
+    try testing.expectEqual(@as(?Command, .simple), m.current());
+    try feedAll(&m, &.{tmsg('C', "SET\x00")});
+    var set = try expectResult(&m, .command_ok);
+    defer set.deinit();
+    try testing.expectEqualStrings("SET", set.command_status);
+    try testing.expectEqualStrings("", set.commandTuples());
+    try expectTake(&m, .need_input);
+    try feedAll(&m, &.{tmsg('Z', "T")});
+    try testing.expectEqual(wire.TransactionStatus.in_transaction, m.transaction_status);
+    try testing.expectEqual(AsyncStatus.idle, m.status);
+    try testing.expectEqual(@as(usize, 0), m.queued());
+    try expectTake(&m, .done);
+    try expectTake(&m, .done);
 }
 
-test "an error drops the rows being built and is the last result" {
-    var c = Collector.init(testing.allocator, .simple);
-    defer c.deinit();
-    _ = try c.handle(tmsg('C', "CREATE TABLE\x00"));
-    _ = try c.handle(tmsg('T', rd_two));
-    _ = try c.handle(tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff"));
-    _ = try c.handle(tmsg('E', "SERROR\x00C22012\x00Mdivision by zero\x00\x00"));
-    _ = try c.handle(tmsg('Z', "E"));
-    var r = c.takeLast().?;
+test "an error drops the rows being built; a later description opens a new result" {
+    var m = try started(false, &.{.simple});
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{tmsg('C', "CREATE TABLE\x00")});
+    try expectStatus(&m, .command_ok);
+    try feedAll(&m, &.{ tmsg('T', rd_two), tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff"), tmsg('E', "SERROR\x00C22012\x00Mdivision by zero\x00\x00") });
+    var r = try expectResult(&m, .fatal_error);
     defer r.deinit();
-    try testing.expectEqual(Status.fatal_error, r.status);
     try testing.expectEqualStrings("22012", r.errorField('C').?);
     try testing.expectEqualStrings("division by zero", r.errorField('M').?);
     try testing.expect(r.errorField('D') == null);
     try testing.expectEqual(@as(usize, 0), r.ntuples);
+    // libpq: once the error result is taken, a RowDescription is the start
+    // of another result (the server sends none after an error).
+    try feedAll(&m, &.{ tmsg('T', rd_two), tmsg('C', "SELECT 0\x00") });
+    try expectStatus(&m, .tuples_ok);
+    try feedAll(&m, &.{tmsg('Z', "E")});
+    try expectTake(&m, .done);
+    try testing.expectEqual(wire.TransactionStatus.failed, m.transaction_status);
 }
 
-test "empty query, prepare, describe, close: the result each message makes" {
+test "empty query, prepare, describe, close, extended: the result each message makes" {
     {
-        var c = Collector.init(testing.allocator, .simple);
-        defer c.deinit();
-        _ = try c.handle(tmsg('I', ""));
-        _ = try c.handle(tmsg('Z', "I"));
-        var r = c.takeLast().?;
-        defer r.deinit();
-        try testing.expectEqual(Status.empty_query, r.status);
+        var m = try started(false, &.{.simple});
+        defer m.deinit(gpa_t);
+        try feedAll(&m, &.{tmsg('I', "")});
+        try expectStatus(&m, .empty_query);
+        try feedAll(&m, &.{tmsg('Z', "I")});
+        try expectTake(&m, .done);
     }
     {
-        var c = Collector.init(testing.allocator, .prepare);
-        defer c.deinit();
-        _ = try c.handle(tmsg('1', ""));
-        _ = try c.handle(tmsg('Z', "I"));
-        var r = c.takeLast().?;
-        defer r.deinit();
-        try testing.expectEqual(Status.command_ok, r.status);
+        var m = try started(false, &.{.prepare});
+        defer m.deinit(gpa_t);
+        try feedAll(&m, &.{tmsg('1', "")});
+        try expectStatus(&m, .command_ok);
+        try feedAll(&m, &.{tmsg('Z', "I")});
+        try expectTake(&m, .done);
     }
     {
         // Describe statement: parameters, then the columns, in one result.
-        var c = Collector.init(testing.allocator, .describe);
-        defer c.deinit();
-        _ = try c.handle(tmsg('t', "\x00\x02\x00\x00\x00\x17\x00\x00\x00\x19"));
-        _ = try c.handle(tmsg('T', rd_two));
-        _ = try c.handle(tmsg('Z', "I"));
-        var r = c.takeLast().?;
+        var m = try started(false, &.{.describe});
+        defer m.deinit(gpa_t);
+        try feedAll(&m, &.{ tmsg('t', "\x00\x02\x00\x00\x00\x17\x00\x00\x00\x19"), tmsg('T', rd_two) });
+        var r = try expectResult(&m, .command_ok);
         defer r.deinit();
-        try testing.expectEqual(Status.command_ok, r.status);
         try testing.expectEqualSlices(u32, &.{ 23, 25 }, r.param_types);
         try testing.expectEqual(@as(usize, 2), r.nfields());
+        try feedAll(&m, &.{tmsg('Z', "I")});
+        try expectTake(&m, .done);
     }
     {
-        var c = Collector.init(testing.allocator, .describe);
-        defer c.deinit();
-        _ = try c.handle(tmsg('t', "\x00\x00"));
-        _ = try c.handle(tmsg('n', ""));
-        _ = try c.handle(tmsg('Z', "I"));
-        var r = c.takeLast().?;
+        var m = try started(false, &.{.describe});
+        defer m.deinit(gpa_t);
+        try feedAll(&m, &.{ tmsg('t', "\x00\x00"), tmsg('n', "") });
+        var r = try expectResult(&m, .command_ok);
         defer r.deinit();
         try testing.expectEqual(@as(usize, 0), r.nfields());
     }
     {
-        var c = Collector.init(testing.allocator, .close);
-        defer c.deinit();
-        _ = try c.handle(tmsg('3', ""));
-        _ = try c.handle(tmsg('Z', "I"));
-        var r = c.takeLast().?;
-        defer r.deinit();
-        try testing.expectEqual(Status.command_ok, r.status);
+        var m = try started(false, &.{.close});
+        defer m.deinit(gpa_t);
+        try feedAll(&m, &.{tmsg('3', "")});
+        try expectStatus(&m, .command_ok);
     }
     {
-        // Extended: ParseComplete and BindComplete make no result of their own.
-        var c = Collector.init(testing.allocator, .extended);
-        defer c.deinit();
-        _ = try c.handle(tmsg('1', ""));
-        _ = try c.handle(tmsg('2', ""));
-        _ = try c.handle(tmsg('n', ""));
-        _ = try c.handle(tmsg('C', "INSERT 0 3\x00"));
-        _ = try c.handle(tmsg('Z', "I"));
-        try testing.expectEqual(@as(usize, 1), c.results.items.len);
-        var r = c.takeLast().?;
+        // Extended: ParseComplete, BindComplete and NoData make no result.
+        var m = try started(false, &.{.extended});
+        defer m.deinit(gpa_t);
+        try feedAll(&m, &.{ tmsg('1', ""), tmsg('2', ""), tmsg('n', "") });
+        try expectTake(&m, .need_input);
+        try feedAll(&m, &.{tmsg('C', "INSERT 0 3\x00")});
+        var r = try expectResult(&m, .command_ok);
         defer r.deinit();
-        try testing.expectEqual(Status.command_ok, r.status);
         try testing.expectEqualStrings("3", r.commandTuples());
         try testing.expectEqual(@as(u32, 0), r.oidValue());
+        try feedAll(&m, &.{tmsg('Z', "I")});
+        try expectTake(&m, .done);
     }
 }
 
-test "protocol violations: a row without a description, a row of the wrong width" {
-    var c = Collector.init(testing.allocator, .simple);
-    defer c.deinit();
-    try testing.expectError(error.ProtocolViolation, c.handle(tmsg('D', "\x00\x00")));
-    _ = try c.handle(tmsg('T', rd_two));
-    try testing.expectError(error.ProtocolViolation, c.handle(tmsg('D', "\x00\x01\xff\xff\xff\xff")));
-    try testing.expectError(error.ProtocolViolation, c.handle(tmsg('K', "\x00\x00\x00\x01abcd")));
+test "protocol violations: a row without a description, a row of the wrong width, a stray message" {
+    var m = try started(false, &.{.simple});
+    defer m.deinit(gpa_t);
+    try testing.expectError(error.ProtocolViolation, m.feed(gpa_t, tmsg('D', "\x00\x00")));
+    try m.feed(gpa_t, tmsg('T', rd_two));
+    try testing.expectError(error.ProtocolViolation, m.feed(gpa_t, tmsg('D', "\x00\x01\xff\xff\xff\xff")));
+    try testing.expectError(error.ProtocolViolation, m.feed(gpa_t, tmsg('K', "\x00\x00\x00\x01abcd")));
+    try testing.expectError(error.ProtocolViolation, m.feed(gpa_t, tmsg('s', "")));
 }
 
-test "COPY responses pause the cycle with a result of their kind" {
-    var c = Collector.init(testing.allocator, .simple);
-    defer c.deinit();
-    try testing.expectEqual(Step.copy, try c.handle(tmsg('H', "\x00\x00\x02\x00\x00\x00\x01")));
-    var r = c.takeLast().?;
+test "COPY responses pause the replies with a result of their kind" {
+    var m = try started(false, &.{.simple});
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{tmsg('H', "\x00\x00\x02\x00\x00\x00\x01")});
+    try testing.expectEqual(AsyncStatus.copy_out, m.status);
+    var r = try expectResult(&m, .copy_out);
     defer r.deinit();
-    try testing.expectEqual(Status.copy_out, r.status);
     try testing.expectEqualSlices(wire.Format, &.{ .text, .binary }, r.copy_column_formats);
+    // Then empty COPY results, as libpq's getCopyResult gives them.
+    var again = try expectResult(&m, .copy_out);
+    defer again.deinit();
+    try testing.expectEqual(@as(usize, 0), again.nfields());
+    try testing.expectError(error.CommandInProgress, m.checkSend());
+}
+
+test "only the command's own completion message makes a result; the tag is cut at 63 bytes" {
+    {
+        // A CloseComplete for an extended command (as a pipeline sends
+        // them) makes none.
+        var m = try started(false, &.{.extended});
+        defer m.deinit(gpa_t);
+        try feedAll(&m, &.{tmsg('3', "")});
+        try expectTake(&m, .need_input);
+        try feedAll(&m, &.{tmsg('C', "SELECT 0\x00")});
+        try expectStatus(&m, .command_ok);
+    }
+    {
+        var m = try started(false, &.{.simple});
+        defer m.deinit(gpa_t);
+        const long: [70]u8 = @splat('A');
+        try feedAll(&m, &.{tmsg('C', &long ++ "\x00")});
+        var r = try expectResult(&m, .command_ok);
+        defer r.deinit();
+        try testing.expectEqualStrings(long[0..63], r.command_status);
+    }
+}
+
+test "describe: a second ParameterDescription, a DataRow are protocol violations" {
+    {
+        var m = try started(false, &.{.describe});
+        defer m.deinit(gpa_t);
+        try m.feed(gpa_t, tmsg('t', "\x00\x01\x00\x00\x00\x17"));
+        try testing.expectError(error.ProtocolViolation, m.feed(gpa_t, tmsg('t', "\x00\x01\x00\x00\x00\x17")));
+    }
+    {
+        var m = try started(false, &.{.describe});
+        defer m.deinit(gpa_t);
+        try m.feed(gpa_t, tmsg('t', "\x00\x00"));
+        try testing.expectError(error.ProtocolViolation, m.feed(gpa_t, tmsg('D', "\x00\x00")));
+    }
+}
+
+test "a second RowDescription finishes the result being built" {
+    var m = try started(false, &.{.simple});
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{ tmsg('T', rd_two), tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff") });
+    try m.feed(gpa_t, tmsg('T', rd_two));
+    var first = try expectResult(&m, .tuples_ok);
+    defer first.deinit();
+    try testing.expectEqual(@as(usize, 1), first.ntuples);
+    try feedAll(&m, &.{tmsg('C', "SELECT 0\x00")});
+    var second = try expectResult(&m, .tuples_ok);
+    defer second.deinit();
+    try testing.expectEqual(@as(usize, 0), second.ntuples);
+    try testing.expectEqualStrings("SELECT 0", second.command_status);
+}
+
+test "outside pipeline mode one command at a time" {
+    var m = try started(false, &.{.extended});
+    defer m.deinit(gpa_t);
+    try testing.expectError(error.CommandInProgress, m.checkSend());
+    try testing.expect(!m.enterPipeline());
+    try feedAll(&m, &.{tmsg('C', "SELECT 0\x00")});
+    try testing.expectError(error.CommandInProgress, m.checkSend());
+    try expectStatus(&m, .command_ok);
+    // The extended command left the queue with its result.
+    try testing.expectEqual(@as(usize, 0), m.queued());
+    try feedAll(&m, &.{tmsg('Z', "I")});
+    try m.checkSend();
+    try expectTake(&m, .done);
+}
+
+test "pipeline: one result and an end per command, the sync result without one" {
+    var m = try started(true, &.{ .extended, .extended, .sync });
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{ tmsg('1', ""), tmsg('2', ""), tmsg('T', rd_two), tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff"), tmsg('C', "SELECT 1\x00") });
+    try expectStatus(&m, .tuples_ok);
+    try testing.expectEqual(AsyncStatus.pipeline_idle, m.status);
+    try expectTake(&m, .done);
+    try feedAll(&m, &.{ tmsg('1', ""), tmsg('2', ""), tmsg('n', ""), tmsg('C', "INSERT 0 1\x00") });
+    try expectStatus(&m, .command_ok);
+    try expectTake(&m, .done);
+    try expectTake(&m, .need_input);
+    try feedAll(&m, &.{tmsg('Z', "I")});
+    try expectStatus(&m, .pipeline_sync);
+    try testing.expectEqual(AsyncStatus.idle, m.status);
+    try expectTake(&m, .done);
+    try m.exitPipeline();
+    try testing.expectEqual(PipelineStatus.off, m.pipeline);
+}
+
+test "pipeline: an error aborts the commands up to the sync point" {
+    var m = try started(true, &.{ .extended, .extended, .prepare, .sync, .extended, .sync });
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{ tmsg('1', ""), tmsg('2', ""), tmsg('n', ""), tmsg('C', "SELECT 1\x00") });
+    try expectStatus(&m, .command_ok);
+    try expectTake(&m, .done);
+    try feedAll(&m, &.{tmsg('E', "SERROR\x00C22012\x00Mdivision by zero\x00\x00")});
+    try testing.expectEqual(PipelineStatus.aborted, m.pipeline);
+    try expectStatus(&m, .fatal_error);
+    try expectTake(&m, .done);
+    // The prepare is answered at once, without input.
+    try expectStatus(&m, .pipeline_aborted);
+    try expectTake(&m, .done);
+    try expectTake(&m, .need_input);
+    try feedAll(&m, &.{tmsg('Z', "I")});
+    try testing.expectEqual(PipelineStatus.on, m.pipeline);
+    try expectStatus(&m, .pipeline_sync);
+    // The next command's replies are read straight after the sync.
+    try testing.expectEqual(AsyncStatus.busy, m.status);
+    try feedAll(&m, &.{ tmsg('1', ""), tmsg('2', ""), tmsg('n', ""), tmsg('C', "SELECT 1\x00") });
+    try expectStatus(&m, .command_ok);
+    try expectTake(&m, .done);
+    try feedAll(&m, &.{tmsg('Z', "I")});
+    try expectStatus(&m, .pipeline_sync);
+    try expectTake(&m, .done);
+}
+
+test "pipeline: an error at the sync point keeps the sync queued" {
+    // A deferred constraint fails when the implicit transaction commits.
+    var m = try started(true, &.{ .extended, .sync });
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{ tmsg('1', ""), tmsg('2', ""), tmsg('n', ""), tmsg('C', "INSERT 0 1\x00") });
+    try expectStatus(&m, .command_ok);
+    try expectTake(&m, .done);
+    try feedAll(&m, &.{tmsg('E', "SERROR\x00C23505\x00Mduplicate\x00\x00")});
+    try expectStatus(&m, .fatal_error);
+    try testing.expectEqual(@as(?Command, .sync), m.current());
+    try expectTake(&m, .done);
+    try expectTake(&m, .need_input);
+    try feedAll(&m, &.{tmsg('Z', "I")});
+    try expectStatus(&m, .pipeline_sync);
+    try expectTake(&m, .done);
+}
+
+test "pipeline: a command sent into an aborted, drained pipeline is aborted at once" {
+    var m = try started(true, &.{.extended});
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{tmsg('E', "SERROR\x00C42601\x00Msyntax\x00\x00")});
+    try expectStatus(&m, .fatal_error);
+    try expectTake(&m, .done);
+    try testing.expectEqual(AsyncStatus.idle, m.status);
+    try m.checkSend();
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .extended);
+    try testing.expectEqual(AsyncStatus.ready, m.status);
+    try expectStatus(&m, .pipeline_aborted);
+    try expectTake(&m, .done);
+}
+
+test "pipeline: exit only with nothing pending" {
+    var m = try started(true, &.{ .extended, .sync });
+    defer m.deinit(gpa_t);
+    try testing.expect(m.enterPipeline());
+    try testing.expectError(error.CommandInProgress, m.exitPipeline());
+    try feedAll(&m, &.{tmsg('C', "SELECT 0\x00")});
+    try testing.expectError(error.UncollectedResults, m.exitPipeline());
+    try expectStatus(&m, .command_ok);
+    // pipeline_idle with the sync still queued.
+    try testing.expectError(error.UncollectedResults, m.exitPipeline());
+    try expectTake(&m, .done);
+    try feedAll(&m, &.{tmsg('Z', "I")});
+    try expectStatus(&m, .pipeline_sync);
+    try m.exitPipeline();
+    // Outside pipeline mode, exiting while busy fails as libpq's does.
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .simple);
+    try testing.expectError(error.CommandInProgress, m.exitPipeline());
+}
+
+test "a lost connection ends everything" {
+    var m = try started(true, &.{ .extended, .extended, .sync });
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{ tmsg('T', rd_two), tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff") });
+    m.lost(gpa_t);
+    try testing.expectEqual(@as(usize, 0), m.queued());
+    try expectTake(&m, .done);
+}
+
+test "the queue keeps its order over a long pipeline" {
+    var m: Machine = .{};
+    defer m.deinit(gpa_t);
+    try testing.expect(m.enterPipeline());
+    for (0..300) |i| {
+        try m.reserve(gpa_t);
+        m.sent(gpa_t, if (i % 3 == 2) .sync else .extended);
+    }
+    for (0..200) |_| m.queue.pop();
+    try testing.expectEqual(@as(usize, 100), m.queued());
+    // Item 200 is the first left: 200 % 3 == 2, a sync.
+    try testing.expectEqual(@as(?Command, .sync), m.current());
+    m.queue.pop();
+    try testing.expectEqual(@as(?Command, .extended), m.current());
+}
+
+test "allocation failure while collecting leaks nothing" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn f(gpa: Allocator) !void {
+            var m: Machine = .{};
+            defer m.deinit(gpa);
+            try m.reserve(gpa);
+            m.sent(gpa, .simple);
+            try m.feed(gpa, tmsg('T', rd_two));
+            try m.feed(gpa, tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff"));
+            try m.feed(gpa, tmsg('C', "SELECT 1\x00"));
+            var r = m.take(gpa).result;
+            r.deinit();
+            try m.feed(gpa, tmsg('E', "SERROR\x00C42601\x00Msyntax\x00\x00"));
+            var e = m.take(gpa).result;
+            e.deinit();
+            try m.feed(gpa, tmsg('T', rd_two));
+        }
+    }.f, .{});
 }
 
 test "commandTuples and oidValue read the tag as libpq does" {
@@ -633,7 +1163,6 @@ test "commandTuples and oidValue read the tag as libpq does" {
         try testing.expectEqual(case.oid, r.oidValue());
     }
 }
-
 test "fieldNumber folds unquoted names, keeps quoted ones" {
     var fields = [_]Field{
         .{ .name = "abc", .table_oid = 0, .column = 0, .type_oid = 0, .type_size = 0, .type_modifier = 0, .format = .text },
@@ -647,69 +1176,4 @@ test "fieldNumber folds unquoted names, keeps quoted ones" {
     try testing.expectEqual(@as(?usize, 1), r.fieldNumber("\"Mixed\""));
     try testing.expectEqual(@as(?usize, 2), r.fieldNumber("\"a\"\"b\""));
     try testing.expectEqual(@as(?usize, null), r.fieldNumber(""));
-}
-
-test "allocation failure while collecting leaks nothing" {
-    try testing.checkAllAllocationFailures(testing.allocator, struct {
-        fn f(gpa: Allocator) !void {
-            var c = Collector.init(gpa, .simple);
-            defer c.deinit();
-            _ = try c.handle(tmsg('T', rd_two));
-            _ = try c.handle(tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff"));
-            _ = try c.handle(tmsg('C', "SELECT 1\x00"));
-            _ = try c.handle(tmsg('E', "SERROR\x00C42601\x00Msyntax\x00\x00"));
-            _ = try c.handle(tmsg('Z', "I"));
-            var r = c.takeLast().?;
-            r.deinit();
-        }
-    }.f, .{});
-}
-
-test "only the request's own completion message makes a result; the tag is cut at 63 bytes" {
-    {
-        // A CloseComplete in an extended cycle (as a pipeline sends it) makes none.
-        var c = Collector.init(testing.allocator, .extended);
-        defer c.deinit();
-        _ = try c.handle(tmsg('3', ""));
-        _ = try c.handle(tmsg('C', "SELECT 0\x00"));
-        _ = try c.handle(tmsg('Z', "I"));
-        try testing.expectEqual(@as(usize, 1), c.results.items.len);
-    }
-    {
-        var c = Collector.init(testing.allocator, .simple);
-        defer c.deinit();
-        const long: [70]u8 = @splat('A');
-        _ = try c.handle(tmsg('C', &long ++ "\x00"));
-        _ = try c.handle(tmsg('Z', "I"));
-        var r = c.takeLast().?;
-        defer r.deinit();
-        try testing.expectEqualStrings(long[0..63], r.command_status);
-    }
-}
-
-test "describe: a second ParameterDescription, a DataRow are protocol violations" {
-    {
-        var c = Collector.init(testing.allocator, .describe);
-        defer c.deinit();
-        _ = try c.handle(tmsg('t', "\x00\x01\x00\x00\x00\x17"));
-        try testing.expectError(error.ProtocolViolation, c.handle(tmsg('t', "\x00\x01\x00\x00\x00\x17")));
-    }
-    {
-        var c = Collector.init(testing.allocator, .describe);
-        defer c.deinit();
-        _ = try c.handle(tmsg('t', "\x00\x00"));
-        try testing.expectError(error.ProtocolViolation, c.handle(tmsg('D', "\x00\x00")));
-    }
-}
-
-test "after an error, a RowDescription and rows are ignored; the error stays the last result" {
-    var c = Collector.init(testing.allocator, .simple);
-    defer c.deinit();
-    _ = try c.handle(tmsg('E', "SERROR\x00C42601\x00Msyntax\x00\x00"));
-    _ = try c.handle(tmsg('T', rd_two));
-    _ = try c.handle(tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff"));
-    _ = try c.handle(tmsg('Z', "I"));
-    var r = c.takeLast().?;
-    defer r.deinit();
-    try testing.expectEqual(Status.fatal_error, r.status);
 }

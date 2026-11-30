@@ -43,6 +43,8 @@ const Step = union(enum) {
     hangup,
     /// A CancelRequest; its pid and key are kept in `Seen`.
     cancel_request,
+    /// Wait this many milliseconds.
+    sleep: u32,
 };
 
 const Seen = struct {
@@ -156,6 +158,7 @@ const Fake = struct {
                 seen.done = true;
                 return;
             },
+            .sleep => |ms| try f.io.sleep(.fromMilliseconds(ms), .awake),
             .cancel_request => {
                 const len = try r.interface.takeInt(u32, .big);
                 if (len < 16 or len > 12 + 256) return error.BadCancel;
@@ -483,17 +486,17 @@ test "exec: rows, notices to the hook, NOTIFY queued, ParameterStatus kept, an e
         var r = try c.exec("SELECT 42");
         defer r.deinit();
         try testing.expectEqualStrings("42", r.value(0, 0).?);
-        try testing.expectEqual(@import("wire.zig").TransactionStatus.in_transaction, c.transactionStatus());
+        try testing.expectEqual(conn.TransactionStatus.in_transaction, c.transactionStatus());
     }
     try testing.expectEqual(@as(usize, 1), notices.count);
     try testing.expectEqualStrings("01000", &notices.last_code);
     try testing.expectEqualStrings("x", c.parameter("application_name").?);
-    var n = c.nextNotification().?;
+    var n = (try c.nextNotification()).?;
     try testing.expectEqualStrings("ch", n.channel);
     try testing.expectEqualStrings("hello", n.payload);
     try testing.expectEqual(@as(i32, 12345), n.pid);
     n.deinit(testing.allocator);
-    try testing.expect(c.nextNotification() == null);
+    try testing.expect((try c.nextNotification()) == null);
     {
         var r = try c.exec("SELECT 1/0");
         defer r.deinit();
@@ -824,4 +827,160 @@ test "connect_timeout=0 and negative mean no bound" {
         c.close();
         f.finish();
     }
+}
+
+const Status = @import("query.zig").Status;
+
+fn expectNext(c: *conn.Conn, status: Status) !void {
+    var r = (try c.getResult()) orelse return error.TestUnexpectedResult;
+    defer r.deinit();
+    try testing.expectEqual(status, r.status);
+}
+
+test "sendQuery and getResult: a result per statement, then null; one command at a time; exec drops what is not taken" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .{ .send = one_row ++ msg('C', "SET\x00") ++ msg('Z', "I") },
+        .{ .read = 'Q' },
+        .{ .send = one_row ++ msg('Z', "I") },
+        .{ .read = 'Q' },
+        .{ .send = msg('T', rd_one_int) ++ msg('D', "\x00\x01\x00\x00\x00\x017") ++ msg('C', "SELECT 1\x00") ++ msg('Z', "I") },
+    }, .{});
+    try testing.expect((try c.getResult()) == null);
+    try c.sendQuery("SELECT 42; SET x = 1");
+    try testing.expectError(error.CommandInProgress, c.sendQuery("SELECT 2"));
+    try testing.expectError(error.CommandInProgress, c.enterPipelineMode());
+    try testing.expectEqual(conn.TransactionStatus.active, c.transactionStatus());
+    try expectNext(c, .tuples_ok);
+    try expectNext(c, .command_ok);
+    try testing.expect((try c.getResult()) == null);
+    try testing.expectEqual(conn.TransactionStatus.idle, c.transactionStatus());
+    try testing.expect((try c.getResult()) == null);
+    // Sent and not taken: the next exec drops it.
+    try c.sendQuery("SELECT 42");
+    var r = try c.exec("SELECT 7");
+    defer r.deinit();
+    try testing.expectEqualStrings("7", r.value(0, 0).?);
+    c.close();
+    finishQueries(&f);
+    try testing.expectEqual(@as(usize, 3), f.seen[0].reads);
+}
+
+test "pipeline: no Sync per command, nothing sent before the sync point, aborted up to it" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'P' }, .{ .read = 'B' },                           .{ .read = 'D' },                                                                                                                                                   .{ .read = 'E' },
+        .{ .read = 'P' }, .{ .read = 'B' },                           .{ .read = 'D' },                                                                                                                                                   .{ .read = 'E' },
+        .{ .read = 'P' }, .{ .read = 'S' },                           .{ .send = msg('1', "") ++ msg('2', "") ++ one_row ++ msg('1', "") ++ msg('2', "") ++ msg('E', "SERROR\x00C22012\x00Mdivision by zero\x00\x00") ++ msg('Z', "I") }, .{ .read = 'P' },
+        .{ .read = 'S' }, .{ .send = msg('1', "") ++ msg('Z', "I") },
+    }, .{});
+    try c.enterPipelineMode();
+    try testing.expectEqual(@import("query.zig").PipelineStatus.on, c.pipelineStatus());
+    try c.sendQueryParams("SELECT 42", .{});
+    try c.sendQueryParams("SELECT 1/0", .{});
+    try c.sendPrepare("p", "SELECT 3", &.{});
+    try testing.expectError(error.NotAllowedInPipelineMode, c.sendQuery("SELECT 1"));
+    try testing.expectError(error.NotAllowedInPipelineMode, c.exec("SELECT 1"));
+    try testing.expectError(error.CommandInProgress, c.exitPipelineMode());
+    try c.pipelineSync();
+    try expectNext(c, .tuples_ok);
+    try testing.expect((try c.getResult()) == null);
+    try expectNext(c, .fatal_error);
+    try testing.expectEqual(@import("query.zig").PipelineStatus.aborted, c.pipelineStatus());
+    try testing.expect((try c.getResult()) == null);
+    try expectNext(c, .pipeline_aborted);
+    try testing.expect((try c.getResult()) == null);
+    try expectNext(c, .pipeline_sync);
+    try testing.expectEqual(@import("query.zig").PipelineStatus.on, c.pipelineStatus());
+    try testing.expect((try c.getResult()) == null);
+    // Buffered until sent: sendPipelineSync, then flush.
+    try c.sendPrepare("q", "SELECT 4", &.{});
+    try c.sendPipelineSync();
+    try c.flush();
+    try expectNext(c, .command_ok);
+    try testing.expect((try c.getResult()) == null);
+    try expectNext(c, .pipeline_sync);
+    try c.exitPipelineMode();
+    try testing.expectError(error.NotInPipelineMode, c.pipelineSync());
+    c.close();
+    finishQueries(&f);
+    try testing.expectEqual(@as(usize, 12), f.seen[0].reads);
+}
+
+test "waitNotification: one that comes later, none in time, then the server gone" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .sleep = 100 },
+        .{ .send = msg('A', "\x00\x00\x30\x39ch\x00later\x00") },
+        .{ .sleep = 400 },
+        .hangup,
+    }, .{});
+    var n = (try c.waitNotification(.fromSeconds(5))).?;
+    try testing.expectEqualStrings("later", n.payload);
+    n.deinit(testing.allocator);
+    const t0 = std.Io.Clock.awake.now(io);
+    try testing.expect((try c.waitNotification(.fromMilliseconds(50))) == null);
+    const took = t0.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    try testing.expect(took >= 40 and took < 350);
+    try testing.expectError(error.ConnectionLost, c.waitNotification(null));
+    try testing.expectEqual(conn.TransactionStatus.unknown, c.transactionStatus());
+    c.close();
+    finishQueries(&f);
+}
+
+test "isBusy and consumeInput: busy until the reply is in, then getResult does not wait" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .{ .sleep = 300 },
+        .{ .send = one_row ++ msg('Z', "I") },
+    }, .{});
+    try testing.expect(!(try c.isBusy()));
+    try c.sendQuery("SELECT 42");
+    try testing.expect(try c.isBusy());
+    try c.consumeInput(.fromMilliseconds(20));
+    try testing.expect(try c.isBusy());
+    while (try c.isBusy()) try c.consumeInput(null);
+    try expectNext(c, .tuples_ok);
+    try testing.expect(!(try c.isBusy()));
+    try testing.expect((try c.getResult()) == null);
+    c.close();
+    finishQueries(&f);
+}
+
+test "a connection lost under a command: its error result once, then null; sends refused" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .hangup,
+    }, .{});
+    try c.sendQuery("SELECT 1");
+    {
+        var r = (try c.getResult()).?;
+        defer r.deinit();
+        try testing.expectEqual(Status.fatal_error, r.status);
+        try testing.expectEqual(@as(usize, 0), r.error_fields.len);
+    }
+    try testing.expect((try c.getResult()) == null);
+    try testing.expectError(error.ConnectionBroken, c.sendQuery("SELECT 1"));
+    try testing.expectError(error.ConnectionBroken, c.enterPipelineMode());
+    try testing.expectEqual(conn.TransactionStatus.unknown, c.transactionStatus());
+    c.close();
+    finishQueries(&f);
 }

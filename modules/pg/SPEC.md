@@ -26,12 +26,13 @@ certificates and cryptography come from sibling modules.
 
 **Status: in development.** There is so far (client certificates and CRLs included):
 - the protocol codec and the startup machine (password, MD5, SCRAM-SHA-256);
-- queries over the simple and extended protocols, with libpq's results;
+- queries over the simple and extended protocols, with libpq's results: synchronous,
+  asynchronous (PQsendQuery… + PQgetResult) and in pipeline mode;
 - the connection string, the effective options, the password file;
 - connecting over TCP or a Unix socket, with TLS, in libpq's order of hosts and encryption
   methods.
 
-Queries, COPY, pipeline, cancel and the rest are planned, see *Backlog / deferred*.
+COPY, single-row results, error-message text and the rest are planned, see *Backlog / deferred*.
 
 **Bound to one libpq release.** `libpq_version`, `libpq_tag` and `libpq_commit` in `root.zig` name
 the release this module mirrors (PostgreSQL 19.0). Three things are kept against that release:
@@ -305,11 +306,14 @@ and from this collection's `x509.hostname`:
   application_name (else fallback_application_name), client_encoding, then `PGDATESTYLE`,
   `PGTZ`, `PGGEQO` unless `default`.
 
-**Queries** (`conn.Conn` over `query.Collector`, libpq's pqParseInput3 rules):
+**Queries** (`conn.Conn` over `query.Machine`: libpq's pqParseInput3 and PQgetResult rules,
+sans I/O):
 - **Calls.** `exec` (PQexec: one Query message, any number of statements, the last result);
   `execParams` (Parse of the unnamed statement, Bind, Describe portal, Execute, Sync);
   `prepare` (Parse, Sync); `execPrepared`; `describePrepared` / `describePortal`;
-  `closePrepared` / `closePortal`.
+  `closePrepared` / `closePortal`. Each is its `send…` form plus PQexecFinish: results
+  are taken until null, the last kept, a COPY result stops it. Before sending, results of an
+  earlier `send…` not taken yet are dropped (PQexecStart).
 - **A server error is a result** (`.fatal_error`, every field it sent), not a Zig error, as in
   libpq. Zig errors are for the transport and the protocol, and for arguments refused before
   any byte is buffered (an embedded NUL, too many parameters, formats that do not match the
@@ -324,11 +328,14 @@ and from this collection's `x509.hostname`:
   - CommandComplete, EmptyQueryResponse and ErrorResponse each complete one;
   - ParseComplete only for `prepare`, CloseComplete only for `close`;
   - ParameterDescription and RowDescription or NoData make the result of a describe;
-  - a RowDescription opens a tuples result;
-  - an error drops the rows being built, and rows after it are ignored;
+  - a RowDescription opens a tuples result (a second one finishes the first);
+  - an error drops the rows being built;
   - a COPY response gives a result with one nameless, untyped column per format code and
     pauses the connection (the COPY calls come in phase 2; until then queries are refused with
-    `CopyInProgress`).
+    `CopyInProgress`); later `getResult` calls give empty COPY results, as libpq's do;
+  - CopyData and CopyDone left over are dropped; any other message (a DataRow without a
+    RowDescription, a PortalSuspended, a BackendKeyData) is `ProtocolViolation` and breaks
+    the connection (libpq makes an error result of most; here it is a Zig error).
 - **The connection ends mid-reply** (a FATAL error closes it behind itself): the result is
   libpq's own `.fatal_error` without fields (`query.connectionLost`), and the connection is
   broken from then on.
@@ -337,7 +344,45 @@ and from this collection's `x509.hostname`:
     stderr, a library prints nothing;
   - NotificationResponse is queued for `nextNotification` (PQnotifies);
   - ParameterStatus updates `parameter`;
-  - ReadyForQuery sets `transactionStatus`.
+  - ReadyForQuery sets `transactionStatus`: `.active` while a command is in progress,
+    `.unknown` once broken (PQtransactionStatus).
+- **Asynchronous calls** (libpq's "Asynchronous Command Processing"):
+  - `sendQuery`, `sendQueryParams`, `sendPrepare`, `sendQueryPrepared`, `sendDescribe…`,
+    `sendClose…` send and return; outside pipeline mode one command at a time
+    (`CommandInProgress`, libpq's "another command is already in progress");
+  - `getResult` gives the results one at a time and null when the command is done (null at
+    once when none is in progress); a simple query gives one result per statement;
+  - messages are taken only while a reply is awaited; behind a result not yet taken they wait,
+    except NoticeResponse and NotificationResponse, which are taken whenever they are at the
+    front (pqParseInput3's order);
+  - `isBusy`, `nextNotification` and `consumeInput` take what is already received first,
+    as PQisBusy and PQnotifies do, so they move the replies on without waiting;
+  - `consumeInput(timeout)` waits at most `timeout` for input when nothing is buffered
+    (std.Io has no readiness poll: the bound is here, not in a caller's select loop; it
+    needs an `Io` that runs a task concurrently, else `ConcurrencyUnavailable`; null waits
+    without bound, on any `Io`). A read the bound cancels consumes nothing;
+  - `waitNotification(timeout)` is libpq's PQsocket + select + PQconsumeInput + PQnotifies
+    loop: the next NOTIFY, or null when none came in time; results that arrive meanwhile
+    are kept for `getResult`;
+  - over TLS, records already received in full are decrypted first, so the messages in them
+    count as received.
+- **Pipeline mode** (libpq's "Pipeline Mode"):
+  - `enterPipelineMode` only when idle; `exitPipelineMode` only with nothing queued and every
+    result taken (`UncollectedResults`, `CommandInProgress`);
+  - the extended calls queue their messages without a Sync and without flushing (the writer
+    sends once its buffer fills, as libpq's pqPipelineFlush does past its threshold);
+    `sendQuery` and the synchronous calls are refused (`NotAllowedInPipelineMode`);
+  - `pipelineSync` adds a sync point and sends; `sendPipelineSync` and `sendFlushRequest`
+    only buffer (`flush` sends);
+  - each command gives one result and a null; a sync point gives `.pipeline_sync` and no
+    null;
+  - an error result marks the pipeline aborted: every command after it up to the sync point
+    gives `.pipeline_aborted` (and a null) without reading; the sync point clears it; an
+    error at the sync point itself (a deferred constraint at the implicit commit) keeps the
+    sync queued;
+  - the queue of commands sent is a ring, so a long pipeline does not grow it without bound.
+- **A lost connection under a command:** `getResult` gives libpq's field-less `.fatal_error`
+  once, then null; later sends fail with `ConnectionBroken`.
 - **Large messages.** A message that fits the read buffer is decoded in place. A larger one (a
   big value) is read into an allocation, up to `Options.max_message_len` (1 GiB, PostgreSQL's
   own value limit).
@@ -480,7 +525,7 @@ values (hex), command tag and its row count, OID, every error field, notices, no
 transaction status and five ParameterStatus values. The table OID and the inserted OID are
 printed only as zero or not, because they differ run to run.
 
-The 73 operations cover:
+The 297 operations cover:
 - single and multiple statements, empty queries;
 - errors with position, detail and constraint fields; an error in a transaction;
 - NULLs, bytea, UTF-8, numeric and dates, binary results;
@@ -491,11 +536,33 @@ The 73 operations cover:
 - prepared statements (duplicates, describe, close, reuse after close);
 - cursors with describe and close;
 - a terminated backend;
-- COPY.
+- COPY;
+- the asynchronous calls: results one at a time and the nulls after them, a second send
+  refused, PQexec dropping what was not taken, notices and NOTIFY between results, each
+  extended call sent;
+- pipeline mode: commands of every kind, an error and the aborted commands after it, two
+  sync points (one buffered and flushed), a flush request, an error at the sync point (a
+  deferred constraint), a command sent into an aborted pipeline, an explicit transaction
+  across a pipeline, the calls refused inside and outside it.
+
+Every operation also prints the pipeline status. After each send the script waits 200 ms
+(`W`): the whole reply has arrived, so what libpq has read ahead (PQnotifies and PQisBusy
+parse whatever is buffered) does not depend on timing. Without it the transaction status
+right after an error result raced: the server sends an ErrorResponse at once and its
+ReadyForQuery after the abort.
 
 0 differences at first capture after two fixes found by the run:
 - libpq's own error result when the connection dies;
 - the nameless COPY columns.
+
+The asynchronous script found one more: PQnotifies (and PQisBusy) parse what is already
+received before answering, so `nextNotification` does too.
+
+**Waiting, live** (`waitCheck`, over TCP and over TLS with verify-full): a NOTIFY sent by a
+second session after 300 ms arrives through `waitNotification`; a wait of 200 ms with
+nothing sent returns null after 200 ms; a `pg_sleep(0.3)` query polled with `isBusy` +
+`consumeInput(50 ms)` is taken after about 7 polls. libpq has no single call for these, so
+they are checked against the server, not against libpq.
 
 libpq's lines are recorded in `src/testdata/query_libpq.txt`, which is stable from run to run.
 
@@ -691,6 +758,9 @@ Mutants on the connection guards (2026-11-30, schemata): 11 ran, 10 KILLED and 1
   global state to guard. *Never.*
 - **`PQprint` / `PQdisplayTuples`:** legacy pretty-printers. *Never.*
 - **An SQLSTATE table:** libpq has none either. The five-character code is passed through.
+- **A blocking flag and the socket** (`PQsetnonblocking`, `PQisnonblocking`, `PQsocket`):
+  `std.Io` decides whether a call blocks the thread, and an evented `Io` never does; waiting
+  goes through `consumeInput` / `waitNotification` with a bound. *Never.*
 - **What PostgreSQL itself calls deprecated or obsolete** (libpq's documentation, REL_19_0) is
   not ported, each with its reason in the coverage ledger: *Never.*
   - the "Obsolete Functions for Sending Cancel Requests" (`PQcancel`, `PQgetCancel`,
@@ -746,9 +816,9 @@ Planned, in this order (phase 1 aims at grade 3):
 - **Queries, what is left** (simple and extended, prepare/describe/close, results, notices,
   NOTIFY, ParameterStatus are done):
   - PQresultErrorMessage / PQerrorMessage text with libpq's verbosity and context settings;
-  - the asynchronous calls (PQsendQuery…, PQgetResult, PQconsumeInput, waiting for NOTIFY);
-  - pipeline mode;
-  - single-row and chunked results, streaming of one large value, a zero-copy row view.
+  - single-row and chunked results, streaming of one large value, a zero-copy row view;
+  - libpq makes an error result of an unexpected message; here it is `ProtocolViolation`
+    (kept: a broken stream should not look like a server error).
 - **Cancel, what is left:** the non-blocking calls (PQcancelStart, PQcancelPoll,
   PQcancelSocket, PQcancelStatus, PQcancelReset).
 - **Hardening:**

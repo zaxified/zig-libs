@@ -393,6 +393,22 @@ const Lq = struct {
     freemem: *const fn (?*anyopaque) callconv(.c) void,
     transactionStatus: *const fn (?*const PGconn) callconv(.c) c_int,
     parameterStatus: *const fn (?*const PGconn, [*:0]const u8) callconv(.c) ?[*:0]const u8,
+    sendQuery: *const fn (?*PGconn, [*:0]const u8) callconv(.c) c_int,
+    sendQueryParams: *const fn (?*PGconn, [*:0]const u8, c_int, ?[*]const u32, ?[*]const ?[*]const u8, ?[*]const c_int, ?[*]const c_int, c_int) callconv(.c) c_int,
+    sendPrepare: *const fn (?*PGconn, [*:0]const u8, [*:0]const u8, c_int, ?[*]const u32) callconv(.c) c_int,
+    sendQueryPrepared: *const fn (?*PGconn, [*:0]const u8, c_int, ?[*]const ?[*]const u8, ?[*]const c_int, ?[*]const c_int, c_int) callconv(.c) c_int,
+    sendDescribePrepared: *const fn (?*PGconn, [*:0]const u8) callconv(.c) c_int,
+    sendDescribePortal: *const fn (?*PGconn, [*:0]const u8) callconv(.c) c_int,
+    sendClosePrepared: *const fn (?*PGconn, [*:0]const u8) callconv(.c) c_int,
+    sendClosePortal: *const fn (?*PGconn, [*:0]const u8) callconv(.c) c_int,
+    getResult: *const fn (?*PGconn) callconv(.c) ?*PGresult,
+    enterPipelineMode: *const fn (?*PGconn) callconv(.c) c_int,
+    exitPipelineMode: *const fn (?*PGconn) callconv(.c) c_int,
+    pipelineSync: *const fn (?*PGconn) callconv(.c) c_int,
+    sendPipelineSync: *const fn (?*PGconn) callconv(.c) c_int,
+    sendFlushRequest: *const fn (?*PGconn) callconv(.c) c_int,
+    flush: *const fn (?*PGconn) callconv(.c) c_int,
+    pipelineStatus: *const fn (?*const PGconn) callconv(.c) c_int,
 
     fn load(lib: *std.DynLib) !Lq {
         var l: Lq = undefined;
@@ -502,6 +518,26 @@ fn execScript(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, path: []cons
     var notices: Notices = .{ .gpa = a, .l = &l };
     for (ops) |op| {
         notices.list.clearRetainingCapacity();
+        // The calls that answer 1 or 0 print OK or FAIL instead of a result.
+        const done: ?c_int = switch (op) {
+            .send => |req| try sendRequest(a, &l, conn, req.*),
+            .pipeline_enter => l.enterPipelineMode(conn),
+            .pipeline_exit => l.exitPipelineMode(conn),
+            .pipeline_sync => l.pipelineSync(conn),
+            .send_pipeline_sync => l.sendPipelineSync(conn),
+            .flush_request => l.sendFlushRequest(conn),
+            .flush => @intFromBool(l.flush(conn) == 0),
+            .wait => |ms| blk: {
+                try io.sleep(.fromMilliseconds(ms), .awake);
+                break :blk 1;
+            },
+            else => null,
+        };
+        if (done) |ok| {
+            try out.writeAll(if (ok == 1) "OK" else "FAIL");
+            try trailer(a, &l, conn, &notices, out);
+            continue;
+        }
         const res: ?*PGresult = switch (op) {
             .connect => |ci| {
                 if (conn) |c| l.finish(c);
@@ -528,9 +564,40 @@ fn execScript(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, path: []cons
             .describe_portal => |n| l.describePortal(conn, try cstr(a, n)),
             .close_prepared => |n| l.closePrepared(conn, try cstr(a, n)),
             .close_portal => |n| l.closePortal(conn, try cstr(a, n)),
+            .get_result => l.getResult(conn),
+            else => unreachable,
         };
         defer l.clear(res);
         try script.summary(out, LibpqResult{ .l = &l, .r = res });
+        try trailer(a, &l, conn, &notices, out);
+    }
+}
+
+/// A request through its PQsend… call.
+fn sendRequest(a: std.mem.Allocator, l: *const Lq, conn: ?*PGconn, op: script.Op) !c_int {
+    return switch (op) {
+        .query => |sql| l.sendQuery(conn, try cstr(a, sql)),
+        .exec_params => |x| blk: {
+            const vals, const lens, const fmts = try paramArrays(a, x.values, x.formats);
+            break :blk l.sendQueryParams(conn, try cstr(a, x.sql), @intCast(x.values.len), if (x.types.len == 0) null else x.types.ptr, vals, lens, fmts, x.result_format);
+        },
+        .prepare => |x| l.sendPrepare(conn, try cstr(a, x.name), try cstr(a, x.sql), @intCast(x.types.len), if (x.types.len == 0) null else x.types.ptr),
+        .exec_prepared => |x| blk: {
+            const vals, const lens, const fmts = try paramArrays(a, x.values, x.formats);
+            break :blk l.sendQueryPrepared(conn, try cstr(a, x.name), @intCast(x.values.len), vals, lens, fmts, x.result_format);
+        },
+        .describe_prepared => |n| l.sendDescribePrepared(conn, try cstr(a, n)),
+        .describe_portal => |n| l.sendDescribePortal(conn, try cstr(a, n)),
+        .close_prepared => |n| l.sendClosePrepared(conn, try cstr(a, n)),
+        .close_portal => |n| l.sendClosePortal(conn, try cstr(a, n)),
+        else => unreachable,
+    };
+}
+
+/// The notices, notifications, transaction and pipeline status, and the
+/// watched parameters after an operation.
+fn trailer(a: std.mem.Allocator, l: *const Lq, conn: ?*PGconn, notices: *const Notices, out: *std.Io.Writer) !void {
+    {
         var notifies: std.ArrayList([]const u8) = .empty;
         while (l.notifies(conn)) |n| {
             try notifies.append(a, try std.fmt.allocPrint(a, "{x}:{x}", .{ std.mem.span(n.relname), std.mem.span(n.extra) }));
@@ -539,15 +606,16 @@ fn execScript(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, path: []cons
         // PQTRANS_IDLE 0, ACTIVE 1, INTRANS 2, INERROR 3, UNKNOWN 4.
         const tx: u8 = switch (l.transactionStatus(conn)) {
             0 => 'I',
+            1 => 'A',
             2 => 'T',
             3 => 'E',
-            else => '?',
+            else => 'U',
         };
         var params: [script.watched_parameters.len]?[]const u8 = undefined;
         for (script.watched_parameters, &params) |name, *p| {
             p.* = if (l.parameterStatus(conn, try cstr(a, name))) |v| std.mem.span(v) else null;
         }
-        try script.trailer(out, notices.list.items, notifies.items, tx, &params);
+        try script.trailer(out, notices.list.items, notifies.items, tx, @intCast(l.pipelineStatus(conn)), &params);
     }
 }
 

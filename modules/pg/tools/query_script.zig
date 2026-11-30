@@ -14,6 +14,14 @@
 //!     E   <name> <values> <formats> <result format>          PQexecPrepared
 //!     DS  <name>    DP <name>                PQdescribePrepared / Portal
 //!     CS  <name>    CP <name>                PQclosePrepared / Portal
+//!     S<op> …                                PQsend… of any request above
+//!                                            but C (SQ, SX, SP, SE, SDS, …)
+//!     G                                      PQgetResult
+//!     PE  PX                                 PQenter / PQexitPipelineMode
+//!     PS  PSS                                PQpipelineSync / PQsendPipelineSync
+//!     PF  FL                                 PQsendFlushRequest / PQflush
+//!     W   <ms>                               sleep (the whole reply arrives,
+//!                                            so what libpq has read is fixed)
 //!
 //! `types` and `formats` are comma lists of numbers ("-" for none),
 //! `values` a comma list of hex ("~" for NULL, "-" for none).
@@ -30,6 +38,26 @@ pub const Op = union(enum) {
     describe_portal: []const u8,
     close_prepared: []const u8,
     close_portal: []const u8,
+    /// The request, sent with its PQsend… form.
+    send: *const Op,
+    get_result,
+    pipeline_enter,
+    pipeline_exit,
+    pipeline_sync,
+    send_pipeline_sync,
+    flush_request,
+    flush,
+    wait: u32,
+};
+
+const simple_ops = [_]struct { []const u8, Op }{
+    .{ "G", .get_result },
+    .{ "PE", .pipeline_enter },
+    .{ "PX", .pipeline_exit },
+    .{ "PS", .pipeline_sync },
+    .{ "PSS", .send_pipeline_sync },
+    .{ "PF", .flush_request },
+    .{ "FL", .flush },
 };
 
 /// Parses a script; everything is allocated in `a` (an arena).
@@ -38,40 +66,55 @@ pub fn parse(a: std.mem.Allocator, text: []const u8) ![]Op {
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        var f = std.mem.splitScalar(u8, line, '\t');
-        const kind = f.next().?;
-        if (std.mem.eql(u8, kind, "C")) {
-            try ops.append(a, .{ .connect = try unhex(a, f.next().?) });
-        } else if (std.mem.eql(u8, kind, "Q")) {
-            try ops.append(a, .{ .query = try unhex(a, f.next() orelse "") });
-        } else if (std.mem.eql(u8, kind, "X")) {
-            try ops.append(a, .{ .exec_params = .{
-                .sql = try unhex(a, f.next().?),
-                .types = try numbers(u32, a, f.next().?),
-                .values = try values(a, f.next().?),
-                .formats = try numbers(u16, a, f.next().?),
-                .result_format = try std.fmt.parseInt(u16, f.next().?, 10),
-            } });
-        } else if (std.mem.eql(u8, kind, "P")) {
-            try ops.append(a, .{ .prepare = .{ .name = try unhex(a, f.next().?), .sql = try unhex(a, f.next().?), .types = try numbers(u32, a, f.next().?) } });
-        } else if (std.mem.eql(u8, kind, "E")) {
-            try ops.append(a, .{ .exec_prepared = .{
-                .name = try unhex(a, f.next().?),
-                .values = try values(a, f.next().?),
-                .formats = try numbers(u16, a, f.next().?),
-                .result_format = try std.fmt.parseInt(u16, f.next().?, 10),
-            } });
-        } else if (std.mem.eql(u8, kind, "DS")) {
-            try ops.append(a, .{ .describe_prepared = try unhex(a, f.next() orelse "") });
-        } else if (std.mem.eql(u8, kind, "DP")) {
-            try ops.append(a, .{ .describe_portal = try unhex(a, f.next() orelse "") });
-        } else if (std.mem.eql(u8, kind, "CS")) {
-            try ops.append(a, .{ .close_prepared = try unhex(a, f.next() orelse "") });
-        } else if (std.mem.eql(u8, kind, "CP")) {
-            try ops.append(a, .{ .close_portal = try unhex(a, f.next() orelse "") });
-        } else return error.UnknownOperation;
+        try ops.append(a, try parseLine(a, line));
     }
     return ops.toOwnedSlice(a);
+}
+
+fn parseLine(a: std.mem.Allocator, line: []const u8) !Op {
+    var f = std.mem.splitScalar(u8, line, '\t');
+    const kind = f.next().?;
+    for (simple_ops) |so| if (std.mem.eql(u8, kind, so[0])) return so[1];
+    if (std.mem.eql(u8, kind, "W")) return .{ .wait = try std.fmt.parseInt(u32, f.next().?, 10) };
+    if (kind.len > 1 and kind[0] == 'S') {
+        const inner = try a.create(Op);
+        inner.* = try parseLine(a, line[1..]);
+        switch (inner.*) {
+            .query, .exec_params, .prepare, .exec_prepared, .describe_prepared, .describe_portal, .close_prepared, .close_portal => {},
+            else => return error.UnknownOperation,
+        }
+        return .{ .send = inner };
+    }
+    if (std.mem.eql(u8, kind, "C")) {
+        return .{ .connect = try unhex(a, f.next().?) };
+    } else if (std.mem.eql(u8, kind, "Q")) {
+        return .{ .query = try unhex(a, f.next() orelse "") };
+    } else if (std.mem.eql(u8, kind, "X")) {
+        return .{ .exec_params = .{
+            .sql = try unhex(a, f.next().?),
+            .types = try numbers(u32, a, f.next().?),
+            .values = try values(a, f.next().?),
+            .formats = try numbers(u16, a, f.next().?),
+            .result_format = try std.fmt.parseInt(u16, f.next().?, 10),
+        } };
+    } else if (std.mem.eql(u8, kind, "P")) {
+        return .{ .prepare = .{ .name = try unhex(a, f.next().?), .sql = try unhex(a, f.next().?), .types = try numbers(u32, a, f.next().?) } };
+    } else if (std.mem.eql(u8, kind, "E")) {
+        return .{ .exec_prepared = .{
+            .name = try unhex(a, f.next().?),
+            .values = try values(a, f.next().?),
+            .formats = try numbers(u16, a, f.next().?),
+            .result_format = try std.fmt.parseInt(u16, f.next().?, 10),
+        } };
+    } else if (std.mem.eql(u8, kind, "DS")) {
+        return .{ .describe_prepared = try unhex(a, f.next() orelse "") };
+    } else if (std.mem.eql(u8, kind, "DP")) {
+        return .{ .describe_portal = try unhex(a, f.next() orelse "") };
+    } else if (std.mem.eql(u8, kind, "CS")) {
+        return .{ .close_prepared = try unhex(a, f.next() orelse "") };
+    } else if (std.mem.eql(u8, kind, "CP")) {
+        return .{ .close_portal = try unhex(a, f.next() orelse "") };
+    } else return error.UnknownOperation;
 }
 
 fn unhex(a: std.mem.Allocator, h: []const u8) ![]u8 {
@@ -156,7 +199,9 @@ pub fn summary(w: *std.Io.Writer, r: anytype) !void {
 
 /// After the summary: the notices of the operation, its notifications, the
 /// transaction status and the watched parameters. Ends the line.
-pub fn trailer(w: *std.Io.Writer, notices: []const []const u8, notifies: []const []const u8, tx: u8, params: []const ?[]const u8) !void {
+/// `tx` is the transaction status (I, A, T, E, U: libpq's PQTRANS_*), `pl`
+/// the pipeline status (0 off, 1 on, 2 aborted).
+pub fn trailer(w: *std.Io.Writer, notices: []const []const u8, notifies: []const []const u8, tx: u8, pl: u8, params: []const ?[]const u8) !void {
     try w.writeAll(" n=");
     for (notices, 0..) |n, i| {
         if (i != 0) try w.writeByte(',');
@@ -167,7 +212,7 @@ pub fn trailer(w: *std.Io.Writer, notices: []const []const u8, notifies: []const
         if (i != 0) try w.writeByte(',');
         try w.writeAll(n);
     }
-    try w.print(" tx={c} ps=", .{tx});
+    try w.print(" tx={c} pl={d} ps=", .{ tx, pl });
     for (params, 0..) |p, i| {
         if (i != 0) try w.writeByte(',');
         if (p) |v| try w.print("{x}", .{v}) else try w.writeByte('~');

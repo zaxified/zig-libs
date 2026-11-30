@@ -1502,7 +1502,10 @@ fn tlsMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
         try recorded.print("keylog\t{x}\t{s}\n", .{ "sslkeylogfile", tl });
         // Cancel over TLS (verify-full, protocol 3.2).
         n += 1;
-        if (!try cancelCheck(gpa, io, host_env.environment(), try std.fmt.allocPrint(a, "host=localhost port={d} user=postgres dbname=template1 sslmode=verify-full sslrootcert={s}/ca.pem max_protocol_version=3.2", .{ port, certs_abs }), "tls")) mismatches += 1;
+        const tls_info = try std.fmt.allocPrint(a, "host=localhost port={d} user=postgres dbname=template1 sslmode=verify-full sslrootcert={s}/ca.pem max_protocol_version=3.2", .{ port, certs_abs });
+        if (!try cancelCheck(gpa, io, host_env.environment(), tls_info, "tls")) mismatches += 1;
+        n += 1;
+        if (!try waitCheck(gpa, io, host_env.environment(), tls_info, "tls")) mismatches += 1;
         if (!std.mem.startsWith(u8, out, "OK") or !std.mem.startsWith(u8, ours, "OK") or tl.len == 0 or !std.mem.eql(u8, tl, ol)) {
             mismatches += 1;
             std.debug.print("FAIL: sslkeylogfile: libpq {s} [{s}], ours {s} [{s}]\n", .{ std.mem.trim(u8, out, "\n"), tl, ours, ol });
@@ -1592,7 +1595,14 @@ fn queryScript(a: std.mem.Allocator, ci: []const u8) ![]u8 {
             try self.w.print("Q\t{x}\n", .{sql});
         }
         fn x(self: @This(), sql: []const u8, types: []const u8, values: []const ?[]const u8, formats: []const u8, rf: u8) !void {
-            try self.w.print("X\t{x}\t{s}\t", .{ sql, types });
+            try self.sendX("", sql, types, values, formats, rf);
+        }
+        /// PQsendQueryParams.
+        fn sx(self: @This(), sql: []const u8, types: []const u8, values: []const ?[]const u8, formats: []const u8, rf: u8) !void {
+            try self.sendX("S", sql, types, values, formats, rf);
+        }
+        fn sendX(self: @This(), prefix: []const u8, sql: []const u8, types: []const u8, values: []const ?[]const u8, formats: []const u8, rf: u8) !void {
+            try self.w.print("{s}X\t{x}\t{s}\t", .{ prefix, sql, types });
             try vals(self.w, values);
             try self.w.print("\t{s}\t{d}\n", .{ formats, rf });
         }
@@ -1600,12 +1610,32 @@ fn queryScript(a: std.mem.Allocator, ci: []const u8) ![]u8 {
             try self.w.print("P\t{x}\t{x}\t{s}\n", .{ name, sql, types });
         }
         fn e(self: @This(), name: []const u8, values: []const ?[]const u8, formats: []const u8, rf: u8) !void {
-            try self.w.print("E\t{x}\t", .{name});
+            try self.sendE("", name, values, formats, rf);
+        }
+        /// PQsendQueryPrepared.
+        fn se(self: @This(), name: []const u8, values: []const ?[]const u8, formats: []const u8, rf: u8) !void {
+            try self.sendE("S", name, values, formats, rf);
+        }
+        fn sendE(self: @This(), prefix: []const u8, name: []const u8, values: []const ?[]const u8, formats: []const u8, rf: u8) !void {
+            try self.w.print("{s}E\t{x}\t", .{ prefix, name });
             try vals(self.w, values);
             try self.w.print("\t{s}\t{d}\n", .{ formats, rf });
         }
         fn op(self: @This(), kind: []const u8, name: []const u8) !void {
             try self.w.print("{s}\t{x}\n", .{ kind, name });
+        }
+        /// PQsendQuery.
+        fn sq(self: @This(), sql: []const u8) !void {
+            try self.w.print("SQ\t{x}\n", .{sql});
+        }
+        /// PQsendPrepare.
+        fn sp(self: @This(), name: []const u8, sql: []const u8, types: []const u8) !void {
+            try self.w.print("SP\t{x}\t{x}\t{s}\n", .{ name, sql, types });
+        }
+        /// An operation without arguments (G, PE, PX, PS, PSS, PF, FL),
+        /// `n` times.
+        fn k(self: @This(), kind: []const u8, n: usize) !void {
+            for (0..n) |_| try self.w.print("{s}\n", .{kind});
         }
         fn vals(w2: *std.Io.Writer, values: []const ?[]const u8) !void {
             if (values.len == 0) return w2.writeAll("-");
@@ -1687,6 +1717,7 @@ fn queryScript(a: std.mem.Allocator, ci: []const u8) ![]u8 {
     try s.op("DP", "pgq_c");
     try s.q("COMMIT");
     try s.q("DROP TABLE pgq_t, pgq_u");
+    try asyncScript(s);
     // A FATAL error ends the connection behind its result.
     try s.c(ci);
     try s.q("SELECT pg_terminate_backend(pg_backend_pid())");
@@ -1696,21 +1727,179 @@ fn queryScript(a: std.mem.Allocator, ci: []const u8) ![]u8 {
     return w.written();
 }
 
+/// PQsend… with PQgetResult, and pipeline mode.
+fn asyncScript(s: anytype) !void {
+    // Results one at a time, then nulls.
+    try s.k("G", 1);
+    try s.sq("SELECT 1 AS a; SELECT 2 AS b; SET application_name = 'pgq-a'");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 5);
+    // One command at a time outside pipeline mode.
+    try s.sq("SELECT 1");
+    try s.w.writeAll("W\t200\n");
+    try s.sq("SELECT 2");
+    try s.w.writeAll("W\t200\n");
+    try s.sx("SELECT 3", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("PE", 1);
+    try s.k("PX", 1);
+    try s.k("G", 3);
+    try s.sq("SELECT 1; SELECT 1/0; SELECT 3");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 4);
+    // PQexec drops the results not taken.
+    try s.sq("SELECT 'dropped'; SELECT 'dropped too'");
+    try s.w.writeAll("W\t200\n");
+    try s.q("SELECT 'exec'");
+    try s.k("G", 1);
+    try s.sq("SELECT 'half taken'; SELECT 'not taken'");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 1);
+    try s.q("SELECT 'exec again'");
+    try s.sq("DO $$BEGIN RAISE NOTICE 'async notice'; END$$; LISTEN pgq_a; NOTIFY pgq_a, 'async'");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 4);
+    try s.q("UNLISTEN *");
+    // The extended calls, sent.
+    try s.sx("SELECT $1::int * 3 AS t", "-", &.{"5"}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.sp("as1", "SELECT $1::text || '!' AS bang", "25");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.se("as1", &.{"x"}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.op("SDS", "as1");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.op("SCS", "as1");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.op("SDS", "as1");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.q("BEGIN");
+    try s.q("DECLARE pgq_ac CURSOR FOR SELECT 1 AS one");
+    try s.op("SDP", "pgq_ac");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.op("SCP", "pgq_ac");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.q("COMMIT");
+    try s.sx("SELECT 1; SELECT 2", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.sx("", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    // A pipeline: one result and a null per command, no null after a sync.
+    try s.q("DROP TABLE IF EXISTS pgq_p");
+    try s.k("PE", 2);
+    try s.sq("SELECT 'simple is refused'");
+    try s.w.writeAll("W\t200\n");
+    try s.q("SELECT 'exec is refused'");
+    try s.sx("CREATE TABLE pgq_p (a int UNIQUE DEFERRABLE INITIALLY DEFERRED)", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("INSERT INTO pgq_p VALUES ($1)", "-", &.{"1"}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sp("ps1", "SELECT a FROM pgq_p WHERE a = $1", "23");
+    try s.w.writeAll("W\t200\n");
+    try s.se("ps1", &.{"1"}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.op("SDS", "ps1");
+    try s.w.writeAll("W\t200\n");
+    try s.k("PX", 1);
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 12);
+    try s.k("PX", 1);
+    // An error aborts the commands up to the sync point; the next pipeline
+    // recovers.
+    try s.k("PE", 1);
+    try s.sx("SELECT 1", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("SELECT 1/0", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("SELECT 2", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sp("ps2", "SELECT 3", "-");
+    try s.w.writeAll("W\t200\n");
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("SELECT 4", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("PSS", 1);
+    try s.k("FL", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 14);
+    try s.k("PX", 1);
+    // A deferred constraint fails at the sync point (the implicit commit).
+    try s.k("PE", 1);
+    try s.sx("INSERT INTO pgq_p VALUES ($1)", "-", &.{"2"}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("INSERT INTO pgq_p VALUES ($1)", "-", &.{"2"}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 6);
+    // A command sent into an aborted pipeline whose results are all taken.
+    try s.sx("SELECT 'before'", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("SELECT 1/0", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("PF", 1);
+    try s.k("FL", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 4);
+    try s.sx("SELECT 'after the error'", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    // An explicit transaction across a pipeline, failed and rolled back.
+    try s.q("SELECT 'still in pipeline mode'");
+    try s.sx("BEGIN", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("INSERT INTO pgq_p VALUES ($1)", "-", &.{"9"}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("SELECT 1/0", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("COMMIT", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 9);
+    try s.sx("ROLLBACK", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 4);
+    try s.k("PX", 2);
+    try s.q("SELECT count(*) FROM pgq_p");
+    // Outside pipeline mode a sync point is refused, a flush request is not.
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("PSS", 1);
+    try s.k("PF", 1);
+    try s.k("G", 1);
+    try s.sq("SELECT 'busy'");
+    try s.w.writeAll("W\t200\n");
+    try s.k("PX", 1);
+    try s.k("PF", 1);
+    try s.k("G", 2);
+    try s.q("DROP TABLE pgq_p");
+}
+
 /// The summary's view of a `pg.query.Result`.
 const OursResult = struct {
     r: ?*const pg.query.Result,
 
     pub fn status(x: OursResult) []const u8 {
         const r = x.r orelse return "NULL";
-        return switch (r.status) {
-            .empty_query => "PGRES_EMPTY_QUERY",
-            .command_ok => "PGRES_COMMAND_OK",
-            .tuples_ok => "PGRES_TUPLES_OK",
-            .copy_out => "PGRES_COPY_OUT",
-            .copy_in => "PGRES_COPY_IN",
-            .copy_both => "PGRES_COPY_BOTH",
-            .fatal_error => "PGRES_FATAL_ERROR",
-        };
+        return r.status.name();
     }
     pub fn nfields(x: OursResult) usize {
         return if (x.r) |r| r.fields.len else 0;
@@ -1784,6 +1973,34 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
     defer if (conn) |c| c.close();
     for (ops) |op| {
         notices.list.clearRetainingCapacity();
+        // The calls libpq answers with 1 or 0 print OK or FAIL.
+        const done: ?anyerror!void = switch (op) {
+            .send => |req| sendRequest(a, conn.?, req.*),
+            .pipeline_enter => conn.?.enterPipelineMode(),
+            .pipeline_exit => conn.?.exitPipelineMode(),
+            .pipeline_sync => conn.?.pipelineSync(),
+            .send_pipeline_sync => conn.?.sendPipelineSync(),
+            .flush_request => conn.?.sendFlushRequest(),
+            .flush => conn.?.flush(),
+            .wait => |ms| io.sleep(.fromMilliseconds(ms), .awake),
+            else => null,
+        };
+        if (done) |d| {
+            try out.writeAll(if (d) |_| "OK" else |_| "FAIL");
+            try oursTrailer(a, gpa, conn.?, &notices, out);
+            continue;
+        }
+        if (op == .get_result) {
+            var res = conn.?.getResult() catch |e| {
+                try out.print("ERROR-{s} nf=0 nt=0 f= p= v= cmd= tup= oid=0 e=", .{@errorName(e)});
+                try oursTrailer(a, gpa, conn.?, &notices, out);
+                continue;
+            };
+            defer if (res) |*r| r.deinit();
+            try script.summary(out, OursResult{ .r = if (res) |*r| r else null });
+            try oursTrailer(a, gpa, conn.?, &notices, out);
+            continue;
+        }
         var res: anyerror!pg.query.Result = switch (op) {
             .connect => |ci| {
                 if (conn) |c| c.close();
@@ -1807,27 +2024,54 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
             .describe_portal => |n| conn.?.describePortal(n),
             .close_prepared => |n| conn.?.closePrepared(n),
             .close_portal => |n| conn.?.closePortal(n),
+            else => unreachable,
         };
         defer if (res) |*r| r.deinit() else |_| {};
         if (res) |*r| {
             try script.summary(out, OursResult{ .r = r });
-        } else |e| {
+        } else |e| if (e == error.NotAllowedInPipelineMode) {
+            // libpq's PQexec answers NULL.
+            try script.summary(out, OursResult{ .r = null });
+        } else {
             // libpq answers a dead connection with a NULL-less error result;
             // print what we got so a difference shows.
             try out.print("ERROR-{s} nf=0 nt=0 f= p= v= cmd= tup= oid=0 e=", .{@errorName(e)});
         }
-        const c = conn.?;
-        var notifies: std.ArrayList([]const u8) = .empty;
-        while (c.nextNotification()) |n0| {
-            var n = n0;
-            defer n.deinit(gpa);
-            try notifies.append(a, try std.fmt.allocPrint(a, "{x}:{x}", .{ n.channel, n.payload }));
-        }
-        const tx: u8 = if (c.broken or c.in_copy) '?' else @backingInt(c.transactionStatus());
-        var params: [script.watched_parameters.len]?[]const u8 = undefined;
-        for (script.watched_parameters, &params) |name, *pp| pp.* = c.parameter(name);
-        try script.trailer(out, notices.list.items, notifies.items, tx, &params);
+        try oursTrailer(a, gpa, conn.?, &notices, out);
     }
+}
+
+fn sendRequest(a: std.mem.Allocator, c: *pg.conn.Conn, op: script.Op) !void {
+    return switch (op) {
+        .query => |sql| c.sendQuery(sql),
+        .exec_params => |x| c.sendQueryParams(x.sql, .{ .types = x.types, .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
+        .prepare => |x| c.sendPrepare(x.name, x.sql, x.types),
+        .exec_prepared => |x| c.sendQueryPrepared(x.name, .{ .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
+        .describe_prepared => |n| c.sendDescribePrepared(n),
+        .describe_portal => |n| c.sendDescribePortal(n),
+        .close_prepared => |n| c.sendClosePrepared(n),
+        .close_portal => |n| c.sendClosePortal(n),
+        else => unreachable,
+    };
+}
+
+fn oursTrailer(a: std.mem.Allocator, gpa: std.mem.Allocator, c: *pg.conn.Conn, notices: *const OurNotices, out: *std.Io.Writer) !void {
+    var notifies: std.ArrayList([]const u8) = .empty;
+    while (try c.nextNotification()) |n0| {
+        var n = n0;
+        defer n.deinit(gpa);
+        try notifies.append(a, try std.fmt.allocPrint(a, "{x}:{x}", .{ n.channel, n.payload }));
+    }
+    const tx: u8 = switch (c.transactionStatus()) {
+        .idle => 'I',
+        .active => 'A',
+        .in_transaction => 'T',
+        .in_error => 'E',
+        .unknown => 'U',
+    };
+    var params: [script.watched_parameters.len]?[]const u8 = undefined;
+    for (script.watched_parameters, &params) |name, *pp| pp.* = c.parameter(name);
+    try script.trailer(out, notices.list.items, notifies.items, tx, @backingInt(c.pipelineStatus()), &params);
 }
 
 fn wireFormats(a: std.mem.Allocator, f: []const u16) ![]pg.wire.Format {
@@ -1879,6 +2123,8 @@ fn queryDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process
         n += 1;
         if (!try cancelCheck(gpa, io, .none, try std.fmt.allocPrint(a, "{s}{s}", .{ ci, v[0] }), v[1])) mismatches += 1;
     }
+    n += 1;
+    if (!try waitCheck(gpa, io, .none, ci, "tcp")) mismatches += 1;
     return .{ n, mismatches };
 }
 
@@ -1992,6 +2238,57 @@ fn targetDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.proces
 /// A long query on one thread, our cancel from this one: PostgreSQL must end
 /// the query with SQLSTATE 57014 (query_canceled) well before it would end.
 /// Returns whether it did; prints why not.
+/// What libpq leaves to the caller's select loop, live: a NOTIFY from another
+/// session waited for (`waitNotification`), the wait bounded when none comes,
+/// and a slow query polled with `isBusy` + `consumeInput`.
+fn waitCheck(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, info: []const u8, label: []const u8) !bool {
+    var p = try pg.conninfo.parse(gpa, info);
+    defer p.deinit();
+    var r = try pg.config.resolve(gpa, &p, env, null);
+    defer r.deinit();
+    const options: pg.conn.Options = .{ .env = env, .system_roots = &system_roots };
+    const listener = try pg.conn.connect(gpa, io, &r, options, null);
+    defer listener.close();
+    const sender = try pg.conn.connect(gpa, io, &r, options, null);
+    defer sender.close();
+    var res = try listener.exec("LISTEN pgq_wait");
+    res.deinit();
+    const Later = struct {
+        fn send(c: *pg.conn.Conn, io2: std.Io) void {
+            io2.sleep(.fromMilliseconds(300), .awake) catch return;
+            var x = c.exec("NOTIFY pgq_wait, 'later'") catch return;
+            x.deinit();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Later.send, .{ sender, io });
+    const started = std.Io.Clock.awake.now(io);
+    var got = listener.waitNotification(.fromSeconds(10)) catch |e| {
+        t.join();
+        std.debug.print("FAIL: wait [{s}]: {s}\n", .{ label, @errorName(e) });
+        return false;
+    };
+    t.join();
+    const waited = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    defer if (got) |*n| n.deinit(gpa);
+    const notified = if (got) |n| std.mem.eql(u8, n.payload, "later") and n.pid != 0 else false;
+    // Nothing more comes: the bound holds.
+    const quiet_start = std.Io.Clock.awake.now(io);
+    const none = (try listener.waitNotification(.fromMilliseconds(200))) == null;
+    const quiet = quiet_start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    // A slow query: busy until its reply, then taken without waiting.
+    try listener.sendQuery("SELECT pg_sleep(0.3), 'slept'");
+    var polls: usize = 0;
+    while (try listener.isBusy()) : (polls += 1) try listener.consumeInput(.fromMilliseconds(50));
+    var slow = (try listener.getResult()) orelse return false;
+    defer slow.deinit();
+    const slept = slow.status == .tuples_ok and std.mem.eql(u8, slow.value(0, 1) orelse "", "slept");
+    const end = (try listener.getResult()) == null;
+    const ok = notified and waited >= 250 and none and quiet >= 150 and quiet < 2000 and slept and end and polls >= 2;
+    if (!ok) std.debug.print("FAIL: wait [{s}]: notified {} after {d} ms, none {} in {d} ms, slow query {} after {d} polls, end {}\n", .{ label, notified, waited, none, quiet, slept, polls, end });
+    std.debug.print("interop-pg: wait [{s}]: NOTIFY after {d} ms, quiet {d} ms, {d} polls\n", .{ label, waited, quiet, polls });
+    return ok;
+}
+
 fn cancelCheck(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, info: []const u8, label: []const u8) !bool {
     var p = try pg.conninfo.parse(gpa, info);
     defer p.deinit();

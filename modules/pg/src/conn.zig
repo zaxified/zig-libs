@@ -55,6 +55,11 @@
 //! - `connect_timeout` per address, the whole attempt (on an `Io` that can
 //!   run a task concurrently; a single-threaded one connects unbounded).
 //!
+//! Queries (SPEC.md, "Queries"): the synchronous calls (`exec`, …), their
+//! `send…` forms with `getResult`, and pipeline mode, over `query.Machine`
+//! (libpq's async state, sans I/O). Waiting without a command
+//! (`consumeInput`, `waitNotification`) is bounded here, on a task.
+//!
 //! Not here yet (SPEC.md, Backlog): `requirepeer` and TCP keepalives.
 
 const std = @import("std");
@@ -170,6 +175,16 @@ pub const QueryError = Allocator.Error || error{
     MessageTooLarge,
     /// A COPY is in progress (the COPY calls come in phase 2).
     CopyInProgress,
+    /// A command is in progress outside pipeline mode (libpq: "another
+    /// command is already in progress"), or entering or leaving pipeline
+    /// mode while a reply is awaited.
+    CommandInProgress,
+    /// A synchronous call, or `sendQuery`, in pipeline mode.
+    NotAllowedInPipelineMode,
+    /// A sync point outside pipeline mode.
+    NotInPipelineMode,
+    /// Leaving pipeline mode with results not taken or commands queued.
+    UncollectedResults,
     /// SQL text or a name with an embedded NUL (the protocol's strings are
     /// NUL-terminated); nothing was sent.
     EmbeddedNul,
@@ -177,6 +192,25 @@ pub const QueryError = Allocator.Error || error{
     TooLarge,
     /// Formats that do not match the values, or types for `execPrepared`.
     InvalidArgument,
+};
+
+/// What `consumeInput` and `waitNotification` add: the wait is bounded on
+/// a task of its own.
+pub const WaitError = QueryError || std.Io.Cancelable || error{
+    /// A bounded wait needs an `Io` that runs a task concurrently.
+    ConcurrencyUnavailable,
+};
+
+/// libpq's PGTransactionStatusType.
+pub const TransactionStatus = enum {
+    idle,
+    /// A command is in progress (its results not all taken).
+    active,
+    in_transaction,
+    /// In a failed transaction block.
+    in_error,
+    /// The connection is broken.
+    unknown,
 };
 
 pub const Error = Allocator.Error || std.Io.Cancelable || error{
@@ -301,7 +335,6 @@ pub const Conn = struct {
     backend_pid: ?i32 = null,
     cancel_key_buf: [wire.max_cancel_key_len]u8 = undefined,
     cancel_key_len: usize = 0,
-    transaction_status: wire.TransactionStatus = .idle,
     /// The authentication method the server used.
     auth_method: ?startup.Method = null,
     /// ParameterStatus values, owned.
@@ -320,13 +353,14 @@ pub const Conn = struct {
     /// After startup: what libpq's PGconn keeps between queries.
     notice_handler: ?NoticeHandler = null,
     max_message_len: u32 = 1 << 30,
+    /// Received and not yet taken: `items[notification_head..]`.
     notifications: std.ArrayList(Notification) = .empty,
+    notification_head: usize = 0,
+    /// The commands sent and their replies (libpq's async state).
+    m: query.Machine = .{},
     /// A transport or protocol failure ended the connection (libpq's
     /// CONNECTION_BAD): every later call fails with `ConnectionBroken`.
     broken: bool = false,
-    /// A COPY began and is not finished (the COPY calls come in phase 2):
-    /// queries are refused (`CopyInProgress`).
-    in_copy: bool = false,
     /// `sslkeylogfile`: the TLS secrets, appended as libpq appends them.
     key_log_file: KeyLogFile = undefined,
     key_log: tlsclient.Client.SslKeyLog = undefined,
@@ -360,89 +394,368 @@ pub const Conn = struct {
         return c.cancel_key_buf[0..c.cancel_key_len];
     }
 
+    // ── synchronous commands (PQexec and its siblings) ──────────────────────
+
     /// PQexec: one Query message, any number of statements; the last result
     /// (a server error is a result, `.fatal_error`). Owned by the caller.
     /// A connection that ends while the reply is read gives libpq's
     /// `.fatal_error` without fields (`query.connectionLost`) and is broken
     /// from then on; `error.ConnectionLost` means the request could not be
-    /// sent (libpq: NULL).
+    /// sent (libpq: NULL). Results of an earlier `send…` not taken yet are
+    /// dropped first, as libpq's PQexecStart drops them.
     pub fn exec(c: *Conn, sql: []const u8) QueryError!query.Result {
-        try c.ready();
-        wire.writeQuery(c.writer(), sql) catch |e| return c.encodeFailed(e);
-        return c.cycle(.simple);
+        try c.execStart();
+        try c.sendQuery(sql);
+        return c.execFinish();
     }
 
     /// PQexecParams: the unnamed statement, through Parse, Bind, Describe
     /// portal, Execute and Sync, as libpq sends them.
     pub fn execParams(c: *Conn, sql: []const u8, p: Params) QueryError!query.Result {
-        try c.ready();
-        try checkText(sql);
-        if (p.types.len > std.math.maxInt(u16)) return error.TooLarge;
-        try checkParams(p);
-        const w = c.writer();
-        wire.writeParse(w, "", sql, p.types) catch |e| return c.encodeFailed(e);
-        try c.bindExecute("", p);
-        return c.cycle(.extended);
+        try c.execStart();
+        try c.sendQueryParams(sql, p);
+        return c.execFinish();
     }
 
     /// PQprepare: Parse and Sync; the result is ParseComplete's.
     pub fn prepare(c: *Conn, name: []const u8, sql: []const u8, types: []const u32) QueryError!query.Result {
-        try c.ready();
-        try checkText(name);
-        try checkText(sql);
-        if (types.len > std.math.maxInt(u16)) return error.TooLarge;
-        const w = c.writer();
-        wire.writeParse(w, name, sql, types) catch |e| return c.encodeFailed(e);
-        wire.writeSync(w) catch |e| return c.encodeFailed(e);
-        return c.cycle(.prepare);
+        try c.execStart();
+        try c.sendPrepare(name, sql, types);
+        return c.execFinish();
     }
 
     /// PQexecPrepared: Bind, Describe portal, Execute, Sync.
     pub fn execPrepared(c: *Conn, name: []const u8, p: Params) QueryError!query.Result {
-        try c.ready();
-        if (p.types.len != 0) return error.InvalidArgument;
-        try checkText(name);
-        try checkParams(p);
-        try c.bindExecute(name, p);
-        return c.cycle(.extended);
+        try c.execStart();
+        try c.sendQueryPrepared(name, p);
+        return c.execFinish();
     }
 
     /// PQdescribePrepared: parameter types and columns of a statement.
     pub fn describePrepared(c: *Conn, name: []const u8) QueryError!query.Result {
-        return c.simpleRequest(.describe, .statement, name);
+        try c.execStart();
+        try c.sendDescribePrepared(name);
+        return c.execFinish();
     }
 
     /// PQdescribePortal: the columns of a portal (an open cursor).
     pub fn describePortal(c: *Conn, name: []const u8) QueryError!query.Result {
-        return c.simpleRequest(.describe, .portal, name);
+        try c.execStart();
+        try c.sendDescribePortal(name);
+        return c.execFinish();
     }
 
     /// PQclosePrepared.
     pub fn closePrepared(c: *Conn, name: []const u8) QueryError!query.Result {
-        return c.simpleRequest(.close, .statement, name);
+        try c.execStart();
+        try c.sendClosePrepared(name);
+        return c.execFinish();
     }
 
     /// PQclosePortal.
     pub fn closePortal(c: *Conn, name: []const u8) QueryError!query.Result {
-        return c.simpleRequest(.close, .portal, name);
+        try c.execStart();
+        try c.sendClosePortal(name);
+        return c.execFinish();
+    }
+
+    /// PQexecStart: not in pipeline mode; what an earlier `send…` left
+    /// untaken is dropped.
+    fn execStart(c: *Conn) QueryError!void {
+        if (c.broken) return error.ConnectionBroken;
+        if (c.m.pipeline != .off) return error.NotAllowedInPipelineMode;
+        while (try c.getResult()) |r0| {
+            var r = r0;
+            const status = r.status;
+            r.deinit();
+            switch (status) {
+                // libpq ends a COPY here; the COPY calls come in phase 2.
+                .copy_in, .copy_out, .copy_both => return error.CopyInProgress,
+                else => {},
+            }
+            if (c.broken) return error.ConnectionBroken;
+        }
+    }
+
+    /// PQexecFinish: the last result; a COPY's stops the collection.
+    fn execFinish(c: *Conn) QueryError!query.Result {
+        var last: ?query.Result = null;
+        errdefer if (last) |*l| l.deinit();
+        while (try c.getResult()) |r| {
+            if (last) |*l| l.deinit();
+            last = r;
+            switch (r.status) {
+                .copy_in, .copy_out, .copy_both => break,
+                else => {},
+            }
+            if (c.broken) break;
+        }
+        return last orelse error.ProtocolViolation;
+    }
+
+    // ── asynchronous commands (PQsendQuery and its siblings) ────────────────
+
+    /// PQsendQuery: the Query message, sent; `getResult` takes the results,
+    /// one per statement, then null. Not in pipeline mode (it is the simple
+    /// protocol).
+    pub fn sendQuery(c: *Conn, sql: []const u8) QueryError!void {
+        try c.sendStart();
+        if (c.m.pipeline != .off) return error.NotAllowedInPipelineMode;
+        try checkText(sql);
+        wire.writeQuery(c.writer(), sql) catch |e| return c.encodeFailed(e);
+        return c.sendDone(.simple);
+    }
+
+    /// PQsendQueryParams.
+    pub fn sendQueryParams(c: *Conn, sql: []const u8, p: Params) QueryError!void {
+        try c.sendStart();
+        try checkText(sql);
+        if (p.types.len > std.math.maxInt(u16)) return error.TooLarge;
+        try checkParams(p);
+        wire.writeParse(c.writer(), "", sql, p.types) catch |e| return c.encodeFailed(e);
+        try c.bindExecute("", p);
+        return c.sendDone(.extended);
+    }
+
+    /// PQsendPrepare.
+    pub fn sendPrepare(c: *Conn, name: []const u8, sql: []const u8, types: []const u32) QueryError!void {
+        try c.sendStart();
+        try checkText(name);
+        try checkText(sql);
+        if (types.len > std.math.maxInt(u16)) return error.TooLarge;
+        wire.writeParse(c.writer(), name, sql, types) catch |e| return c.encodeFailed(e);
+        return c.sendDone(.prepare);
+    }
+
+    /// PQsendQueryPrepared.
+    pub fn sendQueryPrepared(c: *Conn, name: []const u8, p: Params) QueryError!void {
+        try c.sendStart();
+        if (p.types.len != 0) return error.InvalidArgument;
+        try checkText(name);
+        try checkParams(p);
+        try c.bindExecute(name, p);
+        return c.sendDone(.extended);
+    }
+
+    /// PQsendDescribePrepared.
+    pub fn sendDescribePrepared(c: *Conn, name: []const u8) QueryError!void {
+        return c.sendTyped(.describe, .statement, name);
+    }
+
+    /// PQsendDescribePortal.
+    pub fn sendDescribePortal(c: *Conn, name: []const u8) QueryError!void {
+        return c.sendTyped(.describe, .portal, name);
+    }
+
+    /// PQsendClosePrepared.
+    pub fn sendClosePrepared(c: *Conn, name: []const u8) QueryError!void {
+        return c.sendTyped(.close, .statement, name);
+    }
+
+    /// PQsendClosePortal.
+    pub fn sendClosePortal(c: *Conn, name: []const u8) QueryError!void {
+        return c.sendTyped(.close, .portal, name);
+    }
+
+    /// PQgetResult: the next result of the commands sent, owned by the
+    /// caller; null when the current command is done (and at once when none
+    /// is in progress). Waits for the server as needed. In pipeline mode
+    /// each command gives its result and a null; a sync point gives
+    /// `.pipeline_sync` and no null; after an error every command up to the
+    /// sync point gives `.pipeline_aborted`.
+    pub fn getResult(c: *Conn) QueryError!?query.Result {
+        while (true) {
+            try c.parseBuffered();
+            if (c.broken and c.m.status != .idle) {
+                // The connection ended under a command: libpq's own error
+                // result, then the end.
+                c.m.lost(c.gpa);
+                return query.connectionLost(c.gpa);
+            }
+            switch (c.m.take(c.gpa)) {
+                .result => |r| return r,
+                .done => return null,
+                .need_input => {},
+            }
+            // Unsent requests first: the reply may wait on them.
+            c.flush() catch {
+                c.broken = true;
+                continue;
+            };
+            var msg = c.readBackend() catch |e| switch (e) {
+                error.ConnectionLost => continue,
+                else => return e,
+            };
+            defer msg.deinit(c.gpa);
+            try c.dispatch(msg.msg);
+        }
+    }
+
+    /// PQisBusy: whether `getResult` would wait for the server. Takes what is
+    /// already received (no waiting) first, as libpq's does.
+    pub fn isBusy(c: *Conn) QueryError!bool {
+        try c.decryptBuffered();
+        try c.parseBuffered();
+        return c.m.status == .busy and !c.broken;
+    }
+
+    /// PQconsumeInput: takes what the server has sent, waiting at most
+    /// `timeout` when nothing is there yet (null: until something comes).
+    /// std.Io has no readiness poll, so the wait is bounded here instead of
+    /// in the caller's select loop; a bound needs an `Io` that runs a task
+    /// concurrently (else `error.ConcurrencyUnavailable`). Then `isBusy`,
+    /// `getResult` and `nextNotification` see what came.
+    pub fn consumeInput(c: *Conn, timeout: ?std.Io.Duration) WaitError!void {
+        if (c.broken) return error.ConnectionBroken;
+        c.flush() catch return c.lost();
+        try c.decryptBuffered();
+        if (!c.messageBuffered()) {
+            try c.waitInput(timeout);
+            try c.decryptBuffered();
+        }
+        try c.parseBuffered();
+        // A connection that ended is reported by getResult (as libpq's
+        // PQconsumeInput fails and PQgetResult gives the error).
+    }
+
+    /// The next NOTIFY, waiting at most `timeout` for one (null: until one
+    /// comes); null when none came in time. The libpq loop of PQsocket +
+    /// select + PQconsumeInput + PQnotifies, over std.Io. Results that
+    /// arrive meanwhile are kept for `getResult`.
+    pub fn waitNotification(c: *Conn, timeout: ?std.Io.Duration) WaitError!?Notification {
+        const deadline: ?std.Io.Clock.Timestamp = if (timeout) |t| .fromNow(c.io, .{ .raw = t, .clock = .awake }) else null;
+        while (true) {
+            if (c.popNotification()) |n| return n;
+            if (c.broken) return error.ConnectionBroken;
+            c.flush() catch return c.lost();
+            try c.decryptBuffered();
+            try c.parseBuffered();
+            if (c.popNotification()) |n| return n;
+            var left: ?std.Io.Duration = null;
+            if (deadline) |d| {
+                left = d.durationFromNow(c.io).raw;
+                if (left.?.nanoseconds <= 0) return null;
+            }
+            try c.waitInput(left);
+            if (c.broken) {
+                try c.parseBuffered();
+                if (c.popNotification()) |n| return n;
+                return error.ConnectionLost;
+            }
+        }
+    }
+
+    // ── pipeline mode ───────────────────────────────────────────────────────
+
+    /// PQenterPipelineMode: only when no command is in progress.
+    pub fn enterPipelineMode(c: *Conn) QueryError!void {
+        if (c.broken) return error.ConnectionBroken;
+        if (!c.m.enterPipeline()) return error.CommandInProgress;
+    }
+
+    /// PQexitPipelineMode: only once every result is taken. Sends what is
+    /// buffered.
+    pub fn exitPipelineMode(c: *Conn) QueryError!void {
+        try c.m.exitPipeline();
+        c.flush() catch return c.lost();
+    }
+
+    /// PQpipelineStatus.
+    pub fn pipelineStatus(c: *const Conn) query.PipelineStatus {
+        return c.m.pipeline;
+    }
+
+    /// PQpipelineSync: a sync point (the end of an implicit transaction,
+    /// where an aborted pipeline recovers), and everything buffered sent.
+    pub fn pipelineSync(c: *Conn) QueryError!void {
+        try c.queueSync();
+        c.flush() catch return c.lost();
+    }
+
+    /// PQsendPipelineSync: a sync point, buffered (`flush` sends it).
+    pub fn sendPipelineSync(c: *Conn) QueryError!void {
+        return c.queueSync();
+    }
+
+    /// PQsendFlushRequest: asks the server to send what it has buffered
+    /// without a sync point. Buffered (`flush` sends it), except outside
+    /// pipeline mode.
+    pub fn sendFlushRequest(c: *Conn) QueryError!void {
+        if (c.broken) return error.ConnectionBroken;
+        if (c.m.status != .idle and c.m.pipeline == .off) return error.CommandInProgress;
+        wire.writeFlush(c.writer()) catch return c.lost();
+        if (c.m.pipeline == .off) c.flush() catch return c.lost();
+    }
+
+    fn queueSync(c: *Conn) QueryError!void {
+        if (c.broken) return error.ConnectionBroken;
+        if (c.m.pipeline == .off) return error.NotInPipelineMode;
+        switch (c.m.status) {
+            .copy_in, .copy_out, .copy_both => return error.CopyInProgress,
+            else => {},
+        }
+        try c.m.reserve(c.gpa);
+        wire.writeSync(c.writer()) catch return c.lost();
+        c.m.sent(c.gpa, .sync);
     }
 
     /// PQnotifies: the oldest NOTIFY received so far, owned by the caller
     /// (`deinit` with the connection's allocator); null when none waits.
-    /// Notifications arrive with any query's replies.
-    pub fn nextNotification(c: *Conn) ?Notification {
-        if (c.notifications.items.len == 0) return null;
-        return c.notifications.orderedRemove(0);
+    /// Like libpq's, it first takes what is already received (no waiting),
+    /// so it moves the replies on as `isBusy` does. Notifications arrive
+    /// with any command's replies, and with `consumeInput` /
+    /// `waitNotification`.
+    pub fn nextNotification(c: *Conn) QueryError!?Notification {
+        try c.decryptBuffered();
+        try c.parseBuffered();
+        return c.popNotification();
     }
 
-    /// PQtransactionStatus after the last completed request.
-    pub fn transactionStatus(c: *const Conn) wire.TransactionStatus {
-        return c.transaction_status;
+    fn popNotification(c: *Conn) ?Notification {
+        if (c.notification_head == c.notifications.items.len) return null;
+        const n = c.notifications.items[c.notification_head];
+        c.notification_head += 1;
+        if (c.notification_head == c.notifications.items.len) {
+            c.notifications.clearRetainingCapacity();
+            c.notification_head = 0;
+        }
+        return n;
     }
 
-    fn ready(c: *Conn) QueryError!void {
+    /// PQtransactionStatus: `.active` while a command is in progress,
+    /// `.unknown` once the connection is broken.
+    pub fn transactionStatus(c: *const Conn) TransactionStatus {
+        if (c.broken or c.stream == null) return .unknown;
+        if (c.m.status != .idle) return .active;
+        return switch (c.m.transaction_status) {
+            .idle => .idle,
+            .in_transaction => .in_transaction,
+            .failed => .in_error,
+        };
+    }
+
+    /// PQsendQueryStart's checks, before anything is buffered.
+    fn sendStart(c: *Conn) QueryError!void {
         if (c.broken) return error.ConnectionBroken;
-        if (c.in_copy) return error.CopyInProgress;
+        try c.m.checkSend();
+        try c.m.reserve(c.gpa);
+    }
+
+    /// The request is buffered: queued, and sent unless in pipeline mode
+    /// (where the writer sends once its buffer fills, as libpq's
+    /// pqPipelineFlush does past its threshold).
+    fn sendDone(c: *Conn, cmd: query.Command) QueryError!void {
+        if (c.m.pipeline == .off and cmd != .simple) wire.writeSync(c.writer()) catch return c.lost();
+        c.m.sent(c.gpa, cmd);
+        if (c.m.pipeline == .off) c.flush() catch return c.lost();
+    }
+
+    fn sendTyped(c: *Conn, cmd: query.Command, target: wire.Target, name: []const u8) QueryError!void {
+        try c.sendStart();
+        try checkText(name);
+        const w = c.writer();
+        (if (cmd == .describe) wire.writeDescribe(w, target, name) else wire.writeClose(w, target, name)) catch |e| return c.encodeFailed(e);
+        return c.sendDone(cmd);
     }
 
     fn encodeFailed(c: *Conn, e: wire.EncodeError) QueryError {
@@ -455,6 +768,8 @@ pub const Conn = struct {
         };
     }
 
+    /// The connection failed: broken from here on. A command in progress
+    /// gets libpq's connection-lost result from `getResult`.
     fn lost(c: *Conn) QueryError {
         c.broken = true;
         return error.ConnectionLost;
@@ -480,59 +795,104 @@ pub const Conn = struct {
         wire.writeBind(w, "", statement, p.formats, p.values, &.{p.result_format}) catch |e| return c.encodeFailed(e);
         wire.writeDescribe(w, .portal, "") catch |e| return c.encodeFailed(e);
         wire.writeExecute(w, "", 0) catch |e| return c.encodeFailed(e);
-        wire.writeSync(w) catch |e| return c.encodeFailed(e);
     }
 
-    fn simpleRequest(c: *Conn, kind: query.Kind, target: wire.Target, name: []const u8) QueryError!query.Result {
-        try c.ready();
-        try checkText(name);
-        const w = c.writer();
-        (if (kind == .describe) wire.writeDescribe(w, target, name) else wire.writeClose(w, target, name)) catch |e| return c.encodeFailed(e);
-        wire.writeSync(w) catch |e| return c.encodeFailed(e);
-        return c.cycle(kind);
+    // ── reading ─────────────────────────────────────────────────────────────
+
+    /// Whether messages starting with `tag` are taken now (pqParseInput3):
+    /// notices and notifications always; the rest while a reply is awaited,
+    /// or while idle (where an error is a notice, a ParameterStatus is
+    /// kept and anything else is dropped). Behind a result not yet taken,
+    /// messages wait.
+    fn parsable(c: *const Conn, tag: u8) bool {
+        if (tag == 'N' or tag == 'A') return true;
+        return c.m.status == .busy or c.m.status == .idle;
     }
 
-    /// Sends what is buffered and collects the replies up to ReadyForQuery
-    /// (or a COPY response).
-    fn cycle(c: *Conn, kind: query.Kind) QueryError!query.Result {
-        c.flush() catch return c.lost();
-        var col = query.Collector.init(c.gpa, kind);
-        defer col.deinit();
+    /// Takes every message already received that may be taken now, without
+    /// waiting (libpq's parseInput). One larger than the read buffer is read
+    /// in full here.
+    fn parseBuffered(c: *Conn) QueryError!void {
+        if (c.broken or c.stream == null) return;
+        const rd = c.reader();
         while (true) {
-            var m = c.readBackend() catch |e| {
-                if (e == error.ConnectionLost) {
-                    // The request went out and the connection ended (a FATAL
-                    // error closes it behind itself): libpq's last result is
-                    // then its own "server closed the connection" error,
-                    // without fields, whatever came before.
-                    c.broken = true;
-                    return query.connectionLost(c.gpa);
-                }
-                return e;
+            const b = rd.buffered();
+            if (b.len < frame.header_len) return;
+            if (!c.parsable(b[0])) return;
+            const len = std.mem.readInt(u32, b[1..5], .big);
+            if (len >= 4 and len - 4 <= rd.buffer.len - frame.header_len and b.len - frame.header_len < len - 4) return;
+            var msg = try c.readBackend();
+            defer msg.deinit(c.gpa);
+            try c.dispatch(msg.msg);
+        }
+    }
+
+    /// A whole message is buffered (decrypted).
+    fn messageBuffered(c: *Conn) bool {
+        const b = c.reader().buffered();
+        if (b.len < frame.header_len) return false;
+        const len = std.mem.readInt(u32, b[1..5], .big);
+        return len < 4 or b.len - frame.header_len >= len - 4;
+    }
+
+    /// TLS: decrypts the records already received in full, so that the
+    /// messages in them count as buffered. Stops where the plaintext buffer
+    /// lacks room for a whole record.
+    fn decryptBuffered(c: *Conn) QueryError!void {
+        const t = if (c.tls) |*t| t else return;
+        const sr = &c.sock_r.interface;
+        while (true) {
+            const b = sr.buffered();
+            if (b.len < 5) return;
+            const record_end = 5 + @as(usize, std.mem.readInt(u16, b[3..5], .big));
+            if (b.len < record_end) return;
+            if (t.reader.buffer.len - t.reader.bufferedLen() < std.crypto.tls.max_ciphertext_len) return;
+            t.reader.fillMore() catch {
+                c.broken = true;
+                return;
             };
-            defer m.deinit(c.gpa);
-            switch (m.msg) {
-                .notice_response => |f| try c.notice(f),
-                .notification_response => |n| try c.queueNotification(n.pid, n.channel, n.payload),
-                .parameter_status => |ps| try c.keepParameter(ps.name, ps.value),
-                else => {
-                    const step = col.handle(m.msg) catch |e| {
-                        c.broken = true;
-                        return e;
-                    };
-                    switch (step) {
-                        .more => {},
-                        .copy => {
-                            c.in_copy = true;
-                            return col.takeLast() orelse error.ProtocolViolation;
-                        },
-                        .ready => {
-                            c.transaction_status = col.transaction_status;
-                            return col.takeLast() orelse error.ProtocolViolation;
-                        },
-                    }
+        }
+    }
+
+    /// Waits at most `timeout` (null: without bound) for bytes from the
+    /// socket. A read that the timeout cancels consumes nothing.
+    fn waitInput(c: *Conn, timeout: ?std.Io.Duration) WaitError!void {
+        const sr = &c.sock_r.interface;
+        if (sr.bufferedLen() == sr.buffer.len) return;
+        const deadline: ?std.Io.Clock.Timestamp = if (timeout) |t| .fromNow(c.io, .{ .raw = t, .clock = .awake }) else null;
+        bounded(c.io, deadline, fillSocket, .{c}) catch |e| switch (e) {
+            error.Timeout => {},
+            error.ReadFailed, error.EndOfStream => c.broken = true,
+            error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+            error.Canceled => return error.Canceled,
+        };
+    }
+
+    fn fillSocket(c: *Conn) (Reader.Error || std.Io.Cancelable)!void {
+        c.sock_r.interface.fillMore() catch |e| {
+            if (e == error.ReadFailed) if (c.sock_r.err) |se| if (se == error.Canceled) return error.Canceled;
+            return e;
+        };
+    }
+
+    /// One message taken: notices and notifications anywhere; the rest by
+    /// the state (`parsable`).
+    fn dispatch(c: *Conn, msg: wire.Backend) QueryError!void {
+        switch (msg) {
+            .notice_response => |f| try c.notice(f),
+            .notification_response => |n| try c.queueNotification(n.pid, n.channel, n.payload),
+            .parameter_status => |ps| try c.keepParameter(ps.name, ps.value),
+            else => switch (c.m.status) {
+                .busy => c.m.feed(c.gpa, msg) catch |e| {
+                    c.broken = true;
+                    return e;
                 },
-            }
+                // libpq while idle: an ErrorResponse (likely why the server
+                // is about to close) goes to the notice handler; anything
+                // else is dropped.
+                .idle => if (msg == .error_response) try c.notice(msg.error_response),
+                else => unreachable, // parsable() held it back
+            },
         }
     }
 
@@ -614,8 +974,9 @@ pub const Conn = struct {
         c.terminate();
         c.dropConnection();
         c.freeSession();
-        for (c.notifications.items) |*n| n.deinit(c.gpa);
+        for (c.notifications.items[c.notification_head..]) |*n| n.deinit(c.gpa);
         c.notifications.deinit(c.gpa);
+        c.m.deinit(c.gpa);
         std.crypto.secureZero(u8, &c.cancel_key_buf);
         const gpa = c.gpa;
         gpa.free(c.slab);
@@ -676,7 +1037,8 @@ pub const Conn = struct {
         c.cert_requested = false;
         c.cert_sent = false;
         c.broken = false;
-        c.in_copy = false;
+        c.m.deinit(c.gpa);
+        c.m = .{};
         var off: usize = 0;
         c.sock_r = stream.reader(c.io, c.slab[off..][0..sock_read_len]);
         off += sock_read_len;
@@ -1576,7 +1938,7 @@ fn runStartup(c: *Conn, r: *const config.Resolved, options: Options, hi: usize, 
     c.backend_pid = s.backend_pid;
     c.cancel_key_len = s.cancel_key_len;
     @memcpy(c.cancel_key_buf[0..s.cancel_key_len], s.cancelKey());
-    c.transaction_status = s.transaction_status;
+    c.m.transaction_status = s.transaction_status;
     c.auth_method = s.method;
     c.parameters = s.parameters;
     s.parameters = .empty;

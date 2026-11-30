@@ -5,6 +5,27 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — The asynchronous calls and pipeline mode, with libpq's result order.
+  - `conn.Conn.sendQuery`, `sendQueryParams`, `sendPrepare`, `sendQueryPrepared`,
+    `sendDescribePrepared` / `sendDescribePortal`, `sendClosePrepared` / `sendClosePortal`,
+    `getResult` (PQgetResult: one result at a time, null at the end of each command).
+  - `isBusy`, `consumeInput(timeout)` (the wait bounded here: std.Io has no readiness poll)
+    and `waitNotification(timeout)` (the PQsocket + select + PQnotifies loop).
+  - Pipeline mode: `enterPipelineMode`, `exitPipelineMode`, `pipelineStatus`, `pipelineSync`,
+    `sendPipelineSync`, `sendFlushRequest`; results `.pipeline_sync`, `.pipeline_aborted`.
+  - `query.Machine` (libpq's async state, sans I/O) replaces `query.Collector`; the
+    synchronous calls run on it (PQexecStart drops results not taken).
+  - **Breaking:** `nextNotification` returns `QueryError!?Notification` (it takes what is
+    already received first, as PQnotifies does); `transactionStatus` returns
+    `conn.TransactionStatus` with `.active` and `.unknown`; notices are `.nonfatal_error`
+    results; `query.Kind` is gone (`query.Command`); a PortalSuspended is a protocol violation,
+    as libpq has no case for it.
+  - New errors `CommandInProgress`, `NotAllowedInPipelineMode`, `NotInPipelineMode`,
+    `UncollectedResults`; `conn.WaitError` adds `ConcurrencyUnavailable` and `Canceled`.
+  - `query.Status.name` (PQresStatus).
+  - Live: the query differential grows to 297 operations (async and pipeline), 0 differences;
+    NOTIFY waiting and polling checked over TCP and TLS.
+
 - **2026-11-30** — `connect_timeout` and cancel.
   - `connect_timeout` is now enforced, per address, over the whole attempt as libpq's timer
     is (a concurrent task canceled at the deadline; single-threaded `Io`s connect unbounded);
