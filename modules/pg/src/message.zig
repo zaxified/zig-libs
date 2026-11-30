@@ -405,3 +405,39 @@ test "client_encoding names by kind" {
     try testing.expectEqual(Encoding.single_byte, Encoding.of("SQL_ASCII"));
     try testing.expectEqual(Encoding.other_multibyte, Encoding.of("SJIS"));
 }
+
+test "leadingInt skips C's white space, takes a plus sign, and saturates in the direction of the sign" {
+    // C isspace: space, \t, \n, \v, \f, \r.
+    try testing.expectEqual(@as(i64, 5), leadingInt("\t5"));
+    try testing.expectEqual(@as(i64, 5), leadingInt("\r5"));
+    try testing.expectEqual(@as(i64, 7), leadingInt(" \t\n\x0b\x0c\r 7"));
+    try testing.expectEqual(@as(i64, 0), leadingInt("\x08 7")); // backspace is not white space
+    try testing.expectEqual(@as(i64, 7), leadingInt("+7"));
+    // One past the last digit that fits: 9223372036854775807 + 2 and its negative.
+    try testing.expectEqual(@as(i64, std.math.maxInt(i64)), leadingInt("9223372036854775809"));
+    try testing.expectEqual(@as(i64, std.math.minInt(i64)), leadingInt("-9223372036854775809"));
+}
+
+test "the cursor's line is cut only beyond 60 columns, as libpq's DISPLAY_SIZE" {
+    const f: Fields = .{ .pairs = &.{ .{ 'M', "m" }, .{ 'P', "1" } } };
+    try expectRender("m\nLINE 1: " ++ rep('x', 60) ++ "\n        ^\n", &f, rep('x', 60), .default, .errors);
+    try expectRender("m\nLINE 1: " ++ rep('x', 60) ++ "...\n        ^\n", &f, rep('x', 61), .default, .errors);
+}
+
+fn everythingIsWide(cp: u21) bool {
+    _ = cp;
+    return true;
+}
+
+test "a character's width: ASCII is one column whatever the wide test says, a multibyte one is as told" {
+    // libpq: ASCII never consults the width tables. "ab中c": 'c' is the 4th character, in column 4.
+    const f: Fields = .{ .pairs = &.{ .{ 'M', "m" }, .{ 'P', "4" } } };
+    const got = try render(&f, "ab中c", .default, .errors, .{ .wide = everythingIsWide });
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("m\nLINE 1: ab中c\n" ++ rep(' ', 12) ++ "^\n", got);
+    // A multibyte sequence cut off by the end of the query is one character and is not decoded.
+    const g: Fields = .{ .pairs = &.{ .{ 'M', "m" }, .{ 'P', "3" } } };
+    const cut = try render(&g, "ab\xe4\xb8", .default, .errors, .{ .wide = everythingIsWide });
+    defer testing.allocator.free(cut);
+    try testing.expectEqualStrings("m\nLINE 1: ab\xe4\xb8\n" ++ rep(' ', 10) ++ "^\n", cut);
+}

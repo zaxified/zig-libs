@@ -1014,3 +1014,243 @@ test "channel_binding=require: AuthenticationOk counts only after a bound exchan
     try testing.expectError(error.ChannelBindingRequired, drive(&t, comptime tmsg('R', "\x00\x00\x00\x03"), &w));
     try testing.expectEqual(@as(usize, 0), w.buffered().len);
 }
+
+test "begin refuses a minimum protocol above the requested one, as libpq does" {
+    // libpq: "min_protocol_version" is greater than "max_protocol_version".
+    var s = Startup.init(testing.allocator, .{ .params = &user_params, .max_protocol = .v3_0, .min_protocol = .v3_2 });
+    defer s.deinit();
+    var buf: [128]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try testing.expectError(error.InvalidArgument, s.begin(&w));
+    try testing.expectEqual(@as(usize, 0), w.buffered().len);
+}
+
+test "notices and errors are taken only while authenticating; before startup, after it and after a failure they are violations" {
+    const notice: wire.Backend = .{ .notice_response = .{ .bytes = "SNOTICE\x00Mhi\x00" } };
+    const err: wire.Backend = .{ .error_response = .{ .bytes = "SFATAL\x00C28P01\x00Mno\x00" } };
+    var buf: [256]u8 = undefined;
+    for ([_]u8{ 0, 1, 2 }) |which| for ([_]wire.Backend{ notice, err }) |msg| {
+        var s = Startup.init(testing.allocator, .{ .params = &user_params });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        switch (which) {
+            0 => {}, // before begin
+            1 => { // after the first ReadyForQuery
+                try s.begin(&w);
+                w = .fixed(&buf);
+                try testing.expectEqual(Event.ready, try drive(&s, auth_ok ++ key4 ++ ready_idle, &w));
+            },
+            else => { // after a failure
+                try s.begin(&w);
+                try testing.expectError(error.ServerError, s.handle(err, &w));
+            },
+        }
+        const kept = s.serverError() != null;
+        try testing.expectError(error.ProtocolViolation, s.handle(msg, &w));
+        // A refused message is not kept.
+        try testing.expectEqual(kept, s.serverError() != null);
+    };
+}
+
+test "AuthenticationOk is recorded; ReadyForQuery carries the transaction status and ends startup" {
+    var s = Startup.init(testing.allocator, .{ .params = &user_params, .password = "secret" });
+    defer s.deinit();
+    var buf: [256]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    try testing.expectEqual(Event.more, try drive(&s, comptime tmsg('R', "\x00\x00\x00\x03"), &w));
+    try testing.expect(!s.auth_ok);
+    try testing.expectEqual(Event.more, try drive(&s, auth_ok ++ key4, &w));
+    try testing.expect(s.auth_ok);
+    // ReadyForQuery 'T': in a transaction block (protocol documentation).
+    try testing.expectEqual(Event.ready, try drive(&s, comptime tmsg('Z', "T"), &w));
+    try testing.expectEqual(wire.TransactionStatus.in_transaction, s.transaction_status);
+    // Startup is over: no further message is part of it.
+    try testing.expectError(error.ProtocolViolation, s.handle(.{ .parameter_status = .{ .name = "a", .value = "b" } }, &w));
+}
+
+test "NegotiateProtocolVersion: the major version must match, and only _pq_ options we sent may be named" {
+    var buf: [256]u8 = undefined;
+    {
+        // Another, lower major: not a minor version of the one requested.
+        var s = Startup.init(testing.allocator, .{ .params = &user_params, .max_protocol = .v3_2 });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        try testing.expectError(error.ProtocolViolation, drive(&s, comptime tmsg('v', "\x00\x02\x00\x00\x00\x00\x00\x00"), &w));
+    }
+    {
+        // "database" was sent, but it is not a protocol option: the server cannot name it.
+        var s = Startup.init(testing.allocator, .{ .params = &user_params, .max_protocol = .v3_2 });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        try testing.expectError(error.ProtocolViolation, drive(&s, comptime tmsg('v', "\x00\x03\x00\x00\x00\x00\x00\x01database\x00"), &w));
+    }
+    const with_option = [_]wire.StartupParam{ .{ .name = "user", .value = "u" }, .{ .name = "_pq_.a", .value = "1" } };
+    {
+        // A different _pq_ option than the one sent.
+        var s = Startup.init(testing.allocator, .{ .params = &with_option, .max_protocol = .v3_2 });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        try testing.expectError(error.ProtocolViolation, drive(&s, comptime tmsg('v', "\x00\x03\x00\x00\x00\x00\x00\x01_pq_.b\x00"), &w));
+    }
+    {
+        // The one sent.
+        var s = Startup.init(testing.allocator, .{ .params = &with_option, .max_protocol = .v3_2 });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        try testing.expectEqual(Event.more, try drive(&s, comptime tmsg('v', "\x00\x03\x00\x00\x00\x00\x00\x01_pq_.a\x00"), &w));
+        try testing.expectEqual(wire.ProtocolVersion.v3_0, s.protocol);
+    }
+}
+
+/// The MD5 PasswordMessage the protocol documentation defines: "md5" ++
+/// hex(md5(hex(md5(password ++ user)) ++ salt)), NUL-terminated, in a 'p' message.
+fn expectedMd5Message(password: []const u8, user_name: []const u8, salt: []const u8) [41]u8 {
+    var inner: [16]u8 = undefined;
+    var h = std.crypto.hash.Md5.init(.{});
+    h.update(password);
+    h.update(user_name);
+    h.final(&inner);
+    var inner_hex: [32]u8 = undefined;
+    _ = std.fmt.bufPrint(&inner_hex, "{x}", .{&inner}) catch unreachable;
+    var outer: [16]u8 = undefined;
+    h = std.crypto.hash.Md5.init(.{});
+    h.update(&inner_hex);
+    h.update(salt);
+    h.final(&outer);
+    var msg: [41]u8 = undefined;
+    @memcpy(msg[0..5], "p\x00\x00\x00\x28");
+    _ = std.fmt.bufPrint(msg[5..40], "md5{x}", .{&outer}) catch unreachable;
+    msg[40] = 0;
+    return msg;
+}
+
+test "md5: the user is the startup parameter named user, wherever it stands, and the password counts as used" {
+    const params = [_]wire.StartupParam{ .{ .name = "database", .value = "other" }, .{ .name = "user", .value = "alice" } };
+    var s = Startup.init(testing.allocator, .{ .params = &params, .password = "pw" });
+    defer s.deinit();
+    var buf: [256]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    try testing.expect(!s.used_password);
+    _ = try drive(&s, comptime tmsg('R', "\x00\x00\x00\x05\x01\x02\x03\x04"), &w);
+    try testing.expectEqualSlices(u8, &expectedMd5Message("pw", "alice", "\x01\x02\x03\x04"), w.buffered());
+    try testing.expect(s.used_password);
+
+    // The recorded md5 login likewise.
+    var rbuf: [64]u8 = undefined;
+    var r = try replayAuth(@embedFile("testdata/session_md5.bin"), &rbuf);
+    defer r.s.deinit();
+    try testing.expect(r.s.used_password);
+}
+
+test "GSS and SSPI are refused by policy first, and named unsupported only when allowed" {
+    const r7 = comptime tmsg('R', "\x00\x00\x00\x07"); // AuthenticationGSS
+    const r9 = comptime tmsg('R', "\x00\x00\x00\x09"); // AuthenticationSSPI
+    const Case = struct { allowed: Methods, msg: []const u8, want: Error };
+    const cases = [_]Case{
+        .{ .allowed = .initOne(.password), .msg = r7, .want = error.AuthMethodNotAllowed },
+        .{ .allowed = .initOne(.password), .msg = r9, .want = error.AuthMethodNotAllowed },
+        .{ .allowed = .initOne(.gss), .msg = r7, .want = error.AuthMethodUnsupported },
+        .{ .allowed = .initOne(.gss), .msg = r9, .want = error.AuthMethodNotAllowed },
+        .{ .allowed = .initOne(.sspi), .msg = r7, .want = error.AuthMethodNotAllowed },
+        .{ .allowed = .initOne(.sspi), .msg = r9, .want = error.AuthMethodUnsupported },
+    };
+    var buf: [128]u8 = undefined;
+    for (cases) |c| {
+        var s = Startup.init(testing.allocator, .{ .params = &user_params, .password = "x", .allowed = c.allowed });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        try testing.expectError(c.want, drive(&s, c.msg, &w));
+    }
+}
+
+test "the SCRAM client nonce is drawn from the random source" {
+    const offer = comptime tmsg('R', "\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00");
+    var nonces: [2][scram.nonce_len]u8 = undefined;
+    for (&nonces) |*n| {
+        var s = Startup.init(testing.allocator, .{ .params = &user_params, .password = "x", .io = testing.io });
+        defer s.deinit();
+        var buf: [256]u8 = undefined;
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        w = .fixed(&buf);
+        _ = try drive(&s, offer, &w);
+        // SASLInitialResponse ends with the client-first-message "n,,n=,r=<nonce>".
+        const out = w.buffered();
+        n.* = out[out.len - scram.nonce_len ..][0..scram.nonce_len].*;
+        try testing.expect(std.mem.endsWith(u8, out[0 .. out.len - scram.nonce_len], "n,,n=,r="));
+        for (n) |ch| try testing.expect(std.ascii.isAlphanumeric(ch) or ch == '+' or ch == '/');
+    }
+    // Two draws of 18 random bytes do not coincide.
+    try testing.expect(!std.mem.eql(u8, &nonces[0], &nonces[1]));
+}
+
+test "a server's SCRAM nonce too long for the client-final buffer is refused as too large, not as a violation" {
+    const pad: [480]u8 = @splat('A');
+    const stream = comptime tmsg('R', "\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00") ++ tmsg('R', "\x00\x00\x00\x0br=nonce" ++ pad ++ ",s=c2FsdA==,i=1");
+    var s = Startup.init(testing.allocator, .{ .params = &user_params, .password = "x", .test_nonce = "nonce" });
+    defer s.deinit();
+    var buf: [1024]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    try testing.expectError(error.TooLarge, drive(&s, stream, &w));
+}
+
+test "a startup ErrorResponse keeps the non-localized severity, the detail and the hint" {
+    var buf: [256]u8 = undefined;
+    {
+        // S may be translated; V (PostgreSQL 9.6+) never is, and is the one kept.
+        var s = Startup.init(testing.allocator, .{ .params = &user_params });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        try testing.expectError(error.ServerError, drive(&s, comptime tmsg('E', "SCHYBA\x00VERROR\x00C23505\x00Mduplicate\x00Ddetail text\x00Hhint text\x00\x00"), &w));
+        const e = s.serverError().?;
+        try testing.expectEqualStrings("ERROR", e.severity);
+        try testing.expectEqualStrings("23505", e.code);
+        try testing.expectEqualStrings("duplicate", e.message);
+        try testing.expectEqualStrings("detail text", e.detail.?);
+        try testing.expectEqualStrings("hint text", e.hint.?);
+    }
+    {
+        // Without V, S.
+        var s = Startup.init(testing.allocator, .{ .params = &user_params });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        try testing.expectError(error.ServerError, drive(&s, comptime tmsg('E', "SFATAL\x00Mm\x00\x00"), &w));
+        try testing.expectEqualStrings("FATAL", s.serverError().?.severity);
+    }
+}
+
+test "keeping an error never leaks, on failure, on success or when one replaces another" {
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator, bytes: []const u8) !void {
+            var s = Startup.init(gpa, .{ .params = &user_params });
+            defer s.deinit();
+            var buf: [128]u8 = undefined;
+            var w: Writer = .fixed(&buf);
+            try s.begin(&w);
+            _ = drive(&s, bytes, &w) catch |e| switch (e) {
+                error.ServerError => {},
+                else => return e,
+            };
+        }
+    }.run, .{comptime tmsg('E', "SERROR\x00C23505\x00Mduplicate\x00Ddetail\x00Hhint\x00\x00")});
+
+    // A second error replaces the first (a state that handle() never reaches
+    // twice, so keepError is called directly).
+    var s = Startup.init(testing.allocator, .{ .params = &user_params });
+    defer s.deinit();
+    try s.keepError(.{ .bytes = "SERROR\x00C1\x00Ma\x00Dd\x00Hh\x00" });
+    try s.keepError(.{ .bytes = "SFATAL\x00C2\x00Mb\x00Dd2\x00Hh2\x00" });
+    try testing.expectEqualStrings("b", s.serverError().?.message);
+}

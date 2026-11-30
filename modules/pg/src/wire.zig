@@ -989,3 +989,76 @@ test "every truncation of a valid message is refused, and arbitrary payloads nev
     // The loop must actually reach the iterators, not only the error paths.
     try testing.expect(decoded_count > 1000);
 }
+
+test "every NUL-terminated string an encoder takes is refused with an embedded NUL" {
+    var buf: [256]u8 = undefined;
+    const bad = "a\x00b";
+    try testing.expectError(error.EmbeddedNul, encodeOne(&buf, writeStartup, .{ ProtocolVersion.v3_0, &[_]StartupParam{ .{ .name = "user", .value = "u" }, .{ .name = bad, .value = "x" } } }));
+    try testing.expectError(error.EmbeddedNul, encodeOne(&buf, writeParse, .{ bad, "select 1", &[_]u32{} }));
+    try testing.expectError(error.EmbeddedNul, encodeOne(&buf, writeParse, .{ "s", bad, &[_]u32{} }));
+    try testing.expectError(error.EmbeddedNul, bindLen(bad, "s", &.{}, &.{}, &.{}));
+    try testing.expectError(error.EmbeddedNul, bindLen("p", bad, &.{}, &.{}, &.{}));
+    try testing.expectError(error.EmbeddedNul, encodeOne(&buf, writeDescribe, .{ Target.statement, bad }));
+    try testing.expectError(error.EmbeddedNul, encodeOne(&buf, writeClose, .{ Target.portal, bad }));
+    try testing.expectError(error.EmbeddedNul, encodeOne(&buf, writeExecute, .{ bad, @as(u32, 0) }));
+    try testing.expectError(error.EmbeddedNul, encodeOne(&buf, writePassword, .{bad}));
+    try testing.expectError(error.EmbeddedNul, encodeOne(&buf, writeSaslInitialResponse, .{ bad, null }));
+    try testing.expectError(error.EmbeddedNul, encodeOne(&buf, writeCopyFail, .{bad}));
+}
+
+test "the count fields hold at most 65535 entries; Execute's row limit is an Int32" {
+    // Parse: Int16 number of parameter data types.
+    const types = try testing.allocator.alloc(u32, 65536);
+    defer testing.allocator.free(types);
+    @memset(types, 0);
+    var tiny: [8]u8 = undefined;
+    try testing.expectError(error.TooLarge, encodeOne(&tiny, writeParse, .{ "", "", types }));
+
+    // Bind: Int16 counts for the parameter formats, the parameters and the result formats.
+    const params = try testing.allocator.alloc(?[]const u8, 65536);
+    defer testing.allocator.free(params);
+    @memset(params, null);
+    const formats: [65536]Format = @splat(.text);
+    try testing.expectError(error.TooLarge, bindLen("", "", &.{}, params, &.{}));
+    try testing.expectError(error.TooLarge, bindLen("", "", &formats, &.{}, &.{}));
+    try testing.expectError(error.TooLarge, bindLen("", "", &.{}, &.{}, &formats));
+    // 65535 is the largest count the field can say: portal NUL, statement NUL,
+    // Int16 + Int16 + Int16 counts, and one Int32 length (-1, NULL) per parameter.
+    try testing.expectEqual(@as(usize, 1 + 1 + 2 + 2 + 2 + 4 * 65535), try bindLen("", "", &.{}, params[0..65535], &.{}));
+    try testing.expectEqual(@as(usize, 1 + 1 + 2 + 2 + 2 + 2 * 65535), try bindLen("", "", &.{}, &.{}, formats[0..65535]));
+
+    // Execute: Int32 maximum number of rows; the largest Int32 is fine.
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualSlices(u8, tmsg('E', "\x00\x7f\xff\xff\xff"), try encodeOne(&buf, writeExecute, .{ "", @as(u32, 0x7fff_ffff) }));
+}
+
+test "backend decoding: authentication codes, long cancel keys, binary overall format, function result bounds" {
+    // Protocol documentation: 2 Kerberos, 7 GSS, 8 GSS continue, 9 SSPI.
+    try testing.expectEqual(Backend{ .authentication = .kerberos_v5 }, try decodeBytes(tmsg('R', "\x00\x00\x00\x02")));
+    try testing.expectEqual(Backend{ .authentication = .gss }, try decodeBytes(tmsg('R', "\x00\x00\x00\x07")));
+    try testing.expectEqualStrings("tok", (try decodeBytes(tmsg('R', "\x00\x00\x00\x08tok"))).authentication.gss_continue);
+    try testing.expectEqual(Backend{ .authentication = .sspi }, try decodeBytes(tmsg('R', "\x00\x00\x00\x09")));
+
+    // Protocol 3.2: a cancel key of up to 256 bytes.
+    const key256 = tmsg('K', &("\x00\x00\x00\x01".* ++ @as([256]u8, @splat('k'))));
+    try testing.expectEqual(@as(usize, 256), (try decodeBytes(key256)).backend_key_data.key.len);
+
+    // CopyInResponse: Int8 overall format, 1 = binary (and the column formats follow).
+    const copy = (try decodeBytes(tmsg('G', "\x01\x00\x01\x00\x01"))).copy_in_response;
+    try testing.expectEqual(Format.binary, copy.format);
+    try testing.expectEqual(Format.binary, copy.columnFormat(0));
+
+    // FunctionCallResponse: the length is -1 (NULL) or non-negative; -2 is neither.
+    try testing.expectError(error.MalformedMessage, decodeBytes(tmsg('V', "\xff\xff\xff\xfe")));
+}
+
+test "the validated string lists and field lists hold exactly their entries" {
+    // The mechanisms offered: each one NUL-terminated, the list's own terminator not part of it.
+    const sasl = (try decodeBytes(tmsg('R', "\x00\x00\x00\x0aSCRAM-SHA-256-PLUS\x00SCRAM-SHA-256\x00\x00"))).authentication.sasl;
+    try testing.expectEqualStrings("SCRAM-SHA-256-PLUS\x00SCRAM-SHA-256\x00", sasl.bytes);
+    try testing.expectEqual(@as(usize, 2), sasl.count);
+    // The fields of an error: (code, string) pairs, the terminating zero byte not part of them.
+    const e = (try decodeBytes(tmsg('E', "SERROR\x00C42P01\x00\x00"))).error_response;
+    try testing.expectEqualStrings("SERROR\x00C42P01\x00", e.bytes);
+    try testing.expectEqual(@as(usize, 0), (try decodeBytes(tmsg('N', "\x00"))).notice_response.bytes.len);
+}

@@ -267,3 +267,61 @@ test "the pinned libpq's verify-full verdicts against a real TLS server are ours
     }
     try testing.expect(n >= 100);
 }
+
+test "an IP host with an iPAddress entry never falls back to the commonName, even when the CN spells the host" {
+    // libpq: if the host is an IP address and the SANs hold iPAddress entries, the CN is ignored.
+    // ip_san_name_cn (SAN IP 10.0.0.1) with its CN, "name.example.com", replaced in place by an
+    // IPv6 literal of the same length; the signature no longer verifies, which does not matter here.
+    const der = fixture("ip_san_name_cn");
+    const cn = "11:2:3:4:5:6:7:8";
+    var buf: [1024]u8 = undefined;
+    @memcpy(buf[0..der.len], der);
+    const at = std.mem.indexOf(u8, buf[0..der.len], "name.example.com").?;
+    @memcpy(buf[at..][0..cn.len], cn);
+    const patched = buf[0..der.len];
+    try verify(patched, "10.0.0.1");
+    try testing.expectError(error.HostNameMismatch, verify(patched, cn));
+}
+
+test "an IPv6 host is compared byte for byte with a 16-byte iPAddress" {
+    const c = fixture("san_ip");
+    try testing.expectError(error.HostNameMismatch, verify(c, "::2"));
+    try testing.expectError(error.HostNameMismatch, verify(c, "2001:db8::1"));
+    // An iPAddress of 16 bytes ::1, and one of 4 bytes 127.0.0.1, against hosts of the other family.
+    const v6_loopback = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01";
+    try testing.expect(try ipMatches(v6_loopback, "::1"));
+    try testing.expect(!try ipMatches(v6_loopback, "::2"));
+    try testing.expect(!try ipMatches(v6_loopback, "127.0.0.1"));
+    try testing.expect(try ipMatches("\x7f\x00\x00\x01", "127.0.0.1"));
+}
+
+test "an iPAddress of neither 4 nor 16 bytes is an error, as in libpq" {
+    for ([_][]const u8{ "", "\x01", "\x01\x02\x03", "\x01\x02\x03\x04\x05", "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" }) |bad| {
+        try testing.expectError(error.CertificateIpInvalidLength, ipMatches(bad, "1.2.3.4"));
+    }
+}
+
+test "a name with an embedded NUL is an error, whatever it would match" {
+    // libpq: "SSL certificate's name contains embedded null".
+    try testing.expectError(error.CertificateNameHasNul, nameMatches("db.example.com\x00.evil.test", "db.example.com"));
+    try testing.expectError(error.CertificateNameHasNul, nameMatches("\x00", "x"));
+    try testing.expect(try nameMatches("db.example.com", "db.example.com"));
+}
+
+test "wildcards: a leading '*.' and at least one more character; other patterns are exact names only" {
+    // libpq's wildcard rule: "*." then a rest, the host matching it after exactly one label.
+    try testing.expect(!wildcardMatches("*.", "x."));
+    try testing.expect(!wildcardMatches("*", "x"));
+    try testing.expect(!wildcardMatches("", "x"));
+    try testing.expect(wildcardMatches("*.a", "x.a")); // no minimum label count after the star
+    try testing.expect(try nameMatches("*.example.com", "db.example.com"));
+    // Without the star, or without the dot after it, the pattern is not a wildcard.
+    try testing.expect(!try nameMatches("y.a", "x.a"));
+    try testing.expect(!try nameMatches("*x.b", "yx.b"));
+}
+
+test "inet_aton: an upper-case 0X prefix, and 255 in any part" {
+    try testing.expectEqual(@as(?[4]u8, .{ 127, 0, 0, 1 }), inetAton("0X7f.0.0.1"));
+    try testing.expectEqual(@as(?[4]u8, .{ 255, 1, 1, 1 }), inetAton("255.1.1.1"));
+    try testing.expectEqual(@as(?[4]u8, .{ 255, 0, 0, 1 }), inetAton("255.1"));
+}

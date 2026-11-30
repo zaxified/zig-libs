@@ -12,7 +12,8 @@
 //!
 //! A server is not trusted: its nonce must extend ours, the salt must decode,
 //! the iteration count is capped (a hostile server could otherwise ask for any
-//! amount of PBKDF2 work), unknown mandatory extensions are refused, and the
+//! amount of PBKDF2 work), any attribute past the expected ones is refused (as
+//! libpq refuses it), and the
 //! server signature is compared in constant time. Secrets (the salted
 //! password, the keys) are wiped when they are no longer needed.
 //!
@@ -156,7 +157,7 @@ pub const Client = struct {
         c.state = .failed; // until this succeeds
         if (server_first.len > max_server_first_len) return error.MalformedServerMessage;
 
-        // r=<nonce>,s=<salt>,i=<count>[,extensions] — in this order (RFC 5802 §7).
+        // r=<nonce>,s=<salt>,i=<count> — in this order (RFC 5802 §7).
         var it = std.mem.splitScalar(u8, server_first, ',');
         const first = it.next() orelse return error.MalformedServerMessage;
         // A leading m= is a mandatory extension we do not know (§5.1).
@@ -164,10 +165,9 @@ pub const Client = struct {
         const nonce = try attr(first, 'r');
         const salt_b64 = try attr(it.next() orelse return error.MalformedServerMessage, 's');
         const iter_str = try attr(it.next() orelse return error.MalformedServerMessage, 'i');
-        // Anything after must be an optional extension: a letter, '=', a value.
-        while (it.next()) |ext| {
-            if (ext.len < 2 or ext[1] != '=' or !std.ascii.isAlphabetic(ext[0])) return error.MalformedServerMessage;
-        }
+        // Nothing after the count: libpq refuses any extension ("garbage at
+        // end of server-first-message"), and PostgreSQL sends none.
+        if (it.next() != null) return error.MalformedServerMessage;
 
         const ours = c.clientNonce();
         if (nonce.len <= ours.len or !std.mem.startsWith(u8, nonce, ours)) return error.NonceMismatch;
@@ -233,9 +233,8 @@ pub const Client = struct {
         if (std.mem.startsWith(u8, server_final, "e=")) return error.ServerRejected;
         var it = std.mem.splitScalar(u8, server_final, ',');
         const v = try attr(it.next() orelse return error.MalformedServerMessage, 'v');
-        while (it.next()) |ext| {
-            if (ext.len < 2 or ext[1] != '=' or !std.ascii.isAlphabetic(ext[0])) return error.MalformedServerMessage;
-        }
+        // Nothing after the verifier, as libpq refuses it.
+        if (it.next() != null) return error.MalformedServerMessage;
         var got: [key_len]u8 = undefined;
         const n = b64.Decoder.calcSizeForSlice(v) catch return error.MalformedServerMessage;
         if (n != key_len) return error.MalformedServerMessage;
@@ -276,7 +275,9 @@ pub fn tlsServerEndPoint(cert_der: []const u8, out: *[max_cbind_len]u8) EndPoint
     if (cert.tag != 0x30 or cert.end != cert_der.len) return error.MalformedCertificate;
     const tbs = try tlv(cert_der, cert.start);
     const alg = try tlv(cert_der, tbs.end);
-    if (alg.tag != 0x30 or alg.end > cert.end) return error.MalformedCertificate;
+    // A signatureValue must follow (a mutation-run finding: a certificate
+    // ending after its algorithm was hashed).
+    if (alg.tag != 0x30 or alg.end >= cert.end) return error.MalformedCertificate;
     const oid = try tlv(cert_der, alg.start);
     if (oid.tag != 0x06 or oid.end > alg.end) return error.MalformedCertificate;
     const id = cert_der[oid.start..oid.end];
@@ -516,4 +517,269 @@ test "tlsServerEndPoint: the hash of the certificate's signature algorithm; a ma
         junk[0] = 0x30;
         _ = tlsServerEndPoint(junk[0..prng.random().uintAtMost(usize, junk.len)], &out) catch {};
     }
+}
+
+test "the client nonce: printable ASCII without a comma (RFC 5802 §5.1), at most 64 characters" {
+    const longest: [64]u8 = @splat('n');
+    _ = try Client.init("", &longest);
+    const too_long: [65]u8 = @splat('n');
+    try testing.expectError(error.InvalidState, Client.init("", &too_long));
+    // printable = %x21-2B / %x2D-7E: both ends are allowed, space and DEL are not.
+    _ = try Client.init("", "!~");
+    try testing.expectError(error.InvalidState, Client.init("", "a b"));
+    try testing.expectError(error.InvalidState, Client.init("", "a\x7f"));
+}
+
+test "channel-binding data up to a SHA-512 hash (64 bytes), not beyond" {
+    const hash64: [64]u8 = @splat(0x5a);
+    var c = try Client.initBound("", "nonce", .{ .tls_server_end_point = &hash64 });
+    try testing.expect(c.channelBound());
+    var out: [512]u8 = undefined;
+    // c= is the base64 of the GS2 header and the 64 hash bytes: 24 + 64 = 88 bytes, 120 characters.
+    const final = try c.clientFinal("r=nonceS,s=c2FsdA==,i=1", "pw", .{}, &out);
+    try testing.expect(std.mem.startsWith(u8, final, "c=cD10bHMtc2VydmVyLWVuZC1wb2ludCws"));
+    try testing.expectEqual(@as(?usize, 2 + 120), std.mem.indexOfScalar(u8, final, ','));
+    const hash65: [65]u8 = @splat(0x5a);
+    try testing.expectError(error.InvalidState, Client.initBound("", "nonce", .{ .tls_server_end_point = &hash65 }));
+}
+
+test "clientFirst fills exactly the buffer it needs, and says when there is less" {
+    const c = try Client.init("", "nonce");
+    var exact: [13]u8 = undefined; // "n,,n=,r=nonce"
+    try testing.expectEqualStrings("n,,n=,r=nonce", try c.clientFirst(&exact));
+    var short: [12]u8 = undefined;
+    try testing.expectError(error.NoSpaceLeft, c.clientFirst(&short));
+}
+
+test "an exchange that failed cannot be continued, in either step" {
+    var buf: [256]u8 = undefined;
+    {
+        var c = try Client.init("user", rfc_nonce);
+        try testing.expectError(error.MalformedServerMessage, c.clientFinal("garbage", "pencil", .{}, &buf));
+        // Even with the right server-first now.
+        try testing.expectError(error.InvalidState, c.clientFinal(rfc_server_first, "pencil", .{}, &buf));
+    }
+    {
+        var c = try Client.init("user", rfc_nonce);
+        _ = try c.clientFinal(rfc_server_first, "pencil", .{}, &buf);
+        try testing.expectError(error.ServerSignatureMismatch, c.verifyServerFinal("v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="));
+        // The server's real signature is no second chance.
+        try testing.expectError(error.InvalidState, c.verifyServerFinal(rfc_server_final));
+        try testing.expect(!c.verified());
+    }
+}
+
+test "server-first: size limits, the nonce's character range, salt size, iteration bounds" {
+    var buf: [256]u8 = undefined;
+    var msg: [1100]u8 = undefined;
+    // At most 1024 bytes in all (the server's part of the nonce pads it).
+    {
+        var big: [2048]u8 = undefined;
+        const tail = ",s=c2FsdA==,i=1";
+        for ([_]struct { len: usize, ok: bool }{ .{ .len = 1024, .ok = true }, .{ .len = 1025, .ok = false } }) |case| {
+            const head = "r=" ++ rfc_nonce;
+            @memcpy(msg[0..head.len], head);
+            @memset(msg[head.len .. case.len - tail.len], 'A');
+            @memcpy(msg[case.len - tail.len .. case.len], tail);
+            var c = try Client.init("user", rfc_nonce);
+            if (case.ok) {
+                _ = try c.clientFinal(msg[0..case.len], "pencil", .{}, &big);
+            } else {
+                try testing.expectError(error.MalformedServerMessage, c.clientFinal(msg[0..case.len], "pencil", .{}, &big));
+            }
+        }
+    }
+    // The server's part of the nonce: printable ASCII; both ends of the range are allowed.
+    {
+        var c = try Client.init("user", rfc_nonce);
+        const final = try c.clientFinal("r=rOprNGfwEbeRWgbNEkqO!~,s=c2FsdA==,i=1", "pencil", .{}, &buf);
+        try testing.expect(std.mem.startsWith(u8, final, "c=biws,r=rOprNGfwEbeRWgbNEkqO!~,p="));
+    }
+    for ([_][]const u8{ "r=rOprNGfwEbeRWgbNEkqO \x20,s=c2FsdA==,i=1", "r=rOprNGfwEbeRWgbNEkqO\x7f,s=c2FsdA==,i=1" }) |bad| {
+        var c = try Client.init("user", rfc_nonce);
+        try testing.expectError(error.MalformedServerMessage, c.clientFinal(bad, "pencil", .{}, &buf));
+    }
+    // The salt: at most 128 bytes (172 base64 characters with padding).
+    var salt128: [172]u8 = @splat('A');
+    salt128[171] = '=';
+    const salt129: [172]u8 = @splat('A');
+    {
+        var c = try Client.init("user", rfc_nonce);
+        _ = try c.clientFinal(try std.fmt.bufPrint(&msg, "r={s}x,s={s},i=1", .{ rfc_nonce, &salt128 }), "pencil", .{}, &buf);
+        var d = try Client.init("user", rfc_nonce);
+        try testing.expectError(error.MalformedServerMessage, d.clientFinal(try std.fmt.bufPrint(&msg, "r={s}x,s={s},i=1", .{ rfc_nonce, &salt129 }), "pencil", .{}, &buf));
+    }
+    // The iteration count: an empty or signed one is malformed; the cap itself is allowed.
+    for ([_][]const u8{ "r=rOprNGfwEbeRWgbNEkqOx,s=c2FsdA==,i=", "r=rOprNGfwEbeRWgbNEkqOx,s=c2FsdA==,i=+1" }) |bad| {
+        var c = try Client.init("user", rfc_nonce);
+        try testing.expectError(error.MalformedServerMessage, c.clientFinal(bad, "pencil", .{}, &buf));
+    }
+    {
+        var c = try Client.init("user", rfc_nonce);
+        _ = try c.clientFinal("r=rOprNGfwEbeRWgbNEkqOx,s=c2FsdA==,i=2", "pencil", .{ .max_iterations = 2 }, &buf);
+        var d = try Client.init("user", rfc_nonce);
+        try testing.expectError(error.IterationCountRefused, d.clientFinal("r=rOprNGfwEbeRWgbNEkqOx,s=c2FsdA==,i=3", "pencil", .{ .max_iterations = 2 }, &buf));
+    }
+    // An attribute is "<letter>=<value>": the '=' is required (here "rr…" is not "r=…").
+    {
+        var c = try Client.init("user", rfc_nonce);
+        try testing.expectError(error.MalformedServerMessage, c.clientFinal("rrOprNGfwEbeRWgbNEkqOx,s=c2FsdA==,i=1", "pencil", .{}, &buf));
+    }
+}
+
+test "nothing may follow the iteration count or the verifier, as libpq refuses it" {
+    var buf: [256]u8 = undefined;
+    // libpq: "garbage at end of server-first-message" / "…server-final-message",
+    // whatever the trailing attribute looks like (RFC 5802 would allow an
+    // extension; PostgreSQL sends none).
+    for ([_][]const u8{ ",x=1", ",x=", ",ab", ",1=x", "," }) |ext| {
+        var c = try Client.init("user", rfc_nonce);
+        var first: [128]u8 = undefined;
+        try testing.expectError(error.MalformedServerMessage, c.clientFinal(try std.fmt.bufPrint(&first, "{s}{s}", .{ rfc_server_first, ext }), "pencil", .{}, &buf));
+        var d = try Client.init("user", rfc_nonce);
+        _ = try d.clientFinal(rfc_server_first, "pencil", .{}, &buf);
+        var last: [128]u8 = undefined;
+        try testing.expectError(error.MalformedServerMessage, d.verifyServerFinal(try std.fmt.bufPrint(&last, "{s}{s}", .{ rfc_server_final, ext })));
+    }
+}
+
+test "the verifier must be exactly a SHA-256 value (32 bytes)" {
+    var buf: [256]u8 = undefined;
+    const short = "v=AAAA"; // 3 bytes
+    const long_v: [44]u8 = @splat('A'); // 33 bytes
+    const long = "v=" ++ long_v;
+    for ([_][]const u8{ short, long }) |final| {
+        var c = try Client.init("user", rfc_nonce);
+        _ = try c.clientFinal(rfc_server_first, "pencil", .{}, &buf);
+        try testing.expectError(error.MalformedServerMessage, c.verifyServerFinal(final));
+    }
+}
+
+/// An X.509 certificate with the given signature algorithm OID content bytes and
+/// nothing else of substance: SEQUENCE { SEQUENCE {}, SEQUENCE { OID }, BIT STRING },
+/// which is all `tlsServerEndPoint` reads (RFC 5280 §4.1).
+fn syntheticCert(buf: []u8, oid: []const u8) []const u8 {
+    const alg_len = 2 + oid.len;
+    const content = 2 + (2 + alg_len) + 3;
+    const parts = [_][]const u8{ &.{ 0x30, @intCast(content) }, "\x30\x00", &.{ 0x30, @intCast(alg_len), 0x06, @intCast(oid.len) }, oid, "\x03\x01\x00" };
+    var n: usize = 0;
+    for (parts) |p| {
+        @memcpy(buf[n..][0..p.len], p);
+        n += p.len;
+    }
+    return buf[0..n];
+}
+
+test "tlsServerEndPoint: every signature algorithm maps to its hash (RFC 5929 §4.1; MD5, SHA-1 and DSA-SHA1 use SHA-256)" {
+    const sha2 = std.crypto.hash.sha2;
+    // OIDs as PKIX registers them (RFC 3279, 4055, 5758), content octets only.
+    const rows = [_]struct { oid: []const u8, hash_len: usize }{
+        .{ .oid = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x04", .hash_len = 32 }, // md5WithRSAEncryption
+        .{ .oid = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x05", .hash_len = 32 }, // sha1WithRSAEncryption
+        .{ .oid = "\x2a\x86\x48\xce\x3d\x04\x01", .hash_len = 32 }, // ecdsa-with-SHA1
+        .{ .oid = "\x2a\x86\x48\xce\x38\x04\x03", .hash_len = 32 }, // dsa-with-sha1
+        .{ .oid = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0e", .hash_len = 28 }, // sha224WithRSAEncryption
+        .{ .oid = "\x2a\x86\x48\xce\x3d\x04\x03\x01", .hash_len = 28 }, // ecdsa-with-SHA224
+        .{ .oid = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b", .hash_len = 32 }, // sha256WithRSAEncryption
+        .{ .oid = "\x2a\x86\x48\xce\x3d\x04\x03\x02", .hash_len = 32 }, // ecdsa-with-SHA256
+        .{ .oid = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0c", .hash_len = 48 }, // sha384WithRSAEncryption
+        .{ .oid = "\x2a\x86\x48\xce\x3d\x04\x03\x03", .hash_len = 48 }, // ecdsa-with-SHA384
+        .{ .oid = "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0d", .hash_len = 64 }, // sha512WithRSAEncryption
+        .{ .oid = "\x2a\x86\x48\xce\x3d\x04\x03\x04", .hash_len = 64 }, // ecdsa-with-SHA512
+    };
+    for (rows) |row| {
+        var cert_buf: [64]u8 = undefined;
+        const cert = syntheticCert(&cert_buf, row.oid);
+        var want: [64]u8 = undefined;
+        switch (row.hash_len) {
+            28 => sha2.Sha224.hash(cert, want[0..28], .{}),
+            32 => sha2.Sha256.hash(cert, want[0..32], .{}),
+            48 => sha2.Sha384.hash(cert, want[0..48], .{}),
+            64 => sha2.Sha512.hash(cert, want[0..64], .{}),
+            else => unreachable,
+        }
+        var out: [max_cbind_len]u8 = undefined;
+        try testing.expectEqualSlices(u8, want[0..row.hash_len], try tlsServerEndPoint(cert, &out));
+    }
+    // Ed25519 (1.3.101.112) has no single hash.
+    var cert_buf: [64]u8 = undefined;
+    var out: [max_cbind_len]u8 = undefined;
+    try testing.expectError(error.UnsupportedSignatureAlgorithm, tlsServerEndPoint(syntheticCert(&cert_buf, "\x2b\x65\x70"), &out));
+}
+
+test "tlsServerEndPoint refuses a certificate whose outer structure is not DER" {
+    var out: [max_cbind_len]u8 = undefined;
+    const ecdsa_sha256 = "\x2a\x86\x48\xce\x3d\x04\x03\x02";
+    var buf: [64]u8 = undefined;
+    const good = syntheticCert(&buf, ecdsa_sha256);
+    _ = try tlsServerEndPoint(good, &out);
+    var work: [64]u8 = undefined;
+    // Layout: 30 LL | 30 00 | 30 0A 06 08 <8 bytes> | 03 01 00 (offsets 0, 2, 4, 6, 16).
+    const alg_at = 4;
+    const oid_at = 6;
+
+    @memcpy(work[0..good.len], good);
+    work[0] = 0x31; // the certificate is not a SEQUENCE
+    try testing.expectError(error.MalformedCertificate, tlsServerEndPoint(work[0..good.len], &out));
+
+    @memcpy(work[0..good.len], good);
+    work[good.len] = 0; // bytes after the certificate
+    try testing.expectError(error.MalformedCertificate, tlsServerEndPoint(work[0 .. good.len + 1], &out));
+
+    @memcpy(work[0..good.len], good);
+    work[alg_at] = 0x31; // the algorithm is not a SEQUENCE
+    try testing.expectError(error.MalformedCertificate, tlsServerEndPoint(work[0..good.len], &out));
+
+    @memcpy(work[0..good.len], good);
+    work[oid_at] = 0x07; // the algorithm's first element is not an OBJECT IDENTIFIER
+    try testing.expectError(error.MalformedCertificate, tlsServerEndPoint(work[0..good.len], &out));
+
+    @memcpy(work[0..good.len], good);
+    work[alg_at + 1] = 5; // the OID reaches past the algorithm SEQUENCE that holds it
+    try testing.expectError(error.MalformedCertificate, tlsServerEndPoint(work[0..good.len], &out));
+
+    // Lengths: BER's indefinite form (0x80) and more than four length octets are not DER.
+    const bad_oids = [_][]const u8{ "\x06\x80", "\x06\x85\x00\x00\x00\x00\x00" };
+    for (bad_oids) |oid_tlv| {
+        const content = 2 + (2 + oid_tlv.len) + 3;
+        const hdr = [_]u8{ 0x30, @intCast(content), 0x30, 0x00, 0x30, @intCast(oid_tlv.len) };
+        @memcpy(work[0..hdr.len], &hdr);
+        @memcpy(work[hdr.len..][0..oid_tlv.len], oid_tlv);
+        @memcpy(work[hdr.len + oid_tlv.len ..][0..3], "\x03\x01\x00");
+        try testing.expectError(error.MalformedCertificate, tlsServerEndPoint(work[0 .. hdr.len + oid_tlv.len + 3], &out));
+    }
+}
+
+test "tlsServerEndPoint: a certificate over 16 MiB carries its length in four octets" {
+    // tbsCertificate of 16 MiB (zeros under a SEQUENCE header), then the algorithm and the signature.
+    const tbs_content: usize = 1 << 24;
+    const alg = "\x30\x0a\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02"; // ecdsa-with-SHA256
+    const sig = "\x03\x01\x00";
+    const content = (6 + tbs_content) + alg.len + sig.len;
+    const cert = try testing.allocator.alloc(u8, 6 + content);
+    defer testing.allocator.free(cert);
+    @memset(cert, 0);
+    cert[0] = 0x30;
+    cert[1] = 0x84;
+    std.mem.writeInt(u32, cert[2..6], @intCast(content), .big);
+    cert[6] = 0x30;
+    cert[7] = 0x84;
+    std.mem.writeInt(u32, cert[8..12], @intCast(tbs_content), .big);
+    @memcpy(cert[12 + tbs_content ..][0..alg.len], alg);
+    @memcpy(cert[12 + tbs_content + alg.len ..][0..sig.len], sig);
+    var want: [32]u8 = undefined;
+    Sha256.hash(cert, &want, .{});
+    var out: [max_cbind_len]u8 = undefined;
+    try testing.expectEqualSlices(u8, &want, try tlsServerEndPoint(cert, &out));
+}
+
+test "tlsServerEndPoint: a certificate must carry a signatureValue after its algorithm" {
+    var out: [max_cbind_len]u8 = undefined;
+    // SEQUENCE { tbs SEQUENCE {}, SEQUENCE { sha256WithRSAEncryption } }: no signatureValue.
+    const alg = "\x30\x0b\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b";
+    const no_sig = "\x30\x0f" ++ "\x30\x00" ++ alg;
+    try testing.expectError(error.MalformedCertificate, tlsServerEndPoint(no_sig, &out));
+    // With a (short) BIT STRING after it the structure is whole: SHA-256.
+    const with_sig = "\x30\x13" ++ "\x30\x00" ++ alg ++ "\x03\x02\x00\x00";
+    try testing.expectEqual(@as(usize, 32), (try tlsServerEndPoint(with_sig, &out)).len);
 }

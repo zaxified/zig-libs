@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — **BEHAVIOURAL, not breaking:** SCRAM refuses any attribute after the
+  iteration count and after the server's verifier, as libpq does (it accepted RFC 5802
+  extensions before; PostgreSQL sends none); `scram.tlsServerEndPoint` refuses a certificate
+  without a signatureValue. Tests for the whole-module mutation run.
+
 - **2026-11-30** — Review fixes.
   - verify-full's commonName fallback now takes the FIRST commonName, as libpq does (std's
     `commonName` gave the last); a two-CN certificate joins the live differential.
