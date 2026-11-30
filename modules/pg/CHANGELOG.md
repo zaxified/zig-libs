@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — Connection strings (`conninfo.parse`): the `keyword=value` and
+  `postgresql://` URI forms, as `PQconninfoParse` reads them, with the keyword set taken from the
+  pinned libpq's option table. It covers multi-host URIs, IPv6, percent-decoding rules,
+  `ssl=true`, `requiressl`, and `isConnectionString`.
+  - Checked differentially against the pinned libpq through a new `pgoracle conninfo` command:
+    3,087 deterministic inputs (hand cases and seeded strings from both grammars), 0
+    differences. libpq's verdicts are recorded in `testdata/conninfo_libpq.txt` and replayed by
+    the hermetic suite.
+  - `PQconninfoParse`/`PQconninfoFree` are marked done in the coverage ledger.
+
 - **2026-11-30** — SCRAM-SHA-256 (`scram.Client`, RFC 5802/7677) in the startup machine:
   - the nonce comes from `std.Io.randomSecure`; the user name is empty as libpq sends it;
   - the server nonce must extend ours, the salt must decode, mandatory extensions are refused;

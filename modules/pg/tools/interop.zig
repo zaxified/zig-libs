@@ -73,6 +73,9 @@ const gen_exports = "modules/pg/src/gen/exports.zig";
 /// throwaway test credential, also known to the replay tests.
 const test_password = "pw-zig-libs";
 
+const conninfo_corpus = work_dir ++ "/conninfo.in";
+const conninfo_verdicts = "modules/pg/src/testdata/conninfo_libpq.txt";
+
 const Auth = enum {
     trust,
     password,
@@ -164,6 +167,64 @@ pub fn main(init: std.process.Init) !u8 {
     defer gpa.free(exports_zig);
 
     var bad: usize = 0;
+
+    std.debug.print("interop-pg: step conninfo differential\n", .{});
+    const corpus = try conninfoCorpus(gpa);
+    defer {
+        for (corpus) |c| gpa.free(c);
+        gpa.free(corpus);
+    }
+    {
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        for (corpus) |c| try aw.writer.print("{x}\n", .{c});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = conninfo_corpus, .data = aw.written() });
+    }
+    const corpus_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, conninfo_corpus, gpa);
+    defer gpa.free(corpus_abs);
+    const corpus_mount = try std.fmt.allocPrint(gpa, "{s}:/conninfo.in:ro", .{corpus_abs});
+    defer gpa.free(corpus_mount);
+    const verdicts_out = try run(gpa, io, env, &.{
+        "podman",       "run",          "--rm", "--network", "none", "--security-opt", "label=disable",
+        "--entrypoint", "/pgoracle",    "-v",   mount,       "-v",   corpus_mount,     image,
+        "conninfo",     "/conninfo.in",
+    });
+    defer gpa.free(verdicts_out);
+    {
+        var recorded: std.Io.Writer.Allocating = .init(gpa);
+        defer recorded.deinit();
+        var lines = std.mem.splitScalar(u8, verdicts_out, '\n');
+        var mismatches: usize = 0;
+        for (corpus) |input| {
+            const libpq = lines.next() orelse return error.OracleShort;
+            try recorded.writer.print("{x}\t{s}\n", .{ input, libpq });
+            const ours = try pg.conninfo.oracleLine(gpa, input);
+            defer gpa.free(ours);
+            if (!std.mem.eql(u8, ours, libpq)) {
+                if (mismatches < 10) std.debug.print("FAIL: conninfo {f}\n  libpq {s}\n  ours  {s}\n", .{ std.zig.fmtString(input), libpq, ours });
+                mismatches += 1;
+            }
+        }
+        if (mismatches != 0) {
+            std.debug.print("FAIL: {d} of {d} connection strings parse differently from libpq\n", .{ mismatches, corpus.len });
+            bad += 1;
+        }
+        if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = conninfo_verdicts, .data = recorded.written() });
+            std.debug.print("interop-pg: wrote {s} ({d} inputs)\n", .{ conninfo_verdicts, corpus.len });
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, conninfo_verdicts, gpa, .limited(16 << 20))) |committed| {
+            defer gpa.free(committed);
+            if (!std.mem.eql(u8, committed, recorded.written())) {
+                std.debug.print("FAIL: {s} differs from libpq's live verdicts — run with --capture and review\n", .{conninfo_verdicts});
+                bad += 1;
+            }
+        } else |e| {
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ conninfo_verdicts, @errorName(e) });
+            bad += 1;
+        }
+        std.debug.print("interop-pg: conninfo: {d} inputs, {d} differ\n", .{ corpus.len, mismatches });
+    }
+
     var session_messages: usize = 0;
     for (sessions) |sess| {
         std.debug.print("interop-pg: step server session ({s})\n", .{@tagName(sess.auth)});
@@ -586,4 +647,90 @@ fn tagSequence(gpa: std.mem.Allocator, stream: []const u8) ![]u8 {
         },
     };
     return tags.toOwnedSlice(gpa);
+}
+
+// ── the connection-string corpus ────────────────────────────────────────────
+
+/// Hand-picked edge cases, then seeded random strings from both grammars.
+/// Deterministic, so the recorded verdicts can be checked again.
+fn conninfoCorpus(gpa: std.mem.Allocator) ![][]u8 {
+    const hand = [_][]const u8{
+        "",                                  " ",                                   "host=h",
+        "host = h port=1",                   "host",                                "host =",
+        "host= ",                            "a b=c",                               "host='h",
+        "host='h' port=1",                   "host='h'port=1",                      "host=\\'x",
+        "options='-c a=b'",                  "dbname= user=u",                      "dbname=''",
+        "password=a\\",                      "password='a\\'b'",                    "requiressl=1",
+        "requiressl=0",                      "requiressl=",                         "nosuch=1",
+        "HOST=h",                            "host=a host=b",                       "\thost=h\n",
+        "host=h\x0bport=1",                  "host=h\x0cport=1",                    "host=h\rport=1",
+        "postgresql://",                     "postgres://",                         "postgresql:/",
+        "postgresql://h",                    "postgresql://h:5432/db",              "postgresql://u@h",
+        "postgresql://u:p@h",                "postgresql://u:@h",                   "postgresql://:p@h",
+        "postgresql://@h",                   "postgresql://u:p:q@h",                "postgresql://h/d@x",
+        "postgresql://h1,h2",                "postgresql://h1:1,h2:2",              "postgresql://h1,,h2",
+        "postgresql://,",                    "postgresql://h1:1,",                  "postgresql://[::1]",
+        "postgresql://[::1]:5432",           "postgresql://[::1]x",                 "postgresql://[::1",
+        "postgresql://[]",                   "postgresql://[::1],[fe80::1%25eth0]", "postgresql://h/",
+        "postgresql://h?",                   "postgresql://h?sslmode=require",      "postgresql://h?ssl=true",
+        "postgresql://h?ssl=false",          "postgresql://h?ssl=TRUE",             "postgresql://h?a",
+        "postgresql://h?a=b=c",              "postgresql://h?host=x",               "postgresql://h?&host=x",
+        "postgresql://h?host=x&",            "postgresql://h?host=x&&port=1",       "postgresql://h?%68ost=x",
+        "postgresql://h?requiressl=1",       "postgresql://h/%20db",                "postgresql://h/ db",
+        "postgresql://h/d b",                "postgresql://h/db ",                  "postgresql://h/%zz",
+        "postgresql://h/%4",                 "postgresql://h/%",                    "postgresql://h/%00",
+        "postgresql://h/%2f",                "postgresql://%2Fvar%2Frun",           "postgresql://u%40x@h",
+        "postgresql://h:port",               "postgresql://h:",                     "postgresql://:5432",
+        "postgresql://h?options=-c%20a%3Db", "postgresql://h?application_name= a ", "postgresql://h?application_name=a b",
+        "postgresql://h/db?dbname=other",    "postgresql:///db",                    "postgresql://h#frag",
+        "postgresql://u@h@x/d",              "postgresql://h?=x",                   "postgresql://h?host",
+    };
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |c| gpa.free(c);
+        out.deinit(gpa);
+    }
+    for (hand) |h| try out.append(gpa, try gpa.dupe(u8, h));
+
+    const kv_tokens = [_][]const u8{
+        "host", "port", "dbname", "user",   "password", "options", "sslmode", "requiressl", "application_name", "nosuch",
+        "=",    "=",    " ",      " ",      "\t",       "\n",      "'",       "'",          "\\",               "\\'",
+        "a",    "5432", "x y",    "-c a=b", "1",        "0",       "",        "==",
+    };
+    const uri_tokens = [_][]const u8{
+        "u",   ":",    "p",    "@",          "[",   "]",   "::1",  "h1",      ",",       "/",
+        "db",  "?",    "&",    "=",          "%20", "%2F", "%00",  "%zz",     "%4",      " ",
+        "ssl", "true", "host", "requiressl", "1",   "a",   "port", "sslmode", "require", "x",
+    };
+    var prng = std.Random.DefaultPrng.init(0x7067_636f_6e6e);
+    const rand = prng.random();
+    for (0..3000) |k| {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(gpa);
+        const uri = k % 2 == 1;
+        if (uri) try buf.appendSlice(gpa, if (rand.boolean()) "postgresql://" else "postgres://");
+        if (!uri and rand.uintLessThan(u8, 10) < 7) {
+            // Well-formed-ish pairs: blanks, keyword, '=', a plain, quoted or escaped value.
+            const keywords = [_][]const u8{ "host", "port", "dbname", "user", "password", "options", "sslmode", "requiressl", "application_name", "target_session_attrs" };
+            const blanks = [_][]const u8{ "", " ", "  ", "\t", "\n", " \r " };
+            const values = [_][]const u8{ "a", "5432", "''", "'x y'", "'it\\'s'", "a\\ b", "\\", "'-c a=b'", "x=y", "'a'b", "1", "0", "", "'\\\\'" };
+            for (0..1 + rand.uintLessThan(usize, 4)) |_| {
+                try buf.appendSlice(gpa, blanks[rand.uintLessThan(usize, blanks.len)]);
+                try buf.appendSlice(gpa, keywords[rand.uintLessThan(usize, keywords.len)]);
+                try buf.appendSlice(gpa, blanks[rand.uintLessThan(usize, blanks.len)]);
+                try buf.append(gpa, '=');
+                try buf.appendSlice(gpa, blanks[rand.uintLessThan(usize, blanks.len)]);
+                try buf.appendSlice(gpa, values[rand.uintLessThan(usize, values.len)]);
+                try buf.append(gpa, ' ');
+            }
+        } else {
+            const n = rand.uintLessThan(usize, 14);
+            for (0..n) |_| {
+                const toks: []const []const u8 = if (uri) &uri_tokens else &kv_tokens;
+                try buf.appendSlice(gpa, toks[rand.uintLessThan(usize, toks.len)]);
+            }
+        }
+        try out.append(gpa, try buf.toOwnedSlice(gpa));
+    }
+    return out.toOwnedSlice(gpa);
 }

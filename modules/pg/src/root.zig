@@ -47,6 +47,9 @@ pub const startup = @import("startup.zig");
 /// SCRAM-SHA-256 client (RFC 5802/7677), no allocation, no I/O.
 pub const scram = @import("scram.zig");
 
+/// Connection strings (`keyword=value` and URI), as PQconninfoParse reads them.
+pub const conninfo = @import("conninfo.zig");
+
 /// What the pinned libpq reports about itself, observed from the running
 /// library by `tools/interop.zig` (never taken from PostgreSQL's source):
 /// its connection options with their environment variables and compiled-in
@@ -72,6 +75,7 @@ test {
     _ = @import("wire.zig");
     _ = @import("startup.zig");
     _ = @import("scram.zig");
+    _ = @import("conninfo.zig");
     _ = @import("session_replay.zig");
     _ = @import("coverage.zig");
     _ = @import("libpq_sync.zig");

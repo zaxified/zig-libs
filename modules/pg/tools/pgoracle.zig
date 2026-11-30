@@ -19,6 +19,10 @@
 //!     pgoracle conndefaults       one line per connection option, tab-separated:
 //!                                 keyword, environment variable, compiled-in default,
 //!                                 display flag; `\N` marks a NULL field
+//!     pgoracle conninfo <file>    for each line of <file> (a hex-encoded connection
+//!                                 string): PQconninfoParse's verdict, `OK` followed by
+//!                                 `\t<keyword>=<hex value>` for every option the string
+//!                                 set, or `ERR`; one line per input, in order
 //!     pgoracle exports [path]     the defined global functions and objects in libpq's
 //!                                 dynamic symbol table, sorted (default path: the
 //!                                 Debian location of libpq.so.5)
@@ -79,6 +83,37 @@ pub fn main(init: std.process.Init) !u8 {
                 try field(out, opts[i].dispchar);
                 try out.writeByte('\n');
             }
+        } else if (std.mem.eql(u8, cmd, "conninfo")) {
+            const path = args.next() orelse return usage();
+            const parse = lib.lookup(*const fn ([*:0]const u8, *?[*:0]u8) callconv(.c) ?[*]ConninfoOption, "PQconninfoParse") orelse return missing("PQconninfoParse");
+            const free = lib.lookup(*const fn (?[*]ConninfoOption) callconv(.c) void, "PQconninfoFree") orelse return missing("PQconninfoFree");
+            const freemem = lib.lookup(*const fn (?*anyopaque) callconv(.c) void, "PQfreemem") orelse return missing("PQfreemem");
+            const data = try std.Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .limited(64 << 20));
+            defer init.gpa.free(data);
+            // One input per line; an empty line is the empty string. Only the
+            // part after the final newline is not an input.
+            const body = if (std.mem.endsWith(u8, data, "\n")) data[0 .. data.len - 1] else data;
+            var lines = std.mem.splitScalar(u8, body, '\n');
+            while (lines.next()) |hex| {
+                const raw = try init.gpa.allocSentinel(u8, hex.len / 2, 0);
+                defer init.gpa.free(raw);
+                _ = try std.fmt.hexToBytes(raw, hex);
+                var err: ?[*:0]u8 = null;
+                const opts = parse(raw.ptr, &err);
+                if (err) |e| freemem(e);
+                const o = opts orelse {
+                    try out.writeAll("ERR\n");
+                    continue;
+                };
+                defer free(o);
+                try out.writeAll("OK");
+                var i: usize = 0;
+                while (o[i].keyword) |kw| : (i += 1) {
+                    const v = o[i].val orelse continue;
+                    try out.print("\t{s}={x}", .{ std.mem.span(kw), std.mem.span(v) });
+                }
+                try out.writeByte('\n');
+            }
         } else return usage();
     }
     try out.flush();
@@ -90,7 +125,7 @@ fn field(out: *std.Io.Writer, s: ?[*:0]const u8) !void {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: pgoracle version | conndefaults | exports [path]\n", .{});
+    std.debug.print("usage: pgoracle version | conndefaults | conninfo <file> | exports [path]\n", .{});
     return 2;
 }
 

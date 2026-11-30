@@ -115,6 +115,23 @@ ReadyForQuery. It is fed decoded messages and writes its answers to the caller's
   without channel binding. GSS/SSPI are `AuthMethodUnsupported` until the provider seam
   (Backlog).
 
+**Connection strings** (`conninfo.zig`): the `keyword=value` and URI forms, as
+`PQconninfoParse` reads them. Keywords come from the pinned libpq's own option list, and the
+result has one slot per option in libpq's order.
+
+- Blanks are C `isspace` in the "C" locale. In the keyword form, blanks after `=` are skipped (so
+  `dbname= user=u` sets dbname to `user=u`, as in libpq). `'…'` quotes a value, and `\` escapes
+  the next byte, quoted or not.
+- In the URI form, credentials count only before the first `/`. Several hosts and ports are
+  joined with `,`, empty items kept; IPv6 goes in brackets. Percent-decoding drops outer spaces
+  and refuses inner spaces and `%00`. `ssl=true` becomes `sslmode=require`, and an unknown query
+  parameter is an error.
+- `requiressl` maps to `sslmode`.
+- The one deliberate difference: an embedded NUL is refused, because the C API cannot carry one.
+
+Defaults, environment variables, the password file and the service file are the next step
+(Backlog).
+
 **Where the server and the documentation differ.** The documentation calls NegotiateProtocolVersion's
 first field the "newest minor protocol version". PostgreSQL 19.0 sends the FULL version number
 there (0x00030002 for 3.2). `newest_version` holds that number, and the replay test pins it.
@@ -190,6 +207,17 @@ deprecated; the replay counts it.
 
 TLS will get its own sessions.
 
+**Connection strings, differential.** `pgoracle conninfo` runs the pinned libpq's
+`PQconninfoParse` over a deterministic corpus:
+- about 110 hand-picked edge cases;
+- 3,000 seeded strings from both grammars (structured keyword pairs, random keyword tokens,
+  random URI tokens).
+
+The interop program compares libpq's verdicts with `conninfo.parse` line by line: set or error,
+and every value byte for byte. It records them in `src/testdata/conninfo_libpq.txt` (inputs and
+libpq's answers, observations of the black box), which the hermetic suite replays. First
+recording (2026-11-30): 3,087 inputs, 1,520 parsed and 1,567 refused by libpq, 0 differences.
+
 **Anchor grade:** class A · oracle MIXED
 
 ## Verification
@@ -216,7 +244,10 @@ TLS will get its own sessions.
   - allocation failure at every point;
   - replays of the recorded trust, password, md5 and SCRAM startups;
 - SCRAM itself: RFC 7677's vector, user-name escaping, a wrong password, forged and rejected
-  server-finals, a table of hostile server-first messages, out-of-order calls.
+  server-finals, a table of hostile server-first messages, out-of-order calls;
+- connection strings: hand cases for both forms; every libpq keyword accepted; 20,000 random
+  strings without a panic; allocation failure at every point; the replay of libpq's recorded
+  verdicts.
 
 `zig build interop-pg` is the live oracle (needs podman and the pinned image, see the header of
 `tools/interop.zig`). It fails when the committed `src/gen/` tables differ from what the pinned
@@ -259,8 +290,11 @@ Planned, in this order (phase 1 aims at grade 3):
     options tolerated);
   - the message codec for every frontend and backend message;
   - a driver over `std.Io`.
-- **Connection string:** `key=value` and URI forms, `PG*` environment variables, the password
-  file and the service file, checked differentially against libpq's parser.
+- **Connection string, what is left** (both forms parse as libpq does):
+  - defaults and `PG*` environment variables (PQconndefaults semantics);
+  - the password file and the service file;
+  - `dbname` expansion (a connection string in dbname, PQconnectdbParams' expand_dbname);
+  - each checked differentially against libpq.
 - **Transport:** TCP and Unix sockets, peer-credential check, keepalives, connect timeout,
   multi-host with `target_session_attrs` and `load_balance_hosts`.
 - **Authentication, what is left** (cleartext, MD5 and SCRAM-SHA-256 are done):
