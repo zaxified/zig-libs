@@ -75,6 +75,7 @@ const test_password = "pw-zig-libs";
 
 const conninfo_corpus = work_dir ++ "/conninfo.in";
 const conninfo_verdicts = "modules/pg/src/testdata/conninfo_libpq.txt";
+const config_verdicts = "modules/pg/src/testdata/config_libpq.txt";
 
 const Auth = enum {
     trust,
@@ -225,6 +226,34 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("interop-pg: conninfo: {d} inputs, {d} differ\n", .{ corpus.len, mismatches });
     }
 
+    std.debug.print("interop-pg: step effective options (scenarios)\n", .{});
+    {
+        var recorded: std.Io.Writer.Allocating = .init(gpa);
+        defer recorded.deinit();
+        var inputs: usize = 0;
+        var mismatches: usize = 0;
+        for (scenarios) |sc| try runScenario(gpa, io, env, mount, sc, &recorded.writer, &inputs, &mismatches);
+        if (mismatches != 0) {
+            std.debug.print("FAIL: {d} of {d} effective-option results differ from libpq\n", .{ mismatches, inputs });
+            bad += 1;
+        }
+        if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_verdicts, .data = recorded.written() });
+            std.debug.print("interop-pg: wrote {s} ({d} inputs in {d} scenarios)\n", .{ config_verdicts, inputs, scenarios.len });
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, config_verdicts, gpa, .limited(16 << 20))) |committed| {
+            defer gpa.free(committed);
+            if (!std.mem.eql(u8, committed, recorded.written())) {
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work_dir ++ "/config_live.txt", .data = recorded.written() });
+                std.debug.print("FAIL: {s} differs from libpq's live results (live copy: " ++ work_dir ++ "/config_live.txt) — run with --capture and review\n", .{config_verdicts});
+                bad += 1;
+            }
+        } else |e| {
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ config_verdicts, @errorName(e) });
+            bad += 1;
+        }
+        std.debug.print("interop-pg: effective options: {d} inputs, {d} differ\n", .{ inputs, mismatches });
+    }
+
     var session_messages: usize = 0;
     for (sessions) |sess| {
         std.debug.print("interop-pg: step server session ({s})\n", .{@tagName(sess.auth)});
@@ -243,7 +272,19 @@ pub fn main(init: std.process.Init) !u8 {
         // so the check compares the message sequence; --capture keeps the bytes.
         const live_tags = try tagSequence(gpa, transcript);
         defer gpa.free(live_tags);
-        if (capture) {
+        // A capture keeps a recorded session whose message sequence is unchanged:
+        // its bytes differ every run (process id, cancel key, salt, nonce), and
+        // rewriting it would only churn the diff.
+        const unchanged = blk: {
+            const committed = std.Io.Dir.cwd().readFileAlloc(io, sess.path, gpa, .limited(1 << 20)) catch break :blk false;
+            defer gpa.free(committed);
+            const tags = tagSequence(gpa, committed) catch break :blk false;
+            defer gpa.free(tags);
+            break :blk std.mem.eql(u8, tags, live_tags);
+        };
+        if (capture and unchanged) {
+            std.debug.print("interop-pg: kept {s} (same message sequence {s})\n", .{ sess.path, live_tags });
+        } else if (capture) {
             try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = sess.path, .data = transcript });
             std.debug.print("interop-pg: wrote {s} ({d} bytes, messages {s})\n", .{ sess.path, transcript.len, live_tags });
         } else if (std.Io.Dir.cwd().readFileAlloc(io, sess.path, gpa, .limited(1 << 20))) |committed| {
@@ -733,4 +774,192 @@ fn conninfoCorpus(gpa: std.mem.Allocator) ![][]u8 {
         try out.append(gpa, try buf.toOwnedSlice(gpa));
     }
     return out.toOwnedSlice(gpa);
+}
+
+// ── effective options: scenarios ────────────────────────────────────────────
+
+const Scenario = struct {
+    name: []const u8,
+    vars: []const [2][]const u8 = &.{},
+    /// Files under /cfg in the container (path relative to /cfg, content).
+    files: []const [2][]const u8 = &.{},
+};
+
+const long_line = "host=" ++ @as([1100]u8, @splat('h'));
+
+const scenarios = [_]Scenario{
+    .{ .name = "clean" },
+    .{ .name = "environment", .vars = &.{
+        .{ "PGHOST", "envhost" },        .{ "PGPORT", "6543" },       .{ "PGUSER", "envuser" },
+        .{ "PGDATABASE", "envdb" },      .{ "PGSSLMODE", "require" }, .{ "PGAPPNAME", "envapp" },
+        .{ "PGCONNECT_TIMEOUT", "7" },   .{ "PGOPTIONS", "-c x=y" },  .{ "PGTARGETSESSIONATTRS", "read-write" },
+        .{ "PGCLIENTENCODING", "auto" }, .{ "PGREQUIRESSL", "1" },
+    } },
+    .{ .name = "requiressl", .vars = &.{.{ "PGREQUIRESSL", "1" }} },
+    .{ .name = "empty-values", .vars = &.{ .{ "PGHOST", "" }, .{ "PGPORT", "" }, .{ "PGUSER", "" }, .{ "PGSSLMODE", "" }, .{ "PGDATABASE", "" } } },
+    .{ .name = "c-locale", .vars = &.{ .{ "LANG", "C" }, .{ "PGCLIENTENCODING", "auto" } } },
+    .{ .name = "service-file", .vars = &.{ .{ "PGSERVICEFILE", "/cfg/pg_service.conf" }, .{ "PGSERVICE", "base" } }, .files = &.{.{
+        "pg_service.conf",
+        "# a comment\n" ++
+            "[base]\nhost=svchost\nport=7777\ndbname=svcdb\n" ++
+            "  [other]  \n  user=svcuser\t\nsslmode=disable\n\n" ++
+            "[bad]\nnosuch=1\n" ++
+            "[nested]\nservice=base\n" ++
+            "[syntax]\njusttext\n" ++
+            "[spaces]\nhost = x\n" ++
+            "[long]\n" ++ long_line ++ "\n" ++
+            "[base2] trailing\nport=5555\n" ++
+            "[requiressl]\nrequiressl=1\n",
+    }} },
+    .{ .name = "service-missing-file", .vars = &.{.{ "PGSERVICEFILE", "/cfg/nope.conf" }} },
+    .{ .name = "service-sysconf-and-home", .vars = &.{ .{ "PGSYSCONFDIR", "/cfg/sys" }, .{ "HOME", "/cfg/home" } }, .files = &.{
+        .{ "sys/pg_service.conf", "[base]\nport=8888\n[sysonly]\nhost=syshost\n" },
+        .{ "home/.pg_service.conf", "[base]\nport=9999\n[homeonly]\nhost=homehost\n" },
+    } },
+};
+
+/// The connection strings every scenario is checked with.
+const effective_inputs = [_][]const u8{
+    "",                                                                  "host=h",                                                          "host=h port=1",
+    "host=a,b,c port=1",                                                 "host=a,b,c port=1,2,3",                                           "host=a,b,c port=1,2",
+    "host=a,,/tmp,@abs",                                                 "hostaddr=127.0.0.1",                                              "hostaddr=127.0.0.1,::1 host=a,b",
+    "hostaddr=127.0.0.1 host=a,b",                                       "hostaddr=not-an-address",                                         "user=u",
+    "user= dbname=",                                                     "dbname=d",                                                        "password=p",
+    "passfile=/x/.pgpass",                                               "password=p passfile=",                                            "service=base",
+    "service=base port=1",                                               "service=other host=h",                                            "service=bad",
+    "service=nested",                                                    "service=syntax",                                                  "service=spaces",
+    "service=long",                                                      "service=base2",                                                   "service=requiressl",
+    "service=missing",                                                   "service=sysonly",                                                 "service=homeonly",
+    "sslmode=disable",                                                   "sslmode=verify-full",                                             "sslmode=strict",
+    "sslmode=",                                                          "requiressl=1 sslmode=disable",                                    "sslnegotiation=direct",
+    "sslnegotiation=direct sslmode=require",                             "sslnegotiation=other",                                            "sslrootcert=system",
+    "sslrootcert=system sslmode=require",                                "sslrootcert=system sslmode=verify-full",                          "ssl_min_protocol_version=TLSv1.3",
+    "ssl_min_protocol_version=tlsv1.3 ssl_max_protocol_version=TLSv1.2", "ssl_min_protocol_version=TLSv1.1 ssl_max_protocol_version=TLSv1", "ssl_max_protocol_version=TLSv9",
+    "ssl_min_protocol_version=",                                         "sslcertmode=require",                                             "sslcertmode=never",
+    "gssencmode=require",                                                "gssencmode=maybe",                                                "channel_binding=require",
+    "channel_binding=sometimes",                                         "require_auth=password",                                           "require_auth=password,md5,scram-sha-256",
+    "require_auth=!password,!md5",                                       "require_auth=password,!md5",                                      "require_auth=!password,md5",
+    "require_auth=md5,md5",                                              "require_auth=!none",                                              "require_auth=none,none",
+    "require_auth=!none,!none",                                          "require_auth=gss,sspi",                                           "require_auth=oauth",
+    "require_auth=kerberos",                                             "require_auth=",                                                   "require_auth=password,",
+    "target_session_attrs=standby",                                      "target_session_attrs=writable",                                   "load_balance_hosts=random host=a,b",
+    "load_balance_hosts=round-robin",                                    "min_protocol_version=3.2",                                        "min_protocol_version=latest max_protocol_version=3.0",
+    "max_protocol_version=3.1",                                          "max_protocol_version=latest",                                     "min_protocol_version=3.0 max_protocol_version=3.2",
+    "scram_client_key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",     "scram_client_key=abc",                                            "scram_server_key=AAAA",
+    "client_encoding=auto",                                              "client_encoding=LATIN1",                                          "postgresql://u@h1,h2:5433/db?sslmode=require",
+    "postgresql:///?host=%2Ftmp&port=6000",                              "connect_timeout=10 keepalives=0",                                 "options='-c search_path=s'",
+};
+
+fn hexFile(gpa: std.mem.Allocator, items: []const []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    for (items) |c| try aw.writer.print("{x}\n", .{c});
+    return aw.toOwnedSlice();
+}
+
+/// What `pg.config.resolve` reads: the environment libpq saw, and /cfg mapped
+/// to the scenario's host directory.
+const ScenarioEnv = struct {
+    vars: []const [2][]const u8,
+    root: []const u8,
+    io: std.Io,
+
+    fn getenv(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
+        const e: *const ScenarioEnv = @ptrCast(@alignCast(ctx.?));
+        for (e.vars) |kv| if (std.mem.eql(u8, kv[0], name)) return kv[1];
+        return null;
+    }
+    fn readFile(ctx: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8) pg.config.ReadFileError!?[]u8 {
+        const e: *const ScenarioEnv = @ptrCast(@alignCast(ctx.?));
+        if (!std.mem.startsWith(u8, path, "/cfg/")) return null; // nothing else of interest exists in the image
+        const host_path = std.fs.path.join(gpa, &.{ e.root, path["/cfg/".len..] }) catch return error.OutOfMemory;
+        defer gpa.free(host_path);
+        return std.Io.Dir.cwd().readFileAlloc(e.io, host_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
+            error.FileNotFound => null,
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ReadFailed,
+        };
+    }
+};
+
+fn runScenario(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    oracle_mount: []const u8,
+    sc: Scenario,
+    recorded: *std.Io.Writer,
+    inputs: *usize,
+    mismatches: *usize,
+) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try std.fmt.allocPrint(a, work_dir ++ "/cfg-{s}", .{sc.name});
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    for (sc.files) |f| {
+        const path = try std.fs.path.join(a, &.{ dir, f[0] });
+        if (std.fs.path.dirname(path)) |d| try std.Io.Dir.cwd().createDirPath(io, d);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = f[1] });
+    }
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/in.hex", .{dir}), .data = try hexFile(a, &effective_inputs) });
+    const dir_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, dir, a);
+    const cfg_mount = try std.fmt.allocPrint(a, "{s}:/cfg:ro", .{dir_abs});
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, &.{ "podman", "run", "--rm", "--network", "none", "--security-opt", "label=disable", "--entrypoint", "/pgoracle", "-v", oracle_mount, "-v", cfg_mount });
+    for (sc.vars) |kv| try argv.appendSlice(a, &.{ "-e", try std.fmt.allocPrint(a, "{s}={s}", .{ kv[0], kv[1] }) });
+    try argv.append(a, image);
+    const base = argv.items.len;
+
+    // The environment exactly as libpq sees it (the image's own variables included).
+    try argv.append(a, "env");
+    const env_out = try run(a, io, env, argv.items);
+    var vars: std.ArrayList([2][]const u8) = .empty;
+    try recorded.print("S {s}\n", .{sc.name});
+    // Sorted: the container's environment comes in no fixed order.
+    var env_list: std.ArrayList([]const u8) = .empty;
+    var env_split = std.mem.splitScalar(u8, env_out, '\n');
+    while (env_split.next()) |l| if (l.len > 0) try env_list.append(a, l);
+    std.mem.sort([]const u8, env_list.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    for (env_list.items) |l| {
+        const eq = std.mem.indexOfScalar(u8, l, '=') orelse continue;
+        // The container's id changes every run and is nothing libpq reads.
+        if (std.mem.eql(u8, l[0..eq], "HOSTNAME")) continue;
+        const v = try a.alloc(u8, (l.len - eq - 1) / 2);
+        try vars.append(a, .{ l[0..eq], try std.fmt.hexToBytes(v, l[eq + 1 ..]) });
+        try recorded.print("V {s}\n", .{l});
+    }
+    for (sc.files) |f| try recorded.print("F /cfg/{s}\t{x}\n", .{ f[0], f[1] });
+
+    argv.items.len = base;
+    try argv.appendSlice(a, &.{ "effective", "/cfg/in.hex" });
+    const out = try run(a, io, env, argv.items);
+
+    const scenario_env: ScenarioEnv = .{ .vars = vars.items, .root = dir_abs, .io = io };
+    var cfg: pg.config.Environment = .{
+        .ctx = @constCast(&scenario_env),
+        .getenvFn = ScenarioEnv.getenv,
+        .readFileFn = ScenarioEnv.readFile,
+        .os_user = "root",
+        .os_home = "/root",
+        .sysconfdir = "/etc/postgresql-common",
+    };
+    _ = &cfg;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    for (effective_inputs) |input| {
+        const libpq = lines.next() orelse return error.OracleShort;
+        try recorded.print("I {x}\t{s}\n", .{ input, libpq });
+        const ours = try pg.config.effectiveLine(gpa, input, cfg);
+        defer gpa.free(ours);
+        inputs.* += 1;
+        if (!std.mem.eql(u8, ours, libpq)) {
+            if (mismatches.* < 12) std.debug.print("FAIL: effective [{s}] {f}\n  libpq {s}\n  ours  {s}\n", .{ sc.name, std.zig.fmtString(input), libpq, ours });
+            mismatches.* += 1;
+        }
+    }
 }

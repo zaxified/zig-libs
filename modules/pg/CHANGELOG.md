@@ -5,6 +5,19 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — Effective connection options (`config.resolve`), as libpq completes a string
+  before connecting:
+  - service files;
+  - environment variables, `PGREQUIRESSL`, compiled-in defaults, the OS user,
+    `sslrootcert=system`;
+  - host/hostaddr/port list rules, the default socket directory, user/dbname/passfile defaults;
+  - validation of every enumerated option and refused combination; require_auth; TLS and protocol
+    version ranges; SCRAM keys.
+
+  The environment and files come through `config.Environment`. Checked against the pinned libpq
+  (`pgoracle effective`, PQconnectStart + PQconninfo) in 8 recorded scenarios: 672 results, 0
+  differences, replayed hermetically. `startup.Method` gains `oauth` (require_auth names it).
+
 - **2026-11-30** — Connection strings (`conninfo.parse`): the `keyword=value` and
   `postgresql://` URI forms, as `PQconninfoParse` reads them, with the keyword set taken from the
   pinned libpq's option table. It covers multi-host URIs, IPv6, percent-decoding rules,

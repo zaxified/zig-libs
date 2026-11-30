@@ -23,6 +23,13 @@
 //!                                 string): PQconninfoParse's verdict, `OK` followed by
 //!                                 `\t<keyword>=<hex value>` for every option the string
 //!                                 set, or `ERR`; one line per input, in order
+//!     pgoracle env                the process environment, one `<name>=<hex value>` per line
+//!     pgoracle effective <file>   for each hex-encoded connection string: the options libpq
+//!                                 settles on before it connects (PQconnectStart, then
+//!                                 PQconninfo), `OK\t<keyword>=<hex>…`, or `ERR` when libpq
+//!                                 refused the options themselves (a failed connection
+//!                                 attempt afterwards, which is all this network-less
+//!                                 container can do, still counts as `OK`)
 //!     pgoracle exports [path]     the defined global functions and objects in libpq's
 //!                                 dynamic symbol table, sorted (default path: the
 //!                                 Debian location of libpq.so.5)
@@ -30,6 +37,10 @@
 const std = @import("std");
 
 const default_libpq = "/usr/lib/x86_64-linux-gnu/libpq.so.5";
+
+extern "c" fn setlocale(category: c_int, locale: ?[*:0]const u8) ?[*:0]u8;
+const LC_ALL = 6; // glibc
+extern "c" var environ: [*:null]?[*:0]u8;
 
 /// `PQconninfoOption` as the libpq documentation describes it (PQconndefaults).
 const ConninfoOption = extern struct {
@@ -52,7 +63,16 @@ pub fn main(init: std.process.Init) !u8 {
     _ = args.next();
     const cmd = args.next() orelse return usage();
 
-    if (std.mem.eql(u8, cmd, "exports")) {
+    // As a real program does, so client_encoding=auto sees the environment's locale.
+    _ = setlocale(LC_ALL, "");
+    if (std.mem.eql(u8, cmd, "env")) {
+        var i: usize = 0;
+        while (environ[i]) |e| : (i += 1) {
+            const kv = std.mem.span(e);
+            const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+            try out.print("{s}={x}\n", .{ kv[0..eq], kv[eq + 1 ..] });
+        }
+    } else if (std.mem.eql(u8, cmd, "exports")) {
         const path = args.next() orelse default_libpq;
         try exports(io, init.gpa, path, out);
     } else {
@@ -81,6 +101,56 @@ pub fn main(init: std.process.Init) !u8 {
                 try field(out, opts[i].compiled);
                 try out.writeByte('\t');
                 try field(out, opts[i].dispchar);
+                try out.writeByte('\n');
+            }
+        } else if (std.mem.eql(u8, cmd, "effective")) {
+            const path = args.next() orelse return usage();
+            const Conn = opaque {};
+            const start = lib.lookup(*const fn ([*:0]const u8) callconv(.c) ?*Conn, "PQconnectStart") orelse return missing("PQconnectStart");
+            const status = lib.lookup(*const fn (?*Conn) callconv(.c) c_int, "PQstatus") orelse return missing("PQstatus");
+            const errmsg = lib.lookup(*const fn (?*Conn) callconv(.c) ?[*:0]const u8, "PQerrorMessage") orelse return missing("PQerrorMessage");
+            const info = lib.lookup(*const fn (?*Conn) callconv(.c) ?[*]ConninfoOption, "PQconninfo") orelse return missing("PQconninfo");
+            const finish = lib.lookup(*const fn (?*Conn) callconv(.c) void, "PQfinish") orelse return missing("PQfinish");
+            const free = lib.lookup(*const fn (?[*]ConninfoOption) callconv(.c) void, "PQconninfoFree") orelse return missing("PQconninfoFree");
+            const data = try std.Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .limited(64 << 20));
+            defer init.gpa.free(data);
+            const body = if (std.mem.endsWith(u8, data, "\n")) data[0 .. data.len - 1] else data;
+            var lines = std.mem.splitScalar(u8, body, '\n');
+            while (lines.next()) |hex| {
+                const raw = try init.gpa.allocSentinel(u8, hex.len / 2, 0);
+                defer init.gpa.free(raw);
+                _ = try std.fmt.hexToBytes(raw, hex);
+                const conn = start(raw.ptr) orelse {
+                    try out.writeAll("ERR\n");
+                    continue;
+                };
+                defer finish(conn);
+                // CONNECTION_BAD is 1. A bad status that comes from the connection
+                // attempt (refused, unreachable, unresolvable) means the options were fine.
+                if (status(conn) == 1) {
+                    const msg = if (errmsg(conn)) |m| std.mem.span(m) else "";
+                    const attempt = std.mem.indexOf(u8, msg, "connection to server") != null or
+                        std.mem.indexOf(u8, msg, "could not translate host name") != null or
+                        std.mem.indexOf(u8, msg, "could not parse network address") != null or
+                        // gssencmode=require without Kerberos credentials fails at the
+                        // attempt, not in the option checks.
+                        std.mem.indexOf(u8, msg, "GSSAPI encryption required") != null;
+                    if (!attempt) {
+                        try out.writeAll("ERR\n");
+                        continue;
+                    }
+                }
+                const o = info(conn) orelse {
+                    try out.writeAll("ERR\n");
+                    continue;
+                };
+                defer free(o);
+                try out.writeAll("OK");
+                var i: usize = 0;
+                while (o[i].keyword) |kw| : (i += 1) {
+                    const v = o[i].val orelse continue;
+                    try out.print("\t{s}={x}", .{ std.mem.span(kw), std.mem.span(v) });
+                }
                 try out.writeByte('\n');
             }
         } else if (std.mem.eql(u8, cmd, "conninfo")) {
@@ -125,7 +195,7 @@ fn field(out: *std.Io.Writer, s: ?[*:0]const u8) !void {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: pgoracle version | conndefaults | conninfo <file> | exports [path]\n", .{});
+    std.debug.print("usage: pgoracle version | conndefaults | conninfo <file> | effective <file> | env | exports [path]\n", .{});
     return 2;
 }
 

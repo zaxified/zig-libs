@@ -50,6 +50,10 @@ pub const scram = @import("scram.zig");
 /// Connection strings (`keyword=value` and URI), as PQconninfoParse reads them.
 pub const conninfo = @import("conninfo.zig");
 
+/// The effective connection options: service file, environment, defaults,
+/// derivation and checks, as libpq completes a connection string.
+pub const config = @import("config.zig");
+
 /// What the pinned libpq reports about itself, observed from the running
 /// library by `tools/interop.zig` (never taken from PostgreSQL's source):
 /// its connection options with their environment variables and compiled-in
@@ -76,6 +80,7 @@ test {
     _ = @import("startup.zig");
     _ = @import("scram.zig");
     _ = @import("conninfo.zig");
+    _ = @import("config.zig");
     _ = @import("session_replay.zig");
     _ = @import("coverage.zig");
     _ = @import("libpq_sync.zig");

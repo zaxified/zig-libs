@@ -129,8 +129,23 @@ result has one slot per option in libpq's order.
 - `requiressl` maps to `sslmode`.
 - The one deliberate difference: an embedded NUL is refused, because the C API cannot carry one.
 
-Defaults, environment variables, the password file and the service file are the next step
-(Backlog).
+**Effective options** (`config.zig`): what libpq makes of a parsed string before it connects.
+1. The service file (`PGSERVICEFILE`, `~/.pg_service.conf`, `PGSYSCONFDIR`/`pg_service.conf`)
+   fills unset options only, with libpq's line rules.
+2. Then environment variables, `PGREQUIRESSL`, the pinned libpq's compiled-in defaults and the OS
+   user; `sslrootcert=system` strengthens a defaulted sslmode to `verify-full`.
+3. Then libpq's connection pass:
+   - the host/hostaddr/port lists must agree, and an empty host is the default socket directory;
+   - user/dbname/passfile defaults;
+   - every enumerated option and the refused combinations;
+   - require_auth parsing;
+   - TLS and protocol version ranges;
+   - SCRAM keys.
+
+The environment and the files come through `config.Environment`. Build-dependent paths are
+`Environment` fields set to the pinned Debian build's values: the default socket directory
+`/var/run/postgresql` and sysconfdir `/etc/postgresql-common`. The password-file lookup comes
+next (Backlog).
 
 **Where the server and the documentation differ.** The documentation calls NegotiateProtocolVersion's
 first field the "newest minor protocol version". PostgreSQL 19.0 sends the FULL version number
@@ -218,6 +233,25 @@ and every value byte for byte. It records them in `src/testdata/conninfo_libpq.t
 libpq's answers, observations of the black box), which the hermetic suite replays. First
 recording (2026-11-30): 3,087 inputs, 1,520 parsed and 1,567 refused by libpq, 0 differences.
 
+**Effective options, differential.** `pgoracle effective` calls `PQconnectStart` then
+`PQconninfo` in a network-less container. A failure that comes from the connection attempt
+itself (refused, unresolvable, no Kerberos credentials) counts as options accepted.
+
+There are 8 scenarios:
+- a clean environment;
+- a set of `PG*` variables;
+- `PGREQUIRESSL`;
+- empty values;
+- the C locale;
+- a service file with good, bad, nested, too-long-line and trailing-text groups;
+- a missing service file;
+- `PGSYSCONFDIR` plus a home service file.
+
+Each scenario runs 84 connection strings. The recording keeps, per scenario, the environment libpq
+saw and the files it could read, so the hermetic replay rebuilds both. First recording: 672
+results, 328 accepted and 344 refused, 0 differences. On the way it found `sslcertmode`, which
+libpq's connection pass fills although it has no compiled-in default.
+
 **Anchor grade:** class A · oracle MIXED
 
 ## Verification
@@ -247,7 +281,9 @@ recording (2026-11-30): 3,087 inputs, 1,520 parsed and 1,567 refused by libpq, 0
   server-finals, a table of hostile server-first messages, out-of-order calls;
 - connection strings: hand cases for both forms; every libpq keyword accepted; 20,000 random
   strings without a panic; allocation failure at every point; the replay of libpq's recorded
-  verdicts.
+  verdicts;
+- effective options: defaults, host lists, the service file and its errors, the validations,
+  allocation failure, and the replay of the recorded scenarios.
 
 `zig build interop-pg` is the live oracle (needs podman and the pinned image, see the header of
 `tools/interop.zig`). It fails when the committed `src/gen/` tables differ from what the pinned
@@ -291,8 +327,8 @@ Planned, in this order (phase 1 aims at grade 3):
   - the message codec for every frontend and backend message;
   - a driver over `std.Io`.
 - **Connection string, what is left** (both forms parse as libpq does):
-  - defaults and `PG*` environment variables (PQconndefaults semantics);
-  - the password file and the service file;
+  - the password file (`.pgpass`) lookup per host;
+  - `client_encoding=auto` for codesets other than UTF-8 and C; LDAP service entries;
   - `dbname` expansion (a connection string in dbname, PQconnectdbParams' expand_dbname);
   - each checked differentially against libpq.
 - **Transport:** TCP and Unix sockets, peer-credential check, keepalives, connect timeout,

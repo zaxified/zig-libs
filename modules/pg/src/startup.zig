@@ -29,7 +29,7 @@ const scram = @import("scram.zig");
 const Writer = std.Io.Writer;
 
 /// Authentication methods, as libpq's `require_auth` names them.
-pub const Method = enum { password, md5, scram_sha_256, gss, sspi, none };
+pub const Method = enum { password, md5, scram_sha_256, oauth, gss, sspi, none };
 
 /// Which methods the caller accepts. `none` is the server letting the client
 /// in without any challenge (trust); disallowing it, as libpq's
