@@ -1166,8 +1166,10 @@ fn reloadAndWait(gpa: std.mem.Allocator, io: std.Io, port: u16, marker: []const 
 
 /// Server configurations of the matrix: pg_hba lines for the test database
 /// (the admin connection, plaintext, keeps its own first line) and `ssl`.
-const TlsVariant = struct { name: []const u8, hba: []const u8, ssl: bool = true, ca_file: bool = false, client_cases: bool = false };
+const TlsVariant = struct { name: []const u8, hba: []const u8, ssl: bool = true, ca_file: bool = false, client_cases: bool = false, scram_cases: bool = false };
 const tls_variants = [_]TlsVariant{
+    // SCRAM over TLS: SCRAM-SHA-256-PLUS (channel binding) is offered.
+    .{ .name = "scram", .hba = "host all all 127.0.0.1/32 scram-sha-256", .scram_cases = true },
     // ssl_ca_file set: the server asks for a client certificate. `cert`
     // authenticates by it (CN = user); `trust` lets in with or without one.
     .{ .name = "certauth", .hba = "hostssl all all 127.0.0.1/32 cert", .ca_file = true, .client_cases = true },
@@ -1211,6 +1213,11 @@ const tls_crl = [_][]const u8{
     "sslcrl={R}/missing.crl sslcrldir={R}/crldir",
 };
 const tls_crl_modes = [_][]const u8{ "sslmode=verify-ca", "sslmode=prefer", "sslmode=require" };
+/// SCRAM and channel binding: the container's password for postgres is
+/// `unused` (POSTGRES_PASSWORD), stored as SCRAM.
+const tls_scram_modes = [_][]const u8{ "sslmode=disable", "sslmode=prefer", "sslmode=require", "sslmode=verify-full sslrootcert={R}/ca.pem" };
+const tls_channel_binding = [_][]const u8{ "channel_binding=disable", "channel_binding=prefer", "channel_binding=require" };
+const tls_scram_passwords = [_][]const u8{ "password=unused", "password=wrong", "" };
 
 /// Single cases on the `any` server: version bounds, SNI off.
 const tls_extra = [_][]const u8{
@@ -1329,7 +1336,7 @@ fn tlsMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
         var cases: std.ArrayList([]const u8) = .empty;
         // The sslmode × root × host × negotiation grid on the servers without
         // a CA file (the client-certificate servers get their own grid).
-        if (!v.ca_file) for (tls_modes) |mode| for (tls_roots) |root| for (tls_hosts) |host| for (tls_negotiations) |neg| {
+        if (!v.ca_file and !v.scram_cases) for (tls_modes) |mode| for (tls_roots) |root| for (tls_hosts) |host| for (tls_negotiations) |neg| {
             try cases.append(a, try std.fmt.allocPrint(a, "{s} sslmode={s} {s} {s}", .{ host, mode, root, neg }));
         };
         if (std.mem.eql(u8, v.name, "any")) {
@@ -1338,6 +1345,9 @@ fn tlsMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
                 try cases.append(a, try std.fmt.allocPrint(a, "host=localhost {s} sslrootcert={{R}}/ca.pem {s}", .{ mode, crl }));
             };
         }
+        if (v.scram_cases) for (tls_scram_modes) |mode| for (tls_channel_binding) |cb| for (tls_scram_passwords) |pw| {
+            try cases.append(a, try std.fmt.allocPrint(a, "host=localhost {s} {s} {s}", .{ mode, cb, pw }));
+        };
         if (v.client_cases) for (tls_cert_sslmodes) |mode| for (tls_cert_modes) |cm| for (tls_client_certs) |cc| {
             try cases.append(a, try std.fmt.allocPrint(a, "host=localhost {s} {s} {s}", .{ mode, cm, cc }));
         };

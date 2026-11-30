@@ -47,8 +47,10 @@
 //!   `sslcertmode`), CRLs (`sslcrl`, `sslcrldir`) and `sslkeylogfile`, with
 //!   libpq's file rules (SPEC.md, "Connecting").
 //!
-//! Not here yet (SPEC.md, Backlog): SCRAM-SHA-256-PLUS,
-//! `target_session_attrs` other than `any`, `requirepeer`, TCP keepalives,
+//! - SCRAM-SHA-256-PLUS over TLS (`channel_binding`), bound to the server
+//!   certificate's `tls-server-end-point` hash.
+//!
+//! Not here yet (SPEC.md, Backlog): `target_session_attrs` other than `any`, `requirepeer`, TCP keepalives,
 //! and `connect_timeout` (checked, not enforced: libpq bounds each address's
 //! whole attempt, which needs the per-operation timeouts).
 
@@ -934,11 +936,18 @@ fn runStartup(c: *Conn, r: *const config.Resolved, options: Options, hi: usize, 
     var arena: std.heap.ArenaAllocator = .init(c.gpa);
     defer arena.deinit();
     const params = try startupParams(arena.allocator(), r, options.env);
+    // tls-server-end-point, for SCRAM-SHA-256-PLUS.
+    var cbind_buf: [scram.max_cbind_len]u8 = undefined;
+    const cbind: ?[]const u8 = if (c.peer_certificate) |cert| scram.tlsServerEndPoint(cert, &cbind_buf) catch null else null;
+    const password = r.password(hi);
     var s = startup.Startup.init(c.gpa, .{
         .params = params,
         .max_protocol = r.max_protocol,
         .min_protocol = r.min_protocol,
-        .password = r.password(hi),
+        // libpq sends no empty password: it reports that none was supplied.
+        .password = if (password.len == 0) null else password,
+        .ssl_in_use = c.tls != null,
+        .channel_binding_data = cbind,
         .allowed = r.allowed_auth,
         .channel_binding = switch (r.channel_binding) {
             .disable => .disable,

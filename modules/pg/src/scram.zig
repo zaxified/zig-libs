@@ -19,7 +19,9 @@
 //! Not done here: SASLprep (RFC 4013) of the password. For an ASCII password it
 //! is the identity, and where it fails libpq and the server use the raw bytes,
 //! so the raw password is what is hashed today (SPEC.md, Backlog).
-//! Channel binding (SCRAM-SHA-256-PLUS) comes with TLS.
+//! Channel binding (SCRAM-SHA-256-PLUS, RFC 5802 §6) with `tls-server-end-point`
+//! (RFC 5929 §4): `initBound` with the hash `tlsServerEndPoint` computes from
+//! the server's certificate, as libpq does it.
 
 const std = @import("std");
 
@@ -28,11 +30,24 @@ const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
 const b64 = std.base64.standard;
 
 pub const mechanism = "SCRAM-SHA-256";
+pub const mechanism_plus = "SCRAM-SHA-256-PLUS";
 pub const key_len = Sha256.digest_length;
 
-/// The GS2 header without channel binding, and its base64 for `c=`.
-const gs2_header = "n,,";
-const gs2_header_b64 = "biws";
+/// What the GS2 header says about channel binding (RFC 5802 §7, `gs2-cbind-flag`).
+pub const Binding = union(enum) {
+    /// `n`: the client does not bind (no TLS, or `channel_binding=disable`).
+    none,
+    /// `y`: the client could bind, but the server offered no -PLUS
+    /// mechanism (a downgrade the server then detects).
+    client_supports,
+    /// `p=tls-server-end-point`: bound to this hash of the server's
+    /// certificate (`tlsServerEndPoint`); SCRAM-SHA-256-PLUS.
+    tls_server_end_point: []const u8,
+};
+
+/// The longest `tls-server-end-point` hash (SHA-512).
+pub const max_cbind_len = 64;
+const max_gs2_len = "p=tls-server-end-point,,".len;
 
 pub const Error = error{
     /// The server's message does not have the shape RFC 5802 requires.
@@ -66,6 +81,10 @@ const max_salt_len = 128;
 pub const Client = struct {
     bare_buf: [max_bare_len]u8 = undefined,
     bare_len: usize = 0,
+    /// The GS2 header, then the channel-binding data: `c=` is their base64.
+    cbind_buf: [max_gs2_len + max_cbind_len]u8 = undefined,
+    gs2_len: usize = 0,
+    cbind_len: usize = 0,
     nonce_len: usize = 0,
     server_signature: [key_len]u8 = undefined,
     state: enum { first_sent, final_sent, verified, failed } = .first_sent,
@@ -74,6 +93,11 @@ pub const Client = struct {
     /// `nonce` must be printable ASCII without `,` (RFC 5802 §5.1);
     /// `nonceFromRandom` makes one.
     pub fn init(user: []const u8, nonce: []const u8) Error!Client {
+        return initBound(user, nonce, .none);
+    }
+
+    /// `init`, with the GS2 header `binding` says.
+    pub fn initBound(user: []const u8, nonce: []const u8, binding: Binding) Error!Client {
         if (nonce.len == 0 or nonce.len > max_nonce_len) return error.InvalidState;
         for (nonce) |ch| if (ch < 0x21 or ch > 0x7e or ch == ',') return error.InvalidState;
         var c: Client = .{};
@@ -88,7 +112,22 @@ pub const Client = struct {
         w.writeAll(nonce) catch return error.InvalidState;
         c.bare_len = w.buffered().len;
         c.nonce_len = nonce.len;
+        const header: []const u8, const data: []const u8 = switch (binding) {
+            .none => .{ "n,,", "" },
+            .client_supports => .{ "y,,", "" },
+            .tls_server_end_point => |h| .{ "p=tls-server-end-point,,", h },
+        };
+        if (data.len > max_cbind_len or (binding == .tls_server_end_point and data.len == 0)) return error.InvalidState;
+        @memcpy(c.cbind_buf[0..header.len], header);
+        @memcpy(c.cbind_buf[header.len..][0..data.len], data);
+        c.gs2_len = header.len;
+        c.cbind_len = header.len + data.len;
         return c;
+    }
+
+    /// Whether this exchange binds to the TLS channel (SCRAM-SHA-256-PLUS).
+    pub fn channelBound(c: *const Client) bool {
+        return c.cbind_buf[0] == 'p';
     }
 
     /// The client-first-message without its GS2 header ("n=…,r=…").
@@ -97,12 +136,12 @@ pub const Client = struct {
     }
 
     /// The whole client-first-message, for SASLInitialResponse. Writes into
-    /// `out` (at least `gs2_header.len + max_bare_len` bytes suffice).
+    /// `out` (at least `max_gs2_len + max_bare_len` bytes suffice).
     pub fn clientFirst(c: *const Client, out: []u8) Error![]const u8 {
-        const total = gs2_header.len + c.bare_len;
+        const total = c.gs2_len + c.bare_len;
         if (out.len < total) return error.NoSpaceLeft;
-        @memcpy(out[0..gs2_header.len], gs2_header);
-        @memcpy(out[gs2_header.len..total], c.clientFirstBare());
+        @memcpy(out[0..c.gs2_len], c.cbind_buf[0..c.gs2_len]);
+        @memcpy(out[c.gs2_len..total], c.clientFirstBare());
         return out[0..total];
     }
 
@@ -145,7 +184,10 @@ pub const Client = struct {
 
         // The client-final-message without its proof.
         var w: std.Io.Writer = .fixed(out);
-        w.writeAll("c=" ++ gs2_header_b64 ++ ",r=") catch return error.NoSpaceLeft;
+        var cbind_b64: [b64.Encoder.calcSize(max_gs2_len + max_cbind_len)]u8 = undefined;
+        w.writeAll("c=") catch return error.NoSpaceLeft;
+        w.writeAll(b64.Encoder.encode(&cbind_b64, c.cbind_buf[0..c.cbind_len])) catch return error.NoSpaceLeft;
+        w.writeAll(",r=") catch return error.NoSpaceLeft;
         w.writeAll(nonce) catch return error.NoSpaceLeft;
         const without_proof = w.buffered();
 
@@ -208,6 +250,79 @@ pub const Client = struct {
         c.* = undefined;
     }
 };
+
+pub const EndPointError = error{
+    /// Not a certificate's outer structure.
+    MalformedCertificate,
+    /// A signature algorithm with no single hash: Ed25519, Ed448, RSASSA-PSS
+    /// (whose hash sits in its parameters) or an unknown one. libpq cannot
+    /// bind to such a certificate either.
+    UnsupportedSignatureAlgorithm,
+};
+
+/// RFC 5929 §4.1's `tls-server-end-point`: the certificate hashed with the
+/// hash of its own signature algorithm, SHA-256 for MD5 and SHA-1 (libpq's
+/// rule, after X509_get_signature_info).
+pub fn tlsServerEndPoint(cert_der: []const u8, out: *[max_cbind_len]u8) EndPointError![]const u8 {
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm SEQUENCE { OID, ... }, ... }
+    const cert = try tlv(cert_der, 0);
+    if (cert.tag != 0x30 or cert.end != cert_der.len) return error.MalformedCertificate;
+    const tbs = try tlv(cert_der, cert.start);
+    const alg = try tlv(cert_der, tbs.end);
+    if (alg.tag != 0x30 or alg.end > cert.end) return error.MalformedCertificate;
+    const oid = try tlv(cert_der, alg.start);
+    if (oid.tag != 0x06 or oid.end > alg.end) return error.MalformedCertificate;
+    const id = cert_der[oid.start..oid.end];
+    const rsa = "\x2a\x86\x48\x86\xf7\x0d\x01\x01";
+    const ecdsa = "\x2a\x86\x48\xce\x3d\x04";
+    const Hash = enum { sha224, sha256, sha384, sha512 };
+    const hash: Hash = if (std.mem.eql(u8, id, rsa ++ "\x04") or std.mem.eql(u8, id, rsa ++ "\x05") or
+        std.mem.eql(u8, id, ecdsa ++ "\x01") or std.mem.eql(u8, id, "\x2a\x86\x48\xce\x38\x04\x03"))
+        .sha256 // md5/sha1 with RSA, ecdsa-with-SHA1, dsa-with-SHA1
+    else if (std.mem.eql(u8, id, rsa ++ "\x0e") or std.mem.eql(u8, id, ecdsa ++ "\x03\x01"))
+        .sha224
+    else if (std.mem.eql(u8, id, rsa ++ "\x0b") or std.mem.eql(u8, id, ecdsa ++ "\x03\x02"))
+        .sha256
+    else if (std.mem.eql(u8, id, rsa ++ "\x0c") or std.mem.eql(u8, id, ecdsa ++ "\x03\x03"))
+        .sha384
+    else if (std.mem.eql(u8, id, rsa ++ "\x0d") or std.mem.eql(u8, id, ecdsa ++ "\x03\x04"))
+        .sha512
+    else
+        return error.UnsupportedSignatureAlgorithm;
+    const sha2 = std.crypto.hash.sha2;
+    switch (hash) {
+        inline else => |h| {
+            const H = switch (h) {
+                .sha224 => sha2.Sha224,
+                .sha256 => sha2.Sha256,
+                .sha384 => sha2.Sha384,
+                .sha512 => sha2.Sha512,
+            };
+            H.hash(cert_der, out[0..H.digest_length], .{});
+            return out[0..H.digest_length];
+        },
+    }
+}
+
+/// One DER TLV at `at`: its tag, and where its content starts and ends,
+/// every bound checked (std's `der.Element.parse` indexes past the end of a
+/// short input).
+fn tlv(bytes: []const u8, at: usize) EndPointError!struct { tag: u8, start: usize, end: usize } {
+    if (at + 2 > bytes.len) return error.MalformedCertificate;
+    const tag = bytes[at];
+    const first = bytes[at + 1];
+    var start = at + 2;
+    var len: usize = first;
+    if (first & 0x80 != 0) {
+        const n = first & 0x7f;
+        if (n == 0 or n > 4 or start + n > bytes.len) return error.MalformedCertificate;
+        len = 0;
+        for (bytes[start..][0..n]) |b| len = len << 8 | b;
+        start += n;
+    }
+    if (len > bytes.len - start) return error.MalformedCertificate;
+    return .{ .tag = tag, .start = start, .end = start + len };
+}
 
 /// 18 random bytes as base64 (24 characters), the length libpq uses.
 pub const nonce_raw_len = 18;
@@ -326,4 +441,72 @@ test "a random nonce is 24 printable characters a server cannot confuse" {
     const n = nonceFromRandom(&raw, &out);
     try testing.expectEqual(@as(usize, 24), n.len);
     _ = try Client.init("", n);
+}
+
+test "channel binding: the GS2 header and c= for n, y and p=tls-server-end-point" {
+    var first: [700]u8 = undefined;
+    const hash: [32]u8 = @splat(0xab);
+    const cases = [_]struct { b: Binding, first: []const u8, c: []const u8, bound: bool }{
+        .{ .b = .none, .first = "n,,n=,r=nonce", .c = "c=biws,", .bound = false },
+        .{ .b = .client_supports, .first = "y,,n=,r=nonce", .c = "c=eSws,", .bound = false },
+        // base64("p=tls-server-end-point,," ++ 32 x 0xab)
+        .{ .b = .{ .tls_server_end_point = &hash }, .first = "p=tls-server-end-point,,n=,r=nonce", .c = "c=cD10bHMtc2VydmVyLWVuZC1wb2ludCwsq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=,", .bound = true },
+    };
+    for (cases) |case| {
+        var c = try Client.initBound("", "nonce", case.b);
+        defer c.deinit();
+        try testing.expectEqualStrings(case.first, try c.clientFirst(&first));
+        try testing.expectEqual(case.bound, c.channelBound());
+        var out: [512]u8 = undefined;
+        const final = try c.clientFinal("r=nonceSERVER,s=c2FsdA==,i=1", "pw", .{}, &out);
+        try testing.expect(std.mem.startsWith(u8, final, case.c));
+    }
+    try testing.expectError(error.InvalidState, Client.initBound("", "nonce", .{ .tls_server_end_point = "" }));
+}
+
+test "tlsServerEndPoint: the hash of the certificate's signature algorithm; a malformed certificate" {
+    const fixture = struct {
+        fn der(buf: []u8, pem: []const u8) ![]const u8 {
+            const begin = std.mem.indexOf(u8, pem, "-----\n").? + 6;
+            const end = std.mem.indexOf(u8, pem, "\n-----END").?;
+            var clean: [4096]u8 = undefined;
+            var n: usize = 0;
+            for (pem[begin..end]) |ch| if (ch != '\n') {
+                clean[n] = ch;
+                n += 1;
+            };
+            const len = try b64.Decoder.calcSizeForSlice(clean[0..n]);
+            try b64.Decoder.decode(buf[0..len], clean[0..n]);
+            return buf[0..len];
+        }
+    };
+    var buf: [2048]u8 = undefined;
+    // An ecdsa-with-SHA256 certificate.
+    const cert = try fixture.der(&buf, @embedFile("testdata/tls/server.pem"));
+    var out: [max_cbind_len]u8 = undefined;
+    var want: [32]u8 = undefined;
+    Sha256.hash(cert, &want, .{});
+    try testing.expectEqualSlices(u8, &want, try tlsServerEndPoint(cert, &out));
+    // The algorithm OID swapped in place (the signature no longer verifies,
+    // which does not matter here): ecdsa-with-SHA384 hashes with SHA-384.
+    const ecdsa_sha256 = "\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02";
+    const at = std.mem.lastIndexOf(u8, cert, ecdsa_sha256).?;
+    var patched: [2048]u8 = undefined;
+    @memcpy(patched[0..cert.len], cert);
+    patched[at + ecdsa_sha256.len - 1] = 0x03; // ecdsa-with-SHA384
+    var want384: [48]u8 = undefined;
+    std.crypto.hash.sha2.Sha384.hash(patched[0..cert.len], &want384, .{});
+    try testing.expectEqualSlices(u8, &want384, try tlsServerEndPoint(patched[0..cert.len], &out));
+    try testing.expectError(error.MalformedCertificate, tlsServerEndPoint(cert[0 .. cert.len - 1], &out));
+    try testing.expectError(error.MalformedCertificate, tlsServerEndPoint("\x30\x00", &out));
+    // Every truncation of a valid certificate, and a few random byte strings,
+    // without a panic.
+    for (0..cert.len) |n| _ = tlsServerEndPoint(cert[0..n], &out) catch {};
+    var prng: std.Random.DefaultPrng = .init(5);
+    var junk: [64]u8 = undefined;
+    for (0..5000) |_| {
+        prng.random().bytes(&junk);
+        junk[0] = 0x30;
+        _ = tlsServerEndPoint(junk[0..prng.random().uintAtMost(usize, junk.len)], &out) catch {};
+    }
 }

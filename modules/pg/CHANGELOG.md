@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — SCRAM-SHA-256-PLUS (channel binding) over TLS, chosen as libpq chooses it.
+  - The GS2 flag is `p=tls-server-end-point` with -PLUS, `y` over TLS without it, `n` otherwise.
+  - `channel_binding=require` accepts only a bound exchange.
+  - -PLUS offered without TLS is refused.
+  - `scram.Client.initBound`, `scram.Binding`, `scram.tlsServerEndPoint`; `startup.Options`
+    gains `ssl_in_use` and `channel_binding_data`; new error `ChannelBindingUnavailable`.
+  - A missing password is no longer sent as an empty one (libpq's behaviour).
+  - Live: a SCRAM server × sslmode × channel_binding × password; `channel_binding=require`
+    connects. 1062 outcomes, 0 differences. 14 mutants: 12 killed, 2 argued equivalent.
+
 - **2026-11-30** — Client certificates, CRLs and the TLS key log in `conn.connect`.
   - `sslcert` / `sslkey` / `sslpassword` (or `~/.postgresql/postgresql.{crt,key}`) through the new
     `tlsclient.ClientKeyPair`, with libpq's checks on the key file: it must exist, be regular, and

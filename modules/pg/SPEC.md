@@ -116,9 +116,22 @@ ReadyForQuery. It is fed decoded messages and writes its answers to the caller's
   - AuthenticationOk counts only after the server signature verified, so a server that skips
     SASLFinal is refused;
   - secrets (salted password, keys, proof) are wiped.
-- `channel_binding = require` refuses every authentication until TLS exists, as libpq does
-  without channel binding. GSS/SSPI are `AuthMethodUnsupported` until the provider seam
-  (Backlog).
+- **Channel binding** (SCRAM-SHA-256-PLUS, RFC 5802 §6, `tls-server-end-point` of RFC 5929 §4).
+  The mechanism is chosen as libpq's pg_SASL_init chooses it:
+  - over TLS, -PLUS when the server offers it and `channel_binding` is not `disable`;
+  - -PLUS offered without TLS is refused (a stripped connection);
+  - otherwise SCRAM-SHA-256, with GS2 flag `y` over TLS (we could bind; the server detects
+    the downgrade) or `n`.
+  - `channel_binding=require` needs TLS and -PLUS, answers no other method, and accepts
+    AuthenticationOk only after a bound exchange.
+  - The binding data is the server certificate hashed with its signature algorithm's hash, with
+    SHA-256 for MD5 and SHA-1 (`scram.tlsServerEndPoint`). For Ed25519, Ed448 and RSASSA-PSS
+    there is no single hash, so -PLUS fails there (`ChannelBindingUnavailable`).
+  - The certificate is read with a bounded TLV walk: std's `der.Element.parse` indexes past
+    the end of a short input, which a test found.
+- GSS/SSPI are `AuthMethodUnsupported` until the provider seam (Backlog).
+- A connection string without a password sends none: libpq reports that no password was
+  supplied rather than sending an empty one.
 
 **Connection strings** (`conninfo.zig`): the `keyword=value` and URI forms, as
 `PQconninfoParse` reads them. Keywords come from the pinned libpq's own option list, and the
@@ -341,10 +354,14 @@ run × `sslcertmode` (3) × `sslmode` (3):
 - a certificate of the same CA under another CN;
 - a missing certificate.
 
+A SCRAM server (`scram-sha-256`, so SCRAM-SHA-256-PLUS is offered over TLS) runs `sslmode` (4) ×
+`channel_binding` (3) × password (right, wrong, none). `channel_binding=require` connects over
+TLS on both sides: our -PLUS exchange is accepted by PostgreSQL 19.0.
+
 Last, one connection each with `sslkeylogfile` must log the same secrets (EXPORTER_SECRET
 aside).
 
-1026 outcomes are compared: OK with or without TLS, or a failure. There were 0 differences
+1062 outcomes are compared: OK with or without TLS, or a failure. There were 0 differences
 (2026-11-30), with fallbacks in both directions. The key files are copied with the modes
 libpq checks. libpq's outcomes are recorded in
 `src/testdata/tls_libpq.txt` and checked against the live run. They cannot be replayed without a
@@ -486,6 +503,14 @@ Mutants on the connection guards (2026-11-30, schemata): 11 ran, 10 KILLED and 1
   live by the matrix. A hermetic TLS server for them is in the Backlog.
 - A second run on the client-certificate and CRL guards (2026-11-30): 17 mutants, all KILLED.
   The `cert_sent` arm of the `sslcertmode` check needs a TLS handshake and is anchored live.
+- A third run on channel binding (2026-11-30): 14 mutants, 11 KILLED (one after a new case) and
+  1 HANG (an empty password sent, then waiting for an answer). Two are EQUIVALENT:
+  - The bound-exchange check on AuthenticationOk under `require`: the selection reaches the
+    authenticating state under `require` only with -PLUS, and refuses every non-SASL method
+    before it. The check stays as libpq's defence.
+  - `tlv`'s content-length bound: the end checks after it (certificate end equals input
+    length, algorithm within the certificate, OID within the algorithm) bound every slice
+    taken.
 
 ## What is deliberately not done
 
@@ -542,16 +567,13 @@ Planned, in this order (phase 1 aims at grade 3):
   - **SASLprep (RFC 4013) of the SCRAM password.** It is the identity for ASCII passwords, and
     where it fails libpq and the server use the raw bytes; so today a non-ASCII password that
     SASLprep would change does not authenticate. It needs stringprep predicates in `unitext`.
-  - SCRAM-SHA-256-PLUS (channel binding), with TLS.
-  - Parsing `require_auth` and `channel_binding` from the connection string, which come with the
-    connection string.
+  - SCRAM-SHA-256-PLUS for RSASSA-PSS server certificates (the hash in the parameters).
   - ctgrind on the SCRAM proof and signature compare.
   - The GSS provider interface.
 - **TLS, what is left** (every `sslmode`, both `sslnegotiation`s, roots incl. the system store,
   SNI and version bounds are done):
   - a hermetic TLS test server (`tlsserver`) for the TLS-only guards;
-  - OpenSSL's legacy encrypted keys (`Proc-Type: 4,ENCRYPTED`), which `keycodec` does not read;
-  - SCRAM-SHA-256-PLUS (channel binding).
+  - OpenSSL's legacy encrypted keys (`Proc-Type: 4,ENCRYPTED`), which `keycodec` does not read.
 - **Queries:** the simple and extended protocols, prepare/describe/close, text and binary
   formats, all error and notice fields, ParameterStatus, LISTEN/NOTIFY. Then pipeline mode,
   streaming of one large value, a zero-copy row view.

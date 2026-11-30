@@ -46,9 +46,15 @@ pub const Options = struct {
     /// Sent only if the server asks for it, by an allowed method.
     password: ?[]const u8 = null,
     allowed: Methods = .full,
-    /// libpq's `channel_binding`. Channel binding needs TLS, which this
-    /// machine does not run yet, so `require` refuses every authentication.
+    /// libpq's `channel_binding`: with TLS, SCRAM-SHA-256-PLUS when the
+    /// server offers it (`prefer`), or only that (`require`: every other
+    /// method, and an AuthenticationOk without a bound exchange, is refused).
     channel_binding: enum { disable, prefer, require } = .prefer,
+    /// The connection runs over TLS.
+    ssl_in_use: bool = false,
+    /// `scram.tlsServerEndPoint` of the server's certificate, null when it
+    /// cannot be computed (choosing -PLUS then fails, as in libpq).
+    channel_binding_data: ?[]const u8 = null,
     /// Where the SCRAM client nonce comes from (`std.Io.randomSecure`).
     /// Required only when the server asks for SCRAM.
     io: ?std.Io = null,
@@ -82,6 +88,9 @@ pub const Error = wire.EncodeError || std.mem.Allocator.Error || error{
     PasswordRequired,
     /// `channel_binding = require`, and the authentication offered none.
     ChannelBindingRequired,
+    /// SCRAM-SHA-256-PLUS chosen, and the server certificate's hash could
+    /// not be computed (`Options.channel_binding_data` null).
+    ChannelBindingUnavailable,
     /// SCRAM: the server's signature does not prove it knows the password.
     ServerAuthenticationFailed,
     /// SCRAM: the server asked for more PBKDF2 iterations than allowed.
@@ -199,6 +208,10 @@ pub const Startup = struct {
                     .ok => {
                         // After SCRAM, only a server that proved itself.
                         if (s.scram_client) |*c| if (!c.verified()) return error.ProtocolViolation;
+                        if (s.options.channel_binding == .require) {
+                            const c = if (s.scram_client) |*c| c else return error.ChannelBindingRequired;
+                            if (!c.channelBound()) return error.ChannelBindingRequired;
+                        }
                         s.auth_ok = true;
                         s.state = .after_auth;
                         return .more;
@@ -287,12 +300,27 @@ pub const Startup = struct {
                 s.used_password = true;
             },
             .sasl => |mechs| {
+                // libpq's pg_SASL_init: -PLUS when TLS is in use and binding
+                // is not disabled; -PLUS offered without TLS is a stripped
+                // connection; SCRAM-SHA-256 otherwise.
+                if (s.options.channel_binding == .require and !s.options.ssl_in_use) return error.ChannelBindingRequired;
+                var plus = false;
+                var plain = false;
                 var it = mechs.iterator();
-                var offered = false;
-                while (it.next()) |m| offered = offered or std.mem.eql(u8, m, scram.mechanism);
-                // Channel binding (-PLUS) needs TLS, which is not here yet.
-                if (s.options.channel_binding == .require) return error.ChannelBindingRequired;
-                if (!offered) return error.AuthMethodUnsupported;
+                while (it.next()) |m| {
+                    if (std.mem.eql(u8, m, scram.mechanism_plus)) {
+                        if (!s.options.ssl_in_use) return error.ProtocolViolation;
+                        if (s.options.channel_binding != .disable) plus = true;
+                    } else if (std.mem.eql(u8, m, scram.mechanism)) plain = true;
+                }
+                if (!plus and !plain) return error.AuthMethodUnsupported;
+                if (s.options.channel_binding == .require and !plus) return error.ChannelBindingRequired;
+                const binding: scram.Binding = if (plus)
+                    .{ .tls_server_end_point = s.options.channel_binding_data orelse return error.ChannelBindingUnavailable }
+                else if (s.options.channel_binding != .disable and s.options.ssl_in_use)
+                    .client_supports
+                else
+                    .none;
                 const pw = try s.passwordFor(.scram_sha_256);
                 _ = pw;
                 var raw: [scram.nonce_raw_len]u8 = undefined;
@@ -305,10 +333,10 @@ pub const Startup = struct {
                 };
                 // PostgreSQL takes the user from the startup packet and ignores
                 // the SCRAM user name; libpq sends it empty.
-                s.scram_client = scram.Client.init("", nonce) catch return error.InvalidArgument;
+                s.scram_client = scram.Client.initBound("", nonce, binding) catch return error.InvalidArgument;
                 var first_buf: [600]u8 = undefined;
                 const first = s.scram_client.?.clientFirst(&first_buf) catch return error.InvalidArgument;
-                try wire.writeSaslInitialResponse(w, scram.mechanism, first);
+                try wire.writeSaslInitialResponse(w, if (plus) scram.mechanism_plus else scram.mechanism, first);
                 s.used_password = true;
             },
             .gss, .sspi => {
@@ -868,4 +896,68 @@ test "SCRAM: a wrong password, a forged server signature, or an Ok without the s
         try s.begin(&w);
         try testing.expectError(error.RandomUnavailable, r.drive(&s, &w, null, null));
     }
+}
+
+test "SASL mechanism choice as libpq's pg_SASL_init: -PLUS over TLS, the GS2 flag, channel_binding" {
+    const both = comptime tmsg('R', "\x00\x00\x00\x0aSCRAM-SHA-256-PLUS\x00SCRAM-SHA-256\x00\x00");
+    const plain_only = comptime tmsg('R', "\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00");
+    const hash: [32]u8 = @splat(1);
+    const CB = @FieldType(Options, "channel_binding");
+    const Case = struct { offer: []const u8, cb: CB, ssl: bool, data: ?[]const u8 = &hash, want: anyerror![]const u8 };
+    for ([_]Case{
+        // TLS, -PLUS offered: bound unless disabled.
+        .{ .offer = both, .cb = .prefer, .ssl = true, .want = "SCRAM-SHA-256-PLUS\x00" ++ "\x00\x00\x00\x00p=tls-server-end-point,," },
+        .{ .offer = both, .cb = .require, .ssl = true, .want = "SCRAM-SHA-256-PLUS\x00" ++ "\x00\x00\x00\x00p=tls-server-end-point,," },
+        .{ .offer = both, .cb = .disable, .ssl = true, .want = "SCRAM-SHA-256\x00" ++ "\x00\x00\x00\x00n,," },
+        // TLS, only SCRAM-SHA-256: "y" (we could bind), or refused under require.
+        .{ .offer = plain_only, .cb = .prefer, .ssl = true, .want = "SCRAM-SHA-256\x00" ++ "\x00\x00\x00\x00y,," },
+        .{ .offer = plain_only, .cb = .disable, .ssl = true, .want = "SCRAM-SHA-256\x00" ++ "\x00\x00\x00\x00n,," },
+        .{ .offer = plain_only, .cb = .require, .ssl = true, .want = error.ChannelBindingRequired },
+        // No TLS: "n"; -PLUS offered is a stripped connection; require refused.
+        .{ .offer = plain_only, .cb = .prefer, .ssl = false, .want = "SCRAM-SHA-256\x00" ++ "\x00\x00\x00\x00n,," },
+        .{ .offer = both, .cb = .prefer, .ssl = false, .want = error.ProtocolViolation },
+        .{ .offer = plain_only, .cb = .require, .ssl = false, .want = error.ChannelBindingRequired },
+        // require without TLS is refused before the offer is read.
+        .{ .offer = both, .cb = .require, .ssl = false, .want = error.ChannelBindingRequired },
+        // -PLUS chosen and no certificate hash.
+        .{ .offer = both, .cb = .prefer, .ssl = true, .data = null, .want = error.ChannelBindingUnavailable },
+    }) |c| {
+        var buf: [512]u8 = undefined;
+        var s = Startup.init(testing.allocator, .{ .params = &user_params, .password = "x", .channel_binding = c.cb, .ssl_in_use = c.ssl, .channel_binding_data = c.data, .test_nonce = "nonce" });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        w = .fixed(&buf);
+        if (c.want) |want| {
+            _ = try drive(&s, c.offer, &w);
+            // SASLInitialResponse: 'p', length, mechanism, response length, response.
+            const out = w.buffered();
+            try testing.expectEqual(@as(u8, 'p'), out[0]);
+            const body = out[5..];
+            const nul = std.mem.indexOfScalar(u8, body, 0).?;
+            try testing.expectEqualStrings(want[0 .. std.mem.indexOfScalar(u8, want, 0).? + 1], body[0 .. nul + 1]);
+            const gs2_want = want[std.mem.indexOfScalar(u8, want, 0).? + 5 ..];
+            try testing.expect(std.mem.startsWith(u8, body[nul + 5 ..], gs2_want));
+        } else |e| {
+            try testing.expectError(e, drive(&s, c.offer, &w));
+        }
+    }
+}
+
+test "channel_binding=require: AuthenticationOk counts only after a bound exchange" {
+    // Without any SASL exchange, over TLS.
+    var buf: [256]u8 = undefined;
+    var s = Startup.init(testing.allocator, .{ .params = &user_params, .password = "x", .channel_binding = .require, .ssl_in_use = true });
+    defer s.deinit();
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    try testing.expectError(error.ChannelBindingRequired, drive(&s, auth_ok, &w));
+    // A cleartext request is never answered.
+    var t = Startup.init(testing.allocator, .{ .params = &user_params, .password = "x", .channel_binding = .require, .ssl_in_use = true });
+    defer t.deinit();
+    w = .fixed(&buf);
+    try t.begin(&w);
+    w = .fixed(&buf);
+    try testing.expectError(error.ChannelBindingRequired, drive(&t, comptime tmsg('R', "\x00\x00\x00\x03"), &w));
+    try testing.expectEqual(@as(usize, 0), w.buffered().len);
 }

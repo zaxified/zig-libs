@@ -256,7 +256,7 @@ pub const options = [_]Entry{
     .{ .name = "user", .status = .{ .done = "config.resolve + conn startup" } },
     .{ .name = "password", .status = .{ .done = "config.resolve + startup" } },
     .{ .name = "passfile", .status = .{ .done = "config.resolve (password file)" } },
-    .{ .name = "channel_binding", .status = p1 },
+    .{ .name = "channel_binding", .status = .{ .done = "startup (SCRAM-SHA-256-PLUS)" } },
     .{ .name = "connect_timeout", .status = p1 },
     .{ .name = "dbname", .status = .{ .done = "conn startup (database)" } },
     .{ .name = "host", .status = .{ .done = "conn.connect" } },

@@ -390,3 +390,9 @@ test "sslcertmode=require: AuthenticationOk without a certificate request ends t
         f.finish();
     }
 }
+
+test "no password: libpq sends no empty one, it reports none was supplied" {
+    // AuthenticationCleartextPassword; the client must hang up without a 'p'.
+    try expectRefused(&.{&.{ .startup, .{ .send = msg('R', "\x00\x00\x00\x03") } }}, "host=127.0.0.1 port={d} sslmode=disable", error.PasswordRequired);
+    try expectRefused(&.{&.{ .startup, .{ .send = msg('R', "\x00\x00\x00\x03") } }}, "host=127.0.0.1 port={d} sslmode=disable password=", error.PasswordRequired);
+}
