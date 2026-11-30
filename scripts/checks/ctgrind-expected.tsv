@@ -2678,5 +2678,5 @@ hashdigest	ReleaseFast	blake2b	1	0	0e1e86fe2e2d2033	374fd3c007d2890b
 # table, the response declassified before the encoder). Both claims in-file 0;
 # positive control 2026-11-30: a branch on the verdict and std.fmt hex each
 # add contexts (scram 1, md5 2).
-pg	ReleaseFast	scram	1	0	06e5fe54cf49d487	7f42d3fbe13a364e
-pg	ReleaseFast	md5	1	0	575b77192aad3d66	d8688daeda3c4a5b
+pg	ReleaseFast	scram	1	0	97e100923b5935bd	7f42d3fbe13a364e
+pg	ReleaseFast	md5	1	0	d6e225df46b3fa03	d8688daeda3c4a5b
