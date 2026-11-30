@@ -263,8 +263,10 @@ pub const Row = struct {
 pub const Rows = struct {
     c: *Conn,
     gen: u32,
-    /// Part of a simple query: its end is a result's end, not the command's.
-    multi: bool = false,
+    /// Whose rows these are: a lone query's (its end is the command's
+    /// end), a simple query's statement or a batch item's (its end is one
+    /// result's end; the script or batch reads on).
+    mode: Mode = .single,
     state: State = .start,
     fields: []pgq.Field = &.{},
     names: []u8 = &.{},
@@ -272,6 +274,7 @@ pub const Rows = struct {
     complete_: ?pgq.Complete = null,
 
     const State = enum { start, rows, finished, failed };
+    const Mode = enum { single, script, batch };
 
     /// Reads up to the start of the result (or its end, or the command's).
     fn begin(r: *Rows) ReplyError!void {
@@ -325,13 +328,14 @@ pub const Rows = struct {
             .tuples_ok, .command_ok, .empty_query => {
                 r.complete_ = .init(res.command_status);
                 r.state = .finished;
-                if (!r.multi) try r.toEnd();
+                if (r.mode == .single) try r.toEnd();
             },
             .fatal_error => {
                 r.state = .failed;
                 // The command is over at the server: read to its end, so the
-                // connection is ready for the next one.
-                try r.toEnd();
+                // connection is ready for the next one. A batch reads on
+                // itself (the rest up to the sync point is aborted).
+                if (r.mode != .batch) try r.toEnd();
                 return error.ServerError;
             },
             .copy_in, .copy_out, .copy_both => {
@@ -406,7 +410,7 @@ pub const Rows = struct {
     /// did) and frees the columns. A failure while draining leaves the
     /// connection broken.
     pub fn deinit(r: *Rows) void {
-        if (r.gen == r.c.cursor_gen and r.c.cursor_open and !r.multi) r.c.drainCursor() catch {};
+        if (r.gen == r.c.cursor_gen and r.c.cursor_open and r.mode == .single) r.c.drainCursor() catch {};
         r.freeColumns();
         r.* = undefined;
     }
@@ -464,6 +468,129 @@ pub const Results = struct {
         if (r.gen == r.c.cursor_gen and r.c.cursor_open) r.c.drainCursor() catch {};
         r.freeColumns();
         res.* = undefined;
+    }
+};
+
+/// What `Batch.next` gives, in the order the commands were queued.
+pub const Item = union(enum) {
+    /// A query's result set: read its rows before the next `next()` (rows
+    /// left unread are skipped). Its `complete()` follows the last row.
+    rows: *Rows,
+    /// A query without a result set (an INSERT, a SET, an empty query).
+    complete: pgq.Complete,
+    /// The server refused this query (`Conn.serverError()` has it); the
+    /// queries after it up to the sync point are `aborted`.
+    server_error: *const ServerError,
+    /// Skipped by the server after an earlier error, up to the sync point.
+    aborted,
+    /// A sync point was reached: the queries before it are committed (or,
+    /// after an error, rolled back) as one implicit transaction.
+    sync,
+};
+
+/// A pipeline on one connection (`Conn.batch`).
+pub const Batch = struct {
+    /// The rows an `Item.rows` points to (one result set at a time).
+    rows: Rows,
+
+    fn conn(b: *Batch) *Conn {
+        return b.rows.c;
+    }
+
+    fn live(b: *Batch) error{RowsClosed}!*Conn {
+        const c = b.conn();
+        if (b.rows.gen != c.cursor_gen or !c.cursor_open) return error.RowsClosed;
+        return c;
+    }
+
+    /// Queues one statement (Parse, Bind, Describe portal, Execute; no
+    /// Sync). Buffered: it goes out with the next `sync`, `next`, or when the
+    /// write buffer fills.
+    pub fn query(b: *Batch, sql: []const u8, args: Args) (CallError || error{RowsClosed})!void {
+        const c = try b.live();
+        if (c.broken) return error.ConnectionBroken;
+        c.sendStart() catch |e| return Conn.callError(e);
+        if (std.mem.indexOfScalar(u8, sql, 0) != null) return error.EmbeddedNul;
+        if (args.types.len > std.math.maxInt(u16)) return error.TooLarge;
+        _ = wire.bindLen("", "", args.formats, args.values, args.result_formats) catch |e| return switch (e) {
+            error.WriteFailed => unreachable, // nothing is written
+            error.EmbeddedNul => error.EmbeddedNul,
+            error.TooLarge => error.TooLarge,
+            error.InvalidArgument => error.InvalidArgument,
+        };
+        const text = try c.gpa.dupe(u8, sql);
+        c.writeExtended(sql, args) catch |e| {
+            c.gpa.free(text);
+            return Conn.callError(e);
+        };
+        c.m.stream_rows = true;
+        c.sendDone(.extended, text) catch |e| return Conn.callError(e);
+        c.unsynced += 1;
+        c.unsynced_flushed = false;
+    }
+
+    /// A sync point, and everything queued sent.
+    pub fn sync(b: *Batch) (ReplyError || error{RowsClosed})!void {
+        const c = try b.live();
+        if (c.broken) return error.ConnectionBroken;
+        try c.queueBatchSync();
+    }
+
+    /// The next outcome, reading as needed; null once everything queued
+    /// was answered. Queries queued after the last sync point are answered
+    /// too: a Flush request asks the server for their results without
+    /// ending their transaction.
+    pub fn next(b: *Batch) (RowsError)!?Item {
+        const c = try b.live();
+        const r = &b.rows;
+        // The previous result set's rows not read are skipped.
+        while (r.state == .rows) _ = try r.next();
+        r.freeColumns();
+        r.state = .start;
+        r.complete_ = null;
+        if (c.unsynced != 0 and !c.unsynced_flushed) {
+            if (c.broken) return error.ConnectionBroken;
+            wire.writeFlush(c.writer()) catch return c.lostCommand();
+            c.unsynced_flushed = true;
+        }
+        while (true) switch (try c.pump()) {
+            .columns => |rd| {
+                try r.setColumns(rd);
+                return .{ .rows = r };
+            },
+            .row => unreachable, // streamRow refuses a row before columns
+            .result => |res0| {
+                var res = res0;
+                defer res.deinit();
+                switch (res.status) {
+                    .command_ok, .empty_query, .tuples_ok => return .{ .complete = .init(res.command_status) },
+                    .fatal_error => return .{ .server_error = &c.last_error.? },
+                    .pipeline_aborted => return .aborted,
+                    .pipeline_sync => return .sync,
+                    .copy_in, .copy_out, .copy_both => {
+                        c.cursor_open = false;
+                        c.m.lost(c.gpa);
+                        c.desync();
+                        return error.CopyNotSupported;
+                    },
+                    .nonfatal_error => {
+                        c.desync();
+                        return error.ProtocolViolation;
+                    },
+                }
+            },
+            .done => if (c.m.queued() == 0 and c.m.status == .idle) return null,
+        };
+    }
+
+    /// Drains what is left (a sync point is added after queries that have
+    /// none, which commits them) and leaves pipeline mode; a failure while
+    /// draining leaves the connection broken.
+    pub fn deinit(b: *Batch) void {
+        const c = b.conn();
+        if (b.rows.gen == c.cursor_gen and c.cursor_open) c.drainCursor() catch {};
+        b.rows.freeColumns();
+        b.* = undefined;
     }
 };
 
@@ -685,6 +812,10 @@ pub const Conn = struct {
     /// drains it first (D3). `cursor_gen` tells a drained cursor apart.
     cursor_open: bool = false,
     cursor_gen: u32 = 0,
+    /// A batch's commands queued after its last sync point.
+    unsynced: usize = 0,
+    /// A Flush request went out for them (results come without a sync).
+    unsynced_flushed: bool = false,
 
     /// The protocol stream from the server (decrypted when TLS is in use).
     pub fn reader(c: *Conn) *Reader {
@@ -1154,7 +1285,7 @@ pub const Conn = struct {
         c.m.stream_rows = true;
         c.sendDone(.simple, text) catch |e| return callError(e);
         c.cursor_open = true;
-        return .{ .rows = .{ .c = c, .gen = c.cursor_gen, .multi = true } };
+        return .{ .rows = .{ .c = c, .gen = c.cursor_gen, .mode = .script } };
     }
 
     /// Before a call: an open cursor is drained (D3), and the previous
@@ -1170,13 +1301,48 @@ pub const Conn = struct {
     fn drainCursor(c: *Conn) ReplyError!void {
         c.cursor_gen +%= 1;
         defer c.cursor_open = false;
+        // A batch's commands after its last sync point get one, so that the
+        // server answers them (and ends their implicit transaction).
+        if (c.unsynced != 0) try c.queueBatchSync();
         while (true) switch (try c.pump()) {
-            .done => return,
+            // In a batch a null ends each command; the end is an idle machine
+            // with nothing queued.
+            .done => if (c.m.queued() == 0 and c.m.status == .idle) break,
             .result => |r0| {
                 var r = r0;
                 r.deinit();
             },
             .columns, .row => {},
+        };
+        if (c.m.pipeline != .off) c.m.exitPipeline() catch unreachable; // everything taken
+    }
+
+    // ── batches (the pipeline, as an object) ────────────────────────────────
+
+    /// A pipeline (libpq's pipeline mode, as an object): queue queries with
+    /// `b.query`, mark sync points with `b.sync`, take the outcomes in order
+    /// with `b.next`. Nothing waits for a round trip between queued
+    /// queries. An open `Rows`/`Results` is drained first, and a batch left
+    /// open is drained by the next call (D3).
+    pub fn batch(c: *Conn) CallError!Batch {
+        try c.beginCall();
+        if (c.broken) return error.ConnectionBroken;
+        if (!c.m.enterPipeline()) @panic("pg: Conn.batch while a libpq-shaped call is in progress");
+        c.cursor_open = true;
+        return .{ .rows = .{ .c = c, .gen = c.cursor_gen, .mode = .batch } };
+    }
+
+    fn queueBatchSync(c: *Conn) ReplyError!void {
+        c.m.reserve(c.gpa) catch |e| return e;
+        wire.writeSync(c.writer()) catch {
+            c.broken = true;
+            return c.lostCommand();
+        };
+        c.m.sent(c.gpa, .sync);
+        c.unsynced = 0;
+        c.flush() catch {
+            c.broken = true;
+            return c.lostCommand();
         };
     }
 

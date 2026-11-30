@@ -343,6 +343,15 @@ below move to a `tools/` adapter that keeps the differential):
   COPY calls exist (P2.2).
 - Error sets per call: `RequestError` (refused before anything is sent), `ReplyError`,
   `CallError` (both), `RowsError` (+ `RowsClosed`).
+- **Batches** (`Conn.batch`, libpq's pipeline mode as an object, no mode to enter or leave):
+  `b.query` queues a statement (no Sync, buffered), `b.sync` adds a sync point and sends,
+  `b.next` gives the outcomes in order as an `Item`: `rows` (a result set, streamed; unread
+  rows are skipped by the next `next`), `complete`, `server_error` (the typed error; the
+  queries after it up to the sync point come as `aborted`), `sync`; null once everything
+  queued is answered. Queries after the last sync point are answered too: `next` sends a
+  Flush request for them, without ending their implicit transaction. `deinit` (or the next
+  call on the connection, D3) adds a sync point after such queries, which commits them, and
+  drains the rest.
 
 **Queries** (`conn.Conn` over `query.Machine`: libpq's pqParseInput3 and PQgetResult rules,
 sans I/O):

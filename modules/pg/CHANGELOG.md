@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **ADDITIVE (P2.0):** `Conn.batch` — the pipeline as an object (`Batch.query`,
+  `sync`, `next` → `Item`: rows, complete, server_error, aborted, sync); results of queries
+  after the last sync point come by a Flush request; `deinit` and the next call (D3) sync and
+  drain what is left.
+
 - **2026-12-01** — **ADDITIVE (P2.0, the reshaped API, first part):**
   - `Conn.query` / `exec` / `simpleQuery` with streamed `Rows` (borrowed rows, no allocation
     per row; `columns`, `complete`, `collect`), typed `Complete` (tag, `rowsAffected`, `oid`)

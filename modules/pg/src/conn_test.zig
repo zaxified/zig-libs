@@ -2980,3 +2980,106 @@ test "while rows are open, nextNotification takes a NOTIFY but leaves rows, colu
     c.close();
     finishQueries(&f);
 }
+
+// ── batches ──────────────────────────────────────────────────────────────────
+
+/// What `Batch.query` sends: Parse, Bind, Describe, Execute (no Sync).
+const batch_reads = [_]Step{ .{ .read = 'P' }, .{ .read = 'B' }, .{ .read = 'D' }, .{ .read = 'E' } };
+
+test "batch: queries queued, one sync point, outcomes in order" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &(batch_reads ++ batch_reads ++ batch_reads ++ [_]Step{
+        .{ .read = 'S' },
+        .{ .send = parsed_bound ++ msg('n', "") ++ msg('C', "INSERT 0 1\x00") ++
+            parsed_bound ++ msg('T', rd_id_name) ++ row_1_ann ++ row_2_null ++ msg('C', "SELECT 2\x00") ++
+            parsed_bound ++ msg('T', rd_id_name) ++ row_1_ann ++ msg('C', "SELECT 1\x00") ++ msg('Z', "T") },
+    }), .{});
+    {
+        var b = try c.batch();
+        defer b.deinit();
+        try b.query("INSERT INTO t VALUES ($1, $2)", .{ .values = &.{ "1", "ann" } });
+        try b.query("SELECT id, name FROM t", .{});
+        try b.query("SELECT id, name FROM t LIMIT 1", .{});
+        try b.sync();
+        const one = (try b.next()).?;
+        try testing.expectEqualStrings("INSERT 0 1", one.complete.tag());
+        const two = (try b.next()).?;
+        try testing.expectEqualStrings("ann", (try two.rows.next()).?.get(1).?);
+        try testing.expect((try two.rows.next()).?.isNull(1));
+        try testing.expectEqual(@as(?conn.Row, null), try two.rows.next());
+        try testing.expectEqualStrings("SELECT 2", two.rows.complete().?.tag());
+        // The third result set is not read: the next item skips it.
+        try testing.expect((try b.next()).? == .rows);
+        try testing.expect((try b.next()).? == .sync);
+        try testing.expectEqual(@as(?conn.Item, null), try b.next());
+    }
+    try testing.expectEqual(conn.TransactionStatus.in_transaction, c.transactionStatus());
+    c.close();
+    finishQueries(&f);
+}
+
+test "batch: an error aborts the rest up to the sync point; the next segment runs" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &(batch_reads ++ batch_reads ++ batch_reads ++ [_]Step{.{ .read = 'S' }} ++ batch_reads ++ [_]Step{
+        .{ .read = 'S' },
+        .{ .send = parsed_bound ++ msg('n', "") ++ msg('C', "INSERT 0 1\x00") ++
+            msg('E', "SERROR\x00VERROR\x00C23505\x00Mduplicate key\x00\x00") ++ msg('Z', "I") ++
+            parsed_bound ++ msg('n', "") ++ msg('C', "SET\x00") ++ msg('Z', "I") },
+    }), .{});
+    {
+        var b = try c.batch();
+        defer b.deinit();
+        try b.query("INSERT INTO t VALUES (1)", .{});
+        try b.query("INSERT INTO t VALUES (1)", .{});
+        try b.query("INSERT INTO t VALUES (2)", .{});
+        try b.sync();
+        try b.query("SET x = 1", .{});
+        try b.sync();
+        try testing.expectEqualStrings("INSERT 0 1", (try b.next()).?.complete.tag());
+        const err = (try b.next()).?;
+        try testing.expectEqualStrings("23505", &err.server_error.sqlstate.code);
+        try testing.expect(c.serverError() == err.server_error);
+        try testing.expect((try b.next()).? == .aborted);
+        try testing.expect((try b.next()).? == .sync);
+        try testing.expectEqualStrings("SET", (try b.next()).?.complete.tag());
+        try testing.expect((try b.next()).? == .sync);
+        try testing.expectEqual(@as(?conn.Item, null), try b.next());
+    }
+    try testing.expect(!c.broken);
+    c.close();
+    finishQueries(&f);
+}
+
+test "batch: results without a sync come by a Flush request; deinit syncs what is left" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &(batch_reads ++ [_]Step{
+        .{ .read = 'H' },
+        .{ .send = parsed_bound ++ msg('n', "") ++ msg('C', "INSERT 0 1\x00") },
+    } ++ batch_reads ++ [_]Step{
+        .{ .read = 'S' },
+        .{ .send = parsed_bound ++ msg('n', "") ++ msg('C', "INSERT 0 1\x00") ++ msg('Z', "T") },
+    } ++ extended_reads ++ [_]Step{
+        .{ .send = parsed_bound ++ msg('n', "") ++ msg('C', "COMMIT\x00") ++ msg('Z', "I") },
+    }), .{});
+    var b = try c.batch();
+    try b.query("INSERT INTO t VALUES (1)", .{});
+    try testing.expectEqualStrings("INSERT 0 1", (try b.next()).?.complete.tag());
+    try b.query("INSERT INTO t VALUES (2)", .{});
+    // A new call drains the batch (D3): the second insert gets its sync.
+    try testing.expectEqualStrings("COMMIT", (try c.exec("COMMIT", .{})).tag());
+    try testing.expectError(error.RowsClosed, b.next());
+    try testing.expectError(error.RowsClosed, b.query("SELECT 1", .{}));
+    b.deinit();
+    c.close();
+    finishQueries(&f);
+    try testing.expectEqual(@as(usize, 15), f.seen[0].reads.load(.monotonic));
+}
