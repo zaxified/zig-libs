@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+#
+# gen_tls_fixtures.sh — the recipe for modules/pg/src/testdata/tls/: a throwaway
+# test CA, leaf certificates with the subjectAltName / commonName combinations
+# libpq's host-name check treats differently from RFC 9525 (the CN fallback,
+# its wildcard rule, IP entries), the server certificate the TLS interop
+# sessions use, and a second CA that must NOT verify it.
+#
+# Every key here is a test key, generated fresh, committed on purpose, and
+# worth nothing. Needs the `openssl` CLI (any 3.x). Run from the repository
+# root; it rewrites the directory:
+#
+#     modules/pg/tools/gen_tls_fixtures.sh
+set -euo pipefail
+
+out=modules/pg/src/testdata/tls
+[[ -d modules/pg ]] || { echo "run from the repository root" >&2; exit 2; }
+mkdir -p "$out"
+tmp="$(mktemp -d)"
+trap 'rm -f "$tmp"/*; rmdir "$tmp"' EXIT
+
+days=36500
+key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1" 2>/dev/null; }
+
+ca() { # name subject
+    key "$out/$1.key"
+    openssl req -x509 -new -key "$out/$1.key" -subj "$2" -days $days -sha256 \
+        -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+        -out "$out/$1.pem"
+}
+
+leaf() { # name subject [subjectAltName]
+    local name=$1 subj=$2 san=${3:-}
+    key "$tmp/$name.key"
+    openssl req -new -key "$tmp/$name.key" -subj "$subj" -out "$tmp/$name.csr"
+    {
+        echo "basicConstraints=CA:FALSE"
+        echo "keyUsage=critical,digitalSignature"
+        echo "extendedKeyUsage=serverAuth,clientAuth"
+        [[ -n "$san" ]] && echo "subjectAltName=$san"
+    } >"$tmp/$name.ext"
+    openssl x509 -req -in "$tmp/$name.csr" -CA "$out/ca.pem" -CAkey "$out/ca.key" -CAcreateserial \
+        -days $days -sha256 -extfile "$tmp/$name.ext" -out "$tmp/$name.pem" 2>/dev/null
+    openssl x509 -in "$tmp/$name.pem" -outform DER -out "$out/$name.der"
+    # The server of the host-name differential presents each leaf in turn.
+    cp "$tmp/$name.pem" "$out/$name.pem"
+    cp "$tmp/$name.key" "$out/$name.key"
+}
+
+ca ca "/CN=pg test CA"
+ca otherca "/CN=pg other test CA"
+
+# Host-name check fixtures (DER, leaf only).
+leaf san_dns "/CN=ignored.example.com" "DNS:db.example.com,DNS:*.wild.example.com"
+leaf san_ip "/CN=cn-ip" "IP:127.0.0.1,IP:::1"
+leaf cn_only "/CN=cn.example.com"
+leaf cn_wild "/CN=*.cnwild.example.com"
+leaf dns_san_ip_cn "/CN=127.0.0.1" "DNS:only.example.com"
+leaf ip_san_name_cn "/CN=name.example.com" "IP:10.0.0.1"
+
+# The server certificate of the TLS sessions (PEM chain + key), and a client certificate.
+key "$out/server.key"
+openssl req -new -key "$out/server.key" -subj "/CN=localhost" -out "$tmp/server.csr"
+printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n' >"$tmp/server.ext"
+openssl x509 -req -in "$tmp/server.csr" -CA "$out/ca.pem" -CAkey "$out/ca.key" -CAcreateserial \
+    -days $days -sha256 -extfile "$tmp/server.ext" -out "$out/server.pem" 2>/dev/null
+key "$out/client.key"
+openssl req -new -key "$out/client.key" -subj "/CN=postgres" -out "$tmp/client.csr"
+printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n' >"$tmp/client.ext"
+openssl x509 -req -in "$tmp/client.csr" -CA "$out/ca.pem" -CAkey "$out/ca.key" -CAcreateserial \
+    -days $days -sha256 -extfile "$tmp/client.ext" -out "$out/client.pem" 2>/dev/null
+
+rm -f "$out"/*.srl
+echo "wrote $(ls "$out" | wc -l) files to $out"

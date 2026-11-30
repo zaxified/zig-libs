@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — The verify-full server identity check with libpq's rules (`tlsname.verify`):
+  every SAN entry, a dNSName as a string and an iPAddress against the host read with
+  `inet_aton`/`inet_pton`; the CN only without a SAN of the host's kind; libpq's one-label
+  wildcard; no trailing-dot folding.
+  - Checked against the pinned libpq connecting with `sslmode=verify-full` to a TLS PostgreSQL
+    19.0 that presents six fixture certificates in turn: 132 verdicts, 0 differences, replayed
+    hermetically.
+  - New: `tools/gen_tls_fixtures.sh`, the test CA and fixtures; `pgoracle connect`. The module
+    now depends on `x509`.
+
 - **2026-11-30** — The password file in `config.resolve`: `passfile` or `~/.pgpass`, looked up per
   host as libpq does.
   - Fields with `*` and `\` escapes; `localhost` stands for an empty host or the default socket

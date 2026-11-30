@@ -23,7 +23,7 @@ pub const meta = .{
     // shared or global.
     .concurrency = .single_owner,
     .model_after = "libpq (PostgreSQL 19.0) as the behaviour reference; the PostgreSQL frontend/backend protocol documentation for the wire format",
-    .deps = .{},
+    .deps = .{"x509"}, // x509: certificate parsing for the verify-full host check
 };
 
 /// The libpq release this module mirrors. Every behaviour-level comparison
@@ -54,6 +54,10 @@ pub const conninfo = @import("conninfo.zig");
 /// derivation and checks, as libpq completes a connection string.
 pub const config = @import("config.zig");
 
+/// The verify-full server identity check, with libpq's rules (CN fallback,
+/// its wildcard, inet_aton addresses).
+pub const tlsname = @import("tlsname.zig");
+
 /// What the pinned libpq reports about itself, observed from the running
 /// library by `tools/interop.zig` (never taken from PostgreSQL's source):
 /// its connection options with their environment variables and compiled-in
@@ -81,6 +85,7 @@ test {
     _ = @import("scram.zig");
     _ = @import("conninfo.zig");
     _ = @import("config.zig");
+    _ = @import("tlsname.zig");
     _ = @import("session_replay.zig");
     _ = @import("coverage.zig");
     _ = @import("libpq_sync.zig");

@@ -76,6 +76,8 @@ const test_password = "pw-zig-libs";
 const conninfo_corpus = work_dir ++ "/conninfo.in";
 const conninfo_verdicts = "modules/pg/src/testdata/conninfo_libpq.txt";
 const config_verdicts = "modules/pg/src/testdata/config_libpq.txt";
+const tlsname_verdicts = "modules/pg/src/testdata/tlsname_libpq.txt";
+const tls_fixtures = "modules/pg/src/testdata/tls";
 
 const Auth = enum {
     trust,
@@ -252,6 +254,31 @@ pub fn main(init: std.process.Init) !u8 {
             bad += 1;
         }
         std.debug.print("interop-pg: effective options: {d} inputs, {d} differ\n", .{ inputs, mismatches });
+    }
+
+    std.debug.print("interop-pg: step verify-full host names (TLS server)\n", .{});
+    {
+        var recorded: std.Io.Writer.Allocating = .init(gpa);
+        defer recorded.deinit();
+        const n, const mismatches = try hostNameDifferential(gpa, io, env, mount, &recorded.writer);
+        if (mismatches != 0) {
+            std.debug.print("FAIL: {d} of {d} verify-full verdicts differ from libpq\n", .{ mismatches, n });
+            bad += 1;
+        }
+        if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tlsname_verdicts, .data = recorded.written() });
+            std.debug.print("interop-pg: wrote {s} ({d} verdicts)\n", .{ tlsname_verdicts, n });
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, tlsname_verdicts, gpa, .limited(1 << 20))) |committed| {
+            defer gpa.free(committed);
+            if (!std.mem.eql(u8, committed, recorded.written())) {
+                std.debug.print("FAIL: {s} differs from libpq's live verdicts — run with --capture and review\n", .{tlsname_verdicts});
+                bad += 1;
+            }
+        } else |e| {
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ tlsname_verdicts, @errorName(e) });
+            bad += 1;
+        }
+        std.debug.print("interop-pg: verify-full host names: {d} verdicts, {d} differ\n", .{ n, mismatches });
     }
 
     var session_messages: usize = 0;
@@ -1012,4 +1039,143 @@ fn runScenario(
             mismatches.* += 1;
         }
     }
+}
+
+// ── verify-full host names: libpq against a TLS server ──────────────────────
+
+const name_fixtures = [_][]const u8{ "san_dns", "san_ip", "cn_only", "cn_wild", "dns_san_ip_cn", "ip_san_name_cn" };
+const name_hosts = [_][]const u8{
+    "db.example.com",      "DB.EXAMPLE.COM",       "x.wild.example.com", "wild.example.com", "a.b.wild.example.com",
+    "ignored.example.com", "db.example.com.",      "127.0.0.1",          "127.1",            "0x7f.0.0.1",
+    "::1",                 "0:0:0:0:0:0:0:1",      "127.0.0.2",          "cn-ip",            "cn.example.com",
+    "CN.example.com",      "a.cnwild.example.com", "cnwild.example.com", "only.example.com", "name.example.com",
+    "10.0.0.1",            "localhost",
+};
+
+/// One simple query as the `postgres` superuser over plain TCP (trust).
+fn adminQuery(gpa: std.mem.Allocator, io: std.Io, port: u16, sql: []const u8) ![]u8 {
+    var c = try Conn.open(io, port);
+    defer c.close(io);
+    c.wire(io);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try c.startup(&.{ .{ .name = "user", .value = "postgres" }, .{ .name = "database", .value = "postgres" } });
+    if (try c.readUntilReady(gpa, &out, .startup) != 'Z') return error.StartupRefused;
+    out.clearRetainingCapacity();
+    try pg.wire.writeQuery(&c.writer.interface, sql);
+    try c.writer.interface.flush();
+    _ = try c.readUntilReady(gpa, &out, .query);
+    try pg.wire.writeTerminate(&c.writer.interface);
+    try c.writer.interface.flush();
+    // Refuse an ErrorResponse; return the first DataRow's first value, if any.
+    var rest: []const u8 = out.items;
+    var first: ?[]const u8 = null;
+    while (rest.len > 0) switch (try pg.frame.next(rest, pg.frame.max_payload_len)) {
+        .need => break,
+        .message => |m| {
+            rest = rest[m.consumed..];
+            switch (try pg.wire.decode(m.msg)) {
+                .error_response => |f| {
+                    std.debug.print("interop-pg: `{s}` failed: {s}\n", .{ sql, f.get('M') orelse "?" });
+                    return error.AdminQueryFailed;
+                },
+                .data_row => |d| if (first == null) {
+                    var it = d.iterator();
+                    if (it.next()) |v| first = v;
+                },
+                else => {},
+            }
+        },
+    };
+    const value = try gpa.dupe(u8, first orelse "");
+    out.deinit(gpa);
+    return value;
+}
+
+fn hostNameDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, oracle_mount: []const u8, recorded: *std.Io.Writer) !struct { usize, usize } {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const certs_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, tls_fixtures, a);
+    const work = work_dir ++ "/tls";
+    try std.Io.Dir.cwd().createDirPath(io, work);
+    const work_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, work, a);
+
+    // A TLS server; the key must belong to the server's user, so the
+    // certificates are copied in before the image's entrypoint runs.
+    const port = try Server.freePort(io);
+    // The certificate files are fixed paths: a -c setting outranks ALTER SYSTEM,
+    // so a leaf is swapped by copying it over current.* and reloading.
+    const start = try std.fmt.allocPrint(a, "mkdir -p /tmp/certs && cp /certs/* /tmp/certs/ && cp /tmp/certs/server.pem /tmp/certs/current.pem && " ++
+        "cp /tmp/certs/server.key /tmp/certs/current.key && chown -R postgres:postgres /tmp/certs && chmod 600 /tmp/certs/*.key && " ++
+        "exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/certs/current.pem -c ssl_key_file=/tmp/certs/current.key " ++
+        "-c listen_addresses=127.0.0.1 -c port={d}", .{port});
+    const raw_id = try run(a, io, env, &.{
+        "podman", "run",                                                    "-d",           "--rm", "--network", "host", "-e",  "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_PASSWORD=unused",
+        "-v",     try std.fmt.allocPrint(a, "{s}:/certs:ro", .{certs_abs}), "--entrypoint", "sh",   image,       "-c",   start,
+    });
+    const id = std.mem.trim(u8, raw_id, " \n");
+    defer Server.kill(gpa, io, env, id);
+    var up = false;
+    for (0..300) |_| {
+        if (Server.ready(gpa, io, port)) {
+            up = true;
+            break;
+        }
+        try io.sleep(.fromMilliseconds(200), .awake);
+    }
+    if (!up) return error.ServerNotReady;
+
+    var n: usize = 0;
+    var mismatches: usize = 0;
+    for (name_fixtures) |fx| {
+        // Present this leaf: copy it over current.*, reload, and wait until a new
+        // session sees the log_line_prefix changed in the same reload.
+        gpa.free(try run(gpa, io, env, &.{
+            "podman",                                                                                                                                                                                                                   "exec", id, "sh", "-c",
+            try std.fmt.allocPrint(a, "cp /tmp/certs/{s}.pem /tmp/certs/current.pem && cp /tmp/certs/{s}.key /tmp/certs/current.key && chown postgres:postgres /tmp/certs/current.* && chmod 600 /tmp/certs/current.key", .{ fx, fx }),
+        }));
+        const marker = try std.fmt.allocPrint(a, "%m [%p] {s} ", .{fx});
+        gpa.free(try adminQuery(gpa, io, port, try std.fmt.allocPrint(a, "ALTER SYSTEM SET log_line_prefix = '{s}'", .{marker})));
+        gpa.free(try adminQuery(gpa, io, port, "SELECT pg_reload_conf()"));
+        var seen = false;
+        for (0..100) |_| {
+            const v = try adminQuery(gpa, io, port, "SHOW log_line_prefix");
+            defer gpa.free(v);
+            if (std.mem.eql(u8, v, marker)) {
+                seen = true;
+                break;
+            }
+            try io.sleep(.fromMilliseconds(100), .awake);
+        }
+        if (!seen) return error.CertificateNotReloaded;
+
+        var inputs: std.Io.Writer.Allocating = .init(a);
+        for (name_hosts) |h| {
+            const ci = try std.fmt.allocPrint(a, "host='{s}' hostaddr=127.0.0.1 port={d} sslmode=verify-full sslrootcert=/certs/ca.pem user=postgres dbname=postgres connect_timeout=10", .{ h, port });
+            try inputs.writer.print("{x}\n", .{ci});
+        }
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work ++ "/in.hex", .data = inputs.written() });
+        const out = try run(a, io, env, &.{
+            "podman", "run",        "--rm", "--network",                                              "host", "--security-opt",                                       "label=disable", "--entrypoint", "/pgoracle",
+            "-v",     oracle_mount, "-v",   try std.fmt.allocPrint(a, "{s}:/certs:ro", .{certs_abs}), "-v",   try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), image,           "connect",      "/work/in.hex",
+        });
+        const der = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/{s}.der", .{ tls_fixtures, fx }), a, .limited(1 << 16));
+        var lines = std.mem.splitScalar(u8, out, '\n');
+        for (name_hosts) |h| {
+            const line = lines.next() orelse return error.OracleShort;
+            const libpq_ok = std.mem.eql(u8, line, "OK");
+            const ours_ok = if (pg.tlsname.verify(der, h)) |_| true else |_| false;
+            try recorded.print("{s}\t{x}\t{s}\n", .{ fx, h, if (libpq_ok) "OK" else "ERR" });
+            n += 1;
+            if (libpq_ok != ours_ok) {
+                mismatches += 1;
+                const msg_hex = if (std.mem.indexOfScalar(u8, line, '\t')) |t| line[t + 1 ..] else "";
+                const msg = try a.alloc(u8, msg_hex.len / 2);
+                _ = std.fmt.hexToBytes(msg, msg_hex) catch {};
+                std.debug.print("FAIL: verify-full {s} host {s}: libpq {s}, ours {s} ({s})\n", .{ fx, h, if (libpq_ok) "OK" else "ERR", if (ours_ok) "OK" else "ERR", std.mem.trim(u8, msg, "\n") });
+            }
+        }
+    }
+    return .{ n, mismatches };
 }

@@ -156,6 +156,16 @@ The environment and the files come through `config.Environment`. Build-dependent
    - A file that is not regular, or that grants group or world access, is ignored, as libpq
      ignores it (`Environment.statFn`).
 
+**The verify-full host check** (`tlsname.zig`) follows libpq's rules, which differ from RFC 9525
+and from this collection's `x509.hostname`:
+- every SAN entry is compared: a dNSName as a string, an iPAddress against the host read as an
+  address (`inet_aton` forms such as `127.1` and `0x7f.0.0.1` included);
+- the subject commonName counts only when there is no SAN entry of the host's own kind;
+- the wildcard `*.rest` stands for exactly one non-empty left-most label, with no minimum label
+  count;
+- there is no trailing-dot folding;
+- an embedded NUL fails the check.
+
 **Where the server and the documentation differ.** The documentation calls NegotiateProtocolVersion's
 first field the "newest minor protocol version". PostgreSQL 19.0 sends the FULL version number
 there (0x00030002 for 3.2). `newest_version` holds that number, and the replay test pins it.
@@ -270,6 +280,24 @@ A ninth scenario covers the password file, and `PQpass` is compared on every res
 
 The recording keeps each file's mode. 9 scenarios, 909 results, 0 differences.
 
+**verify-full host names, differential.** The interop program starts PostgreSQL 19.0 with TLS
+and presents, in turn, six leaf certificates from `src/testdata/tls/`:
+- SAN dNSName with a wildcard;
+- SAN iPAddress;
+- CN only;
+- a wildcard CN;
+- a dNSName SAN with an IP CN;
+- an iPAddress SAN with a name CN.
+
+The leaf is swapped by copying it over the server's certificate file and reloading; a `-c` setting
+outranks ALTER SYSTEM. libpq connects to each with `sslmode=verify-full` and 22 host names
+(`hostaddr` fixes the address, `host` is what is checked). Its 132 verdicts equal `tlsname.verify`
+and are replayed hermetically (`testdata/tlsname_libpq.txt`).
+
+The fixtures, test keys included and worthless, are made by `tools/gen_tls_fixtures.sh`
+(`openssl` CLI) with a throwaway CA. A second CA that must not verify them is there for the TLS
+sessions to come.
+
 **Anchor grade:** class A · oracle MIXED
 
 ## Verification
@@ -300,6 +328,8 @@ The recording keeps each file's mode. 9 scenarios, 909 results, 0 differences.
 - connection strings: hand cases for both forms; every libpq keyword accepted; 20,000 random
   strings without a panic; allocation failure at every point; the replay of libpq's recorded
   verdicts;
+- the verify-full host check: each fixture against matching and non-matching hosts, `inet_aton`
+  forms, truncated certificates, the replay of libpq's verdicts;
 - effective options: defaults, host lists, the service file and its errors, the validations,
   the password file (fields, wildcards, escapes, per host, permissions), allocation failure, and
   the replay of the recorded scenarios.

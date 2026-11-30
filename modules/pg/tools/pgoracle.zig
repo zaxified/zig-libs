@@ -30,6 +30,8 @@
 //!                                 refused the options themselves (a failed connection
 //!                                 attempt afterwards, which is all this network-less
 //!                                 container can do, still counts as `OK`)
+//!     pgoracle connect <file>     for each hex-encoded connection string: PQconnectdb's
+//!                                 outcome, `OK` or `ERR\t<hex error message>`
 //!     pgoracle exports [path]     the defined global functions and objects in libpq's
 //!                                 dynamic symbol table, sorted (default path: the
 //!                                 Debian location of libpq.so.5)
@@ -156,6 +158,30 @@ pub fn main(init: std.process.Init) !u8 {
                 try out.print("\tPQpass={x}", .{if (pass(conn)) |p| std.mem.span(p) else ""});
                 try out.writeByte('\n');
             }
+        } else if (std.mem.eql(u8, cmd, "connect")) {
+            const path = args.next() orelse return usage();
+            const Conn = opaque {};
+            const connectdb = lib.lookup(*const fn ([*:0]const u8) callconv(.c) ?*Conn, "PQconnectdb") orelse return missing("PQconnectdb");
+            const status = lib.lookup(*const fn (?*Conn) callconv(.c) c_int, "PQstatus") orelse return missing("PQstatus");
+            const errmsg = lib.lookup(*const fn (?*Conn) callconv(.c) ?[*:0]const u8, "PQerrorMessage") orelse return missing("PQerrorMessage");
+            const finish = lib.lookup(*const fn (?*Conn) callconv(.c) void, "PQfinish") orelse return missing("PQfinish");
+            const data = try std.Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .limited(64 << 20));
+            defer init.gpa.free(data);
+            const body = if (std.mem.endsWith(u8, data, "\n")) data[0 .. data.len - 1] else data;
+            var lines = std.mem.splitScalar(u8, body, '\n');
+            while (lines.next()) |hex| {
+                const raw = try init.gpa.allocSentinel(u8, hex.len / 2, 0);
+                defer init.gpa.free(raw);
+                _ = try std.fmt.hexToBytes(raw, hex);
+                const conn = connectdb(raw.ptr);
+                defer finish(conn);
+                if (status(conn) == 0) {
+                    try out.writeAll("OK\n");
+                } else {
+                    const msg = if (errmsg(conn)) |m| std.mem.span(m) else "";
+                    try out.print("ERR\t{x}\n", .{msg});
+                }
+            }
         } else if (std.mem.eql(u8, cmd, "conninfo")) {
             const path = args.next() orelse return usage();
             const parse = lib.lookup(*const fn ([*:0]const u8, *?[*:0]u8) callconv(.c) ?[*]ConninfoOption, "PQconninfoParse") orelse return missing("PQconninfoParse");
@@ -198,7 +224,7 @@ fn field(out: *std.Io.Writer, s: ?[*:0]const u8) !void {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: pgoracle version | conndefaults | conninfo <file> | effective <file> | env | exports [path]\n", .{});
+    std.debug.print("usage: pgoracle version | conndefaults | conninfo <file> | effective <file> | connect <file> | env | exports [path]\n", .{});
     return 2;
 }
 
