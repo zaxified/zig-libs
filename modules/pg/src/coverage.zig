@@ -35,12 +35,13 @@ const openssl = "OpenSSL-specific; there is no OpenSSL, tlsclient's session view
 const legacy_copy = "the obsolete line-based COPY interface; superseded by the CopyData calls (phase 2)";
 const expbuffer = "libpq's internal string builder, exported for its own tools; std.Io.Writer.Allocating fills that role";
 const printer = "a legacy pretty-printer for psql-style output";
+const cancel_obsolete = "obsolete since PostgreSQL 17 (libpq: \"Obsolete Functions for Sending Cancel Requests\"): a blocking call over an unencrypted socket; PQcancelCreate and the cancel-connection calls are the parity bar";
 const thread_hook = "libpq's global-state locking hooks; this module keeps no global state";
 
 pub const exports = [_]Entry{
     .{ .name = "PQbackendPID", .status = .{ .done = "conn.Conn.backend_pid" } },
     .{ .name = "PQbinaryTuples", .status = p1 },
-    .{ .name = "PQcancel", .status = p1 },
+    .{ .name = "PQcancel", .status = no(cancel_obsolete) },
     .{ .name = "PQcancelBlocking", .status = p1 },
     .{ .name = "PQcancelCreate", .status = p1 },
     .{ .name = "PQcancelErrorMessage", .status = p1 },
@@ -99,10 +100,10 @@ pub const exports = [_]Entry{
     .{ .name = "PQfireResultCreateEvents", .status = p2 },
     .{ .name = "PQflush", .status = p1 },
     .{ .name = "PQfmod", .status = p1 },
-    .{ .name = "PQfn", .status = p2 },
+    .{ .name = "PQfn", .status = no("the fast-path interface, obsolete per libpq's documentation (a prepared statement does the same); large objects go through the server's lo_* SQL functions instead") },
     .{ .name = "PQfname", .status = p1 },
     .{ .name = "PQfnumber", .status = p1 },
-    .{ .name = "PQfreeCancel", .status = p1 },
+    .{ .name = "PQfreeCancel", .status = no(cancel_obsolete) },
     .{ .name = "PQfreeNotify", .status = p1 },
     .{ .name = "PQfreemem", .status = p1 },
     .{ .name = "PQfsize", .status = p1 },
@@ -111,7 +112,7 @@ pub const exports = [_]Entry{
     .{ .name = "PQftype", .status = p1 },
     .{ .name = "PQfullProtocolVersion", .status = .{ .done = "conn.Conn.protocol" } },
     .{ .name = "PQgetAuthDataHook", .status = p2 },
-    .{ .name = "PQgetCancel", .status = p1 },
+    .{ .name = "PQgetCancel", .status = no(cancel_obsolete) },
     .{ .name = "PQgetCopyData", .status = p2 },
     .{ .name = "PQgetCurrentTimeUSec", .status = no("a clock helper for PQsocketPoll; waiting goes through std.Io and its clocks") },
     .{ .name = "PQgetResult", .status = p1 },
@@ -273,7 +274,7 @@ pub const options = [_]Entry{
     .{ .name = "tcp_user_timeout", .status = p1 },
     .{ .name = "sslmode", .status = .{ .done = "conn.connect" } },
     .{ .name = "sslnegotiation", .status = .{ .done = "conn.connect" } },
-    .{ .name = "sslcompression", .status = p1 },
+    .{ .name = "sslcompression", .status = .{ .done = "accepted and ignored, as libpq ignores it (PostgreSQL removed TLS compression)" } },
     .{ .name = "sslcert", .status = .{ .done = "conn (ClientKeyPair)" } },
     .{ .name = "sslkey", .status = .{ .done = "conn (ClientKeyPair)" } },
     .{ .name = "sslcertmode", .status = .{ .done = "conn (AuthenticationOk check)" } },

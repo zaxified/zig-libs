@@ -55,6 +55,28 @@ mechanical part:
 The red gates then list exactly what a person or an agent still has to decide: open commits, new
 or removed exports and options.
 
+**A library first; the consumer supplies what it connects with.**
+- **No libc, no system library.** The module never reads the environment or a file by itself:
+  - variables, files, a directory listing and the key-log append go through
+    `config.Environment`, which the consumer implements (or passes as `Environment.none`: no
+    variables, no files, no socket directory);
+  - libpq's lookups (`PG*` variables, `~/.pgpass`, `~/.postgresql/*`, service files) happen
+    only when the consumer's environment answers them.
+- **Credentials can be handed over in memory** (`conn.Options`), and then win over the libpq
+  option that names a file:
+  - `roots` (a CA bundle), `crls` (DER), `client_certificate` (a `tlsclient.ClientKeyPair`);
+  - `key_log` (a writer);
+  - `system_roots`: the store `sslrootcert=system` means. The module does not scan the system,
+    so without it `sslrootcert=system` fails (`Certificate.Bundle.rescan` fills one, on every
+    OS std supports).
+- Passwords, hosts, ports and addresses come from the connection string the consumer gives.
+  Host names are resolved through `std.Io`.
+
+**Platforms:** `meta.targets` claims Linux 64-bit, 32-bit big-endian Linux (`mips`,
+soft-float), Windows and wasm32-wasi. `check-portable` compiles the tests and the whole public
+surface for each. The scripted-server tests need threads and are left out of single-threaded
+builds (wasm32).
+
 What a reader might expect and will not find: typed decoding of column values into Zig types.
 That is a separate module (`pgtypes`, planned). This module returns values as libpq does: bytes
 with their type OID and format.
@@ -528,6 +550,17 @@ Mutants on the connection guards (2026-11-30, schemata): 11 ran, 10 KILLED and 1
   global state to guard. *Never.*
 - **`PQprint` / `PQdisplayTuples`:** legacy pretty-printers. *Never.*
 - **An SQLSTATE table:** libpq has none either. The five-character code is passed through.
+- **What PostgreSQL itself calls deprecated or obsolete** (libpq's documentation, REL_19_0) is
+  not ported, each with its reason in the coverage ledger: *Never.*
+  - the "Obsolete Functions for Sending Cancel Requests" (`PQcancel`, `PQgetCancel`,
+    `PQfreeCancel`, `PQrequestCancel`); the cancel-connection calls are the parity bar;
+  - the "Obsolete Functions for COPY" (`PQgetline`, `PQputline`, `PQendcopy`, …);
+  - the fast-path interface `PQfn` (large objects go through the server's `lo_*` SQL
+    functions);
+  - `PQoidStatus`, `PQsetdbLogin`, the connection-less `PQescapeString` / `PQescapeBytea`,
+    `PQencryptPassword`.
+  - `sslcompression` is accepted and ignored, as libpq does.
+  - MD5 authentication is deprecated too, but servers still use it, so it stays.
 
 ## Open
 

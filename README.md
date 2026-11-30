@@ -305,7 +305,7 @@ Every module is imported by its `name` (`@import("http")`); hyphenated names wor
 
 Every one of the 269 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 269 modules — a linux64-only module has nothing further to show here.
 
-47 of them additionally claim a cross-compile target in `meta.targets` (CONVENTIONS.md §4). `zig build check-portable` *compiles* (never runs — none of these targets has a host to run on here) each declared pair TWICE — the test binary, and a second root that takes a reference to every non-generic public declaration, because Zig analyses a body only when something references it and a `pub fn` no test reaches would otherwise never meet this target at all — and checks the result against [`scripts/checks/portable-known-failures.tsv`](scripts/checks/portable-known-failures.tsv): of 58 declared pairs, 57 currently compile clean and 1 are known-failing, tracked there with the real compiler error rather than silently dropped.
+48 of them additionally claim a cross-compile target in `meta.targets` (CONVENTIONS.md §4). `zig build check-portable` *compiles* (never runs — none of these targets has a host to run on here) each declared pair TWICE — the test binary, and a second root that takes a reference to every non-generic public declaration, because Zig analyses a body only when something references it and a `pub fn` no test reaches would otherwise never meet this target at all — and checks the result against [`scripts/checks/portable-known-failures.tsv`](scripts/checks/portable-known-failures.tsv): of 61 declared pairs, 60 currently compile clean and 1 are known-failing, tracked there with the real compiler error rather than silently dropped.
 
 **A blank cell means the module never claimed that target.** That is a different fact from a `known-failing` cell next to it — one is an absent claim, the other is a claim currently broken and tracked — and this table exists so the two are never shown as the same thing.
 
@@ -340,6 +340,7 @@ Every one of the 269 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | `nl80211` | compiles | — | — |
 | `numparse` | — | compiles | — |
 | `pathmtu` | compiles | — | — |
+| `pg` | compiles | compiles | compiles |
 | `probe` | compiles | — | — |
 | `procnet` | compiles | — | — |
 | `procrun` | — | compiles | — |

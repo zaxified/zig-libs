@@ -65,6 +65,10 @@ pub const Environment = struct {
     /// file without group or world access. Null function: no check (as libpq
     /// on Windows, where the directory protects the file).
     statFn: ?*const fn (ctx: ?*anyopaque, path: []const u8) ?FileInfo = null,
+    /// Appends `bytes` to the file at `path`, creating it with mode 0600 (for
+    /// `sslkeylogfile`); failures are ignored, as libpq ignores them. Null
+    /// function: nothing is written.
+    appendFileFn: ?*const fn (ctx: ?*anyopaque, path: []const u8, bytes: []const u8) void = null,
     /// The names in a directory (owned, each and the slice), null when it
     /// cannot be read. Used for `sslcrldir`. Null function: no directory
     /// can be read.
@@ -81,6 +85,18 @@ pub const Environment = struct {
     /// The Unix socket directory an empty host means (Debian's libpq:
     /// /var/run/postgresql; upstream's default build: /tmp).
     default_socket_dir: []const u8 = "/var/run/postgresql",
+
+    /// No variables, no files, no OS user: everything comes from the
+    /// connection string and the caller's in-memory options.
+    pub const none: Environment = .{ .getenvFn = noVar, .readFileFn = noFile, .default_socket_dir = "" };
+
+    fn noVar(_: ?*anyopaque, _: []const u8) ?[]const u8 {
+        return null;
+    }
+
+    fn noFile(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) ReadFileError!?[]u8 {
+        return null;
+    }
 
     fn getenv(e: *const Environment, name: []const u8) ?[]const u8 {
         return e.getenvFn(e.ctx, name);

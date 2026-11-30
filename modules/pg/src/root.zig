@@ -16,7 +16,7 @@ const std = @import("std");
 pub const meta = .{
     .doc = "PostgreSQL client with libpq parity (in development; so far the protocol codec, connection strings, and connecting with TLS and SCRAM)",
     .platform_note = "any",
-    .targets = .{.linux64},
+    .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
     .role = .client,
     // One connection owns its parser, buffers and protocol state; nothing is
@@ -88,7 +88,8 @@ test {
     _ = @import("config.zig");
     _ = @import("tlsname.zig");
     _ = @import("conn.zig");
-    _ = @import("conn_test.zig");
+    // Scripted servers run on a thread of their own.
+    if (!@import("builtin").single_threaded) _ = @import("conn_test.zig");
     _ = @import("session_replay.zig");
     _ = @import("coverage.zig");
     _ = @import("libpq_sync.zig");

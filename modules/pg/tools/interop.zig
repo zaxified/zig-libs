@@ -1237,7 +1237,14 @@ const HostEnv = struct {
     io: std.Io,
 
     fn environment(h: *const HostEnv) pg.config.Environment {
-        return .{ .ctx = @constCast(h), .getenvFn = getenv, .readFileFn = readFile, .statFn = stat, .listDirFn = listDir, .os_user = "postgres", .os_home = h.home };
+        return .{ .ctx = @constCast(h), .getenvFn = getenv, .readFileFn = readFile, .statFn = stat, .listDirFn = listDir, .appendFileFn = appendFile, .os_user = "postgres", .os_home = h.home };
+    }
+    fn appendFile(ctx: ?*anyopaque, path: []const u8, bytes: []const u8) void {
+        const h: *const HostEnv = @ptrCast(@alignCast(ctx.?));
+        const f = std.Io.Dir.cwd().createFile(h.io, path, .{ .truncate = false, .permissions = .fromMode(0o600) }) catch return;
+        defer f.close(h.io);
+        const at = f.length(h.io) catch return;
+        f.writePositionalAll(h.io, bytes, at) catch {};
     }
     fn stat(ctx: ?*anyopaque, path: []const u8) ?pg.config.FileInfo {
         const h: *const HostEnv = @ptrCast(@alignCast(ctx.?));
@@ -1296,12 +1303,16 @@ fn prepareKeys(a: std.mem.Allocator, io: std.Io, certs_rel: []const u8, keys_rel
 }
 
 /// Our verdict for one connection string, in the oracle's form.
+/// The system store for `sslrootcert=system`: the module does not scan it
+/// itself, the caller hands it over.
+var system_roots: std.crypto.Certificate.Bundle = .empty;
+
 fn oursConnect(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, info: []const u8) ![]const u8 {
     var p = pg.conninfo.parse(gpa, info) catch |e| return @errorName(e);
     defer p.deinit();
     var r = pg.config.resolve(gpa, &p, env, null) catch |e| return @errorName(e);
     defer r.deinit();
-    const c = pg.conn.connect(gpa, io, &r, .{ .env = env }, null) catch |e| return @errorName(e);
+    const c = pg.conn.connect(gpa, io, &r, .{ .env = env, .system_roots = &system_roots }, null) catch |e| return @errorName(e);
     defer c.close();
     return if (c.sslInUse()) "OK\t1" else "OK\t0";
 }
@@ -1315,6 +1326,8 @@ fn tlsMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
     try std.Io.Dir.cwd().createDirPath(io, work ++ "/home");
     const work_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, work, a);
     const host_env: HostEnv = .{ .home = try std.fmt.allocPrint(a, "{s}/home", .{work_abs}), .io = io };
+    try system_roots.rescan(gpa, io, std.Io.Clock.real.now(io));
+    defer system_roots.deinit(gpa);
 
     const keys_rel = work ++ "/keys";
     try prepareKeys(a, io, tls_fixtures, keys_rel);

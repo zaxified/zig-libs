@@ -5,6 +5,20 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — A library first, on every zig-libs target:
+  - `meta.targets` now claims linux32 (big-endian), windows and wasm32 besides linux64; the
+    scripted-server tests are left out of single-threaded builds.
+  - The module does no file I/O of its own:
+    - `sslkeylogfile` appends through the new `config.Environment.appendFileFn`;
+    - `sslrootcert=system` uses the caller's `conn.Options.system_roots`, and is refused
+      without it (no system scan).
+  - Credentials in memory: `conn.Options.roots`, `crls`, `client_certificate` and `key_log`
+    win over the matching libpq file options.
+  - `config.Environment.none`, and `conn.Options.env` now defaults to it.
+  - The coverage ledger refuses libpq's obsolete cancel calls (`PQcancel`, `PQgetCancel`,
+    `PQfreeCancel`) and the fast-path `PQfn`, as libpq's documentation deprecates them;
+    `sslcompression` is accepted and ignored, as in libpq.
+
 - **2026-11-30** — SCRAM-SHA-256-PLUS (channel binding) over TLS, chosen as libpq chooses it.
   - The GS2 flag is `p=tls-server-end-point` with -PLUS, `y` over TLS without it, `n` otherwise.
   - `channel_binding=require` accepts only a bound exchange.

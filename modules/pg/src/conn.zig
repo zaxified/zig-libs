@@ -84,12 +84,35 @@ const max_error_message = 30000;
 /// NoticeResponse, BackendKeyData).
 const max_startup_message = 1 << 16;
 
+/// What the caller supplies. The module finds nothing on its own: every file
+/// it reads (by a libpq option's path, or libpq's `~/.postgresql/` default)
+/// comes through `env`, and every credential can be handed over in memory
+/// instead, which then wins over the option's path.
 pub const Options = struct {
     /// The environment the configuration was resolved in: the home directory
     /// (`~/.postgresql/root.crt`), file reads, and the variables libpq sends
-    /// as startup options (PGDATESTYLE, PGTZ, PGGEQO).
-    env: config.Environment,
+    /// as startup options (PGDATESTYLE, PGTZ, PGGEQO). `config.Environment.none`
+    /// for a consumer that passes everything itself.
+    env: config.Environment = .none,
     scram_limits: scram.Limits = .{},
+    /// The root certificates, instead of `sslrootcert` / `~/.postgresql/root.crt`:
+    /// present, the chain is verified in every mode, as with a root file.
+    /// Borrowed for the connect, only read.
+    roots: ?*Certificate.Bundle = null,
+    /// The store `sslrootcert=system` names. The module does not scan the
+    /// system itself: null makes `sslrootcert=system` fail
+    /// (`SystemRootCertificatesUnavailable`). `Certificate.Bundle.rescan`
+    /// fills one portably.
+    system_roots: ?*Certificate.Bundle = null,
+    /// CRLs (DER), instead of `sslcrl` / `sslcrldir`: set, CRL checking is on
+    /// (with roots). Borrowed.
+    crls: ?[]const []const u8 = null,
+    /// The client certificate and key, instead of `sslcert` / `sslkey`
+    /// (`sslcertmode=disable` still sends none). Borrowed.
+    client_certificate: ?*const tlsclient.ClientKeyPair = null,
+    /// Where the TLS secrets go, instead of `sslkeylogfile` (NSS key-log
+    /// lines, written as `tlsclient` derives them). Must outlive the `Conn`.
+    key_log: ?*Writer = null,
 };
 
 pub const Error = Allocator.Error || std.Io.Cancelable || error{
@@ -338,6 +361,10 @@ const Methods = struct {
 const Tls = struct {
     loaded: bool = false,
     bundle: Certificate.Bundle = .empty,
+    /// The roots in use: `bundle` (loaded from a file) or the caller's.
+    roots: *Certificate.Bundle = undefined,
+    /// The CRLs in use: `crls` or the caller's.
+    crl_list: []const []const u8 = &.{},
     lock: std.Io.RwLock = .init,
     have_root: bool = false,
     /// CRLs (DER, owned) and whether they are checked: libpq turns checking
@@ -347,6 +374,8 @@ const Tls = struct {
     crl_check: bool = false,
     client: tlsclient.ClientKeyPair = undefined,
     have_client: bool = false,
+    /// The client certificate in use: `client` or the caller's.
+    client_ref: ?*const tlsclient.ClientKeyPair = null,
     load_error: ?Error = null,
 
     fn deinit(t: *Tls, gpa: Allocator) void {
@@ -356,32 +385,50 @@ const Tls = struct {
         if (t.have_client) t.client.deinit(gpa);
     }
 
-    fn load(t: *Tls, gpa: Allocator, io: std.Io, r: *const config.Resolved, env: config.Environment) void {
+    fn load(t: *Tls, gpa: Allocator, io: std.Io, r: *const config.Resolved, options: Options) void {
         if (t.loaded) return;
         t.loaded = true;
-        t.loadAll(gpa, io, r, env) catch |e| {
+        t.roots = &t.bundle;
+        t.loadAll(gpa, io, r, options) catch |e| {
             t.load_error = e;
         };
+        t.crl_list = options.crls orelse t.crls.items;
     }
 
-    fn loadAll(t: *Tls, gpa: Allocator, io: std.Io, r: *const config.Resolved, env: config.Environment) Error!void {
-        const system = try t.loadRoots(gpa, io, r, env);
+    fn loadAll(t: *Tls, gpa: Allocator, io: std.Io, r: *const config.Resolved, options: Options) Error!void {
+        const env = options.env;
+        const system = try t.loadRoots(gpa, io, r, options);
         // libpq reads CRLs only beside a root file, not with the system store.
-        if (t.have_root and !system) try t.loadCrls(gpa, r, env);
-        try t.loadClient(gpa, r, env);
+        if (t.have_root and !system) {
+            if (options.crls != null) t.crl_check = true else try t.loadCrls(gpa, r, env);
+        }
+        if (options.client_certificate) |kp| {
+            if (r.ssl_cert_mode != .disable) {
+                t.client_ref = kp;
+            }
+        } else {
+            try t.loadClient(gpa, r, env);
+            if (t.have_client) t.client_ref = &t.client;
+        }
     }
 
     /// Returns whether the roots are the system store.
-    fn loadRoots(t: *Tls, gpa: Allocator, io: std.Io, r: *const config.Resolved, env: config.Environment) Error!bool {
+    fn loadRoots(t: *Tls, gpa: Allocator, io: std.Io, r: *const config.Resolved, options: Options) Error!bool {
+        const env = options.env;
         const verify = r.ssl_mode == .verify_ca or r.ssl_mode == .verify_full;
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = nonEmpty(r.get("sslrootcert")) orelse homePath(&path_buf, env, "root.crt");
-        const now = std.Io.Clock.real.now(io);
         if (path != null and std.mem.eql(u8, path.?, "system")) {
-            t.bundle.rescan(gpa, io, now) catch return error.SystemRootCertificatesUnavailable;
+            t.roots = options.system_roots orelse return error.SystemRootCertificatesUnavailable;
             t.have_root = true;
             return true;
         }
+        if (options.roots) |b| {
+            t.roots = b;
+            t.have_root = true;
+            return false;
+        }
+        const now = std.Io.Clock.real.now(io);
         const pem = (try readOptional(gpa, env, path, error.RootCertificateInvalid)) orelse {
             if (verify) return error.RootCertificateMissing;
             return false;
@@ -572,34 +619,25 @@ fn checkCrls(crls: []const []const u8, chain: []const []const u8, now_sec: i64) 
     }
 }
 
-/// libpq's keylog callback: each secret line appended to the file
-/// (created 0600), errors ignored. A writer with no buffer, so each write
-/// tlsclient makes is appended at once, during the handshake and after it.
+/// libpq's keylog callback: each secret line appended to `sslkeylogfile`,
+/// through `Environment.appendFileFn` (errors ignored, as libpq ignores them).
+/// A writer with no buffer, so each write tlsclient makes goes out at once,
+/// during the handshake and after it.
 const KeyLogFile = struct {
-    io: std.Io,
+    env_ctx: ?*anyopaque,
+    append: *const fn (ctx: ?*anyopaque, path: []const u8, bytes: []const u8) void,
     path: []const u8,
     writer: Writer,
-
-    fn init(io: std.Io, path: []const u8) KeyLogFile {
-        return .{ .io = io, .path = path, .writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} } };
-    }
 
     fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
         const self: *KeyLogFile = @alignCast(@fieldParentPtr("writer", w));
         var total: usize = 0;
-        for (data[0 .. data.len - 1]) |d| total += d.len;
-        total += data[data.len - 1].len * splat;
-        const f = std.Io.Dir.cwd().createFile(self.io, self.path, .{ .truncate = false, .permissions = .fromMode(0o600) }) catch return total;
-        defer f.close(self.io);
-        var at = f.length(self.io) catch return total;
         for (data[0 .. data.len - 1]) |d| {
-            f.writePositionalAll(self.io, d, at) catch return total;
-            at += d.len;
+            self.append(self.env_ctx, self.path, d);
+            total += d.len;
         }
-        for (0..splat) |_| {
-            f.writePositionalAll(self.io, data[data.len - 1], at) catch return total;
-            at += data[data.len - 1].len;
-        }
+        for (0..splat) |_| self.append(self.env_ctx, self.path, data[data.len - 1]);
+        total += data[data.len - 1].len * splat;
         return total;
     }
 };
@@ -865,7 +903,7 @@ fn sniName(r: *const config.Resolved, host: ?[]const u8) []const u8 {
 
 fn handshake(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, hi: usize) Error!void {
     const io = c.io;
-    tls.load(c.gpa, io, r, options.env);
+    tls.load(c.gpa, io, r, options);
     if (tls.load_error) |e| return e;
     const host = r.hosts[hi].host;
     var min = tlsVersion(r.get("ssl_min_protocol_version")) orelse .tls_1_2;
@@ -883,25 +921,29 @@ fn handshake(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, h
     var check: PeerCheck = .{
         .host_check = r.ssl_mode == .verify_full,
         .host = host,
-        .crls = tls.crls.items,
+        .crls = tls.crl_list,
         .crl_check = tls.crl_check,
         .now_sec = now.toSeconds(),
     };
-    var client: ClientCert = .{ .pair = if (tls.have_client) &tls.client else null };
+    var client: ClientCert = .{ .pair = tls.client_ref };
     defer {
         c.cert_requested = client.requested;
         c.cert_sent = client.requested and client.pair != null;
     }
-    const key_log: ?*tlsclient.Client.SslKeyLog = if (nonEmpty(r.get("sslkeylogfile"))) |path| blk: {
-        c.key_log_file = .init(io, path);
-        c.key_log = .{ .client_key_seq = 0, .server_key_seq = 0, .client_random = undefined, .writer = &c.key_log_file.writer };
+    const log_writer: ?*Writer = options.key_log orelse if (nonEmpty(r.get("sslkeylogfile"))) |path| blk: {
+        const append = options.env.appendFileFn orelse break :blk null;
+        c.key_log_file = .{ .env_ctx = options.env.ctx, .append = append, .path = path, .writer = .{ .vtable = &.{ .drain = KeyLogFile.drain }, .buffer = &.{} } };
+        break :blk &c.key_log_file.writer;
+    } else null;
+    const key_log: ?*tlsclient.Client.SslKeyLog = if (log_writer) |lw| blk: {
+        c.key_log = .{ .client_key_seq = 0, .server_key_seq = 0, .client_random = undefined, .writer = lw };
         break :blk &c.key_log;
     } else null;
     c.tls = @as(tlsclient.Client, undefined);
     tlsclient.Client.initInto(&c.tls.?, &c.sock_r.interface, &c.sock_w.interface, .{
         .host = .no_verification,
         .server_name = sniName(r, host),
-        .ca = if (tls.have_root) .{ .bundle = .{ .gpa = c.gpa, .io = io, .lock = &tls.lock, .bundle = &tls.bundle } } else .no_verification,
+        .ca = if (tls.have_root) .{ .bundle = .{ .gpa = c.gpa, .io = io, .lock = &tls.lock, .bundle = tls.roots } } else .no_verification,
         .read_buffer = tls_r,
         .write_buffer = tls_w,
         .entropy = &entropy,
@@ -1128,12 +1170,18 @@ fn testResolved(info: []const u8, sc: *const config.Scripted) !config.Resolved {
 
 /// Loads the TLS files of `info` in `sc`; returns the Tls (deinit it) or the error.
 fn testLoad(info: []const u8, sc: *const config.Scripted) !Tls {
+    return testLoadWith(info, sc, .{});
+}
+
+fn testLoadWith(info: []const u8, sc: *const config.Scripted, options: Options) !Tls {
     var r = try testResolved(info, sc);
     defer r.deinit();
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
     var t: Tls = .{};
-    t.load(testing.allocator, threaded.io(), &r, sc.environment("tester"));
+    var o = options;
+    o.env = sc.environment("tester");
+    t.load(testing.allocator, threaded.io(), &r, o);
     if (t.load_error) |e| {
         t.deinit(testing.allocator);
         return e;
@@ -1272,4 +1320,57 @@ test "checkCrls: covered and good, revoked, expired, another CA's only, none" {
     try testing.expectError(error.CrlMissing, checkCrls(&.{}, &chain, now));
     // The trust anchor alone needs no CRL.
     try checkCrls(&.{}, chain[1..], now);
+}
+
+test "in-memory credentials win over the files; the system store comes from the caller" {
+    const home = "/home/t/.postgresql/";
+    // Files that would load, and different things handed over in memory.
+    const sc: config.Scripted = .{
+        .vars = &.{.{ "HOME", "/home/t" }},
+        .files = &.{ .{ home ++ "root.crt", "junk" }, .{ home ++ "postgresql.crt", "junk" } },
+    };
+    var roots: Certificate.Bundle = .empty;
+    defer roots.deinit(testing.allocator);
+    _ = try addPemCertificates(&roots, testing.allocator, fx.ca, 0);
+    var kp: tlsclient.ClientKeyPair = undefined;
+    try kp.fromPem(testing.allocator, fx.client_cert, fx.client_key, null);
+    defer kp.deinit(testing.allocator);
+    var c1: [2048]u8 = undefined;
+    const crl = try testDer(&c1, fx.ca_crl);
+    const crls = [_][]const u8{crl};
+    {
+        var t = try testLoadWith("host=h sslmode=verify-ca", &sc, .{ .roots = &roots, .crls = &crls, .client_certificate = &kp });
+        defer t.deinit(testing.allocator);
+        try testing.expect(t.have_root and t.roots == &roots);
+        try testing.expect(t.crl_check and t.crl_list.len == 1);
+        try testing.expect(t.client_ref == &kp);
+        try testing.expect(!t.have_client); // nothing read from the files
+    }
+    {
+        // sslcertmode=disable still sends nothing; CRLs need roots.
+        var t = try testLoadWith("host=h sslcertmode=disable", &.{}, .{ .crls = &crls, .client_certificate = &kp });
+        defer t.deinit(testing.allocator);
+        try testing.expect(t.client_ref == null and !t.crl_check);
+    }
+    // sslrootcert=system: the caller's store, or a refusal.
+    try testing.expectError(error.SystemRootCertificatesUnavailable, testLoad("host=h sslrootcert=system", &.{}));
+    var t = try testLoadWith("host=h sslrootcert=system", &.{}, .{ .system_roots = &roots });
+    defer t.deinit(testing.allocator);
+    try testing.expect(t.roots == &roots and !t.crl_check);
+}
+
+test "Environment.none: no variables, no files, no socket directory" {
+    var p = try @import("conninfo.zig").parse(testing.allocator, "user=u");
+    defer p.deinit();
+    var r = try config.resolve(testing.allocator, &p, .none, null);
+    defer r.deinit();
+    try testing.expectEqual(config.Host.Kind.name, r.hosts[0].kind);
+    try testing.expectEqualStrings("localhost", r.hosts[0].host.?);
+    try testing.expectEqualStrings("", r.password(0));
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var tl: Tls = .{};
+    defer tl.deinit(testing.allocator);
+    tl.load(testing.allocator, threaded.io(), &r, .{});
+    try testing.expect(tl.load_error == null and !tl.have_root and tl.client_ref == null);
 }
