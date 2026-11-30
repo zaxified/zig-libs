@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — **Added:** `ClientKeyPair` (`keypair.zig`, Go `tls.X509KeyPair`): a client certificate chain and its private key loaded from PEM, for `Options.client_auth` (`clientAuth()`).
+  - The key may be PKCS#8, SEC1 or PKCS#1, an encrypted PKCS#8 opened with a password, or bare DER.
+  - Supported key types: P-256, P-384, Ed25519, RSA.
+  - The key must belong to the leaf (`KeyMismatch`).
+  - New dependency `keycodec`. Test fixtures: an RSA client certificate and a stray RSA key.
 - **2026-11-30** — **Added:** `Options.server_name`, the name sent in SNI when `host` is `.no_verification` (Go `ServerName` with `InsecureSkipVerify` and a `VerifyConnection` of the caller's own): sent, not checked, so a protocol whose host-name rules are not RFC 9525's checks them in `verify_connection`. An IP literal sends no SNI; nothing is cached or resumed under it, as before with `.no_verification`. Set together with `host = .explicit`, or longer than 255 bytes: `error.HostNameInvalid` (no new error). With the default (empty) the handshake is unchanged.
 - **2026-11-28** — NO CONSUMER-VISIBLE CHANGE: the 2026-11-28 delta mutation run adds 17 tests (ECH flows over a scripted server, record reassembly, the handshake budget).
 - **2026-11-23** — **NO CONSUMER-VISIBLE CHANGE:** the dead-stack probe (`src/stackprobe_test.zig`) also applies the residue rule (`testkit.stackprobe.residueOf`) to its snapshots: a non-zero byte below a measured call's burn now fails it, whatever secret the needle model names or misses. Clean. Test only.

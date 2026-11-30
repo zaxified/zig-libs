@@ -39,6 +39,20 @@ openssl pkey -in client-ed25519.key.pem -outform DER -out client-ed25519.key.der
 rm cca.key c.cnf client-*.csr client-*.key.pem
 ```
 
+An RSA client certificate (2026-11-30, for `ClientKeyPair`): self-signed, its
+throwaway key kept as PKCS#1 PEM.
+
+```sh
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out k.p8
+openssl rsa -in k.p8 -traditional -out client-rsa.key.pem
+openssl req -x509 -key client-rsa.key.pem -out client-rsa.pem -days 3650 -subj "/CN=client-rsa" \
+  -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=clientAuth"
+rm k.p8
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 | openssl rsa -traditional -out other-rsa.key.pem
+```
+
+`other-rsa.key.pem` belongs to no certificate: the key-mismatch case.
+
 Regenerate (from this directory):
 
 ```sh
