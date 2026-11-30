@@ -14,7 +14,7 @@
 const std = @import("std");
 
 pub const meta = .{
-    .doc = "PostgreSQL client with libpq parity (in development; so far the protocol message framing)",
+    .doc = "PostgreSQL client with libpq parity (in development; so far the protocol codec, connection strings, and connecting with TLS and SCRAM)",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
@@ -23,7 +23,7 @@ pub const meta = .{
     // shared or global.
     .concurrency = .single_owner,
     .model_after = "libpq (PostgreSQL 19.0) as the behaviour reference; the PostgreSQL frontend/backend protocol documentation for the wire format",
-    .deps = .{"x509"}, // x509: certificate parsing for the verify-full host check
+    .deps = .{ "x509", "tlsclient", "keycodec" }, // x509: certificate parsing for the verify-full host check; tlsclient: TLS; keycodec: PEM root certificates
 };
 
 /// The libpq release this module mirrors. Every behaviour-level comparison
@@ -57,6 +57,7 @@ pub const config = @import("config.zig");
 /// The verify-full server identity check, with libpq's rules (CN fallback,
 /// its wildcard, inet_aton addresses).
 pub const tlsname = @import("tlsname.zig");
+pub const conn = @import("conn.zig");
 
 /// What the pinned libpq reports about itself, observed from the running
 /// library by `tools/interop.zig` (never taken from PostgreSQL's source):
@@ -86,6 +87,8 @@ test {
     _ = @import("conninfo.zig");
     _ = @import("config.zig");
     _ = @import("tlsname.zig");
+    _ = @import("conn.zig");
+    _ = @import("conn_test.zig");
     _ = @import("session_replay.zig");
     _ = @import("coverage.zig");
     _ = @import("libpq_sync.zig");

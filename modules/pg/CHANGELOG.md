@@ -5,6 +5,34 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — Connecting (`conn.connect`, `conn.Conn`), as PQconnectdb does it, over
+  `std.Io`.
+  - TCP and Unix sockets. Hosts and addresses go in libpq's order; `load_balance_hosts=random`
+    shuffles them.
+  - The encryption methods `sslmode` allows, with libpq's fallbacks: `prefer` retries in
+    plaintext after a refused TLS attempt, `allow` retries with TLS after a refused plaintext
+    one.
+  - What moves to the next host (an unreachable address, 57P03) and what stops (everything
+    else) is libpq's.
+  - TLS over `tlsclient`:
+    - the one-byte SSLRequest answer; bytes behind `S` are refused (CVE-2021-23222) and the
+      text after `E` is never read (CVE-2024-10977);
+    - `sslnegotiation=direct` with ALPN `postgresql`;
+    - root certificates (`sslrootcert`, `~/.postgresql/root.crt`, `system`), verified in
+      every mode when present;
+    - the verify-full host check (`tlsname`);
+    - SNI per libpq's rule; TLS 1.2/1.3 bounds.
+  - The startup packet as libpq builds it, PGDATESTYLE/PGTZ/PGGEQO included.
+  - Checked live against the pinned libpq: a TLS server in four configurations (hostssl only,
+    hostnossl only, ssl off, both) × sslmode × root × host × negotiation, 728 outcomes, 0
+    differences, libpq's recorded in `src/testdata/tls_libpq.txt`. Hermetic tests run scripted
+    servers on loopback and a Unix socket. 11 mutants killed, one after a new test.
+  - Not yet: client certificates, CRLs, SCRAM-PLUS, `target_session_attrs`, `requirepeer`, and
+    `connect_timeout`, which is checked but not enforced.
+  - New dependencies: `tlsclient` (with its new `server_name`) and `keycodec`. `testkit` is a
+    test dependency. `startup.Startup.auth_ok` is new, and `config.Environment.homeDir` is now
+    public. `pgoracle connect` reports PQsslInUse.
+
 - **2026-11-30** — The verify-full server identity check with libpq's rules (`tlsname.verify`):
   every SAN entry, a dNSName as a string and an iPAddress against the host read with
   `inet_aton`/`inet_pton`; the CN only without a SAN of the host's kind; libpq's one-label

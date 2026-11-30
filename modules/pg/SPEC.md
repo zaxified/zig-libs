@@ -24,8 +24,13 @@ every `sslmode`; SCRAM with channel binding; the simple and extended query proto
 mode; COPY; LISTEN/NOTIFY; cancel; multi-host failover. It has no external dependency: TLS,
 certificates and cryptography come from sibling modules.
 
-**Status: in development.** Only the message framing (`frame`) exists. Everything else listed here
-is planned, see *Backlog / deferred*.
+**Status: in development.** There is so far:
+- the protocol codec and the startup machine (password, MD5, SCRAM-SHA-256);
+- the connection string, the effective options, the password file;
+- connecting over TCP or a Unix socket, with TLS, in libpq's order of hosts and encryption
+  methods.
+
+Queries, COPY, pipeline, cancel and the rest are planned, see *Backlog / deferred*.
 
 **Bound to one libpq release.** `libpq_version`, `libpq_tag` and `libpq_commit` in `root.zig` name
 the release this module mirrors (PostgreSQL 19.0). Three things are kept against that release:
@@ -166,6 +171,46 @@ and from this collection's `x509.hostname`:
 - there is no trailing-dot folding;
 - an embedded NUL fails the check.
 
+**Connecting** (`conn.zig`, `conn.connect`), libpq's sequence over `std.Io`:
+- **Order.** Hosts go in the configured order (shuffled under `load_balance_hosts=random`), and
+  each host's addresses in lookup order. Per address, the encryption methods `sslmode` allows:
+  - `prefer`: TLS first, then plaintext;
+  - `allow`: plaintext first, then TLS;
+  - `disable`, `require`, `verify-*`: one of them only;
+  - a Unix socket (`<dir>/.s.PGSQL.<port>`, `@` = abstract) is always plaintext, whatever
+    `sslmode` says.
+- **What moves on and what stops**, as in libpq's connection loop:
+  - a socket connect that fails tries the next address, then the next host;
+  - SQLSTATE 57P03 ("starting up") tries the next host;
+  - a failed TLS handshake, or an ErrorResponse before AuthenticationOk, reconnects with the
+    next allowed method (so a `prefer` connection refused over TLS retries in plaintext);
+  - anything else ends the whole connect, later hosts untried: a refused authentication, a
+    policy refusal, a protocol violation, a closed connection, an error after
+    AuthenticationOk.
+- **SSLRequest.** Exactly one byte is read:
+  - `S` starts the handshake. A byte already buffered behind it is an injection in the clear and
+    is refused (CVE-2021-23222).
+  - `N` continues on the same connection with the next method.
+  - `E` ends the connect without reading the text, which is not authenticated
+    (CVE-2024-10977).
+  - `sslnegotiation=direct` starts TLS at once and needs the server's ALPN answer
+    `postgresql`, which is offered on every handshake as libpq does.
+- **Certificates.** Roots come from `sslrootcert`, else `~/.postgresql/root.crt`; `system` is the
+  system store.
+  - When a root file is present, the chain is verified in every mode, so `require` and
+    `prefer` verify too, as libpq's do.
+  - When none is present, `verify-ca` and `verify-full` fail and the other modes do not verify.
+  - `verify-full` checks `host` (never `hostaddr`) with `tlsname` in `tlsclient`'s
+    `verify_connection` hook.
+- **SNI.** It carries `host` when `sslsni=1` and the host is not an address (libpq's test: only
+  digits and dots, or a colon). It goes through `tlsclient`'s `server_name`, which sends a name
+  without checking it.
+- **Versions.** TLS 1.2 and 1.3. A minimum below 1.2 is raised to 1.2; a maximum below 1.2 cannot
+  connect (there is nothing older in `tlsclient`).
+- **Startup packet**, as libpq builds it: user, database, replication, options,
+  application_name (else fallback_application_name), client_encoding, then `PGDATESTYLE`,
+  `PGTZ`, `PGGEQO` unless `default`.
+
 **Where the server and the documentation differ.** The documentation calls NegotiateProtocolVersion's
 first field the "newest minor protocol version". PostgreSQL 19.0 sends the FULL version number
 there (0x00030002 for 3.2). `newest_version` holds that number, and the replay test pins it.
@@ -187,6 +232,10 @@ there (0x00030002 for 3.2). `newest_version` holds that number, and the replay t
   server-first messages are refused before any PBKDF2 work".
 - **SCRAM message sizes:** nonce ≤ 64 characters, client-first-bare ≤ 512 bytes, server-first ≤
   1024 bytes, salt ≤ 128 bytes; over them is refused (fixed buffers, no allocation).
+- **Startup messages:** before AuthenticationOk an authentication request or
+  NegotiateProtocolVersion of at most 2000 bytes and an ErrorResponse of at most 30000 (libpq's
+  limits); after it, 64 KiB. A longer one is refused from its header. Pinned by "refusals that
+  end the connect".
 - **Parameter and format counts:** at most 65535 per message (the protocol's Int16 count
   fields, read as unsigned as the server reads them). Execute's row limit at most 2³¹ − 1.
 
@@ -230,6 +279,24 @@ The replays check that the machine's answer equals what that server accepted:
 
 PostgreSQL 19.0 follows a successful MD5 login with a WARNING notice that MD5 passwords are
 deprecated; the replay counts it.
+
+**Connecting with TLS, live: the connection matrix.** The same TLS server runs four
+configurations in turn, changing only pg_hba and `ssl`:
+- `host` lines;
+- `hostssl` only (plaintext rejected);
+- `hostnossl` only (TLS rejected after the handshake);
+- `ssl = off` (the server answers `N`).
+
+On each, libpq (`pgoracle connect`, PQconnectdb + PQsslInUse) and `conn.connect` connect with
+every combination of `sslmode` (6), the root certificate (5: the right CA, another CA, a missing
+file, none, `system`), the host (3: a name, an address, a wrong name with `hostaddr`) and
+`sslnegotiation` (2). Eight more strings on the first configuration cover TLS version bounds,
+`sslsni=0` and a wrong CA under `require`/`prefer`.
+
+728 outcomes are compared: OK with or without TLS, or a failure. There were 0 differences at
+first capture (2026-11-30), with fallbacks in both directions. libpq's outcomes are recorded in
+`src/testdata/tls_libpq.txt` and checked against the live run. They cannot be replayed without a
+server; the hermetic suite covers the negotiation with scripted servers instead.
 
 **SCRAM-SHA-256** has two anchors:
 - RFC 7677's example, message for message;
@@ -332,12 +399,32 @@ sessions to come.
   forms, truncated certificates, the replay of libpq's verdicts;
 - effective options: defaults, host lists, the service file and its errors, the validations,
   the password file (fields, wildcards, escapes, per host, permissions), allocation failure, and
-  the replay of the recorded scenarios.
+  the replay of the recorded scenarios;
+- connecting, against scripted servers on loopback and a Unix socket:
+  - every SSLRequest answer (`N` under `prefer` and under `require`, `E`, garbage, bytes behind
+    `S`);
+  - `allow` reconnecting with TLS after a plaintext refusal;
+  - 57P03 moving to the next host, an authentication failure not moving;
+  - an unreachable address;
+  - hosts in order;
+  - an error after AuthenticationOk, a server that is not PostgreSQL, an oversized
+    authentication request;
+  - options refused before connecting;
+  - the method order per `sslmode`, the SNI rule, ports, PEM roots.
 
 `zig build interop-pg` is the live oracle (needs podman and the pinned image, see the header of
 `tools/interop.zig`). It fails when the committed `src/gen/` tables differ from what the pinned
 libpq reports, or when the live server answers the session with a different message sequence
-than the recorded one. `-- --capture` rewrites the tables and the transcript.
+than the recorded one, or when a TLS connection outcome differs from libpq's.
+`-- --capture` rewrites the tables, the transcripts and the recorded verdicts.
+
+Mutants on the connection guards (2026-11-30, schemata): 11 ran, 10 KILLED and 1 HANG.
+- The HANG: without the 2000-byte limit, the client waits forever for the oversized
+  authentication request's body.
+- One mutant first SURVIVED: hosts shuffled without `load_balance_hosts=random`. The
+  "tried in the configured order" test now kills it.
+- The TLS-only guards (roots present → verify, the verify-full hook, direct ALPN) are anchored
+  live by the matrix. A hermetic TLS server for them is in the Backlog.
 
 ## What is deliberately not done
 
@@ -358,7 +445,7 @@ than the recorded one. `-- --capture` rewrites the tables and the transcript.
 
 ## Open
 
-Everything beyond the framing, see *Backlog / deferred*.
+Everything not listed under *Status* above, see *Backlog / deferred*.
 
 ## Backlog / deferred
 
@@ -379,8 +466,17 @@ Planned, in this order (phase 1 aims at grade 3):
   - `client_encoding=auto` for codesets other than UTF-8 and C; LDAP service entries;
   - `dbname` expansion (a connection string in dbname, PQconnectdbParams' expand_dbname);
   - each checked differentially against libpq.
-- **Transport:** TCP and Unix sockets, peer-credential check, keepalives, connect timeout,
-  multi-host with `target_session_attrs` and `load_balance_hosts`.
+- **Transport, what is left** (TCP, Unix sockets, multi-host order, `load_balance_hosts` are
+  done):
+  - `connect_timeout` is checked, not enforced. libpq bounds each address's whole attempt.
+    std's `Io.Threaded` panics on a connect timeout ("TODO implement netConnectIpPosix with
+    timeout"), so the bound has to cancel the attempt from outside, as `http`'s `runBounded`
+    does. This comes with the per-operation timeouts.
+  - `target_session_attrs` other than `any` (refused today with
+    `error.TargetSessionAttrsUnsupported`);
+  - `requirepeer` (refused today);
+  - TCP_NODELAY and keepalives;
+  - PQconnectStart/PQconnectPoll (non-blocking).
 - **Authentication, what is left** (cleartext, MD5 and SCRAM-SHA-256 are done):
   - **SASLprep (RFC 4013) of the SCRAM password.** It is the identity for ASCII passwords, and
     where it fails libpq and the server use the raw bytes; so today a non-ASCII password that
@@ -390,9 +486,14 @@ Planned, in this order (phase 1 aims at grade 3):
     connection string.
   - ctgrind on the SCRAM proof and signature compare.
   - The GSS provider interface.
-- **TLS** over `tlsclient`: every `sslmode`, `sslnegotiation` (incl. direct TLS with ALPN), root
-  certificates incl. the system store, CRLs, client certificates and encrypted keys, SNI,
-  version bounds. Nothing buffered past the one-byte SSL answer is accepted.
+- **TLS, what is left** (every `sslmode`, both `sslnegotiation`s, roots incl. the system store,
+  SNI and version bounds are done):
+  - client certificates (`sslcert`, `sslkey`, `sslpassword`, `sslcertmode`) and encrypted keys
+    (`keycodec`);
+  - CRLs (`sslcrl`, `sslcrldir`, `~/.postgresql/root.crl`) through `x509.crl` in the
+    verification hook;
+  - a hermetic TLS test server (`tlsserver`) for the TLS-only guards;
+  - `sslkeylogfile`.
 - **Queries:** the simple and extended protocols, prepare/describe/close, text and binary
   formats, all error and notice fields, ParameterStatus, LISTEN/NOTIFY. Then pipeline mode,
   streaming of one large value, a zero-copy row view.

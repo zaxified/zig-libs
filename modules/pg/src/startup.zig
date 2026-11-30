@@ -111,6 +111,10 @@ pub const Startup = struct {
     /// The method the server challenged with, `none` if it let us in directly.
     method: ?Method = null,
     used_password: bool = false,
+    /// AuthenticationOk arrived. An ErrorResponse before it is the server
+    /// refusing this attempt (libpq may retry with another encryption
+    /// method); one after it ends the connection.
+    auth_ok: bool = false,
     backend_pid: ?i32 = null,
     cancel_key_buf: [wire.max_cancel_key_len]u8 = undefined,
     cancel_key_len: usize = 0,
@@ -195,6 +199,7 @@ pub const Startup = struct {
                     .ok => {
                         // After SCRAM, only a server that proved itself.
                         if (s.scram_client) |*c| if (!c.verified()) return error.ProtocolViolation;
+                        s.auth_ok = true;
                         s.state = .after_auth;
                         return .more;
                     },
@@ -264,6 +269,7 @@ pub const Startup = struct {
                 if (!s.options.allowed.contains(.none)) return error.AuthMethodNotAllowed;
                 if (s.options.channel_binding == .require) return error.ChannelBindingRequired;
                 s.method = .none;
+                s.auth_ok = true;
                 s.state = .after_auth;
                 return .more;
             },

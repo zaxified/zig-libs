@@ -31,7 +31,7 @@
 //!                                 attempt afterwards, which is all this network-less
 //!                                 container can do, still counts as `OK`)
 //!     pgoracle connect <file>     for each hex-encoded connection string: PQconnectdb's
-//!                                 outcome, `OK` or `ERR\t<hex error message>`
+//!                                 outcome, `OK\t<PQsslInUse>` or `ERR\t<hex error message>`
 //!     pgoracle exports [path]     the defined global functions and objects in libpq's
 //!                                 dynamic symbol table, sorted (default path: the
 //!                                 Debian location of libpq.so.5)
@@ -165,6 +165,7 @@ pub fn main(init: std.process.Init) !u8 {
             const status = lib.lookup(*const fn (?*Conn) callconv(.c) c_int, "PQstatus") orelse return missing("PQstatus");
             const errmsg = lib.lookup(*const fn (?*Conn) callconv(.c) ?[*:0]const u8, "PQerrorMessage") orelse return missing("PQerrorMessage");
             const finish = lib.lookup(*const fn (?*Conn) callconv(.c) void, "PQfinish") orelse return missing("PQfinish");
+            const ssl_in_use = lib.lookup(*const fn (?*Conn) callconv(.c) c_int, "PQsslInUse") orelse return missing("PQsslInUse");
             const data = try std.Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .limited(64 << 20));
             defer init.gpa.free(data);
             const body = if (std.mem.endsWith(u8, data, "\n")) data[0 .. data.len - 1] else data;
@@ -176,7 +177,7 @@ pub fn main(init: std.process.Init) !u8 {
                 const conn = connectdb(raw.ptr);
                 defer finish(conn);
                 if (status(conn) == 0) {
-                    try out.writeAll("OK\n");
+                    try out.print("OK\t{d}\n", .{ssl_in_use(conn)});
                 } else {
                     const msg = if (errmsg(conn)) |m| std.mem.span(m) else "";
                     try out.print("ERR\t{x}\n", .{msg});

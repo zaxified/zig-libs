@@ -79,7 +79,8 @@ pub const Environment = struct {
         return e.getenvFn(e.ctx, name);
     }
 
-    fn home(e: *const Environment) ?[]const u8 {
+    /// `HOME` when set and non-empty, else the password database's entry.
+    pub fn homeDir(e: *const Environment) ?[]const u8 {
         if (e.getenv("HOME")) |h| if (h.len > 0) return h;
         return e.os_home;
     }
@@ -210,7 +211,7 @@ fn applyService(r: *Resolved, env: *const Environment, dg: *Diagnostic) Error!vo
         const data = (try env.readFileFn(env.ctx, a, file)) orelse return error.ServiceFileNotFound;
         found = try parseServiceFile(r, data, service, dg);
         if (found) return;
-    } else if (env.home()) |h| {
+    } else if (env.homeDir()) |h| {
         const path = try std.fmt.allocPrint(a, "{s}/.pg_service.conf", .{h});
         if (try env.readFileFn(env.ctx, a, path)) |data| {
             found = try parseServiceFile(r, data, service, dg);
@@ -377,7 +378,7 @@ fn derive(r: *Resolved, env: *const Environment, dg: *Diagnostic) Error!void {
     if (nonEmpty(V[idx("dbname")]) == null) V[idx("dbname")] = V[idx("user")];
     if (nonEmpty(V[idx("password")]) == null) {
         if (nonEmpty(V[idx("passfile")]) == null) {
-            if (env.home()) |h| V[idx("passfile")] = try std.fmt.allocPrint(a, "{s}/.pgpass", .{h});
+            if (env.homeDir()) |h| V[idx("passfile")] = try std.fmt.allocPrint(a, "{s}/.pgpass", .{h});
         }
         if (nonEmpty(V[idx("passfile")])) |file| {
             for (hosts) |*h| {

@@ -78,6 +78,7 @@ const conninfo_verdicts = "modules/pg/src/testdata/conninfo_libpq.txt";
 const config_verdicts = "modules/pg/src/testdata/config_libpq.txt";
 const tlsname_verdicts = "modules/pg/src/testdata/tlsname_libpq.txt";
 const tls_fixtures = "modules/pg/src/testdata/tls";
+const tls_verdicts = "modules/pg/src/testdata/tls_libpq.txt";
 
 const Auth = enum {
     trust,
@@ -279,6 +280,31 @@ pub fn main(init: std.process.Init) !u8 {
             bad += 1;
         }
         std.debug.print("interop-pg: verify-full host names: {d} verdicts, {d} differ\n", .{ n, mismatches });
+    }
+
+    std.debug.print("interop-pg: step TLS connection matrix\n", .{});
+    {
+        var recorded: std.Io.Writer.Allocating = .init(gpa);
+        defer recorded.deinit();
+        const n, const mismatches = try tlsMatrix(gpa, io, env, mount, &recorded.writer);
+        if (mismatches != 0) {
+            std.debug.print("FAIL: {d} of {d} TLS connection outcomes differ from libpq\n", .{ mismatches, n });
+            bad += 1;
+        }
+        if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tls_verdicts, .data = recorded.written() });
+            std.debug.print("interop-pg: wrote {s} ({d} outcomes)\n", .{ tls_verdicts, n });
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, tls_verdicts, gpa, .limited(1 << 20))) |committed| {
+            defer gpa.free(committed);
+            if (!std.mem.eql(u8, committed, recorded.written())) {
+                std.debug.print("FAIL: {s} differs from libpq's live outcomes — run with --capture and review\n", .{tls_verdicts});
+                bad += 1;
+            }
+        } else |e| {
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ tls_verdicts, @errorName(e) });
+            bad += 1;
+        }
+        std.debug.print("interop-pg: TLS connection matrix: {d} outcomes, {d} differ\n", .{ n, mismatches });
     }
 
     var session_messages: usize = 0;
@@ -1092,6 +1118,174 @@ fn adminQuery(gpa: std.mem.Allocator, io: std.Io, port: u16, sql: []const u8) ![
     return value;
 }
 
+/// A TLS PostgreSQL of the pinned image presenting `server.pem` (as
+/// `/tmp/certs/current.*`, which a test may overwrite and reload), trust
+/// authentication on 127.0.0.1. The key must belong to the server's user, so
+/// the certificates are copied in before the image's entrypoint runs.
+/// Returns the port and the container id (allocated in `a`).
+fn startTlsServer(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, certs_abs: []const u8) !struct { u16, []const u8 } {
+    const port = try Server.freePort(io);
+    // The certificate files are fixed paths: a -c setting outranks ALTER SYSTEM,
+    // so a leaf is swapped by copying it over current.* and reloading.
+    const start = try std.fmt.allocPrint(a, "mkdir -p /tmp/certs && cp /certs/* /tmp/certs/ && cp /tmp/certs/server.pem /tmp/certs/current.pem && " ++
+        "cp /tmp/certs/server.key /tmp/certs/current.key && chown -R postgres:postgres /tmp/certs && chmod 600 /tmp/certs/*.key && " ++
+        "exec docker-entrypoint.sh postgres -c ssl_cert_file=/tmp/certs/current.pem -c ssl_key_file=/tmp/certs/current.key " ++
+        "-c listen_addresses=127.0.0.1 -c port={d}", .{port});
+    const raw_id = try run(a, io, env, &.{
+        "podman", "run",                                                    "-d",           "--rm", "--network", "host", "-e",  "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_PASSWORD=unused",
+        "-v",     try std.fmt.allocPrint(a, "{s}:/certs:ro", .{certs_abs}), "--entrypoint", "sh",   image,       "-c",   start,
+    });
+    const id = std.mem.trim(u8, raw_id, " \n");
+    errdefer Server.kill(a, io, env, id);
+    for (0..300) |_| {
+        if (Server.ready(a, io, port)) break;
+        try io.sleep(.fromMilliseconds(200), .awake);
+    } else return error.ServerNotReady;
+    // `ssl` through ALTER SYSTEM, not -c, so a test can turn it off.
+    a.free(try adminQuery(a, io, port, "ALTER SYSTEM SET ssl = on"));
+    try reloadAndWait(a, io, port, "%m [%p] tls-up ");
+    return .{ port, id };
+}
+
+/// Reloads the server's configuration and waits until a new session sees it:
+/// `marker` goes into log_line_prefix in the same reload.
+fn reloadAndWait(gpa: std.mem.Allocator, io: std.Io, port: u16, marker: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    gpa.free(try adminQuery(gpa, io, port, try std.fmt.bufPrint(&buf, "ALTER SYSTEM SET log_line_prefix = '{s}'", .{marker})));
+    gpa.free(try adminQuery(gpa, io, port, "SELECT pg_reload_conf()"));
+    for (0..100) |_| {
+        const v = try adminQuery(gpa, io, port, "SHOW log_line_prefix");
+        defer gpa.free(v);
+        if (std.mem.eql(u8, v, marker)) return;
+        try io.sleep(.fromMilliseconds(100), .awake);
+    }
+    return error.ConfigurationNotReloaded;
+}
+
+// ── the TLS connection matrix ──────────────────────────────────────────────
+
+/// Server configurations of the matrix: pg_hba lines for the test database
+/// (the admin connection, plaintext, keeps its own first line) and `ssl`.
+const TlsVariant = struct { name: []const u8, hba: []const u8, ssl: bool = true };
+const tls_variants = [_]TlsVariant{
+    .{ .name = "any", .hba = "host all all 127.0.0.1/32 trust" },
+    .{ .name = "sslonly", .hba = "hostssl all all 127.0.0.1/32 trust\nhostnossl all all 127.0.0.1/32 reject" },
+    .{ .name = "nosslonly", .hba = "hostnossl all all 127.0.0.1/32 trust\nhostssl all all 127.0.0.1/32 reject" },
+    .{ .name = "ssloff", .hba = "host all all 127.0.0.1/32 trust", .ssl = false },
+};
+const tls_modes = [_][]const u8{ "disable", "allow", "prefer", "require", "verify-ca", "verify-full" };
+/// `{R}` is the fixture directory (/certs in the container).
+const tls_roots = [_][]const u8{ "sslrootcert={R}/ca.pem", "sslrootcert={R}/otherca.pem", "sslrootcert={R}/missing.pem", "", "sslrootcert=system" };
+const tls_hosts = [_][]const u8{ "host=localhost", "host=127.0.0.1", "host=db.example.com hostaddr=127.0.0.1" };
+const tls_negotiations = [_][]const u8{ "", "sslnegotiation=direct" };
+/// Single cases on the `any` server: version bounds, SNI off.
+const tls_extra = [_][]const u8{
+    "host=localhost sslmode=verify-full sslrootcert={R}/ca.pem ssl_max_protocol_version=TLSv1.2",
+    "host=localhost sslmode=verify-full sslrootcert={R}/ca.pem ssl_min_protocol_version=TLSv1.3",
+    "host=localhost sslmode=verify-full sslrootcert={R}/ca.pem ssl_min_protocol_version=TLSv1.3 sslnegotiation=direct",
+    "host=localhost sslmode=require ssl_max_protocol_version=TLSv1.1",
+    "host=localhost sslmode=prefer ssl_max_protocol_version=TLSv1.1",
+    "host=localhost sslmode=verify-full sslrootcert={R}/ca.pem sslsni=0",
+    "host=localhost sslmode=require sslrootcert={R}/otherca.pem",
+    "host=localhost sslmode=prefer sslrootcert={R}/otherca.pem",
+};
+
+/// The environment our side connects in: HOME without `.postgresql`, real files.
+const HostEnv = struct {
+    home: []const u8,
+    io: std.Io,
+
+    fn environment(h: *const HostEnv) pg.config.Environment {
+        return .{ .ctx = @constCast(h), .getenvFn = getenv, .readFileFn = readFile, .os_user = "postgres", .os_home = h.home };
+    }
+    fn getenv(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
+        const h: *const HostEnv = @ptrCast(@alignCast(ctx.?));
+        return if (std.mem.eql(u8, name, "HOME")) h.home else null;
+    }
+    fn readFile(ctx: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8) pg.config.ReadFileError!?[]u8 {
+        const h: *const HostEnv = @ptrCast(@alignCast(ctx.?));
+        return std.Io.Dir.cwd().readFileAlloc(h.io, path, gpa, .limited(1 << 20)) catch |e| switch (e) {
+            error.FileNotFound => null,
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ReadFailed,
+        };
+    }
+};
+
+fn expandRoot(a: std.mem.Allocator, template: []const u8, root: []const u8) ![]u8 {
+    return std.mem.replaceOwned(u8, a, template, "{R}", root);
+}
+
+/// Our verdict for one connection string, in the oracle's form.
+fn oursConnect(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, info: []const u8) ![]const u8 {
+    var p = pg.conninfo.parse(gpa, info) catch |e| return @errorName(e);
+    defer p.deinit();
+    var r = pg.config.resolve(gpa, &p, env, null) catch |e| return @errorName(e);
+    defer r.deinit();
+    const c = pg.conn.connect(gpa, io, &r, .{ .env = env }, null) catch |e| return @errorName(e);
+    defer c.close();
+    return if (c.sslInUse()) "OK\t1" else "OK\t0";
+}
+
+fn tlsMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, oracle_mount: []const u8, recorded: *std.Io.Writer) !struct { usize, usize } {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const certs_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, tls_fixtures, a);
+    const work = work_dir ++ "/tlsmatrix";
+    try std.Io.Dir.cwd().createDirPath(io, work ++ "/home");
+    const work_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, work, a);
+    const host_env: HostEnv = .{ .home = try std.fmt.allocPrint(a, "{s}/home", .{work_abs}), .io = io };
+
+    const port, const id = try startTlsServer(a, io, env, certs_abs);
+    defer Server.kill(gpa, io, env, id);
+    const hba_file = try adminQuery(a, io, port, "SHOW hba_file");
+
+    var n: usize = 0;
+    var mismatches: usize = 0;
+    for (tls_variants) |v| {
+        const hba = try std.fmt.allocPrint(a, "local all all trust\nhost postgres postgres 127.0.0.1/32 trust\n{s}\n", .{v.hba});
+        gpa.free(try run(gpa, io, env, &.{ "podman", "exec", id, "sh", "-c", try std.fmt.allocPrint(a, "printf '%s' '{s}' > {s}", .{ hba, hba_file }) }));
+        gpa.free(try adminQuery(gpa, io, port, if (v.ssl) "ALTER SYSTEM SET ssl = on" else "ALTER SYSTEM SET ssl = off"));
+        try reloadAndWait(gpa, io, port, try std.fmt.allocPrint(a, "%m [%p] tls-{s} ", .{v.name}));
+
+        var cases: std.ArrayList([]const u8) = .empty;
+        for (tls_modes) |mode| for (tls_roots) |root| for (tls_hosts) |host| for (tls_negotiations) |neg| {
+            try cases.append(a, try std.fmt.allocPrint(a, "{s} sslmode={s} {s} {s}", .{ host, mode, root, neg }));
+        };
+        if (std.mem.eql(u8, v.name, "any")) try cases.appendSlice(a, &tls_extra);
+
+        var inputs: std.Io.Writer.Allocating = .init(a);
+        for (cases.items) |cs| {
+            const ci = try std.fmt.allocPrint(a, "{s} port={d} user=postgres dbname=template1 connect_timeout=10", .{ try expandRoot(a, cs, "/certs"), port });
+            try inputs.writer.print("{x}\n", .{ci});
+        }
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work ++ "/in.hex", .data = inputs.written() });
+        const out = try run(a, io, env, &.{
+            "podman", "run",        "--rm", "--network",                                              "host", "--security-opt",                                       "label=disable", "--entrypoint", "/pgoracle",
+            "-v",     oracle_mount, "-v",   try std.fmt.allocPrint(a, "{s}:/certs:ro", .{certs_abs}), "-v",   try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), image,           "connect",      "/work/in.hex",
+        });
+        var lines = std.mem.splitScalar(u8, out, '\n');
+        for (cases.items) |cs| {
+            const line = lines.next() orelse return error.OracleShort;
+            const libpq_verdict = if (std.mem.indexOfScalar(u8, line, '\t')) |t| (if (std.mem.startsWith(u8, line, "OK")) line else line[0..t]) else line;
+            const ci = try std.fmt.allocPrint(a, "{s} port={d} user=postgres dbname=template1 connect_timeout=10", .{ try expandRoot(a, cs, certs_abs), port });
+            const ours = try oursConnect(gpa, io, host_env.environment(), ci);
+            const ours_verdict = if (std.mem.startsWith(u8, ours, "OK")) ours else "ERR";
+            try recorded.print("{s}\t{x}\t{s}\n", .{ v.name, cs, libpq_verdict });
+            n += 1;
+            if (!std.mem.eql(u8, libpq_verdict, ours_verdict)) {
+                mismatches += 1;
+                const msg_hex = if (std.mem.startsWith(u8, line, "ERR\t")) line[4..] else "";
+                const msg = try a.alloc(u8, msg_hex.len / 2);
+                _ = std.fmt.hexToBytes(msg, msg_hex) catch {};
+                std.debug.print("FAIL: tls [{s}] {s}: libpq {s} ({s}), ours {s}\n", .{ v.name, cs, libpq_verdict, std.mem.trim(u8, msg, "\n"), ours });
+            }
+        }
+    }
+    return .{ n, mismatches };
+}
+
 fn hostNameDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, oracle_mount: []const u8, recorded: *std.Io.Writer) !struct { usize, usize } {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -1101,30 +1295,8 @@ fn hostNameDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.proc
     try std.Io.Dir.cwd().createDirPath(io, work);
     const work_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, work, a);
 
-    // A TLS server; the key must belong to the server's user, so the
-    // certificates are copied in before the image's entrypoint runs.
-    const port = try Server.freePort(io);
-    // The certificate files are fixed paths: a -c setting outranks ALTER SYSTEM,
-    // so a leaf is swapped by copying it over current.* and reloading.
-    const start = try std.fmt.allocPrint(a, "mkdir -p /tmp/certs && cp /certs/* /tmp/certs/ && cp /tmp/certs/server.pem /tmp/certs/current.pem && " ++
-        "cp /tmp/certs/server.key /tmp/certs/current.key && chown -R postgres:postgres /tmp/certs && chmod 600 /tmp/certs/*.key && " ++
-        "exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/certs/current.pem -c ssl_key_file=/tmp/certs/current.key " ++
-        "-c listen_addresses=127.0.0.1 -c port={d}", .{port});
-    const raw_id = try run(a, io, env, &.{
-        "podman", "run",                                                    "-d",           "--rm", "--network", "host", "-e",  "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_PASSWORD=unused",
-        "-v",     try std.fmt.allocPrint(a, "{s}:/certs:ro", .{certs_abs}), "--entrypoint", "sh",   image,       "-c",   start,
-    });
-    const id = std.mem.trim(u8, raw_id, " \n");
+    const port, const id = try startTlsServer(a, io, env, certs_abs);
     defer Server.kill(gpa, io, env, id);
-    var up = false;
-    for (0..300) |_| {
-        if (Server.ready(gpa, io, port)) {
-            up = true;
-            break;
-        }
-        try io.sleep(.fromMilliseconds(200), .awake);
-    }
-    if (!up) return error.ServerNotReady;
 
     var n: usize = 0;
     var mismatches: usize = 0;
@@ -1164,7 +1336,7 @@ fn hostNameDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.proc
         var lines = std.mem.splitScalar(u8, out, '\n');
         for (name_hosts) |h| {
             const line = lines.next() orelse return error.OracleShort;
-            const libpq_ok = std.mem.eql(u8, line, "OK");
+            const libpq_ok = std.mem.startsWith(u8, line, "OK");
             const ours_ok = if (pg.tlsname.verify(der, h)) |_| true else |_| false;
             try recorded.print("{s}\t{x}\t{s}\n", .{ fx, h, if (libpq_ok) "OK" else "ERR" });
             n += 1;

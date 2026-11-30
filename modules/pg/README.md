@@ -2,9 +2,10 @@
 
 A PostgreSQL client in Zig. Its goal is **libpq parity**, with no external dependency.
 
-**Status: in development** (a new module, not an extraction). So far it provides only the
-message framing of the frontend/backend protocol (`pg.frame`). The plan and the deliberate
-refusals are in [SPEC.md](SPEC.md).
+**Status: in development** (a new module, not an extraction). So far: the protocol codec, the
+connection string with its environment and password file, and connecting over TCP or a Unix
+socket with TLS and password/MD5/SCRAM authentication, in libpq's order and with libpq's
+fallbacks. Queries come next. The plan and the deliberate refusals are in [SPEC.md](SPEC.md).
 
 **Model after:** libpq, PostgreSQL 19.0 (`pg.libpq_version`). libpq is the behaviour reference,
 and the protocol documentation defines the wire format.
@@ -14,13 +15,17 @@ and the protocol documentation defines the wire format.
 ```zig
 const pg = @import("pg");
 
-// Split the next backend message off a receive buffer.
-switch (try pg.frame.next(buf, 1 << 20)) {
-    .need => |total| {}, // read until `buf` holds `total` bytes
-    .message => |m| {
-        // m.msg.tag, m.msg.payload; drop m.consumed bytes from `buf`
-    },
-}
+// A connection string, completed as libpq completes it (environment,
+// service file, password file, defaults), then connected.
+var parsed = try pg.conninfo.parse(gpa, "host=db.example.com sslmode=verify-full user=app");
+defer parsed.deinit();
+var resolved = try pg.config.resolve(gpa, &parsed, env, null); // env: pg.config.Environment
+defer resolved.deinit();
+var diag: pg.conn.Diagnostic = .{};
+const c = try pg.conn.connect(gpa, io, &resolved, .{ .env = env }, &diag);
+defer c.close();
+// c.parameter("server_version"), c.sslInUse(); c.reader()/c.writer()/c.flush()
+// carry the protocol from here (pg.wire encodes and decodes it).
 ```
 
 Provenance: original work of the zig-libs authors (MIT). The wire format comes from the public
