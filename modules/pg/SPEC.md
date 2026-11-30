@@ -724,6 +724,17 @@ Mutants on the connection guards (2026-11-30, schemata): 11 ran, 10 KILLED and 1
 - A seventh run on `connect_timeout` and cancel (2026-11-30): 9 mutants, 8 KILLED and 1 HANG
   (the deadline check removed: the test waits on the silent server), after two new tests: a
   cancel to an address nobody listens on, and `connect_timeout` 0 / negative.
+- An eighth run on the asynchronous calls and pipeline mode (2026-11-30): 58 mutants on
+  `query.Machine` and the `conn` calls over it, 50 KILLED and 7 HANG after five new tests
+  (the send-time flush, read-ahead behind a result, an idle ErrorResponse, a partly arrived
+  message under `isBusy`, a NOTIFY over TLS); two more SURVIVED first and are KILLED by new
+  cases (a COPY in pipeline mode refuses queueing; the long-pipeline test had a period that
+  hid a skipped compaction). 1 is EQUIVALENT: the `.ready` refusal in `exitPipeline`, since a
+  result waiting to be taken always has its command still queued (the queue advances when it
+  is taken), so the queue check refuses the same cases.
+  The `errored` flag of the fifth run is gone with `query.Collector`: libpq takes a
+  RowDescription after an error result is taken as a new result (it holds parsing only while
+  the error waits), and so does `Machine`; the server never sends one.
 - A fifth run on queries (2026-11-30): 23 mutants. 13 were KILLED at once (2 by HANG); the 9
   survivors asked for 5 new tests (the 63-byte tag, `INSERT 12x 1`, one result per completion,
   a second ParameterDescription, rows in a describe) and for a real `errored` flag in place of

@@ -1114,16 +1114,28 @@ test "the queue keeps its order over a long pipeline" {
     var m: Machine = .{};
     defer m.deinit(gpa_t);
     try testing.expect(m.enterPipeline());
+    // One sync at 250: the queue compacts at 150, which must move it.
     for (0..300) |i| {
         try m.reserve(gpa_t);
-        m.sent(gpa_t, if (i % 3 == 2) .sync else .extended);
+        m.sent(gpa_t, if (i == 250) .sync else .extended);
     }
     for (0..200) |_| m.queue.pop();
     try testing.expectEqual(@as(usize, 100), m.queued());
-    // Item 200 is the first left: 200 % 3 == 2, a sync.
+    try testing.expectEqual(@as(?Command, .extended), m.current());
+    for (0..50) |_| m.queue.pop();
     try testing.expectEqual(@as(?Command, .sync), m.current());
     m.queue.pop();
     try testing.expectEqual(@as(?Command, .extended), m.current());
+    try testing.expectEqual(@as(usize, 49), m.queued());
+}
+
+test "pipeline: no command can be queued during a COPY" {
+    var m = try started(true, &.{.extended});
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{tmsg('G', "\x00\x00\x00")});
+    try testing.expectEqual(AsyncStatus.copy_in, m.status);
+    try testing.expectError(error.CopyInProgress, m.checkSend());
+    try expectStatus(&m, .copy_in);
 }
 
 test "allocation failure while collecting leaks nothing" {
