@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: MIT
+
+//! zig-libs tlsclient: a client certificate chain and its private key loaded
+//! from PEM (Go `tls.X509KeyPair`), as `Options.client_auth` takes them.
+//!
+//!     var kp: tlsclient.ClientKeyPair = undefined;
+//!     try kp.fromPem(gpa, chain_pem, key_text, password);
+//!     defer kp.deinit(gpa);
+//!     options.client_auth = kp.clientAuth();
+//!
+//! - The chain: every `CERTIFICATE` block of `chain_pem`, leaf first; other
+//!   blocks are skipped, so one file can hold the chain and the key.
+//! - The key: the first private-key block of `key_text` (`PRIVATE KEY`,
+//!   `EC PRIVATE KEY`, `RSA PRIVATE KEY`), or an `ENCRYPTED PRIVATE KEY`
+//!   (PKCS#8, PBES2) opened with `password`. When `key_text` has no PEM key
+//!   block at all, it is read as DER (PKCS#8, SEC1 or PKCS#1), as OpenSSL
+//!   falls back to it.
+//! - The key types this client signs with: P-256, P-384, Ed25519, RSA.
+//! - The key must belong to the leaf (`KeyMismatch`), as Go's
+//!   `X509KeyPair` and OpenSSL's `SSL_check_private_key` require.
+//!
+//! The PEM walk, base64 and DER read are `keycodec`'s (constant-time in the
+//! key's bytes). Every buffer that held key material is wiped; the body runs
+//! under a dead-stack burn.
+
+const std = @import("std");
+const keycodec = @import("keycodec");
+const rsa = @import("rsa");
+const x509 = @import("x509");
+const Client = @import("Client.zig");
+const burn = @import("burn.zig");
+
+const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+const EcdsaP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
+const Ed25519 = std.crypto.sign.Ed25519;
+const PrivateKey = Client.ClientAuth.PrivateKey;
+
+pub const Error = error{
+    OutOfMemory,
+    /// No `CERTIFICATE` block in the chain text.
+    MissingCertificate,
+    /// A block without its END line, or a body that is not base64.
+    InvalidPem,
+    /// A certificate whose public key cannot be read.
+    MalformedCertificate,
+    /// No private key in the key text, as PEM or as DER.
+    MissingPrivateKey,
+    /// The key's DER, or a scalar out of range.
+    MalformedKey,
+    /// An algorithm this client does not sign with (P-521, Ed448, ML-DSA,
+    /// RSASSA-PSS keys…), an `OPENSSH PRIVATE KEY`, or OpenSSL's legacy
+    /// `Proc-Type: 4,ENCRYPTED` form.
+    UnsupportedKey,
+    /// An encrypted key and no password.
+    PasswordRequired,
+    /// The password does not open the key (or the file is damaged).
+    IncorrectPassword,
+    /// The key derivation asks for more work than `keycodec` allows.
+    KeyDerivationTooExpensive,
+    /// The private key does not belong to the leaf certificate.
+    KeyMismatch,
+};
+
+/// The burn of `fromPem`'s body: the key DER buffer (16 KiB), PBKDF2 and the
+/// EC public-key derivation for the match check below it.
+const key_burn = 64 * 1024;
+
+pub const ClientKeyPair = struct {
+    /// Every certificate's DER, concatenated.
+    der: []u8,
+    /// Slices of `der`, leaf first.
+    chain: [][]const u8,
+    key: PrivateKey,
+    /// The RSA key pair `key.rsa` points at; null for other keys.
+    rsa_key: ?*rsa.KeyPair = null,
+
+    /// Loads into `out`, which must not move afterwards (`clientAuth`
+    /// borrows from it). On an error nothing stays allocated.
+    pub fn fromPem(out: *ClientKeyPair, gpa: std.mem.Allocator, chain_pem: []const u8, key_text: []const u8, password: ?[]const u8) Error!void {
+        return burn.run(key_burn, Error!void, fromPemBody, .{ out, gpa, chain_pem, key_text, password });
+    }
+
+    fn fromPemBody(out: *ClientKeyPair, gpa: std.mem.Allocator, chain_pem: []const u8, key_text: []const u8, password: ?[]const u8) Error!void {
+        out.* = .{ .der = &.{}, .chain = &.{}, .key = .{ .ed25519 = undefined } };
+        try loadChain(out, gpa, chain_pem);
+        errdefer {
+            gpa.free(out.chain);
+            gpa.free(out.der);
+            out.* = .{ .der = &.{}, .chain = &.{}, .key = .{ .ed25519 = undefined } };
+        }
+        try loadKey(out, gpa, key_text, password);
+        errdefer out.wipeKey(gpa);
+        const spki = x509.spkiOf(out.chain[0]) catch return error.MalformedCertificate;
+        try matches(out, spki);
+    }
+
+    /// What `Options.client_auth` takes; borrows from `kp`.
+    pub fn clientAuth(kp: *const ClientKeyPair) Client.ClientAuth {
+        return .{ .certificate_chain = kp.chain, .key = &kp.key };
+    }
+
+    pub fn deinit(kp: *ClientKeyPair, gpa: std.mem.Allocator) void {
+        kp.wipeKey(gpa);
+        gpa.free(kp.chain);
+        gpa.free(kp.der);
+        kp.* = undefined;
+    }
+
+    fn wipeKey(kp: *ClientKeyPair, gpa: std.mem.Allocator) void {
+        if (kp.rsa_key) |k| {
+            std.crypto.secureZero(u8, std.mem.asBytes(k));
+            gpa.destroy(k);
+            kp.rsa_key = null;
+        }
+        std.crypto.secureZero(u8, std.mem.asBytes(&kp.key));
+    }
+};
+
+fn loadChain(out: *ClientKeyPair, gpa: std.mem.Allocator, text: []const u8) Error!void {
+    var count: usize = 0;
+    var total: usize = 0;
+    var it: keycodec.pem.Iterator = .init(text);
+    while (it.next() catch return error.InvalidPem) |b| if (std.mem.eql(u8, b.label, "CERTIFICATE")) {
+        count += 1;
+        total += b.decodedLenBound();
+    };
+    if (count == 0) return error.MissingCertificate;
+    const der = try gpa.alloc(u8, total);
+    errdefer gpa.free(der);
+    const chain = try gpa.alloc([]const u8, count);
+    errdefer gpa.free(chain);
+    it = .init(text);
+    var used: usize = 0;
+    var i: usize = 0;
+    // The first pass walked the same text without an error.
+    while (it.next() catch unreachable) |b| {
+        if (!std.mem.eql(u8, b.label, "CERTIFICATE")) continue;
+        const d = b.decode(der[used..]) catch return error.InvalidPem;
+        _ = x509.spkiOf(d) catch return error.MalformedCertificate;
+        chain[i] = d;
+        i += 1;
+        used += d.len;
+    }
+    out.der = der;
+    out.chain = chain;
+}
+
+fn loadKey(out: *ClientKeyPair, gpa: std.mem.Allocator, text: []const u8, password: ?[]const u8) Error!void {
+    var der_buf: [keycodec.max_private_der_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &der_buf);
+    const k = keycodec.parsePrivateKeyPem(text, &der_buf) catch |err| switch (err) {
+        error.EncryptedKey => try encryptedKey(text, password, &der_buf),
+        // No PEM key at all: the bytes may be the DER itself.
+        error.MissingKey => keycodec.parsePrivateKeyDer(text) catch |e| return switch (e) {
+            error.UnsupportedAlgorithm => error.UnsupportedKey,
+            else => error.MissingPrivateKey,
+        },
+        error.InvalidPem => return error.InvalidPem,
+        error.MalformedKey, error.NoSpaceLeft => return error.MalformedKey,
+        error.UnsupportedFormat, error.UnsupportedAlgorithm => return error.UnsupportedKey,
+    };
+    switch (k.algorithm) {
+        .ec_p256 => {
+            var s: [32]u8 = undefined;
+            defer std.crypto.secureZero(u8, &s);
+            k.scalarInto(&s) catch return error.MalformedKey;
+            out.key = .{ .ecdsa_secp256r1_sha256 = s };
+        },
+        .ec_p384 => {
+            var s: [48]u8 = undefined;
+            defer std.crypto.secureZero(u8, &s);
+            k.scalarInto(&s) catch return error.MalformedKey;
+            out.key = .{ .ecdsa_secp384r1_sha384 = s };
+        },
+        .ed25519 => {
+            if (k.secret.len != 32) return error.MalformedKey;
+            out.key = .{ .ed25519 = k.secret[0..32].* };
+        },
+        // `secret` is the RSAPrivateKey (PKCS#1) DER in either encoding.
+        .rsa => {
+            const kp = try gpa.create(rsa.KeyPair);
+            errdefer {
+                std.crypto.secureZero(u8, std.mem.asBytes(kp));
+                gpa.destroy(kp);
+            }
+            rsa.SecretKey.fromDer(&kp.secret_key, k.secret) catch return error.MalformedKey;
+            kp.public_key = kp.secret_key.publicKey();
+            out.rsa_key = kp;
+            out.key = .{ .rsa = kp };
+        },
+        else => return error.UnsupportedKey,
+    }
+}
+
+fn encryptedKey(text: []const u8, password: ?[]const u8, der_buf: []u8) Error!keycodec.PrivateKey {
+    const pw = password orelse return error.PasswordRequired;
+    return keycodec.parseEncryptedPrivateKeyPem(text, pw, der_buf, .{}) catch |e| switch (e) {
+        error.IncorrectPasswordOrCorrupt => error.IncorrectPassword,
+        error.KdfParamsTooLarge => error.KeyDerivationTooExpensive,
+        error.InvalidPem => error.InvalidPem,
+        error.MissingKey => error.MissingPrivateKey,
+        error.UnsupportedAlgorithm, error.UnsupportedEncryption, error.UnsupportedFormat => error.UnsupportedKey,
+        else => error.MalformedKey,
+    };
+}
+
+fn matches(kp: *const ClientKeyPair, spki: x509.Spki) Error!void {
+    switch (kp.key) {
+        .ecdsa_secp256r1_sha256 => |s| try ecMatches(EcdsaP256, &x509.safe.oid_prime256v1, s, spki),
+        .ecdsa_secp384r1_sha384 => |s| try ecMatches(EcdsaP384, &x509.safe.oid_secp384r1, s, spki),
+        .ed25519 => |seed| {
+            if (!spki.algorithmIs(&x509.safe.oid_ed25519)) return error.KeyMismatch;
+            var pair = Ed25519.KeyPair.generateDeterministic(seed) catch return error.MalformedKey;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&pair));
+            if (!std.mem.eql(u8, spki.key_bits, &pair.public_key.toBytes())) return error.KeyMismatch;
+        },
+        .rsa => |k| {
+            if (!spki.algorithmIs(&x509.safe.oid_rsa_encryption)) return error.KeyMismatch;
+            const cert_key = rsa.PublicKey.fromDer(spki.der) catch return error.MalformedCertificate;
+            if (!k.public_key.equal(&cert_key)) return error.KeyMismatch;
+        },
+    }
+}
+
+fn ecMatches(comptime E: type, curve_oid: []const u8, scalar: [E.SecretKey.encoded_length]u8, spki: x509.Spki) Error!void {
+    if (!spki.algorithmIs(&x509.safe.oid_ec_public_key)) return error.KeyMismatch;
+    const named = spki.namedCurveOid() orelse return error.KeyMismatch;
+    if (!std.mem.eql(u8, named, curve_oid)) return error.KeyMismatch;
+    const cert_point = E.PublicKey.fromSec1(spki.key_bits) catch return error.MalformedCertificate;
+    const sk = E.SecretKey.fromBytes(scalar) catch return error.MalformedKey;
+    var pair = E.KeyPair.fromSecretKey(sk) catch return error.MalformedKey;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair));
+    if (!std.mem.eql(u8, &pair.public_key.toUncompressedSec1(), &cert_point.toUncompressedSec1())) return error.KeyMismatch;
+}
+
+// ── tests ────────────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+
+fn derToPem(buf: []u8, label: []const u8, der: []const u8) []const u8 {
+    return keycodec.pem.encode(buf, label, der) catch unreachable;
+}
+
+test "ClientKeyPair: P-256, P-384, Ed25519 keys as PEM and as DER, matched against the leaf" {
+    // The EC keys are SEC1 DER, the Ed25519 one PKCS#8.
+    const cases = [_]struct { chain: []const u8, key_der: []const u8, label: []const u8, tag: std.meta.Tag(PrivateKey) }{
+        .{ .chain = @embedFile("testdata/client-p256.pem"), .key_der = @embedFile("testdata/client-p256.key.der"), .label = "EC PRIVATE KEY", .tag = .ecdsa_secp256r1_sha256 },
+        .{ .chain = @embedFile("testdata/client-p384.pem"), .key_der = @embedFile("testdata/client-p384.key.der"), .label = "EC PRIVATE KEY", .tag = .ecdsa_secp384r1_sha384 },
+        .{ .chain = @embedFile("testdata/client-ed25519.pem"), .key_der = @embedFile("testdata/client-ed25519.key.der"), .label = "PRIVATE KEY", .tag = .ed25519 },
+    };
+    for (cases) |c| {
+        var pem_buf: [4096]u8 = undefined;
+        const key_pem = derToPem(&pem_buf, c.label, c.key_der);
+        for ([_][]const u8{ key_pem, c.key_der }) |key_text| {
+            var kp: ClientKeyPair = undefined;
+            try kp.fromPem(testing.allocator, c.chain, key_text, null);
+            defer kp.deinit(testing.allocator);
+            try testing.expectEqual(c.tag, std.meta.activeTag(kp.key));
+            const auth = kp.clientAuth();
+            try testing.expect(auth.certificate_chain.len >= 1);
+            try testing.expect(auth.key == &kp.key);
+        }
+    }
+}
+
+test "ClientKeyPair: an encrypted PKCS#8 key needs its password" {
+    const chain = @embedFile("testdata/client-p256.pem");
+    const plain = try keycodec.parsePrivateKeyDer(@embedFile("testdata/client-p256.key.der"));
+    var prng: std.Random.DefaultPrng = .init(7);
+    var enc_buf: [4096]u8 = undefined;
+    const enc_pem = try keycodec.writeEncryptedPrivateKeyPem(&enc_buf, plain, "s3cret", prng.random(), .{});
+    {
+        var kp: ClientKeyPair = undefined;
+        try kp.fromPem(testing.allocator, chain, enc_pem, "s3cret");
+        kp.deinit(testing.allocator);
+    }
+    var kp: ClientKeyPair = undefined;
+    try testing.expectError(error.PasswordRequired, kp.fromPem(testing.allocator, chain, enc_pem, null));
+    try testing.expectError(error.IncorrectPassword, kp.fromPem(testing.allocator, chain, enc_pem, "wrong"));
+}
+
+test "ClientKeyPair: a key of another certificate, no certificate, no key, garbage" {
+    const p256_chain = @embedFile("testdata/client-p256.pem");
+    const p384_key = @embedFile("testdata/client-p384.key.der");
+    const ed_key = @embedFile("testdata/client-ed25519.key.der");
+    var kp: ClientKeyPair = undefined;
+    try testing.expectError(error.KeyMismatch, kp.fromPem(testing.allocator, p256_chain, p384_key, null));
+    try testing.expectError(error.KeyMismatch, kp.fromPem(testing.allocator, p256_chain, ed_key, null));
+    try testing.expectError(error.KeyMismatch, kp.fromPem(testing.allocator, @embedFile("testdata/leaf.pem"), @embedFile("testdata/client-p256.key.der"), null));
+    try testing.expectError(error.MissingCertificate, kp.fromPem(testing.allocator, "no pem here", p384_key, null));
+    try testing.expectError(error.MissingPrivateKey, kp.fromPem(testing.allocator, p256_chain, "no key here", null));
+    try testing.expectError(error.InvalidPem, kp.fromPem(testing.allocator, p256_chain, "-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----\n", null));
+}
+
+test "ClientKeyPair: an RSA key (PKCS#1 PEM) with its certificate, and in one combined file" {
+    const chain = @embedFile("testdata/client-rsa.pem");
+    const key = @embedFile("testdata/client-rsa.key.pem");
+    var kp: ClientKeyPair = undefined;
+    try kp.fromPem(testing.allocator, chain, key, null);
+    try testing.expect(kp.key == .rsa and kp.rsa_key != null);
+    kp.deinit(testing.allocator);
+    // One file with the key and the certificate serves for both.
+    const both = key ++ chain;
+    try kp.fromPem(testing.allocator, both, both, null);
+    try testing.expectEqual(@as(usize, 1), kp.chain.len);
+    kp.deinit(testing.allocator);
+    try testing.expectError(error.KeyMismatch, kp.fromPem(testing.allocator, @embedFile("testdata/client-p256.pem"), key, null));
+    // Another RSA key for the same certificate.
+    try testing.expectError(error.KeyMismatch, kp.fromPem(testing.allocator, chain, @embedFile("testdata/other-rsa.key.pem"), null));
+}
+
+test "ClientKeyPair: another Ed25519 key for an Ed25519 certificate; a damaged certificate in the chain" {
+    // PKCS#8 Ed25519 (RFC 8410) around a seed that is not the certificate's.
+    const other_ed = [_]u8{ 0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20 } ++ @as([32]u8, @splat(0x42));
+    var kp: ClientKeyPair = undefined;
+    try testing.expectError(error.KeyMismatch, kp.fromPem(testing.allocator, @embedFile("testdata/client-ed25519.pem"), &other_ed, null));
+    // The leaf is fine, the second CERTIFICATE block is not a certificate.
+    const chain = @embedFile("testdata/client-p256.pem") ++ "-----BEGIN CERTIFICATE-----\nMAMCAQA=\n-----END CERTIFICATE-----\n";
+    try testing.expectError(error.MalformedCertificate, kp.fromPem(testing.allocator, chain, @embedFile("testdata/client-p256.key.der"), null));
+}
+
+test "ClientKeyPair: allocation failure at every point leaks nothing" {
+    const chain = @embedFile("testdata/client-p256.pem");
+    const key = @embedFile("testdata/client-p256.key.der");
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn f(gpa: std.mem.Allocator, c: []const u8, k: []const u8) !void {
+            var kp: ClientKeyPair = undefined;
+            try kp.fromPem(gpa, c, k, null);
+            kp.deinit(gpa);
+        }
+    }.f, .{ chain, key });
+}
+
+/// The certificate's DER with the first occurrence of `from` replaced by `to`
+/// (same length): a certificate whose key is the right bytes under another
+/// algorithm. Its signature no longer verifies, which loading does not check.
+fn patchedCertPem(buf: []u8, der_buf: []u8, pem_text: []const u8, from: []const u8, to: []const u8) ![]const u8 {
+    var it: keycodec.pem.Iterator = .init(pem_text);
+    const der = try (try it.next()).?.decode(der_buf);
+    const at = std.mem.indexOf(u8, der, from) orelse return error.TestUnexpectedResult;
+    @memcpy(der[at..][0..to.len], to);
+    return keycodec.pem.encode(buf, "CERTIFICATE", der);
+}
+
+test "ClientKeyPair: the right key bits under another algorithm do not match" {
+    var pem_buf: [4096]u8 = undefined;
+    var der_buf: [2048]u8 = undefined;
+    var kp: ClientKeyPair = undefined;
+    // Ed25519 (1.3.101.112) relabelled X25519 (1.3.101.110).
+    const x25519_cert = try patchedCertPem(&pem_buf, &der_buf, @embedFile("testdata/client-ed25519.pem"), &.{ 0x06, 0x03, 0x2b, 0x65, 0x70 }, &.{ 0x06, 0x03, 0x2b, 0x65, 0x6e });
+    try testing.expectError(error.KeyMismatch, kp.fromPem(testing.allocator, x25519_cert, @embedFile("testdata/client-ed25519.key.der"), null));
+    // id-ecPublicKey (1.2.840.10045.2.1) relabelled 1.2.840.10045.2.2, the
+    // P-256 parameters kept.
+    const ec_cert = try patchedCertPem(&pem_buf, &der_buf, @embedFile("testdata/client-p256.pem"), &.{ 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 }, &.{ 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x02 });
+    try testing.expectError(error.KeyMismatch, kp.fromPem(testing.allocator, ec_cert, @embedFile("testdata/client-p256.key.der"), null));
+}
