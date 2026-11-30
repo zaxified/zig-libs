@@ -373,3 +373,20 @@ test "hosts: tried in the configured order without load_balance_hosts=random" {
     b.finish();
     try testing.expectEqual(@as(usize, 0), b.accepted);
 }
+
+test "sslcertmode=require: AuthenticationOk without a certificate request ends the connect" {
+    try expectRefused(&.{&.{ .startup, .{ .send = trust_ok } }}, "host=127.0.0.1 port={d} sslmode=disable sslcertmode=require", error.ServerDidNotRequestCertificate);
+    // allow (the default) and disable go on.
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_][]const u8{ "allow", "disable" }) |mode| {
+        var f: Fake = undefined;
+        try f.start(io, &.{&.{ .startup, .{ .send = trust_ok } }});
+        var buf: [128]u8 = undefined;
+        var d: conn.Diagnostic = .{};
+        const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable sslcertmode={s}", .{ f.port(), mode }), &d);
+        c.close();
+        f.finish();
+    }
+}

@@ -12,13 +12,52 @@
 # root; it rewrites the directory:
 #
 #     modules/pg/tools/gen_tls_fixtures.sh
+#
+#     modules/pg/tools/gen_tls_fixtures.sh --crl   # only the CRLs and the
+#                                                  # encrypted client key, from
+#                                                  # the committed CA keys
 set -euo pipefail
 
 out=modules/pg/src/testdata/tls
 [[ -d modules/pg ]] || { echo "run from the repository root" >&2; exit 2; }
 mkdir -p "$out"
 tmp="$(mktemp -d)"
-trap 'rm -f "$tmp"/*; rmdir "$tmp"' EXIT
+trap 'rm -rf "$tmp"' EXIT
+
+# CRLs (PEM, as libpq's sslcrl reads them) and the encrypted client key.
+crls() {
+    # ca.crl: issued by the test CA, nothing revoked; revoked.crl: the
+    # server certificate revoked; expired.crl: nothing revoked, nextUpdate in
+    # 2020; otherca.crl: issued by the other CA. crldir/: ca.crl under its
+    # `openssl rehash` name.
+    gencrl() { # name ca revoke-cert lastupdate nextupdate
+        local d="$tmp/$1"
+        mkdir -p "$d"
+        : >"$d/index.txt"
+        printf '[ca]\ndefault_ca=c\n[c]\ndatabase=%s/index.txt\ndefault_md=sha256\ncrl_extensions=ext\n[ext]\nauthorityKeyIdentifier=keyid:always\n' "$d" >"$d/ca.cnf"
+        if [[ -n "$3" ]]; then
+            openssl ca -config "$d/ca.cnf" -cert "$out/$2.pem" -keyfile "$out/$2.key" -revoke "$out/$3.pem" 2>/dev/null
+        fi
+        openssl ca -config "$d/ca.cnf" -cert "$out/$2.pem" -keyfile "$out/$2.key" -gencrl \
+            -crl_lastupdate "$4" -crl_nextupdate "$5" -out "$out/$1.crl" 2>/dev/null
+    }
+    gencrl ca ca "" 20260101000000Z 21260101000000Z
+    gencrl revoked ca server 20260101000000Z 21260101000000Z
+    gencrl expired ca "" 20200101000000Z 20200201000000Z
+    gencrl otherca otherca "" 20260101000000Z 21260101000000Z
+    rm -rf "$out/crldir"
+    mkdir -p "$out/crldir"
+    cp "$out/ca.crl" "$out/crldir/$(openssl crl -hash -noout -in "$out/ca.crl").r0"
+    # The client key under PKCS#8 PBES2 (AES-256-CBC, PBKDF2), password
+    # `pw-zig-libs-key`, as `openssl pkcs8 -topk8` writes it.
+    openssl pkcs8 -topk8 -v2 aes-256-cbc -in "$out/client.key" -passout pass:pw-zig-libs-key -out "$out/client.enc.key"
+}
+
+if [[ "${1:-}" == "--crl" ]]; then
+    crls
+    echo "wrote the CRLs and client.enc.key to $out"
+    exit 0
+fi
 
 days=36500
 key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1" 2>/dev/null; }
@@ -70,6 +109,8 @@ openssl req -new -key "$out/client.key" -subj "/CN=postgres" -out "$tmp/client.c
 printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n' >"$tmp/client.ext"
 openssl x509 -req -in "$tmp/client.csr" -CA "$out/ca.pem" -CAkey "$out/ca.key" -CAcreateserial \
     -days $days -sha256 -extfile "$tmp/client.ext" -out "$out/client.pem" 2>/dev/null
+
+crls
 
 rm -f "$out"/*.srl
 echo "wrote $(ls "$out" | wc -l) files to $out"

@@ -24,7 +24,7 @@ every `sslmode`; SCRAM with channel binding; the simple and extended query proto
 mode; COPY; LISTEN/NOTIFY; cancel; multi-host failover. It has no external dependency: TLS,
 certificates and cryptography come from sibling modules.
 
-**Status: in development.** There is so far:
+**Status: in development.** There is so far (client certificates and CRLs included):
 - the protocol codec and the startup machine (password, MD5, SCRAM-SHA-256);
 - the connection string, the effective options, the password file;
 - connecting over TCP or a Unix socket, with TLS, in libpq's order of hosts and encryption
@@ -205,6 +205,34 @@ and from this collection's `x509.hostname`:
 - **SNI.** It carries `host` when `sslsni=1` and the host is not an address (libpq's test: only
   digits and dots, or a colon). It goes through `tlsclient`'s `server_name`, which sends a name
   without checking it.
+- **Client certificate**, as libpq's initialize_SSL reads it (unless `sslcertmode=disable`):
+  - `sslcert`, else `~/.postgresql/postgresql.crt`. A missing file means no certificate, and the
+    server decides.
+  - The key: `sslkey`, else `~/.postgresql/postgresql.key`. An `engine:key` value is refused (no
+    OpenSSL).
+  - The key file must exist, be regular, and grant no group or world access (0600, or 0640 when
+    root owns it; `Environment.statFn`, `FileInfo.root_owned`).
+  - An encrypted PKCS#8 key opens with `sslpassword`.
+  - The pair loads through `tlsclient.ClientKeyPair`, which also checks that the key belongs to
+    the certificate.
+  - A failure here fails the TLS attempt, so `prefer` falls back to plaintext as libpq's does.
+- **`sslcertmode=require`** is checked on AuthenticationOk, as libpq does: the server must have
+  sent a CertificateRequest and a certificate must have been there to send. Over plaintext that
+  always fails.
+- **CRLs**, only next to a root file (not with `system`):
+  - Sources: `sslcrl`, else `~/.postgresql/root.crl` when `sslcrldir` is also unset, and
+    `sslcrldir`.
+  - The rules are OpenSSL's `X509_STORE_load_locations`:
+    - a missing file, or one without a PEM object, leaves CRLs unchecked;
+    - a named directory turns checking on even when empty;
+    - a directory is read as OpenSSL's hashed lookup reads it, files named `<8 hex>.r<n>`.
+  - With checking on, every certificate of the verified chain except the trust anchor must be
+    covered by a valid CRL from its issuer (`x509.crl.checkRevocation`: signature, dates, scope)
+    and not be on it (OpenSSL's CRL_CHECK_ALL).
+  - The check runs in `tlsclient`'s verification hook, beside the verify-full host check.
+- **`sslkeylogfile`**: every secret line `tlsclient` logs is appended to the file (created 0600),
+  errors ignored, as libpq's callback does. OpenSSL also logs EXPORTER_SECRET; `tlsclient`, like
+  Go, logs only the four traffic secrets, which decrypt the session.
 - **Versions.** TLS 1.2 and 1.3. A minimum below 1.2 is raised to 1.2; a maximum below 1.2 cannot
   connect (there is nothing older in `tlsclient`).
 - **Startup packet**, as libpq builds it: user, database, replication, options,
@@ -293,8 +321,32 @@ file, none, `system`), the host (3: a name, an address, a wrong name with `hosta
 `sslnegotiation` (2). Eight more strings on the first configuration cover TLS version bounds,
 `sslsni=0` and a wrong CA under `require`/`prefer`.
 
-728 outcomes are compared: OK with or without TLS, or a failure. There were 0 differences at
-first capture (2026-11-30), with fallbacks in both directions. libpq's outcomes are recorded in
+The same configuration also runs 27 CRL cases: `verify-ca`, `prefer` and `require` × nine CRL
+sources (the CA's CRL, one revoking the server, an expired one, another CA's, a missing file, a
+file holding only a certificate, the hashed directory, an empty directory, and a missing file
+next to a directory).
+
+Two more configurations set `ssl_ca_file`, so the server asks for a client certificate:
+- `cert` authentication (the certificate's CN is the user);
+- `trust` with an optional certificate.
+
+On both, and on the first configuration (which asks for none), 10 client-certificate settings
+run × `sslcertmode` (3) × `sslmode` (3):
+- none;
+- the right pair;
+- the encrypted key with the right, a wrong and no password;
+- another certificate's key;
+- a key file of mode 0644;
+- a missing key;
+- a certificate of the same CA under another CN;
+- a missing certificate.
+
+Last, one connection each with `sslkeylogfile` must log the same secrets (EXPORTER_SECRET
+aside).
+
+1026 outcomes are compared: OK with or without TLS, or a failure. There were 0 differences
+(2026-11-30), with fallbacks in both directions. The key files are copied with the modes
+libpq checks. libpq's outcomes are recorded in
 `src/testdata/tls_libpq.txt` and checked against the live run. They cannot be replayed without a
 server; the hermetic suite covers the negotiation with scripted servers instead.
 
@@ -410,7 +462,14 @@ sessions to come.
   - an error after AuthenticationOk, a server that is not PostgreSQL, an oversized
     authentication request;
   - options refused before connecting;
-  - the method order per `sslmode`, the SNI rule, ports, PEM roots.
+  - the method order per `sslmode`, the SNI rule, ports, PEM roots;
+  - `sslcertmode=require` refused on AuthenticationOk without a certificate request;
+  - the client certificate files: default paths, modes (0600, 0640 root-owned), not regular,
+    another certificate's key, the encrypted key with and without its password, a missing key,
+    an engine;
+  - the CRL loading rules (file, default file, hashed directory, empty directory, a file without
+    a CRL, a missing file beside a directory) and `checkCrls` (covered, revoked, expired, another
+    CA's only, none).
 
 `zig build interop-pg` is the live oracle (needs podman and the pinned image, see the header of
 `tools/interop.zig`). It fails when the committed `src/gen/` tables differ from what the pinned
@@ -425,6 +484,8 @@ Mutants on the connection guards (2026-11-30, schemata): 11 ran, 10 KILLED and 1
   "tried in the configured order" test now kills it.
 - The TLS-only guards (roots present → verify, the verify-full hook, direct ALPN) are anchored
   live by the matrix. A hermetic TLS server for them is in the Backlog.
+- A second run on the client-certificate and CRL guards (2026-11-30): 17 mutants, all KILLED.
+  The `cert_sent` arm of the `sslcertmode` check needs a TLS handshake and is anchored live.
 
 ## What is deliberately not done
 
@@ -488,12 +549,9 @@ Planned, in this order (phase 1 aims at grade 3):
   - The GSS provider interface.
 - **TLS, what is left** (every `sslmode`, both `sslnegotiation`s, roots incl. the system store,
   SNI and version bounds are done):
-  - client certificates (`sslcert`, `sslkey`, `sslpassword`, `sslcertmode`) and encrypted keys
-    (`keycodec`);
-  - CRLs (`sslcrl`, `sslcrldir`, `~/.postgresql/root.crl`) through `x509.crl` in the
-    verification hook;
   - a hermetic TLS test server (`tlsserver`) for the TLS-only guards;
-  - `sslkeylogfile`.
+  - OpenSSL's legacy encrypted keys (`Proc-Type: 4,ENCRYPTED`), which `keycodec` does not read;
+  - SCRAM-SHA-256-PLUS (channel binding).
 - **Queries:** the simple and extended protocols, prepare/describe/close, text and binary
   formats, all error and notice fields, ParameterStatus, LISTEN/NOTIFY. Then pipeline mode,
   streaming of one large value, a zero-copy row view.

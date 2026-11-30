@@ -43,8 +43,11 @@
 //!   (`tlsclient` has nothing older: a minimum below 1.2 is 1.2, a maximum
 //!   below it cannot connect).
 //!
-//! Not here yet (SPEC.md, Backlog): a client certificate (`sslcert`,
-//! `sslkey`, `sslpassword`), CRLs, `sslkeylogfile`, SCRAM-SHA-256-PLUS,
+//! - A client certificate (`sslcert`, `sslkey`, `sslpassword`,
+//!   `sslcertmode`), CRLs (`sslcrl`, `sslcrldir`) and `sslkeylogfile`, with
+//!   libpq's file rules (SPEC.md, "Connecting").
+//!
+//! Not here yet (SPEC.md, Backlog): SCRAM-SHA-256-PLUS,
 //! `target_session_attrs` other than `any`, `requirepeer`, TCP keepalives,
 //! and `connect_timeout` (checked, not enforced: libpq bounds each address's
 //! whole attempt, which needs the per-operation timeouts).
@@ -57,6 +60,7 @@ const startup = @import("startup.zig");
 const wire = @import("wire.zig");
 const frame = @import("frame.zig");
 const tlsname = @import("tlsname.zig");
+const x509 = @import("x509");
 const scram = @import("scram.zig");
 
 const net = std.Io.net;
@@ -129,6 +133,37 @@ pub const Error = Allocator.Error || std.Io.Cancelable || error{
     RequirePeerUnsupported,
     /// The system has no secure random source.
     RandomUnavailable,
+    /// The client certificate file holds no usable certificate.
+    ClientCertificateInvalid,
+    /// A client certificate and no private key file (`sslkey`, else
+    /// `~/.postgresql/postgresql.key`).
+    ClientKeyMissing,
+    /// The private key file is not a regular file.
+    ClientKeyNotRegular,
+    /// The private key file grants group or world access (libpq: at most
+    /// 0600, or 0640 when owned by root).
+    ClientKeyPermissions,
+    /// The private key cannot be read (format, algorithm).
+    ClientKeyInvalid,
+    /// An encrypted private key and no `sslpassword`.
+    ClientKeyPasswordRequired,
+    /// `sslpassword` does not open the private key.
+    ClientKeyPasswordIncorrect,
+    /// The private key does not belong to the client certificate.
+    ClientKeyMismatch,
+    /// `sslkey` names an OpenSSL engine (`engine:key`); there is no OpenSSL.
+    SslEngineUnsupported,
+    /// A CRL lists the server's certificate (or one of its issuers).
+    CertificateRevoked,
+    /// CRL checking is on and no CRL covers a certificate of the chain.
+    CrlMissing,
+    /// A CRL that covers the chain is expired, not yet valid, badly signed
+    /// or malformed.
+    CrlInvalid,
+    /// `sslcertmode=require` and the server asked for no client certificate.
+    ServerDidNotRequestCertificate,
+    /// `sslcertmode=require` and there was no certificate to send.
+    ClientCertificateNotSent,
 } || startup.Error;
 
 /// What went wrong last, for the message a caller shows.
@@ -180,6 +215,13 @@ pub const Conn = struct {
     parameters: std.StringArrayHashMapUnmanaged([]u8) = .empty,
     /// The server's leaf certificate (DER, owned) when TLS is in use.
     peer_certificate: ?[]u8 = null,
+    /// The server sent a CertificateRequest on this connection, and whether a
+    /// certificate was there to answer it (libpq's `sslcertmode` check).
+    cert_requested: bool = false,
+    cert_sent: bool = false,
+    /// `sslkeylogfile`: the TLS secrets, appended as libpq appends them.
+    key_log_file: KeyLogFile = undefined,
+    key_log: tlsclient.Client.SslKeyLog = undefined,
 
     /// The protocol stream from the server (decrypted when TLS is in use).
     pub fn reader(c: *Conn) *Reader {
@@ -245,6 +287,8 @@ pub const Conn = struct {
 
     fn attach(c: *Conn, stream: net.Stream) void {
         c.stream = stream;
+        c.cert_requested = false;
+        c.cert_sent = false;
         var off: usize = 0;
         c.sock_r = stream.reader(c.io, c.slab[off..][0..sock_read_len]);
         off += sock_read_len;
@@ -294,40 +338,51 @@ const Tls = struct {
     bundle: Certificate.Bundle = .empty,
     lock: std.Io.RwLock = .init,
     have_root: bool = false,
+    /// CRLs (DER, owned) and whether they are checked: libpq turns checking
+    /// on for every certificate of the chain once a CRL file or directory
+    /// loaded (OpenSSL's CRL_CHECK | CRL_CHECK_ALL).
+    crls: std.ArrayList([]u8) = .empty,
+    crl_check: bool = false,
+    client: tlsclient.ClientKeyPair = undefined,
+    have_client: bool = false,
     load_error: ?Error = null,
 
     fn deinit(t: *Tls, gpa: Allocator) void {
         t.bundle.deinit(gpa);
+        for (t.crls.items) |c| gpa.free(c);
+        t.crls.deinit(gpa);
+        if (t.have_client) t.client.deinit(gpa);
     }
 
     fn load(t: *Tls, gpa: Allocator, io: std.Io, r: *const config.Resolved, env: config.Environment) void {
         if (t.loaded) return;
         t.loaded = true;
-        t.loadRoots(gpa, io, r, env) catch |e| {
+        t.loadAll(gpa, io, r, env) catch |e| {
             t.load_error = e;
         };
     }
 
-    fn loadRoots(t: *Tls, gpa: Allocator, io: std.Io, r: *const config.Resolved, env: config.Environment) Error!void {
+    fn loadAll(t: *Tls, gpa: Allocator, io: std.Io, r: *const config.Resolved, env: config.Environment) Error!void {
+        const system = try t.loadRoots(gpa, io, r, env);
+        // libpq reads CRLs only beside a root file, not with the system store.
+        if (t.have_root and !system) try t.loadCrls(gpa, r, env);
+        try t.loadClient(gpa, r, env);
+    }
+
+    /// Returns whether the roots are the system store.
+    fn loadRoots(t: *Tls, gpa: Allocator, io: std.Io, r: *const config.Resolved, env: config.Environment) Error!bool {
         const verify = r.ssl_mode == .verify_ca or r.ssl_mode == .verify_full;
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path: ?[]const u8 = if (nonEmpty(r.get("sslrootcert"))) |p| p else if (env.homeDir()) |h|
-            std.fmt.bufPrint(&path_buf, "{s}/.postgresql/root.crt", .{h}) catch null
-        else
-            null;
+        const path = nonEmpty(r.get("sslrootcert")) orelse homePath(&path_buf, env, "root.crt");
         const now = std.Io.Clock.real.now(io);
         if (path != null and std.mem.eql(u8, path.?, "system")) {
             t.bundle.rescan(gpa, io, now) catch return error.SystemRootCertificatesUnavailable;
             t.have_root = true;
-            return;
+            return true;
         }
-        const text = if (path) |p| env.readFileFn(env.ctx, gpa, p) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ReadFailed => return error.RootCertificateInvalid,
-        } else null;
-        const pem = text orelse {
+        const pem = (try readOptional(gpa, env, path, error.RootCertificateInvalid)) orelse {
             if (verify) return error.RootCertificateMissing;
-            return;
+            return false;
         };
         defer gpa.free(pem);
         const added = addPemCertificates(&t.bundle, gpa, pem, now.toSeconds()) catch |e| switch (e) {
@@ -336,6 +391,214 @@ const Tls = struct {
         };
         if (added == 0) return error.RootCertificateInvalid;
         t.have_root = true;
+        return false;
+    }
+
+    /// `sslcrl` (else `~/.postgresql/root.crl` when `sslcrldir` is unset
+    /// too) and `sslcrldir`, as OpenSSL's X509_STORE_load_locations takes
+    /// them: a file must hold at least one PEM object, a directory only has
+    /// to be named, and either failing leaves CRLs unchecked. A directory is
+    /// read as OpenSSL's hashed lookup reads it: files named `<8 hex>.r<n>`.
+    fn loadCrls(t: *Tls, gpa: Allocator, r: *const config.Resolved, env: config.Environment) Error!void {
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = nonEmpty(r.get("sslcrldir"));
+        const file = nonEmpty(r.get("sslcrl")) orelse if (dir == null) homePath(&path_buf, env, "root.crl") else null;
+        if (file == null and dir == null) return;
+        if (file) |f| {
+            const text = (readOptional(gpa, env, f, error.CrlInvalid) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            }) orelse return;
+            defer gpa.free(text);
+            if (try t.addCrls(gpa, text) == 0) return;
+        }
+        if (dir) |d| {
+            if (env.listDirFn) |list| {
+                const names = list(env.ctx, gpa, d) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.ReadFailed => null,
+                };
+                if (names) |ns| {
+                    defer {
+                        for (ns) |n| gpa.free(n);
+                        gpa.free(ns);
+                    }
+                    for (ns) |n| {
+                        if (!isHashedCrlName(n)) continue;
+                        const full = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ d, n }) catch continue;
+                        const text = (readOptional(gpa, env, full, error.CrlInvalid) catch |e| switch (e) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => null,
+                        }) orelse continue;
+                        defer gpa.free(text);
+                        _ = try t.addCrls(gpa, text);
+                    }
+                }
+            }
+        }
+        t.crl_check = true;
+    }
+
+    /// Keeps every `X509 CRL` block of `text`; returns how many PEM objects
+    /// (CRLs and certificates) OpenSSL would have counted.
+    fn addCrls(t: *Tls, gpa: Allocator, text: []const u8) Allocator.Error!usize {
+        var it = keycodec.pem.Iterator.init(text);
+        var objects: usize = 0;
+        while (it.next() catch return objects) |b| {
+            const is_crl = std.mem.eql(u8, b.label, "X509 CRL");
+            if (!is_crl and !std.mem.eql(u8, b.label, "CERTIFICATE") and !std.mem.eql(u8, b.label, "TRUSTED CERTIFICATE")) continue;
+            objects += 1;
+            if (!is_crl) continue;
+            const buf = try gpa.alloc(u8, b.decodedLenBound());
+            const der = b.decode(buf) catch {
+                gpa.free(buf);
+                continue;
+            };
+            const owned = gpa.realloc(buf, der.len) catch buf;
+            t.crls.append(gpa, owned[0..der.len]) catch |e| {
+                gpa.free(owned);
+                return e;
+            };
+        }
+        return objects;
+    }
+
+    /// The client certificate and key, as libpq's initialize_SSL reads them.
+    fn loadClient(t: *Tls, gpa: Allocator, r: *const config.Resolved, env: config.Environment) Error!void {
+        if (r.ssl_cert_mode == .disable) return;
+        var cert_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cert_path = nonEmpty(r.get("sslcert")) orelse homePath(&cert_buf, env, "postgresql.crt") orelse return;
+        // A missing certificate file: no client certificate, the server decides.
+        const chain = (try readOptional(gpa, env, cert_path, error.ClientCertificateInvalid)) orelse return;
+        defer gpa.free(chain);
+        var key_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const key_path = if (nonEmpty(r.get("sslkey"))) |k| blk: {
+            if (std.mem.indexOfScalar(u8, k, ':') != null) return error.SslEngineUnsupported;
+            break :blk k;
+        } else homePath(&key_buf, env, "postgresql.key") orelse return error.ClientKeyMissing;
+        if (env.statFn) |stat| {
+            const info = stat(env.ctx, key_path) orelse return error.ClientKeyMissing;
+            if (!info.regular) return error.ClientKeyNotRegular;
+            const forbidden: u32 = if (info.root_owned) 0o137 else 0o077;
+            if (info.mode & forbidden != 0) return error.ClientKeyPermissions;
+        }
+        const key = (try readOptional(gpa, env, key_path, error.ClientKeyInvalid)) orelse return error.ClientKeyMissing;
+        defer {
+            std.crypto.secureZero(u8, key);
+            gpa.free(key);
+        }
+        t.client.fromPem(gpa, chain, key, nonEmpty(r.get("sslpassword"))) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.MissingCertificate, error.MalformedCertificate => error.ClientCertificateInvalid,
+            error.PasswordRequired => error.ClientKeyPasswordRequired,
+            error.IncorrectPassword => error.ClientKeyPasswordIncorrect,
+            error.KeyMismatch => error.ClientKeyMismatch,
+            error.InvalidPem, error.MissingPrivateKey, error.MalformedKey, error.UnsupportedKey, error.KeyDerivationTooExpensive => error.ClientKeyInvalid,
+        };
+        t.have_client = true;
+    }
+};
+
+/// `<home>/.postgresql/<name>`, null without a home directory.
+fn homePath(buf: []u8, env: config.Environment, name: []const u8) ?[]const u8 {
+    const h = env.homeDir() orelse return null;
+    return std.fmt.bufPrint(buf, "{s}/.postgresql/{s}", .{ h, name }) catch null;
+}
+
+/// The file's bytes, null when the path is null or the file does not exist.
+fn readOptional(gpa: Allocator, env: config.Environment, path: ?[]const u8, comptime unreadable: Error) Error!?[]u8 {
+    const p = path orelse return null;
+    return env.readFileFn(env.ctx, gpa, p) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.ReadFailed => unreadable,
+    };
+}
+
+/// OpenSSL's hashed CRL file name: eight hex digits, ".r", a number.
+fn isHashedCrlName(n: []const u8) bool {
+    if (n.len < 11 or !std.mem.eql(u8, n[8..10], ".r")) return false;
+    for (n[0..8]) |ch| if (!std.ascii.isHex(ch)) return false;
+    for (n[10..]) |ch| if (!std.ascii.isDigit(ch)) return false;
+    return true;
+}
+
+/// What tlsclient's verification hook checks: libpq's verify-full host
+/// name, and the CRLs.
+const PeerCheck = struct {
+    host_check: bool,
+    host: ?[]const u8,
+    crls: []const []const u8,
+    crl_check: bool,
+    now_sec: i64,
+    failure: ?Error = null,
+
+    fn verify(ctx: ?*anyopaque, info: *const tlsclient.Client.ConnectionInfo) anyerror!void {
+        const self: *PeerCheck = @ptrCast(@alignCast(ctx.?));
+        self.check(info.peerCertificates(), info.verifiedChain()) catch |e| {
+            self.failure = e;
+            return e;
+        };
+    }
+
+    fn check(self: *const PeerCheck, peer: []const []const u8, verified: []const []const u8) Error!void {
+        if (self.crl_check) try checkCrls(self.crls, verified, self.now_sec);
+        if (self.host_check) {
+            const host = self.host orelse return error.ServerNameMismatch;
+            if (peer.len == 0) return error.ServerNameMismatch;
+            tlsname.verify(peer[0], host) catch return error.ServerNameMismatch;
+        }
+    }
+};
+
+/// Every certificate of the verified chain but the trust anchor must be
+/// covered by a CRL of its issuer and not be on it.
+fn checkCrls(crls: []const []const u8, chain: []const []const u8, now_sec: i64) Error!void {
+    if (chain.len < 2) return;
+    for (chain[0 .. chain.len - 1], chain[1..]) |cert, issuer| {
+        const covered = for (crls) |crl| {
+            const status = x509.crl.checkRevocation(crl, cert, issuer, .{ .now_sec = now_sec }) catch |e| switch (e) {
+                // Another issuer's CRL.
+                error.CrlIssuerMismatch => continue,
+                else => return error.CrlInvalid,
+            };
+            switch (status) {
+                .good => break true,
+                .revoked => return error.CertificateRevoked,
+            }
+        } else false;
+        if (!covered) return error.CrlMissing;
+    }
+}
+
+/// libpq's keylog callback: each secret line appended to the file
+/// (created 0600), errors ignored. A writer with no buffer, so each write
+/// tlsclient makes is appended at once, during the handshake and after it.
+const KeyLogFile = struct {
+    io: std.Io,
+    path: []const u8,
+    writer: Writer,
+
+    fn init(io: std.Io, path: []const u8) KeyLogFile {
+        return .{ .io = io, .path = path, .writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} } };
+    }
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const self: *KeyLogFile = @alignCast(@fieldParentPtr("writer", w));
+        var total: usize = 0;
+        for (data[0 .. data.len - 1]) |d| total += d.len;
+        total += data[data.len - 1].len * splat;
+        const f = std.Io.Dir.cwd().createFile(self.io, self.path, .{ .truncate = false, .permissions = .fromMode(0o600) }) catch return total;
+        defer f.close(self.io);
+        var at = f.length(self.io) catch return total;
+        for (data[0 .. data.len - 1]) |d| {
+            f.writePositionalAll(self.io, d, at) catch return total;
+            at += d.len;
+        }
+        for (0..splat) |_| {
+            f.writePositionalAll(self.io, data[data.len - 1], at) catch return total;
+            at += data[data.len - 1].len;
+        }
+        return total;
     }
 };
 
@@ -565,16 +828,16 @@ fn sslRequest(c: *Conn) Error!enum { accepted, refused } {
     }
 }
 
-/// The host check of verify-full, run by tlsclient once the chain verified.
-const NameCheck = struct {
-    host: ?[]const u8,
+/// Answers a CertificateRequest with the loaded client certificate, and
+/// notes that one came (libpq's `cert_cb`).
+const ClientCert = struct {
+    pair: ?*const tlsclient.ClientKeyPair,
+    requested: bool = false,
 
-    fn verify(ctx: ?*anyopaque, info: *const tlsclient.Client.ConnectionInfo) anyerror!void {
-        const self: *const NameCheck = @ptrCast(@alignCast(ctx.?));
-        const host = self.host orelse return error.ServerNameMismatch;
-        const certs = info.peerCertificates();
-        if (certs.len == 0) return error.ServerNameMismatch;
-        tlsname.verify(certs[0], host) catch return error.ServerNameMismatch;
+    fn select(ctx: ?*anyopaque, _: *const tlsclient.Client.CertificateRequestInfo) ?tlsclient.Client.ClientAuth {
+        const self: *ClientCert = @ptrCast(@alignCast(ctx.?));
+        self.requested = true;
+        return if (self.pair) |p| p.clientAuth() else null;
     }
 };
 
@@ -614,7 +877,24 @@ fn handshake(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, h
     io.randomSecure(&entropy) catch return error.RandomUnavailable;
     const tls_r, const tls_w, const info_buf = c.tlsBuffers();
     c.tls_info = .init(info_buf);
-    var check: NameCheck = .{ .host = host };
+    const now = std.Io.Clock.real.now(io);
+    var check: PeerCheck = .{
+        .host_check = r.ssl_mode == .verify_full,
+        .host = host,
+        .crls = tls.crls.items,
+        .crl_check = tls.crl_check,
+        .now_sec = now.toSeconds(),
+    };
+    var client: ClientCert = .{ .pair = if (tls.have_client) &tls.client else null };
+    defer {
+        c.cert_requested = client.requested;
+        c.cert_sent = client.requested and client.pair != null;
+    }
+    const key_log: ?*tlsclient.Client.SslKeyLog = if (nonEmpty(r.get("sslkeylogfile"))) |path| blk: {
+        c.key_log_file = .init(io, path);
+        c.key_log = .{ .client_key_seq = 0, .server_key_seq = 0, .client_random = undefined, .writer = &c.key_log_file.writer };
+        break :blk &c.key_log;
+    } else null;
     c.tls = @as(tlsclient.Client, undefined);
     tlsclient.Client.initInto(&c.tls.?, &c.sock_r.interface, &c.sock_w.interface, .{
         .host = .no_verification,
@@ -623,17 +903,19 @@ fn handshake(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, h
         .read_buffer = tls_r,
         .write_buffer = tls_w,
         .entropy = &entropy,
-        .realtime_now = std.Io.Clock.real.now(io),
+        .realtime_now = now,
         .alpn_protocols = &.{alpn_protocol},
         .min_version = min,
         .max_version = max,
         .connection_info = &c.tls_info,
-        .verify_connection = if (r.ssl_mode == .verify_full) .{ .context = &check, .verify = NameCheck.verify } else null,
+        .verify_connection = if (check.host_check or check.crl_check) .{ .context = &check, .verify = PeerCheck.verify } else null,
+        .client_auth_select = .{ .context = &client, .select = ClientCert.select },
+        .ssl_key_log = key_log,
     }) catch |e| {
         c.tls = null;
         return switch (e) {
             error.Canceled => error.Canceled,
-            error.TlsConnectionRejected => error.ServerNameMismatch,
+            error.TlsConnectionRejected => check.failure orelse error.ServerNameMismatch,
             error.TlsCertificateNotVerified, error.CertificateIssuerMismatch, error.CertificateExpired, error.CertificateNotYetValid, error.CertificateSignatureInvalid => error.ServerCertificateInvalid,
             else => error.TlsHandshakeFailed,
         };
@@ -670,6 +952,7 @@ fn runStartup(c: *Conn, r: *const config.Resolved, options: Options, hi: usize, 
     const w = c.writer();
     s.begin(w) catch |e| return fail(c, e);
     c.flush() catch return fail(c, error.ConnectionLost);
+    var cert_checked = false;
     while (true) {
         const msg = readMessage(c.reader(), s.auth_ok) catch |e| return fail(c, e);
         const ev = s.handle(msg, w) catch |e| {
@@ -683,6 +966,14 @@ fn runStartup(c: *Conn, r: *const config.Resolved, options: Options, hi: usize, 
             }
             return fail(c, e);
         };
+        // libpq checks sslcertmode=require on AuthenticationOk.
+        if (s.auth_ok and !cert_checked) {
+            cert_checked = true;
+            if (r.ssl_cert_mode == .require) {
+                if (!c.cert_requested) return fail(c, error.ServerDidNotRequestCertificate);
+                if (!c.cert_sent) return fail(c, error.ClientCertificateNotSent);
+            }
+        }
         c.flush() catch return fail(c, error.ConnectionLost);
         switch (ev) {
             .more, .notice => {},
@@ -818,4 +1109,158 @@ test "addPemCertificates: the test CA, other blocks skipped, a bad block refused
     // The same certificate again adds nothing.
     try testing.expectEqual(@as(usize, 0), try addPemCertificates(&b, testing.allocator, ca, 0));
     try testing.expectError(error.InvalidPem, addPemCertificates(&b, testing.allocator, "-----BEGIN CERTIFICATE-----\n!!!!\n", 0));
+}
+
+fn testResolved(info: []const u8, sc: *const config.Scripted) !config.Resolved {
+    var p = try @import("conninfo.zig").parse(testing.allocator, info);
+    defer p.deinit();
+    return config.resolve(testing.allocator, &p, sc.environment("tester"), null);
+}
+
+/// Loads the TLS files of `info` in `sc`; returns the Tls (deinit it) or the error.
+fn testLoad(info: []const u8, sc: *const config.Scripted) !Tls {
+    var r = try testResolved(info, sc);
+    defer r.deinit();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var t: Tls = .{};
+    t.load(testing.allocator, threaded.io(), &r, sc.environment("tester"));
+    if (t.load_error) |e| {
+        t.deinit(testing.allocator);
+        return e;
+    }
+    return t;
+}
+
+const fx = struct {
+    const ca = @embedFile("testdata/tls/ca.pem");
+    const client_cert = @embedFile("testdata/tls/client.pem");
+    const client_key = @embedFile("testdata/tls/client.key");
+    const client_enc_key = @embedFile("testdata/tls/client.enc.key");
+    const server_key = @embedFile("testdata/tls/server.key");
+    const ca_crl = @embedFile("testdata/tls/ca.crl");
+};
+const private: config.FileInfo = .{ .regular = true, .mode = 0o600 };
+
+test "client certificate: libpq's files, modes, password and match" {
+    const home = "/home/t/.postgresql/";
+    // The default paths, a private key file of mode 0600.
+    {
+        const sc: config.Scripted = .{
+            .vars = &.{.{ "HOME", "/home/t" }},
+            .files = &.{ .{ home ++ "postgresql.crt", fx.client_cert }, .{ home ++ "postgresql.key", fx.client_key } },
+            .infos = &.{.{ home ++ "postgresql.key", private }},
+        };
+        var t = try testLoad("host=h", &sc);
+        defer t.deinit(testing.allocator);
+        try testing.expect(t.have_client);
+        // sslcertmode=disable: nothing loaded.
+        var t2 = try testLoad("host=h sslcertmode=disable", &sc);
+        defer t2.deinit(testing.allocator);
+        try testing.expect(!t2.have_client);
+    }
+    // No certificate file: none, and no error.
+    {
+        const sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }}, .infos = &.{} };
+        var t = try testLoad("host=h", &sc);
+        defer t.deinit(testing.allocator);
+        try testing.expect(!t.have_client);
+    }
+    const Case = struct { info: []const u8, key: []const u8, mode: config.FileInfo, want: anyerror };
+    for ([_]Case{
+        .{ .info = "sslcert=/c sslkey=/k", .key = fx.client_key, .mode = .{ .regular = true, .mode = 0o644 }, .want = error.ClientKeyPermissions },
+        .{ .info = "sslcert=/c sslkey=/k", .key = fx.client_key, .mode = .{ .regular = true, .mode = 0o640 }, .want = error.ClientKeyPermissions },
+        .{ .info = "sslcert=/c sslkey=/k", .key = fx.client_key, .mode = .{ .regular = false, .mode = 0o600 }, .want = error.ClientKeyNotRegular },
+        .{ .info = "sslcert=/c sslkey=/k", .key = fx.server_key, .mode = private, .want = error.ClientKeyMismatch },
+        .{ .info = "sslcert=/c sslkey=/k", .key = fx.client_enc_key, .mode = private, .want = error.ClientKeyPasswordRequired },
+        .{ .info = "sslcert=/c sslkey=/k sslpassword=wrong", .key = fx.client_enc_key, .mode = private, .want = error.ClientKeyPasswordIncorrect },
+        .{ .info = "sslcert=/c sslkey=/k", .key = "not a key", .mode = private, .want = error.ClientKeyInvalid },
+        .{ .info = "sslcert=/c sslkey=/missing", .key = fx.client_key, .mode = private, .want = error.ClientKeyMissing },
+        .{ .info = "sslcert=/c sslkey=engine:key", .key = fx.client_key, .mode = private, .want = error.SslEngineUnsupported },
+    }) |c| {
+        const sc: config.Scripted = .{
+            .files = &.{ .{ "/c", fx.client_cert }, .{ "/k", c.key } },
+            .infos = &.{.{ "/k", c.mode }},
+        };
+        var buf: [128]u8 = undefined;
+        try testing.expectError(c.want, testLoad(try std.fmt.bufPrint(&buf, "host=h {s}", .{c.info}), &sc));
+    }
+    // 0640 is enough when root owns the file; the right password opens the key.
+    for ([_]struct { []const u8, []const u8, config.FileInfo }{
+        .{ "", fx.client_key, .{ .regular = true, .mode = 0o640, .root_owned = true } },
+        .{ "sslpassword=pw-zig-libs-key", fx.client_enc_key, private },
+    }) |c| {
+        const sc: config.Scripted = .{ .files = &.{ .{ "/c", fx.client_cert }, .{ "/k", c[1] } }, .infos = &.{.{ "/k", c[2] }} };
+        var buf: [128]u8 = undefined;
+        var t = try testLoad(try std.fmt.bufPrint(&buf, "host=h sslcert=/c sslkey=/k {s}", .{c[0]}), &sc);
+        defer t.deinit(testing.allocator);
+        try testing.expect(t.have_client);
+    }
+    // A certificate file that holds no certificate.
+    const sc: config.Scripted = .{ .files = &.{ .{ "/c", "junk" }, .{ "/k", fx.client_key } } };
+    try testing.expectError(error.ClientCertificateInvalid, testLoad("host=h sslcert=/c sslkey=/k", &sc));
+}
+
+test "CRLs: loaded beside a root file only, as OpenSSL's load_locations decides" {
+    const home = "/home/t/.postgresql/";
+    const Case = struct { info: []const u8, files: []const [2][]const u8, check: bool, crls: usize };
+    for ([_]Case{
+        // The default CRL file next to the default root file.
+        .{ .info = "", .files = &.{ .{ home ++ "root.crt", fx.ca }, .{ home ++ "root.crl", fx.ca_crl } }, .check = true, .crls = 1 },
+        // No CRL file: unchecked.
+        .{ .info = "", .files = &.{.{ home ++ "root.crt", fx.ca }}, .check = false, .crls = 0 },
+        // A file without any PEM object: unchecked.
+        .{ .info = "sslcrl=/crl", .files = &.{ .{ home ++ "root.crt", fx.ca }, .{ "/crl", "nothing" } }, .check = false, .crls = 0 },
+        // A file with only a certificate still turns checking on.
+        .{ .info = "sslcrl=/crl", .files = &.{ .{ home ++ "root.crt", fx.ca }, .{ "/crl", fx.ca } }, .check = true, .crls = 0 },
+        // A directory: only hashed names count; an empty one still checks.
+        .{ .info = "sslcrldir=/d", .files = &.{ .{ home ++ "root.crt", fx.ca }, .{ "/d/7b1c2bb2.r0", fx.ca_crl }, .{ "/d/ca.crl", fx.ca_crl } }, .check = true, .crls = 1 },
+        .{ .info = "sslcrldir=/empty", .files = &.{.{ home ++ "root.crt", fx.ca }}, .check = true, .crls = 0 },
+        // A missing named file fails the whole load: unchecked, even with a directory.
+        .{ .info = "sslcrl=/none sslcrldir=/d", .files = &.{ .{ home ++ "root.crt", fx.ca }, .{ "/d/7b1c2bb2.r0", fx.ca_crl } }, .check = false, .crls = 0 },
+        // No root file: no CRLs at all.
+        .{ .info = "sslcrl=/crl", .files = &.{.{ "/crl", fx.ca_crl }}, .check = false, .crls = 0 },
+    }) |c| {
+        const sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }}, .files = c.files };
+        var buf: [128]u8 = undefined;
+        var t = try testLoad(try std.fmt.bufPrint(&buf, "host=h sslmode=require {s}", .{c.info}), &sc);
+        defer t.deinit(testing.allocator);
+        try testing.expectEqual(c.check, t.crl_check);
+        try testing.expectEqual(c.crls, t.crls.items.len);
+    }
+    try testing.expect(isHashedCrlName("7b1c2bb2.r0"));
+    try testing.expect(isHashedCrlName("7b1c2bb2.r12"));
+    try testing.expect(!isHashedCrlName("7b1c2bb2.0"));
+    try testing.expect(!isHashedCrlName("7b1c2bbz.r0"));
+    try testing.expect(!isHashedCrlName("7b1c2bb2.r"));
+}
+
+fn testDer(buf: []u8, pem: []const u8) ![]const u8 {
+    var it = keycodec.pem.Iterator.init(pem);
+    return (try it.next()).?.decode(buf);
+}
+
+test "checkCrls: covered and good, revoked, expired, another CA's only, none" {
+    var b1: [2048]u8 = undefined;
+    var b2: [2048]u8 = undefined;
+    const server = try testDer(&b1, @embedFile("testdata/tls/server.pem"));
+    const ca = try testDer(&b2, fx.ca);
+    var c1: [2048]u8 = undefined;
+    var c2: [2048]u8 = undefined;
+    var c3: [2048]u8 = undefined;
+    var c4: [2048]u8 = undefined;
+    const good = try testDer(&c1, fx.ca_crl);
+    const revoked = try testDer(&c2, @embedFile("testdata/tls/revoked.crl"));
+    const expired = try testDer(&c3, @embedFile("testdata/tls/expired.crl"));
+    const other = try testDer(&c4, @embedFile("testdata/tls/otherca.crl"));
+    const chain = [_][]const u8{ server, ca };
+    const now = 1_800_000_000; // 2027
+    try checkCrls(&.{good}, &chain, now);
+    try checkCrls(&.{ other, good }, &chain, now);
+    try testing.expectError(error.CertificateRevoked, checkCrls(&.{revoked}, &chain, now));
+    try testing.expectError(error.CrlInvalid, checkCrls(&.{expired}, &chain, now));
+    try testing.expectError(error.CrlMissing, checkCrls(&.{other}, &chain, now));
+    try testing.expectError(error.CrlMissing, checkCrls(&.{}, &chain, now));
+    // The trust anchor alone needs no CRL.
+    try checkCrls(&.{}, chain[1..], now);
 }

@@ -5,6 +5,23 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — Client certificates, CRLs and the TLS key log in `conn.connect`.
+  - `sslcert` / `sslkey` / `sslpassword` (or `~/.postgresql/postgresql.{crt,key}`) through the new
+    `tlsclient.ClientKeyPair`, with libpq's checks on the key file: it must exist, be regular, and
+    be 0600 (0640 when root-owned). `engine:key` is refused.
+  - `sslcertmode=require` is checked on AuthenticationOk, as libpq does.
+  - CRLs (`sslcrl`, `~/.postgresql/root.crl`, `sslcrldir` read as OpenSSL's hashed lookup) with
+    OpenSSL's load rules and CRL_CHECK_ALL semantics, checked by `x509.crl` in `tlsclient`'s
+    verification hook.
+  - `sslkeylogfile` appends the secrets as libpq does.
+  - New errors for each refusal. `config.FileInfo.root_owned` and
+    `config.Environment.listDirFn` are new.
+  - Live: two new server configurations (`cert` authentication, an optional client
+    certificate), 27 CRL cases, a key-log comparison; 1026 outcomes, 0 differences.
+  - New fixtures: CRLs, a hashed CRL directory, the encrypted client key
+    (`tools/gen_tls_fixtures.sh --crl`). 17 mutants killed.
+  - Coverage: 29 connection options marked done.
+
 - **2026-11-30** — Connecting (`conn.connect`, `conn.Conn`), as PQconnectdb does it, over
   `std.Io`.
   - TCP and Unix sockets. Hosts and addresses go in libpq's order; `load_balance_hosts=random`

@@ -1127,7 +1127,7 @@ fn startTlsServer(a: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
     const port = try Server.freePort(io);
     // The certificate files are fixed paths: a -c setting outranks ALTER SYSTEM,
     // so a leaf is swapped by copying it over current.* and reloading.
-    const start = try std.fmt.allocPrint(a, "mkdir -p /tmp/certs && cp /certs/* /tmp/certs/ && cp /tmp/certs/server.pem /tmp/certs/current.pem && " ++
+    const start = try std.fmt.allocPrint(a, "mkdir -p /tmp/certs && cp -r /certs/* /tmp/certs/ && cp /tmp/certs/server.pem /tmp/certs/current.pem && " ++
         "cp /tmp/certs/server.key /tmp/certs/current.key && chown -R postgres:postgres /tmp/certs && chmod 600 /tmp/certs/*.key && " ++
         "exec docker-entrypoint.sh postgres -c ssl_cert_file=/tmp/certs/current.pem -c ssl_key_file=/tmp/certs/current.key " ++
         "-c listen_addresses=127.0.0.1 -c port={d}", .{port});
@@ -1166,9 +1166,13 @@ fn reloadAndWait(gpa: std.mem.Allocator, io: std.Io, port: u16, marker: []const 
 
 /// Server configurations of the matrix: pg_hba lines for the test database
 /// (the admin connection, plaintext, keeps its own first line) and `ssl`.
-const TlsVariant = struct { name: []const u8, hba: []const u8, ssl: bool = true };
+const TlsVariant = struct { name: []const u8, hba: []const u8, ssl: bool = true, ca_file: bool = false, client_cases: bool = false };
 const tls_variants = [_]TlsVariant{
-    .{ .name = "any", .hba = "host all all 127.0.0.1/32 trust" },
+    // ssl_ca_file set: the server asks for a client certificate. `cert`
+    // authenticates by it (CN = user); `trust` lets in with or without one.
+    .{ .name = "certauth", .hba = "hostssl all all 127.0.0.1/32 cert", .ca_file = true, .client_cases = true },
+    .{ .name = "reqcert", .hba = "host all all 127.0.0.1/32 trust", .ca_file = true, .client_cases = true },
+    .{ .name = "any", .hba = "host all all 127.0.0.1/32 trust", .client_cases = true },
     .{ .name = "sslonly", .hba = "hostssl all all 127.0.0.1/32 trust\nhostnossl all all 127.0.0.1/32 reject" },
     .{ .name = "nosslonly", .hba = "hostnossl all all 127.0.0.1/32 trust\nhostssl all all 127.0.0.1/32 reject" },
     .{ .name = "ssloff", .hba = "host all all 127.0.0.1/32 trust", .ssl = false },
@@ -1178,6 +1182,36 @@ const tls_modes = [_][]const u8{ "disable", "allow", "prefer", "require", "verif
 const tls_roots = [_][]const u8{ "sslrootcert={R}/ca.pem", "sslrootcert={R}/otherca.pem", "sslrootcert={R}/missing.pem", "", "sslrootcert=system" };
 const tls_hosts = [_][]const u8{ "host=localhost", "host=127.0.0.1", "host=db.example.com hostaddr=127.0.0.1" };
 const tls_negotiations = [_][]const u8{ "", "sslnegotiation=direct" };
+/// Client certificates (`{K}`: copies of the keys with the modes libpq
+/// checks) × `sslcertmode`, on the servers with `client_cases`.
+const tls_client_certs = [_][]const u8{
+    "",
+    "sslcert={R}/client.pem sslkey={K}/client.key",
+    "sslcert={R}/client.pem sslkey={K}/client.enc.key sslpassword=pw-zig-libs-key",
+    "sslcert={R}/client.pem sslkey={K}/client.enc.key sslpassword=wrong",
+    "sslcert={R}/client.pem sslkey={K}/client.enc.key",
+    "sslcert={R}/client.pem sslkey={K}/server.key",
+    "sslcert={R}/client.pem sslkey={K}/client-0644.key",
+    "sslcert={R}/client.pem sslkey={K}/missing.key",
+    "sslcert={R}/san_dns.pem sslkey={K}/san_dns.key",
+    "sslcert={R}/missing.pem sslkey={K}/client.key",
+};
+const tls_cert_modes = [_][]const u8{ "sslcertmode=disable", "sslcertmode=allow", "sslcertmode=require" };
+const tls_cert_sslmodes = [_][]const u8{ "sslmode=require sslrootcert={R}/ca.pem", "sslmode=prefer", "sslmode=disable" };
+/// CRLs, on the `any` server: verify-ca with the right CA.
+const tls_crl = [_][]const u8{
+    "sslcrl={R}/ca.crl",
+    "sslcrl={R}/revoked.crl",
+    "sslcrl={R}/expired.crl",
+    "sslcrl={R}/otherca.crl",
+    "sslcrl={R}/missing.crl",
+    "sslcrl={R}/ca.pem",
+    "sslcrldir={R}/crldir",
+    "sslcrldir={K}/emptydir",
+    "sslcrl={R}/missing.crl sslcrldir={R}/crldir",
+};
+const tls_crl_modes = [_][]const u8{ "sslmode=verify-ca", "sslmode=prefer", "sslmode=require" };
+
 /// Single cases on the `any` server: version bounds, SNI off.
 const tls_extra = [_][]const u8{
     "host=localhost sslmode=verify-full sslrootcert={R}/ca.pem ssl_max_protocol_version=TLSv1.2",
@@ -1196,7 +1230,25 @@ const HostEnv = struct {
     io: std.Io,
 
     fn environment(h: *const HostEnv) pg.config.Environment {
-        return .{ .ctx = @constCast(h), .getenvFn = getenv, .readFileFn = readFile, .os_user = "postgres", .os_home = h.home };
+        return .{ .ctx = @constCast(h), .getenvFn = getenv, .readFileFn = readFile, .statFn = stat, .listDirFn = listDir, .os_user = "postgres", .os_home = h.home };
+    }
+    fn stat(ctx: ?*anyopaque, path: []const u8) ?pg.config.FileInfo {
+        const h: *const HostEnv = @ptrCast(@alignCast(ctx.?));
+        const st = std.Io.Dir.cwd().statFile(h.io, path, .{}) catch return null;
+        return .{ .regular = st.kind == .file, .mode = @intCast(@backingInt(st.permissions) & 0o7777) };
+    }
+    fn listDir(ctx: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8) pg.config.ReadFileError!?[][]u8 {
+        const h: *const HostEnv = @ptrCast(@alignCast(ctx.?));
+        var d = std.Io.Dir.openDirAbsolute(h.io, path, .{ .iterate = true }) catch return null;
+        defer d.close(h.io);
+        var names: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (names.items) |n| gpa.free(n);
+            names.deinit(gpa);
+        }
+        var it = d.iterate();
+        while (it.next(h.io) catch return error.ReadFailed) |e| try names.append(gpa, try gpa.dupe(u8, e.name));
+        return try names.toOwnedSlice(gpa);
     }
     fn getenv(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
         const h: *const HostEnv = @ptrCast(@alignCast(ctx.?));
@@ -1212,8 +1264,28 @@ const HostEnv = struct {
     }
 };
 
-fn expandRoot(a: std.mem.Allocator, template: []const u8, root: []const u8) ![]u8 {
-    return std.mem.replaceOwned(u8, a, template, "{R}", root);
+fn expandRoot(a: std.mem.Allocator, template: []const u8, root: []const u8, keys: []const u8) ![]u8 {
+    return std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, template, "{R}", root), "{K}", keys);
+}
+
+/// The private keys as libpq requires them (mode 0600), one with group and
+/// world read on purpose, and an empty CRL directory.
+fn prepareKeys(a: std.mem.Allocator, io: std.Io, certs_rel: []const u8, keys_rel: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(io, keys_rel);
+    try std.Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(a, "{s}/emptydir", .{keys_rel}));
+    for ([_][3][]const u8{
+        .{ "client.key", "client.key", "600" },
+        .{ "client.enc.key", "client.enc.key", "600" },
+        .{ "server.key", "server.key", "600" },
+        .{ "san_dns.key", "san_dns.key", "600" },
+        .{ "client.key", "client-0644.key", "644" },
+    }) |k| {
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/{s}", .{ certs_rel, k[0] }), a, .limited(1 << 16));
+        const mode = try std.fmt.parseInt(u32, k[2], 8);
+        const dst = try std.fmt.allocPrint(a, "{s}/{s}", .{ keys_rel, k[1] });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst, .data = data });
+        try std.Io.Dir.cwd().setFilePermissions(io, dst, .fromMode(mode), .{});
+    }
 }
 
 /// Our verdict for one connection string, in the oracle's form.
@@ -1237,6 +1309,10 @@ fn tlsMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
     const work_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, work, a);
     const host_env: HostEnv = .{ .home = try std.fmt.allocPrint(a, "{s}/home", .{work_abs}), .io = io };
 
+    const keys_rel = work ++ "/keys";
+    try prepareKeys(a, io, tls_fixtures, keys_rel);
+    const keys_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, keys_rel, a);
+
     const port, const id = try startTlsServer(a, io, env, certs_abs);
     defer Server.kill(gpa, io, env, id);
     const hba_file = try adminQuery(a, io, port, "SHOW hba_file");
@@ -1247,29 +1323,41 @@ fn tlsMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
         const hba = try std.fmt.allocPrint(a, "local all all trust\nhost postgres postgres 127.0.0.1/32 trust\n{s}\n", .{v.hba});
         gpa.free(try run(gpa, io, env, &.{ "podman", "exec", id, "sh", "-c", try std.fmt.allocPrint(a, "printf '%s' '{s}' > {s}", .{ hba, hba_file }) }));
         gpa.free(try adminQuery(gpa, io, port, if (v.ssl) "ALTER SYSTEM SET ssl = on" else "ALTER SYSTEM SET ssl = off"));
+        gpa.free(try adminQuery(gpa, io, port, if (v.ca_file) "ALTER SYSTEM SET ssl_ca_file = '/tmp/certs/ca.pem'" else "ALTER SYSTEM SET ssl_ca_file = ''"));
         try reloadAndWait(gpa, io, port, try std.fmt.allocPrint(a, "%m [%p] tls-{s} ", .{v.name}));
 
         var cases: std.ArrayList([]const u8) = .empty;
-        for (tls_modes) |mode| for (tls_roots) |root| for (tls_hosts) |host| for (tls_negotiations) |neg| {
+        // The sslmode × root × host × negotiation grid on the servers without
+        // a CA file (the client-certificate servers get their own grid).
+        if (!v.ca_file) for (tls_modes) |mode| for (tls_roots) |root| for (tls_hosts) |host| for (tls_negotiations) |neg| {
             try cases.append(a, try std.fmt.allocPrint(a, "{s} sslmode={s} {s} {s}", .{ host, mode, root, neg }));
         };
-        if (std.mem.eql(u8, v.name, "any")) try cases.appendSlice(a, &tls_extra);
+        if (std.mem.eql(u8, v.name, "any")) {
+            try cases.appendSlice(a, &tls_extra);
+            for (tls_crl_modes) |mode| for (tls_crl) |crl| {
+                try cases.append(a, try std.fmt.allocPrint(a, "host=localhost {s} sslrootcert={{R}}/ca.pem {s}", .{ mode, crl }));
+            };
+        }
+        if (v.client_cases) for (tls_cert_sslmodes) |mode| for (tls_cert_modes) |cm| for (tls_client_certs) |cc| {
+            try cases.append(a, try std.fmt.allocPrint(a, "host=localhost {s} {s} {s}", .{ mode, cm, cc }));
+        };
 
         var inputs: std.Io.Writer.Allocating = .init(a);
         for (cases.items) |cs| {
-            const ci = try std.fmt.allocPrint(a, "{s} port={d} user=postgres dbname=template1 connect_timeout=10", .{ try expandRoot(a, cs, "/certs"), port });
+            const ci = try std.fmt.allocPrint(a, "{s} port={d} user=postgres dbname=template1 connect_timeout=10", .{ try expandRoot(a, cs, "/certs", "/keys"), port });
             try inputs.writer.print("{x}\n", .{ci});
         }
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work ++ "/in.hex", .data = inputs.written() });
         const out = try run(a, io, env, &.{
-            "podman", "run",        "--rm", "--network",                                              "host", "--security-opt",                                       "label=disable", "--entrypoint", "/pgoracle",
-            "-v",     oracle_mount, "-v",   try std.fmt.allocPrint(a, "{s}:/certs:ro", .{certs_abs}), "-v",   try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), image,           "connect",      "/work/in.hex",
+            "podman",  "run",          "--rm", "--network",                                              "host", "--security-opt",                                       "label=disable", "--entrypoint",                                         "/pgoracle",
+            "-v",      oracle_mount,   "-v",   try std.fmt.allocPrint(a, "{s}:/certs:ro", .{certs_abs}), "-v",   try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), "-v",            try std.fmt.allocPrint(a, "{s}:/keys:ro", .{keys_abs}), image,
+            "connect", "/work/in.hex",
         });
         var lines = std.mem.splitScalar(u8, out, '\n');
         for (cases.items) |cs| {
             const line = lines.next() orelse return error.OracleShort;
             const libpq_verdict = if (std.mem.indexOfScalar(u8, line, '\t')) |t| (if (std.mem.startsWith(u8, line, "OK")) line else line[0..t]) else line;
-            const ci = try std.fmt.allocPrint(a, "{s} port={d} user=postgres dbname=template1 connect_timeout=10", .{ try expandRoot(a, cs, certs_abs), port });
+            const ci = try std.fmt.allocPrint(a, "{s} port={d} user=postgres dbname=template1 connect_timeout=10", .{ try expandRoot(a, cs, certs_abs, keys_abs), port });
             const ours = try oursConnect(gpa, io, host_env.environment(), ci);
             const ours_verdict = if (std.mem.startsWith(u8, ours, "OK")) ours else "ERR";
             try recorded.print("{s}\t{x}\t{s}\n", .{ v.name, cs, libpq_verdict });
@@ -1281,6 +1369,63 @@ fn tlsMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
                 _ = std.fmt.hexToBytes(msg, msg_hex) catch {};
                 std.debug.print("FAIL: tls [{s}] {s}: libpq {s} ({s}), ours {s}\n", .{ v.name, cs, libpq_verdict, std.mem.trim(u8, msg, "\n"), ours });
             }
+        }
+    }
+
+    // sslkeylogfile: one TLS 1.3 connection each; both files must hold the
+    // same NSS key-log labels, a line per secret. On the first variant's
+    // server again (the last one has ssl off).
+    {
+        gpa.free(try run(gpa, io, env, &.{ "podman", "exec", id, "sh", "-c", try std.fmt.allocPrint(a, "printf '%s' 'local all all trust\nhost postgres postgres 127.0.0.1/32 trust\nhost all all 127.0.0.1/32 trust\n' > {s}", .{hba_file}) }));
+        gpa.free(try adminQuery(gpa, io, port, "ALTER SYSTEM SET ssl = on"));
+        gpa.free(try adminQuery(gpa, io, port, "ALTER SYSTEM SET ssl_ca_file = ''"));
+        try reloadAndWait(gpa, io, port, "%m [%p] tls-keylog ");
+        const log_rel = work ++ "/keylog";
+        try std.Io.Dir.cwd().createDirPath(io, log_rel);
+        const log_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, log_rel, a);
+        for ([_][]const u8{ "libpq.keys", "ours.keys" }) |f| std.Io.Dir.cwd().deleteFile(io, try std.fmt.allocPrint(a, "{s}/{s}", .{ log_rel, f })) catch {};
+        const tmpl = "host=localhost sslmode=verify-full sslrootcert={s}/ca.pem port={d} user=postgres dbname=template1 sslkeylogfile={s}";
+        const theirs = try std.fmt.allocPrint(a, tmpl, .{ "/certs", port, "/log/libpq.keys" });
+        const in_hex = try std.fmt.allocPrint(a, "{x}\n", .{theirs});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work ++ "/in.hex", .data = in_hex });
+        const out = try run(a, io, env, &.{
+            "podman",  "run",          "--rm", "--network",                                              "host", "--security-opt",                                       "label=disable", "--entrypoint",                                    "/pgoracle",
+            "-v",      oracle_mount,   "-v",   try std.fmt.allocPrint(a, "{s}:/certs:ro", .{certs_abs}), "-v",   try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), "-v",            try std.fmt.allocPrint(a, "{s}:/log", .{log_abs}), image,
+            "connect", "/work/in.hex",
+        });
+        const ours_ci = try std.fmt.allocPrint(a, tmpl, .{ certs_abs, port, try std.fmt.allocPrint(a, "{s}/ours.keys", .{log_abs}) });
+        const ours = try oursConnect(gpa, io, host_env.environment(), ours_ci);
+        n += 1;
+        // The labels, sorted. OpenSSL also logs EXPORTER_SECRET, which
+        // tlsclient, like Go's crypto/tls, does not: it decrypts nothing.
+        const labels = struct {
+            fn of(al: std.mem.Allocator, text: []const u8) ![]const u8 {
+                var names: std.ArrayList([]const u8) = .empty;
+                var it = std.mem.splitScalar(u8, text, '\n');
+                while (it.next()) |line| if (std.mem.indexOfScalar(u8, line, ' ')) |sp| {
+                    if (!std.mem.eql(u8, line[0..sp], "EXPORTER_SECRET")) try names.append(al, line[0..sp]);
+                };
+                std.mem.sort([]const u8, names.items, {}, struct {
+                    fn lt(_: void, x: []const u8, y: []const u8) bool {
+                        return std.mem.lessThan(u8, x, y);
+                    }
+                }.lt);
+                var list: std.ArrayList(u8) = .empty;
+                for (names.items) |nm| {
+                    try list.appendSlice(al, nm);
+                    try list.append(al, ',');
+                }
+                return list.items;
+            }
+        };
+        const theirs_log = std.Io.Dir.cwd().readFileAlloc(io, log_rel ++ "/libpq.keys", a, .limited(1 << 16)) catch "";
+        const ours_log = std.Io.Dir.cwd().readFileAlloc(io, log_rel ++ "/ours.keys", a, .limited(1 << 16)) catch "";
+        const tl = try labels.of(a, theirs_log);
+        const ol = try labels.of(a, ours_log);
+        try recorded.print("keylog\t{x}\t{s}\n", .{ "sslkeylogfile", tl });
+        if (!std.mem.startsWith(u8, out, "OK") or !std.mem.startsWith(u8, ours, "OK") or tl.len == 0 or !std.mem.eql(u8, tl, ol)) {
+            mismatches += 1;
+            std.debug.print("FAIL: sslkeylogfile: libpq {s} [{s}], ours {s} [{s}]\n", .{ std.mem.trim(u8, out, "\n"), tl, ours, ol });
         }
     }
     return .{ n, mismatches };

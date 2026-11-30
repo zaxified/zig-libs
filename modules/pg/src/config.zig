@@ -49,6 +49,9 @@ pub const FileInfo = struct {
     regular: bool,
     /// The permission bits (st_mode & 0o7777).
     mode: u32,
+    /// Owned by root (uid 0): libpq then accepts a private key file of
+    /// mode 0640 (group-readable), not only 0600.
+    root_owned: bool = false,
 };
 
 pub const Environment = struct {
@@ -62,6 +65,10 @@ pub const Environment = struct {
     /// file without group or world access. Null function: no check (as libpq
     /// on Windows, where the directory protects the file).
     statFn: ?*const fn (ctx: ?*anyopaque, path: []const u8) ?FileInfo = null,
+    /// The names in a directory (owned, each and the slice), null when it
+    /// cannot be read. Used for `sslcrldir`. Null function: no directory
+    /// can be read.
+    listDirFn: ?*const fn (ctx: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8) ReadFileError!?[][]u8 = null,
     /// The effective user's name (libpq: getpwuid(geteuid())), the default `user`.
     os_user: ?[]const u8 = null,
     /// The effective user's home directory from the password database, used
@@ -594,6 +601,7 @@ pub const Scripted = struct {
             .getenvFn = getenv,
             .readFileFn = readFile,
             .statFn = if (s.infos != null) stat else null,
+            .listDirFn = listDir,
             .os_user = os_user,
             .os_home = "/home/os",
         };
@@ -607,6 +615,27 @@ pub const Scripted = struct {
         const s: *const Scripted = @ptrCast(@alignCast(ctx.?));
         for (s.vars) |kv| if (std.mem.eql(u8, kv[0], name)) return kv[1];
         return null;
+    }
+    /// The files of `files` directly in `path`; null when there is none.
+    fn listDir(ctx: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8) ReadFileError!?[][]u8 {
+        const s: *const Scripted = @ptrCast(@alignCast(ctx.?));
+        var names: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (names.items) |n| gpa.free(n);
+            names.deinit(gpa);
+        }
+        for (s.files) |kv| {
+            const f = kv[0];
+            if (f.len <= path.len + 1 or !std.mem.startsWith(u8, f, path) or f[path.len] != '/') continue;
+            const name = f[path.len + 1 ..];
+            if (std.mem.indexOfScalar(u8, name, '/') != null) continue;
+            try names.append(gpa, try gpa.dupe(u8, name));
+        }
+        if (names.items.len == 0) {
+            names.deinit(gpa);
+            return null;
+        }
+        return try names.toOwnedSlice(gpa);
     }
     fn readFile(ctx: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8) ReadFileError!?[]u8 {
         const s: *const Scripted = @ptrCast(@alignCast(ctx.?));
