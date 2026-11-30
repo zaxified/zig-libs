@@ -171,7 +171,7 @@ fn fuzzStartup(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
 
 // ── pg-replies ───────────────────────────────────────────────────────────────
 
-const ReplyLabel = enum { genuine_done, pipeline, aborted, protocol_violation, lost, copy, nonfatal };
+const ReplyLabel = enum { genuine_done, pipeline, aborted, protocol_violation, lost, copy, nonfatal, sync_error };
 const ReplyMark = Marker(ReplyLabel);
 
 inline fn msgBytes(comptime tag: u8, comptime payload: []const u8) []const u8 {
@@ -185,6 +185,9 @@ inline fn msgBytes(comptime tag: u8, comptime payload: []const u8) []const u8 {
 const rd = msgBytes('T', "\x00\x02" ++ "n\x00" ++ "\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x17" ++ "\x00\x04" ++ "\xff\xff\xff\xff" ++ "\x00\x00" ++
     "t\x00" ++ "\x00\x00\x40\x00\x00\x02" ++ "\x00\x00\x00\x19" ++ "\xff\xff" ++ "\xff\xff\xff\xff" ++ "\x00\x00");
 const row = msgBytes('D', "\x00\x02\x00\x00\x00\x0242\xff\xff\xff\xff");
+/// A well-formed DataRow of one column, where a description of two stands:
+/// the width check must refuse it.
+const row_one = msgBytes('D', "\x00\x01\x00\x00\x00\x0242");
 const select_tag = msgBytes('C', "SELECT 1\x00");
 const insert_tag = msgBytes('C', "INSERT 0 3\x00");
 const error_reply = msgBytes('E', "SERROR\x00VERROR\x00C22012\x00Mdivision by zero\x00P8\x00\x00");
@@ -233,6 +236,12 @@ fn fuzzReplies(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
         if (src.valueRangeAtMost(u8, 0, 4) == 0) try put(&stream, gpa, asides[src.index(asides.len)]);
         const fails = src.valueRangeAtMost(u8, 0, 4) == 0;
         if (cmd == .sync) {
+            // Sometimes the implicit commit fails at the sync point (a
+            // deferred constraint): an error result, then the sync's.
+            if (!aborted and src.valueRangeAtMost(u8, 0, 4) == 0) {
+                try put(&stream, gpa, error_reply);
+                expected += 1;
+            }
             try put(&stream, gpa, msgBytes('Z', "I"));
             expected += 1;
             aborted = false;
@@ -295,6 +304,14 @@ fn fuzzReplies(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     // Sometimes a whole message is missing (a DataRow without its
     // description, a result without its completion).
     var genuine_len = stream.items.len;
+    // Sometimes a DataRow of the wrong width, well formed otherwise.
+    if (src.valueRangeAtMost(u8, 0, 5) == 0) {
+        if (std.mem.indexOf(u8, stream.items, row)) |at| {
+            try stream.replaceRange(gpa, at, row.len, row_one);
+            nheads = 0; // the heads moved
+            genuine_len = 0;
+        }
+    }
     var template = stream.items;
     var cut_buf: [4096]u8 = undefined;
     if (nheads > 1 and src.valueRangeAtMost(u8, 0, 3) == 0) {
@@ -347,6 +364,9 @@ fn fuzzReplies(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
                 defer r.deinit();
                 got += 1;
                 if (r.status == .pipeline_aborted) ReplyMark.mark(.aborted);
+                if (r.status == .fatal_error and m.current() == .sync) ReplyMark.mark(.sync_error);
+                // A result's shape: one cell per row and column.
+                if (r.cells.len != r.ntuples * r.fields.len) return error.ResultShapeBroken;
                 // Every error result carries its text.
                 if (r.status == .fatal_error and r.error_fields.len != 0 and r.error_message.len == 0) return error.ErrorWithoutText;
             },
