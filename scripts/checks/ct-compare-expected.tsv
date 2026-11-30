@@ -54,6 +54,7 @@ modules/opaque/src/protocol.zig	3
 modules/opcua/src/security.zig	1
 modules/opcua/src/server.zig	1
 modules/otp/src/root.zig	4
+modules/pg/src/scram.zig	1
 # rsa 2026-10-14: +7 plain compares, all public or test-only: the PEM label "ENCRYPTED PRIVATE KEY", the PBES2/PBKDF2 OIDs and an OID-arc prefix (oidUnderArc), and three in tests / the fuzz round-trip helpers (written PEM vs re-written PEM).
 # rsa 2026-10-14 (later): 4 -> 3 constant-time: verifyPkcs1v15's whole-encoding compare moved from
 # timing_safe.eql over the 1 KiB capacity to an OR-of-XOR accumulator over the k octets (still

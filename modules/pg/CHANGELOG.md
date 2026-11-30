@@ -1,0 +1,297 @@
+# `pg` — changelog
+
+Newest first. See the root [`CHANGELOG.md`](../../CHANGELOG.md) for which
+release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
+
+## Unreleased
+
+- **2026-11-30** — **BEHAVIOURAL, not breaking:** findings of the whole-module mutation run.
+  - After a lost connection, messages already received are still taken (a NOTIFY or a result
+    that arrived before the loss), as libpq parses its buffer whatever the status; after a
+    protocol violation, or a loss mid-message, nothing more is parsed.
+  - `getResult` hands out a result already received before the lost connection's error result;
+    `exec` on a broken connection first takes that result, then fails, as libpq's PQexecStart.
+  - Fixed: a host lookup's task leaked its future; a failed `target_session_attrs` check left
+    the socket open and the query machine's memory behind.
+  - The error cursor's encoding is SQL_ASCII until the server reports `client_encoding` (libpq's
+    start; a real server always reports it).
+  - An `N` answer to SSLRequest with bytes behind it is refused (stricter than libpq).
+  - Tests for the run, batch B.
+
+- **2026-11-30** — **BEHAVIOURAL, not breaking:** SCRAM refuses any attribute after the
+  iteration count and after the server's verifier, as libpq does (it accepted RFC 5802
+  extensions before; PostgreSQL sends none); `scram.tlsServerEndPoint` refuses a certificate
+  without a signatureValue. Tests for the whole-module mutation run.
+
+- **2026-11-30** — Review fixes.
+  - verify-full's commonName fallback now takes the FIRST commonName, as libpq does (std's
+    `commonName` gave the last); a two-CN certificate joins the live differential.
+  - CRLs passed in `conn.Options.crls` are checked with `sslrootcert=system` too.
+  - The connection's buffers are wiped before they are freed.
+
+- **2026-11-30** — Hardening: fuzz driver, ctgrind, the no-panic sweep.
+  - Fixed: a server's error position of 20+ digits overflowed the error cursor (UB in
+    ReleaseFast); malformed root certificate blocks reached std's parser (now skipped, checked
+    by `x509.safe`); a large message was allocated from its header (now as it arrives); a
+    65–82 kB message over TLS stalled `consumeInput` / `isBusy`; a host lookup with over 256
+    addresses deadlocked; a Bind over 2 GiB left half a request buffered; the password file
+    was read once per host; the MD5 inner digest went through a table hex (ctgrind).
+  - New limits: 256 distinct ParameterStatus names, 10,000 startup messages,
+    `conn.Options.max_pending_notifications` (65,536; the oldest dropped and counted in
+    `Conn.notifications_dropped`).
+  - Caller mistakes are checked: `query.Result.value` / `isNull` out of range answer null /
+    true; `startup.Startup.begin` twice is `InvalidArgument`; a hand-made cancel token is
+    checked; `Machine.feed` / `sent` misuse and `CopyResponse.columnFormat` out of range are
+    checked panics.
+  - `fuzz_test.zig` (PG_FUZZ: startup, replies, conninfo, message) and `ctgrind_harness.zig`
+    (scram, md5).
+
+- **2026-11-30** — Error and notice texts, with libpq's layout.
+  - `query.Result.error_message` (PQresultErrorMessage) on every error and notice result,
+    `query.Result.verboseErrorMessage` (PQresultVerboseErrorMessage), `conn.Conn.errorMessage`
+    (PQerrorMessage, for commands), `setErrorVerbosity` / `setErrorContextVisibility` and
+    `conn.Options.verbosity` / `show_context`.
+  - The error cursor (`LINE n:` and a caret) from the query sent, by the client_encoding;
+    `conn.Options.wide_char` lets the caller count wide characters as two columns (no
+    Unicode tables are shipped).
+  - New module file `message.zig` (`pg.message`); a lost connection's result has a text.
+  - Live: 119 more operations in the query differential (416), 0 differences; 39 mutants killed.
+
+- **2026-11-30** — The asynchronous calls and pipeline mode, with libpq's result order.
+  - `conn.Conn.sendQuery`, `sendQueryParams`, `sendPrepare`, `sendQueryPrepared`,
+    `sendDescribePrepared` / `sendDescribePortal`, `sendClosePrepared` / `sendClosePortal`,
+    `getResult` (PQgetResult: one result at a time, null at the end of each command).
+  - `isBusy`, `consumeInput(timeout)` (the wait bounded here: std.Io has no readiness poll)
+    and `waitNotification(timeout)` (the PQsocket + select + PQnotifies loop).
+  - Pipeline mode: `enterPipelineMode`, `exitPipelineMode`, `pipelineStatus`, `pipelineSync`,
+    `sendPipelineSync`, `sendFlushRequest`; results `.pipeline_sync`, `.pipeline_aborted`.
+  - `query.Machine` (libpq's async state, sans I/O) replaces `query.Collector`; the
+    synchronous calls run on it (PQexecStart drops results not taken).
+  - **Breaking:** `nextNotification` returns `QueryError!?Notification` (it takes what is
+    already received first, as PQnotifies does); `transactionStatus` returns
+    `conn.TransactionStatus` with `.active` and `.unknown`; notices are `.nonfatal_error`
+    results; `query.Kind` is gone (`query.Command`); a PortalSuspended is a protocol violation,
+    as libpq has no case for it.
+  - New errors `CommandInProgress`, `NotAllowedInPipelineMode`, `NotInPipelineMode`,
+    `UncollectedResults`; `conn.WaitError` adds `ConcurrencyUnavailable` and `Canceled`.
+  - `query.Status.name` (PQresStatus).
+  - Live: the query differential grows to 297 operations (async and pipeline), 0 differences;
+    NOTIFY waiting and polling checked over TCP and TLS.
+
+- **2026-11-30** — `connect_timeout` and cancel.
+  - `connect_timeout` is now enforced, per address, over the whole attempt as libpq's timer
+    is (a concurrent task canceled at the deadline; single-threaded `Io`s connect unbounded);
+    expiry moves to the next address.
+  - `conn.Conn.cancelToken` (PQcancelCreate) and `conn.cancel` (PQcancelBlocking): a new
+    connection to the same address with the same encryption negotiation and timeout, the
+    CancelRequest, the close as the answer.
+  - New errors `UnexpectedCancelResponse`, `InvalidCancelToken`.
+  - Live: `pg_sleep(30)` canceled from another thread over plaintext 3.0 and 3.2 and over
+    TLS (32-byte keys): 57014 after about 0.5 s.
+  - 9 mutants killed after two new tests.
+
+- **2026-11-30** — `target_session_attrs` (any, read-write, read-only, primary, standby,
+  prefer-standby), as libpq's CONNECTION_CHECK_TARGET decides it.
+  - The server's kind comes from ParameterStatus, else from `SHOW transaction_read_only` /
+    `pg_is_in_recovery()`.
+  - The wrong server is closed with Terminate and the next host tried; prefer-standby makes a
+    second pass.
+  - New error `TargetSessionAttrsNotMet` replaces `TargetSessionAttrsUnsupported`.
+  - Live: a primary, its hot standby and a read-only primary, 66 outcomes against libpq's
+    PQport, 0 differences (`src/testdata/target_libpq.txt`). 8 mutants killed.
+
+- **2026-11-30** — Queries, with libpq's results.
+  - Calls: `conn.Conn.exec` (PQexec), `execParams`, `prepare`, `execPrepared`,
+    `describePrepared` / `describePortal`, `closePrepared` / `closePortal`.
+  - `query.Result`, libpq's PGresult: status, columns, rows as the server's bytes, the command
+    tag (63 bytes), `commandTuples`, `oidValue`, `fieldNumber`, every error field.
+  - A server error is a result, not a Zig error.
+  - Between results: notices go to `conn.Options.notice_handler` (dropped by default), NOTIFY is
+    queued (`nextNotification`), ParameterStatus is kept, the transaction status is tracked.
+  - A FATAL followed by the server going away gives libpq's field-less error result and a broken
+    connection.
+  - A COPY response pauses the connection until the COPY calls (phase 2).
+  - Values larger than the read buffer are read into an allocation, up to
+    `Options.max_message_len`.
+  - Live: a 73-operation script through libpq and through `conn`, the same summary formatting
+    on both sides, 0 differences after two fixes the run found (libpq's own connection-lost
+    result, the COPY columns). libpq's results are recorded in `src/testdata/query_libpq.txt`.
+  - 23 mutants: 22 killed after 5 new tests, 1 argued equivalent. 32 exports marked done.
+
+- **2026-11-30** — NO CONSUMER-VISIBLE CHANGE: hermetic TLS tests (`src/conn_tls_test.zig`).
+  - A scripted server on loopback runs `tlsserver` (a new test dependency). It covers roots in
+    memory, verify-full against `host`, direct ALPN, `sslcertmode=require`, a revoking CRL and
+    the key-log writer.
+  - 12 mutants on the TLS-only guards, all killed.
+
+- **2026-11-30** — A library first, on every zig-libs target:
+  - `meta.targets` now claims linux32 (big-endian), windows and wasm32 besides linux64; the
+    scripted-server tests are left out of single-threaded builds.
+  - The module does no file I/O of its own:
+    - `sslkeylogfile` appends through the new `config.Environment.appendFileFn`;
+    - `sslrootcert=system` uses the caller's `conn.Options.system_roots`, and is refused
+      without it (no system scan).
+  - Credentials in memory: `conn.Options.roots`, `crls`, `client_certificate` and `key_log`
+    win over the matching libpq file options.
+  - `config.Environment.none`, and `conn.Options.env` now defaults to it.
+  - The coverage ledger refuses libpq's obsolete cancel calls (`PQcancel`, `PQgetCancel`,
+    `PQfreeCancel`) and the fast-path `PQfn`, as libpq's documentation deprecates them;
+    `sslcompression` is accepted and ignored, as in libpq.
+
+- **2026-11-30** — SCRAM-SHA-256-PLUS (channel binding) over TLS, chosen as libpq chooses it.
+  - The GS2 flag is `p=tls-server-end-point` with -PLUS, `y` over TLS without it, `n` otherwise.
+  - `channel_binding=require` accepts only a bound exchange.
+  - -PLUS offered without TLS is refused.
+  - `scram.Client.initBound`, `scram.Binding`, `scram.tlsServerEndPoint`; `startup.Options`
+    gains `ssl_in_use` and `channel_binding_data`; new error `ChannelBindingUnavailable`.
+  - A missing password is no longer sent as an empty one (libpq's behaviour).
+  - Live: a SCRAM server × sslmode × channel_binding × password; `channel_binding=require`
+    connects. 1062 outcomes, 0 differences. 14 mutants: 12 killed, 2 argued equivalent.
+
+- **2026-11-30** — Client certificates, CRLs and the TLS key log in `conn.connect`.
+  - `sslcert` / `sslkey` / `sslpassword` (or `~/.postgresql/postgresql.{crt,key}`) through the new
+    `tlsclient.ClientKeyPair`, with libpq's checks on the key file: it must exist, be regular, and
+    be 0600 (0640 when root-owned). `engine:key` is refused.
+  - `sslcertmode=require` is checked on AuthenticationOk, as libpq does.
+  - CRLs (`sslcrl`, `~/.postgresql/root.crl`, `sslcrldir` read as OpenSSL's hashed lookup) with
+    OpenSSL's load rules and CRL_CHECK_ALL semantics, checked by `x509.crl` in `tlsclient`'s
+    verification hook.
+  - `sslkeylogfile` appends the secrets as libpq does.
+  - New errors for each refusal. `config.FileInfo.root_owned` and
+    `config.Environment.listDirFn` are new.
+  - Live: two new server configurations (`cert` authentication, an optional client
+    certificate), 27 CRL cases, a key-log comparison; 1026 outcomes, 0 differences.
+  - New fixtures: CRLs, a hashed CRL directory, the encrypted client key
+    (`tools/gen_tls_fixtures.sh --crl`). 17 mutants killed.
+  - Coverage: 29 connection options marked done.
+
+- **2026-11-30** — Connecting (`conn.connect`, `conn.Conn`), as PQconnectdb does it, over
+  `std.Io`.
+  - TCP and Unix sockets. Hosts and addresses go in libpq's order; `load_balance_hosts=random`
+    shuffles them.
+  - The encryption methods `sslmode` allows, with libpq's fallbacks: `prefer` retries in
+    plaintext after a refused TLS attempt, `allow` retries with TLS after a refused plaintext
+    one.
+  - What moves to the next host (an unreachable address, 57P03) and what stops (everything
+    else) is libpq's.
+  - TLS over `tlsclient`:
+    - the one-byte SSLRequest answer; bytes behind `S` are refused (CVE-2021-23222) and the
+      text after `E` is never read (CVE-2024-10977);
+    - `sslnegotiation=direct` with ALPN `postgresql`;
+    - root certificates (`sslrootcert`, `~/.postgresql/root.crt`, `system`), verified in
+      every mode when present;
+    - the verify-full host check (`tlsname`);
+    - SNI per libpq's rule; TLS 1.2/1.3 bounds.
+  - The startup packet as libpq builds it, PGDATESTYLE/PGTZ/PGGEQO included.
+  - Checked live against the pinned libpq: a TLS server in four configurations (hostssl only,
+    hostnossl only, ssl off, both) × sslmode × root × host × negotiation, 728 outcomes, 0
+    differences, libpq's recorded in `src/testdata/tls_libpq.txt`. Hermetic tests run scripted
+    servers on loopback and a Unix socket. 11 mutants killed, one after a new test.
+  - Not yet: client certificates, CRLs, SCRAM-PLUS, `target_session_attrs`, `requirepeer`, and
+    `connect_timeout`, which is checked but not enforced.
+  - New dependencies: `tlsclient` (with its new `server_name`) and `keycodec`. `testkit` is a
+    test dependency. `startup.Startup.auth_ok` is new, and `config.Environment.homeDir` is now
+    public. `pgoracle connect` reports PQsslInUse.
+
+- **2026-11-30** — The verify-full server identity check with libpq's rules (`tlsname.verify`):
+  every SAN entry, a dNSName as a string and an iPAddress against the host read with
+  `inet_aton`/`inet_pton`; the CN only without a SAN of the host's kind; libpq's one-label
+  wildcard; no trailing-dot folding.
+  - Checked against the pinned libpq connecting with `sslmode=verify-full` to a TLS PostgreSQL
+    19.0 that presents six fixture certificates in turn: 132 verdicts, 0 differences, replayed
+    hermetically.
+  - New: `tools/gen_tls_fixtures.sh`, the test CA and fixtures; `pgoracle connect`. The module
+    now depends on `x509`.
+
+- **2026-11-30** — The password file in `config.resolve`: `passfile` or `~/.pgpass`, looked up per
+  host as libpq does.
+  - Fields with `*` and `\` escapes; `localhost` stands for an empty host or the default socket
+    directory; port 5432 when unset; skipped when the user or database is empty.
+  - A non-regular or group/world-accessible file is ignored (`Environment.statFn`).
+  - New: `Host.password`, `Resolved.password(i)` (PQpass), `config.FileInfo`.
+  - A ninth recorded scenario compares PQpass on every result: 909 results, 0 differences. The
+    recording now keeps file modes and directories.
+
+- **2026-11-30** — Effective connection options (`config.resolve`), as libpq completes a string
+  before connecting:
+  - service files;
+  - environment variables, `PGREQUIRESSL`, compiled-in defaults, the OS user,
+    `sslrootcert=system`;
+  - host/hostaddr/port list rules, the default socket directory, user/dbname/passfile defaults;
+  - validation of every enumerated option and refused combination; require_auth; TLS and protocol
+    version ranges; SCRAM keys.
+
+  The environment and files come through `config.Environment`. Checked against the pinned libpq
+  (`pgoracle effective`, PQconnectStart + PQconninfo) in 8 recorded scenarios: 672 results, 0
+  differences, replayed hermetically. `startup.Method` gains `oauth` (require_auth names it).
+
+- **2026-11-30** — Connection strings (`conninfo.parse`): the `keyword=value` and
+  `postgresql://` URI forms, as `PQconninfoParse` reads them, with the keyword set taken from the
+  pinned libpq's option table. It covers multi-host URIs, IPv6, percent-decoding rules,
+  `ssl=true`, `requiressl`, and `isConnectionString`.
+  - Checked differentially against the pinned libpq through a new `pgoracle conninfo` command:
+    3,087 deterministic inputs (hand cases and seeded strings from both grammars), 0
+    differences. libpq's verdicts are recorded in `testdata/conninfo_libpq.txt` and replayed by
+    the hermetic suite.
+  - `PQconninfoParse`/`PQconninfoFree` are marked done in the coverage ledger.
+
+- **2026-11-30** — SCRAM-SHA-256 (`scram.Client`, RFC 5802/7677) in the startup machine:
+  - the nonce comes from `std.Io.randomSecure`; the user name is empty as libpq sends it;
+  - the server nonce must extend ours, the salt must decode, mandatory extensions are refused;
+  - the iteration count is capped (`scram.Limits`, default 1,000,000; libpq has no cap);
+  - the server signature is compared in constant time, and AuthenticationOk counts only after it
+    verified;
+  - secrets are wiped;
+  - `channel_binding=require` is refused until TLS exists.
+
+  Anchored on RFC 7677's example and on a recorded PostgreSQL 19.0 SCRAM session, replayed with
+  the recorded nonce, plus negative cases on the same recording. SASLprep is not done yet (the
+  identity for ASCII passwords).
+
+- **2026-11-30** — The startup state machine (`startup.Startup`), sans I/O, from StartupMessage to
+  the first ReadyForQuery:
+  - message order enforced per state, so a server cannot skip authentication, negotiate after
+    it, or send a second or oversized cancel key;
+  - protocol negotiation like libpq (3.0 by default, downgrade within `min_protocol`);
+  - cleartext and MD5 answers only by an allowed method and with a password given;
+  - server errors and parameters kept, owned.
+
+  Anchored on two more recorded PostgreSQL 19.0 sessions (cleartext password, md5). The interop
+  program refuses a session in which the server did not really challenge with the method under
+  test (initdb's own pg_hba lines trust loopback, which first made both sessions silently
+  trust).
+
+- **2026-11-29** — Protocol messages (`wire`) and the first recorded server session:
+  - Encoders for every frontend message the client sends: startup, SSL/GSS requests, cancel
+    (3.2 keys), the simple and extended query messages, the password/SASL responses, COPY. They
+    refuse an embedded NUL, oversized counts and invalid arguments before writing.
+  - A validating, zero-copy decoder for every backend message. Each message is checked whole
+    (counts, terminators, enumerated bytes, no trailing bytes), so its iterators cannot fail; a
+    malformed message is an error, never a panic.
+  - `tools/interop.zig` now also drives PostgreSQL 19.0 from the pinned image with these encoders
+    and records the server's bytes (`src/testdata/session_trust.bin`), which
+    `session_replay.zig` checks value by value.
+  - Found by the replay: NegotiateProtocolVersion carries the full version number (0x00030002),
+    not the bare minor the documentation describes. The field is `newest_version`.
+
+- **2026-11-29** — Version binding:
+  - `coverage` is the parity ledger: all 211 libpq exports and 51 connection options, each `done`,
+    `planned` (phase 1 or 2) or `refused` with a reason. Tests hold it to the reference tables
+    exactly.
+  - `libpq_sync` is the upstream-commit ledger. Its test is red while a commit is open.
+  - `tools/libpq-bump.sh <tag>` moves the pin: fetch, review list, ledger entries, image digest,
+    pin constants, table regeneration.
+  - The pin test now derives the version a second way, from the tag, instead of a literal.
+
+- **2026-11-29** — Live black-box oracle: `tools/interop.zig` runs the pinned libpq inside the
+  digest-pinned `postgres:19.0` container (`tools/pgoracle.zig`, `dlopen` of the container's
+  `libpq.so.5`). It generates and checks `libpq_reference.conndefaults` (51 connection options
+  with environment variables and compiled-in defaults) and `libpq_reference.exports` (211 exported
+  symbols), and refuses an image whose `PQlibVersion()` is not the pin. The tables are observed
+  from the running library, not taken from PostgreSQL's source.
+
+- **2026-11-29** — New module: a PostgreSQL client aiming at libpq parity in pure Zig, pinned to
+  libpq 19.0 (`libpq_version`, `libpq_tag`, `libpq_commit`). First piece: the frontend/backend
+  protocol message framing (`frame.next`, `parseHeader`, `encodeHeader`), which refuses a
+  malformed or over-limit length from the header alone. Verified so far against our reading of
+  the protocol documentation (anchor SELF); a live libpq oracle is next.

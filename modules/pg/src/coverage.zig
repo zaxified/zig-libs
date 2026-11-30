@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: MIT
+
+//! Coverage ledger: every symbol the pinned libpq exports and every connection
+//! option it reports (`libpq_reference`), with where this module stands on it.
+//! The test at the bottom fails when the ledger and the pinned tables disagree,
+//! so a bump of the pin that adds or removes something turns it into a work
+//! item instead of a silent gap. Names are libpq's public API identifiers.
+//!
+//! `planned` phases are the ones in SPEC.md's Backlog: phase 1 aims at grade 3,
+//! phase 2 at grade 2. A `refused` reason restates the decision recorded in
+//! SPEC.md, "What is deliberately not done".
+
+const std = @import("std");
+
+pub const Phase = enum { phase1, phase2 };
+
+pub const Status = union(enum) {
+    /// Implemented: the identifier in this module that covers it.
+    done: []const u8,
+    /// Not yet; the phase it is planned in.
+    planned: Phase,
+    /// Deliberately not done, and why.
+    refused: []const u8,
+};
+
+pub const Entry = struct { name: []const u8, status: Status };
+
+const p1: Status = .{ .planned = .phase1 };
+const p2: Status = .{ .planned = .phase2 };
+fn no(comptime why: []const u8) Status {
+    return .{ .refused = why };
+}
+
+const openssl = "OpenSSL-specific; there is no OpenSSL, tlsclient's session view and this module's own key-passphrase option take its place";
+const legacy_copy = "the obsolete line-based COPY interface; superseded by the CopyData calls (phase 2)";
+const expbuffer = "libpq's internal string builder, exported for its own tools; std.Io.Writer.Allocating fills that role";
+const printer = "a legacy pretty-printer for psql-style output";
+const cancel_obsolete = "obsolete since PostgreSQL 17 (libpq: \"Obsolete Functions for Sending Cancel Requests\"): a blocking call over an unencrypted socket; PQcancelCreate and the cancel-connection calls are the parity bar";
+const nonblocking = "std.Io decides whether a call blocks the thread (an evented Io never does); there is no blocking flag on the connection";
+const thread_hook = "libpq's global-state locking hooks; this module keeps no global state";
+
+pub const exports = [_]Entry{
+    .{ .name = "PQbackendPID", .status = .{ .done = "conn.Conn.backend_pid" } },
+    .{ .name = "PQbinaryTuples", .status = p1 },
+    .{ .name = "PQcancel", .status = no(cancel_obsolete) },
+    .{ .name = "PQcancelBlocking", .status = .{ .done = "conn.cancel" } },
+    .{ .name = "PQcancelCreate", .status = .{ .done = "conn.Conn.cancelToken" } },
+    .{ .name = "PQcancelErrorMessage", .status = p1 },
+    .{ .name = "PQcancelFinish", .status = p1 },
+    .{ .name = "PQcancelPoll", .status = p1 },
+    .{ .name = "PQcancelReset", .status = p1 },
+    .{ .name = "PQcancelSocket", .status = p1 },
+    .{ .name = "PQcancelStart", .status = p1 },
+    .{ .name = "PQcancelStatus", .status = p1 },
+    .{ .name = "PQchangePassword", .status = p2 },
+    .{ .name = "PQclear", .status = .{ .done = "query.Result.deinit" } },
+    .{ .name = "PQclientEncoding", .status = p1 },
+    .{ .name = "PQclosePortal", .status = .{ .done = "conn.Conn.closePortal" } },
+    .{ .name = "PQclosePrepared", .status = .{ .done = "conn.Conn.closePrepared" } },
+    .{ .name = "PQcmdStatus", .status = .{ .done = "query.Result.command_status" } },
+    .{ .name = "PQcmdTuples", .status = .{ .done = "query.Result.commandTuples" } },
+    .{ .name = "PQconndefaults", .status = p1 },
+    .{ .name = "PQconnectPoll", .status = p1 },
+    .{ .name = "PQconnectStart", .status = p1 },
+    .{ .name = "PQconnectStartParams", .status = p1 },
+    .{ .name = "PQconnectdb", .status = .{ .done = "conn.connect (after conninfo.parse + config.resolve)" } },
+    .{ .name = "PQconnectdbParams", .status = p1 },
+    .{ .name = "PQconnectionNeedsPassword", .status = p1 },
+    .{ .name = "PQconnectionUsedGSSAPI", .status = p1 },
+    .{ .name = "PQconnectionUsedPassword", .status = p1 },
+    .{ .name = "PQconninfo", .status = p1 },
+    .{ .name = "PQconninfoFree", .status = .{ .done = "conninfo.Parsed.deinit" } },
+    .{ .name = "PQconninfoParse", .status = .{ .done = "conninfo.parse" } },
+    .{ .name = "PQconsumeInput", .status = .{ .done = "conn.Conn.consumeInput" } },
+    .{ .name = "PQcopyResult", .status = p2 },
+    .{ .name = "PQdb", .status = p1 },
+    .{ .name = "PQdefaultAuthDataHook", .status = p2 },
+    .{ .name = "PQdefaultSSLKeyPassHook_OpenSSL", .status = no(openssl) },
+    .{ .name = "PQdescribePortal", .status = .{ .done = "conn.Conn.describePortal" } },
+    .{ .name = "PQdescribePrepared", .status = .{ .done = "conn.Conn.describePrepared" } },
+    .{ .name = "PQdisplayTuples", .status = no(printer) },
+    .{ .name = "PQdsplen", .status = p2 },
+    .{ .name = "PQencryptPassword", .status = no("deprecated, MD5 only and unaware of the server's password_encryption; PQencryptPasswordConn's equivalent is phase 2") },
+    .{ .name = "PQencryptPasswordConn", .status = p2 },
+    .{ .name = "PQendcopy", .status = no(legacy_copy) },
+    .{ .name = "PQenterPipelineMode", .status = .{ .done = "conn.Conn.enterPipelineMode" } },
+    .{ .name = "PQenv2encoding", .status = p2 },
+    .{ .name = "PQerrorMessage", .status = .{ .done = "conn.Conn.errorMessage" } },
+    .{ .name = "PQescapeBytea", .status = no("the connection-less escape, unsafe without the connection's encoding and standard_conforming_strings; the Conn variant is the parity bar") },
+    .{ .name = "PQescapeByteaConn", .status = p2 },
+    .{ .name = "PQescapeIdentifier", .status = p2 },
+    .{ .name = "PQescapeLiteral", .status = p2 },
+    .{ .name = "PQescapeString", .status = no("the connection-less escape, unsafe without the connection's encoding; the Conn variant is the parity bar") },
+    .{ .name = "PQescapeStringConn", .status = p2 },
+    .{ .name = "PQexec", .status = .{ .done = "conn.Conn.exec" } },
+    .{ .name = "PQexecParams", .status = .{ .done = "conn.Conn.execParams" } },
+    .{ .name = "PQexecPrepared", .status = .{ .done = "conn.Conn.execPrepared" } },
+    .{ .name = "PQexitPipelineMode", .status = .{ .done = "conn.Conn.exitPipelineMode" } },
+    .{ .name = "PQfformat", .status = .{ .done = "query.Field.format" } },
+    .{ .name = "PQfinish", .status = .{ .done = "conn.Conn.close" } },
+    .{ .name = "PQfireResultCreateEvents", .status = p2 },
+    .{ .name = "PQflush", .status = .{ .done = "conn.Conn.flush" } },
+    .{ .name = "PQfmod", .status = .{ .done = "query.Field.type_modifier" } },
+    .{ .name = "PQfn", .status = no("the fast-path interface, obsolete per libpq's documentation (a prepared statement does the same); large objects go through the server's lo_* SQL functions instead") },
+    .{ .name = "PQfname", .status = .{ .done = "query.Result.fields[i].name" } },
+    .{ .name = "PQfnumber", .status = .{ .done = "query.Result.fieldNumber" } },
+    .{ .name = "PQfreeCancel", .status = no(cancel_obsolete) },
+    .{ .name = "PQfreeNotify", .status = p1 },
+    .{ .name = "PQfreemem", .status = p1 },
+    .{ .name = "PQfsize", .status = .{ .done = "query.Field.type_size" } },
+    .{ .name = "PQftable", .status = .{ .done = "query.Field.table_oid" } },
+    .{ .name = "PQftablecol", .status = .{ .done = "query.Field.column" } },
+    .{ .name = "PQftype", .status = .{ .done = "query.Field.type_oid" } },
+    .{ .name = "PQfullProtocolVersion", .status = .{ .done = "conn.Conn.protocol" } },
+    .{ .name = "PQgetAuthDataHook", .status = p2 },
+    .{ .name = "PQgetCancel", .status = no(cancel_obsolete) },
+    .{ .name = "PQgetCopyData", .status = p2 },
+    .{ .name = "PQgetCurrentTimeUSec", .status = no("a clock helper for PQsocketPoll; waiting goes through std.Io and its clocks") },
+    .{ .name = "PQgetResult", .status = .{ .done = "conn.Conn.getResult" } },
+    .{ .name = "PQgetSSLKeyPassHook_OpenSSL", .status = no(openssl) },
+    .{ .name = "PQgetThreadLock", .status = no(thread_hook) },
+    .{ .name = "PQgetgssctx", .status = no("the GSS context belongs to the caller-supplied GSS provider, which already holds it") },
+    .{ .name = "PQgetisnull", .status = .{ .done = "query.Result.isNull" } },
+    .{ .name = "PQgetlength", .status = .{ .done = "query.Result.value(..).len" } },
+    .{ .name = "PQgetline", .status = no(legacy_copy) },
+    .{ .name = "PQgetlineAsync", .status = no(legacy_copy) },
+    .{ .name = "PQgetssl", .status = no(openssl) },
+    .{ .name = "PQgetvalue", .status = .{ .done = "query.Result.value" } },
+    .{ .name = "PQgssEncInUse", .status = p1 },
+    .{ .name = "PQhost", .status = p1 },
+    .{ .name = "PQhostaddr", .status = p1 },
+    .{ .name = "PQinitOpenSSL", .status = no(openssl) },
+    .{ .name = "PQinitSSL", .status = no(openssl) },
+    .{ .name = "PQinstanceData", .status = p2 },
+    .{ .name = "PQisBusy", .status = .{ .done = "conn.Conn.isBusy" } },
+    .{ .name = "PQisnonblocking", .status = no(nonblocking) },
+    .{ .name = "PQisthreadsafe", .status = no("there is no build without thread safety to report; a connection is single-owner, see meta.concurrency") },
+    .{ .name = "PQlibVersion", .status = .{ .done = "libpq_version" } },
+    .{ .name = "PQmakeEmptyPGresult", .status = p2 },
+    .{ .name = "PQmblen", .status = p2 },
+    .{ .name = "PQmblenBounded", .status = p2 },
+    .{ .name = "PQnfields", .status = .{ .done = "query.Result.nfields" } },
+    .{ .name = "PQnotifies", .status = .{ .done = "conn.Conn.nextNotification" } },
+    .{ .name = "PQnparams", .status = .{ .done = "query.Result.param_types.len" } },
+    .{ .name = "PQntuples", .status = .{ .done = "query.Result.ntuples" } },
+    .{ .name = "PQoidStatus", .status = no("deprecated in favour of PQoidValue") },
+    .{ .name = "PQoidValue", .status = .{ .done = "query.Result.oidValue" } },
+    .{ .name = "PQoptions", .status = p1 },
+    .{ .name = "PQparameterStatus", .status = .{ .done = "conn.Conn.parameter" } },
+    .{ .name = "PQparamtype", .status = .{ .done = "query.Result.param_types" } },
+    .{ .name = "PQpass", .status = p1 },
+    .{ .name = "PQping", .status = p1 },
+    .{ .name = "PQpingParams", .status = p1 },
+    .{ .name = "PQpipelineStatus", .status = .{ .done = "conn.Conn.pipelineStatus" } },
+    .{ .name = "PQpipelineSync", .status = .{ .done = "conn.Conn.pipelineSync" } },
+    .{ .name = "PQport", .status = p1 },
+    .{ .name = "PQprepare", .status = .{ .done = "conn.Conn.prepare" } },
+    .{ .name = "PQprint", .status = no(printer) },
+    .{ .name = "PQprintTuples", .status = no(printer) },
+    .{ .name = "PQprotocolVersion", .status = p1 },
+    .{ .name = "PQputCopyData", .status = p2 },
+    .{ .name = "PQputCopyEnd", .status = p2 },
+    .{ .name = "PQputline", .status = no(legacy_copy) },
+    .{ .name = "PQputnbytes", .status = no(legacy_copy) },
+    .{ .name = "PQregisterEventProc", .status = p2 },
+    .{ .name = "PQregisterThreadLock", .status = no(thread_hook) },
+    .{ .name = "PQrequestCancel", .status = no("deprecated: not thread-safe; the cancel-connection calls are the parity bar") },
+    .{ .name = "PQresStatus", .status = .{ .done = "query.Status.name" } },
+    .{ .name = "PQreset", .status = p1 },
+    .{ .name = "PQresetPoll", .status = p1 },
+    .{ .name = "PQresetStart", .status = p1 },
+    .{ .name = "PQresultAlloc", .status = p2 },
+    .{ .name = "PQresultErrorField", .status = .{ .done = "query.Result.errorField" } },
+    .{ .name = "PQresultErrorMessage", .status = .{ .done = "query.Result.error_message" } },
+    .{ .name = "PQresultInstanceData", .status = p2 },
+    .{ .name = "PQresultMemorySize", .status = p1 },
+    .{ .name = "PQresultSetInstanceData", .status = p2 },
+    .{ .name = "PQresultStatus", .status = .{ .done = "query.Result.status" } },
+    .{ .name = "PQresultVerboseErrorMessage", .status = .{ .done = "query.Result.verboseErrorMessage" } },
+    .{ .name = "PQsendClosePortal", .status = .{ .done = "conn.Conn.sendClosePortal" } },
+    .{ .name = "PQsendClosePrepared", .status = .{ .done = "conn.Conn.sendClosePrepared" } },
+    .{ .name = "PQsendDescribePortal", .status = .{ .done = "conn.Conn.sendDescribePortal" } },
+    .{ .name = "PQsendDescribePrepared", .status = .{ .done = "conn.Conn.sendDescribePrepared" } },
+    .{ .name = "PQsendFlushRequest", .status = .{ .done = "conn.Conn.sendFlushRequest" } },
+    .{ .name = "PQsendPipelineSync", .status = .{ .done = "conn.Conn.sendPipelineSync" } },
+    .{ .name = "PQsendPrepare", .status = .{ .done = "conn.Conn.sendPrepare" } },
+    .{ .name = "PQsendQuery", .status = .{ .done = "conn.Conn.sendQuery" } },
+    .{ .name = "PQsendQueryParams", .status = .{ .done = "conn.Conn.sendQueryParams" } },
+    .{ .name = "PQsendQueryPrepared", .status = .{ .done = "conn.Conn.sendQueryPrepared" } },
+    .{ .name = "PQserverVersion", .status = p1 },
+    .{ .name = "PQsetAuthDataHook", .status = p2 },
+    .{ .name = "PQsetChunkedRowsMode", .status = p2 },
+    .{ .name = "PQsetClientEncoding", .status = p1 },
+    .{ .name = "PQsetErrorContextVisibility", .status = .{ .done = "conn.Conn.setErrorContextVisibility" } },
+    .{ .name = "PQsetErrorVerbosity", .status = .{ .done = "conn.Conn.setErrorVerbosity" } },
+    .{ .name = "PQsetInstanceData", .status = p2 },
+    .{ .name = "PQsetNoticeProcessor", .status = p1 },
+    .{ .name = "PQsetNoticeReceiver", .status = .{ .done = "conn.Options.notice_handler" } },
+    .{ .name = "PQsetResultAttrs", .status = p2 },
+    .{ .name = "PQsetSSLKeyPassHook_OpenSSL", .status = no(openssl) },
+    .{ .name = "PQsetSingleRowMode", .status = p2 },
+    .{ .name = "PQsetTraceFlags", .status = p2 },
+    .{ .name = "PQsetdbLogin", .status = no("the legacy positional connect call; PQconnectdbParams' equivalent is the parity bar") },
+    .{ .name = "PQsetnonblocking", .status = no(nonblocking) },
+    .{ .name = "PQsetvalue", .status = p2 },
+    .{ .name = "PQsocket", .status = no("the socket is the connection's own; waiting goes through std.Io (consumeInput / waitNotification take a bound)") },
+    .{ .name = "PQsocketPoll", .status = no("a poll(2) helper for the caller's loop; waiting goes through std.Io") },
+    .{ .name = "PQsslAttribute", .status = p1 },
+    .{ .name = "PQsslAttributeNames", .status = p1 },
+    .{ .name = "PQsslInUse", .status = .{ .done = "conn.Conn.sslInUse" } },
+    .{ .name = "PQsslStruct", .status = no(openssl) },
+    .{ .name = "PQstatus", .status = p1 },
+    .{ .name = "PQtrace", .status = p2 },
+    .{ .name = "PQtransactionStatus", .status = .{ .done = "conn.Conn.transactionStatus" } },
+    .{ .name = "PQtty", .status = no("obsolete: the server ignores the tty option and libpq returns an empty string") },
+    .{ .name = "PQunescapeBytea", .status = p2 },
+    .{ .name = "PQuntrace", .status = p2 },
+    .{ .name = "PQuser", .status = p1 },
+    .{ .name = "appendBinaryPQExpBuffer", .status = no(expbuffer) },
+    .{ .name = "appendPQExpBuffer", .status = no(expbuffer) },
+    .{ .name = "appendPQExpBufferChar", .status = no(expbuffer) },
+    .{ .name = "appendPQExpBufferStr", .status = no(expbuffer) },
+    .{ .name = "appendPQExpBufferVA", .status = no(expbuffer) },
+    .{ .name = "createPQExpBuffer", .status = no(expbuffer) },
+    .{ .name = "destroyPQExpBuffer", .status = no(expbuffer) },
+    .{ .name = "enlargePQExpBuffer", .status = no(expbuffer) },
+    .{ .name = "initPQExpBuffer", .status = no(expbuffer) },
+    .{ .name = "lo_close", .status = p2 },
+    .{ .name = "lo_creat", .status = p2 },
+    .{ .name = "lo_create", .status = p2 },
+    .{ .name = "lo_export", .status = p2 },
+    .{ .name = "lo_import", .status = p2 },
+    .{ .name = "lo_import_with_oid", .status = p2 },
+    .{ .name = "lo_lseek", .status = p2 },
+    .{ .name = "lo_lseek64", .status = p2 },
+    .{ .name = "lo_open", .status = p2 },
+    .{ .name = "lo_read", .status = p2 },
+    .{ .name = "lo_tell", .status = p2 },
+    .{ .name = "lo_tell64", .status = p2 },
+    .{ .name = "lo_truncate", .status = p2 },
+    .{ .name = "lo_truncate64", .status = p2 },
+    .{ .name = "lo_unlink", .status = p2 },
+    .{ .name = "lo_write", .status = p2 },
+    .{ .name = "pg_char_to_encoding", .status = p2 },
+    .{ .name = "pg_encoding_to_char", .status = p2 },
+    .{ .name = "pg_utf_mblen", .status = p2 },
+    .{ .name = "pg_valid_server_encoding", .status = p2 },
+    .{ .name = "pg_valid_server_encoding_id", .status = p2 },
+    .{ .name = "pgresStatus", .status = no("a legacy exported array of status names; PQresStatus covers it") },
+    .{ .name = "pqsignal", .status = no("a signal(2) wrapper for libpq's own client programs, not a database facility") },
+    .{ .name = "printfPQExpBuffer", .status = no(expbuffer) },
+    .{ .name = "resetPQExpBuffer", .status = no(expbuffer) },
+    .{ .name = "termPQExpBuffer", .status = no(expbuffer) },
+};
+
+pub const options = [_]Entry{
+    .{ .name = "service", .status = .{ .done = "config.resolve (service file)" } },
+    .{ .name = "user", .status = .{ .done = "config.resolve + conn startup" } },
+    .{ .name = "password", .status = .{ .done = "config.resolve + startup" } },
+    .{ .name = "passfile", .status = .{ .done = "config.resolve (password file)" } },
+    .{ .name = "channel_binding", .status = .{ .done = "startup (SCRAM-SHA-256-PLUS)" } },
+    .{ .name = "connect_timeout", .status = .{ .done = "conn.connect (per address, bounded task)" } },
+    .{ .name = "dbname", .status = .{ .done = "conn startup (database)" } },
+    .{ .name = "host", .status = .{ .done = "conn.connect" } },
+    .{ .name = "hostaddr", .status = .{ .done = "conn.connect" } },
+    .{ .name = "port", .status = .{ .done = "conn.connect" } },
+    .{ .name = "client_encoding", .status = .{ .done = "conn startup" } },
+    .{ .name = "options", .status = .{ .done = "conn startup" } },
+    .{ .name = "application_name", .status = .{ .done = "conn startup" } },
+    .{ .name = "fallback_application_name", .status = .{ .done = "conn startup" } },
+    .{ .name = "keepalives", .status = p1 },
+    .{ .name = "keepalives_idle", .status = p1 },
+    .{ .name = "keepalives_interval", .status = p1 },
+    .{ .name = "keepalives_count", .status = p1 },
+    .{ .name = "tcp_user_timeout", .status = p1 },
+    .{ .name = "sslmode", .status = .{ .done = "conn.connect" } },
+    .{ .name = "sslnegotiation", .status = .{ .done = "conn.connect" } },
+    .{ .name = "sslcompression", .status = .{ .done = "accepted and ignored, as libpq ignores it (PostgreSQL removed TLS compression)" } },
+    .{ .name = "sslcert", .status = .{ .done = "conn (ClientKeyPair)" } },
+    .{ .name = "sslkey", .status = .{ .done = "conn (ClientKeyPair)" } },
+    .{ .name = "sslcertmode", .status = .{ .done = "conn (AuthenticationOk check)" } },
+    .{ .name = "sslpassword", .status = .{ .done = "conn (encrypted PKCS#8)" } },
+    .{ .name = "sslrootcert", .status = .{ .done = "conn (roots)" } },
+    .{ .name = "sslcrl", .status = .{ .done = "conn (x509.crl)" } },
+    .{ .name = "sslcrldir", .status = .{ .done = "conn (x509.crl)" } },
+    .{ .name = "sslsni", .status = .{ .done = "conn (tlsclient server_name)" } },
+    .{ .name = "requirepeer", .status = p1 },
+    .{ .name = "require_auth", .status = .{ .done = "config + startup" } },
+    .{ .name = "min_protocol_version", .status = .{ .done = "config + startup" } },
+    .{ .name = "max_protocol_version", .status = .{ .done = "config + startup" } },
+    .{ .name = "ssl_min_protocol_version", .status = .{ .done = "conn" } },
+    .{ .name = "ssl_max_protocol_version", .status = .{ .done = "conn" } },
+    .{ .name = "gssencmode", .status = p1 },
+    .{ .name = "krbsrvname", .status = p1 },
+    .{ .name = "gsslib", .status = p1 },
+    .{ .name = "gssdelegation", .status = p1 },
+    .{ .name = "replication", .status = p2 },
+    .{ .name = "target_session_attrs", .status = .{ .done = "conn.connect (CONNECTION_CHECK_TARGET)" } },
+    .{ .name = "load_balance_hosts", .status = .{ .done = "conn.connect" } },
+    .{ .name = "scram_client_key", .status = p2 },
+    .{ .name = "scram_server_key", .status = p2 },
+    .{ .name = "oauth_issuer", .status = p2 },
+    .{ .name = "oauth_client_id", .status = p2 },
+    .{ .name = "oauth_client_secret", .status = p2 },
+    .{ .name = "oauth_scope", .status = p2 },
+    .{ .name = "oauth_ca_file", .status = p2 },
+    .{ .name = "sslkeylogfile", .status = .{ .done = "conn (KeyLogFile)" } },
+};
+
+/// Fails naming every name in `ledger` that `reference` lacks, every one it
+/// has twice, and every reference name the ledger misses.
+fn expectExact(ledger: []const Entry, reference: []const []const u8, what: []const u8, report: bool) !void {
+    var bad: usize = 0;
+    for (reference) |r| {
+        var n: usize = 0;
+        for (ledger) |e| n += @intFromBool(std.mem.eql(u8, e.name, r));
+        if (n != 1) {
+            if (report) std.debug.print("coverage: libpq {s} `{s}` is in the ledger {d} times (want 1)\n", .{ what, r, n });
+            bad += 1;
+        }
+    }
+    for (ledger) |e| {
+        var found = false;
+        for (reference) |r| found = found or std.mem.eql(u8, e.name, r);
+        if (!found) {
+            if (report) std.debug.print("coverage: ledger names `{s}`, which the pinned libpq does not have as a {s}\n", .{ e.name, what });
+            bad += 1;
+        }
+        switch (e.status) {
+            .done, .refused => |s| if (s.len == 0) {
+                if (report) std.debug.print("coverage: `{s}` has an empty identifier or reason\n", .{e.name});
+                bad += 1;
+            },
+            .planned => {},
+        }
+    }
+    if (bad != 0) return error.CoverageLedgerOutOfDate;
+}
+
+test "the coverage ledger names every libpq export exactly once, and nothing else" {
+    try expectExact(&exports, &@import("gen/exports.zig").names, "export", true);
+}
+
+test "the coverage ledger names every libpq connection option exactly once, and nothing else" {
+    const opts = @import("gen/conndefaults.zig").options;
+    var names: [opts.len][]const u8 = undefined;
+    for (opts, 0..) |o, i| names[i] = o.keyword;
+    try expectExact(&options, &names, "connection option", true);
+}
+
+test "the ledger check fails on a missing, a doubled and an unknown name" {
+    const reference = [_][]const u8{ "a", "b" };
+    try std.testing.expectError(error.CoverageLedgerOutOfDate, expectExact(&.{.{ .name = "a", .status = p1 }}, &reference, "t", false));
+    try std.testing.expectError(error.CoverageLedgerOutOfDate, expectExact(&.{
+        .{ .name = "a", .status = p1 }, .{ .name = "a", .status = p1 }, .{ .name = "b", .status = p1 },
+    }, &reference, "t", false));
+    try std.testing.expectError(error.CoverageLedgerOutOfDate, expectExact(&.{
+        .{ .name = "a", .status = p1 }, .{ .name = "b", .status = p1 }, .{ .name = "c", .status = p1 },
+    }, &reference, "t", false));
+    try expectExact(&.{ .{ .name = "b", .status = p1 }, .{ .name = "a", .status = p2 } }, &reference, "t", false);
+}

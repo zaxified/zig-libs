@@ -283,6 +283,8 @@ declare -A TARGETS=(
     [noise]="hs transport"
     # ── 2026-10-10: ct-wave: TLS 1.3 client ephemerals/key schedule, client-auth key ──
     [tlsclient]="kex cv"
+    # ── 2026-11-30: pg (the password: SCRAM-SHA-256 keys and proof, MD5) ──
+    [pg]="scram md5"
     # ── 2026-10-10: ct-wave: DTLS 1.3 PSK, key schedule, record keys ──
     [dtls]="hs app ku hs12 app12"
     # ── 2026-10-21: TLS 1.3 server first flight, record keys, ticket key ──
@@ -421,6 +423,7 @@ declare -A MODES=(
     [mqtt]="ReleaseFast"
     [noise]="ReleaseFast"
     [tlsclient]="ReleaseFast"
+    [pg]="ReleaseFast"
     [dtls]="ReleaseFast"
     [tlsserver]="ReleaseFast"
     [quic-crypto]="ReleaseFast"
@@ -499,6 +502,10 @@ declare -A PATTERN=(
     [hqc/encaps]='prng[.]zig|gf256[.]zig|gf2x[.]zig|reedsolomon[.]zig|reedmuller[.]zig|pke[.]zig|kem[.]zig|code[.]zig'
     [hqc/sampler]='prng[.]zig'
     [oscore/derive]='root[.]zig|hmac[.]zig|hkdf[.]zig|sha2[.]zig'
+    # pg: the password goes only through std's PBKDF2/HMAC/SHA-256 (SCRAM)
+    # and MD5; their contexts are pg's property for those bytes.
+    [pg/scram]='scram[.]zig|pbkdf2[.]zig|hmac[.]zig|sha2[.]zig|timing_safe[.]zig'
+    [pg/md5]='startup[.]zig|md5[.]zig'
     [oscore/protect]='root[.]zig|aes_ccm[.]zig|aes[.]zig|aes_gcm[.]zig|modes[.]zig'
     [oscore/unprotect]='root[.]zig|aes_ccm[.]zig|aes[.]zig|aes_gcm[.]zig|modes[.]zig'
     [ssh/dh]='transport[.]zig|montint[.]zig|limbs[.]zig'
@@ -1248,6 +1255,8 @@ declare -A LABEL=(
     [sessions/newid]='sessions session-id hex (idhex, id tainted)'
     [sessions/idhash]='sessions store key SHA-256(id) (hash_id_in_store, id tainted)'
     [mqtt/encode]='mqtt encode CONNECT/AUTH (password+auth data)'
+    [pg/scram]='pg SCRAM-SHA-256 proof + server signature check (password tainted)'
+    [pg/md5]='pg MD5 password response (password tainted)'
     [mqtt/decode]='mqtt decode CONNECT/AUTH (credential bytes tainted)'
     [mqtt/pwverify]='mqtt acl.Passwords.verify (password tainted)'
     [noise/hs]='noise XXpsk3 handshake (statics+ephemerals+psk tainted)'

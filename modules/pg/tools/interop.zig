@@ -1,0 +1,2419 @@
+// SPDX-License-Identifier: MIT
+
+//! LIVE black-box oracle for `pg`: libpq of the pinned release, run inside the
+//! pinned PostgreSQL container, observed through `tools/pgoracle.zig`.
+//!
+//! ## What it does today
+//!
+//! It produces the tables the module is bound to from the RUNNING libpq of
+//! the pinned release, never from PostgreSQL's source files (modules/pg/NOTICE):
+//!
+//!   - `src/gen/conndefaults.zig`: every connection option `PQconndefaults()`
+//!     reports (keyword, environment variable, compiled-in default, display
+//!     flag). The connection-string parser is held to this list.
+//!   - `src/gen/exports.zig`: every function and object libpq exports (its
+//!     dynamic symbol table). The coverage ledger maps each one to this module,
+//!     or to a reasoned refusal.
+//!
+//! It also checks that the container's `PQlibVersion()` is the version the
+//! module pins (`pg.libpq_version`), so a pin and an image cannot drift apart.
+//!
+//! And it runs **server sessions**: PostgreSQL of the same image on a
+//! loopback port, driven with this module's own encoders, every reply decoded
+//! by this module's decoder. Three servers: trust (the protocol session below),
+//! password and md5 (a startup through `pg.startup`, which must really be
+//! challenged with that method; `session_password.bin`, `session_md5.bin`). The session is a 3.2
+//! startup with one unknown `_pq_.` option, a simple query, an error, an
+//! extended-protocol round trip in binary, and LISTEN + NOTIFY. `--capture`
+//! records the server's bytes to `src/testdata/session_trust.bin`, which
+//! `src/session_replay.zig` replays with no server. The check compares the
+//! live message sequence with the recorded one (the bytes differ run to run:
+//! process id, cancel key).
+//!
+//! ## Usage
+//!
+//!     zig build interop-pg                 # regenerate in memory, fail if the committed files differ
+//!     zig build interop-pg -- --capture    # ...and rewrite them
+//!
+//! A bump of the pin is: change `image` below and the `libpq_*` constants in
+//! `src/root.zig`, then run with `--capture` and review the diff of `src/gen/`.
+//!
+//! ## What it needs
+//!
+//!   - `podman` (rootless). The image, pulled once:
+//!
+//!         podman pull docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
+//!
+//!     That is the multi-architecture index of the official `postgres` image
+//!     whose libpq is the module's pin (`pg.libpq_version`); `tools/libpq-bump.sh`
+//!     rewrites it. ⚠ The image's libpq is NOT always its server's version: the
+//!     Debian images take `libpq5` from PGDG, which ships the newest major for
+//!     every server (postgres:18.7 carried libpq 19.0 on 2026-11-29). That is
+//!     why this program checks `PQlibVersion()` against the pin and the bump
+//!     tool checks the image's `libpq5` before it changes anything.
+//!   - `zig` on PATH (or `ZIG=<path>`): `pgoracle` is built here for glibc into
+//!     the droppable `.zig-cache/pg-interop/`, because `dlopen` needs a dynamic libc
+//!     and this program does not link one.
+//!
+//! The container runs with `--network none`: nothing in it talks to anything.
+//! libpq and PostgreSQL are black boxes here, PostgreSQL License; neither is
+//! distributed with the module, and nothing they print is copied except these
+//! observed values.
+
+const std = @import("std");
+const pg = @import("pg");
+const script = @import("query_script.zig");
+const unitext = @import("unitext");
+
+const image = "docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e";
+const oracle_src = "modules/pg/tools/pgoracle.zig";
+const work_dir = ".zig-cache/pg-interop";
+const oracle_bin = work_dir ++ "/pgoracle";
+const gen_conndefaults = "modules/pg/src/gen/conndefaults.zig";
+const gen_exports = "modules/pg/src/gen/exports.zig";
+/// The password of the `postgres` user in the password and md5 servers: a
+/// throwaway test credential, also known to the replay tests.
+const test_password = "pw-zig-libs";
+
+const conninfo_corpus = work_dir ++ "/conninfo.in";
+const conninfo_verdicts = "modules/pg/src/testdata/conninfo_libpq.txt";
+const config_verdicts = "modules/pg/src/testdata/config_libpq.txt";
+const tlsname_verdicts = "modules/pg/src/testdata/tlsname_libpq.txt";
+const tls_fixtures = "modules/pg/src/testdata/tls";
+const tls_verdicts = "modules/pg/src/testdata/tls_libpq.txt";
+const query_verdicts = "modules/pg/src/testdata/query_libpq.txt";
+const target_verdicts = "modules/pg/src/testdata/target_libpq.txt";
+
+const Auth = enum {
+    trust,
+    password,
+    md5,
+    scram,
+
+    /// The pg_hba method name.
+    fn hba(a: Auth) []const u8 {
+        return switch (a) {
+            .scram => "scram-sha-256",
+            else => @tagName(a),
+        };
+    }
+};
+
+const Session = struct { auth: Auth, path: []const u8 };
+const sessions = [_]Session{
+    .{ .auth = .trust, .path = "modules/pg/src/testdata/session_trust.bin" },
+    .{ .auth = .password, .path = "modules/pg/src/testdata/session_password.bin" },
+    .{ .auth = .md5, .path = "modules/pg/src/testdata/session_md5.bin" },
+    .{ .auth = .scram, .path = "modules/pg/src/testdata/session_scram.bin" },
+};
+const net = std.Io.net;
+
+/// Bounds the silence of each child (`std.process.run` applies it per read).
+const peer_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(180), .clock = .awake } };
+
+pub fn main(init: std.process.Init) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    const env = init.environ_map;
+
+    var capture = false;
+    var args = init.minimal.args.iterate();
+    _ = args.next();
+    while (args.next()) |a| {
+        if (std.mem.eql(u8, a, "--capture")) capture = true else {
+            std.debug.print("interop-pg: unknown argument {s} (only --capture)\n", .{a});
+            return 2;
+        }
+    }
+
+    std.debug.print("interop-pg: step preflight\n", .{});
+    const podman_version = run(gpa, io, env, &.{ "podman", "--version" }) catch {
+        std.debug.print("interop-pg: podman is required (see the header of tools/interop.zig)\n", .{});
+        return 2;
+    };
+    gpa.free(podman_version);
+
+    std.debug.print("interop-pg: step image\n", .{});
+    if (run(gpa, io, env, &.{ "podman", "image", "exists", image })) |o| gpa.free(o) else |_| {
+        std.debug.print("interop-pg: pulling {s}\n", .{image});
+        gpa.free(try run(gpa, io, env, &.{ "podman", "pull", "-q", image }));
+    }
+
+    std.debug.print("interop-pg: step build pgoracle\n", .{});
+    try std.Io.Dir.cwd().createDirPath(io, work_dir);
+    const zig = env.get("ZIG") orelse "zig";
+    gpa.free(try run(gpa, io, env, &.{
+        zig,                         "build-exe",   oracle_src,   "-lc", "-target", "native-linux-gnu.2.36", "-OReleaseSafe",
+        "-femit-bin=" ++ oracle_bin, "--cache-dir", ".zig-cache",
+    }));
+    const bin_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, oracle_bin, gpa);
+    defer gpa.free(bin_abs);
+    const mount = try std.fmt.allocPrint(gpa, "{s}:/pgoracle:ro", .{bin_abs});
+    defer gpa.free(mount);
+
+    std.debug.print("interop-pg: step oracle\n", .{});
+    const version_out = try oracle(gpa, io, env, mount, "version");
+    defer gpa.free(version_out);
+    const lib_version = std.fmt.parseInt(u32, std.mem.trim(u8, version_out, " \n"), 10) catch {
+        std.debug.print("interop-pg: PQlibVersion printed {s}\n", .{version_out});
+        return 1;
+    };
+    const pinned = try pinnedLibVersion();
+    if (lib_version != pinned) {
+        std.debug.print("FAIL: the image's libpq is {d}, the module pins {s} ({d}) — bump one of them\n", .{ lib_version, pg.libpq_version, pinned });
+        return 1;
+    }
+    const defaults_out = try oracle(gpa, io, env, mount, "conndefaults");
+    defer gpa.free(defaults_out);
+    const exports_out = try oracle(gpa, io, env, mount, "exports");
+    defer gpa.free(exports_out);
+
+    std.debug.print("interop-pg: step tables\n", .{});
+    const conndefaults_zig = try renderConndefaults(gpa, lib_version, defaults_out);
+    defer gpa.free(conndefaults_zig);
+    const exports_zig = try renderExports(gpa, lib_version, exports_out);
+    defer gpa.free(exports_zig);
+
+    var bad: usize = 0;
+
+    std.debug.print("interop-pg: step conninfo differential\n", .{});
+    const corpus = try conninfoCorpus(gpa);
+    defer {
+        for (corpus) |c| gpa.free(c);
+        gpa.free(corpus);
+    }
+    {
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        for (corpus) |c| try aw.writer.print("{x}\n", .{c});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = conninfo_corpus, .data = aw.written() });
+    }
+    const corpus_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, conninfo_corpus, gpa);
+    defer gpa.free(corpus_abs);
+    const corpus_mount = try std.fmt.allocPrint(gpa, "{s}:/conninfo.in:ro", .{corpus_abs});
+    defer gpa.free(corpus_mount);
+    const verdicts_out = try run(gpa, io, env, &.{
+        "podman",       "run",          "--rm", "--network", "none", "--security-opt", "label=disable",
+        "--entrypoint", "/pgoracle",    "-v",   mount,       "-v",   corpus_mount,     image,
+        "conninfo",     "/conninfo.in",
+    });
+    defer gpa.free(verdicts_out);
+    {
+        var recorded: std.Io.Writer.Allocating = .init(gpa);
+        defer recorded.deinit();
+        var lines = std.mem.splitScalar(u8, verdicts_out, '\n');
+        var mismatches: usize = 0;
+        for (corpus) |input| {
+            const libpq = lines.next() orelse return error.OracleShort;
+            try recorded.writer.print("{x}\t{s}\n", .{ input, libpq });
+            const ours = try pg.conninfo.oracleLine(gpa, input);
+            defer gpa.free(ours);
+            if (!std.mem.eql(u8, ours, libpq)) {
+                if (mismatches < 10) std.debug.print("FAIL: conninfo {f}\n  libpq {s}\n  ours  {s}\n", .{ std.zig.fmtString(input), libpq, ours });
+                mismatches += 1;
+            }
+        }
+        if (mismatches != 0) {
+            std.debug.print("FAIL: {d} of {d} connection strings parse differently from libpq\n", .{ mismatches, corpus.len });
+            bad += 1;
+        }
+        if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = conninfo_verdicts, .data = recorded.written() });
+            std.debug.print("interop-pg: wrote {s} ({d} inputs)\n", .{ conninfo_verdicts, corpus.len });
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, conninfo_verdicts, gpa, .limited(16 << 20))) |committed| {
+            defer gpa.free(committed);
+            if (!std.mem.eql(u8, committed, recorded.written())) {
+                std.debug.print("FAIL: {s} differs from libpq's live verdicts — run with --capture and review\n", .{conninfo_verdicts});
+                bad += 1;
+            }
+        } else |e| {
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ conninfo_verdicts, @errorName(e) });
+            bad += 1;
+        }
+        std.debug.print("interop-pg: conninfo: {d} inputs, {d} differ\n", .{ corpus.len, mismatches });
+    }
+
+    std.debug.print("interop-pg: step effective options (scenarios)\n", .{});
+    {
+        var recorded: std.Io.Writer.Allocating = .init(gpa);
+        defer recorded.deinit();
+        var inputs: usize = 0;
+        var mismatches: usize = 0;
+        for (scenarios) |sc| try runScenario(gpa, io, env, mount, sc, &recorded.writer, &inputs, &mismatches);
+        if (mismatches != 0) {
+            std.debug.print("FAIL: {d} of {d} effective-option results differ from libpq\n", .{ mismatches, inputs });
+            bad += 1;
+        }
+        if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_verdicts, .data = recorded.written() });
+            std.debug.print("interop-pg: wrote {s} ({d} inputs in {d} scenarios)\n", .{ config_verdicts, inputs, scenarios.len });
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, config_verdicts, gpa, .limited(16 << 20))) |committed| {
+            defer gpa.free(committed);
+            if (!std.mem.eql(u8, committed, recorded.written())) {
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work_dir ++ "/config_live.txt", .data = recorded.written() });
+                std.debug.print("FAIL: {s} differs from libpq's live results (live copy: " ++ work_dir ++ "/config_live.txt) — run with --capture and review\n", .{config_verdicts});
+                bad += 1;
+            }
+        } else |e| {
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ config_verdicts, @errorName(e) });
+            bad += 1;
+        }
+        std.debug.print("interop-pg: effective options: {d} inputs, {d} differ\n", .{ inputs, mismatches });
+    }
+
+    std.debug.print("interop-pg: step verify-full host names (TLS server)\n", .{});
+    {
+        var recorded: std.Io.Writer.Allocating = .init(gpa);
+        defer recorded.deinit();
+        const n, const mismatches = try hostNameDifferential(gpa, io, env, mount, &recorded.writer);
+        if (mismatches != 0) {
+            std.debug.print("FAIL: {d} of {d} verify-full verdicts differ from libpq\n", .{ mismatches, n });
+            bad += 1;
+        }
+        if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tlsname_verdicts, .data = recorded.written() });
+            std.debug.print("interop-pg: wrote {s} ({d} verdicts)\n", .{ tlsname_verdicts, n });
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, tlsname_verdicts, gpa, .limited(1 << 20))) |committed| {
+            defer gpa.free(committed);
+            if (!std.mem.eql(u8, committed, recorded.written())) {
+                std.debug.print("FAIL: {s} differs from libpq's live verdicts — run with --capture and review\n", .{tlsname_verdicts});
+                bad += 1;
+            }
+        } else |e| {
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ tlsname_verdicts, @errorName(e) });
+            bad += 1;
+        }
+        std.debug.print("interop-pg: verify-full host names: {d} verdicts, {d} differ\n", .{ n, mismatches });
+    }
+
+    std.debug.print("interop-pg: step TLS connection matrix\n", .{});
+    {
+        var recorded: std.Io.Writer.Allocating = .init(gpa);
+        defer recorded.deinit();
+        const n, const mismatches = try tlsMatrix(gpa, io, env, mount, &recorded.writer);
+        if (mismatches != 0) {
+            std.debug.print("FAIL: {d} of {d} TLS connection outcomes differ from libpq\n", .{ mismatches, n });
+            bad += 1;
+        }
+        if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tls_verdicts, .data = recorded.written() });
+            std.debug.print("interop-pg: wrote {s} ({d} outcomes)\n", .{ tls_verdicts, n });
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, tls_verdicts, gpa, .limited(1 << 20))) |committed| {
+            defer gpa.free(committed);
+            if (!std.mem.eql(u8, committed, recorded.written())) {
+                std.debug.print("FAIL: {s} differs from libpq's live outcomes — run with --capture and review\n", .{tls_verdicts});
+                bad += 1;
+            }
+        } else |e| {
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ tls_verdicts, @errorName(e) });
+            bad += 1;
+        }
+        std.debug.print("interop-pg: TLS connection matrix: {d} outcomes, {d} differ\n", .{ n, mismatches });
+    }
+
+    std.debug.print("interop-pg: step query differential\n", .{});
+    {
+        var recorded: std.Io.Writer.Allocating = .init(gpa);
+        defer recorded.deinit();
+        const n, const mismatches = try queryDifferential(gpa, io, env, mount, &recorded.writer);
+        if (mismatches != 0) {
+            std.debug.print("FAIL: {d} of {d} query results differ from libpq\n", .{ mismatches, n });
+            bad += 1;
+        }
+        if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = query_verdicts, .data = recorded.written() });
+            std.debug.print("interop-pg: wrote {s} ({d} results)\n", .{ query_verdicts, n });
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, query_verdicts, gpa, .limited(16 << 20))) |committed| {
+            defer gpa.free(committed);
+            if (!std.mem.eql(u8, committed, recorded.written())) {
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work_dir ++ "/query_live.txt", .data = recorded.written() });
+                std.debug.print("FAIL: {s} differs from libpq's live results (live copy: " ++ work_dir ++ "/query_live.txt) — run with --capture and review\n", .{query_verdicts});
+                bad += 1;
+            }
+        } else |e| {
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ query_verdicts, @errorName(e) });
+            bad += 1;
+        }
+        std.debug.print("interop-pg: query differential: {d} results, {d} differ\n", .{ n, mismatches });
+    }
+
+    std.debug.print("interop-pg: step target_session_attrs (primary, standby, read-only)\n", .{});
+    {
+        var recorded: std.Io.Writer.Allocating = .init(gpa);
+        defer recorded.deinit();
+        const n, const mismatches = try targetDifferential(gpa, io, env, mount, &recorded.writer);
+        if (mismatches != 0) {
+            std.debug.print("FAIL: {d} of {d} target_session_attrs outcomes differ from libpq\n", .{ mismatches, n });
+            bad += 1;
+        }
+        if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target_verdicts, .data = recorded.written() });
+            std.debug.print("interop-pg: wrote {s} ({d} outcomes)\n", .{ target_verdicts, n });
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, target_verdicts, gpa, .limited(1 << 20))) |committed| {
+            defer gpa.free(committed);
+            if (!std.mem.eql(u8, committed, recorded.written())) {
+                std.debug.print("FAIL: {s} differs from libpq's live outcomes — run with --capture and review\n", .{target_verdicts});
+                bad += 1;
+            }
+        } else |e| {
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ target_verdicts, @errorName(e) });
+            bad += 1;
+        }
+        std.debug.print("interop-pg: target_session_attrs: {d} outcomes, {d} differ\n", .{ n, mismatches });
+    }
+
+    var session_messages: usize = 0;
+    for (sessions) |sess| {
+        std.debug.print("interop-pg: step server session ({s})\n", .{@tagName(sess.auth)});
+        var server = try Server.start(gpa, io, env, sess.auth);
+        defer server.stop(gpa, io, env);
+        const transcript = switch (sess.auth) {
+            .trust => try session(gpa, io, server.port),
+            .password => try authSession(gpa, io, server.port, .password),
+            .md5 => try authSession(gpa, io, server.port, .md5),
+            .scram => try authSession(gpa, io, server.port, .scram_sha_256),
+        };
+        defer gpa.free(transcript);
+        session_messages += try messageCount(transcript);
+
+        // The session's bytes differ run to run (process id, cancel key, salt),
+        // so the check compares the message sequence; --capture keeps the bytes.
+        const live_tags = try tagSequence(gpa, transcript);
+        defer gpa.free(live_tags);
+        // A capture keeps a recorded session whose message sequence is unchanged:
+        // its bytes differ every run (process id, cancel key, salt, nonce), and
+        // rewriting it would only churn the diff.
+        const unchanged = blk: {
+            const committed = std.Io.Dir.cwd().readFileAlloc(io, sess.path, gpa, .limited(1 << 20)) catch break :blk false;
+            defer gpa.free(committed);
+            const tags = tagSequence(gpa, committed) catch break :blk false;
+            defer gpa.free(tags);
+            break :blk std.mem.eql(u8, tags, live_tags);
+        };
+        if (capture and unchanged) {
+            std.debug.print("interop-pg: kept {s} (same message sequence {s})\n", .{ sess.path, live_tags });
+        } else if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = sess.path, .data = transcript });
+            std.debug.print("interop-pg: wrote {s} ({d} bytes, messages {s})\n", .{ sess.path, transcript.len, live_tags });
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, sess.path, gpa, .limited(1 << 20))) |committed| {
+            defer gpa.free(committed);
+            const committed_tags = try tagSequence(gpa, committed);
+            defer gpa.free(committed_tags);
+            if (!std.mem.eql(u8, live_tags, committed_tags)) {
+                std.debug.print("FAIL: {s}: the server answered with {s}, the committed transcript has {s}\n", .{ sess.path, live_tags, committed_tags });
+                bad += 1;
+            }
+        } else |e| {
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ sess.path, @errorName(e) });
+            bad += 1;
+        }
+    }
+
+    for ([_]struct { []const u8, []const u8 }{
+        .{ gen_conndefaults, conndefaults_zig },
+        .{ gen_exports, exports_zig },
+    }) |f| {
+        if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+            std.debug.print("interop-pg: wrote {s}\n", .{f[0]});
+            continue;
+        }
+        const committed = std.Io.Dir.cwd().readFileAlloc(io, f[0], gpa, .limited(1 << 20)) catch |e| {
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ f[0], @errorName(e) });
+            bad += 1;
+            continue;
+        };
+        defer gpa.free(committed);
+        if (!std.mem.eql(u8, committed, f[1])) {
+            std.debug.print("FAIL: {s} differs from what libpq {d} reports — run `zig build interop-pg -- --capture` and review the diff\n", .{ f[0], lib_version });
+            bad += 1;
+        }
+    }
+    if (bad != 0) return 1;
+    std.debug.print("interop-pg: OK — libpq {d}, {d} connection options, {d} exports; {d} server sessions, {d} messages decoded\n", .{ lib_version, countLines(defaults_out), countLines(exports_out), sessions.len, session_messages });
+    return 0;
+}
+
+/// `pg.libpq_version` ("19.0") as libpq's PQlibVersion number (190000).
+fn pinnedLibVersion() !u32 {
+    var it = std.mem.splitScalar(u8, pg.libpq_version, '.');
+    const major = try std.fmt.parseInt(u32, it.next() orelse return error.BadPin, 10);
+    const minor = try std.fmt.parseInt(u32, it.next() orelse return error.BadPin, 10);
+    if (it.next() != null) return error.BadPin;
+    return major * 10000 + minor;
+}
+
+fn oracle(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, mount: []const u8, cmd: []const u8) ![]u8 {
+    return run(gpa, io, env, &.{
+        "podman",       "run",       "--rm", "--network", "none", "--security-opt", "label=disable",
+        "--entrypoint", "/pgoracle", "-v",   mount,       image,  cmd,
+    });
+}
+
+fn run(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, argv: []const []const u8) ![]u8 {
+    const r = std.process.run(gpa, io, .{ .argv = argv, .environ_map = env, .timeout = peer_timeout }) catch |e| {
+        std.debug.print("`{s} {s}`: {s}\n", .{ argv[0], if (argv.len > 1) argv[1] else "", @errorName(e) });
+        return e;
+    };
+    defer gpa.free(r.stderr);
+    switch (r.term) {
+        .exited => |code| if (code == 0) return r.stdout,
+        else => {},
+    }
+    std.debug.print("`{s} {s}` failed: {s}\n", .{ argv[0], if (argv.len > 1) argv[1] else "", r.stderr });
+    gpa.free(r.stdout);
+    return error.PeerCommandFailed;
+}
+
+fn countLines(s: []const u8) usize {
+    return std.mem.count(u8, s, "\n");
+}
+
+const header =
+    \\// SPDX-License-Identifier: MIT
+    \\
+    \\// GENERATED by modules/pg/tools/interop.zig (`zig build interop-pg -- --capture`) -- do not hand-edit.
+    \\// Observed from the running libpq (PQlibVersion {d}) in
+    \\// {s}.
+    \\// A black-box observation of the pinned release, not a copy of PostgreSQL source.
+    \\
+    \\
+;
+
+fn nullable(w: *std.Io.Writer, field: []const u8) !void {
+    if (std.mem.eql(u8, field, "\\N")) try w.writeAll("null") else try w.print("\"{f}\"", .{std.zig.fmtString(field)});
+}
+
+fn renderConndefaults(gpa: std.mem.Allocator, lib_version: u32, tsv: []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.print(header, .{ lib_version, image });
+    try w.print(
+        \\pub const lib_version: u32 = {d};
+        \\
+        \\pub const Option = struct {{
+        \\    keyword: []const u8,
+        \\    /// The environment variable libpq reads for it, if any.
+        \\    envvar: ?[]const u8,
+        \\    /// libpq's compiled-in default, if any.
+        \\    compiled: ?[]const u8,
+        \\    /// "" ordinary, "*" a secret (password), "D" a debug option.
+        \\    dispchar: ?[]const u8,
+        \\}};
+        \\
+        \\pub const options = [_]Option{{
+        \\
+    , .{lib_version});
+    var lines = std.mem.splitScalar(u8, tsv, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var f = std.mem.splitScalar(u8, line, '\t');
+        const kw = f.next() orelse return error.BadOracleLine;
+        const envvar = f.next() orelse return error.BadOracleLine;
+        const compiled = f.next() orelse return error.BadOracleLine;
+        const dispchar = f.next() orelse return error.BadOracleLine;
+        if (f.next() != null or kw.len == 0) return error.BadOracleLine;
+        try w.print("    .{{ .keyword = \"{f}\", .envvar = ", .{std.zig.fmtString(kw)});
+        try nullable(w, envvar);
+        try w.writeAll(", .compiled = ");
+        try nullable(w, compiled);
+        try w.writeAll(", .dispchar = ");
+        try nullable(w, dispchar);
+        try w.writeAll(" },\n");
+    }
+    try w.writeAll("};\n");
+    return aw.toOwnedSlice();
+}
+
+fn renderExports(gpa: std.mem.Allocator, lib_version: u32, list: []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.print(header, .{ lib_version, image });
+    try w.print(
+        \\pub const lib_version: u32 = {d};
+        \\
+        \\/// libpq's exported functions and objects, sorted.
+        \\pub const names = [_][]const u8{{
+        \\
+    , .{lib_version});
+    var lines = std.mem.splitScalar(u8, list, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        try w.print("    \"{f}\",\n", .{std.zig.fmtString(line)});
+    }
+    try w.writeAll("};\n");
+    return aw.toOwnedSlice();
+}
+
+// ── the server session ──────────────────────────────────────────────────────
+
+/// PostgreSQL of the pinned image on a loopback port, trust authentication
+/// (the session exercises the protocol, not authentication).
+const Server = struct {
+    id: []u8,
+    port: u16,
+
+    fn start(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, auth: Auth) !Server {
+        const port = try freePort(io);
+        var port_arg: [16]u8 = undefined;
+        const port_set = try std.fmt.bufPrint(&port_arg, "port={d}", .{port});
+        var auth_arg: [64]u8 = undefined;
+        const auth_set = try std.fmt.bufPrint(&auth_arg, "POSTGRES_HOST_AUTH_METHOD={s}", .{auth.hba()});
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(gpa);
+        try argv.appendSlice(gpa, &.{ "podman", "run", "-d", "--rm", "--network", "host", "-e", auth_set, "-e", "POSTGRES_PASSWORD=" ++ test_password });
+        // initdb's own pg_hba lines come first and trust 127.0.0.1, so the
+        // method goes to initdb (--auth-host), not only to the image's appended
+        // line. md5 also needs the password STORED as md5 (initdb sets it);
+        // otherwise the server answers an md5 line with SCRAM.
+        switch (auth) {
+            .trust => {},
+            .password => try argv.appendSlice(gpa, &.{ "-e", "POSTGRES_INITDB_ARGS=--auth-host=password" }),
+            .md5 => try argv.appendSlice(gpa, &.{ "-e", "POSTGRES_INITDB_ARGS=--auth-host=md5 -c password_encryption=md5" }),
+            .scram => try argv.appendSlice(gpa, &.{ "-e", "POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256" }),
+        }
+        try argv.appendSlice(gpa, &.{ image, "-c", "listen_addresses=127.0.0.1", "-c", port_set });
+        const raw_id = try run(gpa, io, env, argv.items);
+        defer gpa.free(raw_id);
+        const id = try gpa.dupe(u8, std.mem.trim(u8, raw_id, " \n"));
+        errdefer {
+            kill(gpa, io, env, id);
+            gpa.free(id);
+        }
+        // initdb and a temporary socket-only server run first; TCP answers only
+        // once the final server is up.
+        for (0..300) |_| {
+            if (ready(gpa, io, port)) return .{ .id = id, .port = port };
+            try io.sleep(.fromMilliseconds(200), .awake);
+        }
+        return error.ServerNotReady;
+    }
+
+    fn stop(s: *Server, gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) void {
+        kill(gpa, io, env, s.id);
+        gpa.free(s.id);
+    }
+
+    fn kill(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, id: []const u8) void {
+        if (run(gpa, io, env, &.{ "podman", "rm", "-f", "-t", "0", id })) |o| gpa.free(o) else |_| {
+            std.debug.print("interop-pg: could not remove container {s}\n", .{id});
+        }
+    }
+
+    fn freePort(io: std.Io) !u16 {
+        const ip = try net.IpAddress.parse("127.0.0.1", 0);
+        var l = try ip.listen(io, .{ .reuse_address = true });
+        defer l.deinit(io);
+        return l.socket.address.getPort();
+    }
+
+    /// The final server answers a startup with an Authentication message
+    /// (trust: AuthenticationOk); while starting up it answers ErrorResponse.
+    fn ready(gpa: std.mem.Allocator, io: std.Io, port: u16) bool {
+        _ = gpa;
+        var c = Conn.open(io, port) catch return false;
+        defer c.close(io);
+        c.wire(io);
+        c.startup(&.{ .{ .name = "user", .value = "postgres" }, .{ .name = "database", .value = "postgres" } }) catch return false;
+        const h = c.reader.interface.takeArray(pg.frame.header_len) catch return false;
+        return h[0] == 'R';
+    }
+};
+
+/// A raw protocol connection: our encoders out, every backend byte recorded.
+const Conn = struct {
+    stream: net.Stream,
+    rbuf: [1 << 16]u8 = undefined,
+    wbuf: [1 << 12]u8 = undefined,
+    reader: net.Stream.Reader = undefined,
+    writer: net.Stream.Writer = undefined,
+
+    fn open(io: std.Io, port: u16) !Conn {
+        const addr = try net.IpAddress.parse("127.0.0.1", port);
+        return .{ .stream = try addr.connect(io, .{ .mode = .stream }) };
+    }
+
+    /// The reader and writer point into the struct, so they are set up once it
+    /// has its final address.
+    fn wire(c: *Conn, io: std.Io) void {
+        c.reader = c.stream.reader(io, &c.rbuf);
+        c.writer = c.stream.writer(io, &c.wbuf);
+    }
+
+    fn close(c: *Conn, io: std.Io) void {
+        c.stream.close(io);
+    }
+
+    fn startup(c: *Conn, params: []const pg.wire.StartupParam) !void {
+        try pg.wire.writeStartup(&c.writer.interface, .v3_2, params);
+        try c.writer.interface.flush();
+    }
+
+    /// Reads whole messages, appending their bytes to `out`, until
+    /// ReadyForQuery. During `startup` an ErrorResponse also ends it (the
+    /// server closes the connection after one); after startup an error is
+    /// followed by ReadyForQuery like any other reply. Returns the tag of the
+    /// last message.
+    fn readUntilReady(c: *Conn, gpa: std.mem.Allocator, out: *std.ArrayList(u8), phase: enum { startup, query }) !u8 {
+        while (true) {
+            const h = try c.reader.interface.takeArray(pg.frame.header_len);
+            const hdr = try pg.frame.parseHeader(h);
+            if (hdr.payload_len > c.rbuf.len - pg.frame.header_len) return error.MessageTooLarge;
+            const payload = try c.reader.interface.take(hdr.payload_len);
+            try out.appendSlice(gpa, h);
+            try out.appendSlice(gpa, payload);
+            // Our own decoder must accept every message the real server sends.
+            const m = try pg.wire.decode(.{ .tag = hdr.tag, .payload = payload });
+            switch (m) {
+                .ready_for_query => return 'Z',
+                .error_response => if (phase == .startup) return 'E',
+                else => {},
+            }
+        }
+    }
+};
+
+/// The scripted exchange. Returns every byte the server sent, in order.
+fn session(gpa: std.mem.Allocator, io: std.Io, port: u16) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var c = try Conn.open(io, port);
+    defer c.close(io);
+    c.wire(io);
+    const w = &c.writer.interface;
+
+    // 1. Startup at 3.2 with one protocol option the server cannot know, so it
+    //    answers with NegotiateProtocolVersion naming it.
+    try c.startup(&.{
+        .{ .name = "user", .value = "postgres" },
+        .{ .name = "database", .value = "postgres" },
+        .{ .name = "application_name", .value = "pg-interop" },
+        .{ .name = "_pq_.zig_libs_unknown", .value = "1" },
+    });
+    if (try c.readUntilReady(gpa, &out, .startup) != 'Z') return error.StartupRefused;
+
+    // 2. A simple query: an int4, a NULL and an empty string.
+    try pg.wire.writeQuery(w, "SELECT 1::int4 AS n, NULL::text AS t, ''::text AS e");
+    try w.flush();
+    _ = try c.readUntilReady(gpa, &out, .query);
+
+    // 3. An error.
+    try pg.wire.writeQuery(w, "SELECT * FROM no_such_table");
+    try w.flush();
+    _ = try c.readUntilReady(gpa, &out, .query);
+
+    // 4. The extended protocol, binary in and out: $1 = int8 5, result 5 + 1.
+    try pg.wire.writeParse(w, "", "SELECT $1::int8 + 1 AS r", &.{20});
+    try pg.wire.writeBind(w, "", "", &.{.binary}, &.{"\x00\x00\x00\x00\x00\x00\x00\x05"}, &.{.binary});
+    try pg.wire.writeDescribe(w, .portal, "");
+    try pg.wire.writeExecute(w, "", 0);
+    try pg.wire.writeSync(w);
+    try w.flush();
+    _ = try c.readUntilReady(gpa, &out, .query);
+
+    // 5. LISTEN and NOTIFY on the same connection.
+    try pg.wire.writeQuery(w, "LISTEN ch; NOTIFY ch, 'hi'");
+    try w.flush();
+    _ = try c.readUntilReady(gpa, &out, .query);
+
+    try pg.wire.writeTerminate(w);
+    try w.flush();
+    return out.toOwnedSlice(gpa);
+}
+
+/// Startup driven by this module's state machine against a server that asks
+/// for a password (cleartext or md5): every reply the machine writes goes to
+/// the server, every server byte is recorded. Then one query and Terminate.
+fn authSession(gpa: std.mem.Allocator, io: std.Io, port: u16, expect: pg.startup.Method) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var c = try Conn.open(io, port);
+    defer c.close(io);
+    c.wire(io);
+    const w = &c.writer.interface;
+    var s = pg.startup.Startup.init(gpa, .{
+        .params = &.{ .{ .name = "user", .value = "postgres" }, .{ .name = "database", .value = "postgres" } },
+        .password = test_password,
+        .io = io,
+    });
+    defer s.deinit();
+    try s.begin(w);
+    try w.flush();
+    while (true) {
+        const h = try c.reader.interface.takeArray(pg.frame.header_len);
+        const hdr = try pg.frame.parseHeader(h);
+        if (hdr.payload_len > c.rbuf.len - pg.frame.header_len) return error.MessageTooLarge;
+        const payload = try c.reader.interface.take(hdr.payload_len);
+        try out.appendSlice(gpa, h);
+        try out.appendSlice(gpa, payload);
+        const msg = try pg.wire.decode(.{ .tag = hdr.tag, .payload = payload });
+        const ev = s.handle(msg, w) catch |e| {
+            if (s.serverError()) |se| std.debug.print("interop-pg: server refused the startup: {s} {s}\n", .{ se.code, se.message });
+            return e;
+        };
+        try w.flush();
+        if (ev == .ready) break;
+    }
+    // The server must really have challenged with the method under test; a
+    // pg_hba line that trusts loopback would otherwise record nothing useful.
+    if (s.method != expect or !s.used_password) {
+        std.debug.print("FAIL: expected a {s} challenge, the server used {s}\n", .{ @tagName(expect), if (s.method) |m| @tagName(m) else "none" });
+        return error.WrongAuthMethod;
+    }
+    try pg.wire.writeQuery(w, "SELECT current_user");
+    try w.flush();
+    _ = try c.readUntilReady(gpa, &out, .query);
+    try pg.wire.writeTerminate(w);
+    try w.flush();
+    return out.toOwnedSlice(gpa);
+}
+
+fn messageCount(stream: []const u8) !usize {
+    var n: usize = 0;
+    var rest = stream;
+    while (rest.len > 0) switch (try pg.frame.next(rest, pg.frame.max_payload_len)) {
+        .need => return error.TruncatedTranscript,
+        .message => |m| {
+            n += 1;
+            rest = rest[m.consumed..];
+        },
+    };
+    return n;
+}
+
+/// The message tags of a recorded stream, e.g. "vRSSSKZ…".
+fn tagSequence(gpa: std.mem.Allocator, stream: []const u8) ![]u8 {
+    var tags: std.ArrayList(u8) = .empty;
+    errdefer tags.deinit(gpa);
+    var rest = stream;
+    while (rest.len > 0) switch (try pg.frame.next(rest, pg.frame.max_payload_len)) {
+        .need => return error.TruncatedTranscript,
+        .message => |m| {
+            try tags.append(gpa, m.msg.tag);
+            rest = rest[m.consumed..];
+        },
+    };
+    return tags.toOwnedSlice(gpa);
+}
+
+// ── the connection-string corpus ────────────────────────────────────────────
+
+/// Hand-picked edge cases, then seeded random strings from both grammars.
+/// Deterministic, so the recorded verdicts can be checked again.
+fn conninfoCorpus(gpa: std.mem.Allocator) ![][]u8 {
+    const hand = [_][]const u8{
+        "",                                  " ",                                   "host=h",
+        "host = h port=1",                   "host",                                "host =",
+        "host= ",                            "a b=c",                               "host='h",
+        "host='h' port=1",                   "host='h'port=1",                      "host=\\'x",
+        "options='-c a=b'",                  "dbname= user=u",                      "dbname=''",
+        "password=a\\",                      "password='a\\'b'",                    "requiressl=1",
+        "requiressl=0",                      "requiressl=",                         "nosuch=1",
+        "HOST=h",                            "host=a host=b",                       "\thost=h\n",
+        "host=h\x0bport=1",                  "host=h\x0cport=1",                    "host=h\rport=1",
+        "postgresql://",                     "postgres://",                         "postgresql:/",
+        "postgresql://h",                    "postgresql://h:5432/db",              "postgresql://u@h",
+        "postgresql://u:p@h",                "postgresql://u:@h",                   "postgresql://:p@h",
+        "postgresql://@h",                   "postgresql://u:p:q@h",                "postgresql://h/d@x",
+        "postgresql://h1,h2",                "postgresql://h1:1,h2:2",              "postgresql://h1,,h2",
+        "postgresql://,",                    "postgresql://h1:1,",                  "postgresql://[::1]",
+        "postgresql://[::1]:5432",           "postgresql://[::1]x",                 "postgresql://[::1",
+        "postgresql://[]",                   "postgresql://[::1],[fe80::1%25eth0]", "postgresql://h/",
+        "postgresql://h?",                   "postgresql://h?sslmode=require",      "postgresql://h?ssl=true",
+        "postgresql://h?ssl=false",          "postgresql://h?ssl=TRUE",             "postgresql://h?a",
+        "postgresql://h?a=b=c",              "postgresql://h?host=x",               "postgresql://h?&host=x",
+        "postgresql://h?host=x&",            "postgresql://h?host=x&&port=1",       "postgresql://h?%68ost=x",
+        "postgresql://h?requiressl=1",       "postgresql://h/%20db",                "postgresql://h/ db",
+        "postgresql://h/d b",                "postgresql://h/db ",                  "postgresql://h/%zz",
+        "postgresql://h/%4",                 "postgresql://h/%",                    "postgresql://h/%00",
+        "postgresql://h/%2f",                "postgresql://%2Fvar%2Frun",           "postgresql://u%40x@h",
+        "postgresql://h:port",               "postgresql://h:",                     "postgresql://:5432",
+        "postgresql://h?options=-c%20a%3Db", "postgresql://h?application_name= a ", "postgresql://h?application_name=a b",
+        "postgresql://h/db?dbname=other",    "postgresql:///db",                    "postgresql://h#frag",
+        "postgresql://u@h@x/d",              "postgresql://h?=x",                   "postgresql://h?host",
+    };
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |c| gpa.free(c);
+        out.deinit(gpa);
+    }
+    for (hand) |h| try out.append(gpa, try gpa.dupe(u8, h));
+
+    const kv_tokens = [_][]const u8{
+        "host", "port", "dbname", "user",   "password", "options", "sslmode", "requiressl", "application_name", "nosuch",
+        "=",    "=",    " ",      " ",      "\t",       "\n",      "'",       "'",          "\\",               "\\'",
+        "a",    "5432", "x y",    "-c a=b", "1",        "0",       "",        "==",
+    };
+    const uri_tokens = [_][]const u8{
+        "u",   ":",    "p",    "@",          "[",   "]",   "::1",  "h1",      ",",       "/",
+        "db",  "?",    "&",    "=",          "%20", "%2F", "%00",  "%zz",     "%4",      " ",
+        "ssl", "true", "host", "requiressl", "1",   "a",   "port", "sslmode", "require", "x",
+    };
+    var prng = std.Random.DefaultPrng.init(0x7067_636f_6e6e);
+    const rand = prng.random();
+    for (0..3000) |k| {
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(gpa);
+        const uri = k % 2 == 1;
+        if (uri) try buf.appendSlice(gpa, if (rand.boolean()) "postgresql://" else "postgres://");
+        if (!uri and rand.uintLessThan(u8, 10) < 7) {
+            // Well-formed-ish pairs: blanks, keyword, '=', a plain, quoted or escaped value.
+            const keywords = [_][]const u8{ "host", "port", "dbname", "user", "password", "options", "sslmode", "requiressl", "application_name", "target_session_attrs" };
+            const blanks = [_][]const u8{ "", " ", "  ", "\t", "\n", " \r " };
+            const values = [_][]const u8{ "a", "5432", "''", "'x y'", "'it\\'s'", "a\\ b", "\\", "'-c a=b'", "x=y", "'a'b", "1", "0", "", "'\\\\'" };
+            for (0..1 + rand.uintLessThan(usize, 4)) |_| {
+                try buf.appendSlice(gpa, blanks[rand.uintLessThan(usize, blanks.len)]);
+                try buf.appendSlice(gpa, keywords[rand.uintLessThan(usize, keywords.len)]);
+                try buf.appendSlice(gpa, blanks[rand.uintLessThan(usize, blanks.len)]);
+                try buf.append(gpa, '=');
+                try buf.appendSlice(gpa, blanks[rand.uintLessThan(usize, blanks.len)]);
+                try buf.appendSlice(gpa, values[rand.uintLessThan(usize, values.len)]);
+                try buf.append(gpa, ' ');
+            }
+        } else {
+            const n = rand.uintLessThan(usize, 14);
+            for (0..n) |_| {
+                const toks: []const []const u8 = if (uri) &uri_tokens else &kv_tokens;
+                try buf.appendSlice(gpa, toks[rand.uintLessThan(usize, toks.len)]);
+            }
+        }
+        try out.append(gpa, try buf.toOwnedSlice(gpa));
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+// ── effective options: scenarios ────────────────────────────────────────────
+
+const Scenario = struct {
+    name: []const u8,
+    vars: []const [2][]const u8 = &.{},
+    /// Files under /cfg in the container (path relative to /cfg, content),
+    /// mode 0644 unless listed in `private`.
+    files: []const [2][]const u8 = &.{},
+    /// Files (paths relative to /cfg) given mode 0600.
+    private: []const []const u8 = &.{},
+    /// Directories to create under /cfg.
+    dirs: []const []const u8 = &.{},
+};
+
+const long_line = "host=" ++ @as([1100]u8, @splat('h'));
+
+const scenarios = [_]Scenario{
+    .{ .name = "clean" },
+    .{ .name = "environment", .vars = &.{
+        .{ "PGHOST", "envhost" },        .{ "PGPORT", "6543" },       .{ "PGUSER", "envuser" },
+        .{ "PGDATABASE", "envdb" },      .{ "PGSSLMODE", "require" }, .{ "PGAPPNAME", "envapp" },
+        .{ "PGCONNECT_TIMEOUT", "7" },   .{ "PGOPTIONS", "-c x=y" },  .{ "PGTARGETSESSIONATTRS", "read-write" },
+        .{ "PGCLIENTENCODING", "auto" }, .{ "PGREQUIRESSL", "1" },
+    } },
+    .{ .name = "requiressl", .vars = &.{.{ "PGREQUIRESSL", "1" }} },
+    .{ .name = "empty-values", .vars = &.{ .{ "PGHOST", "" }, .{ "PGPORT", "" }, .{ "PGUSER", "" }, .{ "PGSSLMODE", "" }, .{ "PGDATABASE", "" } } },
+    .{ .name = "c-locale", .vars = &.{ .{ "LANG", "C" }, .{ "PGCLIENTENCODING", "auto" } } },
+    .{ .name = "service-file", .vars = &.{ .{ "PGSERVICEFILE", "/cfg/pg_service.conf" }, .{ "PGSERVICE", "base" } }, .files = &.{.{
+        "pg_service.conf",
+        "# a comment\n" ++
+            "[base]\nhost=svchost\nport=7777\ndbname=svcdb\n" ++
+            "  [other]  \n  user=svcuser\t\nsslmode=disable\n\n" ++
+            "[bad]\nnosuch=1\n" ++
+            "[nested]\nservice=base\n" ++
+            "[syntax]\njusttext\n" ++
+            "[spaces]\nhost = x\n" ++
+            "[long]\n" ++ long_line ++ "\n" ++
+            "[base2] trailing\nport=5555\n" ++
+            "[requiressl]\nrequiressl=1\n",
+    }} },
+    .{ .name = "service-missing-file", .vars = &.{.{ "PGSERVICEFILE", "/cfg/nope.conf" }} },
+    .{
+        .name = "password-file",
+        .vars = &.{.{ "PGPASSFILE", "/cfg/pgpass" }},
+        .files = &.{
+            .{ "pgpass", "# comment:*:*:*:no\n" ++
+                "localhost:5432:root:root:localpw\n" ++
+                "h:*:*:*:hpw\n" ++
+                "h2:6000:db2:u2:pw\\:with\\\\colon:ignored\n" ++
+                "*:*:*:u3:wildpw\r\n" ++
+                "h\\:x:*:*:*:escapedhost\n" ++
+                "127.0.0.1:5432:*:*:addrpw\n" ++
+                "/tmp:5432:*:*:tmppw\n" ++
+                "h3:5432:*:*:\n" ++
+                " h4:*:*:*:leadingspace\n" ++
+                "h5\\\n" },
+            .{ "pgpass_open", "*:*:*:*:openpw\n" },
+        },
+        .private = &.{"pgpass"},
+        .dirs = &.{"pgpassdir"},
+    },
+    .{ .name = "service-sysconf-and-home", .vars = &.{ .{ "PGSYSCONFDIR", "/cfg/sys" }, .{ "HOME", "/cfg/home" } }, .files = &.{
+        .{ "sys/pg_service.conf", "[base]\nport=8888\n[sysonly]\nhost=syshost\n" },
+        .{ "home/.pg_service.conf", "[base]\nport=9999\n[homeonly]\nhost=homehost\n" },
+    } },
+};
+
+/// The connection strings every scenario is checked with.
+const effective_inputs = [_][]const u8{
+    "",                                                                  "host=h",                                                          "host=h port=1",
+    "host=a,b,c port=1",                                                 "host=a,b,c port=1,2,3",                                           "host=a,b,c port=1,2",
+    "host=a,,/tmp,@abs",                                                 "hostaddr=127.0.0.1",                                              "hostaddr=127.0.0.1,::1 host=a,b",
+    "hostaddr=127.0.0.1 host=a,b",                                       "hostaddr=not-an-address",                                         "user=u",
+    "user= dbname=",                                                     "dbname=d",                                                        "password=p",
+    "passfile=/x/.pgpass",                                               "password=p passfile=",                                            "service=base",
+    "service=base port=1",                                               "service=other host=h",                                            "service=bad",
+    "service=nested",                                                    "service=syntax",                                                  "service=spaces",
+    "service=long",                                                      "service=base2",                                                   "service=requiressl",
+    "service=missing",                                                   "service=sysonly",                                                 "service=homeonly",
+    "sslmode=disable",                                                   "sslmode=verify-full",                                             "sslmode=strict",
+    "sslmode=",                                                          "requiressl=1 sslmode=disable",                                    "sslnegotiation=direct",
+    "sslnegotiation=direct sslmode=require",                             "sslnegotiation=other",                                            "sslrootcert=system",
+    "sslrootcert=system sslmode=require",                                "sslrootcert=system sslmode=verify-full",                          "ssl_min_protocol_version=TLSv1.3",
+    "ssl_min_protocol_version=tlsv1.3 ssl_max_protocol_version=TLSv1.2", "ssl_min_protocol_version=TLSv1.1 ssl_max_protocol_version=TLSv1", "ssl_max_protocol_version=TLSv9",
+    "ssl_min_protocol_version=",                                         "sslcertmode=require",                                             "sslcertmode=never",
+    "gssencmode=require",                                                "gssencmode=maybe",                                                "channel_binding=require",
+    "channel_binding=sometimes",                                         "require_auth=password",                                           "require_auth=password,md5,scram-sha-256",
+    "require_auth=!password,!md5",                                       "require_auth=password,!md5",                                      "require_auth=!password,md5",
+    "require_auth=md5,md5",                                              "require_auth=!none",                                              "require_auth=none,none",
+    "require_auth=!none,!none",                                          "require_auth=gss,sspi",                                           "require_auth=oauth",
+    "require_auth=kerberos",                                             "require_auth=",                                                   "require_auth=password,",
+    "target_session_attrs=standby",                                      "target_session_attrs=writable",                                   "load_balance_hosts=random host=a,b",
+    "load_balance_hosts=round-robin",                                    "min_protocol_version=3.2",                                        "min_protocol_version=latest max_protocol_version=3.0",
+    "max_protocol_version=3.1",                                          "max_protocol_version=latest",                                     "min_protocol_version=3.0 max_protocol_version=3.2",
+    "scram_client_key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",     "scram_client_key=abc",                                            "scram_server_key=AAAA",
+    "client_encoding=auto",                                              "client_encoding=LATIN1",                                          "postgresql://u@h1,h2:5433/db?sslmode=require",
+    "postgresql:///?host=%2Ftmp&port=6000",                              "connect_timeout=10 keepalives=0",                                 "options='-c search_path=s'",
+    "host=h2 port=6000 dbname=db2 user=u2",                              "host=h2 port=6001 dbname=db2 user=u2",                            "host=zz user=u3",
+    "host=h:x",                                                          "host=/tmp",                                                       "host=/var/run/postgresql",
+    "host=h3",                                                           "host=h4",                                                         "host= h4",
+    "host=h5",                                                           "host=h password=given",                                           "host=h passfile=/cfg/pgpass_open",
+    "host=h passfile=/cfg/pgpassdir",                                    "host=h passfile=/cfg/nope",                                       "host=h,h2 port=1,6000 dbname=db2 user=u2",
+    "host=h dbname= user=",                                              "host=h password=",
+};
+
+fn hexFile(gpa: std.mem.Allocator, items: []const []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    for (items) |c| try aw.writer.print("{x}\n", .{c});
+    return aw.toOwnedSlice();
+}
+
+/// What `pg.config.resolve` reads: the environment libpq saw, and /cfg mapped
+/// to the scenario's host directory.
+const ScenarioEnv = struct {
+    vars: []const [2][]const u8,
+    root: []const u8,
+    io: std.Io,
+
+    fn getenv(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
+        const e: *const ScenarioEnv = @ptrCast(@alignCast(ctx.?));
+        for (e.vars) |kv| if (std.mem.eql(u8, kv[0], name)) return kv[1];
+        return null;
+    }
+    fn stat(ctx: ?*anyopaque, path: []const u8) ?pg.config.FileInfo {
+        const e: *const ScenarioEnv = @ptrCast(@alignCast(ctx.?));
+        if (!std.mem.startsWith(u8, path, "/cfg/")) return null;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const host_path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ e.root, path["/cfg/".len..] }) catch return null;
+        const st = std.Io.Dir.cwd().statFile(e.io, host_path, .{}) catch return null;
+        return .{ .regular = st.kind == .file, .mode = @intCast(@backingInt(st.permissions) & 0o7777) };
+    }
+
+    fn readFile(ctx: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8) pg.config.ReadFileError!?[]u8 {
+        const e: *const ScenarioEnv = @ptrCast(@alignCast(ctx.?));
+        if (!std.mem.startsWith(u8, path, "/cfg/")) return null; // nothing else of interest exists in the image
+        const host_path = std.fs.path.join(gpa, &.{ e.root, path["/cfg/".len..] }) catch return error.OutOfMemory;
+        defer gpa.free(host_path);
+        return std.Io.Dir.cwd().readFileAlloc(e.io, host_path, gpa, .limited(1 << 20)) catch |err| switch (err) {
+            error.FileNotFound => null,
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ReadFailed,
+        };
+    }
+};
+
+fn runScenario(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    oracle_mount: []const u8,
+    sc: Scenario,
+    recorded: *std.Io.Writer,
+    inputs: *usize,
+    mismatches: *usize,
+) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try std.fmt.allocPrint(a, work_dir ++ "/cfg-{s}", .{sc.name});
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    for (sc.files) |f| {
+        const path = try std.fs.path.join(a, &.{ dir, f[0] });
+        if (std.fs.path.dirname(path)) |d| try std.Io.Dir.cwd().createDirPath(io, d);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = f[1] });
+        var private = false;
+        for (sc.private) |p| private = private or std.mem.eql(u8, p, f[0]);
+        try std.Io.Dir.cwd().setFilePermissions(io, path, @fromBackingInt(if (private) 0o600 else 0o644), .{});
+    }
+    for (sc.dirs) |d| try std.Io.Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ dir, d }));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/in.hex", .{dir}), .data = try hexFile(a, &effective_inputs) });
+    const dir_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, dir, a);
+    const cfg_mount = try std.fmt.allocPrint(a, "{s}:/cfg:ro", .{dir_abs});
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, &.{ "podman", "run", "--rm", "--network", "none", "--security-opt", "label=disable", "--entrypoint", "/pgoracle", "-v", oracle_mount, "-v", cfg_mount });
+    for (sc.vars) |kv| try argv.appendSlice(a, &.{ "-e", try std.fmt.allocPrint(a, "{s}={s}", .{ kv[0], kv[1] }) });
+    try argv.append(a, image);
+    const base = argv.items.len;
+
+    // The environment exactly as libpq sees it (the image's own variables included).
+    try argv.append(a, "env");
+    const env_out = try run(a, io, env, argv.items);
+    var vars: std.ArrayList([2][]const u8) = .empty;
+    try recorded.print("S {s}\n", .{sc.name});
+    // Sorted: the container's environment comes in no fixed order.
+    var env_list: std.ArrayList([]const u8) = .empty;
+    var env_split = std.mem.splitScalar(u8, env_out, '\n');
+    while (env_split.next()) |l| if (l.len > 0) try env_list.append(a, l);
+    std.mem.sort([]const u8, env_list.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    for (env_list.items) |l| {
+        const eq = std.mem.indexOfScalar(u8, l, '=') orelse continue;
+        // The container's id changes every run and is nothing libpq reads.
+        if (std.mem.eql(u8, l[0..eq], "HOSTNAME")) continue;
+        const v = try a.alloc(u8, (l.len - eq - 1) / 2);
+        try vars.append(a, .{ l[0..eq], try std.fmt.hexToBytes(v, l[eq + 1 ..]) });
+        try recorded.print("V {s}\n", .{l});
+    }
+    for (sc.files) |f| {
+        var private = false;
+        for (sc.private) |p| private = private or std.mem.eql(u8, p, f[0]);
+        try recorded.print("F /cfg/{s}\t{o}\t{x}\n", .{ f[0], @as(u32, if (private) 0o600 else 0o644), f[1] });
+    }
+    for (sc.dirs) |d| try recorded.print("D /cfg/{s}\n", .{d});
+
+    argv.items.len = base;
+    try argv.appendSlice(a, &.{ "effective", "/cfg/in.hex" });
+    const out = try run(a, io, env, argv.items);
+
+    const scenario_env: ScenarioEnv = .{ .vars = vars.items, .root = dir_abs, .io = io };
+    var cfg: pg.config.Environment = .{
+        .ctx = @constCast(&scenario_env),
+        .getenvFn = ScenarioEnv.getenv,
+        .readFileFn = ScenarioEnv.readFile,
+        .statFn = ScenarioEnv.stat,
+        .os_user = "root",
+        .os_home = "/root",
+        .sysconfdir = "/etc/postgresql-common",
+    };
+    _ = &cfg;
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    for (effective_inputs) |input| {
+        const libpq = lines.next() orelse return error.OracleShort;
+        try recorded.print("I {x}\t{s}\n", .{ input, libpq });
+        const ours = try pg.config.effectiveLine(gpa, input, cfg);
+        defer gpa.free(ours);
+        inputs.* += 1;
+        if (!std.mem.eql(u8, ours, libpq)) {
+            if (mismatches.* < 12) std.debug.print("FAIL: effective [{s}] {f}\n  libpq {s}\n  ours  {s}\n", .{ sc.name, std.zig.fmtString(input), libpq, ours });
+            mismatches.* += 1;
+        }
+    }
+}
+
+// ── verify-full host names: libpq against a TLS server ──────────────────────
+
+const name_fixtures = [_][]const u8{ "san_dns", "san_ip", "cn_only", "cn_wild", "dns_san_ip_cn", "ip_san_name_cn", "cn_two" };
+const name_hosts = [_][]const u8{
+    "db.example.com",      "DB.EXAMPLE.COM",       "x.wild.example.com", "wild.example.com",   "a.b.wild.example.com",
+    "ignored.example.com", "db.example.com.",      "127.0.0.1",          "127.1",              "0x7f.0.0.1",
+    "::1",                 "0:0:0:0:0:0:0:1",      "127.0.0.2",          "cn-ip",              "cn.example.com",
+    "CN.example.com",      "a.cnwild.example.com", "cnwild.example.com", "only.example.com",   "name.example.com",
+    "10.0.0.1",            "localhost",            "first.example.com",  "second.example.com",
+};
+
+/// One simple query as the `postgres` superuser over plain TCP (trust).
+fn adminQuery(gpa: std.mem.Allocator, io: std.Io, port: u16, sql: []const u8) ![]u8 {
+    var c = try Conn.open(io, port);
+    defer c.close(io);
+    c.wire(io);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try c.startup(&.{ .{ .name = "user", .value = "postgres" }, .{ .name = "database", .value = "postgres" } });
+    if (try c.readUntilReady(gpa, &out, .startup) != 'Z') return error.StartupRefused;
+    out.clearRetainingCapacity();
+    try pg.wire.writeQuery(&c.writer.interface, sql);
+    try c.writer.interface.flush();
+    _ = try c.readUntilReady(gpa, &out, .query);
+    try pg.wire.writeTerminate(&c.writer.interface);
+    try c.writer.interface.flush();
+    // Refuse an ErrorResponse; return the first DataRow's first value, if any.
+    var rest: []const u8 = out.items;
+    var first: ?[]const u8 = null;
+    while (rest.len > 0) switch (try pg.frame.next(rest, pg.frame.max_payload_len)) {
+        .need => break,
+        .message => |m| {
+            rest = rest[m.consumed..];
+            switch (try pg.wire.decode(m.msg)) {
+                .error_response => |f| {
+                    std.debug.print("interop-pg: `{s}` failed: {s}\n", .{ sql, f.get('M') orelse "?" });
+                    return error.AdminQueryFailed;
+                },
+                .data_row => |d| if (first == null) {
+                    var it = d.iterator();
+                    if (it.next()) |v| first = v;
+                },
+                else => {},
+            }
+        },
+    };
+    const value = try gpa.dupe(u8, first orelse "");
+    out.deinit(gpa);
+    return value;
+}
+
+/// A TLS PostgreSQL of the pinned image presenting `server.pem` (as
+/// `/tmp/certs/current.*`, which a test may overwrite and reload), trust
+/// authentication on 127.0.0.1. The key must belong to the server's user, so
+/// the certificates are copied in before the image's entrypoint runs.
+/// Returns the port and the container id (allocated in `a`).
+fn startTlsServer(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, certs_abs: []const u8) !struct { u16, []const u8 } {
+    const port = try Server.freePort(io);
+    // The certificate files are fixed paths: a -c setting outranks ALTER SYSTEM,
+    // so a leaf is swapped by copying it over current.* and reloading.
+    const start = try std.fmt.allocPrint(a, "mkdir -p /tmp/certs && cp -r /certs/* /tmp/certs/ && cp /tmp/certs/server.pem /tmp/certs/current.pem && " ++
+        "cp /tmp/certs/server.key /tmp/certs/current.key && chown -R postgres:postgres /tmp/certs && chmod 600 /tmp/certs/*.key && " ++
+        "exec docker-entrypoint.sh postgres -c ssl_cert_file=/tmp/certs/current.pem -c ssl_key_file=/tmp/certs/current.key " ++
+        "-c listen_addresses=127.0.0.1 -c port={d}", .{port});
+    const raw_id = try run(a, io, env, &.{
+        "podman", "run",                                                    "-d",           "--rm", "--network", "host", "-e",  "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_PASSWORD=unused",
+        "-v",     try std.fmt.allocPrint(a, "{s}:/certs:ro", .{certs_abs}), "--entrypoint", "sh",   image,       "-c",   start,
+    });
+    const id = std.mem.trim(u8, raw_id, " \n");
+    errdefer Server.kill(a, io, env, id);
+    for (0..300) |_| {
+        if (Server.ready(a, io, port)) break;
+        try io.sleep(.fromMilliseconds(200), .awake);
+    } else return error.ServerNotReady;
+    // `ssl` through ALTER SYSTEM, not -c, so a test can turn it off.
+    a.free(try adminQuery(a, io, port, "ALTER SYSTEM SET ssl = on"));
+    try reloadAndWait(a, io, port, "%m [%p] tls-up ");
+    return .{ port, id };
+}
+
+/// Reloads the server's configuration and waits until a new session sees it:
+/// `marker` goes into log_line_prefix in the same reload.
+fn reloadAndWait(gpa: std.mem.Allocator, io: std.Io, port: u16, marker: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    gpa.free(try adminQuery(gpa, io, port, try std.fmt.bufPrint(&buf, "ALTER SYSTEM SET log_line_prefix = '{s}'", .{marker})));
+    gpa.free(try adminQuery(gpa, io, port, "SELECT pg_reload_conf()"));
+    for (0..100) |_| {
+        const v = try adminQuery(gpa, io, port, "SHOW log_line_prefix");
+        defer gpa.free(v);
+        if (std.mem.eql(u8, v, marker)) return;
+        try io.sleep(.fromMilliseconds(100), .awake);
+    }
+    return error.ConfigurationNotReloaded;
+}
+
+// ── the TLS connection matrix ──────────────────────────────────────────────
+
+/// Server configurations of the matrix: pg_hba lines for the test database
+/// (the admin connection, plaintext, keeps its own first line) and `ssl`.
+const TlsVariant = struct { name: []const u8, hba: []const u8, ssl: bool = true, ca_file: bool = false, client_cases: bool = false, scram_cases: bool = false };
+const tls_variants = [_]TlsVariant{
+    // SCRAM over TLS: SCRAM-SHA-256-PLUS (channel binding) is offered.
+    .{ .name = "scram", .hba = "host all all 127.0.0.1/32 scram-sha-256", .scram_cases = true },
+    // ssl_ca_file set: the server asks for a client certificate. `cert`
+    // authenticates by it (CN = user); `trust` lets in with or without one.
+    .{ .name = "certauth", .hba = "hostssl all all 127.0.0.1/32 cert", .ca_file = true, .client_cases = true },
+    .{ .name = "reqcert", .hba = "host all all 127.0.0.1/32 trust", .ca_file = true, .client_cases = true },
+    .{ .name = "any", .hba = "host all all 127.0.0.1/32 trust", .client_cases = true },
+    .{ .name = "sslonly", .hba = "hostssl all all 127.0.0.1/32 trust\nhostnossl all all 127.0.0.1/32 reject" },
+    .{ .name = "nosslonly", .hba = "hostnossl all all 127.0.0.1/32 trust\nhostssl all all 127.0.0.1/32 reject" },
+    .{ .name = "ssloff", .hba = "host all all 127.0.0.1/32 trust", .ssl = false },
+};
+const tls_modes = [_][]const u8{ "disable", "allow", "prefer", "require", "verify-ca", "verify-full" };
+/// `{R}` is the fixture directory (/certs in the container).
+const tls_roots = [_][]const u8{ "sslrootcert={R}/ca.pem", "sslrootcert={R}/otherca.pem", "sslrootcert={R}/missing.pem", "", "sslrootcert=system" };
+const tls_hosts = [_][]const u8{ "host=localhost", "host=127.0.0.1", "host=db.example.com hostaddr=127.0.0.1" };
+const tls_negotiations = [_][]const u8{ "", "sslnegotiation=direct" };
+/// Client certificates (`{K}`: copies of the keys with the modes libpq
+/// checks) × `sslcertmode`, on the servers with `client_cases`.
+const tls_client_certs = [_][]const u8{
+    "",
+    "sslcert={R}/client.pem sslkey={K}/client.key",
+    "sslcert={R}/client.pem sslkey={K}/client.enc.key sslpassword=pw-zig-libs-key",
+    "sslcert={R}/client.pem sslkey={K}/client.enc.key sslpassword=wrong",
+    "sslcert={R}/client.pem sslkey={K}/client.enc.key",
+    "sslcert={R}/client.pem sslkey={K}/server.key",
+    "sslcert={R}/client.pem sslkey={K}/client-0644.key",
+    "sslcert={R}/client.pem sslkey={K}/missing.key",
+    "sslcert={R}/san_dns.pem sslkey={K}/san_dns.key",
+    "sslcert={R}/missing.pem sslkey={K}/client.key",
+};
+const tls_cert_modes = [_][]const u8{ "sslcertmode=disable", "sslcertmode=allow", "sslcertmode=require" };
+const tls_cert_sslmodes = [_][]const u8{ "sslmode=require sslrootcert={R}/ca.pem", "sslmode=prefer", "sslmode=disable" };
+/// CRLs, on the `any` server: verify-ca with the right CA.
+const tls_crl = [_][]const u8{
+    "sslcrl={R}/ca.crl",
+    "sslcrl={R}/revoked.crl",
+    "sslcrl={R}/expired.crl",
+    "sslcrl={R}/otherca.crl",
+    "sslcrl={R}/missing.crl",
+    "sslcrl={R}/ca.pem",
+    "sslcrldir={R}/crldir",
+    "sslcrldir={K}/emptydir",
+    "sslcrl={R}/missing.crl sslcrldir={R}/crldir",
+};
+const tls_crl_modes = [_][]const u8{ "sslmode=verify-ca", "sslmode=prefer", "sslmode=require" };
+/// SCRAM and channel binding: the container's password for postgres is
+/// `unused` (POSTGRES_PASSWORD), stored as SCRAM.
+const tls_scram_modes = [_][]const u8{ "sslmode=disable", "sslmode=prefer", "sslmode=require", "sslmode=verify-full sslrootcert={R}/ca.pem" };
+const tls_channel_binding = [_][]const u8{ "channel_binding=disable", "channel_binding=prefer", "channel_binding=require" };
+const tls_scram_passwords = [_][]const u8{ "password=unused", "password=wrong", "" };
+
+/// Single cases on the `any` server: version bounds, SNI off.
+const tls_extra = [_][]const u8{
+    "host=localhost sslmode=verify-full sslrootcert={R}/ca.pem ssl_max_protocol_version=TLSv1.2",
+    "host=localhost sslmode=verify-full sslrootcert={R}/ca.pem ssl_min_protocol_version=TLSv1.3",
+    "host=localhost sslmode=verify-full sslrootcert={R}/ca.pem ssl_min_protocol_version=TLSv1.3 sslnegotiation=direct",
+    "host=localhost sslmode=require ssl_max_protocol_version=TLSv1.1",
+    "host=localhost sslmode=prefer ssl_max_protocol_version=TLSv1.1",
+    "host=localhost sslmode=verify-full sslrootcert={R}/ca.pem sslsni=0",
+    "host=localhost sslmode=require sslrootcert={R}/otherca.pem",
+    "host=localhost sslmode=prefer sslrootcert={R}/otherca.pem",
+};
+
+/// The environment our side connects in: HOME without `.postgresql`, real files.
+const HostEnv = struct {
+    home: []const u8,
+    io: std.Io,
+
+    fn environment(h: *const HostEnv) pg.config.Environment {
+        return .{ .ctx = @constCast(h), .getenvFn = getenv, .readFileFn = readFile, .statFn = stat, .listDirFn = listDir, .appendFileFn = appendFile, .os_user = "postgres", .os_home = h.home };
+    }
+    fn appendFile(ctx: ?*anyopaque, path: []const u8, bytes: []const u8) void {
+        const h: *const HostEnv = @ptrCast(@alignCast(ctx.?));
+        const f = std.Io.Dir.cwd().createFile(h.io, path, .{ .truncate = false, .permissions = .fromMode(0o600) }) catch return;
+        defer f.close(h.io);
+        const at = f.length(h.io) catch return;
+        f.writePositionalAll(h.io, bytes, at) catch {};
+    }
+    fn stat(ctx: ?*anyopaque, path: []const u8) ?pg.config.FileInfo {
+        const h: *const HostEnv = @ptrCast(@alignCast(ctx.?));
+        const st = std.Io.Dir.cwd().statFile(h.io, path, .{}) catch return null;
+        return .{ .regular = st.kind == .file, .mode = @intCast(@backingInt(st.permissions) & 0o7777) };
+    }
+    fn listDir(ctx: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8) pg.config.ReadFileError!?[][]u8 {
+        const h: *const HostEnv = @ptrCast(@alignCast(ctx.?));
+        var d = std.Io.Dir.openDirAbsolute(h.io, path, .{ .iterate = true }) catch return null;
+        defer d.close(h.io);
+        var names: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (names.items) |n| gpa.free(n);
+            names.deinit(gpa);
+        }
+        var it = d.iterate();
+        while (it.next(h.io) catch return error.ReadFailed) |e| try names.append(gpa, try gpa.dupe(u8, e.name));
+        return try names.toOwnedSlice(gpa);
+    }
+    fn getenv(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
+        const h: *const HostEnv = @ptrCast(@alignCast(ctx.?));
+        return if (std.mem.eql(u8, name, "HOME")) h.home else null;
+    }
+    fn readFile(ctx: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8) pg.config.ReadFileError!?[]u8 {
+        const h: *const HostEnv = @ptrCast(@alignCast(ctx.?));
+        return std.Io.Dir.cwd().readFileAlloc(h.io, path, gpa, .limited(1 << 20)) catch |e| switch (e) {
+            error.FileNotFound => null,
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ReadFailed,
+        };
+    }
+};
+
+fn expandRoot(a: std.mem.Allocator, template: []const u8, root: []const u8, keys: []const u8) ![]u8 {
+    return std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, template, "{R}", root), "{K}", keys);
+}
+
+/// The private keys as libpq requires them (mode 0600), one with group and
+/// world read on purpose, and an empty CRL directory.
+fn prepareKeys(a: std.mem.Allocator, io: std.Io, certs_rel: []const u8, keys_rel: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(io, keys_rel);
+    try std.Io.Dir.cwd().createDirPath(io, try std.fmt.allocPrint(a, "{s}/emptydir", .{keys_rel}));
+    for ([_][3][]const u8{
+        .{ "client.key", "client.key", "600" },
+        .{ "client.enc.key", "client.enc.key", "600" },
+        .{ "server.key", "server.key", "600" },
+        .{ "san_dns.key", "san_dns.key", "600" },
+        .{ "client.key", "client-0644.key", "644" },
+    }) |k| {
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/{s}", .{ certs_rel, k[0] }), a, .limited(1 << 16));
+        const mode = try std.fmt.parseInt(u32, k[2], 8);
+        const dst = try std.fmt.allocPrint(a, "{s}/{s}", .{ keys_rel, k[1] });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dst, .data = data });
+        try std.Io.Dir.cwd().setFilePermissions(io, dst, .fromMode(mode), .{});
+    }
+}
+
+/// Our verdict for one connection string, in the oracle's form.
+/// The system store for `sslrootcert=system`: the module does not scan it
+/// itself, the caller hands it over.
+var system_roots: std.crypto.Certificate.Bundle = .empty;
+
+fn oursConnect(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, info: []const u8) ![]const u8 {
+    var p = pg.conninfo.parse(gpa, info) catch |e| return @errorName(e);
+    defer p.deinit();
+    var r = pg.config.resolve(gpa, &p, env, null) catch |e| return @errorName(e);
+    defer r.deinit();
+    const c = pg.conn.connect(gpa, io, &r, .{ .env = env, .system_roots = &system_roots }, null) catch |e| return @errorName(e);
+    defer c.close();
+    return if (c.sslInUse()) "OK\t1" else "OK\t0";
+}
+
+fn tlsMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, oracle_mount: []const u8, recorded: *std.Io.Writer) !struct { usize, usize } {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const certs_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, tls_fixtures, a);
+    const work = work_dir ++ "/tlsmatrix";
+    try std.Io.Dir.cwd().createDirPath(io, work ++ "/home");
+    const work_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, work, a);
+    const host_env: HostEnv = .{ .home = try std.fmt.allocPrint(a, "{s}/home", .{work_abs}), .io = io };
+    try system_roots.rescan(gpa, io, std.Io.Clock.real.now(io));
+    defer system_roots.deinit(gpa);
+
+    const keys_rel = work ++ "/keys";
+    try prepareKeys(a, io, tls_fixtures, keys_rel);
+    const keys_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, keys_rel, a);
+
+    const port, const id = try startTlsServer(a, io, env, certs_abs);
+    defer Server.kill(gpa, io, env, id);
+    const hba_file = try adminQuery(a, io, port, "SHOW hba_file");
+
+    var n: usize = 0;
+    var mismatches: usize = 0;
+    for (tls_variants) |v| {
+        const hba = try std.fmt.allocPrint(a, "local all all trust\nhost postgres postgres 127.0.0.1/32 trust\n{s}\n", .{v.hba});
+        gpa.free(try run(gpa, io, env, &.{ "podman", "exec", id, "sh", "-c", try std.fmt.allocPrint(a, "printf '%s' '{s}' > {s}", .{ hba, hba_file }) }));
+        gpa.free(try adminQuery(gpa, io, port, if (v.ssl) "ALTER SYSTEM SET ssl = on" else "ALTER SYSTEM SET ssl = off"));
+        gpa.free(try adminQuery(gpa, io, port, if (v.ca_file) "ALTER SYSTEM SET ssl_ca_file = '/tmp/certs/ca.pem'" else "ALTER SYSTEM SET ssl_ca_file = ''"));
+        try reloadAndWait(gpa, io, port, try std.fmt.allocPrint(a, "%m [%p] tls-{s} ", .{v.name}));
+
+        var cases: std.ArrayList([]const u8) = .empty;
+        // The sslmode × root × host × negotiation grid on the servers without
+        // a CA file (the client-certificate servers get their own grid).
+        if (!v.ca_file and !v.scram_cases) for (tls_modes) |mode| for (tls_roots) |root| for (tls_hosts) |host| for (tls_negotiations) |neg| {
+            try cases.append(a, try std.fmt.allocPrint(a, "{s} sslmode={s} {s} {s}", .{ host, mode, root, neg }));
+        };
+        if (std.mem.eql(u8, v.name, "any")) {
+            try cases.appendSlice(a, &tls_extra);
+            for (tls_crl_modes) |mode| for (tls_crl) |crl| {
+                try cases.append(a, try std.fmt.allocPrint(a, "host=localhost {s} sslrootcert={{R}}/ca.pem {s}", .{ mode, crl }));
+            };
+        }
+        if (v.scram_cases) for (tls_scram_modes) |mode| for (tls_channel_binding) |cb| for (tls_scram_passwords) |pw| {
+            try cases.append(a, try std.fmt.allocPrint(a, "host=localhost {s} {s} {s}", .{ mode, cb, pw }));
+        };
+        if (v.client_cases) for (tls_cert_sslmodes) |mode| for (tls_cert_modes) |cm| for (tls_client_certs) |cc| {
+            try cases.append(a, try std.fmt.allocPrint(a, "host=localhost {s} {s} {s}", .{ mode, cm, cc }));
+        };
+
+        var inputs: std.Io.Writer.Allocating = .init(a);
+        for (cases.items) |cs| {
+            const ci = try std.fmt.allocPrint(a, "{s} port={d} user=postgres dbname=template1 connect_timeout=10", .{ try expandRoot(a, cs, "/certs", "/keys"), port });
+            try inputs.writer.print("{x}\n", .{ci});
+        }
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work ++ "/in.hex", .data = inputs.written() });
+        const out = try run(a, io, env, &.{
+            "podman",  "run",          "--rm", "--network",                                              "host", "--security-opt",                                       "label=disable", "--entrypoint",                                         "/pgoracle",
+            "-v",      oracle_mount,   "-v",   try std.fmt.allocPrint(a, "{s}:/certs:ro", .{certs_abs}), "-v",   try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), "-v",            try std.fmt.allocPrint(a, "{s}:/keys:ro", .{keys_abs}), image,
+            "connect", "/work/in.hex",
+        });
+        var lines = std.mem.splitScalar(u8, out, '\n');
+        for (cases.items) |cs| {
+            const line = lines.next() orelse return error.OracleShort;
+            const libpq_verdict = if (std.mem.indexOfScalar(u8, line, '\t')) |t| (if (std.mem.startsWith(u8, line, "OK")) line else line[0..t]) else line;
+            const ci = try std.fmt.allocPrint(a, "{s} port={d} user=postgres dbname=template1 connect_timeout=10", .{ try expandRoot(a, cs, certs_abs, keys_abs), port });
+            const ours = try oursConnect(gpa, io, host_env.environment(), ci);
+            const ours_verdict = if (std.mem.startsWith(u8, ours, "OK")) ours else "ERR";
+            try recorded.print("{s}\t{x}\t{s}\n", .{ v.name, cs, libpq_verdict });
+            n += 1;
+            if (!std.mem.eql(u8, libpq_verdict, ours_verdict)) {
+                mismatches += 1;
+                const msg_hex = if (std.mem.startsWith(u8, line, "ERR\t")) line[4..] else "";
+                const msg = try a.alloc(u8, msg_hex.len / 2);
+                _ = std.fmt.hexToBytes(msg, msg_hex) catch {};
+                std.debug.print("FAIL: tls [{s}] {s}: libpq {s} ({s}), ours {s}\n", .{ v.name, cs, libpq_verdict, std.mem.trim(u8, msg, "\n"), ours });
+            }
+        }
+    }
+
+    // sslkeylogfile: one TLS 1.3 connection each; both files must hold the
+    // same NSS key-log labels, a line per secret. On the first variant's
+    // server again (the last one has ssl off).
+    {
+        gpa.free(try run(gpa, io, env, &.{ "podman", "exec", id, "sh", "-c", try std.fmt.allocPrint(a, "printf '%s' 'local all all trust\nhost postgres postgres 127.0.0.1/32 trust\nhost all all 127.0.0.1/32 trust\n' > {s}", .{hba_file}) }));
+        gpa.free(try adminQuery(gpa, io, port, "ALTER SYSTEM SET ssl = on"));
+        gpa.free(try adminQuery(gpa, io, port, "ALTER SYSTEM SET ssl_ca_file = ''"));
+        try reloadAndWait(gpa, io, port, "%m [%p] tls-keylog ");
+        const log_rel = work ++ "/keylog";
+        try std.Io.Dir.cwd().createDirPath(io, log_rel);
+        const log_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, log_rel, a);
+        for ([_][]const u8{ "libpq.keys", "ours.keys" }) |f| std.Io.Dir.cwd().deleteFile(io, try std.fmt.allocPrint(a, "{s}/{s}", .{ log_rel, f })) catch {};
+        const tmpl = "host=localhost sslmode=verify-full sslrootcert={s}/ca.pem port={d} user=postgres dbname=template1 sslkeylogfile={s}";
+        const theirs = try std.fmt.allocPrint(a, tmpl, .{ "/certs", port, "/log/libpq.keys" });
+        const in_hex = try std.fmt.allocPrint(a, "{x}\n", .{theirs});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work ++ "/in.hex", .data = in_hex });
+        const out = try run(a, io, env, &.{
+            "podman",  "run",          "--rm", "--network",                                              "host", "--security-opt",                                       "label=disable", "--entrypoint",                                    "/pgoracle",
+            "-v",      oracle_mount,   "-v",   try std.fmt.allocPrint(a, "{s}:/certs:ro", .{certs_abs}), "-v",   try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), "-v",            try std.fmt.allocPrint(a, "{s}:/log", .{log_abs}), image,
+            "connect", "/work/in.hex",
+        });
+        const ours_ci = try std.fmt.allocPrint(a, tmpl, .{ certs_abs, port, try std.fmt.allocPrint(a, "{s}/ours.keys", .{log_abs}) });
+        const ours = try oursConnect(gpa, io, host_env.environment(), ours_ci);
+        n += 1;
+        // The labels, sorted. OpenSSL also logs EXPORTER_SECRET, which
+        // tlsclient, like Go's crypto/tls, does not: it decrypts nothing.
+        const labels = struct {
+            fn of(al: std.mem.Allocator, text: []const u8) ![]const u8 {
+                var names: std.ArrayList([]const u8) = .empty;
+                var it = std.mem.splitScalar(u8, text, '\n');
+                while (it.next()) |line| if (std.mem.indexOfScalar(u8, line, ' ')) |sp| {
+                    if (!std.mem.eql(u8, line[0..sp], "EXPORTER_SECRET")) try names.append(al, line[0..sp]);
+                };
+                std.mem.sort([]const u8, names.items, {}, struct {
+                    fn lt(_: void, x: []const u8, y: []const u8) bool {
+                        return std.mem.lessThan(u8, x, y);
+                    }
+                }.lt);
+                var list: std.ArrayList(u8) = .empty;
+                for (names.items) |nm| {
+                    try list.appendSlice(al, nm);
+                    try list.append(al, ',');
+                }
+                return list.items;
+            }
+        };
+        const theirs_log = std.Io.Dir.cwd().readFileAlloc(io, log_rel ++ "/libpq.keys", a, .limited(1 << 16)) catch "";
+        const ours_log = std.Io.Dir.cwd().readFileAlloc(io, log_rel ++ "/ours.keys", a, .limited(1 << 16)) catch "";
+        const tl = try labels.of(a, theirs_log);
+        const ol = try labels.of(a, ours_log);
+        try recorded.print("keylog\t{x}\t{s}\n", .{ "sslkeylogfile", tl });
+        // Cancel over TLS (verify-full, protocol 3.2).
+        n += 1;
+        const tls_info = try std.fmt.allocPrint(a, "host=localhost port={d} user=postgres dbname=template1 sslmode=verify-full sslrootcert={s}/ca.pem max_protocol_version=3.2", .{ port, certs_abs });
+        if (!try cancelCheck(gpa, io, host_env.environment(), tls_info, "tls")) mismatches += 1;
+        n += 1;
+        if (!try waitCheck(gpa, io, host_env.environment(), tls_info, "tls")) mismatches += 1;
+        if (!std.mem.startsWith(u8, out, "OK") or !std.mem.startsWith(u8, ours, "OK") or tl.len == 0 or !std.mem.eql(u8, tl, ol)) {
+            mismatches += 1;
+            std.debug.print("FAIL: sslkeylogfile: libpq {s} [{s}], ours {s} [{s}]\n", .{ std.mem.trim(u8, out, "\n"), tl, ours, ol });
+        }
+    }
+    return .{ n, mismatches };
+}
+
+fn hostNameDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, oracle_mount: []const u8, recorded: *std.Io.Writer) !struct { usize, usize } {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const certs_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, tls_fixtures, a);
+    const work = work_dir ++ "/tls";
+    try std.Io.Dir.cwd().createDirPath(io, work);
+    const work_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, work, a);
+
+    const port, const id = try startTlsServer(a, io, env, certs_abs);
+    defer Server.kill(gpa, io, env, id);
+
+    var n: usize = 0;
+    var mismatches: usize = 0;
+    for (name_fixtures) |fx| {
+        // Present this leaf: copy it over current.*, reload, and wait until a new
+        // session sees the log_line_prefix changed in the same reload.
+        gpa.free(try run(gpa, io, env, &.{
+            "podman",                                                                                                                                                                                                                   "exec", id, "sh", "-c",
+            try std.fmt.allocPrint(a, "cp /tmp/certs/{s}.pem /tmp/certs/current.pem && cp /tmp/certs/{s}.key /tmp/certs/current.key && chown postgres:postgres /tmp/certs/current.* && chmod 600 /tmp/certs/current.key", .{ fx, fx }),
+        }));
+        const marker = try std.fmt.allocPrint(a, "%m [%p] {s} ", .{fx});
+        gpa.free(try adminQuery(gpa, io, port, try std.fmt.allocPrint(a, "ALTER SYSTEM SET log_line_prefix = '{s}'", .{marker})));
+        gpa.free(try adminQuery(gpa, io, port, "SELECT pg_reload_conf()"));
+        var seen = false;
+        for (0..100) |_| {
+            const v = try adminQuery(gpa, io, port, "SHOW log_line_prefix");
+            defer gpa.free(v);
+            if (std.mem.eql(u8, v, marker)) {
+                seen = true;
+                break;
+            }
+            try io.sleep(.fromMilliseconds(100), .awake);
+        }
+        if (!seen) return error.CertificateNotReloaded;
+
+        var inputs: std.Io.Writer.Allocating = .init(a);
+        for (name_hosts) |h| {
+            const ci = try std.fmt.allocPrint(a, "host='{s}' hostaddr=127.0.0.1 port={d} sslmode=verify-full sslrootcert=/certs/ca.pem user=postgres dbname=postgres connect_timeout=10", .{ h, port });
+            try inputs.writer.print("{x}\n", .{ci});
+        }
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work ++ "/in.hex", .data = inputs.written() });
+        const out = try run(a, io, env, &.{
+            "podman", "run",        "--rm", "--network",                                              "host", "--security-opt",                                       "label=disable", "--entrypoint", "/pgoracle",
+            "-v",     oracle_mount, "-v",   try std.fmt.allocPrint(a, "{s}:/certs:ro", .{certs_abs}), "-v",   try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), image,           "connect",      "/work/in.hex",
+        });
+        const der = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/{s}.der", .{ tls_fixtures, fx }), a, .limited(1 << 16));
+        var lines = std.mem.splitScalar(u8, out, '\n');
+        for (name_hosts) |h| {
+            const line = lines.next() orelse return error.OracleShort;
+            const libpq_ok = std.mem.startsWith(u8, line, "OK");
+            const ours_ok = if (pg.tlsname.verify(der, h)) |_| true else |_| false;
+            try recorded.print("{s}\t{x}\t{s}\n", .{ fx, h, if (libpq_ok) "OK" else "ERR" });
+            n += 1;
+            if (libpq_ok != ours_ok) {
+                mismatches += 1;
+                const msg_hex = if (std.mem.indexOfScalar(u8, line, '\t')) |t| line[t + 1 ..] else "";
+                const msg = try a.alloc(u8, msg_hex.len / 2);
+                _ = std.fmt.hexToBytes(msg, msg_hex) catch {};
+                std.debug.print("FAIL: verify-full {s} host {s}: libpq {s}, ours {s} ({s})\n", .{ fx, h, if (libpq_ok) "OK" else "ERR", if (ours_ok) "OK" else "ERR", std.mem.trim(u8, msg, "\n") });
+            }
+        }
+    }
+    return .{ n, mismatches };
+}
+
+// ── the query differential ──────────────────────────────────────────────────
+
+/// The script, one operation per line (`query_script.zig`). `{C}` is the
+/// connection string.
+fn queryScript(a: std.mem.Allocator, ci: []const u8) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(a);
+    const S = struct {
+        w: *std.Io.Writer,
+        fn c(self: @This(), info: []const u8) !void {
+            try self.w.print("C\t{x}\n", .{info});
+        }
+        fn q(self: @This(), sql: []const u8) !void {
+            try self.w.print("Q\t{x}\n", .{sql});
+        }
+        fn x(self: @This(), sql: []const u8, types: []const u8, values: []const ?[]const u8, formats: []const u8, rf: u8) !void {
+            try self.sendX("", sql, types, values, formats, rf);
+        }
+        /// PQsendQueryParams.
+        fn sx(self: @This(), sql: []const u8, types: []const u8, values: []const ?[]const u8, formats: []const u8, rf: u8) !void {
+            try self.sendX("S", sql, types, values, formats, rf);
+        }
+        fn sendX(self: @This(), prefix: []const u8, sql: []const u8, types: []const u8, values: []const ?[]const u8, formats: []const u8, rf: u8) !void {
+            try self.w.print("{s}X\t{x}\t{s}\t", .{ prefix, sql, types });
+            try vals(self.w, values);
+            try self.w.print("\t{s}\t{d}\n", .{ formats, rf });
+        }
+        fn p(self: @This(), name: []const u8, sql: []const u8, types: []const u8) !void {
+            try self.w.print("P\t{x}\t{x}\t{s}\n", .{ name, sql, types });
+        }
+        fn e(self: @This(), name: []const u8, values: []const ?[]const u8, formats: []const u8, rf: u8) !void {
+            try self.sendE("", name, values, formats, rf);
+        }
+        /// PQsendQueryPrepared.
+        fn se(self: @This(), name: []const u8, values: []const ?[]const u8, formats: []const u8, rf: u8) !void {
+            try self.sendE("S", name, values, formats, rf);
+        }
+        fn sendE(self: @This(), prefix: []const u8, name: []const u8, values: []const ?[]const u8, formats: []const u8, rf: u8) !void {
+            try self.w.print("{s}E\t{x}\t", .{ prefix, name });
+            try vals(self.w, values);
+            try self.w.print("\t{s}\t{d}\n", .{ formats, rf });
+        }
+        fn op(self: @This(), kind: []const u8, name: []const u8) !void {
+            try self.w.print("{s}\t{x}\n", .{ kind, name });
+        }
+        /// PQsendQuery.
+        fn sq(self: @This(), sql: []const u8) !void {
+            try self.w.print("SQ\t{x}\n", .{sql});
+        }
+        /// PQsendPrepare.
+        fn sp(self: @This(), name: []const u8, sql: []const u8, types: []const u8) !void {
+            try self.w.print("SP\t{x}\t{x}\t{s}\n", .{ name, sql, types });
+        }
+        /// An operation without arguments (G, PE, PX, PS, PSS, PF, FL),
+        /// `n` times.
+        fn k(self: @This(), kind: []const u8, n: usize) !void {
+            for (0..n) |_| try self.w.print("{s}\n", .{kind});
+        }
+        fn vals(w2: *std.Io.Writer, values: []const ?[]const u8) !void {
+            if (values.len == 0) return w2.writeAll("-");
+            for (values, 0..) |v, i| {
+                if (i != 0) try w2.writeByte(',');
+                if (v) |b| try w2.print("{x}", .{b}) else try w2.writeByte('~');
+            }
+        }
+    };
+    const s: S = .{ .w = &w.writer };
+    try s.c(ci);
+    // The simple protocol.
+    try s.q("SELECT 1 AS one, 'x'::text AS t, NULL::int AS n");
+    try s.q("");
+    try s.q("  ;  ");
+    try s.q("SELECT 1; SELECT 2 AS two");
+    try s.q("SELECT 1/0");
+    try s.q("SELECT 1; SELECT 1/0; SELECT 3");
+    try s.q("SELECT 'x'::int");
+    try s.q("SELECT * FROM no_such_table");
+    try s.q("SELEC 1");
+    try s.q("DROP TABLE IF EXISTS pgq_t, pgq_u");
+    try s.q("CREATE TABLE pgq_t (a int, b text, c bytea)");
+    try s.q("CREATE TABLE pgq_u (a int PRIMARY KEY)");
+    try s.q("INSERT INTO pgq_t VALUES (1, 'a', '\\x00ff'), (2, NULL, NULL)");
+    try s.q("INSERT INTO pgq_u VALUES (1), (1)");
+    try s.q("INSERT INTO pgq_t (a) VALUES ('q')");
+    try s.q("UPDATE pgq_t SET b = 'z' WHERE a = 2");
+    try s.q("SELECT * FROM pgq_t ORDER BY a");
+    try s.q("SELECT a FROM pgq_t WHERE false");
+    try s.q("DELETE FROM pgq_t WHERE a = 1");
+    try s.q("VALUES (1), (2)");
+    try s.q("SELECT 'a' AS \"Mixed\", 2 AS \"x\"\"y\", 3");
+    try s.q("SELECT E'\\\\x00'::bytea, 'ünï'::text, 1.5::numeric(4,2), '2026-11-30'::date, true, NULL");
+    try s.q("SELECT generate_series(1, 500)");
+    try s.q("SELECT repeat('x', 300000)");
+    try s.q("SELECT pg_sleep(0)");
+    try s.q("BEGIN");
+    try s.q("SELECT 1/0");
+    try s.q("SELECT 1");
+    try s.q("ROLLBACK");
+    try s.q("DO $$BEGIN RAISE NOTICE 'hello'; RAISE WARNING 'careful' USING HINT = 'h', DETAIL = 'd'; END$$");
+    try s.q("LISTEN pgq_ch; NOTIFY pgq_ch, 'payload'; NOTIFY pgq_ch");
+    try s.q("UNLISTEN *");
+    try s.q("SET application_name = 'pgq-x'");
+    try s.q("SET DateStyle = 'German, DMY'");
+    try s.q("SELECT '2026-11-30'::date");
+    try s.q("RESET DateStyle");
+    // The extended protocol.
+    try s.x("SELECT $1::int + $2", "23,23", &.{ "1", "2" }, "-", 0);
+    try s.x("SELECT $1::bytea", "-", &.{"\x00\xff\x01"}, "1", 1);
+    try s.x("SELECT $1", "-", &.{"x"}, "-", 0);
+    try s.x("SELECT $1::int", "-", &.{null}, "-", 0);
+    try s.x("SELECT 1; SELECT 2", "-", &.{}, "-", 0);
+    try s.x("SELECT * FROM pgq_t WHERE a = $1", "23", &.{"2"}, "-", 0);
+    try s.x("SELECT $1, $2", "-", &.{"1"}, "-", 0);
+    try s.x("SELECT 1::int8, 'abc'::text, 1.5::float8", "-", &.{}, "-", 1);
+    try s.x("", "-", &.{}, "-", 0);
+    try s.x("INSERT INTO pgq_t VALUES ($1, $2, $3)", "23,25,17", &.{ "7", null, "\\x01" }, "-", 0);
+    try s.x("SELECT $1::int", "-", &.{"\x00\x00\x00\x2a"}, "1", 0);
+    try s.x("SELECT $1::int", "-", &.{"\x00\x2a"}, "1", 0);
+    try s.p("s1", "SELECT $1::int * 2 AS doubled", "23");
+    try s.e("s1", &.{"21"}, "-", 0);
+    try s.e("s1", &.{"21"}, "-", 1);
+    try s.op("DS", "s1");
+    try s.p("s1", "SELECT 1", "-");
+    try s.op("CS", "s1");
+    try s.e("s1", &.{"21"}, "-", 0);
+    try s.op("DS", "nope");
+    try s.p("s2", "INSERT INTO pgq_t (a, b) VALUES ($1, $2)", "-");
+    try s.op("DS", "s2");
+    try s.e("s2", &.{ "9", "nine" }, "-", 0);
+    try s.p("", "SELECT $1::text || 'y'", "-");
+    try s.e("", &.{"x"}, "-", 0);
+    try s.q("BEGIN");
+    try s.q("DECLARE pgq_c CURSOR FOR SELECT 1 AS a, 'b'::text AS b");
+    try s.op("DP", "pgq_c");
+    try s.op("CP", "pgq_c");
+    try s.op("DP", "pgq_c");
+    try s.q("COMMIT");
+    try s.q("DROP TABLE pgq_t, pgq_u");
+    try asyncScript(s);
+    try errorTextScript(s);
+    // A FATAL error ends the connection behind its result.
+    try s.c(ci);
+    try s.q("SELECT pg_terminate_backend(pg_backend_pid())");
+    // COPY pauses the connection (the COPY calls come in phase 2): last.
+    try s.c(ci);
+    try s.q("COPY (SELECT 1, 2) TO STDOUT");
+    return w.written();
+}
+
+/// Error and notice texts (PQresultErrorMessage, PQresultVerboseErrorMessage,
+/// PQerrorMessage) under each verbosity and context setting.
+fn errorTextScript(s: anytype) !void {
+    const wide_line = "SELECT '" ++ "\u{4e2d}\u{6587}" ++ "' FRM t";
+    const long_tail: [80]u8 = @splat('a');
+    try s.q("DROP TABLE IF EXISTS pgq_e");
+    try s.q("CREATE TABLE pgq_e (a int CONSTRAINT pgq_e_a UNIQUE, b int CHECK (b > 0))");
+    for ([_][2]u8{ .{ 1, 1 }, .{ 0, 1 }, .{ 2, 2 }, .{ 3, 1 }, .{ 1, 0 }, .{ 2, 0 }, .{ 0, 2 } }) |v| {
+        try s.w.print("V\t{d}\t{d}\n", .{ v[0], v[1] });
+        try s.q("SELECT 1 FRM t");
+        try s.q("SELECT 1,\r\n  2,\n\t3 FRM t");
+        try s.q("SELECT 'é', 'ü', x FROM (SELECT 1) AS q");
+        try s.q(wide_line);
+        try s.q("SELECT 1/0");
+        try s.q("INSERT INTO pgq_e VALUES (1, 1), (1, 1)");
+        try s.q("INSERT INTO pgq_e VALUES (2, -1)");
+        try s.q("DO $$BEGIN PERFORM 1 FROM nope; END$$");
+        try s.q("DO $$BEGIN RAISE NOTICE 'n' USING HINT = 'h'; RAISE EXCEPTION 'boom' USING DETAIL = 'd', HINT = 'hh'; END$$");
+        try s.x("SELECT $1::int FRM t", "-", &.{"1"}, "-", 0);
+        try s.p("pgq_bad", "SELECT 1 FRM t", "-");
+    }
+    try s.w.writeAll("V\t1\t1\n");
+    // Long lines cut on the right, and on both sides.
+    try s.q("SELECT nope1, " ++ long_tail);
+    try s.q("SELECT " ++ long_tail ++ ", nope2 FROM (SELECT 1) AS q, " ++ long_tail ++ " AS b");
+    try s.q("SELECT " ++ long_tail ++ " " ++ long_tail ++ " FRM t");
+    // A position past a line break that ends the query, and on line 1 of many.
+    try s.q("SELECT\n1 FRM\n");
+    try s.q("SELECT x\nFROM (SELECT 1) AS q\n-- c\n");
+    // A single-byte client encoding counts bytes.
+    try s.q("SET client_encoding = 'LATIN1'");
+    try s.q("SELECT '\xe9\xe9', y FROM (SELECT 1) AS q");
+    try s.q("RESET client_encoding");
+    // Asynchronous and pipelined errors carry their texts too.
+    try s.sq("SELECT 1; SELECT 1 FRM t");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 3);
+    try s.k("PE", 1);
+    try s.sx("SELECT 1 FRM t", "-", &.{}, "-", 0);
+    try s.sx("SELECT 2", "-", &.{}, "-", 0);
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 5);
+    try s.k("PX", 1);
+    // An error outside pipeline mode, then a sync alone: its result carries
+    // that error's text (a sync does not start a command cycle).
+    try s.q("SELECT 1/0");
+    try s.k("PE", 1);
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.k("PX", 1);
+    try s.q("DROP TABLE pgq_e");
+}
+
+/// PQsend… with PQgetResult, and pipeline mode.
+fn asyncScript(s: anytype) !void {
+    // Results one at a time, then nulls.
+    try s.k("G", 1);
+    try s.sq("SELECT 1 AS a; SELECT 2 AS b; SET application_name = 'pgq-a'");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 5);
+    // One command at a time outside pipeline mode.
+    try s.sq("SELECT 1");
+    try s.w.writeAll("W\t200\n");
+    try s.sq("SELECT 2");
+    try s.w.writeAll("W\t200\n");
+    try s.sx("SELECT 3", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("PE", 1);
+    try s.k("PX", 1);
+    try s.k("G", 3);
+    try s.sq("SELECT 1; SELECT 1/0; SELECT 3");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 4);
+    // PQexec drops the results not taken.
+    try s.sq("SELECT 'dropped'; SELECT 'dropped too'");
+    try s.w.writeAll("W\t200\n");
+    try s.q("SELECT 'exec'");
+    try s.k("G", 1);
+    try s.sq("SELECT 'half taken'; SELECT 'not taken'");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 1);
+    try s.q("SELECT 'exec again'");
+    try s.sq("DO $$BEGIN RAISE NOTICE 'async notice'; END$$; LISTEN pgq_a; NOTIFY pgq_a, 'async'");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 4);
+    try s.q("UNLISTEN *");
+    // The extended calls, sent.
+    try s.sx("SELECT $1::int * 3 AS t", "-", &.{"5"}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.sp("as1", "SELECT $1::text || '!' AS bang", "25");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.se("as1", &.{"x"}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.op("SDS", "as1");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.op("SCS", "as1");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.op("SDS", "as1");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.q("BEGIN");
+    try s.q("DECLARE pgq_ac CURSOR FOR SELECT 1 AS one");
+    try s.op("SDP", "pgq_ac");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.op("SCP", "pgq_ac");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.q("COMMIT");
+    try s.sx("SELECT 1; SELECT 2", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.sx("", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    // A pipeline: one result and a null per command, no null after a sync.
+    try s.q("DROP TABLE IF EXISTS pgq_p");
+    try s.k("PE", 2);
+    try s.sq("SELECT 'simple is refused'");
+    try s.w.writeAll("W\t200\n");
+    try s.q("SELECT 'exec is refused'");
+    try s.sx("CREATE TABLE pgq_p (a int UNIQUE DEFERRABLE INITIALLY DEFERRED)", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("INSERT INTO pgq_p VALUES ($1)", "-", &.{"1"}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sp("ps1", "SELECT a FROM pgq_p WHERE a = $1", "23");
+    try s.w.writeAll("W\t200\n");
+    try s.se("ps1", &.{"1"}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.op("SDS", "ps1");
+    try s.w.writeAll("W\t200\n");
+    try s.k("PX", 1);
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 12);
+    try s.k("PX", 1);
+    // An error aborts the commands up to the sync point; the next pipeline
+    // recovers.
+    try s.k("PE", 1);
+    try s.sx("SELECT 1", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("SELECT 1/0", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("SELECT 2", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sp("ps2", "SELECT 3", "-");
+    try s.w.writeAll("W\t200\n");
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("SELECT 4", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("PSS", 1);
+    try s.k("FL", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 14);
+    try s.k("PX", 1);
+    // A deferred constraint fails at the sync point (the implicit commit).
+    try s.k("PE", 1);
+    try s.sx("INSERT INTO pgq_p VALUES ($1)", "-", &.{"2"}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("INSERT INTO pgq_p VALUES ($1)", "-", &.{"2"}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 6);
+    // A command sent into an aborted pipeline whose results are all taken.
+    try s.sx("SELECT 'before'", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("SELECT 1/0", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("PF", 1);
+    try s.k("FL", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 4);
+    try s.sx("SELECT 'after the error'", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    // An explicit transaction across a pipeline, failed and rolled back.
+    try s.q("SELECT 'still in pipeline mode'");
+    try s.sx("BEGIN", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("INSERT INTO pgq_p VALUES ($1)", "-", &.{"9"}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("SELECT 1/0", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.sx("COMMIT", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 9);
+    try s.sx("ROLLBACK", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 4);
+    try s.k("PX", 2);
+    try s.q("SELECT count(*) FROM pgq_p");
+    // Outside pipeline mode a sync point is refused, a flush request is not.
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("PSS", 1);
+    try s.k("PF", 1);
+    try s.k("G", 1);
+    try s.sq("SELECT 'busy'");
+    try s.w.writeAll("W\t200\n");
+    try s.k("PX", 1);
+    try s.k("PF", 1);
+    try s.k("G", 2);
+    try s.q("DROP TABLE pgq_p");
+}
+
+/// The summary's view of a `pg.query.Result`.
+const OursResult = struct {
+    r: ?*const pg.query.Result,
+
+    pub fn status(x: OursResult) []const u8 {
+        const r = x.r orelse return "NULL";
+        return r.status.name();
+    }
+    pub fn nfields(x: OursResult) usize {
+        return if (x.r) |r| r.fields.len else 0;
+    }
+    pub fn ntuples(x: OursResult) usize {
+        return if (x.r) |r| r.ntuples else 0;
+    }
+    pub fn fieldName(x: OursResult, i: usize) []const u8 {
+        return x.r.?.fields[i].name;
+    }
+    pub fn fieldType(x: OursResult, i: usize) u32 {
+        return x.r.?.fields[i].type_oid;
+    }
+    pub fn fieldSize(x: OursResult, i: usize) i32 {
+        return x.r.?.fields[i].type_size;
+    }
+    pub fn fieldMod(x: OursResult, i: usize) i32 {
+        return x.r.?.fields[i].type_modifier;
+    }
+    pub fn fieldFormat(x: OursResult, i: usize) u32 {
+        return @backingInt(x.r.?.fields[i].format);
+    }
+    pub fn fieldTable(x: OursResult, i: usize) u32 {
+        return x.r.?.fields[i].table_oid;
+    }
+    pub fn fieldColumn(x: OursResult, i: usize) i32 {
+        return x.r.?.fields[i].column;
+    }
+    pub fn nparams(x: OursResult) usize {
+        return if (x.r) |r| r.param_types.len else 0;
+    }
+    pub fn paramType(x: OursResult, i: usize) u32 {
+        return x.r.?.param_types[i];
+    }
+    pub fn value(x: OursResult, row: usize, col: usize) ?[]const u8 {
+        return x.r.?.value(row, col);
+    }
+    pub fn cmdStatus(x: OursResult) []const u8 {
+        return if (x.r) |r| r.command_status else "";
+    }
+    pub fn cmdTuples(x: OursResult) []const u8 {
+        return if (x.r) |r| r.commandTuples() else "";
+    }
+    pub fn oid(x: OursResult) u32 {
+        return if (x.r) |r| r.oidValue() else 0;
+    }
+    pub fn errorField(x: OursResult, code: u8) ?[]const u8 {
+        return if (x.r) |r| r.errorField(code) else null;
+    }
+    pub fn errorMessage(x: OursResult) []const u8 {
+        return if (x.r) |r| r.error_message else "";
+    }
+    pub fn verboseMessage(x: OursResult, a: std.mem.Allocator) ![]const u8 {
+        return x.r.?.verboseErrorMessage(a, .verbose, .always);
+    }
+};
+
+const OurNotices = struct {
+    a: std.mem.Allocator,
+    list: std.ArrayList([]const u8) = .empty,
+
+    fn handle(ctx: ?*anyopaque, n: *const pg.query.Result) void {
+        const self: *OurNotices = @ptrCast(@alignCast(ctx.?));
+        const line = std.fmt.allocPrint(self.a, "{s}:{s}:{x}:{x}", .{ n.errorField('V') orelse "", n.errorField('C') orelse "", n.errorField('M') orelse "", n.error_message }) catch return;
+        self.list.append(self.a, line) catch {};
+    }
+};
+
+/// The script through this module, in the oracle's output form.
+fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io.Writer) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ops = try script.parse(a, text);
+    var notices: OurNotices = .{ .a = a };
+    var conn: ?*pg.conn.Conn = null;
+    defer if (conn) |c| c.close();
+    for (ops) |op| {
+        notices.list.clearRetainingCapacity();
+        // The calls libpq answers with 1 or 0 print OK or FAIL.
+        const done: ?anyerror!void = switch (op) {
+            .send => |req| sendRequest(a, conn.?, req.*),
+            .pipeline_enter => conn.?.enterPipelineMode(),
+            .pipeline_exit => conn.?.exitPipelineMode(),
+            .pipeline_sync => conn.?.pipelineSync(),
+            .send_pipeline_sync => conn.?.sendPipelineSync(),
+            .flush_request => conn.?.sendFlushRequest(),
+            .flush => conn.?.flush(),
+            .wait => |ms| io.sleep(.fromMilliseconds(ms), .awake),
+            .error_settings => |x| blk: {
+                _ = conn.?.setErrorVerbosity(switch (x.verbosity) {
+                    0 => .terse,
+                    1 => .default,
+                    2 => .verbose,
+                    3 => .sqlstate,
+                });
+                _ = conn.?.setErrorContextVisibility(switch (x.context) {
+                    0 => .never,
+                    1 => .errors,
+                    else => .always,
+                });
+                break :blk {};
+            },
+            else => null,
+        };
+        if (done) |d| {
+            try out.writeAll(if (d) |_| "OK" else |_| "FAIL");
+            try oursTrailer(a, gpa, conn.?, &notices, false, out);
+            continue;
+        }
+        if (op == .get_result) {
+            var res = conn.?.getResult() catch |e| {
+                try out.print("ERROR-{s} nf=0 nt=0 f= p= v= cmd= tup= oid=0 e=", .{@errorName(e)});
+                try oursTrailer(a, gpa, conn.?, &notices, false, out);
+                continue;
+            };
+            defer if (res) |*r| r.deinit();
+            const view: OursResult = .{ .r = if (res) |*r| r else null };
+            try script.summary(out, a, view);
+            try oursTrailer(a, gpa, conn.?, &notices, res != null and script.showsConnError(view), out);
+            continue;
+        }
+        var res: anyerror!pg.query.Result = switch (op) {
+            .connect => |ci| {
+                if (conn) |c| c.close();
+                conn = null;
+                var p = try pg.conninfo.parse(gpa, ci);
+                defer p.deinit();
+                var r = try pg.config.resolve(gpa, &p, .none, null);
+                defer r.deinit();
+                conn = pg.conn.connect(gpa, io, &r, .{ .notice_handler = .{ .ctx = &notices, .handle = OurNotices.handle }, .wide_char = wideChar }, null) catch |e| {
+                    try out.print("CONNECT-FAILED {s}\n", .{@errorName(e)});
+                    return;
+                };
+                try out.writeAll("CONNECTED\n");
+                continue;
+            },
+            .query => |sql| conn.?.exec(sql),
+            .exec_params => |x| conn.?.execParams(x.sql, .{ .types = x.types, .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
+            .prepare => |x| conn.?.prepare(x.name, x.sql, x.types),
+            .exec_prepared => |x| conn.?.execPrepared(x.name, .{ .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
+            .describe_prepared => |n| conn.?.describePrepared(n),
+            .describe_portal => |n| conn.?.describePortal(n),
+            .close_prepared => |n| conn.?.closePrepared(n),
+            .close_portal => |n| conn.?.closePortal(n),
+            else => unreachable,
+        };
+        defer if (res) |*r| r.deinit() else |_| {};
+        var conn_error = false;
+        if (res) |*r| {
+            try script.summary(out, a, OursResult{ .r = r });
+            conn_error = script.showsConnError(OursResult{ .r = r });
+        } else |e| if (e == error.NotAllowedInPipelineMode) {
+            // libpq's PQexec answers NULL.
+            try script.summary(out, a, OursResult{ .r = null });
+        } else {
+            // libpq answers a dead connection with a NULL-less error result;
+            // print what we got so a difference shows.
+            try out.print("ERROR-{s} nf=0 nt=0 f= p= v= cmd= tup= oid=0 e=", .{@errorName(e)});
+        }
+        try oursTrailer(a, gpa, conn.?, &notices, conn_error, out);
+    }
+}
+
+fn sendRequest(a: std.mem.Allocator, c: *pg.conn.Conn, op: script.Op) !void {
+    return switch (op) {
+        .query => |sql| c.sendQuery(sql),
+        .exec_params => |x| c.sendQueryParams(x.sql, .{ .types = x.types, .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
+        .prepare => |x| c.sendPrepare(x.name, x.sql, x.types),
+        .exec_prepared => |x| c.sendQueryPrepared(x.name, .{ .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
+        .describe_prepared => |n| c.sendDescribePrepared(n),
+        .describe_portal => |n| c.sendDescribePortal(n),
+        .close_prepared => |n| c.sendClosePrepared(n),
+        .close_portal => |n| c.sendClosePortal(n),
+        else => unreachable,
+    };
+}
+
+/// libpq's wide characters (from Unicode data, which this tool may use: it
+/// is not shipped).
+fn wideChar(cp: u21) bool {
+    return switch (unitext.eastAsianWidth(cp)) {
+        .w, .f => true,
+        else => false,
+    };
+}
+
+fn oursTrailer(a: std.mem.Allocator, gpa: std.mem.Allocator, c: *pg.conn.Conn, notices: *const OurNotices, conn_error: bool, out: *std.Io.Writer) !void {
+    var notifies: std.ArrayList([]const u8) = .empty;
+    while (try c.nextNotification()) |n0| {
+        var n = n0;
+        defer n.deinit(gpa);
+        try notifies.append(a, try std.fmt.allocPrint(a, "{x}:{x}", .{ n.channel, n.payload }));
+    }
+    const tx: u8 = switch (c.transactionStatus()) {
+        .idle => 'I',
+        .active => 'A',
+        .in_transaction => 'T',
+        .in_error => 'E',
+        .unknown => 'U',
+    };
+    var params: [script.watched_parameters.len]?[]const u8 = undefined;
+    for (script.watched_parameters, &params) |name, *pp| pp.* = c.parameter(name);
+    try script.trailer(out, notices.list.items, notifies.items, tx, @backingInt(c.pipelineStatus()), &params, if (conn_error) c.errorMessage() else null);
+}
+
+fn wireFormats(a: std.mem.Allocator, f: []const u16) ![]pg.wire.Format {
+    const out = try a.alloc(pg.wire.Format, f.len);
+    for (f, out) |x, *y| y.* = @fromBackingInt(x);
+    return out;
+}
+
+fn queryDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, oracle_mount: []const u8, recorded: *std.Io.Writer) !struct { usize, usize } {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var server = try Server.start(gpa, io, env, .trust);
+    defer server.stop(gpa, io, env);
+    const ci = try std.fmt.allocPrint(a, "host=127.0.0.1 port={d} user=postgres dbname=postgres sslmode=disable application_name=pgq", .{server.port});
+    const text = try queryScript(a, ci);
+    const work = work_dir ++ "/query";
+    try std.Io.Dir.cwd().createDirPath(io, work);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work ++ "/script.txt", .data = text });
+    const work_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, work, a);
+    const theirs = try run(a, io, env, &.{
+        "podman", "run",        "--rm", "--network",                                            "host", "--security-opt", "label=disable",    "--entrypoint", "/pgoracle",
+        "-v",     oracle_mount, "-v",   try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), image,  "exec",           "/work/script.txt",
+    });
+    var ours: std.Io.Writer.Allocating = .init(a);
+    try oursScript(gpa, io, text, &ours.writer);
+    try recorded.writeAll(theirs);
+    var tl = std.mem.splitScalar(u8, theirs, '\n');
+    var ol = std.mem.splitScalar(u8, ours.written(), '\n');
+    var ops = std.mem.splitScalar(u8, text, '\n');
+    var n: usize = 0;
+    var mismatches: usize = 0;
+    while (tl.next()) |t| {
+        const o = ol.next() orelse "";
+        const op = ops.next() orelse "";
+        if (t.len == 0 and o.len == 0) continue;
+        n += 1;
+        if (!std.mem.eql(u8, t, o)) {
+            mismatches += 1;
+            if (mismatches <= 12) std.debug.print("FAIL: query op {s}\n  libpq {s}\n  ours  {s}\n", .{ op[0..@min(op.len, 160)], t[0..@min(t.len, 600)], o[0..@min(o.len, 600)] });
+        }
+    }
+    if (ol.next()) |extra| if (extra.len != 0) {
+        mismatches += 1;
+        std.debug.print("FAIL: ours printed more lines than libpq\n", .{});
+    };
+    // Cancel, protocol 3.0 (a 4-byte key) and 3.2 (32 bytes).
+    for ([_][2][]const u8{ .{ "", "3.0" }, .{ " max_protocol_version=3.2", "3.2" } }) |v| {
+        n += 1;
+        if (!try cancelCheck(gpa, io, .none, try std.fmt.allocPrint(a, "{s}{s}", .{ ci, v[0] }), v[1])) mismatches += 1;
+    }
+    n += 1;
+    if (!try waitCheck(gpa, io, .none, ci, "tcp")) mismatches += 1;
+    return .{ n, mismatches };
+}
+
+// ── target_session_attrs: a primary, its hot standby, a read-only primary ────
+
+/// A hot standby of the primary on `primary_port`: a base backup with
+/// standby.signal (`pg_basebackup -R`), run as the image's postgres user.
+fn startStandby(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, primary_port: u16) !struct { u16, []const u8 } {
+    const port = try Server.freePort(io);
+    const start = try std.fmt.allocPrint(a, "mkdir -p /tmp/sb && chown postgres /tmp/sb && chmod 700 /tmp/sb && " ++
+        "gosu postgres pg_basebackup -h 127.0.0.1 -p {d} -U postgres -D /tmp/sb -R -X stream && " ++
+        "exec gosu postgres postgres -D /tmp/sb -c port={d} -c listen_addresses=127.0.0.1", .{ primary_port, port });
+    const raw_id = try run(a, io, env, &.{ "podman", "run", "-d", "--rm", "--network", "host", "--entrypoint", "sh", image, "-c", start });
+    const id = std.mem.trim(u8, raw_id, " \n");
+    errdefer Server.kill(a, io, env, id);
+    for (0..300) |_| {
+        if (Server.ready(a, io, port)) return .{ port, id };
+        try io.sleep(.fromMilliseconds(200), .awake);
+    }
+    return error.StandbyNotReady;
+}
+
+const target_attrs = [_][]const u8{ "any", "read-write", "read-only", "primary", "standby", "prefer-standby" };
+/// P: primary, S: its standby, R: a primary whose sessions are read-only.
+const target_hosts = [_][]const u8{ "P", "S", "R", "PS", "SP", "RP", "PR", "SR", "RS", "RSP", "PP" };
+
+fn targetDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, oracle_mount: []const u8, recorded: *std.Io.Writer) !struct { usize, usize } {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var primary = try Server.start(gpa, io, env, .trust);
+    defer primary.stop(gpa, io, env);
+    var ro = try Server.start(gpa, io, env, .trust);
+    defer ro.stop(gpa, io, env);
+    a.free(try adminQuery(a, io, ro.port, "ALTER SYSTEM SET default_transaction_read_only = on"));
+    a.free(try adminQuery(a, io, ro.port, "SELECT pg_reload_conf()"));
+    for (0..100) |_| {
+        const v = try adminQuery(a, io, ro.port, "SHOW default_transaction_read_only");
+        if (std.mem.eql(u8, v, "on")) break;
+        try io.sleep(.fromMilliseconds(100), .awake);
+    } else return error.ConfigurationNotReloaded;
+    const standby_port, const standby_id = try startStandby(a, io, env, primary.port);
+    defer Server.kill(gpa, io, env, standby_id);
+
+    var cases: std.ArrayList([]const u8) = .empty;
+    for (target_hosts) |hosts| for (target_attrs) |attrs| {
+        var hl: std.ArrayList(u8) = .empty;
+        var pl: std.ArrayList(u8) = .empty;
+        for (hosts, 0..) |h, i| {
+            if (i != 0) {
+                try hl.append(a, ',');
+                try pl.append(a, ',');
+            }
+            try hl.appendSlice(a, "127.0.0.1");
+            try pl.print(a, "{d}", .{switch (h) {
+                'P' => primary.port,
+                'S' => standby_port,
+                else => ro.port,
+            }});
+        }
+        try cases.append(a, try std.fmt.allocPrint(a, "host={s} port={s} user=postgres dbname=postgres sslmode=disable connect_timeout=10 target_session_attrs={s}", .{ hl.items, pl.items, attrs }));
+    };
+    var inputs: std.Io.Writer.Allocating = .init(a);
+    for (cases.items) |ci| try inputs.writer.print("{x}\n", .{ci});
+    const work = work_dir ++ "/target";
+    try std.Io.Dir.cwd().createDirPath(io, work);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work ++ "/in.hex", .data = inputs.written() });
+    const work_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, work, a);
+    const out = try run(a, io, env, &.{
+        "podman", "run",        "--rm", "--network",                                            "host", "--security-opt", "label=disable", "--entrypoint", "/pgoracle",
+        "-v",     oracle_mount, "-v",   try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), image,  "target",         "/work/in.hex",
+    });
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    var n: usize = 0;
+    var mismatches: usize = 0;
+    var case_i: usize = 0;
+    for (target_hosts) |hosts| for (target_attrs) |attrs| {
+        const ci = cases.items[case_i];
+        case_i += 1;
+        const line = lines.next() orelse return error.OracleShort;
+        // The port as the role it plays, so the record does not depend on
+        // which free ports this run got.
+        const role = struct {
+            fn of(p: []const u8, pp: u16, sp: u16, rp: u16) []const u8 {
+                const v = std.fmt.parseInt(u16, p, 10) catch return "?";
+                return if (v == pp) "P" else if (v == sp) "S" else if (v == rp) "R" else "?";
+            }
+        };
+        const libpq = if (std.mem.startsWith(u8, line, "OK\t")) role.of(line[3..], primary.port, standby_port, ro.port) else "ERR";
+        const ours: []const u8 = blk: {
+            var p = try pg.conninfo.parse(gpa, ci);
+            defer p.deinit();
+            var r = try pg.config.resolve(gpa, &p, .none, null);
+            defer r.deinit();
+            const c = pg.conn.connect(gpa, io, &r, .{}, null) catch break :blk "ERR";
+            defer c.close();
+            break :blk role.of(r.hosts[c.host_index].port.?, primary.port, standby_port, ro.port);
+        };
+        try recorded.print("{s}\t{s}\t{s}\n", .{ hosts, attrs, libpq });
+        n += 1;
+        if (!std.mem.eql(u8, libpq, ours)) {
+            mismatches += 1;
+            std.debug.print("FAIL: target_session_attrs={s} hosts={s}: libpq {s}, ours {s}\n", .{ attrs, hosts, libpq, ours });
+        }
+    };
+    return .{ n, mismatches };
+}
+
+// ── cancel, live ────────────────────────────────────────────────────────────
+
+/// A long query on one thread, our cancel from this one: PostgreSQL must end
+/// the query with SQLSTATE 57014 (query_canceled) well before it would end.
+/// Returns whether it did; prints why not.
+/// What libpq leaves to the caller's select loop, live: a NOTIFY from another
+/// session waited for (`waitNotification`), the wait bounded when none comes,
+/// and a slow query polled with `isBusy` + `consumeInput`.
+fn waitCheck(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, info: []const u8, label: []const u8) !bool {
+    var p = try pg.conninfo.parse(gpa, info);
+    defer p.deinit();
+    var r = try pg.config.resolve(gpa, &p, env, null);
+    defer r.deinit();
+    const options: pg.conn.Options = .{ .env = env, .system_roots = &system_roots };
+    const listener = try pg.conn.connect(gpa, io, &r, options, null);
+    defer listener.close();
+    const sender = try pg.conn.connect(gpa, io, &r, options, null);
+    defer sender.close();
+    var res = try listener.exec("LISTEN pgq_wait");
+    res.deinit();
+    const Later = struct {
+        fn send(c: *pg.conn.Conn, io2: std.Io) void {
+            io2.sleep(.fromMilliseconds(300), .awake) catch return;
+            var x = c.exec("NOTIFY pgq_wait, 'later'") catch return;
+            x.deinit();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Later.send, .{ sender, io });
+    const started = std.Io.Clock.awake.now(io);
+    var got = listener.waitNotification(.fromSeconds(10)) catch |e| {
+        t.join();
+        std.debug.print("FAIL: wait [{s}]: {s}\n", .{ label, @errorName(e) });
+        return false;
+    };
+    t.join();
+    const waited = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    defer if (got) |*n| n.deinit(gpa);
+    const notified = if (got) |n| std.mem.eql(u8, n.payload, "later") and n.pid != 0 else false;
+    // Nothing more comes: the bound holds.
+    const quiet_start = std.Io.Clock.awake.now(io);
+    const none = (try listener.waitNotification(.fromMilliseconds(200))) == null;
+    const quiet = quiet_start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    // A slow query: busy until its reply, then taken without waiting.
+    try listener.sendQuery("SELECT pg_sleep(0.3), 'slept'");
+    var polls: usize = 0;
+    while (try listener.isBusy()) : (polls += 1) try listener.consumeInput(.fromMilliseconds(50));
+    var slow = (try listener.getResult()) orelse return false;
+    defer slow.deinit();
+    const slept = slow.status == .tuples_ok and std.mem.eql(u8, slow.value(0, 1) orelse "", "slept");
+    const end = (try listener.getResult()) == null;
+    const ok = notified and waited >= 250 and none and quiet >= 150 and quiet < 2000 and slept and end and polls >= 2;
+    if (!ok) std.debug.print("FAIL: wait [{s}]: notified {} after {d} ms, none {} in {d} ms, slow query {} after {d} polls, end {}\n", .{ label, notified, waited, none, quiet, slept, polls, end });
+    std.debug.print("interop-pg: wait [{s}]: NOTIFY after {d} ms, quiet {d} ms, {d} polls\n", .{ label, waited, quiet, polls });
+    return ok;
+}
+
+fn cancelCheck(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, info: []const u8, label: []const u8) !bool {
+    var p = try pg.conninfo.parse(gpa, info);
+    defer p.deinit();
+    var r = try pg.config.resolve(gpa, &p, env, null);
+    defer r.deinit();
+    const options: pg.conn.Options = .{ .env = env, .system_roots = &system_roots };
+    const c = try pg.conn.connect(gpa, io, &r, options, null);
+    defer c.close();
+    const token = c.cancelToken() orelse {
+        std.debug.print("FAIL: cancel [{s}]: no cancel key\n", .{label});
+        return false;
+    };
+    const Run = struct {
+        c: *pg.conn.Conn,
+        code: [5]u8 = @splat('?'),
+        status: ?pg.query.Status = null,
+        fn go(self: *@This()) void {
+            var res = self.c.exec("SELECT pg_sleep(30)") catch return;
+            defer res.deinit();
+            self.status = res.status;
+            if (res.errorField('C')) |code| if (code.len == 5) @memcpy(&self.code, code);
+        }
+    };
+    var job: Run = .{ .c = c };
+    const started = std.Io.Clock.awake.now(io);
+    const t = try std.Thread.spawn(.{}, Run.go, .{&job});
+    try io.sleep(.fromMilliseconds(500), .awake);
+    pg.conn.cancel(gpa, io, &r, options, &token, null) catch |e| {
+        std.debug.print("FAIL: cancel [{s}]: {s}\n", .{ label, @errorName(e) });
+        t.join();
+        return false;
+    };
+    t.join();
+    const took = started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    const ok = job.status == .fatal_error and std.mem.eql(u8, &job.code, "57014") and took < 10_000;
+    if (!ok) std.debug.print("FAIL: cancel [{s}]: status {?} code {s} after {d} ms\n", .{ label, job.status, &job.code, took });
+    std.debug.print("interop-pg: cancel [{s}] key {d} bytes: {s} in {d} ms\n", .{ label, token.key_len, if (ok) "57014" else "NOT canceled", took });
+    return ok;
+}

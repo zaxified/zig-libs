@@ -1,0 +1,28 @@
+pg — provenance note
+
+This file carries NO condition. Nothing third-party is copied into this module.
+
+Design reference
+----------------
+
+libpq, the PostgreSQL client library (https://www.postgresql.org/, git tag REL_19_0, commit
+5c839a2a08b9b87a349be97371fac6c5a2873b10), published under the PostgreSQL License, a
+permissive BSD/MIT-style licence. It is the behaviour reference for this module: what a libpq
+user relies on is what this module aims to match.
+
+How it is used, and how it is not:
+
+  - Its documentation, release notes and commit messages are read, and its source may be read
+    to understand behaviour.
+  - No libpq or PostgreSQL source, table or data file is translated, copied or reproduced. This
+    module's code is written independently from the public protocol documentation, the
+    relevant RFCs and observed behaviour.
+  - Tables the module needs are generated from the RUNNING binaries of the pinned release (for
+    example connection-option defaults read through libpq at run time, or catalog rows queried
+    from a server). They are observations of a black box, not copies of PostgreSQL's files.
+  - The live oracle in tools/ (planned) runs libpq and a PostgreSQL server as black boxes inside
+    a container. Neither is distributed with this module.
+
+If a line of libpq were ever ported, this file would have to become a third-party attribution
+carrying the PostgreSQL License, and that is exactly what this module refuses to do (SPEC.md,
+"What is deliberately not done").

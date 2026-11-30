@@ -1,0 +1,2819 @@
+// SPDX-License-Identifier: MIT
+
+//! Connecting, as libpq's PQconnectdb does it, over `std.Io`.
+//!
+//!     var c = try pg.conn.connect(gpa, io, &resolved, .{ .env = env }, &diag);
+//!     defer c.close();
+//!     // c.reader() / c.writer() / c.flush(): the protocol after startup.
+//!
+//! The order is libpq's:
+//! - hosts in the configured order (shuffled with `load_balance_hosts=random`),
+//!   each host's addresses in lookup order;
+//! - per address, the encryption methods `sslmode` allows: TLS first, then
+//!   plaintext (`prefer`), plaintext first (`allow`), one of them only
+//!   (`disable`, `require`, `verify-*`); a Unix socket is always plaintext;
+//! - the startup machine (`startup.Startup`) to the first ReadyForQuery.
+//!
+//! What moves on and what stops is libpq's:
+//! - a failed socket connect tries the next address, then the next host;
+//! - "the database system is starting up" (SQLSTATE 57P03) tries the next host;
+//! - a refused TLS handshake, or an ErrorResponse before AuthenticationOk,
+//!   reconnects with the next allowed encryption method, else ends;
+//! - everything else (a failed authentication by policy, a protocol violation,
+//!   a closed connection, an error after AuthenticationOk) ends the attempt
+//!   and the whole connect: later hosts are not tried.
+//!
+//! TLS (`tlsclient`):
+//! - `SSLRequest`, then exactly one byte. `S`: the TLS handshake, refused if
+//!   any byte is already buffered behind the answer (an injection before
+//!   the handshake; CVE-2021-23222). `N`: the next method on the same
+//!   connection. `E`: the connection ends, the text unread (it is not
+//!   authenticated; CVE-2024-10977).
+//! - `sslnegotiation=direct`: TLS at once, and the server must select ALPN
+//!   "postgresql". libpq offers it on every handshake; so does this.
+//! - The root certificates: `sslrootcert`, else `~/.postgresql/root.crt`;
+//!   `system` is the system store. Present, the chain is verified in every
+//!   mode (so `require` and `prefer` verify too, as libpq's do). Missing:
+//!   `verify-ca` and `verify-full` fail, the other modes do not verify.
+//! - `verify-full` checks the host name with libpq's rules (`tlsname`), in
+//!   `tlsclient`'s `verify_connection` hook, against `host` (not `hostaddr`).
+//! - SNI carries `host` when `sslsni=1` and the host is not an address
+//!   (libpq's test: only digits and dots, or a colon).
+//! - `ssl_min_protocol_version` / `ssl_max_protocol_version`: TLS 1.2 and 1.3
+//!   (`tlsclient` has nothing older: a minimum below 1.2 is 1.2, a maximum
+//!   below it cannot connect).
+//!
+//! - A client certificate (`sslcert`, `sslkey`, `sslpassword`,
+//!   `sslcertmode`), CRLs (`sslcrl`, `sslcrldir`) and `sslkeylogfile`, with
+//!   libpq's file rules (SPEC.md, "Connecting").
+//!
+//! - SCRAM-SHA-256-PLUS over TLS (`channel_binding`), bound to the server
+//!   certificate's `tls-server-end-point` hash.
+//!
+//! - `target_session_attrs` as libpq's CONNECTION_CHECK_TARGET decides it,
+//!   with the second pass of `prefer-standby`.
+//! - `connect_timeout` per address, the whole attempt (on an `Io` that can
+//!   run a task concurrently; a single-threaded one connects unbounded).
+//!
+//! Queries (SPEC.md, "Queries"): the synchronous calls (`exec`, …), their
+//! `send…` forms with `getResult`, and pipeline mode, over `query.Machine`
+//! (libpq's async state, sans I/O). Waiting without a command
+//! (`consumeInput`, `waitNotification`) is bounded here, on a task.
+//!
+//! Not here yet (SPEC.md, Backlog): `requirepeer` and TCP keepalives.
+
+const std = @import("std");
+const tlsclient = @import("tlsclient");
+const keycodec = @import("keycodec");
+const config = @import("config.zig");
+const startup = @import("startup.zig");
+const wire = @import("wire.zig");
+const frame = @import("frame.zig");
+const tlsname = @import("tlsname.zig");
+const x509 = @import("x509");
+const scram = @import("scram.zig");
+const query = @import("query.zig");
+const message = @import("message.zig");
+
+const net = std.Io.net;
+const Reader = std.Io.Reader;
+const Writer = std.Io.Writer;
+const Allocator = std.mem.Allocator;
+const Certificate = std.crypto.Certificate;
+
+pub const default_port: u16 = 5432;
+
+/// The text of the error result for a connection lost under a command.
+const lost_text = "connection to the server lost\n";
+/// The ALPN protocol PostgreSQL 17+ servers speak.
+pub const alpn_protocol = "postgresql";
+
+/// libpq's limits on what an unauthenticated server may send during startup:
+/// an authentication request or NegotiateProtocolVersion of at most 2000
+/// bytes, an ErrorResponse of at most 30000.
+const max_auth_message = 2000;
+const max_error_message = 30000;
+/// The largest message accepted after AuthenticationOk (ParameterStatus,
+/// NoticeResponse, BackendKeyData).
+const max_startup_message = 1 << 16;
+/// The most messages a startup may take (libpq has no limit; a real one
+/// takes about thirty).
+const max_startup_messages = 10_000;
+
+/// What the caller supplies. The module finds nothing on its own: every file
+/// it reads (by a libpq option's path, or libpq's `~/.postgresql/` default)
+/// comes through `env`, and every credential can be handed over in memory
+/// instead, which then wins over the option's path.
+pub const Options = struct {
+    /// The environment the configuration was resolved in: the home directory
+    /// (`~/.postgresql/root.crt`), file reads, and the variables libpq sends
+    /// as startup options (PGDATESTYLE, PGTZ, PGGEQO). `config.Environment.none`
+    /// for a consumer that passes everything itself.
+    env: config.Environment = .none,
+    scram_limits: scram.Limits = .{},
+    /// The root certificates, instead of `sslrootcert` / `~/.postgresql/root.crt`:
+    /// present, the chain is verified in every mode, as with a root file.
+    /// Borrowed for the connect, only read.
+    roots: ?*Certificate.Bundle = null,
+    /// The store `sslrootcert=system` names. The module does not scan the
+    /// system itself: null makes `sslrootcert=system` fail
+    /// (`SystemRootCertificatesUnavailable`). `Certificate.Bundle.rescan`
+    /// fills one portably.
+    system_roots: ?*Certificate.Bundle = null,
+    /// CRLs (DER), instead of `sslcrl` / `sslcrldir`: set, CRL checking is on
+    /// (with roots). Borrowed.
+    crls: ?[]const []const u8 = null,
+    /// The client certificate and key, instead of `sslcert` / `sslkey`
+    /// (`sslcertmode=disable` still sends none). Borrowed.
+    client_certificate: ?*const tlsclient.ClientKeyPair = null,
+    /// Where the TLS secrets go, instead of `sslkeylogfile` (NSS key-log
+    /// lines, written as `tlsclient` derives them). Must outlive the `Conn`.
+    key_log: ?*Writer = null,
+    /// libpq's notice receiver: called with each NoticeResponse after
+    /// startup, as a result holding the notice's fields (valid during the
+    /// call). Null (the default): notices are dropped (libpq's default
+    /// prints them to stderr; a library prints nothing).
+    notice_handler: ?NoticeHandler = null,
+    /// The largest backend message taken after startup (a DataRow, an
+    /// error). PostgreSQL's own limit for a value is 1 GiB. A larger message
+    /// is allocated as its bytes arrive, not from its header.
+    max_message_len: u32 = 1 << 30,
+    /// The most NOTIFYs kept waiting for `nextNotification`; past it the
+    /// oldest is dropped and counted in `Conn.notifications_dropped`. libpq
+    /// keeps every one; a library bounds what another session can make it
+    /// hold. At least 1.
+    max_pending_notifications: usize = 1 << 16,
+    /// How error and notice texts are written (PQsetErrorVerbosity,
+    /// PQsetErrorContextVisibility; libpq's defaults).
+    verbosity: message.Verbosity = .default,
+    show_context: message.ContextVisibility = .errors,
+    /// Which characters take two columns under the error cursor (libpq:
+    /// East Asian wide and fullwidth). The module ships no Unicode tables;
+    /// null counts every character as one column.
+    wide_char: ?*const fn (cp: u21) bool = null,
+};
+
+pub const NoticeHandler = struct {
+    ctx: ?*anyopaque = null,
+    handle: *const fn (ctx: ?*anyopaque, notice: *const query.Result) void,
+};
+
+/// A NOTIFY delivered to this connection (PQnotifies), owned.
+pub const Notification = struct {
+    pid: i32,
+    channel: []u8,
+    payload: []u8,
+
+    pub fn deinit(n: *Notification, gpa: Allocator) void {
+        gpa.free(n.channel);
+        gpa.free(n.payload);
+        n.* = undefined;
+    }
+};
+
+/// Parameters of `execParams` / `execPrepared` (PQexecParams'
+/// paramTypes, paramValues, paramFormats, resultFormat).
+pub const Params = struct {
+    /// Type OIDs, 0 to let the server infer; empty for all inferred.
+    types: []const u32 = &.{},
+    /// null is SQL NULL.
+    values: []const ?[]const u8 = &.{},
+    /// Empty: all text; else one per value.
+    formats: []const wire.Format = &.{},
+    result_format: wire.Format = .text,
+};
+
+/// What a query call fails with. A server's ErrorResponse is not one of
+/// these: it is a result (`.fatal_error`), as in libpq.
+pub const QueryError = Allocator.Error || error{
+    /// An earlier transport or protocol failure ended the connection.
+    ConnectionBroken,
+    /// The connection failed now; it is broken from here on.
+    ConnectionLost,
+    /// The server sent something the protocol does not allow here.
+    ProtocolViolation,
+    /// A backend message over `Options.max_message_len`.
+    MessageTooLarge,
+    /// A COPY is in progress (the COPY calls come in phase 2).
+    CopyInProgress,
+    /// A command is in progress outside pipeline mode (libpq: "another
+    /// command is already in progress"), or entering or leaving pipeline
+    /// mode while a reply is awaited.
+    CommandInProgress,
+    /// A synchronous call, or `sendQuery`, in pipeline mode.
+    NotAllowedInPipelineMode,
+    /// A sync point outside pipeline mode.
+    NotInPipelineMode,
+    /// Leaving pipeline mode with results not taken or commands queued.
+    UncollectedResults,
+    /// SQL text or a name with an embedded NUL (the protocol's strings are
+    /// NUL-terminated); nothing was sent.
+    EmbeddedNul,
+    /// More parameters or bytes than the protocol's fields hold.
+    TooLarge,
+    /// Formats that do not match the values, or types for `execPrepared`.
+    InvalidArgument,
+};
+
+/// What `consumeInput` and `waitNotification` add: the wait is bounded on
+/// a task of its own.
+pub const WaitError = QueryError || std.Io.Cancelable || error{
+    /// A bounded wait needs an `Io` that runs a task concurrently.
+    ConcurrencyUnavailable,
+};
+
+/// libpq's PGTransactionStatusType.
+pub const TransactionStatus = enum {
+    idle,
+    /// A command is in progress (its results not all taken).
+    active,
+    in_transaction,
+    /// In a failed transaction block.
+    in_error,
+    /// The connection is broken.
+    unknown,
+};
+
+pub const Error = Allocator.Error || std.Io.Cancelable || error{
+    /// No address of any host could be reached; `Diagnostic` names the last.
+    ConnectionFailed,
+    /// `port` is not a number.
+    InvalidPort,
+    /// `connect_timeout` is not a number.
+    InvalidConnectTimeout,
+    /// The connection closed or failed in the middle of the exchange.
+    ConnectionLost,
+    /// `sslmode` requires TLS and the server answered `N`.
+    SslNotSupported,
+    /// The server answered the SSLRequest with an error, which is not read
+    /// (the server is not authenticated yet).
+    SslErrorResponse,
+    /// The answer to the SSLRequest was neither `S`, `N` nor `E`.
+    SslInvalidResponse,
+    /// Bytes arrived behind the `S` answer, before the TLS handshake.
+    UnencryptedDataAfterSslResponse,
+    /// `verify-ca` / `verify-full` and no root certificate file.
+    RootCertificateMissing,
+    /// The root certificate file holds no usable certificate.
+    RootCertificateInvalid,
+    /// The system root store could not be read (`sslrootcert=system`).
+    SystemRootCertificatesUnavailable,
+    /// The TLS handshake failed (an alert, a protocol error, no common version).
+    TlsHandshakeFailed,
+    /// The server's certificate chain did not verify against the roots.
+    ServerCertificateInvalid,
+    /// `verify-full`: the certificate does not name `host`, or no `host` is set.
+    ServerNameMismatch,
+    /// `sslnegotiation=direct` and the server selected no ALPN protocol.
+    DirectSslWithoutAlpn,
+    /// `ssl_max_protocol_version` below TLS 1.2.
+    TlsVersionUnsupported,
+    /// `gssencmode=require`: GSSAPI encryption needs a `GssProvider`, which
+    /// is not wired in (SPEC.md).
+    GssEncryptionRequired,
+    /// No host is the kind of server `target_session_attrs` asks for.
+    TargetSessionAttrsNotMet,
+    /// The server answered a cancel request with data instead of closing.
+    UnexpectedCancelResponse,
+    /// A cancel token for a host the configuration does not have.
+    InvalidCancelToken,
+    /// `requirepeer` on a Unix socket (not done yet).
+    RequirePeerUnsupported,
+    /// The system has no secure random source.
+    RandomUnavailable,
+    /// The client certificate file holds no usable certificate.
+    ClientCertificateInvalid,
+    /// A client certificate and no private key file (`sslkey`, else
+    /// `~/.postgresql/postgresql.key`).
+    ClientKeyMissing,
+    /// The private key file is not a regular file.
+    ClientKeyNotRegular,
+    /// The private key file grants group or world access (libpq: at most
+    /// 0600, or 0640 when owned by root).
+    ClientKeyPermissions,
+    /// The private key cannot be read (format, algorithm).
+    ClientKeyInvalid,
+    /// An encrypted private key and no `sslpassword`.
+    ClientKeyPasswordRequired,
+    /// `sslpassword` does not open the private key.
+    ClientKeyPasswordIncorrect,
+    /// The private key does not belong to the client certificate.
+    ClientKeyMismatch,
+    /// `sslkey` names an OpenSSL engine (`engine:key`); there is no OpenSSL.
+    SslEngineUnsupported,
+    /// A CRL lists the server's certificate (or one of its issuers).
+    CertificateRevoked,
+    /// CRL checking is on and no CRL covers a certificate of the chain.
+    CrlMissing,
+    /// A CRL that covers the chain is expired, not yet valid, badly signed
+    /// or malformed.
+    CrlInvalid,
+    /// `sslcertmode=require` and the server asked for no client certificate.
+    ServerDidNotRequestCertificate,
+    /// `sslcertmode=require` and there was no certificate to send.
+    ClientCertificateNotSent,
+} || startup.Error;
+
+/// What went wrong last, for the message a caller shows.
+pub const Diagnostic = struct {
+    /// The host (index into `Resolved.hosts`) of the last attempt.
+    host_index: ?usize = null,
+    /// The server's SQLSTATE and message, when the server refused.
+    sqlstate: ?[5]u8 = null,
+    message_buf: [256]u8 = undefined,
+    message_len: usize = 0,
+
+    pub fn message(d: *const Diagnostic) []const u8 {
+        return d.message_buf[0..d.message_len];
+    }
+
+    fn setServerError(d: *Diagnostic, e: startup.ServerError) void {
+        d.sqlstate = if (e.code.len == 5) e.code[0..5].* else null;
+        d.message_len = @min(e.message.len, d.message_buf.len);
+        @memcpy(d.message_buf[0..d.message_len], e.message[0..d.message_len]);
+    }
+};
+
+const sock_read_len = tlsclient.Client.min_buffer_len + max_startup_message;
+const sock_write_len = tlsclient.Client.min_buffer_len;
+const tls_read_len = std.crypto.tls.max_ciphertext_len + max_startup_message;
+const tls_write_len = 1 << 14;
+const info_len = 1 << 16;
+const slab_len = sock_read_len + sock_write_len + tls_read_len + tls_write_len + info_len;
+
+pub const Conn = struct {
+    gpa: Allocator,
+    io: std.Io,
+    stream: ?net.Stream = null,
+    slab: []u8,
+    sock_r: net.Stream.Reader = undefined,
+    sock_w: net.Stream.Writer = undefined,
+    tls: ?tlsclient.Client = null,
+    tls_info: tlsclient.Client.ConnectionInfo = undefined,
+    /// The host (index into `Resolved.hosts`) connected to.
+    host_index: usize = 0,
+    protocol: wire.ProtocolVersion = .v3_0,
+    backend_pid: ?i32 = null,
+    cancel_key_buf: [wire.max_cancel_key_len]u8 = undefined,
+    cancel_key_len: usize = 0,
+    /// The authentication method the server used.
+    auth_method: ?startup.Method = null,
+    /// ParameterStatus values, owned.
+    parameters: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+    /// The server's leaf certificate (DER, owned) when TLS is in use.
+    peer_certificate: ?[]u8 = null,
+    /// The server sent a CertificateRequest on this connection, and whether a
+    /// certificate was there to answer it (libpq's `sslcertmode` check).
+    cert_requested: bool = false,
+    cert_sent: bool = false,
+    /// The address connected to, kept for a cancel request (which must go
+    /// to that exact address, as libpq's PQcancelCreate copies `raddr`).
+    peer_ip: ?net.IpAddress = null,
+    peer_unix_buf: [net.UnixAddress.max_len + 1]u8 = undefined,
+    peer_unix_len: usize = 0,
+    /// After startup: what libpq's PGconn keeps between queries.
+    notice_handler: ?NoticeHandler = null,
+    max_message_len: u32 = 1 << 30,
+    /// Received and not yet taken: `items[notification_head..]`.
+    notifications: std.ArrayList(Notification) = .empty,
+    notification_head: usize = 0,
+    /// `Options.max_pending_notifications`.
+    max_pending_notifications: usize = 1 << 16,
+    /// NOTIFYs dropped because that many were already waiting, oldest first.
+    notifications_dropped: u64 = 0,
+    /// The commands sent and their replies (libpq's async state).
+    m: query.Machine = .{},
+    /// A transport or protocol failure ended the connection (libpq's
+    /// CONNECTION_BAD): every later call fails with `ConnectionBroken`.
+    broken: bool = false,
+    /// The stream is out of step (a protocol violation): unlike a lost
+    /// connection, what is buffered is not parsed any more.
+    desynced: bool = false,
+    /// `sslkeylogfile`: the TLS secrets, appended as libpq appends them.
+    key_log_file: KeyLogFile = undefined,
+    key_log: tlsclient.Client.SslKeyLog = undefined,
+
+    /// The protocol stream from the server (decrypted when TLS is in use).
+    pub fn reader(c: *Conn) *Reader {
+        if (c.tls) |*t| return &t.reader;
+        return &c.sock_r.interface;
+    }
+
+    /// The protocol stream to the server; `flush` sends it.
+    pub fn writer(c: *Conn) *Writer {
+        if (c.tls) |*t| return &t.writer;
+        return &c.sock_w.interface;
+    }
+
+    pub fn flush(c: *Conn) Writer.Error!void {
+        if (c.tls) |*t| try t.writer.flush();
+        try c.sock_w.interface.flush();
+    }
+
+    pub fn sslInUse(c: *const Conn) bool {
+        return c.tls != null;
+    }
+
+    pub fn parameter(c: *const Conn, name: []const u8) ?[]const u8 {
+        return c.parameters.get(name);
+    }
+
+    pub fn cancelKey(c: *const Conn) []const u8 {
+        return c.cancel_key_buf[0..c.cancel_key_len];
+    }
+
+    // ── synchronous commands (PQexec and its siblings) ──────────────────────
+
+    /// PQexec: one Query message, any number of statements; the last result
+    /// (a server error is a result, `.fatal_error`). Owned by the caller.
+    /// A connection that ends while the reply is read gives libpq's
+    /// `.fatal_error` without fields (`query.connectionLost`) and is broken
+    /// from then on; `error.ConnectionLost` means the request could not be
+    /// sent (libpq: NULL). Results of an earlier `send…` not taken yet are
+    /// dropped first, as libpq's PQexecStart drops them.
+    pub fn exec(c: *Conn, sql: []const u8) QueryError!query.Result {
+        try c.execStart();
+        try c.sendQuery(sql);
+        return c.execFinish();
+    }
+
+    /// PQexecParams: the unnamed statement, through Parse, Bind, Describe
+    /// portal, Execute and Sync, as libpq sends them.
+    pub fn execParams(c: *Conn, sql: []const u8, p: Params) QueryError!query.Result {
+        try c.execStart();
+        try c.sendQueryParams(sql, p);
+        return c.execFinish();
+    }
+
+    /// PQprepare: Parse and Sync; the result is ParseComplete's.
+    pub fn prepare(c: *Conn, name: []const u8, sql: []const u8, types: []const u32) QueryError!query.Result {
+        try c.execStart();
+        try c.sendPrepare(name, sql, types);
+        return c.execFinish();
+    }
+
+    /// PQexecPrepared: Bind, Describe portal, Execute, Sync.
+    pub fn execPrepared(c: *Conn, name: []const u8, p: Params) QueryError!query.Result {
+        try c.execStart();
+        try c.sendQueryPrepared(name, p);
+        return c.execFinish();
+    }
+
+    /// PQdescribePrepared: parameter types and columns of a statement.
+    pub fn describePrepared(c: *Conn, name: []const u8) QueryError!query.Result {
+        try c.execStart();
+        try c.sendDescribePrepared(name);
+        return c.execFinish();
+    }
+
+    /// PQdescribePortal: the columns of a portal (an open cursor).
+    pub fn describePortal(c: *Conn, name: []const u8) QueryError!query.Result {
+        try c.execStart();
+        try c.sendDescribePortal(name);
+        return c.execFinish();
+    }
+
+    /// PQclosePrepared.
+    pub fn closePrepared(c: *Conn, name: []const u8) QueryError!query.Result {
+        try c.execStart();
+        try c.sendClosePrepared(name);
+        return c.execFinish();
+    }
+
+    /// PQclosePortal.
+    pub fn closePortal(c: *Conn, name: []const u8) QueryError!query.Result {
+        try c.execStart();
+        try c.sendClosePortal(name);
+        return c.execFinish();
+    }
+
+    /// PQexecStart: not in pipeline mode; what an earlier `send…` left
+    /// untaken is dropped.
+    fn execStart(c: *Conn) QueryError!void {
+        // A broken connection still hands over what it holds (a lost
+        // command's result) before the send fails, as libpq's PQexecStart.
+        if (c.m.pipeline != .off) return error.NotAllowedInPipelineMode;
+        while (try c.getResult()) |r0| {
+            var r = r0;
+            const status = r.status;
+            r.deinit();
+            switch (status) {
+                // libpq ends a COPY here; the COPY calls come in phase 2.
+                .copy_in, .copy_out, .copy_both => return error.CopyInProgress,
+                else => {},
+            }
+            if (c.broken) return error.ConnectionBroken;
+        }
+    }
+
+    /// PQexecFinish: the last result; a COPY's stops the collection.
+    fn execFinish(c: *Conn) QueryError!query.Result {
+        var last: ?query.Result = null;
+        errdefer if (last) |*l| l.deinit();
+        while (try c.getResult()) |r| {
+            if (last) |*l| l.deinit();
+            last = r;
+            switch (r.status) {
+                .copy_in, .copy_out, .copy_both => break,
+                else => {},
+            }
+            if (c.broken) break;
+        }
+        return last orelse error.ProtocolViolation;
+    }
+
+    // ── error texts ─────────────────────────────────────────────────────────
+
+    /// PQerrorMessage, for commands: the error texts of the current command
+    /// cycle (cleared when a new one starts), as `query.Result.error_message`
+    /// has them. libpq's own sentences for its refusals are not kept here:
+    /// those are this module's Zig errors.
+    pub fn errorMessage(c: *const Conn) []const u8 {
+        return c.m.conn_error.items;
+    }
+
+    /// PQsetErrorVerbosity: for the results that arrive from now on; the
+    /// previous setting.
+    pub fn setErrorVerbosity(c: *Conn, v: message.Verbosity) message.Verbosity {
+        const old = c.m.settings.verbosity;
+        c.m.settings.verbosity = v;
+        return old;
+    }
+
+    /// PQsetErrorContextVisibility; the previous setting.
+    pub fn setErrorContextVisibility(c: *Conn, v: message.ContextVisibility) message.ContextVisibility {
+        const old = c.m.settings.show_context;
+        c.m.settings.show_context = v;
+        return old;
+    }
+
+    // ── asynchronous commands (PQsendQuery and its siblings) ────────────────
+
+    /// PQsendQuery: the Query message, sent; `getResult` takes the results,
+    /// one per statement, then null. Not in pipeline mode (it is the simple
+    /// protocol).
+    pub fn sendQuery(c: *Conn, sql: []const u8) QueryError!void {
+        try c.sendStart();
+        if (c.m.pipeline != .off) return error.NotAllowedInPipelineMode;
+        try checkText(sql);
+        const text = try c.gpa.dupe(u8, sql);
+        wire.writeQuery(c.writer(), sql) catch |e| {
+            c.gpa.free(text);
+            return c.encodeFailed(e);
+        };
+        return c.sendDone(.simple, text);
+    }
+
+    /// PQsendQueryParams.
+    pub fn sendQueryParams(c: *Conn, sql: []const u8, p: Params) QueryError!void {
+        try c.sendStart();
+        try checkText(sql);
+        if (p.types.len > std.math.maxInt(u16)) return error.TooLarge;
+        try checkParams(p, "");
+        const text = try c.gpa.dupe(u8, sql);
+        c.writeParseBind(sql, p) catch |e| {
+            c.gpa.free(text);
+            return e;
+        };
+        return c.sendDone(.extended, text);
+    }
+
+    /// PQsendPrepare.
+    pub fn sendPrepare(c: *Conn, name: []const u8, sql: []const u8, types: []const u32) QueryError!void {
+        try c.sendStart();
+        try checkText(name);
+        try checkText(sql);
+        if (types.len > std.math.maxInt(u16)) return error.TooLarge;
+        const text = try c.gpa.dupe(u8, sql);
+        wire.writeParse(c.writer(), name, sql, types) catch |e| {
+            c.gpa.free(text);
+            return c.encodeFailed(e);
+        };
+        return c.sendDone(.prepare, text);
+    }
+
+    /// PQsendQueryPrepared.
+    pub fn sendQueryPrepared(c: *Conn, name: []const u8, p: Params) QueryError!void {
+        try c.sendStart();
+        if (p.types.len != 0) return error.InvalidArgument;
+        try checkText(name);
+        try checkParams(p, name);
+        try c.bindExecute(name, p);
+        // libpq keeps no query text for a prepared statement's execution.
+        return c.sendDone(.extended, null);
+    }
+
+    /// PQsendDescribePrepared.
+    pub fn sendDescribePrepared(c: *Conn, name: []const u8) QueryError!void {
+        return c.sendTyped(.describe, .statement, name);
+    }
+
+    /// PQsendDescribePortal.
+    pub fn sendDescribePortal(c: *Conn, name: []const u8) QueryError!void {
+        return c.sendTyped(.describe, .portal, name);
+    }
+
+    /// PQsendClosePrepared.
+    pub fn sendClosePrepared(c: *Conn, name: []const u8) QueryError!void {
+        return c.sendTyped(.close, .statement, name);
+    }
+
+    /// PQsendClosePortal.
+    pub fn sendClosePortal(c: *Conn, name: []const u8) QueryError!void {
+        return c.sendTyped(.close, .portal, name);
+    }
+
+    /// PQgetResult: the next result of the commands sent, owned by the
+    /// caller; null when the current command is done (and at once when none
+    /// is in progress). Waits for the server as needed. In pipeline mode
+    /// each command gives its result and a null; a sync point gives
+    /// `.pipeline_sync` and no null; after an error every command up to the
+    /// sync point gives `.pipeline_aborted`.
+    pub fn getResult(c: *Conn) QueryError!?query.Result {
+        while (true) {
+            try c.parseBuffered();
+            // What arrived before the connection ended is handed out first
+            // (as libpq's READY state does); a COPY's results would repeat.
+            const copying = switch (c.m.status) {
+                .copy_in, .copy_out, .copy_both => true,
+                else => false,
+            };
+            if (!(c.broken and copying)) switch (c.m.take(c.gpa)) {
+                .result => |r| return r,
+                .done => return null,
+                .need_input => {},
+            };
+            if (c.broken) {
+                // The connection ended under a command: an error result of
+                // the module's own, then the end.
+                c.m.lost(c.gpa);
+                try c.m.conn_error.appendSlice(c.gpa, lost_text);
+                return query.connectionLost(c.gpa, try c.gpa.dupe(u8, c.m.conn_error.items));
+            }
+            // Unsent requests first: the reply may wait on them.
+            c.flush() catch {
+                c.broken = true;
+                continue;
+            };
+            var msg = c.readBackend() catch |e| switch (e) {
+                error.ConnectionLost => continue,
+                else => return e,
+            };
+            defer msg.deinit(c.gpa);
+            try c.dispatch(msg.msg);
+        }
+    }
+
+    /// PQisBusy: whether `getResult` would wait for the server. Takes what is
+    /// already received (no waiting) first, as libpq's does.
+    pub fn isBusy(c: *Conn) QueryError!bool {
+        try c.decryptBuffered();
+        try c.parseBuffered();
+        return c.m.status == .busy and !c.broken;
+    }
+
+    /// PQconsumeInput: takes what the server has sent, waiting at most
+    /// `timeout` when nothing is there yet (null: until something comes).
+    /// std.Io has no readiness poll, so the wait is bounded here instead of
+    /// in the caller's select loop; a bound needs an `Io` that runs a task
+    /// concurrently (else `error.ConcurrencyUnavailable`). Then `isBusy`,
+    /// `getResult` and `nextNotification` see what came.
+    pub fn consumeInput(c: *Conn, timeout: ?std.Io.Duration) WaitError!void {
+        if (c.broken) return error.ConnectionBroken;
+        c.flush() catch return c.lost();
+        try c.decryptBuffered();
+        if (!c.messageBuffered()) {
+            try c.waitInput(timeout);
+            try c.decryptBuffered();
+        }
+        try c.parseBuffered();
+        // A connection that ended is reported by getResult (as libpq's
+        // PQconsumeInput fails and PQgetResult gives the error).
+    }
+
+    /// The next NOTIFY, waiting at most `timeout` for one (null: until one
+    /// comes); null when none came in time. The libpq loop of PQsocket +
+    /// select + PQconsumeInput + PQnotifies, over std.Io. Results that
+    /// arrive meanwhile are kept for `getResult`.
+    pub fn waitNotification(c: *Conn, timeout: ?std.Io.Duration) WaitError!?Notification {
+        const deadline: ?std.Io.Clock.Timestamp = if (timeout) |t| .fromNow(c.io, .{ .raw = clampWait(t), .clock = .awake }) else null;
+        while (true) {
+            if (c.popNotification()) |n| return n;
+            if (c.broken) return error.ConnectionBroken;
+            c.flush() catch return c.lost();
+            try c.decryptBuffered();
+            try c.parseBuffered();
+            if (c.popNotification()) |n| return n;
+            var left: ?std.Io.Duration = null;
+            if (deadline) |d| {
+                left = d.durationFromNow(c.io).raw;
+                if (left.?.nanoseconds <= 0) return null;
+            }
+            try c.waitInput(left);
+            if (c.broken) {
+                try c.parseBuffered();
+                if (c.popNotification()) |n| return n;
+                return error.ConnectionLost;
+            }
+        }
+    }
+
+    // ── pipeline mode ───────────────────────────────────────────────────────
+
+    /// PQenterPipelineMode: only when no command is in progress.
+    pub fn enterPipelineMode(c: *Conn) QueryError!void {
+        if (c.broken) return error.ConnectionBroken;
+        if (!c.m.enterPipeline()) return error.CommandInProgress;
+    }
+
+    /// PQexitPipelineMode: only once every result is taken. Sends what is
+    /// buffered.
+    pub fn exitPipelineMode(c: *Conn) QueryError!void {
+        try c.m.exitPipeline();
+        c.flush() catch return c.lost();
+    }
+
+    /// PQpipelineStatus.
+    pub fn pipelineStatus(c: *const Conn) query.PipelineStatus {
+        return c.m.pipeline;
+    }
+
+    /// PQpipelineSync: a sync point (the end of an implicit transaction,
+    /// where an aborted pipeline recovers), and everything buffered sent.
+    pub fn pipelineSync(c: *Conn) QueryError!void {
+        try c.queueSync();
+        c.flush() catch return c.lost();
+    }
+
+    /// PQsendPipelineSync: a sync point, buffered (`flush` sends it).
+    pub fn sendPipelineSync(c: *Conn) QueryError!void {
+        return c.queueSync();
+    }
+
+    /// PQsendFlushRequest: asks the server to send what it has buffered
+    /// without a sync point. Buffered (`flush` sends it), except outside
+    /// pipeline mode.
+    pub fn sendFlushRequest(c: *Conn) QueryError!void {
+        if (c.broken) return error.ConnectionBroken;
+        if (c.m.status != .idle and c.m.pipeline == .off) return error.CommandInProgress;
+        wire.writeFlush(c.writer()) catch return c.lost();
+        if (c.m.pipeline == .off) c.flush() catch return c.lost();
+    }
+
+    fn queueSync(c: *Conn) QueryError!void {
+        if (c.broken) return error.ConnectionBroken;
+        if (c.m.pipeline == .off) return error.NotInPipelineMode;
+        switch (c.m.status) {
+            .copy_in, .copy_out, .copy_both => return error.CopyInProgress,
+            else => {},
+        }
+        try c.m.reserve(c.gpa);
+        wire.writeSync(c.writer()) catch return c.lost();
+        c.m.sent(c.gpa, .sync);
+    }
+
+    /// PQnotifies: the oldest NOTIFY received so far, owned by the caller
+    /// (`deinit` with the connection's allocator); null when none waits.
+    /// Like libpq's, it first takes what is already received (no waiting),
+    /// so it moves the replies on as `isBusy` does. Notifications arrive
+    /// with any command's replies, and with `consumeInput` /
+    /// `waitNotification`.
+    pub fn nextNotification(c: *Conn) QueryError!?Notification {
+        try c.decryptBuffered();
+        try c.parseBuffered();
+        return c.popNotification();
+    }
+
+    fn popNotification(c: *Conn) ?Notification {
+        if (c.notification_head == c.notifications.items.len) return null;
+        const n = c.notifications.items[c.notification_head];
+        c.notification_head += 1;
+        if (c.notification_head == c.notifications.items.len) {
+            c.notifications.clearRetainingCapacity();
+            c.notification_head = 0;
+        }
+        return n;
+    }
+
+    /// PQtransactionStatus: `.active` while a command is in progress,
+    /// `.unknown` once the connection is broken.
+    pub fn transactionStatus(c: *const Conn) TransactionStatus {
+        if (c.broken or c.stream == null) return .unknown;
+        if (c.m.status != .idle) return .active;
+        return switch (c.m.transaction_status) {
+            .idle => .idle,
+            .in_transaction => .in_transaction,
+            .failed => .in_error,
+        };
+    }
+
+    /// PQsendQueryStart's checks, before anything is buffered.
+    fn sendStart(c: *Conn) QueryError!void {
+        if (c.broken) return error.ConnectionBroken;
+        try c.m.checkSend();
+        try c.m.reserve(c.gpa);
+    }
+
+    /// The request is buffered: queued, and sent unless in pipeline mode
+    /// (where the writer sends once its buffer fills, as libpq's
+    /// pqPipelineFlush does past its threshold).
+    /// `text` (owned) is the query an error position refers to.
+    fn sendDone(c: *Conn, cmd: query.Command, text: ?[]u8) QueryError!void {
+        if (c.m.pipeline == .off and cmd != .simple) wire.writeSync(c.writer()) catch {
+            if (text) |t| c.gpa.free(t);
+            return c.lost();
+        };
+        c.m.sentQuery(c.gpa, cmd, text);
+        if (c.m.pipeline == .off) c.flush() catch return c.lost();
+    }
+
+    fn writeParseBind(c: *Conn, sql: []const u8, p: Params) QueryError!void {
+        wire.writeParse(c.writer(), "", sql, p.types) catch |e| return c.encodeFailed(e);
+        try c.bindExecute("", p);
+    }
+
+    fn sendTyped(c: *Conn, cmd: query.Command, target: wire.Target, name: []const u8) QueryError!void {
+        try c.sendStart();
+        try checkText(name);
+        const w = c.writer();
+        (if (cmd == .describe) wire.writeDescribe(w, target, name) else wire.writeClose(w, target, name)) catch |e| return c.encodeFailed(e);
+        return c.sendDone(cmd, null);
+    }
+
+    fn encodeFailed(c: *Conn, e: wire.EncodeError) QueryError {
+        return switch (e) {
+            error.WriteFailed => c.lost(),
+            // Refused before anything was written: the connection is fine.
+            error.EmbeddedNul => error.EmbeddedNul,
+            error.TooLarge => error.TooLarge,
+            error.InvalidArgument => error.InvalidArgument,
+        };
+    }
+
+    /// A protocol violation: broken, and the stream out of step, so nothing
+    /// more is parsed from it.
+    fn desync(c: *Conn) void {
+        c.broken = true;
+        c.desynced = true;
+    }
+
+    fn lostMidMessage(c: *Conn) QueryError {
+        c.desynced = true;
+        return c.lost();
+    }
+
+    /// The connection failed: broken from here on. A command in progress
+    /// gets libpq's connection-lost result from `getResult`.
+    fn lost(c: *Conn) QueryError {
+        c.broken = true;
+        return error.ConnectionLost;
+    }
+
+    /// Everything a request's encoders would refuse, checked before the
+    /// first byte is buffered: a refusal must not leave half a request
+    /// behind for the next one to send.
+    fn checkText(s: []const u8) QueryError!void {
+        if (std.mem.indexOfScalar(u8, s, 0) != null) return error.EmbeddedNul;
+    }
+
+    fn checkParams(p: Params, statement: []const u8) QueryError!void {
+        // As PQexecParams takes them: none (all text), or one per value.
+        if (p.formats.len != 0 and p.formats.len != p.values.len) return error.InvalidArgument;
+        // The whole Bind, before the Parse ahead of it is buffered.
+        _ = wire.bindLen("", statement, p.formats, p.values, &.{p.result_format}) catch |e| return switch (e) {
+            error.WriteFailed => unreachable, // nothing is written
+            error.EmbeddedNul => error.EmbeddedNul,
+            error.TooLarge => error.TooLarge,
+            error.InvalidArgument => error.InvalidArgument,
+        };
+    }
+
+    fn bindExecute(c: *Conn, statement: []const u8, p: Params) QueryError!void {
+        const w = c.writer();
+        wire.writeBind(w, "", statement, p.formats, p.values, &.{p.result_format}) catch |e| return c.encodeFailed(e);
+        wire.writeDescribe(w, .portal, "") catch |e| return c.encodeFailed(e);
+        wire.writeExecute(w, "", 0) catch |e| return c.encodeFailed(e);
+    }
+
+    // ── reading ─────────────────────────────────────────────────────────────
+
+    /// Whether messages starting with `tag` are taken now (pqParseInput3):
+    /// notices and notifications always; the rest while a reply is awaited,
+    /// or while idle (where an error is a notice, a ParameterStatus is
+    /// kept and anything else is dropped). Behind a result not yet taken,
+    /// messages wait.
+    fn parsable(c: *const Conn, tag: u8) bool {
+        if (tag == 'N' or tag == 'A') return true;
+        return c.m.status == .busy or c.m.status == .idle;
+    }
+
+    /// Takes every message already received that may be taken now, without
+    /// waiting (libpq's parseInput). One larger than the read buffer is read
+    /// in full here.
+    fn parseBuffered(c: *Conn) QueryError!void {
+        // After a lost connection what was received is still taken (libpq
+        // parses its buffer whatever the status); after a protocol violation
+        // the stream is out of step and nothing more is read.
+        if (c.desynced or c.stream == null) return;
+        const rd = c.reader();
+        while (true) {
+            const b = rd.buffered();
+            if (b.len < frame.header_len) return;
+            if (!c.parsable(b[0])) return;
+            const len = std.mem.readInt(u32, b[1..5], .big);
+            if (len >= 4 and len - 4 <= c.waitableLen() and b.len - frame.header_len < len - 4) return;
+            var msg = try c.readBackend();
+            defer msg.deinit(c.gpa);
+            try c.dispatch(msg.msg);
+        }
+    }
+
+    /// The largest payload waited for in the read buffer; a larger message
+    /// is read in full by `readBackend` (its rest is already on the way).
+    /// Over TLS a whole record's room stays free, or no further record could
+    /// be decrypted into the buffer and the wait would never end.
+    fn waitableLen(c: *Conn) usize {
+        const room = c.reader().buffer.len - frame.header_len;
+        return if (c.tls != null) room -| std.crypto.tls.max_ciphertext_len else room;
+    }
+
+    /// A whole message is buffered (decrypted).
+    fn messageBuffered(c: *Conn) bool {
+        const b = c.reader().buffered();
+        if (b.len < frame.header_len) return false;
+        const len = std.mem.readInt(u32, b[1..5], .big);
+        return len < 4 or b.len - frame.header_len >= len - 4;
+    }
+
+    /// TLS: decrypts the records already received in full, so that the
+    /// messages in them count as buffered. Stops where the plaintext buffer
+    /// lacks room for a whole record.
+    fn decryptBuffered(c: *Conn) QueryError!void {
+        const t = if (c.tls) |*t| t else return;
+        const sr = &c.sock_r.interface;
+        while (true) {
+            const b = sr.buffered();
+            if (b.len < 5) return;
+            const record_end = 5 + @as(usize, std.mem.readInt(u16, b[3..5], .big));
+            if (b.len < record_end) return;
+            if (t.reader.buffer.len - t.reader.bufferedLen() < std.crypto.tls.max_ciphertext_len) return;
+            t.reader.fillMore() catch {
+                c.broken = true;
+                return;
+            };
+        }
+    }
+
+    /// Waits at most `timeout` (null: without bound) for bytes from the
+    /// socket. A read that the timeout cancels consumes nothing.
+    fn waitInput(c: *Conn, timeout: ?std.Io.Duration) WaitError!void {
+        const sr = &c.sock_r.interface;
+        if (sr.bufferedLen() == sr.buffer.len) return;
+        const deadline: ?std.Io.Clock.Timestamp = if (timeout) |t| .fromNow(c.io, .{ .raw = clampWait(t), .clock = .awake }) else null;
+        bounded(c.io, deadline, fillSocket, .{c}) catch |e| switch (e) {
+            error.Timeout => {},
+            error.ReadFailed, error.EndOfStream => c.broken = true,
+            error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+            error.Canceled => return error.Canceled,
+        };
+    }
+
+    fn fillSocket(c: *Conn) (Reader.Error || std.Io.Cancelable)!void {
+        c.sock_r.interface.fillMore() catch |e| {
+            if (e == error.ReadFailed) if (c.sock_r.err) |se| if (se == error.Canceled) return error.Canceled;
+            return e;
+        };
+    }
+
+    /// One message taken: notices and notifications anywhere; the rest by
+    /// the state (`parsable`).
+    fn dispatch(c: *Conn, msg: wire.Backend) QueryError!void {
+        switch (msg) {
+            .notice_response => |f| try c.notice(f),
+            .notification_response => |n| try c.queueNotification(n.pid, n.channel, n.payload),
+            .parameter_status => |ps| try c.keepParameter(ps.name, ps.value),
+            else => switch (c.m.status) {
+                .busy => c.m.feed(c.gpa, msg) catch |e| {
+                    c.desync();
+                    return e;
+                },
+                // libpq while idle: an ErrorResponse (likely why the server
+                // is about to close) goes to the notice handler; anything
+                // else is dropped.
+                .idle => if (msg == .error_response) try c.notice(msg.error_response),
+                else => unreachable, // parsable() held it back
+            },
+        }
+    }
+
+    const Message = struct {
+        msg: wire.Backend,
+        heap: ?[]u8 = null,
+
+        fn deinit(m: *Message, gpa: Allocator) void {
+            if (m.heap) |h| gpa.free(h);
+        }
+    };
+
+    /// One backend message. One that fits the reader's buffer is decoded
+    /// in place; a larger one (a big value) is read into an allocation.
+    fn readBackend(c: *Conn) QueryError!Message {
+        const rd = c.reader();
+        const h = rd.takeArray(frame.header_len) catch return c.lost();
+        const hdr = frame.parseHeader(h) catch {
+            c.desync();
+            return error.ProtocolViolation;
+        };
+        if (hdr.payload_len > c.max_message_len) {
+            c.desync();
+            return error.MessageTooLarge;
+        }
+        if (hdr.payload_len <= rd.buffer.len) {
+            // Lost after the header: the stream stops mid-message, so what
+            // is left buffered is not a message start.
+            const payload = rd.take(hdr.payload_len) catch return c.lostMidMessage();
+            const msg = wire.decode(.{ .tag = hdr.tag, .payload = payload }) catch {
+                c.desync();
+                return error.ProtocolViolation;
+            };
+            return .{ .msg = msg };
+        }
+        // Grown as the bytes arrive: a header alone cannot make the client
+        // allocate the length it announces.
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(c.gpa);
+        while (list.items.len < hdr.payload_len) {
+            const want = @min(hdr.payload_len - list.items.len, @max(list.items.len, 1 << 16));
+            try list.ensureUnusedCapacity(c.gpa, want);
+            const dst = list.unusedCapacitySlice()[0..want];
+            rd.readSliceAll(dst) catch return c.lostMidMessage();
+            list.items.len += want;
+        }
+        const buf = try list.toOwnedSlice(c.gpa);
+        errdefer c.gpa.free(buf);
+        const msg = wire.decode(.{ .tag = hdr.tag, .payload = buf }) catch {
+            c.desync();
+            return error.ProtocolViolation;
+        };
+        return .{ .msg = msg, .heap = buf };
+    }
+
+    fn notice(c: *Conn, fields: wire.Fields) Allocator.Error!void {
+        const h = c.notice_handler orelse return;
+        var r = query.noticeFields(c.gpa, fields) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ProtocolViolation => unreachable, // building fields only
+        };
+        defer r.deinit();
+        try c.m.describe(c.gpa, &r);
+        h.handle(h.ctx, &r);
+    }
+
+    fn queueNotification(c: *Conn, pid: i32, channel: []const u8, payload: []const u8) Allocator.Error!void {
+        if (c.notifications.items.len - c.notification_head >= c.max_pending_notifications) {
+            // Full: the oldest one goes (counted), so a NOTIFY flood the
+            // caller does not read cannot grow memory without bound.
+            var old = c.popNotification().?;
+            old.deinit(c.gpa);
+            c.notifications_dropped += 1;
+        }
+        const ch = try c.gpa.dupe(u8, channel);
+        errdefer c.gpa.free(ch);
+        const pl = try c.gpa.dupe(u8, payload);
+        errdefer c.gpa.free(pl);
+        try c.notifications.append(c.gpa, .{ .pid = pid, .channel = ch, .payload = pl });
+    }
+
+    fn keepParameter(c: *Conn, name: []const u8, value: []const u8) QueryError!void {
+        if (c.parameters.count() >= startup.max_parameters and !c.parameters.contains(name)) {
+            c.desync();
+            return error.ProtocolViolation;
+        }
+        const v = try c.gpa.dupe(u8, value);
+        errdefer c.gpa.free(v);
+        const gop = try c.parameters.getOrPut(c.gpa, name);
+        if (gop.found_existing) {
+            c.gpa.free(gop.value_ptr.*);
+        } else {
+            gop.key_ptr.* = c.gpa.dupe(u8, name) catch |e| {
+                _ = c.parameters.pop();
+                return e;
+            };
+        }
+        gop.value_ptr.* = v;
+        if (std.mem.eql(u8, name, "client_encoding")) c.m.settings.display.encoding = .of(value);
+    }
+
+    /// Sends Terminate (and TLS close_notify), closes, frees.
+    pub fn close(c: *Conn) void {
+        c.terminate();
+        c.dropConnection();
+        c.freeSession();
+        for (c.notifications.items[c.notification_head..]) |*n| n.deinit(c.gpa);
+        c.notifications.deinit(c.gpa);
+        c.m.deinit(c.gpa);
+        std.crypto.secureZero(u8, &c.cancel_key_buf);
+        const gpa = c.gpa;
+        // The buffers held the password or the SCRAM messages, and the
+        // TLS plaintext: wiped before they go back.
+        std.crypto.secureZero(u8, c.slab);
+        gpa.free(c.slab);
+        gpa.destroy(c);
+    }
+
+    fn rememberAddress(c: *Conn, addr: Address) void {
+        switch (addr) {
+            .ip => |ip| c.peer_ip = ip,
+            .unix => |p| {
+                c.peer_ip = null;
+                @memcpy(c.peer_unix_buf[0..p.len], p);
+                c.peer_unix_len = p.len;
+            },
+        }
+    }
+
+    /// PQcancelCreate: what a cancel request for this connection needs, by
+    /// value, so another thread can send it while this one waits on a query.
+    /// Null when the server gave no key (libpq: "no cancellation key
+    /// received").
+    pub fn cancelToken(c: *const Conn) ?CancelToken {
+        if (c.cancel_key_len == 0) return null;
+        const pid = c.backend_pid orelse return null;
+        var t: CancelToken = .{ .host_index = c.host_index, .pid = pid, .key_len = c.cancel_key_len, .peer_ip = c.peer_ip, .unix_len = c.peer_unix_len };
+        @memcpy(t.key_buf[0..c.cancel_key_len], c.cancelKey());
+        @memcpy(t.unix_buf[0..c.peer_unix_len], c.peer_unix_buf[0..c.peer_unix_len]);
+        return t;
+    }
+
+    fn terminate(c: *Conn) void {
+        if (c.stream == null or c.broken) return;
+        wire.writeTerminate(c.writer()) catch {};
+        if (c.tls) |*t| t.end() catch {};
+        c.flush() catch {};
+    }
+
+    fn dropConnection(c: *Conn) void {
+        c.tls = null;
+        if (c.stream) |s| s.close(c.io);
+        c.stream = null;
+    }
+
+    fn freeSession(c: *Conn) void {
+        var it = c.parameters.iterator();
+        while (it.next()) |e| {
+            c.gpa.free(e.key_ptr.*);
+            c.gpa.free(e.value_ptr.*);
+        }
+        c.parameters.deinit(c.gpa);
+        c.parameters = .empty;
+        if (c.peer_certificate) |p| c.gpa.free(p);
+        c.peer_certificate = null;
+    }
+
+    fn attach(c: *Conn, stream: net.Stream) void {
+        c.stream = stream;
+        c.cert_requested = false;
+        c.cert_sent = false;
+        c.broken = false;
+        c.desynced = false;
+        c.m.deinit(c.gpa);
+        c.m = .{};
+        var off: usize = 0;
+        c.sock_r = stream.reader(c.io, c.slab[off..][0..sock_read_len]);
+        off += sock_read_len;
+        c.sock_w = stream.writer(c.io, c.slab[off..][0..sock_write_len]);
+    }
+
+    fn tlsBuffers(c: *Conn) struct { []u8, []u8, []u8 } {
+        const off = sock_read_len + sock_write_len;
+        return .{
+            c.slab[off..][0..tls_read_len],
+            c.slab[off + tls_read_len ..][0..tls_write_len],
+            c.slab[off + tls_read_len + tls_write_len ..][0..info_len],
+        };
+    }
+};
+
+const Method = enum { plaintext, ssl };
+
+/// The encryption methods one address allows, and those that failed.
+const Methods = struct {
+    allowed: std.EnumSet(Method),
+    failed: std.EnumSet(Method) = .empty,
+    plaintext_first: bool,
+
+    fn init(ssl_mode: config.SslMode, unix: bool) Methods {
+        if (unix) return .{ .allowed = .initOne(.plaintext), .plaintext_first = true };
+        var m: Methods = .{ .allowed = .empty, .plaintext_first = ssl_mode == .allow };
+        if (ssl_mode != .disable) m.allowed.insert(.ssl);
+        switch (ssl_mode) {
+            .disable, .allow, .prefer => m.allowed.insert(.plaintext),
+            else => {},
+        }
+        return m;
+    }
+
+    fn next(m: *const Methods) ?Method {
+        const order: [2]Method = if (m.plaintext_first) .{ .plaintext, .ssl } else .{ .ssl, .plaintext };
+        for (order) |x| if (m.allowed.contains(x) and !m.failed.contains(x)) return x;
+        return null;
+    }
+};
+
+/// The TLS settings shared by every attempt of one `connect`, loaded on the
+/// first handshake (as libpq reads its files only then).
+const Tls = struct {
+    loaded: bool = false,
+    bundle: Certificate.Bundle = .empty,
+    /// The roots in use: `bundle` (loaded from a file) or the caller's.
+    roots: *Certificate.Bundle = undefined,
+    /// The CRLs in use: `crls` or the caller's.
+    crl_list: []const []const u8 = &.{},
+    lock: std.Io.RwLock = .init,
+    have_root: bool = false,
+    /// CRLs (DER, owned) and whether they are checked: libpq turns checking
+    /// on for every certificate of the chain once a CRL file or directory
+    /// loaded (OpenSSL's CRL_CHECK | CRL_CHECK_ALL).
+    crls: std.ArrayList([]u8) = .empty,
+    crl_check: bool = false,
+    client: tlsclient.ClientKeyPair = undefined,
+    have_client: bool = false,
+    /// The client certificate in use: `client` or the caller's.
+    client_ref: ?*const tlsclient.ClientKeyPair = null,
+    load_error: ?Error = null,
+
+    fn deinit(t: *Tls, gpa: Allocator) void {
+        t.bundle.deinit(gpa);
+        for (t.crls.items) |c| gpa.free(c);
+        t.crls.deinit(gpa);
+        if (t.have_client) t.client.deinit(gpa);
+    }
+
+    fn load(t: *Tls, gpa: Allocator, io: std.Io, r: *const config.Resolved, options: Options) void {
+        if (t.loaded) return;
+        t.loaded = true;
+        t.roots = &t.bundle;
+        t.loadAll(gpa, io, r, options) catch |e| {
+            t.load_error = e;
+        };
+        t.crl_list = options.crls orelse t.crls.items;
+    }
+
+    fn loadAll(t: *Tls, gpa: Allocator, io: std.Io, r: *const config.Resolved, options: Options) Error!void {
+        const env = options.env;
+        const system = try t.loadRoots(gpa, io, r, options);
+        // CRLs handed over in memory are checked with any roots, the system
+        // store included (a review finding: they were ignored there); libpq
+        // reads CRL FILES only beside a root file, not with the system store.
+        if (options.crls != null) {
+            if (t.have_root) t.crl_check = true;
+        } else if (t.have_root and !system) try t.loadCrls(gpa, r, env);
+        if (options.client_certificate) |kp| {
+            if (r.ssl_cert_mode != .disable) {
+                t.client_ref = kp;
+            }
+        } else {
+            try t.loadClient(gpa, r, env);
+            if (t.have_client) t.client_ref = &t.client;
+        }
+    }
+
+    /// Returns whether the roots are the system store.
+    fn loadRoots(t: *Tls, gpa: Allocator, io: std.Io, r: *const config.Resolved, options: Options) Error!bool {
+        const env = options.env;
+        const verify = r.ssl_mode == .verify_ca or r.ssl_mode == .verify_full;
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = nonEmpty(r.get("sslrootcert")) orelse homePath(&path_buf, env, "root.crt");
+        if (path != null and std.mem.eql(u8, path.?, "system")) {
+            t.roots = options.system_roots orelse return error.SystemRootCertificatesUnavailable;
+            t.have_root = true;
+            return true;
+        }
+        if (options.roots) |b| {
+            t.roots = b;
+            t.have_root = true;
+            return false;
+        }
+        const now = std.Io.Clock.real.now(io);
+        const pem = (try readOptional(gpa, env, path, error.RootCertificateInvalid)) orelse {
+            if (verify) return error.RootCertificateMissing;
+            return false;
+        };
+        defer gpa.free(pem);
+        const added = addPemCertificates(&t.bundle, gpa, pem, now.toSeconds()) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.RootCertificateInvalid,
+        };
+        if (added == 0) return error.RootCertificateInvalid;
+        t.have_root = true;
+        return false;
+    }
+
+    /// `sslcrl` (else `~/.postgresql/root.crl` when `sslcrldir` is unset
+    /// too) and `sslcrldir`, as OpenSSL's X509_STORE_load_locations takes
+    /// them: a file must hold at least one PEM object, a directory only has
+    /// to be named, and either failing leaves CRLs unchecked. A directory is
+    /// read as OpenSSL's hashed lookup reads it: files named `<8 hex>.r<n>`.
+    fn loadCrls(t: *Tls, gpa: Allocator, r: *const config.Resolved, env: config.Environment) Error!void {
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = nonEmpty(r.get("sslcrldir"));
+        const file = nonEmpty(r.get("sslcrl")) orelse if (dir == null) homePath(&path_buf, env, "root.crl") else null;
+        if (file == null and dir == null) return;
+        if (file) |f| {
+            const text = (readOptional(gpa, env, f, error.CrlInvalid) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            }) orelse return;
+            defer gpa.free(text);
+            if (try t.addCrls(gpa, text) == 0) return;
+        }
+        if (dir) |d| {
+            if (env.listDirFn) |list| {
+                const names = list(env.ctx, gpa, d) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.ReadFailed => null,
+                };
+                if (names) |ns| {
+                    defer {
+                        for (ns) |n| gpa.free(n);
+                        gpa.free(ns);
+                    }
+                    for (ns) |n| {
+                        if (!isHashedCrlName(n)) continue;
+                        const full = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ d, n }) catch continue;
+                        const text = (readOptional(gpa, env, full, error.CrlInvalid) catch |e| switch (e) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => null,
+                        }) orelse continue;
+                        defer gpa.free(text);
+                        _ = try t.addCrls(gpa, text);
+                    }
+                }
+            }
+        }
+        t.crl_check = true;
+    }
+
+    /// Keeps every `X509 CRL` block of `text`; returns how many PEM objects
+    /// (CRLs and certificates) OpenSSL would have counted.
+    fn addCrls(t: *Tls, gpa: Allocator, text: []const u8) Allocator.Error!usize {
+        var it = keycodec.pem.Iterator.init(text);
+        var objects: usize = 0;
+        while (it.next() catch return objects) |b| {
+            const is_crl = std.mem.eql(u8, b.label, "X509 CRL");
+            if (!is_crl and !std.mem.eql(u8, b.label, "CERTIFICATE") and !std.mem.eql(u8, b.label, "TRUSTED CERTIFICATE")) continue;
+            objects += 1;
+            if (!is_crl) continue;
+            const buf = try gpa.alloc(u8, b.decodedLenBound());
+            const der = b.decode(buf) catch {
+                gpa.free(buf);
+                continue;
+            };
+            const owned = gpa.realloc(buf, der.len) catch buf;
+            t.crls.append(gpa, owned[0..der.len]) catch |e| {
+                gpa.free(owned);
+                return e;
+            };
+        }
+        return objects;
+    }
+
+    /// The client certificate and key, as libpq's initialize_SSL reads them.
+    fn loadClient(t: *Tls, gpa: Allocator, r: *const config.Resolved, env: config.Environment) Error!void {
+        if (r.ssl_cert_mode == .disable) return;
+        var cert_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cert_path = nonEmpty(r.get("sslcert")) orelse homePath(&cert_buf, env, "postgresql.crt") orelse return;
+        // A missing certificate file: no client certificate, the server decides.
+        const chain = (try readOptional(gpa, env, cert_path, error.ClientCertificateInvalid)) orelse return;
+        defer gpa.free(chain);
+        var key_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const key_path = if (nonEmpty(r.get("sslkey"))) |k| blk: {
+            if (std.mem.indexOfScalar(u8, k, ':') != null) return error.SslEngineUnsupported;
+            break :blk k;
+        } else homePath(&key_buf, env, "postgresql.key") orelse return error.ClientKeyMissing;
+        if (env.statFn) |stat| {
+            const info = stat(env.ctx, key_path) orelse return error.ClientKeyMissing;
+            if (!info.regular) return error.ClientKeyNotRegular;
+            const forbidden: u32 = if (info.root_owned) 0o137 else 0o077;
+            if (info.mode & forbidden != 0) return error.ClientKeyPermissions;
+        }
+        const key = (try readOptional(gpa, env, key_path, error.ClientKeyInvalid)) orelse return error.ClientKeyMissing;
+        defer {
+            std.crypto.secureZero(u8, key);
+            gpa.free(key);
+        }
+        t.client.fromPem(gpa, chain, key, nonEmpty(r.get("sslpassword"))) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.MissingCertificate, error.MalformedCertificate => error.ClientCertificateInvalid,
+            error.PasswordRequired => error.ClientKeyPasswordRequired,
+            error.IncorrectPassword => error.ClientKeyPasswordIncorrect,
+            error.KeyMismatch => error.ClientKeyMismatch,
+            error.InvalidPem, error.MissingPrivateKey, error.MalformedKey, error.UnsupportedKey, error.KeyDerivationTooExpensive => error.ClientKeyInvalid,
+        };
+        t.have_client = true;
+    }
+};
+
+/// `<home>/.postgresql/<name>`, null without a home directory.
+fn homePath(buf: []u8, env: config.Environment, name: []const u8) ?[]const u8 {
+    const h = env.homeDir() orelse return null;
+    return std.fmt.bufPrint(buf, "{s}/.postgresql/{s}", .{ h, name }) catch null;
+}
+
+/// The file's bytes, null when the path is null or the file does not exist.
+fn readOptional(gpa: Allocator, env: config.Environment, path: ?[]const u8, comptime unreadable: Error) Error!?[]u8 {
+    const p = path orelse return null;
+    return env.readFileFn(env.ctx, gpa, p) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.ReadFailed => unreadable,
+    };
+}
+
+/// OpenSSL's hashed CRL file name: eight hex digits, ".r", a number.
+fn isHashedCrlName(n: []const u8) bool {
+    if (n.len < 11 or !std.mem.eql(u8, n[8..10], ".r")) return false;
+    for (n[0..8]) |ch| if (!std.ascii.isHex(ch)) return false;
+    for (n[10..]) |ch| if (!std.ascii.isDigit(ch)) return false;
+    return true;
+}
+
+/// What tlsclient's verification hook checks: libpq's verify-full host
+/// name, and the CRLs.
+const PeerCheck = struct {
+    host_check: bool,
+    host: ?[]const u8,
+    crls: []const []const u8,
+    crl_check: bool,
+    now_sec: i64,
+    failure: ?Error = null,
+
+    fn verify(ctx: ?*anyopaque, info: *const tlsclient.Client.ConnectionInfo) anyerror!void {
+        const self: *PeerCheck = @ptrCast(@alignCast(ctx.?));
+        self.check(info.peerCertificates(), info.verifiedChain()) catch |e| {
+            self.failure = e;
+            return e;
+        };
+    }
+
+    fn check(self: *const PeerCheck, peer: []const []const u8, verified: []const []const u8) Error!void {
+        if (self.crl_check) try checkCrls(self.crls, verified, self.now_sec);
+        if (self.host_check) {
+            const host = self.host orelse return error.ServerNameMismatch;
+            if (peer.len == 0) return error.ServerNameMismatch;
+            tlsname.verify(peer[0], host) catch return error.ServerNameMismatch;
+        }
+    }
+};
+
+/// Every certificate of the verified chain but the trust anchor must be
+/// covered by a CRL of its issuer and not be on it.
+fn checkCrls(crls: []const []const u8, chain: []const []const u8, now_sec: i64) Error!void {
+    if (chain.len < 2) return;
+    for (chain[0 .. chain.len - 1], chain[1..]) |cert, issuer| {
+        const covered = for (crls) |crl| {
+            const status = x509.crl.checkRevocation(crl, cert, issuer, .{ .now_sec = now_sec }) catch |e| switch (e) {
+                // Another issuer's CRL.
+                error.CrlIssuerMismatch => continue,
+                else => return error.CrlInvalid,
+            };
+            switch (status) {
+                .good => break true,
+                .revoked => return error.CertificateRevoked,
+            }
+        } else false;
+        if (!covered) return error.CrlMissing;
+    }
+}
+
+/// libpq's keylog callback: each secret line appended to `sslkeylogfile`,
+/// through `Environment.appendFileFn` (errors ignored, as libpq ignores them).
+/// A writer with no buffer, so each write tlsclient makes goes out at once,
+/// during the handshake and after it.
+const KeyLogFile = struct {
+    env_ctx: ?*anyopaque,
+    append: *const fn (ctx: ?*anyopaque, path: []const u8, bytes: []const u8) void,
+    path: []const u8,
+    writer: Writer,
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const self: *KeyLogFile = @alignCast(@fieldParentPtr("writer", w));
+        var total: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            self.append(self.env_ctx, self.path, d);
+            total += d.len;
+        }
+        for (0..splat) |_| self.append(self.env_ctx, self.path, data[data.len - 1]);
+        total += data[data.len - 1].len * splat;
+        return total;
+    }
+};
+
+/// Adds every CERTIFICATE block of `pem` to `bundle`; returns how many.
+fn addPemCertificates(bundle: *Certificate.Bundle, gpa: Allocator, pem: []const u8, now_sec: i64) !usize {
+    var it = keycodec.pem.Iterator.init(pem);
+    var n: usize = 0;
+    while (try it.next()) |block| {
+        if (!std.mem.eql(u8, block.label, "CERTIFICATE")) continue;
+        const bound = block.decodedLenBound();
+        try bundle.bytes.ensureUnusedCapacity(gpa, bound);
+        // std's bundle indexes its bytes with u32.
+        const start = std.math.cast(u32, bundle.bytes.items.len) orelse return error.OutOfMemory;
+        if (bundle.bytes.items.len + bound > std.math.maxInt(u32)) return error.OutOfMemory;
+        const der = try block.decode(bundle.bytes.unusedCapacitySlice()[0..bound]);
+        // std's parse indexes past a malformed certificate's end: only a
+        // structurally sound one goes in (x509.safe), the rest is skipped.
+        x509.safe.validateForStdParse(der) catch continue;
+        bundle.bytes.items.len += der.len;
+        const before = bundle.map.count();
+        try bundle.parseCert(gpa, start, now_sec);
+        if (bundle.map.count() > before) n += 1;
+    }
+    return n;
+}
+
+/// Connects to the first host that accepts, as libpq does.
+pub fn connect(gpa: Allocator, io: std.Io, r: *const config.Resolved, options: Options, diag: ?*Diagnostic) Error!*Conn {
+    var d_local: Diagnostic = .{};
+    const d = diag orelse &d_local;
+    d.* = .{};
+    if (r.gss_enc_mode == .require) return error.GssEncryptionRequired;
+    const timeout = try connectTimeout(r);
+
+    const c = try gpa.create(Conn);
+    errdefer gpa.destroy(c);
+    c.* = .{ .gpa = gpa, .io = io, .slab = try gpa.alloc(u8, slab_len) };
+    errdefer gpa.free(c.slab);
+    // What a failed connect leaves in the query machine (a target check's
+    // query) goes with it.
+    errdefer c.m.deinit(gpa);
+
+    var tls: Tls = .{};
+    defer tls.deinit(gpa);
+
+    const order = try gpa.alloc(usize, r.hosts.len);
+    defer gpa.free(order);
+    for (order, 0..) |*o, i| o.* = i;
+    if (r.load_balance_hosts == .random) shuffle(io, usize, order);
+
+    var last: Error = error.ConnectionFailed;
+    // prefer-standby: a second pass over every host takes any server when
+    // the first found no standby (libpq's SERVER_TYPE_PREFER_STANDBY_PASS2).
+    var target = r.target_session_attrs;
+    pass: while (true) {
+        try onePass(c, r, options, &tls, order, target, timeout, d, &last) orelse {
+            if (target == .prefer_standby and r.hosts.len > 0) {
+                target = .any;
+                continue :pass;
+            }
+            return last;
+        };
+        return c;
+    }
+}
+
+/// One pass over the hosts; null when none took the connection.
+fn onePass(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, order: []const usize, target: config.TargetSessionAttrs, timeout: ?std.Io.Duration, d: *Diagnostic, last: *Error) Error!?void {
+    const io = c.io;
+    for (order) |hi| {
+        d.host_index = hi;
+        const h = r.hosts[hi];
+        const port = parsePort(h.port) catch |e| switch (e) {
+            error.InvalidPort => return error.InvalidPort,
+            error.OutOfRange => continue,
+        };
+        var addrs: AddressList = .{};
+        addrs.resolve(io, h, port) catch continue;
+        if (r.load_balance_hosts == .random) shuffle(io, net.IpAddress, addrs.ip[0..addrs.len]);
+        for (0..addrs.count()) |ai| {
+            // connect_timeout bounds each address's whole attempt (every
+            // reconnect for another encryption method, the target check
+            // included); a timeout moves to the next address.
+            const deadline: ?std.Io.Clock.Timestamp = if (timeout) |t| std.Io.Clock.Timestamp.fromNow(io, .{ .raw = t, .clock = .awake }) else null;
+            const outcome = bounded(io, deadline, attempt, .{ c, r, options, tls, hi, addrs.get(ai), target, d, Purpose.startup }) catch |e| switch (e) {
+                error.Timeout => blk: {
+                    c.dropConnection();
+                    c.freeSession();
+                    break :blk Outcome.next_address;
+                },
+                // A single-threaded Io: unbounded, as before.
+                error.ConcurrencyUnavailable => try attempt(c, r, options, tls, hi, addrs.get(ai), target, d, .startup),
+                else => |x| return x,
+            };
+            switch (outcome) {
+                .ready => return {},
+                .next_address => last.* = error.ConnectionFailed,
+                .next_host => {
+                    last.* = error.ServerError;
+                    break;
+                },
+                .wrong_server => {
+                    last.* = error.TargetSessionAttrsNotMet;
+                    break;
+                },
+            }
+        }
+    }
+    return null;
+}
+
+/// A cancel request's target (`Conn.cancelToken`).
+pub const CancelToken = struct {
+    /// The host (in the same `Resolved`) the connection went to.
+    host_index: usize,
+    pid: i32,
+    key_buf: [wire.max_cancel_key_len]u8 = undefined,
+    key_len: usize,
+    peer_ip: ?net.IpAddress,
+    unix_buf: [net.UnixAddress.max_len + 1]u8 = undefined,
+    unix_len: usize = 0,
+
+    pub fn key(t: *const CancelToken) []const u8 {
+        return t.key_buf[0..t.key_len];
+    }
+
+    fn address(t: *const CancelToken) Address {
+        if (t.peer_ip) |ip| return .{ .ip = ip };
+        return .{ .unix = t.unix_buf[0..t.unix_len] };
+    }
+};
+
+/// PQcancelBlocking: asks the server to cancel what the connection the
+/// token came from is running. A new connection to that host and address,
+/// with the same encryption negotiation as `connect` (so a cancel goes over
+/// TLS when the configuration says so) and `connect_timeout`; then the
+/// CancelRequest, and the server's close as the answer. `r` and `options`
+/// must be the ones the connection was made with. Whether a query was
+/// actually canceled shows on that connection (SQLSTATE 57014).
+pub fn cancel(gpa: Allocator, io: std.Io, r: *const config.Resolved, options: Options, token: *const CancelToken, diag: ?*Diagnostic) Error!void {
+    var d_local: Diagnostic = .{};
+    const d = diag orelse &d_local;
+    d.* = .{ .host_index = token.host_index };
+    if (token.host_index >= r.hosts.len) return error.InvalidCancelToken;
+    // The token's fields are public: a hand-made one is checked, not trusted.
+    if (token.key_len > token.key_buf.len or token.unix_len > token.unix_buf.len) return error.InvalidCancelToken;
+    const timeout = try connectTimeout(r);
+    const c = try gpa.create(Conn);
+    defer gpa.destroy(c);
+    c.* = .{ .gpa = gpa, .io = io, .slab = try gpa.alloc(u8, slab_len) };
+    defer {
+        std.crypto.secureZero(u8, c.slab);
+        gpa.free(c.slab);
+    }
+    defer {
+        c.dropConnection();
+        c.freeSession();
+    }
+    var tls: Tls = .{};
+    defer tls.deinit(gpa);
+    const deadline: ?std.Io.Clock.Timestamp = if (timeout) |t| std.Io.Clock.Timestamp.fromNow(io, .{ .raw = t, .clock = .awake }) else null;
+    const args = .{ c, r, options, &tls, token.host_index, token.address(), config.TargetSessionAttrs.any, d, Purpose{ .cancel = token } };
+    const outcome = bounded(io, deadline, attempt, args) catch |e| switch (e) {
+        error.Timeout => return error.ConnectionFailed,
+        error.ConcurrencyUnavailable => try @call(.auto, attempt, args),
+        else => |x| return x,
+    };
+    if (outcome != .ready) return error.ConnectionFailed;
+}
+
+/// The CancelRequest, then libpq's PQcancelPoll: the server's close is the
+/// answer; any byte instead is an unexpected response.
+fn sendCancel(c: *Conn, t: *const CancelToken) Error!void {
+    const w = c.writer();
+    wire.writeCancelRequest(w, t.pid, t.key()) catch return fail(c, error.ConnectionLost);
+    c.flush() catch return fail(c, error.ConnectionLost);
+    const rd = c.reader();
+    _ = rd.takeByte() catch |e| switch (e) {
+        error.EndOfStream => return,
+        error.ReadFailed => {
+            // A TLS close without close_notify is the server's normal
+            // answer here (libpq takes the SSL EOF as success).
+            if (c.tls) |*tc| if (tc.read_err != null and tc.read_err.? == error.TlsConnectionTruncated) return;
+            return fail(c, error.ConnectionLost);
+        },
+    };
+    return fail(c, error.UnexpectedCancelResponse);
+}
+
+const Address = union(enum) {
+    ip: net.IpAddress,
+    unix: []const u8,
+};
+
+const AddressList = struct {
+    ip: [32]net.IpAddress = undefined,
+    len: usize = 0,
+    unix_buf: [net.UnixAddress.max_len + 1]u8 = undefined,
+    unix_len: ?usize = null,
+
+    fn count(l: *const AddressList) usize {
+        return if (l.unix_len != null) 1 else l.len;
+    }
+
+    fn get(l: *const AddressList, i: usize) Address {
+        if (l.unix_len) |n| return .{ .unix = l.unix_buf[0..n] };
+        return .{ .ip = l.ip[i] };
+    }
+
+    fn resolve(l: *AddressList, io: std.Io, h: config.Host, port: u16) !void {
+        switch (h.kind) {
+            .unix_socket => {
+                // libpq: "<dir>/.s.PGSQL.<port>", shorter than sun_path; a
+                // leading '@' is the abstract namespace.
+                const p = std.fmt.bufPrint(&l.unix_buf, "{s}/.s.PGSQL.{d}", .{ h.host.?, port }) catch return error.PathTooLong;
+                if (p.len >= net.UnixAddress.max_len) return error.PathTooLong;
+                if (p[0] == '@') l.unix_buf[0] = 0;
+                l.unix_len = p.len;
+            },
+            .address => {
+                l.ip[0] = try net.IpAddress.parse(h.hostaddr.?, port);
+                l.len = 1;
+            },
+            .name => {
+                const name = h.host.?;
+                // An address literal needs no lookup.
+                if (net.IpAddress.parse(name, port)) |ip| {
+                    l.ip[0] = ip;
+                    l.len = 1;
+                    return;
+                } else |_| {}
+                const hn = try net.HostName.init(name);
+                // std's hosts-file reader queues one result per matching line,
+                // uncapped, and nothing drains the queue while lookup runs.
+                var buf: [256]net.HostName.LookupResult = undefined;
+                var q: std.Io.Queue(net.HostName.LookupResult) = .init(&buf);
+                // std blocks a lookup on a full queue: drain it while the
+                // lookup runs on a task of its own (on an Io that cannot run
+                // one, inline, as far as the buffer holds).
+                var task = io.concurrent(net.HostName.lookup, .{ hn, io, &q, .{ .port = port } }) catch null;
+                defer if (task) |*t| t.cancel(io) catch {};
+                if (task == null) try hn.lookup(io, &q, .{ .port = port });
+                while (q.getOne(io)) |res| switch (res) {
+                    .address => |a| if (l.len < l.ip.len) {
+                        l.ip[l.len] = a;
+                        l.len += 1;
+                    },
+                    .canonical_name => {},
+                } else |err| switch (err) {
+                    error.Closed => {},
+                    error.Canceled => return error.Canceled,
+                }
+                if (task) |t0| {
+                    // Awaited through a copy: clearing `task` first would
+                    // leave the defer nothing to cancel, and awaiting the
+                    // cleared payload would leak the future (a mutation-run
+                    // finding).
+                    var t = t0;
+                    task = null;
+                    try t.await(io);
+                }
+                if (l.len == 0) return error.NoAddressReturned;
+            },
+        }
+    }
+};
+
+const Outcome = enum { ready, next_address, next_host, wrong_server };
+
+/// One address: the encryption methods in libpq's order, reconnecting where
+/// libpq does.
+/// What an attempt opens the connection for.
+const Purpose = union(enum) {
+    startup,
+    /// Send this CancelRequest, then wait for the server to close.
+    cancel: *const CancelToken,
+};
+
+fn attempt(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, hi: usize, addr: Address, target: config.TargetSessionAttrs, d: *Diagnostic, purpose: Purpose) Error!Outcome {
+    const io = c.io;
+    var methods = Methods.init(r.ssl_mode, addr == .unix);
+    if (addr == .unix and nonEmpty(r.get("requirepeer")) != null) return error.RequirePeerUnsupported;
+    var method = methods.next() orelse return error.SslNotSupported;
+    connection: while (true) {
+        const stream = (switch (addr) {
+            // `.timeout` stays `.none`: std's Io.Threaded panics on any other
+            // value ("TODO implement netConnectIpPosix with timeout").
+            .ip => |ip| ip.connect(io, .{ .mode = .stream }),
+            .unix => |p| (net.UnixAddress{ .path = p }).connect(io),
+        }) catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            else => return .next_address,
+        };
+        c.attach(stream);
+        // A direct TLS handshake has nothing to negotiate on the old socket.
+        negotiate: while (true) {
+            if (method == .ssl) {
+                if (r.ssl_negotiation == .postgres) {
+                    switch (try sslRequest(c)) {
+                        .accepted => {},
+                        .refused => {
+                            methods.failed.insert(.ssl);
+                            method = methods.next() orelse return fail(c, error.SslNotSupported);
+                            continue :negotiate;
+                        },
+                    }
+                }
+                handshake(c, r, options, tls, hi) catch |e| switch (e) {
+                    error.OutOfMemory, error.Canceled, error.RandomUnavailable, error.TlsVersionUnsupported => return fail(c, e),
+                    else => {
+                        methods.failed.insert(.ssl);
+                        c.dropConnection();
+                        method = methods.next() orelse return e;
+                        continue :connection;
+                    },
+                };
+            }
+            break :negotiate;
+        }
+        if (purpose == .cancel) {
+            try sendCancel(c, purpose.cancel);
+            return .ready;
+        }
+        switch (try runStartup(c, r, options, hi, d)) {
+            .ready => {
+                c.max_message_len = options.max_message_len;
+                c.m.settings = .{
+                    .verbosity = options.verbosity,
+                    .show_context = options.show_context,
+                    .display = .{
+                        // libpq starts at SQL_ASCII until the server says
+                        // otherwise (a real server always does).
+                        .encoding = .of(c.parameter("client_encoding") orelse "SQL_ASCII"),
+                        .wide = options.wide_char,
+                    },
+                };
+                // A failed check (the connection lost, a reply out of
+                // protocol, the timeout) closes like any failed attempt.
+                const fits = checkTarget(c, target) catch |e| return fail(c, e);
+                if (!fits) {
+                    // libpq closes politely and tries the next host (not
+                    // the next address of this one).
+                    c.terminate();
+                    c.dropConnection();
+                    c.freeSession();
+                    return .wrong_server;
+                }
+                c.host_index = hi;
+                c.rememberAddress(addr);
+                c.notice_handler = options.notice_handler;
+                c.max_pending_notifications = @max(options.max_pending_notifications, 1);
+                return .ready;
+            },
+            .cannot_connect_now => {
+                c.dropConnection();
+                c.freeSession();
+                return .next_host;
+            },
+            .refused => {
+                methods.failed.insert(method);
+                c.dropConnection();
+                c.freeSession();
+                method = methods.next() orelse return error.ServerError;
+                continue :connection;
+            },
+        }
+    }
+}
+
+fn fail(c: *Conn, e: Error) Error {
+    c.dropConnection();
+    c.freeSession();
+    return e;
+}
+
+/// SSLRequest and its one-byte answer.
+fn sslRequest(c: *Conn) Error!enum { accepted, refused } {
+    const w = &c.sock_w.interface;
+    wire.writeSslRequest(w) catch return fail(c, error.ConnectionLost);
+    w.flush() catch return fail(c, error.ConnectionLost);
+    const rd = &c.sock_r.interface;
+    const answer = rd.takeByte() catch return fail(c, error.ConnectionLost);
+    switch (answer) {
+        'S' => {
+            // Whatever is buffered already came before the handshake, in
+            // the clear: a man in the middle's (CVE-2021-23222).
+            if (rd.bufferedLen() != 0) return fail(c, error.UnencryptedDataAfterSslResponse);
+            return .accepted;
+        },
+        'N' => {
+            if (rd.bufferedLen() != 0) return fail(c, error.ProtocolViolation);
+            return .refused;
+        },
+        // Not read: the server is not authenticated (CVE-2024-10977).
+        'E' => return fail(c, error.SslErrorResponse),
+        else => return fail(c, error.SslInvalidResponse),
+    }
+}
+
+/// Answers a CertificateRequest with the loaded client certificate, and
+/// notes that one came (libpq's `cert_cb`).
+const ClientCert = struct {
+    pair: ?*const tlsclient.ClientKeyPair,
+    requested: bool = false,
+
+    fn select(ctx: ?*anyopaque, _: *const tlsclient.Client.CertificateRequestInfo) ?tlsclient.Client.ClientAuth {
+        const self: *ClientCert = @ptrCast(@alignCast(ctx.?));
+        self.requested = true;
+        return if (self.pair) |p| p.clientAuth() else null;
+    }
+};
+
+fn tlsVersion(v: ?[]const u8) ?std.crypto.tls.ProtocolVersion {
+    const s = nonEmpty(v) orelse return null;
+    // config.resolve accepted only libpq's four names.
+    if (std.ascii.eqlIgnoreCase(s, "TLSv1.3")) return .tls_1_3;
+    if (std.ascii.eqlIgnoreCase(s, "TLSv1.2")) return .tls_1_2;
+    if (std.ascii.eqlIgnoreCase(s, "TLSv1.1")) return .tls_1_1;
+    return .tls_1_0;
+}
+
+/// libpq's SNI rule: no SNI for a host of only digits and dots, or with a colon.
+fn sniName(r: *const config.Resolved, host: ?[]const u8) []const u8 {
+    const sni = r.get("sslsni") orelse "1";
+    if (sni.len == 0 or sni[0] != '1') return "";
+    const h = host orelse return "";
+    if (h.len == 0) return "";
+    if (std.mem.indexOfScalar(u8, h, ':') != null) return "";
+    for (h) |ch| if (!(std.ascii.isDigit(ch) or ch == '.')) return h;
+    return "";
+}
+
+fn handshake(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, hi: usize) Error!void {
+    const io = c.io;
+    tls.load(c.gpa, io, r, options);
+    if (tls.load_error) |e| return e;
+    const host = r.hosts[hi].host;
+    var min = tlsVersion(r.get("ssl_min_protocol_version")) orelse .tls_1_2;
+    var max = tlsVersion(r.get("ssl_max_protocol_version")) orelse .tls_1_3;
+    if (@backingInt(max) < @backingInt(std.crypto.tls.ProtocolVersion.tls_1_2)) return error.TlsVersionUnsupported;
+    if (@backingInt(min) < @backingInt(std.crypto.tls.ProtocolVersion.tls_1_2)) min = .tls_1_2;
+    if (@backingInt(max) > @backingInt(std.crypto.tls.ProtocolVersion.tls_1_3)) max = .tls_1_3;
+
+    var entropy: [tlsclient.Client.Options.entropy_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &entropy);
+    io.randomSecure(&entropy) catch return error.RandomUnavailable;
+    const tls_r, const tls_w, const info_buf = c.tlsBuffers();
+    c.tls_info = .init(info_buf);
+    const now = std.Io.Clock.real.now(io);
+    var check: PeerCheck = .{
+        .host_check = r.ssl_mode == .verify_full,
+        .host = host,
+        .crls = tls.crl_list,
+        .crl_check = tls.crl_check,
+        .now_sec = now.toSeconds(),
+    };
+    var client: ClientCert = .{ .pair = tls.client_ref };
+    defer {
+        c.cert_requested = client.requested;
+        c.cert_sent = client.requested and client.pair != null;
+    }
+    const log_writer: ?*Writer = options.key_log orelse if (nonEmpty(r.get("sslkeylogfile"))) |path| blk: {
+        const append = options.env.appendFileFn orelse break :blk null;
+        c.key_log_file = .{ .env_ctx = options.env.ctx, .append = append, .path = path, .writer = .{ .vtable = &.{ .drain = KeyLogFile.drain }, .buffer = &.{} } };
+        break :blk &c.key_log_file.writer;
+    } else null;
+    const key_log: ?*tlsclient.Client.SslKeyLog = if (log_writer) |lw| blk: {
+        c.key_log = .{ .client_key_seq = 0, .server_key_seq = 0, .client_random = undefined, .writer = lw };
+        break :blk &c.key_log;
+    } else null;
+    c.tls = @as(tlsclient.Client, undefined);
+    tlsclient.Client.initInto(&c.tls.?, &c.sock_r.interface, &c.sock_w.interface, .{
+        .host = .no_verification,
+        .server_name = sniName(r, host),
+        .ca = if (tls.have_root) .{ .bundle = .{ .gpa = c.gpa, .io = io, .lock = &tls.lock, .bundle = tls.roots } } else .no_verification,
+        .read_buffer = tls_r,
+        .write_buffer = tls_w,
+        .entropy = &entropy,
+        .realtime_now = now,
+        .alpn_protocols = &.{alpn_protocol},
+        .min_version = min,
+        .max_version = max,
+        .connection_info = &c.tls_info,
+        .verify_connection = if (check.host_check or check.crl_check) .{ .context = &check, .verify = PeerCheck.verify } else null,
+        .client_auth_select = .{ .context = &client, .select = ClientCert.select },
+        .ssl_key_log = key_log,
+    }) catch |e| {
+        c.tls = null;
+        return switch (e) {
+            error.Canceled => error.Canceled,
+            error.TlsConnectionRejected => check.failure orelse error.ServerNameMismatch,
+            error.TlsCertificateNotVerified, error.CertificateIssuerMismatch, error.CertificateExpired, error.CertificateNotYetValid, error.CertificateSignatureInvalid => error.ServerCertificateInvalid,
+            else => error.TlsHandshakeFailed,
+        };
+    };
+    if (r.ssl_negotiation == .direct and c.tls.?.alpn_protocol == null) {
+        c.tls = null;
+        return error.DirectSslWithoutAlpn;
+    }
+    const certs = c.tls_info.peerCertificates();
+    if (certs.len > 0) c.peer_certificate = try c.gpa.dupe(u8, certs[0]);
+}
+
+/// libpq's CONNECTION_CHECK_TARGET: whether this server is the kind
+/// `target_session_attrs` asks for. From ParameterStatus when the server
+/// reported `default_transaction_read_only` and `in_hot_standby` (14+), else
+/// by asking (`SHOW transaction_read_only`, `pg_is_in_recovery()`). A query
+/// that does not answer with one row rejects the server; a failed connection
+/// fails the connect.
+fn checkTarget(c: *Conn, target: config.TargetSessionAttrs) Error!bool {
+    switch (target) {
+        .any => return true,
+        .read_write, .read_only => {
+            var ro = boolParameter(c, "default_transaction_read_only");
+            var hs = boolParameter(c, "in_hot_standby");
+            if (ro == null or hs == null) {
+                // "on" proves one of the two; for the test, both.
+                const on = (try askOne(c, "SHOW transaction_read_only", "on")) orelse return false;
+                ro = on;
+                hs = on;
+            }
+            const read_only = ro.? or hs.?;
+            return if (target == .read_write) !read_only else read_only;
+        },
+        .primary, .standby, .prefer_standby => {
+            const hs = boolParameter(c, "in_hot_standby") orelse
+                (try askOne(c, "SELECT pg_catalog.pg_is_in_recovery()", "t")) orelse return false;
+            return if (target == .primary) !hs else hs;
+        },
+    }
+}
+
+/// A ParameterStatus as libpq reads these two: "on" is yes, anything else no.
+fn boolParameter(c: *const Conn, name: []const u8) ?bool {
+    const v = c.parameter(name) orelse return null;
+    return std.mem.eql(u8, v, "on");
+}
+
+/// One query that must answer one row; whether its value starts with
+/// `yes`, null when it did not answer so.
+fn askOne(c: *Conn, sql: []const u8, yes: []const u8) Error!?bool {
+    var res = c.exec(sql) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ConnectionLost,
+    };
+    defer res.deinit();
+    if (c.broken) return error.ConnectionLost;
+    if (res.status != .tuples_ok or res.ntuples != 1 or res.fields.len == 0) return null;
+    const v = res.value(0, 0) orelse return false;
+    return std.mem.startsWith(u8, v, yes);
+}
+
+const StartupOutcome = enum { ready, refused, cannot_connect_now };
+
+fn runStartup(c: *Conn, r: *const config.Resolved, options: Options, hi: usize, d: *Diagnostic) Error!StartupOutcome {
+    var arena: std.heap.ArenaAllocator = .init(c.gpa);
+    defer arena.deinit();
+    const params = try startupParams(arena.allocator(), r, options.env);
+    // tls-server-end-point, for SCRAM-SHA-256-PLUS.
+    var cbind_buf: [scram.max_cbind_len]u8 = undefined;
+    const cbind: ?[]const u8 = if (c.peer_certificate) |cert| scram.tlsServerEndPoint(cert, &cbind_buf) catch null else null;
+    const password = r.password(hi);
+    var s = startup.Startup.init(c.gpa, .{
+        .params = params,
+        .max_protocol = r.max_protocol,
+        .min_protocol = r.min_protocol,
+        // libpq sends no empty password: it reports that none was supplied.
+        .password = if (password.len == 0) null else password,
+        .ssl_in_use = c.tls != null,
+        .channel_binding_data = cbind,
+        .allowed = r.allowed_auth,
+        .channel_binding = switch (r.channel_binding) {
+            .disable => .disable,
+            .prefer => .prefer,
+            .require => .require,
+        },
+        .io = c.io,
+        .scram_limits = options.scram_limits,
+    });
+    defer s.deinit();
+    const w = c.writer();
+    s.begin(w) catch |e| return fail(c, e);
+    c.flush() catch return fail(c, error.ConnectionLost);
+    var cert_checked = false;
+    // Bounded in time as well as in size: a server that never finishes
+    // startup (endless notices or parameters) is cut off.
+    var messages: usize = 0;
+    while (true) {
+        messages += 1;
+        if (messages > max_startup_messages) return fail(c, error.ProtocolViolation);
+        const msg = readMessage(c.reader(), s.auth_ok) catch |e| return fail(c, e);
+        const ev = s.handle(msg, w) catch |e| {
+            if (e == error.ServerError) {
+                const se = s.serverError().?;
+                d.setServerError(se);
+                if (!s.auth_ok) {
+                    if (std.mem.eql(u8, se.code, "57P03")) return .cannot_connect_now;
+                    return .refused;
+                }
+            }
+            return fail(c, e);
+        };
+        // libpq checks sslcertmode=require on AuthenticationOk.
+        if (s.auth_ok and !cert_checked) {
+            cert_checked = true;
+            if (r.ssl_cert_mode == .require) {
+                if (!c.cert_requested) return fail(c, error.ServerDidNotRequestCertificate);
+                if (!c.cert_sent) return fail(c, error.ClientCertificateNotSent);
+            }
+        }
+        c.flush() catch return fail(c, error.ConnectionLost);
+        switch (ev) {
+            .more, .notice => {},
+            .ready => break,
+        }
+    }
+    c.protocol = s.protocol;
+    c.backend_pid = s.backend_pid;
+    c.cancel_key_len = s.cancel_key_len;
+    @memcpy(c.cancel_key_buf[0..s.cancel_key_len], s.cancelKey());
+    c.m.transaction_status = s.transaction_status;
+    c.auth_method = s.method;
+    c.parameters = s.parameters;
+    s.parameters = .empty;
+    return .ready;
+}
+
+fn readMessage(rd: *Reader, authenticated: bool) Error!wire.Backend {
+    const h = rd.takeArray(frame.header_len) catch return error.ConnectionLost;
+    const hdr = frame.parseHeader(h) catch return error.ProtocolViolation;
+    const limit: u32 = if (authenticated) max_startup_message else switch (hdr.tag) {
+        'E' => max_error_message,
+        else => max_auth_message,
+    };
+    if (hdr.payload_len > limit - 4) return error.ProtocolViolation;
+    const payload = rd.take(hdr.payload_len) catch return error.ConnectionLost;
+    return wire.decode(.{ .tag = hdr.tag, .payload = payload }) catch error.ProtocolViolation;
+}
+
+/// The startup parameters, as libpq builds its startup packet: user,
+/// database, replication, options, application_name (else the fallback),
+/// client_encoding, then PGDATESTYLE / PGTZ / PGGEQO unless "default".
+fn startupParams(a: Allocator, r: *const config.Resolved, env: config.Environment) Allocator.Error![]wire.StartupParam {
+    var list: std.ArrayList(wire.StartupParam) = .empty;
+    const fixed = [_][2][]const u8{
+        .{ "user", "user" },
+        .{ "database", "dbname" },
+        .{ "replication", "replication" },
+        .{ "options", "options" },
+    };
+    for (fixed) |f| if (nonEmpty(r.get(f[1]))) |v| try list.append(a, .{ .name = f[0], .value = v });
+    if (r.get("application_name") orelse r.get("fallback_application_name")) |v| if (v.len > 0)
+        try list.append(a, .{ .name = "application_name", .value = v });
+    if (nonEmpty(r.get("client_encoding"))) |v| try list.append(a, .{ .name = "client_encoding", .value = v });
+    const env_opts = [_][2][]const u8{ .{ "PGDATESTYLE", "datestyle" }, .{ "PGTZ", "timezone" }, .{ "PGGEQO", "geqo" } };
+    for (env_opts) |e| if (env.getenvFn(env.ctx, e[0])) |v| {
+        if (!std.ascii.eqlIgnoreCase(v, "default")) try list.append(a, .{ .name = e[1], .value = v });
+    };
+    return list.toOwnedSlice(a);
+}
+
+fn parsePort(p: ?[]const u8) error{ InvalidPort, OutOfRange }!u16 {
+    const s = nonEmpty(p) orelse return default_port;
+    const n = std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\n\r\x0b\x0c"), 10) catch return error.InvalidPort;
+    if (n < 1 or n > 65535) return error.OutOfRange;
+    return @intCast(n);
+}
+
+/// libpq's connect_timeout: seconds, 0 or negative for none.
+fn connectTimeout(r: *const config.Resolved) Error!?std.Io.Duration {
+    const s = nonEmpty(r.get("connect_timeout")) orelse return null;
+    const n = std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\n\r\x0b\x0c"), 10) catch return error.InvalidConnectTimeout;
+    if (n <= 0) return null;
+    return .fromSeconds(n);
+}
+
+/// A caller's wait, at most a year: the deadline is now plus the wait, which
+/// must not overflow.
+fn clampWait(d: std.Io.Duration) std.Io.Duration {
+    const year: std.Io.Duration = .fromSeconds(366 * 24 * 3600);
+    return if (d.nanoseconds > year.nanoseconds) year else d;
+}
+
+fn BoundedResult(comptime func: anytype) type {
+    const eu = @typeInfo(@typeInfo(@TypeOf(func)).@"fn".return_type.?).error_union;
+    return (eu.error_set || error{ ConcurrencyUnavailable, Timeout })!eu.payload;
+}
+
+/// `func(args)` on a concurrent task, given until `deadline` (null: no
+/// bound), then canceled: std's `Io.Threaded` cannot put a timeout on a
+/// connect or a read ("TODO implement netConnectIpPosix with timeout"), but
+/// it can cancel the task blocked in one. The pattern is `http`'s
+/// `runBounded` (SPEC.md, Backlog: one shared helper). A success that lands
+/// in the cancelation window is still a success.
+fn bounded(io: std.Io, deadline: ?std.Io.Clock.Timestamp, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) BoundedResult(func) {
+    const Result = @typeInfo(@TypeOf(func)).@"fn".return_type.?;
+    const Ctx = struct {
+        io: std.Io,
+        args: std.meta.ArgsTuple(@TypeOf(func)),
+        result: Result = undefined,
+        /// 0 while the task runs, 1 once `result` is set; the futex word.
+        state: std.atomic.Value(u32) = .init(0),
+
+        fn run(ctx: *@This()) void {
+            ctx.result = @call(.auto, func, ctx.args);
+            ctx.state.store(1, .release);
+            ctx.io.futexWake(u32, &ctx.state.raw, 1);
+        }
+    };
+    const d = deadline orelse return @call(.auto, func, args);
+    var ctx: Ctx = .{ .io = io, .args = args };
+    var future = io.concurrent(Ctx.run, .{&ctx}) catch return error.ConcurrencyUnavailable;
+    var expired = false;
+    var canceled = false;
+    while (ctx.state.load(.acquire) == 0) {
+        if (d.durationFromNow(io).raw.nanoseconds <= 0) {
+            expired = true;
+            break;
+        }
+        io.futexWaitTimeout(u32, &ctx.state.raw, 0, .{ .deadline = d }) catch {
+            canceled = true;
+            break;
+        };
+    }
+    if (!expired and !canceled) {
+        future.await(io);
+        return ctx.result;
+    }
+    future.cancel(io);
+    if (ctx.result) |v| return v else |_| {}
+    return if (expired) error.Timeout else error.Canceled;
+}
+
+fn shuffle(io: std.Io, comptime T: type, items: []T) void {
+    var seed: [8]u8 = undefined;
+    io.random(&seed);
+    var prng: std.Random.DefaultPrng = .init(std.mem.readInt(u64, &seed, .little));
+    prng.random().shuffle(T, items);
+}
+
+fn nonEmpty(v: ?[]const u8) ?[]const u8 {
+    const s = v orelse return null;
+    return if (s.len == 0) null else s;
+}
+
+// ── tests ────────────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+
+test "Methods: libpq's order per sslmode; a Unix socket is plaintext only" {
+    const Case = struct { mode: config.SslMode, unix: bool, want: []const Method };
+    for ([_]Case{
+        .{ .mode = .disable, .unix = false, .want = &.{.plaintext} },
+        .{ .mode = .allow, .unix = false, .want = &.{ .plaintext, .ssl } },
+        .{ .mode = .prefer, .unix = false, .want = &.{ .ssl, .plaintext } },
+        .{ .mode = .require, .unix = false, .want = &.{.ssl} },
+        .{ .mode = .verify_ca, .unix = false, .want = &.{.ssl} },
+        .{ .mode = .verify_full, .unix = false, .want = &.{.ssl} },
+        .{ .mode = .verify_full, .unix = true, .want = &.{.plaintext} },
+        .{ .mode = .prefer, .unix = true, .want = &.{.plaintext} },
+    }) |case| {
+        var m = Methods.init(case.mode, case.unix);
+        for (case.want) |want| {
+            const got = m.next().?;
+            try testing.expectEqual(want, got);
+            m.failed.insert(got);
+        }
+        try testing.expectEqual(@as(?Method, null), m.next());
+    }
+}
+
+test "sniName: libpq's rule, and sslsni=0" {
+    var r: config.Resolved = undefined;
+    r.values = @splat(null);
+    try testing.expectEqualStrings("db.example.com", sniName(&r, "db.example.com"));
+    try testing.expectEqualStrings("", sniName(&r, "127.0.0.1"));
+    try testing.expectEqualStrings("", sniName(&r, "1.2.3"));
+    try testing.expectEqualStrings("", sniName(&r, "::1"));
+    try testing.expectEqualStrings("", sniName(&r, "fe80::1%eth0"));
+    try testing.expectEqualStrings("1a.example", sniName(&r, "1a.example"));
+    try testing.expectEqualStrings("", sniName(&r, null));
+    r.values[@import("conninfo.zig").optionIndex("sslsni").?] = "0";
+    try testing.expectEqualStrings("", sniName(&r, "db.example.com"));
+}
+
+test "parsePort: default, range, garbage" {
+    try testing.expectEqual(@as(u16, 5432), try parsePort(null));
+    try testing.expectEqual(@as(u16, 5432), try parsePort(""));
+    try testing.expectEqual(@as(u16, 6543), try parsePort(" 6543 "));
+    try testing.expectError(error.OutOfRange, parsePort("0"));
+    try testing.expectError(error.OutOfRange, parsePort("65536"));
+    try testing.expectError(error.InvalidPort, parsePort("54x"));
+}
+
+test "addPemCertificates: the test CA, other blocks skipped, a bad block refused" {
+    const ca = @embedFile("testdata/tls/ca.pem");
+    var b: Certificate.Bundle = .empty;
+    defer b.deinit(testing.allocator);
+    const mixed = "junk\n-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n" ++ ca;
+    try testing.expectEqual(@as(usize, 1), try addPemCertificates(&b, testing.allocator, mixed, 0));
+    // The same certificate again adds nothing.
+    try testing.expectEqual(@as(usize, 0), try addPemCertificates(&b, testing.allocator, ca, 0));
+    try testing.expectError(error.InvalidPem, addPemCertificates(&b, testing.allocator, "-----BEGIN CERTIFICATE-----\n!!!!\n", 0));
+}
+
+fn testResolved(info: []const u8, sc: *const config.Scripted) !config.Resolved {
+    var p = try @import("conninfo.zig").parse(testing.allocator, info);
+    defer p.deinit();
+    return config.resolve(testing.allocator, &p, sc.environment("tester"), null);
+}
+
+/// Loads the TLS files of `info` in `sc`; returns the Tls (deinit it) or the error.
+fn testLoad(info: []const u8, sc: *const config.Scripted) !Tls {
+    return testLoadWith(info, sc, .{});
+}
+
+fn testLoadWith(info: []const u8, sc: *const config.Scripted, options: Options) !Tls {
+    var r = try testResolved(info, sc);
+    defer r.deinit();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var t: Tls = .{};
+    var o = options;
+    o.env = sc.environment("tester");
+    t.load(testing.allocator, threaded.io(), &r, o);
+    if (t.load_error) |e| {
+        t.deinit(testing.allocator);
+        return e;
+    }
+    return t;
+}
+
+const fx = struct {
+    const ca = @embedFile("testdata/tls/ca.pem");
+    const client_cert = @embedFile("testdata/tls/client.pem");
+    const client_key = @embedFile("testdata/tls/client.key");
+    const client_enc_key = @embedFile("testdata/tls/client.enc.key");
+    const server_key = @embedFile("testdata/tls/server.key");
+    const ca_crl = @embedFile("testdata/tls/ca.crl");
+};
+const private: config.FileInfo = .{ .regular = true, .mode = 0o600 };
+
+test "client certificate: libpq's files, modes, password and match" {
+    const home = "/home/t/.postgresql/";
+    // The default paths, a private key file of mode 0600.
+    {
+        const sc: config.Scripted = .{
+            .vars = &.{.{ "HOME", "/home/t" }},
+            .files = &.{ .{ home ++ "postgresql.crt", fx.client_cert }, .{ home ++ "postgresql.key", fx.client_key } },
+            .infos = &.{.{ home ++ "postgresql.key", private }},
+        };
+        var t = try testLoad("host=h", &sc);
+        defer t.deinit(testing.allocator);
+        try testing.expect(t.have_client);
+        // sslcertmode=disable: nothing loaded.
+        var t2 = try testLoad("host=h sslcertmode=disable", &sc);
+        defer t2.deinit(testing.allocator);
+        try testing.expect(!t2.have_client);
+    }
+    // No certificate file: none, and no error.
+    {
+        const sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }}, .infos = &.{} };
+        var t = try testLoad("host=h", &sc);
+        defer t.deinit(testing.allocator);
+        try testing.expect(!t.have_client);
+    }
+    const Case = struct { info: []const u8, key: []const u8, mode: config.FileInfo, want: anyerror };
+    for ([_]Case{
+        .{ .info = "sslcert=/c sslkey=/k", .key = fx.client_key, .mode = .{ .regular = true, .mode = 0o644 }, .want = error.ClientKeyPermissions },
+        .{ .info = "sslcert=/c sslkey=/k", .key = fx.client_key, .mode = .{ .regular = true, .mode = 0o640 }, .want = error.ClientKeyPermissions },
+        .{ .info = "sslcert=/c sslkey=/k", .key = fx.client_key, .mode = .{ .regular = false, .mode = 0o600 }, .want = error.ClientKeyNotRegular },
+        .{ .info = "sslcert=/c sslkey=/k", .key = fx.server_key, .mode = private, .want = error.ClientKeyMismatch },
+        .{ .info = "sslcert=/c sslkey=/k", .key = fx.client_enc_key, .mode = private, .want = error.ClientKeyPasswordRequired },
+        .{ .info = "sslcert=/c sslkey=/k sslpassword=wrong", .key = fx.client_enc_key, .mode = private, .want = error.ClientKeyPasswordIncorrect },
+        .{ .info = "sslcert=/c sslkey=/k", .key = "not a key", .mode = private, .want = error.ClientKeyInvalid },
+        .{ .info = "sslcert=/c sslkey=/missing", .key = fx.client_key, .mode = private, .want = error.ClientKeyMissing },
+        .{ .info = "sslcert=/c sslkey=engine:key", .key = fx.client_key, .mode = private, .want = error.SslEngineUnsupported },
+    }) |c| {
+        const sc: config.Scripted = .{
+            .files = &.{ .{ "/c", fx.client_cert }, .{ "/k", c.key } },
+            .infos = &.{.{ "/k", c.mode }},
+        };
+        var buf: [128]u8 = undefined;
+        try testing.expectError(c.want, testLoad(try std.fmt.bufPrint(&buf, "host=h {s}", .{c.info}), &sc));
+    }
+    // 0640 is enough when root owns the file; the right password opens the key.
+    for ([_]struct { []const u8, []const u8, config.FileInfo }{
+        .{ "", fx.client_key, .{ .regular = true, .mode = 0o640, .root_owned = true } },
+        .{ "sslpassword=pw-zig-libs-key", fx.client_enc_key, private },
+    }) |c| {
+        const sc: config.Scripted = .{ .files = &.{ .{ "/c", fx.client_cert }, .{ "/k", c[1] } }, .infos = &.{.{ "/k", c[2] }} };
+        var buf: [128]u8 = undefined;
+        var t = try testLoad(try std.fmt.bufPrint(&buf, "host=h sslcert=/c sslkey=/k {s}", .{c[0]}), &sc);
+        defer t.deinit(testing.allocator);
+        try testing.expect(t.have_client);
+    }
+    // A certificate file that holds no certificate.
+    const sc: config.Scripted = .{ .files = &.{ .{ "/c", "junk" }, .{ "/k", fx.client_key } } };
+    try testing.expectError(error.ClientCertificateInvalid, testLoad("host=h sslcert=/c sslkey=/k", &sc));
+}
+
+test "CRLs: loaded beside a root file only, as OpenSSL's load_locations decides" {
+    const home = "/home/t/.postgresql/";
+    const Case = struct { info: []const u8, files: []const [2][]const u8, check: bool, crls: usize };
+    for ([_]Case{
+        // The default CRL file next to the default root file.
+        .{ .info = "", .files = &.{ .{ home ++ "root.crt", fx.ca }, .{ home ++ "root.crl", fx.ca_crl } }, .check = true, .crls = 1 },
+        // No CRL file: unchecked.
+        .{ .info = "", .files = &.{.{ home ++ "root.crt", fx.ca }}, .check = false, .crls = 0 },
+        // A file without any PEM object: unchecked.
+        .{ .info = "sslcrl=/crl", .files = &.{ .{ home ++ "root.crt", fx.ca }, .{ "/crl", "nothing" } }, .check = false, .crls = 0 },
+        // A file with only a certificate still turns checking on.
+        .{ .info = "sslcrl=/crl", .files = &.{ .{ home ++ "root.crt", fx.ca }, .{ "/crl", fx.ca } }, .check = true, .crls = 0 },
+        // A directory: only hashed names count; an empty one still checks.
+        .{ .info = "sslcrldir=/d", .files = &.{ .{ home ++ "root.crt", fx.ca }, .{ "/d/7b1c2bb2.r0", fx.ca_crl }, .{ "/d/ca.crl", fx.ca_crl } }, .check = true, .crls = 1 },
+        .{ .info = "sslcrldir=/empty", .files = &.{.{ home ++ "root.crt", fx.ca }}, .check = true, .crls = 0 },
+        // A missing named file fails the whole load: unchecked, even with a directory.
+        .{ .info = "sslcrl=/none sslcrldir=/d", .files = &.{ .{ home ++ "root.crt", fx.ca }, .{ "/d/7b1c2bb2.r0", fx.ca_crl } }, .check = false, .crls = 0 },
+        // No root file: no CRLs at all.
+        .{ .info = "sslcrl=/crl", .files = &.{.{ "/crl", fx.ca_crl }}, .check = false, .crls = 0 },
+    }) |c| {
+        const sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }}, .files = c.files };
+        var buf: [128]u8 = undefined;
+        var t = try testLoad(try std.fmt.bufPrint(&buf, "host=h sslmode=require {s}", .{c.info}), &sc);
+        defer t.deinit(testing.allocator);
+        try testing.expectEqual(c.check, t.crl_check);
+        try testing.expectEqual(c.crls, t.crls.items.len);
+    }
+    try testing.expect(isHashedCrlName("7b1c2bb2.r0"));
+    try testing.expect(isHashedCrlName("7b1c2bb2.r12"));
+    try testing.expect(!isHashedCrlName("7b1c2bb2.0"));
+    try testing.expect(!isHashedCrlName("7b1c2bbz.r0"));
+    try testing.expect(!isHashedCrlName("7b1c2bb2.r"));
+}
+
+fn testDer(buf: []u8, pem: []const u8) ![]const u8 {
+    var it = keycodec.pem.Iterator.init(pem);
+    return (try it.next()).?.decode(buf);
+}
+
+test "checkCrls: covered and good, revoked, expired, another CA's only, none" {
+    var b1: [2048]u8 = undefined;
+    var b2: [2048]u8 = undefined;
+    const server = try testDer(&b1, @embedFile("testdata/tls/server.pem"));
+    const ca = try testDer(&b2, fx.ca);
+    var c1: [2048]u8 = undefined;
+    var c2: [2048]u8 = undefined;
+    var c3: [2048]u8 = undefined;
+    var c4: [2048]u8 = undefined;
+    const good = try testDer(&c1, fx.ca_crl);
+    const revoked = try testDer(&c2, @embedFile("testdata/tls/revoked.crl"));
+    const expired = try testDer(&c3, @embedFile("testdata/tls/expired.crl"));
+    const other = try testDer(&c4, @embedFile("testdata/tls/otherca.crl"));
+    const chain = [_][]const u8{ server, ca };
+    const now = 1_800_000_000; // 2027
+    try checkCrls(&.{good}, &chain, now);
+    try checkCrls(&.{ other, good }, &chain, now);
+    try testing.expectError(error.CertificateRevoked, checkCrls(&.{revoked}, &chain, now));
+    try testing.expectError(error.CrlInvalid, checkCrls(&.{expired}, &chain, now));
+    try testing.expectError(error.CrlMissing, checkCrls(&.{other}, &chain, now));
+    try testing.expectError(error.CrlMissing, checkCrls(&.{}, &chain, now));
+    // The trust anchor alone needs no CRL.
+    try checkCrls(&.{}, chain[1..], now);
+}
+
+test "in-memory credentials win over the files; the system store comes from the caller" {
+    const home = "/home/t/.postgresql/";
+    // Files that would load, and different things handed over in memory.
+    const sc: config.Scripted = .{
+        .vars = &.{.{ "HOME", "/home/t" }},
+        .files = &.{ .{ home ++ "root.crt", "junk" }, .{ home ++ "postgresql.crt", "junk" } },
+    };
+    var roots: Certificate.Bundle = .empty;
+    defer roots.deinit(testing.allocator);
+    _ = try addPemCertificates(&roots, testing.allocator, fx.ca, 0);
+    var kp: tlsclient.ClientKeyPair = undefined;
+    try kp.fromPem(testing.allocator, fx.client_cert, fx.client_key, null);
+    defer kp.deinit(testing.allocator);
+    var c1: [2048]u8 = undefined;
+    const crl = try testDer(&c1, fx.ca_crl);
+    const crls = [_][]const u8{crl};
+    {
+        var t = try testLoadWith("host=h sslmode=verify-ca", &sc, .{ .roots = &roots, .crls = &crls, .client_certificate = &kp });
+        defer t.deinit(testing.allocator);
+        try testing.expect(t.have_root and t.roots == &roots);
+        try testing.expect(t.crl_check and t.crl_list.len == 1);
+        try testing.expect(t.client_ref == &kp);
+        try testing.expect(!t.have_client); // nothing read from the files
+    }
+    {
+        // sslcertmode=disable still sends nothing; CRLs need roots.
+        var t = try testLoadWith("host=h sslcertmode=disable", &.{}, .{ .crls = &crls, .client_certificate = &kp });
+        defer t.deinit(testing.allocator);
+        try testing.expect(t.client_ref == null and !t.crl_check);
+    }
+    // sslrootcert=system: the caller's store, or a refusal.
+    try testing.expectError(error.SystemRootCertificatesUnavailable, testLoad("host=h sslrootcert=system", &.{}));
+    var t = try testLoadWith("host=h sslrootcert=system", &.{}, .{ .system_roots = &roots });
+    defer t.deinit(testing.allocator);
+    try testing.expect(t.roots == &roots and !t.crl_check);
+    // CRLs handed over in memory are checked with the system store too (a
+    // review finding: they were silently ignored there).
+    var ts = try testLoadWith("host=h sslrootcert=system", &.{}, .{ .system_roots = &roots, .crls = &crls });
+    defer ts.deinit(testing.allocator);
+    try testing.expect(ts.crl_check and ts.crl_list.len == 1);
+}
+
+test "Environment.none: no variables, no files, no socket directory" {
+    var p = try @import("conninfo.zig").parse(testing.allocator, "user=u");
+    defer p.deinit();
+    var r = try config.resolve(testing.allocator, &p, .none, null);
+    defer r.deinit();
+    try testing.expectEqual(config.Host.Kind.name, r.hosts[0].kind);
+    try testing.expectEqualStrings("localhost", r.hosts[0].host.?);
+    try testing.expectEqualStrings("", r.password(0));
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var tl: Tls = .{};
+    defer tl.deinit(testing.allocator);
+    tl.load(testing.allocator, threaded.io(), &r, .{});
+    try testing.expect(tl.load_error == null and !tl.have_root and tl.client_ref == null);
+}
+
+test "a malformed certificate block in a root file is skipped, not handed to std's parser" {
+    // A DER std's Certificate.parse reads past (x509.safe's example).
+    const bad = "-----BEGIN CERTIFICATE-----\nMAcEBTCDAQAA\n-----END CERTIFICATE-----\n";
+    var b: Certificate.Bundle = .empty;
+    defer b.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), try addPemCertificates(&b, testing.allocator, bad ++ fx.ca, 0));
+    try testing.expectEqual(@as(u32, 1), b.map.count());
+    var only: Certificate.Bundle = .empty;
+    defer only.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), try addPemCertificates(&only, testing.allocator, bad, 0));
+    const home = "/home/t/.postgresql/";
+    const sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }}, .files = &.{.{ home ++ "root.crt", bad }} };
+    try testing.expectError(error.RootCertificateInvalid, testLoad("host=h sslmode=verify-ca", &sc));
+}
+
+test "a wait far in the future is clamped, not overflowed" {
+    const d = clampWait(.{ .nanoseconds = std.math.maxInt(i96) });
+    try testing.expectEqual(std.Io.Duration.fromSeconds(366 * 24 * 3600).nanoseconds, d.nanoseconds);
+    try testing.expectEqual(@as(i96, 5), clampWait(.{ .nanoseconds = 5 }).nanoseconds);
+}
+
+// ── mutation run 2026-11-30, batch B: connecting, TLS, cancel (part Y) ──
+
+/// An environment over a `Scripted` one whose reads can be made to fail (the
+/// scripted files are only ever missing, never unreadable).
+const FlakyEnv = struct {
+    base: config.Environment,
+    bad_file: []const u8 = "\x00",
+    bad_dir: []const u8 = "\x00",
+    no_home: bool = false,
+
+    fn environment(f: *const FlakyEnv) config.Environment {
+        var e = f.base;
+        e.ctx = @constCast(f);
+        e.getenvFn = getenv;
+        e.readFileFn = readFile;
+        e.listDirFn = listDir;
+        if (f.base.statFn != null) e.statFn = stat;
+        if (f.no_home) e.os_home = null;
+        return e;
+    }
+
+    fn getenv(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
+        const f: *const FlakyEnv = @ptrCast(@alignCast(ctx.?));
+        if (f.no_home and std.mem.eql(u8, name, "HOME")) return null;
+        return f.base.getenvFn(f.base.ctx, name);
+    }
+
+    fn readFile(ctx: ?*anyopaque, gpa: Allocator, path: []const u8) config.ReadFileError!?[]u8 {
+        const f: *const FlakyEnv = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.eql(u8, path, f.bad_file)) return error.ReadFailed;
+        return f.base.readFileFn(f.base.ctx, gpa, path);
+    }
+
+    fn listDir(ctx: ?*anyopaque, gpa: Allocator, path: []const u8) config.ReadFileError!?[][]u8 {
+        const f: *const FlakyEnv = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.eql(u8, path, f.bad_dir)) return error.ReadFailed;
+        return f.base.listDirFn.?(f.base.ctx, gpa, path);
+    }
+
+    fn stat(ctx: ?*anyopaque, path: []const u8) ?config.FileInfo {
+        const f: *const FlakyEnv = @ptrCast(@alignCast(ctx.?));
+        return f.base.statFn.?(f.base.ctx, path);
+    }
+};
+
+fn testLoadEnv(info: []const u8, env: config.Environment, options: Options) !Tls {
+    var p = try @import("conninfo.zig").parse(testing.allocator, info);
+    defer p.deinit();
+    var r = try config.resolve(testing.allocator, &p, env, null);
+    defer r.deinit();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var t: Tls = .{};
+    var o = options;
+    o.env = env;
+    t.load(testing.allocator, threaded.io(), &r, o);
+    if (t.load_error) |e| {
+        t.deinit(testing.allocator);
+        return e;
+    }
+    return t;
+}
+
+test "Tls.load: the files are read once however many attempts load; the client pair read is the one in use" {
+    const home = "/home/t/.postgresql/";
+    const sc: config.Scripted = .{
+        .vars = &.{.{ "HOME", "/home/t" }},
+        .files = &.{
+            .{ home ++ "root.crt", fx.ca },
+            .{ home ++ "root.crl", fx.ca_crl },
+            .{ home ++ "postgresql.crt", fx.client_cert },
+            .{ home ++ "postgresql.key", fx.client_key },
+        },
+        .infos = &.{.{ home ++ "postgresql.key", private }},
+    };
+    var r = try testResolved("host=h sslmode=require", &sc);
+    defer r.deinit();
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var t: Tls = .{};
+    defer t.deinit(testing.allocator);
+    const o: Options = .{ .env = sc.environment("tester") };
+    t.load(testing.allocator, threaded.io(), &r, o);
+    t.load(testing.allocator, threaded.io(), &r, o);
+    try testing.expect(t.load_error == null);
+    try testing.expectEqual(@as(usize, 1), t.crls.items.len);
+    try testing.expectEqual(@as(u32, 1), t.bundle.map.count());
+    try testing.expect(t.have_client);
+    try testing.expect(t.client_ref == &t.client);
+}
+
+test "CRL files are read beside a root file or in-memory roots, never beside the system store" {
+    const sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }}, .files = &.{.{ "/crl", fx.ca_crl }} };
+    var roots: Certificate.Bundle = .empty;
+    defer roots.deinit(testing.allocator);
+    _ = try addPemCertificates(&roots, testing.allocator, fx.ca, 0);
+    // libpq's initialize_SSL: the CRL branch sits in the root-file branch, not the "system" one.
+    var sys = try testLoadWith("host=h sslrootcert=system sslmode=verify-full sslcrl=/crl", &sc, .{ .system_roots = &roots });
+    defer sys.deinit(testing.allocator);
+    try testing.expect(!sys.crl_check);
+    try testing.expectEqual(@as(usize, 0), sys.crls.items.len);
+    // Roots handed over in memory stand for the root file (SPEC, "CRLs, only next to a root file").
+    var mem = try testLoadWith("host=h sslmode=verify-ca sslcrl=/crl", &sc, .{ .roots = &roots });
+    defer mem.deinit(testing.allocator);
+    try testing.expect(mem.crl_check);
+    try testing.expectEqual(@as(usize, 1), mem.crls.items.len);
+}
+
+test "verify-ca and verify-full need a root certificate, the other modes go without" {
+    const sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }} };
+    inline for (.{ "verify-ca", "verify-full" }) |mode| {
+        try testing.expectError(error.RootCertificateMissing, testLoad("host=h sslmode=" ++ mode, &sc));
+    }
+    inline for (.{ "require", "prefer" }) |mode| {
+        var t = try testLoad("host=h sslmode=" ++ mode, &sc);
+        defer t.deinit(testing.allocator);
+        try testing.expect(!t.have_root);
+    }
+}
+
+test "a root file that is not PEM is refused, not counted as one certificate" {
+    const home = "/home/t/.postgresql/";
+    const sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }}, .files = &.{.{ home ++ "root.crt", "-----BEGIN CERTIFICATE-----\n!!!!\n" }} };
+    try testing.expectError(error.RootCertificateInvalid, testLoad("host=h sslmode=verify-ca", &sc));
+}
+
+test "unreadable files: each kind has its own refusal, a CRL source only leaves CRLs off" {
+    const home = "/home/t/.postgresql/";
+    const vars: []const [2][]const u8 = &.{.{ "HOME", "/home/t" }};
+    {
+        const sc: config.Scripted = .{ .vars = vars, .files = &.{.{ home ++ "root.crt", fx.ca }} };
+        const fe: FlakyEnv = .{ .base = sc.environment("tester"), .bad_file = home ++ "root.crt" };
+        try testing.expectError(error.RootCertificateInvalid, testLoadEnv("host=h sslmode=verify-ca", fe.environment(), .{}));
+    }
+    {
+        const sc: config.Scripted = .{ .vars = vars, .files = &.{ .{ "/c", fx.client_cert }, .{ "/k", fx.client_key } }, .infos = &.{.{ "/k", private }} };
+        const fc: FlakyEnv = .{ .base = sc.environment("tester"), .bad_file = "/c" };
+        try testing.expectError(error.ClientCertificateInvalid, testLoadEnv("host=h sslcert=/c sslkey=/k", fc.environment(), .{}));
+        const fk: FlakyEnv = .{ .base = sc.environment("tester"), .bad_file = "/k" };
+        try testing.expectError(error.ClientKeyInvalid, testLoadEnv("host=h sslcert=/c sslkey=/k", fk.environment(), .{}));
+    }
+    const root: [2][]const u8 = .{ home ++ "root.crt", fx.ca };
+    {
+        // OpenSSL: a CRL file that cannot be loaded leaves CRLs unchecked.
+        const sc: config.Scripted = .{ .vars = vars, .files = &.{ root, .{ "/crl", fx.ca_crl } } };
+        const fe: FlakyEnv = .{ .base = sc.environment("tester"), .bad_file = "/crl" };
+        var t = try testLoadEnv("host=h sslmode=require sslcrl=/crl", fe.environment(), .{});
+        defer t.deinit(testing.allocator);
+        try testing.expect(!t.crl_check);
+        try testing.expectEqual(@as(usize, 0), t.crls.items.len);
+    }
+    {
+        // A named directory turns checking on without being read (X509_LOOKUP_add_dir).
+        const sc: config.Scripted = .{ .vars = vars, .files = &.{root} };
+        const fe: FlakyEnv = .{ .base = sc.environment("tester"), .bad_dir = "/d" };
+        var t = try testLoadEnv("host=h sslmode=require sslcrldir=/d", fe.environment(), .{});
+        defer t.deinit(testing.allocator);
+        try testing.expect(t.crl_check);
+        try testing.expectEqual(@as(usize, 0), t.crls.items.len);
+    }
+    {
+        // One hashed file of the directory unreadable: the others still load.
+        const sc: config.Scripted = .{ .vars = vars, .files = &.{ root, .{ "/d/7b1c2bb2.r0", fx.ca_crl }, .{ "/d/7b1c2bb3.r0", fx.ca_crl } } };
+        const fe: FlakyEnv = .{ .base = sc.environment("tester"), .bad_file = "/d/7b1c2bb2.r0" };
+        var t = try testLoadEnv("host=h sslmode=require sslcrldir=/d", fe.environment(), .{});
+        defer t.deinit(testing.allocator);
+        try testing.expect(t.crl_check);
+        try testing.expectEqual(@as(usize, 1), t.crls.items.len);
+    }
+}
+
+test "a TRUSTED CERTIFICATE block is a PEM object OpenSSL counts in a CRL file" {
+    const home = "/home/t/.postgresql/";
+    const trusted = try std.mem.replaceOwned(u8, testing.allocator, fx.ca, "CERTIFICATE", "TRUSTED CERTIFICATE");
+    defer testing.allocator.free(trusted);
+    const sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }}, .files = &.{ .{ home ++ "root.crt", fx.ca }, .{ "/crl", trusted } } };
+    var t = try testLoad("host=h sslmode=require sslcrl=/crl", &sc);
+    defer t.deinit(testing.allocator);
+    try testing.expect(t.crl_check);
+    try testing.expectEqual(@as(usize, 0), t.crls.items.len);
+}
+
+test "client key: no home directory and no sslkey is a missing key; a key that vanished after stat too" {
+    {
+        const sc: config.Scripted = .{ .files = &.{.{ "/c", fx.client_cert }} };
+        const fe: FlakyEnv = .{ .base = sc.environment("tester"), .no_home = true };
+        try testing.expectError(error.ClientKeyMissing, testLoadEnv("host=h sslcert=/c", fe.environment(), .{}));
+    }
+    {
+        const sc: config.Scripted = .{ .files = &.{.{ "/c", fx.client_cert }}, .infos = &.{.{ "/k", private }} };
+        try testing.expectError(error.ClientKeyMissing, testLoad("host=h sslcert=/c sslkey=/k", &sc));
+    }
+}
+
+test "isHashedCrlName: the suffix is exactly .r and digits" {
+    try testing.expect(!isHashedCrlName("7b1c2bb2.x0"));
+    try testing.expect(!isHashedCrlName("7b1c2bb2.r0x"));
+    try testing.expect(!isHashedCrlName("7b1c2bb2.r1a"));
+    try testing.expect(isHashedCrlName("7B1C2BB2.r007"));
+}
+
+test "PeerCheck: verify-full with no certificate, or no host, is a name mismatch" {
+    var pc: PeerCheck = .{ .host_check = true, .host = "db.example.com", .crls = &.{}, .crl_check = false, .now_sec = 0 };
+    try testing.expectError(error.ServerNameMismatch, pc.check(&.{}, &.{}));
+    pc.host = null;
+    try testing.expectError(error.ServerNameMismatch, pc.check(&.{"x"}, &.{}));
+    pc.host_check = false;
+    try pc.check(&.{}, &.{});
+}
+
+test "KeyLogFile.drain: each element once, the last one splat times" {
+    const Sink = struct {
+        buf: [64]u8 = undefined,
+        len: usize = 0,
+        fn append(ctx: ?*anyopaque, _: []const u8, bytes: []const u8) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            @memcpy(s.buf[s.len..][0..bytes.len], bytes);
+            s.len += bytes.len;
+        }
+    };
+    var sink: Sink = .{};
+    var k: KeyLogFile = .{ .env_ctx = &sink, .append = Sink.append, .path = "log", .writer = .{ .vtable = &.{ .drain = KeyLogFile.drain }, .buffer = &.{} } };
+    const n = try KeyLogFile.drain(&k.writer, &.{ "a", "bc" }, 3);
+    try testing.expectEqual(@as(usize, 7), n);
+    try testing.expectEqualStrings("abcbcbc", sink.buf[0..sink.len]);
+}
+
+test "addPemCertificates: only a block labelled CERTIFICATE counts, whatever the others hold" {
+    const other = try std.mem.replaceOwned(u8, testing.allocator, fx.ca, "CERTIFICATE", "PRIVATE KEY");
+    defer testing.allocator.free(other);
+    var b: Certificate.Bundle = .empty;
+    defer b.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), try addPemCertificates(&b, testing.allocator, other, 0));
+    try testing.expectEqual(@as(u32, 0), b.map.count());
+}
+
+test "connect_timeout: whole seconds, none for zero, negative or unset" {
+    const sc: config.Scripted = .{};
+    const Case = struct { info: []const u8, secs: ?i64 };
+    for ([_]Case{
+        .{ .info = "host=h connect_timeout=7", .secs = 7 },
+        .{ .info = "host=h connect_timeout=1", .secs = 1 },
+        .{ .info = "host=h connect_timeout=' 3 '", .secs = 3 },
+        .{ .info = "host=h connect_timeout=0", .secs = null },
+        .{ .info = "host=h connect_timeout=-4", .secs = null },
+        .{ .info = "host=h", .secs = null },
+    }) |c| {
+        var r = try testResolved(c.info, &sc);
+        defer r.deinit();
+        const got = try connectTimeout(&r);
+        if (c.secs) |s| {
+            try testing.expectEqual(std.Io.Duration.fromSeconds(s).nanoseconds, got.?.nanoseconds);
+        } else try testing.expect(got == null);
+    }
+    var bad = try testResolved("host=h connect_timeout=soon", &sc);
+    defer bad.deinit();
+    try testing.expectError(error.InvalidConnectTimeout, connectTimeout(&bad));
+}
+
+test "tlsVersion: libpq's four names, case-insensitive" {
+    const V = std.crypto.tls.ProtocolVersion;
+    try testing.expectEqual(@as(?V, .tls_1_3), tlsVersion("TLSv1.3"));
+    try testing.expectEqual(@as(?V, .tls_1_2), tlsVersion("tlsv1.2"));
+    try testing.expectEqual(@as(?V, .tls_1_1), tlsVersion("TLSv1.1"));
+    try testing.expectEqual(@as(?V, .tls_1_0), tlsVersion("TLSv1"));
+    try testing.expectEqual(@as(?V, null), tlsVersion(""));
+    try testing.expectEqual(@as(?V, null), tlsVersion(null));
+}

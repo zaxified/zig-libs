@@ -46,6 +46,10 @@ modules/*/tools/*/target/
 # Foreign sources a benchmark side fetches at pinned tags (modules/trie/tools/cpp_bench/build.sh).
 tools/trie-cpp-vendor/
 
+# PostgreSQL checkout of modules/pg/tools/libpq-bump.sh (shallow, blobless, sparse; re-fetchable).
+# Outside modules/: check-copyleft walks every shipped module dir, ignored files too.
+tools/pg-upstream/
+
 # Silesia corpus for the zstd bench (downloaded, not reproducible by a rebuild).
 # Outside modules/: check-copyleft walks every shipped module dir, ignored files too.
 tools/zstd-silesia/

@@ -1,0 +1,589 @@
+// SPDX-License-Identifier: MIT
+
+//! Deterministic fuzz driver for pg (P1.9, 2026-11-30).
+//!
+//! Four harnesses, each generic over its source of choices (`S`):
+//! - `pg-startup`: the startup machine over the recorded PostgreSQL 19.0
+//!   sessions (cleartext password, MD5, SCRAM-SHA-256), damaged. Oracle: the
+//!   genuine session gets in; a damaged one gets in only if every
+//!   authentication message is untouched (a forged SCRAM nonce, salt,
+//!   iteration count or server signature never lets a connection through).
+//! - `pg-replies`: `query.Machine` over a generated reply stream for random
+//!   commands (one at a time, or pipelined with sync points and errors),
+//!   damaged. Oracle: the genuine stream answers every command with the
+//!   results it should, and leaves the machine idle.
+//! - `pg-conninfo`: connection strings (both forms), then the effective
+//!   options with a damaged password file and service file.
+//! - `pg-message`: error texts with random fields, positions, queries and
+//!   settings. Oracle: a cursor line is followed by a caret line of spaces.
+//!
+//! Driver: `PG_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `_ONLY`
+//! selects a harness by name, `_MS`, `_SEEDFILE`, `_INPUT` as documented
+//! there).
+
+const std = @import("std");
+const testing = std.testing;
+const testkit = @import("testkit");
+const fuzz_driver = testkit.fuzz.driver;
+const frame = @import("frame.zig");
+const wire = @import("wire.zig");
+const startup = @import("startup.zig");
+const query = @import("query.zig");
+const message = @import("message.zig");
+const conninfo = @import("conninfo.zig");
+const config = @import("config.zig");
+
+const Writer = std.Io.Writer;
+
+/// `template` into `buf` with 0-3 octets damaged (half of them within
+/// `hot`, where the structure that matters is) and maybe truncated.
+fn damage(src: anytype, buf: []u8, template: []const u8, hot: []const [2]usize) usize {
+    var n = @min(template.len, buf.len);
+    @memcpy(buf[0..n], template[0..n]);
+    for (0..src.valueRangeAtMost(u8, 0, 3)) |_| {
+        if (n == 0) break;
+        var at = src.index(n);
+        if (hot.len != 0 and src.value(bool)) {
+            const h = hot[src.index(hot.len)];
+            if (h[1] > h[0] and h[0] < n) at = h[0] + src.index(@min(h[1], n) - h[0]);
+        }
+        buf[at] = switch (src.valueRangeAtMost(u8, 0, 3)) {
+            0 => buf[at] +% 1,
+            1 => buf[at] -% 1,
+            else => src.value(u8),
+        };
+    }
+    if (src.valueRangeAtMost(u8, 0, 4) == 0) n = src.index(n + 1);
+    return n;
+}
+
+fn Marker(comptime Label: type) type {
+    return struct {
+        var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
+
+        fn mark(comptime l: Label) void {
+            counts[@backingInt(l)] += 1;
+            fuzz_driver.hit(@tagName(l));
+        }
+
+        fn reach(comptime harness: anytype, comptime name: []const u8, seeds: usize) !void {
+            counts = @splat(0);
+            for (0..seeds) |seed| {
+                var prng = std.Random.DefaultPrng.init(seed);
+                var rng: fuzz_driver.Rng = .{ .r = prng.random() };
+                harness(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
+                    std.debug.print(name ++ " seed {d}: {t}\n", .{ seed, err });
+                    return err;
+                };
+            }
+            for (counts, 0..) |n, i| if (n == 0) {
+                std.debug.print("reach: " ++ name ++ " label {t} never hit in {d} seeds\n", .{ @as(Label, @fromBackingInt(@intCast(i))), seeds });
+                return error.HarnessDoesNotReach;
+            };
+        }
+    };
+}
+
+// ── pg-startup ───────────────────────────────────────────────────────────────
+
+const sessions = [_][]const u8{
+    @embedFile("testdata/session_password.bin"),
+    @embedFile("testdata/session_md5.bin"),
+    @embedFile("testdata/session_scram.bin"),
+};
+const user_params = [_]wire.StartupParam{ .{ .name = "user", .value = "postgres" }, .{ .name = "database", .value = "postgres" } };
+
+const StartupLabel = enum { genuine_ready, refused, truncated, damaged_ready, scram };
+const StartupMark = Marker(StartupLabel);
+
+/// The byte ranges of the authentication messages of a transcript.
+fn authRanges(t: []const u8, out: *[8][2]usize) []const [2]usize {
+    var n: usize = 0;
+    var at: usize = 0;
+    while (at < t.len and n < out.len) {
+        const m = switch (frame.next(t[at..], frame.max_payload_len) catch break) {
+            .need => break,
+            .message => |m| m,
+        };
+        if (m.msg.tag == 'R') {
+            out[n] = .{ at, at + m.consumed };
+            n += 1;
+        }
+        at += m.consumed;
+    }
+    return out[0..n];
+}
+
+fn fuzzStartup(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
+    const which = src.index(sessions.len);
+    const t = sessions[which];
+    var ranges_buf: [8][2]usize = undefined;
+    const ranges = authRanges(t, &ranges_buf);
+    var buf: [4096]u8 = undefined;
+    const n = damage(src, &buf, t, ranges);
+    const stream = buf[0..n];
+    // The SCRAM recording's client nonce: the first 24 characters of r=.
+    const nonce: ?[]const u8 = if (which == 2) blk: {
+        const i = std.mem.indexOf(u8, t, "r=") orelse return error.TemplateBroken;
+        break :blk t[i + 2 ..][0..24];
+    } else null;
+    var s = startup.Startup.init(gpa, .{ .params = &user_params, .password = "pw-zig-libs", .test_nonce = nonce });
+    defer s.deinit();
+    var out: [1024]u8 = undefined;
+    var w: Writer = .fixed(&out);
+    try s.begin(&w);
+    var rest = stream;
+    const ready = while (rest.len > 0) {
+        w = .fixed(&out);
+        const m = switch (frame.next(rest, 1 << 16) catch break false) {
+            .need => break false,
+            .message => |m| m,
+        };
+        rest = rest[m.consumed..];
+        const msg = wire.decode(m.msg) catch break false;
+        const ev = s.handle(msg, &w) catch break false;
+        if (ev == .ready) break true;
+    } else false;
+    if (which == 2) StartupMark.mark(.scram);
+    const genuine = std.mem.eql(u8, stream, t);
+    if (genuine) {
+        if (!ready) return error.GenuineSessionRefused;
+        StartupMark.mark(.genuine_ready);
+        return;
+    }
+    if (!ready) {
+        if (n < t.len) StartupMark.mark(.truncated) else StartupMark.mark(.refused);
+        return;
+    }
+    // Cleartext and MD5 do not authenticate the server: a replayed
+    // AuthenticationOk lets any answer in. SCRAM does: there, getting in
+    // means no authentication message differs.
+    if (which != 2) {
+        StartupMark.mark(.damaged_ready);
+        return;
+    }
+    for (ranges) |r| if (r[1] > n or !std.mem.eql(u8, stream[r[0]..r[1]], t[r[0]..r[1]])) {
+        std.debug.print("pg-startup: session {d} got in with a damaged authentication message\n", .{which});
+        return error.DamagedAuthenticationAccepted;
+    };
+    StartupMark.mark(.damaged_ready);
+}
+
+// ── pg-replies ───────────────────────────────────────────────────────────────
+
+const ReplyLabel = enum { genuine_done, pipeline, aborted, protocol_violation, lost, copy, nonfatal, sync_error };
+const ReplyMark = Marker(ReplyLabel);
+
+inline fn msgBytes(comptime tag: u8, comptime payload: []const u8) []const u8 {
+    comptime {
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, payload.len + 4, .big);
+        return &[_]u8{tag} ++ len ++ payload[0..payload.len].*;
+    }
+}
+
+const rd = msgBytes('T', "\x00\x02" ++ "n\x00" ++ "\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x17" ++ "\x00\x04" ++ "\xff\xff\xff\xff" ++ "\x00\x00" ++
+    "t\x00" ++ "\x00\x00\x40\x00\x00\x02" ++ "\x00\x00\x00\x19" ++ "\xff\xff" ++ "\xff\xff\xff\xff" ++ "\x00\x00");
+const row = msgBytes('D', "\x00\x02\x00\x00\x00\x0242\xff\xff\xff\xff");
+/// A well-formed DataRow of one column, where a description of two stands:
+/// the width check must refuse it.
+const row_one = msgBytes('D', "\x00\x01\x00\x00\x00\x0242");
+const select_tag = msgBytes('C', "SELECT 1\x00");
+const insert_tag = msgBytes('C', "INSERT 0 3\x00");
+const error_reply = msgBytes('E', "SERROR\x00VERROR\x00C22012\x00Mdivision by zero\x00P8\x00\x00");
+const asides = [_][]const u8{
+    msgBytes('N', "SNOTICE\x00C00000\x00Mhi\x00\x00"),
+    msgBytes('A', "\x00\x00\x30\x39ch\x00pay\x00"),
+    msgBytes('S', "client_encoding\x00LATIN1\x00"),
+};
+
+/// The tag and length of every message appended: where damage changes the
+/// structure rather than a value.
+var heads: [128][2]usize = undefined;
+var nheads: usize = 0;
+
+fn put(list: *std.ArrayList(u8), gpa: std.mem.Allocator, bytes: []const u8) !void {
+    // `bytes` may hold several messages: mark each head.
+    var at: usize = 0;
+    while (at + 5 <= bytes.len and nheads < heads.len) {
+        heads[nheads] = .{ list.items.len + at, list.items.len + at + 5 };
+        nheads += 1;
+        at += 1 + std.mem.readInt(u32, bytes[at + 1 ..][0..4], .big);
+    }
+    try list.appendSlice(gpa, bytes);
+}
+
+fn fuzzReplies(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
+    const pipeline = src.value(bool);
+    var cmds: [12]query.Command = undefined;
+    var ncmd: usize = 0;
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    var expected: usize = 0; // results a genuine stream gives
+    var aborted = false;
+    var copy_at_end = false;
+    nheads = 0;
+    const count = @as(usize, src.valueRangeAtMost(u16, 1, @intCast(8)));
+    for (0..count) |i| {
+        const last = i + 1 == count;
+        const kinds = [_]query.Command{ .simple, .extended, .prepare, .describe, .close, .sync };
+        var cmd = kinds[src.index(kinds.len)];
+        if (!pipeline and cmd == .sync) cmd = .extended;
+        if (pipeline and cmd == .simple) cmd = .extended;
+        if (pipeline and last) cmd = .sync;
+        cmds[ncmd] = cmd;
+        ncmd += 1;
+        if (src.valueRangeAtMost(u8, 0, 4) == 0) try put(&stream, gpa, asides[src.index(asides.len)]);
+        const fails = src.valueRangeAtMost(u8, 0, 4) == 0;
+        if (cmd == .sync) {
+            // Sometimes the implicit commit fails at the sync point (a
+            // deferred constraint): an error result, then the sync's.
+            if (!aborted and src.valueRangeAtMost(u8, 0, 4) == 0) {
+                try put(&stream, gpa, error_reply);
+                expected += 1;
+            }
+            try put(&stream, gpa, msgBytes('Z', "I"));
+            expected += 1;
+            aborted = false;
+            continue;
+        }
+        if (aborted) {
+            // The server skips it; the machine answers it at once.
+            expected += 1;
+            continue;
+        }
+        switch (cmd) {
+            .simple => if (!fails and src.valueRangeAtMost(u8, 0, 7) == 0) {
+                // COPY TO STDOUT: the replies pause there.
+                try put(&stream, gpa, msgBytes('H', "\x00\x00\x01\x00\x00"));
+                expected += 1;
+                copy_at_end = true;
+                break;
+            } else {
+                const statements = @as(usize, src.valueRangeAtMost(u16, 1, @intCast(3)));
+                for (0..statements) |_| {
+                    if (fails) break;
+                    try put(&stream, gpa, rd);
+                    for (0..@as(usize, src.valueRangeAtMost(u16, 0, @intCast(3)))) |_| try put(&stream, gpa, row);
+                    try put(&stream, gpa, select_tag);
+                    expected += 1;
+                }
+            },
+            .extended => if (!fails) {
+                try put(&stream, gpa, msgBytes('1', "") ++ msgBytes('2', ""));
+                if (src.value(bool)) {
+                    try put(&stream, gpa, rd);
+                    for (0..@as(usize, src.valueRangeAtMost(u16, 0, @intCast(3)))) |_| try put(&stream, gpa, row);
+                    try put(&stream, gpa, select_tag);
+                } else try put(&stream, gpa, msgBytes('n', "") ++ insert_tag);
+                expected += 1;
+            },
+            .prepare => if (!fails) {
+                try put(&stream, gpa, msgBytes('1', ""));
+                expected += 1;
+            },
+            .describe => if (!fails) {
+                try put(&stream, gpa, msgBytes('t', "\x00\x01\x00\x00\x00\x17"));
+                try put(&stream, gpa, if (src.value(bool)) rd else msgBytes('n', ""));
+                expected += 1;
+            },
+            .close => if (!fails) {
+                try put(&stream, gpa, msgBytes('3', ""));
+                expected += 1;
+            },
+            .sync => unreachable,
+        }
+        if (fails) {
+            try put(&stream, gpa, error_reply);
+            expected += 1;
+            if (pipeline) aborted = true;
+        }
+        if (!pipeline) try put(&stream, gpa, if (fails) msgBytes('Z', "E") else msgBytes('Z', "I"));
+    }
+
+    // Sometimes a whole message is missing (a DataRow without its
+    // description, a result without its completion).
+    var genuine_len = stream.items.len;
+    // Sometimes a DataRow of the wrong width, well formed otherwise.
+    if (src.valueRangeAtMost(u8, 0, 5) == 0) {
+        if (std.mem.indexOf(u8, stream.items, row)) |at| {
+            try stream.replaceRange(gpa, at, row.len, row_one);
+            nheads = 0; // the heads moved
+            genuine_len = 0;
+        }
+    }
+    var template = stream.items;
+    var cut_buf: [4096]u8 = undefined;
+    if (nheads > 1 and src.valueRangeAtMost(u8, 0, 3) == 0) {
+        const k = src.index(nheads);
+        const from = heads[k][0];
+        const to = if (k + 1 < nheads) heads[k + 1][0] else stream.items.len;
+        @memcpy(cut_buf[0..from], stream.items[0..from]);
+        @memcpy(cut_buf[from..][0 .. stream.items.len - to], stream.items[to..]);
+        genuine_len = 0; // not the genuine stream any more
+        template = cut_buf[0 .. from + stream.items.len - to];
+    }
+    var buf: [4096]u8 = undefined;
+    const n = damage(src, &buf, template, heads[0..nheads]);
+    const bytes = buf[0..n];
+    const genuine = genuine_len != 0 and std.mem.eql(u8, bytes, stream.items);
+
+    var m: query.Machine = .{};
+    defer m.deinit(gpa);
+    if (pipeline) {
+        if (!m.enterPipeline()) return error.CannotEnterPipeline;
+        ReplyMark.mark(.pipeline);
+    }
+    var sent: usize = 0;
+    var got: usize = 0;
+    var rest: []const u8 = bytes;
+    var failure: ?anyerror = null;
+    run: while (true) {
+        while (sent < ncmd) {
+            m.checkSend() catch break;
+            try m.reserve(gpa);
+            const text: ?[]u8 = if (cmds[sent] == .simple or cmds[sent] == .extended) try gpa.dupe(u8, "SELECT 1/0") else null;
+            m.sentQuery(gpa, cmds[sent], text);
+            sent += 1;
+            if (!pipeline) break;
+        }
+        switch (m.status) {
+            .copy_in, .copy_out, .copy_both => {
+                // The COPY's own result, then the replies pause.
+                var r = m.take(gpa).result;
+                r.deinit();
+                got += 1;
+                ReplyMark.mark(.copy);
+                break :run;
+            },
+            else => {},
+        }
+        switch (m.take(gpa)) {
+            .result => |r0| {
+                var r = r0;
+                defer r.deinit();
+                got += 1;
+                if (r.status == .pipeline_aborted) ReplyMark.mark(.aborted);
+                if (r.status == .fatal_error and m.current() == .sync) ReplyMark.mark(.sync_error);
+                // A result's shape: one cell per row and column.
+                if (r.cells.len != r.ntuples * r.fields.len) return error.ResultShapeBroken;
+                // Every error result carries its text.
+                if (r.status == .fatal_error and r.error_fields.len != 0 and r.error_message.len == 0) return error.ErrorWithoutText;
+            },
+            .done => if (sent == ncmd and m.status == .idle) break :run,
+            .need_input => {
+                const next = frame.next(rest, 1 << 16) catch |e| {
+                    failure = e;
+                    break :run;
+                };
+                const fm = switch (next) {
+                    .need => {
+                        m.lost(gpa);
+                        ReplyMark.mark(.lost);
+                        failure = error.ConnectionLost;
+                        break :run;
+                    },
+                    .message => |fm| fm,
+                };
+                rest = rest[fm.consumed..];
+                const msg = wire.decode(fm.msg) catch |e| {
+                    failure = e;
+                    break :run;
+                };
+                switch (msg) {
+                    .notice_response => |f| {
+                        var r = try query.noticeFields(gpa, f);
+                        defer r.deinit();
+                        try m.describe(gpa, &r);
+                        ReplyMark.mark(.nonfatal);
+                    },
+                    .notification_response, .parameter_status => {},
+                    else => m.feed(gpa, msg) catch |e| {
+                        if (e == error.ProtocolViolation) ReplyMark.mark(.protocol_violation);
+                        failure = e;
+                        break :run;
+                    },
+                }
+            },
+        }
+    }
+    if (genuine) {
+        if (failure) |e| {
+            std.debug.print("pg-replies: the genuine stream failed: {t}\n", .{e});
+            return error.GenuineStreamFailed;
+        }
+        if (copy_at_end) {
+            if (got != expected) return error.GenuineStreamMiscounted;
+            ReplyMark.mark(.genuine_done);
+            return;
+        }
+        if (got != expected or m.queued() != 0 or rest.len != 0) {
+            std.debug.print("pg-replies: genuine stream: {d} results of {d}, {d} queued, {d} bytes left\n", .{ got, expected, m.queued(), rest.len });
+            return error.GenuineStreamMiscounted;
+        }
+        ReplyMark.mark(.genuine_done);
+    }
+}
+
+// ── pg-conninfo ──────────────────────────────────────────────────────────────
+
+const conn_strings = [_][]const u8{
+    "host=localhost,db2 port=5432,5433 dbname=x user=u password='p w\\'' sslmode=require application_name=a target_session_attrs=read-write",
+    "postgresql://us%40er:p%3Aw@h1:5432,[::1]:5433/db?sslmode=verify-full&connect_timeout=10&options=-c%20a%3Db",
+    "postgres:///db?host=/tmp&service=svc",
+    "service=svc host=",
+    "dbname=postgresql://u@h/d",
+};
+const pgpass = "h1:5432:db:us@er:secret\n*:*:*:u:other\\:pw\n# comment\nlocalhost:*:x:u:p\\\\w\n";
+const service_file = "[svc]\nhost=sh\nport=6543\n# c\n[other]\ndbname=od\n";
+
+const ConninfoLabel = enum { parsed, resolved };
+const ConninfoMark = Marker(ConninfoLabel);
+
+fn fuzzConninfo(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
+    var a: [512]u8 = undefined;
+    var b: [512]u8 = undefined;
+    var c: [512]u8 = undefined;
+    const t = conn_strings[src.index(conn_strings.len)];
+    const s = a[0..damage(src, &a, t, &.{})];
+    const pw = b[0..damage(src, &b, pgpass, &.{})];
+    const sv = c[0..damage(src, &c, service_file, &.{})];
+    var p = conninfo.parse(gpa, s) catch return;
+    defer p.deinit();
+    ConninfoMark.mark(.parsed);
+    const sc: config.Scripted = .{
+        .vars = &.{ .{ "PGPASSFILE", "/p" }, .{ "PGSERVICEFILE", "/s" }, .{ "PGUSER", "u" } },
+        .files = &.{ .{ "/p", pw }, .{ "/s", sv } },
+    };
+    var r = config.resolve(gpa, &p, sc.environment("os"), null) catch return;
+    defer r.deinit();
+    ConninfoMark.mark(.resolved);
+}
+
+// ── pg-message ───────────────────────────────────────────────────────────────
+
+const MessageLabel = enum { cursor, at_character, truncated_line, multiline };
+const MessageMark = Marker(MessageLabel);
+
+const Fields = struct {
+    codes: [12]u8 = undefined,
+    values: [12][]const u8 = undefined,
+    n: usize = 0,
+    fn get(ctx: *const anyopaque, code: u8) ?[]const u8 {
+        const self: *const Fields = @ptrCast(@alignCast(ctx));
+        for (self.codes[0..self.n], self.values[0..self.n]) |k, v| if (k == code) return v;
+        return null;
+    }
+};
+
+fn wide(cp: u21) bool {
+    return cp >= 0x1100 and cp % 3 == 0;
+}
+
+fn fuzzMessage(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
+    const pieces = [_][]const u8{ "SELECT", " ", "\t", "\n", "\r", "\r\n", "x", "é", "中", "\u{1f600}", "\xff", "\xc3", "'", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" };
+    var qbuf: [600]u8 = undefined;
+    var qn: usize = 0;
+    for (0..@as(usize, src.valueRangeAtMost(u16, 0, @intCast(24)))) |_| {
+        const p = pieces[src.index(pieces.len)];
+        if (qn + p.len > qbuf.len) break;
+        @memcpy(qbuf[qn..][0..p.len], p);
+        qn += p.len;
+    }
+    const q = qbuf[0..qn];
+    var posbuf: [24]u8 = undefined;
+    const pos: []const u8 = switch (src.valueRangeAtMost(u8, 0, 5)) {
+        0 => "x",
+        1 => "-3",
+        2 => "99999999999999999999999",
+        3 => "-99999999999999999999999",
+        else => std.fmt.bufPrint(&posbuf, "{d}", .{@as(usize, src.valueRangeAtMost(u16, 0, @intCast(qn + 3)))}) catch unreachable,
+    };
+    var f: Fields = .{};
+    const codes = "SVCMDHPpqWstcdnFLR";
+    for (codes) |code| if (src.valueRangeAtMost(u8, 0, 2) != 0) {
+        f.codes[f.n] = code;
+        f.values[f.n] = switch (code) {
+            'P', 'p' => pos,
+            'q' => q,
+            else => "v",
+        };
+        f.n += 1;
+        if (f.n == f.codes.len) break;
+    };
+    const verbosity: message.Verbosity = @fromBackingInt(src.valueRangeAtMost(u2, 0, 3));
+    const context: message.ContextVisibility = @fromBackingInt(src.valueRangeAtMost(u2, 0, 2));
+    const display: message.Display = .{
+        .encoding = @fromBackingInt(src.valueRangeAtMost(u2, 0, 2)),
+        .wide = if (src.value(bool)) &wide else null,
+    };
+    var out: Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try message.write(gpa, &out.writer, .{ .is_error = src.value(bool), .fields = Fields.get, .ctx = &f, .query = if (src.value(bool)) q else null }, verbosity, context, display);
+    const text = out.written();
+    if (text.len != 0 and text[text.len - 1] != '\n') return error.TextNotEndedByNewline;
+    if (std.mem.indexOf(u8, text, " at character ") != null) MessageMark.mark(.at_character);
+    // A lone UTF-8 lead byte takes the bytes after it as its character,
+    // a line break included, as libpq's PQmblenBounded does: the shown line
+    // then holds that break, and the caret's shape is not checked.
+    const lone_lead = display.encoding == .utf8 and std.mem.indexOfScalar(u8, q, 0xc3) != null;
+    if (std.mem.indexOf(u8, text, "\nLINE ")) |at| if (!lone_lead) {
+        MessageMark.mark(.cursor);
+        const line_end = std.mem.indexOfScalarPos(u8, text, at + 1, '\n') orelse return error.CursorWithoutCaret;
+        const caret_end = std.mem.indexOfScalarPos(u8, text, line_end + 1, '\n') orelse return error.CursorWithoutCaret;
+        const caret = text[line_end + 1 .. caret_end];
+        if (caret.len == 0 or caret[caret.len - 1] != '^') return error.CursorWithoutCaret;
+        for (caret[0 .. caret.len - 1]) |ch| if (ch != ' ') return error.CaretLineNotBlank;
+        if (std.mem.indexOf(u8, text[at..line_end], "...") != null) MessageMark.mark(.truncated_line);
+        if (!std.mem.startsWith(u8, text[at..], "\nLINE 1:")) MessageMark.mark(.multiline);
+    };
+}
+
+// ── the tests ────────────────────────────────────────────────────────────────
+
+test "fuzz driver: PG_FUZZ (startup)" {
+    try fuzz_driver.run(fuzzStartup, .{ .prefix = "PG_FUZZ", .name = "pg-startup", .scale = 10 });
+}
+
+test "fuzz driver: PG_FUZZ (replies)" {
+    try fuzz_driver.run(fuzzReplies, .{ .prefix = "PG_FUZZ", .name = "pg-replies" });
+}
+
+test "fuzz driver: PG_FUZZ (conninfo)" {
+    try fuzz_driver.run(fuzzConninfo, .{ .prefix = "PG_FUZZ", .name = "pg-conninfo" });
+}
+
+test "fuzz driver: PG_FUZZ (message)" {
+    try fuzz_driver.run(fuzzMessage, .{ .prefix = "PG_FUZZ", .name = "pg-message" });
+}
+
+test "fuzz harness: startup, 300 seeds, reaches every outcome" {
+    try StartupMark.reach(fuzzStartup, "pg-startup", 300);
+}
+
+test "fuzz harness: replies, 400 seeds, reaches every outcome" {
+    try ReplyMark.reach(fuzzReplies, "pg-replies", 400);
+}
+
+test "fuzz harness: conninfo, 300 seeds, reaches every outcome" {
+    try ConninfoMark.reach(fuzzConninfo, "pg-conninfo", 300);
+}
+
+test "fuzz harness: message, 400 seeds, reaches every outcome" {
+    try MessageMark.reach(fuzzMessage, "pg-message", 400);
+}
+
+fn smith(comptime harness: anytype) fn (void, *std.testing.Smith) anyerror!void {
+    return struct {
+        fn f(_: void, sm: *std.testing.Smith) anyerror!void {
+            try harness(std.testing.Smith, sm, testing.allocator);
+        }
+    }.f;
+}
+
+test "fuzz: startup, replies, conninfo and message never panic" {
+    try testing.fuzz({}, smith(fuzzStartup), .{});
+    try testing.fuzz({}, smith(fuzzReplies), .{});
+    try testing.fuzz({}, smith(fuzzConninfo), .{});
+    try testing.fuzz({}, smith(fuzzMessage), .{});
+}
