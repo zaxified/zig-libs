@@ -1204,3 +1204,80 @@ test "a lost connection's result has a text of its own, after the server's" {
     c.close();
     finishQueries(&f);
 }
+
+test "limits a server cannot push past: pending NOTIFYs, distinct parameters" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        var f: Fake = undefined;
+        const c = try withQueries(io, &f, &.{
+            .{ .read = 'Q' },
+            .{ .send = msg('A', "\x00\x00\x00\x01ch\x001\x00") ++ msg('A', "\x00\x00\x00\x01ch\x002\x00") ++ msg('A', "\x00\x00\x00\x01ch\x003\x00") ++ one_row ++ msg('Z', "I") },
+        }, .{ .max_pending_notifications = 2 });
+        var r = try c.exec("SELECT 1");
+        r.deinit();
+        try testing.expectEqual(@as(u64, 1), c.notifications_dropped);
+        var n = (try c.nextNotification()).?;
+        try testing.expectEqualStrings("2", n.payload);
+        n.deinit(testing.allocator);
+        c.close();
+        finishQueries(&f);
+    }
+    {
+        // 257 distinct ParameterStatus names: the 257th breaks the connection.
+        var many: std.ArrayList(u8) = .empty;
+        defer many.deinit(testing.allocator);
+        for (0..257) |i| {
+            var body: [16]u8 = undefined;
+            const b = try std.fmt.bufPrint(&body, "p{d}\x00v\x00", .{i});
+            try many.append(testing.allocator, 'S');
+            var len: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len, @intCast(b.len + 4), .big);
+            try many.appendSlice(testing.allocator, &len);
+            try many.appendSlice(testing.allocator, b);
+        }
+        try many.appendSlice(testing.allocator, one_row ++ msg('Z', "I"));
+        var f: Fake = undefined;
+        const c = try withQueries(io, &f, &.{
+            .{ .read = 'Q' },
+            .{ .send = many.items },
+        }, .{});
+        try testing.expectError(error.ProtocolViolation, c.exec("SELECT 1"));
+        try testing.expect(c.broken);
+        c.close();
+        finishQueries(&f);
+    }
+}
+
+test "caller mistakes: a value out of range, a Bind over the protocol's size, a hand-made cancel token" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &.{
+        .{ .read = 'Q' },
+        .{ .send = one_row ++ msg('Z', "I") },
+    }, .{});
+    // Values that sum past 2 GiB: refused before the Parse is buffered (the
+    // lengths are only read, never the bytes).
+    var small: [1]u8 = .{0};
+    const huge = @as([*]const u8, &small)[0 .. 1 << 30];
+    try testing.expectError(error.TooLarge, c.execParams("SELECT $1, $2, $3", .{ .values = &.{ huge, huge, huge } }));
+    // The connection is clean: the next query goes alone.
+    var r = try c.exec("SELECT 42");
+    defer r.deinit();
+    try testing.expectEqualStrings("42", r.value(0, 0).?);
+    try testing.expect(r.value(1, 0) == null);
+    try testing.expect(r.value(0, 7) == null);
+    try testing.expect(r.isNull(5, 5));
+    var token = c.cancelToken().?;
+    token.key_len = 10_000;
+    const env: Env = .{};
+    var res = try env.resolve("host=127.0.0.1 port=1 sslmode=disable");
+    defer res.deinit();
+    try testing.expectError(error.InvalidCancelToken, conn.cancel(testing.allocator, io, &res, .{}, &token, null));
+    c.close();
+    finishQueries(&f);
+    try testing.expectEqual(@as(usize, 1), f.seen[0].reads.load(.monotonic));
+}

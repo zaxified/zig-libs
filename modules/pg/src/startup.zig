@@ -99,6 +99,10 @@ pub const Error = wire.EncodeError || std.mem.Allocator.Error || error{
     RandomUnavailable,
 };
 
+/// The most distinct ParameterStatus names kept (libpq has no limit; the
+/// server reports about twenty).
+pub const max_parameters = 256;
+
 const State = enum { idle, awaiting_auth, authenticating, after_auth, ready, failed };
 
 /// The parts of a startup ErrorResponse a caller reports, copied.
@@ -152,7 +156,8 @@ pub const Startup = struct {
 
     /// Writes the StartupMessage.
     pub fn begin(s: *Startup, w: *Writer) Error!void {
-        std.debug.assert(s.state == .idle);
+        // Once per machine.
+        if (s.state != .idle) return error.InvalidArgument;
         if (@backingInt(s.options.min_protocol) > @backingInt(s.options.max_protocol)) return error.InvalidArgument;
         try wire.writeStartup(w, s.options.max_protocol, s.options.params);
         s.state = .awaiting_auth;
@@ -296,6 +301,9 @@ pub const Startup = struct {
                 var reply: [35]u8 = undefined;
                 defer std.crypto.secureZero(u8, &reply);
                 md5Response(&reply, pw, s.user() orelse return error.InvalidArgument, salt);
+                // The response goes on the wire: declassified for ctgrind
+                // before the encoder scans it (a no-op without `-fvalgrind`).
+                std.valgrind.memcheck.makeMemDefined(&reply);
                 try wire.writePassword(w, &reply);
                 s.used_password = true;
             },
@@ -366,6 +374,9 @@ pub const Startup = struct {
     }
 
     fn keepParameter(s: *Startup, name: []const u8, value: []const u8) Error!void {
+        // A server that names ever new parameters would grow the map without
+        // bound; PostgreSQL reports about twenty.
+        if (s.parameters.count() >= max_parameters and !s.parameters.contains(name)) return error.ProtocolViolation;
         const v = try s.gpa.dupe(u8, value);
         errdefer s.gpa.free(v);
         const gop = try s.parameters.getOrPut(s.gpa, name);
@@ -423,16 +434,42 @@ fn md5Response(out: *[35]u8, password: []const u8, user_name: []const u8, salt: 
     h.update(password);
     h.update(user_name);
     h.final(&inner);
+    // The inner digest is what the server stores: as good as the password.
+    // Its hex goes through no table (ctgrind: no index by a secret byte).
     var inner_hex: [2 * Md5.digest_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &inner_hex);
-    _ = std.fmt.bufPrint(&inner_hex, "{x}", .{&inner}) catch unreachable;
+    hexLower(&inner_hex, &inner);
     var outer: [Md5.digest_length]u8 = undefined;
     h = Md5.init(.{});
     h.update(&inner_hex);
     h.update(&salt);
     h.final(&outer);
     out[0..3].* = "md5".*;
-    _ = std.fmt.bufPrint(out[3..], "{x}", .{&outer}) catch unreachable;
+    hexLower(out[3..], &outer);
+}
+
+/// Lower-case hex without a lookup table: each nibble by arithmetic.
+fn hexLower(out: []u8, in: []const u8) void {
+    for (in, 0..) |b, i| {
+        out[2 * i] = hexDigit(b >> 4);
+        out[2 * i + 1] = hexDigit(b & 0xf);
+    }
+}
+
+fn hexDigit(n: u8) u8 {
+    // n + '0', plus ('a' - '0' - 10) when n > 9, without a branch.
+    const over: u8 = @truncate((@as(u16, 9) -% n) >> 8);
+    return n + '0' + (over & ('a' - '0' - 10));
+}
+
+test "hexLower matches std's hex" {
+    var all: [256]u8 = undefined;
+    for (&all, 0..) |*b, i| b.* = @intCast(i);
+    var ours: [512]u8 = undefined;
+    hexLower(&ours, &all);
+    var want: [512]u8 = undefined;
+    _ = try std.fmt.bufPrint(&want, "{x}", .{&all});
+    try testing.expectEqualStrings(&want, &ours);
 }
 
 // ── tests ───────────────────────────────────────────────────────────────────
@@ -720,6 +757,22 @@ fn replayAuth(transcript: []const u8, reply_buf: []u8) !struct { reply: []const 
     // Nothing is written after the first answer.
     try testing.expectEqual(reply_len.?, w.buffered().len);
     return .{ .reply = w.buffered(), .s = s, .notices = notices };
+}
+
+test "begin is once per machine; distinct parameters are capped" {
+    var buf: [256]u8 = undefined;
+    var s = Startup.init(testing.allocator, .{ .params = &user_params });
+    defer s.deinit();
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    try testing.expectError(error.InvalidArgument, s.begin(&w));
+    for (0..max_parameters) |i| {
+        var name: [8]u8 = undefined;
+        try s.keepParameter(try std.fmt.bufPrint(&name, "p{d}", .{i}), "v");
+    }
+    // An existing name may change; a new one is refused.
+    try s.keepParameter("p0", "w");
+    try testing.expectError(error.ProtocolViolation, s.keepParameter("new", "v"));
 }
 
 test "the recorded PostgreSQL 19.0 cleartext-password startup: the server accepted the password message" {

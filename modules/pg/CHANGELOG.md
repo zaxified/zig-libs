@@ -5,6 +5,23 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-11-30** — Hardening: fuzz driver, ctgrind, the no-panic sweep.
+  - Fixed: a server's error position of 20+ digits overflowed the error cursor (UB in
+    ReleaseFast); malformed root certificate blocks reached std's parser (now skipped, checked
+    by `x509.safe`); a large message was allocated from its header (now as it arrives); a
+    65–82 kB message over TLS stalled `consumeInput` / `isBusy`; a host lookup with over 256
+    addresses deadlocked; a Bind over 2 GiB left half a request buffered; the password file
+    was read once per host; the MD5 inner digest went through a table hex (ctgrind).
+  - New limits: 256 distinct ParameterStatus names, 10,000 startup messages,
+    `conn.Options.max_pending_notifications` (65,536; the oldest dropped and counted in
+    `Conn.notifications_dropped`).
+  - Caller mistakes are checked: `query.Result.value` / `isNull` out of range answer null /
+    true; `startup.Startup.begin` twice is `InvalidArgument`; a hand-made cancel token is
+    checked; `Machine.feed` / `sent` misuse and `CopyResponse.columnFormat` out of range are
+    checked panics.
+  - `fuzz_test.zig` (PG_FUZZ: startup, replies, conninfo, message) and `ctgrind_harness.zig`
+    (scram, md5).
+
 - **2026-11-30** — Error and notice texts, with libpq's layout.
   - `query.Result.error_message` (PQresultErrorMessage) on every error and notice result,
     `query.Result.verboseErrorMessage` (PQresultVerboseErrorMessage), `conn.Conn.errorMessage`

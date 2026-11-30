@@ -93,6 +93,7 @@ test {
     _ = @import("conn.zig");
     _ = @import("query.zig");
     _ = @import("message.zig");
+    _ = @import("fuzz_test.zig");
     // Scripted servers run on a thread of their own.
     if (!@import("builtin").single_threaded) {
         _ = @import("conn_test.zig");

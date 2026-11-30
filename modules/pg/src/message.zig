@@ -153,12 +153,18 @@ fn leadingInt(s: []const u8) i64 {
         negative = s[i] == '-';
         i += 1;
     }
+    // Accumulated on the negative side, which holds minInt(i64) too.
     var n: i64 = 0;
     while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {
-        n = std.math.mul(i64, n, 10) catch return if (negative) std.math.minInt(i64) else std.math.maxInt(i64);
-        n = std.math.add(i64, n, s[i] - '0') catch return std.math.maxInt(i64);
+        n = std.math.mul(i64, n, 10) catch return saturated(negative);
+        n = std.math.sub(i64, n, s[i] - '0') catch return saturated(negative);
     }
-    return if (negative) -n else n;
+    if (negative) return n;
+    return std.math.negate(n) catch std.math.maxInt(i64);
+}
+
+fn saturated(negative: bool) i64 {
+    return if (negative) std.math.minInt(i64) else std.math.maxInt(i64);
 }
 
 /// The longest line shown, in screen columns, and how far from its end the
@@ -187,10 +193,15 @@ fn charAt(q: []const u8, at: usize, display: Display) Char {
 /// to 60 columns around it, and a caret under that character on the next
 /// line. Nothing when `pos` is past the end.
 fn writeCursor(gpa: std.mem.Allocator, w: *Writer, q: []const u8, pos: i64, display: Display) Writer.Error!void {
+    // A server's position: anything below 1, or beyond this address space,
+    // shows no cursor.
+    if (pos < 1) return;
     const target = std.math.cast(usize, pos - 1) orelse return;
     // Byte offset and screen column of each character, up to the end of the
     // target's line (one entry past its last character).
-    var marks: std.ArrayList(struct { off: usize, col: usize }) = .empty;
+    // u32 marks: a query over 4 GiB shows no cursor.
+    if (q.len > std.math.maxInt(u32)) return;
+    var marks: std.ArrayList(struct { off: u32, col: usize }) = .empty;
     defer marks.deinit(gpa);
     var line: usize = 1;
     var first: usize = 0;
@@ -199,7 +210,7 @@ fn writeCursor(gpa: std.mem.Allocator, w: *Writer, q: []const u8, pos: i64, disp
     var prev_cr = false;
     while (true) {
         const n = marks.items.len;
-        marks.append(gpa, .{ .off = at, .col = col }) catch return;
+        marks.append(gpa, .{ .off = @intCast(at), .col = col }) catch return;
         if (at == q.len) break;
         const ch = q[at];
         if (ch == '\r' or ch == '\n') {
@@ -312,6 +323,9 @@ test "a position: the cursor with the query, the character number without" {
     try expectRender("m\n", &far, "SELECT", .default, .errors);
     const zero: Fields = .{ .pairs = &.{ .{ 'M', "m" }, .{ 'P', "0" } } };
     try expectRender("m\n", &zero, "SELECT", .default, .errors);
+    // A server's absurd position (a sweep finding: it overflowed).
+    const huge: Fields = .{ .pairs = &.{ .{ 'M', "m" }, .{ 'P', "-99999999999999999999999" } } };
+    try expectRender("m\n", &huge, "SELECT", .default, .errors);
 }
 
 test "the cursor: lines, \\r\\n, tabs, a long line cut on either side" {
@@ -380,6 +394,9 @@ test "leadingInt reads a field as atoi does" {
     try testing.expectEqual(@as(i64, -3), leadingInt("-3"));
     try testing.expectEqual(@as(i64, 0), leadingInt("x"));
     try testing.expectEqual(@as(i64, std.math.maxInt(i64)), leadingInt("99999999999999999999999"));
+    try testing.expectEqual(@as(i64, std.math.minInt(i64)), leadingInt("-99999999999999999999999"));
+    try testing.expectEqual(@as(i64, std.math.minInt(i64)), leadingInt("-9223372036854775808"));
+    try testing.expectEqual(@as(i64, std.math.maxInt(i64)), leadingInt("9223372036854775808"));
 }
 
 test "client_encoding names by kind" {

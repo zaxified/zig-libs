@@ -113,7 +113,9 @@ pub const Result = struct {
     }
 
     /// PQgetvalue / PQgetisnull: null is SQL NULL.
+    /// Out of range: null, as PQgetvalue answers NULL there.
     pub fn value(r: *const Result, row: usize, col: usize) ?[]const u8 {
+        if (row >= r.ntuples or col >= r.fields.len) return null;
         return r.cells[row * r.fields.len + col];
     }
 
@@ -545,6 +547,7 @@ pub const Machine = struct {
         // cleared (pqClearConnErrorState), unless commands are queued.
         if (cmd != .sync and m.queue.len() == 0) m.conn_error.clearRetainingCapacity();
         if (m.pipeline == .off) m.clearResults(gpa);
+        if (m.queue.items.unusedCapacitySlice().len == 0) @panic("pg.query.Machine.sent: call reserve first");
         m.queue.items.appendAssumeCapacity(.{ .cmd = cmd, .query = query });
         switch (m.pipeline) {
             .off, .on => if (m.status == .idle) {
@@ -696,7 +699,7 @@ pub const Machine = struct {
     /// One message, taken while `status == .busy` (pqParseInput3's BUSY
     /// branch). Notices, notifications and ParameterStatus are not fed.
     pub fn feed(m: *Machine, gpa: Allocator, msg: wire.Backend) Error!void {
-        std.debug.assert(m.status == .busy);
+        if (m.status != .busy) @panic("pg.query.Machine.feed: no reply is awaited (status is not busy)");
         const head = m.queue.first();
         switch (msg) {
             .command_complete => |tag| {

@@ -96,6 +96,9 @@ const max_error_message = 30000;
 /// The largest message accepted after AuthenticationOk (ParameterStatus,
 /// NoticeResponse, BackendKeyData).
 const max_startup_message = 1 << 16;
+/// The most messages a startup may take (libpq has no limit; a real one
+/// takes about thirty).
+const max_startup_messages = 10_000;
 
 /// What the caller supplies. The module finds nothing on its own: every file
 /// it reads (by a libpq option's path, or libpq's `~/.postgresql/` default)
@@ -132,8 +135,14 @@ pub const Options = struct {
     /// prints them to stderr; a library prints nothing).
     notice_handler: ?NoticeHandler = null,
     /// The largest backend message taken after startup (a DataRow, an
-    /// error). PostgreSQL's own limit for a value is 1 GiB.
+    /// error). PostgreSQL's own limit for a value is 1 GiB. A larger message
+    /// is allocated as its bytes arrive, not from its header.
     max_message_len: u32 = 1 << 30,
+    /// The most NOTIFYs kept waiting for `nextNotification`; past it the
+    /// oldest is dropped and counted in `Conn.notifications_dropped`. libpq
+    /// keeps every one; a library bounds what another session can make it
+    /// hold. At least 1.
+    max_pending_notifications: usize = 1 << 16,
     /// How error and notice texts are written (PQsetErrorVerbosity,
     /// PQsetErrorContextVisibility; libpq's defaults).
     verbosity: message.Verbosity = .default,
@@ -368,6 +377,10 @@ pub const Conn = struct {
     /// Received and not yet taken: `items[notification_head..]`.
     notifications: std.ArrayList(Notification) = .empty,
     notification_head: usize = 0,
+    /// `Options.max_pending_notifications`.
+    max_pending_notifications: usize = 1 << 16,
+    /// NOTIFYs dropped because that many were already waiting, oldest first.
+    notifications_dropped: u64 = 0,
     /// The commands sent and their replies (libpq's async state).
     m: query.Machine = .{},
     /// A transport or protocol failure ended the connection (libpq's
@@ -552,7 +565,7 @@ pub const Conn = struct {
         try c.sendStart();
         try checkText(sql);
         if (p.types.len > std.math.maxInt(u16)) return error.TooLarge;
-        try checkParams(p);
+        try checkParams(p, "");
         const text = try c.gpa.dupe(u8, sql);
         c.writeParseBind(sql, p) catch |e| {
             c.gpa.free(text);
@@ -580,7 +593,7 @@ pub const Conn = struct {
         try c.sendStart();
         if (p.types.len != 0) return error.InvalidArgument;
         try checkText(name);
-        try checkParams(p);
+        try checkParams(p, name);
         try c.bindExecute(name, p);
         // libpq keeps no query text for a prepared statement's execution.
         return c.sendDone(.extended, null);
@@ -673,7 +686,7 @@ pub const Conn = struct {
     /// select + PQconsumeInput + PQnotifies, over std.Io. Results that
     /// arrive meanwhile are kept for `getResult`.
     pub fn waitNotification(c: *Conn, timeout: ?std.Io.Duration) WaitError!?Notification {
-        const deadline: ?std.Io.Clock.Timestamp = if (timeout) |t| .fromNow(c.io, .{ .raw = t, .clock = .awake }) else null;
+        const deadline: ?std.Io.Clock.Timestamp = if (timeout) |t| .fromNow(c.io, .{ .raw = clampWait(t), .clock = .awake }) else null;
         while (true) {
             if (c.popNotification()) |n| return n;
             if (c.broken) return error.ConnectionBroken;
@@ -841,12 +854,16 @@ pub const Conn = struct {
         if (std.mem.indexOfScalar(u8, s, 0) != null) return error.EmbeddedNul;
     }
 
-    fn checkParams(p: Params) QueryError!void {
-        const max16 = std.math.maxInt(u16);
-        if (p.values.len > max16 or p.formats.len > max16) return error.TooLarge;
+    fn checkParams(p: Params, statement: []const u8) QueryError!void {
         // As PQexecParams takes them: none (all text), or one per value.
         if (p.formats.len != 0 and p.formats.len != p.values.len) return error.InvalidArgument;
-        for (p.values) |v| if (v) |bytes| if (bytes.len > std.math.maxInt(i32)) return error.TooLarge;
+        // The whole Bind, before the Parse ahead of it is buffered.
+        _ = wire.bindLen("", statement, p.formats, p.values, &.{p.result_format}) catch |e| return switch (e) {
+            error.WriteFailed => unreachable, // nothing is written
+            error.EmbeddedNul => error.EmbeddedNul,
+            error.TooLarge => error.TooLarge,
+            error.InvalidArgument => error.InvalidArgument,
+        };
     }
 
     fn bindExecute(c: *Conn, statement: []const u8, p: Params) QueryError!void {
@@ -879,11 +896,20 @@ pub const Conn = struct {
             if (b.len < frame.header_len) return;
             if (!c.parsable(b[0])) return;
             const len = std.mem.readInt(u32, b[1..5], .big);
-            if (len >= 4 and len - 4 <= rd.buffer.len - frame.header_len and b.len - frame.header_len < len - 4) return;
+            if (len >= 4 and len - 4 <= c.waitableLen() and b.len - frame.header_len < len - 4) return;
             var msg = try c.readBackend();
             defer msg.deinit(c.gpa);
             try c.dispatch(msg.msg);
         }
+    }
+
+    /// The largest payload waited for in the read buffer; a larger message
+    /// is read in full by `readBackend` (its rest is already on the way).
+    /// Over TLS a whole record's room stays free, or no further record could
+    /// be decrypted into the buffer and the wait would never end.
+    fn waitableLen(c: *Conn) usize {
+        const room = c.reader().buffer.len - frame.header_len;
+        return if (c.tls != null) room -| std.crypto.tls.max_ciphertext_len else room;
     }
 
     /// A whole message is buffered (decrypted).
@@ -918,7 +944,7 @@ pub const Conn = struct {
     fn waitInput(c: *Conn, timeout: ?std.Io.Duration) WaitError!void {
         const sr = &c.sock_r.interface;
         if (sr.bufferedLen() == sr.buffer.len) return;
-        const deadline: ?std.Io.Clock.Timestamp = if (timeout) |t| .fromNow(c.io, .{ .raw = t, .clock = .awake }) else null;
+        const deadline: ?std.Io.Clock.Timestamp = if (timeout) |t| .fromNow(c.io, .{ .raw = clampWait(t), .clock = .awake }) else null;
         bounded(c.io, deadline, fillSocket, .{c}) catch |e| switch (e) {
             error.Timeout => {},
             error.ReadFailed, error.EndOfStream => c.broken = true,
@@ -985,9 +1011,19 @@ pub const Conn = struct {
             };
             return .{ .msg = msg };
         }
-        const buf = try c.gpa.alloc(u8, hdr.payload_len);
+        // Grown as the bytes arrive: a header alone cannot make the client
+        // allocate the length it announces.
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(c.gpa);
+        while (list.items.len < hdr.payload_len) {
+            const want = @min(hdr.payload_len - list.items.len, @max(list.items.len, 1 << 16));
+            try list.ensureUnusedCapacity(c.gpa, want);
+            const dst = list.unusedCapacitySlice()[0..want];
+            rd.readSliceAll(dst) catch return c.lost();
+            list.items.len += want;
+        }
+        const buf = try list.toOwnedSlice(c.gpa);
         errdefer c.gpa.free(buf);
-        rd.readSliceAll(buf) catch return c.lost();
         const msg = wire.decode(.{ .tag = hdr.tag, .payload = buf }) catch {
             c.broken = true;
             return error.ProtocolViolation;
@@ -1007,6 +1043,13 @@ pub const Conn = struct {
     }
 
     fn queueNotification(c: *Conn, pid: i32, channel: []const u8, payload: []const u8) Allocator.Error!void {
+        if (c.notifications.items.len - c.notification_head >= c.max_pending_notifications) {
+            // Full: the oldest one goes (counted), so a NOTIFY flood the
+            // caller does not read cannot grow memory without bound.
+            var old = c.popNotification().?;
+            old.deinit(c.gpa);
+            c.notifications_dropped += 1;
+        }
         const ch = try c.gpa.dupe(u8, channel);
         errdefer c.gpa.free(ch);
         const pl = try c.gpa.dupe(u8, payload);
@@ -1014,7 +1057,11 @@ pub const Conn = struct {
         try c.notifications.append(c.gpa, .{ .pid = pid, .channel = ch, .payload = pl });
     }
 
-    fn keepParameter(c: *Conn, name: []const u8, value: []const u8) Allocator.Error!void {
+    fn keepParameter(c: *Conn, name: []const u8, value: []const u8) QueryError!void {
+        if (c.parameters.count() >= startup.max_parameters and !c.parameters.contains(name)) {
+            c.broken = true;
+            return error.ProtocolViolation;
+        }
         const v = try c.gpa.dupe(u8, value);
         errdefer c.gpa.free(v);
         const gop = try c.parameters.getOrPut(c.gpa, name);
@@ -1436,8 +1483,13 @@ fn addPemCertificates(bundle: *Certificate.Bundle, gpa: Allocator, pem: []const 
         if (!std.mem.eql(u8, block.label, "CERTIFICATE")) continue;
         const bound = block.decodedLenBound();
         try bundle.bytes.ensureUnusedCapacity(gpa, bound);
-        const start: u32 = @intCast(bundle.bytes.items.len);
+        // std's bundle indexes its bytes with u32.
+        const start = std.math.cast(u32, bundle.bytes.items.len) orelse return error.OutOfMemory;
+        if (bundle.bytes.items.len + bound > std.math.maxInt(u32)) return error.OutOfMemory;
         const der = try block.decode(bundle.bytes.unusedCapacitySlice()[0..bound]);
+        // std's parse indexes past a malformed certificate's end: only a
+        // structurally sound one goes in (x509.safe), the rest is skipped.
+        x509.safe.validateForStdParse(der) catch continue;
         bundle.bytes.items.len += der.len;
         const before = bundle.map.count();
         try bundle.parseCert(gpa, start, now_sec);
@@ -1561,6 +1613,8 @@ pub fn cancel(gpa: Allocator, io: std.Io, r: *const config.Resolved, options: Op
     const d = diag orelse &d_local;
     d.* = .{ .host_index = token.host_index };
     if (token.host_index >= r.hosts.len) return error.InvalidCancelToken;
+    // The token's fields are public: a hand-made one is checked, not trusted.
+    if (token.key_len > token.key_buf.len or token.unix_len > token.unix_buf.len) return error.InvalidCancelToken;
     const timeout = try connectTimeout(r);
     const c = try gpa.create(Conn);
     defer gpa.destroy(c);
@@ -1648,7 +1702,12 @@ const AddressList = struct {
                 // uncapped, and nothing drains the queue while lookup runs.
                 var buf: [256]net.HostName.LookupResult = undefined;
                 var q: std.Io.Queue(net.HostName.LookupResult) = .init(&buf);
-                try hn.lookup(io, &q, .{ .port = port });
+                // std blocks a lookup on a full queue: drain it while the
+                // lookup runs on a task of its own (on an Io that cannot run
+                // one, inline, as far as the buffer holds).
+                var task = io.concurrent(net.HostName.lookup, .{ hn, io, &q, .{ .port = port } }) catch null;
+                defer if (task) |*t| t.cancel(io) catch {};
+                if (task == null) try hn.lookup(io, &q, .{ .port = port });
                 while (q.getOne(io)) |res| switch (res) {
                     .address => |a| if (l.len < l.ip.len) {
                         l.ip[l.len] = a;
@@ -1658,6 +1717,10 @@ const AddressList = struct {
                 } else |err| switch (err) {
                     error.Closed => {},
                     error.Canceled => return error.Canceled,
+                }
+                if (task) |*t| {
+                    task = null;
+                    try t.await(io);
                 }
                 if (l.len == 0) return error.NoAddressReturned;
             },
@@ -1739,6 +1802,7 @@ fn attempt(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, hi:
                 c.host_index = hi;
                 c.rememberAddress(addr);
                 c.notice_handler = options.notice_handler;
+                c.max_pending_notifications = @max(options.max_pending_notifications, 1);
                 return .ready;
             },
             .cannot_connect_now => {
@@ -1972,7 +2036,12 @@ fn runStartup(c: *Conn, r: *const config.Resolved, options: Options, hi: usize, 
     s.begin(w) catch |e| return fail(c, e);
     c.flush() catch return fail(c, error.ConnectionLost);
     var cert_checked = false;
+    // Bounded in time as well as in size: a server that never finishes
+    // startup (endless notices or parameters) is cut off.
+    var messages: usize = 0;
     while (true) {
+        messages += 1;
+        if (messages > max_startup_messages) return fail(c, error.ProtocolViolation);
         const msg = readMessage(c.reader(), s.auth_ok) catch |e| return fail(c, e);
         const ev = s.handle(msg, w) catch |e| {
             if (e == error.ServerError) {
@@ -2057,6 +2126,13 @@ fn connectTimeout(r: *const config.Resolved) Error!?std.Io.Duration {
     const n = std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\n\r\x0b\x0c"), 10) catch return error.InvalidConnectTimeout;
     if (n <= 0) return null;
     return .fromSeconds(n);
+}
+
+/// A caller's wait, at most a year: the deadline is now plus the wait, which
+/// must not overflow.
+fn clampWait(d: std.Io.Duration) std.Io.Duration {
+    const year: std.Io.Duration = .fromSeconds(366 * 24 * 3600);
+    return if (d.nanoseconds > year.nanoseconds) year else d;
 }
 
 fn BoundedResult(comptime func: anytype) type {
@@ -2392,4 +2468,25 @@ test "Environment.none: no variables, no files, no socket directory" {
     defer tl.deinit(testing.allocator);
     tl.load(testing.allocator, threaded.io(), &r, .{});
     try testing.expect(tl.load_error == null and !tl.have_root and tl.client_ref == null);
+}
+
+test "a malformed certificate block in a root file is skipped, not handed to std's parser" {
+    // A DER std's Certificate.parse reads past (x509.safe's example).
+    const bad = "-----BEGIN CERTIFICATE-----\nMAcEBTCDAQAA\n-----END CERTIFICATE-----\n";
+    var b: Certificate.Bundle = .empty;
+    defer b.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), try addPemCertificates(&b, testing.allocator, bad ++ fx.ca, 0));
+    try testing.expectEqual(@as(u32, 1), b.map.count());
+    var only: Certificate.Bundle = .empty;
+    defer only.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), try addPemCertificates(&only, testing.allocator, bad, 0));
+    const home = "/home/t/.postgresql/";
+    const sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }}, .files = &.{.{ home ++ "root.crt", bad }} };
+    try testing.expectError(error.RootCertificateInvalid, testLoad("host=h sslmode=verify-ca", &sc));
+}
+
+test "a wait far in the future is clamped, not overflowed" {
+    const d = clampWait(.{ .nanoseconds = std.math.maxInt(i96) });
+    try testing.expectEqual(std.Io.Duration.fromSeconds(366 * 24 * 3600).nanoseconds, d.nanoseconds);
+    try testing.expectEqual(@as(i96, 5), clampWait(.{ .nanoseconds = 5 }).nanoseconds);
 }

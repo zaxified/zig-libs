@@ -322,3 +322,39 @@ test "TLS: waitNotification takes a NOTIFY from a record received while waiting"
     c.close();
     s.finish();
 }
+
+test "TLS: a message of about 70 kB is taken by isBusy + consumeInput without stalling" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    // RowDescription (one text column), one DataRow of 70 000 bytes, the
+    // completion and ReadyForQuery, sent at once after startup.
+    const rd = msg('T', "\x00\x01" ++ "t\x00" ++ "\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x19" ++ "\xff\xff" ++ "\xff\xff\xff\xff" ++ "\x00\x00");
+    const value_len = 70_000;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(testing.allocator);
+    try reply.appendSlice(testing.allocator, rd);
+    var head: [11]u8 = undefined;
+    head[0] = 'D';
+    std.mem.writeInt(u32, head[1..5], 4 + 2 + 4 + value_len, .big);
+    std.mem.writeInt(u16, head[5..7], 1, .big);
+    std.mem.writeInt(u32, head[7..11], value_len, .big);
+    try reply.appendSlice(testing.allocator, &head);
+    try reply.appendNTimes(testing.allocator, 'v', value_len);
+    try reply.appendSlice(testing.allocator, msg('C', "SELECT 1\x00") ++ msg('Z', "I"));
+    var s: Server = undefined;
+    try s.start(io, .{ .later = reply.items, .later_ms = 100 });
+    var buf: [256]u8 = undefined;
+    const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} user=u sslmode=require", .{s.port()}), .{});
+    try c.sendQuery("SELECT repeat('v', 70000)");
+    const t0 = std.Io.Clock.awake.now(io);
+    while (try c.isBusy()) {
+        try c.consumeInput(.fromMilliseconds(200));
+        if (t0.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() > 5000) return error.TestStalled;
+    }
+    var r = (try c.getResult()).?;
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, value_len), r.value(0, 0).?.len);
+    c.close();
+    s.finish();
+}

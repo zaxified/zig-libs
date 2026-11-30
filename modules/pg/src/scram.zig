@@ -215,6 +215,9 @@ pub const Client = struct {
         defer std.crypto.secureZero(u8, &proof);
         for (&proof, client_key, client_signature) |*p, k, s| p.* = k ^ s;
         var proof_b64: [b64.Encoder.calcSize(key_len)]u8 = undefined;
+        // The proof goes on the wire: declassified for ctgrind before the
+        // table-driven base64 indexes by it (a no-op without `-fvalgrind`).
+        std.valgrind.memcheck.makeMemDefined(&proof);
         w.writeAll(",p=") catch return error.NoSpaceLeft;
         w.writeAll(b64.Encoder.encode(&proof_b64, &proof)) catch return error.NoSpaceLeft;
 
@@ -237,7 +240,11 @@ pub const Client = struct {
         const n = b64.Decoder.calcSizeForSlice(v) catch return error.MalformedServerMessage;
         if (n != key_len) return error.MalformedServerMessage;
         b64.Decoder.decode(&got, v) catch return error.MalformedServerMessage;
-        if (!std.crypto.timing_safe.eql([key_len]u8, got, c.server_signature)) return error.ServerSignatureMismatch;
+        var same = std.crypto.timing_safe.eql([key_len]u8, got, c.server_signature);
+        // The verdict is this call's public answer: declassified for ctgrind
+        // before the branch on it (a no-op without `-fvalgrind`).
+        std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(&same));
+        if (!same) return error.ServerSignatureMismatch;
         c.state = .verified;
     }
 

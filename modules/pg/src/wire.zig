@@ -148,14 +148,16 @@ pub fn writeParse(w: *Writer, name: []const u8, sql: []const u8, param_types: []
 /// text), one entry (for all) or one per parameter, as the protocol allows; a
 /// null parameter is SQL NULL. `result_formats` follows the same rule for the
 /// result columns.
-pub fn writeBind(
-    w: *Writer,
+/// The payload length of a Bind message, or why it cannot be sent: what
+/// `writeBind` checks before writing a byte (a caller that writes several
+/// messages checks them all first, so a refusal leaves nothing half sent).
+pub fn bindLen(
     portal: []const u8,
     statement: []const u8,
     param_formats: []const Format,
     params: []const ?[]const u8,
     result_formats: []const Format,
-) EncodeError!void {
+) EncodeError!usize {
     try checkCString(portal);
     try checkCString(statement);
     const max16 = std.math.maxInt(u16);
@@ -169,6 +171,19 @@ pub fn writeBind(
             len = std.math.add(usize, len, v.len) catch return error.TooLarge;
         }
     }
+    if (len > frame.max_payload_len) return error.TooLarge;
+    return len;
+}
+
+pub fn writeBind(
+    w: *Writer,
+    portal: []const u8,
+    statement: []const u8,
+    param_formats: []const Format,
+    params: []const ?[]const u8,
+    result_formats: []const Format,
+) EncodeError!void {
+    const len = try bindLen(portal, statement, param_formats, params, result_formats);
     try header(w, 'B', len);
     try cstring(w, portal);
     try cstring(w, statement);
@@ -437,8 +452,9 @@ pub const CopyResponse = struct {
     column_formats: []const u8,
     count: u16,
 
+    /// The format of column `i`; `i` must be below `count` (checked).
     pub fn columnFormat(self: CopyResponse, i: u16) Format {
-        std.debug.assert(i < self.count);
+        if (i >= self.count) @panic("pg.wire.CopyResponse.columnFormat: column index out of range");
         return @fromBackingInt(@intCast(std.mem.readInt(u16, self.column_formats[2 * @as(usize, i) ..][0..2], .big)));
     }
 };

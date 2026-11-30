@@ -8,7 +8,7 @@
 
 **Audit:** review none · mutation none · src ?
 
-**Hardening:** fuzz none · ct none
+**Hardening:** fuzz 2026-11-30 (deterministic driver, PG_FUZZ: `pg-startup` 160,000 runs over the recorded cleartext, MD5 and SCRAM sessions, damaged — a SCRAM session gets in only with every authentication message intact; `pg-replies` 1,600,000 runs of generated reply streams for random commands, one at a time and pipelined, damaged or a message dropped — the genuine stream answers every command with its results; `pg-conninfo` 1,600,000 connection strings with damaged password and service files; `pg-message` 1,600,000 error texts; reach 100 %, every outcome label hit; 8 jobs, 44 s, clean. The first runs found the overflow of a server's absurd error position, also found by the sweep) · ct 2026-11-30 (ctgrind: `scram` PBKDF2, keys, proof and the server-signature check with the password tainted, `md5` the MD5 response; in-file 0 for both, the proof, the MD5 response and the verdict declassified where they go on the wire or are the call's answer; found and fixed: the MD5 inner digest — password-equivalent — went through std's table hex; positive control: a branch on the verdict and std's hex add 1 and 2 contexts) · panic 2026-11-30 (independent sweep of every pub entry point: a server's position of 20+ digits overflowed the error cursor; malformed root certificates reached std's parser; an announced 1 GiB message was allocated from its header; endless ParameterStatus names, startup messages and unread NOTIFYs grew without bound, now capped (256 names, 10,000 startup messages, 65,536 NOTIFYs with the oldest dropped and counted); a password file was read once per host; a lookup with over 256 addresses deadlocked; a 65–82 kB message over TLS stalled `consumeInput`; a Bind over 2 GiB left a Parse half sent; caller-contract asserts → checked panics or totals (`Result.value` out of range is null, as PQgetvalue's NULL), a hand-made cancel token and a year-plus wait are checked)
 
 **Performance:** not measured
 
@@ -443,6 +443,39 @@ there (0x00030002 for 3.2). `newest_version` holds that number, and the replay t
   end the connect".
 - **Parameter and format counts:** at most 65535 per message (the protocol's Int16 count
   fields, read as unsigned as the server reads them). Execute's row limit at most 2³¹ − 1.
+- **What a server can make the client hold** (stricter than libpq, which bounds none of
+  these):
+  - at most 256 distinct ParameterStatus names (PostgreSQL reports about twenty); a new one
+    past that is a protocol violation;
+  - at most 10,000 messages in a startup;
+  - at most `Options.max_pending_notifications` (65,536) NOTIFYs waiting for
+    `nextNotification`; past it the oldest is dropped and counted in
+    `Conn.notifications_dropped`;
+  - a message larger than the read buffer is allocated as its bytes arrive, so a header alone
+    cannot make the client allocate the length it announces (`Options.max_message_len`, 1 GiB,
+    still caps it).
+  - The rows of one result are not capped, as in libpq: the query is the caller's; a result's
+    bytes are indexed by u32, so one result holds at most 4 GiB (`OutOfMemory` past it).
+    Single-row and chunked results (phase 2) are the bounded way to read a large result.
+- **Caller mistakes** are not undefined behaviour: `Result.value` / `isNull` out of range
+  answer null / true (PQgetvalue's NULL); `wire.CopyResponse.columnFormat` out of range,
+  `Machine.feed` outside a reply and `Machine.sent` without `reserve` are checked panics with
+  a message; `Startup.begin` twice is `InvalidArgument`; a cancel token with lengths past its
+  buffers is `InvalidCancelToken`; a wait over a year is clamped.
+
+**libpq's vulnerability classes → the tests that pin them** (feasibility study § 7):
+
+| Class | Here | Test |
+|---|---|---|
+| CVE-2021-23222: bytes buffered behind the SSL answer processed | refused before the handshake | "SSLRequest answers: N under require, E unread, garbage, bytes behind S" |
+| CVE-2024-10977: a pre-TLS error text shown | the `E` answer is not read | the same test (E unread) |
+| CVE-2025-12818: undersized allocations from server lengths | every length checked (frame, wire, the reply builder's u32 offsets), large messages grown as they arrive | "a length field below 4 or above the Int32 range is refused", `pg-replies` fuzz, "limits a server cannot push past" |
+| SCRAM skipped by the server (zgorm's class) | AuthenticationOk without the server's proof refused | "SCRAM: a wrong password, a forged server signature, or an Ok without the server's proof are refused", `pg-startup` fuzz |
+| SASLContinue without SASL, an unknown or downgraded method | refused by the startup machine | "a server that skips authentication is refused when the caller requires a method", the SASL selection table |
+| A hostile SCRAM iteration count | capped before PBKDF2 | "hostile or malformed server-first messages are refused before any PBKDF2 work" |
+| CVE-2025-1094, CVE-2025-4207 (escaping, encoding validation) | phase 2 (escaping is not done yet) | — |
+| CVE-2026-6477 (`lo_*`) | phase 2 (large objects) | — |
+| CVE-2022-41862 (Kerberos) | no GSS yet (the provider seam is planned) | — |
 
 ## Anchoring
 

@@ -404,9 +404,14 @@ fn derive(r: *Resolved, env: *const Environment, dg: *Diagnostic) Error!void {
             if (env.homeDir()) |h| V[idx("passfile")] = try std.fmt.allocPrint(a, "{s}/.pgpass", .{h});
         }
         if (nonEmpty(V[idx("passfile")])) |file| {
-            for (hosts) |*h| {
-                const pwhost = nonEmpty(h.host) orelse h.hostaddr;
-                h.password = try passwordFromFile(a, env, file, pwhost, h.port, V[idx("dbname")], V[idx("user")]);
+            // Read once for every host (a long host list must not read it
+            // again for each), and wiped once done.
+            if (try readPasswordFile(a, env, file)) |data| {
+                defer std.crypto.secureZero(u8, data);
+                for (hosts) |*h| {
+                    const pwhost = nonEmpty(h.host) orelse h.hostaddr;
+                    h.password = try passwordFromFile(a, env, data, pwhost, h.port, V[idx("dbname")], V[idx("user")]);
+                }
             }
         }
     }
@@ -534,20 +539,25 @@ fn localeEncoding(env: *const Environment) []const u8 {
 
 // ── 4. the password file ────────────────────────────────────────────────────
 
-fn passwordFromFile(a: std.mem.Allocator, env: *const Environment, path: []const u8, host_in: ?[]const u8, port_in: ?[]const u8, dbname: ?[]const u8, user_name: ?[]const u8) Error!?[]const u8 {
-    const db = nonEmpty(dbname) orelse return null;
-    const user = nonEmpty(user_name) orelse return null;
-    var host = nonEmpty(host_in) orelse "localhost";
-    if ((host[0] == '/' or host[0] == '@') and std.mem.eql(u8, host, env.default_socket_dir)) host = "localhost";
-    const port = nonEmpty(port_in) orelse "5432";
-
+/// The password file's text, or null when it is missing or libpq would not
+/// read it (not a plain file, group or world access).
+fn readPasswordFile(a: std.mem.Allocator, env: *const Environment, path: []const u8) Error!?[]u8 {
     if (env.statFn) |stat| {
         const info = stat(env.ctx, path) orelse return null;
         if (!info.regular) return null; // libpq: warns "not a plain file"
         if (info.mode & 0o077 != 0) return null; // libpq: warns "group or world access"
     }
-    const data = (try env.readFileFn(env.ctx, a, path)) orelse return null;
-    defer std.crypto.secureZero(u8, data);
+    return env.readFileFn(env.ctx, a, path);
+}
+
+/// The password of the first line of `data` matching the host, port,
+/// database and user, as libpq's passwordFromFile picks it.
+fn passwordFromFile(a: std.mem.Allocator, env: *const Environment, data: []const u8, host_in: ?[]const u8, port_in: ?[]const u8, dbname: ?[]const u8, user_name: ?[]const u8) Error!?[]const u8 {
+    const db = nonEmpty(dbname) orelse return null;
+    const user = nonEmpty(user_name) orelse return null;
+    var host = nonEmpty(host_in) orelse "localhost";
+    if ((host[0] == '/' or host[0] == '@') and std.mem.eql(u8, host, env.default_socket_dir)) host = "localhost";
+    const port = nonEmpty(port_in) orelse "5432";
 
     var rest: []const u8 = data;
     while (rest.len > 0) {
