@@ -424,9 +424,17 @@ path for code ported from libpq; `Conn` itself has only this API (owner, 2026-12
   first, then Bind/Execute: the types are known before binding — what `pgtypes` will use),
   `.cache_describe` (that description kept per SQL text; later calls Parse the unnamed
   statement with the kept types), `.cache_statement` (a named statement prepared once per SQL
-  text; later calls send Bind/Execute only) and `.simple` (one Query message: no parameters —
-  `InvalidArgument` with them or with a binary result format — for transaction-pooling
-  proxies). Batches always use the unnamed statement (`Batch.query`) or a `Statement`.
+  text; later calls send Bind/Execute only) and `.simple` (one Query message, for
+  transaction-pooling proxies; since P2.3b its arguments go into the text as literals, as
+  pgx's simple protocol does: `escape.interpolate` finds `$n` as the server's lexer finds
+  parameters — not in '…' / E'…' / B'…' / U&'…' strings (backslash escapes in '…' when
+  standard_conforming_strings is off), "…" identifiers, `$$…$$` / `$tag$…$tag$` (which pgx does
+  not know), `--` or nested `/* */` comments, nor inside an identifier (`a$1`), multibyte
+  characters stepped over whole — and writes each as an escaped literal (null as `null`) with a
+  space on both sides (pgx's fix for CVE-2024-27289: `1-$1` with -1 cannot become a comment).
+  `InvalidArgument`: `$0`, a placeholder past the arguments, an argument no placeholder uses,
+  `$1x` (the server's "trailing junk after parameter"; pgx takes it), a binary argument or
+  result format, types, a NUL or text that is not valid in the client encoding). Batches always use the unnamed statement (`Batch.query`) or a `Statement`.
 - **The statement cache** (`Config.statement_cache_capacity`, 512; 0 makes the cache modes
   `.describe_exec`): least recently used out; the evicted statement's Close rides in the next
   prepare's pipeline, so eviction costs no round trip. A cached plan whose result type changed
@@ -837,7 +845,10 @@ an aborted query. 11 checks, 0 differences. Negative control: dropping the per-c
 on the API side is reported.
 P2.1 (2026-12-01) added to it: every one of those statements again in `.describe_exec`,
 `.cache_describe` and `.cache_statement` (each twice: the miss that prepares, the hit that
-binds only) and `.simple` (where it takes no parameters); `prepare`'s description and a run
+binds only) and `.simple` (P2.3b: with its arguments as literals, two more statements with
+values that a literal must carry — quotes, backslashes, `--`, `/*`, `$2`, a negative number
+after a minus, UTF-8 — and placeholders in a string, a dollar quote and a comment that must
+stay; 86 checks, 0 differences, `interop-pg -- --only=api`); `prepare`'s description and a run
 against PQprepare / PQdescribePrepared / PQexecPrepared; and a changed plan — 0A000 for both
 after ALTER TABLE, then the cache preparing again with the new columns. 66 checks, 0
 differences.

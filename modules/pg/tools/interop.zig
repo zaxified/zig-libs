@@ -122,11 +122,12 @@ pub fn main(init: std.process.Init) !u8 {
 
     var capture = false;
     var only_encodings = false;
+    var only_api = false;
     var args = init.minimal.args.iterate();
     _ = args.next();
     while (args.next()) |a| {
-        if (std.mem.eql(u8, a, "--capture")) capture = true else if (std.mem.eql(u8, a, "--only=encodings")) only_encodings = true else {
-            std.debug.print("interop-pg: unknown argument {s} (--capture, --only=encodings)\n", .{a});
+        if (std.mem.eql(u8, a, "--capture")) capture = true else if (std.mem.eql(u8, a, "--only=encodings")) only_encodings = true else if (std.mem.eql(u8, a, "--only=api")) only_api = true else {
+            std.debug.print("interop-pg: unknown argument {s} (--capture, --only=encodings, --only=api)\n", .{a});
             return 2;
         }
     }
@@ -167,6 +168,17 @@ pub fn main(init: std.process.Init) !u8 {
     if (lib_version != pinned) {
         std.debug.print("FAIL: the image's libpq is {d}, the module pins {s} ({d}) — bump one of them\n", .{ lib_version, pg.libpq_version, pinned });
         return 1;
+    }
+    if (only_api) {
+        // The query API against libpq's shape on a live server (also part
+        // of the query differential).
+        var server = try Server.start(gpa, io, env, .trust);
+        defer server.stop(gpa, io, env);
+        const ci = try std.fmt.allocPrint(gpa, "host=127.0.0.1 port={d} user=postgres dbname=postgres sslmode=disable application_name=pgq", .{server.port});
+        defer gpa.free(ci);
+        const n, const api_bad = try apiCheck(gpa, io, ci);
+        std.debug.print("interop-pg: query API vs libpq's shape: {d} checks, {d} differences\n", .{ n, api_bad });
+        return if (api_bad == 0) 0 else 1;
     }
     if (only_encodings) {
         std.debug.print("interop-pg: step encodings and escaping\n", .{});
@@ -2652,6 +2664,11 @@ const api_cases = [_]ApiCase{
     .{ .sql = "SET application_name = 'pgq-api'" },
     .{ .sql = "" },
     .{ .sql = "SELECT 7::int4 AS b, 'x'::text AS t, 2.5::float8 AS f", .result_formats = &.{ .binary, .text, .binary } },
+    // Values that a literal must carry intact: quotes, backslashes, comment
+    // and placeholder look-alikes, multibyte text; placeholders in strings,
+    // a dollar quote and a comment stay as they are in the simple mode.
+    .{ .sql = "SELECT $1::text AS a, '$1' AS b, $$ $2 $$ AS c, $2::text AS d -- $1", .values = &.{ "it's \\ -- /* $2 */ '", "Zürich €" } },
+    .{ .sql = "SELECT 1-$1::int AS n, $2::text IS NULL AS z", .values = &.{ "-1", null } },
 };
 
 /// One case through `libpq.execParams` (the shape the query differential
@@ -2785,7 +2802,9 @@ fn apiCheck(gpa: std.mem.Allocator, io: std.Io, info: []const u8) !struct { usiz
         try apiCaseLibpq(a, c, case, &t.writer);
         const modes = [_]struct { pg.Config.ExecMode, usize }{ .{ .describe_exec, 1 }, .{ .cache_describe, 2 }, .{ .cache_statement, 2 }, .{ .simple, 1 } };
         for (modes) |m| {
-            if (m[0] == .simple and (case.values.len != 0 or case.result_formats.len != 0)) continue;
+            // The simple protocol takes arguments as literals in the text
+            // (P2.3b), but no binary results.
+            if (m[0] == .simple and case.result_formats.len != 0) continue;
             for (0..m[1]) |_| {
                 var o: std.Io.Writer.Allocating = .init(a);
                 try apiCaseMode(a, c, case, m[0], &o.writer);

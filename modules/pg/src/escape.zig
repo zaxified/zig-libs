@@ -192,6 +192,174 @@ fn isOctal(c: u8) bool {
     return c >= '0' and c <= '7';
 }
 
+pub const InterpolateError = Error || Writer.Error || error{
+    /// `$0`, a `$n` past the arguments, or a `$n` with identifier
+    /// characters right after it (the server's "trailing junk after
+    /// parameter").
+    BadPlaceholder,
+    /// An argument no `$n` uses.
+    UnusedArgument,
+    /// An argument holds a NUL byte.
+    ContainsNul,
+};
+
+/// `sql` with every placeholder `$n` replaced by argument n as an escaped
+/// literal (null as `null`), each with a space before and after it so it
+/// can never join a `-` before it into a comment (pgx's fix for
+/// CVE-2024-27289) — the simple protocol's way of taking arguments, as
+/// pgx's QueryExecModeSimpleProtocol does. Placeholders are found as the
+/// server's lexer finds parameters: not inside a string ('…', E'…' and
+/// the other prefixes, with backslash escapes in '…' when
+/// standard_conforming_strings is off), a quoted identifier, a
+/// dollar-quoted string ($$…$$, $tag$…$tag$), a `--` or nested `/* */`
+/// comment, nor as part of an identifier (`a$1`). Multibyte characters
+/// are stepped over whole, so a trail byte that looks like a quote or a
+/// backslash (Shift JIS, GBK…) stays inside its character.
+pub fn interpolate(w: *Writer, enc: Encoding, std_strings: bool, sql: []const u8, values: []const ?[]const u8) InterpolateError!void {
+    var used_buf: [64]u64 = @splat(0);
+    if (values.len > used_buf.len * 64) return error.BadPlaceholder;
+    var i: usize = 0;
+    var from: usize = 0; // start of the text not yet written
+    while (i < sql.len) {
+        const c = sql[i];
+        if (c >= 0x80 or isIdentStart(c)) {
+            const start = i;
+            i = skipIdent(enc, sql, i, true);
+            const word = sql[start..i];
+            if (i < sql.len and sql[i] == '\'' and word.len == 1) {
+                i = skipQuoted(enc, sql, i, '\'', switch (word[0]) {
+                    'e', 'E' => true,
+                    'b', 'B', 'x', 'X', 'n', 'N' => !std_strings,
+                    else => !std_strings,
+                });
+            } else if (word.len == 1 and (word[0] == 'u' or word[0] == 'U') and i + 1 < sql.len and sql[i] == '&' and (sql[i + 1] == '\'' or sql[i + 1] == '"')) {
+                i = skipQuoted(enc, sql, i + 1, sql[i + 1], false);
+            }
+            continue;
+        }
+        switch (c) {
+            '0'...'9' => i = skipIdent(enc, sql, i, false),
+            '\'' => i = skipQuoted(enc, sql, i, '\'', !std_strings),
+            '"' => i = skipQuoted(enc, sql, i, '"', false),
+            '-' => i = if (i + 1 < sql.len and sql[i + 1] == '-') lineEnd(sql, i) else i + 1,
+            '/' => i = if (i + 1 < sql.len and sql[i + 1] == '*') commentEnd(enc, sql, i) else i + 1,
+            '$' => {
+                if (i + 1 < sql.len and std.ascii.isDigit(sql[i + 1])) {
+                    var j = i + 1;
+                    var n: usize = 0;
+                    while (j < sql.len and std.ascii.isDigit(sql[j])) : (j += 1) {
+                        n = std.math.mul(usize, n, 10) catch return error.BadPlaceholder;
+                        n = std.math.add(usize, n, sql[j] - '0') catch return error.BadPlaceholder;
+                    }
+                    if (j < sql.len and (sql[j] >= 0x80 or isIdentStart(sql[j]) or sql[j] == '$')) return error.BadPlaceholder;
+                    if (n == 0 or n > values.len) return error.BadPlaceholder;
+                    try w.writeAll(sql[from..i]);
+                    try w.writeByte(' ');
+                    if (values[n - 1]) |v| {
+                        if (std.mem.indexOfScalar(u8, v, 0) != null) return error.ContainsNul;
+                        try literal(w, enc, v);
+                    } else try w.writeAll("null");
+                    try w.writeByte(' ');
+                    used_buf[(n - 1) / 64] |= @as(u64, 1) << @intCast((n - 1) % 64);
+                    i = j;
+                    from = j;
+                } else if (dollarTag(enc, sql, i)) |tag_end| {
+                    const delim = sql[i..tag_end];
+                    i = if (std.mem.indexOfPos(u8, sql, tag_end, delim)) |close| close + delim.len else sql.len;
+                } else i += 1;
+            },
+            else => i += 1,
+        }
+    }
+    try w.writeAll(sql[from..]);
+    for (0..values.len) |k| {
+        if (used_buf[k / 64] & (@as(u64, 1) << @intCast(k % 64)) == 0) return error.UnusedArgument;
+    }
+}
+
+fn isIdentStart(c: u8) bool {
+    return std.ascii.isAlphabetic(c) or c == '_' or c >= 0x80;
+}
+
+/// Past an identifier (`ident = true`: letters, digits, `_`, `$`,
+/// multibyte characters) or a number (letters, digits, `_`, `.`).
+fn skipIdent(enc: Encoding, sql: []const u8, start: usize, ident: bool) usize {
+    var i = start;
+    while (i < sql.len) {
+        const c = sql[i];
+        if (c >= 0x80) {
+            i += @min(enc.charLength(sql[i..]), sql.len - i);
+        } else if (std.ascii.isAlphanumeric(c) or c == '_' or (ident and c == '$') or (!ident and c == '.')) {
+            i += 1;
+        } else break;
+    }
+    return i;
+}
+
+/// Past a quoted string or identifier starting at the quote `sql[start]`:
+/// a doubled quote stays inside; with `backslash`, a backslash takes the
+/// next character with it. An unterminated one runs to the end.
+fn skipQuoted(enc: Encoding, sql: []const u8, start: usize, q: u8, backslash: bool) usize {
+    var i = start + 1;
+    while (i < sql.len) {
+        const c = sql[i];
+        if (c >= 0x80) {
+            i += @min(enc.charLength(sql[i..]), sql.len - i);
+        } else if (c == q) {
+            if (i + 1 < sql.len and sql[i + 1] == q) {
+                i += 2;
+            } else return i + 1;
+        } else if (backslash and c == '\\' and i + 1 < sql.len) {
+            i += 1;
+            i += if (sql[i] >= 0x80) @min(enc.charLength(sql[i..]), sql.len - i) else 1;
+        } else i += 1;
+    }
+    return i;
+}
+
+fn lineEnd(sql: []const u8, start: usize) usize {
+    var i = start;
+    while (i < sql.len and sql[i] != '\n' and sql[i] != '\r') i += 1;
+    return i;
+}
+
+/// Past a `/* … */` comment, nested ones included.
+fn commentEnd(enc: Encoding, sql: []const u8, start: usize) usize {
+    var depth: usize = 0;
+    var i = start;
+    while (i < sql.len) {
+        if (sql[i] >= 0x80) {
+            i += @min(enc.charLength(sql[i..]), sql.len - i);
+        } else if (i + 1 < sql.len and sql[i] == '/' and sql[i + 1] == '*') {
+            depth += 1;
+            i += 2;
+        } else if (i + 1 < sql.len and sql[i] == '*' and sql[i + 1] == '/') {
+            depth -= 1;
+            i += 2;
+            if (depth == 0) return i;
+        } else i += 1;
+    }
+    return i;
+}
+
+/// The end of a dollar-quote delimiter (`$$` or `$tag$`, the tag an
+/// identifier without `$`) starting at `sql[start]`, or null.
+fn dollarTag(enc: Encoding, sql: []const u8, start: usize) ?usize {
+    var i = start + 1;
+    if (i < sql.len and sql[i] == '$') return i + 1;
+    if (i >= sql.len or !isIdentStart(sql[i])) return null;
+    while (i < sql.len) {
+        const c = sql[i];
+        if (c == '$') return i + 1;
+        if (c >= 0x80) {
+            i += @min(enc.charLength(sql[i..]), sql.len - i);
+        } else if (std.ascii.isAlphanumeric(c) or c == '_') {
+            i += 1;
+        } else return null;
+    }
+    return null;
+}
+
 const testing = std.testing;
 
 fn lit(enc: Encoding, s: []const u8) ![]u8 {
@@ -242,4 +410,48 @@ test "bytea both ways" {
     const esc = try unescapeBytea(testing.allocator, "a\\\\b\\001\\q\\");
     defer testing.allocator.free(esc);
     try testing.expectEqualSlices(u8, "a\\b\x01q", esc);
+}
+
+fn interp(enc: Encoding, std_strings: bool, sql: []const u8, values: []const ?[]const u8) ![]u8 {
+    var aw: Writer.Allocating = .init(testing.allocator);
+    errdefer aw.deinit();
+    try interpolate(&aw.writer, enc, std_strings, sql, values);
+    return aw.toOwnedSlice();
+}
+
+test "interpolate: placeholders outside strings, identifiers, dollar quotes and comments" {
+    const cases = [_]struct { []const u8, []const ?[]const u8, []const u8 }{
+        .{ "SELECT $1, $2", &.{ "it's", null }, "SELECT  'it''s' ,  null " },
+        .{ "SELECT 1-$1", &.{"-1"}, "SELECT 1- '-1' " },
+        .{ "SELECT '$1', \"$1\", E'\\'$1', $1", &.{"x"}, "SELECT '$1', \"$1\", E'\\'$1',  'x' " },
+        .{ "SELECT $$ $1 $$, $a$ $1 $a$, a$1, $1", &.{"x"}, "SELECT $$ $1 $$, $a$ $1 $a$, a$1,  'x' " },
+        .{ "SELECT /* $1 /* $1 */ $1 */ $1 -- $1\n, $1", &.{"x"}, "SELECT /* $1 /* $1 */ $1 */  'x'  -- $1\n,  'x' " },
+        .{ "SELECT U&'$1', u&\"$1\", B'1', $1", &.{"a\\b"}, "SELECT U&'$1', u&\"$1\", B'1',   E'a\\\\b' " },
+        .{ "SELECT 1$1", &.{"x"}, "SELECT 1 'x' " },
+    };
+    for (cases) |t| {
+        const got = try interp(.utf8, true, t[0], t[1]);
+        defer testing.allocator.free(got);
+        try testing.expectEqualStrings(t[2], got);
+    }
+    // standard_conforming_strings off: a backslash escapes the quote in '…'.
+    const off = try interp(.utf8, false, "SELECT 'a\\'$1', $1", &.{"x"});
+    defer testing.allocator.free(off);
+    try testing.expectEqualStrings("SELECT 'a\\'$1',  'x' ", off);
+    // A Shift JIS character whose trail byte is a backslash, in a literal
+    // with standard strings off: it does not escape the closing quote.
+    const sj = try interp(.sjis, false, "SELECT '\x95\\', $1", &.{"x"});
+    defer testing.allocator.free(sj);
+    try testing.expectEqualStrings("SELECT '\x95\\',  'x' ", sj);
+}
+
+test "interpolate refuses what the server would not take as parameters" {
+    try testing.expectError(error.BadPlaceholder, interp(.utf8, true, "SELECT $0", &.{}));
+    try testing.expectError(error.BadPlaceholder, interp(.utf8, true, "SELECT $2", &.{"x"}));
+    try testing.expectError(error.BadPlaceholder, interp(.utf8, true, "SELECT $1x", &.{"x"}));
+    try testing.expectError(error.BadPlaceholder, interp(.utf8, true, "SELECT $99999999999999999999999", &.{"x"}));
+    try testing.expectError(error.UnusedArgument, interp(.utf8, true, "SELECT $1", &.{ "x", "y" }));
+    try testing.expectError(error.UnusedArgument, interp(.utf8, true, "SELECT '$1'", &.{"x"}));
+    try testing.expectError(error.ContainsNul, interp(.utf8, true, "SELECT $1", &.{"a\x00"}));
+    try testing.expectError(error.InvalidMultibyteCharacter, interp(.utf8, true, "SELECT $1", &.{"\xff"}));
 }

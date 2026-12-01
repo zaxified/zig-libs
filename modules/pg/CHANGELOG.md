@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **BEHAVIOUR (P2.3b):** `ExecMode.simple` takes arguments: they go into the
+  text as escaped literals (`escape.interpolate`, pgx's simple-protocol substitution with the
+  server's lexical rules: strings, quoted identifiers, dollar quotes, nested comments,
+  identifiers, multibyte characters; a space around each literal against CVE-2024-27289).
+  Refused (`InvalidArgument`) as before: binary formats, types; new: `$0`, missing or unused
+  arguments, `$1x`, invalid text. Live: the API check runs every case with values in `.simple`
+  too (86 checks, 0 differences; new `interop-pg -- --only=api`).
+
 - **2026-12-01** — **ADDITIVE (P2.3a):** escaping and client encodings. `Conn.escapeLiteral` /
   `Conn.escapeIdentifier` write PQescapeLiteral's / PQescapeIdentifier's output to a
   `std.Io.Writer`, after checking the text against the client encoding

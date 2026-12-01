@@ -1605,13 +1605,14 @@ test "cache_statement after DISCARD ALL prepares again; capacity 0 is describe_e
     }
 }
 
-test "cache_describe parses the unnamed statement with the types found once; simple sends a Query and refuses parameters" {
+test "cache_describe parses the unnamed statement with the types found once; simple sends a Query, its arguments as literals" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
     var p: Pipe = .init(testing.allocator, trust_ok ++
         msg('1', "") ++ param_int ++ msg('n', "") ++ ok_ready ++ bound ++ set_done ++
         parsed_bound ++ set_done ++
+        msg('C', "SET\x00") ++ ok_ready ++
         msg('C', "SET\x00") ++ ok_ready);
     defer p.deinit();
     const c = try connectMode(io, &p, .cache_describe, 8);
@@ -1619,9 +1620,18 @@ test "cache_describe parses the unnamed statement with the types found once; sim
     _ = try c.exec("SET a = $1", .{ .values = &.{"1"} });
     _ = try c.exec("SET a = $1", .{ .values = &.{"2"} });
     try testing.expectEqualStrings("SET", (try c.exec("SET a = 3", .{ .mode = .simple })).tag());
-    try testing.expectError(error.InvalidArgument, c.exec("SET a = $1", .{ .mode = .simple, .values = &.{"1"} }));
+    try testing.expectEqualStrings("SET", (try c.exec("SET a = $1 -- '$1'", .{ .mode = .simple, .values = &.{"it's"} })).tag());
+    // Refused before anything is sent: a binary argument, types, a
+    // placeholder without an argument, an argument without a placeholder,
+    // text that is not UTF-8.
+    try testing.expectError(error.InvalidArgument, c.exec("SET a = $1", .{ .mode = .simple, .values = &.{"\x00\x01"}, .formats = &.{.binary} }));
+    try testing.expectError(error.InvalidArgument, c.exec("SET a = $1", .{ .mode = .simple, .values = &.{"1"}, .types = &.{23} }));
+    try testing.expectError(error.InvalidArgument, c.exec("SET a = $2", .{ .mode = .simple, .values = &.{"1"} }));
+    try testing.expectError(error.InvalidArgument, c.exec("SET a = 1", .{ .mode = .simple, .values = &.{"1"} }));
+    try testing.expectError(error.InvalidArgument, c.exec("SET a = $1", .{ .mode = .simple, .values = &.{"\xc3"} }));
     var tags: [64]u8 = undefined;
-    try testing.expectEqualStrings("PDSBDESPBDESQ", p.sentTags(&tags));
+    try testing.expectEqualStrings("PDSBDESPBDESQQ", p.sentTags(&tags));
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "Q\x00\x00\x00\x1eSET a =  'it''s'  -- '$1'\x00") != null);
     // The second Parse carries the type found (int4).
     try testing.expect(std.mem.indexOf(u8, p.written.items, "P\x00\x00\x00\x16\x00SET a = $1\x00\x00\x01\x00\x00\x00\x17") != null);
 }
@@ -1806,7 +1816,7 @@ test "DEALLOCATE of one statement and DISCARD TEMP leave the prepared statements
     try testing.expectEqualStrings("SELECT 1", (try st.exec(.{ .values = &.{"1"} })).tag());
 }
 
-test "exec modes: simple refuses parameters, types, formats and binary results; describe_exec binds the unnamed statement it described" {
+test "exec modes: simple refuses unused arguments, types, formats that do not match and binary results; describe_exec binds the unnamed statement it described" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();

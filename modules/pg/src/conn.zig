@@ -1488,9 +1488,22 @@ pub const Conn = struct {
         switch (mode) {
             .exec => return c.sendExtended(sql, args),
             .simple => {
-                if (args.values.len != 0 or args.types.len != 0 or args.formats.len != 0) return error.InvalidArgument;
+                if (args.types.len != 0) return error.InvalidArgument;
+                if (args.formats.len != 0 and args.formats.len != args.values.len) return error.InvalidArgument;
+                for (args.formats) |f| if (f != .text) return error.InvalidArgument;
                 for (args.result_formats) |f| if (f != .text) return error.InvalidArgument;
-                return c.sendSimple(sql);
+                if (args.values.len == 0) return c.sendSimple(sql);
+                // The arguments go into the text as literals (pgx's simple
+                // protocol), in the client encoding the server reported.
+                const enc = c.clientEncoding() orelse return error.InvalidArgument;
+                if (std.mem.indexOfScalar(u8, sql, 0) != null) return error.EmbeddedNul;
+                var aw: Writer.Allocating = .init(c.gpa);
+                defer aw.deinit();
+                escape.interpolate(&aw.writer, enc, c.standardConformingStrings(), sql, args.values) catch |e| return switch (e) {
+                    error.WriteFailed => error.OutOfMemory,
+                    else => error.InvalidArgument,
+                };
+                return c.sendSimple(aw.written());
             },
             .describe_exec => {
                 var d = try c.describeAs("", sql, args.types, &.{});
