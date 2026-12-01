@@ -509,3 +509,104 @@ test "character lengths and validity match libpq's recorded maps (interop-pg --o
     }
     try testing.expect(checked > 100_000);
 }
+
+test "unescapeBytea: libpq's reading of the escape and hex forms at their edges" {
+    const cases = [_][2][]const u8{
+        .{ "ab\x00cd", "ab" }, // stops at a NUL
+        .{ "x41", "x41" }, // no backslash: the escape form
+        .{ "\\y41", "y41" }, // a backslash before anything else is dropped
+        .{ "\\\\", "\\" },
+        .{ "\\377\\000\\301", "\xff\x00\xc1" },
+        .{ "\\400", "400" }, // 4 is not a first octal digit
+        .{ "\\378", "378" }, // 8 is not octal
+        .{ "\\37", "37" }, // two digits at the end
+        .{ "\\3", "3" },
+        .{ "a\\", "a" },
+        .{ "\\xzz41", "A" }, // a bad digit is skipped alone
+        .{ "\\xfF0aA9", "\xff\x0a\xa9" },
+        .{ "\\xgG41", "A" },
+        .{ "\\x4", "" }, // a lone digit at the end
+        .{ "\\x4g41", "A" }, // a pair with a bad second digit is dropped whole
+        .{ "\\X41", "X41" }, // only a lower-case x
+    };
+    for (cases) |t| {
+        const got = try unescapeBytea(testing.allocator, t[0]);
+        defer testing.allocator.free(got);
+        testing.expectEqualSlices(u8, t[1], got) catch |e| {
+            std.debug.print("input {f}\n", .{std.zig.fmtString(t[0])});
+            return e;
+        };
+    }
+    // Upper-case F and 7/8 boundaries in the hex and octal tables.
+    for ([_]u8{ 'f', 'F', 'a', 'A', '0', '9' }, [_]u8{ 0xf, 0xf, 0xa, 0xa, 0, 9 }) |c, v| try testing.expectEqual(@as(?u8, v), hexValue(c));
+    for ([_]u8{ 'g', 'G', '/', ':', '@', '`' }) |c| try testing.expectEqual(@as(?u8, null), hexValue(c));
+    try testing.expect(isOctal('7') and !isOctal('8') and isOctal('0') and !isOctal('/'));
+}
+
+test "check: 0x80 alone is a byte to check, not ASCII" {
+    try testing.expectError(error.InvalidMultibyteCharacter, check(.utf8, "a\x80"));
+}
+
+test "interpolate: the lexer's edges" {
+    const ok = struct {
+        fn run(enc: Encoding, std_strings: bool, sql: []const u8, values: []const ?[]const u8) !void {
+            const got = try interp(enc, std_strings, sql, values);
+            testing.allocator.free(got);
+        }
+    }.run;
+    // Placeholders that stay inside something: the argument is unused.
+    const hidden = [_]struct { Encoding, bool, []const u8 }{
+        .{ .utf8, true, "SELECT \x80$1" }, // 0x80 starts an identifier
+        .{ .utf8, false, "SELECT N'a\\'$1'" }, // N'…': backslash escapes with std off
+        .{ .utf8, false, "SELECT x'\\'$1'" },
+        .{ .utf8, true, "SELECT e'\\'$1'" }, // lower-case e
+        .{ .utf8, false, "SELECT ux&'\\' $1'" }, // `ux` is an identifier, then a plain '…'
+        .{ .utf8, false, "SELECT u!'\\' $1'" },
+        .{ .utf8, true, "SELECT x'$1' " }, // the quote after an identifier opens a string
+        .{ .utf8, true, "SELECT /* * $1 */ 1" },
+        .{ .utf8, true, "SELECT $a$ $1" }, // an unterminated dollar quote runs to the end
+        .{ .sjis, true, "SELECT 1\x81$1" }, // a Shift JIS character takes the $ inside a number
+    };
+    for (hidden) |h| {
+        testing.expectError(error.UnusedArgument, interp(h[0], h[1], h[2], &.{"v"})) catch |e| {
+            std.debug.print("hidden: {f}\n", .{std.zig.fmtString(h[2])});
+            return e;
+        };
+    }
+    // Placeholders that are live.
+    const live = [_]struct { Encoding, bool, []const u8 }{
+        .{ .utf8, false, "SELECT U&'\\' $1" }, // U&'…' takes no backslash escape
+        .{ .utf8, false, "SELECT u&'\\' $1" },
+        .{ .utf8, true, "SELECT \"a\\\" $1" }, // nor does a quoted identifier
+        .{ .utf8, true, "SELECT 1 -- c\r$1" }, // a line comment ends at \r too
+        .{ .utf8, true, "SELECT 4 / $1" },
+        .{ .utf8, true, "SELECT 1_$1" }, // a number may hold _
+        .{ .utf8, true, "SELECT 1\x80$1" }, // a high byte inside a number
+        .{ .utf8, true, "SELECT 1.$1" },
+        .{ .utf8, true, "SELECT $$ $2 $$, $1" }, // $$: the tag is empty
+        .{ .utf8, true, "SELECT $a_b$ $2 $a_b$, $1" },
+    };
+    for (live) |l| {
+        ok(l[0], l[1], l[2], &.{"v"}) catch |e| {
+            std.debug.print("live: {f}\n", .{std.zig.fmtString(l[2])});
+            return e;
+        };
+    }
+    // Edges at the end of the text.
+    for ([_][]const u8{ "SELECT $", "SELECT 1 -", "SELECT 1 /", "SELECT /* *", "SELECT a\xe2", "SELECT '\xe2", "SELECT $$", "SELECT $a" }) |sql| try ok(.utf8, true, sql, &.{});
+    try testing.expectError(error.BadPlaceholder, interp(.utf8, true, "SELECT $1\x80", &.{"v"}));
+    try testing.expectError(error.BadPlaceholder, interp(.utf8, true, "SELECT $1$", &.{"v"}));
+    try testing.expectError(error.BadPlaceholder, interp(.utf8, true, "SELECT $100000000000000000001", &.{"v"}));
+    // Two-digit placeholders, and the most arguments (each used).
+    var ten: [10]?[]const u8 = @splat("v");
+    ten[9] = "ten";
+    const t10 = try interp(.utf8, true, "SELECT $10, $1, $2, $3, $4, $5, $6, $7, $8, $9", &ten);
+    defer testing.allocator.free(t10);
+    try testing.expect(std.mem.startsWith(u8, t10, "SELECT  'ten' ,"));
+    var many: [4096]?[]const u8 = @splat(null);
+    var sql: std.ArrayList(u8) = .empty;
+    defer sql.deinit(testing.allocator);
+    try sql.appendSlice(testing.allocator, "SELECT");
+    for (1..many.len + 1) |k| try sql.print(testing.allocator, " ${d}", .{k});
+    try ok(.utf8, true, sql.items, &many);
+}

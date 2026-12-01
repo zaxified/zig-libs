@@ -3373,3 +3373,283 @@ test "large objects through the query API: create, open, writer, seek, reader, t
     try testing.expect(std.mem.indexOf(u8, p.written.items, "\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00\x00") != null);
     try testing.expect(std.mem.indexOf(u8, p.written.items, "\x00\x00\x00\x04\x00\x06\x00\x00") != null);
 }
+
+/// What the client sent, one line per Parse (`P <sql>`) and Bind
+/// (`B <formats> <values hex> <result formats>`), after the startup packet.
+fn sentCalls(p: *const Pipe, gpa: std.mem.Allocator) ![]u8 {
+    var out: Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    const w = p.written.items;
+    var i: usize = std.mem.readInt(u32, w[0..4], .big);
+    while (i + 5 <= w.len) {
+        const tag = w[i];
+        const len = std.mem.readInt(u32, w[i + 1 ..][0..4], .big);
+        const body = w[i + 5 .. i + 1 + len];
+        i += 1 + len;
+        switch (tag) {
+            'P' => {
+                const name_end = std.mem.indexOfScalar(u8, body, 0).?;
+                const sql = std.mem.sliceTo(body[name_end + 1 ..], 0);
+                try out.writer.print("P {s}\n", .{sql});
+            },
+            'B' => {
+                var r: std.Io.Reader = .fixed(body);
+                _ = try r.takeDelimiterInclusive(0);
+                _ = try r.takeDelimiterInclusive(0);
+                try out.writer.writeAll("B");
+                for (0..try r.takeInt(u16, .big)) |_| try out.writer.print(" f{d}", .{try r.takeInt(u16, .big)});
+                for (0..try r.takeInt(u16, .big)) |_| {
+                    const n = try r.takeInt(i32, .big);
+                    if (n < 0) try out.writer.writeAll(" ~") else try out.writer.print(" {x}", .{try r.take(@intCast(n))});
+                }
+                for (0..try r.takeInt(u16, .big)) |_| try out.writer.print(" r{d}", .{try r.takeInt(u16, .big)});
+                try out.writer.writeByte('\n');
+            },
+            'Q' => try out.writer.print("Q {s}\n", .{std.mem.sliceTo(body, 0)}),
+            else => {},
+        }
+    }
+    return out.toOwnedSlice();
+}
+
+test "large objects: the calls as sent — functions, binary formats, modes, whence, offsets, chunk sizes" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const lo = @import("largeobject.zig");
+    const big = try testing.allocator.alloc(u8, lo.max_chunk + 1);
+    defer testing.allocator.free(big);
+    @memset(big, 'z');
+    const A = Answers(&.{
+        trust_ok,
+        parsed_bound ++ msg('n', "") ++ msg('C', "BEGIN\x00") ++ msg('Z', "T"),
+        loI4("\x00\x00\x00\x07"), // open(42, read only) → 7
+        loI8("\x00\x00\x00\x00\x00\x00\x00\x09"), // seek(-3, end)
+        loI8("\x00\x00\x00\x00\x00\x00\x00\x02"), // seek(2, current)
+        loBytes("ab"), // read with a 2-byte buffer
+        loI4("\x00\x10\x00\x00"), loI4("\x00\x00\x00\x01"), // a write of max_chunk + 1: two lowrite
+        loI4("\x00\x00\x00\x01"), // a one-byte write
+        // The writer without a buffer: a vectored write and a splat.
+        loI4("\x00\x00\x00\x02"),
+        loI4("\x00\x00\x00\x01"),
+        loI4("\x00\x00\x00\x01"),
+        loI4("\x00\x00\x00\x01"),
+        lo_err, // the reader: a failed read
+        loI4("\x00\x00\x00\x00"), // truncate(5)
+        // A transaction aborted: open is still sent (the server refuses it).
+        lo_err,
+        msg('E', "SERROR\x00VERROR\x00C25P02\x00Mcurrent transaction is aborted\x00\x00") ++ msg('Z', "E"),
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    // import outside a transaction sends nothing.
+    var r0: std.Io.Reader = .fixed("x");
+    try testing.expectError(error.NotInTransaction, lo.import(c, &r0, 0));
+    _ = try c.exec("BEGIN", .{});
+    const obj = try lo.open(c, 42, .{});
+    try testing.expectEqual(@as(i64, 9), try obj.seek(-3, .end));
+    try testing.expectEqual(@as(i64, 2), try obj.seek(2, .current));
+    var two: [2]u8 = undefined;
+    try testing.expectEqual(@as(usize, 2), try obj.read(&two));
+    try obj.write(big);
+    try obj.write("q");
+    var wr = obj.writer(&.{});
+    var parts = [_][]const u8{ "ab", "c" };
+    try wr.interface.writeVecAll(&parts);
+    var splat = [_][]const u8{"d"};
+    try wr.interface.writeSplatAll(&splat, 2);
+    var rbuf: [4]u8 = undefined;
+    var rd = obj.reader(&rbuf);
+    try testing.expectError(error.ReadFailed, rd.interface.takeByte());
+    try testing.expectEqual(@as(?lo.Error, error.ServerError), rd.err);
+    try obj.truncate(5);
+    try testing.expectError(error.ServerError, lo.open(c, 9, .{}));
+    try testing.expectEqual(conn.TransactionStatus.in_error, c.transactionStatus());
+    try testing.expectError(error.ServerError, lo.open(c, 9, .{ .read = false, .write = true }));
+    const calls = try sentCalls(&p, testing.allocator);
+    defer testing.allocator.free(calls);
+    const head = "P BEGIN\nB\n" ++
+        "P SELECT pg_catalog.lo_open($1, $2)\nB f1 0000002a 00040000 r1\n" ++
+        "P SELECT pg_catalog.lo_lseek64($1, $2, $3)\nB f1 00000007 fffffffffffffffd 00000002 r1\n" ++
+        "P SELECT pg_catalog.lo_lseek64($1, $2, $3)\nB f1 00000007 0000000000000002 00000001 r1\n" ++
+        "P SELECT pg_catalog.loread($1, $2)\nB f1 00000007 00000002 r1\n" ++
+        "P SELECT pg_catalog.lowrite($1, $2)\nB f1 00000007 ";
+    try testing.expectStringStartsWith(calls, head);
+    const tail = "P SELECT pg_catalog.lowrite($1, $2)\nB f1 00000007 7a r1\n" ++
+        "P SELECT pg_catalog.lowrite($1, $2)\nB f1 00000007 71 r1\n" ++
+        "P SELECT pg_catalog.lowrite($1, $2)\nB f1 00000007 6162 r1\n" ++
+        "P SELECT pg_catalog.lowrite($1, $2)\nB f1 00000007 63 r1\n" ++
+        "P SELECT pg_catalog.lowrite($1, $2)\nB f1 00000007 64 r1\n" ++
+        "P SELECT pg_catalog.lowrite($1, $2)\nB f1 00000007 64 r1\n" ++
+        "P SELECT pg_catalog.loread($1, $2)\nB f1 00000007 00000004 r1\n" ++
+        "P SELECT pg_catalog.lo_truncate64($1, $2)\nB f1 00000007 0000000000000005 r1\n" ++
+        "P SELECT pg_catalog.lo_open($1, $2)\nB f1 00000009 00040000 r1\n" ++
+        "P SELECT pg_catalog.lo_open($1, $2)\nB f1 00000009 00020000 r1\n";
+    try testing.expectStringEndsWith(calls, tail);
+    // The first lowrite carried exactly max_chunk bytes.
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "\x00\x10\x00\x00zzzz") != null);
+}
+
+test "libpq's lo_* calls as sent, and their failures: creat/create/lseek/truncate64 -1 or 0, import and export when a step fails" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const L = conn.libpq;
+    const data: [8193]u8 = @splat('d');
+    const A = Answers(&.{
+        trust_ok,
+        lo_err,                                          lo_err,                   lo_err,                   lo_err,                   lo_err, // creat, create, lseek, lseek64, truncate64
+        // import of 8193 bytes with an OID: create, open, two writes, close.
+        loReply(lo_oid, "\x00\x04", "\x00\x00\x00\x2a"), loI4("\x00\x00\x00\x00"), loI4("\x00\x00\x20\x00"), loI4("\x00\x00\x00\x01"), loI4("\x00\x00\x00\x00"),
+        lo_err, // import: creat fails
+        loReply(lo_oid, "\x00\x04", "\x00\x00\x00\x2b"), lo_err, // import: open fails
+        // import from a failing reader: creat, open, close.
+        loReply(lo_oid, "\x00\x04", "\x00\x00\x00\x2c"), loI4("\x00\x00\x00\x00"),
+        loI4("\x00\x00\x00\x00"),
+        // import: the close fails.
+                               loReply(lo_oid, "\x00\x04", "\x00\x00\x00\x2d"),
+        loI4("\x00\x00\x00\x00"),                        loI4("\x00\x00\x00\x01"),
+        lo_err,
+        lo_err, // export: open fails
+        loI4("\x00\x00\x00\x00"), lo_err, // export: the read fails (no close)
+        loI4("\x00\x00\x00\x00"), loBytes("xy"), loI4("\x00\x00\x00\x00"), // export to a failing writer: open, read, close
+        loI4("\x00\x00\x00\x00"), loBytes(""), lo_err, // export: the close fails
+        lo_err, // a refusal after a server error keeps only the refusal
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try testing.expectEqual(@as(u32, 0), try L.loCreat(c, 0x60000));
+    try testing.expectEqual(@as(u32, 0), try L.loCreate(c, 9));
+    try testing.expectEqual(@as(i32, -1), try L.loLseek(c, 3, -1, 2));
+    try testing.expectEqual(@as(i64, -1), try L.loLseek64(c, 3, 5, 1));
+    try testing.expectEqual(@as(i32, -1), try L.loTruncate64(c, 3, 7));
+    var r1: std.Io.Reader = .fixed(&data);
+    try testing.expectEqual(@as(u32, 42), try L.loImport(c, &r1, 42));
+    var r2: std.Io.Reader = .fixed("x");
+    try testing.expectEqual(@as(u32, 0), try L.loImport(c, &r2, 0));
+    try testing.expectEqual(@as(u32, 0), try L.loImport(c, &r2, 0));
+    var failing: std.Io.Reader = .failing;
+    try testing.expectEqual(@as(u32, 0), try L.loImport(c, &failing, 0));
+    try testing.expectEqualStrings("could not read the data to import\n", L.errorMessage(c));
+    var r3: std.Io.Reader = .fixed("x");
+    try testing.expectEqual(@as(u32, 0), try L.loImport(c, &r3, 0));
+    var sink: Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    try testing.expectEqual(@as(i32, -1), try L.loExport(c, 9, &sink.writer));
+    try testing.expectEqual(@as(i32, -1), try L.loExport(c, 9, &sink.writer));
+    var full: [1]u8 = undefined;
+    var small: Writer = .fixed(&full);
+    try testing.expectEqual(@as(i32, -1), try L.loExport(c, 9, &small));
+    try testing.expectEqualStrings("could not write the exported data\n", L.errorMessage(c));
+    try testing.expectEqual(@as(i32, -1), try L.loExport(c, 9, &sink.writer));
+    try testing.expectEqual(@as(i32, -1), try L.loOpen(c, 9, 0x40000));
+    try testing.expectEqual(@as(i32, -1), try L.loTruncate(c, 0, @as(usize, std.math.maxInt(i32)) + 1));
+    try testing.expectEqualStrings("argument of lo_truncate exceeds integer range\n", L.errorMessage(c));
+    // After the stream ends: -1, not an error.
+    try testing.expectEqual(@as(i32, -1), try L.loClose(c, 0));
+    try testing.expectEqual(@as(i32, -1), try L.loClose(c, 0));
+    const calls = try sentCalls(&p, testing.allocator);
+    defer testing.allocator.free(calls);
+    const want = "P SELECT pg_catalog.lo_creat($1)\nB f1 00060000 r1\n" ++
+        "P SELECT pg_catalog.lo_create($1)\nB f1 00000009 r1\n" ++
+        "P SELECT pg_catalog.lo_lseek($1, $2, $3)\nB f1 f1 f1 00000003 ffffffff 00000002 r1\n" ++
+        "P SELECT pg_catalog.lo_lseek64($1, $2, $3)\nB f1 f1 f1 00000003 0000000000000005 00000001 r1\n" ++
+        "P SELECT pg_catalog.lo_truncate64($1, $2)\nB f1 f1 00000003 0000000000000007 r1\n" ++
+        "P SELECT pg_catalog.lo_create($1)\nB f1 0000002a r1\n" ++
+        "P SELECT pg_catalog.lo_open($1, $2)\nB f1 f1 0000002a 00020000 r1\n";
+    try testing.expectStringStartsWith(calls, want);
+    // 8192 then 1: libpq's buffer.
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "\x00\x00\x20\x00dddd") != null);
+    var counts: [3]usize = .{ 0, 0, 0 };
+    var it = std.mem.splitScalar(u8, calls, '\n');
+    while (it.next()) |l| {
+        if (std.mem.eql(u8, l, "P SELECT pg_catalog.lo_close($1)")) counts[0] += 1;
+        if (std.mem.eql(u8, l, "P SELECT pg_catalog.loread($1, $2)")) counts[1] += 1;
+        if (std.mem.eql(u8, l, "P SELECT pg_catalog.lo_creat($1)")) counts[2] += 1;
+    }
+    // close: import ×3 (8193, failing reader, failing close), export ×2
+    // (failing writer, failing close); the read failures send no close.
+    // Of the two closes after the stream's end the first is sent (its reply
+    // never comes), the second refused on the broken connection.
+    try testing.expectEqual(@as(usize, 6), counts[0]);
+    try testing.expectEqual(@as(usize, 3), counts[1]);
+    try testing.expectEqual(@as(usize, 5), counts[2]);
+}
+
+test "escaping and the simple mode: the server's settings, refusals, libpq's error text rules" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const L = conn.libpq;
+    // No client_encoding report at all: SQL_ASCII; standard_conforming_strings on.
+    const A = Answers(&.{
+        msg('R', "\x00\x00\x00\x00") ++ msg('S', "standard_conforming_strings\x00on\x00") ++ msg('K', "\x00\x00\x30\x39\x01\x02\x03\x04") ++ msg('Z', "I"),
+        msg('E', "SERROR\x00VERROR\x00C42P02\x00Mthere is no parameter $1\x00\x00") ++ msg('Z', "I"),
+        msg('C', "SELECT 1\x00") ++ msg('Z', "I"),
+        msg('C', "SET\x00") ++ msg('Z', "I"),
+        msg('S', "client_encoding\x00KLINGON\x00") ++ msg('C', "SET\x00") ++ msg('Z', "I"),
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try testing.expectEqual(@as(?@import("encoding.zig").Encoding, .sql_ascii), c.clientEncoding());
+    try testing.expect(c.standardConformingStrings());
+    var aw: Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try c.escapeLiteral(&aw.writer, "\xff");
+    try testing.expectEqualStrings("'\xff'", aw.written());
+    const hex = try L.escapeByteaConn(c, testing.allocator, "\x01");
+    defer testing.allocator.free(hex);
+    try testing.expectEqualStrings("\\x01", hex);
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 4), try L.escapeStringConn(c, buf[0..7], "a\\'\x00z", null));
+    try testing.expectEqualStrings("a\\''", buf[0..4]);
+    try testing.expectError(error.NoSpaceLeft, L.escapeStringConn(c, buf[0..6], "a\\'", null));
+    // The simple mode: no arguments sends the text as it is (the server
+    // answers for its $1); arguments go in with the server's string rules.
+    try testing.expectError(error.ServerError, c.exec("SELECT $1", .{ .mode = .simple }));
+    _ = try c.exec("SELECT '\\' $1 '", .{ .mode = .simple, .values = &.{"v"} });
+    try testing.expectError(error.InvalidArgument, c.exec("SELECT $1", .{ .mode = .simple, .values = &.{"ab"}, .formats = &.{.binary} }));
+    try testing.expectError(error.EmbeddedNul, c.exec("SELECT $1\x00", .{ .mode = .simple, .values = &.{"v"} }));
+    // "auto": the environment's locale codeset (none here: SQL_ASCII).
+    try testing.expectEqual(@as(i32, 0), try L.setClientEncoding(c, "auto"));
+    try testing.expectEqual(@as(i32, 0), try L.setClientEncoding(c, "KLINGON"));
+    try testing.expectError(error.InvalidArgument, c.exec("SELECT $1", .{ .mode = .simple, .values = &.{"v"} }));
+    // libpq's shape with an unknown encoding: SQL_ASCII, \xff is a byte.
+    var failed = true;
+    _ = try L.escapeStringConn(c, &buf, "\xff", &failed);
+    try testing.expect(!failed);
+    try testing.expectEqual(@as(i32, 1), L.mblen("\xe2\x82\xac", 99));
+    // A successful escape after a failed one clears the text.
+    try testing.expect(L.validServerEncoding("LATIN1\x00x") == 8 and L.validServerEncoding("nope") == -1 and L.validServerEncodingId(7) == 0);
+    const calls = try sentCalls(&p, testing.allocator);
+    defer testing.allocator.free(calls);
+    try testing.expectEqualStrings("Q SELECT $1\nQ SELECT '\\'  'v'  '\nQ set client_encoding to 'SQL_ASCII'\nQ set client_encoding to 'KLINGON'\n", calls);
+}
+
+test "libpq's escape calls clear the error text, unless a command is in flight" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const L = conn.libpq;
+    const A = Answers(&.{ trust_ok, msg('E', "SERROR\x00VERROR\x00C42601\x00Mboom\x00\x00") ++ msg('Z', "I") });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try testing.expectEqual(@as(?[]u8, null), try L.escapeIdentifier(c, testing.allocator, "\xff"));
+    const ok = (try L.escapeIdentifier(c, testing.allocator, "x")).?;
+    testing.allocator.free(ok);
+    try testing.expectEqualStrings("", L.errorMessage(c));
+    try L.sendQuery(c, "SELECT boom");
+    var r = (try L.getResult(c)).?;
+    r.deinit();
+    // The command is not finished (its null result not taken): kept.
+    try testing.expectEqual(@as(?[]u8, null), try L.escapeLiteral(c, testing.allocator, "\xff"));
+    try testing.expectEqualStrings("ERROR:  boom\ninvalid multibyte character\n", L.errorMessage(c));
+}

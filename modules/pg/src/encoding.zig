@@ -343,3 +343,17 @@ test "valid characters" {
     try testing.expectEqual(@as(?u3, null), Encoding.sql_ascii.validChar("\x00"));
     try testing.expectEqual(@as(?u3, 1), Encoding.latin1.validChar("\xff"));
 }
+
+test "lengths and validity the recorded maps do not reach" {
+    try testing.expectEqual(@as(u3, 4), Encoding.utf8.maxLength());
+    try testing.expectEqual(@as(u3, 3), Encoding.euc_jp.maxLength());
+    try testing.expectEqual(@as(u3, 2), Encoding.sjis.maxLength());
+    try testing.expectEqual(@as(u3, 1), Encoding.latin1.maxLength());
+    try testing.expect(Encoding.big5.isMultibyte() and Encoding.johab.isMultibyte() and !Encoding.win1252.isMultibyte());
+    // Bounded: no further than the character, a NUL behind it does not count.
+    try testing.expectEqual(@as(usize, 2), Encoding.utf8.charLengthBounded("\xc3\xa9a\x00"));
+    // A half-width katakana is one byte in Shift JIS.
+    try testing.expectEqual(@as(?u3, 1), Encoding.sjis.validChar("\xb1"));
+    // GB18030's third byte 0x81 is in range.
+    try testing.expectEqual(@as(?u3, 4), Encoding.gb18030.validChar("\x81\x30\x81\x30"));
+}
