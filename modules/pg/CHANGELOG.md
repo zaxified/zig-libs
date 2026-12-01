@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — Verification (P2.3): delta mutation run over encodings, escaping and large
+  objects, 525 killed and 18 equivalent or unobservable of 543, 0 open; card cumulative
+  2793/3066. No defect found; the tests it asked for read the large-object calls as sent and
+  check libpq's validity maps hermetically. `pg-escape` positive control 5 of 5.
+
 - **2026-12-01** — Tests (P2.3d): libpq's character lengths and validity maps recorded by
   `interop-pg -- --only=encodings --capture` (`src/testdata/encoding_rules_libpq.txt`: PQmblen
   per lead, which two-, three- and four-byte sequences PQescapeStringConn passes, 13 multibyte
