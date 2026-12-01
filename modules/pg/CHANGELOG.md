@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — Tests (P2.1e): the `pg-api` fuzz harness also prepares statements, runs them
+  and uses `cache_statement` (miss and hit); 800,000 runs clean after it found two faults in the
+  new prepare path (a DataRow answering a Describe hit an `unreachable`; a prepare failing part
+  way left its cursor open, so the next call said `ConnectionLost` instead of
+  `ConnectionBroken`), both fixed before release. Live interop: the query API's exec modes,
+  `prepare` and a changed plan (0A000) against libpq's shape, 66 checks, 0 differences.
+
 - **2026-12-01** — **ADDITIVE (P2.1b/c):** exec modes and a statement cache. `Config.exec_mode`
   (per call `Args.mode`) with pgx's modes: `.exec` (the default, PQexecParams' one round trip),
   `.describe_exec`, `.cache_describe`, `.cache_statement` (a named statement per SQL text, then

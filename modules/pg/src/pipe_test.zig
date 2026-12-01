@@ -1653,3 +1653,16 @@ test "result formats per column: the Bind carries one format code per column, fo
     // Bind: no parameter formats, no values, two result formats (binary, text).
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, p.written.items, "\x00\x00\x00\x00\x00\x02\x00\x01\x00\x00"));
 }
+
+test "prepare: a DataRow in answer to the Describe breaks the connection" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok ++ msg('1', "") ++ msg('t', "\x00\x00") ++ rd_id_name ++ row_1_ann);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try testing.expectError(error.ProtocolViolation, c.prepare("SELECT id, name FROM t", .{}));
+    try testing.expect(c.broken);
+    try testing.expectError(error.ConnectionBroken, c.exec("SELECT 1", .{}));
+}

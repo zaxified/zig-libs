@@ -1482,6 +1482,9 @@ pub const Conn = struct {
         if (types.len > std.math.maxInt(u16)) return error.TooLarge;
         if (!c.m.enterPipeline()) @panic("pg: a statement prepared while a libpq-shaped call is in progress");
         c.cursor_open = true;
+        // A failure part way leaves nothing open: the replies still due are
+        // read now (on a broken connection that only closes the cursor).
+        errdefer if (c.cursor_open) c.drainCursor() catch {};
         for (closes) |cl| {
             c.sendStart() catch |e| return callError(e);
             wire.writeClose(c.writer(), .statement, cl) catch |e| return callError(c.encodeFailed(e));
@@ -1516,11 +1519,7 @@ pub const Conn = struct {
                         failed = true;
                         r.deinit();
                     },
-                    .pipeline_aborted => r.deinit(),
-                    .pipeline_sync => {
-                        r.deinit();
-                        break;
-                    },
+                    .pipeline_aborted, .pipeline_sync => r.deinit(),
                     else => {
                         r.deinit();
                         c.desync();
@@ -1530,8 +1529,13 @@ pub const Conn = struct {
             },
             // The statement's RowDescription: the description keeps it.
             .columns => {},
-            .row => unreachable, // streamRow refuses a row before columns
-            .done => {},
+            // A Describe has no rows.
+            .row => {
+                c.desync();
+                return error.ProtocolViolation;
+            },
+            // The end: every command answered, the sync point taken.
+            .done => if (c.m.queued() == 0 and c.m.status == .idle) break,
         };
         c.m.exitPipeline() catch unreachable; // the sync point was taken
         c.cursor_open = false;

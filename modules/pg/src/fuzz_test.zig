@@ -549,7 +549,7 @@ fn fuzzMessage(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
 const conn = @import("conn.zig");
 const Config = @import("Config.zig");
 
-const ApiLabel = enum { genuine, wide_row, rows_read, rows_left, collected, command, server_error, script, batch_aborted, batch_sync, batch_left, lost, broken_after, refused };
+const ApiLabel = enum { genuine, wide_row, rows_read, rows_left, collected, command, server_error, script, batch_aborted, batch_sync, batch_left, prepared, prepare_failed, cached, lost, broken_after, refused };
 const ApiMark = Marker(ApiLabel);
 
 const api_trust_ok = msgBytes('R', "\x00\x00\x00\x00") ++ msgBytes('S', "client_encoding\x00UTF8\x00") ++
@@ -582,6 +582,11 @@ const ApiOp = union(enum) {
     failing,
     script: struct { statements: usize, fail_at: ?usize },
     batch: struct { n: usize, fail_at: ?usize, abandon: bool },
+    /// `Conn.prepare`, then the statement run `runs` times.
+    prepared: struct { fail: bool, runs: usize },
+    /// `cache_statement` twice with SQL text `k` of its own: the miss
+    /// that prepares, the hit that binds only.
+    cached: struct { k: usize },
 };
 
 /// The query API (`Conn.query`, `exec`, `simpleQuery`, `batch`; rows read
@@ -597,9 +602,10 @@ fn fuzzApi(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     defer stream.deinit(gpa);
     try stream.appendSlice(gpa, api_trust_ok);
     nheads = 0;
+    var cached_seq: usize = 0;
     for (ops[0..nops]) |*op| {
         if (src.valueRangeAtMost(u8, 0, 5) == 0) try put(&stream, gpa, asides[src.index(asides.len)]);
-        op.* = switch (src.valueRangeAtMost(u8, 0, 4)) {
+        op.* = switch (src.valueRangeAtMost(u8, 0, 6)) {
             0 => .{ .rows = .{ .n = src.valueRangeAtMost(u8, 0, 3), .how = switch (src.valueRangeAtMost(u8, 0, 2)) {
                 0 => .all,
                 1 => .some,
@@ -611,11 +617,14 @@ fn fuzzApi(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
                 const k: usize = src.valueRangeAtMost(u8, 1, 3);
                 break :blk .{ .script = .{ .statements = k, .fail_at = if (src.value(bool)) src.index(k) else null } };
             },
-            else => blk: {
+            4 => blk: {
                 const k: usize = src.valueRangeAtMost(u8, 1, 4);
                 break :blk .{ .batch = .{ .n = k, .fail_at = if (src.value(bool)) src.index(k) else null, .abandon = src.valueRangeAtMost(u8, 0, 2) == 0 } };
             },
+            5 => .{ .prepared = .{ .fail = src.valueRangeAtMost(u8, 0, 3) == 0, .runs = src.valueRangeAtMost(u8, 0, 2) } },
+            else => .{ .cached = .{ .k = cached_seq } },
         };
+        if (op.* == .cached) cached_seq += 1;
         switch (op.*) {
             .rows => |x| {
                 try put(&stream, gpa, parsed_bound ++ rd);
@@ -633,6 +642,18 @@ fn fuzzApi(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
                     if (i % 2 == 0) try put(&stream, gpa, rd ++ row ++ select_tag) else try put(&stream, gpa, insert_tag);
                 }
                 try put(&stream, gpa, msgBytes('Z', "I"));
+            },
+            .prepared => |x| {
+                if (x.fail) {
+                    try put(&stream, gpa, error_reply ++ msgBytes('Z', "I"));
+                } else {
+                    try put(&stream, gpa, msgBytes('1', "") ++ msgBytes('t', "\x00\x00") ++ rd ++ msgBytes('Z', "I"));
+                    for (0..x.runs) |_| try put(&stream, gpa, msgBytes('2', "") ++ rd ++ row ++ select_tag ++ msgBytes('Z', "I"));
+                }
+            },
+            .cached => {
+                try put(&stream, gpa, msgBytes('1', "") ++ msgBytes('t', "\x00\x00") ++ rd ++ msgBytes('Z', "I"));
+                for (0..2) |_| try put(&stream, gpa, msgBytes('2', "") ++ rd ++ row ++ select_tag ++ msgBytes('Z', "I"));
             },
             .batch => |x| {
                 var aborted = false;
@@ -783,6 +804,36 @@ fn runApiOp(gpa: std.mem.Allocator, c: *conn.Conn, op: ApiOp, genuine: bool) !vo
                 }
             }
             if (genuine and i != x.n + 1) return error.GenuineMismatch;
+        },
+        .prepared => |x| {
+            var st = c.prepare("SELECT n, NULL", .{}) catch |e| {
+                if (e != error.ServerError) return e;
+                if (genuine and !x.fail) return error.GenuineMismatch;
+                ApiMark.mark(.prepare_failed);
+                return;
+            };
+            defer st.deinit();
+            if (genuine and (x.fail or st.columns().len != 2)) return error.GenuineMismatch;
+            for (0..x.runs) |_| {
+                var rows = try st.query(.{});
+                defer rows.deinit();
+                var got: usize = 0;
+                while (try rows.next()) |_| got += 1;
+                if (genuine and got != 1) return error.GenuineMismatch;
+            }
+            ApiMark.mark(.prepared);
+        },
+        .cached => |x| {
+            var buf: [48]u8 = undefined;
+            const sql = std.fmt.bufPrint(&buf, "SELECT n, NULL /* {d} */", .{x.k}) catch unreachable;
+            for (0..2) |_| {
+                var rows = try c.query(sql, .{ .mode = .cache_statement });
+                defer rows.deinit();
+                var got: usize = 0;
+                while (try rows.next()) |_| got += 1;
+                if (genuine and got != 1) return error.GenuineMismatch;
+            }
+            ApiMark.mark(.cached);
         },
     }
 }
