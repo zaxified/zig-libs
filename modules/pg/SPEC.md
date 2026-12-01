@@ -74,6 +74,18 @@ Built by hand the defaults are libpq's (decision D4): `localhost`, port 5432, `s
 protocol 3.0, `channel_binding=prefer`. A port keeps libpq's timing: one that is not a number
 stops the connect, one out of range skips its host, when that host is reached.
 
+**Per-connection hooks** (libpq's are process-wide, e.g. PG 18's PQsetAuthDataHook):
+- `credentials`: the password for each attempt, asked for when the attempt starts (rotating
+  secrets, a vault, a cloud token), over the host's and the configuration's; the module wipes
+  and frees it after the attempt; `CredentialsUnavailable` fails the connect;
+- `after_connect`: runs on the ready connection (after `target_session_attrs`) with the full
+  API; `error.Rejected` closes it politely and tries the next host (`AfterConnectRejected` when
+  none is left);
+- `notice_handler`: each NoticeResponse as a typed `ServerError` (`write` gives libpq's text
+  with the caller's settings); an ErrorResponse taken while idle comes here too, as libpq
+  formats it as a notice;
+- `notification_handler`: each NOTIFY handed over instead of queued.
+
 **A library first; the consumer supplies what it connects with.**
 - **No libc, no system library.** The module never reads the environment or a file by itself:
   - variables, files, a directory listing and the key-log append go through

@@ -686,6 +686,10 @@ pub const Error = Allocator.Error || std.Io.Cancelable || error{
     GssEncryptionRequired,
     /// No host is the kind of server `target_session_attrs` asks for.
     TargetSessionAttrsNotMet,
+    /// `Config.after_connect` rejected every host it ran on.
+    AfterConnectRejected,
+    /// `Config.credentials` had none for an attempt.
+    CredentialsUnavailable,
     /// The server answered a cancel request with data instead of closing.
     UnexpectedCancelResponse,
     /// A cancel token for a host the configuration does not have.
@@ -788,6 +792,7 @@ pub const Conn = struct {
     peer_unix_len: usize = 0,
     /// After startup: what libpq's PGconn keeps between queries.
     notice_handler: ?NoticeHandler = null,
+    notification_handler: ?Config.NotificationHandler = null,
     max_message_len: u32 = 1 << 30,
     /// Received and not yet taken: `items[notification_head..]`.
     notifications: std.ArrayList(Notification) = .empty,
@@ -1391,16 +1396,14 @@ pub const Conn = struct {
 
     fn notice(c: *Conn, fields: wire.Fields) Allocator.Error!void {
         const h = c.notice_handler orelse return;
-        var r = pgq.noticeFields(c.gpa, fields) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ProtocolViolation => unreachable, // building fields only
-        };
-        defer r.deinit();
-        try c.m.describe(c.gpa, &r);
-        h.handle(h.ctx, &r);
+        // libpq formats an ErrorResponse taken while idle as a notice too.
+        var se = try ServerError.init(c.gpa, fields, false, c.m.currentQuery(), c.m.settings.display.encoding);
+        defer se.deinit();
+        h.handle(h.ctx, &se);
     }
 
     fn queueNotification(c: *Conn, pid: i32, channel: []const u8, payload: []const u8) Allocator.Error!void {
+        if (c.notification_handler) |h| return h.handle(h.ctx, pid, channel, payload);
         if (c.notifications.items.len - c.notification_head >= c.max_pending_notifications) {
             // Full: the oldest one goes (counted), so a NOTIFY flood the
             // caller does not read cannot grow memory without bound.
@@ -2338,6 +2341,10 @@ fn onePass(c: *Conn, cfg: *const Config, tls: *Tls, order: []const usize, target
                     last.* = error.TargetSessionAttrsNotMet;
                     break;
                 },
+                .rejected => {
+                    last.* = error.AfterConnectRejected;
+                    break;
+                },
             }
         }
     }
@@ -2500,7 +2507,7 @@ const AddressList = struct {
     }
 };
 
-const Outcome = enum { ready, next_address, next_host, wrong_server };
+const Outcome = enum { ready, next_address, next_host, wrong_server, rejected };
 
 /// One address: the encryption methods in libpq's order, reconnecting where
 /// libpq does.
@@ -2577,7 +2584,19 @@ fn attempt(c: *Conn, cfg: *const Config, tls: *Tls, hi: usize, addr: Address, ta
                 c.host_index = hi;
                 c.rememberAddress(addr);
                 c.notice_handler = cfg.notice_handler;
+                c.notification_handler = cfg.notification_handler;
                 c.max_pending_notifications = @max(cfg.max_pending_notifications, 1);
+                if (cfg.after_connect) |ac| ac.run(ac.ctx, c) catch {
+                    // Rejected: closed politely, the next host tried.
+                    c.releaseHeld();
+                    if (c.last_error) |*e| e.deinit();
+                    c.last_error = null;
+                    c.cursor_open = false;
+                    c.terminate();
+                    c.dropConnection();
+                    c.freeSession();
+                    return .rejected;
+                };
                 return .ready;
             },
             .cannot_connect_now => {
@@ -2778,7 +2797,21 @@ fn runStartup(c: *Conn, cfg: *const Config, hi: usize, d: *Diagnostic) Error!Sta
     // tls-server-end-point, for SCRAM-SHA-256-PLUS.
     var cbind_buf: [scram.max_cbind_len]u8 = undefined;
     const cbind: ?[]const u8 = if (c.peer_certificate) |cert| scram.tlsServerEndPoint(cert, &cbind_buf) catch null else null;
-    const password = cfg.passwordFor(hi);
+    // A password asked for this attempt is wiped and freed with it.
+    const asked: ?[]u8 = if (cfg.credentials) |cr| cr.password(cr.ctx, c.gpa, .{
+        .host_index = hi,
+        .host = cfg.hosts[hi],
+        .user = cfg.user,
+        .database = cfg.database,
+    }) catch |e| return fail(c, switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.CredentialsUnavailable => error.CredentialsUnavailable,
+    }) else null;
+    defer if (asked) |p| {
+        std.crypto.secureZero(u8, p);
+        c.gpa.free(p);
+    };
+    const password = asked orelse cfg.passwordFor(hi);
     var s = startup.Startup.init(c.gpa, .{
         .params = params,
         .max_protocol = cfg.max_protocol,

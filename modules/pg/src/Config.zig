@@ -26,7 +26,7 @@ const startup = @import("startup.zig");
 const scram = @import("scram.zig");
 const wire = @import("wire.zig");
 const message = @import("message.zig");
-const query = @import("query.zig");
+const ServerError = @import("server_error.zig").ServerError;
 const tlsclient = @import("tlsclient");
 
 const Config = @This();
@@ -89,16 +89,62 @@ show_context: message.ContextVisibility = .errors,
 /// Asian wide and fullwidth). The module ships no Unicode tables; null
 /// counts every character as one column.
 wide_char: ?*const fn (cp: u21) bool = null,
-/// Called with each NoticeResponse after startup (valid during the call).
-/// Null: notices are dropped (libpq's default prints them to stderr; a
-/// library prints nothing).
+/// Called with each NoticeResponse after startup, as a typed `ServerError`
+/// (valid during the call; `write` gives libpq's text). An ErrorResponse
+/// that arrives while no command runs (likely why the server is about to
+/// close) comes here too, as libpq's notice receiver gets it. Null: notices
+/// are dropped (libpq's default prints them to stderr; a library prints
+/// nothing).
 notice_handler: ?NoticeHandler = null,
+/// Called with each NOTIFY instead of queueing it for
+/// `Conn.nextNotification` / `waitNotification` (the strings are valid
+/// during the call). Null: queued.
+notification_handler: ?NotificationHandler = null,
+/// The password for each attempt, asked for when the attempt starts
+/// (rotating secrets, a vault, a cloud token), over `Host.password` and
+/// `password`. libpq's PQsetAuthDataHook is process-wide; this is the
+/// connection's.
+credentials: ?Credentials = null,
+/// Runs on each connection once it is ready (after `target_session_attrs`
+/// accepted it): session setup, or a check of the caller's own; a
+/// rejection moves on to the next host, as a server of the wrong kind does.
+after_connect: ?AfterConnect = null,
 /// Makes the byte stream to each address instead of a socket.
 dial: ?@import("conn.zig").Dialer = null,
 
 pub const NoticeHandler = struct {
     ctx: ?*anyopaque = null,
-    handle: *const fn (ctx: ?*anyopaque, notice: *const query.Result) void,
+    handle: *const fn (ctx: ?*anyopaque, notice: *const ServerError) void,
+};
+
+pub const NotificationHandler = struct {
+    ctx: ?*anyopaque = null,
+    handle: *const fn (ctx: ?*anyopaque, pid: i32, channel: []const u8, payload: []const u8) void,
+};
+
+/// What `Credentials.password` is asked for.
+pub const CredentialsRequest = struct {
+    host_index: usize,
+    host: Host,
+    user: []const u8,
+    database: ?[]const u8,
+};
+
+pub const CredentialsError = Allocator.Error || error{
+    /// No credentials: the connect fails with this error.
+    CredentialsUnavailable,
+};
+
+pub const Credentials = struct {
+    ctx: ?*anyopaque = null,
+    /// The password for this attempt, allocated with `gpa`: the module
+    /// wipes and frees it after the attempt. Null: the configuration's.
+    password: *const fn (ctx: ?*anyopaque, gpa: Allocator, req: CredentialsRequest) CredentialsError!?[]u8,
+};
+
+pub const AfterConnect = struct {
+    ctx: ?*anyopaque = null,
+    run: *const fn (ctx: ?*anyopaque, c: *@import("conn.zig").Conn) error{Rejected}!void,
 };
 
 pub const Host = struct {

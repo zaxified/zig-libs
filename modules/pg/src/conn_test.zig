@@ -470,12 +470,13 @@ const Notices = struct {
     last_code: [5]u8 = @splat(' '),
     last_text: [64]u8 = undefined,
     last_text_len: usize = 0,
-    fn handle(ctx: ?*anyopaque, n: *const @import("query.zig").Result) void {
+    fn handle(ctx: ?*anyopaque, n: *const @import("server_error.zig").ServerError) void {
         const self: *Notices = @ptrCast(@alignCast(ctx.?));
         self.count += 1;
-        if (n.errorField('C')) |c| @memcpy(&self.last_code, c[0..5]);
-        self.last_text_len = @min(n.error_message.len, self.last_text.len);
-        @memcpy(self.last_text[0..self.last_text_len], n.error_message[0..self.last_text_len]);
+        if (n.field('C')) |c| @memcpy(&self.last_code, c[0..5]);
+        var w: std.Io.Writer = .fixed(&self.last_text);
+        n.write(testing.allocator, &w, .{}) catch {};
+        self.last_text_len = w.end;
     }
     fn text(self: *const Notices) []const u8 {
         return self.last_text[0..self.last_text_len];

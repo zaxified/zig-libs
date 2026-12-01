@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **ADDITIVE + BREAKING (unreleased API, P2.0f hooks):** `Config.credentials`
+  (a password per attempt, wiped after it), `Config.after_connect` (runs on the ready
+  connection; a rejection tries the next host, `AfterConnectRejected`),
+  `Config.notification_handler` (NOTIFYs handed over instead of queued); the notice handler
+  now receives a typed `ServerError` instead of a `query.Result`. New connect errors
+  `CredentialsUnavailable`, `AfterConnectRejected`.
+
 - **2026-12-01** — **BREAKING (unreleased API, P2.0f):** one typed `pg.Config` replaces
   `config.Resolved` + `conn.Options` as `connect`'s and `cancel`'s input
   (`conn.connect(gpa, io, &cfg, diag)`): hosts with typed ports, credentials, session and extra

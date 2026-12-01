@@ -2020,10 +2020,16 @@ const OursResult = struct {
 const OurNotices = struct {
     a: std.mem.Allocator,
     list: std.ArrayList([]const u8) = .empty,
+    /// The text settings in force (libpq formats a notice with the
+    /// connection's settings when it arrives; the script changes them).
+    verbosity: pg.message.Verbosity = .default,
+    show_context: pg.message.ContextVisibility = .errors,
 
-    fn handle(ctx: ?*anyopaque, n: *const pg.query.Result) void {
+    fn handle(ctx: ?*anyopaque, n: *const pg.ServerError) void {
         const self: *OurNotices = @ptrCast(@alignCast(ctx.?));
-        const line = std.fmt.allocPrint(self.a, "{s}:{s}:{x}:{x}", .{ n.errorField('V') orelse "", n.errorField('C') orelse "", n.errorField('M') orelse "", n.error_message }) catch return;
+        var text: std.Io.Writer.Allocating = .init(self.a);
+        n.write(self.a, &text.writer, .{ .verbosity = self.verbosity, .show_context = self.show_context, .wide_char = wideChar }) catch return;
+        const line = std.fmt.allocPrint(self.a, "{s}:{s}:{x}:{x}", .{ n.field('V') orelse "", n.field('C') orelse "", n.field('M') orelse "", text.written() }) catch return;
         self.list.append(self.a, line) catch {};
     }
 };
@@ -2050,17 +2056,19 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
             .flush => conn.?.flush(),
             .wait => |ms| io.sleep(.fromMilliseconds(ms), .awake),
             .error_settings => |x| blk: {
-                _ = pg.libpq.setErrorVerbosity(conn.?, switch (x.verbosity) {
+                notices.verbosity = switch (x.verbosity) {
                     0 => .terse,
                     1 => .default,
                     2 => .verbose,
                     3 => .sqlstate,
-                });
-                _ = pg.libpq.setErrorContextVisibility(conn.?, switch (x.context) {
+                };
+                notices.show_context = switch (x.context) {
                     0 => .never,
                     1 => .errors,
                     else => .always,
-                });
+                };
+                _ = pg.libpq.setErrorVerbosity(conn.?, notices.verbosity);
+                _ = pg.libpq.setErrorContextVisibility(conn.?, notices.show_context);
                 break :blk {};
             },
             else => null,

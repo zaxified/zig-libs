@@ -94,6 +94,24 @@ const Pipe = struct {
         return n + last.len * splat;
     }
 
+    /// The tags of every message the client sent after each startup packet
+    /// (a packet starts with its length; a tagged message with a letter).
+    fn sentTagsAll(p: *const Pipe, buf: []u8) []const u8 {
+        const w = p.written.items;
+        var i: usize = 0;
+        var n: usize = 0;
+        while (i + 5 <= w.len) {
+            if (w[i] == 0) {
+                i += std.mem.readInt(u32, w[i..][0..4], .big); // a startup packet
+                continue;
+            }
+            buf[n] = w[i];
+            n += 1;
+            i += 1 + std.mem.readInt(u32, w[i + 1 ..][0..4], .big);
+        }
+        return buf[0..n];
+    }
+
     /// The tags of the messages the client sent after its startup packet.
     fn sentTags(p: *const Pipe, buf: []u8) []const u8 {
         const w = p.written.items;
@@ -206,4 +224,142 @@ test "a dialer's unreachable address moves on to the next host, as a failed sock
     q.fail_first = 10;
     try testing.expectError(error.ConnectionFailed, connectPipe(io, &q, "host=127.0.0.1,127.0.0.2 user=u sslmode=disable"));
     try testing.expectEqual(@as(usize, 2), q.dials);
+}
+
+// ── hooks ────────────────────────────────────────────────────────────────────
+
+const Hooks = struct {
+    password_calls: usize = 0,
+    last_host_index: usize = 99,
+    fail_credentials: bool = false,
+    after_calls: usize = 0,
+    accept_from_host: usize = 0,
+    notices: usize = 0,
+    notice_code: [5]u8 = @splat(' '),
+    notice_text: [64]u8 = undefined,
+    notice_len: usize = 0,
+    notifies: usize = 0,
+    payload: [16]u8 = undefined,
+    payload_len: usize = 0,
+
+    fn password(ctx: ?*anyopaque, gpa: std.mem.Allocator, req: conn.Config.CredentialsRequest) conn.Config.CredentialsError!?[]u8 {
+        const h: *Hooks = @ptrCast(@alignCast(ctx.?));
+        h.password_calls += 1;
+        h.last_host_index = req.host_index;
+        if (h.fail_credentials) return error.CredentialsUnavailable;
+        return try gpa.dupe(u8, "s3cret");
+    }
+
+    fn after(ctx: ?*anyopaque, c: *conn.Conn) error{Rejected}!void {
+        const h: *Hooks = @ptrCast(@alignCast(ctx.?));
+        h.after_calls += 1;
+        if (c.host_index < h.accept_from_host) return error.Rejected;
+        _ = c.exec("SET search_path TO app", .{}) catch return error.Rejected;
+    }
+
+    fn notice(ctx: ?*anyopaque, se: *const @import("server_error.zig").ServerError) void {
+        const h: *Hooks = @ptrCast(@alignCast(ctx.?));
+        h.notices += 1;
+        @memcpy(&h.notice_code, se.sqlstate.code[0..5]);
+        var w: Writer = .fixed(&h.notice_text);
+        se.write(testing.allocator, &w, .{}) catch {};
+        h.notice_len = w.end;
+    }
+
+    fn notification(ctx: ?*anyopaque, pid: i32, channel: []const u8, payload: []const u8) void {
+        const h: *Hooks = @ptrCast(@alignCast(ctx.?));
+        _ = pid;
+        _ = channel;
+        h.notifies += 1;
+        @memcpy(h.payload[0..payload.len], payload);
+        h.payload_len = payload.len;
+    }
+};
+
+fn connectHooked(io: std.Io, p: *Pipe, info: []const u8, h: *Hooks, which: enum { credentials, after, handlers }) !*conn.Conn {
+    var parsed = try conninfo.parse(testing.allocator, info);
+    defer parsed.deinit();
+    var r = try config.resolve(testing.allocator, &parsed, .none, null);
+    defer r.deinit();
+    var cfg = try conn.Config.fromResolved(testing.allocator, &r, .none);
+    defer cfg.deinit();
+    cfg.dial = p.dialer();
+    switch (which) {
+        .credentials => cfg.credentials = .{ .ctx = h, .password = Hooks.password },
+        .after => cfg.after_connect = .{ .ctx = h, .run = Hooks.after },
+        .handlers => {
+            cfg.notice_handler = .{ .ctx = h, .handle = Hooks.notice };
+            cfg.notification_handler = .{ .ctx = h, .handle = Hooks.notification };
+        },
+    }
+    return conn.connect(testing.allocator, io, &cfg, null);
+}
+
+test "credentials: the password asked for each attempt is the one sent, over the configuration's" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var h: Hooks = .{};
+    var p: Pipe = .init(testing.allocator, msg('R', "\x00\x00\x00\x03") ++ trust_ok);
+    defer p.deinit();
+    const c = try connectHooked(io, &p, "host=127.0.0.1 user=u password=stale sslmode=disable", &h, .credentials);
+    c.close();
+    try testing.expectEqual(@as(usize, 1), h.password_calls);
+    try testing.expectEqual(@as(usize, 0), h.last_host_index);
+    // The PasswordMessage carries the hook's password, not the stale one.
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "p\x00\x00\x00\x0bs3cret\x00") != null);
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "stale") == null);
+
+    var q: Pipe = .init(testing.allocator, trust_ok);
+    defer q.deinit();
+    h.fail_credentials = true;
+    try testing.expectError(error.CredentialsUnavailable, connectHooked(io, &q, "host=127.0.0.1 user=u sslmode=disable", &h, .credentials));
+    try testing.expectEqual(@as(usize, 1), q.closed);
+}
+
+test "after_connect: runs on the ready connection; a rejection moves to the next host" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var h: Hooks = .{ .accept_from_host = 1 };
+    // Host 0 is rejected (no query); host 1 accepted after its SET.
+    var p: Pipe = .init(testing.allocator, trust_ok ++ trust_ok ++
+        parsed_bound ++ msg('n', "") ++ msg('C', "SET\x00") ++ msg('Z', "I"));
+    defer p.deinit();
+    const c = try connectHooked(io, &p, "host=127.0.0.1,127.0.0.2 user=u sslmode=disable", &h, .after);
+    try testing.expectEqual(@as(usize, 1), c.host_index);
+    try testing.expectEqual(@as(usize, 2), h.after_calls);
+    c.close();
+    var tags: [32]u8 = undefined;
+    // Host 0: Terminate; host 1: the SET (P B D E S), then Terminate.
+    try testing.expectEqualStrings("XPBDESX", p.sentTagsAll(&tags));
+
+    var h2: Hooks = .{ .accept_from_host = 5 };
+    var q: Pipe = .init(testing.allocator, trust_ok ++ trust_ok);
+    defer q.deinit();
+    try testing.expectError(error.AfterConnectRejected, connectHooked(io, &q, "host=127.0.0.1,127.0.0.2 user=u sslmode=disable", &h2, .after));
+}
+
+test "notice and notification handlers: a typed notice, a NOTIFY handed over instead of queued" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var h: Hooks = .{};
+    var p: Pipe = .init(testing.allocator, trust_ok ++ parsed_bound ++ rd_id_name ++ row_1_ann ++
+        msg('N', "SWARNING\x00VWARNING\x00C01000\x00Mcareful\x00\x00") ++ msg('A', "\x00\x00\x30\x39ch\x00hello\x00") ++
+        msg('C', "SELECT 1\x00") ++ msg('Z', "I"));
+    defer p.deinit();
+    const c = try connectHooked(io, &p, "host=127.0.0.1 user=u sslmode=disable", &h, .handlers);
+    {
+        var rows = try c.query("SELECT id, name FROM t", .{});
+        defer rows.deinit();
+        while (try rows.next()) |_| {}
+    }
+    try testing.expectEqual(@as(usize, 1), h.notices);
+    try testing.expectEqualStrings("01000", &h.notice_code);
+    try testing.expectEqualStrings("WARNING:  careful\n", h.notice_text[0..h.notice_len]);
+    try testing.expectEqual(@as(usize, 1), h.notifies);
+    try testing.expectEqualStrings("hello", h.payload[0..h.payload_len]);
+    try testing.expectEqual(@as(?conn.Notification, null), try c.nextNotification());
+    c.close();
 }
