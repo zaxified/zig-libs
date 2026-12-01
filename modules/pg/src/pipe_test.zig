@@ -3195,3 +3195,181 @@ test "large objects: a descriptor needs a transaction; a read answered with more
     // The arguments went as binary int4/oid: lo_open(42, INV_READ|INV_WRITE).
     try testing.expect(std.mem.indexOf(u8, p.written.items, "\x00\x02\x00\x00\x00\x04\x00\x00\x00\x2a\x00\x00\x00\x04\x00\x06\x00\x00") != null);
 }
+
+/// The answer to one large-object function call: one column of `typ`
+/// (binary), one row with `value` (null: no row), in a transaction.
+fn loReply(comptime typ: []const u8, comptime size: []const u8, comptime value: ?[]const u8) []const u8 {
+    comptime {
+        const col = "\x00\x00\x00\x00\x00\x00" ++ typ ++ size ++ "\xff\xff\xff\xff" ++ "\x00\x01";
+        var len: [4]u8 = undefined;
+        const row = if (value) |v| blk: {
+            std.mem.writeInt(u32, &len, v.len, .big);
+            break :blk msg('D', "\x00\x01" ++ len ++ v);
+        } else "";
+        return parsed_bound ++ msg('T', "\x00\x01f\x00" ++ col) ++ row ++ msg('C', "SELECT 1\x00") ++ msg('Z', "T");
+    }
+}
+const lo_int4 = "\x00\x00\x00\x17";
+const lo_int8 = "\x00\x00\x00\x14";
+const lo_oid = "\x00\x00\x00\x1a";
+const lo_bytea = "\x00\x00\x00\x11";
+fn loI4(comptime v: []const u8) []const u8 {
+    return loReply(lo_int4, "\x00\x04", v);
+}
+fn loI8(comptime v: []const u8) []const u8 {
+    return loReply(lo_int8, "\x00\x08", v);
+}
+fn loBytes(comptime v: []const u8) []const u8 {
+    return loReply(lo_bytea, "\xff\xff", v);
+}
+const lo_err = msg('E', "SERROR\x00VERROR\x00C42704\x00Mlarge object 9 does not exist\x00\x00") ++ msg('Z', "E");
+
+test "libpq's lo_* calls: values, the server's error as -1 with its text, client-side refusals, import and export" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const A = Answers(&.{
+        trust_ok,
+        loReply(lo_oid, "\x00\x04", "\x00\x00\x00\x2a"), // lo_create(42)
+        loReply(lo_oid, "\x00\x04", "\x00\x00\x00\x4d"), // lo_creat → 77
+        loI4("\x00\x00\x00\x00"), // lo_open → 0
+        loI4("\x00\x00\x00\x03"), // lowrite → 3
+        loI4("\x00\x00\x00\x01"), // lo_lseek → 1
+        loI8("\x00\x00\x00\x00\x00\x00\x00\x01"), // lo_lseek64 → 1
+        loI4("\x00\x00\x00\x01"), // lo_tell
+        loI8("\x00\x00\x00\x00\x00\x00\x00\x02"), // lo_tell64
+        loBytes("bc"), // loread
+        loI4("\x00\x00\x00\x00"), // lo_truncate
+        loI4("\x00\x00\x00\x00"), // lo_truncate64
+        loI4("\x00\x00\x00\x00"), // lo_close
+        loI4("\x00\x00\x00\x01"), // lo_unlink
+        lo_err, // lo_open of a missing object
+        loBytes("hello"), // loread of 2 answered with 5
+        loI4("\x00\x01"), // lo_tell answered with two bytes
+        loReply(lo_int4, "\x00\x04", null), // lo_close answered with no row
+        // lo_import: creat, open, write, close.
+        loReply(lo_oid, "\x00\x04", "\x00\x00\x00\x58"),
+        loI4("\x00\x00\x00\x00"),
+        loI4("\x00\x00\x00\x03"),
+        loI4("\x00\x00\x00\x00"),
+        // lo_import_with_oid: create, open, a failed write (no close after).
+        loReply(lo_oid, "\x00\x04", "\x00\x00\x00\x59"),
+        loI4("\x00\x00\x00\x01"),
+        lo_err,
+        // lo_export: open, read, read (end), close.
+        loI4("\x00\x00\x00\x00"),
+        loBytes("xyz"),
+        loBytes(""),
+        loI4("\x00\x00\x00\x00"),
+        // lo_export of a missing object.
+        lo_err,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    const L = conn.libpq;
+    try testing.expectEqual(@as(u32, 42), try L.loCreate(c, 42));
+    try testing.expectEqual(@as(u32, 77), try L.loCreat(c, 0x60000));
+    try testing.expectEqual(@as(i32, 0), try L.loOpen(c, 42, 0x60000));
+    try testing.expectEqual(@as(i32, 3), try L.loWrite(c, 0, "abc"));
+    try testing.expectEqual(@as(i32, 1), try L.loLseek(c, 0, 1, 0));
+    try testing.expectEqual(@as(i64, 1), try L.loLseek64(c, 0, 1, 0));
+    try testing.expectEqual(@as(i32, 1), try L.loTell(c, 0));
+    try testing.expectEqual(@as(i64, 2), try L.loTell64(c, 0));
+    var buf: [5]u8 = undefined;
+    try testing.expectEqual(@as(i32, 2), try L.loRead(c, 0, &buf));
+    try testing.expectEqualStrings("bc", buf[0..2]);
+    try testing.expectEqual(@as(i32, 0), try L.loTruncate(c, 0, 1));
+    try testing.expectEqual(@as(i32, 0), try L.loTruncate64(c, 0, 1));
+    try testing.expectEqual(@as(i32, 0), try L.loClose(c, 0));
+    try testing.expectEqual(@as(i32, 1), try L.loUnlink(c, 42));
+    try testing.expectEqualStrings("", L.errorMessage(c));
+    try testing.expectEqual(@as(i32, -1), try L.loOpen(c, 9, 0x40000));
+    try testing.expectEqualStrings("ERROR:  large object 9 does not exist\n", L.errorMessage(c));
+    try testing.expectEqual(@as(i32, -1), try L.loRead(c, 0, buf[0..2]));
+    try testing.expectEqualStrings("server returned more data than requested\n", L.errorMessage(c));
+    try testing.expectEqual(@as(i32, -1), try L.loTell(c, 0));
+    try testing.expectEqual(@as(i32, -1), try L.loClose(c, 0));
+    // Refused before anything is sent.
+    try testing.expectEqual(@as(i32, -1), try L.loTruncate(c, 0, @as(usize, std.math.maxInt(i32)) + 1));
+    try testing.expectEqualStrings("argument of lo_truncate exceeds integer range\n", L.errorMessage(c));
+    var r: std.Io.Reader = .fixed("abc");
+    try testing.expectEqual(@as(u32, 88), try L.loImport(c, &r, 0));
+    var r2: std.Io.Reader = .fixed("q");
+    try testing.expectEqual(@as(u32, 0), try L.loImport(c, &r2, 89));
+    try testing.expectEqualStrings("ERROR:  large object 9 does not exist\n", L.errorMessage(c));
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expectEqual(@as(i32, 1), try L.loExport(c, 88, &out.writer));
+    try testing.expectEqualStrings("xyz", out.written());
+    try testing.expectEqual(@as(i32, -1), try L.loExport(c, 9, &out.writer));
+    // lo_import_with_oid sent 89 as an OID; lo_open INV_WRITE.
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "\x00\x00\x00\x04\x00\x00\x00\x59") != null);
+}
+
+test "large objects through the query API: create, open, writer, seek, reader, truncate, close, import, export, unlink" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const lo = @import("largeobject.zig");
+    const A = Answers(&.{
+        trust_ok,
+        parsed_bound ++ msg('n', "") ++ msg('C', "BEGIN\x00") ++ msg('Z', "T"),
+        loReply(lo_oid, "\x00\x04", "\x00\x00\x00\x2a"), // create(0) → 42
+        loI4("\x00\x00\x00\x00"), // open → 0
+        loI4("\x00\x00\x00\x05"), // the writer's flush: lowrite 5
+        loI8("\x00\x00\x00\x00\x00\x00\x00\x05"), // tell
+        loI8("\x00\x00\x00\x00\x00\x00\x00\x01"), // seek(1, start)
+        loBytes("ello"), loBytes(""), // the reader: two loread calls
+        loI4("\x00\x00\x00\x00"), // truncate
+        loI4("\x00\x00\x00\x04"), // lowrite answered short
+        loI4("\x00\x00\x00\x00"), // close
+        // import: create, open, write, close.
+        loReply(lo_oid, "\x00\x04", "\x00\x00\x00\x2b"),
+        loI4("\x00\x00\x00\x01"),
+        loI4("\x00\x00\x00\x02"),
+        loI4("\x00\x00\x00\x00"),
+        // exportTo: open, read, read, close.
+        loI4("\x00\x00\x00\x01"),
+        loBytes("hi"),
+        loBytes(""),
+        loI4("\x00\x00\x00\x00"),
+        loI4("\x00\x00\x00\x01"), // unlink
+        lo_err, // open of a missing object
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    _ = try c.exec("BEGIN", .{});
+    const oid = try lo.create(c, 0);
+    try testing.expectEqual(@as(u32, 42), oid);
+    const obj = try lo.open(c, oid, .{ .write = true });
+    var wbuf: [64]u8 = undefined;
+    var wr = obj.writer(&wbuf);
+    try wr.interface.writeAll("hello");
+    try wr.interface.flush();
+    try testing.expectEqual(@as(i64, 5), try obj.tell());
+    try testing.expectEqual(@as(i64, 1), try obj.seek(1, .start));
+    var rbuf: [64]u8 = undefined;
+    var rd = obj.reader(&rbuf);
+    const all = try rd.interface.allocRemaining(testing.allocator, .unlimited);
+    defer testing.allocator.free(all);
+    try testing.expectEqualStrings("ello", all);
+    try obj.truncate(3);
+    try testing.expectError(error.ProtocolViolation, obj.write("hello"));
+    try obj.close();
+    var r: std.Io.Reader = .fixed("hi");
+    try testing.expectEqual(@as(u32, 43), try lo.import(c, &r, 0));
+    var out: Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try lo.exportTo(c, 43, &out.writer);
+    try testing.expectEqualStrings("hi", out.written());
+    try lo.unlink(c, 43);
+    try testing.expectError(error.ServerError, lo.open(c, 9, .{}));
+    try testing.expectEqualStrings("42704", c.serverError().?.field('C').?);
+    // seek(1, .start): fd 0, offset 1 as int8, whence 0; open with INV_WRITE|INV_READ.
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00\x00") != null);
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "\x00\x00\x00\x04\x00\x06\x00\x00") != null);
+}
