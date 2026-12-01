@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **ADDITIVE (P2.3c):** large objects over the server's SQL functions.
+  `pg.largeobject`: `create`, `unlink`, `open` → `LargeObject` (`read`, `write`, `seek`,
+  `tell`, `truncate`, `close`, `reader()` / `writer()` as `std.Io` streams), `import` /
+  `exportTo` over a reader / writer; a descriptor needs a transaction (`NotInTransaction`); a
+  read answered with more than asked is `ProtocolViolation`. libpq's shape: `libpq.loOpen …
+  loUnlink`, `loImport` / `loExport` over a reader / writer. Live: 45 `lo_*` operations
+  against libpq's (630 results, 0 differ) and 7 query-API checks (93, 0 differences).
+
 - **2026-12-01** — **BEHAVIOUR (P2.3b):** `ExecMode.simple` takes arguments: they go into the
   text as escaped literals (`escape.interpolate`, pgx's simple-protocol substitution with the
   server's lexical rules: strings, quoted identifiers, dollar quotes, nested comments,

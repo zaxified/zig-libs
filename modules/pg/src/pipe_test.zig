@@ -3163,3 +3163,35 @@ test "encoding names and numbers as libpq's functions report them" {
     try vars.put("PGCLIENTENCODING", "nonsense");
     try testing.expectEqual(@as(i32, 0), L.env2encoding(&env));
 }
+
+test "large objects: a descriptor needs a transaction; a read answered with more than asked is a protocol violation" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const lo = @import("largeobject.zig");
+    const col_int4 = "\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x17" ++ "\x00\x04" ++ "\xff\xff\xff\xff" ++ "\x00\x01";
+    const col_bytea = "\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x11" ++ "\xff\xff" ++ "\xff\xff\xff\xff" ++ "\x00\x01";
+    const A = Answers(&.{
+        trust_ok,
+        parsed_bound ++ msg('n', "") ++ msg('C', "BEGIN\x00") ++ msg('Z', "T"),
+        // lo_open: descriptor 0.
+        parsed_bound ++ msg('T', "\x00\x01lo_open\x00" ++ col_int4) ++ msg('D', "\x00\x01\x00\x00\x00\x04\x00\x00\x00\x00") ++ msg('C', "SELECT 1\x00") ++ msg('Z', "T"),
+        // loread asked for 3 bytes, given 5.
+        parsed_bound ++ msg('T', "\x00\x01loread\x00" ++ col_bytea) ++ msg('D', "\x00\x01\x00\x00\x00\x05hello") ++ msg('C', "SELECT 1\x00") ++ msg('Z', "T"),
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try testing.expectError(error.NotInTransaction, lo.open(c, 42, .{}));
+    var none: [4]u8 = undefined;
+    var w: Writer = .fixed(&none);
+    try testing.expectError(error.NotInTransaction, lo.exportTo(c, 42, &w));
+    _ = try c.exec("BEGIN", .{});
+    const obj = try lo.open(c, 42, .{ .write = true });
+    try testing.expectEqual(@as(i32, 0), obj.fd);
+    var buf: [3]u8 = undefined;
+    try testing.expectError(error.ProtocolViolation, obj.read(&buf));
+    // The arguments went as binary int4/oid: lo_open(42, INV_READ|INV_WRITE).
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "\x00\x02\x00\x00\x00\x04\x00\x00\x00\x2a\x00\x00\x00\x04\x00\x06\x00\x00") != null);
+}

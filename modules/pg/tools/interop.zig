@@ -123,11 +123,12 @@ pub fn main(init: std.process.Init) !u8 {
     var capture = false;
     var only_encodings = false;
     var only_api = false;
+    var only_query = false;
     var args = init.minimal.args.iterate();
     _ = args.next();
     while (args.next()) |a| {
-        if (std.mem.eql(u8, a, "--capture")) capture = true else if (std.mem.eql(u8, a, "--only=encodings")) only_encodings = true else if (std.mem.eql(u8, a, "--only=api")) only_api = true else {
-            std.debug.print("interop-pg: unknown argument {s} (--capture, --only=encodings, --only=api)\n", .{a});
+        if (std.mem.eql(u8, a, "--capture")) capture = true else if (std.mem.eql(u8, a, "--only=encodings")) only_encodings = true else if (std.mem.eql(u8, a, "--only=api")) only_api = true else if (std.mem.eql(u8, a, "--only=query")) only_query = true else {
+            std.debug.print("interop-pg: unknown argument {s} (--capture, --only=encodings, --only=api, --only=query)\n", .{a});
             return 2;
         }
     }
@@ -168,6 +169,17 @@ pub fn main(init: std.process.Init) !u8 {
     if (lib_version != pinned) {
         std.debug.print("FAIL: the image's libpq is {d}, the module pins {s} ({d}) — bump one of them\n", .{ lib_version, pg.libpq_version, pinned });
         return 1;
+    }
+    if (only_query) {
+        var recorded: std.Io.Writer.Allocating = .init(gpa);
+        defer recorded.deinit();
+        const n, const mismatches = try queryDifferential(gpa, io, env, mount, &recorded.writer);
+        std.debug.print("interop-pg: query differential: {d} results, {d} differ\n", .{ n, mismatches });
+        if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = query_verdicts, .data = recorded.written() });
+            std.debug.print("interop-pg: wrote {s}\n", .{query_verdicts});
+        }
+        return if (mismatches == 0) 0 else 1;
     }
     if (only_api) {
         // The query API against libpq's shape on a live server (also part
@@ -1976,12 +1988,69 @@ fn asyncScript(s: anytype) !void {
     try s.k("G", 2);
     try s.q("DROP TABLE pgq_p");
     try copyScript(s);
+    try loScript(s);
 }
 
 /// COPY through libpq's calls: IN (data, the end, CopyFail with a message,
 /// a bad row, through the extended protocol, ended by the next PQexec), OUT
 /// (text and binary, read synchronously and asynchronously, left to the
 /// next PQexec), and the calls outside a COPY.
+/// Large objects through lo_* (libpq: the fast-path interface; here: the
+/// SQL functions), with the errors each one leaves in PQerrorMessage.
+fn loScript(s: anytype) !void {
+    const w = s.w;
+    const rw = 0x40000 | 0x20000;
+    const big = blk: {
+        var b: [20000]u8 = undefined;
+        for (&b, 0..) |*x, i| x.* = @truncate(i *% 7 +% i / 251);
+        break :blk b;
+    };
+    try s.q("BEGIN");
+    try w.print("LO\tcreate\t424242\t0\t0\t-\n", .{});
+    try w.print("LO\topen\t$\t{d}\t0\t-\n", .{rw});
+    try w.print("LO\twrite\t@\t0\t0\t{x}\n", .{"hello, large object"});
+    try w.writeAll("LO\ttell\t@\t0\t0\nLO\ttell64\t@\t0\t0\n");
+    try w.writeAll("LO\tlseek\t@\t7\t0\nLO\tread\t@\t5\t0\n");
+    try w.writeAll("LO\tlseek\t@\t-6\t1\nLO\tread\t@\t100\t0\n");
+    try w.writeAll("LO\tlseek64\t@\t-3\t2\nLO\tread\t@\t100\t0\nLO\tread\t@\t100\t0\n");
+    try w.writeAll("LO\ttruncate\t@\t5\t0\nLO\tlseek\t@\t0\t0\nLO\tread\t@\t100\t0\n");
+    try w.writeAll("LO\ttruncate64\t@\t9\t0\nLO\tlseek64\t@\t0\t0\nLO\tread\t@\t0\t0\nLO\tread\t@\t100\t0\n");
+    try w.writeAll("LO\tlseek\t@\t-1\t0\n"); // a negative offset: an error
+    try s.q("ROLLBACK");
+    try s.q("BEGIN");
+    try w.print("LO\tcreate\t424242\t0\t0\t-\n", .{});
+    try w.print("LO\topen\t$\t{d}\t0\t-\n", .{0x40000});
+    try w.writeAll("LO\tclose\t@\t0\t0\n");
+    try w.writeAll("LO\tclose\t@\t0\t0\n"); // closed already
+    try s.q("ROLLBACK");
+    try s.q("BEGIN");
+    try w.print("LO\tcreate\t424242\t0\t0\t-\n", .{});
+    try w.print("LO\topen\t$\t{d}\t0\t-\n", .{0x40000});
+    try w.print("LO\twrite\t@\t0\t0\t{x}\n", .{"read-only"}); // not opened for writing
+    try w.writeAll("LO\tread\t@\t5\t0\n"); // the transaction is aborted
+    try s.q("ROLLBACK");
+    // Outside a transaction a descriptor ends with its statement.
+    try w.print("LO\tcreate\t424242\t0\t0\t-\n", .{});
+    try w.print("LO\topen\t424242\t{d}\t0\t-\n", .{0x40000});
+    try w.writeAll("LO\tread\t@\t5\t0\n");
+    try w.writeAll("LO\tunlink\t424242\t0\t0\nLO\tunlink\t424242\t0\t0\n");
+    try w.print("LO\topen\t424242\t{d}\t0\t-\n", .{0x40000}); // gone
+    try s.q("BEGIN");
+    try w.writeAll("LO\tcreat\t0\t0\t0\nLO\tunlink\t$\t0\t0\n");
+    try w.print("LO\timport\t0\t0\t0\t{x}\n", .{&big});
+    try w.writeAll("LO\texport\t$\t0\t0\n");
+    try w.print("LO\timport_oid\t424243\t0\t0\t{x}\n", .{"small"});
+    try w.writeAll("LO\texport\t424243\t0\t0\n");
+    try w.print("LO\timport\t0\t0\t0\t-\n", .{}); // empty
+    try w.writeAll("LO\texport\t$\t0\t0\n");
+    try w.writeAll("LO\texport\t1\t0\t0\n"); // no such object
+    try s.q("ROLLBACK");
+    try s.q("BEGIN");
+    try w.print("LO\timport_oid\t424243\t0\t0\t{x}\n", .{"x"});
+    try w.print("LO\timport_oid\t424243\t0\t0\t{x}\n", .{"y"}); // exists already
+    try s.q("ROLLBACK");
+}
+
 fn copyScript(s: anytype) !void {
     const w = s.w;
     try s.q("CREATE TEMP TABLE pgq_copy (a int, b text)");
@@ -2118,8 +2187,14 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
     var notices: OurNotices = .{ .a = a };
     var conn: ?*pg.conn.Conn = null;
     defer if (conn) |c| c.close();
+    var lo_state: script.LoState = .{};
     for (ops) |op| {
         notices.list.clearRetainingCapacity();
+        if (op == .large_object) {
+            try oursLo(a, conn.?, op.large_object, &lo_state, out);
+            try oursTrailer(a, gpa, conn.?, &notices, false, out);
+            continue;
+        }
         // The calls libpq answers with 1 or 0 print OK or FAIL.
         const done: ?anyerror!void = switch (op) {
             .send => |req| sendRequest(a, conn.?, req.*),
@@ -2872,6 +2947,7 @@ fn apiCheck(gpa: std.mem.Allocator, io: std.Io, info: []const u8) !struct { usiz
         }
     }
     try copyApiCheck(a, c, &n, &bad, Pair);
+    try loApiCheck(a, c, &n, &bad, Pair);
     return .{ n, bad };
 }
 
@@ -3253,4 +3329,105 @@ fn encodingStep(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
         ok = false;
     }
     return ok;
+}
+
+/// One LO operation through `pg.libpq.lo…`.
+fn oursLo(a: std.mem.Allocator, c: *pg.conn.Conn, op: anytype, st: *script.LoState, out: *std.Io.Writer) !void {
+    const L = pg.libpq;
+    const x = op.args;
+    const fd: i32 = @intCast(st.arg(x[0]));
+    var data: ?[]const u8 = null;
+    const result: i64 = switch (op.func) {
+        .open => blk: {
+            const r = try L.loOpen(c, @intCast(st.arg(x[0])), @intCast(x[1]));
+            if (r >= 0) st.fd = r;
+            break :blk r;
+        },
+        .close => try L.loClose(c, fd),
+        .read => blk: {
+            const buf = try a.alloc(u8, @intCast(x[1]));
+            const r = try L.loRead(c, fd, buf);
+            if (r >= 0) data = buf[0..@intCast(r)];
+            break :blk r;
+        },
+        .write => try L.loWrite(c, fd, op.data),
+        .lseek => try L.loLseek(c, fd, @intCast(x[1]), @intCast(x[2])),
+        .lseek64 => try L.loLseek64(c, fd, x[1], @intCast(x[2])),
+        .creat => blk: {
+            const r = try L.loCreat(c, @intCast(x[0]));
+            if (r != 0) st.oid = r;
+            break :blk r;
+        },
+        .create => blk: {
+            const r = try L.loCreate(c, @intCast(st.arg(x[0])));
+            if (r != 0) st.oid = r;
+            break :blk r;
+        },
+        .tell => try L.loTell(c, fd),
+        .tell64 => try L.loTell64(c, fd),
+        .truncate => try L.loTruncate(c, fd, @intCast(x[1])),
+        .truncate64 => try L.loTruncate64(c, fd, x[1]),
+        .unlink => try L.loUnlink(c, @intCast(st.arg(x[0]))),
+        .import, .import_oid => blk: {
+            var r: std.Io.Reader = .fixed(op.data);
+            const got = try L.loImport(c, &r, if (op.func == .import) 0 else @intCast(st.arg(x[0])));
+            if (got != 0) st.oid = got;
+            break :blk got;
+        },
+        .@"export" => blk: {
+            var aw: std.Io.Writer.Allocating = .init(a);
+            const r = try L.loExport(c, @intCast(st.arg(x[0])), &aw.writer);
+            if (r == 1) data = aw.written();
+            break :blk r;
+        },
+    };
+    try script.loSummary(out, op.func, result, data, L.errorMessage(c));
+}
+
+/// Large objects through the query API (`pg.largeobject`) against the same
+/// objects read through libpq's shape (`libpq.loExport`, proven against
+/// libpq by the query differential).
+fn loApiCheck(a: std.mem.Allocator, c: *pg.conn.Conn, n: *usize, bad: *usize, comptime Pair: type) !void {
+    const lo = pg.largeobject;
+    const data = try a.alloc(u8, 3 * lo.max_chunk / 2 + 17);
+    for (data, 0..) |*x, i| x.* = @truncate(i *% 131 +% i / 509);
+    // Outside a transaction: refused before anything is sent.
+    Pair.check("lo open outside a transaction", "NotInTransaction", if (lo.open(c, 1, .{})) |_| "opened" else |e| @errorName(e), n, bad);
+    _ = try c.exec("BEGIN", .{});
+    const oid = try lo.create(c, 0);
+    {
+        var obj = try lo.open(c, oid, .{ .write = true });
+        var wbuf: [4096]u8 = undefined;
+        var wr = obj.writer(&wbuf);
+        try wr.interface.writeAll(data);
+        try wr.interface.flush();
+        const end = try obj.tell();
+        Pair.check("lo tell after the writes", try std.fmt.allocPrint(a, "{d}", .{data.len}), try std.fmt.allocPrint(a, "{d}", .{end}), n, bad);
+        _ = try obj.seek(10, .start);
+        var rbuf: [1000]u8 = undefined;
+        var rd = obj.reader(&rbuf);
+        const back = try rd.interface.allocRemaining(a, .unlimited);
+        Pair.check("lo read back from 10", try std.fmt.allocPrint(a, "{x}", .{data[10..]}), try std.fmt.allocPrint(a, "{x}", .{back}), n, bad);
+        try obj.truncate(100);
+        _ = try obj.seek(-4, .end);
+        var tail: [10]u8 = undefined;
+        const got = try obj.read(&tail);
+        Pair.check("lo truncated, read near the end", try std.fmt.allocPrint(a, "{x}", .{data[96..100]}), try std.fmt.allocPrint(a, "{x}", .{tail[0..got]}), n, bad);
+        try obj.close();
+    }
+    // The same object through libpq's shape.
+    var aw: std.Io.Writer.Allocating = .init(a);
+    _ = try pg.libpq.loExport(c, oid, &aw.writer);
+    Pair.check("lo libpq export of the API's object", try std.fmt.allocPrint(a, "{x}", .{data[0..100]}), try std.fmt.allocPrint(a, "{x}", .{aw.written()}), n, bad);
+    // import / exportTo round trip, then unlink.
+    var r: std.Io.Reader = .fixed(data);
+    const oid2 = try lo.import(c, &r, 0);
+    var aw2: std.Io.Writer.Allocating = .init(a);
+    try lo.exportTo(c, oid2, &aw2.writer);
+    Pair.check("lo import / exportTo", try std.fmt.allocPrint(a, "{d}", .{data.len}), try std.fmt.allocPrint(a, "{d}", .{if (std.mem.eql(u8, data, aw2.written())) aw2.written().len else 0}), n, bad);
+    try lo.unlink(c, oid2);
+    // A missing object: the server's error, the connection goes on.
+    const missing = if (lo.open(c, oid2, .{})) |_| "opened" else |e| @errorName(e);
+    Pair.check("lo open of an unlinked object", "ServerError 42704", try std.fmt.allocPrint(a, "{s} {s}", .{ missing, if (c.serverError()) |se| se.field('C') orelse "" else "" }), n, bad);
+    _ = try c.exec("ROLLBACK", .{});
 }

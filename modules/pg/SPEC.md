@@ -480,6 +480,18 @@ path for code ported from libpq; `Conn` itself has only this API (owner, 2026-12
   (and never `8D 20`, the pair libpq writes in place of an invalid character), EUC_CN and EUC_KR
   never take a 0x8E/0x8F lead, EUC_JP's SS2 takes only half-width katakana (A1–DF).
   MULE_INTERNAL (libpq's number 7) is gone from the pinned release.
+- **Large objects** (P2.3c; the field: pgx's LargeObjects, which needs a transaction). Over
+  the server's SQL functions (`lo_open`, `loread`, `lowrite`, `lo_lseek64`, `lo_tell64`,
+  `lo_truncate64`, `lo_close`, `lo_create`, `lo_unlink`), each one extended-protocol round
+  trip with binary arguments and results — libpq makes the same one round trip over the
+  fast-path interface (PQfn), which is not provided. `largeobject.create(c, oid)` (0: the
+  server chooses), `unlink`, `open(c, oid, .{ .read, .write })` → `LargeObject` (`read`,
+  `write`, `seek`, `tell`, `truncate`, `close`, and `reader(buf)` / `writer(buf)` as
+  `std.Io.Reader` / `std.Io.Writer`, each read or write at most `max_chunk`, 1 MiB, per round
+  trip), `import(c, reader, oid)` and `exportTo(c, oid, writer)`. A descriptor lives only
+  inside a transaction: `open`, `import` and `exportTo` outside one are `NotInTransaction`
+  before anything is sent. A read answered with more bytes than asked for is
+  `ProtocolViolation` (CVE-2026-6477's class), the reply drained.
 
 **libpq's API shape** (`pg.libpq`: functions taking the `Conn` first, `libpq.getResult(c)`;
 over `query.Machine`: libpq's pqParseInput3 and PQgetResult rules, sans I/O). The calls named
@@ -509,6 +521,14 @@ in this part are `libpq.*`, except `nextNotification`, `waitNotification` and
   `setClientEncoding` (PQexec of `set client_encoding to '…'`; the name goes in as an escaped
   literal, where libpq pastes it as it is; "auto" is the environment's locale codeset). Before
   the server reports standard_conforming_strings, it is off, as in libpq.
+- **Large objects** (P2.3c): `loOpen`, `loClose`, `loRead`, `loWrite`, `loLseek(64)`,
+  `loCreat`, `loCreate`, `loTell(64)`, `loTruncate(64)`, `loUnlink` with libpq's results (-1,
+  or OID 0, for a failure; the server's error in `errorMessage`, which each call starts
+  afresh), each through `execParams`; libpq's client-side refusals ("argument of lo_read
+  exceeds integer range", lo_write, lo_truncate) are the same. `loImport(c, reader, oid)` and
+  `loExport(c, oid, writer)` take a reader and a writer where libpq takes a file name, with
+  libpq's sequence (creat or create, open, 8 KiB writes, close; a failed write leaves the
+  aborted transaction without a close, so the server's reason stays).
 - **A server error is a result** (`.fatal_error`, every field it sent), not a Zig error, as in
   libpq. Zig errors are for the transport and the protocol, and for arguments refused before
   any byte is buffered (an embedded NUL, too many parameters, formats that do not match the
@@ -669,7 +689,7 @@ there (0x00030002 for 3.2). `newest_version` holds that number, and the replay t
 | SASLContinue without SASL, an unknown or downgraded method | refused by the startup machine | "a server that skips authentication is refused when the caller requires a method", the SASL selection table |
 | A hostile SCRAM iteration count | capped before PBKDF2 | "hostile or malformed server-first messages are refused before any PBKDF2 work" |
 | CVE-2025-1094, CVE-2025-4207 (escaping, encoding validation) | every multibyte character checked before a literal or identifier is written; PQescapeStringConn's shape writes the encoding's invalid pair for a bad character; a GBK trail byte 0x5c/0x27 stays inside its character | "escaping follows the client encoding the server reports…", the live escape differential (64,981 buckets) |
-| CVE-2026-6477 (`lo_*`) | phase 2 (large objects) | — |
+| CVE-2026-6477 (`lo_*`) | a `loread` answer longer than asked for is refused (query API: `ProtocolViolation`; libpq's shape: -1, "server returned more data than requested") before anything is copied | "large objects: … a read answered with more than asked is a protocol violation" |
 | CVE-2022-41862 (Kerberos) | no GSS yet (the provider seam is planned) | — |
 
 ## Anchoring
@@ -828,6 +848,15 @@ differences at first capture, stable across runs.
 The asynchronous script found one more: PQnotifies (and PQisBusy) parse what is already
 received before answering, so `nextNotification` does too.
 
+Large objects (P2.3c, 2026-12-01) add 45 `LO` operations, libpq's `lo_*` (fast path) against
+`pg.libpq.lo*` (SQL functions), each printing its result, the data read and PQerrorMessage:
+write, tell, seek from the start / current / end, reads across the end and of zero bytes,
+truncate shorter and longer (zero filled), a negative seek target, a double close, a write to
+a read-only descriptor, a read in the aborted transaction, a descriptor used after its
+autocommit statement, unlink twice, lo_creat, lo_import (20,000 bytes, and empty) and
+lo_import_with_oid with lo_export (through a file in libpq's container), an OID that exists
+already, an object that does not. 630 results, 0 differences at first capture.
+
 **Waiting, live** (`waitCheck`, over TCP and over TLS with verify-full): a NOTIFY sent by a
 second session after 300 ms arrives through `waitNotification`; a wait of 200 ms with
 nothing sent returns null after 200 ms; a `pg_sleep(0.3)` query polled with `isBusy` +
@@ -848,7 +877,10 @@ P2.1 (2026-12-01) added to it: every one of those statements again in `.describe
 binds only) and `.simple` (P2.3b: with its arguments as literals, two more statements with
 values that a literal must carry — quotes, backslashes, `--`, `/*`, `$2`, a negative number
 after a minus, UTF-8 — and placeholders in a string, a dollar quote and a comment that must
-stay; 86 checks, 0 differences, `interop-pg -- --only=api`); `prepare`'s description and a run
+stay; 86 checks, 0 differences, `interop-pg -- --only=api`; P2.3c: large objects through the
+query API against libpq's shape — writes through a `std.Io.Writer` over 1.5 `max_chunk`,
+reads back through a reader, truncate, the libpq-shaped export of the same object, import /
+exportTo, `NotInTransaction`, an unlinked object's 42704 — 93 checks, 0 differences); `prepare`'s description and a run
 against PQprepare / PQdescribePrepared / PQexecPrepared; and a changed plan — 0A000 for both
 after ALTER TABLE, then the cache preparing again with the new columns. 66 checks, 0
 differences.
@@ -1246,7 +1278,7 @@ Planned, in this order (phase 1 aims at grade 3):
   - one regression test per historical libpq vulnerability class;
   - ctgrind on SCRAM.
 - **Phase 2 (grade 2):**
-  - single-row and chunked results, COPY in/out/both, replication connections, large objects;
+  - single-row and chunked results, COPY in/out/both, replication connections;
   - client-side password encryption;
   - OAuth bearer authentication;
   - the TLS key log, protocol trace;

@@ -2943,6 +2943,24 @@ pub const libpq = struct {
         return s[0 .. std.mem.indexOfScalar(u8, s, 0) orelse s.len];
     }
 
+    // Large objects (lo_*), over the server's SQL functions.
+    const lo = @import("largeobject.zig").libpq;
+    pub const loOpen = lo.loOpen;
+    pub const loClose = lo.loClose;
+    pub const loRead = lo.loRead;
+    pub const loWrite = lo.loWrite;
+    pub const loLseek = lo.loLseek;
+    pub const loLseek64 = lo.loLseek64;
+    pub const loCreat = lo.loCreat;
+    pub const loCreate = lo.loCreate;
+    pub const loTell = lo.loTell;
+    pub const loTell64 = lo.loTell64;
+    pub const loTruncate = lo.loTruncate;
+    pub const loTruncate64 = lo.loTruncate64;
+    pub const loUnlink = lo.loUnlink;
+    pub const loImport = lo.loImport;
+    pub const loExport = lo.loExport;
+
     /// PQsetErrorVerbosity: for the results that arrive from now on; the
     /// previous setting.
     pub fn setErrorVerbosity(c: *Conn, v: message.Verbosity) message.Verbosity {

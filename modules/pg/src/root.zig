@@ -81,6 +81,9 @@ pub const Encoding = encoding.Encoding;
 /// Literals, identifiers and bytea as SQL text (PQescape…), checked against
 /// the client encoding.
 pub const escape = @import("escape.zig");
+/// Large objects over the server's SQL functions, as `std.Io` readers and
+/// writers.
+pub const largeobject = @import("largeobject.zig");
 
 /// What the pinned libpq reports about itself, observed from the running
 /// library by `tools/interop.zig` (never taken from PostgreSQL's source):
@@ -114,6 +117,7 @@ test {
     _ = @import("query.zig");
     _ = @import("encoding.zig");
     _ = @import("escape.zig");
+    _ = @import("largeobject.zig");
     _ = @import("message.zig");
     _ = @import("server_error.zig");
     _ = @import("fuzz_test.zig");

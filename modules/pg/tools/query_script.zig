@@ -30,6 +30,16 @@
 //!                                            COPYEND (-1) or COPYERR (-2)
 //!     W   <ms>                               sleep (the whole reply arrives,
 //!                                            so what libpq has read is fixed)
+//!     LO  <func> <a1> <a2> <a3> <data>       a large-object call (`LoFunc`):
+//!                                            numbers, `$` for the OID the last
+//!                                            creat/create/import gave, `@` for
+//!                                            the last open's descriptor; data
+//!                                            hex or `-`. Prints `LO <result>
+//!                                            <data or -> em=<PQerrorMessage>`
+//!                                            (a new OID as `nz` or 0); import
+//!                                            and export go through a file on
+//!                                            libpq's side, a reader / writer
+//!                                            on this module's
 //!
 //! `types` and `formats` are comma lists of numbers ("-" for none),
 //! `values` a comma list of hex ("~" for NULL, "-" for none).
@@ -60,7 +70,35 @@ pub const Op = union(enum) {
     put_copy_data: []const u8,
     put_copy_end: ?[]const u8,
     get_copy_data: bool,
+    large_object: struct { func: LoFunc, args: [3]i64, data: []const u8 },
 };
+
+pub const LoFunc = enum { open, close, read, write, lseek, lseek64, creat, create, tell, tell64, truncate, truncate64, unlink, import, import_oid, @"export" };
+
+/// `$` and `@` in an LO operation's arguments.
+pub const last_oid = std.math.minInt(i64);
+pub const last_fd = std.math.minInt(i64) + 1;
+
+/// The registers an LO script keeps; `arg` resolves `$` and `@`.
+pub const LoState = struct {
+    oid: u32 = 0,
+    fd: i32 = -1,
+
+    pub fn arg(s: LoState, v: i64) i64 {
+        return if (v == last_oid) s.oid else if (v == last_fd) s.fd else v;
+    }
+};
+
+/// The LO operation's summary line (before the trailer).
+pub fn loSummary(w: *std.Io.Writer, func: LoFunc, result: i64, data: ?[]const u8, conn_error: []const u8) !void {
+    try w.writeAll("LO ");
+    switch (func) {
+        .creat, .import => try w.writeAll(if (result == 0) "0" else "nz"),
+        else => try w.print("{d}", .{result}),
+    }
+    if (data) |d| try w.print(" {x}", .{d}) else try w.writeAll(" -");
+    try w.print(" em={x}", .{conn_error});
+}
 
 const simple_ops = [_]struct { []const u8, Op }{
     .{ "G", .get_result },
@@ -92,6 +130,16 @@ fn parseLine(a: std.mem.Allocator, line: []const u8) !Op {
     if (std.mem.eql(u8, kind, "PN")) {
         const m = f.next().?;
         return .{ .put_copy_end = if (std.mem.eql(u8, m, "-")) null else try unhex(a, m) };
+    }
+    if (std.mem.eql(u8, kind, "LO")) {
+        const func = std.meta.stringToEnum(LoFunc, f.next().?) orelse return error.UnknownOperation;
+        var args: [3]i64 = undefined;
+        for (&args) |*x| {
+            const t = f.next().?;
+            x.* = if (std.mem.eql(u8, t, "$")) last_oid else if (std.mem.eql(u8, t, "@")) last_fd else try std.fmt.parseInt(i64, t, 10);
+        }
+        const d = f.next() orelse "-";
+        return .{ .large_object = .{ .func = func, .args = args, .data = if (std.mem.eql(u8, d, "-")) "" else try unhex(a, d) } };
     }
     if (std.mem.eql(u8, kind, "GD")) return .{ .get_copy_data = std.mem.eql(u8, f.next().?, "1") };
     if (std.mem.eql(u8, kind, "V")) return .{ .error_settings = .{ .verbosity = try std.fmt.parseInt(u2, f.next().?, 10), .context = try std.fmt.parseInt(u2, f.next().?, 10) } };

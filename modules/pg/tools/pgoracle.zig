@@ -551,8 +551,14 @@ fn execScript(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, path: []cons
     var conn: ?*PGconn = null;
     defer if (conn) |c| l.finish(c);
     var notices: Notices = .{ .gpa = a, .l = &l };
+    var lo_state: script.LoState = .{};
     for (ops) |op| {
         notices.list.clearRetainingCapacity();
+        if (op == .large_object) {
+            try loCall(io, a, lib, &l, conn, op.large_object, &lo_state, out);
+            try trailer(a, &l, conn, &notices, false, out);
+            continue;
+        }
         // The calls that answer 1 or 0 print OK or FAIL instead of a result.
         const done: ?c_int = switch (op) {
             .send => |req| try sendRequest(a, &l, conn, req.*),
@@ -880,4 +886,61 @@ fn escapeDigests(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, dump: ?[4
         try corpus.digestAll(out, name, &corpus.Func.text, multibyte, &e);
     }
     if (dump == null) try corpus.digestAll(out, "-", &corpus.Func.bytea, false, &e);
+}
+
+/// One LO operation through libpq's lo_* (import and export through a file
+/// in the container's /tmp).
+fn loCall(io: std.Io, a: std.mem.Allocator, lib: *std.DynLib, l: *const Lq, conn: ?*PGconn, op: anytype, st: *script.LoState, out: *std.Io.Writer) !void {
+    const C = ?*PGconn;
+    const x = op.args;
+    const fd: c_int = @intCast(st.arg(x[0]));
+    var data: ?[]const u8 = null;
+    const result: i64 = switch (op.func) {
+        .open => blk: {
+            const f = lib.lookup(*const fn (C, u32, c_int) callconv(.c) c_int, "lo_open") orelse return error.Missing;
+            const r = f(conn, @intCast(st.arg(x[0])), @intCast(x[1]));
+            if (r >= 0) st.fd = r;
+            break :blk r;
+        },
+        .close => (lib.lookup(*const fn (C, c_int) callconv(.c) c_int, "lo_close") orelse return error.Missing)(conn, fd),
+        .read => blk: {
+            const buf = try a.alloc(u8, @intCast(x[1]));
+            const r = (lib.lookup(*const fn (C, c_int, [*]u8, usize) callconv(.c) c_int, "lo_read") orelse return error.Missing)(conn, fd, buf.ptr, buf.len);
+            if (r >= 0) data = buf[0..@intCast(r)];
+            break :blk r;
+        },
+        .write => (lib.lookup(*const fn (C, c_int, [*]const u8, usize) callconv(.c) c_int, "lo_write") orelse return error.Missing)(conn, fd, op.data.ptr, op.data.len),
+        .lseek => (lib.lookup(*const fn (C, c_int, c_int, c_int) callconv(.c) c_int, "lo_lseek") orelse return error.Missing)(conn, fd, @intCast(x[1]), @intCast(x[2])),
+        .lseek64 => (lib.lookup(*const fn (C, c_int, i64, c_int) callconv(.c) i64, "lo_lseek64") orelse return error.Missing)(conn, fd, x[1], @intCast(x[2])),
+        .creat => blk: {
+            const r = (lib.lookup(*const fn (C, c_int) callconv(.c) u32, "lo_creat") orelse return error.Missing)(conn, @intCast(x[0]));
+            if (r != 0) st.oid = r;
+            break :blk r;
+        },
+        .create => blk: {
+            const r = (lib.lookup(*const fn (C, u32) callconv(.c) u32, "lo_create") orelse return error.Missing)(conn, @intCast(st.arg(x[0])));
+            if (r != 0) st.oid = r;
+            break :blk r;
+        },
+        .tell => (lib.lookup(*const fn (C, c_int) callconv(.c) c_int, "lo_tell") orelse return error.Missing)(conn, fd),
+        .tell64 => (lib.lookup(*const fn (C, c_int) callconv(.c) i64, "lo_tell64") orelse return error.Missing)(conn, fd),
+        .truncate => (lib.lookup(*const fn (C, c_int, usize) callconv(.c) c_int, "lo_truncate") orelse return error.Missing)(conn, fd, @intCast(x[1])),
+        .truncate64 => (lib.lookup(*const fn (C, c_int, i64) callconv(.c) c_int, "lo_truncate64") orelse return error.Missing)(conn, fd, x[1]),
+        .unlink => (lib.lookup(*const fn (C, u32) callconv(.c) c_int, "lo_unlink") orelse return error.Missing)(conn, @intCast(st.arg(x[0]))),
+        .import, .import_oid => blk: {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "/tmp/lo_in", .data = op.data });
+            const r = if (op.func == .import)
+                (lib.lookup(*const fn (C, [*:0]const u8) callconv(.c) u32, "lo_import") orelse return error.Missing)(conn, "/tmp/lo_in")
+            else
+                (lib.lookup(*const fn (C, [*:0]const u8, u32) callconv(.c) u32, "lo_import_with_oid") orelse return error.Missing)(conn, "/tmp/lo_in", @intCast(st.arg(x[0])));
+            if (r != 0) st.oid = r;
+            break :blk r;
+        },
+        .@"export" => blk: {
+            const r = (lib.lookup(*const fn (C, u32, [*:0]const u8) callconv(.c) c_int, "lo_export") orelse return error.Missing)(conn, @intCast(st.arg(x[0])), "/tmp/lo_out");
+            if (r == 1) data = try std.Io.Dir.cwd().readFileAlloc(io, "/tmp/lo_out", a, .limited(64 << 20));
+            break :blk r;
+        },
+    };
+    try script.loSummary(out, op.func, result, data, if (l.errmsg(conn)) |m| std.mem.span(m) else "");
 }
