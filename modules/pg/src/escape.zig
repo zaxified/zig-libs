@@ -455,3 +455,57 @@ test "interpolate refuses what the server would not take as parameters" {
     try testing.expectError(error.ContainsNul, interp(.utf8, true, "SELECT $1", &.{"a\x00"}));
     try testing.expectError(error.InvalidMultibyteCharacter, interp(.utf8, true, "SELECT $1", &.{"\xff"}));
 }
+
+test "character lengths and validity match libpq's recorded maps (interop-pg --only=encodings --capture)" {
+    const rules = @embedFile("testdata/encoding_rules_libpq.txt");
+    const map3 = [_]u8{
+        0x00, 0x01, 0x20, 0x22, 0x27, 0x30, 0x39, 0x3a, 0x3f, 0x40,
+        0x41, 0x5c, 0x7e, 0x7f, 0x80, 0x81, 0x8d, 0x8e, 0x8f, 0x90,
+        0x9f, 0xa0, 0xa1, 0xa2, 0xbf, 0xc0, 0xc1, 0xc2, 0xdf, 0xe0,
+        0xef, 0xf0, 0xf4, 0xf5, 0xf7, 0xf8, 0xfc, 0xfd, 0xfe, 0xff,
+    };
+    const map4 = [_]u8{ 0x27, 0x30, 0x39, 0x3a, 0x7f, 0x80, 0x8f, 0x90, 0xa0, 0xa1, 0xa7, 0xa8, 0xbf, 0xc0, 0xfe, 0xff };
+    var checked: usize = 0;
+    var lines = std.mem.splitScalar(u8, rules, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var f = std.mem.splitScalar(u8, line, ' ');
+        const kind = f.next().?;
+        const enc = Encoding.fromName(f.next().?).?;
+        const byte = try std.fmt.parseInt(u8, f.next().?, 16);
+        const data = f.next().?;
+        if (std.mem.eql(u8, kind, "m")) {
+            for (0..256) |b0| {
+                const want = try std.fmt.charToDigit(data[b0], 16);
+                try testing.expectEqual(@as(u3, @intCast(want)), enc.charLength(&.{ @intCast(b0), byte, 0xa1, 0xa1 }));
+            }
+            continue;
+        }
+        var input: [4]u8 = .{ byte, 0, 0, 0 };
+        var k: usize = 0;
+        const n: usize = kind[1] - '0';
+        const total: usize = switch (n) {
+            2 => 256,
+            3 => map3.len * map3.len,
+            else => map4.len * map4.len * map4.len,
+        };
+        while (k < total) : (k += 1) {
+            switch (n) {
+                2 => input[1] = @intCast(k),
+                3 => input[1..3].* = .{ map3[k / map3.len], map3[k % map3.len] },
+                else => input[1..4].* = .{ map4[k / 256], map4[k / 16 % 16], map4[k % 16] },
+            }
+            const want = !std.mem.eql(u8, data, "-") and (try std.fmt.charToDigit(data[k / 4], 16)) >> @intCast(k % 4) & 1 == 1;
+            var buf: [16]u8 = undefined;
+            var w: Writer = .fixed(&buf);
+            const problem = try string(&w, enc, true, input[0..n]);
+            const got = problem == null and std.mem.eql(u8, w.buffered(), input[0..n]);
+            if (got != want) {
+                std.debug.print("{t} {x}: libpq {}, ours {}\n", .{ enc, input[0..n], want, got });
+                return error.TestUnexpectedResult;
+            }
+            checked += 1;
+        }
+    }
+    try testing.expect(checked > 100_000);
+}

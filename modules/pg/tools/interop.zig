@@ -87,6 +87,8 @@ const target_verdicts = "modules/pg/src/testdata/target_libpq.txt";
 /// SHA-256 and line count of libpq's encoding facts and escape digests (the
 /// outputs themselves are megabytes; the step compares them live).
 const encoding_verdicts = "modules/pg/src/testdata/encoding_libpq.txt";
+/// libpq's character lengths and validity maps (`enc_corpus.validityAll`).
+const encoding_rules = "modules/pg/src/testdata/encoding_rules_libpq.txt";
 
 const Auth = enum {
     trust,
@@ -3151,6 +3153,11 @@ const OurEscaper = struct {
     buf: std.ArrayList(u8) = .empty,
     msg: std.ArrayList(u8) = .empty,
     held: ?[]u8 = null,
+    enc_id: i32 = 0,
+
+    pub fn mblen(e: *OurEscaper, s: []const u8) usize {
+        return @intCast(pg.libpq.mblen(s, e.enc_id));
+    }
 
     fn setStd(e: *OurEscaper, on: bool) !void {
         var r = try pg.libpq.exec(e.c, if (on) "SET standard_conforming_strings = on" else "SET standard_conforming_strings = off");
@@ -3246,6 +3253,10 @@ fn oursEscapeDigests(gpa: std.mem.Allocator, io: std.Io, dump: ?[4][]const u8, w
             return enc.dumpBucket(w, std.meta.stringToEnum(enc.Func, d[1]).?, std.meta.stringToEnum(enc.Part, d[2]).?, try std.fmt.parseInt(u8, d[3], 10), &e);
         }
         try enc.digestAll(w, name, &enc.Func.text, multibyte, &e);
+        if (multibyte and id <= enc.max_encoding_id) {
+            e.enc_id = id;
+            try enc.validityAll(w, name, &e);
+        }
     }
     if (dump == null) try enc.digestAll(w, "-", &enc.Func.bytea, false, &e);
 }
@@ -3310,6 +3321,27 @@ fn encodingStep(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Envi
         _ = try compareLines(a, label, t, o.written(), null);
     }
 
+    // libpq's character lengths and validity maps, for the hermetic test
+    // in encoding.zig.
+    {
+        var rules: std.Io.Writer.Allocating = .init(a);
+        var it = std.mem.splitScalar(u8, theirs_esc, '\n');
+        while (it.next()) |line| if (std.mem.startsWith(u8, line, "m ") or std.mem.startsWith(u8, line, "v")) {
+            try rules.writer.print("{s}\n", .{line});
+        };
+        if (capture) {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = encoding_rules, .data = rules.written() });
+            std.debug.print("interop-pg: wrote {s}\n", .{encoding_rules});
+        } else if (std.Io.Dir.cwd().readFileAlloc(io, encoding_rules, a, .limited(4 << 20))) |committed| {
+            if (!std.mem.eql(u8, committed, rules.written())) {
+                std.debug.print("FAIL: {s} differs from libpq's live maps — run with --capture and review\n", .{encoding_rules});
+                ok = false;
+            }
+        } else |e| {
+            std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ encoding_rules, @errorName(e) });
+            ok = false;
+        }
+    }
     var rec: std.Io.Writer.Allocating = .init(a);
     for ([_][]const u8{ theirs_info, theirs_esc }, [_][]const u8{ "encinfo", "escape" }) |text, name| {
         var h: [32]u8 = undefined;

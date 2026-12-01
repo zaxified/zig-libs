@@ -756,6 +756,13 @@ const Escaper = struct {
     set_std: *const fn (*Escaper, bool) anyerror!void,
     buf: std.ArrayList(u8) = .empty,
     msg: std.ArrayList(u8) = .empty,
+    pq_mblen: ?*const fn ([*:0]const u8, c_int) callconv(.c) c_int = null,
+    enc_id: c_int = 0,
+
+    /// PQmblen in the current encoding; `s` ends with a NUL.
+    pub fn mblen(e: *Escaper, s: []const u8) usize {
+        return @intCast(e.pq_mblen.?(@ptrCast(s.ptr), e.enc_id));
+    }
 
     fn keepMessage(e: *Escaper) ![]const u8 {
         e.msg.clearRetainingCapacity();
@@ -884,6 +891,11 @@ fn escapeDigests(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, dump: ?[4
             return;
         }
         try corpus.digestAll(out, name, &corpus.Func.text, multibyte, &e);
+        if (multibyte and id <= corpus.max_encoding_id) {
+            e.pq_mblen = mblen;
+            e.enc_id = id;
+            try corpus.validityAll(out, name, &e);
+        }
     }
     if (dump == null) try corpus.digestAll(out, "-", &corpus.Func.bytea, false, &e);
 }

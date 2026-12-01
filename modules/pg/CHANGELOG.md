@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — Tests (P2.3d): libpq's character lengths and validity maps recorded by
+  `interop-pg -- --only=encodings --capture` (`src/testdata/encoding_rules_libpq.txt`: PQmblen
+  per lead, which two-, three- and four-byte sequences PQescapeStringConn passes, 13 multibyte
+  encodings) and checked hermetically against `Encoding` and `escape.string`.
+
 - **2026-12-01** — Tests (P2.3d): fuzz harness `pg-escape` — literals and identifiers decode
   back to their text and lex as one token, PQescapeStringConn's output (invalid characters
   included) never ends its string early, bytea round-trips, `interpolate` over SQL generated

@@ -399,3 +399,82 @@ pub const FakeServer = struct {
 /// encoding libpq numbers (by `encodingToChar`), then a name neither side
 /// knows, which libpq keeps as its number -1.
 pub const unknown_encoding = "NO_SUCH_ENCODING";
+
+/// Third and fourth bytes of the recorded validity maps.
+pub const map3 = boundary;
+pub const map4 = [_]u8{ 0x27, 0x30, 0x39, 0x3a, 0x7f, 0x80, 0x8f, 0x90, 0xa0, 0xa1, 0xa7, 0xa8, 0xbf, 0xc0, 0xfe, 0xff };
+/// GB18030's four-byte leads in the map (its 126 are alike).
+pub const gb18030_leads4 = [_]u8{ 0x81, 0x82, 0x90, 0xa0, 0xe3, 0xfe };
+
+/// The recorded facts a hermetic test checks the encoding rules against,
+/// for one multibyte encoding: `m <enc> <b1> <lengths>` (PQmblen of every
+/// lead with that second byte, one hex digit each), and for every lead
+/// whose characters are 2, 3 or 4 bytes long `v<n> <enc> <lead> <bitmap>`:
+/// which sequences PQescapeStringConn passes through unchanged and without
+/// an error (bit k of the map = the k-th input: every second byte for
+/// two-byte leads, `map3` × `map3` for three, `map4`³ for four; `-` when
+/// none is valid). `escaper.escape(.string_std, input)` and
+/// `escaper.mblen(s)` answer.
+pub fn validityAll(w: *std.Io.Writer, enc_name: []const u8, escaper: anytype) !void {
+    for ([_]u8{ 0xa1, '5' }) |b1| {
+        try w.print("m {s} {x:0>2} ", .{ enc_name, b1 });
+        for (0..256) |b0| try w.print("{x}", .{escaper.mblen(&.{ @intCast(b0), b1, 0xa1, 0xa1, 0 })});
+        try w.writeByte('\n');
+    }
+    var input: [4]u8 = undefined;
+    for (0x80..0x100) |lead| {
+        input[0] = @intCast(lead);
+        const len = escaper.mblen(&.{ input[0], 0xa1, 0xa1, 0xa1, 0 });
+        const four_gb = std.mem.eql(u8, enc_name, "GB18030");
+        if (len < 2 and !(four_gb and std.mem.indexOfScalar(u8, &gb18030_leads4, input[0]) != null)) continue;
+        var bits: std.ArrayList(u8) = .empty;
+        defer bits.deinit(std.heap.page_allocator);
+        const V = struct {
+            fn valid(e: @TypeOf(escaper), in: []const u8) !bool {
+                const o = try e.escape(.string_std, in);
+                return !o.failed and o.out != null and std.mem.eql(u8, o.out.?, in);
+            }
+        };
+        var kind: u8 = 0;
+        if (len == 2) {
+            kind = '2';
+            for (0..256) |b1| {
+                input[1] = @intCast(b1);
+                try bits.append(std.heap.page_allocator, @intFromBool(try V.valid(escaper, input[0..2])));
+            }
+        } else if (len == 3) {
+            kind = '3';
+            for (map3) |b1| for (map3) |b2| {
+                input[1] = b1;
+                input[2] = b2;
+                try bits.append(std.heap.page_allocator, @intFromBool(try V.valid(escaper, input[0..3])));
+            };
+        }
+        if (len == 4 or four_gb) {
+            if (four_gb and std.mem.indexOfScalar(u8, &gb18030_leads4, input[0]) == null) {} else {
+                if (kind != 0) try writeMap(w, kind, enc_name, input[0], bits.items);
+                bits.clearRetainingCapacity();
+                kind = '4';
+                for (map4) |b1| for (map4) |b2| for (map4) |b3| {
+                    input[1..4].* = .{ b1, b2, b3 };
+                    try bits.append(std.heap.page_allocator, @intFromBool(try V.valid(escaper, input[0..4])));
+                };
+            }
+        }
+        if (kind != 0) try writeMap(w, kind, enc_name, input[0], bits.items);
+    }
+}
+
+fn writeMap(w: *std.Io.Writer, kind: u8, enc_name: []const u8, lead: u8, bits: []const u8) !void {
+    try w.print("v{c} {s} {x:0>2} ", .{ kind, enc_name, lead });
+    if (std.mem.indexOfScalar(u8, bits, 1) == null) return w.writeAll("-\n");
+    var i: usize = 0;
+    while (i < bits.len) : (i += 4) {
+        var nib: u8 = 0;
+        for (0..4) |k| if (i + k < bits.len and bits[i + k] == 1) {
+            nib |= @as(u8, 1) << @intCast(k);
+        };
+        try w.print("{x}", .{nib});
+    }
+    try w.writeByte('\n');
+}
