@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — Verification (P2.0h): delta mutation run over the P2.0 code, 566 killed and 104
+  equivalent or unobservable of 670, 0 open (SPEC § Verification); card cumulative 1892/2079.
+
 - **2026-12-01** — **FIX (P2.0h, found by the delta mutation wave):** `connect` freed the
   connection twice when memory ran out while copying the configuration after connecting (its
   error path closed the connection and then ran the setup's own cleanup). The copy is now

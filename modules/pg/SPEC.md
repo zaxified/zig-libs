@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-11-30 · mutation 2026-11-30 (1326/1409, 83 eq) · src a1f94563e05d06cb
+**Audit:** review 2026-11-30 · mutation 2026-12-01 (1892/2079, 187 eq) · src 1c521f5c4ab86a55
 
 **Hardening:** fuzz 2026-12-01 (`pg-api`, the query API over an in-memory transport: `query`/`exec`/`simpleQuery`/`batch`, rows read whole, in part (D3 drain) or collected, batches abandoned midway, generated reply streams damaged or with a well-formed row one column too wide; oracle: the genuine stream gives every operation its planned outcome, a broken connection answers every later call `ConnectionBroken`; 800,000 runs, 8 jobs, 54 s, clean; `pg-replies` 1,600,000 runs again after `stream_rows`, clean; planted mutants: a drain that stops at the first null and a missing row-width check, both found — each only after the harness gained what it lacked, an abandoned batch and a wide row) · fuzz 2026-11-30 (deterministic driver, PG_FUZZ: `pg-startup` 160,000 runs over the recorded cleartext, MD5 and SCRAM sessions, damaged — a SCRAM session gets in only with every authentication message intact; `pg-replies` 1,600,000 runs of generated reply streams for random commands, one at a time and pipelined, damaged or a message dropped — the genuine stream answers every command with its results; `pg-conninfo` 1,600,000 connection strings with damaged password and service files; `pg-message` 1,600,000 error texts; reach 100 %, every outcome label hit; 8 jobs, 37 s, clean. The first runs found the overflow of a server's absurd error position, also found by the sweep. Harness check by planted mutants: a skipped server-signature check, a sync popped by an error at the sync point, a frame length under 4, a DataRow of the wrong width, an abort that swallows the sync — all 5 found within 20,000 seeds, after two misses asked for an error at the sync point, a wrong-width row and a result-shape oracle) · ct 2026-11-30 (ctgrind: `scram` PBKDF2, keys, proof and the server-signature check with the password tainted, `md5` the MD5 response; in-file 0 for both, the proof, the MD5 response and the verdict declassified where they go on the wire or are the call's answer; found and fixed: the MD5 inner digest — password-equivalent — went through std's table hex; positive control: a branch on the verdict and std's hex add 1 and 2 contexts) · panic 2026-11-30 (independent sweep of every pub entry point: a server's position of 20+ digits overflowed the error cursor; malformed root certificates reached std's parser; an announced 1 GiB message was allocated from its header; endless ParameterStatus names, startup messages and unread NOTIFYs grew without bound, now capped (256 names, 10,000 startup messages, 65,536 NOTIFYs with the oldest dropped and counted); a password file was read once per host; a lookup with over 256 addresses deadlocked; a 65–82 kB message over TLS stalled `consumeInput`; a Bind over 2 GiB left a Parse half sent; caller-contract asserts → checked panics or totals (`Result.value` out of range is null, as PQgetvalue's NULL), a hand-made cancel token and a year-plus wait are checked)
 
@@ -930,6 +930,26 @@ a TLS 1.2-only server. The run changed the code where a survivor showed the modu
   middle of a message stops parsing; `getResult` / `exec` hand over a lost command's results first;
 - a host lookup's future leaked; a failed target check left the socket and the machine's memory;
 - the error cursor's encoding starts at SQL_ASCII; an `N` with bytes behind it is refused.
+
+**Delta mutation run (2026-12-01, P2.0, the card's entry adds it).** The code new or changed since
+the whole-module run: the query API (`Rows`, `Results`, `Batch`, `Item`, the D3 drain, the
+calls' deadlines and the interruption), the transport seam, `Config` and its hooks,
+`Diagnostic`, `ServerError`, `Complete` and the streamed rows of `query.Machine`. 670 mutants
+written against 1d9e4d5cc by two preparers (moved or renamed code with identical logic, such as
+the `libpq` namespace, kept its earlier verdicts). First pass: 386 KILLED and 22 HANG, 259
+SURVIVED (60 s per mutant). Survivors got killing tests with expected values from the protocol,
+libpq's behaviour or the documented API, then ran again four times. Final: **566 killed, 104
+equivalent or unobservable, 0 open, of 670**; one mutant went with the code it mutated (the
+`Config` copy after connecting). Equivalent: guards an earlier check already decides (the
+encoders' own prechecks, `sendStart` on a broken connection), error arms no path reaches, drains
+of an idle machine, resets overwritten before use, wait strategies that read the same bytes;
+unobservable: secret wipes, `= undefined`, a socket connect canceled while it hangs, TLS
+records at the buffer's edge under a deadline. The run found two defects, both freeing memory
+twice when an allocation fails:
+- `Rows.collect` freed its collector a second time after `Collector.finish` had consumed it
+  (`finish` now leaves the collector empty also when it fails);
+- `connect` closed the connection when copying its `Config` failed and then ran its own cleanup
+  over it again (the copy is now taken before connecting).
 
 **Review (2026-11-30, independent, logic security).** Eight classes, each with a verdict from the
 code: TLS downgrade and stripping, authentication policy, SCRAM, certificate verification,
