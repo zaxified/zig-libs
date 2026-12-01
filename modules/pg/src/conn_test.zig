@@ -3209,3 +3209,158 @@ test "a server that does not answer the cancel in time: Timeout, and the connect
     a.finish();
     b.finish();
 }
+
+test "simpleQuery's and batch's timeouts cancel the command as query's does" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var a: Fake = undefined;
+    const main_script = [_]Step{ .startup, .{ .send = trust_ok }, .{ .read = 'Q' }, .{ .sleep = 400 }, .{ .send = canceled_reply } } ++
+        extended_reads ++ [_]Step{ .{ .sleep = 400 }, .{ .send = parsed_bound ++ canceled_reply } } ++
+        extended_reads ++ [_]Step{.{ .send = set_reply }};
+    try a.start(io, &.{&main_script});
+    var b: Fake = undefined;
+    const cancel_script = [_]Step{ .cancel_request, .hangup };
+    try b.start(io, &.{ &cancel_script, &cancel_script });
+    var rd: RouteDialer = .{ .ports = &.{ a.port(), b.port() } };
+    var d: conn.Diagnostic = .{};
+    const c = try connectWith(io, "host=127.0.0.1 port=1 sslmode=disable", &d, .{ .dial = rd.dialer() });
+    {
+        var res = try c.simpleQuery("SELECT pg_sleep(60)", .{ .timeout = .fromMilliseconds(150) });
+        defer res.deinit();
+        try testing.expectError(error.Timeout, res.next());
+    }
+    {
+        var bt = try c.batch(.{ .timeout = .fromMilliseconds(150) });
+        defer bt.deinit();
+        try bt.query("SELECT pg_sleep(60)", .{});
+        try bt.sync();
+        try testing.expectError(error.Timeout, bt.next());
+    }
+    try testing.expect(!c.broken);
+    try testing.expectEqualStrings("SET", (try c.exec("SET x = 1", .{})).tag());
+    c.close();
+    a.finish();
+    b.finish();
+}
+
+test "query API: columns, rows and an error larger than the read buffer are read whole and freed" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const n = 100_000;
+    const big: [n]u8 = @splat('x');
+    const be32 = struct {
+        fn of(comptime v: u32) [4]u8 {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, v, .big);
+            return b;
+        }
+    }.of;
+    const col_fields = "\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x19" ++ "\xff\xff" ++ "\xff\xff\xff\xff" ++ "\x00\x00";
+    const big_t_head = "T" ++ be32(4 + 2 + n + 1 + col_fields.len) ++ "\x00\x01";
+    const big_d_head = "D" ++ be32(4 + 2 + 4 + n) ++ "\x00\x01" ++ be32(n);
+    const wide_d_head = "D" ++ be32(4 + 2 + 4 + n + 4) ++ "\x00\x02" ++ be32(n);
+    const err_head = "SERROR\x00VERROR\x00C22000\x00M";
+    const big_e_head = "E" ++ be32(4 + err_head.len + n + 2) ++ err_head;
+    var f: Fake = undefined;
+    const c = try withQueries(io, &f, &(extended_reads ++ [_]Step{
+        .{ .send = parsed_bound ++ big_t_head },
+        .{ .send = &big },
+        .{ .send = "\x00" ++ col_fields ++ big_d_head },
+        .{ .send = &big },
+        .{ .send = big_d_head },
+        .{ .send = &big },
+        .{ .send = msg('C', "SELECT 2\x00") ++ msg('Z', "I") },
+    } ++ extended_reads ++ [_]Step{
+        .{ .send = parsed_bound ++ big_e_head },
+        .{ .send = &big },
+        .{ .send = "\x00\x00" ++ msg('Z', "I") },
+    } ++ extended_reads ++ [_]Step{
+        .{ .send = parsed_bound ++ msg('T', rd_one_int) ++ wide_d_head },
+        .{ .send = &big },
+        .{ .send = "\xff\xff\xff\xff" },
+    }), .{});
+    {
+        var rows = try c.query("SELECT big", .{});
+        defer rows.deinit();
+        try testing.expectEqual(@as(usize, n), rows.columns()[0].name.len);
+        try testing.expectEqual(@as(usize, n), (try rows.next()).?.get(0).?.len);
+        try testing.expectEqual(@as(usize, n), (try rows.next()).?.get(0).?.len);
+        try testing.expectEqual(@as(?pg_query.Row, null), try rows.next());
+        try testing.expectEqualStrings("SELECT 2", rows.complete().?.tag());
+    }
+    try testing.expectError(error.ServerError, c.query("SELECT big_error()", .{}));
+    try testing.expectEqual(@as(usize, n), c.serverError().?.messageText().len);
+    {
+        var rows = try c.query("SELECT n", .{});
+        defer rows.deinit();
+        try testing.expectError(error.ProtocolViolation, rows.next());
+    }
+    try testing.expect(c.broken);
+    c.close();
+    finishQueries(&f);
+}
+
+const RecancelJob = struct {
+    fn run(c: *conn.Conn, io: std.Io, later: *?anyerror) conn.CallError!void {
+        const r = c.exec("SELECT pg_sleep(60)", .{});
+        later.* = if (io.sleep(.fromSeconds(3), .awake)) |_| null else |e| e;
+        _ = try r;
+    }
+};
+
+test "a canceled call re-arms the task's cancellation: its next wait is canceled too" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var a: Fake = undefined;
+    const main_script = [_]Step{ .startup, .{ .send = trust_ok } } ++ extended_reads ++
+        [_]Step{ .{ .sleep = 400 }, .{ .send = parsed_bound ++ canceled_reply } };
+    try a.start(io, &.{&main_script});
+    var b: Fake = undefined;
+    try b.start(io, &.{&.{ .cancel_request, .hangup }});
+    var rd: RouteDialer = .{ .ports = &.{ a.port(), b.port() } };
+    var d: conn.Diagnostic = .{};
+    const c = try connectWith(io, "host=127.0.0.1 port=1 sslmode=disable", &d, .{ .dial = rd.dialer() });
+    var later: ?anyerror = null;
+    var fut = try io.concurrent(RecancelJob.run, .{ c, io, &later });
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectError(error.Canceled, fut.cancel(io));
+    try testing.expectEqual(@as(?anyerror, error.Canceled), later);
+    try testing.expect(!c.broken);
+    c.close();
+    a.finish();
+    b.finish();
+}
+
+test "query API: a message over the limit and a malformed header break the connection with their own errors" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        var f: Fake = undefined;
+        const c = try withQueries(io, &f, &(extended_reads ++ [_]Step{
+            .{ .send = parsed_bound ++ msg('T', rd_one_int) ++ "D\x00\x00\x10\x00\x00\x01\x00\x00\x0f\xf6" },
+        }), .{ .max_message_len = 1000 });
+        var rows = try c.query("SELECT n", .{});
+        try testing.expectError(error.MessageTooLarge, rows.next());
+        rows.deinit();
+        try testing.expect(c.broken);
+        c.close();
+        finishQueries(&f);
+    }
+    {
+        var f: Fake = undefined;
+        const c = try withQueries(io, &f, &(extended_reads ++ [_]Step{
+            .{ .send = parsed_bound ++ msg('T', rd_one_int) ++ "D\x00\x00\x00\x02" },
+        }), .{});
+        var rows = try c.query("SELECT n", .{});
+        try testing.expectError(error.ProtocolViolation, rows.next());
+        rows.deinit();
+        try testing.expect(c.broken);
+        try testing.expectError(error.ConnectionBroken, c.exec("SELECT 1", .{}));
+        c.close();
+        finishQueries(&f);
+    }
+}
