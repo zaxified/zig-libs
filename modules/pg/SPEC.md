@@ -74,6 +74,12 @@ Built by hand the defaults are libpq's (decision D4): `localhost`, port 5432, `s
 protocol 3.0, `channel_binding=prefer`. A port keeps libpq's timing: one that is not a number
 stops the connect, one out of range skips its host, when that host is reached.
 
+**Every connect attempt is recorded** (`Diagnostic.attempts`, libpq accumulates the same as one
+text in PQerrorMessage): host, address, the server's SQLSTATE when it refused, and the verdict
+(connected, lookup failed, port out of range, unreachable, timed out, starting up (57P03),
+wrong server, rejected by `after_connect`, or failed with the error that ended the connect).
+The first 16 are kept, the rest counted (`attempts_dropped`); no allocation.
+
 **Per-connection hooks** (libpq's are process-wide, e.g. PG 18's PQsetAuthDataHook):
 - `credentials`: the password for each attempt, asked for when the attempt starts (rotating
   secrets, a vault, a cloud token), over the host's and the configuration's; the module wipes

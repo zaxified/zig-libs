@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **ADDITIVE (P2.0g):** `conn.Diagnostic` records every connect attempt (host,
+  address, SQLSTATE, verdict, the ending error), the first 16 kept, the rest counted.
+
 - **2026-12-01** — **ADDITIVE + BREAKING (unreleased API, P2.0g):** a canceled task or a call's
   timeout (`Args.timeout`, `CallOptions.timeout` of `simpleQuery` / `batch`, which now take
   options) cancels the statement at the server (CancelRequest, answer drained within

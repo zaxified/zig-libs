@@ -752,10 +752,60 @@ pub const Error = Allocator.Error || std.Io.Cancelable || error{
 pub const Diagnostic = struct {
     /// The host (index into `Config.hosts`) of the last attempt.
     host_index: ?usize = null,
+    /// Every attempt of the connect, in order (libpq accumulates them as
+    /// one text): the first `max_attempts`, then only counted.
+    attempts: [max_attempts]Attempt = undefined,
+    attempt_count: usize = 0,
+    attempts_dropped: usize = 0,
+
     /// The server's SQLSTATE and message, when the server refused.
     sqlstate: ?[5]u8 = null,
     message_buf: [256]u8 = undefined,
     message_len: usize = 0,
+
+    pub const max_attempts = 16;
+
+    /// One host, or one of its addresses, and how it went.
+    pub const Attempt = struct {
+        host_index: usize,
+        /// The address tried; null for a host skipped before connecting.
+        address: ?union(enum) { ip: net.IpAddress, unix } = null,
+        outcome: Verdict,
+        /// The server's SQLSTATE, when it refused.
+        sqlstate: ?[5]u8 = null,
+        /// What ended the connect, for `.failed`.
+        err: ?Error = null,
+
+        pub const Verdict = enum {
+            connected,
+            /// The host name did not resolve (or its socket path is too long).
+            lookup_failed,
+            /// Its port is out of range: skipped, as libpq skips it.
+            port_out_of_range,
+            /// No connection to the address (or the server closed at once).
+            unreachable_address,
+            /// `connect_timeout` passed.
+            timed_out,
+            /// "The database system is starting up" (57P03): the next host.
+            starting_up,
+            /// Not the kind of server `target_session_attrs` asks for.
+            wrong_server,
+            /// `Config.after_connect` rejected it.
+            rejected,
+            /// The connect stopped here (`err`).
+            failed,
+        };
+    };
+
+    /// The attempts recorded.
+    pub fn attemptList(d: *const Diagnostic) []const Attempt {
+        return d.attempts[0..@min(d.attempt_count, max_attempts)];
+    }
+
+    fn record(d: *Diagnostic, a: Attempt) void {
+        if (d.attempt_count < max_attempts) d.attempts[d.attempt_count] = a else d.attempts_dropped += 1;
+        d.attempt_count += 1;
+    }
 
     pub fn message(d: *const Diagnostic) []const u8 {
         return d.message_buf[0..d.message_len];
@@ -2437,27 +2487,68 @@ fn onePass(c: *Conn, cfg: *const Config, tls: *Tls, order: []const usize, target
         const h = cfg.hosts[hi];
         const port = switch (h.port) {
             .number => |n| n,
-            .invalid => return error.InvalidPort,
-            .out_of_range => continue,
+            .invalid => {
+                d.record(.{ .host_index = hi, .outcome = .failed, .err = error.InvalidPort });
+                return error.InvalidPort;
+            },
+            .out_of_range => {
+                d.record(.{ .host_index = hi, .outcome = .port_out_of_range });
+                continue;
+            },
         };
         var addrs: AddressList = .{};
-        addrs.resolve(io, h, port) catch continue;
+        addrs.resolve(io, h, port) catch {
+            d.record(.{ .host_index = hi, .outcome = .lookup_failed });
+            continue;
+        };
         if (cfg.load_balance_hosts == .random) shuffle(io, net.IpAddress, addrs.ip[0..addrs.len]);
         for (0..addrs.count()) |ai| {
             // connect_timeout bounds each address's whole attempt (every
             // reconnect for another encryption method, the target check
             // included); a timeout moves to the next address.
             const deadline: ?std.Io.Clock.Timestamp = if (timeout) |t| std.Io.Clock.Timestamp.fromNow(io, .{ .raw = t, .clock = .awake }) else null;
-            const outcome = bounded(io, deadline, attempt, .{ c, cfg, tls, hi, addrs.get(ai), target, d, Purpose.startup }) catch |e| switch (e) {
+            const addr = addrs.get(ai);
+            var rec: Diagnostic.Attempt = .{ .host_index = hi, .address = switch (addr) {
+                .ip => |ip| .{ .ip = ip },
+                .unix => .unix,
+            }, .outcome = .connected };
+            // The attempt's own server error (the last one stays in `d`).
+            const prev_sqlstate = d.sqlstate;
+            d.sqlstate = null;
+            var timed_out = false;
+            const outcome = bounded(io, deadline, attempt, .{ c, cfg, tls, hi, addr, target, d, Purpose.startup }) catch |e| switch (e) {
                 error.Timeout => blk: {
                     c.dropConnection();
                     c.freeSession();
+                    timed_out = true;
                     break :blk Outcome.next_address;
                 },
                 // A single-threaded Io: unbounded, as before.
-                error.ConcurrencyUnavailable => try attempt(c, cfg, tls, hi, addrs.get(ai), target, d, .startup),
-                else => |x| return x,
+                error.ConcurrencyUnavailable => attempt(c, cfg, tls, hi, addr, target, d, .startup) catch |x| {
+                    rec.sqlstate = d.sqlstate;
+                    rec.outcome = .failed;
+                    rec.err = x;
+                    d.record(rec);
+                    return x;
+                },
+                else => |x| {
+                    rec.sqlstate = d.sqlstate;
+                    rec.outcome = .failed;
+                    rec.err = x;
+                    d.record(rec);
+                    return x;
+                },
             };
+            rec.sqlstate = d.sqlstate;
+            if (d.sqlstate == null) d.sqlstate = prev_sqlstate;
+            rec.outcome = switch (outcome) {
+                .ready => .connected,
+                .next_address => if (timed_out) .timed_out else .unreachable_address,
+                .next_host => .starting_up,
+                .wrong_server => .wrong_server,
+                .rejected => .rejected,
+            };
+            d.record(rec);
             switch (outcome) {
                 .ready => return {},
                 .next_address => last.* = error.ConnectionFailed,

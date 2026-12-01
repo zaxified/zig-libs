@@ -363,3 +363,55 @@ test "notice and notification handlers: a typed notice, a NOTIFY handed over ins
     try testing.expectEqual(@as(?conn.Notification, null), try c.nextNotification());
     c.close();
 }
+
+test "Diagnostic lists every attempt: unreachable, starting up, a port out of range, connected" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, msg('E', "SFATAL\x00VFATAL\x00C57P03\x00Mthe database system is starting up\x00\x00") ++ trust_ok);
+    defer p.deinit();
+    p.fail_first = 1;
+    var parsed = try conninfo.parse(testing.allocator, "host=127.0.0.1,127.0.0.2,127.0.0.3,127.0.0.4 port=5432,5432,99999,5432 user=u sslmode=disable");
+    defer parsed.deinit();
+    var r = try config.resolve(testing.allocator, &parsed, .none, null);
+    defer r.deinit();
+    var cfg = try conn.Config.fromResolved(testing.allocator, &r, .none);
+    defer cfg.deinit();
+    cfg.dial = p.dialer();
+    var d: conn.Diagnostic = .{};
+    const c = try conn.connect(testing.allocator, io, &cfg, &d);
+    c.close();
+    const A = conn.Diagnostic.Attempt;
+    const got = d.attemptList();
+    try testing.expectEqual(@as(usize, 4), got.len);
+    try testing.expectEqual(A.Verdict.unreachable_address, got[0].outcome);
+    try testing.expectEqual(@as(usize, 0), got[0].host_index);
+    try testing.expect(got[0].address.? == .ip);
+    try testing.expectEqual(A.Verdict.starting_up, got[1].outcome);
+    try testing.expectEqualStrings("57P03", &got[1].sqlstate.?);
+    try testing.expectEqual(A.Verdict.port_out_of_range, got[2].outcome);
+    try testing.expectEqual(@as(?@TypeOf(got[2].address.?), null), got[2].address);
+    try testing.expectEqual(A.Verdict.connected, got[3].outcome);
+    try testing.expectEqual(@as(usize, 3), got[3].host_index);
+    try testing.expectEqual(@as(?[5]u8, null), got[3].sqlstate);
+    // The last server error is still the one a caller shows.
+    try testing.expectEqualStrings("57P03", &d.sqlstate.?);
+}
+
+test "Diagnostic: the attempt that ends the connect carries its error; more than 16 are counted" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, msg('E', "SFATAL\x00VFATAL\x00C28P01\x00Mpassword authentication failed\x00\x00"));
+    defer p.deinit();
+    p.fail_first = 20;
+    var hosts: [21]conn.Config.Host = undefined;
+    for (&hosts) |*h| h.* = .{ .host = "127.0.0.1" };
+    var cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer() };
+    var d: conn.Diagnostic = .{};
+    try testing.expectError(error.ServerError, conn.connect(testing.allocator, io, &cfg, &d));
+    try testing.expectEqual(@as(usize, 21), d.attempt_count);
+    try testing.expectEqual(@as(usize, 5), d.attempts_dropped);
+    try testing.expectEqual(@as(usize, 16), d.attemptList().len);
+    _ = &cfg;
+}
