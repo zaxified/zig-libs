@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — Tests (P2.4d): fuzz harness `pg-oauth-trace` — the OAuth error result
+  against std.json's reading, issuer identifiers, the startup machine over damaged
+  OAUTHBEARER exchanges (in only with a token sent, or by a server asking for nothing), the
+  PQtrace formatter over random messages; 16,000,000 runs, 8 jobs, 30 s, clean.
+
 - **2026-12-01** — **ADDITIVE (P2.4c):** OAuth bearer authentication (SASL OAUTHBEARER):
   `Config.oauth_issuer`, `oauth_client_id`, `oauth_client_secret`, `oauth_scope` (from the
   connection string too) and `Config.oauth_token` (the token hook); discovery checked against

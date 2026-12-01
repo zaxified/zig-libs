@@ -23,6 +23,11 @@
 //!   round-trips; `interpolate` over SQL generated from tokens of known
 //!   kind gives exactly the text the generator expects (it knows which
 //!   `$n` are live).
+//! - `pg-oauth-trace` (P2.4): the OAuth error result against std.json's
+//!   reading (the same three strings when ours accepts), issuer identifiers
+//!   (the URI without its well-known part), the startup machine over damaged
+//!   OAUTHBEARER exchanges (never in without a token sent), and the PQtrace
+//!   formatter over random messages (whole lines, no panic).
 //! - `pg-api` (P2.0): the query API (`query`, `exec`, `simpleQuery`,
 //!   `batch`; rows read whole, in part, or collected) over a generated reply
 //!   stream through an in-memory transport, damaged. Oracle: the genuine
@@ -45,6 +50,8 @@ const message = @import("message.zig");
 const conninfo = @import("conninfo.zig");
 const config = @import("config.zig");
 const escape = @import("escape.zig");
+const oauth = @import("oauth.zig");
+const trace = @import("trace.zig");
 const Encoding = @import("encoding.zig").Encoding;
 
 const Writer = std.Io.Writer;
@@ -695,6 +702,170 @@ fn fuzzEscape(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     }
 }
 
+// ── pg-oauth-trace ───────────────────────────────────────────────────────────
+
+const OAuthLabel = enum { json_ok, json_refused, uri_ok, uri_refused, startup_ready, startup_retry, startup_refused, trace_line };
+const OAuthMark = Marker(OAuthLabel);
+
+fn pick(src: anytype, pieces: []const []const u8, buf: []u8, max: u8) []u8 {
+    var n: usize = 0;
+    for (0..src.valueRangeAtMost(u8, 0, max)) |_| {
+        const p = pieces[src.index(pieces.len)];
+        if (n + p.len > buf.len) break;
+        @memcpy(buf[n..][0..p.len], p);
+        n += p.len;
+    }
+    return buf[0..n];
+}
+
+const json_pieces = [_][]const u8{ "{", "}", "[", "]", ",", ":", "\"status\"", "\"scope\"", "\"openid-configuration\"", "\"invalid_token\"", "\"x\"", "1", "true", "null", "\"\\u0041\"", " ", "\"\xff\"", "\"https://issuer.example/.well-known/openid-configuration\"" };
+const uri_pieces = [_][]const u8{ "https://", "HTTPS://", "http://", "issuer.example", "/", "/.well-known/", "openid-configuration", "oauth-authorization-server", "-bad", "a", "?", "#", "tenant" };
+
+/// A JSON object's top-level string field, by std.json (null when absent or
+/// not a string).
+fn jsonField(v: std.json.Value, name: []const u8) ?[]const u8 {
+    const f = v.object.get(name) orelse return null;
+    return if (f == .string) f.string else null;
+}
+
+fn fuzzOAuthTrace(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
+    // The server's error result.
+    {
+        var buf: [256]u8 = undefined;
+        const text = if (src.value(bool)) blk: {
+            // A well-formed object with some of the fields.
+            var aw: Writer = .fixed(&buf);
+            try aw.writeAll("{");
+            var first = true;
+            for ([_][]const u8{ "status", "scope", "openid-configuration", "other" }) |k| if (src.value(bool)) {
+                if (!first) try aw.writeAll(",");
+                first = false;
+                try aw.print("\"{s}\":", .{k});
+                switch (src.valueRangeAtMost(u8, 0, 3)) {
+                    0 => try aw.writeAll("1"),
+                    1 => try aw.writeAll("{\"status\":\"x\"}"),
+                    else => try aw.writeAll("\"v\""),
+                }
+            };
+            try aw.writeAll("}");
+            break :blk aw.buffered();
+        } else pick(src, &json_pieces, &buf, 12);
+        if (oauth.parseErrorResult(gpa, text)) |r0| {
+            var r = r0;
+            defer r.deinit(gpa);
+            OAuthMark.mark(.json_ok);
+            const ref = std.json.parseFromSlice(std.json.Value, gpa, text, .{}) catch return error.AcceptedWhatJsonRefuses;
+            defer ref.deinit();
+            if (ref.value != .object) return error.AcceptedANonObject;
+            const fields = [_]struct { []const u8, ?[]u8 }{ .{ "status", r.status }, .{ "scope", r.scope }, .{ "openid-configuration", r.discovery_uri } };
+            for (fields) |f| {
+                const want = jsonField(ref.value, f[0]);
+                if ((want == null) != (f[1] == null)) return error.FieldDiffers;
+                if (want) |wv| if (!std.mem.eql(u8, wv, f[1].?)) return error.FieldDiffers;
+            }
+        } else |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => OAuthMark.mark(.json_refused),
+        }
+    }
+    // Issuer identifiers.
+    {
+        var buf: [160]u8 = undefined;
+        const uri = if (src.value(bool)) blk: {
+            // Well-formed: an issuer with the well-known part before or after its path.
+            var w: Writer = .fixed(&buf);
+            const suffix = if (src.value(bool)) "openid-configuration" else "oauth-authorization-server";
+            const path = if (src.value(bool)) "/tenant" else "";
+            if (src.value(bool)) {
+                try w.print("https://issuer.example/.well-known/{s}{s}", .{ suffix, path });
+            } else try w.print("https://issuer.example{s}/.well-known/{s}", .{ path, suffix });
+            break :blk w.buffered();
+        } else pick(src, &uri_pieces, &buf, 8);
+        if (oauth.issuerFromWellKnown(gpa, uri)) |issuer| {
+            defer gpa.free(issuer);
+            OAuthMark.mark(.uri_ok);
+            if (!std.ascii.startsWithIgnoreCase(issuer, "https://")) return error.IssuerNotHttps;
+            if (std.mem.indexOfAny(u8, uri, "?#") != null) return error.IssuerWithQuery;
+            const removed = uri.len - issuer.len;
+            if (removed != "/.well-known/openid-configuration".len and removed != "/.well-known/oauth-authorization-server".len) return error.IssuerWrongPart;
+        } else |e| switch (e) {
+            error.OutOfMemory => return e,
+            else => OAuthMark.mark(.uri_refused),
+        }
+    }
+    // The startup machine over a damaged OAUTHBEARER exchange.
+    {
+        const sasl = "R\x00\x00\x00\x15\x00\x00\x00\x0aOAUTHBEARER\x00\x00";
+        const ok = "R\x00\x00\x00\x08\x00\x00\x00\x00" ++ "Z\x00\x00\x00\x05I";
+        const cont = "R\x00\x00\x00\x73\x00\x00\x00\x0b" ++ "{\"status\":\"invalid_token\",\"openid-configuration\":\"https://issuer.example/.well-known/openid-configuration\"}";
+        const templates = [_][]const u8{ sasl ++ ok, sasl ++ cont, sasl ++ cont ++ ok };
+        const t = templates[src.index(templates.len)];
+        var buf: [512]u8 = undefined;
+        const stream = buf[0..damage(src, &buf, t, &.{})];
+        const Hook = struct {
+            fn give(_: ?*anyopaque, g: std.mem.Allocator, _: oauth.TokenRequest) std.mem.Allocator.Error!?[]u8 {
+                return try g.dupe(u8, "tok");
+            }
+        };
+        var sess: oauth.Session = .{ .gpa = gpa, .issuer = if (src.value(bool)) "https://issuer.example" else "https://issuer.example/.well-known/openid-configuration", .client_id = "cid", .hook = .{ .token = Hook.give } };
+        defer sess.deinit();
+        var s = startup.Startup.init(gpa, .{ .params = &user_params, .oauth = &sess });
+        defer s.deinit();
+        var out: [1024]u8 = undefined;
+        var w: Writer = .fixed(&out);
+        try s.begin(&w);
+        var rest = stream;
+        var sent_bearer = false;
+        const outcome: enum { ready, retry, refused } = while (rest.len > 0) {
+            w = .fixed(&out);
+            const m = switch (frame.next(rest, 1 << 16) catch break .refused) {
+                .need => break .refused,
+                .message => |m| m,
+            };
+            rest = rest[m.consumed..];
+            const msg = wire.decode(m.msg) catch break .refused;
+            const ev = s.handle(msg, &w) catch |e| break if (e == error.OAuthRetry) .retry else .refused;
+            if (std.mem.indexOf(u8, w.buffered(), "auth=Bearer tok") != null) sent_bearer = true;
+            if (ev == .ready) break .ready;
+        } else .refused;
+        switch (outcome) {
+            .ready => {
+                // In without a token only when the server asked for no
+                // authentication at all (a damaged reply that reads as
+                // AuthenticationOk first: trust, as libpq takes it).
+                if (!sent_bearer and s.method != .none) {
+                    std.debug.print("in by {?t} without a token; stream {x}\n", .{ s.method, stream });
+                    return error.InWithoutAToken;
+                }
+                OAuthMark.mark(.startup_ready);
+            },
+            .retry => {
+                if (sess.token == null) return error.RetryWithoutAToken;
+                OAuthMark.mark(.startup_retry);
+            },
+            .refused => OAuthMark.mark(.startup_refused),
+        }
+    }
+    // The PQtrace formatter.
+    {
+        var payload: [64]u8 = undefined;
+        const n = src.valueRangeAtMost(u8, 0, payload.len);
+        src.bytes(payload[0..n]);
+        const tags = "123ABcCdDEfpFGHIKnNPQRsStTvVWXZ?";
+        var tb: [2048]u8 = undefined;
+        var w: Writer = .fixed(&tb);
+        var t: trace.LibpqText = .{ .w = &w, .flags = .{ .suppress_timestamps = true, .regress_mode = src.value(bool) }, .last_auth = src.valueRangeAtMost(i32, -1, 12) };
+        const ev: trace.Event = if (src.valueRangeAtMost(u8, 0, 5) == 0)
+            .{ .message = .{ .direction = .frontend, .tag = null, .payload = payload[0..n] } }
+        else
+            .{ .message = .{ .direction = if (src.value(bool)) .frontend else .backend, .tag = tags[src.index(tags.len)], .payload = payload[0..n] } };
+        t.write(ev) catch return; // a full buffer: not this harness's concern
+        const text = w.buffered();
+        if (text.len == 0 or text[text.len - 1] != '\n') return error.TraceNotAWholeLine;
+        OAuthMark.mark(.trace_line);
+    }
+}
+
 // ── pg-message ───────────────────────────────────────────────────────────────
 
 const MessageLabel = enum { cursor, at_character, truncated_line, multiline };
@@ -1151,6 +1322,14 @@ test "fuzz harness: escape, 400 seeds, reaches every outcome" {
     try EscapeMark.reach(fuzzEscape, "pg-escape", 400);
 }
 
+test "fuzz driver: PG_FUZZ (oauth-trace)" {
+    try fuzz_driver.run(fuzzOAuthTrace, .{ .prefix = "PG_FUZZ", .name = "pg-oauth-trace" });
+}
+
+test "fuzz harness: oauth-trace, 400 seeds, reaches every outcome" {
+    try OAuthMark.reach(fuzzOAuthTrace, "pg-oauth-trace", 400);
+}
+
 test "fuzz driver: PG_FUZZ (message)" {
     try fuzz_driver.run(fuzzMessage, .{ .prefix = "PG_FUZZ", .name = "pg-message" });
 }
@@ -1190,4 +1369,5 @@ test "fuzz: startup, replies, conninfo and message never panic" {
     try testing.fuzz({}, smith(fuzzMessage), .{});
     try testing.fuzz({}, smith(fuzzApi), .{});
     try testing.fuzz({}, smith(fuzzEscape), .{});
+    try testing.fuzz({}, smith(fuzzOAuthTrace), .{});
 }
