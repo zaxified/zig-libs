@@ -1413,3 +1413,100 @@ test "after the query API's command ends, an error the server sends while idle i
     try testing.expectEqual(@as(usize, 1), h.notices);
     try testing.expectEqualStrings("57P01", &h.notice_code);
 }
+
+// ── prepared statements ──────────────────────────────────────────────────────
+
+const param_int = msg('t', "\x00\x01\x00\x00\x00\x17");
+const prepared = msg('1', "") ++ param_int ++ rd_id_name ++ ok_ready;
+const bound = msg('2', "");
+
+test "prepare: one round trip gives the parameter types and columns; the statement runs, then is closed" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const sel = msg('C', "SELECT 1\x00");
+    var p: Pipe = .init(testing.allocator, trust_ok ++ prepared ++
+        bound ++ rd_id_name ++ row_1_ann ++ sel ++ ok_ready ++
+        bound ++ rd_id_name ++ row_2_null ++ sel ++ ok_ready ++
+        msg('3', "") ++ ok_ready);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    {
+        var st = try c.prepare("SELECT id, name FROM t WHERE id = $1", .{});
+        defer st.deinit();
+        try testing.expectEqualStrings("pg_s0", st.name());
+        try testing.expectEqualSlices(u32, &.{23}, st.paramTypes());
+        try testing.expectEqual(@as(usize, 2), st.columns().len);
+        try testing.expectEqualStrings("name", st.columns()[1].name);
+        {
+            var rows = try st.query(.{ .values = &.{"1"} });
+            defer rows.deinit();
+            try testing.expectEqualStrings("ann", (try rows.next()).?.get(1).?);
+            try testing.expectEqual(@as(?conn.Row, null), try rows.next());
+        }
+        try testing.expectEqualStrings("SELECT 1", (try st.exec(.{ .values = &.{"2"} })).tag());
+        // A prepared statement's parameter types are fixed.
+        try testing.expectError(error.InvalidArgument, st.exec(.{ .values = &.{"2"}, .types = &.{23} }));
+        try st.close(.{});
+        try testing.expectError(error.StatementClosed, st.exec(.{ .values = &.{"3"} }));
+        try st.close(.{}); // closed already: nothing sent
+    }
+    c.close();
+    var tags: [32]u8 = undefined;
+    // Parse + Describe statement + Sync; Bind/Describe/Execute/Sync twice; Close + Sync; Terminate.
+    try testing.expectEqualStrings("PDSBDESBDESCSX", p.sentTags(&tags));
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "P\x00\x00\x00\x31pg_s0\x00SELECT id, name FROM t WHERE id = $1\x00\x00\x00") != null);
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "D\x00\x00\x00\x0bSpg_s0\x00") != null);
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "C\x00\x00\x00\x0bSpg_s0\x00") != null);
+}
+
+test "prepare: a server error is the call's; names are not reused; DEALLOCATE ALL makes statements stale" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok ++
+        msg('E', "SERROR\x00VERROR\x00C42601\x00Msyntax error\x00P8\x00\x00") ++ ok_ready ++
+        msg('1', "") ++ msg('t', "\x00\x00") ++ msg('n', "") ++ ok_ready ++
+        parsed_bound ++ msg('n', "") ++ msg('C', "DEALLOCATE ALL\x00") ++ ok_ready);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try testing.expectError(error.ServerError, c.prepare("SELECT 1 FRM t", .{}));
+    try testing.expectEqualStrings("42601", &c.serverError().?.sqlstate.code);
+    var st = try c.prepare("SET x = 1", .{});
+    defer st.deinit();
+    try testing.expectEqualStrings("pg_s1", st.name());
+    try testing.expectEqual(@as(usize, 0), st.paramTypes().len);
+    try testing.expectEqual(@as(usize, 0), st.columns().len);
+    _ = try c.exec("DEALLOCATE ALL", .{});
+    try testing.expectError(error.StatementClosed, st.exec(.{}));
+    // Stale: closing it sends nothing.
+    try st.close(.{});
+    var tags: [32]u8 = undefined;
+    try testing.expectEqualStrings("PDSPDSPBDES", p.sentTags(&tags));
+}
+
+test "batch: a prepared statement queued beside a query" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok ++ prepared ++
+        bound ++ rd_id_name ++ row_1_ann ++ msg('C', "SELECT 1\x00") ++
+        parsed_bound ++ msg('n', "") ++ msg('C', "INSERT 0 1\x00") ++ ok_ready);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    var st = try c.prepare("SELECT id, name FROM t WHERE id = $1", .{});
+    defer st.deinit();
+    var b = try c.batch(.{});
+    defer b.deinit();
+    try b.queryStatement(&st, .{ .values = &.{"1"} });
+    try b.query("INSERT INTO t VALUES (2)", .{});
+    try b.sync();
+    const r = (try b.next()).?.rows;
+    try testing.expectEqualStrings("ann", (try r.next()).?.get(1).?);
+    try testing.expectEqual(@as(?conn.Row, null), try r.next());
+    try testing.expectEqualStrings("INSERT 0 1", (try b.next()).?.complete.tag());
+    try testing.expect((try b.next()).? == .sync);
+    try testing.expectEqual(@as(?conn.Item, null), try b.next());
+}

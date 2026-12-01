@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **ADDITIVE (P2.1a):** prepared statements in the query API. `Conn.prepare(sql,
+  .{types})` parses and describes in one round trip and returns a `Statement` (generated name
+  `pg_s<n>`, the parameters' types, the result columns); `Statement.query` / `exec` run it,
+  `Statement.close` deallocates it, `Batch.queryStatement` queues it. DEALLOCATE ALL and
+  DISCARD ALL make earlier statements `error.StatementClosed`.
+
 - **2026-12-01** — Verification (P2.0h): delta mutation run over the P2.0 code, 566 killed and 104
   equivalent or unobservable of 670, 0 open (SPEC § Verification); card cumulative 1892/2079.
 
