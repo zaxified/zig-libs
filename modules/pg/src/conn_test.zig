@@ -3463,3 +3463,34 @@ test "connect_timeout: what the timed-out server said is not kept for the next o
     a.finish();
     b.finish();
 }
+
+test "prepare, a Statement's run and its close take their own timeouts" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const prep_reads = [_]Step{ .{ .read = 'P' }, .{ .read = 'D' }, .{ .read = 'S' } };
+    const bind_reads = [_]Step{ .{ .read = 'B' }, .{ .read = 'D' }, .{ .read = 'E' }, .{ .read = 'S' } };
+    const prepared_reply = msg('1', "") ++ msg('t', "\x00\x00") ++ msg('n', "") ++ msg('Z', "I");
+    var a: Fake = undefined;
+    const main_script = [_]Step{ .startup, .{ .send = trust_ok } } ++
+        prep_reads ++ [_]Step{ .{ .sleep = 400 }, .{ .send = canceled_reply } } ++
+        prep_reads ++ [_]Step{.{ .send = prepared_reply }} ++
+        bind_reads ++ [_]Step{ .{ .sleep = 400 }, .{ .send = msg('2', "") ++ canceled_reply } } ++
+        [_]Step{ .{ .read = 'C' }, .{ .read = 'S' }, .{ .sleep = 400 }, .{ .send = canceled_reply } };
+    try a.start(io, &.{&main_script});
+    var b: Fake = undefined;
+    const cancel_script = [_]Step{ .cancel_request, .hangup };
+    try b.start(io, &.{ &cancel_script, &cancel_script, &cancel_script });
+    var rd: RouteDialer = .{ .ports = &.{ a.port(), b.port() } };
+    var d: conn.Diagnostic = .{};
+    const c = try connectWith(io, "host=127.0.0.1 port=1 sslmode=disable", &d, .{ .dial = rd.dialer() });
+    try testing.expectError(error.Timeout, c.prepare("SELECT pg_sleep(60)", .{ .timeout = .fromMilliseconds(150) }));
+    var st = try c.prepare("SET x = 1", .{});
+    defer st.deinit();
+    try testing.expectError(error.Timeout, st.exec(.{ .timeout = .fromMilliseconds(150) }));
+    try testing.expectError(error.Timeout, st.close(.{ .timeout = .fromMilliseconds(150) }));
+    try testing.expect(!c.broken);
+    c.close();
+    a.finish();
+    b.finish();
+}
