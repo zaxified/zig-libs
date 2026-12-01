@@ -124,3 +124,24 @@ test "write: the client encoding decides what a character is under the cursor" {
     defer testing.allocator.free(t);
     try testing.expectEqualStrings("ERROR:  syntax error\nLINE 1: SELECT '\xc3\xa9' FRM t\n                    ^\n", t);
 }
+
+test "Collector.finish: memory running out for the tag frees everything, and the collector is consumed" {
+    const query = @import("query.zig");
+    var fa: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    const gpa = fa.allocator();
+    const name64: []const u8 = &@as([64]u8, @splat('n'));
+    const fields = [_]query.Field{.{ .name = name64, .table_oid = 0, .column = 0, .type_oid = 25, .type_size = -1, .type_modifier = -1, .format = .text }};
+    // A value fills all but one byte of what the byte list holds: the tag
+    // needs it to grow.
+    var col = try query.Collector.init(gpa, &fields);
+    const room = col.b.bytes.capacity - col.b.bytes.items.len - 1;
+    const row = try testing.allocator.alloc(u8, 4 + room);
+    defer testing.allocator.free(row);
+    std.mem.writeInt(u32, row[0..4], @intCast(room), .big);
+    @memset(row[4..], 'v');
+    try col.addRow(gpa, .{ .count = 1, .bytes = row });
+    fa.fail_index = fa.alloc_index;
+    fa.resize_fail_index = fa.resize_index;
+    try testing.expectError(error.OutOfMemory, col.finish(gpa, "SELECT 1"));
+    col.deinit(gpa);
+}

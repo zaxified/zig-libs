@@ -1393,3 +1393,23 @@ test "a host left with its connection broken mid-message: the next host's connec
     var n = (try c.nextNotification()).?;
     n.deinit(testing.allocator);
 }
+
+test "after the query API's command ends, an error the server sends while idle is taken as a notice" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var h: Hooks = .{};
+    var p: Pipe = .init(testing.allocator, trust_ok ++ parsed_bound ++ rd_id_name ++ row_1_ann ++ msg('C', "SELECT 1\x00") ++ ok_ready ++
+        msg('E', "SFATAL\x00VFATAL\x00C57P01\x00Mterminating connection due to administrator command\x00\x00"));
+    defer p.deinit();
+    const c = try connectHooked(io, &p, "host=127.0.0.1 user=u sslmode=disable", &h, .handlers);
+    defer c.close();
+    {
+        var rows = try c.query("SELECT id, name FROM t", .{});
+        defer rows.deinit();
+        while (try rows.next()) |_| {}
+    }
+    try testing.expectEqual(@as(?conn.Notification, null), try c.nextNotification());
+    try testing.expectEqual(@as(usize, 1), h.notices);
+    try testing.expectEqualStrings("57P01", &h.notice_code);
+}

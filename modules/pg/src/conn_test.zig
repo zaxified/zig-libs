@@ -3445,3 +3445,21 @@ test "under a call's timeout, a message larger than the read buffer is read as i
         finishQueries(&f);
     }
 }
+
+test "connect_timeout: what the timed-out server said is not kept for the next one" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var a: Fake = undefined;
+    try a.start(io, &.{&.{ .startup, .{ .send = msg('R', "\x00\x00\x00\x00") ++ msg('S', "application_name\x00from_a\x00") }, .{ .sleep = 2000 } }});
+    var b: Fake = undefined;
+    try b.start(io, &.{&.{ .startup, .{ .send = trust_ok } }});
+    var buf: [192]u8 = undefined;
+    var d: conn.Diagnostic = .{};
+    const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1,127.0.0.1 port={d},{d} sslmode=disable connect_timeout=1", .{ a.port(), b.port() }), &d);
+    try testing.expectEqual(@as(usize, 1), c.host_index);
+    try testing.expectEqual(@as(?[]const u8, null), c.parameter("application_name"));
+    c.close();
+    a.finish();
+    b.finish();
+}
