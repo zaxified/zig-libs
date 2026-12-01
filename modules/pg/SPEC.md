@@ -32,7 +32,8 @@ certificates and cryptography come from sibling modules.
 - connecting over TCP or a Unix socket, with TLS, in libpq's order of hosts and encryption
   methods.
 
-COPY, single-row results, error-message text and the rest are planned, see *Backlog / deferred*.
+COPY (in, out, both; replication connections) is there since P2.2; what is still planned is
+under *Backlog / deferred*.
 
 **Bound to one libpq release.** `libpq_version`, `libpq_tag` and `libpq_commit` in `root.zig` name
 the release this module mirrors (PostgreSQL 19.0). Three things are kept against that release:
@@ -379,8 +380,10 @@ path for code ported from libpq; `Conn` itself has only this API (owner, 2026-12
   connection and ends before `close`.
 - While rows are open, a NOTIFY, a notice or a ParameterStatus is still taken by any read;
   rows, column lists and errors are left to the cursor.
-- A COPY started through `query` is `CopyNotSupported` and closes the connection until the
-  COPY calls exist (P2.2).
+- A COPY met by `query` / `simpleQuery` is `CopyNotSupported`: the COPY is ended (a COPY IN
+  failed with CopyFail "COPY abandoned by the client", a COPY OUT's data dropped) and the
+  connection goes on; `copyIn` / `copyOut` / `copyBoth` carry them. In a batch it closes the
+  connection.
 - **Cancellation and timeouts through std.Io.** A call whose task is canceled while it waits
   for the server (`error.Canceled`), or whose `Args.timeout` / `CallOptions.timeout` passes
   (`error.Timeout`, a deadline for the whole call, its rows included), does not leave a
@@ -431,6 +434,22 @@ path for code ported from libpq; `Conn` itself has only this API (owner, 2026-12
   the server's error, as in pgx; the entry is dropped and its statement closed with the next
   prepare, so the next call prepares it again. DEALLOCATE ALL / DISCARD ALL empty the cache
   (no Close: the server dropped them). A new connection starts empty.
+- **COPY** (P2.2; the field: pgx CopyFrom(io.Reader) / CopyTo(io.Writer), rust-postgres'
+  CopyInWriter + finish and copy_out stream, psycopg 3's cursor.copy()): `Conn.copyIn(sql)`
+  returns once the server is ready for the data; `writer()` is a `std.Io.Writer` (each buffer's
+  worth, 64 KiB, is one CopyData message), `finish()` sends CopyDone and gives the `Complete`
+  (rows copied), `abort(reason)` sends CopyFail (the server's 57014 "COPY from stdin failed:
+  <reason>" in `serverError()`, not returned). `Conn.copyOut(sql)`: `reader()` is a
+  `std.Io.Reader` over the CopyData messages (the end of the stream is the server's CopyDone;
+  `failure()` says why a read failed), `next()` gives one message whole (borrowed until the next
+  read), `finish()` drops what is not read and gives the `Complete`. `Conn.copyBoth(sql)` (a
+  replication connection's START_REPLICATION): `next()` the server's messages, `writer()` this
+  side's, sent at every flush (a standby status update goes out at once), `finish()` ends this
+  side, drops the rest of the server's data and reads the command's end. A statement that is not
+  the COPY asked for runs to its end: `NotACopy`. Open COPYs and D3: a new call (or a call's
+  timeout) ends them as `query` does. Notices, NOTIFYs and ParameterStatus during a COPY are
+  taken. The replication protocol's own messages (XLogData, keepalives, status updates) are
+  bytes to the caller; the module does not parse them.
 
 **libpq's API shape** (`pg.libpq`: functions taking the `Conn` first, `libpq.getResult(c)`;
 over `query.Machine`: libpq's pqParseInput3 and PQgetResult rules, sans I/O). The calls named
@@ -442,6 +461,13 @@ in this part are `libpq.*`, except `nextNotification`, `waitNotification` and
   `closePrepared` / `closePortal`. Each is its `send…` form plus PQexecFinish: results
   are taken until null, the last kept, a COPY result stops it. Before sending, results of an
   earlier `send…` not taken yet are dropped (PQexecStart).
+- **COPY** (P2.2): `putCopyData` (buffered), `putCopyEnd(null | message)` (CopyDone or CopyFail;
+  a Sync after a COPY started through the extended protocol), `getCopyData(async)` (`data`
+  owned, `none` when nothing whole is received and `async`, `done` at the end of the data —
+  CopyDone, or any other message, left for `getResult`). COPY BOTH follows libpq: `putCopyEnd`
+  leaves COPY OUT, the server's CopyDone leaves COPY IN. `exec` and its kin leave a COPY as
+  PQexecStart does: a COPY IN failed with "COPY terminated by new PQexec", a COPY OUT's data
+  dropped, refused during COPY BOTH (`CopyInProgress`).
 - **A server error is a result** (`.fatal_error`, every field it sent), not a Zig error, as in
   libpq. Zig errors are for the transport and the protocol, and for arguments refused before
   any byte is buffered (an embedded NUL, too many parameters, formats that do not match the
@@ -1097,6 +1123,10 @@ Everything not listed under *Status* above, see *Backlog / deferred*.
 ## Backlog / deferred
 
 Planned, in this order (phase 1 aims at grade 3):
+
+- **A value larger than memory, read as it arrives** (`Row.streamValue`, planned with P2.0's
+  streamed rows): deferred — no consumer needs it yet, and `copyOut` already carries bulk data
+  out as a stream. Revisit with the benchmarks (P2.5) or a consumer's request.
 
 - **Live oracle and version tooling:**
   - the oracle runs libpq today (reference tables); next, a server in the same image for
