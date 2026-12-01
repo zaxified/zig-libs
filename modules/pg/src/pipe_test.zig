@@ -2959,3 +2959,100 @@ test "libpq COPY BOTH: the server ends its side first; this side still sends, th
     defer r.deinit();
     try testing.expectEqualStrings("START_REPLICATION", r.command_status);
 }
+
+test "copyBoth's writer: splatted and vectored writes; failures in each part; a stale writer while a newer COPY BOTH runs" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const both = msg('W', "\x01\x00\x00");
+    const end_both = msg('c', "") ++ msg('C', "START_REPLICATION\x00") ++ ok_ready;
+    const big = try testing.allocator.alloc(u8, 100_000);
+    defer testing.allocator.free(big);
+    @memset(big, 'b');
+    {
+        const A = Answers(&.{ trust_ok, both, end_both });
+        var p = A.pipe();
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer cb.deinit();
+        try cb.writer().splatByteAll('s', 150_000);
+        _ = try cb.finish();
+        const got, _ = try sentCopyData(&p, testing.allocator);
+        defer testing.allocator.free(got);
+        try testing.expectEqual(@as(usize, 150_000), got.len);
+    }
+    inline for (.{ "middle", "splat", "flush" }) |where| {
+        const A = Answers(&.{ trust_ok, both });
+        var p = A.pipe();
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer cb.deinit();
+        p.fail_writes = true;
+        const w = cb.writer();
+        if (comptime std.mem.eql(u8, where, "middle")) {
+            var parts = [_][]const u8{ big, big, "x" };
+            try testing.expectError(error.WriteFailed, w.writeVecAll(&parts));
+        } else if (comptime std.mem.eql(u8, where, "splat")) {
+            try testing.expectError(error.WriteFailed, w.splatByteAll('s', 150_000));
+        } else {
+            try w.writeAll("small");
+            try testing.expectError(error.WriteFailed, w.flush());
+        }
+        try testing.expect(c.broken);
+    }
+    {
+        const A = Answers(&.{ trust_ok, both, end_both ++ both, end_both });
+        var p = A.pipe();
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var old = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer old.deinit();
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer cb.deinit();
+        try old.writer().writeAll("stale");
+        try testing.expectError(error.WriteFailed, old.writer().flush());
+        _ = try cb.finish();
+        try testing.expect(std.mem.indexOf(u8, p.written.items, "stale") == null);
+    }
+}
+
+test "copyOut: a large ErrorResponse ends the data; a COPY response inside a batch's rows breaks the connection" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        const big_e = "E" ++ comptime be32(4 + 15 + n_big + 2) ++ "SERROR\x00C22012\x00M" ++ big_bytes ++ "\x00\x00";
+        const A = Answers(&.{ trust_ok, copy_out_2, msg('d', "1\n") ++ big_e ++ ok_ready });
+        var p = A.pipe();
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var cp = try c.copyOut("COPY t TO STDOUT", .{});
+        defer cp.deinit();
+        try testing.expectEqualStrings("1\n", (try cp.next()).?);
+        try testing.expectEqual(@as(?[]const u8, null), try cp.next());
+        try testing.expectError(error.ServerError, cp.finish());
+        try testing.expectEqual(@as(usize, n_big), c.serverError().?.messageText().len);
+    }
+    {
+        const A = Answers(&.{ trust_ok, parsed_bound ++ rd_id_name ++ row_1_ann ++ copy_out_2 });
+        var p = A.pipe();
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var b = try c.batch(.{});
+        defer b.deinit();
+        try b.query("SELECT id, name FROM t", .{});
+        try b.sync();
+        const r = (try b.next()).?.rows;
+        _ = (try r.next()).?;
+        try testing.expectError(error.CopyNotSupported, r.next());
+        try testing.expect(c.broken);
+        try testing.expectEqual(@as(?conn.Row, null), try r.next());
+    }
+}

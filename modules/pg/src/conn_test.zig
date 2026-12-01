@@ -3559,3 +3559,36 @@ test "COPY calls take their timeouts and a task's cancellation: the COPY is canc
     a.finish();
     b.finish();
 }
+
+const CopyJobNoTimeout = struct {
+    fn run(c: *conn.Conn) conn.CallError!void {
+        var cp = try c.copyOut("COPY t TO STDOUT", .{});
+        defer cp.deinit();
+        while (cp.next() catch |e| switch (e) {
+            error.RowsClosed => unreachable,
+            else => |x| return x,
+        }) |_| {}
+    }
+};
+
+test "a canceled task reading a COPY without a timeout: canceled at the server, the connection goes on" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var a: Fake = undefined;
+    const main_script = [_]Step{ .startup, .{ .send = trust_ok }, .{ .read = 'Q' }, .{ .send = msg('H', "\x00\x00\x00") }, .{ .sleep = 400 }, .{ .send = canceled_reply } } ++
+        extended_reads ++ [_]Step{.{ .send = set_reply }};
+    try a.start(io, &.{&main_script});
+    var b: Fake = undefined;
+    try b.start(io, &.{&.{ .cancel_request, .hangup }});
+    var rd: RouteDialer = .{ .ports = &.{ a.port(), b.port() } };
+    var d: conn.Diagnostic = .{};
+    const c = try connectWith(io, "host=127.0.0.1 port=1 sslmode=disable", &d, .{ .dial = rd.dialer() });
+    var fut = try io.concurrent(CopyJobNoTimeout.run, .{c});
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectError(error.Canceled, fut.cancel(io));
+    try testing.expectEqualStrings("SET", (try c.exec("SET x = 1", .{})).tag());
+    c.close();
+    a.finish();
+    b.finish();
+}
