@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-11-30 · mutation 2026-12-01 (1892/2079, 187 eq) · src 1c521f5c4ab86a55
 
-**Hardening:** fuzz 2026-12-01 (`pg-api`, the query API over an in-memory transport: `query`/`exec`/`simpleQuery`/`batch`, rows read whole, in part (D3 drain) or collected, batches abandoned midway, generated reply streams damaged or with a well-formed row one column too wide; oracle: the genuine stream gives every operation its planned outcome, a broken connection answers every later call `ConnectionBroken`; 800,000 runs, 8 jobs, 54 s, clean; `pg-replies` 1,600,000 runs again after `stream_rows`, clean; planted mutants: a drain that stops at the first null and a missing row-width check, both found — each only after the harness gained what it lacked, an abandoned batch and a wide row) · fuzz 2026-11-30 (deterministic driver, PG_FUZZ: `pg-startup` 160,000 runs over the recorded cleartext, MD5 and SCRAM sessions, damaged — a SCRAM session gets in only with every authentication message intact; `pg-replies` 1,600,000 runs of generated reply streams for random commands, one at a time and pipelined, damaged or a message dropped — the genuine stream answers every command with its results; `pg-conninfo` 1,600,000 connection strings with damaged password and service files; `pg-message` 1,600,000 error texts; reach 100 %, every outcome label hit; 8 jobs, 37 s, clean. The first runs found the overflow of a server's absurd error position, also found by the sweep. Harness check by planted mutants: a skipped server-signature check, a sync popped by an error at the sync point, a frame length under 4, a DataRow of the wrong width, an abort that swallows the sync — all 5 found within 20,000 seeds, after two misses asked for an error at the sync point, a wrong-width row and a result-shape oracle) · ct 2026-11-30 (ctgrind: `scram` PBKDF2, keys, proof and the server-signature check with the password tainted, `md5` the MD5 response; in-file 0 for both, the proof, the MD5 response and the verdict declassified where they go on the wire or are the call's answer; found and fixed: the MD5 inner digest — password-equivalent — went through std's table hex; positive control: a branch on the verdict and std's hex add 1 and 2 contexts) · panic 2026-11-30 (independent sweep of every pub entry point: a server's position of 20+ digits overflowed the error cursor; malformed root certificates reached std's parser; an announced 1 GiB message was allocated from its header; endless ParameterStatus names, startup messages and unread NOTIFYs grew without bound, now capped (256 names, 10,000 startup messages, 65,536 NOTIFYs with the oldest dropped and counted); a password file was read once per host; a lookup with over 256 addresses deadlocked; a 65–82 kB message over TLS stalled `consumeInput`; a Bind over 2 GiB left a Parse half sent; caller-contract asserts → checked panics or totals (`Result.value` out of range is null, as PQgetvalue's NULL), a hand-made cancel token and a year-plus wait are checked)
+**Hardening:** fuzz 2026-12-01 (`pg-api`, the query API over an in-memory transport: `query`/`exec`/`simpleQuery`/`batch`, and since P2.1 `prepare` with the statement run and `cache_statement` miss + hit (800,000 runs, 47 s, clean after it found a DataRow answering a Describe and a failed prepare leaving its cursor open), rows read whole, in part (D3 drain) or collected, batches abandoned midway, generated reply streams damaged or with a well-formed row one column too wide; oracle: the genuine stream gives every operation its planned outcome, a broken connection answers every later call `ConnectionBroken`; 800,000 runs, 8 jobs, 54 s, clean; `pg-replies` 1,600,000 runs again after `stream_rows`, clean; planted mutants: a drain that stops at the first null and a missing row-width check, both found — each only after the harness gained what it lacked, an abandoned batch and a wide row) · fuzz 2026-11-30 (deterministic driver, PG_FUZZ: `pg-startup` 160,000 runs over the recorded cleartext, MD5 and SCRAM sessions, damaged — a SCRAM session gets in only with every authentication message intact; `pg-replies` 1,600,000 runs of generated reply streams for random commands, one at a time and pipelined, damaged or a message dropped — the genuine stream answers every command with its results; `pg-conninfo` 1,600,000 connection strings with damaged password and service files; `pg-message` 1,600,000 error texts; reach 100 %, every outcome label hit; 8 jobs, 37 s, clean. The first runs found the overflow of a server's absurd error position, also found by the sweep. Harness check by planted mutants: a skipped server-signature check, a sync popped by an error at the sync point, a frame length under 4, a DataRow of the wrong width, an abort that swallows the sync — all 5 found within 20,000 seeds, after two misses asked for an error at the sync point, a wrong-width row and a result-shape oracle) · ct 2026-11-30 (ctgrind: `scram` PBKDF2, keys, proof and the server-signature check with the password tainted, `md5` the MD5 response; in-file 0 for both, the proof, the MD5 response and the verdict declassified where they go on the wire or are the call's answer; found and fixed: the MD5 inner digest — password-equivalent — went through std's table hex; positive control: a branch on the verdict and std's hex add 1 and 2 contexts) · panic 2026-11-30 (independent sweep of every pub entry point: a server's position of 20+ digits overflowed the error cursor; malformed root certificates reached std's parser; an announced 1 GiB message was allocated from its header; endless ParameterStatus names, startup messages and unread NOTIFYs grew without bound, now capped (256 names, 10,000 startup messages, 65,536 NOTIFYs with the oldest dropped and counted); a password file was read once per host; a lookup with over 256 addresses deadlocked; a 65–82 kB message over TLS stalled `consumeInput`; a Bind over 2 GiB left a Parse half sent; caller-contract asserts → checked panics or totals (`Result.value` out of range is null, as PQgetvalue's NULL), a hand-made cancel token and a year-plus wait are checked)
 
 **Performance:** not measured
 
@@ -405,6 +405,32 @@ path for code ported from libpq; `Conn` itself has only this API (owner, 2026-12
   Flush request for them, without ending their implicit transaction. `deinit` (or the next
   call on the connection, D3) adds a sync point after such queries, which commits them, and
   drains the rest.
+- **Prepared statements** (P2.1; the field: pgx's Prepare / StatementDescription, rust-postgres'
+  `prepare`, asyncpg's and Npgsql's): `Conn.prepare(sql, .{ .types })` sends Parse of a named
+  statement and Describe of it as two commands of one pipeline with one sync point — one round
+  trip — and returns a `Statement`: its generated name (`pg_s<n>`, unique per connection), the
+  parameters' type OIDs as the server resolved them, the result columns. `st.query(args)` /
+  `st.exec(args)` send Bind, Describe portal, Execute, Sync (`args.types` must be empty: the
+  types were fixed by `prepare`); `Batch.queryStatement` queues it. `st.close()` deallocates
+  it at the server; `deinit` only frees the description (a statement not closed lives until
+  the session ends, as in libpq). DEALLOCATE ALL and DISCARD ALL, seen as a command's tag on
+  any path, make every statement prepared before them `error.StatementClosed`.
+- **Exec modes** (`Config.exec_mode`, per call `Args.mode`; pgx's names): `.exec` (the
+  default, decision D4: PQexecParams' Parse/Bind/Describe/Execute/Sync in one round trip, the
+  server inferring the types), `.describe_exec` (Parse and Describe of the unnamed statement
+  first, then Bind/Execute: the types are known before binding — what `pgtypes` will use),
+  `.cache_describe` (that description kept per SQL text; later calls Parse the unnamed
+  statement with the kept types), `.cache_statement` (a named statement prepared once per SQL
+  text; later calls send Bind/Execute only) and `.simple` (one Query message: no parameters —
+  `InvalidArgument` with them or with a binary result format — for transaction-pooling
+  proxies). Batches always use the unnamed statement (`Batch.query`) or a `Statement`.
+- **The statement cache** (`Config.statement_cache_capacity`, 512; 0 makes the cache modes
+  `.describe_exec`): least recently used out; the evicted statement's Close rides in the next
+  prepare's pipeline, so eviction costs no round trip. A cached plan whose result type changed
+  (0A000 "cached plan must not change result type", after ALTER TABLE) fails that call with
+  the server's error, as in pgx; the entry is dropped and its statement closed with the next
+  prepare, so the next call prepares it again. DEALLOCATE ALL / DISCARD ALL empty the cache
+  (no Close: the server dropped them). A new connection starts empty.
 
 **libpq's API shape** (`pg.libpq`: functions taking the `Conn` first, `libpq.getResult(c)`;
 over `query.Machine`: libpq's pqParseInput3 and PQgetResult rules, sans I/O). The calls named
@@ -750,6 +776,12 @@ result formats taken column by column from libpq's all-text and all-binary runs)
 five-statement script stopped by an error, and a batch of two sync segments with an error and
 an aborted query. 11 checks, 0 differences. Negative control: dropping the per-column formats
 on the API side is reported.
+P2.1 (2026-12-01) added to it: every one of those statements again in `.describe_exec`,
+`.cache_describe` and `.cache_statement` (each twice: the miss that prepares, the hit that
+binds only) and `.simple` (where it takes no parameters); `prepare`'s description and a run
+against PQprepare / PQdescribePrepared / PQexecPrepared; and a changed plan — 0A000 for both
+after ALTER TABLE, then the cache preparing again with the new columns. 66 checks, 0
+differences.
 
 libpq's lines are recorded in `src/testdata/query_libpq.txt`, which is stable from run to run.
 
