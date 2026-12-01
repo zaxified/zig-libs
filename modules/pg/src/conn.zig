@@ -992,6 +992,8 @@ pub const Conn = struct {
     /// `.cache_statement` / `.cache_describe` (`Config.statement_cache_capacity`).
     cache: std.ArrayList(CacheEntry) = .empty,
     cache_tick: u64 = 0,
+    /// The `statement_epoch` the cache's statements belong to.
+    cache_epoch: u32 = 0,
     /// Cached statements dropped (a changed plan): closed with the next
     /// statement prepared.
     cache_stale: std.ArrayList(StatementName) = .empty,
@@ -1177,8 +1179,12 @@ pub const Conn = struct {
     /// The cache entry for `sql` (a named statement, or only its
     /// description), made on a miss.
     fn cached(c: *Conn, sql: []const u8, types: []const u32, named: bool) CallError!struct { *CacheEntry, bool } {
-        // DEALLOCATE ALL / DISCARD ALL: every named statement is gone.
-        if (c.cache.items.len > 0 and c.cache.items[0].epoch != c.statement_epoch) c.clearCache();
+        // DEALLOCATE ALL / DISCARD ALL: every named statement is gone, the
+        // ones waiting to be closed too.
+        if (c.cache_epoch != c.statement_epoch) {
+            c.clearCache();
+            c.cache_epoch = c.statement_epoch;
+        }
         c.cache_tick += 1;
         for (c.cache.items) |*e| if ((e.name_len != 0) == named and std.mem.eql(u8, e.sql, sql)) {
             e.used = c.cache_tick;
@@ -1200,7 +1206,7 @@ pub const Conn = struct {
         }
         const text = try c.gpa.dupe(u8, sql);
         errdefer c.gpa.free(text);
-        var entry: CacheEntry = .{ .sql = text, .desc = undefined, .epoch = c.statement_epoch, .used = c.cache_tick };
+        var entry: CacheEntry = .{ .sql = text, .desc = undefined, .used = c.cache_tick };
         if (named) entry.name_len = c.nextStatementName(&entry.name_buf);
         entry.desc = c.describeAs(entry.name(), sql, types, closes.items) catch |e| {
             // Sent (the server answered): the closes are done.
@@ -1250,7 +1256,6 @@ pub const Conn = struct {
         name_buf: [24]u8 = undefined,
         /// 0: a description only (`.cache_describe`).
         name_len: u8 = 0,
-        epoch: u32,
         used: u64,
 
         fn name(e: *const CacheEntry) []const u8 {

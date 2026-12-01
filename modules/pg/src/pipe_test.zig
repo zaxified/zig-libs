@@ -1952,3 +1952,116 @@ test "prepare and statement runs: open rows drained first, 65535 types allowed, 
         try testing.expectError(error.ConnectionLost, c.exec("SET a = $1", .{ .values = &.{big} }));
     }
 }
+
+test "prepare: a result set where ParseComplete belongs breaks the connection, with or without rows" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    inline for (.{ rd_id_name ++ row_1_ann ++ sel1, rd_id_name ++ sel1 }) |reply| {
+        var p: Pipe = .init(testing.allocator, trust_ok ++ reply ++ msg('t', "\x00\x00") ++ msg('n', "") ++ ok_ready);
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        try testing.expectError(error.ProtocolViolation, c.prepare(st_sql, .{}));
+        try testing.expect(c.broken);
+    }
+}
+
+test "a closed statement is refused by a batch; close on a broken connection says so" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok ++ prepared ++ prepared ++ msg('3', "") ++ ok_ready ++
+        parsed_bound ++ rd_id_name ++ msg('D', "\x00\x01\x00\x00\x00\x011"));
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    var st = try c.prepare(st_sql, .{});
+    defer st.deinit();
+    var st2 = try c.prepare(st_sql, .{});
+    defer st2.deinit();
+    try st.close(.{});
+    {
+        var b = try c.batch(.{});
+        defer b.deinit();
+        try testing.expectError(error.StatementClosed, b.queryStatement(&st, .{ .values = &.{"1"} }));
+    }
+    {
+        var rows = try c.query("SELECT id, name FROM t", .{});
+        defer rows.deinit();
+        try testing.expectError(error.ProtocolViolation, rows.next());
+    }
+    try testing.expectError(error.ConnectionBroken, st2.close(.{}));
+}
+
+test "a NOTIFY taken while a statement's rows are open, alone or in a batch, leaves the rows to the cursor" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const notify = msg('A', "\x00\x00\x30\x39ch\x00x\x00");
+    const answer = bound ++ rd_id_name ++ row_1_ann ++ notify ++ row_2_null ++ msg('C', "SELECT 2\x00") ++ ok_ready;
+    var p: Pipe = .init(testing.allocator, trust_ok ++ prepared ++ answer ++ answer);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    var st = try c.prepare(st_sql, .{});
+    defer st.deinit();
+    {
+        var rows = try st.query(.{ .values = &.{"1"} });
+        defer rows.deinit();
+        _ = (try rows.next()).?;
+        var n = (try c.nextNotification()).?;
+        n.deinit(testing.allocator);
+        try testing.expectEqualStrings("2", (try rows.next()).?.get(0).?);
+    }
+    {
+        var b = try c.batch(.{});
+        defer b.deinit();
+        try b.queryStatement(&st, .{ .values = &.{"1"} });
+        try b.sync();
+        const r = (try b.next()).?.rows;
+        _ = (try r.next()).?;
+        var n = (try c.nextNotification()).?;
+        n.deinit(testing.allocator);
+        try testing.expectEqualStrings("2", (try r.next()).?.get(0).?);
+    }
+}
+
+test "cache_statement: an eviction whose prepare fails still evicts; DISCARD ALL forgets the statements to close" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const desc_none = msg('1', "") ++ msg('t', "\x00\x00") ++ msg('n', "") ++ ok_ready;
+    const syntax = msg('E', "SERROR\x00VERROR\x00C42601\x00Msyntax error\x00\x00") ++ ok_ready;
+    {
+        var p: Pipe = .init(testing.allocator, trust_ok ++
+            desc_none ++ bound ++ set_done ++ // A (pg_s0)
+            msg('3', "") ++ syntax ++ // B fails; A closed with it
+            desc_none ++ bound ++ set_done); // A again: prepared again
+        defer p.deinit();
+        const c = try connectMode(io, &p, .cache_statement, 1);
+        _ = try c.exec("SET a = 1", .{});
+        try testing.expectError(error.ServerError, c.exec("SET b ==", .{}));
+        _ = try c.exec("SET a = 1", .{});
+        c.close();
+        var tags: [64]u8 = undefined;
+        try testing.expectEqualStrings("PDSBDESCPDSPDSBDESX", p.sentTags(&tags));
+    }
+    {
+        const plan = msg('E', "SERROR\x00VERROR\x00C0A000\x00Mcached plan must not change result type\x00\x00") ++ ok_ready;
+        var p: Pipe = .init(testing.allocator, trust_ok ++
+            desc_none ++ bound ++ set_done ++ // A
+            bound ++ plan ++ // A: 0A000, to be closed
+            parsed_bound ++ msg('n', "") ++ msg('C', "DISCARD ALL\x00") ++ ok_ready ++
+            desc_none ++ bound ++ set_done); // B: nothing to close any more
+        defer p.deinit();
+        const c = try connectMode(io, &p, .cache_statement, 8);
+        _ = try c.exec("SET a = 1", .{});
+        try testing.expectError(error.ServerError, c.exec("SET a = 1", .{}));
+        _ = try c.exec("DISCARD ALL", .{ .mode = .exec });
+        _ = try c.exec("SET b = 1", .{});
+        c.close();
+        var tags: [64]u8 = undefined;
+        try testing.expectEqualStrings("PDSBDESBDESPBDESPDSBDESX", p.sentTags(&tags));
+    }
+}
