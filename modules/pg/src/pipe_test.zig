@@ -1617,3 +1617,39 @@ test "cache_describe parses the unnamed statement with the types found once; sim
     // The second Parse carries the type found (int4).
     try testing.expect(std.mem.indexOf(u8, p.written.items, "P\x00\x00\x00\x16\x00SET a = $1\x00\x00\x01\x00\x00\x00\x17") != null);
 }
+
+test "result formats per column: the Bind carries one format code per column, for a query and a statement" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const col_bin = "\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x17" ++ "\x00\x04" ++ "\xff\xff\xff\xff" ++ "\x00\x01";
+    const col_txt = "\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x19" ++ "\xff\xff" ++ "\xff\xff\xff\xff" ++ "\x00\x00";
+    const rd_mixed = msg('T', "\x00\x02" ++ "id\x00" ++ col_bin ++ "name\x00" ++ col_txt);
+    const row = msg('D', "\x00\x02\x00\x00\x00\x04\x00\x00\x00\x07\x00\x00\x00\x03ann");
+    var p: Pipe = .init(testing.allocator, trust_ok ++
+        parsed_bound ++ rd_mixed ++ row ++ msg('C', "SELECT 1\x00") ++ ok_ready ++
+        msg('1', "") ++ msg('t', "\x00\x00") ++ rd_id_name ++ ok_ready ++
+        bound ++ rd_mixed ++ row ++ msg('C', "SELECT 1\x00") ++ ok_ready);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    const formats: []const @import("wire.zig").Format = &.{ .binary, .text };
+    {
+        var rows = try c.query("SELECT id, name FROM t", .{ .result_formats = formats });
+        defer rows.deinit();
+        try testing.expectEqual(@import("wire.zig").Format.binary, rows.columns()[0].format);
+        try testing.expectEqual(@import("wire.zig").Format.text, rows.columns()[1].format);
+        const r = (try rows.next()).?;
+        try testing.expectEqualSlices(u8, "\x00\x00\x00\x07", r.get(0).?);
+        try testing.expectEqualStrings("ann", r.get(1).?);
+    }
+    var st = try c.prepare("SELECT id, name FROM t", .{});
+    defer st.deinit();
+    {
+        var rows = try st.query(.{ .result_formats = formats });
+        defer rows.deinit();
+        try testing.expectEqualSlices(u8, "\x00\x00\x00\x07", (try rows.next()).?.get(0).?);
+    }
+    // Bind: no parameter formats, no values, two result formats (binary, text).
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, p.written.items, "\x00\x00\x00\x00\x00\x02\x00\x01\x00\x00"));
+}
