@@ -2277,3 +2277,114 @@ test "libpq COPY IN refused by the server: the error's result, then ReadyForQuer
     try testing.expectEqual(@as(?conn.Notification, null), try c.nextNotification());
     try testing.expectEqual(conn.TransactionStatus.idle, c.transactionStatus());
 }
+
+// ── COPY, the query API ──────────────────────────────────────────────────────
+
+test "copyIn: the data through a Writer as CopyData, finish gives the Complete; abort fails it with a reason" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const A = Answers(&.{
+        trust_ok,
+        copy_in_2,
+        msg('C', "COPY 2\x00") ++ ok_ready,
+        copy_in_2,
+        msg('E', "SERROR\x00VERROR\x00C57014\x00MCOPY from stdin failed: no more\x00\x00") ++ ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    {
+        var cp = try c.copyIn("COPY t FROM STDIN", .{});
+        defer cp.deinit();
+        try testing.expectEqual(@as(usize, 2), cp.column_formats.len);
+        try cp.writer().writeAll("1\tx\n");
+        try cp.writer().print("{d}\t{s}\n", .{ 2, "y" });
+        try testing.expectEqualStrings("COPY 2", (try cp.finish()).tag());
+    }
+    {
+        var cp = try c.copyIn("COPY t FROM STDIN", .{});
+        defer cp.deinit();
+        try cp.writer().writeAll("3\tz\n");
+        try cp.abort("no more");
+        try testing.expectEqualStrings("57014", &c.serverError().?.sqlstate.code);
+    }
+    var tags: [32]u8 = undefined;
+    try testing.expectEqualStrings("QdcQf", p.sentTags(&tags));
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "d\x00\x00\x00\x0c1\tx\n2\ty\n") != null);
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "f\x00\x00\x00\x0cno more\x00") != null);
+    // What was buffered before the abort did not go.
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "3\tz") == null);
+}
+
+test "copyOut: the data through a Reader, the end at CopyDone; finish drops what is not read" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const A = Answers(&.{
+        trust_ok,
+        copy_out_2 ++ msg('d', "1\tx\n") ++ msg('N', "SNOTICE\x00VNOTICE\x00C00000\x00Mn\x00\x00") ++ msg('d', "2\ty\n") ++ msg('c', "") ++ msg('C', "COPY 2\x00") ++ ok_ready,
+        copy_out_2 ++ msg('d', "3\tz\n") ++ msg('d', "4\tw\n") ++ msg('c', "") ++ msg('C', "COPY 2\x00") ++ ok_ready,
+        copy_out_2 ++ msg('d', "5\tv\n") ++ msg('E', "SERROR\x00VERROR\x00C22012\x00Mdivision by zero\x00\x00") ++ ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    {
+        var cp = try c.copyOut("COPY t TO STDOUT", .{});
+        defer cp.deinit();
+        const all = try cp.reader().allocRemaining(testing.allocator, .unlimited);
+        defer testing.allocator.free(all);
+        try testing.expectEqualStrings("1\tx\n2\ty\n", all);
+        try testing.expectEqualStrings("COPY 2", (try cp.finish()).tag());
+    }
+    {
+        var cp = try c.copyOut("COPY t TO STDOUT", .{});
+        defer cp.deinit();
+        try testing.expectEqualStrings("3\tz\n", (try cp.next()).?);
+        try testing.expectEqualStrings("COPY 2", (try cp.finish()).tag());
+    }
+    {
+        var cp = try c.copyOut("COPY (SELECT 1/0) TO STDOUT", .{});
+        defer cp.deinit();
+        try testing.expectEqualStrings("5\tv\n", (try cp.next()).?);
+        try testing.expectEqual(@as(?[]const u8, null), try cp.next());
+        try testing.expectError(error.ServerError, cp.finish());
+        try testing.expectEqualStrings("22012", &c.serverError().?.sqlstate.code);
+    }
+    try testing.expectEqual(conn.TransactionStatus.idle, c.transactionStatus());
+}
+
+test "a statement that is not the COPY asked for runs to its end; query meets a COPY and leaves it; a new call ends an open COPY" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const A = Answers(&.{
+        trust_ok,
+        rd_id_name ++ row_1_ann ++ msg('C', "SELECT 1\x00") ++ ok_ready,
+        copy_out_2,
+        msg('d', "1\tx\n") ++ msg('c', "") ++ msg('C', "COPY 1\x00") ++ ok_ready,
+        parsed_bound ++ copy_in_2,
+        msg('E', "SERROR\x00VERROR\x00C57014\x00MCOPY from stdin failed: COPY abandoned by the client\x00\x00") ++ ok_ready,
+        copy_in_2,
+        msg('E', "SERROR\x00VERROR\x00C57014\x00MCOPY from stdin failed: COPY abandoned by the client\x00\x00") ++ ok_ready,
+        parsed_bound ++ msg('n', "") ++ msg('C', "SET\x00") ++ ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try testing.expectError(error.NotACopy, c.copyIn("SELECT id, name FROM t", .{}));
+    try testing.expectError(error.NotACopy, c.copyIn("COPY t TO STDOUT", .{}));
+    try testing.expectError(error.CopyNotSupported, c.query("COPY t FROM STDIN", .{}));
+    var cp = try c.copyIn("COPY t FROM STDIN", .{});
+    try cp.writer().writeAll("1\tx\n");
+    try testing.expectEqualStrings("SET", (try c.exec("SET x = 1", .{})).tag());
+    try testing.expectError(error.RowsClosed, cp.finish());
+    cp.deinit();
+    try testing.expect(!c.broken);
+    var tags: [32]u8 = undefined;
+    try testing.expectEqualStrings("QQPBDESfSQfPBDES", p.sentTags(&tags));
+}

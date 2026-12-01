@@ -2911,7 +2911,7 @@ test "simpleQuery: one Rows per statement; an empty query; an error stops the re
     finishQueries(&f);
 }
 
-test "query: a row of the wrong width breaks the connection; a COPY is refused for now" {
+test "query: a row of the wrong width breaks the connection; a COPY is left (copyIn / copyOut carry them)" {
     var threaded = startThreaded();
     defer threaded.deinit();
     const io = threaded.io();
@@ -2931,10 +2931,11 @@ test "query: a row of the wrong width breaks the connection; a COPY is refused f
     {
         var f: Fake = undefined;
         const c = try withQueries(io, &f, &(extended_reads ++ [_]Step{
-            .{ .send = parsed_bound ++ msg('H', "\x00\x00\x00") },
+            .{ .send = parsed_bound ++ msg('H', "\x00\x00\x00") ++ msg('d', "1\n") ++ msg('c', "") ++ msg('C', "COPY 1\x00") ++ msg('Z', "I") },
         }), .{});
+        // The COPY's data is dropped and the command read to its end.
         try testing.expectError(error.CopyNotSupported, c.query("COPY t TO STDOUT", .{}));
-        try testing.expect(c.broken);
+        try testing.expect(!c.broken);
         c.close();
         finishQueries(&f);
     }

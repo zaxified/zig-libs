@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **ADDITIVE + BEHAVIOUR (P2.2b):** COPY in the query API. `Conn.copyIn(sql, opts)`
+  → `CopyIn` (`writer()`: a `std.Io.Writer`, each buffer's worth one CopyData message;
+  `finish()` → `Complete`; `abort(reason)` → CopyFail, the server's 57014 in `serverError()`),
+  `Conn.copyOut(sql, opts)` → `CopyOut` (`reader()`: a `std.Io.Reader` over the CopyData
+  messages, `next()` for one message whole, `finish()` → `Complete`). A statement that is not
+  the COPY asked for runs to its end: `error.NotACopy`. `query` / `simpleQuery` meeting a COPY
+  now leave it (CopyFail / data dropped) and keep the connection, instead of closing it; a new
+  call ends an open COPY the same way (D3). Live: against libpq's calls, 71 API checks, 0
+  differences.
+
 - **2026-12-01** — **ADDITIVE + BEHAVIOUR (P2.2a):** libpq's COPY calls: `libpq.putCopyData`,
   `putCopyEnd` (CopyDone, or CopyFail with a message; a Sync after a COPY started through the
   extended protocol) and `getCopyData` (sync or async: `data` owned by the caller, `none`,

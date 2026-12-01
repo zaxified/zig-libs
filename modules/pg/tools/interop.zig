@@ -2785,7 +2785,94 @@ fn apiCheck(gpa: std.mem.Allocator, io: std.Io, info: []const u8) !struct { usiz
             std.debug.print("FAIL: api changed plan: prepared again with {d} columns, want 2\n", .{cols});
         }
     }
+    try copyApiCheck(a, c, &n, &bad, Pair);
     return .{ n, bad };
+}
+
+/// COPY through `copyIn` / `copyOut` against libpq's calls on the same
+/// server: the rows copied in and their tag, the bytes copied out (text and
+/// binary) and their tag, CopyFail's error, a statement that is no COPY.
+fn copyApiCheck(a: std.mem.Allocator, c: *pg.conn.Conn, n: *usize, bad: *usize, comptime Pair: type) !void {
+    const rows_in = "1\tone\n2\t\\N\n3\tthree\n";
+    _ = try c.exec("CREATE TEMP TABLE pgq_api_copy_l (a int, b text)", .{});
+    _ = try c.exec("CREATE TEMP TABLE pgq_api_copy_o (a int, b text)", .{});
+    {
+        var t: std.Io.Writer.Allocating = .init(a);
+        var r = try pg.libpq.exec(c, "COPY pgq_api_copy_l FROM STDIN");
+        r.deinit();
+        try pg.libpq.putCopyData(c, rows_in);
+        try pg.libpq.putCopyEnd(c, null);
+        while (try pg.libpq.getResult(c)) |res0| {
+            var res = res0;
+            defer res.deinit();
+            try t.writer.print("{s}\n", .{res.command_status});
+        }
+        var o: std.Io.Writer.Allocating = .init(a);
+        var cp = try c.copyIn("COPY pgq_api_copy_o FROM STDIN", .{});
+        defer cp.deinit();
+        // In pieces that do not follow the rows: the server joins them.
+        try cp.writer().writeAll(rows_in[0..5]);
+        try cp.writer().flush();
+        try cp.writer().writeAll(rows_in[5..]);
+        try o.writer.print("{s}\n", .{(try cp.finish()).tag()});
+        Pair.check("copyIn", t.written(), o.written(), n, bad);
+    }
+    inline for (.{ "COPY pgq_api_copy_o TO STDOUT", "COPY (SELECT a FROM pgq_api_copy_o ORDER BY a) TO STDOUT WITH (FORMAT binary)" }) |sql| {
+        var t: std.Io.Writer.Allocating = .init(a);
+        var r = try pg.libpq.exec(c, sql);
+        r.deinit();
+        while (true) switch (try pg.libpq.getCopyData(c, false)) {
+            .data => |d| {
+                try t.writer.writeAll(d);
+                c.gpa.free(d);
+            },
+            .none => unreachable,
+            .done => break,
+        };
+        while (try pg.libpq.getResult(c)) |res0| {
+            var res = res0;
+            defer res.deinit();
+            try t.writer.print("|{s}", .{res.command_status});
+        }
+        var o: std.Io.Writer.Allocating = .init(a);
+        var cp = try c.copyOut(sql, .{});
+        defer cp.deinit();
+        const all = try cp.reader().allocRemaining(a, .unlimited);
+        try o.writer.writeAll(all);
+        try o.writer.print("|{s}", .{(try cp.finish()).tag()});
+        Pair.check("copyOut: " ++ sql, t.written(), o.written(), n, bad);
+    }
+    {
+        var t: std.Io.Writer.Allocating = .init(a);
+        var r = try pg.libpq.exec(c, "COPY pgq_api_copy_l FROM STDIN");
+        r.deinit();
+        try pg.libpq.putCopyEnd(c, "given up");
+        while (try pg.libpq.getResult(c)) |res0| {
+            var res = res0;
+            defer res.deinit();
+            try t.writer.print("{s}\n", .{res.error_message});
+        }
+        var o: std.Io.Writer.Allocating = .init(a);
+        var cp = try c.copyIn("COPY pgq_api_copy_o FROM STDIN", .{});
+        defer cp.deinit();
+        try cp.abort("given up");
+        var text: std.Io.Writer.Allocating = .init(a);
+        try c.serverError().?.write(a, &text.writer, .{});
+        try o.writer.print("{s}\n", .{text.written()});
+        Pair.check("copyIn abort", t.written(), try std.mem.replaceOwned(u8, a, o.written(), "pgq_api_copy_o", "pgq_api_copy_l"), n, bad);
+    }
+    {
+        n.* += 1;
+        if (c.copyOut("SELECT 1", .{})) |cp0| {
+            var cp = cp0;
+            cp.deinit();
+            bad.* += 1;
+            std.debug.print("FAIL: api copyOut of a SELECT started a COPY\n", .{});
+        } else |e| if (e != error.NotACopy) {
+            bad.* += 1;
+            std.debug.print("FAIL: api copyOut of a SELECT: {t}\n", .{e});
+        }
+    }
 }
 
 fn canonDescription(w: *std.Io.Writer, params: []const u32, fields: []const pg.query.Field) !void {

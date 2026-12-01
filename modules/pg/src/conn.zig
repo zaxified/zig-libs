@@ -243,9 +243,14 @@ pub const ReplyError = Allocator.Error || std.Io.Cancelable || error{
     ProtocolViolation,
     /// A backend message over `Config.max_message_len`.
     MessageTooLarge,
-    /// The statement started a COPY. The COPY calls come in P2.2; until
-    /// then the connection is closed, since it cannot leave the COPY here.
+    /// The statement started a COPY, which `query` / `simpleQuery` do not
+    /// carry (`copyIn` / `copyOut` do): the COPY was ended (a COPY IN
+    /// failed, a COPY OUT's data dropped) and the connection goes on. In a
+    /// batch the connection is closed.
     CopyNotSupported,
+    /// `copyIn` / `copyOut`: the statement did not start a COPY of that
+    /// direction (it ran to its end, or its COPY was ended).
+    NotACopy,
 };
 
 /// What `query`, `exec` and `simpleQuery` fail with.
@@ -361,9 +366,11 @@ pub const Rows = struct {
             },
             .copy_in, .copy_out, .copy_both => {
                 r.state = .failed;
-                r.c.cursor_open = false;
-                r.c.m.lost(r.c.gpa);
-                r.c.desync();
+                if (r.mode == .batch) {
+                    r.c.cursor_open = false;
+                    r.c.m.lost(r.c.gpa);
+                    r.c.desync();
+                } else try r.toEnd(); // leaves the COPY
                 return error.CopyNotSupported;
             },
             .nonfatal_error, .pipeline_sync, .pipeline_aborted => {
@@ -576,6 +583,219 @@ pub const Statement = struct {
     pub fn deinit(st: *Statement) void {
         st.desc.deinit();
         st.* = undefined;
+    }
+};
+
+/// A COPY FROM STDIN in progress (`Conn.copyIn`). It borrows the
+/// connection: `finish`, `abort` or `deinit` it before the next call (which
+/// would otherwise end it, D3: CopyFail).
+pub const CopyIn = struct {
+    c: *Conn,
+    gen: u32,
+    /// The overall format and each column's, as the server announced them.
+    format: wire.Format,
+    column_formats: []wire.Format,
+    w: std.Io.Writer,
+
+    const vtable: std.Io.Writer.VTable = .{ .drain = drain };
+
+    /// Where the data goes; each buffer's worth is one CopyData message.
+    pub fn writer(ci: *CopyIn) *std.Io.Writer {
+        return &ci.w;
+    }
+
+    fn open(ci: *const CopyIn) bool {
+        return ci.gen == ci.c.cursor_gen and ci.c.cursor_open and ci.c.m.status == .copy_in;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const ci: *CopyIn = @fieldParentPtr("w", w);
+        const c = ci.c;
+        if (!ci.open() or c.broken) return error.WriteFailed;
+        const cw = c.writer();
+        if (w.end > 0) {
+            wire.writeCopyData(cw, w.buffered()) catch return ci.failed();
+            w.end = 0;
+        }
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            if (d.len > 0) wire.writeCopyData(cw, d) catch return ci.failed();
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        if (last.len > 0) for (0..splat) |_| {
+            wire.writeCopyData(cw, last) catch return ci.failed();
+        };
+        return n + last.len * splat;
+    }
+
+    fn failed(ci: *CopyIn) std.Io.Writer.Error {
+        ci.c.broken = true;
+        return error.WriteFailed;
+    }
+
+    /// Sends what is buffered and CopyDone, then reads the command's end:
+    /// its `Complete` (rows copied), or the server's error.
+    pub fn finish(ci: *CopyIn) (ReplyError || error{RowsClosed})!pgq.Complete {
+        return ci.end(null);
+    }
+
+    /// Fails the COPY (CopyFail with `reason`; what is buffered is
+    /// dropped) and reads the server's answer: `serverError()` then holds
+    /// its 57014 "COPY from stdin failed: <reason>".
+    pub fn abort(ci: *CopyIn, reason: []const u8) (ReplyError || error{ RowsClosed, EmbeddedNul })!void {
+        if (std.mem.indexOfScalar(u8, reason, 0) != null) return error.EmbeddedNul;
+        ci.w.end = 0;
+        _ = ci.end(reason) catch |e| switch (e) {
+            error.ServerError => return,
+            else => |x| return x,
+        };
+    }
+
+    fn end(ci: *CopyIn, reason: ?[]const u8) (ReplyError || error{RowsClosed})!pgq.Complete {
+        const c = ci.c;
+        if (!ci.open()) return error.RowsClosed;
+        if (c.broken) return c.lostCommand();
+        ci.w.flush() catch return c.lostCommand();
+        const w = c.writer();
+        if (reason) |m| {
+            wire.writeCopyFail(w, m) catch return c.lostCommand();
+        } else wire.writeCopyDone(w) catch return c.lostCommand();
+        c.m.copyInEnded();
+        var rows: Rows = .{ .c = c, .gen = c.cursor_gen };
+        defer rows.deinit();
+        try rows.begin();
+        return rows.complete().?;
+    }
+
+    /// Frees it; a COPY still open is failed (CopyFail) and read to its end.
+    pub fn deinit(ci: *CopyIn) void {
+        if (ci.open()) ci.abort(Conn.copy_abandoned) catch {};
+        ci.c.gpa.free(ci.w.buffer);
+        ci.c.gpa.free(ci.column_formats);
+        ci.* = undefined;
+    }
+};
+
+/// A COPY TO STDOUT in progress (`Conn.copyOut`). It borrows the
+/// connection: `finish` or `deinit` it before the next call (which would
+/// otherwise drop the rest of the data, D3).
+pub const CopyOut = struct {
+    c: *Conn,
+    gen: u32,
+    format: wire.Format,
+    column_formats: []wire.Format,
+    r: std.Io.Reader,
+    /// What is left of the current CopyData message (borrowed: `held`).
+    rest: []const u8 = &.{},
+    /// The server's CopyDone (or its error) was read.
+    ended: bool = false,
+    /// Why the reader failed (`error.ReadFailed`).
+    err: ?ReplyError = null,
+
+    const vtable: std.Io.Reader.VTable = .{ .stream = stream };
+
+    /// The data, each CopyData message's bytes in turn; the end of the
+    /// stream is the server's CopyDone. On `error.ReadFailed`, `failure()`
+    /// says why.
+    pub fn reader(co: *CopyOut) *std.Io.Reader {
+        return &co.r;
+    }
+
+    pub fn failure(co: *const CopyOut) ?ReplyError {
+        return co.err;
+    }
+
+    /// The next CopyData message whole (borrowed until the next read), or
+    /// null at the end. `reader()` and this may be mixed.
+    pub fn next(co: *CopyOut) (ReplyError || error{RowsClosed})!?[]const u8 {
+        if (co.rest.len > 0) {
+            const r = co.rest;
+            co.rest = &.{};
+            return r;
+        }
+        if (co.ended) return null;
+        if (co.gen != co.c.cursor_gen) return error.RowsClosed;
+        const c = co.c;
+        while (true) {
+            if (c.m.status != .copy_out) {
+                co.ended = true;
+                return null;
+            }
+            c.releaseHeld();
+            if (c.broken) return c.lostCommand();
+            if (c.deadline) |dl| switch (try c.waitUntil(dl)) {
+                .ready => {},
+                .again => continue,
+                .timeout => return c.interrupt(.timeout),
+                .canceled => return c.interrupt(.canceled),
+            };
+            var msg = c.readBackend() catch |e| switch (e) {
+                error.ConnectionLost => return c.lostCommand(),
+                error.Canceled => return c.interrupt(.canceled),
+                else => return Conn.replyError(e),
+            };
+            switch (msg.msg) {
+                .copy_data => |d| {
+                    c.held = msg;
+                    return d;
+                },
+                .copy_done => {
+                    msg.deinit(c.gpa);
+                    c.m.copyOutEnded();
+                    co.ended = true;
+                    return null;
+                },
+                .notice_response, .notification_response, .parameter_status => {
+                    defer msg.deinit(c.gpa);
+                    c.dispatch(msg.msg) catch |e| return Conn.replyError(e);
+                },
+                else => {
+                    // The data ended another way (an error): the command's
+                    // end has it (`finish`).
+                    defer msg.deinit(c.gpa);
+                    c.m.copyOutEnded();
+                    if (msg.msg == .error_response) c.keepServerError(msg.msg.error_response) catch |e| return e;
+                    c.dispatch(msg.msg) catch |e| return Conn.replyError(e);
+                    co.ended = true;
+                    return null;
+                },
+            }
+        }
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const co: *CopyOut = @fieldParentPtr("r", r);
+        if (co.rest.len == 0) {
+            co.rest = (co.next() catch |e| {
+                co.err = switch (e) {
+                    error.RowsClosed => error.ProtocolViolation,
+                    else => |x| x,
+                };
+                return error.ReadFailed;
+            }) orelse return error.EndOfStream;
+        }
+        const n = try w.write(limit.sliceConst(co.rest));
+        co.rest = co.rest[n..];
+        return n;
+    }
+
+    /// Drops the data not read yet and reads the command's end: its
+    /// `Complete` (rows copied), or the server's error.
+    pub fn finish(co: *CopyOut) (ReplyError || error{RowsClosed})!pgq.Complete {
+        if (co.gen != co.c.cursor_gen) return error.RowsClosed;
+        co.rest = &.{};
+        try co.c.leaveCopy(); // what is left of the data is dropped
+        var rows: Rows = .{ .c = co.c, .gen = co.c.cursor_gen };
+        defer rows.deinit();
+        try rows.begin();
+        return rows.complete().?;
+    }
+
+    pub fn deinit(co: *CopyOut) void {
+        if (co.gen == co.c.cursor_gen and co.c.cursor_open) co.c.drainCursor() catch {};
+        co.c.gpa.free(co.column_formats);
+        co.* = undefined;
     }
 };
 
@@ -1327,18 +1547,100 @@ pub const Conn = struct {
         // A batch's commands after its last sync point get one, so that the
         // server answers them (and ends their implicit transaction).
         if (c.unsynced != 0) try c.queueBatchSync();
-        while (true) switch (try c.pump()) {
-            // In a batch a null ends each command; the end is an idle machine
-            // with nothing queued.
-            .done => if (c.m.queued() == 0 and c.m.status == .idle) break,
-            .result => |r0| {
-                var r = r0;
-                r.deinit();
-            },
-            .columns, .row => {},
-        };
+        while (true) {
+            try c.leaveCopy();
+            switch (try c.pump()) {
+                // In a batch a null ends each command; the end is an idle
+                // machine with nothing queued.
+                .done => if (c.m.queued() == 0 and c.m.status == .idle) break,
+                .result => |r0| {
+                    var r = r0;
+                    r.deinit();
+                },
+                .columns, .row => {},
+            }
+        }
         if (c.m.pipeline != .off) c.m.exitPipeline() catch unreachable; // everything taken
         if (!c.interrupting) c.deadline = null;
+    }
+
+    const copy_abandoned = "COPY abandoned by the client";
+
+    /// A COPY the caller leaves (D3, an interrupted call, `query` meeting
+    /// one): a COPY IN is failed (CopyFail), a COPY OUT's data dropped as it
+    /// arrives, a COPY BOTH ended on this side and its data dropped.
+    fn leaveCopy(c: *Conn) ReplyError!void {
+        const w = c.writer();
+        switch (c.m.status) {
+            .copy_in => {
+                wire.writeCopyFail(w, copy_abandoned) catch return c.lostCommand();
+                if (c.m.currentCommand() != .simple) wire.writeSync(w) catch return c.lostCommand();
+                c.m.copyInEnded();
+            },
+            .copy_both => {
+                wire.writeCopyDone(w) catch return c.lostCommand();
+                c.m.copyInEnded();
+                c.m.copyOutEnded();
+            },
+            .copy_out => c.m.copyOutEnded(),
+            else => {},
+        }
+    }
+
+    // ── COPY ────────────────────────────────────────────────────────────────
+
+    /// A COPY FROM STDIN (`sql`, simple protocol): returns once the server
+    /// is ready for the data. Write the data to `copy.writer()` (each
+    /// buffer's worth goes out as a CopyData message), then `finish()` (the
+    /// command's `Complete`) or `abort(reason)` (CopyFail). A statement that
+    /// is not a COPY FROM STDIN runs to its end: `error.NotACopy`.
+    pub fn copyIn(c: *Conn, sql: []const u8, opts: CallOptions) CallError!CopyIn {
+        try c.beginCall();
+        c.setDeadline(opts.timeout);
+        const formats = try c.startCopy(sql, .copy_in);
+        errdefer c.gpa.free(formats.columns);
+        const buf = try c.gpa.alloc(u8, copy_buffer_len);
+        return .{ .c = c, .gen = c.cursor_gen, .format = formats.format, .column_formats = formats.columns, .w = .{ .buffer = buf, .vtable = &CopyIn.vtable } };
+    }
+
+    /// A COPY TO STDOUT (`sql`, simple protocol): read the data from
+    /// `copy.reader()` (each CopyData message's bytes in turn, the end at the
+    /// server's CopyDone), then `finish()` for the command's `Complete`. A
+    /// statement that is not a COPY TO STDOUT runs to its end:
+    /// `error.NotACopy`.
+    pub fn copyOut(c: *Conn, sql: []const u8, opts: CallOptions) CallError!CopyOut {
+        try c.beginCall();
+        c.setDeadline(opts.timeout);
+        const formats = try c.startCopy(sql, .copy_out);
+        return .{ .c = c, .gen = c.cursor_gen, .format = formats.format, .column_formats = formats.columns, .r = .{ .buffer = &.{}, .seek = 0, .end = 0, .vtable = &CopyOut.vtable } };
+    }
+
+    const copy_buffer_len = 64 * 1024;
+
+    /// Sends `sql` and reads up to the COPY's start; anything else is read
+    /// to its end (`NotACopy`, or the server's error).
+    fn startCopy(c: *Conn, sql: []const u8, want: pgq.Status) CallError!struct { format: wire.Format, columns: []wire.Format } {
+        try c.sendSimple(sql);
+        var failed = false;
+        while (true) switch (try c.pump()) {
+            .result => |r0| {
+                var r = r0;
+                defer r.deinit();
+                if (r.status == want) {
+                    const columns = try c.gpa.dupe(wire.Format, r.copy_column_formats);
+                    return .{ .format = r.copy_format, .columns = columns };
+                }
+                if (r.status == .fatal_error) failed = true;
+                // Not the COPY asked for: ended and read to the end.
+                try c.drainCursor();
+                return if (failed) error.ServerError else error.NotACopy;
+            },
+            .columns, .row => {},
+            .done => {
+                c.cursor_open = false;
+                return if (failed) error.ServerError else error.NotACopy;
+            },
+        };
     }
 
     // ── batches (the pipeline, as an object) ────────────────────────────────
