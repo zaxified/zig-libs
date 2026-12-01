@@ -494,7 +494,7 @@ test "exec: rows, notices to the hook, NOTIFY queued, ParameterStatus kept, an e
         .{ .send = msg('E', "SERROR\x00C22012\x00Mdivision by zero\x00\x00") ++ msg('Z', "E") },
     }, .{ .notice_handler = .{ .ctx = &notices, .handle = Notices.handle } });
     {
-        var r = try c.pqExec("SELECT 42");
+        var r = try conn.libpq.exec(c, "SELECT 42");
         defer r.deinit();
         try testing.expectEqualStrings("42", r.value(0, 0).?);
         try testing.expectEqual(conn.TransactionStatus.in_transaction, c.transactionStatus());
@@ -510,7 +510,7 @@ test "exec: rows, notices to the hook, NOTIFY queued, ParameterStatus kept, an e
     n.deinit(testing.allocator);
     try testing.expect((try c.nextNotification()) == null);
     {
-        var r = try c.pqExec("SELECT 1/0");
+        var r = try conn.libpq.exec(c, "SELECT 1/0");
         defer r.deinit();
         try testing.expectEqual(@import("query.zig").Status.fatal_error, r.status);
         try testing.expectEqualStrings("22012", r.errorField('C').?);
@@ -532,13 +532,13 @@ test "exec: a FATAL error and the server gone give libpq's field-less error; the
     }, .{});
     // The fake server closes after its script.
     {
-        var r = try c.pqExec("SELECT pg_terminate_backend(pg_backend_pid())");
+        var r = try conn.libpq.exec(c, "SELECT pg_terminate_backend(pg_backend_pid())");
         defer r.deinit();
         try testing.expectEqual(@import("query.zig").Status.fatal_error, r.status);
         try testing.expectEqual(@as(usize, 0), r.error_fields.len);
     }
     try testing.expect(c.broken);
-    try testing.expectError(error.ConnectionBroken, c.pqExec("SELECT 1"));
+    try testing.expectError(error.ConnectionBroken, conn.libpq.exec(c, "SELECT 1"));
     c.close();
     finishQueries(&f);
 }
@@ -553,12 +553,12 @@ test "execParams sends Parse, Bind, Describe, Execute, Sync; prepare Parse, Sync
         .{ .send = msg('1', "") ++ msg('2', "") ++ one_row ++ msg('Z', "I") }, .{ .read = 'P' }, .{ .read = 'S' }, .{ .send = msg('1', "") ++ msg('Z', "I") },
     }, .{});
     {
-        var r = try c.execParams("SELECT $1::int", .{ .types = &.{23}, .values = &.{"42"} });
+        var r = try conn.libpq.execParams(c, "SELECT $1::int", .{ .types = &.{23}, .values = &.{"42"} });
         defer r.deinit();
         try testing.expectEqualStrings("42", r.value(0, 0).?);
     }
     {
-        var r = try c.prepare("s", "SELECT 1", &.{});
+        var r = try conn.libpq.prepare(c, "s", "SELECT 1", &.{});
         defer r.deinit();
         try testing.expectEqual(@import("query.zig").Status.command_ok, r.status);
     }
@@ -576,15 +576,15 @@ test "refusals before anything is sent leave the connection usable" {
         .{ .read = 'Q' },
         .{ .send = one_row ++ msg('Z', "I") },
     }, .{});
-    try testing.expectError(error.EmbeddedNul, c.pqExec("SELECT \x00"));
-    try testing.expectError(error.EmbeddedNul, c.execParams("SELECT 1", .{ .types = &.{}, .values = &.{"a"}, .formats = &.{ .text, .text } }) catch |e| switch (e) {
+    try testing.expectError(error.EmbeddedNul, conn.libpq.exec(c, "SELECT \x00"));
+    try testing.expectError(error.EmbeddedNul, conn.libpq.execParams(c, "SELECT 1", .{ .types = &.{}, .values = &.{"a"}, .formats = &.{ .text, .text } }) catch |e| switch (e) {
         error.InvalidArgument => error.EmbeddedNul,
         else => e,
     });
-    try testing.expectError(error.InvalidArgument, c.execPrepared("s", .{ .types = &.{23} }));
-    try testing.expectError(error.EmbeddedNul, c.prepare("s\x00", "SELECT 1", &.{}));
+    try testing.expectError(error.InvalidArgument, conn.libpq.execPrepared(c, "s", .{ .types = &.{23} }));
+    try testing.expectError(error.EmbeddedNul, conn.libpq.prepare(c, "s\x00", "SELECT 1", &.{}));
     // Only the next query reaches the server.
-    var r = try c.pqExec("SELECT 42");
+    var r = try conn.libpq.exec(c, "SELECT 42");
     r.deinit();
     c.close();
     finishQueries(&f);
@@ -614,14 +614,14 @@ test "a value larger than the read buffer; the message limit; COPY pauses the co
             .{ .read = 'Q' },
             .{ .send = msg('H', "\x00\x00\x01\x00\x00") },
         }, .{});
-        var r = try c.pqExec("SELECT repeat('x', 200000)");
+        var r = try conn.libpq.exec(c, "SELECT repeat('x', 200000)");
         try testing.expectEqual(@as(usize, big_len), r.value(0, 0).?.len);
         r.deinit();
-        var copy = try c.pqExec("COPY (SELECT 1) TO STDOUT");
+        var copy = try conn.libpq.exec(c, "COPY (SELECT 1) TO STDOUT");
         try testing.expectEqual(@import("query.zig").Status.copy_out, copy.status);
         try testing.expectEqual(@as(usize, 1), copy.nfields());
         copy.deinit();
-        try testing.expectError(error.CopyInProgress, c.pqExec("SELECT 1"));
+        try testing.expectError(error.CopyInProgress, conn.libpq.exec(c, "SELECT 1"));
         c.close();
         finishQueries(&f);
     }
@@ -631,7 +631,7 @@ test "a value larger than the read buffer; the message limit; COPY pauses the co
             .{ .read = 'Q' },
             .{ .send = msg('T', rd_one_int) ++ big_row },
         }, .{ .max_message_len = 1000 });
-        try testing.expectError(error.MessageTooLarge, c.pqExec("SELECT repeat('x', 200000)"));
+        try testing.expectError(error.MessageTooLarge, conn.libpq.exec(c, "SELECT repeat('x', 200000)"));
         try testing.expect(c.broken);
         c.close();
         finishQueries(&f);
@@ -647,7 +647,7 @@ test "a reply out of protocol breaks the connection" {
         .{ .read = 'Q' },
         .{ .send = msg('D', "\x00\x01\x00\x00\x00\x011") },
     }, .{});
-    try testing.expectError(error.ProtocolViolation, c.pqExec("SELECT 1"));
+    try testing.expectError(error.ProtocolViolation, conn.libpq.exec(c, "SELECT 1"));
     try testing.expect(c.broken);
     c.close();
     finishQueries(&f);
@@ -844,7 +844,7 @@ test "connect_timeout=0 and negative mean no bound" {
 const Status = @import("query.zig").Status;
 
 fn expectNext(c: *conn.Conn, status: Status) !void {
-    var r = (try c.getResult()) orelse return error.TestUnexpectedResult;
+    var r = (try conn.libpq.getResult(c)) orelse return error.TestUnexpectedResult;
     defer r.deinit();
     try testing.expectEqual(status, r.status);
 }
@@ -862,19 +862,19 @@ test "sendQuery and getResult: a result per statement, then null; one command at
         .{ .read = 'Q' },
         .{ .send = msg('T', rd_one_int) ++ msg('D', "\x00\x01\x00\x00\x00\x017") ++ msg('C', "SELECT 1\x00") ++ msg('Z', "I") },
     }, .{});
-    try testing.expect((try c.getResult()) == null);
-    try c.sendQuery("SELECT 42; SET x = 1");
-    try testing.expectError(error.CommandInProgress, c.sendQuery("SELECT 2"));
-    try testing.expectError(error.CommandInProgress, c.enterPipelineMode());
+    try testing.expect((try conn.libpq.getResult(c)) == null);
+    try conn.libpq.sendQuery(c, "SELECT 42; SET x = 1");
+    try testing.expectError(error.CommandInProgress, conn.libpq.sendQuery(c, "SELECT 2"));
+    try testing.expectError(error.CommandInProgress, conn.libpq.enterPipelineMode(c));
     try testing.expectEqual(conn.TransactionStatus.active, c.transactionStatus());
     try expectNext(c, .tuples_ok);
     try expectNext(c, .command_ok);
-    try testing.expect((try c.getResult()) == null);
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     try testing.expectEqual(conn.TransactionStatus.idle, c.transactionStatus());
-    try testing.expect((try c.getResult()) == null);
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     // Sent and not taken: the next exec drops it.
-    try c.sendQuery("SELECT 42");
-    var r = try c.pqExec("SELECT 7");
+    try conn.libpq.sendQuery(c, "SELECT 42");
+    var r = try conn.libpq.exec(c, "SELECT 7");
     defer r.deinit();
     try testing.expectEqualStrings("7", r.value(0, 0).?);
     c.close();
@@ -893,34 +893,34 @@ test "pipeline: no Sync per command, nothing sent before the sync point, aborted
         .{ .read = 'P' }, .{ .read = 'S' },                           .{ .send = msg('1', "") ++ msg('2', "") ++ one_row ++ msg('1', "") ++ msg('2', "") ++ msg('E', "SERROR\x00C22012\x00Mdivision by zero\x00\x00") ++ msg('Z', "I") }, .{ .read = 'P' },
         .{ .read = 'S' }, .{ .send = msg('1', "") ++ msg('Z', "I") },
     }, .{});
-    try c.enterPipelineMode();
-    try testing.expectEqual(@import("query.zig").PipelineStatus.on, c.pipelineStatus());
-    try c.sendQueryParams("SELECT 42", .{});
-    try c.sendQueryParams("SELECT 1/0", .{});
-    try c.sendPrepare("p", "SELECT 3", &.{});
-    try testing.expectError(error.NotAllowedInPipelineMode, c.sendQuery("SELECT 1"));
-    try testing.expectError(error.NotAllowedInPipelineMode, c.pqExec("SELECT 1"));
-    try testing.expectError(error.CommandInProgress, c.exitPipelineMode());
-    try c.pipelineSync();
+    try conn.libpq.enterPipelineMode(c);
+    try testing.expectEqual(@import("query.zig").PipelineStatus.on, conn.libpq.pipelineStatus(c));
+    try conn.libpq.sendQueryParams(c, "SELECT 42", .{});
+    try conn.libpq.sendQueryParams(c, "SELECT 1/0", .{});
+    try conn.libpq.sendPrepare(c, "p", "SELECT 3", &.{});
+    try testing.expectError(error.NotAllowedInPipelineMode, conn.libpq.sendQuery(c, "SELECT 1"));
+    try testing.expectError(error.NotAllowedInPipelineMode, conn.libpq.exec(c, "SELECT 1"));
+    try testing.expectError(error.CommandInProgress, conn.libpq.exitPipelineMode(c));
+    try conn.libpq.pipelineSync(c);
     try expectNext(c, .tuples_ok);
-    try testing.expect((try c.getResult()) == null);
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     try expectNext(c, .fatal_error);
-    try testing.expectEqual(@import("query.zig").PipelineStatus.aborted, c.pipelineStatus());
-    try testing.expect((try c.getResult()) == null);
+    try testing.expectEqual(@import("query.zig").PipelineStatus.aborted, conn.libpq.pipelineStatus(c));
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     try expectNext(c, .pipeline_aborted);
-    try testing.expect((try c.getResult()) == null);
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     try expectNext(c, .pipeline_sync);
-    try testing.expectEqual(@import("query.zig").PipelineStatus.on, c.pipelineStatus());
-    try testing.expect((try c.getResult()) == null);
+    try testing.expectEqual(@import("query.zig").PipelineStatus.on, conn.libpq.pipelineStatus(c));
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     // Buffered until sent: sendPipelineSync, then flush.
-    try c.sendPrepare("q", "SELECT 4", &.{});
-    try c.sendPipelineSync();
+    try conn.libpq.sendPrepare(c, "q", "SELECT 4", &.{});
+    try conn.libpq.sendPipelineSync(c);
     try c.flush();
     try expectNext(c, .command_ok);
-    try testing.expect((try c.getResult()) == null);
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     try expectNext(c, .pipeline_sync);
-    try c.exitPipelineMode();
-    try testing.expectError(error.NotInPipelineMode, c.pipelineSync());
+    try conn.libpq.exitPipelineMode(c);
+    try testing.expectError(error.NotInPipelineMode, conn.libpq.pipelineSync(c));
     c.close();
     finishQueries(&f);
     try testing.expectEqual(@as(usize, 12), f.seen[0].reads.load(.monotonic));
@@ -960,15 +960,15 @@ test "isBusy and consumeInput: busy until the reply is in, then getResult does n
         .{ .sleep = 300 },
         .{ .send = one_row ++ msg('Z', "I") },
     }, .{});
-    try testing.expect(!(try c.isBusy()));
-    try c.sendQuery("SELECT 42");
-    try testing.expect(try c.isBusy());
-    try c.consumeInput(.fromMilliseconds(20));
-    try testing.expect(try c.isBusy());
-    while (try c.isBusy()) try c.consumeInput(null);
+    try testing.expect(!(try conn.libpq.isBusy(c)));
+    try conn.libpq.sendQuery(c, "SELECT 42");
+    try testing.expect(try conn.libpq.isBusy(c));
+    try conn.libpq.consumeInput(c, .fromMilliseconds(20));
+    try testing.expect(try conn.libpq.isBusy(c));
+    while (try conn.libpq.isBusy(c)) try conn.libpq.consumeInput(c, null);
     try expectNext(c, .tuples_ok);
-    try testing.expect(!(try c.isBusy()));
-    try testing.expect((try c.getResult()) == null);
+    try testing.expect(!(try conn.libpq.isBusy(c)));
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     c.close();
     finishQueries(&f);
 }
@@ -982,16 +982,16 @@ test "a connection lost under a command: its error result once, then null; sends
         .{ .read = 'Q' },
         .hangup,
     }, .{});
-    try c.sendQuery("SELECT 1");
+    try conn.libpq.sendQuery(c, "SELECT 1");
     {
-        var r = (try c.getResult()).?;
+        var r = (try conn.libpq.getResult(c)).?;
         defer r.deinit();
         try testing.expectEqual(Status.fatal_error, r.status);
         try testing.expectEqual(@as(usize, 0), r.error_fields.len);
     }
-    try testing.expect((try c.getResult()) == null);
-    try testing.expectError(error.ConnectionBroken, c.sendQuery("SELECT 1"));
-    try testing.expectError(error.ConnectionBroken, c.enterPipelineMode());
+    try testing.expect((try conn.libpq.getResult(c)) == null);
+    try testing.expectError(error.ConnectionBroken, conn.libpq.sendQuery(c, "SELECT 1"));
+    try testing.expectError(error.ConnectionBroken, conn.libpq.enterPipelineMode(c));
     try testing.expectEqual(conn.TransactionStatus.unknown, c.transactionStatus());
     c.close();
     finishQueries(&f);
@@ -1016,14 +1016,14 @@ test "a request goes out when sent, and so does a flush request outside pipeline
         .{ .read = 'Q' },
         .{ .send = one_row ++ msg('Z', "I") },
     }, .{});
-    try c.sendFlushRequest();
+    try conn.libpq.sendFlushRequest(c);
     try expectReads(&f, 1);
-    try c.sendQuery("SELECT 42");
+    try conn.libpq.sendQuery(c, "SELECT 42");
     // Nothing waited on the reply: the query went out with the send.
     try expectReads(&f, 2);
-    try testing.expectError(error.CommandInProgress, c.sendFlushRequest());
+    try testing.expectError(error.CommandInProgress, conn.libpq.sendFlushRequest(c));
     try expectNext(c, .tuples_ok);
-    try testing.expect((try c.getResult()) == null);
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     c.close();
     finishQueries(&f);
 }
@@ -1034,14 +1034,14 @@ test "the extended synchronous calls are refused in pipeline mode before anythin
     const io = threaded.io();
     var f: Fake = undefined;
     const c = try withQueries(io, &f, &.{}, .{});
-    try c.enterPipelineMode();
-    try testing.expectError(error.NotAllowedInPipelineMode, c.execParams("SELECT 1", .{}));
-    try testing.expectError(error.NotAllowedInPipelineMode, c.prepare("s", "SELECT 1", &.{}));
-    try testing.expectError(error.NotAllowedInPipelineMode, c.execPrepared("s", .{}));
-    try testing.expectError(error.NotAllowedInPipelineMode, c.describePrepared("s"));
-    try testing.expectError(error.NotAllowedInPipelineMode, c.closePortal("p"));
+    try conn.libpq.enterPipelineMode(c);
+    try testing.expectError(error.NotAllowedInPipelineMode, conn.libpq.execParams(c, "SELECT 1", .{}));
+    try testing.expectError(error.NotAllowedInPipelineMode, conn.libpq.prepare(c, "s", "SELECT 1", &.{}));
+    try testing.expectError(error.NotAllowedInPipelineMode, conn.libpq.execPrepared(c, "s", .{}));
+    try testing.expectError(error.NotAllowedInPipelineMode, conn.libpq.describePrepared(c, "s"));
+    try testing.expectError(error.NotAllowedInPipelineMode, conn.libpq.closePortal(c, "p"));
     try testing.expectEqual(@as(usize, 0), c.m.queued());
-    try c.exitPipelineMode();
+    try conn.libpq.exitPipelineMode(c);
     c.close();
     finishQueries(&f);
     try testing.expectEqual(@as(usize, 0), f.seen[0].reads.load(.monotonic));
@@ -1057,7 +1057,7 @@ test "read-ahead: a notice behind a finished result, ReadyForQuery taken by next
         .{ .read = 'Q' },
         .{ .send = one_row ++ msg('N', "SNOTICE\x00C00000\x00Mbehind\x00\x00") ++ msg('Z', "T") },
     }, .{ .notice_handler = .{ .ctx = &notices, .handle = Notices.handle } });
-    try c.sendQuery("SELECT 42");
+    try conn.libpq.sendQuery(c, "SELECT 42");
     try expectNext(c, .tuples_ok);
     // The notice came behind the result and is taken at once (pqParseInput3
     // takes notices in any state); the ReadyForQuery waits.
@@ -1065,7 +1065,7 @@ test "read-ahead: a notice behind a finished result, ReadyForQuery taken by next
     try testing.expectEqual(conn.TransactionStatus.active, c.transactionStatus());
     try testing.expect((try c.nextNotification()) == null);
     try testing.expectEqual(conn.TransactionStatus.in_transaction, c.transactionStatus());
-    try testing.expect((try c.getResult()) == null);
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     c.close();
     finishQueries(&f);
 }
@@ -1100,16 +1100,16 @@ test "isBusy does not wait on a message that has only partly arrived" {
         .{ .sleep = 400 },
         .{ .send = d_row[6..] ++ msg('C', "SELECT 1\x00") ++ msg('Z', "I") },
     }, .{});
-    try c.sendQuery("SELECT 42");
-    try c.consumeInput(.fromMilliseconds(150));
+    try conn.libpq.sendQuery(c, "SELECT 42");
+    try conn.libpq.consumeInput(c, .fromMilliseconds(150));
     const t0 = std.Io.Clock.awake.now(io);
-    try testing.expect(try c.isBusy());
+    try testing.expect(try conn.libpq.isBusy(c));
     try testing.expect(t0.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() < 150);
-    while (try c.isBusy()) try c.consumeInput(null);
-    var r = (try c.getResult()).?;
+    while (try conn.libpq.isBusy(c)) try conn.libpq.consumeInput(c, null);
+    var r = (try conn.libpq.getResult(c)).?;
     defer r.deinit();
     try testing.expectEqualStrings("42", r.value(0, 0).?);
-    try testing.expect((try c.getResult()) == null);
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     c.close();
     finishQueries(&f);
 }
@@ -1131,10 +1131,10 @@ test "error texts: the cursor from the query sent, the connection's text, the ve
     }, .{});
     const at_frm = "ERROR:  syntax error at or near \"FRM\"\nLINE 1: SELECT 1 FRM t\n                 ^\n";
     {
-        var r = try c.pqExec("SELECT 1 FRM t");
+        var r = try conn.libpq.exec(c, "SELECT 1 FRM t");
         defer r.deinit();
         try testing.expectEqualStrings(at_frm, r.error_message);
-        try testing.expectEqualStrings(at_frm, c.errorMessage());
+        try testing.expectEqualStrings(at_frm, conn.libpq.errorMessage(c));
         const v = try r.verboseErrorMessage(testing.allocator, .verbose, .always);
         defer testing.allocator.free(v);
         try testing.expectEqualStrings("ERROR:  42601: syntax error at or near \"FRM\"\nLINE 1: SELECT 1 FRM t\n                 ^\n", v);
@@ -1143,23 +1143,23 @@ test "error texts: the cursor from the query sent, the connection's text, the ve
         try testing.expectEqualStrings("ERROR:  42601\n", q);
     }
     {
-        var r = try c.pqExec("SELECT 42");
+        var r = try conn.libpq.exec(c, "SELECT 42");
         defer r.deinit();
         // A new command cycle clears the connection's text.
-        try testing.expectEqualStrings("", c.errorMessage());
+        try testing.expectEqualStrings("", conn.libpq.errorMessage(c));
         try testing.expectEqualStrings("", r.error_message);
         try testing.expectError(error.NotAnErrorResult, r.verboseErrorMessage(testing.allocator, .default, .errors));
     }
-    try testing.expectEqual(@import("message.zig").Verbosity.default, c.setErrorVerbosity(.terse));
+    try testing.expectEqual(@import("message.zig").Verbosity.default, conn.libpq.setErrorVerbosity(c, .terse));
     {
-        var r = try c.pqExec("SELECT 1 FRM t");
+        var r = try conn.libpq.exec(c, "SELECT 1 FRM t");
         defer r.deinit();
         try testing.expectEqualStrings("ERROR:  syntax error at or near \"FRM\" at character 10\n", r.error_message);
     }
-    _ = c.setErrorVerbosity(.default);
+    _ = conn.libpq.setErrorVerbosity(c, .default);
     {
         // libpq keeps no query text for a prepared statement's execution.
-        var r = try c.execPrepared("s", .{});
+        var r = try conn.libpq.execPrepared(c, "s", .{});
         defer r.deinit();
         try testing.expectEqualStrings("ERROR:  syntax error at or near \"FRM\" at character 10\n", r.error_message);
     }
@@ -1178,10 +1178,10 @@ test "error texts follow the client_encoding the server reports" {
         .{ .read = 'Q' },
         .{ .send = msg('E', "SERROR\x00Mbad\x00P3\x00\x00") ++ msg('Z', "I") },
     }, .{});
-    var set = try c.pqExec("SET client_encoding = 'LATIN1'");
+    var set = try conn.libpq.exec(c, "SET client_encoding = 'LATIN1'");
     set.deinit();
     // By byte: character 3 is the line break, so the cursor stays on line 1.
-    var r = try c.pqExec("\xc3\xa9\nx");
+    var r = try conn.libpq.exec(c, "\xc3\xa9\nx");
     defer r.deinit();
     try testing.expectEqualStrings("ERROR:  bad\nLINE 1: \xc3\xa9\n          ^\n", r.error_message);
     c.close();
@@ -1198,7 +1198,7 @@ test "a lost connection's result has a text of its own, after the server's" {
         .{ .send = msg('E', "SFATAL\x00C57P01\x00Mterminating\x00\x00") },
         .hangup,
     }, .{});
-    var r = try c.pqExec("SELECT 1");
+    var r = try conn.libpq.exec(c, "SELECT 1");
     defer r.deinit();
     try testing.expectEqualStrings("FATAL:  terminating\nconnection to the server lost\n", r.error_message);
     const v = try r.verboseErrorMessage(testing.allocator, .verbose, .always);
@@ -1218,7 +1218,7 @@ test "limits a server cannot push past: pending NOTIFYs, distinct parameters" {
             .{ .read = 'Q' },
             .{ .send = msg('A', "\x00\x00\x00\x01ch\x001\x00") ++ msg('A', "\x00\x00\x00\x01ch\x002\x00") ++ msg('A', "\x00\x00\x00\x01ch\x003\x00") ++ one_row ++ msg('Z', "I") },
         }, .{ .max_pending_notifications = 2 });
-        var r = try c.pqExec("SELECT 1");
+        var r = try conn.libpq.exec(c, "SELECT 1");
         r.deinit();
         try testing.expectEqual(@as(u64, 1), c.notifications_dropped);
         var n = (try c.nextNotification()).?;
@@ -1246,7 +1246,7 @@ test "limits a server cannot push past: pending NOTIFYs, distinct parameters" {
             .{ .read = 'Q' },
             .{ .send = many.items },
         }, .{});
-        try testing.expectError(error.ProtocolViolation, c.pqExec("SELECT 1"));
+        try testing.expectError(error.ProtocolViolation, conn.libpq.exec(c, "SELECT 1"));
         try testing.expect(c.broken);
         c.close();
         finishQueries(&f);
@@ -1266,9 +1266,9 @@ test "caller mistakes: a value out of range, a Bind over the protocol's size, a 
     // lengths are only read, never the bytes).
     var small: [1]u8 = .{0};
     const huge = @as([*]const u8, &small)[0 .. 1 << 30];
-    try testing.expectError(error.TooLarge, c.execParams("SELECT $1, $2, $3", .{ .values = &.{ huge, huge, huge } }));
+    try testing.expectError(error.TooLarge, conn.libpq.execParams(c, "SELECT $1, $2, $3", .{ .values = &.{ huge, huge, huge } }));
     // The connection is clean: the next query goes alone.
-    var r = try c.pqExec("SELECT 42");
+    var r = try conn.libpq.exec(c, "SELECT 42");
     defer r.deinit();
     try testing.expectEqualStrings("42", r.value(0, 0).?);
     try testing.expect(r.value(1, 0) == null);
@@ -1337,18 +1337,18 @@ test "a connection that ended: isBusy is false (PQisBusy), the calls refuse, the
     const io = threaded.io();
     var f: Fake = undefined;
     const c = try withQueries(io, &f, &.{ .{ .read = 'Q' }, .hangup }, .{});
-    try c.sendQuery("SELECT 1");
+    try conn.libpq.sendQuery(c, "SELECT 1");
     // The end of the stream is noticed, not an error of consumeInput.
-    try c.consumeInput(.fromSeconds(5));
+    try conn.libpq.consumeInput(c, .fromSeconds(5));
     try testing.expect(c.broken);
-    try testing.expect(!(try c.isBusy()));
-    try testing.expectError(error.ConnectionBroken, c.consumeInput(.fromMilliseconds(50)));
+    try testing.expect(!(try conn.libpq.isBusy(c)));
+    try testing.expectError(error.ConnectionBroken, conn.libpq.consumeInput(c, .fromMilliseconds(50)));
     try testing.expectError(error.ConnectionBroken, c.waitNotification(.fromMilliseconds(50)));
-    try testing.expectError(error.ConnectionBroken, c.sendFlushRequest());
-    try testing.expectError(error.ConnectionBroken, c.sendPipelineSync());
-    try testing.expectError(error.ConnectionBroken, c.pipelineSync());
+    try testing.expectError(error.ConnectionBroken, conn.libpq.sendFlushRequest(c));
+    try testing.expectError(error.ConnectionBroken, conn.libpq.sendPipelineSync(c));
+    try testing.expectError(error.ConnectionBroken, conn.libpq.pipelineSync(c));
     try expectNext(c, .fatal_error);
-    try testing.expect((try c.getResult()) == null);
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     c.close();
     finishQueries(&f);
 }
@@ -1362,8 +1362,8 @@ test "waitNotification gives a NOTIFY that was queued before the connection ende
         .{ .send = msg('A', "\x00\x00\x00\x01ch\x00one\x00") },
         .hangup,
     }, .{});
-    try c.consumeInput(.fromSeconds(5));
-    try c.consumeInput(.fromSeconds(5));
+    try conn.libpq.consumeInput(c, .fromSeconds(5));
+    try conn.libpq.consumeInput(c, .fromSeconds(5));
     try testing.expect(c.broken);
     var n = (try c.waitNotification(.fromMilliseconds(100))).?;
     try testing.expectEqualStrings("one", n.payload);
@@ -1379,8 +1379,8 @@ test "waitNotification gives a NOTIFY that was queued before the connection ende
 fn xResetPeer(io: std.Io, f: *Fake, pipeline: bool) !*conn.Conn {
     const c = try withQueries(io, f, &.{ .{ .sleep = 100 }, .hangup }, .{});
     errdefer c.close();
-    if (pipeline) try c.enterPipelineMode();
-    try c.sendFlushRequest();
+    if (pipeline) try conn.libpq.enterPipelineMode(c);
+    try conn.libpq.sendFlushRequest(c);
     try c.flush();
     try io.sleep(.fromMilliseconds(250), .awake);
     return c;
@@ -1394,7 +1394,7 @@ test "a write the peer refuses breaks the connection, whichever call made it" {
         // sendQuery's flush.
         var f: Fake = undefined;
         const c = try xResetPeer(io, &f, false);
-        try testing.expectError(error.ConnectionLost, c.sendQuery("SELECT 1"));
+        try testing.expectError(error.ConnectionLost, conn.libpq.sendQuery(c, "SELECT 1"));
         try testing.expect(c.broken);
         c.close();
         finishQueries(&f);
@@ -1406,7 +1406,7 @@ test "a write the peer refuses breaks the connection, whichever call made it" {
         const big = try testing.allocator.alloc(u8, 1 << 20);
         defer testing.allocator.free(big);
         @memset(big, 'a');
-        try testing.expectError(error.ConnectionLost, c.sendQuery(big));
+        try testing.expectError(error.ConnectionLost, conn.libpq.sendQuery(c, big));
         try testing.expect(c.broken);
         c.close();
         finishQueries(&f);
@@ -1415,8 +1415,8 @@ test "a write the peer refuses breaks the connection, whichever call made it" {
         // getResult flushes what a pipeline left buffered: its failure is the lost result.
         var f: Fake = undefined;
         const c = try xResetPeer(io, &f, true);
-        try c.sendQueryParams("SELECT 1", .{});
-        var r = (try c.getResult()).?;
+        try conn.libpq.sendQueryParams(c, "SELECT 1", .{});
+        var r = (try conn.libpq.getResult(c)).?;
         defer r.deinit();
         try testing.expectEqual(Status.fatal_error, r.status);
         try testing.expectEqual(@as(usize, 0), r.error_fields.len);
@@ -1427,8 +1427,8 @@ test "a write the peer refuses breaks the connection, whichever call made it" {
     {
         var f: Fake = undefined;
         const c = try xResetPeer(io, &f, true);
-        try c.sendQueryParams("SELECT 1", .{});
-        try testing.expectError(error.ConnectionLost, c.consumeInput(.fromMilliseconds(100)));
+        try conn.libpq.sendQueryParams(c, "SELECT 1", .{});
+        try testing.expectError(error.ConnectionLost, conn.libpq.consumeInput(c, .fromMilliseconds(100)));
         try testing.expect(c.broken);
         c.close();
         finishQueries(&f);
@@ -1436,7 +1436,7 @@ test "a write the peer refuses breaks the connection, whichever call made it" {
     {
         var f: Fake = undefined;
         const c = try xResetPeer(io, &f, true);
-        try c.sendFlushRequest();
+        try conn.libpq.sendFlushRequest(c);
         try testing.expectError(error.ConnectionLost, c.waitNotification(.fromMilliseconds(100)));
         try testing.expect(c.broken);
         c.close();
@@ -1446,8 +1446,8 @@ test "a write the peer refuses breaks the connection, whichever call made it" {
         // exitPipelineMode sends what is buffered.
         var f: Fake = undefined;
         const c = try xResetPeer(io, &f, true);
-        try c.sendFlushRequest();
-        try testing.expectError(error.ConnectionLost, c.exitPipelineMode());
+        try conn.libpq.sendFlushRequest(c);
+        try testing.expectError(error.ConnectionLost, conn.libpq.exitPipelineMode(c));
         try testing.expect(c.broken);
         c.close();
         finishQueries(&f);
@@ -1456,7 +1456,7 @@ test "a write the peer refuses breaks the connection, whichever call made it" {
         // pipelineSync sends the sync point.
         var f: Fake = undefined;
         const c = try xResetPeer(io, &f, true);
-        try testing.expectError(error.ConnectionLost, c.pipelineSync());
+        try testing.expectError(error.ConnectionLost, conn.libpq.pipelineSync(c));
         try testing.expect(c.broken);
         c.close();
         finishQueries(&f);
@@ -1469,8 +1469,8 @@ test "a reset while waiting for input ends the connection quietly, as the end of
     const io = threaded.io();
     var f: Fake = undefined;
     const c = try withQueries(io, &f, &.{ .{ .sleep = 100 }, .hangup }, .{});
-    try c.sendFlushRequest();
-    try c.consumeInput(.fromSeconds(5));
+    try conn.libpq.sendFlushRequest(c);
+    try conn.libpq.consumeInput(c, .fromSeconds(5));
     try testing.expect(c.broken);
     c.close();
     finishQueries(&f);
@@ -1486,14 +1486,14 @@ test "a message cut off by the end of the stream is the lost connection's result
         .{ .send = "D\x00\x00\x00\x64xxxxxxxxxx" },
         .hangup,
     }, .{});
-    try c.sendQuery("SELECT 1");
+    try conn.libpq.sendQuery(c, "SELECT 1");
     {
-        var r = (try c.getResult()).?;
+        var r = (try conn.libpq.getResult(c)).?;
         defer r.deinit();
         try testing.expectEqual(Status.fatal_error, r.status);
         try testing.expectEqual(@as(usize, 0), r.error_fields.len);
     }
-    try testing.expect((try c.getResult()) == null);
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     try testing.expect(c.broken);
     c.close();
     finishQueries(&f);
@@ -1515,7 +1515,7 @@ test "a header or message the protocol does not allow breaks the connection, sma
     inline for (bad) |reply| {
         var f: Fake = undefined;
         const c = try withQueries(io, &f, &.{ .{ .read = 'Q' }, .{ .send = reply } }, .{});
-        try testing.expectError(error.ProtocolViolation, c.pqExec("SELECT 1"));
+        try testing.expectError(error.ProtocolViolation, conn.libpq.exec(c, "SELECT 1"));
         try testing.expect(c.broken);
         c.close();
         finishQueries(&f);
@@ -1524,7 +1524,7 @@ test "a header or message the protocol does not allow breaks the connection, sma
     // script waits for an X that must not come.
     var f: Fake = undefined;
     const c = try withQueries(io, &f, &.{ .{ .read = 'Q' }, .{ .send = "Z\x00\x00\x00\x02" }, .{ .read = 'X' } }, .{});
-    try testing.expectError(error.ProtocolViolation, c.pqExec("SELECT 1"));
+    try testing.expectError(error.ProtocolViolation, conn.libpq.exec(c, "SELECT 1"));
     c.close();
     finishQueries(&f);
     try testing.expect(!f.seen[0].done);
@@ -1555,7 +1555,7 @@ test "max_message_len: a message of exactly that size is taken, one byte more is
             .{ .read = 'Q' },
             .{ .send = msg('T', rd_one_int) ++ msg('D', "\x00\x01\x00\x00\x03\xe2" ++ &v994) ++ msg('C', "SELECT 1\x00") ++ msg('Z', "I") },
         }, .{ .max_message_len = 1000 });
-        var r = try c.pqExec("SELECT 1");
+        var r = try conn.libpq.exec(c, "SELECT 1");
         defer r.deinit();
         try testing.expectEqual(@as(usize, 994), r.value(0, 0).?.len);
         c.close();
@@ -1567,7 +1567,7 @@ test "max_message_len: a message of exactly that size is taken, one byte more is
             .{ .read = 'Q' },
             .{ .send = msg('T', rd_one_int) ++ msg('D', "\x00\x01\x00\x00\x03\xe3" ++ &v995) },
         }, .{ .max_message_len = 1000 });
-        try testing.expectError(error.MessageTooLarge, c.pqExec("SELECT 1"));
+        try testing.expectError(error.MessageTooLarge, conn.libpq.exec(c, "SELECT 1"));
         try testing.expect(c.broken);
         c.close();
         finishQueries(&f);
@@ -1601,13 +1601,13 @@ test "at most 256 distinct ParameterStatus names: the 256th is kept, a 257th is 
         var f: Fake = undefined;
         const c = try withQueries(io, &f, &.{ .{ .read = 'Q' }, .{ .send = many.items } }, .{});
         if (count == room) {
-            var r = try c.pqExec("SELECT 1");
+            var r = try conn.libpq.exec(c, "SELECT 1");
             r.deinit();
             try testing.expectEqual(@as(usize, x_startup.max_parameters), c.parameters.count());
             try testing.expectEqualStrings("w", c.parameter("p0").?);
             try testing.expect(!c.broken);
         } else {
-            try testing.expectError(error.ProtocolViolation, c.pqExec("SELECT 1"));
+            try testing.expectError(error.ProtocolViolation, conn.libpq.exec(c, "SELECT 1"));
             try testing.expect(c.broken);
         }
         c.close();
@@ -1629,7 +1629,7 @@ test "a full NOTIFY queue drops its oldest only when that many are waiting, not 
     try testing.expectEqualStrings("1", n1.payload);
     n1.deinit(testing.allocator);
     // The third arrives with one waiting (2 was not taken): room for both.
-    try c.consumeInput(.fromSeconds(5));
+    try conn.libpq.consumeInput(c, .fromSeconds(5));
     try testing.expectEqual(@as(u64, 0), c.notifications_dropped);
     var n2 = (try c.waitNotification(.fromSeconds(5))).?;
     try testing.expectEqualStrings("2", n2.payload);
@@ -1651,16 +1651,16 @@ test "transaction status after an error in a transaction; the context setting ap
         .{ .read = 'Q' }, .{ .send = failure ++ msg('Z', "E") },
         .{ .read = 'Q' }, .{ .send = failure ++ msg('Z', "I") },
     }, .{});
-    try testing.expectEqual(x_message.ContextVisibility.errors, c.setErrorContextVisibility(.never));
+    try testing.expectEqual(x_message.ContextVisibility.errors, conn.libpq.setErrorContextVisibility(c, .never));
     {
-        var r = try c.pqExec("SELECT 1");
+        var r = try conn.libpq.exec(c, "SELECT 1");
         defer r.deinit();
         try testing.expectEqualStrings("ERROR:  boom\n", r.error_message);
         try testing.expectEqual(conn.TransactionStatus.in_error, c.transactionStatus());
     }
-    try testing.expectEqual(x_message.ContextVisibility.never, c.setErrorContextVisibility(.errors));
+    try testing.expectEqual(x_message.ContextVisibility.never, conn.libpq.setErrorContextVisibility(c, .errors));
     {
-        var r = try c.pqExec("SELECT 1");
+        var r = try conn.libpq.exec(c, "SELECT 1");
         defer r.deinit();
         try testing.expectEqualStrings("ERROR:  boom\nCONTEXT:  ctx\n", r.error_message);
         try testing.expectEqual(conn.TransactionStatus.idle, c.transactionStatus());
@@ -1679,12 +1679,12 @@ test "Describe and Close are different messages (protocol documentation: D and C
         .{ .read = 'C' }, .{ .read = 'S' }, .{ .send = msg('3', "") ++ msg('Z', "I") },
     }, .{});
     {
-        var r = try c.describePrepared("s");
+        var r = try conn.libpq.describePrepared(c, "s");
         defer r.deinit();
         try testing.expectEqual(Status.command_ok, r.status);
     }
     {
-        var r = try c.closePrepared("s");
+        var r = try conn.libpq.closePrepared(c, "s");
         defer r.deinit();
         try testing.expectEqual(Status.command_ok, r.status);
     }
@@ -1709,20 +1709,20 @@ test "formats are none or one per value; 65535 parameter types are allowed, 6553
         .{ .read = 'P' }, .{ .read = 'S' }, .{ .send = msg('1', "") ++ msg('Z', "I") },
     }, .{});
     // One format for two values is not what PQexecParams takes; nothing is sent.
-    try testing.expectError(error.InvalidArgument, c.sendQueryParams("SELECT $1, $2", .{ .values = &.{ "a", "b" }, .formats = &.{.text} }));
-    try testing.expectError(error.InvalidArgument, c.sendQueryPrepared("s", .{ .values = &.{ "a", "b" }, .formats = &.{.binary} }));
-    try testing.expectError(error.TooLarge, c.sendQueryParams("SELECT 1", .{ .types = &x_types_65536 }));
-    try testing.expectError(error.TooLarge, c.sendPrepare("s", "SELECT 1", &x_types_65536));
+    try testing.expectError(error.InvalidArgument, conn.libpq.sendQueryParams(c, "SELECT $1, $2", .{ .values = &.{ "a", "b" }, .formats = &.{.text} }));
+    try testing.expectError(error.InvalidArgument, conn.libpq.sendQueryPrepared(c, "s", .{ .values = &.{ "a", "b" }, .formats = &.{.binary} }));
+    try testing.expectError(error.TooLarge, conn.libpq.sendQueryParams(c, "SELECT 1", .{ .types = &x_types_65536 }));
+    try testing.expectError(error.TooLarge, conn.libpq.sendPrepare(c, "s", "SELECT 1", &x_types_65536));
     // One per value goes.
-    try c.sendQueryParams("SELECT $1, $2", .{ .values = &.{ "a", "b" }, .formats = &.{ .text, .binary } });
+    try conn.libpq.sendQueryParams(c, "SELECT $1, $2", .{ .values = &.{ "a", "b" }, .formats = &.{ .text, .binary } });
     try expectNext(c, .command_ok);
-    try testing.expect((try c.getResult()) == null);
-    try c.sendQueryParams("SELECT 1", .{ .types = &x_types_65535 });
+    try testing.expect((try conn.libpq.getResult(c)) == null);
+    try conn.libpq.sendQueryParams(c, "SELECT 1", .{ .types = &x_types_65535 });
     try expectNext(c, .command_ok);
-    try testing.expect((try c.getResult()) == null);
-    try c.sendPrepare("s", "SELECT 1", &x_types_65535);
+    try testing.expect((try conn.libpq.getResult(c)) == null);
+    try conn.libpq.sendPrepare(c, "s", "SELECT 1", &x_types_65535);
     try expectNext(c, .command_ok);
-    try testing.expect((try c.getResult()) == null);
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     c.close();
     finishQueries(&f);
     try testing.expect(f.seen[0].done);
@@ -1739,16 +1739,16 @@ test "pipeline: a sync into an empty queue goes out at once; a flush request whi
         .{ .read = 'D' }, .{ .read = 'E' },
         .{ .read = 'H' }, .{ .send = msg('G', "\x00\x00\x00") },
     }, .{});
-    try c.enterPipelineMode();
-    try c.pipelineSync();
+    try conn.libpq.enterPipelineMode(c);
+    try conn.libpq.pipelineSync(c);
     try expectReads(&f, 1);
     try expectNext(c, .pipeline_sync);
-    try c.sendQueryParams("COPY t FROM STDIN", .{});
-    try c.sendFlushRequest();
+    try conn.libpq.sendQueryParams(c, "COPY t FROM STDIN", .{});
+    try conn.libpq.sendFlushRequest(c);
     try c.flush();
     try expectNext(c, .copy_in);
-    try testing.expectError(error.CopyInProgress, c.sendPipelineSync());
-    try testing.expectError(error.CopyInProgress, c.pipelineSync());
+    try testing.expectError(error.CopyInProgress, conn.libpq.sendPipelineSync(c));
+    try testing.expectError(error.CopyInProgress, conn.libpq.pipelineSync(c));
     c.close();
     finishQueries(&f);
     try testing.expect(f.seen[0].done);
@@ -1763,10 +1763,10 @@ test "a NOTIFY behind a result not yet taken is queued at once (pqParseInput3 ta
         .{ .read = 'Q' },
         .{ .send = one_row ++ msg('A', "\x00\x00\x00\x01ch\x00hi\x00") ++ msg('Z', "I") },
     }, .{});
-    try c.sendQuery("SELECT 42");
+    try conn.libpq.sendQuery(c, "SELECT 42");
     try expectNext(c, .tuples_ok);
     try testing.expectEqual(@as(usize, 1), c.notifications.items.len - c.notification_head);
-    try testing.expect((try c.getResult()) == null);
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     var n = (try c.nextNotification()).?;
     try testing.expectEqualStrings("hi", n.payload);
     n.deinit(testing.allocator);
@@ -1787,16 +1787,16 @@ test "a message with no payload and one exactly as large as what is buffered cou
             .{ .sleep = 300 },
             .{ .send = msg('Z', "I") },
         }, .{});
-        try c.sendQuery("SELECT 42;");
-        try c.consumeInput(.fromSeconds(2));
+        try conn.libpq.sendQuery(c, "SELECT 42;");
+        try conn.libpq.consumeInput(c, .fromSeconds(2));
         try testing.expectEqual(@as(usize, 5), c.reader().buffered().len);
         const t0 = std.Io.Clock.awake.now(io);
-        try c.consumeInput(null);
+        try conn.libpq.consumeInput(c, null);
         try testing.expect(xSince(io, t0) < 150);
         try expectNext(c, .tuples_ok);
-        try testing.expect(!(try c.isBusy()));
+        try testing.expect(!(try conn.libpq.isBusy(c)));
         try expectNext(c, .empty_query);
-        try testing.expect((try c.getResult()) == null);
+        try testing.expect((try conn.libpq.getResult(c)) == null);
         c.close();
         finishQueries(&f);
     }
@@ -1809,13 +1809,13 @@ test "a message with no payload and one exactly as large as what is buffered cou
             .{ .sleep = 300 },
             .hangup,
         }, .{});
-        try c.sendQuery("SELECT 42");
-        try c.consumeInput(.fromSeconds(2));
+        try conn.libpq.sendQuery(c, "SELECT 42");
+        try conn.libpq.consumeInput(c, .fromSeconds(2));
         const t0 = std.Io.Clock.awake.now(io);
-        try c.consumeInput(null);
+        try conn.libpq.consumeInput(c, null);
         try testing.expect(xSince(io, t0) < 150);
         try expectNext(c, .tuples_ok);
-        try testing.expect((try c.getResult()) == null);
+        try testing.expect((try conn.libpq.getResult(c)) == null);
         c.close();
         finishQueries(&f);
     }
@@ -1844,19 +1844,19 @@ test "a message as large as the read buffer allows is waited for; one byte more 
             .{ .send = second },
         }, .{});
         try testing.expectEqual(room + 5, c.reader().buffer.len);
-        try c.sendQuery("SELECT 1");
+        try conn.libpq.sendQuery(c, "SELECT 1");
         // The message is awaited, not read now: neither consumeInput (once
         // the first part is in) nor isBusy waits for the rest, which comes
         // 300 ms later.
         const t0 = std.Io.Clock.awake.now(io);
-        try c.consumeInput(.fromSeconds(2));
-        try testing.expect(try c.isBusy());
+        try conn.libpq.consumeInput(c, .fromSeconds(2));
+        try testing.expect(try conn.libpq.isBusy(c));
         try testing.expect(xSince(io, t0) < 150);
-        while (try c.isBusy()) try c.consumeInput(.fromMilliseconds(100));
-        var r = (try c.getResult()).?;
+        while (try conn.libpq.isBusy(c)) try conn.libpq.consumeInput(c, .fromMilliseconds(100));
+        var r = (try conn.libpq.getResult(c)).?;
         defer r.deinit();
         try testing.expectEqual(room - 6, r.value(0, 0).?.len);
-        try testing.expect((try c.getResult()) == null);
+        try testing.expect((try conn.libpq.getResult(c)) == null);
         c.close();
         finishQueries(&f);
     }
@@ -1868,13 +1868,13 @@ test "a message as large as the read buffer allows is waited for; one byte more 
         defer testing.allocator.free(all);
         var f: Fake = undefined;
         const c = try withQueries(io, &f, &.{ .{ .read = 'Q' }, .{ .send = all } }, .{});
-        try c.sendQuery("SELECT 1");
+        try conn.libpq.sendQuery(c, "SELECT 1");
         const t0 = std.Io.Clock.awake.now(io);
-        while (try c.isBusy()) {
-            try c.consumeInput(.fromMilliseconds(100));
+        while (try conn.libpq.isBusy(c)) {
+            try conn.libpq.consumeInput(c, .fromMilliseconds(100));
             if (xSince(io, t0) > 3000) return error.TestStalled;
         }
-        var r = (try c.getResult()).?;
+        var r = (try conn.libpq.getResult(c)).?;
         defer r.deinit();
         try testing.expectEqual(room + 1 - 6, r.value(0, 0).?.len);
         c.close();
@@ -2577,7 +2577,7 @@ test "options on the connection: error verbosity, and at least one pending NOTIF
             .{ .read = 'Q' },
             .{ .send = syntax_error ++ msg('Z', "I") },
         }, .{ .verbosity = .terse });
-        var r = try c.pqExec("SELECT 1 FRM t");
+        var r = try conn.libpq.exec(c, "SELECT 1 FRM t");
         defer r.deinit();
         try testing.expectEqualStrings("ERROR:  syntax error at or near \"FRM\" at character 10\n", r.error_message);
         c.close();
@@ -2589,7 +2589,7 @@ test "options on the connection: error verbosity, and at least one pending NOTIF
             .{ .read = 'Q' },
             .{ .send = msg('A', "\x00\x00\x00\x01ch\x00pl\x00") ++ one_row ++ msg('Z', "I") },
         }, .{ .max_pending_notifications = 0 });
-        var r = try c.pqExec("SELECT 1");
+        var r = try conn.libpq.exec(c, "SELECT 1");
         r.deinit();
         try testing.expectEqual(@as(u64, 0), c.notifications_dropped);
         var n = (try c.nextNotification()).?;
@@ -2626,7 +2626,7 @@ test "before the server reports client_encoding the error cursor counts bytes, a
         .{ .read = 'Q' },
         .{ .send = msg('E', "SERROR\x00Mbad\x00P3\x00\x00") ++ msg('Z', "I") },
     }, .{});
-    var r = try c.pqExec("\xc3\xa9\nx");
+    var r = try conn.libpq.exec(c, "\xc3\xa9\nx");
     defer r.deinit();
     // By byte, character 3 is the line break: the cursor stays on line 1.
     try testing.expectEqualStrings("ERROR:  bad\nLINE 1: \xc3\xa9\n          ^\n", r.error_message);
@@ -2644,16 +2644,16 @@ test "a connection lost during a COPY ends the COPY's results with the lost-conn
         .{ .send = msg('H', "\x00\x00\x00") },
         .hangup,
     }, .{});
-    try c.sendQuery("COPY t TO STDOUT");
+    try conn.libpq.sendQuery(c, "COPY t TO STDOUT");
     try expectNext(c, .copy_out);
     // The end of the stream is seen; libpq's getCopyResult then answers the
     // lost connection's error, not another COPY result.
-    try c.consumeInput(.fromSeconds(2));
-    while (!c.broken) try c.consumeInput(.fromSeconds(2));
-    var r = (try c.getResult()).?;
+    try conn.libpq.consumeInput(c, .fromSeconds(2));
+    while (!c.broken) try conn.libpq.consumeInput(c, .fromSeconds(2));
+    var r = (try conn.libpq.getResult(c)).?;
     defer r.deinit();
     try testing.expectEqual(Status.fatal_error, r.status);
-    try testing.expect((try c.getResult()) == null);
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     c.close();
     finishQueries(&f);
 }
@@ -2668,7 +2668,7 @@ test "after a protocol violation nothing more is parsed from the stream" {
         .{ .read = 'Q' },
         .{ .send = msg('D', "\x00\x01\x00\x00\x00\x011") ++ msg('A', "\x00\x00\x00\x01ch\x00after\x00") },
     }, .{});
-    try testing.expectError(error.ProtocolViolation, c.pqExec("SELECT 1"));
+    try testing.expectError(error.ProtocolViolation, conn.libpq.exec(c, "SELECT 1"));
     try testing.expect(c.broken);
     // The stream is out of step: what follows is not read as messages.
     try testing.expect((try c.nextNotification()) == null);

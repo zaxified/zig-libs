@@ -381,13 +381,13 @@ test "TLS: a message of about 70 kB is taken by isBusy + consumeInput without st
     try s.start(io, .{ .later = reply.items, .later_ms = 100 });
     var buf: [256]u8 = undefined;
     const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} user=u sslmode=require", .{s.port()}), .{});
-    try c.sendQuery("SELECT repeat('v', 70000)");
+    try conn.libpq.sendQuery(c, "SELECT repeat('v', 70000)");
     const t0 = std.Io.Clock.awake.now(io);
-    while (try c.isBusy()) {
-        try c.consumeInput(.fromMilliseconds(200));
+    while (try conn.libpq.isBusy(c)) {
+        try conn.libpq.consumeInput(c, .fromMilliseconds(200));
         if (t0.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds() > 5000) return error.TestStalled;
     }
-    var r = (try c.getResult()).?;
+    var r = (try conn.libpq.getResult(c)).?;
     defer r.deinit();
     try testing.expectEqual(@as(usize, value_len), r.value(0, 0).?.len);
     c.close();
@@ -555,7 +555,7 @@ inline fn xtSince(io: std.Io, t0: std.Io.Timestamp) i64 {
 const XStatus = @import("query.zig").Status;
 
 fn xExpectNext(c: *conn.Conn, status: XStatus) !void {
-    var r = (try c.getResult()) orelse return error.TestUnexpectedResult;
+    var r = (try conn.libpq.getResult(c)) orelse return error.TestUnexpectedResult;
     defer r.deinit();
     try testing.expectEqual(status, r.status);
 }
@@ -598,7 +598,7 @@ fn xBurst(io: std.Io, s: *XServer) !*conn.Conn {
         .{ .send = msg('Z', "I") },
     } }});
     const c = try xConnect(io, s, "require");
-    try c.sendQuery("SELECT 42");
+    try conn.libpq.sendQuery(c, "SELECT 42");
     // Everything has arrived before the first read takes it.
     try io.sleep(.fromMilliseconds(250), .awake);
     try xExpectNext(c, .tuples_ok);
@@ -613,7 +613,7 @@ test "TLS: records already received are decrypted first by isBusy, nextNotificat
         var s: XServer = undefined;
         const c = try xBurst(io, &s);
         // The ReadyForQuery is in a record received: not busy.
-        try testing.expect(!(try c.isBusy()));
+        try testing.expect(!(try conn.libpq.isBusy(c)));
         c.close();
         s.finish();
     }
@@ -631,9 +631,9 @@ test "TLS: records already received are decrypted first by isBusy, nextNotificat
         const c = try xBurst(io, &s);
         // Something is there to take: no waiting for more.
         const t0 = std.Io.Clock.awake.now(io);
-        try c.consumeInput(.fromMilliseconds(400));
+        try conn.libpq.consumeInput(c, .fromMilliseconds(400));
         try testing.expect(xtSince(io, t0) < 200);
-        try testing.expect(!(try c.isBusy()));
+        try testing.expect(!(try conn.libpq.isBusy(c)));
         c.close();
         s.finish();
     }
@@ -649,9 +649,9 @@ test "TLS: consumeInput takes what it waited for; a second call finds nothing an
         .{ .send = msg('A', "\x00\x00\x00\x01ch\x00x\x00") },
     } }});
     const c = try xConnect(io, &s, "require");
-    try c.consumeInput(.fromSeconds(5));
+    try conn.libpq.consumeInput(c, .fromSeconds(5));
     const t0 = std.Io.Clock.awake.now(io);
-    try c.consumeInput(.fromMilliseconds(200));
+    try conn.libpq.consumeInput(c, .fromMilliseconds(200));
     try testing.expect(xtSince(io, t0) >= 150);
     var n = (try c.nextNotification()).?;
     try testing.expectEqualStrings("x", n.payload);
@@ -687,7 +687,7 @@ test "TLS: with a result waiting, more records than the plaintext buffer holds s
     var s: XServer = undefined;
     try s.start(io, &.{.{ .steps = &steps }});
     const c = try xConnect(io, &s, "require");
-    try c.sendQuery("SELECT 1; SELECT 2");
+    try conn.libpq.sendQuery(c, "SELECT 1; SELECT 2");
     try io.sleep(.fromMilliseconds(300), .awake);
     // The first result is ready and not taken, so what follows is not parsed
     // and stays in the buffer: more than the plaintext buffer can take.
@@ -696,11 +696,11 @@ test "TLS: with a result waiting, more records than the plaintext buffer holds s
     // The decrypting stopped with room for no whole record, records left.
     try testing.expect(c.reader().bufferedLen() > 65_536);
     try xExpectNext(c, .tuples_ok);
-    var r = (try c.getResult()).?;
+    var r = (try conn.libpq.getResult(c)).?;
     defer r.deinit();
     try testing.expectEqual(XStatus.tuples_ok, r.status);
     try testing.expectEqual(@as(usize, rows), r.ntuples);
-    try testing.expect((try c.getResult()) == null);
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     c.close();
     s.finish();
 }
@@ -718,15 +718,15 @@ test "TLS: a request sent while a message is half received does not touch the ha
     } }});
     const c = try xConnect(io, &s, "require");
     // The first 8 bytes wait, decrypted, in the read buffer.
-    try c.consumeInput(.fromSeconds(5));
+    try conn.libpq.consumeInput(c, .fromSeconds(5));
     try testing.expect(c.reader().bufferedLen() >= 8);
     // A query long enough to cover whatever the buffers' layout puts there.
     const sql = try testing.allocator.alloc(u8, 8000);
     defer testing.allocator.free(sql);
     @memset(sql, 'a');
-    try c.sendQuery(sql);
+    try conn.libpq.sendQuery(c, sql);
     try xExpectNext(c, .tuples_ok);
-    try testing.expect((try c.getResult()) == null);
+    try testing.expect((try conn.libpq.getResult(c)) == null);
     var n = (try c.nextNotification()).?;
     try testing.expectEqualStrings("hi", n.payload);
     n.deinit(testing.allocator);
@@ -746,7 +746,7 @@ test "TLS: a record header that cannot be a record breaks the connection at once
         try s.start(io, &.{.{ .steps = &.{.{ .raw = "\x17\x03\x03\x00\x00" }} }});
         const c = try xConnect(io, &s, "require");
         // The bytes are read, then taken for what they are: no waiting for a body.
-        try c.consumeInput(.fromSeconds(5));
+        try conn.libpq.consumeInput(c, .fromSeconds(5));
         try testing.expect(c.broken);
         c.close();
         s.finish();
@@ -762,7 +762,7 @@ test "TLS: a record header that cannot be a record breaks the connection at once
         } }});
         const c = try xConnect(io, &s, "require");
         const t0 = std.Io.Clock.awake.now(io);
-        try c.consumeInput(.fromSeconds(5));
+        try conn.libpq.consumeInput(c, .fromSeconds(5));
         try testing.expect(xtSince(io, t0) < 150);
         try testing.expect(!c.broken);
         c.close();

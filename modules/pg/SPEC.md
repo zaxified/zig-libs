@@ -312,8 +312,9 @@ and from this collection's `x509.hostname`:
   application_name (else fallback_application_name), client_encoding, then `PGDATESTYLE`,
   `PGTZ`, `PGGEQO` unless `default`.
 
-**The query API** (P2.0, being reshaped: libpq's behaviour, a Zig shape; the libpq-shaped calls
-below move to a `tools/` adapter that keeps the differential):
+**The query API** (P2.0: libpq's behaviour, a Zig shape). libpq's own API shape is the
+separate `pg.libpq` namespace below: what the live differential drives against libpq, and a
+path for code ported from libpq; `Conn` itself has only this API (owner, 2026-12-01).
 - `Conn.query(sql, args)` sends one statement through the extended protocol (Parse, Bind,
   Describe portal, Execute, Sync, as PQexecParams) and returns `Rows` once the server has
   described the result, finished the command or refused it. `Args`: values (null is SQL
@@ -353,8 +354,10 @@ below move to a `tools/` adapter that keeps the differential):
   call on the connection, D3) adds a sync point after such queries, which commits them, and
   drains the rest.
 
-**Queries** (`conn.Conn` over `query.Machine`: libpq's pqParseInput3 and PQgetResult rules,
-sans I/O):
+**libpq's API shape** (`pg.libpq`: functions taking the `Conn` first, `libpq.getResult(c)`;
+over `query.Machine`: libpq's pqParseInput3 and PQgetResult rules, sans I/O). The calls named
+in this part are `libpq.*`, except `nextNotification`, `waitNotification` and
+`transactionStatus`, which stay on `Conn`:
 - **Calls.** `exec` (PQexec: one Query message, any number of statements, the last result);
   `execParams` (Parse of the unnamed statement, Bind, Describe portal, Execute, Sync);
   `prepare` (Parse, Sync); `execPrepared`; `describePrepared` / `describePortal`;
@@ -685,6 +688,16 @@ second session after 300 ms arrives through `waitNotification`; a wait of 200 ms
 nothing sent returns null after 200 ms; a `pg_sleep(0.3)` query polled with `isBusy` +
 `consumeInput(50 ms)` is taken after about 7 polls. libpq has no single call for these, so
 they are checked against the server, not against libpq.
+
+**The query API, live** (`apiCheck`, 2026-12-01): `Conn.query` + `collect` / `serverError`,
+`simpleQuery` and `batch` against `pg.libpq` (the shape the query differential holds to libpq) on
+the same server, in one canonical text per result (columns with type and format, every cell,
+the tag; an error's every field and its default text): 9 single statements (rows, parameters
+with a NULL, no rows, three kinds of error, a SET, an empty query, per-column binary/text
+result formats taken column by column from libpq's all-text and all-binary runs), a
+five-statement script stopped by an error, and a batch of two sync segments with an error and
+an aborted query. 11 checks, 0 differences. Negative control: dropping the per-column formats
+on the API side is reported.
 
 libpq's lines are recorded in `src/testdata/query_libpq.txt`, which is stable from run to run.
 

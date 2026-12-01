@@ -2039,21 +2039,21 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
         // The calls libpq answers with 1 or 0 print OK or FAIL.
         const done: ?anyerror!void = switch (op) {
             .send => |req| sendRequest(a, conn.?, req.*),
-            .pipeline_enter => conn.?.enterPipelineMode(),
-            .pipeline_exit => conn.?.exitPipelineMode(),
-            .pipeline_sync => conn.?.pipelineSync(),
-            .send_pipeline_sync => conn.?.sendPipelineSync(),
-            .flush_request => conn.?.sendFlushRequest(),
+            .pipeline_enter => pg.libpq.enterPipelineMode(conn.?),
+            .pipeline_exit => pg.libpq.exitPipelineMode(conn.?),
+            .pipeline_sync => pg.libpq.pipelineSync(conn.?),
+            .send_pipeline_sync => pg.libpq.sendPipelineSync(conn.?),
+            .flush_request => pg.libpq.sendFlushRequest(conn.?),
             .flush => conn.?.flush(),
             .wait => |ms| io.sleep(.fromMilliseconds(ms), .awake),
             .error_settings => |x| blk: {
-                _ = conn.?.setErrorVerbosity(switch (x.verbosity) {
+                _ = pg.libpq.setErrorVerbosity(conn.?, switch (x.verbosity) {
                     0 => .terse,
                     1 => .default,
                     2 => .verbose,
                     3 => .sqlstate,
                 });
-                _ = conn.?.setErrorContextVisibility(switch (x.context) {
+                _ = pg.libpq.setErrorContextVisibility(conn.?, switch (x.context) {
                     0 => .never,
                     1 => .errors,
                     else => .always,
@@ -2068,7 +2068,7 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
             continue;
         }
         if (op == .get_result) {
-            var res = conn.?.getResult() catch |e| {
+            var res = pg.libpq.getResult(conn.?) catch |e| {
                 try out.print("ERROR-{s} nf=0 nt=0 f= p= v= cmd= tup= oid=0 e=", .{@errorName(e)});
                 try oursTrailer(a, gpa, conn.?, &notices, false, out);
                 continue;
@@ -2094,14 +2094,14 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
                 try out.writeAll("CONNECTED\n");
                 continue;
             },
-            .query => |sql| conn.?.pqExec(sql),
-            .exec_params => |x| conn.?.execParams(x.sql, .{ .types = x.types, .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
-            .prepare => |x| conn.?.prepare(x.name, x.sql, x.types),
-            .exec_prepared => |x| conn.?.execPrepared(x.name, .{ .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
-            .describe_prepared => |n| conn.?.describePrepared(n),
-            .describe_portal => |n| conn.?.describePortal(n),
-            .close_prepared => |n| conn.?.closePrepared(n),
-            .close_portal => |n| conn.?.closePortal(n),
+            .query => |sql| pg.libpq.exec(conn.?, sql),
+            .exec_params => |x| pg.libpq.execParams(conn.?, x.sql, .{ .types = x.types, .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
+            .prepare => |x| pg.libpq.prepare(conn.?, x.name, x.sql, x.types),
+            .exec_prepared => |x| pg.libpq.execPrepared(conn.?, x.name, .{ .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
+            .describe_prepared => |n| pg.libpq.describePrepared(conn.?, n),
+            .describe_portal => |n| pg.libpq.describePortal(conn.?, n),
+            .close_prepared => |n| pg.libpq.closePrepared(conn.?, n),
+            .close_portal => |n| pg.libpq.closePortal(conn.?, n),
             else => unreachable,
         };
         defer if (res) |*r| r.deinit() else |_| {};
@@ -2123,14 +2123,14 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
 
 fn sendRequest(a: std.mem.Allocator, c: *pg.conn.Conn, op: script.Op) !void {
     return switch (op) {
-        .query => |sql| c.sendQuery(sql),
-        .exec_params => |x| c.sendQueryParams(x.sql, .{ .types = x.types, .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
-        .prepare => |x| c.sendPrepare(x.name, x.sql, x.types),
-        .exec_prepared => |x| c.sendQueryPrepared(x.name, .{ .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
-        .describe_prepared => |n| c.sendDescribePrepared(n),
-        .describe_portal => |n| c.sendDescribePortal(n),
-        .close_prepared => |n| c.sendClosePrepared(n),
-        .close_portal => |n| c.sendClosePortal(n),
+        .query => |sql| pg.libpq.sendQuery(c, sql),
+        .exec_params => |x| pg.libpq.sendQueryParams(c, x.sql, .{ .types = x.types, .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
+        .prepare => |x| pg.libpq.sendPrepare(c, x.name, x.sql, x.types),
+        .exec_prepared => |x| pg.libpq.sendQueryPrepared(c, x.name, .{ .values = @ptrCast(x.values), .formats = try wireFormats(a, x.formats), .result_format = @fromBackingInt(x.result_format) }),
+        .describe_prepared => |n| pg.libpq.sendDescribePrepared(c, n),
+        .describe_portal => |n| pg.libpq.sendDescribePortal(c, n),
+        .close_prepared => |n| pg.libpq.sendClosePrepared(c, n),
+        .close_portal => |n| pg.libpq.sendClosePortal(c, n),
         else => unreachable,
     };
 }
@@ -2160,7 +2160,7 @@ fn oursTrailer(a: std.mem.Allocator, gpa: std.mem.Allocator, c: *pg.conn.Conn, n
     };
     var params: [script.watched_parameters.len]?[]const u8 = undefined;
     for (script.watched_parameters, &params) |name, *pp| pp.* = c.parameter(name);
-    try script.trailer(out, notices.list.items, notifies.items, tx, @backingInt(c.pipelineStatus()), &params, if (conn_error) c.errorMessage() else null);
+    try script.trailer(out, notices.list.items, notifies.items, tx, @backingInt(pg.libpq.pipelineStatus(c)), &params, if (conn_error) pg.libpq.errorMessage(c) else null);
 }
 
 fn wireFormats(a: std.mem.Allocator, f: []const u16) ![]pg.wire.Format {
@@ -2214,6 +2214,10 @@ fn queryDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process
     }
     n += 1;
     if (!try waitCheck(gpa, io, .none, ci, "tcp")) mismatches += 1;
+    const api_n, const api_bad = try apiCheck(gpa, io, ci);
+    std.debug.print("interop-pg: query API vs libpq's shape: {d} checks, {d} differences\n", .{ api_n, api_bad });
+    n += api_n;
+    mismatches += api_bad;
     return .{ n, mismatches };
 }
 
@@ -2340,12 +2344,12 @@ fn waitCheck(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, inf
     defer listener.close();
     const sender = try pg.conn.connect(gpa, io, &r, options, null);
     defer sender.close();
-    var res = try listener.pqExec("LISTEN pgq_wait");
+    var res = try pg.libpq.exec(listener, "LISTEN pgq_wait");
     res.deinit();
     const Later = struct {
         fn send(c: *pg.conn.Conn, io2: std.Io) void {
             io2.sleep(.fromMilliseconds(300), .awake) catch return;
-            var x = c.pqExec("NOTIFY pgq_wait, 'later'") catch return;
+            var x = pg.libpq.exec(c, "NOTIFY pgq_wait, 'later'") catch return;
             x.deinit();
         }
     };
@@ -2365,13 +2369,13 @@ fn waitCheck(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, inf
     const none = (try listener.waitNotification(.fromMilliseconds(200))) == null;
     const quiet = quiet_start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
     // A slow query: busy until its reply, then taken without waiting.
-    try listener.sendQuery("SELECT pg_sleep(0.3), 'slept'");
+    try pg.libpq.sendQuery(listener, "SELECT pg_sleep(0.3), 'slept'");
     var polls: usize = 0;
-    while (try listener.isBusy()) : (polls += 1) try listener.consumeInput(.fromMilliseconds(50));
-    var slow = (try listener.getResult()) orelse return false;
+    while (try pg.libpq.isBusy(listener)) : (polls += 1) try pg.libpq.consumeInput(listener, .fromMilliseconds(50));
+    var slow = (try pg.libpq.getResult(listener)) orelse return false;
     defer slow.deinit();
     const slept = slow.status == .tuples_ok and std.mem.eql(u8, slow.value(0, 1) orelse "", "slept");
-    const end = (try listener.getResult()) == null;
+    const end = (try pg.libpq.getResult(listener)) == null;
     const ok = notified and waited >= 250 and none and quiet >= 150 and quiet < 2000 and slept and end and polls >= 2;
     if (!ok) std.debug.print("FAIL: wait [{s}]: notified {} after {d} ms, none {} in {d} ms, slow query {} after {d} polls, end {}\n", .{ label, notified, waited, none, quiet, slept, polls, end });
     std.debug.print("interop-pg: wait [{s}]: NOTIFY after {d} ms, quiet {d} ms, {d} polls\n", .{ label, waited, quiet, polls });
@@ -2395,7 +2399,7 @@ fn cancelCheck(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, i
         code: [5]u8 = @splat('?'),
         status: ?pg.query.Status = null,
         fn go(self: *@This()) void {
-            var res = self.c.pqExec("SELECT pg_sleep(30)") catch return;
+            var res = pg.libpq.exec(self.c, "SELECT pg_sleep(30)") catch return;
             defer res.deinit();
             self.status = res.status;
             if (res.errorField('C')) |code| if (code.len == 5) @memcpy(&self.code, code);
@@ -2416,4 +2420,199 @@ fn cancelCheck(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, i
     if (!ok) std.debug.print("FAIL: cancel [{s}]: status {?} code {s} after {d} ms\n", .{ label, job.status, &job.code, took });
     std.debug.print("interop-pg: cancel [{s}] key {d} bytes: {s} in {d} ms\n", .{ label, token.key_len, if (ok) "57014" else "NOT canceled", took });
     return ok;
+}
+
+// ── the query API against libpq's shape (P2.0) ───────────────────────────────
+
+/// One result in a canonical text: its kind, columns, rows, tag, and for an
+/// error every field and the text libpq's layout gives it. Both sides are
+/// printed through this, so a difference in any part shows.
+fn canonResult(a: std.mem.Allocator, w: *std.Io.Writer, r: *const pg.query.Result) !void {
+    switch (r.status) {
+        .fatal_error => {
+            try w.writeAll("ERR");
+            for (r.error_fields) |f| try w.print(" {c}={x}", .{ f.code, f.value });
+            try w.print(" text={x}", .{r.error_message});
+            _ = a;
+        },
+        .tuples_ok, .command_ok, .empty_query => {
+            try w.print("OK cols={d}", .{r.fields.len});
+            for (r.fields) |f| try w.print(" {x}:{d}:{d}:{d}", .{ f.name, f.type_oid, @backingInt(f.format), f.type_size });
+            try w.print(" rows={d}", .{r.ntuples});
+            for (0..r.ntuples) |i| for (0..r.fields.len) |j| {
+                if (r.value(i, j)) |v| try w.print(" {x}", .{v}) else try w.writeAll(" NULL");
+            };
+            try w.print(" tag={s}", .{r.command_status});
+        },
+        .pipeline_aborted => try w.writeAll("ABORTED"),
+        .pipeline_sync => try w.writeAll("SYNC"),
+        else => try w.print("STATUS {t}", .{r.status}),
+    }
+    try w.writeByte('\n');
+}
+
+/// The modern API's server error in the same form as an error result.
+fn canonServerError(a: std.mem.Allocator, w: *std.Io.Writer, se: *const pg.ServerError) !void {
+    try w.writeAll("ERR");
+    for (se.fields) |f| try w.print(" {c}={x}", .{ f.code, f.value });
+    var text: std.Io.Writer.Allocating = .init(a);
+    try se.write(a, &text.writer, .{});
+    try w.print(" text={x}\n", .{text.written()});
+}
+
+/// `rows` collected (or the error) into the canonical form.
+fn canonRows(a: std.mem.Allocator, w: *std.Io.Writer, c: *pg.conn.Conn, rows: *pg.conn.Rows) !void {
+    var r = rows.collect(a) catch |e| switch (e) {
+        error.ServerError => return canonServerError(a, w, c.serverError().?),
+        else => return e,
+    };
+    defer r.deinit();
+    // collect gives a result set; a command without one is command_ok on
+    // libpq's side (its columns are empty either way).
+    try canonResult(a, w, &r);
+}
+
+const ApiCase = struct {
+    sql: []const u8,
+    values: []const ?[]const u8 = &.{},
+    /// One format per result column, as the query API takes it; libpq's
+    /// side runs once per distinct format and takes each column from the
+    /// run with its format.
+    result_formats: []const pg.wire.Format = &.{},
+};
+
+const api_cases = [_]ApiCase{
+    .{ .sql = "SELECT n, n::text AS t, NULL::int AS z FROM generate_series(1, 5) AS n" },
+    .{ .sql = "SELECT $1::int + 1 AS a, $2::text AS b, $3::text AS c", .values = &.{ "41", "x", null } },
+    .{ .sql = "SELECT 1 WHERE false" },
+    .{ .sql = "SELECT 1/0" },
+    .{ .sql = "SELECT 1 FRM nowhere" },
+    .{ .sql = "SELECT * FROM no_such_table" },
+    .{ .sql = "SET application_name = 'pgq-api'" },
+    .{ .sql = "" },
+    .{ .sql = "SELECT 7::int4 AS b, 'x'::text AS t, 2.5::float8 AS f", .result_formats = &.{ .binary, .text, .binary } },
+};
+
+/// One case through `libpq.execParams` (the shape the query differential
+/// proves against libpq) in the canonical form.
+fn apiCaseLibpq(a: std.mem.Allocator, c: *pg.conn.Conn, case: ApiCase, w: *std.Io.Writer) !void {
+    if (case.result_formats.len == 0) {
+        var r = try pg.libpq.execParams(c, case.sql, .{ .values = case.values });
+        defer r.deinit();
+        return canonResult(a, w, &r);
+    }
+    // Per column: each column from the run with its format.
+    var text = try pg.libpq.execParams(c, case.sql, .{ .values = case.values, .result_format = .text });
+    defer text.deinit();
+    var bin = try pg.libpq.execParams(c, case.sql, .{ .values = case.values, .result_format = .binary });
+    defer bin.deinit();
+    for (text.fields, bin.fields, case.result_formats) |*t, b, f| if (f == .binary) {
+        t.* = b;
+    };
+    for (0..text.ntuples) |i| for (case.result_formats, 0..) |f, j| if (f == .binary) {
+        text.cells[i * text.fields.len + j] = bin.value(i, j);
+    };
+    try canonResult(a, w, &text);
+}
+
+fn apiCaseOurs(a: std.mem.Allocator, c: *pg.conn.Conn, case: ApiCase, w: *std.Io.Writer) !void {
+    var rows = c.query(case.sql, .{ .values = case.values, .result_formats = case.result_formats }) catch |e| switch (e) {
+        error.ServerError => return canonServerError(a, w, c.serverError().?),
+        else => return e,
+    };
+    defer rows.deinit();
+    try canonRows(a, w, c, &rows);
+}
+
+/// The query API (`query`, `simpleQuery`, `batch`) against libpq's shape on
+/// the same server, case by case; libpq's shape is the one the query
+/// differential holds to libpq, so equal here is equal to libpq.
+fn apiCheck(gpa: std.mem.Allocator, io: std.Io, info: []const u8) !struct { usize, usize } {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var p = try pg.conninfo.parse(gpa, info);
+    defer p.deinit();
+    var r = try pg.config.resolve(gpa, &p, .none, null);
+    defer r.deinit();
+    const c = try pg.conn.connect(gpa, io, &r, .{}, null);
+    defer c.close();
+    var n: usize = 0;
+    var bad: usize = 0;
+    const Pair = struct {
+        fn check(label: []const u8, theirs: []const u8, ours: []const u8, count: *usize, mism: *usize) void {
+            count.* += 1;
+            if (!std.mem.eql(u8, theirs, ours)) {
+                mism.* += 1;
+                std.debug.print("FAIL: api {s}\n  libpq shape {s}\n  query API   {s}\n", .{ label, theirs[0..@min(theirs.len, 600)], ours[0..@min(ours.len, 600)] });
+            }
+        }
+    };
+    for (api_cases) |case| {
+        var t: std.Io.Writer.Allocating = .init(a);
+        var o: std.Io.Writer.Allocating = .init(a);
+        try apiCaseLibpq(a, c, case, &t.writer);
+        try apiCaseOurs(a, c, case, &o.writer);
+        Pair.check(case.sql, t.written(), o.written(), &n, &bad);
+    }
+    // A script of several statements, stopped by an error: every result.
+    const multi = "SELECT 1 AS one; SELECT 'a' AS x, NULL AS y; SET application_name = 'pgq-multi'; SELECT 1/0; SELECT 2";
+    {
+        var t: std.Io.Writer.Allocating = .init(a);
+        try pg.libpq.sendQuery(c, multi);
+        while (try pg.libpq.getResult(c)) |res0| {
+            var res = res0;
+            defer res.deinit();
+            try canonResult(a, &t.writer, &res);
+        }
+        var o: std.Io.Writer.Allocating = .init(a);
+        var res = try c.simpleQuery(multi);
+        defer res.deinit();
+        while (true) {
+            const rows = res.next() catch |e| switch (e) {
+                error.ServerError => {
+                    try canonServerError(a, &o.writer, c.serverError().?);
+                    break;
+                },
+                else => return e,
+            } orelse break;
+            try canonRows(a, &o.writer, c, rows);
+        }
+        Pair.check("simpleQuery", t.written(), o.written(), &n, &bad);
+    }
+    // A batch: rows, an error, the aborted rest, a sync, a second segment.
+    const queued = [_][]const u8{ "SELECT 1 AS a", "SELECT 1/0", "SELECT 2", "SELECT 'after' AS s" };
+    {
+        var t: std.Io.Writer.Allocating = .init(a);
+        try pg.libpq.enterPipelineMode(c);
+        for (queued[0..3]) |q| try pg.libpq.sendQueryParams(c, q, .{});
+        try pg.libpq.pipelineSync(c);
+        try pg.libpq.sendQueryParams(c, queued[3], .{});
+        try pg.libpq.pipelineSync(c);
+        var syncs: usize = 0;
+        while (syncs < 2) {
+            var res = (try pg.libpq.getResult(c)) orelse continue;
+            defer res.deinit();
+            if (res.status == .pipeline_sync) syncs += 1;
+            try canonResult(a, &t.writer, &res);
+        }
+        try pg.libpq.exitPipelineMode(c);
+
+        var o: std.Io.Writer.Allocating = .init(a);
+        var b = try c.batch();
+        defer b.deinit();
+        for (queued[0..3]) |q| try b.query(q, .{});
+        try b.sync();
+        try b.query(queued[3], .{});
+        try b.sync();
+        while (try b.next()) |item| switch (item) {
+            .rows => |rows| try canonRows(a, &o.writer, c, rows),
+            .complete => |cpl| try o.writer.print("OK cols=0 rows=0 tag={s}\n", .{cpl.tag()}),
+            .server_error => |se| try canonServerError(a, &o.writer, se),
+            .aborted => try o.writer.writeAll("ABORTED\n"),
+            .sync => try o.writer.writeAll("SYNC\n"),
+        };
+        Pair.check("batch", t.written(), o.written(), &n, &bad);
+    }
+    return .{ n, bad };
 }

@@ -173,18 +173,6 @@ pub const Notification = struct {
     }
 };
 
-/// Parameters of `execParams` / `execPrepared` (PQexecParams'
-/// paramTypes, paramValues, paramFormats, resultFormat).
-pub const Params = struct {
-    /// Type OIDs, 0 to let the server infer; empty for all inferred.
-    types: []const u32 = &.{},
-    /// null is SQL NULL.
-    values: []const ?[]const u8 = &.{},
-    /// Empty: all text; else one per value.
-    formats: []const wire.Format = &.{},
-    result_format: wire.Format = .text,
-};
-
 /// The parameters of `Conn.query` / `Conn.exec`.
 pub const Args = struct {
     /// Null is SQL NULL.
@@ -846,275 +834,6 @@ pub const Conn = struct {
         return c.cancel_key_buf[0..c.cancel_key_len];
     }
 
-    // ── synchronous commands (PQexec and its siblings) ──────────────────────
-
-    /// PQexec: one Query message, any number of statements; the last result
-    /// (a server error is a result, `.fatal_error`). Owned by the caller.
-    /// A connection that ends while the reply is read gives libpq's
-    /// `.fatal_error` without fields (`query.connectionLost`) and is broken
-    /// from then on; `error.ConnectionLost` means the request could not be
-    /// sent (libpq: NULL). Results of an earlier `send…` not taken yet are
-    /// dropped first, as libpq's PQexecStart drops them.
-    pub fn pqExec(c: *Conn, sql: []const u8) QueryError!pgq.Result {
-        try c.execStart();
-        try c.sendQuery(sql);
-        return c.execFinish();
-    }
-
-    /// PQexecParams: the unnamed statement, through Parse, Bind, Describe
-    /// portal, Execute and Sync, as libpq sends them.
-    pub fn execParams(c: *Conn, sql: []const u8, p: Params) QueryError!pgq.Result {
-        try c.execStart();
-        try c.sendQueryParams(sql, p);
-        return c.execFinish();
-    }
-
-    /// PQprepare: Parse and Sync; the result is ParseComplete's.
-    pub fn prepare(c: *Conn, name: []const u8, sql: []const u8, types: []const u32) QueryError!pgq.Result {
-        try c.execStart();
-        try c.sendPrepare(name, sql, types);
-        return c.execFinish();
-    }
-
-    /// PQexecPrepared: Bind, Describe portal, Execute, Sync.
-    pub fn execPrepared(c: *Conn, name: []const u8, p: Params) QueryError!pgq.Result {
-        try c.execStart();
-        try c.sendQueryPrepared(name, p);
-        return c.execFinish();
-    }
-
-    /// PQdescribePrepared: parameter types and columns of a statement.
-    pub fn describePrepared(c: *Conn, name: []const u8) QueryError!pgq.Result {
-        try c.execStart();
-        try c.sendDescribePrepared(name);
-        return c.execFinish();
-    }
-
-    /// PQdescribePortal: the columns of a portal (an open cursor).
-    pub fn describePortal(c: *Conn, name: []const u8) QueryError!pgq.Result {
-        try c.execStart();
-        try c.sendDescribePortal(name);
-        return c.execFinish();
-    }
-
-    /// PQclosePrepared.
-    pub fn closePrepared(c: *Conn, name: []const u8) QueryError!pgq.Result {
-        try c.execStart();
-        try c.sendClosePrepared(name);
-        return c.execFinish();
-    }
-
-    /// PQclosePortal.
-    pub fn closePortal(c: *Conn, name: []const u8) QueryError!pgq.Result {
-        try c.execStart();
-        try c.sendClosePortal(name);
-        return c.execFinish();
-    }
-
-    /// PQexecStart: not in pipeline mode; what an earlier `send…` left
-    /// untaken is dropped.
-    fn execStart(c: *Conn) QueryError!void {
-        // A broken connection still hands over what it holds (a lost
-        // command's result) before the send fails, as libpq's PQexecStart.
-        if (c.m.pipeline != .off) return error.NotAllowedInPipelineMode;
-        while (try c.getResult()) |r0| {
-            var r = r0;
-            const status = r.status;
-            r.deinit();
-            switch (status) {
-                // libpq ends a COPY here; the COPY calls come in phase 2.
-                .copy_in, .copy_out, .copy_both => return error.CopyInProgress,
-                else => {},
-            }
-            if (c.broken) return error.ConnectionBroken;
-        }
-    }
-
-    /// PQexecFinish: the last result; a COPY's stops the collection.
-    fn execFinish(c: *Conn) QueryError!pgq.Result {
-        var last: ?pgq.Result = null;
-        errdefer if (last) |*l| l.deinit();
-        while (try c.getResult()) |r| {
-            if (last) |*l| l.deinit();
-            last = r;
-            switch (r.status) {
-                .copy_in, .copy_out, .copy_both => break,
-                else => {},
-            }
-            if (c.broken) break;
-        }
-        return last orelse error.ProtocolViolation;
-    }
-
-    // ── error texts ─────────────────────────────────────────────────────────
-
-    /// PQerrorMessage, for commands: the error texts of the current command
-    /// cycle (cleared when a new one starts), as `query.Result.error_message`
-    /// has them. libpq's own sentences for its refusals are not kept here:
-    /// those are this module's Zig errors.
-    pub fn errorMessage(c: *const Conn) []const u8 {
-        return c.m.conn_error.items;
-    }
-
-    /// PQsetErrorVerbosity: for the results that arrive from now on; the
-    /// previous setting.
-    pub fn setErrorVerbosity(c: *Conn, v: message.Verbosity) message.Verbosity {
-        const old = c.m.settings.verbosity;
-        c.m.settings.verbosity = v;
-        return old;
-    }
-
-    /// PQsetErrorContextVisibility; the previous setting.
-    pub fn setErrorContextVisibility(c: *Conn, v: message.ContextVisibility) message.ContextVisibility {
-        const old = c.m.settings.show_context;
-        c.m.settings.show_context = v;
-        return old;
-    }
-
-    // ── asynchronous commands (PQsendQuery and its siblings) ────────────────
-
-    /// PQsendQuery: the Query message, sent; `getResult` takes the results,
-    /// one per statement, then null. Not in pipeline mode (it is the simple
-    /// protocol).
-    pub fn sendQuery(c: *Conn, sql: []const u8) QueryError!void {
-        try c.sendStart();
-        if (c.m.pipeline != .off) return error.NotAllowedInPipelineMode;
-        try checkText(sql);
-        const text = try c.gpa.dupe(u8, sql);
-        wire.writeQuery(c.writer(), sql) catch |e| {
-            c.gpa.free(text);
-            return c.encodeFailed(e);
-        };
-        return c.sendDone(.simple, text);
-    }
-
-    /// PQsendQueryParams.
-    pub fn sendQueryParams(c: *Conn, sql: []const u8, p: Params) QueryError!void {
-        try c.sendStart();
-        try checkText(sql);
-        if (p.types.len > std.math.maxInt(u16)) return error.TooLarge;
-        try checkParams(p, "");
-        const text = try c.gpa.dupe(u8, sql);
-        c.writeParseBind(sql, p) catch |e| {
-            c.gpa.free(text);
-            return e;
-        };
-        return c.sendDone(.extended, text);
-    }
-
-    /// PQsendPrepare.
-    pub fn sendPrepare(c: *Conn, name: []const u8, sql: []const u8, types: []const u32) QueryError!void {
-        try c.sendStart();
-        try checkText(name);
-        try checkText(sql);
-        if (types.len > std.math.maxInt(u16)) return error.TooLarge;
-        const text = try c.gpa.dupe(u8, sql);
-        wire.writeParse(c.writer(), name, sql, types) catch |e| {
-            c.gpa.free(text);
-            return c.encodeFailed(e);
-        };
-        return c.sendDone(.prepare, text);
-    }
-
-    /// PQsendQueryPrepared.
-    pub fn sendQueryPrepared(c: *Conn, name: []const u8, p: Params) QueryError!void {
-        try c.sendStart();
-        if (p.types.len != 0) return error.InvalidArgument;
-        try checkText(name);
-        try checkParams(p, name);
-        try c.bindExecute(name, p);
-        // libpq keeps no query text for a prepared statement's execution.
-        return c.sendDone(.extended, null);
-    }
-
-    /// PQsendDescribePrepared.
-    pub fn sendDescribePrepared(c: *Conn, name: []const u8) QueryError!void {
-        return c.sendTyped(.describe, .statement, name);
-    }
-
-    /// PQsendDescribePortal.
-    pub fn sendDescribePortal(c: *Conn, name: []const u8) QueryError!void {
-        return c.sendTyped(.describe, .portal, name);
-    }
-
-    /// PQsendClosePrepared.
-    pub fn sendClosePrepared(c: *Conn, name: []const u8) QueryError!void {
-        return c.sendTyped(.close, .statement, name);
-    }
-
-    /// PQsendClosePortal.
-    pub fn sendClosePortal(c: *Conn, name: []const u8) QueryError!void {
-        return c.sendTyped(.close, .portal, name);
-    }
-
-    /// PQgetResult: the next result of the commands sent, owned by the
-    /// caller; null when the current command is done (and at once when none
-    /// is in progress). Waits for the server as needed. In pipeline mode
-    /// each command gives its result and a null; a sync point gives
-    /// `.pipeline_sync` and no null; after an error every command up to the
-    /// sync point gives `.pipeline_aborted`.
-    pub fn getResult(c: *Conn) QueryError!?pgq.Result {
-        while (true) {
-            try c.parseBuffered();
-            // What arrived before the connection ended is handed out first
-            // (as libpq's READY state does); a COPY's results would repeat.
-            const copying = switch (c.m.status) {
-                .copy_in, .copy_out, .copy_both => true,
-                else => false,
-            };
-            if (!(c.broken and copying)) switch (c.m.take(c.gpa)) {
-                .result => |r| return r,
-                .done => return null,
-                .need_input => {},
-            };
-            if (c.broken) {
-                // The connection ended under a command: an error result of
-                // the module's own, then the end.
-                c.m.lost(c.gpa);
-                try c.m.conn_error.appendSlice(c.gpa, lost_text);
-                return pgq.connectionLost(c.gpa, try c.gpa.dupe(u8, c.m.conn_error.items));
-            }
-            // Unsent requests first: the reply may wait on them.
-            c.flush() catch {
-                c.broken = true;
-                continue;
-            };
-            var msg = c.readBackend() catch |e| switch (e) {
-                error.ConnectionLost => continue,
-                else => return e,
-            };
-            defer msg.deinit(c.gpa);
-            try c.dispatch(msg.msg);
-        }
-    }
-
-    /// PQisBusy: whether `getResult` would wait for the server. Takes what is
-    /// already received (no waiting) first, as libpq's does.
-    pub fn isBusy(c: *Conn) QueryError!bool {
-        try c.decryptBuffered();
-        try c.parseBuffered();
-        return c.m.status == .busy and !c.broken;
-    }
-
-    /// PQconsumeInput: takes what the server has sent, waiting at most
-    /// `timeout` when nothing is there yet (null: until something comes).
-    /// std.Io has no readiness poll, so the wait is bounded here instead of
-    /// in the caller's select loop; a bound needs an `Io` that runs a task
-    /// concurrently (else `error.ConcurrencyUnavailable`). Then `isBusy`,
-    /// `getResult` and `nextNotification` see what came.
-    pub fn consumeInput(c: *Conn, timeout: ?std.Io.Duration) WaitError!void {
-        if (c.broken) return error.ConnectionBroken;
-        c.flush() catch return c.lost();
-        try c.decryptBuffered();
-        if (!c.messageBuffered()) {
-            try c.waitInput(timeout);
-            try c.decryptBuffered();
-        }
-        try c.parseBuffered();
-        // A connection that ended is reported by getResult (as libpq's
-        // PQconsumeInput fails and PQgetResult gives the error).
-    }
-
     /// The next NOTIFY, waiting at most `timeout` for one (null: until one
     /// comes); null when none came in time. The libpq loop of PQsocket +
     /// select + PQconsumeInput + PQnotifies, over std.Io. Results that
@@ -1140,60 +859,6 @@ pub const Conn = struct {
                 return error.ConnectionLost;
             }
         }
-    }
-
-    // ── pipeline mode ───────────────────────────────────────────────────────
-
-    /// PQenterPipelineMode: only when no command is in progress.
-    pub fn enterPipelineMode(c: *Conn) QueryError!void {
-        if (c.broken) return error.ConnectionBroken;
-        if (!c.m.enterPipeline()) return error.CommandInProgress;
-    }
-
-    /// PQexitPipelineMode: only once every result is taken. Sends what is
-    /// buffered.
-    pub fn exitPipelineMode(c: *Conn) QueryError!void {
-        try c.m.exitPipeline();
-        c.flush() catch return c.lost();
-    }
-
-    /// PQpipelineStatus.
-    pub fn pipelineStatus(c: *const Conn) pgq.PipelineStatus {
-        return c.m.pipeline;
-    }
-
-    /// PQpipelineSync: a sync point (the end of an implicit transaction,
-    /// where an aborted pipeline recovers), and everything buffered sent.
-    pub fn pipelineSync(c: *Conn) QueryError!void {
-        try c.queueSync();
-        c.flush() catch return c.lost();
-    }
-
-    /// PQsendPipelineSync: a sync point, buffered (`flush` sends it).
-    pub fn sendPipelineSync(c: *Conn) QueryError!void {
-        return c.queueSync();
-    }
-
-    /// PQsendFlushRequest: asks the server to send what it has buffered
-    /// without a sync point. Buffered (`flush` sends it), except outside
-    /// pipeline mode.
-    pub fn sendFlushRequest(c: *Conn) QueryError!void {
-        if (c.broken) return error.ConnectionBroken;
-        if (c.m.status != .idle and c.m.pipeline == .off) return error.CommandInProgress;
-        wire.writeFlush(c.writer()) catch return c.lost();
-        if (c.m.pipeline == .off) c.flush() catch return c.lost();
-    }
-
-    fn queueSync(c: *Conn) QueryError!void {
-        if (c.broken) return error.ConnectionBroken;
-        if (c.m.pipeline == .off) return error.NotInPipelineMode;
-        switch (c.m.status) {
-            .copy_in, .copy_out, .copy_both => return error.CopyInProgress,
-            else => {},
-        }
-        try c.m.reserve(c.gpa);
-        wire.writeSync(c.writer()) catch return c.lost();
-        c.m.sent(c.gpa, .sync);
     }
 
     /// PQnotifies: the oldest NOTIFY received so far, owned by the caller
@@ -1505,19 +1170,6 @@ pub const Conn = struct {
         if (c.m.pipeline == .off) c.flush() catch return c.lost();
     }
 
-    fn writeParseBind(c: *Conn, sql: []const u8, p: Params) QueryError!void {
-        wire.writeParse(c.writer(), "", sql, p.types) catch |e| return c.encodeFailed(e);
-        try c.bindExecute("", p);
-    }
-
-    fn sendTyped(c: *Conn, cmd: pgq.Command, target: wire.Target, name: []const u8) QueryError!void {
-        try c.sendStart();
-        try checkText(name);
-        const w = c.writer();
-        (if (cmd == .describe) wire.writeDescribe(w, target, name) else wire.writeClose(w, target, name)) catch |e| return c.encodeFailed(e);
-        return c.sendDone(cmd, null);
-    }
-
     fn encodeFailed(c: *Conn, e: wire.EncodeError) QueryError {
         return switch (e) {
             error.WriteFailed => c.lost(),
@@ -1552,25 +1204,6 @@ pub const Conn = struct {
     /// behind for the next one to send.
     fn checkText(s: []const u8) QueryError!void {
         if (std.mem.indexOfScalar(u8, s, 0) != null) return error.EmbeddedNul;
-    }
-
-    fn checkParams(p: Params, statement: []const u8) QueryError!void {
-        // As PQexecParams takes them: none (all text), or one per value.
-        if (p.formats.len != 0 and p.formats.len != p.values.len) return error.InvalidArgument;
-        // The whole Bind, before the Parse ahead of it is buffered.
-        _ = wire.bindLen("", statement, p.formats, p.values, &.{p.result_format}) catch |e| return switch (e) {
-            error.WriteFailed => unreachable, // nothing is written
-            error.EmbeddedNul => error.EmbeddedNul,
-            error.TooLarge => error.TooLarge,
-            error.InvalidArgument => error.InvalidArgument,
-        };
-    }
-
-    fn bindExecute(c: *Conn, statement: []const u8, p: Params) QueryError!void {
-        const w = c.writer();
-        wire.writeBind(w, "", statement, p.formats, p.values, &.{p.result_format}) catch |e| return c.encodeFailed(e);
-        wire.writeDescribe(w, .portal, "") catch |e| return c.encodeFailed(e);
-        wire.writeExecute(w, "", 0) catch |e| return c.encodeFailed(e);
     }
 
     // ── reading ─────────────────────────────────────────────────────────────
@@ -1875,6 +1508,375 @@ pub const Conn = struct {
             c.slab[off + tls_read_len ..][0..tls_write_len],
             c.slab[off + tls_read_len + tls_write_len ..][0..info_len],
         };
+    }
+};
+
+/// libpq's API shape over a connection: PQexec and its siblings, the
+/// PQsend… calls with PQgetResult, PQisBusy / PQconsumeInput, pipeline mode
+/// as calls, PQerrorMessage. It is what the live differential drives against
+/// the pinned libpq (`tools/`), and a path for code ported from libpq; the
+/// API to write new code against is `Conn.query` / `exec` / `simpleQuery` /
+/// `batch`. Each function takes the connection first (`libpq.getResult(c)`).
+pub const libpq = struct {
+    pub const Error = QueryError;
+
+    /// Parameters of `execParams` / `execPrepared` (PQexecParams'
+    /// paramTypes, paramValues, paramFormats, resultFormat).
+    pub const Params = struct {
+        /// Type OIDs, 0 to let the server infer; empty for all inferred.
+        types: []const u32 = &.{},
+        /// null is SQL NULL.
+        values: []const ?[]const u8 = &.{},
+        /// Empty: all text; else one per value.
+        formats: []const wire.Format = &.{},
+        result_format: wire.Format = .text,
+    };
+
+    /// PQexec: one Query message, any number of statements; the last result
+    /// (a server error is a result, `.fatal_error`). Owned by the caller.
+    /// A connection that ends while the reply is read gives libpq's
+    /// `.fatal_error` without fields (`query.connectionLost`) and is broken
+    /// from then on; `error.ConnectionLost` means the request could not be
+    /// sent (libpq: NULL). Results of an earlier `send…` not taken yet are
+    /// dropped first, as libpq's PQexecStart drops them.
+    pub fn exec(c: *Conn, sql: []const u8) QueryError!pgq.Result {
+        try execStart(c);
+        try sendQuery(c, sql);
+        return execFinish(c);
+    }
+
+    /// PQexecParams: the unnamed statement, through Parse, Bind, Describe
+    /// portal, Execute and Sync, as libpq sends them.
+    pub fn execParams(c: *Conn, sql: []const u8, p: Params) QueryError!pgq.Result {
+        try execStart(c);
+        try sendQueryParams(c, sql, p);
+        return execFinish(c);
+    }
+
+    /// PQprepare: Parse and Sync; the result is ParseComplete's.
+    pub fn prepare(c: *Conn, name: []const u8, sql: []const u8, types: []const u32) QueryError!pgq.Result {
+        try execStart(c);
+        try sendPrepare(c, name, sql, types);
+        return execFinish(c);
+    }
+
+    /// PQexecPrepared: Bind, Describe portal, Execute, Sync.
+    pub fn execPrepared(c: *Conn, name: []const u8, p: Params) QueryError!pgq.Result {
+        try execStart(c);
+        try sendQueryPrepared(c, name, p);
+        return execFinish(c);
+    }
+
+    /// PQdescribePrepared: parameter types and columns of a statement.
+    pub fn describePrepared(c: *Conn, name: []const u8) QueryError!pgq.Result {
+        try execStart(c);
+        try sendDescribePrepared(c, name);
+        return execFinish(c);
+    }
+
+    /// PQdescribePortal: the columns of a portal (an open cursor).
+    pub fn describePortal(c: *Conn, name: []const u8) QueryError!pgq.Result {
+        try execStart(c);
+        try sendDescribePortal(c, name);
+        return execFinish(c);
+    }
+
+    /// PQclosePrepared.
+    pub fn closePrepared(c: *Conn, name: []const u8) QueryError!pgq.Result {
+        try execStart(c);
+        try sendClosePrepared(c, name);
+        return execFinish(c);
+    }
+
+    /// PQclosePortal.
+    pub fn closePortal(c: *Conn, name: []const u8) QueryError!pgq.Result {
+        try execStart(c);
+        try sendClosePortal(c, name);
+        return execFinish(c);
+    }
+
+    /// PQexecStart: not in pipeline mode; what an earlier `send…` left
+    /// untaken is dropped.
+    fn execStart(c: *Conn) QueryError!void {
+        // A broken connection still hands over what it holds (a lost
+        // command's result) before the send fails, as libpq's PQexecStart.
+        if (c.m.pipeline != .off) return error.NotAllowedInPipelineMode;
+        while (try getResult(c)) |r0| {
+            var r = r0;
+            const status = r.status;
+            r.deinit();
+            switch (status) {
+                // libpq ends a COPY here; the COPY calls come in phase 2.
+                .copy_in, .copy_out, .copy_both => return error.CopyInProgress,
+                else => {},
+            }
+            if (c.broken) return error.ConnectionBroken;
+        }
+    }
+
+    /// PQexecFinish: the last result; a COPY's stops the collection.
+    fn execFinish(c: *Conn) QueryError!pgq.Result {
+        var last: ?pgq.Result = null;
+        errdefer if (last) |*l| l.deinit();
+        while (try getResult(c)) |r| {
+            if (last) |*l| l.deinit();
+            last = r;
+            switch (r.status) {
+                .copy_in, .copy_out, .copy_both => break,
+                else => {},
+            }
+            if (c.broken) break;
+        }
+        return last orelse error.ProtocolViolation;
+    }
+
+    /// PQerrorMessage, for commands: the error texts of the current command
+    /// cycle (cleared when a new one starts), as `query.Result.error_message`
+    /// has them. libpq's own sentences for its refusals are not kept here:
+    /// those are this module's Zig errors.
+    pub fn errorMessage(c: *const Conn) []const u8 {
+        return c.m.conn_error.items;
+    }
+
+    /// PQsetErrorVerbosity: for the results that arrive from now on; the
+    /// previous setting.
+    pub fn setErrorVerbosity(c: *Conn, v: message.Verbosity) message.Verbosity {
+        const old = c.m.settings.verbosity;
+        c.m.settings.verbosity = v;
+        return old;
+    }
+
+    /// PQsetErrorContextVisibility; the previous setting.
+    pub fn setErrorContextVisibility(c: *Conn, v: message.ContextVisibility) message.ContextVisibility {
+        const old = c.m.settings.show_context;
+        c.m.settings.show_context = v;
+        return old;
+    }
+
+    /// PQsendQuery: the Query message, sent; `getResult` takes the results,
+    /// one per statement, then null. Not in pipeline mode (it is the simple
+    /// protocol).
+    pub fn sendQuery(c: *Conn, sql: []const u8) QueryError!void {
+        try c.sendStart();
+        if (c.m.pipeline != .off) return error.NotAllowedInPipelineMode;
+        try Conn.checkText(sql);
+        const text = try c.gpa.dupe(u8, sql);
+        wire.writeQuery(c.writer(), sql) catch |e| {
+            c.gpa.free(text);
+            return c.encodeFailed(e);
+        };
+        return c.sendDone(.simple, text);
+    }
+
+    /// PQsendQueryParams.
+    pub fn sendQueryParams(c: *Conn, sql: []const u8, p: Params) QueryError!void {
+        try c.sendStart();
+        try Conn.checkText(sql);
+        if (p.types.len > std.math.maxInt(u16)) return error.TooLarge;
+        try checkParams(p, "");
+        const text = try c.gpa.dupe(u8, sql);
+        writeParseBind(c, sql, p) catch |e| {
+            c.gpa.free(text);
+            return e;
+        };
+        return c.sendDone(.extended, text);
+    }
+
+    /// PQsendPrepare.
+    pub fn sendPrepare(c: *Conn, name: []const u8, sql: []const u8, types: []const u32) QueryError!void {
+        try c.sendStart();
+        try Conn.checkText(name);
+        try Conn.checkText(sql);
+        if (types.len > std.math.maxInt(u16)) return error.TooLarge;
+        const text = try c.gpa.dupe(u8, sql);
+        wire.writeParse(c.writer(), name, sql, types) catch |e| {
+            c.gpa.free(text);
+            return c.encodeFailed(e);
+        };
+        return c.sendDone(.prepare, text);
+    }
+
+    /// PQsendQueryPrepared.
+    pub fn sendQueryPrepared(c: *Conn, name: []const u8, p: Params) QueryError!void {
+        try c.sendStart();
+        if (p.types.len != 0) return error.InvalidArgument;
+        try Conn.checkText(name);
+        try checkParams(p, name);
+        try bindExecute(c, name, p);
+        // libpq keeps no query text for a prepared statement's execution.
+        return c.sendDone(.extended, null);
+    }
+
+    /// PQsendDescribePrepared.
+    pub fn sendDescribePrepared(c: *Conn, name: []const u8) QueryError!void {
+        return sendTyped(c, .describe, .statement, name);
+    }
+
+    /// PQsendDescribePortal.
+    pub fn sendDescribePortal(c: *Conn, name: []const u8) QueryError!void {
+        return sendTyped(c, .describe, .portal, name);
+    }
+
+    /// PQsendClosePrepared.
+    pub fn sendClosePrepared(c: *Conn, name: []const u8) QueryError!void {
+        return sendTyped(c, .close, .statement, name);
+    }
+
+    /// PQsendClosePortal.
+    pub fn sendClosePortal(c: *Conn, name: []const u8) QueryError!void {
+        return sendTyped(c, .close, .portal, name);
+    }
+
+    /// PQgetResult: the next result of the commands sent, owned by the
+    /// caller; null when the current command is done (and at once when none
+    /// is in progress). Waits for the server as needed. In pipeline mode
+    /// each command gives its result and a null; a sync point gives
+    /// `.pipeline_sync` and no null; after an error every command up to the
+    /// sync point gives `.pipeline_aborted`.
+    pub fn getResult(c: *Conn) QueryError!?pgq.Result {
+        while (true) {
+            try c.parseBuffered();
+            // What arrived before the connection ended is handed out first
+            // (as libpq's READY state does); a COPY's results would repeat.
+            const copying = switch (c.m.status) {
+                .copy_in, .copy_out, .copy_both => true,
+                else => false,
+            };
+            if (!(c.broken and copying)) switch (c.m.take(c.gpa)) {
+                .result => |r| return r,
+                .done => return null,
+                .need_input => {},
+            };
+            if (c.broken) {
+                // The connection ended under a command: an error result of
+                // the module's own, then the end.
+                c.m.lost(c.gpa);
+                try c.m.conn_error.appendSlice(c.gpa, lost_text);
+                return pgq.connectionLost(c.gpa, try c.gpa.dupe(u8, c.m.conn_error.items));
+            }
+            // Unsent requests first: the reply may wait on them.
+            c.flush() catch {
+                c.broken = true;
+                continue;
+            };
+            var msg = c.readBackend() catch |e| switch (e) {
+                error.ConnectionLost => continue,
+                else => return e,
+            };
+            defer msg.deinit(c.gpa);
+            try c.dispatch(msg.msg);
+        }
+    }
+
+    /// PQisBusy: whether `getResult` would wait for the server. Takes what is
+    /// already received (no waiting) first, as libpq's does.
+    pub fn isBusy(c: *Conn) QueryError!bool {
+        try c.decryptBuffered();
+        try c.parseBuffered();
+        return c.m.status == .busy and !c.broken;
+    }
+
+    /// PQconsumeInput: takes what the server has sent, waiting at most
+    /// `timeout` when nothing is there yet (null: until something comes).
+    /// std.Io has no readiness poll, so the wait is bounded here instead of
+    /// in the caller's select loop; a bound needs an `Io` that runs a task
+    /// concurrently (else `error.ConcurrencyUnavailable`). Then `isBusy`,
+    /// `getResult` and `nextNotification` see what came.
+    pub fn consumeInput(c: *Conn, timeout: ?std.Io.Duration) WaitError!void {
+        if (c.broken) return error.ConnectionBroken;
+        c.flush() catch return c.lost();
+        try c.decryptBuffered();
+        if (!c.messageBuffered()) {
+            try c.waitInput(timeout);
+            try c.decryptBuffered();
+        }
+        try c.parseBuffered();
+        // A connection that ended is reported by getResult (as libpq's
+        // PQconsumeInput fails and PQgetResult gives the error).
+    }
+
+    /// PQenterPipelineMode: only when no command is in progress.
+    pub fn enterPipelineMode(c: *Conn) QueryError!void {
+        if (c.broken) return error.ConnectionBroken;
+        if (!c.m.enterPipeline()) return error.CommandInProgress;
+    }
+
+    /// PQexitPipelineMode: only once every result is taken. Sends what is
+    /// buffered.
+    pub fn exitPipelineMode(c: *Conn) QueryError!void {
+        try c.m.exitPipeline();
+        c.flush() catch return c.lost();
+    }
+
+    /// PQpipelineStatus.
+    pub fn pipelineStatus(c: *const Conn) pgq.PipelineStatus {
+        return c.m.pipeline;
+    }
+
+    /// PQpipelineSync: a sync point (the end of an implicit transaction,
+    /// where an aborted pipeline recovers), and everything buffered sent.
+    pub fn pipelineSync(c: *Conn) QueryError!void {
+        try queueSync(c);
+        c.flush() catch return c.lost();
+    }
+
+    /// PQsendPipelineSync: a sync point, buffered (`flush` sends it).
+    pub fn sendPipelineSync(c: *Conn) QueryError!void {
+        return queueSync(c);
+    }
+
+    /// PQsendFlushRequest: asks the server to send what it has buffered
+    /// without a sync point. Buffered (`flush` sends it), except outside
+    /// pipeline mode.
+    pub fn sendFlushRequest(c: *Conn) QueryError!void {
+        if (c.broken) return error.ConnectionBroken;
+        if (c.m.status != .idle and c.m.pipeline == .off) return error.CommandInProgress;
+        wire.writeFlush(c.writer()) catch return c.lost();
+        if (c.m.pipeline == .off) c.flush() catch return c.lost();
+    }
+
+    fn queueSync(c: *Conn) QueryError!void {
+        if (c.broken) return error.ConnectionBroken;
+        if (c.m.pipeline == .off) return error.NotInPipelineMode;
+        switch (c.m.status) {
+            .copy_in, .copy_out, .copy_both => return error.CopyInProgress,
+            else => {},
+        }
+        try c.m.reserve(c.gpa);
+        wire.writeSync(c.writer()) catch return c.lost();
+        c.m.sent(c.gpa, .sync);
+    }
+
+    fn writeParseBind(c: *Conn, sql: []const u8, p: Params) QueryError!void {
+        wire.writeParse(c.writer(), "", sql, p.types) catch |e| return c.encodeFailed(e);
+        try bindExecute(c, "", p);
+    }
+
+    fn sendTyped(c: *Conn, cmd: pgq.Command, target: wire.Target, name: []const u8) QueryError!void {
+        try c.sendStart();
+        try Conn.checkText(name);
+        const w = c.writer();
+        (if (cmd == .describe) wire.writeDescribe(w, target, name) else wire.writeClose(w, target, name)) catch |e| return c.encodeFailed(e);
+        return c.sendDone(cmd, null);
+    }
+
+    fn checkParams(p: Params, statement: []const u8) QueryError!void {
+        // As PQexecParams takes them: none (all text), or one per value.
+        if (p.formats.len != 0 and p.formats.len != p.values.len) return error.InvalidArgument;
+        // The whole Bind, before the Parse ahead of it is buffered.
+        _ = wire.bindLen("", statement, p.formats, p.values, &.{p.result_format}) catch |e| return switch (e) {
+            error.WriteFailed => unreachable, // nothing is written
+            error.EmbeddedNul => error.EmbeddedNul,
+            error.TooLarge => error.TooLarge,
+            error.InvalidArgument => error.InvalidArgument,
+        };
+    }
+
+    fn bindExecute(c: *Conn, statement: []const u8, p: Params) QueryError!void {
+        const w = c.writer();
+        wire.writeBind(w, "", statement, p.formats, p.values, &.{p.result_format}) catch |e| return c.encodeFailed(e);
+        wire.writeDescribe(w, .portal, "") catch |e| return c.encodeFailed(e);
+        wire.writeExecute(w, "", 0) catch |e| return c.encodeFailed(e);
     }
 };
 
@@ -2730,7 +2732,7 @@ fn boolParameter(c: *const Conn, name: []const u8) ?bool {
 /// One query that must answer one row; whether its value starts with
 /// `yes`, null when it did not answer so.
 fn askOne(c: *Conn, sql: []const u8, yes: []const u8) Error!?bool {
-    var res = c.pqExec(sql) catch |e| return switch (e) {
+    var res = libpq.exec(c, sql) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.ConnectionLost,
     };

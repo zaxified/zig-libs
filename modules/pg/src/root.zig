@@ -58,6 +58,11 @@ pub const config = @import("config.zig");
 /// its wildcard, inet_aton addresses).
 pub const tlsname = @import("tlsname.zig");
 pub const conn = @import("conn.zig");
+/// libpq's API shape (PQexec, PQsend… + PQgetResult, PQisBusy, pipeline mode
+/// as calls, PQerrorMessage) over a `conn.Conn`: what the live differential
+/// drives against libpq, and a path for ported code. New code uses
+/// `Conn.query` / `exec` / `simpleQuery` / `batch`.
+pub const libpq = conn.libpq;
 pub const query = @import("query.zig");
 /// A server's error or notice, typed, with libpq's text on demand.
 pub const server_error = @import("server_error.zig");

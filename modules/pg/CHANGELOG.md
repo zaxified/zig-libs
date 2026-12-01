@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **BREAKING (unreleased API, P2.0e):** libpq's API shape left `Conn` for the
+  `pg.libpq` namespace (owner's decision: in the module, so its hermetic tests stay): `exec`
+  (was `Conn.pqExec`), `execParams`, `prepare`, `execPrepared`, `describe*`, `close*`, the
+  `send*` calls, `getResult`, `isBusy`, `consumeInput`, the pipeline-mode calls,
+  `errorMessage`, `setErrorVerbosity` / `setErrorContextVisibility`, and `Params` — each takes
+  the connection first. `Conn` keeps the query API (`query`, `exec`, `simpleQuery`, `batch`),
+  `nextNotification`, `waitNotification`, `transactionStatus`. The example uses the new API.
+  The live interop checks the query API against `pg.libpq` (11 checks, 0 differences); every
+  differential against libpq stays at 0 after the move.
+
 - **2026-12-01** — **ADDITIVE (P2.0):** `Conn.batch` — the pipeline as an object (`Batch.query`,
   `sync`, `next` → `Item`: rows, complete, server_error, aborted, sync); results of queries
   after the last sync point come by a Flush request; `deinit` and the next call (D3) sync and
