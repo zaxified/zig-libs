@@ -55,6 +55,7 @@
 const std = @import("std");
 const script = @import("query_script.zig");
 const corpus = @import("enc_corpus.zig");
+const oauth_fake = @import("oauth_fake.zig");
 
 const default_libpq = "/usr/lib/x86_64-linux-gnu/libpq.so.5";
 
@@ -231,6 +232,10 @@ pub fn main(init: std.process.Init) !u8 {
             var dump: ?[4][]const u8 = null;
             if (args.next()) |e| dump = .{ e, args.next() orelse return usage(), args.next() orelse return usage(), args.next() orelse return usage() };
             try escapeDigests(io, init.gpa, &lib, dump, out);
+        } else if (std.mem.eql(u8, cmd, "oauth")) {
+            const scenario = std.meta.stringToEnum(oauth_fake.Scenario, args.next() orelse return usage()) orelse return usage();
+            const extra = args.next() orelse "";
+            try oauthRun(io, init.gpa, &lib, scenario, extra, out);
         } else if (std.mem.eql(u8, cmd, "exec")) {
             const path = args.next() orelse return usage();
             try execScript(io, init.gpa, &lib, path, out);
@@ -1003,4 +1008,51 @@ fn loCall(io: std.Io, a: std.mem.Allocator, lib: *std.DynLib, l: *const Lq, conn
         },
     };
     try script.loSummary(out, op.func, result, data, if (l.errmsg(conn)) |m| std.mem.span(m) else "");
+}
+
+/// libpq's documented PGoauthBearerRequest (PQAUTHDATA_OAUTH_BEARER_TOKEN).
+const BearerRequest = extern struct {
+    openid_configuration: ?[*:0]const u8,
+    scope: ?[*:0]const u8,
+    async_fn: ?*const anyopaque,
+    cleanup: ?*const anyopaque,
+    token: ?[*:0]const u8,
+    user: ?*anyopaque,
+};
+
+const OAuthHook = struct {
+    var log: [1024]u8 = undefined;
+    var log_len: usize = 0;
+    var token: ?[*:0]const u8 = "tok-123";
+
+    /// Answers only the v1 bearer-token request (2, the v2 one, falls back to it).
+    fn hook(kind: c_int, conn: ?*anyopaque, data: ?*anyopaque) callconv(.c) c_int {
+        _ = conn;
+        if (kind != 1) return 0;
+        const req: *BearerRequest = @ptrCast(@alignCast(data.?));
+        const oc = if (req.openid_configuration) |p| std.mem.span(p) else "";
+        const sc = if (req.scope) |p| std.mem.span(p) else "-";
+        const line = std.fmt.bufPrint(log[log_len..], "hook {s} {s}\n", .{ oc, sc }) catch return 0;
+        log_len += line.len;
+        req.token = token;
+        return 1;
+    }
+};
+
+fn oauthRun(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, scenario: oauth_fake.Scenario, extra: []const u8, out: *std.Io.Writer) !void {
+    const l = try Lq.load(lib);
+    const set_hook = lib.lookup(*const fn (?*const anyopaque) callconv(.c) void, "PQsetAuthDataHook") orelse return error.Missing;
+    set_hook(@ptrCast(&OAuthHook.hook));
+    var server: oauth_fake.Server = undefined;
+    try server.start(io, gpa, scenario);
+    defer server.deinit();
+    const ci = try std.fmt.allocPrintSentinel(gpa, "host=127.0.0.1 port={d} user=u dbname=d sslmode=disable gssencmode=disable {s}", .{ server.port(), extra }, 0);
+    defer gpa.free(ci);
+    const conn = l.connectdb(ci.ptr);
+    const ok = l.status(conn) == 0;
+    l.finish(conn);
+    server.finish();
+    try out.print("connect {s}\n", .{if (ok) "OK" else "ERR"});
+    try out.writeAll(OAuthHook.log[0..OAuthHook.log_len]);
+    try out.writeAll(server.record());
 }

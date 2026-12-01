@@ -51,6 +51,14 @@ options: ?[]const u8 = null,
 client_encoding: ?[]const u8 = null,
 /// `database`, `true`/`on`/… for a replication connection.
 replication: ?[]const u8 = null,
+/// OAuth (SASL OAUTHBEARER): the issuer the caller trusts (an issuer
+/// identifier, or its discovery document's well-known URI), required with
+/// `oauth_client_id` when a server asks for OAuth; `oauth_scope` overrides
+/// the scope the server asks for. The token comes from `oauth_token`.
+oauth_issuer: ?[]const u8 = null,
+oauth_client_id: ?[]const u8 = null,
+oauth_client_secret: ?[]const u8 = null,
+oauth_scope: ?[]const u8 = null,
 /// More startup parameters, sent after the ones above (`fromConninfo` puts
 /// libpq's PGDATESTYLE, PGTZ and PGGEQO here).
 startup_params: []const wire.StartupParam = &.{},
@@ -119,6 +127,10 @@ tracer: ?@import("trace.zig").Tracer = null,
 /// `password`. libpq's PQsetAuthDataHook is process-wide; this is the
 /// connection's.
 credentials: ?Credentials = null,
+/// Gives the OAuth bearer token when a server asks for OAuth (libpq's
+/// PQAUTHDATA_OAUTH_BEARER_TOKEN hook; libpq's built-in device flow is not
+/// provided). Null: such a server cannot be connected to.
+oauth_token: ?@import("oauth.zig").TokenHook = null,
 /// Runs on each connection once it is ready (after `target_session_attrs`
 /// accepted it): session setup, or a check of the caller's own; a
 /// rejection moves on to the next host, as a server of the wrong kind does.
@@ -291,6 +303,10 @@ pub fn fromResolved(gpa: Allocator, r: *const config.Resolved, env: config.Envir
     cfg.options = try dupe(a, nonEmpty(r.get("options")));
     cfg.client_encoding = try dupe(a, nonEmpty(r.get("client_encoding")));
     cfg.replication = try dupe(a, nonEmpty(r.get("replication")));
+    cfg.oauth_issuer = try dupe(a, nonEmpty(r.get("oauth_issuer")));
+    cfg.oauth_client_id = try dupe(a, nonEmpty(r.get("oauth_client_id")));
+    cfg.oauth_client_secret = try dupe(a, nonEmpty(r.get("oauth_client_secret")));
+    cfg.oauth_scope = try dupe(a, r.get("oauth_scope"));
     var extra: std.ArrayList(wire.StartupParam) = .empty;
     const env_opts = [_][2][]const u8{ .{ "PGDATESTYLE", "datestyle" }, .{ "PGTZ", "timezone" }, .{ "PGGEQO", "geqo" } };
     for (env_opts) |e| if (env.getenvFn(env.ctx, e[0])) |v| {
@@ -353,6 +369,10 @@ pub fn clone(cfg: *const Config, gpa: Allocator) Allocator.Error!Config {
     out.options = try D.opt(a, cfg.options);
     out.client_encoding = try D.opt(a, cfg.client_encoding);
     out.replication = try D.opt(a, cfg.replication);
+    out.oauth_issuer = try D.opt(a, cfg.oauth_issuer);
+    out.oauth_client_id = try D.opt(a, cfg.oauth_client_id);
+    out.oauth_client_secret = try D.opt(a, cfg.oauth_client_secret);
+    out.oauth_scope = try D.opt(a, cfg.oauth_scope);
     const params = try a.alloc(wire.StartupParam, cfg.startup_params.len);
     for (params, cfg.startup_params) |*d, src| d.* = .{ .name = try a.dupe(u8, src.name), .value = try a.dupe(u8, src.value) };
     out.startup_params = params;

@@ -80,6 +80,7 @@ const ServerError = @import("server_error.zig").ServerError;
 const encoding = @import("encoding.zig");
 const escape = @import("escape.zig");
 const trace = @import("trace.zig");
+const oauth = @import("oauth.zig");
 const trace_mod = trace;
 
 const net = std.Io.net;
@@ -1259,6 +1260,9 @@ pub const Conn = struct {
     trace_tee: ?*trace.Tee = null,
     /// libpq.trace's text tracer, owned; `tracer` is it while it is on.
     libpq_trace: ?*trace.LibpqText = null,
+    /// OAuth across one connect's attempts (issuer, discovery, the token);
+    /// wiped when the connect ends.
+    oauth_session: ?oauth.Session = null,
     /// After startup: what libpq's PGconn keeps between queries.
     notice_handler: ?NoticeHandler = null,
     notification_handler: ?Config.NotificationHandler = null,
@@ -3874,6 +3878,18 @@ pub fn connect(gpa: Allocator, io: std.Io, cfg: *const Config, diag: ?*Diagnosti
     errdefer c.cfg.deinit();
     try c.setTracer(cfg.tracer);
     errdefer c.setTracer(null) catch unreachable;
+    c.oauth_session = .{
+        .gpa = gpa,
+        .issuer = cfg.oauth_issuer,
+        .client_id = cfg.oauth_client_id,
+        .client_secret = cfg.oauth_client_secret,
+        .hook = cfg.oauth_token,
+        .scope = if (cfg.oauth_scope) |sc| try gpa.dupe(u8, sc) else null,
+    };
+    defer {
+        c.oauth_session.?.deinit();
+        c.oauth_session = null;
+    }
     // What a failed connect leaves in the query machine (a target check's
     // query) goes with it.
     errdefer c.m.deinit(gpa);
@@ -4164,6 +4180,7 @@ fn attempt(c: *Conn, cfg: *const Config, tls: *Tls, hi: usize, addr: Address, ta
     var methods = Methods.init(cfg.tls.mode, addr == .unix);
     if (addr == .unix and cfg.require_peer != null) return error.RequirePeerUnsupported;
     var method = methods.next() orelse return error.SslNotSupported;
+    var oauth_retried = false;
     connection: while (true) {
         const transport = c.dial(cfg, cfg.hosts[hi].host, addr) catch |e| switch (e) {
             error.Canceled => return error.Canceled,
@@ -4245,6 +4262,13 @@ fn attempt(c: *Conn, cfg: *const Config, tls: *Tls, hi: usize, addr: Address, ta
                 c.dropConnection();
                 c.freeSession();
                 return .next_host;
+            },
+            // The same address again, now with the token (once: the next
+            // connection presents it, no more discovery).
+            .oauth_retry => {
+                if (oauth_retried) return error.OAuthNoToken;
+                oauth_retried = true;
+                continue :connection;
             },
             .refused => {
                 methods.failed.insert(method);
@@ -4432,7 +4456,7 @@ fn askOne(c: *Conn, sql: []const u8, yes: []const u8) Error!?bool {
     return std.mem.startsWith(u8, v, yes);
 }
 
-const StartupOutcome = enum { ready, refused, cannot_connect_now };
+const StartupOutcome = enum { ready, refused, cannot_connect_now, oauth_retry };
 
 fn runStartup(c: *Conn, cfg: *const Config, hi: usize, d: *Diagnostic) Error!StartupOutcome {
     var arena: std.heap.ArenaAllocator = .init(c.gpa);
@@ -4472,6 +4496,7 @@ fn runStartup(c: *Conn, cfg: *const Config, hi: usize, d: *Diagnostic) Error!Sta
         },
         .io = c.io,
         .scram_limits = cfg.scram_limits,
+        .oauth = if (c.oauth_session) |*o| o else null,
     });
     defer s.deinit();
     const w = c.writer();
@@ -4487,6 +4512,15 @@ fn runStartup(c: *Conn, cfg: *const Config, hi: usize, d: *Diagnostic) Error!Sta
         if (messages > max_startup_messages) return fail(c, error.ProtocolViolation);
         const msg = readMessage(c.reader(), s.auth_ok, c.tracer) catch |e| return fail(c, e);
         const ev = s.handle(msg, w) catch |e| {
+            // OAuth: the \x01 answer to the server's error result goes out
+            // before the connection closes, as libpq sends it.
+            if (s.oauth_step != .none) c.flush() catch {};
+            // A token for the second connection (libpq's oauth_want_retry).
+            if (e == error.OAuthRetry) {
+                c.dropConnection();
+                c.freeSession();
+                return .oauth_retry;
+            }
             if (e == error.ServerError) {
                 const se = s.serverError().?;
                 d.setServerError(se);

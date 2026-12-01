@@ -481,6 +481,21 @@ path for code ported from libpq; `Conn` itself has only this API (owner, 2026-12
   (and never `8D 20`, the pair libpq writes in place of an invalid character), EUC_CN and EUC_KR
   never take a 0x8E/0x8F lead, EUC_JP's SS2 takes only half-width katakana (A1–DF).
   MULE_INTERNAL (libpq's number 7) is gone from the pinned release.
+- **OAuth** (P2.4c; SASL OAUTHBEARER, RFC 7628, as libpq 18+ speaks it). A server offering
+  OAUTHBEARER before SCRAM-SHA-256 (SCRAM-SHA-256-PLUS always wins, as in libpq) gets it when
+  `oauth_issuer` and `oauth_client_id` are both set (`OAuthNotConfigured` otherwise) and
+  `require_auth` allows oauth. Without a token the first connection asks for discovery (an
+  empty `auth=`); the server's error result (`status`, `scope`, `openid-configuration`, string
+  fields at the top level, each once, UTF-8, no NUL) is answered with `\x01`, its discovery
+  document must belong to `oauth_issuer` (RFC 8414's well-known forms, https only, no query or
+  fragment, compared byte for byte: a mix-up is `OAuthIssuerMismatch`), a status other than
+  invalid_token is `OAuthTokenRejected`; then `Config.oauth_token` is asked for a token (with
+  the issuer, the discovery URI, `oauth_scope` else the server's scope, the client id and
+  secret) and the same address is connected to again with `auth=Bearer <token>`. An
+  `oauth_issuer` that is itself a well-known URI skips discovery. A refused token gets `\x01`
+  and the server's error. libpq's built-in device-authorization flow (curl) is not here:
+  the token comes from the hook (`OAuthNoToken` without one); `oauth_ca_file` belongs to that
+  flow (Backlog). The token is wiped when the connect ends.
 - **Passwords** (P2.4b; libpq's PQencryptPasswordConn / PQchangePassword; pgx and psycopg leave
   it to SQL). `Conn.encryptPassword(gpa, password, user, algorithm)` returns what the server
   stores, so the cleartext never reaches its logs: `md5` + hex(md5(password ‖ user)), or
@@ -882,6 +897,14 @@ without regress mode over constants, one in regress mode over a temporary table,
 queries with binary and NULL parameters and a binary result, an error, a notice, prepare /
 describe / execute / close of a named statement, an empty query, LISTEN and NOTIFY, COPY out
 and COPY in. 660 results, 0 differences at first capture.
+
+OAuth (P2.4c, 2026-12-01): the stock image has no OAuth validator, so both sides connect to a
+stand-in server (`tools/oauth_fake.zig`) offering OAUTHBEARER, libpq with a
+PQAUTHDATA_OAUTH_BEARER_TOKEN hook: what each sends on every connection, what its hook is
+asked and whether it connects, for discovery then a token, an `oauth_scope` override, a
+well-known `oauth_issuer`, a refused token, a mix-up, a missing client id and
+`require_auth=scram-sha-256`. 7 cases, 0 differences after one fix it found: libpq answers
+the server's error result with `\x01` before it reconnects or fails.
 
 Passwords (P2.4b, 2026-12-01) add `EP` / `CPW`: PQencryptPasswordConn by md5 (exactly, a
 non-ASCII password and a quoted user name too), "on"/"off", scram-sha-256 (by shape: the salt

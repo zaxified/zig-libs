@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **ADDITIVE (P2.4c):** OAuth bearer authentication (SASL OAUTHBEARER):
+  `Config.oauth_issuer`, `oauth_client_id`, `oauth_client_secret`, `oauth_scope` (from the
+  connection string too) and `Config.oauth_token` (the token hook); discovery checked against
+  the issuer (RFC 8414 well-known URIs), the token presented on a second connection to the
+  same address, as libpq does. `pg.oauth` (issuerFromWellKnown, parseErrorResult). Live:
+  against libpq with a bearer-token hook on a stand-in server, 7 cases, 0 differ.
+
 - **2026-12-01** — **ADDITIVE (P2.4b):** passwords. `Conn.encryptPassword` (md5, or a
   SCRAM-SHA-256 secret with the server's `scram_iterations`; null algorithm: the server's
   `password_encryption`), `Conn.changePassword`, `Conn.PasswordAlgorithm`;

@@ -588,3 +588,41 @@ CONNECTED
 PGRES_FATAL_ERROR nf=0 nt=0 f= p= v= cmd= tup= oid=0 e= m=* n= y= tx=U pl=0 ps=706771,49534f2c204d4459,4574632f555443,55544638,6f6e
 CONNECTED
 PGRES_COPY_OUT nf=2 nt=0 f=:0:0:0:0:0:0,:0:0:0:0:0:0 p= v= cmd= tup= oid=0 e= m= n= y= tx=A pl=0 ps=706771,49534f2c204d4459,4574632f555443,55544638,6f6e
+oauth discover oauth_issuer=https://issuer.example oauth_client_id=cid
+connect OK
+hook https://issuer.example/.well-known/openid-configuration db openid
+conn 1 p 4f41555448424541524552000000000b6e2c2c01617574683d0101
+conn 1 p 01
+conn 1 end closed
+conn 2 p 4f4155544842454152455200000000196e2c2c01617574683d42656172657220746f6b2d3132330101
+conn 2 end ready-terminated
+oauth discover oauth_issuer=https://issuer.example oauth_client_id=cid oauth_scope=mine
+connect OK
+hook https://issuer.example/.well-known/openid-configuration mine
+conn 1 p 4f41555448424541524552000000000b6e2c2c01617574683d0101
+conn 1 p 01
+conn 1 end closed
+conn 2 p 4f4155544842454152455200000000196e2c2c01617574683d42656172657220746f6b2d3132330101
+conn 2 end ready-terminated
+oauth discover oauth_issuer=https://issuer.example/.well-known/openid-configuration oauth_client_id=cid
+connect OK
+hook https://issuer.example/.well-known/openid-configuration -
+conn 1 p 4f4155544842454152455200000000196e2c2c01617574683d42656172657220746f6b2d3132330101
+conn 1 end ready-terminated
+oauth refuse oauth_issuer=https://issuer.example/.well-known/openid-configuration oauth_client_id=cid
+connect ERR
+hook https://issuer.example/.well-known/openid-configuration -
+conn 1 p 4f4155544842454152455200000000196e2c2c01617574683d42656172657220746f6b2d3132330101
+conn 1 p 01
+conn 1 end fatal
+oauth mixup oauth_issuer=https://issuer.example oauth_client_id=cid
+connect ERR
+conn 1 p 4f41555448424541524552000000000b6e2c2c01617574683d0101
+conn 1 p 01
+conn 1 end closed
+oauth discover oauth_issuer=https://issuer.example
+connect ERR
+conn 1 end closed
+oauth discover oauth_issuer=https://issuer.example oauth_client_id=cid require_auth=scram-sha-256
+connect ERR
+conn 1 end closed

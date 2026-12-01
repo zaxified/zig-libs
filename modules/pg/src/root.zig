@@ -81,6 +81,9 @@ pub const Encoding = encoding.Encoding;
 /// Literals, identifiers and bytea as SQL text (PQescape…), checked against
 /// the client encoding.
 pub const escape = @import("escape.zig");
+/// OAuth bearer authentication (SASL OAUTHBEARER): discovery checks and
+/// the token hook's types.
+pub const oauth = @import("oauth.zig");
 /// Tracing a connection's messages (`Config.tracer`), and libpq's PQtrace
 /// text format as one tracer.
 pub const trace = @import("trace.zig");
@@ -122,6 +125,7 @@ test {
     _ = @import("escape.zig");
     _ = @import("largeobject.zig");
     _ = @import("trace.zig");
+    _ = @import("oauth.zig");
     _ = @import("message.zig");
     _ = @import("server_error.zig");
     _ = @import("fuzz_test.zig");

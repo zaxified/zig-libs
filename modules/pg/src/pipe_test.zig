@@ -3851,3 +3851,113 @@ test "passwords: MD5 as libpq builds it, SCRAM with the server's iteration count
     try testing.expectEqual(@as(?[]u8, null), try L.encryptPasswordConn(c, testing.allocator, "s3cret", "alice", "SCRAM-SHA-256"));
     try testing.expect(std.mem.indexOf(u8, p.written.items, "ALTER USER \"Bob \"\"B\"\"\" PASSWORD 'md5") != null);
 }
+
+const OAuthHook = struct {
+    calls: usize = 0,
+    issuer: [64]u8 = undefined,
+    issuer_len: usize = 0,
+    scope: [16]u8 = undefined,
+    scope_len: usize = 0,
+    token: ?[]const u8 = "tok-123",
+
+    fn hook(h: *OAuthHook) @import("oauth.zig").TokenHook {
+        return .{ .ctx = h, .token = give };
+    }
+
+    fn give(ctx: ?*anyopaque, gpa: std.mem.Allocator, req: @import("oauth.zig").TokenRequest) std.mem.Allocator.Error!?[]u8 {
+        const h: *OAuthHook = @ptrCast(@alignCast(ctx.?));
+        h.calls += 1;
+        @memcpy(h.issuer[0..req.issuer.len], req.issuer);
+        h.issuer_len = req.issuer.len;
+        if (req.scope) |sc| {
+            @memcpy(h.scope[0..sc.len], sc);
+            h.scope_len = sc.len;
+        }
+        return if (h.token) |t| try gpa.dupe(u8, t) else null;
+    }
+};
+
+fn oauthConnect(io: std.Io, p: *Pipe, info: []const u8, h: *OAuthHook) !*conn.Conn {
+    var parsed = try conninfo.parse(testing.allocator, info);
+    defer parsed.deinit();
+    var r = try config.resolve(testing.allocator, &parsed, .none, null);
+    defer r.deinit();
+    return tc.connect(testing.allocator, io, &r, .{ .dial = p.dialer(), .oauth_token = h.hook() }, null);
+}
+
+const sasl_oauth = msg('R', "\x00\x00\x00\x0aOAUTHBEARER\x00\x00");
+inline fn saslContinue(comptime data: []const u8) []const u8 {
+    comptime {
+        return msg('R', "\x00\x00\x00\x0b" ++ data);
+    }
+}
+const discovery_json = "{\"status\":\"invalid_token\",\"scope\":\"db\",\"openid-configuration\":\"https://issuer.example/.well-known/openid-configuration\"}";
+
+test "OAuth: discovery on the first connection, the hook's token on a second one to the same host" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, sasl_oauth ++ saslContinue(discovery_json));
+    p.read_fails = true;
+    p.data2 = sasl_oauth ++ trust_ok;
+    defer p.deinit();
+    var h: OAuthHook = .{};
+    const c = try oauthConnect(io, &p, "host=db user=u sslmode=disable hostaddr=192.0.2.1 oauth_issuer=https://issuer.example oauth_client_id=cid", &h);
+    defer c.close();
+    try testing.expectEqual(@as(usize, 2), p.dials);
+    try testing.expectEqual(@as(usize, 1), h.calls);
+    try testing.expectEqualStrings("https://issuer.example", h.issuer[0..h.issuer_len]);
+    try testing.expectEqualStrings("db", h.scope[0..h.scope_len]);
+    // The discovery request, the \x01 answer to its error result, then the
+    // bearer token on the second connection.
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "OAUTHBEARER\x00\x00\x00\x00\x0bn,,\x01auth=\x01\x01") != null);
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "OAUTHBEARER\x00\x00\x00\x00\x19n,,\x01auth=Bearer tok-123\x01\x01") != null);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, p.written.items, "OAUTHBEARER"));
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "\x01\x01p\x00\x00\x00\x05\x01") != null);
+}
+
+test "OAuth: a token at once for a well-known issuer; a refused token is answered with \\x01 and the server's error ends it" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, sasl_oauth ++ saslContinue("{\"status\":\"invalid_token\"}") ++
+        msg('E', "SFATAL\x00VFATAL\x00C28000\x00MOAuth bearer authentication failed\x00\x00"));
+    defer p.deinit();
+    var h: OAuthHook = .{};
+    try testing.expectError(error.ServerError, oauthConnect(io, &p, "host=db user=u sslmode=disable hostaddr=192.0.2.1 oauth_issuer=https://issuer.example/.well-known/openid-configuration oauth_client_id=cid oauth_scope=mine", &h));
+    try testing.expectEqual(@as(usize, 1), h.calls);
+    try testing.expectEqualStrings("mine", h.scope[0..h.scope_len]);
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "Bearer tok-123") != null);
+    // The SASLResponse "\x01".
+    try testing.expect(std.mem.endsWith(u8, p.written.items, "p\x00\x00\x00\x05\x01"));
+}
+
+test "OAuth refusals: another issuer's discovery, no configuration, another status, no token, require_auth, SCRAM listed first" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const base = "host=db user=u sslmode=disable hostaddr=192.0.2.1";
+    const Case = struct { []const u8, []const u8, anyerror, ?[]const u8 };
+    const cases = [_]Case{
+        .{ sasl_oauth ++ saslContinue("{\"status\":\"invalid_token\",\"openid-configuration\":\"https://evil.example/.well-known/openid-configuration\"}"), " oauth_issuer=https://issuer.example oauth_client_id=cid", error.OAuthIssuerMismatch, "tok" },
+        .{ sasl_oauth, " oauth_issuer=https://issuer.example", error.OAuthNotConfigured, "tok" },
+        .{ sasl_oauth ++ saslContinue("{\"status\":\"invalid_request\"}"), " oauth_issuer=https://issuer.example oauth_client_id=cid", error.OAuthTokenRejected, "tok" },
+        .{ sasl_oauth ++ saslContinue("{\"status\":\"invalid_token\"}"), " oauth_issuer=https://issuer.example oauth_client_id=cid", error.OAuthNoDiscovery, "tok" },
+        .{ sasl_oauth ++ saslContinue(discovery_json), " oauth_issuer=https://issuer.example oauth_client_id=cid", error.OAuthNoToken, null },
+        .{ sasl_oauth ++ saslContinue("[]"), " oauth_issuer=https://issuer.example oauth_client_id=cid", error.OAuthErrorResultInvalid, "tok" },
+        .{ sasl_oauth, " oauth_issuer=https://issuer.example oauth_client_id=cid require_auth=scram-sha-256", error.AuthMethodNotAllowed, "tok" },
+        // SCRAM listed first: SCRAM is chosen (and needs a password).
+        .{ msg('R', "\x00\x00\x00\x0aSCRAM-SHA-256\x00OAUTHBEARER\x00\x00"), " oauth_issuer=https://issuer.example oauth_client_id=cid", error.PasswordRequired, "tok" },
+    };
+    for (cases) |cs| {
+        var p: Pipe = .init(testing.allocator, cs[0]);
+        defer p.deinit();
+        var h: OAuthHook = .{ .token = cs[3] };
+        const info = try std.mem.concat(testing.allocator, u8, &.{ base, cs[1] });
+        defer testing.allocator.free(info);
+        testing.expectError(cs[2], oauthConnect(io, &p, info, &h)) catch |e| {
+            std.debug.print("case {s}\n", .{cs[1]});
+            return e;
+        };
+    }
+}

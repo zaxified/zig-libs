@@ -64,6 +64,7 @@ const std = @import("std");
 const pg = @import("pg");
 const script = @import("query_script.zig");
 const enc = @import("enc_corpus.zig");
+const oauth_fake = @import("oauth_fake.zig");
 const unitext = @import("unitext");
 
 const image = "docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e";
@@ -2527,6 +2528,9 @@ fn queryDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process
     const pw_n, const pw_bad = try passwordLoginCheck(gpa, io, env, oracle_mount);
     n += pw_n;
     mismatches += pw_bad;
+    const oa_n, const oa_bad = try oauthDifferential(gpa, io, env, oracle_mount, recorded);
+    n += oa_n;
+    mismatches += oa_bad;
     return .{ n, mismatches };
 }
 
@@ -3646,5 +3650,67 @@ fn passwordLoginCheck(gpa: std.mem.Allocator, io: std.Io, env: *const std.proces
         }
     }
     std.debug.print("interop-pg: passwords set by one side, logins by both: {d} checks, {d} differ\n", .{ n, bad });
+    return .{ n, bad };
+}
+
+// ── OAuth ────────────────────────────────────────────────────────────────────
+
+const OurOAuthHook = struct {
+    log: std.ArrayList(u8) = .empty,
+    a: std.mem.Allocator,
+
+    fn give(ctx: ?*anyopaque, gpa: std.mem.Allocator, req: pg.oauth.TokenRequest) std.mem.Allocator.Error!?[]u8 {
+        const h: *OurOAuthHook = @ptrCast(@alignCast(ctx.?));
+        try h.log.print(h.a, "hook {s} {s}\n", .{ req.discovery_uri, req.scope orelse "-" });
+        return try gpa.dupe(u8, "tok-123");
+    }
+};
+
+/// The OAUTHBEARER exchange against the corpus's stand-in server: what
+/// libpq sends on each connection (its discovery request, its bearer token
+/// on a second connection, its answer to a refused token), what its hook is
+/// asked, and whether it connects — against the same from this module.
+fn oauthDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, oracle_mount: []const u8, recorded: *std.Io.Writer) !struct { usize, usize } {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { oauth_fake.Scenario, []const u8 }{
+        .{ .discover, "oauth_issuer=https://issuer.example oauth_client_id=cid" },
+        .{ .discover, "oauth_issuer=https://issuer.example oauth_client_id=cid oauth_scope=mine" },
+        .{ .discover, "oauth_issuer=https://issuer.example/.well-known/openid-configuration oauth_client_id=cid" },
+        .{ .refuse, "oauth_issuer=https://issuer.example/.well-known/openid-configuration oauth_client_id=cid" },
+        .{ .mixup, "oauth_issuer=https://issuer.example oauth_client_id=cid" },
+        .{ .discover, "oauth_issuer=https://issuer.example" },
+        .{ .discover, "oauth_issuer=https://issuer.example oauth_client_id=cid require_auth=scram-sha-256" },
+    };
+    var n: usize = 0;
+    var bad: usize = 0;
+    for (cases) |cs| {
+        const theirs = try run(a, io, env, &.{ "podman", "run", "--rm", "--network", "none", "--security-opt", "label=disable", "--entrypoint", "/pgoracle", "-v", oracle_mount, image, "oauth", @tagName(cs[0]), cs[1] });
+        var server: oauth_fake.Server = undefined;
+        try server.start(io, gpa, cs[0]);
+        defer server.deinit();
+        var hook: OurOAuthHook = .{ .a = a };
+        const info = try std.fmt.allocPrint(a, "host=127.0.0.1 port={d} user=u dbname=d sslmode=disable gssencmode=disable {s}", .{ server.port(), cs[1] });
+        var cfg = try pg.Config.fromConninfo(gpa, info, .none, null);
+        defer cfg.deinit();
+        cfg.oauth_token = .{ .ctx = &hook, .token = OurOAuthHook.give };
+        const ok = if (pg.conn.connect(gpa, io, &cfg, null)) |c| blk: {
+            c.close();
+            break :blk true;
+        } else |_| false;
+        server.finish();
+        var ours: std.Io.Writer.Allocating = .init(a);
+        try ours.writer.print("connect {s}\n", .{if (ok) "OK" else "ERR"});
+        try ours.writer.writeAll(hook.log.items);
+        try ours.writer.writeAll(server.record());
+        try recorded.print("oauth {t} {s}\n{s}", .{ cs[0], cs[1], theirs });
+        n += 1;
+        if (!std.mem.eql(u8, theirs, ours.written())) {
+            bad += 1;
+            std.debug.print("FAIL: oauth {t} {s}\n  libpq:\n{s}  ours:\n{s}", .{ cs[0], cs[1], theirs, ours.written() });
+        }
+    }
+    std.debug.print("interop-pg: OAuth exchanges against libpq: {d} cases, {d} differ\n", .{ n, bad });
     return .{ n, bad };
 }
