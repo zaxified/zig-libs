@@ -548,6 +548,17 @@ fn fuzzEscape(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
             const tok = if (e) out[2..] else out;
             const back = unquote(enc, tok, '\'', e, &dbuf) orelse return error.LiteralNotOneToken;
             if (!std.mem.eql(u8, back, text)) return error.LiteralDecodesWrong;
+            // ` E` exactly when a backslash is a character of its own (a
+            // trail byte 0x5c is not), as libpq decides.
+            const own_backslash = blk: {
+                var i: usize = 0;
+                while (i < text.len) {
+                    if (text[i] == '\\') break :blk true;
+                    i += if (text[i] < 0x80) 1 else enc.charLength(text[i..]);
+                }
+                break :blk false;
+            };
+            if (e != own_backslash) return error.LiteralPrefixWrong;
             if (e) EscapeMark.mark(.literal_e) else EscapeMark.mark(.literal_ok);
             var w2: Writer = .fixed(&obuf);
             try escape.identifier(&w2, enc, text);
@@ -583,7 +594,11 @@ fn fuzzEscape(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
         @memcpy(sbuf[0..sql.len], sql);
         @memcpy(sbuf[sql.len..][0..3], " $1");
         try escape.interpolate(&iw, enc, std_strings, sbuf[0 .. sql.len + 3], &.{"v"});
-        if (problem != null) EscapeMark.mark(.string_problem) else {
+        if (problem != null) {
+            // The server must refuse it: the invalid pair stays invalid.
+            if (enc.validPrefix(body) == body.len) return error.InvalidTextPassesAsValid;
+            EscapeMark.mark(.string_problem);
+        } else {
             const back = unquote(enc, sql, '\'', !std_strings, &dbuf) orelse return error.StringNotOneToken;
             if (!std.mem.eql(u8, back, text)) return error.StringDecodesWrong;
         }

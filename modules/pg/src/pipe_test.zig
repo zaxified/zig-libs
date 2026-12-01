@@ -3670,8 +3670,8 @@ test "large objects: malformed answers, the remaining arguments as sent, and fai
         trust_ok,
         parsed_bound ++ msg('n', "") ++ msg('C', "BEGIN\x00") ++ msg('Z', "T"),
         loI4("\x00\x00\x00\x00"), // open
-        two_cols, // seek: two columns
-        two_rows, // close: two rows
+        two_rows, // truncate: two rows
+        two_cols, // close: two int4 columns
         loI4("\x00\x00\x00\x04"), // tell64 answered with four bytes
         loI4("\x00\x07"), // lowrite answered with two bytes
         loBytes(""), // a read with a buffer over max_chunk
@@ -3707,7 +3707,7 @@ test "large objects: malformed answers, the remaining arguments as sent, and fai
     defer c.close();
     _ = try c.exec("BEGIN", .{});
     const obj = try lo.open(c, 42, .{});
-    try testing.expectError(error.ProtocolViolation, obj.seek(0, .start));
+    try testing.expectError(error.ProtocolViolation, obj.truncate(0));
     try testing.expectError(error.ProtocolViolation, obj.close());
     try testing.expectError(error.ProtocolViolation, obj.tell());
     try testing.expectError(error.ProtocolViolation, obj.write("x"));
@@ -3743,7 +3743,8 @@ test "large objects: malformed answers, the remaining arguments as sent, and fai
     const calls = try sentCalls(&p, testing.allocator);
     defer testing.allocator.free(calls);
     for ([_][]const u8{
-        "B f1 00000000 0000000000000000 00000000 r1\n", // seek(0, start) on fd 0
+        "B f1 00000000 0000000000000000 r1\n", // truncate(0) on fd 0
+        "P SELECT pg_catalog.lowrite($1, $2)\nB f1 00000001 62 r1\n", // the import's last byte
         "P SELECT pg_catalog.loread($1, $2)\nB f1 00000000 00100000 r1\n", // capped at max_chunk
         "P SELECT pg_catalog.lo_open($1, $2)\nB f1 0000002a 00020000 r1\n", // import: write only
         "P SELECT pg_catalog.lo_open($1, $2)\nB f1 00000007 00040000 r1\n", // exportTo: read only
