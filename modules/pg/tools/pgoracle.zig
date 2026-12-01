@@ -574,6 +574,27 @@ fn execScript(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, path: []cons
                 try trailer(a, &l, conn, &notices, false, out);
                 continue;
             },
+            .encrypt_password => |x| {
+                const enc = lib.lookup(*const fn (?*PGconn, [*:0]const u8, [*:0]const u8, ?[*:0]const u8) callconv(.c) ?[*:0]u8, "PQencryptPasswordConn") orelse return error.Missing;
+                const r = enc(conn, try cstr(a, x.password), try cstr(a, x.user), if (x.algorithm) |al| try cstr(a, al) else null);
+                try out.writeAll("EP ");
+                if (r) |sec| {
+                    try script.secretShape(out, std.mem.span(sec));
+                    l.freemem(sec);
+                } else try out.writeAll("-");
+                try out.print(" em={x}", .{if (l.errmsg(conn)) |m| std.mem.span(m) else ""});
+                try trailer(a, &l, conn, &notices, false, out);
+                continue;
+            },
+            .change_password => |x| {
+                const chg = lib.lookup(*const fn (?*PGconn, [*:0]const u8, [*:0]const u8) callconv(.c) ?*PGresult, "PQchangePassword") orelse return error.Missing;
+                const res = chg(conn, try cstr(a, x.user), try cstr(a, x.password));
+                defer l.clear(res);
+                const view: LibpqResult = .{ .l = &l, .r = res };
+                try script.summary(out, a, view);
+                try trailer(a, &l, conn, &notices, res != null and script.showsConnError(view), out);
+                continue;
+            },
             .trace_off => {
                 const untrace = lib.lookup(*const fn (?*PGconn) callconv(.c) void, "PQuntrace") orelse return error.Missing;
                 untrace(conn);

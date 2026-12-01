@@ -3809,3 +3809,45 @@ test "tracing: Config.tracer from the startup packet on; libpq's trace, its flag
     try testing.expect(std.mem.indexOf(u8, cfg_text.written(), "Query\t \"SELECT 1\"") != null);
     try testing.expect(std.mem.indexOf(u8, cfg_text.written(), "SET a") == null);
 }
+
+test "passwords: MD5 as libpq builds it, SCRAM with the server's iteration count, the server's algorithm asked for, changePassword's statement" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const show = struct {
+        fn reply(comptime v: []const u8) []const u8 {
+            comptime var len: [4]u8 = undefined;
+            comptime std.mem.writeInt(u32, &len, v.len, .big);
+            return msg('T', "\x00\x01password_encryption\x00" ++ col_text) ++ msg('D', "\x00\x01" ++ len ++ v) ++ msg('C', "SHOW\x00") ++ msg('Z', "I");
+        }
+    }.reply;
+    const A = Answers(&.{
+        trust_ok ++ msg('S', "scram_iterations\x00" ++ "1000\x00"),
+        parsed_bound ++ show("scram-sha-256"), // encryptPassword(null)
+        parsed_bound ++ show("md5") ++ parsed_bound ++ msg('n', "") ++ msg('C', "ALTER ROLE\x00") ++ msg('Z', "I"), // changePassword
+        parsed_bound ++ show("crypt"), // an unknown algorithm
+        show("on"), // libpq's shape: PQexec of the SHOW
+        show("plain"),
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    const md5 = try c.encryptPassword(testing.allocator, "s3cret", "alice", .md5);
+    defer testing.allocator.free(md5);
+    try testing.expectEqualStrings("md58213e4d0d5792b064442db7988e9f4c4", md5);
+    const scram = try c.encryptPassword(testing.allocator, "s3cret", "alice", null);
+    defer testing.allocator.free(scram);
+    try testing.expectStringStartsWith(scram, "SCRAM-SHA-256$1000:");
+    try testing.expectEqual(@as(usize, "SCRAM-SHA-256$1000:".len + 24 + 1 + 44 + 1 + 44), scram.len);
+    try c.changePassword("Bob \"B\"", "pw");
+    try testing.expectError(error.UnknownPasswordAlgorithm, c.encryptPassword(testing.allocator, "x", "y", null));
+    const L = conn.libpq;
+    const on = (try L.encryptPasswordConn(c, testing.allocator, "s3cret", "alice", null)).?;
+    defer testing.allocator.free(on);
+    try testing.expectEqualStrings("md58213e4d0d5792b064442db7988e9f4c4", on);
+    try testing.expectEqual(@as(?[]u8, null), try L.encryptPasswordConn(c, testing.allocator, "s3cret", "alice", null));
+    try testing.expectEqualStrings("unrecognized password encryption algorithm \"plain\"\n", L.errorMessage(c));
+    try testing.expectEqual(@as(?[]u8, null), try L.encryptPasswordConn(c, testing.allocator, "s3cret", "alice", "SCRAM-SHA-256"));
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "ALTER USER \"Bob \"\"B\"\"\" PASSWORD 'md5") != null);
+}

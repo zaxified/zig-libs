@@ -481,6 +481,15 @@ path for code ported from libpq; `Conn` itself has only this API (owner, 2026-12
   (and never `8D 20`, the pair libpq writes in place of an invalid character), EUC_CN and EUC_KR
   never take a 0x8E/0x8F lead, EUC_JP's SS2 takes only half-width katakana (A1–DF).
   MULE_INTERNAL (libpq's number 7) is gone from the pinned release.
+- **Passwords** (P2.4b; libpq's PQencryptPasswordConn / PQchangePassword; pgx and psycopg leave
+  it to SQL). `Conn.encryptPassword(gpa, password, user, algorithm)` returns what the server
+  stores, so the cleartext never reaches its logs: `md5` + hex(md5(password ‖ user)), or
+  `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>` with a 16-byte random salt
+  and the iteration count the server reports (`scram_iterations`, else 4096). A null
+  algorithm asks the server (`show password_encryption`; "on"/"off" are md5 as in libpq).
+  `changePassword(user, password)` runs `ALTER USER <identifier> PASSWORD <literal>` with it.
+  The password is not SASLprep-normalized (as for authenticating: an ASCII password gives
+  libpq's secret, a non-ASCII one may not; Backlog).
 - **Tracing** (P2.4a; the field: pgx's `QueryTracer` / `tracelog`, rust-postgres' `log` of
   messages). `Config.tracer` receives every protocol message both ways as a structured event
   (`trace.Event.message`: direction, tag — null for the untagged startup packets — and the
@@ -533,6 +542,10 @@ in this part are `libpq.*`, except `nextNotification`, `waitNotification` and
   `setClientEncoding` (PQexec of `set client_encoding to '…'`; the name goes in as an escaped
   literal, where libpq pastes it as it is; "auto" is the environment's locale codeset). Before
   the server reports standard_conforming_strings, it is off, as in libpq.
+- **Passwords** (P2.4b): `encryptPasswordConn(c, gpa, passwd, user, algorithm)` (null with
+  libpq's texts: "unrecognized password encryption algorithm", "unexpected shape of result
+  set returned for SHOW", "\"password_encryption\" value too long", or the SHOW's error) and
+  `changePassword` (PQexec's result, or null).
 - **Tracing** (P2.4a): `trace(c, writer)` (PQtrace: flags 0, so timestamps on; it replaces a
   `Config.tracer` until `untrace`), `untrace` (flushes the writer), `setTraceFlags` (nothing
   while tracing is off). A large-object call traces as Parse/Bind… where libpq's traces a
@@ -869,6 +882,14 @@ without regress mode over constants, one in regress mode over a temporary table,
 queries with binary and NULL parameters and a binary result, an error, a notice, prepare /
 describe / execute / close of a named statement, an empty query, LISTEN and NOTIFY, COPY out
 and COPY in. 660 results, 0 differences at first capture.
+
+Passwords (P2.4b, 2026-12-01) add `EP` / `CPW`: PQencryptPasswordConn by md5 (exactly, a
+non-ASCII password and a quoted user name too), "on"/"off", scram-sha-256 (by shape: the salt
+is random), an unknown or upper-case name, the server's algorithm before and after `SET
+password_encryption` and `SET scram_iterations = 1000`, a SHOW in an aborted transaction;
+PQchangePassword (and what pg_authid then holds) and one for a role that does not exist. On
+a SCRAM server each side then logs in with the password the other set (and is refused a
+wrong one): 9 checks. 698 results, 0 differences.
 
 Large objects (P2.3c, 2026-12-01) add 45 `LO` operations, libpq's `lo_*` (fast path) against
 `pg.libpq.lo*` (SQL functions), each printing its result, the data read and PQerrorMessage:

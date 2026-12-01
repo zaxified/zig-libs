@@ -30,6 +30,10 @@
 //!                                            COPYEND (-1) or COPYERR (-2)
 //!     W   <ms>                               sleep (the whole reply arrives,
 //!                                            so what libpq has read is fixed)
+//!     EP  <password> <user> <algorithm or ->  PQencryptPasswordConn; prints `EP <secret>
+//!                                            em=…`, a SCRAM secret as its shape only
+//!                                            (the salt is random)
+//!     CPW <user> <password>                  PQchangePassword (a result, or NULL)
 //!     TR  <flags>                            PQtrace (to a file on libpq's side)
 //!                                            + PQsetTraceFlags
 //!     TU                                     PQuntrace; prints `TRACE <hex>`, the
@@ -77,7 +81,24 @@ pub const Op = union(enum) {
     large_object: struct { func: LoFunc, args: [3]i64, data: []const u8 },
     trace_on: u32,
     trace_off,
+    encrypt_password: struct { password: []const u8, user: []const u8, algorithm: ?[]const u8 },
+    change_password: struct { user: []const u8, password: []const u8 },
 };
+
+/// A password secret for printing: MD5 as it is, SCRAM as
+/// `SCRAM-SHA-256$<iterations>:<salt bytes>$<key bytes>:<key bytes>`.
+pub fn secretShape(w: *std.Io.Writer, secret: []const u8) !void {
+    const prefix = "SCRAM-SHA-256$";
+    if (!std.mem.startsWith(u8, secret, prefix)) return w.print("{s}", .{secret});
+    var it = std.mem.tokenizeAny(u8, secret[prefix.len..], ":$");
+    const iter = it.next() orelse "";
+    var lens: [3]usize = .{ 0, 0, 0 };
+    for (&lens) |*l| {
+        const part = it.next() orelse "";
+        l.* = std.base64.standard.Decoder.calcSizeForSlice(part) catch 999;
+    }
+    try w.print("{s}{s}:{d}${d}:{d}", .{ prefix, iter, lens[0], lens[1], lens[2] });
+}
 
 pub const LoFunc = enum { open, close, read, write, lseek, lseek64, creat, create, tell, tell64, truncate, truncate64, unlink, import, import_oid, @"export" };
 
@@ -137,6 +158,13 @@ fn parseLine(a: std.mem.Allocator, line: []const u8) !Op {
         const m = f.next().?;
         return .{ .put_copy_end = if (std.mem.eql(u8, m, "-")) null else try unhex(a, m) };
     }
+    if (std.mem.eql(u8, kind, "EP")) {
+        const pw = try unhex(a, f.next().?);
+        const user = try unhex(a, f.next().?);
+        const alg = f.next().?;
+        return .{ .encrypt_password = .{ .password = pw, .user = user, .algorithm = if (std.mem.eql(u8, alg, "-")) null else try unhex(a, alg) } };
+    }
+    if (std.mem.eql(u8, kind, "CPW")) return .{ .change_password = .{ .user = try unhex(a, f.next().?), .password = try unhex(a, f.next().?) } };
     if (std.mem.eql(u8, kind, "TR")) return .{ .trace_on = try std.fmt.parseInt(u32, f.next().?, 10) };
     if (std.mem.eql(u8, kind, "TU")) return .trace_off;
     if (std.mem.eql(u8, kind, "LO")) {

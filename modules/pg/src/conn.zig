@@ -1402,6 +1402,91 @@ pub const Conn = struct {
         try escape.identifier(w, try c.escapeEncoding(text), text);
     }
 
+    /// How `encryptPassword` encrypts (the server's `password_encryption`).
+    pub const PasswordAlgorithm = enum {
+        md5,
+        scram_sha_256,
+
+        /// A `password_encryption` value: "scram-sha-256", "md5", and "on"
+        /// / "off" as md5 (it was a boolean before PostgreSQL 10; libpq
+        /// never sends a password in the clear for "off").
+        pub fn fromName(name: []const u8) ?PasswordAlgorithm {
+            if (std.mem.eql(u8, name, "scram-sha-256")) return .scram_sha_256;
+            if (std.mem.eql(u8, name, "md5") or std.mem.eql(u8, name, "on") or std.mem.eql(u8, name, "off")) return .md5;
+            return null;
+        }
+    };
+
+    pub const EncryptError = CallError || RowsError || error{
+        /// The server's `password_encryption` names an algorithm this
+        /// module does not know.
+        UnknownPasswordAlgorithm,
+        /// `show password_encryption` did not answer one value.
+        UnexpectedShowResult,
+        RandomUnavailable,
+    };
+
+    /// The password as the server stores it, for `ALTER ROLE … PASSWORD`
+    /// (PQencryptPasswordConn): the cleartext never reaches the server's
+    /// logs. `algorithm` null asks the server (`show password_encryption`,
+    /// a round trip). SCRAM takes the iteration count the server reports
+    /// (`scram_iterations`, else 4096) and a random 16-byte salt. Owned by
+    /// the caller; it is as good as the password for logging in by MD5.
+    pub fn encryptPassword(c: *Conn, gpa: Allocator, password: []const u8, user: []const u8, algorithm: ?PasswordAlgorithm) EncryptError![]u8 {
+        const alg = algorithm orelse try c.serverPasswordAlgorithm();
+        switch (alg) {
+            .md5 => {
+                var out: [35]u8 = undefined;
+                startup.md5Secret(&out, password, user);
+                return gpa.dupe(u8, &out);
+            },
+            .scram_sha_256 => {
+                var salt: [scram.secret_salt_len]u8 = undefined;
+                c.io.randomSecure(&salt) catch return error.RandomUnavailable;
+                var out: [scram.max_secret_len]u8 = undefined;
+                const secret = scram.buildSecret(&out, password, &salt, c.scramIterations()) catch return error.UnknownPasswordAlgorithm;
+                return gpa.dupe(u8, secret);
+            },
+        }
+    }
+
+    /// Sets `user`'s password, encrypted here by the server's algorithm
+    /// (PQchangePassword: `ALTER USER "<user>" PASSWORD '<secret>'`).
+    pub fn changePassword(c: *Conn, user: []const u8, password: []const u8) (EncryptError || EscapeError)!void {
+        const secret = try c.encryptPassword(c.gpa, password, user, null);
+        defer {
+            std.crypto.secureZero(u8, secret);
+            c.gpa.free(secret);
+        }
+        var aw: Writer.Allocating = .init(c.gpa);
+        defer aw.deinit();
+        aw.writer.writeAll("ALTER USER ") catch return error.OutOfMemory;
+        try c.escapeIdentifier(&aw.writer, user);
+        aw.writer.writeAll(" PASSWORD ") catch return error.OutOfMemory;
+        try c.escapeLiteral(&aw.writer, secret);
+        defer std.crypto.secureZero(u8, aw.written());
+        _ = try c.exec(aw.written(), .{});
+    }
+
+    fn scramIterations(c: *const Conn) u32 {
+        const v = c.parameter("scram_iterations") orelse return 4096;
+        const n = std.fmt.parseInt(u32, v, 10) catch return 4096;
+        return if (n == 0) 4096 else n;
+    }
+
+    fn serverPasswordAlgorithm(c: *Conn) EncryptError!PasswordAlgorithm {
+        var rows = try c.query("show password_encryption", .{});
+        defer rows.deinit();
+        const row = (try rows.next()) orelse return error.UnexpectedShowResult;
+        if (row.len() != 1) return error.UnexpectedShowResult;
+        var buf: [64]u8 = undefined;
+        const v = row.get(0) orelse return error.UnexpectedShowResult;
+        if (v.len > buf.len) return error.UnknownPasswordAlgorithm;
+        @memcpy(buf[0..v.len], v);
+        if (try rows.next() != null) return error.UnexpectedShowResult;
+        return PasswordAlgorithm.fromName(buf[0..v.len]) orelse error.UnknownPasswordAlgorithm;
+    }
+
     fn escapeEncoding(c: *const Conn, text: []const u8) EscapeError!encoding.Encoding {
         if (std.mem.indexOfScalar(u8, text, 0) != null) return error.ContainsNul;
         return c.clientEncoding() orelse error.UnknownClientEncoding;
@@ -2998,6 +3083,76 @@ pub const libpq = struct {
     pub const loUnlink = lo.loUnlink;
     pub const loImport = lo.loImport;
     pub const loExport = lo.loExport;
+
+    /// PQencryptPasswordConn: `passwd` for `user` (each up to a NUL) by
+    /// `algorithm` ("scram-sha-256", "md5", "on"/"off" as md5; null: the
+    /// server's `show password_encryption`), owned by the caller; null with
+    /// the reason in `errorMessage`.
+    pub fn encryptPasswordConn(c: *Conn, gpa: Allocator, passwd: []const u8, user: []const u8, algorithm: ?[]const u8) QueryError!?[]u8 {
+        c.m.conn_error.clearRetainingCapacity();
+        var algobuf: [51]u8 = undefined;
+        var name: []const u8 = undefined;
+        if (algorithm) |a| {
+            name = untilNul(a);
+        } else {
+            var r = try exec(c, "show password_encryption");
+            defer r.deinit();
+            if (r.status != .tuples_ok) return null;
+            if (r.ntuples != 1 or r.fields.len != 1) {
+                try failText(c, "unexpected shape of result set returned for SHOW");
+                return null;
+            }
+            const v = untilNul(r.value(0, 0) orelse "");
+            if (v.len > 50) {
+                try failText(c, "\"password_encryption\" value too long");
+                return null;
+            }
+            @memcpy(algobuf[0..v.len], v);
+            name = algobuf[0..v.len];
+        }
+        const alg = Conn.PasswordAlgorithm.fromName(name) orelse {
+            const text = try std.fmt.allocPrint(c.gpa, "unrecognized password encryption algorithm \"{s}\"", .{name});
+            defer c.gpa.free(text);
+            try failText(c, text);
+            return null;
+        };
+        return c.encryptPassword(gpa, untilNul(passwd), untilNul(user), alg) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                try failText(c, "could not encrypt password: could not generate random salt");
+                return null;
+            },
+        };
+    }
+
+    /// PQchangePassword: `ALTER USER <user> PASSWORD <secret>` through
+    /// `exec`, the secret by the server's algorithm; null when it failed
+    /// before sending anything (the reason in `errorMessage`).
+    pub fn changePassword(c: *Conn, user: []const u8, passwd: []const u8) QueryError!?pgq.Result {
+        const secret = try encryptPasswordConn(c, c.gpa, passwd, user, null) orelse return null;
+        defer {
+            std.crypto.secureZero(u8, secret);
+            c.gpa.free(secret);
+        }
+        const fmtpw = try escapeLiteral(c, c.gpa, secret) orelse return null;
+        defer {
+            std.crypto.secureZero(u8, fmtpw);
+            c.gpa.free(fmtpw);
+        }
+        const fmtuser = try escapeIdentifier(c, c.gpa, user) orelse return null;
+        defer c.gpa.free(fmtuser);
+        const sql = try std.fmt.allocPrint(c.gpa, "ALTER USER {s} PASSWORD {s}", .{ fmtuser, fmtpw });
+        defer {
+            std.crypto.secureZero(u8, sql);
+            c.gpa.free(sql);
+        }
+        return try exec(c, sql);
+    }
+
+    fn failText(c: *Conn, text: []const u8) Allocator.Error!void {
+        try c.m.conn_error.appendSlice(c.gpa, text);
+        try c.m.conn_error.append(c.gpa, '\n');
+    }
 
     /// PQtrace: every message from here on, in libpq's text format, to
     /// `w` (flushed by `untrace`); timestamps on (UTC). Replaces a tracer

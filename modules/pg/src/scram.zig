@@ -333,6 +333,46 @@ fn tlv(bytes: []const u8, at: usize) EndPointError!struct { tag: u8, start: usiz
 }
 
 /// 18 random bytes as base64 (24 characters), the length libpq uses.
+/// The salt length of a secret built here (libpq's SCRAM_DEFAULT_SALT_LEN).
+pub const secret_salt_len = 16;
+/// The secret's longest text: the prefix, a ten-digit count, the salt and
+/// two keys in base64.
+pub const max_secret_len = "SCRAM-SHA-256$".len + 10 + 1 + b64.Encoder.calcSize(secret_salt_len) + 1 + 2 * b64.Encoder.calcSize(key_len) + 1;
+
+/// The SCRAM-SHA-256 secret the server stores for `password` (RFC 5803's
+/// layout as PostgreSQL keeps it): "SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>",
+/// base64. The password is used as it is (no SASLprep: the same as for
+/// authenticating, so an ASCII password matches libpq's).
+pub fn buildSecret(out: *[max_secret_len]u8, password: []const u8, salt: *const [secret_salt_len]u8, iterations: u32) error{IterationCountRefused}![]const u8 {
+    if (iterations == 0) return error.IterationCountRefused;
+    var salted: [key_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &salted);
+    std.crypto.pwhash.pbkdf2(&salted, password, salt, iterations, Hmac) catch return error.IterationCountRefused;
+    var client_key: [key_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &client_key);
+    Hmac.create(&client_key, "Client Key", &salted);
+    var stored_key: [key_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &stored_key);
+    Sha256.hash(&client_key, &stored_key, .{});
+    var server_key: [key_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &server_key);
+    Hmac.create(&server_key, "Server Key", &salted);
+    // The secret goes to the server as text: declassified before base64.
+    std.valgrind.memcheck.makeMemDefined(&stored_key);
+    std.valgrind.memcheck.makeMemDefined(&server_key);
+    var w: std.Io.Writer = .fixed(out);
+    var salt_b64: [b64.Encoder.calcSize(secret_salt_len)]u8 = undefined;
+    var stored_b64: [b64.Encoder.calcSize(key_len)]u8 = undefined;
+    var server_b64: [b64.Encoder.calcSize(key_len)]u8 = undefined;
+    w.print("SCRAM-SHA-256${d}:{s}${s}:{s}", .{
+        iterations,
+        b64.Encoder.encode(&salt_b64, salt),
+        b64.Encoder.encode(&stored_b64, &stored_key),
+        b64.Encoder.encode(&server_b64, &server_key),
+    }) catch unreachable;
+    return w.buffered();
+}
+
 pub const nonce_raw_len = 18;
 pub const nonce_len = b64.Encoder.calcSize(nonce_raw_len);
 
@@ -782,4 +822,14 @@ test "tlsServerEndPoint: a certificate must carry a signatureValue after its alg
     // With a (short) BIT STRING after it the structure is whole: SHA-256.
     const with_sig = "\x30\x13" ++ "\x30\x00" ++ alg ++ "\x03\x02\x00\x00";
     try testing.expectEqual(@as(usize, 32), (try tlsServerEndPoint(with_sig, &out)).len);
+}
+
+test "a SCRAM secret: RFC 7677's test vector keys, PostgreSQL's layout" {
+    // RFC 7677 §3: password "pencil", salt W22ZaJ0SNY7soEsUEjb6gQ== (16 bytes), 4096 rounds.
+    var salt: [secret_salt_len]u8 = undefined;
+    try b64.Decoder.decode(&salt, "W22ZaJ0SNY7soEsUEjb6gQ==");
+    var out: [max_secret_len]u8 = undefined;
+    const s = try buildSecret(&out, "pencil", &salt, 4096);
+    try testing.expectEqualStrings("SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=", s);
+    try testing.expectError(error.IterationCountRefused, buildSecret(&out, "x", &salt, 0));
 }

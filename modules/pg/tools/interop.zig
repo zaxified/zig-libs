@@ -1992,12 +1992,55 @@ fn asyncScript(s: anytype) !void {
     try copyScript(s);
     try loScript(s);
     try traceScript(s);
+    try passwordScript(s);
 }
 
 /// COPY through libpq's calls: IN (data, the end, CopyFail with a message,
 /// a bad row, through the extended protocol, ended by the next PQexec), OUT
 /// (text and binary, read synchronously and asynchronously, left to the
 /// next PQexec), and the calls outside a COPY.
+/// PQencryptPasswordConn and PQchangePassword: MD5 exactly, SCRAM by its
+/// shape (the salt is random), the algorithm from the server, the
+/// iteration count it reports, the errors; what the server then stores.
+fn passwordScript(s: anytype) !void {
+    const w = s.w;
+    const ep = struct {
+        fn f(ww: anytype, pw: []const u8, user: []const u8, alg: ?[]const u8) !void {
+            try ww.print("EP\t{x}\t{x}\t", .{ pw, user });
+            if (alg) |x| try ww.print("{x}\n", .{x}) else try ww.writeAll("-\n");
+        }
+    }.f;
+    try ep(w, "s3cret", "alice", "md5");
+    try ep(w, "s3cret", "alice", "on");
+    try ep(w, "s3cret", "alice", "off");
+    try ep(w, "", "", "md5");
+    try ep(w, "pässwörd", "Bob \"B\"", "md5");
+    try ep(w, "s3cret", "alice", "scram-sha-256");
+    try ep(w, "s3cret", "alice", "SCRAM-SHA-256"); // case matters
+    try ep(w, "s3cret", "alice", "plain");
+    try ep(w, "s3cret", "alice", null); // the server's: scram-sha-256
+    try s.q("SET password_encryption = 'md5'");
+    try ep(w, "s3cret", "alice", null);
+    try s.q("SET password_encryption = 'scram-sha-256'");
+    try s.q("SET scram_iterations = 1000");
+    try ep(w, "s3cret", "alice", null);
+    try s.q("RESET scram_iterations");
+    try s.q("BEGIN");
+    try s.q("SELECT 1/0");
+    try ep(w, "s3cret", "alice", null); // the SHOW fails in an aborted transaction
+    try s.q("ROLLBACK");
+    try s.q("DROP ROLE IF EXISTS \"pgq pw\"");
+    try s.q("CREATE ROLE \"pgq pw\" LOGIN");
+    try w.print("CPW\t{x}\t{x}\n", .{ "pgq pw", "n3w'pw" });
+    try s.q("SELECT left(rolpassword, 19), length(rolpassword) FROM pg_authid WHERE rolname = 'pgq pw'");
+    try s.q("SET password_encryption = 'md5'");
+    try w.print("CPW\t{x}\t{x}\n", .{ "pgq pw", "n3w'pw" });
+    try s.q("SELECT rolpassword FROM pg_authid WHERE rolname = 'pgq pw'");
+    try s.q("RESET password_encryption");
+    try w.print("CPW\t{x}\t{x}\n", .{ "no such role", "x" });
+    try s.q("DROP ROLE \"pgq pw\"");
+}
+
 /// PQtrace around a few of every kind of exchange (regress mode and no
 /// timestamps, so the text is the same run to run; a run without regress
 /// mode where nothing varies).
@@ -2244,6 +2287,22 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
                 try oursTrailer(a, gpa, conn.?, &notices, false, out);
                 continue;
             },
+            .encrypt_password => |x| {
+                const r = try pg.libpq.encryptPasswordConn(conn.?, a, x.password, x.user, x.algorithm);
+                try out.writeAll("EP ");
+                if (r) |sec| try script.secretShape(out, sec) else try out.writeAll("-");
+                try out.print(" em={x}", .{pg.libpq.errorMessage(conn.?)});
+                try oursTrailer(a, gpa, conn.?, &notices, false, out);
+                continue;
+            },
+            .change_password => |x| {
+                var res = try pg.libpq.changePassword(conn.?, x.user, x.password);
+                defer if (res) |*r| r.deinit();
+                const view: OursResult = .{ .r = if (res) |*r| r else null };
+                try script.summary(out, a, view);
+                try oursTrailer(a, gpa, conn.?, &notices, res != null and script.showsConnError(view), out);
+                continue;
+            },
             .trace_off => {
                 pg.libpq.untrace(conn.?);
                 try out.print("TRACE {x}", .{trace_text.written()});
@@ -2465,6 +2524,9 @@ fn queryDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process
     const rep_n, const rep_bad = try replicationCheck(gpa, io, ci);
     n += rep_n;
     mismatches += rep_bad;
+    const pw_n, const pw_bad = try passwordLoginCheck(gpa, io, env, oracle_mount);
+    n += pw_n;
+    mismatches += pw_bad;
     return .{ n, mismatches };
 }
 
@@ -3517,4 +3579,72 @@ fn loApiCheck(a: std.mem.Allocator, c: *pg.conn.Conn, n: *usize, bad: *usize, co
     const missing = if (lo.open(c, oid2, .{})) |_| "opened" else |e| @errorName(e);
     Pair.check("lo open of an unlinked object", "ServerError 42704", try std.fmt.allocPrint(a, "{s} {s}", .{ missing, if (c.serverError()) |se| se.field('C') orelse "" else "" }), n, bad);
     _ = try c.exec("ROLLBACK", .{});
+}
+
+/// Passwords set by one side log in through the other, on a SCRAM server:
+/// `Conn.changePassword` (this module's SCRAM secret) checked by libpq's
+/// login, PQchangePassword's checked by this module's; a wrong password is
+/// refused either way.
+fn passwordLoginCheck(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, oracle_mount: []const u8) !struct { usize, usize } {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var server = try Server.start(gpa, io, env, .scram);
+    defer server.stop(gpa, io, env);
+    const base = try std.fmt.allocPrint(a, "host=127.0.0.1 port={d} dbname=postgres sslmode=disable", .{server.port});
+    const admin = try std.fmt.allocPrint(a, "{s} user=postgres password=" ++ test_password, .{base});
+    // Ours sets pgq_ours's password; the role for libpq's is made too.
+    {
+        var cfg = try pg.Config.fromConninfo(gpa, admin, .none, null);
+        defer cfg.deinit();
+        const c = try pg.conn.connect(gpa, io, &cfg, null);
+        defer c.close();
+        _ = try c.exec("DROP ROLE IF EXISTS pgq_ours", .{});
+        _ = try c.exec("DROP ROLE IF EXISTS pgq_libpq", .{});
+        _ = try c.exec("CREATE ROLE pgq_ours LOGIN", .{});
+        _ = try c.exec("CREATE ROLE pgq_libpq LOGIN", .{});
+        try c.changePassword("pgq_ours", "Ours-pw1");
+    }
+    // libpq sets pgq_libpq's (a query script: connect, PQchangePassword).
+    const work = work_dir ++ "/passwords";
+    try std.Io.Dir.cwd().createDirPath(io, work);
+    var sc: std.Io.Writer.Allocating = .init(a);
+    try sc.writer.print("C\t{x}\nCPW\t{x}\t{x}\n", .{ admin, "pgq_libpq", "Libpq-pw2" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work ++ "/script.txt", .data = sc.written() });
+    var logins: std.Io.Writer.Allocating = .init(a);
+    const cases = [_]struct { []const u8, []const u8, bool }{
+        .{ "pgq_ours", "Ours-pw1", true },
+        .{ "pgq_ours", "wrong", false },
+        .{ "pgq_libpq", "Libpq-pw2", true },
+        .{ "pgq_libpq", "wrong", false },
+    };
+    for (cases) |cs| try logins.writer.print("{x}\n", .{try std.fmt.allocPrint(a, "{s} user={s} password={s}", .{ base, cs[0], cs[1] })});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work ++ "/logins.hex", .data = logins.written() });
+    const work_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, work, a);
+    const set = try run(a, io, env, &.{ "podman", "run", "--rm", "--network", "host", "--security-opt", "label=disable", "--entrypoint", "/pgoracle", "-v", oracle_mount, "-v", try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), image, "exec", "/work/script.txt" });
+    var n: usize = 1;
+    var bad: usize = 0;
+    if (std.mem.indexOf(u8, set, "PGRES_COMMAND_OK") == null) {
+        bad += 1;
+        std.debug.print("FAIL: PQchangePassword did not run: {s}\n", .{set[0..@min(set.len, 300)]});
+    }
+    const theirs = try run(a, io, env, &.{ "podman", "run", "--rm", "--network", "host", "--security-opt", "label=disable", "--entrypoint", "/pgoracle", "-v", oracle_mount, "-v", try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), image, "connect", "/work/logins.hex" });
+    var lines = std.mem.splitScalar(u8, theirs, '\n');
+    for (cases) |cs| {
+        const info = try std.fmt.allocPrint(a, "{s} user={s} password={s}", .{ base, cs[0], cs[1] });
+        const libpq_ok = std.mem.startsWith(u8, lines.next() orelse "", "OK");
+        var cfg = try pg.Config.fromConninfo(gpa, info, .none, null);
+        defer cfg.deinit();
+        const ours_ok = if (pg.conn.connect(gpa, io, &cfg, null)) |c| blk: {
+            c.close();
+            break :blk true;
+        } else |_| false;
+        n += 2;
+        if (libpq_ok != cs[2] or ours_ok != cs[2]) {
+            bad += 1;
+            std.debug.print("FAIL: login {s}/{s}: libpq {}, ours {}, expected {}\n", .{ cs[0], cs[1], libpq_ok, ours_ok, cs[2] });
+        }
+    }
+    std.debug.print("interop-pg: passwords set by one side, logins by both: {d} checks, {d} differ\n", .{ n, bad });
+    return .{ n, bad };
 }

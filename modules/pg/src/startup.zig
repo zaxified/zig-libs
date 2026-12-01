@@ -424,6 +424,20 @@ fn freeServerError(gpa: std.mem.Allocator, e: ServerError) void {
     if (e.hint) |h| gpa.free(h);
 }
 
+/// The MD5 password secret the server stores: "md5" ++ hex(md5(password ++
+/// user)), as PQencryptPasswordConn builds it.
+pub fn md5Secret(out: *[35]u8, password: []const u8, user_name: []const u8) void {
+    const Md5 = std.crypto.hash.Md5;
+    var digest: [Md5.digest_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &digest);
+    var h = Md5.init(.{});
+    h.update(password);
+    h.update(user_name);
+    h.final(&digest);
+    out[0..3].* = "md5".*;
+    hexLower(out[3..], &digest);
+}
+
 /// The MD5 password response: "md5" ++ hex(md5(hex(md5(password ++ user)) ++ salt)).
 /// (PostgreSQL protocol documentation, AuthenticationMD5Password.)
 fn md5Response(out: *[35]u8, password: []const u8, user_name: []const u8, salt: [4]u8) void {

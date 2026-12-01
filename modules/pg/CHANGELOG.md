@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **ADDITIVE (P2.4b):** passwords. `Conn.encryptPassword` (md5, or a
+  SCRAM-SHA-256 secret with the server's `scram_iterations`; null algorithm: the server's
+  `password_encryption`), `Conn.changePassword`, `Conn.PasswordAlgorithm`;
+  `scram.buildSecret`, `startup.md5Secret`; libpq's shape `libpq.encryptPasswordConn`,
+  `libpq.changePassword`. Live: against PQencryptPasswordConn / PQchangePassword, and logins
+  across on a SCRAM server (698 results, 0 differ). ctgrind: both secrets with the password
+  tainted, in-file 0.
+
 - **2026-12-01** — **ADDITIVE (P2.4a):** tracing. `Config.tracer` / `Conn.setTracer` receive
   every protocol message both ways (`pg.trace.Event`), from the startup packet on;
   `pg.trace.LibpqText` writes libpq's PQtrace format; libpq's shape `libpq.trace`,
