@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — Tests (P2.3d): fuzz harness `pg-escape` — literals and identifiers decode
+  back to their text and lex as one token, PQescapeStringConn's output (invalid characters
+  included) never ends its string early, bytea round-trips, `interpolate` over SQL generated
+  from tokens of known kind gives exactly the expected text; 10 encodings. 16,000,000 runs,
+  8 jobs, 14 s, clean.
+
 - **2026-12-01** — **ADDITIVE (P2.3c):** large objects over the server's SQL functions.
   `pg.largeobject`: `create`, `unlink`, `open` → `LargeObject` (`read`, `write`, `seek`,
   `tell`, `truncate`, `close`, `reader()` / `writer()` as `std.Io` streams), `import` /

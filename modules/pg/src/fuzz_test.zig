@@ -16,6 +16,13 @@
 //!   options with a damaged password file and service file.
 //! - `pg-message`: error texts with random fields, positions, queries and
 //!   settings. Oracle: a cursor line is followed by a caret line of spaces.
+//! - `pg-escape` (P2.3): escaping and the simple mode's interpolation.
+//!   Oracles: a literal or identifier decodes back to its text and lexes as
+//!   one token; PQescapeStringConn's output, with invalid characters too,
+//!   never ends the quoted string early (CVE-2025-1094's property); bytea
+//!   round-trips; `interpolate` over SQL generated from tokens of known
+//!   kind gives exactly the text the generator expects (it knows which
+//!   `$n` are live).
 //! - `pg-api` (P2.0): the query API (`query`, `exec`, `simpleQuery`,
 //!   `batch`; rows read whole, in part, or collected) over a generated reply
 //!   stream through an in-memory transport, damaged. Oracle: the genuine
@@ -37,6 +44,8 @@ const query = @import("query.zig");
 const message = @import("message.zig");
 const conninfo = @import("conninfo.zig");
 const config = @import("config.zig");
+const escape = @import("escape.zig");
+const Encoding = @import("encoding.zig").Encoding;
 
 const Writer = std.Io.Writer;
 
@@ -463,6 +472,212 @@ fn fuzzConninfo(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     var r = config.resolve(gpa, &p, sc.environment("os"), null) catch return;
     defer r.deinit();
     ConninfoMark.mark(.resolved);
+}
+
+// ── pg-escape ────────────────────────────────────────────────────────────────
+
+const EscapeLabel = enum { literal_ok, literal_e, literal_refused, identifier_ok, string_problem, bytea, interp_ok, interp_refused };
+const EscapeMark = Marker(EscapeLabel);
+
+const escape_encodings = [_]Encoding{ .utf8, .sjis, .gbk, .big5, .euc_jp, .euc_tw, .gb18030, .latin1, .sql_ascii, .johab };
+
+/// Text biased towards what escaping cares about: quotes, backslashes,
+/// lead bytes whose trail is a quote or a backslash, valid and broken
+/// multibyte characters.
+fn escapeText(src: anytype, buf: []u8) []u8 {
+    const pieces = [_][]const u8{ "'", "\"", "\\", "a", " ", "$1", "--", "/*", "é", "€", "\xc3", "\xff", "\x81'", "\x81\\", "\x95\\", "\x8e\xa1", "\x8f\xa1\xa1", "\x81\x30\x81\x30", "\x8d ", "\xa1\xa1", "E'", "$$" };
+    var n: usize = 0;
+    for (0..src.valueRangeAtMost(u8, 0, 12)) |_| {
+        const p = if (src.valueRangeAtMost(u8, 0, 7) == 0) blk: {
+            const b = src.value(u8);
+            break :blk &[_]u8{if (b == 0) 1 else b};
+        } else pieces[src.index(pieces.len)];
+        if (n + p.len > buf.len) break;
+        @memcpy(buf[n..][0..p.len], p);
+        n += p.len;
+    }
+    return buf[0..n];
+}
+
+/// The content of a quoted token `q…q` written by the escapes (doubled
+/// quotes, and with `backslash` doubled backslashes), or null when `t` is
+/// not exactly one such token.
+fn unquote(enc: Encoding, t: []const u8, q: u8, backslash: bool, out: []u8) ?[]u8 {
+    if (t.len < 2 or t[0] != q or t[t.len - 1] != q) return null;
+    var n: usize = 0;
+    var i: usize = 1;
+    while (i < t.len - 1) {
+        const c = t[i];
+        if (c >= 0x80) {
+            const k = enc.charLength(t[i..]);
+            if (i + k > t.len - 1) return null;
+            @memcpy(out[n..][0..k], t[i..][0..k]);
+            n += k;
+            i += k;
+        } else if (c == q or (backslash and c == '\\')) {
+            if (t[i + 1] != c) return null;
+            out[n] = c;
+            n += 1;
+            i += 2;
+        } else {
+            out[n] = c;
+            n += 1;
+            i += 1;
+        }
+    }
+    return out[0..n];
+}
+
+/// A token of generated SQL and whether a `$n` in it is live.
+const SqlPiece = struct { text: []const u8, live: ?u8 = null };
+
+fn fuzzEscape(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
+    const enc = escape_encodings[src.index(escape_encodings.len)];
+    var tbuf: [96]u8 = undefined;
+    const text = escapeText(src, &tbuf);
+    var obuf: [512]u8 = undefined;
+    var dbuf: [512]u8 = undefined;
+
+    // Literal and identifier: refused exactly when the text is not valid
+    // from its first multibyte character on; else they decode back.
+    {
+        var w: Writer = .fixed(&obuf);
+        if (escape.literal(&w, enc, text)) |_| {
+            const out = w.buffered();
+            const e = std.mem.startsWith(u8, out, " E");
+            const tok = if (e) out[2..] else out;
+            const back = unquote(enc, tok, '\'', e, &dbuf) orelse return error.LiteralNotOneToken;
+            if (!std.mem.eql(u8, back, text)) return error.LiteralDecodesWrong;
+            if (e) EscapeMark.mark(.literal_e) else EscapeMark.mark(.literal_ok);
+            var w2: Writer = .fixed(&obuf);
+            try escape.identifier(&w2, enc, text);
+            const id = unquote(enc, w2.buffered(), '"', false, &dbuf) orelse return error.IdentifierNotOneToken;
+            if (!std.mem.eql(u8, id, text)) return error.IdentifierDecodesWrong;
+            EscapeMark.mark(.identifier_ok);
+        } else |err| switch (err) {
+            error.IncompleteMultibyteCharacter, error.InvalidMultibyteCharacter => {
+                const first = for (text, 0..) |c, i| {
+                    if (c >= 0x80) break i;
+                } else return error.RefusedPlainText;
+                if (enc.validPrefix(text[first..]) == text.len - first) return error.RefusedValidText;
+                EscapeMark.mark(.literal_refused);
+            },
+            else => return err,
+        }
+    }
+
+    // PQescapeStringConn's body: in quotes, the lexer ends the string
+    // exactly at the closing quote whatever the text held.
+    {
+        const std_strings = src.value(bool);
+        var w: Writer = .fixed(obuf[1..]);
+        const problem = try escape.string(&w, enc, std_strings, text);
+        const body = w.buffered();
+        obuf[0] = '\'';
+        obuf[1 + body.len] = '\'';
+        const sql = obuf[0 .. body.len + 2];
+        var vbuf: [700]u8 = undefined;
+        var iw: Writer = .fixed(&vbuf);
+        // A placeholder after the string: live only if the string closed.
+        var sbuf: [600]u8 = undefined;
+        @memcpy(sbuf[0..sql.len], sql);
+        @memcpy(sbuf[sql.len..][0..3], " $1");
+        try escape.interpolate(&iw, enc, std_strings, sbuf[0 .. sql.len + 3], &.{"v"});
+        if (problem != null) EscapeMark.mark(.string_problem) else {
+            const back = unquote(enc, sql, '\'', !std_strings, &dbuf) orelse return error.StringNotOneToken;
+            if (!std.mem.eql(u8, back, text)) return error.StringDecodesWrong;
+        }
+    }
+
+    // bytea both ways.
+    {
+        var w: Writer = .fixed(&obuf);
+        try escape.bytea(&w, true, text);
+        const back = try escape.unescapeBytea(gpa, w.buffered());
+        defer gpa.free(back);
+        if (!std.mem.eql(u8, back, text)) return error.ByteaRoundTrip;
+        const any = try escape.unescapeBytea(gpa, text);
+        defer gpa.free(any);
+        if (any.len > text.len) return error.UnescapeGrew;
+        EscapeMark.mark(.bytea);
+    }
+
+    // interpolate over generated SQL.
+    {
+        var values: [3]?[]const u8 = undefined;
+        var vbufs: [3][32]u8 = undefined;
+        const nvals: usize = src.valueRangeAtMost(u8, 0, 3);
+        for (values[0..nvals], 0..) |*v, i| {
+            v.* = if (src.valueRangeAtMost(u8, 0, 5) == 0) null else escapeText(src, &vbufs[i]);
+        }
+        const std_strings = src.value(bool);
+        const dead = [_][]const u8{ "SELECT ", ", ", "1-", "x", "a$1", "'$1'", "'it''s $2'", "\"$1\"", "E'\\'$1'", "$$ $1 $$", "$t$ $2 $t$", "-- $1\n", "/* $1 /* $2 */ $3 */", "U&'$1'", "B'1'", "$abc", " ", "\x81$1" };
+        var pieces: [12]SqlPiece = undefined;
+        var np: usize = 0;
+        for (0..src.valueRangeAtMost(u8, 1, 12)) |_| {
+            pieces[np] = if (nvals > 0 and src.valueRangeAtMost(u8, 0, 2) == 0)
+                .{ .text = "", .live = @intCast(src.index(nvals)) }
+            else
+                .{ .text = dead[src.index(dead.len)] };
+            np += 1;
+        }
+        // A live placeholder is written `$k` followed by a space; what comes
+        // before it must not glue it to an identifier or open a string.
+        var sql_buf: [512]u8 = undefined;
+        var sql: std.ArrayList(u8) = .initBuffer(&sql_buf);
+        var expect: Writer.Allocating = .init(gpa);
+        defer expect.deinit();
+        var used: [3]bool = @splat(false);
+        var bad_value = false;
+        var expect_err: ?anyerror = null;
+        for (pieces[0..np]) |p| {
+            if (p.live) |k| {
+                sql.appendSliceAssumeCapacity(" ");
+                try expect.writer.writeAll(" ");
+                var nb: [4]u8 = undefined;
+                sql.appendSliceAssumeCapacity(try std.fmt.bufPrint(&nb, "${d} ", .{k + 1}));
+                used[k] = true;
+                try expect.writer.writeByte(' ');
+                if (values[k]) |v| {
+                    escape.literal(&expect.writer, enc, v) catch |e| switch (e) {
+                        error.WriteFailed => return error.OutOfMemory,
+                        else => {
+                            bad_value = true;
+                            if (expect_err == null) expect_err = e;
+                        },
+                    };
+                } else try expect.writer.writeAll("null");
+                try expect.writer.writeAll("  ");
+            } else {
+                // Keep the dead pieces apart from what follows: a line
+                // comment ends with its newline, the rest get a space.
+                sql.appendSliceAssumeCapacity(p.text);
+                try expect.writer.writeAll(p.text);
+                sql.appendSliceAssumeCapacity(" ");
+                try expect.writer.writeAll(" ");
+            }
+        }
+        // An unterminated quote or comment would swallow what follows:
+        // the generator only makes closed ones, but "\x81$1" in SJIS/GBK
+        // takes the `$` into its character: then `1` is plain.
+        var out: Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        const unused = for (used[0..nvals]) |u| {
+            if (!u) break true;
+        } else false;
+        if (escape.interpolate(&out.writer, enc, std_strings, sql.items, values[0..nvals])) |_| {
+            if (unused or bad_value) return error.InterpolateAccepted;
+            if (!std.mem.eql(u8, out.written(), expect.written())) {
+                std.debug.print("enc {t} std {} sql {f}\n  got  {f}\n  want {f}\n", .{ enc, std_strings, std.zig.fmtString(sql.items), std.zig.fmtString(out.written()), std.zig.fmtString(expect.written()) });
+                return error.InterpolateWrong;
+            }
+            EscapeMark.mark(.interp_ok);
+        } else |e| switch (e) {
+            error.UnusedArgument => if (!unused) return e else EscapeMark.mark(.interp_refused),
+            error.IncompleteMultibyteCharacter, error.InvalidMultibyteCharacter, error.ContainsNul => if (!bad_value) return e else EscapeMark.mark(.interp_refused),
+            else => return e,
+        }
+    }
 }
 
 // ── pg-message ───────────────────────────────────────────────────────────────
@@ -913,6 +1128,14 @@ test "fuzz driver: PG_FUZZ (api)" {
     try fuzz_driver.run(fuzzApi, .{ .prefix = "PG_FUZZ", .name = "pg-api", .scale = 10 });
 }
 
+test "fuzz driver: PG_FUZZ (escape)" {
+    try fuzz_driver.run(fuzzEscape, .{ .prefix = "PG_FUZZ", .name = "pg-escape" });
+}
+
+test "fuzz harness: escape, 400 seeds, reaches every outcome" {
+    try EscapeMark.reach(fuzzEscape, "pg-escape", 400);
+}
+
 test "fuzz driver: PG_FUZZ (message)" {
     try fuzz_driver.run(fuzzMessage, .{ .prefix = "PG_FUZZ", .name = "pg-message" });
 }
@@ -951,4 +1174,5 @@ test "fuzz: startup, replies, conninfo and message never panic" {
     try testing.fuzz({}, smith(fuzzConninfo), .{});
     try testing.fuzz({}, smith(fuzzMessage), .{});
     try testing.fuzz({}, smith(fuzzApi), .{});
+    try testing.fuzz({}, smith(fuzzEscape), .{});
 }
