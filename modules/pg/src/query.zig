@@ -603,6 +603,24 @@ pub const Machine = struct {
         return m.queue.firstQuery();
     }
 
+    /// The command being answered (the head of the queue).
+    pub fn currentCommand(m: *const Machine) ?Command {
+        return m.queue.first();
+    }
+
+    /// PQputCopyEnd: a COPY IN waits for its command's end; a COPY BOTH
+    /// goes on as COPY OUT.
+    pub fn copyInEnded(m: *Machine) void {
+        m.status = if (m.status == .copy_both) .copy_out else .busy;
+    }
+
+    /// The server's COPY data ended (CopyDone, or another message: libpq's
+    /// getCopyDataMessage): a COPY OUT waits for its command's end; a COPY
+    /// BOTH goes on as COPY IN.
+    pub fn copyOutEnded(m: *Machine) void {
+        m.status = if (m.status == .copy_both) .copy_in else .busy;
+    }
+
     /// A DataRow taken by the caller instead of `feed` (with `stream_rows`):
     /// checked as `feed` checks it (a query's result is open and the row has
     /// its width) and counted, not kept.

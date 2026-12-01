@@ -23,6 +23,11 @@
 //!     V   <verbosity> <context>              PQsetErrorVerbosity +
 //!                                            PQsetErrorContextVisibility
 //!                                            (libpq's enum numbers)
+//!     PD  <data>                             PQputCopyData
+//!     PN  <message or ->                     PQputCopyEnd (- for NULL: CopyDone)
+//!     GD  <0|1>                              PQgetCopyData (1: async); prints
+//!                                            COPYDATA <hex>, COPYNONE (0),
+//!                                            COPYEND (-1) or COPYERR (-2)
 //!     W   <ms>                               sleep (the whole reply arrives,
 //!                                            so what libpq has read is fixed)
 //!
@@ -52,6 +57,9 @@ pub const Op = union(enum) {
     flush,
     wait: u32,
     error_settings: struct { verbosity: u2, context: u2 },
+    put_copy_data: []const u8,
+    put_copy_end: ?[]const u8,
+    get_copy_data: bool,
 };
 
 const simple_ops = [_]struct { []const u8, Op }{
@@ -80,6 +88,12 @@ fn parseLine(a: std.mem.Allocator, line: []const u8) !Op {
     const kind = f.next().?;
     for (simple_ops) |so| if (std.mem.eql(u8, kind, so[0])) return so[1];
     if (std.mem.eql(u8, kind, "W")) return .{ .wait = try std.fmt.parseInt(u32, f.next().?, 10) };
+    if (std.mem.eql(u8, kind, "PD")) return .{ .put_copy_data = try unhex(a, f.next() orelse "") };
+    if (std.mem.eql(u8, kind, "PN")) {
+        const m = f.next().?;
+        return .{ .put_copy_end = if (std.mem.eql(u8, m, "-")) null else try unhex(a, m) };
+    }
+    if (std.mem.eql(u8, kind, "GD")) return .{ .get_copy_data = std.mem.eql(u8, f.next().?, "1") };
     if (std.mem.eql(u8, kind, "V")) return .{ .error_settings = .{ .verbosity = try std.fmt.parseInt(u2, f.next().?, 10), .context = try std.fmt.parseInt(u2, f.next().?, 10) } };
     if (kind.len > 1 and kind[0] == 'S') {
         const inner = try a.create(Op);

@@ -5,6 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **ADDITIVE + BEHAVIOUR (P2.2a):** libpq's COPY calls: `libpq.putCopyData`,
+  `putCopyEnd` (CopyDone, or CopyFail with a message; a Sync after a COPY started through the
+  extended protocol) and `getCopyData` (sync or async: `data` owned by the caller, `none`,
+  `done`). New error `NoCopyInProgress`. `libpq.exec` and its kin now leave a COPY as
+  PQexecStart does instead of refusing with `CopyInProgress`: a COPY IN is failed with "COPY
+  terminated by new PQexec", a COPY OUT's remaining data dropped (COPY BOTH still refused).
+  Live differential: COPY IN/OUT, text and binary, sync and async, CopyFail, a bad row, the
+  extended protocol, the calls outside a COPY — 547 results, 0 differ from libpq 19.0.
+
 - **2026-12-01** — Verification (P2.1): delta mutation run over prepared statements, exec modes and
   the statement cache, 202 killed and 31 equivalent or unobservable of 233, 0 open; card
   cumulative 2094/2312. FIX found by it: the cache no longer closes, after DISCARD ALL /

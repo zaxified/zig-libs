@@ -52,6 +52,8 @@ const Pipe = struct {
     /// With `read_fails`: the first read stops here (what follows comes
     /// with a later read).
     split: usize = 0,
+    /// With `read_fails`: more offsets no read crosses (one answer per read).
+    splits: []const usize = &.{},
     /// With `read_fails`: what the second and later dials read instead.
     data2: ?[]const u8 = null,
     tail: Tail = undefined,
@@ -62,12 +64,18 @@ const Pipe = struct {
         pos: usize = 0,
         /// No read returns bytes on both sides of this offset.
         split: usize = 0,
+        /// Nor of these (ascending).
+        splits: []const usize = &.{},
         r: std.Io.Reader,
 
         fn stream(r: *std.Io.Reader, w: *Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
             const t: *Tail = @fieldParentPtr("r", r);
             if (t.pos == t.data.len) return error.ReadFailed;
-            const end = if (t.pos < t.split) t.split else t.data.len;
+            var end = if (t.pos < t.split) t.split else t.data.len;
+            for (t.splits) |sp| if (sp > t.pos) {
+                end = @min(end, sp);
+                break;
+            };
             const n = try w.write(limit.sliceConst(t.data[t.pos..end]));
             t.pos += n;
             return n;
@@ -101,7 +109,7 @@ const Pipe = struct {
         p.client = .{ .buffer = write_buffer, .vtable = &.{ .drain = drain } };
         if (p.read_fails) {
             const data = if (p.dials >= 2) p.data2 orelse p.server.buffer else p.server.buffer;
-            p.tail = .{ .data = data, .split = p.split, .r = .{ .vtable = &.{ .stream = Tail.stream }, .buffer = read_buffer, .seek = 0, .end = 0 } };
+            p.tail = .{ .data = data, .split = p.split, .splits = p.splits, .r = .{ .vtable = &.{ .stream = Tail.stream }, .buffer = read_buffer, .seek = 0, .end = 0 } };
             return .{ .reader = &p.tail.r, .writer = &p.client, .ctx = p, .vtable = &vtable };
         }
         return .{ .reader = &p.server, .writer = &p.client, .ctx = p, .vtable = &vtable };
@@ -2064,4 +2072,208 @@ test "cache_statement: an eviction whose prepare fails still evicts; DISCARD ALL
         var tags: [64]u8 = undefined;
         try testing.expectEqualStrings("PDSBDESBDESPBDESPDSBDESX", p.sentTags(&tags));
     }
+}
+
+// ── COPY, libpq's calls ──────────────────────────────────────────────────────
+
+/// A server answering each request with its part, one part per read (the
+/// first is the startup): nothing arrives before it is asked for, as from a
+/// real server (bytes received while idle are dropped).
+fn Answers(comptime parts: []const []const u8) type {
+    return struct {
+        const data = blk: {
+            var d: []const u8 = "";
+            for (parts) |q| d = d ++ q;
+            break :blk d;
+        };
+        const splits = blk: {
+            var o: [parts.len]usize = undefined;
+            var n: usize = 0;
+            for (parts, 0..) |q, i| {
+                n += q.len;
+                o[i] = n;
+            }
+            break :blk o;
+        };
+
+        fn pipe() Pipe {
+            var p: Pipe = .init(testing.allocator, data);
+            p.read_fails = true;
+            p.splits = &splits;
+            return p;
+        }
+    };
+}
+
+const copy_in_2 = msg('G', "\x00\x00\x02\x00\x00\x00\x00");
+const copy_out_2 = msg('H', "\x00\x00\x02\x00\x00\x00\x00");
+const Status = @import("query.zig").Status;
+
+test "libpq COPY IN: CopyData buffered, CopyDone at the end, the command's result after; CopyFail with a message" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const A = Answers(&.{
+        trust_ok,
+        copy_in_2,
+        msg('C', "COPY 2\x00") ++ ok_ready,
+        copy_in_2,
+        msg('E', "SERROR\x00VERROR\x00C57014\x00MCOPY from stdin failed: stop\x00\x00") ++ ok_ready,
+        parsed_bound ++ copy_in_2,
+        msg('C', "COPY 0\x00") ++ ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    const L = conn.libpq;
+    try testing.expectError(error.NoCopyInProgress, L.putCopyData(c, "x"));
+    try testing.expectError(error.NoCopyInProgress, L.putCopyEnd(c, null));
+    {
+        var r = try L.exec(c, "COPY t FROM STDIN");
+        defer r.deinit();
+        try testing.expectEqual(Status.copy_in, r.status);
+        try testing.expectEqual(@as(usize, 2), r.nfields());
+    }
+    try L.putCopyData(c, "1\tx\n");
+    try L.putCopyData(c, "2\t\\N\n");
+    try testing.expectError(error.NoCopyInProgress, L.getCopyData(c, false));
+    try L.putCopyEnd(c, null);
+    {
+        var r = (try L.getResult(c)).?;
+        defer r.deinit();
+        try testing.expectEqualStrings("COPY 2", r.command_status);
+        try testing.expect((try L.getResult(c)) == null);
+    }
+    {
+        var r = try L.exec(c, "COPY t FROM STDIN");
+        r.deinit();
+    }
+    try L.putCopyEnd(c, "stop");
+    {
+        var r = (try L.getResult(c)).?;
+        defer r.deinit();
+        try testing.expectEqual(Status.fatal_error, r.status);
+        try testing.expect((try L.getResult(c)) == null);
+    }
+    // Through the extended protocol: a Sync follows the CopyDone.
+    {
+        var r = try L.execParams(c, "COPY t FROM STDIN", .{});
+        r.deinit();
+    }
+    try L.putCopyEnd(c, null);
+    {
+        var r = (try L.getResult(c)).?;
+        defer r.deinit();
+        try testing.expectEqualStrings("COPY 0", r.command_status);
+        try testing.expect((try L.getResult(c)) == null);
+    }
+    var tags: [32]u8 = undefined;
+    try testing.expectEqualStrings("QddcQfPBDEScS", p.sentTags(&tags));
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "d\x00\x00\x00\x081\tx\n") != null);
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "f\x00\x00\x00\x09stop\x00") != null);
+}
+
+test "libpq COPY OUT: each CopyData as it comes, the end at CopyDone; a notice on the way; the next exec drops the rest; an error ends the data" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const A = Answers(&.{
+        trust_ok,
+        copy_out_2 ++ msg('d', "1\tx\n") ++ msg('N', "SNOTICE\x00VNOTICE\x00C00000\x00Mn\x00\x00") ++ msg('d', "2\t\\N\n") ++ msg('c', "") ++ msg('C', "COPY 2\x00") ++ ok_ready,
+        copy_out_2 ++ msg('d', "3\ty\n") ++ msg('c', "") ++ msg('C', "COPY 1\x00") ++ ok_ready,
+        msg('C', "SET\x00") ++ ok_ready,
+        copy_out_2 ++ msg('E', "SERROR\x00VERROR\x00C22012\x00Mdivision by zero\x00\x00") ++ ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    const L = conn.libpq;
+    {
+        var r = try L.exec(c, "COPY t TO STDOUT");
+        r.deinit();
+    }
+    try testing.expectError(error.NoCopyInProgress, L.putCopyData(c, "x"));
+    inline for (.{ "1\tx\n", "2\t\\N\n" }) |want| {
+        const got = try L.getCopyData(c, false);
+        defer testing.allocator.free(got.data);
+        try testing.expectEqualStrings(want, got.data);
+    }
+    try testing.expect((try L.getCopyData(c, true)) == .done);
+    {
+        var r = (try L.getResult(c)).?;
+        defer r.deinit();
+        try testing.expectEqualStrings("COPY 2", r.command_status);
+        try testing.expect((try L.getResult(c)) == null);
+    }
+    {
+        var r = try L.exec(c, "COPY t TO STDOUT");
+        r.deinit();
+    }
+    // Not read: the next exec drops it.
+    {
+        var r = try L.exec(c, "SET x = 1");
+        defer r.deinit();
+        try testing.expectEqualStrings("SET", r.command_status);
+    }
+    {
+        var r = try L.exec(c, "COPY (SELECT 1/0) TO STDOUT");
+        r.deinit();
+    }
+    // An ErrorResponse ends the data; getResult has it.
+    try testing.expect((try L.getCopyData(c, false)) == .done);
+    var r = (try L.getResult(c)).?;
+    defer r.deinit();
+    try testing.expectEqual(Status.fatal_error, r.status);
+}
+
+test "libpq: exec during a COPY IN fails the COPY with libpq's message first" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const A = Answers(&.{
+        trust_ok,
+        copy_in_2,
+        msg('E', "SERROR\x00VERROR\x00C57014\x00MCOPY from stdin failed: COPY terminated by new PQexec\x00\x00") ++ ok_ready,
+        msg('C', "SET\x00") ++ ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    {
+        var r = try conn.libpq.exec(c, "COPY t FROM STDIN");
+        r.deinit();
+    }
+    var r = try conn.libpq.exec(c, "SET x = 1");
+    defer r.deinit();
+    try testing.expectEqualStrings("SET", r.command_status);
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "COPY terminated by new PQexec\x00") != null);
+}
+
+test "libpq COPY IN refused by the server: the error's result, then ReadyForQuery taken by the next read" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const A = Answers(&.{
+        trust_ok,
+        copy_in_2,
+        msg('E', "SERROR\x00VERROR\x00C22P02\x00Minvalid input syntax\x00\x00") ++ ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    const L = conn.libpq;
+    {
+        var r = try L.exec(c, "COPY t FROM STDIN");
+        r.deinit();
+    }
+    try L.putCopyData(c, "x\ty\n");
+    try L.putCopyEnd(c, null);
+    var r = (try L.getResult(c)).?;
+    r.deinit();
+    try testing.expectEqual(@as(?conn.Notification, null), try c.nextNotification());
+    try testing.expectEqual(conn.TransactionStatus.idle, c.transactionStatus());
 }

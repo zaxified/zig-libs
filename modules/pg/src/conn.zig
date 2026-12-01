@@ -723,8 +723,11 @@ pub const QueryError = Allocator.Error || std.Io.Cancelable || error{
     ProtocolViolation,
     /// A backend message over `Config.max_message_len`.
     MessageTooLarge,
-    /// A COPY is in progress (the COPY calls come in phase 2).
+    /// A COPY is in progress (libpq: "cannot queue commands during COPY").
     CopyInProgress,
+    /// A COPY call without a COPY of that direction in progress (libpq:
+    /// "no COPY in progress").
+    NoCopyInProgress,
     /// A command is in progress outside pipeline mode (libpq: "another
     /// command is already in progress"), or entering or leaving pipeline
     /// mode while a reply is awaited.
@@ -1399,7 +1402,7 @@ pub const Conn = struct {
             error.TooLarge => error.TooLarge,
             error.InvalidArgument => error.InvalidArgument,
             error.Canceled => error.Canceled,
-            error.CopyInProgress, error.CommandInProgress, error.NotAllowedInPipelineMode, error.NotInPipelineMode, error.UncollectedResults => @panic("pg: Conn.query while a libpq-shaped call (send…, pipeline mode) is in progress"),
+            error.CopyInProgress, error.NoCopyInProgress, error.CommandInProgress, error.NotAllowedInPipelineMode, error.NotInPipelineMode, error.UncollectedResults => @panic("pg: Conn.query while a libpq-shaped call (send…, pipeline mode) is in progress"),
         };
     }
 
@@ -2221,8 +2224,11 @@ pub const libpq = struct {
             const status = r.status;
             r.deinit();
             switch (status) {
-                // libpq ends a COPY here; the COPY calls come in phase 2.
-                .copy_in, .copy_out, .copy_both => return error.CopyInProgress,
+                // libpq's PQexecStart: a COPY IN is failed with its message,
+                // a COPY OUT's remaining data dropped; not during COPY BOTH.
+                .copy_in => try putCopyEnd(c, "COPY terminated by new PQexec"),
+                .copy_out => c.m.copyOutEnded(),
+                .copy_both => return error.CopyInProgress,
                 else => {},
             }
             if (c.broken) return error.ConnectionBroken;
@@ -2340,6 +2346,93 @@ pub const libpq = struct {
     /// PQsendClosePortal.
     pub fn sendClosePortal(c: *Conn, name: []const u8) QueryError!void {
         return sendTyped(c, .close, .portal, name);
+    }
+
+    // ── COPY ────────────────────────────────────────────────────────────────
+
+    /// PQputCopyData: one CopyData message, buffered (sent once the write
+    /// buffer fills, or by `putCopyEnd` / `flush`).
+    pub fn putCopyData(c: *Conn, data: []const u8) QueryError!void {
+        switch (c.m.status) {
+            .copy_in, .copy_both => {},
+            else => return error.NoCopyInProgress,
+        }
+        if (c.broken) return error.ConnectionBroken;
+        wire.writeCopyData(c.writer(), data) catch |e| return c.encodeFailed(e);
+    }
+
+    /// PQputCopyEnd: CopyDone, or with `error_message` CopyFail (the server
+    /// fails the COPY with it); after a COPY started through the extended
+    /// protocol, a Sync too (the server ignored the request's own during
+    /// COPY IN). Sent at once; the command's result comes from `getResult`.
+    pub fn putCopyEnd(c: *Conn, error_message: ?[]const u8) QueryError!void {
+        switch (c.m.status) {
+            .copy_in, .copy_both => {},
+            else => return error.NoCopyInProgress,
+        }
+        if (c.broken) return error.ConnectionBroken;
+        const w = c.writer();
+        if (error_message) |m| {
+            wire.writeCopyFail(w, m) catch |e| return c.encodeFailed(e);
+        } else wire.writeCopyDone(w) catch return c.lost();
+        if (c.m.currentCommand() != .simple) wire.writeSync(w) catch return c.lost();
+        c.m.copyInEnded();
+        c.flush() catch return c.lost();
+    }
+
+    /// What `getCopyData` gives.
+    pub const CopyData = union(enum) {
+        /// One CopyData message's bytes (a row in text and CSV format),
+        /// owned by the caller (`c.gpa`).
+        data: []u8,
+        /// `async_read`: no whole message received yet (libpq's 0).
+        none,
+        /// The COPY's data ended (libpq's -1): `getResult` gives the
+        /// command's result.
+        done,
+    };
+
+    /// PQgetCopyData: the next CopyData message of a COPY OUT (or BOTH).
+    /// `async_read` takes only what is already received; otherwise it
+    /// waits for the server. Notices, notifications and ParameterStatus
+    /// on the way are taken.
+    pub fn getCopyData(c: *Conn, async_read: bool) QueryError!CopyData {
+        switch (c.m.status) {
+            .copy_out, .copy_both => {},
+            else => return error.NoCopyInProgress,
+        }
+        while (true) {
+            try c.decryptBuffered();
+            if (!c.messageBuffered() and !c.largeMessageNext()) {
+                if (async_read) return .none;
+                if (c.broken) return c.lost();
+                c.waitInput(null) catch |e| switch (e) {
+                    error.Canceled => return error.Canceled,
+                    else => return c.lost(),
+                };
+                if (c.broken and !c.messageBuffered()) return c.lost();
+                continue;
+            }
+            switch (c.reader().buffered()[0]) {
+                'd', 'c', 'A', 'N', 'S' => {},
+                // Anything else ends the data (libpq's getCopyDataMessage);
+                // `getResult` reads it.
+                else => {
+                    c.m.copyOutEnded();
+                    return .done;
+                },
+            }
+            var msg = try c.readBackend();
+            defer msg.deinit(c.gpa);
+            switch (msg.msg) {
+                .copy_data => |d| return .{ .data = try c.gpa.dupe(u8, d) },
+                .copy_done => {
+                    c.m.copyOutEnded();
+                    return .done;
+                },
+                else => try c.dispatch(msg.msg),
+            }
+        }
     }
 
     /// PQgetResult: the next result of the commands sent, owned by the

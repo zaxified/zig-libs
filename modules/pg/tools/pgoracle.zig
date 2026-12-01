@@ -355,6 +355,9 @@ const PGnotify = extern struct {
 };
 
 const Lq = struct {
+    putCopyData: *const fn (?*PGconn, [*]const u8, c_int) callconv(.c) c_int,
+    putCopyEnd: *const fn (?*PGconn, ?[*:0]const u8) callconv(.c) c_int,
+    getCopyData: *const fn (?*PGconn, *?[*]u8, c_int) callconv(.c) c_int,
     connectdb: *const fn ([*:0]const u8) callconv(.c) ?*PGconn,
     status: *const fn (?*PGconn) callconv(.c) c_int,
     errmsg: *const fn (?*PGconn) callconv(.c) ?[*:0]const u8,
@@ -548,6 +551,22 @@ fn execScript(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, path: []cons
             .wait => |ms| blk: {
                 try io.sleep(.fromMilliseconds(ms), .awake);
                 break :blk 1;
+            },
+            .put_copy_data => |d| l.putCopyData(conn, d.ptr, @intCast(d.len)),
+            .put_copy_end => |m| l.putCopyEnd(conn, if (m) |t| try cstr(a, t) else null),
+            .get_copy_data => |async_read| {
+                var buf: ?[*]u8 = null;
+                const n = l.getCopyData(conn, &buf, @intFromBool(async_read));
+                if (n > 0) {
+                    try out.print("COPYDATA {x}", .{buf.?[0..@intCast(n)]});
+                    l.freemem(buf);
+                } else try out.writeAll(switch (n) {
+                    0 => "COPYNONE",
+                    -1 => "COPYEND",
+                    else => "COPYERR",
+                });
+                try trailer(a, &l, conn, &notices, false, out);
+                continue;
             },
             else => null,
         };

@@ -41,7 +41,7 @@ fn by(comptime what: []const u8, comptime why: []const u8) Status {
 }
 
 const openssl = "OpenSSL-specific; there is no OpenSSL, tlsclient's session view and this module's own key-passphrase option take its place";
-const legacy_copy = "the obsolete line-based COPY interface; superseded by the CopyData calls (phase 2)";
+const legacy_copy = "the obsolete line-based COPY interface; superseded by the CopyData calls (`libpq.putCopyData`, `putCopyEnd`, `getCopyData`)";
 const expbuffer = "libpq's internal string builder, exported for its own tools; std.Io.Writer.Allocating fills that role";
 const printer = "a legacy pretty-printer for psql-style output";
 const cancel_obsolete = "obsolete since PostgreSQL 17 (libpq: \"Obsolete Functions for Sending Cancel Requests\"): a blocking call over an unencrypted socket; PQcancelCreate and the cancel-connection calls are the parity bar";
@@ -126,7 +126,7 @@ pub const exports = [_]Entry{
     .{ .name = "PQfullProtocolVersion", .status = .{ .done = "conn.Conn.protocol" } },
     .{ .name = "PQgetAuthDataHook", .status = p2 },
     .{ .name = "PQgetCancel", .status = no(cancel_obsolete) },
-    .{ .name = "PQgetCopyData", .status = p2 },
+    .{ .name = "PQgetCopyData", .status = .{ .done = "libpq.getCopyData" } },
     .{ .name = "PQgetCurrentTimeUSec", .status = by("std.Io.Clock", "a clock helper for PQsocketPoll's caller loop") },
     .{ .name = "PQgetResult", .status = .{ .done = "libpq.getResult" } },
     .{ .name = "PQgetSSLKeyPassHook_OpenSSL", .status = no(openssl) },
@@ -170,8 +170,8 @@ pub const exports = [_]Entry{
     .{ .name = "PQprint", .status = no(printer) },
     .{ .name = "PQprintTuples", .status = no(printer) },
     .{ .name = "PQprotocolVersion", .status = p1 },
-    .{ .name = "PQputCopyData", .status = p2 },
-    .{ .name = "PQputCopyEnd", .status = p2 },
+    .{ .name = "PQputCopyData", .status = .{ .done = "libpq.putCopyData" } },
+    .{ .name = "PQputCopyEnd", .status = .{ .done = "libpq.putCopyEnd" } },
     .{ .name = "PQputline", .status = no(legacy_copy) },
     .{ .name = "PQputnbytes", .status = no(legacy_copy) },
     .{ .name = "PQregisterEventProc", .status = p2 },

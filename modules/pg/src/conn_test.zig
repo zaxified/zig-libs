@@ -594,7 +594,7 @@ test "refusals before anything is sent leave the connection usable" {
     try testing.expectEqual(@as(usize, 1), f.seen[0].reads.load(.monotonic));
 }
 
-test "a value larger than the read buffer; the message limit; COPY pauses the connection" {
+test "a value larger than the read buffer; the message limit; a COPY OUT left by the next exec" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -615,7 +615,9 @@ test "a value larger than the read buffer; the message limit; COPY pauses the co
             .{ .send = &big_value },
             .{ .send = msg('C', "SELECT 1\x00") ++ msg('Z', "I") },
             .{ .read = 'Q' },
-            .{ .send = msg('H', "\x00\x00\x01\x00\x00") },
+            .{ .send = msg('H', "\x00\x00\x01\x00\x00") ++ msg('d', "1\n") ++ msg('c', "") ++ msg('C', "COPY 1\x00") ++ msg('Z', "I") },
+            .{ .read = 'Q' },
+            .{ .send = msg('T', rd_one_int) ++ msg('D', "\x00\x01\x00\x00\x00\x012") ++ msg('C', "SELECT 1\x00") ++ msg('Z', "I") },
         }, .{});
         var r = try conn.libpq.exec(c, "SELECT repeat('x', 200000)");
         try testing.expectEqual(@as(usize, big_len), r.value(0, 0).?.len);
@@ -624,7 +626,11 @@ test "a value larger than the read buffer; the message limit; COPY pauses the co
         try testing.expectEqual(@import("query.zig").Status.copy_out, copy.status);
         try testing.expectEqual(@as(usize, 1), copy.nfields());
         copy.deinit();
-        try testing.expectError(error.CopyInProgress, conn.libpq.exec(c, "SELECT 1"));
+        // libpq's PQexecStart: the COPY OUT's remaining data is dropped,
+        // its command read to the end, then the next one runs.
+        var next = try conn.libpq.exec(c, "SELECT 2");
+        try testing.expectEqualStrings("2", next.value(0, 0).?);
+        next.deinit();
         c.close();
         finishQueries(&f);
     }

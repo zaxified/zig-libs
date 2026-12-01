@@ -1951,6 +1951,57 @@ fn asyncScript(s: anytype) !void {
     try s.k("PF", 1);
     try s.k("G", 2);
     try s.q("DROP TABLE pgq_p");
+    try copyScript(s);
+}
+
+/// COPY through libpq's calls: IN (data, the end, CopyFail with a message,
+/// a bad row, through the extended protocol, ended by the next PQexec), OUT
+/// (text and binary, read synchronously and asynchronously, left to the
+/// next PQexec), and the calls outside a COPY.
+fn copyScript(s: anytype) !void {
+    const w = s.w;
+    try s.q("CREATE TEMP TABLE pgq_copy (a int, b text)");
+    try w.print("PD\t{x}\n", .{"x"});
+    try w.writeAll("PN\t-\nW\t200\n");
+    try w.writeAll("GD\t0\n");
+    try s.q("COPY pgq_copy FROM STDIN");
+    try w.print("PD\t{x}\n", .{"1\tone\n"});
+    try w.print("PD\t{x}\n", .{"2\t\\N\n3\tthree\n"});
+    try w.writeAll("GD\t0\n");
+    try w.writeAll("PN\t-\nW\t200\n");
+    try s.k("G", 2);
+    try s.q("COPY pgq_copy FROM STDIN");
+    try w.print("PD\t{x}\n", .{"4\tfour\n"});
+    try w.print("PN\t{x}\nW\t200\n", .{"stopped by the client"});
+    try s.k("G", 2);
+    try s.q("COPY pgq_copy FROM STDIN");
+    try w.print("PD\t{x}\nFL\nW\t200\n", .{"not a number\tx\n"});
+    try w.writeAll("PN\t-\nW\t200\n");
+    try s.k("G", 2);
+    try s.x("COPY pgq_copy FROM STDIN", "-", &.{}, "-", 0);
+    try w.print("PD\t{x}\n", .{"5\tfive\n"});
+    try w.writeAll("PN\t-\nW\t200\n");
+    try s.k("G", 2);
+    try s.q("COPY pgq_copy FROM STDIN");
+    try w.print("PD\t{x}\n", .{"6\tsix\n"});
+    // A new PQexec ends the COPY IN (libpq's CopyFail message).
+    try s.q("SELECT count(*) FROM pgq_copy");
+    try s.q("COPY pgq_copy TO STDOUT");
+    try w.writeAll("W\t200\n");
+    try s.k("GD\t0", 5);
+    try s.k("G", 2);
+    try s.q("COPY (SELECT a FROM pgq_copy ORDER BY a) TO STDOUT WITH (FORMAT binary)");
+    try w.writeAll("W\t200\n");
+    try s.k("GD\t1", 6);
+    try s.k("G", 2);
+    try s.q("COPY pgq_copy TO STDOUT");
+    // Left unread: the next PQexec drops the rest.
+    try s.q("SELECT 'after the COPY'");
+    try s.q("COPY (SELECT 1/0) TO STDOUT");
+    try w.writeAll("W\t200\n");
+    try s.k("GD\t0", 1);
+    try s.k("G", 2);
+    try s.q("DROP TABLE pgq_copy");
 }
 
 /// The summary's view of a `pg.query.Result`.
@@ -2055,6 +2106,20 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
             .flush_request => pg.libpq.sendFlushRequest(conn.?),
             .flush => conn.?.flush(),
             .wait => |ms| io.sleep(.fromMilliseconds(ms), .awake),
+            .put_copy_data => |d| pg.libpq.putCopyData(conn.?, d),
+            .put_copy_end => |m| pg.libpq.putCopyEnd(conn.?, m),
+            .get_copy_data => |async_read| {
+                if (pg.libpq.getCopyData(conn.?, async_read)) |got| switch (got) {
+                    .data => |d| {
+                        try out.print("COPYDATA {x}", .{d});
+                        gpa.free(d);
+                    },
+                    .none => try out.writeAll("COPYNONE"),
+                    .done => try out.writeAll("COPYEND"),
+                } else |_| try out.writeAll("COPYERR");
+                try oursTrailer(a, gpa, conn.?, &notices, false, out);
+                continue;
+            },
             .error_settings => |x| blk: {
                 notices.verbosity = switch (x.verbosity) {
                     0 => .terse,
@@ -2215,7 +2280,12 @@ fn queryDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process
         n += 1;
         if (!std.mem.eql(u8, t, o)) {
             mismatches += 1;
-            if (mismatches <= 12) std.debug.print("FAIL: query op {s}\n  libpq {s}\n  ours  {s}\n", .{ op[0..@min(op.len, 160)], t[0..@min(t.len, 600)], o[0..@min(o.len, 600)] });
+            if (mismatches <= 12) {
+                // Around the first difference (the lines can be long).
+                const d = std.mem.indexOfDiff(u8, t, o) orelse 0;
+                const from = d -| 200;
+                std.debug.print("FAIL: query op {s} (first difference at byte {d})\n  libpq …{s}\n  ours  …{s}\n", .{ op[0..@min(op.len, 160)], d, t[from..@min(t.len, d + 400)], o[from..@min(o.len, d + 400)] });
+            }
         }
     }
     if (ol.next()) |extra| if (extra.len != 0) {
