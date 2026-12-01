@@ -2473,3 +2473,329 @@ test "a result set where a COPY's end belongs breaks the connection" {
         try testing.expect(c.broken);
     }
 }
+
+// ── P2.2 mutation wave ───────────────────────────────────────────────────────
+
+/// Every CopyData payload the client sent, joined; and how many were empty.
+fn sentCopyData(p: *const Pipe, gpa: std.mem.Allocator) !struct { []u8, usize } {
+    const w = p.written.items;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var empty: usize = 0;
+    var i: usize = std.mem.readInt(u32, w[0..4], .big);
+    while (i + 5 <= w.len) {
+        const len = std.mem.readInt(u32, w[i + 1 ..][0..4], .big);
+        if (w[i] == 'd') {
+            if (len == 4) empty += 1;
+            try out.appendSlice(gpa, w[i + 5 .. i + 1 + len]);
+        }
+        i += 1 + len;
+    }
+    return .{ try out.toOwnedSlice(gpa), empty };
+}
+
+test "copyIn's writer: large and repeated writes arrive whole, in order, without empty messages; a failed write breaks the connection" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const A = Answers(&.{ trust_ok, copy_in_2, msg('C', "COPY 9\x00") ++ ok_ready, copy_in_2 });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    const big = try testing.allocator.alloc(u8, 150_000);
+    defer testing.allocator.free(big);
+    for (big, 0..) |*b, i| b.* = @intCast(i % 251);
+    {
+        var cp = try c.copyIn("COPY t FROM STDIN", .{});
+        defer cp.deinit();
+        const w = cp.writer();
+        try w.writeAll("head");
+        try w.writeAll(big);
+        try w.splatByteAll('z', 70_000);
+        var parts = [_][]const u8{ "a", "", "bc" };
+        try w.writeVecAll(&parts);
+        try w.writeAll("tail");
+        _ = try cp.finish();
+    }
+    const got, const empty = try sentCopyData(&p, testing.allocator);
+    defer testing.allocator.free(got);
+    try testing.expectEqual(@as(usize, 0), empty);
+    try testing.expectEqual(@as(usize, 4 + big.len + 70_000 + 3 + 4), got.len);
+    try testing.expectEqualStrings("head", got[0..4]);
+    try testing.expectEqualSlices(u8, big, got[4..][0..big.len]);
+    try testing.expectEqual(@as(usize, 70_000), std.mem.count(u8, got[4 + big.len ..][0..70_000], "z"));
+    try testing.expectEqualStrings("abctail", got[got.len - 7 ..]);
+    {
+        var cp = try c.copyIn("COPY t FROM STDIN", .{});
+        defer cp.deinit();
+        p.fail_writes = true;
+        try testing.expectError(error.WriteFailed, cp.writer().writeAll(big));
+        try testing.expect(c.broken);
+    }
+}
+
+test "a drained or broken COPY refuses writes and reads; abort refuses a NUL; deinit fails an open COPY IN" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const failed = msg('E', "SERROR\x00VERROR\x00C57014\x00MCOPY from stdin failed: COPY abandoned by the client\x00\x00") ++ ok_ready;
+    const A = Answers(&.{
+        trust_ok,
+        copy_in_2,
+        failed ++ parsed_bound ++ msg('n', "") ++ msg('C', "SET\x00") ++ ok_ready,
+        copy_out_2 ++ msg('d', "1\tx\n"),
+        msg('d', "2\ty\n") ++ msg('c', "") ++ msg('C', "COPY 2\x00") ++ ok_ready ++ parsed_bound ++ rows_reply,
+        copy_in_2,
+        failed,
+        copy_in_2,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    {
+        var cp = try c.copyIn("COPY t FROM STDIN", .{});
+        defer cp.deinit();
+        try testing.expectError(error.EmbeddedNul, cp.abort("a\x00b"));
+        _ = try c.exec("SET x = 1", .{});
+        try cp.writer().writeAll("late\n");
+        try testing.expectError(error.WriteFailed, cp.writer().flush());
+        try testing.expectError(error.RowsClosed, cp.finish());
+    }
+    {
+        var cp = try c.copyOut("COPY t TO STDOUT", .{});
+        var rows = try c.query("SELECT id, name FROM t", .{});
+        try testing.expectError(error.RowsClosed, cp.next());
+        try testing.expectError(error.ReadFailed, cp.reader().takeByte());
+        try testing.expectEqual(@as(?conn.ReplyError, error.ProtocolViolation), cp.failure());
+        try testing.expectError(error.RowsClosed, cp.finish());
+        cp.deinit(); // leaves the newer rows alone
+        try testing.expectEqualStrings("ann", (try rows.next()).?.get(1).?);
+        rows.deinit();
+    }
+    {
+        var cp = try c.copyIn("COPY t FROM STDIN", .{});
+        try cp.writer().writeAll("1\tx\n");
+        cp.deinit(); // fails it
+    }
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "COPY abandoned by the client\x00") != null);
+    // A broken connection: the writer refuses.
+    var cp = try c.copyIn("COPY t FROM STDIN", .{});
+    defer cp.deinit();
+    c.broken = true;
+    try cp.writer().writeAll("x");
+    try testing.expectError(error.WriteFailed, cp.writer().flush());
+}
+
+test "copyOut: a message read in part, then whole by next(); notices go to the handler; a CopyData larger than the read buffer" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const big_d = "d" ++ comptime be32(4 + n_big) ++ big_bytes;
+    const A = Answers(&.{
+        trust_ok,
+        copy_out_2 ++ msg('d', "abcdef") ++ msg('N', "SNOTICE\x00VNOTICE\x00C00000\x00Mmid-copy\x00\x00") ++ msg('d', "ghij") ++ msg('d', "klm"),
+        big_d ++ msg('c', "") ++ msg('C', "COPY 4\x00") ++ ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    var h: Hooks = .{};
+    const c = try connectHooked(io, &p, "host=127.0.0.1 user=u sslmode=disable", &h, .handlers);
+    defer c.close();
+    var cp = try c.copyOut("COPY t TO STDOUT", .{});
+    defer cp.deinit();
+    var buf: [2]u8 = undefined;
+    var fw: Writer = .fixed(&buf);
+    try cp.reader().streamExact(&fw, 2);
+    try testing.expectEqualStrings("ab", &buf);
+    try testing.expectEqualStrings("cdef", (try cp.next()).?);
+    try testing.expectEqualStrings("ghij", (try cp.next()).?);
+    try testing.expectEqual(@as(usize, 1), h.notices);
+    try testing.expectEqualStrings("klm", (try cp.next()).?);
+    try testing.expectEqual(@as(usize, n_big), (try cp.next()).?.len);
+    try testing.expectEqual(@as(?[]const u8, null), try cp.next());
+    try testing.expectEqual(@as(?[]const u8, null), try cp.next());
+    try testing.expectEqualStrings("COPY 4", (try cp.finish()).tag());
+}
+
+test "copyBoth: its writer sends at each flush, finish sends what is buffered first and ends this side once; an error ends both; deinit finishes" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const both_1 = msg('W', "\x01\x00\x01\x00\x01");
+    const A = Answers(&.{
+        trust_ok,
+        both_1 ++ msg('d', "w1"),
+        msg('c', "") ++ msg('C', "START_REPLICATION\x00") ++ ok_ready,
+        both_1,
+        msg('E', "SERROR\x00VERROR\x00C58P02\x00Mrequested WAL segment has already been removed\x00\x00") ++ ok_ready,
+        both_1,
+        msg('c', "") ++ msg('C', "START_REPLICATION\x00") ++ ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    {
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer cb.deinit();
+        try testing.expectEqual(@as(usize, 1), cb.column_formats.len);
+        try testing.expectEqualStrings("w1", (try cb.next()).?);
+        try cb.writer().writeAll("status-1");
+        try cb.writer().flush();
+        // Sent at the flush, before anything else is read.
+        try testing.expect(std.mem.indexOf(u8, p.written.items, "status-1") != null);
+        try cb.writer().writeAll("status-2"); // finish sends it before CopyDone
+        try testing.expectEqualStrings("START_REPLICATION", (try cb.finish()).tag());
+        // Over: it says so.
+        try testing.expectError(error.RowsClosed, cb.next());
+        try testing.expectError(error.RowsClosed, cb.finish());
+    }
+    {
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer cb.deinit();
+        try testing.expectEqual(@as(?[]const u8, null), try cb.next());
+        try testing.expectError(error.ServerError, cb.finish());
+        try testing.expectEqualStrings("58P02", &c.serverError().?.sqlstate.code);
+    }
+    {
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        cb.deinit(); // ends this side, reads the end
+    }
+    try testing.expectEqual(conn.TransactionStatus.idle, c.transactionStatus());
+    var tags: [32]u8 = undefined;
+    try testing.expectEqualStrings("QddcQQc", p.sentTags(&tags));
+}
+
+test "a new call ends an open COPY BOTH: CopyDone sent, the server's data dropped" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const A = Answers(&.{
+        trust_ok,
+        msg('W', "\x01\x00\x00") ++ msg('d', "w1"),
+        msg('d', "w2") ++ msg('c', "") ++ msg('C', "START_REPLICATION\x00") ++ ok_ready ++ parsed_bound ++ msg('n', "") ++ msg('C', "SET\x00") ++ ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+    defer cb.deinit();
+    try testing.expectEqualStrings("SET", (try c.exec("SET x = 1", .{})).tag());
+    try testing.expectError(error.RowsClosed, cb.next());
+    var tags: [16]u8 = undefined;
+    try testing.expectEqualStrings("QcPBDES", p.sentTags(&tags));
+}
+
+test "a COPY's end that is empty or bare breaks the connection; a statement that fails is the server's error, not NotACopy" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    inline for (.{ msg('I', ""), "" }) |instead| {
+        const A = Answers(&.{ trust_ok, copy_out_2 ++ msg('c', "") ++ instead ++ ok_ready });
+        var p = A.pipe();
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var cp = try c.copyOut("COPY t TO STDOUT", .{});
+        defer cp.deinit();
+        try testing.expectError(error.ProtocolViolation, cp.finish());
+        try testing.expect(c.broken);
+    }
+    const A = Answers(&.{ trust_ok, msg('E', "SERROR\x00VERROR\x00C42P01\x00Mrelation does not exist\x00\x00") ++ ok_ready });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try testing.expectError(error.ServerError, c.copyIn("COPY nowhere FROM STDIN", .{}));
+    try testing.expect(!c.broken);
+}
+
+test "COPY calls drain open rows first" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const A = Answers(&.{
+        trust_ok,
+        parsed_bound ++ rows_reply,
+        copy_in_2,
+        msg('C', "COPY 0\x00") ++ ok_ready,
+        parsed_bound ++ rows_reply,
+        copy_out_2 ++ msg('c', "") ++ msg('C', "COPY 0\x00") ++ ok_ready,
+        parsed_bound ++ rows_reply,
+        msg('W', "\x01\x00\x00"),
+        msg('c', "") ++ msg('C', "START_REPLICATION\x00") ++ ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    inline for (.{ "in", "out", "both" }) |kind| {
+        var rows = try c.query("SELECT id, name FROM t", .{});
+        if (comptime std.mem.eql(u8, kind, "in")) {
+            var cp = try c.copyIn("COPY t FROM STDIN", .{});
+            defer cp.deinit();
+            _ = try cp.finish();
+        } else if (comptime std.mem.eql(u8, kind, "out")) {
+            var cp = try c.copyOut("COPY t TO STDOUT", .{});
+            defer cp.deinit();
+            _ = try cp.finish();
+        } else {
+            var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+            defer cb.deinit();
+            _ = try cb.finish();
+        }
+        try testing.expectError(error.RowsClosed, rows.next());
+        rows.deinit();
+    }
+}
+
+test "libpq COPY: refused on a broken connection and during COPY BOTH; async without data is none; a lost connection; a large CopyData" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const L = conn.libpq;
+    {
+        const big_d = "d" ++ comptime be32(4 + n_big) ++ big_bytes;
+        const A = Answers(&.{
+            trust_ok,
+            copy_out_2,
+            msg('N', "SNOTICE\x00VNOTICE\x00C00000\x00Mmid-copy\x00\x00") ++ big_d ++ msg('c', "") ++ msg('C', "COPY 1\x00") ++ ok_ready,
+            msg('W', "\x01\x00\x00"),
+            msg('d', "w"),
+        });
+        var p = A.pipe();
+        defer p.deinit();
+        var h: Hooks = .{};
+        const c = try connectHooked(io, &p, "host=127.0.0.1 user=u sslmode=disable", &h, .handlers);
+        defer c.close();
+        {
+            var r = try L.exec(c, "COPY t TO STDOUT");
+            r.deinit();
+        }
+        try testing.expect((try L.getCopyData(c, true)) == .none);
+        const d = try L.getCopyData(c, false);
+        defer testing.allocator.free(d.data);
+        try testing.expectEqual(@as(usize, n_big), d.data.len);
+        try testing.expectEqual(@as(usize, 1), h.notices);
+        try testing.expect((try L.getCopyData(c, false)) == .done);
+        {
+            var r = (try L.getResult(c)).?;
+            r.deinit();
+            try testing.expect((try L.getResult(c)) == null);
+        }
+        {
+            var r = try L.exec(c, "START_REPLICATION 0/0");
+            r.deinit();
+        }
+        try testing.expectError(error.CopyInProgress, L.exec(c, "SELECT 1"));
+        const w = try L.getCopyData(c, false);
+        testing.allocator.free(w.data);
+        // The stream ends here: lost.
+        try testing.expectError(error.ConnectionLost, L.getCopyData(c, false));
+        try testing.expectError(error.ConnectionBroken, L.putCopyData(c, "x"));
+        try testing.expectError(error.ConnectionBroken, L.putCopyEnd(c, null));
+    }
+}

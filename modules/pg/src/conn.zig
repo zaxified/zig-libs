@@ -708,8 +708,14 @@ pub const CopyOut = struct {
     }
 
     /// The next CopyData message whole (borrowed until the next read), or
-    /// null at the end. `reader()` and this may be mixed.
+    /// null at the end. After reads through `reader()`, what it holds
+    /// buffered comes first (the rest of a message, or more).
     pub fn next(co: *CopyOut) (ReplyError || error{RowsClosed})!?[]const u8 {
+        if (co.r.bufferedLen() > 0) {
+            const b = co.r.buffered();
+            co.r.toss(b.len);
+            return b;
+        }
         if (co.rest.len > 0) {
             const r = co.rest;
             co.rest = &.{};
@@ -743,12 +749,14 @@ pub const CopyOut = struct {
     pub fn finish(co: *CopyOut) (ReplyError || error{RowsClosed})!pgq.Complete {
         if (co.gen != co.c.cursor_gen) return error.RowsClosed;
         co.rest = &.{};
+        co.r.toss(co.r.bufferedLen());
         try co.c.leaveCopy(); // what is left of the data is dropped
         return co.c.copyEnd();
     }
 
     pub fn deinit(co: *CopyOut) void {
         if (co.gen == co.c.cursor_gen and co.c.cursor_open) co.c.drainCursor() catch {};
+        co.c.gpa.free(co.r.buffer);
         co.c.gpa.free(co.column_formats);
         co.* = undefined;
     }
@@ -834,8 +842,8 @@ pub const CopyBoth = struct {
         try c.leaveCopy();
         var last: ?pgq.Complete = null;
         var refused = false;
+        // From here the COPY BOTH is over for this object (`RowsClosed`).
         c.cursor_gen +%= 1;
-        cb.gen = c.cursor_gen;
         defer c.cursor_open = false;
         while (true) switch (try c.pump()) {
             .result => |r0| {
@@ -1779,7 +1787,9 @@ pub const Conn = struct {
         try c.beginCall();
         c.setDeadline(opts.timeout);
         const formats = try c.startCopy(sql, .copy_out);
-        return .{ .c = c, .gen = c.cursor_gen, .format = formats.format, .column_formats = formats.columns, .r = .{ .buffer = &.{}, .seek = 0, .end = 0, .vtable = &CopyOut.vtable } };
+        errdefer c.gpa.free(formats.columns);
+        const buf = try c.gpa.alloc(u8, copy_buffer_len);
+        return .{ .c = c, .gen = c.cursor_gen, .format = formats.format, .column_formats = formats.columns, .r = .{ .buffer = buf, .seek = 0, .end = 0, .vtable = &CopyOut.vtable } };
     }
 
     const copy_buffer_len = 64 * 1024;
