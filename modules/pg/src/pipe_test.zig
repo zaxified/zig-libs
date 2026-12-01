@@ -2388,3 +2388,71 @@ test "a statement that is not the COPY asked for runs to its end; query meets a 
     var tags: [32]u8 = undefined;
     try testing.expectEqualStrings("QQPBDESfSQfPBDES", p.sentTags(&tags));
 }
+
+test "copyBoth: the server's data and this side's at once; finish ends this side and reads the command's end" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const copy_both = msg('W', "\x01\x00\x00");
+    const A = Answers(&.{
+        trust_ok,
+        copy_both ++ msg('d', "w-one") ++ msg('d', "k-two"),
+        msg('d', "w-three") ++ msg('c', "") ++ msg('C', "START_REPLICATION\x00") ++ ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    {
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer cb.deinit();
+        try testing.expectEqual(@import("wire.zig").Format.binary, cb.format);
+        try testing.expectEqualStrings("w-one", (try cb.next()).?);
+        try testing.expectEqualStrings("k-two", (try cb.next()).?);
+        try cb.writer().writeAll("r-status");
+        try cb.writer().flush();
+        try testing.expectEqualStrings("START_REPLICATION", (try cb.finish()).tag());
+    }
+    try testing.expectEqual(conn.TransactionStatus.idle, c.transactionStatus());
+    var tags: [16]u8 = undefined;
+    try testing.expectEqualStrings("Qdc", p.sentTags(&tags));
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "d\x00\x00\x00\x0cr-status") != null);
+}
+
+test "libpq COPY BOTH: putCopyEnd leaves COPY OUT, the server's CopyDone ends it" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const A = Answers(&.{
+        trust_ok,
+        msg('W', "\x01\x00\x00") ++ msg('d', "w-one"),
+        msg('d', "w-two") ++ msg('c', "") ++ msg('C', "START_REPLICATION\x00") ++ ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    const L = conn.libpq;
+    {
+        var r = try L.exec(c, "START_REPLICATION 0/0");
+        defer r.deinit();
+        try testing.expectEqual(Status.copy_both, r.status);
+    }
+    {
+        const d = try L.getCopyData(c, false);
+        defer testing.allocator.free(d.data);
+        try testing.expectEqualStrings("w-one", d.data);
+    }
+    try L.putCopyData(c, "r-status");
+    try L.putCopyEnd(c, null);
+    try testing.expectError(error.NoCopyInProgress, L.putCopyData(c, "x"));
+    {
+        const d = try L.getCopyData(c, false);
+        defer testing.allocator.free(d.data);
+        try testing.expectEqualStrings("w-two", d.data);
+    }
+    try testing.expect((try L.getCopyData(c, false)) == .done);
+    var r = (try L.getResult(c)).?;
+    defer r.deinit();
+    try testing.expectEqualStrings("START_REPLICATION", r.command_status);
+}

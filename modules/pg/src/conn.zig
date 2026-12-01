@@ -716,52 +716,9 @@ pub const CopyOut = struct {
         }
         if (co.ended) return null;
         if (co.gen != co.c.cursor_gen) return error.RowsClosed;
-        const c = co.c;
-        while (true) {
-            if (c.m.status != .copy_out) {
-                co.ended = true;
-                return null;
-            }
-            c.releaseHeld();
-            if (c.broken) return c.lostCommand();
-            if (c.deadline) |dl| switch (try c.waitUntil(dl)) {
-                .ready => {},
-                .again => continue,
-                .timeout => return c.interrupt(.timeout),
-                .canceled => return c.interrupt(.canceled),
-            };
-            var msg = c.readBackend() catch |e| switch (e) {
-                error.ConnectionLost => return c.lostCommand(),
-                error.Canceled => return c.interrupt(.canceled),
-                else => return Conn.replyError(e),
-            };
-            switch (msg.msg) {
-                .copy_data => |d| {
-                    c.held = msg;
-                    return d;
-                },
-                .copy_done => {
-                    msg.deinit(c.gpa);
-                    c.m.copyOutEnded();
-                    co.ended = true;
-                    return null;
-                },
-                .notice_response, .notification_response, .parameter_status => {
-                    defer msg.deinit(c.gpa);
-                    c.dispatch(msg.msg) catch |e| return Conn.replyError(e);
-                },
-                else => {
-                    // The data ended another way (an error): the command's
-                    // end has it (`finish`).
-                    defer msg.deinit(c.gpa);
-                    c.m.copyOutEnded();
-                    if (msg.msg == .error_response) c.keepServerError(msg.msg.error_response) catch |e| return e;
-                    c.dispatch(msg.msg) catch |e| return Conn.replyError(e);
-                    co.ended = true;
-                    return null;
-                },
-            }
-        }
+        const d = try co.c.copyNext();
+        if (d == null) co.ended = true;
+        return d;
     }
 
     fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
@@ -796,6 +753,113 @@ pub const CopyOut = struct {
         if (co.gen == co.c.cursor_gen and co.c.cursor_open) co.c.drainCursor() catch {};
         co.c.gpa.free(co.column_formats);
         co.* = undefined;
+    }
+};
+
+/// A COPY BOTH in progress (`Conn.copyBoth`: START_REPLICATION on a
+/// replication connection): data both ways at once. `next()` gives the
+/// server's CopyData messages (null once the server ended its side),
+/// `writer()` sends this side's (each `flush` sends what is buffered: a
+/// standby status update goes out at once). `finish()` ends this side
+/// (CopyDone), drops what the server still sends of its data and reads the
+/// command's end.
+pub const CopyBoth = struct {
+    c: *Conn,
+    gen: u32,
+    format: wire.Format,
+    column_formats: []wire.Format,
+    w: std.Io.Writer,
+    server_ended: bool = false,
+
+    const vtable: std.Io.Writer.VTable = .{ .drain = drain };
+
+    pub fn writer(cb: *CopyBoth) *std.Io.Writer {
+        return &cb.w;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const cb: *CopyBoth = @fieldParentPtr("w", w);
+        const c = cb.c;
+        if (cb.gen != c.cursor_gen or c.broken) return error.WriteFailed;
+        switch (c.m.status) {
+            .copy_both, .copy_in => {},
+            else => return error.WriteFailed,
+        }
+        const cw = c.writer();
+        if (w.end > 0) {
+            wire.writeCopyData(cw, w.buffered()) catch return cb.failed();
+            w.end = 0;
+        }
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            if (d.len > 0) wire.writeCopyData(cw, d) catch return cb.failed();
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        if (last.len > 0) for (0..splat) |_| {
+            wire.writeCopyData(cw, last) catch return cb.failed();
+        };
+        // A COPY BOTH is a conversation: what is written goes out now.
+        c.flush() catch return cb.failed();
+        return n + last.len * splat;
+    }
+
+    fn failed(cb: *CopyBoth) std.Io.Writer.Error {
+        cb.c.broken = true;
+        return error.WriteFailed;
+    }
+
+    /// The server's next CopyData message (borrowed until the next read),
+    /// or null once it ended its side.
+    pub fn next(cb: *CopyBoth) (ReplyError || error{RowsClosed})!?[]const u8 {
+        if (cb.server_ended) return null;
+        if (cb.gen != cb.c.cursor_gen) return error.RowsClosed;
+        const d = try cb.c.copyNext();
+        if (d == null) cb.server_ended = true;
+        return d;
+    }
+
+    /// Ends this side (what is buffered, then CopyDone), drops the rest of
+    /// the server's data and reads the command's end: the last result's
+    /// tag (a timeline switch sends a result set before it).
+    pub fn finish(cb: *CopyBoth) (ReplyError || error{RowsClosed})!pgq.Complete {
+        const c = cb.c;
+        if (cb.gen != c.cursor_gen) return error.RowsClosed;
+        cb.w.flush() catch return c.lostCommand();
+        switch (c.m.status) {
+            .copy_both, .copy_in => {
+                wire.writeCopyDone(c.writer()) catch return c.lostCommand();
+                c.m.copyInEnded();
+            },
+            else => {},
+        }
+        try c.leaveCopy();
+        var last: ?pgq.Complete = null;
+        var refused = false;
+        c.cursor_gen +%= 1;
+        cb.gen = c.cursor_gen;
+        defer c.cursor_open = false;
+        while (true) switch (try c.pump()) {
+            .result => |r0| {
+                var r = r0;
+                defer r.deinit();
+                switch (r.status) {
+                    .fatal_error => refused = true,
+                    else => last = .init(r.command_status),
+                }
+            },
+            .columns, .row => {},
+            .done => if (c.m.status == .idle) break,
+        };
+        if (refused) return error.ServerError;
+        return last orelse .init("");
+    }
+
+    pub fn deinit(cb: *CopyBoth) void {
+        if (cb.gen == cb.c.cursor_gen and cb.c.cursor_open) _ = cb.finish() catch {};
+        cb.c.gpa.free(cb.w.buffer);
+        cb.c.gpa.free(cb.column_formats);
+        cb.* = undefined;
     }
 };
 
@@ -1587,7 +1651,77 @@ pub const Conn = struct {
         }
     }
 
+    /// The server's next CopyData message of a COPY OUT or BOTH (borrowed:
+    /// `held`, until the next read), or null once its data ended (CopyDone;
+    /// or another message — an error — which the command's end then has).
+    /// Notices, NOTIFYs and ParameterStatus on the way are taken.
+    fn copyNext(c: *Conn) ReplyError!?[]const u8 {
+        while (true) {
+            switch (c.m.status) {
+                .copy_out, .copy_both => {},
+                else => return null,
+            }
+            c.releaseHeld();
+            if (c.broken) return c.lostCommand();
+            {
+                const old = c.io.swapCancelProtection(.blocked);
+                defer _ = c.io.swapCancelProtection(old);
+                c.flush() catch {
+                    c.broken = true;
+                    return c.lostCommand();
+                };
+            }
+            if (c.deadline) |dl| switch (try c.waitUntil(dl)) {
+                .ready => {},
+                .again => continue,
+                .timeout => return c.interrupt(.timeout),
+                .canceled => return c.interrupt(.canceled),
+            };
+            var msg = c.readBackend() catch |e| switch (e) {
+                error.ConnectionLost => return c.lostCommand(),
+                error.Canceled => return c.interrupt(.canceled),
+                else => return replyError(e),
+            };
+            switch (msg.msg) {
+                .copy_data => |d| {
+                    c.held = msg;
+                    return d;
+                },
+                .copy_done => {
+                    msg.deinit(c.gpa);
+                    c.m.copyOutEnded();
+                    return null;
+                },
+                .notice_response, .notification_response, .parameter_status => {
+                    defer msg.deinit(c.gpa);
+                    c.dispatch(msg.msg) catch |e| return replyError(e);
+                },
+                else => {
+                    defer msg.deinit(c.gpa);
+                    // In a COPY BOTH (an error) both sides are over.
+                    if (c.m.status == .copy_both) c.m.copyInEnded();
+                    c.m.copyOutEnded();
+                    if (msg.msg == .error_response) try c.keepServerError(msg.msg.error_response);
+                    c.dispatch(msg.msg) catch |e| return replyError(e);
+                    return null;
+                },
+            }
+        }
+    }
+
     // ── COPY ────────────────────────────────────────────────────────────────
+
+    /// A COPY BOTH (`sql`, simple protocol: START_REPLICATION on a
+    /// replication connection): `CopyBoth`. A statement that does not start
+    /// one runs to its end: `error.NotACopy`.
+    pub fn copyBoth(c: *Conn, sql: []const u8, opts: CallOptions) CallError!CopyBoth {
+        try c.beginCall();
+        c.setDeadline(opts.timeout);
+        const formats = try c.startCopy(sql, .copy_both);
+        errdefer c.gpa.free(formats.columns);
+        const buf = try c.gpa.alloc(u8, copy_buffer_len);
+        return .{ .c = c, .gen = c.cursor_gen, .format = formats.format, .column_formats = formats.columns, .w = .{ .buffer = buf, .vtable = &CopyBoth.vtable } };
+    }
 
     /// A COPY FROM STDIN (`sql`, simple protocol): returns once the server
     /// is ready for the data. Write the data to `copy.writer()` (each

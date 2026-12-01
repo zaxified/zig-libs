@@ -2306,7 +2306,62 @@ fn queryDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process
     const int_n, const int_bad = try interruptCheck(gpa, io, ci);
     n += int_n;
     mismatches += int_bad;
+    const rep_n, const rep_bad = try replicationCheck(gpa, io, ci);
+    n += rep_n;
+    mismatches += rep_bad;
     return .{ n, mismatches };
+}
+
+/// COPY BOTH on a physical replication connection: IDENTIFY_SYSTEM, then
+/// START_REPLICATION from the start of the current WAL segment; the first
+/// message is XLogData ('w') from exactly there; a standby status update
+/// goes back; `finish` ends the stream and the connection goes on. The WAL
+/// itself differs from run to run, so this is checked against the
+/// protocol's layout, not against libpq.
+fn replicationCheck(gpa: std.mem.Allocator, io: std.Io, info: []const u8) !struct { usize, usize } {
+    var buf: [512]u8 = undefined;
+    const rinfo = try std.fmt.bufPrint(&buf, "{s} replication=true", .{info});
+    var cfg = try pg.Config.fromConninfo(gpa, rinfo, .none, null);
+    defer cfg.deinit();
+    const c = try pg.conn.connect(gpa, io, &cfg, null);
+    defer c.close();
+    var start: u64 = 0;
+    {
+        var rows = try c.query("IDENTIFY_SYSTEM", .{ .mode = .simple });
+        defer rows.deinit();
+        const row = (try rows.next()).?;
+        const pos = row.get(2).?;
+        const slash = std.mem.indexOfScalar(u8, pos, '/').?;
+        const lsn = (try std.fmt.parseInt(u64, pos[0..slash], 16)) << 32 | try std.fmt.parseInt(u64, pos[slash + 1 ..], 16);
+        start = lsn & ~@as(u64, (16 << 20) - 1);
+        while (try rows.next()) |_| {}
+    }
+    var sql_buf: [64]u8 = undefined;
+    const sql = try std.fmt.bufPrint(&sql_buf, "START_REPLICATION PHYSICAL {X}/{X}", .{ start >> 32, start & 0xffff_ffff });
+    var cb = try c.copyBoth(sql, .{ .timeout = .fromSeconds(20) });
+    defer cb.deinit();
+    const first = (try cb.next()) orelse return error.ReplicationEndedAtOnce;
+    var bad: usize = 0;
+    if (first.len < 25 or first[0] != 'w' or std.mem.readInt(u64, first[1..9], .big) != start) {
+        bad += 1;
+        std.debug.print("FAIL: replication: first message is not XLogData from {X}: {x}\n", .{ start, first[0..@min(first.len, 25)] });
+    }
+    // A standby status update: written, flushed, applied up to the start.
+    var status: [34]u8 = undefined;
+    status[0] = 'r';
+    std.mem.writeInt(u64, status[1..9], start, .big);
+    std.mem.writeInt(u64, status[9..17], start, .big);
+    std.mem.writeInt(u64, status[17..25], start, .big);
+    std.mem.writeInt(u64, status[25..33], 0, .big);
+    status[33] = 0;
+    try cb.writer().writeAll(&status);
+    try cb.writer().flush();
+    _ = try cb.finish();
+    const done = try c.query("IDENTIFY_SYSTEM", .{ .mode = .simple });
+    var after = done;
+    after.deinit();
+    std.debug.print("interop-pg: replication: START_REPLICATION from {X}/{X}: XLogData, a status update back, ended; connection usable\n", .{ start >> 32, start & 0xffff_ffff });
+    return .{ 1, bad };
 }
 
 // ── target_session_attrs: a primary, its hot standby, a read-only primary ────

@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **ADDITIVE (P2.2c):** COPY BOTH. `Conn.copyBoth(sql, opts)` → `CopyBoth`
+  (`next()`: the server's CopyData messages, `writer()`: this side's, sent at each flush,
+  `finish()`: CopyDone, the rest of the server's data dropped, the command's end); libpq's COPY
+  calls follow COPY BOTH's two ends (`putCopyEnd` leaves COPY OUT, the server's CopyDone leaves
+  COPY IN). Replication connections (`replication=true|database`) are in the ledger as done.
+  Live: physical START_REPLICATION from the current WAL segment's start: XLogData from exactly
+  there, a standby status update back, ended, connection usable.
+
 - **2026-12-01** — **ADDITIVE + BEHAVIOUR (P2.2b):** COPY in the query API. `Conn.copyIn(sql, opts)`
   → `CopyIn` (`writer()`: a `std.Io.Writer`, each buffer's worth one CopyData message;
   `finish()` → `Complete`; `abort(reason)` → CopyFail, the server's 57014 in `serverError()`),
