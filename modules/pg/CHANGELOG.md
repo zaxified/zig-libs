@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — Verification (P2.1): delta mutation run over prepared statements, exec modes and
+  the statement cache, 202 killed and 31 equivalent or unobservable of 233, 0 open; card
+  cumulative 2094/2312. FIX found by it: the cache no longer closes, after DISCARD ALL /
+  DEALLOCATE ALL, a statement a changed plan had dropped.
+
 - **2026-12-01** — Tests (P2.1e): the `pg-api` fuzz harness also prepares statements, runs them
   and uses `cache_statement` (miss and hit); 800,000 runs clean after it found two faults in the
   new prepare path (a DataRow answering a Describe hit an `unreachable`; a prepare failing part
