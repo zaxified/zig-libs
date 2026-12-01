@@ -115,6 +115,8 @@ test {
     }
     _ = @import("pipe_test.zig");
     _ = @import("Config.zig");
+    _ = @import("typed_config_test.zig");
+    _ = @import("values_test.zig");
     _ = @import("session_replay.zig");
     _ = @import("coverage.zig");
     _ = @import("libpq_sync.zig");

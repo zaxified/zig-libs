@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **FIX (P2.0h, found by the delta mutation wave):** `Rows.collect` freed its
+  collector twice when memory ran out while the result was being finished (`Collector.finish`
+  consumes the collector also when it fails; a `deinit` after it now frees nothing). Tests for
+  the query API's edges (stale cursors, refusals, write/read failures, timeouts of
+  `simpleQuery`/`batch`, messages larger than the read buffer, failing allocations), the
+  typed `Config`, `ServerError` and the connect hooks.
+
 - **2026-12-01** — Tests (P2.0h): fuzz harness `pg-api` — the query API over an in-memory
   transport with damaged reply streams (800,000 runs clean; two planted mutants found).
 

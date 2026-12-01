@@ -410,8 +410,10 @@ pub const Collector = struct {
         return c.b.addRow(gpa, row);
     }
 
-    /// The result, with `tag` as its command status; `c` is consumed.
+    /// The result, with `tag` as its command status; `c` is consumed, also
+    /// when this fails (a `deinit` after it frees nothing).
     pub fn finish(c: *Collector, gpa: Allocator, tag: []const u8) Error!Result {
+        defer c.* = .{};
         c.b.setCommand(gpa, tag) catch |e| {
             c.b.deinit(gpa);
             return e;

@@ -266,12 +266,31 @@ const Hooks = struct {
     notifies: usize = 0,
     payload: [16]u8 = undefined,
     payload_len: usize = 0,
+    credentials_null: bool = false,
+    credentials_oom: bool = false,
+    req_host: [32]u8 = undefined,
+    req_host_len: usize = 0,
+    req_user: [8]u8 = undefined,
+    req_user_len: usize = 0,
+    req_database: [8]u8 = undefined,
+    req_database_len: ?usize = null,
 
     fn password(ctx: ?*anyopaque, gpa: std.mem.Allocator, req: conn.Config.CredentialsRequest) conn.Config.CredentialsError!?[]u8 {
         const h: *Hooks = @ptrCast(@alignCast(ctx.?));
         h.password_calls += 1;
         h.last_host_index = req.host_index;
+        const host = req.host.host orelse "";
+        @memcpy(h.req_host[0..host.len], host);
+        h.req_host_len = host.len;
+        @memcpy(h.req_user[0..req.user.len], req.user);
+        h.req_user_len = req.user.len;
+        h.req_database_len = if (req.database) |d| blk: {
+            @memcpy(h.req_database[0..d.len], d);
+            break :blk d.len;
+        } else null;
         if (h.fail_credentials) return error.CredentialsUnavailable;
+        if (h.credentials_oom) return error.OutOfMemory;
+        if (h.credentials_null) return null;
         return try gpa.dupe(u8, "s3cret");
     }
 
@@ -280,6 +299,16 @@ const Hooks = struct {
         h.after_calls += 1;
         if (c.host_index < h.accept_from_host) return error.Rejected;
         _ = c.exec("SET search_path TO app", .{}) catch return error.Rejected;
+    }
+
+    /// Host 0 and up to `accept_from_host`: a failing query, then a rejection.
+    fn afterFailing(ctx: ?*anyopaque, c: *conn.Conn) error{Rejected}!void {
+        const h: *Hooks = @ptrCast(@alignCast(ctx.?));
+        h.after_calls += 1;
+        if (c.host_index < h.accept_from_host) {
+            _ = c.exec("SELECT 1/0", .{}) catch {};
+            return error.Rejected;
+        }
     }
 
     fn notice(ctx: ?*anyopaque, se: *const @import("server_error.zig").ServerError) void {
@@ -724,7 +753,9 @@ fn apiRound(c: *conn.Conn) !void {
     {
         var rows = try c.query("SELECT id, name FROM t", .{});
         defer rows.deinit();
-        while (try rows.next()) |_| {}
+        _ = (try rows.next()).?;
+        var rest = try rows.collect(c.gpa);
+        rest.deinit();
     }
     {
         var res = try c.simpleQuery("SELECT 1 FRM t", .{});
@@ -761,4 +792,156 @@ test "the query API under failing allocations: OutOfMemory, and nothing leaked" 
         try testing.expect(i < 1000);
     }
     try testing.expect(i > 5);
+}
+
+test "replies out of order break the connection: ReadyForQuery with no result, a second RowDescription" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        var p: Pipe = .init(testing.allocator, trust_ok ++ parsed_bound ++ ok_ready);
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        try testing.expectError(error.ProtocolViolation, c.query("SELECT 1", .{}));
+        try testing.expect(c.broken);
+        try testing.expectError(error.ConnectionBroken, c.exec("SELECT 1", .{}));
+    }
+    {
+        var p: Pipe = .init(testing.allocator, trust_ok ++ parsed_bound ++ rd_id_name ++ row_1_ann ++ rd_id_name);
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var rows = try c.query("SELECT id, name FROM t", .{});
+        defer rows.deinit();
+        _ = (try rows.next()).?;
+        try testing.expectError(error.ProtocolViolation, rows.next());
+        try testing.expect(c.broken);
+    }
+}
+
+test "credentials: the request names the host tried; null falls back to that host's password; OutOfMemory stays itself" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var h: Hooks = .{ .credentials_null = true };
+    var p: Pipe = .init(testing.allocator, msg('R', "\x00\x00\x00\x03") ++ trust_ok);
+    defer p.deinit();
+    p.fail_first = 1;
+    const hosts = [_]conn.Config.Host{ .{ .host = "127.0.0.1", .password = "p0" }, .{ .host = "127.0.0.2", .password = "p1" } };
+    var cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .database = "db", .tls = .{ .mode = .disable }, .dial = p.dialer(), .credentials = .{ .ctx = &h, .password = Hooks.password } };
+    const c = try conn.connect(testing.allocator, io, &cfg, null);
+    c.close();
+    try testing.expectEqual(@as(usize, 1), h.password_calls);
+    try testing.expectEqual(@as(usize, 1), h.last_host_index);
+    try testing.expectEqualStrings("127.0.0.2", h.req_host[0..h.req_host_len]);
+    try testing.expectEqualStrings("u", h.req_user[0..h.req_user_len]);
+    try testing.expectEqualStrings("db", h.req_database[0..h.req_database_len.?]);
+    // The hook had none: the host's own password went.
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "p\x00\x00\x00\x07p1\x00") != null);
+
+    var q: Pipe = .init(testing.allocator, trust_ok);
+    defer q.deinit();
+    h.credentials_oom = true;
+    cfg.dial = q.dialer();
+    try testing.expectError(error.OutOfMemory, conn.connect(testing.allocator, io, &cfg, null));
+}
+
+test "after_connect: a rejection after a failing query frees its error and closes that transport; Diagnostic says rejected" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var h: Hooks = .{ .accept_from_host = 1 };
+    var p: Pipe = .init(testing.allocator, trust_ok ++
+        parsed_bound ++ msg('E', "SERROR\x00VERROR\x00C22012\x00Mdivision by zero\x00\x00") ++ ok_ready ++ trust_ok);
+    defer p.deinit();
+    const hosts = [_]conn.Config.Host{ .{ .host = "127.0.0.1" }, .{ .host = "127.0.0.2" } };
+    const cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer(), .after_connect = .{ .ctx = &h, .run = Hooks.afterFailing } };
+    var d: conn.Diagnostic = .{};
+    const c = try conn.connect(testing.allocator, io, &cfg, &d);
+    try testing.expectEqual(@as(usize, 1), p.closed);
+    try testing.expectEqual(@as(?*const @import("server_error.zig").ServerError, null), c.serverError());
+    c.close();
+    try testing.expectEqual(@as(usize, 2), p.closed);
+    const got = d.attemptList();
+    try testing.expectEqual(@as(usize, 2), got.len);
+    try testing.expectEqual(conn.Diagnostic.Attempt.Verdict.rejected, got[0].outcome);
+    try testing.expectEqual(conn.Diagnostic.Attempt.Verdict.connected, got[1].outcome);
+}
+
+test "Diagnostic: a read-only server for read-write is the wrong server; an unusable socket path a failed lookup" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ro = msg('R', "\x00\x00\x00\x00") ++ msg('S', "client_encoding\x00UTF8\x00") ++
+        msg('S', "default_transaction_read_only\x00on\x00") ++ msg('S', "in_hot_standby\x00on\x00") ++
+        msg('K', "\x00\x00\x30\x39\x01\x02\x03\x04") ++ msg('Z', "I");
+    const rw = msg('R', "\x00\x00\x00\x00") ++ msg('S', "client_encoding\x00UTF8\x00") ++
+        msg('S', "default_transaction_read_only\x00off\x00") ++ msg('S', "in_hot_standby\x00off\x00") ++
+        msg('K', "\x00\x00\x30\x39\x01\x02\x03\x04") ++ msg('Z', "I");
+    var p: Pipe = .init(testing.allocator, ro ++ rw);
+    defer p.deinit();
+    const long_dir = "/" ++ @as([200]u8, @splat('d'));
+    const hosts = [_]conn.Config.Host{ .{ .host = long_dir }, .{ .host = "127.0.0.1" }, .{ .host = "127.0.0.2" } };
+    const cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer(), .target_session_attrs = .read_write };
+    var d: conn.Diagnostic = .{};
+    const c = try conn.connect(testing.allocator, io, &cfg, &d);
+    c.close();
+    const got = d.attemptList();
+    try testing.expectEqual(@as(usize, 3), got.len);
+    try testing.expectEqual(conn.Diagnostic.Attempt.Verdict.lookup_failed, got[0].outcome);
+    try testing.expectEqual(conn.Diagnostic.Attempt.Verdict.wrong_server, got[1].outcome);
+    try testing.expectEqual(conn.Diagnostic.Attempt.Verdict.connected, got[2].outcome);
+}
+
+test "Diagnostic: the failing attempt keeps its SQLSTATE and error, with and without a concurrent Io" {
+    const denied = msg('E', "SFATAL\x00VFATAL\x00C28P01\x00Mpassword authentication failed\x00\x00");
+    inline for (.{ std.Io.Limit.unlimited, std.Io.Limit.nothing }) |limit| {
+        var threaded = std.Io.Threaded.init(testing.allocator, .{ .concurrent_limit = limit });
+        defer threaded.deinit();
+        const io = threaded.io();
+        var p: Pipe = .init(testing.allocator, denied);
+        defer p.deinit();
+        const hosts = [_]conn.Config.Host{.{ .host = "127.0.0.1" }};
+        const cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer(), .connect_timeout = .fromSeconds(5) };
+        var d: conn.Diagnostic = .{};
+        try testing.expectError(error.ServerError, conn.connect(testing.allocator, io, &cfg, &d));
+        const got = d.attemptList();
+        try testing.expectEqual(@as(usize, 1), got.len);
+        try testing.expectEqual(conn.Diagnostic.Attempt.Verdict.failed, got[0].outcome);
+        try testing.expectEqualStrings("28P01", &got[0].sqlstate.?);
+        try testing.expectEqual(@as(?conn.Error, error.ServerError), got[0].err);
+    }
+}
+
+test "the startup packet: replication when set; an empty user is no user, which the protocol refuses" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok);
+    defer p.deinit();
+    const hosts = [_]conn.Config.Host{.{ .host = "127.0.0.1" }};
+    var cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .database = "db", .replication = "database", .tls = .{ .mode = .disable }, .dial = p.dialer() };
+    const c = try conn.connect(testing.allocator, io, &cfg, null);
+    c.close();
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "replication\x00database\x00") != null);
+
+    var q: Pipe = .init(testing.allocator, trust_ok);
+    defer q.deinit();
+    cfg.user = "";
+    cfg.dial = q.dialer();
+    try testing.expectError(error.InvalidArgument, conn.connect(testing.allocator, io, &cfg, null));
+    try testing.expect(std.mem.indexOf(u8, q.written.items, "user\x00") == null);
+}
+
+test "a DataRow where the command has no rows (after NoData) breaks the connection" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok ++ parsed_bound ++ msg('n', "") ++ msg('D', "\x00\x00"));
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try testing.expectError(error.ProtocolViolation, c.query("INSERT INTO t VALUES (1)", .{}));
+    try testing.expect(c.broken);
 }
