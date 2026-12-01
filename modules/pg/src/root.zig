@@ -74,6 +74,13 @@ pub const ServerError = server_error.ServerError;
 pub const Complete = query.Complete;
 /// Error and notice texts (PQresultErrorMessage's layout).
 pub const message = @import("message.zig");
+/// The client encodings: names, libpq's numbers, character lengths and
+/// validity.
+pub const encoding = @import("encoding.zig");
+pub const Encoding = encoding.Encoding;
+/// Literals, identifiers and bytea as SQL text (PQescape…), checked against
+/// the client encoding.
+pub const escape = @import("escape.zig");
 
 /// What the pinned libpq reports about itself, observed from the running
 /// library by `tools/interop.zig` (never taken from PostgreSQL's source):
@@ -105,6 +112,8 @@ test {
     _ = @import("tlsname.zig");
     _ = @import("conn.zig");
     _ = @import("query.zig");
+    _ = @import("encoding.zig");
+    _ = @import("escape.zig");
     _ = @import("message.zig");
     _ = @import("server_error.zig");
     _ = @import("fuzz_test.zig");

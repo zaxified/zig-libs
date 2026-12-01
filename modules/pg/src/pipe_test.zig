@@ -3056,3 +3056,100 @@ test "copyOut: a large ErrorResponse ends the data; a COPY response inside a bat
         try testing.expectEqual(@as(?conn.Row, null), try r.next());
     }
 }
+
+test "escaping follows the client encoding the server reports; libpq's shape stops at a NUL and keeps the reason" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const A = Answers(&.{
+        trust_ok,
+        // PQsetClientEncoding('GBK'): the server reports it with the answer.
+        msg('S', "client_encoding\x00GBK\x00") ++ msg('C', "SET\x00") ++ msg('Z', "I"),
+        // An encoding name this module does not know.
+        msg('S', "client_encoding\x00KLINGON\x00") ++ msg('C', "SET\x00") ++ msg('Z', "I"),
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    const L = conn.libpq;
+    var aw: Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+
+    // UTF8 from the startup: a cut-off character is refused before any output.
+    try testing.expectEqual(@as(?@import("encoding.zig").Encoding, .utf8), c.clientEncoding());
+    try c.escapeLiteral(&aw.writer, "Zürich's \\");
+    try testing.expectEqualStrings(" E'Zürich''s \\\\'", aw.written());
+    aw.clearRetainingCapacity();
+    try testing.expectError(error.IncompleteMultibyteCharacter, c.escapeIdentifier(&aw.writer, "ab\xc3"));
+    try testing.expectEqual(@as(usize, 0), aw.written().len);
+    try testing.expectError(error.ContainsNul, c.escapeLiteral(&aw.writer, "a\x00b"));
+    // libpq's shape: up to the NUL; a failure is null with the reason kept.
+    const cut = (try L.escapeLiteral(c, testing.allocator, "a'\x00b")).?;
+    defer testing.allocator.free(cut);
+    try testing.expectEqualStrings("'a'''", cut);
+    try testing.expectEqual(@as(?[]u8, null), try L.escapeLiteral(c, testing.allocator, "\xff"));
+    try testing.expectEqualStrings("invalid multibyte character\n", L.errorMessage(c));
+    var buf: [16]u8 = undefined;
+    var failed = false;
+    try testing.expectEqual(@as(usize, 4), try L.escapeStringConn(c, &buf, "\xe2'", &failed));
+    try testing.expect(failed);
+    try testing.expectEqualSlices(u8, "\xc0 ''\x00", buf[0..5]);
+    try testing.expectEqualStrings("incomplete multibyte character\n", L.errorMessage(c));
+    try testing.expectError(error.NoSpaceLeft, L.escapeStringConn(c, buf[0..4], "abc", null));
+    const hex = try L.escapeByteaConn(c, testing.allocator, "\x01\xab");
+    defer testing.allocator.free(hex);
+    // No standard_conforming_strings report yet: off, as libpq assumes.
+    try testing.expect(!c.standardConformingStrings());
+    try testing.expectEqualStrings("\\\\x01ab", hex);
+
+    // GBK: a trail byte 0x5c is part of its character, not a backslash.
+    try testing.expectEqual(@as(i32, 0), try L.setClientEncoding(c, "GBK"));
+    try testing.expectEqual(@as(i32, 37), L.clientEncoding(c));
+    aw.clearRetainingCapacity();
+    try c.escapeLiteral(&aw.writer, "\x81\\'");
+    try testing.expectEqualStrings("'\x81\\'''", aw.written());
+    // An encoding this module does not know: the query API refuses, libpq's
+    // shape escapes as SQL_ASCII, as libpq does.
+    try testing.expectEqual(@as(i32, 0), try L.setClientEncoding(c, "KLINGON"));
+    try testing.expectEqual(@as(?@import("encoding.zig").Encoding, null), c.clientEncoding());
+    try testing.expectError(error.UnknownClientEncoding, c.escapeLiteral(&aw.writer, "x"));
+    try testing.expectEqual(@as(i32, 0), L.clientEncoding(c));
+    const ascii = (try L.escapeIdentifier(c, testing.allocator, "\xff\"")).?;
+    defer testing.allocator.free(ascii);
+    try testing.expectEqualStrings("\"\xff\"\"\"", ascii);
+    // The names went to the server as escaped literals.
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "set client_encoding to 'GBK'\x00") != null);
+}
+
+test "encoding names and numbers as libpq's functions report them" {
+    const L = conn.libpq;
+    try testing.expectEqual(@as(i32, 6), L.charToEncoding("unicode"));
+    try testing.expectEqual(@as(i32, -1), L.charToEncoding("utf-9"));
+    try testing.expectEqual(@as(i32, 6), L.charToEncoding("UTF8\x00junk"));
+    try testing.expectEqualStrings("EUC_TW", L.encodingToChar(4));
+    try testing.expectEqualStrings("", L.encodingToChar(7));
+    try testing.expectEqual(@as(i32, -1), L.validServerEncoding("SJIS"));
+    try testing.expectEqual(@as(i32, 8), L.validServerEncoding("latin1"));
+    try testing.expectEqual(@as(i32, 0), L.validServerEncodingId(41));
+    try testing.expectEqual(@as(i32, 1), L.validServerEncodingId(0));
+    try testing.expectEqual(@as(i32, 4), L.mblen("\x84\x31", 39));
+    try testing.expectEqual(@as(i32, 1), L.mblen("\xc3", 99));
+    try testing.expectEqual(@as(i32, 1), L.mblenBounded("\xe2\x00", 6));
+    var vars = std.StringHashMap([]const u8).init(testing.allocator);
+    defer vars.deinit();
+    const Env = struct {
+        fn get(ctx: ?*anyopaque, name: []const u8) ?[]const u8 {
+            const m: *std.StringHashMap([]const u8) = @ptrCast(@alignCast(ctx.?));
+            return m.get(name);
+        }
+    };
+    var env = config.Environment.none;
+    env.ctx = &vars;
+    env.getenvFn = Env.get;
+    try testing.expectEqual(@as(i32, 0), L.env2encoding(&env));
+    try vars.put("PGCLIENTENCODING", "win1251");
+    try testing.expectEqual(@as(i32, 23), L.env2encoding(&env));
+    try vars.put("PGCLIENTENCODING", "nonsense");
+    try testing.expectEqual(@as(i32, 0), L.env2encoding(&env));
+}

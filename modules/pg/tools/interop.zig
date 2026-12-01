@@ -63,6 +63,7 @@
 const std = @import("std");
 const pg = @import("pg");
 const script = @import("query_script.zig");
+const enc = @import("enc_corpus.zig");
 const unitext = @import("unitext");
 
 const image = "docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e";
@@ -83,6 +84,9 @@ const tls_fixtures = "modules/pg/src/testdata/tls";
 const tls_verdicts = "modules/pg/src/testdata/tls_libpq.txt";
 const query_verdicts = "modules/pg/src/testdata/query_libpq.txt";
 const target_verdicts = "modules/pg/src/testdata/target_libpq.txt";
+/// SHA-256 and line count of libpq's encoding facts and escape digests (the
+/// outputs themselves are megabytes; the step compares them live).
+const encoding_verdicts = "modules/pg/src/testdata/encoding_libpq.txt";
 
 const Auth = enum {
     trust,
@@ -117,11 +121,12 @@ pub fn main(init: std.process.Init) !u8 {
     const env = init.environ_map;
 
     var capture = false;
+    var only_encodings = false;
     var args = init.minimal.args.iterate();
     _ = args.next();
     while (args.next()) |a| {
-        if (std.mem.eql(u8, a, "--capture")) capture = true else {
-            std.debug.print("interop-pg: unknown argument {s} (only --capture)\n", .{a});
+        if (std.mem.eql(u8, a, "--capture")) capture = true else if (std.mem.eql(u8, a, "--only=encodings")) only_encodings = true else {
+            std.debug.print("interop-pg: unknown argument {s} (--capture, --only=encodings)\n", .{a});
             return 2;
         }
     }
@@ -162,6 +167,10 @@ pub fn main(init: std.process.Init) !u8 {
     if (lib_version != pinned) {
         std.debug.print("FAIL: the image's libpq is {d}, the module pins {s} ({d}) — bump one of them\n", .{ lib_version, pg.libpq_version, pinned });
         return 1;
+    }
+    if (only_encodings) {
+        std.debug.print("interop-pg: step encodings and escaping\n", .{});
+        return if (try encodingStep(gpa, io, env, mount, capture)) 0 else 1;
     }
     const defaults_out = try oracle(gpa, io, env, mount, "conndefaults");
     defer gpa.free(defaults_out);
@@ -361,6 +370,9 @@ pub fn main(init: std.process.Init) !u8 {
         }
         std.debug.print("interop-pg: target_session_attrs: {d} outcomes, {d} differ\n", .{ n, mismatches });
     }
+
+    std.debug.print("interop-pg: step encodings and escaping\n", .{});
+    if (!try encodingStep(gpa, io, env, mount, capture)) bad += 1;
 
     var session_messages: usize = 0;
     for (sessions) |sess| {
@@ -2995,4 +3007,231 @@ fn interruptCheck(gpa: std.mem.Allocator, io: std.Io, info: []const u8) !struct 
         } else std.debug.print("interop-pg: canceled task: canceled at the server (57014), connection usable\n", .{});
     }
     return .{ n, bad };
+}
+
+// ── encodings and escaping ───────────────────────────────────────────────────
+
+/// Our side of `pgoracle encinfo`, line for line, through `pg.libpq`.
+fn oursEncinfo(a: std.mem.Allocator, w: *std.Io.Writer) !void {
+    const L = pg.libpq;
+    var id: i32 = -1;
+    while (id <= enc.max_encoding_id) : (id += 1) {
+        try w.print("id {d} {x} {d}\n", .{ id, L.encodingToChar(id), L.validServerEncodingId(id) });
+    }
+    for (try enc.nameCandidates(a)) |n| {
+        try w.print("name {x} {d} {d}\n", .{ n, L.charToEncoding(n), L.validServerEncoding(n) });
+    }
+    id = 0;
+    while (id <= enc.max_encoding_id) : (id += 1) {
+        if (L.encodingToChar(id).len == 0) continue;
+        for ([_][]const u8{ "mblen", "mblenb", "mblens" }) |kind| {
+            for (0..256) |b0| {
+                var vals: [256]i32 = undefined;
+                for (0..256) |b1| {
+                    var s: [6]u8 = .{ @intCast(b0), @intCast(b1), 0, 0, 0, 0 };
+                    if (!std.mem.eql(u8, kind, "mblens")) s[2..5].* = enc.mblen_tail;
+                    // libpq reads a NUL-terminated string: give it up to the NUL
+                    // and the NUL itself, which a C string always has.
+                    const z = std.mem.indexOfScalar(u8, &s, 0).?;
+                    vals[b1] = if (std.mem.eql(u8, kind, "mblen")) L.mblen(s[0 .. z + 1], id) else L.mblenBounded(s[0 .. z + 1], id);
+                }
+                try w.print("{s} {d} {d} ", .{ kind, id, b0 });
+                if (std.mem.allEqual(i32, &vals, vals[0])) {
+                    try w.print("*{d}\n", .{vals[0]});
+                } else {
+                    for (vals) |v| try w.print("{d},", .{v});
+                    try w.writeByte('\n');
+                }
+            }
+        }
+    }
+}
+
+/// The escape calls of `enc_enc.zig` through `pg.libpq` on a live
+/// connection, as pgoracle makes them through libpq.
+const OurEscaper = struct {
+    gpa: std.mem.Allocator,
+    c: *pg.conn.Conn,
+    std_on: bool = true,
+    buf: std.ArrayList(u8) = .empty,
+    msg: std.ArrayList(u8) = .empty,
+    held: ?[]u8 = null,
+
+    fn setStd(e: *OurEscaper, on: bool) !void {
+        var r = try pg.libpq.exec(e.c, if (on) "SET standard_conforming_strings = on" else "SET standard_conforming_strings = off");
+        r.deinit();
+        e.std_on = on;
+    }
+
+    fn keepMessage(e: *OurEscaper) ![]const u8 {
+        e.msg.clearRetainingCapacity();
+        try e.msg.appendSlice(e.gpa, pg.libpq.errorMessage(e.c));
+        return e.msg.items;
+    }
+
+    pub fn escape(e: *OurEscaper, func: enc.Func, input: []const u8) !enc.Outcome {
+        const L = pg.libpq;
+        switch (func) {
+            .string_std, .string_nonstd, .bytea_std, .bytea_nonstd => {
+                const want = func == .string_std or func == .bytea_std;
+                if (e.std_on != want) try e.setStd(want);
+            },
+            else => {},
+        }
+        if (e.held) |h| e.gpa.free(h);
+        e.held = null;
+        e.buf.clearRetainingCapacity();
+        switch (func) {
+            .string_std, .string_nonstd => {
+                try e.buf.resize(e.gpa, 2 * input.len + 1);
+                var failed = false;
+                const n = try L.escapeStringConn(e.c, e.buf.items, input, &failed);
+                return .{ .out = e.buf.items[0..n], .failed = failed, .message = try e.keepMessage() };
+            },
+            .literal, .identifier => {
+                const r = if (func == .literal) try L.escapeLiteral(e.c, e.gpa, input) else try L.escapeIdentifier(e.c, e.gpa, input);
+                e.held = r;
+                return .{ .out = r, .failed = r == null, .message = try e.keepMessage() };
+            },
+            .bytea_std, .bytea_nonstd => {
+                const r = try L.escapeByteaConn(e.c, e.gpa, input);
+                e.held = r;
+                return .{ .out = r, .failed = false, .message = try e.keepMessage() };
+            },
+            .unescape_bytea => {
+                const r = try L.unescapeBytea(e.gpa, input);
+                e.held = r;
+                return .{ .out = r, .failed = false, .message = "" };
+            },
+        }
+    }
+
+    fn deinit(e: *OurEscaper) void {
+        if (e.held) |h| e.gpa.free(h);
+        e.buf.deinit(e.gpa);
+        e.msg.deinit(e.gpa);
+    }
+};
+
+fn oursEscapeDigests(gpa: std.mem.Allocator, io: std.Io, dump: ?[4][]const u8, w: *std.Io.Writer) !void {
+    var server: enc.FakeServer = undefined;
+    try server.start(io);
+    defer server.finish();
+    var ci_buf: [256]u8 = undefined;
+    const info = try server.conninfo(&ci_buf);
+    var p = try pg.conninfo.parse(gpa, info);
+    defer p.deinit();
+    var r = try pg.config.resolve(gpa, &p, .none, null);
+    defer r.deinit();
+    var cfg = try pg.Config.fromResolved(gpa, &r, .none);
+    defer cfg.deinit();
+    const c = try pg.conn.connect(gpa, io, &cfg, null);
+    defer c.close();
+    var e: OurEscaper = .{ .gpa = gpa, .c = c };
+    defer e.deinit();
+    try e.setStd(true);
+    if (dump) |d| if (std.mem.eql(u8, d[0], "-")) {
+        return enc.dumpBucket(w, std.meta.stringToEnum(enc.Func, d[1]).?, std.meta.stringToEnum(enc.Part, d[2]).?, try std.fmt.parseInt(u8, d[3], 10), &e);
+    };
+    var id: i32 = 0;
+    while (id <= enc.max_encoding_id + 1) : (id += 1) {
+        const name = if (id > enc.max_encoding_id) enc.unknown_encoding else pg.libpq.encodingToChar(id);
+        if (name.len == 0) continue;
+        if (dump) |d| if (!std.mem.eql(u8, d[0], name)) continue;
+        if (try pg.libpq.setClientEncoding(c, name) != 0) {
+            try w.print("setenc {s} ERR {x}\n", .{ name, pg.libpq.errorMessage(c) });
+            continue;
+        }
+        try w.print("setenc {s} {d}\n", .{ name, pg.libpq.clientEncoding(c) });
+        var multibyte = false;
+        for (0..256) |b| {
+            if (pg.libpq.mblen(&.{ @intCast(b), 0xa1, 0 }, id) > 1) multibyte = true;
+        }
+        if (dump) |d| {
+            return enc.dumpBucket(w, std.meta.stringToEnum(enc.Func, d[1]).?, std.meta.stringToEnum(enc.Part, d[2]).?, try std.fmt.parseInt(u8, d[3], 10), &e);
+        }
+        try enc.digestAll(w, name, &enc.Func.text, multibyte, &e);
+    }
+    if (dump == null) try enc.digestAll(w, "-", &enc.Func.bytea, false, &e);
+}
+
+/// Line-by-line comparison; prints the first few differences. Returns the
+/// lines compared and the differing ones (the differing lines are kept in
+/// `diffs` when given).
+fn compareLines(a: std.mem.Allocator, label: []const u8, theirs: []const u8, ours: []const u8, diffs: ?*std.ArrayList([]const u8)) !struct { usize, usize } {
+    var tl = std.mem.splitScalar(u8, theirs, '\n');
+    var ol = std.mem.splitScalar(u8, ours, '\n');
+    var n: usize = 0;
+    var bad: usize = 0;
+    while (true) {
+        const t = tl.next();
+        const o = ol.next();
+        if (t == null and o == null) break;
+        const tt = t orelse "";
+        const oo = o orelse "";
+        if (tt.len == 0 and oo.len == 0) continue;
+        n += 1;
+        if (!std.mem.eql(u8, tt, oo)) {
+            bad += 1;
+            if (diffs) |d| try d.append(a, tt);
+            if (bad <= 12) std.debug.print("FAIL: {s}\n  libpq {s}\n  ours  {s}\n", .{ label, tt[0..@min(tt.len, 300)], oo[0..@min(oo.len, 300)] });
+        }
+    }
+    return .{ n, bad };
+}
+
+fn encodingStep(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, mount: []const u8, capture: bool) !bool {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ok = true;
+
+    const theirs_info = try oracle(a, io, env, mount, "encinfo");
+    var ours_info: std.Io.Writer.Allocating = .init(a);
+    try oursEncinfo(a, &ours_info.writer);
+    const n1, const bad1 = try compareLines(a, "encoding facts", theirs_info, ours_info.written(), null);
+    std.debug.print("interop-pg: encoding names, numbers, PQmblen: {d} lines, {d} differ\n", .{ n1, bad1 });
+    if (bad1 != 0) ok = false;
+
+    // Both sides against their own stand-in server (enc_corpus.FakeServer):
+    // PostgreSQL 19 cannot report standard_conforming_strings off or a
+    // client_encoding the client does not know.
+    const theirs_esc = try run(a, io, env, &.{ "podman", "run", "--rm", "--network", "none", "--security-opt", "label=disable", "--entrypoint", "/pgoracle", "-v", mount, image, "escape" });
+    var ours_esc: std.Io.Writer.Allocating = .init(a);
+    try oursEscapeDigests(gpa, io, null, &ours_esc.writer);
+    var diffs: std.ArrayList([]const u8) = .empty;
+    const n2, const bad2 = try compareLines(a, "escape digest", theirs_esc, ours_esc.written(), &diffs);
+    std.debug.print("interop-pg: escaping: {d} buckets, {d} differ\n", .{ n2, bad2 });
+    if (bad2 != 0) ok = false;
+    // The first few differing buckets, input by input.
+    for (diffs.items[0..@min(diffs.items.len, 4)]) |line| {
+        var f = std.mem.tokenizeScalar(u8, line, ' ');
+        const d: [4][]const u8 = .{ f.next() orelse continue, f.next() orelse continue, f.next() orelse continue, f.next() orelse continue };
+        if (std.mem.eql(u8, d[0], "setenc")) continue;
+        const t = try run(a, io, env, &.{ "podman", "run", "--rm", "--network", "none", "--security-opt", "label=disable", "--entrypoint", "/pgoracle", "-v", mount, image, "escape", d[0], d[1], d[2], d[3] });
+        var o: std.Io.Writer.Allocating = .init(a);
+        try oursEscapeDigests(gpa, io, d, &o.writer);
+        const label = try std.fmt.allocPrint(a, "escape {s} {s} {s} {s} (input out failed message)", .{ d[0], d[1], d[2], d[3] });
+        _ = try compareLines(a, label, t, o.written(), null);
+    }
+
+    var rec: std.Io.Writer.Allocating = .init(a);
+    for ([_][]const u8{ theirs_info, theirs_esc }, [_][]const u8{ "encinfo", "escape" }) |text, name| {
+        var h: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(text, &h, .{});
+        try rec.writer.print("{s} {x} {d}\n", .{ name, h, countLines(text) });
+    }
+    if (capture) {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = encoding_verdicts, .data = rec.written() });
+        std.debug.print("interop-pg: wrote {s}\n", .{encoding_verdicts});
+    } else if (std.Io.Dir.cwd().readFileAlloc(io, encoding_verdicts, a, .limited(1 << 16))) |committed| {
+        if (!std.mem.eql(u8, committed, rec.written())) {
+            std.debug.print("FAIL: {s} differs from libpq's live outputs — run with --capture and review\n", .{encoding_verdicts});
+            ok = false;
+        }
+    } else |e| {
+        std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ encoding_verdicts, @errorName(e) });
+        ok = false;
+    }
+    return ok;
 }

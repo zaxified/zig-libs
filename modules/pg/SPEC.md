@@ -450,6 +450,28 @@ path for code ported from libpq; `Conn` itself has only this API (owner, 2026-12
   timeout) ends them as `query` does. Notices, NOTIFYs and ParameterStatus during a COPY are
   taken. The replication protocol's own messages (XLogData, keepalives, status updates) are
   bytes to the caller; the module does not parse them.
+- **Escaping and encodings** (P2.3a; the field: pgx's `Identifier.Sanitize` / `QuoteString`,
+  psycopg 3's `sql.Literal` / `sql.Identifier`, which refuse a NUL). Parameters are the way to
+  put values into a statement; `Conn.escapeLiteral(w, text)` and `Conn.escapeIdentifier(w,
+  text)` are for what parameters cannot carry (identifiers in DDL, statements built as text).
+  They write PQescapeLiteral's and PQescapeIdentifier's output to a `*std.Io.Writer`: quotes
+  doubled, a literal with a backslash as ` E'…'` (backslashes doubled, a leading space so it
+  cannot join an identifier before it), which reads the same under either
+  standard_conforming_strings. The text is checked against the connection's client encoding
+  before anything is written: a multibyte character cut off by the end is
+  `IncompleteMultibyteCharacter`, bytes that are not a character `InvalidMultibyteCharacter`
+  (an invalid lead byte could swallow the quote after it on the server's side,
+  CVE-2025-1094's class), a NUL `ContainsNul` (no PostgreSQL text holds one; libpq stops there
+  instead), a client_encoding the server named that this module does not know
+  `UnknownClientEncoding` (libpq treats it as SQL_ASCII). `pg.encoding.Encoding` has the
+  client encodings with libpq's numbers, names and aliases (`fromName` folds case and drops
+  everything but letters and digits), `charLength` (PQmblen), `validChar` / `validPrefix`, and
+  `pg.escape` the functions over an explicit encoding. Where libpq is laxer than an encoding's
+  standard, this module is too, because the server's verifier is libpq's: EUC_TW and JOHAB
+  check only the trail bytes of a two-byte character, BIG5/GBK/UHC take any trail byte but NUL
+  (and never `8D 20`, the pair libpq writes in place of an invalid character), EUC_CN and EUC_KR
+  never take a 0x8E/0x8F lead, EUC_JP's SS2 takes only half-width katakana (A1–DF).
+  MULE_INTERNAL (libpq's number 7) is gone from the pinned release.
 
 **libpq's API shape** (`pg.libpq`: functions taking the `Conn` first, `libpq.getResult(c)`;
 over `query.Machine`: libpq's pqParseInput3 and PQgetResult rules, sans I/O). The calls named
@@ -468,6 +490,17 @@ in this part are `libpq.*`, except `nextNotification`, `waitNotification` and
   leaves COPY OUT, the server's CopyDone leaves COPY IN. `exec` and its kin leave a COPY as
   PQexecStart does: a COPY IN failed with "COPY terminated by new PQexec", a COPY OUT's data
   dropped, refused during COPY BOTH (`CopyInProgress`).
+- **Escaping and encodings** (P2.3a): `escapeLiteral` / `escapeIdentifier` (allocated, null
+  with the reason in `errorMessage`, as libpq), `escapeStringConn` (into the caller's buffer of
+  2 × length + 1; invalid characters still give output, the encoding's invalid pair in their
+  place, and `failed`), `escapeByteaConn` (hex form; `\\x` with standard_conforming_strings
+  off), `unescapeBytea`; all stop at a NUL as libpq does. An escape call clears the error text
+  unless a command is in flight. `mblen` / `mblenBounded`, `charToEncoding`,
+  `encodingToChar`, `validServerEncoding(Id)`, `env2encoding` (PGCLIENTENCODING through the
+  `Environment`), `clientEncoding` (an unknown name counts as SQL_ASCII, 0), and
+  `setClientEncoding` (PQexec of `set client_encoding to '…'`; the name goes in as an escaped
+  literal, where libpq pastes it as it is; "auto" is the environment's locale codeset). Before
+  the server reports standard_conforming_strings, it is off, as in libpq.
 - **A server error is a result** (`.fatal_error`, every field it sent), not a Zig error, as in
   libpq. Zig errors are for the transport and the protocol, and for arguments refused before
   any byte is buffered (an embedded NUL, too many parameters, formats that do not match the
@@ -627,7 +660,7 @@ there (0x00030002 for 3.2). `newest_version` holds that number, and the replay t
 | SCRAM skipped by the server (zgorm's class) | AuthenticationOk without the server's proof refused | "SCRAM: a wrong password, a forged server signature, or an Ok without the server's proof are refused", `pg-startup` fuzz |
 | SASLContinue without SASL, an unknown or downgraded method | refused by the startup machine | "a server that skips authentication is refused when the caller requires a method", the SASL selection table |
 | A hostile SCRAM iteration count | capped before PBKDF2 | "hostile or malformed server-first messages are refused before any PBKDF2 work" |
-| CVE-2025-1094, CVE-2025-4207 (escaping, encoding validation) | phase 2 (escaping is not done yet) | — |
+| CVE-2025-1094, CVE-2025-4207 (escaping, encoding validation) | every multibyte character checked before a literal or identifier is written; PQescapeStringConn's shape writes the encoding's invalid pair for a bad character; a GBK trail byte 0x5c/0x27 stays inside its character | "escaping follows the client encoding the server reports…", the live escape differential (64,981 buckets) |
 | CVE-2026-6477 (`lo_*`) | phase 2 (large objects) | — |
 | CVE-2022-41862 (Kerberos) | no GSS yet (the provider seam is planned) | — |
 
@@ -958,7 +991,18 @@ sessions to come.
 `tools/interop.zig`). It fails when the committed `src/gen/` tables differ from what the pinned
 libpq reports, or when the live server answers the session with a different message sequence
 than the recorded one, or when a TLS connection outcome differs from libpq's.
-`-- --capture` rewrites the tables, the transcripts and the recorded verdicts.
+`-- --capture` rewrites the tables, the transcripts and the recorded verdicts. `-- --only=encodings`
+runs only the encoding step: libpq's names, numbers and aliases (pg_char_to_encoding over the
+documented names in several spellings plus families of plausible ones), PQmblen and
+PQmblenBounded for every lead and second byte, and the escapes — every one- and two-byte
+string, three- and four-byte strings over boundary bytes and seeded random strings, through
+PQescapeStringConn (standard_conforming_strings on and off), PQescapeLiteral,
+PQescapeIdentifier, PQescapeByteaConn and PQunescapeBytea, for each of the 41 encodings and a
+name neither side knows, folded into 64,981 digests (`tools/enc_corpus.zig`); a differing
+bucket is dumped input by input. Both sides talk to a stand-in server (the corpus's
+`FakeServer`) because PostgreSQL 19 refuses standard_conforming_strings off and names only
+encodings it knows. 2026-12-01: 36,082 facts and 64,981 buckets, 0 differ
+(`src/testdata/encoding_libpq.txt` keeps the outputs' SHA-256).
 
 Mutants on the connection guards (2026-11-30, schemata): 11 ran, 10 KILLED and 1 HANG.
 - The HANG: without the 2000-byte limit, the client waits forever for the oversized
@@ -1056,8 +1100,10 @@ Recorded, not changed (each is libpq's behaviour):
   `readFileFn`;
 - the defaults are libpq's (`prefer`, any method): a hardened configuration is `verify-full`,
   `require_auth=scram-sha-256`, `channel_binding=require`;
-- ParameterStatus is trusted for display only; escaping (phase 2) must not rely on a server's
-  `client_encoding` or `standard_conforming_strings` unchecked (CVE-2025-1094's class);
+- escaping follows the `client_encoding` and `standard_conforming_strings` the server reports,
+  as libpq's does: a server that lies about them can make an escaped string mean something
+  else, but such a server already runs whatever it likes; a name this module does not know
+  stops the query API's escaping (`UnknownClientEncoding`) instead of guessing;
 - `target_session_attrs` trusts the server's word, and a cancel dropped by a man-in-the-middle looks
   like one that arrived.
 
@@ -1190,7 +1236,6 @@ Planned, in this order (phase 1 aims at grade 3):
   - ctgrind on SCRAM.
 - **Phase 2 (grade 2):**
   - single-row and chunked results, COPY in/out/both, replication connections, large objects;
-  - escaping over every client encoding;
   - client-side password encryption;
   - OAuth bearer authentication;
   - the TLS key log, protocol trace;

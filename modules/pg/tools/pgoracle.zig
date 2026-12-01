@@ -36,12 +36,25 @@
 //!                                 (the host it settled on) or `ERR`
 //!     pgoracle exec <file>        a query script (`query_script.zig`) through libpq, one
 //!                                 summary line per operation
+//!     pgoracle encinfo            encoding facts: `id <n> <name hex> <valid server id>` for
+//!                                 pg_encoding_to_char/pg_valid_server_encoding_id over
+//!                                 -1..max, `name <hex> <id> <valid server>` for every
+//!                                 name candidate of `enc_corpus.zig` (pg_char_to_encoding,
+//!                                 pg_valid_server_encoding), and `mblen`/`mblenb`/`mblens`
+//!                                 lines with PQmblen / PQmblenBounded per encoding, lead
+//!                                 and second byte (`enc_corpus.zig`)
+//!     pgoracle escape [<enc> <func> <part> <lead>]
+//!                                 the escape digests of `enc_corpus.zig` for every
+//!                                 client encoding (and an unknown one), against the
+//!                                 corpus's stand-in server, or with the optional
+//!                                 arguments one bucket input by input
 //!     pgoracle exports [path]     the defined global functions and objects in libpq's
 //!                                 dynamic symbol table, sorted (default path: the
 //!                                 Debian location of libpq.so.5)
 
 const std = @import("std");
 const script = @import("query_script.zig");
+const corpus = @import("enc_corpus.zig");
 
 const default_libpq = "/usr/lib/x86_64-linux-gnu/libpq.so.5";
 
@@ -209,6 +222,12 @@ pub fn main(init: std.process.Init) !u8 {
                     try out.print("OK\t{s}\n", .{if (port(conn)) |p| std.mem.span(p) else ""});
                 } else try out.writeAll("ERR\n");
             }
+        } else if (std.mem.eql(u8, cmd, "encinfo")) {
+            try encInfo(init.gpa, &lib, out);
+        } else if (std.mem.eql(u8, cmd, "escape")) {
+            var dump: ?[4][]const u8 = null;
+            if (args.next()) |e| dump = .{ e, args.next() orelse return usage(), args.next() orelse return usage(), args.next() orelse return usage() };
+            try escapeDigests(io, init.gpa, &lib, dump, out);
         } else if (std.mem.eql(u8, cmd, "exec")) {
             const path = args.next() orelse return usage();
             try execScript(io, init.gpa, &lib, path, out);
@@ -254,7 +273,7 @@ fn field(out: *std.Io.Writer, s: ?[*:0]const u8) !void {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: pgoracle version | conndefaults | conninfo <file> | effective <file> | connect <file> | env | exports [path]\n", .{});
+    std.debug.print("usage: pgoracle version | conndefaults | conninfo <file> | effective <file> | connect <file> | env | exports [path] | encinfo | escape [enc func part lead]\n", .{});
     return 2;
 }
 
@@ -673,4 +692,192 @@ fn paramArrays(a: std.mem.Allocator, values: []const ?[]u8, formats: []const u16
         break :blk f.ptr;
     };
     return .{ vals.ptr, lens.ptr, fmts };
+}
+
+fn encInfo(gpa: std.mem.Allocator, lib: *std.DynLib, out: *std.Io.Writer) !void {
+    const to_char = lib.lookup(*const fn (c_int) callconv(.c) [*:0]const u8, "pg_encoding_to_char") orelse return error.Missing;
+    const to_enc = lib.lookup(*const fn ([*:0]const u8) callconv(.c) c_int, "pg_char_to_encoding") orelse return error.Missing;
+    const valid_id = lib.lookup(*const fn (c_int) callconv(.c) c_int, "pg_valid_server_encoding_id") orelse return error.Missing;
+    const valid = lib.lookup(*const fn ([*:0]const u8) callconv(.c) c_int, "pg_valid_server_encoding") orelse return error.Missing;
+    const mblen = lib.lookup(*const fn ([*:0]const u8, c_int) callconv(.c) c_int, "PQmblen") orelse return error.Missing;
+    const bounded = lib.lookup(*const fn ([*:0]const u8, c_int) callconv(.c) c_int, "PQmblenBounded") orelse return error.Missing;
+    var id: c_int = -1;
+    while (id <= corpus.max_encoding_id) : (id += 1) {
+        try out.print("id {d} {x} {d}\n", .{ id, std.mem.span(to_char(id)), valid_id(id) });
+    }
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    for (try corpus.nameCandidates(arena.allocator())) |n| {
+        const raw = try arena.allocator().dupeSentinel(u8, n, 0);
+        try out.print("name {x} {d} {d}\n", .{ n, to_enc(raw.ptr), valid(raw.ptr) });
+    }
+    id = 0;
+    while (id <= corpus.max_encoding_id) : (id += 1) {
+        if (std.mem.span(to_char(id)).len == 0) continue;
+        for ([_][]const u8{ "mblen", "mblenb", "mblens" }) |kind| {
+            for (0..256) |b0| {
+                var vals: [256]c_int = undefined;
+                for (0..256) |b1| {
+                    var s: [6]u8 = .{ @intCast(b0), @intCast(b1), 0, 0, 0, 0 };
+                    if (!std.mem.eql(u8, kind, "mblens")) s[2..5].* = corpus.mblen_tail;
+                    const p: [*:0]const u8 = @ptrCast(&s);
+                    vals[b1] = if (std.mem.eql(u8, kind, "mblen")) mblen(p, id) else bounded(p, id);
+                }
+                try out.print("{s} {d} {d} ", .{ kind, id, b0 });
+                if (std.mem.allEqual(c_int, &vals, vals[0])) {
+                    try out.print("*{d}\n", .{vals[0]});
+                } else {
+                    for (vals) |v| try out.print("{d},", .{v});
+                    try out.writeByte('\n');
+                }
+            }
+        }
+    }
+}
+
+const Escaper = struct {
+    gpa: std.mem.Allocator,
+    conn: *anyopaque,
+    string_conn: *const fn (*anyopaque, [*]u8, [*]const u8, usize, *c_int) callconv(.c) usize,
+    literal: *const fn (*anyopaque, [*]const u8, usize) callconv(.c) ?[*:0]u8,
+    identifier: *const fn (*anyopaque, [*]const u8, usize) callconv(.c) ?[*:0]u8,
+    bytea_conn: *const fn (*anyopaque, [*]const u8, usize, *usize) callconv(.c) ?[*]u8,
+    unescape: *const fn ([*:0]const u8, *usize) callconv(.c) ?[*]u8,
+    freemem: *const fn (?*anyopaque) callconv(.c) void,
+    errmsg: *const fn (*anyopaque) callconv(.c) [*:0]const u8,
+    /// Which standard_conforming_strings the connection has now.
+    std_on: bool = true,
+    set_std: *const fn (*Escaper, bool) anyerror!void,
+    buf: std.ArrayList(u8) = .empty,
+    msg: std.ArrayList(u8) = .empty,
+
+    fn keepMessage(e: *Escaper) ![]const u8 {
+        e.msg.clearRetainingCapacity();
+        try e.msg.appendSlice(e.gpa, std.mem.span(e.errmsg(e.conn)));
+        return e.msg.items;
+    }
+
+    pub fn escape(e: *Escaper, func: corpus.Func, input: []const u8) !corpus.Outcome {
+        switch (func) {
+            .string_std, .string_nonstd, .bytea_std, .bytea_nonstd => {
+                const want = func == .string_std or func == .bytea_std;
+                if (e.std_on != want) try e.set_std(e, want);
+            },
+            else => {},
+        }
+        e.buf.clearRetainingCapacity();
+        switch (func) {
+            .string_std, .string_nonstd => {
+                try e.buf.resize(e.gpa, 2 * input.len + 1);
+                var err: c_int = 0;
+                const n = e.string_conn(e.conn, e.buf.items.ptr, input.ptr, input.len, &err);
+                return .{ .out = e.buf.items[0..n], .failed = err != 0, .message = try e.keepMessage() };
+            },
+            .literal, .identifier => {
+                const r = (if (func == .literal) e.literal else e.identifier)(e.conn, input.ptr, input.len);
+                if (r) |p| {
+                    defer e.freemem(p);
+                    try e.buf.appendSlice(e.gpa, std.mem.span(p));
+                    return .{ .out = e.buf.items, .failed = false, .message = try e.keepMessage() };
+                }
+                return .{ .out = null, .failed = true, .message = try e.keepMessage() };
+            },
+            .bytea_std, .bytea_nonstd => {
+                var len: usize = 0;
+                const r = e.bytea_conn(e.conn, input.ptr, input.len, &len) orelse
+                    return .{ .out = null, .failed = true, .message = try e.keepMessage() };
+                defer e.freemem(r);
+                // to_length counts the terminating zero.
+                try e.buf.appendSlice(e.gpa, r[0 .. len - 1]);
+                return .{ .out = e.buf.items, .failed = false, .message = try e.keepMessage() };
+            },
+            .unescape_bytea => {
+                const z = try e.gpa.dupeSentinel(u8, input, 0);
+                defer e.gpa.free(z);
+                var len: usize = 0;
+                const r = e.unescape(z.ptr, &len) orelse return .{ .out = null, .failed = true, .message = "" };
+                defer e.freemem(r);
+                try e.buf.appendSlice(e.gpa, r[0..len]);
+                return .{ .out = e.buf.items, .failed = false, .message = "" };
+            },
+        }
+    }
+};
+
+fn escapeDigests(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, dump: ?[4][]const u8, out: *std.Io.Writer) !void {
+    const l = try Lq.load(lib);
+    const to_char = lib.lookup(*const fn (c_int) callconv(.c) [*:0]const u8, "pg_encoding_to_char") orelse return error.Missing;
+    const mblen = lib.lookup(*const fn ([*:0]const u8, c_int) callconv(.c) c_int, "PQmblen") orelse return error.Missing;
+    const set_enc = lib.lookup(*const fn (*anyopaque, [*:0]const u8) callconv(.c) c_int, "PQsetClientEncoding") orelse return error.Missing;
+    const client_enc = lib.lookup(*const fn (*anyopaque) callconv(.c) c_int, "PQclientEncoding") orelse return error.Missing;
+    var server: corpus.FakeServer = undefined;
+    try server.start(io);
+    defer server.finish();
+    var ci_buf: [256]u8 = undefined;
+    const ci = try server.conninfo(&ci_buf);
+    const z = try gpa.dupeSentinel(u8, ci, 0);
+    defer gpa.free(z);
+    const conn = l.connectdb(z.ptr) orelse return error.ConnectFailed;
+    defer l.finish(conn);
+    if (l.status(conn) != 0) {
+        std.debug.print("pgoracle: connect: {s}\n", .{if (l.errmsg(conn)) |m| std.mem.span(m) else ""});
+        return error.ConnectFailed;
+    }
+    const S = struct {
+        var lq: Lq = undefined;
+        fn setStd(e: *Escaper, on: bool) anyerror!void {
+            const r = lq.exec(@ptrCast(e.conn), if (on) "SET standard_conforming_strings = on" else "SET standard_conforming_strings = off");
+            defer lq.clear(r);
+            e.std_on = on;
+        }
+    };
+    S.lq = l;
+    var e: Escaper = .{
+        .gpa = gpa,
+        .conn = @ptrCast(conn),
+        .string_conn = lib.lookup(@FieldType(Escaper, "string_conn"), "PQescapeStringConn") orelse return error.Missing,
+        .literal = lib.lookup(@FieldType(Escaper, "literal"), "PQescapeLiteral") orelse return error.Missing,
+        .identifier = lib.lookup(@FieldType(Escaper, "identifier"), "PQescapeIdentifier") orelse return error.Missing,
+        .bytea_conn = lib.lookup(@FieldType(Escaper, "bytea_conn"), "PQescapeByteaConn") orelse return error.Missing,
+        .unescape = lib.lookup(@FieldType(Escaper, "unescape"), "PQunescapeBytea") orelse return error.Missing,
+        .freemem = lib.lookup(@FieldType(Escaper, "freemem"), "PQfreemem") orelse return error.Missing,
+        .errmsg = lib.lookup(@FieldType(Escaper, "errmsg"), "PQerrorMessage") orelse return error.Missing,
+        .set_std = S.setStd,
+    };
+    defer e.buf.deinit(gpa);
+    defer e.msg.deinit(gpa);
+    try e.set_std(&e, true);
+    if (dump) |d| if (std.mem.eql(u8, d[0], "-")) {
+        const func = std.meta.stringToEnum(corpus.Func, d[1]) orelse return error.BadArgs;
+        const part = std.meta.stringToEnum(corpus.Part, d[2]) orelse return error.BadArgs;
+        return corpus.dumpBucket(out, func, part, try std.fmt.parseInt(u8, d[3], 10), &e);
+    };
+    var id: c_int = 0;
+    while (id <= corpus.max_encoding_id + 1) : (id += 1) {
+        // The last pass sets a name libpq does not know.
+        const name: [:0]const u8 = if (id > corpus.max_encoding_id) corpus.unknown_encoding else std.mem.span(to_char(id));
+        if (name.len == 0) continue;
+        if (dump) |d| if (!std.mem.eql(u8, d[0], name)) continue;
+        if (set_enc(@ptrCast(conn), name.ptr) != 0) {
+            try out.print("setenc {s} ERR {x}\n", .{ name, std.mem.span(e.errmsg(e.conn)) });
+            continue;
+        }
+        try out.print("setenc {s} {d}\n", .{ name, client_enc(@ptrCast(conn)) });
+        var multibyte = false;
+        for (0..256) |b| {
+            const s: [3]u8 = .{ @intCast(b), 0xa1, 0 };
+            if (mblen(@ptrCast(&s), id) > 1) multibyte = true;
+        }
+        if (dump) |d| {
+            const func = std.meta.stringToEnum(corpus.Func, d[1]) orelse return error.BadArgs;
+            const part = std.meta.stringToEnum(corpus.Part, d[2]) orelse return error.BadArgs;
+            if (std.mem.eql(u8, d[3], "all")) {
+                const lo, const hi = corpus.leads(part);
+                for (lo..hi) |lead| try corpus.dumpBucket(out, func, part, @intCast(lead), &e);
+            } else try corpus.dumpBucket(out, func, part, try std.fmt.parseInt(u8, d[3], 10), &e);
+            return;
+        }
+        try corpus.digestAll(out, name, &corpus.Func.text, multibyte, &e);
+    }
+    if (dump == null) try corpus.digestAll(out, "-", &corpus.Func.bytea, false, &e);
 }

@@ -531,7 +531,7 @@ fn requireAuth(v: ?[]const u8, dg: *Diagnostic) Error!startup.Methods {
 /// client_encoding=auto: the locale's codeset (LC_ALL, LC_CTYPE, LANG), as a
 /// program that called setlocale(LC_ALL, "") sees it. UTF-8 locales give UTF8;
 /// anything else is treated as the C locale, SQL_ASCII (other codesets: Backlog).
-fn localeEncoding(env: *const Environment) []const u8 {
+pub fn localeEncoding(env: *const Environment) []const u8 {
     const loc = nonEmpty(env.getenv("LC_ALL")) orelse nonEmpty(env.getenv("LC_CTYPE")) orelse nonEmpty(env.getenv("LANG")) orelse return "SQL_ASCII";
     const dot = std.mem.indexOfScalar(u8, loc, '.') orelse return "SQL_ASCII";
     var codeset = loc[dot + 1 ..];

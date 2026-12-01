@@ -5,6 +5,19 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **ADDITIVE (P2.3a):** escaping and client encodings. `Conn.escapeLiteral` /
+  `Conn.escapeIdentifier` write PQescapeLiteral's / PQescapeIdentifier's output to a
+  `std.Io.Writer`, after checking the text against the client encoding
+  (`IncompleteMultibyteCharacter`, `InvalidMultibyteCharacter`, `ContainsNul`,
+  `UnknownClientEncoding`); `Conn.clientEncoding`, `Conn.standardConformingStrings`.
+  `pg.encoding.Encoding` (libpq's numbers, names and aliases, character lengths, validity) and
+  `pg.escape` (literal, identifier, PQescapeStringConn's body, bytea both ways). libpq's shape:
+  `libpq.escapeLiteral/escapeIdentifier/escapeStringConn/escapeByteaConn/unescapeBytea`,
+  `mblen/mblenBounded`, `charToEncoding/encodingToChar/validServerEncoding(Id)`,
+  `env2encoding`, `clientEncoding`, `setClientEncoding`. Live differential against libpq
+  (`interop-pg -- --only=encodings`): 36,082 encoding facts and 64,981 escape digests over all
+  41 encodings, 0 differ.
+
 - **2026-12-01** — Verification (P2.2): delta mutation run over COPY, 174 killed and 37 equivalent or
   unobservable of 211, 0 open; card cumulative 2268/2523. FIXES found by it: `CopyOut.reader()`
   now has a buffer (buffered reads asserted before); a second `CopyBoth.finish` says

@@ -77,6 +77,8 @@ const scram = @import("scram.zig");
 const pgq = @import("query.zig");
 const message = @import("message.zig");
 const ServerError = @import("server_error.zig").ServerError;
+const encoding = @import("encoding.zig");
+const escape = @import("escape.zig");
 
 const net = std.Io.net;
 const Reader = std.Io.Reader;
@@ -1328,6 +1330,47 @@ pub const Conn = struct {
 
     pub fn parameter(c: *const Conn, name: []const u8) ?[]const u8 {
         return c.parameters.get(name);
+    }
+
+    /// The client encoding the server reported (client_encoding), SQL_ASCII
+    /// before any report as in libpq; null when the server named one this
+    /// module does not know, and then nothing is escaped.
+    pub fn clientEncoding(c: *const Conn) ?encoding.Encoding {
+        return encoding.Encoding.fromName(c.parameter("client_encoding") orelse return .sql_ascii);
+    }
+
+    /// Whether the server reported standard_conforming_strings on (libpq's
+    /// default before a report: off).
+    pub fn standardConformingStrings(c: *const Conn) bool {
+        const v = c.parameter("standard_conforming_strings") orelse return false;
+        return std.mem.eql(u8, v, "on");
+    }
+
+    pub const EscapeError = escape.Error || Writer.Error || error{
+        /// The text holds a NUL byte, which no PostgreSQL text can.
+        ContainsNul,
+        /// The server reported a client_encoding this module does not know.
+        UnknownClientEncoding,
+    };
+
+    /// Writes `text` as an SQL string literal in the connection's client
+    /// encoding, quotes included (`'it''s'`, ` E'a\\b'` with a backslash;
+    /// PQescapeLiteral's output). Prefer a parameter: this is for statements
+    /// that must be built as text. Invalid or cut-off multibyte characters
+    /// are refused before anything is written.
+    pub fn escapeLiteral(c: *const Conn, w: *Writer, text: []const u8) EscapeError!void {
+        try escape.literal(w, try c.escapeEncoding(text), text);
+    }
+
+    /// Writes `text` as a quoted SQL identifier (`"My ""Table"""`,
+    /// PQescapeIdentifier's output), checked like `escapeLiteral`.
+    pub fn escapeIdentifier(c: *const Conn, w: *Writer, text: []const u8) EscapeError!void {
+        try escape.identifier(w, try c.escapeEncoding(text), text);
+    }
+
+    fn escapeEncoding(c: *const Conn, text: []const u8) EscapeError!encoding.Encoding {
+        if (std.mem.indexOfScalar(u8, text, 0) != null) return error.ContainsNul;
+        return c.clientEncoding() orelse error.UnknownClientEncoding;
     }
 
     pub fn cancelKey(c: *const Conn) []const u8 {
@@ -2739,6 +2782,152 @@ pub const libpq = struct {
     /// those are this module's Zig errors.
     pub fn errorMessage(c: *const Conn) []const u8 {
         return c.m.conn_error.items;
+    }
+
+    /// PQclientEncoding: libpq's number for the client encoding the server
+    /// reported; a name libpq does not know counts as SQL_ASCII (0), as it
+    /// does in libpq.
+    pub fn clientEncoding(c: *const Conn) i32 {
+        return if (c.clientEncoding()) |e| e.id() else 0;
+    }
+
+    /// PQsetClientEncoding: `SET client_encoding` through `exec`; 0 when the
+    /// server accepted it, -1 when not (its error is in `errorMessage`).
+    /// The encoding takes effect when the server reports it. "auto" is the
+    /// connection environment's locale codeset (UTF8, else SQL_ASCII), as
+    /// for the `client_encoding=auto` option. Unlike libpq, the name goes in
+    /// as an escaped literal, so a name with a quote cannot add SQL.
+    pub fn setClientEncoding(c: *Conn, name: []const u8) QueryError!i32 {
+        const n = if (std.mem.eql(u8, name, "auto")) config.localeEncoding(&c.cfg.env) else name;
+        var aw: Writer.Allocating = .init(c.gpa);
+        defer aw.deinit();
+        aw.writer.writeAll("set client_encoding to ") catch return error.OutOfMemory;
+        escape.literal(&aw.writer, .sql_ascii, n) catch return error.OutOfMemory;
+        var r = try exec(c, aw.written());
+        defer r.deinit();
+        return if (r.status == .command_ok) 0 else -1;
+    }
+
+    /// The start of an escape call, as libpq's: the error text of the last
+    /// command is cleared unless a command is still in flight.
+    fn escapeStart(c: *Conn) void {
+        if (c.m.queued() == 0) c.m.conn_error.clearRetainingCapacity();
+    }
+
+    fn escapeFailed(c: *Conn, e: escape.Error) Allocator.Error!void {
+        try c.m.conn_error.appendSlice(c.gpa, escape.message(e));
+        try c.m.conn_error.append(c.gpa, '\n');
+    }
+
+    /// PQescapeLiteral: `s` up to its first NUL as a quoted literal, owned
+    /// by the caller; null when it is not valid text in the client encoding
+    /// (the reason in `errorMessage`). An unknown client encoding counts as
+    /// SQL_ASCII here, as in libpq.
+    pub fn escapeLiteral(c: *Conn, gpa: Allocator, s: []const u8) Allocator.Error!?[]u8 {
+        return escapeQuoted(c, gpa, s, .literal);
+    }
+
+    /// PQescapeIdentifier, as `escapeLiteral`.
+    pub fn escapeIdentifier(c: *Conn, gpa: Allocator, s: []const u8) Allocator.Error!?[]u8 {
+        return escapeQuoted(c, gpa, s, .identifier);
+    }
+
+    fn escapeQuoted(c: *Conn, gpa: Allocator, s: []const u8, kind: enum { literal, identifier }) Allocator.Error!?[]u8 {
+        escapeStart(c);
+        const text = untilNul(s);
+        var aw: Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        const enc = c.clientEncoding() orelse .sql_ascii;
+        (switch (kind) {
+            .literal => escape.literal(&aw.writer, enc, text),
+            .identifier => escape.identifier(&aw.writer, enc, text),
+        }) catch |e| switch (e) {
+            error.WriteFailed => return error.OutOfMemory,
+            else => |x| {
+                try escapeFailed(c, x);
+                return null;
+            },
+        };
+        return try aw.toOwnedSlice();
+    }
+
+    /// PQescapeStringConn: `from` up to its first NUL, quotes (and with
+    /// standard_conforming_strings off, backslashes) doubled, into `to`,
+    /// which must hold 2 × that length + 1 bytes (`error.NoSpaceLeft`
+    /// otherwise; libpq leaves it undefined). Returns the bytes written,
+    /// without libpq's terminating zero, which is written after them. An
+    /// invalid character still gives output (the server refuses it);
+    /// `failed` then says so and `errorMessage` why.
+    pub fn escapeStringConn(c: *Conn, to: []u8, from: []const u8, failed: ?*bool) error{ NoSpaceLeft, OutOfMemory }!usize {
+        escapeStart(c);
+        const text = untilNul(from);
+        if (to.len < 2 * text.len + 1) return error.NoSpaceLeft;
+        var w: Writer = .fixed(to);
+        const problem = escape.string(&w, c.clientEncoding() orelse .sql_ascii, c.standardConformingStrings(), text) catch unreachable;
+        if (failed) |f| f.* = problem != null;
+        if (problem) |e| try escapeFailed(c, e);
+        to[w.end] = 0;
+        return w.end;
+    }
+
+    /// PQescapeByteaConn: `from` in bytea's hex text form, owned by the
+    /// caller (libpq's length counts a terminating zero; this slice has none).
+    pub fn escapeByteaConn(c: *Conn, gpa: Allocator, from: []const u8) Allocator.Error![]u8 {
+        escapeStart(c);
+        var aw: Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        escape.bytea(&aw.writer, c.standardConformingStrings(), from) catch return error.OutOfMemory;
+        return try aw.toOwnedSlice();
+    }
+
+    /// PQunescapeBytea: bytea's text form (up to a NUL) back to bytes.
+    pub const unescapeBytea = escape.unescapeBytea;
+
+    /// PQmblen: the length of the character at `s[0]` in the encoding
+    /// numbered `enc` (an unknown number counts as SQL_ASCII). `s` holds
+    /// the character's bytes as far as they go (GB18030 looks at two).
+    pub fn mblen(s: []const u8, enc: i32) i32 {
+        return (encoding.Encoding.fromId(enc) orelse encoding.Encoding.sql_ascii).charLength(s);
+    }
+
+    /// PQmblenBounded: `mblen`, but not past the first NUL.
+    pub fn mblenBounded(s: []const u8, enc: i32) i32 {
+        return @intCast((encoding.Encoding.fromId(enc) orelse encoding.Encoding.sql_ascii).charLengthBounded(s));
+    }
+
+    /// pg_char_to_encoding: -1 for an unknown name.
+    pub fn charToEncoding(name: []const u8) i32 {
+        return if (encoding.Encoding.fromName(untilNul(name))) |e| e.id() else -1;
+    }
+
+    /// pg_encoding_to_char: "" for an unknown number.
+    pub fn encodingToChar(enc: i32) []const u8 {
+        return if (encoding.Encoding.fromId(enc)) |e| e.name() else "";
+    }
+
+    /// pg_valid_server_encoding: the number, or -1 for an unknown name or a
+    /// client-only encoding.
+    pub fn validServerEncoding(name: []const u8) i32 {
+        const e = encoding.Encoding.fromName(untilNul(name)) orelse return -1;
+        return if (e.isServerEncoding()) e.id() else -1;
+    }
+
+    /// pg_valid_server_encoding_id: 1 or 0.
+    pub fn validServerEncodingId(enc: i32) i32 {
+        const e = encoding.Encoding.fromId(enc) orelse return 0;
+        return @intFromBool(e.isServerEncoding());
+    }
+
+    /// PQenv2encoding: PGCLIENTENCODING's encoding, SQL_ASCII (0) when it
+    /// is unset or unknown.
+    pub fn env2encoding(env: *const config.Environment) i32 {
+        const v = env.getenvFn(env.ctx, "PGCLIENTENCODING") orelse return 0;
+        if (v.len == 0) return 0;
+        return if (encoding.Encoding.fromName(v)) |e| e.id() else 0;
+    }
+
+    fn untilNul(s: []const u8) []const u8 {
+        return s[0 .. std.mem.indexOfScalar(u8, s, 0) orelse s.len];
     }
 
     /// PQsetErrorVerbosity: for the results that arrive from now on; the
