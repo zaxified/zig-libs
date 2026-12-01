@@ -2640,7 +2640,99 @@ fn apiCheck(gpa: std.mem.Allocator, io: std.Io, info: []const u8) !struct { usiz
         };
         Pair.check("batch", t.written(), o.written(), &n, &bad);
     }
+    // Every case again in the other exec modes (a cached one twice: the
+    // miss that prepares, the hit that binds only), against the same
+    // libpq-shaped result.
+    for (api_cases) |case| {
+        var t: std.Io.Writer.Allocating = .init(a);
+        try apiCaseLibpq(a, c, case, &t.writer);
+        const modes = [_]struct { pg.Config.ExecMode, usize }{ .{ .describe_exec, 1 }, .{ .cache_describe, 2 }, .{ .cache_statement, 2 }, .{ .simple, 1 } };
+        for (modes) |m| {
+            if (m[0] == .simple and (case.values.len != 0 or case.result_formats.len != 0)) continue;
+            for (0..m[1]) |_| {
+                var o: std.Io.Writer.Allocating = .init(a);
+                try apiCaseMode(a, c, case, m[0], &o.writer);
+                const label = try std.fmt.allocPrint(a, "{t}: {s}", .{ m[0], case.sql });
+                Pair.check(label, t.written(), o.written(), &n, &bad);
+            }
+        }
+    }
+    // A prepared statement: its description and a run, against PQprepare /
+    // PQdescribePrepared / PQexecPrepared.
+    {
+        const sql = "SELECT $1::int + 1 AS a, $2::text AS b";
+        const values: []const ?[]const u8 = &.{ "41", "x" };
+        var t: std.Io.Writer.Allocating = .init(a);
+        var pr = try pg.libpq.prepare(c, "pgq_api_prepared", sql, &.{});
+        pr.deinit();
+        var d = try pg.libpq.describePrepared(c, "pgq_api_prepared");
+        try canonDescription(&t.writer, d.param_types, d.fields);
+        d.deinit();
+        var e = try pg.libpq.execPrepared(c, "pgq_api_prepared", .{ .values = values });
+        try canonResult(a, &t.writer, &e);
+        e.deinit();
+        var o: std.Io.Writer.Allocating = .init(a);
+        var st = try c.prepare(sql, .{});
+        defer st.deinit();
+        try canonDescription(&o.writer, st.paramTypes(), st.columns());
+        {
+            var rows = try st.query(.{ .values = values });
+            defer rows.deinit();
+            try canonRows(a, &o.writer, c, &rows);
+        }
+        try st.close(.{});
+        Pair.check("prepare", t.written(), o.written(), &n, &bad);
+    }
+    // A changed plan: libpq's prepared statement and the cached one both
+    // get 0A000; the cache prepares again on the next call.
+    {
+        _ = try c.exec("CREATE TEMP TABLE pgq_plan_a (a int)", .{});
+        _ = try c.exec("CREATE TEMP TABLE pgq_plan_b (a int)", .{});
+        var t: std.Io.Writer.Allocating = .init(a);
+        var pr = try pg.libpq.prepare(c, "pgq_plan", "SELECT * FROM pgq_plan_a", &.{});
+        pr.deinit();
+        _ = try c.exec("ALTER TABLE pgq_plan_a ADD b int", .{});
+        var e = try pg.libpq.execPrepared(c, "pgq_plan", .{});
+        try canonResult(a, &t.writer, &e);
+        e.deinit();
+        var o: std.Io.Writer.Allocating = .init(a);
+        _ = try c.exec("SELECT * FROM pgq_plan_b", .{ .mode = .cache_statement });
+        _ = try c.exec("ALTER TABLE pgq_plan_b ADD b int", .{});
+        if (c.exec("SELECT * FROM pgq_plan_b", .{ .mode = .cache_statement })) |_| {
+            try o.writer.writeAll("no error\n");
+        } else |err| switch (err) {
+            error.ServerError => try canonServerError(a, &o.writer, c.serverError().?),
+            else => return err,
+        }
+        const plan_a = try std.mem.replaceOwned(u8, a, t.written(), "pgq_plan_a", "pgq_plan_b");
+        Pair.check("changed plan (0A000)", plan_a, o.written(), &n, &bad);
+        var rows = try c.query("SELECT * FROM pgq_plan_b", .{ .mode = .cache_statement });
+        const cols = rows.columns().len;
+        rows.deinit();
+        n += 1;
+        if (cols != 2) {
+            bad += 1;
+            std.debug.print("FAIL: api changed plan: prepared again with {d} columns, want 2\n", .{cols});
+        }
+    }
     return .{ n, bad };
+}
+
+fn canonDescription(w: *std.Io.Writer, params: []const u32, fields: []const pg.query.Field) !void {
+    try w.writeAll("PARAMS");
+    for (params) |oid| try w.print(" {d}", .{oid});
+    try w.writeAll("\nFIELDS");
+    for (fields) |f| try w.print(" {s}:{d}:{d}:{d}:{d}:{t}", .{ f.name, f.type_oid, f.type_size, f.type_modifier, f.table_oid, f.format });
+    try w.writeAll("\n");
+}
+
+fn apiCaseMode(a: std.mem.Allocator, c: *pg.conn.Conn, case: ApiCase, mode: pg.Config.ExecMode, w: *std.Io.Writer) !void {
+    var rows = c.query(case.sql, .{ .values = case.values, .result_formats = case.result_formats, .mode = mode }) catch |e| switch (e) {
+        error.ServerError => return canonServerError(a, w, c.serverError().?),
+        else => return e,
+    };
+    defer rows.deinit();
+    try canonRows(a, w, c, &rows);
 }
 
 /// A call's timeout and a canceled task against the real server: the
