@@ -2456,3 +2456,20 @@ test "libpq COPY BOTH: putCopyEnd leaves COPY OUT, the server's CopyDone ends it
     defer r.deinit();
     try testing.expectEqualStrings("START_REPLICATION", r.command_status);
 }
+
+test "a result set where a COPY's end belongs breaks the connection" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    inline for (.{ rd_id_name ++ row_1_ann ++ msg('C', "COPY 1\x00"), rd_id_name ++ msg('C', "COPY 1\x00") }) |tail| {
+        const A = Answers(&.{ trust_ok, copy_out_2 ++ msg('c', "") ++ tail ++ ok_ready });
+        var p = A.pipe();
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var cp = try c.copyOut("COPY t TO STDOUT", .{});
+        defer cp.deinit();
+        try testing.expectError(error.ProtocolViolation, cp.finish());
+        try testing.expect(c.broken);
+    }
+}

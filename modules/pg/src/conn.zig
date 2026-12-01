@@ -306,7 +306,11 @@ pub const Rows = struct {
     fn begin(r: *Rows) ReplyError!void {
         while (true) switch (try r.c.pump()) {
             .columns => |rd| return r.setColumns(rd),
-            .row => unreachable, // streamRow refuses a row before columns
+            // A row before any columns (a stream out of step).
+            .row => {
+                r.c.desync();
+                return error.ProtocolViolation;
+            },
             .result => |res| return r.finishWith(res),
             .done => {
                 r.c.cursor_open = false;
@@ -662,10 +666,7 @@ pub const CopyIn = struct {
             wire.writeCopyFail(w, m) catch return c.lostCommand();
         } else wire.writeCopyDone(w) catch return c.lostCommand();
         c.m.copyInEnded();
-        var rows: Rows = .{ .c = c, .gen = c.cursor_gen };
-        defer rows.deinit();
-        try rows.begin();
-        return rows.complete().?;
+        return c.copyEnd();
     }
 
     /// Frees it; a COPY still open is failed (CopyFail) and read to its end.
@@ -743,10 +744,7 @@ pub const CopyOut = struct {
         if (co.gen != co.c.cursor_gen) return error.RowsClosed;
         co.rest = &.{};
         try co.c.leaveCopy(); // what is left of the data is dropped
-        var rows: Rows = .{ .c = co.c, .gen = co.c.cursor_gen };
-        defer rows.deinit();
-        try rows.begin();
-        return rows.complete().?;
+        return co.c.copyEnd();
     }
 
     pub fn deinit(co: *CopyOut) void {
@@ -1709,6 +1707,41 @@ pub const Conn = struct {
         }
     }
 
+    /// A COPY's command end, once its data is over: its tag, or the
+    /// server's error (the command read to its end either way). A result
+    /// set there breaks the connection (a COPY has none).
+    fn copyEnd(c: *Conn) ReplyError!pgq.Complete {
+        c.cursor_gen +%= 1;
+        defer c.cursor_open = false;
+        var done: ?pgq.Complete = null;
+        var refused = false;
+        while (true) switch (try c.pump()) {
+            .result => |r0| {
+                var r = r0;
+                defer r.deinit();
+                switch (r.status) {
+                    .command_ok => done = .init(r.command_status),
+                    .fatal_error => refused = true,
+                    else => {
+                        c.desync();
+                        return error.ProtocolViolation;
+                    },
+                }
+            },
+            .columns, .row => {
+                c.desync();
+                return error.ProtocolViolation;
+            },
+            .done => if (c.m.status == .idle) break,
+        };
+        if (!c.interrupting) c.deadline = null;
+        if (refused) return error.ServerError;
+        return done orelse {
+            c.desync();
+            return error.ProtocolViolation;
+        };
+    }
+
     // ── COPY ────────────────────────────────────────────────────────────────
 
     /// A COPY BOTH (`sql`, simple protocol: START_REPLICATION on a
@@ -1755,6 +1788,9 @@ pub const Conn = struct {
     /// to its end (`NotACopy`, or the server's error).
     fn startCopy(c: *Conn, sql: []const u8, want: pgq.Status) CallError!struct { format: wire.Format, columns: []wire.Format } {
         try c.sendSimple(sql);
+        // Failing part way leaves nothing open (on a broken connection the
+        // drain only closes the cursor).
+        errdefer if (c.cursor_open) c.drainCursor() catch {};
         var failed = false;
         while (true) switch (try c.pump()) {
             .result => |r0| {

@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — Tests (P2.2e): the `pg-api` fuzz harness also runs `copyIn` and `copyOut` (read
+  whole or left to `finish`); 800,000 runs clean after it found three faults in the new COPY
+  path, fixed before release: a result set after a COPY's end reached a `.?` and an
+  `unreachable` (now a protocol violation, read by a dedicated end reader), and a COPY start
+  failing part way left the cursor open (the next call said `ConnectionLost`, not
+  `ConnectionBroken`).
+
 - **2026-12-01** — **ADDITIVE (P2.2c):** COPY BOTH. `Conn.copyBoth(sql, opts)` → `CopyBoth`
   (`next()`: the server's CopyData messages, `writer()`: this side's, sent at each flush,
   `finish()`: CopyDone, the rest of the server's data dropped, the command's end); libpq's COPY

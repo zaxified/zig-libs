@@ -549,7 +549,7 @@ fn fuzzMessage(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
 const conn = @import("conn.zig");
 const Config = @import("Config.zig");
 
-const ApiLabel = enum { genuine, wide_row, rows_read, rows_left, collected, command, server_error, script, batch_aborted, batch_sync, batch_left, prepared, prepare_failed, cached, lost, broken_after, refused };
+const ApiLabel = enum { genuine, wide_row, rows_read, rows_left, collected, command, server_error, script, batch_aborted, batch_sync, batch_left, prepared, prepare_failed, cached, copied_in, copied_out, copy_left, lost, broken_after, refused };
 const ApiMark = Marker(ApiLabel);
 
 const api_trust_ok = msgBytes('R', "\x00\x00\x00\x00") ++ msgBytes('S', "client_encoding\x00UTF8\x00") ++
@@ -587,7 +587,24 @@ const ApiOp = union(enum) {
     /// `cache_statement` twice with SQL text `k` of its own: the miss
     /// that prepares, the hit that binds only.
     cached: struct { k: usize },
+    /// `copyIn` of `n` rows, finished.
+    copy_in: struct { n: usize },
+    /// `copyOut` of `n` rows, read whole or left to `finish`.
+    copy_out: struct { n: usize, all: bool },
 };
+
+const copy_in_resp = msgBytes('G', "\x00\x00\x02\x00\x00\x00\x00");
+const copy_out_resp = msgBytes('H', "\x00\x00\x02\x00\x00\x00\x00");
+const copy_row = msgBytes('d', "42\tx\n");
+
+/// CommandComplete "COPY <n>".
+fn copyTag(list: *std.ArrayList(u8), gpa: std.mem.Allocator, n: usize) !void {
+    var b: [16]u8 = undefined;
+    const tag = std.fmt.bufPrint(b[5..], "COPY {d}\x00", .{n}) catch unreachable;
+    b[0] = 'C';
+    std.mem.writeInt(u32, b[1..5], @intCast(tag.len + 4), .big);
+    try put(list, gpa, b[0 .. 5 + tag.len]);
+}
 
 /// The query API (`Conn.query`, `exec`, `simpleQuery`, `batch`; rows read
 /// whole, in part (the next call drains them, D3) or collected) over a
@@ -605,7 +622,7 @@ fn fuzzApi(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     var cached_seq: usize = 0;
     for (ops[0..nops]) |*op| {
         if (src.valueRangeAtMost(u8, 0, 5) == 0) try put(&stream, gpa, asides[src.index(asides.len)]);
-        op.* = switch (src.valueRangeAtMost(u8, 0, 6)) {
+        op.* = switch (src.valueRangeAtMost(u8, 0, 8)) {
             0 => .{ .rows = .{ .n = src.valueRangeAtMost(u8, 0, 3), .how = switch (src.valueRangeAtMost(u8, 0, 2)) {
                 0 => .all,
                 1 => .some,
@@ -622,7 +639,9 @@ fn fuzzApi(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
                 break :blk .{ .batch = .{ .n = k, .fail_at = if (src.value(bool)) src.index(k) else null, .abandon = src.valueRangeAtMost(u8, 0, 2) == 0 } };
             },
             5 => .{ .prepared = .{ .fail = src.valueRangeAtMost(u8, 0, 3) == 0, .runs = src.valueRangeAtMost(u8, 0, 2) } },
-            else => .{ .cached = .{ .k = cached_seq } },
+            6 => .{ .cached = .{ .k = cached_seq } },
+            7 => .{ .copy_in = .{ .n = src.valueRangeAtMost(u8, 0, 3) } },
+            else => .{ .copy_out = .{ .n = src.valueRangeAtMost(u8, 0, 3), .all = src.value(bool) } },
         };
         if (op.* == .cached) cached_seq += 1;
         switch (op.*) {
@@ -650,6 +669,18 @@ fn fuzzApi(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
                     try put(&stream, gpa, msgBytes('1', "") ++ msgBytes('t', "\x00\x00") ++ rd ++ msgBytes('Z', "I"));
                     for (0..x.runs) |_| try put(&stream, gpa, msgBytes('2', "") ++ rd ++ row ++ select_tag ++ msgBytes('Z', "I"));
                 }
+            },
+            .copy_in => |x| {
+                try put(&stream, gpa, copy_in_resp);
+                try copyTag(&stream, gpa, x.n);
+                try put(&stream, gpa, msgBytes('Z', "I"));
+            },
+            .copy_out => |x| {
+                try put(&stream, gpa, copy_out_resp);
+                for (0..x.n) |_| try put(&stream, gpa, copy_row);
+                try put(&stream, gpa, msgBytes('c', ""));
+                try copyTag(&stream, gpa, x.n);
+                try put(&stream, gpa, msgBytes('Z', "I"));
             },
             .cached => {
                 try put(&stream, gpa, msgBytes('1', "") ++ msgBytes('t', "\x00\x00") ++ rd ++ msgBytes('Z', "I"));
@@ -834,6 +865,32 @@ fn runApiOp(gpa: std.mem.Allocator, c: *conn.Conn, op: ApiOp, genuine: bool) !vo
                 if (genuine and got != 1) return error.GenuineMismatch;
             }
             ApiMark.mark(.cached);
+        },
+        .copy_in => |x| {
+            var cp = try c.copyIn("COPY t FROM STDIN", .{});
+            defer cp.deinit();
+            for (0..x.n) |_| try cp.writer().writeAll("42\tx\n");
+            const done = try cp.finish();
+            if (genuine and done.rowsAffected() != x.n) return error.GenuineMismatch;
+            ApiMark.mark(.copied_in);
+        },
+        .copy_out => |x| {
+            var cp = try c.copyOut("COPY t TO STDOUT", .{});
+            defer cp.deinit();
+            if (x.all) {
+                const all = cp.reader().allocRemaining(gpa, .unlimited) catch |e| switch (e) {
+                    error.ReadFailed => return cp.failure().?,
+                    else => |y| return y,
+                };
+                defer gpa.free(all);
+                if (genuine and all.len != 5 * x.n) return error.GenuineMismatch;
+                ApiMark.mark(.copied_out);
+            } else {
+                if (x.n > 0) _ = try cp.next();
+                ApiMark.mark(.copy_left);
+            }
+            const done = try cp.finish();
+            if (genuine and done.rowsAffected() != x.n) return error.GenuineMismatch;
         },
     }
 }
