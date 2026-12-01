@@ -198,6 +198,8 @@ pub const Args = struct {
     /// The result columns' formats, by the same rule: empty is all text
     /// (libpq's default).
     result_formats: []const wire.Format = &.{},
+    /// How the statement is sent; null: `Config.exec_mode`.
+    mode: ?Config.ExecMode = null,
     /// How long the call may take, its rows included; past it the command
     /// is canceled at the server and the call fails with `error.Timeout`.
     /// Null: no bound. Needs an `Io` that runs a task concurrently (on a
@@ -530,7 +532,7 @@ pub const Statement = struct {
         try c.beginCall();
         try st.check();
         c.setDeadline(args.timeout);
-        try c.sendBound(st.name(), args);
+        try c.sendBound(st.name(), args, null);
         var rows: Rows = .{ .c = c, .gen = c.cursor_gen };
         errdefer rows.deinit();
         try rows.begin();
@@ -987,6 +989,12 @@ pub const Conn = struct {
     cursor_gen: u32 = 0,
     /// When the open call must end (its timeout); null: no bound.
     deadline: ?std.Io.Clock.Timestamp = null,
+    /// `.cache_statement` / `.cache_describe` (`Config.statement_cache_capacity`).
+    cache: std.ArrayList(CacheEntry) = .empty,
+    cache_tick: u64 = 0,
+    /// Cached statements dropped (a changed plan): closed with the next
+    /// statement prepared.
+    cache_stale: std.ArrayList(StatementName) = .empty,
     /// A canceled or timed-out call's drain is running.
     interrupting: bool = false,
     /// The configuration the connection was made with (an owned copy), for
@@ -1113,12 +1121,147 @@ pub const Conn = struct {
     pub fn query(c: *Conn, sql: []const u8, args: Args) CallError!Rows {
         try c.beginCall();
         c.setDeadline(args.timeout);
-        try c.sendExtended(sql, args);
+        const mode = c.effectiveMode(args);
+        try c.sendMode(mode, sql, args);
         var rows: Rows = .{ .c = c, .gen = c.cursor_gen };
         errdefer rows.deinit();
-        try rows.begin();
+        rows.begin() catch |e| {
+            // A cached plan whose result type changed (a table altered): the
+            // entry goes; the next call prepares it again (as pgx does).
+            if (e == error.ServerError and (mode == .cache_statement or mode == .cache_describe)) {
+                if (c.last_error.?.sqlstate.eql("0A000")) c.dropCached(sql);
+            }
+            return e;
+        };
         return rows;
     }
+
+    fn effectiveMode(c: *const Conn, args: Args) Config.ExecMode {
+        const m = args.mode orelse c.cfg.exec_mode;
+        return switch (m) {
+            .cache_statement, .cache_describe => if (c.cfg.statement_cache_capacity == 0) .describe_exec else m,
+            else => m,
+        };
+    }
+
+    fn sendMode(c: *Conn, mode: Config.ExecMode, sql: []const u8, args: Args) CallError!void {
+        var bound = args;
+        bound.types = &.{};
+        switch (mode) {
+            .exec => return c.sendExtended(sql, args),
+            .simple => {
+                if (args.values.len != 0 or args.types.len != 0 or args.formats.len != 0) return error.InvalidArgument;
+                for (args.result_formats) |f| if (f != .text) return error.InvalidArgument;
+                return c.sendSimple(sql);
+            },
+            .describe_exec => {
+                var d = try c.describeAs("", sql, args.types, &.{});
+                d.deinit();
+                return c.sendBound("", bound, sql);
+            },
+            .cache_describe => {
+                const e, const fresh = try c.cached(sql, args.types, false);
+                // Just parsed and described: the unnamed statement is there.
+                if (fresh) return c.sendBound("", bound, sql);
+                var typed = args;
+                if (args.types.len == 0) typed.types = e.desc.param_types;
+                return c.sendExtended(sql, typed);
+            },
+            .cache_statement => {
+                const e, _ = try c.cached(sql, args.types, true);
+                return c.sendBound(e.name(), bound, sql);
+            },
+        }
+    }
+
+    /// The cache entry for `sql` (a named statement, or only its
+    /// description), made on a miss.
+    fn cached(c: *Conn, sql: []const u8, types: []const u32, named: bool) CallError!struct { *CacheEntry, bool } {
+        // DEALLOCATE ALL / DISCARD ALL: every named statement is gone.
+        if (c.cache.items.len > 0 and c.cache.items[0].epoch != c.statement_epoch) c.clearCache();
+        c.cache_tick += 1;
+        for (c.cache.items) |*e| if ((e.name_len != 0) == named and std.mem.eql(u8, e.sql, sql)) {
+            e.used = c.cache_tick;
+            return .{ e, false };
+        };
+        // Before any name is borrowed from an entry: growing moves them.
+        try c.cache.ensureUnusedCapacity(c.gpa, 1);
+        var closes: std.ArrayList([]const u8) = .empty;
+        defer closes.deinit(c.gpa);
+        for (c.cache_stale.items) |*n| try closes.append(c.gpa, n.slice());
+        var evict: ?usize = null;
+        if (c.cache.items.len >= c.cfg.statement_cache_capacity) {
+            var k: usize = 0;
+            for (c.cache.items, 0..) |e, i| if (e.used < c.cache.items[k].used) {
+                k = i;
+            };
+            evict = k;
+            if (c.cache.items[k].name_len != 0) try closes.append(c.gpa, c.cache.items[k].name());
+        }
+        const text = try c.gpa.dupe(u8, sql);
+        errdefer c.gpa.free(text);
+        var entry: CacheEntry = .{ .sql = text, .desc = undefined, .epoch = c.statement_epoch, .used = c.cache_tick };
+        if (named) entry.name_len = c.nextStatementName(&entry.name_buf);
+        entry.desc = c.describeAs(entry.name(), sql, types, closes.items) catch |e| {
+            // Sent (the server answered): the closes are done.
+            if (e == error.ServerError) c.afterCloses(evict);
+            return e;
+        };
+        c.afterCloses(evict);
+        c.cache.appendAssumeCapacity(entry);
+        return .{ &c.cache.items[c.cache.items.len - 1], true };
+    }
+
+    /// The stale names and the evicted entry were closed at the server.
+    fn afterCloses(c: *Conn, evict: ?usize) void {
+        c.cache_stale.clearRetainingCapacity();
+        if (evict) |k| {
+            var e = c.cache.swapRemove(k);
+            e.deinit(c.gpa);
+        }
+    }
+
+    fn dropCached(c: *Conn, sql: []const u8) void {
+        for (c.cache.items, 0..) |*e, i| if (std.mem.eql(u8, e.sql, sql)) {
+            if (e.name_len != 0) c.cache_stale.append(c.gpa, .{ .buf = e.name_buf, .len = e.name_len }) catch {};
+            var gone = c.cache.swapRemove(i);
+            gone.deinit(c.gpa);
+            return;
+        };
+    }
+
+    fn clearCache(c: *Conn) void {
+        for (c.cache.items) |*e| e.deinit(c.gpa);
+        c.cache.clearRetainingCapacity();
+        c.cache_stale.clearRetainingCapacity();
+    }
+
+    const StatementName = struct {
+        buf: [24]u8,
+        len: u8,
+        fn slice(n: *const StatementName) []const u8 {
+            return n.buf[0..n.len];
+        }
+    };
+
+    const CacheEntry = struct {
+        sql: []u8,
+        desc: pgq.Result,
+        name_buf: [24]u8 = undefined,
+        /// 0: a description only (`.cache_describe`).
+        name_len: u8 = 0,
+        epoch: u32,
+        used: u64,
+
+        fn name(e: *const CacheEntry) []const u8 {
+            return e.name_buf[0..e.name_len];
+        }
+
+        fn deinit(e: *CacheEntry, gpa: Allocator) void {
+            gpa.free(e.sql);
+            e.desc.deinit();
+        }
+    };
 
     /// `query`, its rows dropped: how the command ended.
     pub fn exec(c: *Conn, sql: []const u8, args: Args) CallError!pgq.Complete {
@@ -1139,6 +1282,11 @@ pub const Conn = struct {
     pub fn simpleQuery(c: *Conn, sql: []const u8, opts: CallOptions) CallError!Results {
         try c.beginCall();
         c.setDeadline(opts.timeout);
+        try c.sendSimple(sql);
+        return .{ .rows = .{ .c = c, .gen = c.cursor_gen, .mode = .script } };
+    }
+
+    fn sendSimple(c: *Conn, sql: []const u8) CallError!void {
         c.sendStart() catch |e| return callError(e);
         if (std.mem.indexOfScalar(u8, sql, 0) != null) return error.EmbeddedNul;
         const text = try c.gpa.dupe(u8, sql);
@@ -1149,7 +1297,6 @@ pub const Conn = struct {
         c.m.stream_rows = true;
         c.sendDone(.simple, text) catch |e| return callError(e);
         c.cursor_open = true;
-        return .{ .rows = .{ .c = c, .gen = c.cursor_gen, .mode = .script } };
     }
 
     fn setDeadline(c: *Conn, timeout: ?std.Io.Duration) void {
@@ -1276,15 +1423,21 @@ pub const Conn = struct {
 
     /// A Bind of `statement` with its Execute, the rows streamed, as `query`
     /// sends a statement it parses itself.
-    fn sendBound(c: *Conn, statement: []const u8, args: Args) CallError!void {
+    /// `sql`: the statement's text when the caller gave it (an error
+    /// position refers to it); a `Statement`'s execution has none, as
+    /// libpq's PQexecPrepared.
+    fn sendBound(c: *Conn, statement: []const u8, args: Args, sql: ?[]const u8) CallError!void {
         c.sendStart() catch |e| return callError(e);
         // A prepared statement's parameter types were fixed by `prepare`.
         if (args.types.len != 0) return error.InvalidArgument;
         try checkBind(statement, args);
-        c.writeBound(statement, args) catch |e| return callError(e);
+        const text: ?[]u8 = if (sql) |q| try c.gpa.dupe(u8, q) else null;
+        c.writeBound(statement, args) catch |e| {
+            if (text) |t| c.gpa.free(t);
+            return callError(e);
+        };
         c.m.stream_rows = true;
-        // libpq keeps no query text for a prepared statement's execution.
-        c.sendDone(.extended, null) catch |e| return callError(e);
+        c.sendDone(.extended, text) catch |e| return callError(e);
         c.cursor_open = true;
     }
 
@@ -1306,38 +1459,58 @@ pub const Conn = struct {
     pub fn prepare(c: *Conn, sql: []const u8, opts: PrepareOptions) CallError!Statement {
         try c.beginCall();
         c.setDeadline(opts.timeout);
+        defer c.deadline = null;
+        var st: Statement = .{ .c = c, .epoch = c.statement_epoch, .desc = undefined };
+        st.name_len = c.nextStatementName(&st.name_buf);
+        st.desc = try c.describeAs(st.name(), sql, opts.types, &.{});
+        return st;
+    }
+
+    fn nextStatementName(c: *Conn, buf: *[24]u8) u8 {
+        const n = std.fmt.bufPrint(buf, "pg_s{d}", .{c.statement_seq}) catch unreachable;
+        c.statement_seq += 1;
+        return @intCast(n.len);
+    }
+
+    /// Parse `sql` as statement `name` ("" for the unnamed one) and Describe
+    /// it, after closing the statements `closes` names, as commands of one
+    /// pipeline with one sync point: one round trip. The description is
+    /// the caller's. The call's deadline stays set.
+    fn describeAs(c: *Conn, name: []const u8, sql: []const u8, types: []const u32, closes: []const []const u8) CallError!pgq.Result {
         if (c.broken) return error.ConnectionBroken;
         if (std.mem.indexOfScalar(u8, sql, 0) != null) return error.EmbeddedNul;
-        if (opts.types.len > std.math.maxInt(u16)) return error.TooLarge;
-        var st: Statement = .{ .c = c, .epoch = c.statement_epoch, .desc = .{ .gpa = c.gpa, .status = .command_ok } };
-        st.name_len = @intCast((std.fmt.bufPrint(&st.name_buf, "pg_s{d}", .{c.statement_seq}) catch unreachable).len);
-        c.statement_seq += 1;
-        // Parse and Describe as two commands of a pipeline with one sync
-        // point: one round trip.
-        if (!c.m.enterPipeline()) @panic("pg: Conn.prepare while a libpq-shaped call is in progress");
+        if (types.len > std.math.maxInt(u16)) return error.TooLarge;
+        if (!c.m.enterPipeline()) @panic("pg: a statement prepared while a libpq-shaped call is in progress");
         c.cursor_open = true;
+        for (closes) |cl| {
+            c.sendStart() catch |e| return callError(e);
+            wire.writeClose(c.writer(), .statement, cl) catch |e| return callError(c.encodeFailed(e));
+            c.sendDone(.close, null) catch |e| return callError(e);
+        }
         c.sendStart() catch |e| return callError(e);
         const text = try c.gpa.dupe(u8, sql);
-        wire.writeParse(c.writer(), st.name(), sql, opts.types) catch |e| {
+        wire.writeParse(c.writer(), name, sql, types) catch |e| {
             c.gpa.free(text);
             return callError(c.encodeFailed(e));
         };
         c.sendDone(.prepare, text) catch |e| return callError(e);
         c.sendStart() catch |e| return callError(e);
-        wire.writeDescribe(c.writer(), .statement, st.name()) catch |e| return callError(c.encodeFailed(e));
+        wire.writeDescribe(c.writer(), .statement, name) catch |e| return callError(c.encodeFailed(e));
         c.sendDone(.describe, null) catch |e| return callError(e);
         try c.queueBatchSync();
+        // The closes' results, ParseComplete's, then the description.
+        const want = closes.len + 2;
         var got: usize = 0;
+        var desc: ?pgq.Result = null;
+        errdefer if (desc) |*d| d.deinit();
         var failed = false;
-        errdefer if (got == 2) st.desc.deinit();
         while (true) switch (try c.pump()) {
             .result => |r0| {
                 var r = r0;
                 switch (r.status) {
                     .command_ok => {
                         got += 1;
-                        // The first is ParseComplete's, the second the description.
-                        if (got == 2) st.desc = r else r.deinit();
+                        if (got == want) desc = r else r.deinit();
                     },
                     .fatal_error => {
                         failed = true;
@@ -1355,20 +1528,15 @@ pub const Conn = struct {
                     },
                 }
             },
-            // ParameterDescription's RowDescription: the description keeps it.
+            // The statement's RowDescription: the description keeps it.
             .columns => {},
             .row => unreachable, // streamRow refuses a row before columns
             .done => {},
         };
         c.m.exitPipeline() catch unreachable; // the sync point was taken
         c.cursor_open = false;
-        c.deadline = null;
-        if (failed or got != 2) {
-            if (got == 2) st.desc.deinit();
-            got = 0;
-            return error.ServerError;
-        }
-        return st;
+        if (failed or desc == null) return error.ServerError;
+        return desc.?;
     }
 
     const Event = union(enum) {
@@ -1832,6 +2000,9 @@ pub const Conn = struct {
     /// Sends Terminate (and TLS close_notify), closes, frees.
     pub fn close(c: *Conn) void {
         c.releaseHeld();
+        c.clearCache();
+        c.cache.deinit(c.gpa);
+        c.cache_stale.deinit(c.gpa);
         c.cfg.deinit();
         if (c.last_error) |*e| e.deinit();
         c.last_error = null;

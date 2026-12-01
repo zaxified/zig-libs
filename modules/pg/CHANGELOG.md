@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **ADDITIVE (P2.1b/c):** exec modes and a statement cache. `Config.exec_mode`
+  (per call `Args.mode`) with pgx's modes: `.exec` (the default, PQexecParams' one round trip),
+  `.describe_exec`, `.cache_describe`, `.cache_statement` (a named statement per SQL text, then
+  Bind/Execute only) and `.simple` (one Query, no parameters — `InvalidArgument` with them).
+  `Config.statement_cache_capacity` (512; 0 = the cache modes work as `.describe_exec`): least
+  recently used out, its Close sent with the next prepare; a changed plan (0A000) drops the
+  entry and the next call prepares again; DEALLOCATE ALL / DISCARD ALL empty the cache.
+
 - **2026-12-01** — **ADDITIVE (P2.1a):** prepared statements in the query API. `Conn.prepare(sql,
   .{types})` parses and describes in one round trip and returns a `Statement` (generated name
   `pg_s<n>`, the parameters' types, the result columns); `Statement.query` / `exec` run it,

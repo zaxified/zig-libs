@@ -60,6 +60,13 @@ connect_timeout: ?std.Io.Duration = null,
 /// the cancel request (its error, then ReadyForQuery) before the
 /// connection is closed instead.
 cancel_drain_timeout: std.Io.Duration = .fromSeconds(5),
+/// How `Conn.query` / `exec` send a statement (pgx's modes); `Args.mode`
+/// overrides it per call. The default is libpq's PQexecParams.
+exec_mode: ExecMode = .exec,
+/// The statements (`.cache_statement`) or descriptions (`.cache_describe`)
+/// a connection keeps, least recently used dropped first; 0 keeps none
+/// (both modes then work as `.describe_exec`).
+statement_cache_capacity: usize = 512,
 target_session_attrs: config.TargetSessionAttrs = .any,
 load_balance_hosts: config.LoadBalanceHosts = .disable,
 min_protocol: wire.ProtocolVersion = .v3_0,
@@ -178,6 +185,25 @@ pub const Host = struct {
     pub fn name(h: Host) []const u8 {
         return nonEmpty(h.host) orelse "localhost";
     }
+};
+
+/// How a statement is sent (the names are pgx's QueryExecMode).
+pub const ExecMode = enum {
+    /// A named statement prepared once per SQL text and kept; later calls
+    /// send only Bind and Execute. The first call costs a round trip more.
+    cache_statement,
+    /// The unnamed statement each time, with the parameter types a first
+    /// Describe found (kept per SQL text).
+    cache_describe,
+    /// Parse and Describe first (a round trip), then Bind and Execute: the
+    /// parameter types are known before the values are bound.
+    describe_exec,
+    /// Parse, Bind, Describe, Execute in one round trip, the server
+    /// inferring the parameter types (PQexecParams).
+    exec,
+    /// The simple protocol (one Query message, as PQexec): no parameters,
+    /// text results; what a transaction-pooling proxy passes through.
+    simple,
 };
 
 pub const Tls = struct {

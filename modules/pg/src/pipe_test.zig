@@ -1510,3 +1510,110 @@ test "batch: a prepared statement queued beside a query" {
     try testing.expect((try b.next()).? == .sync);
     try testing.expectEqual(@as(?conn.Item, null), try b.next());
 }
+
+// ── exec modes and the statement cache ───────────────────────────────────────
+
+fn connectMode(io: std.Io, p: *Pipe, mode: conn.Config.ExecMode, capacity: usize) !*conn.Conn {
+    const hosts = [_]conn.Config.Host{.{ .host = "127.0.0.1" }};
+    const cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer(), .exec_mode = mode, .statement_cache_capacity = capacity };
+    return conn.connect(testing.allocator, io, &cfg, null);
+}
+
+const set_done = msg('n', "") ++ msg('C', "SET\x00") ++ ok_ready;
+
+test "cache_statement: prepared once per SQL text, then Bind/Execute only; the least recently used is closed with the next prepare" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const desc_none = msg('1', "") ++ msg('t', "\x00\x00") ++ msg('n', "") ++ ok_ready;
+    var p: Pipe = .init(testing.allocator, trust_ok ++
+        desc_none ++ bound ++ set_done ++ // A: prepared, run
+        bound ++ set_done ++ // A again: Bind only
+        desc_none ++ bound ++ set_done ++ // B
+        msg('3', "") ++ desc_none ++ bound ++ set_done); // C: A (least recent) closed first
+    defer p.deinit();
+    const c = try connectMode(io, &p, .cache_statement, 2);
+    _ = try c.exec("SET a = 1", .{});
+    _ = try c.exec("SET a = 1", .{});
+    _ = try c.exec("SET b = 1", .{});
+    _ = try c.exec("SET c = 1", .{});
+    c.close();
+    var tags: [64]u8 = undefined;
+    try testing.expectEqualStrings("PDSBDESBDESPDSBDESCPDSBDESX", p.sentTags(&tags));
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "C\x00\x00\x00\x0bSpg_s0\x00") != null);
+}
+
+test "cache_statement: a changed plan (0A000) drops the entry; the next call prepares again and closes the old one" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const desc_rows = msg('1', "") ++ msg('t', "\x00\x00") ++ rd_id_name ++ ok_ready;
+    var p: Pipe = .init(testing.allocator, trust_ok ++
+        desc_rows ++ bound ++ rd_id_name ++ row_1_ann ++ msg('C', "SELECT 1\x00") ++ ok_ready ++
+        msg('E', "SERROR\x00VERROR\x00C0A000\x00Mcached plan must not change result type\x00\x00") ++ ok_ready ++
+        msg('3', "") ++ desc_rows ++ bound ++ rd_id_name ++ row_2_null ++ msg('C', "SELECT 1\x00") ++ ok_ready);
+    defer p.deinit();
+    const c = try connectMode(io, &p, .cache_statement, 8);
+    defer c.close();
+    try testing.expectEqualStrings("SELECT 1", (try c.exec("SELECT * FROM t", .{})).tag());
+    try testing.expectError(error.ServerError, c.exec("SELECT * FROM t", .{}));
+    try testing.expectEqualStrings("0A000", &c.serverError().?.sqlstate.code);
+    try testing.expectEqualStrings("SELECT 1", (try c.exec("SELECT * FROM t", .{})).tag());
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "C\x00\x00\x00\x0bSpg_s0\x00") != null);
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "P\x00\x00\x00\x1cpg_s1\x00SELECT * FROM t\x00\x00\x00") != null);
+}
+
+test "cache_statement after DISCARD ALL prepares again; capacity 0 is describe_exec" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const desc_none = msg('1', "") ++ msg('t', "\x00\x00") ++ msg('n', "") ++ ok_ready;
+    {
+        var p: Pipe = .init(testing.allocator, trust_ok ++
+            desc_none ++ bound ++ set_done ++
+            parsed_bound ++ msg('n', "") ++ msg('C', "DISCARD ALL\x00") ++ ok_ready ++
+            desc_none ++ bound ++ set_done);
+        defer p.deinit();
+        const c = try connectMode(io, &p, .cache_statement, 8);
+        _ = try c.exec("SET a = 1", .{});
+        _ = try c.exec("DISCARD ALL", .{ .mode = .exec });
+        _ = try c.exec("SET a = 1", .{});
+        c.close();
+        var tags: [64]u8 = undefined;
+        // No Close after DISCARD ALL: the server dropped them all.
+        try testing.expectEqualStrings("PDSBDESPBDESPDSBDESX", p.sentTags(&tags));
+    }
+    {
+        var p: Pipe = .init(testing.allocator, trust_ok ++ desc_none ++ bound ++ set_done ++ desc_none ++ bound ++ set_done);
+        defer p.deinit();
+        const c = try connectMode(io, &p, .cache_statement, 0);
+        _ = try c.exec("SET a = 1", .{});
+        _ = try c.exec("SET a = 1", .{});
+        c.close();
+        var tags: [64]u8 = undefined;
+        try testing.expectEqualStrings("PDSBDESPDSBDESX", p.sentTags(&tags));
+        // The unnamed statement.
+        try testing.expect(std.mem.indexOf(u8, p.written.items, "P\x00\x00\x00\x11\x00SET a = 1\x00\x00\x00") != null);
+    }
+}
+
+test "cache_describe parses the unnamed statement with the types found once; simple sends a Query and refuses parameters" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok ++
+        msg('1', "") ++ param_int ++ msg('n', "") ++ ok_ready ++ bound ++ set_done ++
+        parsed_bound ++ set_done ++
+        msg('C', "SET\x00") ++ ok_ready);
+    defer p.deinit();
+    const c = try connectMode(io, &p, .cache_describe, 8);
+    defer c.close();
+    _ = try c.exec("SET a = $1", .{ .values = &.{"1"} });
+    _ = try c.exec("SET a = $1", .{ .values = &.{"2"} });
+    try testing.expectEqualStrings("SET", (try c.exec("SET a = 3", .{ .mode = .simple })).tag());
+    try testing.expectError(error.InvalidArgument, c.exec("SET a = $1", .{ .mode = .simple, .values = &.{"1"} }));
+    var tags: [64]u8 = undefined;
+    try testing.expectEqualStrings("PDSBDESPBDESQ", p.sentTags(&tags));
+    // The second Parse carries the type found (int4).
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "P\x00\x00\x00\x16\x00SET a = $1\x00\x00\x01\x00\x00\x00\x17") != null);
+}
