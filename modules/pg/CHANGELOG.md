@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **ADDITIVE (P2.0f, the transport seam):** `conn.Options.dial` (`Dialer`,
+  `DialTarget`, `DialError`) makes the byte stream per address instead of a socket; a
+  `Transport` is a buffered reader and writer plus `close`, and TLS and cancel requests run
+  over it. The default dialer is the old TCP/Unix socket. Tests over an in-memory transport
+  (no thread, no socket) run in single-threaded builds too.
+
 - **2026-12-01** — **BREAKING (unreleased API, P2.0e):** libpq's API shape left `Conn` for the
   `pg.libpq` namespace (owner's decision: in the module, so its hermetic tests stay): `exec`
   (was `Conn.pqExec`), `execParams`, `prepare`, `execPrepared`, `describe*`, `close*`, the

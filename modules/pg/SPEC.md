@@ -77,11 +77,19 @@ or removed exports and options.
     OS std supports).
 - Passwords, hosts, ports and addresses come from the connection string the consumer gives.
   Host names are resolved through `std.Io`.
+- **The transport is replaceable** (`Options.dial`, a `Dialer`): for each address, in libpq's
+  order, the dialer gets the configured host name and the address and returns a `Transport`
+  (a buffered `Io.Reader` + `Io.Writer` over the connection's own buffers, and `close`).
+  `ConnectFailed` moves on to the next address, as a failed socket connect does. TLS, when
+  `sslmode` asks for it, runs over what it returns; cancel requests go through it too. The
+  default is a TCP or Unix socket.
 
 **Platforms:** `meta.targets` claims Linux 64-bit, 32-bit big-endian Linux (`mips`,
 soft-float), Windows and wasm32-wasi. `check-portable` compiles the tests and the whole public
-surface for each. The scripted-server tests need threads and are left out of single-threaded
-builds (wasm32).
+surface for each. The scripted servers on loopback need threads and are left out of
+single-threaded builds (wasm32); the tests over an in-memory transport (`pipe_test.zig`: the
+server's side fixed in advance, the client's writes captured) need neither and are in every
+build.
 
 What a reader might expect and will not find: typed decoding of column values into Zig types.
 That is a separate module (`pgtypes`, planned). This module returns values as libpq does: bytes

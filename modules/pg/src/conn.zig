@@ -153,6 +153,11 @@ pub const Options = struct {
     /// East Asian wide and fullwidth). The module ships no Unicode tables;
     /// null counts every character as one column.
     wide_char: ?*const fn (cp: u21) bool = null,
+    /// Makes the byte stream to each address instead of a socket (a proxy,
+    /// a tunnel, an in-memory pipe); null: TCP or a Unix socket. TLS, when
+    /// `sslmode` asks for it, still runs over what it returns. Cancel
+    /// requests (`cancel`) go through it too.
+    dial: ?Dialer = null,
 };
 
 pub const NoticeHandler = struct {
@@ -170,6 +175,73 @@ pub const Notification = struct {
         gpa.free(n.channel);
         gpa.free(n.payload);
         n.* = undefined;
+    }
+};
+
+/// A byte stream to the server: what the protocol (and TLS, when the
+/// configuration asks for it) runs over. The default is a TCP or Unix
+/// socket; `Options.dial` can hand over anything else (a proxy, a tunnel, an
+/// in-memory pipe in a test).
+pub const Transport = struct {
+    /// Buffered over the slice `Dialer.dial` was given (at least
+    /// `tlsclient.Client.min_buffer_len` bytes, as TLS needs).
+    reader: *Reader,
+    /// Buffered over the slice `Dialer.dial` was given.
+    writer: *Writer,
+    ctx: ?*anyopaque = null,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        /// Ends the stream; the reader and writer are not used after it.
+        close: *const fn (ctx: ?*anyopaque, io: std.Io) void,
+        /// Whether the reader's last `error.ReadFailed` was the task's
+        /// cancellation (std.Io's `error.Canceled` underneath).
+        readCanceled: *const fn (ctx: ?*anyopaque) bool = neverCanceled,
+    };
+
+    fn neverCanceled(_: ?*anyopaque) bool {
+        return false;
+    }
+};
+
+/// Where a dialer connects: the configured host (null for a `hostaddr`
+/// alone) and one of its addresses, in libpq's order. Valid during the
+/// `dial` call only.
+pub const DialTarget = struct {
+    host_name: ?[]const u8,
+    address: union(enum) { ip: net.IpAddress, unix: []const u8 },
+};
+
+pub const DialError = std.Io.Cancelable || error{
+    /// This address cannot be reached: the next one is tried, as after a
+    /// failed socket connect.
+    ConnectFailed,
+};
+
+/// Makes the transport for one address (`Options.dial`). `read_buffer` and
+/// `write_buffer` are the connection's, valid until the transport is closed;
+/// the transport's reader and writer buffer over them.
+pub const Dialer = struct {
+    ctx: ?*anyopaque = null,
+    dial: *const fn (ctx: ?*anyopaque, io: std.Io, target: DialTarget, read_buffer: []u8, write_buffer: []u8) DialError!Transport,
+};
+
+/// The default transport: a socket.
+const Socket = struct {
+    stream: net.Stream,
+    r: net.Stream.Reader,
+    w: net.Stream.Writer,
+
+    const vtable: Transport.VTable = .{ .close = close, .readCanceled = readCanceled };
+
+    fn close(ctx: ?*anyopaque, io: std.Io) void {
+        const s: *Socket = @ptrCast(@alignCast(ctx.?));
+        s.stream.close(io);
+    }
+
+    fn readCanceled(ctx: ?*anyopaque) bool {
+        const s: *Socket = @ptrCast(@alignCast(ctx.?));
+        return if (s.r.err) |e| e == error.Canceled else false;
     }
 };
 
@@ -743,10 +815,12 @@ const slab_len = sock_read_len + sock_write_len + tls_read_len + tls_write_len +
 pub const Conn = struct {
     gpa: Allocator,
     io: std.Io,
-    stream: ?net.Stream = null,
+    /// The byte stream to the server (null between attempts and once
+    /// closed): the default socket below, or what `Options.dial` returned.
+    transport: ?Transport = null,
     slab: []u8,
-    sock_r: net.Stream.Reader = undefined,
-    sock_w: net.Stream.Writer = undefined,
+    /// The default dialer's socket and its buffered reader and writer.
+    sock: Socket = undefined,
     tls: ?tlsclient.Client = null,
     tls_info: tlsclient.Client.ConnectionInfo = undefined,
     /// The host (index into `Resolved.hosts`) connected to.
@@ -808,18 +882,18 @@ pub const Conn = struct {
     /// The protocol stream from the server (decrypted when TLS is in use).
     pub fn reader(c: *Conn) *Reader {
         if (c.tls) |*t| return &t.reader;
-        return &c.sock_r.interface;
+        return c.transport.?.reader;
     }
 
     /// The protocol stream to the server; `flush` sends it.
     pub fn writer(c: *Conn) *Writer {
         if (c.tls) |*t| return &t.writer;
-        return &c.sock_w.interface;
+        return c.transport.?.writer;
     }
 
     pub fn flush(c: *Conn) Writer.Error!void {
         if (c.tls) |*t| try t.writer.flush();
-        try c.sock_w.interface.flush();
+        try c.transport.?.writer.flush();
     }
 
     pub fn sslInUse(c: *const Conn) bool {
@@ -887,7 +961,7 @@ pub const Conn = struct {
     /// PQtransactionStatus: `.active` while a command is in progress,
     /// `.unknown` once the connection is broken.
     pub fn transactionStatus(c: *const Conn) TransactionStatus {
-        if (c.broken or c.stream == null) return .unknown;
+        if (c.broken or c.transport == null) return .unknown;
         if (c.m.status != .idle) return .active;
         return switch (c.m.transaction_status) {
             .idle => .idle,
@@ -1228,7 +1302,7 @@ pub const Conn = struct {
         // After a lost connection what was received is still taken (libpq
         // parses its buffer whatever the status); after a protocol violation
         // the stream is out of step and nothing more is read.
-        if (c.desynced or c.stream == null) return;
+        if (c.desynced or c.transport == null) return;
         const rd = c.reader();
         while (true) {
             const b = rd.buffered();
@@ -1264,7 +1338,7 @@ pub const Conn = struct {
     /// lacks room for a whole record.
     fn decryptBuffered(c: *Conn) QueryError!void {
         const t = if (c.tls) |*t| t else return;
-        const sr = &c.sock_r.interface;
+        const sr = c.transport.?.reader;
         while (true) {
             const b = sr.buffered();
             if (b.len < 5) return;
@@ -1281,7 +1355,7 @@ pub const Conn = struct {
     /// Waits at most `timeout` (null: without bound) for bytes from the
     /// socket. A read that the timeout cancels consumes nothing.
     fn waitInput(c: *Conn, timeout: ?std.Io.Duration) WaitError!void {
-        const sr = &c.sock_r.interface;
+        const sr = c.transport.?.reader;
         if (sr.bufferedLen() == sr.buffer.len) return;
         const deadline: ?std.Io.Clock.Timestamp = if (timeout) |t| .fromNow(c.io, .{ .raw = clampWait(t), .clock = .awake }) else null;
         bounded(c.io, deadline, fillSocket, .{c}) catch |e| switch (e) {
@@ -1293,8 +1367,9 @@ pub const Conn = struct {
     }
 
     fn fillSocket(c: *Conn) (Reader.Error || std.Io.Cancelable)!void {
-        c.sock_r.interface.fillMore() catch |e| {
-            if (e == error.ReadFailed) if (c.sock_r.err) |se| if (se == error.Canceled) return error.Canceled;
+        const t = c.transport.?;
+        t.reader.fillMore() catch |e| {
+            if (e == error.ReadFailed and t.vtable.readCanceled(t.ctx)) return error.Canceled;
             return e;
         };
     }
@@ -1463,7 +1538,7 @@ pub const Conn = struct {
     }
 
     fn terminate(c: *Conn) void {
-        if (c.stream == null or c.broken) return;
+        if (c.transport == null or c.broken) return;
         wire.writeTerminate(c.writer()) catch {};
         if (c.tls) |*t| t.end() catch {};
         c.flush() catch {};
@@ -1471,8 +1546,8 @@ pub const Conn = struct {
 
     fn dropConnection(c: *Conn) void {
         c.tls = null;
-        if (c.stream) |s| s.close(c.io);
-        c.stream = null;
+        if (c.transport) |t| t.vtable.close(t.ctx, c.io);
+        c.transport = null;
     }
 
     fn freeSession(c: *Conn) void {
@@ -1487,18 +1562,41 @@ pub const Conn = struct {
         c.peer_certificate = null;
     }
 
-    fn attach(c: *Conn, stream: net.Stream) void {
-        c.stream = stream;
+    /// A transport to `addr`: through `Options.dial`, else the default
+    /// socket (TCP or a Unix socket) in `sock`.
+    fn dial(c: *Conn, options: Options, host_name: ?[]const u8, addr: Address) DialError!Transport {
+        const rbuf, const wbuf = c.transportBuffers();
+        if (options.dial) |d| return d.dial(d.ctx, c.io, .{ .host_name = host_name, .address = switch (addr) {
+            .ip => |ip| .{ .ip = ip },
+            .unix => |p| .{ .unix = p },
+        } }, rbuf, wbuf);
+        const stream = (switch (addr) {
+            // `.timeout` stays `.none`: std's Io.Threaded panics on any other
+            // value ("TODO implement netConnectIpPosix with timeout").
+            .ip => |ip| ip.connect(c.io, .{ .mode = .stream }),
+            .unix => |p| (net.UnixAddress{ .path = p }).connect(c.io),
+        }) catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            else => return error.ConnectFailed,
+        };
+        c.sock = .{ .stream = stream, .r = stream.reader(c.io, rbuf), .w = stream.writer(c.io, wbuf) };
+        return .{ .reader = &c.sock.r.interface, .writer = &c.sock.w.interface, .ctx = &c.sock, .vtable = &Socket.vtable };
+    }
+
+    /// The read and write buffers a transport gets (the default socket's,
+    /// or a dialer's).
+    fn transportBuffers(c: *Conn) struct { []u8, []u8 } {
+        return .{ c.slab[0..sock_read_len], c.slab[sock_read_len..][0..sock_write_len] };
+    }
+
+    fn attach(c: *Conn, transport: Transport) void {
+        c.transport = transport;
         c.cert_requested = false;
         c.cert_sent = false;
         c.broken = false;
         c.desynced = false;
         c.m.deinit(c.gpa);
         c.m = .{};
-        var off: usize = 0;
-        c.sock_r = stream.reader(c.io, c.slab[off..][0..sock_read_len]);
-        off += sock_read_len;
-        c.sock_w = stream.writer(c.io, c.slab[off..][0..sock_write_len]);
     }
 
     fn tlsBuffers(c: *Conn) struct { []u8, []u8, []u8 } {
@@ -2470,21 +2568,15 @@ const Purpose = union(enum) {
 };
 
 fn attempt(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, hi: usize, addr: Address, target: config.TargetSessionAttrs, d: *Diagnostic, purpose: Purpose) Error!Outcome {
-    const io = c.io;
     var methods = Methods.init(r.ssl_mode, addr == .unix);
     if (addr == .unix and nonEmpty(r.get("requirepeer")) != null) return error.RequirePeerUnsupported;
     var method = methods.next() orelse return error.SslNotSupported;
     connection: while (true) {
-        const stream = (switch (addr) {
-            // `.timeout` stays `.none`: std's Io.Threaded panics on any other
-            // value ("TODO implement netConnectIpPosix with timeout").
-            .ip => |ip| ip.connect(io, .{ .mode = .stream }),
-            .unix => |p| (net.UnixAddress{ .path = p }).connect(io),
-        }) catch |e| switch (e) {
+        const transport = c.dial(options, r.hosts[hi].host, addr) catch |e| switch (e) {
             error.Canceled => return error.Canceled,
-            else => return .next_address,
+            error.ConnectFailed => return .next_address,
         };
-        c.attach(stream);
+        c.attach(transport);
         // A direct TLS handshake has nothing to negotiate on the old socket.
         negotiate: while (true) {
             if (method == .ssl) {
@@ -2568,10 +2660,10 @@ fn fail(c: *Conn, e: Error) Error {
 
 /// SSLRequest and its one-byte answer.
 fn sslRequest(c: *Conn) Error!enum { accepted, refused } {
-    const w = &c.sock_w.interface;
+    const w = c.transport.?.writer;
     wire.writeSslRequest(w) catch return fail(c, error.ConnectionLost);
     w.flush() catch return fail(c, error.ConnectionLost);
-    const rd = &c.sock_r.interface;
+    const rd = c.transport.?.reader;
     const answer = rd.takeByte() catch return fail(c, error.ConnectionLost);
     switch (answer) {
         'S' => {
@@ -2662,7 +2754,7 @@ fn handshake(c: *Conn, r: *const config.Resolved, options: Options, tls: *Tls, h
         break :blk &c.key_log;
     } else null;
     c.tls = @as(tlsclient.Client, undefined);
-    tlsclient.Client.initInto(&c.tls.?, &c.sock_r.interface, &c.sock_w.interface, .{
+    tlsclient.Client.initInto(&c.tls.?, c.transport.?.reader, c.transport.?.writer, .{
         .host = .no_verification,
         .server_name = sniName(r, host),
         .ca = if (tls.have_root) .{ .bundle = .{ .gpa = c.gpa, .io = io, .lock = &tls.lock, .bundle = tls.roots } } else .no_verification,

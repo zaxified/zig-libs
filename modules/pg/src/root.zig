@@ -110,6 +110,7 @@ test {
         _ = @import("conn_test.zig");
         _ = @import("conn_tls_test.zig");
     }
+    _ = @import("pipe_test.zig");
     _ = @import("session_replay.zig");
     _ = @import("coverage.zig");
     _ = @import("libpq_sync.zig");
