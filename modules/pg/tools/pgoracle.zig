@@ -61,6 +61,9 @@ const default_libpq = "/usr/lib/x86_64-linux-gnu/libpq.so.5";
 extern "c" fn setlocale(category: c_int, locale: ?[*:0]const u8) ?[*:0]u8;
 const LC_ALL = 6; // glibc
 extern "c" var environ: [*:null]?[*:0]u8;
+const FILE = opaque {};
+extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*FILE;
+extern "c" fn fclose(f: *FILE) c_int;
 
 /// `PQconninfoOption` as the libpq documentation describes it (PQconndefaults).
 const ConninfoOption = extern struct {
@@ -552,12 +555,36 @@ fn execScript(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, path: []cons
     defer if (conn) |c| l.finish(c);
     var notices: Notices = .{ .gpa = a, .l = &l };
     var lo_state: script.LoState = .{};
+    var trace_file: ?*FILE = null;
     for (ops) |op| {
         notices.list.clearRetainingCapacity();
         if (op == .large_object) {
             try loCall(io, a, lib, &l, conn, op.large_object, &lo_state, out);
             try trailer(a, &l, conn, &notices, false, out);
             continue;
+        }
+        switch (op) {
+            .trace_on => |flags| {
+                const pqtrace = lib.lookup(*const fn (?*PGconn, *FILE) callconv(.c) void, "PQtrace") orelse return error.Missing;
+                const setflags = lib.lookup(*const fn (?*PGconn, c_int) callconv(.c) void, "PQsetTraceFlags") orelse return error.Missing;
+                trace_file = fopen("/tmp/pqtrace", "w") orelse return error.TraceFile;
+                pqtrace(conn, trace_file.?);
+                setflags(conn, @intCast(flags));
+                try out.writeAll("OK");
+                try trailer(a, &l, conn, &notices, false, out);
+                continue;
+            },
+            .trace_off => {
+                const untrace = lib.lookup(*const fn (?*PGconn) callconv(.c) void, "PQuntrace") orelse return error.Missing;
+                untrace(conn);
+                if (trace_file) |f| _ = fclose(f);
+                trace_file = null;
+                const traced = try std.Io.Dir.cwd().readFileAlloc(io, "/tmp/pqtrace", a, .limited(64 << 20));
+                try out.print("TRACE {x}", .{traced});
+                try trailer(a, &l, conn, &notices, false, out);
+                continue;
+            },
+            else => {},
         }
         // The calls that answer 1 or 0 print OK or FAIL instead of a result.
         const done: ?c_int = switch (op) {

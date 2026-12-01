@@ -3763,3 +3763,49 @@ test "large objects: malformed answers, the remaining arguments as sent, and fai
     try testing.expect(std.mem.indexOf(u8, p.written.items, "\x00\x01\x00\x00bbbb") != null);
     try testing.expectEqual(@as(usize, 0), std.mem.count(u8, calls, "B f1 f1 00000000  r1"));
 }
+
+test "tracing: Config.tracer from the startup packet on; libpq's trace, its flags and untrace" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const tr = @import("trace.zig");
+    var cfg_text: Writer.Allocating = .init(testing.allocator);
+    defer cfg_text.deinit();
+    var lt: tr.LibpqText = .{ .w = &cfg_text.writer, .flags = .{ .suppress_timestamps = true } };
+    const A = Answers(&.{
+        trust_ok,
+        msg('C', "SELECT 0\x00") ++ msg('Z', "I"),
+        msg('C', "SET\x00") ++ msg('Z', "I"),
+        msg('C', "SELECT 1\x00") ++ msg('Z', "I"),
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    var parsed = try conninfo.parse(testing.allocator, "host=127.0.0.1 user=u sslmode=disable");
+    defer parsed.deinit();
+    var r = try config.resolve(testing.allocator, &parsed, .none, null);
+    defer r.deinit();
+    const c = try tc.connect(testing.allocator, io, &r, .{ .dial = p.dialer(), .tracer = lt.tracer() }, null);
+    defer c.close();
+    const L = conn.libpq;
+    var r0 = try L.exec(c, "SELECT 0");
+    r0.deinit();
+    // libpq's trace replaces the configured tracer; flags 0 until set (timestamps on).
+    var text: Writer.Allocating = .init(testing.allocator);
+    defer text.deinit();
+    try L.trace(c, &text.writer);
+    L.setTraceFlags(c, 3);
+    var r1 = try L.exec(c, "SET a = 1");
+    r1.deinit();
+    L.untrace(c);
+    L.setTraceFlags(c, 0); // nothing: the trace is off
+    var r2 = try L.exec(c, "SELECT 1");
+    r2.deinit();
+    try testing.expectEqualStrings("F\t14\tQuery\t \"SET a = 1\"\nB\t8\tCommandComplete\t \"SET\"\nB\t5\tReadyForQuery\t I\n", text.written());
+    // The configured tracer saw the startup and the two other commands.
+    try testing.expectStringStartsWith(cfg_text.written(), "F\t27\tStartupMessage\t 3 0 \"user\" \"u\" \"database\" \"u\"\nB\t8\tAuthenticationOk\n");
+    try testing.expect(std.mem.indexOf(u8, cfg_text.written(), "B\t8\tAuthenticationOk\n") != null);
+    try testing.expect(std.mem.indexOf(u8, cfg_text.written(), "BackendKeyData\t 12345 '\\x01\\x02\\x03\\x04'\n") != null);
+    try testing.expect(std.mem.indexOf(u8, cfg_text.written(), "Query\t \"SELECT 0\"") != null);
+    try testing.expect(std.mem.indexOf(u8, cfg_text.written(), "Query\t \"SELECT 1\"") != null);
+    try testing.expect(std.mem.indexOf(u8, cfg_text.written(), "SET a") == null);
+}

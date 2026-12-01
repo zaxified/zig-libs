@@ -1991,12 +1991,48 @@ fn asyncScript(s: anytype) !void {
     try s.q("DROP TABLE pgq_p");
     try copyScript(s);
     try loScript(s);
+    try traceScript(s);
 }
 
 /// COPY through libpq's calls: IN (data, the end, CopyFail with a message,
 /// a bad row, through the extended protocol, ended by the next PQexec), OUT
 /// (text and binary, read synchronously and asynchronously, left to the
 /// next PQexec), and the calls outside a COPY.
+/// PQtrace around a few of every kind of exchange (regress mode and no
+/// timestamps, so the text is the same run to run; a run without regress
+/// mode where nothing varies).
+fn traceScript(s: anytype) !void {
+    const w = s.w;
+    try w.writeAll("TR\t1\n");
+    try s.q("SELECT 1 AS one, 'x\x01y'::text AS t, NULL AS n");
+    try w.writeAll("TU\n");
+    try w.writeAll("TR\t3\n");
+    try s.q("CREATE TEMP TABLE pgq_tr (a int, b bytea)");
+    try s.x("INSERT INTO pgq_tr VALUES ($1, $2)", "23,17", &.{ "7", "\x00\x01\xff" }, "0,1", 0);
+    try s.x("SELECT a, b FROM pgq_tr WHERE a = $1", "-", &.{"7"}, "-", 1);
+    try s.q("SELECT 1/0");
+    try s.q("DO $$BEGIN RAISE NOTICE 'hello %', 1; END$$");
+    try s.p("pgq_tr_s", "SELECT $1::int + 1", "-");
+    try s.op("DS", "pgq_tr_s");
+    try s.e("pgq_tr_s", &.{"41"}, "-", 0);
+    try s.op("CS", "pgq_tr_s");
+    try s.q("");
+    try s.q("LISTEN pgq_tr_ch; NOTIFY pgq_tr_ch, 'payload'");
+    try s.q("COPY (SELECT 1 UNION ALL SELECT 2) TO STDOUT");
+    try w.writeAll("W\t200\n");
+    try s.k("GD\t0", 3);
+    try s.k("G", 2);
+    try s.q("COPY pgq_tr (a) FROM STDIN");
+    try w.print("PD\t{x}\n", .{"9\n"});
+    try w.writeAll("PN\t-\nW\t200\n");
+    try s.k("G", 2);
+    // No large-object call here: libpq's go over the fast path
+    // (FunctionCall), this module's over SQL, so their traces differ by
+    // design.
+    try s.q("DROP TABLE pgq_tr");
+    try w.writeAll("TU\n");
+}
+
 /// Large objects through lo_* (libpq: the fast-path interface; here: the
 /// SQL functions), with the errors each one leaves in PQerrorMessage.
 fn loScript(s: anytype) !void {
@@ -2190,12 +2226,31 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
     var conn: ?*pg.conn.Conn = null;
     defer if (conn) |c| c.close();
     var lo_state: script.LoState = .{};
+    var trace_text: std.Io.Writer.Allocating = .init(gpa);
+    defer trace_text.deinit();
     for (ops) |op| {
         notices.list.clearRetainingCapacity();
         if (op == .large_object) {
             try oursLo(a, conn.?, op.large_object, &lo_state, out);
             try oursTrailer(a, gpa, conn.?, &notices, false, out);
             continue;
+        }
+        switch (op) {
+            .trace_on => |flags| {
+                trace_text.clearRetainingCapacity();
+                try pg.libpq.trace(conn.?, &trace_text.writer);
+                pg.libpq.setTraceFlags(conn.?, @intCast(flags));
+                try out.writeAll("OK");
+                try oursTrailer(a, gpa, conn.?, &notices, false, out);
+                continue;
+            },
+            .trace_off => {
+                pg.libpq.untrace(conn.?);
+                try out.print("TRACE {x}", .{trace_text.written()});
+                try oursTrailer(a, gpa, conn.?, &notices, false, out);
+                continue;
+            },
+            else => {},
         }
         // The calls libpq answers with 1 or 0 print OK or FAIL.
         const done: ?anyerror!void = switch (op) {

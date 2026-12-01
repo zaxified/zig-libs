@@ -111,6 +111,9 @@ notice_handler: ?NoticeHandler = null,
 /// `Conn.nextNotification` / `waitNotification` (the strings are valid
 /// during the call). Null: queued.
 notification_handler: ?NotificationHandler = null,
+/// Receives every protocol message both ways, from the first startup
+/// packet on (`pg.trace`: libpq's PQtrace text is `trace.LibpqText`).
+tracer: ?@import("trace.zig").Tracer = null,
 /// The password for each attempt, asked for when the attempt starts
 /// (rotating secrets, a vault, a cloud token), over `Host.password` and
 /// `password`. libpq's PQsetAuthDataHook is process-wide; this is the

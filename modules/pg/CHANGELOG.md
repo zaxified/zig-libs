@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **ADDITIVE (P2.4a):** tracing. `Config.tracer` / `Conn.setTracer` receive
+  every protocol message both ways (`pg.trace.Event`), from the startup packet on;
+  `pg.trace.LibpqText` writes libpq's PQtrace format; libpq's shape `libpq.trace`,
+  `untrace`, `setTraceFlags`. Live: the traced text against PQtrace's over the query
+  script's trace runs, 660 results, 0 differ.
+
 - **2026-12-01** — Verification (P2.3): delta mutation run over encodings, escaping and large
   objects, 525 killed and 18 equivalent or unobservable of 543, 0 open; card cumulative
   2793/3066. No defect found; the tests it asked for read the large-object calls as sent and

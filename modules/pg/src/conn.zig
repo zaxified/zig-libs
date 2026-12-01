@@ -79,6 +79,8 @@ const message = @import("message.zig");
 const ServerError = @import("server_error.zig").ServerError;
 const encoding = @import("encoding.zig");
 const escape = @import("escape.zig");
+const trace = @import("trace.zig");
+const trace_mod = trace;
 
 const net = std.Io.net;
 const Reader = std.Io.Reader;
@@ -1251,6 +1253,12 @@ pub const Conn = struct {
     peer_ip: ?net.IpAddress = null,
     peer_unix_buf: [net.UnixAddress.max_len + 1]u8 = undefined,
     peer_unix_len: usize = 0,
+    /// Every message, both ways (`Config.tracer`, or libpq's PQtrace).
+    tracer: ?trace.Tracer = null,
+    /// The pass-through writer that hands the messages sent to `tracer`.
+    trace_tee: ?*trace.Tee = null,
+    /// libpq.trace's text tracer, owned; `tracer` is it while it is on.
+    libpq_trace: ?*trace.LibpqText = null,
     /// After startup: what libpq's PGconn keeps between queries.
     notice_handler: ?NoticeHandler = null,
     notification_handler: ?Config.NotificationHandler = null,
@@ -1313,10 +1321,36 @@ pub const Conn = struct {
         return c.transport.?.reader;
     }
 
-    /// The protocol stream to the server; `flush` sends it.
+    /// The protocol stream to the server; `flush` sends it. While a tracer
+    /// is on, a pass-through that hands it each message.
     pub fn writer(c: *Conn) *Writer {
-        if (c.tls) |*t| return &t.writer;
-        return c.transport.?.writer;
+        const w = if (c.tls) |*t| &t.writer else c.transport.?.writer;
+        if (c.trace_tee) |tee| {
+            tee.target = w;
+            return &tee.interface;
+        }
+        return w;
+    }
+
+    /// Turns tracing on with `t` (or off with null) from here on.
+    pub fn setTracer(c: *Conn, t: ?trace.Tracer) Allocator.Error!void {
+        if (t) |tr| {
+            if (c.trace_tee == null) {
+                const tee = try c.gpa.create(trace.Tee);
+                tee.* = .{ .tracer = tr, .gpa = c.gpa };
+                c.trace_tee = tee;
+            }
+            c.trace_tee.?.tracer = tr;
+        } else if (c.trace_tee) |tee| {
+            tee.deinit();
+            c.gpa.destroy(tee);
+            c.trace_tee = null;
+        }
+        c.tracer = t;
+    }
+
+    fn traceBackend(c: *Conn, tag: u8, payload: []const u8) void {
+        if (c.tracer) |t| t.event(t.ctx, .{ .message = .{ .direction = .backend, .tag = tag, .payload = payload } });
     }
 
     pub fn flush(c: *Conn) Writer.Error!void {
@@ -2468,6 +2502,7 @@ pub const Conn = struct {
             const whole = rd.peek(frame.header_len + hdr.payload_len) catch |e| return c.readFailed(e, true);
             rd.toss(frame.header_len + hdr.payload_len);
             const payload = whole[frame.header_len..];
+            c.traceBackend(hdr.tag, payload);
             const msg = wire.decode(.{ .tag = hdr.tag, .payload = payload }) catch {
                 c.desync();
                 return error.ProtocolViolation;
@@ -2489,6 +2524,7 @@ pub const Conn = struct {
         }
         const buf = try list.toOwnedSlice(c.gpa);
         errdefer c.gpa.free(buf);
+        c.traceBackend(hdr.tag, buf);
         const msg = wire.decode(.{ .tag = hdr.tag, .payload = buf }) catch {
             c.desync();
             return error.ProtocolViolation;
@@ -2562,6 +2598,8 @@ pub const Conn = struct {
         for (c.notifications.items[c.notification_head..]) |*n| n.deinit(c.gpa);
         c.notifications.deinit(c.gpa);
         c.m.deinit(c.gpa);
+        c.setTracer(null) catch unreachable;
+        if (c.libpq_trace) |lt| c.gpa.destroy(lt);
         std.crypto.secureZero(u8, &c.cancel_key_buf);
         const gpa = c.gpa;
         // The buffers held the password or the SCRAM messages, and the
@@ -2960,6 +2998,41 @@ pub const libpq = struct {
     pub const loUnlink = lo.loUnlink;
     pub const loImport = lo.loImport;
     pub const loExport = lo.loExport;
+
+    /// PQtrace: every message from here on, in libpq's text format, to
+    /// `w` (flushed by `untrace`); timestamps on (UTC). Replaces a tracer
+    /// set by `Config.tracer` until `untrace`.
+    pub fn trace(c: *Conn, w: *Writer) Allocator.Error!void {
+        untrace(c);
+        const lt = c.libpq_trace orelse blk: {
+            const n = try c.gpa.create(trace_mod.LibpqText);
+            c.libpq_trace = n;
+            break :blk n;
+        };
+        lt.* = .{ .w = w, .io = c.io };
+        try c.setTracer(lt.tracer());
+    }
+
+    /// PQuntrace: tracing off (the writer flushed); a `Config.tracer` is
+    /// back.
+    pub fn untrace(c: *Conn) void {
+        const lt = c.libpq_trace orelse return;
+        if (c.tracer) |t| if (t.ctx == @as(?*anyopaque, lt)) {
+            lt.w.flush() catch {};
+            c.setTracer(c.cfg.tracer) catch {
+                c.setTracer(null) catch unreachable;
+            };
+        };
+    }
+
+    /// PQsetTraceFlags (PQTRACE_SUPPRESS_TIMESTAMPS 1, PQTRACE_REGRESS_MODE
+    /// 2); nothing when libpq's trace is not on.
+    pub fn setTraceFlags(c: *Conn, flags: i32) void {
+        const lt = c.libpq_trace orelse return;
+        const t = c.tracer orelse return;
+        if (t.ctx != @as(?*anyopaque, lt)) return;
+        lt.flags = @bitCast(@as(u32, @bitCast(flags)));
+    }
 
     /// PQsetErrorVerbosity: for the results that arrive from now on; the
     /// previous setting.
@@ -3644,6 +3717,8 @@ pub fn connect(gpa: Allocator, io: std.Io, cfg: *const Config, diag: ?*Diagnosti
     // failure after connecting would have to undo the connection with it.
     c.cfg = try cfg.clone(gpa);
     errdefer c.cfg.deinit();
+    try c.setTracer(cfg.tracer);
+    errdefer c.setTracer(null) catch unreachable;
     // What a failed connect leaves in the query machine (a target check's
     // query) goes with it.
     errdefer c.m.deinit(gpa);
@@ -4038,8 +4113,10 @@ fn sslRequest(c: *Conn) Error!enum { accepted, refused } {
     const w = c.transport.?.writer;
     wire.writeSslRequest(w) catch return fail(c, error.ConnectionLost);
     w.flush() catch return fail(c, error.ConnectionLost);
+    if (c.tracer) |t| t.event(t.ctx, .{ .message = .{ .direction = .frontend, .tag = null, .payload = "\x04\xd2\x16\x2f" } });
     const rd = c.transport.?.reader;
     const answer = rd.takeByte() catch return fail(c, error.ConnectionLost);
+    if (c.tracer) |t| t.event(t.ctx, .{ .char_response = .{ .kind = "SSLResponse", .byte = answer } });
     switch (answer) {
         'S' => {
             // Whatever is buffered already came before the handshake, in
@@ -4243,6 +4320,7 @@ fn runStartup(c: *Conn, cfg: *const Config, hi: usize, d: *Diagnostic) Error!Sta
     });
     defer s.deinit();
     const w = c.writer();
+    if (c.trace_tee) |tee| tee.untagged_next = true;
     s.begin(w) catch |e| return fail(c, e);
     c.flush() catch return fail(c, error.ConnectionLost);
     var cert_checked = false;
@@ -4252,7 +4330,7 @@ fn runStartup(c: *Conn, cfg: *const Config, hi: usize, d: *Diagnostic) Error!Sta
     while (true) {
         messages += 1;
         if (messages > max_startup_messages) return fail(c, error.ProtocolViolation);
-        const msg = readMessage(c.reader(), s.auth_ok) catch |e| return fail(c, e);
+        const msg = readMessage(c.reader(), s.auth_ok, c.tracer) catch |e| return fail(c, e);
         const ev = s.handle(msg, w) catch |e| {
             if (e == error.ServerError) {
                 const se = s.serverError().?;
@@ -4289,7 +4367,7 @@ fn runStartup(c: *Conn, cfg: *const Config, hi: usize, d: *Diagnostic) Error!Sta
     return .ready;
 }
 
-fn readMessage(rd: *Reader, authenticated: bool) Error!wire.Backend {
+fn readMessage(rd: *Reader, authenticated: bool, tracer: ?trace.Tracer) Error!wire.Backend {
     const h = rd.takeArray(frame.header_len) catch return error.ConnectionLost;
     const hdr = frame.parseHeader(h) catch return error.ProtocolViolation;
     const limit: u32 = if (authenticated) max_startup_message else switch (hdr.tag) {
@@ -4298,6 +4376,7 @@ fn readMessage(rd: *Reader, authenticated: bool) Error!wire.Backend {
     };
     if (hdr.payload_len > limit - 4) return error.ProtocolViolation;
     const payload = rd.take(hdr.payload_len) catch return error.ConnectionLost;
+    if (tracer) |t| t.event(t.ctx, .{ .message = .{ .direction = .backend, .tag = hdr.tag, .payload = payload } });
     return wire.decode(.{ .tag = hdr.tag, .payload = payload }) catch error.ProtocolViolation;
 }
 

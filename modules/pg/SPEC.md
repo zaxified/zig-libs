@@ -481,6 +481,17 @@ path for code ported from libpq; `Conn` itself has only this API (owner, 2026-12
   (and never `8D 20`, the pair libpq writes in place of an invalid character), EUC_CN and EUC_KR
   never take a 0x8E/0x8F lead, EUC_JP's SS2 takes only half-width katakana (A1–DF).
   MULE_INTERNAL (libpq's number 7) is gone from the pinned release.
+- **Tracing** (P2.4a; the field: pgx's `QueryTracer` / `tracelog`, rust-postgres' `log` of
+  messages). `Config.tracer` receives every protocol message both ways as a structured event
+  (`trace.Event.message`: direction, tag — null for the untagged startup packets — and the
+  payload) from the first startup packet on, and the server's one-byte SSLRequest answer
+  (`char_response`); the events come inside the call that sent or read the message. Messages
+  sent go through a pass-through writer that splits the byte stream into messages, so a
+  Bind larger than any buffer is still one event. `trace.LibpqText` is libpq's PQtrace format
+  as one tracer (flags: `suppress_timestamps`, `regress_mode` masking OIDs, process ids, keys
+  and an error's file/line/routine; timestamps in UTC where libpq prints local time).
+  Query-level events (start/end with duration and rows) and connect attempts are not there
+  yet (Backlog).
 - **Large objects** (P2.3c; the field: pgx's LargeObjects, which needs a transaction). Over
   the server's SQL functions (`lo_open`, `loread`, `lowrite`, `lo_lseek64`, `lo_tell64`,
   `lo_truncate64`, `lo_close`, `lo_create`, `lo_unlink`), each one extended-protocol round
@@ -522,6 +533,10 @@ in this part are `libpq.*`, except `nextNotification`, `waitNotification` and
   `setClientEncoding` (PQexec of `set client_encoding to '…'`; the name goes in as an escaped
   literal, where libpq pastes it as it is; "auto" is the environment's locale codeset). Before
   the server reports standard_conforming_strings, it is off, as in libpq.
+- **Tracing** (P2.4a): `trace(c, writer)` (PQtrace: flags 0, so timestamps on; it replaces a
+  `Config.tracer` until `untrace`), `untrace` (flushes the writer), `setTraceFlags` (nothing
+  while tracing is off). A large-object call traces as Parse/Bind… where libpq's traces a
+  FunctionCall (the fast path), and libpq's first one also its lookup query.
 - **Large objects** (P2.3c): `loOpen`, `loClose`, `loRead`, `loWrite`, `loLseek(64)`,
   `loCreat`, `loCreate`, `loTell(64)`, `loTruncate(64)`, `loUnlink` with libpq's results (-1,
   or OID 0, for a failure; the server's error in `errorMessage`, which each call starts
@@ -848,6 +863,12 @@ differences at first capture, stable across runs.
 
 The asynchronous script found one more: PQnotifies (and PQisBusy) parse what is already
 received before answering, so `nextNotification` does too.
+
+PQtrace (P2.4a, 2026-12-01) adds `TR` / `TU` around two runs, printing the traced text: one
+without regress mode over constants, one in regress mode over a temporary table, extended
+queries with binary and NULL parameters and a binary result, an error, a notice, prepare /
+describe / execute / close of a named statement, an empty query, LISTEN and NOTIFY, COPY out
+and COPY in. 660 results, 0 differences at first capture.
 
 Large objects (P2.3c, 2026-12-01) add 45 `LO` operations, libpq's `lo_*` (fast path) against
 `pg.libpq.lo*` (SQL functions), each printing its result, the data read and PQerrorMessage:
@@ -1302,5 +1323,6 @@ Planned, in this order (phase 1 aims at grade 3):
   - single-row and chunked results, COPY in/out/both, replication connections;
   - client-side password encryption;
   - OAuth bearer authentication;
-  - the TLS key log, protocol trace;
+  - the TLS key log; query-level trace events (start/end, duration, rows) and connect
+    attempts;
   - a benchmark against libpq.

@@ -30,6 +30,10 @@
 //!                                            COPYEND (-1) or COPYERR (-2)
 //!     W   <ms>                               sleep (the whole reply arrives,
 //!                                            so what libpq has read is fixed)
+//!     TR  <flags>                            PQtrace (to a file on libpq's side)
+//!                                            + PQsetTraceFlags
+//!     TU                                     PQuntrace; prints `TRACE <hex>`, the
+//!                                            text traced since TR
 //!     LO  <func> <a1> <a2> <a3> <data>       a large-object call (`LoFunc`):
 //!                                            numbers, `$` for the OID the last
 //!                                            creat/create/import gave, `@` for
@@ -71,6 +75,8 @@ pub const Op = union(enum) {
     put_copy_end: ?[]const u8,
     get_copy_data: bool,
     large_object: struct { func: LoFunc, args: [3]i64, data: []const u8 },
+    trace_on: u32,
+    trace_off,
 };
 
 pub const LoFunc = enum { open, close, read, write, lseek, lseek64, creat, create, tell, tell64, truncate, truncate64, unlink, import, import_oid, @"export" };
@@ -131,6 +137,8 @@ fn parseLine(a: std.mem.Allocator, line: []const u8) !Op {
         const m = f.next().?;
         return .{ .put_copy_end = if (std.mem.eql(u8, m, "-")) null else try unhex(a, m) };
     }
+    if (std.mem.eql(u8, kind, "TR")) return .{ .trace_on = try std.fmt.parseInt(u32, f.next().?, 10) };
+    if (std.mem.eql(u8, kind, "TU")) return .trace_off;
     if (std.mem.eql(u8, kind, "LO")) {
         const func = std.meta.stringToEnum(LoFunc, f.next().?) orelse return error.UnknownOperation;
         var args: [3]i64 = undefined;
