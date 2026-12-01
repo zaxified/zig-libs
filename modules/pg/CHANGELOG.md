@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — Verification (P2.2): delta mutation run over COPY, 174 killed and 37 equivalent or
+  unobservable of 211, 0 open; card cumulative 2268/2523. FIXES found by it: `CopyOut.reader()`
+  now has a buffer (buffered reads asserted before); a second `CopyBoth.finish` says
+  `RowsClosed`.
+
 - **2026-12-01** — Tests (P2.2e): the `pg-api` fuzz harness also runs `copyIn` and `copyOut` (read
   whole or left to `finish`); 800,000 runs clean after it found three faults in the new COPY
   path, fixed before release: a result set after a COPY's end reached a `.?` and an

@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-11-30 · mutation 2026-12-01 (2094/2312, 218 eq) · src f670c469abd261f4
+**Audit:** review 2026-11-30 · mutation 2026-12-01 (2268/2523, 255 eq) · src ce57005ff3717131
 
 **Hardening:** fuzz 2026-12-01 (`pg-api`, the query API over an in-memory transport: `query`/`exec`/`simpleQuery`/`batch`, and since P2.1 `prepare` with the statement run and `cache_statement` miss + hit (800,000 runs, 47 s, clean after it found a DataRow answering a Describe and a failed prepare leaving its cursor open), rows read whole, in part (D3 drain) or collected, batches abandoned midway, generated reply streams damaged or with a well-formed row one column too wide; oracle: the genuine stream gives every operation its planned outcome, a broken connection answers every later call `ConnectionBroken`; 800,000 runs, 8 jobs, 54 s, clean; `pg-replies` 1,600,000 runs again after `stream_rows`, clean; planted mutants: a drain that stops at the first null and a missing row-width check, both found — each only after the harness gained what it lacked, an abandoned batch and a wide row) · fuzz 2026-11-30 (deterministic driver, PG_FUZZ: `pg-startup` 160,000 runs over the recorded cleartext, MD5 and SCRAM sessions, damaged — a SCRAM session gets in only with every authentication message intact; `pg-replies` 1,600,000 runs of generated reply streams for random commands, one at a time and pipelined, damaged or a message dropped — the genuine stream answers every command with its results; `pg-conninfo` 1,600,000 connection strings with damaged password and service files; `pg-message` 1,600,000 error texts; reach 100 %, every outcome label hit; 8 jobs, 37 s, clean. The first runs found the overflow of a server's absurd error position, also found by the sweep. Harness check by planted mutants: a skipped server-signature check, a sync popped by an error at the sync point, a frame length under 4, a DataRow of the wrong width, an abort that swallows the sync — all 5 found within 20,000 seeds, after two misses asked for an error at the sync point, a wrong-width row and a result-shape oracle) · ct 2026-11-30 (ctgrind: `scram` PBKDF2, keys, proof and the server-signature check with the password tainted, `md5` the MD5 response; in-file 0 for both, the proof, the MD5 response and the verdict declassified where they go on the wire or are the call's answer; found and fixed: the MD5 inner digest — password-equivalent — went through std's table hex; positive control: a branch on the verdict and std's hex add 1 and 2 contexts) · panic 2026-11-30 (independent sweep of every pub entry point: a server's position of 20+ digits overflowed the error cursor; malformed root certificates reached std's parser; an announced 1 GiB message was allocated from its header; endless ParameterStatus names, startup messages and unread NOTIFYs grew without bound, now capped (256 names, 10,000 startup messages, 65,536 NOTIFYs with the oldest dropped and counted); a password file was read once per host; a lookup with over 256 addresses deadlocked; a 65–82 kB message over TLS stalled `consumeInput`; a Bind over 2 GiB left a Parse half sent; caller-contract asserts → checked panics or totals (`Result.value` out of range is null, as PQgetvalue's NULL), a hand-made cancel token and a year-plus wait are checked)
 
@@ -1020,6 +1020,18 @@ encoders repeat, the idle machine after `.done`, result bookkeeping without memo
 reset every call redoes). It found one defect: after a changed plan had emptied the cache, a
 DISCARD ALL left the dropped statement's name to be closed, and the next prepare sent a Close
 for a statement the server had already dropped (the cache now keeps its own epoch).
+
+**Delta mutation run (2026-12-01, P2.2, added to the card).** COPY: `CopyIn`, `CopyOut`,
+`CopyBoth`, `copyIn` / `copyOut` / `copyBoth`, `startCopy`, `copyEnd`, `copyNext`, `leaveCopy`,
+libpq's three COPY calls and PQexecStart's COPY exits, the Machine's COPY transitions: 211
+mutants against 3279f511f by one preparer. First pass: 83 KILLED, 10 HANG, 118 SURVIVED —
+the writers' message framing under large, splatted and vectored writes, failures at each stage,
+stale objects, timeouts and cancellation of COPY reads. Three reruns after tests reading the
+client's CopyData back. Final: **174 killed, 37 equivalent or unobservable, 0 open, of 211**
+(checks a later step repeats, flags `copyNext` makes redundant, the idle machine after `.done`,
+deadline resets). It found two defects in the new API: `CopyOut.reader()` had no buffer, so
+`takeByte` or a line read hit `std.Io.Reader`'s capacity assertion (it now has 64 KiB), and a
+second `CopyBoth.finish` ran again instead of answering `RowsClosed`.
 
 **Review (2026-11-30, independent, logic security).** Eight classes, each with a verdict from the
 code: TLS downgrade and stripping, authentication policy, SCRAM, certificate verification,
