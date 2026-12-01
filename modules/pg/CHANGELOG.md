@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **ADDITIVE + BREAKING (unreleased API, P2.0g):** a canceled task or a call's
+  timeout (`Args.timeout`, `CallOptions.timeout` of `simpleQuery` / `batch`, which now take
+  options) cancels the statement at the server (CancelRequest, answer drained within
+  `Config.cancel_drain_timeout`, `Io.recancel`); the connection stays usable. `ReplyError`
+  gains `Canceled` and `Timeout`. A connection keeps an owned copy of its `Config`
+  (`Config.clone`).
+
 - **2026-12-01** — **ADDITIVE + BREAKING (unreleased API, P2.0f hooks):** `Config.credentials`
   (a password per attempt, wiped after it), `Config.after_connect` (runs on the ready
   connection; a rejection tries the next host, `AfterConnectRejected`),

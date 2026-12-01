@@ -2233,6 +2233,9 @@ fn queryDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process
     std.debug.print("interop-pg: query API vs libpq's shape: {d} checks, {d} differences\n", .{ api_n, api_bad });
     n += api_n;
     mismatches += api_bad;
+    const int_n, const int_bad = try interruptCheck(gpa, io, ci);
+    n += int_n;
+    mismatches += int_bad;
     return .{ n, mismatches };
 }
 
@@ -2589,7 +2592,7 @@ fn apiCheck(gpa: std.mem.Allocator, io: std.Io, info: []const u8) !struct { usiz
             try canonResult(a, &t.writer, &res);
         }
         var o: std.Io.Writer.Allocating = .init(a);
-        var res = try c.simpleQuery(multi);
+        var res = try c.simpleQuery(multi, .{});
         defer res.deinit();
         while (true) {
             const rows = res.next() catch |e| switch (e) {
@@ -2622,7 +2625,7 @@ fn apiCheck(gpa: std.mem.Allocator, io: std.Io, info: []const u8) !struct { usiz
         try pg.libpq.exitPipelineMode(c);
 
         var o: std.Io.Writer.Allocating = .init(a);
-        var b = try c.batch();
+        var b = try c.batch(.{});
         defer b.deinit();
         for (queued[0..3]) |q| try b.query(q, .{});
         try b.sync();
@@ -2636,6 +2639,56 @@ fn apiCheck(gpa: std.mem.Allocator, io: std.Io, info: []const u8) !struct { usiz
             .sync => try o.writer.writeAll("SYNC\n"),
         };
         Pair.check("batch", t.written(), o.written(), &n, &bad);
+    }
+    return .{ n, bad };
+}
+
+/// A call's timeout and a canceled task against the real server: the
+/// statement is canceled there (57014), the answer read, the connection
+/// usable after.
+fn interruptCheck(gpa: std.mem.Allocator, io: std.Io, info: []const u8) !struct { usize, usize } {
+    var cfg = try pg.Config.fromConninfo(gpa, info, .none, null);
+    defer cfg.deinit();
+    const c = try pg.conn.connect(gpa, io, &cfg, null);
+    defer c.close();
+    var n: usize = 0;
+    var bad: usize = 0;
+    const Check = struct {
+        fn usable(conn: *pg.conn.Conn) bool {
+            const se = conn.serverError() orelse return false;
+            if (!se.sqlstate.eql("57014")) return false;
+            const done = conn.exec("SELECT 1", .{}) catch return false;
+            return std.mem.eql(u8, done.tag(), "SELECT 1");
+        }
+        fn sleep(conn: *pg.conn.Conn) pg.conn.CallError!pg.Complete {
+            return conn.exec("SELECT pg_sleep(30)", .{});
+        }
+    };
+    {
+        n += 1;
+        const t0 = std.Io.Clock.awake.now(io);
+        const got = c.exec("SELECT pg_sleep(30)", .{ .timeout = .fromMilliseconds(300) });
+        const ms = t0.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+        if (got) |_| {
+            bad += 1;
+            std.debug.print("FAIL: timeout: pg_sleep(30) finished\n", .{});
+        } else |e| if (e != error.Timeout or !Check.usable(c) or ms > 5000) {
+            bad += 1;
+            std.debug.print("FAIL: timeout: {t} after {d} ms\n", .{ e, ms });
+        } else std.debug.print("interop-pg: timeout 300 ms: canceled at the server (57014) in {d} ms, connection usable\n", .{ms});
+    }
+    {
+        n += 1;
+        var fut = try io.concurrent(Check.sleep, .{c});
+        try io.sleep(.fromMilliseconds(300), .awake);
+        const got = fut.cancel(io);
+        if (got) |_| {
+            bad += 1;
+            std.debug.print("FAIL: canceled task: pg_sleep(30) finished\n", .{});
+        } else |e| if (e != error.Canceled or !Check.usable(c)) {
+            bad += 1;
+            std.debug.print("FAIL: canceled task: {t}\n", .{e});
+        } else std.debug.print("interop-pg: canceled task: canceled at the server (57014), connection usable\n", .{});
     }
     return .{ n, bad };
 }

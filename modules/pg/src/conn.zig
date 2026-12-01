@@ -198,6 +198,17 @@ pub const Args = struct {
     /// The result columns' formats, by the same rule: empty is all text
     /// (libpq's default).
     result_formats: []const wire.Format = &.{},
+    /// How long the call may take, its rows included; past it the command
+    /// is canceled at the server and the call fails with `error.Timeout`.
+    /// Null: no bound. Needs an `Io` that runs a task concurrently (on a
+    /// single-threaded one the wait is not bounded).
+    timeout: ?std.Io.Duration = null,
+};
+
+/// The options of `Conn.simpleQuery` and `Conn.batch`.
+pub const CallOptions = struct {
+    /// As `Args.timeout`, for the whole script or batch.
+    timeout: ?std.Io.Duration = null,
 };
 
 /// Why a request was refused before anything was sent (the connection is
@@ -212,7 +223,13 @@ pub const RequestError = error{
 };
 
 /// What reading the replies can fail with.
-pub const ReplyError = Allocator.Error || error{
+pub const ReplyError = Allocator.Error || std.Io.Cancelable || error{
+    /// `Args.timeout` / the call's timeout passed. The server was asked to
+    /// cancel the command and its answer read: the connection is usable
+    /// (unless the answer did not come within `Config.cancel_drain_timeout`;
+    /// then it is closed). `error.Canceled` (the task was canceled) is
+    /// handled the same way.
+    Timeout,
     /// The server refused the command (`Conn.serverError()` has it); the
     /// connection is usable.
     ServerError,
@@ -598,7 +615,7 @@ pub const Batch = struct {
 
 /// What a query call fails with. A server's ErrorResponse is not one of
 /// these: it is a result (`.fatal_error`), as in libpq.
-pub const QueryError = Allocator.Error || error{
+pub const QueryError = Allocator.Error || std.Io.Cancelable || error{
     /// An earlier transport or protocol failure ended the connection.
     ConnectionBroken,
     /// The connection failed now; it is broken from here on.
@@ -821,6 +838,13 @@ pub const Conn = struct {
     /// drains it first (D3). `cursor_gen` tells a drained cursor apart.
     cursor_open: bool = false,
     cursor_gen: u32 = 0,
+    /// When the open call must end (its timeout); null: no bound.
+    deadline: ?std.Io.Clock.Timestamp = null,
+    /// A canceled or timed-out call's drain is running.
+    interrupting: bool = false,
+    /// The configuration the connection was made with (an owned copy), for
+    /// the cancel request a canceled call sends.
+    cfg: Config = .{},
     /// A batch's commands queued after its last sync point.
     unsynced: usize = 0,
     /// A Flush request went out for them (results come without a sync).
@@ -936,6 +960,7 @@ pub const Conn = struct {
     /// connection is drained first.
     pub fn query(c: *Conn, sql: []const u8, args: Args) CallError!Rows {
         try c.beginCall();
+        c.setDeadline(args.timeout);
         try c.sendExtended(sql, args);
         var rows: Rows = .{ .c = c, .gen = c.cursor_gen };
         errdefer rows.deinit();
@@ -959,8 +984,9 @@ pub const Conn = struct {
     /// results. `results.next()` gives each statement's `Rows` in turn. The
     /// server stops at the first error (`error.ServerError`); statements
     /// before it are done (and committed, outside a transaction block).
-    pub fn simpleQuery(c: *Conn, sql: []const u8) CallError!Results {
+    pub fn simpleQuery(c: *Conn, sql: []const u8, opts: CallOptions) CallError!Results {
         try c.beginCall();
+        c.setDeadline(opts.timeout);
         c.sendStart() catch |e| return callError(e);
         if (std.mem.indexOfScalar(u8, sql, 0) != null) return error.EmbeddedNul;
         const text = try c.gpa.dupe(u8, sql);
@@ -972,6 +998,10 @@ pub const Conn = struct {
         c.sendDone(.simple, text) catch |e| return callError(e);
         c.cursor_open = true;
         return .{ .rows = .{ .c = c, .gen = c.cursor_gen, .mode = .script } };
+    }
+
+    fn setDeadline(c: *Conn, timeout: ?std.Io.Duration) void {
+        c.deadline = if (timeout) |t| .fromNow(c.io, .{ .raw = clampWait(t), .clock = .awake }) else null;
     }
 
     /// Before a call: an open cursor is drained (D3), and the previous
@@ -1001,6 +1031,7 @@ pub const Conn = struct {
             .columns, .row => {},
         };
         if (c.m.pipeline != .off) c.m.exitPipeline() catch unreachable; // everything taken
+        if (!c.interrupting) c.deadline = null;
     }
 
     // ── batches (the pipeline, as an object) ────────────────────────────────
@@ -1010,8 +1041,9 @@ pub const Conn = struct {
     /// with `b.next`. Nothing waits for a round trip between queued
     /// queries. An open `Rows`/`Results` is drained first, and a batch left
     /// open is drained by the next call (D3).
-    pub fn batch(c: *Conn) CallError!Batch {
+    pub fn batch(c: *Conn, opts: CallOptions) CallError!Batch {
         try c.beginCall();
+        c.setDeadline(opts.timeout);
         if (c.broken) return error.ConnectionBroken;
         if (!c.m.enterPipeline()) @panic("pg: Conn.batch while a libpq-shaped call is in progress");
         c.cursor_open = true;
@@ -1067,6 +1099,7 @@ pub const Conn = struct {
             error.EmbeddedNul => error.EmbeddedNul,
             error.TooLarge => error.TooLarge,
             error.InvalidArgument => error.InvalidArgument,
+            error.Canceled => error.Canceled,
             error.CopyInProgress, error.CommandInProgress, error.NotAllowedInPipelineMode, error.NotInPipelineMode, error.UncollectedResults => @panic("pg: Conn.query while a libpq-shaped call (send…, pipeline mode) is in progress"),
         };
     }
@@ -1102,12 +1135,24 @@ pub const Conn = struct {
                 .need_input => {},
             }
             if (c.broken) return c.lostCommand();
-            c.flush() catch {
-                c.broken = true;
-                return c.lostCommand();
+            // A write is not a point to stop at: half a request would stay.
+            {
+                const old = c.io.swapCancelProtection(.blocked);
+                defer _ = c.io.swapCancelProtection(old);
+                c.flush() catch {
+                    c.broken = true;
+                    return c.lostCommand();
+                };
+            }
+            if (c.deadline) |dl| switch (try c.waitUntil(dl)) {
+                .ready => {},
+                .again => continue,
+                .timeout => return c.interrupt(.timeout),
+                .canceled => return c.interrupt(.canceled),
             };
             var msg = c.readBackend() catch |e| switch (e) {
                 error.ConnectionLost => return c.lostCommand(),
+                error.Canceled => return c.interrupt(.canceled),
                 else => return replyError(e),
             };
             if (c.m.status == .busy) switch (msg.msg) {
@@ -1139,6 +1184,70 @@ pub const Conn = struct {
         }
     }
 
+    /// Waits, at most until `dl`, for a whole message to read (or one that
+    /// is read in full as it arrives: larger than the buffer can hold).
+    fn waitUntil(c: *Conn, dl: std.Io.Clock.Timestamp) ReplyError!enum { ready, again, timeout, canceled } {
+        c.decryptBuffered() catch |e| return replyError(e);
+        if (c.messageBuffered() or c.largeMessageNext()) return .ready;
+        const left = dl.durationFromNow(c.io).raw;
+        if (left.nanoseconds <= 0) return .timeout;
+        c.waitInput(left) catch |e| switch (e) {
+            // A single-threaded Io: the read is not bounded.
+            error.ConcurrencyUnavailable => return .ready,
+            error.Canceled => return .canceled,
+            else => return replyError(@errorCast(e)),
+        };
+        if (c.broken) return c.lostCommand();
+        return .again;
+    }
+
+    /// The next message is larger than the read buffer waits for: it is
+    /// read as it arrives (`readBackend`), not waited for whole.
+    fn largeMessageNext(c: *Conn) bool {
+        const rd = c.reader();
+        const b = rd.buffered();
+        if (rd.bufferedLen() == rd.buffer.len) return true;
+        if (b.len < frame.header_len) return false;
+        const len = std.mem.readInt(u32, b[1..5], .big);
+        return len >= 4 and len - 4 > c.waitableLen();
+    }
+
+    /// A canceled or timed-out call: the server is asked to cancel the
+    /// command (a CancelRequest over a new connection, as `cancel` sends
+    /// it) and its answer is read to the end of the command within
+    /// `Config.cancel_drain_timeout`, all under cancel protection; then the
+    /// cancellation is re-armed (`Io.recancel`). Past that bound, or when
+    /// the drain fails, the connection is closed.
+    fn interrupt(c: *Conn, why: enum { canceled, timeout }) ReplyError {
+        if (c.interrupting) {
+            // The drain itself ran out of time: give the connection up.
+            c.broken = true;
+            c.desynced = true;
+            return error.Timeout;
+        }
+        c.interrupting = true;
+        const old = c.io.swapCancelProtection(.blocked);
+        if (c.cancelToken()) |tok| cancel(c.gpa, c.io, &c.cfg, &tok, null) catch {};
+        c.deadline = .fromNow(c.io, .{ .raw = clampWait(c.cfg.cancel_drain_timeout), .clock = .awake });
+        c.drainCursor() catch {
+            c.broken = true;
+            c.desynced = true;
+            c.m.lost(c.gpa);
+            c.cursor_open = false;
+            c.cursor_gen +%= 1;
+        };
+        c.deadline = null;
+        c.interrupting = false;
+        _ = c.io.swapCancelProtection(old);
+        switch (why) {
+            .canceled => {
+                c.io.recancel();
+                return error.Canceled;
+            },
+            .timeout => return error.Timeout,
+        }
+    }
+
     /// The connection ended under the open command: the command is gone.
     fn lostCommand(c: *Conn) ReplyError {
         c.m.lost(c.gpa);
@@ -1149,6 +1258,7 @@ pub const Conn = struct {
 
     fn replyError(e: QueryError) ReplyError {
         return switch (e) {
+            error.Canceled => error.Canceled,
             error.OutOfMemory => error.OutOfMemory,
             error.ConnectionLost => error.ConnectionLost,
             error.ConnectionBroken => error.ConnectionBroken,
@@ -1355,7 +1465,9 @@ pub const Conn = struct {
     /// in place; a larger one (a big value) is read into an allocation.
     fn readBackend(c: *Conn) QueryError!Message {
         const rd = c.reader();
-        const h = rd.takeArray(frame.header_len) catch return c.lost();
+        // Peeked, then taken: a read canceled while waiting consumes
+        // nothing, and the stream is still at a message start.
+        const h = rd.peekArray(frame.header_len) catch |e| return c.readFailed(e, false);
         const hdr = frame.parseHeader(h) catch {
             c.desync();
             return error.ProtocolViolation;
@@ -1364,10 +1476,12 @@ pub const Conn = struct {
             c.desync();
             return error.MessageTooLarge;
         }
-        if (hdr.payload_len <= rd.buffer.len) {
+        if (hdr.payload_len <= rd.buffer.len - frame.header_len) {
             // Lost after the header: the stream stops mid-message, so what
             // is left buffered is not a message start.
-            const payload = rd.take(hdr.payload_len) catch return c.lostMidMessage();
+            const whole = rd.peek(frame.header_len + hdr.payload_len) catch |e| return c.readFailed(e, true);
+            rd.toss(frame.header_len + hdr.payload_len);
+            const payload = whole[frame.header_len..];
             const msg = wire.decode(.{ .tag = hdr.tag, .payload = payload }) catch {
                 c.desync();
                 return error.ProtocolViolation;
@@ -1375,7 +1489,9 @@ pub const Conn = struct {
             return .{ .msg = msg };
         }
         // Grown as the bytes arrive: a header alone cannot make the client
-        // allocate the length it announces.
+        // allocate the length it announces. A cancel in here leaves the
+        // stream mid-message (lost).
+        rd.toss(frame.header_len);
         var list: std.ArrayList(u8) = .empty;
         defer list.deinit(c.gpa);
         while (list.items.len < hdr.payload_len) {
@@ -1392,6 +1508,13 @@ pub const Conn = struct {
             return error.ProtocolViolation;
         };
         return .{ .msg = msg, .heap = buf };
+    }
+
+    /// A failed read: the task's cancellation (nothing consumed, the
+    /// connection intact), else a lost connection.
+    fn readFailed(c: *Conn, e: Reader.Error, mid_message: bool) QueryError {
+        if (e == error.ReadFailed) if (c.transport) |t| if (t.vtable.readCanceled(t.ctx)) return error.Canceled;
+        return if (mid_message) c.lostMidMessage() else c.lost();
     }
 
     fn notice(c: *Conn, fields: wire.Fields) Allocator.Error!void {
@@ -1441,6 +1564,7 @@ pub const Conn = struct {
     /// Sends Terminate (and TLS close_notify), closes, frees.
     pub fn close(c: *Conn) void {
         c.releaseHeld();
+        c.cfg.deinit();
         if (c.last_error) |*e| e.deinit();
         c.last_error = null;
         c.terminate();
@@ -2296,6 +2420,10 @@ pub fn connect(gpa: Allocator, io: std.Io, cfg: *const Config, diag: ?*Diagnosti
                 continue :pass;
             }
             return last;
+        };
+        c.cfg = cfg.clone(gpa) catch |e| {
+            c.close();
+            return e;
         };
         return c;
     }

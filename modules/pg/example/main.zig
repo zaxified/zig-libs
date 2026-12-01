@@ -67,7 +67,7 @@ pub fn main(init: std.process.Init) !void {
 
     // LISTEN, a NOTIFY to ourselves, and a bounded wait for it.
     {
-        var res = try c.simpleQuery("LISTEN example_channel; NOTIFY example_channel, 'hello'");
+        var res = try c.simpleQuery("LISTEN example_channel; NOTIFY example_channel, 'hello'", .{});
         while (try res.next()) |_| {}
         res.deinit();
         if (try c.waitNotification(.fromSeconds(1))) |n0| {
@@ -78,7 +78,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // A batch (the pipeline): two queries and a sync point in one round trip.
-    var b = try c.batch();
+    var b = try c.batch(.{});
     defer b.deinit();
     try b.query("SELECT 'first'", .{});
     try b.query("SELECT 'second'", .{});

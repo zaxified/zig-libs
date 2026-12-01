@@ -56,6 +56,10 @@ replication: ?[]const u8 = null,
 startup_params: []const wire.StartupParam = &.{},
 /// Each address's whole attempt; null: no bound.
 connect_timeout: ?std.Io.Duration = null,
+/// After a canceled or timed-out call: how long the server gets to answer
+/// the cancel request (its error, then ReadyForQuery) before the
+/// connection is closed instead.
+cancel_drain_timeout: std.Io.Duration = .fromSeconds(5),
 target_session_attrs: config.TargetSessionAttrs = .any,
 load_balance_hosts: config.LoadBalanceHosts = .disable,
 min_protocol: wire.ProtocolVersion = .v3_0,
@@ -292,6 +296,44 @@ pub fn fromResolved(gpa: Allocator, r: *const config.Resolved, env: config.Envir
     return cfg;
 }
 
+/// A copy that owns its strings (the hosts, credentials, parameters and
+/// TLS paths); what it points to (in-memory TLS material, `env`, hooks) is
+/// still borrowed. A connection keeps one, for its cancel requests.
+pub fn clone(cfg: *const Config, gpa: Allocator) Allocator.Error!Config {
+    var out = cfg.*;
+    out.arena = .init(gpa);
+    errdefer out.arena.?.deinit();
+    const a = out.arena.?.allocator();
+    const D = struct {
+        fn opt(al: Allocator, s: ?[]const u8) Allocator.Error!?[]const u8 {
+            return if (s) |v| try al.dupe(u8, v) else null;
+        }
+    };
+    const hosts = try a.alloc(Host, cfg.hosts.len);
+    for (hosts, cfg.hosts) |*h, src| h.* = .{
+        .host = try D.opt(a, src.host),
+        .hostaddr = try D.opt(a, src.hostaddr),
+        .port = src.port,
+        .password = try D.opt(a, src.password),
+    };
+    out.hosts = hosts;
+    out.user = try a.dupe(u8, cfg.user);
+    out.database = try D.opt(a, cfg.database);
+    out.password = try D.opt(a, cfg.password);
+    out.application_name = try D.opt(a, cfg.application_name);
+    out.options = try D.opt(a, cfg.options);
+    out.client_encoding = try D.opt(a, cfg.client_encoding);
+    out.replication = try D.opt(a, cfg.replication);
+    const params = try a.alloc(wire.StartupParam, cfg.startup_params.len);
+    for (params, cfg.startup_params) |*d, src| d.* = .{ .name = try a.dupe(u8, src.name), .value = try a.dupe(u8, src.value) };
+    out.startup_params = params;
+    out.require_peer = try D.opt(a, cfg.require_peer);
+    inline for (.{ "root_cert", "crl", "crl_dir", "cert", "key", "key_password", "key_log_file" }) |f| {
+        @field(out.tls, f) = try D.opt(a, @field(cfg.tls, f));
+    }
+    return out;
+}
+
 pub const FromConninfoError = conninfo.Error || config.Error || FromError;
 
 /// A connection string or URI completed as libpq completes it (service
@@ -448,4 +490,33 @@ test "tlsVersion: libpq's four names, case-insensitive" {
     try testing.expectEqual(@as(?V, .tls_1_0), tlsVersion("TLSv1"));
     try testing.expectEqual(@as(?V, null), tlsVersion(""));
     try testing.expectEqual(@as(?V, null), tlsVersion(null));
+}
+
+test "clone owns its strings: the original can go" {
+    var sc: config.Scripted = .{ .vars = &.{ .{ "HOME", "/home/t" }, .{ "PGTZ", "UTC" } } };
+    var orig = try fromConninfo(testing.allocator, "host=a,b port=1,2 user=u password=p sslrootcert=/ca sslpassword=k application_name=x", sc.environment("t"), null);
+    var copy = try orig.clone(testing.allocator);
+    defer copy.deinit();
+    orig.deinit();
+    try testing.expectEqualStrings("b", copy.hosts[1].host.?);
+    try testing.expectEqual(Host.Port{ .number = 2 }, copy.hosts[1].port);
+    try testing.expectEqualStrings("p", copy.passwordFor(0));
+    try testing.expectEqualStrings("/ca", copy.tls.root_cert.?);
+    try testing.expectEqualStrings("k", copy.tls.key_password.?);
+    try testing.expectEqualStrings("x", copy.application_name.?);
+    try testing.expectEqualStrings("UTC", copy.startup_params[0].value);
+    const hand: Config = .{ .user = "app" };
+    var hc = try hand.clone(testing.allocator);
+    defer hc.deinit();
+    try testing.expectEqualStrings("localhost", hc.hosts[0].name());
+}
+
+test "clone leaves nothing behind when memory runs out" {
+    const cfg: Config = .{ .hosts = &.{ .{ .host = "a" }, .{ .host = "b", .password = "p" } }, .user = "u", .tls = .{ .root_cert = "/ca" } };
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(a: Allocator, c: *const Config) !void {
+            var copy = try c.clone(a);
+            copy.deinit();
+        }
+    }.run, .{&cfg});
 }

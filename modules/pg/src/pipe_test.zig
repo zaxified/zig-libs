@@ -156,7 +156,7 @@ test "over a dialed in-memory transport: rows streamed, a command's tag, a serve
     try testing.expectEqualStrings("INSERT 0 1", (try c.exec("INSERT INTO t VALUES (1)", .{})).tag());
     try testing.expectEqual(conn.TransactionStatus.in_transaction, c.transactionStatus());
     {
-        var res = try c.simpleQuery("SELECT 1 FRM t");
+        var res = try c.simpleQuery("SELECT 1 FRM t", .{});
         defer res.deinit();
         try testing.expectError(error.ServerError, res.next());
         try testing.expectEqual(@as(?u32, 8), c.serverError().?.position());
@@ -181,7 +181,7 @@ test "over a dialed transport: a batch; the stream's end is a lost connection" {
     defer p.deinit();
     const c = try connectPipe(io, &p, "host=127.0.0.1 user=u sslmode=disable");
     {
-        var b = try c.batch();
+        var b = try c.batch(.{});
         defer b.deinit();
         try b.query("INSERT INTO t VALUES (1)", .{});
         try b.query("INSERT INTO t VALUES (1)", .{});

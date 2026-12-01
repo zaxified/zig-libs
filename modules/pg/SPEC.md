@@ -375,6 +375,19 @@ path for code ported from libpq; `Conn` itself has only this API (owner, 2026-12
   rows, column lists and errors are left to the cursor.
 - A COPY started through `query` is `CopyNotSupported` and closes the connection until the
   COPY calls exist (P2.2).
+- **Cancellation and timeouts through std.Io.** A call whose task is canceled while it waits
+  for the server (`error.Canceled`), or whose `Args.timeout` / `CallOptions.timeout` passes
+  (`error.Timeout`, a deadline for the whole call, its rows included), does not leave a
+  running statement behind: under cancel protection the module sends a CancelRequest (as
+  `cancel` does, over the connection's own copy of its `Config`: the same address, TLS,
+  dialer), reads the server's answer to the end of the command within
+  `Config.cancel_drain_timeout` (5 s), re-arms the cancellation (`Io.recancel`) and returns;
+  the connection is usable and `serverError()` holds the server's 57014. A drain that runs
+  out of time closes the connection. Reads are peeked before they are taken, so a canceled
+  read consumes nothing; a write is not a cancellation point (it would leave half a
+  request). A timeout needs an `Io` that runs a task concurrently; on a single-threaded one
+  the wait is not bounded. Live: `pg_sleep(30)` with a 300 ms timeout is canceled at the
+  server in about 300 ms, a canceled task likewise, and the next statement runs.
 - Error sets per call: `RequestError` (refused before anything is sent), `ReplyError`,
   `CallError` (both), `RowsError` (+ `RowsClosed`).
 - **Batches** (`Conn.batch`, libpq's pipeline mode as an object, no mode to enter or leave):

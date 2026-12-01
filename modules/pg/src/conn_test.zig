@@ -2867,7 +2867,7 @@ test "simpleQuery: one Rows per statement; an empty query; an error stops the re
         .{ .send = msg('C', "UPDATE 2\x00") ++ msg('E', "SERROR\x00VERROR\x00C23505\x00Mduplicate\x00\x00") ++ msg('Z', "I") },
     }, .{});
     {
-        var res = try c.simpleQuery("SELECT 1, 'ann'; INSERT INTO t VALUES (2); SELECT 2, NULL");
+        var res = try c.simpleQuery("SELECT 1, 'ann'; INSERT INTO t VALUES (2); SELECT 2, NULL", .{});
         defer res.deinit();
         const a = (try res.next()).?;
         try testing.expectEqualStrings("ann", (try a.next()).?.get(1).?);
@@ -2884,14 +2884,14 @@ test "simpleQuery: one Rows per statement; an empty query; an error stops the re
     }
     try testing.expectEqual(conn.TransactionStatus.in_transaction, c.transactionStatus());
     {
-        var res = try c.simpleQuery("");
+        var res = try c.simpleQuery("", .{});
         defer res.deinit();
         const e = (try res.next()).?;
         try testing.expectEqualStrings("", e.complete().?.tag());
         try testing.expectEqual(@as(?*conn.Rows, null), try res.next());
     }
     {
-        var res = try c.simpleQuery("UPDATE t SET a = 1; INSERT INTO t VALUES (1)");
+        var res = try c.simpleQuery("UPDATE t SET a = 1; INSERT INTO t VALUES (1)", .{});
         defer res.deinit();
         try testing.expectEqualStrings("UPDATE 2", (try res.next()).?.complete().?.tag());
         try testing.expectError(error.ServerError, res.next());
@@ -2965,7 +2965,7 @@ test "while rows are open, nextNotification takes a NOTIFY but leaves rows, colu
         .{ .send = msg('T', rd_id_name) ++ row_1_ann ++ msg('A', "\x00\x00\x30\x39ch\x00x\x00") ++ row_2_null ++ msg('C', "SELECT 2\x00") ++
             msg('T', rd_id_name) ++ msg('E', "SERROR\x00VERROR\x00C22012\x00Mdivision by zero\x00\x00") ++ msg('Z', "I") },
     }, .{});
-    var res = try c.simpleQuery("SELECT 1; SELECT 1/0");
+    var res = try c.simpleQuery("SELECT 1; SELECT 1/0", .{});
     const rows = (try res.next()).?;
     _ = (try rows.next()).?;
     // Wait for the whole reply to be buffered, then let the notification
@@ -3003,7 +3003,7 @@ test "batch: queries queued, one sync point, outcomes in order" {
             parsed_bound ++ msg('T', rd_id_name) ++ row_1_ann ++ msg('C', "SELECT 1\x00") ++ msg('Z', "T") },
     }), .{});
     {
-        var b = try c.batch();
+        var b = try c.batch(.{});
         defer b.deinit();
         try b.query("INSERT INTO t VALUES ($1, $2)", .{ .values = &.{ "1", "ann" } });
         try b.query("SELECT id, name FROM t", .{});
@@ -3038,7 +3038,7 @@ test "batch: an error aborts the rest up to the sync point; the next segment run
             parsed_bound ++ msg('n', "") ++ msg('C', "SET\x00") ++ msg('Z', "I") },
     }), .{});
     {
-        var b = try c.batch();
+        var b = try c.batch(.{});
         defer b.deinit();
         try b.query("INSERT INTO t VALUES (1)", .{});
         try b.query("INSERT INTO t VALUES (1)", .{});
@@ -3075,7 +3075,7 @@ test "batch: results without a sync come by a Flush request; deinit syncs what i
     } ++ extended_reads ++ [_]Step{
         .{ .send = parsed_bound ++ msg('n', "") ++ msg('C', "COMMIT\x00") ++ msg('Z', "I") },
     }), .{});
-    var b = try c.batch();
+    var b = try c.batch(.{});
     try b.query("INSERT INTO t VALUES (1)", .{});
     try testing.expectEqualStrings("INSERT 0 1", (try b.next()).?.complete.tag());
     try b.query("INSERT INTO t VALUES (2)", .{});
@@ -3087,4 +3087,125 @@ test "batch: results without a sync come by a Flush request; deinit syncs what i
     c.close();
     finishQueries(&f);
     try testing.expectEqual(@as(usize, 15), f.seen[0].reads.load(.monotonic));
+}
+
+// ── canceled and timed-out calls ─────────────────────────────────────────────
+
+/// Dials the n-th connection to `ports[min(n, last)]` on loopback, whatever
+/// address was asked: the cancel request a canceled call sends goes to a
+/// second scripted server (one server plays one connection at a time).
+const RouteDialer = struct {
+    ports: []const u16,
+    n: usize = 0,
+    socks: [4]Sock = undefined,
+
+    const Sock = struct { stream: net.Stream, r: net.Stream.Reader, w: net.Stream.Writer };
+    const vtable: conn.Transport.VTable = .{ .close = close, .readCanceled = readCanceled };
+
+    fn dialer(d: *RouteDialer) conn.Dialer {
+        return .{ .ctx = d, .dial = dial };
+    }
+
+    fn dial(ctx: ?*anyopaque, io: std.Io, target: conn.DialTarget, rbuf: []u8, wbuf: []u8) conn.DialError!conn.Transport {
+        _ = target;
+        const d: *RouteDialer = @ptrCast(@alignCast(ctx.?));
+        const i = d.n;
+        d.n += 1;
+        const ip = net.IpAddress.parse("127.0.0.1", d.ports[@min(i, d.ports.len - 1)]) catch unreachable;
+        const stream = ip.connect(io, .{ .mode = .stream }) catch |e| switch (e) {
+            error.Canceled => return error.Canceled,
+            else => return error.ConnectFailed,
+        };
+        const s = &d.socks[i];
+        s.* = .{ .stream = stream, .r = stream.reader(io, rbuf), .w = stream.writer(io, wbuf) };
+        return .{ .reader = &s.r.interface, .writer = &s.w.interface, .ctx = s, .vtable = &vtable };
+    }
+
+    fn close(ctx: ?*anyopaque, io: std.Io) void {
+        const s: *Sock = @ptrCast(@alignCast(ctx.?));
+        s.stream.close(io);
+    }
+
+    fn readCanceled(ctx: ?*anyopaque) bool {
+        const s: *Sock = @ptrCast(@alignCast(ctx.?));
+        return if (s.r.err) |e| e == error.Canceled else false;
+    }
+};
+
+const canceled_reply = msg('E', "SERROR\x00VERROR\x00C57014\x00Mcanceling statement due to user request\x00\x00") ++ msg('Z', "I");
+const set_reply = parsed_bound ++ msg('n', "") ++ msg('C', "SET\x00") ++ msg('Z', "I");
+
+const SleepJob = struct {
+    fn exec(c: *conn.Conn, timeout: ?std.Io.Duration) conn.CallError!@import("query.zig").Complete {
+        return c.exec("SELECT pg_sleep(60)", .{ .timeout = timeout });
+    }
+};
+
+test "a canceled task cancels the statement at the server, reads the answer, and keeps the connection" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var a: Fake = undefined;
+    const main_script = [_]Step{ .startup, .{ .send = trust_ok } } ++ extended_reads ++
+        [_]Step{ .{ .sleep = 400 }, .{ .send = parsed_bound ++ canceled_reply } } ++ extended_reads ++ [_]Step{.{ .send = set_reply }};
+    try a.start(io, &.{&main_script});
+    var b: Fake = undefined;
+    try b.start(io, &.{&.{ .cancel_request, .hangup }});
+    var rd: RouteDialer = .{ .ports = &.{ a.port(), b.port() } };
+    var d: conn.Diagnostic = .{};
+    const c = try connectWith(io, "host=127.0.0.1 port=1 sslmode=disable", &d, .{ .dial = rd.dialer() });
+    var fut = try io.concurrent(SleepJob.exec, .{ c, null });
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectError(error.Canceled, fut.cancel(io));
+    // The server's answer to the cancel was read: the connection goes on.
+    try testing.expectEqualStrings("57014", &c.serverError().?.sqlstate.code);
+    try testing.expect(!c.broken);
+    try testing.expectEqualStrings("SET", (try c.exec("SET x = 1", .{})).tag());
+    c.close();
+    a.finish();
+    b.finish();
+    try testing.expectEqual(@as(i32, 12345), b.seen[0].cancel_pid);
+    try testing.expectEqualSlices(u8, "\x01\x02\x03\x04", b.seen[0].cancel_key[0..b.seen[0].cancel_key_len]);
+}
+
+test "a call's timeout cancels the statement and fails with Timeout; the connection goes on" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var a: Fake = undefined;
+    const main_script = [_]Step{ .startup, .{ .send = trust_ok } } ++ extended_reads ++
+        [_]Step{ .{ .sleep = 400 }, .{ .send = parsed_bound ++ canceled_reply } } ++ extended_reads ++ [_]Step{.{ .send = set_reply }};
+    try a.start(io, &.{&main_script});
+    var b: Fake = undefined;
+    try b.start(io, &.{&.{ .cancel_request, .hangup }});
+    var rd: RouteDialer = .{ .ports = &.{ a.port(), b.port() } };
+    var d: conn.Diagnostic = .{};
+    const c = try connectWith(io, "host=127.0.0.1 port=1 sslmode=disable", &d, .{ .dial = rd.dialer() });
+    try testing.expectError(error.Timeout, SleepJob.exec(c, .fromMilliseconds(150)));
+    try testing.expect(!c.broken);
+    try testing.expectEqualStrings("SET", (try c.exec("SET x = 1", .{})).tag());
+    c.close();
+    a.finish();
+    b.finish();
+    try testing.expectEqual(@as(i32, 12345), b.seen[0].cancel_pid);
+}
+
+test "a server that does not answer the cancel in time: Timeout, and the connection is closed" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var a: Fake = undefined;
+    const main_script = [_]Step{ .startup, .{ .send = trust_ok } } ++ extended_reads ++ [_]Step{.{ .sleep = 800 }};
+    try a.start(io, &.{&main_script});
+    var b: Fake = undefined;
+    try b.start(io, &.{&.{ .cancel_request, .hangup }});
+    var rd: RouteDialer = .{ .ports = &.{ a.port(), b.port() } };
+    var d: conn.Diagnostic = .{};
+    const c = try connectWith(io, "host=127.0.0.1 port=1 sslmode=disable", &d, .{ .dial = rd.dialer(), .cancel_drain_timeout = std.Io.Duration.fromMilliseconds(100) });
+    try testing.expectError(error.Timeout, SleepJob.exec(c, .fromMilliseconds(100)));
+    try testing.expect(c.broken);
+    try testing.expectError(error.ConnectionBroken, c.exec("SET x = 1", .{}));
+    c.close();
+    a.finish();
+    b.finish();
 }
