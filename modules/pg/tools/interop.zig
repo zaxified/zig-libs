@@ -1367,7 +1367,10 @@ fn oursConnect(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, i
     defer p.deinit();
     var r = pg.config.resolve(gpa, &p, env, null) catch |e| return @errorName(e);
     defer r.deinit();
-    const c = pg.conn.connect(gpa, io, &r, .{ .env = env, .system_roots = &system_roots }, null) catch |e| return @errorName(e);
+    var cfg = pg.Config.fromResolved(gpa, &r, env) catch |e| return @errorName(e);
+    defer cfg.deinit();
+    cfg.tls.system_roots = &system_roots;
+    const c = pg.conn.connect(gpa, io, &cfg, null) catch |e| return @errorName(e);
     defer c.close();
     return if (c.sslInUse()) "OK\t1" else "OK\t0";
 }
@@ -2087,7 +2090,11 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
                 defer p.deinit();
                 var r = try pg.config.resolve(gpa, &p, .none, null);
                 defer r.deinit();
-                conn = pg.conn.connect(gpa, io, &r, .{ .notice_handler = .{ .ctx = &notices, .handle = OurNotices.handle }, .wide_char = wideChar }, null) catch |e| {
+                var cfg = try pg.Config.fromResolved(gpa, &r, .none);
+                defer cfg.deinit();
+                cfg.notice_handler = .{ .ctx = &notices, .handle = OurNotices.handle };
+                cfg.wide_char = wideChar;
+                conn = pg.conn.connect(gpa, io, &cfg, null) catch |e| {
                     try out.print("CONNECT-FAILED {s}\n", .{@errorName(e)});
                     return;
                 };
@@ -2312,7 +2319,9 @@ fn targetDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.proces
             defer p.deinit();
             var r = try pg.config.resolve(gpa, &p, .none, null);
             defer r.deinit();
-            const c = pg.conn.connect(gpa, io, &r, .{}, null) catch break :blk "ERR";
+            var cfg = try pg.Config.fromResolved(gpa, &r, .none);
+            defer cfg.deinit();
+            const c = pg.conn.connect(gpa, io, &cfg, null) catch break :blk "ERR";
             defer c.close();
             break :blk role.of(r.hosts[c.host_index].port.?, primary.port, standby_port, ro.port);
         };
@@ -2339,10 +2348,12 @@ fn waitCheck(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, inf
     defer p.deinit();
     var r = try pg.config.resolve(gpa, &p, env, null);
     defer r.deinit();
-    const options: pg.conn.Options = .{ .env = env, .system_roots = &system_roots };
-    const listener = try pg.conn.connect(gpa, io, &r, options, null);
+    var cfg = try pg.Config.fromResolved(gpa, &r, env);
+    defer cfg.deinit();
+    cfg.tls.system_roots = &system_roots;
+    const listener = try pg.conn.connect(gpa, io, &cfg, null);
     defer listener.close();
-    const sender = try pg.conn.connect(gpa, io, &r, options, null);
+    const sender = try pg.conn.connect(gpa, io, &cfg, null);
     defer sender.close();
     var res = try pg.libpq.exec(listener, "LISTEN pgq_wait");
     res.deinit();
@@ -2387,8 +2398,10 @@ fn cancelCheck(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, i
     defer p.deinit();
     var r = try pg.config.resolve(gpa, &p, env, null);
     defer r.deinit();
-    const options: pg.conn.Options = .{ .env = env, .system_roots = &system_roots };
-    const c = try pg.conn.connect(gpa, io, &r, options, null);
+    var cfg = try pg.Config.fromResolved(gpa, &r, env);
+    defer cfg.deinit();
+    cfg.tls.system_roots = &system_roots;
+    const c = try pg.conn.connect(gpa, io, &cfg, null);
     defer c.close();
     const token = c.cancelToken() orelse {
         std.debug.print("FAIL: cancel [{s}]: no cancel key\n", .{label});
@@ -2409,7 +2422,7 @@ fn cancelCheck(gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, i
     const started = std.Io.Clock.awake.now(io);
     const t = try std.Thread.spawn(.{}, Run.go, .{&job});
     try io.sleep(.fromMilliseconds(500), .awake);
-    pg.conn.cancel(gpa, io, &r, options, &token, null) catch |e| {
+    pg.conn.cancel(gpa, io, &cfg, &token, null) catch |e| {
         std.debug.print("FAIL: cancel [{s}]: {s}\n", .{ label, @errorName(e) });
         t.join();
         return false;
@@ -2535,7 +2548,9 @@ fn apiCheck(gpa: std.mem.Allocator, io: std.Io, info: []const u8) !struct { usiz
     defer p.deinit();
     var r = try pg.config.resolve(gpa, &p, .none, null);
     defer r.deinit();
-    const c = try pg.conn.connect(gpa, io, &r, .{}, null);
+    var cfg = try pg.Config.fromResolved(gpa, &r, .none);
+    defer cfg.deinit();
+    const c = try pg.conn.connect(gpa, io, &cfg, null);
     defer c.close();
     var n: usize = 0;
     var bad: usize = 0;

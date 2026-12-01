@@ -9,6 +9,7 @@
 const std = @import("std");
 const testkit = @import("testkit");
 const conn = @import("conn.zig");
+const tc = @import("test_config.zig");
 const config = @import("config.zig");
 const conninfo = @import("conninfo.zig");
 const wire = @import("wire.zig");
@@ -196,13 +197,14 @@ fn connectTo(io: std.Io, info: []const u8, diag: *conn.Diagnostic) !*conn.Conn {
     return connectWith(io, info, diag, .{});
 }
 
-fn connectWith(io: std.Io, info: []const u8, diag: *conn.Diagnostic, options: conn.Options) !*conn.Conn {
+fn connectWith(io: std.Io, info: []const u8, diag: *conn.Diagnostic, options: anytype) !*conn.Conn {
     const env: Env = .{};
     var r = try env.resolve(info);
     defer r.deinit();
-    var o = options;
-    o.env = env.sc.environment("tester");
-    return conn.connect(testing.allocator, io, &r, o, diag);
+    var cfg = try tc.of(testing.allocator, &r, options);
+    defer cfg.deinit();
+    cfg.env = env.sc.environment("tester");
+    return conn.connect(testing.allocator, io, &cfg, diag);
 }
 
 test "sslmode=disable: startup, parameters, key; Terminate on close" {
@@ -444,7 +446,7 @@ const rd_one_int = "\x00\x01" ++ "n\x00" ++ "\x00\x00\x00\x00\x00\x00" ++ "\x00\
 const one_row = msg('T', rd_one_int) ++ msg('D', "\x00\x01\x00\x00\x00\x0242") ++ msg('C', "SELECT 1\x00");
 
 /// A connection to a server playing `after` once startup is done.
-fn withQueries(io: std.Io, f: *Fake, after: []const Step, options: conn.Options) !*conn.Conn {
+fn withQueries(io: std.Io, f: *Fake, after: []const Step, options: anytype) !*conn.Conn {
     var steps: [32]Step = undefined;
     steps[0] = .startup;
     steps[1] = .{ .send = trust_ok };
@@ -492,7 +494,7 @@ test "exec: rows, notices to the hook, NOTIFY queued, ParameterStatus kept, an e
             msg('S', "application_name\x00x\x00") ++ one_row ++ msg('Z', "T") },
         .{ .read = 'Q' },
         .{ .send = msg('E', "SERROR\x00C22012\x00Mdivision by zero\x00\x00") ++ msg('Z', "E") },
-    }, .{ .notice_handler = .{ .ctx = &notices, .handle = Notices.handle } });
+    }, .{ .notice_handler = conn.NoticeHandler{ .ctx = &notices, .handle = Notices.handle } });
     {
         var r = try conn.libpq.exec(c, "SELECT 42");
         defer r.deinit();
@@ -805,15 +807,15 @@ test "cancel: a new connection to the same address sends the key; the close is t
     var r = try env.resolve(try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable", .{f.port()}));
     defer r.deinit();
     var d: conn.Diagnostic = .{};
-    const options: conn.Options = .{ .env = env.sc.environment("tester") };
-    const c = try conn.connect(testing.allocator, io, &r, options, &d);
+    const options = .{ .env = env.sc.environment("tester") };
+    const c = try tc.connect(testing.allocator, io, &r, options, &d);
     const token = c.cancelToken().?;
     // The token is a value: it outlives the connection (and the scripted
     // server serves one connection at a time).
     c.close();
-    try conn.cancel(testing.allocator, io, &r, options, &token, &d);
+    try tc.cancel(testing.allocator, io, &r, options, &token, &d);
     // A server that answers with a byte instead of closing.
-    try testing.expectError(error.UnexpectedCancelResponse, conn.cancel(testing.allocator, io, &r, options, &token, &d));
+    try testing.expectError(error.UnexpectedCancelResponse, tc.cancel(testing.allocator, io, &r, options, &token, &d));
     f.finish();
     try testing.expectEqual(@as(i32, 12345), f.seen[1].cancel_pid);
     try testing.expectEqualSlices(u8, "\x01\x02\x03\x04", f.seen[1].cancel_key[0..f.seen[1].cancel_key_len]);
@@ -821,9 +823,9 @@ test "cancel: a new connection to the same address sends the key; the close is t
     // A token for a host this configuration does not have.
     var bad = token;
     bad.host_index = 5;
-    try testing.expectError(error.InvalidCancelToken, conn.cancel(testing.allocator, io, &r, options, &bad, &d));
+    try testing.expectError(error.InvalidCancelToken, tc.cancel(testing.allocator, io, &r, options, &bad, &d));
     // Nobody listens at the token's address any more.
-    try testing.expectError(error.ConnectionFailed, conn.cancel(testing.allocator, io, &r, options, &token, &d));
+    try testing.expectError(error.ConnectionFailed, tc.cancel(testing.allocator, io, &r, options, &token, &d));
 }
 
 test "connect_timeout=0 and negative mean no bound" {
@@ -1056,7 +1058,7 @@ test "read-ahead: a notice behind a finished result, ReadyForQuery taken by next
     const c = try withQueries(io, &f, &.{
         .{ .read = 'Q' },
         .{ .send = one_row ++ msg('N', "SNOTICE\x00C00000\x00Mbehind\x00\x00") ++ msg('Z', "T") },
-    }, .{ .notice_handler = .{ .ctx = &notices, .handle = Notices.handle } });
+    }, .{ .notice_handler = conn.NoticeHandler{ .ctx = &notices, .handle = Notices.handle } });
     try conn.libpq.sendQuery(c, "SELECT 42");
     try expectNext(c, .tuples_ok);
     // The notice came behind the result and is taken at once (pqParseInput3
@@ -1079,7 +1081,7 @@ test "idle: an ErrorResponse goes to the notice handler" {
     const c = try withQueries(io, &f, &.{
         .{ .send = msg('E', "SFATAL\x00C57P01\x00Mterminating connection due to administrator command\x00\x00") },
         .hangup,
-    }, .{ .notice_handler = .{ .ctx = &notices, .handle = Notices.handle } });
+    }, .{ .notice_handler = conn.NoticeHandler{ .ctx = &notices, .handle = Notices.handle } });
     try testing.expectError(error.ConnectionLost, c.waitNotification(null));
     try testing.expectEqual(@as(usize, 1), notices.count);
     try testing.expectEqualStrings("57P01", &notices.last_code);
@@ -1279,7 +1281,7 @@ test "caller mistakes: a value out of range, a Bind over the protocol's size, a 
     const env: Env = .{};
     var res = try env.resolve("host=127.0.0.1 port=1 sslmode=disable");
     defer res.deinit();
-    try testing.expectError(error.InvalidCancelToken, conn.cancel(testing.allocator, io, &res, .{}, &token, null));
+    try testing.expectError(error.InvalidCancelToken, tc.cancel(testing.allocator, io, &res, .{}, &token, null));
     c.close();
     finishQueries(&f);
     try testing.expectEqual(@as(usize, 1), f.seen[0].reads.load(.monotonic));
@@ -1924,7 +1926,7 @@ test "close wipes the cancel key before the connection's memory goes back" {
     var r = try env.resolve(try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable", .{f.port()}));
     defer r.deinit();
     var d: conn.Diagnostic = .{};
-    const c = try conn.connect(probe.allocator(), io, &r, .{ .env = env.sc.environment("tester") }, &d);
+    const c = try tc.connect(probe.allocator(), io, &r, .{ .env = env.sc.environment("tester") }, &d);
     try testing.expectEqualSlices(u8, "\x01\x02\x03\x04", c.cancelKey());
     c.close();
     f.finish();
@@ -1954,14 +1956,14 @@ test "a Unix connection's cancel token holds the socket path (PQcancelCreate kee
     var r = try env.resolve(try std.fmt.bufPrint(&buf, "host={s} port=6432 sslmode=disable", .{dir}));
     defer r.deinit();
     var d: conn.Diagnostic = .{};
-    const options: conn.Options = .{ .env = env.sc.environment("tester") };
-    const c = try conn.connect(testing.allocator, io, &r, options, &d);
+    const options = .{ .env = env.sc.environment("tester") };
+    const c = try tc.connect(testing.allocator, io, &r, options, &d);
     const token = c.cancelToken().?;
     c.close();
     try testing.expect(token.peer_ip == null);
     try testing.expectEqualStrings(path, token.unix_buf[0..token.unix_len]);
     // The token alone finds the socket again.
-    try conn.cancel(testing.allocator, io, &r, options, &token, &d);
+    try tc.cancel(testing.allocator, io, &r, options, &token, &d);
     f.finish();
     try testing.expectEqual(@as(i32, 12345), f.seen[1].cancel_pid);
     try testing.expectEqualSlices(u8, "\x01\x02\x03\x04", f.seen[1].cancel_key[0..f.seen[1].cancel_key_len]);
@@ -1977,7 +1979,7 @@ fn deadPort(io: std.Io) !u16 {
 }
 
 /// Connects to one server playing `script`; the connect's error, if any, after the server finished.
-fn tryScript(io: std.Io, script: []const Step, comptime fmt: []const u8, options: conn.Options) anyerror!void {
+fn tryScript(io: std.Io, script: []const Step, comptime fmt: []const u8, options: anytype) anyerror!void {
     var f: Fake = undefined;
     const scripts = [_][]const Step{script};
     try f.start(io, &scripts);
@@ -2323,7 +2325,7 @@ fn connectEnv(io: std.Io, env: *const Env, info: []const u8) !*conn.Conn {
     var r = try env.resolve(info);
     defer r.deinit();
     var d: conn.Diagnostic = .{};
-    return conn.connect(testing.allocator, io, &r, .{ .env = env.sc.environment("tester") }, &d);
+    return tc.connect(testing.allocator, io, &r, .{ .env = env.sc.environment("tester") }, &d);
 }
 
 test "protocol versions: the maximum asked for is sent and kept, the minimum accepts what the server offers" {
@@ -2452,7 +2454,7 @@ fn connectOn(gpa: std.mem.Allocator, io: std.Io, info: []const u8) !*conn.Conn {
     var r = try env.resolve(info);
     defer r.deinit();
     var d: conn.Diagnostic = .{};
-    return conn.connect(gpa, io, &r, .{ .env = env.sc.environment("tester") }, &d);
+    return tc.connect(gpa, io, &r, .{ .env = env.sc.environment("tester") }, &d);
 }
 
 /// Leak-checked: a failed target check gives everything back (a finding of
@@ -2555,12 +2557,14 @@ test "a connect canceled by its caller returns Canceled without waiting for the 
     const env: Env = .{};
     var r = try env.resolve(try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable connect_timeout=30", .{f.port()}));
     defer r.deinit();
+    var cfg = try tc.of(testing.allocator, &r, .{ .env = env.sc.environment("tester") });
+    defer cfg.deinit();
     const Job = struct {
-        fn run(io_: std.Io, res: *const config.Resolved, o: conn.Options) conn.Error!*conn.Conn {
-            return conn.connect(testing.allocator, io_, res, o, null);
+        fn run(io_: std.Io, c: *const conn.Config) conn.Error!*conn.Conn {
+            return conn.connect(testing.allocator, io_, c, null);
         }
     };
-    var fut = try io.concurrent(Job.run, .{ io, &r, conn.Options{ .env = env.sc.environment("tester") } });
+    var fut = try io.concurrent(Job.run, .{ io, &cfg });
     try io.sleep(.fromMilliseconds(200), .awake);
     const res = fut.cancel(io);
     f.finish();
@@ -2610,10 +2614,10 @@ test "cancel refuses a token that does not fit the configuration" {
     var tok: conn.CancelToken = .{ .host_index = 1, .pid = 1, .key_len = 4, .peer_ip = null };
     tok.key_buf[0..4].* = .{ 1, 2, 3, 4 };
     // One host: index 1 is one past the end.
-    try testing.expectError(error.InvalidCancelToken, conn.cancel(testing.allocator, io, &res, .{}, &tok, null));
+    try testing.expectError(error.InvalidCancelToken, tc.cancel(testing.allocator, io, &res, .{}, &tok, null));
     tok.host_index = 0;
     tok.unix_len = net.UnixAddress.max_len + 2;
-    try testing.expectError(error.InvalidCancelToken, conn.cancel(testing.allocator, io, &res, .{}, &tok, null));
+    try testing.expectError(error.InvalidCancelToken, tc.cancel(testing.allocator, io, &res, .{}, &tok, null));
 }
 
 test "before the server reports client_encoding the error cursor counts bytes, as libpq starts at SQL_ASCII" {
@@ -2827,7 +2831,7 @@ test "collect materialises the rest into a result; notices and NOTIFY between ro
     const c = try withQueries(io, &f, &(extended_reads ++ [_]Step{
         .{ .send = parsed_bound ++ msg('T', rd_id_name) ++ row_1_ann ++ msg('N', "SWARNING\x00C01000\x00Mcareful\x00\x00") ++
             msg('A', "\x00\x00\x30\x39ch\x00hi\x00") ++ msg('S', "TimeZone\x00UTC\x00") ++ row_2_null ++ msg('C', "SELECT 2\x00") ++ msg('Z', "I") },
-    }), .{ .notice_handler = .{ .ctx = &notices, .handle = Notices.handle } });
+    }), .{ .notice_handler = conn.NoticeHandler{ .ctx = &notices, .handle = Notices.handle } });
     var rows = try c.query("SELECT id, name FROM t", .{});
     var r = try rows.collect(testing.allocator);
     defer r.deinit();

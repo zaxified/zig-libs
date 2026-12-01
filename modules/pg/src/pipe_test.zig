@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const conn = @import("conn.zig");
+const tc = @import("test_config.zig");
 const config = @import("config.zig");
 const conninfo = @import("conninfo.zig");
 
@@ -112,7 +113,7 @@ fn connectPipe(io: std.Io, p: *Pipe, info: []const u8) !*conn.Conn {
     defer parsed.deinit();
     var r = try config.resolve(testing.allocator, &parsed, .none, null);
     defer r.deinit();
-    return conn.connect(testing.allocator, io, &r, .{ .dial = p.dialer() }, null);
+    return tc.connect(testing.allocator, io, &r, .{ .dial = p.dialer() }, null);
 }
 
 test "over a dialed in-memory transport: rows streamed, a command's tag, a server error, Terminate on close" {

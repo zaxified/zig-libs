@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **BREAKING (unreleased API, P2.0f):** one typed `pg.Config` replaces
+  `config.Resolved` + `conn.Options` as `connect`'s and `cancel`'s input
+  (`conn.connect(gpa, io, &cfg, diag)`): hosts with typed ports, credentials, session and extra
+  startup parameters, timeouts, policy, `Config.tls` (paths and in-memory material), limits,
+  hooks. `Config.fromConninfo` / `fromResolved` fill it from libpq's configuration; a
+  hand-built one has libpq's defaults. The example builds its connection from `fromConninfo`.
+
 - **2026-12-01** — **ADDITIVE (P2.0f, the transport seam):** `conn.Options.dial` (`Dialer`,
   `DialTarget`, `DialError`) makes the byte stream per address instead of a socket; a
   `Transport` is a buffered reader and writer plus `close`, and TLS and cancel requests run

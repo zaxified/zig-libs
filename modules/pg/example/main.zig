@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! What a caller does with `pg` to query PostgreSQL: parse a connection
-//! string, complete it the way libpq does (here with no environment: the
-//! caller passes everything), connect, run a parameterised query and read
+//! What a caller does with `pg` to query PostgreSQL: a connection string
+//! completed the way libpq does it into a typed `Config` (here with no
+//! environment: the caller passes everything), connect, run a parameterised query and read
 //! its rows as a stream, show a server error's text, LISTEN and wait for a
 //! NOTIFY with a bound, then a short batch (pipeline).
 //!
@@ -30,16 +30,15 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    // The connection string, then the effective options. `Environment.none`:
-    // no PG* variables, no files, no home directory — a library consumer
-    // hands everything over itself.
-    var parsed = try pg.conninfo.parse(gpa, args[1]);
-    defer parsed.deinit();
-    var resolved = try pg.config.resolve(gpa, &parsed, .none, null);
-    defer resolved.deinit();
+    // The connection string, completed as libpq completes it, as a typed
+    // `Config`. `Environment.none`: no PG* variables, no files, no home
+    // directory — a library consumer hands everything over itself (a
+    // consumer with typed settings fills a `pg.Config` without a string).
+    var cfg = try pg.Config.fromConninfo(gpa, args[1], .none, null);
+    defer cfg.deinit();
 
     var diag: pg.conn.Diagnostic = .{};
-    const c = pg.conn.connect(gpa, io, &resolved, .{}, &diag) catch |e| {
+    const c = pg.conn.connect(gpa, io, &cfg, &diag) catch |e| {
         try out.print("connect failed: {t} ({s})\n", .{ e, diag.message() });
         return;
     };

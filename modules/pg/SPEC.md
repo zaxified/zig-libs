@@ -61,6 +61,19 @@ mechanical part:
 The red gates then list exactly what a person or an agent still has to decide: open commits, new
 or removed exports and options.
 
+**One typed configuration** (`pg.Config`): hosts (each with its port and the password file's
+password), user, database, password, session parameters and extra startup parameters,
+`connect_timeout`, `target_session_attrs`, protocol bounds, `require_auth` and
+`channel_binding`, TLS (`Config.tls`: mode, negotiation, certificate mode, SNI, versions, the
+files by path and the same material in memory), limits, the notice handler and the dialer.
+`conn.connect(gpa, io, &cfg, diag)` takes nothing else. libpq's configuration is a frontend
+that fills it: `Config.fromConninfo(gpa, text, env, diag)` (connection string or URI, service
+file, environment, password file, compiled defaults), or `Config.fromResolved` over
+`config.resolve`, whose result the conninfo and effective-options differentials hold to libpq.
+Built by hand the defaults are libpq's (decision D4): `localhost`, port 5432, `sslmode=prefer`,
+protocol 3.0, `channel_binding=prefer`. A port keeps libpq's timing: one that is not a number
+stops the connect, one out of range skips its host, when that host is reached.
+
 **A library first; the consumer supplies what it connects with.**
 - **No libc, no system library.** The module never reads the environment or a file by itself:
   - variables, files, a directory listing and the key-log append go through
@@ -68,7 +81,7 @@ or removed exports and options.
     variables, no files, no socket directory);
   - libpq's lookups (`PG*` variables, `~/.pgpass`, `~/.postgresql/*`, service files) happen
     only when the consumer's environment answers them.
-- **Credentials can be handed over in memory** (`conn.Options`), and then win over the libpq
+- **Credentials can be handed over in memory** (`Config.tls`), and then win over the libpq
   option that names a file:
   - `roots` (a CA bundle), `crls` (DER), `client_certificate` (a `tlsclient.ClientKeyPair`);
   - `key_log` (a writer);
@@ -77,7 +90,7 @@ or removed exports and options.
     OS std supports).
 - Passwords, hosts, ports and addresses come from the connection string the consumer gives.
   Host names are resolved through `std.Io`.
-- **The transport is replaceable** (`Options.dial`, a `Dialer`): for each address, in libpq's
+- **The transport is replaceable** (`Config.dial`, a `Dialer`): for each address, in libpq's
   order, the dialer gets the configured host name and the address and returns a `Transport`
   (a buffered `Io.Reader` + `Io.Writer` over the connection's own buffers, and `close`).
   `ConnectFailed` moves on to the next address, as a failed socket connect does. TLS, when
@@ -398,7 +411,7 @@ in this part are `libpq.*`, except `nextNotification`, `waitNotification` and
   libpq's own `.fatal_error` without fields (`query.connectionLost`), and the connection is
   broken from then on.
 - **Between results:**
-  - NoticeResponse goes to `Options.notice_handler`, or is dropped; libpq's default prints to
+  - NoticeResponse goes to `Config.notice_handler`, or is dropped; libpq's default prints to
     stderr, a library prints nothing;
   - NotificationResponse is queued for `nextNotification` (PQnotifies);
   - ParameterStatus updates `parameter`;
@@ -444,7 +457,7 @@ in this part are `libpq.*`, except `nextNotification`, `waitNotification` and
   fail with `ConnectionBroken`.
 - **Error and notice texts** (`message.zig`, libpq's layout, this module's code):
   - every error and notice result carries `error_message` (PQresultErrorMessage), formatted
-    when it arrives with the connection's settings: `Options.verbosity` / `show_context`,
+    when it arrives with the connection's settings: `Config.verbosity` / `show_context`,
     changed by `setErrorVerbosity` / `setErrorContextVisibility` (libpq's defaults: default,
     errors); `verboseErrorMessage` (PQresultVerboseErrorMessage) formats it again with
     others;
@@ -465,13 +478,13 @@ in this part are `libpq.*`, except `nextNotification`, `waitNotification` and
     the other multibyte encodings by byte for now (Backlog);
   - libpq counts East Asian wide characters as two columns from Unicode data. The module
     ships no Unicode tables (no third-party data in a consumer's binary):
-    `Options.wide_char` takes the test from the caller, else every character is one
+    `Config.wide_char` takes the test from the caller, else every character is one
     column;
   - `errorMessage` (PQerrorMessage) holds the error texts of the current command cycle,
     cleared when a new one starts. libpq's own sentences for its refusals ("another command
     is already in progress", …) are not reproduced: they are Zig errors here.
 - **Large messages.** A message that fits the read buffer is decoded in place. A larger one (a
-  big value) is read into an allocation, up to `Options.max_message_len` (1 GiB, PostgreSQL's
+  big value) is read into an allocation, up to `Config.max_message_len` (1 GiB, PostgreSQL's
   own value limit).
 
 **Where the server and the documentation differ.** The documentation calls NegotiateProtocolVersion's
@@ -506,11 +519,11 @@ there (0x00030002 for 3.2). `newest_version` holds that number, and the replay t
   - at most 256 distinct ParameterStatus names (PostgreSQL reports about twenty); a new one
     past that is a protocol violation;
   - at most 10,000 messages in a startup;
-  - at most `Options.max_pending_notifications` (65,536) NOTIFYs waiting for
+  - at most `Config.max_pending_notifications` (65,536) NOTIFYs waiting for
     `nextNotification`; past it the oldest is dropped and counted in
     `Conn.notifications_dropped`;
   - a message larger than the read buffer is allocated as its bytes arrive, so a header alone
-    cannot make the client allocate the length it announces (`Options.max_message_len`, 1 GiB,
+    cannot make the client allocate the length it announces (`Config.max_message_len`, 1 GiB,
     still caps it).
   - The rows of one result are not capped, as in libpq: the query is the caller's; a result's
     bytes are indexed by u32, so one result holds at most 4 GiB (`OutOfMemory` past it).

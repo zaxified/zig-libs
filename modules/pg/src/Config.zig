@@ -1,0 +1,405 @@
+// SPDX-License-Identifier: MIT
+
+//! Everything a connection is made with, typed: hosts, credentials, session
+//! parameters, TLS (by file path and in memory), limits and hooks. One input
+//! to `conn.connect`; a consumer that has typed settings never builds a
+//! string.
+//!
+//! libpq's configuration (a connection string or URI, the `PG*` variables,
+//! the password file, the service file, its compiled defaults) is a
+//! frontend that fills this: `fromConninfo`, or `fromResolved` over
+//! `config.resolve`. Built by hand, the defaults are libpq's (decision D4):
+//! port 5432, `sslmode=prefer`, protocol 3.0, `channel_binding=prefer`.
+//!
+//!     var cfg = try pg.Config.fromConninfo(gpa, "host=db user=app", env, &diag);
+//!     defer cfg.deinit();
+//!     cfg.notice_handler = …;
+//!     const c = try pg.conn.connect(gpa, io, &cfg, null);
+//!
+//!     // or, typed:
+//!     const cfg: pg.Config = .{ .hosts = &.{.{ .host = "db" }}, .user = "app", .password = secret };
+
+const std = @import("std");
+const config = @import("config.zig");
+const conninfo = @import("conninfo.zig");
+const startup = @import("startup.zig");
+const scram = @import("scram.zig");
+const wire = @import("wire.zig");
+const message = @import("message.zig");
+const query = @import("query.zig");
+const tlsclient = @import("tlsclient");
+
+const Config = @This();
+const Allocator = std.mem.Allocator;
+const Certificate = std.crypto.Certificate;
+
+/// The strings of a configuration built by `fromConninfo` / `fromResolved`
+/// (null for one built by hand, which borrows).
+arena: ?std.heap.ArenaAllocator = null,
+
+/// Tried in order (shuffled with `load_balance_hosts = .random`).
+hosts: []const Host = &.{.{}},
+user: []const u8 = "",
+/// Null: the user name.
+database: ?[]const u8 = null,
+/// For every host that has none of its own (`Host.password`, the password
+/// file's).
+password: ?[]const u8 = null,
+application_name: ?[]const u8 = null,
+/// The `options` startup parameter (command-line options for the server).
+options: ?[]const u8 = null,
+client_encoding: ?[]const u8 = null,
+/// `database`, `true`/`on`/… for a replication connection.
+replication: ?[]const u8 = null,
+/// More startup parameters, sent after the ones above (`fromConninfo` puts
+/// libpq's PGDATESTYLE, PGTZ and PGGEQO here).
+startup_params: []const wire.StartupParam = &.{},
+/// Each address's whole attempt; null: no bound.
+connect_timeout: ?std.Io.Duration = null,
+target_session_attrs: config.TargetSessionAttrs = .any,
+load_balance_hosts: config.LoadBalanceHosts = .disable,
+min_protocol: wire.ProtocolVersion = .v3_0,
+max_protocol: wire.ProtocolVersion = .v3_0,
+/// The authentication methods the server may use (libpq's `require_auth`);
+/// all by default.
+allowed_auth: startup.Methods = .full,
+channel_binding: config.ChannelBinding = .prefer,
+gss_enc_mode: config.GssEncMode = .disable,
+/// `requirepeer` (not done yet: set, a Unix connection is refused).
+require_peer: ?[]const u8 = null,
+tls: Tls = .{},
+
+/// The environment files are read through (the TLS paths, libpq's
+/// `~/.postgresql/` defaults) and the key log appended to;
+/// `config.Environment.none` reads nothing.
+env: config.Environment = .none,
+scram_limits: scram.Limits = .{},
+/// The largest backend message taken after startup (a DataRow, an
+/// error). PostgreSQL's own limit for a value is 1 GiB.
+max_message_len: u32 = 1 << 30,
+/// The most NOTIFYs kept waiting; past it the oldest is dropped and
+/// counted in `Conn.notifications_dropped`. At least 1.
+max_pending_notifications: usize = 1 << 16,
+/// How `pg.libpq`'s results format their error texts (PQsetErrorVerbosity,
+/// PQsetErrorContextVisibility; libpq's defaults). The query API's
+/// `ServerError.write` takes its own.
+verbosity: message.Verbosity = .default,
+show_context: message.ContextVisibility = .errors,
+/// Which characters take two columns under the error cursor (libpq: East
+/// Asian wide and fullwidth). The module ships no Unicode tables; null
+/// counts every character as one column.
+wide_char: ?*const fn (cp: u21) bool = null,
+/// Called with each NoticeResponse after startup (valid during the call).
+/// Null: notices are dropped (libpq's default prints them to stderr; a
+/// library prints nothing).
+notice_handler: ?NoticeHandler = null,
+/// Makes the byte stream to each address instead of a socket.
+dial: ?@import("conn.zig").Dialer = null,
+
+pub const NoticeHandler = struct {
+    ctx: ?*anyopaque = null,
+    handle: *const fn (ctx: ?*anyopaque, notice: *const query.Result) void,
+};
+
+pub const Host = struct {
+    /// A name or address to look up, or a Unix socket's directory (`/…`)
+    /// or abstract name (`@…`); null with no `hostaddr`: "localhost".
+    host: ?[]const u8 = null,
+    /// A numeric address connected to instead of looking `host` up; `host`
+    /// is then only the name TLS checks and SNI sends.
+    hostaddr: ?[]const u8 = null,
+    port: Port = .{ .number = 5432 },
+    /// The password for this host (the password file's), over
+    /// `Config.password`.
+    password: ?[]const u8 = null,
+
+    /// A port as the string gave it: libpq stops the whole connect at a
+    /// port that is not a number, and skips a host whose port is out of
+    /// range, when it reaches that host.
+    pub const Port = union(enum) { number: u16, invalid, out_of_range };
+
+    pub fn kind(h: Host) config.Host.Kind {
+        if (nonEmpty(h.hostaddr) != null) return .address;
+        const n = nonEmpty(h.host) orelse return .name;
+        return if (n[0] == '/' or n[0] == '@') .unix_socket else .name;
+    }
+
+    /// The name looked up for a `.name` host.
+    pub fn name(h: Host) []const u8 {
+        return nonEmpty(h.host) orelse "localhost";
+    }
+};
+
+pub const Tls = struct {
+    mode: config.SslMode = .prefer,
+    negotiation: config.SslNegotiation = .postgres,
+    cert_mode: config.SslCertMode = .allow,
+    /// Send the host name as SNI (not for an address).
+    sni: bool = true,
+    /// Null: TLS 1.2 (the oldest `tlsclient` has).
+    min_version: ?std.crypto.tls.ProtocolVersion = null,
+    max_version: ?std.crypto.tls.ProtocolVersion = null,
+    /// Files, read through `env` (libpq's `sslrootcert`, `sslcrl`,
+    /// `sslcrldir`, `sslcert`, `sslkey`, `sslpassword`, `sslkeylogfile`).
+    /// Null: libpq's `~/.postgresql/` default where it has one.
+    /// `root_cert = "system"` is `system_roots`.
+    root_cert: ?[]const u8 = null,
+    crl: ?[]const u8 = null,
+    crl_dir: ?[]const u8 = null,
+    cert: ?[]const u8 = null,
+    key: ?[]const u8 = null,
+    key_password: ?[]const u8 = null,
+    key_log_file: ?[]const u8 = null,
+    /// In memory; each wins over its file. Borrowed, only read.
+    /// The root certificates: present, the chain is verified in every mode.
+    roots: ?*Certificate.Bundle = null,
+    /// The store `root_cert = "system"` names (the module does not scan the
+    /// system; `Certificate.Bundle.rescan` fills one).
+    system_roots: ?*Certificate.Bundle = null,
+    /// CRLs (DER): set, CRL checking is on (with roots).
+    crls: ?[]const []const u8 = null,
+    /// The client certificate and key (`cert_mode = .disable` still sends
+    /// none).
+    client_certificate: ?*const tlsclient.ClientKeyPair = null,
+    /// Where the TLS secrets go (NSS key-log lines); must outlive the
+    /// connection.
+    key_log: ?*std.Io.Writer = null,
+};
+
+pub const FromError = Allocator.Error || error{
+    /// `connect_timeout` is not a number.
+    InvalidConnectTimeout,
+};
+
+pub fn deinit(cfg: *Config) void {
+    if (cfg.arena) |*a| {
+        for (cfg.hosts) |h| if (h.password) |p| std.crypto.secureZero(u8, @constCast(p));
+        if (cfg.password) |p| std.crypto.secureZero(u8, @constCast(p));
+        if (cfg.tls.key_password) |p| std.crypto.secureZero(u8, @constCast(p));
+        a.deinit();
+    }
+    cfg.* = undefined;
+}
+
+/// libpq's configuration (`config.resolve`'s result: string, service file,
+/// environment, defaults, password file) as a `Config`, its strings copied.
+/// `env` is the environment it was resolved in; libpq sends its
+/// PGDATESTYLE, PGTZ and PGGEQO as startup parameters, and reads the TLS
+/// files through it.
+pub fn fromResolved(gpa: Allocator, r: *const config.Resolved, env: config.Environment) FromError!Config {
+    var cfg: Config = .{ .arena = .init(gpa), .env = env };
+    errdefer cfg.arena.?.deinit();
+    const a = cfg.arena.?.allocator();
+    const dupe = struct {
+        fn f(al: Allocator, s: ?[]const u8) Allocator.Error!?[]const u8 {
+            return if (s) |v| try al.dupe(u8, v) else null;
+        }
+    }.f;
+
+    const hosts = try a.alloc(Host, r.hosts.len);
+    for (hosts, r.hosts) |*h, rh| h.* = .{
+        .host = try dupe(a, rh.host),
+        .hostaddr = try dupe(a, rh.hostaddr),
+        .port = parsePort(rh.port),
+        .password = try dupe(a, rh.password),
+    };
+    cfg.hosts = hosts;
+    cfg.user = try a.dupe(u8, r.get("user") orelse "");
+    cfg.database = try dupe(a, nonEmpty(r.get("dbname")));
+    cfg.password = try dupe(a, r.get("password"));
+    // libpq: application_name, else fallback_application_name.
+    cfg.application_name = try dupe(a, r.get("application_name") orelse r.get("fallback_application_name"));
+    cfg.options = try dupe(a, nonEmpty(r.get("options")));
+    cfg.client_encoding = try dupe(a, nonEmpty(r.get("client_encoding")));
+    cfg.replication = try dupe(a, nonEmpty(r.get("replication")));
+    var extra: std.ArrayList(wire.StartupParam) = .empty;
+    const env_opts = [_][2][]const u8{ .{ "PGDATESTYLE", "datestyle" }, .{ "PGTZ", "timezone" }, .{ "PGGEQO", "geqo" } };
+    for (env_opts) |e| if (env.getenvFn(env.ctx, e[0])) |v| {
+        if (!std.ascii.eqlIgnoreCase(v, "default")) try extra.append(a, .{ .name = e[1], .value = try a.dupe(u8, v) });
+    };
+    cfg.startup_params = extra.items;
+    cfg.connect_timeout = try connectTimeout(r.get("connect_timeout"));
+    cfg.target_session_attrs = r.target_session_attrs;
+    cfg.load_balance_hosts = r.load_balance_hosts;
+    cfg.min_protocol = r.min_protocol;
+    cfg.max_protocol = r.max_protocol;
+    cfg.allowed_auth = r.allowed_auth;
+    cfg.channel_binding = r.channel_binding;
+    cfg.gss_enc_mode = r.gss_enc_mode;
+    cfg.require_peer = try dupe(a, nonEmpty(r.get("requirepeer")));
+    const sni = r.get("sslsni") orelse "1";
+    cfg.tls = .{
+        .mode = r.ssl_mode,
+        .negotiation = r.ssl_negotiation,
+        .cert_mode = r.ssl_cert_mode,
+        .sni = sni.len > 0 and sni[0] == '1',
+        .min_version = tlsVersion(r.get("ssl_min_protocol_version")),
+        .max_version = tlsVersion(r.get("ssl_max_protocol_version")),
+        .root_cert = try dupe(a, nonEmpty(r.get("sslrootcert"))),
+        .crl = try dupe(a, nonEmpty(r.get("sslcrl"))),
+        .crl_dir = try dupe(a, nonEmpty(r.get("sslcrldir"))),
+        .cert = try dupe(a, nonEmpty(r.get("sslcert"))),
+        .key = try dupe(a, nonEmpty(r.get("sslkey"))),
+        .key_password = try dupe(a, nonEmpty(r.get("sslpassword"))),
+        .key_log_file = try dupe(a, nonEmpty(r.get("sslkeylogfile"))),
+    };
+    return cfg;
+}
+
+pub const FromConninfoError = conninfo.Error || config.Error || FromError;
+
+/// A connection string or URI completed as libpq completes it (service
+/// file, `env`'s variables, the password file, the defaults), as a
+/// `Config`. `diag` names what a refusal was about.
+pub fn fromConninfo(gpa: Allocator, text: []const u8, env: config.Environment, diag: ?*config.Diagnostic) FromConninfoError!Config {
+    var parsed = try conninfo.parse(gpa, text);
+    defer parsed.deinit();
+    var r = try config.resolve(gpa, &parsed, env, diag);
+    defer r.deinit();
+    return fromResolved(gpa, &r, env);
+}
+
+/// The password a host is connected with (libpq's PQpass): its own, else
+/// the configuration's, else none.
+pub fn passwordFor(cfg: *const Config, i: usize) []const u8 {
+    if (i < cfg.hosts.len) if (cfg.hosts[i].password) |p| return p;
+    return cfg.password orelse "";
+}
+
+fn nonEmpty(v: ?[]const u8) ?[]const u8 {
+    const s = v orelse return null;
+    return if (s.len == 0) null else s;
+}
+
+fn parsePort(p: ?[]const u8) Host.Port {
+    const s = nonEmpty(p) orelse return .{ .number = 5432 };
+    // libpq's parse_int_param: blanks around, then digits only.
+    const t = std.mem.trim(u8, s, " \t\n\r\x0b\x0c");
+    const n = std.fmt.parseInt(i64, t, 10) catch return .invalid;
+    if (n < 1 or n > 65535) return .out_of_range;
+    return .{ .number = @intCast(n) };
+}
+
+/// libpq's connect_timeout: seconds, 0 or negative for none.
+fn connectTimeout(v: ?[]const u8) FromError!?std.Io.Duration {
+    const s = nonEmpty(v) orelse return null;
+    const n = std.fmt.parseInt(i64, std.mem.trim(u8, s, " \t\n\r\x0b\x0c"), 10) catch return error.InvalidConnectTimeout;
+    if (n <= 0) return null;
+    return .fromSeconds(n);
+}
+
+fn tlsVersion(v: ?[]const u8) ?std.crypto.tls.ProtocolVersion {
+    const s = nonEmpty(v) orelse return null;
+    // config.resolve accepted only libpq's four names.
+    if (std.ascii.eqlIgnoreCase(s, "TLSv1.3")) return .tls_1_3;
+    if (std.ascii.eqlIgnoreCase(s, "TLSv1.2")) return .tls_1_2;
+    if (std.ascii.eqlIgnoreCase(s, "TLSv1.1")) return .tls_1_1;
+    return .tls_1_0;
+}
+
+// ── tests ────────────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+
+test "fromConninfo: hosts with their ports, libpq's derivations, TLS options, startup parameters from the environment" {
+    var sc: config.Scripted = .{ .vars = &.{ .{ "HOME", "/home/t" }, .{ "PGTZ", "UTC" }, .{ "PGDATESTYLE", "default" } } };
+    var cfg = try fromConninfo(testing.allocator, "host=a,/run/pg,@abs port=5433,x,99999 user=u fallback_application_name=fb " ++
+        "connect_timeout=7 sslmode=verify-full sslsni=0 ssl_min_protocol_version=TLSv1.3 sslrootcert=/ca.pem target_session_attrs=read-write", sc.environment("t"), null);
+    defer cfg.deinit();
+    try testing.expectEqual(@as(usize, 3), cfg.hosts.len);
+    try testing.expectEqual(Host.Port{ .number = 5433 }, cfg.hosts[0].port);
+    try testing.expectEqual(Host.Port.invalid, cfg.hosts[1].port);
+    try testing.expectEqual(Host.Port.out_of_range, cfg.hosts[2].port);
+    try testing.expectEqual(config.Host.Kind.name, cfg.hosts[0].kind());
+    try testing.expectEqual(config.Host.Kind.unix_socket, cfg.hosts[1].kind());
+    try testing.expectEqual(config.Host.Kind.unix_socket, cfg.hosts[2].kind());
+    try testing.expectEqualStrings("u", cfg.user);
+    // dbname defaults to the user, as libpq derives it.
+    try testing.expectEqualStrings("u", cfg.database.?);
+    try testing.expectEqualStrings("fb", cfg.application_name.?);
+    try testing.expectEqual(@as(i64, 7), cfg.connect_timeout.?.toSeconds());
+    try testing.expectEqual(config.SslMode.verify_full, cfg.tls.mode);
+    try testing.expect(!cfg.tls.sni);
+    try testing.expectEqual(std.crypto.tls.ProtocolVersion.tls_1_3, cfg.tls.min_version.?);
+    try testing.expectEqual(@as(?std.crypto.tls.ProtocolVersion, null), cfg.tls.max_version);
+    try testing.expectEqualStrings("/ca.pem", cfg.tls.root_cert.?);
+    try testing.expectEqual(config.TargetSessionAttrs.read_write, cfg.target_session_attrs);
+    // PGTZ goes as a startup parameter; a "default" PGDATESTYLE does not.
+    try testing.expectEqual(@as(usize, 1), cfg.startup_params.len);
+    try testing.expectEqualStrings("timezone", cfg.startup_params[0].name);
+    try testing.expectEqualStrings("UTC", cfg.startup_params[0].value);
+    try testing.expectEqualStrings("", cfg.passwordFor(0));
+}
+
+test "fromConninfo: a bad connect_timeout; a password over the password file's" {
+    var sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }} };
+    try testing.expectError(error.InvalidConnectTimeout, fromConninfo(testing.allocator, "host=a user=u connect_timeout=soon", sc.environment("t"), null));
+    var cfg = try fromConninfo(testing.allocator, "host=a user=u password=pw connect_timeout=-1", sc.environment("t"), null);
+    defer cfg.deinit();
+    try testing.expectEqualStrings("pw", cfg.passwordFor(0));
+    try testing.expectEqualStrings("pw", cfg.passwordFor(5));
+    try testing.expectEqual(@as(?std.Io.Duration, null), cfg.connect_timeout);
+}
+
+test "a configuration built by hand: libpq's defaults" {
+    const cfg: Config = .{ .user = "app" };
+    try testing.expectEqual(@as(usize, 1), cfg.hosts.len);
+    try testing.expectEqualStrings("localhost", cfg.hosts[0].name());
+    try testing.expectEqual(Host.Port{ .number = 5432 }, cfg.hosts[0].port);
+    try testing.expectEqual(config.SslMode.prefer, cfg.tls.mode);
+    try testing.expectEqual(wire.ProtocolVersion.v3_0, cfg.max_protocol);
+    try testing.expect(cfg.allowed_auth.contains(.scram_sha_256) and cfg.allowed_auth.contains(.none));
+    const addr: Host = .{ .host = "db.example", .hostaddr = "192.0.2.1" };
+    try testing.expectEqual(config.Host.Kind.address, addr.kind());
+}
+
+test "fromConninfo leaves nothing behind when memory runs out" {
+    var sc: config.Scripted = .{ .vars = &.{ .{ "HOME", "/home/t" }, .{ "PGTZ", "UTC" } } };
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(a: Allocator, env: config.Environment) !void {
+            var cfg = try fromConninfo(a, "host=a,b user=u password=p sslmode=require sslcert=/c sslkey=/k", env, null);
+            cfg.deinit();
+        }
+    }.run, .{sc.environment("t")});
+}
+
+test "parsePort: default, range, garbage (libpq's parse_int_param)" {
+    try testing.expectEqual(Host.Port{ .number = 5432 }, parsePort(null));
+    try testing.expectEqual(Host.Port{ .number = 5432 }, parsePort(""));
+    try testing.expectEqual(Host.Port{ .number = 6543 }, parsePort(" 6543 "));
+    try testing.expectEqual(Host.Port{ .number = 1 }, parsePort("1"));
+    try testing.expectEqual(Host.Port{ .number = 65535 }, parsePort("65535"));
+    try testing.expectEqual(Host.Port.out_of_range, parsePort("0"));
+    try testing.expectEqual(Host.Port.out_of_range, parsePort("65536"));
+    try testing.expectEqual(Host.Port.out_of_range, parsePort("-1"));
+    try testing.expectEqual(Host.Port.invalid, parsePort("54x"));
+}
+
+test "connect_timeout: seconds, zero or negative for none, garbage refused" {
+    const Case = struct { text: ?[]const u8, secs: ?i64 };
+    for ([_]Case{
+        .{ .text = "7", .secs = 7 },
+        .{ .text = "1", .secs = 1 },
+        .{ .text = " 3 ", .secs = 3 },
+        .{ .text = "0", .secs = null },
+        .{ .text = "-4", .secs = null },
+        .{ .text = "", .secs = null },
+        .{ .text = null, .secs = null },
+    }) |c| {
+        const got = try connectTimeout(c.text);
+        if (c.secs) |s| {
+            try testing.expectEqual(std.Io.Duration.fromSeconds(s).nanoseconds, got.?.nanoseconds);
+        } else try testing.expect(got == null);
+    }
+    try testing.expectError(error.InvalidConnectTimeout, connectTimeout("soon"));
+}
+
+test "tlsVersion: libpq's four names, case-insensitive" {
+    const V = std.crypto.tls.ProtocolVersion;
+    try testing.expectEqual(@as(?V, .tls_1_3), tlsVersion("TLSv1.3"));
+    try testing.expectEqual(@as(?V, .tls_1_2), tlsVersion("tlsv1.2"));
+    try testing.expectEqual(@as(?V, .tls_1_1), tlsVersion("TLSv1.1"));
+    try testing.expectEqual(@as(?V, .tls_1_0), tlsVersion("TLSv1"));
+    try testing.expectEqual(@as(?V, null), tlsVersion(""));
+    try testing.expectEqual(@as(?V, null), tlsVersion(null));
+}

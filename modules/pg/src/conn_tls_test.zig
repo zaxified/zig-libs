@@ -18,6 +18,7 @@ const tlsserver = @import("tlsserver");
 const tlsclient = @import("tlsclient");
 const keycodec = @import("keycodec");
 const conn = @import("conn.zig");
+const tc = @import("test_config.zig");
 const config = @import("config.zig");
 const conninfo = @import("conninfo.zig");
 
@@ -193,12 +194,12 @@ const Server = struct {
     }
 };
 
-fn connectTo(io: std.Io, info: []const u8, options: conn.Options) !*conn.Conn {
+fn connectTo(io: std.Io, info: []const u8, options: anytype) !*conn.Conn {
     var p = try conninfo.parse(testing.allocator, info);
     defer p.deinit();
     var r = try config.resolve(testing.allocator, &p, .none, null);
     defer r.deinit();
-    return conn.connect(testing.allocator, io, &r, options, null);
+    return tc.connect(testing.allocator, io, &r, options, null);
 }
 
 fn bundleOf(pem: []const u8) !Certificate.Bundle {
@@ -217,7 +218,7 @@ fn bundleOf(pem: []const u8) !Certificate.Bundle {
 
 /// One connect against one TLS server; returns the connect's result after
 /// the server finished (`c` closed when it came up).
-fn once(io: std.Io, srv_opts: Server.StartOptions, comptime fmt: []const u8, options: conn.Options) !struct { anyerror!bool, Server } {
+fn once(io: std.Io, srv_opts: Server.StartOptions, comptime fmt: []const u8, options: anytype) !struct { anyerror!bool, Server } {
     var s: Server = undefined;
     try s.start(io, srv_opts);
     var buf: [256]u8 = undefined;
@@ -327,14 +328,18 @@ test "TLS: CRLs in memory, and the key-log writer" {
     const revoked = try (try it1.next()).?.decode(&b1);
     var it2 = keycodec.pem.Iterator.init(fx.ca_crl);
     const good = try (try it2.next()).?.decode(&b2);
+    // Typed slices: an `&.{…}` tuple passed through `tc`'s anytype becomes
+    // a slice only inside it, of a temporary that is gone afterwards.
+    const revoked_list = [_][]const u8{revoked};
+    const good_list = [_][]const u8{good};
     {
-        const res, _ = try once(io, .{}, "host=127.0.0.1 port={d} sslmode=verify-ca user=u", .{ .roots = &ca, .crls = &.{revoked} });
+        const res, _ = try once(io, .{}, "host=127.0.0.1 port={d} sslmode=verify-ca user=u", .{ .roots = &ca, .crls = &revoked_list });
         try testing.expectError(error.CertificateRevoked, res);
     }
     var log: std.Io.Writer.Allocating = .init(testing.allocator);
     defer log.deinit();
     {
-        const res, _ = try once(io, .{}, "host=127.0.0.1 port={d} sslmode=verify-ca user=u", .{ .roots = &ca, .crls = &.{good}, .key_log = &log.writer });
+        const res, _ = try once(io, .{}, "host=127.0.0.1 port={d} sslmode=verify-ca user=u", .{ .roots = &ca, .crls = &good_list, .key_log = &log.writer });
         try testing.expect(try res);
     }
     for ([_][]const u8{ "CLIENT_HANDSHAKE_TRAFFIC_SECRET ", "SERVER_HANDSHAKE_TRAFFIC_SECRET ", "CLIENT_TRAFFIC_SECRET_0 ", "SERVER_TRAFFIC_SECRET_0 " }) |label| {
@@ -854,7 +859,7 @@ test "TLS: a cancel goes over TLS; the server closing without close_notify is it
     defer r.deinit();
     var tok: conn.CancelToken = .{ .host_index = 0, .pid = 7, .key_len = 4, .peer_ip = try net.IpAddress.parse("127.0.0.1", s.port()) };
     tok.key_buf[0..4].* = .{ 1, 2, 3, 4 };
-    const got = conn.cancel(testing.allocator, io, &r, .{}, &tok, null);
+    const got = tc.cancel(testing.allocator, io, &r, .{}, &tok, null);
     s.finish();
     try got;
     try testing.expect(s.cancel_seen);

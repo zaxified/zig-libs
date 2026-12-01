@@ -58,6 +58,9 @@ pub const config = @import("config.zig");
 /// its wildcard, inet_aton addresses).
 pub const tlsname = @import("tlsname.zig");
 pub const conn = @import("conn.zig");
+/// Everything a connection is made with, typed (`Config.fromConninfo` for
+/// libpq's connection strings, environment and files).
+pub const Config = @import("Config.zig");
 /// libpq's API shape (PQexec, PQsend… + PQgetResult, PQisBusy, pipeline mode
 /// as calls, PQerrorMessage) over a `conn.Conn`: what the live differential
 /// drives against libpq, and a path for ported code. New code uses
@@ -111,6 +114,7 @@ test {
         _ = @import("conn_tls_test.zig");
     }
     _ = @import("pipe_test.zig");
+    _ = @import("Config.zig");
     _ = @import("session_replay.zig");
     _ = @import("coverage.zig");
     _ = @import("libpq_sync.zig");
