@@ -127,3 +127,44 @@ test "TLS version names in any case, as libpq compares them" {
         try testing.expectEqual(cs[1], cfg.tls.min_version.?);
     }
 }
+
+test "a host's password from the password file is the host's" {
+    var sc: config.Scripted = .{ .vars = &.{ .{ "HOME", "/home/t" }, .{ "PGPASSFILE", "/p" } }, .files = &.{.{ "/p", "h:*:*:*:hpw\n" }} };
+    var cfg = try Config.fromConninfo(testing.allocator, "host=h user=u", sc.environment("t"), null);
+    defer cfg.deinit();
+    try testing.expectEqualStrings("hpw", cfg.hosts[0].password.?);
+    try testing.expectEqualStrings("hpw", cfg.passwordFor(0));
+}
+
+test "clone copies hosts' passwords and the startup parameters' names and values" {
+    const name = try testing.allocator.dupe(u8, "geqo");
+    const value = try testing.allocator.dupe(u8, "off");
+    const params = [_]wire.StartupParam{.{ .name = name, .value = value }};
+    const hosts = [_]Config.Host{.{ .host = "h", .password = "hpw" }};
+    const cfg: Config = .{ .hosts = &hosts, .user = "u", .startup_params = &params };
+    var copy = try cfg.clone(testing.allocator);
+    defer copy.deinit();
+    @memset(name, '#');
+    @memset(value, '#');
+    testing.allocator.free(name);
+    testing.allocator.free(value);
+    try testing.expectEqualStrings("hpw", copy.hosts[0].password.?);
+    try testing.expectEqualStrings("geqo", copy.startup_params[0].name);
+    try testing.expectEqualStrings("off", copy.startup_params[0].value);
+}
+
+test "clone of a large configuration leaves nothing behind when memory runs out" {
+    var hosts: [8]Config.Host = undefined;
+    var names: [8][3000]u8 = undefined;
+    for (&hosts, &names) |*h, *n| {
+        @memset(n, 'h');
+        h.* = .{ .host = n, .password = n[0..100] };
+    }
+    const cfg: Config = .{ .hosts = &hosts, .user = "u", .options = names[0][0..2000] };
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(a: std.mem.Allocator, c: *const Config) !void {
+            var copy = try c.clone(a);
+            copy.deinit();
+        }
+    }.run, .{&cfg});
+}

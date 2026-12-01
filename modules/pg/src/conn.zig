@@ -2447,6 +2447,10 @@ pub fn connect(gpa: Allocator, io: std.Io, cfg: *const Config, diag: ?*Diagnosti
     errdefer gpa.destroy(c);
     c.* = .{ .gpa = gpa, .io = io, .slab = try gpa.alloc(u8, slab_len) };
     errdefer gpa.free(c.slab);
+    // The connection's own copy (for its cancel requests), taken first: a
+    // failure after connecting would have to undo the connection with it.
+    c.cfg = try cfg.clone(gpa);
+    errdefer c.cfg.deinit();
     // What a failed connect leaves in the query machine (a target check's
     // query) goes with it.
     errdefer c.m.deinit(gpa);
@@ -2470,10 +2474,6 @@ pub fn connect(gpa: Allocator, io: std.Io, cfg: *const Config, diag: ?*Diagnosti
                 continue :pass;
             }
             return last;
-        };
-        c.cfg = cfg.clone(gpa) catch |e| {
-            c.close();
-            return e;
         };
         return c;
     }

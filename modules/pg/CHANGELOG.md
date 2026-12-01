@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — **FIX (P2.0h, found by the delta mutation wave):** `connect` freed the
+  connection twice when memory ran out while copying the configuration after connecting (its
+  error path closed the connection and then ran the setup's own cleanup). The copy is now
+  taken before connecting.
+
 - **2026-12-01** — **FIX (P2.0h, found by the delta mutation wave):** `Rows.collect` freed its
   collector twice when memory ran out while the result was being finished (`Collector.finish`
   consumes the collector also when it fails; a `deinit` after it now frees nothing). Tests for

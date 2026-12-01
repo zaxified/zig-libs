@@ -49,18 +49,26 @@ const Pipe = struct {
     /// Past the server's bytes a read fails (`error.ReadFailed`, not the
     /// end of the stream), as a socket's does when the peer resets it.
     read_fails: bool = false,
+    /// With `read_fails`: the first read stops here (what follows comes
+    /// with a later read).
+    split: usize = 0,
+    /// With `read_fails`: what the second and later dials read instead.
+    data2: ?[]const u8 = null,
     tail: Tail = undefined,
 
     /// The server's bytes, then a failed read; over the connection's buffer.
     const Tail = struct {
         data: []const u8,
         pos: usize = 0,
+        /// No read returns bytes on both sides of this offset.
+        split: usize = 0,
         r: std.Io.Reader,
 
         fn stream(r: *std.Io.Reader, w: *Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
             const t: *Tail = @fieldParentPtr("r", r);
             if (t.pos == t.data.len) return error.ReadFailed;
-            const n = try w.write(limit.sliceConst(t.data[t.pos..]));
+            const end = if (t.pos < t.split) t.split else t.data.len;
+            const n = try w.write(limit.sliceConst(t.data[t.pos..end]));
             t.pos += n;
             return n;
         }
@@ -92,7 +100,8 @@ const Pipe = struct {
         if (p.dials <= p.fail_first) return error.ConnectFailed;
         p.client = .{ .buffer = write_buffer, .vtable = &.{ .drain = drain } };
         if (p.read_fails) {
-            p.tail = .{ .data = p.server.buffer, .r = .{ .vtable = &.{ .stream = Tail.stream }, .buffer = read_buffer, .seek = 0, .end = 0 } };
+            const data = if (p.dials >= 2) p.data2 orelse p.server.buffer else p.server.buffer;
+            p.tail = .{ .data = data, .split = p.split, .r = .{ .vtable = &.{ .stream = Tail.stream }, .buffer = read_buffer, .seek = 0, .end = 0 } };
             return .{ .reader = &p.tail.r, .writer = &p.client, .ctx = p, .vtable = &vtable };
         }
         return .{ .reader = &p.server, .writer = &p.client, .ctx = p, .vtable = &vtable };
@@ -299,6 +308,17 @@ const Hooks = struct {
         h.after_calls += 1;
         if (c.host_index < h.accept_from_host) return error.Rejected;
         _ = c.exec("SET search_path TO app", .{}) catch return error.Rejected;
+    }
+
+    /// Before `accept_from_host`: a query (whose connection fails), then a
+    /// rejection.
+    fn afterLost(ctx: ?*anyopaque, c: *conn.Conn) error{Rejected}!void {
+        const h: *Hooks = @ptrCast(@alignCast(ctx.?));
+        h.after_calls += 1;
+        if (c.host_index < h.accept_from_host) {
+            _ = c.exec("SELECT 1", .{}) catch {};
+            return error.Rejected;
+        }
     }
 
     /// Host 0 and up to `accept_from_host`: a failing query, then a rejection.
@@ -784,6 +804,7 @@ test "the query API under failing allocations: OutOfMemory, and nothing leaked" 
         const cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer() };
         const c = try conn.connect(fa.allocator(), io, &cfg, null);
         fa.fail_index = fa.alloc_index + i;
+        fa.resize_fail_index = fa.resize_index + i;
         const r = apiRound(c);
         c.close();
         if (r) |_| {
@@ -906,6 +927,8 @@ test "Diagnostic: the failing attempt keeps its SQLSTATE and error, with and wit
         const cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer(), .connect_timeout = .fromSeconds(5) };
         var d: conn.Diagnostic = .{};
         try testing.expectError(error.ServerError, conn.connect(testing.allocator, io, &cfg, &d));
+        // The transport is closed once.
+        try testing.expectEqual(@as(usize, 1), p.closed);
         const got = d.attemptList();
         try testing.expectEqual(@as(usize, 1), got.len);
         try testing.expectEqual(conn.Diagnostic.Attempt.Verdict.failed, got[0].outcome);
@@ -944,4 +967,429 @@ test "a DataRow where the command has no rows (after NoData) breaks the connecti
     defer c.close();
     try testing.expectError(error.ProtocolViolation, c.query("INSERT INTO t VALUES (1)", .{}));
     try testing.expect(c.broken);
+}
+
+test "batch: a drained batch is closed and its deinit leaves the newer call alone; 65535 parameter types are allowed" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const types_max = try testing.allocator.alloc(u32, 65535);
+    defer testing.allocator.free(types_max);
+    @memset(types_max, 0);
+    var p: Pipe = .init(testing.allocator, trust_ok ++
+        parsed_bound ++ msg('n', "") ++ msg('C', "SELECT 0\x00") ++ ok_ready ++
+        parsed_bound ++ rd_id_name ++ row_1_ann ++ msg('C', "SELECT 1\x00") ++ ok_ready);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    var b1 = try c.batch(.{});
+    try b1.query("SELECT 1", .{ .types = types_max });
+    var rows = try c.query("SELECT id, name FROM t", .{});
+    defer rows.deinit();
+    try testing.expectError(error.RowsClosed, b1.query("SELECT 2", .{}));
+    try testing.expectError(error.RowsClosed, b1.sync());
+    b1.deinit();
+    try testing.expectEqualStrings("ann", (try rows.next()).?.get(1).?);
+}
+
+test "batch: a broken connection refuses queries and syncs; a lost one closes the batch" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        // A row of the wrong width: broken, the batch still open.
+        var p: Pipe = .init(testing.allocator, trust_ok ++ parsed_bound ++ rd_id_name ++ msg('D', "\x00\x01\x00\x00\x00\x011"));
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var b = try c.batch(.{});
+        defer b.deinit();
+        try b.query("SELECT id, name FROM t", .{});
+        try b.sync();
+        const r = (try b.next()).?.rows;
+        try testing.expectError(error.ProtocolViolation, r.next());
+        try testing.expectError(error.ConnectionBroken, b.query("SELECT 1", .{}));
+        try testing.expectError(error.ConnectionBroken, b.sync());
+    }
+    {
+        var p: Pipe = .init(testing.allocator, trust_ok ++ parsed_bound);
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var b = try c.batch(.{});
+        defer b.deinit();
+        try b.query("SELECT 1", .{});
+        try b.sync();
+        try testing.expectError(error.ConnectionLost, b.next());
+        try testing.expectError(error.RowsClosed, b.query("SELECT 1", .{}));
+    }
+    {
+        // A query queued, then the write of the next one fails: the batch's
+        // next() refuses at once rather than writing its Flush.
+        const big = try testing.allocator.alloc(u8, 100_000);
+        defer testing.allocator.free(big);
+        @memset(big, ' ');
+        var p: Pipe = .init(testing.allocator, trust_ok);
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var b = try c.batch(.{});
+        defer b.deinit();
+        try b.query("SELECT 1", .{});
+        p.fail_writes = true;
+        try testing.expectError(error.ConnectionLost, b.query(big, .{}));
+        try testing.expectError(error.ConnectionBroken, b.next());
+    }
+}
+
+test "batch: a Flush goes once per new query without a sync point; each result set's tag only at its end" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const sel = msg('C', "SELECT 1\x00");
+    var p: Pipe = .init(testing.allocator, trust_ok ++
+        parsed_bound ++ rd_id_name ++ row_1_ann ++ sel ++
+        parsed_bound ++ rd_id_name ++ row_2_null ++ sel ++ ok_ready);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    {
+        var b = try c.batch(.{});
+        defer b.deinit();
+        try b.query("SELECT 1", .{});
+        const r1 = (try b.next()).?.rows;
+        try testing.expectEqualStrings("1", (try r1.next()).?.get(0).?);
+        try testing.expectEqual(@as(?conn.Row, null), try r1.next());
+        try testing.expectEqualStrings("SELECT 1", r1.complete().?.tag());
+        try b.query("SELECT 2", .{});
+        const r2 = (try b.next()).?.rows;
+        try testing.expectEqual(@as(?@import("query.zig").Complete, null), r2.complete());
+        try testing.expectEqualStrings("2", (try r2.next()).?.get(0).?);
+        try testing.expectEqual(@as(?conn.Row, null), try r2.next());
+        try testing.expectEqual(@as(?conn.Item, null), try b.next());
+    }
+    c.close();
+    var tags: [32]u8 = undefined;
+    // One Flush after each query; the Sync comes from deinit.
+    try testing.expectEqualStrings("PBDEHPBDEHSX", p.sentTags(&tags));
+}
+
+test "batch: a COPY is refused and breaks the connection; exec reads a SELECT's rows to its tag" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        var p: Pipe = .init(testing.allocator, trust_ok ++ parsed_bound ++ msg('H', "\x00\x00\x00"));
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var b = try c.batch(.{});
+        defer b.deinit();
+        try b.query("COPY t TO STDOUT", .{});
+        try b.sync();
+        try testing.expectError(error.CopyNotSupported, b.next());
+        try testing.expect(c.broken);
+    }
+    {
+        var p: Pipe = .init(testing.allocator, trust_ok ++ parsed_bound ++ rd_id_name ++ row_1_ann ++ row_2_null ++
+            msg('C', "SELECT 2\x00") ++ ok_ready);
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        try testing.expectEqualStrings("SELECT 2", (try c.exec("SELECT id, name FROM t", .{})).tag());
+    }
+}
+
+test "a NOTIFY taken while a query's or a batch's rows are open leaves the rows to the cursor" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const notify = msg('A', "\x00\x00\x30\x39ch\x00x\x00");
+    const answer = parsed_bound ++ rd_id_name ++ row_1_ann ++ notify ++ row_2_null ++ msg('C', "SELECT 2\x00") ++ ok_ready;
+    var p: Pipe = .init(testing.allocator, trust_ok ++ answer ++ answer);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    {
+        var rows = try c.query("SELECT id, name FROM t", .{});
+        defer rows.deinit();
+        _ = (try rows.next()).?;
+        var n = (try c.nextNotification()).?;
+        n.deinit(testing.allocator);
+        try testing.expectEqualStrings("2", (try rows.next()).?.get(0).?);
+        try testing.expectEqual(@as(?conn.Row, null), try rows.next());
+    }
+    {
+        var b = try c.batch(.{});
+        defer b.deinit();
+        try b.query("SELECT id, name FROM t", .{});
+        try b.sync();
+        const r = (try b.next()).?.rows;
+        _ = (try r.next()).?;
+        var n = (try c.nextNotification()).?;
+        n.deinit(testing.allocator);
+        try testing.expectEqualStrings("2", (try r.next()).?.get(0).?);
+        try testing.expectEqual(@as(?conn.Row, null), try r.next());
+    }
+}
+
+const n_big = 100_000;
+const big_bytes: [n_big]u8 = @splat('x');
+
+fn be32(comptime v: u32) [4]u8 {
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, &b, v, .big);
+    return b;
+}
+
+/// Messages larger than any read buffer: a column name, a value, an error.
+const big_script = blk: {
+    const col = "\x00\x00\x00\x00\x00\x00" ++ "\x00\x00\x00\x19" ++ "\xff\xff" ++ "\xff\xff\xff\xff" ++ "\x00\x00";
+    const err_head = "SERROR\x00VERROR\x00C22000\x00M";
+    break :blk trust_ok ++ parsed_bound ++
+        "T" ++ be32(4 + 2 + n_big + 1 + col.len) ++ "\x00\x01" ++ big_bytes ++ "\x00" ++ col ++
+        "D" ++ be32(4 + 2 + 4 + n_big) ++ "\x00\x01" ++ be32(n_big) ++ big_bytes ++
+        msg('C', "SELECT 1\x00") ++ ok_ready ++
+        parsed_bound ++ "E" ++ be32(4 + err_head.len + n_big + 2) ++ err_head ++ big_bytes ++ "\x00\x00" ++ ok_ready;
+};
+
+fn bigRound(c: *conn.Conn) !void {
+    {
+        var rows = try c.query("SELECT big", .{});
+        defer rows.deinit();
+        while (try rows.next()) |_| {}
+    }
+    if (c.exec("SELECT big_error()", .{})) |_| return error.TestUnexpectedResult else |e| if (e != error.ServerError) return e;
+}
+
+test "messages larger than the read buffer under failing allocations: OutOfMemory, nothing leaked" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const hosts = [_]conn.Config.Host{.{ .host = "127.0.0.1" }};
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var p: Pipe = .init(testing.allocator, big_script);
+        defer p.deinit();
+        p.read_fails = true;
+        var fa: std.testing.FailingAllocator = .init(testing.allocator, .{});
+        const cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer() };
+        const c = try conn.connect(fa.allocator(), io, &cfg, null);
+        fa.fail_index = fa.alloc_index + i;
+        fa.resize_fail_index = fa.resize_index + i;
+        const r = bigRound(c);
+        c.close();
+        if (r) |_| {
+            if (!fa.has_induced_failure) break;
+        } else |e| try testing.expectEqual(error.OutOfMemory, e);
+        try testing.expect(i < 1000);
+    }
+}
+
+test "connect under failing allocations: OutOfMemory, nothing leaked" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const hosts = [_]conn.Config.Host{.{ .host = "127.0.0.1", .password = "pw" }};
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        var p: Pipe = .init(testing.allocator, trust_ok);
+        defer p.deinit();
+        var fa: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = i });
+        const cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .database = "db", .application_name = "app", .tls = .{ .mode = .disable }, .dial = p.dialer() };
+        if (conn.connect(fa.allocator(), io, &cfg, null)) |c| {
+            c.close();
+            if (!fa.has_induced_failure) break;
+        } else |e| try testing.expectEqual(error.OutOfMemory, e);
+        try testing.expect(i < 1000);
+    }
+}
+
+test "batch: an error inside a result set's rows leaves the rest of the batch to next()" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok ++ parsed_bound ++ rd_id_name ++ row_1_ann ++
+        msg('E', "SERROR\x00VERROR\x00C22012\x00Mdivision by zero\x00\x00") ++ ok_ready);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    var b = try c.batch(.{});
+    defer b.deinit();
+    try b.query("SELECT id, 1/0 FROM t", .{});
+    try b.query("INSERT INTO t VALUES (1)", .{});
+    try b.sync();
+    const r = (try b.next()).?.rows;
+    _ = (try r.next()).?;
+    try testing.expectError(error.ServerError, r.next());
+    try testing.expect((try b.next()).? == .aborted);
+    try testing.expect((try b.next()).? == .sync);
+    try testing.expectEqual(@as(?conn.Item, null), try b.next());
+}
+
+test "batch: an error in each segment; each replaces the last, none leaks" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok ++
+        parsed_bound ++ msg('E', "SERROR\x00VERROR\x00C23505\x00Mduplicate\x00\x00") ++ ok_ready ++
+        parsed_bound ++ msg('E', "SERROR\x00VERROR\x00C23503\x00Mforeign key\x00\x00") ++ ok_ready);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    var b = try c.batch(.{});
+    defer b.deinit();
+    try b.query("INSERT INTO t VALUES (1)", .{});
+    try b.sync();
+    try b.query("INSERT INTO u VALUES (1)", .{});
+    try b.sync();
+    try testing.expectEqualStrings("23505", &(try b.next()).?.server_error.sqlstate.code);
+    try testing.expect((try b.next()).? == .sync);
+    try testing.expectEqualStrings("23503", &(try b.next()).?.server_error.sqlstate.code);
+    try testing.expect((try b.next()).? == .sync);
+    try testing.expectEqual(@as(?conn.Item, null), try b.next());
+}
+
+test "the extended request: Describe of the portal, Execute without a row limit" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok ++ parsed_bound ++ msg('n', "") ++ msg('C', "SET\x00") ++ ok_ready);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    _ = try c.exec("SET x = 1", .{});
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "D\x00\x00\x00\x06P\x00") != null);
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "E\x00\x00\x00\x09\x00\x00\x00\x00\x00") != null);
+}
+
+test "a timeout without a concurrent Io: the read is not bounded, and the rows come" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{ .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const script = trust_ok ++ parsed_bound ++ rd_id_name ++ row_1_ann ++ msg('C', "SELECT 1\x00") ++ ok_ready;
+    var p: Pipe = .init(testing.allocator, script);
+    defer p.deinit();
+    p.read_fails = true;
+    p.split = trust_ok.len;
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    var rows = try c.query("SELECT id, name FROM t", .{ .timeout = .fromSeconds(5) });
+    defer rows.deinit();
+    try testing.expectEqualStrings("ann", (try rows.next()).?.get(1).?);
+    try testing.expectEqual(@as(?conn.Row, null), try rows.next());
+}
+
+test "a timed call whose connection fails is a lost connection at once, not a timeout" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok ++ parsed_bound ++ rd_id_name ++ row_1_ann);
+    defer p.deinit();
+    p.read_fails = true;
+    p.split = trust_ok.len;
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    var rows = try c.query("SELECT id, name FROM t", .{ .timeout = .fromSeconds(3) });
+    _ = (try rows.next()).?;
+    try testing.expectError(error.ConnectionLost, rows.next());
+    // The next call, the rows not yet released: the connection is broken.
+    try testing.expectError(error.ConnectionBroken, c.exec("SELECT 1", .{}));
+    rows.deinit();
+}
+
+test "consumeInput's wait beyond a year is bounded to one" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok ++ msg('A', "\x00\x00\x30\x39ch\x00x\x00"));
+    defer p.deinit();
+    p.read_fails = true;
+    p.split = trust_ok.len;
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try conn.libpq.consumeInput(c, std.Io.Duration.max);
+    var n = (try c.nextNotification()).?;
+    defer n.deinit(testing.allocator);
+    try testing.expectEqualStrings("ch", n.channel);
+}
+
+test "the error's text shows its context; a notice's does not (libpq's default visibility)" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var h: Hooks = .{};
+    var p: Pipe = .init(testing.allocator, trust_ok ++
+        parsed_bound ++ msg('N', "SNOTICE\x00VNOTICE\x00C00000\x00Mn\x00WSQL function f\x00\x00") ++
+        msg('E', "SERROR\x00VERROR\x00C22012\x00Me\x00WSQL function f\x00\x00") ++ ok_ready);
+    defer p.deinit();
+    const c = try connectHooked(io, &p, "host=127.0.0.1 user=u sslmode=disable", &h, .handlers);
+    defer c.close();
+    try testing.expectError(error.ServerError, c.exec("SELECT f()", .{}));
+    try testing.expectEqualStrings("NOTICE:  n\n", h.notice_text[0..h.notice_len]);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try c.serverError().?.write(testing.allocator, &out.writer, .{});
+    try testing.expectEqualStrings("ERROR:  e\nCONTEXT:  SQL function f\n", out.written());
+}
+
+test "a libpq-shaped call after the query API collects its rows again" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const first = trust_ok ++ parsed_bound ++ rd_id_name ++ row_1_ann ++ msg('C', "SELECT 1\x00") ++ ok_ready;
+    var p: Pipe = .init(testing.allocator, first ++
+        rd_id_name ++ row_1_ann ++ row_2_null ++ msg('C', "SELECT 2\x00") ++ ok_ready);
+    defer p.deinit();
+    // The second answer comes only when read for: a server answers after
+    // the request (bytes received while idle are dropped, as libpq does).
+    p.read_fails = true;
+    p.split = first.len;
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    {
+        var rows = try c.query("SELECT id, name FROM t", .{});
+        defer rows.deinit();
+        while (try rows.next()) |_| {}
+    }
+    var r = try conn.libpq.exec(c, "SELECT id, name FROM t");
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 2), r.ntuples);
+    try testing.expectEqualStrings("2", r.value(1, 0).?);
+}
+
+test "Diagnostic: a port that is not a number ends the connect, recorded as failed" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok);
+    defer p.deinit();
+    const hosts = [_]conn.Config.Host{.{ .host = "127.0.0.1", .port = .invalid }};
+    const cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer() };
+    var d: conn.Diagnostic = .{};
+    try testing.expectError(error.InvalidPort, conn.connect(testing.allocator, io, &cfg, &d));
+    const got = d.attemptList();
+    try testing.expectEqual(@as(usize, 1), got.len);
+    try testing.expectEqual(conn.Diagnostic.Attempt.Verdict.failed, got[0].outcome);
+    try testing.expectEqual(@as(?conn.Error, error.InvalidPort), got[0].err);
+}
+
+test "a host left with its connection broken mid-message: the next host's connection starts clean" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var h: Hooks = .{ .accept_from_host = 1 };
+    // Host 0 stops inside a message: lost, out of step. Host 1 is fine.
+    var p: Pipe = .init(testing.allocator, trust_ok ++ parsed_bound ++ "D\x00\x00\x00\x10\x00\x01");
+    defer p.deinit();
+    p.read_fails = true;
+    p.data2 = trust_ok ++ parsed_bound ++ msg('n', "") ++ msg('C', "SET\x00") ++ ok_ready ++ msg('A', "\x00\x00\x30\x39ch\x00x\x00");
+    const hosts = [_]conn.Config.Host{ .{ .host = "127.0.0.1" }, .{ .host = "127.0.0.2" } };
+    const cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer(), .after_connect = .{ .ctx = &h, .run = Hooks.afterLost } };
+    const c = try conn.connect(testing.allocator, io, &cfg, null);
+    defer c.close();
+    try testing.expectEqual(@as(usize, 1), c.host_index);
+    try testing.expectEqualStrings("SET", (try c.exec("SET x = 1", .{})).tag());
+    // What came after the reply is parsed: the stream is in step.
+    var n = (try c.nextNotification()).?;
+    n.deinit(testing.allocator);
 }

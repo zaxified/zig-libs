@@ -778,6 +778,8 @@ test "connect_timeout: a silent server times out and the next host is taken" {
     const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1,127.0.0.1 port={d},{d} sslmode=disable connect_timeout=1", .{ a.port(), b.port() }), &d);
     const took = started.durationTo(std.Io.Clock.awake.now(io));
     try testing.expectEqual(@as(usize, 1), c.host_index);
+    try testing.expectEqual(conn.Diagnostic.Attempt.Verdict.timed_out, d.attemptList()[0].outcome);
+    try testing.expectEqual(conn.Diagnostic.Attempt.Verdict.connected, d.attemptList()[1].outcome);
     c.close();
     a.finish();
     b.finish();
@@ -3360,6 +3362,85 @@ test "query API: a message over the limit and a malformed header break the conne
         rows.deinit();
         try testing.expect(c.broken);
         try testing.expectError(error.ConnectionBroken, c.exec("SELECT 1", .{}));
+        c.close();
+        finishQueries(&f);
+    }
+}
+
+const TimedJob = struct {
+    fn exec(c: *conn.Conn) conn.CallError!@import("query.zig").Complete {
+        return c.exec("SELECT pg_sleep(60)", .{ .timeout = .fromSeconds(10) });
+    }
+};
+
+test "a canceled task whose call has a timeout: Canceled, not Timeout" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var a: Fake = undefined;
+    const main_script = [_]Step{ .startup, .{ .send = trust_ok } } ++ extended_reads ++
+        [_]Step{ .{ .sleep = 400 }, .{ .send = parsed_bound ++ canceled_reply } };
+    try a.start(io, &.{&main_script});
+    var b: Fake = undefined;
+    try b.start(io, &.{&.{ .cancel_request, .hangup }});
+    var rd: RouteDialer = .{ .ports = &.{ a.port(), b.port() } };
+    var d: conn.Diagnostic = .{};
+    const c = try connectWith(io, "host=127.0.0.1 port=1 sslmode=disable", &d, .{ .dial = rd.dialer() });
+    var fut = try io.concurrent(TimedJob.exec, .{c});
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectError(error.Canceled, fut.cancel(io));
+    try testing.expect(!c.broken);
+    c.close();
+    a.finish();
+    b.finish();
+}
+
+test "a drain bound beyond a year is bounded to one, not an overflow" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var a: Fake = undefined;
+    const main_script = [_]Step{ .startup, .{ .send = trust_ok } } ++ extended_reads ++
+        [_]Step{ .{ .sleep = 400 }, .{ .send = parsed_bound ++ canceled_reply } };
+    try a.start(io, &.{&main_script});
+    var b: Fake = undefined;
+    try b.start(io, &.{&.{ .cancel_request, .hangup }});
+    var rd: RouteDialer = .{ .ports = &.{ a.port(), b.port() } };
+    var d: conn.Diagnostic = .{};
+    const c = try connectWith(io, "host=127.0.0.1 port=1 sslmode=disable", &d, .{ .dial = rd.dialer(), .cancel_drain_timeout = std.Io.Duration.max });
+    try testing.expectError(error.Timeout, SleepJob.exec(c, .fromMilliseconds(150)));
+    try testing.expect(!c.broken);
+    c.close();
+    a.finish();
+    b.finish();
+}
+
+test "under a call's timeout, a message larger than the read buffer is read as it arrives; one that fits is waited for" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const room = x_tlsclient.Client.min_buffer_len + (1 << 16) - 5;
+    const head = parsed_bound ++ msg('T', rd_one_int);
+    const tail = msg('C', "SELECT 1\x00") ++ msg('Z', "I");
+    inline for (.{ room, room + 1 }) |len| {
+        const row = try xDataRow(testing.allocator, len);
+        defer testing.allocator.free(row);
+        const first = try std.mem.concat(testing.allocator, u8, &.{ head, row[0..2000] });
+        defer testing.allocator.free(first);
+        const second = try std.mem.concat(testing.allocator, u8, &.{ row[2000..], tail });
+        defer testing.allocator.free(second);
+        var f: Fake = undefined;
+        const c = try withQueries(io, &f, &(extended_reads ++ [_]Step{
+            .{ .send = first },
+            .{ .sleep = 300 },
+            .{ .send = second },
+        }), .{});
+        {
+            var rows = try c.query("SELECT repeat('x', n)", .{ .timeout = .fromSeconds(5) });
+            defer rows.deinit();
+            try testing.expectEqual(@as(usize, len - 6), (try rows.next()).?.get(0).?.len);
+            try testing.expectEqual(@as(?pg_query.Row, null), try rows.next());
+        }
         c.close();
         finishQueries(&f);
     }

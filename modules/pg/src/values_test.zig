@@ -112,3 +112,15 @@ test "Complete.oid: an INSERT tag with no OID digits is OID 0" {
     try testing.expectEqual(@as(u32, 0), Complete.init("INSERT").oid());
     try testing.expectEqual(@as(u32, 5), Complete.init("INSERT 5 1").oid());
 }
+
+test "write: the client encoding decides what a character is under the cursor" {
+    var buf: [128]u8 = undefined;
+    // In a single-byte encoding the two bytes of UTF-8 'é' are two
+    // characters, never decoded: no wide character among them.
+    const b = body(&buf, &.{ .{ 'S', "ERROR" }, .{ 'V', "ERROR" }, .{ 'M', "syntax error" }, .{ 'P', "13" } });
+    var se = try ServerError.init(testing.allocator, .{ .bytes = b }, true, "SELECT '\xc3\xa9' FRM t", .single_byte);
+    defer se.deinit();
+    const t = try render(&se, .{ .wide_char = isLatinSmallEAcute });
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings("ERROR:  syntax error\nLINE 1: SELECT '\xc3\xa9' FRM t\n                    ^\n", t);
+}
