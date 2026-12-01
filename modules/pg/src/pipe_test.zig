@@ -2799,3 +2799,163 @@ test "libpq COPY: refused on a broken connection and during COPY BOTH; async wit
         try testing.expectError(error.ConnectionBroken, L.putCopyEnd(c, null));
     }
 }
+
+test "COPY writers: vectored writes with large parts and empty ones; failures at the buffered and the middle parts; a stale writer while a newer COPY runs" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const big = try testing.allocator.alloc(u8, 100_000);
+    defer testing.allocator.free(big);
+    @memset(big, 'b');
+    const both = msg('W', "\x01\x00\x00");
+    const end_both = msg('c', "") ++ msg('C', "START_REPLICATION\x00") ++ ok_ready;
+    inline for (.{ "in", "both" }) |kind| {
+        const is_in = comptime std.mem.eql(u8, kind, "in");
+        const start = if (is_in) copy_in_2 else both;
+        const end = if (is_in) msg('C', "COPY 1\x00") ++ ok_ready else end_both;
+        const A = Answers(&.{ trust_ok, start, end, start, start ++ start });
+        var p = A.pipe();
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        {
+            var cp = if (is_in) try c.copyIn("COPY t FROM STDIN", .{}) else try c.copyBoth("START_REPLICATION 0/0", .{});
+            defer cp.deinit();
+            var parts = [_][]const u8{ big, "", big, "x" };
+            try cp.writer().writeVecAll(&parts);
+            _ = try cp.finish();
+        }
+        const got, const empty = try sentCopyData(&p, testing.allocator);
+        defer testing.allocator.free(got);
+        try testing.expectEqual(@as(usize, 0), empty);
+        try testing.expectEqual(@as(usize, 2 * big.len + 1), got.len);
+        try testing.expectEqual(@as(u8, 'x'), got[got.len - 1]);
+        {
+            // A failure while the buffer is sent.
+            var cp = if (is_in) try c.copyIn("COPY t FROM STDIN", .{}) else try c.copyBoth("START_REPLICATION 0/0", .{});
+            p.fail_writes = true;
+            var failed = false;
+            for (0..200) |_| cp.writer().writeAll(big[0..1000]) catch {
+                failed = true;
+                break;
+            };
+            try testing.expect(failed);
+            try testing.expect(c.broken);
+            cp.deinit();
+        }
+    }
+    {
+        // A middle part fails.
+        const A = Answers(&.{ trust_ok, copy_in_2 });
+        var p = A.pipe();
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var cp = try c.copyIn("COPY t FROM STDIN", .{});
+        defer cp.deinit();
+        p.fail_writes = true;
+        var parts = [_][]const u8{ big, big, "x" };
+        try testing.expectError(error.WriteFailed, cp.writer().writeVecAll(&parts));
+        try testing.expect(c.broken);
+    }
+    {
+        // The first COPY IN was ended by the next call; its writer refuses
+        // while the newer one runs.
+        const failed_in = msg('E', "SERROR\x00VERROR\x00C57014\x00MCOPY from stdin failed\x00\x00") ++ ok_ready;
+        const A = Answers(&.{ trust_ok, copy_in_2, failed_in ++ copy_in_2, msg('C', "COPY 0\x00") ++ ok_ready });
+        var p = A.pipe();
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var old = try c.copyIn("COPY t FROM STDIN", .{});
+        defer old.deinit();
+        var cp = try c.copyIn("COPY t FROM STDIN", .{});
+        defer cp.deinit();
+        try old.writer().writeAll("stale\n");
+        try testing.expectError(error.WriteFailed, old.writer().flush());
+        _ = try cp.finish();
+        try testing.expect(std.mem.indexOf(u8, p.written.items, "stale") == null);
+    }
+}
+
+test "deinit of an open COPY ends it at once; NotACopy reads to the end at once; a bare ReadyForQuery is NotACopy" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const A = Answers(&.{
+        trust_ok,
+        copy_in_2,
+        msg('E', "SERROR\x00VERROR\x00C57014\x00MCOPY from stdin failed\x00\x00") ++ ok_ready,
+        copy_out_2 ++ msg('d', "1\n"),
+        msg('d', "2\n") ++ msg('c', "") ++ msg('C', "COPY 2\x00") ++ ok_ready,
+        rd_id_name ++ row_1_ann ++ msg('C', "SELECT 1\x00") ++ ok_ready,
+        ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    {
+        var cp = try c.copyIn("COPY t FROM STDIN", .{});
+        cp.deinit();
+        try testing.expect(std.mem.indexOf(u8, p.written.items, "f\x00\x00\x00\x21COPY abandoned by the client\x00") != null);
+        try testing.expectEqual(conn.TransactionStatus.idle, c.transactionStatus());
+    }
+    {
+        var cp = try c.copyOut("COPY t TO STDOUT", .{});
+        cp.deinit();
+        try testing.expectEqual(conn.TransactionStatus.idle, c.transactionStatus());
+    }
+    try testing.expectError(error.NotACopy, c.copyOut("SELECT id, name FROM t", .{}));
+    try testing.expectEqual(conn.TransactionStatus.idle, c.transactionStatus());
+    try testing.expectError(error.NotACopy, c.copyOut("", .{}));
+}
+
+test "copyOut: two CopyData messages larger than the read buffer in a row; a large notice on the way" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const big_d = "d" ++ comptime be32(4 + n_big) ++ big_bytes;
+    const big_n = "N" ++ comptime be32(4 + 9 + n_big + 2) ++ "SNOTICE\x00M" ++ big_bytes ++ "\x00\x00";
+    const A = Answers(&.{
+        trust_ok,
+        copy_out_2,
+        big_d ++ big_n ++ big_d ++ msg('c', "") ++ msg('C', "COPY 2\x00") ++ ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    var cp = try c.copyOut("COPY t TO STDOUT", .{});
+    defer cp.deinit();
+    try testing.expectEqual(@as(usize, n_big), (try cp.next()).?.len);
+    try testing.expectEqual(@as(usize, n_big), (try cp.next()).?.len);
+    try testing.expectEqual(@as(?[]const u8, null), try cp.next());
+    try testing.expectEqualStrings("COPY 2", (try cp.finish()).tag());
+}
+
+test "libpq COPY BOTH: the server ends its side first; this side still sends, then ends" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const A = Answers(&.{
+        trust_ok,
+        msg('W', "\x01\x00\x00") ++ msg('c', ""),
+        msg('C', "START_REPLICATION\x00") ++ ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    const L = conn.libpq;
+    {
+        var r = try L.exec(c, "START_REPLICATION 0/0");
+        r.deinit();
+    }
+    try testing.expect((try L.getCopyData(c, false)) == .done);
+    try L.putCopyData(c, "last status");
+    try L.putCopyEnd(c, null);
+    var r = (try L.getResult(c)).?;
+    defer r.deinit();
+    try testing.expectEqualStrings("START_REPLICATION", r.command_status);
+}

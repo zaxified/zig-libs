@@ -3106,7 +3106,7 @@ test "batch: results without a sync come by a Flush request; deinit syncs what i
 const RouteDialer = struct {
     ports: []const u16,
     n: usize = 0,
-    socks: [4]Sock = undefined,
+    socks: [8]Sock = undefined,
 
     const Sock = struct { stream: net.Stream, r: net.Stream.Reader, w: net.Stream.Writer };
     const vtable: conn.Transport.VTable = .{ .close = close, .readCanceled = readCanceled };
@@ -3497,6 +3497,64 @@ test "prepare, a Statement's run and its close take their own timeouts" {
     try testing.expectError(error.Timeout, st.exec(.{ .timeout = .fromMilliseconds(150) }));
     try testing.expectError(error.Timeout, st.close(.{ .timeout = .fromMilliseconds(150) }));
     try testing.expect(!c.broken);
+    c.close();
+    a.finish();
+    b.finish();
+}
+
+const CopyJob = struct {
+    fn run(c: *conn.Conn) conn.CallError!void {
+        var cp = try c.copyOut("COPY t TO STDOUT", .{ .timeout = .fromSeconds(10) });
+        defer cp.deinit();
+        while (cp.next() catch |e| switch (e) {
+            error.RowsClosed => unreachable,
+            else => |x| return x,
+        }) |_| {}
+    }
+};
+
+test "COPY calls take their timeouts and a task's cancellation: the COPY is canceled at the server, the connection goes on" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const late = [_]Step{ .{ .sleep = 400 }, .{ .send = canceled_reply } };
+    var a: Fake = undefined;
+    const main_script = [_]Step{ .startup, .{ .send = trust_ok } } ++
+        [_]Step{ .{ .read = 'Q' }, .{ .send = msg('H', "\x00\x00\x00") ++ msg('d', "1\n") } } ++ late ++
+        [_]Step{ .{ .read = 'Q' }, .{ .send = msg('G', "\x00\x00\x00") }, .{ .read = 'd' }, .{ .read = 'c' } } ++ late ++
+        [_]Step{ .{ .read = 'Q' }, .{ .send = msg('W', "\x01\x00\x00") } } ++ late ++
+        // The drain ended this side of the COPY BOTH.
+        [_]Step{ .{ .read = 'c' }, .{ .read = 'Q' }, .{ .send = msg('H', "\x00\x00\x00") } } ++ late ++
+        extended_reads ++ [_]Step{.{ .send = set_reply }};
+    try a.start(io, &.{&main_script});
+    var b: Fake = undefined;
+    const cancel_script = [_]Step{ .cancel_request, .hangup };
+    try b.start(io, &.{ &cancel_script, &cancel_script, &cancel_script, &cancel_script });
+    var rd: RouteDialer = .{ .ports = &.{ a.port(), b.port() } };
+    var d: conn.Diagnostic = .{};
+    const c = try connectWith(io, "host=127.0.0.1 port=1 sslmode=disable", &d, .{ .dial = rd.dialer() });
+    {
+        var cp = try c.copyOut("COPY t TO STDOUT", .{ .timeout = .fromMilliseconds(150) });
+        defer cp.deinit();
+        try testing.expectEqualStrings("1\n", (try cp.next()).?);
+        try testing.expectError(error.Timeout, cp.next());
+    }
+    {
+        var cp = try c.copyIn("COPY t FROM STDIN", .{ .timeout = .fromMilliseconds(150) });
+        defer cp.deinit();
+        try cp.writer().writeAll("1\n");
+        try testing.expectError(error.Timeout, cp.finish());
+    }
+    {
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{ .timeout = .fromMilliseconds(150) });
+        defer cb.deinit();
+        try testing.expectError(error.Timeout, cb.next());
+    }
+    var fut = try io.concurrent(CopyJob.run, .{c});
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectError(error.Canceled, fut.cancel(io));
+    try testing.expect(!c.broken);
+    try testing.expectEqualStrings("SET", (try c.exec("SET x = 1", .{})).tag());
     c.close();
     a.finish();
     b.finish();
