@@ -2,7 +2,7 @@
 
 //! Deterministic fuzz driver for pg (P1.9, 2026-11-30).
 //!
-//! Four harnesses, each generic over its source of choices (`S`):
+//! Five harnesses, each generic over its source of choices (`S`):
 //! - `pg-startup`: the startup machine over the recorded PostgreSQL 19.0
 //!   sessions (cleartext password, MD5, SCRAM-SHA-256), damaged. Oracle: the
 //!   genuine session gets in; a damaged one gets in only if every
@@ -16,6 +16,11 @@
 //!   options with a damaged password file and service file.
 //! - `pg-message`: error texts with random fields, positions, queries and
 //!   settings. Oracle: a cursor line is followed by a caret line of spaces.
+//! - `pg-api` (P2.0): the query API (`query`, `exec`, `simpleQuery`,
+//!   `batch`; rows read whole, in part, or collected) over a generated reply
+//!   stream through an in-memory transport, damaged. Oracle: the genuine
+//!   stream gives every operation its planned outcome; once broken, every
+//!   later call says `ConnectionBroken`.
 //!
 //! Driver: `PG_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `_ONLY`
 //! selects a harness by name, `_MS`, `_SEEDFILE`, `_INPUT` as documented
@@ -539,6 +544,249 @@ fn fuzzMessage(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     };
 }
 
+// ── pg-api ───────────────────────────────────────────────────────────────────
+
+const conn = @import("conn.zig");
+const Config = @import("Config.zig");
+
+const ApiLabel = enum { genuine, wide_row, rows_read, rows_left, collected, command, server_error, script, batch_aborted, batch_sync, batch_left, lost, broken_after, refused };
+const ApiMark = Marker(ApiLabel);
+
+const api_trust_ok = msgBytes('R', "\x00\x00\x00\x00") ++ msgBytes('S', "client_encoding\x00UTF8\x00") ++
+    msgBytes('K', "\x00\x00\x30\x39\x01\x02\x03\x04") ++ msgBytes('Z', "I");
+const parsed_bound = msgBytes('1', "") ++ msgBytes('2', "");
+const row_three = msgBytes('D', "\x00\x03\x00\x00\x00\x0242\x00\x00\x00\x0242\xff\xff\xff\xff");
+
+/// The server's side fixed in advance; what the client writes is dropped.
+const MemTransport = struct {
+    r: std.Io.Reader,
+    d: std.Io.Writer.Discarding = undefined,
+
+    const vtable: conn.Transport.VTable = .{ .close = close };
+
+    fn dial(ctx: ?*anyopaque, io: std.Io, target: conn.DialTarget, rbuf: []u8, wbuf: []u8) conn.DialError!conn.Transport {
+        _ = io;
+        _ = target;
+        _ = rbuf;
+        const t: *MemTransport = @ptrCast(@alignCast(ctx.?));
+        t.d = .init(wbuf);
+        return .{ .reader = &t.r, .writer = &t.d.writer, .ctx = t, .vtable = &vtable };
+    }
+
+    fn close(_: ?*anyopaque, _: std.Io) void {}
+};
+
+const ApiOp = union(enum) {
+    rows: struct { n: usize, how: enum { all, some, collect } },
+    command,
+    failing,
+    script: struct { statements: usize, fail_at: ?usize },
+    batch: struct { n: usize, fail_at: ?usize, abandon: bool },
+};
+
+/// The query API (`Conn.query`, `exec`, `simpleQuery`, `batch`; rows read
+/// whole, in part (the next call drains them, D3) or collected) over a
+/// generated reply stream through an in-memory transport, damaged.
+/// Oracle: the genuine stream gives every operation exactly its planned
+/// outcome; any stream never panics, leaks or hangs, and once the
+/// connection is broken every later call says `ConnectionBroken`.
+fn fuzzApi(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
+    var ops: [5]ApiOp = undefined;
+    const nops: usize = src.valueRangeAtMost(u8, 1, 5);
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(gpa);
+    try stream.appendSlice(gpa, api_trust_ok);
+    nheads = 0;
+    for (ops[0..nops]) |*op| {
+        if (src.valueRangeAtMost(u8, 0, 5) == 0) try put(&stream, gpa, asides[src.index(asides.len)]);
+        op.* = switch (src.valueRangeAtMost(u8, 0, 4)) {
+            0 => .{ .rows = .{ .n = src.valueRangeAtMost(u8, 0, 3), .how = switch (src.valueRangeAtMost(u8, 0, 2)) {
+                0 => .all,
+                1 => .some,
+                else => .collect,
+            } } },
+            1 => .command,
+            2 => .failing,
+            3 => blk: {
+                const k: usize = src.valueRangeAtMost(u8, 1, 3);
+                break :blk .{ .script = .{ .statements = k, .fail_at = if (src.value(bool)) src.index(k) else null } };
+            },
+            else => blk: {
+                const k: usize = src.valueRangeAtMost(u8, 1, 4);
+                break :blk .{ .batch = .{ .n = k, .fail_at = if (src.value(bool)) src.index(k) else null, .abandon = src.valueRangeAtMost(u8, 0, 2) == 0 } };
+            },
+        };
+        switch (op.*) {
+            .rows => |x| {
+                try put(&stream, gpa, parsed_bound ++ rd);
+                for (0..x.n) |_| try put(&stream, gpa, row);
+                try put(&stream, gpa, select_tag ++ msgBytes('Z', "I"));
+            },
+            .command => try put(&stream, gpa, parsed_bound ++ msgBytes('n', "") ++ insert_tag ++ msgBytes('Z', "I")),
+            .failing => try put(&stream, gpa, error_reply ++ msgBytes('Z', "I")),
+            .script => |x| {
+                for (0..x.statements) |i| {
+                    if (x.fail_at == i) {
+                        try put(&stream, gpa, error_reply);
+                        break;
+                    }
+                    if (i % 2 == 0) try put(&stream, gpa, rd ++ row ++ select_tag) else try put(&stream, gpa, insert_tag);
+                }
+                try put(&stream, gpa, msgBytes('Z', "I"));
+            },
+            .batch => |x| {
+                var aborted = false;
+                for (0..x.n) |i| {
+                    if (aborted) continue;
+                    if (x.fail_at == i) {
+                        try put(&stream, gpa, error_reply);
+                        aborted = true;
+                    } else if (i % 2 == 0) {
+                        try put(&stream, gpa, parsed_bound ++ rd ++ row ++ select_tag);
+                    } else try put(&stream, gpa, parsed_bound ++ msgBytes('n', "") ++ insert_tag);
+                }
+                try put(&stream, gpa, msgBytes('Z', "I"));
+            },
+        }
+    }
+    const genuine_len = stream.items.len;
+    // Sometimes a DataRow one column too wide, well formed otherwise (random
+    // damage rarely makes one: the decoder checks counts against bytes).
+    if (src.valueRangeAtMost(u8, 0, 5) == 0) {
+        if (std.mem.indexOf(u8, stream.items, row)) |at| {
+            try stream.replaceRange(gpa, at, row.len, row_three);
+            nheads = 0; // the heads moved
+            ApiMark.mark(.wide_row);
+        }
+    }
+    var buf: [4096]u8 = undefined;
+    const n = damage(src, &buf, stream.items, heads[0..nheads]);
+    const bytes = buf[0..n];
+    const genuine = stream.items.len == genuine_len and std.mem.eql(u8, bytes, stream.items);
+    if (genuine) ApiMark.mark(.genuine);
+
+    var t: MemTransport = .{ .r = .fixed(bytes) };
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const cfg: Config = .{ .hosts = &.{.{ .hostaddr = "127.0.0.1" }}, .user = "u", .tls = .{ .mode = .disable }, .dial = .{ .ctx = &t, .dial = MemTransport.dial } };
+    const c = conn.connect(gpa, threaded.io(), &cfg, null) catch {
+        if (genuine) return error.GenuineStartupRefused;
+        ApiMark.mark(.refused);
+        return;
+    };
+    defer c.close();
+
+    for (ops[0..nops]) |op| {
+        const was_broken = c.broken;
+        runApiOp(gpa, c, op, genuine) catch |e| {
+            if (genuine) {
+                std.debug.print("pg-api: genuine stream, op {t}: {t}\n", .{ op, e });
+                return error.GenuineOpFailed;
+            }
+            if (was_broken) {
+                // Broken stays broken, and says so.
+                if (e != error.ConnectionBroken) return error.BrokenConnectionAnswered;
+                ApiMark.mark(.broken_after);
+            } else if (e == error.ConnectionLost) ApiMark.mark(.lost);
+            if (e == error.GenuineMismatch) return e;
+        };
+    }
+}
+
+fn runApiOp(gpa: std.mem.Allocator, c: *conn.Conn, op: ApiOp, genuine: bool) !void {
+    switch (op) {
+        .rows => |x| {
+            var rows = try c.query("SELECT n, NULL", .{});
+            defer rows.deinit();
+            switch (x.how) {
+                .all => {
+                    var got: usize = 0;
+                    while (try rows.next()) |r| {
+                        if (genuine and !std.mem.eql(u8, r.get(0).?, "42")) return error.GenuineMismatch;
+                        got += 1;
+                    }
+                    if (genuine and (got != x.n or rows.complete() == null)) return error.GenuineMismatch;
+                    ApiMark.mark(.rows_read);
+                },
+                // The rest is left: the next call (or deinit) drains it.
+                .some => {
+                    if (x.n > 0) _ = try rows.next();
+                    ApiMark.mark(.rows_left);
+                },
+                .collect => {
+                    var r = try rows.collect(gpa);
+                    defer r.deinit();
+                    if (genuine and r.ntuples != x.n) return error.GenuineMismatch;
+                    ApiMark.mark(.collected);
+                },
+            }
+        },
+        .command => {
+            const done = try c.exec("INSERT INTO t SELECT 1", .{});
+            if (genuine and done.rowsAffected() != 3) return error.GenuineMismatch;
+            ApiMark.mark(.command);
+        },
+        .failing => {
+            if (c.query("SELECT 1/0", .{})) |rows0| {
+                var rows = rows0;
+                rows.deinit();
+                if (genuine) return error.GenuineMismatch;
+            } else |e| {
+                if (e != error.ServerError) return e;
+                if (genuine and !c.serverError().?.sqlstate.eql("22012")) return error.GenuineMismatch;
+                ApiMark.mark(.server_error);
+            }
+        },
+        .script => |x| {
+            var res = try c.simpleQuery("SELECT 1; INSERT INTO t VALUES (1); SELECT 1", .{});
+            defer res.deinit();
+            var i: usize = 0;
+            while (true) : (i += 1) {
+                const rows = res.next() catch |e| {
+                    if (e == error.ServerError) {
+                        if (genuine and x.fail_at != i) return error.GenuineMismatch;
+                        break;
+                    }
+                    return e;
+                } orelse {
+                    if (genuine and (x.fail_at != null or i != x.statements)) return error.GenuineMismatch;
+                    break;
+                };
+                while (try rows.next()) |_| {}
+            }
+            ApiMark.mark(.script);
+        },
+        .batch => |x| {
+            var b = try c.batch(.{});
+            defer b.deinit();
+            for (0..x.n) |_| try b.query("SELECT 1", .{});
+            try b.sync();
+            var i: usize = 0;
+            var aborted = false;
+            while (try b.next()) |item| : (i += 1) {
+                if (genuine) {
+                    const want: std.meta.Tag(conn.Item) = if (i == x.n) .sync else if (aborted) .aborted else if (x.fail_at == i) .server_error else if (i % 2 == 0) .rows else .complete;
+                    if (item != want) return error.GenuineMismatch;
+                    if (want == .server_error) aborted = true;
+                }
+                switch (item) {
+                    .rows => |rows| while (try rows.next()) |_| {},
+                    .aborted => ApiMark.mark(.batch_aborted),
+                    .sync => ApiMark.mark(.batch_sync),
+                    else => {},
+                }
+                if (x.abandon) {
+                    // The rest is left: deinit (or the next call) drains it,
+                    // the sync point included.
+                    ApiMark.mark(.batch_left);
+                    return;
+                }
+            }
+            if (genuine and i != x.n + 1) return error.GenuineMismatch;
+        },
+    }
+}
+
 // ── the tests ────────────────────────────────────────────────────────────────
 
 test "fuzz driver: PG_FUZZ (startup)" {
@@ -551,6 +799,10 @@ test "fuzz driver: PG_FUZZ (replies)" {
 
 test "fuzz driver: PG_FUZZ (conninfo)" {
     try fuzz_driver.run(fuzzConninfo, .{ .prefix = "PG_FUZZ", .name = "pg-conninfo" });
+}
+
+test "fuzz driver: PG_FUZZ (api)" {
+    try fuzz_driver.run(fuzzApi, .{ .prefix = "PG_FUZZ", .name = "pg-api", .scale = 10 });
 }
 
 test "fuzz driver: PG_FUZZ (message)" {
@@ -567,6 +819,10 @@ test "fuzz harness: replies, 400 seeds, reaches every outcome" {
 
 test "fuzz harness: conninfo, 300 seeds, reaches every outcome" {
     try ConninfoMark.reach(fuzzConninfo, "pg-conninfo", 300);
+}
+
+test "fuzz harness: api, 400 seeds, reaches every outcome" {
+    try ApiMark.reach(fuzzApi, "pg-api", 400);
 }
 
 test "fuzz harness: message, 400 seeds, reaches every outcome" {
@@ -586,4 +842,5 @@ test "fuzz: startup, replies, conninfo and message never panic" {
     try testing.fuzz({}, smith(fuzzReplies), .{});
     try testing.fuzz({}, smith(fuzzConninfo), .{});
     try testing.fuzz({}, smith(fuzzMessage), .{});
+    try testing.fuzz({}, smith(fuzzApi), .{});
 }

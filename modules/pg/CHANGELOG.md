@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-01** — Tests (P2.0h): fuzz harness `pg-api` — the query API over an in-memory
+  transport with damaged reply streams (800,000 runs clean; two planted mutants found).
+
 - **2026-12-01** — **ADDITIVE (P2.0g):** `conn.Diagnostic` records every connect attempt (host,
   address, SQLSTATE, verdict, the ending error), the first 16 kept, the rest counted.
 
