@@ -610,3 +610,31 @@ test "interpolate: the lexer's edges" {
     for (1..many.len + 1) |k| try sql.print(testing.allocator, " ${d}", .{k});
     try ok(.utf8, true, sql.items, &many);
 }
+
+test "unescapeBytea and interpolate: what the first rerun left" {
+    for ([_][2][]const u8{
+        .{ "zx41", "zx41" }, // x second, but no backslash first
+        .{ "\\\\\\\\", "\\\\" }, // two escaped backslashes
+        .{ "\\3a7", "3a7" }, // a second digit that is not octal
+    }) |t| {
+        const got = try unescapeBytea(testing.allocator, t[0]);
+        defer testing.allocator.free(got);
+        try testing.expectEqualSlices(u8, t[1], got);
+    }
+    for ([_]struct { bool, []const u8 }{
+        .{ false, "SELECT q'\\'$1'" }, // any one-letter word: '…' with std off escapes
+        .{ true, "SELECT ab'$1' " }, // a quote right after a longer identifier opens a string
+        .{ true, "SELECT _$1" }, // _ starts an identifier
+    }) |h| try testing.expectError(error.UnusedArgument, interp(.utf8, h[0], h[1], &.{"v"}));
+    for ([_][]const u8{
+        "SELECT /* a / b */ $1", // a lone / inside a comment does not nest
+        "SELECT $\x80$ $2 $\x80$, $1", // a high byte starts a tag
+    }) |sql| {
+        const got = try interp(.utf8, true, sql, &.{"v"});
+        testing.allocator.free(got);
+    }
+    // A tag is matched whole: $abc does not close $a$.
+    try testing.expectError(error.BadPlaceholder, interp(.utf8, true, "SELECT $a$ $abc $a$, $2", &.{"v"}));
+    const got = try interp(.utf8, true, "SELECT $a$ $abc $2 $a$, $1", &.{"v"});
+    testing.allocator.free(got);
+}

@@ -3653,3 +3653,112 @@ test "libpq's escape calls clear the error text, unless a command is in flight" 
     try testing.expectEqual(@as(?[]u8, null), try L.escapeLiteral(c, testing.allocator, "\xff"));
     try testing.expectEqualStrings("ERROR:  boom\ninvalid multibyte character\n", L.errorMessage(c));
 }
+
+test "large objects: malformed answers, the remaining arguments as sent, and failures keep libpq's text" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const lo = @import("largeobject.zig");
+    const L = conn.libpq;
+    const col4 = "\x00\x00\x00\x00\x00\x00" ++ lo_int4 ++ "\x00\x04" ++ "\xff\xff\xff\xff" ++ "\x00\x01";
+    const two_cols = parsed_bound ++ msg('T', "\x00\x02a\x00" ++ col4 ++ "b\x00" ++ col4) ++ msg('D', "\x00\x02\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00") ++ msg('C', "SELECT 1\x00") ++ msg('Z', "T");
+    const two_rows = parsed_bound ++ msg('T', "\x00\x01a\x00" ++ col4) ++ msg('D', "\x00\x01\x00\x00\x00\x04\x00\x00\x00\x00") ++ msg('D', "\x00\x01\x00\x00\x00\x04\x00\x00\x00\x00") ++ msg('C', "SELECT 2\x00") ++ msg('Z', "T");
+    const big = try testing.allocator.alloc(u8, 64 * 1024 + 1);
+    defer testing.allocator.free(big);
+    @memset(big, 'b');
+    const A = Answers(&.{
+        trust_ok,
+        parsed_bound ++ msg('n', "") ++ msg('C', "BEGIN\x00") ++ msg('Z', "T"),
+        loI4("\x00\x00\x00\x00"), // open
+        two_cols, // seek: two columns
+        two_rows, // close: two rows
+        loI4("\x00\x00\x00\x04"), // tell64 answered with four bytes
+        loI4("\x00\x07"), // lowrite answered with two bytes
+        loBytes(""), // a read with a buffer over max_chunk
+        lo_err, // the writer: a failed write
+        // import of 64 KiB + 1: create, open (write only), two writes, close.
+        loReply(lo_oid, "\x00\x04", "\x00\x00\x00\x2a"),
+        loI4("\x00\x00\x00\x01"),
+        loI4("\x00\x01\x00\x00"),
+        loI4("\x00\x00\x00\x01"),
+        loI4("\x00\x00\x00\x00"),
+        // exportTo: open (read only), read (end), close.
+        loI4("\x00\x00\x00\x02"),
+        loBytes(""),
+        loI4("\x00\x00\x00\x00"),
+        // libpq's shape.
+        two_rows, two_cols, // lo_open: two rows, two columns → -1
+        loBytes(""), // lo_read with a 5-byte buffer
+        lo_err, // lo_write fails
+        loI4("\x00\x00\x00\x00"),                        lo_err, // lo_truncate(7), then a failing one
+        // lo_import of exactly 8192 bytes: creat, open, one write, close.
+        loReply(lo_oid, "\x00\x04", "\x00\x00\x00\x2b"), loI4("\x00\x00\x00\x00"),
+        loI4("\x00\x00\x20\x00"),                        loI4("\x00\x00\x00\x00"),
+        // lo_import from a failing reader whose close fails too.
+        loReply(lo_oid, "\x00\x04", "\x00\x00\x00\x2c"), loI4("\x00\x00\x00\x00"),
+        lo_err,
+        // lo_export to a failing writer whose close fails too.
+                                                 loI4("\x00\x00\x00\x00"),
+        loBytes("xy"),                                   lo_err,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    _ = try c.exec("BEGIN", .{});
+    const obj = try lo.open(c, 42, .{});
+    try testing.expectError(error.ProtocolViolation, obj.seek(0, .start));
+    try testing.expectError(error.ProtocolViolation, obj.close());
+    try testing.expectError(error.ProtocolViolation, obj.tell());
+    try testing.expectError(error.ProtocolViolation, obj.write("x"));
+    const huge = try testing.allocator.alloc(u8, lo.max_chunk + 10);
+    defer testing.allocator.free(huge);
+    try testing.expectEqual(@as(usize, 0), try obj.read(huge));
+    var wr = obj.writer(&.{});
+    try testing.expectError(error.WriteFailed, wr.interface.writeAll("x"));
+    try testing.expectEqual(@as(?lo.Error, error.ServerError), wr.err);
+    var r: std.Io.Reader = .fixed(big);
+    try testing.expectEqual(@as(u32, 42), try lo.import(c, &r, 0));
+    var sink: Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    try lo.exportTo(c, 7, &sink.writer);
+    try testing.expectEqual(@as(i32, -1), try L.loOpen(c, 1, 0x40000));
+    try testing.expectEqual(@as(i32, -1), try L.loOpen(c, 1, 0x40000));
+    var five: [5]u8 = undefined;
+    try testing.expectEqual(@as(i32, 0), try L.loRead(c, 3, &five));
+    try testing.expectEqual(@as(i32, -1), try L.loWrite(c, 3, "w"));
+    try testing.expectEqual(@as(i32, 0), try L.loTruncate(c, 3, 7));
+    try testing.expectEqual(@as(i32, -1), try L.loTruncate(c, 3, 7));
+    const exact: [8192]u8 = @splat('e');
+    var r2: std.Io.Reader = .fixed(&exact);
+    try testing.expectEqual(@as(u32, 43), try L.loImport(c, &r2, 0));
+    var failing: std.Io.Reader = .failing;
+    try testing.expectEqual(@as(u32, 0), try L.loImport(c, &failing, 0));
+    try testing.expectEqualStrings("could not read the data to import\n", L.errorMessage(c));
+    var one: [1]u8 = undefined;
+    var small: Writer = .fixed(&one);
+    try testing.expectEqual(@as(i32, -1), try L.loExport(c, 9, &small));
+    try testing.expectEqualStrings("could not write the exported data\n", L.errorMessage(c));
+    try testing.expectEqual(@as(i32, 1), L.mblenBounded("\xe2\x82\xac", 99));
+    const calls = try sentCalls(&p, testing.allocator);
+    defer testing.allocator.free(calls);
+    for ([_][]const u8{
+        "B f1 00000000 0000000000000000 00000000 r1\n", // seek(0, start) on fd 0
+        "P SELECT pg_catalog.loread($1, $2)\nB f1 00000000 00100000 r1\n", // capped at max_chunk
+        "P SELECT pg_catalog.lo_open($1, $2)\nB f1 0000002a 00020000 r1\n", // import: write only
+        "P SELECT pg_catalog.lo_open($1, $2)\nB f1 00000007 00040000 r1\n", // exportTo: read only
+        "P SELECT pg_catalog.loread($1, $2)\nB f1 f1 00000003 00000005 r1\n",
+        "P SELECT pg_catalog.lo_truncate($1, $2)\nB f1 f1 00000003 00000007 r1\n",
+        "P SELECT pg_catalog.lo_creat($1)\nB f1 00060000 r1\n", // lo_import: INV_READ | INV_WRITE
+        "P SELECT pg_catalog.lo_open($1, $2)\nB f1 f1 00000009 00040000 r1\n", // lo_export: INV_READ
+    }) |want| {
+        testing.expect(std.mem.indexOf(u8, calls, want) != null) catch |e| {
+            std.debug.print("missing: {s}\n", .{want});
+            return e;
+        };
+    }
+    // The 64 KiB + 1 import: two lowrite (65536, 1); the 8192-byte one: one
+    // lowrite, no empty one after it.
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "\x00\x01\x00\x00bbbb") != null);
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, calls, "B f1 f1 00000000  r1"));
+}
