@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — P3.h2: contrib extension types (`extension.zig`): hstore and cube (binary and
+  text both ways, the server's normalisation), ltree/lquery/ltxtquery (version byte and text),
+  citext (`.text`). `Registry.Kind.extension`; `Registry.load` takes such a base type by its name
+  and its send function (and its array). New `Value` tags `.hstore`, `.cube`, `.ltree`, `.lquery`,
+  `.ltxtquery`; `bindForIn` sends them, and strings into an ltree array, under the registry's OID.
+  Live oracle: values 520 / mapping 8 / receive 2680, 0 differ; fuzz 3M per harness clean.
+
 - **2026-12-02** — P3.h1: tsvector and tsquery codecs (`textsearch.zig`; new `Value` tags
   `.tsvector`/`.tsquery`, `supports` true for them and their arrays), binary and text both ways
   with the server's normalisation, observed on the pinned server: text input sorts and joins

@@ -268,6 +268,12 @@ const user_ddl = [_][]const u8{
     "CREATE TABLE tdrop (a int4, b text, c int8)",
     "ALTER TABLE tdrop DROP COLUMN b",
     "CREATE TYPE empty_comp AS ()",
+    // Contrib extensions with a binary form (extension.zig), one composite of them.
+    "CREATE EXTENSION hstore",
+    "CREATE EXTENSION ltree",
+    "CREATE EXTENSION cube",
+    "CREATE EXTENSION citext",
+    "CREATE TYPE extcomp AS (h hstore, c cube, l ltree, t citext)",
     // pg_stats' value lists are anyarray: a small table, sampled whole.
     "CREATE TABLE stats_src (i int4, t text)",
     "INSERT INTO stats_src SELECT g % 3, CASE g % 3 WHEN 0 THEN 'a b' WHEN 1 THEN '' ELSE 'x' END FROM generate_series(1, 30) g",
@@ -275,7 +281,7 @@ const user_ddl = [_][]const u8{
 };
 
 /// Loaded with what they are built from and their array types.
-const user_types = [_][]const u8{ "mood", "comp", "posint", "nested", "tdrop", "empty_comp", "floatmultirange", "dbox", "blob" };
+const user_types = [_][]const u8{ "mood", "comp", "posint", "nested", "tdrop", "empty_comp", "floatmultirange", "dbox", "blob", "hstore", "ltree", "lquery", "ltxtquery", "cube", "citext", "extcomp" };
 
 /// `oid<TAB>name<TAB>kind<TAB>delimiter<TAB>…` per type, sorted by OID: enum labels;
 /// composite `name:oid` per attribute; the base, element, range type; a
@@ -297,6 +303,7 @@ fn renderRegistry(gpa: std.mem.Allocator, reg: *const pgtypes.Registry) ![]u8 {
             .composite => |attrs| for (attrs) |at| try w.print("\t{s}:{d}", .{ at.name, at.type }),
             .domain, .array, .multirange => |x| try w.print("\t{d}", .{x}),
             .range => |x| try w.print("\t{d}\t{d}", .{ x.sub, @intFromBool(x.canonical) }),
+            .extension => |e| try w.print("\t{t}", .{e}),
         }
         try w.writeByte('\n');
     }
@@ -510,6 +517,26 @@ const value_corpus = [_]struct { []const u8, []const []const u8 }{
     } },
     .{ "_comp", &.{ "ARRAY[ROW(1, 'x', NULL, 'ok', NULL)::comp, NULL, ROW(NULL, NULL, NULL, NULL, NULL)::comp]", "'{}'" } },
     .{ "posint", &.{ "5", "-2147483648" } },
+    .{ "hstore", &.{
+        "''",                "'b=>1, aa=>2, a=>3'", "'a=>NULL, b=>null, c=>\"NULL\"'", "$$\"a b\"=>\"c\\\"d\\\\e\", ,x=>,y$$",
+        "'a=>1, a=>2'",
+        "hstore(ARRAY['k', 'é'], ARRAY[NULL, 'ü'])",
+        "$$a\\=b=>NU\\LL$$", "hstore('', '')",
+    } },
+    .{ "_hstore", &.{"ARRAY['a=>1'::hstore, NULL, '']"} },
+    .{ "ltree", &.{ "''", "'Top.Science.Astronomy'", "'a_b-c.d1'", "text2ltree('x.y.z')" } },
+    .{ "_ltree", &.{"ARRAY['a.b'::ltree, '', NULL]"} },
+    .{ "lquery", &.{ "'*.Astronomy|Bio*.!x{1,2}'", "'Top.*{0,2}.Astro*'" } },
+    .{ "ltxtquery", &.{ "'Europe & Russia*@ & !Transport'", "'a | b'" } },
+    .{ "cube", &.{
+        "'(1,2),(3,4)'",                                                "'(1,2),(1,2)'", "'1'",                "'()'",            "'(nan)'",
+        "'(inf),(-infinity)'",                                          "'(-0)'",        "'(1e308),(1e-320)'", "'[(3,4),(1,2)]'", "cube(array_fill(0.5::float8, ARRAY[100]))",
+        "cube(ARRAY[0.1, 1.0000000000000002], ARRAY[-1e-300, 5e-324])",
+    } },
+    .{ "_cube", &.{"ARRAY['(1,2)'::cube, NULL, '(0),(1)']"} },
+    .{ "citext", &.{ "'AbC'", "''", "'a b\"c'" } },
+    .{ "_citext", &.{"ARRAY['A'::citext, NULL, 'b c']"} },
+    .{ "extcomp", &.{ "ROW('a=>1', '(1,2)', 'a.b', 'X')", "ROW(NULL, NULL, '', '')" } },
     .{ "_posint", &.{"ARRAY[1, NULL]::posint[]"} },
     .{ "dbox", &.{"'((1,1),(0,0))'"} },
     .{ "_dbox", &.{ "ARRAY['((1,1),(0,0))', '((2,3),(0,-1))', NULL]::dbox[]", "'{}'" } },
@@ -822,6 +849,41 @@ fn mappingStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, reg: *const pgtypes.Reg
             std.debug.print("FAIL: mapping: domain parameters gave {any} / {s}\n", .{ got, dw.written() });
         }
     }
+    {
+        // Extension parameters: an hstore and a cube Value, ltree strings in
+        // an array (the version byte added), a citext string; back as
+        // Values and strings.
+        var st = try c.prepare("SELECT $1::hstore AS h, $2::cube AS c, $3::ltree[] AS l, $4::citext AS t, $5::lquery AS q", .{});
+        defer st.deinit();
+        defer st.close(.{}) catch {};
+        const pt = st.paramTypes();
+        const pairs = [_]pgtypes.extension.Pair{ .{ .key = "a", .value = null }, .{ .key = "bb", .value = "x\"y" } };
+        const h: pgtypes.Value = .{ .hstore = .{ .pairs = &pairs } };
+        const cb: pgtypes.Value = .{ .cube = .{ .coords = &.{ 1, 2, 3, 4 }, .point = false } };
+        var b = try pgtypes.bindForIn(gpa, reg, pt, .{ h, cb, @as([]const []const u8, &.{ "a.b", "c" }), "MiXeD", "*.a" });
+        defer b.deinit(gpa);
+        const formats = try pgtypes.resultFormats(gpa, reg, st.columns());
+        defer gpa.free(formats);
+        var args = b.args();
+        args.result_formats = formats;
+        var rows = try st.query(args);
+        defer rows.deinit();
+        const row = (try rows.next()) orelse return error.NoRow;
+        const S = struct { h: pgtypes.extension.Hstore, c: pgtypes.extension.Cube, l: []const []const u8, t: []const u8, q: []const u8 };
+        const got = try pgtypes.scan(S, a, reg, rows.columns(), row);
+        while (try rows.next()) |_| {}
+        var hw: std.Io.Writer.Allocating = .init(a);
+        try pgtypes.formatText(&hw.writer, .{ .hstore = got.h });
+        var cw: std.Io.Writer.Allocating = .init(a);
+        try pgtypes.formatText(&cw.writer, .{ .cube = got.c });
+        n += 1;
+        const ok = std.mem.eql(u8, hw.written(), "\"a\"=>NULL, \"bb\"=>\"x\\\"y\"") and std.mem.eql(u8, cw.written(), "(1, 2),(3, 4)") and
+            got.l.len == 2 and std.mem.eql(u8, got.l[0], "a.b") and std.mem.eql(u8, got.l[1], "c") and std.mem.eql(u8, got.t, "MiXeD") and std.mem.eql(u8, got.q, "*.a");
+        if (!ok or formats[0] != .binary or b.formats[0] != .binary or b.formats[2] != .binary) {
+            bad += 1;
+            std.debug.print("FAIL: mapping: extension parameters gave {s} / {s} / {any} (formats {any}, sent {any})\n", .{ hw.written(), cw.written(), got, formats, b.formats });
+        }
+    }
     return .{ n, bad };
 }
 
@@ -830,11 +892,12 @@ fn mappingStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, reg: *const pgtypes.Reg
 /// How a receive input is drawn: random bytes of one of the lengths, or a
 /// well-formed header around random content (so the server's checks past
 /// the length are reached).
-const Gen = enum { random, numeric, bits, inet, jsonb, path, polygon, date, time, timetz, timestamp, interval, array_int4, array_text, array_label, range_int4, range_int8, range_num, range_date, range_ts, range_float, multirange, multirange_float, label, record, vector, snapshot, tsvector, tsquery };
+const Gen = enum { random, numeric, bits, inet, jsonb, path, polygon, date, time, timetz, timestamp, interval, array_int4, array_text, array_label, range_int4, range_int8, range_num, range_date, range_ts, range_float, multirange, multirange_float, label, record, vector, snapshot, tsvector, tsquery, hstore, cube };
 
 /// The types whose receive function is compared, with the lengths drawn.
-/// The character types, json and xml are left out: ours passes their bytes
-/// through, the server checks them (encoding, syntax; SPEC.md).
+/// The character types, json, xml, citext and the ltree types are left out:
+/// ours passes their bytes through, the server checks them (encoding,
+/// syntax; SPEC.md).
 const recv_corpus = [_]struct { []const u8, Gen, []const usize }{
     .{ "bool", .random, &.{ 0, 1, 1, 1, 2 } },
     .{ "int2", .random, &.{ 0, 1, 2, 2, 3 } },
@@ -901,6 +964,8 @@ const recv_corpus = [_]struct { []const u8, Gen, []const usize }{
     .{ "txid_snapshot", .snapshot, &.{ 0, 1, 2 } },
     .{ "tsvector", .tsvector, &.{ 0, 1, 2, 3, 4 } },
     .{ "tsquery", .tsquery, &.{ 0, 1, 2, 3, 5, 9 } },
+    .{ "hstore", .hstore, &.{ 0, 1, 2, 3, 4 } },
+    .{ "cube", .cube, &.{ 0, 1, 2, 3, 100, 101 } },
 };
 
 /// Labels drawn for an enum: the type's own and some it does not have.
@@ -1052,6 +1117,40 @@ fn genInput(a: std.mem.Allocator, rnd: std.Random, reg: *const pgtypes.Registry,
             return b.toOwnedSlice(a);
         },
         .tsvector => return tsvectorInput(a, rnd, n),
+        .hstore => {
+            // n pairs (the count sometimes off) of short keys that order and
+            // repeat, sometimes a NULL key, a negative value length, a
+            // length past the end.
+            var b: std.ArrayList(u8) = .empty;
+            try putInt(a, &b, i32, @as(i32, @intCast(n)) + pick(i32, rnd, &.{ 0, 0, 0, 0, 0, 1, -1 }));
+            for (0..n) |_| {
+                const key = pick([]const u8, rnd, &.{ "a", "b", "aa", "", "a b", "\"", "x" });
+                if (rnd.uintLessThan(u8, 25) == 0) try putInt(a, &b, i32, -1) else {
+                    try putInt(a, &b, i32, @as(i32, @intCast(key.len)) + (if (rnd.uintLessThan(u8, 30) == 0) @as(i32, 5) else 0));
+                    try b.appendSlice(a, key);
+                }
+                if (rnd.uintLessThan(u8, 5) == 0) {
+                    try putInt(a, &b, i32, pick(i32, rnd, &.{ -1, -1, -2 }));
+                } else {
+                    const val = pick([]const u8, rnd, &.{ "1", "", "NULL", "x\\y" });
+                    try putInt(a, &b, i32, @intCast(val.len));
+                    try b.appendSlice(a, val);
+                }
+            }
+            return b.toOwnedSlice(a);
+        },
+        .cube => {
+            // A header of dimension n (bit 31 a point; sometimes another
+            // bit), then the corners' coordinates, one too few or many
+            // sometimes; small values that tie, or NaN, ±0, infinities.
+            var b: std.ArrayList(u8) = .empty;
+            const point = rnd.boolean();
+            const extra: u32 = if (rnd.uintLessThan(u8, 30) == 0) 0x4000_0000 else 0;
+            try putInt(a, &b, u32, @as(u32, @intCast(n)) | extra | (if (point) @as(u32, 0x8000_0000) else 0));
+            const count: usize = (if (point) n else 2 * n) + pick(usize, rnd, &.{ 0, 0, 0, 0, 0, 0, 1 });
+            for (0..count) |_| try putInt(a, &b, u64, @bitCast(pick(f64, rnd, &.{ 0, 1, 1, 2, -0.0, std.math.nan(f64), std.math.inf(f64), 0.1 })));
+            return b.toOwnedSlice(a);
+        },
         .tsquery => return tsqueryInput(a, rnd, n),
         .array_int4 => return arrayInput(a, rnd, .int4, pgtypes.oid.int4),
         .array_text => return arrayInput(a, rnd, .text, pgtypes.oid.text),

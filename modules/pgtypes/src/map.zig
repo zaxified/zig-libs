@@ -150,7 +150,7 @@ fn asValue(comptime F: type, gpa: Allocator, reg: ?*const Registry, x: Value) Sc
         .pointer => |p| {
             if (p.size != .slice) @compileError("pgtypes.as: no conversion to " ++ @typeName(F));
             if (p.child == u8) return switch (x) {
-                .text, .bytea, .jsonb, .jsonpath => |s| s,
+                .text, .bytea, .jsonb, .jsonpath, .ltree, .lquery, .ltxtquery => |s| s,
                 else => error.TypeMismatch,
             };
             if (comptime p.child == i16) if (x == .int2vector) return gpa.dupe(i16, x.int2vector);
@@ -489,6 +489,8 @@ fn valueOid(v: Value) u32 {
         .snapshot => oid.pg_snapshot,
         .tsvector => oid.tsvector,
         .tsquery => oid.tsquery,
+        // An extension's OID is the server's to give: only a registry knows it.
+        .hstore, .cube, .ltree, .lquery, .ltxtquery => 0,
     };
 }
 
@@ -518,7 +520,11 @@ fn multirangeRange(reg: ?*const Registry, t: u32) ?u32 {
 /// A text-like parameter or array element type: a string is its value.
 fn isTextLike(reg: ?*const Registry, t: u32) bool {
     if (t == oid.text or t == oid.varchar or t == oid.bpchar or t == oid.name) return true;
-    if (reg) |r| if (r.get(t)) |u| return u.kind == .enumeration;
+    if (reg) |r| if (r.get(t)) |u| return switch (u.kind) {
+        .enumeration => true,
+        .extension => |e| e == .citext or e == .ltree or e == .lquery or e == .ltxtquery,
+        else => false,
+    };
     return false;
 }
 
@@ -536,7 +542,21 @@ fn compatible(reg: ?*const Registry, v: Value, t: u32) bool {
         .range => |r| r.type == t,
         .multirange => |m| if (multirangeRange(reg, t)) |r| r == m.range else false,
         .record => |r| r.type == t,
+        .hstore => extensionOf(reg, t) == .hstore,
+        .cube => extensionOf(reg, t) == .cube,
+        .ltree => extensionOf(reg, t) == .ltree,
+        .lquery => extensionOf(reg, t) == .lquery,
+        .ltxtquery => extensionOf(reg, t) == .ltxtquery,
         else => valueOid(v) == t,
+    };
+}
+
+/// The extension type `t` is in `reg`, if it is one.
+fn extensionOf(reg: ?*const Registry, t: u32) ?@import("extension.zig").Extension {
+    const u = (reg orelse return null).get(t) orelse return null;
+    return switch (u.kind) {
+        .extension => |e| e,
+        else => null,
     };
 }
 
@@ -554,6 +574,13 @@ fn toValue(gpa: Allocator, reg: ?*const Registry, x: anytype, want: ?u32) BindEr
         const t = w orelse oid.text;
         if (t == oid.bytea) return .{ .bytea = x };
         if (!isTextLike(reg, t)) return error.TypeMismatch;
+        // The ltree types' binary form has a version byte before the text.
+        if (extensionOf(reg, t)) |e| switch (e) {
+            .ltree => return .{ .ltree = x },
+            .lquery => return .{ .lquery = x },
+            .ltxtquery => return .{ .ltxtquery = x },
+            else => {},
+        };
         return .{ .text = x };
     } else if (X == decimal.Decimal) {
         var buf: [decimal.Decimal.str_buf_len]u8 = undefined;

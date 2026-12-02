@@ -166,6 +166,13 @@ fn binaryOnly(v: Value) bool {
             if (i == x.xmax) break true;
         } else false,
         .interval => |x| x.micros == std.math.minInt(i64) and !x.eql(pgtypes.time.Interval.neg_infinity),
+        // A box whose corners are equal prints as a point, which text input
+        // makes a point of.
+        .cube => |x| !x.point and x.coords.len % 2 == 0 and blk: {
+            const d = x.coords.len / 2;
+            for (x.coords[0..d], x.coords[d..]) |p, q| if (p != q) break :blk false;
+            break :blk true;
+        },
         // Binary input keeps a repeated word and takes position 0; text
         // input joins the one and refuses the other.
         .tsvector => |x| for (x.lexemes, 0..) |lx, i| {

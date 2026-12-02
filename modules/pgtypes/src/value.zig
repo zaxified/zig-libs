@@ -14,6 +14,7 @@ const time = @import("time.zig");
 const container = @import("container.zig");
 const system = @import("system.zig");
 const textsearch = @import("textsearch.zig");
+const extension = @import("extension.zig");
 const Registry = @import("registry.zig").Registry;
 const catalog = @import("gen/types.zig");
 const oid = catalog.oid;
@@ -89,6 +90,13 @@ pub const Value = union(enum) {
     snapshot: system.Snapshot,
     tsvector: textsearch.TsVector,
     tsquery: textsearch.TsQuery,
+    /// The extension types (through a `Registry`): hstore, cube, and the
+    /// ltree types' text (citext is `.text`).
+    hstore: extension.Hstore,
+    cube: extension.Cube,
+    ltree: []const u8,
+    lquery: []const u8,
+    ltxtquery: []const u8,
 };
 
 pub const DecodeError = scalar.Error || Allocator.Error || error{
@@ -185,7 +193,7 @@ fn orderableIn(reg: ?*const Registry, t: u32) bool {
 /// broken catalog has) is false.
 pub fn userFlags(reg: *const Registry, u: *const Registry.UserType) Registry.Computed {
     return switch (u.kind) {
-        .enumeration => .{ .supported = true, .text_servers = true },
+        .enumeration, .extension => .{ .supported = true, .text_servers = true },
         .domain => |b| .{ .supported = supportsIn(reg, b), .text_servers = textIsServersIn(reg, b), .orderable = orderableIn(reg, b) },
         .array, .multirange => |x| .{ .supported = supportsIn(reg, x), .text_servers = textIsServersIn(reg, x) },
         .range => |x| .{ .supported = container.rangeInfo(reg, u.oid) != null and orderableIn(reg, x.sub), .text_servers = textIsServersIn(reg, x.sub) },
@@ -248,6 +256,14 @@ fn decodeUser(gpa: Allocator, reg: *const Registry, u: *const Registry.UserType,
             if (std.mem.eql(u8, l, bytes)) break .{ .text = bytes };
         } else if (bin) error.InvalidBinary else error.InvalidText,
         .domain => |base| decodeIn(gpa, reg, base, fmt, bytes),
+        .extension => |e| switch (e) {
+            .hstore => .{ .hstore = if (bin) try extension.hstore.decodeBinary(gpa, bytes) else try extension.hstore.decodeText(gpa, bytes) },
+            .cube => .{ .cube = if (bin) try extension.cube.decodeBinary(gpa, bytes) else try extension.cube.decodeText(gpa, bytes) },
+            .ltree => .{ .ltree = if (bin) try extension.ltree.decodeBinary(bytes) else bytes },
+            .lquery => .{ .lquery = if (bin) try extension.ltree.decodeBinary(bytes) else bytes },
+            .ltxtquery => .{ .ltxtquery = if (bin) try extension.ltree.decodeBinary(bytes) else bytes },
+            .citext => .{ .text = bytes },
+        },
         .array => |elem| .{ .array = if (bin) try container.decodeArrayBinary(gpa, reg, elem, bytes) else try container.decodeArrayText(gpa, reg, elem, bytes) },
         .range => .{ .range = if (bin) try container.decodeRangeBinary(gpa, reg, u.oid, bytes) else try container.decodeRangeText(gpa, reg, u.oid, bytes) },
         .multirange => |rng| .{ .multirange = if (bin) try container.decodeMultirangeBinary(gpa, reg, rng, bytes) else try container.decodeMultirangeText(gpa, reg, rng, bytes) },
@@ -369,6 +385,9 @@ pub fn encodeBinary(w: *Writer, v: Value) Writer.Error!void {
         .snapshot => |x| try system.snapshot.encodeBinary(w, x),
         .tsvector => |x| try textsearch.tsvector.encodeBinary(w, x),
         .tsquery => |x| try textsearch.tsquery.encodeBinary(w, x),
+        .hstore => |x| try extension.hstore.encodeBinary(w, x),
+        .cube => |x| try extension.cube.encodeBinary(w, x),
+        .ltree, .lquery, .ltxtquery => |x| try extension.ltree.encodeBinary(w, x),
     }
 }
 
@@ -418,6 +437,9 @@ pub fn formatText(w: *Writer, v: Value) Writer.Error!void {
         .snapshot => |x| try system.snapshot.formatText(w, x),
         .tsvector => |x| try textsearch.tsvector.formatText(w, x),
         .tsquery => |x| try textsearch.tsquery.formatText(w, x),
+        .hstore => |x| try extension.hstore.formatText(w, x),
+        .cube => |x| try extension.cube.formatText(w, x),
+        .ltree, .lquery, .ltxtquery => |x| try w.writeAll(x),
     }
 }
 

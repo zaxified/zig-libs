@@ -31,8 +31,11 @@ Three layers:
 - **`Value` and `decode(oid, format, bytes)`**: the codec chosen by the type OID at run time. In
   text every type reads: one without a codec as `.text`, the server's output passed through (an
   array of such elements as an array of `.text`). In binary such a type is `UnsupportedType`. User-defined types (enums, composites, domains, their
-  arrays, ranges and multiranges) go through a `Registry`, filled from the server's catalog
-  (`load`, as pgx `LoadType`) or by hand (`add`); `Registry.decode` covers the built-in types too.
+  arrays, ranges and multiranges) and the contrib extensions' types with a binary form (hstore,
+  ltree, lquery, ltxtquery, cube, citext: `extension.zig`) go through a `Registry`, filled from the
+  server's catalog (`load`, as pgx `LoadType`; an extension type by its name and its send function,
+  as rust-postgres and Npgsql take hstore by name) or by hand (`add`); `Registry.decode` covers the
+  built-in types too.
 - **Mapping** (`map.zig`): `scan(T, …)` a row into a struct by column name (a field with a
   default value may lack its column; a column with no field is skipped; everything the result
   points to is copied into the allocator given), `as(F, …)` one value into a Zig type, `bind` a
@@ -40,8 +43,9 @@ Three layers:
   statement's parameter types, and `resultFormats(columns)` that asks for binary where a codec
   exists (text for anyarray, whose element type only the data names). Text stays the default (pg's decision D4); binary is the caller's opt-in.
 
-What a reader might expect and will not find: a codec for a base type an extension defines
-(citext, hstore, …: its text passes through, `supports` is false for it and what contains it); a
+What a reader might expect and will not find: a codec for a base type of an extension other than
+the six above (PostGIS, isn, seg, …: its text passes through, `supports` is false for it and what
+contains it); a check of the ltree types' syntax (their text passes through, as json's does); a
 user-defined range with a canonical function (its text passes through: its rule is code this
 module cannot run); a domain's constraints (the server's to check: a value outside the domain
 decodes as its base type); fields in the text of an anonymous `record` (it does not name their
@@ -242,6 +246,10 @@ Every type of the pinned catalog (`src/gen/types.zig`, 339 types, 231 of them ar
   tsm_handler, table_am_handler, index_am_handler, pg_ddl_command. A text value of one would still
   pass through.
 - **Arrays of a pass-through type** (`_aclitem`, …) read in text as arrays of `.text`.
+- **Extension types through a `Registry`** (`extension.zig`, observed on the pinned image's
+  contrib): hstore, cube (binary and text, the server's normalisation), ltree, lquery, ltxtquery
+  (a version byte and the text, passed through), citext (`.text`). Contrib types without a binary
+  form (isn's ean13 …, seg, ltree_gist, ghstore) are left out by `load`.
 - **System catalogs' row types** (pg_class, pg_am, …) and other non-catalog composites go through
   `Registry.load`, as a user's composite does.
 
@@ -262,6 +270,14 @@ Every type of the pinned catalog (`src/gen/types.zig`, 339 types, 231 of them ar
   `formatText` of a tsquery walks it by its links (`textsearch.link`), with no recursion and no
   memory, so a query nested as deep as the server allows prints in linear time. The server checks
   the words' encoding; here they are passed through (as text is). Text input whitespace is ASCII.
+- hstore (observed): both inputs keep the first of repeated keys and order pairs by key length,
+  then bytes; binary input refuses a NULL key and takes any negative value length as NULL, at
+  most 26,843,545 pairs; a NUL byte in a key or value is refused (the server's encoding check).
+  Unquoted text words take their first byte whatever it is (`a=>,b` is the value `,b`) and `NULL`
+  in any case, escaped or not (`NU\LL`). cube: at most 100 dimensions; equal corners print as a
+  point, and text input makes a point of them (binary input keeps the box); coordinates read as
+  float8's text input does (`nan`, `inf` in any case; overflow and underflow to zero refused). The
+  ltree types' syntax and the extension types' encoding are the server's to check.
 - Nesting: `decode` follows at most `max_depth` (32) levels of containers (an anonymous row inside
   a row, a domain's base type, …), then `NestingTooDeep`. The server's catalog cannot nest a
   composite in itself, so only anonymous rows and anyarray nest without bound on the wire.
@@ -357,8 +373,7 @@ drop the bound, sqlx refuses it); refusals instead of silent narrowing (float8 i
 sub-microsecond time, a time of day into a date). Among Zig clients pg.zig and qail-zig have no
 geometric, range, multirange, composite, enum or domain types and no catalog loading.
 
-**Where we are behind:** codecs for extension types (hstore in 6 of the 8, ltree in 4, cube in 2);
-a codec the caller registers for any OID (all 7 non-Zig projects); a per-column result format the caller picks beyond `resultFormats` (pgx,
+**Where we are behind:** a codec the caller registers for any OID (all 7 non-Zig projects); a per-column result format the caller picks beyond `resultFormats` (pgx,
 Npgsql); derives that declare a composite or enum in code without the catalog (rust-postgres, sqlx,
 Npgsql) — here a Zig struct or enum maps onto the catalog type at `scan`/`as` time instead.
 
@@ -392,9 +407,8 @@ The P3 plan, in order (each step closes with the live oracle at 0 differences):
   1. A caller-registered codec for an OID (decode/encode/format callbacks in the `Registry`): every
      non-Zig client has one, and it is how an extension type gets a codec without this module
      knowing it. Moderate.
-  2. hstore (6 of 8 surveyed) and ltree (4 of 8): extension types loaded by name, binary forms
-     simple (hstore: a pair count, then key/value lengths and bytes; ltree: a version byte and the
-     text). Cheap once item 1 exists, or as named built-ins resolved through `Registry.load`.
+  2. ~~hstore and ltree~~ — done 2026-12-02 (P3.h2, `extension.zig`, with lquery, ltxtquery, cube
+     and citext; named built-ins resolved through `Registry.load`).
   3. ~~tsvector and tsquery binary codecs~~ — done 2026-12-02 (P3.h1, `textsearch.zig`).
 - **g** gates: fuzz (decoders, the receive differential), panic sweep, whole-module mutation, scope
   survey (pgx pgtype, rust-postgres postgres-types, psycopg 3, Npgsql).

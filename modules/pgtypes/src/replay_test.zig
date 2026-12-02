@@ -52,6 +52,8 @@ pub fn loadRegistryIn(gpa: std.mem.Allocator) !pgtypes.Registry {
                 try l.append(a, .{ .name = x[0..colon], .type = try std.fmt.parseInt(u32, x[colon + 1 ..], 10) });
             }
             break :blk .{ .composite = l.items };
+        } else if (std.mem.eql(u8, kind, "extension")) blk: {
+            break :blk .{ .extension = pgtypes.extension.Extension.fromName(f.next().?) orelse return error.UnknownKind };
         } else if (std.mem.eql(u8, kind, "range")) blk: {
             const sub = try std.fmt.parseInt(u32, f.next().?, 10);
             break :blk .{ .range = .{ .sub = sub, .canonical = std.mem.eql(u8, f.next().?, "1") } };

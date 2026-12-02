@@ -18,6 +18,7 @@ const pg = @import("pg");
 const value = @import("value.zig");
 const container = @import("container.zig");
 const catalog = @import("gen/types.zig");
+const extension = @import("extension.zig");
 const oid = catalog.oid;
 const Value = value.Value;
 const Format = value.Format;
@@ -64,6 +65,9 @@ pub const Registry = struct {
         },
         /// The range type.
         multirange: u32,
+        /// A base type of a contrib extension this module has a codec for
+        /// (`load` takes it by its name and its send function).
+        extension: extension.Extension,
     };
 
     pub const Attribute = struct { name: []const u8, type: u32 };
@@ -170,9 +174,12 @@ pub const Registry = struct {
 
     /// Loads the named types (any form `::regtype` reads: `mood`,
     /// `public.comp`, `comp[]`) from the server, with every user-defined
-    /// type they are built from and each one's array type. A type of a kind
-    /// with no codec here (a base type of an extension, a pseudo type) is
-    /// left out: `supports` says false for it and for what contains it.
+    /// type they are built from and each one's array type. A base type of
+    /// an extension is taken when it is one of `extension.Extension` (by its
+    /// name and its send function: hstore, ltree, lquery, ltxtquery, cube,
+    /// citext). A type of a kind with no codec here (another extension's
+    /// base type, a pseudo type) is left out: `supports` says false for it
+    /// and for what contains it.
     /// A type already in the registry is kept as it is, with what it is
     /// built from: after an `ALTER TYPE`, load into a fresh registry.
     pub fn load(r: *Registry, c: *pg.conn.Conn, names: []const []const u8) LoadError!void {
@@ -210,8 +217,9 @@ pub const Registry = struct {
         var relid: u32 = undefined;
         var array: u32 = undefined;
         var delim: u8 = undefined;
+        var send: []const u8 = undefined;
         {
-            var rows = try c.query("SELECT typname, typtype, typcategory, typelem, typbasetype, typrelid, typarray, typdelim FROM pg_type WHERE oid = $1::oid", .{ .values = &.{key} });
+            var rows = try c.query("SELECT typname, typtype, typcategory, typelem, typbasetype, typrelid, typarray, typdelim, (SELECT proname FROM pg_proc WHERE oid = typsend) FROM pg_type WHERE oid = $1::oid", .{ .values = &.{key} });
             defer rows.deinit();
             const row = (try rows.next()) orelse return error.InvalidCatalog;
             name = try a.dupe(u8, row.get(0) orelse return error.InvalidCatalog);
@@ -222,6 +230,7 @@ pub const Registry = struct {
             relid = parseOid(row.get(5)) orelse return error.InvalidCatalog;
             array = parseOid(row.get(6)) orelse return error.InvalidCatalog;
             delim = char(row.get(7)) orelse return error.InvalidCatalog;
+            send = try a.dupe(u8, row.get(8) orelse "");
             while (try rows.next()) |_| {}
         }
         const kind: Kind = switch (typtype) {
@@ -265,6 +274,9 @@ pub const Registry = struct {
             'b' => if (category == 'A' and elem != 0) blk: {
                 try r.loadOid(c, elem, depth + 1, count);
                 break :blk .{ .array = elem };
+            } else if (extension.Extension.fromName(name)) |e| blk: {
+                if (!std.mem.eql(u8, send, e.sendFunction())) return;
+                break :blk .{ .extension = e };
             } else return,
             else => return,
         };

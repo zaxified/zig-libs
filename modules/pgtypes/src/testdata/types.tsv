@@ -18,3 +18,17 @@
 16419	tdrop	composite	,	a:23	c:20
 16423	_empty_comp	array	,	16424
 16424	empty_comp	composite	,
+16426	hstore	extension	,	hstore
+16431	_hstore	array	,	16426
+16554	ltree	extension	,	ltree
+16557	_ltree	array	,	16554
+16608	lquery	extension	,	lquery
+16611	_lquery	array	,	16608
+16624	ltxtquery	extension	,	ltxtquery
+16627	_ltxtquery	array	,	16624
+16746	cube	extension	,	cube
+16751	_cube	array	,	16746
+16835	citext	extension	,	citext
+16840	_citext	array	,	16835
+16940	_extcomp	array	,	16941
+16941	extcomp	composite	,	h:16426	c:16746	l:16554	t:16835

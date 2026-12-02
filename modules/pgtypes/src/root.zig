@@ -43,6 +43,8 @@ pub const container = @import("container.zig");
 pub const system = @import("system.zig");
 /// tsvector, tsquery.
 pub const textsearch = @import("textsearch.zig");
+/// hstore, ltree, lquery, ltxtquery, cube, citext (through a `Registry`).
+pub const extension = @import("extension.zig");
 pub const catalog = @import("gen/types.zig");
 /// The OID of each built-in type, by name (`oid.int4`, `oid._text`, …).
 pub const oid = catalog.oid;
@@ -85,6 +87,7 @@ test {
     _ = container;
     _ = system;
     _ = textsearch;
+    _ = extension;
     _ = @import("registry.zig");
     _ = map;
     _ = value;

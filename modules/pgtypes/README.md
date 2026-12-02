@@ -8,8 +8,9 @@ pinned server, and codecs for bool, the integers, the OID family, the floats, nu
 character types, `"char"`, bytea, uuid, bit strings, json/jsonb/jsonpath/xml, pg_lsn, tid, the
 network, geometric and time types, int2vector/oidvector, pg_snapshot, arrays of all of them,
 the built-in ranges and multiranges, with a dynamic `Value` chosen by a column's type OID (in
-text, every other type passes through as its text; SPEC.md's coverage ledger lists each); user-defined enums, composites, domains and
-their arrays and ranges through a `Registry` loaded from the server's catalog; rows scanned into
+text, every other type passes through as its text; SPEC.md's coverage ledger lists each); tsvector/tsquery; user-defined enums, composites, domains and
+their arrays and ranges, and the contrib types hstore, ltree, lquery, ltxtquery, cube and citext,
+through a `Registry` loaded from the server's catalog; rows scanned into
 structs and Zig values bound as parameters (`scan`, `bind`, `bindFor`, `bindForIn`, `resultFormats`). Planned
 (SPEC.md, Backlog): the release gates.
 
