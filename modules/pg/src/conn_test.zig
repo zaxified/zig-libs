@@ -248,6 +248,202 @@ test "a TCP connection has Nagle off (TCP_NODELAY), as libpq sets it" {
     try testing.expectEqual(@as(c_int, 1), on);
 }
 
+fn sockOpt(c: *const conn.Conn, level: i32, name: u32) !c_int {
+    var v: c_int = 0;
+    var len: std.posix.socklen_t = @sizeOf(c_int);
+    const rc = std.os.linux.getsockopt(c.sock.stream.socket.handle, level, name, @ptrCast(&v), &len);
+    if (rc != 0) return error.GetSockOptFailed;
+    return v;
+}
+
+test "keepalives: on by default; the options given go on the TCP socket; 0 turns them off" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    try f.start(io, &.{ &.{ .startup, .{ .send = trust_ok } }, &.{ .startup, .{ .send = trust_ok } }, &.{ .startup, .{ .send = trust_ok } } });
+    defer f.finish();
+    var buf: [256]u8 = undefined;
+    var d: conn.Diagnostic = .{};
+    {
+        const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable user=u", .{f.port()}), &d);
+        defer c.close();
+        try testing.expectEqual(@as(c_int, 1), try sockOpt(c, linux.SOL.SOCKET, linux.SO.KEEPALIVE));
+    }
+    {
+        const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable user=u keepalives=1 keepalives_idle=37 keepalives_interval=11 keepalives_count=4 tcp_user_timeout=2500", .{f.port()}), &d);
+        defer c.close();
+        try testing.expectEqual(@as(c_int, 1), try sockOpt(c, linux.SOL.SOCKET, linux.SO.KEEPALIVE));
+        try testing.expectEqual(@as(c_int, 37), try sockOpt(c, linux.IPPROTO.TCP, linux.TCP.KEEPIDLE));
+        try testing.expectEqual(@as(c_int, 11), try sockOpt(c, linux.IPPROTO.TCP, linux.TCP.KEEPINTVL));
+        try testing.expectEqual(@as(c_int, 4), try sockOpt(c, linux.IPPROTO.TCP, linux.TCP.KEEPCNT));
+        try testing.expectEqual(@as(c_int, 2500), try sockOpt(c, linux.IPPROTO.TCP, linux.TCP.USER_TIMEOUT));
+    }
+    {
+        // Off: nothing set, and the other options are not even read.
+        const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable user=u keepalives=0 keepalives_idle=junk tcp_user_timeout=2500", .{f.port()}), &d);
+        defer c.close();
+        try testing.expectEqual(@as(c_int, 0), try sockOpt(c, linux.SOL.SOCKET, linux.SO.KEEPALIVE));
+        try testing.expectEqual(@as(c_int, 0), try sockOpt(c, linux.IPPROTO.TCP, linux.TCP.USER_TIMEOUT));
+    }
+}
+
+test "keepalives: a negative value is 0 on the socket, as libpq clamps it" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    try f.start(io, &.{&.{ .startup, .{ .send = trust_ok } }});
+    defer f.finish();
+    var buf: [256]u8 = undefined;
+    var d: conn.Diagnostic = .{};
+    const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable user=u tcp_user_timeout=-9", .{f.port()}), &d);
+    defer c.close();
+    try testing.expectEqual(@as(c_int, 0), try sockOpt(c, linux.IPPROTO.TCP, linux.TCP.USER_TIMEOUT));
+}
+
+test "keepalives: a value the system refuses (0 or a negative idle time) fails the address, as libpq's failed setsockopt does" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    try f.start(io, &.{});
+    var buf: [256]u8 = undefined;
+    for ([_][]const u8{ "keepalives_idle=0", "keepalives_idle=-3", "keepalives_interval=0", "keepalives_count=-1" }) |opt| {
+        var d: conn.Diagnostic = .{};
+        try testing.expectError(error.ConnectionFailed, connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable user=u {s}", .{ f.port(), opt }), &d));
+        try testing.expectEqual(conn.Diagnostic.Attempt.Verdict.unreachable_address, d.attemptList()[0].outcome);
+    }
+    f.finish();
+}
+
+test "keepalives: a value that is not an integer skips every TCP address, as libpq does" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    try f.start(io, &.{&.{ .startup, .{ .send = trust_ok } }});
+    var buf: [256]u8 = undefined;
+    for ([_][]const u8{ "keepalives=on", "keepalives_idle=1x", "keepalives_interval=", "keepalives_count=99999999999", "tcp_user_timeout=soon" }) |opt| {
+        var d: conn.Diagnostic = .{};
+        try testing.expectError(error.ConnectionFailed, connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1,127.0.0.1 port={d} sslmode=disable user=u {s}", .{ f.port(), opt }), &d));
+        const got = d.attemptList();
+        try testing.expectEqual(@as(usize, 2), got.len);
+        for (got) |a| try testing.expectEqual(conn.Diagnostic.Attempt.Verdict.invalid_option, a.outcome);
+    }
+    f.finish();
+    // Nothing was dialed.
+    try testing.expectEqual(@as(usize, 0), f.accepted);
+}
+
+test "keepalives: a Unix socket ignores them, even values that are not integers" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var dir_buf: [64]u8 = undefined;
+    var rnd: [6]u8 = undefined;
+    io.random(&rnd);
+    const dir = try std.fmt.bufPrint(&dir_buf, "/tmp/pgconn-{x}", .{rnd});
+    std.Io.Dir.createDirAbsolute(io, dir, .default_dir) catch |e| return testkit.skip("cannot create {s} ({t})", .{ dir, e });
+    defer std.Io.Dir.deleteDirAbsolute(io, dir) catch {};
+    var path_buf: [96]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/.s.PGSQL.6432", .{dir});
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    var f: Fake = undefined;
+    try f.startUnix(io, path, &.{&.{ .startup, .{ .send = trust_ok } }});
+    var buf: [160]u8 = undefined;
+    var d: conn.Diagnostic = .{};
+    const got = connectTo(io, try std.fmt.bufPrint(&buf, "host={s} port=6432 user=u keepalives=junk tcp_user_timeout=soon", .{dir}), &d);
+    if (got) |c| c.close() else |_| {}
+    f.finish();
+    _ = try got;
+    try testing.expect(f.seen[0].done);
+}
+
+/// A connect whose environment holds `files` (the password database).
+fn connectFiles(io: std.Io, info: []const u8, files: []const [2][]const u8, diag: *conn.Diagnostic) !*conn.Conn {
+    const sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }}, .files = files };
+    var p = try conninfo.parse(testing.allocator, info);
+    defer p.deinit();
+    var r = try config.resolve(testing.allocator, &p, sc.environment("tester"), null);
+    defer r.deinit();
+    var cfg = try tc.of(testing.allocator, &r, .{});
+    defer cfg.deinit();
+    cfg.env = sc.environment("tester");
+    return conn.connect(testing.allocator, io, &cfg, diag);
+}
+
+test "requirepeer: the Unix socket's server user, named by the password database, must match; a refusal ends the connect" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var dir_buf: [64]u8 = undefined;
+    var rnd: [6]u8 = undefined;
+    io.random(&rnd);
+    const dir = try std.fmt.bufPrint(&dir_buf, "/tmp/pgconn-{x}", .{rnd});
+    std.Io.Dir.createDirAbsolute(io, dir, .default_dir) catch |e| return testkit.skip("cannot create {s} ({t})", .{ dir, e });
+    defer std.Io.Dir.deleteDirAbsolute(io, dir) catch {};
+    var path_buf: [96]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/.s.PGSQL.6432", .{dir});
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    const ok: []const Step = &.{ .startup, .{ .send = trust_ok } };
+    var f: Fake = undefined;
+    // One script per accepted connection (a refused one is closed before
+    // its startup packet).
+    try f.startUnix(io, path, &.{ ok, ok, ok, ok, ok });
+    var tcp: Fake = undefined;
+    try tcp.start(io, &.{ok});
+    const uid = std.os.linux.getuid();
+    var pw_buf: [256]u8 = undefined;
+    const passwd = try std.fmt.bufPrint(&pw_buf, "# local users\n+nis\nbroken line\nother:x:{d}:1::/:/bin/sh\nsrv:x:{d}:{d}:Server:/var/lib/srv:/bin/sh\nlater:x:{d}:1::/:/bin/sh\n", .{ uid +% 1, uid, uid, uid });
+    const db: []const [2][]const u8 = &.{.{ "/etc/passwd", passwd }};
+    var buf: [256]u8 = undefined;
+    {
+        var d: conn.Diagnostic = .{};
+        const c = try connectFiles(io, try std.fmt.bufPrint(&buf, "host={s} port=6432 user=u requirepeer=srv", .{dir}), db, &d);
+        c.close();
+    }
+    {
+        // Not the user: refused with libpq's text, and the TCP host after it is not tried.
+        var d: conn.Diagnostic = .{};
+        try testing.expectError(error.RequirePeerMismatch, connectFiles(io, try std.fmt.bufPrint(&buf, "host={s},127.0.0.1 port=6432,{d} user=u requirepeer=postgres", .{ dir, tcp.port() }), db, &d));
+        try testing.expectEqualStrings("requirepeer specifies \"postgres\", but actual peer user name is \"srv\"", d.message());
+        try testing.expectEqual(@as(usize, 1), d.attemptList().len);
+    }
+    {
+        var d: conn.Diagnostic = .{};
+        const none: []const [2][]const u8 = &.{.{ "/etc/passwd", "other:x:0:0::/:/bin/sh\n" }};
+        try testing.expectError(error.PeerUserUnknown, connectFiles(io, try std.fmt.bufPrint(&buf, "host={s} port=6432 user=u requirepeer=srv", .{dir}), none, &d));
+        var want: [64]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "local user with ID {d} does not exist", .{uid}), d.message());
+    }
+    {
+        var d: conn.Diagnostic = .{};
+        try testing.expectError(error.PeerUserLookupFailed, connectFiles(io, try std.fmt.bufPrint(&buf, "host={s} port=6432 user=u requirepeer=srv", .{dir}), &.{}, &d));
+    }
+    {
+        // Empty: no check (no password database needed).
+        var d: conn.Diagnostic = .{};
+        const c = try connectFiles(io, try std.fmt.bufPrint(&buf, "host={s} port=6432 user=u requirepeer=", .{dir}), &.{}, &d);
+        c.close();
+    }
+    f.finish();
+    {
+        // A TCP connection ignores it.
+        var d: conn.Diagnostic = .{};
+        const c = try connectFiles(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} user=u sslmode=disable requirepeer=nobody", .{tcp.port()}), &.{}, &d);
+        c.close();
+    }
+    tcp.finish();
+    try testing.expectEqual(@as(usize, 1), tcp.accepted);
+}
+
 test "sslmode=prefer: N goes on in plaintext on the same connection" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();

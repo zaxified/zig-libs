@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — **ADDITIVE (P2.7a):** TCP keepalives and `requirepeer`, as libpq applies them. `Config.keepalives` (`Keepalives`, `IntOption` with pqParseIntParam's rules) goes on a TCP socket as it is made: SO_KEEPALIVE unless `keepalives=0`, then TCP_KEEPIDLE / KEEPINTVL / KEEPCNT / USER_TIMEOUT; a value that is not an integer skips the address (`Diagnostic` verdict `invalid_option`). `requirepeer` checks a Unix socket's server user (SO_PEERCRED, `/etc/passwd` through `Config.env`; Linux), new errors `PeerCredentialsUnavailable`, `PeerUserLookupFailed`, `PeerUserUnknown`, `RequirePeerMismatch`. Live: eleven keepalive cases match libpq.
+
 - **2026-12-02** — **FIX (P2.5):** TCP connections set TCP_NODELAY, as libpq does (its connectNoDelay); a failure fails the address. Without it a message written in more than one segment waited for the server's delayed ACK: a connection with SCRAM over TLS took 51 ms instead of 10 ms on loopback. Not on Windows (std has no `setsockopt` there).
 - **2026-12-02** — **PERFORMANCE (P2.5):** a command without a result set reaches the query API as its tag (`query.Take.complete`, `query.Result.fromComplete` for libpq's shape) instead of a built result; replies are read without a flush when nothing was written since the last one; a Bind that fits the write buffer is written in one piece; Describe and Execute of the unnamed portal are one write; a result's bytes are allocated to size. A pipeline of 10,000 prepared INSERTs went from 1.3× libpq's client cycles to 0.93×. `tools/bench.zig` (`zig build bench-pg`): this module against libpq 19.0 in the pinned image, by user-mode cycles of the client.
 

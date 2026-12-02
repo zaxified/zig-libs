@@ -1323,6 +1323,19 @@ const tls_extra = [_][]const u8{
     "host=localhost sslmode=verify-full sslrootcert={R}/ca.pem sslsni=0",
     "host=localhost sslmode=require sslrootcert={R}/otherca.pem",
     "host=localhost sslmode=prefer sslrootcert={R}/otherca.pem",
+    // TCP keepalives: read when the socket is made; a value that is not an
+    // integer fails the address, unless keepalives=0 stops the reading.
+    "host=localhost sslmode=disable keepalives=junk",
+    "host=localhost sslmode=disable keepalives=",
+    "host=localhost sslmode=disable keepalives=99999999999",
+    "host=localhost sslmode=disable keepalives=' 7 ' keepalives_idle=-3 keepalives_interval=5 keepalives_count=3 tcp_user_timeout=2000",
+    "host=localhost sslmode=disable keepalives=0 keepalives_idle=junk keepalives_interval=x keepalives_count=y tcp_user_timeout=z",
+    "host=localhost sslmode=disable keepalives_idle=1x",
+    "host=localhost sslmode=disable keepalives_interval=+",
+    "host=localhost sslmode=disable keepalives_count=0x10",
+    "host=localhost sslmode=disable tcp_user_timeout=soon",
+    "host=localhost sslmode=require keepalives=1 keepalives_idle=+30",
+    "host=localhost sslmode=disable keepalives=' 7 ' keepalives_idle=30 keepalives_interval=5 keepalives_count=3 tcp_user_timeout=2000",
 };
 
 /// The environment our side connects in: HOME without `.postgresql`, real files.

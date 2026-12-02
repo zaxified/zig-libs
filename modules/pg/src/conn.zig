@@ -55,13 +55,14 @@
 //!   with the second pass of `prefer-standby`.
 //! - `connect_timeout` per address, the whole attempt (on an `Io` that can
 //!   run a task concurrently; a single-threaded one connects unbounded).
+//! - TCP keepalives (libpq's options, applied to a TCP socket as it is made)
+//!   and `requirepeer` (a Unix socket's server user, from SO_PEERCRED and the
+//!   password database read through `Config.env`; Linux only).
 //!
 //! Queries (SPEC.md, "Queries"): the synchronous calls (`exec`, …), their
 //! `send…` forms with `getResult`, and pipeline mode, over `query.Machine`
 //! (libpq's async state, sans I/O). Waiting without a command
 //! (`consumeInput`, `waitNotification`) is bounded here, on a task.
-//!
-//! Not here yet (SPEC.md, Backlog): `requirepeer` and TCP keepalives.
 
 const std = @import("std");
 const tlsclient = @import("tlsclient");
@@ -1123,8 +1124,22 @@ pub const Error = Allocator.Error || std.Io.Cancelable || error{
     UnexpectedCancelResponse,
     /// A cancel token for a host the configuration does not have.
     InvalidCancelToken,
-    /// `requirepeer` on a Unix socket (not done yet).
+    /// `requirepeer` where the peer's credentials cannot be asked: a system
+    /// other than Linux (libpq: "requirepeer parameter is not supported on
+    /// this platform"), or a transport from `Config.dial`.
     RequirePeerUnsupported,
+    /// `requirepeer`: the socket gave no peer credentials (libpq: "could
+    /// not get peer credentials").
+    PeerCredentialsUnavailable,
+    /// `requirepeer`: the password database could not be read through
+    /// `Config.env` (libpq: "could not look up local user ID").
+    PeerUserLookupFailed,
+    /// `requirepeer`: no user has the peer's ID (libpq: "local user with ID
+    /// … does not exist").
+    PeerUserUnknown,
+    /// `requirepeer` names another user than the server process runs as
+    /// (`Diagnostic.message` has libpq's text with both names).
+    RequirePeerMismatch,
     /// The system has no secure random source.
     RandomUnavailable,
     /// The client certificate file holds no usable certificate.
@@ -1204,6 +1219,11 @@ pub const Diagnostic = struct {
             wrong_server,
             /// `Config.after_connect` rejected it.
             rejected,
+            /// A TCP address skipped: a keepalive option (`keepalives`,
+            /// `keepalives_idle`, `keepalives_interval`, `keepalives_count`,
+            /// `tcp_user_timeout`) is not an integer, which libpq reports
+            /// as "invalid integer value" and moves on.
+            invalid_option,
             /// The connect stopped here (`err`).
             failed,
         };
@@ -1221,6 +1241,13 @@ pub const Diagnostic = struct {
 
     pub fn message(d: *const Diagnostic) []const u8 {
         return d.message_buf[0..d.message_len];
+    }
+
+    /// A refusal of this side's own, in libpq's words (`message`).
+    fn setText(d: *Diagnostic, comptime fmt: []const u8, args: anytype) void {
+        d.sqlstate = null;
+        const text: []const u8 = std.fmt.bufPrint(&d.message_buf, fmt, args) catch &d.message_buf;
+        d.message_len = text.len;
     }
 
     fn setServerError(d: *Diagnostic, e: startup.ServerError) void {
@@ -2804,10 +2831,16 @@ pub const Conn = struct {
             error.Canceled => return error.Canceled,
             else => return error.ConnectFailed,
         };
-        if (addr == .ip) noDelay(stream) catch {
-            stream.close(c.io);
-            return error.ConnectFailed;
-        };
+        if (addr == .ip) {
+            noDelay(stream) catch {
+                stream.close(c.io);
+                return error.ConnectFailed;
+            };
+            keepalive(stream, cfg.keepalives) catch {
+                stream.close(c.io);
+                return error.ConnectFailed;
+            };
+        }
         c.sock = .{ .stream = stream, .r = stream.reader(c.io, rbuf), .w = stream.writer(c.io, wbuf) };
         return .{ .reader = &c.sock.r.interface, .writer = &c.sock.w.interface, .ctx = &c.sock, .vtable = &Socket.vtable };
     }
@@ -4028,6 +4061,7 @@ fn onePass(c: *Conn, cfg: *const Config, tls: *Tls, order: []const usize, target
             rec.outcome = switch (outcome) {
                 .ready => .connected,
                 .next_address => if (timed_out) .timed_out else .unreachable_address,
+                .invalid_option => .invalid_option,
                 .next_host => .starting_up,
                 .wrong_server => .wrong_server,
                 .rejected => .rejected,
@@ -4035,7 +4069,7 @@ fn onePass(c: *Conn, cfg: *const Config, tls: *Tls, order: []const usize, target
             d.record(rec);
             switch (outcome) {
                 .ready => return {},
-                .next_address => last.* = error.ConnectionFailed,
+                .next_address, .invalid_option => last.* = error.ConnectionFailed,
                 .next_host => {
                     last.* = error.ServerError;
                     break;
@@ -4210,7 +4244,7 @@ const AddressList = struct {
     }
 };
 
-const Outcome = enum { ready, next_address, next_host, wrong_server, rejected };
+const Outcome = enum { ready, next_address, next_host, wrong_server, rejected, invalid_option };
 
 /// One address: the encryption methods in libpq's order, reconnecting where
 /// libpq does.
@@ -4223,8 +4257,9 @@ const Purpose = union(enum) {
 
 fn attempt(c: *Conn, cfg: *const Config, tls: *Tls, hi: usize, addr: Address, target: config.TargetSessionAttrs, d: *Diagnostic, purpose: Purpose) Error!Outcome {
     var methods = Methods.init(cfg.tls.mode, addr == .unix);
-    if (addr == .unix and cfg.require_peer != null) return error.RequirePeerUnsupported;
     var method = methods.next() orelse return error.SslNotSupported;
+    // libpq reads the keepalive options when it makes a TCP socket.
+    if (addr == .ip and !cfg.keepalives.valid()) return .invalid_option;
     var oauth_retried = false;
     connection: while (true) {
         const transport = c.dial(cfg, cfg.hosts[hi].host, addr) catch |e| switch (e) {
@@ -4232,6 +4267,8 @@ fn attempt(c: *Conn, cfg: *const Config, tls: *Tls, hi: usize, addr: Address, ta
             error.ConnectFailed => return .next_address,
         };
         c.attach(transport);
+        // libpq checks the server process's user right after connecting.
+        if (addr == .unix) if (cfg.require_peer) |want| checkPeer(c, cfg, want, d) catch |e| return fail(c, e);
         // A direct TLS handshake has nothing to negotiate on the old socket.
         negotiate: while (true) {
             if (method == .ssl) {
@@ -4324,6 +4361,60 @@ fn attempt(c: *Conn, cfg: *const Config, tls: *Tls, hi: usize, addr: Address, ta
             },
         }
     }
+}
+
+/// `requirepeer` on a Unix socket: the user the server process runs as
+/// (SO_PEERCRED's user ID, named by the password database read through
+/// `Config.env`, libpq's getpwuid_r) must be `want`.
+fn checkPeer(c: *Conn, cfg: *const Config, want: []const u8, d: *Diagnostic) Error!void {
+    if (cfg.dial != null) return error.RequirePeerUnsupported;
+    const uid = peerUid(c.sock.stream) catch |e| {
+        if (e == error.RequirePeerUnsupported) d.setText("requirepeer parameter is not supported on this platform", .{});
+        if (e == error.PeerCredentialsUnavailable) d.setText("could not get peer credentials", .{});
+        return e;
+    };
+    const passwd = (cfg.env.readFileFn(cfg.env.ctx, c.gpa, "/etc/passwd") catch null) orelse {
+        d.setText("could not look up local user ID {d}", .{uid});
+        return error.PeerUserLookupFailed;
+    };
+    defer c.gpa.free(passwd);
+    const name = userName(passwd, uid) orelse {
+        d.setText("local user with ID {d} does not exist", .{uid});
+        return error.PeerUserUnknown;
+    };
+    if (!std.mem.eql(u8, name, want)) {
+        d.setText("requirepeer specifies \"{s}\", but actual peer user name is \"{s}\"", .{ want, name });
+        return error.RequirePeerMismatch;
+    }
+}
+
+/// The user ID of the process at the other end of a Unix socket.
+fn peerUid(stream: net.Stream) error{ RequirePeerUnsupported, PeerCredentialsUnavailable }!u32 {
+    if (comptime @import("builtin").os.tag != .linux) return error.RequirePeerUnsupported;
+    const linux = std.os.linux;
+    // struct ucred.
+    var cred: extern struct { pid: i32, uid: u32, gid: u32 } = undefined;
+    var len: linux.socklen_t = @sizeOf(@TypeOf(cred));
+    const rc = linux.getsockopt(stream.socket.handle, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&cred), &len);
+    if (linux.errno(rc) != .SUCCESS or len != @sizeOf(@TypeOf(cred))) return error.PeerCredentialsUnavailable;
+    return cred.uid;
+}
+
+/// The name of user `uid` in a password database (`/etc/passwd`'s
+/// `name:password:uid:…` lines); the first match, as getpwuid's file
+/// source returns it.
+fn userName(passwd: []const u8, uid: u32) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, passwd, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.splitScalar(u8, line, ':');
+        const name = fields.next() orelse continue;
+        _ = fields.next() orelse continue;
+        const id = fields.next() orelse continue;
+        if (name.len == 0 or name[0] == '#' or name[0] == '+' or name[0] == '-') continue;
+        const n = std.fmt.parseInt(u32, id, 10) catch continue;
+        if (n == uid) return name;
+    }
+    return null;
 }
 
 fn fail(c: *Conn, e: Error) Error {
@@ -4646,9 +4737,49 @@ fn clampWait(d: std.Io.Duration) std.Io.Duration {
 /// call for it; on Windows (no `setsockopt` in std) the socket keeps Nagle.
 fn noDelay(stream: net.Stream) error{NoDelayRefused}!void {
     if (comptime @import("builtin").os.tag != .windows and @hasDecl(std.posix.system, "setsockopt")) {
-        std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch
-            return error.NoDelayRefused;
+        if (!setIntOption(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, 1)) return error.NoDelayRefused;
     }
+}
+
+/// One integer socket option through the system call itself: std's
+/// `posix.setsockopt` treats EINVAL as unreachable, and Linux answers a
+/// keepalive time of 0 with it (libpq then fails the address).
+fn setIntOption(fd: std.posix.socket_t, level: i32, name: u32, v: i32) bool {
+    const val: c_int = v;
+    const rc = std.posix.system.setsockopt(fd, level, name, std.mem.asBytes(&val), @sizeOf(c_int));
+    return std.posix.errno(rc) == .SUCCESS;
+}
+
+/// libpq's keepalive options on a TCP socket (`Config.keepalives`, already
+/// checked valid): SO_KEEPALIVE unless off, then idle, interval, count
+/// and TCP_USER_TIMEOUT where given, a negative value as 0. A failure
+/// fails the address, as in libpq. Not on Windows (no `setsockopt` in
+/// std), and an option the system does not have is skipped.
+fn keepalive(stream: net.Stream, k: Config.Keepalives) error{KeepaliveRefused}!void {
+    if (comptime @import("builtin").os.tag == .windows or !@hasDecl(std.posix.system, "setsockopt")) return;
+    if (!k.on()) return;
+    const posix = std.posix;
+    const fd = stream.socket.handle;
+    const set = struct {
+        fn opt(h: posix.socket_t, level: i32, name: u32, v: i32) error{KeepaliveRefused}!void {
+            if (!setIntOption(h, level, name, v)) return error.KeepaliveRefused;
+        }
+        fn int(o: Config.IntOption) ?i32 {
+            return switch (o) {
+                .value => |v| @max(v, 0),
+                else => null,
+            };
+        }
+    };
+    try set.opt(fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, 1);
+    const TCP = posix.TCP;
+    const tcp: i32 = posix.IPPROTO.TCP;
+    if (set.int(k.idle)) |v| {
+        if (@hasDecl(TCP, "KEEPIDLE")) try set.opt(fd, tcp, TCP.KEEPIDLE, v) else if (@hasDecl(TCP, "KEEPALIVE")) try set.opt(fd, tcp, TCP.KEEPALIVE, v);
+    }
+    if (set.int(k.interval)) |v| if (@hasDecl(TCP, "KEEPINTVL")) try set.opt(fd, tcp, TCP.KEEPINTVL, v);
+    if (set.int(k.count)) |v| if (@hasDecl(TCP, "KEEPCNT")) try set.opt(fd, tcp, TCP.KEEPCNT, v);
+    if (set.int(k.user_timeout)) |v| if (@hasDecl(TCP, "USER_TIMEOUT")) try set.opt(fd, tcp, TCP.USER_TIMEOUT, v);
 }
 
 fn BoundedResult(comptime func: anytype) type {

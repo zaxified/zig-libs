@@ -84,8 +84,15 @@ max_protocol: wire.ProtocolVersion = .v3_0,
 allowed_auth: startup.Methods = .full,
 channel_binding: config.ChannelBinding = .prefer,
 gss_enc_mode: config.GssEncMode = .disable,
-/// `requirepeer` (not done yet: set, a Unix connection is refused).
+/// `requirepeer`: on a Unix socket, the user the server process must run as
+/// (its user ID from the socket, named by `/etc/passwd` read through `env`;
+/// Linux only, elsewhere the connection is refused as libpq refuses it).
 require_peer: ?[]const u8 = null,
+/// libpq's TCP keepalive options as given. They are read and applied when a
+/// TCP connection is made, as libpq does: a value that is not an integer
+/// fails that address (libpq tries the next one); a Unix socket ignores
+/// them.
+keepalives: Keepalives = .{},
 tls: Tls = .{},
 
 /// The environment files are read through (the TLS paths, libpq's
@@ -257,6 +264,64 @@ pub const Tls = struct {
     key_log: ?*std.Io.Writer = null,
 };
 
+/// libpq's keepalive options (`keepalives`, `keepalives_idle`,
+/// `keepalives_interval`, `keepalives_count`, `tcp_user_timeout`).
+pub const Keepalives = struct {
+    /// On unless 0; unset is on (libpq's default). Off skips the rest,
+    /// `tcp_user_timeout` too, as in libpq.
+    enabled: IntOption = .unset,
+    /// Seconds idle before the first probe (TCP_KEEPIDLE).
+    idle: IntOption = .unset,
+    /// Seconds between probes (TCP_KEEPINTVL).
+    interval: IntOption = .unset,
+    /// Probes lost before the connection is dropped (TCP_KEEPCNT).
+    count: IntOption = .unset,
+    /// Milliseconds sent data may stay unacknowledged (TCP_USER_TIMEOUT).
+    user_timeout: IntOption = .unset,
+
+    /// Whether a TCP connection can be made with these: libpq reads
+    /// `keepalives` first, the others only when it is on, and stops at
+    /// the first value that is not an integer.
+    pub fn valid(k: Keepalives) bool {
+        const enabled = switch (k.enabled) {
+            .unset => true,
+            .value => |v| v != 0,
+            .invalid => return false,
+        };
+        if (!enabled) return true;
+        for ([_]IntOption{ k.idle, k.interval, k.count, k.user_timeout }) |o| if (o == .invalid) return false;
+        return true;
+    }
+
+    /// Keepalives on (unset or nonzero); only meaningful when `valid`.
+    pub fn on(k: Keepalives) bool {
+        return switch (k.enabled) {
+            .value => |v| v != 0,
+            else => true,
+        };
+    }
+};
+
+/// An integer option as libpq's pqParseIntParam reads it: base 10, blanks
+/// around it allowed, an optional sign, nothing else; within `int`.
+pub const IntOption = union(enum) {
+    unset,
+    value: i32,
+    /// Not an integer: libpq's "invalid integer value".
+    invalid,
+
+    pub fn parse(v: ?[]const u8) IntOption {
+        const raw = v orelse return .unset;
+        const blanks = " \t\n\r\x0b\x0c";
+        const s = std.mem.trim(u8, raw, blanks);
+        const digits = if (s.len > 0 and (s[0] == '+' or s[0] == '-')) s[1..] else s;
+        if (digits.len == 0) return .invalid;
+        for (digits) |ch| if (!std.ascii.isDigit(ch)) return .invalid;
+        const n = std.fmt.parseInt(i32, s, 10) catch return .invalid;
+        return .{ .value = n };
+    }
+};
+
 pub const FromError = Allocator.Error || error{
     /// `connect_timeout` is not a number.
     InvalidConnectTimeout,
@@ -322,6 +387,13 @@ pub fn fromResolved(gpa: Allocator, r: *const config.Resolved, env: config.Envir
     cfg.channel_binding = r.channel_binding;
     cfg.gss_enc_mode = r.gss_enc_mode;
     cfg.require_peer = try dupe(a, nonEmpty(r.get("requirepeer")));
+    cfg.keepalives = .{
+        .enabled = .parse(r.get("keepalives")),
+        .idle = .parse(r.get("keepalives_idle")),
+        .interval = .parse(r.get("keepalives_interval")),
+        .count = .parse(r.get("keepalives_count")),
+        .user_timeout = .parse(r.get("tcp_user_timeout")),
+    };
     const sni = r.get("sslsni") orelse "1";
     cfg.tls = .{
         .mode = r.ssl_mode,
@@ -510,6 +582,56 @@ test "parsePort: default, range, garbage (libpq's parse_int_param)" {
     try testing.expectEqual(Host.Port.out_of_range, parsePort("65536"));
     try testing.expectEqual(Host.Port.out_of_range, parsePort("-1"));
     try testing.expectEqual(Host.Port.invalid, parsePort("54x"));
+}
+
+test "IntOption: an integer as libpq's pqParseIntParam reads it" {
+    const P = IntOption.parse;
+    try testing.expectEqual(IntOption.unset, P(null));
+    try testing.expectEqual(IntOption{ .value = 7 }, P("7"));
+    try testing.expectEqual(IntOption{ .value = 7 }, P(" \t7\n "));
+    try testing.expectEqual(IntOption{ .value = -3 }, P("-3"));
+    try testing.expectEqual(IntOption{ .value = 3 }, P("+3"));
+    try testing.expectEqual(IntOption{ .value = std.math.maxInt(i32) }, P("2147483647"));
+    try testing.expectEqual(IntOption{ .value = std.math.minInt(i32) }, P("-2147483648"));
+    // Empty, blanks only, a sign alone, garbage behind, base prefixes,
+    // separators, past int: refused.
+    for ([_][]const u8{ "", "  ", "-", "+", "7x", "7 x", "x7", "0x10", "1_000", "1.5", "- 5", "2147483648", "-2147483649", "99999999999" }) |v| {
+        try testing.expectEqual(IntOption.invalid, P(v));
+    }
+}
+
+test "Keepalives: valid as libpq reads them; off skips the others" {
+    try testing.expect((Keepalives{}).valid());
+    try testing.expect((Keepalives{}).on());
+    try testing.expect(!(Keepalives{ .enabled = .invalid }).valid());
+    try testing.expect(!(Keepalives{ .idle = .invalid }).valid());
+    try testing.expect(!(Keepalives{ .interval = .invalid }).valid());
+    try testing.expect(!(Keepalives{ .count = .invalid }).valid());
+    try testing.expect(!(Keepalives{ .user_timeout = .invalid }).valid());
+    // keepalives=0: the rest is not read, tcp_user_timeout included.
+    const off: Keepalives = .{ .enabled = .{ .value = 0 }, .idle = .invalid, .interval = .invalid, .count = .invalid, .user_timeout = .invalid };
+    try testing.expect(off.valid());
+    try testing.expect(!off.on());
+    try testing.expect((Keepalives{ .enabled = .{ .value = -1 } }).on());
+}
+
+test "fromConninfo: the keepalive options as given" {
+    const sc: config.Scripted = .{};
+    var cfg = try fromConninfo(testing.allocator, "host=a user=u keepalives=1 keepalives_idle=30 keepalives_interval=' 5 ' keepalives_count=x tcp_user_timeout=-1", sc.environment("t"), null);
+    defer cfg.deinit();
+    try testing.expectEqual(IntOption{ .value = 1 }, cfg.keepalives.enabled);
+    try testing.expectEqual(IntOption{ .value = 30 }, cfg.keepalives.idle);
+    try testing.expectEqual(IntOption{ .value = 5 }, cfg.keepalives.interval);
+    try testing.expectEqual(IntOption.invalid, cfg.keepalives.count);
+    try testing.expectEqual(IntOption{ .value = -1 }, cfg.keepalives.user_timeout);
+    // Not given: unset (on, nothing else set).
+    var plain = try fromConninfo(testing.allocator, "host=a user=u", sc.environment("t"), null);
+    defer plain.deinit();
+    try testing.expectEqual(Keepalives{}, plain.keepalives);
+    // A clone keeps them.
+    var copy = try cfg.clone(testing.allocator);
+    defer copy.deinit();
+    try testing.expectEqual(cfg.keepalives, copy.keepalives);
 }
 
 test "connect_timeout: seconds, zero or negative for none, garbage refused" {
