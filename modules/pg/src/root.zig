@@ -14,7 +14,7 @@
 const std = @import("std");
 
 pub const meta = .{
-    .doc = "PostgreSQL client with libpq parity (in development; so far the protocol codec, connection strings, and connecting with TLS and SCRAM)",
+    .doc = "PostgreSQL client with libpq parity (in development): libpq's connection strings and files, TLS, SCRAM, OAuth and GSS, queries, pipelines, COPY, large objects, tracing; checked live against libpq",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,

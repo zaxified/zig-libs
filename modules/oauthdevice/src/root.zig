@@ -1,0 +1,495 @@
+// SPDX-License-Identifier: MIT
+
+//! OAuth 2.0 Device Authorization Grant (RFC 8628) — the client side, over this
+//! collection's `http` client: discover the issuer's endpoints (OpenID Connect
+//! Discovery / RFC 8414), ask for a device code, show the user where to enter it,
+//! and poll the token endpoint until the user has approved. What a command-line
+//! program needs to get a bearer token without a browser of its own.
+//!
+//! Behaviour is libpq's built-in OAuth flow (PostgreSQL 18/19, `libpq-oauth`),
+//! the reference: strict issuer equality (RFC 9207), HTTPS endpoints only, no
+//! redirects, `application/json` answers of at most 256 KiB, JSON without
+//! duplicate fields and with the types the RFCs give, a missing `interval`
+//! taken as 5 s and `slow_down` adding 5 s for good, the user prompted once the
+//! first token request has answered (so a broken token endpoint fails before
+//! anyone is asked to act). `pg`'s `Config.oauth_token` hook is one consumer:
+//! see the module's README for the few lines that connect the two.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const http = @import("http");
+
+pub const meta = .{
+    .doc = "OAuth 2.0 device authorization grant (RFC 8628) client over `http`: issuer discovery, device code, user prompt, token polling; libpq's built-in flow as the reference",
+    .platform_note = "any",
+    .targets = .{.linux64},
+    .platform = .any,
+    .role = .client,
+    .concurrency = .reentrant,
+    .model_after = "libpq's built-in OAuth device flow (libpq-oauth, PostgreSQL 18/19); oauth2 crates' device flow",
+    .deps = .{"http"},
+};
+
+/// The largest answer read from any endpoint (libpq's MAX_OAUTH_RESPONSE_SIZE).
+pub const max_response = 256 * 1024;
+/// The deepest nesting a JSON answer may have (MAX_OAUTH_NESTING_LEVEL).
+pub const max_nesting = 16;
+/// The polling interval when the server names none (RFC 8628 §3.2).
+pub const default_interval_s = 5;
+
+pub const Error = Allocator.Error || std.Io.Cancelable || error{
+    /// The HTTP exchange failed (connection, TLS, timeout); `Diagnostic`
+    /// names the step.
+    HttpFailed,
+    /// A status the step does not allow (`Diagnostic` has it).
+    UnexpectedStatus,
+    /// An answer that is not `application/json`.
+    UnexpectedContentType,
+    /// An answer longer than `max_response`.
+    ResponseTooLarge,
+    /// An answer that is not a JSON object of the expected fields: not
+    /// JSON, nested past `max_nesting`, a field twice, a required one
+    /// missing, a known one of another type.
+    InvalidResponse,
+    /// The discovery document's `issuer` is not `Options.issuer` exactly.
+    IssuerMismatch,
+    /// The issuer offers no device authorization endpoint.
+    NoDeviceEndpoint,
+    /// An endpoint that is not `https://` (and `Options.allow_http` is off).
+    InsecureEndpoint,
+    /// The prompt hook declined.
+    PromptDeclined,
+    /// The provider answered with an error other than `authorization_pending`
+    /// or `slow_down` (`access_denied`, `expired_token`, …), or refused the
+    /// device authorization; `Diagnostic` has its description and code.
+    AuthorizationFailed,
+    /// `slow_down` pushed the interval past what an `i32` holds.
+    IntervalOverflow,
+};
+
+/// What went wrong, in libpq's words.
+pub const Diagnostic = struct {
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+
+    pub fn message(d: *const Diagnostic) []const u8 {
+        return d.buf[0..d.len];
+    }
+
+    fn set(d: *Diagnostic, comptime fmt: []const u8, args: anytype) void {
+        const text: []const u8 = std.fmt.bufPrint(&d.buf, fmt, args) catch &d.buf;
+        d.len = text.len;
+    }
+};
+
+/// What the user is asked to do (libpq's PGpromptOAuthDevice).
+pub const Prompt = struct {
+    verification_uri: []const u8,
+    user_code: []const u8,
+    /// The URI with the code in it, when the provider gives one.
+    verification_uri_complete: ?[]const u8,
+    /// Seconds the code stays valid.
+    expires_in: i32,
+
+    /// libpq's default text (printed to standard error when no hook
+    /// handles the prompt).
+    pub fn write(p: Prompt, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("Visit {s} and enter the code: {s}\n", .{ p.verification_uri, p.user_code });
+    }
+};
+
+pub const PromptHook = struct {
+    ctx: ?*anyopaque = null,
+    /// Show `p` to the user; an error declines (the flow fails).
+    show: *const fn (ctx: ?*anyopaque, p: Prompt) error{Declined}!void,
+};
+
+pub const Options = struct {
+    /// The issuer identifier expected (libpq's `oauth_issuer`).
+    issuer: []const u8,
+    /// The discovery document's URL (the database server's, or the
+    /// issuer's `/.well-known/openid-configuration`).
+    discovery_uri: []const u8,
+    client_id: []const u8,
+    /// Sent with HTTP Basic (RFC 6749 §2.3.1) when given.
+    client_secret: ?[]const u8 = null,
+    /// Asked for when non-empty.
+    scope: ?[]const u8 = null,
+    prompt: PromptHook,
+    /// `http://` endpoints accepted (libpq's PGOAUTHDEBUG=UNSAFE): tests
+    /// and local development only.
+    allow_http: bool = false,
+    /// Waits between polls (`std.Io.sleep`); a canceled wait ends the flow.
+    io: std.Io,
+};
+
+/// The access token, owned by the caller (a secret: wipe it before freeing).
+pub fn token(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic) Error![]u8 {
+    var local: Diagnostic = .{};
+    const d = diag orelse &local;
+    d.* = .{};
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Discovery.
+    const disc = try exchange(c, a, .get, opts.discovery_uri, null, null, d, "could not fetch OpenID discovery document");
+    if (disc.status != 200) {
+        d.set("could not fetch OpenID discovery document: unexpected response code {d}", .{disc.status});
+        return error.UnexpectedStatus;
+    }
+    const provider = try parseJson(a, disc, &.{
+        .{ .name = "issuer", .kind = .string, .required = true },
+        .{ .name = "token_endpoint", .kind = .string, .required = true },
+        .{ .name = "device_authorization_endpoint", .kind = .string },
+        .{ .name = "grant_types_supported", .kind = .strings },
+    }, d, "could not parse OpenID discovery document");
+    const issuer = provider.get("issuer").?.string;
+    if (!std.mem.eql(u8, issuer, opts.issuer)) {
+        d.set("issuer identifier ({s}) does not match oauth_issuer ({s})", .{ issuer, opts.issuer });
+        return error.IssuerMismatch;
+    }
+    const device_ep = (provider.get("device_authorization_endpoint") orelse {
+        d.set("cannot run OAuth device authorization: issuer \"{s}\" does not provide a device authorization endpoint", .{issuer});
+        return error.NoDeviceEndpoint;
+    }).string;
+    const token_ep = provider.get("token_endpoint").?.string;
+    if (!opts.allow_http) {
+        if (!isHttps(device_ep)) {
+            d.set("cannot run OAuth device authorization: device authorization endpoint \"{s}\" must use HTTPS", .{device_ep});
+            return error.InsecureEndpoint;
+        }
+        if (!isHttps(token_ep)) {
+            d.set("cannot run OAuth device authorization: token endpoint \"{s}\" must use HTTPS", .{token_ep});
+            return error.InsecureEndpoint;
+        }
+    }
+
+    // The device authorization request.
+    const basic = if (opts.client_secret) |secret| try basicAuth(a, opts.client_id, secret) else null;
+    var pairs: [3]http.form.Pair = undefined;
+    var n: usize = 0;
+    if (opts.scope) |s| if (s.len > 0) {
+        pairs[n] = .{ .name = "scope", .value = s };
+        n += 1;
+    };
+    if (basic == null) {
+        pairs[n] = .{ .name = "client_id", .value = opts.client_id };
+        n += 1;
+    }
+    const authz_res = try exchange(c, a, .post, device_ep, try http.form.encodeAlloc(a, pairs[0..n]), basic, d, "could not obtain device authorization");
+    if (authz_res.status != 200) return tokenError(a, authz_res, basic != null, d, "could not obtain device authorization");
+    const authz = try parseJson(a, authz_res, &.{
+        .{ .name = "device_code", .kind = .string, .required = true },
+        .{ .name = "user_code", .kind = .string, .required = true },
+        .{ .name = "verification_uri", .kind = .string },
+        .{ .name = "verification_url", .kind = .string },
+        .{ .name = "verification_uri_complete", .kind = .string },
+        .{ .name = "expires_in", .kind = .number, .required = true },
+        .{ .name = "interval", .kind = .number },
+    }, d, "could not parse device authorization");
+    const verification = authz.get("verification_uri") orelse authz.get("verification_url") orelse {
+        d.set("could not parse device authorization: field \"verification_uri\" is missing", .{});
+        return error.InvalidResponse;
+    };
+    var interval: i32 = if (authz.get("interval")) |v| clampCeil(v.number) else default_interval_s;
+    const prompt: Prompt = .{
+        .verification_uri = verification.string,
+        .user_code = authz.get("user_code").?.string,
+        .verification_uri_complete = if (authz.get("verification_uri_complete")) |v| v.string else null,
+        .expires_in = clampFloor(authz.get("expires_in").?.number),
+    };
+
+    // Polling, the user prompted after the first answer.
+    const device_code = authz.get("device_code").?.string;
+    var prompted = false;
+    while (true) {
+        var tp: [3]http.form.Pair = .{
+            .{ .name = "device_code", .value = device_code },
+            .{ .name = "grant_type", .value = "urn:ietf:params:oauth:grant-type:device_code" },
+            undefined,
+        };
+        var tn: usize = 2;
+        if (basic == null) {
+            tp[2] = .{ .name = "client_id", .value = opts.client_id };
+            tn = 3;
+        }
+        const res = try exchange(c, a, .post, token_ep, try http.form.encodeAlloc(a, tp[0..tn]), basic, d, "could not obtain access token");
+        var got: ?[]const u8 = null;
+        var slow_down = false;
+        if (res.status == 200) {
+            const tok = try parseJson(a, res, &.{
+                .{ .name = "access_token", .kind = .string, .required = true },
+                .{ .name = "token_type", .kind = .string, .required = true },
+            }, d, "could not parse access token response");
+            got = tok.get("access_token").?.string;
+        } else if (res.status == 400 or res.status == 401) {
+            const err = try parseJson(a, res, &.{
+                .{ .name = "error", .kind = .string, .required = true },
+                .{ .name = "error_description", .kind = .string },
+            }, d, "could not parse token error response");
+            const code = err.get("error").?.string;
+            slow_down = std.mem.eql(u8, code, "slow_down");
+            if (!slow_down and !std.mem.eql(u8, code, "authorization_pending")) {
+                recordError(d, "could not obtain access token", err, res.status, basic != null);
+                return error.AuthorizationFailed;
+            }
+        } else {
+            d.set("could not obtain access token: unexpected response code {d}", .{res.status});
+            return error.UnexpectedStatus;
+        }
+        if (!prompted) {
+            opts.prompt.show(opts.prompt.ctx, prompt) catch {
+                d.set("device prompt failed", .{});
+                return error.PromptDeclined;
+            };
+            prompted = true;
+        }
+        if (got) |t| return gpa.dupe(u8, t);
+        if (slow_down) {
+            interval = std.math.add(i32, interval, 5) catch {
+                d.set("could not obtain access token: slow_down interval overflow", .{});
+                return error.IntervalOverflow;
+            };
+        }
+        try opts.io.sleep(.fromSeconds(interval), .awake);
+    }
+}
+
+fn isHttps(url: []const u8) bool {
+    return url.len >= "https://".len and std.ascii.eqlIgnoreCase(url[0.."https://".len], "https://");
+}
+
+/// HTTP Basic credentials, each part form-encoded first (RFC 6749 §2.3.1).
+fn basicAuth(a: Allocator, id: []const u8, secret: []const u8) Allocator.Error![]const u8 {
+    var plain: std.Io.Writer.Allocating = .init(a);
+    http.form.escape(&plain.writer, id) catch return error.OutOfMemory;
+    plain.writer.writeByte(':') catch return error.OutOfMemory;
+    http.form.escape(&plain.writer, secret) catch return error.OutOfMemory;
+    const raw = plain.written();
+    const enc = std.base64.standard.Encoder;
+    const out = try a.alloc(u8, "Basic ".len + enc.calcSize(raw.len));
+    @memcpy(out[0.."Basic ".len], "Basic ");
+    _ = enc.encode(out["Basic ".len..], raw);
+    return out;
+}
+
+/// libpq's parse_interval: rounded up, at least 1, at most `i32` max.
+fn clampCeil(x: f64) i32 {
+    const c = @ceil(x);
+    if (!(c >= 1)) return 1;
+    if (c >= @as(f64, std.math.maxInt(i32))) return std.math.maxInt(i32);
+    return @intFromFloat(c);
+}
+
+/// libpq's parse_expires_in: rounded down, clamped to `i32`.
+fn clampFloor(x: f64) i32 {
+    const f = @floor(x);
+    if (f >= @as(f64, std.math.maxInt(i32))) return std.math.maxInt(i32);
+    if (!(f > @as(f64, std.math.minInt(i32)))) return std.math.minInt(i32);
+    return @intFromFloat(f);
+}
+
+const Response = struct { status: u16, body: []const u8, content_type: ?[]const u8 };
+
+fn exchange(c: *http.Client, a: Allocator, method: http.Method, url: []const u8, body: ?[]const u8, basic: ?[]const u8, d: *Diagnostic, ctx: []const u8) Error!Response {
+    var headers: [3]http.Header = undefined;
+    var n: usize = 0;
+    headers[n] = .{ .name = "Accept", .value = "application/json" };
+    n += 1;
+    if (body != null) {
+        headers[n] = .{ .name = "Content-Type", .value = http.form.urlencoded_type };
+        n += 1;
+    }
+    if (basic) |b| {
+        headers[n] = .{ .name = "Authorization", .value = b };
+        n += 1;
+    }
+    var res = c.request(method, url, .{ .headers = headers[0..n], .body = body, .follow_redirects = false }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => {
+            d.set("{s}: {t}", .{ ctx, e });
+            return error.HttpFailed;
+        },
+    };
+    defer res.deinit();
+    const ct = if (res.header("content-type")) |v| try a.dupe(u8, v) else null;
+    const data = res.readAllAlloc(a, max_response) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        error.BodyTooLarge => {
+            d.set("{s}: response is too large", .{ctx});
+            return error.ResponseTooLarge;
+        },
+        else => {
+            d.set("{s}: {t}", .{ ctx, e });
+            return error.HttpFailed;
+        },
+    };
+    return .{ .status = res.status, .body = data, .content_type = ct };
+}
+
+fn tokenError(a: Allocator, res: Response, used_basic: bool, d: *Diagnostic, ctx: []const u8) Error {
+    if (res.status != 400 and res.status != 401) {
+        d.set("{s}: unexpected response code {d}", .{ ctx, res.status });
+        return error.UnexpectedStatus;
+    }
+    const err = parseJson(a, res, &.{
+        .{ .name = "error", .kind = .string, .required = true },
+        .{ .name = "error_description", .kind = .string },
+    }, d, "could not parse token error response") catch |e| return e;
+    recordError(d, ctx, err, res.status, used_basic);
+    return error.AuthorizationFailed;
+}
+
+/// libpq's record_token_error: the description (or, for a 401 without one,
+/// what is wrong with the client's credentials), then the code.
+fn recordError(d: *Diagnostic, ctx: []const u8, err: Doc, status: u16, used_basic: bool) void {
+    const code = err.get("error").?.string;
+    if (err.get("error_description")) |desc| {
+        d.set("{s}: {s} ({s})", .{ ctx, desc.string, code });
+    } else if (status == 401) {
+        const why = if (used_basic) "provider rejected the oauth_client_secret" else "provider requires client authentication, and no oauth_client_secret is set";
+        d.set("{s}: {s} ({s})", .{ ctx, why, code });
+    } else d.set("{s}: ({s})", .{ ctx, code });
+}
+
+// ── JSON ─────────────────────────────────────────────────────────────────────
+
+const Kind = enum { string, number, strings };
+const Spec = struct { name: []const u8, kind: Kind, required: bool = false };
+const Value = union(Kind) { string: []const u8, number: f64, strings: []const []const u8 };
+
+const Doc = struct {
+    specs: []const Spec,
+    values: []?Value,
+
+    fn get(doc: Doc, name: []const u8) ?Value {
+        for (doc.specs, doc.values) |s, v| if (std.mem.eql(u8, s.name, name)) return v;
+        return null;
+    }
+};
+
+/// The top-level object's fields named in `specs` (others are skipped), as
+/// libpq's parse_oauth_json reads them: the content type was checked by the
+/// caller; a field twice, a known one of another type, a required one
+/// missing, nesting past `max_nesting` or anything not a JSON object is
+/// `InvalidResponse`.
+fn parseJson(a: Allocator, res: Response, comptime specs: []const Spec, d: *Diagnostic, ctx: []const u8) Error!Doc {
+    try checkContentType(res.content_type, d, ctx);
+    const body = res.body;
+    const values = try a.alloc(?Value, specs.len);
+    @memset(values, null);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var sc: std.json.Scanner = .initCompleteInput(a, body);
+    const bad = struct {
+        fn f(dd: *Diagnostic, c: []const u8, comptime fmt: []const u8, args: anytype) Error {
+            var tmp: [400]u8 = undefined;
+            const what = std.fmt.bufPrint(&tmp, fmt, args) catch "malformed";
+            dd.set("{s}: {s}", .{ c, what });
+            return error.InvalidResponse;
+        }
+    }.f;
+    const first = sc.next() catch return bad(d, ctx, "the response is not JSON", .{});
+    if (first != .object_begin) return bad(d, ctx, "top-level element must be an object", .{});
+    while (true) {
+        const key_tok = sc.nextAlloc(a, .alloc_always) catch return bad(d, ctx, "the response is not JSON", .{});
+        const key = switch (key_tok) {
+            .allocated_string => |k| k,
+            .object_end => break,
+            else => return bad(d, ctx, "the response is not JSON", .{}),
+        };
+        const gop = try seen.getOrPut(a, key);
+        if (gop.found_existing) return bad(d, ctx, "field \"{s}\" is duplicated", .{key});
+        const t = sc.peekNextTokenType() catch return bad(d, ctx, "the response is not JSON", .{});
+        var known = false;
+        inline for (specs, 0..) |spec, i| if (std.mem.eql(u8, spec.name, key)) {
+            known = true;
+            switch (spec.kind) {
+                .string => {
+                    if (t != .string) return bad(d, ctx, "field \"{s}\" must be a string", .{key});
+                    const v = sc.nextAlloc(a, .alloc_always) catch return bad(d, ctx, "the response is not JSON", .{});
+                    values[i] = .{ .string = v.allocated_string };
+                },
+                .number => {
+                    if (t != .number) return bad(d, ctx, "field \"{s}\" must be a number", .{key});
+                    const v = sc.nextAlloc(a, .alloc_always) catch return bad(d, ctx, "the response is not JSON", .{});
+                    values[i] = .{ .number = std.fmt.parseFloat(f64, v.allocated_number) catch return bad(d, ctx, "field \"{s}\" must be a number", .{key}) };
+                },
+                .strings => {
+                    if (t != .array_begin) return bad(d, ctx, "field \"{s}\" must be an array of strings", .{key});
+                    _ = sc.next() catch unreachable;
+                    var list: std.ArrayList([]const u8) = .empty;
+                    while (true) {
+                        const el = sc.nextAlloc(a, .alloc_always) catch return bad(d, ctx, "the response is not JSON", .{});
+                        switch (el) {
+                            .array_end => break,
+                            .allocated_string => |s| try list.append(a, s),
+                            else => return bad(d, ctx, "field \"{s}\" must be an array of strings", .{key}),
+                        }
+                    }
+                    values[i] = .{ .strings = list.items };
+                },
+            }
+        };
+        if (!known) try skipValue(&sc, d, ctx);
+    }
+    const end = sc.next() catch return bad(d, ctx, "the response is not JSON", .{});
+    if (end != .end_of_document) return bad(d, ctx, "the response is not JSON", .{});
+    inline for (specs, 0..) |s, i| if (s.required and values[i] == null) return bad(d, ctx, "field \"{s}\" is missing", .{s.name});
+    return .{ .specs = specs, .values = values };
+}
+
+/// libpq's check_content_type: `application/json`, case aside, then the
+/// end or parameters (`;`, optional spaces or tabs before it).
+fn checkContentType(ct: ?[]const u8, d: *Diagnostic, ctx: []const u8) Error!void {
+    const want = "application/json";
+    const v = ct orelse {
+        d.set("{s}: no content type was provided", .{ctx});
+        return error.UnexpectedContentType;
+    };
+    ok: {
+        if (v.len < want.len or !std.ascii.eqlIgnoreCase(v[0..want.len], want)) break :ok;
+        if (v.len == want.len) return;
+        // Only parameters may follow: optional whitespace, then ';'.
+        for (v[want.len..]) |ch| switch (ch) {
+            ';' => return,
+            ' ', '\t' => {},
+            else => break :ok,
+        };
+    }
+    d.set("{s}: unexpected content type: \"{s}\"", .{ ctx, v });
+    return error.UnexpectedContentType;
+}
+
+/// Skips one value, nested at most `max_nesting` deep.
+fn skipValue(sc: *std.json.Scanner, d: *Diagnostic, ctx: []const u8) Error!void {
+    var depth: usize = 0;
+    while (true) {
+        const t = sc.next() catch {
+            d.set("{s}: the response is not JSON", .{ctx});
+            return error.InvalidResponse;
+        };
+        switch (t) {
+            .object_begin, .array_begin => {
+                depth += 1;
+                if (depth > max_nesting) {
+                    d.set("{s}: JSON is too deeply nested", .{ctx});
+                    return error.InvalidResponse;
+                }
+            },
+            .object_end, .array_end => depth -= 1,
+            .end_of_document => {
+                d.set("{s}: the response is not JSON", .{ctx});
+                return error.InvalidResponse;
+            },
+            else => {},
+        }
+        if (depth == 0) return;
+    }
+}
+
+test {
+    _ = @import("flow_test.zig");
+}
