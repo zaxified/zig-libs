@@ -43,7 +43,8 @@ scripts/lib/capped zig build-exe --cache-dir <scratch>/zc \
   --dep aes192 -Maesgcm=modules/aesgcm/src/root.zig \
   -Maes192=modules/aes192/src/root.zig \
   --dep montint --dep aescbc --dep aes192 --dep b64ct --dep keycodec -Mrsa=modules/rsa/src/root.zig \
-  --dep b64ct --dep aescbc --dep aes192 -Mkeycodec=modules/keycodec/src/root.zig \
+  --dep b64ct --dep aescbc --dep aes192 --dep des -Mkeycodec=modules/keycodec/src/root.zig \
+  -Mdes=modules/des/src/root.zig \
   -Maescbc=modules/aescbc/src/root.zig \
   -Mmontint=modules/montint/src/root.zig \
   --dep entropy -Mp521=modules/p521/src/root.zig \
