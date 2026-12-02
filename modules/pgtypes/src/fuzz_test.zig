@@ -166,6 +166,30 @@ fn binaryOnly(v: Value) bool {
             if (i == x.xmax) break true;
         } else false,
         .interval => |x| x.micros == std.math.minInt(i64) and !x.eql(pgtypes.time.Interval.neg_infinity),
+        // Binary input keeps a repeated word and takes position 0; text
+        // input joins the one and refuses the other.
+        .tsvector => |x| for (x.lexemes, 0..) |lx, i| {
+            if (i > 0 and std.mem.eql(u8, x.lexemes[i - 1].word, lx.word)) break true;
+            if (lx.positions.len > 0 and lx.positions[0].pos == 0) break true;
+        } else false,
+        // Text input takes an operand of 2046 bytes, not 2047, and at most
+        // 32 operators pending (a long run of `!`; 30 here, to be safe).
+        .tsquery => |x| blk: {
+            var run: usize = 0;
+            for (x.items) |it| switch (it) {
+                .operand => |o| {
+                    if (o.word.len > pgtypes.textsearch.max_query_word) break :blk true;
+                    run = 0;
+                },
+                .operator => |o| if (o.op == .not) {
+                    run += 1;
+                    if (run >= 30) break :blk true;
+                } else {
+                    run = 0;
+                },
+            };
+            break :blk false;
+        },
         .array => |x| for (x.items) |it| {
             if (it) |e| if (binaryOnly(e)) break true;
         } else false,

@@ -5,6 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — P3.h1: tsvector and tsquery codecs (`textsearch.zig`; new `Value` tags
+  `.tsvector`/`.tsquery`, `supports` true for them and their arrays), binary and text both ways
+  with the server's normalisation, observed on the pinned server: text input sorts and joins
+  lexemes, clamps positions, keeps the heavier weight and the first 256; binary input sorts lexemes
+  stably, keeps a repeated word and position 0. tsquery text is parsed with the server's precedence
+  and 32-operator limit and printed with its parenthesisation; `textsearch.link` builds the links a
+  hand-made `TsQuery` needs. Live oracle: values 484 / receive 2600, 0 differ; fuzz found a NUL byte
+  taken into a word by text input (now refused).
+
 - **2026-12-02** — P3.g2 mutation audit (whole module): 83 new tests through the public API
   (`src/map_test.zig`, `src/codec_test.zig`, `src/container_test.zig`) for the behaviours no test
   pinned. Fix found by them: `bind`/`bindFor` leaked the result's first array when allocating the

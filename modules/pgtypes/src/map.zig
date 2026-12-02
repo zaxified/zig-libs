@@ -487,6 +487,8 @@ fn valueOid(v: Value) u32 {
         .int2vector => oid.int2vector,
         .oidvector => oid.oidvector,
         .snapshot => oid.pg_snapshot,
+        .tsvector => oid.tsvector,
+        .tsquery => oid.tsquery,
     };
 }
 
@@ -999,20 +1001,20 @@ test "as: L5 numeric with a large display scale into Decimal" {
 
 test "bindFor: L7 a value goes binary only for a type with a codec" {
     const gpa = testing.allocator;
-    const items = [_]?Value{ .{ .text = "'a' 'b'" }, null };
-    const arr = Value{ .array = .{ .elem = oid.tsvector, .dims = &.{.{ .len = 2, .lower = 1 }}, .items = &items } };
-    var b = try bindFor(gpa, &.{oid._tsvector}, .{arr});
+    const items = [_]?Value{ .{ .text = "a b" }, null };
+    const arr = Value{ .array = .{ .elem = oid.aclitem, .dims = &.{.{ .len = 2, .lower = 1 }}, .items = &items } };
+    var b = try bindFor(gpa, &.{oid._aclitem}, .{arr});
     defer b.deinit(gpa);
     try testing.expectEqual(Format.text, b.formats[0]);
-    try testing.expectEqualStrings("{\"'a' 'b'\",NULL}", b.values[0].?);
+    try testing.expectEqualStrings("{\"a b\",NULL}", b.values[0].?);
     var u = try bind(gpa, .{arr});
     defer u.deinit(gpa);
     try testing.expectEqual(Format.text, u.formats[0]);
-    try testing.expectEqual(oid._tsvector, u.types[0]);
+    try testing.expectEqual(oid._aclitem, u.types[0]);
 }
 
 test "resultFormats: binary where a codec exists" {
-    const cols = [_]pg.query.Field{ field("a", oid.int4, .text), field("b", oid.tsvector, .text), field("c", oid._numeric, .text) };
+    const cols = [_]pg.query.Field{ field("a", oid.int4, .text), field("b", oid.aclitem, .text), field("c", oid._numeric, .text) };
     const f = try resultFormats(testing.allocator, null, &cols);
     defer testing.allocator.free(f);
     try testing.expectEqualSlices(Format, &.{ .binary, .text, .binary }, f);

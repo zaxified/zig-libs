@@ -122,7 +122,17 @@ test "replay values: decode(binary) formats to the server's text and encodes to 
         // An anonymous record's text does not name its field types, anyarray's
         // not its element type.
         if (t == pgtypes.oid.record or t == pgtypes.oid.anyarray) continue;
-        const vt = try reg.decode(a, t, .text, text);
+        const is_query = t == pgtypes.oid.tsquery or t == pgtypes.oid._tsquery;
+        // The server's text input refuses its own text of a long run of `!`.
+        const vt = reg.decode(a, t, .text, text) catch |e| {
+            if (is_query and e == error.InvalidText and std.mem.indexOf(u8, text, &@as([30]u8, @splat('!'))) != null) continue;
+            return e;
+        };
+        // A tsquery's text does not say how `&` and `|` group.
+        if (is_query and !std.mem.eql(u8, bin, try binOf(a, vt))) {
+            try testing.expectEqualStrings(text, try textOf(a, vt));
+            continue;
+        }
         try testing.expectEqualSlices(u8, bin, try binOf(a, vt));
     }
     try testing.expect(n > 0);

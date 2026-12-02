@@ -86,9 +86,9 @@ test "supports and textIsServers: unknown OIDs, money, arrays, _record" {
     try testing.expect(pgtypes.supports(oid._record));
     try testing.expect(pgtypes.textIsServers(oid._record));
     // A type with no codec.
-    try testing.expect(!pgtypes.supports(oid.tsvector));
-    try testing.expect(!pgtypes.supports(oid._tsvector));
-    try testing.expect(pgtypes.textIsServers(oid.tsvector));
+    try testing.expect(!pgtypes.supports(oid.aclitem));
+    try testing.expect(!pgtypes.supports(oid._aclitem));
+    try testing.expect(pgtypes.textIsServers(oid.aclitem));
 }
 
 test "lookup finds every catalog entry, the last one included" {
@@ -138,7 +138,7 @@ test "anyarray and anycompatiblearray: the element type is in the binary header,
         try testing.expectError(error.InvalidBinary, pgtypes.decode(a, t, .binary, hdr[0..11]));
         try testing.expectError(error.InvalidBinary, pgtypes.decode(a, t, .binary, hdr[0..0]));
         // An element type this module has no codec for.
-        std.mem.writeInt(u32, hdr[8..12], oid.tsvector, .big);
+        std.mem.writeInt(u32, hdr[8..12], oid.aclitem, .big);
         try testing.expectError(error.UnsupportedType, pgtypes.decode(a, t, .binary, &hdr));
         // A user-defined element type needs the registry.
         const uv = try reg.decode(a, t, .binary, &enum_arr);
@@ -151,8 +151,8 @@ test "decode: a type with no codec is its text, binary is refused; name is refus
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try expectText(try pgtypes.decode(a, oid.tsvector, .text, "'a':1 'b':2"), "'a':1 'b':2");
-    try testing.expectError(error.UnsupportedType, pgtypes.decode(a, oid.tsvector, .binary, "x"));
+    try expectText(try pgtypes.decode(a, oid.aclitem, .text, "=r/10"), "=r/10");
+    try testing.expectError(error.UnsupportedType, pgtypes.decode(a, oid.aclitem, .binary, "x"));
     // An anonymous row names its field types in binary only: its text passes through.
     try expectText(try pgtypes.decode(a, oid.record, .text, "(1,\"a b\")"), "(1,\"a b\")");
     const long: [64]u8 = @splat('a');
@@ -184,7 +184,7 @@ test "Registry flags of every kind of user type" {
         .{ .oid = 70006, .name = "r_text", .kind = .{ .range = .{ .sub = oid.text, .canonical = false } } },
         .{ .oid = 70007, .name = "mr_text", .kind = .{ .multirange = 70006 } },
         .{ .oid = 70008, .name = "c_ok", .kind = .{ .composite = &.{ .{ .name = "a", .type = oid.int4 }, .{ .name = "b", .type = oid.text } } } },
-        .{ .oid = 70009, .name = "c_nocodec", .kind = .{ .composite = &.{ .{ .name = "a", .type = oid.tsvector }, .{ .name = "b", .type = oid.int4 } } } },
+        .{ .oid = 70009, .name = "c_nocodec", .kind = .{ .composite = &.{ .{ .name = "a", .type = oid.aclitem }, .{ .name = "b", .type = oid.int4 } } } },
         .{ .oid = 70010, .name = "c_money", .kind = .{ .composite = &.{ .{ .name = "a", .type = oid.money }, .{ .name = "b", .type = oid.int4 } } } },
         .{ .oid = 70011, .name = "mr_int", .kind = .{ .multirange = 70004 } },
     });
@@ -221,11 +221,11 @@ test "a registry type under a built-in OID decides the flags of the arrays of it
     defer reg.deinit();
     // A hand-made registry is consulted before the catalog (as `decode` does).
     try reg.addMany(&.{
-        .{ .oid = oid.tsvector, .name = "shadow_ts", .kind = .{ .composite = &.{.{ .name = "a", .type = oid.int4 }} } },
+        .{ .oid = oid.aclitem, .name = "shadow_acl", .kind = .{ .composite = &.{.{ .name = "a", .type = oid.int4 }} } },
         .{ .oid = oid.int4, .name = "shadow_i4", .kind = .{ .composite = &.{.{ .name = "m", .type = oid.money }} } },
     });
-    try testing.expect(!pgtypes.supports(oid._tsvector));
-    try testing.expect(reg.supports(oid._tsvector));
+    try testing.expect(!pgtypes.supports(oid._aclitem));
+    try testing.expect(reg.supports(oid._aclitem));
     try testing.expect(pgtypes.textIsServers(oid._int4));
     try testing.expect(!reg.textIsServers(oid._int4));
 }

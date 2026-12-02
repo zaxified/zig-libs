@@ -13,6 +13,7 @@ const geometric = @import("geometric.zig");
 const time = @import("time.zig");
 const container = @import("container.zig");
 const system = @import("system.zig");
+const textsearch = @import("textsearch.zig");
 const Registry = @import("registry.zig").Registry;
 const catalog = @import("gen/types.zig");
 const oid = catalog.oid;
@@ -86,6 +87,8 @@ pub const Value = union(enum) {
     oidvector: []const u32,
     /// pg_snapshot, txid_snapshot.
     snapshot: system.Snapshot,
+    tsvector: textsearch.TsVector,
+    tsquery: textsearch.TsQuery,
 };
 
 pub const DecodeError = scalar.Error || Allocator.Error || error{
@@ -199,7 +202,7 @@ pub fn userFlags(reg: *const Registry, u: *const Registry.UserType) Registry.Com
 
 fn scalarSupported(t: u32) bool {
     return switch (t) {
-        oid.bool, oid.int2, oid.int4, oid.int8, oid.oid, oid.xid, oid.cid, oid.oid8, oid.xid8, oid.float4, oid.float8, oid.text, oid.varchar, oid.bpchar, oid.refcursor, oid.unknown, oid.cstring, oid.void, oid.record, oid.int2vector, oid.oidvector, oid.pg_snapshot, oid.txid_snapshot, oid.name, oid.char, oid.bytea, oid.uuid, oid.numeric, oid.money, oid.bit, oid.varbit, oid.json, oid.xml, oid.jsonb, oid.jsonpath, oid.pg_lsn, oid.tid, oid.inet, oid.cidr, oid.macaddr, oid.macaddr8, oid.point, oid.line, oid.lseg, oid.box, oid.path, oid.polygon, oid.circle, oid.date, oid.time, oid.timetz, oid.timestamp, oid.timestamptz, oid.interval => true,
+        oid.bool, oid.int2, oid.int4, oid.int8, oid.oid, oid.xid, oid.cid, oid.oid8, oid.xid8, oid.float4, oid.float8, oid.text, oid.varchar, oid.bpchar, oid.refcursor, oid.unknown, oid.cstring, oid.void, oid.record, oid.int2vector, oid.oidvector, oid.pg_snapshot, oid.txid_snapshot, oid.name, oid.char, oid.bytea, oid.uuid, oid.numeric, oid.money, oid.bit, oid.varbit, oid.json, oid.xml, oid.jsonb, oid.jsonpath, oid.pg_lsn, oid.tid, oid.inet, oid.cidr, oid.macaddr, oid.macaddr8, oid.point, oid.line, oid.lseg, oid.box, oid.path, oid.polygon, oid.circle, oid.tsvector, oid.tsquery, oid.date, oid.time, oid.timetz, oid.timestamp, oid.timestamptz, oid.interval => true,
         else => false,
     };
 }
@@ -309,6 +312,8 @@ pub fn decodeIn(gpa: Allocator, reg: ?*const Registry, type_oid: u32, format: Fo
         oid.path => .{ .path = if (bin) try geometric.path.decodeBinary(gpa, bytes) else try geometric.path.decodeText(gpa, bytes) },
         oid.polygon => .{ .polygon = if (bin) try geometric.polygon.decodeBinary(gpa, bytes) else try geometric.polygon.decodeText(gpa, bytes) },
         oid.circle => .{ .circle = if (bin) try geometric.circle.decodeBinary(bytes) else try geometric.circle.decodeText(bytes) },
+        oid.tsvector => .{ .tsvector = if (bin) try textsearch.tsvector.decodeBinary(gpa, bytes) else try textsearch.tsvector.decodeText(gpa, bytes) },
+        oid.tsquery => .{ .tsquery = if (bin) try textsearch.tsquery.decodeBinary(gpa, bytes) else try textsearch.tsquery.decodeText(gpa, bytes) },
         oid.date => .{ .date = if (bin) try time.date.decodeBinary(bytes) else try time.date.decodeText(bytes) },
         oid.time => .{ .time = if (bin) try time.time.decodeBinary(bytes) else try time.time.decodeText(bytes) },
         oid.timetz => .{ .timetz = if (bin) try time.timetz.decodeBinary(bytes) else try time.timetz.decodeText(bytes) },
@@ -362,6 +367,8 @@ pub fn encodeBinary(w: *Writer, v: Value) Writer.Error!void {
         .int2vector => |x| try system.int2vector.encodeBinary(w, x),
         .oidvector => |x| try system.oidvector.encodeBinary(w, x),
         .snapshot => |x| try system.snapshot.encodeBinary(w, x),
+        .tsvector => |x| try textsearch.tsvector.encodeBinary(w, x),
+        .tsquery => |x| try textsearch.tsquery.encodeBinary(w, x),
     }
 }
 
@@ -409,6 +416,8 @@ pub fn formatText(w: *Writer, v: Value) Writer.Error!void {
         .int2vector => |x| try system.int2vector.formatText(w, x),
         .oidvector => |x| try system.oidvector.formatText(w, x),
         .snapshot => |x| try system.snapshot.formatText(w, x),
+        .tsvector => |x| try textsearch.tsvector.formatText(w, x),
+        .tsquery => |x| try textsearch.tsquery.formatText(w, x),
     }
 }
 
@@ -441,7 +450,7 @@ test "decode: reg* types are an OID in binary, a name in text" {
     const a = testing.allocator;
     try testing.expectEqual(@as(u32, 1259), (try decode(a, oid.regclass, .binary, &.{ 0, 0, 4, 0xeb })).oid);
     try testing.expectEqualStrings("pg_class", (try decode(a, oid.regclass, .text, "pg_class")).text);
-    try testing.expectError(error.UnsupportedType, decode(a, oid.tsvector, .binary, ""));
+    try testing.expectError(error.UnsupportedType, decode(a, oid.aclitem, .binary, ""));
 }
 
 test "supports: agrees with decode over the whole catalog" {
@@ -454,7 +463,7 @@ test "supports: agrees with decode over the whole catalog" {
     }
     try testing.expect(supports(oid._int4) and supports(oid.int4range) and supports(oid.nummultirange) and supports(oid._tstzrange));
     try testing.expect(supports(oid.int2vector) and supports(oid.pg_snapshot) and supports(oid.anyarray));
-    try testing.expect(!supports(oid.tsvector) and !supports(oid._tsvector) and supports(oid.money));
+    try testing.expect(supports(oid.tsvector) and supports(oid._tsquery) and !supports(oid.aclitem) and !supports(oid._aclitem) and supports(oid.money));
 }
 
 test "decode: text reads for every catalog type; binary only where supported" {
@@ -464,10 +473,10 @@ test "decode: text reads for every catalog type; binary only where supported" {
         // Not UnsupportedType: the text passes through when there is no codec.
         if (decode(arena.allocator(), t.oid, .text, "x")) |_| {} else |e| try testing.expect(e != error.UnsupportedType);
     }
-    try testing.expectEqualStrings("'a' 'b'", (try decode(arena.allocator(), oid.tsvector, .text, "'a' 'b'")).text);
-    const tv = try decode(arena.allocator(), oid._tsvector, .text, "{\"'a' 'b'\",'c'}");
-    try testing.expectEqualStrings("'c'", tv.array.items[1].?.text);
-    try testing.expectError(error.UnsupportedType, decode(arena.allocator(), oid.tsvector, .binary, "\x00\x00\x00\x00"));
+    try testing.expectEqualStrings("=r/10", (try decode(arena.allocator(), oid.aclitem, .text, "=r/10")).text);
+    const tv = try decode(arena.allocator(), oid._aclitem, .text, "{=r/10,=w/10}");
+    try testing.expectEqualStrings("=w/10", tv.array.items[1].?.text);
+    try testing.expectError(error.UnsupportedType, decode(arena.allocator(), oid.aclitem, .binary, "\x00\x00\x00\x00"));
     try testing.expectEqualStrings("(1,x)", (try decode(arena.allocator(), 99999, .text, "(1,x)")).text);
 }
 

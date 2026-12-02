@@ -477,12 +477,25 @@ const value_corpus = [_]struct { []const u8, []const []const u8 }{
         "SELECT most_common_vals FROM pg_stats WHERE tablename = 'stats_src' AND attname = 't'",
     } },
     .{ "cstring", &.{ "'abc'", "''" } },
+    .{ "tsvector", &.{
+        "'a fat cat'",                                                               "''",                                                                                                   "'a:1A b:2,3'",                "$$'b':3A,1 'a' 'it''s':2C 'x\\\\y'$$",
+        "$$'c' 'bb' 'a' 'ab' 'B'$$",                                                 "'a:16383,16384,20000'",                                                                                "'a:1,1A,1 b:5C,5 a:2'",       "$$ x\\'y 'p q' e\\ f :1 ::2$$",
+        "to_tsvector('english', 'The quick brown foxes jumped over the lazy dogs')", "(SELECT ('a:' || string_agg(i::text, ',' ORDER BY i DESC))::tsvector FROM generate_series(1, 300) i)", "repeat('x', 2047)::tsvector", "'a:1A2 b:12A3,4 c:4294967297'",
+        "E'\\u00e9t\\u00e9:1 caf\\u00e9'",
+    } },
+    .{ "tsquery", &.{
+        "'fat & (cat | !rat)'",                                      "$$'a' & ( 'b' | !'c':*AB ) <-> 'd' <2> 'e'$$",       "''",
+        "'a & (b & c)'",                                             "'(a | b) | c'",                                      "'a <-> (b <-> c)'",
+        "'(a <2> b) <-> c'",                                         "'!(a | b) <-> !c'",                                  "'!!a & b'",
+        "'a:*A <0> b <16384> c'",                                    "$$'it''s' & x\\y & 'a\\\\b'$$",                      "'a:abcd | b:D | c:*'",
+        "to_tsquery('english', 'quick & (fox | !dog) <-> jumps:*')", "phraseto_tsquery('english', 'the quick brown fox')", "(repeat('a <-> (', 2000) || 'a' || repeat(')', 2000))::tsquery",
+        "('a & ' || repeat('!', 31) || 'b')::tsquery",               "repeat('x', 2046)::tsquery",                         "(repeat('!(', 40) || 'a' || repeat(')', 40))::tsquery",
+    } },
+    .{ "_tsvector", &.{ "ARRAY['a b'::tsvector, '', NULL]", "'{}'", "ARRAY[$$'a''b':1A 'c\\\\d'$$::tsvector]" } },
+    .{ "_tsquery", &.{"ARRAY['a & b'::tsquery, '', NULL, '!(a | b)']"} },
     // No codec: the text passes through (an array's elements one by one).
-    .{ "tsvector", &.{ "'a fat cat'", "''", "'a:1A b:2,3'" } },
-    .{ "tsquery", &.{"'fat & (cat | !rat)'"} },
-    .{ "_tsvector", &.{ "ARRAY['a b'::tsvector, '', NULL]", "'{}'" } },
-    .{ "aclitem", &.{"makeaclitem(10, 10, 'SELECT', false)"} },
-    .{ "_aclitem", &.{"ARRAY[makeaclitem(10, 10, 'SELECT,UPDATE', true)]"} },
+    .{ "aclitem", &.{ "makeaclitem(10, 10, 'SELECT', false)", "makeaclitem(10, 10, 'SELECT,INSERT,UPDATE', true)", "makeaclitem(0, 10, 'USAGE', false)" } },
+    .{ "_aclitem", &.{ "ARRAY[makeaclitem(10, 10, 'SELECT,UPDATE', true)]", "ARRAY[makeaclitem(10, 10, 'SELECT', false), NULL, makeaclitem(0, 10, 'USAGE', true)]" } },
     .{ "record", &.{
         "ROW(1, 'a', NULL, 2.5::float8)",            "ROW()",
         "ROW(5::posint, 'happy'::mood, ARRAY[1,2])", "ROW(ROW(1, 'x y'), '(a)', '', 'NULL')",
@@ -596,11 +609,23 @@ pub fn checkValue(a: std.mem.Allocator, reg: *const pgtypes.Registry, t: u32, te
     // An anonymous record's text does not name its field types, anyarray's
     // not its element type.
     if (t == pgtypes.oid.record or t == pgtypes.oid.anyarray) return null;
-    const vt = reg.decode(a, t, .text, text) catch |e| return try std.fmt.allocPrint(a, "decode(text): {t}", .{e});
+    const vt = reg.decode(a, t, .text, text) catch |e| {
+        // The server's text input refuses its own text of a long run of
+        // `!` (more than 32 operators pending; textsearch.zig).
+        if (e == error.InvalidText and (t == pgtypes.oid.tsquery or t == pgtypes.oid._tsquery) and std.mem.indexOf(u8, text, &@as([30]u8, @splat('!'))) != null) return null;
+        return try std.fmt.allocPrint(a, "decode(text): {t}", .{e});
+    };
     var w3: std.Io.Writer.Allocating = .init(a);
     try pgtypes.encodeBinary(&w3.writer, vt);
-    if (!std.mem.eql(u8, w3.written(), bin)) return try std.fmt.allocPrint(a, "encodeBinary(decode(text)) = {x}", .{w3.written()});
-    return null;
+    if (std.mem.eql(u8, w3.written(), bin)) return null;
+    // A tsquery's text does not say how `&` and `|` group: its text reads
+    // back to the same text instead.
+    if (t == pgtypes.oid.tsquery or t == pgtypes.oid._tsquery) {
+        var w4: std.Io.Writer.Allocating = .init(a);
+        try pgtypes.formatText(&w4.writer, vt);
+        if (std.mem.eql(u8, w4.written(), text)) return null;
+    }
+    return try std.fmt.allocPrint(a, "encodeBinary(decode(text)) = {x}", .{w3.written()});
 }
 
 /// An empty int2vector/oidvector, alone or in an array: the server's send
@@ -694,7 +719,7 @@ const mapped_sql =
     \\  12.345::numeric AS d, '2024-02-29 12:34:56.789+00'::timestamptz AS ts, '2000-01-02'::date AS day,
     \\  ARRAY[1,NULL,3] AS arr, ARRAY['x','y z',''] AS tags, 'happy'::mood AS m,
     \\  ROW(1,'q',NULL,'ok',ARRAY[5])::comp AS c, '10.1.2.3/8'::inet AS net,
-    \\  '1 day 2 hours'::interval AS iv, 'a b'::tsvector AS not_mapped
+    \\  '1 day 2 hours'::interval AS iv, makeaclitem(10, 10, 'SELECT', false) AS not_mapped
 ;
 
 const bound_sql =
@@ -740,7 +765,7 @@ fn mappingStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, reg: *const pgtypes.Reg
                 std.debug.print("FAIL: mapping: scan of the typed row (binary results: {}) differs\n", .{binary});
             }
         }
-        // `not_mapped` (tsvector) has no codec: text, the rest binary.
+        // `not_mapped` (aclitem) has no codec: text, the rest binary.
         const f = try pgtypes.resultFormats(a, reg, st.columns());
         n += 1;
         if (f[f.len - 1] != .text or f[0] != .binary or f[13] != .binary) {
@@ -805,7 +830,7 @@ fn mappingStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, reg: *const pgtypes.Reg
 /// How a receive input is drawn: random bytes of one of the lengths, or a
 /// well-formed header around random content (so the server's checks past
 /// the length are reached).
-const Gen = enum { random, numeric, bits, inet, jsonb, path, polygon, date, time, timetz, timestamp, interval, array_int4, array_text, array_label, range_int4, range_int8, range_num, range_date, range_ts, range_float, multirange, multirange_float, label, record, vector, snapshot };
+const Gen = enum { random, numeric, bits, inet, jsonb, path, polygon, date, time, timetz, timestamp, interval, array_int4, array_text, array_label, range_int4, range_int8, range_num, range_date, range_ts, range_float, multirange, multirange_float, label, record, vector, snapshot, tsvector, tsquery };
 
 /// The types whose receive function is compared, with the lengths drawn.
 /// The character types, json and xml are left out: ours passes their bytes
@@ -874,6 +899,8 @@ const recv_corpus = [_]struct { []const u8, Gen, []const usize }{
     .{ "oidvector", .vector, &.{ 0, 1, 2, 3 } },
     .{ "pg_snapshot", .snapshot, &.{ 0, 1, 2, 3 } },
     .{ "txid_snapshot", .snapshot, &.{ 0, 1, 2 } },
+    .{ "tsvector", .tsvector, &.{ 0, 1, 2, 3, 4 } },
+    .{ "tsquery", .tsquery, &.{ 0, 1, 2, 3, 5, 9 } },
 };
 
 /// Labels drawn for an enum: the type's own and some it does not have.
@@ -1024,6 +1051,8 @@ fn genInput(a: std.mem.Allocator, rnd: std.Random, reg: *const pgtypes.Registry,
             for (0..n) |_| try putInt(a, &b, u64, (xmin -| 1) + rnd.uintAtMost(u64, 6));
             return b.toOwnedSlice(a);
         },
+        .tsvector => return tsvectorInput(a, rnd, n),
+        .tsquery => return tsqueryInput(a, rnd, n),
         .array_int4 => return arrayInput(a, rnd, .int4, pgtypes.oid.int4),
         .array_text => return arrayInput(a, rnd, .text, pgtypes.oid.text),
         .range_int4, .range_int8, .range_num, .range_date, .range_ts, .range_float => return rangeInput(a, rnd, gen, false),
@@ -1041,6 +1070,90 @@ fn genInput(a: std.mem.Allocator, rnd: std.Random, reg: *const pgtypes.Registry,
             return b.toOwnedSlice(a);
         },
     }
+}
+
+/// Words drawn for tsvector/tsquery: short ones that order and repeat,
+/// sometimes empty, at the length limits, or with a byte the text quotes.
+fn tsWord(a: std.mem.Allocator, rnd: std.Random, b: *std.ArrayList(u8), max: usize) !void {
+    switch (rnd.uintLessThan(u8, 40)) {
+        0 => {},
+        1 => for (0..max) |_| try b.append(a, 'x'),
+        2 => for (0..max + 1) |_| try b.append(a, 'x'),
+        3 => try b.appendSlice(a, "it's"),
+        4 => try b.appendSlice(a, "x\\y"),
+        else => try b.appendSlice(a, pick([]const u8, rnd, &.{ "a", "b", "c", "ab", "bb", "B", "fat", "cat" })),
+    }
+    try b.append(a, 0);
+}
+
+/// A tsvector: n lexemes (the count sometimes off), mostly in order, a few
+/// positions each (sometimes past 256, out of order, repeated, or 0).
+fn tsvectorInput(a: std.mem.Allocator, rnd: std.Random, n: usize) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    try putInt(a, &b, i32, @as(i32, @intCast(n)) + pick(i32, rnd, &.{ 0, 0, 0, 0, 0, 1, -1 }));
+    const sorted = [_][]const u8{ "a", "ab", "b", "bb", "c", "cat", "fat", "it's" };
+    var at: usize = 0;
+    for (0..n) |_| {
+        if (rnd.uintLessThan(u8, 6) == 0) {
+            try tsWord(a, rnd, &b, pgtypes.textsearch.max_vector_word);
+        } else {
+            at = @min(at + rnd.uintAtMost(usize, 2), sorted.len - 1);
+            try b.appendSlice(a, sorted[at]);
+            try b.append(a, 0);
+        }
+        const np: u16 = switch (rnd.uintLessThan(u8, 20)) {
+            0 => 256,
+            1 => 257,
+            else => rnd.uintAtMost(u16, 3),
+        };
+        try putInt(a, &b, u16, np);
+        var pos: u16 = rnd.uintAtMost(u16, 2);
+        for (0..np) |_| {
+            pos = switch (rnd.uintLessThan(u8, 12)) {
+                0 => pos,
+                1 => pos -| 1,
+                2 => 16383,
+                3 => 16384,
+                else => pos + 1 + rnd.uintAtMost(u16, 2),
+            };
+            try putInt(a, &b, u16, (@as(u16, rnd.int(u2)) << 14) | (pos & 0x3fff));
+        }
+    }
+    return b.toOwnedSlice(a);
+}
+
+/// A tsquery of n items: mostly a well-formed tree in the wire's order
+/// (operator, right, left), sometimes an operand short or over, a bad
+/// operator code, weight, prefix flag or distance.
+fn tsqueryInput(a: std.mem.Allocator, rnd: std.Random, n: usize) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    try putInt(a, &b, i32, @as(i32, @intCast(n)) + pick(i32, rnd, &.{ 0, 0, 0, 0, 0, 1, -1 }));
+    // `need`: subtrees still owed. A binary operator owes one more, `!` as
+    // many, an operand one less; an operand while others can still follow
+    // (an operand left over) is drawn rarely.
+    var need: usize = 1;
+    for (0..n) |i| {
+        const left = n - i;
+        const can_bin = need + 2 <= left;
+        const can_not = need + 1 <= left;
+        const r = rnd.uintLessThan(u8, 20);
+        if (can_bin and r < 10) {
+            try b.append(a, 2);
+            const code = if (rnd.uintLessThan(u8, 25) == 0) pick(u8, rnd, &.{ 0, 5, 255 }) else pick(u8, rnd, &.{ 2, 3, 4 });
+            try b.append(a, code);
+            if (code == 4) try putInt(a, &b, u16, pick(u16, rnd, &.{ 0, 1, 1, 2, 16384, 16385, 65535 }));
+            need += 1;
+        } else if (can_not and (r < 17 or need == 1)) {
+            try b.appendSlice(a, &.{ 2, 1 });
+        } else {
+            try b.append(a, if (rnd.uintLessThan(u8, 40) == 0) 3 else 1);
+            try b.append(a, if (rnd.uintLessThan(u8, 20) == 0) pick(u8, rnd, &.{ 16, 255 }) else rnd.uintAtMost(u8, 15));
+            try b.append(a, if (rnd.uintLessThan(u8, 20) == 0) pick(u8, rnd, &.{ 2, 255 }) else rnd.uintAtMost(u8, 1));
+            try tsWord(a, rnd, &b, pgtypes.textsearch.max_query_word);
+            need -|= 1;
+        }
+    }
+    return b.toOwnedSlice(a);
 }
 
 fn putInt(a: std.mem.Allocator, b: *std.ArrayList(u8), comptime T: type, v: T) !void {
