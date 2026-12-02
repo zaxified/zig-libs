@@ -42,8 +42,19 @@ Three layers:
   tuple into `pg.conn.Args` with OIDs from the Zig types, `bindFor` a tuple for a prepared
   statement's parameter types, and `resultFormats(columns)` that asks for binary where a codec
   exists (text for anyarray, whose element type only the data names). Text stays the default (pg's decision D4); binary is the caller's opt-in.
+- **Caller codecs** (`map.zig`): a caller's struct, union or enum type that declares
+  `pgDecode(gpa, type_oid, format, bytes)` and/or `pgEncode(self, writer, type_oid, format)` carries
+  its own wire form for any type OID, a codec here or not (the shape of rust-postgres `FromSql` /
+  `ToSql`, as comptime declarations): `scan`/`column`/`as` hand it the column's bytes (an array item
+  or composite attribute already decoded, re-encoded in its format), `bind`/`bindFor` write it.
+  `pg_oid` names the type `bind` sends it as, `pg_binary = true` makes it binary both ways, and
+  `resultFormatsFor(T, …)` asks for the format each field's codec reads. Inside an array parameter a
+  caller codec writes text and the array goes as text.
 
-What a reader might expect and will not find: a codec for a base type of an extension other than
+What a reader might expect and will not find: a run-time codec table keyed by OID (pgx `Codec`,
+node-postgres `setTypeParser`): `decode` and `Value` have a fixed set of types, and a caller's codec
+is a Zig type with `pgDecode`/`pgEncode`, chosen at compile time by the field or parameter it is in
+(a `Value` would need an opaque payload and a vtable for what a comptime type already says); a codec for a base type of an extension other than
 the six above (PostGIS, isn, seg, …: its text passes through, `supports` is false for it and what
 contains it); a check of the ltree types' syntax (their text passes through, as json's does); a
 user-defined range with a canonical function (its text passes through: its rule is code this
@@ -373,8 +384,8 @@ drop the bound, sqlx refuses it); refusals instead of silent narrowing (float8 i
 sub-microsecond time, a time of day into a date). Among Zig clients pg.zig and qail-zig have no
 geometric, range, multirange, composite, enum or domain types and no catalog loading.
 
-**Where we are behind:** a codec the caller registers for any OID (all 7 non-Zig projects); a per-column result format the caller picks beyond `resultFormats` (pgx,
-Npgsql); derives that declare a composite or enum in code without the catalog (rust-postgres, sqlx,
+**Where we are behind:** a codec registered per OID for the untyped `Value` path (pgx, node-postgres,
+psycopg, asyncpg: here a caller codec is a Zig type, used by the typed mapping only); derives that declare a composite or enum in code without the catalog (rust-postgres, sqlx,
 Npgsql) — here a Zig struct or enum maps onto the catalog type at `scan`/`as` time instead.
 
 ## What is deliberately not done
@@ -404,9 +415,10 @@ The P3 plan, in order (each step closes with the live oracle at 0 differences):
   dimensions, a length past i32) still indexes or casts unchecked. Make them total or a checked
   `@panic` with a message, then record `panic <date>` on the Hardening line.
 - **Survey 2026-12-02, missing and it matters** (ranked; P3.h works through them):
-  1. A caller-registered codec for an OID (decode/encode/format callbacks in the `Registry`): every
-     non-Zig client has one, and it is how an extension type gets a codec without this module
-     knowing it. Moderate.
+  1. ~~A caller-registered codec~~ — done 2026-12-02 (P3.h3) as caller codecs on a Zig type
+     (`pgDecode`/`pgEncode`, `pg_oid`, `pg_binary`, `resultFormatsFor`) rather than callbacks in
+     the `Registry`: the typed mapping is where a caller's type meets a column, and a comptime
+     declaration needs no vtable or opaque `Value` payload.
   2. ~~hstore and ltree~~ — done 2026-12-02 (P3.h2, `extension.zig`, with lquery, ltxtquery, cube
      and citext; named built-ins resolved through `Registry.load`).
   3. ~~tsvector and tsquery binary codecs~~ — done 2026-12-02 (P3.h1, `textsearch.zig`).

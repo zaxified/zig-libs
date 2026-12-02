@@ -38,7 +38,31 @@
 //!
 //! **Result formats.** `resultFormats` asks for binary for each column with
 //! a codec here, text for the rest: the opt-in `pg` leaves to the caller
-//! (its default stays text).
+//! (its default stays text). `resultFormatsFor(T, …)` does the same for the
+//! columns `scan(T, …)` fills, with a caller codec's own choice.
+//!
+//! **Caller codecs.** A struct, union or enum type of the caller's carries
+//! its own wire form by declaring (the shape of rust-postgres's `FromSql` /
+//! `ToSql`, as comptime declarations; there is no run-time codec table):
+//!
+//!   - `pub fn pgDecode(gpa: Allocator, type_oid: u32, format: Format, bytes: []const u8) ScanError!Self`:
+//!     a column, array element or composite attribute of the type is handed
+//!     over as it came (`type_oid` with a domain resolved through the
+//!     registry), bypassing `Value` and so for any type, a codec here or not.
+//!     An element or attribute already decoded (an array of a type with a
+//!     codec) comes back re-encoded in the hook's format; one that came as
+//!     text of a type with no codec, as that text. Refusing a type or format
+//!     is the hook's (`error.TypeMismatch`);
+//!   - `pub fn pgEncode(self: Self, w: *std.Io.Writer, type_oid: u32, format: Format) EncodeError!void`:
+//!     writes the value as a parameter of `type_oid` (the statement's
+//!     parameter type, a domain resolved; in `bind` the type's `pg_oid`, else
+//!     0, which the server infers) in `format`;
+//!   - `pub const pg_oid: u32`: the type OID `bind` sends it as (a built-in
+//!     type; a user type's OID is the server's);
+//!   - `pub const pg_binary = true`: the hook reads and writes binary. A
+//!     parameter goes binary then (unless its OID is 0), and
+//!     `resultFormatsFor` asks for binary. Otherwise text both ways. Inside an
+//!     array parameter it is always text, and the whole array goes as text.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -97,25 +121,39 @@ pub fn scanValues(comptime T: type, gpa: Allocator, reg: ?*const Registry, colum
 /// One column's bytes (null: NULL) as `F`. The bytes are copied first, so
 /// nothing in the result points into the row.
 pub fn column(comptime F: type, gpa: Allocator, reg: ?*const Registry, type_oid: u32, format: Format, bytes: ?[]const u8) ScanError!F {
+    const C = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
+    if (comptime hasDecode(C)) {
+        const b = bytes orelse return if (C == F) error.UnexpectedNull else null;
+        const own = try gpa.dupe(u8, b);
+        return try C.pgDecode(gpa, baseOf(reg, type_oid) catch return error.TypeMismatch, format, own);
+    }
     const b = bytes orelse return as(F, gpa, reg, null);
     const own = try gpa.dupe(u8, b);
-    return as(F, gpa, reg, try value.decodeIn(gpa, reg, type_oid, format, own));
+    return asOf(F, gpa, reg, type_oid, try value.decodeIn(gpa, reg, type_oid, format, own));
 }
 
 /// Converts a decoded value (null: NULL) to `F` (the rules in the file's
 /// header). Slices of the result are the value's own: decode into `gpa`.
 pub fn as(comptime F: type, gpa: Allocator, reg: ?*const Registry, v: ?Value) ScanError!F {
+    return asOf(F, gpa, reg, 0, v);
+}
+
+/// `as` of a value of type `t` (0: as the value itself says), the type a
+/// caller codec is told.
+fn asOf(comptime F: type, gpa: Allocator, reg: ?*const Registry, t: u32, v: ?Value) ScanError!F {
     // Comptime-known conditions: only the branch taken is analysed.
     if (@typeInfo(F) == .optional) {
         const x = v orelse return null;
-        return try as(@typeInfo(F).optional.child, gpa, reg, x);
+        return try asOf(@typeInfo(F).optional.child, gpa, reg, t, x);
     } else {
-        return asValue(F, gpa, reg, v orelse return error.UnexpectedNull);
+        return asValue(F, gpa, reg, t, v orelse return error.UnexpectedNull);
     }
 }
 
-fn asValue(comptime F: type, gpa: Allocator, reg: ?*const Registry, x: Value) ScanError!F {
-    if (F == Value) {
+fn asValue(comptime F: type, gpa: Allocator, reg: ?*const Registry, t: u32, x: Value) ScanError!F {
+    if (comptime hasDecode(F)) {
+        return decodeHook(F, gpa, reg, t, x);
+    } else if (F == Value) {
         return x;
     } else if (F == decimal.Decimal) {
         return toDecimal(gpa, x);
@@ -158,7 +196,7 @@ fn asValue(comptime F: type, gpa: Allocator, reg: ?*const Registry, x: Value) Sc
             if (x != .array) return error.TypeMismatch;
             if (x.array.dims.len > 1) return error.TypeMismatch;
             const items = try gpa.alloc(p.child, x.array.items.len);
-            for (items, x.array.items) |*o, it| o.* = try as(p.child, gpa, reg, it);
+            for (items, x.array.items) |*o, it| o.* = try asOf(p.child, gpa, reg, x.array.elem, it);
             return items;
         },
         .@"struct" => |info| {
@@ -178,7 +216,7 @@ fn asValue(comptime F: type, gpa: Allocator, reg: ?*const Registry, x: Value) Sc
                 } else null else if (pos < rec.fields.len) pos else null;
                 if (k) |kk| {
                     if (kk >= rec.fields.len) return error.MissingColumn;
-                    @field(out, name) = try as(T, gpa, reg, rec.fields[kk].value);
+                    @field(out, name) = try asOf(T, gpa, reg, rec.fields[kk].type, rec.fields[kk].value);
                 } else if (fattrs.default_value_ptr) |ptr| {
                     @field(out, name) = @as(*const T, @ptrCast(@alignCast(ptr))).*;
                 } else return error.MissingColumn;
@@ -187,6 +225,51 @@ fn asValue(comptime F: type, gpa: Allocator, reg: ?*const Registry, x: Value) Sc
         },
         else => @compileError("pgtypes.as: no conversion to " ++ @typeName(F)),
     }
+}
+
+/// A caller type with a `pgDecode` hook (the file's header).
+fn hasDecode(comptime F: type) bool {
+    return switch (@typeInfo(F)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(F, "pgDecode"),
+        else => false,
+    };
+}
+
+/// A caller type with a `pgEncode` hook.
+fn hasEncode(comptime X: type) bool {
+    return switch (@typeInfo(X)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => @hasDecl(X, "pgEncode"),
+        else => false,
+    };
+}
+
+/// The format a caller codec reads and writes: binary when it says so.
+fn hookFormat(comptime X: type) Format {
+    if (@hasDecl(X, "pg_binary")) {
+        if (@TypeOf(X.pg_binary) != bool) @compileError(@typeName(X) ++ ".pg_binary must be a bool");
+        if (X.pg_binary) return .binary;
+    }
+    return .text;
+}
+
+/// The OID `bind` sends a caller type as.
+fn hookOid(comptime X: type) u32 {
+    return if (@hasDecl(X, "pg_oid")) X.pg_oid else 0;
+}
+
+/// A decoded value handed to a caller codec: a passed-through text as it
+/// is, anything else re-encoded in the hook's format.
+fn decodeHook(comptime F: type, gpa: Allocator, reg: ?*const Registry, t: u32, x: Value) ScanError!F {
+    const ty = baseOf(reg, if (t != 0) t else valueOid(x)) catch return error.TypeMismatch;
+    if (x == .text) return F.pgDecode(gpa, ty, .text, x.text);
+    const f = hookFormat(F);
+    var aw: Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    (switch (f) {
+        .binary => value.encodeBinary(&aw.writer, x),
+        .text => value.formatText(&aw.writer, x),
+    }) catch return error.OutOfMemory;
+    return F.pgDecode(gpa, ty, f, try aw.toOwnedSlice());
 }
 
 /// The `Value` tag whose payload is `F`, for the module's own struct
@@ -287,6 +370,10 @@ pub const BindError = Allocator.Error || error{
     /// More or fewer values than the statement has parameters.
     WrongCount,
 };
+
+/// What a caller's `pgEncode` returns: a `BindError`, or the writer's
+/// failure (only memory, as `bind` gives it a growing buffer).
+pub const EncodeError = BindError || Writer.Error;
 
 /// Encoded parameters; `args()` is a `pg.conn.Args` over them.
 pub const Bound = struct {
@@ -402,6 +489,18 @@ fn param(gpa: Allocator, reg: ?*const Registry, x: anytype, want: ?u32) BindErro
     switch (@typeInfo(X)) {
         .optional => return if (x) |y| param(gpa, reg, y, want) else .{ .type = want orelse 0, .format = .binary, .bytes = null },
         .null => return .{ .type = want orelse 0, .format = .binary, .bytes = null },
+        else => {},
+    }
+    if (comptime hasEncode(X)) {
+        const t = want orelse hookOid(X);
+        // Binary under OID 0 would be read as whatever type the server infers.
+        const f: Format = if (t == 0) .text else hookFormat(X);
+        var aw: Writer.Allocating = .init(gpa);
+        errdefer aw.deinit();
+        try encodeHook(x, &aw.writer, try baseOf(reg, t), f);
+        return .{ .type = t, .format = f, .bytes = try aw.toOwnedSlice() };
+    }
+    switch (@typeInfo(X)) {
         .@"enum", .enum_literal => return .{ .type = want orelse 0, .format = .text, .bytes = try gpa.dupe(u8, @tagName(x)) },
         else => {},
     }
@@ -418,12 +517,30 @@ fn param(gpa: Allocator, reg: ?*const Registry, x: anytype, want: ?u32) BindErro
     // as whatever type it infers. A type this module has no codec for goes
     // as its text form too, under its own OID.
     const t = want orelse valueOid(v);
-    if (t == 0 or v == .text or !value.supportsIn(reg, t)) {
+    // A caller codec's items are text: the array is too.
+    if (t == 0 or v == .text or (comptime hasHookItem(X)) or !value.supportsIn(reg, t)) {
         value.formatText(&aw.writer, v) catch return error.OutOfMemory;
         return .{ .type = if (want) |w| w else if (t == 0 or v == .text) 0 else t, .format = .text, .bytes = try aw.toOwnedSlice() };
     }
     value.encodeBinary(&aw.writer, v) catch return error.OutOfMemory;
     return .{ .type = t, .format = .binary, .bytes = try aw.toOwnedSlice() };
+}
+
+fn encodeHook(x: anytype, w: *Writer, t: u32, f: Format) BindError!void {
+    x.pgEncode(w, t, f) catch |e| return switch (e) {
+        // The only writer here is a growing buffer.
+        error.WriteFailed => error.OutOfMemory,
+        else => |b| b,
+    };
+}
+
+/// A slice (of slices…) whose items have a `pgEncode` hook.
+fn hasHookItem(comptime X: type) bool {
+    return switch (@typeInfo(X)) {
+        .pointer => |p| p.size == .slice and (hasEncode(p.child) or hasHookItem(p.child)),
+        .optional => |o| hasEncode(o.child) or hasHookItem(o.child),
+        else => false,
+    };
 }
 
 fn isString(comptime X: type) bool {
@@ -565,7 +682,13 @@ fn toValue(gpa: Allocator, reg: ?*const Registry, x: anytype, want: ?u32) BindEr
     const X = @TypeOf(x);
     // A domain parameter converts as its base type.
     const w: ?u32 = if (want) |t| try baseOf(reg, t) else null;
-    if (X == Value) {
+    if (comptime hasEncode(X)) {
+        // An array item: its text, which the array's text form carries.
+        var aw: Writer.Allocating = .init(gpa);
+        errdefer aw.deinit();
+        try encodeHook(x, &aw.writer, w orelse hookOid(X), .text);
+        return .{ .text = try aw.toOwnedSlice() };
+    } else if (X == Value) {
         if (w) |t| if (!compatible(reg, x, t)) return error.TypeMismatch;
         return x;
     } else if (comptime isString(X)) {
@@ -684,6 +807,7 @@ fn intOid(comptime X: type, x: X) u32 {
 fn elemOid(comptime E: type) u32 {
     const T = if (@typeInfo(E) == .optional) @typeInfo(E).optional.child else E;
     if (comptime isString(T)) return oid.text;
+    if (comptime hasEncode(T)) return hookOid(T);
     return switch (@typeInfo(T)) {
         .bool => oid.bool,
         .int => intOid(T, 0),
@@ -700,8 +824,30 @@ fn elemOid(comptime E: type) u32 {
 /// known (`Statement.columns()`).
 pub fn resultFormats(gpa: Allocator, reg: ?*const Registry, columns: []const pg.query.Field) Allocator.Error![]Format {
     const out = try gpa.alloc(Format, columns.len);
+    for (out, columns) |*f, c| f.* = genericFormat(reg, c.type_oid);
+    return out;
+}
+
+fn genericFormat(reg: ?*const Registry, t: u32) Format {
     // anyarray: its element type may lack a codec, known only from the data.
-    for (out, columns) |*f, c| f.* = if (value.supportsIn(reg, c.type_oid) and c.type_oid != oid.anyarray and c.type_oid != oid.anycompatiblearray) .binary else .text;
+    return if (value.supportsIn(reg, t) and t != oid.anyarray and t != oid.anycompatiblearray) .binary else .text;
+}
+
+/// `resultFormats` for the columns `scan(T, …)` fills: a column whose field
+/// has a caller codec (`?` around it or not) in that codec's format, the
+/// rest as `resultFormats` would.
+pub fn resultFormatsFor(comptime T: type, gpa: Allocator, reg: ?*const Registry, columns: []const pg.query.Field) Allocator.Error![]Format {
+    const out = try gpa.alloc(Format, columns.len);
+    for (out, columns) |*f, c| {
+        f.* = genericFormat(reg, c.type_oid);
+        const info = @typeInfo(T).@"struct";
+        inline for (info.field_names, info.field_types) |name, F| {
+            const C = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
+            if (comptime hasDecode(C)) {
+                if (std.mem.eql(u8, c.name, name)) f.* = hookFormat(C);
+            }
+        }
+    }
     return out;
 }
 
@@ -1045,4 +1191,124 @@ test "resultFormats: binary where a codec exists" {
     const f = try resultFormats(testing.allocator, null, &cols);
     defer testing.allocator.free(f);
     try testing.expectEqualSlices(Format, &.{ .binary, .text, .binary }, f);
+}
+
+/// A caller codec in binary, over the built-in point (its own struct, not
+/// the module's `geometric.Point`).
+const HookPt = struct {
+    x: f64,
+    y: f64,
+    pub const pg_oid = oid.point;
+    pub const pg_binary = true;
+
+    pub fn pgDecode(_: Allocator, type_oid: u32, format: Format, bytes: []const u8) ScanError!HookPt {
+        if (type_oid != oid.point) return error.TypeMismatch;
+        if (format == .text) {
+            var it = std.mem.tokenizeAny(u8, bytes, "(,)");
+            const x = std.fmt.parseFloat(f64, it.next() orelse return error.InvalidText) catch return error.InvalidText;
+            const y = std.fmt.parseFloat(f64, it.next() orelse return error.InvalidText) catch return error.InvalidText;
+            return .{ .x = x, .y = y };
+        }
+        if (bytes.len != 16) return error.InvalidBinary;
+        return .{ .x = @bitCast(std.mem.readInt(u64, bytes[0..8], .big)), .y = @bitCast(std.mem.readInt(u64, bytes[8..16], .big)) };
+    }
+
+    pub fn pgEncode(self: HookPt, w: *Writer, type_oid: u32, format: Format) EncodeError!void {
+        if (type_oid != oid.point and type_oid != 0) return error.TypeMismatch;
+        switch (format) {
+            .text => try w.print("({d},{d})", .{ self.x, self.y }),
+            .binary => {
+                try w.writeInt(u64, @bitCast(self.x), .big);
+                try w.writeInt(u64, @bitCast(self.y), .big);
+            },
+        }
+    }
+};
+
+/// A caller codec in text, for a type with no codec here (aclitem).
+const HookAcl = struct {
+    text: []const u8,
+
+    pub fn pgDecode(gpa: Allocator, type_oid: u32, format: Format, bytes: []const u8) ScanError!HookAcl {
+        if (type_oid != oid.aclitem or format != .text) return error.TypeMismatch;
+        return .{ .text = try gpa.dupe(u8, bytes) };
+    }
+
+    pub fn pgEncode(self: HookAcl, w: *Writer, type_oid: u32, format: Format) EncodeError!void {
+        if (type_oid != oid.aclitem and type_oid != 0) return error.TypeMismatch;
+        std.debug.assert(format == .text);
+        try w.writeAll(self.text);
+    }
+};
+
+test "scan: caller codecs for a column, NULL, array items and a domain" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var reg: Registry = .init(testing.allocator);
+    defer reg.deinit();
+    try reg.add(.{ .oid = 70020, .name = "spot", .kind = .{ .domain = oid.point } });
+    const Row = struct { p: HookPt, q: ?HookPt, ps: []const HookPt, acl: HookAcl, acls: []const ?HookAcl, d: HookPt, t: []const HookPt };
+    const cols = [_]pg.query.Field{
+        field("p", oid.point, .binary),
+        field("q", oid.point, .binary),
+        field("ps", oid._point, .binary),
+        field("acl", oid.aclitem, .text),
+        field("acls", oid._aclitem, .text),
+        field("d", 70020, .binary),
+        field("t", oid._point, .text),
+    };
+    var pt: [16]u8 = undefined;
+    std.mem.writeInt(u64, pt[0..8], @bitCast(@as(f64, 1.5)), .big);
+    std.mem.writeInt(u64, pt[8..16], @bitCast(@as(f64, -2)), .big);
+    // _point in binary: 1 dimension, no NULL, element point, 2 items.
+    var arr: Writer.Allocating = .init(a);
+    try value.encodeBinary(&arr.writer, .{ .array = .{ .elem = oid.point, .dims = &.{.{ .len = 2, .lower = 1 }}, .items = &.{ .{ .point = .{ .x = 3, .y = 4 } }, .{ .point = .{ .x = 5, .y = 6 } } } } });
+    const vals = [_]?[]const u8{ &pt, null, arr.written(), "a=r/b", "{a=r/b,NULL}", &pt, "{\"(7,8)\"}" };
+    const r = try scanValues(Row, a, &reg, &cols, &vals);
+    try testing.expectEqual(HookPt{ .x = 1.5, .y = -2 }, r.p);
+    try testing.expectEqual(@as(?HookPt, null), r.q);
+    try testing.expectEqualSlices(HookPt, &.{ .{ .x = 3, .y = 4 }, .{ .x = 5, .y = 6 } }, r.ps);
+    try testing.expectEqualStrings("a=r/b", r.acl.text);
+    try testing.expectEqualStrings("a=r/b", r.acls[0].?.text);
+    try testing.expect(r.acls[1] == null);
+    // A domain over point: the hook is told the base type.
+    try testing.expectEqual(HookPt{ .x = 1.5, .y = -2 }, r.d);
+    try testing.expectEqualSlices(HookPt, &.{.{ .x = 7, .y = 8 }}, r.t);
+    // NULL into a hook type that is not optional; the hook's own refusal.
+    try testing.expectError(error.UnexpectedNull, column(HookPt, a, null, oid.point, .binary, null));
+    try testing.expectError(error.TypeMismatch, column(HookPt, a, null, oid.int4, .binary, "\x00\x00\x00\x01"));
+    try testing.expectError(error.TypeMismatch, column(HookAcl, a, null, oid.aclitem, .binary, "x"));
+
+    const f = try resultFormatsFor(Row, a, &reg, &cols);
+    try testing.expectEqualSlices(Format, &.{ .binary, .binary, .binary, .text, .text, .binary, .binary }, f);
+    const g = try resultFormatsFor(struct { p: HookAcl, q: i32 }, a, &reg, &.{ field("p", oid.point, .text), field("q", oid.int4, .text), field("x", oid.aclitem, .text) });
+    try testing.expectEqualSlices(Format, &.{ .text, .binary, .text }, g);
+}
+
+test "bind and bindFor: caller codecs as parameters" {
+    const gpa = testing.allocator;
+    const p: HookPt = .{ .x = 1.5, .y = -2 };
+    const acl: HookAcl = .{ .text = "a=r/b" };
+    var b = try bind(gpa, .{ p, acl, @as([]const HookPt, &.{ p, .{ .x = 0, .y = 1 } }), @as(?HookPt, null) });
+    defer b.deinit(gpa);
+    try testing.expectEqualSlices(u32, &.{ oid.point, 0, oid._point, 0 }, b.types);
+    try testing.expectEqualSlices(Format, &.{ .binary, .text, .text, .binary }, b.formats);
+    try testing.expectEqual(@as(usize, 16), b.values[0].?.len);
+    try testing.expectEqualStrings("a=r/b", b.values[1].?);
+    // The items' text, quoted as array elements.
+    try testing.expectEqualStrings("{\"(1.5,-2)\",\"(0,1)\"}", b.values[2].?);
+    try testing.expect(b.values[3] == null);
+
+    var reg: Registry = .init(gpa);
+    defer reg.deinit();
+    try reg.add(.{ .oid = 70020, .name = "spot", .kind = .{ .domain = oid.point } });
+    var f = try bindForIn(gpa, &reg, &.{ 70020, oid.aclitem, oid._aclitem }, .{ p, acl, @as([]const HookAcl, &.{acl}) });
+    defer f.deinit(gpa);
+    try testing.expectEqualSlices(Format, &.{ .binary, .text, .text }, f.formats);
+    try testing.expectEqualSlices(u8, b.values[0].?, f.values[0].?);
+    try testing.expectEqualStrings("{a=r/b}", f.values[2].?);
+    // The hook refuses a parameter type it does not write.
+    try testing.expectError(error.TypeMismatch, bindFor(gpa, &.{oid.int4}, .{p}));
+    try testing.expectError(error.TypeMismatch, bindFor(gpa, &.{oid._int4}, .{@as([]const HookPt, &.{p})}));
 }

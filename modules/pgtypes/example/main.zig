@@ -105,7 +105,10 @@ pub fn main() !void {
     must(params.types[0] == pgtypes.oid.int4 and params.formats[1] == .text and params.values[2] == null, @src());
     _ = params.args(); // a `pg.conn.Args` for `Conn.query`
 
-    // A type without a codec yet.
-    must(pgtypes.decode(a, pgtypes.oid.tsvector, .binary, "") == error.UnsupportedType, @src());
+    // A type without a codec (aclitem): its text passes through, its binary
+    // form is refused. A caller type can still carry it, with `pgDecode` /
+    // `pgEncode` (`map.zig`'s header).
+    must(std.mem.eql(u8, (try pgtypes.decode(a, pgtypes.oid.aclitem, .text, "=r/postgres")).text, "=r/postgres"), @src());
+    must(pgtypes.decode(a, pgtypes.oid.aclitem, .binary, "") == error.UnsupportedType, @src());
     std.debug.print("pgtypes example: ok\n", .{});
 }

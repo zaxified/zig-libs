@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — P3.h3: caller codecs. A caller's type declaring `pgDecode` / `pgEncode` (and
+  optionally `pg_oid`, `pg_binary`) is decoded and encoded by them in `scan`, `column`, `as`,
+  `bind`, `bindFor`, `bindForIn` for any type OID, array items and composite attributes included
+  (an item already decoded is re-encoded in the codec's format; inside an array parameter the
+  codec writes text). New `map.EncodeError`, `resultFormatsFor(T, …)` (the format each field's
+  codec reads). The example no longer calls tsvector a type without a codec (aclitem now).
+  Live oracle: mapping 9 (point binary, aclitem text, their arrays), 0 differ.
+
 - **2026-12-02** — P3.h2: contrib extension types (`extension.zig`): hstore and cube (binary and
   text both ways, the server's normalisation), ltree/lquery/ltxtquery (version byte and text),
   citext (`.text`). `Registry.Kind.extension`; `Registry.load` takes such a base type by its name

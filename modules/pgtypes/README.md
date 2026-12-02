@@ -11,7 +11,8 @@ the built-in ranges and multiranges, with a dynamic `Value` chosen by a column's
 text, every other type passes through as its text; SPEC.md's coverage ledger lists each); tsvector/tsquery; user-defined enums, composites, domains and
 their arrays and ranges, and the contrib types hstore, ltree, lquery, ltxtquery, cube and citext,
 through a `Registry` loaded from the server's catalog; rows scanned into
-structs and Zig values bound as parameters (`scan`, `bind`, `bindFor`, `bindForIn`, `resultFormats`). Planned
+structs and Zig values bound as parameters (`scan`, `bind`, `bindFor`, `bindForIn`, `resultFormats`), and a
+caller's own type with `pgDecode`/`pgEncode` for any type OID. Planned
 (SPEC.md, Backlog): the release gates.
 
 **Model after:** the PostgreSQL 19.0 server's send/receive and output functions, observed as a

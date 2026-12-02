@@ -884,8 +884,76 @@ fn mappingStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, reg: *const pgtypes.Reg
             std.debug.print("FAIL: mapping: extension parameters gave {s} / {s} / {any} (formats {any}, sent {any})\n", .{ hw.written(), cw.written(), got, formats, b.formats });
         }
     }
+    {
+        // Caller codecs: a binary one over point, a text one over aclitem
+        // (no codec here); bound, then scanned back in the formats
+        // `resultFormatsFor` picks.
+        var st = try c.prepare("SELECT $1::point AS p, $2::aclitem AS acl, $3::point[] AS ps, $4::aclitem[] AS acls", .{});
+        defer st.deinit();
+        defer st.close(.{}) catch {};
+        const p: HookPt = .{ .x = 1.5, .y = -0.25 };
+        const acl: HookAcl = .{ .text = "=r/postgres" };
+        var b = try pgtypes.bindFor(gpa, st.paramTypes(), .{ p, acl, @as([]const HookPt, &.{ p, .{ .x = 3, .y = 4 } }), @as([]const HookAcl, &.{acl}) });
+        defer b.deinit(gpa);
+        const S = struct { p: HookPt, acl: HookAcl, ps: []const HookPt, acls: []const HookAcl };
+        const formats = try pgtypes.resultFormatsFor(S, a, reg, st.columns());
+        var args = b.args();
+        args.result_formats = formats;
+        var rows = try st.query(args);
+        defer rows.deinit();
+        const row = (try rows.next()) orelse return error.NoRow;
+        const got = try pgtypes.scan(S, a, reg, rows.columns(), row);
+        while (try rows.next()) |_| {}
+        n += 1;
+        const ok = std.meta.eql(got.p, p) and std.mem.eql(u8, got.acl.text, acl.text) and got.ps.len == 2 and std.meta.eql(got.ps[1], HookPt{ .x = 3, .y = 4 }) and
+            got.acls.len == 1 and std.mem.eql(u8, got.acls[0].text, acl.text);
+        if (!ok or b.formats[0] != .binary or b.formats[1] != .text or formats[0] != .binary or formats[1] != .text) {
+            bad += 1;
+            std.debug.print("FAIL: mapping: caller codecs gave {any} (formats {any}, sent {any})\n", .{ got, formats, b.formats });
+        }
+    }
     return .{ n, bad };
 }
+
+/// A caller codec over point, binary both ways.
+const HookPt = struct {
+    x: f64,
+    y: f64,
+    pub const pg_oid = pgtypes.oid.point;
+    pub const pg_binary = true;
+
+    pub fn pgDecode(_: std.mem.Allocator, type_oid: u32, format: pgtypes.Format, bytes: []const u8) pgtypes.map.ScanError!HookPt {
+        if (type_oid != pgtypes.oid.point or format != .binary) return error.TypeMismatch;
+        if (bytes.len != 16) return error.InvalidBinary;
+        return .{ .x = @bitCast(std.mem.readInt(u64, bytes[0..8], .big)), .y = @bitCast(std.mem.readInt(u64, bytes[8..16], .big)) };
+    }
+
+    pub fn pgEncode(self: HookPt, w: *std.Io.Writer, type_oid: u32, format: pgtypes.Format) pgtypes.map.EncodeError!void {
+        if (type_oid != pgtypes.oid.point) return error.TypeMismatch;
+        switch (format) {
+            .text => try w.print("({d},{d})", .{ self.x, self.y }),
+            .binary => {
+                try w.writeInt(u64, @bitCast(self.x), .big);
+                try w.writeInt(u64, @bitCast(self.y), .big);
+            },
+        }
+    }
+};
+
+/// A caller codec over aclitem, which has no codec in the module: text.
+const HookAcl = struct {
+    text: []const u8,
+
+    pub fn pgDecode(gpa: std.mem.Allocator, type_oid: u32, format: pgtypes.Format, bytes: []const u8) pgtypes.map.ScanError!HookAcl {
+        if (type_oid != pgtypes.oid.aclitem or format != .text) return error.TypeMismatch;
+        return .{ .text = try gpa.dupe(u8, bytes) };
+    }
+
+    pub fn pgEncode(self: HookAcl, w: *std.Io.Writer, type_oid: u32, _: pgtypes.Format) pgtypes.map.EncodeError!void {
+        if (type_oid != pgtypes.oid.aclitem) return error.TypeMismatch;
+        try w.writeAll(self.text);
+    }
+};
 
 // ── receive ────────────────────────────────────────────────────────────────
 

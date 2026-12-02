@@ -74,6 +74,7 @@ pub const bind = map.bind;
 pub const bindFor = map.bindFor;
 pub const bindForIn = map.bindForIn;
 pub const resultFormats = map.resultFormats;
+pub const resultFormatsFor = map.resultFormatsFor;
 
 /// Transcripts recorded from the live server, replayed with no server.
 const replay = @import("replay_test.zig");
