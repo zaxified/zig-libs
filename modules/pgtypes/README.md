@@ -4,10 +4,11 @@ PostgreSQL data types for [`pg`](../pg): the binary and text wire forms of the b
 decoded into Zig values and encoded from them.
 
 **Status: in development** (a new module, not an extraction). So far: the type catalog of the
-pinned server, and codecs for bool, the integers, the OID family, the floats, the character types,
-`"char"`, bytea and uuid, with a dynamic `Value` chosen by a column's type OID. Planned (SPEC.md,
-Backlog): numeric, time, network, geometric and bit-string types, arrays, ranges, composites, and
-mapping rows into structs and Zig values into parameters.
+pinned server, and codecs for bool, the integers, the OID family, the floats, numeric, money, the
+character types, `"char"`, bytea, uuid, bit strings, json/jsonb/jsonpath/xml, pg_lsn, tid, the
+network and the geometric types, with a dynamic `Value` chosen by a column's type OID. Planned
+(SPEC.md, Backlog): the time types, arrays, ranges, composites, and mapping rows into structs and
+Zig values into parameters.
 
 **Model after:** the PostgreSQL 19.0 server's send/receive and output functions, observed as a
 black box (`tools/interop.zig`); the API shape after pgx `pgtype` and rust-postgres

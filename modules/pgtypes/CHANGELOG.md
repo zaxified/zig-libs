@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — P3.b: numeric (exact `Numeric` wire form, the server's text and normalisation),
+  money (binary only), bit/varbit, json/jsonb/jsonpath/xml, pg_lsn, tid, inet/cidr (`netaddr`),
+  macaddr/macaddr8, and the geometric types (point, line, lseg, box, path, polygon, circle);
+  `textIsServers`. Receive rules taken from the live differential: macaddr8 widens 6 bytes to
+  EUI-64, a line with A = B = 0 (within 1e-6) and a negative circle radius are refused, box corners
+  are reordered, paths and polygons need a point, an IPv4-compatible IPv6 address is written
+  `::a.b.c.d`. Oracle: 209 values and 1400 receive inputs, 0 differ.
 - **2026-12-02** — New module: PostgreSQL data types for `pg`. The pinned server's type catalog
   (`catalog`, `oid.<name>`), codecs for bool, int2/4/8, the OID family (oid, xid, cid, oid8, xid8,
   the reg* types), float4/8 (the server's shortest round-trip text), the character types, `"char"`,

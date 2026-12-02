@@ -395,6 +395,142 @@ fn lowerHex(c: u8) ?u8 {
     };
 }
 
+fn upperHexValue(s: []const u8, comptime T: type) ?T {
+    if (s.len == 0 or s.len > @sizeOf(T) * 2) return null;
+    var v: T = 0;
+    for (s) |c| {
+        const d: T = switch (c) {
+            '0'...'9' => c - '0',
+            'A'...'F' => c - 'A' + 10,
+            else => return null,
+        };
+        v = v << 4 | d;
+    }
+    return v;
+}
+
+/// pg_lsn: a u64 WAL position; text `%X/%08X` (upper-case hex, the high
+/// half without leading zeros, the low half eight digits).
+pub const pg_lsn = struct {
+    pub const decodeBinary = oid8.decodeBinary;
+    pub const encodeBinary = oid8.encodeBinary;
+
+    pub fn decodeText(s: []const u8) Error!u64 {
+        const slash = std.mem.indexOfScalar(u8, s, '/') orelse return error.InvalidText;
+        const hi_s = s[0..slash];
+        const lo_s = s[slash + 1 ..];
+        if (lo_s.len != 8 or (hi_s.len > 1 and hi_s[0] == '0')) return error.InvalidText;
+        const hi = upperHexValue(hi_s, u32) orelse return error.InvalidText;
+        const lo = upperHexValue(lo_s, u32) orelse return error.InvalidText;
+        return @as(u64, hi) << 32 | lo;
+    }
+
+    pub fn formatText(w: *Writer, v: u64) Writer.Error!void {
+        try w.print("{X}/{X:0>8}", .{ v >> 32, v & 0xffff_ffff });
+    }
+};
+
+/// tid: a tuple's block (u32) and offset (u16); text `(block,offset)`.
+pub const Tid = struct { block: u32, offset: u16 };
+
+pub const tid = struct {
+    pub fn decodeBinary(b: []const u8) Error!Tid {
+        if (b.len != 6) return error.InvalidBinary;
+        return .{ .block = std.mem.readInt(u32, b[0..4], .big), .offset = std.mem.readInt(u16, b[4..6], .big) };
+    }
+
+    pub fn decodeText(s: []const u8) Error!Tid {
+        if (s.len < 5 or s[0] != '(' or s[s.len - 1] != ')') return error.InvalidText;
+        const comma = std.mem.indexOfScalar(u8, s, ',') orelse return error.InvalidText;
+        return .{
+            .block = parseDecimal(u32, s[1..comma]) orelse return error.InvalidText,
+            .offset = parseDecimal(u16, s[comma + 1 .. s.len - 1]) orelse return error.InvalidText,
+        };
+    }
+
+    pub fn encodeBinary(w: *Writer, v: Tid) Writer.Error!void {
+        var buf: [6]u8 = undefined;
+        std.mem.writeInt(u32, buf[0..4], v.block, .big);
+        std.mem.writeInt(u16, buf[4..6], v.offset, .big);
+        try w.writeAll(&buf);
+    }
+
+    pub fn formatText(w: *Writer, v: Tid) Writer.Error!void {
+        try w.print("({d},{d})", .{ v.block, v.offset });
+    }
+};
+
+/// bit and varbit: `len` bits, most significant first, in `ceil(len/8)`
+/// bytes. Binary: the bit count (i32), then the bytes; bits past `len` in
+/// the last byte are ignored (the server clears them), so `bytes` may carry
+/// them and the encoder and formatter mask them. Text: one `0`/`1` per bit.
+pub const Bits = struct {
+    len: u32,
+    bytes: []const u8,
+
+    pub fn bit(b: Bits, i: usize) bool {
+        return b.bytes[i / 8] & (@as(u8, 0x80) >> @intCast(i % 8)) != 0;
+    }
+};
+
+pub const bits = struct {
+    pub fn decodeBinary(b: []const u8) Error!Bits {
+        if (b.len < 4) return error.InvalidBinary;
+        const n = std.mem.readInt(i32, b[0..4], .big);
+        if (n < 0) return error.InvalidBinary;
+        const len: u32 = @intCast(n);
+        if (b.len - 4 != (@as(usize, len) + 7) / 8) return error.InvalidBinary;
+        return .{ .len = len, .bytes = b[4..] };
+    }
+
+    pub fn decodeText(gpa: Allocator, s: []const u8) (Error || Allocator.Error)!Bits {
+        if (s.len > std.math.maxInt(i32)) return error.InvalidText;
+        const out = try gpa.alloc(u8, (s.len + 7) / 8);
+        @memset(out, 0);
+        for (s, 0..) |c, i| switch (c) {
+            '0' => {},
+            '1' => out[i / 8] |= @as(u8, 0x80) >> @intCast(i % 8),
+            else => {
+                gpa.free(out);
+                return error.InvalidText;
+            },
+        };
+        return .{ .len = @intCast(s.len), .bytes = out };
+    }
+
+    pub fn encodeBinary(w: *Writer, v: Bits) Writer.Error!void {
+        var hdr: [4]u8 = undefined;
+        std.mem.writeInt(i32, &hdr, @intCast(v.len), .big);
+        try w.writeAll(&hdr);
+        const nbytes = (@as(usize, v.len) + 7) / 8;
+        if (nbytes == 0) return;
+        try w.writeAll(v.bytes[0 .. nbytes - 1]);
+        const pad: u3 = @intCast((8 - v.len % 8) % 8);
+        try w.writeByte(v.bytes[nbytes - 1] & (@as(u8, 0xff) << pad));
+    }
+
+    pub fn formatText(w: *Writer, v: Bits) Writer.Error!void {
+        for (0..v.len) |i| try w.writeByte(if (v.bit(i)) '1' else '0');
+    }
+};
+
+/// jsonb and jsonpath: binary is a version byte (1) and the text form; the
+/// text is the server's normalised output, passed through (the server
+/// validates what it receives; this module does not parse JSON).
+pub const versioned_text = struct {
+    pub const version: u8 = 1;
+
+    pub fn decodeBinary(b: []const u8) Error![]const u8 {
+        if (b.len < 1 or b[0] != version) return error.InvalidBinary;
+        return b[1..];
+    }
+
+    pub fn encodeBinary(w: *Writer, v: []const u8) Writer.Error!void {
+        try w.writeByte(version);
+        try w.writeAll(v);
+    }
+};
+
 // ── tests ───────────────────────────────────────────────────────────────────
 // The live oracle (tools/interop.zig) holds these codecs to the server; the
 // transcripts it records are replayed in value.zig. The tests here pin the

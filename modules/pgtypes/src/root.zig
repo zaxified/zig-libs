@@ -28,10 +28,13 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "the PostgreSQL 19.0 server's send/receive and output functions, observed as a black box; API shape after pgx pgtype and rust-postgres postgres-types",
-    .deps = .{"pg"}, // pg: the wire Format, and (planned) Rows/Args for the row mapping
+    .deps = .{ "pg", "netaddr" }, // pg: the wire Format, and (planned) Rows/Args for the row mapping; netaddr: inet/cidr addresses
 };
 
 pub const scalar = @import("scalar.zig");
+pub const numeric = @import("numeric.zig");
+pub const network = @import("network.zig");
+pub const geometric = @import("geometric.zig");
 pub const catalog = @import("gen/types.zig");
 /// The OID of each built-in type, by name (`oid.int4`, `oid._text`, …).
 pub const oid = catalog.oid;
@@ -45,12 +48,16 @@ pub const encodeBinary = value.encodeBinary;
 pub const formatText = value.formatText;
 pub const lookup = value.lookup;
 pub const isReg = value.isReg;
+pub const textIsServers = value.textIsServers;
 
 /// Transcripts recorded from the live server, replayed with no server.
 const replay = @import("replay_test.zig");
 
 test {
     _ = scalar;
+    _ = numeric;
+    _ = network;
+    _ = geometric;
     _ = value;
     _ = replay;
 }

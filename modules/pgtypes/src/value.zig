@@ -7,14 +7,17 @@ const std = @import("std");
 const Writer = std.Io.Writer;
 const Allocator = std.mem.Allocator;
 const scalar = @import("scalar.zig");
+const numeric = @import("numeric.zig");
+const network = @import("network.zig");
+const geometric = @import("geometric.zig");
 const catalog = @import("gen/types.zig");
 const oid = catalog.oid;
 
 pub const Format = @import("pg").wire.Format;
 
-/// A decoded value. Slices borrow the decoded bytes, except where the text
-/// form needs rewriting (bytea text): those come from the allocator given
-/// to `decode`. An arena per row or per result is the intended use.
+/// A decoded value. Slices borrow the decoded bytes, except where the form
+/// needs rewriting (bytea, bit and numeric text, path and polygon points):
+/// those come from the allocator given to `decode`. An arena per row or per result is the intended use.
 pub const Value = union(enum) {
     bool: bool,
     int2: i16,
@@ -33,6 +36,28 @@ pub const Value = union(enum) {
     char: u8,
     bytea: []const u8,
     uuid: [16]u8,
+    numeric: numeric.Numeric,
+    /// money: the locale's smallest unit (binary only, `textIsServers`).
+    money: i64,
+    /// bit, varbit.
+    bits: scalar.Bits,
+    /// json and xml are `.text` (their binary form is their text); jsonb
+    /// and jsonpath have a version byte in binary.
+    jsonb: []const u8,
+    jsonpath: []const u8,
+    pg_lsn: u64,
+    tid: scalar.Tid,
+    /// inet, cidr.
+    inet: network.Inet,
+    macaddr: [6]u8,
+    macaddr8: [8]u8,
+    point: geometric.Point,
+    line: geometric.Line,
+    lseg: geometric.Lseg,
+    box: geometric.Box,
+    path: geometric.Path,
+    polygon: geometric.Polygon,
+    circle: geometric.Circle,
 };
 
 pub const DecodeError = scalar.Error || Allocator.Error || error{
@@ -48,6 +73,13 @@ pub fn isReg(t: u32) bool {
         oid.regproc, oid.regprocedure, oid.regoper, oid.regoperator, oid.regclass, oid.regtype, oid.regconfig, oid.regdictionary, oid.regnamespace, oid.regrole, oid.regcollation, oid.regdatabase => true,
         else => false,
     };
+}
+
+/// False for the types whose text output is not a function of the value
+/// alone: the reg* types (a name from the catalog) and money (the locale).
+/// `formatText` of such a value is a stable rendering, not the server's.
+pub fn textIsServers(t: u32) bool {
+    return !isReg(t) and t != oid.money;
 }
 
 /// Decodes one non-NULL value of type `type_oid` in `format`.
@@ -68,6 +100,25 @@ pub fn decode(gpa: Allocator, type_oid: u32, format: Format, bytes: []const u8) 
         oid.char => .{ .char = if (bin) try scalar.char.decodeBinary(bytes) else try scalar.char.decodeText(bytes) },
         oid.bytea => .{ .bytea = if (bin) try scalar.bytea.decodeBinary(bytes) else try scalar.bytea.decodeText(gpa, bytes) },
         oid.uuid => .{ .uuid = if (bin) try scalar.uuid.decodeBinary(bytes) else try scalar.uuid.decodeText(bytes) },
+        oid.numeric => .{ .numeric = if (bin) try numeric.numeric.decodeBinary(bytes) else try numeric.numeric.decodeText(gpa, bytes) },
+        oid.money => if (bin) .{ .money = try numeric.money.decodeBinary(bytes) } else error.UnsupportedType,
+        oid.bit, oid.varbit => .{ .bits = if (bin) try scalar.bits.decodeBinary(bytes) else try scalar.bits.decodeText(gpa, bytes) },
+        oid.json, oid.xml => .{ .text = bytes },
+        oid.jsonb => .{ .jsonb = if (bin) try scalar.versioned_text.decodeBinary(bytes) else bytes },
+        oid.jsonpath => .{ .jsonpath = if (bin) try scalar.versioned_text.decodeBinary(bytes) else bytes },
+        oid.pg_lsn => .{ .pg_lsn = if (bin) try scalar.pg_lsn.decodeBinary(bytes) else try scalar.pg_lsn.decodeText(bytes) },
+        oid.tid => .{ .tid = if (bin) try scalar.tid.decodeBinary(bytes) else try scalar.tid.decodeText(bytes) },
+        oid.inet => .{ .inet = if (bin) try network.inet.decodeBinary(bytes) else try network.inet.decodeText(bytes) },
+        oid.cidr => .{ .inet = if (bin) try network.cidr.decodeBinary(bytes) else try network.cidr.decodeText(bytes) },
+        oid.macaddr => .{ .macaddr = if (bin) try network.macaddr.decodeBinary(bytes) else try network.macaddr.decodeText(bytes) },
+        oid.macaddr8 => .{ .macaddr8 = if (bin) try network.macaddr8.decodeBinary(bytes) else try network.macaddr8.decodeText(bytes) },
+        oid.point => .{ .point = if (bin) try geometric.point.decodeBinary(bytes) else try geometric.point.decodeText(bytes) },
+        oid.line => .{ .line = if (bin) try geometric.line.decodeBinary(bytes) else try geometric.line.decodeText(bytes) },
+        oid.lseg => .{ .lseg = if (bin) try geometric.lseg.decodeBinary(bytes) else try geometric.lseg.decodeText(bytes) },
+        oid.box => .{ .box = if (bin) try geometric.box.decodeBinary(bytes) else try geometric.box.decodeText(bytes) },
+        oid.path => .{ .path = if (bin) try geometric.path.decodeBinary(gpa, bytes) else try geometric.path.decodeText(gpa, bytes) },
+        oid.polygon => .{ .polygon = if (bin) try geometric.polygon.decodeBinary(gpa, bytes) else try geometric.polygon.decodeText(gpa, bytes) },
+        oid.circle => .{ .circle = if (bin) try geometric.circle.decodeBinary(bytes) else try geometric.circle.decodeText(bytes) },
         else => error.UnsupportedType,
     };
 }
@@ -86,6 +137,22 @@ pub fn encodeBinary(w: *Writer, v: Value) Writer.Error!void {
         .text, .bytea => |x| try w.writeAll(x),
         .char => |x| try scalar.char.encodeBinary(w, x),
         .uuid => |x| try scalar.uuid.encodeBinary(w, x),
+        .numeric => |x| try numeric.numeric.encodeBinary(w, x),
+        .money => |x| try numeric.money.encodeBinary(w, x),
+        .bits => |x| try scalar.bits.encodeBinary(w, x),
+        .jsonb, .jsonpath => |x| try scalar.versioned_text.encodeBinary(w, x),
+        .pg_lsn => |x| try scalar.pg_lsn.encodeBinary(w, x),
+        .tid => |x| try scalar.tid.encodeBinary(w, x),
+        .inet => |x| try network.encodeBinary(w, x),
+        .macaddr => |x| try network.macaddr.encodeBinary(w, x),
+        .macaddr8 => |x| try network.macaddr8.encodeBinary(w, x),
+        .point => |x| try geometric.point.encodeBinary(w, x),
+        .line => |x| try geometric.line.encodeBinary(w, x),
+        .lseg => |x| try geometric.lseg.encodeBinary(w, x),
+        .box => |x| try geometric.box.encodeBinary(w, x),
+        .path => |x| try geometric.path.encodeBinary(w, x),
+        .polygon => |x| try geometric.polygon.encodeBinary(w, x),
+        .circle => |x| try geometric.circle.encodeBinary(w, x),
     }
 }
 
@@ -104,6 +171,22 @@ pub fn formatText(w: *Writer, v: Value) Writer.Error!void {
         .char => |x| try scalar.char.formatText(w, x),
         .bytea => |x| try scalar.bytea.formatText(w, x),
         .uuid => |x| try scalar.uuid.formatText(w, x),
+        .numeric => |x| try numeric.numeric.formatText(w, x),
+        .money => |x| try numeric.money.formatText(w, x),
+        .bits => |x| try scalar.bits.formatText(w, x),
+        .jsonb, .jsonpath => |x| try w.writeAll(x),
+        .pg_lsn => |x| try scalar.pg_lsn.formatText(w, x),
+        .tid => |x| try scalar.tid.formatText(w, x),
+        .inet => |x| try network.formatText(w, x),
+        .macaddr => |x| try network.macaddr.formatText(w, x),
+        .macaddr8 => |x| try network.macaddr8.formatText(w, x),
+        .point => |x| try geometric.point.formatText(w, x),
+        .line => |x| try geometric.line.formatText(w, x),
+        .lseg => |x| try geometric.lseg.formatText(w, x),
+        .box => |x| try geometric.box.formatText(w, x),
+        .path => |x| try geometric.path.formatText(w, x),
+        .polygon => |x| try geometric.polygon.formatText(w, x),
+        .circle => |x| try geometric.circle.formatText(w, x),
     }
 }
 

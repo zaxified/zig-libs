@@ -47,14 +47,11 @@ test "replay values: decode(binary) formats to the server's text and encodes to 
         const text = try unhex(a, f.next().?);
         const bin = try unhex(a, f.next().?);
         const vb = try pgtypes.decode(a, t, .binary, bin);
-        const vt = try pgtypes.decode(a, t, .text, text);
         try testing.expectEqualSlices(u8, bin, try binOf(a, vb));
         n += 1;
-        if (pgtypes.isReg(t)) {
-            // An OID in binary, a name in text.
-            try testing.expect(vb == .oid and vt == .text);
-            continue;
-        }
+        // reg*: an OID in binary, a name in text; money: the locale's text.
+        if (!pgtypes.textIsServers(t)) continue;
+        const vt = try pgtypes.decode(a, t, .text, text);
         try testing.expectEqualStrings(text, try textOf(a, vb));
         try testing.expectEqualSlices(u8, bin, try binOf(a, vt));
     }
@@ -84,7 +81,7 @@ test "replay receive: random bytes are accepted or refused as the server's recei
             continue;
         }
         const v = try pgtypes.decode(a, t, .binary, bytes);
-        if (pgtypes.isReg(t)) continue; // its text is a name
+        if (!pgtypes.textIsServers(t)) continue; // a name, or the locale's money
         try testing.expectEqualStrings(try unhex(a, theirs), try textOf(a, v));
     }
     // Both verdicts are represented.

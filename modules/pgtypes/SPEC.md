@@ -34,9 +34,8 @@ Three layers:
   `resultFormats(columns)` that asks for binary where a codec exists. Text stays the default
   (pg's decision D4); binary is the caller's opt-in.
 
-What a reader might expect and will not find (yet): numeric, the time types, the network, geometric
-and bit-string types, json/jsonb, arrays, ranges, multiranges, enums, composites, domains, and
-user-defined types loaded at run time. They are the next steps (Backlog). Converting text between
+What a reader might expect and will not find (yet): the time types, arrays, ranges, multiranges,
+enums, composites, domains, and user-defined types loaded at run time. They are the next steps (Backlog). Converting text between
 encodings is not done at all: character values are the connection's client-encoding bytes,
 passed through.
 
@@ -64,6 +63,34 @@ holds:
   text (the number when no object has it, `-` for 0). A text value decodes as `.text`, a binary one
   as `.oid`; formatting a binary reg* value gives the number, not the name, because naming needs
   the catalog.
+- **numeric** keeps the wire form (`Numeric`: sign, weight, dscale, base-10000 digits), exact at
+  any size. Binary decode refuses a negative digit count, a sign outside 0x0000/0x4000/0xC000/
+  0xD000/0xF000, dscale bits above 0x3FFF, a digit over 9999 and a length that does not match the
+  count. Text is the integer part without leading zeros, then exactly dscale fractional digits
+  (digits past dscale are cut, as the server prints them; a value zero at that scale prints without
+  `-`). Text decode normalises as the server sends: no leading or trailing zero digit, zero has
+  none and is positive. ±Infinity carry dscale 0x20 in the server's binary form, NaN 0 (observed).
+- **money** is binary only (int8 in the locale's smallest unit): its text follows `lc_monetary`.
+  `formatText` writes the plain amount with two decimals; `textIsServers(oid)` is false for it and
+  for the reg* types.
+- **bit/varbit**: an i32 bit count (negative refused) and exactly ceil(count/8) bytes; the padding
+  bits are ignored on decode and cleared on encode, as the server clears them. Text: `0`/`1` per bit.
+- **json, xml** are their text in both formats; **jsonb, jsonpath** carry a version byte 1 in
+  binary (another version is refused). Their text is the server's normalised output, passed
+  through: this module does not parse JSON (the server validates what it receives).
+- **pg_lsn**: u64, text `%X/%08X`. **tid**: block u32 + offset u16, text `(b,o)`.
+- **inet/cidr**: family (2 IPv4, 3 IPv6), bits, the cidr flag (not read: the type decides), the
+  address length (4/16, must match the family), the address. cidr refuses host bits under the mask.
+  Text: the address, then `/bits` (inet omits a full-length mask, cidr never does); IPv6 in RFC 5952
+  form via `netaddr`, except that an IPv4-compatible address (first 96 bits zero, the seventh group
+  not) is written `::a.b.c.d`, as the server writes it.
+- **macaddr** 6 bytes, **macaddr8** 8 bytes, or 6 that the server widens to EUI-64 (ff:fe in the
+  middle); text lower-case hex pairs with `:`.
+- **Geometric types** (`geometric.zig`): point, line (`{A,B,C}`), lseg, box (high corner first),
+  path (closed `((…))` / open `[(…)]`), polygon, circle (`<(x,y),r>`), coordinates as float8 text.
+  Receive rules observed: a line with A and B both zero within 1e-6 is refused; a box's corners are
+  reordered per axis (high = the larger x and the larger y); a negative circle radius is refused;
+  a path or polygon needs at least one point; any non-zero path `closed` byte means closed.
 - **The catalog** (`src/gen/types.zig`): every base, range, multirange and pseudo type of
   `pg_catalog` with OID, name, kind, category, length, element, array type, text delimiter,
   whether it has binary I/O, and a range's subtype / a multirange's range; `oid.<name>` gives each
@@ -72,6 +99,7 @@ holds:
 ## Limits and refusals
 
 - `name`: 63 bytes, the server's limit (pinned by the receive transcript, lengths 63 and 64).
+- numeric text: at most 16383 fractional digits (dscale's 14 bits) and 32767 integer digit groups.
 - A text value of a type whose output depends on a session setting other than the defaults
   (`bytea_output` aside, which both forms cover) is read in the default form only.
 
@@ -86,8 +114,9 @@ PostgreSQL image and, through `pg`:
   binary; ours must format `decode(binary)` to the server's text, encode it back to the server's
   binary byte for byte, encode `decode(text)` to the same binary, and the binary sent back as a
   parameter must read as the same text;
-- **receive:** sends random byte strings (a fixed seed, lengths around each type's width) as binary
-  parameters; the server's receive function accepts or refuses each, ours must decide the same,
+- **receive:** sends random byte strings (a fixed seed, lengths around each type's width, or a
+  well-formed header around random content for numeric, bit strings, inet/cidr, jsonb/jsonpath,
+  path and polygon, so the checks past the length are reached) as binary parameters; the server's receive function accepts or refuses each, ours must decide the same,
   and where both accept, ours formats to the server's text.
 
 `--capture` records both as transcripts (`src/testdata/values.tsv`, `src/testdata/recv.tsv`) that
@@ -97,16 +126,20 @@ PostgreSQL image and, through `pg`:
 
 ## Verification
 
-- `scripts/modtest pgtypes`: the codecs' own edge tests (`scalar.zig`), the catalog and dispatch
-  tests (`value.zig`), the transcript replays (`replay_test.zig`).
+- `scripts/modtest pgtypes`: the codecs' own edge tests (`scalar.zig`, `numeric.zig`,
+  `network.zig`, `geometric.zig`), the catalog and dispatch tests (`value.zig`), the transcript
+  replays (`replay_test.zig`).
 - `zig build interop-pgtypes`: the live oracle above (needs podman and the pinned image).
 - The card's `**Audit:**` line is the current review/mutation score.
 
 ## What is deliberately not done
 
-- **Transcoding text.** Character values are bytes in the client encoding, in both directions, as
-  pg passes them; the server checks what it receives. Hence the character types are left out of the
-  receive differential (the server refuses an invalid sequence that ours passes through).
+- **Transcoding text, parsing JSON or XML.** Character values are bytes in the client encoding, in
+  both directions, as pg passes them; json/jsonb/jsonpath/xml are their text. The server checks what
+  it receives. Hence the character types, json and xml are left out of the receive differential
+  (the server refuses an invalid sequence or document that ours passes through); jsonb and jsonpath
+  are in it for their version byte.
+- **money's text.** It depends on `lc_monetary`; reading it would mean guessing the locale.
 - **Translating the server's send/receive/output functions.** They are observed, never read into
   code (pg's licence decision).
 
@@ -118,16 +151,13 @@ PostgreSQL image and, through `pg`:
 
 The P3 plan, in order (each step closes with the live oracle at 0 differences):
 
-- **b** numeric (`decimal.BigDecimal` and a raw base-10000 form with NaN/±Infinity), money (binary
-  only: its text is locale-bound), bit/varbit, json/jsonb/jsonpath, xml, pg_lsn,
-  inet/cidr/macaddr/macaddr8 (`netaddr`), tid, the geometric types.
 - **c** date, time, timetz, timestamp, timestamptz, interval: infinity, BC, 24:00:00,
   microseconds; text needs `DateStyle` ISO and `IntervalStyle` postgres or iso_8601, refused
   otherwise.
 - **d** arrays (N dimensions, lower bounds, NULL elements, text quoting by the delimiter), ranges,
   multiranges, enums, composites/records, domains, and a run-time registry for user-defined types
   loaded from `pg_type`/`pg_attribute`.
-- **e** mapping: a row into a struct by column name, Zig values into `pg.Args`, `resultFormats`,
+- **e** mapping: numeric ↔ `decimal.BigDecimal`/`Decimal` and integers, a row into a struct by column name, Zig values into `pg.Args`, `resultFormats`,
   the prepared-statement path, an example.
 - **f** the remaining base types of the catalog (tsvector, tsquery, …) or reasoned refusals: a
   coverage ledger over the catalog.

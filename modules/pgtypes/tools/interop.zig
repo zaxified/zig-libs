@@ -259,6 +259,36 @@ const value_corpus = [_]struct { []const u8, []const []const u8 }{
     .{ "char", &.{ "'a'", "'\\'", "(0)::\"char\"", "(-128)::\"char\"", "(-1)::\"char\"", "(127)::\"char\"" } },
     .{ "bytea", &.{ "'\\x'", "'\\x00ff7f80'", "'abc'::bytea", "decode(repeat('ab', 300), 'hex')" } },
     .{ "uuid", &.{ "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'", "'00000000-0000-0000-0000-000000000000'", "'FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF'" } },
+    .{ "numeric", &.{
+        "0",                        "'0.000'",                                  "12.3400",  "-0.0001",    "'NaN'",         "'Infinity'",
+        "'-Infinity'",              "1e20",                                     "10000",    "12345678.9", "-0.5",          "9999.9999",
+        "0.00001",                  "123456789012345678901234567890.123456789", "-1",       "1e-20",      "2^64::numeric", "1/3::numeric",
+        "'1000000'::numeric(10,2)", "round(2.5)",                               "'-0.000'",
+    } },
+    .{ "money", &.{ "1000.5", "-0.01", "0", "92233720368547758.07" } },
+    .{ "bit", &.{ "B'101'", "B'10110001101'", "B'11111111'", "B'100000000'" } },
+    .{ "varbit", &.{ "B''", "B'1'", "B'10110001101'", "B'0000000000000000'" } },
+    .{ "json", &.{ "'{\"b\" : 1}'", "'[1, 2.50, null]'", "'\"x\"'" } },
+    .{ "jsonb", &.{ "'{\"b\":1,\"a\":[1,2.50,null]}'", "'[]'", "'\"\\u00e9\"'", "'1e3'" } },
+    .{ "jsonpath", &.{ "'$.a[*] ? (@ > 1)'", "'strict $.x'", "'$'" } },
+    .{ "xml", &.{ "'<a>x</a>'", "'text only'" } },
+    .{ "pg_lsn", &.{ "'16/B374D848'", "'0/1'", "'FFFFFFFF/FFFFFFFF'", "'0/0'" } },
+    .{ "tid", &.{ "'(5,7)'", "'(0,0)'", "'(4294967295,65535)'" } },
+    .{ "inet", &.{
+        "'192.168.1.5/24'", "'192.168.1.5'",         "'0.0.0.0/0'",       "'::ffff:1.2.3.4'", "'2001:db8::1/64'", "'2001:0:0:1::1'",
+        "'::'",             "'1:0:0:0:0:0:0:8'",     "'1:0:2:3:4:5:6:7'", "'::1.2.3.4'",      "'::1'",            "'1::'",
+        "'fe80::1/10'",     "'1:2:3:4:5:6:7:8/128'",
+    } },
+    .{ "cidr", &.{ "'10.0.0.0/8'", "'10.0.0.0/32'", "'0.0.0.0/0'", "'2001:db8::/32'", "'::/0'", "'192.168.1'" } },
+    .{ "macaddr", &.{ "'08:00:2b:01:02:03'", "'FF:FF:FF:FF:FF:FF'" } },
+    .{ "macaddr8", &.{ "'08:00:2b:01:02:03:04:05'", "'08:00:2b:01:02:03'" } },
+    .{ "point", &.{ "'(1.5,-2)'", "'(1e300,-0.0)'", "'(NaN,Infinity)'", "'(0.1,1e-5)'" } },
+    .{ "line", &.{ "'{1,-1,0}'", "'{0,1,-3}'", "'{1.5,0,1e300}'" } },
+    .{ "lseg", &.{ "'[(0,0),(1,0.1)]'", "'[(-1,-1),(-1,-1)]'" } },
+    .{ "box", &.{ "'(0,0),(2,3)'", "'(2,3),(0,0)'", "'(5,-1),(-2,4)'" } },
+    .{ "path", &.{ "'((0,0),(1,1),(2,0))'", "'[(0,0),(1,1)]'", "'((1,2))'", "'[(1e-300,-5)]'" } },
+    .{ "polygon", &.{ "'((0,0),(1,1),(2,0))'", "'((1,2))'", "'((0,0),(0,1),(1,1),(1,0))'" } },
+    .{ "circle", &.{ "'<(1,2),3>'", "'<(0,0),0>'", "'<(-1.5,2e10),0.25>'" } },
 };
 
 fn typeOid(name: []const u8) !u32 {
@@ -309,12 +339,12 @@ fn valuesStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, rec: *std.Io.Writer) !st
 /// hold, else why not.
 pub fn checkValue(a: std.mem.Allocator, t: u32, text: []const u8, bin: []const u8) !?[]const u8 {
     const vb = pgtypes.decode(a, t, .binary, bin) catch |e| return try std.fmt.allocPrint(a, "decode(binary): {t}", .{e});
-    const vt = pgtypes.decode(a, t, .text, text) catch |e| return try std.fmt.allocPrint(a, "decode(text): {t}", .{e});
     var w2: std.Io.Writer.Allocating = .init(a);
     try pgtypes.encodeBinary(&w2.writer, vb);
     if (!std.mem.eql(u8, w2.written(), bin)) return try std.fmt.allocPrint(a, "encodeBinary(decode(binary)) = {x}", .{w2.written()});
-    // A reg* type's text is a name, not its OID: only the binary round trip.
-    if (pgtypes.isReg(t)) return null;
+    // A reg* type's text is a name, money's the locale's: only the binary round trip.
+    if (!pgtypes.textIsServers(t)) return null;
+    const vt = pgtypes.decode(a, t, .text, text) catch |e| return try std.fmt.allocPrint(a, "decode(text): {t}", .{e});
     var w1: std.Io.Writer.Allocating = .init(a);
     try pgtypes.formatText(&w1.writer, vb);
     if (!std.mem.eql(u8, w1.written(), text)) return try std.fmt.allocPrint(a, "formatText(decode(binary)) = {s}", .{w1.written()});
@@ -352,27 +382,130 @@ fn writeServerMessage(c: *pg.conn.Conn, w: *std.Io.Writer) std.Io.Writer.Error!v
 
 // ── receive ────────────────────────────────────────────────────────────────
 
-/// The types whose receive function is compared on random bytes, with the
-/// lengths drawn. The character types are left out: ours passes their bytes
-/// through, the server checks them against its encoding (SPEC.md).
-const recv_corpus = [_]struct { []const u8, []const usize }{
-    .{ "bool", &.{ 0, 1, 1, 1, 2 } },
-    .{ "int2", &.{ 0, 1, 2, 2, 3 } },
-    .{ "int4", &.{ 3, 4, 4, 4, 5 } },
-    .{ "int8", &.{ 7, 8, 8, 8, 9 } },
-    .{ "oid", &.{ 3, 4, 4, 5 } },
-    .{ "xid", &.{ 4, 4, 5 } },
-    .{ "cid", &.{ 4, 4, 3 } },
-    .{ "oid8", &.{ 8, 8, 7 } },
-    .{ "xid8", &.{ 8, 8, 9 } },
-    .{ "regclass", &.{ 4, 4, 3 } },
-    .{ "float4", &.{ 3, 4, 4, 4, 4, 5 } },
-    .{ "float8", &.{ 7, 8, 8, 8, 8, 9 } },
-    .{ "char", &.{ 0, 1, 1, 1, 2 } },
-    .{ "name", &.{ 0, 5, 63, 64, 70 } },
-    .{ "bytea", &.{ 0, 1, 7, 33 } },
-    .{ "uuid", &.{ 15, 16, 16, 17 } },
+/// How a receive input is drawn: random bytes of one of the lengths, or a
+/// well-formed header around random content (so the server's checks past
+/// the length are reached).
+const Gen = enum { random, numeric, bits, inet, jsonb, path, polygon };
+
+/// The types whose receive function is compared, with the lengths drawn.
+/// The character types, json and xml are left out: ours passes their bytes
+/// through, the server checks them (encoding, syntax; SPEC.md).
+const recv_corpus = [_]struct { []const u8, Gen, []const usize }{
+    .{ "bool", .random, &.{ 0, 1, 1, 1, 2 } },
+    .{ "int2", .random, &.{ 0, 1, 2, 2, 3 } },
+    .{ "int4", .random, &.{ 3, 4, 4, 4, 5 } },
+    .{ "int8", .random, &.{ 7, 8, 8, 8, 9 } },
+    .{ "oid", .random, &.{ 3, 4, 4, 5 } },
+    .{ "xid", .random, &.{ 4, 4, 5 } },
+    .{ "cid", .random, &.{ 4, 4, 3 } },
+    .{ "oid8", .random, &.{ 8, 8, 7 } },
+    .{ "xid8", .random, &.{ 8, 8, 9 } },
+    .{ "regclass", .random, &.{ 4, 4, 3 } },
+    .{ "float4", .random, &.{ 3, 4, 4, 4, 4, 5 } },
+    .{ "float8", .random, &.{ 7, 8, 8, 8, 8, 9 } },
+    .{ "char", .random, &.{ 0, 1, 1, 1, 2 } },
+    .{ "name", .random, &.{ 0, 5, 63, 64, 70 } },
+    .{ "bytea", .random, &.{ 0, 1, 7, 33 } },
+    .{ "uuid", .random, &.{ 15, 16, 16, 17 } },
+    .{ "numeric", .numeric, &.{ 0, 1, 2, 3, 5 } },
+    .{ "money", .random, &.{ 7, 8, 8, 9 } },
+    .{ "bit", .bits, &.{ 0, 1, 7, 8, 9, 30 } },
+    .{ "varbit", .bits, &.{ 0, 1, 7, 8, 9, 30 } },
+    .{ "jsonb", .jsonb, &.{1} },
+    .{ "jsonpath", .jsonb, &.{1} },
+    .{ "pg_lsn", .random, &.{ 7, 8, 8, 9 } },
+    .{ "tid", .random, &.{ 5, 6, 6, 7 } },
+    .{ "inet", .inet, &.{ 4, 16 } },
+    .{ "cidr", .inet, &.{ 4, 16 } },
+    .{ "macaddr", .random, &.{ 5, 6, 6, 7 } },
+    .{ "macaddr8", .random, &.{ 6, 7, 8, 8, 9 } },
+    .{ "point", .random, &.{ 15, 16, 16, 17 } },
+    .{ "line", .random, &.{ 24, 24, 23 } },
+    .{ "lseg", .random, &.{ 32, 32, 31 } },
+    .{ "box", .random, &.{ 32, 32, 33 } },
+    .{ "circle", .random, &.{ 24, 24, 25 } },
+    .{ "path", .path, &.{ 0, 1, 2, 3 } },
+    .{ "polygon", .polygon, &.{ 0, 1, 2, 3 } },
 };
+
+fn pick(comptime T: type, rnd: std.Random, from: []const T) T {
+    return from[rnd.uintLessThan(usize, from.len)];
+}
+
+/// One receive input for `gen`; `n` is the drawn length or count.
+fn genInput(a: std.mem.Allocator, rnd: std.Random, gen: Gen, n: usize) ![]u8 {
+    switch (gen) {
+        .random => {
+            const b = try a.alloc(u8, n);
+            rnd.bytes(b);
+            return b;
+        },
+        .numeric => {
+            // ndigits n (sometimes off by one), a small weight, a sign from the
+            // valid set or not, a dscale mostly small, digits mostly < 10000.
+            const b = try a.alloc(u8, 8 + 2 * n);
+            const nd: i16 = @intCast(if (rnd.uintLessThan(u8, 8) == 0) n + 1 else n);
+            std.mem.writeInt(i16, b[0..2], nd, .big);
+            std.mem.writeInt(i16, b[2..4], rnd.intRangeAtMost(i16, -6, 6), .big);
+            const signs = [_]u16{ 0, 0, 0x4000, 0x4000, 0xC000, 0xD000, 0xF000, 0x8000, 0x1234 };
+            std.mem.writeInt(u16, b[4..6], signs[rnd.uintLessThan(usize, signs.len)], .big);
+            const dscale: u16 = if (rnd.uintLessThan(u8, 10) == 0) rnd.int(u16) else rnd.uintLessThan(u16, 30);
+            std.mem.writeInt(u16, b[6..8], dscale, .big);
+            for (0..n) |i| {
+                const d: u16 = if (rnd.uintLessThan(u8, 12) == 0) rnd.int(u16) else rnd.uintLessThan(u16, 10000);
+                std.mem.writeInt(u16, b[8 + 2 * i ..][0..2], d, .big);
+            }
+            return b;
+        },
+        .bits => {
+            // The bit count n with its byte count, sometimes one byte off;
+            // padding bits random.
+            var nbytes = (n + 7) / 8;
+            if (rnd.uintLessThan(u8, 6) == 0) nbytes += 1;
+            const b = try a.alloc(u8, 4 + nbytes);
+            std.mem.writeInt(i32, b[0..4], if (rnd.uintLessThan(u8, 20) == 0) -1 else @intCast(n), .big);
+            rnd.bytes(b[4..]);
+            return b;
+        },
+        .inet => {
+            // family 2/3 (or another), bits up to the width + 2, the cidr flag
+            // 0/1/other, the address length right or not; addresses with few
+            // bits set, so host bits under a mask are sometimes clear.
+            const fams = [_]u8{ 2, 2, 3, 3, 1, 4 };
+            const fam = fams[rnd.uintLessThan(usize, fams.len)];
+            const width: usize = if (fam == 3) 16 else 4;
+            const nb: usize = if (rnd.uintLessThan(u8, 8) == 0) n else width;
+            const b = try a.alloc(u8, 4 + nb);
+            b[0] = fam;
+            b[1] = @intCast(rnd.uintAtMost(usize, width * 8 + 2));
+            b[2] = pick(u8, rnd, &.{ 0, 1, 2 });
+            b[3] = @intCast(nb);
+            for (b[4..]) |*x| x.* = if (rnd.boolean()) 0 else rnd.int(u8);
+            return b;
+        },
+        .jsonb => {
+            const b = try a.alloc(u8, 2);
+            b[0] = pick(u8, rnd, &.{ 0, 1, 1, 2 });
+            b[1] = '1';
+            return b;
+        },
+        .path, .polygon => {
+            // A point count n written as n or n±1, points random floats or
+            // small integers, the path's closed byte 0/1/2.
+            const hdr: usize = if (gen == .path) 5 else 4;
+            const b = try a.alloc(u8, hdr + 16 * n);
+            if (gen == .path) b[0] = pick(u8, rnd, &.{ 0, 1, 2 });
+            const claimed: i64 = @as(i64, @intCast(n)) + pick(i64, rnd, &.{ 0, 0, 0, 1, -1 });
+            std.mem.writeInt(i32, b[hdr - 4 ..][0..4], @intCast(claimed), .big);
+            var i: usize = hdr;
+            while (i < b.len) : (i += 8) {
+                const f: f64 = if (rnd.boolean()) @floatFromInt(rnd.intRangeAtMost(i8, -3, 3)) else @bitCast(rnd.int(u64));
+                std.mem.writeInt(u64, b[i..][0..8], @bitCast(f), .big);
+            }
+            return b;
+        },
+    }
+}
 
 const recv_rounds = 40;
 
@@ -389,9 +522,8 @@ fn recvStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, rec: *std.Io.Writer) !stru
     for (recv_corpus) |entry| {
         const t = try typeOid(entry[0]);
         for (0..recv_rounds) |round| {
-            const len = entry[1][round % entry[1].len];
-            const bytes = try a.alloc(u8, len);
-            rnd.bytes(bytes);
+            const len = entry[2][round % entry[2].len];
+            const bytes = try genInput(a, rnd, entry[1], len);
             // The name type takes text in the server's encoding: keep it ASCII
             // without NUL, so only the length decides.
             if (t == pgtypes.oid.name) for (bytes) |*b| {
@@ -416,7 +548,7 @@ pub fn checkRecv(a: std.mem.Allocator, t: u32, bytes: []const u8, theirs: ?[]con
         return try std.fmt.allocPrint(a, "refused ({t}), the server accepted", .{e});
     };
     if (theirs == null) return "accepted, the server refused";
-    if (pgtypes.isReg(t)) return null; // its text is a name
+    if (!pgtypes.textIsServers(t)) return null; // a name, or the locale's money
     var w: std.Io.Writer.Allocating = .init(a);
     try pgtypes.formatText(&w.writer, v);
     if (!std.mem.eql(u8, w.written(), theirs.?)) return try std.fmt.allocPrint(a, "formats as {s}", .{w.written()});
