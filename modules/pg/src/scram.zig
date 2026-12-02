@@ -900,6 +900,11 @@ test "preparePassword: PostgreSQL's SASLprep, the password as given where it fai
         .{ "a\xffb", "a\xffb" },
         // A Hebrew presentation form (U+FB1D, RandALCat) decomposes under NFKC.
         .{ "\u{FB1D}\u{05D0}", "\u{05D9}\u{05B4}\u{05D0}" },
+        // The checks run on the mapped string, and a refusal gives the
+        // password as given, not the mapped or normalized text.
+        .{ "\u{00AD}\x07\u{2168}", "\u{00AD}\x07\u{2168}" },
+        .{ "\u{00AD}\u{0627}1\u{2168}", "\u{00AD}\u{0627}1\u{2168}" },
+        .{ "\u{00AD}x\u{0221}\u{2168}", "\u{00AD}x\u{0221}\u{2168}" },
     };
     for (cases) |c| {
         const got = try preparePassword(a, c[0]);

@@ -1497,3 +1497,17 @@ test "SASL: -PLUS over TLS wins over OAUTHBEARER listed with it" {
     try testing.expect(std.mem.startsWith(u8, w.buffered()[5..], "SCRAM-SHA-256-PLUS\x00"));
     try testing.expect(s.method.? != Method.oauth);
 }
+
+test "SCRAM: the password is SASLprep'd before it keys the proof (RFC 4013 as PostgreSQL applies it)" {
+    // The recorded server knows "pw-zig-libs"; a SOFT HYPHEN is mapped to
+    // nothing, so this password proves the same secret.
+    const r = try ScramRecording.load();
+    var s = scramStartup(&r, "pw-zig\u{00AD}-libs");
+    defer s.deinit();
+    var buf: [512]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    try testing.expectEqual(Event.ready, try r.drive(&s, &w, null, null));
+    try testing.expect(s.scram_client.?.verified());
+}

@@ -57,6 +57,8 @@ const Pipe = struct {
     splits: []const usize = &.{},
     /// With `read_fails`: what the second and later dials read instead.
     data2: ?[]const u8 = null,
+    /// What the client had written when the first read of the connection came.
+    first_read_saw: ?usize = null,
     tail: Tail = undefined,
 
     /// The server's bytes, then a failed read; over the connection's buffer.
@@ -71,6 +73,8 @@ const Pipe = struct {
 
         fn stream(r: *std.Io.Reader, w: *Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
             const t: *Tail = @fieldParentPtr("r", r);
+            const p: *Pipe = @fieldParentPtr("tail", t);
+            if (p.first_read_saw == null) p.first_read_saw = p.written.items.len;
             if (t.pos == t.data.len) return error.ReadFailed;
             var end = if (t.pos < t.split) t.split else t.data.len;
             for (t.splits) |sp| if (sp > t.pos) {
@@ -4477,17 +4481,24 @@ const MockGss = struct {
     fail_step: ?usize = null,
     creds: bool = true,
     encryption: bool = false,
+    /// The provider's credentials are there at the first look only.
+    creds_vanish: bool = false,
+    creds_calls: usize = 0,
+    /// `start` fails with this.
+    start_err: ?gss_api.Error = null,
 
     fn provider(m: *MockGss) gss_api.Provider {
         return .{ .ctx = m, .has_credentials = hasCreds, .start = start };
     }
     fn hasCreds(ctx: ?*anyopaque) bool {
         const m: *MockGss = @ptrCast(@alignCast(ctx.?));
-        return m.creds;
+        m.creds_calls += 1;
+        return m.creds and !(m.creds_vanish and m.creds_calls > 1);
     }
     fn start(ctx: ?*anyopaque, _: std.mem.Allocator, t: gss_api.Target) gss_api.Error!gss_api.Context {
         const m: *MockGss = @ptrCast(@alignCast(ctx.?));
         m.starts += 1;
+        if (m.start_err) |e| return e;
         @memcpy(m.target_buf[0..t.service_host.len], t.service_host);
         m.target_len = t.service_host.len;
         m.delegate = t.delegate;
@@ -4552,6 +4563,8 @@ test "GSS: the provider's tokens go out as GSSResponse, the server's come back, 
         try testing.expectEqual(@as(usize, 2), m.steps);
         try testing.expectEqual(@as(usize, 1), m.deinits);
         try testing.expect(std.mem.indexOf(u8, p.written.items, "p\x00\x00\x00\x08tok1") != null);
+        // The step that completes the context has no token: no empty GSSResponse follows.
+        try testing.expect(std.mem.indexOf(u8, p.written.items, "p\x00\x00\x00\x04") == null);
     }
     {
         // krbsrvname, gssdelegation, and SSPI asked for: the same exchange.
@@ -4559,6 +4572,8 @@ test "GSS: the provider's tokens go out as GSSResponse, the server's come back, 
         defer p.deinit();
         var m: MockGss = .{};
         const c = try gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=disable krbsrvname=svc gssdelegation=1", &m);
+        // SSPI counts as GSS authentication (PQconnectionUsedGSSAPI).
+        try testing.expect(c.used_gss);
         c.close();
         try testing.expectEqualStrings("svc@127.0.0.1", m.target_buf[0..m.target_len]);
         try testing.expect(m.delegate);
@@ -4689,6 +4704,7 @@ test "gssencmode: GSSENCRequest first, the context over length-prefixed tokens, 
     try testing.expect(c.gssEncInUse() and c.used_gss and !c.sslInUse());
     try testing.expect(m.encryption);
     try testing.expectEqualStrings("postgres@db", m.target_buf[0..m.target_len]);
+    try testing.expect(!m.delegate);
     const done = try c.exec("INSERT INTO t VALUES (1)", .{});
     try testing.expectEqualStrings("INSERT 0 1", done.tag());
     c.close();
@@ -4716,6 +4732,8 @@ test "gssencmode: 'N' goes on with the next method on the same connection; requi
         try testing.expect(!c.gssEncInUse() and !c.used_gss);
         c.close();
         try testing.expectEqual(@as(usize, 1), p.dials);
+        // The GSSENCRequest was on the wire before its answer was read.
+        try testing.expectEqual(@as(?usize, gssenc_request.len), p.first_read_saw);
         try testing.expectEqualSlices(u8, gssenc_request, p.written.items[0..8]);
     }
     {
@@ -4741,8 +4759,11 @@ test "gssencmode: 'E' and a refused exchange try the next method on a new connec
         var m: MockGss = .{};
         const c = try gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable", &m);
         try testing.expect(!c.gssEncInUse());
+        // The first connection is closed before the second is used.
+        try testing.expectEqual(@as(usize, 1), p.closed);
         c.close();
         try testing.expectEqual(@as(usize, 2), p.dials);
+        try testing.expectEqual(@as(usize, 2), p.closed);
     }
     {
         var p: Pipe = .init(testing.allocator, "X" ++ trust_ok);
@@ -4784,5 +4805,275 @@ test "gssencmode: not tried without credentials; required without a provider, or
         defer p.deinit();
         var m: MockGss = .{};
         try testing.expectError(error.GssEncryptionRequired, gssConnect(io, &p, "host=/tmp user=u gssencmode=require", &m));
+    }
+}
+
+test "gssencmode: required, with credentials, over TCP: the context is established; krbsrvname and gssdelegation reach the provider" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, comptime ("G" ++ gssPacket("srv1") ++ gssPacket("W" ++ trust_ok)));
+    p.read_fails = true;
+    p.splits = &.{1};
+    defer p.deinit();
+    var m: MockGss = .{};
+    const c = try gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=require krbsrvname=svc gssdelegation=1", &m);
+    defer c.close();
+    try testing.expect(c.gssEncInUse() and c.used_gss);
+    try testing.expectEqualStrings("svc@127.0.0.1", m.target_buf[0..m.target_len]);
+    try testing.expect(m.delegate);
+}
+
+test "gssencmode: required, and the credentials gone when the attempt looks again, it fails as required" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok);
+    defer p.deinit();
+    var m: MockGss = .{ .creds_vanish = true };
+    try testing.expectError(error.GssEncryptionRequired, gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=require", &m));
+    try testing.expectEqual(@as(usize, 0), p.written.items.len);
+}
+
+test "gssencmode: a failed exchange is the connect's error when no method is left; its connection is closed and its context freed" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Case = struct { server: []const u8, fail_step: ?usize, want: anyerror };
+    const cases = [_]Case{
+        // The provider fails at the first step.
+        .{ .server = "G", .fail_step = 1, .want = error.GssFailed },
+        // The connection ends after the client's token.
+        .{ .server = "G", .fail_step = null, .want = error.ConnectionLost },
+        // An ErrorResponse instead of the server's token.
+        .{ .server = "G" ++ "E\x00\x00\x00\x10SFATAL\x00", .fail_step = null, .want = error.GssHandshakeRefused },
+        // A token longer than a handshake packet.
+        .{ .server = "G" ++ "\x00\x01\x00\x00", .fail_step = null, .want = error.ProtocolViolation },
+    };
+    inline for (cases) |cs| {
+        var p: Pipe = .init(testing.allocator, cs.server);
+        p.read_fails = true;
+        p.splits = &.{1};
+        defer p.deinit();
+        var m: MockGss = .{ .fail_step = cs.fail_step };
+        try testing.expectError(cs.want, gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=require", &m));
+        try testing.expectEqual(@as(usize, 1), p.closed);
+        try testing.expectEqual(@as(usize, 1), m.deinits);
+    }
+}
+
+test "gssencmode: a provider that cannot start for want of memory ends the connect, the connection closed" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, "G");
+    p.read_fails = true;
+    p.splits = &.{1};
+    defer p.deinit();
+    var m: MockGss = .{ .start_err = error.OutOfMemory };
+    try testing.expectError(error.OutOfMemory, gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable", &m));
+    try testing.expectEqual(@as(usize, 1), p.dials);
+    try testing.expectEqual(@as(usize, 1), p.closed);
+}
+
+test "gssencmode: 'E' with nothing else to try fails as required, the connection closed; 'N' with bytes behind it is a violation" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        var p: Pipe = .init(testing.allocator, "E");
+        p.read_fails = true;
+        p.splits = &.{1};
+        defer p.deinit();
+        var m: MockGss = .{};
+        try testing.expectError(error.GssEncryptionRequired, gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=require", &m));
+        try testing.expectEqual(@as(usize, 1), p.closed);
+    }
+    {
+        var p: Pipe = .init(testing.allocator, "N" ++ trust_ok);
+        defer p.deinit();
+        var m: MockGss = .{};
+        try testing.expectError(error.ProtocolViolation, gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable", &m));
+    }
+}
+
+test "gssencmode: the tracer sees GSSENCRequest and the server's one-byte answer" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const tr = @import("trace.zig");
+    var sink: Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    var lt: tr.LibpqText = .{ .w = &sink.writer, .flags = .{ .suppress_timestamps = true } };
+    var p: Pipe = .init(testing.allocator, "N" ++ trust_ok);
+    p.read_fails = true;
+    p.splits = &.{1};
+    defer p.deinit();
+    var m: MockGss = .{};
+    var parsed = try conninfo.parse(testing.allocator, "host=127.0.0.1 user=u sslmode=disable");
+    defer parsed.deinit();
+    var r = try config.resolve(testing.allocator, &parsed, .none, null);
+    defer r.deinit();
+    const c = try tc.connect(testing.allocator, io, &r, .{ .dial = p.dialer(), .gss = m.provider(), .tracer = lt.tracer() }, null);
+    defer c.close();
+    try testing.expectStringStartsWith(sink.written(), "F\t8\tGSSENCRequest\t 1234 5680\nB\t1\tGSSENCResponse\t N\nF\t");
+}
+
+test "gssencmode: a connection that failed after its context closes it; the next method starts with no GSS stream" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    // The server refuses the startup inside the encrypted stream.
+    const refusal = msg('E', "SFATAL\x00C28000\x00Mno pg_hba.conf entry\x00\x00");
+    var p: Pipe = .init(testing.allocator, comptime ("G" ++ gssPacket("srv1") ++ gssPacket("W" ++ refusal)));
+    p.read_fails = true;
+    p.splits = &.{1};
+    p.data2 = trust_ok;
+    defer p.deinit();
+    var m: MockGss = .{};
+    const c = try gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable", &m);
+    try testing.expect(!c.gssEncInUse() and !c.used_gss);
+    try testing.expectEqual(@as(usize, 2), p.dials);
+    try testing.expectEqual(@as(usize, 1), p.closed);
+    try testing.expectEqual(@as(usize, 1), m.deinits);
+    c.close();
+    try testing.expectEqual(@as(usize, 2), p.closed);
+}
+
+test "GSS: the target host is host, else hostaddr, else localhost (PQhost), for authentication and for encryption" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const hosts_addr = [_]conn.Config.Host{.{ .hostaddr = "127.0.0.1" }};
+    const hosts_none = [_]conn.Config.Host{.{}};
+    const Case = struct { hosts: []const conn.Config.Host, want: []const u8 };
+    const cases = [_]Case{
+        .{ .hosts = &hosts_addr, .want = "postgres@127.0.0.1" },
+        .{ .hosts = &hosts_none, .want = "postgres@localhost" },
+    };
+    for (cases) |cs| {
+        {
+            // Authentication: the exchange over the startup.
+            var p: Pipe = .init(testing.allocator, gss_req ++ gss_cont ++ trust_ok);
+            defer p.deinit();
+            var m: MockGss = .{};
+            const cfg: conn.Config = .{ .hosts = cs.hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer(), .gss = m.provider() };
+            const c = try conn.connect(testing.allocator, io, &cfg, null);
+            c.close();
+            try testing.expectEqualStrings(cs.want, m.target_buf[0..m.target_len]);
+        }
+        {
+            // Encryption: before the startup.
+            var p: Pipe = .init(testing.allocator, comptime ("G" ++ gssPacket("srv1") ++ gssPacket("W" ++ trust_ok)));
+            p.read_fails = true;
+            p.splits = &.{1};
+            defer p.deinit();
+            var m: MockGss = .{};
+            const cfg: conn.Config = .{ .hosts = cs.hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer(), .gss = m.provider(), .gss_enc_mode = .require };
+            const c = try conn.connect(testing.allocator, io, &cfg, null);
+            c.close();
+            try testing.expect(m.encryption);
+            try testing.expectEqualStrings(cs.want, m.target_buf[0..m.target_len]);
+        }
+    }
+}
+
+test "GSS: a continuation after another authentication began is a violation, not a GSS step" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, msg('R', "\x00\x00\x00\x03") ++ gss_cont ++ trust_ok);
+    defer p.deinit();
+    var m: MockGss = .{};
+    try testing.expectError(error.ProtocolViolation, gssConnect(io, &p, "host=127.0.0.1 user=u password=pw sslmode=disable gssencmode=disable", &m));
+    try testing.expectEqual(@as(usize, 0), m.starts);
+}
+
+const notice_wait = std.crypto.tls.max_ciphertext_len + (1 << 16) - 5 - 16384;
+
+/// The notification message 'A' of pid 7, channel "ch", payload "hi".
+const notification = msg('A', "\x00\x00\x00\x07ch\x00hi\x00");
+
+test "gssencmode: packets already received count as buffered messages; a packet that does not unwrap breaks the connection" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        var p: Pipe = .init(testing.allocator, comptime ("G" ++ gssPacket("srv1") ++ gssPacket("W" ++ trust_ok) ++ gssPacket("W" ++ notification)));
+        p.read_fails = true;
+        p.splits = &.{1};
+        defer p.deinit();
+        var m: MockGss = .{};
+        const c = try gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=require", &m);
+        defer c.close();
+        var n = (try c.nextNotification()).?;
+        defer n.deinit(testing.allocator);
+        try testing.expectEqualStrings("ch", n.channel);
+        try testing.expectEqualStrings("hi", n.payload);
+        try testing.expect(!c.broken);
+    }
+    {
+        var p: Pipe = .init(testing.allocator, comptime ("G" ++ gssPacket("srv1") ++ gssPacket("W" ++ trust_ok) ++ gssPacket("plain")));
+        p.read_fails = true;
+        p.splits = &.{1};
+        defer p.deinit();
+        var m: MockGss = .{};
+        const c = try gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=require", &m);
+        defer c.close();
+        try testing.expect(!c.broken);
+        _ = try c.nextNotification();
+        try testing.expect(c.broken);
+    }
+}
+
+/// `plain` as packets of at most `chunk` plaintext bytes, appended to `out`.
+fn wrapInto(out: *std.ArrayList(u8), plain: []const u8, chunk: usize) !void {
+    var rest = plain;
+    while (rest.len > 0) {
+        const k = @min(rest.len, chunk);
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(k + 1), .big);
+        try out.appendSlice(testing.allocator, &len);
+        try out.append(testing.allocator, 'W');
+        try out.appendSlice(testing.allocator, rest[0..k]);
+        rest = rest[k..];
+    }
+}
+
+test "gssencmode: a message the read buffer can hold beside a whole packet is waited for; a larger one is read as it comes" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    // A NoticeResponse of `payload` bytes, of which four packets arrive.
+    for ([_]struct { payload: usize, waited: bool }{
+        .{ .payload = notice_wait, .waited = true },
+        .{ .payload = notice_wait + 1, .waited = false },
+    }) |cs| {
+        var notice: std.ArrayList(u8) = .empty;
+        defer notice.deinit(testing.allocator);
+        try notice.append(testing.allocator, 'N');
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(cs.payload + 4), .big);
+        try notice.appendSlice(testing.allocator, &len);
+        try notice.appendSlice(testing.allocator, "SNOTICE\x00M");
+        try notice.appendNTimes(testing.allocator, 'x', cs.payload - 11);
+        try notice.appendSlice(testing.allocator, "\x00\x00");
+        try testing.expectEqual(5 + cs.payload, notice.items.len);
+        var server: std.ArrayList(u8) = .empty;
+        defer server.deinit(testing.allocator);
+        try server.appendSlice(testing.allocator, comptime ("G" ++ gssPacket("srv1") ++ gssPacket("W" ++ trust_ok)));
+        try wrapInto(&server, notice.items[0 .. 4 * 16000], 16000);
+        var p: Pipe = .init(testing.allocator, server.items);
+        p.read_fails = true;
+        p.splits = &.{1};
+        defer p.deinit();
+        var m: MockGss = .{};
+        const c = try gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=require", &m);
+        defer c.close();
+        // The sizes the thresholds were worked out from: header, the read buffer, a packet.
+        try testing.expectEqual(@as(usize, notice_wait + 5 + 16384), c.reader().buffer.len);
+        _ = c.nextNotification() catch {};
+        // Waited for: the rest may still come. Read as it arrives: the stream ended mid-message.
+        try testing.expectEqual(!cs.waited, c.broken);
     }
 }

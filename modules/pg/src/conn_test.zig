@@ -13,6 +13,9 @@ const tc = @import("test_config.zig");
 const config = @import("config.zig");
 const conninfo = @import("conninfo.zig");
 const wire = @import("wire.zig");
+const scram = @import("scram.zig");
+const gss = @import("gss.zig");
+const Config = @import("Config.zig");
 
 const testing = std.testing;
 const net = std.Io.net;
@@ -426,6 +429,8 @@ test "requirepeer: the Unix socket's server user, named by the password database
     {
         var d: conn.Diagnostic = .{};
         try testing.expectError(error.PeerUserLookupFailed, connectFiles(io, try std.fmt.bufPrint(&buf, "host={s} port=6432 user=u requirepeer=srv", .{dir}), &.{}, &d));
+        var want: [64]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "could not look up local user ID {d}", .{uid}), d.message());
     }
     {
         // Empty: no check (no password database needed).
@@ -442,6 +447,135 @@ test "requirepeer: the Unix socket's server user, named by the password database
     }
     tcp.finish();
     try testing.expectEqual(@as(usize, 1), tcp.accepted);
+}
+
+test "requirepeer: the password database's lines as getpwuid reads them; a message too long for the diagnostic is cut" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var dir_buf: [64]u8 = undefined;
+    var rnd: [6]u8 = undefined;
+    io.random(&rnd);
+    const dir = try std.fmt.bufPrint(&dir_buf, "/tmp/pgconn-{x}", .{rnd});
+    std.Io.Dir.createDirAbsolute(io, dir, .default_dir) catch |e| return testkit.skip("cannot create {s} ({t})", .{ dir, e });
+    defer std.Io.Dir.deleteDirAbsolute(io, dir) catch {};
+    var path_buf: [96]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/.s.PGSQL.6432", .{dir});
+    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
+    const ok: []const Step = &.{ .startup, .{ .send = trust_ok } };
+    var f: Fake = undefined;
+    try f.startUnix(io, path, &.{ ok, ok, ok });
+    const uid = std.os.linux.getuid();
+    const gid = std.os.linux.getgid();
+    // Before the user's line: a line with a user ID but no more fields
+    // after it, an empty name, comment, NIS "+" and "-" lines holding the
+    // user's ID, an ID that is no number, one past 32 bits, and (when the
+    // group's ID differs from the user's) the group's line, which names
+    // nobody that matters. Only "srv" is the user.
+    var grp_buf: [48]u8 = undefined;
+    const grp = if (gid != uid) try std.fmt.bufPrint(&grp_buf, "grp:x:{d}:1::/:/bin/sh\n", .{gid}) else "";
+    var pw_buf: [512]u8 = undefined;
+    const passwd = try std.fmt.bufPrint(&pw_buf, "one:x\n:x:{[u]d}:1::/:/bin/sh\n#c:x:{[u]d}:1::/:/bin/sh\n+n:x:{[u]d}:1::/:/bin/sh\n-n:x:{[u]d}:1::/:/bin/sh\n" ++
+        "bad:x:notanumber:1::/:/bin/sh\nbig:x:99999999999:1::/:/bin/sh\n{[grp]s}srv:x:{[u]d}:{[g]d}::/:/bin/sh\n", .{ .u = uid, .g = gid, .grp = grp });
+    const db: []const [2][]const u8 = &.{.{ "/etc/passwd", passwd }};
+    var buf: [512]u8 = undefined;
+    {
+        var d: conn.Diagnostic = .{};
+        const c = try connectFiles(io, try std.fmt.bufPrint(&buf, "host={s} port=6432 user=u requirepeer=srv", .{dir}), db, &d);
+        c.close();
+    }
+    {
+        // A name that does not fit the diagnostic: its text is cut at the buffer, not lost.
+        var d: conn.Diagnostic = .{};
+        const long: [300]u8 = @splat('x');
+        try testing.expectError(error.RequirePeerMismatch, connectFiles(io, try std.fmt.bufPrint(&buf, "host={s} port=6432 user=u requirepeer={s}", .{ dir, long }), db, &d));
+        try testing.expectEqual(@as(usize, 256), d.message().len);
+        try testing.expect(std.mem.startsWith(u8, d.message(), "requirepeer specifies \"xxxx"));
+    }
+    f.finish();
+}
+
+test "requirepeer: a caller's dialer has no peer to ask" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    try f.start(io, &.{&.{ .startup, .{ .send = trust_ok } }});
+    var rd: RouteDialer = .{ .ports = &.{f.port()} };
+    var d: conn.Diagnostic = .{};
+    try testing.expectError(error.RequirePeerUnsupported, connectWith(io, "host=/tmp/nowhere port=6432 user=u requirepeer=srv", &d, .{ .dial = rd.dialer() }));
+    f.finish();
+}
+
+test "encryptPassword: SCRAM's secret is made of the SASLprep'd password" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    try f.start(io, &.{&.{ .startup, .{ .send = trust_ok } }});
+    var buf: [128]u8 = undefined;
+    var d: conn.Diagnostic = .{};
+    const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable user=u", .{f.port()}), &d);
+    // A SOFT HYPHEN is mapped to nothing (RFC 4013 §2.1): the secret is that of "pass".
+    const secret = try c.encryptPassword(testing.allocator, "pa\u{00AD}ss", "u", .scram_sha_256);
+    defer testing.allocator.free(secret);
+    c.close();
+    f.finish();
+    const prefix = "SCRAM-SHA-256$4096:";
+    try testing.expect(std.mem.startsWith(u8, secret, prefix));
+    const salt_b64 = secret[prefix.len..][0..std.mem.indexOfScalar(u8, secret[prefix.len..], '$').?];
+    var salt: [16]u8 = undefined;
+    try std.base64.standard.Decoder.decode(&salt, salt_b64);
+    var out: [scram.max_secret_len]u8 = undefined;
+    try testing.expectEqualStrings(try scram.buildSecret(&out, "pass", &salt, 4096), secret);
+}
+
+/// A one-step GSS-API stand-in that remembers the target it was started for.
+const TargetGss = struct {
+    target_buf: [64]u8 = undefined,
+    target_len: usize = 0,
+
+    fn provider(m: *TargetGss) gss.Provider {
+        return .{ .ctx = m, .has_credentials = hasCreds, .start = start };
+    }
+    fn hasCreds(_: ?*anyopaque) bool {
+        return true;
+    }
+    fn start(ctx: ?*anyopaque, _: std.mem.Allocator, t: gss.Target) gss.Error!gss.Context {
+        const m: *TargetGss = @ptrCast(@alignCast(ctx.?));
+        @memcpy(m.target_buf[0..t.service_host.len], t.service_host);
+        m.target_len = t.service_host.len;
+        return .{ .ptr = m, .vtable = &vtable };
+    }
+    const vtable: gss.Context.VTable = .{ .step = step, .wrap = wrap, .unwrap = wrap, .max_plain = maxPlain, .deinit = deinit };
+    fn step(_: *anyopaque, _: std.mem.Allocator, _: ?[]const u8) gss.Error!gss.Step {
+        return .{ .complete = true };
+    }
+    fn wrap(_: *anyopaque, _: std.mem.Allocator, _: []const u8) gss.Error![]u8 {
+        return error.GssFailed;
+    }
+    fn maxPlain(_: *anyopaque, max: usize) usize {
+        return max;
+    }
+    fn deinit(_: *anyopaque) void {}
+};
+
+test "GSS authentication: with no host given the target is krbsrvname@localhost, as PQhost names it" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    try f.start(io, &.{&.{ .startup, .{ .send = msg('R', "\x00\x00\x00\x07") ++ trust_ok } }});
+    var rd: RouteDialer = .{ .ports = &.{f.port()} };
+    var m: TargetGss = .{};
+    var d: conn.Diagnostic = .{};
+    // A hand-built host entry with neither name nor address (the connection string always names one).
+    const hosts = [_]Config.Host{.{ .port = .{ .number = 1 } }};
+    const c = try connectWith(io, "user=u sslmode=disable gssencmode=disable", &d, .{ .hosts = @as([]const Config.Host, &hosts), .dial = rd.dialer(), .gss = m.provider() });
+    c.close();
+    f.finish();
+    try testing.expectEqualStrings("postgres@localhost", m.target_buf[0..m.target_len]);
 }
 
 test "sslmode=prefer: N goes on in plaintext on the same connection" {

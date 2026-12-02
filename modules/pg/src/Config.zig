@@ -725,3 +725,19 @@ test "oauth_* options that are not given stay unset" {
     defer cfg.deinit();
     try testing.expect(cfg.oauth_issuer == null and cfg.oauth_client_id == null and cfg.oauth_client_secret == null);
 }
+
+test "krbsrvname: the GSS service name, postgres unless a non-empty one is given; a clone keeps it" {
+    var sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }} };
+    var given = try fromConninfo(testing.allocator, "host=a user=u krbsrvname=svc", sc.environment("t"), null);
+    var copy = try given.clone(testing.allocator);
+    defer copy.deinit();
+    given.deinit();
+    try testing.expectEqualStrings("svc", copy.krb_service_name);
+    // Empty is as good as not given.
+    var empty = try fromConninfo(testing.allocator, "host=a user=u krbsrvname=", sc.environment("t"), null);
+    defer empty.deinit();
+    try testing.expectEqualStrings("postgres", empty.krb_service_name);
+    var plain = try fromConninfo(testing.allocator, "host=a user=u", sc.environment("t"), null);
+    defer plain.deinit();
+    try testing.expectEqualStrings("postgres", plain.krb_service_name);
+}

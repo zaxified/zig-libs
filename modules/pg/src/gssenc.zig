@@ -193,6 +193,11 @@ const Mock = struct {
     max: usize = max_packet,
     steps: usize = 0,
     deinits: usize = 0,
+    /// The first step's token has this many bytes (0: "tok1").
+    big: usize = 0,
+    /// Any server token completes the context.
+    accept_any: bool = false,
+    fail_wrap: bool = false,
 
     fn context(m: *Mock) gss.Context {
         return .{ .ptr = m, .vtable = &vt };
@@ -202,12 +207,19 @@ const Mock = struct {
         const m: *Mock = @ptrCast(@alignCast(ptr));
         m.steps += 1;
         if (server) |sv| {
-            if (!std.mem.eql(u8, sv, "srv1")) return error.GssFailed;
+            if (!m.accept_any and !std.mem.eql(u8, sv, "srv1")) return error.GssFailed;
             return .{ .complete = true };
+        }
+        if (m.big != 0) {
+            const t = try gpa.alloc(u8, m.big);
+            @memset(t, 't');
+            return .{ .token = t, .complete = false };
         }
         return .{ .token = try gpa.dupe(u8, "tok1"), .complete = false };
     }
-    fn wrap(_: *anyopaque, gpa: Allocator, plain: []const u8) gss.Error![]u8 {
+    fn wrap(ptr: *anyopaque, gpa: Allocator, plain: []const u8) gss.Error![]u8 {
+        const m: *Mock = @ptrCast(@alignCast(ptr));
+        if (m.fail_wrap) return error.GssFailed;
         const out = try gpa.alloc(u8, plain.len + 1);
         out[0] = 'W';
         @memcpy(out[1..], plain);
@@ -347,4 +359,325 @@ test "Stream.unwrapBuffered: whole packets already received count as buffered pl
     defer s.deinit();
     try s.unwrapBuffered();
     try testing.expectEqualStrings("abcd", s.reader.buffered());
+}
+
+/// A writer that sends only when drained: what a flush hands on is in `list`.
+const Sink = struct {
+    list: std.ArrayList(u8) = .empty,
+    w: Writer,
+
+    fn init(buffer: []u8) Sink {
+        return .{ .w = .{ .buffer = buffer, .vtable = &.{ .drain = drain } } };
+    }
+
+    fn deinit(k: *Sink) void {
+        k.list.deinit(testing.allocator);
+    }
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const k: *Sink = @fieldParentPtr("w", w);
+        k.list.appendSlice(testing.allocator, w.buffered()) catch return error.WriteFailed;
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            k.list.appendSlice(testing.allocator, d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| k.list.appendSlice(testing.allocator, last) catch return error.WriteFailed;
+        return n + last.len * splat;
+    }
+};
+
+/// The plaintext in the packets of `bytes` (the mock's "W" dropped); the packets must be whole.
+fn plainOf(bytes: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(testing.allocator);
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const len = std.mem.readInt(u32, bytes[i..][0..4], .big);
+        try testing.expectEqual(@as(u8, 'W'), bytes[i + 4]);
+        try out.appendSlice(testing.allocator, bytes[i + 5 ..][0 .. len - 1]);
+        i += 4 + len;
+    }
+    return out.toOwnedSlice(testing.allocator);
+}
+
+test "handshake: a token goes out when the handshake hands it on, not when the writer happens to fill" {
+    var m: Mock = .{};
+    var r: Reader = .fixed(packet("srv1"));
+    var buf: [64]u8 = undefined;
+    var k: Sink = .init(&buf);
+    defer k.deinit();
+    try handshake(testing.allocator, m.context(), &r, &k.w);
+    try testing.expectEqualSlices(u8, packet("tok1"), k.list.items);
+}
+
+test "handshake: a token of exactly a handshake packet's room is sent, one byte more is refused" {
+    const room = max_handshake_packet - 4;
+    const a = testing.allocator;
+    const out = try a.alloc(u8, max_handshake_packet + 8);
+    defer a.free(out);
+    {
+        var m: Mock = .{ .big = room };
+        var r: Reader = .fixed(packet("srv1"));
+        var w: Writer = .fixed(out);
+        try handshake(a, m.context(), &r, &w);
+        try testing.expectEqual(@as(usize, 4 + room), w.buffered().len);
+        try testing.expectEqual(@as(u32, room), std.mem.readInt(u32, w.buffered()[0..4], .big));
+    }
+    {
+        var m: Mock = .{ .big = room + 1 };
+        var r: Reader = .fixed(packet("srv1"));
+        var w: Writer = .fixed(out);
+        try testing.expectError(error.GssPacketTooLarge, handshake(a, m.context(), &r, &w));
+        try testing.expectEqual(@as(usize, 0), w.buffered().len);
+    }
+}
+
+test "handshake: a server token of exactly a handshake packet's room is read, one byte more is refused" {
+    const room = max_handshake_packet - 4;
+    const a = testing.allocator;
+    const in = try a.alloc(u8, 4 + room);
+    defer a.free(in);
+    std.mem.writeInt(u32, in[0..4], room, .big);
+    @memset(in[4..], 's');
+    var buf: [64]u8 = undefined;
+    {
+        var m: Mock = .{ .accept_any = true };
+        var r: Reader = .fixed(in);
+        var w: Writer = .fixed(&buf);
+        try handshake(a, m.context(), &r, &w);
+        try testing.expectEqual(@as(usize, 2), m.steps);
+    }
+    {
+        std.mem.writeInt(u32, in[0..4], room + 1, .big);
+        var m: Mock = .{ .accept_any = true };
+        var r: Reader = .fixed(in);
+        var w: Writer = .fixed(&buf);
+        try testing.expectError(error.GssPacketTooLarge, handshake(a, m.context(), &r, &w));
+    }
+}
+
+test "Stream: the packet's plaintext room is the provider's, at least one byte, and within the packet" {
+    var rb: [64]u8 = undefined;
+    var wb: [max_packet]u8 = undefined;
+    var out: [8]u8 = undefined;
+    var r: Reader = .fixed("");
+    var w: Writer = .fixed(&out);
+    {
+        // A provider that offers no room still moves a byte per packet.
+        var m: Mock = .{ .max = 0 };
+        var s: Stream = undefined;
+        s.init(testing.allocator, m.context(), &r, &w, &rb, &wb);
+        defer s.deinit();
+        try testing.expectEqual(@as(usize, 1), s.writer.buffer.len);
+    }
+    {
+        // The token may be max_packet - 4 bytes; the mock's wrap adds one.
+        var m: Mock = .{};
+        var s: Stream = undefined;
+        s.init(testing.allocator, m.context(), &r, &w, &rb, &wb);
+        defer s.deinit();
+        try testing.expectEqual(@as(usize, max_packet - 5), s.writer.buffer.len);
+    }
+}
+
+test "Stream: a token of exactly max_packet - 4 bytes goes out; a failing wrap is the write's error" {
+    var rb: [64]u8 = undefined;
+    var wb: [max_packet]u8 = undefined;
+    var out: [2 * max_packet]u8 = undefined;
+    var r: Reader = .fixed("");
+    {
+        var m: Mock = .{};
+        var w: Writer = .fixed(&out);
+        var s: Stream = undefined;
+        s.init(testing.allocator, m.context(), &r, &w, &rb, &wb);
+        defer s.deinit();
+        try s.writer.writeAll(&@as([max_packet - 5]u8, @splat('x')));
+        try s.writer.flush();
+        try testing.expectEqual(@as(usize, max_packet), w.buffered().len);
+        try testing.expectEqual(@as(u32, max_packet - 4), std.mem.readInt(u32, w.buffered()[0..4], .big));
+        try testing.expectEqual(@as(?StreamError, null), s.err);
+    }
+    {
+        var m: Mock = .{ .fail_wrap = true };
+        var w: Writer = .fixed(&out);
+        var s: Stream = undefined;
+        s.init(testing.allocator, m.context(), &r, &w, &rb, &wb);
+        defer s.deinit();
+        try s.writer.writeAll("a");
+        try testing.expectError(error.WriteFailed, s.writer.flush());
+        try testing.expectEqual(@as(?StreamError, error.GssFailed), s.err);
+    }
+}
+
+test "Stream: the last byte of a write goes out; a flush sends what is buffered once" {
+    var m: Mock = .{ .max = 4 };
+    var r: Reader = .fixed("");
+    var out: [128]u8 = undefined;
+    var w: Writer = .fixed(&out);
+    var rb: [64]u8 = undefined;
+    var wb: [64]u8 = undefined;
+    var s: Stream = undefined;
+    s.init(testing.allocator, m.context(), &r, &w, &rb, &wb);
+    defer s.deinit();
+    try s.writer.writeAll("abcde");
+    try s.writer.flush();
+    try testing.expectEqualSlices(u8, comptime (packet("Wabcd") ++ packet("We")), w.buffered());
+    w.end = 0;
+    try s.writer.writeAll("xy");
+    try s.writer.flush();
+    try s.writer.flush();
+    try testing.expectEqualSlices(u8, packet("Wxy"), w.buffered());
+}
+
+test "Stream: what a write buffered goes before what it drains; vectors and splats are all sent and counted" {
+    var m: Mock = .{ .max = 4 };
+    var r: Reader = .fixed("");
+    var out: [256]u8 = undefined;
+    var w: Writer = .fixed(&out);
+    var rb: [64]u8 = undefined;
+    var wb: [64]u8 = undefined;
+    var s: Stream = undefined;
+    s.init(testing.allocator, m.context(), &r, &w, &rb, &wb);
+    defer s.deinit();
+    try s.writer.writeAll("ab");
+    // "ab" is buffered (2 of 4); 3 + 2 * 3 more do not fit: a drain.
+    const n = try s.writer.writeSplat(&.{ "abc", "def" }, 2);
+    try testing.expectEqual(@as(usize, 9), n);
+    try testing.expectEqual(@as(usize, 0), s.writer.end);
+    try s.writer.flush();
+    const plain = try plainOf(w.buffered());
+    defer testing.allocator.free(plain);
+    try testing.expectEqualStrings("ababcdefdef", plain);
+}
+
+test "Stream: a partly read packet goes on where it stopped" {
+    var m: Mock = .{};
+    var r: Reader = .fixed(comptime packet("Whello, world"));
+    var out: [8]u8 = undefined;
+    var w: Writer = .fixed(&out);
+    // The read buffer is smaller than the packet: several pulls.
+    var rb: [4]u8 = undefined;
+    var wb: [64]u8 = undefined;
+    var s: Stream = undefined;
+    s.init(testing.allocator, m.context(), &r, &w, &rb, &wb);
+    defer s.deinit();
+    var got: [12]u8 = undefined;
+    for (&got) |*b| b.* = try s.reader.takeByte();
+    try testing.expectEqualStrings("hello, world", &got);
+}
+
+test "Stream: a packet of exactly max_packet - 4 bytes is read" {
+    var m: Mock = .{};
+    var data: [max_packet]u8 = undefined;
+    std.mem.writeInt(u32, data[0..4], max_packet - 4, .big);
+    data[4] = 'W';
+    @memset(data[5..], 'a');
+    var r: Reader = .fixed(&data);
+    var out: [8]u8 = undefined;
+    var w: Writer = .fixed(&out);
+    var rb: [64]u8 = undefined;
+    var wb: [64]u8 = undefined;
+    var s: Stream = undefined;
+    s.init(testing.allocator, m.context(), &r, &w, &rb, &wb);
+    defer s.deinit();
+    try testing.expectEqual(@as(u8, 'a'), try s.reader.takeByte());
+    try testing.expectEqual(@as(?StreamError, null), s.err);
+}
+
+test "Stream.unwrapBuffered: the edges of a whole packet, of the packet limit and of the room" {
+    var wb: [64]u8 = undefined;
+    var out: [8]u8 = undefined;
+    // Exactly one packet received and nothing more.
+    {
+        var m: Mock = .{};
+        var r: Reader = .fixed(comptime packet("Wab"));
+        var w: Writer = .fixed(&out);
+        var rb: [3 * max_packet]u8 = undefined;
+        var s: Stream = undefined;
+        s.init(testing.allocator, m.context(), &r, &w, &rb, &wb);
+        defer s.deinit();
+        try s.unwrapBuffered();
+        try testing.expectEqualStrings("ab", s.reader.buffered());
+    }
+    // A packet only partly received waits.
+    {
+        var m: Mock = .{};
+        var r: Reader = .fixed("\x00\x00\x00\x0aWab");
+        var w: Writer = .fixed(&out);
+        var rb: [3 * max_packet]u8 = undefined;
+        var s: Stream = undefined;
+        s.init(testing.allocator, m.context(), &r, &w, &rb, &wb);
+        defer s.deinit();
+        try s.unwrapBuffered();
+        try testing.expectEqual(@as(usize, 0), s.reader.bufferedLen());
+    }
+    // A header alone, of an empty token: a whole packet, which does not unwrap.
+    {
+        var m: Mock = .{};
+        var r: Reader = .fixed("\x00\x00\x00\x00");
+        var w: Writer = .fixed(&out);
+        var rb: [3 * max_packet]u8 = undefined;
+        var s: Stream = undefined;
+        s.init(testing.allocator, m.context(), &r, &w, &rb, &wb);
+        defer s.deinit();
+        try testing.expectError(error.ReadFailed, s.unwrapBuffered());
+    }
+    // A token of max_packet - 4 bytes is unwrapped; one byte more is left to the read, which refuses it.
+    {
+        var m: Mock = .{};
+        var data: [4 + max_packet - 4]u8 = undefined;
+        std.mem.writeInt(u32, data[0..4], max_packet - 4, .big);
+        data[4] = 'W';
+        @memset(data[5..], 'a');
+        var r: Reader = .fixed(&data);
+        var w: Writer = .fixed(&out);
+        var rb: [3 * max_packet]u8 = undefined;
+        var s: Stream = undefined;
+        s.init(testing.allocator, m.context(), &r, &w, &rb, &wb);
+        defer s.deinit();
+        try s.unwrapBuffered();
+        try testing.expectEqual(@as(usize, max_packet - 5), s.reader.bufferedLen());
+    }
+    {
+        var m: Mock = .{};
+        var data: [4 + max_packet - 3]u8 = undefined;
+        std.mem.writeInt(u32, data[0..4], max_packet - 3, .big);
+        data[4] = 'W';
+        @memset(data[5..], 'a');
+        var r: Reader = .fixed(&data);
+        var w: Writer = .fixed(&out);
+        var rb: [3 * max_packet]u8 = undefined;
+        var s: Stream = undefined;
+        s.init(testing.allocator, m.context(), &r, &w, &rb, &wb);
+        defer s.deinit();
+        try s.unwrapBuffered();
+        try testing.expectEqual(@as(usize, 0), s.reader.bufferedLen());
+        try testing.expectEqual(@as(?StreamError, null), s.err);
+    }
+    // The room: less than a whole packet's worth, nothing is unwrapped; exactly that, it is.
+    {
+        var m: Mock = .{};
+        var r: Reader = .fixed(comptime packet("Wab"));
+        var w: Writer = .fixed(&out);
+        var rb: [max_packet - 1]u8 = undefined;
+        var s: Stream = undefined;
+        s.init(testing.allocator, m.context(), &r, &w, &rb, &wb);
+        defer s.deinit();
+        try s.unwrapBuffered();
+        try testing.expectEqual(@as(usize, 0), s.reader.bufferedLen());
+    }
+    {
+        var m: Mock = .{};
+        var r: Reader = .fixed(comptime packet("Wab"));
+        var w: Writer = .fixed(&out);
+        var rb: [max_packet]u8 = undefined;
+        var s: Stream = undefined;
+        s.init(testing.allocator, m.context(), &r, &w, &rb, &wb);
+        defer s.deinit();
+        try s.unwrapBuffered();
+        try testing.expectEqualStrings("ab", s.reader.buffered());
+    }
 }
