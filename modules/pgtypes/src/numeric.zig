@@ -106,7 +106,16 @@ pub const numeric = struct {
     /// The digit count the server accepts in a binary numeric.
     pub const max_ndigits = 1000 + 2000; // receive rule: decided by the live oracle
 
-    pub fn decodeBinary(b: []const u8) Error!Numeric {
+    /// Read as the server stores a received numeric (observed: a binary
+    /// COPY of 1.5 with dscale 0 reads back as 1, equal to 1): digits past
+    /// dscale are cut, leading and trailing zero digits dropped, and a zero
+    /// is positive with weight 0. The digits are `b`'s unless the cut ends
+    /// inside a digit; then they go into memory from `gpa`.
+    pub fn decodeBinary(gpa: Allocator, b: []const u8) (Error || Allocator.Error)!Numeric {
+        return normalised(gpa, try decodeRaw(b));
+    }
+
+    fn decodeRaw(b: []const u8) Error!Numeric {
         if (b.len < 8) return error.InvalidBinary;
         const nd = std.mem.readInt(i16, b[0..2], .big);
         const weight = std.mem.readInt(i16, b[2..4], .big);
@@ -119,6 +128,47 @@ pub const numeric = struct {
         const n: Numeric = .{ .sign = sign, .weight = weight, .dscale = dscale, .raw = b[8..] };
         for (0..n.ndigits()) |i| if (n.digit(i) > 9999) return error.InvalidBinary;
         return n;
+    }
+
+    fn normalised(gpa: Allocator, n: Numeric) (Error || Allocator.Error)!Numeric {
+        if (n.isSpecial()) return n;
+        var last = n.ndigits();
+        // The last digit kept, when the cut ends inside it.
+        var cut: ?u16 = null;
+        for (0..last) |i| {
+            // Fractional group k (1 = the first after the point) holds the
+            // decimal places 4k-3 .. 4k.
+            const k = @as(i32, @intCast(i)) - n.weight;
+            if (k < 1) continue;
+            const before = 4 * (k - 1);
+            if (before >= n.dscale) {
+                last = i;
+                break;
+            }
+            const keep = @as(i32, n.dscale) - before;
+            if (keep < 4) {
+                const unit = std.math.pow(u16, 10, @intCast(4 - keep));
+                const d = n.digit(i);
+                if (d % unit != 0) cut = d - d % unit;
+                last = i + 1;
+                break;
+            }
+        }
+        const lastDigit = struct {
+            fn f(m: Numeric, c: ?u16, l: usize, i: usize) u16 {
+                return if (c != null and i == l - 1) c.? else m.digit(i);
+            }
+        }.f;
+        var first: usize = 0;
+        while (first < last and lastDigit(n, cut, last, first) == 0) first += 1;
+        var end = last;
+        while (end > first and lastDigit(n, cut, last, end - 1) == 0) end -= 1;
+        if (first == end) return .{ .sign = .pos, .weight = 0, .dscale = n.dscale, .raw = &.{} };
+        const weight = std.math.cast(i16, @as(i32, n.weight) - @as(i32, @intCast(first))) orelse return error.InvalidBinary;
+        if (cut == null or end < last) return .{ .sign = n.sign, .weight = weight, .dscale = n.dscale, .raw = n.raw[2 * first .. 2 * end] };
+        const raw = try gpa.dupe(u8, n.raw[2 * first .. 2 * end]);
+        std.mem.writeInt(u16, raw[raw.len - 2 ..][0..2], cut.?, .big);
+        return .{ .sign = n.sign, .weight = weight, .dscale = n.dscale, .raw = raw };
     }
 
     /// The server's output: `NaN`, `Infinity`, `-Infinity`, or `-?d+(.d+)?`.
@@ -143,7 +193,9 @@ pub const numeric = struct {
         const int_groups = (int_part.len + 3) / 4;
         const frac_groups = (frac_part.len + 3) / 4;
         const total = int_groups + frac_groups;
-        if (int_groups > std.math.maxInt(i16)) return error.InvalidText;
+        // The first group's weight is int_groups - 1: at most 32767, so
+        // 131072 integer digits (observed: 131073 overflows on the server).
+        if (int_groups > @as(usize, std.math.maxInt(i16)) + 1) return error.InvalidText;
         const groups = try gpa.alloc(u16, total);
         defer gpa.free(groups);
         for (0..int_groups) |g| {
@@ -304,7 +356,7 @@ test "numeric: the server's binary and text forms (observed with numeric_send)" 
         .{ "12345678.9", "\x00\x03\x00\x01\x00\x00\x00\x01\x04\xd2\x16\x2e\x23\x28" },
     };
     for (cases) |c| {
-        const nb = try numeric.decodeBinary(c[1]);
+        const nb = try numeric.decodeBinary(a, c[1]);
         const t = try fmtNum(nb);
         defer testing.allocator.free(t);
         try testing.expectEqualStrings(c[0], t);
@@ -316,24 +368,48 @@ test "numeric: the server's binary and text forms (observed with numeric_send)" 
 }
 
 test "numeric: digits past dscale are cut, a zero at scale has no sign" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     // 1.23456 with dscale 2 -> "1.23"; -0.00001 with dscale 2 -> "0.00".
-    const cut = try numeric.decodeBinary("\x00\x03\x00\x00\x00\x00\x00\x02\x00\x01\x09\x29\x17\x70");
+    const cut = try numeric.decodeBinary(a, "\x00\x03\x00\x00\x00\x00\x00\x02\x00\x01\x09\x29\x17\x70");
     const t = try fmtNum(cut);
     defer testing.allocator.free(t);
     try testing.expectEqualStrings("1.23", t);
-    const z = try numeric.decodeBinary("\x00\x01\xff\xfe\x40\x00\x00\x02\x03\xe8");
+    const z = try numeric.decodeBinary(a, "\x00\x01\xff\xfe\x40\x00\x00\x02\x03\xe8");
     const tz = try fmtNum(z);
     defer testing.allocator.free(tz);
     try testing.expectEqualStrings("0.00", tz);
+    // The value is the cut one, as the server stores it: 1.23 (digits 1,
+    // 2300), and the zero is positive with no digit; 1.5 with dscale 0 is 1
+    // (observed through binary COPY), so it is not above 1.
+    try testing.expectEqualSlices(u8, "\x00\x01\x08\xfc", cut.raw);
+    try testing.expectEqual(Sign.pos, z.sign);
+    try testing.expectEqual(@as(usize, 0), z.ndigits());
+    const one_and_half = try numeric.decodeBinary(a, "\x00\x02\x00\x00\x00\x00\x00\x00\x00\x01\x13\x88");
+    try testing.expectEqual(std.math.Order.eq, compare(one_and_half, try numeric.decodeText(a, "1")));
+    // Leading and trailing zero digits go: 0000 0001 0000 weight 1 -> 1, weight 0.
+    const padded = try numeric.decodeBinary(a, "\x00\x03\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00");
+    try testing.expectEqual(@as(i16, 0), padded.weight);
+    try testing.expectEqualSlices(u8, "\x00\x01", padded.raw);
 }
 
 test "numeric: refusals" {
-    try testing.expectError(error.InvalidBinary, numeric.decodeBinary("\x00\x01\x00\x00\x00\x00\x00\x00")); // short
-    try testing.expectError(error.InvalidBinary, numeric.decodeBinary("\x00\x00\x00\x00\x12\x34\x00\x00")); // sign
-    try testing.expectError(error.InvalidBinary, numeric.decodeBinary("\x00\x01\x00\x00\x00\x00\x00\x00\x27\x10")); // digit 10000
-    try testing.expectError(error.InvalidBinary, numeric.decodeBinary("\x00\x00\x00\x00\x00\x00\x40\x00")); // dscale bits
+    const a = testing.allocator;
+    try testing.expectError(error.InvalidBinary, numeric.decodeBinary(a, "\x00\x01\x00\x00\x00\x00\x00\x00")); // short
+    try testing.expectError(error.InvalidBinary, numeric.decodeBinary(a, "\x00\x00\x00\x00\x12\x34\x00\x00")); // sign
+    try testing.expectError(error.InvalidBinary, numeric.decodeBinary(a, "\x00\x01\x00\x00\x00\x00\x00\x00\x27\x10")); // digit 10000
+    try testing.expectError(error.InvalidBinary, numeric.decodeBinary(a, "\x00\x00\x00\x00\x00\x00\x40\x00")); // dscale bits
     for ([_][]const u8{ "", "-", "01", "1.", ".5", "1e5", "+1", "1,0", "nan" }) |s|
         try testing.expectError(error.InvalidText, numeric.decodeText(testing.allocator, s));
+    // 131072 integer digits read (weight 32767, found by the fuzz harness);
+    // 131073 do not.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const big = try arena.allocator().alloc(u8, 131073);
+    @memset(big, '9');
+    try testing.expectEqual(@as(i16, 32767), (try numeric.decodeText(arena.allocator(), big[0..131072])).weight);
+    try testing.expectError(error.InvalidText, numeric.decodeText(arena.allocator(), big));
 }
 
 test "money: binary only; plain text with two decimals" {

@@ -821,6 +821,7 @@ const recv_corpus = [_]struct { []const u8, Gen, []const usize }{
     .{ "int4range", .range_int4, &.{0} },
     .{ "int8range", .range_int8, &.{0} },
     .{ "numrange", .range_num, &.{0} },
+    .{ "numrange", .range_num, &.{0} },
     .{ "daterange", .range_date, &.{0} },
     .{ "tsrange", .range_ts, &.{0} },
     .{ "tstzrange", .range_ts, &.{0} },
@@ -1163,15 +1164,17 @@ fn rangeInput(a: std.mem.Allocator, rnd: std.Random, gen: Gen, small: bool) ![]u
                 try putInt(a, &b, u64, @bitCast(f));
             },
             .range_num => {
-                // 0..2 digits of 0, 1 or 9999, weight -1..1, any sign code
-                // incl. NaN and the infinities, dscale 0..3.
+                // 0..2 digits of 0, 1, 1234, 5000 or 9999, weight -1..1, any
+                // sign code incl. NaN and the infinities, dscale 0..3 (so
+                // digits past dscale, which the server cuts before it orders
+                // the bounds, are common).
                 const nd = rnd.uintAtMost(usize, 2);
                 try putInt(a, &b, i32, @intCast(8 + 2 * nd));
                 try putInt(a, &b, i16, @intCast(nd));
                 try putInt(a, &b, i16, rnd.intRangeAtMost(i16, -1, 1));
                 try putInt(a, &b, u16, pick(u16, rnd, &.{ 0, 0, 0, 0x4000, 0x4000, 0xC000, 0xD000, 0xF000 }));
                 try putInt(a, &b, u16, rnd.uintAtMost(u16, 3));
-                for (0..nd) |_| try putInt(a, &b, u16, pick(u16, rnd, &.{ 0, 1, 1, 9999 }));
+                for (0..nd) |_| try putInt(a, &b, u16, pick(u16, rnd, &.{ 0, 1, 1, 1234, 5000, 9999 }));
             },
             else => unreachable,
         }

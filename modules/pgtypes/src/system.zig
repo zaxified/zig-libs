@@ -12,10 +12,11 @@
 //!
 //! pg_snapshot binary: the number of in-progress transactions (i32), xmin and
 //! xmax (u64 each), then those transactions (u64 each). Text
-//! `xmin:xmax:xip,xip`. The server keeps 1 <= xmin <= xmax and every listed
-//! transaction in [xmin, xmax), ascending; text input drops repeats, binary
-//! input refuses them. txid_snapshot, the older name, reads the same text,
-//! but its binary input takes a transaction equal to xmax and drops repeats.
+//! `xmin:xmax:xip,xip`. The server keeps 1 <= xmin <= xmax and the listed
+//! transactions ascending, dropping repeats; its text input wants each in
+//! [xmin, xmax), its binary input takes one equal to xmax too (whose text
+//! output its text input then refuses). txid_snapshot, the older name, is
+//! the same in both formats (observed with binary COPY).
 
 const std = @import("std");
 const Writer = std.Io.Writer;
@@ -112,60 +113,55 @@ pub const Snapshot = struct {
     }
 };
 
-/// pg_snapshot; `txid_snapshot` differs in binary input only.
-pub const snapshot = SnapshotCodec(false);
-pub const txid_snapshot = SnapshotCodec(true);
+/// pg_snapshot and txid_snapshot.
+pub const snapshot = struct {
+    pub fn decodeBinary(gpa: Allocator, b: []const u8) (Error || Allocator.Error)!Snapshot {
+        if (b.len < 20) return error.InvalidBinary;
+        const n = std.mem.readInt(i32, b[0..4], .big);
+        if (n < 0 or b.len != 20 + 8 * @as(usize, @intCast(n))) return error.InvalidBinary;
+        const xip = try gpa.alloc(u64, @intCast(n));
+        for (xip, 0..) |*x, i| x.* = std.mem.readInt(u64, b[20 + 8 * i ..][0..8], .big);
+        var s: Snapshot = .{ .xmin = std.mem.readInt(u64, b[4..12], .big), .xmax = std.mem.readInt(u64, b[12..20], .big), .xip = xip };
+        if (!s.check(xip, true, true)) return error.InvalidBinary;
+        return s;
+    }
 
-fn SnapshotCodec(comptime legacy: bool) type {
-    return struct {
-        pub fn decodeBinary(gpa: Allocator, b: []const u8) (Error || Allocator.Error)!Snapshot {
-            if (b.len < 20) return error.InvalidBinary;
-            const n = std.mem.readInt(i32, b[0..4], .big);
-            if (n < 0 or b.len != 20 + 8 * @as(usize, @intCast(n))) return error.InvalidBinary;
-            const xip = try gpa.alloc(u64, @intCast(n));
-            for (xip, 0..) |*x, i| x.* = std.mem.readInt(u64, b[20 + 8 * i ..][0..8], .big);
-            var s: Snapshot = .{ .xmin = std.mem.readInt(u64, b[4..12], .big), .xmax = std.mem.readInt(u64, b[12..20], .big), .xip = xip };
-            if (!s.check(xip, legacy, legacy)) return error.InvalidBinary;
-            return s;
+    pub fn encodeBinary(w: *Writer, s: Snapshot) Writer.Error!void {
+        var hdr: [20]u8 = undefined;
+        std.mem.writeInt(i32, hdr[0..4], @intCast(s.xip.len), .big);
+        std.mem.writeInt(u64, hdr[4..12], s.xmin, .big);
+        std.mem.writeInt(u64, hdr[12..20], s.xmax, .big);
+        try w.writeAll(&hdr);
+        for (s.xip) |x| {
+            var e: [8]u8 = undefined;
+            std.mem.writeInt(u64, &e, x, .big);
+            try w.writeAll(&e);
         }
+    }
 
-        pub fn encodeBinary(w: *Writer, s: Snapshot) Writer.Error!void {
-            var hdr: [20]u8 = undefined;
-            std.mem.writeInt(i32, hdr[0..4], @intCast(s.xip.len), .big);
-            std.mem.writeInt(u64, hdr[4..12], s.xmin, .big);
-            std.mem.writeInt(u64, hdr[12..20], s.xmax, .big);
-            try w.writeAll(&hdr);
-            for (s.xip) |x| {
-                var e: [8]u8 = undefined;
-                std.mem.writeInt(u64, &e, x, .big);
-                try w.writeAll(&e);
-            }
-        }
+    pub fn decodeText(gpa: Allocator, s: []const u8) (Error || Allocator.Error)!Snapshot {
+        var parts = std.mem.splitScalar(u8, s, ':');
+        const xmin = scalar.parseDecimal(u64, parts.next().?) orelse return error.InvalidText;
+        const xmax = scalar.parseDecimal(u64, parts.next() orelse return error.InvalidText) orelse return error.InvalidText;
+        const list = parts.next() orelse return error.InvalidText;
+        if (parts.next() != null) return error.InvalidText;
+        const n = if (list.len == 0) 0 else std.mem.countScalar(u8, list, ',') + 1;
+        const xip = try gpa.alloc(u64, n);
+        var it = std.mem.splitScalar(u8, list, ',');
+        for (xip) |*x| x.* = scalar.parseDecimal(u64, it.next().?) orelse return error.InvalidText;
+        var snap: Snapshot = .{ .xmin = xmin, .xmax = xmax, .xip = xip };
+        if (!snap.check(xip, true, false)) return error.InvalidText;
+        return snap;
+    }
 
-        pub fn decodeText(gpa: Allocator, s: []const u8) (Error || Allocator.Error)!Snapshot {
-            var parts = std.mem.splitScalar(u8, s, ':');
-            const xmin = scalar.parseDecimal(u64, parts.next().?) orelse return error.InvalidText;
-            const xmax = scalar.parseDecimal(u64, parts.next() orelse return error.InvalidText) orelse return error.InvalidText;
-            const list = parts.next() orelse return error.InvalidText;
-            if (parts.next() != null) return error.InvalidText;
-            const n = if (list.len == 0) 0 else std.mem.countScalar(u8, list, ',') + 1;
-            const xip = try gpa.alloc(u64, n);
-            var it = std.mem.splitScalar(u8, list, ',');
-            for (xip) |*x| x.* = scalar.parseDecimal(u64, it.next().?) orelse return error.InvalidText;
-            var snap: Snapshot = .{ .xmin = xmin, .xmax = xmax, .xip = xip };
-            if (!snap.check(xip, true, false)) return error.InvalidText;
-            return snap;
+    pub fn formatText(w: *Writer, s: Snapshot) Writer.Error!void {
+        try w.print("{d}:{d}:", .{ s.xmin, s.xmax });
+        for (s.xip, 0..) |x, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.print("{d}", .{x});
         }
-
-        pub fn formatText(w: *Writer, s: Snapshot) Writer.Error!void {
-            try w.print("{d}:{d}:", .{ s.xmin, s.xmax });
-            for (s.xip, 0..) |x, i| {
-                if (i > 0) try w.writeByte(',');
-                try w.print("{d}", .{x});
-            }
-        }
-    };
-}
+    }
+};
 
 // ── tests ───────────────────────────────────────────────────────────────────
 
@@ -214,11 +210,10 @@ test "pg_snapshot: the server's forms and its rules (observed)" {
     for ([_][]const u8{ "10:20:9", "10:20:20", "20:10:", "0:5:", "10:20:15,12", "10:20", "1:1:x" }) |t|
         try testing.expectError(error.InvalidText, snapshot.decodeText(a, t));
     try testing.expectEqual(@as(u64, 1), (try snapshot.decodeText(a, "1:1:")).xmax);
-    // Text drops a repeat; pg_snapshot's binary refuses it, txid_snapshot's
-    // drops it and takes a transaction equal to xmax.
+    // Both formats drop a repeat; binary takes a transaction equal to xmax
+    // (observed with binary COPY, for pg_snapshot and txid_snapshot alike).
     try testing.expectEqualSlices(u64, &.{12}, (try snapshot.decodeText(a, "10:20:12,12")).xip);
     const rep2 = "\x00\x00\x00\x02" ++ "\x00\x00\x00\x00\x00\x00\x00\x0a" ++ "\x00\x00\x00\x00\x00\x00\x00\x14" ++
         "\x00\x00\x00\x00\x00\x00\x00\x14" ++ "\x00\x00\x00\x00\x00\x00\x00\x14";
-    try testing.expectError(error.InvalidBinary, snapshot.decodeBinary(a, rep2));
-    try testing.expectEqualSlices(u64, &.{20}, (try txid_snapshot.decodeBinary(a, rep2)).xip);
+    try testing.expectEqualSlices(u64, &.{20}, (try snapshot.decodeBinary(a, rep2)).xip);
 }

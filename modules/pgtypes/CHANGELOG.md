@@ -5,6 +5,17 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — P3.g (1): deterministic fuzz driver (`src/fuzz_test.zig`, PGTYPES_FUZZ:
+  `pgtypes-binary`, `pgtypes-text`, `pgtypes-map`) over the recorded server values. Fixes from
+  its findings, each pinned against the server: `bind` sends a value whose type it cannot name (an
+  array of a user's type, a user's multirange) or a `Value` `.text` as text with OID 0, never
+  binary under OID 0; box text input reorders its corners, line and circle text refuse a zero line
+  and a negative radius (as the server's input); numeric binary input is kept as the server stores
+  it (digits past dscale cut, zero digits trimmed), so numrange bounds order as the server's;
+  daterange refuses a canonical bound past the last date; numeric text takes 131072 integer digits.
+  Correction to P3.f: pg_snapshot's binary input is the same as txid_snapshot's (a transaction
+  equal to xmax taken, repeats dropped); one codec serves both. New test dependency: `testkit`.
+
 - **2026-12-02** — P3.f: every catalog type is accounted for (SPEC.md coverage ledger). New codecs
   (`system.zig`): int2vector, oidvector, pg_snapshot and txid_snapshot; void, cstring, `_record`,
   and anyarray/anycompatiblearray (binary, the element type from the data). In text, a type without

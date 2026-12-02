@@ -324,8 +324,18 @@ fn param(gpa: Allocator, x: anytype, want: ?u32) BindError!Param {
     const v = try toValue(scratch.allocator(), x, want);
     var aw: Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
+    // With no type to name (an array of a user's type, a user's multirange)
+    // or a `.text` (a label, json, a passed-through text, whose type `.text`
+    // does not say), the text with OID 0, as a Zig string: the server infers
+    // the type and reads the text. Binary under OID 0 would be read as
+    // whatever type the server infers.
+    const t = want orelse valueOid(v);
+    if (t == 0 or (want == null and v == .text)) {
+        value.formatText(&aw.writer, v) catch return error.OutOfMemory;
+        return .{ .type = 0, .format = .text, .bytes = try aw.toOwnedSlice() };
+    }
     value.encodeBinary(&aw.writer, v) catch return error.OutOfMemory;
-    return .{ .type = want orelse valueOid(v), .format = .binary, .bytes = try aw.toOwnedSlice() };
+    return .{ .type = t, .format = .binary, .bytes = try aw.toOwnedSlice() };
 }
 
 fn isString(comptime X: type) bool {
@@ -614,6 +624,15 @@ test "bind and bindFor: OIDs and encodings" {
     try testing.expectEqualSlices(u8, "\x00\x00\x00\x07", b.values[0].?);
     try testing.expect(b.values[2] == null);
     try testing.expectEqualStrings("ok", b.values[5].?);
+    // A Value with no type to name (an array of a user's enum, found by the
+    // fuzz harness: it went binary under OID 0) or a `.text` goes as text, OID 0.
+    const items = [_]?Value{ .{ .text = "a b" }, null };
+    var u = try bind(gpa, .{ Value{ .array = .{ .elem = 70001, .dims = &.{.{ .len = 2, .lower = 1 }}, .items = &items } }, Value{ .text = "{\"a\": 1}" } });
+    defer u.deinit(gpa);
+    try testing.expectEqualSlices(u32, &.{ 0, 0 }, u.types);
+    try testing.expectEqualSlices(Format, &.{ .text, .text }, u.formats);
+    try testing.expectEqualStrings("{\"a b\",NULL}", u.values[0].?);
+    try testing.expectEqualStrings("{\"a\": 1}", u.values[1].?);
     // For a statement's types: the int becomes int2, the float numeric is refused.
     var s = try bindFor(gpa, &.{ oid.int2, oid.numeric, oid.date }, .{ 7, try decimal.Decimal.parse("1.50"), datefmt.DateParts{ .year = 2000, .month = 1, .day = 2 } });
     defer s.deinit(gpa);

@@ -83,4 +83,5 @@ test {
     _ = map;
     _ = value;
     _ = replay;
+    _ = @import("fuzz_test.zig");
 }

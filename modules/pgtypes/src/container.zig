@@ -30,6 +30,7 @@
 //! ones that overlap or touch. Text: `{` ranges joined by `,` `}`.
 
 const std = @import("std");
+const time = @import("time.zig");
 const Writer = std.Io.Writer;
 const Allocator = std.mem.Allocator;
 const scalar = @import("scalar.zig");
@@ -480,7 +481,16 @@ fn step(gpa: Allocator, v: Value) DecodeError!*const Value {
     out.* = switch (v) {
         .int4 => |x| .{ .int4 = std.math.add(i32, x, 1) catch return error.InvalidText },
         .int8 => |x| .{ .int8 = std.math.add(i64, x, 1) catch return error.InvalidText },
-        .date => |x| .{ .date = std.math.add(i32, x, 1) catch return error.InvalidText },
+        // The next day must still be a date (observed: the server refuses
+        // `(5874897-12-31,)`, whose canonical lower bound is past the end;
+        // found by the fuzz harness).
+        .date => |x| blk: {
+            const d = std.math.add(i32, x, 1) catch return error.InvalidText;
+            var be: [4]u8 = undefined;
+            std.mem.writeInt(i32, &be, d, .big);
+            _ = time.date.decodeBinary(&be) catch return error.InvalidText;
+            break :blk .{ .date = d };
+        },
         else => return error.UnsupportedType,
     };
     return out;
@@ -978,6 +988,11 @@ test "ranges: canonical discrete forms, empty, infinite bounds (observed with ra
     try formatRangeText(&tw.writer, ts);
     try testing.expectEqualStrings("[\"2000-01-01 00:00:00\",\"2000-01-02 00:00:00\")", tw.written());
     try testing.expectError(error.InvalidText, decodeRangeText(a, null, oid.int4range, "[1,11]")); // not canonical
+    // (5874897-12-31,): the next day is past the last date, refused as the
+    // server does; (5874897-12-30,) becomes [5874897-12-31,).
+    try testing.expectError(error.InvalidBinary, decodeRangeBinary(a, null, oid.daterange, "\x10\x00\x00\x00\x04\x7f\xda\x97\x0c"));
+    const last = try decodeRangeBinary(a, null, oid.daterange, "\x10\x00\x00\x00\x04\x7f\xda\x97\x0b");
+    try testing.expect(last.lower_inc and last.lower.?.date == 0x7fda970c);
 }
 
 test "multiranges: merged and sorted as the server sends them" {

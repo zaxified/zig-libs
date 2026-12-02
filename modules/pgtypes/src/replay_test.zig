@@ -15,15 +15,19 @@ const std = @import("std");
 const testing = std.testing;
 const pgtypes = @import("root.zig");
 
-const values_tsv = @embedFile("testdata/values.tsv");
-const recv_tsv = @embedFile("testdata/recv.tsv");
+pub const values_tsv = @embedFile("testdata/values.tsv");
+pub const recv_tsv = @embedFile("testdata/recv.tsv");
 const types_tsv = @embedFile("testdata/types.tsv");
 
-/// The registry `types.tsv` records.
 fn loadRegistry() !pgtypes.Registry {
-    var reg: pgtypes.Registry = .init(testing.allocator);
+    return loadRegistryIn(testing.allocator);
+}
+
+/// The registry `types.tsv` records (also the fuzz harnesses').
+pub fn loadRegistryIn(gpa: std.mem.Allocator) !pgtypes.Registry {
+    var reg: pgtypes.Registry = .init(gpa);
     errdefer reg.deinit();
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var lines = std.mem.splitScalar(u8, types_tsv, '\n');

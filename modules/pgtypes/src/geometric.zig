@@ -146,6 +146,8 @@ pub const line = struct {
         const cc = try c.num();
         try c.eat('}');
         try c.end();
+        // The server's input refuses it as its receive does (observed).
+        if (fpZero(a) and fpZero(b)) return error.InvalidText;
         return .{ .a = a, .b = b, .c = cc };
     }
 
@@ -222,11 +224,15 @@ pub const box = struct {
 
     pub fn decodeText(s: []const u8) Error!Box {
         var c: Cursor = .{ .s = s };
-        const hi = try c.point();
+        var high = try c.point();
         try c.eat(',');
-        const lo = try c.point();
+        var low = try c.point();
         try c.end();
-        return .{ .high = hi, .low = lo };
+        // Reordered as the binary receive does: the server's input does the
+        // same (observed; found by the fuzz harness's two-format oracle).
+        if (high.x < low.x) std.mem.swap(f64, &high.x, &low.x);
+        if (high.y < low.y) std.mem.swap(f64, &high.y, &low.y);
+        return .{ .high = high, .low = low };
     }
 
     pub fn encodeBinary(w: *Writer, v: Box) Writer.Error!void {
@@ -363,6 +369,7 @@ pub const circle = struct {
         const r = try c.num();
         try c.eat('>');
         try c.end();
+        if (r < 0) return error.InvalidText; // as the server's input (observed)
         return .{ .center = p, .radius = r };
     }
 
@@ -545,4 +552,13 @@ test "receive rules observed from the server: zero line, box order, negative rad
     // No points.
     try testing.expectError(error.InvalidBinary, path.decodeBinary(a, "\x01\x00\x00\x00\x00"));
     try testing.expectError(error.InvalidBinary, polygon.decodeBinary(a, "\x00\x00\x00\x00"));
+}
+
+test "text input holds the same rules (observed: line_in, box_in, circle_in)" {
+    try testing.expectError(error.InvalidText, line.decodeText("{1e-07,0,1}"));
+    try testing.expectError(error.InvalidText, circle.decodeText("<(0,0),-1>"));
+    const bx = try box.decodeText("(1,2),(2,1)");
+    try testing.expectEqual(Point{ .x = 2, .y = 2 }, bx.high);
+    try testing.expectEqual(Point{ .x = 1, .y = 1 }, bx.low);
+    _ = try circle.decodeText("<(0,0),NaN>");
 }
