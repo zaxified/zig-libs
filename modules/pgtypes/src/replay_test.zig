@@ -30,6 +30,7 @@ pub fn loadRegistryIn(gpa: std.mem.Allocator) !pgtypes.Registry {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
+    var list: std.ArrayList(pgtypes.Registry.UserType) = .empty;
     var lines = std.mem.splitScalar(u8, types_tsv, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
@@ -37,6 +38,8 @@ pub fn loadRegistryIn(gpa: std.mem.Allocator) !pgtypes.Registry {
         const o = try std.fmt.parseInt(u32, f.next().?, 10);
         const name = f.next().?;
         const kind = f.next().?;
+        const delim = f.next().?;
+        if (delim.len != 1) return error.BadDelimiter;
         const K = pgtypes.Registry.Kind;
         const k: K = if (std.mem.eql(u8, kind, "enumeration")) blk: {
             var l: std.ArrayList([]const u8) = .empty;
@@ -59,8 +62,9 @@ pub fn loadRegistryIn(gpa: std.mem.Allocator) !pgtypes.Registry {
             if (std.mem.eql(u8, kind, "multirange")) break :blk .{ .multirange = x };
             return error.UnknownKind;
         };
-        try reg.add(.{ .oid = o, .name = name, .kind = k });
+        try list.append(a, .{ .oid = o, .name = name, .kind = k, .delim = delim[0] });
     }
+    try reg.addMany(list.items);
     return reg;
 }
 

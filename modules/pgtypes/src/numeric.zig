@@ -103,9 +103,6 @@ fn rank(n: Numeric) u2 {
 }
 
 pub const numeric = struct {
-    /// The digit count the server accepts in a binary numeric.
-    pub const max_ndigits = 1000 + 2000; // receive rule: decided by the live oracle
-
     /// Read as the server stores a received numeric (observed: a binary
     /// COPY of 1.5 with dscale 0 reads back as 1, equal to 1): digits past
     /// dscale are cut, leading and trailing zero digits dropped, and a zero
@@ -233,9 +230,14 @@ pub const numeric = struct {
         return v;
     }
 
+    /// The digit count is an i16: a value with more digit groups (up to
+    /// 36864 from text: 131072 integer and 16383 fractional digits) has
+    /// its count cut to 16 bits, as the server sends it (observed: 0x9000
+    /// for 36864 groups); the server's receive, and `decodeBinary`, refuse
+    /// that form.
     pub fn encodeBinary(w: *Writer, n: Numeric) Writer.Error!void {
         var hdr: [8]u8 = undefined;
-        std.mem.writeInt(i16, hdr[0..2], @intCast(n.ndigits()), .big);
+        std.mem.writeInt(u16, hdr[0..2], @truncate(n.ndigits()), .big);
         std.mem.writeInt(i16, hdr[2..4], n.weight, .big);
         std.mem.writeInt(u16, hdr[4..6], @backingInt(n.sign), .big);
         std.mem.writeInt(u16, hdr[6..8], n.dscale, .big);
@@ -418,4 +420,23 @@ test "money: binary only; plain text with two decimals" {
     defer aw.deinit();
     try money.formatText(&aw.writer, -5);
     try testing.expectEqualStrings("-0.05", aw.written());
+}
+
+test "numeric: more digit groups than an i16 counts: text reads, binary as the server's" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 131072 integer and 16383 fractional digits: 32768 + 4096 groups.
+    const int_part = try a.alloc(u8, 131072);
+    @memset(int_part, '1');
+    const frac_part = try a.alloc(u8, 16383);
+    @memset(frac_part, '1');
+    const text = try std.mem.concat(a, u8, &.{ int_part, ".", frac_part });
+    const n = try numeric.decodeText(a, text);
+    try testing.expectEqual(@as(usize, 36864), n.ndigits());
+    var aw: Writer.Allocating = .init(a);
+    try numeric.encodeBinary(&aw.writer, n);
+    // Observed: numeric_send gives \x9000 7fff 0000 3fff 0457 ...
+    try testing.expectEqualSlices(u8, "\x90\x00\x7f\xff\x00\x00\x3f\xff\x04\x57", aw.written()[0..10]);
+    try testing.expectError(error.InvalidBinary, numeric.decodeBinary(a, aw.written()));
 }

@@ -91,7 +91,18 @@ pub const Value = union(enum) {
 pub const DecodeError = scalar.Error || Allocator.Error || error{
     /// No codec for this type OID in binary (text reads as `.text`).
     UnsupportedType,
+    /// Containers nested deeper than `max_depth` (a row inside a row …).
+    NestingTooDeep,
 };
+
+/// The deepest nesting `decode` follows: a value inside an array, range or
+/// record (and a domain's base type) is one level down. The server's own
+/// limit is its stack; its catalog does not let a composite contain itself,
+/// so only an anonymous row or anyarray nests without bound.
+pub const max_depth = 32;
+
+/// The nesting of the `decodeIn` in progress on this thread.
+threadlocal var depth: u8 = 0;
 
 /// The reg* types: an OID in binary, an object's name in text (the number
 /// when no object has it, `-` for 0), so a binary value cannot be formatted
@@ -112,14 +123,7 @@ pub fn textIsServers(t: u32) bool {
 
 pub fn textIsServersIn(reg: ?*const Registry, t: u32) bool {
     if (isReg(t) or t == oid.money) return false;
-    if (reg) |r| if (r.get(t)) |u| return switch (u.kind) {
-        .enumeration => true,
-        .domain, .array, .multirange => |x| textIsServersIn(reg, x),
-        .range => |x| textIsServersIn(reg, x.sub),
-        .composite => |attrs| for (attrs) |at| {
-            if (!textIsServersIn(reg, at.type)) break false;
-        } else true,
-    };
+    if (reg) |r| if (r.get(t)) |u| return u.computed.text_servers;
     const ty = lookup(t) orelse return true;
     if (isArray(ty)) return textIsServersIn(reg, ty.elem);
     return true;
@@ -155,15 +159,7 @@ pub fn supports(t: u32) bool {
 
 pub fn supportsIn(reg: ?*const Registry, t: u32) bool {
     if (isReg(t) or scalarSupported(t) or isAnyArray(t)) return true;
-    if (reg) |r| if (r.get(t)) |u| return switch (u.kind) {
-        .enumeration => true,
-        .domain, .array => |x| supportsIn(reg, x),
-        .range => container.rangeInfo(reg, t) != null and orderableIn(reg, u.kind.range.sub),
-        .multirange => |x| supportsIn(reg, x),
-        .composite => |attrs| for (attrs) |at| {
-            if (!supportsIn(reg, at.type)) break false;
-        } else true,
-    };
+    if (reg) |r| if (r.get(t)) |u| return u.computed.supported;
     const ty = lookup(t) orelse return false;
     if (isArray(ty)) return supportsIn(reg, ty.elem);
     return switch (ty.kind) {
@@ -175,11 +171,30 @@ pub fn supportsIn(reg: ?*const Registry, t: u32) bool {
 
 /// A range subtype this module orders (a domain counts as its base type).
 fn orderableIn(reg: ?*const Registry, t: u32) bool {
-    if (reg) |r| if (r.get(t)) |u| return switch (u.kind) {
-        .domain => |b| orderableIn(reg, b),
-        else => false,
-    };
+    if (reg) |r| if (r.get(t)) |u| return u.computed.orderable;
     return container.orderable(t);
+}
+
+/// One step of the registry's fixpoint: `u`'s flags from the current flags
+/// of the types it is built from. Monotone in them (each flag is a
+/// conjunction), so iterating from all-false reaches the least fixpoint,
+/// where a type built from itself (a cycle only a hand-made registry or a
+/// broken catalog has) is false.
+pub fn userFlags(reg: *const Registry, u: *const Registry.UserType) Registry.Computed {
+    return switch (u.kind) {
+        .enumeration => .{ .supported = true, .text_servers = true },
+        .domain => |b| .{ .supported = supportsIn(reg, b), .text_servers = textIsServersIn(reg, b), .orderable = orderableIn(reg, b) },
+        .array, .multirange => |x| .{ .supported = supportsIn(reg, x), .text_servers = textIsServersIn(reg, x) },
+        .range => |x| .{ .supported = container.rangeInfo(reg, u.oid) != null and orderableIn(reg, x.sub), .text_servers = textIsServersIn(reg, x.sub) },
+        .composite => |attrs| blk: {
+            var f: Registry.Computed = .{ .supported = true, .text_servers = true };
+            for (attrs) |at| {
+                f.supported = f.supported and supportsIn(reg, at.type);
+                f.text_servers = f.text_servers and textIsServersIn(reg, at.type);
+            }
+            break :blk f;
+        },
+    };
 }
 
 fn scalarSupported(t: u32) bool {
@@ -249,6 +264,9 @@ pub fn decode(gpa: Allocator, type_oid: u32, format: Format, bytes: []const u8) 
 }
 
 pub fn decodeIn(gpa: Allocator, reg: ?*const Registry, type_oid: u32, format: Format, bytes: []const u8) DecodeError!Value {
+    if (depth >= max_depth) return error.NestingTooDeep;
+    depth += 1;
+    defer depth -= 1;
     const bin = format == .binary;
     if (reg) |r| if (r.get(type_oid)) |u| return decodeUser(gpa, r, u, bin, bytes);
     if (isReg(type_oid)) return if (bin) .{ .oid = try scalar.oid.decodeBinary(bytes) } else .{ .text = bytes };
@@ -451,4 +469,42 @@ test "decode: text reads for every catalog type; binary only where supported" {
     try testing.expectEqualStrings("'c'", tv.array.items[1].?.text);
     try testing.expectError(error.UnsupportedType, decode(arena.allocator(), oid.tsvector, .binary, "\x00\x00\x00\x00"));
     try testing.expectEqualStrings("(1,x)", (try decode(arena.allocator(), 99999, .text, "(1,x)")).text);
+}
+
+/// An anonymous row (binary) holding one anonymous row, `levels` deep.
+fn nestedRecord(gpa: Allocator, levels: usize) ![]u8 {
+    var cur: []u8 = try gpa.dupe(u8, "\x00\x00\x00\x00");
+    for (0..levels) |_| {
+        const next = try gpa.alloc(u8, 12 + cur.len);
+        std.mem.writeInt(i32, next[0..4], 1, .big);
+        std.mem.writeInt(u32, next[4..8], oid.record, .big);
+        std.mem.writeInt(i32, next[8..12], @intCast(cur.len), .big);
+        @memcpy(next[12..], cur);
+        cur = next;
+    }
+    return cur;
+}
+
+test "decode: nesting deeper than max_depth is refused, not followed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The outermost row is level 1; the empty innermost one level `levels + 1`.
+    const ok = try decode(a, oid.record, .binary, try nestedRecord(a, max_depth - 1));
+    // Encoding and formatting a deep value is linear in its size (a
+    // container's length from its parts, not by encoding them twice).
+    var aw: Writer.Allocating = .init(a);
+    try encodeBinary(&aw.writer, ok);
+    try testing.expectEqualSlices(u8, try nestedRecord(a, max_depth - 1), aw.written());
+    try testing.expectEqual(aw.written().len, container.binaryLen(ok));
+    // A row's text doubles the quotes of the row inside it, per level (the
+    // server's form): 2^depth bytes, so the text is formatted shallower.
+    var tw: Writer.Allocating = .init(a);
+    try formatText(&tw.writer, try decode(a, oid.record, .binary, try nestedRecord(a, 12)));
+    try testing.expect(tw.written().len > 1 << 12);
+    try testing.expectError(error.NestingTooDeep, decode(a, oid.record, .binary, try nestedRecord(a, max_depth)));
+    try testing.expectError(error.NestingTooDeep, decode(a, oid.record, .binary, try nestedRecord(a, 1_000)));
+    // The counter is back at zero after an error.
+    try testing.expectEqual(@as(u8, 0), depth);
+    _ = try decode(a, oid.record, .binary, try nestedRecord(a, max_depth - 1));
 }

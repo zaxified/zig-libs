@@ -8,7 +8,7 @@
 
 **Audit:** review none · mutation none · src ?
 
-**Hardening:** fuzz 2026-12-02 (deterministic driver, PGTYPES_FUZZ: `pgtypes-binary`, `pgtypes-text`, `pgtypes-map` over the recorded server values and receive inputs with their types and the recorded registry, damaged; oracles: what binary decode accepts re-encodes to bytes that decode and re-encode the same, its text reads back the same and through binary gives that text again, a text decode formats to text that reads back the same, a passed-through text formats as itself, `bind` writes binary its type reads back; 24,000,000 runs, 8 jobs, 83 s, clean. Found: `bind` sent a value whose type it cannot name (an array of a user's enum) as binary under OID 0, now text; box text input not reordering its corners (server does), line/circle text taking a zero line / negative radius; numeric binary keeping digits past dscale that the server cuts (so `[1.50,1]` passed as a numrange); a daterange whose canonical lower bound steps past the last date; numeric text refusing 131072 integer digits; and that pg_snapshot's binary input is as lax as txid_snapshot's. The receive differential then pinned each against the server; known server asymmetries — a snapshot transaction equal to xmax, a finite interval of -2^63 µs, an empty int2vector — are excused by name) · ct n/a — the codecs hold no secret: they convert values the caller already has
+**Hardening:** fuzz 2026-12-02 (deterministic driver, PGTYPES_FUZZ: `pgtypes-binary`, `pgtypes-text`, `pgtypes-map` over the recorded server values and receive inputs with their types and the recorded registry, damaged; oracles: what binary decode accepts re-encodes to bytes that decode and re-encode the same, its text reads back the same and through binary gives that text again, a text decode formats to text that reads back the same, a passed-through text formats as itself, `bind` writes binary its type reads back; 24,000,000 runs, 8 jobs, 83 s, clean; after the P3.g2 fixes (nesting limit, registry flags, linear encode, mapping rules) again 24,000,000 runs, 149 s, clean. Found: `bind` sent a value whose type it cannot name (an array of a user's enum) as binary under OID 0, now text; box text input not reordering its corners (server does), line/circle text taking a zero line / negative radius; numeric binary keeping digits past dscale that the server cuts (so `[1.50,1]` passed as a numrange); a daterange whose canonical lower bound steps past the last date; numeric text refusing 131072 integer digits; and that pg_snapshot's binary input is as lax as txid_snapshot's. The receive differential then pinned each against the server; known server asymmetries — a snapshot transaction equal to xmax, a finite interval of -2^63 µs, an empty int2vector — are excused by name) · ct n/a — the codecs hold no secret: they convert values the caller already has
 
 **Performance:** not measured
 
@@ -123,8 +123,10 @@ holds:
   length and lower bound, then each element as an i32 length (-1 NULL) and its bytes; an array with
   no element has ndim 0; the upper bound (lower + length - 1) must stay below 2^31-1; the element
   count must fill the dimensions exactly. Text `{…}` per dimension, `[lb:ub]…=` when a lower bound
-  is not 1, the type's delimiter (`;` for box), `NULL`, an element quoted when empty, `NULL` in any
-  case, or holding `"`, `\`, `{`, `}`, the delimiter or white space (`\` escapes `"` and `\`).
+  is not 1, the element type's delimiter (`;` for box and for a domain over box, observed; a user
+  element type's comes from the registry, `pg_type.typdelim`, and is kept in `Array.delim`), `NULL`,
+  an element quoted when empty, `NULL` in any case, or holding `"`, `\`, `{`, `}`, the delimiter or
+  white space (`\` escapes `"` and `\`).
 - **Ranges** of int4, int8, numeric, date, timestamp, timestamptz: a flags byte (0x01 empty, 0x02/0x04
   lower/upper inclusive, 0x08/0x10 lower/upper infinite), then each finite bound as an i32 length
   and the subtype's bytes. Receive makes the value canonical as the server does: an infinite bound is
@@ -135,7 +137,8 @@ holds:
   space (`"` and `\` doubled). Text read back must be canonical already.
 - **Multiranges** of those: an i32 count, then each range with an i32 length. Receive drops empty
   ranges, sorts by lower bound and merges ranges that overlap or touch (`[1,3)` and `[3,5)`, not
-  `[1,3)` and `(3,5]`). Text `{` ranges `,` `}`; read back it must be normalised already.
+  `[1,3)` and `(3,5]`). Text `{` ranges `,` `}`; read back it must be normalised already (checked
+  in one pass: each range starts after the previous one ends, without touching it).
 - **int2vector, oidvector** (`system.zig`): binary the array form, one dimension, lower bound 0,
   flags 0 or 1, no NULL, the element int2/oid; no dimension is refused. The server's send writes an
   empty vector as one dimension of length 0, which its own receive refuses: ours reads it, and an
@@ -166,22 +169,51 @@ holds:
   are their base type's form. **User ranges** without a canonical function keep their bounds as sent
   (no `[a,b)` step); the subtype must be one this module orders (int2/4/8, float4/8, numeric, date,
   time, timestamp, timestamptz, or a domain over one; floats order NaN last and -0 = 0).
+- **The registry's flags.** What `supports`, `textIsServers` and a range's subtype order say of a
+  user type is computed when types are added (`add`; once per call of `addMany` and `load`) as the least
+  fixpoint over the types each is built from, so no call walks the type graph; a type built from
+  itself (which the server's catalog refuses, but a hand-made registry can hold) is unsupported, and
+  decoding one ends at the nesting limit. `load` keeps a type already in the registry as it is,
+  with what it is built from: after an `ALTER TYPE`, load into a fresh registry. An unknown name is
+  `UnknownType` (SQLSTATE 42704, whether the server sends it with the query or with its row).
 - **Mapping rules.** Conversions refuse what would change the value (rust-postgres' and pgx's
-  strictness): an integer column into any Zig integer that holds it (`OutOfRange` otherwise),
-  float4 into f32/f64, float8 into f64 only; text-like columns (text, varchar, name, enum label,
-  json, xml, jsonb, jsonpath) and bytea into `[]const u8`; uuid into `[16]u8`; an enum label into a
-  Zig enum by tag name; a one-dimensional array into a slice (`?T` elements for NULLs); a composite
-  into a struct by attribute name (registry) or position (anonymous row); numeric into
-  `decimal.Decimal` (refused past 12 fractional digits that are not zero, NaN and ±Infinity
-  refused) or `decimal.BigDecimal`; date/timestamp/timestamptz into `datefmt.DateParts` (UTC, offset
-  0 for timestamptz; ±infinity refused); the module's own value types and `Value` as they are; NULL
-  only into `?T`. Parameters: strings, enum tags, a `Value` `.text` and a value whose type has no
-  OID without the registry (an array of a user's type, a user's multirange) go as text (OID 0 in
-  `bind`, the server infers — binary under OID 0 would be read as whatever type it infers; the
-  statement's type in `bindFor`), the rest binary; integers pick int2/int4/int8 by
-  width in `bind`, and convert to the statement's int2/int4/int8/oid/float/numeric in `bindFor`
-  (`OutOfRange` when the value does not fit); `DateParts` with an offset is a timestamptz. `time`
-  also converts timestamps to and from Unix microseconds and calendar parts.
+  strictness).
+  - **Results.** An integer column into any Zig integer that holds it (`OutOfRange` otherwise);
+    float4 into f32/f64, float8 into f64, or into f32/f16 only when exact, float4 into f16 likewise
+    (`OutOfRange`); text-like columns (text, varchar, name, enum label, json, xml, jsonb,
+    jsonpath) and bytea into `[]const u8`; uuid into `[16]u8`, macaddr into `[6]u8`, macaddr8 into
+    `[8]u8`, `"char"` into u8, pg_lsn into u64, int2vector into `[]const i16`, oidvector into
+    `[]const u32` (copied); an enum label into a Zig enum by tag name; a one-dimensional array into
+    a slice (`?T` elements for NULLs); a composite into a struct by attribute name (registry) or
+    position (anonymous row): a struct field with a default value takes it when the record lacks
+    the attribute or position, a positional record with more fields than the struct is a
+    `TypeMismatch`; numeric into `decimal.Decimal` (refused past 12 fractional digits that are not
+    zero, whatever the display scale; NaN and ±Infinity refused) or `decimal.BigDecimal`;
+    date/timestamp/timestamptz into `datefmt.DateParts` (UTC, offset 0 for timestamptz; ±infinity
+    refused); the module's own value types and `Value` as they are (money and the time types map
+    only into these); NULL only into `?T`.
+  - **Parameters.** Strings, enum tags and a `Value` `.text` go as text: OID 0 in `bind` (the
+    server infers; binary under OID 0 would be read as whatever type it infers), the statement's
+    type in `bindFor`. A string for a bytea parameter in `bindFor` goes as its raw bytes, binary;
+    `bind` never takes a string for bytea (send `Value{ .bytea = … }`). The rest goes binary only for
+    a type with a codec here (`supportsIn`), else as its text (a value whose type has no OID
+    without the registry: an array of a user's type, a user's multirange). `bind` picks
+    int2/int4/int8 by width (u64 and wider as numeric), `[16]u8` and `[]const [16]u8` as uuid and
+    uuid[], `DateParts` as timestamp (timestamptz with an offset; `[]DateParts` timestamp[]).
+    `bindFor`/`bindForIn` convert to the statement's parameter type: integers into
+    int2/int4/int8/oid/numeric/float, floats into float4/float8, `DateParts` into
+    date/timestamp/timestamptz, slices into its array type. `OutOfRange`: an integer that does not
+    fit, a float or integer not exact in float4/float8, nanoseconds that are not whole microseconds,
+    a time of day or an offset for a date. `TypeMismatch`: a `DateParts` with an offset for a plain
+    timestamp; a `Value`, bool or payload struct whose own type is not the parameter's (compatible:
+    the same OID, `.oid` into oid/xid/cid/reg*, `.oid8` into oid8/xid8, `.snapshot` into
+    pg_snapshot/txid_snapshot, `.bits` into bit/varbit, `.inet` into inet or, when `is_cidr`, cidr,
+    and an array, range, multirange or record whose own type is the parameter's). `bindForIn` takes
+    the registry: a domain parameter is its base type (chains up to 32 steps) sent under the
+    domain's own OID, the one the server names in `ParameterDescription` (observed); a user enum
+    takes strings, tags and `.text`; a user array takes slices whose elements convert to its
+    element type.
+- `time` also converts timestamps to and from Unix microseconds and calendar parts.
 - **The catalog** (`src/gen/types.zig`): every base, range, multirange and pseudo type of
   `pg_catalog` with OID, name, kind, category, length, element, array type, text delimiter,
   whether it has binary I/O, and a range's subtype / a multirange's range; `oid.<name>` gives each
@@ -220,7 +252,25 @@ Every type of the pinned catalog (`src/gen/types.zig`, 339 types, 231 of them ar
 
 - `name`: 63 bytes, the server's limit (pinned by the receive transcript, lengths 63 and 64).
 - numeric text: at most 16383 fractional digits (dscale's 14 bits) and 131072 integer digits
-  (weight 32767; observed, 131073 overflow on the server).
+  (weight 32767; observed, 131073 overflow on the server). Such a value can have up to 36864 digit
+  groups, more than the binary form's i16 count: the server sends the count cut to 16 bits
+  (observed: 0x9000) and its own receive refuses that; `encodeBinary` writes the same, and
+  `decodeBinary` refuses it as the server does.
+- Nesting: `decode` follows at most `max_depth` (32) levels of containers (an anonymous row inside
+  a row, a domain's base type, …), then `NestingTooDeep`. The server's catalog cannot nest a
+  composite in itself, so only anonymous rows and anyarray nest without bound on the wire.
+- `Registry.load`: at most `load_max_types` (10,000) types per call and `load_max_depth` (32)
+  levels of types built from types; past either, or on a cycle, `InvalidCatalog`.
+- Memory: decoding allocates per element, field or range a `?Value` (some 50 bytes), so a value
+  costs up to about 25 times its text (`{1,1,…}`: 2 bytes an element) and 12 times its binary (a
+  NULL element: 4 bytes); a multirange's ranges, a numeric's digits and a path's points are read
+  into memory of their own size. Bound it with the caller's allocator (a limited arena) or the
+  connection's message size. The text of rows nested in rows doubles its quotes per level, as the
+  server's does: `formatText` of a deeply nested row is exponential in its depth by the format
+  itself.
+- `encodeBinary` and `formatText` take decoded values, or values that hold what decode
+  guarantees (an array's items fill its dimensions, a range's bounds have its subtype); a value
+  breaking that is the caller's bug (a safety-checked panic), not refused.
 - A text value of a type whose output depends on a session setting other than the defaults
   (`bytea_output` aside, which both forms cover) is read in the default form only.
 

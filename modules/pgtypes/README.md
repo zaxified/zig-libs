@@ -10,7 +10,7 @@ network, geometric and time types, int2vector/oidvector, pg_snapshot, arrays of 
 the built-in ranges and multiranges, with a dynamic `Value` chosen by a column's type OID (in
 text, every other type passes through as its text; SPEC.md's coverage ledger lists each); user-defined enums, composites, domains and
 their arrays and ranges through a `Registry` loaded from the server's catalog; rows scanned into
-structs and Zig values bound as parameters (`scan`, `bind`, `bindFor`, `resultFormats`). Planned
+structs and Zig values bound as parameters (`scan`, `bind`, `bindFor`, `bindForIn`, `resultFormats`). Planned
 (SPEC.md, Backlog): the release gates.
 
 **Model after:** the PostgreSQL 19.0 server's send/receive and output functions, observed as a

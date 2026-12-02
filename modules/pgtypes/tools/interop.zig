@@ -260,6 +260,9 @@ const user_ddl = [_][]const u8{
     "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy', 'a b', '')",
     "CREATE TYPE comp AS (a int4, b text, c float8, d mood, e int4[])",
     "CREATE DOMAIN posint AS int4",
+    // A domain over box takes box's array delimiter `;`.
+    "CREATE DOMAIN dbox AS box",
+    "CREATE DOMAIN blob AS bytea",
     "CREATE TYPE floatrange AS RANGE (subtype = float8)",
     "CREATE TYPE nested AS (x comp, y posint, z floatrange, w mood[])",
     "CREATE TABLE tdrop (a int4, b text, c int8)",
@@ -272,9 +275,9 @@ const user_ddl = [_][]const u8{
 };
 
 /// Loaded with what they are built from and their array types.
-const user_types = [_][]const u8{ "mood", "comp", "posint", "nested", "tdrop", "empty_comp", "floatmultirange" };
+const user_types = [_][]const u8{ "mood", "comp", "posint", "nested", "tdrop", "empty_comp", "floatmultirange", "dbox", "blob" };
 
-/// `oid<TAB>name<TAB>kind<TAB>…` per type, sorted by OID: enum labels;
+/// `oid<TAB>name<TAB>kind<TAB>delimiter<TAB>…` per type, sorted by OID: enum labels;
 /// composite `name:oid` per attribute; the base, element, range type; a
 /// range's subtype and canonical flag. `src/replay_test.zig` reads it back.
 fn renderRegistry(gpa: std.mem.Allocator, reg: *const pgtypes.Registry) ![]u8 {
@@ -288,7 +291,7 @@ fn renderRegistry(gpa: std.mem.Allocator, reg: *const pgtypes.Registry) ![]u8 {
     const w = &aw.writer;
     for (oids.items) |o| {
         const u = reg.get(o).?;
-        try w.print("{d}\t{s}\t{t}", .{ o, u.name, u.kind });
+        try w.print("{d}\t{s}\t{t}\t{c}", .{ o, u.name, u.kind, u.delim });
         switch (u.kind) {
             .enumeration => |ls| for (ls) |l| try w.print("\t{s}", .{l}),
             .composite => |attrs| for (attrs) |at| try w.print("\t{s}:{d}", .{ at.name, at.type }),
@@ -495,6 +498,9 @@ const value_corpus = [_]struct { []const u8, []const []const u8 }{
     .{ "_comp", &.{ "ARRAY[ROW(1, 'x', NULL, 'ok', NULL)::comp, NULL, ROW(NULL, NULL, NULL, NULL, NULL)::comp]", "'{}'" } },
     .{ "posint", &.{ "5", "-2147483648" } },
     .{ "_posint", &.{"ARRAY[1, NULL]::posint[]"} },
+    .{ "dbox", &.{"'((1,1),(0,0))'"} },
+    .{ "_dbox", &.{ "ARRAY['((1,1),(0,0))', '((2,3),(0,-1))', NULL]::dbox[]", "'{}'" } },
+    .{ "blob", &.{"'\\x00ff'"} },
     .{ "floatrange", &.{
         "floatrange(1.5, 2.5)",                 "floatrange(2, 2)", "floatrange('-Infinity', 'NaN', '[]')", "'(1.5,2.5]'",
         "'empty'",                              "'(,)'",            "floatrange(1e300, 'Infinity', '[)')",  "'[-0,0]'",
@@ -759,6 +765,36 @@ fn mappingStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, reg: *const pgtypes.Reg
                 bad += 1;
                 std.debug.print("FAIL: mapping: bound parameters scanned back (binary results: {}) differ\n", .{binary});
             }
+        }
+    }
+    {
+        // Domain parameters: the server names the domain's own OID in
+        // ParameterDescription; `bindForIn` converts to the base type. A
+        // string for a bytea (domain) parameter goes as raw binary.
+        var st = try c.prepare("SELECT $1::posint + 1 AS a, $2::blob AS b, length($3::bytea) AS c, $4::dbox[] AS d", .{});
+        defer st.deinit();
+        defer st.close(.{}) catch {};
+        const pt = st.paramTypes();
+        n += 1;
+        if (pt[0] != try typeOid(reg, "posint") or pt[1] != try typeOid(reg, "blob")) {
+            bad += 1;
+            std.debug.print("FAIL: mapping: parameter types {any} are not the domains'\n", .{pt});
+        }
+        const boxes = [_]pgtypes.Value{ .{ .box = .{ .high = .{ .x = 1, .y = 1 }, .low = .{ .x = 0, .y = 0 } } }, .{ .box = .{ .high = .{ .x = 2, .y = 3 }, .low = .{ .x = 0, .y = -1 } } } };
+        var b = try pgtypes.bindForIn(gpa, reg, pt, .{ @as(i64, 41), "a\x00\\b", "\x00\x01\x02", @as([]const pgtypes.Value, &boxes) });
+        defer b.deinit(gpa);
+        var rows = try st.query(b.args());
+        defer rows.deinit();
+        const row = (try rows.next()) orelse return error.NoRow;
+        const S = struct { a: i32, b: []const u8, c: i32, d: pgtypes.Value };
+        const got = try pgtypes.scan(S, a, reg, rows.columns(), row);
+        while (try rows.next()) |_| {}
+        var dw: std.Io.Writer.Allocating = .init(a);
+        try pgtypes.formatText(&dw.writer, got.d);
+        n += 1;
+        if (got.a != 42 or !std.mem.eql(u8, got.b, "a\x00\\b") or got.c != 3 or !std.mem.eql(u8, dw.written(), "{(1,1),(0,0);(2,3),(0,-1)}")) {
+            bad += 1;
+            std.debug.print("FAIL: mapping: domain parameters gave {any} / {s}\n", .{ got, dw.written() });
         }
     }
     return .{ n, bad };

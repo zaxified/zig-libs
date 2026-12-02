@@ -13,21 +13,28 @@
 //! rust-postgres and pgx are: an integer column into any Zig integer that
 //! holds the value; float4 into f32 or f64, float8 into f64; text-like
 //! columns (text, varchar, name, an enum, json, xml, jsonb) and bytea into
-//! `[]const u8`; uuid into `[16]u8`; an enum label into a Zig enum by tag
+//! `[]const u8`; uuid, macaddr, macaddr8 into `[16]u8`, `[6]u8`, `[8]u8`;
+//! `"char"` into u8; pg_lsn into u64; int2vector into `[]const i16`,
+//! oidvector into `[]const u32`; an enum label into a Zig enum by tag
 //! name; an array (one dimension) into a slice; a composite into a struct (by
-//! attribute name when the registry knows it, else by position); numeric
-//! into `decimal.Decimal` (refused past its 12 fractional digits) or
-//! `decimal.BigDecimal`; date, timestamp, timestamptz into
-//! `datefmt.DateParts` (UTC; infinity refused); any of the module's own
-//! value types (`Numeric`, `Inet`, `Interval`, `Range`, …) and `Value`
-//! itself; `?T` takes NULL, any other type refuses it.
+//! attribute name when the registry knows it, else by position; a struct field
+//! with a default value takes it for an attribute or position the record
+//! lacks); numeric into `decimal.Decimal` (refused past its 12 fractional
+//! digits that are not zero) or `decimal.BigDecimal`; date, timestamp,
+//! timestamptz into `datefmt.DateParts` (UTC; infinity refused); any of the
+//! module's own value types (`Numeric`, `Inet`, `Interval`, `Range`, …) and
+//! `Value` itself; `?T` takes NULL, any other type refuses it. money and the
+//! time types map only into `Value` and the module's own types.
 //!
 //! **Parameters.** `bind` encodes a tuple for an ad-hoc query, the type OID
-//! of each from its Zig type; `bindFor` encodes it for a prepared
+//! of each from its Zig type; `bindFor`/`bindForIn` encode it for a prepared
 //! statement's parameter types (`Statement.paramTypes`), converting each
-//! value to its parameter's type. Strings and enum tags go as text (with
-//! OID 0 in `bind`: the server infers the type, as libpq leaves it), the
-//! rest in binary.
+//! value to its parameter's type (a domain parameter as its base type, under
+//! the domain's OID) and refusing what would change it. Strings and enum tags
+//! go as text (with OID 0 in `bind`: the server infers the type, as libpq
+//! leaves it; in `bindFor` a string for a bytea parameter goes as raw binary),
+//! the rest in binary when the module has a codec for the type sent, else as
+//! text.
 //!
 //! **Result formats.** `resultFormats` asks for binary for each column with
 //! a codec here, text for the rest: the opt-in `pg` leaves to the caller
@@ -56,9 +63,9 @@ pub const ScanError = value.DecodeError || error{
     TypeMismatch,
     /// NULL for a type that is not optional.
     UnexpectedNull,
-    /// The value does not fit the Zig type: an integer's range, a float4
-    /// from float8, Decimal's 12 fractional digits, an infinity as
-    /// calendar parts.
+    /// The value does not fit the Zig type: an integer's range, a float8
+    /// into f32 (or a float4 into f16) that is not exact, Decimal's 12
+    /// fractional digits, an infinity as calendar parts.
     OutOfRange,
 };
 
@@ -111,7 +118,7 @@ fn asValue(comptime F: type, gpa: Allocator, reg: ?*const Registry, x: Value) Sc
     if (F == Value) {
         return x;
     } else if (F == decimal.Decimal) {
-        return toDecimal(x);
+        return toDecimal(gpa, x);
     } else if (F == decimal.BigDecimal) {
         return toBigDecimal(gpa, x);
     } else if (F == datefmt.DateParts) {
@@ -120,10 +127,14 @@ fn asValue(comptime F: type, gpa: Allocator, reg: ?*const Registry, x: Value) Sc
         return if (x == @field(std.meta.Tag(Value), tag)) @field(x, tag) else error.TypeMismatch;
     } else switch (@typeInfo(F)) {
         .bool => return if (x == .bool) x.bool else error.TypeMismatch,
-        .int => return std.math.cast(F, intOf(x) orelse return error.TypeMismatch) orelse error.OutOfRange,
-        .float => return switch (x) {
-            .float4 => |f| f,
-            .float8 => |f| if (F == f32) error.TypeMismatch else @floatCast(f),
+        .int => {
+            if (x == .char) return if (F == u8) x.char else error.TypeMismatch;
+            if (x == .pg_lsn) return if (F == u64) x.pg_lsn else error.TypeMismatch;
+            return std.math.cast(F, intOf(x) orelse return error.TypeMismatch) orelse error.OutOfRange;
+        },
+        .float => |fi| return switch (x) {
+            .float4 => |f| if (fi.bits >= 32) @floatCast(f) else floatExact(F, f) orelse error.OutOfRange,
+            .float8 => |f| if (fi.bits >= 64) @floatCast(f) else floatExact(F, f) orelse error.OutOfRange,
             else => error.TypeMismatch,
         },
         .@"enum" => {
@@ -132,6 +143,8 @@ fn asValue(comptime F: type, gpa: Allocator, reg: ?*const Registry, x: Value) Sc
         },
         .array => |arr| {
             if (arr.child == u8 and arr.len == 16 and x == .uuid) return x.uuid;
+            if (arr.child == u8 and arr.len == 6 and x == .macaddr) return x.macaddr;
+            if (arr.child == u8 and arr.len == 8 and x == .macaddr8) return x.macaddr8;
             return error.TypeMismatch;
         },
         .pointer => |p| {
@@ -140,6 +153,8 @@ fn asValue(comptime F: type, gpa: Allocator, reg: ?*const Registry, x: Value) Sc
                 .text, .bytea, .jsonb, .jsonpath => |s| s,
                 else => error.TypeMismatch,
             };
+            if (comptime p.child == i16) if (x == .int2vector) return gpa.dupe(i16, x.int2vector);
+            if (comptime p.child == u32) if (x == .oidvector) return gpa.dupe(u32, x.oidvector);
             if (x != .array) return error.TypeMismatch;
             if (x.array.dims.len > 1) return error.TypeMismatch;
             const items = try gpa.alloc(p.child, x.array.items.len);
@@ -153,13 +168,20 @@ fn asValue(comptime F: type, gpa: Allocator, reg: ?*const Registry, x: Value) Sc
                 .composite => |a| a,
                 else => null,
             } else null else null;
+            // Positionally (no attribute names) the record must not have more
+            // fields than the struct: they would be dropped silently.
+            if (attrs == null and rec.fields.len > info.field_names.len) return error.TypeMismatch;
             var out: F = undefined;
-            inline for (info.field_names, info.field_types, 0..) |name, T, pos| {
-                const k: usize = if (attrs) |a| for (a, 0..) |at, j| {
+            inline for (info.field_names, info.field_types, info.field_attrs, 0..) |name, T, fattrs, pos| {
+                const k: ?usize = if (attrs) |a| for (a, 0..) |at, j| {
                     if (std.mem.eql(u8, at.name, name)) break j;
-                } else return error.MissingColumn else pos;
-                if (k >= rec.fields.len) return error.MissingColumn;
-                @field(out, name) = try as(T, gpa, reg, rec.fields[k].value);
+                } else null else if (pos < rec.fields.len) pos else null;
+                if (k) |kk| {
+                    if (kk >= rec.fields.len) return error.MissingColumn;
+                    @field(out, name) = try as(T, gpa, reg, rec.fields[kk].value);
+                } else if (fattrs.default_value_ptr) |ptr| {
+                    @field(out, name) = @as(*const T, @ptrCast(@alignCast(ptr))).*;
+                } else return error.MissingColumn;
             }
             return out;
         },
@@ -190,24 +212,44 @@ fn intOf(x: Value) ?i128 {
     };
 }
 
-fn numericText(buf: []u8, x: Value) ScanError![]const u8 {
+/// `x` as a Decimal: the text has no trailing zero digits (a numeric's
+/// display scale can be 16383), then at most 12 fractional digits.
+fn toDecimal(gpa: Allocator, x: Value) ScanError!decimal.Decimal {
     if (x != .numeric) return error.TypeMismatch;
     if (x.numeric.isSpecial()) return error.OutOfRange;
-    var w: Writer = .fixed(buf);
-    numeric.numeric.formatText(&w, x.numeric) catch return error.OutOfRange;
-    return w.buffered();
-}
-
-fn toDecimal(x: Value) ScanError!decimal.Decimal {
-    var buf: [256]u8 = undefined;
-    const s = try numericText(&buf, x);
-    // Decimal keeps 12 fractional digits: one more that is not zero would
-    // be rounded away.
+    var aw: Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    numeric.numeric.formatText(&aw.writer, x.numeric) catch return error.OutOfMemory;
+    var s = aw.written();
     if (std.mem.indexOfScalar(u8, s, '.')) |dot| {
-        const frac = s[dot + 1 ..];
-        if (frac.len > decimal.Decimal.scale and std.mem.indexOfNone(u8, frac[decimal.Decimal.scale..], "0") != null) return error.OutOfRange;
+        var end = s.len;
+        while (s[end - 1] == '0') end -= 1;
+        if (s[end - 1] == '.') end -= 1;
+        s = s[0..end];
+        // One more fractional digit than Decimal keeps would be rounded away.
+        if (end > dot and end - dot - 1 > decimal.Decimal.scale) return error.OutOfRange;
     }
     return decimal.Decimal.parse(s) catch error.OutOfRange;
+}
+
+/// `f` as an `F` narrower than its own type, when the value survives
+/// (NaN and the infinities do); null otherwise.
+fn floatExact(comptime F: type, f: anytype) ?F {
+    const d: f64 = f;
+    const g: F = @floatCast(d);
+    if (std.math.isNan(d) or std.math.isInf(d)) return g;
+    return if (@as(f64, g) == d) g else null;
+}
+
+/// The integer `x` as an `F` when exactly representable: its significant
+/// bits (up to the lowest set bit) fit the mantissa.
+fn intToFloatExact(comptime F: type, x: anytype) ?F {
+    const X = @TypeOf(x);
+    const mag: u128 = if (X != comptime_int and @typeInfo(X).int.signedness == .unsigned) x else std.math.cast(u128, @abs(x)) orelse return null;
+    if (mag == 0) return 0;
+    const sig: u32 = 128 - @as(u32, @clz(mag)) - @as(u32, @ctz(mag));
+    if (sig > std.math.floatMantissaBits(F) + 1) return null;
+    return @floatFromInt(x);
 }
 
 fn toBigDecimal(gpa: Allocator, x: Value) ScanError!decimal.BigDecimal {
@@ -266,26 +308,48 @@ pub const Bound = struct {
 };
 
 /// Encodes a tuple of Zig values for an ad-hoc query: integers as int2,
-/// int4 or int8 by their width, floats as float4/float8, bool, `[16]u8` as
-/// uuid, `decimal.Decimal`/`BigDecimal` as numeric, `datefmt.DateParts` as
-/// timestamptz when it carries an offset (else timestamp), slices as arrays,
-/// `Value` and the module's value types by their own type; strings and enum
-/// tags as text with OID 0; null as NULL.
+/// int4 or int8 by their width (u64 and wider as numeric), floats as
+/// float4/float8, bool, `[16]u8` as uuid, `decimal.Decimal`/`BigDecimal` as
+/// numeric, `datefmt.DateParts` as timestamptz when it carries an offset
+/// (else timestamp), slices as arrays (of `[16]u8` as uuid[], of
+/// `DateParts` as timestamp[]), `Value` and the module's value types by their
+/// own type; strings and enum tags as text with OID 0; null as NULL. A string
+/// is never bytea here (the server infers the type from the text): send a
+/// bytea as `Value{ .bytea = bytes }`, or use `bindFor` with the statement's
+/// bytea parameter. A value goes binary only when this module has a codec for
+/// the type it is sent under, else as text.
 pub fn bind(gpa: Allocator, tuple: anytype) BindError!Bound {
-    return bindImpl(gpa, null, tuple);
+    return bindImpl(gpa, null, null, tuple);
 }
 
 /// Encodes a tuple for a prepared statement's parameter types
 /// (`Statement.paramTypes()`; `args()` is for `Statement.query`): each value
 /// is converted to its parameter's type (an integer into int2/int4/int8,
-/// oid, numeric or a float; a float into float4/float8 or numeric; a
-/// DateParts into date, timestamp or timestamptz; a slice into the
-/// parameter's array type; strings and enum tags as text of that type).
+/// oid, numeric or a float; a float into float4/float8; a Decimal into
+/// numeric; a DateParts into date, timestamp or timestamptz; a slice into the
+/// parameter's array type; strings and enum tags as text of that type, a
+/// string for a bytea parameter as raw binary; a `Value{ .text }` as text).
+/// A conversion that would change the value is refused (`OutOfRange`: an
+/// integer that does not fit or a float that is not exact, nanoseconds that
+/// are not whole microseconds, a time of day for a date); a `Value`, bool or
+/// payload struct of another type than the parameter's is a `TypeMismatch`.
+/// `bindFor` knows the built-in types only: `bindForIn` also takes a
+/// registry, for domain, enum and array parameters of user-defined types.
 pub fn bindFor(gpa: Allocator, param_types: []const u32, tuple: anytype) BindError!Bound {
-    return bindImpl(gpa, param_types, tuple);
+    return bindImpl(gpa, null, param_types, tuple);
 }
 
-fn bindImpl(gpa: Allocator, param_types: ?[]const u32, tuple: anytype) BindError!Bound {
+/// `bindFor` with the user-defined types of `reg`: a parameter whose type is
+/// a domain is converted to its base type (domain chains followed, at most
+/// 32 steps) and sent under the domain's own OID, the form the server names
+/// in `ParameterDescription`; an enum parameter takes strings, enum tags and
+/// `.text`; a user array takes slices whose elements convert to its element
+/// type.
+pub fn bindForIn(gpa: Allocator, reg: ?*const Registry, param_types: []const u32, tuple: anytype) BindError!Bound {
+    return bindImpl(gpa, reg, param_types, tuple);
+}
+
+fn bindImpl(gpa: Allocator, reg: ?*const Registry, param_types: ?[]const u32, tuple: anytype) BindError!Bound {
     const T = @TypeOf(tuple);
     const names = @typeInfo(T).@"struct".field_names;
     if (param_types) |pt| if (pt.len != names.len) return error.WrongCount;
@@ -298,7 +362,7 @@ fn bindImpl(gpa: Allocator, param_types: ?[]const u32, tuple: anytype) BindError
     errdefer b.deinit(gpa);
     inline for (names, 0..) |name, i| {
         const want: ?u32 = if (param_types) |pt| pt[i] else null;
-        const p = try param(gpa, @field(tuple, name), want);
+        const p = try param(gpa, reg, @field(tuple, name), want);
         b.values[i] = p.bytes;
         if (param_types == null) b.types[i] = p.type;
         b.formats[i] = p.format;
@@ -308,12 +372,30 @@ fn bindImpl(gpa: Allocator, param_types: ?[]const u32, tuple: anytype) BindError
 
 const Param = struct { type: u32, format: Format, bytes: ?[]const u8 };
 
+/// The base type of a domain (`t` itself for any other type).
+fn baseOf(reg: ?*const Registry, t: u32) BindError!u32 {
+    const r = reg orelse return t;
+    var cur = t;
+    for (0..33) |_| {
+        const u = r.get(cur) orelse return cur;
+        switch (u.kind) {
+            .domain => |base| cur = base,
+            else => return cur,
+        }
+    }
+    return error.TypeMismatch;
+}
+
 /// One value as a parameter of type `want` (null: chosen from the Zig type).
-fn param(gpa: Allocator, x: anytype, want: ?u32) BindError!Param {
+fn param(gpa: Allocator, reg: ?*const Registry, x: anytype, want: ?u32) BindError!Param {
     const X = @TypeOf(x);
-    if (comptime isString(X)) return .{ .type = want orelse 0, .format = .text, .bytes = try gpa.dupe(u8, x) };
+    if (comptime isString(X)) {
+        // A bytea parameter takes the bytes as they are, in binary.
+        if (want) |t| if ((try baseOf(reg, t)) == oid.bytea) return .{ .type = t, .format = .binary, .bytes = try gpa.dupe(u8, x) };
+        return .{ .type = want orelse 0, .format = .text, .bytes = try gpa.dupe(u8, x) };
+    }
     switch (@typeInfo(X)) {
-        .optional => return if (x) |y| param(gpa, y, want) else .{ .type = want orelse 0, .format = .binary, .bytes = null },
+        .optional => return if (x) |y| param(gpa, reg, y, want) else .{ .type = want orelse 0, .format = .binary, .bytes = null },
         .null => return .{ .type = want orelse 0, .format = .binary, .bytes = null },
         .@"enum", .enum_literal => return .{ .type = want orelse 0, .format = .text, .bytes = try gpa.dupe(u8, @tagName(x)) },
         else => {},
@@ -321,18 +403,19 @@ fn param(gpa: Allocator, x: anytype, want: ?u32) BindError!Param {
     // The intermediate value (digits, array items) is scratch.
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
-    const v = try toValue(scratch.allocator(), x, want);
+    const v = try toValue(scratch.allocator(), reg, x, want);
     var aw: Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
-    // With no type to name (an array of a user's type, a user's multirange)
-    // or a `.text` (a label, json, a passed-through text, whose type `.text`
-    // does not say), the text with OID 0, as a Zig string: the server infers
-    // the type and reads the text. Binary under OID 0 would be read as
-    // whatever type the server infers.
+    // Text, with OID 0 when nothing names the type (an array of a user's
+    // type, a user's multirange) or the value is a `.text` (a label, json, a
+    // passed-through text, whose type `.text` does not say): the server
+    // infers the type and reads the text; binary under OID 0 would be read
+    // as whatever type it infers. A type this module has no codec for goes
+    // as its text form too, under its own OID.
     const t = want orelse valueOid(v);
-    if (t == 0 or (want == null and v == .text)) {
+    if (t == 0 or v == .text or !value.supportsIn(reg, t)) {
         value.formatText(&aw.writer, v) catch return error.OutOfMemory;
-        return .{ .type = 0, .format = .text, .bytes = try aw.toOwnedSlice() };
+        return .{ .type = if (want) |w| w else if (t == 0 or v == .text) 0 else t, .format = .text, .bytes = try aw.toOwnedSlice() };
     }
     value.encodeBinary(&aw.writer, v) catch return error.OutOfMemory;
     return .{ .type = t, .format = .binary, .bytes = try aw.toOwnedSlice() };
@@ -402,48 +485,117 @@ fn valueOid(v: Value) u32 {
     };
 }
 
+/// The element type of the array type `t` (a user array, a built-in one;
+/// not int2vector and oidvector, which have their own form).
+fn arrayElem(reg: ?*const Registry, t: u32) ?u32 {
+    if (reg) |r| if (r.get(t)) |u| return switch (u.kind) {
+        .array => |e| e,
+        else => null,
+    };
+    const ty = value.lookup(t) orelse return null;
+    if (t == oid.int2vector or t == oid.oidvector) return null;
+    if (t == oid._record or (ty.category == 'A' and ty.elem != 0)) return ty.elem;
+    return null;
+}
+
+/// The range type of the multirange type `t`.
+fn multirangeRange(reg: ?*const Registry, t: u32) ?u32 {
+    if (reg) |r| if (r.get(t)) |u| return switch (u.kind) {
+        .multirange => |rng| rng,
+        else => null,
+    };
+    const ty = value.lookup(t) orelse return null;
+    return if (ty.kind == 'm') ty.sub else null;
+}
+
+/// A text-like parameter or array element type: a string is its value.
+fn isTextLike(reg: ?*const Registry, t: u32) bool {
+    if (t == oid.text or t == oid.varchar or t == oid.bpchar or t == oid.name) return true;
+    if (reg) |r| if (r.get(t)) |u| return u.kind == .enumeration;
+    return false;
+}
+
+/// A `Value` is sent as type `t` (a domain already resolved) only when it
+/// is a value of that type: no conversion changes a `Value`.
+fn compatible(reg: ?*const Registry, v: Value, t: u32) bool {
+    return switch (v) {
+        .text => true,
+        .oid => t == oid.oid or t == oid.xid or t == oid.cid or value.isReg(t),
+        .oid8 => t == oid.oid8 or t == oid.xid8,
+        .snapshot => t == oid.pg_snapshot or t == oid.txid_snapshot,
+        .bits => t == oid.bit or t == oid.varbit,
+        .inet => |i| t == (if (i.is_cidr) oid.cidr else oid.inet),
+        .array => |a| if (arrayElem(reg, t)) |e| e == a.elem else false,
+        .range => |r| r.type == t,
+        .multirange => |m| if (multirangeRange(reg, t)) |r| r == m.range else false,
+        .record => |r| r.type == t,
+        else => valueOid(v) == t,
+    };
+}
+
 /// A Zig value as a `Value` of type `want` (null: the Zig type decides).
-fn toValue(gpa: Allocator, x: anytype, want: ?u32) BindError!Value {
+fn toValue(gpa: Allocator, reg: ?*const Registry, x: anytype, want: ?u32) BindError!Value {
     const X = @TypeOf(x);
+    // A domain parameter converts as its base type.
+    const w: ?u32 = if (want) |t| try baseOf(reg, t) else null;
     if (X == Value) {
+        if (w) |t| if (!compatible(reg, x, t)) return error.TypeMismatch;
         return x;
     } else if (comptime isString(X)) {
         // A string inside an array: an element of a text-like type, whose
-        // binary form is its bytes.
-        const t = want orelse oid.text;
-        if (t != oid.text and t != oid.varchar and t != oid.bpchar and t != oid.name) return error.TypeMismatch;
+        // binary form is its bytes, or of bytea.
+        const t = w orelse oid.text;
+        if (t == oid.bytea) return .{ .bytea = x };
+        if (!isTextLike(reg, t)) return error.TypeMismatch;
         return .{ .text = x };
     } else if (X == decimal.Decimal) {
         var buf: [decimal.Decimal.str_buf_len]u8 = undefined;
-        return numericFor(gpa, x.toString(&buf), want);
+        return numericFor(gpa, x.toString(&buf), w);
     } else if (X == decimal.BigDecimal) {
         const s = x.toStringAlloc(gpa) catch |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.OutOfRange,
         };
         defer gpa.free(s);
-        return numericFor(gpa, s, want);
+        return numericFor(gpa, s, w);
     } else if (X == datefmt.DateParts) {
-        const t = want orelse if (x.off_min != null) oid.timestamptz else oid.timestamp;
+        const t = w orelse if (x.off_min != null) oid.timestamptz else oid.timestamp;
+        // The wire has microseconds: finer would be cut.
+        if (x.nanosecond % 1000 != 0) return error.OutOfRange;
         return switch (t) {
-            oid.date => .{ .date = time.partsToDate(x) orelse return error.OutOfRange },
-            oid.timestamp => .{ .timestamp = time.partsToTimestamp(x) orelse return error.OutOfRange },
+            oid.date => blk: {
+                if (x.hour != 0 or x.minute != 0 or x.second != 0 or x.nanosecond != 0 or x.off_min != null) return error.OutOfRange;
+                break :blk .{ .date = time.partsToDate(x) orelse return error.OutOfRange };
+            },
+            oid.timestamp => blk: {
+                if (x.off_min != null) return error.TypeMismatch;
+                break :blk .{ .timestamp = time.partsToTimestamp(x) orelse return error.OutOfRange };
+            },
             oid.timestamptz => .{ .timestamptz = time.partsToTimestamp(x) orelse return error.OutOfRange },
             else => error.TypeMismatch,
         };
     } else if (comptime payloadTag(X)) |tag| {
-        return @unionInit(Value, tag, x);
+        const v = @unionInit(Value, tag, x);
+        if (w) |t| if (!compatible(reg, v, t)) return error.TypeMismatch;
+        return v;
     } else switch (@typeInfo(X)) {
-        .bool => return .{ .bool = x },
+        .bool => {
+            if (w) |t| if (t != oid.bool) return error.TypeMismatch;
+            return .{ .bool = x };
+        },
+        .@"enum", .enum_literal => {
+            if (!isTextLike(reg, w orelse oid.text)) return error.TypeMismatch;
+            return .{ .text = @tagName(x) };
+        },
         .int, .comptime_int => {
-            const t = want orelse intOid(X, x);
+            const t = w orelse intOid(X, x);
             return switch (t) {
                 oid.int2 => .{ .int2 = std.math.cast(i16, x) orelse return error.OutOfRange },
                 oid.int4 => .{ .int4 = std.math.cast(i32, x) orelse return error.OutOfRange },
                 oid.int8 => .{ .int8 = std.math.cast(i64, x) orelse return error.OutOfRange },
                 oid.oid => .{ .oid = std.math.cast(u32, x) orelse return error.OutOfRange },
-                oid.float4 => .{ .float4 = @floatFromInt(x) },
-                oid.float8 => .{ .float8 = @floatFromInt(x) },
+                oid.float4 => .{ .float4 = intToFloatExact(f32, x) orelse return error.OutOfRange },
+                oid.float8 => .{ .float8 = intToFloatExact(f64, x) orelse return error.OutOfRange },
                 oid.numeric => blk: {
                     var buf: [48]u8 = undefined;
                     break :blk numericFor(gpa, std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable, oid.numeric);
@@ -452,26 +604,26 @@ fn toValue(gpa: Allocator, x: anytype, want: ?u32) BindError!Value {
             };
         },
         .float, .comptime_float => {
-            const t = want orelse if (X == f32) oid.float4 else oid.float8;
+            const t = w orelse if (X == f32) oid.float4 else oid.float8;
             return switch (t) {
-                oid.float4 => .{ .float4 = @floatCast(x) },
-                oid.float8 => .{ .float8 = x },
+                oid.float4 => .{ .float4 = floatExact(f32, x) orelse return error.OutOfRange },
+                oid.float8 => .{ .float8 = @floatCast(x) },
                 else => error.TypeMismatch,
             };
         },
         .array => |a| {
-            if (a.child == u8 and a.len == 16 and (want == null or want == oid.uuid)) return .{ .uuid = x };
+            if (a.child == u8 and a.len == 16 and (w == null or w == oid.uuid)) return .{ .uuid = x };
             return error.TypeMismatch;
         },
         .pointer => |p| {
             if (p.size != .slice) @compileError("pgtypes.bind: no parameter form for " ++ @typeName(X));
-            const elem: u32 = if (want) |t| (if (value.lookup(t)) |ty| ty.elem else return error.TypeMismatch) else elemOid(p.child);
+            const elem: u32 = if (w) |t| (arrayElem(reg, t) orelse return error.TypeMismatch) else elemOid(p.child);
             if (elem == 0) return error.TypeMismatch;
             const items = try gpa.alloc(?Value, x.len);
             for (items, x) |*o, it| o.* = if (@typeInfo(p.child) == .optional)
-                (if (it) |y| try toValue(gpa, y, elem) else null)
+                (if (it) |y| try toValue(gpa, reg, y, elem) else null)
             else
-                try toValue(gpa, it, elem);
+                try toValue(gpa, reg, it, elem);
             const dims: []const container.Dim = if (x.len == 0) &.{} else try gpa.dupe(container.Dim, &.{.{ .len = @intCast(x.len), .lower = 1 }});
             return .{ .array = .{ .elem = elem, .dims = dims, .items = items } };
         },
@@ -502,6 +654,7 @@ fn elemOid(comptime E: type) u32 {
         .bool => oid.bool,
         .int => intOid(T, 0),
         .float => if (T == f32) oid.float4 else oid.float8,
+        .array => |a| if (a.child == u8 and a.len == 16) oid.uuid else 0,
         else => if (T == decimal.Decimal or T == decimal.BigDecimal) oid.numeric else if (T == datefmt.DateParts) oid.timestamp else 0,
     };
 }
@@ -574,7 +727,8 @@ test "as: integer ranges, floats, numeric to Decimal, calendar parts" {
     try testing.expectError(error.OutOfRange, as(u8, a, null, .{ .int4 = 300 }));
     try testing.expectError(error.OutOfRange, as(i16, a, null, .{ .int8 = -40000 }));
     try testing.expectEqual(@as(f64, 1.5), try as(f64, a, null, .{ .float4 = 1.5 }));
-    try testing.expectError(error.TypeMismatch, as(f32, a, null, .{ .float8 = 1.5 }));
+    try testing.expectEqual(@as(f32, 1.5), try as(f32, a, null, .{ .float8 = 1.5 }));
+    try testing.expectError(error.OutOfRange, as(f32, a, null, .{ .float8 = 0.1 }));
     const n = try value.decode(a, oid.numeric, .text, "12.340000000000");
     try testing.expectEqual(try decimal.Decimal.parse("12.34"), try as(decimal.Decimal, a, null, n));
     const fine = try value.decode(a, oid.numeric, .text, "0.0000000000001");
@@ -641,6 +795,215 @@ test "bind and bindFor: OIDs and encodings" {
     try testing.expectError(error.OutOfRange, bindFor(gpa, &.{oid.int2}, .{70000}));
     try testing.expectError(error.TypeMismatch, bindFor(gpa, &.{oid.numeric}, .{1.5}));
     try testing.expectError(error.WrongCount, bindFor(gpa, &.{ oid.int4, oid.int4 }, .{1}));
+}
+
+fn decodeTo(a: Allocator, t: u32, f: Format, b: []const u8) !Value {
+    return value.decode(a, t, f, b);
+}
+
+test "bindFor: H1 a string for a bytea parameter goes as raw binary" {
+    const gpa = testing.allocator;
+    var b = try bindFor(gpa, &.{ oid.bytea, oid._bytea, oid.text }, .{ "a\x00\\b", @as([]const []const u8, &.{"x\x01"}), "t" });
+    defer b.deinit(gpa);
+    try testing.expectEqual(Format.binary, b.formats[0]);
+    try testing.expectEqualSlices(u8, "a\x00\\b", b.values[0].?);
+    try testing.expectEqual(Format.binary, b.formats[1]);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const arr = try decodeTo(arena.allocator(), oid._bytea, .binary, b.values[1].?);
+    try testing.expectEqualSlices(u8, "x\x01", arr.array.items[0].?.bytea);
+    try testing.expectEqual(Format.text, b.formats[2]);
+    // bind: a string stays text, OID 0.
+    var u = try bind(gpa, .{"abc"});
+    defer u.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), u.types[0]);
+    try testing.expectEqual(Format.text, u.formats[0]);
+}
+
+test "bindFor: H2 refuses a Value of another type" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectError(error.TypeMismatch, bindFor(gpa, &.{oid.int4}, .{Value{ .int8 = 1 }}));
+    try testing.expectError(error.TypeMismatch, bindFor(gpa, &.{oid.int4}, .{true}));
+    try testing.expectError(error.TypeMismatch, bindFor(gpa, &.{oid.int4}, .{time.Interval{ .micros = 1, .days = 0, .months = 0 }}));
+    const ip = try decodeTo(a, oid.inet, .text, "10.0.0.1/8");
+    const cidr = try decodeTo(a, oid.cidr, .text, "10.0.0.0/8");
+    try testing.expectError(error.TypeMismatch, bindFor(gpa, &.{oid.text}, .{ip.inet}));
+    try testing.expectError(error.TypeMismatch, bindFor(gpa, &.{oid.inet}, .{cidr}));
+    try testing.expectError(error.TypeMismatch, bindFor(gpa, &.{oid.int8}, .{Value{ .oid = 5 }}));
+    var ok = try bindFor(gpa, &.{ oid.inet, oid.cidr, oid.regclass, oid.oid, oid.bool, oid.interval }, .{ ip, cidr, Value{ .oid = 5 }, Value{ .oid = 5 }, true, time.Interval{ .micros = 1, .days = 0, .months = 0 } });
+    defer ok.deinit(gpa);
+    for (ok.formats) |f| try testing.expectEqual(Format.binary, f);
+    // An array whose element type is not the parameter's.
+    const items = [_]?Value{.{ .int4 = 1 }};
+    const arr = Value{ .array = .{ .elem = oid.int4, .dims = &.{.{ .len = 1, .lower = 1 }}, .items = &items } };
+    var good = try bindFor(gpa, &.{oid._int4}, .{arr});
+    defer good.deinit(gpa);
+    try testing.expectEqual(Format.binary, good.formats[0]);
+    try testing.expectError(error.TypeMismatch, bindFor(gpa, &.{oid._int8}, .{arr}));
+    try testing.expectError(error.TypeMismatch, bindFor(gpa, &.{oid.int4}, .{arr}));
+}
+
+test "bindFor: H3 a Value .text goes as text under the parameter's type" {
+    const gpa = testing.allocator;
+    var b = try bindFor(gpa, &.{ oid.int4, oid.jsonb }, .{ Value{ .text = "12" }, Value{ .text = "{\"a\": 1}" } });
+    defer b.deinit(gpa);
+    try testing.expectEqualSlices(Format, &.{ .text, .text }, b.formats);
+    try testing.expectEqualStrings("12", b.values[0].?);
+    try testing.expectEqual(@as(usize, 0), b.types.len);
+}
+
+test "bindFor: H4 refuses a float or integer that would change" {
+    const gpa = testing.allocator;
+    try testing.expectError(error.OutOfRange, bindFor(gpa, &.{oid.float4}, .{@as(f64, 0.1)}));
+    try testing.expectError(error.OutOfRange, bindFor(gpa, &.{oid.float4}, .{@as(f64, 1e300)}));
+    try testing.expectError(error.OutOfRange, bindFor(gpa, &.{oid.float4}, .{@as(i32, 16777217)}));
+    try testing.expectError(error.OutOfRange, bindFor(gpa, &.{oid.float8}, .{@as(i64, (1 << 53) + 1)}));
+    var b = try bindFor(gpa, &.{ oid.float4, oid.float4, oid.float4, oid.float4, oid.float8, oid.float8 }, .{ @as(f64, 0.5), std.math.nan(f64), -std.math.inf(f64), @as(i32, 16777216), @as(i64, 1 << 53), @as(u64, std.math.maxInt(u64) - 2047) });
+    defer b.deinit(gpa);
+    try testing.expectEqualSlices(u8, "\x3f\x00\x00\x00", b.values[0].?);
+    // As: float8 into f32/f16 and float4 into f16 only when exact.
+    try testing.expectEqual(@as(f32, 0.5), try as(f32, gpa, null, .{ .float8 = 0.5 }));
+    try testing.expectError(error.OutOfRange, as(f32, gpa, null, .{ .float8 = 0.1 }));
+    try testing.expect(std.math.isNan(try as(f32, gpa, null, .{ .float8 = std.math.nan(f64) })));
+    try testing.expectEqual(@as(f16, 0.5), try as(f16, gpa, null, .{ .float4 = 0.5 }));
+    try testing.expectError(error.OutOfRange, as(f16, gpa, null, .{ .float4 = 0.1 }));
+    try testing.expectEqual(@as(f64, 0.1), try as(f64, gpa, null, .{ .float8 = 0.1 }));
+}
+
+test "bindFor: H5 DateParts nanoseconds, date fields, offset" {
+    const gpa = testing.allocator;
+    const base: datefmt.DateParts = .{ .year = 2000, .month = 1, .day = 2 };
+    var fine = base;
+    fine.nanosecond = 1_000;
+    var cut = base;
+    cut.nanosecond = 1_500;
+    var timed = base;
+    timed.hour = 1;
+    var off = base;
+    off.off_min = 60;
+    try testing.expectError(error.OutOfRange, bindFor(gpa, &.{oid.timestamp}, .{cut}));
+    try testing.expectError(error.OutOfRange, bind(gpa, .{cut}));
+    try testing.expectError(error.OutOfRange, bindFor(gpa, &.{oid.date}, .{timed}));
+    try testing.expectError(error.OutOfRange, bindFor(gpa, &.{oid.date}, .{off}));
+    try testing.expectError(error.OutOfRange, bindFor(gpa, &.{oid.date}, .{fine}));
+    try testing.expectError(error.TypeMismatch, bindFor(gpa, &.{oid.timestamp}, .{off}));
+    var b = try bindFor(gpa, &.{ oid.timestamp, oid.timestamptz, oid.date }, .{ fine, off, base });
+    defer b.deinit(gpa);
+    try testing.expectEqual(@as(usize, 3), b.values.len);
+}
+
+test "bindForIn: M1 domain, enum and array parameters of user types" {
+    const gpa = testing.allocator;
+    var reg: Registry = .init(gpa);
+    defer reg.deinit();
+    try reg.add(.{ .oid = 70010, .name = "posint2", .kind = .{ .domain = oid.int4 } });
+    try reg.add(.{ .oid = 70011, .name = "posint3", .kind = .{ .domain = 70010 } });
+    try reg.add(.{ .oid = 70012, .name = "blob", .kind = .{ .domain = oid.bytea } });
+    try reg.add(.{ .oid = 70013, .name = "mood", .kind = .{ .enumeration = &.{ "sad", "ok" } } });
+    try reg.add(.{ .oid = 70014, .name = "_mood", .kind = .{ .array = 70013 } });
+    try reg.add(.{ .oid = 70015, .name = "loop", .kind = .{ .domain = 70015 } });
+    const Mood = enum { sad, ok };
+    var b = try bindForIn(gpa, &reg, &.{ 70010, 70011, 70012, 70013, 70013, 70014, 70014 }, .{ @as(i64, 7), 8, "ab", "ok", Mood.sad, @as([]const []const u8, &.{ "sad", "ok" }), @as([]const Mood, &.{.ok}) });
+    defer b.deinit(gpa);
+    try testing.expectEqualSlices(u8, "\x00\x00\x00\x07", b.values[0].?);
+    try testing.expectEqualSlices(u8, "\x00\x00\x00\x08", b.values[1].?);
+    try testing.expectEqualSlices(Format, &.{ .binary, .binary, .binary, .text, .text, .binary, .binary }, b.formats);
+    try testing.expectEqualStrings("ab", b.values[2].?);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const arr = try reg.decode(arena.allocator(), 70014, .binary, b.values[5].?);
+    try testing.expectEqualStrings("ok", arr.array.items[1].?.text);
+    try testing.expectError(error.OutOfRange, bindForIn(gpa, &reg, &.{70010}, .{@as(i64, 1) << 40}));
+    try testing.expectError(error.TypeMismatch, bindForIn(gpa, &reg, &.{70010}, .{Value{ .int8 = 1 }}));
+    try testing.expectError(error.TypeMismatch, bindForIn(gpa, &reg, &.{70015}, .{1}));
+    // Without the registry the user's array has no element type.
+    try testing.expectError(error.TypeMismatch, bindFor(gpa, &.{70014}, .{@as([]const []const u8, &.{"ok"})}));
+}
+
+test "as: M5 a record into a struct, positional and by name, with defaults" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var reg: Registry = .init(testing.allocator);
+    defer reg.deinit();
+    try reg.add(.{ .oid = 70003, .name = "pair", .kind = .{ .composite = &.{ .{ .name = "a", .type = oid.int4 }, .{ .name = "b", .type = oid.text } } } });
+    const v = try reg.decode(a, 70003, .text, "(5,x)");
+    try testing.expectError(error.TypeMismatch, as(struct { i32 }, a, null, v));
+    try testing.expectError(error.TypeMismatch, as(struct { first: i32 }, a, null, v));
+    try testing.expectError(error.MissingColumn, as(struct { first: i32, second: []const u8, third: u8 }, a, null, v));
+    const p = try as(struct { first: i32, second: []const u8, third: u8 = 4 }, a, null, v);
+    try testing.expectEqual(@as(u8, 4), p.third);
+    // By name: a missing attribute takes the default, else MissingColumn; extra attributes are skipped.
+    const q = try as(struct { a: i32, c: u8 = 3 }, a, &reg, v);
+    try testing.expectEqual(@as(u8, 3), q.c);
+    try testing.expectEqual(@as(i32, 5), q.a);
+    try testing.expectError(error.MissingColumn, as(struct { a: i32, c: u8 }, a, &reg, v));
+}
+
+test "as: M6 char, pg_lsn, macaddr, vectors" {
+    const a = testing.allocator;
+    try testing.expectEqual(@as(u8, 'x'), try as(u8, a, null, .{ .char = 'x' }));
+    try testing.expectError(error.TypeMismatch, as(i32, a, null, .{ .char = 'x' }));
+    try testing.expectEqual(@as(u64, 0x1_0000_0001), try as(u64, a, null, .{ .pg_lsn = 0x1_0000_0001 }));
+    try testing.expectError(error.TypeMismatch, as(u32, a, null, .{ .pg_lsn = 1 }));
+    try testing.expectEqual([6]u8{ 1, 2, 3, 4, 5, 6 }, try as([6]u8, a, null, .{ .macaddr = .{ 1, 2, 3, 4, 5, 6 } }));
+    try testing.expectEqual([8]u8{ 1, 2, 3, 4, 5, 6, 7, 8 }, try as([8]u8, a, null, .{ .macaddr8 = .{ 1, 2, 3, 4, 5, 6, 7, 8 } }));
+    const iv = [_]i16{ 1, -2 };
+    const ov = [_]u32{ 7, 9 };
+    const x = try as([]const i16, a, null, .{ .int2vector = &iv });
+    defer a.free(x);
+    try testing.expectEqualSlices(i16, &iv, x);
+    const y = try as([]const u32, a, null, .{ .oidvector = &ov });
+    defer a.free(y);
+    try testing.expectEqualSlices(u32, &ov, y);
+}
+
+test "bind: M7 a slice of [16]u8 is uuid[]" {
+    const gpa = testing.allocator;
+    const ids = [_][16]u8{ @splat(1), @splat(2) };
+    var b = try bind(gpa, .{@as([]const [16]u8, &ids)});
+    defer b.deinit(gpa);
+    try testing.expectEqual(oid._uuid, b.types[0]);
+    var s = try bindFor(gpa, &.{oid._uuid}, .{@as([]const [16]u8, &ids)});
+    defer s.deinit(gpa);
+    try testing.expectEqualSlices(u8, b.values[0].?, s.values[0].?);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const arr = try decodeTo(arena.allocator(), oid._uuid, .binary, b.values[0].?);
+    try testing.expectEqual(ids[1], arr.array.items[1].?.uuid);
+}
+
+test "as: L5 numeric with a large display scale into Decimal" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var text: [400]u8 = @splat('0');
+    text[0] = '0';
+    text[1] = '.';
+    text[2] = '5';
+    const n = try decodeTo(a, oid.numeric, .text, &text);
+    try testing.expectEqual(try decimal.Decimal.parse("0.5"), try as(decimal.Decimal, a, null, n));
+    text[399] = '1';
+    const fine = try decodeTo(a, oid.numeric, .text, &text);
+    try testing.expectError(error.OutOfRange, as(decimal.Decimal, a, null, fine));
+    try testing.expectEqual(try decimal.Decimal.parse("7"), try as(decimal.Decimal, a, null, try decodeTo(a, oid.numeric, .text, "7.000")));
+}
+
+test "bindFor: L7 a value goes binary only for a type with a codec" {
+    const gpa = testing.allocator;
+    const items = [_]?Value{ .{ .text = "'a' 'b'" }, null };
+    const arr = Value{ .array = .{ .elem = oid.tsvector, .dims = &.{.{ .len = 2, .lower = 1 }}, .items = &items } };
+    var b = try bindFor(gpa, &.{oid._tsvector}, .{arr});
+    defer b.deinit(gpa);
+    try testing.expectEqual(Format.text, b.formats[0]);
+    try testing.expectEqualStrings("{\"'a' 'b'\",NULL}", b.values[0].?);
+    var u = try bind(gpa, .{arr});
+    defer u.deinit(gpa);
+    try testing.expectEqual(Format.text, u.formats[0]);
+    try testing.expectEqual(oid._tsvector, u.types[0]);
 }
 
 test "resultFormats: binary where a codec exists" {

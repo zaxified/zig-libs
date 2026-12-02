@@ -33,6 +33,18 @@ pub const Registry = struct {
         kind: Kind,
         /// The array delimiter (pg_type.typdelim).
         delim: u8 = ',',
+        /// Set by the registry from the types this one is built from
+        /// (`add` ignores what the caller passes).
+        computed: Computed = .{},
+    };
+
+    /// What `supports`, `textIsServers` and a range's subtype order say of
+    /// a type, kept so that none of them walks the type graph per call.
+    pub const Computed = struct {
+        supported: bool = false,
+        text_servers: bool = false,
+        /// A range over it is ordered here (a domain over an orderable type).
+        orderable: bool = false,
     };
 
     pub const Kind = union(enum) {
@@ -65,8 +77,23 @@ pub const Registry = struct {
         r.arena.deinit();
     }
 
-    /// Adds (or replaces) a type; its slices are copied.
+    /// Adds (or replaces) a type; its slices are copied. Each call
+    /// recomputes every type's `computed` flags: a type may be added before
+    /// the ones it is built from.
     pub fn add(r: *Registry, t: UserType) Allocator.Error!void {
+        try r.put(t);
+        r.refresh();
+    }
+
+    /// `add` of each type, with one recomputation at the end (adding n
+    /// types one by one recomputes n times).
+    pub fn addMany(r: *Registry, ts: []const UserType) Allocator.Error!void {
+        // Types put before an error keep flags that hold for what is there.
+        defer r.refresh();
+        for (ts) |t| try r.put(t);
+    }
+
+    fn put(r: *Registry, t: UserType) Allocator.Error!void {
         const a = r.arena.allocator();
         var copy = t;
         copy.name = try a.dupe(u8, t.name);
@@ -83,7 +110,29 @@ pub const Registry = struct {
             },
             else => {},
         }
+        copy.computed = .{};
         try r.types.put(r.arena.child_allocator, t.oid, copy);
+    }
+
+    /// The least fixpoint of `value.userFlags` over every type: from
+    /// all-false, a pass sets what the types' parts now allow, until a pass
+    /// changes nothing. Each pass flips at least one of 3 flags of some type
+    /// from false to true, so it ends; a type built from itself stays false.
+    fn refresh(r: *Registry) void {
+        var it = r.types.valueIterator();
+        while (it.next()) |u| u.computed = .{};
+        var changed = true;
+        while (changed) {
+            changed = false;
+            it = r.types.valueIterator();
+            while (it.next()) |u| {
+                const f = value.userFlags(r, u);
+                if (!std.meta.eql(f, u.computed)) {
+                    u.computed = f;
+                    changed = true;
+                }
+            }
+        }
     }
 
     pub fn get(r: *const Registry, type_oid: u32) ?*const UserType {
@@ -112,30 +161,44 @@ pub const Registry = struct {
         InvalidCatalog,
     };
 
+    /// The most types one `load` call adds, and the deepest chain of types
+    /// built from types it follows; past either the catalog is refused
+    /// (InvalidCatalog). Neither is near what a schema has: they bound what a
+    /// hostile or broken catalog costs.
+    pub const load_max_types = 10_000;
+    pub const load_max_depth = 32;
+
     /// Loads the named types (any form `::regtype` reads: `mood`,
     /// `public.comp`, `comp[]`) from the server, with every user-defined
     /// type they are built from and each one's array type. A type of a kind
     /// with no codec here (a base type of an extension, a pseudo type) is
     /// left out: `supports` says false for it and for what contains it.
+    /// A type already in the registry is kept as it is, with what it is
+    /// built from: after an `ALTER TYPE`, load into a fresh registry.
     pub fn load(r: *Registry, c: *pg.conn.Conn, names: []const []const u8) LoadError!void {
+        // Types put before an error keep flags that hold for what is there.
+        defer r.refresh();
+        var count: usize = 0;
         for (names) |name| {
-            var rows = try c.query("SELECT $1::regtype::oid", .{ .values = &.{name} });
+            // 42704 comes with the query or with its first row, by exec mode.
+            var rows = c.query("SELECT $1::regtype::oid", .{ .values = &.{name} }) catch |e| return mapUnknown(c, e);
             defer rows.deinit();
             const row = (rows.next() catch |e| return mapUnknown(c, e)) orelse return error.InvalidCatalog;
             const t = parseOid(row.get(0)) orelse return error.InvalidCatalog;
             while (try rows.next()) |_| {}
-            try r.loadOid(c, t);
+            try r.loadOid(c, t, 0, &count);
         }
     }
 
     /// `::regtype` refuses an unknown name with SQLSTATE 42704.
-    fn mapUnknown(c: *pg.conn.Conn, e: pg.conn.RowsError) LoadError {
+    fn mapUnknown(c: *pg.conn.Conn, e: LoadError) LoadError {
         if (e == error.ServerError) if (c.serverError()) |se| if (se.sqlstate.eql("42704")) return error.UnknownType;
         return e;
     }
 
-    fn loadOid(r: *Registry, c: *pg.conn.Conn, t: u32) LoadError!void {
+    fn loadOid(r: *Registry, c: *pg.conn.Conn, t: u32, depth: usize, count: *usize) LoadError!void {
         if (t == 0 or value.lookup(t) != null or r.types.contains(t)) return;
+        if (depth >= load_max_depth or count.* >= load_max_types) return error.InvalidCatalog;
         const a = r.arena.allocator();
         var buf: [16]u8 = undefined;
         const key = std.fmt.bufPrint(&buf, "{d}", .{t}) catch unreachable;
@@ -173,11 +236,11 @@ pub const Registry = struct {
                     .name = try a.dupe(u8, row.get(0) orelse return error.InvalidCatalog),
                     .type = parseOid(row.get(1)) orelse return error.InvalidCatalog,
                 });
-                for (attrs.items) |at| try r.loadOid(c, at.type);
+                for (attrs.items) |at| try r.loadOid(c, at.type, depth + 1, count);
                 break :blk .{ .composite = attrs.items };
             },
             'd' => blk: {
-                try r.loadOid(c, base);
+                try r.loadOid(c, base, depth + 1, count);
                 break :blk .{ .domain = base };
             },
             'r' => blk: {
@@ -187,7 +250,7 @@ pub const Registry = struct {
                 const sub = parseOid(row.get(0)) orelse return error.InvalidCatalog;
                 const canon = std.mem.eql(u8, row.get(1) orelse "", "t");
                 while (try rows.next()) |_| {}
-                try r.loadOid(c, sub);
+                try r.loadOid(c, sub, depth + 1, count);
                 break :blk .{ .range = .{ .sub = sub, .canonical = canon } };
             },
             'm' => blk: {
@@ -196,17 +259,18 @@ pub const Registry = struct {
                 const row = (try rows.next()) orelse return error.InvalidCatalog;
                 const rng = parseOid(row.get(0)) orelse return error.InvalidCatalog;
                 while (try rows.next()) |_| {}
-                try r.loadOid(c, rng);
+                try r.loadOid(c, rng, depth + 1, count);
                 break :blk .{ .multirange = rng };
             },
             'b' => if (category == 'A' and elem != 0) blk: {
-                try r.loadOid(c, elem);
+                try r.loadOid(c, elem, depth + 1, count);
                 break :blk .{ .array = elem };
             } else return,
             else => return,
         };
         try r.types.put(r.arena.child_allocator, t, .{ .oid = t, .name = name, .kind = kind, .delim = delim });
-        try r.loadOid(c, array);
+        count.* += 1;
+        try r.loadOid(c, array, depth + 1, count);
     }
 
     fn strings(r: *Registry, c: *pg.conn.Conn, sql: []const u8, key: []const u8) LoadError![]const []const u8 {
@@ -296,4 +360,66 @@ test "registry: enum, composite, domain, user range (the server's forms, observe
     try testing.expectEqual(@as(usize, 2), ma.array.items.len);
     try testing.expect(!r.supports(70007) and r.supports(70003) and !value.supports(70003));
     try testing.expectError(error.UnsupportedType, value.decode(a, 70001, .binary, "ok"));
+}
+
+test "registry: cycles and add order (flags are a least fixpoint, no walk per call)" {
+    var r: Registry = .init(testing.allocator);
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // An array added before its element: supported once the element is.
+    try r.add(.{ .oid = 71002, .name = "_mood", .kind = .{ .array = 71001 } });
+    try testing.expect(!r.supports(71002));
+    try r.add(.{ .oid = 71001, .name = "mood", .kind = .{ .enumeration = &.{"ok"} } });
+    try testing.expect(r.supports(71002) and r.textIsServers(71002));
+    // A composite holding an array of itself, two domains over each other:
+    // the server's catalog has neither; here they are unsupported, and
+    // decoding them ends.
+    try r.add(.{ .oid = 71003, .name = "selfish", .kind = .{ .composite = &.{.{ .name = "x", .type = 71004 }} } });
+    try r.add(.{ .oid = 71004, .name = "_selfish", .kind = .{ .array = 71003 } });
+    try r.add(.{ .oid = 71005, .name = "d1", .kind = .{ .domain = 71006 } });
+    try r.add(.{ .oid = 71006, .name = "d2", .kind = .{ .domain = 71005 } });
+    for ([_]u32{ 71003, 71004, 71005, 71006 }) |t| try testing.expect(!r.supports(t) and !r.textIsServers(t));
+    try testing.expectError(error.UnsupportedType, r.decode(a, 71005, .binary, "x"));
+    try testing.expectError(error.NestingTooDeep, r.decode(a, 71005, .text, "x"));
+    // A range over a domain over a domain over int4 orders its bounds.
+    try r.add(.{ .oid = 71009, .name = "rng", .kind = .{ .range = .{ .sub = 71008, .canonical = false } } });
+    try r.add(.{ .oid = 71008, .name = "dd", .kind = .{ .domain = 71007 } });
+    try r.add(.{ .oid = 71007, .name = "d", .kind = .{ .domain = oid.int4 } });
+    try testing.expect(r.supports(71009));
+    try testing.expectError(error.InvalidText, r.decode(a, 71009, .text, "[3,1)"));
+    // addMany: the same flags with one recomputation.
+    var m: Registry = .init(testing.allocator);
+    defer m.deinit();
+    try m.addMany(&.{
+        .{ .oid = 71009, .name = "rng", .kind = .{ .range = .{ .sub = 71008, .canonical = false } } },
+        .{ .oid = 71008, .name = "dd", .kind = .{ .domain = 71007 } },
+        .{ .oid = 71007, .name = "d", .kind = .{ .domain = oid.int4 } },
+        .{ .oid = 71005, .name = "d1", .kind = .{ .domain = 71006 } },
+        .{ .oid = 71006, .name = "d2", .kind = .{ .domain = 71005 } },
+    });
+    try testing.expect(m.supports(71009) and !m.supports(71005));
+}
+
+test "registry: a user element type's delimiter (a domain over box: `;`, observed)" {
+    var r: Registry = .init(testing.allocator);
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try r.add(.{ .oid = 71010, .name = "dbox", .kind = .{ .domain = oid.box }, .delim = ';' });
+    try r.add(.{ .oid = 71011, .name = "_dbox", .kind = .{ .array = 71010 } });
+    const s = "{(1,1),(0,0);(2,2),(0,0)}";
+    const v = try r.decode(a, 71011, .text, s);
+    try testing.expectEqual(@as(usize, 2), v.array.items.len);
+    const back = try textOf(v);
+    defer testing.allocator.free(back);
+    try testing.expectEqualStrings(s, back);
+    // Binary decoded with the registry formats the same.
+    var aw: std.Io.Writer.Allocating = .init(a);
+    try value.encodeBinary(&aw.writer, v);
+    const back2 = try textOf(try r.decode(a, 71011, .binary, aw.written()));
+    defer testing.allocator.free(back2);
+    try testing.expectEqualStrings(s, back2);
 }

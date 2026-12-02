@@ -56,6 +56,8 @@ pub const lookup = value.lookup;
 pub const isReg = value.isReg;
 pub const textIsServers = value.textIsServers;
 pub const supports = value.supports;
+/// The deepest container nesting `decode` follows (`NestingTooDeep` past it).
+pub const max_depth = value.max_depth;
 /// User-defined types (enums, composites, domains, their arrays and
 /// ranges), loaded from the server or added by hand.
 pub const Registry = @import("registry.zig").Registry;
@@ -66,6 +68,7 @@ pub const scan = map.scan;
 pub const as = map.as;
 pub const bind = map.bind;
 pub const bindFor = map.bindFor;
+pub const bindForIn = map.bindForIn;
 pub const resultFormats = map.resultFormats;
 
 /// Transcripts recorded from the live server, replayed with no server.

@@ -5,6 +5,28 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — P3.g (2): panic sweep and review fixes. Decoding: `decode` follows at most
+  `max_depth` (32) nested containers, then `NestingTooDeep` (new error; an anonymous row nested in
+  itself recursed without bound). `Registry`: `supports`/`textIsServers`/a range's subtype order are
+  flags computed at `add`/`addMany` (new: one recomputation for many types)/`load`
+  (`UserType.computed`, least fixpoint: a cycle is unsupported
+  instead of endless recursion); `load` caps types per call and their depth (`InvalidCatalog`) and
+  maps SQLSTATE 42704 from the query as well as from its row. Arrays: text bounds past i32 refused
+  (was an i64 overflow); a user element type's delimiter from the registry (`Array.delim`; `;` for a
+  domain over box). Multiranges sort in n log n, their text is checked in one pass. Encoding a
+  nested value is linear (`binaryLen`), and the quoting scan stops at the first byte that needs
+  quotes. numeric: a value of more than 32767 digit groups (text allows 36864) encodes with its
+  count cut to 16 bits, as the server sends it; `numeric.max_ndigits` removed (unused; the server
+  has no such receive limit). Mapping (`map.zig`): new `bindForIn` (registry: domain parameters as
+  their base type under the domain's OID, user enums and arrays); `bindFor` sends a string for a
+  bytea parameter as raw binary, a `Value` `.text` as text of the parameter's type, refuses a
+  `Value`/bool/payload of another type (`TypeMismatch`) and lossy floats, sub-microsecond
+  `DateParts`, a time of day for a date and an offset for a timestamp; a value goes binary only for a
+  type with a codec, else as its text; `[]const [16]u8` binds as uuid[]. `as` adds `"char"`→u8,
+  pg_lsn→u64, macaddr/macaddr8 arrays, int2vector/oidvector slices, exact float8→f32/f16, struct
+  field defaults for a missing attribute, and refuses a positional row with more fields than the
+  struct; numeric→`Decimal` no longer fails on a large display scale.
+
 - **2026-12-02** — P3.g (1): deterministic fuzz driver (`src/fuzz_test.zig`, PGTYPES_FUZZ:
   `pgtypes-binary`, `pgtypes-text`, `pgtypes-map`) over the recorded server values. Fixes from
   its findings, each pinned against the server: `bind` sends a value whose type it cannot name (an
