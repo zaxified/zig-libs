@@ -1599,7 +1599,10 @@ noise	ReleaseFast	transport	1	6	aed909e5ba5a6d9d	b4443cf65f6c3849
 # 2026-10-26 (audit) — rsa_pkcs1_sha1 no longer offered + review fixes: counts
 # unchanged (kex 15, cv 30); kex output pin moved with the ClientHello again.
 # 2026-11-01 — tlsclient on the `mlkem` module (0b84d2aa): the 12 std ML-KEM sampleUniformRejection contexts are gone -> kex 3 (P-256/P-384 keygen). cv digest only. Re-pinned from full CI 41323098008.
-tlsclient	ReleaseFast	kex	1	3	06f5f56acc4e87d7	c72177e1594131b1
+# 2026-12-02 — digest only (tlsclient/keycodec sources changed in pg P2.7/P2.8): counts re-measured
+# locally, unchanged (kex 3, cv 30 in-file); --stacks innermost frames = the documented classes
+# (P-256/P-384 fromBytes, p256 comb, std ECDSA internals), none in tlsclient/src.
+tlsclient	ReleaseFast	kex	1	3	0e62daba1e489fdf	c72177e1594131b1
 # 2026-10-13 (S2 R6) — cv 18 -> 32: the harness also signs a TLS 1.2
 # handshake-messages digest (`.digest` input) with the P-256 and P-384 keys
 # under ECDSA+SHA384. The 14 new contexts are std's Ecdsa(P256, Sha384)
@@ -1612,7 +1615,7 @@ tlsclient	ReleaseFast	kex	1	3	06f5f56acc4e87d7	c72177e1594131b1
 # its two contexts (`fromBytes`/`sign` in ed25519.zig under generateDeterministic/sign); the ECDSA
 # P-256/P-384 contexts are the same sites with `pcMul16 < mul` now the top frame (attribution).
 # No new site (normalised --stacks diff vs B0).
-tlsclient	ReleaseFast	cv	1	30	4588b4c0c8740e7a	a92e71f50313cf2b
+tlsclient	ReleaseFast	cv	1	30	04068517fb947e5b	a92e71f50313cf2b
 # dtls (2026-10-10) — hs: in-memory PSK handshake (AES-128-GCM), the PSK
 # tainted on both sides; app: after an untainted handshake both directions'
 # record keys (key, IV, sn mask key) tainted, send/recv both ways under
@@ -2346,9 +2349,11 @@ mlkem	ReleaseFast	fromBytes1024	1	0	ba16ddb4621238dc	856d03c6374f92c1
 # line's first '-') and (startsHeader's '\n' and ':' scans of the first body line),
 # each a findScalar whose compare is false on every base64 character, so its outcome is the
 # layout's; b64ct's decode none. Read in the --stacks dump of the day; witness = printHex.
-keycodec	ReleaseFast	der	1	2	e76b62f820116fb2	9a4675b0ba53c58e
-keycodec	ReleaseFast	write	1	4	e76b62f820116fb2	2ca3d057bb7a9dbf
-keycodec	ReleaseFast	pem	1	3	e76b62f820116fb2	3727ff639b8dfcc7
+# 2026-12-02 — digest only (des for legacy PEM keys, P2.8): counts re-measured, unchanged (der 2,
+# write 4, pem 3 in-file); --stacks frames parseEcInner / checkWritable / pem findScalar as above.
+keycodec	ReleaseFast	der	1	2	c3304c52d4f1ba1c	9a4675b0ba53c58e
+keycodec	ReleaseFast	write	1	4	c3304c52d4f1ba1c	2ca3d057bb7a9dbf
+keycodec	ReleaseFast	pem	1	3	c3304c52d4f1ba1c	3727ff639b8dfcc7
 # jwe (2026-11-13) — the decrypt side, one target per key kind (the encrypt side's
 # secrets are drawn inside the call and its ciphertext is public; only decrypt takes
 # a module-held secret). Tokens are built with an UNTAINTED key copy, the decryptor
@@ -2598,8 +2603,8 @@ ct25519	ReleaseFast	x25519	1	1	9b7bd7b74182230c	8af2fe8213b778aa	cpu=x86_64
 hpke	ReleaseFast	x25519_decap	1	1	988bf797e9128852	c0cee0a8c6bf72c3	cpu=x86_64
 hpke	ReleaseFast	x25519_authdecap	1	2	988bf797e9128852	05af25d1d0e3943d	cpu=x86_64
 hpke	ReleaseFast	xwing_decap	1	1	9792528fc668b453	a1bdb379c24261c4	cpu=x86_64
-tlsclient	ReleaseFast	kex	1	5	06f5f56acc4e87d7	dcbfcf24be022c59	cpu=x86_64 control=1 trap=1
-tlsclient	ReleaseFast	cv	1	33	4588b4c0c8740e7a	a92e71f50313cf2b	cpu=x86_64
+tlsclient	ReleaseFast	kex	1	5	0e62daba1e489fdf	dcbfcf24be022c59	cpu=x86_64 control=1 trap=1
+tlsclient	ReleaseFast	cv	1	33	04068517fb947e5b	a92e71f50313cf2b	cpu=x86_64
 tlsserver	ReleaseFast	hs	1	22	60af83745b8ab0b4	18b712e147be54c3	cpu=x86_64
 tlsserver	ReleaseFast	ech	1	442	60af83745b8ab0b4	c257fcbb1b68d8df	cpu=x86_64
 wireguard	ReleaseFast	handshake	1	13	e3bba5e674102f92	40f18e84501394fa	cpu=x86_64
@@ -2678,5 +2683,6 @@ hashdigest	ReleaseFast	blake2b	1	0	0e1e86fe2e2d2033	374fd3c007d2890b
 # table, the response declassified before the encoder). Both claims in-file 0;
 # positive control 2026-11-30: a branch on the verdict and std.fmt hex each
 # add contexts (scram 1, md5 2).
-pg	ReleaseFast	scram	1	0	f556661008d97e63	6d23ac5df42b182f
-pg	ReleaseFast	md5	1	0	cf10db3828c95461	b8e85b22920de75e
+# 2026-12-02 — digest only (SASLprep, PLUS, P2.7/P2.8): re-measured, 0 in-file (witness only).
+pg	ReleaseFast	scram	1	0	86b57f559ddbc016	6d23ac5df42b182f
+pg	ReleaseFast	md5	1	0	bbc103a423f553e5	b8e85b22920de75e
