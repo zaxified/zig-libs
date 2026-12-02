@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — **NO CONSUMER-VISIBLE CHANGE:** tests only: an RSA leaf signed with RSASSA-PSS, the session's leaf expiry to the second on both of the client's certificate paths, `ca = .self_signed` refusing a certificate not signed by itself (from the delta mutation run of the RSASSA-PSS change).
 - **2026-12-02** — **Fixed:** a server whose certificate is signed with RSASSA-PSS can be connected to: std's certificate parser does not know the PSS signature OID, so the handshake failed before the chain was looked at (an EC or RSA leaf signed by an RSA CA with PSS, as `openssl x509 -sigopt rsa_padding_mode:pss` writes). The leaf's key and expiry are now read with `x509` when std refuses it, and the chain's issuer names come from `x509`'s walk; `x509.verifyChain`, which checks PSS signatures, decides as before. A self-signed PSS certificate under `ca = .self_signed` is still refused. `ClientKeyPair.fromPem` also reads OpenSSL's legacy encrypted keys now (through `keycodec`).
 - **2026-11-30** — **Added:** `ClientKeyPair` (`keypair.zig`, Go `tls.X509KeyPair`): a client certificate chain and its private key loaded from PEM, for `Options.client_auth` (`clientAuth()`).
   - The key may be PKCS#8, SEC1 or PKCS#1, an encrypted PKCS#8 opened with a password, or bare DER.

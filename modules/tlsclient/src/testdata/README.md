@@ -89,3 +89,7 @@ printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedK
 openssl x509 -req -in l.csr -CA pss-root.pem -CAkey r.key -CAcreateserial -days 3650 -sha256 \
   -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:-1 -extfile l.ext -out pss-leaf.pem
 ```
+
+`pss-rsa-leaf.pem` (RSA 2048, same root, same PSS signing, key `pss-rsa-leaf.key.pem`):
+the same recipe with `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048` for the
+leaf key; the client must take the key's algorithm from its SPKI.

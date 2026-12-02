@@ -188,4 +188,9 @@ test "unpad: PKCS#7 of 8- and 16-byte blocks" {
     try testing.expectEqual(@as(?usize, null), unpad("abcdefg\x00", 8));
     try testing.expectEqual(@as(?usize, null), unpad("abcdef\x01\x02", 8));
     try testing.expectEqual(@as(?usize, 8), unpad("abcdefgh" ++ eight, 16));
+    // A padding byte past the block length, even with every byte matching.
+    const seventeen: [17]u8 = @splat(17);
+    try testing.expectEqual(@as(?usize, null), unpad("0123456789abcde" ++ seventeen, 16));
+    const nine: [9]u8 = @splat(9);
+    try testing.expectEqual(@as(?usize, null), unpad("0123456" ++ nine, 8));
 }
