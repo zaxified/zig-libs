@@ -5,6 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — P3.e: the mapping layer (`map.zig`): `scan` a row into a struct by column name,
+  `as` one value into a Zig type (integers by range, floats without loss, strings, uuid, Zig enums,
+  slices, composites into structs, numeric into `decimal.Decimal`/`BigDecimal`, dates and
+  timestamps into `datefmt.DateParts`, the module's own types), `bind`/`bindFor` Zig values into
+  `pg.conn.Args` (OIDs from the Zig types, or converted to a prepared statement's parameter types),
+  `resultFormats`; `time` gains Unix-microsecond and calendar-part conversions. New dependency:
+  `decimal`. Oracle: a mapping step scans a typed row (text and binary results) and binds the same
+  values as statement parameters and scans them back, 0 differ.
+
 - **2026-12-02** — P3.d2: `Registry` of user-defined types — enums, composites (records), domains,
   their arrays, ranges (no canonical function) and multiranges — loaded from the server's catalog
   (`load`, with what each type is built from and its array type) or added by hand; anonymous

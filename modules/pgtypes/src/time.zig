@@ -44,6 +44,58 @@ pub const date_neg_infinity: i32 = std.math.minInt(i32);
 pub const ts_infinity: i64 = std.math.maxInt(i64);
 pub const ts_neg_infinity: i64 = std.math.minInt(i64);
 
+/// A timestamp (µs since 2000-01-01) as µs since the Unix epoch; null for
+/// ±infinity.
+pub fn toUnixMicros(ts: i64) ?i64 {
+    if (ts == ts_infinity or ts == ts_neg_infinity) return null;
+    return ts + pg_epoch_day * usecs_per_day;
+}
+
+/// µs since the Unix epoch as a timestamp; null outside the server's range.
+pub fn fromUnixMicros(us: i64) ?i64 {
+    const ts = std.math.sub(i64, us, pg_epoch_day * usecs_per_day) catch return null;
+    return if (ts >= ts_min and ts < ts_end) ts else null;
+}
+
+/// A timestamp as calendar parts (UTC for a timestamptz; `off_min` null);
+/// null for ±infinity.
+pub fn timestampToParts(ts: i64) ?datefmt.DateParts {
+    if (ts == ts_infinity or ts == ts_neg_infinity) return null;
+    const day = @divFloor(ts, usecs_per_day);
+    const us: u64 = @intCast(ts - day * usecs_per_day);
+    var p = datefmt.epochDayToYmd(day + pg_epoch_day);
+    p.hour = @intCast(us / 3_600_000_000);
+    p.minute = @intCast(us / 60_000_000 % 60);
+    p.second = @intCast(us / 1_000_000 % 60);
+    p.nanosecond = @intCast(us % 1_000_000 * 1000);
+    return p;
+}
+
+/// Calendar parts as a timestamp, moved to UTC by `off_min` when it is set
+/// (a timestamptz); nanoseconds past the microsecond are cut. Null when the
+/// parts are not a valid date and time or fall outside the server's range.
+pub fn partsToTimestamp(p: datefmt.DateParts) ?i64 {
+    if (!datefmt.validate(p)) return null;
+    const day = datefmt.ymdToEpochDay(p.year, p.month, p.day) - pg_epoch_day;
+    const secs: i64 = @as(i64, p.hour) * 3600 + @as(i64, p.minute) * 60 + p.second - @as(i64, p.off_min orelse 0) * 60;
+    const ts = std.math.add(i64, std.math.mul(i64, day, usecs_per_day) catch return null, secs * usecs_per_sec + p.nanosecond / 1000) catch return null;
+    return if (ts >= ts_min and ts < ts_end) ts else null;
+}
+
+/// A date as calendar parts (the time fields zero); null for ±infinity.
+pub fn dateToParts(d: i32) ?datefmt.DateParts {
+    if (d == date_infinity or d == date_neg_infinity) return null;
+    return datefmt.epochDayToYmd(@as(i64, d) + pg_epoch_day);
+}
+
+/// The date of calendar parts (the time fields ignored); null when invalid
+/// or outside the server's range.
+pub fn partsToDate(p: datefmt.DateParts) ?i32 {
+    if (!datefmt.validate(.{ .year = p.year, .month = p.month, .day = p.day })) return null;
+    const d = datefmt.ymdToEpochDay(p.year, p.month, p.day) - pg_epoch_day;
+    return if (d >= date_min and d < date_end) @intCast(d) else null;
+}
+
 pub const TimeTz = struct {
     micros: i64,
     /// Seconds WEST of UTC, as on the wire (`+05:30` is -19800).

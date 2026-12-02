@@ -11,8 +11,8 @@
 //!   - `Value` and `decode(oid, format, bytes)`: the codec chosen by the
 //!     column's type OID at run time (arrays, ranges and multiranges
 //!     included; user-defined types through a `Registry`);
-//!   - (planned) mapping a row into a struct and binding Zig values as
-//!     parameters, over `pg`'s `Rows` and `Args`.
+//!   - mapping a row into a struct and binding Zig values as parameters,
+//!     over `pg`'s `Rows`, `Statement` and `Args` (`map`).
 //!
 //! The behaviour reference is the server of the pinned release
 //! (`pg.libpq_version`): every codec reads exactly what the server's binary
@@ -29,7 +29,7 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "the PostgreSQL 19.0 server's send/receive and output functions, observed as a black box; API shape after pgx pgtype and rust-postgres postgres-types",
-    .deps = .{ "pg", "netaddr", "datefmt" }, // pg: the wire Format, Conn for Registry.load, and (planned) Rows/Args for the row mapping; netaddr: inet/cidr addresses; datefmt: the civil calendar of dates and timestamps
+    .deps = .{ "pg", "netaddr", "datefmt", "decimal" }, // pg: the wire Format, Conn for Registry.load, Row/Field/Args for the mapping; netaddr: inet/cidr addresses; datefmt: the civil calendar of dates and timestamps; decimal: numeric as Decimal/BigDecimal
 };
 
 pub const scalar = @import("scalar.zig");
@@ -58,6 +58,14 @@ pub const supports = value.supports;
 /// ranges), loaded from the server or added by hand.
 pub const Registry = @import("registry.zig").Registry;
 
+/// L2: rows into structs, Zig values into parameters (`map.zig`).
+pub const map = @import("map.zig");
+pub const scan = map.scan;
+pub const as = map.as;
+pub const bind = map.bind;
+pub const bindFor = map.bindFor;
+pub const resultFormats = map.resultFormats;
+
 /// Transcripts recorded from the live server, replayed with no server.
 const replay = @import("replay_test.zig");
 
@@ -69,6 +77,7 @@ test {
     _ = time;
     _ = container;
     _ = @import("registry.zig");
+    _ = map;
     _ = value;
     _ = replay;
 }

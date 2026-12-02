@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const pgtypes = @import("pgtypes");
+const pg = @import("pg");
 
 /// A check that survives every optimize mode (a debug assert would vanish in
 /// the release lanes, which run the examples too).
@@ -84,6 +85,25 @@ pub fn main() !void {
     must(rec.record.fields[0].value.?.int4 == 7, @src());
     must(std.mem.eql(u8, rec.record.fields[1].value.?.text, "happy"), @src());
     must(reg.decode(a, mood, .text, "angry") == error.InvalidText, @src()); // not a label of the type
+
+    // L2: a row into a struct by column name. Over a live connection the
+    // columns are `rows.columns()` and the row `rows.next()` (`pgtypes.scan`);
+    // `resultFormats(st.columns())` asks for binary where a codec exists.
+    const Account = struct { id: i64, owner: []const u8, tags: []const ?[]const u8, mood: enum { sad, ok, happy }, note: ?[]const u8 = null };
+    const cols = [_]pg.query.Field{
+        .{ .name = "id", .table_oid = 0, .column = 0, .type_oid = pgtypes.oid.int8, .type_size = 8, .type_modifier = -1, .format = .binary },
+        .{ .name = "owner", .table_oid = 0, .column = 0, .type_oid = pgtypes.oid.text, .type_size = -1, .type_modifier = -1, .format = .text },
+        .{ .name = "tags", .table_oid = 0, .column = 0, .type_oid = pgtypes.oid._text, .type_size = -1, .type_modifier = -1, .format = .text },
+        .{ .name = "mood", .table_oid = 0, .column = 0, .type_oid = mood, .type_size = 4, .type_modifier = -1, .format = .text },
+    };
+    const acct = try pgtypes.map.scanValues(Account, a, &reg, &cols, &.{ row[0].bytes, "ann", "{vip,NULL}", "ok" });
+    must(acct.id == 1_000_000_000_000 and acct.tags[1] == null and acct.mood == .ok and acct.note == null, @src());
+
+    // Zig values as parameters: each with its type OID, binary where it can be.
+    var params = try pgtypes.bind(da.allocator(), .{ @as(i32, 7), "text goes as text", @as(?f64, null) });
+    defer params.deinit(da.allocator());
+    must(params.types[0] == pgtypes.oid.int4 and params.formats[1] == .text and params.values[2] == null, @src());
+    _ = params.args(); // a `pg.conn.Args` for `Conn.query`
 
     // A type without a codec yet.
     must(pgtypes.decode(a, pgtypes.oid.tsvector, .binary, "") == error.UnsupportedType, @src());

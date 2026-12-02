@@ -16,6 +16,11 @@
 //!     ways: `decode(binary)` formats to the server's text; it encodes back to
 //!     the server's binary byte for byte; `decode(text)` encodes to the same
 //!     binary; and the binary sent back as a parameter is accepted.
+//!   - **Mapping.** A prepared row of many types scanned into a struct with
+//!     text results and with `resultFormats` (binary where a codec exists);
+//!     the same values bound as parameters (`bindFor` over the statement's
+//!     parameter types), sent, and scanned back. Each must equal the
+//!     expected Zig values.
 //!   - **Receive.** Random byte strings (deterministic seed), sent as a binary
 //!     parameter of each type: the server's receive function accepts or
 //!     refuses each, and ours must decide the same; where both accept, ours
@@ -43,6 +48,8 @@
 const std = @import("std");
 const pg = @import("pg");
 const pgtypes = @import("pgtypes");
+const decimal = @import("decimal");
+const datefmt = @import("datefmt");
 const net = std.Io.net;
 
 const image = "docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e";
@@ -121,6 +128,13 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("interop-pgtypes: values: {d} checked, {d} differ\n", .{ n, diff });
         bad += diff;
         bad += try compareOrWrite(gpa, io, values_file, rec.written(), capture);
+    }
+
+    std.debug.print("interop-pgtypes: step mapping\n", .{});
+    {
+        const n, const diff = try mappingStep(gpa, c, &reg);
+        std.debug.print("interop-pgtypes: mapping: {d} checked, {d} differ\n", .{ n, diff });
+        bad += diff;
     }
 
     std.debug.print("interop-pgtypes: step receive\n", .{});
@@ -568,6 +582,133 @@ fn serverMessage(c: *pg.conn.Conn) std.fmt.Alt(*pg.conn.Conn, writeServerMessage
 
 fn writeServerMessage(c: *pg.conn.Conn, w: *std.Io.Writer) std.Io.Writer.Error!void {
     if (c.serverError()) |se| try w.print(" ({s})", .{se.messageText()});
+}
+
+// ── mapping ────────────────────────────────────────────────────────────────
+
+const Mood = enum { sad, ok, happy };
+
+const Comp = struct { a: ?i32, b: ?[]const u8, c: ?f64, d: ?Mood, e: ?[]const ?i32 };
+
+const Mapped = struct {
+    i: i32,
+    big: i64,
+    small: ?i16,
+    f: f64,
+    t: []const u8,
+    b: bool,
+    u: [16]u8,
+    d: decimal.Decimal,
+    ts: datefmt.DateParts,
+    day: datefmt.DateParts,
+    arr: []const ?i32,
+    tags: []const []const u8,
+    m: Mood,
+    c: Comp,
+    net: pgtypes.network.Inet,
+    iv: pgtypes.time.Interval,
+    defaulted: u8 = 3,
+};
+
+const expected: Mapped = .{
+    .i = 42,
+    .big = std.math.maxInt(i64),
+    .small = null,
+    .f = 1.5,
+    .t = "žluť \"x\"",
+    .b = true,
+    .u = .{ 0xa0, 0xee, 0xbc, 0x99, 0x9c, 0x0b, 0x4e, 0xf8, 0xbb, 0x6d, 0x6b, 0xb9, 0xbd, 0x38, 0x0a, 0x11 },
+    .d = .{ .raw = 12_345_000_000_000 },
+    .ts = .{ .year = 2024, .month = 2, .day = 29, .hour = 12, .minute = 34, .second = 56, .nanosecond = 789_000_000, .off_min = 0 },
+    .day = .{ .year = 2000, .month = 1, .day = 2 },
+    .arr = &.{ 1, null, 3 },
+    .tags = &.{ "x", "y z", "" },
+    .m = .happy,
+    .c = .{ .a = 1, .b = "q", .c = null, .d = .ok, .e = &.{5} },
+    .net = .{ .addr = .{ .v4 = .{ 10, 1, 2, 3 } }, .bits = 8, .is_cidr = false },
+    .iv = .{ .micros = 7_200_000_000, .days = 1, .months = 0 },
+};
+
+const mapped_sql =
+    \\SELECT 42::int4 AS i, 9223372036854775807::int8 AS big, NULL::int2 AS small, 1.5::float8 AS f,
+    \\  'žluť "x"'::text AS t, true AS b, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid AS u,
+    \\  12.345::numeric AS d, '2024-02-29 12:34:56.789+00'::timestamptz AS ts, '2000-01-02'::date AS day,
+    \\  ARRAY[1,NULL,3] AS arr, ARRAY['x','y z',''] AS tags, 'happy'::mood AS m,
+    \\  ROW(1,'q',NULL,'ok',ARRAY[5])::comp AS c, '10.1.2.3/8'::inet AS net,
+    \\  '1 day 2 hours'::interval AS iv, 'a b'::tsvector AS not_mapped
+;
+
+const bound_sql =
+    \\SELECT $1::int4 AS i, $2::int8 AS big, $3::int2 AS small, $4::float8 AS f, $5::text AS t,
+    \\  $6::bool AS b, $7::uuid AS u, $8::numeric AS d, $9::timestamptz AS ts, $10::date AS day,
+    \\  $11::int4[] AS arr, $12::text[] AS tags, $13::mood AS m, $14::comp AS c, $15::inet AS net,
+    \\  $16::interval AS iv
+;
+
+/// Scans the one row of `st` run with `args` (result formats from
+/// `formats`, null for all text).
+fn scanOne(a: std.mem.Allocator, st: *pg.conn.Statement, reg: *const pgtypes.Registry, args: pg.conn.Args, binary: bool) !Mapped {
+    var full = args;
+    if (binary) full.result_formats = try pgtypes.resultFormats(a, reg, st.columns());
+    var rows = try st.query(full);
+    defer rows.deinit();
+    const row = (try rows.next()) orelse return error.NoRow;
+    const out = try pgtypes.scan(Mapped, a, reg, rows.columns(), row);
+    while (try rows.next()) |_| {}
+    return out;
+}
+
+fn sameMapped(got: Mapped) bool {
+    std.testing.expectEqualDeep(expected, got) catch return false;
+    return true;
+}
+
+fn mappingStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, reg: *const pgtypes.Registry) !struct { usize, usize } {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var n: usize = 0;
+    var bad: usize = 0;
+    {
+        var st = try c.prepare(mapped_sql, .{});
+        defer st.deinit();
+        defer st.close(.{}) catch {};
+        for ([_]bool{ false, true }) |binary| {
+            n += 1;
+            const got = try scanOne(a, &st, reg, .{}, binary);
+            if (!sameMapped(got)) {
+                bad += 1;
+                std.debug.print("FAIL: mapping: scan of the typed row (binary results: {}) differs\n", .{binary});
+            }
+        }
+        // `not_mapped` (tsvector) has no codec: text, the rest binary.
+        const f = try pgtypes.resultFormats(a, reg, st.columns());
+        n += 1;
+        if (f[f.len - 1] != .text or f[0] != .binary or f[13] != .binary) {
+            bad += 1;
+            std.debug.print("FAIL: mapping: resultFormats {any}\n", .{f});
+        }
+    }
+    {
+        var st = try c.prepare(bound_sql, .{});
+        defer st.deinit();
+        defer st.close(.{}) catch {};
+        const e = expected;
+        var b = try pgtypes.bindFor(gpa, st.paramTypes(), .{
+            e.i,  e.big, e.small, e.f,    e.t,            e.b,             e.u,   e.d,
+            e.ts, e.day, e.arr,   e.tags, @as(Mood, e.m), "(1,q,,ok,{5})", e.net, e.iv,
+        });
+        defer b.deinit(gpa);
+        for ([_]bool{ false, true }) |binary| {
+            n += 1;
+            const got = try scanOne(a, &st, reg, b.args(), binary);
+            if (!sameMapped(got)) {
+                bad += 1;
+                std.debug.print("FAIL: mapping: bound parameters scanned back (binary results: {}) differ\n", .{binary});
+            }
+        }
+    }
+    return .{ n, bad };
 }
 
 // ── receive ────────────────────────────────────────────────────────────────

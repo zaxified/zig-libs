@@ -32,9 +32,12 @@ Three layers:
   `UnsupportedType` for an OID without one. User-defined types (enums, composites, domains, their
   arrays, ranges and multiranges) go through a `Registry`, filled from the server's catalog
   (`load`, as pgx `LoadType`) or by hand (`add`); `Registry.decode` covers the built-in types too.
-- **Mapping** (planned, P3.e): a row into a struct by column name, Zig values into `pg.Args`, and
-  `resultFormats(columns)` that asks for binary where a codec exists. Text stays the default
-  (pg's decision D4); binary is the caller's opt-in.
+- **Mapping** (`map.zig`): `scan(T, …)` a row into a struct by column name (a field with a
+  default value may lack its column; a column with no field is skipped; everything the result
+  points to is copied into the allocator given), `as(F, …)` one value into a Zig type, `bind` a
+  tuple into `pg.conn.Args` with OIDs from the Zig types, `bindFor` a tuple for a prepared
+  statement's parameter types, and `resultFormats(columns)` that asks for binary where a codec
+  exists. Text stays the default (pg's decision D4); binary is the caller's opt-in.
 
 What a reader might expect and will not find: a base type an extension defines (citext,
 hstore, …: no codec, `supports` is false for it and what contains it); a user-defined range with
@@ -143,6 +146,20 @@ holds:
   are their base type's form. **User ranges** without a canonical function keep their bounds as sent
   (no `[a,b)` step); the subtype must be one this module orders (int2/4/8, float4/8, numeric, date,
   time, timestamp, timestamptz, or a domain over one; floats order NaN last and -0 = 0).
+- **Mapping rules.** Conversions refuse what would change the value (rust-postgres' and pgx's
+  strictness): an integer column into any Zig integer that holds it (`OutOfRange` otherwise),
+  float4 into f32/f64, float8 into f64 only; text-like columns (text, varchar, name, enum label,
+  json, xml, jsonb, jsonpath) and bytea into `[]const u8`; uuid into `[16]u8`; an enum label into a
+  Zig enum by tag name; a one-dimensional array into a slice (`?T` elements for NULLs); a composite
+  into a struct by attribute name (registry) or position (anonymous row); numeric into
+  `decimal.Decimal` (refused past 12 fractional digits that are not zero, NaN and ±Infinity
+  refused) or `decimal.BigDecimal`; date/timestamp/timestamptz into `datefmt.DateParts` (UTC, offset
+  0 for timestamptz; ±infinity refused); the module's own value types and `Value` as they are; NULL
+  only into `?T`. Parameters: strings and enum tags go as text (OID 0 in `bind`, the server
+  infers; the statement's type in `bindFor`), the rest binary; integers pick int2/int4/int8 by
+  width in `bind`, and convert to the statement's int2/int4/int8/oid/float/numeric in `bindFor`
+  (`OutOfRange` when the value does not fit); `DateParts` with an offset is a timestamptz. `time`
+  also converts timestamps to and from Unix microseconds and calendar parts.
 - **The catalog** (`src/gen/types.zig`): every base, range, multirange and pseudo type of
   `pg_catalog` with OID, name, kind, category, length, element, array type, text delimiter,
   whether it has binary I/O, and a range's subtype / a multirange's range; `oid.<name>` gives each
@@ -205,9 +222,6 @@ The P3 plan, in order (each step closes with the live oracle at 0 differences):
 
 - Text of the time types in `IntervalStyle` iso_8601/sql_standard and the other DateStyles (a
   consumer that sets them reads binary instead); deferred until someone needs it.
-- **e** mapping: numeric ↔ `decimal.BigDecimal`/`Decimal` and integers, the time types ↔
-  `datefmt.DateParts` / Unix time, a row into a struct by column name, Zig values into `pg.Args`, `resultFormats`,
-  the prepared-statement path, an example.
 - **f** the remaining base types of the catalog (tsvector, tsquery, …) or reasoned refusals: a
   coverage ledger over the catalog.
 - **g** gates: fuzz (decoders, the receive differential), panic sweep, whole-module mutation, scope
