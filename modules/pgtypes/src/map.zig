@@ -353,13 +353,18 @@ fn bindImpl(gpa: Allocator, reg: ?*const Registry, param_types: ?[]const u32, tu
     const T = @TypeOf(tuple);
     const names = @typeInfo(T).@"struct".field_names;
     if (param_types) |pt| if (pt.len != names.len) return error.WrongCount;
-    var b: Bound = .{
-        .values = try gpa.alloc(?[]const u8, names.len),
-        .types = try gpa.alloc(u32, if (param_types == null) names.len else 0),
-        .formats = try gpa.alloc(Format, names.len),
-    };
+    // One allocation at a time, each freed if a later one fails.
+    const values = try gpa.alloc(?[]const u8, names.len);
+    errdefer gpa.free(values);
+    const types = try gpa.alloc(u32, if (param_types == null) names.len else 0);
+    errdefer gpa.free(types);
+    const formats = try gpa.alloc(Format, names.len);
+    var b: Bound = .{ .values = values, .types = types, .formats = formats };
     @memset(b.values, null);
-    errdefer b.deinit(gpa);
+    errdefer {
+        for (b.values) |v| if (v) |s| gpa.free(s);
+        gpa.free(formats);
+    }
     inline for (names, 0..) |name, i| {
         const want: ?u32 = if (param_types) |pt| pt[i] else null;
         const p = try param(gpa, reg, @field(tuple, name), want);

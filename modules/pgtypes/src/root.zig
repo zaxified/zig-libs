@@ -87,4 +87,7 @@ test {
     _ = value;
     _ = replay;
     _ = @import("fuzz_test.zig");
+    _ = @import("map_test.zig");
+    _ = @import("codec_test.zig");
+    _ = @import("container_test.zig");
 }
