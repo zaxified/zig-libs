@@ -127,7 +127,7 @@ pub const Environment = struct {
 pub const Error = conninfo.Error || ReadFileError || error{
     /// An LDAP service entry: its URL refused, the lookup failed after the
     /// server was reached, or its result is no connection info string
-    /// (`Diagnostic.ldap_text`).
+    /// (`Diagnostic.ldapText`).
     LdapLookupFailed,
     /// The named service is in no service file.
     ServiceNotFound,
@@ -167,13 +167,20 @@ pub const Diagnostic = struct {
     /// The service-file line a service-file error is about, 1-based.
     line: usize = 0,
     /// `LdapLookupFailed`: libpq's text (the URL refused, the search failed,
-    /// the result not a connection info string). Lives in the resolver's
-    /// arena, as long as the `Resolved` (or until the failed `resolve`
-    /// returns; copy it to keep it).
-    ldap_text: []const u8 = "",
+    /// the result not a connection info string), `ldapText()`. Kept here,
+    /// cut at the buffer's size: the resolver's own memory is gone once a
+    /// failed `resolve` returns.
+    ldap_text_buf: [512]u8 = undefined,
+    ldap_text_len: usize = 0,
+
+    pub fn ldapText(d: *const Diagnostic) []const u8 {
+        return d.ldap_text_buf[0..d.ldap_text_len];
+    }
 
     fn setLdapText(d: *Diagnostic, t: []const u8) void {
-        d.ldap_text = t;
+        const n = @min(t.len, d.ldap_text_buf.len);
+        @memcpy(d.ldap_text_buf[0..n], t[0..n]);
+        d.ldap_text_len = n;
     }
 };
 
@@ -918,6 +925,15 @@ test "LDAP service entries: the result's options fill the unset ones; an unreach
         var dg: Diagnostic = .{};
         try testing.expectError(error.LdapLookupFailed, resolve(testing.allocator, &p, env, &dg));
     }
+    // The text outlives the failed resolve (whose arena is gone).
+    {
+        var p = try conninfo.parse(testing.allocator, "service=failing");
+        defer p.deinit();
+        var dg: Diagnostic = .{};
+        try testing.expectError(error.LdapLookupFailed, resolve(testing.allocator, &p, env, &dg));
+        try testing.expectEqualStrings("no entry found on LDAP lookup", dg.ldapText());
+        try testing.expectEqual(@as(usize, 9), dg.line);
+    }
     // Without a lookup the line is an ordinary one, as in a libpq built without LDAP.
     var plain = env;
     plain.ldap = null;
@@ -949,7 +965,7 @@ test "applyLdapResult: libpq's reading -- blanks, quotes and escapes, an empty v
         var dg: Diagnostic = .{};
         if (c.err) |e| {
             try testing.expectError(error.LdapLookupFailed, applyLdapResult(&r, c.text, &dg));
-            try testing.expectEqualStrings(e, dg.ldap_text);
+            try testing.expectEqualStrings(e, dg.ldapText());
             continue;
         }
         try applyLdapResult(&r, c.text, &dg);
@@ -1021,7 +1037,7 @@ test "applyLdapResult: a newline between options is a blank; an option cleared b
         var dg: Diagnostic = .{};
         if (c.err) |e| {
             try testing.expectError(error.LdapLookupFailed, applyLdapResult(&r, c.text, &dg));
-            try testing.expectEqualStrings(e, dg.ldap_text);
+            try testing.expectEqualStrings(e, dg.ldapText());
             continue;
         }
         try applyLdapResult(&r, c.text, &dg);
@@ -1053,7 +1069,7 @@ test "service file LDAP lines: any line starting `ldap` is a URL; the failing li
         var dg: Diagnostic = .{};
         try testing.expectError(error.LdapLookupFailed, parseServiceFile(&r, &env, c.file, "svc", &dg));
         try testing.expectEqual(c.line, dg.line);
-        try testing.expectEqualStrings(c.text, dg.ldap_text);
+        try testing.expectEqualStrings(c.text, dg.ldapText());
     }
 }
 
