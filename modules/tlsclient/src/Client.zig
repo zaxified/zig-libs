@@ -999,7 +999,10 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     var cert_buf_index: usize = 0;
     var write_seq: u64 = 0;
     var read_seq: u64 = 0;
-    var prev_cert: Certificate.Parsed = undefined;
+    // The leaf as std parses it; null when std cannot (a certificate whose
+    // own signature is RSASSA-PSS), whose key and expiry come from x509.
+    var prev_cert: ?Certificate.Parsed = null;
+    var leaf_expiry: u64 = 0;
     const CipherState = enum {
         /// No cipher is in use
         cleartext,
@@ -1767,7 +1770,14 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                             peer_chain_len += 1;
 
                             if (cert_index == 0) {
-                                const subject = try (Certificate{ .buffer = der, .index = 0 }).parse();
+                                // zig-libs tlsclient: std's parser refuses a
+                                // certificate signed with RSASSA-PSS (an OID it
+                                // does not know); its key and expiry are read
+                                // with x509 then, whose chain check handles PSS.
+                                const parsed: ?Certificate.Parsed = (Certificate{ .buffer = der, .index = 0 }).parse() catch |e| switch (e) {
+                                    error.CertificateHasUnrecognizedObjectId => null,
+                                    else => return e,
+                                };
                                 // Verify the host on the first certificate.
                                 // zig-libs tlsclient: Go's rules via `x509.hostname`
                                 // (RFC 9525): SAN only -- no commonName fallback,
@@ -1791,8 +1801,16 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
 
                                 // Keep track of the public key for the
                                 // certificate_verify message later.
-                                try main_cert_pub_key.init(subject.pub_key_algo, subject.pubKey());
-                                prev_cert = subject;
+                                if (parsed) |subject| {
+                                    try main_cert_pub_key.init(subject.pub_key_algo, subject.pubKey());
+                                    leaf_expiry = subject.validity.not_after;
+                                } else {
+                                    const spki = x509.spkiOf(der) catch return error.TlsCertificateNotVerified;
+                                    const algo = Certificate.AlgorithmCategory.map.get(spki.algorithm_oid) orelse return error.TlsCertificateNotVerified;
+                                    try main_cert_pub_key.init(algo, spki.key_bits);
+                                    leaf_expiry = (x509.chain.certValidity(der) catch return error.TlsCertificateNotVerified).not_after;
+                                }
+                                prev_cert = parsed;
                             }
                             cert_index += 1;
                         }
@@ -1805,7 +1823,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                         // returns (the record buffers flip only per Certificate).
                         @memcpy(saved_chain[0..peer_chain_len], peer_chain[0..peer_chain_len]);
                         saved_chain_len = peer_chain_len;
-                        leaf_not_after = std.math.cast(i64, prev_cert.validity.not_after) orelse std.math.maxInt(i64);
+                        leaf_not_after = std.math.cast(i64, leaf_expiry) orelse std.math.maxInt(i64);
                         // zig-libs tlsclient: the session view keeps the chain.
                         if (info) |ci| for (peer_chain[0..peer_chain_len]) |der| {
                             ci.peer_certificates_buf[ci.peer_certificates_len] = try ci.keep(der);
@@ -1814,7 +1832,10 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                         switch (options.ca) {
                             .no_verification => handshake_state = .trust_chain_established,
                             .self_signed => {
-                                try prev_cert.verify(prev_cert, now_sec);
+                                // A self-signed certificate std cannot read
+                                // (RSASSA-PSS) is not checked against itself.
+                                const self = prev_cert orelse return error.TlsCertificateNotVerified;
+                                try self.verify(self, now_sec);
                                 handshake_state = .trust_chain_established;
                             },
                             .bundle => |ca| {

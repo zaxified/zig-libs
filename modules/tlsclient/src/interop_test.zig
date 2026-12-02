@@ -25,6 +25,11 @@ const files = .{
     // zig-libs tlsclient additions: the CA the server trusts for client
     // certificates (its key was thrown away at generation).
     .{ "client-ca.pem", @embedFile("testdata/client-ca.pem") },
+    // A P-256 leaf whose own signature is RSASSA-PSS (by an RSA root signed
+    // PKCS#1 v1.5): std's certificate parser does not read it.
+    .{ "pss-root.pem", @embedFile("testdata/pss-root.pem") },
+    .{ "pss-leaf.pem", @embedFile("testdata/pss-leaf.pem") },
+    .{ "pss-leaf.key.pem", @embedFile("testdata/pss-leaf.key.pem") },
 };
 
 const Server = struct {
@@ -161,6 +166,18 @@ test "interop: an honest chain from openssl verifies" {
     var bundle = try rootBundle(io, tmp.dir);
     defer bundle.deinit(testing.allocator);
     var srv = try Server.start(io, tmp.dir, "leaf.pem", "leaf.key.pem", "inter.pem");
+    defer srv.stop(io);
+    try testing.expectEqual(Outcome.handshake_ok, try handshake(Client, io, srv.port, "good.example.test", &bundle));
+}
+
+test "interop: a leaf signed with RSASSA-PSS -- verified through the root, its key read without std's parser" {
+    const io = testing.io;
+    var tmp = try setUp(io);
+    defer tmp.cleanup();
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(testing.allocator);
+    try bundle.addCertsFromFilePath(testing.allocator, io, std.Io.Clock.real.now(io), tmp.dir, "pss-root.pem");
+    var srv = try Server.start(io, tmp.dir, "pss-leaf.pem", "pss-leaf.key.pem", "pss-root.pem");
     defer srv.stop(io);
     try testing.expectEqual(Outcome.handshake_ok, try handshake(Client, io, srv.port, "good.example.test", &bundle));
 }

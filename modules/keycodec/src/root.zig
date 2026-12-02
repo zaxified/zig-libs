@@ -30,6 +30,7 @@
 const std = @import("std");
 pub const der = @import("der.zig");
 pub const pem = @import("pem.zig");
+const legacy = @import("legacy.zig");
 pub const pbes2 = @import("pbes2.zig");
 const burn = @import("burn.zig");
 
@@ -41,7 +42,7 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "Go crypto/x509 (ParsePKCS8PrivateKey, ParseECPrivateKey, ParsePKIXPublicKey, Marshal*) + encoding/pem; RustCrypto pkcs8/sec1/spki/pem-rfc7468",
-    .deps = .{ "b64ct", "aescbc", "aes192" }, // aescbc/aes192: PBES2 encrypted PKCS#8
+    .deps = .{ "b64ct", "aescbc", "aes192", "des" }, // aescbc/aes192: PBES2 encrypted PKCS#8 and legacy AES-CBC PEM; des: legacy DES-EDE3-CBC PEM
 };
 
 // ── algorithms ──────────────────────────────────────────────────────────────
@@ -233,8 +234,7 @@ pub const PemError = ParseError || error{
     MissingKey,
     /// `ENCRYPTED PRIVATE KEY` (PKCS#8 PBES2) or a legacy `Proc-Type:
     /// 4,ENCRYPTED` block: `parsePrivateKeyPem` has no password to read it
-    /// with. The first is `parseEncryptedPrivateKeyPem`'s; the second is not
-    /// read at all (SPEC § Encrypted keys).
+    /// with; `parseEncryptedPrivateKeyPem` reads both (SPEC § Encrypted keys).
     EncryptedKey,
     /// An `OPENSSH PRIVATE KEY` block: the `ssh` module reads those.
     UnsupportedFormat,
@@ -601,10 +601,12 @@ fn parseDecrypted(info: pbes2.Info, password: []const u8, out: []u8, opts: Decry
 /// `der_buf`, which the caller wipes (also after an error: what held
 /// plaintext is wiped here, the rest was ciphertext). Blocks that are not
 /// private keys (`EC PARAMETERS`, certificates) are skipped; a plain private
-/// key block first is `NotEncrypted` (`parsePrivateKeyPem` reads that), a
-/// legacy `Proc-Type: 4,ENCRYPTED` block `UnsupportedEncryption` (SPEC §
-/// Encrypted keys: not read), an `OPENSSH PRIVATE KEY` block
-/// `UnsupportedFormat`.
+/// key block first is `NotEncrypted` (`parsePrivateKeyPem` reads that), an
+/// `OPENSSH PRIVATE KEY` block `UnsupportedFormat`. OpenSSL's legacy
+/// encryption (`Proc-Type: 4,ENCRYPTED` + `DEK-Info` on a `PRIVATE KEY`,
+/// `RSA PRIVATE KEY` or `EC PRIVATE KEY` block; AES-128/192/256-CBC or
+/// DES-EDE3-CBC, `EVP_BytesToKey` with MD5) is read too (`legacy.zig`; SPEC
+/// § Encrypted keys).
 // secret-api-ok: PrivateKey is a view (slices into the caller's buffer, no secret byte of its own); the secret work runs burned, here or in the burned call it delegates to
 pub fn parseEncryptedPrivateKeyPem(text: []const u8, password: []const u8, der_buf: []u8, opts: DecryptOptions) EncryptedPemError!PrivateKey {
     return burn.run(burn.pbes2_burn + burn.pem_burn, EncryptedPemError!PrivateKey, parseEncryptedPrivateKeyPemBody, .{ text, password, der_buf, opts });
@@ -623,13 +625,32 @@ fn parseEncryptedPrivateKeyPemBody(text: []const u8, password: []const u8, der_b
             return parseDecrypted(info, password, der_buf[ct_at..][0..info.ciphertext.len], opts);
         }
         if (std.mem.eql(u8, b.label, "OPENSSH PRIVATE KEY")) return error.UnsupportedFormat;
-        if (std.mem.eql(u8, b.label, "PRIVATE KEY") or std.mem.eql(u8, b.label, "EC PRIVATE KEY") or
-            std.mem.eql(u8, b.label, "RSA PRIVATE KEY"))
-        {
-            // OpenSSL's legacy `Proc-Type: 4,ENCRYPTED` + `DEK-Info` block
-            // under the plain label is encrypted, just not as PKCS#8.
-            return if (b.isEncrypted()) error.UnsupportedEncryption else error.NotEncrypted;
-        }
+        const encoding: Encoding = if (std.mem.eql(u8, b.label, "PRIVATE KEY"))
+            .pkcs8
+        else if (std.mem.eql(u8, b.label, "EC PRIVATE KEY"))
+            .sec1
+        else if (std.mem.eql(u8, b.label, "RSA PRIVATE KEY"))
+            .pkcs1
+        else
+            continue;
+        if (!b.isEncrypted()) return error.NotEncrypted;
+        // OpenSSL's legacy `Proc-Type: 4,ENCRYPTED` + `DEK-Info` block under
+        // the plain label (legacy.zig), decrypted in place.
+        const info = try legacy.parseHeaders(b);
+        const bytes = try b.decode(der_buf);
+        const plain = try legacy.decrypt(info, password, bytes);
+        const key = switch (encoding) {
+            .pkcs8 => parsePkcs8(plain),
+            .sec1 => parseSec1(plain, null),
+            .pkcs1 => parsePkcs1(plain),
+        };
+        return key catch |err| {
+            std.crypto.secureZero(u8, plain);
+            return switch (err) {
+                error.MalformedKey => error.IncorrectPasswordOrCorrupt,
+                error.UnsupportedAlgorithm => error.UnsupportedAlgorithm,
+            };
+        };
     }
     return error.MissingKey;
 }
@@ -1131,6 +1152,8 @@ test {
     _ = pbes2;
     _ = @import("tests.zig");
     _ = @import("pbes2_test.zig");
+    _ = @import("legacy.zig");
+    _ = @import("legacy_test.zig");
     _ = @import("fuzz.zig");
     _ = @import("mlkem_test.zig");
     _ = @import("stackprobe_test.zig");

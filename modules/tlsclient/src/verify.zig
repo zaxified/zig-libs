@@ -71,8 +71,10 @@ pub fn verifyPath(chain: []const []const u8, bundle: *const Certificate.Bundle, 
     var anchors: [max_chain_len][]const u8 = undefined;
     var n: usize = 0;
     for (chain) |der| {
-        const parsed = (Certificate{ .buffer = der, .index = 0 }).parse() catch return error.TlsCertificateNotVerified;
-        const at = bundle.find(parsed.issuer()) orelse continue;
+        // x509's walk, not std's parser: std refuses a certificate whose own
+        // signature is RSASSA-PSS, which x509.verifyChain checks.
+        const issuer = (x509.chain.certSerialAndIssuer(der) catch return error.TlsCertificateNotVerified).issuer;
+        const at = bundle.find(issuer) orelse continue;
         const anchor = anchorDer(bundle, at) orelse continue;
         for (anchors[0..n]) |a| {
             if (a.ptr == anchor.ptr) break;
