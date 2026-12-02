@@ -84,6 +84,10 @@ pub const escape = @import("escape.zig");
 /// OAuth bearer authentication (SASL OAUTHBEARER): discovery checks and
 /// the token hook's types.
 pub const oauth = @import("oauth.zig");
+/// Kerberos / GSS-API through the caller's provider (`Config.gss`).
+pub const gss = @import("gss.zig");
+/// GSSAPI session encryption (`gssencmode`): the token exchange and the wrapped stream.
+pub const gssenc = @import("gssenc.zig");
 /// Tracing a connection's messages (`Config.tracer`), and libpq's PQtrace
 /// text format as one tracer.
 pub const trace = @import("trace.zig");
@@ -126,6 +130,8 @@ test {
     _ = @import("largeobject.zig");
     _ = @import("trace.zig");
     _ = @import("oauth.zig");
+    _ = @import("gss.zig");
+    _ = @import("gssenc.zig");
     _ = @import("message.zig");
     _ = @import("server_error.zig");
     _ = @import("fuzz_test.zig");

@@ -25,6 +25,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const wire = @import("wire.zig");
 const scram = @import("scram.zig");
+const gss = @import("gss.zig");
 const oauth = @import("oauth.zig");
 
 const Writer = std.Io.Writer;
@@ -63,6 +64,12 @@ pub const Options = struct {
     /// OAuth's state across a connect's attempts; null: a server asking for
     /// OAUTHBEARER is refused (`OAuthNotConfigured`).
     oauth: ?*oauth.Session = null,
+    /// Kerberos / GSS: the caller's provider (`Config.gss`); null: a server
+    /// asking for GSS or SSPI authentication is refused
+    /// (`AuthMethodUnsupported`).
+    gss: ?gss.Provider = null,
+    /// The context's target (`<krbsrvname>@<host>`, delegation).
+    gss_target: gss.Target = .{ .service_host = "" },
     /// Tests only (ignored outside `zig test`): a fixed SCRAM client nonce,
     /// so a recorded session can be replayed.
     test_nonce: ?[]const u8 = null,
@@ -77,7 +84,10 @@ pub const Event = union(enum) {
     ready,
 };
 
-pub const Error = wire.EncodeError || std.mem.Allocator.Error || oauth.Error || error{
+pub const Error = wire.EncodeError || std.mem.Allocator.Error || oauth.Error || gss.Error || error{
+    /// The server ended GSS authentication (AuthenticationOk) before the
+    /// context was established: the server did not authenticate itself.
+    GssIncomplete,
     /// OAuth discovery done and a token in hand: the connection is to be
     /// made again (to the same address) to present it.
     OAuthRetry,
@@ -143,6 +153,10 @@ pub const Startup = struct {
     parameters: std.StringArrayHashMapUnmanaged([]u8) = .empty,
     server_error: ?ServerError = null,
     scram_client: ?scram.Client = null,
+    /// The GSS context of a GSS (or SSPI) authentication, and whether it is
+    /// established.
+    gss_ctx: ?gss.Context = null,
+    gss_complete: bool = false,
     oauth_step: enum { none, bearer_sent, discovery_sent, server_error } = .none,
 
     pub fn init(gpa: std.mem.Allocator, options: Options) Startup {
@@ -158,6 +172,7 @@ pub const Startup = struct {
         s.parameters.deinit(s.gpa);
         if (s.server_error) |e| freeServerError(s.gpa, e);
         if (s.scram_client) |*c| c.deinit();
+        if (s.gss_ctx) |c| c.deinit();
         std.crypto.secureZero(u8, &s.cancel_key_buf);
         s.* = undefined;
     }
@@ -223,12 +238,20 @@ pub const Startup = struct {
                         if (s.oauth_step != .none and s.oauth_step != .bearer_sent) return error.ProtocolViolation;
                         // After SCRAM, only a server that proved itself.
                         if (s.scram_client) |*c| if (!c.verified()) return error.ProtocolViolation;
+                        // After GSS, only an established context: the
+                        // server authenticated too (mutual authentication).
+                        if (s.gss_ctx != null and !s.gss_complete) return error.GssIncomplete;
                         if (s.options.channel_binding == .require) {
                             const c = if (s.scram_client) |*c| c else return error.ChannelBindingRequired;
                             if (!c.channelBound()) return error.ChannelBindingRequired;
                         }
                         s.auth_ok = true;
                         s.state = .after_auth;
+                        return .more;
+                    },
+                    .gss_continue => |data| {
+                        if (s.gss_ctx == null or s.gss_complete) return error.ProtocolViolation;
+                        try s.gssStep(data, w);
                         return .more;
                     },
                     .sasl_continue => |data| {
@@ -373,9 +396,14 @@ pub const Startup = struct {
                 s.used_password = true;
             },
             .gss, .sspi => {
-                if (!s.options.allowed.contains(if (a == .gss) .gss else .sspi)) return error.AuthMethodNotAllowed;
-                // Through a caller-supplied provider (SPEC.md, Backlog).
-                return error.AuthMethodUnsupported;
+                const m: Method = if (a == .gss) .gss else .sspi;
+                if (!s.options.allowed.contains(m)) return error.AuthMethodNotAllowed;
+                // Through the caller's provider; libpq handles SSPI with
+                // GSSAPI where it has no SSPI, and so does the provider.
+                const p = s.options.gss orelse return error.AuthMethodUnsupported;
+                s.gss_ctx = try p.start(p.ctx, s.gpa, s.options.gss_target);
+                s.method = m;
+                try s.gssStep(null, w);
             },
             .kerberos_v5 => return error.AuthMethodUnsupported,
             // Continuations without a started exchange.
@@ -383,6 +411,16 @@ pub const Startup = struct {
         }
         s.state = .authenticating;
         return .more;
+    }
+
+    /// One step of the GSS context: the server's token (null at first) in,
+    /// a GSSResponse out when the provider has a token for the server.
+    fn gssStep(s: *Startup, server_token: ?[]const u8, w: *Writer) Error!void {
+        const st = try s.gss_ctx.?.step(s.gpa, server_token);
+        defer s.gpa.free(st.token);
+        s.gss_complete = st.complete;
+        // GSSResponse: 'p' and the token, as SASLResponse is laid out.
+        if (st.token.len > 0) try wire.writeSaslResponse(w, st.token);
     }
 
     /// OAUTHBEARER's initial response: the token if there is one (or the

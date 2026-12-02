@@ -24,6 +24,7 @@ const config = @import("config.zig");
 const conninfo = @import("conninfo.zig");
 const startup = @import("startup.zig");
 const scram = @import("scram.zig");
+const gss_mod = @import("gss.zig");
 const wire = @import("wire.zig");
 const message = @import("message.zig");
 const ServerError = @import("server_error.zig").ServerError;
@@ -93,6 +94,13 @@ require_peer: ?[]const u8 = null,
 /// fails that address (libpq tries the next one); a Unix socket ignores
 /// them.
 keepalives: Keepalives = .{},
+/// Kerberos / GSS-API, the caller's (`gss.Provider`): GSS and SSPI
+/// authentication go through it. Null: a server asking for them is refused.
+gss: ?gss_mod.Provider = null,
+/// `krbsrvname`: the service part of the GSS target (`<service>@<host>`).
+krb_service_name: []const u8 = "postgres",
+/// `gssdelegation=1`: the client's credentials are delegated.
+gss_delegation: bool = false,
 tls: Tls = .{},
 
 /// The environment files are read through (the TLS paths, libpq's
@@ -394,6 +402,8 @@ pub fn fromResolved(gpa: Allocator, r: *const config.Resolved, env: config.Envir
         .count = .parse(r.get("keepalives_count")),
         .user_timeout = .parse(r.get("tcp_user_timeout")),
     };
+    if (nonEmpty(r.get("krbsrvname"))) |v| cfg.krb_service_name = try a.dupe(u8, v);
+    if (r.get("gssdelegation")) |v| cfg.gss_delegation = v.len > 0 and v[0] == '1';
     const sni = r.get("sslsni") orelse "1";
     cfg.tls = .{
         .mode = r.ssl_mode,
@@ -449,6 +459,7 @@ pub fn clone(cfg: *const Config, gpa: Allocator) Allocator.Error!Config {
     for (params, cfg.startup_params) |*d, src| d.* = .{ .name = try a.dupe(u8, src.name), .value = try a.dupe(u8, src.value) };
     out.startup_params = params;
     out.require_peer = try D.opt(a, cfg.require_peer);
+    out.krb_service_name = try a.dupe(u8, cfg.krb_service_name);
     inline for (.{ "root_cert", "crl", "crl_dir", "cert", "key", "key_password", "key_log_file" }) |f| {
         @field(out.tls, f) = try D.opt(a, @field(cfg.tls, f));
     }

@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — **ADDITIVE (P2.7c):** Kerberos / GSS-API through the caller's provider (`pg.gss`: `Provider`, `Context`, `Target`, `Step`; `Config.gss`, `krb_service_name` (`krbsrvname`), `gss_delegation` (`gssdelegation`)): GSS and SSPI authentication (GSSResponse / AuthenticationGSSContinue; AuthenticationOk only with the context established), and `gssencmode` (GSSENCRequest, the token exchange, then the wrapped stream; `pg.gssenc`), tried before TLS as libpq tries it. `Conn.gssEncInUse`, `used_gss`, `used_password` (PQgssEncInUse, PQconnectionUsedGSSAPI, PQconnectionUsedPassword). New errors `GssFailed`, `GssIncomplete`, `GssInvalidResponse`, `GssHandshakeRefused`, `UnencryptedDataAfterGssResponse`, `GssTargetTooLong`.
+
 - **2026-12-02** — **FIX (P2.7b):** SCRAM passwords are SASLprep-prepared as PostgreSQL prepares them (`scram.preparePassword`, over the new `unitext.stringprep`; the password as given where it fails, as libpq falls back), in the SASL exchange and in `encryptPassword`. Before, a non-ASCII password that SASLprep changes did not authenticate and `encryptPassword` stored another secret than libpq. Live: 108 logins with nine such passwords, set by the server, by this module and by libpq, all as the server decides. `pg` now depends on `unitext`.
 - **2026-12-02** — **FIX:** the module compiles for wasm32 again: the socket options (TCP_NODELAY, keepalives) are set only on systems with `setsockopt` and the TCP constants (Linux, macOS, the BSDs), not chosen by `@hasDecl`, which wasm32's empty `std.posix` satisfied.
 

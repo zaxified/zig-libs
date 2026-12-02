@@ -10,6 +10,7 @@ const std = @import("std");
 const conn = @import("conn.zig");
 const tc = @import("test_config.zig");
 const config = @import("config.zig");
+const gss_api = @import("gss.zig");
 const conninfo = @import("conninfo.zig");
 
 const testing = std.testing;
@@ -4458,4 +4459,330 @@ test "a batch's queries before a sync point are flushed before their reply is re
     try testing.expect(std.mem.indexOf(u8, p.written.items, "INSERT INTO t VALUES (1)") != null);
     try testing.expect(std.mem.endsWith(u8, p.written.items, "H\x00\x00\x00\x04"));
     b.deinit();
+}
+
+// ── GSS through a provider (P2.7c) ───────────────────────────────────────────
+
+/// A GSS-API stand-in: the first step gives "tok1", the server's "srv1"
+/// completes the context (mutual authentication); anything else fails.
+const MockGss = struct {
+    starts: usize = 0,
+    target_buf: [64]u8 = undefined,
+    target_len: usize = 0,
+    delegate: bool = false,
+    steps: usize = 0,
+    deinits: usize = 0,
+    /// The first step already completes the context (no server token).
+    one_step: bool = false,
+    fail_step: ?usize = null,
+    creds: bool = true,
+    encryption: bool = false,
+
+    fn provider(m: *MockGss) gss_api.Provider {
+        return .{ .ctx = m, .has_credentials = hasCreds, .start = start };
+    }
+    fn hasCreds(ctx: ?*anyopaque) bool {
+        const m: *MockGss = @ptrCast(@alignCast(ctx.?));
+        return m.creds;
+    }
+    fn start(ctx: ?*anyopaque, _: std.mem.Allocator, t: gss_api.Target) gss_api.Error!gss_api.Context {
+        const m: *MockGss = @ptrCast(@alignCast(ctx.?));
+        m.starts += 1;
+        @memcpy(m.target_buf[0..t.service_host.len], t.service_host);
+        m.target_len = t.service_host.len;
+        m.delegate = t.delegate;
+        m.encryption = t.encryption;
+        return .{ .ptr = m, .vtable = &vtable };
+    }
+    const vtable: gss_api.Context.VTable = .{ .step = step, .wrap = wrap, .unwrap = unwrap, .max_plain = maxPlain, .deinit = deinit };
+    fn step(ptr: *anyopaque, gpa: std.mem.Allocator, server_token: ?[]const u8) gss_api.Error!gss_api.Step {
+        const m: *MockGss = @ptrCast(@alignCast(ptr));
+        m.steps += 1;
+        if (m.fail_step == m.steps) return error.GssFailed;
+        if (server_token) |tok| {
+            if (!std.mem.eql(u8, tok, "srv1")) return error.GssFailed;
+            return .{ .complete = true };
+        }
+        return .{ .token = try gpa.dupe(u8, "tok1"), .complete = m.one_step };
+    }
+    /// "W" in front is the seal; a token without it is not confidential.
+    fn wrap(_: *anyopaque, gpa: std.mem.Allocator, plain: []const u8) gss_api.Error![]u8 {
+        const out = try gpa.alloc(u8, plain.len + 1);
+        out[0] = 'W';
+        @memcpy(out[1..], plain);
+        return out;
+    }
+    fn unwrap(_: *anyopaque, gpa: std.mem.Allocator, tok: []const u8) gss_api.Error![]u8 {
+        if (tok.len == 0 or tok[0] != 'W') return error.GssFailed;
+        return gpa.dupe(u8, tok[1..]);
+    }
+    fn maxPlain(_: *anyopaque, max: usize) usize {
+        return max;
+    }
+    fn deinit(ptr: *anyopaque) void {
+        const m: *MockGss = @ptrCast(@alignCast(ptr));
+        m.deinits += 1;
+    }
+};
+
+fn gssConnect(io: std.Io, p: *Pipe, info: []const u8, m: *MockGss) !*conn.Conn {
+    var parsed = try conninfo.parse(testing.allocator, info);
+    defer parsed.deinit();
+    var r = try config.resolve(testing.allocator, &parsed, .none, null);
+    defer r.deinit();
+    return tc.connect(testing.allocator, io, &r, .{ .dial = p.dialer(), .gss = m.provider() }, null);
+}
+
+const gss_req = msg('R', "\x00\x00\x00\x07");
+const gss_cont = msg('R', "\x00\x00\x00\x08srv1");
+
+test "GSS: the provider's tokens go out as GSSResponse, the server's come back, the target is krbsrvname@host" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        var p: Pipe = .init(testing.allocator, gss_req ++ gss_cont ++ trust_ok);
+        defer p.deinit();
+        var m: MockGss = .{};
+        const c = try gssConnect(io, &p, "host=db.example.com hostaddr=127.0.0.1 user=u sslmode=disable gssencmode=disable", &m);
+        try testing.expect(c.used_gss and !c.used_password);
+        c.close();
+        try testing.expectEqualStrings("postgres@db.example.com", m.target_buf[0..m.target_len]);
+        try testing.expect(!m.delegate);
+        try testing.expectEqual(@as(usize, 2), m.steps);
+        try testing.expectEqual(@as(usize, 1), m.deinits);
+        try testing.expect(std.mem.indexOf(u8, p.written.items, "p\x00\x00\x00\x08tok1") != null);
+    }
+    {
+        // krbsrvname, gssdelegation, and SSPI asked for: the same exchange.
+        var p: Pipe = .init(testing.allocator, msg('R', "\x00\x00\x00\x09") ++ gss_cont ++ trust_ok);
+        defer p.deinit();
+        var m: MockGss = .{};
+        const c = try gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=disable krbsrvname=svc gssdelegation=1", &m);
+        c.close();
+        try testing.expectEqualStrings("svc@127.0.0.1", m.target_buf[0..m.target_len]);
+        try testing.expect(m.delegate);
+    }
+}
+
+test "GSS: AuthenticationOk before the context is established is refused; a continuation out of turn is a violation" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        var p: Pipe = .init(testing.allocator, gss_req ++ trust_ok);
+        defer p.deinit();
+        var m: MockGss = .{};
+        try testing.expectError(error.GssIncomplete, gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=disable", &m));
+        try testing.expectEqual(@as(usize, 1), m.deinits);
+    }
+    {
+        // A continuation with no GSS exchange started.
+        var p: Pipe = .init(testing.allocator, gss_cont ++ trust_ok);
+        defer p.deinit();
+        var m: MockGss = .{};
+        try testing.expectError(error.ProtocolViolation, gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=disable", &m));
+        try testing.expectEqual(@as(usize, 0), m.starts);
+    }
+    {
+        // A continuation after the context was established.
+        var p: Pipe = .init(testing.allocator, gss_req ++ gss_cont ++ trust_ok);
+        defer p.deinit();
+        var m: MockGss = .{ .one_step = true };
+        try testing.expectError(error.ProtocolViolation, gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=disable", &m));
+    }
+    {
+        // Established at the first step: OK may follow at once.
+        var p: Pipe = .init(testing.allocator, gss_req ++ trust_ok);
+        defer p.deinit();
+        var m: MockGss = .{ .one_step = true };
+        const c = try gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=disable", &m);
+        c.close();
+    }
+}
+
+test "GSS: the provider's failure ends the connect; require_auth and a missing provider refuse first" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_]usize{ 1, 2 }) |at| {
+        var p: Pipe = .init(testing.allocator, gss_req ++ gss_cont ++ trust_ok);
+        defer p.deinit();
+        var m: MockGss = .{ .fail_step = at };
+        try testing.expectError(error.GssFailed, gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=disable", &m));
+        try testing.expectEqual(@as(usize, 1), m.deinits);
+    }
+    {
+        var p: Pipe = .init(testing.allocator, gss_req ++ gss_cont ++ trust_ok);
+        defer p.deinit();
+        var m: MockGss = .{};
+        try testing.expectError(error.AuthMethodNotAllowed, gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=disable require_auth=scram-sha-256", &m));
+        try testing.expectEqual(@as(usize, 0), m.starts);
+    }
+    {
+        var p: Pipe = .init(testing.allocator, gss_req ++ gss_cont ++ trust_ok);
+        defer p.deinit();
+        try testing.expectError(error.AuthMethodUnsupported, connectPipe(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=disable"));
+    }
+}
+
+test "PQconnectionUsedPassword / PQconnectionUsedGSSAPI: a password asked for and sent; trust neither" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        var p: Pipe = .init(testing.allocator, msg('R', "\x00\x00\x00\x03") ++ trust_ok);
+        defer p.deinit();
+        const c = try connectPipe(io, &p, "host=127.0.0.1 user=u password=pw sslmode=disable gssencmode=disable");
+        defer c.close();
+        try testing.expect(c.used_password and !c.used_gss);
+    }
+    {
+        var p: Pipe = .init(testing.allocator, trust_ok);
+        defer p.deinit();
+        const c = try connectPipe(io, &p, "host=127.0.0.1 user=u password=pw sslmode=disable gssencmode=disable");
+        defer c.close();
+        try testing.expect(!c.used_password and !c.used_gss);
+    }
+}
+
+// ── GSS encryption (gssencmode, P2.7c) ───────────────────────────────────────
+
+fn gssPacket(comptime tok: []const u8) []const u8 {
+    const out = comptime blk: {
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, tok.len, .big);
+        break :blk len ++ tok[0..tok.len].*;
+    };
+    return &out;
+}
+
+/// The plaintext of the client's wrapped packets in `written`, from `at`.
+fn unwrapClient(a: std.mem.Allocator, written: []const u8, at: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i = at;
+    while (i + 4 <= written.len) {
+        const len = std.mem.readInt(u32, written[i..][0..4], .big);
+        const tok = written[i + 4 ..][0..len];
+        try testing.expectEqual(@as(u8, 'W'), tok[0]);
+        try out.appendSlice(a, tok[1..]);
+        i += 4 + len;
+    }
+    try testing.expectEqual(written.len, i);
+    return out.toOwnedSlice(a);
+}
+
+const gssenc_request = "\x00\x00\x00\x08\x04\xd2\x16\x30";
+const insert_reply = parsed_bound ++ msg('n', "") ++ msg('C', "INSERT 0 1\x00") ++ ok_ready;
+
+test "gssencmode: GSSENCRequest first, the context over length-prefixed tokens, then every message wrapped both ways" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const server = comptime ("G" ++ gssPacket("srv1") ++ gssPacket("W" ++ trust_ok) ++ gssPacket("W" ++ insert_reply));
+    var p: Pipe = .init(testing.allocator, server);
+    p.read_fails = true;
+    p.splits = &.{ 1, 1 + 8 };
+    defer p.deinit();
+    var m: MockGss = .{};
+    const c = try gssConnect(io, &p, "host=db hostaddr=127.0.0.1 user=u sslmode=require", &m);
+    try testing.expect(c.gssEncInUse() and c.used_gss and !c.sslInUse());
+    try testing.expect(m.encryption);
+    try testing.expectEqualStrings("postgres@db", m.target_buf[0..m.target_len]);
+    const done = try c.exec("INSERT INTO t VALUES (1)", .{});
+    try testing.expectEqualStrings("INSERT 0 1", done.tag());
+    c.close();
+    try testing.expectEqualSlices(u8, comptime (gssenc_request ++ gssPacket("tok1")), p.written.items[0..16]);
+    const plain = try unwrapClient(testing.allocator, p.written.items, 16);
+    defer testing.allocator.free(plain);
+    // The startup packet, the query, Terminate: all inside the packets.
+    try testing.expect(std.mem.indexOf(u8, plain, "user\x00u\x00") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "INSERT INTO t VALUES (1)") != null);
+    try testing.expect(std.mem.endsWith(u8, plain, "X\x00\x00\x00\x04"));
+    try testing.expectEqual(@as(usize, 1), m.deinits);
+}
+
+test "gssencmode: 'N' goes on with the next method on the same connection; required, it fails" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        var p: Pipe = .init(testing.allocator, "N" ++ trust_ok);
+        p.read_fails = true;
+        p.splits = &.{1};
+        defer p.deinit();
+        var m: MockGss = .{};
+        const c = try gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable", &m);
+        try testing.expect(!c.gssEncInUse() and !c.used_gss);
+        c.close();
+        try testing.expectEqual(@as(usize, 1), p.dials);
+        try testing.expectEqualSlices(u8, gssenc_request, p.written.items[0..8]);
+    }
+    {
+        var p: Pipe = .init(testing.allocator, "N" ++ trust_ok);
+        p.read_fails = true;
+        p.splits = &.{1};
+        defer p.deinit();
+        var m: MockGss = .{};
+        try testing.expectError(error.GssEncryptionRequired, gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable gssencmode=require", &m));
+    }
+}
+
+test "gssencmode: 'E' and a refused exchange try the next method on a new connection; another answer, or bytes behind 'G', fail" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_][]const u8{ "E", "G" ++ "E\x00\x00\x00\x10SFATAL\x00" }) |first| {
+        var p: Pipe = .init(testing.allocator, first);
+        p.read_fails = true;
+        p.splits = &.{1};
+        p.data2 = trust_ok;
+        defer p.deinit();
+        var m: MockGss = .{};
+        const c = try gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable", &m);
+        try testing.expect(!c.gssEncInUse());
+        c.close();
+        try testing.expectEqual(@as(usize, 2), p.dials);
+    }
+    {
+        var p: Pipe = .init(testing.allocator, "X" ++ trust_ok);
+        p.read_fails = true;
+        p.splits = &.{1};
+        defer p.deinit();
+        var m: MockGss = .{};
+        try testing.expectError(error.GssInvalidResponse, gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable", &m));
+    }
+    {
+        // 'G' and more in the same read: sent before encryption.
+        var p: Pipe = .init(testing.allocator, comptime ("G" ++ gssPacket("srv1")));
+        defer p.deinit();
+        var m: MockGss = .{};
+        try testing.expectError(error.UnencryptedDataAfterGssResponse, gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable", &m));
+    }
+}
+
+test "gssencmode: not tried without credentials; required without a provider, or over a Unix socket, it fails before anything is sent" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        var p: Pipe = .init(testing.allocator, trust_ok);
+        defer p.deinit();
+        var m: MockGss = .{ .creds = false };
+        const c = try gssConnect(io, &p, "host=127.0.0.1 user=u sslmode=disable", &m);
+        c.close();
+        try testing.expect(!std.mem.startsWith(u8, p.written.items, gssenc_request));
+    }
+    {
+        var p: Pipe = .init(testing.allocator, trust_ok);
+        defer p.deinit();
+        try testing.expectError(error.GssEncryptionRequired, connectPipe(io, &p, "host=127.0.0.1 user=u gssencmode=require"));
+        try testing.expectEqual(@as(usize, 0), p.dials);
+    }
+    {
+        var p: Pipe = .init(testing.allocator, trust_ok);
+        defer p.deinit();
+        var m: MockGss = .{};
+        try testing.expectError(error.GssEncryptionRequired, gssConnect(io, &p, "host=/tmp user=u gssencmode=require", &m));
+    }
 }

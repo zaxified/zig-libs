@@ -74,6 +74,8 @@ const frame = @import("frame.zig");
 const tlsname = @import("tlsname.zig");
 const x509 = @import("x509");
 const scram = @import("scram.zig");
+const gss = @import("gss.zig");
+const gssenc = @import("gssenc.zig");
 /// The result machinery (`query.zig`); `pgq` because `Conn.query` is a method.
 const pgq = @import("query.zig");
 const message = @import("message.zig");
@@ -1111,9 +1113,15 @@ pub const Error = Allocator.Error || std.Io.Cancelable || error{
     DirectSslWithoutAlpn,
     /// `ssl_max_protocol_version` below TLS 1.2.
     TlsVersionUnsupported,
-    /// `gssencmode=require`: GSSAPI encryption needs a `GssProvider`, which
-    /// is not wired in (SPEC.md).
+    /// `gssencmode=require` and GSS encryption impossible: no provider, no
+    /// credentials, a Unix socket, or the server refused it.
     GssEncryptionRequired,
+    /// The server answered GSSENCRequest with neither 'G', 'N' nor 'E'.
+    GssInvalidResponse,
+    /// Bytes arrived behind the 'G' answer, before the GSS exchange.
+    UnencryptedDataAfterGssResponse,
+    /// The server sent an ErrorResponse during the GSS encryption exchange.
+    GssHandshakeRefused,
     /// No host is the kind of server `target_session_attrs` asks for.
     TargetSessionAttrsNotMet,
     /// `Config.after_connect` rejected every host it ran on.
@@ -1124,6 +1132,8 @@ pub const Error = Allocator.Error || std.Io.Cancelable || error{
     UnexpectedCancelResponse,
     /// A cancel token for a host the configuration does not have.
     InvalidCancelToken,
+    /// `krbsrvname@host` does not fit 512 bytes.
+    GssTargetTooLong,
     /// `requirepeer` where the peer's credentials cannot be asked: a system
     /// other than Linux (libpq: "requirepeer parameter is not supported on
     /// this platform"), or a transport from `Config.dial`.
@@ -1274,11 +1284,18 @@ pub const Conn = struct {
     /// The default dialer's socket and its buffered reader and writer.
     sock: Socket = undefined,
     tls: ?tlsclient.Client = null,
+    /// GSSAPI session encryption (`gssencmode`), instead of TLS.
+    gss_stream: ?gssenc.Stream = null,
     tls_info: tlsclient.Client.ConnectionInfo = undefined,
     /// The host (index into `Config.hosts`) connected to.
     host_index: usize = 0,
     protocol: wire.ProtocolVersion = .v3_0,
     backend_pid: ?i32 = null,
+    /// The server asked for a password and one was sent
+    /// (PQconnectionUsedPassword).
+    used_password: bool = false,
+    /// GSS (or SSPI) authenticated the connection (PQconnectionUsedGSSAPI).
+    used_gss: bool = false,
     cancel_key_buf: [wire.max_cancel_key_len]u8 = undefined,
     cancel_key_len: usize = 0,
     /// The authentication method the server used.
@@ -1367,6 +1384,7 @@ pub const Conn = struct {
     /// The protocol stream from the server (decrypted when TLS is in use).
     pub fn reader(c: *Conn) *Reader {
         if (c.tls) |*t| return &t.reader;
+        if (c.gss_stream) |*g| return &g.reader;
         return c.transport.?.reader;
     }
 
@@ -1374,7 +1392,7 @@ pub const Conn = struct {
     /// is on, a pass-through that hands it each message.
     pub fn writer(c: *Conn) *Writer {
         c.unflushed = true;
-        const w = if (c.tls) |*t| &t.writer else c.transport.?.writer;
+        const w = if (c.tls) |*t| &t.writer else if (c.gss_stream) |*g| &g.writer else c.transport.?.writer;
         if (c.trace_tee) |tee| {
             tee.target = w;
             return &tee.interface;
@@ -1405,6 +1423,7 @@ pub const Conn = struct {
 
     pub fn flush(c: *Conn) Writer.Error!void {
         if (c.tls) |*t| try t.writer.flush();
+        if (c.gss_stream) |*g| try g.writer.flush();
         try c.transport.?.writer.flush();
         c.unflushed = false;
     }
@@ -1414,11 +1433,17 @@ pub const Conn = struct {
     fn outputPending(c: *const Conn) bool {
         if (c.unflushed) return true;
         if (c.tls) |*t| if (t.writer.end != 0) return true;
+        if (c.gss_stream) |*g| if (g.writer.end != 0) return true;
         return c.transport.?.writer.end != 0;
     }
 
     pub fn sslInUse(c: *const Conn) bool {
         return c.tls != null;
+    }
+
+    /// GSSAPI session encryption is in use (PQgssEncInUse).
+    pub fn gssEncInUse(c: *const Conn) bool {
+        return c.gss_stream != null;
     }
 
     pub fn parameter(c: *const Conn, name: []const u8) ?[]const u8 {
@@ -2551,6 +2576,7 @@ pub const Conn = struct {
     /// be decrypted into the buffer and the wait would never end.
     fn waitableLen(c: *Conn) usize {
         const room = c.reader().buffer.len - frame.header_len;
+        if (c.gss_stream != null) return room -| gssenc.max_packet;
         return if (c.tls != null) room -| std.crypto.tls.max_ciphertext_len else room;
     }
 
@@ -2566,6 +2592,12 @@ pub const Conn = struct {
     /// messages in them count as buffered. Stops where the plaintext buffer
     /// lacks room for a whole record.
     fn decryptBuffered(c: *Conn) QueryError!void {
+        if (c.gss_stream) |*g| {
+            g.unwrapBuffered() catch {
+                c.broken = true;
+            };
+            return;
+        }
         const t = if (c.tls) |*t| t else return;
         const sr = c.transport.?.reader;
         while (true) {
@@ -2803,6 +2835,8 @@ pub const Conn = struct {
 
     fn dropConnection(c: *Conn) void {
         c.tls = null;
+        if (c.gss_stream) |*g| g.deinit();
+        c.gss_stream = null;
         if (c.transport) |t| t.vtable.close(t.ctx, c.io);
         c.transport = null;
     }
@@ -3605,7 +3639,7 @@ pub const libpq = struct {
     }
 };
 
-const Method = enum { plaintext, ssl };
+const Method = enum { plaintext, ssl, gss };
 
 /// The encryption methods one address allows, and those that failed.
 const Methods = struct {
@@ -3613,9 +3647,14 @@ const Methods = struct {
     failed: std.EnumSet(Method) = .empty,
     plaintext_first: bool,
 
-    fn init(ssl_mode: config.SslMode, unix: bool) Methods {
+    /// libpq's init_allowed_encryption_methods. `gss` is whether GSS
+    /// encryption can be tried (`gssencmode` not disable, a provider with
+    /// credentials); `gss_mode == .require` excludes SSL and plaintext.
+    fn init(ssl_mode: config.SslMode, unix: bool, gss_mode: config.GssEncMode, gss_ok: bool) Methods {
         if (unix) return .{ .allowed = .initOne(.plaintext), .plaintext_first = true };
         var m: Methods = .{ .allowed = .empty, .plaintext_first = ssl_mode == .allow };
+        if (gss_mode != .disable and gss_ok) m.allowed.insert(.gss);
+        if (gss_mode == .require) return m;
         if (ssl_mode != .disable) m.allowed.insert(.ssl);
         switch (ssl_mode) {
             .disable, .allow, .prefer => m.allowed.insert(.plaintext),
@@ -3624,8 +3663,9 @@ const Methods = struct {
         return m;
     }
 
+    /// GSS first, then SSL and plaintext (plaintext first for `allow`).
     fn next(m: *const Methods) ?Method {
-        const order: [2]Method = if (m.plaintext_first) .{ .plaintext, .ssl } else .{ .ssl, .plaintext };
+        const order: [3]Method = if (m.plaintext_first) .{ .gss, .plaintext, .ssl } else .{ .gss, .ssl, .plaintext };
         for (order) |x| if (m.allowed.contains(x) and !m.failed.contains(x)) return x;
         return null;
     }
@@ -3948,7 +3988,8 @@ pub fn connect(gpa: Allocator, io: std.Io, cfg: *const Config, diag: ?*Diagnosti
     var d_local: Diagnostic = .{};
     const d = diag orelse &d_local;
     d.* = .{};
-    if (cfg.gss_enc_mode == .require) return error.GssEncryptionRequired;
+    // libpq: required and impossible (no provider, no credentials).
+    if (cfg.gss_enc_mode == .require and !gssReady(cfg)) return error.GssEncryptionRequired;
     const timeout = cfg.connect_timeout;
 
     const c = try gpa.create(Conn);
@@ -4260,9 +4301,18 @@ const Purpose = union(enum) {
     cancel: *const CancelToken,
 };
 
+/// A GSS provider with credentials at hand (libpq's pg_GSS_have_cred_cache).
+fn gssReady(cfg: *const Config) bool {
+    const p = cfg.gss orelse return false;
+    return p.has_credentials(p.ctx);
+}
+
 fn attempt(c: *Conn, cfg: *const Config, tls: *Tls, hi: usize, addr: Address, target: config.TargetSessionAttrs, d: *Diagnostic, purpose: Purpose) Error!Outcome {
-    var methods = Methods.init(cfg.tls.mode, addr == .unix);
-    var method = methods.next() orelse return error.SslNotSupported;
+    // libpq: "GSSAPI encryption required but it is not supported over a
+    // local socket".
+    if (addr == .unix and cfg.gss_enc_mode == .require) return error.GssEncryptionRequired;
+    var methods = Methods.init(cfg.tls.mode, addr == .unix, cfg.gss_enc_mode, gssReady(cfg));
+    var method = methods.next() orelse return error.GssEncryptionRequired;
     // libpq reads the keepalive options when it makes a TCP socket.
     if (addr == .ip and !cfg.keepalives.valid()) return .invalid_option;
     var oauth_retried = false;
@@ -4276,6 +4326,34 @@ fn attempt(c: *Conn, cfg: *const Config, tls: *Tls, hi: usize, addr: Address, ta
         if (addr == .unix) if (cfg.require_peer) |want| checkPeer(c, cfg, want, d) catch |e| return fail(c, e);
         // A direct TLS handshake has nothing to negotiate on the old socket.
         negotiate: while (true) {
+            if (method == .gss) {
+                switch (try gssRequest(c)) {
+                    .accepted => gssEstablish(c, cfg, hi) catch |e| switch (e) {
+                        error.OutOfMemory, error.Canceled => return fail(c, e),
+                        else => {
+                            // A failed exchange: the next method, on a new connection.
+                            methods.failed.insert(.gss);
+                            c.dropConnection();
+                            method = methods.next() orelse return e;
+                            continue :connection;
+                        },
+                    },
+                    // 'N': the next method on this connection.
+                    .refused => {
+                        methods.failed.insert(.gss);
+                        method = methods.next() orelse return fail(c, error.GssEncryptionRequired);
+                        continue :negotiate;
+                    },
+                    // 'E' (an older server): the next method, reconnecting.
+                    .error_response => {
+                        methods.failed.insert(.gss);
+                        c.dropConnection();
+                        method = methods.next() orelse return error.GssEncryptionRequired;
+                        continue :connection;
+                    },
+                }
+                break :negotiate;
+            }
             if (method == .ssl) {
                 if (cfg.tls.negotiation == .postgres) {
                     switch (try sslRequest(c)) {
@@ -4422,6 +4500,11 @@ fn userName(passwd: []const u8, uid: u32) ?[]const u8 {
     return null;
 }
 
+fn nonEmptyOr(v: ?[]const u8, other: []const u8) []const u8 {
+    const x = v orelse return other;
+    return if (x.len == 0) other else x;
+}
+
 fn fail(c: *Conn, e: Error) Error {
     c.dropConnection();
     c.freeSession();
@@ -4452,6 +4535,57 @@ fn sslRequest(c: *Conn) Error!enum { accepted, refused } {
         'E' => return fail(c, error.SslErrorResponse),
         else => return fail(c, error.SslInvalidResponse),
     }
+}
+
+/// GSSENCRequest and its one-byte answer.
+fn gssRequest(c: *Conn) Error!enum { accepted, refused, error_response } {
+    const w = c.transport.?.writer;
+    wire.writeGssEncRequest(w) catch return fail(c, error.ConnectionLost);
+    w.flush() catch return fail(c, error.ConnectionLost);
+    if (c.tracer) |t| t.event(t.ctx, .{ .message = .{ .direction = .frontend, .tag = null, .payload = "\x04\xd2\x16\x30" } });
+    const rd = c.transport.?.reader;
+    const answer = rd.takeByte() catch return fail(c, error.ConnectionLost);
+    if (c.tracer) |t| t.event(t.ctx, .{ .char_response = .{ .kind = "GSSENCResponse", .byte = answer } });
+    switch (answer) {
+        'G' => {
+            // Bytes before the exchange came in the clear (CVE-2021-23222).
+            if (rd.bufferedLen() != 0) return fail(c, error.UnencryptedDataAfterGssResponse);
+            return .accepted;
+        },
+        'N' => {
+            if (rd.bufferedLen() != 0) return fail(c, error.ProtocolViolation);
+            return .refused;
+        },
+        // Not read: the server is not authenticated.
+        'E' => return .error_response,
+        else => return fail(c, error.GssInvalidResponse),
+    }
+}
+
+/// The GSS context over the connection, then its wrapped stream in place.
+fn gssEstablish(c: *Conn, cfg: *const Config, hi: usize) Error!void {
+    const p = cfg.gss.?;
+    var buf: [512]u8 = undefined;
+    const h = cfg.hosts[hi];
+    const host = nonEmptyOr(h.host, nonEmptyOr(h.hostaddr, "localhost"));
+    const ctx = try p.start(p.ctx, c.gpa, .{
+        .service_host = gss.targetName(&buf, cfg.krb_service_name, host) catch return error.GssTargetTooLong,
+        .delegate = cfg.gss_delegation,
+        .encryption = true,
+    });
+    gssenc.handshake(c.gpa, ctx, c.transport.?.reader, c.transport.?.writer) catch |e| {
+        ctx.deinit();
+        return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.GssFailed => error.GssFailed,
+            error.ConnectionLost => error.ConnectionLost,
+            error.GssHandshakeRefused => error.GssHandshakeRefused,
+            error.GssPacketTooLarge => error.ProtocolViolation,
+        };
+    };
+    const tls_r, const tls_w, _ = c.tlsBuffers();
+    c.gss_stream = undefined;
+    c.gss_stream.?.init(c.gpa, ctx, c.transport.?.reader, c.transport.?.writer, tls_r, tls_w);
 }
 
 /// Answers a CertificateRequest with the loaded client certificate, and
@@ -4621,6 +4755,14 @@ fn runStartup(c: *Conn, cfg: *const Config, hi: usize, d: *Diagnostic) Error!Sta
         c.gpa.free(p);
     };
     const password = asked orelse cfg.passwordFor(hi);
+    // GSS's target: `<krbsrvname>@<host>`, the host as libpq's PQhost names it.
+    var gss_buf: [512]u8 = undefined;
+    const h = cfg.hosts[hi];
+    const gss_host = nonEmptyOr(h.host, nonEmptyOr(h.hostaddr, "localhost"));
+    const gss_target: gss.Target = .{
+        .service_host = gss.targetName(&gss_buf, cfg.krb_service_name, gss_host) catch return fail(c, error.GssTargetTooLong),
+        .delegate = cfg.gss_delegation,
+    };
     var s = startup.Startup.init(c.gpa, .{
         .params = params,
         .max_protocol = cfg.max_protocol,
@@ -4638,6 +4780,8 @@ fn runStartup(c: *Conn, cfg: *const Config, hi: usize, d: *Diagnostic) Error!Sta
         .io = c.io,
         .scram_limits = cfg.scram_limits,
         .oauth = if (c.oauth_session) |*o| o else null,
+        .gss = cfg.gss,
+        .gss_target = gss_target,
     });
     defer s.deinit();
     const w = c.writer();
@@ -4688,6 +4832,8 @@ fn runStartup(c: *Conn, cfg: *const Config, hi: usize, d: *Diagnostic) Error!Sta
     }
     c.protocol = s.protocol;
     c.backend_pid = s.backend_pid;
+    c.used_password = s.used_password;
+    c.used_gss = s.method == .gss or s.method == .sspi or c.gss_stream != null;
     c.cancel_key_len = s.cancel_key_len;
     @memcpy(c.cancel_key_buf[0..s.cancel_key_len], s.cancelKey());
     c.m.transaction_status = s.transaction_status;
@@ -4874,7 +5020,7 @@ test "Methods: libpq's order per sslmode; a Unix socket is plaintext only" {
         .{ .mode = .verify_full, .unix = true, .want = &.{.plaintext} },
         .{ .mode = .prefer, .unix = true, .want = &.{.plaintext} },
     }) |case| {
-        var m = Methods.init(case.mode, case.unix);
+        var m = Methods.init(case.mode, case.unix, .disable, false);
         for (case.want) |want| {
             const got = m.next().?;
             try testing.expectEqual(want, got);
@@ -4882,6 +5028,35 @@ test "Methods: libpq's order per sslmode; a Unix socket is plaintext only" {
         }
         try testing.expectEqual(@as(?Method, null), m.next());
     }
+}
+
+test "Methods: GSS first, combined with sslmode as libpq's init_allowed_encryption_methods does" {
+    const Case = struct { ssl: config.SslMode, gss: config.GssEncMode, ok: bool = true, want: []const Method };
+    for ([_]Case{
+        .{ .ssl = .disable, .gss = .disable, .want = &.{.plaintext} },
+        .{ .ssl = .disable, .gss = .prefer, .want = &.{ .gss, .plaintext } },
+        .{ .ssl = .disable, .gss = .require, .want = &.{.gss} },
+        .{ .ssl = .allow, .gss = .prefer, .want = &.{ .gss, .plaintext, .ssl } },
+        .{ .ssl = .prefer, .gss = .prefer, .want = &.{ .gss, .ssl, .plaintext } },
+        .{ .ssl = .prefer, .gss = .require, .want = &.{.gss} },
+        .{ .ssl = .require, .gss = .prefer, .want = &.{ .gss, .ssl } },
+        .{ .ssl = .verify_full, .gss = .prefer, .want = &.{ .gss, .ssl } },
+        .{ .ssl = .verify_full, .gss = .require, .want = &.{.gss} },
+        // No credentials (or no provider): GSS is not tried.
+        .{ .ssl = .prefer, .gss = .prefer, .ok = false, .want = &.{ .ssl, .plaintext } },
+        .{ .ssl = .prefer, .gss = .require, .ok = false, .want = &.{} },
+    }) |case| {
+        var m = Methods.init(case.ssl, false, case.gss, case.ok);
+        for (case.want) |want| {
+            const got = m.next().?;
+            try testing.expectEqual(want, got);
+            m.failed.insert(got);
+        }
+        try testing.expectEqual(@as(?Method, null), m.next());
+    }
+    // A Unix socket: plaintext, whatever gssencmode prefers.
+    var u = Methods.init(.prefer, true, .prefer, true);
+    try testing.expectEqual(Method.plaintext, u.next().?);
 }
 
 test "sniName: libpq's rule, and sslsni=0" {
