@@ -124,6 +124,11 @@ The CPython comparison covers the tables where 16.0.0, 17.0.0 and 18.0.0 all agr
   succeeds, one byte less is `TooLarge`), writer failure at every capacity, idempotent `casefold` and an NFC,
   ASCII-only `unaccent` result on Latin input. A fixed seed run with reach checks is in every test run. It has no
   independent value oracle; the values come from the vectors.
+- **Stringprep** (`src/stringprep.zig`): the tables are checked by their recipe against Python's `stringprep` over every
+  code point (`tools/ucd_gen/stringprep_gen.py -check`); RFC 4013 §3's seven examples, each C table, the A.1 unassigned
+  rule for stored strings only, the bidi rule's three failures, U+200B (in both C.1.2 and B.1: SPACE, as PostgreSQL maps
+  it), the output cap and memory running out. Python has no SASLprep, so the profile itself is anchored by the RFC's
+  examples and, in `pg`, by live logins against PostgreSQL's own SASLprep (its interop's SASLprep password cases).
 - **Constant time:** n/a — no secret: the module transforms caller-supplied text.
 - **Mutation:** one whole-module run over every file but the generated `tables.zig` (193 mutants: one per condition and
   operator class in `utf8`, `common`, `norm`, `case`, `props`, `ucd`, `unaccent`), 169 killed, 24 equivalent (lead-byte masks,
