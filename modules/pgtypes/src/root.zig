@@ -28,13 +28,14 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "the PostgreSQL 19.0 server's send/receive and output functions, observed as a black box; API shape after pgx pgtype and rust-postgres postgres-types",
-    .deps = .{ "pg", "netaddr" }, // pg: the wire Format, and (planned) Rows/Args for the row mapping; netaddr: inet/cidr addresses
+    .deps = .{ "pg", "netaddr", "datefmt" }, // pg: the wire Format, and (planned) Rows/Args for the row mapping; netaddr: inet/cidr addresses; datefmt: the civil calendar of dates and timestamps
 };
 
 pub const scalar = @import("scalar.zig");
 pub const numeric = @import("numeric.zig");
 pub const network = @import("network.zig");
 pub const geometric = @import("geometric.zig");
+pub const time = @import("time.zig");
 pub const catalog = @import("gen/types.zig");
 /// The OID of each built-in type, by name (`oid.int4`, `oid._text`, …).
 pub const oid = catalog.oid;
@@ -58,6 +59,7 @@ test {
     _ = numeric;
     _ = network;
     _ = geometric;
+    _ = time;
     _ = value;
     _ = replay;
 }

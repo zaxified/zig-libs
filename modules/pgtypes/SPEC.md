@@ -34,8 +34,9 @@ Three layers:
   `resultFormats(columns)` that asks for binary where a codec exists. Text stays the default
   (pg's decision D4); binary is the caller's opt-in.
 
-What a reader might expect and will not find (yet): the time types, arrays, ranges, multiranges,
-enums, composites, domains, and user-defined types loaded at run time. They are the next steps (Backlog). Converting text between
+What a reader might expect and will not find (yet): arrays, ranges, multiranges, enums,
+composites, domains, and user-defined types loaded at run time. Text in a `DateStyle` other than
+ISO or an `IntervalStyle` other than postgres is refused, not read. They are the next steps (Backlog). Converting text between
 encodings is not done at all: character values are the connection's client-encoding bytes,
 passed through.
 
@@ -91,6 +92,19 @@ holds:
   Receive rules observed: a line with A and B both zero within 1e-6 is refused; a box's corners are
   reordered per axis (high = the larger x and the larger y); a negative circle radius is refused;
   a path or polygon needs at least one point; any non-zero path `closed` byte means closed.
+- **Time types** (`time.zig`, integer datetimes): date = i32 days since 2000-01-01; time = i64 µs
+  since midnight, 0..24:00:00 inclusive; timetz = time + i32 zone in seconds WEST (±15:59); timestamp
+  and timestamptz (UTC) = i64 µs since 2000-01-01 00:00:00; interval = µs (i64), days (i32), months
+  (i32). The extreme i32/i64 values are `infinity`/`-infinity` (an interval only with all three
+  fields extreme). Binary decode refuses a date outside 4714-11-24 BC … 5874897-12-31, a timestamp
+  outside 4714-11-24 00:00 BC … 294276-12-31 23:59:59.999999, a time outside the day and a zone past
+  ±15:59; any interval is accepted. Text (DateStyle ISO, IntervalStyle postgres): `YYYY-MM-DD` with
+  a year of at least four digits and ` BC` for years before 1; times `HH:MM:SS[.f]` with trailing
+  fraction zeros dropped; offsets `+HH[:MM[:SS]]`, as short as exact, before ` BC`; timestamptz is
+  read with any offset and written in UTC (`+00`). Interval: each non-zero field (`year`, `mon`,
+  `day`, plural unless exactly 1), a positive field after a negative one prefixed `+`, then the time
+  part (hours not wrapped into days) when non-zero or alone. Text is checked canonical: what
+  `formatText` writes for the value read must be the input.
 - **The catalog** (`src/gen/types.zig`): every base, range, multirange and pseudo type of
   `pg_catalog` with OID, name, kind, category, length, element, array type, text delimiter,
   whether it has binary I/O, and a range's subtype / a multirange's range; `oid.<name>` gives each
@@ -116,7 +130,7 @@ PostgreSQL image and, through `pg`:
   parameter must read as the same text;
 - **receive:** sends random byte strings (a fixed seed, lengths around each type's width, or a
   well-formed header around random content for numeric, bit strings, inet/cidr, jsonb/jsonpath,
-  path and polygon, so the checks past the length are reached) as binary parameters; the server's receive function accepts or refuses each, ours must decide the same,
+  path and polygon, or values near the edges of the range and the infinities for the time types, so the checks past the length are reached) as binary parameters; the server's receive function accepts or refuses each, ours must decide the same,
   and where both accept, ours formats to the server's text.
 
 `--capture` records both as transcripts (`src/testdata/values.tsv`, `src/testdata/recv.tsv`) that
@@ -127,7 +141,7 @@ PostgreSQL image and, through `pg`:
 ## Verification
 
 - `scripts/modtest pgtypes`: the codecs' own edge tests (`scalar.zig`, `numeric.zig`,
-  `network.zig`, `geometric.zig`), the catalog and dispatch tests (`value.zig`), the transcript
+  `network.zig`, `geometric.zig`, `time.zig`), the catalog and dispatch tests (`value.zig`), the transcript
   replays (`replay_test.zig`).
 - `zig build interop-pgtypes`: the live oracle above (needs podman and the pinned image).
 - The card's `**Audit:**` line is the current review/mutation score.
@@ -151,13 +165,13 @@ PostgreSQL image and, through `pg`:
 
 The P3 plan, in order (each step closes with the live oracle at 0 differences):
 
-- **c** date, time, timetz, timestamp, timestamptz, interval: infinity, BC, 24:00:00,
-  microseconds; text needs `DateStyle` ISO and `IntervalStyle` postgres or iso_8601, refused
-  otherwise.
+- Text of the time types in `IntervalStyle` iso_8601/sql_standard and the other DateStyles (a
+  consumer that sets them reads binary instead); deferred until someone needs it.
 - **d** arrays (N dimensions, lower bounds, NULL elements, text quoting by the delimiter), ranges,
   multiranges, enums, composites/records, domains, and a run-time registry for user-defined types
   loaded from `pg_type`/`pg_attribute`.
-- **e** mapping: numeric ↔ `decimal.BigDecimal`/`Decimal` and integers, a row into a struct by column name, Zig values into `pg.Args`, `resultFormats`,
+- **e** mapping: numeric ↔ `decimal.BigDecimal`/`Decimal` and integers, the time types ↔
+  `datefmt.DateParts` / Unix time, a row into a struct by column name, Zig values into `pg.Args`, `resultFormats`,
   the prepared-statement path, an example.
 - **f** the remaining base types of the catalog (tsvector, tsquery, …) or reasoned refusals: a
   coverage ledger over the catalog.

@@ -6,8 +6,8 @@ decoded into Zig values and encoded from them.
 **Status: in development** (a new module, not an extraction). So far: the type catalog of the
 pinned server, and codecs for bool, the integers, the OID family, the floats, numeric, money, the
 character types, `"char"`, bytea, uuid, bit strings, json/jsonb/jsonpath/xml, pg_lsn, tid, the
-network and the geometric types, with a dynamic `Value` chosen by a column's type OID. Planned
-(SPEC.md, Backlog): the time types, arrays, ranges, composites, and mapping rows into structs and
+network, geometric and time types, with a dynamic `Value` chosen by a column's type OID. Planned
+(SPEC.md, Backlog): arrays, ranges, composites, and mapping rows into structs and
 Zig values into parameters.
 
 **Model after:** the PostgreSQL 19.0 server's send/receive and output functions, observed as a

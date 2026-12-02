@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — P3.c: date, time, timetz, timestamp, timestamptz, interval (`time.zig`, over
+  `datefmt`): integer datetimes, infinity, BC years, 24:00:00, the server's range checks on
+  receive; text under DateStyle ISO and IntervalStyle postgres (other styles refused), timestamptz
+  read at any offset and written in UTC. Oracle: 274 values and 1640 receive inputs (values near
+  the range edges), 0 differ.
 - **2026-12-02** — P3.b: numeric (exact `Numeric` wire form, the server's text and normalisation),
   money (binary only), bit/varbit, json/jsonb/jsonpath/xml, pg_lsn, tid, inet/cidr (`netaddr`),
   macaddr/macaddr8, and the geometric types (point, line, lseg, box, path, polygon, circle);

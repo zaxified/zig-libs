@@ -289,6 +289,28 @@ const value_corpus = [_]struct { []const u8, []const []const u8 }{
     .{ "path", &.{ "'((0,0),(1,1),(2,0))'", "'[(0,0),(1,1)]'", "'((1,2))'", "'[(1e-300,-5)]'" } },
     .{ "polygon", &.{ "'((0,0),(1,1),(2,0))'", "'((1,2))'", "'((0,0),(0,1),(1,1),(1,0))'" } },
     .{ "circle", &.{ "'<(1,2),3>'", "'<(0,0),0>'", "'<(-1.5,2e10),0.25>'" } },
+    .{ "date", &.{
+        "'2000-01-01'",    "'0044-03-15 BC'", "'10000-01-01'", "'infinity'",   "'-infinity'",  "'4714-11-24 BC'",
+        "'5874897-12-31'", "'0001-01-01 BC'", "'0001-01-01'",  "'1999-12-31'", "'2024-02-29'", "'1970-01-01'",
+    } },
+    .{ "time", &.{ "'24:00'", "'12:34:56.789'", "'00:00:00.000001'", "'00:00'", "'23:59:59.999999'", "'01:02:03.1'" } },
+    .{ "timetz", &.{ "'12:00+05:30'", "'12:00-08'", "'12:00+05:30:15'", "'00:00+15:59'", "'24:00-15:59'", "'01:02:03.5+00'" } },
+    .{ "timestamp", &.{
+        "'2000-01-01 00:00:00.5'",        "'0044-03-15 12:00 BC'", "'2000-01-01 00:00:01'",        "'infinity'",            "'-infinity'",
+        "'294276-12-31 23:59:59.999999'", "'4714-11-24 00:00 BC'", "'1969-12-31 23:59:59.999999'", "'0001-01-01 00:00 BC'",
+    } },
+    .{ "timestamptz", &.{
+        "'2000-01-01 00:00+02'",        "'2000-01-01 00:00+00'",             "'infinity'",               "'-infinity'", "'0044-03-15 12:00+00 BC'",
+        "'2024-07-01 12:34:56.789-07'", "'294276-12-31 23:59:59.999999+00'", "'4714-11-24 00:00+00 BC'",
+    } },
+    .{ "interval", &.{
+        "'1 year 2 mons 3 days 04:05:06.789'", "'-1 year -2 mons +3 days -04:05:06'", "'0'",                        "'1 day'",
+        "'-1 day'",                            "'00:00:00.000001'",                   "'-00:00:01'",                "'1 mon -1 day'",
+        "'-1 mon 1 day 01:00'",                "'100 years'",                         "'1 day -01:00:00'",          "'infinity'",
+        "'-infinity'",                         "'-1 year'",                           "'2 days'",                   "'3 mons'",
+        "'-3 mons -00:00:01'",                 "'2562047788:00:54.775807'",           "'-1 days 01:00'",            "'-1 days -01:00'",
+        "'1 year -1 mon'",                     "'-178956970 years -7 mons'",          "'-2562047788:00:54.775807'", "'12 mons'",
+    } },
 };
 
 fn typeOid(name: []const u8) !u32 {
@@ -385,7 +407,7 @@ fn writeServerMessage(c: *pg.conn.Conn, w: *std.Io.Writer) std.Io.Writer.Error!v
 /// How a receive input is drawn: random bytes of one of the lengths, or a
 /// well-formed header around random content (so the server's checks past
 /// the length are reached).
-const Gen = enum { random, numeric, bits, inet, jsonb, path, polygon };
+const Gen = enum { random, numeric, bits, inet, jsonb, path, polygon, date, time, timetz, timestamp, interval };
 
 /// The types whose receive function is compared, with the lengths drawn.
 /// The character types, json and xml are left out: ours passes their bytes
@@ -426,7 +448,21 @@ const recv_corpus = [_]struct { []const u8, Gen, []const usize }{
     .{ "circle", .random, &.{ 24, 24, 25 } },
     .{ "path", .path, &.{ 0, 1, 2, 3 } },
     .{ "polygon", .polygon, &.{ 0, 1, 2, 3 } },
+    .{ "date", .date, &.{ 3, 4, 4, 4, 5 } },
+    .{ "time", .time, &.{ 7, 8, 8, 8, 9 } },
+    .{ "timetz", .timetz, &.{ 11, 12, 12, 12, 13 } },
+    .{ "timestamp", .timestamp, &.{ 7, 8, 8, 8, 9 } },
+    .{ "timestamptz", .timestamp, &.{ 7, 8, 8, 8, 9 } },
+    .{ "interval", .interval, &.{ 15, 16, 16, 16, 17 } },
 };
+
+/// A value near one of `marks` (within `spread`), or anywhere.
+fn near(comptime T: type, rnd: std.Random, marks: []const i128, spread: i128) T {
+    if (rnd.uintLessThan(u8, 8) == 0) return rnd.int(T);
+    const m = pick(i128, rnd, marks);
+    const off = rnd.intRangeAtMost(i128, -spread, spread);
+    return @intCast(std.math.clamp(m + off, std.math.minInt(T), std.math.maxInt(T)));
+}
 
 fn pick(comptime T: type, rnd: std.Random, from: []const T) T {
     return from[rnd.uintLessThan(usize, from.len)];
@@ -487,6 +523,28 @@ fn genInput(a: std.mem.Allocator, rnd: std.Random, gen: Gen, n: usize) ![]u8 {
             const b = try a.alloc(u8, 2);
             b[0] = pick(u8, rnd, &.{ 0, 1, 1, 2 });
             b[1] = '1';
+            return b;
+        },
+        .date, .time, .timetz, .timestamp, .interval => {
+            // The right size n (or not) holding a value near the edges of
+            // the type's range or its special values.
+            const b = try a.alloc(u8, n);
+            rnd.bytes(b);
+            const day: i128 = 86_400_000_000;
+            switch (gen) {
+                .date => if (n == 4) std.mem.writeInt(i32, b[0..4], near(i32, rnd, &.{ -2451545, 2145031949, 0, std.math.maxInt(i32), std.math.minInt(i32) }, 3), .big),
+                .time, .timetz => if (n >= 8) {
+                    std.mem.writeInt(i64, b[0..8], near(i64, rnd, &.{ 0, day, day / 2 }, 3), .big);
+                    if (n == 12) std.mem.writeInt(i32, b[8..12], near(i32, rnd, &.{ 0, 57540, -57540, 19800 }, 61), .big);
+                },
+                .timestamp => if (n == 8) std.mem.writeInt(i64, b[0..8], near(i64, rnd, &.{ -2451545 * day, 106741024 * day, 0, std.math.maxInt(i64), std.math.minInt(i64) }, 3), .big),
+                .interval => if (n == 16) {
+                    std.mem.writeInt(i64, b[0..8], near(i64, rnd, &.{ 0, std.math.maxInt(i64), std.math.minInt(i64) }, 2), .big);
+                    std.mem.writeInt(i32, b[8..12], near(i32, rnd, &.{ 0, std.math.maxInt(i32), std.math.minInt(i32) }, 2), .big);
+                    std.mem.writeInt(i32, b[12..16], near(i32, rnd, &.{ 0, std.math.maxInt(i32), std.math.minInt(i32), 13, -13 }, 2), .big);
+                },
+                else => unreachable,
+            }
             return b;
         },
         .path, .polygon => {

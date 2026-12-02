@@ -10,6 +10,7 @@ const scalar = @import("scalar.zig");
 const numeric = @import("numeric.zig");
 const network = @import("network.zig");
 const geometric = @import("geometric.zig");
+const time = @import("time.zig");
 const catalog = @import("gen/types.zig");
 const oid = catalog.oid;
 
@@ -58,6 +59,16 @@ pub const Value = union(enum) {
     path: geometric.Path,
     polygon: geometric.Polygon,
     circle: geometric.Circle,
+    /// Days since 2000-01-01; `time.date_infinity` / `date_neg_infinity`.
+    date: i32,
+    /// Microseconds since midnight.
+    time: i64,
+    timetz: time.TimeTz,
+    /// Microseconds since 2000-01-01 00:00:00; `time.ts_infinity` / `ts_neg_infinity`.
+    timestamp: i64,
+    /// As `timestamp`, in UTC.
+    timestamptz: i64,
+    interval: time.Interval,
 };
 
 pub const DecodeError = scalar.Error || Allocator.Error || error{
@@ -119,6 +130,12 @@ pub fn decode(gpa: Allocator, type_oid: u32, format: Format, bytes: []const u8) 
         oid.path => .{ .path = if (bin) try geometric.path.decodeBinary(gpa, bytes) else try geometric.path.decodeText(gpa, bytes) },
         oid.polygon => .{ .polygon = if (bin) try geometric.polygon.decodeBinary(gpa, bytes) else try geometric.polygon.decodeText(gpa, bytes) },
         oid.circle => .{ .circle = if (bin) try geometric.circle.decodeBinary(bytes) else try geometric.circle.decodeText(bytes) },
+        oid.date => .{ .date = if (bin) try time.date.decodeBinary(bytes) else try time.date.decodeText(bytes) },
+        oid.time => .{ .time = if (bin) try time.time.decodeBinary(bytes) else try time.time.decodeText(bytes) },
+        oid.timetz => .{ .timetz = if (bin) try time.timetz.decodeBinary(bytes) else try time.timetz.decodeText(bytes) },
+        oid.timestamp => .{ .timestamp = if (bin) try time.timestamp.decodeBinary(bytes) else try time.timestamp.decodeText(bytes) },
+        oid.timestamptz => .{ .timestamptz = if (bin) try time.timestamptz.decodeBinary(bytes) else try time.timestamptz.decodeText(bytes) },
+        oid.interval => .{ .interval = if (bin) try time.interval.decodeBinary(bytes) else try time.interval.decodeText(bytes) },
         else => error.UnsupportedType,
     };
 }
@@ -153,6 +170,12 @@ pub fn encodeBinary(w: *Writer, v: Value) Writer.Error!void {
         .path => |x| try geometric.path.encodeBinary(w, x),
         .polygon => |x| try geometric.polygon.encodeBinary(w, x),
         .circle => |x| try geometric.circle.encodeBinary(w, x),
+        .date => |x| try time.date.encodeBinary(w, x),
+        .time => |x| try time.time.encodeBinary(w, x),
+        .timetz => |x| try time.timetz.encodeBinary(w, x),
+        .timestamp => |x| try time.timestamp.encodeBinary(w, x),
+        .timestamptz => |x| try time.timestamptz.encodeBinary(w, x),
+        .interval => |x| try time.interval.encodeBinary(w, x),
     }
 }
 
@@ -187,6 +210,12 @@ pub fn formatText(w: *Writer, v: Value) Writer.Error!void {
         .path => |x| try geometric.path.formatText(w, x),
         .polygon => |x| try geometric.polygon.formatText(w, x),
         .circle => |x| try geometric.circle.formatText(w, x),
+        .date => |x| try time.date.formatText(w, x),
+        .time => |x| try time.time.formatText(w, x),
+        .timetz => |x| try time.timetz.formatText(w, x),
+        .timestamp => |x| try time.timestamp.formatText(w, x),
+        .timestamptz => |x| try time.timestamptz.formatText(w, x),
+        .interval => |x| try time.interval.formatText(w, x),
     }
 }
 
