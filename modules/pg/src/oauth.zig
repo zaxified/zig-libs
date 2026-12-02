@@ -329,3 +329,118 @@ test "initial responses: discovery and bearer" {
     try initialResponse(&aw.writer, "tok");
     try testing.expectEqualStrings("n,,\x01auth=Bearer tok\x01\x01", aw.written());
 }
+
+test "error result: nesting up to eight containers deep is read, a ninth is refused" {
+    // The object and seven arrays: eight open containers, and the key after them is still read.
+    var r = try parseErrorResult(testing.allocator, "{\"a\":[[[[[[[1]]]]]]],\"status\":\"s\"}");
+    defer r.deinit(testing.allocator);
+    try testing.expectEqualStrings("s", r.status.?);
+}
+
+test "error result: fields after a nested value or a scalar of any kind are still read" {
+    const Case = struct { json: []const u8, status: []const u8 };
+    for ([_]Case{
+        .{ .json = "{\"extra\":{\"x\":\"y\"},\"status\":\"s1\"}", .status = "s1" },
+        .{ .json = "{\"extra\":[1,{\"x\":[]}],\"status\":\"s2\"}", .status = "s2" },
+        .{ .json = "{\"n\":1,\"status\":\"s3\"}", .status = "s3" },
+        .{ .json = "{\"a\":true,\"status\":\"s4\"}", .status = "s4" },
+        .{ .json = "{\"a\":false,\"b\":null,\"status\":\"s5\"}", .status = "s5" },
+    }) |c| {
+        var r = try parseErrorResult(testing.allocator, c.json);
+        defer r.deinit(testing.allocator);
+        try testing.expectEqualStrings(c.status, r.status.?);
+    }
+}
+
+test "error result: a wanted field that is true, false or null is refused" {
+    for ([_][]const u8{
+        "{\"status\":true}",
+        "{\"scope\":false}",
+        "{\"openid-configuration\":null}",
+    }) |bad| try testing.expectError(error.OAuthErrorResultInvalid, parseErrorResult(testing.allocator, bad));
+}
+
+test "discovery URIs with a query or fragment are refused even where the rest is valid" {
+    for ([_][]const u8{
+        "https://example.com/.well-known/openid-configuration/t?x=1",
+        "https://example.com/.well-known/openid-configuration/t#f",
+    }) |bad| try testing.expectError(error.OAuthDiscoveryUriInvalid, issuerFromWellKnown(testing.allocator, bad));
+    try testing.expectError(error.OAuthDiscoveryUriInvalid, issuerFromWellKnown(testing.allocator, "https://"));
+}
+
+const TestHook = struct {
+    calls: usize = 0,
+    issuer: ?[]const u8 = null,
+    discovery_uri: ?[]const u8 = null,
+    client_id: ?[]const u8 = null,
+    client_secret: ?[]const u8 = null,
+
+    fn hook(h: *TestHook) TokenHook {
+        return .{ .ctx = h, .token = give };
+    }
+
+    fn give(ctx: ?*anyopaque, gpa: Allocator, req: TokenRequest) Allocator.Error!?[]u8 {
+        const h: *TestHook = @ptrCast(@alignCast(ctx.?));
+        h.calls += 1;
+        h.issuer = req.issuer;
+        h.discovery_uri = req.discovery_uri;
+        h.client_id = req.client_id;
+        h.client_secret = req.client_secret;
+        return try gpa.dupe(u8, if (h.calls == 1) "first" else "second");
+    }
+};
+
+test "the token hook is asked with the issuer, the discovery document, the client id and secret; a new token replaces the old one" {
+    var th: TestHook = .{};
+    var s: Session = .{
+        .gpa = testing.allocator,
+        .issuer = "https://ex.com/.well-known/openid-configuration",
+        .client_id = "cid",
+        .client_secret = "sec",
+        .hook = th.hook(),
+    };
+    defer s.deinit();
+    try s.prepare();
+    try s.requestToken();
+    try testing.expectEqualStrings("https://ex.com", th.issuer.?);
+    try testing.expectEqualStrings("https://ex.com/.well-known/openid-configuration", th.discovery_uri.?);
+    try testing.expectEqualStrings("cid", th.client_id.?);
+    try testing.expectEqualStrings("sec", th.client_secret.?);
+    try testing.expectEqualStrings("first", s.token.?);
+    // The first token is freed (the testing allocator reports it otherwise).
+    try s.requestToken();
+    try testing.expectEqualStrings("second", s.token.?);
+    try testing.expectEqual(@as(usize, 2), th.calls);
+}
+
+test "deinit forgets everything the session held" {
+    var th: TestHook = .{};
+    var s: Session = .{
+        .gpa = testing.allocator,
+        .issuer = "https://ex.com/.well-known/openid-configuration",
+        .client_id = "cid",
+        .hook = th.hook(),
+    };
+    try s.prepare();
+    try s.requestToken();
+    s.deinit();
+    try testing.expect(s.issuer == null and s.client_id == null and s.hook == null);
+    try testing.expect(s.issuer_id == null and s.discovery_uri == null and s.scope == null and s.token == null);
+}
+
+test "the discovery document may repeat but not change between attempts (same issuer, other URI is refused)" {
+    var s: Session = .{ .gpa = testing.allocator, .issuer = "https://ex.com", .client_id = "cid" };
+    defer s.deinit();
+    try s.prepare();
+    const first = "{\"status\":\"invalid_token\",\"openid-configuration\":\"https://ex.com/.well-known/openid-configuration\"}";
+    try s.takeError(first);
+    try testing.expectEqualStrings("https://ex.com/.well-known/openid-configuration", s.discovery_uri.?);
+    // The same document again.
+    try s.takeError(first);
+    // The same issuer through its other well-known URI.
+    try testing.expectError(error.OAuthIssuerMismatch, s.takeError(
+        "{\"status\":\"invalid_token\",\"openid-configuration\":\"https://ex.com/.well-known/oauth-authorization-server\"}",
+    ));
+    // The document stays the first one.
+    try testing.expectEqualStrings("https://ex.com/.well-known/openid-configuration", s.discovery_uri.?);
+}

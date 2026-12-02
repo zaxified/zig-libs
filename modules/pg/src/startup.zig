@@ -1334,3 +1334,123 @@ test "keeping an error never leaks, on failure, on success or when one replaces 
     try s.keepError(.{ .bytes = "SFATAL\x00C2\x00Mb\x00Dd2\x00Hh2\x00" });
     try testing.expectEqualStrings("b", s.serverError().?.message);
 }
+
+const oauth_offer = tmsg('R', "\x00\x00\x00\x0aOAUTHBEARER\x00\x00");
+const sasl_final_msg = tmsg('R', "\x00\x00\x00\x0cx");
+
+fn saslContinueMsg(comptime data: []const u8) []const u8 {
+    return tmsg('R', "\x00\x00\x00\x0b" ++ data);
+}
+
+/// A session holding a token already (so the first response is a bearer one).
+fn tokenSession(token: []const u8) !oauth.Session {
+    return .{
+        .gpa = testing.allocator,
+        .issuer = "https://ex.com",
+        .client_id = "cid",
+        .token = try testing.allocator.dupe(u8, token),
+    };
+}
+
+test "OAUTHBEARER with a token: the bearer response, the error result answered with \\x01, and nothing after it" {
+    var sess = try tokenSession("tok");
+    defer sess.deinit();
+    var s = Startup.init(testing.allocator, .{ .params = &user_params, .oauth = &sess });
+    defer s.deinit();
+    var buf: [256]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    try testing.expectEqual(Event.more, try drive(&s, oauth_offer, &w));
+    try testing.expectEqual(Method.oauth, s.method.?);
+    // RFC 7628 §3.1: n,,^Aauth=Bearer <token>^A^A (21 bytes).
+    try testing.expectEqualStrings(tmsg('p', "OAUTHBEARER\x00\x00\x00\x00\x15n,,\x01auth=Bearer tok\x01\x01"), w.buffered());
+    // §3.2.3: the client answers the error result with a single ^A.
+    w = .fixed(&buf);
+    try testing.expectEqual(Event.more, try drive(&s, comptime saslContinueMsg("{\"status\":\"invalid_token\"}"), &w));
+    try testing.expectEqualStrings(tmsg('p', "\x01"), w.buffered());
+    // The exchange is over: another challenge is not part of it.
+    w = .fixed(&buf);
+    try testing.expectError(error.OAuthUnexpectedData, drive(&s, comptime saslContinueMsg("{\"status\":\"invalid_token\"}"), &w));
+}
+
+test "OAUTHBEARER: an error result with another status than invalid_token ends the exchange" {
+    var sess = try tokenSession("tok");
+    defer sess.deinit();
+    var s = Startup.init(testing.allocator, .{ .params = &user_params, .oauth = &sess });
+    defer s.deinit();
+    var buf: [256]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    _ = try drive(&s, oauth_offer, &w);
+    try testing.expectError(error.OAuthTokenRejected, drive(&s, comptime saslContinueMsg("{\"status\":\"invalid_request\"}"), &w));
+}
+
+test "OAUTHBEARER: SASLFinal is never part of the exchange" {
+    var sess = try tokenSession("tok");
+    defer sess.deinit();
+    var s = Startup.init(testing.allocator, .{ .params = &user_params, .oauth = &sess });
+    defer s.deinit();
+    var buf: [256]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    _ = try drive(&s, oauth_offer, &w);
+    try testing.expectError(error.OAuthUnexpectedData, drive(&s, sasl_final_msg, &w));
+}
+
+test "OAUTHBEARER without a token or a known discovery document: the server's answer must name one" {
+    // No hook either: with a discovery document in the answer the missing
+    // token is the next problem; without one, the missing document is.
+    var sess: oauth.Session = .{ .gpa = testing.allocator, .issuer = "https://ex.com", .client_id = "cid" };
+    defer sess.deinit();
+    var s = Startup.init(testing.allocator, .{ .params = &user_params, .oauth = &sess });
+    defer s.deinit();
+    var buf: [256]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    _ = try drive(&s, oauth_offer, &w);
+    // The discovery request: an empty auth=.
+    try testing.expectEqualStrings(tmsg('p', "OAUTHBEARER\x00\x00\x00\x00\x0bn,,\x01auth=\x01\x01"), w.buffered());
+    w = .fixed(&buf);
+    try testing.expectError(error.OAuthNoDiscovery, drive(&s, comptime saslContinueMsg("{\"status\":\"invalid_token\"}"), &w));
+    // libpq answers the error result before it gives up.
+    try testing.expectEqualStrings(tmsg('p', "\x01"), w.buffered());
+}
+
+test "OAUTHBEARER: channel_binding=require refuses it even over TLS" {
+    var sess = try tokenSession("tok");
+    defer sess.deinit();
+    var s = Startup.init(testing.allocator, .{ .params = &user_params, .oauth = &sess, .channel_binding = .require, .ssl_in_use = true });
+    defer s.deinit();
+    var buf: [256]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    try testing.expectError(error.ChannelBindingRequired, drive(&s, oauth_offer, &w));
+    try testing.expectEqual(@as(usize, 0), w.buffered().len);
+}
+
+test "SASL: -PLUS over TLS wins over OAUTHBEARER listed with it" {
+    var sess = try tokenSession("tok");
+    defer sess.deinit();
+    const hash: [32]u8 = @splat(1);
+    var s = Startup.init(testing.allocator, .{
+        .params = &user_params,
+        .password = "x",
+        .oauth = &sess,
+        .ssl_in_use = true,
+        .channel_binding_data = &hash,
+        .test_nonce = "nonce",
+    });
+    defer s.deinit();
+    var buf: [512]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    _ = try drive(&s, comptime tmsg('R', "\x00\x00\x00\x0aSCRAM-SHA-256-PLUS\x00OAUTHBEARER\x00\x00"), &w);
+    try testing.expect(std.mem.startsWith(u8, w.buffered()[5..], "SCRAM-SHA-256-PLUS\x00"));
+    try testing.expect(s.method.? != Method.oauth);
+}

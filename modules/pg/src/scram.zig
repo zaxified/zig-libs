@@ -833,3 +833,17 @@ test "a SCRAM secret: RFC 7677's test vector keys, PostgreSQL's layout" {
     try testing.expectEqualStrings("SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=", s);
     try testing.expectError(error.IterationCountRefused, buildSecret(&out, "x", &salt, 0));
 }
+
+test "buildSecret: one iteration is a valid count and is written as such" {
+    const salt: [secret_salt_len]u8 = @splat(7);
+    var out: [max_secret_len]u8 = undefined;
+    const s = try buildSecret(&out, "pencil", &salt, 1);
+    try testing.expect(std.mem.startsWith(u8, s, "SCRAM-SHA-256$1:"));
+    // Another count gives other keys (PBKDF2 depends on it).
+    var out2: [max_secret_len]u8 = undefined;
+    const s2 = try buildSecret(&out2, "pencil", &salt, 2);
+    try testing.expect(std.mem.startsWith(u8, s2, "SCRAM-SHA-256$2:"));
+    const keys1 = s[std.mem.indexOfScalar(u8, s, '$').? + 1 ..];
+    const keys2 = s2[std.mem.indexOfScalar(u8, s2, '$').? + 1 ..];
+    try testing.expect(!std.mem.eql(u8, keys1[std.mem.indexOfScalar(u8, keys1, '$').?..], keys2[std.mem.indexOfScalar(u8, keys2, '$').?..]));
+}

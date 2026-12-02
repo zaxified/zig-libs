@@ -335,7 +335,9 @@ fn formatTagged(t: *LibpqText, dir: Direction, tag: u8, payload: []const u8) Wri
         'W' => {
             try w.writeAll("CopyBothResponse\t");
             _ = try outByte1(w, &c);
-            while (length > @as(i64, @intCast(c.i)) + 1) _ = try outInt16(w, &c);
+            // libpq's cursor counts the type byte and the length word: its
+            // loop runs while a whole int16 is left.
+            while (length > @as(i64, @intCast(c.i)) + 5) _ = try outInt16(w, &c);
         },
         'X' => try w.writeAll("Terminate"),
         'Z' => {
@@ -529,6 +531,237 @@ test "an MD5 request's salt is not shown: libpq's length check line follows" {
     });
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("B\t12\tAuthenticationMD5Password\nmismatched message length: consumed 8, expected 12\nF\t9\tPasswordMessage\t \"md5x\"\n", got);
+}
+
+const Case = struct { e: Event, want: []const u8 };
+
+fn fe(tag: ?u8, payload: []const u8) Event {
+    return .{ .message = .{ .direction = .frontend, .tag = tag, .payload = payload } };
+}
+
+fn be(tag: u8, payload: []const u8) Event {
+    return .{ .message = .{ .direction = .backend, .tag = tag, .payload = payload } };
+}
+
+/// Writes the cases through one `LibpqText` (its state carries from one to
+/// the next) and checks each one's text.
+fn expectLines(flags: Flags, cases: []const Case) !void {
+    var aw: Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    var t: LibpqText = .{ .w = &aw.writer, .flags = flags };
+    for (cases) |c| {
+        const start = aw.written().len;
+        try t.write(c.e);
+        try testing.expectEqualStrings(c.want, aw.written()[start..]);
+    }
+}
+
+// The layouts follow the protocol documentation; the kinds a session after
+// connecting produces are also compared with libpq's PQtrace live, in
+// `tools/interop.zig`.
+test "every message kind, as PQtrace writes it" {
+    try expectLines(.{ .suppress_timestamps = true }, &.{
+        .{ .e = fe(null, "\x04\xd2\x16\x2f"), .want = "F\t8\tSSLRequest\t 1234 5679\n" },
+        .{ .e = .{ .char_response = .{ .kind = "SSLResponse", .byte = 'S' } }, .want = "B\t1\tSSLResponse\t S\n" },
+        .{ .e = fe(null, "\x04\xd2\x16\x30"), .want = "F\t8\tGSSENCRequest\t 1234 5680\n" },
+        .{ .e = .{ .char_response = .{ .kind = "GSSENCResponse", .byte = 0 } }, .want = "B\t1\tGSSENCResponse\t \\x00\n" },
+        .{ .e = fe(null, "\x04\xd2\x16\x2e\x00\x00\x00\x07\x01\x02\x03\x04"), .want = "F\t16\tCancelRequest\t 1234 5678 7 '\\x01\\x02\\x03\\x04'\n" },
+        // Too short for a cancel request's key: libpq calls it a startup packet.
+        .{ .e = fe(null, "\x04\xd2\x16\x2e\x00\x00\x00\x07"), .want = "F\t12\tStartupMessage\t 1234 5678\n" },
+        .{ .e = fe(null, "\x00\x03"), .want = "F\t6\tUnknown message\n" },
+        .{ .e = fe(null, "\x00\x03\x00\x00user\x00u\x00database\x00d\x00\x00"), .want = "F\t27\tStartupMessage\t 3 0 \"user\" \"u\" \"database\" \"d\"\n" },
+        // Authentication: each 'p' is named by the request before it, once.
+        .{ .e = be('R', "\x00\x00\x00\x03"), .want = "B\t8\tAuthenticationCleartextPassword\n" },
+        .{ .e = fe('p', "pw\x00"), .want = "F\t7\tPasswordMessage\t \"pw\"\n" },
+        .{ .e = fe('p', ""), .want = "F\t4\tUnknownAuthenticationResponse\n" },
+        .{ .e = be('R', "\x00\x00\x00\x07"), .want = "B\t8\tAuthenticationGSS\n" },
+        .{ .e = fe('p', "gss"), .want = "F\t7\tGSSResponse\t 'gss'\n" },
+        .{ .e = be('R', "\x00\x00\x00\x08tok"), .want = "B\t11\tAuthenticationGSSContinue\t 'tok'\n" },
+        .{ .e = fe('p', "gs2"), .want = "F\t7\tGSSResponse\t 'gs2'\n" },
+        .{ .e = be('R', "\x00\x00\x00\x09"), .want = "B\t8\tAuthenticationSSPI\n" },
+        .{ .e = be('R', "\x00\x00\x00\x0aSCRAM-SHA-256-PLUS\x00SCRAM-SHA-256\x00\x00"), .want = "B\t42\tAuthenticationSASL\t \"SCRAM-SHA-256-PLUS\" \"SCRAM-SHA-256\" \"\"\n" },
+        .{ .e = fe('p', "SCRAM-SHA-256\x00\x00\x00\x00\x03n,,"), .want = "F\t25\tSASLInitialResponse\t \"SCRAM-SHA-256\" 3 'n,,'\n" },
+        .{ .e = be('R', "\x00\x00\x00\x0br=x"), .want = "B\t11\tAuthenticationSASLContinue\t 'r=x'\n" },
+        .{ .e = fe('p', "c=y"), .want = "F\t7\tSASLResponse\t 'c=y'\n" },
+        .{ .e = be('R', "\x00\x00\x00\x0cv=z"), .want = "B\t11\tAuthenticationSASLFinal\t 'v=z'\n" },
+        .{ .e = be('R', "\x00\x00\x00\x0aOAUTHBEARER\x00\x00"), .want = "B\t21\tAuthenticationSASL\t \"OAUTHBEARER\" \"\"\n" },
+        .{ .e = fe('p', "OAUTHBEARER\x00\xff\xff\xff\xff"), .want = "F\t20\tSASLInitialResponse\t \"OAUTHBEARER\" -1\n" },
+        .{ .e = be('R', "\x00\x00\x00\x00"), .want = "B\t8\tAuthenticationOk\n" },
+        .{ .e = be('R', "\x00\x00\x00\x63"), .want = "B\t8\tUnknown authentication message 99\n" },
+        .{ .e = be('R', "\x00\x00"), .want = "B\t6\tAuthenticationOk\nmismatched message length: consumed 8, expected 6\n" },
+        .{ .e = be('K', "\x00\x00\x00\x07\x01\x02\x03\x04"), .want = "B\t12\tBackendKeyData\t 7 '\\x01\\x02\\x03\\x04'\n" },
+        .{ .e = be('S', "a\x00b\x00"), .want = "B\t8\tParameterStatus\t \"a\" \"b\"\n" },
+        .{ .e = be('v', "\x00\x03\x00\x02\x00\x00\x00\x01_pq_.x\x00"), .want = "B\t19\tNegotiateProtocolVersion\t 196610 1 \"_pq_.x\"\n" },
+        .{ .e = be('Z', "T"), .want = "B\t5\tReadyForQuery\t T\n" },
+        // The extended protocol.
+        .{ .e = fe('P', "s\x00SELECT $1\x00\x00\x01\x00\x00\x00\x17"), .want = "F\t22\tParse\t \"s\" \"SELECT $1\" 1 23\n" },
+        .{ .e = fe('B', "p\x00s\x00\x00\x02\x00\x00\x00\x01\x00\x03\x00\x00\x00\x02ab\xff\xff\xff\xff\x00\x00\x00\x00\x00\x01\x00\x01"), .want = "F\t34\tBind\t \"p\" \"s\" 2 0 1 3 2 'ab' -1 0 '' 1 1\n" },
+        .{ .e = fe('D', "Pp\x00"), .want = "F\t7\tDescribe\t P \"p\"\n" },
+        .{ .e = fe('E', "p\x00\x00\x00\x00\x05"), .want = "F\t10\tExecute\t \"p\" 5\n" },
+        .{ .e = fe('C', "Ss\x00"), .want = "F\t7\tClose\t S \"s\"\n" },
+        .{ .e = fe('H', ""), .want = "F\t4\tFlush\n" },
+        .{ .e = fe('S', ""), .want = "F\t4\tSync\n" },
+        .{ .e = be('1', ""), .want = "B\t4\tParseComplete\n" },
+        .{ .e = be('2', ""), .want = "B\t4\tBindComplete\n" },
+        .{ .e = be('t', "\x00\x02\x00\x00\x00\x17\x00\x00\x00\x19"), .want = "B\t14\tParameterDescription\t 2 23 25\n" },
+        .{ .e = be('T', "\x00\x01a\x00\x00\x00\x00\x07\x00\x01\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00"), .want = "B\t26\tRowDescription\t 1 \"a\" 7 1 23 4 -1 0\n" },
+        .{ .e = be('n', ""), .want = "B\t4\tNoData\n" },
+        .{ .e = be('D', "\x00\x01\x00\x00\x00\x01z"), .want = "B\t11\tDataRow\t 1 1 'z'\n" },
+        .{ .e = be('s', ""), .want = "B\t4\tPortalSuspended\n" },
+        .{ .e = be('C', "SELECT 1\x00"), .want = "B\t13\tCommandComplete\t \"SELECT 1\"\n" },
+        .{ .e = be('3', ""), .want = "B\t4\tCloseComplete\n" },
+        .{ .e = be('I', ""), .want = "B\t4\tEmptyQueryResponse\n" },
+        .{ .e = be('E', "SERROR\x00Fx.c\x00L1\x00Rfn\x00\x00"), .want = "B\t24\tErrorResponse\t S \"ERROR\" F \"x.c\" L \"1\" R \"fn\" \\x00\n" },
+        .{ .e = be('N', "SNOTICE\x00Mhi\x00\x00"), .want = "B\t17\tNoticeResponse\t S \"NOTICE\" M \"hi\" \\x00\n" },
+        .{ .e = be('A', "\x00\x00\x12\x34ch\x00pl\x00"), .want = "B\t14\tNotificationResponse\t 4660 \"ch\" \"pl\"\n" },
+        // COPY.
+        .{ .e = be('G', "\x00\x00\x02\x00\x00\x00\x01"), .want = "B\t11\tCopyInResponse\t \\x00 2 0 1\n" },
+        .{ .e = be('H', "\x01\x00\x01\x00\x01"), .want = "B\t9\tCopyOutResponse\t \\x01 1 1\n" },
+        .{ .e = be('W', "\x00\x00\x02\x00\x00\x00\x01"), .want = "B\t11\tCopyBothResponse\t \\x00 2 0 1\n" },
+        .{ .e = fe('d', "\x1f\x20\x7e\x7f"), .want = "F\t8\tCopyData\t '\\x1f ~\\x7f'\n" },
+        .{ .e = fe('c', ""), .want = "F\t4\tCopyDone\n" },
+        .{ .e = fe('f', "bad\x00"), .want = "F\t8\tCopyFail\t \"bad\"\n" },
+        // The fast path.
+        .{ .e = fe('F', "\x00\x00\x03\xb8\x00\x01\x00\x01\x00\x02\x00\x00\x00\x04\x00\x00\x00\x01\xff\xff\xff\xff\x00\x01"), .want = "F\t28\tFunctionCall\t 952 1 1 2 4 '\\x00\\x00\\x00\\x01' -1 1\n" },
+        .{ .e = be('V', "\x00\x00\x00\x02ok"), .want = "B\t10\tFunctionCallResponse\t 2 'ok'\n" },
+        .{ .e = be('V', "\xff\xff\xff\xff"), .want = "B\t8\tFunctionCallResponse\t -1\n" },
+        .{ .e = fe('X', ""), .want = "F\t4\tTerminate\n" },
+        .{ .e = be('Y', ""), .want = "B\t4\tUnknown message: 59\n" },
+    });
+}
+
+test "regress mode masks what changes from run to run" {
+    try expectLines(.{ .suppress_timestamps = true, .regress_mode = true }, &.{
+        .{ .e = fe(null, "\x04\xd2\x16\x2e\x00\x00\x00\x07\x01\x02\x03\x04"), .want = "F\t16\tCancelRequest\t 1234 5678 NNNN 'BBBB'\n" },
+        .{ .e = be('R', "\x00\x00\x00\x08tok"), .want = "B\t11\tAuthenticationGSSContinue\t 'BBBB'\n" },
+        .{ .e = fe('p', "gss"), .want = "F\t7\tGSSResponse\t 'BBBB'\n" },
+        .{ .e = be('R', "\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00"), .want = "B\t23\tAuthenticationSASL\t \"SCRAM-SHA-256\" \"\"\n" },
+        .{ .e = fe('p', "SCRAM-SHA-256\x00\x00\x00\x00\x03n,,"), .want = "F\t25\tSASLInitialResponse\t \"SCRAM-SHA-256\" 3 'BBBB'\n" },
+        .{ .e = be('R', "\x00\x00\x00\x0br=x"), .want = "B\t11\tAuthenticationSASLContinue\t 'BBBB'\n" },
+        .{ .e = fe('p', "c=y"), .want = "F\t7\tSASLResponse\t 'BBBB'\n" },
+        .{ .e = be('R', "\x00\x00\x00\x0cv=z"), .want = "B\t11\tAuthenticationSASLFinal\t 'BBBB'\n" },
+        .{ .e = be('K', "\x00\x00\x00\x07\x01\x02\x03\x04"), .want = "B\t12\tBackendKeyData\t NNNN 'BBBB'\n" },
+        .{ .e = fe('P', "s\x00SELECT $1\x00\x00\x01\x00\x00\x00\x17"), .want = "F\t22\tParse\t \"s\" \"SELECT $1\" 1 NNNN\n" },
+        .{ .e = fe('E', "p\x00\x00\x00\x00\x05"), .want = "F\t10\tExecute\t \"p\" 5\n" },
+        .{ .e = be('t', "\x00\x02\x00\x00\x00\x17\x00\x00\x00\x19"), .want = "B\t14\tParameterDescription\t 2 NNNN NNNN\n" },
+        .{ .e = be('N', "SNOTICE\x00Ff\x00Lx\x00Rr\x00Mhi\x00\x00"), .want = "B\tNN\tNoticeResponse\t S \"NOTICE\" F \"SSSS\" L \"SSSS\" R \"SSSS\" M \"hi\" \\x00\n" },
+        .{ .e = be('A', "\x00\x00\x12\x34ch\x00pl\x00"), .want = "B\t14\tNotificationResponse\t NNNN \"ch\" \"pl\"\n" },
+        .{ .e = fe('d', "a\tb\n"), .want = "F\t8\tCopyData\t 'BBBB'\n" },
+        .{ .e = fe('F', "\x00\x00\x03\xb8\x00\x00\x00\x01\x00\x00\x00\x01x\x00\x00"), .want = "F\t19\tFunctionCall\t NNNN 0 1 1 'x' 0\n" },
+    });
+}
+
+test "a malformed message is shown as far as it goes, never past its end" {
+    try expectLines(.{ .suppress_timestamps = true }, &.{
+        // An even-length CopyBothResponse: the last byte is no whole int16.
+        .{ .e = be('W', "\x00\x00\x01\x00"), .want = "B\t8\tCopyBothResponse\t \\x00 1\nmismatched message length: consumed 7, expected 8\n" },
+        // A mechanism list without its terminator.
+        .{ .e = be('R', "\x00\x00\x00\x0aSCRAM\x00"), .want = "B\t14\tAuthenticationSASL\t \"SCRAM\" \"\"\nmismatched message length: consumed 15, expected 14\n" },
+        // Startup parameters without the final NUL, and a name with no value.
+        .{ .e = fe(null, "\x00\x03\x00\x00user\x00u\x00"), .want = "F\t15\tStartupMessage\t 3 0 \"user\" \"u\"\n" },
+        .{ .e = fe(null, "\x00\x03\x00\x00user\x00u\x00x\x00\x00"), .want = "F\t18\tStartupMessage\t 3 0 \"user\" \"u\" \"x\" \"\"\n" },
+    });
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+fn daysFromCivil(year: i64, month: i64, day: i64) i64 {
+    const y = if (month <= 2) year - 1 else year;
+    const era = @divFloor(y, 400);
+    const yoe = y - era * 400;
+    const doy = @divFloor(153 * @mod(month + 9, 12) + 2, 5) + day - 1;
+    return era * 146097 + yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy - 719468;
+}
+
+test "a timestamp is the real-time clock's, in UTC, to the microsecond" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var aw: Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    var t: LibpqText = .{ .w = &aw.writer, .io = io };
+    const before = @divFloor(std.Io.Clock.real.now(io).toNanoseconds(), std.time.ns_per_us);
+    try t.write(fe('S', ""));
+    const after = @divFloor(std.Io.Clock.real.now(io).toNanoseconds(), std.time.ns_per_us);
+    const got = aw.written();
+    // "YYYY-MM-DD HH:MM:SS.uuuuuu\t" and the message.
+    try testing.expectEqual(@as(usize, 27 + "F\t4\tSync\n".len), got.len);
+    try testing.expectEqualStrings("F\t4\tSync\n", got[27..]);
+    const n = std.fmt.parseInt;
+    const days = daysFromCivil(try n(i64, got[0..4], 10), try n(i64, got[5..7], 10), try n(i64, got[8..10], 10));
+    const secs = days * 86400 + try n(i64, got[11..13], 10) * 3600 + try n(i64, got[14..16], 10) * 60 + try n(i64, got[17..19], 10);
+    const micros = secs * 1_000_000 + try n(i64, got[20..26], 10);
+    try testing.expect(before <= micros and micros <= after);
+    try testing.expectEqualStrings("-- ::.\t", &[_]u8{ got[4], got[7], got[10], got[13], got[16], got[19], got[26] });
+    // Suppressed, or no clock: none.
+    aw.clearRetainingCapacity();
+    t.flags.suppress_timestamps = true;
+    try t.write(fe('S', ""));
+    t.flags.suppress_timestamps = false;
+    t.io = null;
+    try t.write(fe('S', ""));
+    try testing.expectEqualStrings("F\t4\tSync\nF\t4\tSync\n", aw.written());
+}
+
+/// A tracer that lists what it was given: direction, tag, payload (hex).
+const Recorder = struct {
+    log: std.ArrayList(u8) = .empty,
+
+    fn tracer(r: *Recorder) Tracer {
+        return .{ .ctx = r, .event = ev };
+    }
+
+    fn ev(ctx: ?*anyopaque, e: Event) void {
+        const r: *Recorder = @ptrCast(@alignCast(ctx.?));
+        const m = e.message;
+        r.log.print(testing.allocator, "{c}{c}{x};", .{ @as(u8, if (m.direction == .frontend) 'F' else 'B'), m.tag orelse '-', m.payload }) catch @panic("OOM");
+    }
+};
+
+test "the tee passes every byte through, written one at a time too" {
+    var aw: Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    var rec: Recorder = .{};
+    defer rec.log.deinit(testing.allocator);
+    var tee: Tee = .{ .tracer = rec.tracer(), .gpa = testing.allocator };
+    defer tee.deinit();
+    tee.target = &aw.writer;
+    tee.untagged_next = true;
+    const stream = "\x00\x00\x00\x09\x00\x03\x00\x00\x00Q\x00\x00\x00\x06x\x00X\x00\x00\x00\x04";
+    for (stream) |b| try tee.interface.writeByte(b);
+    try testing.expectEqualStrings(stream, aw.written());
+    try testing.expectEqualStrings("F-0003000000;FQ7800;FX;", rec.log.items);
+}
+
+test "the tee handles vectors and splats" {
+    var aw: Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    var rec: Recorder = .{};
+    defer rec.log.deinit(testing.allocator);
+    var tee: Tee = .{ .tracer = rec.tracer(), .gpa = testing.allocator };
+    defer tee.deinit();
+    tee.target = &aw.writer;
+    var parts = [_][]const u8{ "Q\x00\x00", "\x00\x06x", "\x00H\x00\x00\x00\x04", "S\x00\x00\x00\x04" };
+    try tee.interface.writeSplatAll(&parts, 3);
+    try testing.expectEqualStrings("Q\x00\x00\x00\x06x\x00H\x00\x00\x00\x04S\x00\x00\x00\x04S\x00\x00\x00\x04S\x00\x00\x00\x04", aw.written());
+    try testing.expectEqualStrings("FQ7800;FH;FS;FS;FS;", rec.log.items);
+    // Two whole messages in one write.
+    rec.log.clearRetainingCapacity();
+    try tee.interface.writeAll("S\x00\x00\x00\x04X\x00\x00\x00\x04");
+    try testing.expectEqualStrings("FS;FX;", rec.log.items);
+}
+
+test "a length under four drops that message from the trace, not the next" {
+    var aw: Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    var rec: Recorder = .{};
+    defer rec.log.deinit(testing.allocator);
+    var tee: Tee = .{ .tracer = rec.tracer(), .gpa = testing.allocator };
+    defer tee.deinit();
+    tee.target = &aw.writer;
+    try tee.interface.writeAll("Q\x00\x00\x00\x02");
+    try tee.interface.writeAll("S\x00\x00\x00\x04");
+    try testing.expectEqualStrings("FS;", rec.log.items);
+    try testing.expectEqual(@as(usize, 10), aw.written().len);
 }
 
 test "the tee splits a written stream into messages, startup packets too" {

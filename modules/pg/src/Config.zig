@@ -569,3 +569,26 @@ test "clone leaves nothing behind when memory runs out" {
         }
     }.run, .{&cfg});
 }
+
+test "the oauth_* options are read from the connection string and survive clone" {
+    var sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }} };
+    var orig = try fromConninfo(testing.allocator, "host=a user=u oauth_issuer=https://iss.example oauth_client_id=cid oauth_client_secret=sec oauth_scope=openid", sc.environment("t"), null);
+    try testing.expectEqualStrings("https://iss.example", orig.oauth_issuer.?);
+    try testing.expectEqualStrings("cid", orig.oauth_client_id.?);
+    try testing.expectEqualStrings("sec", orig.oauth_client_secret.?);
+    try testing.expectEqualStrings("openid", orig.oauth_scope.?);
+    var copy = try orig.clone(testing.allocator);
+    defer copy.deinit();
+    orig.deinit();
+    try testing.expectEqualStrings("https://iss.example", copy.oauth_issuer.?);
+    try testing.expectEqualStrings("cid", copy.oauth_client_id.?);
+    try testing.expectEqualStrings("sec", copy.oauth_client_secret.?);
+    try testing.expectEqualStrings("openid", copy.oauth_scope.?);
+}
+
+test "oauth_* options that are not given stay unset" {
+    var sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }} };
+    var cfg = try fromConninfo(testing.allocator, "host=a user=u", sc.environment("t"), null);
+    defer cfg.deinit();
+    try testing.expect(cfg.oauth_issuer == null and cfg.oauth_client_id == null and cfg.oauth_client_secret == null);
+}

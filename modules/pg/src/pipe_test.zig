@@ -3858,6 +3858,8 @@ const OAuthHook = struct {
     issuer_len: usize = 0,
     scope: [16]u8 = undefined,
     scope_len: usize = 0,
+    secret: [16]u8 = undefined,
+    secret_len: ?usize = null,
     token: ?[]const u8 = "tok-123",
 
     fn hook(h: *OAuthHook) @import("oauth.zig").TokenHook {
@@ -3869,6 +3871,10 @@ const OAuthHook = struct {
         h.calls += 1;
         @memcpy(h.issuer[0..req.issuer.len], req.issuer);
         h.issuer_len = req.issuer.len;
+        if (req.client_secret) |sec| {
+            @memcpy(h.secret[0..sec.len], sec);
+            h.secret_len = sec.len;
+        }
         if (req.scope) |sc| {
             @memcpy(h.scope[0..sc.len], sc);
             h.scope_len = sc.len;
@@ -3960,4 +3966,427 @@ test "OAuth refusals: another issuer's discovery, no configuration, another stat
             return e;
         };
     }
+}
+
+// ── password helpers, libpq's trace calls and the connect-time wiring ───────
+
+const pw_md5_alice = "md58213e4d0d5792b064442db7988e9f4c4"; // "md5" ++ hex(MD5("s3cret" ++ "alice"))
+const pw_md5_bob = "md5140d76045ee1449edc268ece0c889dd8"; // "md5" ++ hex(MD5("pw" ++ "Bob \"B\""))
+const a50: [50]u8 = @splat('a');
+const a60: [60]u8 = @splat('a');
+const a64: [64]u8 = @splat('a');
+const a65: [65]u8 = @splat('a');
+
+/// The answer to `show password_encryption`: one text column, one row per value.
+fn showRows(comptime rows: []const []const u8) []const u8 {
+    comptime {
+        var out: []const u8 = msg('T', "\x00\x01password_encryption\x00" ++ col_text);
+        for (rows) |v| out = out ++ msg('D', "\x00\x01" ++ be32(v.len) ++ v);
+        return out ++ msg('C', "SHOW\x00") ++ ok_ready;
+    }
+}
+
+/// The same with two columns and one row.
+fn showWide(comptime a: []const u8, comptime b: []const u8) []const u8 {
+    comptime {
+        return msg('T', "\x00\x02password_encryption\x00" ++ col_text ++ "other\x00" ++ col_text) ++
+            msg('D', "\x00\x02" ++ be32(a.len) ++ a ++ be32(b.len) ++ b) ++ msg('C', "SHOW\x00") ++ ok_ready;
+    }
+}
+
+const show_denied = msg('E', "SERROR\x00VERROR\x00C42501\x00Mpermission denied\x00\x00") ++ ok_ready;
+
+test "password algorithm names: off and on are md5, an unknown or differently cased name is none" {
+    const P = conn.Conn.PasswordAlgorithm;
+    try testing.expectEqual(@as(?P, .md5), P.fromName("md5"));
+    try testing.expectEqual(@as(?P, .md5), P.fromName("on"));
+    try testing.expectEqual(@as(?P, .md5), P.fromName("off"));
+    try testing.expectEqual(@as(?P, .scram_sha_256), P.fromName("scram-sha-256"));
+    try testing.expectEqual(@as(?P, null), P.fromName("SCRAM-SHA-256"));
+    try testing.expectEqual(@as(?P, null), P.fromName(""));
+}
+
+test "encryptPasswordConn with the algorithm named: no round trip, a NUL ends each text, the error text is this call's" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const A = Answers(&.{trust_ok});
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    const L = conn.libpq;
+    const named = (try L.encryptPasswordConn(c, testing.allocator, "s3cret\x00zzz", "alice\x00zzz", "md5\x00xx")).?;
+    defer testing.allocator.free(named);
+    try testing.expectEqualStrings(pw_md5_alice, named);
+    const off = (try L.encryptPasswordConn(c, testing.allocator, "s3cret", "alice", "off")).?;
+    defer testing.allocator.free(off);
+    try testing.expectEqualStrings(pw_md5_alice, off);
+    // The algorithm was given: nothing was asked of the server.
+    var tags: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), p.sentTags(&tags).len);
+    // An unknown name: null and its text; a second one replaces the first.
+    try testing.expectEqual(@as(?[]u8, null), try L.encryptPasswordConn(c, testing.allocator, "s3cret", "alice", "plain"));
+    try testing.expectEqualStrings("unrecognized password encryption algorithm \"plain\"\n", L.errorMessage(c));
+    try testing.expectEqual(@as(?[]u8, null), try L.encryptPasswordConn(c, testing.allocator, "s3cret", "alice", "SCRAM-SHA-256"));
+    try testing.expectEqualStrings("unrecognized password encryption algorithm \"SCRAM-SHA-256\"\n", L.errorMessage(c));
+    // A call that succeeds leaves no text.
+    const ok = (try L.encryptPasswordConn(c, testing.allocator, "s3cret", "alice", "md5")).?;
+    defer testing.allocator.free(ok);
+    try testing.expectEqualStrings("", L.errorMessage(c));
+}
+
+fn scramWith(io: std.Io, comptime iterations: ?[]const u8) ![]u8 {
+    const extra: []const u8 = if (iterations) |v| msg('S', "scram_iterations\x00" ++ v ++ "\x00") else "";
+    const startup_with = msg('R', "\x00\x00\x00\x00") ++ msg('S', "client_encoding\x00UTF8\x00") ++ extra ++
+        msg('K', "\x00\x00\x30\x39\x01\x02\x03\x04") ++ msg('Z', "I");
+    const A = Answers(&.{startup_with});
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    return c.encryptPassword(testing.allocator, "s3cret", "alice", .scram_sha_256);
+}
+
+test "SCRAM secrets: 4096 iterations unless the server reports a usable count; a fresh salt each time" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    inline for (.{
+        .{ @as(?[]const u8, null), "SCRAM-SHA-256$4096:" }, // not reported
+        .{ @as(?[]const u8, "abc"), "SCRAM-SHA-256$4096:" }, // not a number
+        .{ @as(?[]const u8, "0"), "SCRAM-SHA-256$4096:" }, // zero is no count
+        .{ @as(?[]const u8, "1"), "SCRAM-SHA-256$1:" }, // one is a count
+    }) |cs| {
+        const s = try scramWith(io, cs[0]);
+        defer testing.allocator.free(s);
+        try testing.expectStringStartsWith(s, cs[1]);
+    }
+    const s1 = try scramWith(io, "1");
+    defer testing.allocator.free(s1);
+    const s2 = try scramWith(io, "1");
+    defer testing.allocator.free(s2);
+    try testing.expect(!std.mem.eql(u8, s1, s2));
+}
+
+fn encryptViaShow(io: std.Io, comptime reply: []const u8) anyerror![]u8 {
+    const A = Answers(&.{ trust_ok, parsed_bound ++ reply });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    return c.encryptPassword(testing.allocator, "s3cret", "alice", null);
+}
+
+test "encryptPassword asking the server: one column, one row, a value that fits; anything else is refused" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    try testing.expectError(error.UnexpectedShowResult, encryptViaShow(io, showWide("md5", "x"))); // two columns
+    try testing.expectError(error.UnexpectedShowResult, encryptViaShow(io, showRows(&.{ "md5", "md5" }))); // two rows
+    try testing.expectError(error.UnexpectedShowResult, encryptViaShow(io, showRows(&.{}))); // no row
+    try testing.expectError(error.UnknownPasswordAlgorithm, encryptViaShow(io, showRows(&.{&a64})));
+    try testing.expectError(error.UnknownPasswordAlgorithm, encryptViaShow(io, showRows(&.{&a65}))); // longer than any name, however long
+    const md5 = try encryptViaShow(io, showRows(&.{"md5"}));
+    defer testing.allocator.free(md5);
+    try testing.expectEqualStrings(pw_md5_alice, md5);
+}
+
+const LibpqEnc = struct {
+    out: ?[]u8,
+    text: []u8,
+
+    fn deinit(r: LibpqEnc) void {
+        if (r.out) |o| testing.allocator.free(o);
+        testing.allocator.free(r.text);
+    }
+};
+
+fn libpqEncrypt(io: std.Io, comptime reply: []const u8) !LibpqEnc {
+    const A = Answers(&.{ trust_ok, reply });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    const out = try conn.libpq.encryptPasswordConn(c, testing.allocator, "s3cret", "alice", null);
+    errdefer if (out) |o| testing.allocator.free(o);
+    return .{ .out = out, .text = try testing.allocator.dupe(u8, conn.libpq.errorMessage(c)) };
+}
+
+test "libpq's encryptPasswordConn asking the server: a value ends at a NUL; a failed SHOW, a wrong shape, a long value are null with libpq's text" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        const r = try libpqEncrypt(io, showRows(&.{"md5\x00junk"}));
+        defer r.deinit();
+        try testing.expectEqualStrings(pw_md5_alice, r.out.?);
+    }
+    {
+        // The server's refusal is the result's; this call adds no shape text.
+        const r = try libpqEncrypt(io, show_denied);
+        defer r.deinit();
+        try testing.expectEqual(@as(?[]u8, null), r.out);
+        try testing.expect(std.mem.indexOf(u8, r.text, "unexpected shape") == null);
+    }
+    const shape = "unexpected shape of result set returned for SHOW\n";
+    {
+        const r = try libpqEncrypt(io, showRows(&.{ "md5", "md5" }));
+        defer r.deinit();
+        try testing.expectEqual(@as(?[]u8, null), r.out);
+        try testing.expect(std.mem.indexOf(u8, r.text, shape) != null);
+    }
+    {
+        const r = try libpqEncrypt(io, showWide("md5", "x"));
+        defer r.deinit();
+        try testing.expectEqual(@as(?[]u8, null), r.out);
+        try testing.expect(std.mem.indexOf(u8, r.text, shape) != null);
+    }
+    {
+        // 50 bytes are the longest value read: then it is just not a name.
+        const r = try libpqEncrypt(io, showRows(&.{&a50}));
+        defer r.deinit();
+        try testing.expectEqual(@as(?[]u8, null), r.out);
+        try testing.expectEqualStrings("unrecognized password encryption algorithm \"" ++ a50 ++ "\"\n", r.text);
+    }
+    {
+        const r = try libpqEncrypt(io, showRows(&.{&a60}));
+        defer r.deinit();
+        try testing.expectEqual(@as(?[]u8, null), r.out);
+        try testing.expectEqualStrings("\"password_encryption\" value too long\n", r.text);
+    }
+}
+
+test "changePassword, native and libpq's: the user and the secret each in its place, nothing left allocated" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const alter = msg('C', "ALTER ROLE\x00") ++ ok_ready;
+    const A = Answers(&.{
+        trust_ok,
+        parsed_bound ++ showRows(&.{"md5"}), // native: the SHOW
+        parsed_bound ++ msg('n', "") ++ alter, // native: the ALTER
+        showRows(&.{"md5"}), // libpq: the SHOW
+        alter, // libpq: the ALTER
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try c.changePassword("Bob \"B\"", "pw");
+    var r = (try conn.libpq.changePassword(c, "Bob \"B\"", "pw")).?;
+    defer r.deinit();
+    try testing.expectEqual(Status.command_ok, r.status);
+    const stmt = "ALTER USER \"Bob \"\"B\"\"\" PASSWORD '" ++ pw_md5_bob ++ "'";
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, p.written.items, stmt));
+}
+
+fn failingRandom(_: ?*anyopaque, _: []u8) std.Io.RandomSecureError!void {
+    return error.EntropyUnavailable;
+}
+
+test "an Io without entropy: no SCRAM secret and libpq's text for it; MD5 needs none" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var vt = threaded.io().vtable.*;
+    vt.randomSecure = failingRandom;
+    const io: std.Io = .{ .userdata = threaded.io().userdata, .vtable = &vt };
+    const A = Answers(&.{trust_ok});
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try testing.expectError(error.RandomUnavailable, c.encryptPassword(testing.allocator, "s3cret", "alice", .scram_sha_256));
+    const md5 = try c.encryptPassword(testing.allocator, "s3cret", "alice", .md5);
+    defer testing.allocator.free(md5);
+    try testing.expectEqualStrings(pw_md5_alice, md5);
+    const L = conn.libpq;
+    try testing.expectEqual(@as(?[]u8, null), try L.encryptPasswordConn(c, testing.allocator, "s3cret", "alice", "scram-sha-256"));
+    try testing.expectEqualStrings("could not encrypt password: could not generate random salt\n", L.errorMessage(c));
+}
+
+/// A buffered writer that keeps only what was flushed to it.
+const RecWriter = struct {
+    w: Writer = undefined,
+    buf: [4096]u8 = undefined,
+    got: std.ArrayList(u8) = .empty,
+
+    fn init(r: *RecWriter) void {
+        r.w = .{ .buffer = &r.buf, .vtable = &.{ .drain = drain } };
+    }
+
+    fn deinit(r: *RecWriter) void {
+        r.got.deinit(testing.allocator);
+    }
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const r: *RecWriter = @fieldParentPtr("w", w);
+        r.got.appendSlice(testing.allocator, w.buffered()) catch return error.WriteFailed;
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            r.got.appendSlice(testing.allocator, d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| r.got.appendSlice(testing.allocator, last) catch return error.WriteFailed;
+        return n + last.len * splat;
+    }
+};
+
+fn countEvent(ctx: ?*anyopaque, _: @import("trace.zig").Event) void {
+    const n: *usize = @ptrCast(@alignCast(ctx.?));
+    n.* += 1;
+}
+
+test "libpq's trace: a second trace and untrace flush the writer, timestamps are on, flags count only while it is on" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var r1: RecWriter = .{};
+    r1.init();
+    defer r1.deinit();
+    var r2: RecWriter = .{};
+    r2.init();
+    defer r2.deinit();
+    var other: usize = 0;
+    const A = Answers(&.{
+        trust_ok,
+        msg('C', "SELECT 0\x00") ++ ok_ready,
+        msg('C', "SELECT 1\x00") ++ ok_ready,
+    });
+    var p = A.pipe();
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    const L = conn.libpq;
+    try L.trace(c, &r1.w);
+    var q0 = try L.exec(c, "SELECT 0");
+    q0.deinit();
+    // Tracing again ends the first trace, its writer flushed.
+    try L.trace(c, &r2.w);
+    try testing.expect(std.mem.indexOf(u8, r1.got.items, "\tF\t13\tQuery\t \"SELECT 0\"\n") != null);
+    // A timestamp is on by default: "YYYY-MM-DD HH:MM:SS.uuuuuu", a tab, the line.
+    const ts = r1.got.items;
+    try testing.expect(ts.len > 27);
+    for ([_]usize{ 0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 22, 23, 24, 25 }) |i| try testing.expect(std.ascii.isDigit(ts[i]));
+    const seps = [_]struct { usize, u8 }{ .{ 4, '-' }, .{ 7, '-' }, .{ 10, ' ' }, .{ 13, ':' }, .{ 16, ':' }, .{ 19, '.' }, .{ 26, '\t' } };
+    for (seps) |sp| try testing.expectEqual(sp[1], ts[sp[0]]);
+    var q1 = try L.exec(c, "SELECT 1");
+    q1.deinit();
+    L.untrace(c);
+    try testing.expect(std.mem.indexOf(u8, r2.got.items, "\tF\t13\tQuery\t \"SELECT 1\"\n") != null);
+    // The trace is off: another tracer is in place, and the flags are not its.
+    try c.setTracer(.{ .ctx = &other, .event = countEvent });
+    L.setTraceFlags(c, 3);
+    try testing.expect(!c.libpq_trace.?.flags.suppress_timestamps);
+    try testing.expect(!c.libpq_trace.?.flags.regress_mode);
+}
+
+test "a connect that fails after its tracer was installed frees the tracer's state" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const tr = @import("trace.zig");
+    var sink: Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    var lt: tr.LibpqText = .{ .w = &sink.writer, .flags = .{ .suppress_timestamps = true } };
+    var p: Pipe = .init(testing.allocator, msg('E', "SFATAL\x00VFATAL\x00C28000\x00Mnope\x00\x00"));
+    defer p.deinit();
+    var parsed = try conninfo.parse(testing.allocator, "host=127.0.0.1 user=u sslmode=disable");
+    defer parsed.deinit();
+    var r = try config.resolve(testing.allocator, &parsed, .none, null);
+    defer r.deinit();
+    try testing.expectError(error.ServerError, tc.connect(testing.allocator, io, &r, .{ .dial = p.dialer(), .tracer = lt.tracer() }, null));
+    try testing.expect(std.mem.indexOf(u8, sink.written(), "StartupMessage") != null);
+}
+
+test "messages larger than the read buffer reach the tracer as whole messages" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Seen = struct {
+        big: usize = 0,
+
+        fn event(ctx: ?*anyopaque, e: @import("trace.zig").Event) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (e) {
+                .message => |m| if (m.direction == .backend and m.payload.len >= n_big) {
+                    s.big += 1;
+                },
+                else => {},
+            }
+        }
+    };
+    var seen: Seen = .{};
+    const hosts = [_]conn.Config.Host{.{ .host = "127.0.0.1" }};
+    var p: Pipe = .init(testing.allocator, big_script);
+    defer p.deinit();
+    p.read_fails = true;
+    const cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer(), .tracer = .{ .ctx = &seen, .event = Seen.event } };
+    const c = try conn.connect(testing.allocator, io, &cfg, null);
+    defer c.close();
+    try bigRound(c);
+    // The RowDescription, the DataRow and the ErrorResponse.
+    try testing.expectEqual(@as(usize, 3), seen.big);
+}
+
+test "the tracer sees SSLRequest and the server's one-byte answer before the startup packet" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const tr = @import("trace.zig");
+    var sink: Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    var lt: tr.LibpqText = .{ .w = &sink.writer, .flags = .{ .suppress_timestamps = true } };
+    // The text does not show an untagged packet's direction: record it too.
+    const Both = struct {
+        lt: *tr.LibpqText,
+        dirs: [3]u8 = undefined,
+        n: usize = 0,
+        fn ev(ctx: ?*anyopaque, e: tr.Event) void {
+            const b: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (b.n < b.dirs.len) {
+                b.dirs[b.n] = switch (e) {
+                    .message => |m| if (m.direction == .frontend) 'F' else 'B',
+                    .char_response => 'c',
+                };
+                b.n += 1;
+            }
+            const t = b.lt.tracer();
+            t.event(t.ctx, e);
+        }
+    };
+    var both: Both = .{ .lt = &lt };
+    const A = Answers(&.{ "N", trust_ok });
+    var p = A.pipe();
+    defer p.deinit();
+    var parsed = try conninfo.parse(testing.allocator, "host=127.0.0.1 user=u sslmode=prefer");
+    defer parsed.deinit();
+    var r = try config.resolve(testing.allocator, &parsed, .none, null);
+    defer r.deinit();
+    const c = try tc.connect(testing.allocator, io, &r, .{ .dial = p.dialer(), .tracer = tr.Tracer{ .ctx = &both, .event = Both.ev } }, null);
+    defer c.close();
+    // 80877103 is 1234, 5679 as the protocol documentation writes it.
+    try testing.expectStringStartsWith(sink.written(), "F\t8\tSSLRequest\t 1234 5679\nB\t1\tSSLResponse\t N\nF\t");
+    try testing.expectEqualStrings("FcF", &both.dirs);
+}
+
+test "OAuth: the client secret reaches the hook; the first connection is closed before the second; no session is left on the connection" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, sasl_oauth ++ saslContinue(discovery_json));
+    p.read_fails = true;
+    p.data2 = sasl_oauth ++ trust_ok;
+    defer p.deinit();
+    var h: OAuthHook = .{};
+    const c = try oauthConnect(io, &p, "host=db user=u sslmode=disable hostaddr=192.0.2.1 oauth_issuer=https://issuer.example oauth_client_id=cid oauth_client_secret=shh", &h);
+    try testing.expectEqualStrings("shh", h.secret[0..h.secret_len.?]);
+    try testing.expectEqual(@as(usize, 2), p.dials);
+    // The first transport was closed when its connection was given up for the token.
+    try testing.expectEqual(@as(usize, 1), p.closed);
+    try testing.expect(c.oauth_session == null);
+    c.close();
+    try testing.expectEqual(@as(usize, 2), p.closed);
 }

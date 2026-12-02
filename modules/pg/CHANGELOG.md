@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — **FIX (P2.4d):** the PQtrace formatter's CopyBothResponse printed two
+  int16 past the message's end and a length-mismatch line; it now stops where libpq does.
+  Tests: every message kind PQtrace names, both modes, malformed messages, timestamps, the
+  tee; pipe tests of the password calls, the tracer's wiring and the OAuth session. Delta
+  mutation run: 590 killed, 20 equivalent or unobservable, of 610.
+
 - **2026-12-01** — Tests (P2.4d): fuzz harness `pg-oauth-trace` — the OAuth error result
   against std.json's reading, issuer identifiers, the startup machine over damaged
   OAUTHBEARER exchanges (in only with a token sent, or by a server asking for nothing), the
