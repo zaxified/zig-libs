@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-12-01 (`pg-oauth-trace`, P2.4: the OAuth error result against std.json's reading, issuer identifiers from well-known URIs, the startup machine over damaged OAUTHBEARER exchanges — never in with OAuth asked for and no token sent —, the PQtrace formatter over random messages; 16,000,000 runs, 8 jobs, 30 s, clean; its one finding was the oracle's, a damaged reply reading as AuthenticationOk at once) · fuzz 2026-12-01 (`pg-escape`, P2.3: literals and identifiers decode back to their text and lex as one token, PQescapeStringConn's output with invalid characters never ends its string early, bytea round-trips, `interpolate` over SQL generated from tokens of known kind gives exactly the expected text, 10 encodings; 16,000,000 runs, 8 jobs, 14 s, clean) · fuzz 2026-12-01 (`pg-api`, the query API over an in-memory transport: `query`/`exec`/`simpleQuery`/`batch`, and since P2.1 `prepare` with the statement run and `cache_statement` miss + hit (800,000 runs, 47 s, clean after it found a DataRow answering a Describe and a failed prepare leaving its cursor open), rows read whole, in part (D3 drain) or collected, batches abandoned midway, generated reply streams damaged or with a well-formed row one column too wide; oracle: the genuine stream gives every operation its planned outcome, a broken connection answers every later call `ConnectionBroken`; 800,000 runs, 8 jobs, 54 s, clean; `pg-replies` 1,600,000 runs again after `stream_rows`, clean; planted mutants: a drain that stops at the first null and a missing row-width check, both found — each only after the harness gained what it lacked, an abandoned batch and a wide row) · fuzz 2026-11-30 (deterministic driver, PG_FUZZ: `pg-startup` 160,000 runs over the recorded cleartext, MD5 and SCRAM sessions, damaged — a SCRAM session gets in only with every authentication message intact; `pg-replies` 1,600,000 runs of generated reply streams for random commands, one at a time and pipelined, damaged or a message dropped — the genuine stream answers every command with its results; `pg-conninfo` 1,600,000 connection strings with damaged password and service files; `pg-message` 1,600,000 error texts; reach 100 %, every outcome label hit; 8 jobs, 37 s, clean. The first runs found the overflow of a server's absurd error position, also found by the sweep. Harness check by planted mutants: a skipped server-signature check, a sync popped by an error at the sync point, a frame length under 4, a DataRow of the wrong width, an abort that swallows the sync — all 5 found within 20,000 seeds, after two misses asked for an error at the sync point, a wrong-width row and a result-shape oracle) · ct 2026-11-30 (ctgrind: `scram` PBKDF2, keys, proof and the server-signature check with the password tainted, `md5` the MD5 response; in-file 0 for both, the proof, the MD5 response and the verdict declassified where they go on the wire or are the call's answer; found and fixed: the MD5 inner digest — password-equivalent — went through std's table hex; positive control: a branch on the verdict and std's hex add 1 and 2 contexts) · panic 2026-11-30 (independent sweep of every pub entry point: a server's position of 20+ digits overflowed the error cursor; malformed root certificates reached std's parser; an announced 1 GiB message was allocated from its header; endless ParameterStatus names, startup messages and unread NOTIFYs grew without bound, now capped (256 names, 10,000 startup messages, 65,536 NOTIFYs with the oldest dropped and counted); a password file was read once per host; a lookup with over 256 addresses deadlocked; a 65–82 kB message over TLS stalled `consumeInput`; a Bind over 2 GiB left a Parse half sent; caller-contract asserts → checked panics or totals (`Result.value` out of range is null, as PQgetvalue's NULL), a hand-made cancel token and a year-plus wait are checked)
 
-**Performance:** not measured
+**Performance:** ref 0.30–1.04× libpq 19.0 · fastest ? (measured 2026-12-02)
 
 **Known defects:** none recorded
 
@@ -1225,6 +1225,40 @@ repeats, the OAuth retry flag no exchange can reach twice, and 9 wipes before a 
 CopyBothResponse formatter's loop counted from the payload where libpq's cursor counts the type
 byte and the length too, so it printed two int16 past the end and a length-mismatch line; it
 now stops where libpq does.
+
+**Benchmark (2026-12-02, P2.5).** `tools/bench.zig` (`zig build bench-pg`) against libpq 19.0 of
+the pinned image: the client's work per operation, by user-mode cycles of the client's thread.
+Both clients talk to one server of that image on 127.0.0.1, so the server's work and the round
+trips, the same for both, stay out of the ratio. libpq runs in the image's container
+(`tools/libpq_bench.zig`, `dlopen`, timed by the same `benchkit.timeIt`), in this program's
+cgroup, so both sides are pinned alike. Workloads (`tools/bench_work.zig`), both sides sending
+the same SQL and reporting the same counts: a point SELECT by primary key (a prepared
+statement); 10,000 and 100,000 rows of three columns, collected (libpq: PQexecPrepared's
+PGresult) and streamed (libpq: its chunked-rows mode, 1,000 rows a chunk); COPY TO STDOUT of
+100,000 rows; COPY FROM STDIN of 100,000 lines, one write each (`WHERE false`: parsed, not
+kept); 10,000 prepared INSERTs in one pipeline; a new connection with SCRAM over TLS
+(verify-full). Measured under a CPU shield (the bench alone on one core, its sibling idle, the
+desktop and other jobs fenced onto the other cores), 5 rounds:
+
+| Workload | ours / libpq |
+|---|---|
+| point SELECT | 0.96 |
+| 10k / 100k rows collected | 0.84 / 0.84 |
+| 10k / 100k rows streamed | 0.50 / 0.49 |
+| COPY out | 1.04 |
+| COPY in | 0.30 |
+| pipeline of 10k INSERTs | 0.93 |
+| connect, SCRAM over TLS | 0.62 (wall 9.5 ms against 12.3 ms) |
+
+What the first runs found, fixed: no TCP_NODELAY (libpq sets it on every TCP connection), so a
+message written in more than one segment waited for the server's delayed ACK, ~40 ms (the
+connect took 51 ms against libpq's 15 ms; now 10 ms); the pipeline at 1.3×: a flush, under
+cancel protection, before every reply message read whether or not anything was written; a
+built result (allocated, copied three times by value, freed) for every command's tag, where
+the query API reads the tag alone (now `Take.complete`); a Bind written field by field through
+`std.Io.Writer`; a result's bytes shrunk by a reallocation. Instructions per pipeline operation
+fell by 41 %. The ratios moved by up to 40 % between runs until `benchkit` scaled a multiplexed
+cycle counter (see its changelog).
 
 **Review (2026-11-30, independent, logic security).** Eight classes, each with a verdict from the
 code: TLS downgrade and stripping, authentication policy, SCRAM, certificate verification,

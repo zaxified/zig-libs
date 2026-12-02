@@ -184,6 +184,44 @@ pub fn writeBind(
     result_formats: []const Format,
 ) EncodeError!void {
     const len = try bindLen(portal, statement, param_formats, params, result_formats);
+    if (frame.header_len + len <= w.buffer.len) {
+        // The whole message at once into the buffer: one capacity check
+        // instead of one per field (a pipeline writes thousands of these).
+        const out = try w.writableSlice(frame.header_len + len);
+        out[0..frame.header_len].* = frame.encodeHeader('B', len) catch unreachable;
+        var i: usize = frame.header_len;
+        for ([_][]const u8{ portal, statement }) |s| {
+            @memcpy(out[i..][0..s.len], s);
+            out[i + s.len] = 0;
+            i += s.len + 1;
+        }
+        std.mem.writeInt(u16, out[i..][0..2], @intCast(param_formats.len), .big);
+        i += 2;
+        for (param_formats) |f| {
+            std.mem.writeInt(u16, out[i..][0..2], @backingInt(f), .big);
+            i += 2;
+        }
+        std.mem.writeInt(u16, out[i..][0..2], @intCast(params.len), .big);
+        i += 2;
+        for (params) |p| {
+            if (p) |v| {
+                std.mem.writeInt(i32, out[i..][0..4], @intCast(v.len), .big);
+                @memcpy(out[i + 4 ..][0..v.len], v);
+                i += 4 + v.len;
+            } else {
+                std.mem.writeInt(i32, out[i..][0..4], -1, .big);
+                i += 4;
+            }
+        }
+        std.mem.writeInt(u16, out[i..][0..2], @intCast(result_formats.len), .big);
+        i += 2;
+        for (result_formats) |f| {
+            std.mem.writeInt(u16, out[i..][0..2], @backingInt(f), .big);
+            i += 2;
+        }
+        std.debug.assert(i == out.len);
+        return;
+    }
     try header(w, 'B', len);
     try cstring(w, portal);
     try cstring(w, statement);
@@ -225,6 +263,12 @@ pub fn writeExecute(w: *Writer, portal: []const u8, max_rows: u32) EncodeError!v
     try header(w, 'E', portal.len + 1 + 4);
     try cstring(w, portal);
     try w.writeInt(u32, max_rows, .big);
+}
+
+/// Describe of the unnamed portal, then Execute of it with no row limit:
+/// what follows the Bind of an extended-protocol query, as one write.
+pub fn writeDescribeExecuteUnnamed(w: *Writer) Writer.Error!void {
+    try w.writeAll("D\x00\x00\x00\x06P\x00" ++ "E\x00\x00\x00\x09\x00\x00\x00\x00\x00");
 }
 
 fn empty(w: *Writer, tag: u8) Writer.Error!void {
@@ -772,6 +816,46 @@ test "the extended-protocol messages are laid out field by field" {
     // A full buffer is the writer's error, not a partial message silently accepted.
     var tiny: [4]u8 = undefined;
     try testing.expectError(error.WriteFailed, encodeOne(&tiny, writeQuery, .{"select 1"}));
+}
+
+test "a Bind is the same bytes whether it fits the writer's buffer or is streamed" {
+    const Case = struct { portal: []const u8, statement: []const u8, formats: []const Format, params: []const ?[]const u8, results: []const Format };
+    const cases = [_]Case{
+        .{ .portal = "", .statement = "", .formats = &.{}, .params = &.{}, .results = &.{} },
+        .{ .portal = "p", .statement = "stmt", .formats = &.{.binary}, .params = &.{ "42", null, "" }, .results = &.{.text} },
+        .{ .portal = "", .statement = "s", .formats = &.{ .text, .binary }, .params = &.{ "a", "\x00\x01" }, .results = &.{ .binary, .text, .binary } },
+    };
+    for (cases) |k| {
+        var buf: [256]u8 = undefined;
+        const whole = try encodeOne(&buf, writeBind, .{ k.portal, k.statement, k.formats, k.params, k.results });
+        // An allocating writer starts with no buffer: the field-by-field path.
+        var aw: Writer.Allocating = .init(testing.allocator);
+        defer aw.deinit();
+        try testing.expectEqual(@as(usize, 0), aw.writer.buffer.len);
+        try writeBind(&aw.writer, k.portal, k.statement, k.formats, k.params, k.results);
+        try testing.expectEqualSlices(u8, aw.written(), whole);
+        // The length field covers the message.
+        try testing.expectEqual(@as(u32, @intCast(whole.len - 1)), std.mem.readInt(u32, whole[1..5], .big));
+    }
+    // Behind other bytes in the buffer, and as the buffer's last bytes.
+    var buf: [64]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try w.writeAll("xyz");
+    try writeBind(&w, "", "s", &.{}, &.{"1"}, &.{});
+    const one = comptime tmsg('B', "\x00s\x00\x00\x00\x00\x01\x00\x00\x00\x011\x00\x00");
+    try testing.expectEqualStrings("xyz", w.buffered()[0..3]);
+    try testing.expectEqualSlices(u8, one, w.buffered()[3..]);
+    var exact: [one.len]u8 = undefined;
+    try testing.expectEqualSlices(u8, one, try encodeOne(&exact, writeBind, .{ "", "s", &[_]Format{}, &[_]?[]const u8{"1"}, &[_]Format{} }));
+}
+
+test "Describe and Execute of the unnamed portal, as one write" {
+    var a: [64]u8 = undefined;
+    var b: [64]u8 = undefined;
+    var wa: Writer = .fixed(&a);
+    try writeDescribe(&wa, .portal, "");
+    try writeExecute(&wa, "", 0);
+    try testing.expectEqualSlices(u8, wa.buffered(), try encodeOne(&b, writeDescribeExecuteUnnamed, .{}));
 }
 
 test "the authentication messages carry their payloads" {

@@ -391,6 +391,8 @@ fn fuzzReplies(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
                 // Every error result carries its text.
                 if (r.status == .fatal_error and r.error_fields.len != 0 and r.error_message.len == 0) return error.ErrorWithoutText;
             },
+            // A command's tag alone (with stream_rows).
+            .complete => got += 1,
             .done => if (sent == ncmd and m.status == .idle) break :run,
             .need_input => {
                 const next = frame.next(rest, 1 << 16) catch |e| {

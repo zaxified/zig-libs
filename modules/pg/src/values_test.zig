@@ -134,7 +134,7 @@ test "Collector.finish: memory running out for the tag frees everything, and the
     // A value fills all but one byte of what the byte list holds: the tag
     // needs it to grow.
     var col = try query.Collector.init(gpa, &fields);
-    const room = col.b.bytes.capacity - col.b.bytes.items.len - 1;
+    const room = (col.b.bytes.capacity - col.b.bytes.items.len) -| 1;
     const row = try testing.allocator.alloc(u8, 4 + room);
     defer testing.allocator.free(row);
     std.mem.writeInt(u32, row[0..4], @intCast(room), .big);

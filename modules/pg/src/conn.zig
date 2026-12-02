@@ -317,6 +317,7 @@ pub const Rows = struct {
                 return error.ProtocolViolation;
             },
             .result => |res| return r.finishWith(res),
+            .complete => |cpl| return r.finishComplete(cpl),
             .done => {
                 r.c.cursor_open = false;
                 r.state = .failed;
@@ -360,11 +361,7 @@ pub const Rows = struct {
         var res = res0;
         defer res.deinit();
         switch (res.status) {
-            .tuples_ok, .command_ok, .empty_query => {
-                r.complete_ = .init(res.command_status);
-                r.state = .finished;
-                if (r.mode == .single) try r.toEnd();
-            },
+            .tuples_ok, .command_ok, .empty_query => try r.finishComplete(.init(res.command_status)),
             .fatal_error => {
                 r.state = .failed;
                 // The command is over at the server: read to its end, so the
@@ -388,6 +385,13 @@ pub const Rows = struct {
                 return error.ProtocolViolation;
             },
         }
+    }
+
+    /// The command ended well with this tag.
+    fn finishComplete(r: *Rows, cpl: pgq.Complete) ReplyError!void {
+        r.complete_ = cpl;
+        r.state = .finished;
+        if (r.mode == .single) try r.toEnd();
     }
 
     /// Reads the rest of the command (to ReadyForQuery).
@@ -420,6 +424,10 @@ pub const Rows = struct {
             },
             .result => |res| {
                 try r.finishWith(res);
+                return null;
+            },
+            .complete => |cpl| {
+                try r.finishComplete(cpl);
                 return null;
             },
             .columns, .done => {
@@ -489,6 +497,11 @@ pub const Results = struct {
             .result => |x| {
                 r.freeColumns();
                 try r.finishWith(x);
+                return r;
+            },
+            .complete => |cpl| {
+                r.freeColumns();
+                try r.finishComplete(cpl);
                 return r;
             },
             .done => {
@@ -859,6 +872,7 @@ pub const CopyBoth = struct {
                     else => last = .init(r.command_status),
                 }
             },
+            .complete => |cpl| last = cpl,
             .columns, .row => {},
             .done => if (c.m.status == .idle) break,
         };
@@ -972,6 +986,7 @@ pub const Batch = struct {
                 return .{ .rows = r };
             },
             .row => unreachable, // streamRow refuses a row before columns
+            .complete => |cpl| return .{ .complete = cpl },
             .result => |res0| {
                 var res = res0;
                 defer res.deinit();
@@ -1288,6 +1303,9 @@ pub const Conn = struct {
     /// The message a streamed row or column list borrows from, until the
     /// next read.
     held: ?Message = null,
+    /// `writer()` was handed out since the last `flush`: something may be
+    /// written and not sent.
+    unflushed: bool = false,
     /// The last server error a call reported (`serverError`).
     last_error: ?ServerError = null,
     /// A `Rows`/`Results` is reading this connection's replies; another call
@@ -1328,6 +1346,7 @@ pub const Conn = struct {
     /// The protocol stream to the server; `flush` sends it. While a tracer
     /// is on, a pass-through that hands it each message.
     pub fn writer(c: *Conn) *Writer {
+        c.unflushed = true;
         const w = if (c.tls) |*t| &t.writer else c.transport.?.writer;
         if (c.trace_tee) |tee| {
             tee.target = w;
@@ -1360,6 +1379,15 @@ pub const Conn = struct {
     pub fn flush(c: *Conn) Writer.Error!void {
         if (c.tls) |*t| try t.writer.flush();
         try c.transport.?.writer.flush();
+        c.unflushed = false;
+    }
+
+    /// Whether `flush` has anything to do: a writer was handed out since
+    /// the last one, or bytes are buffered (TLS may write while reading).
+    fn outputPending(c: *const Conn) bool {
+        if (c.unflushed) return true;
+        if (c.tls) |*t| if (t.writer.end != 0) return true;
+        return c.transport.?.writer.end != 0;
     }
 
     pub fn sslInUse(c: *const Conn) bool {
@@ -1806,7 +1834,7 @@ pub const Conn = struct {
                     var r = r0;
                     r.deinit();
                 },
-                .columns, .row => {},
+                .complete, .columns, .row => {},
             }
         }
         if (c.m.pipeline != .off) c.m.exitPipeline() catch unreachable; // everything taken
@@ -1915,6 +1943,7 @@ pub const Conn = struct {
                     },
                 }
             },
+            .complete => |cpl| done = cpl,
             .columns, .row => {
                 c.desync();
                 return error.ProtocolViolation;
@@ -1993,6 +2022,10 @@ pub const Conn = struct {
                 // Not the COPY asked for: ended and read to the end.
                 try c.drainCursor();
                 return if (failed) error.ServerError else error.NotACopy;
+            },
+            .complete => {
+                try c.drainCursor();
+                return error.NotACopy;
             },
             .columns, .row => {},
             .done => {
@@ -2076,8 +2109,7 @@ pub const Conn = struct {
     fn writeBound(c: *Conn, statement: []const u8, args: Args) QueryError!void {
         const w = c.writer();
         wire.writeBind(w, "", statement, args.formats, args.values, args.result_formats) catch |e| return c.encodeFailed(e);
-        wire.writeDescribe(w, .portal, "") catch |e| return c.encodeFailed(e);
-        wire.writeExecute(w, "", 0) catch |e| return c.encodeFailed(e);
+        wire.writeDescribeExecuteUnnamed(w) catch |e| return c.encodeFailed(e);
     }
 
     /// A Bind's arguments checked whole, before anything is buffered.
@@ -2196,6 +2228,11 @@ pub const Conn = struct {
                     },
                 }
             },
+            // Prepare and Close answer with no command tag.
+            .complete => {
+                c.desync();
+                return error.ProtocolViolation;
+            },
             // The statement's RowDescription: the description keeps it.
             .columns => {},
             // A Describe has no rows.
@@ -2219,6 +2256,8 @@ pub const Conn = struct {
         row: wire.DataRow,
         /// A finished result (owned); `.fatal_error` with `last_error` set.
         result: pgq.Result,
+        /// A command without a result set ended (`Take.complete`).
+        complete: pgq.Complete,
         /// The command's results are all taken.
         done,
     };
@@ -2231,12 +2270,13 @@ pub const Conn = struct {
         while (true) {
             switch (c.m.take(c.gpa)) {
                 .result => |r| return .{ .result = r },
+                .complete => |cpl| return .{ .complete = cpl },
                 .done => return .done,
                 .need_input => {},
             }
             if (c.broken) return c.lostCommand();
             // A write is not a point to stop at: half a request would stay.
-            {
+            if (c.outputPending()) {
                 const old = c.io.swapCancelProtection(.blocked);
                 defer _ = c.io.swapCancelProtection(old);
                 c.flush() catch {
@@ -2763,6 +2803,10 @@ pub const Conn = struct {
         }) catch |e| switch (e) {
             error.Canceled => return error.Canceled,
             else => return error.ConnectFailed,
+        };
+        if (addr == .ip) noDelay(stream) catch {
+            stream.close(c.io);
+            return error.ConnectFailed;
         };
         c.sock = .{ .stream = stream, .r = stream.reader(c.io, rbuf), .w = stream.writer(c.io, wbuf) };
         return .{ .reader = &c.sock.r.interface, .writer = &c.sock.w.interface, .ctx = &c.sock, .vtable = &Socket.vtable };
@@ -3386,6 +3430,7 @@ pub const libpq = struct {
             };
             if (!(c.broken and copying)) switch (c.m.take(c.gpa)) {
                 .result => |r| return r,
+                .complete => |cpl| return try pgq.Result.fromComplete(c.gpa, cpl),
                 .done => return null,
                 .need_input => {},
             };
@@ -4592,6 +4637,18 @@ fn startupParams(a: Allocator, cfg: *const Config) Allocator.Error![]wire.Startu
 fn clampWait(d: std.Io.Duration) std.Io.Duration {
     const year: std.Io.Duration = .fromSeconds(366 * 24 * 3600);
     return if (d.nanoseconds > year.nanoseconds) year else d;
+}
+
+/// TCP_NODELAY on a TCP connection, as libpq sets it on every one: without
+/// it a message written in more than one segment (a TLS record after
+/// another, a pipeline's tail) waits for the server's delayed ACK, ~40 ms
+/// on Linux. A failure fails the address, as in libpq. std has no portable
+/// call for it; on Windows (no `setsockopt` in std) the socket keeps Nagle.
+fn noDelay(stream: net.Stream) error{NoDelayRefused}!void {
+    if (comptime @import("builtin").os.tag != .windows and @hasDecl(std.posix.system, "setsockopt")) {
+        std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch
+            return error.NoDelayRefused;
+    }
 }
 
 fn BoundedResult(comptime func: anytype) type {

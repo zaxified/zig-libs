@@ -229,6 +229,25 @@ test "sslmode=disable: startup, parameters, key; Terminate on close" {
     try testing.expectEqual(@as(usize, 0), f.unexpected);
 }
 
+test "a TCP connection has Nagle off (TCP_NODELAY), as libpq sets it" {
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    try f.start(io, &.{&.{ .startup, .{ .send = trust_ok } }});
+    var buf: [128]u8 = undefined;
+    var d: conn.Diagnostic = .{};
+    const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable user=alice", .{f.port()}), &d);
+    var on: c_int = 0;
+    var len: std.posix.socklen_t = @sizeOf(c_int);
+    const rc = std.os.linux.getsockopt(c.sock.stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, @ptrCast(&on), &len);
+    c.close();
+    f.finish();
+    try testing.expectEqual(@as(usize, 0), rc);
+    try testing.expectEqual(@as(c_int, 1), on);
+}
+
 test "sslmode=prefer: N goes on in plaintext on the same connection" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();

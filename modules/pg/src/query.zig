@@ -108,6 +108,13 @@ pub const Result = struct {
         r.* = undefined;
     }
 
+    /// A command's result from its tag alone (`Take.complete`), as libpq
+    /// makes it: `.command_ok`, nothing else.
+    pub fn fromComplete(gpa: Allocator, cpl: Complete) Allocator.Error!Result {
+        const bytes = try gpa.dupe(u8, cpl.tag());
+        return .{ .gpa = gpa, .status = .command_ok, .bytes = bytes, .command_status = bytes };
+    }
+
     pub fn nfields(r: *const Result) usize {
         return r.fields.len;
     }
@@ -311,6 +318,12 @@ const Builder = struct {
     fn put(b: *Builder, gpa: Allocator, s: []const u8) Error!u32 {
         if (b.bytes.items.len + s.len > std.math.maxInt(u32)) return error.OutOfMemory;
         const off: u32 = @intCast(b.bytes.items.len);
+        // The first piece allocated to size: a result of one command tag
+        // (most of a pipeline's) then needs no shrinking in `finish`.
+        if (b.bytes.capacity == 0) {
+            b.bytes = .fromOwnedSlice(try gpa.dupe(u8, s));
+            return off;
+        }
         try b.bytes.appendSlice(gpa, s);
         return off;
     }
@@ -365,22 +378,36 @@ const Builder = struct {
         defer b.deinit(gpa);
         var r: Result = .{ .gpa = gpa, .status = b.status, .ntuples = b.ntuples, .copy_format = b.copy_format };
         errdefer r.deinit();
-        r.bytes = try b.bytes.toOwnedSlice(gpa);
+        r.bytes = try ownedSlice(u8, &b.bytes, gpa);
+        r.command_status = r.bytes[b.cmd_off..][0..b.cmd_len];
+        // A command's result (a pipeline's INSERTs): nothing else to move.
+        if (b.fields.items.len == 0 and b.param_types.items.len == 0 and b.cells.items.len == 0 and
+            b.errors.items.len == 0 and b.copy_formats.items.len == 0) return r;
         r.fields = try gpa.alloc(Field, b.fields.items.len);
         for (r.fields, b.fields.items) |*f, src| {
             f.* = src.f;
             f.name = r.bytes[src.name_off..][0..src.name_len];
         }
-        r.param_types = try b.param_types.toOwnedSlice(gpa);
+        r.param_types = try ownedSlice(u32, &b.param_types, gpa);
         r.cells = try gpa.alloc(?[]const u8, b.cells.items.len);
         for (r.cells, b.cells.items) |*c, src| c.* = if (src.len < 0) null else r.bytes[src.off..][0..@intCast(src.len)];
-        r.command_status = r.bytes[b.cmd_off..][0..b.cmd_len];
         r.error_fields = try gpa.alloc(ErrorField, b.errors.items.len);
         for (r.error_fields, b.errors.items) |*e, src| e.* = .{ .code = src.code, .value = r.bytes[src.off..][0..src.len] };
-        r.copy_column_formats = try b.copy_formats.toOwnedSlice(gpa);
+        r.copy_column_formats = try ownedSlice(wire.Format, &b.copy_formats, gpa);
         return r;
     }
 };
+
+/// `list.toOwnedSlice`, without asking the allocator to resize when the
+/// list is empty or already exactly full.
+fn ownedSlice(comptime T: type, list: *std.ArrayList(T), gpa: Allocator) Allocator.Error![]T {
+    if (list.capacity == list.items.len) {
+        const s = list.items;
+        list.* = .empty;
+        return s;
+    }
+    return list.toOwnedSlice(gpa);
+}
 
 /// Builds a query's result from its columns and rows one at a time (what
 /// `conn.Rows.collect` materialises a stream into): the same `Result` a
@@ -543,6 +570,11 @@ const Queue = struct {
 pub const Take = union(enum) {
     /// The next result, owned by the caller.
     result: Result,
+    /// The next result is a command's end and nothing else (no result set,
+    /// no error): its tag, by value. Only with `stream_rows`, where the
+    /// caller reads nothing more of it; `Result.fromComplete` makes it a
+    /// result.
+    complete: Complete,
     /// The current command is done: libpq's null.
     done,
     /// Nothing yet: more messages are needed.
@@ -565,6 +597,8 @@ pub const Machine = struct {
     pending: ?Builder = null,
     /// The finished result `take` hands out next.
     ready: ?Result = null,
+    /// Or, instead of `ready`, a command's tag alone (`Take.complete`).
+    ready_complete: ?Complete = null,
     /// The status of the last ReadyForQuery.
     transaction_status: wire.TransactionStatus = .idle,
     /// How error messages are formatted (the connection's settings and
@@ -591,6 +625,7 @@ pub const Machine = struct {
         m.pending = null;
         if (m.ready) |*r| r.deinit();
         m.ready = null;
+        m.ready_complete = null;
     }
 
     /// The command whose replies are being read.
@@ -728,15 +763,14 @@ pub const Machine = struct {
                 return .done;
             },
             .ready => {
+                if (m.ready_complete) |cpl| {
+                    m.ready_complete = null;
+                    m.taken(gpa, false);
+                    return .{ .complete = cpl };
+                }
                 const r = m.ready.?;
                 m.ready = null;
-                const sync = r.status == .pipeline_sync;
-                m.advance(gpa, false, sync);
-                if (m.pipeline != .off) {
-                    m.status = .pipeline_idle;
-                    // No null after a sync point.
-                    if (sync) m.processQueue(gpa);
-                } else m.status = .busy;
+                m.taken(gpa, r.status == .pipeline_sync);
                 return .{ .result = r };
             },
             .copy_in, .copy_out, .copy_both => {
@@ -752,6 +786,17 @@ pub const Machine = struct {
                 } } };
             },
         }
+    }
+
+    /// After a result is taken: on to the next command (or the null that
+    /// ends this one).
+    fn taken(m: *Machine, gpa: Allocator, sync: bool) void {
+        m.advance(gpa, false, sync);
+        if (m.pipeline != .off) {
+            m.status = .pipeline_idle;
+            // No null after a sync point.
+            if (sync) m.processQueue(gpa);
+        } else m.status = .busy;
     }
 
     /// pqCommandQueueAdvance: a simple query ends with its ReadyForQuery, a
@@ -824,6 +869,13 @@ pub const Machine = struct {
         const head = m.queue.first();
         switch (msg) {
             .command_complete => |tag| {
+                // The query API reads only the tag of a command without a
+                // result set (a pipeline's INSERTs): no result is built.
+                if (m.stream_rows and m.pending == null) {
+                    m.ready_complete = .init(tag);
+                    m.status = .ready;
+                    return;
+                }
                 try m.open(.command_ok).setCommand(gpa, tag);
                 try m.finishPending(gpa);
             },
