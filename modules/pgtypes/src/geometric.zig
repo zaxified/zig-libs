@@ -305,7 +305,7 @@ pub const path = struct {
 
     pub fn encodeBinary(w: *Writer, v: Path) Writer.Error!void {
         try w.writeByte(@intFromBool(v.closed));
-        try w.writeInt(i32, @intCast(v.points.len), .big);
+        try w.writeInt(i32, scalar.wireLen(v.points.len, "a path's point count"), .big);
         for (v.points) |p| try writePoint(w, p);
     }
 
@@ -337,7 +337,7 @@ pub const polygon = struct {
     }
 
     pub fn encodeBinary(w: *Writer, v: Polygon) Writer.Error!void {
-        try w.writeInt(i32, @intCast(v.points.len), .big);
+        try w.writeInt(i32, scalar.wireLen(v.points.len, "a polygon's point count"), .big);
         for (v.points) |p| try writePoint(w, p);
     }
 

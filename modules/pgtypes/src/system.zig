@@ -56,7 +56,7 @@ fn Vector(comptime T: type, comptime elem_oid: u32) type {
             std.mem.writeInt(i32, hdr[0..4], 1, .big);
             std.mem.writeInt(i32, hdr[4..8], 0, .big);
             std.mem.writeInt(u32, hdr[8..12], elem_oid, .big);
-            std.mem.writeInt(i32, hdr[12..16], @intCast(items.len), .big);
+            std.mem.writeInt(i32, hdr[12..16], scalar.wireLen(items.len, "a vector's length"), .big);
             std.mem.writeInt(i32, hdr[16..20], 0, .big);
             try w.writeAll(&hdr);
             for (items) |x| {
@@ -128,7 +128,7 @@ pub const snapshot = struct {
 
     pub fn encodeBinary(w: *Writer, s: Snapshot) Writer.Error!void {
         var hdr: [20]u8 = undefined;
-        std.mem.writeInt(i32, hdr[0..4], @intCast(s.xip.len), .big);
+        std.mem.writeInt(i32, hdr[0..4], scalar.wireLen(s.xip.len, "a snapshot's xip count"), .big);
         std.mem.writeInt(u64, hdr[4..12], s.xmin, .big);
         std.mem.writeInt(u64, hdr[12..20], s.xmax, .big);
         try w.writeAll(&hdr);

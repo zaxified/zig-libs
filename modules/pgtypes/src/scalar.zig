@@ -29,6 +29,13 @@ pub const Error = error{
     InvalidText,
 };
 
+/// A length or count written into the wire's i32 field. Past 2^31-1 the
+/// value was built by hand (decode never makes one): the caller's bug, a
+/// checked panic in every build rather than a wrapped length.
+pub fn wireLen(n: usize, comptime what: []const u8) i32 {
+    return std.math.cast(i32, n) orelse @panic("pgtypes: " ++ what ++ " past 2^31-1");
+}
+
 pub const bool_ = struct {
     pub fn decodeBinary(b: []const u8) Error!bool {
         if (b.len != 1) return error.InvalidBinary;
@@ -498,7 +505,14 @@ pub const bits = struct {
         return .{ .len = @intCast(s.len), .bytes = out };
     }
 
+    /// What decode guarantees, checked on a hand-built value.
+    fn check(v: Bits) void {
+        _ = wireLen(v.len, "a bit string's length");
+        if (v.bytes.len < (@as(usize, v.len) + 7) / 8) @panic("pgtypes: Bits.bytes shorter than ceil(len/8)");
+    }
+
     pub fn encodeBinary(w: *Writer, v: Bits) Writer.Error!void {
+        check(v);
         var hdr: [4]u8 = undefined;
         std.mem.writeInt(i32, &hdr, @intCast(v.len), .big);
         try w.writeAll(&hdr);
@@ -510,6 +524,7 @@ pub const bits = struct {
     }
 
     pub fn formatText(w: *Writer, v: Bits) Writer.Error!void {
+        check(v);
         for (0..v.len) |i| try w.writeByte(if (v.bit(i)) '1' else '0');
     }
 };

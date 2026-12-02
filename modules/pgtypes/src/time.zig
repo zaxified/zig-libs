@@ -45,10 +45,10 @@ pub const ts_infinity: i64 = std.math.maxInt(i64);
 pub const ts_neg_infinity: i64 = std.math.minInt(i64);
 
 /// A timestamp (µs since 2000-01-01) as µs since the Unix epoch; null for
-/// ±infinity.
+/// ±infinity and for a hand-built value past i64 there.
 pub fn toUnixMicros(ts: i64) ?i64 {
     if (ts == ts_infinity or ts == ts_neg_infinity) return null;
-    return ts + pg_epoch_day * usecs_per_day;
+    return std.math.add(i64, ts, pg_epoch_day * usecs_per_day) catch null;
 }
 
 /// µs since the Unix epoch as a timestamp; null outside the server's range.
@@ -308,6 +308,8 @@ pub const time = struct {
     pub const encodeBinary = scalar.int8.encodeBinary;
 
     pub fn formatText(w: *Writer, v: i64) Writer.Error!void {
+        // Decode gives 00:00..24:00; a hand-built value outside is the caller's bug.
+        if (v < 0 or v > usecs_per_day) @panic("pgtypes: a time outside 00:00..24:00");
         try writeClock(w, @intCast(v));
     }
 };
@@ -339,6 +341,8 @@ pub const timetz = struct {
     }
 
     pub fn formatText(w: *Writer, v: TimeTz) Writer.Error!void {
+        if (v.micros < 0 or v.micros > usecs_per_day) @panic("pgtypes: a timetz outside 00:00..24:00");
+        if (v.zone < -tz_limit or v.zone > tz_limit) @panic("pgtypes: a timetz zone past +-15:59:59");
         try writeClock(w, @intCast(v.micros));
         try writeOffset(w, -v.zone);
     }

@@ -21,7 +21,10 @@
 //!   formats to that text again.
 //! - `pgtypes-map`: an accepted value through `map.as` into Zig types and
 //!   through `bind`/`bindFor`. Oracle: no panic, no leak; a binary parameter
-//!   `bind` writes decodes as its type to the value's own encoding.
+//!   `bind` writes decodes as its type to the value's own encoding. A caller
+//!   codec (`RawHook`, binary) gets a column's bytes exactly as they came,
+//!   a decoded value as its own encoding, and writes its bytes as the
+//!   parameter unchanged.
 //!
 //! Driver: `PGTYPES_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver;
 //! `_ONLY` selects a harness by name, `_MS`, `_SEEDFILE`, `_INPUT` as
@@ -309,12 +312,29 @@ fn fuzzText(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
 
 // ── pgtypes-map ─────────────────────────────────────────────────────────────
 
-const MapLabel = enum { as_ok, as_refused, bound_binary, bound_text, bound_for };
+const MapLabel = enum { as_ok, as_refused, bound_binary, bound_text, bound_for, hook_value, hook_text };
 const MapMark = Marker(MapLabel);
 
 fn tryAs(comptime F: type, a: std.mem.Allocator, reg: *const pgtypes.Registry, v: ?Value) void {
     if (pgtypes.as(F, a, reg, v)) |_| MapMark.mark(.as_ok) else |_| MapMark.mark(.as_refused);
 }
+
+/// A caller codec that keeps what it is given: the type, format and bytes.
+const RawHook = struct {
+    type: u32,
+    format: pgtypes.Format,
+    bytes: []const u8,
+    pub const pg_binary = true;
+
+    pub fn pgDecode(_: std.mem.Allocator, type_oid: u32, format: pgtypes.Format, bytes: []const u8) pgtypes.map.ScanError!RawHook {
+        return .{ .type = type_oid, .format = format, .bytes = bytes };
+    }
+
+    pub fn pgEncode(self: RawHook, w: *std.Io.Writer, _: u32, format: pgtypes.Format) pgtypes.map.EncodeError!void {
+        if (format != self.format) return error.TypeMismatch;
+        try w.writeAll(self.bytes);
+    }
+};
 
 fn fuzzMap(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     const corpus = Corpus.get();
@@ -326,7 +346,23 @@ fn fuzzMap(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     const a = arena.allocator();
     var buf: [4096]u8 = undefined;
     const n = damage(src, &buf, s.bin);
+    // A caller codec takes the column's bytes as they came, whatever they are.
+    const raw = try pgtypes.map.column(RawHook, a, &reg, s.t, .binary, buf[0..n]);
+    if (raw.format != .binary or !std.mem.eql(u8, raw.bytes, buf[0..n])) return fail("oid {d}: a caller codec got other bytes", .{s.t});
     const v = reg.decode(a, s.t, .binary, buf[0..n]) catch return;
+    // A decoded value: as its own encoding (a passed-through text as text).
+    if (pgtypes.as(?RawHook, a, &reg, v)) |h| {
+        const want: []const u8 = if (v == .text) v.text else try encoded(a, v);
+        if (h.?.format != (if (v == .text) pgtypes.Format.text else .binary) or !std.mem.eql(u8, h.?.bytes, want))
+            return fail("oid {d}: a caller codec got {x}, not {x}", .{ s.t, h.?.bytes, want });
+        if (v == .text) MapMark.mark(.hook_text) else MapMark.mark(.hook_value);
+    } else |e| return fail("oid {d}: as(RawHook) refused: {t}", .{ s.t, e });
+    // Array items and record fields through the same codec.
+    if (src.valueRangeAtMost(u8, 0, 1) == 0) tryAs([]const ?RawHook, a, &reg, v) else tryAs(struct { a: ?RawHook, b: ?RawHook = null }, a, &reg, v);
+    // The codec's bytes go as the parameter, unchanged, under the sample's type.
+    var hb = try pgtypes.bindFor(gpa, &.{s.t}, .{raw});
+    defer hb.deinit(gpa);
+    if (hb.formats[0] != .binary or !std.mem.eql(u8, hb.values[0].?, raw.bytes)) return fail("oid {d}: a caller codec's parameter changed", .{s.t});
     const maybe: ?Value = if (src.valueRangeAtMost(u8, 0, 7) == 0) null else v;
     switch (src.valueRangeAtMost(u8, 0, 11)) {
         0 => tryAs(i16, a, &reg, maybe),

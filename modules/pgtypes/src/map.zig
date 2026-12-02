@@ -328,7 +328,8 @@ fn floatExact(comptime F: type, f: anytype) ?F {
 /// bits (up to the lowest set bit) fit the mantissa.
 fn intToFloatExact(comptime F: type, x: anytype) ?F {
     const X = @TypeOf(x);
-    const mag: u128 = if (X != comptime_int and @typeInfo(X).int.signedness == .unsigned) x else std.math.cast(u128, @abs(x)) orelse return null;
+    // A magnitude past u128 is refused (OutOfRange), as it was for signed ones.
+    const mag: u128 = std.math.cast(u128, if (X != comptime_int and @typeInfo(X).int.signedness == .unsigned) x else @abs(x)) orelse return null;
     if (mag == 0) return 0;
     const sig: u32 = 128 - @as(u32, @clz(mag)) - @as(u32, @ctz(mag));
     if (sig > std.math.floatMantissaBits(F) + 1) return null;
@@ -753,8 +754,11 @@ fn toValue(gpa: Allocator, reg: ?*const Registry, x: anytype, want: ?u32) BindEr
                 oid.oid => .{ .oid = std.math.cast(u32, x) orelse return error.OutOfRange },
                 oid.float4 => .{ .float4 = intToFloatExact(f32, x) orelse return error.OutOfRange },
                 oid.float8 => .{ .float8 = intToFloatExact(f64, x) orelse return error.OutOfRange },
-                oid.numeric => blk: {
-                    var buf: [48]u8 = undefined;
+                oid.numeric => if (X == comptime_int)
+                    numericFor(gpa, std.fmt.comptimePrint("{d}", .{x}), oid.numeric)
+                else blk: {
+                    // A sign and ceil(bits * log10 2) digits: any width (u256 too).
+                    var buf: [2 + @as(usize, @typeInfo(X).int.bits) * 302 / 1000 + 1]u8 = undefined;
                     break :blk numericFor(gpa, std.fmt.bufPrint(&buf, "{d}", .{x}) catch unreachable, oid.numeric);
                 },
                 else => error.TypeMismatch,

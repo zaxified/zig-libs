@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-02 · mutation 2026-12-02 (2174/2288, 114 eq) · src db8e9cddc1800678
 
-**Hardening:** fuzz 2026-12-02 (deterministic driver, PGTYPES_FUZZ: `pgtypes-binary`, `pgtypes-text`, `pgtypes-map` over the recorded server values and receive inputs with their types and the recorded registry, damaged; oracles: what binary decode accepts re-encodes to bytes that decode and re-encode the same, its text reads back the same and through binary gives that text again, a text decode formats to text that reads back the same, a passed-through text formats as itself, `bind` writes binary its type reads back; 24,000,000 runs, 8 jobs, 83 s, clean; after the P3.g2 fixes (nesting limit, registry flags, linear encode, mapping rules) again 24,000,000 runs, 149 s, clean. Found: `bind` sent a value whose type it cannot name (an array of a user's enum) as binary under OID 0, now text; box text input not reordering its corners (server does), line/circle text taking a zero line / negative radius; numeric binary keeping digits past dscale that the server cuts (so `[1.50,1]` passed as a numrange); a daterange whose canonical lower bound steps past the last date; numeric text refusing 131072 integer digits; and that pg_snapshot's binary input is as lax as txid_snapshot's. The receive differential then pinned each against the server; known server asymmetries — a snapshot transaction equal to xmax, a finite interval of -2^63 µs, an empty int2vector — are excused by name) · ct n/a — the codecs hold no secret: they convert values the caller already has
+**Hardening:** fuzz 2026-12-02 (deterministic driver, PGTYPES_FUZZ: `pgtypes-binary`, `pgtypes-text`, `pgtypes-map` over the recorded server values and receive inputs with their types and the recorded registry, damaged; oracles: what binary decode accepts re-encodes to bytes that decode and re-encode the same, its text reads back the same and through binary gives that text again, a text decode formats to text that reads back the same, a passed-through text formats as itself, `bind` writes binary its type reads back; 24,000,000 runs, 8 jobs, 83 s, clean; after the P3.g2 fixes (nesting limit, registry flags, linear encode, mapping rules) again 24,000,000 runs, 149 s, clean. Found: `bind` sent a value whose type it cannot name (an array of a user's enum) as binary under OID 0, now text; box text input not reordering its corners (server does), line/circle text taking a zero line / negative radius; numeric binary keeping digits past dscale that the server cuts (so `[1.50,1]` passed as a numrange); a daterange whose canonical lower bound steps past the last date; numeric text refusing 131072 integer digits; and that pg_snapshot's binary input is as lax as txid_snapshot's. The receive differential then pinned each against the server; known server asymmetries — a snapshot transaction equal to xmax, a finite interval of -2^63 µs, an empty int2vector — are excused by name) · panic 2026-12-02 (class 1 by the P3.g2 sweep: data and limits are errors; class 2 by an independent read-only inventory of every encode/format path: 10 unchecked indexes/casts on hand-built values made checked panics with a message, `sweep_test.zig` forks each) · ct n/a — the codecs hold no secret: they convert values the caller already has
 
 **Performance:** not measured
 
@@ -302,9 +302,15 @@ Every type of the pinned catalog (`src/gen/types.zig`, 339 types, 231 of them ar
   server's does: `formatText` of a deeply nested row is exponential in its depth by the format
   itself.
 - `encodeBinary` and `formatText` take decoded values, or values that hold what decode
-  guarantees (an array's items fill its dimensions, a range's bounds have its subtype, lengths
-  fit an i32); a value breaking that is the caller's bug, not refused: a panic in safe builds,
-  undefined in ReleaseFast until the checked panics of the Backlog item are in.
+  guarantees; a value breaking it is the caller's bug, not refused. Where breaking it would index
+  or cast out of range, it is a checked panic with a message in every build (`sweep_test.zig`):
+  an array's items not filling its dimensions or more than 6 of them, a length or count past
+  2^31-1, a numeric digit past 9999 or an odd `raw`, `Bits.bytes` shorter than its length, a
+  time or timetz outside 00:00..24:00 or a zone past ±15:59:59, an hstore or cube past its i32
+  fields, a cube box with an odd coordinate count, a tsvector/tsquery word with a NUL byte, links
+  that are not a tree. A value merely outside the server's range (an inet prefix past 32/128, a
+  cube of 101 dimensions, a phrase distance past 16384, a path with no point) is written as
+  given; the server refuses it.
 - A text value of a type whose output depends on a session setting other than the defaults
   (`bytea_output` aside, which both forms cover) is read in the default form only.
 
@@ -409,11 +415,10 @@ The P3 plan, in order (each step closes with the live oracle at 0 differences):
 
 - Text of the time types in `IntervalStyle` iso_8601/sql_standard and the other DateStyles (a
   consumer that sets them reads binary instead); deferred until someone needs it.
-- **No-panic sweep, class 2** (CONVENTIONS §8): the P3.g2 sweep made data and limits errors
-  (nesting, registry cycles, array bounds, multirange size, encode cost), but `encodeBinary` /
-  `formatText` of a hand-built `Value` breaking decode's invariants (array items not filling its
-  dimensions, a length past i32) still indexes or casts unchecked. Make them total or a checked
-  `@panic` with a message, then record `panic <date>` on the Hardening line.
+- ~~No-panic sweep, class 2~~ — done 2026-12-02 (P3.h4): `encodeBinary`/`formatText` of a
+  hand-built value breaking decode's guarantees is a checked panic (Limits), `bind` of an integer
+  wider than 128 bits goes as numeric (the digit buffer was 48 bytes), `time.toUnixMicros` is
+  null past i64. Inventory by an independent read-only reviewer.
 - **Survey 2026-12-02, missing and it matters** (ranked; P3.h works through them):
   1. ~~A caller-registered codec~~ — done 2026-12-02 (P3.h3) as caller codecs on a Zig type
      (`pgDecode`/`pgEncode`, `pg_oid`, `pg_binary`, `resultFormatsFor`) rather than callbacks in

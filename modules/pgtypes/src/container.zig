@@ -139,7 +139,21 @@ fn checksOid(expected: u32) bool {
 /// The server's limit on the number of array elements (MaxArraySize).
 const max_items: u64 = (1 << 30) / 8;
 
+/// What decode guarantees of an array's shape, checked on a hand-built one:
+/// at most `max_dims` dimensions, each length an i32, the items filling
+/// them exactly (none for no dimension).
+fn checkShape(a: Array) void {
+    if (a.dims.len > max_dims) @panic("pgtypes: an array of more than 6 dimensions");
+    var total: u64 = if (a.dims.len == 0) 0 else 1;
+    for (a.dims) |d| {
+        _ = scalar.wireLen(d.len, "an array dimension");
+        total = std.math.mul(u64, total, d.len) catch @panic("pgtypes: an array whose items do not fill its dimensions");
+    }
+    if (total != a.items.len) @panic("pgtypes: an array whose items do not fill its dimensions");
+}
+
 pub fn encodeArrayBinary(w: *Writer, a: Array) Writer.Error!void {
+    checkShape(a);
     var has_null = false;
     for (a.items) |it| if (it == null) {
         has_null = true;
@@ -153,7 +167,7 @@ pub fn encodeArrayBinary(w: *Writer, a: Array) Writer.Error!void {
     }
     for (a.items) |it| {
         if (it) |v| {
-            try writeInt(w, i32, @intCast(binaryLen(v)));
+            try writeInt(w, i32, scalar.wireLen(binaryLen(v), "an array element"));
             try value.encodeBinary(w, v);
         } else try writeInt(w, i32, -1);
     }
@@ -206,6 +220,7 @@ fn userDelim(reg: ?*const Registry, elem: u32) ?u8 {
 }
 
 pub fn formatArrayText(w: *Writer, a: Array) Writer.Error!void {
+    checkShape(a);
     if (a.dims.len == 0) return w.writeAll("{}");
     const delim = a.delim orelse delimiterOf(null, a.elem);
     var decorate = false;
@@ -595,7 +610,7 @@ pub fn encodeRangeBinary(w: *Writer, rg: Range) Writer.Error!void {
     if (rg.upper == null) flags |= f_ub_inf;
     try w.writeByte(flags);
     for ([_]?*const Value{ rg.lower, rg.upper }) |bound| if (bound) |v| {
-        try writeInt(w, i32, @intCast(binaryLen(v.*)));
+        try writeInt(w, i32, scalar.wireLen(binaryLen(v.*), "a range bound"));
         try value.encodeBinary(w, v.*);
     };
 }
@@ -798,9 +813,9 @@ fn touches(a: Range, b: Range) DecodeError!bool {
 }
 
 pub fn encodeMultirangeBinary(w: *Writer, m: Multirange) Writer.Error!void {
-    try writeInt(w, i32, @intCast(m.ranges.len));
+    try writeInt(w, i32, scalar.wireLen(m.ranges.len, "a multirange's range count"));
     for (m.ranges) |rg| {
-        try writeInt(w, i32, @intCast(binaryLen(.{ .range = rg })));
+        try writeInt(w, i32, scalar.wireLen(binaryLen(.{ .range = rg }), "a multirange member"));
         try encodeRangeBinary(w, rg);
     }
 }
@@ -882,11 +897,11 @@ pub fn decodeRecordBinary(gpa: Allocator, reg: ?*const Registry, type_oid: u32, 
 }
 
 pub fn encodeRecordBinary(w: *Writer, rec: Record) Writer.Error!void {
-    try writeInt(w, i32, @intCast(rec.fields.len));
+    try writeInt(w, i32, scalar.wireLen(rec.fields.len, "a record's field count"));
     for (rec.fields) |f| {
         try writeInt(w, u32, f.type);
         if (f.value) |v| {
-            try writeInt(w, i32, @intCast(binaryLen(v)));
+            try writeInt(w, i32, scalar.wireLen(binaryLen(v), "a record field"));
             try value.encodeBinary(w, v);
         } else try writeInt(w, i32, -1);
     }

@@ -236,6 +236,7 @@ pub const numeric = struct {
     /// for 36864 groups); the server's receive, and `decodeBinary`, refuse
     /// that form.
     pub fn encodeBinary(w: *Writer, n: Numeric) Writer.Error!void {
+        checkDigits(n);
         var hdr: [8]u8 = undefined;
         std.mem.writeInt(u16, hdr[0..2], @truncate(n.ndigits()), .big);
         std.mem.writeInt(i16, hdr[2..4], n.weight, .big);
@@ -255,6 +256,7 @@ pub const numeric = struct {
             .ninf => return w.writeAll("-Infinity"),
             .pos, .neg => {},
         }
+        checkDigits(n);
         const nd: isize = @intCast(n.ndigits());
         // Digit index of the group with power 10000^p: weight - p.
         const groupAt = struct {
@@ -289,6 +291,14 @@ pub const numeric = struct {
             try w.writeAll(buf[0..take]);
             left -= take;
         }
+    }
+
+    /// What decode guarantees of the digits, checked on a hand-built value:
+    /// whole u16 groups, each 0..9999 (a larger one would print five digits
+    /// into a group's four).
+    fn checkDigits(n: Numeric) void {
+        if (n.raw.len % 2 != 0) @panic("pgtypes: Numeric.raw of an odd length");
+        for (0..n.ndigits()) |i| if (n.digit(i) > 9999) @panic("pgtypes: a numeric digit past 9999");
     }
 
     /// True when every digit shown at `dscale` is zero (a negative zero
