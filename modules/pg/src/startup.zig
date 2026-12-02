@@ -235,7 +235,12 @@ pub const Startup = struct {
                         if (s.oauth_step != .none) return s.oauthError(data, w);
                         const c = if (s.scram_client) |*c| c else return error.ProtocolViolation;
                         var buf: [512]u8 = undefined;
-                        const final = c.clientFinal(data, s.options.password orelse return error.PasswordRequired, s.options.scram_limits, &buf) catch |e| return scramError(e);
+                        const password = try scram.preparePassword(s.gpa, s.options.password orelse return error.PasswordRequired);
+                        defer {
+                            std.crypto.secureZero(u8, password);
+                            s.gpa.free(password);
+                        }
+                        const final = c.clientFinal(data, password, s.options.scram_limits, &buf) catch |e| return scramError(e);
                         try wire.writeSaslResponse(w, final);
                         return .more;
                     },

@@ -23,7 +23,7 @@ pub const meta = .{
     // shared or global.
     .concurrency = .single_owner,
     .model_after = "libpq (PostgreSQL 19.0) as the behaviour reference; the PostgreSQL frontend/backend protocol documentation for the wire format",
-    .deps = .{ "x509", "tlsclient", "keycodec" }, // x509: certificate parsing for the verify-full host check; tlsclient: TLS; keycodec: PEM root certificates
+    .deps = .{ "x509", "tlsclient", "keycodec", "unitext" }, // x509: certificate parsing for the verify-full host check; tlsclient: TLS; keycodec: PEM root certificates; unitext: SASLprep (stringprep tables, NFKC) of SCRAM passwords
 };
 
 /// The libpq release this module mirrors. Every behaviour-level comparison

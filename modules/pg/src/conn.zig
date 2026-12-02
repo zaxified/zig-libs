@@ -1503,7 +1503,12 @@ pub const Conn = struct {
                 var salt: [scram.secret_salt_len]u8 = undefined;
                 c.io.randomSecure(&salt) catch return error.RandomUnavailable;
                 var out: [scram.max_secret_len]u8 = undefined;
-                const secret = scram.buildSecret(&out, password, &salt, c.scramIterations()) catch return error.UnknownPasswordAlgorithm;
+                const prepared = try scram.preparePassword(gpa, password);
+                defer {
+                    std.crypto.secureZero(u8, prepared);
+                    gpa.free(prepared);
+                }
+                const secret = scram.buildSecret(&out, prepared, &salt, c.scramIterations()) catch return error.UnknownPasswordAlgorithm;
                 return gpa.dupe(u8, secret);
             },
         }
@@ -4736,10 +4741,18 @@ fn clampWait(d: std.Io.Duration) std.Io.Duration {
 /// on Linux. A failure fails the address, as in libpq. std has no portable
 /// call for it; on Windows (no `setsockopt` in std) the socket keeps Nagle.
 fn noDelay(stream: net.Stream) error{NoDelayRefused}!void {
-    if (comptime @import("builtin").os.tag != .windows and @hasDecl(std.posix.system, "setsockopt")) {
+    if (comptime has_sockopts) {
         if (!setIntOption(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, 1)) return error.NoDelayRefused;
     }
 }
+
+/// Systems where this module sets socket options (std has `setsockopt` and
+/// the TCP constants there); elsewhere (Windows, WASI, freestanding) none
+/// are set.
+const has_sockopts = switch (@import("builtin").os.tag) {
+    .linux, .macos, .ios, .freebsd, .netbsd, .openbsd, .dragonfly => true,
+    else => false,
+};
 
 /// One integer socket option through the system call itself: std's
 /// `posix.setsockopt` treats EINVAL as unreachable, and Linux answers a
@@ -4756,30 +4769,31 @@ fn setIntOption(fd: std.posix.socket_t, level: i32, name: u32, v: i32) bool {
 /// fails the address, as in libpq. Not on Windows (no `setsockopt` in
 /// std), and an option the system does not have is skipped.
 fn keepalive(stream: net.Stream, k: Config.Keepalives) error{KeepaliveRefused}!void {
-    if (comptime @import("builtin").os.tag == .windows or !@hasDecl(std.posix.system, "setsockopt")) return;
-    if (!k.on()) return;
-    const posix = std.posix;
-    const fd = stream.socket.handle;
-    const set = struct {
-        fn opt(h: posix.socket_t, level: i32, name: u32, v: i32) error{KeepaliveRefused}!void {
-            if (!setIntOption(h, level, name, v)) return error.KeepaliveRefused;
+    if (comptime has_sockopts) {
+        if (!k.on()) return;
+        const posix = std.posix;
+        const fd = stream.socket.handle;
+        const set = struct {
+            fn opt(h: posix.socket_t, level: i32, name: u32, v: i32) error{KeepaliveRefused}!void {
+                if (!setIntOption(h, level, name, v)) return error.KeepaliveRefused;
+            }
+            fn int(o: Config.IntOption) ?i32 {
+                return switch (o) {
+                    .value => |v| @max(v, 0),
+                    else => null,
+                };
+            }
+        };
+        try set.opt(fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, 1);
+        const TCP = posix.TCP;
+        const tcp: i32 = posix.IPPROTO.TCP;
+        if (set.int(k.idle)) |v| {
+            if (@hasDecl(TCP, "KEEPIDLE")) try set.opt(fd, tcp, TCP.KEEPIDLE, v) else if (@hasDecl(TCP, "KEEPALIVE")) try set.opt(fd, tcp, TCP.KEEPALIVE, v);
         }
-        fn int(o: Config.IntOption) ?i32 {
-            return switch (o) {
-                .value => |v| @max(v, 0),
-                else => null,
-            };
-        }
-    };
-    try set.opt(fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, 1);
-    const TCP = posix.TCP;
-    const tcp: i32 = posix.IPPROTO.TCP;
-    if (set.int(k.idle)) |v| {
-        if (@hasDecl(TCP, "KEEPIDLE")) try set.opt(fd, tcp, TCP.KEEPIDLE, v) else if (@hasDecl(TCP, "KEEPALIVE")) try set.opt(fd, tcp, TCP.KEEPALIVE, v);
+        if (set.int(k.interval)) |v| if (@hasDecl(TCP, "KEEPINTVL")) try set.opt(fd, tcp, TCP.KEEPINTVL, v);
+        if (set.int(k.count)) |v| if (@hasDecl(TCP, "KEEPCNT")) try set.opt(fd, tcp, TCP.KEEPCNT, v);
+        if (set.int(k.user_timeout)) |v| if (@hasDecl(TCP, "USER_TIMEOUT")) try set.opt(fd, tcp, TCP.USER_TIMEOUT, v);
     }
-    if (set.int(k.interval)) |v| if (@hasDecl(TCP, "KEEPINTVL")) try set.opt(fd, tcp, TCP.KEEPINTVL, v);
-    if (set.int(k.count)) |v| if (@hasDecl(TCP, "KEEPCNT")) try set.opt(fd, tcp, TCP.KEEPCNT, v);
-    if (set.int(k.user_timeout)) |v| if (@hasDecl(TCP, "USER_TIMEOUT")) try set.opt(fd, tcp, TCP.USER_TIMEOUT, v);
 }
 
 fn BoundedResult(comptime func: anytype) type {

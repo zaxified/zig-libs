@@ -3662,7 +3662,109 @@ fn passwordLoginCheck(gpa: std.mem.Allocator, io: std.Io, env: *const std.proces
             std.debug.print("FAIL: login {s}/{s}: libpq {}, ours {}, expected {}\n", .{ cs[0], cs[1], libpq_ok, ours_ok, cs[2] });
         }
     }
+    const sp_n, const sp_bad = try saslprepLogins(a, gpa, io, env, oracle_mount, base, admin, work, work_abs);
+    n += sp_n;
+    bad += sp_bad;
     std.debug.print("interop-pg: passwords set by one side, logins by both: {d} checks, {d} differ\n", .{ n, bad });
+    return .{ n, bad };
+}
+
+/// SASLprep: passwords it maps, normalizes or refuses (then the raw bytes
+/// count), each set three ways — by the server itself from SQL, by this
+/// module's `changePassword`, by libpq's PQchangePassword — and logged into
+/// by both sides with the password, with what it prepares to, and wrongly.
+const SaslprepCase = struct { pw: []const u8, logins: []const struct { []const u8, bool } };
+const saslprep_cases = [_]SaslprepCase{
+    // SOFT HYPHEN is mapped to nothing: "IX" is the same password.
+    .{ .pw = "I\u{00AD}X", .logins = &.{ .{ "I\u{00AD}X", true }, .{ "IX", true }, .{ "I-X", false } } },
+    // ROMAN NUMERAL NINE, NFKC to "IX".
+    .{ .pw = "\u{2168}", .logins = &.{ .{ "\u{2168}", true }, .{ "IX", true }, .{ "ix", false } } },
+    // FEMININE ORDINAL INDICATOR, NFKC to "a"; a ligature, NFKC to "fi".
+    .{ .pw = "\u{00AA}bc\u{FB01}", .logins = &.{ .{ "abcfi", true }, .{ "\u{00AA}bc\u{FB01}", true } } },
+    // NO-BREAK SPACE to SPACE; ZERO WIDTH SPACE to SPACE too (C.1.2 first).
+    .{ .pw = "a\u{00A0}b\u{200B}c", .logins = &.{ .{ "a b c", true }, .{ "abc", false } } },
+    // A control character: prohibited, so the raw bytes are the password.
+    .{ .pw = "\x07bell", .logins = &.{ .{ "\x07bell", true }, .{ "bell", false } } },
+    // ALEF then a digit: the bidi rule fails, the raw bytes count.
+    .{ .pw = "\u{0627}1", .logins = &.{ .{ "\u{0627}1", true }, .{ "1", false } } },
+    // Hebrew at both ends: allowed, unchanged.
+    .{ .pw = "\u{05D0}1\u{05D1}", .logins = &.{.{ "\u{05D0}1\u{05D1}", true }} },
+    // Only a character mapped to nothing: empty after the mapping, raw bytes count.
+    .{ .pw = "\u{00AD}", .logins = &.{ .{ "\u{00AD}", true }, .{ "\u{034F}", false } } },
+    // A code point unassigned in Unicode 3.2 (U+0221): refused, raw bytes count.
+    .{ .pw = "x\u{0221}", .logins = &.{.{ "x\u{0221}", true }} },
+};
+
+/// `password='…'` with libpq's quoting.
+fn quotedPassword(a: std.mem.Allocator, pw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "password='");
+    for (pw) |ch| {
+        if (ch == '\'' or ch == '\\') try out.append(a, '\\');
+        try out.append(a, ch);
+    }
+    try out.append(a, '\'');
+    return out.items;
+}
+
+fn saslprepLogins(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, oracle_mount: []const u8, base: []const u8, admin: []const u8, work: []const u8, work_abs: []const u8) !struct { usize, usize } {
+    const setters = [_][]const u8{ "srv", "ours", "libpq" };
+    var sp_script: std.Io.Writer.Allocating = .init(a);
+    try sp_script.writer.print("C\t{x}\n", .{admin});
+    {
+        var cfg = try pg.Config.fromConninfo(gpa, admin, .none, null);
+        defer cfg.deinit();
+        const c = try pg.conn.connect(gpa, io, &cfg, null);
+        defer c.close();
+        for (saslprep_cases, 0..) |cs, i| for (setters) |who| {
+            const role = try std.fmt.allocPrint(a, "pgq_sp_{s}_{d}", .{ who, i });
+            _ = try c.exec(try std.fmt.allocPrint(a, "DROP ROLE IF EXISTS {s}", .{role}), .{});
+            _ = try c.exec(try std.fmt.allocPrint(a, "CREATE ROLE {s} LOGIN", .{role}), .{});
+            if (std.mem.eql(u8, who, "srv")) {
+                // The server prepares the password itself (password_encryption is scram-sha-256).
+                _ = try c.exec(try std.fmt.allocPrint(a, "ALTER ROLE {s} PASSWORD $pw${s}$pw$", .{ role, cs.pw }), .{});
+            } else if (std.mem.eql(u8, who, "ours")) {
+                try c.changePassword(role, cs.pw);
+            } else try sp_script.writer.print("CPW\t{x}\t{x}\n", .{ role, cs.pw });
+        };
+    }
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/sp_script.txt", .{work}), .data = sp_script.written() });
+    const set = try run(a, io, env, &.{ "podman", "run", "--rm", "--network", "host", "--security-opt", "label=disable", "--entrypoint", "/pgoracle", "-v", oracle_mount, "-v", try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), image, "exec", "/work/sp_script.txt" });
+    var n: usize = 0;
+    var bad: usize = 0;
+    if (std.mem.count(u8, set, "PGRES_COMMAND_OK") < saslprep_cases.len) {
+        bad += 1;
+        std.debug.print("FAIL: PQchangePassword (SASLprep cases) did not run: {s}\n", .{set[0..@min(set.len, 300)]});
+    }
+    var infos: std.ArrayList([]const u8) = .empty;
+    var wants: std.ArrayList(bool) = .empty;
+    var logins: std.Io.Writer.Allocating = .init(a);
+    for (saslprep_cases, 0..) |cs, i| for (setters) |who| {
+        const role = try std.fmt.allocPrint(a, "pgq_sp_{s}_{d}", .{ who, i });
+        for (cs.logins) |l| {
+            const info = try std.fmt.allocPrint(a, "{s} user={s} {s}", .{ base, role, try quotedPassword(a, l[0]) });
+            try infos.append(a, info);
+            try wants.append(a, l[1]);
+            try logins.writer.print("{x}\n", .{info});
+        }
+    };
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/sp_logins.hex", .{work}), .data = logins.written() });
+    const theirs = try run(a, io, env, &.{ "podman", "run", "--rm", "--network", "host", "--security-opt", "label=disable", "--entrypoint", "/pgoracle", "-v", oracle_mount, "-v", try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), image, "connect", "/work/sp_logins.hex" });
+    var lines = std.mem.splitScalar(u8, theirs, '\n');
+    for (infos.items, wants.items) |info, want| {
+        const libpq_ok = std.mem.startsWith(u8, lines.next() orelse "", "OK");
+        var cfg = try pg.Config.fromConninfo(gpa, info, .none, null);
+        defer cfg.deinit();
+        const ours_ok = if (pg.conn.connect(gpa, io, &cfg, null)) |c| blk: {
+            c.close();
+            break :blk true;
+        } else |_| false;
+        n += 2;
+        if (libpq_ok != want or ours_ok != want) {
+            bad += 1;
+            std.debug.print("FAIL: SASLprep login {f}: libpq {}, ours {}, expected {}\n", .{ std.zig.fmtString(info), libpq_ok, ours_ok, want });
+        }
+    }
     return .{ n, bad };
 }
 

@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — **FIX (P2.7b):** SCRAM passwords are SASLprep-prepared as PostgreSQL prepares them (`scram.preparePassword`, over the new `unitext.stringprep`; the password as given where it fails, as libpq falls back), in the SASL exchange and in `encryptPassword`. Before, a non-ASCII password that SASLprep changes did not authenticate and `encryptPassword` stored another secret than libpq. Live: 108 logins with nine such passwords, set by the server, by this module and by libpq, all as the server decides. `pg` now depends on `unitext`.
+- **2026-12-02** — **FIX:** the module compiles for wasm32 again: the socket options (TCP_NODELAY, keepalives) are set only on systems with `setsockopt` and the TCP constants (Linux, macOS, the BSDs), not chosen by `@hasDecl`, which wasm32's empty `std.posix` satisfied.
+
 - **2026-12-02** — **ADDITIVE (P2.7a):** TCP keepalives and `requirepeer`, as libpq applies them. `Config.keepalives` (`Keepalives`, `IntOption` with pqParseIntParam's rules) goes on a TCP socket as it is made: SO_KEEPALIVE unless `keepalives=0`, then TCP_KEEPIDLE / KEEPINTVL / KEEPCNT / USER_TIMEOUT; a value that is not an integer skips the address (`Diagnostic` verdict `invalid_option`). `requirepeer` checks a Unix socket's server user (SO_PEERCRED, `/etc/passwd` through `Config.env`; Linux), new errors `PeerCredentialsUnavailable`, `PeerUserLookupFailed`, `PeerUserUnknown`, `RequirePeerMismatch`. Live: eleven keepalive cases match libpq.
 
 - **2026-12-02** — **FIX (P2.5):** TCP connections set TCP_NODELAY, as libpq does (its connectNoDelay); a failure fails the address. Without it a message written in more than one segment waited for the server's delayed ACK: a connection with SCRAM over TLS took 51 ms instead of 10 ms on loopback. Not on Windows (std has no `setsockopt` there).

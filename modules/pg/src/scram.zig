@@ -17,14 +17,16 @@
 //! server signature is compared in constant time. Secrets (the salted
 //! password, the keys) are wiped when they are no longer needed.
 //!
-//! Not done here: SASLprep (RFC 4013) of the password. For an ASCII password it
-//! is the identity, and where it fails libpq and the server use the raw bytes,
-//! so the raw password is what is hashed today (SPEC.md, Backlog).
+//! `preparePassword` is SASLprep (RFC 4013) as PostgreSQL applies it to the
+//! password, on the server and in libpq alike (src/common's pg_saslprep); the
+//! callers prepare the password before it reaches `clientFinal` or
+//! `buildSecret`. It branches on the password's characters, as libpq's does.
 //! Channel binding (SCRAM-SHA-256-PLUS, RFC 5802 §6) with `tls-server-end-point`
 //! (RFC 5929 §4): `initBound` with the hash `tlsServerEndPoint` computes from
 //! the server's certificate, as libpq does it.
 
 const std = @import("std");
+const unitext = @import("unitext");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
@@ -339,10 +341,39 @@ pub const secret_salt_len = 16;
 /// two keys in base64.
 pub const max_secret_len = "SCRAM-SHA-256$".len + 10 + 1 + b64.Encoder.calcSize(secret_salt_len) + 1 + 2 * b64.Encoder.calcSize(key_len) + 1;
 
+/// The password as PostgreSQL prepares it for SCRAM (pg_saslprep, used by
+/// the server and by libpq): SASLprep's mapping (non-ASCII spaces to SPACE,
+/// "commonly mapped to nothing" removed), then its checks on the MAPPED
+/// string (prohibited output, code points unassigned in Unicode 3.2, the bidi
+/// rule), then NFKC. Where that fails — not UTF-8, nothing left after the
+/// mapping, a check refuses — the password is used as given, as libpq uses
+/// it. A new copy, owned by the caller (a secret: wipe it before freeing).
+pub fn preparePassword(gpa: std.mem.Allocator, password: []const u8) std.mem.Allocator.Error![]u8 {
+    const sp = unitext.stringprep;
+    const mapped = sp.map(gpa, password) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return gpa.dupe(u8, password),
+    };
+    defer {
+        std.crypto.secureZero(u8, mapped);
+        gpa.free(mapped);
+    }
+    if (mapped.len == 0) return gpa.dupe(u8, password);
+    sp.check(mapped, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return gpa.dupe(u8, password),
+    };
+    return unitext.normalize(gpa, mapped, .nfkc, .{}) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        // Well-formed (mapped), and no password nears the 1 GiB cap.
+        error.InvalidUtf8, error.TooLarge => gpa.dupe(u8, password),
+    };
+}
+
 /// The SCRAM-SHA-256 secret the server stores for `password` (RFC 5803's
 /// layout as PostgreSQL keeps it): "SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>",
-/// base64. The password is used as it is (no SASLprep: the same as for
-/// authenticating, so an ASCII password matches libpq's).
+/// base64. `password` is used as it is: prepare it first (`preparePassword`),
+/// as libpq's PQencryptPasswordConn does.
 pub fn buildSecret(out: *[max_secret_len]u8, password: []const u8, salt: *const [secret_salt_len]u8, iterations: u32) error{IterationCountRefused}![]const u8 {
     if (iterations == 0) return error.IterationCountRefused;
     var salted: [key_len]u8 = undefined;
@@ -846,4 +877,44 @@ test "buildSecret: one iteration is a valid count and is written as such" {
     const keys1 = s[std.mem.indexOfScalar(u8, s, '$').? + 1 ..];
     const keys2 = s2[std.mem.indexOfScalar(u8, s2, '$').? + 1 ..];
     try testing.expect(!std.mem.eql(u8, keys1[std.mem.indexOfScalar(u8, keys1, '$').?..], keys2[std.mem.indexOfScalar(u8, keys2, '$').?..]));
+}
+
+test "preparePassword: PostgreSQL's SASLprep, the password as given where it fails" {
+    const a = testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "pencil", "pencil" },
+        // Mapped: SOFT HYPHEN to nothing, NO-BREAK SPACE and ZERO WIDTH SPACE to SPACE.
+        .{ "I\u{00AD}X", "IX" },
+        .{ "a\u{00A0}b\u{200B}c", "a b c" },
+        // NFKC.
+        .{ "\u{2168}", "IX" },
+        .{ "\u{00AA}bc\u{FB01}", "abcfi" },
+        // Allowed bidi: unchanged.
+        .{ "\u{05D0}1\u{05D1}", "\u{05D0}1\u{05D1}" },
+        // Refused, so as given: a control character, the bidi rule, an
+        // unassigned code point, nothing left after the mapping, not UTF-8.
+        .{ "\x07bell", "\x07bell" },
+        .{ "\u{0627}1", "\u{0627}1" },
+        .{ "x\u{0221}", "x\u{0221}" },
+        .{ "\u{00AD}", "\u{00AD}" },
+        .{ "a\xffb", "a\xffb" },
+        // A Hebrew presentation form (U+FB1D, RandALCat) decomposes under NFKC.
+        .{ "\u{FB1D}\u{05D0}", "\u{05D9}\u{05B4}\u{05D0}" },
+    };
+    for (cases) |c| {
+        const got = try preparePassword(a, c[0]);
+        defer a.free(got);
+        try testing.expectEqualStrings(c[1], got);
+    }
+    var fa: std.testing.FailingAllocator = .init(a, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, preparePassword(fa.allocator(), "\u{2168}"));
+}
+
+test "buildSecret over a prepared password: the secret of what SASLprep gives" {
+    const salt: [secret_salt_len]u8 = @splat(7);
+    var b1: [max_secret_len]u8 = undefined;
+    var b2: [max_secret_len]u8 = undefined;
+    const prepared = try preparePassword(testing.allocator, "\u{2168}");
+    defer testing.allocator.free(prepared);
+    try testing.expectEqualStrings(try buildSecret(&b1, "IX", &salt, 4096), try buildSecret(&b2, prepared, &salt, 4096));
 }
