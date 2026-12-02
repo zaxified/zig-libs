@@ -1393,7 +1393,7 @@ Every claim was read in the project's docs or source; *(inferred)* marks the few
 
 | Project | Language | Licence | Stars | Last release / push | What a user notices against this module |
 |---|---|---|--:|---|---|
-| [libpq](https://www.postgresql.org/docs/devel/libpq.html) 19.0 — **reference** | C | PostgreSQL | — | PostgreSQL 19 (2026) | The yardstick, and what this module is held to differentially (`tools/interop.zig`). Has what is missing here: a built-in GSSAPI/SSPI (here the caller's provider), the built-in OAuth device flow (libcurl), single-row/chunked result modes in its own shape. Has no typed values, no statement cache, no pool, no per-call timeout. |
+| [libpq](https://www.postgresql.org/docs/devel/libpq.html) 19.0 — **reference** | C | PostgreSQL | — | PostgreSQL 19 (2026) | The yardstick, and what this module is held to differentially (`tools/interop.zig`). Has what is not built in here: GSSAPI/SSPI (here the caller's provider) and the OAuth device flow (here the sibling `oauthdevice`), single-row/chunked result modes in its own shape. Has no typed values, no statement cache, no pool, no per-call timeout. |
 | [jackc/pgx](https://github.com/jackc/pgx) v5 | Go | MIT | 14.5k | v5.11.0 (2026-09-07; pkg.go.dev shows v5.13) | The closest in scope and shape: protocol 3.2 (opt-in; default max 3.0), SCRAM-SHA-256-PLUS and OAuth (5.9), pipeline and batch, binary COPY of typed rows, large objects, a statement and description cache (the exec modes this module follows), query tracers, `pgxpool`, a strong type system (`pgtype`). A GSS provider is plugged in by the caller (`RegisterGSSProvider`, the shape planned here). No `load_balance_hosts`, `sslkeylogfile`, `sslcrl`, `gssencmode` (*source*, `pgconn/config.go`). Replication is the separate `pglogrepl`. |
 | [rust-postgres](https://github.com/rust-postgres/rust-postgres) (`tokio-postgres`) | Rust | MIT OR Apache-2.0 | 4.0k | postgres-v0.19.14 (2026-06-12) | Async client with implicit pipelining, SCRAM-PLUS, cancel tokens, binary COPY, derive-based types. No PG* environment, password or service file; sslmode only disable/prefer/require (host checks are the TLS crate's); no protocol 3.2, no GSS, no OAuth, no replication, no large objects (*source*). |
 | [sqlx](https://github.com/transact-rs/sqlx) (Postgres driver) | Rust | MIT OR Apache-2.0 | 17.8k | v0.9.1 (tag) | Async toolkit with compile-time checked queries, built-in pool, automatic statement cache, typed rows. One host, no pipelining across statements, no cancel request, SCRAM without channel binding, no protocol 3.2 (*source*). |
@@ -1472,8 +1472,9 @@ is gone from here.
 
 1. ~~TCP keepalives~~, ~~`requirepeer`~~, ~~SASLprep~~ and ~~Kerberos / GSS through a
    provider~~: done 2026-12-02 (P2.7a–c, *Verification*).
-4. **libpq's built-in OAuth device flow** (RFC 8628) as an opt-in `Config.oauth_token`
-   implementation over the sibling `http`: today the caller supplies the token. Medium.
+4. ~~libpq's built-in OAuth device flow~~: the sibling module `oauthdevice` (2026-12-02), over
+   `http`, answers `Config.oauth_token` (its README has the adapter); kept out of `pg` so that
+   `pg` carries no HTTP client, as libpq keeps its flow in `libpq-oauth`.
 5. **Logical replication decoding** (XLogData, keepalives, standby status updates, pgoutput)
    over the CopyBoth this module has: Npgsql and pglogrepl offer it, libpq does not. Medium;
    possibly a module of its own.
