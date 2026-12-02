@@ -23,7 +23,7 @@ pub const meta = .{
     // shared or global.
     .concurrency = .single_owner,
     .model_after = "libpq (PostgreSQL 19.0) as the behaviour reference; the PostgreSQL frontend/backend protocol documentation for the wire format",
-    .deps = .{ "x509", "tlsclient", "keycodec", "unitext" }, // x509: certificate parsing for the verify-full host check; tlsclient: TLS; keycodec: PEM root certificates; unitext: SASLprep (stringprep tables, NFKC) of SCRAM passwords
+    .deps = .{ "x509", "tlsclient", "keycodec", "unitext", "ldap" }, // x509: certificate parsing for the verify-full host check; tlsclient: TLS; keycodec: PEM root certificates; unitext: SASLprep (stringprep tables, NFKC) of SCRAM passwords; ldap: LDAP service entries (ldapservice)
 };
 
 /// The libpq release this module mirrors. Every behaviour-level comparison
@@ -114,9 +114,13 @@ pub const coverage = @import("coverage.zig");
 /// Every upstream libpq commit between pins, with what this module did about
 /// it. Filled by `tools/libpq-bump.sh`; a commit left open is a red test.
 pub const libpq_sync = @import("libpq_sync.zig");
+/// libpq's LDAP service lookup over the `ldap` module, for
+/// `config.Environment.ldap` (`ldapservice.Searcher`).
+pub const ldapservice = @import("ldapservice.zig");
 
 test {
     _ = @import("frame.zig");
+    _ = @import("ldapservice.zig");
     _ = @import("wire.zig");
     _ = @import("startup.zig");
     _ = @import("scram.zig");

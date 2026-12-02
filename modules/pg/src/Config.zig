@@ -479,6 +479,18 @@ pub fn fromConninfo(gpa: Allocator, text: []const u8, env: config.Environment, d
     return fromResolved(gpa, &r, env);
 }
 
+/// libpq's keyword and value arrays (PQconnectdbParams) completed the same
+/// way, as a `Config`: a null or empty value leaves its keyword unset, and
+/// with `expand_dbname` a connection string given as the first `dbname` is
+/// parsed in its place (`conninfo.parseParams`).
+pub fn fromParams(gpa: Allocator, keywords: []const []const u8, values: []const ?[]const u8, expand_dbname: bool, env: config.Environment, diag: ?*config.Diagnostic) FromConninfoError!Config {
+    var parsed = try conninfo.parseParams(gpa, keywords, values, expand_dbname);
+    defer parsed.deinit();
+    var r = try config.resolve(gpa, &parsed, env, diag);
+    defer r.deinit();
+    return fromResolved(gpa, &r, env);
+}
+
 /// The password a host is connected with (libpq's PQpass): its own, else
 /// the configuration's, else none.
 pub fn passwordFor(cfg: *const Config, i: usize) []const u8 {
@@ -520,6 +532,21 @@ fn tlsVersion(v: ?[]const u8) ?std.crypto.tls.ProtocolVersion {
 // ── tests ────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+test "fromParams: the arrays completed as a string is; a connection string in dbname expanded" {
+    var sc: config.Scripted = .{ .vars = &.{ .{ "HOME", "/home/t" }, .{ "PGUSER", "envu" } } };
+    var cfg = try fromParams(testing.allocator, &.{ "host", "dbname", "port" }, &.{ "a", "postgresql://b:6000/db?application_name=x", "6001" }, true, sc.environment("t"), null);
+    defer cfg.deinit();
+    try testing.expectEqualStrings("b", cfg.hosts[0].host.?);
+    try testing.expectEqual(Host.Port{ .number = 6001 }, cfg.hosts[0].port);
+    try testing.expectEqualStrings("db", cfg.database.?);
+    try testing.expectEqualStrings("x", cfg.application_name.?);
+    // Defaults fill the rest: the user from PGUSER.
+    try testing.expectEqualStrings("envu", cfg.user);
+    var plain = try fromParams(testing.allocator, &.{"dbname"}, &.{"host=b"}, false, sc.environment("t"), null);
+    defer plain.deinit();
+    try testing.expectEqualStrings("host=b", plain.database.?);
+}
 
 test "fromConninfo: hosts with their ports, libpq's derivations, TLS options, startup parameters from the environment" {
     var sc: config.Scripted = .{ .vars = &.{ .{ "HOME", "/home/t" }, .{ "PGTZ", "UTC" }, .{ "PGDATESTYLE", "default" } } };

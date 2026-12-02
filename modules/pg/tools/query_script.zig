@@ -25,6 +25,8 @@
 //!                                            (libpq's enum numbers)
 //!     PD  <data>                             PQputCopyData
 //!     PN  <message or ->                     PQputCopyEnd (- for NULL: CopyDone)
+//!     RS                                     PQsetSingleRowMode (OK / FAIL)
+//!     RC  <n>                                PQsetChunkedRowsMode (OK / FAIL)
 //!     GD  <0|1>                              PQgetCopyData (1: async); prints
 //!                                            COPYDATA <hex>, COPYNONE (0),
 //!                                            COPYEND (-1) or COPYERR (-2)
@@ -72,6 +74,8 @@ pub const Op = union(enum) {
     pipeline_sync,
     send_pipeline_sync,
     flush_request,
+    single_row_mode,
+    chunked_rows_mode: i32,
     flush,
     wait: u32,
     error_settings: struct { verbosity: u2, context: u2 },
@@ -135,6 +139,7 @@ const simple_ops = [_]struct { []const u8, Op }{
     .{ "PSS", .send_pipeline_sync },
     .{ "PF", .flush_request },
     .{ "FL", .flush },
+    .{ "RS", .single_row_mode },
 };
 
 /// Parses a script; everything is allocated in `a` (an arena).
@@ -152,6 +157,7 @@ fn parseLine(a: std.mem.Allocator, line: []const u8) !Op {
     var f = std.mem.splitScalar(u8, line, '\t');
     const kind = f.next().?;
     for (simple_ops) |so| if (std.mem.eql(u8, kind, so[0])) return so[1];
+    if (std.mem.eql(u8, kind, "RC")) return .{ .chunked_rows_mode = try std.fmt.parseInt(i32, f.next().?, 10) };
     if (std.mem.eql(u8, kind, "W")) return .{ .wait = try std.fmt.parseInt(u32, f.next().?, 10) };
     if (std.mem.eql(u8, kind, "PD")) return .{ .put_copy_data = try unhex(a, f.next() orelse "") };
     if (std.mem.eql(u8, kind, "PN")) {

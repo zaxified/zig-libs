@@ -26,6 +26,7 @@
 //! the server's certificate, as libpq does it.
 
 const std = @import("std");
+const x509 = @import("x509");
 const unitext = @import("unitext");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -262,15 +263,16 @@ pub const Client = struct {
 pub const EndPointError = error{
     /// Not a certificate's outer structure.
     MalformedCertificate,
-    /// A signature algorithm with no single hash: Ed25519, Ed448, RSASSA-PSS
-    /// (whose hash sits in its parameters) or an unknown one. libpq cannot
-    /// bind to such a certificate either.
+    /// A signature algorithm with no hash of its own (Ed25519, Ed448), an
+    /// unknown one, or RSASSA-PSS parameters that cannot be read. libpq
+    /// cannot bind to such a certificate either.
     UnsupportedSignatureAlgorithm,
 };
 
 /// RFC 5929 §4.1's `tls-server-end-point`: the certificate hashed with the
 /// hash of its own signature algorithm, SHA-256 for MD5 and SHA-1 (libpq's
-/// rule, after X509_get_signature_info).
+/// rule, after X509_get_signature_info). For RSASSA-PSS that hash is the
+/// parameters' `hashAlgorithm` (RFC 4055 §3.1; SHA-1 when absent).
 pub fn tlsServerEndPoint(cert_der: []const u8, out: *[max_cbind_len]u8) EndPointError![]const u8 {
     // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm SEQUENCE { OID, ... }, ... }
     const cert = try tlv(cert_der, 0);
@@ -297,8 +299,17 @@ pub fn tlsServerEndPoint(cert_der: []const u8, out: *[max_cbind_len]u8) EndPoint
         .sha384
     else if (std.mem.eql(u8, id, rsa ++ "\x0d") or std.mem.eql(u8, id, ecdsa ++ "\x03\x04"))
         .sha512
-    else
-        return error.UnsupportedSignatureAlgorithm;
+    else if (std.mem.eql(u8, id, rsa ++ "\x0a")) pss: {
+        // RSASSA-PSS: the parameters follow the OID inside the AlgorithmIdentifier.
+        const params: ?[]const u8 = if (oid.end < alg.end) cert_der[oid.end..alg.end] else null;
+        const p = x509.chain.parsePssParams(params) catch return error.UnsupportedSignatureAlgorithm;
+        break :pss switch (p.hash) {
+            .sha1, .sha256 => .sha256,
+            .sha224 => .sha224,
+            .sha384 => .sha384,
+            .sha512 => .sha512,
+        };
+    } else return error.UnsupportedSignatureAlgorithm;
     const sha2 = std.crypto.hash.sha2;
     switch (hash) {
         inline else => |h| {
@@ -541,6 +552,36 @@ test "channel binding: the GS2 header and c= for n, y and p=tls-server-end-point
         try testing.expect(std.mem.startsWith(u8, final, case.c));
     }
     try testing.expectError(error.InvalidState, Client.initBound("", "nonce", .{ .tls_server_end_point = "" }));
+}
+
+test "tlsServerEndPoint: RSASSA-PSS hashes with the hash in its parameters (libpq through X509_get_signature_info)" {
+    const der = @embedFile("testdata/tls/server_pss.der");
+    var out: [max_cbind_len]u8 = undefined;
+    // Signed RSASSA-PSS with SHA-384 (testdata/tls, gen_tls_fixtures.sh --pss).
+    var want: [48]u8 = undefined;
+    std.crypto.hash.sha2.Sha384.hash(der, &want, .{});
+    try testing.expectEqualSlices(u8, &want, try tlsServerEndPoint(der, &out));
+    // The outer AlgorithmIdentifier's hash and MGF1 hash switched to SHA-256.
+    const sha384_oid = "\x60\x86\x48\x01\x65\x03\x04\x02\x02";
+    var patched: [2048]u8 = undefined;
+    @memcpy(patched[0..der.len], der);
+    const second = std.mem.lastIndexOf(u8, der, sha384_oid).?;
+    const first = std.mem.lastIndexOf(u8, der[0..second], sha384_oid).?;
+    patched[first + sha384_oid.len - 1] = 0x01;
+    patched[second + sha384_oid.len - 1] = 0x01;
+    var want256: [32]u8 = undefined;
+    Sha256.hash(patched[0..der.len], &want256, .{});
+    try testing.expectEqualSlices(u8, &want256, try tlsServerEndPoint(patched[0..der.len], &out));
+    // Default parameters (an empty SEQUENCE, or none): SHA-1, so SHA-256.
+    const pss_oid = "\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a";
+    for ([_][]const u8{ "\x30\x14\x30\x00\x30\x0d" ++ pss_oid ++ "\x30\x00\x03\x01\x00", "\x30\x12\x30\x00\x30\x0b" ++ pss_oid ++ "\x03\x01\x00" }) |tiny| {
+        Sha256.hash(tiny, &want256, .{});
+        try testing.expectEqualSlices(u8, &want256, try tlsServerEndPoint(tiny, &out));
+    }
+    // Parameters naming a hash nobody knows: no binding, as in libpq.
+    patched[first + sha384_oid.len - 1] = 0x7f;
+    patched[second + sha384_oid.len - 1] = 0x7f;
+    try testing.expectError(error.UnsupportedSignatureAlgorithm, tlsServerEndPoint(patched[0..der.len], &out));
 }
 
 test "tlsServerEndPoint: the hash of the certificate's signature algorithm; a malformed certificate" {

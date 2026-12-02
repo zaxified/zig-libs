@@ -935,6 +935,144 @@ const Scenario = struct {
     private: []const []const u8 = &.{},
     /// Directories to create under /cfg.
     dirs: []const []const u8 = &.{},
+    /// Locales compiled in the container first (`localedef -i <0> -f <1>
+    /// <2>`): the image has only C and en_US.UTF-8, and libpq's
+    /// client_encoding=auto asks the C library about the locale.
+    locales: []const [3][]const u8 = &.{},
+    /// Scripted LDAP servers on the host (`FakeLdap`), one per entry; `@P<i>@`
+    /// in the files becomes the i-th one's port. The oracle then runs on the
+    /// host network, our side gets `pg.ldapservice`, and the results are not
+    /// recorded (the offline replay has no server to ask).
+    ldap: []const LdapReply = &.{},
+    /// The connection strings to resolve; null: `effective_inputs`.
+    inputs: ?[]const []const u8 = null,
+};
+
+/// What a scripted LDAP server answers a search with.
+const LdapReply = struct {
+    /// One list of values per entry (an entry with `null` has no attribute).
+    entries: []const ?[]const []const u8 = &.{},
+    /// The SearchResultDone result code.
+    code: u8 = 0,
+};
+
+/// A scripted LDAPv3 server for libldap (in the oracle) and `pg.ldapservice`
+/// alike: answers any BindRequest with success, any SearchRequest with the
+/// configured entries (attribute `pgconn`) and done, echoing the request's
+/// message id; one connection after another until stopped. BER written here
+/// by hand (RFC 4511 §4.1.1, §4.2.2, §4.5.2), not with the `ldap` module.
+const FakeLdap = struct {
+    server: std.Io.net.Server,
+    reply: LdapReply,
+    task: ?std.Io.Future(void) = null,
+
+    fn start(io: std.Io, reply: LdapReply) !*FakeLdap {
+        const f = try std.heap.page_allocator.create(FakeLdap);
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        f.* = .{ .server = try addr.listen(io, .{ .reuse_address = true }), .reply = reply };
+        f.task = try io.concurrent(serve, .{ f, io });
+        return f;
+    }
+    fn stop(f: *FakeLdap, io: std.Io) void {
+        if (f.task) |*t| t.cancel(io);
+        f.server.deinit(io);
+        std.heap.page_allocator.destroy(f);
+    }
+    fn port(f: *const FakeLdap) u16 {
+        return f.server.socket.address.getPort();
+    }
+    fn serve(f: *FakeLdap, io: std.Io) void {
+        while (true) {
+            const conn = f.server.accept(io) catch return;
+            f.session(io, conn);
+            conn.close(io);
+        }
+    }
+    fn session(f: *FakeLdap, io: std.Io, conn: std.Io.net.Stream) void {
+        var rb: [8192]u8 = undefined;
+        var wb: [8192]u8 = undefined;
+        var r = conn.reader(io, &rb);
+        var w = conn.writer(io, &wb);
+        while (true) {
+            var msg: [8192]u8 = undefined;
+            const m = readBer(&r.interface, &msg) catch return;
+            // LDAPMessage: SEQUENCE { messageID INTEGER, protocolOp [APPLICATION n] ... }
+            var at = berHeaderLen(m);
+            if (at >= m.len or m[at] != 0x02) return;
+            const id_len = m[at + 1];
+            const id = m[at + 2 ..][0..id_len];
+            at += 2 + id_len;
+            if (at >= m.len) return;
+            switch (m[at]) {
+                0x60 => writeMsg(&w.interface, id, 0x61, &.{ 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00 }) catch return,
+                0x63 => {
+                    for (f.reply.entries) |e| {
+                        var body: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+                        defer body.deinit();
+                        writeTlv(&body.writer, 0x04, "cn=s") catch return;
+                        var attrs: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+                        defer attrs.deinit();
+                        if (e) |values| {
+                            var set: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+                            defer set.deinit();
+                            for (values) |v| writeTlv(&set.writer, 0x04, v) catch return;
+                            var attr: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+                            defer attr.deinit();
+                            writeTlv(&attr.writer, 0x04, "pgconn") catch return;
+                            writeTlv(&attr.writer, 0x31, set.written()) catch return;
+                            writeTlv(&attrs.writer, 0x30, attr.written()) catch return;
+                        }
+                        writeTlv(&body.writer, 0x30, attrs.written()) catch return;
+                        writeMsg(&w.interface, id, 0x64, body.written()) catch return;
+                    }
+                    writeMsg(&w.interface, id, 0x65, &.{ 0x0a, 0x01, f.reply.code, 0x04, 0x00, 0x04, 0x00 }) catch return;
+                },
+                0x42 => return, // UnbindRequest
+                else => {},
+            }
+            w.interface.flush() catch return;
+        }
+    }
+    fn berHeaderLen(m: []const u8) usize {
+        return if (m[1] & 0x80 == 0) 2 else 2 + (m[1] & 0x7f);
+    }
+    fn readBer(r: *std.Io.Reader, buf: []u8) ![]u8 {
+        buf[0] = try r.takeByte();
+        buf[1] = try r.takeByte();
+        var n: usize = 2;
+        var len: usize = buf[1];
+        if (len & 0x80 != 0) {
+            const k = len & 0x7f;
+            if (k > 4) return error.TooLong;
+            len = 0;
+            for (0..k) |_| {
+                buf[n] = try r.takeByte();
+                len = len << 8 | buf[n];
+                n += 1;
+            }
+        }
+        if (n + len > buf.len) return error.TooLong;
+        try r.readSliceAll(buf[n..][0..len]);
+        return buf[0 .. n + len];
+    }
+    fn writeTlv(w: *std.Io.Writer, tag: u8, content: []const u8) !void {
+        try w.writeByte(tag);
+        if (content.len < 0x80) {
+            try w.writeByte(@intCast(content.len));
+        } else if (content.len <= 0xff) {
+            try w.writeAll(&.{ 0x81, @intCast(content.len) });
+        } else {
+            try w.writeAll(&.{ 0x82, @intCast(content.len >> 8), @truncate(content.len) });
+        }
+        try w.writeAll(content);
+    }
+    fn writeMsg(w: *std.Io.Writer, id: []const u8, op: u8, op_content: []const u8) !void {
+        var inner: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
+        defer inner.deinit();
+        try writeTlv(&inner.writer, 0x02, id);
+        try writeTlv(&inner.writer, op, op_content);
+        try writeTlv(w, 0x30, inner.written());
+    }
 };
 
 const long_line = "host=" ++ @as([1100]u8, @splat('h'));
@@ -950,6 +1088,43 @@ const scenarios = [_]Scenario{
     .{ .name = "requiressl", .vars = &.{.{ "PGREQUIRESSL", "1" }} },
     .{ .name = "empty-values", .vars = &.{ .{ "PGHOST", "" }, .{ "PGPORT", "" }, .{ "PGUSER", "" }, .{ "PGSSLMODE", "" }, .{ "PGDATABASE", "" } } },
     .{ .name = "c-locale", .vars = &.{ .{ "LANG", "C" }, .{ "PGCLIENTENCODING", "auto" } } },
+    // client_encoding=auto under locales of other character sets. LANGUAGE=en
+    // keeps libpq's messages English (the oracle tells a connection attempt by
+    // them); it does not touch LC_CTYPE, which is what is tested.
+    .{ .name = "c-utf8-locale", .vars = &.{ .{ "LANG", "C.UTF-8" }, .{ "PGCLIENTENCODING", "auto" } } },
+    .{ .name = "latin2-locale", .vars = &.{ .{ "LANGUAGE", "en" }, .{ "LANG", "cs_CZ.ISO-8859-2" }, .{ "PGCLIENTENCODING", "auto" } }, .locales = &.{.{ "cs_CZ", "ISO-8859-2", "cs_CZ.ISO-8859-2" }} },
+    .{ .name = "koi8r-locale", .vars = &.{ .{ "LANGUAGE", "en" }, .{ "LC_ALL", "ru_RU.KOI8-R" }, .{ "LANG", "C" }, .{ "PGCLIENTENCODING", "auto" } }, .locales = &.{.{ "ru_RU", "KOI8-R", "ru_RU.KOI8-R" }} },
+    .{ .name = "eucjp-locale", .vars = &.{ .{ "LANGUAGE", "en" }, .{ "LC_CTYPE", "ja_JP.EUC-JP" }, .{ "PGCLIENTENCODING", "auto" } }, .locales = &.{.{ "ja_JP", "EUC-JP", "ja_JP.EUC-JP" }} },
+    // LDAP service entries (libpq's ldapServiceLookup) against scripted servers.
+    .{
+        .name = "ldap",
+        .vars = &.{.{ "PGSERVICEFILE", "/cfg/pg_service.conf" }},
+        .files = &.{.{ "pg_service.conf", "[ok]\nldap://127.0.0.1:@P0@/dc=x?pgconn?sub?(cn=s)\n" ++
+            "[none]\nldap://127.0.0.1:@P1@/dc=x?pgconn?sub?(cn=s)\n" ++
+            "[many]\nldap://127.0.0.1:@P2@/dc=x?pgconn?one?(cn=s)\n" ++
+            "[novalue]\nldap://127.0.0.1:@P3@/dc=x?pgconn?base?(cn=s)\n" ++
+            "[refused]\nldap://127.0.0.1:@P4@/dc=x?pgconn?sub?(cn=s)\n" ++
+            "[badtext]\nldap://127.0.0.1:@P5@/dc=x?pgconn?sub?(cn=s)\n" ++
+            "[noeq]\nldap://127.0.0.1:@P6@/dc=x?pgconn?sub?(cn=s)\n" ++
+            "[unterminated]\nldap://127.0.0.1:@P7@/dc=x?pgconn?sub?(cn=s)\n" ++
+            "[down]\nldap://127.0.0.1:1/dc=x?pgconn?sub?(cn=s)\nhost=fallback\n" ++
+            "[badurl]\nldap://127.0.0.1/dc=x?pgconn\n" ++
+            "[badport]\nldap://127.0.0.1:99999/dc=x?pgconn?sub?f\n" ++
+            "[twoattrs]\nldap://127.0.0.1:@P0@/dc=x?a,b?sub?f\n" }},
+        .ldap = &.{
+            .{ .entries = &.{&.{ "host=ldaphost port = 6000", "dbname='my \\'db\\'' options='-c x=1'\nuser=" }} },
+            .{},
+            .{ .entries = &.{ &.{"host=a"}, &.{"host=b"} } },
+            .{ .entries = &.{null} },
+            .{ .code = 32 },
+            .{ .entries = &.{&.{"nosuch=1"}} },
+            .{ .entries = &.{&.{"host"}} },
+            .{ .entries = &.{&.{"host='x"}} },
+        },
+        .inputs = &.{ "service=ok", "service=ok port=1 dbname=given", "service=none", "service=many", "service=novalue", "service=refused", "service=badtext", "service=noeq", "service=unterminated", "service=down", "service=badurl", "service=badport", "service=twoattrs" },
+    },
+    // A character set PostgreSQL has no encoding for: libpq cannot tell.
+    .{ .name = "tis620-locale", .vars = &.{ .{ "LANGUAGE", "en" }, .{ "LANG", "th_TH.TIS-620" }, .{ "PGCLIENTENCODING", "auto" } }, .locales = &.{.{ "th_TH", "TIS-620", "th_TH.TIS-620" }} },
     .{ .name = "service-file", .vars = &.{ .{ "PGSERVICEFILE", "/cfg/pg_service.conf" }, .{ "PGSERVICE", "base" } }, .files = &.{.{
         "pg_service.conf",
         "# a comment\n" ++
@@ -991,6 +1166,50 @@ const scenarios = [_]Scenario{
 };
 
 /// The connection strings every scenario is checked with.
+/// Keyword and value arrays (PQconnectStartParams), each scenario's too:
+/// empty and null values, unknown keywords, `requiressl` (no option here),
+/// and expand_dbname over the first `dbname` with a value.
+const ParamsInput = struct { expand: bool, pairs: []const struct { []const u8, ?[]const u8 } };
+const effective_params_inputs = [_]ParamsInput{
+    .{ .expand = false, .pairs = &.{ .{ "host", "h" }, .{ "port", "6000" }, .{ "dbname", "d" }, .{ "user", "u" } } },
+    .{ .expand = false, .pairs = &.{ .{ "host", "a" }, .{ "host", "b" }, .{ "host", "" } } },
+    .{ .expand = false, .pairs = &.{ .{ "nonsense", "" }, .{ "host", "h" } } },
+    .{ .expand = false, .pairs = &.{ .{ "nonsense", null }, .{ "host", "h" } } },
+    .{ .expand = false, .pairs = &.{.{ "nonsense", "x" }} },
+    .{ .expand = false, .pairs = &.{.{ "requiressl", "1" }} },
+    .{ .expand = false, .pairs = &.{ .{ "options", " -c x='y z' " }, .{ "host", "h" } } },
+    .{ .expand = false, .pairs = &.{ .{ "dbname", "host=h port=1" }, .{ "user", "u" } } },
+    .{ .expand = true, .pairs = &.{.{ "dbname", "host=h port=1 user=u dbname=d" }} },
+    .{ .expand = true, .pairs = &.{ .{ "host", "a" }, .{ "port", "1" }, .{ "dbname", "host=b port=2 user=u" }, .{ "port", "3" } } },
+    .{ .expand = true, .pairs = &.{.{ "dbname", "postgresql://u@h:7/d?sslmode=disable&application_name=x" }} },
+    .{ .expand = true, .pairs = &.{.{ "dbname", "postgres://" }} },
+    .{ .expand = true, .pairs = &.{ .{ "dbname", null }, .{ "dbname", "host=h" } } },
+    .{ .expand = true, .pairs = &.{ .{ "dbname", "" }, .{ "dbname", "host=h" } } },
+    .{ .expand = true, .pairs = &.{ .{ "dbname", "plain" }, .{ "dbname", "host=h" } } },
+    .{ .expand = true, .pairs = &.{ .{ "dbname", "host=h" }, .{ "dbname", "later" } } },
+    .{ .expand = true, .pairs = &.{ .{ "dbname", "host=h" }, .{ "host", "" } } },
+    .{ .expand = true, .pairs = &.{ .{ "host", "h1,h2" }, .{ "dbname", "port=1,2" } } },
+    .{ .expand = true, .pairs = &.{.{ "dbname", "requiressl=1 host=h" }} },
+    .{ .expand = true, .pairs = &.{.{ "dbname", "bogus=1" }} },
+    .{ .expand = true, .pairs = &.{.{ "dbname", "host='h" }} },
+    .{ .expand = true, .pairs = &.{.{ "dbname", "=" }} },
+    .{ .expand = true, .pairs = &.{.{ "dbname", "service=base" }} },
+    .{ .expand = true, .pairs = &.{ .{ "service", "base" }, .{ "dbname", "port=9" } } },
+    .{ .expand = true, .pairs = &.{ .{ "dbname", "port=9" }, .{ "service", "other" } } },
+    .{ .expand = true, .pairs = &.{ .{ "user", "first" }, .{ "dbname", "user=second" }, .{ "password", "pw" } } },
+};
+
+/// `config.effectiveParamsLine`'s spec of a ParamsInput.
+fn paramsSpec(a: std.mem.Allocator, in: ParamsInput) ![]u8 {
+    var w: std.Io.Writer.Allocating = .init(a);
+    try w.writer.writeAll(if (in.expand) "1" else "0");
+    for (in.pairs) |kv| {
+        try w.writer.print("\t{x}=", .{kv[0]});
+        if (kv[1]) |v| try w.writer.print("{x}", .{v}) else try w.writer.writeByte('~');
+    }
+    return w.written();
+}
+
 const effective_inputs = [_][]const u8{
     "",                                                                  "host=h",                                                          "host=h port=1",
     "host=a,b,c port=1",                                                 "host=a,b,c port=1,2,3",                                           "host=a,b,c port=1,2",
@@ -1081,33 +1300,65 @@ fn runScenario(
 ) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
+    const inputs_before = inputs.*;
+    const mismatches_before = mismatches.*;
+    defer std.debug.print("interop-pg: effective [{s}]: {d} inputs, {d} differ\n", .{ sc.name, inputs.* - inputs_before, mismatches.* - mismatches_before });
     const a = arena.allocator();
     const dir = try std.fmt.allocPrint(a, work_dir ++ "/cfg-{s}", .{sc.name});
     try std.Io.Dir.cwd().createDirPath(io, dir);
+    var servers: [8]*FakeLdap = undefined;
+    std.debug.assert(sc.ldap.len <= servers.len);
+    for (sc.ldap, 0..) |reply, i| servers[i] = try FakeLdap.start(io, reply);
+    defer for (servers[0..sc.ldap.len]) |f| f.stop(io);
+    const inputs_list = sc.inputs orelse &effective_inputs;
+    // An LDAP scenario is not recorded: the offline replay has no server.
+    var discard_buf: [256]u8 = undefined;
+    var discard: std.Io.Writer.Discarding = .init(&discard_buf);
+    const rec: *std.Io.Writer = if (sc.ldap.len == 0) recorded else &discard.writer;
     for (sc.files) |f| {
         const path = try std.fs.path.join(a, &.{ dir, f[0] });
         if (std.fs.path.dirname(path)) |d| try std.Io.Dir.cwd().createDirPath(io, d);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = f[1] });
+        var content: []const u8 = f[1];
+        for (servers[0..sc.ldap.len], 0..) |srv, i| {
+            const mark = try std.fmt.allocPrint(a, "@P{d}@", .{i});
+            content = try std.mem.replaceOwned(u8, a, content, mark, try std.fmt.allocPrint(a, "{d}", .{srv.port()}));
+        }
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = content });
         var private = false;
         for (sc.private) |p| private = private or std.mem.eql(u8, p, f[0]);
         try std.Io.Dir.cwd().setFilePermissions(io, path, @fromBackingInt(if (private) 0o600 else 0o644), .{});
     }
     for (sc.dirs) |d| try std.Io.Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ dir, d }));
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/in.hex", .{dir}), .data = try hexFile(a, &effective_inputs) });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/in.hex", .{dir}), .data = try hexFile(a, inputs_list) });
+    {
+        var specs: std.Io.Writer.Allocating = .init(a);
+        for (effective_params_inputs) |in| try specs.writer.print("{s}\n", .{try paramsSpec(a, in)});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}/params.txt", .{dir}), .data = specs.written() });
+    }
     const dir_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, dir, a);
     const cfg_mount = try std.fmt.allocPrint(a, "{s}:/cfg:ro", .{dir_abs});
 
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(a, &.{ "podman", "run", "--rm", "--network", "none", "--security-opt", "label=disable", "--entrypoint", "/pgoracle", "-v", oracle_mount, "-v", cfg_mount });
+    const entry: []const u8 = if (sc.locales.len == 0) "/pgoracle" else "sh";
+    // The scripted LDAP servers listen on the host's loopback.
+    const network: []const u8 = if (sc.ldap.len == 0) "none" else "host";
+    try argv.appendSlice(a, &.{ "podman", "run", "--rm", "--network", network, "--security-opt", "label=disable", "--entrypoint", entry, "-v", oracle_mount, "-v", cfg_mount });
     for (sc.vars) |kv| try argv.appendSlice(a, &.{ "-e", try std.fmt.allocPrint(a, "{s}={s}", .{ kv[0], kv[1] }) });
     try argv.append(a, image);
+    if (sc.locales.len != 0) {
+        // Compile the locales, then run the oracle with the arguments that follow.
+        var cmd: std.Io.Writer.Allocating = .init(a);
+        for (sc.locales) |l| try cmd.writer.print("localedef -i {s} -f {s} {s} >/dev/null 2>&1; ", .{ l[0], l[1], l[2] });
+        try cmd.writer.writeAll("exec /pgoracle \"$@\"");
+        try argv.appendSlice(a, &.{ "-c", cmd.written(), "sh" });
+    }
     const base = argv.items.len;
 
     // The environment exactly as libpq sees it (the image's own variables included).
     try argv.append(a, "env");
     const env_out = try run(a, io, env, argv.items);
     var vars: std.ArrayList([2][]const u8) = .empty;
-    try recorded.print("S {s}\n", .{sc.name});
+    try rec.print("S {s}\n", .{sc.name});
     // Sorted: the container's environment comes in no fixed order.
     var env_list: std.ArrayList([]const u8) = .empty;
     var env_split = std.mem.splitScalar(u8, env_out, '\n');
@@ -1123,14 +1374,14 @@ fn runScenario(
         if (std.mem.eql(u8, l[0..eq], "HOSTNAME")) continue;
         const v = try a.alloc(u8, (l.len - eq - 1) / 2);
         try vars.append(a, .{ l[0..eq], try std.fmt.hexToBytes(v, l[eq + 1 ..]) });
-        try recorded.print("V {s}\n", .{l});
+        try rec.print("V {s}\n", .{l});
     }
     for (sc.files) |f| {
         var private = false;
         for (sc.private) |p| private = private or std.mem.eql(u8, p, f[0]);
-        try recorded.print("F /cfg/{s}\t{o}\t{x}\n", .{ f[0], @as(u32, if (private) 0o600 else 0o644), f[1] });
+        try rec.print("F /cfg/{s}\t{o}\t{x}\n", .{ f[0], @as(u32, if (private) 0o600 else 0o644), f[1] });
     }
-    for (sc.dirs) |d| try recorded.print("D /cfg/{s}\n", .{d});
+    for (sc.dirs) |d| try rec.print("D /cfg/{s}\n", .{d});
 
     argv.items.len = base;
     try argv.appendSlice(a, &.{ "effective", "/cfg/in.hex" });
@@ -1146,16 +1397,35 @@ fn runScenario(
         .os_home = "/root",
         .sysconfdir = "/etc/postgresql-common",
     };
-    _ = &cfg;
+    var searcher: pg.ldapservice.Searcher = .{ .io = io };
+    if (sc.ldap.len != 0) cfg.ldap = searcher.lookup();
     var lines = std.mem.splitScalar(u8, out, '\n');
-    for (effective_inputs) |input| {
+    for (inputs_list) |input| {
         const libpq = lines.next() orelse return error.OracleShort;
-        try recorded.print("I {x}\t{s}\n", .{ input, libpq });
+        try rec.print("I {x}\t{s}\n", .{ input, libpq });
         const ours = try pg.config.effectiveLine(gpa, input, cfg);
         defer gpa.free(ours);
         inputs.* += 1;
         if (!std.mem.eql(u8, ours, libpq)) {
             if (mismatches.* < 12) std.debug.print("FAIL: effective [{s}] {f}\n  libpq {s}\n  ours  {s}\n", .{ sc.name, std.zig.fmtString(input), libpq, ours });
+            mismatches.* += 1;
+        }
+    }
+
+    if (sc.ldap.len != 0) return;
+    argv.items.len = base;
+    try argv.appendSlice(a, &.{ "effective-params", "/cfg/params.txt" });
+    const pout = try run(a, io, env, argv.items);
+    var plines = std.mem.splitScalar(u8, pout, '\n');
+    for (effective_params_inputs) |in| {
+        const libpq = plines.next() orelse return error.OracleShort;
+        const spec = try paramsSpec(a, in);
+        try rec.print("P {x}\t{s}\n", .{ spec, libpq });
+        const ours = try pg.config.effectiveParamsLine(gpa, spec, cfg);
+        defer gpa.free(ours);
+        inputs.* += 1;
+        if (!std.mem.eql(u8, ours, libpq)) {
+            if (mismatches.* < 12) std.debug.print("FAIL: effective arrays [{s}] {f}\n  libpq {s}\n  ours  {s}\n", .{ sc.name, std.zig.fmtString(spec), libpq, ours });
             mismatches.* += 1;
         }
     }
@@ -1260,10 +1530,13 @@ fn reloadAndWait(gpa: std.mem.Allocator, io: std.Io, port: u16, marker: []const 
 
 /// Server configurations of the matrix: pg_hba lines for the test database
 /// (the admin connection, plaintext, keeps its own first line) and `ssl`.
-const TlsVariant = struct { name: []const u8, hba: []const u8, ssl: bool = true, ca_file: bool = false, client_cases: bool = false, scram_cases: bool = false };
+const TlsVariant = struct { name: []const u8, hba: []const u8, ssl: bool = true, ca_file: bool = false, client_cases: bool = false, scram_cases: bool = false, cert: []const u8 = "server" };
 const tls_variants = [_]TlsVariant{
     // SCRAM over TLS: SCRAM-SHA-256-PLUS (channel binding) is offered.
     .{ .name = "scram", .hba = "host all all 127.0.0.1/32 scram-sha-256", .scram_cases = true },
+    // The same with a certificate signed with RSASSA-PSS (SHA-384): channel
+    // binding hashes with the hash in the signature's parameters.
+    .{ .name = "scram-pss", .hba = "host all all 127.0.0.1/32 scram-sha-256", .scram_cases = true, .cert = "server_pss" },
     // ssl_ca_file set: the server asks for a client certificate. `cert`
     // authenticates by it (CN = user); `trust` lets in with or without one.
     .{ .name = "certauth", .hba = "hostssl all all 127.0.0.1/32 cert", .ca_file = true, .client_cases = true },
@@ -1286,6 +1559,11 @@ const tls_client_certs = [_][]const u8{
     "sslcert={R}/client.pem sslkey={K}/client.enc.key sslpassword=pw-zig-libs-key",
     "sslcert={R}/client.pem sslkey={K}/client.enc.key sslpassword=wrong",
     "sslcert={R}/client.pem sslkey={K}/client.enc.key",
+    // OpenSSL's legacy PEM encryption (Proc-Type: 4,ENCRYPTED).
+    "sslcert={R}/client.pem sslkey={K}/client.legacy-aes.key sslpassword=pw-zig-libs-key",
+    "sslcert={R}/client.pem sslkey={K}/client.legacy-des3.key sslpassword=pw-zig-libs-key",
+    "sslcert={R}/client.pem sslkey={K}/client.legacy-des3.key sslpassword=wrong",
+    "sslcert={R}/client.pem sslkey={K}/client.legacy-aes.key",
     "sslcert={R}/client.pem sslkey={K}/server.key",
     "sslcert={R}/client.pem sslkey={K}/client-0644.key",
     "sslcert={R}/client.pem sslkey={K}/missing.key",
@@ -1397,6 +1675,8 @@ fn prepareKeys(a: std.mem.Allocator, io: std.Io, certs_rel: []const u8, keys_rel
     for ([_][3][]const u8{
         .{ "client.key", "client.key", "600" },
         .{ "client.enc.key", "client.enc.key", "600" },
+        .{ "client.legacy-aes.key", "client.legacy-aes.key", "600" },
+        .{ "client.legacy-des3.key", "client.legacy-des3.key", "600" },
         .{ "server.key", "server.key", "600" },
         .{ "san_dns.key", "san_dns.key", "600" },
         .{ "client.key", "client-0644.key", "644" },
@@ -1454,6 +1734,11 @@ fn tlsMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
         gpa.free(try run(gpa, io, env, &.{ "podman", "exec", id, "sh", "-c", try std.fmt.allocPrint(a, "printf '%s' '{s}' > {s}", .{ hba, hba_file }) }));
         gpa.free(try adminQuery(gpa, io, port, if (v.ssl) "ALTER SYSTEM SET ssl = on" else "ALTER SYSTEM SET ssl = off"));
         gpa.free(try adminQuery(gpa, io, port, if (v.ca_file) "ALTER SYSTEM SET ssl_ca_file = '/tmp/certs/ca.pem'" else "ALTER SYSTEM SET ssl_ca_file = ''"));
+        // The certificate this variant presents, taken with the reload below.
+        gpa.free(try run(gpa, io, env, &.{
+            "podman",                                                                                                                                                                                                                           "exec", id, "sh", "-c",
+            try std.fmt.allocPrint(a, "cp /tmp/certs/{s}.pem /tmp/certs/current.pem && cp /tmp/certs/{s}.key /tmp/certs/current.key && chown postgres:postgres /tmp/certs/current.* && chmod 600 /tmp/certs/current.key", .{ v.cert, v.cert }),
+        }));
         try reloadAndWait(gpa, io, port, try std.fmt.allocPrint(a, "%m [%p] tls-{s} ", .{v.name}));
 
         var cases: std.ArrayList([]const u8) = .empty;
@@ -1774,6 +2059,7 @@ fn queryScript(a: std.mem.Allocator, ci: []const u8) ![]u8 {
     try s.q("COMMIT");
     try s.q("DROP TABLE pgq_t, pgq_u");
     try asyncScript(s);
+    try rowModeScript(s);
     try errorTextScript(s);
     // A FATAL error ends the connection behind its result.
     try s.c(ci);
@@ -1782,6 +2068,79 @@ fn queryScript(a: std.mem.Allocator, ci: []const u8) ![]u8 {
     try s.c(ci);
     try s.q("COPY (SELECT 1, 2) TO STDOUT");
     return w.written();
+}
+
+/// Single-row and chunked mode (PQsetSingleRowMode, PQsetChunkedRowsMode):
+/// the partial results, the empty result at each command's end, when the
+/// mode may be set and when not, an error among the rows, a pipeline.
+fn rowModeScript(s: anytype) !void {
+    // Single rows, then the empty TUPLES_OK, then the end.
+    try s.sq("SELECT n, 'r' || n AS t FROM generate_series(1, 3) n");
+    try s.w.writeAll("W\t200\n");
+    try s.k("RS", 1);
+    try s.k("G", 5);
+    // Chunks of two over the extended protocol: 2, 2, 1, then TUPLES_OK.
+    try s.sx("SELECT n FROM generate_series(1, 5) n", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("RC\t2", 1);
+    try s.k("G", 5);
+    // A chunk size that divides the rows: no short chunk at the end.
+    try s.sx("SELECT n FROM generate_series(1, 4) n", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("RC\t2", 1);
+    try s.k("G", 4);
+    // Refused: no size, a negative size, nothing sent, a result already
+    // taken, a prepare.
+    try s.sq("SELECT 1");
+    try s.w.writeAll("W\t200\n");
+    try s.k("RC\t0", 1);
+    try s.k("RC\t-1", 1);
+    try s.k("G", 2);
+    try s.k("RS", 1);
+    try s.sq("SELECT 1; SELECT 2");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 1);
+    try s.k("RS", 1);
+    try s.k("G", 2);
+    try s.sp("rm1", "SELECT $1::int", "-");
+    try s.w.writeAll("W\t200\n");
+    try s.k("RS", 1);
+    try s.k("G", 2);
+    try s.se("rm1", &.{"7"}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("RS", 1);
+    try s.k("G", 3);
+    // Several statements in one query: the mode holds for all of them.
+    try s.sq("SELECT 1 AS a; SELECT 2, 3; SELECT 'x' WHERE false; SET search_path = public");
+    try s.w.writeAll("W\t200\n");
+    try s.k("RS", 1);
+    try s.k("G", 7);
+    // An error among the rows: the chunks before it, then the error.
+    try s.sq("SELECT 10 / (3 - n) FROM generate_series(1, 5) n");
+    try s.w.writeAll("W\t200\n");
+    try s.k("RC\t2", 1);
+    try s.k("G", 4);
+    try s.sq("SELECT 10 / (4 - n) FROM generate_series(1, 5) n");
+    try s.w.writeAll("W\t200\n");
+    try s.k("RC\t2", 1);
+    try s.k("G", 4);
+    // The mode is per query: the next one is whole again.
+    try s.sq("SELECT generate_series(1, 2)");
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 2);
+    // In a pipeline, set for the command whose results come next.
+    try s.k("PE", 1);
+    try s.sx("SELECT n FROM generate_series(1, 3) n", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("RS", 1);
+    try s.sx("SELECT n FROM generate_series(1, 3) n", "-", &.{}, "-", 0);
+    try s.w.writeAll("W\t200\n");
+    try s.k("PS", 1);
+    try s.w.writeAll("W\t200\n");
+    try s.k("G", 5);
+    try s.k("RC\t2", 1);
+    try s.k("G", 5);
+    try s.k("PX", 1);
 }
 
 /// Error and notice texts (PQresultErrorMessage, PQresultVerboseErrorMessage,
@@ -2334,6 +2693,8 @@ fn oursScript(gpa: std.mem.Allocator, io: std.Io, text: []const u8, out: *std.Io
             .send_pipeline_sync => pg.libpq.sendPipelineSync(conn.?),
             .flush_request => pg.libpq.sendFlushRequest(conn.?),
             .flush => conn.?.flush(),
+            .single_row_mode => if (pg.libpq.setSingleRowMode(conn.?)) {} else error.Refused,
+            .chunked_rows_mode => |n| if (pg.libpq.setChunkedRowsMode(conn.?, n)) {} else error.Refused,
             .wait => |ms| io.sleep(.fromMilliseconds(ms), .awake),
             .put_copy_data => |d| pg.libpq.putCopyData(conn.?, d),
             .put_copy_end => |m| pg.libpq.putCopyEnd(conn.?, m),

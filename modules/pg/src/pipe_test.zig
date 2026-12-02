@@ -1370,6 +1370,57 @@ test "a libpq-shaped call after the query API collects its rows again" {
     try testing.expectEqualStrings("2", r.value(1, 0).?);
 }
 
+test "libpq single-row and chunked mode: partial results, the empty TUPLES_OK, then the end; set only after a send" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const answer = rd_id_name ++ row_1_ann ++ row_2_null ++ msg('C', "SELECT 2\x00") ++ ok_ready;
+    var p: Pipe = .init(testing.allocator, trust_ok ++ answer ++ answer);
+    defer p.deinit();
+    // Each answer comes only when read for (bytes received while idle are dropped).
+    p.read_fails = true;
+    p.split = trust_ok.len + answer.len;
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try testing.expect(!conn.libpq.setSingleRowMode(c));
+    try conn.libpq.sendQuery(c, "SELECT id, name FROM t");
+    try testing.expect(conn.libpq.setSingleRowMode(c));
+    for ([_][]const u8{ "1", "2" }) |id| {
+        var r = (try conn.libpq.getResult(c)).?;
+        defer r.deinit();
+        try testing.expectEqual(Status.single_tuple, r.status);
+        try testing.expectEqual(@as(usize, 1), r.ntuples);
+        try testing.expectEqualStrings(id, r.value(0, 0).?);
+    }
+    {
+        var r = (try conn.libpq.getResult(c)).?;
+        defer r.deinit();
+        try testing.expectEqual(Status.tuples_ok, r.status);
+        try testing.expectEqual(@as(usize, 0), r.ntuples);
+        try testing.expectEqualStrings("SELECT 2", r.command_status);
+    }
+    try testing.expect((try conn.libpq.getResult(c)) == null);
+    // Chunks of five: one short chunk, then the TUPLES_OK.
+    try conn.libpq.sendQuery(c, "SELECT id, name FROM t");
+    try testing.expect(!conn.libpq.setChunkedRowsMode(c, 0));
+    try testing.expect(conn.libpq.setChunkedRowsMode(c, 5));
+    {
+        var r = (try conn.libpq.getResult(c)).?;
+        defer r.deinit();
+        try testing.expectEqual(Status.tuples_chunk, r.status);
+        try testing.expectEqual(@as(usize, 2), r.ntuples);
+        try testing.expect(r.isNull(1, 1));
+        try testing.expectEqualStrings("SELECT 2", r.command_status);
+    }
+    {
+        var r = (try conn.libpq.getResult(c)).?;
+        defer r.deinit();
+        try testing.expectEqual(Status.tuples_ok, r.status);
+        try testing.expectEqualStrings("", r.command_status);
+    }
+    try testing.expect((try conn.libpq.getResult(c)) == null);
+}
+
 test "Diagnostic: a port that is not a number ends the connect, recorded as failed" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();

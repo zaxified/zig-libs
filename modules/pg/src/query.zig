@@ -32,6 +32,10 @@ pub const Status = enum {
     pipeline_sync,
     /// Pipeline mode: the command was skipped after an earlier error.
     pipeline_aborted,
+    /// Single-row mode (PQsetSingleRowMode): one row of the result.
+    single_tuple,
+    /// Chunked mode (PQsetChunkedRowsMode): up to the chunk size of rows.
+    tuples_chunk,
 
     /// libpq's PQresStatus name.
     pub fn name(s: Status) []const u8 {
@@ -46,6 +50,8 @@ pub const Status = enum {
             .fatal_error => "PGRES_FATAL_ERROR",
             .pipeline_sync => "PGRES_PIPELINE_SYNC",
             .pipeline_aborted => "PGRES_PIPELINE_ABORTED",
+            .single_tuple => "PGRES_SINGLE_TUPLE",
+            .tuples_chunk => "PGRES_TUPLES_CHUNK",
         };
     }
 };
@@ -346,6 +352,19 @@ const Builder = struct {
         }
     }
 
+    /// A new result of `status` with this one's columns and nothing else
+    /// (libpq's PQcopyResult with PG_COPYRES_ATTRS, for a partial result).
+    fn cloneFields(b: *const Builder, gpa: Allocator, status: Status) Error!Builder {
+        var n: Builder = .{ .status = status };
+        errdefer n.deinit(gpa);
+        try n.fields.ensureTotalCapacity(gpa, b.fields.items.len);
+        for (b.fields.items) |f| {
+            const off = try n.put(gpa, b.bytes.items[f.name_off..][0..f.name_len]);
+            n.fields.appendAssumeCapacity(.{ .name_off = off, .name_len = f.name_len, .f = f.f });
+        }
+        return n;
+    }
+
     fn addRow(b: *Builder, gpa: Allocator, row: wire.DataRow) Error!void {
         if (row.count != b.fields.items.len) return error.ProtocolViolation;
         try b.cells.ensureUnusedCapacity(gpa, row.count);
@@ -611,6 +630,21 @@ pub const Machine = struct {
     /// result: the result of a query then holds its columns, its row count
     /// and its tag, and no cells.
     stream_rows: bool = false,
+    /// libpq's partial-result mode (PQsetSingleRowMode,
+    /// PQsetChunkedRowsMode): 0 off, else the rows one partial result holds.
+    /// Set for one command cycle; `sentQuery` (outside a pipeline) and the
+    /// next queued command (in one) turn it off, as libpq resets it.
+    chunk_size: u32 = 0,
+    /// Partial results are SINGLE_TUPLE, not TUPLES_CHUNK.
+    single_row: bool = false,
+    /// The partial result being filled; `pending` keeps the columns and the
+    /// tag (libpq's saved_result).
+    chunk: ?Builder = null,
+    /// `ready` is a partial result: taking it goes back to reading.
+    ready_partial: bool = false,
+    /// A last, not full, chunk handed out before `ready` (the query's
+    /// TUPLES_OK, empty).
+    ready_chunk: ?Result = null,
 
     pub fn deinit(m: *Machine, gpa: Allocator) void {
         m.clearResults(gpa);
@@ -623,9 +657,36 @@ pub const Machine = struct {
     fn clearResults(m: *Machine, gpa: Allocator) void {
         if (m.pending) |*b| b.deinit(gpa);
         m.pending = null;
+        m.dropChunk(gpa);
         if (m.ready) |*r| r.deinit();
         m.ready = null;
+        m.ready_partial = false;
+        if (m.ready_chunk) |*r| r.deinit();
+        m.ready_chunk = null;
         m.ready_complete = null;
+    }
+
+    fn dropChunk(m: *Machine, gpa: Allocator) void {
+        if (m.chunk) |*b| b.deinit(gpa);
+        m.chunk = null;
+    }
+
+    /// PQsetSingleRowMode (`size` 1, `single`) and PQsetChunkedRowsMode:
+    /// only right after a query or statement run is sent, before any of its
+    /// results arrived (libpq's canChangeResultMode); false otherwise.
+    pub fn setPartial(m: *Machine, size: u32, single: bool) bool {
+        if (size == 0 or m.status != .busy) return false;
+        const head = m.queue.first() orelse return false;
+        if (head != .simple and head != .extended) return false;
+        if (m.pending != null or m.ready != null or m.ready_complete != null) return false;
+        m.chunk_size = size;
+        m.single_row = single;
+        return true;
+    }
+
+    fn resetPartial(m: *Machine) void {
+        m.chunk_size = 0;
+        m.single_row = false;
     }
 
     /// The command whose replies are being read.
@@ -702,7 +763,10 @@ pub const Machine = struct {
         // A new command cycle starts with the connection's error text
         // cleared (pqClearConnErrorState), unless commands are queued.
         if (cmd != .sync and m.queue.len() == 0) m.conn_error.clearRetainingCapacity();
-        if (m.pipeline == .off) m.clearResults(gpa);
+        if (m.pipeline == .off) {
+            m.clearResults(gpa);
+            m.resetPartial();
+        }
         if (m.queue.items.unusedCapacitySlice().len == 0) @panic("pg.query.Machine.sent: call reserve first");
         m.queue.items.appendAssumeCapacity(.{ .cmd = cmd, .query = query });
         switch (m.pipeline) {
@@ -763,6 +827,19 @@ pub const Machine = struct {
                 return .done;
             },
             .ready => {
+                // A last chunk first; the query's own result stays ready.
+                if (m.ready_chunk) |r| {
+                    m.ready_chunk = null;
+                    return .{ .result = r };
+                }
+                if (m.ready_partial) {
+                    // A partial result: the command goes on (READY_MORE).
+                    m.ready_partial = false;
+                    const r = m.ready.?;
+                    m.ready = null;
+                    m.status = .busy;
+                    return .{ .result = r };
+                }
                 if (m.ready_complete) |cpl| {
                     m.ready_complete = null;
                     m.taken(gpa, false);
@@ -825,6 +902,7 @@ pub const Machine = struct {
             return;
         };
         m.clearResults(gpa);
+        m.resetPartial();
         m.conn_error.clearRetainingCapacity();
         if (m.pipeline == .aborted and head != .sync) {
             m.ready = .{ .gpa = gpa, .status = .pipeline_aborted };
@@ -876,12 +954,26 @@ pub const Machine = struct {
                     m.status = .ready;
                     return;
                 }
+                // A chunk not yet full is the result being built (libpq's
+                // conn->result): it takes the tag and goes out before the
+                // query's own result, which is left without one.
+                if (m.chunk) |ch0| {
+                    var ch = ch0;
+                    m.chunk = null;
+                    errdefer ch.deinit(gpa);
+                    try ch.setCommand(gpa, tag);
+                    m.ready_chunk = try ch.finish(gpa);
+                    _ = m.open(.command_ok);
+                    return m.finishPending(gpa);
+                }
                 try m.open(.command_ok).setCommand(gpa, tag);
                 try m.finishPending(gpa);
             },
             .error_response => |f| {
                 if (m.pipeline != .off) m.pipeline = .aborted;
-                // libpq drops what was being built (rows of a failed query).
+                // libpq drops what was being built (rows of a failed query,
+                // a partial result not handed out yet).
+                m.dropChunk(gpa);
                 if (m.pending) |*p| p.deinit(gpa);
                 m.pending = .{ .status = .fatal_error };
                 try m.pending.?.setErrors(gpa, f);
@@ -893,6 +985,7 @@ pub const Machine = struct {
                 m.transaction_status = t;
                 if (m.pending) |*p| p.deinit(gpa);
                 m.pending = null;
+                m.dropChunk(gpa);
                 if (m.pipeline != .off) {
                     m.pipeline = .on;
                     // libpq gives the sync result the connection's error
@@ -944,7 +1037,19 @@ pub const Machine = struct {
                 if (m.stream_rows) return m.streamRow(row);
                 const b = if (m.pending) |*p| p else return error.ProtocolViolation;
                 if (b.status != .tuples_ok) return error.ProtocolViolation;
-                try b.addRow(gpa, row);
+                if (m.chunk_size == 0) return b.addRow(gpa, row);
+                // Partial-result mode (pqRowProcessor): the row goes into a
+                // result of its own, handed out once it holds `chunk_size`.
+                if (row.count != b.fields.items.len) return error.ProtocolViolation;
+                if (m.chunk == null) m.chunk = try b.cloneFields(gpa, if (m.single_row) .single_tuple else .tuples_chunk);
+                try m.chunk.?.addRow(gpa, row);
+                if (m.chunk.?.ntuples >= m.chunk_size) {
+                    var ch = m.chunk.?;
+                    m.chunk = null;
+                    m.ready = try ch.finish(gpa);
+                    m.ready_partial = true;
+                    m.status = .ready;
+                }
             },
             .copy_in_response, .copy_out_response, .copy_both_response => |cr| {
                 if (m.pending) |*p| p.deinit(gpa);
@@ -1022,9 +1127,9 @@ fn expectResult(m: *Machine, status: Status) !Result {
     switch (m.take(gpa_t)) {
         .result => |r| {
             if (r.status != status) {
+                std.debug.print("expected {t}, got {t}\n", .{ status, r.status });
                 var x = r;
                 x.deinit();
-                std.debug.print("expected {t}, got {t}\n", .{ status, r.status });
                 return error.TestUnexpectedResult;
             }
             return r;
@@ -1084,6 +1189,143 @@ test "simple query: one result per statement, then the end" {
     try testing.expectEqual(@as(usize, 0), m.queued());
     try expectTake(&m, .done);
     try expectTake(&m, .done);
+}
+
+test "single-row mode: one result per row, then the empty TUPLES_OK with the columns and the tag" {
+    var m = try started(false, &.{.simple});
+    defer m.deinit(gpa_t);
+    try testing.expect(m.setPartial(1, true));
+    try feedAll(&m, &.{ tmsg('T', rd_two), tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff") });
+    // A full partial result stops the reading until it is taken.
+    try testing.expectEqual(AsyncStatus.ready, m.status);
+    var r1 = try expectResult(&m, .single_tuple);
+    defer r1.deinit();
+    try testing.expectEqual(@as(usize, 1), r1.ntuples);
+    try testing.expectEqualStrings("1", r1.value(0, 0).?);
+    try testing.expect(r1.isNull(0, 1));
+    try testing.expectEqualStrings("n", r1.fields[0].name);
+    try testing.expectEqualStrings("T", r1.fields[1].name);
+    try testing.expectEqualStrings("", r1.command_status);
+    try expectTake(&m, .need_input);
+    try feedAll(&m, &.{tmsg('D', "\x00\x02\x00\x00\x00\x012\x00\x00\x00\x01b")});
+    var r2 = try expectResult(&m, .single_tuple);
+    defer r2.deinit();
+    try testing.expectEqualStrings("b", r2.value(0, 1).?);
+    try feedAll(&m, &.{tmsg('C', "SELECT 2\x00")});
+    var end = try expectResult(&m, .tuples_ok);
+    defer end.deinit();
+    try testing.expectEqual(@as(usize, 0), end.ntuples);
+    try testing.expectEqual(@as(usize, 2), end.nfields());
+    try testing.expectEqualStrings("2", end.commandTuples());
+    // The next statement of the same query is in the mode too.
+    try feedAll(&m, &.{ tmsg('T', rd_two), tmsg('D', "\x00\x02\x00\x00\x00\x013\xff\xff\xff\xff") });
+    try expectStatus(&m, .single_tuple);
+    try feedAll(&m, &.{tmsg('C', "SELECT 1\x00")});
+    try expectStatus(&m, .tuples_ok);
+    try feedAll(&m, &.{tmsg('Z', "I")});
+    try expectTake(&m, .done);
+    // A new query is whole again.
+    try m.checkSend();
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .simple);
+    try feedAll(&m, &.{ tmsg('T', rd_two), tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff"), tmsg('C', "SELECT 1\x00") });
+    var whole = try expectResult(&m, .tuples_ok);
+    defer whole.deinit();
+    try testing.expectEqual(@as(usize, 1), whole.ntuples);
+}
+
+test "chunked mode: full chunks, a short last one before the TUPLES_OK; an error drops the chunk being filled" {
+    const row = tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff");
+    {
+        var m = try started(false, &.{.extended});
+        defer m.deinit(gpa_t);
+        try testing.expect(m.setPartial(2, false));
+        try feedAll(&m, &.{ tmsg('1', ""), tmsg('2', ""), tmsg('T', rd_two), row, row });
+        var c1 = try expectResult(&m, .tuples_chunk);
+        defer c1.deinit();
+        try testing.expectEqual(@as(usize, 2), c1.ntuples);
+        try feedAll(&m, &.{ row, tmsg('C', "SELECT 3\x00") });
+        var c2 = try expectResult(&m, .tuples_chunk);
+        defer c2.deinit();
+        try testing.expectEqual(@as(usize, 1), c2.ntuples);
+        // The tag goes to the short chunk, the one open when it came.
+        try testing.expectEqualStrings("SELECT 3", c2.command_status);
+        try testing.expectEqualStrings("", c1.command_status);
+        var end = try expectResult(&m, .tuples_ok);
+        defer end.deinit();
+        try testing.expectEqual(@as(usize, 0), end.ntuples);
+        try testing.expectEqualStrings("", end.command_status);
+        try expectTake(&m, .need_input);
+        try feedAll(&m, &.{tmsg('Z', "I")});
+        try expectTake(&m, .done);
+    }
+    {
+        // Rows divided evenly: no short chunk.
+        var m = try started(false, &.{.simple});
+        defer m.deinit(gpa_t);
+        try testing.expect(m.setPartial(2, false));
+        try feedAll(&m, &.{ tmsg('T', rd_two), row, row });
+        try expectStatus(&m, .tuples_chunk);
+        try feedAll(&m, &.{tmsg('C', "SELECT 2\x00")});
+        try expectStatus(&m, .tuples_ok);
+        try expectTake(&m, .need_input);
+        // A query without rows: only its TUPLES_OK.
+        try feedAll(&m, &.{ tmsg('T', rd_two), tmsg('C', "SELECT 0\x00") });
+        try expectStatus(&m, .tuples_ok);
+    }
+    {
+        var m = try started(false, &.{.simple});
+        defer m.deinit(gpa_t);
+        try testing.expect(m.setPartial(2, false));
+        try feedAll(&m, &.{ tmsg('T', rd_two), row, row });
+        try expectStatus(&m, .tuples_chunk);
+        try feedAll(&m, &.{ row, tmsg('E', "SERROR\x00C22012\x00Mdivision by zero\x00\x00") });
+        // The row of the chunk being filled is gone with it, as in libpq.
+        try expectStatus(&m, .fatal_error);
+        try feedAll(&m, &.{tmsg('Z', "I")});
+        try expectTake(&m, .done);
+    }
+}
+
+test "partial mode is set only right after a query or statement run is sent, before any result" {
+    {
+        var m: Machine = .{};
+        defer m.deinit(gpa_t);
+        try testing.expect(!m.setPartial(1, true));
+    }
+    for ([_]Command{ .prepare, .describe, .close }) |cmd| {
+        var m = try started(false, &.{cmd});
+        defer m.deinit(gpa_t);
+        try testing.expect(!m.setPartial(1, true));
+    }
+    {
+        var m = try started(false, &.{.simple});
+        defer m.deinit(gpa_t);
+        try testing.expect(!m.setPartial(0, false));
+        try feedAll(&m, &.{tmsg('C', "SET\x00")});
+        try testing.expect(!m.setPartial(1, true));
+        try expectStatus(&m, .command_ok);
+        // Taken, and the next statement's description is being built.
+        try feedAll(&m, &.{tmsg('T', rd_two)});
+        try testing.expect(!m.setPartial(1, true));
+    }
+    {
+        // In a pipeline: per command, for the one whose results come next.
+        var m = try started(true, &.{ .extended, .extended, .sync });
+        defer m.deinit(gpa_t);
+        try testing.expect(m.setPartial(1, true));
+        const row = tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff");
+        try feedAll(&m, &.{ tmsg('1', ""), tmsg('2', ""), tmsg('T', rd_two), row });
+        try expectStatus(&m, .single_tuple);
+        try feedAll(&m, &.{tmsg('C', "SELECT 1\x00")});
+        try expectStatus(&m, .tuples_ok);
+        try expectTake(&m, .done);
+        // The second command is whole unless set again.
+        try feedAll(&m, &.{ tmsg('1', ""), tmsg('2', ""), tmsg('T', rd_two), row, tmsg('C', "SELECT 1\x00") });
+        var whole = try expectResult(&m, .tuples_ok);
+        defer whole.deinit();
+        try testing.expectEqual(@as(usize, 1), whole.ntuples);
+    }
 }
 
 test "an error drops the rows being built; a later description opens a new result" {

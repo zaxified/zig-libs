@@ -30,6 +30,10 @@
 //!                                 refused the options themselves (a failed connection
 //!                                 attempt afterwards, which is all this network-less
 //!                                 container can do, still counts as `OK`)
+//!     pgoracle effective-params <file>
+//!                                 `effective` through PQconnectStartParams: each line
+//!                                 is `<expand_dbname 0|1>` followed by
+//!                                 `\t<keyword hex>=<value hex, or ~ for NULL>` per pair
 //!     pgoracle connect <file>     for each hex-encoded connection string: PQconnectdb's
 //!                                 outcome, `OK\t<PQsslInUse>` or `ERR\t<hex error message>`
 //!     pgoracle target <file>      for each hex-encoded connection string: `OK\t<PQport>`
@@ -177,6 +181,76 @@ pub fn main(init: std.process.Init) !u8 {
                     try out.print("\t{s}={x}", .{ std.mem.span(kw), std.mem.span(v) });
                 }
                 // The password libpq would send (the password file's, else the option's).
+                try out.print("\tPQpass={x}", .{if (pass(conn)) |p| std.mem.span(p) else ""});
+                try out.writeByte('\n');
+            }
+        } else if (std.mem.eql(u8, cmd, "effective-params")) {
+            // As `effective`, through PQconnectStartParams: each line is
+            // `<expand_dbname>`, then `\t<keyword hex>=<value hex or ~>` per pair.
+            const path = args.next() orelse return usage();
+            const Conn = opaque {};
+            const start = lib.lookup(*const fn ([*:null]const ?[*:0]const u8, [*:null]const ?[*:0]const u8, c_int) callconv(.c) ?*Conn, "PQconnectStartParams") orelse return missing("PQconnectStartParams");
+            const status = lib.lookup(*const fn (?*Conn) callconv(.c) c_int, "PQstatus") orelse return missing("PQstatus");
+            const errmsg = lib.lookup(*const fn (?*Conn) callconv(.c) ?[*:0]const u8, "PQerrorMessage") orelse return missing("PQerrorMessage");
+            const info = lib.lookup(*const fn (?*Conn) callconv(.c) ?[*]ConninfoOption, "PQconninfo") orelse return missing("PQconninfo");
+            const finish = lib.lookup(*const fn (?*Conn) callconv(.c) void, "PQfinish") orelse return missing("PQfinish");
+            const free = lib.lookup(*const fn (?[*]ConninfoOption) callconv(.c) void, "PQconninfoFree") orelse return missing("PQconninfoFree");
+            const pass = lib.lookup(*const fn (?*Conn) callconv(.c) ?[*:0]const u8, "PQpass") orelse return missing("PQpass");
+            const data = try std.Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .limited(64 << 20));
+            defer init.gpa.free(data);
+            var arena: std.heap.ArenaAllocator = .init(init.gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const body = if (std.mem.endsWith(u8, data, "\n")) data[0 .. data.len - 1] else data;
+            var lines = std.mem.splitScalar(u8, body, '\n');
+            while (lines.next()) |line| {
+                var f = std.mem.splitScalar(u8, line, '\t');
+                const expand: c_int = if (std.mem.eql(u8, f.next().?, "1")) 1 else 0;
+                var kws: std.ArrayList(?[*:0]const u8) = .empty;
+                var vals: std.ArrayList(?[*:0]const u8) = .empty;
+                while (f.next()) |pair| {
+                    const eq = std.mem.indexOfScalar(u8, pair, '=').?;
+                    const k = try a.allocSentinel(u8, eq / 2, 0);
+                    _ = try std.fmt.hexToBytes(k, pair[0..eq]);
+                    try kws.append(a, k.ptr);
+                    const vh = pair[eq + 1 ..];
+                    if (std.mem.eql(u8, vh, "~")) {
+                        try vals.append(a, null);
+                    } else {
+                        const v = try a.allocSentinel(u8, vh.len / 2, 0);
+                        _ = try std.fmt.hexToBytes(v, vh);
+                        try vals.append(a, v.ptr);
+                    }
+                }
+                try kws.append(a, null);
+                try vals.append(a, null);
+                const conn = start(@ptrCast(kws.items.ptr), @ptrCast(vals.items.ptr), expand) orelse {
+                    try out.writeAll("ERR\n");
+                    continue;
+                };
+                defer finish(conn);
+                if (status(conn) == 1) {
+                    const msg = if (errmsg(conn)) |m| std.mem.span(m) else "";
+                    const attempt = std.mem.indexOf(u8, msg, "connection to server") != null or
+                        std.mem.indexOf(u8, msg, "could not translate host name") != null or
+                        std.mem.indexOf(u8, msg, "could not parse network address") != null or
+                        std.mem.indexOf(u8, msg, "GSSAPI encryption required") != null;
+                    if (!attempt) {
+                        try out.writeAll("ERR\n");
+                        continue;
+                    }
+                }
+                const o = info(conn) orelse {
+                    try out.writeAll("ERR\n");
+                    continue;
+                };
+                defer free(o);
+                try out.writeAll("OK");
+                var i: usize = 0;
+                while (o[i].keyword) |kw| : (i += 1) {
+                    const v = o[i].val orelse continue;
+                    try out.print("\t{s}={x}", .{ std.mem.span(kw), std.mem.span(v) });
+                }
                 try out.print("\tPQpass={x}", .{if (pass(conn)) |p| std.mem.span(p) else ""});
                 try out.writeByte('\n');
             }
@@ -437,6 +511,8 @@ const Lq = struct {
     pipelineSync: *const fn (?*PGconn) callconv(.c) c_int,
     sendPipelineSync: *const fn (?*PGconn) callconv(.c) c_int,
     sendFlushRequest: *const fn (?*PGconn) callconv(.c) c_int,
+    setSingleRowMode: *const fn (?*PGconn) callconv(.c) c_int,
+    setChunkedRowsMode: *const fn (?*PGconn, c_int) callconv(.c) c_int,
     flush: *const fn (?*PGconn) callconv(.c) c_int,
     pipelineStatus: *const fn (?*const PGconn) callconv(.c) c_int,
     resultErrorMessage: *const fn (?*const PGresult) callconv(.c) [*:0]const u8,
@@ -621,6 +697,8 @@ fn execScript(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, path: []cons
             .send_pipeline_sync => l.sendPipelineSync(conn),
             .flush_request => l.sendFlushRequest(conn),
             .flush => @intFromBool(l.flush(conn) == 0),
+            .single_row_mode => l.setSingleRowMode(conn),
+            .chunked_rows_mode => |n| l.setChunkedRowsMode(conn, n),
             .error_settings => |x| blk: {
                 _ = l.setErrorVerbosity(conn, x.verbosity);
                 _ = l.setErrorContextVisibility(conn, x.context);

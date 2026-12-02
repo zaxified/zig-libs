@@ -76,6 +76,7 @@ const x509 = @import("x509");
 const scram = @import("scram.zig");
 const gss = @import("gss.zig");
 const gssenc = @import("gssenc.zig");
+const bounded = @import("bounded.zig").bounded;
 /// The result machinery (`query.zig`); `pgq` because `Conn.query` is a method.
 const pgq = @import("query.zig");
 const message = @import("message.zig");
@@ -382,7 +383,8 @@ pub const Rows = struct {
                 } else try r.toEnd(); // leaves the COPY
                 return error.CopyNotSupported;
             },
-            .nonfatal_error, .pipeline_sync, .pipeline_aborted => {
+            // Partial results come only through libpq.setSingleRowMode / setChunkedRowsMode.
+            .nonfatal_error, .pipeline_sync, .pipeline_aborted, .single_tuple, .tuples_chunk => {
                 r.state = .failed;
                 r.c.desync();
                 return error.ProtocolViolation;
@@ -1004,7 +1006,7 @@ pub const Batch = struct {
                         c.desync();
                         return error.CopyNotSupported;
                     },
-                    .nonfatal_error => {
+                    .nonfatal_error, .single_tuple, .tuples_chunk => {
                         c.desync();
                         return error.ProtocolViolation;
                     },
@@ -3050,8 +3052,8 @@ pub const libpq = struct {
     /// PQsetClientEncoding: `SET client_encoding` through `exec`; 0 when the
     /// server accepted it, -1 when not (its error is in `errorMessage`).
     /// The encoding takes effect when the server reports it. "auto" is the
-    /// connection environment's locale codeset (UTF8, else SQL_ASCII), as
-    /// for the `client_encoding=auto` option. Unlike libpq, the name goes in
+    /// encoding of the connection environment's locale (`config.localeEncoding`),
+    /// as for the `client_encoding=auto` option. Unlike libpq, the name goes in
     /// as an escaped literal, so a name with a quote cannot add SQL.
     pub fn setClientEncoding(c: *Conn, name: []const u8) QueryError!i32 {
         const n = if (std.mem.eql(u8, name, "auto")) config.localeEncoding(&c.cfg.env) else name;
@@ -3491,6 +3493,24 @@ pub const libpq = struct {
     /// each command gives its result and a null; a sync point gives
     /// `.pipeline_sync` and no null; after an error every command up to the
     /// sync point gives `.pipeline_aborted`.
+    /// PQsetSingleRowMode: the rows of the query just sent come as one
+    /// result each (`.single_tuple`, one row), then the query's `.tuples_ok`
+    /// with its columns, its tag and no rows. Only right after `sendQuery`,
+    /// `sendQueryParams` or `sendQueryPrepared` (in a pipeline: while that
+    /// command's results are the next to come), before any of them arrived;
+    /// false otherwise. It holds for that command only.
+    pub fn setSingleRowMode(c: *Conn) bool {
+        return c.m.setPartial(1, true);
+    }
+
+    /// PQsetChunkedRowsMode: as `setSingleRowMode`, with up to `chunk_size`
+    /// rows in each result (`.tuples_chunk`; the last one may hold fewer);
+    /// false for a size below 1.
+    pub fn setChunkedRowsMode(c: *Conn, chunk_size: i32) bool {
+        if (chunk_size <= 0) return false;
+        return c.m.setPartial(@intCast(chunk_size), false);
+    }
+
     pub fn getResult(c: *Conn) QueryError!?pgq.Result {
         while (true) {
             try c.parseBuffered();
@@ -4942,56 +4962,6 @@ fn keepalive(stream: net.Stream, k: Config.Keepalives) error{KeepaliveRefused}!v
     }
 }
 
-fn BoundedResult(comptime func: anytype) type {
-    const eu = @typeInfo(@typeInfo(@TypeOf(func)).@"fn".return_type.?).error_union;
-    return (eu.error_set || error{ ConcurrencyUnavailable, Timeout })!eu.payload;
-}
-
-/// `func(args)` on a concurrent task, given until `deadline` (null: no
-/// bound), then canceled: std's `Io.Threaded` cannot put a timeout on a
-/// connect or a read ("TODO implement netConnectIpPosix with timeout"), but
-/// it can cancel the task blocked in one. The pattern is `http`'s
-/// `runBounded` (SPEC.md, Backlog: one shared helper). A success that lands
-/// in the cancelation window is still a success.
-fn bounded(io: std.Io, deadline: ?std.Io.Clock.Timestamp, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) BoundedResult(func) {
-    const Result = @typeInfo(@TypeOf(func)).@"fn".return_type.?;
-    const Ctx = struct {
-        io: std.Io,
-        args: std.meta.ArgsTuple(@TypeOf(func)),
-        result: Result = undefined,
-        /// 0 while the task runs, 1 once `result` is set; the futex word.
-        state: std.atomic.Value(u32) = .init(0),
-
-        fn run(ctx: *@This()) void {
-            ctx.result = @call(.auto, func, ctx.args);
-            ctx.state.store(1, .release);
-            ctx.io.futexWake(u32, &ctx.state.raw, 1);
-        }
-    };
-    const d = deadline orelse return @call(.auto, func, args);
-    var ctx: Ctx = .{ .io = io, .args = args };
-    var future = io.concurrent(Ctx.run, .{&ctx}) catch return error.ConcurrencyUnavailable;
-    var expired = false;
-    var canceled = false;
-    while (ctx.state.load(.acquire) == 0) {
-        if (d.durationFromNow(io).raw.nanoseconds <= 0) {
-            expired = true;
-            break;
-        }
-        io.futexWaitTimeout(u32, &ctx.state.raw, 0, .{ .deadline = d }) catch {
-            canceled = true;
-            break;
-        };
-    }
-    if (!expired and !canceled) {
-        future.await(io);
-        return ctx.result;
-    }
-    future.cancel(io);
-    if (ctx.result) |v| return v else |_| {}
-    return if (expired) error.Timeout else error.Canceled;
-}
-
 fn shuffle(io: std.Io, comptime T: type, items: []T) void {
     var seed: [8]u8 = undefined;
     io.random(&seed);
@@ -5116,6 +5086,8 @@ const fx = struct {
     const client_cert = @embedFile("testdata/tls/client.pem");
     const client_key = @embedFile("testdata/tls/client.key");
     const client_enc_key = @embedFile("testdata/tls/client.enc.key");
+    const client_legacy_aes = @embedFile("testdata/tls/client.legacy-aes.key");
+    const client_legacy_des3 = @embedFile("testdata/tls/client.legacy-des3.key");
     const server_key = @embedFile("testdata/tls/server.key");
     const ca_crl = @embedFile("testdata/tls/ca.crl");
 };
@@ -5153,6 +5125,9 @@ test "client certificate: libpq's files, modes, password and match" {
         .{ .info = "sslcert=/c sslkey=/k", .key = fx.server_key, .mode = private, .want = error.ClientKeyMismatch },
         .{ .info = "sslcert=/c sslkey=/k", .key = fx.client_enc_key, .mode = private, .want = error.ClientKeyPasswordRequired },
         .{ .info = "sslcert=/c sslkey=/k sslpassword=wrong", .key = fx.client_enc_key, .mode = private, .want = error.ClientKeyPasswordIncorrect },
+        // OpenSSL's legacy encryption (Proc-Type: 4,ENCRYPTED), as libpq reads it.
+        .{ .info = "sslcert=/c sslkey=/k", .key = fx.client_legacy_aes, .mode = private, .want = error.ClientKeyPasswordRequired },
+        .{ .info = "sslcert=/c sslkey=/k sslpassword=wrong", .key = fx.client_legacy_des3, .mode = private, .want = error.ClientKeyPasswordIncorrect },
         .{ .info = "sslcert=/c sslkey=/k", .key = "not a key", .mode = private, .want = error.ClientKeyInvalid },
         .{ .info = "sslcert=/c sslkey=/missing", .key = fx.client_key, .mode = private, .want = error.ClientKeyMissing },
         .{ .info = "sslcert=/c sslkey=engine:key", .key = fx.client_key, .mode = private, .want = error.SslEngineUnsupported },
@@ -5168,6 +5143,8 @@ test "client certificate: libpq's files, modes, password and match" {
     for ([_]struct { []const u8, []const u8, config.FileInfo }{
         .{ "", fx.client_key, .{ .regular = true, .mode = 0o640, .root_owned = true } },
         .{ "sslpassword=pw-zig-libs-key", fx.client_enc_key, private },
+        .{ "sslpassword=pw-zig-libs-key", fx.client_legacy_aes, private },
+        .{ "sslpassword=pw-zig-libs-key", fx.client_legacy_des3, private },
     }) |c| {
         const sc: config.Scripted = .{ .files = &.{ .{ "/c", fx.client_cert }, .{ "/k", c[1] } }, .infos = &.{.{ "/k", c[2] }} };
         var buf: [128]u8 = undefined;

@@ -16,6 +16,10 @@
 #     modules/pg/tools/gen_tls_fixtures.sh --crl   # only the CRLs and the
 #                                                  # encrypted client key, from
 #                                                  # the committed CA keys
+#     modules/pg/tools/gen_tls_fixtures.sh --pss   # only the RSASSA-PSS server
+#                                                  # certificate and its CA
+#     modules/pg/tools/gen_tls_fixtures.sh --legacy-keys  # only the client key in
+#                                                  # OpenSSL's legacy encryption
 set -euo pipefail
 
 out=modules/pg/src/testdata/tls
@@ -52,6 +56,44 @@ crls() {
     # `pw-zig-libs-key`, as `openssl pkcs8 -topk8` writes it.
     openssl pkcs8 -topk8 -v2 aes-256-cbc -in "$out/client.key" -passout pass:pw-zig-libs-key -out "$out/client.enc.key"
 }
+
+# A server certificate signed with RSASSA-PSS (SHA-384, MGF1-SHA-384) by an
+# RSA CA of its own: SCRAM-SHA-256-PLUS binds to it with SHA-384, the hash in
+# the signature's parameters (RFC 5929 §4.1 after RFC 4055 §3.1).
+pss() {
+    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$out/pssca.key" 2>/dev/null
+    openssl req -x509 -new -key "$out/pssca.key" -subj "/CN=pg test PSS CA" -days 36500 -sha384 \
+        -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:-1 \
+        -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+        -out "$out/pssca.pem"
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$out/server_pss.key" 2>/dev/null
+    openssl req -new -key "$out/server_pss.key" -subj "/CN=localhost" -out "$tmp/server_pss.csr"
+    printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n' >"$tmp/server_pss.ext"
+    openssl x509 -req -in "$tmp/server_pss.csr" -CA "$out/pssca.pem" -CAkey "$out/pssca.key" -CAcreateserial \
+        -days 36500 -sha384 -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:-1 \
+        -extfile "$tmp/server_pss.ext" -out "$out/server_pss.pem" 2>/dev/null
+    openssl x509 -in "$out/server_pss.pem" -outform DER -out "$out/server_pss.der"
+    rm -f "$out"/*.srl
+}
+
+# The client key in OpenSSL's legacy PEM encryption (`Proc-Type: 4,ENCRYPTED`,
+# `openssl ec -aes256` / `-des3`), as libpq reads it with sslpassword.
+legacy_keys() {
+    openssl ec -in "$out/client.key" -aes256 -passout pass:pw-zig-libs-key -out "$out/client.legacy-aes.key" 2>/dev/null
+    openssl ec -in "$out/client.key" -des3 -passout pass:pw-zig-libs-key -out "$out/client.legacy-des3.key" 2>/dev/null
+}
+
+if [[ "${1:-}" == "--legacy-keys" ]]; then
+    legacy_keys
+    echo "wrote the client key in legacy encryption to $out"
+    exit 0
+fi
+
+if [[ "${1:-}" == "--pss" ]]; then
+    pss
+    echo "wrote the RSASSA-PSS server certificate and its CA to $out"
+    exit 0
+fi
 
 if [[ "${1:-}" == "--crl" ]]; then
     crls
@@ -112,6 +154,8 @@ openssl x509 -req -in "$tmp/client.csr" -CA "$out/ca.pem" -CAkey "$out/ca.key" -
     -days $days -sha256 -extfile "$tmp/client.ext" -out "$out/client.pem" 2>/dev/null
 
 crls
+pss
+legacy_keys
 
 rm -f "$out"/*.srl
 echo "wrote $(ls "$out" | wc -l) files to $out"
