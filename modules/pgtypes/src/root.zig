@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: MIT
+
+//! PostgreSQL data types for `pg`: the binary and text wire forms of the
+//! built-in types, decoded into Zig values and encoded from them.
+//!
+//! Three layers (SPEC.md):
+//!
+//!   - codecs, one namespace per type (`scalar.int4`, `scalar.float8`, …), each
+//!     with `decodeBinary` / `decodeText` / `encodeBinary` / `formatText`: pure
+//!     functions over the bytes a column or parameter carries;
+//!   - `Value` and `decode(oid, format, bytes)`: the codec chosen by the
+//!     column's type OID at run time;
+//!   - (planned) mapping a row into a struct and binding Zig values as
+//!     parameters, over `pg`'s `Rows` and `Args`.
+//!
+//! The behaviour reference is the server of the pinned release
+//! (`pg.libpq_version`): every codec reads exactly what the server's binary
+//! receive function accepts and writes exactly the server's send and output
+//! forms, checked live by `tools/interop.zig`.
+
+const std = @import("std");
+
+pub const meta = .{
+    .doc = "PostgreSQL data types for `pg` (in development): binary and text codecs of the built-in types, checked live against the server",
+    .platform_note = "any",
+    .targets = .{.linux64},
+    .platform = .any,
+    .role = .codec,
+    .concurrency = .reentrant,
+    .model_after = "the PostgreSQL 19.0 server's send/receive and output functions, observed as a black box; API shape after pgx pgtype and rust-postgres postgres-types",
+    .deps = .{"pg"}, // pg: the wire Format, and (planned) Rows/Args for the row mapping
+};
+
+pub const scalar = @import("scalar.zig");
+pub const catalog = @import("gen/types.zig");
+/// The OID of each built-in type, by name (`oid.int4`, `oid._text`, …).
+pub const oid = catalog.oid;
+
+const value = @import("value.zig");
+pub const Value = value.Value;
+pub const Format = value.Format;
+pub const DecodeError = value.DecodeError;
+pub const decode = value.decode;
+pub const encodeBinary = value.encodeBinary;
+pub const formatText = value.formatText;
+pub const lookup = value.lookup;
+pub const isReg = value.isReg;
+
+/// Transcripts recorded from the live server, replayed with no server.
+const replay = @import("replay_test.zig");
+
+test {
+    _ = scalar;
+    _ = value;
+    _ = replay;
+}
