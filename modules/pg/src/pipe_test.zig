@@ -4390,3 +4390,72 @@ test "OAuth: the client secret reaches the hook; the first connection is closed 
     c.close();
     try testing.expectEqual(@as(usize, 2), p.closed);
 }
+
+// ── P2.5 mutation wave ───────────────────────────────────────────────────────
+
+/// A transport whose writer has no buffer the connection can see and keeps
+/// what it is given until flushed (as one that buffers below the `Writer`
+/// interface does): only a flush sends a request.
+const HeldWriter = struct {
+    p: *Pipe,
+    held: std.ArrayList(u8) = .empty,
+    flushes: usize = 0,
+    w: Writer = .{ .buffer = &.{}, .vtable = &.{ .drain = drain, .flush = flush } },
+
+    fn dialer(h: *HeldWriter) conn.Dialer {
+        return .{ .ctx = h, .dial = dial };
+    }
+
+    fn dial(ctx: ?*anyopaque, io: std.Io, target: conn.DialTarget, read_buffer: []u8, write_buffer: []u8) conn.DialError!conn.Transport {
+        const h: *HeldWriter = @ptrCast(@alignCast(ctx.?));
+        var t = try Pipe.dial(h.p, io, target, read_buffer, write_buffer);
+        t.writer = &h.w;
+        return t;
+    }
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const h: *HeldWriter = @fieldParentPtr("w", w);
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            h.held.appendSlice(h.p.gpa, d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| h.held.appendSlice(h.p.gpa, last) catch return error.WriteFailed;
+        return n + last.len * splat;
+    }
+
+    fn flush(w: *Writer) Writer.Error!void {
+        const h: *HeldWriter = @fieldParentPtr("w", w);
+        h.flushes += 1;
+        h.p.written.appendSlice(h.p.gpa, h.held.items) catch return error.WriteFailed;
+        h.held.clearRetainingCapacity();
+    }
+};
+
+test "a batch's queries before a sync point are flushed before their reply is read, also through a writer that shows no buffered bytes" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    // The query's reply (asked for by a Flush), then the sync point's.
+    var p: Pipe = .init(testing.allocator, trust_ok ++ parsed_bound ++ msg('n', "") ++ msg('C', "INSERT 0 1\x00") ++ ok_ready);
+    defer p.deinit();
+    var h: HeldWriter = .{ .p = &p };
+    defer h.held.deinit(testing.allocator);
+    var parsed = try conninfo.parse(testing.allocator, "host=127.0.0.1 user=u sslmode=disable");
+    defer parsed.deinit();
+    var r = try config.resolve(testing.allocator, &parsed, .none, null);
+    defer r.deinit();
+    const c = try tc.connect(testing.allocator, io, &r, .{ .dial = h.dialer() }, null);
+    defer c.close();
+    var b = try c.batch(.{});
+    try b.query("INSERT INTO t VALUES (1)", .{});
+    const item = (try b.next()).?;
+    try testing.expectEqualStrings("INSERT 0 1", item.complete.tag());
+    // The query and the Flush that asks for its reply reached the server
+    // before the reply was read: nothing is held back.
+    try testing.expectEqual(@as(usize, 0), h.held.items.len);
+    try testing.expect(std.mem.indexOf(u8, p.written.items, "INSERT INTO t VALUES (1)") != null);
+    try testing.expect(std.mem.endsWith(u8, p.written.items, "H\x00\x00\x00\x04"));
+    b.deinit();
+}

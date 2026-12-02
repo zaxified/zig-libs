@@ -1784,3 +1784,50 @@ test "fieldNumber: the empty name, quotes closing early, a quote in the name, lo
         try testing.expectEqual(@as(?usize, null), r.fieldNumber(&longer));
     }
 }
+
+test "Result.fromComplete: libpq's result of a command's tag alone" {
+    var r = try Result.fromComplete(gpa_t, .init("INSERT 0 3"));
+    defer r.deinit();
+    try testing.expectEqual(Status.command_ok, r.status);
+    try testing.expectEqualStrings("INSERT 0 3", r.command_status);
+    try testing.expectEqualStrings("3", r.commandTuples());
+    try testing.expectEqual(@as(usize, 0), r.ntuples);
+    try testing.expectEqual(@as(usize, 0), r.fields.len);
+}
+
+test "a machine streaming rows hands a command without a result set over as its tag, then the next result" {
+    var m: Machine = .{ .stream_rows = true };
+    defer m.deinit(gpa_t);
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .extended);
+    try m.feed(gpa_t, .bind_complete);
+    try m.feed(gpa_t, .no_data);
+    try m.feed(gpa_t, .{ .command_complete = "INSERT 0 1" });
+    const t = m.take(gpa_t);
+    try testing.expectEqualStrings("INSERT 0 1", t.complete.tag());
+    try testing.expectEqual(Take.need_input, m.take(gpa_t));
+    // A query with rows still ends in a built result (its columns, its count).
+    var m2: Machine = .{};
+    defer m2.deinit(gpa_t);
+    try m2.reserve(gpa_t);
+    m2.sent(gpa_t, .extended);
+    try m2.feed(gpa_t, .{ .command_complete = "UPDATE 2" });
+    var r = m2.take(gpa_t).result;
+    defer r.deinit();
+    try testing.expectEqualStrings("UPDATE 2", r.command_status);
+}
+
+test "a command's tag not taken before the connection is lost is gone with it" {
+    var m: Machine = .{ .stream_rows = true };
+    defer m.deinit(gpa_t);
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .extended);
+    try m.feed(gpa_t, .{ .command_complete = "INSERT 0 1" });
+    m.lost(gpa_t);
+    // The next command's error is its result, not the lost command's tag.
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .extended);
+    try m.feed(gpa_t, .{ .error_response = .{ .bytes = "SERROR\x00C42601\x00Mbad\x00\x00" } });
+    var r = try expectResult(&m, .fatal_error);
+    r.deinit();
+}

@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-11-30 · mutation 2026-12-02 (3383/3676, 293 eq) · src 4bddd539f15e66a3
+**Audit:** review 2026-11-30 · mutation 2026-12-02 (3425/3728, 303 eq) · src a16472608b48c6f4
 
 **Hardening:** fuzz 2026-12-01 (`pg-oauth-trace`, P2.4: the OAuth error result against std.json's reading, issuer identifiers from well-known URIs, the startup machine over damaged OAUTHBEARER exchanges — never in with OAuth asked for and no token sent —, the PQtrace formatter over random messages; 16,000,000 runs, 8 jobs, 30 s, clean; its one finding was the oracle's, a damaged reply reading as AuthenticationOk at once) · fuzz 2026-12-01 (`pg-escape`, P2.3: literals and identifiers decode back to their text and lex as one token, PQescapeStringConn's output with invalid characters never ends its string early, bytea round-trips, `interpolate` over SQL generated from tokens of known kind gives exactly the expected text, 10 encodings; 16,000,000 runs, 8 jobs, 14 s, clean) · fuzz 2026-12-01 (`pg-api`, the query API over an in-memory transport: `query`/`exec`/`simpleQuery`/`batch`, and since P2.1 `prepare` with the statement run and `cache_statement` miss + hit (800,000 runs, 47 s, clean after it found a DataRow answering a Describe and a failed prepare leaving its cursor open), rows read whole, in part (D3 drain) or collected, batches abandoned midway, generated reply streams damaged or with a well-formed row one column too wide; oracle: the genuine stream gives every operation its planned outcome, a broken connection answers every later call `ConnectionBroken`; 800,000 runs, 8 jobs, 54 s, clean; `pg-replies` 1,600,000 runs again after `stream_rows`, clean; planted mutants: a drain that stops at the first null and a missing row-width check, both found — each only after the harness gained what it lacked, an abandoned batch and a wide row) · fuzz 2026-11-30 (deterministic driver, PG_FUZZ: `pg-startup` 160,000 runs over the recorded cleartext, MD5 and SCRAM sessions, damaged — a SCRAM session gets in only with every authentication message intact; `pg-replies` 1,600,000 runs of generated reply streams for random commands, one at a time and pipelined, damaged or a message dropped — the genuine stream answers every command with its results; `pg-conninfo` 1,600,000 connection strings with damaged password and service files; `pg-message` 1,600,000 error texts; reach 100 %, every outcome label hit; 8 jobs, 37 s, clean. The first runs found the overflow of a server's absurd error position, also found by the sweep. Harness check by planted mutants: a skipped server-signature check, a sync popped by an error at the sync point, a frame length under 4, a DataRow of the wrong width, an abort that swallows the sync — all 5 found within 20,000 seeds, after two misses asked for an error at the sync point, a wrong-width row and a result-shape oracle) · ct 2026-11-30 (ctgrind: `scram` PBKDF2, keys, proof and the server-signature check with the password tainted, `md5` the MD5 response; in-file 0 for both, the proof, the MD5 response and the verdict declassified where they go on the wire or are the call's answer; found and fixed: the MD5 inner digest — password-equivalent — went through std's table hex; positive control: a branch on the verdict and std's hex add 1 and 2 contexts) · panic 2026-11-30 (independent sweep of every pub entry point: a server's position of 20+ digits overflowed the error cursor; malformed root certificates reached std's parser; an announced 1 GiB message was allocated from its header; endless ParameterStatus names, startup messages and unread NOTIFYs grew without bound, now capped (256 names, 10,000 startup messages, 65,536 NOTIFYs with the oldest dropped and counted); a password file was read once per host; a lookup with over 256 addresses deadlocked; a 65–82 kB message over TLS stalled `consumeInput`; a Bind over 2 GiB left a Parse half sent; caller-contract asserts → checked panics or totals (`Result.value` out of range is null, as PQgetvalue's NULL), a hand-made cancel token and a year-plus wait are checked)
 
@@ -1259,6 +1259,20 @@ the query API reads the tag alone (now `Take.complete`); a Bind written field by
 `std.Io.Writer`; a result's bytes shrunk by a reallocation. Instructions per pipeline operation
 fell by 41 %. The ratios moved by up to 40 % between runs until `benchkit` scaled a multiplexed
 cycle counter (see its changelog).
+
+**Delta mutation run (2026-12-02, P2.5, added to the card).** What the benchmark changed:
+`Take.complete` through the Machine (`feed`, `take`, the queue step after a result,
+`clearResults`) and every consumer of `pump`, `Result.fromComplete`, the flush skipped when
+nothing is pending (`writer`, `flush`, `outputPending`), TCP_NODELAY, the Bind written in one
+piece, `Builder.finish`'s early return and `ownedSlice`: 52 mutants by the main agent. First
+pass: 38 KILLED, 1 HANG, 13 SURVIVED. Tests added: `Result.fromComplete`; a streaming Machine's
+command tag and the result after it; a tag not taken before the connection is lost; a batch's
+queries before a sync point flushed through a transport writer that shows no buffered bytes
+(the one path where the reply loop's own flush is what sends them). Final: **42 killed, 10
+equivalent or unobservable, 0 open, of 52** (arms no stream can reach — `Rows.next` after a
+RowDescription, `prepare`, libpq's `getResult` never meet `Take.complete` —, an errdefer that
+drains first, cost-only flags and allocations; a TLS KeyUpdate answer and a failing
+`setsockopt` would need injection).
 
 **Review (2026-11-30, independent, logic security).** Eight classes, each with a verdict from the
 code: TLS downgrade and stripping, authentication policy, SCRAM, certificate verification,
