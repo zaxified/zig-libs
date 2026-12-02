@@ -1,0 +1,16 @@
+ldap — attribution
+
+This module is original work of the zig-libs authors (MIT), written from the
+text of these specifications:
+
+  - RFC 4511, Lightweight Directory Access Protocol (LDAP): The Protocol
+    (message formats, Bind, Search, Unbind, result codes, the BER
+    restrictions of section 5.1, Notice of Disconnection)
+  - RFC 4515, LDAP: String Representation of Search Filters
+  - ITU-T X.690, ASN.1 encoding rules: BER (definite lengths, INTEGER,
+    ENUMERATED, BOOLEAN, OCTET STRING)
+
+No code from OpenLDAP, ldap3, Go's go-ldap or any other implementation was
+used. Test vectors are byte strings derived by hand from the RFC ASN.1; a few
+were cross-read with the `openssl asn1parse` command line as an independent
+BER reader.
