@@ -39,6 +39,8 @@ pub const geometric = @import("geometric.zig");
 pub const time = @import("time.zig");
 /// Arrays, ranges and multiranges.
 pub const container = @import("container.zig");
+/// int2vector, oidvector, pg_snapshot.
+pub const system = @import("system.zig");
 pub const catalog = @import("gen/types.zig");
 /// The OID of each built-in type, by name (`oid.int4`, `oid._text`, …).
 pub const oid = catalog.oid;
@@ -76,6 +78,7 @@ test {
     _ = geometric;
     _ = time;
     _ = container;
+    _ = system;
     _ = @import("registry.zig");
     _ = map;
     _ = value;

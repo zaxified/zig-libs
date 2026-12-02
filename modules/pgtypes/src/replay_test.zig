@@ -60,6 +60,14 @@ fn loadRegistry() !pgtypes.Registry {
     return reg;
 }
 
+fn emptyVector(v: pgtypes.Value) bool {
+    return switch (v) {
+        .int2vector => |x| x.len == 0,
+        .oidvector => |x| x.len == 0,
+        else => false,
+    };
+}
+
 fn unhex(a: std.mem.Allocator, h: []const u8) ![]u8 {
     const out = try a.alloc(u8, h.len / 2);
     _ = try std.fmt.hexToBytes(out, h);
@@ -92,14 +100,20 @@ test "replay values: decode(binary) formats to the server's text and encodes to 
         const t = try std.fmt.parseInt(u32, f.next().?, 10);
         const text = try unhex(a, f.next().?);
         const bin = try unhex(a, f.next().?);
+        n += 1;
+        // No codec: the text passes through and formats back unchanged.
+        if (!reg.supports(t)) {
+            try testing.expectEqualStrings(text, try textOf(a, try reg.decode(a, t, .text, text)));
+            continue;
+        }
         const vb = try reg.decode(a, t, .binary, bin);
         try testing.expectEqualSlices(u8, bin, try binOf(a, vb));
-        n += 1;
         // reg*: an OID in binary, a name in text; money: the locale's text.
         if (!reg.textIsServers(t)) continue;
         try testing.expectEqualStrings(text, try textOf(a, vb));
-        // An anonymous record's text does not name its field types.
-        if (t == pgtypes.oid.record) continue;
+        // An anonymous record's text does not name its field types, anyarray's
+        // not its element type.
+        if (t == pgtypes.oid.record or t == pgtypes.oid.anyarray) continue;
         const vt = try reg.decode(a, t, .text, text);
         try testing.expectEqualSlices(u8, bin, try binOf(a, vt));
     }
@@ -124,7 +138,9 @@ test "replay receive: random bytes are accepted or refused as the server's recei
         n += 1;
         if (std.mem.eql(u8, theirs, "-")) {
             refused += 1;
-            if (reg.decode(a, t, .binary, bytes)) |_| {
+            if (reg.decode(a, t, .binary, bytes)) |v| {
+                // The server's send writes an empty vector its receive refuses.
+                if (emptyVector(v)) continue;
                 std.debug.print("accepted, the server refused: oid {d} {x}\n", .{ t, bytes });
                 return error.TestUnexpectedResult;
             } else |_| {}

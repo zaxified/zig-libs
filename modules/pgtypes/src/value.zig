@@ -12,6 +12,7 @@ const network = @import("network.zig");
 const geometric = @import("geometric.zig");
 const time = @import("time.zig");
 const container = @import("container.zig");
+const system = @import("system.zig");
 const Registry = @import("registry.zig").Registry;
 const catalog = @import("gen/types.zig");
 const oid = catalog.oid;
@@ -33,8 +34,9 @@ pub const Value = union(enum) {
     oid8: u64,
     float4: f32,
     float8: f64,
-    /// text, varchar, bpchar, name, refcursor, unknown; a reg* type in
-    /// text; an enum label.
+    /// text, varchar, bpchar, name, refcursor, unknown, cstring, void (empty);
+    /// a reg* type in text; an enum label; and in text format, any type
+    /// without a codec here (its text, as the server wrote it).
     text: []const u8,
     /// `"char"`.
     char: u8,
@@ -80,10 +82,14 @@ pub const Value = union(enum) {
     multirange: container.Multirange,
     /// A composite type's value or an anonymous row.
     record: container.Record,
+    int2vector: []const i16,
+    oidvector: []const u32,
+    /// pg_snapshot, txid_snapshot.
+    snapshot: system.Snapshot,
 };
 
 pub const DecodeError = scalar.Error || Allocator.Error || error{
-    /// No codec for this type OID (yet), or none in this format.
+    /// No codec for this type OID in binary (text reads as `.text`).
     UnsupportedType,
 };
 
@@ -120,9 +126,16 @@ pub fn textIsServersIn(reg: ?*const Registry, t: u32) bool {
 }
 
 /// An array type with the generic array form (int2vector and oidvector
-/// have their own text form).
+/// have their own text form; `_record` is an array of anonymous rows).
 fn isArray(ty: *const catalog.Type) bool {
+    if (ty.oid == oid._record) return true;
     return ty.category == 'A' and ty.elem != 0 and ty.oid != oid.int2vector and ty.oid != oid.oidvector;
+}
+
+/// anyarray and anycompatiblearray (pg_stats' value lists): an array whose
+/// element type only the binary form names.
+fn isAnyArray(t: u32) bool {
+    return t == oid.anyarray or t == oid.anycompatiblearray;
 }
 
 /// The subtypes of the built-in ranges, which this module orders.
@@ -133,14 +146,15 @@ fn isRangeSub(t: u32) bool {
     };
 }
 
-/// `decode` has a codec for this type (in binary; money has none in text,
-/// an anonymous record none in text either).
+/// `decode` has a codec for this type in binary (the format
+/// `resultFormats` asks for). In text, every type reads: a type without a
+/// codec as `.text`.
 pub fn supports(t: u32) bool {
     return supportsIn(null, t);
 }
 
 pub fn supportsIn(reg: ?*const Registry, t: u32) bool {
-    if (isReg(t) or scalarSupported(t)) return true;
+    if (isReg(t) or scalarSupported(t) or isAnyArray(t)) return true;
     if (reg) |r| if (r.get(t)) |u| return switch (u.kind) {
         .enumeration => true,
         .domain, .array => |x| supportsIn(reg, x),
@@ -170,13 +184,27 @@ fn orderableIn(reg: ?*const Registry, t: u32) bool {
 
 fn scalarSupported(t: u32) bool {
     return switch (t) {
-        oid.bool, oid.int2, oid.int4, oid.int8, oid.oid, oid.xid, oid.cid, oid.oid8, oid.xid8, oid.float4, oid.float8, oid.text, oid.varchar, oid.bpchar, oid.refcursor, oid.unknown, oid.record, oid.name, oid.char, oid.bytea, oid.uuid, oid.numeric, oid.money, oid.bit, oid.varbit, oid.json, oid.xml, oid.jsonb, oid.jsonpath, oid.pg_lsn, oid.tid, oid.inet, oid.cidr, oid.macaddr, oid.macaddr8, oid.point, oid.line, oid.lseg, oid.box, oid.path, oid.polygon, oid.circle, oid.date, oid.time, oid.timetz, oid.timestamp, oid.timestamptz, oid.interval => true,
+        oid.bool, oid.int2, oid.int4, oid.int8, oid.oid, oid.xid, oid.cid, oid.oid8, oid.xid8, oid.float4, oid.float8, oid.text, oid.varchar, oid.bpchar, oid.refcursor, oid.unknown, oid.cstring, oid.void, oid.record, oid.int2vector, oid.oidvector, oid.pg_snapshot, oid.txid_snapshot, oid.name, oid.char, oid.bytea, oid.uuid, oid.numeric, oid.money, oid.bit, oid.varbit, oid.json, oid.xml, oid.jsonb, oid.jsonpath, oid.pg_lsn, oid.tid, oid.inet, oid.cidr, oid.macaddr, oid.macaddr8, oid.point, oid.line, oid.lseg, oid.box, oid.path, oid.polygon, oid.circle, oid.date, oid.time, oid.timetz, oid.timestamp, oid.timestamptz, oid.interval => true,
         else => false,
     };
 }
 
 fn decodeContainer(gpa: Allocator, reg: ?*const Registry, t: u32, bin: bool, bytes: []const u8) DecodeError!Value {
-    if (!supportsIn(reg, t)) return error.UnsupportedType;
+    if (isAnyArray(t)) {
+        // Binary names the element type; text does not: its elements pass through.
+        if (!bin) return .{ .array = try container.decodeArrayText(gpa, reg, oid.unknown, bytes) };
+        if (bytes.len < 12) return error.InvalidBinary;
+        const elem = std.mem.readInt(u32, bytes[8..12], .big);
+        if (!supportsIn(reg, elem)) return error.UnsupportedType;
+        return .{ .array = try container.decodeArrayBinary(gpa, reg, elem, bytes) };
+    }
+    if (!supportsIn(reg, t)) {
+        if (bin) return error.UnsupportedType;
+        // Text without a codec: an array's elements pass through one by
+        // one, anything else whole.
+        if (lookup(t)) |ty| if (isArray(ty)) return .{ .array = try container.decodeArrayText(gpa, reg, ty.elem, bytes) };
+        return .{ .text = bytes };
+    }
     const ty = lookup(t).?;
     if (isArray(ty)) return .{ .array = if (bin) try container.decodeArrayBinary(gpa, reg, ty.elem, bytes) else try container.decodeArrayText(gpa, reg, ty.elem, bytes) };
     return switch (ty.kind) {
@@ -187,7 +215,15 @@ fn decodeContainer(gpa: Allocator, reg: ?*const Registry, t: u32, bin: bool, byt
 }
 
 fn decodeUser(gpa: Allocator, reg: *const Registry, u: *const Registry.UserType, bin: bool, bytes: []const u8) DecodeError!Value {
-    if (!supportsIn(reg, u.oid)) return error.UnsupportedType;
+    if (!supportsIn(reg, u.oid)) {
+        if (bin) return error.UnsupportedType;
+        // Text: a composite's or an array's parts pass through where they
+        // have no codec; a range this module cannot order passes whole.
+        switch (u.kind) {
+            .range, .multirange => return .{ .text = bytes },
+            else => {},
+        }
+    }
     const fmt: Format = if (bin) .binary else .text;
     return switch (u.kind) {
         .enumeration => |labels| for (labels) |l| {
@@ -225,15 +261,20 @@ pub fn decodeIn(gpa: Allocator, reg: ?*const Registry, type_oid: u32, format: Fo
         oid.oid8, oid.xid8 => .{ .oid8 = if (bin) try scalar.oid8.decodeBinary(bytes) else try scalar.oid8.decodeText(bytes) },
         oid.float4 => .{ .float4 = if (bin) try scalar.float4.decodeBinary(bytes) else try scalar.float4.decodeText(bytes) },
         oid.float8 => .{ .float8 = if (bin) try scalar.float8.decodeBinary(bytes) else try scalar.float8.decodeText(bytes) },
-        oid.text, oid.varchar, oid.bpchar, oid.refcursor, oid.unknown => .{ .text = bytes },
+        oid.text, oid.varchar, oid.bpchar, oid.refcursor, oid.unknown, oid.cstring, oid.void => .{ .text = bytes },
         // An anonymous row names its field types in binary only.
-        oid.record => if (bin) .{ .record = try container.decodeRecordBinary(gpa, reg, oid.record, null, bytes) } else error.UnsupportedType,
+        oid.record => if (bin) .{ .record = try container.decodeRecordBinary(gpa, reg, oid.record, null, bytes) } else .{ .text = bytes },
+        oid.int2vector => .{ .int2vector = if (bin) try system.int2vector.decodeBinary(gpa, bytes) else try system.int2vector.decodeText(gpa, bytes) },
+        oid.oidvector => .{ .oidvector = if (bin) try system.oidvector.decodeBinary(gpa, bytes) else try system.oidvector.decodeText(gpa, bytes) },
+        oid.pg_snapshot => .{ .snapshot = if (bin) try system.snapshot.decodeBinary(gpa, bytes) else try system.snapshot.decodeText(gpa, bytes) },
+        oid.txid_snapshot => .{ .snapshot = if (bin) try system.txid_snapshot.decodeBinary(gpa, bytes) else try system.snapshot.decodeText(gpa, bytes) },
         oid.name => .{ .text = if (bin) try scalar.name.decodeBinary(bytes) else try scalar.name.decodeText(bytes) },
         oid.char => .{ .char = if (bin) try scalar.char.decodeBinary(bytes) else try scalar.char.decodeText(bytes) },
         oid.bytea => .{ .bytea = if (bin) try scalar.bytea.decodeBinary(bytes) else try scalar.bytea.decodeText(gpa, bytes) },
         oid.uuid => .{ .uuid = if (bin) try scalar.uuid.decodeBinary(bytes) else try scalar.uuid.decodeText(bytes) },
         oid.numeric => .{ .numeric = if (bin) try numeric.numeric.decodeBinary(bytes) else try numeric.numeric.decodeText(gpa, bytes) },
-        oid.money => if (bin) .{ .money = try numeric.money.decodeBinary(bytes) } else error.UnsupportedType,
+        // money's text is the locale's: passed through.
+        oid.money => if (bin) .{ .money = try numeric.money.decodeBinary(bytes) } else .{ .text = bytes },
         oid.bit, oid.varbit => .{ .bits = if (bin) try scalar.bits.decodeBinary(bytes) else try scalar.bits.decodeText(gpa, bytes) },
         oid.json, oid.xml => .{ .text = bytes },
         oid.jsonb => .{ .jsonb = if (bin) try scalar.versioned_text.decodeBinary(bytes) else bytes },
@@ -301,6 +342,9 @@ pub fn encodeBinary(w: *Writer, v: Value) Writer.Error!void {
         .range => |x| try container.encodeRangeBinary(w, x),
         .multirange => |x| try container.encodeMultirangeBinary(w, x),
         .record => |x| try container.encodeRecordBinary(w, x),
+        .int2vector => |x| try system.int2vector.encodeBinary(w, x),
+        .oidvector => |x| try system.oidvector.encodeBinary(w, x),
+        .snapshot => |x| try system.snapshot.encodeBinary(w, x),
     }
 }
 
@@ -345,6 +389,9 @@ pub fn formatText(w: *Writer, v: Value) Writer.Error!void {
         .range => |x| try container.formatRangeText(w, x),
         .multirange => |x| try container.formatMultirangeText(w, x),
         .record => |x| try container.formatRecordText(w, x),
+        .int2vector => |x| try system.int2vector.formatText(w, x),
+        .oidvector => |x| try system.oidvector.formatText(w, x),
+        .snapshot => |x| try system.snapshot.formatText(w, x),
     }
 }
 
@@ -389,5 +436,20 @@ test "supports: agrees with decode over the whole catalog" {
         try testing.expectEqual(!supports(t.oid), unsupported);
     }
     try testing.expect(supports(oid._int4) and supports(oid.int4range) and supports(oid.nummultirange) and supports(oid._tstzrange));
-    try testing.expect(!supports(oid.int2vector) and !supports(oid._tsvector));
+    try testing.expect(supports(oid.int2vector) and supports(oid.pg_snapshot) and supports(oid.anyarray));
+    try testing.expect(!supports(oid.tsvector) and !supports(oid._tsvector) and supports(oid.money));
+}
+
+test "decode: text reads for every catalog type; binary only where supported" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for (catalog.types) |t| {
+        // Not UnsupportedType: the text passes through when there is no codec.
+        if (decode(arena.allocator(), t.oid, .text, "x")) |_| {} else |e| try testing.expect(e != error.UnsupportedType);
+    }
+    try testing.expectEqualStrings("'a' 'b'", (try decode(arena.allocator(), oid.tsvector, .text, "'a' 'b'")).text);
+    const tv = try decode(arena.allocator(), oid._tsvector, .text, "{\"'a' 'b'\",'c'}");
+    try testing.expectEqualStrings("'c'", tv.array.items[1].?.text);
+    try testing.expectError(error.UnsupportedType, decode(arena.allocator(), oid.tsvector, .binary, "\x00\x00\x00\x00"));
+    try testing.expectEqualStrings("(1,x)", (try decode(arena.allocator(), 99999, .text, "(1,x)")).text);
 }

@@ -122,11 +122,13 @@ pub fn decodeArrayBinary(gpa: Allocator, reg: ?*const Registry, elem: u32, b: []
 }
 
 /// The server holds the element type an array names (and the type a record
-/// field names) to the expected one only when that is a built-in type; any
-/// OID passes for a user-defined one (observed: arrays and composite fields
-/// of enums, domains, composites, ranges, an information_schema domain).
+/// field names) to the expected one only when that has an OID below 10000,
+/// the hand-assigned ones every database shares; any OID passes for a type
+/// above (observed: pg_class 83 checked; pg_am's row type 10015, an
+/// information_schema domain 13348, user enums, domains, composites and
+/// ranges not).
 fn checksOid(expected: u32) bool {
-    return value.lookup(expected) != null;
+    return expected < 10000;
 }
 
 /// The server's limit on the number of array elements (MaxArraySize).

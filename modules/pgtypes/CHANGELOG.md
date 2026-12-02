@@ -5,6 +5,17 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — P3.f: every catalog type is accounted for (SPEC.md coverage ledger). New codecs
+  (`system.zig`): int2vector, oidvector, pg_snapshot and txid_snapshot; void, cstring, `_record`,
+  and anyarray/anycompatiblearray (binary, the element type from the data). In text, a type without
+  a codec now decodes as `.text` (an array of such as an array of `.text`) instead of
+  `UnsupportedType`: tsvector, tsquery, aclitem, the planner/statistics types, extension types,
+  money and an anonymous record's text. `resultFormats` asks text for anyarray. The element/field
+  OID rule is refined to OID < 10000 (pg_class checked, catalog row types such as pg_am not).
+  Oracle: 448 values and 2480 receive inputs, 0 differ; it found that the server's receive refuses
+  the empty int2vector/oidvector its send writes, and that txid_snapshot's binary input is laxer than
+  pg_snapshot's.
+
 - **2026-12-02** — P3.e: the mapping layer (`map.zig`): `scan` a row into a struct by column name,
   `as` one value into a Zig type (integers by range, floats without loss, strings, uuid, Zig enums,
   slices, composites into structs, numeric into `decimal.Decimal`/`BigDecimal`, dates and

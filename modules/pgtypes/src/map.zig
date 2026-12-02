@@ -386,6 +386,9 @@ fn valueOid(v: Value) u32 {
             if (t.kind == 'm' and t.sub == m.range) break t.oid;
         } else 0,
         .record => |r| r.type,
+        .int2vector => oid.int2vector,
+        .oidvector => oid.oidvector,
+        .snapshot => oid.pg_snapshot,
     };
 }
 
@@ -500,7 +503,8 @@ fn elemOid(comptime E: type) u32 {
 /// known (`Statement.columns()`).
 pub fn resultFormats(gpa: Allocator, reg: ?*const Registry, columns: []const pg.query.Field) Allocator.Error![]Format {
     const out = try gpa.alloc(Format, columns.len);
-    for (out, columns) |*f, c| f.* = if (value.supportsIn(reg, c.type_oid)) .binary else .text;
+    // anyarray: its element type may lack a codec, known only from the data.
+    for (out, columns) |*f, c| f.* = if (value.supportsIn(reg, c.type_oid) and c.type_oid != oid.anyarray and c.type_oid != oid.anycompatiblearray) .binary else .text;
     return out;
 }
 
