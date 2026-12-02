@@ -490,6 +490,33 @@ fn skipValue(sc: *std.json.Scanner, d: *Diagnostic, ctx: []const u8) Error!void 
     }
 }
 
+test "isHttps: the scheme, case aside; nothing shorter than it" {
+    try std.testing.expect(isHttps("https://"));
+    try std.testing.expect(isHttps("HTTPS://h"));
+    try std.testing.expect(!isHttps("https:/"));
+    try std.testing.expect(!isHttps("http"));
+    try std.testing.expect(!isHttps(""));
+    try std.testing.expect(!isHttps("http://h"));
+}
+
+test "clampCeil and clampFloor: libpq's interval and expires_in bounds" {
+    try std.testing.expectEqual(@as(i32, 1), clampCeil(std.math.nan(f64)));
+    try std.testing.expectEqual(@as(i32, 1), clampCeil(0));
+    try std.testing.expectEqual(@as(i32, 1), clampCeil(-7));
+    try std.testing.expectEqual(@as(i32, 3), clampCeil(2.1));
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), clampCeil(1e12));
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), clampCeil(2147483646.5));
+    try std.testing.expectEqual(@as(i32, 2147483646), clampCeil(2147483645.5));
+    try std.testing.expectEqual(@as(i32, 2), clampFloor(2.9));
+    try std.testing.expectEqual(@as(i32, -3), clampFloor(-2.1));
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), clampFloor(1e12));
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), clampFloor(2147483647.9));
+    try std.testing.expectEqual(@as(i32, std.math.minInt(i32)), clampFloor(-1e12));
+    try std.testing.expectEqual(@as(i32, std.math.minInt(i32)), clampFloor(-2147483648.0));
+    try std.testing.expectEqual(@as(i32, std.math.minInt(i32) + 1), clampFloor(-2147483647.0));
+    try std.testing.expectEqual(@as(i32, std.math.minInt(i32)), clampFloor(std.math.nan(f64)));
+}
+
 test {
     _ = @import("flow_test.zig");
 }

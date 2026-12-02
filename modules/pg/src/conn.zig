@@ -4584,7 +4584,7 @@ fn gssEstablish(c: *Conn, cfg: *const Config, hi: usize) Error!void {
         };
     };
     const tls_r, const tls_w, _ = c.tlsBuffers();
-    c.gss_stream = undefined;
+    c.gss_stream = @as(gssenc.Stream, undefined); // a non-null optional with its payload to be initialized; a bare `undefined` leaves the null flag undefined too
     c.gss_stream.?.init(c.gpa, ctx, c.transport.?.reader, c.transport.?.writer, tls_r, tls_w);
 }
 

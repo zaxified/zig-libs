@@ -183,14 +183,18 @@ test "map: non-ASCII spaces become SPACE, B.1 goes, the rest is kept" {
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("a b c d\u{2168}", got);
     try testing.expectError(error.InvalidUtf8, map(testing.allocator, "a\xffb"));
+    // The result is shorter than the input; when it cannot be shrunk in place, the copy's
+    // allocation failing frees the buffer.
+    var fa: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, map(fa.allocator(), "a\u{00A0}b\u{FEFF}"));
 }
 
 test "check: prohibited output, unassigned code points, the bidi rule" {
     try check("plain ascii", .{});
     // Every C table, one member each: C.2.1 DEL, C.2.2 U+0085, C.3 private use,
-    // C.4 non-character, C.5 surrogate (not encodable: skipped), C.6 U+FFF9,
-    // C.7 U+2FF0, C.8 U+200E, C.9 U+E0001, C.1.2 U+00A0.
-    for ([_][]const u8{ "\x7f", "\u{0085}", "\u{E000}", "\u{FDD0}", "\u{FFF9}", "\u{2FF0}", "\u{200E}", "\u{E0001}", "\u{00A0}" }) |s| {
+    // C.4 non-character, C.5 surrogate (not encodable: skipped), C.6 U+FFFD (U+FFF9 is
+    // in C.2.2 too), C.7 U+2FF0, C.8 U+200E, C.9 U+E0001, C.1.2 U+00A0.
+    for ([_][]const u8{ "\x7f", "\u{0085}", "\u{E000}", "\u{FDD0}", "\u{FFFD}", "\u{2FF0}", "\u{200E}", "\u{E0001}", "\u{00A0}" }) |s| {
         try testing.expectError(error.Prohibited, check(s, .{}));
     }
     // U+0221 was unassigned in Unicode 3.2: refused in a stored string only.
@@ -203,6 +207,13 @@ test "check: prohibited output, unassigned code points, the bidi rule" {
     try testing.expectError(error.Prohibited, check("1\u{05D0}", .{}));
     try testing.expectError(error.Prohibited, check("\u{05D0}a\u{05D1}", .{}));
     try testing.expectError(error.InvalidUtf8, check("\xc3", .{}));
+}
+
+test "saslprep: a code point unassigned in Unicode 3.2 is refused unless the options allow it" {
+    try testing.expectError(error.Unassigned, saslprep(testing.allocator, "a\u{0221}", .{}));
+    const got = try saslprep(testing.allocator, "a\u{0221}", .{ .unassigned = .allow });
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("a\u{0221}", got);
 }
 
 test "inTable: the ends of a range and the gaps between" {
@@ -221,6 +232,10 @@ test "inTable: the ends of a range and the gaps between" {
 
 test "saslprep: a cap on the output, and memory running out" {
     try testing.expectError(error.TooLarge, saslprep(testing.allocator, "\u{FDFA}", .{ .max_output = 8 }));
+    // U+FDFA's NFKC form is 33 bytes: a cap of 33 takes it, 32 does not.
+    const fit = try saslprep(testing.allocator, "\u{FDFA}", .{ .max_output = 33 });
+    testing.allocator.free(fit);
+    try testing.expectError(error.TooLarge, saslprep(testing.allocator, "\u{FDFA}", .{ .max_output = 32 }));
     var fa: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 1 });
     try testing.expectError(error.OutOfMemory, saslprep(fa.allocator(), "abc", .{}));
 }
