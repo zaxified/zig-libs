@@ -51,11 +51,18 @@ fn runChild(comptime body: fn () void, buf: []u8) !Child {
     return .{ .died = linux.W.IFSIGNALED(status), .len = if (linux.errno(n) == .SUCCESS) n else 0 };
 }
 
-fn expectPanicMessage(comptime body: fn () void, needle: []const u8) !void {
+pub fn expectPanicMessage(comptime body: fn () void, needle: []const u8) !void {
     var buf: [8192]u8 = undefined;
     const c = try runChild(body, &buf);
     try testing.expect(c.died);
     try testing.expect(std.mem.find(u8, buf[0..c.len], needle) != null);
+}
+
+/// The child ends normally: no panic, no signal.
+pub fn expectNoPanic(comptime body: fn () void) !void {
+    var buf: [8192]u8 = undefined;
+    const c = try runChild(body, &buf);
+    try testing.expect(!c.died);
 }
 
 /// `v` in binary or in text, into a writer that keeps nothing.
@@ -75,7 +82,7 @@ const odd_raw = "pgtypes: Numeric.raw of an odd length";
 const short_bits = "pgtypes: Bits.bytes shorter than ceil(len/8)";
 const bad_time = "pgtypes: a time outside 00:00..24:00";
 const bad_timetz = "pgtypes: a timetz outside 00:00..24:00";
-const bad_zone = "pgtypes: a timetz zone past +-15:59:59";
+const bad_zone = "pgtypes: a timetz zone past +-15:59";
 
 const short_items = [_]?Value{ .{ .int4 = 1 }, .{ .int4 = 2 } };
 const short_array: Value = .{ .array = .{ .elem = oid.int4, .dims = &.{.{ .len = 3, .lower = 1 }}, .items = &short_items } };

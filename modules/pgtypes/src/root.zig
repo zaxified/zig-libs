@@ -98,4 +98,6 @@ test {
     _ = @import("codec_test.zig");
     _ = @import("container_test.zig");
     _ = @import("sweep_test.zig");
+    _ = @import("textsearch_test.zig");
+    _ = @import("extension_test.zig");
 }

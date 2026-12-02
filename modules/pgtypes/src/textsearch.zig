@@ -16,9 +16,12 @@
 //! byte order, each once (a repeated word's positions joined); positions
 //! ascending, each once (the heavier weight kept), at most the first 256; a
 //! position past 16383 is 16383, 0 is refused. The server's binary input
-//! only sorts the lexemes (stably: a repeated word stays, in its order),
-//! wants each lexeme's positions strictly ascending and takes position 0;
-//! such a value's text is not what text input makes of it.
+//! only sorts the lexemes (a repeated word stays), wants each lexeme's
+//! positions strictly ascending and takes position 0; such a value's text is
+//! not what text input makes of it. The copies of a repeated word keep their
+//! input order here; the server's sort is not stable and leaves them in an
+//! order of its own from about a dozen lexemes on (observed): reproducing it
+//! would mean copying its sort. The server never sends such a value.
 //!
 //! tsquery binary: the item count (i32), then the items in prefix order,
 //! an operator's right operand before its left one: an operand is 1, its
@@ -159,7 +162,8 @@ pub const tsvector = struct {
             lx.* = .{ .word = word, .positions = ps };
         }
         if (i != b.len) return error.InvalidBinary;
-        // Stable: a repeated word keeps its order (the server's, observed).
+        // Stable: a repeated word keeps its input order (the server's own order
+        // for small inputs; past them its unstable sort differs, see the header).
         std.mem.sort(Lexeme, lexemes, {}, lexLess);
         return .{ .lexemes = lexemes };
     }
@@ -240,8 +244,10 @@ pub const tsvector = struct {
                 i += 1;
                 while (true) {
                     if (i == s.len or !std.ascii.isDigit(s[i])) return error.InvalidText;
-                    // The number wraps as a C int (past 2^63-1 it saturates
-                    // first): what is not positive is refused.
+                    // The number saturates at 2^63-1, then is taken as a C
+                    // int (its low 32 bits): a positive one past 16383 is
+                    // 16383, any other keeps its low 14 bits (2^31+1 is 1,
+                    // 2^32-1 is 16383); a position of 0 is refused (observed).
                     var v: i64 = 0;
                     var sat = false;
                     while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) {
@@ -254,8 +260,9 @@ pub const tsvector = struct {
                         } else v = a[0];
                     }
                     const p: i32 = @truncate(v);
-                    if (p <= 0) return error.InvalidText;
-                    var pos: Position = .{ .pos = @intCast(@min(p, max_position)) };
+                    const low: u14 = if (p > max_position) max_position else @truncate(@as(u32, @bitCast(p)));
+                    if (low == 0) return error.InvalidText;
+                    var pos: Position = .{ .pos = low };
                     if (i < s.len) if (weightOf(s[i])) |wt| {
                         pos.weight = wt;
                         i += 1;
@@ -813,9 +820,9 @@ test "tsvector: text input normalised as the server does (observed)" {
     };
     for (cases) |c| try testing.expectEqualStrings(c[1], try vecText(a, c[0]));
     for ([_][]const u8{
-        "''",        "a:1A,", "a:",      "a\\",    "a:b",                    "ab:c:1", "a:1x",  "a:1, 2", "'a':1'b'",
-        "a:0",       "'a''",  "a:1AB",   "a:*",    "a:+1",                   "a:1A2B", "a:1AA", "a:1Ab",  "a:2147483648",
-        "a:1A23C,5", "a:1,b", "a:1A,,2", "a:1A:2", "a:18446744073709551617", "a\x00b",
+        "''",        "a:1A,", "a:",      "a\\",    "a:b",    "ab:c:1", "a:1x",  "a:1, 2", "'a':1'b'",
+        "a:0",       "'a''",  "a:1AB",   "a:*",    "a:+1",   "a:1A2B", "a:1AA", "a:1Ab",  "a:2147483648",
+        "a:1A23C,5", "a:1,b", "a:1A,,2", "a:1A:2", "a\x00b",
     }) |bad| {
         if (tsvector.decodeText(a, bad)) |v| {
             std.debug.print("accepted {s}: {any}\n", .{ bad, v });

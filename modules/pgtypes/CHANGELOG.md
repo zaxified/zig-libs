@@ -9,7 +9,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   value breaking decode's guarantees is a checked panic with a message in every build: an array's
   items not filling its dimensions (was an out-of-bounds read in text, malformed bytes in binary)
   or more than 6 of them, a numeric digit past 9999 (was `unreachable`) or an odd `raw`,
-  `Bits.bytes` shorter than its length, a time/timetz outside a day or a zone past ±15:59:59,
+  `Bits.bytes` shorter than its length, a time/timetz outside a day or a zone past ±15:59,
   any wire length or count past 2^31-1 (`scalar.wireLen`). `bind` of an integer wider than 128
   bits as numeric (was a 48-byte buffer, `unreachable`); `time.toUnixMicros` null past i64. The
   map fuzz harness gains a caller codec (bytes handed over and written back unchanged).

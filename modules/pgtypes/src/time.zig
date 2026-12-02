@@ -342,7 +342,7 @@ pub const timetz = struct {
 
     pub fn formatText(w: *Writer, v: TimeTz) Writer.Error!void {
         if (v.micros < 0 or v.micros > usecs_per_day) @panic("pgtypes: a timetz outside 00:00..24:00");
-        if (v.zone < -tz_limit or v.zone > tz_limit) @panic("pgtypes: a timetz zone past +-15:59:59");
+        if (v.zone < -tz_limit or v.zone > tz_limit) @panic("pgtypes: a timetz zone past +-15:59");
         try writeClock(w, @intCast(v.micros));
         try writeOffset(w, -v.zone);
     }
