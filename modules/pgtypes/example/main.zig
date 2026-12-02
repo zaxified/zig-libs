@@ -66,6 +66,25 @@ pub fn main() !void {
 
     // What the server's receive function refuses is refused: int4 is exactly 4 bytes.
     must(pgtypes.decode(a, pgtypes.oid.int4, .binary, &.{ 0, 0, 1 }) == error.InvalidBinary, @src());
+    // An array: lower bounds and NULLs as the server writes them.
+    const arr = try pgtypes.decode(a, pgtypes.oid._int4, .text, "[0:2]={1,NULL,3}");
+    must(arr.array.dims[0].lower == 0 and arr.array.items[1] == null, @src());
+
+    // A user-defined type: its OID comes from the server's catalog
+    // (`Registry.load` over a connection); here it is added by hand.
+    var reg: pgtypes.Registry = .init(da.allocator());
+    defer reg.deinit();
+    const mood: u32 = 16385;
+    try reg.add(.{ .oid = mood, .name = "mood", .kind = .{ .enumeration = &.{ "sad", "ok", "happy" } } });
+    try reg.add(.{ .oid = 16397, .name = "comp", .kind = .{ .composite = &.{
+        .{ .name = "a", .type = pgtypes.oid.int4 },
+        .{ .name = "d", .type = mood },
+    } } });
+    const rec = try reg.decode(a, 16397, .text, "(7,happy)");
+    must(rec.record.fields[0].value.?.int4 == 7, @src());
+    must(std.mem.eql(u8, rec.record.fields[1].value.?.text, "happy"), @src());
+    must(reg.decode(a, mood, .text, "angry") == error.InvalidText, @src()); // not a label of the type
+
     // A type without a codec yet.
     must(pgtypes.decode(a, pgtypes.oid.tsvector, .binary, "") == error.UnsupportedType, @src());
     std.debug.print("pgtypes example: ok\n", .{});

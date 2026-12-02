@@ -12,6 +12,7 @@ const network = @import("network.zig");
 const geometric = @import("geometric.zig");
 const time = @import("time.zig");
 const container = @import("container.zig");
+const Registry = @import("registry.zig").Registry;
 const catalog = @import("gen/types.zig");
 const oid = catalog.oid;
 
@@ -32,7 +33,8 @@ pub const Value = union(enum) {
     oid8: u64,
     float4: f32,
     float8: f64,
-    /// text, varchar, bpchar, name, refcursor; a reg* type in text.
+    /// text, varchar, bpchar, name, refcursor, unknown; a reg* type in
+    /// text; an enum label.
     text: []const u8,
     /// `"char"`.
     char: u8,
@@ -76,6 +78,8 @@ pub const Value = union(enum) {
     range: container.Range,
     /// The multiranges of those.
     multirange: container.Multirange,
+    /// A composite type's value or an anonymous row.
+    record: container.Record,
 };
 
 pub const DecodeError = scalar.Error || Allocator.Error || error{
@@ -97,9 +101,21 @@ pub fn isReg(t: u32) bool {
 /// alone: the reg* types (a name from the catalog) and money (the locale).
 /// `formatText` of such a value is a stable rendering, not the server's.
 pub fn textIsServers(t: u32) bool {
+    return textIsServersIn(null, t);
+}
+
+pub fn textIsServersIn(reg: ?*const Registry, t: u32) bool {
     if (isReg(t) or t == oid.money) return false;
+    if (reg) |r| if (r.get(t)) |u| return switch (u.kind) {
+        .enumeration => true,
+        .domain, .array, .multirange => |x| textIsServersIn(reg, x),
+        .range => |x| textIsServersIn(reg, x.sub),
+        .composite => |attrs| for (attrs) |at| {
+            if (!textIsServersIn(reg, at.type)) break false;
+        } else true,
+    };
     const ty = lookup(t) orelse return true;
-    if (isArray(ty)) return textIsServers(ty.elem);
+    if (isArray(ty)) return textIsServersIn(reg, ty.elem);
     return true;
 }
 
@@ -117,11 +133,25 @@ fn isRangeSub(t: u32) bool {
     };
 }
 
-/// `decode` has a codec for this type (in binary; money has none in text).
+/// `decode` has a codec for this type (in binary; money has none in text,
+/// an anonymous record none in text either).
 pub fn supports(t: u32) bool {
+    return supportsIn(null, t);
+}
+
+pub fn supportsIn(reg: ?*const Registry, t: u32) bool {
     if (isReg(t) or scalarSupported(t)) return true;
+    if (reg) |r| if (r.get(t)) |u| return switch (u.kind) {
+        .enumeration => true,
+        .domain, .array => |x| supportsIn(reg, x),
+        .range => container.rangeInfo(reg, t) != null and orderableIn(reg, u.kind.range.sub),
+        .multirange => |x| supportsIn(reg, x),
+        .composite => |attrs| for (attrs) |at| {
+            if (!supportsIn(reg, at.type)) break false;
+        } else true,
+    };
     const ty = lookup(t) orelse return false;
-    if (isArray(ty)) return supports(ty.elem);
+    if (isArray(ty)) return supportsIn(reg, ty.elem);
     return switch (ty.kind) {
         'r' => isRangeSub(ty.sub),
         'm' => if (lookup(ty.sub)) |r| isRangeSub(r.sub) else false,
@@ -129,30 +159,62 @@ pub fn supports(t: u32) bool {
     };
 }
 
+/// A range subtype this module orders (a domain counts as its base type).
+fn orderableIn(reg: ?*const Registry, t: u32) bool {
+    if (reg) |r| if (r.get(t)) |u| return switch (u.kind) {
+        .domain => |b| orderableIn(reg, b),
+        else => false,
+    };
+    return container.orderable(t);
+}
+
 fn scalarSupported(t: u32) bool {
     return switch (t) {
-        oid.bool, oid.int2, oid.int4, oid.int8, oid.oid, oid.xid, oid.cid, oid.oid8, oid.xid8, oid.float4, oid.float8, oid.text, oid.varchar, oid.bpchar, oid.refcursor, oid.name, oid.char, oid.bytea, oid.uuid, oid.numeric, oid.money, oid.bit, oid.varbit, oid.json, oid.xml, oid.jsonb, oid.jsonpath, oid.pg_lsn, oid.tid, oid.inet, oid.cidr, oid.macaddr, oid.macaddr8, oid.point, oid.line, oid.lseg, oid.box, oid.path, oid.polygon, oid.circle, oid.date, oid.time, oid.timetz, oid.timestamp, oid.timestamptz, oid.interval => true,
+        oid.bool, oid.int2, oid.int4, oid.int8, oid.oid, oid.xid, oid.cid, oid.oid8, oid.xid8, oid.float4, oid.float8, oid.text, oid.varchar, oid.bpchar, oid.refcursor, oid.unknown, oid.record, oid.name, oid.char, oid.bytea, oid.uuid, oid.numeric, oid.money, oid.bit, oid.varbit, oid.json, oid.xml, oid.jsonb, oid.jsonpath, oid.pg_lsn, oid.tid, oid.inet, oid.cidr, oid.macaddr, oid.macaddr8, oid.point, oid.line, oid.lseg, oid.box, oid.path, oid.polygon, oid.circle, oid.date, oid.time, oid.timetz, oid.timestamp, oid.timestamptz, oid.interval => true,
         else => false,
     };
 }
 
-fn decodeContainer(gpa: Allocator, t: u32, bin: bool, bytes: []const u8) DecodeError!Value {
-    if (!supports(t)) return error.UnsupportedType;
+fn decodeContainer(gpa: Allocator, reg: ?*const Registry, t: u32, bin: bool, bytes: []const u8) DecodeError!Value {
+    if (!supportsIn(reg, t)) return error.UnsupportedType;
     const ty = lookup(t).?;
-    if (isArray(ty)) return .{ .array = if (bin) try container.decodeArrayBinary(gpa, ty.elem, bytes) else try container.decodeArrayText(gpa, ty.elem, bytes) };
+    if (isArray(ty)) return .{ .array = if (bin) try container.decodeArrayBinary(gpa, reg, ty.elem, bytes) else try container.decodeArrayText(gpa, reg, ty.elem, bytes) };
     return switch (ty.kind) {
-        'r' => .{ .range = if (bin) try container.decodeRangeBinary(gpa, ty.sub, bytes) else try container.decodeRangeText(gpa, ty.sub, bytes) },
-        'm' => blk: {
-            const sub = lookup(ty.sub).?.sub;
-            break :blk .{ .multirange = if (bin) try container.decodeMultirangeBinary(gpa, ty.sub, sub, bytes) else try container.decodeMultirangeText(gpa, ty.sub, sub, bytes) };
-        },
+        'r' => .{ .range = if (bin) try container.decodeRangeBinary(gpa, reg, t, bytes) else try container.decodeRangeText(gpa, reg, t, bytes) },
+        'm' => .{ .multirange = if (bin) try container.decodeMultirangeBinary(gpa, reg, ty.sub, bytes) else try container.decodeMultirangeText(gpa, reg, ty.sub, bytes) },
         else => unreachable,
     };
 }
 
-/// Decodes one non-NULL value of type `type_oid` in `format`.
+fn decodeUser(gpa: Allocator, reg: *const Registry, u: *const Registry.UserType, bin: bool, bytes: []const u8) DecodeError!Value {
+    if (!supportsIn(reg, u.oid)) return error.UnsupportedType;
+    const fmt: Format = if (bin) .binary else .text;
+    return switch (u.kind) {
+        .enumeration => |labels| for (labels) |l| {
+            if (std.mem.eql(u8, l, bytes)) break .{ .text = bytes };
+        } else if (bin) error.InvalidBinary else error.InvalidText,
+        .domain => |base| decodeIn(gpa, reg, base, fmt, bytes),
+        .array => |elem| .{ .array = if (bin) try container.decodeArrayBinary(gpa, reg, elem, bytes) else try container.decodeArrayText(gpa, reg, elem, bytes) },
+        .range => .{ .range = if (bin) try container.decodeRangeBinary(gpa, reg, u.oid, bytes) else try container.decodeRangeText(gpa, reg, u.oid, bytes) },
+        .multirange => |rng| .{ .multirange = if (bin) try container.decodeMultirangeBinary(gpa, reg, rng, bytes) else try container.decodeMultirangeText(gpa, reg, rng, bytes) },
+        .composite => |attrs| blk: {
+            var types: std.ArrayList(u32) = .empty;
+            defer types.deinit(gpa);
+            for (attrs) |at| try types.append(gpa, at.type);
+            break :blk .{ .record = if (bin) try container.decodeRecordBinary(gpa, reg, u.oid, types.items, bytes) else try container.decodeRecordText(gpa, reg, u.oid, types.items, bytes) };
+        },
+    };
+}
+
+/// Decodes one non-NULL value of built-in type `type_oid` in `format`
+/// (user-defined types: `Registry.decode`).
 pub fn decode(gpa: Allocator, type_oid: u32, format: Format, bytes: []const u8) DecodeError!Value {
+    return decodeIn(gpa, null, type_oid, format, bytes);
+}
+
+pub fn decodeIn(gpa: Allocator, reg: ?*const Registry, type_oid: u32, format: Format, bytes: []const u8) DecodeError!Value {
     const bin = format == .binary;
+    if (reg) |r| if (r.get(type_oid)) |u| return decodeUser(gpa, r, u, bin, bytes);
     if (isReg(type_oid)) return if (bin) .{ .oid = try scalar.oid.decodeBinary(bytes) } else .{ .text = bytes };
     return switch (type_oid) {
         oid.bool => .{ .bool = if (bin) try scalar.bool_.decodeBinary(bytes) else try scalar.bool_.decodeText(bytes) },
@@ -163,7 +225,9 @@ pub fn decode(gpa: Allocator, type_oid: u32, format: Format, bytes: []const u8) 
         oid.oid8, oid.xid8 => .{ .oid8 = if (bin) try scalar.oid8.decodeBinary(bytes) else try scalar.oid8.decodeText(bytes) },
         oid.float4 => .{ .float4 = if (bin) try scalar.float4.decodeBinary(bytes) else try scalar.float4.decodeText(bytes) },
         oid.float8 => .{ .float8 = if (bin) try scalar.float8.decodeBinary(bytes) else try scalar.float8.decodeText(bytes) },
-        oid.text, oid.varchar, oid.bpchar, oid.refcursor => .{ .text = bytes },
+        oid.text, oid.varchar, oid.bpchar, oid.refcursor, oid.unknown => .{ .text = bytes },
+        // An anonymous row names its field types in binary only.
+        oid.record => if (bin) .{ .record = try container.decodeRecordBinary(gpa, reg, oid.record, null, bytes) } else error.UnsupportedType,
         oid.name => .{ .text = if (bin) try scalar.name.decodeBinary(bytes) else try scalar.name.decodeText(bytes) },
         oid.char => .{ .char = if (bin) try scalar.char.decodeBinary(bytes) else try scalar.char.decodeText(bytes) },
         oid.bytea => .{ .bytea = if (bin) try scalar.bytea.decodeBinary(bytes) else try scalar.bytea.decodeText(gpa, bytes) },
@@ -193,7 +257,7 @@ pub fn decode(gpa: Allocator, type_oid: u32, format: Format, bytes: []const u8) 
         oid.timestamp => .{ .timestamp = if (bin) try time.timestamp.decodeBinary(bytes) else try time.timestamp.decodeText(bytes) },
         oid.timestamptz => .{ .timestamptz = if (bin) try time.timestamptz.decodeBinary(bytes) else try time.timestamptz.decodeText(bytes) },
         oid.interval => .{ .interval = if (bin) try time.interval.decodeBinary(bytes) else try time.interval.decodeText(bytes) },
-        else => decodeContainer(gpa, type_oid, bin, bytes),
+        else => decodeContainer(gpa, reg, type_oid, bin, bytes),
     };
 }
 
@@ -236,6 +300,7 @@ pub fn encodeBinary(w: *Writer, v: Value) Writer.Error!void {
         .array => |x| try container.encodeArrayBinary(w, x),
         .range => |x| try container.encodeRangeBinary(w, x),
         .multirange => |x| try container.encodeMultirangeBinary(w, x),
+        .record => |x| try container.encodeRecordBinary(w, x),
     }
 }
 
@@ -279,6 +344,7 @@ pub fn formatText(w: *Writer, v: Value) Writer.Error!void {
         .array => |x| try container.formatArrayText(w, x),
         .range => |x| try container.formatRangeText(w, x),
         .multirange => |x| try container.formatMultirangeText(w, x),
+        .record => |x| try container.formatRecordText(w, x),
     }
 }
 

@@ -7,7 +7,9 @@
 //!     the server returned in both formats;
 //!   - `testdata/recv.tsv`: `oid<TAB>bytes hex<TAB>text hex`, random bytes
 //!     sent as a binary parameter and the server's text of them, or `-` when
-//!     its receive function refused them.
+//!     its receive function refused them;
+//!   - `testdata/types.tsv`: the user-defined types the oracle created, as
+//!     its `Registry` loaded them (`oid<TAB>name<TAB>kind<TAB>…`).
 
 const std = @import("std");
 const testing = std.testing;
@@ -15,6 +17,48 @@ const pgtypes = @import("root.zig");
 
 const values_tsv = @embedFile("testdata/values.tsv");
 const recv_tsv = @embedFile("testdata/recv.tsv");
+const types_tsv = @embedFile("testdata/types.tsv");
+
+/// The registry `types.tsv` records.
+fn loadRegistry() !pgtypes.Registry {
+    var reg: pgtypes.Registry = .init(testing.allocator);
+    errdefer reg.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var lines = std.mem.splitScalar(u8, types_tsv, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var f = std.mem.splitScalar(u8, line, '\t');
+        const o = try std.fmt.parseInt(u32, f.next().?, 10);
+        const name = f.next().?;
+        const kind = f.next().?;
+        const K = pgtypes.Registry.Kind;
+        const k: K = if (std.mem.eql(u8, kind, "enumeration")) blk: {
+            var l: std.ArrayList([]const u8) = .empty;
+            while (f.next()) |x| try l.append(a, x);
+            break :blk .{ .enumeration = l.items };
+        } else if (std.mem.eql(u8, kind, "composite")) blk: {
+            var l: std.ArrayList(pgtypes.Registry.Attribute) = .empty;
+            while (f.next()) |x| {
+                const colon = std.mem.lastIndexOfScalar(u8, x, ':').?;
+                try l.append(a, .{ .name = x[0..colon], .type = try std.fmt.parseInt(u32, x[colon + 1 ..], 10) });
+            }
+            break :blk .{ .composite = l.items };
+        } else if (std.mem.eql(u8, kind, "range")) blk: {
+            const sub = try std.fmt.parseInt(u32, f.next().?, 10);
+            break :blk .{ .range = .{ .sub = sub, .canonical = std.mem.eql(u8, f.next().?, "1") } };
+        } else blk: {
+            const x = try std.fmt.parseInt(u32, f.next().?, 10);
+            if (std.mem.eql(u8, kind, "domain")) break :blk .{ .domain = x };
+            if (std.mem.eql(u8, kind, "array")) break :blk .{ .array = x };
+            if (std.mem.eql(u8, kind, "multirange")) break :blk .{ .multirange = x };
+            return error.UnknownKind;
+        };
+        try reg.add(.{ .oid = o, .name = name, .kind = k });
+    }
+    return reg;
+}
 
 fn unhex(a: std.mem.Allocator, h: []const u8) ![]u8 {
     const out = try a.alloc(u8, h.len / 2);
@@ -38,6 +82,8 @@ test "replay values: decode(binary) formats to the server's text and encodes to 
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var reg = try loadRegistry();
+    defer reg.deinit();
     var n: usize = 0;
     var lines = std.mem.splitScalar(u8, values_tsv, '\n');
     while (lines.next()) |line| {
@@ -46,13 +92,15 @@ test "replay values: decode(binary) formats to the server's text and encodes to 
         const t = try std.fmt.parseInt(u32, f.next().?, 10);
         const text = try unhex(a, f.next().?);
         const bin = try unhex(a, f.next().?);
-        const vb = try pgtypes.decode(a, t, .binary, bin);
+        const vb = try reg.decode(a, t, .binary, bin);
         try testing.expectEqualSlices(u8, bin, try binOf(a, vb));
         n += 1;
         // reg*: an OID in binary, a name in text; money: the locale's text.
-        if (!pgtypes.textIsServers(t)) continue;
-        const vt = try pgtypes.decode(a, t, .text, text);
+        if (!reg.textIsServers(t)) continue;
         try testing.expectEqualStrings(text, try textOf(a, vb));
+        // An anonymous record's text does not name its field types.
+        if (t == pgtypes.oid.record) continue;
+        const vt = try reg.decode(a, t, .text, text);
         try testing.expectEqualSlices(u8, bin, try binOf(a, vt));
     }
     try testing.expect(n > 0);
@@ -62,6 +110,8 @@ test "replay receive: random bytes are accepted or refused as the server's recei
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var reg = try loadRegistry();
+    defer reg.deinit();
     var n: usize = 0;
     var refused: usize = 0;
     var lines = std.mem.splitScalar(u8, recv_tsv, '\n');
@@ -74,14 +124,14 @@ test "replay receive: random bytes are accepted or refused as the server's recei
         n += 1;
         if (std.mem.eql(u8, theirs, "-")) {
             refused += 1;
-            if (pgtypes.decode(a, t, .binary, bytes)) |_| {
+            if (reg.decode(a, t, .binary, bytes)) |_| {
                 std.debug.print("accepted, the server refused: oid {d} {x}\n", .{ t, bytes });
                 return error.TestUnexpectedResult;
             } else |_| {}
             continue;
         }
-        const v = try pgtypes.decode(a, t, .binary, bytes);
-        if (!pgtypes.textIsServers(t)) continue; // a name, or the locale's money
+        const v = try reg.decode(a, t, .binary, bytes);
+        if (!reg.textIsServers(t)) continue; // a name, or the locale's money
         try testing.expectEqualStrings(try unhex(a, theirs), try textOf(a, v));
     }
     // Both verdicts are represented.

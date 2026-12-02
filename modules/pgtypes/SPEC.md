@@ -29,13 +29,18 @@ Three layers:
   `formatText`: pure functions over the bytes of one value (a result column, a parameter, a COPY
   BINARY field). They use no `pg` type but the wire `Format`.
 - **`Value` and `decode(oid, format, bytes)`**: the codec chosen by the type OID at run time,
-  `UnsupportedType` for an OID without one.
+  `UnsupportedType` for an OID without one. User-defined types (enums, composites, domains, their
+  arrays, ranges and multiranges) go through a `Registry`, filled from the server's catalog
+  (`load`, as pgx `LoadType`) or by hand (`add`); `Registry.decode` covers the built-in types too.
 - **Mapping** (planned, P3.e): a row into a struct by column name, Zig values into `pg.Args`, and
   `resultFormats(columns)` that asks for binary where a codec exists. Text stays the default
   (pg's decision D4); binary is the caller's opt-in.
 
-What a reader might expect and will not find (yet): enums, composites, domains, and
-user-defined types (their arrays and ranges included) loaded at run time. Text in a `DateStyle` other than
+What a reader might expect and will not find: a base type an extension defines (citext,
+hstore, …: no codec, `supports` is false for it and what contains it); a user-defined range with
+a canonical function (its rule is code this module cannot run); a domain's constraints (the
+server's to check: a value outside the domain decodes as its base type); the text of an anonymous
+`record` (it does not name its field types: read it in binary). Text in a `DateStyle` other than
 ISO or an `IntervalStyle` other than postgres is refused, not read. They are the next steps (Backlog). Converting text between
 encodings is not done at all: character values are the connection's client-encoding bytes,
 passed through.
@@ -123,6 +128,21 @@ holds:
 - **Multiranges** of those: an i32 count, then each range with an i32 length. Receive drops empty
   ranges, sorts by lower bound and merges ranges that overlap or touch (`[1,3)` and `[3,5)`, not
   `[1,3)` and `(3,5]`). Text `{` ranges `,` `}`; read back it must be normalised already.
+- **Records** (`container.zig`): binary a field count, then per field its type OID, an i32 length
+  (-1 NULL) and its bytes; a composite's count must equal its live attributes (dropped columns left
+  out). Text `(` fields `,` `)`: nothing for NULL, a field quoted when empty or holding `"`, `\`,
+  `,`, a parenthesis or white space (`"` and `\` doubled). An anonymous `record` (a `ROW(…)` in a
+  result) decodes from binary only; the server takes none as a parameter.
+- **Which OID the server holds an array's elements and a record's fields to** (observed through
+  the receive differential and binary COPY): the element or field type named in the data must equal
+  the expected one only when that is a built-in type (`pg_catalog`, `gen/types.zig`); for any other
+  type (an enum, domain, composite, range of the user, even a domain of `information_schema`) any
+  OID passes and the bytes are read as the expected type. A record field's `type` is therefore the
+  attribute's type, not the OID that came with it.
+- **Enums** are their label in both formats; a label the type does not have is refused. **Domains**
+  are their base type's form. **User ranges** without a canonical function keep their bounds as sent
+  (no `[a,b)` step); the subtype must be one this module orders (int2/4/8, float4/8, numeric, date,
+  time, timestamp, timestamptz, or a domain over one; floats order NaN last and -0 = 0).
 - **The catalog** (`src/gen/types.zig`): every base, range, multirange and pseudo type of
   `pg_catalog` with OID, name, kind, category, length, element, array type, text delimiter,
   whether it has binary I/O, and a range's subtype / a multirange's range; `oid.<name>` gives each
@@ -185,9 +205,6 @@ The P3 plan, in order (each step closes with the live oracle at 0 differences):
 
 - Text of the time types in `IntervalStyle` iso_8601/sql_standard and the other DateStyles (a
   consumer that sets them reads binary instead); deferred until someone needs it.
-- **d2** enums, composites/records, domains, and a run-time registry for user-defined types (and
-  their arrays and ranges) loaded from `pg_type`/`pg_attribute`. (d1, arrays, ranges and multiranges
-  of the built-in types: done.)
 - **e** mapping: numeric ↔ `decimal.BigDecimal`/`Decimal` and integers, the time types ↔
   `datefmt.DateParts` / Unix time, a row into a struct by column name, Zig values into `pg.Args`, `resultFormats`,
   the prepared-statement path, an example.

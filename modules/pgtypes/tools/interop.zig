@@ -8,6 +8,9 @@
 //!
 //!   - **Catalog.** Reads `pg_type` (with `pg_range`) of the running server and
 //!     renders `src/gen/types.zig`. Fails when the committed file differs.
+//!   - **User types.** Creates enums, composites (one with a dropped
+//!     column), domains and a range of float8, loads them into a
+//!     `Registry`, and records it (`src/testdata/types.tsv`).
 //!   - **Values.** For each type, a corpus of SQL expressions: the server
 //!     returns each value twice, in text and in binary. Ours must agree four
 //!     ways: `decode(binary)` formats to the server's text; it encodes back to
@@ -46,6 +49,7 @@ const image = "docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757
 const gen_types = "modules/pgtypes/src/gen/types.zig";
 const values_file = "modules/pgtypes/src/testdata/values.tsv";
 const recv_file = "modules/pgtypes/src/testdata/recv.tsv";
+const types_file = "modules/pgtypes/src/testdata/types.tsv";
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
@@ -95,11 +99,25 @@ pub fn main(init: std.process.Init) !u8 {
         bad += try compareOrWrite(gpa, io, gen_types, rendered, capture);
     }
 
+    std.debug.print("interop-pgtypes: step user types\n", .{});
+    var reg: pgtypes.Registry = .init(gpa);
+    defer reg.deinit();
+    {
+        for (user_ddl) |sql| _ = c.exec(sql, .{}) catch |e| {
+            std.debug.print("FAIL: {s}: {t}{f}\n", .{ sql, e, serverMessage(c) });
+            return e;
+        };
+        try reg.load(c, &user_types);
+        const rendered = try renderRegistry(gpa, &reg);
+        defer gpa.free(rendered);
+        bad += try compareOrWrite(gpa, io, types_file, rendered, capture);
+    }
+
     std.debug.print("interop-pgtypes: step values\n", .{});
     {
         var rec: std.Io.Writer.Allocating = .init(gpa);
         defer rec.deinit();
-        const n, const diff = try valuesStep(gpa, c, &rec.writer);
+        const n, const diff = try valuesStep(gpa, c, &reg, &rec.writer);
         std.debug.print("interop-pgtypes: values: {d} checked, {d} differ\n", .{ n, diff });
         bad += diff;
         bad += try compareOrWrite(gpa, io, values_file, rec.written(), capture);
@@ -109,7 +127,7 @@ pub fn main(init: std.process.Init) !u8 {
     {
         var rec: std.Io.Writer.Allocating = .init(gpa);
         defer rec.deinit();
-        const n, const diff = try recvStep(gpa, c, &rec.writer);
+        const n, const diff = try recvStep(gpa, c, &reg, &rec.writer);
         std.debug.print("interop-pgtypes: receive: {d} checked, {d} differ\n", .{ n, diff });
         bad += diff;
         bad += try compareOrWrite(gpa, io, recv_file, rec.written(), capture);
@@ -219,6 +237,48 @@ fn renderCatalog(gpa: std.mem.Allocator, c: *pg.conn.Conn) ![]u8 {
     try w.writeAll("};\n\n/// The OID of each type in `types`, by its name.\npub const oid = struct {\n");
     for (names.items) |n| try w.print("    pub const {f}: u32 = {s};\n", .{ std.zig.fmtId(n[0]), n[1] });
     try w.writeAll("};\n");
+    return aw.toOwnedSlice();
+}
+
+// ── user types ─────────────────────────────────────────────────────────────
+
+const user_ddl = [_][]const u8{
+    "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy', 'a b', '')",
+    "CREATE TYPE comp AS (a int4, b text, c float8, d mood, e int4[])",
+    "CREATE DOMAIN posint AS int4",
+    "CREATE TYPE floatrange AS RANGE (subtype = float8)",
+    "CREATE TYPE nested AS (x comp, y posint, z floatrange, w mood[])",
+    "CREATE TABLE tdrop (a int4, b text, c int8)",
+    "ALTER TABLE tdrop DROP COLUMN b",
+    "CREATE TYPE empty_comp AS ()",
+};
+
+/// Loaded with what they are built from and their array types.
+const user_types = [_][]const u8{ "mood", "comp", "posint", "nested", "tdrop", "empty_comp", "floatmultirange" };
+
+/// `oid<TAB>name<TAB>kind<TAB>…` per type, sorted by OID: enum labels;
+/// composite `name:oid` per attribute; the base, element, range type; a
+/// range's subtype and canonical flag. `src/replay_test.zig` reads it back.
+fn renderRegistry(gpa: std.mem.Allocator, reg: *const pgtypes.Registry) ![]u8 {
+    var oids: std.ArrayList(u32) = .empty;
+    defer oids.deinit(gpa);
+    var it = reg.types.keyIterator();
+    while (it.next()) |k| try oids.append(gpa, k.*);
+    std.mem.sort(u32, oids.items, {}, std.sort.asc(u32));
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    for (oids.items) |o| {
+        const u = reg.get(o).?;
+        try w.print("{d}\t{s}\t{t}", .{ o, u.name, u.kind });
+        switch (u.kind) {
+            .enumeration => |ls| for (ls) |l| try w.print("\t{s}", .{l}),
+            .composite => |attrs| for (attrs) |at| try w.print("\t{s}:{d}", .{ at.name, at.type }),
+            .domain, .array, .multirange => |x| try w.print("\t{d}", .{x}),
+            .range => |x| try w.print("\t{d}\t{d}", .{ x.sub, @intFromBool(x.canonical) }),
+        }
+        try w.writeByte('\n');
+    }
     return aw.toOwnedSlice();
 }
 
@@ -382,22 +442,55 @@ const value_corpus = [_]struct { []const u8, []const []const u8 }{
     .{ "datemultirange", &.{"'{[2000-01-01,2000-01-03),[2000-01-03,infinity]}'"} },
     .{ "tsmultirange", &.{"'{[2000-01-01,2000-01-02),(2000-01-03,)}'"} },
     .{ "tstzmultirange", &.{"'{[2000-01-01 00:00+00,2000-01-02 00:00+00)}'"} },
+    .{ "unknown", &.{"'abc'"} },
+    .{ "record", &.{
+        "ROW(1, 'a', NULL, 2.5::float8)",            "ROW()",
+        "ROW(5::posint, 'happy'::mood, ARRAY[1,2])", "ROW(ROW(1, 'x y'), '(a)', '', 'NULL')",
+        "ROW('a\"b\\c', E'\\t', '{}', '[x]')",
+    } },
+    .{ "mood", &.{ "'sad'", "'happy'", "'a b'", "''" } },
+    .{ "_mood", &.{ "ARRAY['ok', 'a b', '', NULL]::mood[]", "'{}'" } },
+    .{ "comp", &.{
+        "ROW(1, 'x y', NULL, 'ok', ARRAY[1,2])",        "ROW(NULL, '', 1.5, 'sad', '{}')",
+        "ROW(1, 'a\"b\\c,()[]{} x', 2, 'happy', NULL)", "ROW(NULL, NULL, NULL, NULL, NULL)",
+        "ROW(-1, E'\\t', 'NaN', 'a b', '[0:0]={7}')",   "ROW(1, 'NULL', '-Infinity', '', NULL)",
+    } },
+    .{ "_comp", &.{ "ARRAY[ROW(1, 'x', NULL, 'ok', NULL)::comp, NULL, ROW(NULL, NULL, NULL, NULL, NULL)::comp]", "'{}'" } },
+    .{ "posint", &.{ "5", "-2147483648" } },
+    .{ "_posint", &.{"ARRAY[1, NULL]::posint[]"} },
+    .{ "floatrange", &.{
+        "floatrange(1.5, 2.5)",                 "floatrange(2, 2)", "floatrange('-Infinity', 'NaN', '[]')", "'(1.5,2.5]'",
+        "'empty'",                              "'(,)'",            "floatrange(1e300, 'Infinity', '[)')",  "'[-0,0]'",
+        "floatrange(0.1, 0.30000000000000004)",
+    } },
+    .{ "_floatrange", &.{"ARRAY['[1,2)'::floatrange, 'empty']"} },
+    .{ "floatmultirange", &.{ "'{[1,2],[2,3)}'", "'{(1,2),(2,3)}'", "'{}'", "'{[NaN,NaN],(,0)}'" } },
+    .{ "nested", &.{
+        "ROW(ROW(1, 'a', NULL, NULL, NULL)::comp, 2, '[1,2)', ARRAY['ok']::mood[])",
+        "ROW(NULL, NULL, NULL, NULL)",
+        "ROW(ROW(NULL, 'x\"y', NULL, 'a b', '{1}')::comp, NULL, 'empty', '{}')",
+    } },
+    .{ "_nested", &.{"ARRAY[ROW(ROW(1, 'a', NULL, NULL, NULL)::comp, 2, '[1,2)', '{}')::nested]"} },
+    .{ "tdrop", &.{ "ROW(1, 2)", "ROW(NULL, 9223372036854775807)" } },
+    .{ "empty_comp", &.{"ROW()::empty_comp"} },
 };
 
-fn typeOid(name: []const u8) !u32 {
+fn typeOid(reg: *const pgtypes.Registry, name: []const u8) !u32 {
     for (pgtypes.catalog.types) |t| if (std.mem.eql(u8, t.name, name)) return t.oid;
+    var it = reg.types.valueIterator();
+    while (it.next()) |u| if (std.mem.eql(u8, u.name, name)) return u.oid;
     return error.UnknownType;
 }
 
 /// Records `oid<TAB>text hex<TAB>binary hex` per value.
-fn valuesStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, rec: *std.Io.Writer) !struct { usize, usize } {
+fn valuesStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, reg: *const pgtypes.Registry, rec: *std.Io.Writer) !struct { usize, usize } {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var n: usize = 0;
     var bad: usize = 0;
     for (value_corpus) |entry| {
-        const t = try typeOid(entry[0]);
+        const t = try typeOid(reg, entry[0]);
         for (entry[1]) |expr| {
             const sql = try std.fmt.allocPrint(a, "SELECT x, x FROM (SELECT ({s})::\"{s}\" AS x) s", .{ expr, entry[0] });
             var rows = c.query(sql, .{ .result_formats = &.{ .text, .binary } }) catch |e| {
@@ -412,12 +505,14 @@ fn valuesStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, rec: *std.Io.Writer) !st
             while (try rows.next()) |_| {}
             n += 1;
             try rec.print("{d}\t{x}\t{x}\n", .{ t, text, bin });
-            if (try checkValue(a, t, text, bin)) |why| {
+            if (try checkValue(a, reg, t, text, bin)) |why| {
                 bad += 1;
                 std.debug.print("FAIL: values {s} {s}: {s}\n  text   {s}\n  binary {x}\n", .{ entry[0], expr, why, text, bin });
                 continue;
             }
-            // The binary sent back as a parameter is accepted and reads as the same text.
+            // The binary sent back as a parameter is accepted and reads as
+            // the same text (an anonymous record is not taken as a parameter).
+            if (t == pgtypes.oid.record) continue;
             const back = try sendBinary(a, c, t, entry[0], bin);
             if (back == null or !std.mem.eql(u8, back.?, text)) {
                 bad += 1;
@@ -430,17 +525,19 @@ fn valuesStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, rec: *std.Io.Writer) !st
 
 /// The checks `src/replay_test.zig` repeats with no server. Null when all
 /// hold, else why not.
-pub fn checkValue(a: std.mem.Allocator, t: u32, text: []const u8, bin: []const u8) !?[]const u8 {
-    const vb = pgtypes.decode(a, t, .binary, bin) catch |e| return try std.fmt.allocPrint(a, "decode(binary): {t}", .{e});
+pub fn checkValue(a: std.mem.Allocator, reg: *const pgtypes.Registry, t: u32, text: []const u8, bin: []const u8) !?[]const u8 {
+    const vb = reg.decode(a, t, .binary, bin) catch |e| return try std.fmt.allocPrint(a, "decode(binary): {t}", .{e});
     var w2: std.Io.Writer.Allocating = .init(a);
     try pgtypes.encodeBinary(&w2.writer, vb);
     if (!std.mem.eql(u8, w2.written(), bin)) return try std.fmt.allocPrint(a, "encodeBinary(decode(binary)) = {x}", .{w2.written()});
     // A reg* type's text is a name, money's the locale's: only the binary round trip.
-    if (!pgtypes.textIsServers(t)) return null;
-    const vt = pgtypes.decode(a, t, .text, text) catch |e| return try std.fmt.allocPrint(a, "decode(text): {t}", .{e});
+    if (!reg.textIsServers(t)) return null;
     var w1: std.Io.Writer.Allocating = .init(a);
     try pgtypes.formatText(&w1.writer, vb);
     if (!std.mem.eql(u8, w1.written(), text)) return try std.fmt.allocPrint(a, "formatText(decode(binary)) = {s}", .{w1.written()});
+    // An anonymous record's text does not name its field types.
+    if (t == pgtypes.oid.record) return null;
+    const vt = reg.decode(a, t, .text, text) catch |e| return try std.fmt.allocPrint(a, "decode(text): {t}", .{e});
     var w3: std.Io.Writer.Allocating = .init(a);
     try pgtypes.encodeBinary(&w3.writer, vt);
     if (!std.mem.eql(u8, w3.written(), bin)) return try std.fmt.allocPrint(a, "encodeBinary(decode(text)) = {x}", .{w3.written()});
@@ -478,7 +575,7 @@ fn writeServerMessage(c: *pg.conn.Conn, w: *std.Io.Writer) std.Io.Writer.Error!v
 /// How a receive input is drawn: random bytes of one of the lengths, or a
 /// well-formed header around random content (so the server's checks past
 /// the length are reached).
-const Gen = enum { random, numeric, bits, inet, jsonb, path, polygon, date, time, timetz, timestamp, interval, array_int4, array_text, range_int4, range_int8, range_num, range_date, range_ts, multirange };
+const Gen = enum { random, numeric, bits, inet, jsonb, path, polygon, date, time, timetz, timestamp, interval, array_int4, array_text, array_label, range_int4, range_int8, range_num, range_date, range_ts, range_float, multirange, multirange_float, label, record };
 
 /// The types whose receive function is compared, with the lengths drawn.
 /// The character types, json and xml are left out: ours passes their bytes
@@ -534,7 +631,18 @@ const recv_corpus = [_]struct { []const u8, Gen, []const usize }{
     .{ "tsrange", .range_ts, &.{0} },
     .{ "tstzrange", .range_ts, &.{0} },
     .{ "int4multirange", .multirange, &.{ 0, 1, 2, 3, 4, 5 } },
+    .{ "mood", .label, &.{0} },
+    .{ "_mood", .array_label, &.{0} },
+    .{ "posint", .random, &.{ 3, 4, 4, 5 } },
+    .{ "comp", .record, &.{0} },
+    .{ "tdrop", .record, &.{0} },
+    .{ "nested", .record, &.{0} },
+    .{ "floatrange", .range_float, &.{0} },
+    .{ "floatmultirange", .multirange_float, &.{ 0, 1, 2, 3, 4 } },
 };
+
+/// Labels drawn for an enum: the type's own and some it does not have.
+const labels = [_][]const u8{ "sad", "ok", "happy", "a b", "", "bad", "SAD", "ok " };
 
 /// A value near one of `marks` (within `spread`), or anywhere.
 fn near(comptime T: type, rnd: std.Random, marks: []const i128, spread: i128) T {
@@ -548,9 +656,12 @@ fn pick(comptime T: type, rnd: std.Random, from: []const T) T {
     return from[rnd.uintLessThan(usize, from.len)];
 }
 
-/// One receive input for `gen`; `n` is the drawn length or count.
-fn genInput(a: std.mem.Allocator, rnd: std.Random, gen: Gen, n: usize) ![]u8 {
+/// One receive input for `gen` (type `t`); `n` is the drawn length or count.
+fn genInput(a: std.mem.Allocator, rnd: std.Random, reg: *const pgtypes.Registry, t: u32, gen: Gen, n: usize) ![]u8 {
     switch (gen) {
+        .label => return a.dupe(u8, pick([]const u8, rnd, &labels)),
+        .array_label => return arrayInput(a, rnd, .label, reg.get(t).?.kind.array),
+        .record => return recordInput(a, rnd, reg, reg.get(t).?.kind.composite),
         .random => {
             const b = try a.alloc(u8, n);
             rnd.bytes(b);
@@ -642,16 +753,17 @@ fn genInput(a: std.mem.Allocator, rnd: std.Random, gen: Gen, n: usize) ![]u8 {
             }
             return b;
         },
-        .array_int4, .array_text => return arrayInput(a, rnd, gen == .array_int4),
-        .range_int4, .range_int8, .range_num, .range_date, .range_ts => return rangeInput(a, rnd, gen, false),
-        .multirange => {
+        .array_int4 => return arrayInput(a, rnd, .int4, pgtypes.oid.int4),
+        .array_text => return arrayInput(a, rnd, .text, pgtypes.oid.text),
+        .range_int4, .range_int8, .range_num, .range_date, .range_ts, .range_float => return rangeInput(a, rnd, gen, false),
+        .multirange, .multirange_float => {
             // n ranges of small int4 bounds (so they overlap, touch and
             // order), the count sometimes off by one.
             var b: std.ArrayList(u8) = .empty;
             const claimed: i32 = @as(i32, @intCast(n)) + pick(i32, rnd, &.{ 0, 0, 0, 0, 1, -1 });
             try putInt(a, &b, i32, claimed);
             for (0..n) |_| {
-                const r = try rangeInput(a, rnd, .range_int4, true);
+                const r = try rangeInput(a, rnd, if (gen == .multirange) .range_int4 else .range_float, true);
                 try putInt(a, &b, i32, @intCast(r.len));
                 try b.appendSlice(a, r);
             }
@@ -671,12 +783,12 @@ fn putInt(a: std.mem.Allocator, b: *std.ArrayList(u8), comptime T: type, v: T) !
 /// bounds near 1, 0 and the i32 edges), then as many elements as the
 /// dimensions say (sometimes one more or less), some NULL, some of a wrong
 /// length (int4), text of printable ASCII.
-fn arrayInput(a: std.mem.Allocator, rnd: std.Random, int4: bool) ![]u8 {
+fn arrayInput(a: std.mem.Allocator, rnd: std.Random, kind: enum { int4, text, label }, elem: u32) ![]u8 {
+    const int4 = kind == .int4;
     var b: std.ArrayList(u8) = .empty;
     const ndim = pick(i32, rnd, &.{ 0, 1, 1, 1, 1, 2, 2, 3, 6, 7, -1 });
     try putInt(a, &b, i32, ndim);
     try putInt(a, &b, i32, pick(i32, rnd, &.{ 0, 0, 0, 1, 1, 2 }));
-    const elem: u32 = if (int4) pgtypes.oid.int4 else pgtypes.oid.text;
     try putInt(a, &b, u32, if (rnd.uintLessThan(u8, 10) == 0) pgtypes.oid.int8 else elem);
     var total: usize = 1;
     const nd: usize = @intCast(std.math.clamp(ndim, 0, 7));
@@ -698,6 +810,12 @@ fn arrayInput(a: std.mem.Allocator, rnd: std.Random, int4: bool) ![]u8 {
             try putInt(a, &b, i32, -1);
             continue;
         }
+        if (kind == .label) {
+            const l = pick([]const u8, rnd, &labels);
+            try putInt(a, &b, i32, @intCast(l.len));
+            try b.appendSlice(a, l);
+            continue;
+        }
         const len: i32 = if (int4)
             (if (rnd.uintLessThan(u8, 15) == 0) pick(i32, rnd, &.{ 3, 5, -2 }) else 4)
         else
@@ -706,6 +824,61 @@ fn arrayInput(a: std.mem.Allocator, rnd: std.Random, int4: bool) ![]u8 {
         for (0..@intCast(@max(len, 0))) |_| try b.append(a, if (int4) rnd.int(u8) else 0x20 + rnd.uintLessThan(u8, 0x5f));
     }
     return b.toOwnedSlice(a);
+}
+
+/// A record of a composite's attributes: the field count right (sometimes
+/// one off or 0), each field's type OID right (sometimes another), some
+/// NULL, values drawn per type (int4/int8/float8 of the right size or not,
+/// text, enum labels, int4 arrays, nested composites, float ranges).
+fn recordInput(a: std.mem.Allocator, rnd: std.Random, reg: *const pgtypes.Registry, attrs: []const pgtypes.Registry.Attribute) anyerror![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    const claimed: i32 = switch (rnd.uintLessThan(u8, 24)) {
+        0 => 0,
+        1 => @as(i32, @intCast(attrs.len)) + 1,
+        2 => @as(i32, @intCast(attrs.len)) - 1,
+        else => @intCast(attrs.len),
+    };
+    try putInt(a, &b, i32, claimed);
+    for (0..@intCast(@max(claimed, 0))) |i| {
+        const t: u32 = if (i < attrs.len) attrs[i].type else pgtypes.oid.int4;
+        try putInt(a, &b, u32, if (rnd.uintLessThan(u8, 15) == 0) pick(u32, rnd, &.{ pgtypes.oid.int8, pgtypes.oid.text, 0 }) else t);
+        if (rnd.uintLessThan(u8, 5) == 0) {
+            try putInt(a, &b, i32, -1);
+            continue;
+        }
+        const v = try fieldInput(a, rnd, reg, t);
+        try putInt(a, &b, i32, @intCast(v.len));
+        try b.appendSlice(a, v);
+    }
+    return b.toOwnedSlice(a);
+}
+
+fn fieldInput(a: std.mem.Allocator, rnd: std.Random, reg: *const pgtypes.Registry, t: u32) anyerror![]u8 {
+    const o = pgtypes.oid;
+    if (t == o.int4 or t == o.int8 or t == o.float8) {
+        const size: usize = if (t == o.int4) 4 else 8;
+        const n = if (rnd.uintLessThan(u8, 15) == 0) size - 1 else size;
+        const v = try a.alloc(u8, n);
+        rnd.bytes(v);
+        return v;
+    }
+    if (t == o.text) {
+        const v = try a.alloc(u8, rnd.uintAtMost(usize, 5));
+        for (v) |*c| c.* = 0x20 + rnd.uintLessThan(u8, 0x5f);
+        return v;
+    }
+    // Mostly well-formed nested values, so whole records pass and their
+    // text is compared.
+    if (t == o._int4) return if (rnd.boolean()) a.dupe(u8, "\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x17\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00\x07") else arrayInput(a, rnd, .int4, o.int4);
+    const u = reg.get(t) orelse return error.UnknownType;
+    return switch (u.kind) {
+        .enumeration => a.dupe(u8, if (rnd.uintLessThan(u8, 5) == 0) pick([]const u8, rnd, &labels) else pick([]const u8, rnd, labels[0..5])),
+        .composite => |attrs| recordInput(a, rnd, reg, attrs),
+        .domain => |base| fieldInput(a, rnd, reg, base),
+        .range => rangeInput(a, rnd, .range_float, false),
+        .array => |elem| arrayInput(a, rnd, .label, elem),
+        else => error.UnknownType,
+    };
 }
 
 /// A range: flags mostly a valid combination (sometimes any byte), the
@@ -725,6 +898,7 @@ fn rangeInput(a: std.mem.Allocator, rnd: std.Random, gen: Gen, small: bool) ![]u
         .range_int4, .range_date => near(i32, rnd, &.{ 0, std.math.maxInt(i32), std.math.minInt(i32), -2451545, 2145031949 }, 2),
         .range_int8 => near(i64, rnd, &.{ 0, std.math.maxInt(i64), std.math.minInt(i64) }, 2),
         .range_ts => near(i64, rnd, &.{ 0, std.math.maxInt(i64), std.math.minInt(i64), -2451545 * day, 106741024 * day }, 2),
+        .range_float => rnd.intRangeAtMost(i64, -3, 3),
         else => 0,
     };
     for ([_]bool{ lower, upper }, 0..) |present, i| {
@@ -742,6 +916,17 @@ fn rangeInput(a: std.mem.Allocator, rnd: std.Random, gen: Gen, small: bool) ![]u
             .range_int8, .range_ts => {
                 try putInt(a, &b, i32, 8);
                 try putInt(a, &b, i64, v);
+            },
+            .range_float => {
+                // Small integers (so bounds meet), signed zeros, NaN, the
+                // infinities, or any bits.
+                const f: f64 = switch (rnd.uintLessThan(u8, 8)) {
+                    0 => pick(f64, rnd, &.{ 0.0, -0.0, std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) }),
+                    1 => @bitCast(rnd.int(u64)),
+                    else => @floatFromInt(v),
+                };
+                try putInt(a, &b, i32, if (rnd.uintLessThan(u8, 20) == 0) 7 else 8);
+                try putInt(a, &b, u64, @bitCast(f));
             },
             .range_num => {
                 // 0..2 digits of 0, 1 or 9999, weight -1..1, any sign code
@@ -764,7 +949,7 @@ const recv_rounds = 40;
 
 /// Records `oid<TAB>binary hex<TAB>text hex` per input, the text `-` when the
 /// server refused it.
-fn recvStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, rec: *std.Io.Writer) !struct { usize, usize } {
+fn recvStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, reg: *const pgtypes.Registry, rec: *std.Io.Writer) !struct { usize, usize } {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -773,10 +958,10 @@ fn recvStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, rec: *std.Io.Writer) !stru
     var n: usize = 0;
     var bad: usize = 0;
     for (recv_corpus) |entry| {
-        const t = try typeOid(entry[0]);
+        const t = try typeOid(reg, entry[0]);
         for (0..recv_rounds) |round| {
             const len = entry[2][round % entry[2].len];
-            const bytes = try genInput(a, rnd, entry[1], len);
+            const bytes = try genInput(a, rnd, reg, t, entry[1], len);
             // The name type takes text in the server's encoding: keep it ASCII
             // without NUL, so only the length decides.
             if (t == pgtypes.oid.name) for (bytes) |*b| {
@@ -785,7 +970,7 @@ fn recvStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, rec: *std.Io.Writer) !stru
             const theirs = try sendBinary(a, c, t, entry[0], bytes);
             n += 1;
             if (theirs) |s| try rec.print("{d}\t{x}\t{x}\n", .{ t, bytes, s }) else try rec.print("{d}\t{x}\t-\n", .{ t, bytes });
-            if (try checkRecv(a, t, bytes, theirs)) |why| {
+            if (try checkRecv(a, reg, t, bytes, theirs)) |why| {
                 bad += 1;
                 std.debug.print("FAIL: receive {s} {x}: {s} (server: {?s})\n", .{ entry[0], bytes, why, theirs });
             }
@@ -795,13 +980,13 @@ fn recvStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, rec: *std.Io.Writer) !stru
 }
 
 /// Null when ours decides as the server did (`theirs` null: refused).
-pub fn checkRecv(a: std.mem.Allocator, t: u32, bytes: []const u8, theirs: ?[]const u8) !?[]const u8 {
-    const v = pgtypes.decode(a, t, .binary, bytes) catch |e| {
+pub fn checkRecv(a: std.mem.Allocator, reg: *const pgtypes.Registry, t: u32, bytes: []const u8, theirs: ?[]const u8) !?[]const u8 {
+    const v = reg.decode(a, t, .binary, bytes) catch |e| {
         if (theirs == null) return null;
         return try std.fmt.allocPrint(a, "refused ({t}), the server accepted", .{e});
     };
     if (theirs == null) return "accepted, the server refused";
-    if (!pgtypes.textIsServers(t)) return null; // a name, or the locale's money
+    if (!reg.textIsServers(t)) return null; // a name, or the locale's money
     var w: std.Io.Writer.Allocating = .init(a);
     try pgtypes.formatText(&w.writer, v);
     if (!std.mem.eql(u8, w.written(), theirs.?)) return try std.fmt.allocPrint(a, "formats as {s}", .{w.written()});

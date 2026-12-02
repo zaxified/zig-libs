@@ -5,6 +5,15 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — P3.d2: `Registry` of user-defined types — enums, composites (records), domains,
+  their arrays, ranges (no canonical function) and multiranges — loaded from the server's catalog
+  (`load`, with what each type is built from and its array type) or added by hand; anonymous
+  `record` and `unknown` decode too. Receive rule found by the live differential and pinned with
+  binary COPY: an array's element type and a record field's type are held to the expected OID only
+  when that is a built-in type. Oracle (now creates enum, composite, nested composite, domain,
+  float8 range and a table with a dropped column): 419 values and 2320 receive inputs, 0 differ;
+  the loaded registry is recorded (`testdata/types.tsv`) and replayed.
+
 - **2026-12-02** — P3.d1: arrays of every supported element type (N dimensions, lower bounds,
   NULLs, the delimiter and quoting), the built-in ranges and multiranges (`container.zig`), with the
   server's canonical form on receive (discrete `[a,b)`, empty detection, multirange sort and merge);

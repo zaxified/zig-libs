@@ -7,8 +7,9 @@ decoded into Zig values and encoded from them.
 pinned server, and codecs for bool, the integers, the OID family, the floats, numeric, money, the
 character types, `"char"`, bytea, uuid, bit strings, json/jsonb/jsonpath/xml, pg_lsn, tid, the
 network, geometric and time types, arrays of all of them, the built-in ranges and multiranges,
-with a dynamic `Value` chosen by a column's type OID. Planned (SPEC.md, Backlog): enums,
-composites, user-defined types, and mapping rows into structs and
+with a dynamic `Value` chosen by a column's type OID; user-defined enums, composites, domains and
+their arrays and ranges through a `Registry` loaded from the server's catalog. Planned (SPEC.md,
+Backlog): mapping rows into structs and
 Zig values into parameters.
 
 **Model after:** the PostgreSQL 19.0 server's send/receive and output functions, observed as a

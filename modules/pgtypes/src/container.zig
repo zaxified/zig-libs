@@ -39,6 +39,7 @@ const catalog = @import("gen/types.zig");
 const oid = catalog.oid;
 const Value = value.Value;
 const DecodeError = value.DecodeError;
+const Registry = @import("registry.zig").Registry;
 
 /// The server's array dimension limit (MAXDIM).
 pub const max_dims = 6;
@@ -55,6 +56,8 @@ pub const Array = struct {
 };
 
 pub const Range = struct {
+    /// The range type OID.
+    type: u32,
     /// The subtype OID.
     sub: u32,
     empty: bool,
@@ -73,15 +76,16 @@ pub const Multirange = struct {
 
 // ── arrays ───────────────────────────────────────────────────────────────────
 
-/// Decodes an array of element type `elem` in binary.
-pub fn decodeArrayBinary(gpa: Allocator, elem: u32, b: []const u8) DecodeError!Array {
+/// Decodes an array of element type `elem` in binary (`reg`: user-defined
+/// element types).
+pub fn decodeArrayBinary(gpa: Allocator, reg: ?*const Registry, elem: u32, b: []const u8) DecodeError!Array {
     var r: Reader = .{ .b = b };
     const ndim = try r.int(i32);
     const flags = try r.int(i32);
     const elem_oid = try r.int(u32);
     if (ndim < 0 or ndim > max_dims) return error.InvalidBinary;
     if (flags != 0 and flags != 1) return error.InvalidBinary;
-    if (elem_oid != elem) return error.InvalidBinary;
+    if (elem_oid != elem and checksOid(elem)) return error.InvalidBinary;
     var dims_buf: [max_dims]Dim = undefined;
     var total: u64 = 1;
     for (0..@intCast(ndim)) |i| {
@@ -95,6 +99,9 @@ pub fn decodeArrayBinary(gpa: Allocator, elem: u32, b: []const u8) DecodeError!A
         if (total > max_items) return error.InvalidBinary;
     }
     if (ndim == 0) total = 0;
+    // Each element takes at least its length word: no allocation past what
+    // the bytes can hold.
+    if (total > (b.len - r.i) / 4) return error.InvalidBinary;
     const items = try gpa.alloc(?Value, @intCast(total));
     for (items) |*it| {
         const len = try r.int(i32);
@@ -104,7 +111,7 @@ pub fn decodeArrayBinary(gpa: Allocator, elem: u32, b: []const u8) DecodeError!A
         }
         if (len < 0) return error.InvalidBinary;
         const bytes = try r.take(@intCast(len));
-        it.* = value.decode(gpa, elem, .binary, bytes) catch |e| return switch (e) {
+        it.* = value.decodeIn(gpa, reg, elem, .binary, bytes) catch |e| return switch (e) {
             error.InvalidText => error.InvalidBinary,
             else => e,
         };
@@ -112,6 +119,14 @@ pub fn decodeArrayBinary(gpa: Allocator, elem: u32, b: []const u8) DecodeError!A
     if (!r.done()) return error.InvalidBinary;
     const dims: []const Dim = if (total == 0) &.{} else try gpa.dupe(Dim, dims_buf[0..@intCast(ndim)]);
     return .{ .elem = elem, .dims = dims, .items = items };
+}
+
+/// The server holds the element type an array names (and the type a record
+/// field names) to the expected one only when that is a built-in type; any
+/// OID passes for a user-defined one (observed: arrays and composite fields
+/// of enums, domains, composites, ranges, an information_schema domain).
+fn checksOid(expected: u32) bool {
+    return value.lookup(expected) != null;
 }
 
 /// The server's limit on the number of array elements (MaxArraySize).
@@ -236,9 +251,9 @@ fn isSpace(c: u8) bool {
 }
 
 /// Decodes the server's text output of an array of element type `elem`.
-pub fn decodeArrayText(gpa: Allocator, elem: u32, s: []const u8) DecodeError!Array {
+pub fn decodeArrayText(gpa: Allocator, reg: ?*const Registry, elem: u32, s: []const u8) DecodeError!Array {
     const delim = delimiterOf(elem);
-    var p: TextParser = .{ .s = s, .gpa = gpa, .elem = elem, .delim = delim };
+    var p: TextParser = .{ .s = s, .gpa = gpa, .reg = reg, .elem = elem, .delim = delim };
     var dims_buf: [max_dims]Dim = undefined;
     var ndim: usize = 0;
     var explicit = false;
@@ -280,6 +295,7 @@ const TextParser = struct {
     s: []const u8,
     i: usize = 0,
     gpa: Allocator,
+    reg: ?*const Registry,
     elem: u32,
     delim: u8,
 
@@ -347,7 +363,7 @@ const TextParser = struct {
                     try buf.append(p.gpa, e);
                 } else try buf.append(p.gpa, c);
             }
-            return try value.decode(p.gpa, p.elem, .text, try buf.toOwnedSlice(p.gpa));
+            return try value.decodeIn(p.gpa, p.reg, p.elem, .text, try buf.toOwnedSlice(p.gpa));
         }
         const start = p.i;
         while (p.peek()) |c| {
@@ -357,7 +373,7 @@ const TextParser = struct {
         const raw = p.s[start..p.i];
         if (raw.len == 0) return error.InvalidText;
         if (std.ascii.eqlIgnoreCase(raw, "NULL")) return null;
-        return try value.decode(p.gpa, p.elem, .text, raw);
+        return try value.decodeIn(p.gpa, p.reg, p.elem, .text, raw);
     }
 };
 
@@ -369,32 +385,52 @@ const f_ub_inc: u8 = 0x04;
 const f_lb_inf: u8 = 0x08;
 const f_ub_inf: u8 = 0x10;
 
-/// Decodes a range of subtype `sub` in binary, made canonical as the server
-/// makes it.
-pub fn decodeRangeBinary(gpa: Allocator, sub: u32, b: []const u8) DecodeError!Range {
+/// What decoding a range type needs: its subtype, and whether the server
+/// makes it discrete (`[a,b)`).
+pub const RangeInfo = struct { type: u32, sub: u32, discrete: bool };
+
+/// A built-in range type, or a user-defined one in `reg` that has no
+/// canonical function (one that has runs code this module cannot); null
+/// otherwise.
+pub fn rangeInfo(reg: ?*const Registry, range_oid: u32) ?RangeInfo {
+    if (value.lookup(range_oid)) |t| {
+        if (t.kind != 'r') return null;
+        const discrete = range_oid == oid.int4range or range_oid == oid.int8range or range_oid == oid.daterange;
+        return .{ .type = range_oid, .sub = t.sub, .discrete = discrete };
+    }
+    const u = (reg orelse return null).get(range_oid) orelse return null;
+    return switch (u.kind) {
+        .range => |x| if (x.canonical) null else .{ .type = range_oid, .sub = x.sub, .discrete = false },
+        else => null,
+    };
+}
+
+/// Decodes a range in binary, made canonical as the server makes it.
+pub fn decodeRangeBinary(gpa: Allocator, reg: ?*const Registry, range_oid: u32, b: []const u8) DecodeError!Range {
+    const info = rangeInfo(reg, range_oid) orelse return error.UnsupportedType;
     var r: Reader = .{ .b = b };
     const flags = try r.byte();
-    var rg: Range = .{ .sub = sub, .empty = false, .lower = null, .upper = null, .lower_inc = flags & f_lb_inc != 0, .upper_inc = flags & f_ub_inc != 0 };
-    if (flags & (f_empty | f_lb_inf) == 0) rg.lower = try boundBinary(gpa, sub, &r);
-    if (flags & (f_empty | f_ub_inf) == 0) rg.upper = try boundBinary(gpa, sub, &r);
+    var rg: Range = .{ .type = range_oid, .sub = info.sub, .empty = false, .lower = null, .upper = null, .lower_inc = flags & f_lb_inc != 0, .upper_inc = flags & f_ub_inc != 0 };
+    if (flags & (f_empty | f_lb_inf) == 0) rg.lower = try boundBinary(gpa, reg, info.sub, &r);
+    if (flags & (f_empty | f_ub_inf) == 0) rg.upper = try boundBinary(gpa, reg, info.sub, &r);
     if (!r.done()) return error.InvalidBinary;
-    if (flags & f_empty != 0) return emptyRange(sub);
-    return canonical(gpa, rg) catch |e| switch (e) {
+    if (flags & f_empty != 0) return emptyRange(info);
+    return canonical(gpa, rg, info) catch |e| switch (e) {
         error.InvalidText => error.InvalidBinary,
         else => e,
     };
 }
 
-fn emptyRange(sub: u32) Range {
-    return .{ .sub = sub, .empty = true, .lower = null, .upper = null, .lower_inc = false, .upper_inc = false };
+fn emptyRange(info: RangeInfo) Range {
+    return .{ .type = info.type, .sub = info.sub, .empty = true, .lower = null, .upper = null, .lower_inc = false, .upper_inc = false };
 }
 
-fn boundBinary(gpa: Allocator, sub: u32, r: *Reader) DecodeError!*const Value {
+fn boundBinary(gpa: Allocator, reg: ?*const Registry, sub: u32, r: *Reader) DecodeError!*const Value {
     const len = try r.int(i32);
     if (len < 0) return error.InvalidBinary;
     const bytes = try r.take(@intCast(len));
     const v = try gpa.create(Value);
-    v.* = value.decode(gpa, sub, .binary, bytes) catch |e| return switch (e) {
+    v.* = value.decodeIn(gpa, reg, sub, .binary, bytes) catch |e| return switch (e) {
         error.InvalidText => error.InvalidBinary,
         else => e,
     };
@@ -404,17 +440,17 @@ fn boundBinary(gpa: Allocator, sub: u32, r: *Reader) DecodeError!*const Value {
 /// The server's canonical form: an infinite bound is exclusive; a discrete
 /// range is `[a,b)`; equal bounds not both inclusive make it empty; a lower
 /// bound above the upper one is refused.
-fn canonical(gpa: Allocator, in: Range) DecodeError!Range {
+fn canonical(gpa: Allocator, in: Range, info: RangeInfo) DecodeError!Range {
     var rg = in;
     if (rg.lower == null) rg.lower_inc = false;
     if (rg.upper == null) rg.upper_inc = false;
     if (rg.lower != null and rg.upper != null) switch (try compare(rg.lower.?.*, rg.upper.?.*)) {
         .gt => return error.InvalidText,
-        .eq => if (!(rg.lower_inc and rg.upper_inc)) return emptyRange(rg.sub),
+        .eq => if (!(rg.lower_inc and rg.upper_inc)) return emptyRange(info),
         .lt => {},
     };
-    switch (rg.sub) {
-        oid.int4, oid.int8, oid.date => {
+    if (info.discrete) {
+        {
             // A date's infinities stay as they are, flags included.
             if (rg.lower) |l| if (!rg.lower_inc and !isInfinite(l.*)) {
                 rg.lower = try step(gpa, l.*);
@@ -424,11 +460,10 @@ fn canonical(gpa: Allocator, in: Range) DecodeError!Range {
                 rg.upper = try step(gpa, u.*);
                 rg.upper_inc = false;
             };
-        },
-        else => {},
+        }
     }
     if (rg.lower != null and rg.upper != null) {
-        if (try compare(rg.lower.?.*, rg.upper.?.*) == .eq and !(rg.lower_inc and rg.upper_inc)) return emptyRange(rg.sub);
+        if (try compare(rg.lower.?.*, rg.upper.?.*) == .eq and !(rg.lower_inc and rg.upper_inc)) return emptyRange(info);
     }
     return rg;
 }
@@ -449,9 +484,23 @@ fn step(gpa: Allocator, v: Value) DecodeError!*const Value {
     return out;
 }
 
-/// The subtype order of the built-in range subtypes.
+/// The subtypes a range can have here: the built-in ones' and the scalar
+/// types with a plain order (a domain over one counts as it).
+pub fn orderable(t: u32) bool {
+    return switch (t) {
+        oid.int2, oid.int4, oid.int8, oid.float4, oid.float8, oid.numeric, oid.date, oid.time, oid.timestamp, oid.timestamptz => true,
+        else => false,
+    };
+}
+
+/// The server's order of the `orderable` types (floats: NaN above
+/// everything and equal to itself, -0 equal to 0).
 fn compare(a: Value, b: Value) DecodeError!std.math.Order {
     return switch (a) {
+        .int2 => |x| std.math.order(x, b.int2),
+        .float4 => |x| floatOrder(x, b.float4),
+        .float8 => |x| floatOrder(x, b.float8),
+        .time => |x| std.math.order(x, b.time),
         .int4 => |x| std.math.order(x, b.int4),
         .int8 => |x| std.math.order(x, b.int8),
         .date => |x| std.math.order(x, b.date),
@@ -460,6 +509,13 @@ fn compare(a: Value, b: Value) DecodeError!std.math.Order {
         .numeric => |x| numeric.compare(x, b.numeric),
         else => error.UnsupportedType,
     };
+}
+
+fn floatOrder(x: anytype, y: @TypeOf(x)) std.math.Order {
+    const xn = std.math.isNan(x);
+    const yn = std.math.isNan(y);
+    if (xn or yn) return std.math.order(@intFromBool(xn), @intFromBool(yn));
+    return std.math.order(x, y);
 }
 
 pub fn encodeRangeBinary(w: *Writer, rg: Range) Writer.Error!void {
@@ -497,11 +553,12 @@ fn writeBound(w: *Writer, v: Value) Writer.Error!void {
     try w.writeByte('"');
 }
 
-/// Decodes the server's text output of a range of subtype `sub`.
-pub fn decodeRangeText(gpa: Allocator, sub: u32, s: []const u8) DecodeError!Range {
-    if (std.mem.eql(u8, s, "empty")) return emptyRange(sub);
-    var p: RangeParser = .{ .s = s, .gpa = gpa };
-    const rg = try p.range(sub);
+/// Decodes the server's text output of a range.
+pub fn decodeRangeText(gpa: Allocator, reg: ?*const Registry, range_oid: u32, s: []const u8) DecodeError!Range {
+    const info = rangeInfo(reg, range_oid) orelse return error.UnsupportedType;
+    if (std.mem.eql(u8, s, "empty")) return emptyRange(info);
+    var p: RangeParser = .{ .s = s, .gpa = gpa, .reg = reg, .info = info };
+    const rg = try p.range();
     if (p.i != s.len) return error.InvalidText;
     return rg;
 }
@@ -510,8 +567,10 @@ const RangeParser = struct {
     s: []const u8,
     i: usize = 0,
     gpa: Allocator,
+    reg: ?*const Registry,
+    info: RangeInfo,
 
-    fn range(p: *RangeParser, sub: u32) DecodeError!Range {
+    fn range(p: *RangeParser) DecodeError!Range {
         if (p.i >= p.s.len) return error.InvalidText;
         const lo_inc = switch (p.s[p.i]) {
             '[' => true,
@@ -519,10 +578,10 @@ const RangeParser = struct {
             else => return error.InvalidText,
         };
         p.i += 1;
-        const lower = try p.bound(sub, ',');
+        const lower = try p.bound();
         if (p.i >= p.s.len or p.s[p.i] != ',') return error.InvalidText;
         p.i += 1;
-        const upper = try p.bound(sub, ']');
+        const upper = try p.bound();
         if (p.i >= p.s.len) return error.InvalidText;
         const up_inc = switch (p.s[p.i]) {
             ']' => true,
@@ -530,54 +589,60 @@ const RangeParser = struct {
             else => return error.InvalidText,
         };
         p.i += 1;
-        const rg: Range = .{ .sub = sub, .empty = false, .lower = lower, .upper = upper, .lower_inc = lo_inc, .upper_inc = up_inc };
+        const rg: Range = .{ .type = p.info.type, .sub = p.info.sub, .empty = false, .lower = lower, .upper = upper, .lower_inc = lo_inc, .upper_inc = up_inc };
         // The server's output is already canonical: reading it changes nothing.
-        const c = try canonical(p.gpa, rg);
+        const c = try canonical(p.gpa, rg, p.info);
         if (c.empty or c.lower_inc != rg.lower_inc or c.upper_inc != rg.upper_inc) return error.InvalidText;
         return rg;
     }
 
     /// A bound up to `,` or the closing bracket; null when empty (infinite).
-    fn bound(p: *RangeParser, sub: u32, comptime stop: u8) DecodeError!?*const Value {
-        _ = stop;
-        var text: []const u8 = undefined;
-        if (p.i < p.s.len and p.s[p.i] == '"') {
-            p.i += 1;
-            var buf: std.ArrayList(u8) = .empty;
-            while (true) {
-                if (p.i >= p.s.len) return error.InvalidText;
-                const c = p.s[p.i];
-                p.i += 1;
-                if (c == '"' or c == '\\') {
-                    if (p.i < p.s.len and p.s[p.i] == c) {
-                        try buf.append(p.gpa, c);
-                        p.i += 1;
-                        continue;
-                    }
-                    if (c == '\\') return error.InvalidText;
-                    break;
-                }
-                try buf.append(p.gpa, c);
-            }
-            text = try buf.toOwnedSlice(p.gpa);
-        } else {
+    fn bound(p: *RangeParser) DecodeError!?*const Value {
+        const text = if (p.i < p.s.len and p.s[p.i] == '"')
+            try readQuoted(p.gpa, p.s, &p.i)
+        else blk: {
             const start = p.i;
             while (p.i < p.s.len) : (p.i += 1) {
                 const c = p.s[p.i];
                 if (c == ',' or c == ']' or c == ')' or c == '"' or c == '\\' or c == '(' or c == '[' or isSpace(c)) break;
             }
             if (p.i == start) return null;
-            text = p.s[start..p.i];
-        }
+            break :blk p.s[start..p.i];
+        };
         const v = try p.gpa.create(Value);
-        v.* = try value.decode(p.gpa, sub, .text, text);
+        v.* = try value.decodeIn(p.gpa, p.reg, p.info.sub, .text, text);
         return v;
     }
 };
 
+/// A `"…"` field of a range or record (at `i.*`): `""` is a quote, `\x` is x.
+fn readQuoted(gpa: Allocator, s: []const u8, i: *usize) DecodeError![]const u8 {
+    std.debug.assert(s[i.*] == '"');
+    i.* += 1;
+    var buf: std.ArrayList(u8) = .empty;
+    while (true) {
+        if (i.* >= s.len) return error.InvalidText;
+        const c = s[i.*];
+        i.* += 1;
+        if (c == '\\') {
+            if (i.* >= s.len) return error.InvalidText;
+            try buf.append(gpa, s[i.*]);
+            i.* += 1;
+        } else if (c == '"') {
+            if (i.* < s.len and s[i.*] == '"') {
+                try buf.append(gpa, '"');
+                i.* += 1;
+            } else break;
+        } else try buf.append(gpa, c);
+    }
+    return buf.toOwnedSlice(gpa);
+}
+
 // ── multiranges ──────────────────────────────────────────────────────────────
 
-pub fn decodeMultirangeBinary(gpa: Allocator, range_oid: u32, sub: u32, b: []const u8) DecodeError!Multirange {
+/// Decodes a multirange of range type `range_oid` in binary.
+pub fn decodeMultirangeBinary(gpa: Allocator, reg: ?*const Registry, range_oid: u32, b: []const u8) DecodeError!Multirange {
+    _ = rangeInfo(reg, range_oid) orelse return error.UnsupportedType;
     var r: Reader = .{ .b = b };
     const n = try r.int(i32);
     if (n < 0) return error.InvalidBinary;
@@ -585,7 +650,7 @@ pub fn decodeMultirangeBinary(gpa: Allocator, range_oid: u32, sub: u32, b: []con
     for (0..@intCast(n)) |_| {
         const len = try r.int(i32);
         if (len < 0) return error.InvalidBinary;
-        try list.append(gpa, try decodeRangeBinary(gpa, sub, try r.take(@intCast(len))));
+        try list.append(gpa, try decodeRangeBinary(gpa, reg, range_oid, try r.take(@intCast(len))));
     }
     if (!r.done()) return error.InvalidBinary;
     return .{ .range = range_oid, .ranges = try normalise(gpa, list.items) };
@@ -673,12 +738,13 @@ pub fn formatMultirangeText(w: *Writer, m: Multirange) Writer.Error!void {
     try w.writeByte('}');
 }
 
-pub fn decodeMultirangeText(gpa: Allocator, range_oid: u32, sub: u32, s: []const u8) DecodeError!Multirange {
+pub fn decodeMultirangeText(gpa: Allocator, reg: ?*const Registry, range_oid: u32, s: []const u8) DecodeError!Multirange {
+    const info = rangeInfo(reg, range_oid) orelse return error.UnsupportedType;
     if (s.len < 2 or s[0] != '{' or s[s.len - 1] != '}') return error.InvalidText;
     var list: std.ArrayList(Range) = .empty;
-    var p: RangeParser = .{ .s = s[0 .. s.len - 1], .i = 1, .gpa = gpa };
+    var p: RangeParser = .{ .s = s[0 .. s.len - 1], .i = 1, .gpa = gpa, .reg = reg, .info = info };
     if (p.i < p.s.len) while (true) {
-        try list.append(gpa, try p.range(sub));
+        try list.append(gpa, try p.range());
         if (p.i == p.s.len) break;
         if (p.s[p.i] != ',') return error.InvalidText;
         p.i += 1;
@@ -686,7 +752,117 @@ pub fn decodeMultirangeText(gpa: Allocator, range_oid: u32, sub: u32, s: []const
     // The server's output is normalised: reading it changes nothing.
     const norm = try normalise(gpa, list.items);
     if (norm.len != list.items.len) return error.InvalidText;
+    for (norm, list.items) |x, y| if (x.lower != y.lower) return error.InvalidText;
     return .{ .range = range_oid, .ranges = norm };
+}
+
+// ── records ──────────────────────────────────────────────────────────────────
+
+pub const Record = struct {
+    /// The composite type, or `oid.record` for an anonymous row.
+    type: u32,
+    fields: []const Field,
+};
+
+pub const Field = struct {
+    /// The field's type OID as the binary form names it.
+    type: u32,
+    /// Null is SQL NULL.
+    value: ?Value,
+};
+
+/// Decodes a record in binary: a field count (i32), then per field its type
+/// OID, a length (i32, -1 for NULL) and its bytes. `attrs`: the composite
+/// type's field types: the count must match, and each OID where the field's
+/// type is built-in (null: an anonymous record, any field type with a
+/// codec).
+pub fn decodeRecordBinary(gpa: Allocator, reg: ?*const Registry, type_oid: u32, attrs: ?[]const u32, b: []const u8) DecodeError!Record {
+    var r: Reader = .{ .b = b };
+    const n = try r.int(i32);
+    if (n < 0) return error.InvalidBinary;
+    if (attrs) |a| if (a.len != n) return error.InvalidBinary;
+    // Each field takes at least 8 bytes: no allocation past what the bytes hold.
+    if (@as(usize, @intCast(n)) > (b.len - r.i) / 8) return error.InvalidBinary;
+    const fields = try gpa.alloc(Field, @intCast(n));
+    for (fields, 0..) |*f, i| {
+        const named = try r.int(u32);
+        // A composite's field is its attribute's type, whatever OID passed.
+        const t = if (attrs) |a| a[i] else named;
+        if (t != named and checksOid(t)) return error.InvalidBinary;
+        const len = try r.int(i32);
+        f.* = .{ .type = t, .value = null };
+        if (len == -1) continue;
+        if (len < 0) return error.InvalidBinary;
+        f.value = value.decodeIn(gpa, reg, t, .binary, try r.take(@intCast(len))) catch |e| return switch (e) {
+            error.InvalidText => error.InvalidBinary,
+            else => e,
+        };
+    }
+    if (!r.done()) return error.InvalidBinary;
+    return .{ .type = type_oid, .fields = fields };
+}
+
+pub fn encodeRecordBinary(w: *Writer, rec: Record) Writer.Error!void {
+    try writeInt(w, i32, @intCast(rec.fields.len));
+    for (rec.fields) |f| {
+        try writeInt(w, u32, f.type);
+        if (f.value) |v| {
+            var cw: Writer.Discarding = .init(&.{});
+            value.encodeBinary(&cw.writer, v) catch unreachable;
+            try writeInt(w, i32, @intCast(cw.count));
+            try value.encodeBinary(w, v);
+        } else try writeInt(w, i32, -1);
+    }
+}
+
+/// `(` the fields joined by `,` `)`: nothing for NULL, a field quoted when
+/// empty or holding `"`, `\`, `,`, a parenthesis or white space (`"` and `\`
+/// doubled).
+pub fn formatRecordText(w: *Writer, rec: Record) Writer.Error!void {
+    try w.writeByte('(');
+    for (rec.fields, 0..) |f, i| {
+        if (i > 0) try w.writeByte(',');
+        const v = f.value orelse continue;
+        var scan: Quoter = .{ .special = "\"\\,()" };
+        try scan.run(v);
+        if (scan.len != 0 and !scan.quote) {
+            try value.formatText(w, v);
+            continue;
+        }
+        var esc: Quoter = .{ .out = w, .escape = .double };
+        try w.writeByte('"');
+        try esc.run(v);
+        try w.writeByte('"');
+    }
+    try w.writeByte(')');
+}
+
+/// Decodes the server's text output of a composite type with field types
+/// `attrs`.
+pub fn decodeRecordText(gpa: Allocator, reg: ?*const Registry, type_oid: u32, attrs: []const u32, s: []const u8) DecodeError!Record {
+    if (s.len < 2 or s[0] != '(' or s[s.len - 1] != ')') return error.InvalidText;
+    const fields = try gpa.alloc(Field, attrs.len);
+    const body = s[0 .. s.len - 1];
+    var i: usize = 1;
+    for (fields, attrs, 0..) |*f, t, k| {
+        if (k > 0) {
+            if (i >= body.len or body[i] != ',') return error.InvalidText;
+            i += 1;
+        }
+        f.* = .{ .type = t, .value = null };
+        const text = if (i < body.len and body[i] == '"') try readQuoted(gpa, body, &i) else blk: {
+            const start = i;
+            while (i < body.len and body[i] != ',') : (i += 1) {
+                const c = body[i];
+                if (c == '"' or c == '\\' or c == '(' or c == ')' or isSpace(c)) return error.InvalidText;
+            }
+            if (i == start) continue; // NULL
+            break :blk body[start..i];
+        };
+        f.value = try value.decodeIn(gpa, reg, t, .text, text);
+    }
+    if (i != body.len) return error.InvalidText;
+    return .{ .type = type_oid, .fields = fields };
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -741,16 +917,16 @@ test "arrays: the server's binary and text forms (observed with array_send)" {
         .{ "{NULL,1}", "\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x17\x00\x00\x00\x02\x00\x00\x00\x01\xff\xff\xff\xff\x00\x00\x00\x04\x00\x00\x00\x01" },
     };
     for (cases) |c| {
-        const arr = try decodeArrayBinary(a, oid.int4, c[1]);
+        const arr = try decodeArrayBinary(a, null, oid.int4, c[1]);
         const t = try textOfArray(arr);
         defer testing.allocator.free(t);
         try testing.expectEqualStrings(c[0], t);
-        const back = try decodeArrayText(a, oid.int4, c[0]);
+        const back = try decodeArrayText(a, null, oid.int4, c[0]);
         var aw: Writer.Allocating = .init(a);
         try encodeArrayBinary(&aw.writer, back);
         try testing.expectEqualSlices(u8, c[1], aw.written());
     }
-    const txt = try decodeArrayText(a, oid.text, "{\"a b\",\"\",\"NULL\",\"x\\\"y\",\"{\",\",\",NULL}");
+    const txt = try decodeArrayText(a, null, oid.text, "{\"a b\",\"\",\"NULL\",\"x\\\"y\",\"{\",\",\",NULL}");
     try testing.expectEqual(@as(usize, 7), txt.items.len);
     try testing.expectEqualStrings("x\"y", txt.items[3].?.text);
     try testing.expect(txt.items[6] == null);
@@ -758,7 +934,7 @@ test "arrays: the server's binary and text forms (observed with array_send)" {
     defer testing.allocator.free(t);
     try testing.expectEqualStrings("{\"a b\",\"\",\"NULL\",\"x\\\"y\",\"{\",\",\",NULL}", t);
     // box arrays use `;`.
-    const bx = try decodeArrayText(a, oid.box, "{(2,3),(0,0);(1,1),(0,0)}");
+    const bx = try decodeArrayText(a, null, oid.box, "{(2,3),(0,0);(1,1),(0,0)}");
     try testing.expectEqual(@as(usize, 2), bx.items.len);
 }
 
@@ -767,12 +943,12 @@ test "arrays: refusals" {
     defer arena.deinit();
     const a = arena.allocator();
     // Element type other than the array's.
-    try testing.expectError(error.InvalidBinary, decodeArrayBinary(a, oid.int8, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17"));
+    try testing.expectError(error.InvalidBinary, decodeArrayBinary(a, null, oid.int8, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17"));
     // Flags 2, 7 dimensions.
-    try testing.expectError(error.InvalidBinary, decodeArrayBinary(a, oid.int4, "\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x17"));
-    try testing.expectError(error.InvalidBinary, decodeArrayBinary(a, oid.int4, "\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x17"));
+    try testing.expectError(error.InvalidBinary, decodeArrayBinary(a, null, oid.int4, "\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x17"));
+    try testing.expectError(error.InvalidBinary, decodeArrayBinary(a, null, oid.int4, "\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x17"));
     for ([_][]const u8{ "{{1},{2,3}}", "{1,{2}}", "{{}}", "[1:2]={1}", "{1,}", "{1 }", "" }) |s|
-        try testing.expectError(error.InvalidText, decodeArrayText(a, oid.int4, s));
+        try testing.expectError(error.InvalidText, decodeArrayText(a, null, oid.int4, s));
 }
 
 test "ranges: canonical discrete forms, empty, infinite bounds (observed with range_send)" {
@@ -783,22 +959,23 @@ test "ranges: canonical discrete forms, empty, infinite bounds (observed with ra
     var aw: Writer.Allocating = .init(a);
     const one: Value = .{ .int4 = 1 };
     const ten: Value = .{ .int4 = 10 };
-    const rg = try canonical(a, .{ .sub = oid.int4, .empty = false, .lower = &one, .upper = &ten, .lower_inc = true, .upper_inc = true });
+    const info = rangeInfo(null, oid.int4range).?;
+    const rg = try canonical(a, .{ .type = oid.int4range, .sub = oid.int4, .empty = false, .lower = &one, .upper = &ten, .lower_inc = true, .upper_inc = true }, info);
     try encodeRangeBinary(&aw.writer, rg);
     try testing.expectEqualSlices(u8, "\x02\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00\x0b", aw.written());
-    const from_bin = try decodeRangeBinary(a, oid.int4, "\x00\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00\x05"); // (1,5)
+    const from_bin = try decodeRangeBinary(a, null, oid.int4range, "\x00\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00\x05"); // (1,5)
     var tw: Writer.Allocating = .init(a);
     try formatRangeText(&tw.writer, from_bin);
     try testing.expectEqualStrings("[2,5)", tw.written());
-    try testing.expect((try decodeRangeBinary(a, oid.int4, "\x00\x00\x00\x00\x04\x00\x00\x00\x03\x00\x00\x00\x04\x00\x00\x00\x03")).empty);
-    try testing.expectError(error.InvalidBinary, decodeRangeBinary(a, oid.int4, "\x00\x00\x00\x00\x04\x00\x00\x00\x05\x00\x00\x00\x04\x00\x00\x00\x03"));
-    const inf = try decodeRangeText(a, oid.int4, "(,6)");
+    try testing.expect((try decodeRangeBinary(a, null, oid.int4range, "\x00\x00\x00\x00\x04\x00\x00\x00\x03\x00\x00\x00\x04\x00\x00\x00\x03")).empty);
+    try testing.expectError(error.InvalidBinary, decodeRangeBinary(a, null, oid.int4range, "\x00\x00\x00\x00\x04\x00\x00\x00\x05\x00\x00\x00\x04\x00\x00\x00\x03"));
+    const inf = try decodeRangeText(a, null, oid.int4range, "(,6)");
     try testing.expect(inf.lower == null and inf.upper.?.int4 == 6);
-    const ts = try decodeRangeText(a, oid.timestamp, "[\"2000-01-01 00:00:00\",\"2000-01-02 00:00:00\")");
+    const ts = try decodeRangeText(a, null, oid.tsrange, "[\"2000-01-01 00:00:00\",\"2000-01-02 00:00:00\")");
     tw.clearRetainingCapacity();
     try formatRangeText(&tw.writer, ts);
     try testing.expectEqualStrings("[\"2000-01-01 00:00:00\",\"2000-01-02 00:00:00\")", tw.written());
-    try testing.expectError(error.InvalidText, decodeRangeText(a, oid.int4, "[1,11]")); // not canonical
+    try testing.expectError(error.InvalidText, decodeRangeText(a, null, oid.int4range, "[1,11]")); // not canonical
 }
 
 test "multiranges: merged and sorted as the server sends them" {
@@ -816,12 +993,12 @@ test "multiranges: merged and sorted as the server sends them" {
         try writeInt(&b.writer, i32, 4);
         try writeInt(&b.writer, i32, x[1]);
     }
-    const m = try decodeMultirangeBinary(a, oid.int4range, oid.int4, b.written());
+    const m = try decodeMultirangeBinary(a, null, oid.int4range, b.written());
     var tw: Writer.Allocating = .init(a);
     try formatMultirangeText(&tw.writer, m);
     try testing.expectEqualStrings("{[1,5),[7,9)}", tw.written());
-    const t = try decodeMultirangeText(a, oid.int4range, oid.int4, "{[1,5),[7,9)}");
+    const t = try decodeMultirangeText(a, null, oid.int4range, "{[1,5),[7,9)}");
     try testing.expectEqual(@as(usize, 2), t.ranges.len);
-    try testing.expectError(error.InvalidText, decodeMultirangeText(a, oid.int4range, oid.int4, "{[1,3),[3,5)}"));
-    try testing.expectEqual(@as(usize, 0), (try decodeMultirangeText(a, oid.int4range, oid.int4, "{}")).ranges.len);
+    try testing.expectError(error.InvalidText, decodeMultirangeText(a, null, oid.int4range, "{[1,3),[3,5)}"));
+    try testing.expectEqual(@as(usize, 0), (try decodeMultirangeText(a, null, oid.int4range, "{}")).ranges.len);
 }
