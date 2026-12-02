@@ -5,7 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-02** — P3.g2 mutation audit (whole module): 82 new tests through the public API
+- **2026-12-02** — P3.g2 mutation audit (whole module): 83 new tests through the public API
   (`src/map_test.zig`, `src/codec_test.zig`, `src/container_test.zig`) for the behaviours no test
   pinned. Fix found by them: `bind`/`bindFor` leaked the result's first array when allocating the
   second or third failed (OutOfMemory sweep from the first allocation now).
