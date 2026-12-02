@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-03** — P3.h5: delta mutation audit (812 mutants over P3.h's code: 785 killed, 27
+  argued) with `src/textsearch_test.zig` and `src/extension_test.zig`. Fixed: a tsvector text
+  position number past 2^31 is read as the server reads it (a C int keeping its low 14 bits:
+  `a:2147483649` is `'a':1`), it was refused. Documented: binary input's order of a repeated
+  word's copies differs from the server's past a dozen lexemes (its sort is not stable). Card:
+  Scope parity, no-panic sweep recorded, mutation 2959/3100 (141 eq).
+
 - **2026-12-02** — P3.h4: no-panic sweep, class 2. `encodeBinary`/`formatText` of a hand-built
   value breaking decode's guarantees is a checked panic with a message in every build: an array's
   items not filling its dimensions (was an out-of-bounds read in text, malformed bytes in binary)
