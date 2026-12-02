@@ -958,6 +958,147 @@ test "applyLdapResult: libpq's reading -- blanks, quotes and escapes, an empty v
     _ = env;
 }
 
+test "parseLdapUrl: the edges of libpq's checks -- a short URL, empty tails, blanks before the port, the port range, the scope's case" {
+    const bad = [_][2][]const u8{
+        // Shorter than the scheme.
+        .{ "", "scheme must be ldap://" },
+        .{ "ldap:/", "scheme must be ldap://" },
+        // Each part must be non-empty, also at the very end.
+        .{ "ldap://h/dc=x?", "must have exactly one attribute" },
+        .{ "ldap://h/dc=x?a??", "must have search scope (base/one/sub)" },
+        .{ "ldap://h/dc=x?a?sub?", "no filter" },
+        // A blank is not a number.
+        .{ "ldap://h: /dc=x?a?sub?f", "invalid port number" },
+    };
+    for (bad) |c| {
+        var m: std.ArrayList(u8) = .empty;
+        defer m.deinit(testing.allocator);
+        try testing.expectError(error.InvalidLdapUrl, parseLdapUrl(c[0], &m, testing.allocator));
+        var want: [160]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "invalid LDAP URL \"{s}\": {s}", .{ c[0], c[1] }), m.items);
+    }
+    const ok = [_]struct { []const u8, u16, @FieldType(LdapQuery, "scope") }{
+        // strtol skips blanks before the digits.
+        .{ "ldap://h: 389/dc=x?a?sub?f", 389, .sub },
+        .{ "ldap://h:\t\t7/dc=x?a?sub?f", 7, .sub },
+        // The whole range of a port is accepted, 0 and 65535 too.
+        .{ "ldap://h:0/dc=x?a?sub?f", 0, .sub },
+        .{ "ldap://h:65535/dc=x?a?sub?f", 65535, .sub },
+        .{ "ldap://h:1/dc=x?a?sub?f", 1, .sub },
+        // The scope is compared without case.
+        .{ "ldap://h/dc=x?a?ONE?f", 389, .one },
+        .{ "ldap://h/dc=x?a?One?f", 389, .one },
+        .{ "ldap://h/dc=x?a?Sub?f", 389, .sub },
+        .{ "ldap://h/dc=x?a?SUB?f", 389, .sub },
+        .{ "ldap://h/dc=x?a?BaSe?f", 389, .base },
+    };
+    for (ok) |c| {
+        var m: std.ArrayList(u8) = .empty;
+        defer m.deinit(testing.allocator);
+        const q = try parseLdapUrl(c[0], &m, testing.allocator);
+        try testing.expectEqual(c[1], q.port);
+        try testing.expectEqual(c[2], q.scope);
+    }
+}
+
+test "applyLdapResult: a newline between options is a blank; an option cleared by its own empty value; the text ending inside an escape" {
+    const Case = struct { text: []const u8, want: []const [2][]const u8 = &.{}, err: ?[]const u8 = null };
+    for ([_]Case{
+        // A quoted value, then a newline, then the next option.
+        .{ .text = "host='a'\nport=1\n", .want = &.{ .{ "host", "a" }, .{ "port", "1" } } },
+        .{ .text = "host='a'\r\nport=1\n", .want = &.{ .{ "host", "a" }, .{ "port", "1" } } },
+        // An option with no value does not take the one before it.
+        .{ .text = "host=a port=\n", .want = &.{ .{ "host", "a" }, .{ "port", "" } } },
+        .{ .text = "host=a port=\nuser=u\n", .want = &.{ .{ "host", "a" }, .{ "port", "" }, .{ "user", "u" } } },
+        // The text ends right after a backslash in a quoted value.
+        .{ .text = "host='ab\\", .err = "unterminated quoted string in connection info string" },
+        .{ .text = "host='ab\\'", .err = "unterminated quoted string in connection info string" },
+    }) |c| {
+        var r: Resolved = undefined;
+        r.arena = .init(testing.allocator);
+        r.values = @splat(null);
+        defer r.arena.deinit();
+        var dg: Diagnostic = .{};
+        if (c.err) |e| {
+            try testing.expectError(error.LdapLookupFailed, applyLdapResult(&r, c.text, &dg));
+            try testing.expectEqualStrings(e, dg.ldap_text);
+            continue;
+        }
+        try applyLdapResult(&r, c.text, &dg);
+        for (c.want) |kv| try testing.expectEqualStrings(kv[1], r.values[conninfo.optionIndex(kv[0]).?].?);
+    }
+}
+
+test "service file LDAP lines: any line starting `ldap` is a URL; the failing line and libpq's text are recorded" {
+    const Case = struct { file: []const u8, line: usize, text: []const u8 };
+    var sl: ScriptedLdap = .{ .answers = &.{
+        .{ "fails", "FAIL" },
+        .{ "text", "nosuch=1\n" },
+    } };
+    const sc: Scripted = .{};
+    var env = sc.environment("u");
+    env.ldap = sl.lookup();
+    for ([_]Case{
+        // libpq's ldapServiceLookup tests the prefix `ldap`, not `ldap:`.
+        .{ .file = "[svc]\nhost=x\nldapx\n", .line = 3, .text = "invalid LDAP URL \"ldapx\": scheme must be ldap://" },
+        .{ .file = "[svc]\n#c\nldap://h/dc=x?a\n", .line = 3, .text = "invalid LDAP URL \"ldap://h/dc=x?a\": must have search scope (base/one/sub)" },
+        .{ .file = "[svc]\n\nldap://fails/dc=x?a?sub?f\n", .line = 3, .text = "no entry found on LDAP lookup" },
+        .{ .file = "[svc]\nldap://text/dc=x?a?sub?f\n", .line = 2, .text = "invalid connection option \"nosuch\"" },
+    }) |c| {
+        // The text lives in the resolver's arena: use one that outlives the call.
+        var r: Resolved = undefined;
+        r.arena = .init(testing.allocator);
+        r.values = @splat(null);
+        defer r.arena.deinit();
+        var dg: Diagnostic = .{};
+        try testing.expectError(error.LdapLookupFailed, parseServiceFile(&r, &env, c.file, "svc", &dg));
+        try testing.expectEqual(c.line, dg.line);
+        try testing.expectEqualStrings(c.text, dg.ldap_text);
+    }
+}
+
+test "codesetEncoding: every codeset name of the table maps to its PostgreSQL encoding" {
+    // glibc's charmap names, the macOS ones, IANA aliases and Windows code
+    // pages, against PostgreSQL's encoding names (the encoding docs' table).
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "UTF-8", "UTF8" },            .{ "US-ASCII", "SQL_ASCII" },
+        .{ "ISO-8859-1", "LATIN1" },     .{ "ISO-8859-2", "LATIN2" },
+        .{ "ISO-8859-3", "LATIN3" },     .{ "ISO-8859-4", "LATIN4" },
+        .{ "ISO-8859-5", "ISO_8859_5" }, .{ "ISO-8859-6", "ISO_8859_6" },
+        .{ "ISO-8859-7", "ISO_8859_7" }, .{ "ISO-8859-8", "ISO_8859_8" },
+        .{ "ISO-8859-9", "LATIN5" },     .{ "ISO-8859-10", "LATIN6" },
+        .{ "ISO-8859-13", "LATIN7" },    .{ "ISO-8859-14", "LATIN8" },
+        .{ "ISO-8859-15", "LATIN9" },    .{ "ISO-8859-16", "LATIN10" },
+        .{ "KOI8-R", "KOI8R" },          .{ "KOI8-U", "KOI8U" },
+        .{ "CP866", "WIN866" },          .{ "CP874", "WIN874" },
+        .{ "CP1250", "WIN1250" },        .{ "CP1251", "WIN1251" },
+        .{ "CP1252", "WIN1252" },        .{ "CP1253", "WIN1253" },
+        .{ "CP1254", "WIN1254" },        .{ "CP1255", "WIN1255" },
+        .{ "CP1256", "WIN1256" },        .{ "CP1257", "WIN1257" },
+        .{ "CP1258", "WIN1258" },        .{ "EUC-JP", "EUC_JP" },
+        .{ "EUC-CN", "EUC_CN" },         .{ "GB2312", "EUC_CN" },
+        .{ "EUC-KR", "EUC_KR" },         .{ "EUC-TW", "EUC_TW" },
+        .{ "BIG5", "BIG5" },             .{ "BIG5-HKSCS", "BIG5" },
+        .{ "CP950", "BIG5" },            .{ "GBK", "GBK" },
+        .{ "CP936", "GBK" },             .{ "GB18030", "GB18030" },
+        .{ "SJIS", "SJIS" },             .{ "SHIFT_JIS", "SJIS" },
+        .{ "CP932", "SJIS" },            .{ "UHC", "UHC" },
+        .{ "CP949", "UHC" },             .{ "JOHAB", "JOHAB" },
+    };
+    for (cases) |c| try testing.expectEqualStrings(c[1], codesetEncoding(c[0]) orelse return error.TestExpectedSet);
+}
+
+test "localeEncoding: the C and POSIX locales are SQL_ASCII whatever codeset the program reports" {
+    const sc: Scripted = .{};
+    var env = sc.environment("u");
+    for ([_][]const u8{ "C", "POSIX", "posix" }) |name| {
+        env.locale = .{ .ctype = name, .codeset = "UTF-8" };
+        try testing.expectEqualStrings("SQL_ASCII", localeEncoding(&env));
+    }
+    env.locale = .{ .ctype = "de_DE.UTF-8", .codeset = "UTF-8" };
+    try testing.expectEqualStrings("UTF8", localeEncoding(&env));
+}
+
 test "codesetEncoding: glibc's and macOS's codeset names, any spelling glibc folds together" {
     const cases = [_]struct { []const u8, ?[]const u8 }{
         .{ "UTF-8", "UTF8" },        .{ "utf8", "UTF8" },                  .{ "ISO-8859-1", "LATIN1" },

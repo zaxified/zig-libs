@@ -1328,6 +1328,114 @@ test "partial mode is set only right after a query or statement run is sent, bef
     }
 }
 
+test "Status.name: libpq's names of the partial-result statuses" {
+    try testing.expectEqualStrings("PGRES_SINGLE_TUPLE", Status.single_tuple.name());
+    try testing.expectEqualStrings("PGRES_TUPLES_CHUNK", Status.tuples_chunk.name());
+}
+
+test "partial mode: a chunk being filled goes with the command that is abandoned, failed or ended (nothing leaks, nothing stays)" {
+    const row = tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff");
+    {
+        // Dropped with the machine.
+        var m = try started(false, &.{.simple});
+        try testing.expect(m.setPartial(2, false));
+        try feedAll(&m, &.{ tmsg('T', rd_two), row });
+        try testing.expect(m.chunk != null);
+        m.deinit(gpa_t);
+    }
+    {
+        // An error result replaces it at once.
+        var m = try started(false, &.{.simple});
+        defer m.deinit(gpa_t);
+        try testing.expect(m.setPartial(2, false));
+        try feedAll(&m, &.{ tmsg('T', rd_two), row, tmsg('E', "SERROR\x00C22012\x00Mdivision by zero\x00\x00") });
+        try testing.expect(m.chunk == null);
+        try expectStatus(&m, .fatal_error);
+    }
+    {
+        // The command ends (ReadyForQuery) with rows not handed out.
+        var m = try started(false, &.{.simple});
+        defer m.deinit(gpa_t);
+        try testing.expect(m.setPartial(2, false));
+        try feedAll(&m, &.{ tmsg('T', rd_two), row, tmsg('Z', "I") });
+        try testing.expect(m.chunk == null);
+        try testing.expectEqual(AsyncStatus.idle, m.status);
+    }
+}
+
+test "partial mode: results not taken when the command is abandoned are released; taking a partial result leaves none behind" {
+    const row = tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff");
+    {
+        // A partial result ready, then the connection is lost.
+        var m = try started(false, &.{.simple});
+        defer m.deinit(gpa_t);
+        try testing.expect(m.setPartial(1, true));
+        try feedAll(&m, &.{ tmsg('T', rd_two), row });
+        try testing.expectEqual(AsyncStatus.ready, m.status);
+        try testing.expect(m.ready_partial);
+        m.lost(gpa_t);
+        try testing.expect(m.ready == null);
+        try testing.expect(!m.ready_partial);
+    }
+    {
+        // The short last chunk and the TUPLES_OK both waiting.
+        var m = try started(false, &.{.simple});
+        defer m.deinit(gpa_t);
+        try testing.expect(m.setPartial(2, false));
+        try feedAll(&m, &.{ tmsg('T', rd_two), row, tmsg('C', "SELECT 1\x00") });
+        try testing.expect(m.ready_chunk != null);
+        try testing.expect(m.ready != null);
+        m.lost(gpa_t);
+        try testing.expect(m.ready_chunk == null);
+        try testing.expect(m.ready == null);
+    }
+    {
+        // A partial result taken: the machine keeps no copy of it.
+        var m = try started(false, &.{.simple});
+        defer m.deinit(gpa_t);
+        try testing.expect(m.setPartial(1, true));
+        try feedAll(&m, &.{ tmsg('T', rd_two), row });
+        var r = try expectResult(&m, .single_tuple);
+        defer r.deinit();
+        try testing.expect(m.ready == null);
+        try testing.expect(!m.ready_partial);
+        try testing.expectEqual(AsyncStatus.busy, m.status);
+    }
+    {
+        // A new query outside a pipeline starts whole: the mode is off again.
+        var m = try started(false, &.{.simple});
+        defer m.deinit(gpa_t);
+        try testing.expect(m.setPartial(3, true));
+        try m.reserve(gpa_t);
+        m.sent(gpa_t, .simple);
+        try testing.expectEqual(@as(u32, 0), m.chunk_size);
+        try testing.expect(!m.single_row);
+    }
+}
+
+test "partial mode: not while an earlier command's result was taken and the next one has not started" {
+    // In a pipeline the first command's result is taken; until its null is
+    // taken too, the next command is not the one being answered.
+    var m = try started(true, &.{ .extended, .extended, .sync });
+    defer m.deinit(gpa_t);
+    try testing.expect(m.setPartial(1, true));
+    try feedAll(&m, &.{ tmsg('1', ""), tmsg('2', ""), tmsg('T', rd_two), tmsg('C', "SELECT 0\x00") });
+    try expectStatus(&m, .tuples_ok);
+    try testing.expectEqual(AsyncStatus.pipeline_idle, m.status);
+    try testing.expect(!m.setPartial(1, true));
+    try expectTake(&m, .done);
+    try testing.expect(m.setPartial(1, true));
+}
+
+test "partial mode: a row of the wrong width is a protocol violation and starts no partial result" {
+    var m = try started(false, &.{.simple});
+    defer m.deinit(gpa_t);
+    try testing.expect(m.setPartial(2, false));
+    try feedAll(&m, &.{tmsg('T', rd_two)});
+    try testing.expectError(error.ProtocolViolation, m.feed(gpa_t, tmsg('D', "\x00\x01\x00\x00\x00\x011")));
+    try testing.expect(m.chunk == null);
+}
+
 test "an error drops the rows being built; a later description opens a new result" {
     var m = try started(false, &.{.simple});
     defer m.deinit(gpa_t);

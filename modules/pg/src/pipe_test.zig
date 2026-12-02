@@ -1421,6 +1421,39 @@ test "libpq single-row and chunked mode: partial results, the empty TUPLES_OK, t
     try testing.expect((try conn.libpq.getResult(c)) == null);
 }
 
+test "libpq chunked mode: a chunk holds exactly its size; a size below 1 is refused" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const answer = rd_id_name ++ row_1_ann ++ row_2_null ++ msg('C', "SELECT 2\x00") ++ ok_ready;
+    var p: Pipe = .init(testing.allocator, trust_ok ++ answer);
+    defer p.deinit();
+    p.read_fails = true;
+    p.split = trust_ok.len;
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try conn.libpq.sendQuery(c, "SELECT id, name FROM t");
+    try testing.expect(!conn.libpq.setChunkedRowsMode(c, -1));
+    try testing.expect(!conn.libpq.setChunkedRowsMode(c, 0));
+    try testing.expect(conn.libpq.setChunkedRowsMode(c, 2));
+    // Two rows, a chunk of two: it is full, without the tag.
+    {
+        var r = (try conn.libpq.getResult(c)).?;
+        defer r.deinit();
+        try testing.expectEqual(Status.tuples_chunk, r.status);
+        try testing.expectEqual(@as(usize, 2), r.ntuples);
+        try testing.expectEqualStrings("", r.command_status);
+    }
+    {
+        var r = (try conn.libpq.getResult(c)).?;
+        defer r.deinit();
+        try testing.expectEqual(Status.tuples_ok, r.status);
+        try testing.expectEqual(@as(usize, 0), r.ntuples);
+        try testing.expectEqualStrings("SELECT 2", r.command_status);
+    }
+    try testing.expect((try conn.libpq.getResult(c)) == null);
+}
+
 test "Diagnostic: a port that is not a number ends the connect, recorded as failed" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();

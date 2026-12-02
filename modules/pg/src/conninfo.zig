@@ -377,6 +377,15 @@ test "parseParams: expand_dbname replaces what came before the first dbname, wha
     try testing.expectError(error.UnterminatedQuote, parseParams(testing.allocator, &.{"dbname"}, &.{"host='h"}, true));
 }
 
+test "parseParams: a NUL in a keyword is refused whatever its value; a failure after expanding frees the expansion" {
+    try testing.expectError(error.EmbeddedNul, parseParams(testing.allocator, &.{"ho\x00st"}, &.{"x"}, false));
+    // Refused even where the pair would be skipped (no value).
+    try testing.expectError(error.EmbeddedNul, parseParams(testing.allocator, &.{"ho\x00st"}, &.{null}, false));
+    // The dbname after the bad keyword is expanded first (libpq reads the whole array); the bad
+    // keyword then ends the call, and the expanded options go with it (testing.allocator checks).
+    try testing.expectError(error.InvalidOption, parseParams(testing.allocator, &.{ "nonsense", "dbname" }, &.{ "x", "host=h port=5" }, true));
+}
+
 fn expectParsed(s: []const u8, want: []const [2][]const u8) !void {
     var p = try parse(testing.allocator, s);
     defer p.deinit();

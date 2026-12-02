@@ -572,6 +572,17 @@ test "tlsServerEndPoint: RSASSA-PSS hashes with the hash in its parameters (libp
     var want256: [32]u8 = undefined;
     Sha256.hash(patched[0..der.len], &want256, .{});
     try testing.expectEqualSlices(u8, &want256, try tlsServerEndPoint(patched[0..der.len], &out));
+    // The same two places naming SHA-224 and SHA-512 (2.16.840.1.101.3.4.2.4 and .3).
+    var want224: [28]u8 = undefined;
+    patched[first + sha384_oid.len - 1] = 0x04;
+    patched[second + sha384_oid.len - 1] = 0x04;
+    std.crypto.hash.sha2.Sha224.hash(patched[0..der.len], &want224, .{});
+    try testing.expectEqualSlices(u8, &want224, try tlsServerEndPoint(patched[0..der.len], &out));
+    var want512: [64]u8 = undefined;
+    patched[first + sha384_oid.len - 1] = 0x03;
+    patched[second + sha384_oid.len - 1] = 0x03;
+    std.crypto.hash.sha2.Sha512.hash(patched[0..der.len], &want512, .{});
+    try testing.expectEqualSlices(u8, &want512, try tlsServerEndPoint(patched[0..der.len], &out));
     // Default parameters (an empty SEQUENCE, or none): SHA-1, so SHA-256.
     const pss_oid = "\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a";
     for ([_][]const u8{ "\x30\x14\x30\x00\x30\x0d" ++ pss_oid ++ "\x30\x00\x03\x01\x00", "\x30\x12\x30\x00\x30\x0b" ++ pss_oid ++ "\x03\x01\x00" }) |tiny| {
