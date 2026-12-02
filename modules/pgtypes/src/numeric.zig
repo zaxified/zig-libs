@@ -52,7 +52,55 @@ pub const Numeric = struct {
     pub fn isSpecial(n: Numeric) bool {
         return n.sign == .nan or n.sign == .pinf or n.sign == .ninf;
     }
+
+    /// The digits without leading and trailing zero digits, and the weight
+    /// of the first one.
+    fn trimmed(n: Numeric) struct { first: usize, last: usize, weight: i32 } {
+        var first: usize = 0;
+        var last = n.ndigits();
+        while (first < last and n.digit(first) == 0) first += 1;
+        while (last > first and n.digit(last - 1) == 0) last -= 1;
+        return .{ .first = first, .last = last, .weight = @as(i32, n.weight) - @as(i32, @intCast(first)) };
+    }
 };
+
+/// The server's numeric order: -Infinity < finite values < Infinity < NaN
+/// (NaN equals NaN); the display scale does not matter.
+pub fn compare(a: Numeric, b: Numeric) std.math.Order {
+    const ra = rank(a);
+    const rb = rank(b);
+    if (ra != rb) return std.math.order(ra, rb);
+    if (ra != 1) return .eq;
+    const ta = a.trimmed();
+    const tb = b.trimmed();
+    const za = ta.first == ta.last;
+    const zb = tb.first == tb.last;
+    const sa: i2 = if (za) 0 else if (a.sign == .neg) -1 else 1;
+    const sb: i2 = if (zb) 0 else if (b.sign == .neg) -1 else 1;
+    if (sa != sb) return std.math.order(sa, sb);
+    if (sa == 0) return .eq;
+    const mag = magnitude: {
+        if (ta.weight != tb.weight) break :magnitude std.math.order(ta.weight, tb.weight);
+        var i: usize = 0;
+        while (true) : (i += 1) {
+            const ea = ta.first + i >= ta.last;
+            const eb = tb.first + i >= tb.last;
+            if (ea or eb) break :magnitude std.math.order(@intFromBool(!ea), @intFromBool(!eb));
+            const o = std.math.order(a.digit(ta.first + i), b.digit(tb.first + i));
+            if (o != .eq) break :magnitude o;
+        }
+    };
+    return if (sa < 0) mag.invert() else mag;
+}
+
+fn rank(n: Numeric) u2 {
+    return switch (n.sign) {
+        .ninf => 0,
+        .pos, .neg => 1,
+        .pinf => 2,
+        .nan => 3,
+    };
+}
 
 pub const numeric = struct {
     /// The digit count the server accepts in a binary numeric.

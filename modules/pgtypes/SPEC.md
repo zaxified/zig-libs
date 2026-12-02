@@ -34,8 +34,8 @@ Three layers:
   `resultFormats(columns)` that asks for binary where a codec exists. Text stays the default
   (pg's decision D4); binary is the caller's opt-in.
 
-What a reader might expect and will not find (yet): arrays, ranges, multiranges, enums,
-composites, domains, and user-defined types loaded at run time. Text in a `DateStyle` other than
+What a reader might expect and will not find (yet): enums, composites, domains, and
+user-defined types (their arrays and ranges included) loaded at run time. Text in a `DateStyle` other than
 ISO or an `IntervalStyle` other than postgres is refused, not read. They are the next steps (Backlog). Converting text between
 encodings is not done at all: character values are the connection's client-encoding bytes,
 passed through.
@@ -105,6 +105,24 @@ holds:
   `day`, plural unless exactly 1), a positive field after a negative one prefixed `+`, then the time
   part (hours not wrapped into days) when non-zero or alone. Text is checked canonical: what
   `formatText` writes for the value read must be the input.
+- **Arrays** (`container.zig`), of every element type with a codec (not int2vector, oidvector):
+  binary ndim (0..6), a has-null flag (0/1), the element OID (must be the array's), per dimension
+  length and lower bound, then each element as an i32 length (-1 NULL) and its bytes; an array with
+  no element has ndim 0; the upper bound (lower + length - 1) must stay below 2^31-1; the element
+  count must fill the dimensions exactly. Text `{…}` per dimension, `[lb:ub]…=` when a lower bound
+  is not 1, the type's delimiter (`;` for box), `NULL`, an element quoted when empty, `NULL` in any
+  case, or holding `"`, `\`, `{`, `}`, the delimiter or white space (`\` escapes `"` and `\`).
+- **Ranges** of int4, int8, numeric, date, timestamp, timestamptz: a flags byte (0x01 empty, 0x02/0x04
+  lower/upper inclusive, 0x08/0x10 lower/upper infinite), then each finite bound as an i32 length
+  and the subtype's bytes. Receive makes the value canonical as the server does: an infinite bound is
+  exclusive; a lower bound above the upper one is refused; equal bounds not both inclusive make it
+  empty; int4range, int8range and daterange become `[a,b)` (a date's ±infinity stays, flag and all).
+  numeric bounds order -Infinity < values < Infinity < NaN. Text `empty` or `[`/`(` lower `,` upper
+  `]`/`)`, a bound quoted when empty or holding `"`, `\`, `,`, a bracket, a parenthesis or white
+  space (`"` and `\` doubled). Text read back must be canonical already.
+- **Multiranges** of those: an i32 count, then each range with an i32 length. Receive drops empty
+  ranges, sorts by lower bound and merges ranges that overlap or touch (`[1,3)` and `[3,5)`, not
+  `[1,3)` and `(3,5]`). Text `{` ranges `,` `}`; read back it must be normalised already.
 - **The catalog** (`src/gen/types.zig`): every base, range, multirange and pseudo type of
   `pg_catalog` with OID, name, kind, category, length, element, array type, text delimiter,
   whether it has binary I/O, and a range's subtype / a multirange's range; `oid.<name>` gives each
@@ -167,9 +185,9 @@ The P3 plan, in order (each step closes with the live oracle at 0 differences):
 
 - Text of the time types in `IntervalStyle` iso_8601/sql_standard and the other DateStyles (a
   consumer that sets them reads binary instead); deferred until someone needs it.
-- **d** arrays (N dimensions, lower bounds, NULL elements, text quoting by the delimiter), ranges,
-  multiranges, enums, composites/records, domains, and a run-time registry for user-defined types
-  loaded from `pg_type`/`pg_attribute`.
+- **d2** enums, composites/records, domains, and a run-time registry for user-defined types (and
+  their arrays and ranges) loaded from `pg_type`/`pg_attribute`. (d1, arrays, ranges and multiranges
+  of the built-in types: done.)
 - **e** mapping: numeric ↔ `decimal.BigDecimal`/`Decimal` and integers, the time types ↔
   `datefmt.DateParts` / Unix time, a row into a struct by column name, Zig values into `pg.Args`, `resultFormats`,
   the prepared-statement path, an example.

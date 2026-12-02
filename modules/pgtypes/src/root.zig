@@ -36,6 +36,8 @@ pub const numeric = @import("numeric.zig");
 pub const network = @import("network.zig");
 pub const geometric = @import("geometric.zig");
 pub const time = @import("time.zig");
+/// Arrays, ranges and multiranges.
+pub const container = @import("container.zig");
 pub const catalog = @import("gen/types.zig");
 /// The OID of each built-in type, by name (`oid.int4`, `oid._text`, …).
 pub const oid = catalog.oid;
@@ -50,6 +52,7 @@ pub const formatText = value.formatText;
 pub const lookup = value.lookup;
 pub const isReg = value.isReg;
 pub const textIsServers = value.textIsServers;
+pub const supports = value.supports;
 
 /// Transcripts recorded from the live server, replayed with no server.
 const replay = @import("replay_test.zig");
@@ -60,6 +63,7 @@ test {
     _ = network;
     _ = geometric;
     _ = time;
+    _ = container;
     _ = value;
     _ = replay;
 }

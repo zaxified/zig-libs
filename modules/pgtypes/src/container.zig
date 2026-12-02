@@ -1,0 +1,827 @@
+// SPDX-License-Identifier: MIT
+
+//! Arrays, ranges and multiranges of the built-in types: the element or
+//! subtype comes from the catalog (`gen/types.zig`).
+//!
+//! Array binary: ndim (i32, 0..6), a has-null flag (i32, 0 or 1), the
+//! element type OID (u32, must be the array's element type), per dimension
+//! its length and lower bound (i32 each), then each element as a length
+//! (i32, -1 for NULL) and its bytes. An array with no element is sent with
+//! ndim 0. Text: `{…}` nested per dimension, `[lb:ub]…=` before it when a
+//! lower bound is not 1, elements separated by the type's delimiter (`;` for
+//! box, `,` otherwise), `NULL` for a null, an element quoted when it is
+//! empty, reads as NULL, or holds a quote, backslash, brace, the delimiter or
+//! white space (`\` escapes `"` and `\` inside quotes).
+//!
+//! Range binary: a flags byte (0x01 empty, 0x02 lower inclusive, 0x04 upper
+//! inclusive, 0x08 lower infinite, 0x10 upper infinite), then each finite
+//! bound as a length (i32) and the subtype's bytes. The server makes the
+//! range canonical: int4range, int8range and daterange become `[a,b)`
+//! (an exclusive lower bound and an inclusive upper bound move by one; a
+//! date's infinity stays, with its flag), and
+//! a range whose bounds are equal and not both inclusive is empty; a lower
+//! bound above the upper one is refused. Text: `empty`, or `[`/`(`, the
+//! lower bound (nothing when infinite), `,`, the upper bound, `]`/`)`; a
+//! bound quoted when empty or holding a quote, backslash, comma, bracket,
+//! parenthesis or white space (`"` and `\` doubled inside quotes).
+//!
+//! Multirange binary: a count (i32), then each range as a length (i32) and
+//! its binary form. The server drops empty ranges, sorts them and merges the
+//! ones that overlap or touch. Text: `{` ranges joined by `,` `}`.
+
+const std = @import("std");
+const Writer = std.Io.Writer;
+const Allocator = std.mem.Allocator;
+const scalar = @import("scalar.zig");
+const numeric = @import("numeric.zig");
+const value = @import("value.zig");
+const catalog = @import("gen/types.zig");
+const oid = catalog.oid;
+const Value = value.Value;
+const DecodeError = value.DecodeError;
+
+/// The server's array dimension limit (MAXDIM).
+pub const max_dims = 6;
+
+pub const Dim = struct { len: u32, lower: i32 };
+
+pub const Array = struct {
+    /// The element type OID.
+    elem: u32,
+    /// Empty for an array with no element.
+    dims: []const Dim,
+    /// Row-major; null is SQL NULL.
+    items: []const ?Value,
+};
+
+pub const Range = struct {
+    /// The subtype OID.
+    sub: u32,
+    empty: bool,
+    /// Null: unbounded (infinite).
+    lower: ?*const Value,
+    upper: ?*const Value,
+    lower_inc: bool,
+    upper_inc: bool,
+};
+
+pub const Multirange = struct {
+    /// The range type OID.
+    range: u32,
+    ranges: []const Range,
+};
+
+// ── arrays ───────────────────────────────────────────────────────────────────
+
+/// Decodes an array of element type `elem` in binary.
+pub fn decodeArrayBinary(gpa: Allocator, elem: u32, b: []const u8) DecodeError!Array {
+    var r: Reader = .{ .b = b };
+    const ndim = try r.int(i32);
+    const flags = try r.int(i32);
+    const elem_oid = try r.int(u32);
+    if (ndim < 0 or ndim > max_dims) return error.InvalidBinary;
+    if (flags != 0 and flags != 1) return error.InvalidBinary;
+    if (elem_oid != elem) return error.InvalidBinary;
+    var dims_buf: [max_dims]Dim = undefined;
+    var total: u64 = 1;
+    for (0..@intCast(ndim)) |i| {
+        const len = try r.int(i32);
+        const lower = try r.int(i32);
+        if (len < 0) return error.InvalidBinary;
+        // The upper bound (lower + len - 1) must stay below the i32 maximum.
+        if (@as(i64, lower) + len > std.math.maxInt(i32)) return error.InvalidBinary;
+        dims_buf[i] = .{ .len = @intCast(len), .lower = lower };
+        total *= @intCast(len);
+        if (total > max_items) return error.InvalidBinary;
+    }
+    if (ndim == 0) total = 0;
+    const items = try gpa.alloc(?Value, @intCast(total));
+    for (items) |*it| {
+        const len = try r.int(i32);
+        if (len == -1) {
+            it.* = null;
+            continue;
+        }
+        if (len < 0) return error.InvalidBinary;
+        const bytes = try r.take(@intCast(len));
+        it.* = value.decode(gpa, elem, .binary, bytes) catch |e| return switch (e) {
+            error.InvalidText => error.InvalidBinary,
+            else => e,
+        };
+    }
+    if (!r.done()) return error.InvalidBinary;
+    const dims: []const Dim = if (total == 0) &.{} else try gpa.dupe(Dim, dims_buf[0..@intCast(ndim)]);
+    return .{ .elem = elem, .dims = dims, .items = items };
+}
+
+/// The server's limit on the number of array elements (MaxArraySize).
+const max_items: u64 = (1 << 30) / 8;
+
+pub fn encodeArrayBinary(w: *Writer, a: Array) Writer.Error!void {
+    var has_null = false;
+    for (a.items) |it| if (it == null) {
+        has_null = true;
+    };
+    try writeInt(w, i32, @intCast(a.dims.len));
+    try writeInt(w, i32, @intFromBool(has_null));
+    try writeInt(w, u32, a.elem);
+    for (a.dims) |d| {
+        try writeInt(w, i32, @intCast(d.len));
+        try writeInt(w, i32, d.lower);
+    }
+    for (a.items) |it| {
+        if (it) |v| {
+            var cw: Writer.Discarding = .init(&.{});
+            value.encodeBinary(&cw.writer, v) catch unreachable;
+            try writeInt(w, i32, @intCast(cw.count));
+            try value.encodeBinary(w, v);
+        } else try writeInt(w, i32, -1);
+    }
+}
+
+fn delimiterOf(elem: u32) u8 {
+    return if (value.lookup(elem)) |t| t.delim else ',';
+}
+
+pub fn formatArrayText(w: *Writer, a: Array) Writer.Error!void {
+    if (a.dims.len == 0) return w.writeAll("{}");
+    const delim = delimiterOf(a.elem);
+    var decorate = false;
+    for (a.dims) |d| if (d.lower != 1) {
+        decorate = true;
+    };
+    if (decorate) {
+        for (a.dims) |d| try w.print("[{d}:{d}]", .{ d.lower, @as(i64, d.lower) + d.len - 1 });
+        try w.writeByte('=');
+    }
+    var idx: usize = 0;
+    try formatLevel(w, a, 0, &idx, delim);
+}
+
+fn formatLevel(w: *Writer, a: Array, level: usize, idx: *usize, delim: u8) Writer.Error!void {
+    try w.writeByte('{');
+    for (0..a.dims[level].len) |i| {
+        if (i > 0) try w.writeByte(delim);
+        if (level + 1 < a.dims.len) {
+            try formatLevel(w, a, level + 1, idx, delim);
+            continue;
+        }
+        const it = a.items[idx.*];
+        idx.* += 1;
+        if (it) |v| try writeArrayElem(w, v, delim) else try w.writeAll("NULL");
+    }
+    try w.writeByte('}');
+}
+
+fn writeArrayElem(w: *Writer, v: Value, delim: u8) Writer.Error!void {
+    const special = [_]u8{ '"', '\\', '{', '}', delim };
+    var scan: Quoter = .{ .special = &special };
+    try scan.run(v);
+    const quote = scan.len == 0 or (scan.len == 4 and std.ascii.eqlIgnoreCase(&scan.head, "NULL")) or scan.quote;
+    if (!quote) return value.formatText(w, v);
+    var esc: Quoter = .{ .out = w, .escape = .backslash };
+    try w.writeByte('"');
+    try esc.run(v);
+    try w.writeByte('"');
+}
+
+/// Formats a value into nothing, noting its length, its first four bytes
+/// and whether it holds a byte that needs quoting; or into `out` with `"`
+/// and `\` escaped. Element and bound texts need no allocation this way.
+const Quoter = struct {
+    out: ?*Writer = null,
+    special: []const u8 = "",
+    escape: enum { backslash, double } = .backslash,
+    len: usize = 0,
+    head: [4]u8 = undefined,
+    quote: bool = false,
+    buf: [64]u8 = undefined,
+    w: Writer = undefined,
+
+    fn run(q: *Quoter, v: Value) Writer.Error!void {
+        q.w = .{ .vtable = &.{ .drain = drain }, .buffer = &q.buf };
+        try value.formatText(&q.w, v);
+        try q.w.flush();
+    }
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const q: *Quoter = @alignCast(@fieldParentPtr("w", w));
+        try q.feed(w.buffer[0..w.end]);
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            try q.feed(d);
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| try q.feed(last);
+        return n + last.len * splat;
+    }
+
+    fn feed(q: *Quoter, bytes: []const u8) Writer.Error!void {
+        for (bytes) |c| {
+            if (q.len < 4) q.head[q.len] = c;
+            q.len += 1;
+            if (isSpace(c) or std.mem.indexOfScalar(u8, q.special, c) != null) q.quote = true;
+            if (q.out) |o| {
+                if (c == '"' or c == '\\') try o.writeByte(if (q.escape == .double) c else '\\');
+                try o.writeByte(c);
+            }
+        }
+    }
+};
+
+fn isSpace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0b or c == 0x0c;
+}
+
+/// Decodes the server's text output of an array of element type `elem`.
+pub fn decodeArrayText(gpa: Allocator, elem: u32, s: []const u8) DecodeError!Array {
+    const delim = delimiterOf(elem);
+    var p: TextParser = .{ .s = s, .gpa = gpa, .elem = elem, .delim = delim };
+    var dims_buf: [max_dims]Dim = undefined;
+    var ndim: usize = 0;
+    var explicit = false;
+    if (s.len > 0 and s[0] == '[') {
+        explicit = true;
+        while (p.peek() == '[') {
+            if (ndim == max_dims) return error.InvalidText;
+            p.i += 1;
+            const lo = try p.int();
+            try p.eat(':');
+            const hi = try p.int();
+            try p.eat(']');
+            if (hi < lo - 1 or hi >= std.math.maxInt(i32)) return error.InvalidText;
+            dims_buf[ndim] = .{ .lower = std.math.cast(i32, lo) orelse return error.InvalidText, .len = std.math.cast(u32, hi - lo + 1) orelse return error.InvalidText };
+            ndim += 1;
+        }
+        try p.eat('=');
+    }
+    var items: std.ArrayList(?Value) = .empty;
+    var shape: [max_dims]?u32 = @splat(null);
+    var depth: usize = 0;
+    try p.level(&items, &shape, 0, &depth);
+    if (p.i != s.len) return error.InvalidText;
+    if (items.items.len == 0) {
+        if (explicit or depth != 1) return error.InvalidText;
+        return .{ .elem = elem, .dims = &.{}, .items = &.{} };
+    }
+    if (explicit) {
+        if (ndim != depth) return error.InvalidText;
+        for (0..ndim) |i| if (shape[i].? != dims_buf[i].len) return error.InvalidText;
+    } else {
+        ndim = depth;
+        for (0..ndim) |i| dims_buf[i] = .{ .len = shape[i].?, .lower = 1 };
+    }
+    return .{ .elem = elem, .dims = try gpa.dupe(Dim, dims_buf[0..ndim]), .items = try items.toOwnedSlice(gpa) };
+}
+
+const TextParser = struct {
+    s: []const u8,
+    i: usize = 0,
+    gpa: Allocator,
+    elem: u32,
+    delim: u8,
+
+    fn peek(p: *const TextParser) ?u8 {
+        return if (p.i < p.s.len) p.s[p.i] else null;
+    }
+
+    fn eat(p: *TextParser, c: u8) DecodeError!void {
+        if (p.peek() != c) return error.InvalidText;
+        p.i += 1;
+    }
+
+    fn int(p: *TextParser) DecodeError!i64 {
+        const start = p.i;
+        if (p.peek() == '-') p.i += 1;
+        while (p.peek()) |c| {
+            if (c < '0' or c > '9') break;
+            p.i += 1;
+        }
+        return std.fmt.parseInt(i64, p.s[start..p.i], 10) catch error.InvalidText;
+    }
+
+    /// One `{…}` at nesting `lvl`; records each level's length (all
+    /// sub-arrays of a level must agree) and the deepest level reached.
+    fn level(p: *TextParser, items: *std.ArrayList(?Value), shape: *[max_dims]?u32, lvl: usize, depth: *usize) DecodeError!void {
+        if (lvl >= max_dims) return error.InvalidText;
+        try p.eat('{');
+        depth.* = @max(depth.*, lvl + 1);
+        var n: u32 = 0;
+        if (p.peek() == '}') {
+            p.i += 1;
+            if (lvl != 0) return error.InvalidText;
+            return;
+        }
+        const nested = p.peek() == '{';
+        while (true) {
+            if (nested) {
+                try p.level(items, shape, lvl + 1, depth);
+            } else {
+                try items.append(p.gpa, try p.element());
+            }
+            n += 1;
+            const c = p.peek() orelse return error.InvalidText;
+            p.i += 1;
+            if (c == '}') break;
+            if (c != p.delim) return error.InvalidText;
+        }
+        if (!nested and depth.* != lvl + 1) return error.InvalidText;
+        if (shape[lvl]) |want| {
+            if (want != n) return error.InvalidText;
+        } else shape[lvl] = n;
+    }
+
+    fn element(p: *TextParser) DecodeError!?Value {
+        if (p.peek() == '"') {
+            p.i += 1;
+            var buf: std.ArrayList(u8) = .empty;
+            while (true) {
+                const c = p.peek() orelse return error.InvalidText;
+                p.i += 1;
+                if (c == '"') break;
+                if (c == '\\') {
+                    const e = p.peek() orelse return error.InvalidText;
+                    p.i += 1;
+                    try buf.append(p.gpa, e);
+                } else try buf.append(p.gpa, c);
+            }
+            return try value.decode(p.gpa, p.elem, .text, try buf.toOwnedSlice(p.gpa));
+        }
+        const start = p.i;
+        while (p.peek()) |c| {
+            if (c == p.delim or c == '}' or c == '{' or c == '"' or c == '\\' or isSpace(c)) break;
+            p.i += 1;
+        }
+        const raw = p.s[start..p.i];
+        if (raw.len == 0) return error.InvalidText;
+        if (std.ascii.eqlIgnoreCase(raw, "NULL")) return null;
+        return try value.decode(p.gpa, p.elem, .text, raw);
+    }
+};
+
+// ── ranges ───────────────────────────────────────────────────────────────────
+
+const f_empty: u8 = 0x01;
+const f_lb_inc: u8 = 0x02;
+const f_ub_inc: u8 = 0x04;
+const f_lb_inf: u8 = 0x08;
+const f_ub_inf: u8 = 0x10;
+
+/// Decodes a range of subtype `sub` in binary, made canonical as the server
+/// makes it.
+pub fn decodeRangeBinary(gpa: Allocator, sub: u32, b: []const u8) DecodeError!Range {
+    var r: Reader = .{ .b = b };
+    const flags = try r.byte();
+    var rg: Range = .{ .sub = sub, .empty = false, .lower = null, .upper = null, .lower_inc = flags & f_lb_inc != 0, .upper_inc = flags & f_ub_inc != 0 };
+    if (flags & (f_empty | f_lb_inf) == 0) rg.lower = try boundBinary(gpa, sub, &r);
+    if (flags & (f_empty | f_ub_inf) == 0) rg.upper = try boundBinary(gpa, sub, &r);
+    if (!r.done()) return error.InvalidBinary;
+    if (flags & f_empty != 0) return emptyRange(sub);
+    return canonical(gpa, rg) catch |e| switch (e) {
+        error.InvalidText => error.InvalidBinary,
+        else => e,
+    };
+}
+
+fn emptyRange(sub: u32) Range {
+    return .{ .sub = sub, .empty = true, .lower = null, .upper = null, .lower_inc = false, .upper_inc = false };
+}
+
+fn boundBinary(gpa: Allocator, sub: u32, r: *Reader) DecodeError!*const Value {
+    const len = try r.int(i32);
+    if (len < 0) return error.InvalidBinary;
+    const bytes = try r.take(@intCast(len));
+    const v = try gpa.create(Value);
+    v.* = value.decode(gpa, sub, .binary, bytes) catch |e| return switch (e) {
+        error.InvalidText => error.InvalidBinary,
+        else => e,
+    };
+    return v;
+}
+
+/// The server's canonical form: an infinite bound is exclusive; a discrete
+/// range is `[a,b)`; equal bounds not both inclusive make it empty; a lower
+/// bound above the upper one is refused.
+fn canonical(gpa: Allocator, in: Range) DecodeError!Range {
+    var rg = in;
+    if (rg.lower == null) rg.lower_inc = false;
+    if (rg.upper == null) rg.upper_inc = false;
+    if (rg.lower != null and rg.upper != null) switch (try compare(rg.lower.?.*, rg.upper.?.*)) {
+        .gt => return error.InvalidText,
+        .eq => if (!(rg.lower_inc and rg.upper_inc)) return emptyRange(rg.sub),
+        .lt => {},
+    };
+    switch (rg.sub) {
+        oid.int4, oid.int8, oid.date => {
+            // A date's infinities stay as they are, flags included.
+            if (rg.lower) |l| if (!rg.lower_inc and !isInfinite(l.*)) {
+                rg.lower = try step(gpa, l.*);
+                rg.lower_inc = true;
+            };
+            if (rg.upper) |u| if (rg.upper_inc and !isInfinite(u.*)) {
+                rg.upper = try step(gpa, u.*);
+                rg.upper_inc = false;
+            };
+        },
+        else => {},
+    }
+    if (rg.lower != null and rg.upper != null) {
+        if (try compare(rg.lower.?.*, rg.upper.?.*) == .eq and !(rg.lower_inc and rg.upper_inc)) return emptyRange(rg.sub);
+    }
+    return rg;
+}
+
+fn isInfinite(v: Value) bool {
+    return v == .date and (v.date == std.math.maxInt(i32) or v.date == std.math.minInt(i32));
+}
+
+/// The next value of a discrete subtype.
+fn step(gpa: Allocator, v: Value) DecodeError!*const Value {
+    const out = try gpa.create(Value);
+    out.* = switch (v) {
+        .int4 => |x| .{ .int4 = std.math.add(i32, x, 1) catch return error.InvalidText },
+        .int8 => |x| .{ .int8 = std.math.add(i64, x, 1) catch return error.InvalidText },
+        .date => |x| .{ .date = std.math.add(i32, x, 1) catch return error.InvalidText },
+        else => return error.UnsupportedType,
+    };
+    return out;
+}
+
+/// The subtype order of the built-in range subtypes.
+fn compare(a: Value, b: Value) DecodeError!std.math.Order {
+    return switch (a) {
+        .int4 => |x| std.math.order(x, b.int4),
+        .int8 => |x| std.math.order(x, b.int8),
+        .date => |x| std.math.order(x, b.date),
+        .timestamp => |x| std.math.order(x, b.timestamp),
+        .timestamptz => |x| std.math.order(x, b.timestamptz),
+        .numeric => |x| numeric.compare(x, b.numeric),
+        else => error.UnsupportedType,
+    };
+}
+
+pub fn encodeRangeBinary(w: *Writer, rg: Range) Writer.Error!void {
+    if (rg.empty) return w.writeByte(f_empty);
+    var flags: u8 = 0;
+    if (rg.lower_inc) flags |= f_lb_inc;
+    if (rg.upper_inc) flags |= f_ub_inc;
+    if (rg.lower == null) flags |= f_lb_inf;
+    if (rg.upper == null) flags |= f_ub_inf;
+    try w.writeByte(flags);
+    for ([_]?*const Value{ rg.lower, rg.upper }) |bound| if (bound) |v| {
+        var cw: Writer.Discarding = .init(&.{});
+        value.encodeBinary(&cw.writer, v.*) catch unreachable;
+        try writeInt(w, i32, @intCast(cw.count));
+        try value.encodeBinary(w, v.*);
+    };
+}
+
+pub fn formatRangeText(w: *Writer, rg: Range) Writer.Error!void {
+    if (rg.empty) return w.writeAll("empty");
+    try w.writeByte(if (rg.lower_inc) '[' else '(');
+    if (rg.lower) |v| try writeBound(w, v.*);
+    try w.writeByte(',');
+    if (rg.upper) |v| try writeBound(w, v.*);
+    try w.writeByte(if (rg.upper_inc) ']' else ')');
+}
+
+fn writeBound(w: *Writer, v: Value) Writer.Error!void {
+    var scan: Quoter = .{ .special = "\"\\,()[]" };
+    try scan.run(v);
+    if (scan.len != 0 and !scan.quote) return value.formatText(w, v);
+    var esc: Quoter = .{ .out = w, .escape = .double };
+    try w.writeByte('"');
+    try esc.run(v);
+    try w.writeByte('"');
+}
+
+/// Decodes the server's text output of a range of subtype `sub`.
+pub fn decodeRangeText(gpa: Allocator, sub: u32, s: []const u8) DecodeError!Range {
+    if (std.mem.eql(u8, s, "empty")) return emptyRange(sub);
+    var p: RangeParser = .{ .s = s, .gpa = gpa };
+    const rg = try p.range(sub);
+    if (p.i != s.len) return error.InvalidText;
+    return rg;
+}
+
+const RangeParser = struct {
+    s: []const u8,
+    i: usize = 0,
+    gpa: Allocator,
+
+    fn range(p: *RangeParser, sub: u32) DecodeError!Range {
+        if (p.i >= p.s.len) return error.InvalidText;
+        const lo_inc = switch (p.s[p.i]) {
+            '[' => true,
+            '(' => false,
+            else => return error.InvalidText,
+        };
+        p.i += 1;
+        const lower = try p.bound(sub, ',');
+        if (p.i >= p.s.len or p.s[p.i] != ',') return error.InvalidText;
+        p.i += 1;
+        const upper = try p.bound(sub, ']');
+        if (p.i >= p.s.len) return error.InvalidText;
+        const up_inc = switch (p.s[p.i]) {
+            ']' => true,
+            ')' => false,
+            else => return error.InvalidText,
+        };
+        p.i += 1;
+        const rg: Range = .{ .sub = sub, .empty = false, .lower = lower, .upper = upper, .lower_inc = lo_inc, .upper_inc = up_inc };
+        // The server's output is already canonical: reading it changes nothing.
+        const c = try canonical(p.gpa, rg);
+        if (c.empty or c.lower_inc != rg.lower_inc or c.upper_inc != rg.upper_inc) return error.InvalidText;
+        return rg;
+    }
+
+    /// A bound up to `,` or the closing bracket; null when empty (infinite).
+    fn bound(p: *RangeParser, sub: u32, comptime stop: u8) DecodeError!?*const Value {
+        _ = stop;
+        var text: []const u8 = undefined;
+        if (p.i < p.s.len and p.s[p.i] == '"') {
+            p.i += 1;
+            var buf: std.ArrayList(u8) = .empty;
+            while (true) {
+                if (p.i >= p.s.len) return error.InvalidText;
+                const c = p.s[p.i];
+                p.i += 1;
+                if (c == '"' or c == '\\') {
+                    if (p.i < p.s.len and p.s[p.i] == c) {
+                        try buf.append(p.gpa, c);
+                        p.i += 1;
+                        continue;
+                    }
+                    if (c == '\\') return error.InvalidText;
+                    break;
+                }
+                try buf.append(p.gpa, c);
+            }
+            text = try buf.toOwnedSlice(p.gpa);
+        } else {
+            const start = p.i;
+            while (p.i < p.s.len) : (p.i += 1) {
+                const c = p.s[p.i];
+                if (c == ',' or c == ']' or c == ')' or c == '"' or c == '\\' or c == '(' or c == '[' or isSpace(c)) break;
+            }
+            if (p.i == start) return null;
+            text = p.s[start..p.i];
+        }
+        const v = try p.gpa.create(Value);
+        v.* = try value.decode(p.gpa, sub, .text, text);
+        return v;
+    }
+};
+
+// ── multiranges ──────────────────────────────────────────────────────────────
+
+pub fn decodeMultirangeBinary(gpa: Allocator, range_oid: u32, sub: u32, b: []const u8) DecodeError!Multirange {
+    var r: Reader = .{ .b = b };
+    const n = try r.int(i32);
+    if (n < 0) return error.InvalidBinary;
+    var list: std.ArrayList(Range) = .empty;
+    for (0..@intCast(n)) |_| {
+        const len = try r.int(i32);
+        if (len < 0) return error.InvalidBinary;
+        try list.append(gpa, try decodeRangeBinary(gpa, sub, try r.take(@intCast(len))));
+    }
+    if (!r.done()) return error.InvalidBinary;
+    return .{ .range = range_oid, .ranges = try normalise(gpa, list.items) };
+}
+
+/// Drops empty ranges, sorts by lower bound, merges overlapping or touching
+/// ones.
+fn normalise(gpa: Allocator, in: []Range) DecodeError![]const Range {
+    var list: std.ArrayList(Range) = .empty;
+    for (in) |rg| if (!rg.empty) try list.append(gpa, rg);
+    const items = list.items;
+    // Insertion sort by the lower bound (an infinite one first).
+    for (1..@max(items.len, 1)) |i| {
+        var j = i;
+        while (j > 0 and try lowerLess(items[j], items[j - 1])) : (j -= 1) std.mem.swap(Range, &items[j], &items[j - 1]);
+    }
+    var out: std.ArrayList(Range) = .empty;
+    for (items) |rg| {
+        if (out.items.len > 0) {
+            const last = &out.items[out.items.len - 1];
+            if (try touches(last.*, rg)) {
+                if (try upperLess(last.*, rg)) {
+                    last.upper = rg.upper;
+                    last.upper_inc = rg.upper_inc;
+                }
+                continue;
+            }
+        }
+        try out.append(gpa, rg);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// a's lower bound sorts before b's (an infinite one first; at equal
+/// values an inclusive one first).
+fn lowerLess(a: Range, b: Range) DecodeError!bool {
+    if (a.lower == null) return b.lower != null;
+    if (b.lower == null) return false;
+    return switch (try compare(a.lower.?.*, b.lower.?.*)) {
+        .lt => true,
+        .gt => false,
+        .eq => a.lower_inc and !b.lower_inc,
+    };
+}
+
+/// a's upper bound is below b's (an infinite one is last; at equal values
+/// an exclusive one first).
+fn upperLess(a: Range, b: Range) DecodeError!bool {
+    if (a.upper == null) return false;
+    if (b.upper == null) return true;
+    return switch (try compare(a.upper.?.*, b.upper.?.*)) {
+        .lt => true,
+        .gt => false,
+        .eq => !a.upper_inc and b.upper_inc,
+    };
+}
+
+/// `b` (sorted after `a`) overlaps `a` or starts where `a` ends with one
+/// of the two bounds inclusive.
+fn touches(a: Range, b: Range) DecodeError!bool {
+    if (a.upper == null or b.lower == null) return true;
+    return switch (try compare(a.upper.?.*, b.lower.?.*)) {
+        .gt => true,
+        .lt => false,
+        .eq => a.upper_inc or b.lower_inc,
+    };
+}
+
+pub fn encodeMultirangeBinary(w: *Writer, m: Multirange) Writer.Error!void {
+    try writeInt(w, i32, @intCast(m.ranges.len));
+    for (m.ranges) |rg| {
+        var cw: Writer.Discarding = .init(&.{});
+        encodeRangeBinary(&cw.writer, rg) catch unreachable;
+        try writeInt(w, i32, @intCast(cw.count));
+        try encodeRangeBinary(w, rg);
+    }
+}
+
+pub fn formatMultirangeText(w: *Writer, m: Multirange) Writer.Error!void {
+    try w.writeByte('{');
+    for (m.ranges, 0..) |rg, i| {
+        if (i > 0) try w.writeByte(',');
+        try formatRangeText(w, rg);
+    }
+    try w.writeByte('}');
+}
+
+pub fn decodeMultirangeText(gpa: Allocator, range_oid: u32, sub: u32, s: []const u8) DecodeError!Multirange {
+    if (s.len < 2 or s[0] != '{' or s[s.len - 1] != '}') return error.InvalidText;
+    var list: std.ArrayList(Range) = .empty;
+    var p: RangeParser = .{ .s = s[0 .. s.len - 1], .i = 1, .gpa = gpa };
+    if (p.i < p.s.len) while (true) {
+        try list.append(gpa, try p.range(sub));
+        if (p.i == p.s.len) break;
+        if (p.s[p.i] != ',') return error.InvalidText;
+        p.i += 1;
+    };
+    // The server's output is normalised: reading it changes nothing.
+    const norm = try normalise(gpa, list.items);
+    if (norm.len != list.items.len) return error.InvalidText;
+    return .{ .range = range_oid, .ranges = norm };
+}
+
+// ── helpers ──────────────────────────────────────────────────────────────────
+
+const Reader = struct {
+    b: []const u8,
+    i: usize = 0,
+
+    fn take(r: *Reader, n: usize) error{InvalidBinary}![]const u8 {
+        if (r.b.len - r.i < n) return error.InvalidBinary;
+        defer r.i += n;
+        return r.b[r.i..][0..n];
+    }
+
+    fn int(r: *Reader, comptime T: type) error{InvalidBinary}!T {
+        return std.mem.readInt(T, (try r.take(@sizeOf(T)))[0..@sizeOf(T)], .big);
+    }
+
+    fn byte(r: *Reader) error{InvalidBinary}!u8 {
+        return (try r.take(1))[0];
+    }
+
+    fn done(r: *const Reader) bool {
+        return r.i == r.b.len;
+    }
+};
+
+fn writeInt(w: *Writer, comptime T: type, v: T) Writer.Error!void {
+    var buf: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &buf, v, .big);
+    try w.writeAll(&buf);
+}
+
+// ── tests ───────────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+
+fn textOfArray(a: Array) ![]u8 {
+    var aw: Writer.Allocating = .init(testing.allocator);
+    errdefer aw.deinit();
+    try formatArrayText(&aw.writer, a);
+    return aw.toOwnedSlice();
+}
+
+test "arrays: the server's binary and text forms (observed with array_send)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "[0:2]={1,2,3}", "\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x17\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00\x02\x00\x00\x00\x04\x00\x00\x00\x03" },
+        .{ "{}", "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17" },
+        .{ "{NULL,1}", "\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x17\x00\x00\x00\x02\x00\x00\x00\x01\xff\xff\xff\xff\x00\x00\x00\x04\x00\x00\x00\x01" },
+    };
+    for (cases) |c| {
+        const arr = try decodeArrayBinary(a, oid.int4, c[1]);
+        const t = try textOfArray(arr);
+        defer testing.allocator.free(t);
+        try testing.expectEqualStrings(c[0], t);
+        const back = try decodeArrayText(a, oid.int4, c[0]);
+        var aw: Writer.Allocating = .init(a);
+        try encodeArrayBinary(&aw.writer, back);
+        try testing.expectEqualSlices(u8, c[1], aw.written());
+    }
+    const txt = try decodeArrayText(a, oid.text, "{\"a b\",\"\",\"NULL\",\"x\\\"y\",\"{\",\",\",NULL}");
+    try testing.expectEqual(@as(usize, 7), txt.items.len);
+    try testing.expectEqualStrings("x\"y", txt.items[3].?.text);
+    try testing.expect(txt.items[6] == null);
+    const t = try textOfArray(txt);
+    defer testing.allocator.free(t);
+    try testing.expectEqualStrings("{\"a b\",\"\",\"NULL\",\"x\\\"y\",\"{\",\",\",NULL}", t);
+    // box arrays use `;`.
+    const bx = try decodeArrayText(a, oid.box, "{(2,3),(0,0);(1,1),(0,0)}");
+    try testing.expectEqual(@as(usize, 2), bx.items.len);
+}
+
+test "arrays: refusals" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Element type other than the array's.
+    try testing.expectError(error.InvalidBinary, decodeArrayBinary(a, oid.int8, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x17"));
+    // Flags 2, 7 dimensions.
+    try testing.expectError(error.InvalidBinary, decodeArrayBinary(a, oid.int4, "\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x17"));
+    try testing.expectError(error.InvalidBinary, decodeArrayBinary(a, oid.int4, "\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x17"));
+    for ([_][]const u8{ "{{1},{2,3}}", "{1,{2}}", "{{}}", "[1:2]={1}", "{1,}", "{1 }", "" }) |s|
+        try testing.expectError(error.InvalidText, decodeArrayText(a, oid.int4, s));
+}
+
+test "ranges: canonical discrete forms, empty, infinite bounds (observed with range_send)" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // [1,10] arrives as [1,11).
+    var aw: Writer.Allocating = .init(a);
+    const one: Value = .{ .int4 = 1 };
+    const ten: Value = .{ .int4 = 10 };
+    const rg = try canonical(a, .{ .sub = oid.int4, .empty = false, .lower = &one, .upper = &ten, .lower_inc = true, .upper_inc = true });
+    try encodeRangeBinary(&aw.writer, rg);
+    try testing.expectEqualSlices(u8, "\x02\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00\x0b", aw.written());
+    const from_bin = try decodeRangeBinary(a, oid.int4, "\x00\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00\x04\x00\x00\x00\x05"); // (1,5)
+    var tw: Writer.Allocating = .init(a);
+    try formatRangeText(&tw.writer, from_bin);
+    try testing.expectEqualStrings("[2,5)", tw.written());
+    try testing.expect((try decodeRangeBinary(a, oid.int4, "\x00\x00\x00\x00\x04\x00\x00\x00\x03\x00\x00\x00\x04\x00\x00\x00\x03")).empty);
+    try testing.expectError(error.InvalidBinary, decodeRangeBinary(a, oid.int4, "\x00\x00\x00\x00\x04\x00\x00\x00\x05\x00\x00\x00\x04\x00\x00\x00\x03"));
+    const inf = try decodeRangeText(a, oid.int4, "(,6)");
+    try testing.expect(inf.lower == null and inf.upper.?.int4 == 6);
+    const ts = try decodeRangeText(a, oid.timestamp, "[\"2000-01-01 00:00:00\",\"2000-01-02 00:00:00\")");
+    tw.clearRetainingCapacity();
+    try formatRangeText(&tw.writer, ts);
+    try testing.expectEqualStrings("[\"2000-01-01 00:00:00\",\"2000-01-02 00:00:00\")", tw.written());
+    try testing.expectError(error.InvalidText, decodeRangeText(a, oid.int4, "[1,11]")); // not canonical
+}
+
+test "multiranges: merged and sorted as the server sends them" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // {[7,8], [1,3), [3,5)} -> {[1,5),[7,9)}
+    var b: Writer.Allocating = .init(a);
+    try writeInt(&b.writer, i32, 3);
+    for ([_][3]i32{ .{ 7, 8, 1 }, .{ 1, 3, 0 }, .{ 3, 5, 0 } }) |x| {
+        try writeInt(&b.writer, i32, 17);
+        try b.writer.writeByte(if (x[2] == 1) f_lb_inc | f_ub_inc else f_lb_inc);
+        try writeInt(&b.writer, i32, 4);
+        try writeInt(&b.writer, i32, x[0]);
+        try writeInt(&b.writer, i32, 4);
+        try writeInt(&b.writer, i32, x[1]);
+    }
+    const m = try decodeMultirangeBinary(a, oid.int4range, oid.int4, b.written());
+    var tw: Writer.Allocating = .init(a);
+    try formatMultirangeText(&tw.writer, m);
+    try testing.expectEqualStrings("{[1,5),[7,9)}", tw.written());
+    const t = try decodeMultirangeText(a, oid.int4range, oid.int4, "{[1,5),[7,9)}");
+    try testing.expectEqual(@as(usize, 2), t.ranges.len);
+    try testing.expectError(error.InvalidText, decodeMultirangeText(a, oid.int4range, oid.int4, "{[1,3),[3,5)}"));
+    try testing.expectEqual(@as(usize, 0), (try decodeMultirangeText(a, oid.int4range, oid.int4, "{}")).ranges.len);
+}

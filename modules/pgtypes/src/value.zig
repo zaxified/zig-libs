@@ -11,6 +11,7 @@ const numeric = @import("numeric.zig");
 const network = @import("network.zig");
 const geometric = @import("geometric.zig");
 const time = @import("time.zig");
+const container = @import("container.zig");
 const catalog = @import("gen/types.zig");
 const oid = catalog.oid;
 
@@ -69,6 +70,12 @@ pub const Value = union(enum) {
     /// As `timestamp`, in UTC.
     timestamptz: i64,
     interval: time.Interval,
+    /// An array of any supported element type (not int2vector, oidvector).
+    array: container.Array,
+    /// int4range, int8range, numrange, daterange, tsrange, tstzrange.
+    range: container.Range,
+    /// The multiranges of those.
+    multirange: container.Multirange,
 };
 
 pub const DecodeError = scalar.Error || Allocator.Error || error{
@@ -90,7 +97,57 @@ pub fn isReg(t: u32) bool {
 /// alone: the reg* types (a name from the catalog) and money (the locale).
 /// `formatText` of such a value is a stable rendering, not the server's.
 pub fn textIsServers(t: u32) bool {
-    return !isReg(t) and t != oid.money;
+    if (isReg(t) or t == oid.money) return false;
+    const ty = lookup(t) orelse return true;
+    if (isArray(ty)) return textIsServers(ty.elem);
+    return true;
+}
+
+/// An array type with the generic array form (int2vector and oidvector
+/// have their own text form).
+fn isArray(ty: *const catalog.Type) bool {
+    return ty.category == 'A' and ty.elem != 0 and ty.oid != oid.int2vector and ty.oid != oid.oidvector;
+}
+
+/// The subtypes of the built-in ranges, which this module orders.
+fn isRangeSub(t: u32) bool {
+    return switch (t) {
+        oid.int4, oid.int8, oid.numeric, oid.date, oid.timestamp, oid.timestamptz => true,
+        else => false,
+    };
+}
+
+/// `decode` has a codec for this type (in binary; money has none in text).
+pub fn supports(t: u32) bool {
+    if (isReg(t) or scalarSupported(t)) return true;
+    const ty = lookup(t) orelse return false;
+    if (isArray(ty)) return supports(ty.elem);
+    return switch (ty.kind) {
+        'r' => isRangeSub(ty.sub),
+        'm' => if (lookup(ty.sub)) |r| isRangeSub(r.sub) else false,
+        else => false,
+    };
+}
+
+fn scalarSupported(t: u32) bool {
+    return switch (t) {
+        oid.bool, oid.int2, oid.int4, oid.int8, oid.oid, oid.xid, oid.cid, oid.oid8, oid.xid8, oid.float4, oid.float8, oid.text, oid.varchar, oid.bpchar, oid.refcursor, oid.name, oid.char, oid.bytea, oid.uuid, oid.numeric, oid.money, oid.bit, oid.varbit, oid.json, oid.xml, oid.jsonb, oid.jsonpath, oid.pg_lsn, oid.tid, oid.inet, oid.cidr, oid.macaddr, oid.macaddr8, oid.point, oid.line, oid.lseg, oid.box, oid.path, oid.polygon, oid.circle, oid.date, oid.time, oid.timetz, oid.timestamp, oid.timestamptz, oid.interval => true,
+        else => false,
+    };
+}
+
+fn decodeContainer(gpa: Allocator, t: u32, bin: bool, bytes: []const u8) DecodeError!Value {
+    if (!supports(t)) return error.UnsupportedType;
+    const ty = lookup(t).?;
+    if (isArray(ty)) return .{ .array = if (bin) try container.decodeArrayBinary(gpa, ty.elem, bytes) else try container.decodeArrayText(gpa, ty.elem, bytes) };
+    return switch (ty.kind) {
+        'r' => .{ .range = if (bin) try container.decodeRangeBinary(gpa, ty.sub, bytes) else try container.decodeRangeText(gpa, ty.sub, bytes) },
+        'm' => blk: {
+            const sub = lookup(ty.sub).?.sub;
+            break :blk .{ .multirange = if (bin) try container.decodeMultirangeBinary(gpa, ty.sub, sub, bytes) else try container.decodeMultirangeText(gpa, ty.sub, sub, bytes) };
+        },
+        else => unreachable,
+    };
 }
 
 /// Decodes one non-NULL value of type `type_oid` in `format`.
@@ -136,7 +193,7 @@ pub fn decode(gpa: Allocator, type_oid: u32, format: Format, bytes: []const u8) 
         oid.timestamp => .{ .timestamp = if (bin) try time.timestamp.decodeBinary(bytes) else try time.timestamp.decodeText(bytes) },
         oid.timestamptz => .{ .timestamptz = if (bin) try time.timestamptz.decodeBinary(bytes) else try time.timestamptz.decodeText(bytes) },
         oid.interval => .{ .interval = if (bin) try time.interval.decodeBinary(bytes) else try time.interval.decodeText(bytes) },
-        else => error.UnsupportedType,
+        else => decodeContainer(gpa, type_oid, bin, bytes),
     };
 }
 
@@ -176,6 +233,9 @@ pub fn encodeBinary(w: *Writer, v: Value) Writer.Error!void {
         .timestamp => |x| try time.timestamp.encodeBinary(w, x),
         .timestamptz => |x| try time.timestamptz.encodeBinary(w, x),
         .interval => |x| try time.interval.encodeBinary(w, x),
+        .array => |x| try container.encodeArrayBinary(w, x),
+        .range => |x| try container.encodeRangeBinary(w, x),
+        .multirange => |x| try container.encodeMultirangeBinary(w, x),
     }
 }
 
@@ -216,6 +276,9 @@ pub fn formatText(w: *Writer, v: Value) Writer.Error!void {
         .timestamp => |x| try time.timestamp.formatText(w, x),
         .timestamptz => |x| try time.timestamptz.formatText(w, x),
         .interval => |x| try time.interval.formatText(w, x),
+        .array => |x| try container.formatArrayText(w, x),
+        .range => |x| try container.formatRangeText(w, x),
+        .multirange => |x| try container.formatMultirangeText(w, x),
     }
 }
 
@@ -249,4 +312,16 @@ test "decode: reg* types are an OID in binary, a name in text" {
     try testing.expectEqual(@as(u32, 1259), (try decode(a, oid.regclass, .binary, &.{ 0, 0, 4, 0xeb })).oid);
     try testing.expectEqualStrings("pg_class", (try decode(a, oid.regclass, .text, "pg_class")).text);
     try testing.expectError(error.UnsupportedType, decode(a, oid.tsvector, .binary, ""));
+}
+
+test "supports: agrees with decode over the whole catalog" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for (catalog.types) |t| {
+        const r = decode(arena.allocator(), t.oid, .binary, "");
+        const unsupported = if (r) |_| false else |e| e == error.UnsupportedType;
+        try testing.expectEqual(!supports(t.oid), unsupported);
+    }
+    try testing.expect(supports(oid._int4) and supports(oid.int4range) and supports(oid.nummultirange) and supports(oid._tstzrange));
+    try testing.expect(!supports(oid.int2vector) and !supports(oid._tsvector));
 }

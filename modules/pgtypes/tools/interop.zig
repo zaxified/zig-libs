@@ -311,6 +311,77 @@ const value_corpus = [_]struct { []const u8, []const []const u8 }{
         "'-3 mons -00:00:01'",                 "'2562047788:00:54.775807'",           "'-1 days 01:00'",            "'-1 days -01:00'",
         "'1 year -1 mon'",                     "'-178956970 years -7 mons'",          "'-2562047788:00:54.775807'", "'12 mons'",
     } },
+    .{ "_int4", &.{
+        "'{1,2,3}'",                   "'[0:2]={1,2,3}'",           "'{}'",                              "'{NULL,1}'",
+        "'{{1,2},{3,4}}'",             "'[-5:-4][3:3]={{7},{8}}'",  "array_fill(7, ARRAY[1,1,1,1,1,1])", "'[2147483645:2147483646]={1,2}'",
+        "'{{NULL,NULL},{NULL,NULL}}'", "array_fill(1, ARRAY[0,3])",
+    } },
+    .{ "_text", &.{
+        "ARRAY['a b','','NULL','nuLL','x\"y','a\\b','{','}',',',NULL,'ž',E'\\t',' x','x ','null1']",
+        "ARRAY[ARRAY['a','b'],ARRAY[NULL,'c d']]",
+        "'{}'",
+    } },
+    .{ "_box", &.{"ARRAY['(2,3),(0,0)'::box,'(1,1),(0,0)']"} },
+    .{ "_float8", &.{"ARRAY[1.5,'NaN','-Infinity',1e300,-0.0,1e-5]::float8[]"} },
+    .{ "_float4", &.{"ARRAY[1.5,'NaN',1e-5]::float4[]"} },
+    .{ "_numeric", &.{"ARRAY[1.50,'NaN',NULL,-0.001,'Infinity']::numeric[]"} },
+    .{ "_bool", &.{"'{t,f,NULL}'"} },
+    .{ "_int2", &.{"'{-32768,32767}'"} },
+    .{ "_int8", &.{"'[3:3]={9223372036854775807}'"} },
+    .{ "_oid", &.{"'{0,4294967295}'"} },
+    .{ "_bytea", &.{"ARRAY['\\x'::bytea,'\\x00ff'::bytea,NULL]"} },
+    .{ "_char", &.{"ARRAY['a'::\"char\",'\\'::\"char\",(0)::\"char\",(-1)::\"char\",'\"'::\"char\"]"} },
+    .{ "_name", &.{"ARRAY['pg_class'::name,'']"} },
+    .{ "_uuid", &.{"ARRAY['a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid]"} },
+    .{ "_date", &.{"ARRAY['2000-01-01'::date,'infinity',NULL,'0044-03-15 BC']"} },
+    .{ "_time", &.{"ARRAY['12:34:56.789'::time]"} },
+    .{ "_timetz", &.{"ARRAY['12:00+05:30'::timetz]"} },
+    .{ "_timestamp", &.{"ARRAY['2000-01-01 00:00:00.5'::timestamp,'-infinity']"} },
+    .{ "_timestamptz", &.{"ARRAY['2000-01-01 00:00+00'::timestamptz,'0044-03-15 12:00+00 BC']"} },
+    .{ "_interval", &.{"ARRAY['1 day'::interval,'-1 year -2 mons','0']"} },
+    .{ "_inet", &.{"'{192.168.1.5/24,::1,::1.2.3.4}'"} },
+    .{ "_cidr", &.{"'{10.0.0.0/8}'"} },
+    .{ "_macaddr", &.{"ARRAY['08:00:2b:01:02:03'::macaddr]"} },
+    .{ "_json", &.{"ARRAY['{\"a\" : 1}'::json,'[1, 2]']"} },
+    .{ "_jsonb", &.{"ARRAY['{\"a\": 1}'::jsonb,'[]','\"x y\"']"} },
+    .{ "_jsonpath", &.{"ARRAY['$.a'::jsonpath]"} },
+    .{ "_xml", &.{"ARRAY['<a>x</a>'::xml]"} },
+    .{ "_bit", &.{"ARRAY[B'101'::bit(3)]"} },
+    .{ "_varbit", &.{"ARRAY[B''::varbit,B'1']"} },
+    .{ "_pg_lsn", &.{"ARRAY['16/B374D848'::pg_lsn]"} },
+    .{ "_tid", &.{"ARRAY['(5,7)'::tid]"} },
+    .{ "_point", &.{"ARRAY[point(1,2),point(-0.5,1e300)]"} },
+    .{ "_line", &.{"ARRAY['{1,-1,0}'::line]"} },
+    .{ "_lseg", &.{"ARRAY['[(0,0),(1,0.1)]'::lseg]"} },
+    .{ "_path", &.{"ARRAY['((0,0),(1,1))'::path,'[(1,2)]']"} },
+    .{ "_polygon", &.{"ARRAY['((0,0),(1,1),(2,0))'::polygon]"} },
+    .{ "_circle", &.{"ARRAY['<(1,2),3>'::circle]"} },
+    .{ "_regclass", &.{"ARRAY['pg_class'::regclass,'pg_type']"} },
+    .{ "_money", &.{"ARRAY[1.5::money]"} },
+    .{ "_int4range", &.{"ARRAY[int4range(1,5),'empty',NULL]"} },
+    .{ "_tsrange", &.{"ARRAY['[2000-01-01,2000-01-02)'::tsrange]"} },
+    .{ "_int4multirange", &.{"ARRAY['{[1,3),[5,7)}'::int4multirange,'{}']"} },
+    .{ "int4range", &.{
+        "int4range(1,10,'[]')", "'empty'",             "'(,5]'",                             "'(1,5)'", "'[1,)'",
+        "'(,)'",                "int4range(5,5,'[]')", "int4range(-2147483648, 2147483647)", "'(3,4)'", "'[-2147483648,-2147483647]'",
+    } },
+    .{ "int8range", &.{ "int8range(1, 9223372036854775807)", "'[-9223372036854775808,0]'", "'empty'" } },
+    .{ "numrange", &.{
+        "'(1.5,2.5]'",                           "'[1,1]'", "'(,)'",        "numrange(1.50, 1.5, '[]')", "numrange('-Infinity', 'Infinity')",
+        "numrange(-0.001, 123456789.123456789)", "'empty'", "'(1.0,1.00)'",
+    } },
+    .{ "daterange", &.{
+        "daterange('2000-01-01','infinity','[]')", "'[2000-01-01,2000-01-05]'", "daterange('-infinity','2000-01-01')", "'(2000-01-01,2000-01-02)'",
+        "'(2000-01-01,2000-01-03)'",               "'[0044-03-15 BC,)'",
+    } },
+    .{ "tsrange", &.{ "'[2000-01-01,2000-01-02)'", "tsrange('-infinity','infinity')", "'(,2000-01-01 00:00:00.5]'", "'empty'" } },
+    .{ "tstzrange", &.{ "'[2000-01-01 00:00+00,2000-01-02 00:00+00)'", "'(,)'" } },
+    .{ "int4multirange", &.{ "'{[1,3),[3,5),[7,8]}'", "'{}'", "'{[1,3),(3,5]}'", "'{(,5),[10,)}'", "'{(,)}'", "'{empty,[1,2]}'", "'{[5,6],[1,2],[3,3]}'" } },
+    .{ "int8multirange", &.{"'{[1,2],[4,5]}'"} },
+    .{ "nummultirange", &.{ "'{(1,3],(3,5)}'", "'{[1,1]}'", "'{[1,2),[2.0,3)}'", "'{(1,2),(2,3)}'" } },
+    .{ "datemultirange", &.{"'{[2000-01-01,2000-01-03),[2000-01-03,infinity]}'"} },
+    .{ "tsmultirange", &.{"'{[2000-01-01,2000-01-02),(2000-01-03,)}'"} },
+    .{ "tstzmultirange", &.{"'{[2000-01-01 00:00+00,2000-01-02 00:00+00)}'"} },
 };
 
 fn typeOid(name: []const u8) !u32 {
@@ -407,7 +478,7 @@ fn writeServerMessage(c: *pg.conn.Conn, w: *std.Io.Writer) std.Io.Writer.Error!v
 /// How a receive input is drawn: random bytes of one of the lengths, or a
 /// well-formed header around random content (so the server's checks past
 /// the length are reached).
-const Gen = enum { random, numeric, bits, inet, jsonb, path, polygon, date, time, timetz, timestamp, interval };
+const Gen = enum { random, numeric, bits, inet, jsonb, path, polygon, date, time, timetz, timestamp, interval, array_int4, array_text, range_int4, range_int8, range_num, range_date, range_ts, multirange };
 
 /// The types whose receive function is compared, with the lengths drawn.
 /// The character types, json and xml are left out: ours passes their bytes
@@ -454,6 +525,15 @@ const recv_corpus = [_]struct { []const u8, Gen, []const usize }{
     .{ "timestamp", .timestamp, &.{ 7, 8, 8, 8, 9 } },
     .{ "timestamptz", .timestamp, &.{ 7, 8, 8, 8, 9 } },
     .{ "interval", .interval, &.{ 15, 16, 16, 16, 17 } },
+    .{ "_int4", .array_int4, &.{0} },
+    .{ "_text", .array_text, &.{0} },
+    .{ "int4range", .range_int4, &.{0} },
+    .{ "int8range", .range_int8, &.{0} },
+    .{ "numrange", .range_num, &.{0} },
+    .{ "daterange", .range_date, &.{0} },
+    .{ "tsrange", .range_ts, &.{0} },
+    .{ "tstzrange", .range_ts, &.{0} },
+    .{ "int4multirange", .multirange, &.{ 0, 1, 2, 3, 4, 5 } },
 };
 
 /// A value near one of `marks` (within `spread`), or anywhere.
@@ -562,7 +642,122 @@ fn genInput(a: std.mem.Allocator, rnd: std.Random, gen: Gen, n: usize) ![]u8 {
             }
             return b;
         },
+        .array_int4, .array_text => return arrayInput(a, rnd, gen == .array_int4),
+        .range_int4, .range_int8, .range_num, .range_date, .range_ts => return rangeInput(a, rnd, gen, false),
+        .multirange => {
+            // n ranges of small int4 bounds (so they overlap, touch and
+            // order), the count sometimes off by one.
+            var b: std.ArrayList(u8) = .empty;
+            const claimed: i32 = @as(i32, @intCast(n)) + pick(i32, rnd, &.{ 0, 0, 0, 0, 1, -1 });
+            try putInt(a, &b, i32, claimed);
+            for (0..n) |_| {
+                const r = try rangeInput(a, rnd, .range_int4, true);
+                try putInt(a, &b, i32, @intCast(r.len));
+                try b.appendSlice(a, r);
+            }
+            return b.toOwnedSlice(a);
+        },
     }
+}
+
+fn putInt(a: std.mem.Allocator, b: *std.ArrayList(u8), comptime T: type, v: T) !void {
+    var buf: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &buf, v, .big);
+    try b.appendSlice(a, &buf);
+}
+
+/// An array header (ndim mostly 0..3, sometimes 6, 7 or -1; flags 0/1/2;
+/// the element OID right or not; dimension lengths 0..3 or huge; lower
+/// bounds near 1, 0 and the i32 edges), then as many elements as the
+/// dimensions say (sometimes one more or less), some NULL, some of a wrong
+/// length (int4), text of printable ASCII.
+fn arrayInput(a: std.mem.Allocator, rnd: std.Random, int4: bool) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    const ndim = pick(i32, rnd, &.{ 0, 1, 1, 1, 1, 2, 2, 3, 6, 7, -1 });
+    try putInt(a, &b, i32, ndim);
+    try putInt(a, &b, i32, pick(i32, rnd, &.{ 0, 0, 0, 1, 1, 2 }));
+    const elem: u32 = if (int4) pgtypes.oid.int4 else pgtypes.oid.text;
+    try putInt(a, &b, u32, if (rnd.uintLessThan(u8, 10) == 0) pgtypes.oid.int8 else elem);
+    var total: usize = 1;
+    const nd: usize = @intCast(std.math.clamp(ndim, 0, 7));
+    for (0..nd) |_| {
+        const len: i32 = if (rnd.uintLessThan(u8, 12) == 0) pick(i32, rnd, &.{ -1, 1 << 28, std.math.maxInt(i32) }) else rnd.intRangeAtMost(i32, 0, 3);
+        try putInt(a, &b, i32, len);
+        try putInt(a, &b, i32, near(i32, rnd, &.{ 1, 0, -1, std.math.maxInt(i32), std.math.minInt(i32) }, 2));
+        total *= @intCast(std.math.clamp(len, 0, 4));
+    }
+    if (nd == 0) total = 0;
+    var count = total;
+    switch (rnd.uintLessThan(u8, 10)) {
+        0 => count += 1,
+        1 => count -|= 1,
+        else => {},
+    }
+    for (0..count) |_| {
+        if (rnd.uintLessThan(u8, 5) == 0) {
+            try putInt(a, &b, i32, -1);
+            continue;
+        }
+        const len: i32 = if (int4)
+            (if (rnd.uintLessThan(u8, 15) == 0) pick(i32, rnd, &.{ 3, 5, -2 }) else 4)
+        else
+            rnd.intRangeAtMost(i32, 0, 5);
+        try putInt(a, &b, i32, len);
+        for (0..@intCast(@max(len, 0))) |_| try b.append(a, if (int4) rnd.int(u8) else 0x20 + rnd.uintLessThan(u8, 0x5f));
+    }
+    return b.toOwnedSlice(a);
+}
+
+/// A range: flags mostly a valid combination (sometimes any byte), the
+/// bounds the flags say are present (sometimes not), values near each
+/// other so equal, crossed and adjacent bounds come up. `small`: int4
+/// bounds in 0..8 (for multiranges).
+fn rangeInput(a: std.mem.Allocator, rnd: std.Random, gen: Gen, small: bool) ![]u8 {
+    var b: std.ArrayList(u8) = .empty;
+    const flags: u8 = if (rnd.uintLessThan(u8, 8) == 0) rnd.int(u8) else pick(u8, rnd, &.{ 0x00, 0x02, 0x02, 0x04, 0x06, 0x06, 0x01, 0x08, 0x10, 0x18, 0x0a, 0x14, 0x03, 0x20 });
+    try b.append(a, flags);
+    var lower = flags & 0x09 == 0;
+    var upper = flags & 0x11 == 0;
+    if (rnd.uintLessThan(u8, 15) == 0) lower = !lower;
+    if (rnd.uintLessThan(u8, 15) == 0) upper = !upper;
+    const day: i64 = 86_400_000_000;
+    const base: i64 = if (small) rnd.intRangeAtMost(i64, 0, 8) else switch (gen) {
+        .range_int4, .range_date => near(i32, rnd, &.{ 0, std.math.maxInt(i32), std.math.minInt(i32), -2451545, 2145031949 }, 2),
+        .range_int8 => near(i64, rnd, &.{ 0, std.math.maxInt(i64), std.math.minInt(i64) }, 2),
+        .range_ts => near(i64, rnd, &.{ 0, std.math.maxInt(i64), std.math.minInt(i64), -2451545 * day, 106741024 * day }, 2),
+        else => 0,
+    };
+    for ([_]bool{ lower, upper }, 0..) |present, i| {
+        if (!present) continue;
+        const v: i64 = if (i == 0) base else base +| rnd.intRangeAtMost(i64, -2, if (small) 4 else 3);
+        switch (gen) {
+            .range_int4, .range_date => {
+                const len: i32 = if (rnd.uintLessThan(u8, 20) == 0) 3 else 4;
+                try putInt(a, &b, i32, len);
+                const x: i32 = @intCast(std.math.clamp(v, std.math.minInt(i32), std.math.maxInt(i32)));
+                var buf: [4]u8 = undefined;
+                std.mem.writeInt(i32, &buf, x, .big);
+                try b.appendSlice(a, buf[0..@intCast(len)]);
+            },
+            .range_int8, .range_ts => {
+                try putInt(a, &b, i32, 8);
+                try putInt(a, &b, i64, v);
+            },
+            .range_num => {
+                // 0..2 digits of 0, 1 or 9999, weight -1..1, any sign code
+                // incl. NaN and the infinities, dscale 0..3.
+                const nd = rnd.uintAtMost(usize, 2);
+                try putInt(a, &b, i32, @intCast(8 + 2 * nd));
+                try putInt(a, &b, i16, @intCast(nd));
+                try putInt(a, &b, i16, rnd.intRangeAtMost(i16, -1, 1));
+                try putInt(a, &b, u16, pick(u16, rnd, &.{ 0, 0, 0, 0x4000, 0x4000, 0xC000, 0xD000, 0xF000 }));
+                try putInt(a, &b, u16, rnd.uintAtMost(u16, 3));
+                for (0..nd) |_| try putInt(a, &b, u16, pick(u16, rnd, &.{ 0, 1, 1, 9999 }));
+            },
+            else => unreachable,
+        }
+    }
+    return b.toOwnedSlice(a);
 }
 
 const recv_rounds = 40;

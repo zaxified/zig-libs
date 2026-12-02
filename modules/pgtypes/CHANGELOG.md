@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — P3.d1: arrays of every supported element type (N dimensions, lower bounds,
+  NULLs, the delimiter and quoting), the built-in ranges and multiranges (`container.zig`), with the
+  server's canonical form on receive (discrete `[a,b)`, empty detection, multirange sort and merge);
+  `numeric.compare`, `supports`. Receive rules taken from the live differential: an array's upper
+  bound must stay below 2^31-1; a daterange's ±infinity is not stepped and keeps its inclusive flag.
+  Oracle: 375 values and 2000 receive inputs (structured array, range and multirange generators),
+  0 differ.
+
 - **2026-12-02** — P3.c: date, time, timetz, timestamp, timestamptz, interval (`time.zig`, over
   `datefmt`): integer datetimes, infinity, BC years, 24:00:00, the server's range checks on
   receive; text under DateStyle ISO and IntervalStyle postgres (other styles refused), timestamptz
