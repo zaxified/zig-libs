@@ -87,3 +87,16 @@ test "scan: into Zig types; NULL into an optional only; unchanged TOAST is its o
     try testing.expectEqualStrings("abc", try scan([]const u8, a, null, oid.varchar, .{ .text = "abc" }));
     try testing.expectEqual(@as(f64, 1.5), try scan(f64, a, null, oid.float8, .{ .text = "1.5" }));
 }
+
+test "decode: a registry's types through it, built-in ones without it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var reg = pgtypes.Registry.init(testing.allocator);
+    defer reg.deinit();
+    const posint: u32 = 90001;
+    try reg.add(.{ .oid = posint, .name = "posint", .kind = .{ .domain = oid.int4 } });
+    try testing.expectEqual(@as(i32, 5), (try decode(a, &reg, posint, .{ .text = "5" })).value.int4);
+    try testing.expectEqualStrings("5", (try decode(a, null, posint, .{ .text = "5" })).value.text);
+    try testing.expectEqual(@as(i64, 5), try scan(i64, a, &reg, posint, .{ .text = "5" }));
+}

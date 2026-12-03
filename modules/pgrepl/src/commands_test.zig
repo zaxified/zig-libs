@@ -663,6 +663,7 @@ test "timelineHistory: another shape is UnexpectedResult, a refusal ServerError;
     const a = arena.allocator();
     const cases = [_][]const u8{
         try ok(a, try rs(a, &.{"filename"}, &.{&.{"x"}})),
+        try ok(a, try rs(a, &.{ "filename", "content", "extra" }, &.{&.{ "a", "b", "c" }})),
         try ok(a, try rs(a, &.{ "filename", "content" }, &.{})),
         try ok(a, try rs(a, &.{ "filename", "content" }, &.{ &.{ "a", "b" }, &.{ "c", "d" } })),
         try ok(a, try rs(a, &.{ "filename", "content" }, &.{&.{ null, "b" }})),
@@ -691,6 +692,8 @@ test "HistoryIterator: the server's reading of a history file" {
         .{ .text = "1\t0/10\r\n", .want = &.{.{ 1, 0x10, "" }} },
         .{ .text = "1\t1/0\treason\twith tab\n5\tA/B\t\n", .want = &.{ .{ 1, 1 << 32, "reason\twith tab" }, .{ 5, 0xA_0000000B, "" } } },
         .{ .text = "\t 7\t0/1\tx", .want = &.{.{ 7, 1, "x" }} },
+        // Decimal timelines (the server's %u).
+        .{ .text = "9\t0/1\n10\t0/2\n", .want = &.{ .{ 9, 1, "" }, .{ 10, 2, "" } } },
     };
     for (good) |c| {
         var it: commands.HistoryIterator = .{ .rest = c.text };
@@ -854,7 +857,7 @@ test "baseBackup: deinit before the end reads the rest; another target ends with
         const blackhole = try cat(a, &.{
             try rs(a, &pos_cols, &.{&.{ "0/2000028", "1" }}),
             try rs(a, &ts_cols, &.{&.{ null, null, null }}),
-            try rs(a, &pos_cols, &.{&.{ "0/2000100", "2" }}),
+            try rs(a, &pos_cols, &.{&.{ "0/2000100", "12" }}),
             "C\x00\x00\x00\x10BASE_BACKUP\x00",
             ready,
         });
@@ -865,7 +868,7 @@ test "baseBackup: deinit before the end reads the rest; another target ends with
             var b = try commands.baseBackup(rig.c, .{ .target = "blackhole" });
             defer b.deinit();
             try testing.expectEqual(@as(?u64, null), b.tablespaces[0].size_kb);
-            try testing.expectEqual(@as(u32, 2), b.end.?.timeline);
+            try testing.expectEqual(@as(u32, 12), b.end.?.timeline);
             try testing.expectEqual(@as(?commands.BackupMessage, null), try b.next());
         }
         _ = try commands.identifySystem(rig.c);
@@ -916,6 +919,7 @@ test "baseBackup: a refusal at the start or in the COPY is ServerError, a malfor
         try ok(a, try cat(a, &.{ try rs(a, pos_cols[0..1], &.{&.{"0/1"}}), "C\x00\x00\x00\x10BASE_BACKUP\x00" })),
         try ok(a, try cat(a, &.{ try rs(a, &pos_cols, &.{&.{ "nope", "1" }}), "C\x00\x00\x00\x10BASE_BACKUP\x00" })),
         try ok(a, try cat(a, &.{ try rs(a, &pos_cols, &.{}), "C\x00\x00\x00\x10BASE_BACKUP\x00" })),
+        try ok(a, try cat(a, &.{ try rs(a, &pos_cols, &.{ &.{ "0/1", "1" }, &.{ "0/2", "1" } }), "C\x00\x00\x00\x10BASE_BACKUP\x00" })),
         try ok(a, try cat(a, &.{ start, try rs(a, ts_cols[0..2], &.{}), "C\x00\x00\x00\x10BASE_BACKUP\x00" })),
         try ok(a, try cat(a, &.{ start, try rs(a, &ts_cols, &.{&.{ "x", null, null }}), "C\x00\x00\x00\x10BASE_BACKUP\x00" })),
         try ok(a, try cat(a, &.{ start, try rs(a, &ts_cols, &.{&.{ null, null, "-1" }}), "C\x00\x00\x00\x10BASE_BACKUP\x00" })),
@@ -928,7 +932,7 @@ test "baseBackup: a refusal at the start or in the COPY is ServerError, a malfor
         try testing.expectError(error.UnexpectedResult, commands.baseBackup(rig.c, .{}));
         _ = try commands.identifySystem(rig.c);
     }
-    const bad_messages = [_][]const u8{ "", "x", "nname-only\x00", "nname\x00ts", "nname\x00ts\x00extra", "mextra", "p\x00\x00\x00\x00\x00\x00\x10", "p\x00\x00\x00\x00\x00\x00\x00\x10\x00", "p\xff\xff\xff\xff\xff\xff\xff\xff" };
+    const bad_messages = [_][]const u8{ "", "x", "n", "nab\x00", "mx", "nname-only\x00", "nname\x00ts", "nname\x00ts\x00extra", "mextra", "p\x00\x00\x00\x00\x00\x00\x10", "p\x00\x00\x00\x00\x00\x00\x00\x10\x00", "p\xff\xff\xff\xff\xff\xff\xff\xff" };
     for (bad_messages) |bm| {
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(a, try cat(a, &.{ start, ts, copy_out }));
@@ -974,4 +978,71 @@ test "uploadManifest: the manifest as COPY data, then the command's end; a refus
     defer r2.close();
     try testing.expectError(error.ServerError, commands.uploadManifest(r2.c, manifest));
     _ = try commands.identifySystem(r2.c);
+}
+
+test "baseBackup: what follows the COPY: its own tag, a missing end, an error or another result after the end" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const next_ok = try ok(a, try rs(a, &id_cols, &.{&.{ "1", "2", "0/10", null }}));
+    const head = try cat(a, &.{ try rs(a, &pos_cols, &.{&.{ "0/2000028", "1" }}), try rs(a, &ts_cols, &.{&.{ null, null, null }}), copy_out });
+    const end = try rs(a, &pos_cols, &.{&.{ "0/2000100", "1" }});
+    const tag = "C\x00\x00\x00\x10BASE_BACKUP\x00";
+    const Case = struct { tail: []const u8, want: ?anyerror };
+    const cases = [_]Case{
+        // A CommandComplete for the COPY itself before the end: taken.
+        .{ .tail = try cat(a, &.{ copy_done, "C\x00\x00\x00\x09COPY\x00", end, tag, ready }), .want = null },
+        // No end position.
+        .{ .tail = try cat(a, &.{ copy_done, tag, ready }), .want = error.UnexpectedResult },
+        // A refusal after the end position.
+        .{ .tail = try cat(a, &.{ copy_done, end, server_error, ready }), .want = error.ServerError },
+        // Another result set after it.
+        .{ .tail = try cat(a, &.{ copy_done, end, try rs(a, &pos_cols, &.{&.{ "0/1", "1" }}), tag, ready }), .want = error.UnexpectedResult },
+    };
+    for (cases) |cs| {
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(a, head);
+        try copyData(a, &out, "nbase.tar\x00\x00");
+        try out.appendSlice(a, cs.tail);
+        var rig: Rig = .{};
+        try rig.open(&.{ out.items, next_ok });
+        defer rig.close();
+        {
+            var b = try commands.baseBackup(rig.c, .{});
+            defer b.deinit();
+            _ = (try b.next()).?.archive;
+            if (cs.want) |e| {
+                try testing.expectError(e, b.next());
+            } else {
+                try testing.expectEqual(@as(?commands.BackupMessage, null), try b.next());
+                try testing.expectEqual(@as(u64, 0x2000100), b.end.?.lsn.toInt());
+            }
+        }
+        _ = try commands.identifySystem(rig.c);
+    }
+}
+
+test "baseBackup: deinit after a failed message drains the data still coming" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, try cat(a, &.{ try rs(a, &pos_cols, &.{&.{ "0/2000028", "1" }}), try rs(a, &ts_cols, &.{&.{ null, null, null }}), copy_out }));
+    try copyData(a, &out, "x1");
+    try copyData(a, &out, "x2");
+    try copyData(a, &out, "dmore");
+    try copyData(a, &out, "dand more");
+    try out.appendSlice(a, copy_done);
+    try out.appendSlice(a, try rs(a, &pos_cols, &.{&.{ "0/2000100", "1" }}));
+    try msg(a, &out, 'C', "BASE_BACKUP\x00");
+    try out.appendSlice(a, ready);
+    var rig: Rig = .{};
+    try rig.open(&.{ out.items, try ok(a, try rs(a, &id_cols, &.{&.{ "1", "2", "0/10", null }})) });
+    defer rig.close();
+    {
+        var b = try commands.baseBackup(rig.c, .{});
+        defer b.deinit();
+        try testing.expectError(error.UnexpectedResult, b.next());
+    }
+    _ = try commands.identifySystem(rig.c);
 }
