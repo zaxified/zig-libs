@@ -1546,6 +1546,9 @@ is gone from here.
    `pg` carries no HTTP client, as libpq keeps its flow in `libpq-oauth`.
 5. ~~Logical replication decoding~~: the sibling module `pgrepl` (2026-12-03) over `copyBoth`,
    with `CopyBoth.poll` for its bounded waits between status updates.
+   `CopyBoth.poll`'s mutation delta (2026-12-03, 4 mutants: the stale-cursor check, the flush
+   before the wait, the wait's bound, the result): 4 killed by its conn_test test. Not written
+   to the card: the card's `src` predates other changes since its run (12-02).
 6. **The fastest in the field measured:** foreign bench sides for pgx and tokio-postgres
    (asyncpg's codecs too), so `**Performance:**` can name a fastest. Medium.
 
