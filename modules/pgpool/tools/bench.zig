@@ -25,9 +25,9 @@
 //! release check of the transaction status (both). Tasks are `io.concurrent`
 //! on `std.Io.Threaded` here and goroutines there: `contended` measures the
 //! pool together with its runtime's wake-ups, which is what a user gets.
-//! `exec` also carries each driver's protocol: pgx prepares the statement
-//! once per connection and caches it; `pg` sends an unnamed Parse with every
-//! call (one round trip either way).
+//! `exec` also carries each driver's protocol: pgx, deadpool and `pg` (here
+//! `.mode = .cache_statement`) prepare the statement once per connection and
+//! cache it; bb8 over tokio-postgres has no cache and prepares per call.
 //!
 //! Ratios by wall time (the Go side has no cycle counter). Measure inside a
 //! CPU shield with the same CPUs for both sides (`taskset -c 3,7 …`: Go's
@@ -82,7 +82,9 @@ fn once(ctx: *Ctx) u64 {
             return workers * per_task;
         },
         .exec => {
-            _ = pgpool.exec(ctx.pool, "SELECT $1::int4", .{ .values = &.{"1"} }, .{}) catch |e| fail("exec", e);
+            // A cached prepared statement, as pgxpool (pgx's default exec
+            // mode) and deadpool's `prepare_cached` send it.
+            _ = pgpool.exec(ctx.pool, "SELECT $1::int4", .{ .values = &.{"1"}, .mode = .cache_statement }, .{}) catch |e| fail("exec", e);
             return 1;
         },
     }
@@ -114,6 +116,30 @@ fn freePort(io: std.Io) !u16 {
     return l.socket.address.getPort();
 }
 
+const rust_manifest = "modules/pgpool/tools/rust_bench/Cargo.toml";
+const rust_target = work_dir ++ "/rust-target";
+const rust_exe = rust_target ++ "/release/rust_bench";
+
+/// Build the Rust side (deadpool-postgres and bb8-postgres) once, offline
+/// against the pinned `Cargo.lock` (its crates fetched and their build-time
+/// code reviewed before the first build, 2026-12-03).
+fn rustBuild(arena: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map) !void {
+    var env = try environ.clone(arena);
+    try env.put("CARGO_NET_OFFLINE", "true");
+    std.debug.print("{s}: building the Rust side ...\n", .{bench_name});
+    const res = std.process.run(arena, io, .{
+        .argv = &.{ "cargo", "build", "--release", "--offline", "--locked", "--manifest-path", rust_manifest, "--target-dir", rust_target },
+        .environ_map = &env,
+    }) catch |e| {
+        std.debug.print("{s}: could not run cargo ({t}) -- BENCH_FAST=0 skips the Rust side\n", .{ bench_name, e });
+        return error.RustBuildFailed;
+    };
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("{s}: cargo build failed:\n{s}\n", .{ bench_name, res.stderr });
+        return error.RustBuildFailed;
+    }
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -132,15 +158,22 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     }
     const exe = try bench.goBuild(arena, io, bench_name, init.environ_map, .{ .exe = "go", .dir = go_dir, .abs = abs });
+    const use_fast = if (init.environ_map.get("BENCH_FAST")) |v| !std.mem.eql(u8, v, "0") else true;
+    if (use_fast) try rustBuild(arena, io, init.environ_map);
 
     // The server: trust authentication (connecting is not what is
     // measured), durability off.
     const port = try freePort(io);
-    const raw_id = try run(arena, io, &.{
-        "podman", "run",                             "-d",  "--rm",      "--network", "host",
-        "-e",     "POSTGRES_HOST_AUTH_METHOD=trust", image, "postgres",  "-c",        try arena.print("port={d}", .{port}),
-        "-c",     "listen_addresses=127.0.0.1",      "-c",  "fsync=off", "-c",        "synchronous_commit=off",
-    });
+    // BENCH_SERVER_CPUS (e.g. `0,4`): the server stays in this program's
+    // cgroup (inside the shield, `--cgroups=disabled`) on those CPUs, apart
+    // from the clients'; without it the server runs where podman puts it.
+    const server_cpus = init.environ_map.get("BENCH_SERVER_CPUS");
+    const pin: []const []const u8 = if (server_cpus) |c| &.{ "taskset", "-c", c } else &.{};
+    const own_cgroup: []const []const u8 = if (server_cpus != null) &.{"--cgroups=disabled"} else &.{};
+    const raw_id = try run(arena, io, try std.mem.concat(arena, []const u8, &.{ pin, &.{ "podman", "run", "-d", "--rm", "--network", "host" }, own_cgroup, &.{
+        "-e", "POSTGRES_HOST_AUTH_METHOD=trust", image, "postgres",  "-c", try arena.print("port={d}", .{port}),
+        "-c", "listen_addresses=127.0.0.1",      "-c",  "fsync=off", "-c", "synchronous_commit=off",
+    } }));
     const id = std.mem.trim(u8, raw_id, " \n");
     defer _ = run(arena, io, &.{ "podman", "rm", "-f", "-t", "0", id }) catch {};
 
@@ -172,18 +205,34 @@ pub fn main(init: std.process.Init) !u8 {
 
     var ctx: Ctx = .{ .io = io, .op = .acquire_release, .pool = pool };
     const W = bench.Work(Op);
-    var ws: [@typeInfo(Op).@"enum".field_names.len]W = undefined;
-    inline for (@typeInfo(Op).@"enum".field_names, 0..) |name, i| ws[i] = .{ .name = name, .op = @field(Op, name), .ref = name, .wall_only = true };
+    const ops = @typeInfo(Op).@"enum".field_names;
+    // Per workload: pgxpool (the reference) with deadpool-postgres as the
+    // fastest candidate, then a row against bb8-postgres that counts for
+    // the fastest ratio only.
+    var ws: [2 * ops.len]W = undefined;
+    inline for (ops, 0..) |name, i| {
+        ws[i] = .{ .name = name, .op = @field(Op, name), .ref = name, .wall_only = true, .alt = if (use_fast) "deadpool_" ++ name else null, .alt_exe = 1 };
+        // bb8's exec prepares per call (tokio-postgres has no statement
+        // cache): a round trip more, shown but out of the verdict.
+        ws[ops.len + i] = .{ .name = name ++ " (bb8)", .op = @field(Op, name), .ref = "bb8_" ++ name, .ref_exe = 1, .wall_only = true, .fast_only = true, .info = @field(Op, name) == .exec };
+    }
+    const n_ws: usize = if (use_fast) ws.len else ops.len;
 
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &stdout.interface;
-    const s = try bench.drive(io, arena, .{ .name = bench_name, .exes = &.{exe}, .abs = abs, .filters = filters, .rounds = rounds }, &ctx, once, &ws, w);
+    const s = try bench.drive(io, arena, .{ .name = bench_name, .exes = &.{ exe, rust_exe }, .abs = abs, .filters = filters, .rounds = rounds }, &ctx, once, ws[0..n_ws], w);
     const st = pool.stats();
     try w.print("pool: {d} connects, {d} closed (lifetime {d}, idle {d}, ping {d}, release {d}), {d} waited\n", .{ st.created, st.closed_lifetime + st.closed_idle + st.closed_ping + st.closed_release, st.closed_lifetime, st.closed_idle, st.closed_ping, st.closed_release, st.waited });
     try w.print("reference: {s}\nworst ours/pgxpool = {d:.3} (best {d:.3})\n", .{ std.mem.trimEnd(u8, s.banner, "\n"), s.worst_ref, s.best_ref });
-    if (filters.len == 0)
-        try w.print("card: **Performance:** ref {d:.2}–{d:.2}× pgx v5.11.0 pgxpool (Go 1.26.8) · fastest ? (measured <today>)\n", .{ s.best_ref, s.worst_ref });
+    if (s.worst_fast) |f| try w.print("fastest: {s}\nworst ours/fastest = {d:.3}\n", .{ std.mem.trimEnd(u8, s.alt_banner, "\n"), f });
+    if (filters.len == 0) {
+        try w.print("card: **Performance:** ref {d:.2}–{d:.2}× pgx v5.11.0 pgxpool (Go 1.26.8) · ", .{ s.best_ref, s.worst_ref });
+        if (s.worst_fast) |f|
+            try w.print("fastest {d:.2}× (deadpool-postgres 0.15.0, bb8-postgres 0.9.0 over tokio-postgres 0.7.18, Rust; measured <today>)\n", .{f})
+        else
+            try w.writeAll("fastest ? (measured <today>)\n");
+    }
     try w.flush();
     return 0;
 }

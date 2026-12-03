@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "rust_bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Reference side of tools/bench.zig: the two usual Rust pools over
+# tokio-postgres. Exact pins; features limited to what the workloads need.
+[dependencies]
+tokio-postgres = { version = "=0.7.18", default-features = false, features = ["runtime"] }
+deadpool-postgres = { version = "=0.15.0", default-features = false }
+bb8-postgres = { version = "=0.9.0", default-features = false }
+bb8 = "=0.9.1"
+tokio = { version = "=1.54.1", default-features = false, features = ["rt-multi-thread", "time", "net"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
