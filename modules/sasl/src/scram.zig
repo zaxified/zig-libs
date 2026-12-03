@@ -348,7 +348,33 @@ pub const Client = struct {
     /// `password` and writes the client-final-message (with its proof) into
     /// `out`. Everything the server sent is checked before any key work.
     pub fn clientFinal(c: *Client, server_first: []const u8, password: []const u8, limits: Limits, out: []u8) Error![]const u8 {
+        return c.clientFinalWith(server_first, .{ .password = password }, limits, out);
+    }
+
+    /// What `clientFinalWith` proves knowledge of the password with.
+    pub const Credential = struct {
+        /// The prepared password: needed for every key not given below.
+        password: ?[]const u8 = null,
+        /// SCRAM pass-through (PostgreSQL 18's `scram_client_key` /
+        /// `scram_server_key`, what `postgres_fdw` forwards): the ClientKey
+        /// and ServerKey of the stored password, one digest long each. A
+        /// given key replaces its derivation; with both, no PBKDF2 runs and
+        /// no password is needed (the server's salt and count are still
+        /// checked, then unused).
+        client_key: ?[]const u8 = null,
+        server_key: ?[]const u8 = null,
+    };
+
+    /// `clientFinal` with the keys, or some of them, given instead of
+    /// derived. `error.InvalidArgument`: a key not one digest long, or no
+    /// password for a key that is not given (a ClientKey alone cannot check
+    /// the server, so it is refused here rather than at the signature).
+    pub fn clientFinalWith(c: *Client, server_first: []const u8, cred: Credential, limits: Limits, out: []u8) Error![]const u8 {
         if (c.state != .first_sent) return error.InvalidState;
+        const dlen = c.hash.digestLength();
+        if (cred.client_key) |k| if (k.len != dlen) return error.InvalidArgument;
+        if (cred.server_key) |k| if (k.len != dlen) return error.InvalidArgument;
+        if ((cred.client_key == null or cred.server_key == null) and cred.password == null) return error.InvalidArgument;
         c.state = .failed; // until this succeeds
         if (server_first.len > max_message_len) return error.MalformedMessage;
 
@@ -383,7 +409,7 @@ pub const Client = struct {
 
         var proof: Key = undefined;
         defer std.crypto.secureZero(u8, &proof);
-        burn.run(derive_burn, void, clientKeys, .{ c, password, salt, iterations, server_first, without_proof, &proof });
+        burn.run(derive_burn, void, clientKeys, .{ c, cred, salt, iterations, server_first, without_proof, &proof });
 
         const n = c.hash.digestLength();
         var proof_b64: [b64.Encoder.calcSize(max_key_len)]u8 = undefined;
@@ -397,14 +423,20 @@ pub const Client = struct {
         return w.buffered();
     }
 
-    fn clientKeys(c: *Client, password: []const u8, salt: []const u8, iterations: u32, server_first: []const u8, without_proof: []const u8, proof: *Key) void {
+    fn clientKeys(c: *Client, cred: Credential, salt: []const u8, iterations: u32, server_first: []const u8, without_proof: []const u8, proof: *Key) void {
         switch (c.hash) {
             inline else => |h| {
                 const T = Hash.Types(h);
                 const n = T.H.digest_length;
                 var keys: Keys = undefined;
                 defer keys.wipe();
-                deriveKeys(h, password, salt, iterations, &keys);
+                // The password only for a key not given (checked by the caller).
+                if (cred.client_key == null or cred.server_key == null) deriveKeys(h, cred.password.?, salt, iterations, &keys);
+                if (cred.client_key) |k| {
+                    @memcpy(keys.client[0..n], k);
+                    T.H.hash(keys.client[0..n], keys.stored[0..n], .{});
+                }
+                if (cred.server_key) |k| @memcpy(keys.server[0..n], k);
                 // AuthMessage = client-first-bare "," server-first "," client-final-without-proof
                 var client_signature: [n]u8 = undefined;
                 defer std.crypto.secureZero(u8, &client_signature);

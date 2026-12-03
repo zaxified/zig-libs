@@ -76,6 +76,7 @@ const x509 = @import("x509");
 const scram = @import("scram.zig");
 const gss = @import("gss.zig");
 const gssenc = @import("gssenc.zig");
+const netaddr = @import("netaddr");
 const bounded = @import("deadline").run;
 /// The result machinery (`query.zig`); `pgq` because `Conn.query` is a method.
 const pgq = @import("query.zig");
@@ -1199,6 +1200,10 @@ pub const Diagnostic = struct {
 
     /// The server's SQLSTATE and message, when the server refused.
     sqlstate: ?[5]u8 = null,
+    /// A server asked this side to authenticate (libpq's
+    /// auth_req_received): it is up and accepting connections, whatever
+    /// became of the authentication. What `ping` reads.
+    auth_requested: bool = false,
     message_buf: [256]u8 = undefined,
     message_len: usize = 0,
 
@@ -1450,6 +1455,102 @@ pub const Conn = struct {
 
     pub fn parameter(c: *const Conn, name: []const u8) ?[]const u8 {
         return c.parameters.get(name);
+    }
+
+    /// The database connected to (PQdb): `dbname`, which libpq defaults to
+    /// the user name.
+    pub fn database(c: *const Conn) []const u8 {
+        return c.cfg.database orelse c.cfg.user;
+    }
+
+    /// The user name (PQuser).
+    pub fn userName(c: *const Conn) []const u8 {
+        return c.cfg.user;
+    }
+
+    /// The password configured for the host connected to, else the
+    /// connection's (PQpass); empty when none was configured. A password the
+    /// `credentials` hook handed over is not kept, so it is not here.
+    pub fn configuredPassword(c: *const Conn) []const u8 {
+        if (c.host_index < c.cfg.hosts.len) if (c.cfg.hosts[c.host_index].password) |p| return p;
+        return c.cfg.password orelse "";
+    }
+
+    /// The host connected to as it was configured (PQhost): its `host`,
+    /// else its `hostaddr`, else "localhost" (the name a host given as
+    /// neither is looked up as).
+    pub fn host(c: *const Conn) []const u8 {
+        if (c.host_index >= c.cfg.hosts.len) return "";
+        const h = c.cfg.hosts[c.host_index];
+        if (h.host) |v| if (v.len != 0) return v;
+        if (h.hostaddr) |v| if (v.len != 0) return v;
+        return "localhost";
+    }
+
+    /// The IP address connected to, as text (PQhostaddr); empty over a Unix
+    /// socket. IPv6 is printed as RFC 5952 has it.
+    pub fn hostaddr(c: *const Conn, buf: *[netaddr.max_ip_text_len]u8) []const u8 {
+        const ip = c.peer_ip orelse return "";
+        return netaddr.formatIp(.fromStd(ip), buf);
+    }
+
+    /// The port connected to (PQport, as a number).
+    pub fn port(c: *const Conn) u16 {
+        if (c.host_index >= c.cfg.hosts.len) return 5432;
+        return switch (c.cfg.hosts[c.host_index].port) {
+            .number => |n| n,
+            .invalid, .out_of_range => 5432,
+        };
+    }
+
+    /// The `options` startup parameter (PQoptions), empty when none.
+    pub fn options(c: *const Conn) []const u8 {
+        return c.cfg.options orelse "";
+    }
+
+    /// PQstatus. A `Conn` exists only once connected, so it is `.ok` until
+    /// the connection breaks.
+    pub const Status = enum { ok, bad };
+
+    pub fn status(c: *const Conn) Status {
+        return if (c.broken) .bad else .ok;
+    }
+
+    /// The server's version as a number (PQserverVersion): 190000 for
+    /// "19.0", 90601 for "9.6.1", 0 when the server reported none, or when
+    /// the connection is broken.
+    pub fn serverVersion(c: *const Conn) i32 {
+        if (c.broken) return 0;
+        return parseServerVersion(c.parameter("server_version") orelse return 0);
+    }
+
+    /// The names `sslAttribute` answers (PQsslAttributeNames): none without
+    /// TLS.
+    pub fn sslAttributeNames(c: *const Conn) []const []const u8 {
+        return if (c.tls != null) &ssl_attribute_names else &.{};
+    }
+
+    /// PQsslAttribute: a fact of the TLS connection, null without TLS or for
+    /// a name not in `ssl_attribute_names`. `library` names this module's
+    /// TLS client, not OpenSSL; `cipher` is OpenSSL's name of the suite (what
+    /// libpq reports), `protocol` "TLSv1.2" or "TLSv1.3", `key_bits` the
+    /// cipher's key size, `compression` always "off", `alpn` the protocol
+    /// the server selected or empty.
+    pub fn sslAttribute(c: *const Conn, name: []const u8) ?[]const u8 {
+        if (c.tls == null) return null;
+        const info = &c.tls_info;
+        const eql = std.mem.eql;
+        if (eql(u8, name, "library")) return ssl_library;
+        if (eql(u8, name, "protocol")) return switch (info.version) {
+            .tls_1_2 => "TLSv1.2",
+            .tls_1_3 => "TLSv1.3",
+            else => "unknown",
+        };
+        if (eql(u8, name, "cipher")) return cipherName(info.cipher_suite).name;
+        if (eql(u8, name, "key_bits")) return cipherName(info.cipher_suite).bits;
+        if (eql(u8, name, "compression")) return "off";
+        if (eql(u8, name, "alpn")) return info.alpn_protocol orelse "";
+        return null;
     }
 
     /// The client encoding the server reported (client_encoding), SQL_ASCII
@@ -2912,6 +3013,78 @@ pub const Conn = struct {
     }
 };
 
+/// The names `Conn.sslAttribute` answers, libpq's (PQsslAttributeNames).
+pub const ssl_attribute_names = [_][]const u8{ "library", "key_bits", "cipher", "compression", "protocol", "alpn" };
+
+/// What `Conn.sslAttribute("library")` reports: libpq reports "OpenSSL".
+pub const ssl_library = "zig-libs tlsclient";
+
+const CipherFacts = struct { name: []const u8, bits: []const u8 };
+
+/// A suite's name as OpenSSL prints it (SSL_get_cipher, what libpq's
+/// PQsslAttribute reports) and its key size. OpenSSL has no AEGIS: those
+/// keep their IANA names.
+fn cipherName(s: std.crypto.tls.CipherSuite) CipherFacts {
+    return switch (s) {
+        .AES_128_GCM_SHA256 => .{ .name = "TLS_AES_128_GCM_SHA256", .bits = "128" },
+        .AES_256_GCM_SHA384 => .{ .name = "TLS_AES_256_GCM_SHA384", .bits = "256" },
+        .CHACHA20_POLY1305_SHA256 => .{ .name = "TLS_CHACHA20_POLY1305_SHA256", .bits = "256" },
+        .AEGIS_256_SHA512 => .{ .name = "TLS_AEGIS_256_SHA512", .bits = "256" },
+        .AEGIS_128L_SHA256 => .{ .name = "TLS_AEGIS_128L_SHA256", .bits = "128" },
+        .ECDHE_RSA_WITH_AES_128_GCM_SHA256 => .{ .name = "ECDHE-RSA-AES128-GCM-SHA256", .bits = "128" },
+        .ECDHE_RSA_WITH_AES_256_GCM_SHA384 => .{ .name = "ECDHE-RSA-AES256-GCM-SHA384", .bits = "256" },
+        .ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => .{ .name = "ECDHE-RSA-CHACHA20-POLY1305", .bits = "256" },
+        .ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => .{ .name = "ECDHE-ECDSA-AES128-GCM-SHA256", .bits = "128" },
+        .ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => .{ .name = "ECDHE-ECDSA-AES256-GCM-SHA384", .bits = "256" },
+        .ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => .{ .name = "ECDHE-ECDSA-CHACHA20-POLY1305", .bits = "256" },
+        else => .{ .name = "unknown", .bits = "0" },
+    };
+}
+
+/// libpq's reading of `server_version` (`sscanf("%d.%d.%d")`): three
+/// numbers are the old style (9.6.1 → 90601), two are major.minor from 10
+/// on (19.0 → 190000) and major.minor before it (9.6devel → 90600), one is
+/// a major alone (10devel → 100000); anything else 0.
+fn parseServerVersion(v: []const u8) i32 {
+    var nums: [3]i64 = undefined;
+    var n: usize = 0;
+    var i: usize = 0;
+    while (n < 3) {
+        // %d: blanks, an optional sign, at least one digit.
+        while (i < v.len and std.ascii.isWhitespace(v[i])) i += 1;
+        var neg = false;
+        if (i < v.len and (v[i] == '+' or v[i] == '-')) {
+            neg = v[i] == '-';
+            i += 1;
+        }
+        const start = i;
+        var x: i64 = 0;
+        while (i < v.len and std.ascii.isDigit(v[i])) : (i += 1) x = @min(x * 10 + (v[i] - '0'), std.math.maxInt(i32));
+        if (i == start) break;
+        nums[n] = if (neg) -x else x;
+        n += 1;
+        if (n == 3 or i >= v.len or v[i] != '.') break;
+        i += 1;
+    }
+    const r: i64 = switch (n) {
+        3 => (100 * nums[0] + nums[1]) * 100 + nums[2],
+        2 => if (nums[0] >= 10) 100 * 100 * nums[0] + nums[1] else (100 * nums[0] + nums[1]) * 100,
+        1 => 100 * 100 * nums[0],
+        else => 0,
+    };
+    return std.math.cast(i32, r) orelse 0;
+}
+
+test "parseServerVersion: libpq's three styles" {
+    const cases = [_]struct { []const u8, i32 }{
+        .{ "19.0", 190000 },    .{ "16.4 (Debian 16.4-1)", 160004 }, .{ "9.6.1", 90601 },
+        .{ "9.6devel", 90600 }, .{ "10devel", 100000 },              .{ "17beta1", 170000 },
+        .{ "", 0 },             .{ "devel", 0 },                     .{ " 19.2", 190002 },
+        .{ "19. 3", 190003 },   .{ "19.", 190000 },                  .{ "8.4.22", 80422 },
+    };
+    for (cases) |cs| try std.testing.expectEqual(cs[1], parseServerVersion(cs[0]));
+}
+
 /// libpq's API shape over a connection: PQexec and its siblings, the
 /// PQsend… calls with PQgetResult, PQisBusy / PQconsumeInput, pipeline mode
 /// as calls, PQerrorMessage. It is what the live differential drives against
@@ -4027,6 +4200,7 @@ pub fn connect(gpa: Allocator, io: std.Io, cfg: *const Config, diag: ?*Diagnosti
         .issuer = cfg.oauth_issuer,
         .client_id = cfg.oauth_client_id,
         .client_secret = cfg.oauth_client_secret,
+        .ca_file = cfg.oauth_ca_file,
         .hook = cfg.oauth_token,
         .scope = if (cfg.oauth_scope) |sc| try gpa.dupe(u8, sc) else null,
     };
@@ -4211,6 +4385,50 @@ pub fn cancel(gpa: Allocator, io: std.Io, cfg: *const Config, token: *const Canc
         else => |x| return x,
     };
     if (outcome != .ready) return error.ConnectionFailed;
+}
+
+/// What `ping` found (PQping's PGPing).
+pub const Ping = enum {
+    /// The server is up and accepting connections: it let this side in, or
+    /// asked it to authenticate, or refused it for any reason but starting
+    /// up (a wrong password or an unknown database is still a running
+    /// server).
+    ok,
+    /// The server answered that it is not accepting connections now
+    /// (57P03: starting up, shutting down, in recovery without hot standby).
+    reject,
+    /// No server answered: no connection, or it closed without a word.
+    no_response,
+    /// The parameters were refused before any connection was tried.
+    no_attempt,
+};
+
+/// PQping over a `Config`: try to connect as `connect` does, close at
+/// once, and say what that tells about the server — libpq's reading
+/// (pg_isready's): success or an authentication request is `ok`, a server
+/// error is `ok` except 57P03 (`reject`), no server error at all is
+/// `no_response`. No credentials are needed for an `ok`: a server that
+/// asks for a password the configuration lacks is up.
+pub fn ping(gpa: Allocator, io: std.Io, cfg: *const Config) Ping {
+    var d: Diagnostic = .{};
+    const c = connect(gpa, io, cfg, &d) catch |e| return pingVerdict(e, &d);
+    c.close();
+    return .ok;
+}
+
+/// PQping over a connection string (PQpingParams: `Config.fromParams`
+/// first): a string that does not parse is `no_attempt`.
+pub fn pingConninfo(gpa: Allocator, io: std.Io, text: []const u8, env: config.Environment) Ping {
+    var cfg = Config.fromConninfo(gpa, text, env, null) catch return .no_attempt;
+    defer cfg.deinit();
+    return ping(gpa, io, &cfg);
+}
+
+fn pingVerdict(e: Error, d: *const Diagnostic) Ping {
+    if (e == error.OutOfMemory) return .no_attempt;
+    if (d.auth_requested) return .ok;
+    const st = d.sqlstate orelse return .no_response;
+    return if (std.mem.eql(u8, &st, "57P03")) .reject else .ok;
 }
 
 /// The CancelRequest, then libpq's PQcancelPoll: the server's close is the
@@ -4799,6 +5017,8 @@ fn runStartup(c: *Conn, cfg: *const Config, hi: usize, d: *Diagnostic) Error!Sta
         },
         .io = c.io,
         .scram_limits = cfg.scram_limits,
+        .scram_client_key = if (cfg.scram_client_key) |*k| k else null,
+        .scram_server_key = if (cfg.scram_server_key) |*k| k else null,
         .oauth = if (c.oauth_session) |*o| o else null,
         .gss = cfg.gss,
         .gss_target = gss_target,
@@ -4816,6 +5036,7 @@ fn runStartup(c: *Conn, cfg: *const Config, hi: usize, d: *Diagnostic) Error!Sta
         messages += 1;
         if (messages > max_startup_messages) return fail(c, error.ProtocolViolation);
         const msg = readMessage(c.reader(), s.auth_ok, c.tracer) catch |e| return fail(c, e);
+        if (msg == .authentication) d.auth_requested = true;
         const ev = s.handle(msg, w) catch |e| {
             // OAuth: the \x01 answer to the server's error result goes out
             // before the connection closes, as libpq sends it.

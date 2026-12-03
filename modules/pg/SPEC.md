@@ -33,8 +33,9 @@ certificates and cryptography come from sibling modules.
   methods.
 
 COPY (in, out, both; replication connections) is there since P2.2; escaping over every client
-encoding, the simple exec mode with arguments and large objects since P2.3; what is still
-planned is under *Backlog / deferred*.
+encoding, the simple exec mode with arguments and large objects since P2.3. Since 2026-12-03
+no export or option of the pinned libpq is `planned`: each is `done`, `subsumed` or `refused`
+in the coverage ledger; what the field has beyond libpq is under *Backlog / deferred*.
 
 **Bound to one libpq release.** `libpq_version`, `libpq_tag` and `libpq_commit` in `root.zig` name
 the release this module mirrors (PostgreSQL 19.0). Three things are kept against that release:
@@ -1486,9 +1487,9 @@ channel binding; qail-zig has channel binding over its own TLS and replication h
 pipeline, COPY and cancel code not read), but neither documents protocol 3.2, OAuth, large
 objects or libpq's configuration rules.
 
-**Where we are behind:** see the first row; and against the field, typed values (the planned
-sibling `pgtypes`), a pool (the planned sibling pool module) and a replication decoding API
-(Npgsql, pglogrepl).
+**Where we are behind:** see the first row; and against the field, a replication decoding API
+(Npgsql, pglogrepl). Typed values and a pool are the sibling modules `pgtypes` and `pgpool`
+(2026-12-03).
 
 ## What is deliberately not done
 
@@ -1505,6 +1506,12 @@ sibling `pgtypes`), a pool (the planned sibling pool module) and a replication d
 - **libpq's threading hooks** (`PQregisterThreadLock`, `PQgetThreadLock`): the module keeps no
   global state to guard. *Never.*
 - **`PQprint` / `PQdisplayTuples`:** legacy pretty-printers. *Never.*
+- **`PQdsplen`** (a character's display columns): it needs Unicode's East Asian Width and
+  combining-mark tables, which the module does not ship; `Config.wide_char` is the caller's
+  table for the error cursor. *Not now:* only with a Unicode width module in the collection.
+- **libpq's event procs and PGresult builders** (`PQregisterEventProc`, `PQinstanceData`, …,
+  `PQmakeEmptyPGresult`, `PQsetvalue`, …) are `subsumed`: a caller keeps its own state in its
+  own types around `Conn` and `Result`, and `Result` is a plain struct with public fields.
 - **An SQLSTATE table:** libpq has none either. The five-character code is passed through.
 - **A blocking flag and the socket** (`PQsetnonblocking`, `PQisnonblocking`, `PQsocket`):
   `std.Io` decides whether a call blocks the thread, and an evented `Io` never does; waiting

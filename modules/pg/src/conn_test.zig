@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const testkit = @import("testkit");
+const netaddr = @import("netaddr");
 const conn = @import("conn.zig");
 const tc = @import("test_config.zig");
 const config = @import("config.zig");
@@ -3940,4 +3941,82 @@ test "a canceled task reading a COPY without a timeout: canceled at the server, 
     c.close();
     a.finish();
     b.finish();
+}
+
+// ── PQping and the connection accessors ─────────────────────────────────────
+
+test "ping: libpq's verdicts — up, refusing, no answer, never tried" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const env: Env = .{};
+    const e = env.sc.environment("tester");
+    var buf: [192]u8 = undefined;
+    const Case = struct { script: []const Step, want: conn.Ping };
+    const cases = [_]Case{
+        // Logged in: up.
+        .{ .script = &.{ .startup, .{ .send = trust_ok } }, .want = .ok },
+        // A refused login is still a server that answers.
+        .{ .script = &.{ .startup, .{ .send = errorFields("28P01", "password authentication failed") } }, .want = .ok },
+        // An authentication request with no password to give: the server is up.
+        .{ .script = &.{ .startup, .{ .send = msg('R', "\x00\x00\x00\x03") } }, .want = .ok },
+        // Starting up, shutting down: up but refusing (PQPING_REJECT).
+        .{ .script = &.{ .startup, .{ .send = errorFields("57P03", "the database system is starting up") } }, .want = .reject },
+        // A peer that hangs up without a word.
+        .{ .script = &.{.startup}, .want = .no_response },
+    };
+    for (cases) |case| {
+        var f: Fake = undefined;
+        const scripts = [_][]const Step{case.script};
+        try f.start(io, &scripts);
+        const got = conn.pingConninfo(testing.allocator, io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable connect_timeout=10", .{f.port()}), e);
+        f.finish();
+        try testing.expectEqual(case.want, got);
+    }
+    // Nothing listens: no response.
+    const dead = try deadPort(io);
+    try testing.expectEqual(conn.Ping.no_response, conn.pingConninfo(testing.allocator, io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable", .{dead}), e));
+    // Options that cannot be used: never attempted.
+    try testing.expectEqual(conn.Ping.no_attempt, conn.pingConninfo(testing.allocator, io, "host='127.0.0.1", e));
+    try testing.expectEqual(conn.Ping.no_attempt, conn.pingConninfo(testing.allocator, io, "sslmode=sometimes", e));
+}
+
+test "accessors: what the connection was made with (PQdb, PQuser, PQhost, PQport, PQoptions, PQstatus, PQserverVersion)" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var buf: [192]u8 = undefined;
+    {
+        var f: Fake = undefined;
+        try f.start(io, &.{&.{ .startup, .{ .send = trust_ok } }});
+        var d: conn.Diagnostic = .{};
+        const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable user=u dbname=db options=-cx=1 password=pw", .{f.port()}), &d);
+        try testing.expectEqualStrings("db", c.database());
+        try testing.expectEqualStrings("u", c.userName());
+        try testing.expectEqualStrings("pw", c.configuredPassword());
+        try testing.expectEqualStrings("127.0.0.1", c.host());
+        var ab: [netaddr.max_ip_text_len]u8 = undefined;
+        try testing.expectEqualStrings("127.0.0.1", c.hostaddr(&ab));
+        try testing.expectEqual(f.port(), c.port());
+        try testing.expectEqualStrings("-cx=1", c.options());
+        try testing.expectEqual(conn.Conn.Status.ok, c.status());
+        try testing.expectEqual(@as(i32, 190000), c.serverVersion());
+        // No TLS: no attributes at all.
+        try testing.expectEqual(@as(usize, 0), c.sslAttributeNames().len);
+        try testing.expectEqual(@as(?[]const u8, null), c.sslAttribute("library"));
+        c.close();
+        f.finish();
+    }
+    {
+        // Without dbname the database is the user's name; no password is "".
+        var f: Fake = undefined;
+        try f.start(io, &.{&.{ .startup, .{ .send = trust_ok } }});
+        var d: conn.Diagnostic = .{};
+        const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable user=solo", .{f.port()}), &d);
+        try testing.expectEqualStrings("solo", c.database());
+        try testing.expectEqualStrings("", c.configuredPassword());
+        try testing.expectEqualStrings("", c.options());
+        c.close();
+        f.finish();
+    }
 }

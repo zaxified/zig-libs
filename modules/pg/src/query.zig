@@ -114,6 +114,60 @@ pub const Result = struct {
         r.* = undefined;
     }
 
+    /// The bytes this result holds (PQresultMemorySize): the struct and
+    /// every block `deinit` frees. As libpq's, it counts what was
+    /// allocated, not the allocator's own overhead.
+    pub fn memorySize(r: *const Result) usize {
+        return @sizeOf(Result) +
+            r.error_message.len +
+            (if (r.error_query) |q| q.len else 0) +
+            r.fields.len * @sizeOf(Field) +
+            r.param_types.len * @sizeOf(u32) +
+            r.cells.len * @sizeOf(?[]const u8) +
+            r.error_fields.len * @sizeOf(ErrorField) +
+            r.copy_column_formats.len * @sizeOf(wire.Format) +
+            r.bytes.len;
+    }
+
+    /// A deep copy owned by `gpa` (PQcopyResult with every part: columns,
+    /// rows, the error and the tag). Every string the result points at is
+    /// copied into one block, so a result put together by hand clones too.
+    pub fn clone(r: *const Result, gpa: Allocator) Allocator.Error!Result {
+        var total: usize = r.command_status.len;
+        for (r.fields) |f| total += f.name.len;
+        for (r.cells) |cell| if (cell) |v| {
+            total += v.len;
+        };
+        for (r.error_fields) |e| total += e.value.len;
+        var c: Result = .{ .gpa = gpa, .status = r.status, .ntuples = r.ntuples, .copy_format = r.copy_format, .display = r.display };
+        errdefer c.deinit();
+        c.bytes = try gpa.alloc(u8, total);
+        var at: usize = 0;
+        const put = struct {
+            fn put(bytes: []u8, pos: *usize, s: []const u8) []const u8 {
+                const d = bytes[pos.*..][0..s.len];
+                @memcpy(d, s);
+                pos.* += s.len;
+                return d;
+            }
+        }.put;
+        c.command_status = put(c.bytes, &at, r.command_status);
+        c.fields = try gpa.dupe(Field, r.fields);
+        for (c.fields) |*f| f.name = put(c.bytes, &at, f.name);
+        c.param_types = try gpa.dupe(u32, r.param_types);
+        c.cells = try gpa.dupe(?[]const u8, r.cells);
+        for (c.cells) |*cell| if (cell.*) |v| {
+            cell.* = put(c.bytes, &at, v);
+        };
+        c.error_fields = try gpa.dupe(ErrorField, r.error_fields);
+        for (c.error_fields) |*e| e.value = put(c.bytes, &at, e.value);
+        c.copy_column_formats = try gpa.dupe(wire.Format, r.copy_column_formats);
+        c.error_message = try gpa.dupe(u8, r.error_message);
+        if (r.error_query) |q| c.error_query = try gpa.dupe(u8, q);
+        std.debug.assert(at == total);
+        return c;
+    }
+
     /// A command's result from its tag alone (`Take.complete`), as libpq
     /// makes it: `.command_ok`, nothing else.
     pub fn fromComplete(gpa: Allocator, cpl: Complete) Allocator.Error!Result {
@@ -1189,6 +1243,61 @@ test "simple query: one result per statement, then the end" {
     try testing.expectEqual(@as(usize, 0), m.queued());
     try expectTake(&m, .done);
     try expectTake(&m, .done);
+}
+
+test "Result.memorySize: the struct and every byte the result allocated" {
+    var fa = std.testing.FailingAllocator.init(gpa_t, .{});
+    var r = try Result.fromComplete(fa.allocator(), Complete.init("INSERT 0 3"));
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 10), fa.allocated_bytes);
+    try testing.expectEqual(@sizeOf(Result) + fa.allocated_bytes, r.memorySize());
+    // A result with rows counts its columns, cells and their bytes.
+    var m = try started(false, &.{.simple});
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{ tmsg('T', rd_two), tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff"), tmsg('C', "SELECT 1\x00") });
+    var rows = try expectResult(&m, .tuples_ok);
+    defer rows.deinit();
+    try testing.expect(rows.memorySize() >= @sizeOf(Result) + 2 * @sizeOf(Field) + 2 * @sizeOf(?[]const u8) + "1SELECT 1".len);
+}
+
+test "Result.clone: a deep copy that outlives the original, and leaks nothing when memory runs out" {
+    var m = try started(false, &.{.simple});
+    defer m.deinit(gpa_t);
+    try feedAll(&m, &.{ tmsg('T', rd_two), tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff"), tmsg('D', "\x00\x02\x00\x00\x00\x012\x00\x00\x00\x00"), tmsg('C', "SELECT 2\x00") });
+    var r = try expectResult(&m, .tuples_ok);
+    var c = try r.clone(gpa_t);
+    defer c.deinit();
+    r.deinit();
+    try testing.expectEqual(Status.tuples_ok, c.status);
+    try testing.expectEqual(@as(usize, 2), c.ntuples);
+    try testing.expectEqualStrings("n", c.fields[0].name);
+    try testing.expectEqual(@as(u32, 0x4000), c.fields[1].table_oid);
+    try testing.expectEqualStrings("1", c.value(0, 0).?);
+    try testing.expect(c.isNull(0, 1));
+    try testing.expectEqualStrings("", c.value(1, 1).?);
+    try testing.expectEqualStrings("SELECT 2", c.command_status);
+    try testing.expectEqualStrings("2", c.commandTuples());
+    // A result put together by hand, its strings not in its own block.
+    var fields = [_]Field{.{ .name = "x", .table_oid = 0, .column = 0, .type_oid = 25, .type_size = -1, .type_modifier = -1, .format = .text }};
+    var cells = [_]?[]const u8{ "a", null };
+    var errs = [_]ErrorField{.{ .code = 'C', .value = "22012" }};
+    var q = "SELECT 1/0".*;
+    var msg_text = "ERROR:  division by zero\n".*;
+    const hand: Result = .{ .gpa = gpa_t, .status = .fatal_error, .fields = &fields, .cells = &cells, .ntuples = 2, .command_status = "SELECT", .error_fields = &errs, .error_message = &msg_text, .error_query = &q };
+    try std.testing.checkAllAllocationFailures(gpa_t, struct {
+        fn run(a: Allocator, h: *const Result) !void {
+            var d = try h.clone(a);
+            defer d.deinit();
+            try testing.expectEqualStrings("x", d.fields[0].name);
+            try testing.expectEqualStrings("a", d.cells[0].?);
+            try testing.expectEqual(@as(?[]const u8, null), d.cells[1]);
+            try testing.expectEqualStrings("22012", d.error_fields[0].value);
+            try testing.expectEqualStrings("SELECT 1/0", d.error_query.?);
+            try testing.expectEqualStrings("ERROR:  division by zero\n", d.error_message);
+            try testing.expectEqualStrings("SELECT", d.command_status);
+            try testing.expectEqual(d.memorySize(), h.memorySize() + "SELECT".len + "x".len + "a".len + "22012".len);
+        }
+    }.run, .{&hand});
 }
 
 test "single-row mode: one result per row, then the empty TUPLES_OK with the columns and the tag" {

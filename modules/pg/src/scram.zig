@@ -22,7 +22,7 @@
 
 const std = @import("std");
 const sasl = @import("sasl");
-const core = sasl.scram;
+pub const core = sasl.scram;
 
 pub const mechanism = "SCRAM-SHA-256";
 pub const mechanism_plus = "SCRAM-SHA-256-PLUS";
@@ -120,6 +120,12 @@ pub const Client = struct {
     /// `password` is prepared (`preparePassword`).
     pub fn clientFinal(c: *Client, server_first: []const u8, password: []const u8, limits: Limits, out: []u8) Error![]const u8 {
         return c.inner.clientFinal(server_first, password, limits.core_(), out) catch |e| mapError(e);
+    }
+
+    /// `clientFinal` with libpq's `scram_client_key` / `scram_server_key`
+    /// (SCRAM pass-through) in place of the derivation they replace.
+    pub fn clientFinalWith(c: *Client, server_first: []const u8, cred: core.Client.Credential, limits: Limits, out: []u8) Error![]const u8 {
+        return c.inner.clientFinalWith(server_first, cred, limits.core_(), out) catch |e| mapError(e);
     }
 
     /// Checks the server-final-message. Until this returns, an

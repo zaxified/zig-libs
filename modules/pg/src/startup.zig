@@ -61,6 +61,11 @@ pub const Options = struct {
     /// Required only when the server asks for SCRAM.
     io: ?std.Io = null,
     scram_limits: scram.Limits = .{},
+    /// libpq's `scram_client_key` / `scram_server_key` (SCRAM pass-through,
+    /// what postgres_fdw forwards): each replaces the key the password
+    /// would give; with both, no password is needed.
+    scram_client_key: ?*const [32]u8 = null,
+    scram_server_key: ?*const [32]u8 = null,
     /// OAuth's state across a connect's attempts; null: a server asking for
     /// OAUTHBEARER is refused (`OAuthNotConfigured`).
     oauth: ?*oauth.Session = null,
@@ -258,12 +263,21 @@ pub const Startup = struct {
                         if (s.oauth_step != .none) return s.oauthError(data, w);
                         const c = if (s.scram_client) |*c| c else return error.ProtocolViolation;
                         var buf: [512]u8 = undefined;
-                        const password = try scram.preparePassword(s.gpa, s.options.password orelse return error.PasswordRequired);
-                        defer {
-                            std.crypto.secureZero(u8, password);
-                            s.gpa.free(password);
-                        }
-                        const final = c.clientFinal(data, password, s.options.scram_limits, &buf) catch |e| return scramError(e);
+                        const ck = s.options.scram_client_key;
+                        const sk = s.options.scram_server_key;
+                        // The password only for a key not given (libpq's
+                        // pass-through: both keys, no password needed).
+                        const password: ?[]u8 = if (ck != null and sk != null) null else try scram.preparePassword(s.gpa, s.options.password orelse return error.PasswordRequired);
+                        defer if (password) |p| {
+                            std.crypto.secureZero(u8, p);
+                            s.gpa.free(p);
+                        };
+                        const cred: scram.core.Client.Credential = .{
+                            .password = password,
+                            .client_key = if (ck) |k| k else null,
+                            .server_key = if (sk) |k| k else null,
+                        };
+                        const final = c.clientFinalWith(data, cred, s.options.scram_limits, &buf) catch |e| return scramError(e);
                         try wire.writeSaslResponse(w, final);
                         return .more;
                     },
@@ -377,8 +391,11 @@ pub const Startup = struct {
                     .client_supports
                 else
                     .none;
-                const pw = try s.passwordFor(.scram_sha_256);
-                _ = pw;
+                if (s.options.scram_client_key != null and s.options.scram_server_key != null) {
+                    // SCRAM pass-through: the keys stand in for the password.
+                    if (!s.options.allowed.contains(.scram_sha_256)) return error.AuthMethodNotAllowed;
+                    s.method = .scram_sha_256;
+                } else _ = try s.passwordFor(.scram_sha_256);
                 var raw: [scram.nonce_raw_len]u8 = undefined;
                 defer std.crypto.secureZero(u8, &raw);
                 var nonce_buf: [scram.nonce_len]u8 = undefined;
@@ -1021,6 +1038,58 @@ test "the recorded PostgreSQL 19.0 SCRAM-SHA-256 startup: the server accepted ou
     try testing.expect(std.mem.startsWith(u8, second.msg.payload, "c=biws,r="));
     try testing.expect(std.mem.indexOf(u8, second.msg.payload, ",p=") != null);
     try testing.expectEqual(second.consumed, sent.len);
+}
+
+test "SCRAM pass-through: scram_client_key and scram_server_key log in without the password (the recorded 19.0 session)" {
+    const r = try ScramRecording.load();
+    // The keys of "pw-zig-libs" under the recorded salt and count (RFC 5802
+    // §3, re-derived here with std).
+    const sf = r.msgs[1].payload[4..];
+    var it = std.mem.splitScalar(u8, sf, ',');
+    _ = it.next();
+    const salt_b64 = it.next().?[2..];
+    const iters = try std.fmt.parseInt(u32, it.next().?[2..], 10);
+    var salt: [64]u8 = undefined;
+    const sn = try std.base64.standard.Decoder.calcSizeForSlice(salt_b64);
+    try std.base64.standard.Decoder.decode(salt[0..sn], salt_b64);
+    const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
+    var salted: [32]u8 = undefined;
+    try std.crypto.pwhash.pbkdf2(&salted, "pw-zig-libs", salt[0..sn], iters, Mac);
+    var ck: [32]u8 = undefined;
+    var sk: [32]u8 = undefined;
+    Mac.create(&ck, "Client Key", &salted);
+    Mac.create(&sk, "Server Key", &salted);
+
+    var buf: [512]u8 = undefined;
+    {
+        var s = Startup.init(testing.allocator, .{ .params = &user_params, .test_nonce = r.nonce, .scram_client_key = &ck, .scram_server_key = &sk });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        w = .fixed(&buf);
+        try testing.expectEqual(Event.ready, try r.drive(&s, &w, null, null));
+        try testing.expect(s.scram_client.?.verified());
+    }
+    // The server key alone still needs the password for the proof.
+    {
+        var s = Startup.init(testing.allocator, .{ .params = &user_params, .test_nonce = r.nonce, .scram_server_key = &sk });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        w = .fixed(&buf);
+        try testing.expectError(error.PasswordRequired, r.drive(&s, &w, null, null));
+    }
+    // A wrong server key: the genuine server's signature is refused.
+    {
+        var bad = sk;
+        bad[31] ^= 0x80;
+        var s = Startup.init(testing.allocator, .{ .params = &user_params, .test_nonce = r.nonce, .scram_client_key = &ck, .scram_server_key = &bad });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        w = .fixed(&buf);
+        try testing.expectError(error.ServerAuthenticationFailed, r.drive(&s, &w, null, null));
+    }
 }
 
 test "SCRAM: a wrong password, a forged server signature, or an Ok without the server's proof are refused" {

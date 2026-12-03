@@ -60,6 +60,11 @@ oauth_issuer: ?[]const u8 = null,
 oauth_client_id: ?[]const u8 = null,
 oauth_client_secret: ?[]const u8 = null,
 oauth_scope: ?[]const u8 = null,
+/// `oauth_ca_file`: the CA bundle libpq's built-in flow trusts for its
+/// HTTPS requests. This module has no built-in flow, so it is only handed
+/// to the token hook (`oauth.TokenRequest.ca_file`), which talks HTTPS
+/// itself (`oauthdevice` over `http`).
+oauth_ca_file: ?[]const u8 = null,
 /// More startup parameters, sent after the ones above (`fromConninfo` puts
 /// libpq's PGDATESTYLE, PGTZ and PGGEQO here).
 startup_params: []const wire.StartupParam = &.{},
@@ -108,6 +113,13 @@ tls: Tls = .{},
 /// `config.Environment.none` reads nothing.
 env: config.Environment = .none,
 scram_limits: scram.Limits = .{},
+/// libpq's `scram_client_key` / `scram_server_key` (PostgreSQL 18, SCRAM
+/// pass-through as postgres_fdw's `use_scram_passthrough` forwards it): the
+/// ClientKey and ServerKey of the user's SCRAM-SHA-256 secret. Each replaces
+/// the key the password would give; with both, no password is needed. Wiped
+/// by `deinit`.
+scram_client_key: ?[32]u8 = null,
+scram_server_key: ?[32]u8 = null,
 /// The largest backend message taken after startup (a DataRow, an
 /// error). PostgreSQL's own limit for a value is 1 GiB.
 max_message_len: u32 = 1 << 30,
@@ -342,6 +354,8 @@ pub fn deinit(cfg: *Config) void {
         if (cfg.tls.key_password) |p| std.crypto.secureZero(u8, @constCast(p));
         a.deinit();
     }
+    if (cfg.scram_client_key) |*k| std.crypto.secureZero(u8, k);
+    if (cfg.scram_server_key) |*k| std.crypto.secureZero(u8, k);
     cfg.* = undefined;
 }
 
@@ -371,6 +385,9 @@ pub fn fromResolved(gpa: Allocator, r: *const config.Resolved, env: config.Envir
     cfg.user = try a.dupe(u8, r.get("user") orelse "");
     cfg.database = try dupe(a, nonEmpty(r.get("dbname")));
     cfg.password = try dupe(a, r.get("password"));
+    // Validated by `config.resolve` (base64 of 32 bytes).
+    cfg.scram_client_key = scramKey(r.get("scram_client_key"));
+    cfg.scram_server_key = scramKey(r.get("scram_server_key"));
     // libpq: application_name, else fallback_application_name.
     cfg.application_name = try dupe(a, r.get("application_name") orelse r.get("fallback_application_name"));
     cfg.options = try dupe(a, nonEmpty(r.get("options")));
@@ -380,6 +397,7 @@ pub fn fromResolved(gpa: Allocator, r: *const config.Resolved, env: config.Envir
     cfg.oauth_client_id = try dupe(a, nonEmpty(r.get("oauth_client_id")));
     cfg.oauth_client_secret = try dupe(a, nonEmpty(r.get("oauth_client_secret")));
     cfg.oauth_scope = try dupe(a, r.get("oauth_scope"));
+    cfg.oauth_ca_file = try dupe(a, nonEmpty(r.get("oauth_ca_file")));
     var extra: std.ArrayList(wire.StartupParam) = .empty;
     const env_opts = [_][2][]const u8{ .{ "PGDATESTYLE", "datestyle" }, .{ "PGTZ", "timezone" }, .{ "PGGEQO", "geqo" } };
     for (env_opts) |e| if (env.getenvFn(env.ctx, e[0])) |v| {
@@ -426,6 +444,15 @@ pub fn fromResolved(gpa: Allocator, r: *const config.Resolved, env: config.Envir
 /// A copy that owns its strings (the hosts, credentials, parameters and
 /// TLS paths); what it points to (in-memory TLS material, `env`, hooks) is
 /// still borrowed. A connection keeps one, for its cancel requests.
+fn scramKey(text: ?[]const u8) ?[32]u8 {
+    const s = text orelse return null;
+    var k: [32]u8 = undefined;
+    const n = std.base64.standard.Decoder.calcSizeForSlice(s) catch return null;
+    if (n != 32) return null;
+    std.base64.standard.Decoder.decode(&k, s) catch return null;
+    return k;
+}
+
 pub fn clone(cfg: *const Config, gpa: Allocator) Allocator.Error!Config {
     var out = cfg.*;
     out.arena = .init(gpa);
@@ -455,6 +482,7 @@ pub fn clone(cfg: *const Config, gpa: Allocator) Allocator.Error!Config {
     out.oauth_client_id = try D.opt(a, cfg.oauth_client_id);
     out.oauth_client_secret = try D.opt(a, cfg.oauth_client_secret);
     out.oauth_scope = try D.opt(a, cfg.oauth_scope);
+    out.oauth_ca_file = try D.opt(a, cfg.oauth_ca_file);
     const params = try a.alloc(wire.StartupParam, cfg.startup_params.len);
     for (params, cfg.startup_params) |*d, src| d.* = .{ .name = try a.dupe(u8, src.name), .value = try a.dupe(u8, src.value) };
     out.startup_params = params;
@@ -732,11 +760,12 @@ test "clone leaves nothing behind when memory runs out" {
 
 test "the oauth_* options are read from the connection string and survive clone" {
     var sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }} };
-    var orig = try fromConninfo(testing.allocator, "host=a user=u oauth_issuer=https://iss.example oauth_client_id=cid oauth_client_secret=sec oauth_scope=openid", sc.environment("t"), null);
+    var orig = try fromConninfo(testing.allocator, "host=a user=u oauth_issuer=https://iss.example oauth_client_id=cid oauth_client_secret=sec oauth_scope=openid oauth_ca_file=/etc/ca.pem", sc.environment("t"), null);
     try testing.expectEqualStrings("https://iss.example", orig.oauth_issuer.?);
     try testing.expectEqualStrings("cid", orig.oauth_client_id.?);
     try testing.expectEqualStrings("sec", orig.oauth_client_secret.?);
     try testing.expectEqualStrings("openid", orig.oauth_scope.?);
+    try testing.expectEqualStrings("/etc/ca.pem", orig.oauth_ca_file.?);
     var copy = try orig.clone(testing.allocator);
     defer copy.deinit();
     orig.deinit();
@@ -744,13 +773,14 @@ test "the oauth_* options are read from the connection string and survive clone"
     try testing.expectEqualStrings("cid", copy.oauth_client_id.?);
     try testing.expectEqualStrings("sec", copy.oauth_client_secret.?);
     try testing.expectEqualStrings("openid", copy.oauth_scope.?);
+    try testing.expectEqualStrings("/etc/ca.pem", copy.oauth_ca_file.?);
 }
 
 test "oauth_* options that are not given stay unset" {
     var sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }} };
     var cfg = try fromConninfo(testing.allocator, "host=a user=u", sc.environment("t"), null);
     defer cfg.deinit();
-    try testing.expect(cfg.oauth_issuer == null and cfg.oauth_client_id == null and cfg.oauth_client_secret == null);
+    try testing.expect(cfg.oauth_issuer == null and cfg.oauth_client_id == null and cfg.oauth_client_secret == null and cfg.oauth_ca_file == null);
 }
 
 test "krbsrvname: the GSS service name, postgres unless a non-empty one is given; a clone keeps it" {
@@ -767,4 +797,25 @@ test "krbsrvname: the GSS service name, postgres unless a non-empty one is given
     var plain = try fromConninfo(testing.allocator, "host=a user=u", sc.environment("t"), null);
     defer plain.deinit();
     try testing.expectEqualStrings("postgres", plain.krb_service_name);
+}
+
+test "fromConninfo: scram_client_key and scram_server_key decoded to their 32 bytes; absent is null" {
+    const sc: config.Scripted = .{};
+    var ck: [32]u8 = undefined;
+    for (&ck, 0..) |*b, i| b.* = @intCast(i);
+    var sk: [32]u8 = undefined;
+    for (&sk, 0..) |*b, i| b.* = @intCast(255 - i);
+    var ckb: [44]u8 = undefined;
+    var skb: [44]u8 = undefined;
+    var buf: [160]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "host=a user=u scram_client_key={s} scram_server_key={s}", .{
+        std.base64.standard.Encoder.encode(&ckb, &ck), std.base64.standard.Encoder.encode(&skb, &sk),
+    });
+    var cfg = try fromConninfo(testing.allocator, text, sc.environment("t"), null);
+    defer cfg.deinit();
+    try testing.expectEqualSlices(u8, &ck, &cfg.scram_client_key.?);
+    try testing.expectEqualSlices(u8, &sk, &cfg.scram_server_key.?);
+    var plain = try fromConninfo(testing.allocator, "host=a user=u", sc.environment("t"), null);
+    defer plain.deinit();
+    try testing.expect(plain.scram_client_key == null and plain.scram_server_key == null);
 }

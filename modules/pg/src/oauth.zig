@@ -57,6 +57,9 @@ pub const TokenRequest = struct {
     scope: ?[]const u8,
     client_id: []const u8,
     client_secret: ?[]const u8,
+    /// `oauth_ca_file`: the CA bundle to trust for the flow's HTTPS
+    /// requests, null for the system's (libpq's built-in flow's meaning).
+    ca_file: ?[]const u8 = null,
 };
 
 /// Gives a bearer token (libpq's PQAUTHDATA_OAUTH_BEARER_TOKEN hook):
@@ -74,6 +77,7 @@ pub const Session = struct {
     issuer: ?[]const u8 = null,
     client_id: ?[]const u8 = null,
     client_secret: ?[]const u8 = null,
+    ca_file: ?[]const u8 = null,
     hook: ?TokenHook = null,
     /// Owned from here on.
     issuer_id: ?[]u8 = null,
@@ -112,6 +116,7 @@ pub const Session = struct {
             .scope = s.scope,
             .client_id = s.client_id.?,
             .client_secret = s.client_secret,
+            .ca_file = s.ca_file,
         }) orelse return error.OAuthNoToken;
         if (s.token) |old| {
             std.crypto.secureZero(u8, old);
@@ -297,6 +302,7 @@ const TestHook = struct {
     discovery_uri: ?[]const u8 = null,
     client_id: ?[]const u8 = null,
     client_secret: ?[]const u8 = null,
+    ca_file: ?[]const u8 = null,
 
     fn hook(h: *TestHook) TokenHook {
         return .{ .ctx = h, .token = give };
@@ -309,6 +315,7 @@ const TestHook = struct {
         h.discovery_uri = req.discovery_uri;
         h.client_id = req.client_id;
         h.client_secret = req.client_secret;
+        h.ca_file = req.ca_file;
         return try gpa.dupe(u8, if (h.calls == 1) "first" else "second");
     }
 };
@@ -320,6 +327,7 @@ test "the token hook is asked with the issuer, the discovery document, the clien
         .issuer = "https://ex.com/.well-known/openid-configuration",
         .client_id = "cid",
         .client_secret = "sec",
+        .ca_file = "/etc/ca.pem",
         .hook = th.hook(),
     };
     defer s.deinit();
@@ -329,6 +337,7 @@ test "the token hook is asked with the issuer, the discovery document, the clien
     try testing.expectEqualStrings("https://ex.com/.well-known/openid-configuration", th.discovery_uri.?);
     try testing.expectEqualStrings("cid", th.client_id.?);
     try testing.expectEqualStrings("sec", th.client_secret.?);
+    try testing.expectEqualStrings("/etc/ca.pem", th.ca_file.?);
     try testing.expectEqualStrings("first", s.token.?);
     // The first token is freed (the testing allocator reports it otherwise).
     try s.requestToken();

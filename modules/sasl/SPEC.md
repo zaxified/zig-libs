@@ -57,7 +57,11 @@ expect and will not find:
 
 - SCRAM: RFC 5802 §3 (SaltedPassword := Hi(Normalize(password), salt, i), ClientKey,
   StoredKey, ServerKey, AuthMessage = client-first-bare "," server-first ","
-  client-final-without-proof) and §7's ABNF. SHA-256 per RFC 7677; SHA-512 by the same
+  client-final-without-proof) and §7's ABNF. `clientFinalWith` takes ClientKey and/or
+  ServerKey in place of their derivation (SCRAM pass-through, libpq's `scram_client_key` /
+  `scram_server_key`): the salt and count are still read and checked, and a ClientKey alone,
+  with no password for the ServerKey, is refused before anything is sent (libpq fails it at
+  the server signature). SHA-256 per RFC 7677; SHA-512 by the same
   construction (the IANA-registered SCRAM-SHA-512). The GS2 header (§7): `n`, `y` or
   `p=<cb-name>`, then `a=<authzid>`; `c=` is the base64 of the header followed by the
   binding data.
@@ -78,8 +82,8 @@ expect and will not find:
 ## Constant-time contract
 
 Secret: the password (raw and prepared), the salted password, ClientKey, StoredKey,
-ServerKey, the client signature and proof, the server signature until it is compared,
-PLAIN/LOGIN credentials, bearer tokens.
+ServerKey (the two keys also when given to `clientFinalWith`), the client signature and
+proof, the server signature until it is compared, PLAIN/LOGIN credentials, bearer tokens.
 
 - Claimed constant-time (ctgrind rows `client`, `server`, `saslprep` in-file 0; `simple` 4,
   the validity verdicts below): the

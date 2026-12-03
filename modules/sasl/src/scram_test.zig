@@ -655,3 +655,65 @@ test "channel-binding type names, both ways" {
     try testing.expectEqualStrings("tls-unique", scram.CbType.tls_unique.name());
     try testing.expect(scram.CbType.fromName("TLS-UNIQUE") == null);
 }
+
+test "clientFinalWith: ClientKey and ServerKey in place of the password give the RFC exchange" {
+    const H1 = std.crypto.auth.hmac.HmacSha1;
+    const H256 = std.crypto.auth.hmac.sha2.HmacSha256;
+    inline for (.{ .{ rfc5802, H1 }, .{ rfc7677, H256 } }) |pair| {
+        const v = pair[0];
+        const Mac = pair[1];
+        // RFC 5802 §3, re-derived here with std: SaltedPassword, then the keys.
+        var salt: [32]u8 = undefined;
+        const sn = try b64.Decoder.calcSizeForSlice(v.salt_b64);
+        try b64.Decoder.decode(salt[0..sn], v.salt_b64);
+        var salted: [Mac.mac_length]u8 = undefined;
+        try std.crypto.pwhash.pbkdf2(&salted, "pencil", salt[0..sn], 4096, Mac);
+        var ck: [Mac.mac_length]u8 = undefined;
+        var sk: [Mac.mac_length]u8 = undefined;
+        Mac.create(&ck, "Client Key", &salted);
+        Mac.create(&sk, "Server Key", &salted);
+
+        // Both keys, no password: the same messages as with the password.
+        {
+            var c = try Client.init(.{ .hash = v.hash, .user = "user", .nonce = v.nonce });
+            defer c.deinit();
+            var buf: [256]u8 = undefined;
+            _ = try c.clientFirst(&buf);
+            try testing.expectEqualStrings(v.client_final, try c.clientFinalWith(v.server_first, .{ .client_key = &ck, .server_key = &sk }, .{}, &buf));
+            try c.verifyServerFinal(v.server_final);
+            try testing.expect(c.verified());
+        }
+        // The server key with the password: the proof from the password.
+        {
+            var c = try Client.init(.{ .hash = v.hash, .user = "user", .nonce = v.nonce });
+            defer c.deinit();
+            var buf: [256]u8 = undefined;
+            _ = try c.clientFirst(&buf);
+            try testing.expectEqualStrings(v.client_final, try c.clientFinalWith(v.server_first, .{ .password = "pencil", .server_key = &sk }, .{}, &buf));
+            try c.verifyServerFinal(v.server_final);
+        }
+        // A wrong ServerKey: the genuine server's signature does not verify.
+        {
+            var bad = sk;
+            bad[0] ^= 1;
+            var c = try Client.init(.{ .hash = v.hash, .user = "user", .nonce = v.nonce });
+            defer c.deinit();
+            var buf: [256]u8 = undefined;
+            _ = try c.clientFirst(&buf);
+            _ = try c.clientFinalWith(v.server_first, .{ .client_key = &ck, .server_key = &bad }, .{}, &buf);
+            try testing.expectError(error.ServerSignatureMismatch, c.verifyServerFinal(v.server_final));
+        }
+        // Refused before anything: a ClientKey alone (nothing checks the
+        // server), a key of the wrong length; the client may still go on.
+        {
+            var c = try Client.init(.{ .hash = v.hash, .user = "user", .nonce = v.nonce });
+            defer c.deinit();
+            var buf: [256]u8 = undefined;
+            _ = try c.clientFirst(&buf);
+            try testing.expectError(error.InvalidArgument, c.clientFinalWith(v.server_first, .{ .client_key = &ck }, .{}, &buf));
+            try testing.expectError(error.InvalidArgument, c.clientFinalWith(v.server_first, .{ .client_key = ck[1..], .server_key = &sk }, .{}, &buf));
+            try testing.expectError(error.InvalidArgument, c.clientFinalWith(v.server_first, .{ .password = "pencil", .server_key = sk[1..] }, .{}, &buf));
+            try testing.expectEqualStrings(v.client_final, try c.clientFinalWith(v.server_first, .{ .password = "pencil" }, .{}, &buf));
+        }
+    }
+}
