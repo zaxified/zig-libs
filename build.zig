@@ -291,7 +291,7 @@ pub const module_list = [_]Module{
     .{ .name = "oauthdevice", .libs = &.{ "net", "web" }, .deps = &.{"http"}, .test_deps = &.{"testkit"} }, // OAuth 2.0 device authorization grant (RFC 8628) client; libpq's built-in flow as the reference (pg's Config.oauth_token)
     .{ .name = "pg", .libs = &.{"net"}, .deps = &.{ "x509", "tlsclient", "keycodec", "unitext", "ldap" }, .test_deps = &.{ "testkit", "tlsserver" } }, // PostgreSQL client, libpq parity (in development on branch `pg`); x509: the verify-full host check; tlsclient: TLS; keycodec: PEM root certificates; unitext: SASLprep of SCRAM passwords; ldap: LDAP service entries
     .{ .name = "pgtypes", .libs = &.{"net"}, .deps = &.{ "pg", "netaddr", "datefmt", "decimal" }, .test_deps = &.{"testkit"} }, // PostgreSQL data types for pg (in development on branch `pg`); pg: the wire Format, Conn, Row/Field/Args; netaddr: inet/cidr addresses; datefmt: dates and timestamps; decimal: numeric as Decimal/BigDecimal
-    .{ .name = "pgpool", .libs = &.{"net"}, .deps = &.{"pg"} }, // PostgreSQL connection pool over pg (in development on branch `pgpool`); pg: the connections pooled
+    .{ .name = "pgpool", .libs = &.{"net"}, .deps = &.{"pg"}, .test_deps = &.{"testkit"} }, // PostgreSQL connection pool over pg (in development on branch `pgpool`); pg: the connections pooled
     .{ .name = "imap", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .live = true },
     .{ .name = "iec61850", .libs = &.{"net"}, .deps = &.{"xml"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "iec62351", .libs = &.{"net"}, .deps = &.{ "x509", "rsa", "p256", "aesgcm" }, .test_deps = &.{ "testkit", "iec61850" } },

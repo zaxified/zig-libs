@@ -167,8 +167,8 @@ pub const Manager = struct {
 
     /// An empty query (pgx's ping): the server answers it without parsing
     /// anything.
-    pub fn ping(m: *Manager, c: *pg.conn.Conn) bool {
-        return m.simple(c, "") and c.transactionStatus() == .idle;
+    pub fn ping(m: *Manager, c: *pg.conn.Conn) Io.Cancelable!bool {
+        return try m.simple(c, "") and c.transactionStatus() == .idle;
     }
 
     pub fn check(m: *Manager, c: *pg.conn.Conn) bool {
@@ -182,7 +182,9 @@ pub const Manager = struct {
             .idle => {},
             .in_transaction, .in_error => {
                 if (m.on_release != .rollback) return false;
-                if (!m.simple(c, "ROLLBACK") or c.transactionStatus() != .idle) return false;
+                // A release cannot fail: canceled here, the connection is closed.
+                const ok = m.simple(c, "ROLLBACK") catch false;
+                if (!ok or c.transactionStatus() != .idle) return false;
             },
             .active, .unknown => return false,
         }
@@ -194,14 +196,20 @@ pub const Manager = struct {
         m.cfg.deinit();
     }
 
-    /// `sql` run to its end within `call_timeout`.
-    fn simple(m: *Manager, c: *pg.conn.Conn, sql: []const u8) bool {
-        var res = c.simpleQuery(sql, .{ .timeout = m.call_timeout }) catch return false;
+    /// `sql` run to its end within `call_timeout`: false when it failed,
+    /// `error.Canceled` when the task was canceled.
+    fn simple(m: *Manager, c: *pg.conn.Conn, sql: []const u8) Io.Cancelable!bool {
+        var res = c.simpleQuery(sql, .{ .timeout = m.call_timeout }) catch |e| return failed(e);
         defer res.deinit();
-        while (res.next() catch return false) |rows| {
-            while (rows.next() catch return false) |_| {}
+        while (res.next() catch |e| return failed(e)) |rows| {
+            while (rows.next() catch |e| return failed(e)) |_| {}
         }
         return true;
+    }
+
+    fn failed(e: anyerror) Io.Cancelable!bool {
+        if (e == error.Canceled) return error.Canceled;
+        return false;
     }
 };
 
@@ -209,4 +217,5 @@ test {
     _ = pool;
     _ = @import("pool_test.zig");
     _ = @import("pg_test.zig");
+    _ = @import("fuzz_test.zig");
 }

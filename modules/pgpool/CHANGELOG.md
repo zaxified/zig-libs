@@ -5,6 +5,20 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-03** — Review fixes, with tests:
+  - `deinit` takes the lock once after `drained`: the last release may still hold it, and the
+    pool was being freed under it.
+  - A grant settled after `close` is given back: a cancellation put the connection into the
+    closed pool's idle list, which leaked it and hung `deinit`. The acquire fails with
+    `PoolClosed` (or `Canceled`).
+  - **Behaviour change:** a waiter handed a connection that fails its checks keeps its slot
+    instead of queueing again.
+  - **Behaviour change:** the manager's `ping` returns `Io.Cancelable!bool`, and a cancellation
+    puts the connection back and fails the acquire with `Canceled`.
+  - `maintain` does not back off on `PoolClosed`.
+  - Optional manager decls `now` and `random`.
+  - Deterministic fuzz driver `PGPOOL_FUZZ` (6M runs clean, 7 planted mutants found).
+
 - **2026-12-03** — **ADDITIVE:** new module `pgpool`, a connection pool over `pg`. What it does:
   - min/max size;
   - acquire with a deadline, waiters served first come first served (a release hands over its

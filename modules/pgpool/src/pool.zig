@@ -13,14 +13,21 @@
 //!     pub fn connect(m: *Manager, io: Io) ConnectError!Conn;
 //!     pub fn close(m: *Manager, c: Conn) void;
 //!     /// Is the connection still alive? Called on acquire after
-//!     /// `Options.ping_after_idle` of idleness.
-//!     pub fn ping(m: *Manager, c: Conn) bool;
+//!     /// `Options.ping_after_idle` of idleness. `error.Canceled`: the
+//!     /// acquiring task was canceled; the connection goes back to the pool
+//!     /// (through `recycle`) and the acquire fails with it.
+//!     pub fn ping(m: *Manager, c: Conn) Io.Cancelable!bool;
 //!     /// May the connection be handed out now (pgx's BeforeAcquire)?
 //!     pub fn check(m: *Manager, c: Conn) bool;
 //!     /// On release: put the connection back in a reusable state; false
 //!     /// closes it instead.
 //!     pub fn recycle(m: *Manager, c: Conn) bool;
 //!     pub fn deinit(m: *Manager) void;
+//!
+//! Optional, for a test that drives time and chance itself:
+//!
+//!     pub fn now(m: *Manager, io: Io) Io.Timestamp;      // else the boot clock
+//!     pub fn random(m: *Manager, io: Io, buf: []u8) void; // else io.random
 //!
 //! The manager's functions are called with no lock held, from whichever task
 //! acquires or releases, several at once: a manager with state of its own
@@ -119,8 +126,8 @@ pub fn Pool(comptime M: type) type {
         total: u32 = 0,
         creating: u32 = 0,
         /// Waiting acquires, first come first served.
-        waiters_head: ?*Waiter = null,
-        waiters_tail: ?*Waiter = null,
+        waiters_head: ?*WaitNode = null,
+        waiters_tail: ?*WaitNode = null,
         waiting: u32 = 0,
         closed: bool = false,
         /// Set by `close`: wakes `run`.
@@ -160,6 +167,8 @@ pub fn Pool(comptime M: type) type {
 
         const Grant = union(enum) {
             none,
+            /// An idle connection, taken without waiting.
+            idle: *Pooled,
             /// A released connection, handed over.
             conn: *Pooled,
             /// Room for one more connection: the waiter connects.
@@ -167,11 +176,11 @@ pub fn Pool(comptime M: type) type {
             closed,
         };
 
-        const Waiter = struct {
+        const WaitNode = struct {
             event: Io.Event = .unset,
             grant: Grant = .none,
-            prev: ?*Waiter = null,
-            next: ?*Waiter = null,
+            prev: ?*WaitNode = null,
+            next: ?*WaitNode = null,
         };
 
         pub const InitError = Allocator.Error || error{
@@ -220,6 +229,10 @@ pub fn Pool(comptime M: type) type {
         pub fn deinit(p: *Self) void {
             p.close();
             p.drained.waitUncancelable(p.io);
+            // The task that set `drained` did so holding the lock: wait for
+            // its unlock before the lock's memory goes.
+            p.mutex.lockUncancelable(p.io);
+            p.mutex.unlock(p.io);
             const gpa = p.gpa;
             p.manager.deinit();
             gpa.free(p.idle);
@@ -271,26 +284,7 @@ pub fn Pool(comptime M: type) type {
             else
                 .none;
             while (true) {
-                switch (try p.take(deadline)) {
-                    .slot => {
-                        const c = try p.create();
-                        p.mutex.lockUncancelable(p.io);
-                        p.stats_.acquired += 1;
-                        p.mutex.unlock(p.io);
-                        return c;
-                    },
-                    .conn => |c| {
-                        if (p.fresh(c)) |why| {
-                            p.destroy(c, why);
-                            continue;
-                        }
-                        p.mutex.lockUncancelable(p.io);
-                        p.stats_.acquired += 1;
-                        p.mutex.unlock(p.io);
-                        return c;
-                    },
-                    .none, .closed => unreachable,
-                }
+                if (try p.claim(try p.take(deadline))) |c| return c;
             }
         }
 
@@ -328,7 +322,8 @@ pub fn Pool(comptime M: type) type {
                 p.total += 1;
                 p.creating += 1;
                 p.mutex.unlock(p.io);
-                const c = p.create() catch {
+                const c = p.create() catch |e| {
+                    if (e == error.PoolClosed) return false;
                     p.mutex.lockUncancelable(p.io);
                     p.backOff(t);
                     p.mutex.unlock(p.io);
@@ -363,36 +358,73 @@ pub fn Pool(comptime M: type) type {
         // ── internals ───────────────────────────────────────────────────
 
         fn now(p: *Self) Io.Timestamp {
+            if (@hasDecl(M, "now")) return p.manager.now(p.io);
             return Io.Clock.boot.now(p.io);
+        }
+
+        fn randomU64(p: *Self) u64 {
+            var b: [8]u8 = undefined;
+            if (@hasDecl(M, "random")) p.manager.random(p.io, &b) else p.io.random(&b);
+            return std.mem.readInt(u64, &b, .little);
         }
 
         /// An idle connection, room for a new one, or (after waiting) what a
         /// release granted.
         fn take(p: *Self, deadline: Io.Timeout) AcquireError!Grant {
+            var w: WaitNode = .{};
+            if (try p.takeOrQueue(&w)) |g| return g;
+            const outcome = w.event.waitTimeout(p.io, deadline);
+            return p.afterWait(&w, outcome);
+        }
+
+        /// What an acquire gets without waiting, or null with `w` queued.
+        fn takeOrQueue(p: *Self, w: *WaitNode) error{PoolClosed}!?Grant {
             p.mutex.lockUncancelable(p.io);
-            if (p.closed) {
-                p.mutex.unlock(p.io);
-                return error.PoolClosed;
-            }
+            defer p.mutex.unlock(p.io);
+            if (p.closed) return error.PoolClosed;
             if (p.idle_len > 0) {
                 p.idle_len -= 1;
-                const c = p.idle[p.idle_len];
-                p.mutex.unlock(p.io);
-                return .{ .conn = c };
+                return .{ .idle = p.idle[p.idle_len] };
             }
             if (p.total < p.max_size) {
                 p.total += 1;
                 p.creating += 1;
-                p.mutex.unlock(p.io);
                 return .slot;
             }
-            var w: Waiter = .{};
-            p.pushWaiter(&w);
+            p.pushWaiter(w);
             p.stats_.waited += 1;
-            p.mutex.unlock(p.io);
+            return null;
+        }
 
-            const outcome = w.event.waitTimeout(p.io, deadline);
-            return p.afterWait(&w, outcome);
+        /// What `take` got, as a connection to hand out; null when it was an
+        /// idle one found stale (closed: the acquire takes again). A stale
+        /// connection that was handed to a waiter keeps its slot for that
+        /// waiter, which connects: it does not lose its place in the queue.
+        fn claim(p: *Self, g: Grant) AcquireError!?*Pooled {
+            const c = switch (g) {
+                .slot => try p.create(),
+                .idle, .conn => |c| c,
+                .none, .closed => unreachable,
+            };
+            if (g != .slot) {
+                const why = p.fresh(c) catch |e| {
+                    // Canceled during the ping: back to the pool.
+                    p.put(c);
+                    return e;
+                };
+                if (why) |reason| {
+                    if (g == .idle) {
+                        p.destroy(c, reason);
+                        return null;
+                    }
+                    p.destroyKeepSlot(c, reason);
+                    return p.claim(.slot);
+                }
+            }
+            p.mutex.lockUncancelable(p.io);
+            p.stats_.acquired += 1;
+            p.mutex.unlock(p.io);
+            return c;
         }
 
         /// The end of a wait, woken or timed out or canceled: a grant made
@@ -400,7 +432,7 @@ pub fn Pool(comptime M: type) type {
         /// is no timeout), except that a canceled task gives it back. The
         /// lock is taken even after a wake, so the releasing task is done
         /// with `w` before its frame goes.
-        fn afterWait(p: *Self, w: *Waiter, outcome: Io.Event.WaitTimeoutError!void) AcquireError!Grant {
+        fn afterWait(p: *Self, w: *WaitNode, outcome: Io.Event.WaitTimeoutError!void) AcquireError!Grant {
             p.mutex.lockUncancelable(p.io);
             const g = w.grant;
             if (g == .none) {
@@ -418,15 +450,31 @@ pub fn Pool(comptime M: type) type {
                 return error.PoolClosed;
             }
             const canceled = if (outcome) |_| false else |e| e == error.Canceled;
+            if (canceled) p.stats_.canceled += 1;
+            if (p.closed) {
+                // Granted before the pool closed, settled after: given back.
+                switch (g) {
+                    .conn => |c| {
+                        p.mutex.unlock(p.io);
+                        p.destroy(c, null);
+                    },
+                    .slot => {
+                        p.creating -= 1;
+                        p.freeSlot();
+                        p.mutex.unlock(p.io);
+                    },
+                    .none, .idle, .closed => unreachable,
+                }
+                return if (canceled) error.Canceled else error.PoolClosed;
+            }
             if (canceled) {
-                p.stats_.canceled += 1;
                 switch (g) {
                     .conn => |c| p.idleOrHandOff(c),
                     .slot => {
                         p.creating -= 1;
                         p.freeSlot();
                     },
-                    .none, .closed => unreachable,
+                    .none, .idle, .closed => unreachable,
                 }
                 p.mutex.unlock(p.io);
                 return error.Canceled;
@@ -472,9 +520,7 @@ pub fn Pool(comptime M: type) type {
             const life = p.max_lifetime orelse return null;
             var cut: i96 = 0;
             if (p.jitter.nanoseconds > 0) {
-                var b: [8]u8 = undefined;
-                p.io.random(&b);
-                cut = @intCast(std.mem.readInt(u64, &b, .little) % @as(u64, @intCast(@min(p.jitter.nanoseconds, life.nanoseconds) + 1)));
+                cut = @intCast(p.randomU64() % @as(u64, @intCast(@min(p.jitter.nanoseconds, life.nanoseconds) + 1)));
             }
             return .{ .nanoseconds = created.nanoseconds + life.nanoseconds - cut };
         }
@@ -482,13 +528,13 @@ pub fn Pool(comptime M: type) type {
         const Why = enum { lifetime, idle, ping, release, discarded };
 
         /// Null when `c` may be handed out now; else why it is closed.
-        fn fresh(p: *Self, c: *Pooled) ?Why {
+        fn fresh(p: *Self, c: *Pooled) Io.Cancelable!?Why {
             const t = p.now();
             if (c.expires) |e| if (t.nanoseconds >= e.nanoseconds) return .lifetime;
             const idle_for = t.nanoseconds - c.idle_since.nanoseconds;
             if (p.max_idle) |m| if (idle_for >= m.nanoseconds) return .idle;
             if (p.ping_after_idle) |a| if (idle_for >= a.nanoseconds) {
-                if (!p.manager.ping(c.conn)) return .ping;
+                if (!try p.manager.ping(c.conn)) return .ping;
             };
             if (!p.manager.check(c.conn)) return .ping;
             return null;
@@ -524,15 +570,29 @@ pub fn Pool(comptime M: type) type {
             p.manager.close(c.conn);
             p.gpa.destroy(c);
             p.mutex.lockUncancelable(p.io);
-            if (why) |w| switch (w) {
+            if (why) |w| p.count(w);
+            p.freeSlot();
+            p.mutex.unlock(p.io);
+        }
+
+        /// Closes `c`, keeping its slot for the caller, which connects.
+        fn destroyKeepSlot(p: *Self, c: *Pooled, why: Why) void {
+            p.manager.close(c.conn);
+            p.gpa.destroy(c);
+            p.mutex.lockUncancelable(p.io);
+            p.count(why);
+            p.creating += 1;
+            p.mutex.unlock(p.io);
+        }
+
+        fn count(p: *Self, why: Why) void {
+            switch (why) {
                 .lifetime => p.stats_.closed_lifetime += 1,
                 .idle => p.stats_.closed_idle += 1,
                 .ping => p.stats_.closed_ping += 1,
                 .release => p.stats_.closed_release += 1,
                 .discarded => p.stats_.discarded += 1,
-            };
-            p.freeSlot();
-            p.mutex.unlock(p.io);
+            }
         }
 
         /// A slot came free (locked): the first waiter gets it, or the pool
@@ -572,15 +632,13 @@ pub fn Pool(comptime M: type) type {
 
         /// (Locked.) The next connect from `maintain` waits.
         fn backOff(p: *Self, t: Io.Timestamp) void {
-            var b: [8]u8 = undefined;
-            p.io.random(&b);
             const d = p.retry_delay.nanoseconds;
-            const extra: i96 = @intCast(std.mem.readInt(u64, &b, .little) % @as(u64, @intCast(@divTrunc(d, 10) + 1)));
+            const extra: i96 = @intCast(p.randomU64() % @as(u64, @intCast(@divTrunc(d, 10) + 1)));
             p.retry_at = .{ .nanoseconds = t.nanoseconds + d + extra };
             p.retry_delay = .{ .nanoseconds = @min(d * 2, p.retry_max.nanoseconds) };
         }
 
-        fn pushWaiter(p: *Self, w: *Waiter) void {
+        fn pushWaiter(p: *Self, w: *WaitNode) void {
             w.prev = p.waiters_tail;
             w.next = null;
             if (p.waiters_tail) |t| t.next = w else p.waiters_head = w;
@@ -588,13 +646,13 @@ pub fn Pool(comptime M: type) type {
             p.waiting += 1;
         }
 
-        fn popWaiter(p: *Self) ?*Waiter {
+        fn popWaiter(p: *Self) ?*WaitNode {
             const w = p.waiters_head orelse return null;
             p.unlinkWaiter(w);
             return w;
         }
 
-        fn unlinkWaiter(p: *Self, w: *Waiter) void {
+        fn unlinkWaiter(p: *Self, w: *WaitNode) void {
             if (w.prev) |q| q.next = w.next else p.waiters_head = w.next;
             if (w.next) |n| n.prev = w.prev else p.waiters_tail = w.prev;
             w.prev = null;
@@ -602,10 +660,29 @@ pub fn Pool(comptime M: type) type {
             p.waiting -= 1;
         }
 
+        /// Test support: an acquire's wait split in two, so a driver on one
+        /// task can interleave waiters with everything else (fuzz_test.zig).
+        pub const testing = if (builtin.is_test) struct {
+            pub const Waiter = WaitNode;
+            /// What an acquire gets without waiting, or null with `w`
+            /// queued.
+            pub fn enqueue(p: *Self, w: *WaitNode) error{PoolClosed}!?Grant {
+                return p.takeOrQueue(w);
+            }
+            /// `w`'s wait ended with `outcome`; null: an idle connection
+            /// found stale.
+            pub fn finish(p: *Self, w: *WaitNode, outcome: Io.Event.WaitTimeoutError!void) AcquireError!?*Pooled {
+                return p.claim(try p.afterWait(w, outcome));
+            }
+            pub fn claim(p: *Self, g: Grant) AcquireError!?*Pooled {
+                return p.claim(g);
+            }
+        } else struct {};
+
         /// (Locked.) The waiter's memory is its task's stack: it is not
         /// touched after `set`, and the waiter reads the grant only after
         /// taking the lock or being woken.
-        fn grant(p: *Self, w: *Waiter, g: Grant) void {
+        fn grant(p: *Self, w: *WaitNode, g: Grant) void {
             w.grant = g;
             w.event.set(p.io);
         }
@@ -623,7 +700,7 @@ test "a grant that raced a cancel is given back; one that raced a timeout is hon
     // The race, directly: a waiter granted a connection and then canceled
     // puts it back.
     const again = try p.acquire(.{});
-    var w: P.Waiter = .{};
+    var w: P.WaitNode = .{};
     p.mutex.lockUncancelable(io);
     p.pushWaiter(&w);
     p.mutex.unlock(io);
@@ -635,7 +712,7 @@ test "a grant that raced a cancel is given back; one that raced a timeout is hon
     try testing.expectEqual(@as(u32, 1), s.total);
     // And a slot: given back, the pool shrinks.
     const c = try p.acquire(.{});
-    var w2: P.Waiter = .{};
+    var w2: P.WaitNode = .{};
     p.mutex.lockUncancelable(io);
     p.pushWaiter(&w2);
     p.mutex.unlock(io);
@@ -647,7 +724,7 @@ test "a grant that raced a cancel is given back; one that raced a timeout is hon
     try testing.expectEqual(@as(u32, 0), s.creating);
     // A timeout that lost the race to a grant is no timeout.
     const d = try p.acquire(.{});
-    var w3: P.Waiter = .{};
+    var w3: P.WaitNode = .{};
     p.mutex.lockUncancelable(io);
     p.pushWaiter(&w3);
     p.mutex.unlock(io);
@@ -656,4 +733,94 @@ test "a grant that raced a cancel is given back; one that raced a timeout is hon
     try testing.expect(g == .conn);
     g.conn.release();
     try testing.expectEqual(@as(u64, 0), p.stats().timeouts);
+}
+
+test "a grant settled after close is given back, canceled or not: nothing leaks and deinit returns" {
+    const testing = std.testing;
+    const pt = @import("pool_test.zig");
+    const P = Pool(pt.Fake);
+    const io = testing.io;
+    {
+        // A released connection handed to a waiter, the pool closed, then
+        // the waiter canceled.
+        const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, pt.with(pt.quiet, "max_size", 1));
+        const c = try p.acquire(.{});
+        var w: P.WaitNode = .{};
+        p.mutex.lockUncancelable(io);
+        p.pushWaiter(&w);
+        p.mutex.unlock(io);
+        c.release();
+        try testing.expect(w.grant == .conn);
+        p.close();
+        try testing.expectError(error.Canceled, p.afterWait(&w, error.Canceled));
+        try testing.expectEqual(@as(u32, 0), p.manager.open.load(.monotonic));
+        try testing.expectEqual(@as(u32, 0), p.stats().idle);
+        p.deinit();
+    }
+    {
+        // The same, woken: the pool is closed, so no connection.
+        const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, pt.with(pt.quiet, "max_size", 1));
+        const c = try p.acquire(.{});
+        var w: P.WaitNode = .{};
+        p.mutex.lockUncancelable(io);
+        p.pushWaiter(&w);
+        p.mutex.unlock(io);
+        c.release();
+        p.close();
+        try testing.expectError(error.PoolClosed, p.afterWait(&w, {}));
+        try testing.expectEqual(@as(u32, 0), p.manager.open.load(.monotonic));
+        p.deinit();
+    }
+    {
+        // A slot granted, then the pool closed.
+        const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, pt.with(pt.quiet, "max_size", 1));
+        const c = try p.acquire(.{});
+        var w: P.WaitNode = .{};
+        p.mutex.lockUncancelable(io);
+        p.pushWaiter(&w);
+        p.mutex.unlock(io);
+        c.discard();
+        try testing.expect(w.grant == .slot);
+        p.close();
+        try testing.expectError(error.PoolClosed, p.afterWait(&w, {}));
+        const s = p.stats();
+        try testing.expectEqual(@as(u32, 0), s.total);
+        try testing.expectEqual(@as(u32, 0), s.creating);
+        p.deinit();
+    }
+}
+
+test "a stale connection handed to a waiter: the waiter connects with its slot and keeps its place" {
+    const testing = std.testing;
+    const pt = @import("pool_test.zig");
+    const P = Pool(pt.Fake);
+    const io = testing.io;
+    var o = pt.with(pt.quiet, "max_size", 1);
+    o.ping_after_idle = .zero;
+    const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, o);
+    defer p.deinit();
+    const c = try p.acquire(.{});
+    var first: P.WaitNode = .{};
+    var second: P.WaitNode = .{};
+    p.mutex.lockUncancelable(io);
+    p.pushWaiter(&first);
+    p.pushWaiter(&second);
+    p.mutex.unlock(io);
+    c.conn.alive = false;
+    c.release(); // to `first`, dead
+    try testing.expect(first.grant == .conn);
+    const got = (try p.claim(try p.afterWait(&first, {}))).?;
+    try testing.expectEqual(@as(u32, 2), got.conn.id); // a new one, for `first`
+    try testing.expect(second.grant == .none); // still queued, still second
+    var s = p.stats();
+    try testing.expectEqual(@as(u64, 1), s.closed_ping);
+    try testing.expectEqual(@as(u32, 1), s.waiting);
+    try testing.expectEqual(@as(u32, 1), s.total);
+    got.release(); // to `second`
+    const next = (try p.claim(try p.afterWait(&second, {}))).?;
+    try testing.expectEqual(@as(u32, 2), next.conn.id);
+    next.release();
+    s = p.stats();
+    try testing.expectEqual(@as(u32, 1), s.idle);
+    try testing.expectEqual(@as(u32, 0), s.creating);
 }

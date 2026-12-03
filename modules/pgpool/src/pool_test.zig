@@ -48,7 +48,7 @@ pub const Fake = struct {
         f.gpa.destroy(c);
     }
 
-    pub fn ping(f: *Fake, c: *FakeConn) bool {
+    pub fn ping(f: *Fake, c: *FakeConn) Io.Cancelable!bool {
         _ = f.pings.fetchAdd(1, .monotonic);
         return c.alive;
     }
@@ -499,6 +499,33 @@ test "deinit waits for a connection on loan" {
     try testing.expectEqual(@as(u32, 1), held.pool.manager.open.load(.monotonic));
     held.release();
     fut.await(io);
+}
+
+const Holder = struct {
+    fn run(p: *P, ready: *std.atomic.Value(u32), go: *std.atomic.Value(bool)) void {
+        const c = p.acquire(.{}) catch unreachable;
+        _ = ready.fetchAdd(1, .release);
+        while (!go.load(.acquire)) std.atomic.spinLoopHint();
+        c.release();
+    }
+};
+
+test "deinit while eight tasks release their connections: it returns once the last is back, and nothing touches the freed pool" {
+    var threaded: Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var round: u32 = 0;
+    while (round < 20) : (round += 1) {
+        const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, with(quiet, "max_size", 8));
+        var ready: std.atomic.Value(u32) = .init(0);
+        var go: std.atomic.Value(bool) = .init(false);
+        var futs: [8]Io.Future(void) = undefined;
+        for (&futs) |*f| f.* = try io.concurrent(Holder.run, .{ p, &ready, &go });
+        while (ready.load(.acquire) < 8) std.atomic.spinLoopHint();
+        go.store(true, .release);
+        p.deinit(); // races the releases' unlocks
+        for (&futs) |*f| f.await(io);
+    }
 }
 
 test "a canceled acquire leaves nothing queued; a grant that raced the cancel is given back" {
