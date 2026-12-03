@@ -2699,7 +2699,7 @@ pg	ReleaseFast	md5	1	0	0d23d6ea466a4f2e	b8e85b22920de75e
 # verdict per check (checkNoNul via plain.response and login.Client.init,
 # checkToken via oauthbearer/xoauth2 initialResponse) — a refusal is the
 # call's public answer.
-sasl	ReleaseFast	client	1	0	9f2493aa4914c2f6	8496c0ee6df4985c
-sasl	ReleaseFast	server	1	0	9f2493aa4914c2f6	ef681c403a97608d
-sasl	ReleaseFast	saslprep	1	0	08aeb699e725d2db	a33c5b8cad281c63
-sasl	ReleaseFast	simple	1	4	fe7b94db5f32ad98	da4228b64b7b2ad1
+sasl	ReleaseFast	client	1	0	5dca6dc0694f4c13	8496c0ee6df4985c
+sasl	ReleaseFast	server	1	0	5dca6dc0694f4c13	ef681c403a97608d
+sasl	ReleaseFast	saslprep	1	0	046e491b963de6fe	a33c5b8cad281c63
+sasl	ReleaseFast	simple	1	4	b4d57463a44d2689	da4228b64b7b2ad1

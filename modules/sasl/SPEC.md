@@ -6,7 +6,7 @@
 
 **Scope:** parity — xdg-go/scram, rsasl, scramp (surveyed 2026-12-03)
 
-**Audit:** review 2026-12-03 · mutation 2026-12-03 (487/509, 22 eq) · src c8516d4f1840998b
+**Audit:** review 2026-12-03 · mutation 2026-12-03 (497/535, 38 eq) · src 8f81f9fde302da7e
 
 **Hardening:** fuzz 2026-12-03 (deterministic driver, SASL_FUZZ: `scram` our client against our server over SHA-1/256/512 and every binding set-up, one of the four messages damaged or replaced by arbitrary bytes — the server never accepts a changed client message, the client never verifies a changed server-final, a genuine exchange always gets in; `text` stored-credential round-trips, PLAIN/EXTERNAL/ANONYMOUS/OAUTHBEARER/XOAUTH2 both ways, the OAUTHBEARER error result, SASLprep properties (`.postgresql` never fails, `.none` returns its input, `.stored` ⊂ `.query` with the same output, idempotence); 1,500,000 runs per job, 8 jobs per harness, 48 s, every outcome label hit; found: `oauthbearer.parse` panicked on a message too short for its separators, fixed) · ct 2026-12-03 (ctgrind, ReleaseFast: `client` SCRAM-SHA-1/256/512 with the password tainted + StoredCredentials derive/format, `server` StoredKey/ServerKey tainted with a genuine and a forged proof, `saslprep` an ASCII password through three profiles — in-file 0 each, the proof and the verdicts declassified where they go on the wire or are the call's answer; `simple` PLAIN/LOGIN/OAUTHBEARER/XOAUTH2 in-file 4, one validity verdict per check) · panic 2026-12-03 (independent review of every pub entry point: no `assert`, `unreachable` or slice reachable from a peer's bytes beyond the `oauthbearer.parse` bound the fuzz driver found; `unreachable` only where an earlier check rules the case out — SASLprep's `.none` arms, the mapping's own well-formed output, GS2 headers written into a buffer sized for the longest, PBKDF2 with a non-zero key length)
 
@@ -97,10 +97,13 @@ proof, the server signature until it is compared, PLAIN/LOGIN credentials, beare
   separators), the lengths of everything, and the server's base64 decoding of the client
   proof (std's decoder; the proof is on the wire already).
 - Wiped: every derived key and the proof (`secureZero`), the HMAC contexts keyed by them,
-  the SASLprep intermediates, and the stack under the key derivation and under the server's
-  proof check (`burn.zig`, 16 KiB; held by `stackprobe_test.zig` in ReleaseFast for SHA-1,
-  SHA-256 and SHA-512: the client from a password and from its keys, the server,
-  `StoredCredentials.derive`).
+  the SASLprep intermediates — `unitext`'s own included, through a `wipealloc.WipingAllocator`
+  (held by `saslprep.zig`'s test that looks for the password in every block freed) — and the
+  stack under the key derivation and under the server's proof check (`burn.zig`, 16 KiB; held
+  by `stackprobe_test.zig` in ReleaseFast for SHA-1, SHA-256 and SHA-512: the client from a
+  password and from its keys with ClientSignature among the needles, the server,
+  `StoredCredentials.derive`; `StoredCredentials.fake` and a refused `parse` for their
+  needles, without a burn).
 
 ## Limits and refusals
 
@@ -170,6 +173,17 @@ See *What this module is, and what it is not*.
   audit added, 22 equivalent) is on the card; the 26 wipe and burn sites need a ReleaseFast
   schemata build read by `stackprobe_test.zig` (`scripts/mutation/README.md` §5) and are not run
   yet. The audit's one finding (a second `p=` in client-final taken as an extension) is fixed.
+- Mutation delta 2026-12-03, the 26 wipe and burn sites (ReleaseFast schemata, the switch inside
+  the callee): 10/26, 16 eq, 0 open. The three skipped burns die at the stack probe; five key
+  wipes inside the burned frames are masked by the burn (they matter only without it, and then
+  the burn's own mutants die); `serverFinal`'s and `deinit`'s credential wipes back each other
+  up (both off dies); four wipes clear values that go on the wire (the proof, the server
+  signature). The first run left 13 alive; the probe gained `fake` (needles: the server's
+  secret and the HMAC's outer pad), `parse` refused after a key was decoded, and the client's
+  ClientSignature as a needle, and `saslprep.zig` a test whose allocator looks for the
+  password in every block freed. That test found a real one in ReleaseFast: `unitext`'s
+  normalization freed an intermediate copy of the password unwiped (Debug and ReleaseSafe
+  poison freed blocks, so they hid it). SASLprep now hands unitext a `wipealloc.WipingAllocator`.
 - Review 2026-12-03 (Sonnet, independent): two medium findings fixed the same day — the
   server's StoredKey/ServerKey HMACs ran outside the burn with their contexts left on the
   stack (now under `burn.run`, contexts wiped), and `offered_plus` without binding data

@@ -61,6 +61,18 @@ fn deriveInto(hash: scram.Hash) !void {
     creds_out = try scram.StoredCredentials.derive(hash, password, salt, iterations);
 }
 
+/// The server's secret for unknown users: 32 varied bytes.
+const server_secret = "\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xf0\x0f" ++
+    "\x1e\x2d\x3c\x4b\x5a\x69\x78\x87\x96\xa5\xb4\xc3\xd2\xe1\x01\x10";
+
+fn fakeInto(hash: scram.Hash) !void {
+    creds_out = scram.StoredCredentials.fake(hash, server_secret, "ghost", iterations);
+}
+
+fn parseRefused(text: []const u8) !void {
+    if (scram.StoredCredentials.parse(text)) |_| return error.Accepted else |_| {}
+}
+
 test "STACKPROBE: no password or key residue after the SCRAM client, server and derive" {
     try sp.skipUnlessOptimized();
     var sf_buf: [256]u8 = undefined;
@@ -71,12 +83,8 @@ test "STACKPROBE: no password or key residue after the SCRAM client, server and 
         defer creds.wipe();
         const secrets = &[_][]const u8{ password, creds.stored_key[0..n], creds.server_key[0..n] };
 
-        // The client from the password.
-        const pw: scram.Client.Credential = .{ .password = password };
-        _ = try P.run("Client.clientFinal (password)", clientExchange, .{ h, &pw, server_first }, secrets, .{});
-
-        // The client from its keys (SCRAM pass-through): ClientKey is a
-        // secret of its own here, computed outside the probe.
+        // ClientKey, computed outside the probe: a secret of its own, and
+        // with the proof (public) it gives ClientSignature, which is one too.
         var client_key: [64]u8 = undefined;
         defer std.crypto.secureZero(u8, &client_key);
         const hmac = std.crypto.auth.hmac;
@@ -85,8 +93,28 @@ test "STACKPROBE: no password or key residue after the SCRAM client, server and 
             .sha256 => try clientKeyOf(hmac.sha2.HmacSha256, client_key[0..n]),
             .sha512 => try clientKeyOf(hmac.sha2.HmacSha512, client_key[0..n]),
         }
+        var client_sig: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &client_sig);
+        {
+            var c0 = try scram.Client.init(.{ .hash = h, .user = "user", .nonce = cnonce });
+            defer c0.deinit();
+            var b0: [512]u8 = undefined;
+            _ = try c0.clientFirst(&b0);
+            const fin = try c0.clientFinal(server_first, password, .{}, &b0);
+            const p_at = std.mem.lastIndexOf(u8, fin, ",p=").?;
+            var proof: [64]u8 = undefined;
+            try std.base64.standard.Decoder.decode(proof[0..n], fin[p_at + 3 ..]);
+            for (client_sig[0..n], proof[0..n], client_key[0..n]) |*s, p, k| s.* = p ^ k;
+        }
+
+        // The client from the password.
+        const pw: scram.Client.Credential = .{ .password = password };
+        const pw_secrets = &[_][]const u8{ password, creds.stored_key[0..n], creds.server_key[0..n], client_key[0..n], client_sig[0..n] };
+        _ = try P.run("Client.clientFinal (password)", clientExchange, .{ h, &pw, server_first }, pw_secrets, .{});
+
+        // The client from its keys (SCRAM pass-through).
         const keys: scram.Client.Credential = .{ .client_key = client_key[0..n], .server_key = creds.server_key[0..n] };
-        const key_secrets = &[_][]const u8{ client_key[0..n], creds.stored_key[0..n], creds.server_key[0..n] };
+        const key_secrets = &[_][]const u8{ client_key[0..n], creds.stored_key[0..n], creds.server_key[0..n], client_sig[0..n] };
         _ = try P.run("Client.clientFinalWith (keys)", clientExchange, .{ h, &keys, server_first }, key_secrets, .{});
 
         // The server: the client's messages computed first, outside.
@@ -108,5 +136,21 @@ test "STACKPROBE: no password or key residue after the SCRAM client, server and 
         // only the password is a needle.
         _ = try P.run("StoredCredentials.derive", deriveInto, .{h}, &[_][]const u8{password}, .{});
         creds_out.wipe();
+
+        // fake: the server's secret and the HMAC's outer pad keyed with it
+        // (std's Hmac keeps `key ^ 0x5c`); its keys are the caller's result.
+        var opad: [server_secret.len]u8 = undefined;
+        for (&opad, server_secret) |*o, k| o.* = k ^ 0x5c;
+        _ = try P.run("StoredCredentials.fake", fakeInto, .{h}, &[_][]const u8{ server_secret, &opad }, .{ .burn = false, .residue = false });
+        creds_out.wipe();
+
+        // parse, refused after the StoredKey was decoded: that key is not
+        // returned, so none of it may stay behind.
+        var text_buf: [scram.StoredCredentials.max_text_len]u8 = undefined;
+        const text = try creds.format(&text_buf);
+        var bad: [scram.StoredCredentials.max_text_len]u8 = undefined;
+        const cut = std.mem.lastIndexOfScalar(u8, text, ':').?;
+        const bad_text = try std.fmt.bufPrint(&bad, "{s}:!{s}", .{ text[0..cut], text[cut + 2 ..] });
+        _ = try P.run("StoredCredentials.parse (refused)", parseRefused, .{bad_text}, &[_][]const u8{creds.stored_key[0..n]}, .{ .burn = false, .residue = false });
     }
 }

@@ -27,6 +27,7 @@
 
 const std = @import("std");
 const unitext = @import("unitext");
+const wipealloc = @import("wipealloc");
 const Allocator = std.mem.Allocator;
 
 pub const Profile = enum { stored, query, postgresql, none };
@@ -92,9 +93,13 @@ fn asciiClass(s: []const u8) AsciiClass {
 
 fn rfc4013(gpa: Allocator, s: []const u8, unassigned: @FieldType(unitext.stringprep.Options, "unassigned")) Error![]u8 {
     const sp = unitext.stringprep;
-    const mapped = sp.map(gpa, s) catch |e| return mapError(e);
+    // unitext's own intermediate buffers hold the password too: every block
+    // it frees is wiped (its results are still `gpa`'s blocks).
+    var wiper = wipealloc.WipingAllocator.init(gpa);
+    const wa = wiper.allocator();
+    const mapped = sp.map(wa, s) catch |e| return mapError(e);
     defer free(gpa, mapped);
-    const out = unitext.normalize(gpa, mapped, .nfkc, .{ .max_output = 1 << 20 }) catch |e| return switch (e) {
+    const out = unitext.normalize(wa, mapped, .nfkc, .{ .max_output = 1 << 20 }) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLarge => error.TooLarge,
         error.InvalidUtf8 => unreachable, // the mapping's output is well formed
@@ -106,7 +111,9 @@ fn rfc4013(gpa: Allocator, s: []const u8, unassigned: @FieldType(unitext.stringp
 
 fn postgresql(gpa: Allocator, s: []const u8) Allocator.Error![]u8 {
     const sp = unitext.stringprep;
-    const mapped = sp.map(gpa, s) catch |e| switch (e) {
+    var wiper = wipealloc.WipingAllocator.init(gpa);
+    const wa = wiper.allocator();
+    const mapped = sp.map(wa, s) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return gpa.dupe(u8, s),
     };
@@ -116,7 +123,7 @@ fn postgresql(gpa: Allocator, s: []const u8) Allocator.Error![]u8 {
         error.OutOfMemory => return error.OutOfMemory,
         else => return gpa.dupe(u8, s),
     };
-    return unitext.normalize(gpa, mapped, .nfkc, .{}) catch |e| switch (e) {
+    return unitext.normalize(wa, mapped, .nfkc, .{}) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         // Well-formed (mapped), and no password nears the 1 GiB cap.
         error.InvalidUtf8, error.TooLarge => gpa.dupe(u8, s),
@@ -241,4 +248,56 @@ test "the prepared string is at most 1 MiB: exactly 1 MiB is taken, one more cha
     defer free(a, ok);
     try testing.expectEqual(@as(usize, 1 << 20), ok.len);
     try testing.expectError(error.TooLarge, prepare(a, s, .stored));
+}
+
+/// An allocator that, at every free, looks for `needle` in the bytes being
+/// freed: a copy of the password left there is a copy not wiped.
+const NeedleCheck = struct {
+    inner: Allocator,
+    needle: []const u8,
+    found: usize = 0,
+
+    fn allocator(n: *NeedleCheck) Allocator {
+        return .{ .ptr = n, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = freeFn } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const n: *NeedleCheck = @ptrCast(@alignCast(ctx));
+        return n.inner.rawAlloc(len, al, ra);
+    }
+    fn resize(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const n: *NeedleCheck = @ptrCast(@alignCast(ctx));
+        return n.inner.rawResize(m, al, new_len, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const n: *NeedleCheck = @ptrCast(@alignCast(ctx));
+        return n.inner.rawRemap(m, al, new_len, ra);
+    }
+    fn freeFn(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
+        const n: *NeedleCheck = @ptrCast(@alignCast(ctx));
+        if (std.mem.indexOf(u8, m, n.needle) != null) n.found += 1;
+        n.inner.rawFree(m, al, ra);
+    }
+};
+
+test "no copy of the password is freed unwiped: the result, the mapped string, a refused result" {
+    const needle = "SECRET-9z";
+    for ([_]struct { s: []const u8, profile: Profile, ok: bool }{
+        .{ .s = "\u{00dc}n\u{00ef}code-SECRET-9z", .profile = .stored, .ok = true },
+        .{ .s = "\u{00dc}n\u{00ef}code-SECRET-9z", .profile = .query, .ok = true },
+        .{ .s = "\u{00dc}n\u{00ef}code-SECRET-9z", .profile = .postgresql, .ok = true },
+        // Refused after normalization (a control character): `out` is freed.
+        .{ .s = "\u{00dc}n\u{00ef}code-SECRET-9z\x07", .profile = .stored, .ok = false },
+    }) |case| {
+        var nc: NeedleCheck = .{ .inner = testing.allocator, .needle = needle };
+        const a = nc.allocator();
+        if (prepare(a, case.s, case.profile)) |got| {
+            try testing.expect(case.ok);
+            try testing.expect(std.mem.indexOf(u8, got, needle) != null);
+            free(a, got);
+        } else |e| {
+            try testing.expect(!case.ok);
+            try testing.expectEqual(error.Prohibited, e);
+        }
+        try testing.expectEqual(@as(usize, 0), nc.found);
+    }
 }

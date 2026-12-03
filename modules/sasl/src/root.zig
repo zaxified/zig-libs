@@ -39,7 +39,7 @@ pub const meta = .{
     .role = .both,
     .concurrency = .reentrant,
     .model_after = "xdg-go/scram (Go), rsasl (Rust), scramp (Python); libpq for the PostgreSQL profile (C)",
-    .deps = .{ "x509", "unitext", "b64ct" },
+    .deps = .{ "x509", "unitext", "b64ct", "wipealloc" },
 };
 
 /// Every mechanism this module implements, by its registered name.
