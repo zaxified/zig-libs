@@ -380,7 +380,8 @@ pub fn selected(name: []const u8, filters: []const [:0]const u8) bool {
 pub const Run = struct {
     /// `bench-<module>`, the prefix of every diagnostic.
     name: []const u8,
-    /// The foreign programs `Work.ref_exe`/`alt_exe` index.
+    /// The foreign programs `Work.ref_exe`/`alt_exe` index; the first is
+    /// the card's reference (its banner is `Summary.banner`).
     exes: []const []const u8,
     /// The work directory, absolute: the first argument of every foreign run.
     abs: []const u8,
@@ -420,7 +421,11 @@ pub fn drive(io: std.Io, arena: std.mem.Allocator, run: Run, ctx: anytype, compt
         var ref: Side = .{};
         var alt: Side = .{};
         for (0..rounds) |_| {
-            ref.add(try foreign(arena, io, run.name, exeAt(run, x.ref_exe), run.abs, x.ref, &s.banner));
+            // A fast_only row run by another program than the reference
+            // (`Run.exes[0]`) times the fastest candidate: its banner names
+            // that one, never the card's reference.
+            const ref_banner = if (x.fast_only and x.ref_exe != 0) &s.alt_banner else &s.banner;
+            ref.add(try foreign(arena, io, run.name, exeAt(run, x.ref_exe), run.abs, x.ref, ref_banner));
             if (x.ours_foreign) |n| {
                 var sink_banner: []const u8 = undefined;
                 ours.add(try foreign(arena, io, run.name, exeAt(run, x.ref_exe), run.abs, n, &sink_banner));
@@ -1177,6 +1182,30 @@ test "drive: a differing output count on either side fails the run" {
     try testing.expectError(error.CountMismatch, drive(testing.io, a, r2, &ctx, DCtx.once, &[_]W{with_alt}, &aw.writer));
     // The same count on every side passes with an alt, too.
     _ = try drive(testing.io, a, .{ .name = "bench-test", .exes = &.{run.exes[0]}, .abs = tmp.abs, .rounds = 1 }, &ctx, DCtx.once, &[_]W{with_alt}, &aw.writer);
+}
+
+test "drive: a fast_only row's banner is the fastest candidate's, not the reference's" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = try Tmp.init(a);
+    defer tmp.t.cleanup();
+    const quiet = Quiet.begin();
+    defer quiet.end();
+    try tmp.script(a, "P", "echo banner-P >&2; case \"$2\" in r) printf 'r\\t10\\t10\\t5\\n';; o) printf 'o\\t10\\t10\\t5\\n';; esac");
+    try tmp.script(a, "Q", "echo banner-Q >&2; case \"$2\" in r) printf 'r\\t10\\t10\\t5\\n';; o) printf 'o\\t10\\t10\\t5\\n';; esac");
+    const W = Work(u32);
+    // The fast_only row runs last: before, its banner replaced the reference's.
+    const ws = [_]W{
+        .{ .name = "w1", .op = 1, .ref = "r", .ours_foreign = "o" },
+        .{ .name = "w2", .op = 1, .ref = "r", .ref_exe = 1, .ours_foreign = "o", .fast_only = true },
+    };
+    var ctx: DCtx = .{};
+    var aw: std.Io.Writer.Allocating = .init(a);
+    const s = try drive(testing.io, a, .{ .name = "bench-test", .exes = &.{ try tmp.path(a, "P"), try tmp.path(a, "Q") }, .abs = tmp.abs, .rounds = 1 }, &ctx, DCtx.once, &ws, &aw.writer);
+    try testing.expectEqualStrings("banner-P\n", s.banner);
+    try testing.expectEqualStrings("banner-Q\n", s.alt_banner);
 }
 
 test "drive: a noisy side is flagged, and a side without a counter turns the verdict to wall time" {
