@@ -17,8 +17,8 @@
 //!     const out = try s.serverFinal(client_final, &buf);
 //!     send(out.message); // v=… when out.authenticated, e=… otherwise
 //!
-//! A peer is not trusted. The client: the server's nonce must extend ours and
-//! be longer, the salt must decode, the iteration count must lie within
+//! A peer is not trusted. The client: the server's nonce must start with ours
+//! (RFC 5802 lets it add nothing), the salt must decode, the iteration count must lie within
 //! `Limits` (a hostile server could otherwise ask for any amount of PBKDF2
 //! work), a mandatory extension (`m=`) is refused, the server signature is
 //! compared in constant time. The server: the channel-binding flag must agree
@@ -44,7 +44,7 @@ const sha2 = std.crypto.hash.sha2;
 const Sha1 = std.crypto.hash.Sha1;
 
 /// Bytes zeroed below a key derivation: PBKDF2-HMAC and the key HMACs (the
-/// SHA-512 frames are the largest). Sized from `stackprobe_test.zig`.
+/// SHA-512 frames are the largest). Checked by `stackprobe_test.zig`.
 const derive_burn = 16 * 1024;
 
 pub const Hash = enum {
@@ -176,7 +176,10 @@ pub const Error = error{
     /// RFC 5802 does not allow, a user name or authzid over the fixed
     /// buffers, empty or oversized binding data.
     InvalidArgument,
-    /// `out` too small for the message.
+    /// `out` too small for the message. From `clientFinal`, `serverFirst`
+    /// and `serverFinal` the exchange is then over (a retry is
+    /// `InvalidState`); `clientFirst` can be retried. An `out` of
+    /// `max_message_len` bytes always fits.
     NoSpaceLeft,
 };
 
@@ -196,7 +199,8 @@ pub const Limits = struct {
 const max_nonce_len = 128;
 const max_bare_len = 1024;
 const max_gs2_len = 512;
-const max_message_len = 4096;
+/// The longest message either side writes or takes (chosen by us).
+pub const max_message_len = 4096;
 /// The longest salt accepted (decoded).
 pub const max_salt_len = 256;
 
@@ -549,6 +553,7 @@ pub const StoredCredentials = struct {
             m.update("sasl.scram.fake\x00" ++ label ++ "\x00");
             m.update(user);
             m.final(&out);
+            std.crypto.secureZero(u8, std.mem.asBytes(&m));
             if (comptime std.mem.eql(u8, label, "salt")) {
                 @memcpy(s.salt_buf[0..16], out[0..16]);
             } else if (comptime std.mem.eql(u8, label, "stored")) {
@@ -596,19 +601,21 @@ pub const StoredCredentials = struct {
         const colon = std.mem.indexOfScalar(u8, info, ':') orelse return error.MalformedMessage;
         const iterations = parseIterations(info[0..colon]) catch return error.MalformedMessage;
         var s: StoredCredentials = .{ .hash = hash, .iterations = iterations, .salt_len = 0 };
+        // A text that fails half-way has had a key decoded already.
+        errdefer s.wipe();
+        var key: [max_key_len + 3]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key);
         const salt_bytes = decodeB64(&s.salt_buf, info[colon + 1 ..]) orelse return error.MalformedMessage;
         if (salt_bytes.len == 0) return error.MalformedMessage;
         s.salt_len = salt_bytes.len;
         const vcolon = std.mem.indexOfScalar(u8, value, ':') orelse return error.MalformedMessage;
         const n = hash.digestLength();
-        var key: [max_key_len + 3]u8 = undefined;
         const stored = decodeB64(&key, value[0..vcolon]) orelse return error.MalformedMessage;
         if (stored.len != n) return error.MalformedMessage;
         @memcpy(s.stored_key[0..n], stored);
         const server = decodeB64(&key, value[vcolon + 1 ..]) orelse return error.MalformedMessage;
         if (server.len != n) return error.MalformedMessage;
         @memcpy(s.server_key[0..n], server);
-        std.crypto.secureZero(u8, &key);
         return s;
     }
 
@@ -630,7 +637,8 @@ pub const ServerOptions = struct {
     /// it, and the client must name its type.
     channel_binding: ?ChannelBinding = null,
     /// Whether this server offered any -PLUS mechanism: then a client saying
-    /// `y` ("I could bind, the server cannot") has been downgraded.
+    /// `y` ("I could bind, the server cannot") has been downgraded. Needs
+    /// `channel_binding` (`Server.init` refuses it without).
     offered_plus: bool = false,
 };
 
@@ -676,6 +684,9 @@ pub const Server = struct {
         if (opts.nonce.len == 0 or opts.nonce.len > max_nonce_len) return error.InvalidArgument;
         for (opts.nonce) |ch| if (!printable(ch)) return error.InvalidArgument;
         if (opts.channel_binding) |cb| if (cb.data.len == 0 or cb.data.len > max_cb_data_len) return error.InvalidArgument;
+        // Offering or running -PLUS without this channel's data is a set-up
+        // error: the downgrade check below would have nothing to stand on.
+        if ((opts.plus or opts.offered_plus) and opts.channel_binding == null) return error.InvalidArgument;
         return .{ .opts = opts };
     }
 
@@ -697,7 +708,7 @@ pub const Server = struct {
             if (s.opts.plus) return error.ChannelBindingMismatch;
         } else if (std.mem.eql(u8, flag, "y")) {
             if (s.opts.plus) return error.ChannelBindingMismatch;
-            if (s.opts.offered_plus and s.opts.channel_binding != null) return error.ChannelBindingDowngrade;
+            if (s.opts.offered_plus) return error.ChannelBindingDowngrade;
         } else if (std.mem.startsWith(u8, flag, "p=")) {
             if (!s.opts.plus) return error.ChannelBindingMismatch;
             const t = CbType.fromName(flag[2..]) orelse return error.UnsupportedChannelBindingType;
@@ -739,7 +750,10 @@ pub const Server = struct {
         if (s.state != .first_read) return error.InvalidState;
         if (creds.hash != s.opts.hash) return error.InvalidArgument;
         s.state = .failed;
-        s.creds = creds.*;
+        // Copied in place: a struct assignment from a pointer that may alias
+        // the destination goes through a stack temporary, which left both
+        // keys on the dead stack (found by `stackprobe_test.zig`, SHA-512).
+        @memcpy(std.mem.asBytes(&s.creds), std.mem.asBytes(creds));
         var w: std.Io.Writer = .fixed(&s.server_first_buf);
         var salt_b64: [b64.Encoder.calcSize(max_salt_len)]u8 = undefined;
         w.print("r={s},s={s},i={d}", .{
@@ -790,25 +804,9 @@ pub const Server = struct {
         var server_signature: Key = undefined;
         defer std.crypto.secureZero(u8, &server_signature);
         var ok = false;
-        switch (s.opts.hash) {
-            inline else => |h| {
-                const T = Hash.Types(h);
-                const dn = T.H.digest_length;
-                var client_signature: [dn]u8 = undefined;
-                defer std.crypto.secureZero(u8, &client_signature);
-                var client_key: [T.H.digest_length]u8 = undefined;
-                defer std.crypto.secureZero(u8, &client_key);
-                var stored: [T.H.digest_length]u8 = undefined;
-                defer std.crypto.secureZero(u8, &stored);
-                const bare = s.first_bare_buf[0..s.first_bare_len];
-                const first = s.server_first_buf[0..s.server_first_len];
-                authMac(T.Mac, &client_signature, s.creds.stored_key[0..dn], bare, first, without_proof);
-                for (&client_key, proof, client_signature) |*k, p, sig| k.* = p ^ sig;
-                T.H.hash(&client_key, &stored, .{});
-                ok = std.crypto.timing_safe.eql([dn]u8, stored, s.creds.stored_key[0..dn].*);
-                authMac(T.Mac, server_signature[0..dn], s.creds.server_key[0..dn], bare, first, without_proof);
-            },
-        }
+        // StoredKey and ServerKey are password-equivalent to a server: their
+        // HMACs run one frame down under the same burn as a derivation.
+        burn.run(derive_burn, void, checkProof, .{ s, proof, without_proof, &server_signature, &ok });
         // The verdict is the exchange's public outcome.
         std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(&ok));
         if (!ok) return s.fail(.invalid_proof, out);
@@ -818,6 +816,29 @@ pub const Server = struct {
         w.print("v={s}", .{b64.Encoder.encode(&sig_b64, server_signature[0..n])}) catch return error.NoSpaceLeft;
         s.state = .done;
         return .{ .message = w.buffered(), .authenticated = true };
+    }
+
+    /// The proof against StoredKey, and the server signature.
+    fn checkProof(s: *const Server, proof: []const u8, without_proof: []const u8, server_signature: *Key, ok: *bool) void {
+        switch (s.opts.hash) {
+            inline else => |h| {
+                const T = Hash.Types(h);
+                const dn = T.H.digest_length;
+                var client_signature: [dn]u8 = undefined;
+                defer std.crypto.secureZero(u8, &client_signature);
+                var client_key: [dn]u8 = undefined;
+                defer std.crypto.secureZero(u8, &client_key);
+                var stored: [dn]u8 = undefined;
+                defer std.crypto.secureZero(u8, &stored);
+                const bare = s.first_bare_buf[0..s.first_bare_len];
+                const first = s.server_first_buf[0..s.server_first_len];
+                authMac(T.Mac, &client_signature, s.creds.stored_key[0..dn], bare, first, without_proof);
+                for (&client_key, proof, client_signature) |*k, p, sig| k.* = p ^ sig;
+                T.H.hash(&client_key, &stored, .{});
+                ok.* = std.crypto.timing_safe.eql([dn]u8, stored, s.creds.stored_key[0..dn].*);
+                authMac(T.Mac, server_signature[0..dn], s.creds.server_key[0..dn], bare, first, without_proof);
+            },
+        }
     }
 
     fn fail(s: *Server, why: ServerError, out: []u8) Error!ServerOutcome {
@@ -863,13 +884,15 @@ pub fn tlsServerEndPoint(cert_der: []const u8, out: *[max_cb_data_len]u8) EndPoi
     const id = cert_der[oid.start..oid.end];
     const rsa = "\x2a\x86\x48\x86\xf7\x0d\x01\x01";
     const ecdsa = "\x2a\x86\x48\xce\x3d\x04";
+    // dsa-with-sha224 / -sha256 (2.16.840.1.101.3.4.3.1 / .2, RFC 5758 §3.1).
+    const dsa_sha2 = "\x60\x86\x48\x01\x65\x03\x04\x03";
     const EpHash = enum { sha224, sha256, sha384, sha512 };
     const hash: EpHash = if (std.mem.eql(u8, id, rsa ++ "\x04") or std.mem.eql(u8, id, rsa ++ "\x05") or
         std.mem.eql(u8, id, ecdsa ++ "\x01") or std.mem.eql(u8, id, "\x2a\x86\x48\xce\x38\x04\x03"))
         .sha256 // md5/sha1 with RSA, ecdsa-with-SHA1, dsa-with-SHA1
-    else if (std.mem.eql(u8, id, rsa ++ "\x0e") or std.mem.eql(u8, id, ecdsa ++ "\x03\x01"))
+    else if (std.mem.eql(u8, id, rsa ++ "\x0e") or std.mem.eql(u8, id, ecdsa ++ "\x03\x01") or std.mem.eql(u8, id, dsa_sha2 ++ "\x01"))
         .sha224
-    else if (std.mem.eql(u8, id, rsa ++ "\x0b") or std.mem.eql(u8, id, ecdsa ++ "\x03\x02"))
+    else if (std.mem.eql(u8, id, rsa ++ "\x0b") or std.mem.eql(u8, id, ecdsa ++ "\x03\x02") or std.mem.eql(u8, id, dsa_sha2 ++ "\x02"))
         .sha256
     else if (std.mem.eql(u8, id, rsa ++ "\x0c") or std.mem.eql(u8, id, ecdsa ++ "\x03\x03"))
         .sha384
@@ -966,6 +989,8 @@ fn authMac(comptime Mac: type, out: *[Mac.mac_length]u8, key: []const u8, bare: 
     m.update(",");
     m.update(final_without_proof);
     m.final(out);
+    // The context holds the key's inner and outer pads.
+    std.crypto.secureZero(u8, std.mem.asBytes(&m));
 }
 
 fn padKey(k: []const u8) [max_key_len]u8 {

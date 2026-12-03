@@ -143,4 +143,5 @@ test {
     _ = simple;
     _ = oauth;
     _ = @import("fuzz_test.zig");
+    _ = @import("stackprobe_test.zig");
 }

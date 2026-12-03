@@ -96,6 +96,8 @@ pub const oauthbearer = struct {
     pub const Initial = struct {
         /// GS2 `a=`, still escaped (`=2C`, `=3D`); empty for none.
         authzid: []const u8,
+        /// `host=` and `port=` as sent; each at most once (a second one is
+        /// `MalformedMessage`, as a second `auth=` is).
         host: ?[]const u8 = null,
         port: ?[]const u8 = null,
         /// The token after `Bearer ` (the scheme read case-insensitively), or
@@ -133,8 +135,11 @@ pub const oauthbearer = struct {
                 checkToken(t) catch return error.MalformedMessage;
                 r.token = t;
             } else if (std.mem.eql(u8, key, "host")) {
+                // Twice is ambiguous, as for `auth`: refused, not last-wins.
+                if (r.host != null) return error.MalformedMessage;
                 r.host = value;
             } else if (std.mem.eql(u8, key, "port")) {
+                if (r.port != null) return error.MalformedMessage;
                 r.port = value;
             }
         }
@@ -313,6 +318,22 @@ test "OAUTHBEARER: a message too short to hold its separators is malformed, not 
     // opening separator and ends with the closing pair.
     for ([_][]const u8{ "n,,\x01\x01", "n,,\x01", "n,,", "y,a=u,\x01\x01", "n,,\x01\x01\x01" }) |m|
         try testing.expectError(error.MalformedMessage, oauthbearer.parse(m));
+}
+
+test "OAUTHBEARER: host, port and auth each at most once" {
+    for ([_][]const u8{
+        "n,,\x01host=a\x01host=b\x01auth=Bearer t\x01\x01",
+        "n,,\x01port=1\x01port=2\x01auth=Bearer t\x01\x01",
+        "n,,\x01auth=Bearer t\x01auth=Bearer u\x01\x01",
+    }) |m| try testing.expectError(error.MalformedMessage, oauthbearer.parse(m));
+    const one = try oauthbearer.parse("n,,\x01host=a\x01port=1\x01auth=Bearer t\x01\x01");
+    try testing.expectEqualStrings("a", one.host.?);
+    try testing.expectEqualStrings("1", one.port.?);
+}
+
+test "OAUTHBEARER error result: an empty or non-object text is not an error result" {
+    for ([_][]const u8{ "", " ", "[]", "\"x\"", "{" }) |m|
+        try testing.expectError(error.InvalidErrorResult, oauthbearer.parseErrorResult(testing.allocator, m));
 }
 
 test "OAUTHBEARER: the server reads what the client writes" {

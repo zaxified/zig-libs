@@ -2,8 +2,9 @@
 
 //! The one-message mechanisms: PLAIN (RFC 4616), LOGIN (no RFC; the
 //! draft-murchison-sasl-login form servers use), EXTERNAL (RFC 4422 App. A)
-//! and ANONYMOUS (RFC 4505). Each gives the client's response and reads it on
-//! the server's side. Messages are raw; a protocol that base64-encodes them
+//! and ANONYMOUS (RFC 4505). Each gives the client's response; PLAIN, EXTERNAL
+//! and ANONYMOUS also read it on the server's side (LOGIN is client-only: its
+//! server side is two prompts and two answers, the protocol's own). Messages are raw; a protocol that base64-encodes them
 //! (SMTP, IMAP) does that itself.
 //!
 //! PLAIN and LOGIN carry the password in the clear: only over a channel that

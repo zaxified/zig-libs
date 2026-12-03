@@ -162,10 +162,10 @@ test "channel binding: the flag must agree with the mechanism and with the chann
         .{ .first = "p=tls-server-end-point,,n=u,r=x", .opts = .{ .nonce = "s", .channel_binding = cb }, .err = error.ChannelBindingMismatch },
         // "y" (I could bind, the server cannot) while this server offered -PLUS: a downgrade.
         .{ .first = "y,,n=u,r=x", .opts = .{ .nonce = "s", .channel_binding = cb, .offered_plus = true }, .err = error.ChannelBindingDowngrade },
-        // A type this channel does not give, an unknown type, no channel at all.
+        // A type this channel does not give, an unknown type (no channel at
+        // all is refused by `Server.init`, below).
         .{ .first = "p=tls-exporter,,n=u,r=x", .opts = .{ .nonce = "s", .plus = true, .channel_binding = cb }, .err = error.UnsupportedChannelBindingType },
         .{ .first = "p=tls-bogus,,n=u,r=x", .opts = .{ .nonce = "s", .plus = true, .channel_binding = cb }, .err = error.UnsupportedChannelBindingType },
-        .{ .first = "p=tls-server-end-point,,n=u,r=x", .opts = .{ .nonce = "s", .plus = true }, .err = error.UnsupportedChannelBindingType },
         // Malformed GS2 headers and bare messages.
         .{ .first = "q,,n=u,r=x", .opts = .{ .nonce = "s" }, .err = error.MalformedMessage },
         .{ .first = "n,b=x,n=u,r=x", .opts = .{ .nonce = "s" }, .err = error.MalformedMessage },
@@ -181,11 +181,13 @@ test "channel binding: the flag must agree with the mechanism and with the chann
         // And the server is done with that exchange.
         try testing.expectError(error.InvalidState, s.readClientFirst("n,,n=u,r=x"));
     }
-    // "y" where the server offered no -PLUS, or has no channel: fine.
+    // "y" where the server offered no -PLUS: fine.
     var s = try Server.init(.{ .nonce = "s", .channel_binding = cb });
     _ = try s.readClientFirst("y,,n=u,r=x");
-    var t = try Server.init(.{ .nonce = "s", .offered_plus = true });
-    _ = try t.readClientFirst("y,,n=u,r=x");
+    // Offering or running -PLUS with no channel data is refused at set-up
+    // (it would leave a "y" from a downgraded client unnoticed).
+    try testing.expectError(error.InvalidArgument, Server.init(.{ .nonce = "s", .offered_plus = true }));
+    try testing.expectError(error.InvalidArgument, Server.init(.{ .nonce = "s", .plus = true }));
     // Extensions after the nonce are ignored.
     var e = try Server.init(.{ .nonce = "s" });
     _ = try e.readClientFirst("n,,n=u,r=x,x=1");
@@ -493,6 +495,22 @@ test "tlsServerEndPoint: RSASSA-PSS hashes with the hash in its parameters" {
     patched[first + sha384_oid.len - 1] = 0x7f;
     patched[second + sha384_oid.len - 1] = 0x7f;
     try testing.expectError(error.UnsupportedSignatureAlgorithm, tlsServerEndPoint(patched[0..der.len], &out));
+}
+
+test "tlsServerEndPoint: DSA with SHA-224 / SHA-256 hashes with that hash; Ed25519 has no binding" {
+    var out: [max_cb]u8 = undefined;
+    // Certificate { tbs: SEQUENCE {}, AlgorithmIdentifier { oid }, BIT STRING }.
+    const dsa_sha224 = "\x30\x12\x30\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x01\x03\x01\x00";
+    const dsa_sha256 = "\x30\x12\x30\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x02\x03\x01\x00";
+    var want224: [28]u8 = undefined;
+    std.crypto.hash.sha2.Sha224.hash(dsa_sha224, &want224, .{});
+    try testing.expectEqualSlices(u8, &want224, try tlsServerEndPoint(dsa_sha224, &out));
+    var want256: [32]u8 = undefined;
+    Sha256.hash(dsa_sha256, &want256, .{});
+    try testing.expectEqualSlices(u8, &want256, try tlsServerEndPoint(dsa_sha256, &out));
+    // Ed25519 (1.3.101.112) names no hash: RFC 5929 §4.1 leaves it undefined.
+    const ed25519 = "\x30\x0c\x30\x00\x30\x05\x06\x03\x2b\x65\x70\x03\x01\x00";
+    try testing.expectError(error.UnsupportedSignatureAlgorithm, tlsServerEndPoint(ed25519, &out));
 }
 
 test "tlsServerEndPoint: a real ECDSA certificate; truncations and junk never panic" {
