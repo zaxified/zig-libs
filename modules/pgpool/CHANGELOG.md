@@ -5,6 +5,17 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-03** — Second review round fixes, with tests:
+  - `deinit` waits for a `maintain`, `run` or `warm` in progress (each could still touch the
+    pool after it was freed); after `close` they return at once.
+  - A connect in progress when `reset` is called belongs to the old generation: it is closed
+    when it comes back.
+  - A connection released after `close` is closed without `recycle`.
+  - A stale connection granted to a waiter is not replaced by a new connect once the pool is
+    closed (`error.PoolClosed`); a canceled grant made before a `reset` is closed, not parked.
+  - `maintain` does not back off on a connect canceled with its task.
+  - A keepalive ping keeps the idle order of use.
+
 - **2026-12-03** — Panic sweep fixes and the Scope survey's gaps (pgxpool parity), with tests:
   - **Behaviour change:** a negative duration in `Options` is refused (`InvalidOptions`), and
     every duration (options, `AcquireOptions.timeout`, `run`'s interval) is capped at the new

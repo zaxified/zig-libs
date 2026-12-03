@@ -29,6 +29,9 @@ pub const Fake = struct {
     refuse: bool = false,
     /// `ping` fails with `error.Canceled` (the acquiring task canceled).
     cancel_ping: bool = false,
+    /// `connect` fails with `error.Canceled`.
+    cancel_connect: bool = false,
+    recycles: std.atomic.Value(u32) = .init(0),
     /// Runs inside `connect`, after the connection is made: something the
     /// pool does meanwhile on another task.
     during_connect: ?*const fn (ctx: ?*anyopaque) void = null,
@@ -36,11 +39,12 @@ pub const Fake = struct {
     deinits: ?*u32 = null,
 
     pub const Conn = *FakeConn;
-    pub const ConnectError = Allocator.Error || error{ConnectionFailed};
+    pub const ConnectError = Allocator.Error || Io.Cancelable || error{ConnectionFailed};
 
     pub fn connect(f: *Fake, io: Io) ConnectError!*FakeConn {
         _ = io;
         _ = f.connects.fetchAdd(1, .monotonic);
+        if (f.cancel_connect) return error.Canceled;
         if (f.fail.load(.monotonic)) return error.ConnectionFailed;
         const c = try f.gpa.create(FakeConn);
         c.* = .{ .id = f.next_id.fetchAdd(1, .monotonic) };
@@ -67,7 +71,7 @@ pub const Fake = struct {
     }
 
     pub fn recycle(f: *Fake, c: *FakeConn) bool {
-        _ = f;
+        _ = f.recycles.fetchAdd(1, .monotonic);
         return !c.dirty;
     }
 
@@ -896,7 +900,9 @@ test "reset: idle connections closed now, those on loan when released; a connect
     try testing.expectEqual(@as(u64, 2), s.closed_reset);
     try testing.expectEqual(@as(u32, 0), s.total);
     try testing.expectEqual(@as(u32, 0), p.manager.open.load(.monotonic));
-    // A reset while a connect is in progress: that connection is new enough.
+    // A reset while a connect is in progress: that connection may carry what
+    // the reset is about (old credentials, the old primary), so it is closed
+    // when it comes back.
     p.manager.during_connect = struct {
         fn f(ctx: ?*anyopaque) void {
             const q: *P = @ptrCast(@alignCast(ctx.?));
@@ -906,11 +912,16 @@ test "reset: idle connections closed now, those on loan when released; a connect
     p.manager.ctx = p;
     const c = try p.acquire(.{});
     p.manager.during_connect = null;
+    const old_id = c.conn.id;
     c.release();
+    try testing.expectEqual(@as(u64, 3), p.stats().closed_reset);
     const d = try p.acquire(.{});
-    try testing.expectEqual(c.conn.id, d.conn.id);
+    try testing.expect(d.conn.id != old_id);
     d.release();
-    try testing.expectEqual(@as(u64, 2), p.stats().closed_reset);
+    const e = try p.acquire(.{});
+    try testing.expectEqual(d.conn.id, e.conn.id); // of the current generation: kept
+    e.release();
+    try testing.expectEqual(@as(u64, 3), p.stats().closed_reset);
     p.close();
     p.reset(); // closed: nothing to do
 }
@@ -1075,4 +1086,79 @@ test "the pool empty for a moment is not drained: deinit still waits for a later
     const b = try p.acquire(.{});
     try testing.expect(!p.drained.isSet());
     b.release();
+}
+
+test "a canceled ping leaves the connection unconfirmed: the next acquire pings it again" {
+    const io = testing.io;
+    var o = with(quiet, "max_size", 1);
+    o.ping_after_idle = .fromSeconds(1);
+    const p = try TP.init(testing.allocator, io, timed(), o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    a.release();
+    p.manager.t += 2 * s_ns;
+    p.manager.fake.cancel_ping = true;
+    try testing.expectError(error.Canceled, p.acquire(.{}));
+    p.manager.fake.cancel_ping = false;
+    const b = try p.acquire(.{});
+    try testing.expectEqual(@as(u32, 2), p.manager.fake.pings.load(.monotonic));
+    b.release();
+}
+
+test "a release after close closes the connection without recycling it" {
+    const io = testing.io;
+    const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, with(quiet, "max_size", 1));
+    const a = try p.acquire(.{});
+    p.close();
+    a.release();
+    try testing.expectEqual(@as(u32, 0), p.manager.recycles.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), p.manager.open.load(.monotonic));
+    p.deinit();
+}
+
+test "maintain: a connect canceled with its task is no server failure: no backoff" {
+    const io = testing.io;
+    const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, with(quiet, "min_size", 1));
+    defer p.deinit();
+    p.manager.cancel_connect = true;
+    try testing.expect(!p.maintain());
+    try testing.expect(p.retry_at == null);
+    p.manager.cancel_connect = false;
+    try testing.expect(p.maintain());
+}
+
+test "keepalive keeps the idle order of use: the most recently released is still taken first" {
+    const io = testing.io;
+    var o = with(quiet, "max_size", 3);
+    o.keepalive = .fromSeconds(10);
+    const p = try TP.init(testing.allocator, io, timed(), o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    const b = try p.acquire(.{});
+    const c = try p.acquire(.{});
+    a.release();
+    p.manager.t += 1;
+    b.release();
+    p.manager.t += 1;
+    c.release();
+    const last = c.conn.id;
+    p.manager.t += 11 * s_ns;
+    try testing.expect(p.maintain());
+    try testing.expectEqual(@as(u32, 3), p.manager.fake.pings.load(.monotonic));
+    const d = try p.acquire(.{});
+    try testing.expectEqual(last, d.conn.id);
+    d.release();
+}
+
+test "deinit while run is between passes: it waits for run to leave, then frees" {
+    const io = testing.io;
+    const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, with(with(quiet, "max_size", 2), "min_size", 1));
+    var task = try io.concurrent(P.run, .{ p, Io.Duration.fromMilliseconds(5) });
+    try waitFor(io, p, struct {
+        fn f(s: pool.Stats) bool {
+            return s.total == 1;
+        }
+    }.f);
+    p.deinit(); // run is still registered: deinit waits for it
+    try task.await(io);
 }

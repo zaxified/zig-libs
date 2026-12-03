@@ -70,10 +70,13 @@ Two layers:
   `Verified` recycling exists for it). With `keepalive` set, `maintain` also pings idle
   connections not known alive for that long (HikariCP's `keepaliveTime`), so a dead one is found
   before an acquire meets it, and a firewall that drops quiet connections sees traffic. A
-  connection is known alive from its connect, its release, or a successful keepalive ping.
+  connection is known alive from its connect, its release, or a successful keepalive ping. A
+  keepalive ping does not reorder the idle list: the most recently released connection is still
+  the next one handed out.
 - **Reset, detach, warm.** `reset` closes every idle connection now and every borrowed one when it
   comes back (a generation number per connection; pgxpool's `Reset`), for a failover or a
-  credential change. `Pooled.detach` hands the connection to the caller and frees its slot
+  credential change. A connect in progress at the reset counts as older: it may have reached the
+  old primary or used the old credentials, so it is closed when it comes back. `Pooled.detach` hands the connection to the caller and frees its slot
   (pgxpool's `Hijack`): a session for LISTEN or a long COPY outside the pool's limits. `warm`
   connects `min_size` now and returns the first failure, so a service can refuse to start
   without its database (HikariCP's `initializationFailTimeout`).
@@ -120,7 +123,9 @@ Two layers:
   are allocated by `init`, so a connect or a release never allocates, and a `Pooled` stays valid
   memory until `deinit`: a second release of the same loan is caught (a checked panic, in every
   build mode) instead of corrupting the pool. `deinit` closes the pool and waits until every
-  borrowed connection is back and every waiter `close` failed has returned (pgxpool's `Close`).
+  borrowed connection is back, every waiter `close` failed has returned, and any `maintain`,
+  `run` or `warm` in progress has left (pgxpool's `Close`). A connection released after `close`
+  is closed without `recycle` (no rollback round trip for a pool that is going away).
 - **Maintenance is the caller's task.** `maintain` is one pass. `run(interval)` loops it until
   `close`, for the caller to start with `io.concurrent`. Without either, limits are applied on
   acquire and release only, and `min_size` is not kept.
@@ -224,4 +229,11 @@ waiters and a backoff. No speed is claimed.
   after `close` with a cancellation put a connection into the closed pool's idle list (leak,
   `deinit` hang). Also fixed: a canceled ping read as a dead connection, a stale granted
   connection lost its queue place, and `maintain` backed off on `PoolClosed`.
+- Second independent review 2026-12-03 (Sonnet, read-only), of the panic-sweep and parity
+  commit, fixed with tests: `deinit` could free the pool under a `maintain`/`run`/`warm` in
+  progress (they now register with the pool); a connect in progress at `reset` came back as
+  current; a release after `close` still ran the rollback; a stale granted connection after
+  `close` connected anew for a closed pool; a canceled grant made before a `reset` was parked
+  idle; a canceled connect in `maintain` started the backoff; a keepalive ping moved the
+  connection to the wrong end of the idle list.
 - A per-acquire hook for borrowers' metadata.

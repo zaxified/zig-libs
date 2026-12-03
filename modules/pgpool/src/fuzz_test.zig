@@ -311,7 +311,8 @@ fn fuzzOps(comptime S: type, src: *S, gpa: Allocator) !void {
                 if (!m.closed) if (p.keepalive) |k| for (p.idle[0..p.idle_len]) |c| {
                     if (c.checked.nanoseconds < t - k.nanoseconds) return fail("idle past keepalive, unpinged", .{});
                 };
-                if (p.leak_threshold) |lt| for (m.held.items) |c| {
+                // A closed pool is not maintained any more (`run` has stopped too).
+                if (!m.closed) if (p.leak_threshold) |lt| for (m.held.items) |c| {
                     if (t - c.lent_at.nanoseconds >= lt.nanoseconds and !c.leak_counted) return fail("a leak not counted", .{});
                 };
             },
