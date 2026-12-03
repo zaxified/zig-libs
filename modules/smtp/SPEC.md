@@ -6,7 +6,7 @@
 
 **Scope:** core — lettre 0.11 (Rust) as reference client; Go `net/smtp` / go-smtp as baseline (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-17 · mutation 2026-11-20 (819/846, 26 eq) · src 9da6e756e8ecf4d9
+**Audit:** review 2026-09-17 · mutation 2026-12-03 (915/944, 28 eq) · src 2a01029f0bef901d
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget clean, SMTP_FUZZ `smtp-client`: a whole conversation — plain, STARTTLS + AUTH with TLS required, STARTTLS stripped, opportunistic without TLS — with one server reply damaged / dropped / re-coded / garbage / doubled; the per-parser harnesses are unchanged) · ct 2026-10-10 (ctgrind: AUTH PLAIN/LOGIN password; 312 -> 6 in-file after the b64ct + masked credential-check fix, the 6 = one validity verdict per call; 2026-12-03 3 with the PLAIN message from `sasl`: SMTP's NUL/CR/LF verdict, `sasl`'s NUL verdict, LOGIN's)
 **Performance:** not measured
@@ -375,6 +375,12 @@ masked credential check); the residual in-file contexts are one validity verdict
   at the ceiling and one past it, the quoted-string and address-literal grammar at its edges, the folding,
   quoted-printable and dot-stuffing column arithmetic, the encoded-word budget, and white-box assertions that
   every transaction outcome leaves the `Session` idle (`.ready`, `.emit`, no envelope, no pending error).
+- **Delta mutation 2026-12-03** (the move onto `sasl`: `auth.zig`'s glue — `encodeRaw`, the length
+  helpers, `checkCredential`, the error maps, the SCRAM client wiring): 98 mutants, 86 killed by the
+  suite; tests for NUL/CR/LF in every credential path, tab trimming of a challenge, a LOGIN keyword
+  at an odd offset and the SCRAM length helpers killed 10; 2 equivalent (base64 of 31 and 32 octets
+  is 44 characters either way; `sasl`'s client deinit only wipes memory `self.* = undefined`
+  overwrites). 96/98.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 
 ## Provenance

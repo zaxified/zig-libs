@@ -483,3 +483,34 @@ test "fuzz driver: TLSCLIENT_FUZZ (chain)" {
 test "fuzz harness: chain, 400 seeds, reaches every outcome" {
     try ChainMark.reach(fuzzChainRng, "tlsclient-chain", 400);
 }
+
+test "mutation 2026-12-03: verifyPathWith takes exactly max_extra_anchors extra anchors, one more is refused" {
+    // An empty bundle: the root comes only through `extra`, so the count is
+    // the only thing that differs between the two calls.
+    const gpa = testing.allocator;
+    var bundle: Certificate.Bundle = .empty;
+    defer bundle.deinit(gpa);
+    var c: Chain = .{};
+    const chain = try c.of(&.{ @embedFile("testdata/leaf.pem"), @embedFile("testdata/inter.pem") });
+    var root_buf: [4096]u8 = undefined;
+    const root = try pemToDer(@embedFile("testdata/root.pem"), &root_buf);
+    var extra: [max_extra_anchors + 1][]const u8 = undefined;
+    for (&extra) |*e| e.* = root;
+    // Exactly the cap: verifies (kills `>=` at line 83).
+    _ = try verifyPathWith(chain, &bundle, extra[0..max_extra_anchors], now, null);
+    // One more: refused, though the root is among them (kills the disabled check at line 83).
+    try testing.expectError(error.TlsCertificateNotVerified, verifyPathWith(chain, &bundle, &extra, now, null));
+}
+
+test "mutation 2026-12-03: verifyPathWith offers every extra anchor, not only the first" {
+    const gpa = testing.allocator;
+    var bundle: Certificate.Bundle = .empty;
+    defer bundle.deinit(gpa);
+    var c: Chain = .{};
+    const chain = try c.of(&.{ @embedFile("testdata/leaf.pem"), @embedFile("testdata/inter.pem") });
+    var root_buf: [4096]u8 = undefined;
+    const root = try pemToDer(@embedFile("testdata/root.pem"), &root_buf);
+    // The first extra anchor is a certificate that ends no path; the root is second.
+    _ = try verifyPathWith(chain, &bundle, &.{ chain[0], root }, now, null);
+    try testing.expectError(error.TlsCertificateNotVerified, verifyPathWith(chain, &bundle, &.{chain[0]}, now, null));
+}

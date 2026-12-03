@@ -1550,6 +1550,15 @@ test "encodeTo: the bytes, type and format encodeAs gives, appended" {
             try w.print("{d}", .{h.n});
         }
     };
+    // A codec of its own in binary: with no type OID it still goes as text.
+    const HookBin = struct {
+        n: u8,
+        pub const pg_oid = oid.int4;
+        pub const pg_binary = true;
+        pub fn pgEncode(h: @This(), w: *Writer, _: u32, f: Format) EncodeError!void {
+            if (f == .binary) try w.writeInt(i32, h.n, .big) else try w.print("{d}", .{h.n});
+        }
+    };
     const big: [300]i64 = @splat(-5);
     var out: Writer.Allocating = .init(a);
     var total: usize = 0;
@@ -1562,7 +1571,8 @@ test "encodeTo: the bytes, type and format encodeAs gives, appended" {
         .{ try numeric.numeric.decodeText(a, "-12345.678"), oid.numeric },                         .{ @as([16]u8, @splat(0x5a)), oid.uuid },
         .{ E.green, oid.text },                                                                    .{ @as([]const i32, &.{ 1, -2, 3 }), oid._int4 },
         .{ @as([]const i32, &.{ 1, 2 }), oid._int8 },                                              .{ @as([]const i64, &big), oid._int8 },
-        .{ Hook{ .n = 42 }, oid.int4 },
+        .{ Hook{ .n = 42 }, oid.int4 },                                                            .{ Hook{ .n = 1 }, 0 },
+        .{ HookBin{ .n = 2 }, oid.int4 },                                                          .{ HookBin{ .n = 3 }, 0 },
     };
     inline for (cases) |c| {
         const want = try encodeAs(a, null, c[0], c[1]);
@@ -1583,9 +1593,8 @@ test "a scalar parameter of its natural type: the direct bytes are the general p
     defer arena.deinit();
     const a = arena.allocator();
     const cases = .{
-        true,                           @as(i16, std.math.minInt(i16)), @as(i32, -7),
-        @as(i64, std.math.maxInt(i64)), @as(f32, -0.0),                 @as(f64, std.math.nan(f64)),
-        @as([16]u8, @splat(0xc3)),
+        true,                           false,          @as(i16, std.math.minInt(i16)), @as(i32, -7),
+        @as(i64, std.math.maxInt(i64)), @as(f32, -0.0), @as(f64, std.math.nan(f64)),    @as([16]u8, @splat(0xc3)),
     };
     inline for (cases) |x| {
         const nat = naturalScalar(@TypeOf(x)).?;
@@ -1626,6 +1635,71 @@ test "the direct array decode leaves the unusual to the general path" {
     try testing.expectError(error.InvalidBinary, column([]const i32, a, null, oid._int4, .binary, try std.mem.concat(a, u8, &.{ ok, "x" })));
     // An element out of an i16 field's range: OutOfRange, as the general path.
     try testing.expectError(error.OutOfRange, column([]const i16, a, null, oid._int4, .binary, (try encodeAs(a, null, @as([]const i32, &.{70000}), oid._int4)).bytes.?));
+}
+
+/// `column(T, …)` over binary `bytes` ends as the general path ends: the
+/// same items or the same error.
+fn expectGeneralOutcome(comptime T: type, a: Allocator, reg: ?*const Registry, t: u32, bytes: []const u8) !void {
+    const direct = column(T, a, reg, t, .binary, bytes);
+    const v = value.decodeIn(a, reg, t, .binary, bytes) catch |e| return testing.expectError(e, direct);
+    const general = asOf(T, a, reg, t, v);
+    if (general) |g| {
+        try testing.expectEqualSlices(std.meta.Elem(T), g, try direct);
+    } else |e| try testing.expectError(e, direct);
+}
+
+test "the direct array decode: malformed headers and items end as the general path ends" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ok = (try encodeAs(a, null, @as([]const i32, &.{ 4, 7 }), oid._int4)).bytes.?;
+    // Item values equal to an item's length word: a stride that skipped the
+    // length words would still read 4s.
+    try expectGeneralOutcome([]const i32, a, null, oid._int4, ok);
+    const short_hdr = ok[0..4];
+    const one_dim_short = ok[0..16];
+    var flags2 = try a.dupe(u8, ok);
+    flags2[7] = 2;
+    var neg_len = try a.dupe(u8, ok);
+    @memcpy(neg_len[12..16], "\xff\xff\xff\xff");
+    var high_lower = try a.dupe(u8, ok);
+    @memcpy(high_lower[16..20], "\x7f\xff\xff\xff");
+    // The total is right but the first item says 5 bytes, the second 3.
+    var item_len = try a.dupe(u8, ok);
+    item_len[23] = 5;
+    item_len[31] = 3;
+    for ([_][]const u8{ short_hdr, one_dim_short, flags2, neg_len, high_lower, item_len }) |b| {
+        try expectGeneralOutcome([]const i32, a, null, oid._int4, b);
+        try testing.expect(std.meta.isError(column([]const i32, a, null, oid._int4, .binary, b)));
+    }
+    // An element type the target cannot take (int4 into bool): refused as
+    // the general path refuses it.
+    try expectGeneralOutcome([]const bool, a, null, oid._int4, ok);
+}
+
+test "the direct array paths step aside for a registry type under a built-in OID" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ints = (try encodeAs(a, null, @as([]const i32, &.{ 1, 2 }), oid._int4)).bytes.?;
+    const one = (try encodeAs(a, null, @as(i32, 1), oid.int4)).bytes.?;
+    // The element type shadowed, then the array type itself.
+    for ([_]u32{ oid.int4, oid._int4 }) |shadowed| {
+        var reg: Registry = .init(testing.allocator);
+        defer reg.deinit();
+        try reg.add(.{ .oid = shadowed, .name = "shadow", .kind = .{ .composite = &.{.{ .name = "m", .type = oid.text }} } });
+        try expectGeneralOutcome([]const i32, a, &reg, oid._int4, ints);
+        try testing.expect(std.meta.isError(column([]const i32, a, &reg, oid._int4, .binary, ints)));
+        // Encoding: the array type's own entry decides (a composite is not an
+        // array: refused); a Zig integer under a shadowed element or scalar OID
+        // goes by the Zig type, on either path.
+        if (shadowed == oid._int4) {
+            try testing.expectError(error.TypeMismatch, encodeAs(a, &reg, @as([]const i32, &.{ 1, 2 }), oid._int4));
+        } else {
+            try testing.expectEqualSlices(u8, ints, (try encodeAs(a, &reg, @as([]const i32, &.{ 1, 2 }), oid._int4)).bytes.?);
+            try testing.expectEqualSlices(u8, one, (try encodeAs(a, &reg, @as(i32, 1), oid.int4)).bytes.?);
+        }
+    }
 }
 
 test "bindFor: H1 a string for a bytea parameter goes as raw binary" {

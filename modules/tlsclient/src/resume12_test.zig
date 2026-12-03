@@ -1039,3 +1039,112 @@ test "a ServerHello split across two records is joined (std lost the first part)
         try testing.expectEqual(error.TlsUnexpectedMessage, r.err.?);
     }
 }
+
+// ── mutation 2026-12-03: Options.anchors at every verification site ────────
+
+/// `run` under `.bundle` verification with `Options.anchors` (the fixture
+/// host, `good_host`), and a bundle `bundle`.
+fn runAnchored(server: []const u8, cache: ?*Client.SessionCache, bundle: *std.crypto.Certificate.Bundle, anchors: []const []const u8) Result {
+    return runAnchoredInfo(server, cache, bundle, anchors, true);
+}
+
+/// `runAnchored`, with `Options.connection_info` set or not (the chain is
+/// verified on two paths: one keeps the path for the info, one does not).
+fn runAnchoredInfo(server: []const u8, cache: ?*Client.SessionCache, bundle: *std.crypto.Certificate.Bundle, anchors: []const []const u8, with_info: bool) Result {
+    @memcpy(in_buf[0..server.len], server);
+    var reader = Reader.fixed(&in_buf);
+    reader.end = server.len;
+    var fw = Writer.fixed(&out_buf);
+    info = .init(&info_storage);
+    const e = entropy();
+    var lock: std.Io.RwLock = .init;
+    const opts: Client.Options = .{
+        .host = .{ .explicit = good_host },
+        .ca = .{ .bundle = .{ .gpa = testing.allocator, .io = testing.io, .lock = &lock, .bundle = bundle } },
+        .anchors = anchors,
+        .write_buffer = &write_buf,
+        .read_buffer = &read_buf,
+        .entropy = &e,
+        .realtime_now = .{ .nanoseconds = now_fixture * std.time.ns_per_s },
+        .connection_info = if (with_info) &info else null,
+        .min_version = .tls_1_2,
+        .session_cache = cache,
+    };
+    var err: ?anyerror = null;
+    Client.initInto(&sink, &reader, &fw, opts) catch |x| {
+        err = x;
+    };
+    return .{ .err = err, .out = fw.buffered() };
+}
+
+test "mutation 2026-12-03: Options.anchors judge the server's chain in a full TLS 1.2 handshake (an empty bundle, the root as an anchor)" {
+    try fullHandshakeAnchored(true);
+    try fullHandshakeAnchored(false);
+}
+
+fn fullHandshakeAnchored(with_info: bool) !void {
+    const gpa = testing.allocator;
+    var none = try rootBundle(gpa, false);
+    defer none.deinit(gpa);
+    var b_root: [4096]u8 = undefined;
+    var b_leaf: [4096]u8 = undefined;
+    var b_inter: [4096]u8 = undefined;
+    const root = try pemToDer(@embedFile("testdata/root.pem"), &b_root);
+    const leaf = try pemToDer(@embedFile("testdata/leaf.pem"), &b_leaf);
+    const inter = try pemToDer(@embedFile("testdata/inter.pem"), &b_inter);
+    // ServerHello, then a Certificate message (leaf, intermediate).
+    var th: Sha256 = undefined;
+    var sh_buf: [1024]u8 = undefined;
+    const sh = buildServer(&sh_buf, "", .{ .echo = false, .ticket_ext = false, .ticket = null, .finish = false }, &th);
+    var body: [8192]u8 = undefined;
+    var bw = Writer.fixed(&body);
+    bw.writeInt(u24, @intCast(3 + leaf.len + 3 + inter.len), .big) catch unreachable;
+    for ([_][]const u8{ leaf, inter }) |der| {
+        bw.writeInt(u24, @intCast(der.len), .big) catch unreachable;
+        bw.writeAll(der) catch unreachable;
+    }
+    var msg_buf: [8192]u8 = undefined;
+    var mw = Writer.fixed(&msg_buf);
+    const cert_msg = putHs(&mw, .certificate, bw.buffered());
+    var all: [8192 + 1024]u8 = undefined;
+    var aw = Writer.fixed(&all);
+    aw.writeAll(sh) catch unreachable;
+    putPlainRecord(&aw, .handshake, cert_msg);
+    // The anchor passes the chain; the next message is missing.
+    const ok = runAnchoredInfo(aw.buffered(), null, &none, &.{root}, with_info);
+    try testing.expectEqual(error.TlsConnectionTruncated, ok.err.?);
+    // No anchor, no root: the chain is refused.
+    const bad = runAnchoredInfo(aw.buffered(), null, &none, &.{}, with_info);
+    try testing.expectEqual(error.TlsCertificateNotVerified, bad.err.?);
+}
+
+test "mutation 2026-12-03: Options.anchors are trusted when a stored chain is re-checked at offer time and on a resumption" {
+    const gpa = testing.allocator;
+    var none = try rootBundle(gpa, false);
+    defer none.deinit(gpa);
+    var b_root: [4096]u8 = undefined;
+    const root = try pemToDer(@embedFile("testdata/root.pem"), &b_root);
+    var storage: [2]Client.ClientSession = undefined;
+    var cache = newCache(&storage);
+    defer cache.deinit();
+    // Offer time (`storedChainValid`): the ticket goes out under the anchor, not without it.
+    _ = prime(&cache, .{ .real_chain = true });
+    const r1 = runAnchored("", &cache, &none, &.{root});
+    try testing.expectEqual(error.TlsConnectionTruncated, r1.err.?);
+    var ch_buf: [2048]u8 = undefined;
+    const ch_len = std.mem.readInt(u16, r1.out[3..5], .big);
+    @memcpy(ch_buf[0..ch_len], r1.out[5..][0..ch_len]);
+    const ch = ch_buf[0..ch_len];
+    try testing.expectEqualStrings("OLD-TICKET", findExt(ch, hello.ext_session_ticket).?);
+    _ = prime(&cache, .{ .real_chain = true });
+    const r2 = runAnchored("", &cache, &none, &.{});
+    try testing.expectEqual(@as(usize, 0), findExt(r2.out[5..], hello.ext_session_ticket).?.len);
+    // The resumption itself (`copyKeptChainVerified`): the kept chain is verified again, with the anchor.
+    _ = prime(&cache, .{ .real_chain = true });
+    var th: Sha256 = undefined;
+    const server = buildServer(&srv_buf, ch, .{}, &th);
+    const r3 = runAnchored(server, &cache, &none, &.{root});
+    try testing.expect(r3.err == null);
+    try testing.expect(info.did_resume);
+    try expectClientFinished(r3.out, ch.len, &th);
+}

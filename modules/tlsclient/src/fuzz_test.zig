@@ -1803,3 +1803,68 @@ test "mutation 2026-11-28: a message started at the end of the cleartext ServerH
     const n = try buildFlight13(&flight, "", tm.th0, sh_plus[0 .. sh.len + 4], srv_sk_ech, echClientX25519(), .{ .ccs_after_sh = 0 });
     try testing.expectEqual(@as(?anyerror, error.TlsUnexpectedMessage), runClient(flight[0..n], null).init_err);
 }
+
+// ── mutation 2026-12-03: Options.signature_algorithms judges the server's signature ──
+
+/// `runClient` with the client's `signature_algorithms` set to `sigs`. The
+/// ClientHello differs from the template's, so a TLS 1.3 flight for it is
+/// built over this hello (`flightForSigs`).
+fn runClientSigs(input: []const u8, out_copy: ?*Writer, sigs: []const tls.SignatureScheme) Outcome {
+    @memcpy(in_buf[0..input.len], input);
+    var reader = Reader.fixed(&in_buf);
+    reader.end = input.len;
+    var dw: Writer.Discarding = .init(&out_buf);
+    var fw = Writer.fixed(&big_out);
+    const w: *Writer = if (out_copy != null) &fw else &dw.writer;
+    info = .init(&info_storage);
+    const opts: Client.Options = .{
+        .host = .no_verification,
+        .ca = .no_verification,
+        .write_buffer = &write_buf,
+        .read_buffer = &read_buf,
+        .entropy = &tm.entropy,
+        .realtime_now = .{ .nanoseconds = 0 },
+        .connection_info = &info,
+        .client_auth_select = .{ .select = selectNone },
+        .signature_algorithms = sigs,
+    };
+    var o: Outcome = .{};
+    if (Client.initInto(&sink, &reader, w, opts)) |_| {
+        if (sink.reader.discardRemaining()) |n| o.app_octets = n else |e| o.read_err = e;
+    } else |e| o.init_err = e;
+    o.written = if (out_copy != null) fw.end else dw.fullCount();
+    if (out_copy) |c| c.* = fw;
+    return o;
+}
+
+/// The template's TLS 1.3 server flight, rebuilt over the ClientHello a client
+/// with `sigs` writes.
+fn flightForSigs(out: []u8, sigs: []const tls.SignatureScheme) !usize {
+    var hello_copy: Writer = undefined;
+    const e = runClientSigs("", &hello_copy, sigs);
+    try testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), e.init_err);
+    var th0 = Sha256.init(.{});
+    th0.update(hello_copy.buffered()[tls.record_header_len..]);
+    const client_x25519 = X25519.KeyPair.generateDeterministic(tm.entropy[208..240].*);
+    return buildFlight13(out, "", th0, tm.server_hello[0..tm.server_hello_len], @splat(0x5c), client_x25519.public_key, .{});
+}
+
+test "mutation 2026-12-03: signature_algorithms is the policy for a TLS 1.2 ServerKeyExchange signature and a TLS 1.3 CertificateVerify" {
+    try ensureTemplates();
+    scratchRecords();
+    defer restoreRecords();
+    const p256_only: []const tls.SignatureScheme = &.{.ecdsa_secp256r1_sha256};
+    const ed_only: []const tls.SignatureScheme = &.{.ed25519};
+    // TLS 1.2 (the template's ServerKeyExchange is signed ecdsa_secp256r1_sha256): offered, it goes
+    // on to the missing ServerHelloDone; not offered, it is the signature scheme that is refused.
+    try testing.expectEqual(@as(?anyerror, error.TlsConnectionTruncated), runClientSigs(tm.f12[0..tm.f12_len], null, p256_only).init_err);
+    try testing.expectEqual(@as(?anyerror, error.TlsBadSignatureScheme), runClientSigs(tm.f12[0..tm.f12_len], null, ed_only).init_err);
+    // TLS 1.3 (CertificateVerify signed ecdsa_secp256r1_sha256), over the hello each client wrote.
+    var flight: [8192]u8 = undefined;
+    var n = try flightForSigs(&flight, p256_only);
+    const ok = runClientSigs(flight[0..n], null, p256_only);
+    try testing.expectEqual(@as(?anyerror, null), ok.init_err);
+    try testing.expectEqual(@as(u64, 8), ok.app_octets);
+    n = try flightForSigs(&flight, ed_only);
+    try testing.expectEqual(@as(?anyerror, error.TlsBadSignatureScheme), runClientSigs(flight[0..n], null, ed_only).init_err);
+}

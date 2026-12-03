@@ -5517,3 +5517,97 @@ test "standalone ML-KEM-1024 (2026-12-03): the share is the encapsulation key, t
     try std.testing.expect(mem.findScalar(tls.NamedGroup, &default_groups, mlkem1024) == null);
     try checkGroups(&.{mlkem1024}, &.{mlkem1024});
 }
+
+test "mutation 2026-12-03: an ML-DSA client key names its own scheme, signs it in TLS 1.3 only, and signs nothing else" {
+    var prng = std.Random.DefaultPrng.init(7);
+    const names = .{ "mldsa44", "mldsa65", "mldsa87" };
+    const schemes = [3]tls.SignatureScheme{ hello.mldsa44, hello.mldsa65, hello.mldsa87 };
+    inline for (.{ x509.MlDsa.ml_dsa_44, x509.MlDsa.ml_dsa_65, x509.MlDsa.ml_dsa_87 }, 0..) |set, i| {
+        const M = x509.MlDsa.Impl(set);
+        const kp = try M.KeyPair.generateDeterministic(@splat(@intCast(i + 1)));
+        const key = @unionInit(ClientAuth.PrivateKey, names[i], &kp.secret_key);
+        try std.testing.expectEqual(schemes[i], key.scheme());
+        // `fits`: its own scheme, TLS 1.3 only.
+        inline for (schemes, 0..) |s, j| {
+            try std.testing.expectEqual(j == i, key.fits(s, .tls_1_3));
+            try std.testing.expect(!key.fits(s, .tls_1_2));
+        }
+        try std.testing.expect(!key.fits(.ed25519, .tls_1_3));
+        try std.testing.expect(!key.fits(.ecdsa_secp256r1_sha256, .tls_1_3));
+        // Signing: the key's own scheme over a message gives a signature the key's public half verifies.
+        var out: [max_signature_len]u8 = undefined;
+        const content = "mutation 2026-12-03 content";
+        const sig = try signCertificateVerify(&out, &key, schemes[i], .{ .message = content }, prng.random());
+        try std.testing.expectEqual(@as(usize, M.Signature.encoded_length), sig.len);
+        try (try M.Signature.fromBytes(sig[0..M.Signature.encoded_length].*)).verify(content, kp.public_key);
+        // Another parameter set's scheme, and a TLS 1.2 digest: refused, not answered with an empty signature.
+        try std.testing.expectError(error.ClientKeyInvalid, signCertificateVerify(&out, &key, schemes[(i + 1) % 3], .{ .message = content }, prng.random()));
+        try std.testing.expectError(error.ClientKeyInvalid, signCertificateVerify(&out, &key, schemes[i], .{ .digest = &@as([32]u8, @splat(1)) }, prng.random()));
+    }
+}
+
+test "mutation 2026-12-03: init refuses an empty or repeating signature_algorithms and more than max_extra_anchors anchors, takes exactly max_extra_anchors" {
+    var entropy: [Options.entropy_len]u8 = @splat(7);
+    var in_buf: [min_buffer_len]u8 = undefined;
+    var out_buf: [min_buffer_len]u8 = undefined;
+    var buf: [64]u8 = undefined;
+    var rbuf: [max_ciphertext_len]u8 = undefined;
+    const base: Options = .{ .host = .no_verification, .ca = .no_verification, .write_buffer = &buf, .read_buffer = &rbuf, .entropy = &entropy, .realtime_now = .zero };
+    var input: Reader = .fixed(&in_buf);
+    input.end = 0;
+    var w: Writer = .fixed(&out_buf);
+    var o = base;
+    o.signature_algorithms = &.{};
+    try std.testing.expectError(error.SignatureSchemesInvalid, init(&input, &w, o));
+    o.signature_algorithms = &.{ .ed25519, .ed25519 };
+    try std.testing.expectError(error.SignatureSchemesInvalid, init(&input, &w, o));
+    const anchors: [verify.max_extra_anchors + 1][]const u8 = @splat("");
+    o = base;
+    o.anchors = &anchors;
+    try std.testing.expectError(error.AnchorsInvalid, init(&input, &w, o));
+    // Exactly the cap is fine: the handshake goes on to the missing answer.
+    o.anchors = anchors[0..verify.max_extra_anchors];
+    try std.testing.expectError(error.TlsConnectionTruncated, init(&input, &w, o));
+}
+
+test "mutation 2026-12-03: checkSchemes refuses a repeat right next to its first" {
+    try std.testing.expectError(error.SignatureSchemesInvalid, checkSchemes(&.{ .ed25519, .ed25519 }));
+    try std.testing.expectError(error.SignatureSchemesInvalid, checkSchemes(&.{ hello.mldsa65, hello.mldsa87, hello.mldsa87 }));
+    try checkSchemes(&.{ hello.mldsa65, hello.mldsa87, .ed25519 });
+}
+
+test "mutation 2026-12-03: the ML-KEM-1024 key pair is made once -- a second ensure keeps the first pair" {
+    var seed: [176]u8 = undefined;
+    for (&seed, 0..) |*b, i| b.* = @truncate(i *% 29 +% 3);
+    var ks = KeyShare.init(&seed);
+    try ks.ensure(mlkem1024);
+    var first: [mlkem.MLKem1024.PublicKey.encoded_length]u8 = undefined;
+    @memcpy(&first, ks.publicKey(mlkem1024));
+    // The pair is a function of the seed: with the seed changed under it, an
+    // `ensure` that derived it again would give another key; the kept pair
+    // is the one already offered.
+    seed[0] ^= 0xff;
+    try ks.ensure(mlkem1024);
+    try std.testing.expectEqualSlices(u8, &first, ks.publicKey(mlkem1024));
+    try ks.ensure(secp384r1_mlkem1024);
+    try std.testing.expectEqualSlices(u8, &first, ks.publicKey(secp384r1_mlkem1024)[97..]);
+}
+
+test "mutation 2026-12-03: verifyMlDsa bounds the signed content, and a key of the wrong size is not this scheme's" {
+    const seed: [32]u8 = @splat(5);
+    const M = x509.MlDsa.Impl(.ml_dsa_44);
+    const kp = try M.KeyPair.generateDeterministic(seed);
+    const pk = kp.public_key.toBytes();
+    const sig: [10]u8 = @splat(0);
+    const blob: [512]u8 = @splat('a');
+    // Content of exactly CertificatePublicKey.max_signed_len octets is read
+    // (the signature is then judged: wrong, ten octets), one more is TlsDecodeError.
+    try std.testing.expectEqual(@as(usize, 512), CertificatePublicKey.max_signed_len);
+    try std.testing.expectError(error.SignatureVerificationFailed, verifyMlDsa(.ml_dsa_44, &pk, hello.mldsa44, &sig, &.{ blob[0..256], blob[0..256] }));
+    try std.testing.expectError(error.SignatureVerificationFailed, verifyMlDsa(.ml_dsa_44, &pk, hello.mldsa44, &sig, &.{blob[0..512]}));
+    try std.testing.expectError(error.TlsDecodeError, verifyMlDsa(.ml_dsa_44, &pk, hello.mldsa44, &sig, &.{ blob[0..256], blob[0..257] }));
+    try std.testing.expectError(error.TlsDecodeError, verifyMlDsa(.ml_dsa_44, &pk, hello.mldsa44, &sig, &.{ blob[0..512], "x" }));
+    // A key one octet short under its own scheme: the verifier calls it a
+    // key mismatch, which this reports as the scheme's.
+    try std.testing.expectError(error.TlsBadSignatureScheme, verifyMlDsa(.ml_dsa_44, pk[0 .. pk.len - 1], hello.mldsa44, &sig, &.{"x"}));
+}

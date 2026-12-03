@@ -309,3 +309,58 @@ test "nextRaw: each row's values as they are" {
     try testing.expectEqual(@as(?[]const u8, null), vals.items[1]);
     try testing.expect(!try br.nextRaw(arena.allocator(), &vals));
 }
+
+test "nextRaw: one slot per column on every row; a wrong width and a negative length refused" {
+    const head = signature ++ "\x00\x00\x00\x00" ++ "\x00\x00\x00\x00";
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var vals: std.ArrayList(?[]const u8) = .empty;
+    {
+        var r: Reader = .fixed(head ++ "\x00\x01\x00\x00\x00\x01a" ++ "\x00\x01\xff\xff\xff\xff" ++ "\xff\xff");
+        var br: BinaryReader = .init(testing.allocator, &r, &.{oid.text}, null);
+        defer br.deinit();
+        try br.begin();
+        try testing.expect(try br.nextRaw(arena.allocator(), &vals));
+        try testing.expect(try br.nextRaw(arena.allocator(), &vals));
+        try testing.expectEqual(@as(usize, 1), vals.items.len);
+        try testing.expectEqual(@as(?[]const u8, null), vals.items[0]);
+    }
+    for ([_][]const u8{ "\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00", "\x00\x01\xff\xff\xff\xfe" }) |rest| {
+        var r: Reader = .fixed(try std.mem.concat(arena.allocator(), u8, &.{ head, rest }));
+        var br: BinaryReader = .init(testing.allocator, &r, &.{oid.text}, null);
+        defer br.deinit();
+        try br.begin();
+        try testing.expectError(error.MalformedRow, br.nextRaw(arena.allocator(), &vals));
+    }
+}
+
+test "next: the row width must equal both the columns given and the struct's fields" {
+    const row2 = signature ++ "\x00\x00\x00\x00" ++ "\x00\x00\x00\x00" ++ "\x00\x02" ++ "\x00\x00\x00\x04\x00\x00\x00\x01" ++ "\x00\x00\x00\x04\x00\x00\x00\x02";
+    const One = struct { a: i32 };
+    const Two = struct { a: i32, b: i32 };
+    {
+        // Two columns, a struct of one.
+        var r: Reader = .fixed(row2);
+        var br: BinaryReader = .init(testing.allocator, &r, &.{ oid.int4, oid.int4 }, null);
+        defer br.deinit();
+        try br.begin();
+        try testing.expectError(error.MalformedRow, br.next(One, testing.allocator));
+    }
+    {
+        // One column given, a struct of two, a row of two.
+        var r: Reader = .fixed(row2);
+        var br: BinaryReader = .init(testing.allocator, &r, &.{oid.int4}, null);
+        defer br.deinit();
+        try br.begin();
+        try testing.expectError(error.MalformedRow, br.next(Two, testing.allocator));
+    }
+}
+
+test "a string for a type with no binary form is refused, not written as its text" {
+    var buf: Writer.Allocating = .init(testing.allocator);
+    defer buf.deinit();
+    var bw: BinaryWriter = .init(testing.allocator, &buf.writer, &.{oid.aclitem}, null);
+    defer bw.deinit();
+    try bw.begin();
+    try testing.expectError(error.NotBinary, bw.row(.{"postgres=arwdDxtm/postgres"}));
+}

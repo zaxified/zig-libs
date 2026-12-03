@@ -771,3 +771,37 @@ test "SCRAM-SHA-256: exact-fit buffers, wide counts, nonce and salt edges are ac
     defer sc6.deinit();
     _ = try sc6.clientFinal(&buf, "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=600000", "pencil");
 }
+
+test "mutation 2026-12-03: every credential path refuses NUL, CR and LF itself" {
+    var buf: [64]u8 = undefined;
+    // LOGIN has no SASL framing of its own to refuse a NUL, so the check
+    // here is the only one
+    for ([_][]const u8{ "a\x00b", "a\rb", "a\nb" }) |bad| {
+        try testing.expectError(error.InvalidCredential, loginResponse(&buf, bad));
+        // PLAIN: a CR in the authentication identity, which RFC 4616 allows
+        // but an SMTP command line cannot carry
+        try testing.expectError(error.InvalidCredential, plainResponse(&buf, "", bad, "pw"));
+    }
+    _ = try loginResponse(&buf, "ab");
+}
+
+test "mutation 2026-12-03: a challenge is trimmed of tabs as well as spaces" {
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualStrings("Username:", try decodeChallenge(&buf, "\t" ++ login_username_challenge ++ " \t"));
+}
+
+test "mutation 2026-12-03: a LOGIN keyword is found at any offset" {
+    // "xuser" (eHVzZXI=) and "Your pass" put the keyword at odd offsets
+    try testing.expectEqual(LoginStep.username, classifyLoginChallenge("eHVzZXI="));
+    try testing.expectEqual(LoginStep.password, classifyLoginChallenge("WW91ciBwYXNz"));
+}
+
+test "mutation 2026-12-03: the SCRAM length helpers are the lengths written" {
+    var sc = try ScramClient.init(testing.allocator, "user", rfc7677_nonce);
+    defer sc.deinit();
+    var buf: [256]u8 = undefined;
+    try testing.expectEqual((try sc.clientFirst(&buf)).len, sc.clientFirstLen());
+    const fin = try sc.clientFinal(&buf, rfc7677_server_first, "pencil");
+    const combined = "rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
+    try testing.expectEqual(fin.len, ScramClient.clientFinalLen(combined.len));
+}

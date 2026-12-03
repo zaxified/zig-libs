@@ -6,7 +6,7 @@
 
 **Scope:** core — Go `testing.B` + `golang/perf` benchstat and criterion.rs, for the one comparison a maturity card quotes (ours / reference / fastest alternative, alternating rounds, cycle ratios); statistical analysis (confidence intervals, significance) is a documented gap (surveyed 2026-10-17, with `testkit`)
 
-**Audit:** review 2026-10-29 · mutation 2026-12-02 (179/188, 4 eq) · src e7da60917492d44f
+**Audit:** review 2026-10-29 · mutation 2026-12-03 (181/190, 4 eq) · src 2dfd283fcf48f70d
 
 **Hardening:** fuzz n/a — parses only the output of our own foreign bench programs, never input from a consumer · ct n/a — a timing harness, no secret · panic 2026-10-29 (sweep of every pub entry point + blind review, while this was `testkit.bench`: foreign runs capped at 16 MiB of output and timed out, rounds of 0 run once, an `exes` index past the end a checked panic)
 
@@ -82,6 +82,9 @@ zig build example-benchkit                       # the scoring on made-up rows
 Delta mutation run (2026-12-02, the scaled counter: `read_format`, the short-read
 check, `scaled`): 5 mutants, 4 killed, 1 equivalent (a short read leaves the
 time running at 0, which `scaled` already reads as 0), 0 open.
+
+Delta mutation run (2026-12-03, the banner of a `fast_only` row from another program):
+2 mutants, 2 killed.
 
 Provenance: original work of the zig-libs authors (MIT). No third-party source
 consulted or copied, so no `NOTICE` entry is required (root

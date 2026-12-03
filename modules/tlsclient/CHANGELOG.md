@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-03** — **Tests:** delta mutation audit over the post-quantum changes (91/103): new tests pin the ML-DSA client-key paths, the anchored TLS 1.2 resumption with and without `connection_info`, the certificate-verify scheme checks and the fuzz targets' refusals. No behaviour change.
 - **2026-12-03** — **Added (post-quantum):** ML-DSA client certificates.
   - `ClientAuth.PrivateKey` gains `mldsa44`, `mldsa65`, `mldsa87` (pointers to std's expanded secret key), signing their own scheme in TLS 1.3 through `tls13.certverify` (hedged, under its burn); never selected in TLS 1.2. **Source-breaking** for an exhaustive `switch` over `PrivateKey`.
   - `ClientKeyPair.fromPem` reads ML-DSA PKCS#8 (RFC 9881) in the seed or seed-and-expanded form (the two halves must agree); the expanded-only form is `UnsupportedKey`, as in `jwt` and `tlsserver`.

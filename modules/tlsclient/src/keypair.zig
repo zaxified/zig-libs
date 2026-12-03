@@ -432,3 +432,227 @@ test "ClientKeyPair: the right key bits under another algorithm do not match" {
     const ec_cert = try patchedCertPem(&pem_buf, &der_buf, @embedFile("testdata/client-p256.pem"), &.{ 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 }, &.{ 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x02 });
     try testing.expectError(error.KeyMismatch, kp.fromPem(testing.allocator, ec_cert, @embedFile("testdata/client-p256.key.der"), null));
 }
+
+// ── mutation 2026-12-03: ML-DSA client keys ────────────────────────────────
+
+/// An allocator that, for every `free` of exactly `watch` bytes, notes
+/// whether the memory is all zero at that moment -- what a heap scan after
+/// the free would find. A key pair freed without its wipe shows up here.
+const FreeCheck = struct {
+    child: std.mem.Allocator,
+    watch: usize,
+    frees: usize = 0,
+    dirty: usize = 0,
+
+    fn allocator(s: *FreeCheck) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const s: *FreeCheck = @ptrCast(@alignCast(ctx));
+        return s.child.rawAlloc(len, a, ra);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const s: *FreeCheck = @ptrCast(@alignCast(ctx));
+        return s.child.rawResize(memory, a, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const s: *FreeCheck = @ptrCast(@alignCast(ctx));
+        return s.child.rawRemap(memory, a, new_len, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ra: usize) void {
+        const s: *FreeCheck = @ptrCast(@alignCast(ctx));
+        if (memory.len == s.watch) {
+            s.frees += 1;
+            for (memory) |b| if (b != 0) {
+                s.dirty += 1;
+                break;
+            };
+        }
+        s.child.rawFree(memory, a, ra);
+    }
+};
+
+/// DER built bottom-up into one buffer: each `tlv` appends its element and
+/// returns it; the parts it wraps are earlier, disjoint slices.
+const DerBuf = struct {
+    buf: [16384]u8 = undefined,
+    n: usize = 0,
+
+    fn tlv(d: *DerBuf, tag: u8, parts: []const []const u8) []const u8 {
+        var len: usize = 0;
+        for (parts) |p| len += p.len;
+        const start = d.n;
+        d.buf[d.n] = tag;
+        d.n += 1;
+        if (len < 0x80) {
+            d.buf[d.n] = @intCast(len);
+            d.n += 1;
+        } else {
+            d.buf[d.n] = 0x82;
+            d.buf[d.n + 1] = @intCast(len >> 8);
+            d.buf[d.n + 2] = @truncate(len);
+            d.n += 3;
+        }
+        for (parts) |p| {
+            @memcpy(d.buf[d.n..][0..p.len], p);
+            d.n += p.len;
+        }
+        return d.buf[start..d.n];
+    }
+};
+
+const mldsa44_oid = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11 };
+const mldsa65_oid = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12 };
+
+/// A certificate (v3, no extensions) for the key `key_bits` under the
+/// algorithm `oid`; the signature is a placeholder, loading does not check it.
+fn mldsaCertDer(d: *DerBuf, oid: []const u8, key_bits: []const u8) []const u8 {
+    const ecdsa_oid = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02 };
+    const cn_oid = [_]u8{ 0x55, 0x04, 0x03 };
+    const version = [_]u8{ 0xa0, 0x03, 0x02, 0x01, 0x02 };
+    const serial = [_]u8{ 0x02, 0x01, 0x01 };
+    const zero = [_]u8{0};
+    const placeholder_sig = [_]u8{ 0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01 };
+    const spki = d.tlv(0x30, &.{ d.tlv(0x30, &.{d.tlv(0x06, &.{oid})}), d.tlv(0x03, &.{ &zero, key_bits }) });
+    const sigalg = d.tlv(0x30, &.{d.tlv(0x06, &.{&ecdsa_oid})});
+    const cn = d.tlv(0x30, &.{d.tlv(0x31, &.{d.tlv(0x30, &.{ d.tlv(0x06, &.{&cn_oid}), d.tlv(0x0c, &.{"t"}) })})});
+    const time = d.tlv(0x17, &.{"250101000000Z"});
+    const validity = d.tlv(0x30, &.{ time, time });
+    const tbs = d.tlv(0x30, &.{ &version, &serial, sigalg, cn, validity, cn, spki });
+    return d.tlv(0x30, &.{ tbs, sigalg, d.tlv(0x03, &.{ &zero, &placeholder_sig }) });
+}
+
+/// PKCS#8 (RFC 9881) of an ML-DSA key: the seed alone (`expanded` empty) or
+/// OpenSSL's `both` (seed and expanded key).
+fn mldsaKeyDer(d: *DerBuf, oid: []const u8, seed: []const u8, expanded: []const u8) []const u8 {
+    const version = [_]u8{ 0x02, 0x01, 0x00 };
+    const seed_tag = [_]u8{ 0x80, 0x20 };
+    const inner = if (expanded.len == 0)
+        d.tlv(0x04, &.{ &seed_tag, seed })
+    else
+        d.tlv(0x04, &.{d.tlv(0x30, &.{ d.tlv(0x04, &.{seed}), d.tlv(0x04, &.{expanded}) })});
+    return d.tlv(0x30, &.{ &version, d.tlv(0x30, &.{d.tlv(0x06, &.{oid})}), inner });
+}
+
+const M44 = x509.MlDsa.Impl(.ml_dsa_44);
+
+test "mutation 2026-12-03: an ML-DSA client key loads from its seed; wipeKey zeroes the heap pair before freeing it and leaves no pointer behind" {
+    const seed: [32]u8 = @splat(0x11);
+    const keys = M44.newKeyFromSeed(&seed);
+    var cd: DerBuf = .{};
+    const cert = mldsaCertDer(&cd, &mldsa44_oid, &keys.pk.toBytes());
+    var pem_buf: [4096]u8 = undefined;
+    const cert_pem = derToPem(&pem_buf, "CERTIFICATE", cert);
+    var kd: DerBuf = .{};
+    const key_der = mldsaKeyDer(&kd, &mldsa44_oid, &seed, "");
+
+    var chk: FreeCheck = .{ .child = testing.allocator, .watch = @sizeOf(M44.KeyPair) };
+    const gpa = chk.allocator();
+    var kp: ClientKeyPair = undefined;
+    try kp.fromPem(gpa, cert_pem, key_der, null);
+    try testing.expect(kp.key == .mldsa44);
+    try testing.expect(kp.mldsa_key == .ml_dsa_44);
+    // The key signs what the certificate's key verifies.
+    const sig = try kp.mldsa_key.ml_dsa_44.sign("msg", null);
+    try sig.verify("msg", keys.pk);
+    // wipeKey: the pair is freed and no pointer to it stays (a second wipe,
+    // `deinit`'s, must find nothing to free).
+    kp.wipeKey(gpa);
+    try testing.expect(kp.mldsa_key == .none);
+    try testing.expectEqual(@as(usize, 1), chk.frees);
+    // The memory was all zero when it went back to the allocator.
+    try testing.expectEqual(@as(usize, 0), chk.dirty);
+    kp.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), chk.frees);
+}
+
+test "mutation 2026-12-03: an ML-DSA both-form key whose expanded half is not the seed's is MalformedKey, the heap pair wiped and freed; the genuine one loads" {
+    const seed: [32]u8 = @splat(0x22);
+    const other_seed: [32]u8 = @splat(0x23);
+    const keys = M44.newKeyFromSeed(&seed);
+    const genuine = keys.sk.toBytes();
+    const foreign = M44.newKeyFromSeed(&other_seed).sk.toBytes();
+    var cd: DerBuf = .{};
+    const cert = mldsaCertDer(&cd, &mldsa44_oid, &keys.pk.toBytes());
+    var pem_buf: [4096]u8 = undefined;
+    const cert_pem = derToPem(&pem_buf, "CERTIFICATE", cert);
+
+    var chk: FreeCheck = .{ .child = testing.allocator, .watch = @sizeOf(M44.KeyPair) };
+    const gpa = chk.allocator();
+    var kp: ClientKeyPair = undefined;
+    {
+        var kd: DerBuf = .{};
+        const key_der = mldsaKeyDer(&kd, &mldsa44_oid, &seed, &genuine);
+        try kp.fromPem(gpa, cert_pem, key_der, null);
+        try testing.expect(kp.mldsa_key == .ml_dsa_44);
+        kp.deinit(gpa);
+        try testing.expectEqual(@as(usize, 1), chk.frees);
+        try testing.expectEqual(@as(usize, 0), chk.dirty);
+    }
+    {
+        var kd: DerBuf = .{};
+        const key_der = mldsaKeyDer(&kd, &mldsa44_oid, &seed, &foreign);
+        try testing.expectError(error.MalformedKey, kp.fromPem(gpa, cert_pem, key_der, null));
+        // The pair made for the check was freed (no leak: `testing.allocator`
+        // would also say so) and was all zero when it was.
+        try testing.expectEqual(@as(usize, 2), chk.frees);
+        try testing.expectEqual(@as(usize, 0), chk.dirty);
+    }
+}
+
+test "mutation 2026-12-03: an ML-DSA key matches its leaf by parameter set and by key bits" {
+    const seed: [32]u8 = @splat(0x33);
+    const other_seed: [32]u8 = @splat(0x34);
+    const pk = M44.newKeyFromSeed(&seed).pk.toBytes();
+    const other_pk = M44.newKeyFromSeed(&other_seed).pk.toBytes();
+    var kd: DerBuf = .{};
+    const key_der = mldsaKeyDer(&kd, &mldsa44_oid, &seed, "");
+    var pem_buf: [4096]u8 = undefined;
+    var kp: ClientKeyPair = undefined;
+    // The right key under the right parameter set: loads.
+    {
+        var cd: DerBuf = .{};
+        try kp.fromPem(testing.allocator, derToPem(&pem_buf, "CERTIFICATE", mldsaCertDer(&cd, &mldsa44_oid, &pk)), key_der, null);
+        kp.deinit(testing.allocator);
+    }
+    // The same key bits labelled ML-DSA-65: another parameter set.
+    {
+        var cd: DerBuf = .{};
+        try testing.expectError(error.KeyMismatch, kp.fromPem(testing.allocator, derToPem(&pem_buf, "CERTIFICATE", mldsaCertDer(&cd, &mldsa65_oid, &pk)), key_der, null));
+    }
+    // The right parameter set, another key.
+    {
+        var cd: DerBuf = .{};
+        try testing.expectError(error.KeyMismatch, kp.fromPem(testing.allocator, derToPem(&pem_buf, "CERTIFICATE", mldsaCertDer(&cd, &mldsa44_oid, &other_pk)), key_der, null));
+    }
+}
+
+test "mutation 2026-12-03: keycodec's seed and expanded-key lengths are std's, so loadKey's own length checks can never fire" {
+    // `loadKey` re-checks `k.secret.len == M.seed_length` and `expandMlDsa`
+    // `k.expanded.len == M.SecretKey.encoded_length`; `keycodec` has
+    // already refused any other length (parsePq), for as long as the two
+    // agree on these numbers.
+    inline for (.{ .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 }) |tag| {
+        const M = x509.MlDsa.Impl(@field(x509.MlDsa, @tagName(tag)));
+        const a = @field(keycodec.Algorithm, @tagName(tag));
+        try testing.expectEqual(@as(?usize, M.seed_length), a.secretLen());
+        try testing.expectEqual(@as(?usize, M.SecretKey.encoded_length), a.expandedLen());
+    }
+    // And keycodec does refuse them (a DER that does not parse is no key at all here): a seed of 31 octets, an expanded half of the wrong size.
+    const seed: [32]u8 = @splat(0x44);
+    var kd: DerBuf = .{};
+    const short_seed = mldsaKeyDer(&kd, &mldsa44_oid, seed[0..31], "");
+    var kp: ClientKeyPair = undefined;
+    var cd: DerBuf = .{};
+    var pem_buf: [4096]u8 = undefined;
+    const pk = M44.newKeyFromSeed(&seed).pk.toBytes();
+    const cert_pem = derToPem(&pem_buf, "CERTIFICATE", mldsaCertDer(&cd, &mldsa44_oid, &pk));
+    try testing.expectError(error.MissingPrivateKey, kp.fromPem(testing.allocator, cert_pem, short_seed, null));
+    var kd2: DerBuf = .{};
+    const short_both = mldsaKeyDer(&kd2, &mldsa44_oid, &seed, &@as([100]u8, @splat(1)));
+    try testing.expectError(error.MissingPrivateKey, kp.fromPem(testing.allocator, cert_pem, short_both, null));
+}
