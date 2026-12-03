@@ -278,6 +278,9 @@ pub const mblen_tail = [_]u8{ 0xa1, 0xa1, 0xa1 };
 
 pub const max_encoding_id = 64;
 
+/// libpq's number for UTF8 (its display widths are Unicode data: not compared).
+pub const utf8_id = 6;
+
 /// A stand-in server for the escape differential. PostgreSQL 19 refuses
 /// `standard_conforming_strings = off` and reports only the encodings it
 /// knows, so libpq's other branches cannot be reached through it. This one

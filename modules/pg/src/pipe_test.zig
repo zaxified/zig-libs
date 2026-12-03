@@ -3899,6 +3899,140 @@ test "tracing: Config.tracer from the startup packet on; libpq's trace, its flag
     try testing.expect(std.mem.indexOf(u8, cfg_text.written(), "SET a") == null);
 }
 
+/// A tracer that lists the query and connect events, one line each.
+const EventLog = struct {
+    out: Writer.Allocating,
+    durations_ok: bool = true,
+
+    fn tracer(l: *EventLog) @import("trace.zig").Tracer {
+        return .{ .ctx = l, .event = ev };
+    }
+
+    fn ev(ctx: ?*anyopaque, e: @import("trace.zig").Event) void {
+        const l: *EventLog = @ptrCast(@alignCast(ctx.?));
+        const w = &l.out.writer;
+        switch (e) {
+            .message, .char_response => {},
+            .connect_start => |s| w.print("CS {s} {d}\n", .{ s.host, s.port }) catch {},
+            .connect_end => |x| {
+                w.print("CE {s} {t}\n", .{ x.host, x.attempt.outcome }) catch {};
+                if (x.attempt.address != null and x.duration_ns == 0) l.durations_ok = false;
+            },
+            .query_start => |s| w.print("QS {t} {s} {s}\n", .{ s.kind, s.sql orelse "-", s.statement orelse "-" }) catch {},
+            .query_end => |x| {
+                switch (x.outcome) {
+                    .server_error => |st| w.print("QE {t} error {s}", .{ x.kind, if (st) |*code| code[0..] else "-" }) catch {},
+                    else => w.print("QE {t} {t}", .{ x.kind, x.outcome }) catch {},
+                }
+                w.print(" rows={d} statements={d} tag={s}\n", .{ x.rows, x.statements, x.tag }) catch {};
+                if (x.duration_ns == 0) l.durations_ok = false;
+            },
+        }
+    }
+};
+
+test "tracing: query start and end (rows, statements, tag, outcome, duration) and connect attempts" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var log: EventLog = .{ .out = .init(testing.allocator) };
+    defer log.out.deinit();
+    var p: Pipe = .init(testing.allocator, trust_ok ++
+        parsed_bound ++ rd_id_name ++ row_1_ann ++ row_2_null ++ msg('C', "SELECT 2\x00") ++ msg('Z', "I") ++
+        parsed_bound ++ msg('n', "") ++ msg('C', "INSERT 0 1\x00") ++ msg('Z', "I") ++
+        msg('C', "SET\x00") ++ msg('E', "SERROR\x00VERROR\x00C42601\x00Msyntax error\x00P8\x00\x00") ++ msg('Z', "I") ++
+        parsed_bound ++ msg('n', "") ++ msg('C', "INSERT 0 1\x00") ++
+        msg('E', "SERROR\x00VERROR\x00C23505\x00Mduplicate\x00\x00") ++ msg('Z', "I") ++
+        parsed_bound ++ rd_id_name ++ row_1_ann);
+    defer p.deinit();
+    var parsed = try conninfo.parse(testing.allocator, "host=127.0.0.1 user=u sslmode=disable");
+    defer parsed.deinit();
+    var r = try config.resolve(testing.allocator, &parsed, .none, null);
+    defer r.deinit();
+    const c = try tc.connect(testing.allocator, io, &r, .{ .dial = p.dialer(), .tracer = log.tracer() }, null);
+    {
+        var rows = try c.query("SELECT id, name FROM t", .{});
+        defer rows.deinit();
+        while (try rows.next()) |_| {}
+    }
+    _ = try c.exec("INSERT INTO t VALUES (1)", .{});
+    {
+        var res = try c.simpleQuery("SET a = 1; SELECT 1 FRM t; SELECT 2", .{});
+        defer res.deinit();
+        _ = try res.next();
+        try testing.expectError(error.ServerError, res.next());
+    }
+    {
+        var b = try c.batch(.{});
+        defer b.deinit();
+        try b.query("INSERT INTO t VALUES (1)", .{});
+        try b.query("INSERT INTO t VALUES (1)", .{});
+        try b.query("SELECT 2", .{});
+        try b.sync();
+        while (try b.next()) |_| {}
+    }
+    {
+        var rows = try c.query("SELECT id, name FROM t", .{});
+        defer rows.deinit();
+        _ = (try rows.next()).?;
+        try testing.expectError(error.ConnectionLost, rows.next());
+    }
+    // Refused before anything is sent: no event.
+    try testing.expectError(error.ConnectionBroken, c.exec("SELECT 1", .{}));
+    c.close();
+    try testing.expectEqualStrings(
+        \\CS 127.0.0.1 5432
+        \\CE 127.0.0.1 connected
+        \\QS extended SELECT id, name FROM t -
+        \\QE extended ok rows=2 statements=1 tag=SELECT 2
+        \\QS extended INSERT INTO t VALUES (1) -
+        \\QE extended ok rows=0 statements=1 tag=INSERT 0 1
+        \\QS simple SET a = 1; SELECT 1 FRM t; SELECT 2 -
+        \\QE simple error 42601 rows=0 statements=1 tag=SET
+        \\QS extended INSERT INTO t VALUES (1) -
+        \\QS extended INSERT INTO t VALUES (1) -
+        \\QS extended SELECT 2 -
+        \\QE extended ok rows=0 statements=1 tag=INSERT 0 1
+        \\QE extended error 23505 rows=0 statements=0 tag=
+        \\QE extended pipeline_aborted rows=0 statements=0 tag=
+        \\QS extended SELECT id, name FROM t -
+        \\QE extended lost rows=1 statements=0 tag=
+        \\
+    , log.out.written());
+    try testing.expect(log.durations_ok);
+}
+
+test "tracing: a prepared statement's run names the statement; a host skipped before connecting has an end only" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var log: EventLog = .{ .out = .init(testing.allocator) };
+    defer log.out.deinit();
+    var p: Pipe = .init(testing.allocator, trust_ok ++
+        msg('1', "") ++ msg('t', "\x00\x00") ++ msg('n', "") ++ msg('Z', "I") ++
+        msg('2', "") ++ msg('n', "") ++ msg('C', "UPDATE 3\x00") ++ msg('Z', "I"));
+    defer p.deinit();
+    var parsed = try conninfo.parse(testing.allocator, "host=h1,127.0.0.1 port=99999,5432 user=u sslmode=disable");
+    defer parsed.deinit();
+    var r = try config.resolve(testing.allocator, &parsed, .none, null);
+    defer r.deinit();
+    const c = try tc.connect(testing.allocator, io, &r, .{ .dial = p.dialer(), .tracer = log.tracer() }, null);
+    defer c.close();
+    var st = try c.prepare("UPDATE t SET a = 1", .{});
+    defer st.deinit();
+    try testing.expectEqualStrings("UPDATE 3", (try st.exec(.{})).tag());
+    const want = try std.fmt.allocPrint(testing.allocator,
+        \\CE h1 port_out_of_range
+        \\CS 127.0.0.1 5432
+        \\CE 127.0.0.1 connected
+        \\QS extended - {s}
+        \\QE extended ok rows=0 statements=1 tag=UPDATE 3
+        \\
+    , .{st.name()});
+    defer testing.allocator.free(want);
+    try testing.expectEqualStrings(want, log.out.written());
+}
+
 test "passwords: MD5 as libpq builds it, SCRAM with the server's iteration count, the server's algorithm asked for, changePassword's statement" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
@@ -4439,6 +4573,7 @@ test "the tracer sees SSLRequest and the server's one-byte answer before the sta
                 b.dirs[b.n] = switch (e) {
                     .message => |m| if (m.direction == .frontend) 'F' else 'B',
                     .char_response => 'c',
+                    .query_start, .query_end, .connect_start, .connect_end => return,
                 };
                 b.n += 1;
             }

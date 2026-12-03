@@ -25,24 +25,16 @@ pub const Verbosity = enum {
 pub const ContextVisibility = enum { never, errors, always };
 
 /// How the query text is split into characters for the error cursor: the
-/// connection's client_encoding, by its kind.
-pub const Encoding = enum {
-    /// One byte per character (SQL_ASCII, LATIN1…10, WIN125x, KOI8…).
-    single_byte,
-    utf8,
-    /// The other multibyte client encodings (EUC_*, SJIS, BIG5, GBK, UHC,
-    /// GB18030, JOHAB): counted by byte here, not yet by character
-    /// (SPEC.md, Backlog).
-    other_multibyte,
+/// connection's client_encoding. A single-byte encoding counts bytes; the
+/// multibyte ones count characters by their first bytes and give East Asian
+/// characters two columns (`Encoding.charLengthBounded`, `Encoding.columns`).
+pub const Encoding = @import("encoding.zig").Encoding;
 
-    /// The kind of a client_encoding name as the server reports it.
-    pub fn of(name: []const u8) Encoding {
-        if (std.ascii.eqlIgnoreCase(name, "UTF8")) return .utf8;
-        const multibyte = [_][]const u8{ "EUC_JP", "EUC_CN", "EUC_KR", "EUC_TW", "EUC_JIS_2004", "SJIS", "SHIFT_JIS_2004", "BIG5", "GBK", "UHC", "GB18030", "JOHAB", "MULE_INTERNAL" };
-        for (multibyte) |m| if (std.ascii.eqlIgnoreCase(name, m)) return .other_multibyte;
-        return .single_byte;
-    }
-};
+/// The encoding a client_encoding report names; one libpq does not know
+/// reads as SQL_ASCII, as libpq reads it.
+pub fn encodingOf(name: []const u8) Encoding {
+    return Encoding.fromName(name) orelse .sql_ascii;
+}
 
 /// What the error cursor needs to lay out a line: the encoding, and which
 /// characters take two screen columns. libpq counts East Asian wide and
@@ -176,7 +168,14 @@ const right_margin = 10;
 const Char = struct { len: usize, width: usize };
 
 fn charAt(q: []const u8, at: usize, display: Display) Char {
-    if (display.encoding != .utf8) return .{ .len = 1, .width = 1 };
+    const e = display.encoding;
+    if (e != .utf8) {
+        if (!e.isMultibyte()) return .{ .len = 1, .width = 1 };
+        // libpq: PQmblenBounded and the lead byte's columns, even for a
+        // character the end of the query cuts short. `q` holds no NUL here
+        // (writeCursor stops at one), so the length is at least 1.
+        return .{ .len = e.charLengthBounded(q[at..]), .width = e.columns(q[at]) };
+    }
     const lead = q[at];
     const want: usize = if (lead < 0x80) 1 else if (lead & 0xe0 == 0xc0) 2 else if (lead & 0xf0 == 0xe0) 3 else if (lead & 0xf8 == 0xf0) 4 else 1;
     const len = @min(want, q.len - at);
@@ -192,7 +191,10 @@ fn charAt(q: []const u8, at: usize, display: Display) Char {
 /// "LINE n: …" with the line of `q` holding character `pos` (1-based), cut
 /// to 60 columns around it, and a caret under that character on the next
 /// line. Nothing when `pos` is past the end.
-fn writeCursor(gpa: std.mem.Allocator, w: *Writer, q: []const u8, pos: i64, display: Display) Writer.Error!void {
+fn writeCursor(gpa: std.mem.Allocator, w: *Writer, q_in: []const u8, pos: i64, display: Display) Writer.Error!void {
+    // libpq reads the query as a C string: it ends at the first NUL (a
+    // query sent over the wire holds none; `ServerError.init` takes any).
+    const q = q_in[0 .. std.mem.indexOfScalar(u8, q_in, 0) orelse q_in.len];
     // A server's position: anything below 1, or beyond this address space,
     // shows no cursor.
     if (pos < 1) return;
@@ -354,7 +356,7 @@ test "the cursor counts UTF-8 characters, and wide ones as two columns when told
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("m\nLINE 1: '中' x\n              ^\n", got);
     // A single-byte encoding counts bytes.
-    const lat = try render(&f, "'\xe9' x", .default, .errors, .{ .encoding = .single_byte });
+    const lat = try render(&f, "'\xe9' x", .default, .errors, .{ .encoding = .latin1 });
     defer testing.allocator.free(lat);
     try testing.expectEqualStrings("m\nLINE 1: '\xe9' x\n             ^\n", lat);
 }
@@ -384,7 +386,7 @@ test "UTF-8 characters of two and four bytes count once before a line break" {
     try expectRender("m\nLINE 2: x\n        ^\n", &f, "é\nx", .default, .errors);
     try expectRender("m\nLINE 2: x\n        ^\n", &f, "\u{1f600}\nx", .default, .errors);
     // By byte in a single-byte encoding: the same bytes end on line 1.
-    const lat = try render(&f, "é\nx", .default, .errors, .{ .encoding = .single_byte });
+    const lat = try render(&f, "é\nx", .default, .errors, .{ .encoding = .latin1 });
     defer testing.allocator.free(lat);
     try testing.expectEqualStrings("m\nLINE 1: é\n          ^\n", lat);
 }
@@ -399,11 +401,54 @@ test "leadingInt reads a field as atoi does" {
     try testing.expectEqual(@as(i64, std.math.maxInt(i64)), leadingInt("9223372036854775808"));
 }
 
-test "client_encoding names by kind" {
-    try testing.expectEqual(Encoding.utf8, Encoding.of("UTF8"));
-    try testing.expectEqual(Encoding.single_byte, Encoding.of("LATIN1"));
-    try testing.expectEqual(Encoding.single_byte, Encoding.of("SQL_ASCII"));
-    try testing.expectEqual(Encoding.other_multibyte, Encoding.of("SJIS"));
+test "client_encoding names: libpq's names and aliases, an unknown one as SQL_ASCII" {
+    try testing.expectEqual(Encoding.utf8, encodingOf("UTF8"));
+    try testing.expectEqual(Encoding.latin1, encodingOf("LATIN1"));
+    try testing.expectEqual(Encoding.sql_ascii, encodingOf("SQL_ASCII"));
+    try testing.expectEqual(Encoding.sjis, encodingOf("SJIS"));
+    try testing.expectEqual(Encoding.sjis, encodingOf("Shift_JIS"));
+    try testing.expectEqual(Encoding.sql_ascii, encodingOf("MULE_INTERNAL"));
+    try testing.expectEqual(Encoding.sql_ascii, encodingOf("KLINGON"));
+}
+
+fn expectCursor(want: []const u8, query: []const u8, pos: []const u8, e: Encoding) !void {
+    const f: Fields = .{ .pairs = &.{ .{ 'M', "m" }, .{ 'P', pos } } };
+    const got = try render(&f, query, .default, .errors, .{ .encoding = e });
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(want, got);
+}
+
+test "the cursor in the other multibyte encodings: characters by their first bytes, East Asian ones two columns" {
+    // Shift JIS: a kanji is two bytes and two columns, a half-width katakana
+    // (0xa1..0xdf) one byte and one column. `x` is character 6, column 6.
+    try expectCursor("m\nLINE 1: '\x93\xfa\xb1' x\n" ++ rep(' ', 14) ++ "^\n", "'\x93\xfa\xb1' x", "6", .sjis);
+    try expectCursor("m\nLINE 1: '\x93\xfa\xb1' x\n" ++ rep(' ', 14) ++ "^\n", "'\x93\xfa\xb1' x", "6", .shift_jis_2004);
+    // EUC-JP: SS2 kana two bytes one column, SS3 three bytes two columns.
+    try expectCursor("m\nLINE 1: \x8e\xb1\x8f\xb0\xa1x\n" ++ rep(' ', 11) ++ "^\n", "\x8e\xb1\x8f\xb0\xa1x", "3", .euc_jp);
+    try expectCursor("m\nLINE 1: \x8e\xb1\x8f\xb0\xa1x\n" ++ rep(' ', 11) ++ "^\n", "\x8e\xb1\x8f\xb0\xa1x", "3", .euc_jis_2004);
+    // EUC-TW: SS2 four bytes; EUC-CN: SS2 three bytes; GB18030: four bytes
+    // when the second is a digit. Each two columns.
+    try expectCursor("m\nLINE 1: \x8e\xa2\xa1\xa1x\n" ++ rep(' ', 10) ++ "^\n", "\x8e\xa2\xa1\xa1x", "2", .euc_tw);
+    try expectCursor("m\nLINE 1: \x8e\xa1\xa1x\n" ++ rep(' ', 10) ++ "^\n", "\x8e\xa1\xa1x", "2", .euc_cn);
+    try expectCursor("m\nLINE 1: \x81\x30\x81\x30x\n" ++ rep(' ', 10) ++ "^\n", "\x81\x30\x81\x30x", "2", .gb18030);
+    try expectCursor("m\nLINE 1: \xd6\xd0x\n" ++ rep(' ', 10) ++ "^\n", "\xd6\xd0x", "2", .gb18030);
+    // Big5, GBK, UHC, EUC-KR, JOHAB: two bytes, two columns.
+    for ([_]Encoding{ .big5, .gbk, .uhc, .euc_kr, .johab }) |e|
+        try expectCursor("m\nLINE 1: \xa4\xa4\xa4\xa4x\n" ++ rep(' ', 12) ++ "^\n", "\xa4\xa4\xa4\xa4x", "3", e);
+    // The same bytes in UTF-8 and LATIN1 count otherwise.
+    try expectCursor("m\nLINE 1: \xa4\xa4\xa4\xa4x\n" ++ rep(' ', 12) ++ "^\n", "\xa4\xa4\xa4\xa4x", "5", .latin1);
+}
+
+test "the cursor in a multibyte encoding: a lead byte takes the line break after it, a short last character, a NUL ends the query" {
+    // As PQmblenBounded: the lead's length, so 0xb0 swallows the \n and x
+    // stays on line 1 (libpq shows the break inside the line).
+    try expectCursor("m\nLINE 1: \xb0\nx\n" ++ rep(' ', 10) ++ "^\n", "\xb0\nx", "2", .euc_kr);
+    // A lead the end cuts short is still one character of two columns.
+    try expectCursor("m\nLINE 1: x\x93\n" ++ rep(' ', 11) ++ "^\n", "x\x93", "3", .sjis);
+    // libpq reads the query as a C string: nothing after a NUL exists.
+    try expectCursor("m\nLINE 1: ab\n" ++ rep(' ', 10) ++ "^\n", "ab\x00cd", "3", .euc_jp);
+    try expectCursor("m\n", "ab\x00cd", "4", .euc_jp);
+    try expectCursor("m\n", "ab\x00cd", "4", .utf8);
 }
 
 test "leadingInt skips C's white space, takes a plus sign, and saturates in the direction of the sign" {

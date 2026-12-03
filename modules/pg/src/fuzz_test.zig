@@ -889,7 +889,7 @@ fn wide(cp: u21) bool {
 }
 
 fn fuzzMessage(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
-    const pieces = [_][]const u8{ "SELECT", " ", "\t", "\n", "\r", "\r\n", "x", "é", "中", "\u{1f600}", "\xff", "\xc3", "'", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" };
+    const pieces = [_][]const u8{ "SELECT", " ", "\t", "\n", "\r", "\r\n", "x", "é", "中", "\u{1f600}", "\xff", "\xc3", "\x8e\xb1", "\x8f\xb0\xa1", "\x81\x30\x81\x30", "\x8e", "\xa4\xa4", "\x00", "'", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" };
     var qbuf: [600]u8 = undefined;
     var qn: usize = 0;
     for (0..@as(usize, src.valueRangeAtMost(u16, 0, @intCast(24)))) |_| {
@@ -921,8 +921,10 @@ fn fuzzMessage(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     };
     const verbosity: message.Verbosity = @fromBackingInt(src.valueRangeAtMost(u2, 0, 3));
     const context: message.ContextVisibility = @fromBackingInt(src.valueRangeAtMost(u2, 0, 2));
+    // Single-byte, UTF-8, and each family of multibyte rules.
+    const encodings = [_]message.Encoding{ .sql_ascii, .latin1, .utf8, .euc_jp, .euc_cn, .euc_tw, .sjis, .big5, .gb18030, .johab };
     const display: message.Display = .{
-        .encoding = @fromBackingInt(src.valueRangeAtMost(u2, 0, 2)),
+        .encoding = encodings[src.index(encodings.len)],
         .wide = if (src.value(bool)) &wide else null,
     };
     var out: Writer.Allocating = .init(gpa);
@@ -931,10 +933,17 @@ fn fuzzMessage(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     const text = out.written();
     if (text.len != 0 and text[text.len - 1] != '\n') return error.TextNotEndedByNewline;
     if (std.mem.indexOf(u8, text, " at character ") != null) MessageMark.mark(.at_character);
-    // A lone UTF-8 lead byte takes the bytes after it as its character,
-    // a line break included, as libpq's PQmblenBounded does: the shown line
-    // then holds that break, and the caret's shape is not checked.
-    const lone_lead = display.encoding == .utf8 and std.mem.indexOfScalar(u8, q, 0xc3) != null;
+    // A lone lead byte takes the bytes after it as its character, a line
+    // break included, as libpq's PQmblenBounded does: the shown line then
+    // holds that break, and the caret's shape is not checked. In UTF-8 the
+    // pieces' only lone lead is 0xc3; in the other multibyte encodings any
+    // byte from 0x80 leads.
+    const lone_lead = switch (display.encoding) {
+        .utf8 => std.mem.indexOfScalar(u8, q, 0xc3) != null,
+        else => |e| e.isMultibyte() and for (q) |b| {
+            if (b >= 0x80) break true;
+        } else false,
+    };
     if (std.mem.indexOf(u8, text, "\nLINE ")) |at| if (!lone_lead) {
         MessageMark.mark(.cursor);
         const line_end = std.mem.indexOfScalarPos(u8, text, at + 1, '\n') orelse return error.CursorWithoutCaret;

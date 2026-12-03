@@ -598,7 +598,7 @@ pub const Statement = struct {
         c.setDeadline(opts.timeout);
         c.sendStart() catch |e| return Conn.callError(e);
         wire.writeClose(c.writer(), .statement, st.name()) catch |e| return Conn.callError(c.encodeFailed(e));
-        c.sendDone(.close, null) catch |e| return Conn.callError(e);
+        c.sendDone(.close, null, null) catch |e| return Conn.callError(e);
         c.cursor_open = true;
         var rows: Rows = .{ .c = c, .gen = c.cursor_gen };
         defer rows.deinit();
@@ -980,7 +980,7 @@ pub const Batch = struct {
             return Conn.callError(e);
         };
         c.m.stream_rows = true;
-        c.sendDone(.extended, text) catch |e| return Conn.callError(e);
+        c.sendDone(.extended, text, null) catch |e| return Conn.callError(e);
         c.unsynced += 1;
         c.unsynced_flushed = false;
     }
@@ -995,7 +995,7 @@ pub const Batch = struct {
         try Conn.checkBind(st.name(), args);
         c.writeBound(st.name(), args) catch |e| return Conn.callError(e);
         c.m.stream_rows = true;
-        c.sendDone(.extended, null) catch |e| return Conn.callError(e);
+        c.sendDone(.extended, null, st.name()) catch |e| return Conn.callError(e);
         c.unsynced += 1;
         c.unsynced_flushed = false;
     }
@@ -1460,6 +1460,8 @@ pub const Conn = struct {
             c.trace_tee = null;
         }
         c.tracer = t;
+        // Query ends come from the machine (its queue knows the order).
+        c.m.end_hook = if (t != null) .{ .ctx = c, .ended = queryEnded } else null;
     }
 
     fn traceBackend(c: *Conn, tag: u8, payload: []const u8) void {
@@ -1998,7 +2000,7 @@ pub const Conn = struct {
             return callError(c.encodeFailed(e));
         };
         c.m.stream_rows = true;
-        c.sendDone(.simple, text) catch |e| return callError(e);
+        c.sendDone(.simple, text, null) catch |e| return callError(e);
         c.cursor_open = true;
     }
 
@@ -2275,7 +2277,7 @@ pub const Conn = struct {
             return callError(e);
         };
         c.m.stream_rows = true;
-        c.sendDone(.extended, text) catch |e| return callError(e);
+        c.sendDone(.extended, text, null) catch |e| return callError(e);
         c.cursor_open = true;
     }
 
@@ -2336,7 +2338,7 @@ pub const Conn = struct {
             return callError(e);
         };
         c.m.stream_rows = true;
-        c.sendDone(.extended, text) catch |e| return callError(e);
+        c.sendDone(.extended, text, statement) catch |e| return callError(e);
         c.cursor_open = true;
     }
 
@@ -2387,7 +2389,7 @@ pub const Conn = struct {
         for (closes) |cl| {
             c.sendStart() catch |e| return callError(e);
             wire.writeClose(c.writer(), .statement, cl) catch |e| return callError(c.encodeFailed(e));
-            c.sendDone(.close, null) catch |e| return callError(e);
+            c.sendDone(.close, null, null) catch |e| return callError(e);
         }
         c.sendStart() catch |e| return callError(e);
         const text = try c.gpa.dupe(u8, sql);
@@ -2395,10 +2397,10 @@ pub const Conn = struct {
             c.gpa.free(text);
             return callError(c.encodeFailed(e));
         };
-        c.sendDone(.prepare, text) catch |e| return callError(e);
+        c.sendDone(.prepare, text, null) catch |e| return callError(e);
         c.sendStart() catch |e| return callError(e);
         wire.writeDescribe(c.writer(), .statement, name) catch |e| return callError(c.encodeFailed(e));
-        c.sendDone(.describe, null) catch |e| return callError(e);
+        c.sendDone(.describe, null, null) catch |e| return callError(e);
         try c.queueBatchSync();
         // The closes' results, ParseComplete's, then the description.
         const want = closes.len + 2;
@@ -2630,13 +2632,41 @@ pub const Conn = struct {
     /// (where the writer sends once its buffer fills, as libpq's
     /// pqPipelineFlush does past its threshold).
     /// `text` (owned) is the query an error position refers to.
-    fn sendDone(c: *Conn, cmd: pgq.Command, text: ?[]u8) QueryError!void {
+    /// `statement` names the prepared statement a run executes (for the
+    /// tracer).
+    fn sendDone(c: *Conn, cmd: pgq.Command, text: ?[]u8, statement: ?[]const u8) QueryError!void {
         if (c.m.pipeline == .off and cmd != .simple) wire.writeSync(c.writer()) catch {
             if (text) |t| c.gpa.free(t);
             return c.lost();
         };
         c.m.sentQuery(c.gpa, cmd, text);
+        if (c.tracer) |t| {
+            const kind: ?trace.QueryKind = switch (cmd) {
+                .simple => .simple,
+                .extended => .extended,
+                else => null,
+            };
+            if (kind) |k| {
+                c.m.stampSent(std.Io.Clock.awake.now(c.io).toNanoseconds());
+                t.event(t.ctx, .{ .query_start = .{ .kind = k, .sql = text, .statement = statement } });
+            }
+        }
         if (c.m.pipeline == .off) c.flush() catch return c.lost();
+    }
+
+    /// The query machine's end hook while a tracer is set.
+    fn queryEnded(ctx: *anyopaque, e: pgq.Machine.QueryEnd) void {
+        const c: *Conn = @ptrCast(@alignCast(ctx));
+        const t = c.tracer orelse return;
+        const now = std.Io.Clock.awake.now(c.io).toNanoseconds();
+        t.event(t.ctx, .{ .query_end = .{
+            .kind = e.kind,
+            .outcome = e.outcome,
+            .rows = e.rows,
+            .statements = e.statements,
+            .tag = e.tag,
+            .duration_ns = std.math.lossyCast(u64, now - e.sent_ns),
+        } });
     }
 
     fn encodeFailed(c: *Conn, e: wire.EncodeError) QueryError {
@@ -2914,7 +2944,7 @@ pub const Conn = struct {
             };
         }
         gop.value_ptr.* = v;
-        if (std.mem.eql(u8, name, "client_encoding")) c.m.settings.display.encoding = .of(value);
+        if (std.mem.eql(u8, name, "client_encoding")) c.m.settings.display.encoding = message.encodingOf(value);
     }
 
     /// Sends Terminate (and TLS close_notify), closes, frees.
@@ -3038,7 +3068,7 @@ pub const Conn = struct {
         c.broken = false;
         c.desynced = false;
         c.m.deinit(c.gpa);
-        c.m = .{};
+        c.m = .{ .end_hook = if (c.tracer != null) .{ .ctx = c, .ended = queryEnded } else null };
     }
 
     fn tlsBuffers(c: *Conn) struct { []u8, []u8, []u8 } {
@@ -3549,7 +3579,7 @@ pub const libpq = struct {
             c.gpa.free(text);
             return c.encodeFailed(e);
         };
-        return c.sendDone(.simple, text);
+        return c.sendDone(.simple, text, null);
     }
 
     /// PQsendQueryParams.
@@ -3563,7 +3593,7 @@ pub const libpq = struct {
             c.gpa.free(text);
             return e;
         };
-        return c.sendDone(.extended, text);
+        return c.sendDone(.extended, text, null);
     }
 
     /// PQsendPrepare.
@@ -3577,7 +3607,7 @@ pub const libpq = struct {
             c.gpa.free(text);
             return c.encodeFailed(e);
         };
-        return c.sendDone(.prepare, text);
+        return c.sendDone(.prepare, text, null);
     }
 
     /// PQsendQueryPrepared.
@@ -3588,7 +3618,7 @@ pub const libpq = struct {
         try checkParams(p, name);
         try bindExecute(c, name, p);
         // libpq keeps no query text for a prepared statement's execution.
-        return c.sendDone(.extended, null);
+        return c.sendDone(.extended, null, name);
     }
 
     /// PQsendDescribePrepared.
@@ -3847,7 +3877,7 @@ pub const libpq = struct {
         try Conn.checkText(name);
         const w = c.writer();
         (if (cmd == .describe) wire.writeDescribe(w, target, name) else wire.writeClose(w, target, name)) catch |e| return c.encodeFailed(e);
-        return c.sendDone(cmd, null);
+        return c.sendDone(cmd, null, null);
     }
 
     fn checkParams(p: Params, statement: []const u8) QueryError!void {
@@ -4274,6 +4304,21 @@ pub fn connect(gpa: Allocator, io: std.Io, cfg: *const Config, diag: ?*Diagnosti
     }
 }
 
+/// What a host entry names, for the tracer: `host`, else `hostaddr`, else
+/// "" (the default host).
+fn hostName(h: Config.Host) []const u8 {
+    return h.host orelse h.hostaddr orelse "";
+}
+
+/// `d.record`, and the tracer's `connect_end` (`started`: its
+/// `connect_start` time, null for a host skipped before connecting).
+fn recordAttempt(c: *Conn, cfg: *const Config, d: *Diagnostic, rec: Diagnostic.Attempt, started: ?i96) void {
+    d.record(rec);
+    const t = c.tracer orelse return;
+    const dur: u64 = if (started) |s0| std.math.lossyCast(u64, std.Io.Clock.awake.now(c.io).toNanoseconds() - s0) else 0;
+    t.event(t.ctx, .{ .connect_end = .{ .host = hostName(cfg.hosts[rec.host_index]), .attempt = rec, .duration_ns = dur } });
+}
+
 /// One pass over the hosts; null when none took the connection.
 fn onePass(c: *Conn, cfg: *const Config, tls: *Tls, order: []const usize, target: config.TargetSessionAttrs, timeout: ?std.Io.Duration, d: *Diagnostic, last: *Error) Error!?void {
     const io = c.io;
@@ -4283,17 +4328,17 @@ fn onePass(c: *Conn, cfg: *const Config, tls: *Tls, order: []const usize, target
         const port = switch (h.port) {
             .number => |n| n,
             .invalid => {
-                d.record(.{ .host_index = hi, .outcome = .failed, .err = error.InvalidPort });
+                recordAttempt(c, cfg, d, .{ .host_index = hi, .outcome = .failed, .err = error.InvalidPort }, null);
                 return error.InvalidPort;
             },
             .out_of_range => {
-                d.record(.{ .host_index = hi, .outcome = .port_out_of_range });
+                recordAttempt(c, cfg, d, .{ .host_index = hi, .outcome = .port_out_of_range }, null);
                 continue;
             },
         };
         var addrs: AddressList = .{};
         addrs.resolve(io, h, port) catch {
-            d.record(.{ .host_index = hi, .outcome = .lookup_failed });
+            recordAttempt(c, cfg, d, .{ .host_index = hi, .outcome = .lookup_failed }, null);
             continue;
         };
         if (cfg.load_balance_hosts == .random) shuffle(io, net.IpAddress, addrs.ip[0..addrs.len]);
@@ -4307,6 +4352,11 @@ fn onePass(c: *Conn, cfg: *const Config, tls: *Tls, order: []const usize, target
                 .ip => |ip| .{ .ip = ip },
                 .unix => .unix,
             }, .outcome = .connected };
+            var started: ?i96 = null;
+            if (c.tracer) |t| {
+                started = std.Io.Clock.awake.now(io).toNanoseconds();
+                t.event(t.ctx, .{ .connect_start = .{ .host_index = hi, .host = hostName(h), .port = port, .address = rec.address } });
+            }
             // The attempt's own server error (the last one stays in `d`).
             const prev_sqlstate = d.sqlstate;
             d.sqlstate = null;
@@ -4323,14 +4373,14 @@ fn onePass(c: *Conn, cfg: *const Config, tls: *Tls, order: []const usize, target
                     rec.sqlstate = d.sqlstate;
                     rec.outcome = .failed;
                     rec.err = x;
-                    d.record(rec);
+                    recordAttempt(c, cfg, d, rec, started);
                     return x;
                 },
                 else => |x| {
                     rec.sqlstate = d.sqlstate;
                     rec.outcome = .failed;
                     rec.err = x;
-                    d.record(rec);
+                    recordAttempt(c, cfg, d, rec, started);
                     return x;
                 },
             };
@@ -4344,7 +4394,7 @@ fn onePass(c: *Conn, cfg: *const Config, tls: *Tls, order: []const usize, target
                 .wrong_server => .wrong_server,
                 .rejected => .rejected,
             };
-            d.record(rec);
+            recordAttempt(c, cfg, d, rec, started);
             switch (outcome) {
                 .ready => return {},
                 .next_address, .invalid_option => last.* = error.ConnectionFailed,
@@ -4666,7 +4716,7 @@ fn attempt(c: *Conn, cfg: *const Config, tls: *Tls, hi: usize, addr: Address, ta
                     .display = .{
                         // libpq starts at SQL_ASCII until the server says
                         // otherwise (a real server always does).
-                        .encoding = .of(c.parameter("client_encoding") orelse "SQL_ASCII"),
+                        .encoding = message.encodingOf(c.parameter("client_encoding") orelse "SQL_ASCII"),
                         .wide = cfg.wide_char,
                     },
                 };

@@ -14,6 +14,7 @@
 const std = @import("std");
 const wire = @import("wire.zig");
 const message = @import("message.zig");
+const trace = @import("trace.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -598,7 +599,13 @@ const Queue = struct {
     items: std.ArrayList(Entry) = .empty,
     head: usize = 0,
 
-    const Entry = struct { cmd: Command, query: ?[]u8 = null };
+    const Entry = struct {
+        cmd: Command,
+        query: ?[]u8 = null,
+        /// When it was sent (`Machine.stampSent`), on the driver's clock;
+        /// handed back in its `QueryEnd`.
+        sent_ns: i96 = 0,
+    };
 
     fn deinit(q: *Queue, gpa: Allocator) void {
         q.clear(gpa);
@@ -691,6 +698,11 @@ pub const Machine = struct {
     chunk_size: u32 = 0,
     /// Partial results are SINGLE_TUPLE, not TUPLES_CHUNK.
     single_row: bool = false,
+    /// Told when a simple query or a statement run ends (tracing); the
+    /// driver reports their start itself, when it sends them.
+    end_hook: ?EndHook = null,
+    /// What the query being answered has done so far (for `end_hook`).
+    acc: EndAcc = .{},
     /// The partial result being filled; `pending` keeps the columns and the
     /// tag (libpq's saved_result).
     chunk: ?Builder = null,
@@ -699,6 +711,68 @@ pub const Machine = struct {
     /// A last, not full, chunk handed out before `ready` (the query's
     /// TUPLES_OK, empty).
     ready_chunk: ?Result = null,
+
+    /// `end_hook`'s callback: the query ended, with what `QueryEnd` holds.
+    pub const EndHook = struct {
+        ctx: *anyopaque,
+        ended: *const fn (ctx: *anyopaque, e: QueryEnd) void,
+    };
+
+    pub const QueryEnd = struct {
+        kind: trace.QueryKind,
+        outcome: trace.QueryEnd.Outcome,
+        rows: u64,
+        statements: u32,
+        /// Valid during the call only.
+        tag: []const u8,
+        /// The `stampSent` time of the query.
+        sent_ns: i96,
+    };
+
+    const EndAcc = struct {
+        rows: u64 = 0,
+        statements: u32 = 0,
+        tag_buf: [63]u8 = undefined,
+        tag_len: u8 = 0,
+        failed: bool = false,
+        sqlstate: ?[5]u8 = null,
+
+        fn setTag(a: *EndAcc, tag: []const u8) void {
+            const n = @min(tag.len, a.tag_buf.len);
+            @memcpy(a.tag_buf[0..n], tag[0..n]);
+            a.tag_len = @intCast(n);
+        }
+    };
+
+    fn traced(cmd: ?Command) ?trace.QueryKind {
+        return switch (cmd orelse return null) {
+            .simple => .simple,
+            .extended => .extended,
+            else => null,
+        };
+    }
+
+    /// The query at the head of the queue ended: tell `end_hook`, start
+    /// the next one's count.
+    fn endHead(m: *Machine, outcome: trace.QueryEnd.Outcome) void {
+        const kind = traced(m.queue.first()) orelse return;
+        const sent_ns = m.queue.items.items[m.queue.head].sent_ns;
+        if (m.end_hook) |h| h.ended(h.ctx, .{
+            .kind = kind,
+            .outcome = outcome,
+            .rows = m.acc.rows,
+            .statements = m.acc.statements,
+            .tag = m.acc.tag_buf[0..m.acc.tag_len],
+            .sent_ns = sent_ns,
+        });
+        m.acc = .{};
+    }
+
+    /// Records when the command just sent (`sent`/`sentQuery`) went out.
+    pub fn stampSent(m: *Machine, ns: i96) void {
+        const items = m.queue.items.items;
+        if (items.len > m.queue.head) items[items.len - 1].sent_ns = ns;
+    }
 
     pub fn deinit(m: *Machine, gpa: Allocator) void {
         m.clearResults(gpa);
@@ -780,6 +854,7 @@ pub const Machine = struct {
         if (b.status != .tuples_ok) return error.ProtocolViolation;
         if (row.count != b.fields.items.len) return error.ProtocolViolation;
         b.ntuples += 1;
+        m.acc.rows += 1;
     }
 
     /// The number of commands sent and not finished.
@@ -864,6 +939,11 @@ pub const Machine = struct {
     /// the queue with the connection).
     pub fn lost(m: *Machine, gpa: Allocator) void {
         m.clearResults(gpa);
+        // Every query still waiting for its answer ends unanswered.
+        while (m.queue.len() != 0) {
+            m.endHead(.lost);
+            m.queue.pop(gpa);
+        }
         m.queue.clear(gpa);
         m.status = .idle;
     }
@@ -959,6 +1039,7 @@ pub const Machine = struct {
         m.resetPartial();
         m.conn_error.clearRetainingCapacity();
         if (m.pipeline == .aborted and head != .sync) {
+            m.endHead(.pipeline_aborted);
             m.ready = .{ .gpa = gpa, .status = .pipeline_aborted };
             m.status = .ready;
         } else m.status = .busy;
@@ -1001,6 +1082,11 @@ pub const Machine = struct {
         const head = m.queue.first();
         switch (msg) {
             .command_complete => |tag| {
+                if (traced(head) != null) {
+                    m.acc.statements +|= 1;
+                    m.acc.setTag(tag);
+                    if (head == .extended) m.endHead(.ok);
+                }
                 // The query API reads only the tag of a command without a
                 // result set (a pipeline's INSERTs): no result is built.
                 if (m.stream_rows and m.pending == null) {
@@ -1024,6 +1110,14 @@ pub const Machine = struct {
                 try m.finishPending(gpa);
             },
             .error_response => |f| {
+                if (traced(head) != null) {
+                    if (!m.acc.failed) {
+                        m.acc.failed = true;
+                        const code = f.get('C') orelse "";
+                        m.acc.sqlstate = if (code.len == 5) code[0..5].* else null;
+                    }
+                    if (head == .extended) m.endHead(.{ .server_error = m.acc.sqlstate });
+                }
                 if (m.pipeline != .off) m.pipeline = .aborted;
                 // libpq drops what was being built (rows of a failed query,
                 // a partial result not handed out yet).
@@ -1047,11 +1141,16 @@ pub const Machine = struct {
                     m.ready = .{ .gpa = gpa, .status = .pipeline_sync, .error_message = try gpa.dupe(u8, m.conn_error.items) };
                     m.status = .ready;
                 } else {
+                    if (head == .simple) m.endHead(if (m.acc.failed) .{ .server_error = m.acc.sqlstate } else .ok);
                     m.advance(gpa, true, false);
                     m.status = .idle;
                 }
             },
             .empty_query_response => {
+                if (traced(head) != null) {
+                    m.acc.statements +|= 1;
+                    if (head == .extended) m.endHead(.ok);
+                }
                 _ = m.open(.empty_query);
                 try m.finishPending(gpa);
             },
@@ -1089,6 +1188,7 @@ pub const Machine = struct {
             },
             .data_row => |row| {
                 if (m.stream_rows) return m.streamRow(row);
+                m.acc.rows += 1;
                 const b = if (m.pending) |*p| p else return error.ProtocolViolation;
                 if (b.status != .tuples_ok) return error.ProtocolViolation;
                 if (m.chunk_size == 0) return b.addRow(gpa, row);
@@ -1870,7 +1970,7 @@ fn sendText(m: *Machine, cmd: Command, text: []const u8) !void {
 test "error texts: the query kept only for a statement position, the encoding of the moment, the cycle's text" {
     var m: Machine = .{};
     defer m.deinit(gpa_t);
-    m.settings.display.encoding = .single_byte;
+    m.settings.display.encoding = .latin1;
     try sendText(&m, .simple, "é\nx");
     try feedAll(&m, &.{tmsg('E', "SERROR\x00Mbad\x00P3\x00\x00")});
     var r = try expectResult(&m, .fatal_error);

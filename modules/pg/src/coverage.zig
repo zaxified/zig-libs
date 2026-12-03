@@ -95,7 +95,7 @@ pub const exports = [_]Entry{
     .{ .name = "PQdescribePortal", .status = .{ .done = "libpq.describePortal" } },
     .{ .name = "PQdescribePrepared", .status = .{ .done = "libpq.describePrepared" } },
     .{ .name = "PQdisplayTuples", .status = no(printer) },
-    .{ .name = "PQdsplen", .status = no("a character's display columns need Unicode's East Asian Width and combining-mark tables, which the module does not ship (Config.wide_char is the caller's); psql's printer, the one user, is not here either") },
+    .{ .name = "PQdsplen", .status = no("in UTF-8 a character's display columns need Unicode's East Asian Width and combining-mark tables, which the module does not ship (Config.wide_char is the caller's); the other encodings' widths are encoding.Encoding.columns, the error cursor's; psql's printer, the one user, is not here either") },
     .{ .name = "PQencryptPassword", .status = no("deprecated, MD5 only and unaware of the server's password_encryption; PQencryptPasswordConn's equivalent is libpq.encryptPasswordConn") },
     .{ .name = "PQencryptPasswordConn", .status = .{ .done = "libpq.encryptPasswordConn (Conn.encryptPassword)" } },
     .{ .name = "PQendcopy", .status = no(legacy_copy) },

@@ -34,6 +34,85 @@ pub const Event = union(enum) {
     /// The server's one-byte answer to SSLRequest (`kind` "SSLResponse") or
     /// GSSENCRequest ("GSSENCResponse").
     char_response: struct { kind: []const u8, byte: u8 },
+    /// A query was sent: a simple query (`.simple`, any number of
+    /// statements) or a statement run (`.extended`). One `query_end`
+    /// follows for each, in the order they were sent.
+    query_start: QueryStart,
+    /// A query sent earlier is answered (or never will be).
+    query_end: QueryEnd,
+    /// The connect tries one address of a host (the `Diagnostic.Attempt`
+    /// that `connect_end` reports comes after it).
+    connect_start: ConnectStart,
+    /// One entry of the connect's `Diagnostic`: an address tried, or a host
+    /// skipped before connecting (then without a `connect_start`).
+    connect_end: ConnectEnd,
+};
+
+pub const QueryKind = enum {
+    /// Query: the text holds any number of statements.
+    simple,
+    /// Parse/Bind/Execute, or Bind/Execute of a prepared statement.
+    extended,
+};
+
+pub const QueryStart = struct {
+    kind: QueryKind,
+    /// The SQL text; null for a prepared statement's run (see `statement`).
+    sql: ?[]const u8,
+    /// The prepared statement run, by its server-side name; null otherwise
+    /// (and "" for the unnamed statement a prepared run uses).
+    statement: ?[]const u8 = null,
+};
+
+pub const QueryEnd = struct {
+    kind: QueryKind,
+    outcome: Outcome,
+    /// Data rows the server sent for it (summed over a simple query's
+    /// statements; counted also when rows are streamed to the caller).
+    rows: u64,
+    /// The statements that completed (CommandComplete or EmptyQuery):
+    /// 1 for a statement run, any number for a simple query.
+    statements: u32,
+    /// The last CommandComplete tag ("" when none), cut at 63 bytes;
+    /// `query.Complete.init(tag)` reads its row count.
+    tag: []const u8,
+    /// From `query_start` to here, on the awake clock (connection-side:
+    /// it includes the wait for earlier queries in a pipeline).
+    duration_ns: u64,
+
+    pub const Outcome = union(enum) {
+        /// Every statement ran (a simple query's last one ended it).
+        ok,
+        /// The server's error: its SQLSTATE, null when it sent none (the
+        /// first error of a simple query; the statements after it were not
+        /// run).
+        server_error: ?[5]u8,
+        /// Skipped by the server: an earlier error aborted the pipeline.
+        pipeline_aborted,
+        /// The connection ended before the answer.
+        lost,
+    };
+};
+
+pub const ConnectStart = struct {
+    /// The host's index in `Config.hosts`, and what it names (`host`, or
+    /// `hostaddr` when only that is given; "" for the default).
+    host_index: usize,
+    host: []const u8,
+    port: u16,
+    /// The address tried (an IP address, or the Unix socket).
+    address: @FieldType(Attempt, "address"),
+};
+
+const Attempt = @import("conn.zig").Diagnostic.Attempt;
+
+pub const ConnectEnd = struct {
+    host: []const u8,
+    /// How it went: the `Diagnostic` entry (address, verdict, SQLSTATE,
+    /// error).
+    attempt: Attempt,
+    /// From `connect_start` (0 for a host skipped before connecting).
+    duration_ns: u64,
 };
 
 /// Receives a connection's events (`Config.tracer`). Called on the
@@ -74,6 +153,11 @@ pub const LibpqText = struct {
     }
 
     pub fn write(t: *LibpqText, e: Event) Writer.Error!void {
+        // PQtrace prints protocol messages only.
+        switch (e) {
+            .message, .char_response => {},
+            .query_start, .query_end, .connect_start, .connect_end => return,
+        }
         try t.timestamp();
         switch (e) {
             .char_response => |r| {
@@ -86,6 +170,7 @@ pub const LibpqText = struct {
                     try formatTagged(t, m.direction, tag, m.payload);
                 } else try formatUntagged(t.w, m.payload, t.flags.regress_mode);
             },
+            .query_start, .query_end, .connect_start, .connect_end => unreachable,
         }
     }
 

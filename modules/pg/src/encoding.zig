@@ -151,6 +151,22 @@ pub const Encoding = enum(u8) {
         return std.mem.indexOfScalar(u8, s[0..@min(n, s.len)], 0) orelse @min(n, s.len);
     }
 
+    /// The screen columns of the character whose first byte is `lead`, as
+    /// libpq's error cursor counts them: PQdsplen by the first byte, a
+    /// control character (PQdsplen 0 or -1) taken as one column. East Asian
+    /// characters take two; EUC-JP's half-width katakana (after SS2) and
+    /// Shift JIS's (0xa1..0xdf) one. UTF-8 is one here: its wide characters
+    /// need Unicode data (`message.Display.wide`).
+    pub fn columns(e: Encoding, lead: u8) u2 {
+        if (lead < 0x80) return 1;
+        return switch (e) {
+            .euc_jp, .euc_jis_2004 => if (lead == 0x8e) 1 else 2,
+            .sjis, .shift_jis_2004 => if (lead >= 0xa1 and lead <= 0xdf) 1 else 2,
+            .euc_cn, .euc_kr, .euc_tw, .johab, .big5, .gbk, .uhc, .gb18030 => 2,
+            else => 1,
+        };
+    }
+
     /// The length of the valid character at the start of `s`, or null when
     /// the bytes there are not one (invalid, or cut off by the end of `s`).
     /// A NUL is never part of a character; ASCII is always one byte.

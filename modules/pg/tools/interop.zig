@@ -2145,6 +2145,35 @@ fn rowModeScript(s: anytype) !void {
 
 /// Error and notice texts (PQresultErrorMessage, PQresultVerboseErrorMessage,
 /// PQerrorMessage) under each verbosity and context setting.
+/// Per multibyte client encoding: a few characters the server converts (by
+/// the encodings' published code charts): kanji, kana (Shift JIS one byte,
+/// EUC-JP after SS2), JIS X 0212 after SS3, CNS plane 2 after SS2 (EUC-TW),
+/// a GB18030 four-byte character (U+00A5), Hangul (EUC-KR/UHC/JOHAB), and
+/// a GBK/UHC extension character.
+const cursor_samples = [_][2][]const u8{
+    .{ "EUC_JP", "\xc6\xfc\xcb\xdc\x8e\xb1\x8f\xb0\xa1" },
+    .{ "EUC_JIS_2004", "\xc6\xfc\xcb\xdc\x8e\xb1" },
+    .{ "SJIS", "\x93\xfa\x96\x7b\xb1" },
+    .{ "SHIFT_JIS_2004", "\x93\xfa\x96\x7b\xb1" },
+    .{ "EUC_CN", "\xd6\xd0\xce\xc4" },
+    .{ "EUC_KR", "\xc7\xd1\xb1\xdb" },
+    .{ "EUC_TW", "\xc4\xe3\x8e\xa2\xa1\xa1" },
+    .{ "BIG5", "\xa4\xa4\xa4\xe5" },
+    .{ "GBK", "\xd6\xd0\xce\xc4\x81\x40" },
+    .{ "UHC", "\xc7\xd1\xb1\xdb\x81\x41" },
+    .{ "GB18030", "\xd6\xd0\x81\x30\x84\x36" },
+    .{ "JOHAB", "\x88\x61\x88\x62" },
+};
+
+fn comptimeRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
+    return comptime blk: {
+        var out: [s.len * n]u8 = undefined;
+        for (0..n) |i| @memcpy(out[i * s.len ..][0..s.len], s);
+        const final = out;
+        break :blk &final;
+    };
+}
+
 fn errorTextScript(s: anytype) !void {
     const wide_line = "SELECT '" ++ "\u{4e2d}\u{6587}" ++ "' FRM t";
     const long_tail: [80]u8 = @splat('a');
@@ -2175,6 +2204,14 @@ fn errorTextScript(s: anytype) !void {
     // A single-byte client encoding counts bytes.
     try s.q("SET client_encoding = 'LATIN1'");
     try s.q("SELECT '\xe9\xe9', y FROM (SELECT 1) AS q");
+    // The multibyte client encodings count characters by their first bytes
+    // and give East Asian ones two columns (half-width kana one): a short
+    // line, and one cut around the cursor.
+    inline for (cursor_samples) |cs| {
+        try s.q("SET client_encoding = '" ++ cs[0] ++ "'");
+        try s.q("SELECT '" ++ cs[1] ++ "', y FROM (SELECT 1) AS q");
+        try s.q("SELECT '" ++ comptimeRepeat(cs[1], 6) ++ "', y, '" ++ comptimeRepeat(cs[1], 6) ++ "' FROM (SELECT 1) AS q");
+    }
     try s.q("RESET client_encoding");
     // Asynchronous and pipelined errors carry their texts too.
     try s.sq("SELECT 1; SELECT 1 FRM t");
@@ -3636,6 +3673,11 @@ fn oursEncinfo(a: std.mem.Allocator, w: *std.Io.Writer) !void {
                 }
             }
         }
+        if (id == enc.utf8_id) continue;
+        try w.print("dsplen {d} ", .{id});
+        const e = pg.Encoding.fromId(id).?;
+        for (0..256) |b0| try w.print("{d}", .{e.columns(@intCast(b0))});
+        try w.writeByte('\n');
     }
 }
 

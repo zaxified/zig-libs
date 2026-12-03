@@ -46,7 +46,9 @@
 //!                                 name candidate of `enc_corpus.zig` (pg_char_to_encoding,
 //!                                 pg_valid_server_encoding), and `mblen`/`mblenb`/`mblens`
 //!                                 lines with PQmblen / PQmblenBounded per encoding, lead
-//!                                 and second byte (`enc_corpus.zig`)
+//!                                 and second byte (`enc_corpus.zig`), and a `dsplen`
+//!                                 line per encoding but UTF8 (PQdsplen by lead byte, at
+//!                                 least 1, as the error cursor counts columns)
 //!     pgoracle escape [<enc> <func> <part> <lead>]
 //!                                 the escape digests of `enc_corpus.zig` for every
 //!                                 client encoding (and an unknown one), against the
@@ -838,6 +840,7 @@ fn encInfo(gpa: std.mem.Allocator, lib: *std.DynLib, out: *std.Io.Writer) !void 
     const valid = lib.lookup(*const fn ([*:0]const u8) callconv(.c) c_int, "pg_valid_server_encoding") orelse return error.Missing;
     const mblen = lib.lookup(*const fn ([*:0]const u8, c_int) callconv(.c) c_int, "PQmblen") orelse return error.Missing;
     const bounded = lib.lookup(*const fn ([*:0]const u8, c_int) callconv(.c) c_int, "PQmblenBounded") orelse return error.Missing;
+    const dsplen = lib.lookup(*const fn ([*:0]const u8, c_int) callconv(.c) c_int, "PQdsplen") orelse return error.Missing;
     var id: c_int = -1;
     while (id <= corpus.max_encoding_id) : (id += 1) {
         try out.print("id {d} {x} {d}\n", .{ id, std.mem.span(to_char(id)), valid_id(id) });
@@ -869,6 +872,16 @@ fn encInfo(gpa: std.mem.Allocator, lib: *std.DynLib, out: *std.Io.Writer) !void 
                 }
             }
         }
+        // The error cursor's columns: PQdsplen by the first byte, 0 and -1
+        // (control characters) taken as 1 as reportErrorPosition takes them.
+        // UTF-8's widths come from Unicode data, which pg leaves to the caller.
+        if (id == corpus.utf8_id) continue;
+        try out.print("dsplen {d} ", .{id});
+        for (0..256) |b0| {
+            const s: [5]u8 = .{ @intCast(b0), 0xa1, 0xa1, 0xa1, 0 };
+            try out.print("{d}", .{@max(1, dsplen(@ptrCast(&s), id))});
+        }
+        try out.writeByte('\n');
     }
 }
 

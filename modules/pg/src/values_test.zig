@@ -87,7 +87,7 @@ test "write: context visibility, the client encoding and wide characters place w
     {
         // LATIN1: 'é' is one byte, one character; FRM is character 12.
         const b = body(&buf, &.{ .{ 'S', "ERROR" }, .{ 'V', "ERROR" }, .{ 'M', "syntax error" }, .{ 'P', "12" } });
-        var se = try ServerError.init(testing.allocator, .{ .bytes = b }, true, "SELECT '\xe9' FRM t", .single_byte);
+        var se = try ServerError.init(testing.allocator, .{ .bytes = b }, true, "SELECT '\xe9' FRM t", .latin1);
         defer se.deinit();
         const t = try render(&se, .{});
         defer testing.allocator.free(t);
@@ -118,7 +118,7 @@ test "write: the client encoding decides what a character is under the cursor" {
     // In a single-byte encoding the two bytes of UTF-8 'é' are two
     // characters, never decoded: no wide character among them.
     const b = body(&buf, &.{ .{ 'S', "ERROR" }, .{ 'V', "ERROR" }, .{ 'M', "syntax error" }, .{ 'P', "13" } });
-    var se = try ServerError.init(testing.allocator, .{ .bytes = b }, true, "SELECT '\xc3\xa9' FRM t", .single_byte);
+    var se = try ServerError.init(testing.allocator, .{ .bytes = b }, true, "SELECT '\xc3\xa9' FRM t", .latin1);
     defer se.deinit();
     const t = try render(&se, .{ .wide_char = isLatinSmallEAcute });
     defer testing.allocator.free(t);
