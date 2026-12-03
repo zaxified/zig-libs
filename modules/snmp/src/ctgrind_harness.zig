@@ -17,10 +17,8 @@
 //!    public.
 //!  * `aes` — the localized privacy key and the scopedPDU tainted through
 //!    `priv.encrypt`/`decrypt` with AES-128-CFB (RFC 3826) and the four AES-192/256-CFB protocols.
-//!  * `des` — the same with DES-CBC (RFC 3414 §8). EXPECTED NON-ZERO: the
-//!    module's `des.zig` is a table-driven DES (S-boxes and permutation
-//!    tables indexed by key- and data-dependent values). Recorded as an open
-//!    finding; SNMPv3 DES is legacy and replacing it is the owner's call.
+//!  * `des` — the same with DES-CBC (RFC 3414 §8), over the `des` module
+//!    since 2026-12-03 (the table-driven DES it replaced measured 256).
 //!
 //! The salt, engine boots/time and lengths are public.
 //!

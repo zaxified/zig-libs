@@ -915,7 +915,7 @@ declare -A PATTERN=(
     [snmp/kdf]='usm[.]zig|burn[.]zig'
     [snmp/auth]='usm[.]zig|burn[.]zig'
     [snmp/aes]='priv[.]zig|burn[.]zig'
-    [snmp/des]='priv[.]zig|des[.]zig|burn[.]zig'
+    [snmp/des]='priv[.]zig|des[.]zig|burn[.]zig|root[.]zig' # root.zig: the des module's (2026-12-03)
     # aes192 (2026-10-10): own key expansion + std's round primitive. std's AES
     # files are named on purpose -- the rounds ARE this module's rounds, on
     # whichever backend the build's CPU selects (skylake here: aesni.zig).
