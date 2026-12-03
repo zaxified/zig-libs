@@ -32,7 +32,8 @@ scripts/lib/capped zig build-exe --cache-dir <scratch>/zc \
   -femit-bin=<scratch>/verify_response_probe \
   --dep websocket --dep http -Mmain=modules/websocket/tools/verify_response_probe.zig \
   --dep http -Mwebsocket=modules/websocket/src/root.zig \
-  --dep netaddr --dep datefmt --dep tlsclient --dep crc32 --dep b64ct --dep proxyproto --dep tlsserver -Mhttp=modules/http/src/root.zig \
+  --dep netaddr --dep datefmt --dep tlsclient --dep crc32 --dep b64ct --dep proxyproto --dep tlsserver --dep deadline -Mhttp=modules/http/src/root.zig \
+  -Mdeadline=modules/deadline/src/root.zig \
   -Mb64ct=modules/b64ct/src/root.zig \
   -Mcrc32=modules/crc32/src/root.zig \
   --dep x509 --dep p256 --dep p384 --dep p521 --dep rsa --dep tlsresume --dep ct25519 --dep mlkem -Mtlsclient=modules/tlsclient/src/root.zig \

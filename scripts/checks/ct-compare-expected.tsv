@@ -54,7 +54,6 @@ modules/opaque/src/protocol.zig	3
 modules/opcua/src/security.zig	1
 modules/opcua/src/server.zig	1
 modules/otp/src/root.zig	4
-modules/pg/src/scram.zig	1
 # rsa 2026-10-14: +7 plain compares, all public or test-only: the PEM label "ENCRYPTED PRIVATE KEY", the PBES2/PBKDF2 OIDs and an OID-arc prefix (oidUnderArc), and three in tests / the fuzz round-trip helpers (written PEM vs re-written PEM).
 # rsa 2026-10-14 (later): 4 -> 3 constant-time: verifyPkcs1v15's whole-encoding compare moved from
 # timing_safe.eql over the 1 KiB capacity to an OR-of-XOR accumulator over the k octets (still
@@ -63,10 +62,11 @@ modules/pg/src/scram.zig	1
 modules/rsa/src/root.zig	3
 # s7comm 2026-11-19: the responder compares a session password (group 5) with std.crypto.timing_safe.eql.
 modules/s7comm/src/server.zig	1
+# sasl 2026-12-03: the SCRAM client's ServerSignature compare moved here from pg/src/scram.zig and smtp/src/auth.zig (both now wrap sasl.scram.Client, so their pins went to 0); the second is the new server's ClientProof check (StoredKey).
+modules/sasl/src/scram.zig	2
 modules/sealedbox/src/xsalsa20poly1305.zig	1
 modules/sessions/src/csrf.zig	2
 modules/signal/src/xeddsa.zig	2
-modules/smtp/src/auth.zig	1
 modules/snmp/src/usm.zig	5
 modules/sntp/src/root.zig	1
 modules/spake2plus/src/root.zig	2
