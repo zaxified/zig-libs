@@ -58,9 +58,11 @@ offer -- ML-DSA alone admits only a server holding an ML-DSA key -- and a server
 it is refused (RFC 8446 §4.4.3; std checked nothing). std's `Certificate.Bundle` silently drops a
 root std cannot parse (ML-DSA, SLH-DSA), so `Options.anchors` takes DER trust anchors next to the
 bundle, verified by `x509` itself: an all-ML-DSA PKI is trusted through them (with an empty
-bundle, they are the whole store). Not post-quantum yet: the client's own certificate key
-(`ClientAuth.PrivateKey` has no ML-DSA, Backlog) and `.self_signed` (std's parser, so an ML-DSA
-self-signed certificate is refused).
+bundle, they are the whole store). Client certificates sign with ML-DSA-44/65/87 too
+(`ClientAuth.PrivateKey.mldsa*`, by pointer to std's expanded key; `ClientKeyPair` reads RFC 9881
+PKCS#8 in the seed or seed-and-expanded form, refuses the expanded-only one as `jwt` and
+`tlsserver` do), TLS 1.3 only, signed through `tls13.certverify` under its burn. Not
+post-quantum: `.self_signed` (std's parser, so an ML-DSA self-signed certificate is refused).
 
 **Defaults are Go's `crypto/tls` client's** (owner decision). The ClientHello is built at run
 time (`hello.zig`): Go 1.26's groups (X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024,
@@ -304,6 +306,13 @@ marked `zig-libs tlsclient` in `Client.zig`:
   frame (272 / 368 / 560 KiB for ML-DSA-44 / 65 / 87: std's verifier expands the matrix on the
   stack): about 1 MiB in all for ML-DSA-87. Offering ML-DSA is the default; a caller on a smaller
   stack narrows `Options.signature_algorithms`.
+- **Client certificates:** Certificate + CertificateVerify at most `max_client_auth_len` (32 KiB
+  since 2026-12-03, 16 before: an ML-DSA-87 leaf and intermediate with their 4627-octet signature).
+  An ML-DSA client key signs with up to `tls13.certverify.signStackRequirement` (416 KiB for
+  ML-DSA-87) below the handshake; `ClientKeyPair.fromPem` expands an ML-DSA key on the heap (std's
+  pair, up to ~110 KiB) under a burn of up to 1.25 MiB of stack (ML-DSA-87). The client-auth
+  buffers are declared once in `init`'s frame, not per suite: per suite, ML-DSA's sizes made the
+  frame 502 KiB, past the burn (the ReleaseFast stack probe caught it); now 178 KiB.
 - **`anchors`:** at most `verify.max_extra_anchors` (16), else `error.AnchorsInvalid`; used under
   `ca = .bundle` only. **`signature_algorithms`:** non-empty, each one of `hello.signature_algorithms`,
   no repeats, else `error.SignatureSchemesInvalid`. **ML-KEM-1024** is in `supported_groups`, not in
@@ -393,7 +402,10 @@ Run `scripts/modtest tlsclient` (Debug; the OpenSSL tests skip when `openssl` is
   day std reads ML-DSA); ML-DSA-only `signature_algorithms` against an ECDSA server is OpenSSL's
   `handshake_failure` in TLS 1.3 and 1.2; standalone ML-KEM-1024 offered alone and reached by a
   HelloRetryRequest from the default shares, and absent from the default groups (no common group).
-  Offline (`Client.zig`): each ML-DSA set verifies under its own scheme only, never in TLS 1.2, never
+  ML-DSA-44/65/87 client certificates loaded by `ClientKeyPair` from OpenSSL's PKCS#8 (seed+expanded
+  and seed-only), accepted by `s_server -Verify` against the ML-DSA root; the expanded-only form
+  `UnsupportedKey`, another set's leaf `KeyMismatch`; in TLS 1.2 no certificate is sent (`-Verify`
+  refuses). Offline (`Client.zig`): each ML-DSA set verifies under its own scheme only, never in TLS 1.2, never
   unoffered; a flipped bit, other content or a short signature fails; the leaf key's RFC 9881 checks;
   the ML-KEM-1024 share, ciphertext length and secret.
 - **Mutation, delta 2026-12-02** (the RSASSA-PSS leaf: the x509 fallback, the leaf expiry, the issuer lookup):
@@ -554,12 +566,6 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
 
 ## Backlog / deferred
 
-- **ML-DSA client certificates** (2026-12-03): `ClientAuth.PrivateKey` and `ClientKeyPair` sign with
-  P-256, P-384, Ed25519 and RSA only, so mutual TLS is not post-quantum on the client's side yet
-  (`tlsserver` already verifies an ML-DSA client leaf). Needs ML-DSA arms in `PrivateKey` (by
-  pointer, as `rsa`: std's secret key is 2.5-4.9 KiB), `max_signature_len` raised to ML-DSA-87's
-  4627 octets, `keycodec`'s ML-DSA PKCS#8 in `ClientKeyPair`, signing through `tls13.certverify`
-  (its burn; sign stack up to 416 KiB). Source-breaking for an exhaustive `switch` over `PrivateKey`.
 - **`.self_signed` with an ML-DSA certificate** (2026-12-03): refused, std's parser does not read it.
   `anchors = &.{the certificate}` under `ca = .bundle` with an empty bundle trusts it instead.
 

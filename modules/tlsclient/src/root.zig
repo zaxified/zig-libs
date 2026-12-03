@@ -19,7 +19,7 @@
 //! `Options` fields, so a consumer switches by changing one import. Since the
 //! S2 work (2026-10-13) the defaults are Go `crypto/tls`'s client's and the
 //! options cover Go's: version bounds, group preferences, HelloRetryRequest,
-//! ALPN, client certificates (TLS 1.3 and 1.2, ECDSA/Ed25519/RSA, a selection
+//! ALPN, client certificates (TLS 1.3 and 1.2, ECDSA/Ed25519/RSA/ML-DSA, a selection
 //! callback), a session view with a verification hook, OCSP/SCT, the
 //! keying-material exporter, TLS 1.3 resumption. std's ClientHello stays
 //! reachable (`Client.std_groups`). SPEC.md lists them and what is deferred.
@@ -42,7 +42,7 @@ comptime {
 pub const meta = .{
     // The module catalog's one-line entry -- README.md's table is rendered
     // from this by `zig build gen-catalog`.
-    .doc = "std's TLS 1.3/1.2 client with the server chain verified by RFC 5280 (x509.verifyChain) — closes ziglang/zig #35877 — grown to Go crypto/tls client parity: Go's defaults (2 key shares + HelloRetryRequest, OCSP/SCT, EMS), client certificates incl. RSA and TLS 1.2, session view + verification hook, exporter, TLS 1.3 and TLS 1.2 (RFC 5077) resumption.",
+    .doc = "std's TLS 1.3/1.2 client with the server chain verified by RFC 5280 (x509.verifyChain) — closes ziglang/zig #35877 — grown to Go crypto/tls client parity: Go's defaults (2 key shares + HelloRetryRequest, OCSP/SCT, EMS), client certificates incl. RSA and TLS 1.2, session view + verification hook, exporter, TLS 1.3 and TLS 1.2 (RFC 5077) resumption; post-quantum: ML-KEM hybrid key exchange by default (+ ML-KEM-1024), ML-DSA server and client certificates, ML-DSA trust anchors.",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,

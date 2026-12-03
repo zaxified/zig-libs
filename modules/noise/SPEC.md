@@ -182,7 +182,7 @@ NOT covered, honestly:
 
 ## Backlog / deferred
 
-None open.
+- **Post-quantum handshake** (PQ audit 2026-12-03): every pattern here is X25519/X448 only, so a recorded handshake falls to a future quantum attacker. The candidates are KEM-based patterns (PQNoise) or the `hfs` hybrid-forward-secrecy modifier with ML-KEM (Nyquist advertises post-quantum extensions); neither is in the Noise specification proper. `hpke`/`mlkem` already have the KEMs. Revisit when one of them settles into a spec revision or a widely deployed protocol (e.g. a WireGuard successor) uses it.
 
 ## Anchoring
 

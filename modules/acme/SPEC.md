@@ -325,6 +325,8 @@ and its offline replay inside the lane (see *Anchoring*); `zig build interop-acm
 
 ## Backlog / deferred
 
+- **ML-DSA account and certificate keys** (PQ audit 2026-12-03): the account JWS and the CSR key are P-256/P-384/P-521/RSA. No public ACME CA is known to issue ML-DSA certificates as of 2026-12-03, nor does Pebble; add them when one does. `jwt` (RFC 9964 ML-DSA JWS) and `x509` (ML-DSA chains) already have the parts.
+
 - *BOUNCED (waits-external):* **dns-persist-01** *(owner: backlog)*: draft-ietf-acme-dns-persist, lego only; wait for Pebble / a production CA.
 - *BOUNCED (other):* **A scheduled run against Let's Encrypt STAGING itself** (Boulder, a public name, port 80): out of scope for a
   loopback lane; Pebble is the only CA the module has run against.

@@ -606,8 +606,10 @@ fn leafEntryExtensions(ci: *ConnectionInfo, exts: tls.Decoder, want_ocsp: bool, 
 
 /// Longest ALPN extension payload offered (the protocol_name_list).
 pub const max_alpn_len = 512;
-/// Most bytes of client Certificate + CertificateVerify messages.
-pub const max_client_auth_len = 16 * 1024;
+/// Most bytes of client Certificate + CertificateVerify messages: 32 KiB
+/// since 2026-12-03 (16 before), room for an ML-DSA-87 leaf (~7.5 KiB) and
+/// intermediate plus its 4627-octet signature.
+pub const max_client_auth_len = 32 * 1024;
 
 pub const ClientAuth = struct {
     /// DER certificates, leaf first. Borrowed during `init`.
@@ -629,6 +631,15 @@ pub const ClientAuth = struct {
         /// RSA-PSS (rsa_pss_rsae_*); TLS 1.2 PKCS#1 v1.5 or PSS -- the first
         /// of the server's schemes that fits.
         rsa: *const rsa.KeyPair,
+        /// An ML-DSA (FIPS 204) secret key, std's expanded form, borrowed
+        /// (2026-12-03). Signs its own parameter set's scheme (mldsa44 /
+        /// 65 / 87, draft-ietf-tls-mldsa), TLS 1.3 only, hedged with the
+        /// handshake's CSPRNG, through `tls13.certverify` under its burn:
+        /// up to `tls13.certverify.signStackRequirement` (416 KiB for
+        /// ML-DSA-87) of stack below the handshake.
+        mldsa44: *const x509.MlDsa.Impl(.ml_dsa_44).SecretKey,
+        mldsa65: *const x509.MlDsa.Impl(.ml_dsa_65).SecretKey,
+        mldsa87: *const x509.MlDsa.Impl(.ml_dsa_87).SecretKey,
 
         /// The TLS 1.3 scheme a key signs with by default.
         pub fn scheme(k: *const PrivateKey) tls.SignatureScheme {
@@ -637,6 +648,9 @@ pub const ClientAuth = struct {
                 .ecdsa_secp384r1_sha384 => .ecdsa_secp384r1_sha384,
                 .ed25519 => .ed25519,
                 .rsa => .rsa_pss_rsae_sha256,
+                .mldsa44 => hello.mldsa44,
+                .mldsa65 => hello.mldsa65,
+                .mldsa87 => hello.mldsa87,
             };
         }
 
@@ -653,6 +667,9 @@ pub const ClientAuth = struct {
                 .ecdsa_secp384r1_sha384 => if (version == .tls_1_3) s == .ecdsa_secp384r1_sha384 else ecdsa_any,
                 .ed25519 => version == .tls_1_3 and s == .ed25519,
                 .rsa => pss or (version == .tls_1_2 and pkcs1),
+                .mldsa44 => version == .tls_1_3 and s == hello.mldsa44,
+                .mldsa65 => version == .tls_1_3 and s == hello.mldsa65,
+                .mldsa87 => version == .tls_1_3 and s == hello.mldsa87,
             };
         }
     };
@@ -673,8 +690,9 @@ pub const ClientAuthSelect = struct {
     select: *const fn (context: ?*anyopaque, info: *const CertificateRequestInfo) ?ClientAuth,
 };
 
-/// The longest signature `signCertificateVerify` writes (RSA-4096).
-pub const max_signature_len = 512;
+/// The longest signature `signCertificateVerify` writes: ML-DSA-87's 4627
+/// octets (RSA-4096's 512 before 2026-12-03).
+pub const max_signature_len = tls13.certverify.max_signature_len;
 
 pub const InitError = error{
     InsufficientEntropy,
@@ -1015,6 +1033,14 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     // zig-libs tlsclient: client authentication -- the server's
     // CertificateRequest, when one came.
     var cert_request: ?CertRequest = null;
+    // zig-libs tlsclient: the client-authentication buffers, once for every
+    // suite and both versions (TLS 1.2 and 1.3 never meet in one handshake).
+    // Declared inside the per-suite `inline else` arms they were one copy per
+    // suite in this frame: with ML-DSA's sizes (2026-12-03) that was +205 KiB,
+    // past the dead-stack burn (ReleaseFast stack probe).
+    var auth_buf: [max_client_auth_len]u8 = undefined;
+    var cv12_buf: [8 + max_signature_len]u8 = undefined;
+    var sig12_buf: [max_signature_len]u8 = undefined;
 
     // zig-libs tlsclient: defined until the ServerHello sets it (std left it
     // undefined and compared it in several message handlers before then; a
@@ -2048,8 +2074,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                 // zig-libs tlsclient: TLS 1.2 client authentication
                                 // (RFC 5246 §7.4.6, §7.4.8): Certificate before
                                 // ClientKeyExchange, CertificateVerify after it.
-                                var cert12_buf: [max_client_auth_len]u8 = undefined;
-                                const cert12: []const u8 = if (cert_request) |*req| try clientCertificate12(&cert12_buf, req) else "";
+                                const cert12: []const u8 = if (cert_request) |*req| try clientCertificate12(&auth_buf, req) else "";
                                 p.transcript_hash.update(cert12);
                                 if (cv12) |*h| h.update(cert12);
                                 p.transcript_hash.update(client_key_exchange_prefix[tls.record_header_len..]);
@@ -2091,13 +2116,11 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                     &.{ "key expansion", &server_hello_rand, &client_hello_rand },
                                     @sizeOf(P.Tls_1_2),
                                 );
-                                var cv12_buf: [8 + max_signature_len]u8 = undefined;
                                 const cv12_msg: []const u8 = if (cert_request) |*req| cv: {
                                     if (!req.scheme_ok) break :cv "";
                                     var dig: [64]u8 = undefined;
                                     const dlen = cv12.?.digest(req.scheme, &dig);
-                                    var sig_buf: [max_signature_len]u8 = undefined;
-                                    const sig = try signCertificateVerify(&sig_buf, req.auth.?.key, req.scheme, .{ .digest = dig[0..dlen] }, auth_csprng.random());
+                                    const sig = try signCertificateVerify(&sig12_buf, req.auth.?.key, req.scheme, .{ .digest = dig[0..dlen] }, auth_csprng.random());
                                     var cw: Writer = .fixed(&cv12_buf);
                                     try writeCertificateVerify(&cw, req.scheme, sig);
                                     break :cv cw.buffered();
@@ -2237,7 +2260,6 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                     // transcript through the server Finished;
                                     // the client Finished covers our
                                     // Certificate and CertificateVerify too.
-                                    var auth_buf: [max_client_auth_len]u8 = undefined;
                                     const auth_msgs: []const u8 = if (cert_request) |*req|
                                         try clientAuthMessages(&auth_buf, req, &p.transcript_hash, auth_csprng.random())
                                     else
@@ -3002,7 +3024,7 @@ const CertRequest = struct {
             const type_ok = switch (auth.key.*) {
                 .rsa => req.rsa_ok,
                 .ecdsa_secp256r1_sha256, .ecdsa_secp384r1_sha384 => req.ecdsa_ok,
-                .ed25519 => false,
+                .ed25519, .mldsa44, .mldsa65, .mldsa87 => false,
             };
             if (!type_ok) return;
         }
@@ -3102,7 +3124,9 @@ fn parseCertRequest12(hsd: *tls.Decoder, cas: *[CertRequest.max_cas][]const u8, 
 /// with no acceptable certificate the client sends an empty Certificate and
 /// no CertificateVerify -- the server then decides (openssl `-verify`
 /// proceeds, `-Verify` aborts with certificate_required).
-fn clientAuthMessages(buf: *[max_client_auth_len]u8, req: *const CertRequest, transcript: anytype, random: std.Random) ![]const u8 {
+/// `noinline`: one instance per suite's transcript type, each with a
+/// signature buffer, would otherwise sit side by side in `init`'s frame.
+noinline fn clientAuthMessages(buf: *[max_client_auth_len]u8, req: *const CertRequest, transcript: anytype, random: std.Random) ![]const u8 {
     var w: Writer = .fixed(buf);
     const send_chain = req.scheme_ok;
     const chain: []const []const u8 = if (send_chain) req.auth.?.certificate_chain else &.{};
@@ -3286,6 +3310,20 @@ fn signCertificateVerifyBody(out: *[max_signature_len]u8, key: *const ClientAuth
                 return r catch error.ClientKeyInvalid;
             },
         },
+        // zig-libs tlsclient (2026-12-03): ML-DSA through tls13.certverify
+        // (pure ML-DSA, empty context, hedged; its own burn). A message only:
+        // TLS 1.2 (`.digest`) never selects these keys (`fits`).
+        inline .mldsa44, .mldsa65, .mldsa87 => |sk, tag| {
+            const m = switch (input) {
+                .message => |m| m,
+                .digest => return error.ClientKeyInvalid,
+            };
+            const want = @field(hello, @tagName(tag));
+            if (scheme != want) return error.ClientKeyInvalid;
+            const sig = tls13.certverify.signContent(@field(tls13.certverify.SignatureScheme, @tagName(tag)), @unionInit(tls13.certverify.SecretKey, @tagName(tag), sk), m, random, out) catch
+                return error.ClientKeyInvalid;
+            return sig;
+        },
     }
 }
 
@@ -3306,7 +3344,9 @@ fn writePlainHandshake(output: *Writer, msg: []const u8) Writer.Error!void {
 
 /// Encrypt the concatenated handshake `parts` into TLS 1.3 records of at
 /// most 2^14 plaintext bytes each, sequence numbers from 0 (RFC 8446 §5.2).
-fn writeHandshakeRecords(comptime P: type, output: *Writer, parts: []const []const u8, key: [P.AEAD.key_length]u8, iv: [P.AEAD.nonce_length]u8) Writer.Error!void {
+/// `noinline` for the same reason (one instance per suite, a
+/// `max_client_auth_len` buffer each); its frame stays within `init`'s burn.
+noinline fn writeHandshakeRecords(comptime P: type, output: *Writer, parts: []const []const u8, key: [P.AEAD.key_length]u8, iv: [P.AEAD.nonce_length]u8) Writer.Error!void {
     var all: [max_client_auth_len + 4 + 64]u8 = undefined;
     var n: usize = 0;
     for (parts) |part| {
@@ -4230,7 +4270,7 @@ const KeyAlgo = enum {
 /// `tls13.certverify.verifyStackRequirement` (up to ~560 KiB for ML-DSA-87:
 /// std's verifier expands the matrix on the stack). The scheme must be the
 /// key's parameter set, as an ECDSA scheme must be the key's curve.
-fn verifyMlDsa(
+noinline fn verifyMlDsa(
     algo: KeyAlgo,
     pub_key: []const u8,
     scheme: tls.SignatureScheme,

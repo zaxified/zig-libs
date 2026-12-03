@@ -279,5 +279,7 @@ Run: `scripts/modtest jwe`. Tests sit beside the code (`src/root.zig`, `enc.zig`
 
 ## Backlog / deferred
 
+- **ML-KEM key management** (PQ audit 2026-12-03): no post-quantum `alg`; draft-ietf-jose-pqc-kem defines ML-KEM (and hybrid) key agreement for JWE, and `hpke`/`mlkem` have the parts. Waits for registered `alg` names (and a go-jose or panva/jose release to interoperate with).
+
 - *BOUNCED (quiet-host):* **Performance not measured** — the AES-GCM bulk path runs in `aesgcm` (see its Performance); jwe has no
   bench of its own. Needs a quiet host for numbers (quiet phase).

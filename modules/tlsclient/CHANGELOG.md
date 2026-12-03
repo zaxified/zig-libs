@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-03** — **Added (post-quantum):** ML-DSA client certificates.
+  - `ClientAuth.PrivateKey` gains `mldsa44`, `mldsa65`, `mldsa87` (pointers to std's expanded secret key), signing their own scheme in TLS 1.3 through `tls13.certverify` (hedged, under its burn); never selected in TLS 1.2. **Source-breaking** for an exhaustive `switch` over `PrivateKey`.
+  - `ClientKeyPair.fromPem` reads ML-DSA PKCS#8 (RFC 9881) in the seed or seed-and-expanded form (the two halves must agree); the expanded-only form is `UnsupportedKey`, as in `jwt` and `tlsserver`.
+  - `max_signature_len` is 4627 (ML-DSA-87; was 512), `max_client_auth_len` 32 KiB (was 16).
+  - Stack: the client-authentication buffers are declared once in `init`'s frame instead of once per cipher suite (with the new sizes the per-suite copies made the frame 502 KiB, past the dead-stack burn; now 178 KiB, below the 181 KiB before). `clientAuthMessages` and `writeHandshakeRecords` are `noinline`.
+  - Tested against OpenSSL 3.5 `s_server -Verify` with ML-DSA-44/65/87 client leaves.
+
 - **2026-12-03** — **Added (post-quantum):** ML-DSA server authentication, a standalone ML-KEM-1024 group, and two options.
   - **Behaviour change:** the ClientHello offers ML-DSA-65, -87 and -44 (draft-ietf-tls-mldsa, 0x0905/0x0906/0x0904) first in `signature_algorithms`, OpenSSL 3.5's default order (6 octets more), and a server's ML-DSA CertificateVerify is verified (through `tls13.certverify`, TLS 1.3 only); before, an ML-DSA server certificate was `TlsCertificateNotVerified`. The leaf's ML-DSA key is read through `x509` (RFC 9881: no parameters, the set's length). Stack: an ML-DSA-87 server needs up to 560 KiB more below `init` (SPEC, Limits).
   - **Behaviour change:** a server's CertificateVerify / ServerKeyExchange signed with a scheme the hello did not offer is `TlsBadSignatureScheme` (RFC 8446 §4.4.3); std checked nothing. With the default list no server that verified before is affected.

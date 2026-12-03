@@ -114,7 +114,7 @@ per reply (those limits as text are about 2.9 MB), lines of 512 bytes. `conf.Opt
 
 ## Backlog / deferred
 
-None open.
+- **Post-quantum key exchange** (PQ audit 2026-12-03): WireGuard's Noise_IKpsk2 is X25519 only; the protocol's own answer is its preshared-key slot, fed by an out-of-band post-quantum exchange (Rosenpass: Classic McEliece + ML-KEM, rotating the PSK periodically). This module already sets a peer's PSK; missing is the recipe and, possibly, a Rosenpass-compatible exchange. Not started: no standard beyond Rosenpass's own.
 
 ## What is deliberately not done
 

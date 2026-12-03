@@ -521,7 +521,7 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
 
 ## Backlog / deferred
 
-None open.
+- **Post-quantum host and user keys** (PQ audit 2026-12-03): KEX is already post-quantum by default (`mlkem768x25519-sha256`), but authentication is Ed25519/ECDSA/RSA. ML-DSA public-key algorithms for SSH exist only as an Internet-Draft and OpenSSH ships none as of 2026-12-03; add them when OpenSSH does (the interop reference). `sntrup761x25519-sha512`, OpenSSH's older PQ KEX, is not offered either: only needed for OpenSSH 8.5-9.8 peers, which also speak curve25519.
 
 ## Roadmap
 

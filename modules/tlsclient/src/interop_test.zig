@@ -11,6 +11,7 @@
 const std = @import("std");
 const Client = @import("Client.zig");
 const hello_msg = @import("hello.zig");
+const ClientKeyPair = @import("keypair.zig").ClientKeyPair;
 const x509 = @import("x509");
 const testing = std.testing;
 
@@ -1639,4 +1640,62 @@ test "interop (2026-12-03): standalone ML-KEM-1024 (CNSA 2.0) against OpenSSL 3.
     var srv = try Server.startProto(io, tmp.dir, "-tls1_3", "leaf.pem", "leaf.key.pem", "inter.pem", &.{ "-groups", "MLKEM1024", "-rev" });
     defer srv.stop(io);
     try testing.expectError(error.TlsAlert, session(io, srv.port, &bundle, .{}));
+}
+
+test "interop (2026-12-03): ML-DSA-44/65/87 client certificates (ClientKeyPair from OpenSSL's PKCS#8, seed+expanded and seed-only) verified by openssl -Verify; TLS 1.2 sends none; the expanded-only form is refused" {
+    const io = testing.io;
+    var tmp = try setUp(io);
+    defer tmp.cleanup();
+    var root_buf: [8192]u8 = undefined;
+    _ = try pqPki(io, tmp.dir, &root_buf);
+    try tmp.dir.writeFile(io, .{ .sub_path = "client.cnf", .data = "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n" });
+    var bundle = try rootBundle(io, tmp.dir);
+    defer bundle.deinit(testing.allocator);
+    inline for (.{ "44", "65", "87" }, 0..) |set, i| {
+        const name = "client-mldsa" ++ set;
+        try runIn(io, tmp.dir, &.{ "openssl", "req", "-newkey", "mldsa" ++ set, "-nodes", "-keyout", name ++ ".key", "-out", name ++ ".csr", "-subj", "/CN=" ++ name });
+        try runIn(io, tmp.dir, &.{ "openssl", "x509", "-req", "-in", name ++ ".csr", "-CA", "pq-root.pem", "-CAkey", "pqca.key", "-set_serial", std.fmt.comptimePrint("{d}", .{i + 20}), "-days", "2", "-extfile", "client.cnf", "-out", name ++ ".pem" });
+        try runIn(io, tmp.dir, &.{ "openssl", "pkey", "-in", name ++ ".key", "-provparam", "ml-dsa.output_formats=seed-only", "-out", name ++ "-seed.key" });
+        try runIn(io, tmp.dir, &.{ "openssl", "pkey", "-in", name ++ ".key", "-provparam", "ml-dsa.output_formats=priv-only", "-out", name ++ "-exp.key" });
+        var cert_buf: [16 * 1024]u8 = undefined;
+        const cert_pem = try tmp.dir.readFile(io, name ++ ".pem", &cert_buf);
+        inline for (.{ ".key", "-seed.key" }) |suffix| {
+            var key_buf: [16 * 1024]u8 = undefined;
+            const key_pem = try tmp.dir.readFile(io, name ++ suffix, &key_buf);
+            var kp: ClientKeyPair = undefined;
+            try kp.fromPem(testing.allocator, cert_pem, key_pem, null);
+            defer kp.deinit(testing.allocator);
+            try testing.expectEqual(@field(std.meta.Tag(Client.ClientAuth.PrivateKey), "mldsa" ++ set), std.meta.activeTag(kp.key));
+            var srv = try Server.startWith(io, tmp.dir, "leaf.pem", "leaf.key.pem", "inter.pem", &.{ "-Verify", "1", "-CAfile", "pq-root.pem", "-rev" });
+            defer srv.stop(io);
+            const s = try session(io, srv.port, &bundle, .{ .client_auth = kp.clientAuth() });
+            try testing.expectEqualStrings("olleh", s.echo[0..s.echo_len]);
+            try testing.expect(srv.reported(io, "Peer certificate: CN=" ++ name));
+        }
+        // The expanded-only form: std cannot recompute it, so it is refused.
+        var exp_buf: [16 * 1024]u8 = undefined;
+        const exp_pem = try tmp.dir.readFile(io, name ++ "-exp.key", &exp_buf);
+        var bad: ClientKeyPair = undefined;
+        try testing.expectError(error.UnsupportedKey, bad.fromPem(testing.allocator, cert_pem, exp_pem, null));
+        // Another set's leaf: KeyMismatch.
+        if (i == 1) {
+            var other_buf: [16 * 1024]u8 = undefined;
+            const other = try tmp.dir.readFile(io, "client-mldsa44.pem", &other_buf);
+            var key_buf: [16 * 1024]u8 = undefined;
+            const key_pem = try tmp.dir.readFile(io, name ++ ".key", &key_buf);
+            try testing.expectError(error.KeyMismatch, bad.fromPem(testing.allocator, other, key_pem, null));
+        }
+    }
+    // TLS 1.2 has no ML-DSA: an empty Certificate, which -Verify refuses.
+    var key_buf: [16 * 1024]u8 = undefined;
+    const key_pem = try tmp.dir.readFile(io, "client-mldsa65.key", &key_buf);
+    var cert_buf: [16 * 1024]u8 = undefined;
+    const cert_pem = try tmp.dir.readFile(io, "client-mldsa65.pem", &cert_buf);
+    var kp: ClientKeyPair = undefined;
+    try kp.fromPem(testing.allocator, cert_pem, key_pem, null);
+    defer kp.deinit(testing.allocator);
+    var srv = try Server.startProto(io, tmp.dir, "-tls1_2", "leaf.pem", "leaf.key.pem", "inter.pem", &.{ "-Verify", "1", "-CAfile", "pq-root.pem", "-rev" });
+    defer srv.stop(io);
+    if (session(io, srv.port, &bundle, .{ .client_auth = kp.clientAuth() })) |_| return error.TestUnexpectedSuccess else |_| {}
+    try testing.expect(!srv.reported(io, "Peer certificate: CN=client-mldsa65"));
 }

@@ -15,7 +15,13 @@
 //!   (PKCS#8, PBES2) opened with `password`. When `key_text` has no PEM key
 //!   block at all, it is read as DER (PKCS#8, SEC1 or PKCS#1), as OpenSSL
 //!   falls back to it.
-//! - The key types this client signs with: P-256, P-384, Ed25519, RSA.
+//! - The key types this client signs with: P-256, P-384, Ed25519, RSA and
+//!   ML-DSA-44/65/87 (2026-12-03; PKCS#8 per RFC 9881 in the seed or
+//!   seed-and-expanded form, OpenSSL 3.5's default -- a `both` key's halves
+//!   must agree; the expanded-only form is refused, as `jwt` and `tlsserver`
+//!   refuse it: std cannot recompute its parts, so a damaged one would sign
+//!   garbage). An ML-DSA key is expanded on the heap (std's key pair, up to
+//!   ~110 KiB) under a burn of up to 1.25 MiB of stack (ML-DSA-87).
 //! - The key must belong to the leaf (`KeyMismatch`), as Go's
 //!   `X509KeyPair` and OpenSSL's `SSL_check_private_key` require.
 //!
@@ -47,9 +53,10 @@ pub const Error = error{
     MissingPrivateKey,
     /// The key's DER, or a scalar out of range.
     MalformedKey,
-    /// An algorithm this client does not sign with (P-521, Ed448, ML-DSA,
-    /// RSASSA-PSS keys…), an `OPENSSH PRIVATE KEY`, or OpenSSL's legacy
-    /// `Proc-Type: 4,ENCRYPTED` form.
+    /// An algorithm this client does not sign with (P-521, Ed448,
+    /// RSASSA-PSS keys…), an ML-DSA key in the expanded-only form, an
+    /// `OPENSSH PRIVATE KEY`, or OpenSSL's legacy `Proc-Type: 4,ENCRYPTED`
+    /// form.
     UnsupportedKey,
     /// An encrypted key and no password.
     PasswordRequired,
@@ -65,6 +72,23 @@ pub const Error = error{
 /// EC public-key derivation for the match check below it.
 const key_burn = 64 * 1024;
 
+/// The burn of an ML-DSA key's expansion from its seed (std's
+/// `newKeyFromSeed`), per parameter set -- `jwt`'s, measured there
+/// (ReleaseFast, 2026-10-21) on the same std call.
+const mldsa_key_burn = .{ .ml_dsa_44 = 448 * 1024, .ml_dsa_65 = 704 * 1024, .ml_dsa_87 = 1280 * 1024 };
+
+const MlDsa44 = x509.MlDsa.Impl(.ml_dsa_44);
+const MlDsa65 = x509.MlDsa.Impl(.ml_dsa_65);
+const MlDsa87 = x509.MlDsa.Impl(.ml_dsa_87);
+
+/// An ML-DSA key pair `ClientKeyPair` owns (heap: std's expanded pair).
+const MlDsaOwned = union(enum) {
+    none,
+    ml_dsa_44: *MlDsa44.KeyPair,
+    ml_dsa_65: *MlDsa65.KeyPair,
+    ml_dsa_87: *MlDsa87.KeyPair,
+};
+
 pub const ClientKeyPair = struct {
     /// Every certificate's DER, concatenated.
     der: []u8,
@@ -73,6 +97,8 @@ pub const ClientKeyPair = struct {
     key: PrivateKey,
     /// The RSA key pair `key.rsa` points at; null for other keys.
     rsa_key: ?*rsa.KeyPair = null,
+    /// The ML-DSA key pair `key.mldsa*` points at.
+    mldsa_key: MlDsaOwned = .none,
 
     /// Loads into `out`, which must not move afterwards (`clientAuth`
     /// borrows from it). On an error nothing stays allocated.
@@ -112,6 +138,14 @@ pub const ClientKeyPair = struct {
             gpa.destroy(k);
             kp.rsa_key = null;
         }
+        switch (kp.mldsa_key) {
+            .none => {},
+            inline else => |k| {
+                std.crypto.secureZero(u8, std.mem.asBytes(k));
+                gpa.destroy(k);
+            },
+        }
+        kp.mldsa_key = .none;
         std.crypto.secureZero(u8, std.mem.asBytes(&kp.key));
     }
 };
@@ -188,7 +222,40 @@ fn loadKey(out: *ClientKeyPair, gpa: std.mem.Allocator, text: []const u8, passwo
             out.rsa_key = kp;
             out.key = .{ .rsa = kp };
         },
+        inline .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => |tag| {
+            const M = x509.MlDsa.Impl(@field(x509.MlDsa, @tagName(tag)));
+            const form = k.pq_form orelse return error.MalformedKey;
+            if (form == .expanded) return error.UnsupportedKey; // see the file header
+            if (k.secret.len != M.seed_length) return error.MalformedKey;
+            const kp = try gpa.create(M.KeyPair);
+            errdefer {
+                std.crypto.secureZero(u8, std.mem.asBytes(kp));
+                gpa.destroy(kp);
+            }
+            try burn.run(@field(mldsa_key_burn, @tagName(tag)), Error!void, expandMlDsa, .{ M, kp, &k });
+            out.mldsa_key = @unionInit(MlDsaOwned, @tagName(tag), kp);
+            out.key = switch (tag) {
+                .ml_dsa_44 => .{ .mldsa44 = &kp.secret_key },
+                .ml_dsa_65 => .{ .mldsa65 = &kp.secret_key },
+                .ml_dsa_87 => .{ .mldsa87 = &kp.secret_key },
+                else => comptime unreachable,
+            };
+        },
         else => return error.UnsupportedKey,
+    }
+}
+
+/// std's ML-DSA key pair from the seed, into `kp`; a `both` key's expanded
+/// half must be the seed's (as `jwt`'s and `tlsserver`'s loaders check).
+fn expandMlDsa(comptime M: type, kp: *M.KeyPair, k: *const keycodec.PrivateKey) Error!void {
+    const keys = M.newKeyFromSeed(k.secret[0..M.seed_length]);
+    kp.* = .{ .public_key = keys.pk, .secret_key = keys.sk };
+    if (k.pq_form.? == .both) {
+        if (k.expanded.len != M.SecretKey.encoded_length) return error.MalformedKey;
+        var own = kp.secret_key.toBytes();
+        defer std.crypto.secureZero(u8, &own);
+        if (!std.crypto.timing_safe.eql([M.SecretKey.encoded_length]u8, own, k.expanded[0..M.SecretKey.encoded_length].*))
+            return error.MalformedKey;
     }
 }
 
@@ -218,6 +285,17 @@ fn matches(kp: *const ClientKeyPair, spki: x509.Spki) Error!void {
             if (!spki.algorithmIs(&x509.safe.oid_rsa_encryption)) return error.KeyMismatch;
             const cert_key = rsa.PublicKey.fromDer(spki.der) catch return error.MalformedCertificate;
             if (!k.public_key.equal(&cert_key)) return error.KeyMismatch;
+        },
+        // The public key is the expanded pair's (derived from the seed).
+        .mldsa44, .mldsa65, .mldsa87 => {
+            const set = x509.MlDsa.map.get(spki.algorithm_oid) orelse return error.KeyMismatch;
+            switch (kp.mldsa_key) {
+                .none => unreachable,
+                inline else => |pair, tag| {
+                    if (set != @field(x509.MlDsa, @tagName(tag))) return error.KeyMismatch;
+                    if (!std.mem.eql(u8, spki.key_bits, &pair.public_key.toBytes())) return error.KeyMismatch;
+                },
+            }
         },
     }
 }

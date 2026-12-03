@@ -75,8 +75,10 @@ pub const max_extra_anchors = 16;
 /// certificate std's parser does not read, an ML-DSA or SLH-DSA root among
 /// them (`Bundle.parseCert`, `CertificateHasUnrecognizedObjectId`).
 /// `x509.verifyChain` reads them with its own bounded walk and verifies
-/// those algorithms. At most `max_extra_anchors`.
-pub fn verifyPathWith(chain: []const []const u8, bundle: *const Certificate.Bundle, extra: []const []const u8, now_sec: i64, path_out: ?*[max_path_len][]const u8) Error![]const []const u8 {
+/// those algorithms. At most `max_extra_anchors`. `noinline`: the client
+/// calls it from four places, and inlined each copy brought `x509.verifyChain`'s
+/// frames into `Client.init`'s (ReleaseFast stack probe, 2026-12-03).
+pub noinline fn verifyPathWith(chain: []const []const u8, bundle: *const Certificate.Bundle, extra: []const []const u8, now_sec: i64, path_out: ?*[max_path_len][]const u8) Error![]const []const u8 {
     if (chain.len == 0 or chain.len > max_chain_len) return error.TlsCertificateNotVerified;
     if (extra.len > max_extra_anchors) return error.TlsCertificateNotVerified;
     // Trust anchors: the bundle's certificate for every issuer name the chain
