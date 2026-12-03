@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-//! What a caller does with `pg` to query PostgreSQL: parse a connection
-//! string, complete it the way libpq does (here with no environment: the
-//! caller passes everything), connect, run a parameterised query and read
-//! its rows, show a server error's text, LISTEN and wait for a NOTIFY with a
-//! bound, then a short pipeline.
+//! What a caller does with `pg` to query PostgreSQL: a connection string
+//! completed the way libpq does it into a typed `Config` (here with no
+//! environment: the caller passes everything), connect, run a parameterised query and read
+//! its rows as a stream, show a server error's text, LISTEN and wait for a
+//! NOTIFY with a bound, then a short batch (pipeline).
 //!
 //!   zig build example-pg -- "host=localhost user=postgres dbname=postgres"
 //!
@@ -30,43 +30,46 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    // The connection string, then the effective options. `Environment.none`:
-    // no PG* variables, no files, no home directory — a library consumer
-    // hands everything over itself.
-    var parsed = try pg.conninfo.parse(gpa, args[1]);
-    defer parsed.deinit();
-    var resolved = try pg.config.resolve(gpa, &parsed, .none, null);
-    defer resolved.deinit();
+    // The connection string, completed as libpq completes it, as a typed
+    // `Config`. `Environment.none`: no PG* variables, no files, no home
+    // directory — a library consumer hands everything over itself (a
+    // consumer with typed settings fills a `pg.Config` without a string).
+    var cfg = try pg.Config.fromConninfo(gpa, args[1], .none, null);
+    defer cfg.deinit();
 
     var diag: pg.conn.Diagnostic = .{};
-    const c = pg.conn.connect(gpa, io, &resolved, .{}, &diag) catch |e| {
+    const c = pg.conn.connect(gpa, io, &cfg, &diag) catch |e| {
         try out.print("connect failed: {t} ({s})\n", .{ e, diag.message() });
         return;
     };
     defer c.close();
     try out.print("connected (TLS: {}), server {s}\n", .{ c.sslInUse(), c.parameter("server_version") orelse "?" });
 
-    // A parameterised query: values as text, NULL as null; rows as the
-    // server's bytes (typed decoding is the caller's).
+    // A parameterised query: values as text, NULL as null; rows streamed,
+    // each borrowed until the next one, as the server's bytes (typed decoding
+    // is the caller's).
     {
-        var r = try c.execParams("SELECT n, n * $1::int FROM generate_series(1, 3) AS n", .{ .values = &.{"10"} });
-        defer r.deinit();
-        if (r.status == .tuples_ok) {
-            for (0..r.ntuples) |row| try out.print("{s} -> {s}\n", .{ r.value(row, 0).?, r.value(row, 1).? });
-        }
+        var rows = try c.query("SELECT n, n * $1::int FROM generate_series(1, 3) AS n", .{ .values = &.{"10"} });
+        defer rows.deinit();
+        while (try rows.next()) |row| try out.print("{s} -> {s}\n", .{ row.get(0).?, row.get(1).? });
+        try out.print("{s}\n", .{rows.complete().?.tag()});
     }
 
-    // A server error is a result, with libpq's text (cursor included).
-    {
-        var r = try c.exec("SELECT 1 FRM nowhere");
-        defer r.deinit();
-        if (r.status == .fatal_error) try out.print("SQLSTATE {s}:\n{s}", .{ r.errorField('C') orelse "?", r.error_message });
+    // A server error is error.ServerError; the typed error writes libpq's
+    // text (cursor included) on demand.
+    if (c.exec("SELECT 1 FRM nowhere", .{})) |_| {} else |e| switch (e) {
+        error.ServerError => {
+            const se = c.serverError().?;
+            try out.print("SQLSTATE {s}:\n{f}", .{ &se.sqlstate.code, se });
+        },
+        else => return e,
     }
 
     // LISTEN, a NOTIFY to ourselves, and a bounded wait for it.
     {
-        var listen = try c.exec("LISTEN example_channel; NOTIFY example_channel, 'hello'");
-        listen.deinit();
+        var res = try c.simpleQuery("LISTEN example_channel; NOTIFY example_channel, 'hello'", .{});
+        while (try res.next()) |_| {}
+        res.deinit();
         if (try c.waitNotification(.fromSeconds(1))) |n0| {
             var n = n0;
             defer n.deinit(gpa);
@@ -74,16 +77,15 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    // A pipeline: two queries and a sync point in one round trip.
-    try c.enterPipelineMode();
-    try c.sendQueryParams("SELECT 'first'", .{});
-    try c.sendQueryParams("SELECT 'second'", .{});
-    try c.pipelineSync();
-    while (true) {
-        var r = (try c.getResult()) orelse continue; // null ends each query
-        defer r.deinit();
-        if (r.status == .pipeline_sync) break;
-        if (r.status == .tuples_ok) try out.print("pipelined: {s}\n", .{r.value(0, 0).?});
-    }
-    try c.exitPipelineMode();
+    // A batch (the pipeline): two queries and a sync point in one round trip.
+    var b = try c.batch(.{});
+    defer b.deinit();
+    try b.query("SELECT 'first'", .{});
+    try b.query("SELECT 'second'", .{});
+    try b.sync();
+    while (try b.next()) |item| switch (item) {
+        .rows => |rows| while (try rows.next()) |row| try out.print("batched: {s}\n", .{row.get(0).?}),
+        .server_error => |se| try out.print("{f}", .{se}),
+        .complete, .aborted, .sync => {},
+    };
 }

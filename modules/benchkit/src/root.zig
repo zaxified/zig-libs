@@ -77,7 +77,11 @@ pub const Side = struct {
 
 /// This thread's user-mode cycle counter (`perf stat -e cycles:u`); a null
 /// `fd` (no Linux, no permission) reads 0, which makes `drive` fall back to
-/// wall time.
+/// wall time. A counter the kernel multiplexed with others (more events than
+/// the PMU has counters: the NMI watchdog holds one, another session's perf
+/// more) counts only while it is scheduled; its reading is scaled to the time
+/// it was enabled, as `perf stat` scales it (unscaled, such a round read low
+/// and won the best-of-rounds: pg's bench, 2026-12-02, spreads of 80-100 %).
 pub const Cycles = struct {
     fd: ?i32,
 
@@ -88,18 +92,25 @@ pub const Cycles = struct {
             .type = .HARDWARE,
             .config = @backingInt(linux.PERF.COUNT.HW.CPU_CYCLES),
             .flags = .{ .exclude_kernel = true, .exclude_hv = true },
+            .read_format = read_format,
         };
         const rc = linux.perf_event_open(&attr, 0, -1, -1, 0);
         if (linux.errno(rc) != .SUCCESS) return .{ .fd = null };
         return .{ .fd = @intCast(rc) };
     }
 
+    /// PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING: a
+    /// read gives the count, then the two times.
+    const read_format: u64 = 1 | 2;
+
+    /// The count so far, scaled (`scaled`); 0 when it cannot be read.
     pub fn read(c: Cycles) u64 {
         if (builtin.os.tag != .linux) return 0;
         const fd = c.fd orelse return 0;
-        var v: u64 = 0;
-        _ = std.os.linux.read(fd, @ptrCast(&v), @sizeOf(u64));
-        return v;
+        var v: [3]u64 = .{ 0, 0, 0 };
+        const n = std.os.linux.read(fd, @ptrCast(&v), @sizeOf([3]u64));
+        if (std.os.linux.errno(n) != .SUCCESS or n != @sizeOf([3]u64)) return 0;
+        return scaled(v[0], v[1], v[2]);
     }
 
     /// Release the counter. One left open per `drive` call piled up on the
@@ -112,6 +123,14 @@ pub const Cycles = struct {
         if (c.fd) |fd| _ = std.os.linux.close(fd);
     }
 };
+
+/// `count` taken over `running` of the `enabled` nanoseconds, scaled to all
+/// of them; a counter that never ran reads 0.
+fn scaled(count: u64, enabled: u64, running: u64) u64 {
+    if (running == 0) return 0;
+    if (running >= enabled) return count;
+    return @intCast(@as(u128, count) * enabled / running);
+}
 
 /// Counter delta; 0 when a read failed in between (`Cycles.read` answers 0
 /// for an unreadable counter), never an underflow.
@@ -779,8 +798,11 @@ test "timeIt: doubles until a batch takes over 100 ms, then the best of five, pe
     if (linux.errno(linux.pipe2(&fds, .{})) != .SUCCESS) return error.SkipZigTest;
     defer _ = linux.close(fds[0]);
     defer _ = linux.close(fds[1]);
-    // Counter reads, two per batch: deltas 400, 300, 500, 350, 450.
-    const reads = [_]u64{ 1000, 1400, 2000, 2300, 3000, 3500, 4000, 4350, 5000, 5450 };
+    // Counter reads, two per batch: deltas 400, 300, 500, 350, 450; each
+    // read is the count and the times enabled and running (all of it).
+    const counts = [_]u64{ 1000, 1400, 2000, 2300, 3000, 3500, 4000, 4350, 5000, 5450 };
+    var reads: [counts.len][3]u64 = undefined;
+    for (&reads, counts) |*r, n| r.* = .{ n, 1, 1 };
     const Ctx = struct {
         calls: usize = 0,
         fn once(c: *@This()) u64 {
@@ -815,13 +837,31 @@ test "Cycles: read returns what the counter holds, close releases the descriptor
     var fds: [2]i32 = undefined;
     if (linux.errno(linux.pipe2(&fds, .{})) != .SUCCESS) return error.SkipZigTest;
     defer _ = linux.close(fds[1]);
-    const v: u64 = 0x0123_4567_89ab_cdef;
-    _ = linux.write(fds[1], @ptrCast(&v), @sizeOf(u64));
+    // The count, the time enabled, the time running (all of it).
+    const v = [3]u64{ 0x0123_4567_89ab_cdef, 1000, 1000 };
+    _ = linux.write(fds[1], @ptrCast(&v), @sizeOf([3]u64));
     const c: Cycles = .{ .fd = fds[0] };
-    try testing.expectEqual(v, c.read());
+    try testing.expectEqual(v[0], c.read());
+    // Running half the time it was enabled: twice the count.
+    const half = [3]u64{ 500, 1000, 500 };
+    _ = linux.write(fds[1], @ptrCast(&half), @sizeOf([3]u64));
+    try testing.expectEqual(@as(u64, 1000), c.read());
+    // A short read (not the three fields) is no reading.
+    _ = linux.write(fds[1], @ptrCast(&half), @sizeOf(u64));
+    try testing.expectEqual(@as(u64, 0), c.read());
     c.close();
     var b: [1]u8 = undefined;
     try testing.expectEqual(linux.E.BADF, linux.errno(linux.read(fds[0], &b, 1)));
+}
+
+test "scaled: a multiplexed count is scaled to the time enabled, a full one kept, one that never ran is 0" {
+    try testing.expectEqual(@as(u64, 300), scaled(300, 50, 50));
+    try testing.expectEqual(@as(u64, 300), scaled(300, 50, 60)); // running past enabled: as counted
+    try testing.expectEqual(@as(u64, 600), scaled(300, 100, 50));
+    try testing.expectEqual(@as(u64, 400), scaled(300, 100, 75));
+    try testing.expectEqual(@as(u64, 0), scaled(300, 100, 0));
+    // No overflow on a large count.
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64) - 1), scaled(std.math.maxInt(u64) / 2, 4, 2));
 }
 
 test "Cycles.open: a usable user-mode cycle counter where perf is permitted" {

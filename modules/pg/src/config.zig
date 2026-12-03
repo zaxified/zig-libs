@@ -31,8 +31,9 @@
 //!    port 5432. A file that is not regular or that the group or others can
 //!    access is ignored, as libpq ignores it (it warns on stderr).
 //!
-//! Not here yet: `client_encoding=auto` beyond UTF-8 and C locales, LDAP
-//! service entries.
+//! LDAP service entries (`ldap://…` lines in a service group) go through
+//! `Environment.ldap` (`ldapservice` has libpq's lookup); `client_encoding=auto`
+//! maps the locale's codeset (`localeEncoding`).
 
 const std = @import("std");
 const conninfo = @import("conninfo.zig");
@@ -85,6 +86,17 @@ pub const Environment = struct {
     /// `pg_service.conf` (Debian's is /etc/postgresql-common). Null: only
     /// `PGSYSCONFDIR` is consulted.
     sysconfdir: ?[]const u8 = null,
+    /// LDAP service entries (`ldap://host:port/dn?attribute?scope?filter`
+    /// lines in a service group, libpq's ldapServiceLookup): the search,
+    /// done by the caller's hook (`pg.ldapservice` has one over the `ldap`
+    /// module). Null: as a libpq built without LDAP, such a line is read as
+    /// any other line of the group.
+    ldap: ?LdapLookup = null,
+    /// The process's LC_CTYPE locale as the C library reports it
+    /// (setlocale(LC_CTYPE, NULL) and nl_langinfo(CODESET) after
+    /// setlocale(LC_ALL, "")), for `client_encoding=auto`. Null: read from
+    /// the locale variables' names (`localeEncoding`).
+    locale: ?struct { ctype: []const u8, codeset: []const u8 } = null,
     /// The Unix socket directory an empty host means (Debian's libpq:
     /// /var/run/postgresql; upstream's default build: /tmp).
     default_socket_dir: []const u8 = "/var/run/postgresql",
@@ -113,6 +125,10 @@ pub const Environment = struct {
 };
 
 pub const Error = conninfo.Error || ReadFileError || error{
+    /// An LDAP service entry: its URL refused, the lookup failed after the
+    /// server was reached, or its result is no connection info string
+    /// (`Diagnostic.ldapText`).
+    LdapLookupFailed,
     /// The named service is in no service file.
     ServiceNotFound,
     /// `PGSERVICEFILE` names a file that does not exist.
@@ -150,6 +166,22 @@ pub const Diagnostic = struct {
     option: ?[]const u8 = null,
     /// The service-file line a service-file error is about, 1-based.
     line: usize = 0,
+    /// `LdapLookupFailed`: libpq's text (the URL refused, the search failed,
+    /// the result not a connection info string), `ldapText()`. Kept here,
+    /// cut at the buffer's size: the resolver's own memory is gone once a
+    /// failed `resolve` returns.
+    ldap_text_buf: [512]u8 = undefined,
+    ldap_text_len: usize = 0,
+
+    pub fn ldapText(d: *const Diagnostic) []const u8 {
+        return d.ldap_text_buf[0..d.ldap_text_len];
+    }
+
+    fn setLdapText(d: *Diagnostic, t: []const u8) void {
+        const n = @min(t.len, d.ldap_text_buf.len);
+        @memcpy(d.ldap_text_buf[0..n], t[0..n]);
+        d.ldap_text_len = n;
+    }
 };
 
 pub const Host = struct {
@@ -235,22 +267,177 @@ fn applyService(r: *Resolved, env: *const Environment, dg: *Diagnostic) Error!vo
     var found = false;
     if (env.getenv("PGSERVICEFILE")) |file| {
         const data = (try env.readFileFn(env.ctx, a, file)) orelse return error.ServiceFileNotFound;
-        found = try parseServiceFile(r, data, service, dg);
+        found = try parseServiceFile(r, env, data, service, dg);
         if (found) return;
     } else if (env.homeDir()) |h| {
         const path = try std.fmt.allocPrint(a, "{s}/.pg_service.conf", .{h});
         if (try env.readFileFn(env.ctx, a, path)) |data| {
-            found = try parseServiceFile(r, data, service, dg);
+            found = try parseServiceFile(r, env, data, service, dg);
             if (found) return;
         }
     }
     if (env.getenv("PGSYSCONFDIR") orelse env.sysconfdir) |dir| {
         const path = try std.fmt.allocPrint(a, "{s}/pg_service.conf", .{dir});
         if (try env.readFileFn(env.ctx, a, path)) |data| {
-            found = try parseServiceFile(r, data, service, dg);
+            found = try parseServiceFile(r, env, data, service, dg);
         }
     }
     if (!found) return error.ServiceNotFound;
+}
+
+/// An LDAP service entry, parsed as libpq parses it (RFC 1959 without
+/// escapes): `ldap://[host[:port]]/dn?attribute?scope?filter[?extensions]`,
+/// exactly one attribute, scope `base`, `one` or `sub` (case aside), a
+/// filter; host "localhost" and port 389 by default.
+pub const LdapQuery = struct {
+    host: []const u8,
+    port: u16,
+    dn: []const u8,
+    attribute: []const u8,
+    scope: enum { base, one, sub },
+    filter: []const u8,
+};
+
+pub const LdapLookup = struct {
+    ctx: ?*anyopaque = null,
+    /// Bind anonymously and search; the values of the one entry's attribute,
+    /// each followed by a newline (owned, in `gpa`). Null when no connection
+    /// or bind succeeded in time (libpq then reads the group's next lines);
+    /// `error.LdapLookupFailed` when the server was reached and the search
+    /// failed, found no entry or several, or the attribute has no value,
+    /// `message` saying which.
+    search: *const fn (ctx: ?*anyopaque, gpa: std.mem.Allocator, q: LdapQuery, message: *std.ArrayList(u8)) LdapSearchError!?[]u8,
+};
+
+pub const LdapSearchError = std.mem.Allocator.Error || error{LdapLookupFailed};
+
+/// libpq's checks of an LDAP service URL, with its texts.
+pub fn parseLdapUrl(url: []const u8, message: *std.ArrayList(u8), gpa: std.mem.Allocator) (std.mem.Allocator.Error || error{InvalidLdapUrl})!LdapQuery {
+    const bad = struct {
+        fn f(m: *std.ArrayList(u8), g: std.mem.Allocator, u: []const u8, why: []const u8) (std.mem.Allocator.Error || error{InvalidLdapUrl}) {
+            try m.print(g, "invalid LDAP URL \"{s}\": {s}", .{ u, why });
+            return error.InvalidLdapUrl;
+        }
+    }.f;
+    const scheme = "ldap://";
+    if (url.len < scheme.len or !std.ascii.eqlIgnoreCase(url[0..scheme.len], scheme)) return bad(message, gpa, url, "scheme must be ldap://");
+    const after = url[scheme.len..];
+    const slash = std.mem.indexOfScalar(u8, after, '/') orelse return bad(message, gpa, url, "missing distinguished name");
+    var host_port = after[0..slash];
+    const rest = after[slash + 1 ..];
+    if (rest.len == 0 or rest[0] == '?') return bad(message, gpa, url, "missing distinguished name");
+    // dn?attribute?scope?filter[?extensions]: each part non-empty.
+    const q1 = std.mem.indexOfScalar(u8, rest, '?') orelse return bad(message, gpa, url, "must have exactly one attribute");
+    const dn = rest[0..q1];
+    const r1 = rest[q1 + 1 ..];
+    if (r1.len == 0 or r1[0] == '?') return bad(message, gpa, url, "must have exactly one attribute");
+    const q2 = std.mem.indexOfScalar(u8, r1, '?') orelse return bad(message, gpa, url, "must have search scope (base/one/sub)");
+    const attribute = r1[0..q2];
+    const r2 = r1[q2 + 1 ..];
+    if (r2.len == 0 or r2[0] == '?') return bad(message, gpa, url, "must have search scope (base/one/sub)");
+    const q3 = std.mem.indexOfScalar(u8, r2, '?') orelse return bad(message, gpa, url, "no filter");
+    const scope_text = r2[0..q3];
+    const r3 = r2[q3 + 1 ..];
+    if (r3.len == 0 or r3[0] == '?') return bad(message, gpa, url, "no filter");
+    const filter = if (std.mem.indexOfScalar(u8, r3, '?')) |q4| r3[0..q4] else r3;
+    var port: u16 = 389;
+    if (std.mem.indexOfScalar(u8, host_port, ':')) |colon| {
+        const ps = host_port[colon + 1 ..];
+        host_port = host_port[0..colon];
+        // strtol: blanks and a sign before the digits; the rest must be empty.
+        var t = ps;
+        while (t.len > 0 and isBlank(t[0])) t = t[1..];
+        const n = std.fmt.parseInt(i64, t, 10) catch return bad(message, gpa, url, "invalid port number");
+        if (ps.len == 0 or n < 0 or n > 65535) return bad(message, gpa, url, "invalid port number");
+        port = @intCast(n);
+    }
+    if (std.mem.indexOfScalar(u8, attribute, ',') != null) return bad(message, gpa, url, "must have exactly one attribute");
+    const scope: @FieldType(LdapQuery, "scope") = if (std.ascii.eqlIgnoreCase(scope_text, "base"))
+        .base
+    else if (std.ascii.eqlIgnoreCase(scope_text, "one"))
+        .one
+    else if (std.ascii.eqlIgnoreCase(scope_text, "sub"))
+        .sub
+    else
+        return bad(message, gpa, url, "must have search scope (base/one/sub)");
+    return .{ .host = if (host_port.len == 0) "localhost" else host_port, .port = port, .dn = dn, .attribute = attribute, .scope = scope, .filter = filter };
+}
+
+/// libpq's reading of an LDAP lookup's text: `keyword = value` pairs
+/// separated by blanks and newlines, a value in single quotes with `\`
+/// escapes; each option the connection does not set yet is set. A keyword
+/// that is no option, a keyword without `=`, an unterminated quote fail.
+fn applyLdapResult(r: *Resolved, text: []const u8, dg: *Diagnostic) Error!void {
+    const a = r.arena.allocator();
+    const State = enum { between, name, after_name, before_value, value, quoted, escaped };
+    var state: State = .between;
+    var name: []const u8 = "";
+    var name_start: usize = 0;
+    var value: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    // A trailing NUL-free sentinel: libpq's loop ends at the string's end.
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        const sp = c == ' ' or c == '\t';
+        const nl = c == '\r' or c == '\n';
+        const before = state;
+        switch (state) {
+            .between => if (!sp and !nl) {
+                name_start = i;
+                state = .name;
+            },
+            .name => if (sp) {
+                name = text[name_start..i];
+                state = .after_name;
+            } else if (nl) {
+                dg.setLdapText(try std.fmt.allocPrint(a, "missing \"=\" after \"{s}\" in connection info string", .{text[name_start..i]}));
+                return error.LdapLookupFailed;
+            } else if (c == '=') {
+                name = text[name_start..i];
+                state = .before_value;
+            },
+            .after_name => if (c == '=') {
+                state = .before_value;
+            } else if (!sp) {
+                dg.setLdapText(try std.fmt.allocPrint(a, "missing \"=\" after \"{s}\" in connection info string", .{name}));
+                return error.LdapLookupFailed;
+            },
+            .before_value => if (c == '\'') {
+                value.clearRetainingCapacity();
+                state = .quoted;
+            } else if (nl) {
+                value.clearRetainingCapacity();
+                state = .between;
+            } else if (!sp) {
+                value.clearRetainingCapacity();
+                try value.append(a, c);
+                state = .value;
+            },
+            .value => if (sp or nl) {
+                state = .between;
+            } else try value.append(a, c),
+            .quoted => if (c == '\'') {
+                state = .between;
+            } else if (c == '\\') {
+                state = .escaped;
+            } else try value.append(a, c),
+            .escaped => {
+                try value.append(a, c);
+                state = .quoted;
+            },
+        }
+        if (state == .between and before != .between) {
+            const k = conninfo.optionIndex(name) orelse {
+                dg.setLdapText(try std.fmt.allocPrint(a, "invalid connection option \"{s}\"", .{name}));
+                return error.LdapLookupFailed;
+            };
+            if (r.values[k] == null) r.values[k] = try a.dupe(u8, value.items);
+        }
+    }
+    if (state == .quoted or state == .escaped) {
+        dg.setLdapText("unterminated quoted string in connection info string");
+        return error.LdapLookupFailed;
+    }
 }
 
 fn isBlank(c: u8) bool {
@@ -262,7 +449,7 @@ fn isBlank(c: u8) bool {
 
 /// One service file: the `[service]` group's `key=value` lines fill unset
 /// options. Returns whether the group was found.
-fn parseServiceFile(r: *Resolved, data: []const u8, service: []const u8, dg: *Diagnostic) Error!bool {
+fn parseServiceFile(r: *Resolved, env: *const Environment, data: []const u8, service: []const u8, dg: *Diagnostic) Error!bool {
     const a = r.arena.allocator();
     var in_group = false;
     var line_no: usize = 0;
@@ -288,6 +475,31 @@ fn parseServiceFile(r: *Resolved, data: []const u8, service: []const u8, dg: *Di
             continue;
         }
         if (!in_group) continue;
+        // libpq's ldapServiceLookup, for a line starting `ldap` (when built
+        // with LDAP): found ends the file's reading; a server not reached
+        // goes on with the group's next lines.
+        if (env.ldap) |l| if (std.mem.startsWith(u8, line, "ldap")) {
+            var msg: std.ArrayList(u8) = .empty;
+            const q = parseLdapUrl(line, &msg, a) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidLdapUrl => {
+                    dg.line = line_no;
+                    dg.setLdapText(msg.items);
+                    return error.LdapLookupFailed;
+                },
+            };
+            const text = (l.search(l.ctx, a, q, &msg) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.LdapLookupFailed => {
+                    dg.line = line_no;
+                    dg.setLdapText(msg.items);
+                    return error.LdapLookupFailed;
+                },
+            }) orelse continue;
+            dg.line = line_no;
+            try applyLdapResult(r, text, dg);
+            return true;
+        };
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse {
             dg.line = line_no;
             return error.ServiceFileSyntax;
@@ -528,16 +740,422 @@ fn requireAuth(v: ?[]const u8, dg: *Diagnostic) Error!startup.Methods {
     return allowed;
 }
 
-/// client_encoding=auto: the locale's codeset (LC_ALL, LC_CTYPE, LANG), as a
-/// program that called setlocale(LC_ALL, "") sees it. UTF-8 locales give UTF8;
-/// anything else is treated as the C locale, SQL_ASCII (other codesets: Backlog).
-fn localeEncoding(env: *const Environment) []const u8 {
-    const loc = nonEmpty(env.getenv("LC_ALL")) orelse nonEmpty(env.getenv("LC_CTYPE")) orelse nonEmpty(env.getenv("LANG")) orelse return "SQL_ASCII";
-    const dot = std.mem.indexOfScalar(u8, loc, '.') orelse return "SQL_ASCII";
-    var codeset = loc[dot + 1 ..];
-    if (std.mem.indexOfScalar(u8, codeset, '@')) |at| codeset = codeset[0..at];
-    if (std.ascii.eqlIgnoreCase(codeset, "utf8") or std.ascii.eqlIgnoreCase(codeset, "utf-8")) return "UTF8";
-    return "SQL_ASCII";
+/// client_encoding=auto: the encoding of the locale's character set, as
+/// libpq finds it in a program that called setlocale(LC_ALL, ""): the C and
+/// POSIX locales are SQL_ASCII; otherwise the LC_CTYPE codeset by name
+/// (`codesetEncoding`), and an empty name, libpq's "could not determine",
+/// for a codeset it has no encoding for.
+///
+/// libpq asks the C library (nl_langinfo(CODESET)), which knows the locales
+/// installed. Without one, `Environment.locale` can carry the same two
+/// answers; when it is null they are read from LC_ALL, LC_CTYPE, LANG (the
+/// first one set and not empty, as setlocale does): the codeset is the part
+/// of the name after the dot (before any `@modifier`). A name with no codeset
+/// counts as the C locale: which charset `de_DE` means is in the locale's
+/// definition, which this module does not read; and a locale that is not
+/// installed is the C locale to libpq too.
+pub fn localeEncoding(env: *const Environment) []const u8 {
+    const ctype, const codeset = if (env.locale) |l| .{ l.ctype, l.codeset } else blk: {
+        const loc = nonEmpty(env.getenv("LC_ALL")) orelse nonEmpty(env.getenv("LC_CTYPE")) orelse nonEmpty(env.getenv("LANG")) orelse "C";
+        const dot = std.mem.indexOfScalar(u8, loc, '.') orelse break :blk .{ "C", "" };
+        var cs = loc[dot + 1 ..];
+        if (std.mem.indexOfScalar(u8, cs, '@')) |at| cs = cs[0..at];
+        break :blk .{ loc, cs };
+    };
+    if (std.ascii.eqlIgnoreCase(ctype, "C") or std.ascii.eqlIgnoreCase(ctype, "POSIX")) return "SQL_ASCII";
+    // macOS reports an empty codeset for locales that are UTF-8.
+    if (codeset.len == 0 and @import("builtin").os.tag.isDarwin()) return "UTF8";
+    return codesetEncoding(codeset) orelse "";
+}
+
+/// The PostgreSQL encoding of a C library codeset name, or null. Names are
+/// compared by their letters and digits, case aside (glibc's own
+/// normalization of the codeset in a locale name, so `ISO-8859-1`,
+/// `ISO8859-1` and `iso88591` are one). The names are those glibc's charmaps
+/// and macOS use, with the IANA aliases and Windows code pages of the same
+/// character sets; a character set PostgreSQL has no encoding for (TIS-620,
+/// ARMSCII-8, GEORGIAN-PS, KOI8-T, ...) has none here.
+pub fn codesetEncoding(codeset: []const u8) ?[]const u8 {
+    var norm_buf: [32]u8 = undefined;
+    var n: usize = 0;
+    for (codeset) |ch| {
+        if (!std.ascii.isAlphanumeric(ch)) continue;
+        if (n == norm_buf.len) return null;
+        norm_buf[n] = std.ascii.toLower(ch);
+        n += 1;
+    }
+    const norm = norm_buf[0..n];
+    const names = [_]struct { []const u8, []const u8 }{
+        .{ "utf8", "UTF8" },           .{ "usascii", "SQL_ASCII" },
+        .{ "iso88591", "LATIN1" },     .{ "iso88592", "LATIN2" },
+        .{ "iso88593", "LATIN3" },     .{ "iso88594", "LATIN4" },
+        .{ "iso88595", "ISO_8859_5" }, .{ "iso88596", "ISO_8859_6" },
+        .{ "iso88597", "ISO_8859_7" }, .{ "iso88598", "ISO_8859_8" },
+        .{ "iso88599", "LATIN5" },     .{ "iso885910", "LATIN6" },
+        .{ "iso885913", "LATIN7" },    .{ "iso885914", "LATIN8" },
+        .{ "iso885915", "LATIN9" },    .{ "iso885916", "LATIN10" },
+        .{ "koi8r", "KOI8R" },         .{ "koi8u", "KOI8U" },
+        .{ "cp866", "WIN866" },        .{ "cp874", "WIN874" },
+        .{ "cp1250", "WIN1250" },      .{ "cp1251", "WIN1251" },
+        .{ "cp1252", "WIN1252" },      .{ "cp1253", "WIN1253" },
+        .{ "cp1254", "WIN1254" },      .{ "cp1255", "WIN1255" },
+        .{ "cp1256", "WIN1256" },      .{ "cp1257", "WIN1257" },
+        .{ "cp1258", "WIN1258" },      .{ "eucjp", "EUC_JP" },
+        .{ "euccn", "EUC_CN" },        .{ "gb2312", "EUC_CN" },
+        .{ "euckr", "EUC_KR" },        .{ "euctw", "EUC_TW" },
+        .{ "big5", "BIG5" },           .{ "big5hkscs", "BIG5" },
+        .{ "cp950", "BIG5" },          .{ "gbk", "GBK" },
+        .{ "cp936", "GBK" },           .{ "gb18030", "GB18030" },
+        .{ "sjis", "SJIS" },           .{ "shiftjis", "SJIS" },
+        .{ "cp932", "SJIS" },          .{ "uhc", "UHC" },
+        .{ "cp949", "UHC" },           .{ "johab", "JOHAB" },
+    };
+    for (names) |e| if (std.mem.eql(u8, norm, e[0])) return e[1];
+    return null;
+}
+
+test "parseLdapUrl: libpq's checks and texts; host and port defaults" {
+    const ok = [_]struct { []const u8, LdapQuery }{
+        .{ "ldap://h:3890/dc=x?pgconn?sub?(cn=s)", .{ .host = "h", .port = 3890, .dn = "dc=x", .attribute = "pgconn", .scope = .sub, .filter = "(cn=s)" } },
+        .{ "LDAP:///dc=x?a?BASE?(objectclass=*)?ext", .{ .host = "localhost", .port = 389, .dn = "dc=x", .attribute = "a", .scope = .base, .filter = "(objectclass=*)" } },
+        .{ "ldap://h/o=a,c=b?a?one?f", .{ .host = "h", .port = 389, .dn = "o=a,c=b", .attribute = "a", .scope = .one, .filter = "f" } },
+    };
+    for (ok) |c| {
+        var m: std.ArrayList(u8) = .empty;
+        defer m.deinit(testing.allocator);
+        const q = try parseLdapUrl(c[0], &m, testing.allocator);
+        try testing.expectEqualStrings(c[1].host, q.host);
+        try testing.expectEqual(c[1].port, q.port);
+        try testing.expectEqualStrings(c[1].dn, q.dn);
+        try testing.expectEqualStrings(c[1].attribute, q.attribute);
+        try testing.expectEqual(c[1].scope, q.scope);
+        try testing.expectEqualStrings(c[1].filter, q.filter);
+    }
+    const bad = [_][2][]const u8{
+        .{ "ldaps://h/dc=x?a?sub?f", "scheme must be ldap://" },
+        .{ "ldap://h", "missing distinguished name" },
+        .{ "ldap://h/", "missing distinguished name" },
+        .{ "ldap://h/?a?sub?f", "missing distinguished name" },
+        .{ "ldap://h/dc=x", "must have exactly one attribute" },
+        .{ "ldap://h/dc=x??sub?f", "must have exactly one attribute" },
+        .{ "ldap://h/dc=x?a,b?sub?f", "must have exactly one attribute" },
+        .{ "ldap://h/dc=x?a", "must have search scope (base/one/sub)" },
+        .{ "ldap://h/dc=x?a?", "must have search scope (base/one/sub)" },
+        .{ "ldap://h/dc=x?a?tree?f", "must have search scope (base/one/sub)" },
+        .{ "ldap://h/dc=x?a?sub", "no filter" },
+        .{ "ldap://h/dc=x?a?sub??", "no filter" },
+        .{ "ldap://h:/dc=x?a?sub?f", "invalid port number" },
+        .{ "ldap://h:65536/dc=x?a?sub?f", "invalid port number" },
+        .{ "ldap://h:12x/dc=x?a?sub?f", "invalid port number" },
+        .{ "ldap://h:-1/dc=x?a?sub?f", "invalid port number" },
+    };
+    for (bad) |c| {
+        var m: std.ArrayList(u8) = .empty;
+        defer m.deinit(testing.allocator);
+        try testing.expectError(error.InvalidLdapUrl, parseLdapUrl(c[0], &m, testing.allocator));
+        var want: [160]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "invalid LDAP URL \"{s}\": {s}", .{ c[0], c[1] }), m.items);
+    }
+}
+
+/// An LDAP lookup that answers from a table: null for "not reached".
+const ScriptedLdap = struct {
+    answers: []const struct { []const u8, ?[]const u8 },
+    seen: usize = 0,
+
+    fn lookup(s: *ScriptedLdap) LdapLookup {
+        return .{ .ctx = s, .search = search };
+    }
+    fn search(ctx: ?*anyopaque, gpa: std.mem.Allocator, q: LdapQuery, message: *std.ArrayList(u8)) LdapSearchError!?[]u8 {
+        const s: *ScriptedLdap = @ptrCast(@alignCast(ctx.?));
+        s.seen += 1;
+        for (s.answers) |ans| if (std.mem.eql(u8, ans[0], q.host)) {
+            const t = ans[1] orelse return null;
+            if (std.mem.eql(u8, t, "FAIL")) {
+                try message.appendSlice(gpa, "no entry found on LDAP lookup");
+                return error.LdapLookupFailed;
+            }
+            return try gpa.dupe(u8, t);
+        };
+        return null;
+    }
+};
+
+test "LDAP service entries: the result's options fill the unset ones; an unreachable server falls back to the next lines" {
+    const file = "[svc]\nldap://down/dc=x?a?sub?(cn=s)\nldap://up/dc=x?a?sub?(cn=s)\nhost=never\n" ++
+        "[fallback]\n  ldap://down/dc=x?a?sub?f\nhost=fb\n" ++
+        "[failing]\nldap://fails/dc=x?a?sub?f\nhost=x\n" ++
+        "[badurl]\nldap://h/dc=x?a\n" ++
+        "[badtext]\nldap://text/dc=x?a?sub?f\n";
+    var sl: ScriptedLdap = .{ .answers = &.{
+        .{ "down", null },
+        .{ "up", "host=ldaphost port = 6000\ndbname='my \\'db\\'' user=\noptions = '-c x=1'\n" },
+        .{ "fails", "FAIL" },
+        .{ "text", "nosuch=1\n" },
+    } };
+    const sc: Scripted = .{ .vars = &.{ .{ "PGSERVICEFILE", "/s" }, .{ "HOME", "/h" } }, .files = &.{.{ "/s", file }} };
+    var env = sc.environment("u");
+    env.ldap = sl.lookup();
+    {
+        var p = try conninfo.parse(testing.allocator, "service=svc port=1");
+        defer p.deinit();
+        var r = try resolve(testing.allocator, &p, env, null);
+        defer r.deinit();
+        try testing.expectEqualStrings("ldaphost", r.get("host").?);
+        // Set by the string first: kept.
+        try testing.expectEqualStrings("1", r.get("port").?);
+        try testing.expectEqualStrings("my 'db'", r.get("dbname").?);
+        try testing.expectEqualStrings("-c x=1", r.get("options").?);
+    }
+    {
+        var p = try conninfo.parse(testing.allocator, "service=fallback");
+        defer p.deinit();
+        var r = try resolve(testing.allocator, &p, env, null);
+        defer r.deinit();
+        try testing.expectEqualStrings("fb", r.get("host").?);
+    }
+    const Bad = struct { []const u8, []const u8 };
+    for ([_]Bad{
+        .{ "service=failing", "no entry found on LDAP lookup" },
+        .{ "service=badurl", "invalid LDAP URL \"ldap://h/dc=x?a\": must have search scope (base/one/sub)" },
+        .{ "service=badtext", "invalid connection option \"nosuch\"" },
+    }) |c| {
+        var p = try conninfo.parse(testing.allocator, c[0]);
+        defer p.deinit();
+        var dg: Diagnostic = .{};
+        try testing.expectError(error.LdapLookupFailed, resolve(testing.allocator, &p, env, &dg));
+    }
+    // The text outlives the failed resolve (whose arena is gone).
+    {
+        var p = try conninfo.parse(testing.allocator, "service=failing");
+        defer p.deinit();
+        var dg: Diagnostic = .{};
+        try testing.expectError(error.LdapLookupFailed, resolve(testing.allocator, &p, env, &dg));
+        try testing.expectEqualStrings("no entry found on LDAP lookup", dg.ldapText());
+        try testing.expectEqual(@as(usize, 9), dg.line);
+    }
+    // Without a lookup the line is an ordinary one, as in a libpq built without LDAP.
+    var plain = env;
+    plain.ldap = null;
+    var p = try conninfo.parse(testing.allocator, "service=badurl");
+    defer p.deinit();
+    try testing.expectError(error.ServiceFileSyntax, resolve(testing.allocator, &p, plain, null));
+}
+
+test "applyLdapResult: libpq's reading -- blanks, quotes and escapes, an empty value, the refusals" {
+    const sc: Scripted = .{};
+    const env = sc.environment("u");
+    const Case = struct { text: []const u8, want: []const [2][]const u8 = &.{}, err: ?[]const u8 = null };
+    for ([_]Case{
+        .{ .text = "host=a\tport=1\r\n", .want = &.{ .{ "host", "a" }, .{ "port", "1" } } },
+        .{ .text = "  host  =  a  \n", .want = &.{.{ "host", "a" }} },
+        .{ .text = "host=\nport=2\n", .want = &.{ .{ "host", "" }, .{ "port", "2" } } },
+        .{ .text = "host='a b\\\\c'\n", .want = &.{.{ "host", "a b\\c" }} },
+        .{ .text = "host=a\nhost=b\n", .want = &.{.{ "host", "a" }} },
+        .{ .text = "host\n", .err = "missing \"=\" after \"host\" in connection info string" },
+        .{ .text = "host x=1\n", .err = "missing \"=\" after \"host\" in connection info string" },
+        .{ .text = "host='a\n", .err = "unterminated quoted string in connection info string" },
+        .{ .text = "bogus=1\n", .err = "invalid connection option \"bogus\"" },
+    }) |c| {
+        // applyLdapResult touches the arena and the values only.
+        var r: Resolved = undefined;
+        r.arena = .init(testing.allocator);
+        r.values = @splat(null);
+        defer r.arena.deinit();
+        var dg: Diagnostic = .{};
+        if (c.err) |e| {
+            try testing.expectError(error.LdapLookupFailed, applyLdapResult(&r, c.text, &dg));
+            try testing.expectEqualStrings(e, dg.ldapText());
+            continue;
+        }
+        try applyLdapResult(&r, c.text, &dg);
+        for (c.want) |kv| try testing.expectEqualStrings(kv[1], r.values[conninfo.optionIndex(kv[0]).?].?);
+    }
+    _ = env;
+}
+
+test "parseLdapUrl: the edges of libpq's checks -- a short URL, empty tails, blanks before the port, the port range, the scope's case" {
+    const bad = [_][2][]const u8{
+        // Shorter than the scheme.
+        .{ "", "scheme must be ldap://" },
+        .{ "ldap:/", "scheme must be ldap://" },
+        // Each part must be non-empty, also at the very end.
+        .{ "ldap://h/dc=x?", "must have exactly one attribute" },
+        .{ "ldap://h/dc=x?a??", "must have search scope (base/one/sub)" },
+        .{ "ldap://h/dc=x?a?sub?", "no filter" },
+        // A blank is not a number.
+        .{ "ldap://h: /dc=x?a?sub?f", "invalid port number" },
+    };
+    for (bad) |c| {
+        var m: std.ArrayList(u8) = .empty;
+        defer m.deinit(testing.allocator);
+        try testing.expectError(error.InvalidLdapUrl, parseLdapUrl(c[0], &m, testing.allocator));
+        var want: [160]u8 = undefined;
+        try testing.expectEqualStrings(try std.fmt.bufPrint(&want, "invalid LDAP URL \"{s}\": {s}", .{ c[0], c[1] }), m.items);
+    }
+    const ok = [_]struct { []const u8, u16, @FieldType(LdapQuery, "scope") }{
+        // strtol skips blanks before the digits.
+        .{ "ldap://h: 389/dc=x?a?sub?f", 389, .sub },
+        .{ "ldap://h:\t\t7/dc=x?a?sub?f", 7, .sub },
+        // The whole range of a port is accepted, 0 and 65535 too.
+        .{ "ldap://h:0/dc=x?a?sub?f", 0, .sub },
+        .{ "ldap://h:65535/dc=x?a?sub?f", 65535, .sub },
+        .{ "ldap://h:1/dc=x?a?sub?f", 1, .sub },
+        // The scope is compared without case.
+        .{ "ldap://h/dc=x?a?ONE?f", 389, .one },
+        .{ "ldap://h/dc=x?a?One?f", 389, .one },
+        .{ "ldap://h/dc=x?a?Sub?f", 389, .sub },
+        .{ "ldap://h/dc=x?a?SUB?f", 389, .sub },
+        .{ "ldap://h/dc=x?a?BaSe?f", 389, .base },
+    };
+    for (ok) |c| {
+        var m: std.ArrayList(u8) = .empty;
+        defer m.deinit(testing.allocator);
+        const q = try parseLdapUrl(c[0], &m, testing.allocator);
+        try testing.expectEqual(c[1], q.port);
+        try testing.expectEqual(c[2], q.scope);
+    }
+}
+
+test "applyLdapResult: a newline between options is a blank; an option cleared by its own empty value; the text ending inside an escape" {
+    const Case = struct { text: []const u8, want: []const [2][]const u8 = &.{}, err: ?[]const u8 = null };
+    for ([_]Case{
+        // A quoted value, then a newline, then the next option.
+        .{ .text = "host='a'\nport=1\n", .want = &.{ .{ "host", "a" }, .{ "port", "1" } } },
+        .{ .text = "host='a'\r\nport=1\n", .want = &.{ .{ "host", "a" }, .{ "port", "1" } } },
+        // An option with no value does not take the one before it.
+        .{ .text = "host=a port=\n", .want = &.{ .{ "host", "a" }, .{ "port", "" } } },
+        .{ .text = "host=a port=\nuser=u\n", .want = &.{ .{ "host", "a" }, .{ "port", "" }, .{ "user", "u" } } },
+        // The text ends right after a backslash in a quoted value.
+        .{ .text = "host='ab\\", .err = "unterminated quoted string in connection info string" },
+        .{ .text = "host='ab\\'", .err = "unterminated quoted string in connection info string" },
+    }) |c| {
+        var r: Resolved = undefined;
+        r.arena = .init(testing.allocator);
+        r.values = @splat(null);
+        defer r.arena.deinit();
+        var dg: Diagnostic = .{};
+        if (c.err) |e| {
+            try testing.expectError(error.LdapLookupFailed, applyLdapResult(&r, c.text, &dg));
+            try testing.expectEqualStrings(e, dg.ldapText());
+            continue;
+        }
+        try applyLdapResult(&r, c.text, &dg);
+        for (c.want) |kv| try testing.expectEqualStrings(kv[1], r.values[conninfo.optionIndex(kv[0]).?].?);
+    }
+}
+
+test "service file LDAP lines: any line starting `ldap` is a URL; the failing line and libpq's text are recorded" {
+    const Case = struct { file: []const u8, line: usize, text: []const u8 };
+    var sl: ScriptedLdap = .{ .answers = &.{
+        .{ "fails", "FAIL" },
+        .{ "text", "nosuch=1\n" },
+    } };
+    const sc: Scripted = .{};
+    var env = sc.environment("u");
+    env.ldap = sl.lookup();
+    for ([_]Case{
+        // libpq's ldapServiceLookup tests the prefix `ldap`, not `ldap:`.
+        .{ .file = "[svc]\nhost=x\nldapx\n", .line = 3, .text = "invalid LDAP URL \"ldapx\": scheme must be ldap://" },
+        .{ .file = "[svc]\n#c\nldap://h/dc=x?a\n", .line = 3, .text = "invalid LDAP URL \"ldap://h/dc=x?a\": must have search scope (base/one/sub)" },
+        .{ .file = "[svc]\n\nldap://fails/dc=x?a?sub?f\n", .line = 3, .text = "no entry found on LDAP lookup" },
+        .{ .file = "[svc]\nldap://text/dc=x?a?sub?f\n", .line = 2, .text = "invalid connection option \"nosuch\"" },
+    }) |c| {
+        // The text lives in the resolver's arena: use one that outlives the call.
+        var r: Resolved = undefined;
+        r.arena = .init(testing.allocator);
+        r.values = @splat(null);
+        defer r.arena.deinit();
+        var dg: Diagnostic = .{};
+        try testing.expectError(error.LdapLookupFailed, parseServiceFile(&r, &env, c.file, "svc", &dg));
+        try testing.expectEqual(c.line, dg.line);
+        try testing.expectEqualStrings(c.text, dg.ldapText());
+    }
+}
+
+test "codesetEncoding: every codeset name of the table maps to its PostgreSQL encoding" {
+    // glibc's charmap names, the macOS ones, IANA aliases and Windows code
+    // pages, against PostgreSQL's encoding names (the encoding docs' table).
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "UTF-8", "UTF8" },            .{ "US-ASCII", "SQL_ASCII" },
+        .{ "ISO-8859-1", "LATIN1" },     .{ "ISO-8859-2", "LATIN2" },
+        .{ "ISO-8859-3", "LATIN3" },     .{ "ISO-8859-4", "LATIN4" },
+        .{ "ISO-8859-5", "ISO_8859_5" }, .{ "ISO-8859-6", "ISO_8859_6" },
+        .{ "ISO-8859-7", "ISO_8859_7" }, .{ "ISO-8859-8", "ISO_8859_8" },
+        .{ "ISO-8859-9", "LATIN5" },     .{ "ISO-8859-10", "LATIN6" },
+        .{ "ISO-8859-13", "LATIN7" },    .{ "ISO-8859-14", "LATIN8" },
+        .{ "ISO-8859-15", "LATIN9" },    .{ "ISO-8859-16", "LATIN10" },
+        .{ "KOI8-R", "KOI8R" },          .{ "KOI8-U", "KOI8U" },
+        .{ "CP866", "WIN866" },          .{ "CP874", "WIN874" },
+        .{ "CP1250", "WIN1250" },        .{ "CP1251", "WIN1251" },
+        .{ "CP1252", "WIN1252" },        .{ "CP1253", "WIN1253" },
+        .{ "CP1254", "WIN1254" },        .{ "CP1255", "WIN1255" },
+        .{ "CP1256", "WIN1256" },        .{ "CP1257", "WIN1257" },
+        .{ "CP1258", "WIN1258" },        .{ "EUC-JP", "EUC_JP" },
+        .{ "EUC-CN", "EUC_CN" },         .{ "GB2312", "EUC_CN" },
+        .{ "EUC-KR", "EUC_KR" },         .{ "EUC-TW", "EUC_TW" },
+        .{ "BIG5", "BIG5" },             .{ "BIG5-HKSCS", "BIG5" },
+        .{ "CP950", "BIG5" },            .{ "GBK", "GBK" },
+        .{ "CP936", "GBK" },             .{ "GB18030", "GB18030" },
+        .{ "SJIS", "SJIS" },             .{ "SHIFT_JIS", "SJIS" },
+        .{ "CP932", "SJIS" },            .{ "UHC", "UHC" },
+        .{ "CP949", "UHC" },             .{ "JOHAB", "JOHAB" },
+    };
+    for (cases) |c| try testing.expectEqualStrings(c[1], codesetEncoding(c[0]) orelse return error.TestExpectedSet);
+}
+
+test "localeEncoding: the C and POSIX locales are SQL_ASCII whatever codeset the program reports" {
+    const sc: Scripted = .{};
+    var env = sc.environment("u");
+    for ([_][]const u8{ "C", "POSIX", "posix" }) |name| {
+        env.locale = .{ .ctype = name, .codeset = "UTF-8" };
+        try testing.expectEqualStrings("SQL_ASCII", localeEncoding(&env));
+    }
+    env.locale = .{ .ctype = "de_DE.UTF-8", .codeset = "UTF-8" };
+    try testing.expectEqualStrings("UTF8", localeEncoding(&env));
+}
+
+test "codesetEncoding: glibc's and macOS's codeset names, any spelling glibc folds together" {
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "UTF-8", "UTF8" },        .{ "utf8", "UTF8" },                  .{ "ISO-8859-1", "LATIN1" },
+        .{ "ISO8859-1", "LATIN1" },  .{ "iso88592", "LATIN2" },            .{ "ISO-8859-5", "ISO_8859_5" },
+        .{ "ISO-8859-9", "LATIN5" }, .{ "ISO-8859-15", "LATIN9" },         .{ "ISO-8859-16", "LATIN10" },
+        .{ "KOI8-R", "KOI8R" },      .{ "KOI8-U", "KOI8U" },               .{ "CP1251", "WIN1251" },
+        .{ "EUC-JP", "EUC_JP" },     .{ "eucJP", "EUC_JP" },               .{ "GB2312", "EUC_CN" },
+        .{ "EUC-KR", "EUC_KR" },     .{ "BIG5-HKSCS", "BIG5" },            .{ "Big5HKSCS", "BIG5" },
+        .{ "GBK", "GBK" },           .{ "GB18030", "GB18030" },            .{ "SHIFT_JIS", "SJIS" },
+        .{ "TIS-620", null },        .{ "ARMSCII-8", null },               .{ "ANSI_X3.4-1968", null },
+        .{ "", null },               .{ &@as([40]u8, @splat('a')), null },
+    };
+    for (cases) |c| {
+        const got = codesetEncoding(c[0]);
+        if (c[1]) |w| try testing.expectEqualStrings(w, got.?) else try testing.expect(got == null);
+    }
+}
+
+test "localeEncoding: C and POSIX, the first variable set, a codeset from the name or the environment's answer" {
+    const Case = struct { vars: []const [2][]const u8, want: []const u8 };
+    for ([_]Case{
+        .{ .vars = &.{}, .want = "SQL_ASCII" },
+        .{ .vars = &.{.{ "LANG", "C" }}, .want = "SQL_ASCII" },
+        .{ .vars = &.{.{ "LANG", "POSIX" }}, .want = "SQL_ASCII" },
+        .{ .vars = &.{.{ "LANG", "C.UTF-8" }}, .want = "UTF8" },
+        .{ .vars = &.{.{ "LANG", "cs_CZ.ISO-8859-2" }}, .want = "LATIN2" },
+        .{ .vars = &.{.{ "LANG", "sr_RS.UTF-8@latin" }}, .want = "UTF8" },
+        .{ .vars = &.{.{ "LANG", "th_TH.TIS-620" }}, .want = "" },
+        .{ .vars = &.{ .{ "LANG", "ru_RU.KOI8-R" }, .{ "LC_CTYPE", "" }, .{ "LC_ALL", "" } }, .want = "KOI8R" },
+        .{ .vars = &.{ .{ "LANG", "ru_RU.KOI8-R" }, .{ "LC_CTYPE", "ja_JP.eucJP" } }, .want = "EUC_JP" },
+        .{ .vars = &.{ .{ "LC_CTYPE", "ja_JP.eucJP" }, .{ "LC_ALL", "C" } }, .want = "SQL_ASCII" },
+    }) |c| {
+        var sc: Scripted = .{ .vars = c.vars };
+        const env = sc.environment("u");
+        try testing.expectEqualStrings(c.want, localeEncoding(&env));
+    }
+    // A program that knows its locale says so.
+    var sc: Scripted = .{ .vars = &.{.{ "LANG", "C" }} };
+    var env = sc.environment("u");
+    env.locale = .{ .ctype = "de_DE", .codeset = "ISO-8859-1" };
+    try testing.expectEqualStrings("LATIN1", localeEncoding(&env));
 }
 
 // ── 4. the password file ────────────────────────────────────────────────────
@@ -848,16 +1466,53 @@ test "allocation failure at any point leaks nothing" {
 /// `\t<keyword>=<hex value>` for every option set after resolution, in
 /// libpq's order, or `ERR`.
 pub fn effectiveLine(gpa: std.mem.Allocator, input: []const u8, env: Environment) std.mem.Allocator.Error![]u8 {
+    var p = conninfo.parse(gpa, input) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return gpa.dupe(u8, "ERR"),
+    };
+    defer p.deinit();
+    return effectiveOf(gpa, &p, env);
+}
+
+/// `effectiveLine` for libpq's keyword and value arrays (PQconnectStartParams
+/// on the oracle's side). `spec` is `<expand_dbname 0|1>`, then for each pair
+/// `\t<keyword hex>=<value hex>`, `~` for a null value.
+pub fn effectiveParamsLine(gpa: std.mem.Allocator, spec: []const u8, env: Environment) (std.mem.Allocator.Error || error{BadSpec})![]u8 {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f = std.mem.splitScalar(u8, spec, '\t');
+    const expand = std.mem.eql(u8, f.next() orelse return error.BadSpec, "1");
+    var keywords: std.ArrayList([]const u8) = .empty;
+    var values: std.ArrayList(?[]const u8) = .empty;
+    while (f.next()) |pair| {
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse return error.BadSpec;
+        const k = try a.alloc(u8, eq / 2);
+        _ = std.fmt.hexToBytes(k, pair[0..eq]) catch return error.BadSpec;
+        try keywords.append(a, k);
+        const vh = pair[eq + 1 ..];
+        if (std.mem.eql(u8, vh, "~")) {
+            try values.append(a, null);
+        } else {
+            const v = try a.alloc(u8, vh.len / 2);
+            _ = std.fmt.hexToBytes(v, vh) catch return error.BadSpec;
+            try values.append(a, v);
+        }
+    }
+    var p = conninfo.parseParams(gpa, keywords.items, values.items, expand) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return gpa.dupe(u8, "ERR"),
+    };
+    defer p.deinit();
+    return effectiveOf(gpa, &p, env);
+}
+
+fn effectiveOf(gpa: std.mem.Allocator, p: *conninfo.Parsed, env: Environment) std.mem.Allocator.Error![]u8 {
     var aw: std.Io.Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
     const w = &aw.writer;
     ok: {
-        var p = conninfo.parse(gpa, input) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => break :ok,
-        };
-        defer p.deinit();
-        var r = resolve(gpa, &p, env, null) catch |e| switch (e) {
+        var r = resolve(gpa, p, env, null) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :ok,
         };
@@ -882,6 +1537,8 @@ test "the pinned libpq's effective options in the recorded scenarios are ours, l
     //   F <path>\t<mode>\t<hex>  a file libpq could read (octal permission bits)
     //   D <path>                 a directory
     //   I <hex input>\t<line>    libpq's verdict on a connection string
+    //   P <hex spec>\t<line>     libpq's verdict on keyword and value arrays
+    //                            (`effectiveParamsLine`'s spec, hex-encoded)
     const recorded = @embedFile("testdata/config_libpq.txt");
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -890,6 +1547,7 @@ test "the pinned libpq's effective options in the recorded scenarios are ours, l
     var files: std.ArrayList([2][]const u8) = .empty;
     var infos: std.ArrayList(struct { []const u8, FileInfo }) = .empty;
     var n: usize = 0;
+    var n_params: usize = 0;
     var bad: usize = 0;
     var lines = std.mem.splitScalar(u8, recorded, '\n');
     var scenario: []const u8 = "";
@@ -934,10 +1592,27 @@ test "the pinned libpq's effective options in the recorded scenarios are ours, l
                 }
                 n += 1;
             },
+            'P' => {
+                const tab = std.mem.indexOfScalar(u8, body, '\t') orelse return error.BadRecording;
+                const spec = try a.alloc(u8, tab / 2);
+                _ = try std.fmt.hexToBytes(spec, body[0..tab]);
+                const sc: Scripted = .{ .vars = vars.items, .files = files.items, .infos = infos.items };
+                var env = sc.environment("root");
+                env.os_home = "/root";
+                env.sysconfdir = "/etc/postgresql-common";
+                const ours = try effectiveParamsLine(testing.allocator, spec, env);
+                defer testing.allocator.free(ours);
+                if (!std.mem.eql(u8, ours, body[tab + 1 ..])) {
+                    if (bad < 10) std.debug.print("config (arrays) differs [{s}] on {f}:\n  libpq {s}\n  ours  {s}\n", .{ scenario, std.zig.fmtString(spec), body[tab + 1 ..], ours });
+                    bad += 1;
+                }
+                n_params += 1;
+            },
             else => return error.BadRecording,
         }
     }
     try testing.expect(n > 100);
+    try testing.expect(n_params > 20);
     try testing.expectEqual(@as(usize, 0), bad);
 }
 
@@ -1149,7 +1824,7 @@ test "require_auth=oauth allows oauth and nothing else" {
     try testing.expectEqual(@as(usize, 1), r.allowed_auth.count());
 }
 
-test "client_encoding=auto: LC_ALL, then LC_CTYPE, then LANG; a modifier is dropped; UTF-8 in either spelling" {
+test "client_encoding=auto: LC_ALL, then LC_CTYPE, then LANG; a modifier is dropped; the codeset's encoding; no codeset is C" {
     const Case = struct { vars: []const [2][]const u8, want: []const u8 };
     for ([_]Case{
         .{ .vars = &.{.{ "LC_ALL", "en_US.UTF-8" }}, .want = "UTF8" },
@@ -1157,7 +1832,8 @@ test "client_encoding=auto: LC_ALL, then LC_CTYPE, then LANG; a modifier is drop
         .{ .vars = &.{.{ "LC_CTYPE", "de_DE.utf8" }}, .want = "UTF8" },
         .{ .vars = &.{ .{ "LC_CTYPE", "C" }, .{ "LANG", "de_DE.UTF-8" } }, .want = "SQL_ASCII" },
         .{ .vars = &.{.{ "LANG", "de_DE.UTF-8@euro" }}, .want = "UTF8" },
-        .{ .vars = &.{.{ "LANG", "en_US.ISO-8859-1" }}, .want = "SQL_ASCII" },
+        .{ .vars = &.{.{ "LANG", "en_US.ISO-8859-1" }}, .want = "LATIN1" },
+        .{ .vars = &.{.{ "LANG", "en_US" }}, .want = "SQL_ASCII" },
         .{ .vars = &.{.{ "LANG", "C" }}, .want = "SQL_ASCII" },
         .{ .vars = &.{}, .want = "SQL_ASCII" },
     }) |c| {

@@ -90,6 +90,51 @@ pub fn parse(gpa: std.mem.Allocator, s: []const u8) Error!Parsed {
     return p;
 }
 
+/// libpq's keyword and value arrays (PQconnectdbParams, PQpingParams):
+/// `values[i]` null or empty leaves `keywords[i]` unset, even a keyword that
+/// is not an option (libpq skips the pair before it looks the keyword up).
+/// The values are stored as they are: there is no `requiressl` translation
+/// in this form, so `requiressl` is not an option of it, as in libpq.
+///
+/// With `expand_dbname`, the first `dbname` with a value is looked at: when
+/// that value is a connection string (`isConnectionString`), it is parsed
+/// and the options it sets replace those given before `dbname`; those given
+/// after it win. A `dbname` that is not one is a database name.
+pub fn parseParams(gpa: std.mem.Allocator, keywords: []const []const u8, values: []const ?[]const u8, expand_dbname: bool) Error!Parsed {
+    std.debug.assert(keywords.len == values.len);
+    for (keywords, values) |k, v| {
+        if (std.mem.indexOfScalar(u8, k, 0) != null) return error.EmbeddedNul;
+        if (v) |x| if (std.mem.indexOfScalar(u8, x, 0) != null) return error.EmbeddedNul;
+    }
+    var expanded: ?Parsed = null;
+    defer if (expanded) |*e| e.deinit();
+    if (expand_dbname) for (keywords, values) |k, v| {
+        if (!std.mem.eql(u8, k, "dbname")) continue;
+        const dv = v orelse continue;
+        if (isConnectionString(dv)) expanded = try parse(gpa, dv);
+        break;
+    };
+    var p: Parsed = .{ .arena = .init(gpa), .values = @splat(null) };
+    errdefer p.arena.deinit();
+    const a = p.arena.allocator();
+    for (keywords, values) |k, v0| {
+        const v = v0 orelse continue;
+        if (v.len == 0) continue;
+        const i = optionIndex(k) orelse return error.InvalidOption;
+        if (std.mem.eql(u8, k, "dbname")) if (expanded) |*e| {
+            for (e.values, 0..) |ev, j| if (ev) |x| {
+                p.values[j] = try a.dupe(u8, x);
+            };
+            // Later dbnames are database names.
+            e.deinit();
+            expanded = null;
+            continue;
+        };
+        p.values[i] = try a.dupe(u8, v);
+    }
+    return p;
+}
+
 fn uriPrefixLen(s: []const u8) usize {
     if (std.mem.startsWith(u8, s, "postgresql://")) return "postgresql://".len;
     if (std.mem.startsWith(u8, s, "postgres://")) return "postgres://".len;
@@ -291,6 +336,55 @@ fn parseQuery(p: *Parsed, q: []const u8) Error!void {
 // ── tests ───────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+fn expectParams(keywords: []const []const u8, values: []const ?[]const u8, expand: bool, want: []const [2][]const u8) !void {
+    var p = try parseParams(testing.allocator, keywords, values, expand);
+    defer p.deinit();
+    var set: usize = 0;
+    for (p.values) |v| set += @intFromBool(v != null);
+    for (want) |kv| try testing.expectEqualStrings(kv[1], p.get(kv[0]) orelse return error.TestExpectedSet);
+    try testing.expectEqual(want.len, set);
+}
+
+test "parseParams: arrays as libpq reads them; empty and null values skipped, even for an unknown keyword" {
+    try expectParams(&.{ "host", "port", "dbname" }, &.{ "h", "6", "db" }, false, &.{ .{ "host", "h" }, .{ "port", "6" }, .{ "dbname", "db" } });
+    // The last value of a keyword wins; an empty one does not unset it.
+    try expectParams(&.{ "host", "host", "host" }, &.{ "a", "b", "" }, false, &.{.{ "host", "b" }});
+    try expectParams(&.{ "nonsense", "user" }, &.{ "", "u" }, false, &.{.{ "user", "u" }});
+    try expectParams(&.{ "nonsense", "user" }, &.{ null, "u" }, false, &.{.{ "user", "u" }});
+    try testing.expectError(error.InvalidOption, parseParams(testing.allocator, &.{"nonsense"}, &.{"x"}, false));
+    // No requiressl translation in this form.
+    try testing.expectError(error.InvalidOption, parseParams(testing.allocator, &.{"requiressl"}, &.{"1"}, false));
+    // Values are stored as given: quotes and blanks are no syntax here.
+    try expectParams(&.{"options"}, &.{" -c x='y z' "}, false, &.{.{ "options", " -c x='y z' " }});
+    try testing.expectError(error.EmbeddedNul, parseParams(testing.allocator, &.{"host"}, &.{"a\x00b"}, false));
+    // Without expand_dbname a connection string in dbname is a name.
+    try expectParams(&.{"dbname"}, &.{"host=h dbname=d"}, false, &.{.{ "dbname", "host=h dbname=d" }});
+}
+
+test "parseParams: expand_dbname replaces what came before the first dbname, what comes after wins" {
+    try expectParams(&.{ "host", "port", "dbname", "port" }, &.{ "a", "1", "host=b port=2 user=u", "3" }, true, &.{ .{ "host", "b" }, .{ "port", "3" }, .{ "user", "u" } });
+    try expectParams(&.{"dbname"}, &.{"postgresql://h:7/d?sslmode=disable"}, true, &.{ .{ "host", "h" }, .{ "port", "7" }, .{ "dbname", "d" }, .{ "sslmode", "disable" } });
+    // A string that sets no dbname leaves it unset; a later dbname is a name.
+    try expectParams(&.{ "dbname", "dbname" }, &.{ "host=h", "later" }, true, &.{ .{ "host", "h" }, .{ "dbname", "later" } });
+    // Only the first dbname with a value is looked at: a later one is a name.
+    try expectParams(&.{ "dbname", "dbname" }, &.{ "plain", "host=h" }, true, &.{.{ "dbname", "host=h" }});
+    try expectParams(&.{ "dbname", "dbname" }, &.{ null, "host=h" }, true, &.{.{ "host", "h" }});
+    try expectParams(&.{ "dbname", "dbname" }, &.{ "", "host=h" }, true, &.{.{ "dbname", "host=h" }});
+    // The expanded string is parsed as a string: requiressl translated, errors reported.
+    try expectParams(&.{"dbname"}, &.{"requiressl=1"}, true, &.{.{ "sslmode", "require" }});
+    try testing.expectError(error.InvalidOption, parseParams(testing.allocator, &.{"dbname"}, &.{"bogus=1"}, true));
+    try testing.expectError(error.UnterminatedQuote, parseParams(testing.allocator, &.{"dbname"}, &.{"host='h"}, true));
+}
+
+test "parseParams: a NUL in a keyword is refused whatever its value; a failure after expanding frees the expansion" {
+    try testing.expectError(error.EmbeddedNul, parseParams(testing.allocator, &.{"ho\x00st"}, &.{"x"}, false));
+    // Refused even where the pair would be skipped (no value).
+    try testing.expectError(error.EmbeddedNul, parseParams(testing.allocator, &.{"ho\x00st"}, &.{null}, false));
+    // The dbname after the bad keyword is expanded first (libpq reads the whole array); the bad
+    // keyword then ends the call, and the expanded options go with it (testing.allocator checks).
+    try testing.expectError(error.InvalidOption, parseParams(testing.allocator, &.{ "nonsense", "dbname" }, &.{ "x", "host=h port=5" }, true));
+}
 
 fn expectParsed(s: []const u8, want: []const [2][]const u8) !void {
     var p = try parse(testing.allocator, s);

@@ -5,6 +5,238 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — **FIX:** `config.Diagnostic`'s LDAP text (`ldapText()`, was the field `ldap_text`) is kept in the Diagnostic itself (512 bytes): it pointed into the resolver's arena, freed when a failed `resolve` returns. Found by the P2.8 mutation wave's test writer.
+- **2026-12-02** — **ADDITIVE (P2.8):** libpq's remaining connection and result features. `libpq.setSingleRowMode` / `setChunkedRowsMode` (PQsetSingleRowMode, PQsetChunkedRowsMode: `.single_tuple` / `.tuples_chunk` results, then the command's empty `.tuples_ok`; the tag on a last short chunk, as libpq puts it). `Config.fromParams` and `conninfo.parseParams` (PQconnectdbParams' keyword and value arrays, `expand_dbname`: a connection string in the first `dbname`). LDAP service entries (`config.Environment.ldap`, `ldapservice.Searcher` over the new `ldap` module: libpq's URL checks, two-second bind, one entry, its values as a connection info string; an unreachable server falls back to the group's next lines). `client_encoding=auto` maps the locale's codeset to its encoding (LATIN1…10, KOI8, WIN125x, EUC_*, GBK, GB18030, BIG5, SJIS, UHC, JOHAB; `Environment.locale` for the C library's own answer); an unknown codeset gives no encoding, as libpq. SCRAM-SHA-256-PLUS binds to a certificate signed with RSASSA-PSS (the hash of its parameters). Client keys in OpenSSL's legacy encryption (`Proc-Type: 4,ENCRYPTED`, AES-CBC and DES-EDE3-CBC) are read (through `keycodec`). New dependency `ldap`. Live: the query, effective-option and TLS differentials cover each.
+- **2026-12-02** — **BEHAVIOURAL, not breaking:** `client_encoding=auto` under a locale whose codeset is not UTF-8 now gives that codeset's encoding (before: SQL_ASCII); a codeset PostgreSQL has no encoding for gives none (not sent).
+- **2026-12-02** — **FIX (P2.7e):** a GSS-encrypted connection (`gssencmode`) no longer panics in ReleaseSafe (nor corrupts memory in ReleaseFast): the wrapped stream was set up through an optional left wholly undefined, which only Debug happened to read as set. Found by the P2.7 mutation run's ReleaseSafe baseline; the GSS, requirepeer, SASLprep and krbsrvname code now has tests for every surviving mutant.
+
+- **2026-12-02** — **ADDITIVE (P2.7c):** Kerberos / GSS-API through the caller's provider (`pg.gss`: `Provider`, `Context`, `Target`, `Step`; `Config.gss`, `krb_service_name` (`krbsrvname`), `gss_delegation` (`gssdelegation`)): GSS and SSPI authentication (GSSResponse / AuthenticationGSSContinue; AuthenticationOk only with the context established), and `gssencmode` (GSSENCRequest, the token exchange, then the wrapped stream; `pg.gssenc`), tried before TLS as libpq tries it. `Conn.gssEncInUse`, `used_gss`, `used_password` (PQgssEncInUse, PQconnectionUsedGSSAPI, PQconnectionUsedPassword). New errors `GssFailed`, `GssIncomplete`, `GssInvalidResponse`, `GssHandshakeRefused`, `UnencryptedDataAfterGssResponse`, `GssTargetTooLong`.
+
+- **2026-12-02** — **FIX (P2.7b):** SCRAM passwords are SASLprep-prepared as PostgreSQL prepares them (`scram.preparePassword`, over the new `unitext.stringprep`; the password as given where it fails, as libpq falls back), in the SASL exchange and in `encryptPassword`. Before, a non-ASCII password that SASLprep changes did not authenticate and `encryptPassword` stored another secret than libpq. Live: 108 logins with nine such passwords, set by the server, by this module and by libpq, all as the server decides. `pg` now depends on `unitext`.
+- **2026-12-02** — **FIX:** the module compiles for wasm32 again: the socket options (TCP_NODELAY, keepalives) are set only on systems with `setsockopt` and the TCP constants (Linux, macOS, the BSDs), not chosen by `@hasDecl`, which wasm32's empty `std.posix` satisfied.
+
+- **2026-12-02** — **ADDITIVE (P2.7a):** TCP keepalives and `requirepeer`, as libpq applies them. `Config.keepalives` (`Keepalives`, `IntOption` with pqParseIntParam's rules) goes on a TCP socket as it is made: SO_KEEPALIVE unless `keepalives=0`, then TCP_KEEPIDLE / KEEPINTVL / KEEPCNT / USER_TIMEOUT; a value that is not an integer skips the address (`Diagnostic` verdict `invalid_option`). `requirepeer` checks a Unix socket's server user (SO_PEERCRED, `/etc/passwd` through `Config.env`; Linux), new errors `PeerCredentialsUnavailable`, `PeerUserLookupFailed`, `PeerUserUnknown`, `RequirePeerMismatch`. Live: eleven keepalive cases match libpq.
+
+- **2026-12-02** — **FIX (P2.5):** TCP connections set TCP_NODELAY, as libpq does (its connectNoDelay); a failure fails the address. Without it a message written in more than one segment waited for the server's delayed ACK: a connection with SCRAM over TLS took 51 ms instead of 10 ms on loopback. Not on Windows (std has no `setsockopt` there).
+- **2026-12-02** — **PERFORMANCE (P2.5):** a command without a result set reaches the query API as its tag (`query.Take.complete`, `query.Result.fromComplete` for libpq's shape) instead of a built result; replies are read without a flush when nothing was written since the last one; a Bind that fits the write buffer is written in one piece; Describe and Execute of the unnamed portal are one write; a result's bytes are allocated to size. A pipeline of 10,000 prepared INSERTs went from 1.3× libpq's client cycles to 0.93×. `tools/bench.zig` (`zig build bench-pg`): this module against libpq 19.0 in the pinned image, by user-mode cycles of the client.
+
+- **2026-12-02** — **FIX (P2.4d):** the PQtrace formatter's CopyBothResponse printed two
+  int16 past the message's end and a length-mismatch line; it now stops where libpq does.
+  Tests: every message kind PQtrace names, both modes, malformed messages, timestamps, the
+  tee; pipe tests of the password calls, the tracer's wiring and the OAuth session. Delta
+  mutation run: 590 killed, 20 equivalent or unobservable, of 610.
+
+- **2026-12-01** — Tests (P2.4d): fuzz harness `pg-oauth-trace` — the OAuth error result
+  against std.json's reading, issuer identifiers, the startup machine over damaged
+  OAUTHBEARER exchanges (in only with a token sent, or by a server asking for nothing), the
+  PQtrace formatter over random messages; 16,000,000 runs, 8 jobs, 30 s, clean.
+
+- **2026-12-01** — **ADDITIVE (P2.4c):** OAuth bearer authentication (SASL OAUTHBEARER):
+  `Config.oauth_issuer`, `oauth_client_id`, `oauth_client_secret`, `oauth_scope` (from the
+  connection string too) and `Config.oauth_token` (the token hook); discovery checked against
+  the issuer (RFC 8414 well-known URIs), the token presented on a second connection to the
+  same address, as libpq does. `pg.oauth` (issuerFromWellKnown, parseErrorResult). Live:
+  against libpq with a bearer-token hook on a stand-in server, 7 cases, 0 differ.
+
+- **2026-12-01** — **ADDITIVE (P2.4b):** passwords. `Conn.encryptPassword` (md5, or a
+  SCRAM-SHA-256 secret with the server's `scram_iterations`; null algorithm: the server's
+  `password_encryption`), `Conn.changePassword`, `Conn.PasswordAlgorithm`;
+  `scram.buildSecret`, `startup.md5Secret`; libpq's shape `libpq.encryptPasswordConn`,
+  `libpq.changePassword`. Live: against PQencryptPasswordConn / PQchangePassword, and logins
+  across on a SCRAM server (698 results, 0 differ). ctgrind: both secrets with the password
+  tainted, in-file 0.
+
+- **2026-12-01** — **ADDITIVE (P2.4a):** tracing. `Config.tracer` / `Conn.setTracer` receive
+  every protocol message both ways (`pg.trace.Event`), from the startup packet on;
+  `pg.trace.LibpqText` writes libpq's PQtrace format; libpq's shape `libpq.trace`,
+  `untrace`, `setTraceFlags`. Live: the traced text against PQtrace's over the query
+  script's trace runs, 660 results, 0 differ.
+
+- **2026-12-01** — Verification (P2.3): delta mutation run over encodings, escaping and large
+  objects, 525 killed and 18 equivalent or unobservable of 543, 0 open; card cumulative
+  2793/3066. No defect found; the tests it asked for read the large-object calls as sent and
+  check libpq's validity maps hermetically. `pg-escape` positive control 5 of 5.
+
+- **2026-12-01** — Tests (P2.3d): libpq's character lengths and validity maps recorded by
+  `interop-pg -- --only=encodings --capture` (`src/testdata/encoding_rules_libpq.txt`: PQmblen
+  per lead, which two-, three- and four-byte sequences PQescapeStringConn passes, 13 multibyte
+  encodings) and checked hermetically against `Encoding` and `escape.string`.
+
+- **2026-12-01** — Tests (P2.3d): fuzz harness `pg-escape` — literals and identifiers decode
+  back to their text and lex as one token, PQescapeStringConn's output (invalid characters
+  included) never ends its string early, bytea round-trips, `interpolate` over SQL generated
+  from tokens of known kind gives exactly the expected text; 10 encodings. 16,000,000 runs,
+  8 jobs, 14 s, clean.
+
+- **2026-12-01** — **ADDITIVE (P2.3c):** large objects over the server's SQL functions.
+  `pg.largeobject`: `create`, `unlink`, `open` → `LargeObject` (`read`, `write`, `seek`,
+  `tell`, `truncate`, `close`, `reader()` / `writer()` as `std.Io` streams), `import` /
+  `exportTo` over a reader / writer; a descriptor needs a transaction (`NotInTransaction`); a
+  read answered with more than asked is `ProtocolViolation`. libpq's shape: `libpq.loOpen …
+  loUnlink`, `loImport` / `loExport` over a reader / writer. Live: 45 `lo_*` operations
+  against libpq's (630 results, 0 differ) and 7 query-API checks (93, 0 differences).
+
+- **2026-12-01** — **BEHAVIOUR (P2.3b):** `ExecMode.simple` takes arguments: they go into the
+  text as escaped literals (`escape.interpolate`, pgx's simple-protocol substitution with the
+  server's lexical rules: strings, quoted identifiers, dollar quotes, nested comments,
+  identifiers, multibyte characters; a space around each literal against CVE-2024-27289).
+  Refused (`InvalidArgument`) as before: binary formats, types; new: `$0`, missing or unused
+  arguments, `$1x`, invalid text. Live: the API check runs every case with values in `.simple`
+  too (86 checks, 0 differences; new `interop-pg -- --only=api`).
+
+- **2026-12-01** — **ADDITIVE (P2.3a):** escaping and client encodings. `Conn.escapeLiteral` /
+  `Conn.escapeIdentifier` write PQescapeLiteral's / PQescapeIdentifier's output to a
+  `std.Io.Writer`, after checking the text against the client encoding
+  (`IncompleteMultibyteCharacter`, `InvalidMultibyteCharacter`, `ContainsNul`,
+  `UnknownClientEncoding`); `Conn.clientEncoding`, `Conn.standardConformingStrings`.
+  `pg.encoding.Encoding` (libpq's numbers, names and aliases, character lengths, validity) and
+  `pg.escape` (literal, identifier, PQescapeStringConn's body, bytea both ways). libpq's shape:
+  `libpq.escapeLiteral/escapeIdentifier/escapeStringConn/escapeByteaConn/unescapeBytea`,
+  `mblen/mblenBounded`, `charToEncoding/encodingToChar/validServerEncoding(Id)`,
+  `env2encoding`, `clientEncoding`, `setClientEncoding`. Live differential against libpq
+  (`interop-pg -- --only=encodings`): 36,082 encoding facts and 64,981 escape digests over all
+  41 encodings, 0 differ.
+
+- **2026-12-01** — Verification (P2.2): delta mutation run over COPY, 174 killed and 37 equivalent or
+  unobservable of 211, 0 open; card cumulative 2268/2523. FIXES found by it: `CopyOut.reader()`
+  now has a buffer (buffered reads asserted before); a second `CopyBoth.finish` says
+  `RowsClosed`.
+
+- **2026-12-01** — Tests (P2.2e): the `pg-api` fuzz harness also runs `copyIn` and `copyOut` (read
+  whole or left to `finish`); 800,000 runs clean after it found three faults in the new COPY
+  path, fixed before release: a result set after a COPY's end reached a `.?` and an
+  `unreachable` (now a protocol violation, read by a dedicated end reader), and a COPY start
+  failing part way left the cursor open (the next call said `ConnectionLost`, not
+  `ConnectionBroken`).
+
+- **2026-12-01** — **ADDITIVE (P2.2c):** COPY BOTH. `Conn.copyBoth(sql, opts)` → `CopyBoth`
+  (`next()`: the server's CopyData messages, `writer()`: this side's, sent at each flush,
+  `finish()`: CopyDone, the rest of the server's data dropped, the command's end); libpq's COPY
+  calls follow COPY BOTH's two ends (`putCopyEnd` leaves COPY OUT, the server's CopyDone leaves
+  COPY IN). Replication connections (`replication=true|database`) are in the ledger as done.
+  Live: physical START_REPLICATION from the current WAL segment's start: XLogData from exactly
+  there, a standby status update back, ended, connection usable.
+
+- **2026-12-01** — **ADDITIVE + BEHAVIOUR (P2.2b):** COPY in the query API. `Conn.copyIn(sql, opts)`
+  → `CopyIn` (`writer()`: a `std.Io.Writer`, each buffer's worth one CopyData message;
+  `finish()` → `Complete`; `abort(reason)` → CopyFail, the server's 57014 in `serverError()`),
+  `Conn.copyOut(sql, opts)` → `CopyOut` (`reader()`: a `std.Io.Reader` over the CopyData
+  messages, `next()` for one message whole, `finish()` → `Complete`). A statement that is not
+  the COPY asked for runs to its end: `error.NotACopy`. `query` / `simpleQuery` meeting a COPY
+  now leave it (CopyFail / data dropped) and keep the connection, instead of closing it; a new
+  call ends an open COPY the same way (D3). Live: against libpq's calls, 71 API checks, 0
+  differences.
+
+- **2026-12-01** — **ADDITIVE + BEHAVIOUR (P2.2a):** libpq's COPY calls: `libpq.putCopyData`,
+  `putCopyEnd` (CopyDone, or CopyFail with a message; a Sync after a COPY started through the
+  extended protocol) and `getCopyData` (sync or async: `data` owned by the caller, `none`,
+  `done`). New error `NoCopyInProgress`. `libpq.exec` and its kin now leave a COPY as
+  PQexecStart does instead of refusing with `CopyInProgress`: a COPY IN is failed with "COPY
+  terminated by new PQexec", a COPY OUT's remaining data dropped (COPY BOTH still refused).
+  Live differential: COPY IN/OUT, text and binary, sync and async, CopyFail, a bad row, the
+  extended protocol, the calls outside a COPY — 547 results, 0 differ from libpq 19.0.
+
+- **2026-12-01** — Verification (P2.1): delta mutation run over prepared statements, exec modes and
+  the statement cache, 202 killed and 31 equivalent or unobservable of 233, 0 open; card
+  cumulative 2094/2312. FIX found by it: the cache no longer closes, after DISCARD ALL /
+  DEALLOCATE ALL, a statement a changed plan had dropped.
+
+- **2026-12-01** — Tests (P2.1e): the `pg-api` fuzz harness also prepares statements, runs them
+  and uses `cache_statement` (miss and hit); 800,000 runs clean after it found two faults in the
+  new prepare path (a DataRow answering a Describe hit an `unreachable`; a prepare failing part
+  way left its cursor open, so the next call said `ConnectionLost` instead of
+  `ConnectionBroken`), both fixed before release. Live interop: the query API's exec modes,
+  `prepare` and a changed plan (0A000) against libpq's shape, 66 checks, 0 differences.
+
+- **2026-12-01** — **ADDITIVE (P2.1b/c):** exec modes and a statement cache. `Config.exec_mode`
+  (per call `Args.mode`) with pgx's modes: `.exec` (the default, PQexecParams' one round trip),
+  `.describe_exec`, `.cache_describe`, `.cache_statement` (a named statement per SQL text, then
+  Bind/Execute only) and `.simple` (one Query, no parameters — `InvalidArgument` with them).
+  `Config.statement_cache_capacity` (512; 0 = the cache modes work as `.describe_exec`): least
+  recently used out, its Close sent with the next prepare; a changed plan (0A000) drops the
+  entry and the next call prepares again; DEALLOCATE ALL / DISCARD ALL empty the cache.
+
+- **2026-12-01** — **ADDITIVE (P2.1a):** prepared statements in the query API. `Conn.prepare(sql,
+  .{types})` parses and describes in one round trip and returns a `Statement` (generated name
+  `pg_s<n>`, the parameters' types, the result columns); `Statement.query` / `exec` run it,
+  `Statement.close` deallocates it, `Batch.queryStatement` queues it. DEALLOCATE ALL and
+  DISCARD ALL make earlier statements `error.StatementClosed`.
+
+- **2026-12-01** — Verification (P2.0h): delta mutation run over the P2.0 code, 566 killed and 104
+  equivalent or unobservable of 670, 0 open (SPEC § Verification); card cumulative 1892/2079.
+
+- **2026-12-01** — **FIX (P2.0h, found by the delta mutation wave):** `connect` freed the
+  connection twice when memory ran out while copying the configuration after connecting (its
+  error path closed the connection and then ran the setup's own cleanup). The copy is now
+  taken before connecting.
+
+- **2026-12-01** — **FIX (P2.0h, found by the delta mutation wave):** `Rows.collect` freed its
+  collector twice when memory ran out while the result was being finished (`Collector.finish`
+  consumes the collector also when it fails; a `deinit` after it now frees nothing). Tests for
+  the query API's edges (stale cursors, refusals, write/read failures, timeouts of
+  `simpleQuery`/`batch`, messages larger than the read buffer, failing allocations), the
+  typed `Config`, `ServerError` and the connect hooks.
+
+- **2026-12-01** — Tests (P2.0h): fuzz harness `pg-api` — the query API over an in-memory
+  transport with damaged reply streams (800,000 runs clean; two planted mutants found).
+
+- **2026-12-01** — **ADDITIVE (P2.0g):** `conn.Diagnostic` records every connect attempt (host,
+  address, SQLSTATE, verdict, the ending error), the first 16 kept, the rest counted.
+
+- **2026-12-01** — **ADDITIVE + BREAKING (unreleased API, P2.0g):** a canceled task or a call's
+  timeout (`Args.timeout`, `CallOptions.timeout` of `simpleQuery` / `batch`, which now take
+  options) cancels the statement at the server (CancelRequest, answer drained within
+  `Config.cancel_drain_timeout`, `Io.recancel`); the connection stays usable. `ReplyError`
+  gains `Canceled` and `Timeout`. A connection keeps an owned copy of its `Config`
+  (`Config.clone`).
+
+- **2026-12-01** — **ADDITIVE + BREAKING (unreleased API, P2.0f hooks):** `Config.credentials`
+  (a password per attempt, wiped after it), `Config.after_connect` (runs on the ready
+  connection; a rejection tries the next host, `AfterConnectRejected`),
+  `Config.notification_handler` (NOTIFYs handed over instead of queued); the notice handler
+  now receives a typed `ServerError` instead of a `query.Result`. New connect errors
+  `CredentialsUnavailable`, `AfterConnectRejected`.
+
+- **2026-12-01** — **BREAKING (unreleased API, P2.0f):** one typed `pg.Config` replaces
+  `config.Resolved` + `conn.Options` as `connect`'s and `cancel`'s input
+  (`conn.connect(gpa, io, &cfg, diag)`): hosts with typed ports, credentials, session and extra
+  startup parameters, timeouts, policy, `Config.tls` (paths and in-memory material), limits,
+  hooks. `Config.fromConninfo` / `fromResolved` fill it from libpq's configuration; a
+  hand-built one has libpq's defaults. The example builds its connection from `fromConninfo`.
+
+- **2026-12-01** — **ADDITIVE (P2.0f, the transport seam):** `conn.Options.dial` (`Dialer`,
+  `DialTarget`, `DialError`) makes the byte stream per address instead of a socket; a
+  `Transport` is a buffered reader and writer plus `close`, and TLS and cancel requests run
+  over it. The default dialer is the old TCP/Unix socket. Tests over an in-memory transport
+  (no thread, no socket) run in single-threaded builds too.
+
+- **2026-12-01** — **BREAKING (unreleased API, P2.0e):** libpq's API shape left `Conn` for the
+  `pg.libpq` namespace (owner's decision: in the module, so its hermetic tests stay): `exec`
+  (was `Conn.pqExec`), `execParams`, `prepare`, `execPrepared`, `describe*`, `close*`, the
+  `send*` calls, `getResult`, `isBusy`, `consumeInput`, the pipeline-mode calls,
+  `errorMessage`, `setErrorVerbosity` / `setErrorContextVisibility`, and `Params` — each takes
+  the connection first. `Conn` keeps the query API (`query`, `exec`, `simpleQuery`, `batch`),
+  `nextNotification`, `waitNotification`, `transactionStatus`. The example uses the new API.
+  The live interop checks the query API against `pg.libpq` (11 checks, 0 differences); every
+  differential against libpq stays at 0 after the move.
+
+- **2026-12-01** — **ADDITIVE (P2.0):** `Conn.batch` — the pipeline as an object (`Batch.query`,
+  `sync`, `next` → `Item`: rows, complete, server_error, aborted, sync); results of queries
+  after the last sync point come by a Flush request; `deinit` and the next call (D3) sync and
+  drain what is left.
+
+- **2026-12-01** — **ADDITIVE (P2.0, the reshaped API, first part):**
+  - `Conn.query` / `exec` / `simpleQuery` with streamed `Rows` (borrowed rows, no allocation
+    per row; `columns`, `complete`, `collect`), typed `Complete` (tag, `rowsAffected`, `oid`)
+    and `ServerError` (`error.ServerError` + `Conn.serverError()`, libpq's text on demand),
+    per-column result formats, open rows drained by the next call (D3).
+  - `query.Machine.stream_rows` / `streamRow` / `currentQuery`, `query.Collector`.
+  - The coverage ledger has a `subsumed` status; libpq's polling family is subsumed by
+    std.Io (D2), PQreset* by a new connect, PQsetNoticeProcessor by the notice handler;
+    PQbinaryTuples is refused (deprecated).
+  - **BREAKING (unreleased API):** `Conn.exec` (PQexec) is now `Conn.pqExec`; the
+    libpq-shaped calls move to a `tools/` adapter later in P2.0.
+
 - **2026-11-30** — **BEHAVIOURAL, not breaking:** findings of the whole-module mutation run.
   - After a lost connection, messages already received are still taken (a NOTIFY or a result
     that arrived before the loss), as libpq parses its buffer whatever the status; after a

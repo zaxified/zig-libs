@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const Client = @import("Client.zig");
+const x509 = @import("x509");
 const testing = std.testing;
 
 const files = .{
@@ -25,6 +26,13 @@ const files = .{
     // zig-libs tlsclient additions: the CA the server trusts for client
     // certificates (its key was thrown away at generation).
     .{ "client-ca.pem", @embedFile("testdata/client-ca.pem") },
+    // A P-256 leaf whose own signature is RSASSA-PSS (by an RSA root signed
+    // PKCS#1 v1.5): std's certificate parser does not read it.
+    .{ "pss-root.pem", @embedFile("testdata/pss-root.pem") },
+    .{ "pss-leaf.pem", @embedFile("testdata/pss-leaf.pem") },
+    .{ "pss-leaf.key.pem", @embedFile("testdata/pss-leaf.key.pem") },
+    .{ "pss-rsa-leaf.pem", @embedFile("testdata/pss-rsa-leaf.pem") },
+    .{ "pss-rsa-leaf.key.pem", @embedFile("testdata/pss-rsa-leaf.key.pem") },
 };
 
 const Server = struct {
@@ -163,6 +171,55 @@ test "interop: an honest chain from openssl verifies" {
     var srv = try Server.start(io, tmp.dir, "leaf.pem", "leaf.key.pem", "inter.pem");
     defer srv.stop(io);
     try testing.expectEqual(Outcome.handshake_ok, try handshake(Client, io, srv.port, "good.example.test", &bundle));
+}
+
+test "interop: a leaf signed with RSASSA-PSS -- verified through the root, its key read without std's parser" {
+    const io = testing.io;
+    var tmp = try setUp(io);
+    defer tmp.cleanup();
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(testing.allocator);
+    try bundle.addCertsFromFilePath(testing.allocator, io, std.Io.Clock.real.now(io), tmp.dir, "pss-root.pem");
+    // An EC leaf and an RSA one: the key's algorithm comes from the SPKI.
+    for ([_][2][]const u8{ .{ "pss-leaf.pem", "pss-leaf.key.pem" }, .{ "pss-rsa-leaf.pem", "pss-rsa-leaf.key.pem" } }) |f| {
+        var srv = try Server.start(io, tmp.dir, f[0], f[1], "pss-root.pem");
+        defer srv.stop(io);
+        try testing.expectEqual(Outcome.handshake_ok, try handshake(Client, io, srv.port, "good.example.test", &bundle));
+    }
+}
+
+test "interop: an RSASSA-PSS leaf's expiry, read through x509, bounds its TLS 1.2 session as std's would" {
+    const io = testing.io;
+    var tmp = try setUp(io);
+    defer tmp.cleanup();
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(testing.allocator);
+    try bundle.addCertsFromFilePath(testing.allocator, io, std.Io.Clock.real.now(io), tmp.dir, "pss-root.pem");
+    var entries: [1]Client.ClientSession = undefined;
+    var cache: Client.SessionCache = .init(&entries, null);
+    defer cache.deinit();
+    var srv = try Server.startProto(io, tmp.dir, "-tls1_2", "pss-leaf.pem", "pss-leaf.key.pem", "pss-root.pem", &.{ "-rev", "-naccept", "1" });
+    defer srv.stop(io);
+    _ = try session(io, srv.port, &bundle, .{ .session_cache = &cache, .max_version = .tls_1_2 });
+    const e = cache.find("good.example.test").?;
+    const v = try x509.chain.certValidity(derFromPem(@embedFile("testdata/pss-leaf.pem")));
+    try testing.expectEqual(@as(i64, @intCast(v.not_after)), e.leaf_not_after_s);
+}
+
+test "interop: ca = .self_signed refuses a certificate not signed by itself, and an RSASSA-PSS one std cannot read" {
+    const io = testing.io;
+    var tmp = try setUp(io);
+    defer tmp.cleanup();
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(testing.allocator);
+    for ([_][2][]const u8{ .{ "leaf.pem", "leaf.key.pem" }, .{ "pss-leaf.pem", "pss-leaf.key.pem" } }) |f| {
+        // An echoing server, so only the certificate decides.
+        var srv = try Server.startWith(io, tmp.dir, f[0], f[1], f[0], &.{"-rev"});
+        defer srv.stop(io);
+        if (session(io, srv.port, &bundle, .{ .self_signed = true })) |_| {
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
 }
 
 test "interop: a leaf signed by another leaf is refused (ziglang/zig #35877)" {
@@ -1077,7 +1134,9 @@ test "interop: TLS 1.2 resumption -- the ticket of a full handshake resumes, twi
     try testing.expect(e.ticket_len > 0);
     try testing.expect(e.suite12 != 0);
     try testing.expect(e.group12 != 0);
-    try testing.expect(e.leaf_not_after_s < std.math.maxInt(i64));
+    // The leaf's own notAfter, to the second.
+    const leaf = try (std.crypto.Certificate{ .buffer = derFromPem(@embedFile("testdata/leaf.pem")), .index = 0 }).parse();
+    try testing.expectEqual(@as(i64, @intCast(leaf.validity.not_after)), e.leaf_not_after_s);
     try testing.expect(e.verification == .bundle);
     try testing.expectEqual(@as(u8, 2), e.chain_count);
     const gen = e.generation;

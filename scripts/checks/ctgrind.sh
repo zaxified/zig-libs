@@ -336,6 +336,8 @@ declare -A TARGETS=(
     # ── 2026-10-10: ct-wave: SNMPv3 USM password, auth + priv keys ──
     [snmp]="kdf auth aes des"
     [aes192]="enc dec bitsliced"
+    # ── 2026-12-02: des (legacy DES / 3DES-EDE3, masked S-box scan) ──
+    [des]="des tdes"
     # ── 2026-10-10: p521 (NIST P-521): mul/keygen/sign/ecdh claims + the vartime positive control ──
     [p521]="mul keygen sign ecdh vartime cmov"
     # ── 2026-10-13: p384 (NIST P-384): mul/keygen/sign/ecdh claims + the vartime positive control ──
@@ -450,6 +452,7 @@ declare -A MODES=(
     [dnp3]="ReleaseFast"
     [snmp]="ReleaseFast"
     [aes192]="ReleaseFast"
+    [des]="ReleaseFast"
     [p521]="ReleaseFast"
     [p384]="ReleaseFast"
     [tlsresume]="ReleaseFast"
@@ -909,6 +912,9 @@ declare -A PATTERN=(
     [aes192/enc]='root[.]zig|burn[.]zig|bitsliced[.]zig|aes[.]zig|aesni[.]zig|soft[.]zig|armcrypto[.]zig|modes[.]zig'
     [aes192/dec]='root[.]zig|burn[.]zig|bitsliced[.]zig|aes[.]zig|aesni[.]zig|soft[.]zig|armcrypto[.]zig'
     [aes192/bitsliced]='root[.]zig|bitsliced[.]zig|aes[.]zig|aesni[.]zig|soft[.]zig'
+    # des (2026-12-02): the module's one source file.
+    [des/des]='root[.]zig'
+    [des/tdes]='root[.]zig'
     # p521 (2026-10-10): the module's own files, plus std's HMAC/SHA-2 for the
     # RFC 6979 DRBG on the sign path -- that HMAC is this module's nonce
     # derivation, so its contexts are this module's.
@@ -1341,6 +1347,8 @@ declare -A LABEL=(
     [aes192/enc]='aes192 init/encrypt/wide/xor/modes.ctr (key+plaintext tainted)'
     [aes192/dec]='aes192 initDec/initFromEnc/decrypt/wide (key+ciphertext tainted)'
     [aes192/bitsliced]='aes192 bitsliced packKeys/encrypt/decrypt, 12 rounds (key+batch tainted)'
+    [des/des]='des Des init/encryptBlock/decryptBlock/decryptCbc (key+blocks tainted)'
+    [des/tdes]='des TripleDes init/encryptBlock/decryptBlock/decryptCbc (key+blocks tainted)'
     [p521/mul]='p521 mulInto, non-base point (scalar tainted)'
     [p384/mul]='p384 mulInto, non-base point (scalar tainted)'
     [p521/keygen]='p521 KeyPair.fromSecretKeyInto (d tainted)'

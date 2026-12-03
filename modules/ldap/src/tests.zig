@@ -1,0 +1,821 @@
+// SPDX-License-Identifier: MIT
+
+//! Tests. Every expected byte string below was derived by hand from the ASN.1
+//! of RFC 4511 (Appendix B), the string grammar of RFC 4515 and the BER rules
+//! of X.690, and written out as hex in the comment or the literal itself; none
+//! of them was produced by the code under test. The ones marked "asn1parse"
+//! were additionally read back with `openssl asn1parse -inform DER`, an
+//! independent BER reader.
+
+const std = @import("std");
+const testing = std.testing;
+const ldap = @import("root.zig");
+const ber = ldap.ber;
+const wire = ldap.wire;
+
+// ---- helpers ---------------------------------------------------------------
+
+fn hexLen(comptime s: []const u8) usize {
+    @setEvalBranchQuota(100_000);
+    var n: usize = 0;
+    for (s) |c| {
+        if (c != ' ' and c != '\n') n += 1;
+    }
+    return n / 2;
+}
+
+/// "30 0c 02" → bytes. Spaces are ignored.
+fn hx(comptime s: []const u8) *const [hexLen(s)]u8 {
+    const holder = struct {
+        const bytes = blk: {
+            @setEvalBranchQuota(100_000);
+            var out: [hexLen(s)]u8 = undefined;
+            var i: usize = 0;
+            var hi: ?u8 = null;
+            for (s) |c| {
+                if (c == ' ' or c == '\n') continue;
+                const v = std.fmt.charToDigit(c, 16) catch unreachable;
+                if (hi) |h| {
+                    out[i] = h << 4 | v;
+                    i += 1;
+                    hi = null;
+                } else hi = v;
+            }
+            break :blk out;
+        };
+    };
+    return &holder.bytes;
+}
+
+/// `n` copies of the byte `c`, at comptime (array `**` is gone in Zig 0.17).
+fn rep(comptime c: u8, comptime n: usize) *const [n]u8 {
+    const holder = struct {
+        const bytes: [n]u8 = @splat(c);
+    };
+    return &holder.bytes;
+}
+
+fn expectFilter(text: []const u8, comptime expected_hex: []const u8) !void {
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try ldap.writeFilter(&w, text);
+    try testing.expectEqualSlices(u8, hx(expected_hex), w.buffered());
+    try testing.expectEqual(w.buffered().len, try ldap.filterSize(text));
+}
+
+fn expectBadFilter(text: []const u8) !void {
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try testing.expectError(error.InvalidFilter, ldap.writeFilter(&w, text));
+    try testing.expectEqual(@as(usize, 0), w.buffered().len); // nothing half-written
+    try testing.expectError(error.InvalidFilter, ldap.filterSize(text));
+}
+
+// ---- BER -------------------------------------------------------------------
+
+fn expectLength(len: usize, comptime expected_hex: []const u8) !void {
+    var buf: [16]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try ber.writeLength(&w, len);
+    try testing.expectEqualSlices(u8, hx(expected_hex), w.buffered());
+    try testing.expectEqual(hexLen(expected_hex), ber.lengthSize(len));
+}
+
+test "BER length: short and long forms (X.690 8.1.3)" {
+    try expectLength(0, "00");
+    try expectLength(127, "7f");
+    try expectLength(128, "81 80");
+    try expectLength(255, "81 ff");
+    try expectLength(256, "82 01 00");
+    try expectLength(65535, "82 ff ff");
+    try expectLength(65536, "83 01 00 00");
+    try expectLength(0x01020304, "84 01 02 03 04");
+}
+
+fn expectInt(v: i64, comptime expected_hex: []const u8) !void {
+    var buf: [16]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try ber.writeInt(&w, ber.tag.integer, v);
+    try testing.expectEqualSlices(u8, hx(expected_hex), w.buffered());
+    try testing.expectEqual(hexLen(expected_hex), ber.intSize(v));
+    // and back
+    var r = ber.Reader.init(w.buffered());
+    try testing.expectEqual(v, try ber.decodeInt(try r.expect(ber.tag.integer)));
+}
+
+test "BER INTEGER: minimal two's complement (X.690 8.3)" {
+    try expectInt(0, "02 01 00");
+    try expectInt(1, "02 01 01");
+    try expectInt(127, "02 01 7f");
+    try expectInt(128, "02 02 00 80");
+    try expectInt(255, "02 02 00 ff");
+    try expectInt(256, "02 02 01 00");
+    try expectInt(300, "02 02 01 2c");
+    try expectInt(32767, "02 02 7f ff");
+    try expectInt(32768, "02 03 00 80 00");
+    try expectInt(-1, "02 01 ff");
+    try expectInt(-128, "02 01 80");
+    try expectInt(-129, "02 02 ff 7f");
+    try expectInt(2147483647, "02 04 7f ff ff ff");
+    try expectInt(4294967295, "02 05 00 ff ff ff ff");
+}
+
+test "BER BOOLEAN and ENUMERATED" {
+    var buf: [16]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try ber.writeBool(&w, ber.tag.boolean, true);
+    try ber.writeBool(&w, ber.tag.boolean, false);
+    try ber.writeInt(&w, ber.tag.enumerated, 2);
+    try testing.expectEqualSlices(u8, hx("01 01 ff 01 01 00 0a 01 02"), w.buffered());
+    try testing.expect(try ber.decodeBool(&.{0x01}));
+    try testing.expect(!(try ber.decodeBool(&.{0x00})));
+    try testing.expectError(error.ProtocolViolation, ber.decodeBool(&.{}));
+    try testing.expectError(error.ProtocolViolation, ber.decodeBool(&.{ 0, 0 }));
+}
+
+test "BER Reader refusals" {
+    // indefinite length
+    var r = ber.Reader.init(hx("30 80 02 01 01 00 00"));
+    try testing.expectError(error.ProtocolViolation, r.next());
+    // content longer than the buffer
+    r = ber.Reader.init(hx("04 05 61 62"));
+    try testing.expectError(error.ProtocolViolation, r.next());
+    // long-form length cut off
+    r = ber.Reader.init(hx("04 82 01"));
+    try testing.expectError(error.ProtocolViolation, r.next());
+    // header cut off
+    r = ber.Reader.init(hx("04"));
+    try testing.expectError(error.ProtocolViolation, r.next());
+    r = ber.Reader.init(&.{});
+    try testing.expectError(error.ProtocolViolation, r.next());
+    // multi-octet identifier
+    r = ber.Reader.init(hx("1f 81 00 00"));
+    try testing.expectError(error.ProtocolViolation, r.next());
+    // length of length beyond 4 octets
+    r = ber.Reader.init(hx("04 85 00 00 00 00 01 61"));
+    try testing.expectError(error.ProtocolViolation, r.next());
+    // wrong tag
+    r = ber.Reader.init(hx("04 01 61"));
+    try testing.expectError(error.ProtocolViolation, r.expect(ber.tag.integer));
+    // integers: empty, 9 octets
+    try testing.expectError(error.ProtocolViolation, ber.decodeInt(&.{}));
+    try testing.expectError(error.ProtocolViolation, ber.decodeInt(hx("00 01 02 03 04 05 06 07 08")));
+}
+
+test "BER Reader accepts a non-minimal long-form length" {
+    var r = ber.Reader.init(hx("04 82 00 02 61 62"));
+    try testing.expectEqualStrings("ab", try r.expect(ber.tag.octet_string));
+    try testing.expect(r.atEnd());
+}
+
+// ---- requests --------------------------------------------------------------
+
+fn encode(buf: []u8, comptime f: anytype, args: anytype) ![]const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    try @call(.auto, f, .{&w} ++ args);
+    return w.buffered();
+}
+
+test "BindRequest: anonymous, id 1" {
+    // LDAPMessage SEQUENCE(0c) { messageID INTEGER 1 = 02 01 01,
+    //   [APPLICATION 0] BindRequest (60 07) { version INTEGER 3 = 02 01 03,
+    //     name OCTET STRING "" = 04 00, simple [0] "" = 80 00 } }   (asn1parse)
+    var buf: [64]u8 = undefined;
+    const out = try encode(&buf, wire.writeBindRequest, .{ @as(i32, 1), "", "" });
+    try testing.expectEqualSlices(u8, hx("30 0c 02 01 01 60 07 02 01 03 04 00 80 00"), out);
+}
+
+test "BindRequest: name and password" {
+    // name "cn=a" = 04 04 63 6e 3d 61, simple [0] "pw" = 80 02 70 77:
+    // BindRequest content 3 + 6 + 4 = 13 (0d); message content 3 + 2 + 13 = 18 (12).   (asn1parse)
+    var buf: [64]u8 = undefined;
+    const out = try encode(&buf, wire.writeBindRequest, .{ @as(i32, 1), "cn=a", "pw" });
+    try testing.expectEqualSlices(u8, hx("30 12 02 01 01 60 0d 02 01 03 04 04 63 6e 3d 61 80 02 70 77"), out);
+}
+
+test "BindRequest: long-form lengths and a large message id" {
+    // password of 200 bytes: 80 81 c8 + 200; BindRequest content 3 + 2 + 3 + 200 = 208 (81 d0);
+    // id 0x7fffffff = 02 04 7f ff ff ff; message content 6 + 3 + 208 = 217 (81 d9).
+    var buf: [300]u8 = undefined;
+    const pw = rep('x', 200);
+    const out = try encode(&buf, wire.writeBindRequest, .{ @as(i32, 0x7fffffff), "", pw });
+    const head = hx("30 81 d9 02 04 7f ff ff ff 60 81 d0 02 01 03 04 00 80 81 c8");
+    try testing.expectEqualSlices(u8, head, out[0..head.len]);
+    try testing.expectEqualSlices(u8, pw, out[head.len..]);
+    try testing.expectEqual(@as(usize, 3 + 217), out.len);
+}
+
+test "UnbindRequest" {
+    // [APPLICATION 2] NULL = 42 00; message content 3 + 2 = 5.   (asn1parse)
+    var buf: [16]u8 = undefined;
+    const out = try encode(&buf, wire.writeUnbindRequest, .{@as(i32, 3)});
+    try testing.expectEqualSlices(u8, hx("30 05 02 01 03 42 00"), out);
+}
+
+test "SearchRequest: byte for byte" {
+    // base "dc=x" 04 04 64 63 3d 78 (6); scope wholeSubtree 0a 01 02; derefAliases 0a 01 00;
+    // sizeLimit 02 01 00; timeLimit 02 01 00; typesOnly 01 01 00 (3 each, 15);
+    // filter present "objectClass": 87 0b + 11 = 13; attributes 30 0a { 04 02 "cn", 04 04 "mail" } (12).
+    // SearchRequest content 6 + 15 + 13 + 12 = 46 (2e); message 3 + 2 + 46 = 51 (33).   (asn1parse)
+    var buf: [128]u8 = undefined;
+    const out = try encode(&buf, wire.writeSearchRequest, .{ @as(i32, 2), ldap.SearchRequest{
+        .base = "dc=x",
+        .scope = .whole_subtree,
+        .attributes = &.{ "cn", "mail" },
+    } });
+    try testing.expectEqualSlices(u8, hx(
+        \\30 33 02 01 02 63 2e 04 04 64 63 3d 78 0a 01 02 0a 01 00 02 01 00 02 01 00 01 01 00
+        \\87 0b 6f 62 6a 65 63 74 43 6c 61 73 73 30 0a 04 02 63 6e 04 04 6d 61 69 6c
+    ), out);
+}
+
+test "SearchRequest: limits, types_only, empty base, no attributes" {
+    // base "" 04 00 (2); scope baseObject 0a 01 00; deref 0a 01 00; sizeLimit 300 = 02 02 01 2c;
+    // timeLimit 10 = 02 01 0a; typesOnly TRUE 01 01 ff; filter (a=b) = a3 06 04 01 61 04 01 62 (8);
+    // attributes 30 00 (2).  content 2 + 3 + 3 + 4 + 3 + 3 + 8 + 2 = 28 (1c); message 3 + 2 + 28 = 33 (21).
+    var buf: [128]u8 = undefined;
+    const out = try encode(&buf, wire.writeSearchRequest, .{ @as(i32, 5), ldap.SearchRequest{
+        .base = "",
+        .scope = .base_object,
+        .filter = "(a=b)",
+        .size_limit = 300,
+        .time_limit_s = 10,
+        .types_only = true,
+    } });
+    try testing.expectEqualSlices(u8, hx(
+        \\30 21 02 01 05 63 1c 04 00 0a 01 00 0a 01 00 02 02 01 2c 02 01 0a 01 01 ff
+        \\a3 06 04 01 61 04 01 62 30 00
+    ), out);
+}
+
+test "SearchRequest: single_level scope and a bad filter writes nothing" {
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try testing.expectError(error.InvalidFilter, wire.writeSearchRequest(&w, 1, .{ .base = "", .scope = .single_level, .filter = "oops" }));
+    try testing.expectEqual(@as(usize, 0), w.buffered().len);
+    try wire.writeSearchRequest(&w, 1, .{ .base = "", .scope = .single_level, .filter = "(a=b)" });
+    // scope enum is the 8th octet pair: 30 1f 02 01 01 63 1a 04 00 0a 01 01 ...
+    try testing.expectEqualSlices(u8, hx("0a 01 01 0a 01 00"), w.buffered()[9..15]);
+}
+
+// ---- filters (RFC 4515) ----------------------------------------------------
+
+test "filter: equality, present, ordering, approx" {
+    // equality [3] { OCTET STRING attr, OCTET STRING value }
+    try expectFilter("(cn=a)", "a3 07 04 02 63 6e 04 01 61");
+    // present [7] attr (primitive, tag 0x87)
+    try expectFilter("(cn=*)", "87 02 63 6e");
+    // greaterOrEqual [5], lessOrEqual [6], approxMatch [8]
+    try expectFilter("(a>=b)", "a5 06 04 01 61 04 01 62");
+    try expectFilter("(a<=b)", "a6 06 04 01 61 04 01 62");
+    try expectFilter("(a~=b)", "a8 06 04 01 61 04 01 62");
+    // empty assertion value (RFC 4515 §3 `(seeAlso=)` is valid)
+    try expectFilter("(seeAlso=)", "a3 0b 04 07 73 65 65 41 6c 73 6f 04 00");
+    // attribute options and numeric OIDs are attribute descriptions
+    try expectFilter("(cn;lang-fr=a)", "a3 0f 04 0a 63 6e 3b 6c 61 6e 67 2d 66 72 04 01 61");
+    try expectFilter("(2.5.4.3=a)", "a3 0c 04 07 32 2e 35 2e 34 2e 33 04 01 61");
+}
+
+test "filter: and, or, not" {
+    // and [0], or [1] hold the concatenated child filters; not [2] holds one filter.
+    try expectFilter("(&(a=b)(c=d))", "a0 10 a3 06 04 01 61 04 01 62 a3 06 04 01 63 04 01 64");
+    try expectFilter("(|(a=b)(c=d))", "a1 10 a3 06 04 01 61 04 01 62 a3 06 04 01 63 04 01 64");
+    try expectFilter("(!(a=b))", "a2 08 a3 06 04 01 61 04 01 62");
+    try expectFilter("(&(a=b))", "a0 08 a3 06 04 01 61 04 01 62");
+    try expectFilter("(!(!(a=*)))", "a2 05 a2 03 87 01 61");
+}
+
+test "filter: RFC 4515 section 4 nested example" {
+    // (&(objectClass=Person)(|(sn=Jensen)(cn=Babs J*)))
+    // objectClass=Person: a3 15 04 0b "objectClass" 04 06 "Person"            (23 bytes)
+    // sn=Jensen:          a3 0c 04 02 "sn" 04 06 "Jensen"                     (14)
+    // cn=Babs J*:         a4 0e 04 02 "cn" 30 08 { 80 06 "Babs J" }           (16)
+    // or: a1 1e (30 bytes); and: a0 37 (23 + 32 = 55)
+    try expectFilter("(&(objectClass=Person)(|(sn=Jensen)(cn=Babs J*)))",
+        \\a0 37 a3 15 04 0b 6f 62 6a 65 63 74 43 6c 61 73 73 04 06 50 65 72 73 6f 6e
+        \\a1 1e a3 0c 04 02 73 6e 04 06 4a 65 6e 73 65 6e
+        \\a4 0e 04 02 63 6e 30 08 80 06 42 61 62 73 20 4a
+    );
+}
+
+test "filter: substrings (initial, any, final)" {
+    // substrings [4] { attr, SEQUENCE { initial [0] / any [1] / final [2] } }
+    try expectFilter("(cn=ab*cd*ef)", "a4 12 04 02 63 6e 30 0c 80 02 61 62 81 02 63 64 82 02 65 66");
+    try expectFilter("(cn=ab*)", "a4 0a 04 02 63 6e 30 04 80 02 61 62");
+    try expectFilter("(cn=*ab)", "a4 0a 04 02 63 6e 30 04 82 02 61 62");
+    try expectFilter("(cn=*ab*)", "a4 0a 04 02 63 6e 30 04 81 02 61 62");
+    try expectFilter("(cn=a*b*c*d)", "a4 12 04 02 63 6e 30 0c 80 01 61 81 01 62 81 01 63 82 01 64");
+    // RFC 4515 §4: (o=univ*of*mich*) = initial "univ", any "of", any "mich"
+    try expectFilter("(o=univ*of*mich*)",
+        \\a4 15 04 01 6f 30 10 80 04 75 6e 69 76 81 02 6f 66 81 04 6d 69 63 68
+    );
+    // an empty `any` between two stars is skipped
+    try expectFilter("(cn=a**b)", "a4 0c 04 02 63 6e 30 06 80 01 61 82 01 62");
+}
+
+test "filter: escapes" {
+    // RFC 4515 §4: (cn=*\2A*) — any piece is the single byte '*'
+    try expectFilter("(cn=*\\2A*)", "a4 09 04 02 63 6e 30 03 81 01 2a");
+    // an escaped star is data, so this is equality, not substrings
+    try expectFilter("(cn=\\2a)", "a3 07 04 02 63 6e 04 01 2a");
+    // \28 \29 \5c, either hex case
+    try expectFilter("(o=a\\28b\\29\\5c)", "a3 0a 04 01 6f 04 05 61 28 62 29 5c");
+    try expectFilter("(o=\\5C\\5c)", "a3 07 04 01 6f 04 02 5c 5c");
+    // RFC 4515 §4: (filename=C:\5cMyFile)
+    try expectFilter("(filename=C:\\5cMyFile)", "a3 15 04 08 66 69 6c 65 6e 61 6d 65 04 09 43 3a 5c 4d 79 46 69 6c 65");
+    // RFC 4515 §4: (bin=\00\00\00\04) — NUL must be escaped, and can be
+    try expectFilter("(bin=\\00\\00\\00\\04)", "a3 0b 04 03 62 69 6e 04 04 00 00 00 04");
+    // RFC 4515 §4: (sn=Lu\c4\8di\c4\87) — UTF-8 as escapes
+    try expectFilter("(sn=Lu\\c4\\8di\\c4\\87)", "a3 0d 04 02 73 6e 04 07 4c 75 c4 8d 69 c4 87");
+    // the same string with the UTF-8 bytes raw
+    try expectFilter("(sn=Lu\xc4\x8di\xc4\x87)", "a3 0d 04 02 73 6e 04 07 4c 75 c4 8d 69 c4 87");
+    // a star next to an escape inside substrings
+    try expectFilter("(cn=a\\2ab*)", "a4 0b 04 02 63 6e 30 05 80 03 61 2a 62");
+}
+
+test "filter: extensible match" {
+    // extensibleMatch [9] { matchingRule [1], type [2], matchValue [3], dnAttributes [4] }
+    try expectFilter("(cn:dn:1.2.3:=Fred)", "a9 14 81 05 31 2e 32 2e 33 82 02 63 6e 83 04 46 72 65 64 84 01 ff");
+    // RFC 4515 §4: (:1.2.3:=Wilma) — no attribute
+    try expectFilter("(:1.2.3:=Wilma)", "a9 0e 81 05 31 2e 32 2e 33 83 05 57 69 6c 6d 61");
+    // RFC 4515 §4: (:DN:2.4.6.8.10:=Dino) — `DN` in any case
+    try expectFilter("(:DN:2.4.6.8.10:=Dino)", "a9 15 81 0a 32 2e 34 2e 36 2e 38 2e 31 30 83 04 44 69 6e 6f 84 01 ff");
+    // dn only, no rule
+    try expectFilter("(cn:dn:=x)", "a9 0a 82 02 63 6e 83 01 78 84 01 ff");
+    // attribute only
+    try expectFilter("(cn:=x)", "a9 07 82 02 63 6e 83 01 78");
+    // a rule with escapes in the value
+    try expectFilter("(cn:2.5:=a\\2ab)", "a9 0e 81 03 32 2e 35 82 02 63 6e 83 03 61 2a 62");
+    // inside a composite
+    try expectFilter("(!(cn:=x))", "a2 09 a9 07 82 02 63 6e 83 01 78");
+}
+
+test "filter: long-form lengths" {
+    // equality with a 200-byte value: content 3 + 3 + 200 = 206 (81 ce)
+    const text = "(a=" ++ rep('x', 200) ++ ")";
+    var buf: [400]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try ldap.writeFilter(&w, text);
+    const head = hx("a3 81 ce 04 01 61 04 81 c8");
+    try testing.expectEqualSlices(u8, head, w.buffered()[0..head.len]);
+    try testing.expectEqual(head.len + 200, w.buffered().len);
+    // a composite whose content is longer than 127: three 49-byte equalities
+    // (`(a=` + 44 y + `)`): each a3 31 04 01 61 04 2c + 44 = 2 + 49 = 51; and content 153 (81 99)
+    const one = "(a=" ++ rep('y', 44) ++ ")";
+    w = std.Io.Writer.fixed(&buf);
+    try ldap.writeFilter(&w, "(&" ++ one ++ one ++ one ++ ")");
+    try testing.expectEqualSlices(u8, hx("a0 81 99 a3 31 04 01 61 04 2c"), w.buffered()[0..10]);
+    try testing.expectEqual(@as(usize, 3 + 153), w.buffered().len);
+}
+
+test "filter: refusals" {
+    try expectBadFilter("");
+    try expectBadFilter("cn=a"); // no parentheses
+    try expectBadFilter("(cn=a"); // unbalanced
+    try expectBadFilter("cn=a)");
+    try expectBadFilter("(cn=a))");
+    try expectBadFilter("(cn=a)x"); // trailing junk
+    try expectBadFilter("(cn=a)(cn=b)");
+    try expectBadFilter(" (cn=a)"); // no whitespace
+    try expectBadFilter("(cn=a) ");
+    try expectBadFilter("( cn=a)");
+    try expectBadFilter("((cn=a))");
+    try expectBadFilter("()");
+    try expectBadFilter("(&)"); // 1*filter
+    try expectBadFilter("(|)");
+    try expectBadFilter("(!)");
+    try expectBadFilter("(&(cn=a)"); // unbalanced composite
+    try expectBadFilter("(&(cn=a)x)");
+    try expectBadFilter("(!(a=b)(c=d))"); // not takes exactly one
+    try expectBadFilter("(cn)");
+    try expectBadFilter("(=a)"); // no attribute
+    try expectBadFilter("(c n=a)"); // bad attribute character
+    try expectBadFilter("(c_n=a)");
+    try expectBadFilter("(cn=a\\zz)"); // bad escape
+    try expectBadFilter("(cn=a\\2)"); // truncated escape
+    try expectBadFilter("(cn=a\\)"); // lone backslash
+    try expectBadFilter("(cn=a\\");
+    try expectBadFilter("(cn=a(b)"); // raw `(` in a value
+    try expectBadFilter("(cn=a\x00b)"); // raw NUL
+    try expectBadFilter("(cn>=a*b)"); // star only in equality
+    try expectBadFilter("(cn~=*)");
+    try expectBadFilter("(cn=**)"); // nothing to match
+    try expectBadFilter("(cn>a)"); // `>` needs `=`
+    try expectBadFilter("(cn:=)x");
+    try expectBadFilter("(:=x)"); // neither attribute nor rule
+    try expectBadFilter("(:dn:=x)"); // dn is not a rule
+    try expectBadFilter("(cn:1.2:3.4:=x)"); // two rules
+    try expectBadFilter("(cn:dn:1.2:dn:=x)");
+    try expectBadFilter("(cn:1.2=x)"); // missing colon before =
+    try expectBadFilter("(cn:)");
+    try expectBadFilter("(cn::=x)"); // empty rule
+    try expectBadFilter("(cn:1.2:=a*b)");
+}
+
+test "filter: nesting limit" {
+    const n = ldap.max_filter_depth;
+    var buf: [1024]u8 = undefined;
+    var text: [1024]u8 = undefined;
+
+    // n - 1 nots around one simple filter = depth n
+    var len: usize = 0;
+    for (0..n - 1) |_| {
+        @memcpy(text[len..][0..2], "(!");
+        len += 2;
+    }
+    @memcpy(text[len..][0..5], "(a=b)");
+    len += 5;
+    for (0..n - 1) |_| {
+        text[len] = ')';
+        len += 1;
+    }
+    var w = std.Io.Writer.fixed(&buf);
+    try ldap.writeFilter(&w, text[0..len]);
+    try testing.expect(w.buffered().len > 0);
+
+    // one more is refused
+    var deeper: [1100]u8 = undefined;
+    @memcpy(deeper[0..2], "(!");
+    @memcpy(deeper[2..][0..len], text[0..len]);
+    deeper[2 + len] = ')';
+    try expectBadFilter(deeper[0 .. 3 + len]);
+}
+
+// ---- response decoding -----------------------------------------------------
+
+test "decode: BindResponse success" {
+    // [APPLICATION 1] { ENUMERATED 0 = 0a 01 00, matchedDN "" = 04 00, diagnosticMessage "" = 04 00 }
+    const m = try wire.parseMessage(hx("30 0c 02 01 01 61 07 0a 01 00 04 00 04 00"));
+    try testing.expectEqual(@as(i64, 1), m.id);
+    try testing.expectEqual(wire.op.bind_response, m.op);
+    const r = try wire.decodeResult(m.body);
+    try testing.expectEqual(ldap.ResultCode.success, r.code);
+    try testing.expectEqualStrings("", r.matched_dn);
+    try testing.expectEqualStrings("", r.diagnostic);
+}
+
+test "decode: BindResponse invalidCredentials with text, referral and sasl creds ignored" {
+    // 0a 01 31 (49), 04 00, 04 03 "bad": content 10 (0a)
+    const m = try wire.parseMessage(hx("30 0f 02 01 01 61 0a 0a 01 31 04 00 04 03 62 61 64"));
+    const r = try wire.decodeResult(m.body);
+    try testing.expectEqual(ldap.ResultCode.invalid_credentials, r.code);
+    try testing.expectEqualStrings("bad", r.diagnostic);
+    // referral [3] { URI } and serverSaslCreds [7] after the result are skipped
+    const m2 = try wire.parseMessage(hx("30 18 02 01 01 61 13 0a 01 0a 04 00 04 00 a3 05 04 03 6c 64 61 87 03 01 02 03"));
+    const r2 = try wire.decodeResult(m2.body);
+    try testing.expectEqual(ldap.ResultCode.referral, r2.code);
+}
+
+test "decode: SearchResultEntry with several attributes and values" {
+    // objectName "cn=a,dc=x" 04 09 (11); attributes 30 30 {
+    //   30 09 { 04 02 "cn", 31 03 { 04 01 "a" } }                               (11)
+    //   30 12 { 04 04 "mail", 31 0a { 04 03 "a@x", 04 03 "b@x" } }             (20)
+    //   30 0f { 04 0b "description", 31 00 } }                                 (17)
+    // entry content 11 + 50 = 61 (3d); message 3 + 63 = 66 (42)
+    const bytes = hx(
+        \\30 42 02 01 02 64 3d 04 09 63 6e 3d 61 2c 64 63 3d 78 30 30
+        \\30 09 04 02 63 6e 31 03 04 01 61
+        \\30 12 04 04 6d 61 69 6c 31 0a 04 03 61 40 78 04 03 62 40 78
+        \\30 0f 04 0b 64 65 73 63 72 69 70 74 69 6f 6e 31 00
+    );
+    const m = try wire.parseMessage(bytes);
+    try testing.expectEqual(wire.op.search_entry, m.op);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const e = try wire.decodeEntry(arena.allocator(), m.body);
+    try testing.expectEqualStrings("cn=a,dc=x", e.dn);
+    try testing.expectEqual(@as(usize, 3), e.attributes.len);
+    try testing.expectEqualStrings("cn", e.attributes[0].type);
+    try testing.expectEqual(@as(usize, 1), e.attributes[0].values.len);
+    try testing.expectEqualStrings("a", e.attributes[0].values[0]);
+    const mail = e.values("MAIL").?; // case-insensitive
+    try testing.expectEqual(@as(usize, 2), mail.len);
+    try testing.expectEqualStrings("a@x", mail[0]);
+    try testing.expectEqualStrings("b@x", mail[1]);
+    try testing.expectEqual(@as(usize, 0), e.values("description").?.len);
+    try testing.expect(e.values("sn") == null);
+}
+
+test "decode: SearchResultEntry without attributes, and with long-form lengths" {
+    // dn "" and an empty attribute list: 04 00 30 00
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const m0 = try wire.parseMessage(hx("30 09 02 01 02 64 04 04 00 30 00"));
+    const e0 = try wire.decodeEntry(arena.allocator(), m0.body);
+    try testing.expectEqualStrings("", e0.dn);
+    try testing.expectEqual(@as(usize, 0), e0.attributes.len);
+
+    // attribute cn with one 200-byte value: value 04 81 c8 (203); SET 31 81 cb (206);
+    // attribute 30 81 d2 { 04 02 "cn" + 206 = 210 } (213); list 30 81 d5 (216);
+    // entry content 2 + 216 = 218 (81 da) → 221; message 3 + 221 = 224 (81 e0)
+    const head = hx("30 81 e0 02 01 02 64 81 da 04 00 30 81 d5 30 81 d2 04 02 63 6e 31 81 cb 04 81 c8");
+    var bytes: [head.len + 200]u8 = undefined;
+    @memcpy(bytes[0..head.len], head);
+    @memset(bytes[head.len..], 'v');
+    const m = try wire.parseMessage(&bytes);
+    const e = try wire.decodeEntry(arena.allocator(), m.body);
+    try testing.expectEqual(@as(usize, 200), e.values("cn").?[0].len);
+    try testing.expectEqualStrings(rep('v', 200), e.values("cn").?[0]);
+}
+
+test "decode: SearchResultDone with a non-success code" {
+    // noSuchObject = 32 (0x20), matchedDN "dc=x", diagnostic ""
+    const m = try wire.parseMessage(hx("30 10 02 01 02 65 0b 0a 01 20 04 04 64 63 3d 78 04 00"));
+    try testing.expectEqual(wire.op.search_done, m.op);
+    const r = try wire.decodeResult(m.body);
+    try testing.expectEqual(ldap.ResultCode.no_such_object, r.code);
+    try testing.expectEqualStrings("noSuchObject", r.code.name());
+    try testing.expectEqualStrings("dc=x", r.matched_dn);
+    // an unnamed code survives as a value
+    const m2 = try wire.parseMessage(hx("30 0d 02 01 02 65 08 0a 02 01 00 04 00 04 00"));
+    const r2 = try wire.decodeResult(m2.body);
+    try testing.expectEqual(@as(u32, 256), @backingInt(r2.code));
+    try testing.expectEqualStrings("unknown", r2.code.name());
+}
+
+test "decode: SearchResultReference" {
+    // [APPLICATION 19] SEQUENCE OF URI: 73 0b { 04 09 "ldap://h/" }
+    const m = try wire.parseMessage(hx("30 10 02 01 02 73 0b 04 09 6c 64 61 70 3a 2f 2f 68 2f"));
+    try testing.expectEqual(wire.op.search_reference, m.op);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const uris = try wire.decodeReference(arena.allocator(), m.body);
+    try testing.expectEqual(@as(usize, 1), uris.len);
+    try testing.expectEqualStrings("ldap://h/", uris[0]);
+}
+
+test "decode: controls after the protocolOp are skipped" {
+    // controls [0] { SEQUENCE { OID "1.2" } } = a0 07 30 05 04 03 31 2e 32
+    const m = try wire.parseMessage(hx("30 15 02 01 01 61 07 0a 01 00 04 00 04 00 a0 07 30 05 04 03 31 2e 32"));
+    try testing.expectEqual(wire.op.bind_response, m.op);
+}
+
+test "decode: Notice of Disconnection" {
+    // id 0, ExtendedResponse [APPLICATION 24] { unavailable (52 = 0x34), "", "",
+    //   responseName [10] "1.3.6.1.4.1.1466.20036" (22 = 0x16) }: content 7 + 24 = 31 (1f); message 3 + 33 = 36 (24)
+    const bytes = hx(
+        \\30 24 02 01 00 78 1f 0a 01 34 04 00 04 00 8a 16
+        \\31 2e 33 2e 36 2e 31 2e 34 2e 31 2e 31 34 36 36 2e 32 30 30 33 36
+    );
+    const m = try wire.parseMessage(bytes);
+    try testing.expectEqual(@as(i64, 0), m.id);
+    try testing.expect(try wire.isNoticeOfDisconnection(m.body));
+    // any other responseName is not the notice
+    const other = try wire.parseMessage(hx("30 13 02 01 00 78 0e 0a 01 00 04 00 04 00 8a 05 31 2e 32 2e 33"));
+    try testing.expect(!try wire.isNoticeOfDisconnection(other.body));
+}
+
+test "decode: refusals" {
+    // indefinite length
+    try testing.expectError(error.ProtocolViolation, wire.parseMessage(hx("30 80 02 01 01 61 07 0a 01 00 04 00 04 00 00 00")));
+    // outer length past the buffer / truncated
+    try testing.expectError(error.ProtocolViolation, wire.parseMessage(hx("30 0c 02 01 01 61 07 0a 01 00 04 00 04")));
+    try testing.expectError(error.ProtocolViolation, wire.parseMessage(hx("30 0c 02 01 01")));
+    // inner length past the message
+    try testing.expectError(error.ProtocolViolation, wire.parseMessage(hx("30 0c 02 01 01 61 08 0a 01 00 04 00 04 00")));
+    // wrong outer tag, wrong id tag
+    try testing.expectError(error.ProtocolViolation, wire.parseMessage(hx("31 0c 02 01 01 61 07 0a 01 00 04 00 04 00")));
+    try testing.expectError(error.ProtocolViolation, wire.parseMessage(hx("30 0c 04 01 01 61 07 0a 01 00 04 00 04 00")));
+    // negative id, empty id
+    try testing.expectError(error.ProtocolViolation, wire.parseMessage(hx("30 0c 02 01 ff 61 07 0a 01 00 04 00 04 00")));
+    try testing.expectError(error.ProtocolViolation, wire.parseMessage(hx("30 0b 02 00 61 07 0a 01 00 04 00 04 00")));
+    // trailing bytes after the message
+    try testing.expectError(error.ProtocolViolation, wire.parseMessage(hx("30 0c 02 01 01 61 07 0a 01 00 04 00 04 00 00")));
+    // LDAPResult with the wrong tags: resultCode as INTEGER, matchedDN as INTEGER, a negative code, a missing field
+    try testing.expectError(error.ProtocolViolation, wire.decodeResult(hx("02 01 00 04 00 04 00")));
+    try testing.expectError(error.ProtocolViolation, wire.decodeResult(hx("0a 01 00 02 00 04 00")));
+    try testing.expectError(error.ProtocolViolation, wire.decodeResult(hx("0a 01 ff 04 00 04 00")));
+    try testing.expectError(error.ProtocolViolation, wire.decodeResult(hx("0a 01 00 04 00")));
+    // entry: attribute not a SEQUENCE, values not a SET, value not an OCTET STRING
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectError(error.ProtocolViolation, wire.decodeEntry(a, hx("04 00 30 03 04 01 61")));
+    try testing.expectError(error.ProtocolViolation, wire.decodeEntry(a, hx("04 00 30 0a 30 08 04 02 63 6e 30 02 04 00")));
+    try testing.expectError(error.ProtocolViolation, wire.decodeEntry(a, hx("04 00 30 0b 30 09 04 02 63 6e 31 03 02 01 01")));
+    try testing.expectError(error.ProtocolViolation, wire.decodeEntry(a, hx("02 01 01")));
+    try testing.expectError(error.ProtocolViolation, wire.decodeReference(a, hx("02 01 01")));
+}
+
+test "ResultCode names" {
+    try testing.expectEqualStrings("success", ldap.ResultCode.success.name());
+    try testing.expectEqualStrings("invalidCredentials", ldap.ResultCode.invalid_credentials.name());
+    try testing.expectEqualStrings("sizeLimitExceeded", ldap.ResultCode.size_limit_exceeded.name());
+    try testing.expectEqualStrings("unknown", @as(ldap.ResultCode, @fromBackingInt(@intCast(9))).name());
+    try testing.expectEqual(@as(u32, 49), @backingInt(ldap.ResultCode.invalid_credentials));
+    try testing.expectEqual(@as(u32, 80), @backingInt(ldap.ResultCode.other));
+    // every named code has a distinct, non-"unknown" name
+    for (std.enums.values(ldap.ResultCode)) |c| try testing.expect(!std.mem.eql(u8, c.name(), "unknown"));
+}
+
+// ---- Client over an in-memory stream ----------------------------------------
+
+const bind_ok = "30 0c 02 01 01 61 07 0a 01 00 04 00 04 00";
+const entry_a =
+    \\30 42 02 01 02 64 3d 04 09 63 6e 3d 61 2c 64 63 3d 78 30 30
+    \\30 09 04 02 63 6e 31 03 04 01 61
+    \\30 12 04 04 6d 61 69 6c 31 0a 04 03 61 40 78 04 03 62 40 78
+    \\30 0f 04 0b 64 65 73 63 72 69 70 74 69 6f 6e 31 00
+;
+// dn "cn=b,dc=x", one attribute cn = ["b"]
+const entry_b = "30 1d 02 01 02 64 18 04 09 63 6e 3d 62 2c 64 63 3d 78 30 0b 30 09 04 02 63 6e 31 03 04 01 62";
+const ref_h = "30 10 02 01 02 73 0b 04 09 6c 64 61 70 3a 2f 2f 68 2f";
+const done_ok = "30 0c 02 01 02 65 07 0a 01 00 04 00 04 00";
+const other_id = "30 0c 02 01 09 65 07 0a 01 00 04 00 04 00"; // id 9: not ours
+// unsolicited (id 0) ExtendedResponse naming some other OID "1.2.3"
+const unsolicited = "30 13 02 01 00 78 0e 0a 01 00 04 00 04 00 8a 05 31 2e 32 2e 33";
+const disconnect =
+    \\30 24 02 01 00 78 1f 0a 01 34 04 00 04 00 8a 16
+    \\31 2e 33 2e 36 2e 31 2e 34 2e 31 2e 31 34 36 36 2e 32 30 30 33 36
+;
+
+const sent_bind = "30 0c 02 01 01 60 07 02 01 03 04 00 80 00";
+const sent_search =
+    \\30 33 02 01 02 63 2e 04 04 64 63 3d 78 0a 01 02 0a 01 00 02 01 00 02 01 00 01 01 00
+    \\87 0b 6f 62 6a 65 63 74 43 6c 61 73 73 30 0a 04 02 63 6e 04 04 6d 61 69 6c
+;
+const sent_unbind = "30 05 02 01 03 42 00";
+
+fn sessionOnce(gpa: std.mem.Allocator) !void {
+    var rd = std.Io.Reader.fixed(hx(bind_ok ++ " " ++ other_id ++ " " ++ entry_a ++ " " ++ unsolicited ++ " " ++
+        ref_h ++ " " ++ entry_b ++ " " ++ other_id ++ " " ++ done_ok));
+    var out: [256]u8 = undefined;
+    var wr = std.Io.Writer.fixed(&out);
+    var c = ldap.Client.init(&rd, &wr);
+
+    const b = try c.bindSimple(gpa, "", "");
+    try testing.expectEqual(ldap.ResultCode.success, b.code);
+
+    var res = try c.search(gpa, .{ .base = "dc=x", .scope = .whole_subtree, .attributes = &.{ "cn", "mail" } });
+    defer res.deinit();
+    try testing.expectEqual(ldap.ResultCode.success, res.done.code);
+    try testing.expectEqual(@as(usize, 2), res.entries.len);
+    try testing.expectEqualStrings("cn=a,dc=x", res.entries[0].dn);
+    try testing.expectEqual(@as(usize, 2), res.entries[0].values("mail").?.len);
+    try testing.expectEqualStrings("cn=b,dc=x", res.entries[1].dn);
+    try testing.expectEqualStrings("b", res.entries[1].values("cn").?[0]);
+    try testing.expectEqual(@as(usize, 1), res.references.len);
+    try testing.expectEqualStrings("ldap://h/", res.references[0]);
+
+    try c.unbind();
+    try testing.expectEqualSlices(u8, hx(sent_bind ++ " " ++ sent_search ++ " " ++ sent_unbind), wr.buffered());
+}
+
+test "Client: bind, search (2 entries + reference + done), unbind" {
+    try sessionOnce(testing.allocator);
+}
+
+test "Client: session survives every allocation failing in turn" {
+    try testing.checkAllAllocationFailures(testing.allocator, sessionOnce, .{});
+}
+
+fn newClient(script: []const u8, rd: *std.Io.Reader, out: []u8, wr: *std.Io.Writer) ldap.Client {
+    rd.* = std.Io.Reader.fixed(script);
+    wr.* = std.Io.Writer.fixed(out);
+    return ldap.Client.init(rd, wr);
+}
+
+test "Client: bind failure is a value and text is kept" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    var c = newClient(hx("30 0f 02 01 01 61 0a 0a 01 31 04 00 04 03 62 61 64"), &rd, &out, &wr);
+    const r = try c.bindSimple(testing.allocator, "cn=a", "pw");
+    try testing.expectEqual(ldap.ResultCode.invalid_credentials, r.code);
+    try testing.expectEqualStrings("bad", r.diagnostic);
+    try testing.expectEqualSlices(u8, hx("30 12 02 01 01 60 0d 02 01 03 04 04 63 6e 3d 61 80 02 70 77"), wr.buffered());
+}
+
+test "Client: bind result strings are truncated to the client buffers" {
+    // diagnostic of 300 bytes: 04 82 01 2c; ENUMERATED 0 (3) + 04 00 (2) + 4 + 300 = 309 (82 01 35)
+    // → BindResponse 61 82 01 35; message 3 + 4 + 309 = 316 (82 01 3c)
+    const head = hx("30 82 01 3c 02 01 01 61 82 01 35 0a 01 00 04 00 04 82 01 2c");
+    var script: [head.len + 300]u8 = undefined;
+    @memcpy(script[0..head.len], head);
+    @memset(script[head.len..], 'd');
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [64]u8 = undefined;
+    var c = newClient(&script, &rd, &out, &wr);
+    const r = try c.bindSimple(testing.allocator, "", "");
+    try testing.expectEqual(@as(usize, 256), r.diagnostic.len);
+}
+
+test "Client: search reports a non-success done with the entries received" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    // sizeLimitExceeded = 4
+    var c = newClient(hx(entry_b ++ " 30 0c 02 01 01 65 07 0a 01 04 04 00 04 00"), &rd, &out, &wr);
+    c.next_id = 1;
+    var res = try c.search(testing.allocator, .{ .base = "", .scope = .base_object, .filter = "(cn=*)" });
+    defer res.deinit();
+    try testing.expectEqual(ldap.ResultCode.size_limit_exceeded, res.done.code);
+    try testing.expectEqual(@as(usize, 0), res.entries.len); // entry_b carries id 2, not ours
+}
+
+test "Client: bad filter sends nothing" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    var c = newClient("", &rd, &out, &wr);
+    try testing.expectError(error.InvalidFilter, c.search(testing.allocator, .{ .base = "", .scope = .base_object, .filter = "cn=a" }));
+    try testing.expectEqual(@as(usize, 0), wr.buffered().len);
+}
+
+test "Client: Notice of Disconnection ends the call" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    var c = newClient(hx(disconnect), &rd, &out, &wr);
+    try testing.expectError(error.ConnectionLost, c.bindSimple(testing.allocator, "", ""));
+    c = newClient(hx(unsolicited ++ " " ++ disconnect), &rd, &out, &wr);
+    try testing.expectError(error.ConnectionLost, c.search(testing.allocator, .{ .base = "", .scope = .base_object }));
+}
+
+test "Client: ids advance and wrap" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [64]u8 = undefined;
+    var c = newClient("", &rd, &out, &wr);
+    c.next_id = std.math.maxInt(i32);
+    try c.unbind();
+    try c.unbind();
+    // 02 04 7f ff ff ff, then wrapped to 1
+    try testing.expectEqualSlices(u8, hx("30 08 02 04 7f ff ff ff 42 00 30 05 02 01 01 42 00"), wr.buffered());
+}
+
+test "Client: stream failures are ConnectionLost" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    // nothing to read
+    var c = newClient("", &rd, &out, &wr);
+    try testing.expectError(error.ConnectionLost, c.bindSimple(testing.allocator, "", ""));
+    // cut off in the length, and in the content
+    c = newClient(hx("30"), &rd, &out, &wr);
+    try testing.expectError(error.ConnectionLost, c.bindSimple(testing.allocator, "", ""));
+    c = newClient(hx("30 82 01"), &rd, &out, &wr);
+    try testing.expectError(error.ConnectionLost, c.bindSimple(testing.allocator, "", ""));
+    c = newClient(hx("30 0c 02 01 01 61 07 0a 01 00 04"), &rd, &out, &wr);
+    try testing.expectError(error.ConnectionLost, c.bindSimple(testing.allocator, "", ""));
+    // the connection drops mid-search, after one entry
+    c = newClient(hx(bind_ok ++ " " ++ entry_b), &rd, &out, &wr);
+    _ = try c.bindSimple(testing.allocator, "", "");
+    try testing.expectError(error.ConnectionLost, c.search(testing.allocator, .{ .base = "", .scope = .base_object }));
+    // the write side fails: a 1-byte writer cannot hold the request
+    var tiny: [1]u8 = undefined;
+    var wr2 = std.Io.Writer.fixed(&tiny);
+    var rd2 = std.Io.Reader.fixed("");
+    var c2 = ldap.Client.init(&rd2, &wr2);
+    try testing.expectError(error.ConnectionLost, c2.bindSimple(testing.allocator, "", ""));
+    try testing.expectError(error.ConnectionLost, c2.unbind());
+}
+
+test "Client: malformed or unexpected responses are ProtocolViolation" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    // indefinite length
+    var c = newClient(hx("30 80 02 01 01 61 07 0a 01 00 04 00 04 00 00 00"), &rd, &out, &wr);
+    try testing.expectError(error.ProtocolViolation, c.bindSimple(testing.allocator, "", ""));
+    // wrong outer tag
+    c = newClient(hx("31 0c 02 01 01 61 07 0a 01 00 04 00 04 00"), &rd, &out, &wr);
+    try testing.expectError(error.ProtocolViolation, c.bindSimple(testing.allocator, "", ""));
+    // length-of-length 9
+    c = newClient(hx("30 89 00 00 00 00 00 00 00 00 01 00"), &rd, &out, &wr);
+    try testing.expectError(error.ProtocolViolation, c.bindSimple(testing.allocator, "", ""));
+    // inner length past the message
+    c = newClient(hx("30 0c 02 01 01 61 08 0a 01 00 04 00 04 00"), &rd, &out, &wr);
+    try testing.expectError(error.ProtocolViolation, c.bindSimple(testing.allocator, "", ""));
+    // empty message content
+    c = newClient(hx("30 00"), &rd, &out, &wr);
+    try testing.expectError(error.ProtocolViolation, c.bindSimple(testing.allocator, "", ""));
+    // a SearchResultDone answering a bind, a BindResponse answering a search
+    c = newClient(hx("30 0c 02 01 01 65 07 0a 01 00 04 00 04 00"), &rd, &out, &wr);
+    try testing.expectError(error.ProtocolViolation, c.bindSimple(testing.allocator, "", ""));
+    c = newClient(hx("30 0c 02 01 01 61 07 0a 01 00 04 00 04 00"), &rd, &out, &wr);
+    try testing.expectError(error.ProtocolViolation, c.search(testing.allocator, .{ .base = "", .scope = .base_object }));
+    // a malformed entry
+    c = newClient(hx("30 0a 02 01 01 64 05 04 00 30 01 04"), &rd, &out, &wr);
+    try testing.expectError(error.ProtocolViolation, c.search(testing.allocator, .{ .base = "", .scope = .base_object }));
+    // a malformed Notice of Disconnection (id 0, ExtendedResponse without a result)
+    c = newClient(hx("30 05 02 01 00 78 00"), &rd, &out, &wr);
+    try testing.expectError(error.ProtocolViolation, c.bindSimple(testing.allocator, "", ""));
+}
+
+test "Client: responses above max_message_size are refused before reading them" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    // claims 2 GiB; the script holds none of it
+    var c = newClient(hx("30 84 80 00 00 00"), &rd, &out, &wr);
+    try testing.expectError(error.MessageTooLarge, c.bindSimple(testing.allocator, "", ""));
+    // a lowered cap: the 14-byte bind response has 12 content octets
+    c = newClient(hx(bind_ok), &rd, &out, &wr);
+    c.max_message_size = 11;
+    try testing.expectError(error.MessageTooLarge, c.bindSimple(testing.allocator, "", ""));
+    c = newClient(hx(bind_ok), &rd, &out, &wr);
+    c.max_message_size = 12;
+    _ = try c.bindSimple(testing.allocator, "", "");
+}

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-02** — **BEHAVIOURAL, not breaking:** `parseEncryptedPrivateKeyPem` reads OpenSSL's legacy PEM encryption (`Proc-Type: 4,ENCRYPTED` + `DEK-Info` on `PRIVATE KEY`, `RSA PRIVATE KEY`, `EC PRIVATE KEY`): AES-128/192/256-CBC and DES-EDE3-CBC with OpenSSL's `EVP_BytesToKey` (MD5, one round), as libpq, pgx and OpenSSL read it; before, such a block was `UnsupportedEncryption`. Other ciphers stay `UnsupportedEncryption`, a wrong password `IncorrectPasswordOrCorrupt`, a malformed `DEK-Info` `MalformedKey`. Read only, never written. New dependency `des`; 8 OpenSSL 3.5.5 fixtures (`src/vectors_legacy.zig`, `tools/vectors.py --legacy`).
 - **2026-11-20** — **Behaviour change:** an encrypted traditional PEM is written with `DEK-Info` second, after `Proc-Type`, as RFC 1421 §4.6.1 orders them (OpenSSL writes the same order); readers that accepted the old order still accept the new one.
 - **2026-11-08** — **NO CONSUMER-VISIBLE CHANGE:** `pem`'s private `eqMask` is `b64ct.eqMask`.
 - **2026-11-07** — **Fixed:** `pbes2.decrypt` and `pbes2.encrypt` (public through `keycodec.pbes2`) now burn the dead stack themselves (`burn.pbes2_burn`), as the root entry points already did; a direct call left ~1.9 KiB of KDF/HMAC/AES state below the caller. The stack probe calls both directly.

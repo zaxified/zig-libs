@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: MIT
+
+//! ldap — a minimal LDAPv3 client core (RFC 4511): simple bind (anonymous
+//! included), search, unbind, over a connection the caller provides.
+//!
+//! Transport-agnostic: the caller connects (TCP, a unix socket, a pipe in a
+//! test), applies its own timeouts and hands over a `*std.Io.Reader` and a
+//! `*std.Io.Writer`. No TLS/StartTLS, no SASL, no controls, no paging, no
+//! referral chasing, no modify/add/delete in this version.
+//!
+//! One request is in flight at a time; a `Client` is not thread-safe. After an
+//! error (anything but a returned non-success `ResultCode`, which is a value)
+//! the byte stream may be out of step: close the connection.
+//!
+//! Written from RFC 4511 (protocol), RFC 4515 (string filters) and ITU-T
+//! X.690 (BER); see `NOTICE`.
+
+const std = @import("std");
+
+pub const meta = .{
+    .doc = "Minimal LDAPv3 client core (RFC 4511): simple bind, search, unbind over a caller-supplied reader/writer; BER and RFC 4515 filters included",
+    .platform_note = "any",
+    .targets = .{.linux64},
+    .platform = .any,
+    .role = .client,
+    .concurrency = .reentrant,
+    .model_after = "RFC 4511 / RFC 4515 / X.690 (written from the specifications)",
+    .deps = .{},
+};
+
+pub const ber = @import("ber.zig");
+pub const wire = @import("wire.zig");
+
+const types = @import("types.zig");
+const filter_mod = @import("filter.zig");
+
+pub const Scope = types.Scope;
+pub const ResultCode = types.ResultCode;
+pub const LdapResult = types.LdapResult;
+pub const Attribute = types.Attribute;
+pub const Entry = types.Entry;
+pub const SearchRequest = types.SearchRequest;
+
+pub const FilterError = filter_mod.FilterError;
+pub const max_filter_depth = filter_mod.max_depth;
+pub const writeFilter = filter_mod.writeFilter;
+pub const filterSize = filter_mod.filterSize;
+
+/// Failures of a `Client` call. A server's refusal (`invalid_credentials`,
+/// `no_such_object`, …) is not one of them: it comes back as a value.
+pub const Error = error{
+    /// The search filter is not a valid RFC 4515 string (nothing was sent).
+    InvalidFilter,
+    /// The server sent something that is not a well-formed or expected message.
+    ProtocolViolation,
+    /// A response larger than `Client.max_message_size`.
+    MessageTooLarge,
+    /// The stream ended, a read or write failed, or the server sent a Notice
+    /// of Disconnection.
+    ConnectionLost,
+    OutOfMemory,
+};
+
+pub const default_max_message_size = 16 * 1024 * 1024;
+
+/// What `search` returns. Everything in it lives in `arena`.
+pub const SearchResult = struct {
+    arena: std.heap.ArenaAllocator,
+    entries: []Entry,
+    /// SearchResultReference URIs (continuation references), all of them.
+    references: []const []const u8,
+    /// The SearchResultDone. A non-success code (`size_limit_exceeded`,
+    /// `no_such_object`, `referral`, …) is reported here, with the entries
+    /// received so far still in `entries`.
+    done: LdapResult,
+
+    pub fn deinit(r: *SearchResult) void {
+        r.arena.deinit();
+        r.* = undefined;
+    }
+};
+
+pub const Client = struct {
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+    /// Largest LDAPMessage (content octets) accepted from the server.
+    max_message_size: usize = default_max_message_size,
+    next_id: i32 = 1,
+    dn_buf: [256]u8 = undefined,
+    diag_buf: [256]u8 = undefined,
+
+    pub fn init(reader: *std.Io.Reader, writer: *std.Io.Writer) Client {
+        return .{ .reader = reader, .writer = writer };
+    }
+
+    /// Simple bind (RFC 4513 §5.1). `name` and `password` both empty is an
+    /// anonymous bind. A non-empty name with an empty password is an
+    /// "unauthenticated" bind, which servers normally refuse; it is sent as
+    /// given.
+    ///
+    /// The returned strings are copied into the client (truncated to 256 bytes
+    /// each) and stay valid until the next call on this `Client`; the call
+    /// itself does not allocate for the result. `gpa` is only used for the
+    /// response buffer.
+    pub fn bindSimple(c: *Client, gpa: std.mem.Allocator, name: []const u8, password: []const u8) Error!LdapResult {
+        const id = c.takeId();
+        wire.writeBindRequest(c.writer, id, name, password) catch return error.ConnectionLost;
+        c.writer.flush() catch return error.ConnectionLost;
+        while (true) {
+            const buf = try c.readMessage(gpa);
+            defer gpa.free(buf);
+            const msg = try wire.parseContent(buf);
+            if (msg.id == 0) {
+                try handleUnsolicited(msg);
+                continue;
+            }
+            if (msg.id != id) continue;
+            if (msg.op != wire.op.bind_response) return error.ProtocolViolation;
+            const res = try wire.decodeResult(msg.body);
+            const dn_n = @min(res.matched_dn.len, c.dn_buf.len);
+            const diag_n = @min(res.diagnostic.len, c.diag_buf.len);
+            @memcpy(c.dn_buf[0..dn_n], res.matched_dn[0..dn_n]);
+            @memcpy(c.diag_buf[0..diag_n], res.diagnostic[0..diag_n]);
+            return .{ .code = res.code, .matched_dn = c.dn_buf[0..dn_n], .diagnostic = c.diag_buf[0..diag_n] };
+        }
+    }
+
+    /// Runs a search and collects every entry and reference up to the
+    /// SearchResultDone. The result owns its memory (`SearchResult.deinit`).
+    pub fn search(c: *Client, gpa: std.mem.Allocator, req: SearchRequest) Error!SearchResult {
+        const id = c.takeId();
+        wire.writeSearchRequest(c.writer, id, req) catch |e| switch (e) {
+            error.InvalidFilter => return error.InvalidFilter,
+            error.WriteFailed => return error.ConnectionLost,
+        };
+        c.writer.flush() catch return error.ConnectionLost;
+
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        var entries: std.ArrayList(Entry) = .empty;
+        var refs: std.ArrayList([]const u8) = .empty;
+        while (true) {
+            const buf = try c.readMessage(gpa);
+            defer gpa.free(buf);
+            const msg = try wire.parseContent(buf);
+            if (msg.id == 0) {
+                try handleUnsolicited(msg);
+                continue;
+            }
+            if (msg.id != id) continue;
+            switch (msg.op) {
+                wire.op.search_entry => try entries.append(a, try wire.decodeEntry(a, msg.body)),
+                wire.op.search_reference => {
+                    const uris = try wire.decodeReference(a, msg.body);
+                    try refs.appendSlice(a, uris);
+                },
+                wire.op.search_done => {
+                    const done = try wire.dupeResult(a, try wire.decodeResult(msg.body));
+                    return .{ .arena = arena, .entries = entries.items, .references = refs.items, .done = done };
+                },
+                else => return error.ProtocolViolation,
+            }
+        }
+    }
+
+    /// Sends an UnbindRequest. The server closes the connection without a
+    /// response; closing is up to the caller.
+    pub fn unbind(c: *Client) Error!void {
+        const id = c.takeId();
+        wire.writeUnbindRequest(c.writer, id) catch return error.ConnectionLost;
+        c.writer.flush() catch return error.ConnectionLost;
+    }
+
+    fn takeId(c: *Client) i32 {
+        const id = c.next_id;
+        c.next_id = if (id == std.math.maxInt(i32)) 1 else id + 1;
+        return id;
+    }
+
+    /// Reads one LDAPMessage and returns its content octets (the outer
+    /// SEQUENCE header is consumed). Caller frees.
+    fn readMessage(c: *Client, gpa: std.mem.Allocator) Error![]u8 {
+        const r = c.reader;
+        const t = r.takeByte() catch return error.ConnectionLost;
+        if (t != ber.tag.sequence) return error.ProtocolViolation;
+        const first = r.takeByte() catch return error.ConnectionLost;
+        var len: u64 = first;
+        if (first >= 0x80) {
+            const n = first & 0x7f;
+            if (n == 0 or n > 8) return error.ProtocolViolation; // indefinite / absurd
+            len = 0;
+            for (0..n) |_| {
+                const b = r.takeByte() catch return error.ConnectionLost;
+                len = (len << 8) | b;
+            }
+        }
+        if (len > c.max_message_size) return error.MessageTooLarge;
+        const buf = try gpa.alloc(u8, @intCast(len));
+        errdefer gpa.free(buf);
+        r.readSliceAll(buf) catch return error.ConnectionLost;
+        return buf;
+    }
+};
+
+/// A message with id 0 is unsolicited (RFC 4511 §4.4). The Notice of
+/// Disconnection ends the session; other notifications are skipped.
+fn handleUnsolicited(msg: wire.Message) Error!void {
+    if (msg.op != wire.op.extended_response) return;
+    if (try wire.isNoticeOfDisconnection(msg.body)) return error.ConnectionLost;
+}
+
+test {
+    _ = @import("tests.zig");
+    _ = @import("fuzz_test.zig");
+}

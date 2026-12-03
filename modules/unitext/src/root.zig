@@ -23,7 +23,7 @@ const ucd = @import("ucd.zig");
 const t = @import("tables.zig");
 
 pub const meta = .{
-    .doc = "Unicode text algorithms on UTF-8: full case mapping (lower/upper/title/capitalize/swapcase/casefold), NFC/NFD/NFKC/NFKD normalization, unaccent, Python-str classification; Unicode 18.0.0",
+    .doc = "Unicode text algorithms on UTF-8: full case mapping (lower/upper/title/capitalize/swapcase/casefold), NFC/NFD/NFKC/NFKD normalization, unaccent, Python-str classification, IDNA, stringprep/SASLprep; Unicode 18.0.0",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows },
     .platform = .any,
@@ -49,6 +49,9 @@ const unaccent_mod = @import("unaccent.zig");
 
 /// UTS #46 domain-name processing (`toAscii`, `toUnicode`); see `idna.zig`.
 pub const idna = @import("idna.zig");
+
+/// Stringprep (RFC 3454) tables and the SASLprep profile (RFC 4013); see `stringprep.zig`.
+pub const stringprep = @import("stringprep.zig");
 
 // case mapping
 pub const lower = case.lower;
@@ -137,5 +140,6 @@ test {
     _ = @import("vectors_test.zig");
     _ = @import("idna.zig");
     _ = @import("idna_test.zig");
+    _ = @import("stringprep.zig");
     _ = @import("fuzz_test.zig");
 }

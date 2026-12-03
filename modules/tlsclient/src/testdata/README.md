@@ -72,3 +72,24 @@ leaf forged forged.key.pem leaf.pem leaf.key.pem 4 DNS:victim.example.test serve
 leaf leaf-client client.key inter.pem inter.key 5 DNS:good.example.test clientAuth
 rm root.key inter.key client.key inter.csr leaf.csr forged.csr leaf-client.csr ca.cnf leaf.cnf
 ```
+
+RSASSA-PSS (2026-12-02): `pss-root.pem` (RSA 2048, self-signed with
+PKCS#1 v1.5 SHA-256, key discarded) signs `pss-leaf.pem` (P-256, SAN
+`DNS:good.example.test`, EKU serverAuth) with RSASSA-PSS SHA-256; the leaf's
+throwaway key is `pss-leaf.key.pem`. std's certificate parser does not know
+the PSS signature OID, so the client reads this leaf's key with `x509`.
+
+```sh
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out r.key
+openssl req -x509 -new -key r.key -subj "/CN=tlsclient test RSA root" -days 3650 -sha256 \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -out pss-root.pem
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out pss-leaf.key.pem
+openssl req -new -key pss-leaf.key.pem -subj "/CN=good.example.test" -out l.csr
+printf 'basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:good.example.test\n' > l.ext
+openssl x509 -req -in l.csr -CA pss-root.pem -CAkey r.key -CAcreateserial -days 3650 -sha256 \
+  -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:-1 -extfile l.ext -out pss-leaf.pem
+```
+
+`pss-rsa-leaf.pem` (RSA 2048, same root, same PSS signing, key `pss-rsa-leaf.key.pem`):
+the same recipe with `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048` for the
+leaf key; the client must take the key's algorithm from its SPKI.

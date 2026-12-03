@@ -21,7 +21,10 @@
 //!    answer, is declassified before the branch).
 //!  * `md5` — the startup machine answering the recorded
 //!    AuthenticationMD5Password with the password tainted: md5(password ++
-//!    user), its hex (password-equivalent: no table), the outer digest.
+//!    user), its hex (password-equivalent: no table), the outer digest; and
+//!    `md5Secret`, the stored form (P2.4b).
+//!  * `scram` also builds a stored secret (`buildSecret`, P2.4b): PBKDF2 and
+//!    the keys tainted, the keys declassified before their base64.
 //!
 //! ## The propagation witness
 //!
@@ -104,6 +107,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 const verdict: u8 = if (c.verifyServerFinal(if (genuine) server_final else forged)) |_| 1 else |_| 0;
                 std.debug.print("ctgrind_result={x}\n", .{&[4]u8{ verdict, verdict, verdict ^ 1, verdict ^ 1 }});
             }
+            // The secret PQencryptPasswordConn builds (P2.4b): PBKDF2 and
+            // the keys with the password tainted; the keys declassified
+            // where they go to the server, before base64.
+            const salt: [scram.secret_salt_len]u8 = @splat(0x5a);
+            var secret_buf: [scram.max_secret_len]u8 = undefined;
+            const secret = try scram.buildSecret(&secret_buf, password(&pw_buf, taint), &salt, 4096);
+            std.debug.print("ctgrind_result={x}\n", .{secret});
         },
         .md5 => {
             var data_buf: [4][]const u8 = undefined;
@@ -118,6 +128,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
             const msg = try wire.decode(.{ .tag = 'R', .payload = data[0] });
             _ = try s.handle(msg, &w);
             std.debug.print("ctgrind_result={x}\n", .{w.buffered()});
+            // The stored MD5 secret (P2.4b): md5(password ++ user), its hex
+            // through no table.
+            var md5_secret: [35]u8 = undefined;
+            startup.md5Secret(&md5_secret, password(&pw_buf, taint), "postgres");
+            std.debug.print("ctgrind_result={x}\n", .{&md5_secret});
             // The witness: the password itself, still tainted (the response
             // above is declassified where it goes on the wire).
             std.debug.print("ctgrind_result={x}\n", .{s.options.password.?});

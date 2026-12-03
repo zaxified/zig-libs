@@ -30,24 +30,45 @@
 //!                                 refused the options themselves (a failed connection
 //!                                 attempt afterwards, which is all this network-less
 //!                                 container can do, still counts as `OK`)
+//!     pgoracle effective-params <file>
+//!                                 `effective` through PQconnectStartParams: each line
+//!                                 is `<expand_dbname 0|1>` followed by
+//!                                 `\t<keyword hex>=<value hex, or ~ for NULL>` per pair
 //!     pgoracle connect <file>     for each hex-encoded connection string: PQconnectdb's
 //!                                 outcome, `OK\t<PQsslInUse>` or `ERR\t<hex error message>`
 //!     pgoracle target <file>      for each hex-encoded connection string: `OK\t<PQport>`
 //!                                 (the host it settled on) or `ERR`
 //!     pgoracle exec <file>        a query script (`query_script.zig`) through libpq, one
 //!                                 summary line per operation
+//!     pgoracle encinfo            encoding facts: `id <n> <name hex> <valid server id>` for
+//!                                 pg_encoding_to_char/pg_valid_server_encoding_id over
+//!                                 -1..max, `name <hex> <id> <valid server>` for every
+//!                                 name candidate of `enc_corpus.zig` (pg_char_to_encoding,
+//!                                 pg_valid_server_encoding), and `mblen`/`mblenb`/`mblens`
+//!                                 lines with PQmblen / PQmblenBounded per encoding, lead
+//!                                 and second byte (`enc_corpus.zig`)
+//!     pgoracle escape [<enc> <func> <part> <lead>]
+//!                                 the escape digests of `enc_corpus.zig` for every
+//!                                 client encoding (and an unknown one), against the
+//!                                 corpus's stand-in server, or with the optional
+//!                                 arguments one bucket input by input
 //!     pgoracle exports [path]     the defined global functions and objects in libpq's
 //!                                 dynamic symbol table, sorted (default path: the
 //!                                 Debian location of libpq.so.5)
 
 const std = @import("std");
 const script = @import("query_script.zig");
+const corpus = @import("enc_corpus.zig");
+const oauth_fake = @import("oauth_fake.zig");
 
 const default_libpq = "/usr/lib/x86_64-linux-gnu/libpq.so.5";
 
 extern "c" fn setlocale(category: c_int, locale: ?[*:0]const u8) ?[*:0]u8;
 const LC_ALL = 6; // glibc
 extern "c" var environ: [*:null]?[*:0]u8;
+const FILE = opaque {};
+extern "c" fn fopen(path: [*:0]const u8, mode: [*:0]const u8) ?*FILE;
+extern "c" fn fclose(f: *FILE) c_int;
 
 /// `PQconninfoOption` as the libpq documentation describes it (PQconndefaults).
 const ConninfoOption = extern struct {
@@ -163,6 +184,76 @@ pub fn main(init: std.process.Init) !u8 {
                 try out.print("\tPQpass={x}", .{if (pass(conn)) |p| std.mem.span(p) else ""});
                 try out.writeByte('\n');
             }
+        } else if (std.mem.eql(u8, cmd, "effective-params")) {
+            // As `effective`, through PQconnectStartParams: each line is
+            // `<expand_dbname>`, then `\t<keyword hex>=<value hex or ~>` per pair.
+            const path = args.next() orelse return usage();
+            const Conn = opaque {};
+            const start = lib.lookup(*const fn ([*:null]const ?[*:0]const u8, [*:null]const ?[*:0]const u8, c_int) callconv(.c) ?*Conn, "PQconnectStartParams") orelse return missing("PQconnectStartParams");
+            const status = lib.lookup(*const fn (?*Conn) callconv(.c) c_int, "PQstatus") orelse return missing("PQstatus");
+            const errmsg = lib.lookup(*const fn (?*Conn) callconv(.c) ?[*:0]const u8, "PQerrorMessage") orelse return missing("PQerrorMessage");
+            const info = lib.lookup(*const fn (?*Conn) callconv(.c) ?[*]ConninfoOption, "PQconninfo") orelse return missing("PQconninfo");
+            const finish = lib.lookup(*const fn (?*Conn) callconv(.c) void, "PQfinish") orelse return missing("PQfinish");
+            const free = lib.lookup(*const fn (?[*]ConninfoOption) callconv(.c) void, "PQconninfoFree") orelse return missing("PQconninfoFree");
+            const pass = lib.lookup(*const fn (?*Conn) callconv(.c) ?[*:0]const u8, "PQpass") orelse return missing("PQpass");
+            const data = try std.Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .limited(64 << 20));
+            defer init.gpa.free(data);
+            var arena: std.heap.ArenaAllocator = .init(init.gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const body = if (std.mem.endsWith(u8, data, "\n")) data[0 .. data.len - 1] else data;
+            var lines = std.mem.splitScalar(u8, body, '\n');
+            while (lines.next()) |line| {
+                var f = std.mem.splitScalar(u8, line, '\t');
+                const expand: c_int = if (std.mem.eql(u8, f.next().?, "1")) 1 else 0;
+                var kws: std.ArrayList(?[*:0]const u8) = .empty;
+                var vals: std.ArrayList(?[*:0]const u8) = .empty;
+                while (f.next()) |pair| {
+                    const eq = std.mem.indexOfScalar(u8, pair, '=').?;
+                    const k = try a.allocSentinel(u8, eq / 2, 0);
+                    _ = try std.fmt.hexToBytes(k, pair[0..eq]);
+                    try kws.append(a, k.ptr);
+                    const vh = pair[eq + 1 ..];
+                    if (std.mem.eql(u8, vh, "~")) {
+                        try vals.append(a, null);
+                    } else {
+                        const v = try a.allocSentinel(u8, vh.len / 2, 0);
+                        _ = try std.fmt.hexToBytes(v, vh);
+                        try vals.append(a, v.ptr);
+                    }
+                }
+                try kws.append(a, null);
+                try vals.append(a, null);
+                const conn = start(@ptrCast(kws.items.ptr), @ptrCast(vals.items.ptr), expand) orelse {
+                    try out.writeAll("ERR\n");
+                    continue;
+                };
+                defer finish(conn);
+                if (status(conn) == 1) {
+                    const msg = if (errmsg(conn)) |m| std.mem.span(m) else "";
+                    const attempt = std.mem.indexOf(u8, msg, "connection to server") != null or
+                        std.mem.indexOf(u8, msg, "could not translate host name") != null or
+                        std.mem.indexOf(u8, msg, "could not parse network address") != null or
+                        std.mem.indexOf(u8, msg, "GSSAPI encryption required") != null;
+                    if (!attempt) {
+                        try out.writeAll("ERR\n");
+                        continue;
+                    }
+                }
+                const o = info(conn) orelse {
+                    try out.writeAll("ERR\n");
+                    continue;
+                };
+                defer free(o);
+                try out.writeAll("OK");
+                var i: usize = 0;
+                while (o[i].keyword) |kw| : (i += 1) {
+                    const v = o[i].val orelse continue;
+                    try out.print("\t{s}={x}", .{ std.mem.span(kw), std.mem.span(v) });
+                }
+                try out.print("\tPQpass={x}", .{if (pass(conn)) |p| std.mem.span(p) else ""});
+                try out.writeByte('\n');
+            }
         } else if (std.mem.eql(u8, cmd, "connect")) {
             const path = args.next() orelse return usage();
             const Conn = opaque {};
@@ -209,6 +300,16 @@ pub fn main(init: std.process.Init) !u8 {
                     try out.print("OK\t{s}\n", .{if (port(conn)) |p| std.mem.span(p) else ""});
                 } else try out.writeAll("ERR\n");
             }
+        } else if (std.mem.eql(u8, cmd, "encinfo")) {
+            try encInfo(init.gpa, &lib, out);
+        } else if (std.mem.eql(u8, cmd, "escape")) {
+            var dump: ?[4][]const u8 = null;
+            if (args.next()) |e| dump = .{ e, args.next() orelse return usage(), args.next() orelse return usage(), args.next() orelse return usage() };
+            try escapeDigests(io, init.gpa, &lib, dump, out);
+        } else if (std.mem.eql(u8, cmd, "oauth")) {
+            const scenario = std.meta.stringToEnum(oauth_fake.Scenario, args.next() orelse return usage()) orelse return usage();
+            const extra = args.next() orelse "";
+            try oauthRun(io, init.gpa, &lib, scenario, extra, out);
         } else if (std.mem.eql(u8, cmd, "exec")) {
             const path = args.next() orelse return usage();
             try execScript(io, init.gpa, &lib, path, out);
@@ -254,7 +355,7 @@ fn field(out: *std.Io.Writer, s: ?[*:0]const u8) !void {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: pgoracle version | conndefaults | conninfo <file> | effective <file> | connect <file> | env | exports [path]\n", .{});
+    std.debug.print("usage: pgoracle version | conndefaults | conninfo <file> | effective <file> | connect <file> | env | exports [path] | encinfo | escape [enc func part lead]\n", .{});
     return 2;
 }
 
@@ -355,6 +456,9 @@ const PGnotify = extern struct {
 };
 
 const Lq = struct {
+    putCopyData: *const fn (?*PGconn, [*]const u8, c_int) callconv(.c) c_int,
+    putCopyEnd: *const fn (?*PGconn, ?[*:0]const u8) callconv(.c) c_int,
+    getCopyData: *const fn (?*PGconn, *?[*]u8, c_int) callconv(.c) c_int,
     connectdb: *const fn ([*:0]const u8) callconv(.c) ?*PGconn,
     status: *const fn (?*PGconn) callconv(.c) c_int,
     errmsg: *const fn (?*PGconn) callconv(.c) ?[*:0]const u8,
@@ -407,6 +511,8 @@ const Lq = struct {
     pipelineSync: *const fn (?*PGconn) callconv(.c) c_int,
     sendPipelineSync: *const fn (?*PGconn) callconv(.c) c_int,
     sendFlushRequest: *const fn (?*PGconn) callconv(.c) c_int,
+    setSingleRowMode: *const fn (?*PGconn) callconv(.c) c_int,
+    setChunkedRowsMode: *const fn (?*PGconn, c_int) callconv(.c) c_int,
     flush: *const fn (?*PGconn) callconv(.c) c_int,
     pipelineStatus: *const fn (?*const PGconn) callconv(.c) c_int,
     resultErrorMessage: *const fn (?*const PGresult) callconv(.c) [*:0]const u8,
@@ -529,8 +635,59 @@ fn execScript(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, path: []cons
     var conn: ?*PGconn = null;
     defer if (conn) |c| l.finish(c);
     var notices: Notices = .{ .gpa = a, .l = &l };
+    var lo_state: script.LoState = .{};
+    var trace_file: ?*FILE = null;
     for (ops) |op| {
         notices.list.clearRetainingCapacity();
+        if (op == .large_object) {
+            try loCall(io, a, lib, &l, conn, op.large_object, &lo_state, out);
+            try trailer(a, &l, conn, &notices, false, out);
+            continue;
+        }
+        switch (op) {
+            .trace_on => |flags| {
+                const pqtrace = lib.lookup(*const fn (?*PGconn, *FILE) callconv(.c) void, "PQtrace") orelse return error.Missing;
+                const setflags = lib.lookup(*const fn (?*PGconn, c_int) callconv(.c) void, "PQsetTraceFlags") orelse return error.Missing;
+                trace_file = fopen("/tmp/pqtrace", "w") orelse return error.TraceFile;
+                pqtrace(conn, trace_file.?);
+                setflags(conn, @intCast(flags));
+                try out.writeAll("OK");
+                try trailer(a, &l, conn, &notices, false, out);
+                continue;
+            },
+            .encrypt_password => |x| {
+                const enc = lib.lookup(*const fn (?*PGconn, [*:0]const u8, [*:0]const u8, ?[*:0]const u8) callconv(.c) ?[*:0]u8, "PQencryptPasswordConn") orelse return error.Missing;
+                const r = enc(conn, try cstr(a, x.password), try cstr(a, x.user), if (x.algorithm) |al| try cstr(a, al) else null);
+                try out.writeAll("EP ");
+                if (r) |sec| {
+                    try script.secretShape(out, std.mem.span(sec));
+                    l.freemem(sec);
+                } else try out.writeAll("-");
+                try out.print(" em={x}", .{if (l.errmsg(conn)) |m| std.mem.span(m) else ""});
+                try trailer(a, &l, conn, &notices, false, out);
+                continue;
+            },
+            .change_password => |x| {
+                const chg = lib.lookup(*const fn (?*PGconn, [*:0]const u8, [*:0]const u8) callconv(.c) ?*PGresult, "PQchangePassword") orelse return error.Missing;
+                const res = chg(conn, try cstr(a, x.user), try cstr(a, x.password));
+                defer l.clear(res);
+                const view: LibpqResult = .{ .l = &l, .r = res };
+                try script.summary(out, a, view);
+                try trailer(a, &l, conn, &notices, res != null and script.showsConnError(view), out);
+                continue;
+            },
+            .trace_off => {
+                const untrace = lib.lookup(*const fn (?*PGconn) callconv(.c) void, "PQuntrace") orelse return error.Missing;
+                untrace(conn);
+                if (trace_file) |f| _ = fclose(f);
+                trace_file = null;
+                const traced = try std.Io.Dir.cwd().readFileAlloc(io, "/tmp/pqtrace", a, .limited(64 << 20));
+                try out.print("TRACE {x}", .{traced});
+                try trailer(a, &l, conn, &notices, false, out);
+                continue;
+            },
+            else => {},
+        }
         // The calls that answer 1 or 0 print OK or FAIL instead of a result.
         const done: ?c_int = switch (op) {
             .send => |req| try sendRequest(a, &l, conn, req.*),
@@ -540,6 +697,8 @@ fn execScript(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, path: []cons
             .send_pipeline_sync => l.sendPipelineSync(conn),
             .flush_request => l.sendFlushRequest(conn),
             .flush => @intFromBool(l.flush(conn) == 0),
+            .single_row_mode => l.setSingleRowMode(conn),
+            .chunked_rows_mode => |n| l.setChunkedRowsMode(conn, n),
             .error_settings => |x| blk: {
                 _ = l.setErrorVerbosity(conn, x.verbosity);
                 _ = l.setErrorContextVisibility(conn, x.context);
@@ -548,6 +707,22 @@ fn execScript(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, path: []cons
             .wait => |ms| blk: {
                 try io.sleep(.fromMilliseconds(ms), .awake);
                 break :blk 1;
+            },
+            .put_copy_data => |d| l.putCopyData(conn, d.ptr, @intCast(d.len)),
+            .put_copy_end => |m| l.putCopyEnd(conn, if (m) |t| try cstr(a, t) else null),
+            .get_copy_data => |async_read| {
+                var buf: ?[*]u8 = null;
+                const n = l.getCopyData(conn, &buf, @intFromBool(async_read));
+                if (n > 0) {
+                    try out.print("COPYDATA {x}", .{buf.?[0..@intCast(n)]});
+                    l.freemem(buf);
+                } else try out.writeAll(switch (n) {
+                    0 => "COPYNONE",
+                    -1 => "COPYEND",
+                    else => "COPYERR",
+                });
+                try trailer(a, &l, conn, &notices, false, out);
+                continue;
             },
             else => null,
         };
@@ -654,4 +829,308 @@ fn paramArrays(a: std.mem.Allocator, values: []const ?[]u8, formats: []const u16
         break :blk f.ptr;
     };
     return .{ vals.ptr, lens.ptr, fmts };
+}
+
+fn encInfo(gpa: std.mem.Allocator, lib: *std.DynLib, out: *std.Io.Writer) !void {
+    const to_char = lib.lookup(*const fn (c_int) callconv(.c) [*:0]const u8, "pg_encoding_to_char") orelse return error.Missing;
+    const to_enc = lib.lookup(*const fn ([*:0]const u8) callconv(.c) c_int, "pg_char_to_encoding") orelse return error.Missing;
+    const valid_id = lib.lookup(*const fn (c_int) callconv(.c) c_int, "pg_valid_server_encoding_id") orelse return error.Missing;
+    const valid = lib.lookup(*const fn ([*:0]const u8) callconv(.c) c_int, "pg_valid_server_encoding") orelse return error.Missing;
+    const mblen = lib.lookup(*const fn ([*:0]const u8, c_int) callconv(.c) c_int, "PQmblen") orelse return error.Missing;
+    const bounded = lib.lookup(*const fn ([*:0]const u8, c_int) callconv(.c) c_int, "PQmblenBounded") orelse return error.Missing;
+    var id: c_int = -1;
+    while (id <= corpus.max_encoding_id) : (id += 1) {
+        try out.print("id {d} {x} {d}\n", .{ id, std.mem.span(to_char(id)), valid_id(id) });
+    }
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    for (try corpus.nameCandidates(arena.allocator())) |n| {
+        const raw = try arena.allocator().dupeSentinel(u8, n, 0);
+        try out.print("name {x} {d} {d}\n", .{ n, to_enc(raw.ptr), valid(raw.ptr) });
+    }
+    id = 0;
+    while (id <= corpus.max_encoding_id) : (id += 1) {
+        if (std.mem.span(to_char(id)).len == 0) continue;
+        for ([_][]const u8{ "mblen", "mblenb", "mblens" }) |kind| {
+            for (0..256) |b0| {
+                var vals: [256]c_int = undefined;
+                for (0..256) |b1| {
+                    var s: [6]u8 = .{ @intCast(b0), @intCast(b1), 0, 0, 0, 0 };
+                    if (!std.mem.eql(u8, kind, "mblens")) s[2..5].* = corpus.mblen_tail;
+                    const p: [*:0]const u8 = @ptrCast(&s);
+                    vals[b1] = if (std.mem.eql(u8, kind, "mblen")) mblen(p, id) else bounded(p, id);
+                }
+                try out.print("{s} {d} {d} ", .{ kind, id, b0 });
+                if (std.mem.allEqual(c_int, &vals, vals[0])) {
+                    try out.print("*{d}\n", .{vals[0]});
+                } else {
+                    for (vals) |v| try out.print("{d},", .{v});
+                    try out.writeByte('\n');
+                }
+            }
+        }
+    }
+}
+
+const Escaper = struct {
+    gpa: std.mem.Allocator,
+    conn: *anyopaque,
+    string_conn: *const fn (*anyopaque, [*]u8, [*]const u8, usize, *c_int) callconv(.c) usize,
+    literal: *const fn (*anyopaque, [*]const u8, usize) callconv(.c) ?[*:0]u8,
+    identifier: *const fn (*anyopaque, [*]const u8, usize) callconv(.c) ?[*:0]u8,
+    bytea_conn: *const fn (*anyopaque, [*]const u8, usize, *usize) callconv(.c) ?[*]u8,
+    unescape: *const fn ([*:0]const u8, *usize) callconv(.c) ?[*]u8,
+    freemem: *const fn (?*anyopaque) callconv(.c) void,
+    errmsg: *const fn (*anyopaque) callconv(.c) [*:0]const u8,
+    /// Which standard_conforming_strings the connection has now.
+    std_on: bool = true,
+    set_std: *const fn (*Escaper, bool) anyerror!void,
+    buf: std.ArrayList(u8) = .empty,
+    msg: std.ArrayList(u8) = .empty,
+    pq_mblen: ?*const fn ([*:0]const u8, c_int) callconv(.c) c_int = null,
+    enc_id: c_int = 0,
+
+    /// PQmblen in the current encoding; `s` ends with a NUL.
+    pub fn mblen(e: *Escaper, s: []const u8) usize {
+        return @intCast(e.pq_mblen.?(@ptrCast(s.ptr), e.enc_id));
+    }
+
+    fn keepMessage(e: *Escaper) ![]const u8 {
+        e.msg.clearRetainingCapacity();
+        try e.msg.appendSlice(e.gpa, std.mem.span(e.errmsg(e.conn)));
+        return e.msg.items;
+    }
+
+    pub fn escape(e: *Escaper, func: corpus.Func, input: []const u8) !corpus.Outcome {
+        switch (func) {
+            .string_std, .string_nonstd, .bytea_std, .bytea_nonstd => {
+                const want = func == .string_std or func == .bytea_std;
+                if (e.std_on != want) try e.set_std(e, want);
+            },
+            else => {},
+        }
+        e.buf.clearRetainingCapacity();
+        switch (func) {
+            .string_std, .string_nonstd => {
+                try e.buf.resize(e.gpa, 2 * input.len + 1);
+                var err: c_int = 0;
+                const n = e.string_conn(e.conn, e.buf.items.ptr, input.ptr, input.len, &err);
+                return .{ .out = e.buf.items[0..n], .failed = err != 0, .message = try e.keepMessage() };
+            },
+            .literal, .identifier => {
+                const r = (if (func == .literal) e.literal else e.identifier)(e.conn, input.ptr, input.len);
+                if (r) |p| {
+                    defer e.freemem(p);
+                    try e.buf.appendSlice(e.gpa, std.mem.span(p));
+                    return .{ .out = e.buf.items, .failed = false, .message = try e.keepMessage() };
+                }
+                return .{ .out = null, .failed = true, .message = try e.keepMessage() };
+            },
+            .bytea_std, .bytea_nonstd => {
+                var len: usize = 0;
+                const r = e.bytea_conn(e.conn, input.ptr, input.len, &len) orelse
+                    return .{ .out = null, .failed = true, .message = try e.keepMessage() };
+                defer e.freemem(r);
+                // to_length counts the terminating zero.
+                try e.buf.appendSlice(e.gpa, r[0 .. len - 1]);
+                return .{ .out = e.buf.items, .failed = false, .message = try e.keepMessage() };
+            },
+            .unescape_bytea => {
+                const z = try e.gpa.dupeSentinel(u8, input, 0);
+                defer e.gpa.free(z);
+                var len: usize = 0;
+                const r = e.unescape(z.ptr, &len) orelse return .{ .out = null, .failed = true, .message = "" };
+                defer e.freemem(r);
+                try e.buf.appendSlice(e.gpa, r[0..len]);
+                return .{ .out = e.buf.items, .failed = false, .message = "" };
+            },
+        }
+    }
+};
+
+fn escapeDigests(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, dump: ?[4][]const u8, out: *std.Io.Writer) !void {
+    const l = try Lq.load(lib);
+    const to_char = lib.lookup(*const fn (c_int) callconv(.c) [*:0]const u8, "pg_encoding_to_char") orelse return error.Missing;
+    const mblen = lib.lookup(*const fn ([*:0]const u8, c_int) callconv(.c) c_int, "PQmblen") orelse return error.Missing;
+    const set_enc = lib.lookup(*const fn (*anyopaque, [*:0]const u8) callconv(.c) c_int, "PQsetClientEncoding") orelse return error.Missing;
+    const client_enc = lib.lookup(*const fn (*anyopaque) callconv(.c) c_int, "PQclientEncoding") orelse return error.Missing;
+    var server: corpus.FakeServer = undefined;
+    try server.start(io);
+    defer server.finish();
+    var ci_buf: [256]u8 = undefined;
+    const ci = try server.conninfo(&ci_buf);
+    const z = try gpa.dupeSentinel(u8, ci, 0);
+    defer gpa.free(z);
+    const conn = l.connectdb(z.ptr) orelse return error.ConnectFailed;
+    defer l.finish(conn);
+    if (l.status(conn) != 0) {
+        std.debug.print("pgoracle: connect: {s}\n", .{if (l.errmsg(conn)) |m| std.mem.span(m) else ""});
+        return error.ConnectFailed;
+    }
+    const S = struct {
+        var lq: Lq = undefined;
+        fn setStd(e: *Escaper, on: bool) anyerror!void {
+            const r = lq.exec(@ptrCast(e.conn), if (on) "SET standard_conforming_strings = on" else "SET standard_conforming_strings = off");
+            defer lq.clear(r);
+            e.std_on = on;
+        }
+    };
+    S.lq = l;
+    var e: Escaper = .{
+        .gpa = gpa,
+        .conn = @ptrCast(conn),
+        .string_conn = lib.lookup(@FieldType(Escaper, "string_conn"), "PQescapeStringConn") orelse return error.Missing,
+        .literal = lib.lookup(@FieldType(Escaper, "literal"), "PQescapeLiteral") orelse return error.Missing,
+        .identifier = lib.lookup(@FieldType(Escaper, "identifier"), "PQescapeIdentifier") orelse return error.Missing,
+        .bytea_conn = lib.lookup(@FieldType(Escaper, "bytea_conn"), "PQescapeByteaConn") orelse return error.Missing,
+        .unescape = lib.lookup(@FieldType(Escaper, "unescape"), "PQunescapeBytea") orelse return error.Missing,
+        .freemem = lib.lookup(@FieldType(Escaper, "freemem"), "PQfreemem") orelse return error.Missing,
+        .errmsg = lib.lookup(@FieldType(Escaper, "errmsg"), "PQerrorMessage") orelse return error.Missing,
+        .set_std = S.setStd,
+    };
+    defer e.buf.deinit(gpa);
+    defer e.msg.deinit(gpa);
+    try e.set_std(&e, true);
+    if (dump) |d| if (std.mem.eql(u8, d[0], "-")) {
+        const func = std.meta.stringToEnum(corpus.Func, d[1]) orelse return error.BadArgs;
+        const part = std.meta.stringToEnum(corpus.Part, d[2]) orelse return error.BadArgs;
+        return corpus.dumpBucket(out, func, part, try std.fmt.parseInt(u8, d[3], 10), &e);
+    };
+    var id: c_int = 0;
+    while (id <= corpus.max_encoding_id + 1) : (id += 1) {
+        // The last pass sets a name libpq does not know.
+        const name: [:0]const u8 = if (id > corpus.max_encoding_id) corpus.unknown_encoding else std.mem.span(to_char(id));
+        if (name.len == 0) continue;
+        if (dump) |d| if (!std.mem.eql(u8, d[0], name)) continue;
+        if (set_enc(@ptrCast(conn), name.ptr) != 0) {
+            try out.print("setenc {s} ERR {x}\n", .{ name, std.mem.span(e.errmsg(e.conn)) });
+            continue;
+        }
+        try out.print("setenc {s} {d}\n", .{ name, client_enc(@ptrCast(conn)) });
+        var multibyte = false;
+        for (0..256) |b| {
+            const s: [3]u8 = .{ @intCast(b), 0xa1, 0 };
+            if (mblen(@ptrCast(&s), id) > 1) multibyte = true;
+        }
+        if (dump) |d| {
+            const func = std.meta.stringToEnum(corpus.Func, d[1]) orelse return error.BadArgs;
+            const part = std.meta.stringToEnum(corpus.Part, d[2]) orelse return error.BadArgs;
+            if (std.mem.eql(u8, d[3], "all")) {
+                const lo, const hi = corpus.leads(part);
+                for (lo..hi) |lead| try corpus.dumpBucket(out, func, part, @intCast(lead), &e);
+            } else try corpus.dumpBucket(out, func, part, try std.fmt.parseInt(u8, d[3], 10), &e);
+            return;
+        }
+        try corpus.digestAll(out, name, &corpus.Func.text, multibyte, &e);
+        if (multibyte and id <= corpus.max_encoding_id) {
+            e.pq_mblen = mblen;
+            e.enc_id = id;
+            try corpus.validityAll(out, name, &e);
+        }
+    }
+    if (dump == null) try corpus.digestAll(out, "-", &corpus.Func.bytea, false, &e);
+}
+
+/// One LO operation through libpq's lo_* (import and export through a file
+/// in the container's /tmp).
+fn loCall(io: std.Io, a: std.mem.Allocator, lib: *std.DynLib, l: *const Lq, conn: ?*PGconn, op: anytype, st: *script.LoState, out: *std.Io.Writer) !void {
+    const C = ?*PGconn;
+    const x = op.args;
+    const fd: c_int = @intCast(st.arg(x[0]));
+    var data: ?[]const u8 = null;
+    const result: i64 = switch (op.func) {
+        .open => blk: {
+            const f = lib.lookup(*const fn (C, u32, c_int) callconv(.c) c_int, "lo_open") orelse return error.Missing;
+            const r = f(conn, @intCast(st.arg(x[0])), @intCast(x[1]));
+            if (r >= 0) st.fd = r;
+            break :blk r;
+        },
+        .close => (lib.lookup(*const fn (C, c_int) callconv(.c) c_int, "lo_close") orelse return error.Missing)(conn, fd),
+        .read => blk: {
+            const buf = try a.alloc(u8, @intCast(x[1]));
+            const r = (lib.lookup(*const fn (C, c_int, [*]u8, usize) callconv(.c) c_int, "lo_read") orelse return error.Missing)(conn, fd, buf.ptr, buf.len);
+            if (r >= 0) data = buf[0..@intCast(r)];
+            break :blk r;
+        },
+        .write => (lib.lookup(*const fn (C, c_int, [*]const u8, usize) callconv(.c) c_int, "lo_write") orelse return error.Missing)(conn, fd, op.data.ptr, op.data.len),
+        .lseek => (lib.lookup(*const fn (C, c_int, c_int, c_int) callconv(.c) c_int, "lo_lseek") orelse return error.Missing)(conn, fd, @intCast(x[1]), @intCast(x[2])),
+        .lseek64 => (lib.lookup(*const fn (C, c_int, i64, c_int) callconv(.c) i64, "lo_lseek64") orelse return error.Missing)(conn, fd, x[1], @intCast(x[2])),
+        .creat => blk: {
+            const r = (lib.lookup(*const fn (C, c_int) callconv(.c) u32, "lo_creat") orelse return error.Missing)(conn, @intCast(x[0]));
+            if (r != 0) st.oid = r;
+            break :blk r;
+        },
+        .create => blk: {
+            const r = (lib.lookup(*const fn (C, u32) callconv(.c) u32, "lo_create") orelse return error.Missing)(conn, @intCast(st.arg(x[0])));
+            if (r != 0) st.oid = r;
+            break :blk r;
+        },
+        .tell => (lib.lookup(*const fn (C, c_int) callconv(.c) c_int, "lo_tell") orelse return error.Missing)(conn, fd),
+        .tell64 => (lib.lookup(*const fn (C, c_int) callconv(.c) i64, "lo_tell64") orelse return error.Missing)(conn, fd),
+        .truncate => (lib.lookup(*const fn (C, c_int, usize) callconv(.c) c_int, "lo_truncate") orelse return error.Missing)(conn, fd, @intCast(x[1])),
+        .truncate64 => (lib.lookup(*const fn (C, c_int, i64) callconv(.c) c_int, "lo_truncate64") orelse return error.Missing)(conn, fd, x[1]),
+        .unlink => (lib.lookup(*const fn (C, u32) callconv(.c) c_int, "lo_unlink") orelse return error.Missing)(conn, @intCast(st.arg(x[0]))),
+        .import, .import_oid => blk: {
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = "/tmp/lo_in", .data = op.data });
+            const r = if (op.func == .import)
+                (lib.lookup(*const fn (C, [*:0]const u8) callconv(.c) u32, "lo_import") orelse return error.Missing)(conn, "/tmp/lo_in")
+            else
+                (lib.lookup(*const fn (C, [*:0]const u8, u32) callconv(.c) u32, "lo_import_with_oid") orelse return error.Missing)(conn, "/tmp/lo_in", @intCast(st.arg(x[0])));
+            if (r != 0) st.oid = r;
+            break :blk r;
+        },
+        .@"export" => blk: {
+            const r = (lib.lookup(*const fn (C, u32, [*:0]const u8) callconv(.c) c_int, "lo_export") orelse return error.Missing)(conn, @intCast(st.arg(x[0])), "/tmp/lo_out");
+            if (r == 1) data = try std.Io.Dir.cwd().readFileAlloc(io, "/tmp/lo_out", a, .limited(64 << 20));
+            break :blk r;
+        },
+    };
+    try script.loSummary(out, op.func, result, data, if (l.errmsg(conn)) |m| std.mem.span(m) else "");
+}
+
+/// libpq's documented PGoauthBearerRequest (PQAUTHDATA_OAUTH_BEARER_TOKEN).
+const BearerRequest = extern struct {
+    openid_configuration: ?[*:0]const u8,
+    scope: ?[*:0]const u8,
+    async_fn: ?*const anyopaque,
+    cleanup: ?*const anyopaque,
+    token: ?[*:0]const u8,
+    user: ?*anyopaque,
+};
+
+const OAuthHook = struct {
+    var log: [1024]u8 = undefined;
+    var log_len: usize = 0;
+    var token: ?[*:0]const u8 = "tok-123";
+
+    /// Answers only the v1 bearer-token request (2, the v2 one, falls back to it).
+    fn hook(kind: c_int, conn: ?*anyopaque, data: ?*anyopaque) callconv(.c) c_int {
+        _ = conn;
+        if (kind != 1) return 0;
+        const req: *BearerRequest = @ptrCast(@alignCast(data.?));
+        const oc = if (req.openid_configuration) |p| std.mem.span(p) else "";
+        const sc = if (req.scope) |p| std.mem.span(p) else "-";
+        const line = std.fmt.bufPrint(log[log_len..], "hook {s} {s}\n", .{ oc, sc }) catch return 0;
+        log_len += line.len;
+        req.token = token;
+        return 1;
+    }
+};
+
+fn oauthRun(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, scenario: oauth_fake.Scenario, extra: []const u8, out: *std.Io.Writer) !void {
+    const l = try Lq.load(lib);
+    const set_hook = lib.lookup(*const fn (?*const anyopaque) callconv(.c) void, "PQsetAuthDataHook") orelse return error.Missing;
+    set_hook(@ptrCast(&OAuthHook.hook));
+    var server: oauth_fake.Server = undefined;
+    try server.start(io, gpa, scenario);
+    defer server.deinit();
+    const ci = try std.fmt.allocPrintSentinel(gpa, "host=127.0.0.1 port={d} user=u dbname=d sslmode=disable gssencmode=disable {s}", .{ server.port(), extra }, 0);
+    defer gpa.free(ci);
+    const conn = l.connectdb(ci.ptr);
+    const ok = l.status(conn) == 0;
+    l.finish(conn);
+    server.finish();
+    try out.print("connect {s}\n", .{if (ok) "OK" else "ERR"});
+    try out.writeAll(OAuthHook.log[0..OAuthHook.log_len]);
+    try out.writeAll(server.record());
 }

@@ -571,15 +571,17 @@ fn caseNamed2(name: []const u8) enc_vectors.Case {
     unreachable;
 }
 
-test "PEM: a legacy encrypted block under a plain label is UnsupportedEncryption" {
+test "PEM: a legacy encrypted block under a plain label is read as one, not as a plain key" {
     // Coordinator review 2026-11-07 (MED-1): `openssl genrsa -aes128` and
     // `openssl ec -aes128` write the plain label plus RFC 1421 headers; this
     // used to answer NotEncrypted and send the caller to the plain reader.
+    // Since 2026-12-02 the legacy encryption is read (legacy_test.zig): a
+    // body of three bytes is no whole AES block.
     var buf: [256]u8 = undefined;
     for ([_][]const u8{ "RSA PRIVATE KEY", "EC PRIVATE KEY", "PRIVATE KEY" }) |label| {
         var text_buf: [256]u8 = undefined;
         const text = try std.mem.print(&text_buf, "-----BEGIN {s}-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n\nAAEC\n-----END {s}-----\n", .{ label, label });
-        try t.expectError(error.UnsupportedEncryption, kc.parseEncryptedPrivateKeyPem(text, "x", &buf, .{}));
+        try t.expectError(error.MalformedKey, kc.parseEncryptedPrivateKeyPem(text, "x", &buf, .{}));
     }
 }
 

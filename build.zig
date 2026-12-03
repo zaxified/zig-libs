@@ -221,6 +221,7 @@ pub const module_list = [_]Module{
     .{ .name = "mcp", .libs = &.{"os"}, .deps = &.{ "jsontext", "yaml" }, .test_deps = &.{"testkit"} },
     .{ .name = "mcp-http", .libs = &.{"os"}, .deps = &.{ "router", "http", "mcp", "clock", "aaa-gate", "netaddr" }, .test_deps = &.{"testkit"} },
     .{ .name = "coap", .libs = &.{"net"}, .test_deps = &.{"testkit"} },
+    .{ .name = "ldap", .libs = &.{"net"}, .test_deps = &.{"testkit"} }, // minimal LDAPv3 client (bind/search/unbind) + BER + RFC 4515 filters; pg resolves LDAP service entries with it
     .{ .name = "crc32", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"} },
     .{ .name = "crc32c", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"} },
     .{ .name = "crc64", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"} },
@@ -287,7 +288,9 @@ pub const module_list = [_]Module{
     .{ .name = "iec104", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "fleetsim", .libs = &.{"net"}, .deps = &.{ "modbus", "dnp3", "iec104", "s7comm", "bacnet", "enip", "opcua", "netsim", "clock" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "smtp", .libs = &.{"net"}, .deps = &.{ "netaddr", "b64ct", "datefmt" }, .test_deps = &.{"testkit"}, .timing = true },
-    .{ .name = "pg", .libs = &.{"net"}, .deps = &.{ "x509", "tlsclient", "keycodec" }, .test_deps = &.{ "testkit", "tlsserver" }, .interop_deps = &.{"unitext"} }, // PostgreSQL client, libpq parity (in development on branch `pg`); x509: the verify-full host check; tlsclient: TLS; keycodec: PEM root certificates
+    .{ .name = "oauthdevice", .libs = &.{ "net", "web" }, .deps = &.{"http"}, .test_deps = &.{"testkit"} }, // OAuth 2.0 device authorization grant (RFC 8628) client; libpq's built-in flow as the reference (pg's Config.oauth_token)
+    .{ .name = "pg", .libs = &.{"net"}, .deps = &.{ "x509", "tlsclient", "keycodec", "unitext", "ldap" }, .test_deps = &.{ "testkit", "tlsserver" } }, // PostgreSQL client, libpq parity (in development on branch `pg`); x509: the verify-full host check; tlsclient: TLS; keycodec: PEM root certificates; unitext: SASLprep of SCRAM passwords; ldap: LDAP service entries
+    .{ .name = "pgtypes", .libs = &.{"net"}, .deps = &.{ "pg", "netaddr", "datefmt", "decimal" }, .test_deps = &.{"testkit"} }, // PostgreSQL data types for pg (in development on branch `pg`); pg: the wire Format, Conn, Row/Field/Args; netaddr: inet/cidr addresses; datefmt: dates and timestamps; decimal: numeric as Decimal/BigDecimal
     .{ .name = "imap", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .live = true },
     .{ .name = "iec61850", .libs = &.{"net"}, .deps = &.{"xml"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "iec62351", .libs = &.{"net"}, .deps = &.{ "x509", "rsa", "p256", "aesgcm" }, .test_deps = &.{ "testkit", "iec61850" } },
@@ -314,6 +317,7 @@ pub const module_list = [_]Module{
     .{ .name = "aescbc", .libs = &.{ "web", "crypto" }, .test_deps = &.{ "testkit", "aes192" } }, // aes192: the AES-192 KAT/fuzz cases (the API is generic over the cipher type)
     .{ .name = "aeskw", .libs = &.{"web"}, .deps = &.{"aes192"}, .test_deps = &.{"testkit"} }, // aes192: the 24-byte KEK arm
     .{ .name = "aes192", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
+    .{ .name = "des", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} }, // legacy DES / 3DES-EDE3 + CBC decrypt, for old OpenSSL encrypted keys
     .{ .name = "p521", .libs = &.{"crypto"}, .deps = &.{"entropy"}, .test_deps = &.{"testkit"} },
     .{ .name = "p384", .libs = &.{"crypto"}, .deps = &.{"entropy"}, .test_deps = &.{"testkit"} },
     .{ .name = "jwe", .libs = &.{"web"}, .deps = &.{ "rsa", "p256", "p384", "p521", "aescbc", "aeskw", "aes192", "aesgcm" }, .test_deps = &.{"testkit"} },
@@ -455,7 +459,7 @@ pub const module_list = [_]Module{
     .{ .name = "p256", .libs = &.{ "crypto", "web" }, .test_deps = &.{"testkit"} },
     .{ .name = "ripemd160", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
     .{ .name = "b64ct", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
-    .{ .name = "keycodec", .libs = &.{ "crypto", "web" }, .deps = &.{ "b64ct", "aescbc", "aes192" }, .test_deps = &.{ "testkit", "p521", "mlkem" } }, // PKCS#8/SEC1/PKCS#1/SPKI + PEM, type-agnostic
+    .{ .name = "keycodec", .libs = &.{ "crypto", "web" }, .deps = &.{ "b64ct", "aescbc", "aes192", "des" }, .test_deps = &.{ "testkit", "p521", "mlkem" } }, // PKCS#8/SEC1/PKCS#1/SPKI + PEM, type-agnostic
     .{ .name = "sha2", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
     .{ .name = "bech32", .libs = &.{"crypto"}, .deps = &.{"ripemd160"}, .test_deps = &.{"testkit"} },
     .{ .name = "bip32", .libs = &.{"crypto"}, .deps = &.{ "k256", "ripemd160", "bech32", "unitext" }, .test_deps = &.{"testkit"} },

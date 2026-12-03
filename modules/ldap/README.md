@@ -1,0 +1,50 @@
+# ldap
+
+**A minimal LDAPv3 client core:** simple bind (anonymous included), search, unbind
+(RFC 4511), with its own BER encoder/decoder and RFC 4515 string-filter parser. The caller
+owns the connection; the module only reads and writes through a `*std.Io.Reader` and a
+`*std.Io.Writer`.
+
+- **Model after:** RFC 4511, RFC 4515, X.690. **Platform:** any. **Role:** client.
+  **Concurrency:** reentrant (one `Client` per connection, one request at a time).
+  **Deps:** none (std only).
+- **Not included:** TLS/StartTLS, SASL, controls, paging, referral chasing, write operations.
+
+## Usage
+
+```zig
+const ldap = @import("ldap");
+
+// `reader`/`writer` sit on a connected socket the caller opened (and put deadlines on).
+var c = ldap.Client.init(reader, writer);
+
+const bound = try c.bindSimple(gpa, "", ""); // anonymous
+if (bound.code != .success) return error.BindRefused; // bound.code.name(), bound.diagnostic
+
+var res = try c.search(gpa, .{
+    .base = "dc=example,dc=com",
+    .scope = .whole_subtree,
+    .filter = "(&(objectClass=person)(uid=jdoe))",
+    .attributes = &.{ "cn", "mail" },
+});
+defer res.deinit();
+if (res.done.code != .success) return error.SearchFailed;
+for (res.entries) |e| {
+    const mail = e.values("mail") orelse continue; // attribute names compare case-insensitively
+    std.debug.print("{s}: {s}\n", .{ e.dn, mail[0] });
+}
+
+try c.unbind(); // then close the connection yourself
+```
+
+A server's refusal is a returned `ResultCode`, never an error; `ldap.Error` covers an invalid
+filter (nothing is sent), a malformed response, a response over `Client.max_message_size`
+(16 MiB by default) and a lost connection (including a Notice of Disconnection). After an
+error, close the connection.
+
+`bindSimple`'s result strings live in the `Client` until the next call (truncated to 256
+bytes); a search result owns its memory until `deinit`.
+
+Filters can be encoded on their own with `ldap.writeFilter(writer, "(cn=a*b)")`.
+
+Provenance: written from the RFCs and X.690; see `NOTICE`.

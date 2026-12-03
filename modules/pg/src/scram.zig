@@ -17,14 +17,17 @@
 //! server signature is compared in constant time. Secrets (the salted
 //! password, the keys) are wiped when they are no longer needed.
 //!
-//! Not done here: SASLprep (RFC 4013) of the password. For an ASCII password it
-//! is the identity, and where it fails libpq and the server use the raw bytes,
-//! so the raw password is what is hashed today (SPEC.md, Backlog).
+//! `preparePassword` is SASLprep (RFC 4013) as PostgreSQL applies it to the
+//! password, on the server and in libpq alike (src/common's pg_saslprep); the
+//! callers prepare the password before it reaches `clientFinal` or
+//! `buildSecret`. It branches on the password's characters, as libpq's does.
 //! Channel binding (SCRAM-SHA-256-PLUS, RFC 5802 §6) with `tls-server-end-point`
 //! (RFC 5929 §4): `initBound` with the hash `tlsServerEndPoint` computes from
 //! the server's certificate, as libpq does it.
 
 const std = @import("std");
+const x509 = @import("x509");
+const unitext = @import("unitext");
 
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
@@ -260,15 +263,16 @@ pub const Client = struct {
 pub const EndPointError = error{
     /// Not a certificate's outer structure.
     MalformedCertificate,
-    /// A signature algorithm with no single hash: Ed25519, Ed448, RSASSA-PSS
-    /// (whose hash sits in its parameters) or an unknown one. libpq cannot
-    /// bind to such a certificate either.
+    /// A signature algorithm with no hash of its own (Ed25519, Ed448), an
+    /// unknown one, or RSASSA-PSS parameters that cannot be read. libpq
+    /// cannot bind to such a certificate either.
     UnsupportedSignatureAlgorithm,
 };
 
 /// RFC 5929 §4.1's `tls-server-end-point`: the certificate hashed with the
 /// hash of its own signature algorithm, SHA-256 for MD5 and SHA-1 (libpq's
-/// rule, after X509_get_signature_info).
+/// rule, after X509_get_signature_info). For RSASSA-PSS that hash is the
+/// parameters' `hashAlgorithm` (RFC 4055 §3.1; SHA-1 when absent).
 pub fn tlsServerEndPoint(cert_der: []const u8, out: *[max_cbind_len]u8) EndPointError![]const u8 {
     // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm SEQUENCE { OID, ... }, ... }
     const cert = try tlv(cert_der, 0);
@@ -295,8 +299,17 @@ pub fn tlsServerEndPoint(cert_der: []const u8, out: *[max_cbind_len]u8) EndPoint
         .sha384
     else if (std.mem.eql(u8, id, rsa ++ "\x0d") or std.mem.eql(u8, id, ecdsa ++ "\x03\x04"))
         .sha512
-    else
-        return error.UnsupportedSignatureAlgorithm;
+    else if (std.mem.eql(u8, id, rsa ++ "\x0a")) pss: {
+        // RSASSA-PSS: the parameters follow the OID inside the AlgorithmIdentifier.
+        const params: ?[]const u8 = if (oid.end < alg.end) cert_der[oid.end..alg.end] else null;
+        const p = x509.chain.parsePssParams(params) catch return error.UnsupportedSignatureAlgorithm;
+        break :pss switch (p.hash) {
+            .sha1, .sha256 => .sha256,
+            .sha224 => .sha224,
+            .sha384 => .sha384,
+            .sha512 => .sha512,
+        };
+    } else return error.UnsupportedSignatureAlgorithm;
     const sha2 = std.crypto.hash.sha2;
     switch (hash) {
         inline else => |h| {
@@ -333,6 +346,75 @@ fn tlv(bytes: []const u8, at: usize) EndPointError!struct { tag: u8, start: usiz
 }
 
 /// 18 random bytes as base64 (24 characters), the length libpq uses.
+/// The salt length of a secret built here (libpq's SCRAM_DEFAULT_SALT_LEN).
+pub const secret_salt_len = 16;
+/// The secret's longest text: the prefix, a ten-digit count, the salt and
+/// two keys in base64.
+pub const max_secret_len = "SCRAM-SHA-256$".len + 10 + 1 + b64.Encoder.calcSize(secret_salt_len) + 1 + 2 * b64.Encoder.calcSize(key_len) + 1;
+
+/// The password as PostgreSQL prepares it for SCRAM (pg_saslprep, used by
+/// the server and by libpq): SASLprep's mapping (non-ASCII spaces to SPACE,
+/// "commonly mapped to nothing" removed), then its checks on the MAPPED
+/// string (prohibited output, code points unassigned in Unicode 3.2, the bidi
+/// rule), then NFKC. Where that fails — not UTF-8, nothing left after the
+/// mapping, a check refuses — the password is used as given, as libpq uses
+/// it. A new copy, owned by the caller (a secret: wipe it before freeing).
+pub fn preparePassword(gpa: std.mem.Allocator, password: []const u8) std.mem.Allocator.Error![]u8 {
+    const sp = unitext.stringprep;
+    const mapped = sp.map(gpa, password) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return gpa.dupe(u8, password),
+    };
+    defer {
+        std.crypto.secureZero(u8, mapped);
+        gpa.free(mapped);
+    }
+    if (mapped.len == 0) return gpa.dupe(u8, password);
+    sp.check(mapped, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return gpa.dupe(u8, password),
+    };
+    return unitext.normalize(gpa, mapped, .nfkc, .{}) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        // Well-formed (mapped), and no password nears the 1 GiB cap.
+        error.InvalidUtf8, error.TooLarge => gpa.dupe(u8, password),
+    };
+}
+
+/// The SCRAM-SHA-256 secret the server stores for `password` (RFC 5803's
+/// layout as PostgreSQL keeps it): "SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>",
+/// base64. `password` is used as it is: prepare it first (`preparePassword`),
+/// as libpq's PQencryptPasswordConn does.
+pub fn buildSecret(out: *[max_secret_len]u8, password: []const u8, salt: *const [secret_salt_len]u8, iterations: u32) error{IterationCountRefused}![]const u8 {
+    if (iterations == 0) return error.IterationCountRefused;
+    var salted: [key_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &salted);
+    std.crypto.pwhash.pbkdf2(&salted, password, salt, iterations, Hmac) catch return error.IterationCountRefused;
+    var client_key: [key_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &client_key);
+    Hmac.create(&client_key, "Client Key", &salted);
+    var stored_key: [key_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &stored_key);
+    Sha256.hash(&client_key, &stored_key, .{});
+    var server_key: [key_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &server_key);
+    Hmac.create(&server_key, "Server Key", &salted);
+    // The secret goes to the server as text: declassified before base64.
+    std.valgrind.memcheck.makeMemDefined(&stored_key);
+    std.valgrind.memcheck.makeMemDefined(&server_key);
+    var w: std.Io.Writer = .fixed(out);
+    var salt_b64: [b64.Encoder.calcSize(secret_salt_len)]u8 = undefined;
+    var stored_b64: [b64.Encoder.calcSize(key_len)]u8 = undefined;
+    var server_b64: [b64.Encoder.calcSize(key_len)]u8 = undefined;
+    w.print("SCRAM-SHA-256${d}:{s}${s}:{s}", .{
+        iterations,
+        b64.Encoder.encode(&salt_b64, salt),
+        b64.Encoder.encode(&stored_b64, &stored_key),
+        b64.Encoder.encode(&server_b64, &server_key),
+    }) catch unreachable;
+    return w.buffered();
+}
+
 pub const nonce_raw_len = 18;
 pub const nonce_len = b64.Encoder.calcSize(nonce_raw_len);
 
@@ -470,6 +552,47 @@ test "channel binding: the GS2 header and c= for n, y and p=tls-server-end-point
         try testing.expect(std.mem.startsWith(u8, final, case.c));
     }
     try testing.expectError(error.InvalidState, Client.initBound("", "nonce", .{ .tls_server_end_point = "" }));
+}
+
+test "tlsServerEndPoint: RSASSA-PSS hashes with the hash in its parameters (libpq through X509_get_signature_info)" {
+    const der = @embedFile("testdata/tls/server_pss.der");
+    var out: [max_cbind_len]u8 = undefined;
+    // Signed RSASSA-PSS with SHA-384 (testdata/tls, gen_tls_fixtures.sh --pss).
+    var want: [48]u8 = undefined;
+    std.crypto.hash.sha2.Sha384.hash(der, &want, .{});
+    try testing.expectEqualSlices(u8, &want, try tlsServerEndPoint(der, &out));
+    // The outer AlgorithmIdentifier's hash and MGF1 hash switched to SHA-256.
+    const sha384_oid = "\x60\x86\x48\x01\x65\x03\x04\x02\x02";
+    var patched: [2048]u8 = undefined;
+    @memcpy(patched[0..der.len], der);
+    const second = std.mem.lastIndexOf(u8, der, sha384_oid).?;
+    const first = std.mem.lastIndexOf(u8, der[0..second], sha384_oid).?;
+    patched[first + sha384_oid.len - 1] = 0x01;
+    patched[second + sha384_oid.len - 1] = 0x01;
+    var want256: [32]u8 = undefined;
+    Sha256.hash(patched[0..der.len], &want256, .{});
+    try testing.expectEqualSlices(u8, &want256, try tlsServerEndPoint(patched[0..der.len], &out));
+    // The same two places naming SHA-224 and SHA-512 (2.16.840.1.101.3.4.2.4 and .3).
+    var want224: [28]u8 = undefined;
+    patched[first + sha384_oid.len - 1] = 0x04;
+    patched[second + sha384_oid.len - 1] = 0x04;
+    std.crypto.hash.sha2.Sha224.hash(patched[0..der.len], &want224, .{});
+    try testing.expectEqualSlices(u8, &want224, try tlsServerEndPoint(patched[0..der.len], &out));
+    var want512: [64]u8 = undefined;
+    patched[first + sha384_oid.len - 1] = 0x03;
+    patched[second + sha384_oid.len - 1] = 0x03;
+    std.crypto.hash.sha2.Sha512.hash(patched[0..der.len], &want512, .{});
+    try testing.expectEqualSlices(u8, &want512, try tlsServerEndPoint(patched[0..der.len], &out));
+    // Default parameters (an empty SEQUENCE, or none): SHA-1, so SHA-256.
+    const pss_oid = "\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a";
+    for ([_][]const u8{ "\x30\x14\x30\x00\x30\x0d" ++ pss_oid ++ "\x30\x00\x03\x01\x00", "\x30\x12\x30\x00\x30\x0b" ++ pss_oid ++ "\x03\x01\x00" }) |tiny| {
+        Sha256.hash(tiny, &want256, .{});
+        try testing.expectEqualSlices(u8, &want256, try tlsServerEndPoint(tiny, &out));
+    }
+    // Parameters naming a hash nobody knows: no binding, as in libpq.
+    patched[first + sha384_oid.len - 1] = 0x7f;
+    patched[second + sha384_oid.len - 1] = 0x7f;
+    try testing.expectError(error.UnsupportedSignatureAlgorithm, tlsServerEndPoint(patched[0..der.len], &out));
 }
 
 test "tlsServerEndPoint: the hash of the certificate's signature algorithm; a malformed certificate" {
@@ -782,4 +905,73 @@ test "tlsServerEndPoint: a certificate must carry a signatureValue after its alg
     // With a (short) BIT STRING after it the structure is whole: SHA-256.
     const with_sig = "\x30\x13" ++ "\x30\x00" ++ alg ++ "\x03\x02\x00\x00";
     try testing.expectEqual(@as(usize, 32), (try tlsServerEndPoint(with_sig, &out)).len);
+}
+
+test "a SCRAM secret: RFC 7677's test vector keys, PostgreSQL's layout" {
+    // RFC 7677 §3: password "pencil", salt W22ZaJ0SNY7soEsUEjb6gQ== (16 bytes), 4096 rounds.
+    var salt: [secret_salt_len]u8 = undefined;
+    try b64.Decoder.decode(&salt, "W22ZaJ0SNY7soEsUEjb6gQ==");
+    var out: [max_secret_len]u8 = undefined;
+    const s = try buildSecret(&out, "pencil", &salt, 4096);
+    try testing.expectEqualStrings("SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:wfPLwcE6nTWhTAmQ7tl2KeoiWGPlZqQxSrmfPwDl2dU=", s);
+    try testing.expectError(error.IterationCountRefused, buildSecret(&out, "x", &salt, 0));
+}
+
+test "buildSecret: one iteration is a valid count and is written as such" {
+    const salt: [secret_salt_len]u8 = @splat(7);
+    var out: [max_secret_len]u8 = undefined;
+    const s = try buildSecret(&out, "pencil", &salt, 1);
+    try testing.expect(std.mem.startsWith(u8, s, "SCRAM-SHA-256$1:"));
+    // Another count gives other keys (PBKDF2 depends on it).
+    var out2: [max_secret_len]u8 = undefined;
+    const s2 = try buildSecret(&out2, "pencil", &salt, 2);
+    try testing.expect(std.mem.startsWith(u8, s2, "SCRAM-SHA-256$2:"));
+    const keys1 = s[std.mem.indexOfScalar(u8, s, '$').? + 1 ..];
+    const keys2 = s2[std.mem.indexOfScalar(u8, s2, '$').? + 1 ..];
+    try testing.expect(!std.mem.eql(u8, keys1[std.mem.indexOfScalar(u8, keys1, '$').?..], keys2[std.mem.indexOfScalar(u8, keys2, '$').?..]));
+}
+
+test "preparePassword: PostgreSQL's SASLprep, the password as given where it fails" {
+    const a = testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "pencil", "pencil" },
+        // Mapped: SOFT HYPHEN to nothing, NO-BREAK SPACE and ZERO WIDTH SPACE to SPACE.
+        .{ "I\u{00AD}X", "IX" },
+        .{ "a\u{00A0}b\u{200B}c", "a b c" },
+        // NFKC.
+        .{ "\u{2168}", "IX" },
+        .{ "\u{00AA}bc\u{FB01}", "abcfi" },
+        // Allowed bidi: unchanged.
+        .{ "\u{05D0}1\u{05D1}", "\u{05D0}1\u{05D1}" },
+        // Refused, so as given: a control character, the bidi rule, an
+        // unassigned code point, nothing left after the mapping, not UTF-8.
+        .{ "\x07bell", "\x07bell" },
+        .{ "\u{0627}1", "\u{0627}1" },
+        .{ "x\u{0221}", "x\u{0221}" },
+        .{ "\u{00AD}", "\u{00AD}" },
+        .{ "a\xffb", "a\xffb" },
+        // A Hebrew presentation form (U+FB1D, RandALCat) decomposes under NFKC.
+        .{ "\u{FB1D}\u{05D0}", "\u{05D9}\u{05B4}\u{05D0}" },
+        // The checks run on the mapped string, and a refusal gives the
+        // password as given, not the mapped or normalized text.
+        .{ "\u{00AD}\x07\u{2168}", "\u{00AD}\x07\u{2168}" },
+        .{ "\u{00AD}\u{0627}1\u{2168}", "\u{00AD}\u{0627}1\u{2168}" },
+        .{ "\u{00AD}x\u{0221}\u{2168}", "\u{00AD}x\u{0221}\u{2168}" },
+    };
+    for (cases) |c| {
+        const got = try preparePassword(a, c[0]);
+        defer a.free(got);
+        try testing.expectEqualStrings(c[1], got);
+    }
+    var fa: std.testing.FailingAllocator = .init(a, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, preparePassword(fa.allocator(), "\u{2168}"));
+}
+
+test "buildSecret over a prepared password: the secret of what SASLprep gives" {
+    const salt: [secret_salt_len]u8 = @splat(7);
+    var b1: [max_secret_len]u8 = undefined;
+    var b2: [max_secret_len]u8 = undefined;
+    const prepared = try preparePassword(testing.allocator, "\u{2168}");
+    defer testing.allocator.free(prepared);
+    try testing.expectEqualStrings(try buildSecret(&b1, "IX", &salt, 4096), try buildSecret(&b2, prepared, &salt, 4096));
 }

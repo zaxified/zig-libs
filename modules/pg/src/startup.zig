@@ -25,6 +25,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const wire = @import("wire.zig");
 const scram = @import("scram.zig");
+const gss = @import("gss.zig");
+const oauth = @import("oauth.zig");
 
 const Writer = std.Io.Writer;
 
@@ -59,6 +61,15 @@ pub const Options = struct {
     /// Required only when the server asks for SCRAM.
     io: ?std.Io = null,
     scram_limits: scram.Limits = .{},
+    /// OAuth's state across a connect's attempts; null: a server asking for
+    /// OAUTHBEARER is refused (`OAuthNotConfigured`).
+    oauth: ?*oauth.Session = null,
+    /// Kerberos / GSS: the caller's provider (`Config.gss`); null: a server
+    /// asking for GSS or SSPI authentication is refused
+    /// (`AuthMethodUnsupported`).
+    gss: ?gss.Provider = null,
+    /// The context's target (`<krbsrvname>@<host>`, delegation).
+    gss_target: gss.Target = .{ .service_host = "" },
     /// Tests only (ignored outside `zig test`): a fixed SCRAM client nonce,
     /// so a recorded session can be replayed.
     test_nonce: ?[]const u8 = null,
@@ -73,7 +84,13 @@ pub const Event = union(enum) {
     ready,
 };
 
-pub const Error = wire.EncodeError || std.mem.Allocator.Error || error{
+pub const Error = wire.EncodeError || std.mem.Allocator.Error || oauth.Error || gss.Error || error{
+    /// The server ended GSS authentication (AuthenticationOk) before the
+    /// context was established: the server did not authenticate itself.
+    GssIncomplete,
+    /// OAuth discovery done and a token in hand: the connection is to be
+    /// made again (to the same address) to present it.
+    OAuthRetry,
     /// A message the protocol does not allow in this state.
     ProtocolViolation,
     /// The server answered with ErrorResponse; see `serverError`.
@@ -136,6 +153,11 @@ pub const Startup = struct {
     parameters: std.StringArrayHashMapUnmanaged([]u8) = .empty,
     server_error: ?ServerError = null,
     scram_client: ?scram.Client = null,
+    /// The GSS context of a GSS (or SSPI) authentication, and whether it is
+    /// established.
+    gss_ctx: ?gss.Context = null,
+    gss_complete: bool = false,
+    oauth_step: enum { none, bearer_sent, discovery_sent, server_error } = .none,
 
     pub fn init(gpa: std.mem.Allocator, options: Options) Startup {
         return .{ .gpa = gpa, .options = options, .protocol = options.max_protocol };
@@ -150,6 +172,7 @@ pub const Startup = struct {
         s.parameters.deinit(s.gpa);
         if (s.server_error) |e| freeServerError(s.gpa, e);
         if (s.scram_client) |*c| c.deinit();
+        if (s.gss_ctx) |c| c.deinit();
         std.crypto.secureZero(u8, &s.cancel_key_buf);
         s.* = undefined;
     }
@@ -211,8 +234,13 @@ pub const Startup = struct {
             .authenticating => switch (msg) {
                 .authentication => |a| switch (a) {
                     .ok => {
+                        // OAuth: only after a token was presented.
+                        if (s.oauth_step != .none and s.oauth_step != .bearer_sent) return error.ProtocolViolation;
                         // After SCRAM, only a server that proved itself.
                         if (s.scram_client) |*c| if (!c.verified()) return error.ProtocolViolation;
+                        // After GSS, only an established context: the
+                        // server authenticated too (mutual authentication).
+                        if (s.gss_ctx != null and !s.gss_complete) return error.GssIncomplete;
                         if (s.options.channel_binding == .require) {
                             const c = if (s.scram_client) |*c| c else return error.ChannelBindingRequired;
                             if (!c.channelBound()) return error.ChannelBindingRequired;
@@ -221,14 +249,26 @@ pub const Startup = struct {
                         s.state = .after_auth;
                         return .more;
                     },
+                    .gss_continue => |data| {
+                        if (s.gss_ctx == null or s.gss_complete) return error.ProtocolViolation;
+                        try s.gssStep(data, w);
+                        return .more;
+                    },
                     .sasl_continue => |data| {
+                        if (s.oauth_step != .none) return s.oauthError(data, w);
                         const c = if (s.scram_client) |*c| c else return error.ProtocolViolation;
                         var buf: [512]u8 = undefined;
-                        const final = c.clientFinal(data, s.options.password orelse return error.PasswordRequired, s.options.scram_limits, &buf) catch |e| return scramError(e);
+                        const password = try scram.preparePassword(s.gpa, s.options.password orelse return error.PasswordRequired);
+                        defer {
+                            std.crypto.secureZero(u8, password);
+                            s.gpa.free(password);
+                        }
+                        const final = c.clientFinal(data, password, s.options.scram_limits, &buf) catch |e| return scramError(e);
                         try wire.writeSaslResponse(w, final);
                         return .more;
                     },
                     .sasl_final => |data| {
+                        if (s.oauth_step != .none) return error.OAuthUnexpectedData;
                         const c = if (s.scram_client) |*c| c else return error.ProtocolViolation;
                         c.verifyServerFinal(data) catch |e| return scramError(e);
                         return .more;
@@ -310,17 +350,25 @@ pub const Startup = struct {
             .sasl => |mechs| {
                 // libpq's pg_SASL_init: -PLUS when TLS is in use and binding
                 // is not disabled; -PLUS offered without TLS is a stripped
-                // connection; SCRAM-SHA-256 otherwise.
+                // connection; else the first of SCRAM-SHA-256 and
+                // OAUTHBEARER the server lists.
                 if (s.options.channel_binding == .require and !s.options.ssl_in_use) return error.ChannelBindingRequired;
                 var plus = false;
                 var plain = false;
+                var bearer = false;
                 var it = mechs.iterator();
                 while (it.next()) |m| {
                     if (std.mem.eql(u8, m, scram.mechanism_plus)) {
                         if (!s.options.ssl_in_use) return error.ProtocolViolation;
                         if (s.options.channel_binding != .disable) plus = true;
-                    } else if (std.mem.eql(u8, m, scram.mechanism)) plain = true;
+                    } else if (std.mem.eql(u8, m, scram.mechanism)) {
+                        if (!bearer) plain = true;
+                    } else if (std.mem.eql(u8, m, oauth.mechanism)) {
+                        if (!plain) bearer = true;
+                    }
                 }
+                if (plus) bearer = false;
+                if (bearer) return s.oauthBegin(w);
                 if (!plus and !plain) return error.AuthMethodUnsupported;
                 if (s.options.channel_binding == .require and !plus) return error.ChannelBindingRequired;
                 const binding: scram.Binding = if (plus)
@@ -348,9 +396,14 @@ pub const Startup = struct {
                 s.used_password = true;
             },
             .gss, .sspi => {
-                if (!s.options.allowed.contains(if (a == .gss) .gss else .sspi)) return error.AuthMethodNotAllowed;
-                // Through a caller-supplied provider (SPEC.md, Backlog).
-                return error.AuthMethodUnsupported;
+                const m: Method = if (a == .gss) .gss else .sspi;
+                if (!s.options.allowed.contains(m)) return error.AuthMethodNotAllowed;
+                // Through the caller's provider; libpq handles SSPI with
+                // GSSAPI where it has no SSPI, and so does the provider.
+                const p = s.options.gss orelse return error.AuthMethodUnsupported;
+                s.gss_ctx = try p.start(p.ctx, s.gpa, s.options.gss_target);
+                s.method = m;
+                try s.gssStep(null, w);
             },
             .kerberos_v5 => return error.AuthMethodUnsupported,
             // Continuations without a started exchange.
@@ -358,6 +411,62 @@ pub const Startup = struct {
         }
         s.state = .authenticating;
         return .more;
+    }
+
+    /// One step of the GSS context: the server's token (null at first) in,
+    /// a GSSResponse out when the provider has a token for the server.
+    fn gssStep(s: *Startup, server_token: ?[]const u8, w: *Writer) Error!void {
+        const st = try s.gss_ctx.?.step(s.gpa, server_token);
+        defer s.gpa.free(st.token);
+        s.gss_complete = st.complete;
+        // GSSResponse: 'p' and the token, as SASLResponse is laid out.
+        if (st.token.len > 0) try wire.writeSaslResponse(w, st.token);
+    }
+
+    /// OAUTHBEARER's initial response: the token if there is one (or the
+    /// hook gives one, the discovery document being known), else a
+    /// discovery request.
+    fn oauthBegin(s: *Startup, w: *Writer) Error!Event {
+        if (!s.options.allowed.contains(.oauth)) return error.AuthMethodNotAllowed;
+        if (s.options.channel_binding == .require) return error.ChannelBindingRequired;
+        const sess = s.options.oauth orelse return error.OAuthNotConfigured;
+        s.method = .oauth;
+        try sess.prepare();
+        if (sess.token == null and sess.discovery_uri != null) try sess.requestToken();
+        var aw: Writer.Allocating = .init(s.gpa);
+        defer {
+            std.crypto.secureZero(u8, aw.writer.buffer);
+            aw.deinit();
+        }
+        oauth.initialResponse(&aw.writer, sess.token) catch return error.OutOfMemory;
+        try wire.writeSaslInitialResponse(w, oauth.mechanism, aw.written());
+        s.oauth_step = if (sess.token != null) .bearer_sent else .discovery_sent;
+        s.state = .authenticating;
+        return .more;
+    }
+
+    /// The server's error result after our initial response. libpq writes
+    /// its `\x01` answer first, whatever it then makes of the result (the
+    /// caller flushes it before closing a connection that fails here).
+    fn oauthError(s: *Startup, data: []const u8, w: *Writer) Error!Event {
+        const sess = s.options.oauth.?;
+        switch (s.oauth_step) {
+            .server_error, .none => return error.OAuthUnexpectedData,
+            .bearer_sent => {
+                try wire.writeSaslResponse(w, oauth.error_reply);
+                // The token was refused: the server's error follows.
+                try sess.takeError(data);
+                s.oauth_step = .server_error;
+                return .more;
+            },
+            .discovery_sent => {
+                try wire.writeSaslResponse(w, oauth.error_reply);
+                try sess.takeError(data);
+                if (sess.discovery_uri == null) return error.OAuthNoDiscovery;
+                try sess.requestToken();
+                return error.OAuthRetry;
+            },
+        }
     }
 
     fn passwordFor(s: *Startup, method: Method) Error![]const u8 {
@@ -422,6 +531,20 @@ fn freeServerError(gpa: std.mem.Allocator, e: ServerError) void {
     gpa.free(e.message);
     if (e.detail) |d| gpa.free(d);
     if (e.hint) |h| gpa.free(h);
+}
+
+/// The MD5 password secret the server stores: "md5" ++ hex(md5(password ++
+/// user)), as PQencryptPasswordConn builds it.
+pub fn md5Secret(out: *[35]u8, password: []const u8, user_name: []const u8) void {
+    const Md5 = std.crypto.hash.Md5;
+    var digest: [Md5.digest_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &digest);
+    var h = Md5.init(.{});
+    h.update(password);
+    h.update(user_name);
+    h.final(&digest);
+    out[0..3].* = "md5".*;
+    hexLower(out[3..], &digest);
 }
 
 /// The MD5 password response: "md5" ++ hex(md5(hex(md5(password ++ user)) ++ salt)).
@@ -1253,4 +1376,138 @@ test "keeping an error never leaks, on failure, on success or when one replaces 
     try s.keepError(.{ .bytes = "SERROR\x00C1\x00Ma\x00Dd\x00Hh\x00" });
     try s.keepError(.{ .bytes = "SFATAL\x00C2\x00Mb\x00Dd2\x00Hh2\x00" });
     try testing.expectEqualStrings("b", s.serverError().?.message);
+}
+
+const oauth_offer = tmsg('R', "\x00\x00\x00\x0aOAUTHBEARER\x00\x00");
+const sasl_final_msg = tmsg('R', "\x00\x00\x00\x0cx");
+
+fn saslContinueMsg(comptime data: []const u8) []const u8 {
+    return tmsg('R', "\x00\x00\x00\x0b" ++ data);
+}
+
+/// A session holding a token already (so the first response is a bearer one).
+fn tokenSession(token: []const u8) !oauth.Session {
+    return .{
+        .gpa = testing.allocator,
+        .issuer = "https://ex.com",
+        .client_id = "cid",
+        .token = try testing.allocator.dupe(u8, token),
+    };
+}
+
+test "OAUTHBEARER with a token: the bearer response, the error result answered with \\x01, and nothing after it" {
+    var sess = try tokenSession("tok");
+    defer sess.deinit();
+    var s = Startup.init(testing.allocator, .{ .params = &user_params, .oauth = &sess });
+    defer s.deinit();
+    var buf: [256]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    try testing.expectEqual(Event.more, try drive(&s, oauth_offer, &w));
+    try testing.expectEqual(Method.oauth, s.method.?);
+    // RFC 7628 §3.1: n,,^Aauth=Bearer <token>^A^A (21 bytes).
+    try testing.expectEqualStrings(tmsg('p', "OAUTHBEARER\x00\x00\x00\x00\x15n,,\x01auth=Bearer tok\x01\x01"), w.buffered());
+    // §3.2.3: the client answers the error result with a single ^A.
+    w = .fixed(&buf);
+    try testing.expectEqual(Event.more, try drive(&s, comptime saslContinueMsg("{\"status\":\"invalid_token\"}"), &w));
+    try testing.expectEqualStrings(tmsg('p', "\x01"), w.buffered());
+    // The exchange is over: another challenge is not part of it.
+    w = .fixed(&buf);
+    try testing.expectError(error.OAuthUnexpectedData, drive(&s, comptime saslContinueMsg("{\"status\":\"invalid_token\"}"), &w));
+}
+
+test "OAUTHBEARER: an error result with another status than invalid_token ends the exchange" {
+    var sess = try tokenSession("tok");
+    defer sess.deinit();
+    var s = Startup.init(testing.allocator, .{ .params = &user_params, .oauth = &sess });
+    defer s.deinit();
+    var buf: [256]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    _ = try drive(&s, oauth_offer, &w);
+    try testing.expectError(error.OAuthTokenRejected, drive(&s, comptime saslContinueMsg("{\"status\":\"invalid_request\"}"), &w));
+}
+
+test "OAUTHBEARER: SASLFinal is never part of the exchange" {
+    var sess = try tokenSession("tok");
+    defer sess.deinit();
+    var s = Startup.init(testing.allocator, .{ .params = &user_params, .oauth = &sess });
+    defer s.deinit();
+    var buf: [256]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    _ = try drive(&s, oauth_offer, &w);
+    try testing.expectError(error.OAuthUnexpectedData, drive(&s, sasl_final_msg, &w));
+}
+
+test "OAUTHBEARER without a token or a known discovery document: the server's answer must name one" {
+    // No hook either: with a discovery document in the answer the missing
+    // token is the next problem; without one, the missing document is.
+    var sess: oauth.Session = .{ .gpa = testing.allocator, .issuer = "https://ex.com", .client_id = "cid" };
+    defer sess.deinit();
+    var s = Startup.init(testing.allocator, .{ .params = &user_params, .oauth = &sess });
+    defer s.deinit();
+    var buf: [256]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    _ = try drive(&s, oauth_offer, &w);
+    // The discovery request: an empty auth=.
+    try testing.expectEqualStrings(tmsg('p', "OAUTHBEARER\x00\x00\x00\x00\x0bn,,\x01auth=\x01\x01"), w.buffered());
+    w = .fixed(&buf);
+    try testing.expectError(error.OAuthNoDiscovery, drive(&s, comptime saslContinueMsg("{\"status\":\"invalid_token\"}"), &w));
+    // libpq answers the error result before it gives up.
+    try testing.expectEqualStrings(tmsg('p', "\x01"), w.buffered());
+}
+
+test "OAUTHBEARER: channel_binding=require refuses it even over TLS" {
+    var sess = try tokenSession("tok");
+    defer sess.deinit();
+    var s = Startup.init(testing.allocator, .{ .params = &user_params, .oauth = &sess, .channel_binding = .require, .ssl_in_use = true });
+    defer s.deinit();
+    var buf: [256]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    try testing.expectError(error.ChannelBindingRequired, drive(&s, oauth_offer, &w));
+    try testing.expectEqual(@as(usize, 0), w.buffered().len);
+}
+
+test "SASL: -PLUS over TLS wins over OAUTHBEARER listed with it" {
+    var sess = try tokenSession("tok");
+    defer sess.deinit();
+    const hash: [32]u8 = @splat(1);
+    var s = Startup.init(testing.allocator, .{
+        .params = &user_params,
+        .password = "x",
+        .oauth = &sess,
+        .ssl_in_use = true,
+        .channel_binding_data = &hash,
+        .test_nonce = "nonce",
+    });
+    defer s.deinit();
+    var buf: [512]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    _ = try drive(&s, comptime tmsg('R', "\x00\x00\x00\x0aSCRAM-SHA-256-PLUS\x00OAUTHBEARER\x00\x00"), &w);
+    try testing.expect(std.mem.startsWith(u8, w.buffered()[5..], "SCRAM-SHA-256-PLUS\x00"));
+    try testing.expect(s.method.? != Method.oauth);
+}
+
+test "SCRAM: the password is SASLprep'd before it keys the proof (RFC 4013 as PostgreSQL applies it)" {
+    // The recorded server knows "pw-zig-libs"; a SOFT HYPHEN is mapped to
+    // nothing, so this password proves the same secret.
+    const r = try ScramRecording.load();
+    var s = scramStartup(&r, "pw-zig\u{00AD}-libs");
+    defer s.deinit();
+    var buf: [512]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    try testing.expectEqual(Event.ready, try r.drive(&s, &w, null, null));
+    try testing.expect(s.scram_client.?.verified());
 }

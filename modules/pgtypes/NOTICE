@@ -1,0 +1,23 @@
+pgtypes — provenance note
+
+This file carries NO condition. Nothing third-party is copied into this module.
+
+Behaviour reference
+-------------------
+
+The PostgreSQL server (https://www.postgresql.org/, release 19.0, the image pinned in
+tools/interop.zig), published under the PostgreSQL License. Its binary send/receive and text
+output functions define the forms this module reads and writes. They are observed as a black box:
+tools/interop.zig sends values and byte strings to a running server and records what it answers.
+The type catalog in src/gen/types.zig is the server's `pg_type` catalog as the running server
+reports it, not a copy of PostgreSQL's data files. No PostgreSQL source is translated or copied.
+
+Design references (API shape only)
+----------------------------------
+
+  - jackc/pgx, package pgtype (https://github.com/jackc/pgx), MIT License.
+  - sfackler/rust-postgres, crate postgres-types (https://github.com/sfackler/rust-postgres),
+    MIT OR Apache-2.0, taken as MIT.
+
+Their documentation and code are read for how a typed layer over a PostgreSQL client is shaped
+(type maps by OID, what a scan target accepts). No code is copied.

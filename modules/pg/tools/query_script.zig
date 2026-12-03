@@ -23,8 +23,33 @@
 //!     V   <verbosity> <context>              PQsetErrorVerbosity +
 //!                                            PQsetErrorContextVisibility
 //!                                            (libpq's enum numbers)
+//!     PD  <data>                             PQputCopyData
+//!     PN  <message or ->                     PQputCopyEnd (- for NULL: CopyDone)
+//!     RS                                     PQsetSingleRowMode (OK / FAIL)
+//!     RC  <n>                                PQsetChunkedRowsMode (OK / FAIL)
+//!     GD  <0|1>                              PQgetCopyData (1: async); prints
+//!                                            COPYDATA <hex>, COPYNONE (0),
+//!                                            COPYEND (-1) or COPYERR (-2)
 //!     W   <ms>                               sleep (the whole reply arrives,
 //!                                            so what libpq has read is fixed)
+//!     EP  <password> <user> <algorithm or ->  PQencryptPasswordConn; prints `EP <secret>
+//!                                            em=…`, a SCRAM secret as its shape only
+//!                                            (the salt is random)
+//!     CPW <user> <password>                  PQchangePassword (a result, or NULL)
+//!     TR  <flags>                            PQtrace (to a file on libpq's side)
+//!                                            + PQsetTraceFlags
+//!     TU                                     PQuntrace; prints `TRACE <hex>`, the
+//!                                            text traced since TR
+//!     LO  <func> <a1> <a2> <a3> <data>       a large-object call (`LoFunc`):
+//!                                            numbers, `$` for the OID the last
+//!                                            creat/create/import gave, `@` for
+//!                                            the last open's descriptor; data
+//!                                            hex or `-`. Prints `LO <result>
+//!                                            <data or -> em=<PQerrorMessage>`
+//!                                            (a new OID as `nz` or 0); import
+//!                                            and export go through a file on
+//!                                            libpq's side, a reader / writer
+//!                                            on this module's
 //!
 //! `types` and `formats` are comma lists of numbers ("-" for none),
 //! `values` a comma list of hex ("~" for NULL, "-" for none).
@@ -49,10 +74,62 @@ pub const Op = union(enum) {
     pipeline_sync,
     send_pipeline_sync,
     flush_request,
+    single_row_mode,
+    chunked_rows_mode: i32,
     flush,
     wait: u32,
     error_settings: struct { verbosity: u2, context: u2 },
+    put_copy_data: []const u8,
+    put_copy_end: ?[]const u8,
+    get_copy_data: bool,
+    large_object: struct { func: LoFunc, args: [3]i64, data: []const u8 },
+    trace_on: u32,
+    trace_off,
+    encrypt_password: struct { password: []const u8, user: []const u8, algorithm: ?[]const u8 },
+    change_password: struct { user: []const u8, password: []const u8 },
 };
+
+/// A password secret for printing: MD5 as it is, SCRAM as
+/// `SCRAM-SHA-256$<iterations>:<salt bytes>$<key bytes>:<key bytes>`.
+pub fn secretShape(w: *std.Io.Writer, secret: []const u8) !void {
+    const prefix = "SCRAM-SHA-256$";
+    if (!std.mem.startsWith(u8, secret, prefix)) return w.print("{s}", .{secret});
+    var it = std.mem.tokenizeAny(u8, secret[prefix.len..], ":$");
+    const iter = it.next() orelse "";
+    var lens: [3]usize = .{ 0, 0, 0 };
+    for (&lens) |*l| {
+        const part = it.next() orelse "";
+        l.* = std.base64.standard.Decoder.calcSizeForSlice(part) catch 999;
+    }
+    try w.print("{s}{s}:{d}${d}:{d}", .{ prefix, iter, lens[0], lens[1], lens[2] });
+}
+
+pub const LoFunc = enum { open, close, read, write, lseek, lseek64, creat, create, tell, tell64, truncate, truncate64, unlink, import, import_oid, @"export" };
+
+/// `$` and `@` in an LO operation's arguments.
+pub const last_oid = std.math.minInt(i64);
+pub const last_fd = std.math.minInt(i64) + 1;
+
+/// The registers an LO script keeps; `arg` resolves `$` and `@`.
+pub const LoState = struct {
+    oid: u32 = 0,
+    fd: i32 = -1,
+
+    pub fn arg(s: LoState, v: i64) i64 {
+        return if (v == last_oid) s.oid else if (v == last_fd) s.fd else v;
+    }
+};
+
+/// The LO operation's summary line (before the trailer).
+pub fn loSummary(w: *std.Io.Writer, func: LoFunc, result: i64, data: ?[]const u8, conn_error: []const u8) !void {
+    try w.writeAll("LO ");
+    switch (func) {
+        .creat, .import => try w.writeAll(if (result == 0) "0" else "nz"),
+        else => try w.print("{d}", .{result}),
+    }
+    if (data) |d| try w.print(" {x}", .{d}) else try w.writeAll(" -");
+    try w.print(" em={x}", .{conn_error});
+}
 
 const simple_ops = [_]struct { []const u8, Op }{
     .{ "G", .get_result },
@@ -62,6 +139,7 @@ const simple_ops = [_]struct { []const u8, Op }{
     .{ "PSS", .send_pipeline_sync },
     .{ "PF", .flush_request },
     .{ "FL", .flush },
+    .{ "RS", .single_row_mode },
 };
 
 /// Parses a script; everything is allocated in `a` (an arena).
@@ -79,7 +157,33 @@ fn parseLine(a: std.mem.Allocator, line: []const u8) !Op {
     var f = std.mem.splitScalar(u8, line, '\t');
     const kind = f.next().?;
     for (simple_ops) |so| if (std.mem.eql(u8, kind, so[0])) return so[1];
+    if (std.mem.eql(u8, kind, "RC")) return .{ .chunked_rows_mode = try std.fmt.parseInt(i32, f.next().?, 10) };
     if (std.mem.eql(u8, kind, "W")) return .{ .wait = try std.fmt.parseInt(u32, f.next().?, 10) };
+    if (std.mem.eql(u8, kind, "PD")) return .{ .put_copy_data = try unhex(a, f.next() orelse "") };
+    if (std.mem.eql(u8, kind, "PN")) {
+        const m = f.next().?;
+        return .{ .put_copy_end = if (std.mem.eql(u8, m, "-")) null else try unhex(a, m) };
+    }
+    if (std.mem.eql(u8, kind, "EP")) {
+        const pw = try unhex(a, f.next().?);
+        const user = try unhex(a, f.next().?);
+        const alg = f.next().?;
+        return .{ .encrypt_password = .{ .password = pw, .user = user, .algorithm = if (std.mem.eql(u8, alg, "-")) null else try unhex(a, alg) } };
+    }
+    if (std.mem.eql(u8, kind, "CPW")) return .{ .change_password = .{ .user = try unhex(a, f.next().?), .password = try unhex(a, f.next().?) } };
+    if (std.mem.eql(u8, kind, "TR")) return .{ .trace_on = try std.fmt.parseInt(u32, f.next().?, 10) };
+    if (std.mem.eql(u8, kind, "TU")) return .trace_off;
+    if (std.mem.eql(u8, kind, "LO")) {
+        const func = std.meta.stringToEnum(LoFunc, f.next().?) orelse return error.UnknownOperation;
+        var args: [3]i64 = undefined;
+        for (&args) |*x| {
+            const t = f.next().?;
+            x.* = if (std.mem.eql(u8, t, "$")) last_oid else if (std.mem.eql(u8, t, "@")) last_fd else try std.fmt.parseInt(i64, t, 10);
+        }
+        const d = f.next() orelse "-";
+        return .{ .large_object = .{ .func = func, .args = args, .data = if (std.mem.eql(u8, d, "-")) "" else try unhex(a, d) } };
+    }
+    if (std.mem.eql(u8, kind, "GD")) return .{ .get_copy_data = std.mem.eql(u8, f.next().?, "1") };
     if (std.mem.eql(u8, kind, "V")) return .{ .error_settings = .{ .verbosity = try std.fmt.parseInt(u2, f.next().?, 10), .context = try std.fmt.parseInt(u2, f.next().?, 10) } };
     if (kind.len > 1 and kind[0] == 'S') {
         const inner = try a.create(Op);

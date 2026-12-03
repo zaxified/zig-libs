@@ -173,34 +173,54 @@ fn sessionOf(ex: *const Exchange) ?[]const u8 {
 }
 
 /// The transcript in an order that does not depend on the race between the SDK's
-/// two requests after `initialize`: it sends `notifications/initialized` and opens
-/// the session's held `GET` stream concurrently, and they reach the recorder in
-/// either order (full lane 46316609612: `GET` first; the committed transcript:
-/// `notifications/initialized` first). Each `GET` is written right after its
-/// session's `notifications/initialized`. The replay skips the held `GET`
+/// held `GET` stream and its other requests. After `initialize` the SDK sends
+/// `notifications/initialized` and opens the session's held `GET` concurrently, then
+/// goes on with its next `POST` without waiting for the `GET`, so the `GET` reaches
+/// the recorder before `notifications/initialized` (full lane 46316609612), right
+/// after it (the committed transcript), or after one or more of the session's later
+/// `POST`s (schedule 46743248082). Each held `GET` (one without `Last-Event-ID`) is
+/// written right after its session's `notifications/initialized` (the SDK opens one
+/// per session; with more, their order among themselves is not kept). The replay
+/// skips the held `GET`
 /// (`src/sdk_oracle.zig`), so this changes what `--check` compares, not what is
 /// replayed.
 fn canonicalOrder(items: []*Exchange) void {
     var i: usize = 0;
     while (i < items.len) {
         const ex = items[i];
-        const init_at = initializedAfter(items, ex, i) orelse {
+        const sid = heldGetSession(ex) orelse {
             i += 1;
             continue;
         };
-        // Move the GET from `i` to just after `init_at`; slot `i` then holds the
-        // next exchange, so `i` stays.
-        std.mem.copyForwards(*Exchange, items[i..init_at], items[i + 1 .. init_at + 1]);
-        items[init_at] = ex;
+        const init_at = initializedOf(items, sid) orelse {
+            i += 1;
+            continue;
+        };
+        if (init_at < i) {
+            // Backward, to the slot after `notifications/initialized`.
+            const to = init_at + 1;
+            std.mem.copyBackwards(*Exchange, items[to + 1 .. i + 1], items[to..i]);
+            items[to] = ex;
+            i += 1;
+        } else {
+            // Forward: slot `i` then holds the next exchange, so `i` stays.
+            std.mem.copyForwards(*Exchange, items[i..init_at], items[i + 1 .. init_at + 1]);
+            items[init_at] = ex;
+        }
     }
 }
 
-/// The index of `ex`'s session's `notifications/initialized` when `ex` is a `GET`
-/// recorded before it (at `at`); null otherwise.
-fn initializedAfter(items: []*Exchange, ex: *const Exchange, at: usize) ?usize {
+/// The session of `ex` when it is a held `GET` (no `Last-Event-ID`); null otherwise.
+fn heldGetSession(ex: *const Exchange) ?[]const u8 {
     if (!std.mem.eql(u8, ex.method, "GET")) return null;
-    const sid = sessionOf(ex) orelse return null;
-    for (items[at + 1 ..], at + 1..) |o, j| {
+    if (std.mem.find(u8, ex.headers, "last-event-id: ") != null) return null;
+    return sessionOf(ex);
+}
+
+/// The index of session `sid`'s `notifications/initialized`; null when the session
+/// has none.
+fn initializedOf(items: []*Exchange, sid: []const u8) ?usize {
+    for (items, 0..) |o, j| {
         if (!std.mem.eql(u8, o.method, "POST")) continue;
         const osid = sessionOf(o) orelse continue;
         if (std.mem.eql(u8, osid, sid) and std.mem.find(u8, o.body, "\"method\":\"notifications/initialized\"") != null) return j;
