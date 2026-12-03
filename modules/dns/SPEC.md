@@ -339,8 +339,8 @@ on a hand-built `Record` that never set it, which callers must read as "structur
 "root"). `Question.name` stays text-only — nothing reads a question's label structure. Out of scope:
 DNSSEC validation. **Timeouts:** `timeout_ms` bounds every UDP attempt (`receiveTimeout`) and
 every TCP attempt end to end — connect, write and both reads — by running the exchange on its own
-task and canceling it at the deadline (`runBounded`; std 0.16.0 has no per-read deadline on a
-stream). It is a per-attempt, per-server budget, not a per-call one: `query` may take
+task and canceling it at the deadline (`deadline.run`; std's `Io.Threaded` has no per-read
+deadline on a stream). It is a per-attempt, per-server budget, not a per-call one: `query` may take
 `timeout_ms × attempts × servers`, `lookupIp` that again per (search candidate × {A, AAAA}); see
 `Error.Timeout`. DoH attempts are bounded by `http.Client`'s `total_timeout_ms`, set from the same
 value. The DoH-JSON `name` is validated by the wire path's rule and percent-encoded into the URL.

@@ -342,7 +342,7 @@ and from this collection's `x509.hostname`:
   each host and address: every reconnect for another encryption method and the target check
   are inside it. Expiry moves to the next address. Zero or negative means no bound.
   - std's `Io.Threaded` cannot time out a connect or a read, so the attempt runs as a
-    concurrent task, canceled at the deadline (`http`'s `runBounded` pattern).
+    concurrent task, canceled at the deadline (`deadline.run`).
   - On an `Io` that cannot run a task concurrently (single-threaded builds), it connects
     unbounded.
 - **Cancel** (`Conn.cancelToken`, `conn.cancel`: PQcancelCreate + PQcancelBlocking).
@@ -1556,7 +1556,6 @@ is gone from here.
   an encoding, LDAP service entries, `dbname` expansion (`Config.fromParams`).
 - TLS: done 2026-12-02 (P2.8) — SCRAM-SHA-256-PLUS with an RSASSA-PSS server certificate,
   OpenSSL's legacy encrypted keys (AES-CBC, DES-EDE3-CBC).
-- One bounded-call helper shared with `http` (`conn.bounded` and `runBounded` are one pattern).
 - Tooling: a dry run of `tools/libpq-bump.sh` on the first minor release (REL_19_1); the sync
   ledger as a gate in the CI interop lane; an index of libpq's historical CVEs against the
   regression tests that cover them (the tests exist, the index does not).

@@ -17,7 +17,7 @@
 const std = @import("std");
 const ldap = @import("ldap");
 const config = @import("config.zig");
-const bounded = @import("bounded.zig").bounded;
+const bounded = @import("deadline").run;
 const net = std.Io.net;
 
 pub const Searcher = struct {

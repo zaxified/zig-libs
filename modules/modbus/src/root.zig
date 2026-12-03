@@ -41,6 +41,8 @@
 //! application-protocol spec.
 
 const std = @import("std");
+/// A call given a deadline: the exchange on a concurrent task, canceled at `timeout_ms`.
+const bounded = @import("deadline").run;
 const testkit = @import("testkit");
 
 pub const meta = .{
@@ -56,7 +58,7 @@ pub const meta = .{
     .role = .both, // master (Client) + slave (server.Server) + shared wire codec
     .concurrency = .single_owner, // Client tracks the TCP transaction id; Server owns its data bank
     .model_after = "Modbus Application Protocol V1.1b3 / libmodbus (behavior)",
-    .deps = .{}, // std only
+    .deps = .{"deadline"}, // deadline: `timeout_ms` (the exchange on a task canceled at the deadline)
 };
 
 /// The slave (server) side: a pure request-to-reply responder over a
@@ -1108,14 +1110,12 @@ pub const TcpTransport = struct {
     /// -- fleetsim, the module's one in-repo consumer, drives `Client`
     /// through its own mock/shim transports and never touches this field.
     ///
-    /// std 0.16.0 has no per-read deadline on a `net.Stream` (no
-    /// `SO_RCVTIMEO` seam) -- the same gap `dns.Resolver`, `http.Client` and
-    /// `whois.TcpTransport` hit, and all three bound a stream exchange the
-    /// same way: run it on its own concurrent task and cancel that task at
-    /// the deadline (`Io.Threaded.Future.cancel` signals the task's thread
-    /// until the blocked syscall returns `EINTR`). `runBounded` below is
-    /// that same construction, copied rather than shared because it is
-    /// module-private in all three.
+    /// std's `Io.Threaded` has no per-read deadline on a `net.Stream` (no
+    /// `SO_RCVTIMEO` seam), so the exchange runs on its own concurrent task,
+    /// canceled at the deadline (`deadline.run`; `Future.cancel` signals the
+    /// task's thread until the blocked syscall returns `EINTR`). An `Io` that
+    /// grants no concurrent task makes a bounded exchange `TransportFailed`,
+    /// never a silent unbounded run.
     timeout_ms: ?u32 = null,
 
     /// Standard Modbus TCP port.
@@ -1139,7 +1139,7 @@ pub const TcpTransport = struct {
         const ms = t.timeout_ms orelse return exchangeInner(t, request, reply_buf);
         const deadline = (std.Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } })
             .toTimestamp(t.io);
-        return runBounded(t.io, deadline, exchangeInner, .{ t, request, reply_buf }) catch |e| switch (e) {
+        return bounded(t.io, deadline, exchangeInner, .{ t, request, reply_buf }) catch |e| switch (e) {
             error.Timeout => error.Timeout,
             error.Canceled => error.Canceled,
             // No unit of concurrency to run the bounded task on: conservatively
@@ -1173,72 +1173,6 @@ pub const TcpTransport = struct {
             error.ReadFailed => return readFailure(&sr),
         };
         return total;
-    }
-
-    /// Run `func(args)` on its own concurrent task and give it until
-    /// `deadline` (null = no bound). Same construction as `dns.Resolver`'s,
-    /// `http.Client`'s and `whois.TcpTransport`'s `runBounded` (all
-    /// module-private, hence a fourth copy here) -- see `timeout_ms`'s doc
-    /// comment for why a stream exchange can't be bounded any other way in
-    /// std 0.16.0.
-    ///
-    /// Contract: finished in time → `func`'s own result; deadline hit → the
-    /// task is canceled and JOINED (its frame borrows this stack), then
-    /// `error.Timeout` -- unless it completed inside the cancelation
-    /// window, in which case its value is returned (a reply the task
-    /// already read must not be dropped); this task canceled while waiting
-    /// → the same unwind, then `error.Canceled`; no unit of concurrency →
-    /// this file's own `error.ConcurrencyUnavailable`, never a silent
-    /// unbounded run.
-    fn runBounded(
-        io: std.Io,
-        deadline: ?std.Io.Clock.Timestamp,
-        comptime func: anytype,
-        args: std.meta.ArgsTuple(@TypeOf(func)),
-    ) (TransportError || error{ConcurrencyUnavailable})!usize {
-        const Ctx = struct {
-            io: std.Io,
-            args: std.meta.ArgsTuple(@TypeOf(func)),
-            result: TransportError!usize = undefined,
-            /// 0 while the task runs, 1 once `result` is published; doubles
-            /// as the futex word the waiter parks on.
-            state: std.atomic.Value(u32) = .init(0),
-
-            fn run(c: *@This()) void {
-                c.result = @call(.auto, func, c.args);
-                c.state.store(1, .release);
-                c.io.futexWake(u32, &c.state.raw, 1);
-            }
-        };
-
-        var ctx: Ctx = .{ .io = io, .args = args };
-        var future = io.concurrent(Ctx.run, .{&ctx}) catch return error.ConcurrencyUnavailable;
-
-        var canceled = false;
-        var expired = false;
-        while (ctx.state.load(.acquire) == 0) {
-            const timeout: std.Io.Timeout = if (deadline) |d| t: {
-                if (d.durationFromNow(io).raw.nanoseconds <= 0) {
-                    expired = true;
-                    break;
-                }
-                break :t .{ .deadline = d };
-            } else .none;
-            // Spurious wakeups are allowed here; the loop re-reads `state`.
-            io.futexWaitTimeout(u32, &ctx.state.raw, 0, timeout) catch {
-                canceled = true;
-                break;
-            };
-        }
-        if (!expired and !canceled) {
-            future.await(io);
-            return ctx.result;
-        }
-        future.cancel(io);
-        // `cancel` joined the task, so `result` is written either way. A
-        // success that landed in the cancelation window is still a success.
-        if (ctx.result) |value| return value else |_| {}
-        return if (expired) error.Timeout else error.Canceled;
     }
 
     /// Distinguish a canceled wait from a genuine read failure. `Io.Reader`'s
@@ -1357,7 +1291,7 @@ test "a canceled exchange read surfaces Canceled, not TransportFailed" {
 // legitimate outcome `Server.handleAdu` produces for a foreign unit id, a
 // broadcast, a bad CRC, or listen-only (see that function's `null` returns).
 // Run on its own OS thread, like `whois.TcpTransport`'s fixtures, so it does
-// not compete with `runBounded`'s own concurrent task for the same `Io`.
+// not compete with `deadline.run`'s own concurrent task for the same `Io`.
 
 const SilentPeer = struct {
     io: std.Io,

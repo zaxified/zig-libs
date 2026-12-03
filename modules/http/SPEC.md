@@ -127,7 +127,7 @@ branch runs (verified: refactoring only the branches *inside* one shared
 `dialConn` does not remove the cost, only removing the call does). No build
 option, no comptime flag: two call graphs that happen to share everything
 that doesn't touch TLS (`Conn`, `Pool`, `sendAndReadHead`,
-`writeRequestHead`/`readResponseHead`, `runBounded`, …), each reached from a
+`writeRequestHead`/`readResponseHead`, `runBounded` over `deadline.run`, …), each reached from a
 different, statically-distinguishable entry point — the same mechanism
 `connectH2c` already used for HTTP/2's zero cost when unused (its own entry
 point, never called from `dialConn`). Measured in

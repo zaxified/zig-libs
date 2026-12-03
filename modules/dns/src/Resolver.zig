@@ -15,8 +15,8 @@
 //! Timeout model: `timeout_ms` bounds each UDP attempt natively
 //! (`Socket.receiveTimeout`) and each TCP attempt — connect, write AND the
 //! two reads — by running the exchange on its own task and canceling it at
-//! the deadline (`runBounded`, the same shape `http.Client` uses, because std
-//! 0.16.0 has no per-read deadline on a stream). DoH attempts are bounded by
+//! the deadline (`deadline.run`, because std has no per-read deadline on a
+//! stream). DoH attempts are bounded by
 //! `http.Client`'s `total_timeout_ms`, set from the same `timeout_ms`. What
 //! the budget is NOT is a bound on a whole `lookupIp`/`resolve` call — see
 //! `Error.Timeout`.
@@ -34,6 +34,9 @@ const testkit = @import("testkit");
 const builtin = @import("builtin");
 const netaddr = @import("netaddr");
 const http = @import("http");
+/// A TCP/TLS exchange given `attemptDeadline`: on a concurrent task, canceled at
+/// the deadline (std has no per-read deadline on a `net.Stream`).
+const bounded = @import("deadline").run;
 const dns = @import("root.zig");
 const message = @import("message.zig");
 const config = @import("config.zig");
@@ -254,7 +257,7 @@ pub const Options = struct {
     /// (when read) also means one after the other. Falls back to sequential
     /// when the `Io` offers no concurrency. CONSUMER-VISIBLE:
     /// both queries leave together. Each side may run its TCP/DoT exchange on
-    /// one more concurrent task (`runBounded`), so a lookup can hold three; an
+    /// one more concurrent task (`bounded`), so a lookup can hold three; an
     /// `Io` near its concurrency limit then sees `NetworkFailed` on TCP/DoT
     /// where sequential lookups would not — set this false there.
     parallel_families: bool = true,
@@ -2510,85 +2513,10 @@ fn effectiveAttempts(r: *Resolver) u8 {
     return r.options.attempts;
 }
 
-/// `attemptDeadline` as the absolute timestamp `runBounded` takes; null when
+/// `attemptDeadline` as the absolute timestamp `bounded` takes; null when
 /// `timeout_ms == 0` (no bound, by the caller's choice).
 fn attemptTimestamp(r: *Resolver) ?std.Io.Clock.Timestamp {
     return r.attemptDeadline().toTimestamp(r.io);
-}
-
-fn BoundedResult(comptime func: anytype) type {
-    const eu = @typeInfo(@typeInfo(@TypeOf(func)).@"fn".return_type.?).error_union;
-    return (eu.error_set || error{ConcurrencyUnavailable})!eu.payload;
-}
-
-/// Run `func(args)` on its own concurrent task and give it until `deadline`
-/// (null = no bound). The same construction as `http.Client.runBounded`
-/// (module-private there, hence a copy): std 0.16.0 offers no per-read
-/// deadline on a `net.Stream` — the read/write/connect syscalls take no
-/// timeout and there is no `SO_RCVTIMEO` seam — but `Io.Threaded` implements
-/// `Future.cancel` by signalling the task's thread until the blocked syscall
-/// returns `EINTR`, so "run it over there, then cancel it at the deadline"
-/// is the one way to bound a blocking TCP exchange. That only works for a
-/// task the `Io` owns: a syscall on the caller's own thread has no
-/// cancelation state, which is why this spawns rather than sleeps.
-///
-/// Contract: finished in time → `func`'s own result; deadline hit → the task
-/// is canceled and JOINED (its frame borrows this stack), then
-/// `error.Timeout` — unless it completed inside the cancelation window, in
-/// which case its value is returned (a response the task already allocated
-/// must not be dropped); this task canceled while waiting → the same unwind,
-/// then `error.Canceled`; no unit of concurrency → `error.ConcurrencyUnavailable`,
-/// never a silent unbounded run.
-fn runBounded(
-    io: std.Io,
-    deadline: ?std.Io.Clock.Timestamp,
-    comptime func: anytype,
-    args: std.meta.ArgsTuple(@TypeOf(func)),
-) BoundedResult(func) {
-    const Result = @typeInfo(@TypeOf(func)).@"fn".return_type.?;
-    const Ctx = struct {
-        io: std.Io,
-        args: std.meta.ArgsTuple(@TypeOf(func)),
-        result: Result = undefined,
-        /// 0 while the task runs, 1 once `result` is published; doubles as
-        /// the futex word the waiter parks on.
-        state: std.atomic.Value(u32) = .init(0),
-
-        fn run(ctx: *@This()) void {
-            ctx.result = @call(.auto, func, ctx.args);
-            ctx.state.store(1, .release);
-            ctx.io.futexWake(u32, &ctx.state.raw, 1);
-        }
-    };
-
-    var ctx: Ctx = .{ .io = io, .args = args };
-    var future = try io.concurrent(Ctx.run, .{&ctx});
-
-    var canceled = false;
-    var expired = false;
-    while (ctx.state.load(.acquire) == 0) {
-        const timeout: std.Io.Timeout = if (deadline) |d| t: {
-            if (d.durationFromNow(io).raw.nanoseconds <= 0) {
-                expired = true;
-                break;
-            }
-            break :t .{ .deadline = d };
-        } else .none;
-        // Spurious wakeups are allowed here; the loop re-reads `state`.
-        io.futexWaitTimeout(u32, &ctx.state.raw, 0, timeout) catch {
-            canceled = true;
-            break;
-        };
-    }
-    if (!expired and !canceled) {
-        future.await(io);
-        return ctx.result;
-    }
-    future.cancel(io);
-    // `cancel` joined the task, so `result` is written either way. A success
-    // that landed in the cancelation window is still a success.
-    if (ctx.result) |value| return value else |_| {}
-    return if (expired) error.Timeout else error.Canceled;
 }
 
 /// Result of one UDP round-trip: `data` points into the caller's `rbuf`, and
@@ -2675,7 +2603,7 @@ fn writeFailure(sw: *const net.Stream.Writer) Error {
 /// One TCP round-trip: 2-byte big-endian length prefix both ways
 /// (RFC 1035 §4.2.2). Returns a gpa-owned response. The WHOLE exchange —
 /// connect, write, the length read and the body read — runs under
-/// `attemptDeadline` via `runBounded`. Before that, `timeout_ms` bounded the
+/// `attemptDeadline` via `bounded`. Before that, `timeout_ms` bounded the
 /// UDP path only: a server that accepted the TCP connection and never
 /// answered (or announced a 65 535-byte length and trickled it) held the
 /// caller until the OS gave up, and reaching this path needed no
@@ -2685,7 +2613,7 @@ fn writeFailure(sw: *const net.Stream.Writer) Error {
 /// `error.NetworkFailed` rather than run it without a deadline.
 fn tcpExchange(r: *Resolver, server: netaddr.Ip, packet: []const u8) Error![]u8 {
     const deadline = r.attemptTimestamp() orelse return tcpExchangeInner(r, server, packet);
-    return runBounded(r.io, deadline, tcpExchangeInner, .{ r, server, packet }) catch |err| switch (err) {
+    return bounded(r.io, deadline, tcpExchangeInner, .{ r, server, packet }) catch |err| switch (err) {
         error.ConcurrencyUnavailable => return error.NetworkFailed,
         else => |e| return e,
     };
@@ -2694,8 +2622,8 @@ fn tcpExchange(r: *Resolver, server: netaddr.Ip, packet: []const u8) Error![]u8 
 fn tcpExchangeInner(r: *Resolver, server: netaddr.Ip, packet: []const u8) Error![]u8 {
     const io = r.io;
     const dest = toNetAddress(server, r.options.port);
-    // No native connect timeout in std 0.16.0 Io.Threaded (same TODO as
-    // http.Client); the deadline is enforced from outside by `runBounded`.
+    // No native connect timeout in std's Io.Threaded (same TODO as
+    // http.Client); the deadline is enforced from outside by `bounded`.
     const stream = dest.connect(io, .{ .mode = .stream }) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         error.Timeout => return error.Timeout,
@@ -2737,11 +2665,11 @@ fn streamExchange(r: *Resolver, server: netaddr.Ip, packet: []const u8) Error![]
 /// One DoT round-trip (RFC 7858): `tcpExchange`'s shape with a TLS session
 /// between the socket and the framing, one connection per exchange. The whole
 /// thing -- connect, handshake, write, both reads -- runs under
-/// `attemptDeadline` via `runBounded`.
+/// `attemptDeadline` via `bounded`.
 fn tlsExchange(r: *Resolver, server: netaddr.Ip, packet: []const u8) Error![]u8 {
     if (!dot_enabled) return error.NoDotSupport;
     const deadline = r.attemptTimestamp() orelse return tlsExchangeInner(r, server, packet);
-    return runBounded(r.io, deadline, tlsExchangeInner, .{ r, server, packet }) catch |err| switch (err) {
+    return bounded(r.io, deadline, tlsExchangeInner, .{ r, server, packet }) catch |err| switch (err) {
         error.ConcurrencyUnavailable => return error.NetworkFailed,
         else => |e| return e,
     };
@@ -4535,10 +4463,10 @@ test "tcpExchange: a canceled blocking read surfaces Canceled, not NetworkFailed
 
     var cue: ReadCueIo = .init(io);
     // `timeout_ms = 0`: unbounded, so `tcpExchange` calls `tcpExchangeInner`
-    // directly. With the default, `runBounded` wraps it and answers a cancel
+    // directly. With the default, `bounded` wraps it and answers a cancel
     // with its OWN `Canceled`. Measured: the length read's arm mutated to
     // `return error.NetworkFailed` stayed green, so the test named for the
-    // read was guarding `runBounded` instead.
+    // read was guarding `bounded` instead.
     var r = Resolver.init(cue.io(), testing.allocator, .{
         .port = listener.socket.address.ip4.port,
         .transport = .tcp,

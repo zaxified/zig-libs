@@ -16,6 +16,9 @@
 const std = @import("std");
 const testkit = @import("testkit");
 const http = @import("http");
+/// One blocking read given `read_timeout_ms`: on a concurrent task, canceled at the
+/// deadline; with no concurrency to give, the callers read unbounded.
+const runBounded = @import("deadline").run;
 const types = @import("types.zig");
 const response = @import("response.zig");
 const batch = @import("batch.zig");
@@ -240,9 +243,7 @@ fn requestOptions(hdrs: []const http.Header, body: ?[]const u8) http.Client.Requ
 }
 
 fn readDeadline(c: *const Client) ?std.Io.Clock.Timestamp {
-    if (c.read_timeout_ms == 0) return null;
-    const t: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(c.read_timeout_ms), .clock = .awake } };
-    return t.toTimestamp(c.http_client.io);
+    return @import("deadline").fromMillis(c.http_client.io, c.read_timeout_ms);
 }
 
 /// `readAllAlloc` as a plain function, so `runBounded` can race it.
@@ -253,70 +254,6 @@ fn readBody(res: *http.Client.Response, a: std.mem.Allocator, max: usize) http.C
 /// `sse_parse.Parser.next` as a plain function, for the same reason.
 fn parserNext(p: *sse_parse.Parser) sse_parse.Error!?sse_parse.Event {
     return p.next();
-}
-
-// ── a deadline for one blocking read ────────────────────────────────────────
-//
-// The same shape `http.Client` uses for its own total timeout, kept private
-// there; a copy is the price of not widening `http`'s API for one consumer.
-// Contract: finished in time → `func`'s own result; deadline hit → the task
-// is canceled and joined, then `error.Timeout` (a success that landed in
-// the cancelation window is still returned); this task canceled while
-// waiting → `error.Canceled`; no unit of concurrency → the caller runs
-// `func` unbounded (`error.ConcurrencyUnavailable`).
-
-fn BoundedResult(comptime func: anytype) type {
-    const Result = @typeInfo(@TypeOf(func)).@"fn".return_type.?;
-    const Payload = @typeInfo(Result).error_union.payload;
-    const Errs = @typeInfo(Result).error_union.error_set;
-    return (Errs || error{ Timeout, Canceled, ConcurrencyUnavailable })!Payload;
-}
-
-fn runBounded(
-    io: std.Io,
-    deadline: ?std.Io.Clock.Timestamp,
-    comptime func: anytype,
-    args: std.meta.ArgsTuple(@TypeOf(func)),
-) BoundedResult(func) {
-    const Result = @typeInfo(@TypeOf(func)).@"fn".return_type.?;
-    const Ctx = struct {
-        io: std.Io,
-        args: std.meta.ArgsTuple(@TypeOf(func)),
-        result: Result = undefined,
-        state: std.atomic.Value(u32) = .init(0),
-
-        fn run(ctx: *@This()) void {
-            ctx.result = @call(.auto, func, ctx.args);
-            ctx.state.store(1, .release);
-            ctx.io.futexWake(u32, &ctx.state.raw, 1);
-        }
-    };
-
-    var ctx: Ctx = .{ .io = io, .args = args };
-    var future = io.concurrent(Ctx.run, .{&ctx}) catch return error.ConcurrencyUnavailable;
-
-    var canceled = false;
-    var expired = false;
-    while (ctx.state.load(.acquire) == 0) {
-        const timeout: std.Io.Timeout = if (deadline) |d| t: {
-            if (d.durationFromNow(io).raw.nanoseconds <= 0) {
-                expired = true;
-                break;
-            }
-            break :t .{ .deadline = d };
-        } else .none;
-        io.futexWaitTimeout(u32, &ctx.state.raw, 0, timeout) catch {
-            canceled = true;
-            break;
-        };
-    }
-    if (!expired and !canceled) {
-        future.await(io);
-        return ctx.result;
-    }
-    future.cancel(io);
-    if (ctx.result) |value| return value else |_| {}
-    return if (expired) error.Timeout else error.Canceled;
 }
 
 // ── a memory bound on the parse ─────────────────────────────────────────────

@@ -76,7 +76,7 @@ const x509 = @import("x509");
 const scram = @import("scram.zig");
 const gss = @import("gss.zig");
 const gssenc = @import("gssenc.zig");
-const bounded = @import("bounded.zig").bounded;
+const bounded = @import("deadline").run;
 /// The result machinery (`query.zig`); `pgq` because `Conn.query` is a method.
 const pgq = @import("query.zig");
 const message = @import("message.zig");

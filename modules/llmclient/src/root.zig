@@ -57,7 +57,7 @@ pub const meta = .{
     .role = .client,
     .concurrency = .single_owner,
     .model_after = "Anthropic Messages API (greenfield; WHATWG SSE grammar for the streaming half)",
-    .deps = .{"http"},
+    .deps = .{ "http", "deadline" }, // deadline: read_timeout_ms on the body and stream reads
 };
 
 const types = @import("types.zig");

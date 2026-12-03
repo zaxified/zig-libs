@@ -23,7 +23,7 @@ pub const meta = .{
     // shared or global.
     .concurrency = .single_owner,
     .model_after = "libpq (PostgreSQL 19.0) as the behaviour reference; the PostgreSQL frontend/backend protocol documentation for the wire format",
-    .deps = .{ "x509", "tlsclient", "keycodec", "sasl", "ldap" }, // x509: certificate parsing for the verify-full host check; tlsclient: TLS; keycodec: PEM root certificates; sasl: SCRAM-SHA-256(-PLUS), SASLprep and OAUTHBEARER messages; ldap: LDAP service entries (ldapservice)
+    .deps = .{ "x509", "tlsclient", "keycodec", "sasl", "ldap", "deadline" }, // x509: certificate parsing for the verify-full host check; tlsclient: TLS; keycodec: PEM root certificates; sasl: SCRAM-SHA-256(-PLUS), SASLprep and OAUTHBEARER messages; ldap: LDAP service entries (ldapservice); deadline: connect_timeout and the per-call timeouts
 };
 
 /// The libpq release this module mirrors. Every behaviour-level comparison

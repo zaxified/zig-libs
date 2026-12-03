@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-03** — Internal: the deadline on a blocking call now comes from the new `deadline` module (`deadline.run`) instead of this module's own copy of the helper; same outcomes, plus: when the caller's own task is canceled and the call still succeeds in the cancelation window, the success is returned and the cancel is re-armed for the caller's next cancelation point (before, it was lost).
 - **2026-12-03** — **BEHAVIOURAL:** SCRAM takes a server nonce with no server part added, as libpq does (it was `NonceMismatch`); from `sasl`.
 - **2026-12-03** — **REFACTOR + BEHAVIOURAL:** SCRAM, SASLprep, the OAUTHBEARER messages and `tls-server-end-point` move into the new `sasl` module; `scram.zig` and `oauth.zig` keep their public names as PostgreSQL's policy over it (dependency `unitext` replaced by `sasl`). Changes a server can see: an iteration count of `0` or with a leading zero is now `MalformedServerMessage` (RFC 5802 `posit-number`; was refused as a count, or accepted with zeros), the SCRAM buffers grow (nonce 128, client-first-bare 1024, server messages 4096, salt 256 bytes), and an OAuth token with a byte outside VCHAR is `error.OAuthTokenInvalid` before anything is sent.
 - **2026-12-02** — **FIX:** `config.Diagnostic`'s LDAP text (`ldapText()`, was the field `ldap_text`) is kept in the Diagnostic itself (512 bytes): it pointed into the resolver's arena, freed when a failed `resolve` returns. Found by the P2.8 mutation wave's test writer.

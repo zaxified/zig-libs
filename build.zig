@@ -175,7 +175,7 @@ pub const module_list = [_]Module{
     // wire a real `workerpool.WorkerPool` into that seam because the five
     // concurrency invariants can only be exercised by real threads.
     // `zig build check-testonly` proves the published module never needs it.
-    .{ .name = "http", .libs = &.{ "web", "crypto", "format", "net" }, .deps = &.{ "netaddr", "datefmt", "tlsclient", "crc32", "b64ct", "proxyproto", "tlsserver" }, .test_deps = &.{ "testkit", "workerpool" }, .loopback = true },
+    .{ .name = "http", .libs = &.{ "web", "crypto", "format", "net" }, .deps = &.{ "netaddr", "datefmt", "tlsclient", "crc32", "b64ct", "proxyproto", "tlsserver", "deadline" }, .test_deps = &.{ "testkit", "workerpool" }, .loopback = true },
     .{ .name = "websocket", .libs = &.{"web"}, .deps = &.{"http"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "accesslog", .libs = &.{"web"}, .deps = &.{ "http", "router", "datefmt", "jsontext" }, .test_deps = &.{"testkit"} },
     .{ .name = "staticfiles", .libs = &.{"web"}, .deps = &.{"http"}, .test_deps = &.{"testkit"} },
@@ -184,7 +184,7 @@ pub const module_list = [_]Module{
     .{ .name = "lzma", .libs = &.{"format"}, .deps = &.{"crc64"}, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "lz4", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "zstd", .libs = &.{ "format", "storage", "web" }, .test_deps = &.{"testkit"}, .heavy = true },
-    .{ .name = "dns", .libs = &.{"net"}, .deps = &.{ "netaddr", "http", "tlsclient", "b64ct", "unitext" }, .test_deps = &.{ "testkit", "tlsserver" }, .loopback = true },
+    .{ .name = "dns", .libs = &.{"net"}, .deps = &.{ "netaddr", "http", "tlsclient", "b64ct", "unitext", "deadline" }, .test_deps = &.{ "testkit", "tlsserver" }, .loopback = true },
     .{ .name = "ramcache", .libs = &.{ "storage", "net" }, .test_deps = &.{"testkit"} },
     .{ .name = "router", .libs = &.{"web"}, .deps = &.{ "http", "regex" }, .timing = true, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "ratelimit", .libs = &.{"web"}, .deps = &.{ "router", "http", "netaddr", "clock" }, .test_deps = &.{"testkit"}, .loopback = true },
@@ -284,13 +284,14 @@ pub const module_list = [_]Module{
     .{ .name = "timelock_envelope", .libs = &.{"crypto"}, .deps = &.{ "tlock", "hqc", "chachapoly", "entropy" }, .test_deps = &.{"testkit"} },
     .{ .name = "drand", .libs = &.{"crypto"}, .deps = &.{ "bls12_381", "tlock" }, .test_deps = &.{"testkit"} },
     .{ .name = "tcplan", .libs = &.{"net"}, .deps = &.{"tc"} },
-    .{ .name = "modbus", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "modbus", .libs = &.{"net"}, .deps = &.{"deadline"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "iec104", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "fleetsim", .libs = &.{"net"}, .deps = &.{ "modbus", "dnp3", "iec104", "s7comm", "bacnet", "enip", "opcua", "netsim", "clock" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "smtp", .libs = &.{"net"}, .deps = &.{ "netaddr", "b64ct", "datefmt", "sasl" }, .test_deps = &.{"testkit"}, .timing = true },
+    .{ .name = "deadline", .libs = &.{"net"} }, // a call given a deadline: run on a concurrent std.Io task, canceled at the deadline (http, dns, llmclient, modbus, whois, pg)
     .{ .name = "sasl", .libs = &.{ "crypto", "net" }, .deps = &.{ "x509", "unitext", "b64ct" }, .test_deps = &.{"testkit"} }, // SASL mechanisms (SCRAM, PLAIN, OAUTHBEARER, ...); x509: RSASSA-PSS parameters for tls-server-end-point; unitext: SASLprep; b64ct: the SCRAM proof without a secret-indexed table
     .{ .name = "oauthdevice", .libs = &.{ "net", "web" }, .deps = &.{"http"}, .test_deps = &.{"testkit"} }, // OAuth 2.0 device authorization grant (RFC 8628) client; libpq's built-in flow as the reference (pg's Config.oauth_token)
-    .{ .name = "pg", .libs = &.{"net"}, .deps = &.{ "x509", "tlsclient", "keycodec", "sasl", "ldap" }, .test_deps = &.{ "testkit", "tlsserver" }, .interop_deps = &.{"unitext"} }, // PostgreSQL client, libpq parity (in development on branch `pg`); x509: the verify-full host check; tlsclient: TLS; keycodec: PEM root certificates; sasl: SCRAM, SASLprep, OAUTHBEARER messages; ldap: LDAP service entries; unitext (interop only): the wide-character check of the error-text differential
+    .{ .name = "pg", .libs = &.{"net"}, .deps = &.{ "x509", "tlsclient", "keycodec", "sasl", "ldap", "deadline" }, .test_deps = &.{ "testkit", "tlsserver" }, .interop_deps = &.{"unitext"} }, // PostgreSQL client, libpq parity (in development on branch `pg`); x509: the verify-full host check; tlsclient: TLS; keycodec: PEM root certificates; sasl: SCRAM, SASLprep, OAUTHBEARER messages; ldap: LDAP service entries; deadline: connect_timeout and the per-call timeouts; unitext (interop only): the wide-character check of the error-text differential
     .{ .name = "pgtypes", .libs = &.{"net"}, .deps = &.{ "pg", "netaddr", "datefmt", "decimal" }, .test_deps = &.{"testkit"} }, // PostgreSQL data types for pg (in development on branch `pg`); pg: the wire Format, Conn, Row/Field/Args; netaddr: inet/cidr addresses; datefmt: dates and timestamps; decimal: numeric as Decimal/BigDecimal
     .{ .name = "pgpool", .libs = &.{"net"}, .deps = &.{"pg"}, .test_deps = &.{"testkit"} }, // PostgreSQL connection pool over pg (in development on branch `pgpool`); pg: the connections pooled
     .{ .name = "imap", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .live = true },
@@ -299,7 +300,7 @@ pub const module_list = [_]Module{
     .{ .name = "s7comm", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "enip", .libs = &.{"net"}, .deps = &.{"netaddr"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "bacnet", .libs = &.{"net"}, .deps = &.{ "netaddr", "websocket" }, .test_deps = &.{"testkit"} },
-    .{ .name = "whois", .libs = &.{"net"}, .deps = &.{ "netaddr", "unitext" }, .test_deps = &.{"testkit"}, .timing = true, .loopback = true },
+    .{ .name = "whois", .libs = &.{"net"}, .deps = &.{ "netaddr", "unitext", "deadline" }, .test_deps = &.{"testkit"}, .timing = true, .loopback = true },
     .{ .name = "uci", .libs = &.{"os"}, .test_deps = &.{"testkit"}, .timing = true },
     .{ .name = "mqtt", .libs = &.{"net"}, .deps = &.{"b64ct"}, .test_deps = &.{ "testkit", "websocket", "http", "tlsclient", "tlsserver" }, .loopback = true }, // websocket/http: the MQTT-over-WebSocket recipe test; tlsclient: the TLS case of tools/interop.zig; tlsserver (+ tlsclient): the TLS-listener recipe test (`TcpServer.secure`)
     .{ .name = "snmp", .libs = &.{"net"}, .deps = &.{"aes192"}, .test_deps = &.{"testkit"}, .loopback = true },
@@ -363,7 +364,7 @@ pub const module_list = [_]Module{
     .{ .name = "sessions", .libs = &.{"web"}, .deps = &.{ "router", "http", "cookies", "ramcache", "entropy", "kv", "clock" }, .test_deps = &.{"testkit"} },
     .{ .name = "jobqueue", .libs = &.{"storage"}, .deps = &.{ "kv", "clock" } },
     .{ .name = "reconcilable", .libs = &.{"net"}, .deps = &.{"resilience"} },
-    .{ .name = "llmclient", .libs = &.{"web"}, .deps = &.{"http"}, .timing = true, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "llmclient", .libs = &.{"web"}, .deps = &.{ "http", "deadline" }, .timing = true, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "rawsock", .libs = &.{"net"}, .deps = &.{"netaddr"}, .test_deps = &.{"testkit"}, .netns = true },
     .{ .name = "encoding", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
     .{ .name = "base32", .libs = &.{"format"}, .test_deps = &.{"testkit"} },

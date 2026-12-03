@@ -91,6 +91,7 @@
 //! than a bolt-on.
 
 const std = @import("std");
+const dl = @import("deadline");
 const testkit = @import("testkit");
 const netaddr = @import("netaddr");
 const http = @import("root.zig");
@@ -3639,110 +3640,23 @@ fn loadCa(
 
 // ── timeouts ────────────────────────────────────────────────────────────────
 
-/// The return type of `runBounded` for `func`: `func`'s own error union,
-/// widened by the one failure only the runner can produce.
-fn BoundedResult(comptime func: anytype) type {
-    const eu = @typeInfo(@typeInfo(@TypeOf(func)).@"fn".return_type.?).error_union;
-    return (eu.error_set || error{ConcurrencyUnavailable})!eu.payload;
-}
-
-/// Run `func(args)` on its own concurrent task and give it until `deadline`
-/// (null = no bound). This is the client's ONLY way to bound a blocking
-/// phase, and it exists because std 0.16.0 offers no per-read deadline: the
-/// socket read/write/connect syscalls take no timeout, and `net.Stream` has
-/// no `setOption` seam for `SO_RCVTIMEO` (which `Io.Threaded`'s reader could
-/// not report anyway — it treats `EAGAIN` as a bug, not a timeout).
-///
-/// What *is* available is cancelation. `Io.Threaded` runs a task on a real
-/// thread and implements `Future.cancel` by repeatedly signalling that thread
-/// (`SIG.IO`) until the in-flight syscall returns `EINTR` and the wrapper's
-/// cancel check fires, so the blocked `readv`/`connect` returns
-/// `error.Canceled` instead of blocking forever. That only works for a task
-/// the `Io` implementation owns — a syscall made on the caller's own thread
-/// has no cancelation state attached (`Threaded.Syscall.start` no-ops when
-/// `Thread.current` is null) — hence "run it over there, then cancel it",
-/// rather than "ask the read to time out".
-///
-/// Contract:
-///   * finished in time → `func`'s own result, untouched.
-///   * deadline hit → the task is canceled and *waited for* (the frame it
-///     borrows lives on this stack), then `error.Timeout`. If the task
-///     nevertheless completed successfully inside that cancelation window,
-///     its value is returned instead — a race with the deadline must never
-///     drop a connection/response the task already allocated.
-///   * *this* task canceled while waiting → same unwind, then
-///     `error.Canceled`.
-///   * no unit of concurrency available → `error.ConcurrencyUnavailable`,
-///     never a silent unbounded run. Every call site decides what to do with
-///     it, and each one documents the choice.
-fn runBounded(
-    io: std.Io,
-    inline_only: bool,
-    deadline: ?std.Io.Clock.Timestamp,
-    comptime func: anytype,
-    args: std.meta.ArgsTuple(@TypeOf(func)),
-) BoundedResult(func) {
-    const Result = @typeInfo(@TypeOf(func)).@"fn".return_type.?;
-    const Ctx = struct {
-        io: std.Io,
-        args: std.meta.ArgsTuple(@TypeOf(func)),
-        result: Result = undefined,
-        /// 0 while the task runs, 1 once `result` is published. Doubles as
-        /// the futex word the waiter parks on, so the normal (in-time) path
-        /// costs one wake, not a poll.
-        state: std.atomic.Value(u32) = .init(0),
-
-        fn run(ctx: *@This()) void {
-            ctx.result = @call(.auto, func, ctx.args);
-            ctx.state.store(1, .release);
-            ctx.io.futexWake(u32, &ctx.state.raw, 1);
-        }
-    };
-
-    // `Options.inline_blocking`: take the call sites' existing
-    // no-concurrency path — the caller's thread, unbounded.
+/// `deadline.run`: `func(args)` on its own concurrent task, canceled at
+/// `at` — the client's only way to bound a blocking phase, since std's
+/// `Io.Threaded` puts no timeout on a connect or a read. With
+/// `inline_only` (`Options.inline_blocking`) no task is started:
+/// `error.ConcurrencyUnavailable` at once, and every call site takes its
+/// documented no-concurrency path (the caller's thread, unbounded).
+fn runBounded(io: std.Io, inline_only: bool, at: ?std.Io.Clock.Timestamp, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) dl.Result(func) {
     if (inline_only) return error.ConcurrencyUnavailable;
-    var ctx: Ctx = .{ .io = io, .args = args };
-    var future = try io.concurrent(Ctx.run, .{&ctx});
-
-    var canceled = false;
-    var expired = false;
-    while (ctx.state.load(.acquire) == 0) {
-        const timeout: std.Io.Timeout = if (deadline) |d| t: {
-            if (d.durationFromNow(io).raw.nanoseconds <= 0) {
-                expired = true;
-                break;
-            }
-            break :t .{ .deadline = d };
-        } else .none;
-        // Spurious wakeups are allowed here; the loop re-reads `state`.
-        io.futexWaitTimeout(u32, &ctx.state.raw, 0, timeout) catch {
-            canceled = true;
-            break;
-        };
-    }
-    if (!expired and !canceled) {
-        future.await(io);
-        return ctx.result;
-    }
-    future.cancel(io);
-    // `cancel` joined the task, so `result` is written either way. A success
-    // that landed in the cancelation window is still a success.
-    if (ctx.result) |value| return value else |_| {}
-    return if (expired) error.Timeout else error.Canceled;
+    return dl.run(io, at, func, args);
 }
 
 fn connectDeadline(c: *Client) ?std.Io.Clock.Timestamp {
-    const ms = c.options.connect_timeout_ms;
-    if (ms == 0) return null;
-    return .fromNow(c.io, .{ .raw = .fromMilliseconds(ms), .clock = .awake });
+    return dl.fromMillis(c.io, c.options.connect_timeout_ms);
 }
 
 fn totalDeadline(c: *Client) ?std.Io.Clock.Timestamp {
-    const ms = c.options.total_timeout_ms;
-    if (ms == 0) return null;
-    const t: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } };
-    return t.toTimestamp(c.io);
+    return dl.fromMillis(c.io, c.options.total_timeout_ms);
 }
 
 fn checkDeadline(c: *Client, deadline: ?std.Io.Clock.Timestamp) Error!void {
