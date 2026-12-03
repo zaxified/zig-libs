@@ -282,3 +282,204 @@ test "malformed: every message cut short or with bytes left over is refused, nev
     // An error leaves the stream state as it was.
     try testing.expect(!d.in_stream);
 }
+
+fn optionValue(l: []const pgoutput.Option, name: []const u8) ?[]const u8 {
+    for (l) |o| if (std.mem.eql(u8, o.name, name)) return o.value.?;
+    return null;
+}
+
+test "Options.list: the lowest protocol version the options need, every option's value" {
+    var ol: pgoutput.Options.List = .{};
+    const p: []const []const u8 = &.{"p"};
+    const cases = [_]struct { o: pgoutput.Options, ver: []const u8 }{
+        .{ .o = .{ .publication_names = p }, .ver = "1" },
+        .{ .o = .{ .publication_names = p, .streaming = .on }, .ver = "2" },
+        .{ .o = .{ .publication_names = p, .streaming = .on, .two_phase = true }, .ver = "3" },
+        .{ .o = .{ .publication_names = p, .two_phase = true }, .ver = "3" },
+        .{ .o = .{ .publication_names = p, .streaming = .parallel }, .ver = "4" },
+        .{ .o = .{ .publication_names = p, .streaming = .parallel, .two_phase = true }, .ver = "4" },
+    };
+    for (cases) |c| try testing.expectEqualStrings(c.ver, optionValue(try c.o.list(&ol), "proto_version").?);
+    // Nothing asked: the version and the publications, nothing else.
+    const bare = try (pgoutput.Options{ .publication_names = p }).list(&ol);
+    try testing.expectEqual(@as(usize, 2), bare.len);
+    for ([_][]const u8{ "binary", "messages", "streaming", "two_phase", "origin" }) |n| try testing.expectEqual(@as(?[]const u8, null), optionValue(bare, n));
+    // The same list built again starts over.
+    try testing.expectEqual(@as(usize, 2), (try (pgoutput.Options{ .publication_names = p }).list(&ol)).len);
+    // Every option at once.
+    const all = try (pgoutput.Options{
+        .proto_version = 4,
+        .publication_names = &.{ "a", "b" },
+        .binary = true,
+        .messages = true,
+        .streaming = .parallel,
+        .two_phase = true,
+        .origin = .any,
+    }).list(&ol);
+    try testing.expectEqual(@as(usize, 7), all.len);
+    try testing.expectEqualStrings("4", optionValue(all, "proto_version").?);
+    try testing.expectEqualStrings("\"a\",\"b\"", optionValue(all, "publication_names").?);
+    try testing.expectEqualStrings("true", optionValue(all, "binary").?);
+    try testing.expectEqualStrings("true", optionValue(all, "messages").?);
+    try testing.expectEqualStrings("parallel", optionValue(all, "streaming").?);
+    try testing.expectEqualStrings("true", optionValue(all, "two_phase").?);
+    try testing.expectEqualStrings("any", optionValue(all, "origin").?);
+    const on = try (pgoutput.Options{ .proto_version = 3, .publication_names = p, .streaming = .on, .origin = .none }).list(&ol);
+    try testing.expectEqualStrings("on", optionValue(on, "streaming").?);
+    try testing.expectEqualStrings("none", optionValue(on, "origin").?);
+    try testing.expectEqualStrings("3", optionValue(on, "proto_version").?);
+    // Version 0 does not exist; a name with a NUL cannot be sent.
+    try testing.expectError(error.InvalidArgument, (pgoutput.Options{ .proto_version = 0, .publication_names = p }).list(&ol));
+    try testing.expectError(error.InvalidArgument, (pgoutput.Options{ .publication_names = &.{"a\x00b"} }).list(&ol));
+}
+
+test "Options.list: the publication list fits 4096 bytes quoted, one more is refused" {
+    var ol: pgoutput.Options.List = .{};
+    const a4096: [4096]u8 = @splat('a');
+    const fit = [_][]const u8{a4096[0..4094]};
+    const l = try (pgoutput.Options{ .publication_names = &fit }).list(&ol);
+    try testing.expectEqual(@as(usize, 4096), optionValue(l, "publication_names").?.len);
+    const over = [_][]const u8{a4096[0..4095]};
+    try testing.expectError(error.InvalidArgument, (pgoutput.Options{ .publication_names = &over }).list(&ol));
+    const over2 = [_][]const u8{ a4096[0..4093], "b" };
+    try testing.expectError(error.InvalidArgument, (pgoutput.Options{ .publication_names = &over2 }).list(&ol));
+    const q = [_][]const u8{ "a\"", a4096[0..4093] };
+    try testing.expectError(error.InvalidArgument, (pgoutput.Options{ .publication_names = &q }).list(&ol));
+}
+
+test "every field of every message is where the documentation puts it" {
+    var d: Decoder = .{};
+    var b: B = .{};
+    const co = (try d.decode(b.u8_('C').u8_(0).int(u64, 7).int(u64, 8).int(i64, -9).get())).commit;
+    try testing.expectEqual(@as(u8, 0), co.flags);
+    b = .{};
+    try testing.expectEqual(@as(u64, 5), (try d.decode(b.u8_('O').int(u64, 5).cstr("node_a").get())).origin.commit_lsn.toInt());
+    b = .{};
+    const ty = (try d.decode(b.u8_('Y').int(u32, 70000).cstr("public").cstr("mood").get())).type;
+    try testing.expectEqual(@as(u32, 70000), ty.oid);
+    try testing.expectEqualStrings("public", ty.namespace);
+    try testing.expectEqual(@as(?u32, null), ty.xid);
+    b = .{};
+    const m = (try d.decode(b.u8_('M').u8_(0).int(u64, 99).cstr("app").int(u32, 0).get())).message;
+    try testing.expectEqual(@as(u64, 99), m.lsn.toInt());
+    try testing.expect(!m.transactional);
+    b = .{};
+    try testing.expect(!(try d.decode(b.u8_('M').u8_(2).int(u64, 1).cstr("app").int(u32, 0).get())).message.transactional);
+    b = .{};
+    const sc = (try d.decode(b.u8_('c').int(u32, 900).u8_(0).int(u64, 10).int(u64, 11).int(i64, 12).get())).stream_commit;
+    try testing.expectEqual(@as(u8, 0), sc.flags);
+    try testing.expectEqual(@as(u64, 10), sc.commit_lsn.toInt());
+    try testing.expectEqual(@as(i64, 12), sc.commit_time);
+    b = .{};
+    const ab = (try d.decode(b.u8_('A').int(u32, 900).int(u32, 901).get())).stream_abort;
+    try testing.expectEqual(@as(u32, 900), ab.xid);
+    try testing.expectEqual(@as(u32, 901), ab.subxid);
+    b = .{};
+    const bp = (try d.decode(b.u8_('b').int(u64, 1).int(u64, 2).int(i64, 3).int(u32, 4).cstr("g").get())).begin_prepare;
+    try testing.expectEqual(@as(u64, 1), bp.prepare_lsn.toInt());
+    try testing.expectEqual(@as(u64, 2), bp.end_lsn.toInt());
+    try testing.expectEqual(@as(i64, 3), bp.prepare_time);
+    for ([_]u8{ 'P', 'p' }) |tag| {
+        b = .{};
+        const msg = try d.decode(b.u8_(tag).u8_(0).int(u64, 1).int(u64, 2).int(i64, 3).int(u32, 4).cstr("gid").get());
+        const pr = if (tag == 'P') msg.prepare else msg.stream_prepare;
+        try testing.expectEqual(@as(u8, 0), pr.flags);
+        try testing.expectEqual(@as(u64, 1), pr.prepare_lsn.toInt());
+        try testing.expectEqual(@as(u64, 2), pr.end_lsn.toInt());
+        try testing.expectEqual(@as(i64, 3), pr.prepare_time);
+        try testing.expectEqual(@as(u32, 4), pr.xid);
+        try testing.expectEqualStrings("gid", pr.gid);
+    }
+    b = .{};
+    const cp = (try d.decode(b.u8_('K').u8_(0).int(u64, 5).int(u64, 6).int(i64, 7).int(u32, 8).cstr("gid").get())).commit_prepared;
+    try testing.expectEqual(@as(u8, 0), cp.flags);
+    try testing.expectEqual(@as(u64, 6), cp.end_lsn.toInt());
+    try testing.expectEqual(@as(i64, 7), cp.commit_time);
+    try testing.expectEqual(@as(u32, 8), cp.xid);
+    try testing.expectEqualStrings("gid", cp.gid);
+    b = .{};
+    const rp = (try d.decode(b.u8_('r').u8_(0).int(u64, 5).int(u64, 6).int(i64, 7).int(i64, 8).int(u32, 9).cstr("gid").get())).rollback_prepared;
+    try testing.expectEqual(@as(u8, 0), rp.flags);
+    try testing.expectEqual(@as(u64, 5), rp.prepare_end_lsn.toInt());
+    try testing.expectEqual(@as(i64, 7), rp.prepare_time);
+    try testing.expectEqualStrings("gid", rp.gid);
+}
+
+test "tuples keep exactly their bytes; flag bits not defined are ignored; refusals" {
+    var d: Decoder = .{};
+    var b: B = .{};
+    const up = (try d.decode(b.u8_('U').int(u32, 1).u8_('K').int(i16, 1).text("old").u8_('N').int(i16, 1).text("new").get())).update;
+    try testing.expectEqualSlices(u8, "t\x00\x00\x00\x03old", up.old.?.raw);
+    try testing.expectEqualSlices(u8, "t\x00\x00\x00\x03new", up.new.raw);
+    // A column flag byte with only an undefined bit is not the key.
+    b = .{};
+    const rel = (try d.decode(b.u8_('R').int(u32, 7).cstr("s").cstr("t").u8_('d').int(i16, 1).u8_(2).cstr("c").int(u32, 23).int(i32, -1).get())).relation;
+    var cols = rel.columns();
+    try testing.expect(!cols.next().?.key);
+    // A negative column count in a Relation; a wrong tag before the new row.
+    b = .{};
+    try testing.expectError(error.MalformedMessage, d.decode(b.u8_('R').int(u32, 7).cstr("s").cstr("t").u8_('d').int(i16, -1).get()));
+    b = .{};
+    try testing.expectError(error.MalformedMessage, d.decode(b.u8_('U').int(u32, 1).u8_('X').int(i16, 0).get()));
+    b = .{};
+    try testing.expectError(error.MalformedMessage, d.decode(b.u8_('U').int(u32, 1).u8_('K').int(i16, 0).u8_('K').int(i16, 0).get()));
+    // Truncate: the relation list ends where the count says.
+    b = .{};
+    const tr = (try d.decode(b.u8_('T').int(u32, 1).u8_(0).int(u32, 10).get())).truncate;
+    try testing.expectEqual(@as(?u32, null), tr.relation(1));
+    try testing.expectEqual(@as(u32, 10), tr.relation(0).?);
+    // Stream Start's first-segment byte is compared with 1.
+    b = .{};
+    try testing.expect((try d.decode(b.u8_('S').int(u32, 9).u8_(1).get())).stream_start.first_segment);
+    _ = try d.decode("E");
+    b = .{};
+    try testing.expect(!(try d.decode(b.u8_('S').int(u32, 9).u8_(0xff).get())).stream_start.first_segment);
+}
+
+test "RelationCache: every field is copied, nothing leaks when an allocation fails" {
+    var d: Decoder = .{};
+    var b: B = .{};
+    _ = b.u8_('R').int(u32, 16384).cstr("public").cstr("t").u8_('f').int(i16, 2);
+    _ = b.u8_(1).cstr("id").int(u32, 23).int(i32, -1);
+    _ = b.u8_(0).cstr("name").int(u32, 1043).int(i32, 68);
+    const rel = (try d.decode(b.get())).relation;
+    {
+        var cache: pgoutput.RelationCache = .init(testing.allocator);
+        defer cache.deinit();
+        try cache.put(&rel);
+        @memset(&b.buf, 0xAA);
+        const e = cache.get(16384).?;
+        try testing.expectEqual(@as(u32, 16384), e.oid);
+        try testing.expectEqualStrings("public", e.namespace);
+        try testing.expectEqualStrings("t", e.name);
+        try testing.expectEqual(pgoutput.ReplicaIdentity.full, e.replica_identity);
+        try testing.expectEqualStrings("id", e.columns[0].name);
+        try testing.expectEqual(@as(?usize, 0), e.columnIndex("id"));
+        try testing.expectEqual(@as(?usize, null), e.columnIndex("nope"));
+    }
+    // (the message bytes were overwritten above: decode again for the sweep)
+    b = .{};
+    _ = b.u8_('R').int(u32, 16384).cstr("public").cstr("t").u8_('f').int(i16, 1);
+    _ = b.u8_(1).cstr("id").int(u32, 23).int(i32, -1);
+    const rel2 = (try d.decode(b.get())).relation;
+    var fail_index: usize = 0;
+    while (fail_index < 6) : (fail_index += 1) {
+        var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var cache: pgoutput.RelationCache = .init(fa.allocator());
+        defer cache.deinit();
+        cache.put(&rel2) catch |e| try testing.expectEqual(error.OutOfMemory, e);
+    }
+}
+
+test "Truncate: cascade and restart-identity are separate bits" {
+    var d: Decoder = .{};
+    var b: B = .{};
+    const only_cascade = (try d.decode(b.u8_('T').int(u32, 0).u8_(1).get())).truncate;
+    try testing.expect(only_cascade.cascade and !only_cascade.restart_identity);
+    b = .{};
+    const only_restart = (try d.decode(b.u8_('T').int(u32, 0).u8_(2).get())).truncate;
+    try testing.expect(!only_restart.cascade and only_restart.restart_identity);
+    b = .{};
+    const neither = (try d.decode(b.u8_('T').int(u32, 0).u8_(0).get())).truncate;
+    try testing.expect(!neither.cascade and !neither.restart_identity);
+}

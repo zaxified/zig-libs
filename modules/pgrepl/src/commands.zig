@@ -398,3 +398,7 @@ test "pgoutput.Options.list: versions gate streaming and two-phase" {
     try testing.expectEqualStrings("binary", l[2].name);
     try testing.expectEqualStrings("two_phase", l[3].name);
 }
+
+test {
+    _ = @import("commands_test.zig");
+}

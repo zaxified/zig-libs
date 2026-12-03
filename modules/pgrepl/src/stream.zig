@@ -214,3 +214,13 @@ test "server time: the 2000-01-01 epoch" {
     // 2026-12-03 00:00:00 UTC.
     try testing.expectEqual(@as(i64, 1_796_256_000_000_000), toUnixMicros(fromUnixMicros(1_796_256_000_000_000)));
 }
+
+test "server time: out-of-range values saturate, never wrap" {
+    try testing.expectEqual(std.math.maxInt(i64), toUnixMicros(std.math.maxInt(i64)));
+    try testing.expectEqual(std.math.minInt(i64), fromUnixMicros(std.math.minInt(i64)));
+}
+
+test "now: the real clock as a server time (between 2023 and 2096 in Unix microseconds)" {
+    const t = toUnixMicros(now(testing.io));
+    try testing.expect(t > 1_700_000_000_000_000 and t < 4_000_000_000_000_000);
+}
