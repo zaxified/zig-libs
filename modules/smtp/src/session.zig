@@ -77,8 +77,8 @@ pub const Credentials = struct {
     /// Preference order. The first mechanism the server also offers wins.
     /// `.xoauth2` and `.oauthbearer` are opt-in: list them (and set `token`).
     /// `.scram_sha_256` is opt-in too: list it and set `Options.scram_random`.
-    /// It needs a printable-ASCII `username` and `password` (no SASLprep:
-    /// anything else is `error.NonAsciiCredential`) and an empty `authzid`.
+    /// The `username` and `password` are SASLprep'd (RFC 4013; one it
+    /// refuses is `error.InvalidCredential`), and `authzid` must be empty.
     mechanisms: []const Mechanism = &.{ .plain, .login },
 };
 
@@ -2249,7 +2249,7 @@ test "SCRAM-SHA-256: the signature in the 235 additional data is verified too" {
     try testing.expect(s.authenticated);
 }
 
-test "SCRAM-SHA-256: rejected proof, bad iteration count, non-ASCII password" {
+test "SCRAM-SHA-256: rejected proof, bad iteration count, a password SASLprep refuses" {
     const gpa = testing.allocator;
     {
         var s: Session = .init(gpa, scramOpts("wrong"));
@@ -2270,11 +2270,11 @@ test "SCRAM-SHA-256: rejected proof, bad iteration count, non-ASCII password" {
         try testing.expectEqual(State.closed, s.state);
     }
     {
-        var s: Session = .init(gpa, scramOpts("p\xc3\xa9ncil"));
+        var s: Session = .init(gpa, scramOpts("pen\x07cil"));
         defer s.deinit();
         var sc: Script = .{ .gpa = gpa, .replies = &.{ "220 ready\r\n", scram_ehlo, "334 " ++ b64lit(scram_sf) ++ "\r\n" } };
         defer sc.deinit();
-        try testing.expectError(error.NonAsciiCredential, sc.run(&s));
+        try testing.expectError(error.InvalidCredential, sc.run(&s));
         try testing.expectEqual(State.closed, s.state);
     }
 }

@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-17 · mutation 2026-11-20 (819/846, 26 eq) · src 9da6e756e8ecf4d9
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget clean, SMTP_FUZZ `smtp-client`: a whole conversation — plain, STARTTLS + AUTH with TLS required, STARTTLS stripped, opportunistic without TLS — with one server reply damaged / dropped / re-coded / garbage / doubled; the per-parser harnesses are unchanged) · ct 2026-10-10 (ctgrind: AUTH PLAIN/LOGIN password; 312 -> 6 in-file after the b64ct + masked credential-check fix, the 6 = one validity verdict per call)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget clean, SMTP_FUZZ `smtp-client`: a whole conversation — plain, STARTTLS + AUTH with TLS required, STARTTLS stripped, opportunistic without TLS — with one server reply damaged / dropped / re-coded / garbage / doubled; the per-parser harnesses are unchanged) · ct 2026-10-10 (ctgrind: AUTH PLAIN/LOGIN password; 312 -> 6 in-file after the b64ct + masked credential-check fix, the 6 = one validity verdict per call; 2026-12-03 3 with the PLAIN message from `sasl`: SMTP's NUL/CR/LF verdict, `sasl`'s NUL verdict, LOGIN's)
 **Performance:** not measured
 
 **Known defects:** none recorded
@@ -148,10 +148,11 @@ XOAUTH2) so the server can send its final failure, and the JSON stays readable t
 `Credentials.mechanisms` and `Options.scram_random`: the client nonce must come from a CSPRNG, and
 without one the AUTH fails with `error.ScramNoRandomSource` before any byte is sent
 (`Options.scram_nonce` is a test seam that voids replay protection). No channel binding (`-PLUS` is
-not offered) and no SASLprep: a user name or password that is not printable ASCII is
-`error.NonAsciiCredential`, and a non-empty `authzid` is `error.InvalidCredential` (the GS2 header is
-`n,,`). The server's iteration count must lie in 4096..600000 (`error.ScramIterationsOutOfRange`)
-and the salt is bounded by `scram_max_salt_len`. The server signature is checked in constant time,
+not offered). The messages and the key derivation are `sasl`'s; the user name is SASLprep'd as a
+query string and the password as a stored string (RFC 5802 §2.2/§5.1, RFC 4013), and a credential
+SASLprep refuses is `error.InvalidCredential`, as is a non-empty `authzid` (the GS2 header is
+`n,,`). The server's iteration count must be a positive decimal without a leading zero in
+4096..600000 (`error.ScramIterationsOutOfRange`) and the salt is bounded by `scram_max_salt_len`. The server signature is checked in constant time,
 in either the final `334` or the `235` additional data; a wrong or missing one fails the AUTH
 (`error.ServerSignatureMismatch`).
 

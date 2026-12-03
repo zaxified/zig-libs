@@ -13,7 +13,8 @@
 //! server's messages are public, replayed from the PostgreSQL 19.0 sessions
 //! in `testdata/`:
 //!
-//!  * `scram` — `scram.Client` over the recorded SCRAM-SHA-256 exchange with
+//!  * `scram` — `scram.Client` (over `sasl.scram.Client` since 2026-12-03)
+//!    on the recorded SCRAM-SHA-256 exchange with
 //!    the password tainted: PBKDF2, the client and server keys, the proof
 //!    (declassified where it goes on the wire, before base64), then
 //!    `verifyServerFinal` against the server's real signature and a forged
@@ -102,7 +103,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 // The expected server signature: derived from the password,
                 // still tainted (the propagation witness; the proof above is
                 // declassified where it goes on the wire).
-                std.debug.print("ctgrind_result={x}\n", .{&c.server_signature});
+                std.debug.print("ctgrind_result={x}\n", .{c.inner.server_signature[0..32]});
                 const forged = "v=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
                 const verdict: u8 = if (c.verifyServerFinal(if (genuine) server_final else forged)) |_| 1 else |_| 0;
                 std.debug.print("ctgrind_result={x}\n", .{&[4]u8{ verdict, verdict, verdict ^ 1, verdict ^ 1 }});

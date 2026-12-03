@@ -29,37 +29,40 @@
 //! SCRAM-SHA-256 (RFC 5802, RFC 7677) is client side only, without channel
 //! binding (GS2 header `n,,`), see `ScramClient`.
 //!
+//! The mechanisms' messages are `sasl`'s; this file adds SMTP's framing
+//! (base64), its CR/LF refusal and the LOGIN challenge reading.
+//!
 //! Credentials are validated before they are encoded: a NUL byte inside a
 //! PLAIN credential would forge the field separators of RFC 4616, and a CR or
 //! LF anywhere would forge a whole SMTP command line.
 
 const std = @import("std");
-const burn = @import("burn.zig");
-
-/// Bytes zeroed below `ScramClient.clientFinal`: PBKDF2-HMAC-SHA-256 and the
-/// key derivation. Sized from `stackprobe_test.zig`.
-const scram_burn = 8 * 1024;
+const sasl = @import("sasl");
 const testing = std.testing;
+const Writer = std.Io.Writer;
 
 pub const AuthError = error{
     /// A NUL in a credential (would forge the RFC 4616 field separator) or a
-    /// CR/LF (would forge a command line).
+    /// CR/LF (would forge a command line); an empty PLAIN user name or
+    /// password; a SCRAM credential SASLprep refuses (RFC 4013 §2.3–2.5:
+    /// control characters, unassigned code points, a broken bidi rule) or
+    /// that is not UTF-8.
     InvalidCredential,
     /// The encoded response does not fit the caller's buffer.
     NoSpaceLeft,
-    /// The server sent a challenge that is not valid base64.
+    /// The server sent a challenge that is not valid base64, or a SCRAM
+    /// message that is not RFC 5802's shape.
     MalformedChallenge,
-    /// The server sent a challenge we do not understand for this mechanism.
+    /// The server sent a challenge we do not understand for this mechanism
+    /// (SCRAM: a nonce that does not extend ours, a mandatory extension, a
+    /// message out of order).
     UnexpectedChallenge,
-    /// SCRAM: a credential with an octet above 127. SASLprep (RFC 4013, the
-    /// RFC 5802 §2.2 normalisation) is NOT implemented; guessing at it would
-    /// derive a key the server does not, so the login is refused instead.
-    NonAsciiCredential,
     /// SCRAM: the server's iteration count is outside
     /// `scram_min_iterations..scram_max_iterations`.
     ScramIterationsOutOfRange,
-    /// SCRAM: the server's `v=` signature is wrong or absent. The server does
-    /// not know the password's verifier; the login must fail.
+    /// SCRAM: the server's `v=` signature is wrong or absent (or the server
+    /// answered `e=`). The server does not know the password's verifier; the
+    /// login must fail.
     ServerSignatureMismatch,
 };
 
@@ -76,6 +79,7 @@ pub const login_password_challenge = "UGFzc3dvcmQ6"; // "Password:"
 /// A credential must not hold NUL, CR or LF. Scanned without a branch per
 /// byte (the password is secret; ctgrind `smtp/auth`): each
 /// byte's match is a borrow-derived bit, ORed together and branched on once.
+/// `sasl` refuses the NUL; the CR/LF refusal is SMTP's own.
 fn checkCredential(s: []const u8) AuthError!void {
     var bad: u8 = 0;
     for (s) |c| bad |= isZero(c) | isZero(c ^ '\r') | isZero(c ^ '\n');
@@ -92,94 +96,50 @@ pub fn encodedLen(n: usize) usize {
     return b64.Encoder.calcSize(n);
 }
 
+/// The raw message `build` writes into `raw`, base64-encoded into `buf`;
+/// `raw` is wiped whatever happens (it holds the credential).
+fn encodeRaw(buf: []u8, raw: []u8, raw_len: usize, build: anytype, args: anytype) AuthError![]const u8 {
+    if (raw_len > raw.len or encodedLen(raw_len) > buf.len) return error.NoSpaceLeft;
+    defer std.crypto.secureZero(u8, raw[0..raw_len]);
+    var w: Writer = .fixed(raw[0..raw_len]);
+    @call(.auto, build, .{&w} ++ args) catch |e| return switch (e) {
+        error.InvalidCredential => error.InvalidCredential,
+        error.WriteFailed => error.NoSpaceLeft, // raw_len is exact: unreachable in practice
+        // The readers' errors, in the same error sets; writing never returns them.
+        else => unreachable,
+    };
+    std.debug.assert(w.end == raw_len);
+    return b64ct.encode(buf, raw[0..raw_len]);
+}
+
 /// RFC 4616 §2: `authzid NUL authcid NUL passwd`, base64-encoded. `authzid` is
 /// almost always empty (an empty authorization identity means "the identity in
-/// authcid").
+/// authcid"); `authcid` and `passwd` must not be.
 pub fn plainResponse(buf: []u8, authzid: []const u8, authcid: []const u8, passwd: []const u8) AuthError![]const u8 {
     try checkCredential(authzid);
     try checkCredential(authcid);
     try checkCredential(passwd);
-    const raw_len = authzid.len + 1 + authcid.len + 1 + passwd.len;
-    if (encodedLen(raw_len) > buf.len) return error.NoSpaceLeft;
-
     // The raw form is built in a stack buffer that is wiped afterwards: it
     // holds the plaintext password.
     var raw: [1024]u8 = undefined;
-    if (raw_len > raw.len) return error.NoSpaceLeft;
-    defer std.crypto.secureZero(u8, raw[0..raw_len]);
-    var i: usize = 0;
-    @memcpy(raw[i..][0..authzid.len], authzid);
-    i += authzid.len;
-    raw[i] = 0;
-    i += 1;
-    @memcpy(raw[i..][0..authcid.len], authcid);
-    i += authcid.len;
-    raw[i] = 0;
-    i += 1;
-    @memcpy(raw[i..][0..passwd.len], passwd);
-    i += passwd.len;
-    return b64ct.encode(buf, raw[0..i]);
-}
-
-/// 1 when the octet is not a legal bearer-token byte (VCHAR, 0x21..0x7e;
-/// RFC 6750 §2.1 b64token is a subset), without a branch: the token is secret.
-inline fn badTokenByte(c: u8) u8 {
-    const t: i16 = @as(i16, c) - 0x21;
-    const lo: u16 = @as(u16, @bitCast(t)) >> 15; // c < 0x21
-    const hi: u16 = @as(u16, @bitCast(@as(i16, 0x5d) - t)) >> 15; // c > 0x7e
-    return @intCast(lo | hi);
-}
-
-/// Token: non-empty and every byte 0x21..0x7e (so no space, no \x01 field
-/// separator, no control characters). One verdict per call.
-fn checkToken(token: []const u8) AuthError!void {
-    if (token.len == 0) return error.InvalidCredential;
-    var bad: u8 = 0;
-    for (token) |c| bad |= badTokenByte(c);
-    if (bad != 0) return error.InvalidCredential;
-}
-
-/// A user name inside an OAuth initial response: no NUL, CR, LF, and no \x01
-/// (the field separator, which would forge a whole `auth=` field).
-fn checkUser(s: []const u8) AuthError!void {
-    var bad: u8 = 0;
-    for (s) |c| bad |= isZero(c) | isZero(c ^ '\r') | isZero(c ^ '\n') | isZero(c ^ 1);
-    if (bad != 0) return error.InvalidCredential;
+    return encodeRaw(buf, &raw, sasl.plain.responseLen(authzid, authcid, passwd), sasl.plain.response, .{ authzid, authcid, passwd });
 }
 
 /// Raw (pre-base64) length of the XOAUTH2 initial response; the size of the
 /// `scratch` buffer `xoauth2Response` needs.
 pub fn xoauth2RawLen(user: []const u8, token: []const u8) usize {
-    return "user=".len + user.len + "\x01auth=Bearer ".len + token.len + 2;
+    return sasl.xoauth2.initialResponseLen(user, token);
 }
 
 /// XOAUTH2 initial response (Google/Microsoft format), base64:
 /// `user=<user>\x01auth=Bearer <token>\x01\x01`. `scratch` (at least
 /// `xoauth2RawLen` bytes) holds the plaintext and is wiped before return.
+/// The token must be VCHAR (0x21..0x7e), the user free of NUL, CR, LF and
+/// `\x01`.
 pub fn xoauth2Response(buf: []u8, scratch: []u8, user: []const u8, token: []const u8) AuthError![]const u8 {
-    try checkUser(user);
-    try checkToken(token);
-    const raw_len = xoauth2RawLen(user, token);
-    if (raw_len > scratch.len or encodedLen(raw_len) > buf.len) return error.NoSpaceLeft;
-    const raw = scratch[0..raw_len];
-    defer std.crypto.secureZero(u8, raw);
-    var w: RawWriter = .{ .out = raw };
-    w.put("user=");
-    w.put(user);
-    w.put("\x01auth=Bearer ");
-    w.put(token);
-    w.put("\x01\x01");
-    return b64ct.encode(buf, raw);
+    try checkCredential(user);
+    return encodeRaw(buf, scratch, xoauth2RawLen(user, token), sasl.xoauth2.initialResponse, .{ user, token });
 }
-
-const RawWriter = struct {
-    out: []u8,
-    i: usize = 0,
-    fn put(self: *RawWriter, s: []const u8) void {
-        @memcpy(self.out[self.i..][0..s.len], s);
-        self.i += s.len;
-    }
-};
 
 /// RFC 5801 §4 GS2 name escaping inside `a=`: ',' is `=2C`, '=' is `=3D`.
 fn gs2EscapedLen(s: []const u8) usize {
@@ -199,26 +159,12 @@ pub fn oauthbearerRawLen(user: []const u8, token: []const u8) usize {
 /// `n,a=<user>,` (`n,,` for an empty user) then
 /// `\x01auth=Bearer <token>\x01\x01`. `scratch` as for `xoauth2Response`.
 pub fn oauthbearerResponse(buf: []u8, scratch: []u8, user: []const u8, token: []const u8) AuthError![]const u8 {
-    try checkUser(user);
-    try checkToken(token);
-    const raw_len = oauthbearerRawLen(user, token);
-    if (raw_len > scratch.len or encodedLen(raw_len) > buf.len) return error.NoSpaceLeft;
-    const raw = scratch[0..raw_len];
-    defer std.crypto.secureZero(u8, raw);
-    var w: RawWriter = .{ .out = raw };
-    w.put("n,");
-    if (user.len != 0) {
-        w.put("a=");
-        for (user) |c| switch (c) {
-            ',' => w.put("=2C"),
-            '=' => w.put("=3D"),
-            else => w.put(&.{c}),
-        };
-    }
-    w.put(",\x01auth=Bearer ");
-    w.put(token);
-    w.put("\x01\x01");
-    return b64ct.encode(buf, raw);
+    try checkCredential(user);
+    return encodeRaw(buf, scratch, oauthbearerRawLen(user, token), oauthbearerBuild, .{ user, token });
+}
+
+fn oauthbearerBuild(w: *Writer, user: []const u8, token: []const u8) (sasl.oauth.Error || Writer.Error)!void {
+    return sasl.oauthbearer.initialResponse(w, .{ .authzid = user, .token = token });
 }
 
 /// The client's answer to an OAUTHBEARER error challenge (RFC 7628 §3.2.3):
@@ -268,9 +214,6 @@ fn asciiContains(hay: []const u8, needle: []const u8) bool {
 
 // ── SCRAM-SHA-256 ──────────────────────────────────────────────────────────
 
-const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
-const Sha256 = std.crypto.hash.sha2.Sha256;
-
 /// RFC 7677 §4 / RFC 5802 §5.1 want a minimum of 4096; a server asking for less
 /// is weakening the verifier and is refused.
 pub const scram_min_iterations: u32 = 4096;
@@ -280,32 +223,42 @@ pub const scram_min_iterations: u32 = 4096;
 /// 4096 that most SMTP servers use (Cyrus/Dovecot 4096..10000).
 pub const scram_max_iterations: u32 = 600_000;
 /// Longest decoded salt accepted.
-pub const scram_max_salt_len: usize = 256;
+pub const scram_max_salt_len: usize = sasl.scram.max_salt_len;
 
-/// Plain-ASCII check for a SCRAM credential, one verdict per call (no branch
-/// per byte: the password is secret). Non-ASCII octets are
-/// `error.NonAsciiCredential` (no SASLprep); ASCII controls are refused
-/// because SASLprep prohibits them (RFC 4013 §2.3) and they would otherwise be
-/// silently kept.
-fn checkScramCredential(s: []const u8) AuthError!void {
-    var non_ascii: u8 = 0;
-    var ctl: u8 = 0;
-    for (s) |c| {
-        non_ascii |= c >> 7;
-        // c < 0x20: 16-bit borrow of c - 0x20, bit 15; c == 0x7f via isZero.
-        const lt: u16 = (@as(u16, c) -% 0x20) >> 15;
-        ctl |= @as(u8, @intCast(lt)) | isZero(c ^ 0x7f);
-    }
-    if (non_ascii != 0) return error.NonAsciiCredential;
-    if (ctl != 0) return error.InvalidCredential;
+const scram_limits: sasl.scram.Limits = .{
+    .min_iterations = scram_min_iterations,
+    .max_iterations = scram_max_iterations,
+};
+
+fn scramError(e: sasl.scram.Error) AuthError {
+    return switch (e) {
+        error.MalformedMessage => error.MalformedChallenge,
+        error.IterationCountRefused => error.ScramIterationsOutOfRange,
+        error.ServerRejected, error.ServerSignatureMismatch => error.ServerSignatureMismatch,
+        error.InvalidArgument => error.InvalidCredential,
+        error.NoSpaceLeft => error.NoSpaceLeft,
+        // A nonce that is not ours, `m=`, a call out of order; the rest are
+        // the server side's and never come from the client.
+        error.NonceMismatch,
+        error.ExtensionsNotSupported,
+        error.InvalidState,
+        error.ChannelBindingMismatch,
+        error.UnsupportedChannelBindingType,
+        error.ChannelBindingDowngrade,
+        => error.UnexpectedChallenge,
+    };
 }
 
-fn validNonceByte(c: u8) bool {
-    return c >= 0x21 and c <= 0x7e and c != ',';
+fn saslprepError(e: sasl.saslprep.Error) (AuthError || std.mem.Allocator.Error) {
+    return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidUtf8, error.Prohibited, error.Unassigned, error.TooLarge => error.InvalidCredential,
+    };
 }
 
-/// Client side of SCRAM-SHA-256 (RFC 5802, RFC 7677), no channel binding, no
-/// authorization identity (GS2 header `n,,`; base64 `biws`).
+/// Client side of SCRAM-SHA-256 (RFC 5802, RFC 7677) over `sasl.scram`, no
+/// channel binding, no authorization identity (GS2 header `n,,`; base64
+/// `biws`).
 ///
 ///     var sc = try ScramClient.init(gpa, user, nonce);
 ///     defer sc.deinit();
@@ -313,67 +266,46 @@ fn validNonceByte(c: u8) bool {
 ///     const final = try sc.clientFinal(&buf2, server_first, password);
 ///     try sc.verifyServerFinal(server_final);                // MUST be checked
 ///
-/// Not implemented, and refused with an error rather than guessed at: SASLprep
-/// of non-ASCII credentials (`error.NonAsciiCredential`), channel binding
-/// (SCRAM-SHA-256-PLUS), an authorization identity. The password is never
-/// copied; SaltedPassword, ClientKey, StoredKey, ClientSignature and the proof
-/// are wiped before `clientFinal` returns (std's PBKDF2 internals are not ours
-/// to wipe). The server signature is compared in constant time.
+/// The user name is SASLprep'd as a query string and the password as a
+/// stored string (RFC 5802 §2.2 / §5.1, RFC 4013); a credential SASLprep
+/// refuses is `error.InvalidCredential`. Printable ASCII is its own
+/// SASLprep and is judged in constant time; the characters of a non-ASCII
+/// password are not hidden from a timing observer on the same machine. The
+/// prepared password and every derived key are wiped, and the derivation
+/// runs under `sasl`'s dead-stack burn. The server signature is compared in
+/// constant time.
 pub const ScramClient = struct {
     gpa: std.mem.Allocator,
-    /// `n=<escaped user>,r=<client nonce>` (client-first-message-bare), owned.
-    first_bare: []u8,
-    /// The client nonce is the last `nonce_len` octets of `first_bare`.
-    nonce_len: usize,
-    /// Expected `v=` value, set by `clientFinal`.
-    server_sig: [Sha256.digest_length]u8 = @splat(0),
-    have_sig: bool = false,
+    inner: sasl.scram.Client,
 
     /// `nonce` must be non-empty printable ASCII without ',' (RFC 5802 §5.1);
     /// the caller supplies the randomness (see `Options.scram_random`).
     pub fn init(gpa: std.mem.Allocator, username: []const u8, nonce: []const u8) (AuthError || std.mem.Allocator.Error)!ScramClient {
-        try checkScramCredential(username);
-        if (nonce.len == 0) return error.InvalidCredential;
-        for (nonce) |c| if (!validNonceByte(c)) return error.InvalidCredential;
-        var n: usize = "n=".len + ",r=".len + nonce.len;
-        for (username) |c| n += if (c == ',' or c == '=') @as(usize, 3) else 1;
-        const fb = try gpa.alloc(u8, n);
-        var w: RawWriter = .{ .out = fb };
-        w.put("n=");
-        for (username) |c| switch (c) {
-            ',' => w.put("=2C"),
-            '=' => w.put("=3D"),
-            else => w.put(&.{c}),
-        };
-        w.put(",r=");
-        w.put(nonce);
-        return .{ .gpa = gpa, .first_bare = fb, .nonce_len = nonce.len };
+        const user = sasl.saslprep.prepare(gpa, username, .query) catch |e| return saslprepError(e);
+        defer gpa.free(user);
+        const inner = sasl.scram.Client.init(.{ .hash = .sha256, .user = user, .nonce = nonce }) catch |e| return scramError(e);
+        return .{ .gpa = gpa, .inner = inner };
     }
 
     pub fn deinit(self: *ScramClient) void {
-        std.crypto.secureZero(u8, &self.server_sig);
-        self.gpa.free(self.first_bare);
+        self.inner.deinit();
         self.* = undefined;
     }
 
     /// Raw length of `clientFirst`.
     pub fn clientFirstLen(self: *const ScramClient) usize {
-        return "n,,".len + self.first_bare.len;
+        return "n,,".len + self.inner.clientFirstBare().len;
     }
 
     /// client-first-message: `n,,n=<user>,r=<nonce>` (raw, before base64).
     pub fn clientFirst(self: *const ScramClient, out: []u8) AuthError![]const u8 {
-        const n = self.clientFirstLen();
-        if (n > out.len) return error.NoSpaceLeft;
-        @memcpy(out[0..3], "n,,");
-        @memcpy(out[3..n], self.first_bare);
-        return out[0..n];
+        return self.inner.clientFirst(out) catch |e| scramError(e);
     }
 
     /// Raw length of `clientFinal`'s output for a server-first with a combined
     /// nonce of `combined_nonce_len` octets.
     pub fn clientFinalLen(combined_nonce_len: usize) usize {
-        return "c=biws,r=".len + combined_nonce_len + ",p=".len + b64.Encoder.calcSize(Sha256.digest_length);
+        return "c=biws,r=".len + combined_nonce_len + ",p=".len + b64.Encoder.calcSize(32);
     }
 
     /// Parse the server-first-message, derive the keys and write the
@@ -381,110 +313,24 @@ pub const ScramClient = struct {
     /// a nonce that does not extend ours, a malformed message, a salt that is
     /// not base64 or longer than `scram_max_salt_len`, and an iteration count
     /// outside `scram_min_iterations..scram_max_iterations` — all before any
-    /// key derivation.
-    ///
-    /// The derivation (PBKDF2 over the password, the client/server keys, std's
-    /// HMAC frames) runs one frame down and is zeroed after it (`scram_burn`).
-    pub fn clientFinal(self: *ScramClient, out: []u8, server_first: []const u8, password: []const u8) AuthError![]const u8 {
-        return burn.run(scram_burn, AuthError![]const u8, clientFinalBody, .{ self, out, server_first, password });
-    }
-
-    fn clientFinalBody(self: *ScramClient, out: []u8, server_first: []const u8, password: []const u8) AuthError![]const u8 {
-        try checkScramCredential(password);
-        var it = std.mem.splitScalar(u8, server_first, ',');
-        const r_attr = it.next() orelse return error.UnexpectedChallenge;
-        const s_attr = it.next() orelse return error.UnexpectedChallenge;
-        const i_attr = it.next() orelse return error.UnexpectedChallenge;
-        // A leading `m=` is a mandatory extension we do not know (RFC 5802 §5.1).
-        if (!std.mem.startsWith(u8, r_attr, "r=") or !std.mem.startsWith(u8, s_attr, "s=") or
-            !std.mem.startsWith(u8, i_attr, "i=")) return error.UnexpectedChallenge;
-        const nonce = r_attr[2..];
-        const my_nonce = self.first_bare[self.first_bare.len - self.nonce_len ..];
-        if (nonce.len <= self.nonce_len or !std.mem.startsWith(u8, nonce, my_nonce)) return error.UnexpectedChallenge;
-        for (nonce) |c| if (!validNonceByte(c)) return error.UnexpectedChallenge;
-
-        const iter_txt = i_attr[2..];
-        if (iter_txt.len == 0 or iter_txt.len > 10) return error.UnexpectedChallenge;
-        for (iter_txt) |c| if (c < '0' or c > '9') return error.UnexpectedChallenge;
-        const iters = std.fmt.parseInt(u32, iter_txt, 10) catch return error.ScramIterationsOutOfRange;
-        if (iters < scram_min_iterations or iters > scram_max_iterations) return error.ScramIterationsOutOfRange;
-
-        var salt_buf: [scram_max_salt_len]u8 = undefined;
-        const salt_txt = s_attr[2..];
-        const salt_n = b64.Decoder.calcSizeForSlice(salt_txt) catch return error.MalformedChallenge;
-        if (salt_n == 0 or salt_n > salt_buf.len) return error.MalformedChallenge;
-        b64.Decoder.decode(salt_buf[0..salt_n], salt_txt) catch return error.MalformedChallenge;
-        const salt = salt_buf[0..salt_n];
-
-        if (clientFinalLen(nonce.len) > out.len) return error.NoSpaceLeft;
-
-        var salted: [32]u8 = undefined;
-        var client_key: [32]u8 = undefined;
-        var stored_key: [32]u8 = undefined;
-        var client_sig: [32]u8 = undefined;
-        var proof: [32]u8 = undefined;
-        var server_key: [32]u8 = undefined;
-        defer {
-            std.crypto.secureZero(u8, &salted);
-            std.crypto.secureZero(u8, &client_key);
-            std.crypto.secureZero(u8, &stored_key);
-            std.crypto.secureZero(u8, &client_sig);
-            std.crypto.secureZero(u8, &proof);
-            std.crypto.secureZero(u8, &server_key);
-        }
-        // Only reachable errors: WeakParameters (iters >= 4096, no) and
-        // OutputTooLong (32 bytes, no).
-        std.crypto.pwhash.pbkdf2(&salted, password, salt, iters, HmacSha256) catch return error.UnexpectedChallenge;
-        HmacSha256.create(&client_key, "Client Key", &salted);
-        Sha256.hash(&client_key, &stored_key, .{});
-        HmacSha256.create(&server_key, "Server Key", &salted);
-
-        // AuthMessage = client-first-bare "," server-first "," client-final-without-proof
-        const without_proof_len = "c=biws,r=".len + nonce.len;
-        var w: RawWriter = .{ .out = out };
-        w.put("c=biws,r=");
-        w.put(nonce);
-        const cfwp = out[0..without_proof_len];
-
-        var mac = HmacSha256.init(&stored_key);
-        mac.update(self.first_bare);
-        mac.update(",");
-        mac.update(server_first);
-        mac.update(",");
-        mac.update(cfwp);
-        mac.final(&client_sig);
-        for (&proof, client_key, client_sig) |*p, a, b_| p.* = a ^ b_;
-
-        var smac = HmacSha256.init(&server_key);
-        smac.update(self.first_bare);
-        smac.update(",");
-        smac.update(server_first);
-        smac.update(",");
-        smac.update(cfwp);
-        smac.final(&self.server_sig);
-        self.have_sig = true;
-
-        w.put(",p=");
-        var enc: [44]u8 = undefined;
-        w.put(b64ct.encode(&enc, &proof));
-        return out[0..w.i];
+    /// key derivation. One call per exchange: after a failure the exchange is
+    /// over.
+    pub fn clientFinal(self: *ScramClient, out: []u8, server_first: []const u8, password: []const u8) (AuthError || std.mem.Allocator.Error)![]const u8 {
+        const pw = sasl.saslprep.prepare(self.gpa, password, .stored) catch |e| return saslprepError(e);
+        defer sasl.saslprep.free(self.gpa, pw);
+        return self.inner.clientFinal(server_first, pw, scram_limits, out) catch |e| scramError(e);
     }
 
     /// Check the server-final-message. Anything but a correct `v=` is an error;
     /// the comparison is constant time. `server_final` may carry trailing
-    /// `,extension` attributes (ignored).
-    pub fn verifyServerFinal(self: *const ScramClient, server_final: []const u8) AuthError!void {
-        if (!self.have_sig) return error.UnexpectedChallenge;
-        // `e=` is the server's error attribute (RFC 5802 §7): a failure.
-        if (!std.mem.startsWith(u8, server_final, "v=")) return error.ServerSignatureMismatch;
-        const rest = server_final[2..];
-        const end = std.mem.findScalar(u8, rest, ',') orelse rest.len;
-        const txt = rest[0..end];
-        const sig_n = b64.Decoder.calcSizeForSlice(txt) catch return error.MalformedChallenge;
-        if (sig_n != Sha256.digest_length) return error.ServerSignatureMismatch;
-        var got: [Sha256.digest_length]u8 = undefined;
-        b64.Decoder.decode(&got, txt) catch return error.MalformedChallenge;
-        if (!std.crypto.timing_safe.eql([Sha256.digest_length]u8, got, self.server_sig)) return error.ServerSignatureMismatch;
+    /// `,extension` attributes (ignored). Once per exchange.
+    pub fn verifyServerFinal(self: *ScramClient, server_final: []const u8) AuthError!void {
+        return self.inner.verifyServerFinal(server_final) catch |e| scramError(e);
+    }
+
+    /// Whether `verifyServerFinal` accepted the server's signature.
+    pub fn verified(self: *const ScramClient) bool {
+        return self.inner.verified();
     }
 };
 
@@ -502,28 +348,51 @@ test "SCRAM-SHA-256: RFC 7677 §3 exchange, byte for byte" {
     try testing.expectEqualStrings("n,,n=user,r=rOprNGfwEbeRWgbNEkqO", try sc.clientFirst(&buf));
     const fin = try sc.clientFinal(&buf, rfc7677_server_first, "pencil");
     try testing.expectEqualStrings(rfc7677_client_final, fin);
+    try testing.expect(!sc.verified());
     try sc.verifyServerFinal(rfc7677_server_final);
+    try testing.expect(sc.verified());
     // trailing extension attributes are ignored
-    try sc.verifyServerFinal(rfc7677_server_final ++ ",x=1");
+    var sc2 = try afterFinal("pencil");
+    defer sc2.deinit();
+    try sc2.verifyServerFinal(rfc7677_server_final ++ ",x=1");
+}
+
+/// A client that has sent its client-final for the RFC 7677 exchange.
+fn afterFinal(password: []const u8) !ScramClient {
+    var sc = try ScramClient.init(testing.allocator, "user", rfc7677_nonce);
+    errdefer sc.deinit();
+    var buf: [256]u8 = undefined;
+    _ = try sc.clientFinal(&buf, rfc7677_server_first, password);
+    return sc;
 }
 
 test "SCRAM-SHA-256: a wrong or missing server signature fails" {
-    var sc = try ScramClient.init(testing.allocator, "user", rfc7677_nonce);
-    defer sc.deinit();
-    var buf: [256]u8 = undefined;
-    // before clientFinal there is nothing to compare with
-    try testing.expectError(error.UnexpectedChallenge, sc.verifyServerFinal(rfc7677_server_final));
-    _ = try sc.clientFinal(&buf, rfc7677_server_first, "pencil");
-    // one flipped character, a short signature, an error attribute, garbage
-    try testing.expectError(error.ServerSignatureMismatch, sc.verifyServerFinal("v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95H4="));
-    try testing.expectError(error.ServerSignatureMismatch, sc.verifyServerFinal("v=AAAA"));
-    try testing.expectError(error.ServerSignatureMismatch, sc.verifyServerFinal("e=invalid-proof"));
-    try testing.expectError(error.ServerSignatureMismatch, sc.verifyServerFinal(""));
-    try testing.expectError(error.MalformedChallenge, sc.verifyServerFinal("v=!!!"));
+    {
+        // before clientFinal there is nothing to compare with
+        var sc = try ScramClient.init(testing.allocator, "user", rfc7677_nonce);
+        defer sc.deinit();
+        try testing.expectError(error.UnexpectedChallenge, sc.verifyServerFinal(rfc7677_server_final));
+    }
+    // one flipped character, an error attribute, an empty answer: a mismatch;
+    // a short signature or one that is not base64: malformed
+    const cases = [_]struct { sf: []const u8, err: AuthError }{
+        .{ .sf = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95H4=", .err = error.ServerSignatureMismatch },
+        .{ .sf = "e=invalid-proof", .err = error.ServerSignatureMismatch },
+        .{ .sf = "", .err = error.MalformedChallenge },
+        .{ .sf = "v=AAAA", .err = error.MalformedChallenge },
+        .{ .sf = "v=!!!", .err = error.MalformedChallenge },
+    };
+    for (cases) |c| {
+        var sc = try afterFinal("pencil");
+        defer sc.deinit();
+        try testing.expectError(c.err, sc.verifyServerFinal(c.sf));
+        try testing.expect(!sc.verified());
+        // the exchange is over: even the right signature is refused now
+        try testing.expectError(error.UnexpectedChallenge, sc.verifyServerFinal(rfc7677_server_final));
+    }
     // the wrong password derives a different signature too
-    var sc2 = try ScramClient.init(testing.allocator, "user", rfc7677_nonce);
+    var sc2 = try afterFinal("wrong");
     defer sc2.deinit();
-    _ = try sc2.clientFinal(&buf, rfc7677_server_first, "wrong");
     try testing.expectError(error.ServerSignatureMismatch, sc2.verifyServerFinal(rfc7677_server_final));
 }
 
@@ -533,19 +402,21 @@ test "SCRAM-SHA-256: server-first is validated before any key is derived" {
         // nonce that does not extend ours, and one that merely equals ours
         .{ .sf = "r=XXXXXXXXXXXXXXXXXXXXserver,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", .err = error.UnexpectedChallenge },
         .{ .sf = "r=rOprNGfwEbeRWgbNEkqO,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", .err = error.UnexpectedChallenge },
-        // missing / reordered attributes, a mandatory extension
-        .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==", .err = error.UnexpectedChallenge },
-        .{ .sf = "s=W22ZaJ0SNY7soEsUEjb6gQ==,r=rOprNGfwEbeRWgbNEkqOx,i=4096", .err = error.UnexpectedChallenge },
+        // a mandatory extension; missing / reordered attributes
         .{ .sf = "m=ext,r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", .err = error.UnexpectedChallenge },
-        .{ .sf = "", .err = error.UnexpectedChallenge },
-        // iteration count: both bounds, one past each, junk, overflow
+        .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==", .err = error.MalformedChallenge },
+        .{ .sf = "s=W22ZaJ0SNY7soEsUEjb6gQ==,r=rOprNGfwEbeRWgbNEkqOx,i=4096", .err = error.MalformedChallenge },
+        .{ .sf = "", .err = error.MalformedChallenge },
+        // iteration count: one past each bound, overflow
         .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4095", .err = error.ScramIterationsOutOfRange },
-        .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0", .err = error.ScramIterationsOutOfRange },
         .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=600001", .err = error.ScramIterationsOutOfRange },
-        .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=99999999999", .err = error.UnexpectedChallenge },
-        .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096x", .err = error.UnexpectedChallenge },
-        .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=-4096", .err = error.UnexpectedChallenge },
-        .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=", .err = error.UnexpectedChallenge },
+        .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=99999999999", .err = error.ScramIterationsOutOfRange },
+        // not a posit-number (RFC 5802 §7): zero, a leading zero, junk, a sign, empty
+        .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0", .err = error.MalformedChallenge },
+        .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0000004096", .err = error.MalformedChallenge },
+        .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096x", .err = error.MalformedChallenge },
+        .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=-4096", .err = error.MalformedChallenge },
+        .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=", .err = error.MalformedChallenge },
         // salt: not base64, empty
         .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=!!!!,i=4096", .err = error.MalformedChallenge },
         .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=,i=4096", .err = error.MalformedChallenge },
@@ -554,26 +425,52 @@ test "SCRAM-SHA-256: server-first is validated before any key is derived" {
         var sc = try ScramClient.init(testing.allocator, "user", rfc7677_nonce);
         defer sc.deinit();
         try testing.expectError(c.err, sc.clientFinal(&buf, c.sf, "pencil"));
-        try testing.expect(!sc.have_sig);
+        // nothing to verify against: the exchange is over
+        try testing.expectError(error.UnexpectedChallenge, sc.verifyServerFinal(rfc7677_server_final));
     }
-    // the accepted edges: 4096 and 600000 pass the checks (600000 is not run
-    // here: PBKDF2 at that count would only slow the test down)
     var sc = try ScramClient.init(testing.allocator, "user", rfc7677_nonce);
     defer sc.deinit();
     var tiny: [10]u8 = undefined;
     try testing.expectError(error.NoSpaceLeft, sc.clientFinal(&tiny, rfc7677_server_first, "pencil"));
 }
 
-test "SCRAM-SHA-256: no SASLprep, so non-ASCII and control octets are refused" {
+test "SCRAM-SHA-256: SASLprep, so an equivalent password derives the same proof" {
     var buf: [256]u8 = undefined;
-    try testing.expectError(error.NonAsciiCredential, ScramClient.init(testing.allocator, "us\xc3\xa9r", rfc7677_nonce));
-    var sc = try ScramClient.init(testing.allocator, "user", rfc7677_nonce);
-    defer sc.deinit();
-    try testing.expectError(error.NonAsciiCredential, sc.clientFinal(&buf, rfc7677_server_first, "p\xc3\xa9ncil"));
-    try testing.expectError(error.InvalidCredential, sc.clientFinal(&buf, rfc7677_server_first, "pen\x00cil"));
-    try testing.expectError(error.InvalidCredential, sc.clientFinal(&buf, rfc7677_server_first, "pen\ncil"));
-    try testing.expectError(error.InvalidCredential, sc.clientFinal(&buf, rfc7677_server_first, "pen\x7fcil"));
-    try testing.expect(!sc.have_sig);
+    var want: [256]u8 = undefined;
+    // RFC 4013: U+2168 ROMAN NUMERAL NINE is "IX" after NFKC, and a SOFT
+    // HYPHEN maps to nothing.
+    var sc0 = try ScramClient.init(testing.allocator, "user", rfc7677_nonce);
+    defer sc0.deinit();
+    const w = try sc0.clientFinal(&want, rfc7677_server_first, "pencil IX");
+    for ([_][]const u8{ "pencil \u{2168}", "pen\u{00AD}cil I\u{00AD}X" }) |pw| {
+        var sc = try ScramClient.init(testing.allocator, "user", rfc7677_nonce);
+        defer sc.deinit();
+        try testing.expectEqualStrings(w, try sc.clientFinal(&buf, rfc7677_server_first, pw));
+    }
+    // a non-ASCII password SASLprep keeps is used as it is
+    var sc1 = try ScramClient.init(testing.allocator, "user", rfc7677_nonce);
+    defer sc1.deinit();
+    _ = try sc1.clientFinal(&buf, rfc7677_server_first, "p\u{00e9}ncil");
+    // the user name is prepared too (as a query string), then escaped
+    var u = try ScramClient.init(testing.allocator, "us\u{00AD}er\u{2168}", rfc7677_nonce);
+    defer u.deinit();
+    try testing.expectEqualStrings("n,,n=userIX,r=rOprNGfwEbeRWgbNEkqO", try u.clientFirst(&buf));
+}
+
+test "SCRAM-SHA-256: credentials SASLprep refuses, bad nonces, escaping" {
+    var buf: [256]u8 = undefined;
+    // control characters (prohibited output), an unassigned code point in the
+    // password (a stored string), the bidi rule, not UTF-8
+    for ([_][]const u8{ "pen\x00cil", "pen\ncil", "pen\x7fcil", "x\u{0221}", "\u{0627}1", "p\xffncil" }) |pw| {
+        var sc = try ScramClient.init(testing.allocator, "user", rfc7677_nonce);
+        defer sc.deinit();
+        try testing.expectError(error.InvalidCredential, sc.clientFinal(&buf, rfc7677_server_first, pw));
+    }
+    try testing.expectError(error.InvalidCredential, ScramClient.init(testing.allocator, "us\x07er", rfc7677_nonce));
+    try testing.expectError(error.InvalidCredential, ScramClient.init(testing.allocator, "us\xc3er", rfc7677_nonce));
+    // an unassigned code point is allowed in the user name (a query string)
+    var q = try ScramClient.init(testing.allocator, "x\u{0221}", rfc7677_nonce);
+    q.deinit();
     // bad nonces and a name that needs RFC 5802 escaping
     try testing.expectError(error.InvalidCredential, ScramClient.init(testing.allocator, "u", ""));
     try testing.expectError(error.InvalidCredential, ScramClient.init(testing.allocator, "u", "a,b"));
@@ -583,6 +480,9 @@ test "SCRAM-SHA-256: no SASLprep, so non-ASCII and control octets are refused" {
     try testing.expectEqualStrings("n,,n=a=2Cb=3Dc,r=nonce", try esc.clientFirst(&buf));
     var small: [4]u8 = undefined;
     try testing.expectError(error.NoSpaceLeft, esc.clientFirst(&small));
+    // allocation failures are reported, never a half-prepared credential
+    var fa: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, ScramClient.init(fa.allocator(), "user", rfc7677_nonce));
 }
 
 test "RFC 4616 §4 worked example" {
@@ -843,12 +743,6 @@ test "SCRAM-SHA-256: exact-fit buffers, wide counts, nonce and salt edges are ac
     var sc1 = try ScramClient.init(testing.allocator, "user", rfc7677_nonce);
     defer sc1.deinit();
     try testing.expectEqualStrings(rfc7677_client_final, try sc1.clientFinal(buf[0..rfc7677_client_final.len], rfc7677_server_first, "pencil"));
-
-    // a 10-digit iteration count (leading zeros) is accepted; the proof covers the text as sent
-    var sc2 = try ScramClient.init(testing.allocator, "user", rfc7677_nonce);
-    defer sc2.deinit();
-    const fin2 = try sc2.clientFinal(&buf, "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0000004096", "pencil");
-    try testing.expect(std.mem.startsWith(u8, fin2, "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,p="));
 
     // the first and the last printable nonce octets ('!' and '~') are legal
     var sc3 = try ScramClient.init(testing.allocator, "user", rfc7677_nonce);

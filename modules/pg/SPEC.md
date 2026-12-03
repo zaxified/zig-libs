@@ -174,13 +174,16 @@ ReadyForQuery. It is fed decoded messages and writes its answers to the caller's
   refuses a server that skips authentication altogether (libpq's `require_auth` semantics).
 - Like libpq, it requests protocol 3.0 unless told otherwise and accepts a downgrade within
   `min_protocol`.
-- SCRAM-SHA-256 runs through `scram.zig`:
+- SCRAM-SHA-256 runs through `scram.zig`, PostgreSQL's policy over the `sasl` module's
+  client (since 2026-12-03; the messages, key derivation and binding data are `sasl.scram`'s):
   - the nonce comes from `std.Io.randomSecure`;
   - the user name is empty, as libpq sends it (PostgreSQL takes the startup user);
   - the server's nonce must extend ours;
   - the salt must decode;
-  - unknown mandatory extensions are refused;
-  - the iteration count is capped;
+  - unknown mandatory extensions are refused, and any attribute after the defined ones (libpq's
+    "garbage at end");
+  - the iteration count is a positive decimal without a leading zero (RFC 5802 `posit-number`;
+    libpq reads it with `strtol` and so also takes `0001`) and capped;
   - the server signature is compared in constant time;
   - AuthenticationOk counts only after the server signature verified, so a server that skips
     SASLFinal is refused;
@@ -194,8 +197,9 @@ ReadyForQuery. It is fed decoded messages and writes its answers to the caller's
   - `channel_binding=require` needs TLS and -PLUS, answers no other method, and accepts
     AuthenticationOk only after a bound exchange.
   - The binding data is the server certificate hashed with its signature algorithm's hash, with
-    SHA-256 for MD5 and SHA-1 (`scram.tlsServerEndPoint`). For Ed25519, Ed448 and RSASSA-PSS
-    there is no single hash, so -PLUS fails there (`ChannelBindingUnavailable`).
+    SHA-256 for MD5 and SHA-1 (`scram.tlsServerEndPoint`); RSASSA-PSS takes the hash of its
+    parameters (RFC 4055 §3.1). For Ed25519 and Ed448 there is no single hash, so -PLUS fails
+    there (`ChannelBindingUnavailable`).
   - The certificate is read with a bounded TLV walk: std's `der.Element.parse` indexes past
     the end of a short input, which a test found.
 - GSS/SSPI authentication goes through the caller's provider (`Config.gss`, `gss.zig`); without
@@ -697,8 +701,9 @@ there (0x00030002 for 3.2). `newest_version` holds that number, and the replay t
   and without a cap a hostile server makes the client do any amount of PBKDF2 work (a mutant
   without the cap hangs the test on 4,294,967,295 iterations). Pinned by "hostile or malformed
   server-first messages are refused before any PBKDF2 work".
-- **SCRAM message sizes:** nonce ≤ 64 characters, client-first-bare ≤ 512 bytes, server-first ≤
-  1024 bytes, salt ≤ 128 bytes; over them is refused (fixed buffers, no allocation).
+- **SCRAM message sizes:** nonce ≤ 128 characters, client-first-bare ≤ 1024 bytes, server
+  messages ≤ 4096 bytes, salt ≤ 256 bytes (`sasl.scram`'s; before 2026-12-03 64, 512, 1024 and
+  128); over them is refused (fixed buffers, no allocation).
 - **Startup messages:** before AuthenticationOk an authentication request or
   NegotiateProtocolVersion of at most 2000 bytes and an ErrorResponse of at most 30000 (libpq's
   limits); after it, 64 KiB. A longer one is refused from its header. Pinned by "refusals that
@@ -1293,7 +1298,7 @@ the whole connect with libpq's text in `Diagnostic.message`; elsewhere than Linu
 is a mapped one on the host, so the two sides would not see the same user.
 
 **SASLprep (2026-12-02, P2.7b).** SCRAM passwords are prepared as PostgreSQL prepares them,
-on the server and in libpq (`scram.preparePassword` over `unitext.stringprep` and NFKC): the
+on the server and in libpq (`scram.preparePassword`, `sasl.saslprep`'s `.postgresql` profile): the
 mapping, then the checks on the mapped string (prohibited output, code points unassigned in
 Unicode 3.2, the bidi rule), then NFKC; where it fails — not UTF-8, nothing left after the
 mapping, a check refuses — the password as given, as libpq falls back. Both the SASL exchange

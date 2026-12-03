@@ -33,8 +33,8 @@ builds `multipart/mixed` and `multipart/alternative` trees with attachments.
   server's JSON error is `Session.authErrorJson()` / `Client.authErrorJson()`.
 - **SCRAM-SHA-256** (RFC 5802/7677), opt-in: `Credentials{ .mechanisms = &.{.scram_sha_256,
   .plain} }` plus `Options.scram_random` (a CSPRNG for the client nonce). Client side, no
-  channel binding, ASCII user name and password only (no SASLprep: otherwise
-  `error.NonAsciiCredential`), the server's iteration count must be 4096..600000, and a
+  channel binding, user name and password SASLprep'd (RFC 4013, through `sasl`), the
+  server's iteration count must be 4096..600000, and a
   wrong or missing server signature fails the AUTH (constant-time compare). Pure pieces in
   `auth.ScramClient`.
 - **BDAT / CHUNKING (RFC 3030),** opt-in: `Options{ .bdat = true, .bdat_chunk = 65536 }`.

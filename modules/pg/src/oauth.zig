@@ -13,11 +13,11 @@
 //! same host is connected to again with `auth=Bearer <token>`.
 
 const std = @import("std");
+const sasl = @import("sasl");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
-pub const mechanism = "OAUTHBEARER";
-const kvsep = "\x01";
+pub const mechanism = sasl.oauthbearer.name;
 
 pub const Error = error{
     /// The server asked for OAuth and `oauth_issuer` / `oauth_client_id`
@@ -41,6 +41,9 @@ pub const Error = error{
     OAuthNoToken,
     /// SASLFinal, or more data after an error: OAUTHBEARER has none.
     OAuthUnexpectedData,
+    /// The hook's token is empty or holds a byte outside VCHAR (it could
+    /// forge the message's `\x01` separators).
+    OAuthTokenInvalid,
 };
 
 /// What the token hook is asked.
@@ -144,107 +147,27 @@ pub const Session = struct {
 };
 
 /// The client's initial response: `n,,\x01auth=Bearer <token>\x01\x01`, or
-/// with an empty `auth=` to ask for discovery.
-pub fn initialResponse(w: *Writer, token: ?[]const u8) Writer.Error!void {
-    try w.writeAll("n,," ++ kvsep ++ "auth=");
-    if (token) |t| {
-        try w.writeAll("Bearer ");
-        try w.writeAll(t);
-    }
-    try w.writeAll(kvsep ++ kvsep);
+/// with an empty `auth=` to ask for discovery (`sasl.oauthbearer`).
+pub fn initialResponse(w: *Writer, token: ?[]const u8) (Error || Writer.Error)!void {
+    sasl.oauthbearer.initialResponse(w, .{ .token = token }) catch |e| return switch (e) {
+        error.InvalidCredential => error.OAuthTokenInvalid,
+        error.WriteFailed => error.WriteFailed,
+        error.MalformedMessage, error.InvalidErrorResult => unreachable,
+    };
 }
 
 /// The answer to the server's error result (RFC 7628 §3.2.3).
-pub const error_reply = kvsep;
+pub const error_reply = sasl.oauthbearer.error_ack;
 
-pub const ErrorResult = struct {
-    status: ?[]u8 = null,
-    scope: ?[]u8 = null,
-    discovery_uri: ?[]u8 = null,
+pub const ErrorResult = sasl.oauthbearer.ErrorResult;
 
-    pub fn deinit(r: *ErrorResult, gpa: Allocator) void {
-        for ([_]?[]u8{ r.status, r.scope, r.discovery_uri }) |p| if (p) |x| gpa.free(x);
-    }
-};
-
-/// The deepest nesting accepted in an error result.
-const max_nesting = 8;
-
-/// The error result's three fields (strings, at the top level, once each;
-/// anything else ignored), as libpq reads it.
+/// The error result's three fields, as libpq reads it (`sasl.oauthbearer`).
 pub fn parseErrorResult(gpa: Allocator, msg: []const u8) (Error || Allocator.Error)!ErrorResult {
-    if (std.mem.indexOfScalar(u8, msg, 0) != null) return error.OAuthErrorResultInvalid;
-    if (!std.unicode.utf8ValidateSlice(msg)) return error.OAuthErrorResultInvalid;
-    var scanner: std.json.Scanner = .initCompleteInput(gpa, msg);
-    defer scanner.deinit();
-    var r: ErrorResult = .{};
-    errdefer r.deinit(gpa);
-    // Per open container: an object (expecting a key next, or a value) or
-    // an array.
-    const Frame = struct { object: bool, want_key: bool };
-    var stack: [max_nesting]Frame = undefined;
-    var depth: usize = 0;
-    var target: ?*?[]u8 = null;
-    var seen_top = false;
-    while (true) {
-        const tok = scanner.nextAlloc(gpa, .alloc_always) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.OAuthErrorResultInvalid,
-        };
-        defer switch (tok) {
-            .allocated_string, .allocated_number => |x| gpa.free(x),
-            else => {},
-        };
-        // A value completes in its parent object: a key comes next.
-        const is_value_start = switch (tok) {
-            .object_begin, .array_begin, .allocated_string, .allocated_number, .true, .false, .null => true,
-            else => false,
-        };
-        if (depth == 0 and tok != .end_of_document) {
-            if (seen_top or tok != .object_begin) return error.OAuthErrorResultInvalid;
-        }
-        if (is_value_start and depth > 0 and stack[depth - 1].object and stack[depth - 1].want_key) {
-            // A key (the scanner only gives a string here).
-            const key = tok.allocated_string;
-            stack[depth - 1].want_key = false;
-            if (depth == 1) {
-                if (std.mem.eql(u8, key, "status")) target = &r.status else if (std.mem.eql(u8, key, "scope")) target = &r.scope else if (std.mem.eql(u8, key, "openid-configuration")) target = &r.discovery_uri;
-            }
-            continue;
-        }
-        switch (tok) {
-            .end_of_document => break,
-            .object_begin, .array_begin => {
-                if (target != null) return error.OAuthErrorResultInvalid;
-                if (depth == max_nesting) return error.OAuthErrorResultInvalid;
-                stack[depth] = .{ .object = tok == .object_begin, .want_key = true };
-                depth += 1;
-                seen_top = true;
-            },
-            .object_end, .array_end => {
-                depth -= 1;
-                if (depth > 0 and stack[depth - 1].object) stack[depth - 1].want_key = true;
-            },
-            .allocated_string => |str| {
-                if (target) |t| {
-                    if (t.* != null) return error.OAuthErrorResultInvalid; // a duplicate
-                    t.* = try gpa.dupe(u8, str);
-                    target = null;
-                }
-                if (stack[depth - 1].object) stack[depth - 1].want_key = true;
-            },
-            .allocated_number => {
-                if (target != null) return error.OAuthErrorResultInvalid;
-                if (stack[depth - 1].object) stack[depth - 1].want_key = true;
-            },
-            .true, .false, .null => {
-                if (target != null) return error.OAuthErrorResultInvalid;
-                if (stack[depth - 1].object) stack[depth - 1].want_key = true;
-            },
-            else => return error.OAuthErrorResultInvalid,
-        }
-    }
-    return r;
+    return sasl.oauthbearer.parseErrorResult(gpa, msg) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidErrorResult => error.OAuthErrorResultInvalid,
+        error.InvalidCredential, error.MalformedMessage => unreachable,
+    };
 }
 
 /// The issuer identifier of a discovery document's URI (RFC 8414 §3.1;

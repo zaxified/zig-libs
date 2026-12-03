@@ -438,7 +438,10 @@ pub const Startup = struct {
             std.crypto.secureZero(u8, aw.writer.buffer);
             aw.deinit();
         }
-        oauth.initialResponse(&aw.writer, sess.token) catch return error.OutOfMemory;
+        oauth.initialResponse(&aw.writer, sess.token) catch |e| return switch (e) {
+            error.WriteFailed => error.OutOfMemory,
+            else => |x| x,
+        };
         try wire.writeSaslInitialResponse(w, oauth.mechanism, aw.written());
         s.oauth_step = if (sess.token != null) .bearer_sent else .discovery_sent;
         s.state = .authenticating;
