@@ -1544,9 +1544,8 @@ is gone from here.
 4. ~~libpq's built-in OAuth device flow~~: the sibling module `oauthdevice` (2026-12-02), over
    `http`, answers `Config.oauth_token` (its README has the adapter); kept out of `pg` so that
    `pg` carries no HTTP client, as libpq keeps its flow in `libpq-oauth`.
-5. **Logical replication decoding** (XLogData, keepalives, standby status updates, pgoutput)
-   over the CopyBoth this module has: Npgsql and pglogrepl offer it, libpq does not. Medium;
-   possibly a module of its own.
+5. ~~Logical replication decoding~~: the sibling module `pgrepl` (2026-12-03) over `copyBoth`,
+   with `CopyBoth.poll` for its bounded waits between status updates.
 6. **The fastest in the field measured:** foreign bench sides for pgx and tokio-postgres
    (asyncpg's codecs too), so `**Performance:**` can name a fastest. Medium.
 

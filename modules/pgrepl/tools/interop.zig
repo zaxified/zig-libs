@@ -20,6 +20,19 @@
 //!     transcript below, written from the workload's meaning (not captured).
 //!     Every Begin's final LSN must equal its Commit's, every Begin's xid the
 //!     transaction's `pg_current_xact_id()`.
+//!   - **Base backup.** BASE_BACKUP with progress, a fast checkpoint, a
+//!     SHA256 manifest and a rate limit: one `base.tar` that ends as a tar
+//!     ends, progress increasing, the manifest naming the start LSN; with
+//!     `target = blackhole` only the archive announced and progress; an
+//!     incremental backup after UPLOAD_MANIFEST of the first one's manifest
+//!     (`summarize_wal = on`); an unknown compression refused.
+//!   - **Timeline history.** A second cluster in the container, started as
+//!     a standby and promoted: TIMELINE_HISTORY 2 equals its
+//!     `pg_wal/00000002.history`; timeline 1 has none.
+//!   - **Typed values.** Every column value of every insert and update
+//!     decodes with its column's type (`typed`).
+//!   - **Bounded waits.** `CopyBoth.poll` runs out on an idle physical
+//!     stream, which then still delivers new WAL.
 //!   - **Status updates.** The flush position sent in a standby status update
 //!     must become the slot's `confirmed_flush_lsn`; on a physical stream,
 //!     `pg_stat_replication.flush_lsn`, and a hot standby feedback's xmin its
@@ -247,6 +260,15 @@ pub fn main(init: std.process.Init) !u8 {
         bad += check(sys.xlog_pos != .invalid, "IDENTIFY_SYSTEM xlogpos", .{});
     }
     for (setup_sql) |sql| _ = try exec(c, sql);
+    // `Lsn`'s text is the server's `pg_lsn` output.
+    for ([_]u64{ 0, 0x10, 0x2000028, 0x16_B374D848, 1 << 32, std.math.maxInt(u64) }) |v| {
+        var q: [96]u8 = undefined;
+        const l = Lsn.fromInt(v);
+        const t = try one(gpa, c, try std.fmt.bufPrint(&q, "SELECT pg_lsn '{f}'", .{l}));
+        defer gpa.free(t);
+        var mine: [Lsn.max_text_len]u8 = undefined;
+        bad += check(std.mem.eql(u8, t, try std.fmt.bufPrint(&mine, "{f}", .{l})), "pg_lsn output {s} = Lsn {f}", .{ t, l });
+    }
 
     // Two logical slots over the same WAL, one physical one.
     var slot_points: [2]Lsn = undefined;
@@ -272,6 +294,8 @@ pub fn main(init: std.process.Init) !u8 {
         bad += check(info.physical and info.restart_lsn != null and info.restart_lsn.? == try Lsn.parse(restart), "READ_REPLICATION_SLOT restart_lsn = {s}", .{restart});
         bad += check(try pgrepl.readReplicationSlot(prc, "no_such_slot") == null, "READ_REPLICATION_SLOT of a missing slot", .{});
         bad += try physicalStep(gpa, io, c, prc);
+        std.debug.print("interop-pgrepl: step base backup\n", .{});
+        bad += try backupStep(gpa, c, prc);
         try pgrepl.dropReplicationSlot(prc, "s_phys", false);
         const left = try one(gpa, c, "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 's_phys'");
         defer gpa.free(left);
@@ -303,6 +327,9 @@ pub fn main(init: std.process.Init) !u8 {
         defer src.close();
         bad += try decodeStep(gpa, io, c, src, s.slot, slot_points[i], s.streaming, xids.items, &recorder);
     }
+
+    std.debug.print("interop-pgrepl: step timeline history\n", .{});
+    bad += try timelineStep(gpa, io, env, &server);
 
     if (capture) {
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = record_file, .data = rec.written() });
@@ -352,6 +379,7 @@ fn decodeStep(
     var last_end: Lsn = .invalid;
     var keepalives: usize = 0;
     var live: enum { before, begun, aborted } = .before;
+    var typed_n: usize = 0;
     loop: while (try cb.next()) |raw| {
         switch (try pgrepl.stream.parse(raw)) {
             .keepalive => |k| {
@@ -408,10 +436,12 @@ fn decodeStep(
                         }
                         try w.print("insert {s}", .{e.name});
                         try tuple(w, ins.new);
+                        bad += typedCheck(gpa, e, ins.new, &typed_n);
                         try w.writeAll("\n");
                     },
                     .update => |u| {
                         try w.print("update {s}", .{rels.get(u.relation).?.name});
+                        bad += typedCheck(gpa, rels.get(u.relation).?, u.new, &typed_n);
                         if (u.old) |o| {
                             try w.writeAll(if (u.old_kind.? == .key) " key" else " full");
                             try tuple(w, o);
@@ -511,6 +541,7 @@ fn decodeStep(
         try io.sleep(.fromMilliseconds(50), .awake);
     }
     bad += check(seen == last_end, "{s}: confirmed_flush_lsn {f} = flush sent {f}", .{ slot, seen, last_end });
+    bad += check(typed_n > 20, "{s}: typed values decoded ({d})", .{ slot, typed_n });
     _ = try cb.finish();
     std.debug.print("interop-pgrepl: {s}: {d} keepalives\n", .{ slot, keepalives });
     return bad;
@@ -532,6 +563,23 @@ fn physicalStep(gpa: std.mem.Allocator, io: std.Io, c: *pg.conn.Conn, prc: *pg.c
         },
         .keepalive => {},
     };
+    // A bounded wait that runs out leaves the stream going: what the server
+    // sends after it still arrives.
+    var idle = false;
+    for (0..1000) |_| {
+        if (!try cb.poll(.fromMilliseconds(300))) {
+            idle = true;
+            break;
+        }
+        _ = try cb.next();
+    }
+    bad += check(idle, "physical: poll ran out on an idle stream", .{});
+    _ = try exec(c, "CREATE TABLE wal_maker2 (x int)");
+    bad += check(try cb.poll(.fromSeconds(10)), "physical: poll sees WAL after running out", .{});
+    switch (try pgrepl.stream.parse((try cb.next()).?)) {
+        .xlog_data => |x| end = x.wal_start.add(x.data.len),
+        .keepalive => {},
+    }
     const xmin_text = try one(gpa, c, "SELECT pg_current_xact_id()::text::bigint - 1");
     defer gpa.free(xmin_text);
     const xmin: u32 = @truncate(try std.fmt.parseInt(u64, xmin_text, 10));
@@ -567,6 +615,164 @@ fn physicalStep(gpa: std.mem.Allocator, io: std.Io, c: *pg.conn.Conn, prc: *pg.c
     bad += check(flush_ok, "physical: pg_stat_replication.flush_lsn = {f}", .{end});
     bad += check(xmin_ok, "physical: hot standby feedback xmin {d} held", .{xmin});
     _ = try cb.finish();
+    return bad;
+}
+
+/// Every value of `t` decodes with its column's type (`typed`); an int4
+/// column reads as an i64 too.
+fn typedCheck(gpa: std.mem.Allocator, e: *const pgoutput.RelationCache.Entry, t: pgoutput.Tuple, n: *usize) usize {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bad: usize = 0;
+    var it = t.values();
+    var i: usize = 0;
+    while (it.next()) |v| : (i += 1) {
+        const col = e.columns[i];
+        const d = pgrepl.typed.decode(a, null, col.type_oid, v) catch |err| {
+            std.debug.print("FAIL: typed {s}.{s} (type {d}): {t}\n", .{ e.name, col.name, col.type_oid, err });
+            bad += 1;
+            continue;
+        };
+        n.* += 1;
+        if (col.type_oid == 23 and d == .value) {
+            const x = pgrepl.typed.scan(i64, a, null, col.type_oid, v) catch 0;
+            bad += check(x == d.value.int4, "typed scan of {s}.{s}", .{ e.name, col.name });
+        }
+    }
+    return bad;
+}
+
+fn backupStep(gpa: std.mem.Allocator, c: *pg.conn.Conn, prc: *pg.conn.Conn) !usize {
+    var bad: usize = 0;
+    const sys = try pgrepl.identifySystem(prc);
+    var manifest: std.ArrayList(u8) = .empty;
+    defer manifest.deinit(gpa);
+    {
+        var b = pgrepl.baseBackup(prc, .{ .label = "pgrepl's", .progress = true, .checkpoint = .fast, .manifest = .yes, .manifest_checksums = "SHA256", .max_rate = 1048576, .wait = false }) catch |e| {
+            std.debug.print("FAIL: BASE_BACKUP: {t} {s}\n", .{ e, pg.libpq.errorMessage(prc) });
+            return bad + 1;
+        };
+        defer b.deinit();
+        bad += check(b.start.timeline == sys.timeline, "BASE_BACKUP start timeline", .{});
+        bad += check(b.tablespaces.len == 1 and b.tablespaces[0].oid == null and b.tablespaces[0].location == null, "BASE_BACKUP: the main directory only", .{});
+        bad += check(b.tablespaces.len == 1 and b.tablespaces[0].size_kb != null and b.tablespaces[0].size_kb.? > 0, "BASE_BACKUP: its size with PROGRESS", .{});
+        var archives: usize = 0;
+        var tar_bytes: u64 = 0;
+        var in_manifest = false;
+        var progress: u64 = 0;
+        var progress_ok = true;
+        var tail: [1024]u8 = @splat(0xff);
+        while (try b.next()) |m| switch (m) {
+            .archive => |a| {
+                archives += 1;
+                bad += check(std.mem.eql(u8, a.name, "base.tar") and a.tablespace.len == 0, "BASE_BACKUP archive base.tar ({s})", .{a.name});
+            },
+            .manifest => in_manifest = true,
+            .data => |d| if (in_manifest) try manifest.appendSlice(gpa, d) else {
+                tar_bytes += d.len;
+                // The last 1024 bytes: a tar's end is two zero blocks.
+                if (d.len >= tail.len) @memcpy(&tail, d[d.len - tail.len ..]) else {
+                    std.mem.copyForwards(u8, &tail, tail[d.len..]);
+                    @memcpy(tail[tail.len - d.len ..], d);
+                }
+            },
+            .progress => |p| {
+                progress_ok = progress_ok and p >= progress;
+                progress = p;
+            },
+        };
+        bad += check(archives == 1, "BASE_BACKUP: one archive ({d})", .{archives});
+        bad += check(tar_bytes > 0 and tar_bytes % 512 == 0 and std.mem.allEqual(u8, &tail, 0), "BASE_BACKUP: a whole tar ({d} bytes)", .{tar_bytes});
+        bad += check(progress_ok and progress > 0, "BASE_BACKUP: progress increasing ({d})", .{progress});
+        bad += check(b.end != null and b.end.?.lsn.toInt() >= b.start.lsn.toInt(), "BASE_BACKUP: end after start", .{});
+        // The manifest names the backup's WAL range.
+        var sb: [64]u8 = undefined;
+        const start_text = try std.fmt.bufPrint(&sb, "\"Start-LSN\": \"{f}\"", .{b.start.lsn});
+        bad += check(std.mem.indexOf(u8, manifest.items, "\"PostgreSQL-Backup-Manifest-Version\"") != null and
+            std.mem.indexOf(u8, manifest.items, start_text) != null and
+            std.mem.indexOf(u8, manifest.items, "\"Checksum-Algorithm\": \"SHA256\"") != null, "BASE_BACKUP: the manifest ({d} bytes) names {s}", .{ manifest.items.len, start_text });
+        const label = try one(gpa, c, "SELECT count(*) FROM pg_stat_progress_basebackup");
+        defer gpa.free(label);
+        bad += check(std.mem.eql(u8, label, "0"), "BASE_BACKUP: over on the server", .{});
+    }
+    {
+        // Incremental against the first backup's manifest: the server
+        // takes the manifest and sends a backup whose own manifest is
+        // another (needs `summarize_wal`).
+        try pgrepl.uploadManifest(prc, manifest.items);
+        var b = pgrepl.baseBackup(prc, .{ .incremental = true, .checkpoint = .fast, .manifest = .yes }) catch |e| {
+            std.debug.print("FAIL: BASE_BACKUP INCREMENTAL: {t} {s}\n", .{ e, pg.libpq.errorMessage(prc) });
+            return bad + 1;
+        };
+        defer b.deinit();
+        var incremental_files = false;
+        var in_manifest = false;
+        var m2: std.ArrayList(u8) = .empty;
+        defer m2.deinit(gpa);
+        while (try b.next()) |m| switch (m) {
+            .manifest => in_manifest = true,
+            .data => |d| if (in_manifest) try m2.appendSlice(gpa, d) else {
+                // A tar header naming an incremental file (`INCREMENTAL.`).
+                if (std.mem.indexOf(u8, d, "INCREMENTAL.") != null) incremental_files = true;
+            },
+            else => {},
+        };
+        bad += check(incremental_files, "BASE_BACKUP INCREMENTAL: incremental files in the archive", .{});
+        bad += check(m2.items.len > 0 and !std.mem.eql(u8, m2.items, manifest.items), "BASE_BACKUP INCREMENTAL: its own manifest", .{});
+    }
+    {
+        // Elsewhere than the client: the archives announced, progress
+        // reported, no data (observed, PostgreSQL 19.0).
+        var b = try pgrepl.baseBackup(prc, .{ .target = "blackhole", .checkpoint = .fast, .progress = true });
+        defer b.deinit();
+        var archives: usize = 0;
+        while (try b.next()) |m| switch (m) {
+            .archive => archives += 1,
+            .progress => {},
+            else => bad += check(false, "BASE_BACKUP blackhole: {t}", .{m}),
+        };
+        bad += check(archives == 1, "BASE_BACKUP blackhole: one archive announced ({d})", .{archives});
+        bad += check(b.end != null, "BASE_BACKUP blackhole: end", .{});
+    }
+    // A refusal: its text, the connection usable.
+    bad += check(if (pgrepl.baseBackup(prc, .{ .compression = "no-such-method" })) |_| false else |e| e == error.ServerError, "BASE_BACKUP with an unknown compression refused", .{});
+    bad += check(std.mem.indexOf(u8, pg.libpq.errorMessage(prc), "no-such-method") != null, "BASE_BACKUP refusal text: {s}", .{pg.libpq.errorMessage(prc)});
+    _ = try pgrepl.identifySystem(prc);
+    return bad;
+}
+
+/// A second cluster in the container, started as a standby and promoted:
+/// timeline 2, with its history file.
+fn timelineStep(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, server: *const Server) !usize {
+    var bad: usize = 0;
+    const port = try Server.freePort(io);
+    var sh: [512]u8 = undefined;
+    const script = try std.fmt.bufPrint(&sh,
+        \\set -e
+        \\initdb -D /tmp/s2 -A trust >/dev/null 2>&1
+        \\touch /tmp/s2/standby.signal
+        \\pg_ctl -D /tmp/s2 -o "-c listen_addresses=127.0.0.1 -c port={d}" -w -l /tmp/s2.log start >/dev/null
+        \\psql -h 127.0.0.1 -p {d} -U postgres -Atc "SELECT pg_promote()"
+    , .{ port, port });
+    gpa.free(try run(gpa, io, env, &.{ "podman", "exec", "-u", "postgres", server.id, "sh", "-c", script }));
+    const prc = try connect(gpa, io, port, "replication=true");
+    defer prc.close();
+    const sys = try pgrepl.identifySystem(prc);
+    bad += check(sys.timeline == 2, "promoted cluster on timeline 2 ({d})", .{sys.timeline});
+    var h = try pgrepl.timelineHistory(prc, 2);
+    defer h.deinit();
+    bad += check(std.mem.eql(u8, h.name.slice(), "00000002.history"), "TIMELINE_HISTORY name {s}", .{h.name.slice()});
+    const file = try run(gpa, io, env, &.{ "podman", "exec", "-u", "postgres", server.id, "cat", "/tmp/s2/pg_wal/00000002.history" });
+    defer gpa.free(file);
+    bad += check(std.mem.eql(u8, h.content, file), "TIMELINE_HISTORY content = the file ({d} / {d} bytes)", .{ h.content.len, file.len });
+    var it = h.entries();
+    const e1 = (try it.next()) orelse return bad + check(false, "TIMELINE_HISTORY: no entry", .{});
+    bad += check(e1.timeline == 1 and e1.switchpoint != .invalid and e1.switchpoint.toInt() <= sys.xlog_pos.toInt(), "TIMELINE_HISTORY entry: 1 ended at {f}", .{e1.switchpoint});
+    bad += check(try it.next() == null, "TIMELINE_HISTORY: one entry", .{});
+    // The first timeline has no history file.
+    bad += check(if (pgrepl.timelineHistory(prc, 1)) |_| false else |e| e == error.ServerError, "TIMELINE_HISTORY 1 refused", .{});
+    _ = try pgrepl.identifySystem(prc);
     return bad;
 }
 
@@ -663,7 +869,7 @@ const Server = struct {
             "podman",                         "run",                             "-d",                           "--rm",                     "--network",         "host",
             "-e",                             "POSTGRES_HOST_AUTH_METHOD=trust", "-e",                           "POSTGRES_PASSWORD=unused", image,               "-c",
             "listen_addresses=127.0.0.1",     "-c",                              port_set,                       "-c",                       "wal_level=logical", "-c",
-            "logical_decoding_work_mem=64kB", "-c",                              "max_prepared_transactions=10",
+            "logical_decoding_work_mem=64kB", "-c",                              "max_prepared_transactions=10", "-c",                       "summarize_wal=on",
         });
         defer gpa.free(raw_id);
         const id = try gpa.dupe(u8, std.mem.trim(u8, raw_id, " \n"));

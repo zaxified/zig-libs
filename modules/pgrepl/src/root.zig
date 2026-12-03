@@ -28,20 +28,22 @@
 const std = @import("std");
 
 pub const meta = .{
-    .doc = "PostgreSQL streaming replication over `pg`: replication slots and START_REPLICATION, XLogData/keepalive/standby status messages, and the pgoutput logical decoding format (protocol 1–4, streaming and two-phase); pglogrepl's shape",
+    .doc = "PostgreSQL streaming replication over `pg`: replication slots, START_REPLICATION, TIMELINE_HISTORY and BASE_BACKUP, XLogData/keepalive/standby status messages, and the pgoutput logical decoding format (protocol 1–4, streaming and two-phase); pglogrepl's shape",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
     .role = .client,
     .concurrency = .reentrant,
     .model_after = "pglogrepl (Go) for the API; PostgreSQL 19.0's documented replication protocol and pgoutput message formats, checked live against the server",
-    .deps = .{"pg"}, // pg: the replication connection, its simple queries and the COPY BOTH stream
+    .deps = .{ "pg", "pgtypes" }, // pg: the replication connection, its simple queries and the COPY streams; pgtypes: column values as typed values
 };
 
 pub const Lsn = @import("lsn.zig").Lsn;
 pub const stream = @import("stream.zig");
 pub const pgoutput = @import("pgoutput.zig");
 pub const commands = @import("commands.zig");
+/// Column values as typed values, through `pgtypes`.
+pub const typed = @import("typed.zig");
 
 pub const identifySystem = commands.identifySystem;
 pub const createReplicationSlot = commands.createReplicationSlot;
@@ -49,12 +51,16 @@ pub const dropReplicationSlot = commands.dropReplicationSlot;
 pub const readReplicationSlot = commands.readReplicationSlot;
 pub const alterReplicationSlot = commands.alterReplicationSlot;
 pub const startReplication = commands.startReplication;
+pub const timelineHistory = commands.timelineHistory;
+pub const baseBackup = commands.baseBackup;
+pub const uploadManifest = commands.uploadManifest;
 
 test {
     _ = @import("lsn.zig");
     _ = stream;
     _ = pgoutput;
     _ = commands;
+    _ = typed;
     _ = @import("pgoutput_test.zig");
     _ = @import("replay_test.zig");
     _ = @import("fuzz_test.zig");

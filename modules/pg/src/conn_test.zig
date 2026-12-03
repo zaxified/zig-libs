@@ -4020,3 +4020,41 @@ test "accessors: what the connection was made with (PQdb, PQuser, PQhost, PQport
         f.finish();
     }
 }
+
+test "CopyBoth.poll: false when the time passes first, the stream going on; true once a message is here" {
+    var threaded = startThreaded();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    const script = [_]Step{
+        .startup,                                                                        .{ .send = trust_ok },
+        .{ .read = 'Q' },                                                                .{ .send = msg('W', "\x01\x00\x00") ++ msg('d', "one") },
+        .{ .read = 'd' },                                                                .{ .sleep = 400 },
+        .{ .send = msg('d', "two") },                                                    .{ .read = 'c' },
+        .{ .send = msg('c', "") ++ msg('C', "START_REPLICATION\x00") ++ msg('Z', "I") },
+    };
+    try f.start(io, &.{&script});
+    var buf: [128]u8 = undefined;
+    var d: conn.Diagnostic = .{};
+    const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable", .{f.port()}), &d);
+    {
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer cb.deinit();
+        try testing.expect(try cb.poll(.fromSeconds(5)));
+        try testing.expectEqualStrings("one", (try cb.next()).?);
+        // What this side buffered goes out before the wait (the server
+        // reads it before its pause).
+        try cb.writer().writeAll("status");
+        try testing.expect(!try cb.poll(.fromMilliseconds(50)));
+        try testing.expect(!c.broken);
+        try testing.expect(try cb.poll(.fromSeconds(5)));
+        try testing.expect(try cb.poll(.fromMilliseconds(1))); // still here: nothing taken
+        try testing.expectEqualStrings("two", (try cb.next()).?);
+        try testing.expectEqualStrings("START_REPLICATION", (try cb.finish()).tag());
+        try testing.expectError(error.RowsClosed, cb.poll(null));
+    }
+    try testing.expectEqual(conn.TransactionStatus.idle, c.transactionStatus());
+    c.close();
+    f.finish();
+    try testing.expectEqual(@as(usize, 0), f.unexpected);
+}

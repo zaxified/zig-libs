@@ -849,6 +849,44 @@ pub const CopyBoth = struct {
         return d;
     }
 
+    /// Waits at most `timeout` (null: without bound) for the server's next
+    /// message, without ending anything when the time runs out: true when
+    /// `next()` will not wait for the server (a message, the end of its
+    /// side or a failure is here), false when the time passed first. A
+    /// replication client polls with the time left to its next standby
+    /// status update (pglogrepl's ReceiveMessage under a deadline); the
+    /// call's `timeout` instead bounds the whole stream. What this side has
+    /// buffered is sent first; the slice the last `next()` gave is released.
+    pub fn poll(cb: *CopyBoth, timeout: ?std.Io.Duration) (ReplyError || error{ RowsClosed, ConcurrencyUnavailable })!bool {
+        if (cb.server_ended) return true;
+        const c = cb.c;
+        if (cb.gen != c.cursor_gen) return error.RowsClosed;
+        switch (c.m.status) {
+            .copy_out, .copy_both => {},
+            else => return true,
+        }
+        c.releaseHeld();
+        if (c.broken) return true;
+        cb.w.flush() catch return true;
+        {
+            const old = c.io.swapCancelProtection(.blocked);
+            defer _ = c.io.swapCancelProtection(old);
+            c.flush() catch {
+                c.broken = true;
+                return true;
+            };
+        }
+        c.decryptBuffered() catch {};
+        if (c.broken or c.messageBuffered() or c.largeMessageNext()) return true;
+        c.waitInput(timeout) catch |e| switch (e) {
+            error.Canceled => return c.interrupt(.canceled),
+            error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+            else => c.broken = true,
+        };
+        c.decryptBuffered() catch {};
+        return c.broken or c.messageBuffered() or c.largeMessageNext();
+    }
+
     /// Ends this side (what is buffered, then CopyDone), drops the rest of
     /// the server's data and reads the command's end: the last result's
     /// tag (a timeline switch sends a result set before it).

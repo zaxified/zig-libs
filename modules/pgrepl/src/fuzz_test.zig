@@ -17,6 +17,12 @@
 //!   arbitrary bytes (accepted exactly when the length and the tag say so),
 //!   the standby status and hot standby feedback encodings read back field by
 //!   field, and `Lsn` text both ways.
+//! - `pgrepl-commands`: a timeline history file (`HistoryIterator`) and a
+//!   base backup's stream messages (`parseBackupMessage`), genuine shapes
+//!   damaged or arbitrary bytes. Oracles: accepted history entries increase
+//!   and, written back as lines, read back the same; a stream message is
+//!   accepted exactly when its tag and length say so, its fields where the
+//!   format puts them.
 //!
 //! Driver: `PGREPL_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `_ONLY`
 //! selects a harness by name, `_MS`, `_SEEDFILE`, `_INPUT` as documented
@@ -28,6 +34,7 @@ const fuzz_driver = @import("testkit").fuzz.driver;
 const pgoutput = @import("pgoutput.zig");
 const stream = @import("stream.zig");
 const Lsn = @import("lsn.zig").Lsn;
+const commands = @import("commands.zig");
 
 const recording = @embedFile("testdata/pgoutput.bin");
 
@@ -364,6 +371,136 @@ fn fuzzStream(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     }
 }
 
+// ── pgrepl-commands ─────────────────────────────────────────────────────────
+
+const CmdLabel = enum {
+    history_entry,
+    history_end,
+    history_refused,
+    backup_archive,
+    backup_manifest,
+    backup_data,
+    backup_progress,
+    backup_refused,
+};
+const CmdMark = Marker(CmdLabel);
+
+fn fuzzCommands(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
+    var buf: [256]u8 = undefined;
+    if (src.value(bool)) {
+        // A history file: lines of genuine shape (some out of order or
+        // damaged), comments, blank lines; or bytes from the file's alphabet.
+        var w: std.Io.Writer = .fixed(&buf);
+        if (src.value(bool)) {
+            var tli: u32 = src.valueRangeAtMost(u32, 0, 3);
+            for (0..src.valueRangeAtMost(u8, 0, 5)) |_| {
+                switch (src.valueRangeAtMost(u8, 0, 7)) {
+                    0 => w.writeAll("# comment\n") catch break,
+                    1 => w.writeAll(if (src.value(bool)) "\n" else "  \t\r\n") catch break,
+                    else => {
+                        tli +%= src.valueRangeAtMost(u32, 0, 3);
+                        w.print("{d}\t{f}", .{ tli, Lsn.fromInt(src.value(u64)) }) catch break;
+                        if (src.value(bool)) w.writeAll("\tno recovery target") catch break;
+                        w.writeAll(if (src.value(bool)) "\n" else "\r\n") catch break;
+                    },
+                }
+            }
+            if (src.value(bool)) _ = damage(src, buf[0..w.end], buf[0..w.end]);
+        } else {
+            const set = "0123456789ABCDEFabcdef/\t\n\r# x";
+            for (0..src.valueRangeAtMost(u8, 0, 80)) |_| w.writeByte(set[src.index(set.len)]) catch break;
+        }
+        const text = buf[0..w.end];
+        var it: commands.HistoryIterator = .{ .rest = text };
+        var again: std.Io.Writer.Allocating = .init(gpa);
+        defer again.deinit();
+        var entries: std.ArrayList(commands.HistoryEntry) = .empty;
+        defer entries.deinit(gpa);
+        var last: u32 = 0;
+        while (true) {
+            const e = it.next() catch {
+                CmdMark.mark(.history_refused);
+                break;
+            } orelse {
+                CmdMark.mark(.history_end);
+                break;
+            };
+            if (e.timeline <= last) return error.HistoryNotIncreasing;
+            if (std.mem.indexOfAny(u8, e.reason, "\n") != null) return error.HistoryReasonSpansLines;
+            last = e.timeline;
+            try entries.append(gpa, e);
+            CmdMark.mark(.history_entry);
+            try again.writer.print("{d}\t{f}", .{ e.timeline, e.switchpoint });
+            if (e.reason.len > 0) try again.writer.print("\t{s}", .{e.reason});
+            try again.writer.writeAll("\n");
+        }
+        // What was read, written back as lines, reads back the same.
+        var it2: commands.HistoryIterator = .{ .rest = again.written() };
+        for (entries.items) |e| {
+            const e2 = (it2.next() catch return error.HistoryRewriteRefused) orelse return error.HistoryRewriteShort;
+            const reason = std.mem.trimEnd(u8, e.reason, "\r");
+            if (e2.timeline != e.timeline or e2.switchpoint != e.switchpoint or !std.mem.eql(u8, e2.reason, reason))
+                return error.HistoryRewriteDiffers;
+        }
+        if ((it2.next() catch return error.HistoryRewriteRefused) != null) return error.HistoryRewriteLong;
+    } else {
+        // A backup stream message.
+        var n: usize = undefined;
+        if (src.value(bool)) {
+            n = src.valueRangeAtMost(u16, 0, 40);
+            src.bytes(buf[0..n]);
+            if (n > 0 and src.value(bool)) buf[0] = "nmdpx"[src.index(5)];
+        } else {
+            var w: std.Io.Writer = .fixed(&buf);
+            switch (src.valueRangeAtMost(u8, 0, 3)) {
+                0 => try w.print("n{s}.tar\x00{s}\x00", .{ if (src.value(bool)) "base" else "16400", if (src.value(bool)) "" else "/ts/x" }),
+                1 => try w.writeAll("m"),
+                2 => {
+                    try w.writeByte('d');
+                    for (0..src.valueRangeAtMost(u8, 0, 20)) |_| try w.writeByte(src.value(u8));
+                },
+                else => {
+                    try w.writeByte('p');
+                    try w.writeInt(u64, src.value(u64) >> @intCast(src.valueRangeAtMost(u8, 0, 1)), .big);
+                },
+            }
+            n = w.end;
+            if (src.value(bool)) n = damage(src, &buf, buf[0..n]).len;
+            if (src.valueRangeAtMost(u8, 0, 3) == 0) n = src.index(n + 1);
+        }
+        const d = buf[0..n];
+        const want_ok = n >= 1 and switch (d[0]) {
+            'n' => std.mem.count(u8, d[1..], "\x00") == 2 and d[n - 1] == 0,
+            'm' => n == 1,
+            'd' => true,
+            'p' => n == 9 and d[1] < 0x80,
+            else => false,
+        };
+        if (commands.parseBackupMessage(d)) |m| {
+            if (!want_ok) return error.AcceptedBadMessage;
+            switch (m) {
+                .archive => |a| {
+                    if (a.name.len + a.tablespace.len + 3 != n or !std.mem.eql(u8, a.name, d[1..][0..a.name.len]))
+                        return error.FieldsWrong;
+                    CmdMark.mark(.backup_archive);
+                },
+                .manifest => CmdMark.mark(.backup_manifest),
+                .data => |x| {
+                    if (x.ptr != d[1..].ptr or x.len != n - 1) return error.FieldsWrong;
+                    CmdMark.mark(.backup_data);
+                },
+                .progress => |p| {
+                    if (p != rd(u64, d, 1)) return error.FieldsWrong;
+                    CmdMark.mark(.backup_progress);
+                },
+            }
+        } else |_| {
+            if (want_ok) return error.RefusedGoodMessage;
+            CmdMark.mark(.backup_refused);
+        }
+    }
+}
+
 // ── the tests ────────────────────────────────────────────────────────────────
 
 test "fuzz driver: PGREPL_FUZZ (pgoutput)" {
@@ -372,6 +509,14 @@ test "fuzz driver: PGREPL_FUZZ (pgoutput)" {
 
 test "fuzz driver: PGREPL_FUZZ (stream)" {
     try fuzz_driver.run(fuzzStream, .{ .prefix = "PGREPL_FUZZ", .name = "pgrepl-stream" });
+}
+
+test "fuzz driver: PGREPL_FUZZ (commands)" {
+    try fuzz_driver.run(fuzzCommands, .{ .prefix = "PGREPL_FUZZ", .name = "pgrepl-commands" });
+}
+
+test "fuzz harness: commands, 400 seeds, reaches every outcome" {
+    try CmdMark.reach(fuzzCommands, "pgrepl-commands", 400);
 }
 
 test "fuzz harness: pgoutput, 400 seeds, reaches every outcome" {
@@ -393,4 +538,5 @@ fn smith(comptime harness: anytype) fn (void, *std.testing.Smith) anyerror!void 
 test "fuzz: pgoutput and stream never panic" {
     try testing.fuzz({}, smith(fuzzPgoutput), .{});
     try testing.fuzz({}, smith(fuzzStream), .{});
+    try testing.fuzz({}, smith(fuzzCommands), .{});
 }
