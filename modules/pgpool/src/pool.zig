@@ -352,7 +352,12 @@ pub fn Pool(comptime M: type) type {
         fn defaultMaxSize() u32 {
             if (builtin.single_threaded) return 4;
             const n = std.Thread.getCpuCount() catch return 4;
-            return @intCast(@max(4, @min(n, max_size_limit)));
+            return maxSizeFor(n);
+        }
+
+        /// The default `max_size` for `cpus` CPUs: that many, at least 4.
+        fn maxSizeFor(cpus: usize) u32 {
+            return @intCast(@max(4, @min(cpus, max_size_limit)));
         }
 
         /// Closes the pool (`close`), waits until every connection on loan
@@ -1276,4 +1281,34 @@ test "the review fixes: a stale grant after close, a canceled grant after reset"
         try testing.expectEqual(@as(u32, 0), s.idle);
         try testing.expectEqual(@as(u32, 0), s.total);
     }
+}
+
+test "the default max_size for a CPU count: at least 4, at most max_size_limit" {
+    const P = Pool(@import("pool_test.zig").Fake);
+    try std.testing.expectEqual(@as(u32, 4), P.maxSizeFor(1));
+    try std.testing.expectEqual(@as(u32, 4), P.maxSizeFor(3));
+    try std.testing.expectEqual(@as(u32, 6), P.maxSizeFor(6));
+    try std.testing.expectEqual(max_size_limit, P.maxSizeFor(1 << 20));
+}
+
+test "a connection handed to a waiter, then a reset before the waiter claims it: a new one is made" {
+    const testing = std.testing;
+    const pt = @import("pool_test.zig");
+    const P = Pool(pt.Fake);
+    const io = testing.io;
+    const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, pt.with(pt.quiet, "max_size", 1));
+    defer p.deinit();
+    const c = try p.acquire(.{});
+    const old_id = c.conn.id;
+    var w: P.WaitNode = .{};
+    p.mutex.lockUncancelable(io);
+    p.pushWaiter(&w);
+    p.mutex.unlock(io);
+    c.release(); // handed to `w`
+    p.reset();
+    const g = try p.afterWait(&w, {});
+    const d = (try p.claim(g, null)).?;
+    try testing.expect(d.conn.id != old_id);
+    try testing.expectEqual(@as(u64, 1), p.stats().closed_reset);
+    d.release();
 }

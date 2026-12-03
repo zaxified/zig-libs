@@ -32,9 +32,11 @@ pub const Fake = struct {
     /// `connect` fails with `error.Canceled`.
     cancel_connect: bool = false,
     recycles: std.atomic.Value(u32) = .init(0),
-    /// Runs inside `connect`, after the connection is made: something the
-    /// pool does meanwhile on another task.
+    /// Run inside `connect` (after the connection is made), `ping` and
+    /// `recycle`: something the pool does meanwhile on another task.
     during_connect: ?*const fn (ctx: ?*anyopaque) void = null,
+    during_ping: ?*const fn (ctx: ?*anyopaque) void = null,
+    during_recycle: ?*const fn (ctx: ?*anyopaque) void = null,
     ctx: ?*anyopaque = null,
     deinits: ?*u32 = null,
 
@@ -61,6 +63,7 @@ pub const Fake = struct {
 
     pub fn ping(f: *Fake, c: *FakeConn) Io.Cancelable!bool {
         _ = f.pings.fetchAdd(1, .monotonic);
+        if (f.during_ping) |h| h(f.ctx);
         if (f.cancel_ping) return error.Canceled;
         return c.alive;
     }
@@ -72,6 +75,7 @@ pub const Fake = struct {
 
     pub fn recycle(f: *Fake, c: *FakeConn) bool {
         _ = f.recycles.fetchAdd(1, .monotonic);
+        if (f.during_recycle) |h| h(f.ctx);
         return !c.dirty;
     }
 
@@ -884,7 +888,7 @@ test "leak_threshold: a loan held past it is counted once" {
     b.release();
 }
 
-test "reset: idle connections closed now, those on loan when released; a connect in progress is kept" {
+test "reset: idle connections closed now, those on loan when released, and a connect in progress when it comes back" {
     const io = testing.io;
     const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, with(quiet, "max_size", 3));
     defer p.deinit();
@@ -1161,4 +1165,190 @@ test "deinit while run is between passes: it waits for run to leave, then frees"
     }.f);
     p.deinit(); // run is still registered: deinit waits for it
     try task.await(io);
+}
+
+test "a reused connection's loan starts at its acquire: no leak counted for the time it was idle" {
+    const io = testing.io;
+    var o = with(quiet, "max_size", 1);
+    o.leak_threshold = .fromSeconds(10);
+    const p = try TP.init(testing.allocator, io, timed(), o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    a.release();
+    p.manager.t += 20 * s_ns;
+    const b = try p.acquire(.{});
+    _ = p.maintain();
+    try testing.expectEqual(@as(u64, 0), p.stats().leaks);
+    p.manager.t += 10 * s_ns;
+    _ = p.maintain();
+    try testing.expectEqual(@as(u64, 1), p.stats().leaks);
+    b.release();
+}
+
+test "a connection is idle from its release, not from its connect" {
+    const io = testing.io;
+    var o = with(quiet, "max_size", 1);
+    o.max_idle = .fromSeconds(10);
+    const p = try TP.init(testing.allocator, io, timed(), o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    const id = a.conn.id;
+    p.manager.t += 20 * s_ns;
+    a.release();
+    p.manager.t += 1 * s_ns;
+    const b = try p.acquire(.{});
+    try testing.expectEqual(id, b.conn.id);
+    try testing.expectEqual(@as(u64, 0), p.stats().closed_idle);
+    b.release();
+}
+
+test "a release after reset closes the connection without recycling it" {
+    const io = testing.io;
+    const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, with(quiet, "max_size", 1));
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    p.reset();
+    a.release();
+    try testing.expectEqual(@as(u32, 0), p.manager.recycles.load(.monotonic));
+    try testing.expectEqual(@as(u64, 1), p.stats().closed_reset);
+}
+
+test "a canceled keepalive ping confirms nothing: the next maintain pings again" {
+    const io = testing.io;
+    var o = with(quiet, "max_size", 1);
+    o.keepalive = .fromSeconds(10);
+    const p = try TP.init(testing.allocator, io, timed(), o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    a.release();
+    p.manager.t += 11 * s_ns;
+    p.manager.fake.cancel_ping = true;
+    try testing.expect(!p.maintain());
+    p.manager.fake.cancel_ping = false;
+    try testing.expect(p.maintain());
+    try testing.expectEqual(@as(u32, 2), p.manager.fake.pings.load(.monotonic));
+}
+
+test "keepalive pings some idle connections: each goes back to its place by use" {
+    const io = testing.io;
+    var o = with(quiet, "max_size", 3);
+    o.keepalive = .fromSeconds(10);
+    const p = try TP.init(testing.allocator, io, timed(), o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    const b = try p.acquire(.{});
+    const c = try p.acquire(.{});
+    a.release();
+    p.manager.t += 1;
+    b.release();
+    p.manager.t += 5 * s_ns;
+    c.release();
+    const last = c.conn.id;
+    p.manager.t += 7 * s_ns; // a and b past keepalive, c not
+    try testing.expect(p.maintain());
+    try testing.expectEqual(@as(u32, 2), p.manager.fake.pings.load(.monotonic));
+    const d = try p.acquire(.{});
+    try testing.expectEqual(last, d.conn.id);
+    d.release();
+}
+
+test "maintain on a closed pool does nothing: no leak counted" {
+    const io = testing.io;
+    var o = with(quiet, "max_size", 1);
+    o.leak_threshold = .fromSeconds(1);
+    const p = try TP.init(testing.allocator, io, timed(), o);
+    const a = try p.acquire(.{});
+    p.close();
+    p.manager.t += 2 * s_ns;
+    try testing.expect(!p.maintain());
+    try testing.expectEqual(@as(u64, 0), p.stats().leaks);
+    a.release();
+    p.deinit();
+}
+
+test "during a keepalive ping the connection counts as idle, not in use" {
+    const io = testing.io;
+    var o = with(quiet, "max_size", 1);
+    o.keepalive = .zero;
+    const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    a.release();
+    const Seen = struct {
+        var s: ?pool.Stats = null;
+        fn f(ctx: ?*anyopaque) void {
+            const q: *P = @ptrCast(@alignCast(ctx.?));
+            s = q.stats();
+        }
+    };
+    Seen.s = null;
+    p.manager.during_ping = Seen.f;
+    p.manager.ctx = p;
+    try testing.expect(p.maintain());
+    const s = Seen.s.?;
+    try testing.expectEqual(@as(u32, 1), s.idle);
+    try testing.expectEqual(@as(u32, 0), s.in_use);
+}
+
+test "a reset during a keepalive ping: the connection is closed when the ping returns" {
+    const io = testing.io;
+    var o = with(quiet, "max_size", 1);
+    o.keepalive = .zero;
+    const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    a.release();
+    p.manager.during_ping = struct {
+        fn f(ctx: ?*anyopaque) void {
+            const q: *P = @ptrCast(@alignCast(ctx.?));
+            q.reset();
+        }
+    }.f;
+    p.manager.ctx = p;
+    _ = p.maintain();
+    p.manager.during_ping = null;
+    const s = p.stats();
+    try testing.expectEqual(@as(u64, 1), s.closed_reset);
+    try testing.expectEqual(@as(u32, 0), s.total);
+    try testing.expectEqual(@as(u32, 0), p.manager.open.load(.monotonic));
+}
+
+test "a reset during a release's recycle: the connection is closed, not parked" {
+    const io = testing.io;
+    const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, with(quiet, "max_size", 1));
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    p.manager.during_recycle = struct {
+        fn f(ctx: ?*anyopaque) void {
+            const q: *P = @ptrCast(@alignCast(ctx.?));
+            q.reset();
+        }
+    }.f;
+    p.manager.ctx = p;
+    a.release();
+    p.manager.during_recycle = null;
+    const s = p.stats();
+    try testing.expectEqual(@as(u64, 1), s.closed_reset);
+    try testing.expectEqual(@as(u32, 0), s.idle);
+    try testing.expectEqual(@as(u32, 0), p.manager.open.load(.monotonic));
+}
+
+test "a connection being given back is no leak: maintain during its recycle does not count it" {
+    const io = testing.io;
+    var o = with(quiet, "max_size", 1);
+    o.leak_threshold = .fromSeconds(1);
+    const p = try TP.init(testing.allocator, io, timed(), o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    p.manager.t += 2 * s_ns;
+    p.manager.fake.during_recycle = struct {
+        fn f(ctx: ?*anyopaque) void {
+            const q: *TP = @ptrCast(@alignCast(ctx.?));
+            _ = q.maintain();
+        }
+    }.f;
+    p.manager.fake.ctx = p;
+    a.release();
+    p.manager.fake.during_recycle = null;
+    try testing.expectEqual(@as(u64, 0), p.stats().leaks);
 }
