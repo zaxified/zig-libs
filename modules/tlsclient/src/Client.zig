@@ -17,6 +17,7 @@ const p384 = @import("p384");
 const p521 = @import("p521");
 const ct25519 = @import("ct25519");
 const mlkem = @import("mlkem");
+const tls13 = @import("tls13");
 const hello = @import("hello.zig");
 // zig-libs tlsclient: Encrypted Client Hello (RFC 9849).
 const ech = @import("ech.zig");
@@ -249,6 +250,27 @@ pub const Options = struct {
     /// HelloRetryRequest, answered with a second ClientHello. Go's default is
     /// these two; std sent a share for every group (`std_groups`, 4 shares).
     key_share_groups: []const tls.NamedGroup = &default_key_share_groups,
+    /// The handshake signature schemes offered in signature_algorithms, most
+    /// preferred first (OpenSSL `-sigalgs`, rustls's `CryptoProvider`; Go
+    /// has no option): any of `hello.signature_algorithms`, the default,
+    /// which puts ML-DSA-65/87/44 first as OpenSSL 3.5 does. The server's
+    /// CertificateVerify (TLS 1.2: its ServerKeyExchange) must be signed
+    /// with one of them (RFC 8446 §4.4.3), else `error.TlsBadSignatureScheme`
+    /// -- so `&.{ hello.mldsa65, hello.mldsa87, hello.mldsa44 }` admits only
+    /// a server holding an ML-DSA key. The signatures inside the certificate
+    /// chain are `ca`'s (x509) business, not this list's. Borrowed during
+    /// `init`.
+    signature_algorithms: []const tls.SignatureScheme = &hello.signature_algorithms,
+    /// Trust anchors (DER certificates) next to `ca.bundle`'s, under
+    /// `ca = .bundle` (ignored otherwise): for roots std's `Bundle` cannot
+    /// hold -- it silently drops every certificate std's parser does not
+    /// read, so an ML-DSA (FIPS 204) or SLH-DSA (FIPS 205) root never
+    /// anchors through it. `x509.verifyChain` reads and verifies these
+    /// itself. With an empty bundle they are the whole trust store, e.g. a
+    /// private post-quantum PKI. At most `verify.max_extra_anchors`
+    /// (`error.AnchorsInvalid`). Borrowed for the connection (resumption
+    /// re-verifies the chain against them).
+    anchors: []const []const u8 = &.{},
     /// Ask for a stapled OCSP response (status_request, RFC 6066 §8) and for
     /// the certificate's SCTs (RFC 6962 §3.3.1), as Go does. Neither is
     /// verified (Go verifies neither); with `connection_info` the bytes are
@@ -715,6 +737,11 @@ pub const InitError = error{
     /// `groups` empty, a group not in `supported_groups` or listed twice, or
     /// a `key_share_groups` entry not in `groups`.
     GroupsInvalid,
+    /// `signature_algorithms` empty, a scheme not in
+    /// `hello.signature_algorithms` or listed twice.
+    SignatureSchemesInvalid,
+    /// More `anchors` than `verify.max_extra_anchors`.
+    AnchorsInvalid,
     /// The ClientHello (shares, host, ALPN, a cookie, tickets) would exceed
     /// `hello.max_len`.
     ClientHelloTooLarge,
@@ -753,7 +780,10 @@ pub const InitError = error{
 /// Stack: the handshake runs about 302 KiB deep (TLS 1.2 resumption added ~6 KiB, 2026-11-13, estimated from the new locals: ticket and master-secret copies, not measured; ECH adds about 34 KiB, estimated from the outer-hello buffers, not measured) and the dead-stack burn then
 /// zeroes 384 KiB below the caller (`burn.init_burn`), so the calling thread
 /// needs roughly 400 KiB of free stack; a smaller one (a fibre, a thread
-/// spawned with a small `stack_size`) overflows it.
+/// spawned with a small `stack_size`) overflows it. A server signing with
+/// ML-DSA (offered by default) adds `tls13.certverify.verifyStackRequirement`
+/// -- up to 560 KiB for ML-DSA-87, about 1 MiB in all; a caller on less
+/// leaves ML-DSA out of `Options.signature_algorithms`.
 ///
 /// std's shape, kept for drop-in use. The returned `Client` holds the
 /// application traffic secrets and keys, and returning it by value leaves a
@@ -833,6 +863,8 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     // from the options; std's comptime shape is `std_groups` with every addition off.
     try checkVersions(options.min_version, options.max_version);
     try checkGroups(options.groups, options.key_share_groups);
+    try checkSchemes(options.signature_algorithms);
+    if (options.anchors.len > verify.max_extra_anchors) return error.AnchorsInvalid;
     // zig-libs tlsclient: ECH (RFC 9849) forces TLS 1.3, as Go's client does.
     if (options.ech_config_list != null and options.max_version != .tls_1_3) return error.VersionsInvalid;
     const min_version: tls.ProtocolVersion = if (options.ech_config_list != null) .tls_1_3 else options.min_version;
@@ -878,6 +910,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
         .versions = versions,
         .groups = options.groups,
         .shares = &.{},
+        .signature_algorithms = options.signature_algorithms,
         .alpn_ext = alpn_ext,
         .status_request = options.request_ocsp,
         .signed_certificate_timestamp = options.request_scts,
@@ -1802,11 +1835,13 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                 // Keep track of the public key for the
                                 // certificate_verify message later.
                                 if (parsed) |subject| {
-                                    try main_cert_pub_key.init(subject.pub_key_algo, subject.pubKey());
+                                    try main_cert_pub_key.init(.ofStd(subject.pub_key_algo), subject.pubKey());
                                     leaf_expiry = subject.validity.not_after;
                                 } else {
+                                    // zig-libs tlsclient (2026-12-03): an ML-DSA
+                                    // leaf, which std's parser does not know, too.
                                     const spki = x509.spkiOf(der) catch return error.TlsCertificateNotVerified;
-                                    const algo = Certificate.AlgorithmCategory.map.get(spki.algorithm_oid) orelse return error.TlsCertificateNotVerified;
+                                    const algo = KeyAlgo.ofSpki(spki) orelse return error.TlsCertificateNotVerified;
                                     try main_cert_pub_key.init(algo, spki.key_bits);
                                     leaf_expiry = (x509.chain.certValidity(der) catch return error.TlsCertificateNotVerified).not_after;
                                 }
@@ -1843,8 +1878,8 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                 defer ca.lock.unlockShared(ca.io);
                                 if (info) |ci| {
                                     var path: [verify.max_path_len][]const u8 = undefined;
-                                    try ci.keepPath(try verify.verifyPath(peer_chain[0..peer_chain_len], ca.bundle, now_sec, &path), peer_chain[0..peer_chain_len]);
-                                } else try verify.verifyAgainstBundle(peer_chain[0..peer_chain_len], ca.bundle, now_sec);
+                                    try ci.keepPath(try verify.verifyPathWith(peer_chain[0..peer_chain_len], ca.bundle, options.anchors, now_sec, &path), peer_chain[0..peer_chain_len]);
+                                } else _ = try verify.verifyPathWith(peer_chain[0..peer_chain_len], ca.bundle, options.anchors, now_sec, null);
                                 handshake_state = .trust_chain_established;
                             },
                         }
@@ -1970,10 +2005,10 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                         else
                             main_cert_pub_key.algo == .rsaEncryption or main_cert_pub_key.algo == .rsassa_pss;
                         if (!key_ok) return error.TlsBadSignatureScheme;
-                        try main_cert_pub_key.verifySignature(.tls_1_2, &hsd, &.{ &client_hello_rand, &server_hello_rand, hsd.buf[0..hsd.idx] });
+                        try main_cert_pub_key.verifySignature(.tls_1_2, &hsd, &.{ &client_hello_rand, &server_hello_rand, hsd.buf[0..hsd.idx] }, options.signature_algorithms);
                         // zig-libs tlsclient: one of our groups (and not the
-                        // TLS 1.3-only hybrid); its key pair is made now.
-                        if (named_group == .x25519_ml_kem768 or named_group == secp256r1_mlkem768 or named_group == secp384r1_mlkem1024 or
+                        // TLS 1.3-only ML-KEM groups); its key pair is made now.
+                        if (named_group == .x25519_ml_kem768 or named_group == secp256r1_mlkem768 or named_group == secp384r1_mlkem1024 or named_group == mlkem1024 or
                             mem.findScalar(tls.NamedGroup, options.groups, named_group) == null) return error.TlsIllegalParameter;
                         key_share.ensure(named_group) catch return error.InsufficientEntropy;
                         try key_share.exchange(named_group, server_pub_key);
@@ -2164,7 +2199,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                 try main_cert_pub_key.verifySignature(.tls_1_3, &hsd, &.{
                                     strRepeat(" ", 64) ++ "TLS 1.3, server CertificateVerify\x00",
                                     &p.transcript_hash.peek(),
-                                });
+                                }, options.signature_algorithms);
                                 p.transcript_hash.update(wrapped_handshake);
                             },
                         }
@@ -2506,6 +2541,14 @@ fn checkGroups(groups: []const tls.NamedGroup, shares: []const tls.NamedGroup) e
     }
 }
 
+fn checkSchemes(schemes: []const tls.SignatureScheme) error{SignatureSchemesInvalid}!void {
+    if (schemes.len == 0) return error.SignatureSchemesInvalid;
+    for (schemes, 0..) |s, i| {
+        if (mem.findScalar(tls.SignatureScheme, &hello.signature_algorithms, s) == null) return error.SignatureSchemesInvalid;
+        if (mem.findScalar(tls.SignatureScheme, schemes[0..i], s) != null) return error.SignatureSchemesInvalid;
+    }
+}
+
 /// supported_versions, newest first.
 fn offeredVersions(buf: *[2]tls.ProtocolVersion, min: tls.ProtocolVersion, max: tls.ProtocolVersion) []const tls.ProtocolVersion {
     var n: usize = 0;
@@ -2684,7 +2727,7 @@ fn copyKeptChainVerified(ci: *ConnectionInfo, cache: *SessionCache, entry: *Clie
             try ca.lock.lockShared(ca.io);
             defer ca.lock.unlockShared(ca.io);
             var path: [verify.max_path_len][]const u8 = undefined;
-            try ci.keepPath(try verify.verifyPath(ci.peerCertificates(), ca.bundle, now_s, &path), ci.peerCertificates());
+            try ci.keepPath(try verify.verifyPathWith(ci.peerCertificates(), ca.bundle, options.anchors, now_s, &path), ci.peerCertificates());
         },
         else => {},
     }
@@ -2728,7 +2771,7 @@ fn storedChainValid(e: *const ClientSession, options: *const Options, host: []co
         .bundle => |ca| {
             ca.lock.lockShared(ca.io) catch return false;
             defer ca.lock.unlockShared(ca.io);
-            verify.verifyAgainstBundle(chain, ca.bundle, now_s) catch return false;
+            _ = verify.verifyPathWith(chain, ca.bundle, options.anchors, now_s, null) catch return false;
             return true;
         },
     }
@@ -3758,13 +3801,18 @@ fn big(x: anytype) @TypeOf(x) {
     };
 }
 
-/// zig-libs tlsclient: the groups this client can do ECDHE/KEM with, and Go's
-/// default preferences for them (Go `CurvePreferences`): every group listed,
-/// key shares for the two Go sends; the others are reached through a
-/// HelloRetryRequest.
-pub const supported_groups = [_]tls.NamedGroup{ .x25519_ml_kem768, secp256r1_mlkem768, secp384r1_mlkem1024, .x25519, .secp256r1, .secp384r1, .secp521r1 };
-/// Go 1.26's `defaultCurvePreferences`: the ML-KEM hybrids first.
-pub const default_groups = supported_groups;
+/// zig-libs tlsclient: Go 1.26's `defaultCurvePreferences`, the ML-KEM
+/// hybrids first (Go `CurvePreferences`): every group listed, key shares for
+/// the two Go sends; the others are reached through a HelloRetryRequest.
+pub const default_groups = [_]tls.NamedGroup{ .x25519_ml_kem768, secp256r1_mlkem768, secp384r1_mlkem1024, .x25519, .secp256r1, .secp384r1, .secp521r1 };
+/// The groups this client can do ECDHE/KEM with: the defaults and, on
+/// request, standalone ML-KEM-1024 (2026-12-03; OpenSSL 3.5 serves it, Go,
+/// rustls and BoringSSL do not list it by default -- a 1568-octet share each
+/// way), CNSA 2.0's key establishment: `.groups = &.{tlsclient.Client.mlkem1024}`
+/// leaves no elliptic curve in the key exchange.
+pub const supported_groups = default_groups ++ [_]tls.NamedGroup{mlkem1024};
+/// draft-ietf-tls-mlkem: ML-KEM-1024 alone (std has no name for it).
+pub const mlkem1024: tls.NamedGroup = @fromBackingInt(0x0202);
 /// draft-ietf-tls-ecdhe-mlkem: P-256 + ML-KEM-768 and P-384 + ML-KEM-1024,
 /// the ECDH share first (std names 0x11EB `secp256r1_ml_kem256`).
 pub const secp256r1_mlkem768: tls.NamedGroup = @fromBackingInt(0x11eb);
@@ -3794,6 +3842,7 @@ const KeyShare = struct {
     hybrid_pub: [mlkem.MLKem768.PublicKey.encoded_length + crypto.dh.X25519.public_length]u8,
     p256_hybrid_pub: [65 + mlkem.MLKem768.PublicKey.encoded_length]u8,
     p384_hybrid_pub: [97 + mlkem.MLKem1024.PublicKey.encoded_length]u8,
+    ml_kem1024_pub: [mlkem.MLKem1024.PublicKey.encoded_length]u8,
     secp256r1_sec1: [65]u8,
     secp384r1_sec1: [97]u8,
     secp521r1_sec1: [133]u8,
@@ -3829,6 +3878,7 @@ const KeyShare = struct {
             .ml_kem1024_kp = undefined,
             .p256_hybrid_pub = undefined,
             .p384_hybrid_pub = undefined,
+            .ml_kem1024_pub = undefined,
             .secp256r1_kp = undefined,
             .secp384r1_kp = undefined,
             .secp521r1_kp = undefined,
@@ -3870,21 +3920,12 @@ const KeyShare = struct {
             secp384r1_mlkem1024 => {
                 try ks.ensure(.secp384r1);
                 if (ks.have_p384_hybrid) return;
-                if (!ks.have_ml_kem1024) {
-                    // ML-KEM-1024, which std's seed layout lacks: an HKDF
-                    // expansion of the whole seed, as P-521's.
-                    const Hkdf = crypto.kdf.hkdf.HkdfSha512;
-                    var prk = Hkdf.extract("zig-libs tlsclient ML-KEM-1024 key share", ks.seed);
-                    defer crypto.secureZero(u8, &prk);
-                    var s: [64]u8 = undefined;
-                    defer crypto.secureZero(u8, &s);
-                    Hkdf.expand(&s, "", prk);
-                    ks.ml_kem1024_kp = .generateDeterministic(s);
-                    ks.have_ml_kem1024 = true;
-                }
-                ks.p384_hybrid_pub = ks.secp384r1_sec1 ++ ks.ml_kem1024_kp.public_key.toBytes();
+                ks.ensureMlKem1024();
+                ks.p384_hybrid_pub = ks.secp384r1_sec1 ++ ks.ml_kem1024_pub;
                 ks.have_p384_hybrid = true;
             },
+            // The same ML-KEM-1024 key pair as SecP384r1MLKEM1024's.
+            mlkem1024 => ks.ensureMlKem1024(),
             .x25519 => if (!ks.have_x25519) {
                 try ct25519.X25519.KeyPair.generateDeterministicInto(&ks.x25519_kp, ks.seed[144..176]);
                 ks.have_x25519 = true;
@@ -3923,11 +3964,27 @@ const KeyShare = struct {
         ks.have_ml_kem768 = true;
     }
 
+    /// The ML-KEM-1024 key pair, once: std's seed layout lacks it, so an
+    /// HKDF expansion of the whole seed, as P-521's.
+    fn ensureMlKem1024(ks: *KeyShare) void {
+        if (ks.have_ml_kem1024) return;
+        const Hkdf = crypto.kdf.hkdf.HkdfSha512;
+        var prk = Hkdf.extract("zig-libs tlsclient ML-KEM-1024 key share", ks.seed);
+        defer crypto.secureZero(u8, &prk);
+        var s: [64]u8 = undefined;
+        defer crypto.secureZero(u8, &s);
+        Hkdf.expand(&s, "", prk);
+        ks.ml_kem1024_kp = .generateDeterministic(s);
+        ks.ml_kem1024_pub = ks.ml_kem1024_kp.public_key.toBytes();
+        ks.have_ml_kem1024 = true;
+    }
+
     fn has(ks: *const KeyShare, group: tls.NamedGroup) bool {
         return switch (group) {
             .x25519_ml_kem768 => ks.have_ml_kem,
             secp256r1_mlkem768 => ks.have_p256_hybrid,
             secp384r1_mlkem1024 => ks.have_p384_hybrid,
+            mlkem1024 => ks.have_ml_kem1024,
             .x25519 => ks.have_x25519,
             .secp256r1 => ks.have_p256,
             .secp384r1 => ks.have_p384,
@@ -3943,6 +4000,7 @@ const KeyShare = struct {
             .x25519_ml_kem768 => &ks.hybrid_pub,
             secp256r1_mlkem768 => &ks.p256_hybrid_pub,
             secp384r1_mlkem1024 => &ks.p384_hybrid_pub,
+            mlkem1024 => &ks.ml_kem1024_pub,
             .x25519 => &ks.x25519_kp.public_key,
             .secp256r1 => &ks.secp256r1_sec1,
             .secp384r1 => &ks.secp384r1_sec1,
@@ -3989,6 +4047,14 @@ const KeyShare = struct {
                 const ss = ks.ml_kem1024_kp.secret_key.decaps(server_pub_key[97..][0..ct_len]);
                 @memcpy(ks.sk_buf[48..][0..ss.len], &ss);
                 ks.sk_len = 48 + ss.len;
+            },
+            mlkem1024 => {
+                // The ML-KEM-1024 ciphertext; the secret is ML-KEM's 32 octets.
+                const ct_len = mlkem.MLKem1024.ciphertext_length;
+                if (server_pub_key.len != ct_len) return error.TlsIllegalParameter;
+                const ss = ks.ml_kem1024_kp.secret_key.decaps(server_pub_key[0..ct_len]);
+                @memcpy(ks.sk_buf[0..ss.len], &ss);
+                ks.sk_len = ss.len;
             },
             .secp256r1 => {
                 const PublicKey = crypto.sign.ecdsa.EcdsaP256Sha256.PublicKey;
@@ -4117,14 +4183,92 @@ const EcCurve = enum {
     }
 };
 
+/// zig-libs tlsclient: the server key's algorithm -- std's
+/// `Certificate.AlgorithmCategory`, which has no ML-DSA, plus the three
+/// ML-DSA parameter sets (RFC 9881).
+const KeyAlgo = enum {
+    rsaEncryption,
+    rsassa_pss,
+    X9_62_id_ecPublicKey,
+    curveEd25519,
+    ml_dsa_44,
+    ml_dsa_65,
+    ml_dsa_87,
+
+    fn ofStd(c: Certificate.AlgorithmCategory) KeyAlgo {
+        return switch (c) {
+            inline else => |t| @field(KeyAlgo, @tagName(t)),
+        };
+    }
+
+    fn ofMlDsa(set: x509.MlDsa) KeyAlgo {
+        return switch (set) {
+            inline else => |t| @field(KeyAlgo, @tagName(t)),
+        };
+    }
+
+    /// The leaf's key read from its SubjectPublicKeyInfo through `x509`,
+    /// for the certificates std's parser refuses (an RSASSA-PSS signature,
+    /// any ML-DSA). An ML-DSA key takes RFC 9881 §2's rules: no parameters,
+    /// the parameter set's length -- otherwise the certificate is not
+    /// accepted, as in `tls13.certverify.publicKeyFromCert`.
+    fn ofSpki(spki: x509.Spki) ?KeyAlgo {
+        if (Certificate.AlgorithmCategory.map.get(spki.algorithm_oid)) |c| return .ofStd(c);
+        const set = x509.MlDsa.map.get(spki.algorithm_oid) orelse return null;
+        if (spki.parameters != null) return null;
+        switch (set) {
+            inline else => |c| if (spki.key_bits.len != x509.MlDsa.Impl(c).PublicKey.encoded_length) return null,
+        }
+        return .ofMlDsa(set);
+    }
+};
+
+/// zig-libs tlsclient (2026-12-03): a server's ML-DSA CertificateVerify,
+/// through `tls13.certverify` (draft-ietf-tls-mldsa: pure ML-DSA, empty
+/// context, the raw signature), which decodes the key and verifies under its
+/// own dead-stack burn. Its stack below the caller is
+/// `tls13.certverify.verifyStackRequirement` (up to ~560 KiB for ML-DSA-87:
+/// std's verifier expands the matrix on the stack). The scheme must be the
+/// key's parameter set, as an ECDSA scheme must be the key's curve.
+fn verifyMlDsa(
+    algo: KeyAlgo,
+    pub_key: []const u8,
+    scheme: tls.SignatureScheme,
+    encoded_sig: []const u8,
+    msg: []const []const u8,
+) CertificatePublicKey.VerifyError!void {
+    const cv = tls13.certverify;
+    const key: cv.PublicKey = if (scheme == hello.mldsa44 and algo == .ml_dsa_44)
+        .{ .mldsa44 = pub_key }
+    else if (scheme == hello.mldsa65 and algo == .ml_dsa_65)
+        .{ .mldsa65 = pub_key }
+    else if (scheme == hello.mldsa87 and algo == .ml_dsa_87)
+        .{ .mldsa87 = pub_key }
+    else
+        return error.TlsBadSignatureScheme;
+    var content_buf: [CertificatePublicKey.max_signed_len]u8 = undefined;
+    var n: usize = 0;
+    for (msg) |part| {
+        if (part.len > content_buf.len - n) return error.TlsDecodeError;
+        @memcpy(content_buf[n..][0..part.len], part);
+        n += part.len;
+    }
+    cv.verifyContent(@fromBackingInt(@backingInt(scheme)), key, content_buf[0..n], encoded_sig) catch |e| return switch (e) {
+        error.InvalidSignature => error.SignatureVerificationFailed,
+        else => error.TlsBadSignatureScheme,
+    };
+}
+
 const CertificatePublicKey = struct {
-    algo: Certificate.AlgorithmCategory,
-    buf: [600]u8,
+    algo: KeyAlgo,
+    /// The encoded key: RSA DER, a SEC1 point, Ed25519's 32 bytes or an
+    /// ML-DSA key (FIPS 204 pkEncode, up to ML-DSA-87's 2592 bytes).
+    buf: [x509.MlDsa.Impl(.ml_dsa_87).PublicKey.encoded_length]u8,
     len: u16,
 
     fn init(
         cert_pub_key: *CertificatePublicKey,
-        algo: Certificate.AlgorithmCategory,
+        algo: KeyAlgo,
         pub_key: []const u8,
     ) error{CertificatePublicKeyInvalid}!void {
         if (pub_key.len > cert_pub_key.buf.len) return error.CertificatePublicKeyInvalid;
@@ -4160,6 +4304,8 @@ const CertificatePublicKey = struct {
         version: tls.ProtocolVersion,
         sigd: *tls.Decoder,
         msg: []const []const u8,
+        /// The schemes the ClientHello offered (`Options.signature_algorithms`).
+        offered: []const tls.SignatureScheme,
     ) VerifyError!void {
         const pub_key = cert_pub_key.buf[0..cert_pub_key.len];
 
@@ -4177,7 +4323,15 @@ const CertificatePublicKey = struct {
             .rsa_pkcs1_sha256, .rsa_pkcs1_sha384, .rsa_pkcs1_sha512 => if (version == .tls_1_3) return error.TlsBadSignatureScheme,
             else => {},
         }
-        if (cert_pub_key.algo != @as(Certificate.AlgorithmCategory, switch (scheme) {
+        // zig-libs tlsclient (2026-12-03): ML-DSA is TLS 1.3's only
+        // (draft-ietf-tls-mldsa: "MUST NOT be used in TLS 1.2"), and the
+        // scheme must be one the hello offered (RFC 8446 §4.4.3; RFC 5246
+        // §7.4.1.4.1 for TLS 1.2). std checked neither; with
+        // `Options.signature_algorithms` the list is the caller's policy.
+        if (version != .tls_1_3 and hello.isMlDsa(scheme)) return error.TlsBadSignatureScheme;
+        if (mem.findScalar(tls.SignatureScheme, offered, scheme) == null) return error.TlsBadSignatureScheme;
+        if (hello.isMlDsa(scheme)) return verifyMlDsa(cert_pub_key.algo, pub_key, scheme, encoded_sig, msg);
+        if (cert_pub_key.algo != @as(KeyAlgo, switch (scheme) {
             .ecdsa_secp256r1_sha256,
             .ecdsa_secp384r1_sha384,
             .ecdsa_secp521r1_sha512,
@@ -4477,12 +4631,12 @@ fn testServerSignature(key: *const CertificatePublicKey, scheme: tls.SignatureSc
 }
 
 fn testServerSignatureIn(version: tls.ProtocolVersion, key: *const CertificatePublicKey, scheme: tls.SignatureScheme, sig: []const u8, parts: []const []const u8) CertificatePublicKey.VerifyError!void {
-    var buf: [600]u8 = undefined;
+    var buf: [4 + tls13.certverify.max_signature_len]u8 = undefined;
     mem.writeInt(u16, buf[0..2], @backingInt(scheme), .big);
     mem.writeInt(u16, buf[2..4], @intCast(sig.len), .big);
     @memcpy(buf[4..][0..sig.len], sig);
     var d: tls.Decoder = .fromTheirSlice(buf[0 .. 4 + sig.len]);
-    return key.verifySignature(version, &d, parts);
+    return key.verifySignature(version, &d, parts, &hello.signature_algorithms);
 }
 
 test "server signature: TLS 1.2 ECDSA schemes name the hash, the key names the curve; TLS 1.3 binds both" {
@@ -5211,4 +5365,115 @@ test "mutation 2026-11-28: the NIST hybrid shares are exactly the ECDH share and
         try std.testing.expectError(error.TlsIllegalParameter, ks.exchange(secp384r1_mlkem1024, &share));
         try std.testing.expectError(error.TlsIllegalParameter, ks.exchange(secp384r1_mlkem1024, share[1 .. share.len - 1]));
     }
+}
+
+test "ML-DSA server signature (2026-12-03): each parameter set verifies under its own scheme only, TLS 1.3 only, offered only" {
+    const label = strRepeat(" ", 64) ++ "TLS 1.3, server CertificateVerify\x00";
+    const th: [32]u8 = @splat(0x5a);
+    var content: [label.len + th.len]u8 = undefined;
+    @memcpy(content[0..label.len], label);
+    @memcpy(content[label.len..], &th);
+    const parts: []const []const u8 = &.{ label, &th };
+    const sets = .{
+        .{ x509.MlDsa.ml_dsa_44, hello.mldsa44, KeyAlgo.ml_dsa_44 },
+        .{ x509.MlDsa.ml_dsa_65, hello.mldsa65, KeyAlgo.ml_dsa_65 },
+        .{ x509.MlDsa.ml_dsa_87, hello.mldsa87, KeyAlgo.ml_dsa_87 },
+    };
+    inline for (sets, 0..) |set, i| {
+        const M = x509.MlDsa.Impl(set[0]);
+        const kp = try M.KeyPair.generateDeterministic(@splat(@intCast(i + 1)));
+        var sig = (try kp.sign(&content, null)).toBytes();
+        var key: CertificatePublicKey = undefined;
+        try key.init(set[2], &kp.public_key.toBytes());
+        try testServerSignature(&key, set[1], &sig, parts);
+        // Another parameter set's scheme over this key: not this key's.
+        const other = if (i == 0) hello.mldsa65 else hello.mldsa44;
+        try std.testing.expectError(error.TlsBadSignatureScheme, testServerSignature(&key, other, &sig, parts));
+        // TLS 1.2 never takes ML-DSA (draft-ietf-tls-mldsa).
+        try std.testing.expectError(error.TlsBadSignatureScheme, testServerSignatureIn(.tls_1_2, &key, set[1], &sig, parts));
+        // A scheme the hello did not offer.
+        var d0_buf: [4 + tls13.certverify.max_signature_len]u8 = undefined;
+        var d0 = serverSignatureDecoder(&d0_buf, set[1], &sig);
+        try std.testing.expectError(error.TlsBadSignatureScheme, key.verifySignature(.tls_1_3, &d0, parts, &.{.ecdsa_secp256r1_sha256}));
+        // Another content, a flipped bit, a short signature.
+        try std.testing.expectError(error.SignatureVerificationFailed, testServerSignature(&key, set[1], &sig, &.{ label, &@as([32]u8, @splat('x')) }));
+        sig[100] ^= 1;
+        try std.testing.expectError(error.SignatureVerificationFailed, testServerSignature(&key, set[1], &sig, parts));
+        try std.testing.expectError(error.SignatureVerificationFailed, testServerSignature(&key, set[1], sig[0 .. sig.len - 1], parts));
+        // An ECDSA scheme over an ML-DSA key, an ML-DSA scheme over an EC key.
+        try std.testing.expectError(error.TlsBadSignatureScheme, testServerSignature(&key, .ecdsa_secp256r1_sha256, sig[0..72], parts));
+        var ec: CertificatePublicKey = undefined;
+        var sec1: [65]u8 = @splat(1);
+        sec1[0] = 4;
+        try ec.init(.X9_62_id_ecPublicKey, &sec1);
+        try std.testing.expectError(error.TlsBadSignatureScheme, testServerSignature(&ec, set[1], &sig, parts));
+    }
+}
+
+/// `scheme || u16 length || sig` in `buf`, as a CertificateVerify body.
+fn serverSignatureDecoder(buf: []u8, scheme: tls.SignatureScheme, sig: []const u8) tls.Decoder {
+    mem.writeInt(u16, buf[0..2], @backingInt(scheme), .big);
+    mem.writeInt(u16, buf[2..4], @intCast(sig.len), .big);
+    @memcpy(buf[4..][0..sig.len], sig);
+    return .fromTheirSlice(buf[0 .. 4 + sig.len]);
+}
+
+test "an ML-DSA leaf's key is read through x509 (RFC 9881: no parameters, the set's length); std's AlgorithmCategory maps one to one" {
+    inline for (@typeInfo(Certificate.AlgorithmCategory).@"enum".field_names) |n|
+        try std.testing.expectEqualStrings(n, @tagName(KeyAlgo.ofStd(@field(Certificate.AlgorithmCategory, n))));
+    const oid65 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12 };
+    const key: [1952]u8 = @splat(7);
+    const spki: x509.Spki = .{ .der = "", .algorithm_oid = &oid65, .parameters = null, .key_bits = &key };
+    try std.testing.expectEqual(KeyAlgo.ml_dsa_65, KeyAlgo.ofSpki(spki).?);
+    var p = spki;
+    p.parameters = "\x05\x00";
+    try std.testing.expectEqual(@as(?KeyAlgo, null), KeyAlgo.ofSpki(p));
+    p = spki;
+    p.key_bits = key[0..1312];
+    try std.testing.expectEqual(@as(?KeyAlgo, null), KeyAlgo.ofSpki(p));
+    p = spki;
+    p.algorithm_oid = &[_]u8{ 0x2B, 0x65, 0x71 }; // Ed448: unknown here
+    try std.testing.expectEqual(@as(?KeyAlgo, null), KeyAlgo.ofSpki(p));
+    // A CertificatePublicKey holds ML-DSA-87's 2592-octet key.
+    var big_key: CertificatePublicKey = undefined;
+    const zeros: [2593]u8 = @splat(0);
+    try big_key.init(.ml_dsa_87, zeros[0..2592]);
+    try std.testing.expectError(error.CertificatePublicKeyInvalid, big_key.init(.ml_dsa_87, &zeros));
+}
+
+test "Options.signature_algorithms: non-empty, known, no repeats; the default offers ML-DSA first" {
+    try checkSchemes(&hello.signature_algorithms);
+    try checkSchemes(&.{ hello.mldsa87, hello.mldsa65 });
+    try std.testing.expectError(error.SignatureSchemesInvalid, checkSchemes(&.{}));
+    try std.testing.expectError(error.SignatureSchemesInvalid, checkSchemes(&.{.ed448}));
+    try std.testing.expectError(error.SignatureSchemesInvalid, checkSchemes(&.{.rsa_pkcs1_sha1}));
+    try std.testing.expectError(error.SignatureSchemesInvalid, checkSchemes(&.{ hello.mldsa65, .ed25519, hello.mldsa65 }));
+    try std.testing.expectEqualSlices(tls.SignatureScheme, &.{ hello.mldsa65, hello.mldsa87, hello.mldsa44 }, hello.signature_algorithms[0..3]);
+}
+
+test "standalone ML-KEM-1024 (2026-12-03): the share is the encapsulation key, the answer exactly a ciphertext, the secret ML-KEM's" {
+    var seed: [176]u8 = undefined;
+    for (&seed, 0..) |*b, i| b.* = @truncate(i *% 29 +% 3);
+    var ks = KeyShare.init(&seed);
+    try std.testing.expect(!ks.has(mlkem1024));
+    try ks.ensure(mlkem1024);
+    try std.testing.expect(ks.has(mlkem1024));
+    try std.testing.expect(!ks.has(secp384r1_mlkem1024));
+    const pk_bytes = ks.publicKey(mlkem1024);
+    try std.testing.expectEqual(@as(usize, mlkem.MLKem1024.PublicKey.encoded_length), pk_bytes.len);
+    const pk = try mlkem.MLKem1024.PublicKey.fromBytes(pk_bytes[0..mlkem.MLKem1024.PublicKey.encoded_length]);
+    const m: [32]u8 = @splat(0x42);
+    const es = pk.encapsDeterministic(&m);
+    var long: [mlkem.MLKem1024.ciphertext_length + 1]u8 = @splat(0);
+    @memcpy(long[0..es.ciphertext.len], &es.ciphertext);
+    try std.testing.expectError(error.TlsIllegalParameter, ks.exchange(mlkem1024, &long));
+    try std.testing.expectError(error.TlsIllegalParameter, ks.exchange(mlkem1024, es.ciphertext[1..]));
+    try ks.exchange(mlkem1024, &es.ciphertext);
+    try std.testing.expectEqualSlices(u8, &es.shared_secret, ks.getSharedSecret().?);
+    // The SecP384r1MLKEM1024 share carries the same ML-KEM-1024 key.
+    try ks.ensure(secp384r1_mlkem1024);
+    try std.testing.expectEqualSlices(u8, pk_bytes, ks.publicKey(secp384r1_mlkem1024)[97..]);
+    // Not a default group (Go's list); a supported one.
+    try std.testing.expect(mem.findScalar(tls.NamedGroup, &default_groups, mlkem1024) == null);
+    try checkGroups(&.{mlkem1024}, &.{mlkem1024});
 }

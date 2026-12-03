@@ -64,11 +64,26 @@ pub const max_path_len = max_chain_len + 1;
 /// those are, so copy under the bundle's lock). With `path_out` null only
 /// the verdict.
 pub fn verifyPath(chain: []const []const u8, bundle: *const Certificate.Bundle, now_sec: i64, path_out: ?*[max_path_len][]const u8) Error![]const []const u8 {
+    return verifyPathWith(chain, bundle, &.{}, now_sec, path_out);
+}
+
+/// The most `extra` anchors `verifyPathWith` takes (`Client.Options.anchors`).
+pub const max_extra_anchors = 16;
+
+/// `verifyPath` with `extra` trust anchors (DER) next to the bundle's: the
+/// roots std's `Bundle` cannot hold -- it drops, without a word, every
+/// certificate std's parser does not read, an ML-DSA or SLH-DSA root among
+/// them (`Bundle.parseCert`, `CertificateHasUnrecognizedObjectId`).
+/// `x509.verifyChain` reads them with its own bounded walk and verifies
+/// those algorithms. At most `max_extra_anchors`.
+pub fn verifyPathWith(chain: []const []const u8, bundle: *const Certificate.Bundle, extra: []const []const u8, now_sec: i64, path_out: ?*[max_path_len][]const u8) Error![]const []const u8 {
     if (chain.len == 0 or chain.len > max_chain_len) return error.TlsCertificateNotVerified;
+    if (extra.len > max_extra_anchors) return error.TlsCertificateNotVerified;
     // Trust anchors: the bundle's certificate for every issuer name the chain
     // mentions. `Bundle` keys one certificate per subject, which is all a
-    // path can end in.
-    var anchors: [max_chain_len][]const u8 = undefined;
+    // path can end in. Then the caller's extra anchors, all of them: x509
+    // matches them by name.
+    var anchors: [max_chain_len + max_extra_anchors][]const u8 = undefined;
     var n: usize = 0;
     for (chain) |der| {
         // x509's walk, not std's parser: std refuses a certificate whose own
@@ -82,6 +97,10 @@ pub fn verifyPath(chain: []const []const u8, bundle: *const Certificate.Bundle, 
             anchors[n] = anchor;
             n += 1;
         }
+    }
+    for (extra) |a| {
+        anchors[n] = a;
+        n += 1;
     }
     if (n == 0) return error.TlsCertificateNotVerified;
 

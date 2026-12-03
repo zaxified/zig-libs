@@ -34,12 +34,30 @@ pub const max_ticket_len = 2048;
 /// The longest HelloRetryRequest cookie echoed.
 pub const max_cookie_len = 2048;
 
-/// std's signature_algorithms list, in std's order, plus
+/// ML-DSA (FIPS 204) in TLS 1.3, draft-ietf-tls-mldsa: pure ML-DSA, empty
+/// context, TLS 1.3 only. std's `SignatureScheme` has no names for them.
+pub const mldsa44: tls.SignatureScheme = @fromBackingInt(0x0904);
+pub const mldsa65: tls.SignatureScheme = @fromBackingInt(0x0905);
+pub const mldsa87: tls.SignatureScheme = @fromBackingInt(0x0906);
+
+/// Whether `s` is one of the three ML-DSA schemes.
+pub fn isMlDsa(s: tls.SignatureScheme) bool {
+    return s == mldsa44 or s == mldsa65 or s == mldsa87;
+}
+
+/// The default signature_algorithms list (`Options.signature_algorithms`),
+/// also every scheme the client verifies. std's list, in std's order, plus
 /// ecdsa_secp521r1_sha512 and without rsa_pkcs1_sha1 (zig-libs tlsclient,
 /// 2026-10-26, Go's handshake list: the P-521 server keys Go's client
 /// verifies -- std's list lacked it, so a P-521-only TLS 1.3 server had no
-/// scheme to sign with; SHA-1 handshake signatures are refused, RFC 9155).
+/// scheme to sign with; SHA-1 handshake signatures are refused, RFC 9155),
+/// with ML-DSA-65, -87 and -44 in front (2026-12-03), OpenSSL 3.5's default
+/// order: a server holding an ML-DSA certificate next to a classical one
+/// picks the post-quantum one.
 pub const signature_algorithms = [_]tls.SignatureScheme{
+    mldsa65,
+    mldsa87,
+    mldsa44,
     .ecdsa_secp256r1_sha256,
     .ecdsa_secp384r1_sha384,
     .ecdsa_secp521r1_sha512,
@@ -80,6 +98,8 @@ pub const Params = struct {
     versions: []const tls.ProtocolVersion,
     groups: []const tls.NamedGroup,
     shares: []const Share,
+    /// The signature_algorithms extension's list, most preferred first.
+    signature_algorithms: []const tls.SignatureScheme = &signature_algorithms,
     /// A prebuilt ALPN extension (type, length, list), or "".
     alpn_ext: []const u8 = "",
     status_request: bool = false,
@@ -125,8 +145,8 @@ pub fn write(buf: []u8, p: Params) Error![]u8 {
     }
     {
         const e = try w.ext(@backingInt(tls.ExtensionType.signature_algorithms));
-        try w.int(u16, @intCast(2 * signature_algorithms.len));
-        for (signature_algorithms) |s| try w.int(u16, @backingInt(s));
+        try w.int(u16, @intCast(2 * p.signature_algorithms.len));
+        for (p.signature_algorithms) |s| try w.int(u16, @backingInt(s));
         w.close(e);
     }
     {

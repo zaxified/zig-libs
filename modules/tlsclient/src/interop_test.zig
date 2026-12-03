@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const Client = @import("Client.zig");
+const hello_msg = @import("hello.zig");
 const x509 = @import("x509");
 const testing = std.testing;
 
@@ -259,6 +260,8 @@ const Ext = struct {
     max_version: std.crypto.tls.ProtocolVersion = .tls_1_3,
     groups: []const std.crypto.tls.NamedGroup = &Client.default_groups,
     key_share_groups: []const std.crypto.tls.NamedGroup = &Client.default_key_share_groups,
+    signature_algorithms: []const std.crypto.tls.SignatureScheme = &hello_msg.signature_algorithms,
+    anchors: []const []const u8 = &.{},
     connection_info: ?*Client.ConnectionInfo = null,
     verify_connection: ?Client.VerifyConnection = null,
     client_auth_select: ?Client.ClientAuthSelect = null,
@@ -318,6 +321,8 @@ fn session(io: std.Io, port: u16, bundle: *std.crypto.Certificate.Bundle, ext: E
         .max_version = ext.max_version,
         .groups = ext.groups,
         .key_share_groups = ext.key_share_groups,
+        .signature_algorithms = ext.signature_algorithms,
+        .anchors = ext.anchors,
         .connection_info = ext.connection_info,
         .verify_connection = ext.verify_connection,
         .client_auth_select = ext.client_auth_select,
@@ -1367,7 +1372,7 @@ fn findExt(hello: []const u8, at: usize, typ: u16) !struct { at: usize, len: usi
     return error.TestExtensionMissing;
 }
 
-test "std profile: with std's groups and shares the ClientHello is std's, plus the three ECDHE_ECDSA suites and Go's handshake signature schemes" {
+test "std profile: with std's groups and shares the ClientHello is std's, plus the three ECDHE_ECDSA suites and Go's handshake signature schemes behind ML-DSA's" {
     var a: [4096]u8 = undefined;
     var b: [4096]u8 = undefined;
     const ours = try clientHello(Client, &a, &.{});
@@ -1386,19 +1391,21 @@ test "std profile: with std's groups and shares the ClientHello is std's, plus t
     // ... the compression methods the same, and in the extensions only
     // signature_algorithms differs (2026-10-26, Go's handshake list):
     // ecdsa_secp521r1_sha512 (0x0603) after ecdsa_secp384r1_sha384 (0x0503),
-    // rsa_pkcs1_sha1 (0x0201) gone -- the same length.
+    // rsa_pkcs1_sha1 (0x0201) gone; and (2026-12-03) ML-DSA-65, -87, -44
+    // (0x0905, 0x0906, 0x0904) in front, OpenSSL 3.5's order -- 6 bytes more.
     try testing.expectEqualSlices(u8, theirs[ins..][0..2], ours[ins + 6 ..][0..2]);
     const ext_t = ins + 2;
     const ext_o = ins + 6 + 2;
-    try testing.expectEqual(std.mem.readInt(u16, theirs[ext_t..][0..2], .big), std.mem.readInt(u16, ours[ext_o..][0..2], .big));
+    try testing.expectEqual(std.mem.readInt(u16, theirs[ext_t..][0..2], .big) + 6, std.mem.readInt(u16, ours[ext_o..][0..2], .big));
     const sig_t = try findExt(theirs, ext_t, 0x000d);
     const sig_o = try findExt(ours, ext_o, 0x000d);
     try testing.expectEqual(sig_t.at - ext_t, sig_o.at - ext_o);
-    try testing.expectEqual(sig_t.len, sig_o.len);
+    try testing.expectEqual(sig_t.len + 6, sig_o.len);
     const list_t = theirs[sig_t.at + 6 .. sig_t.at + sig_t.len];
     const list_o = ours[sig_o.at + 6 .. sig_o.at + sig_o.len];
     var want: [64]u8 = undefined;
-    var n: usize = 0;
+    @memcpy(want[0..6], "\x09\x05\x09\x06\x09\x04");
+    var n: usize = 6;
     var i: usize = 0;
     while (i < list_t.len) : (i += 2) {
         if (std.mem.eql(u8, list_t[i..][0..2], "\x02\x01")) continue;
@@ -1412,9 +1419,9 @@ test "std profile: with std's groups and shares the ClientHello is std's, plus t
     try testing.expectEqualSlices(u8, want[0..n], list_o);
     try testing.expectEqualSlices(u8, theirs[ext_t + 2 .. sig_t.at], ours[ext_o + 2 .. sig_o.at]);
     try testing.expectEqualSlices(u8, theirs[sig_t.at + sig_t.len ..], ours[sig_o.at + sig_o.len ..]);
-    // ... and the length fields in front grown by 6.
-    try testing.expectEqual(std.mem.readInt(u16, theirs[3..5], .big) + 6, std.mem.readInt(u16, ours[3..5], .big));
-    try testing.expectEqual(std.mem.readInt(u24, theirs[6..9], .big) + 6, std.mem.readInt(u24, ours[6..9], .big));
+    // ... and the length fields in front grown by 6 + 6.
+    try testing.expectEqual(std.mem.readInt(u16, theirs[3..5], .big) + 12, std.mem.readInt(u16, ours[3..5], .big));
+    try testing.expectEqual(std.mem.readInt(u24, theirs[6..9], .big) + 12, std.mem.readInt(u24, ours[6..9], .big));
     try testing.expectEqualSlices(u8, theirs[9..cs], ours[9..cs]);
     try testing.expectEqualSlices(u8, theirs[cs + 2 .. ins], ours[cs + 2 .. ins]);
 }
@@ -1522,4 +1529,114 @@ test "interop: Go 1.26's NIST hybrids SecP256r1MLKEM768 and SecP384r1MLKEM1024 a
         try testing.expectEqual(g[1], ci.negotiated_group.?);
         try testing.expect(ci.hello_retry_request);
     }
+}
+
+/// `argv` in `dir`; a failure (no openssl, one without ML-DSA) skips.
+fn runIn(io: std.Io, dir: std.Io.Dir, argv: []const []const u8) !void {
+    const r = std.process.run(testing.allocator, io, .{ .argv = argv, .cwd = .{ .dir = dir } }) catch return error.SkipZigTest;
+    testing.allocator.free(r.stdout);
+    testing.allocator.free(r.stderr);
+    switch (r.term) {
+        .exited => |c| if (c != 0) return error.SkipZigTest,
+        else => return error.SkipZigTest,
+    }
+}
+
+/// A throwaway post-quantum PKI written by OpenSSL (3.5+) into `dir`: an
+/// ML-DSA-65 root (`pq-root.pem` / `.der`, its key `pqca.key`) and one server
+/// leaf per parameter set (`pq44`, `pq65`, `pq87` `.pem` + `.key`) for
+/// good.example.test -- every signature in every chain ML-DSA. Returns the
+/// root's DER.
+fn pqPki(io: std.Io, dir: std.Io.Dir, root_der: []u8) ![]const u8 {
+    try runIn(io, dir, &.{ "openssl", "req", "-x509", "-newkey", "mldsa65", "-nodes", "-keyout", "pqca.key", "-out", "pq-root.pem", "-days", "2", "-subj", "/CN=tlsclient test ML-DSA root", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign" });
+    try dir.writeFile(io, .{ .sub_path = "leaf.cnf", .data = "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:good.example.test\n" });
+    inline for (.{ "44", "65", "87" }, 0..) |set, i| {
+        try runIn(io, dir, &.{ "openssl", "req", "-newkey", "mldsa" ++ set, "-nodes", "-keyout", "pq" ++ set ++ ".key", "-out", "pq" ++ set ++ ".csr", "-subj", "/CN=good.example.test" });
+        try runIn(io, dir, &.{ "openssl", "x509", "-req", "-in", "pq" ++ set ++ ".csr", "-CA", "pq-root.pem", "-CAkey", "pqca.key", "-set_serial", std.fmt.comptimePrint("{d}", .{i + 2}), "-days", "2", "-extfile", "leaf.cnf", "-out", "pq" ++ set ++ ".pem" });
+    }
+    try runIn(io, dir, &.{ "openssl", "x509", "-in", "pq-root.pem", "-outform", "DER", "-out", "pq-root.der" });
+    return dir.readFile(io, "pq-root.der", root_der);
+}
+
+const mldsa_only = [_]std.crypto.tls.SignatureScheme{ hello_msg.mldsa65, hello_msg.mldsa87, hello_msg.mldsa44 };
+
+test "interop (2026-12-03): ML-DSA-44/65/87 server certificates under an ML-DSA root, trusted through Options.anchors; std's Bundle drops that root" {
+    const io = testing.io;
+    var tmp = try setUp(io);
+    defer tmp.cleanup();
+    var root_buf: [8192]u8 = undefined;
+    const root = try pqPki(io, tmp.dir, &root_buf);
+    var empty: std.crypto.Certificate.Bundle = .empty;
+    defer empty.deinit(testing.allocator);
+    // std's Bundle skips the root (CertificateHasUnrecognizedObjectId): it
+    // holds nothing, so `ca = .bundle` alone cannot trust an ML-DSA PKI. The
+    // day it keeps the root, this goes red and `anchors` may be retired.
+    var std_bundle: std.crypto.Certificate.Bundle = .empty;
+    defer std_bundle.deinit(testing.allocator);
+    try std_bundle.addCertsFromFilePath(testing.allocator, io, std.Io.Clock.real.now(io), tmp.dir, "pq-root.pem");
+    try testing.expectEqual(@as(usize, 0), std_bundle.map.count());
+    inline for (.{ "44", "65", "87" }) |set| {
+        // The default list (ML-DSA first) and the ML-DSA-only one.
+        inline for (.{ &hello_msg.signature_algorithms, &mldsa_only }) |schemes| {
+            var srv = try Server.startProto(io, tmp.dir, "-tls1_3", "pq" ++ set ++ ".pem", "pq" ++ set ++ ".key", "pq-root.pem", &.{"-rev"});
+            defer srv.stop(io);
+            var storage: [32 * 1024]u8 = undefined;
+            var ci: Client.ConnectionInfo = .init(&storage);
+            const s = try session(io, srv.port, &empty, .{ .anchors = &.{root}, .signature_algorithms = schemes, .connection_info = &ci });
+            try testing.expectEqualStrings("olleh", s.echo[0..s.echo_len]);
+            // The default groups: X25519MLKEM768 -- key exchange and
+            // authentication both post-quantum.
+            try testing.expectEqual(std.crypto.tls.NamedGroup.x25519_ml_kem768, ci.negotiated_group.?);
+            // The verified path ends in the anchor (the server sends the
+            // root too, so the path runs leaf, root as sent, anchor).
+            const path = ci.verifiedChain();
+            try testing.expect(path.len >= 2);
+            try testing.expectEqualSlices(u8, root, path[path.len - 1]);
+        }
+    }
+    // Without the anchor (the bundle std built from the same root): refused.
+    var srv = try Server.startProto(io, tmp.dir, "-tls1_3", "pq65.pem", "pq65.key", "pq-root.pem", &.{"-rev"});
+    defer srv.stop(io);
+    try testing.expectError(error.TlsCertificateNotVerified, session(io, srv.port, &std_bundle, .{}));
+}
+
+test "interop (2026-12-03): signature_algorithms = ML-DSA only refuses an ECDSA server (handshake_failure from OpenSSL), in TLS 1.3 and TLS 1.2" {
+    const io = testing.io;
+    var tmp = try setUp(io);
+    defer tmp.cleanup();
+    var bundle = try rootBundle(io, tmp.dir);
+    defer bundle.deinit(testing.allocator);
+    inline for (.{ "-tls1_3", "-tls1_2" }) |proto| {
+        var srv = try Server.startProto(io, tmp.dir, proto, "leaf.pem", "leaf.key.pem", "inter.pem", &.{"-rev"});
+        defer srv.stop(io);
+        var alert: std.crypto.tls.Alert = undefined;
+        try testing.expectError(error.TlsAlert, session(io, srv.port, &bundle, .{ .signature_algorithms = &mldsa_only, .alert = &alert }));
+        try testing.expectEqual(std.crypto.tls.Alert.Description.handshake_failure, alert.description);
+    }
+}
+
+test "interop (2026-12-03): standalone ML-KEM-1024 (CNSA 2.0) against OpenSSL 3.5 -- offered alone, and reached by a HelloRetryRequest from the default shares" {
+    const io = testing.io;
+    var tmp = try setUp(io);
+    defer tmp.cleanup();
+    var bundle = try rootBundle(io, tmp.dir);
+    defer bundle.deinit(testing.allocator);
+    const cases = .{
+        .{ &[_]std.crypto.tls.NamedGroup{Client.mlkem1024}, &[_]std.crypto.tls.NamedGroup{Client.mlkem1024}, false },
+        .{ &Client.supported_groups, &Client.default_key_share_groups, true },
+    };
+    inline for (cases) |c| {
+        var srv = try Server.startProto(io, tmp.dir, "-tls1_3", "leaf.pem", "leaf.key.pem", "inter.pem", &.{ "-groups", "MLKEM1024", "-rev" });
+        defer srv.stop(io);
+        var storage: [16 * 1024]u8 = undefined;
+        var ci: Client.ConnectionInfo = .init(&storage);
+        const s = try session(io, srv.port, &bundle, .{ .groups = c[0], .key_share_groups = c[1], .connection_info = &ci });
+        try testing.expectEqualStrings("olleh", s.echo[0..s.echo_len]);
+        try testing.expectEqual(Client.mlkem1024, ci.negotiated_group.?);
+        try testing.expectEqual(c[2], ci.hello_retry_request);
+    }
+    // The default groups do not list it: OpenSSL finds no group in common.
+    var srv = try Server.startProto(io, tmp.dir, "-tls1_3", "leaf.pem", "leaf.key.pem", "inter.pem", &.{ "-groups", "MLKEM1024", "-rev" });
+    defer srv.stop(io);
+    try testing.expectError(error.TlsAlert, session(io, srv.port, &bundle, .{}));
 }
