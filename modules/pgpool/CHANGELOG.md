@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-03** — Faster under contention: the pool spins briefly before it sleeps on its lock
+  (`std.Io.Mutex` sleeps at the first contention, and the pool holds the lock for a few dozen
+  instructions). 8 tasks over 4 connections: 0.65 ms per 4000 loans, was 1.46 ms. A comparative
+  benchmark against pgx's pgxpool, `zig build bench-pgpool`.
+
 - **2026-12-03** — Second review round fixes, with tests:
   - `deinit` waits for a `maintain`, `run` or `warm` in progress (each could still touch the
     pool after it was freed); after `close` they return at once.
