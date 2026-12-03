@@ -1602,7 +1602,13 @@ noise	ReleaseFast	transport	1	6	aed909e5ba5a6d9d	b4443cf65f6c3849
 # 2026-12-02 — digest only (tlsclient/keycodec sources changed in pg P2.7/P2.8): counts re-measured
 # locally, unchanged (kex 3, cv 30 in-file); --stacks innermost frames = the documented classes
 # (P-256/P-384 fromBytes, p256 comb, std ECDSA internals), none in tlsclient/src.
-tlsclient	ReleaseFast	kex	1	3	0e62daba1e489fdf	c72177e1594131b1
+# 2026-12-03 — post-quantum client (ML-DSA server/client certificates, ML-KEM-1024, anchors):
+# counts re-measured, unchanged on both CPUs (skylake kex 3 / cv 30, x86_64 kex 5 / cv 33,
+# unattr 0); --stacks innermost frames = std pcurves/ECDSA/Ed25519, mem.trimStart, one p256
+# comb frame, Writer witness -- none in tlsclient/src, none from ML-DSA. kex output pins (both
+# CPUs) moved with the ClientHello (ML-DSA schemes offered first). The cv row does not sign
+# with ML-DSA (std's signer, measured by no row yet; harness comment).
+tlsclient	ReleaseFast	kex	1	3	eac034e7ad4f3d31	f8f35ced2b3dfa6f
 # 2026-10-13 (S2 R6) — cv 18 -> 32: the harness also signs a TLS 1.2
 # handshake-messages digest (`.digest` input) with the P-256 and P-384 keys
 # under ECDSA+SHA384. The 14 new contexts are std's Ecdsa(P256, Sha384)
@@ -1615,7 +1621,7 @@ tlsclient	ReleaseFast	kex	1	3	0e62daba1e489fdf	c72177e1594131b1
 # its two contexts (`fromBytes`/`sign` in ed25519.zig under generateDeterministic/sign); the ECDSA
 # P-256/P-384 contexts are the same sites with `pcMul16 < mul` now the top frame (attribution).
 # No new site (normalised --stacks diff vs B0).
-tlsclient	ReleaseFast	cv	1	30	04068517fb947e5b	a92e71f50313cf2b
+tlsclient	ReleaseFast	cv	1	30	04d48895e4888975	a92e71f50313cf2b
 # dtls (2026-10-10) — hs: in-memory PSK handshake (AES-128-GCM), the PSK
 # tainted on both sides; app: after an untainted handshake both directions'
 # record keys (key, IV, sn mask key) tainted, send/recv both ways under
@@ -2606,8 +2612,8 @@ ct25519	ReleaseFast	x25519	1	1	9b7bd7b74182230c	8af2fe8213b778aa	cpu=x86_64
 hpke	ReleaseFast	x25519_decap	1	1	988bf797e9128852	c0cee0a8c6bf72c3	cpu=x86_64
 hpke	ReleaseFast	x25519_authdecap	1	2	988bf797e9128852	05af25d1d0e3943d	cpu=x86_64
 hpke	ReleaseFast	xwing_decap	1	1	9792528fc668b453	a1bdb379c24261c4	cpu=x86_64
-tlsclient	ReleaseFast	kex	1	5	0e62daba1e489fdf	dcbfcf24be022c59	cpu=x86_64 control=1 trap=1
-tlsclient	ReleaseFast	cv	1	33	04068517fb947e5b	a92e71f50313cf2b	cpu=x86_64
+tlsclient	ReleaseFast	kex	1	5	eac034e7ad4f3d31	d66180e191a6dbb9	cpu=x86_64 control=1 trap=1
+tlsclient	ReleaseFast	cv	1	33	04d48895e4888975	a92e71f50313cf2b	cpu=x86_64
 tlsserver	ReleaseFast	hs	1	22	60af83745b8ab0b4	18b712e147be54c3	cpu=x86_64
 tlsserver	ReleaseFast	ech	1	442	60af83745b8ab0b4	c257fcbb1b68d8df	cpu=x86_64
 wireguard	ReleaseFast	handshake	1	13	e3bba5e674102f92	40f18e84501394fa	cpu=x86_64
