@@ -308,3 +308,15 @@ fn extensible(w: ?*Writer, s: []const u8, i: *usize, attr: []const u8, colon: us
     }
     return ber.tlvSize(content);
 }
+
+test "mutation 2026-12-03: valueLen refuses raw parentheses and NUL" {
+    try std.testing.expectError(error.InvalidFilter, valueLen("a)b", false));
+    try std.testing.expectError(error.InvalidFilter, valueLen("a(b", false));
+    try std.testing.expectError(error.InvalidFilter, valueLen("a\x00b", false));
+    try std.testing.expectEqual(@as(usize, 3), try valueLen("a\\41b", false));
+}
+
+test "mutation 2026-12-03: emitValue returns the size of the element it describes" {
+    // "a\41" unescapes to 2 octets: OCTET STRING 04 02 61 41 = 4 octets
+    try std.testing.expectEqual(@as(usize, 4), try emitValue(null, ber.tag.octet_string, "a\\41", false));
+}

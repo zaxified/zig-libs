@@ -55,6 +55,13 @@ pub const Error = error{
     ProtocolViolation,
     /// A response larger than `Client.max_message_size`.
     MessageTooLarge,
+    /// A search's entries and references past `Client.max_result_size`.
+    ResultTooLarge,
+    /// `bindSimple` with a name and an empty password: an "unauthenticated"
+    /// bind (RFC 4513 §5.1.2), which some servers answer with success
+    /// without checking anything. Refused before sending, as go-ldap's
+    /// ErrEmptyPassword.
+    EmptyPassword,
     /// The stream ended, a read or write failed, or the server sent a Notice
     /// of Disconnection.
     ConnectionLost,
@@ -62,6 +69,7 @@ pub const Error = error{
 };
 
 pub const default_max_message_size = 16 * 1024 * 1024;
+pub const default_max_result_size = 64 * 1024 * 1024;
 
 /// What `search` returns. Everything in it lives in `arena`.
 pub const SearchResult = struct {
@@ -85,6 +93,11 @@ pub const Client = struct {
     writer: *std.Io.Writer,
     /// Largest LDAPMessage (content octets) accepted from the server.
     max_message_size: usize = default_max_message_size,
+    /// Most memory one `search` result may take (its arena), checked after
+    /// each entry or reference: `SearchRequest.size_limit` is the server's
+    /// to enforce, and a server that ignores it would otherwise be read to
+    /// the end.
+    max_result_size: usize = default_max_result_size,
     next_id: i32 = 1,
     dn_buf: [256]u8 = undefined,
     diag_buf: [256]u8 = undefined,
@@ -94,15 +107,19 @@ pub const Client = struct {
     }
 
     /// Simple bind (RFC 4513 §5.1). `name` and `password` both empty is an
-    /// anonymous bind. A non-empty name with an empty password is an
-    /// "unauthenticated" bind, which servers normally refuse; it is sent as
-    /// given.
+    /// anonymous bind. A non-empty name with an empty password is the
+    /// "unauthenticated" mechanism (§5.1.2), which a server may answer with
+    /// success without authenticating anyone: refused with
+    /// `error.EmptyPassword`, nothing sent. The password goes in clear:
+    /// use a connection the caller has protected (TLS) for anything but an
+    /// anonymous bind.
     ///
     /// The returned strings are copied into the client (truncated to 256 bytes
     /// each) and stay valid until the next call on this `Client`; the call
     /// itself does not allocate for the result. `gpa` is only used for the
     /// response buffer.
     pub fn bindSimple(c: *Client, gpa: std.mem.Allocator, name: []const u8, password: []const u8) Error!LdapResult {
+        if (name.len != 0 and password.len == 0) return error.EmptyPassword;
         const id = c.takeId();
         wire.writeBindRequest(c.writer, id, name, password) catch return error.ConnectionLost;
         c.writer.flush() catch return error.ConnectionLost;
@@ -150,10 +167,14 @@ pub const Client = struct {
             }
             if (msg.id != id) continue;
             switch (msg.op) {
-                wire.op.search_entry => try entries.append(a, try wire.decodeEntry(a, msg.body)),
+                wire.op.search_entry => {
+                    try entries.append(a, try wire.decodeEntry(a, msg.body));
+                    if (arena.queryCapacity() > c.max_result_size) return error.ResultTooLarge;
+                },
                 wire.op.search_reference => {
                     const uris = try wire.decodeReference(a, msg.body);
                     try refs.appendSlice(a, uris);
+                    if (arena.queryCapacity() > c.max_result_size) return error.ResultTooLarge;
                 },
                 wire.op.search_done => {
                     const done = try wire.dupeResult(a, try wire.decodeResult(msg.body));

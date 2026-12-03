@@ -819,3 +819,397 @@ test "Client: responses above max_message_size are refused before reading them" 
     c.max_message_size = 12;
     _ = try c.bindSimple(testing.allocator, "", "");
 }
+
+test "review 2026-12-03: a name with an empty password is refused before sending" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    var c = newClient(hx(bind_ok), &rd, &out, &wr);
+    try testing.expectError(error.EmptyPassword, c.bindSimple(testing.allocator, "cn=a", ""));
+    try testing.expectEqual(@as(usize, 0), wr.buffered().len);
+    // the anonymous bind (both empty) still goes
+    const r = try c.bindSimple(testing.allocator, "", "");
+    try testing.expectEqual(ldap.ResultCode.success, r.code);
+}
+
+test "review 2026-12-03: a search result past max_result_size ends the call" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    // an entry, then a reference: each is checked when it arrives
+    inline for (.{ entry_b ++ " " ++ done_ok, ref_h ++ " " ++ done_ok }) |script| {
+        var c = newClient(hx(script), &rd, &out, &wr);
+        c.next_id = 2;
+        c.max_result_size = 0;
+        try testing.expectError(error.ResultTooLarge, c.search(testing.allocator, .{ .base = "", .scope = .base_object }));
+        // under the default bound the same answer is read whole
+        c = newClient(hx(script), &rd, &out, &wr);
+        c.next_id = 2;
+        var res = try c.search(testing.allocator, .{ .base = "", .scope = .base_object });
+        defer res.deinit();
+        try testing.expectEqual(@as(usize, 1), res.entries.len + res.references.len);
+    }
+}
+
+test "review 2026-12-03: the limits reach the protocol's INTEGER range" {
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const max = std.math.maxInt(u31);
+    try ldap.wire.writeSearchRequest(&w, 1, .{ .base = "", .scope = .base_object, .size_limit = max, .time_limit_s = max });
+    // both go as 02 04 7f ff ff ff, the largest positive INTEGER of four octets
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), &.{ 0x02, 0x04, 0x7f, 0xff, 0xff, 0xff, 0x02, 0x04, 0x7f, 0xff, 0xff, 0xff }) != null);
+}
+
+// ---- mutation 2026-12-03: tests added for the survivors of the whole-module audit ----
+
+test "mutation 2026-12-03: BER identifier octet: only all five low bits set is the multi-octet escape" {
+    // 0x8f = [CONTEXT 15], 0x2f = constructed universal 15: low bits 01111, an ordinary identifier
+    var r = ber.Reader.init(hx("8f 01 61 2f 00"));
+    const e = try r.next();
+    try testing.expectEqual(@as(u8, 0x8f), e.tag);
+    try testing.expectEqualStrings("a", e.content);
+    const e2 = try r.next();
+    try testing.expectEqual(@as(u8, 0x2f), e2.tag);
+    try testing.expectEqual(@as(usize, 0), e2.content.len);
+    try testing.expect(r.atEnd());
+    // 0x5f has all five low bits set: the escape, refused
+    r = ber.Reader.init(hx("5f 01 61"));
+    try testing.expectError(error.ProtocolViolation, r.next());
+}
+
+test "mutation 2026-12-03: BER length octets at the 0x7f / 0x80 and 4-octet boundaries" {
+    // 0x80 is the indefinite form (X.690 8.1.3.6), never a short length of 128, even with 128 octets behind it
+    const indef = hx("04 80") ++ rep('a', 128);
+    var r = ber.Reader.init(indef);
+    try testing.expectError(error.ProtocolViolation, r.next());
+    // 0x7f is still the short form: 127 content octets
+    const short = hx("04 7f") ++ rep('b', 127);
+    r = ber.Reader.init(short);
+    try testing.expectEqual(@as(usize, 127), (try r.next()).content.len);
+    try testing.expect(r.atEnd());
+    // first octet 0xc1: long form announcing 0x41 = 65 length octets, refused
+    // (not "1 length octet" with the top bits dropped)
+    r = ber.Reader.init(hx("04 c1 01 61"));
+    try testing.expectError(error.ProtocolViolation, r.next());
+    // four length octets are the most accepted
+    r = ber.Reader.init(hx("04 84 00 00 00 01 61"));
+    try testing.expectEqualStrings("a", try r.expect(ber.tag.octet_string));
+    try testing.expect(r.atEnd());
+    // a long-form length that ends exactly at the end of the buffer: zero content octets
+    r = ber.Reader.init(hx("04 81 00"));
+    const e = try r.next();
+    try testing.expectEqual(@as(usize, 0), e.content.len);
+    try testing.expect(r.atEnd());
+}
+
+test "mutation 2026-12-03: BER decodeInt takes 8 octets, decodeBool treats any non-zero octet as TRUE" {
+    try testing.expectEqual(@as(i64, 0x0102030405060708), try ber.decodeInt(hx("01 02 03 04 05 06 07 08")));
+    try testing.expectEqual(std.math.minInt(i64), try ber.decodeInt(hx("80 00 00 00 00 00 00 00")));
+    try testing.expectEqual(@as(i64, -1), try ber.decodeInt(hx("ff ff ff ff ff ff ff ff")));
+    try testing.expect(try ber.decodeBool(&.{0xff}));
+    try testing.expect(try ber.decodeBool(&.{0x02}));
+    try testing.expect(!(try ber.decodeBool(&.{0x00})));
+}
+
+test "mutation 2026-12-03: decode: result codes up to 2^32 - 1, none beyond" {
+    // ENUMERATED 0x80000000 = 0a 05 00 80 00 00 00 (a leading 00 keeps it positive)
+    const hi = try wire.decodeResult(hx("0a 05 00 80 00 00 00 04 00 04 00"));
+    try testing.expectEqual(@as(u32, 0x80000000), @backingInt(hi.code));
+    const top = try wire.decodeResult(hx("0a 05 00 ff ff ff ff 04 00 04 00"));
+    try testing.expectEqual(@as(u32, 0xffffffff), @backingInt(top.code));
+    try testing.expectError(error.ProtocolViolation, wire.decodeResult(hx("0a 05 01 00 00 00 00 04 00 04 00")));
+}
+
+test "mutation 2026-12-03: decode: the referral [3] is consumed, anything else is left" {
+    // referral [3] SEQUENCE OF URI = a3 05 { 04 03 "abc" }
+    var r = ber.Reader.init(hx("0a 01 0a 04 00 04 00 a3 05 04 03 61 62 63"));
+    const res = try wire.decodeResultAt(&r);
+    try testing.expectEqual(ldap.ResultCode.referral, res.code);
+    try testing.expect(r.atEnd());
+    // a primitive [3] (0x83) is not the referral; nor is a constructed [4] (0xa4)
+    r = ber.Reader.init(hx("0a 01 00 04 00 04 00 83 01 61"));
+    _ = try wire.decodeResultAt(&r);
+    try testing.expectEqual(@as(?u8, 0x83), r.peekTag());
+    r = ber.Reader.init(hx("0a 01 00 04 00 04 00 a4 00"));
+    _ = try wire.decodeResultAt(&r);
+    try testing.expectEqual(@as(?u8, 0xa4), r.peekTag());
+}
+
+test "mutation 2026-12-03: dupeResult copies both strings" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var dn = "dc=x".*;
+    var diag = "bad".*;
+    const out = try wire.dupeResult(arena.allocator(), .{ .code = .success, .matched_dn = &dn, .diagnostic = &diag });
+    dn[0] = 'X';
+    diag[0] = 'X';
+    try testing.expectEqualStrings("dc=x", out.matched_dn);
+    try testing.expectEqualStrings("bad", out.diagnostic);
+}
+
+test "mutation 2026-12-03: an ExtendedResponse without a responseName is not the notice" {
+    try testing.expect(!try wire.isNoticeOfDisconnection(hx("0a 01 34 04 00 04 00")));
+    // another context element (responseValue [11]) before the end: still not the notice
+    try testing.expect(!try wire.isNoticeOfDisconnection(hx("0a 01 34 04 00 04 00 8b 01 61")));
+}
+
+fn nested(buf: []u8, comptime open: []const u8, k: usize) []const u8 {
+    var len: usize = 0;
+    for (0..k) |_| {
+        @memcpy(buf[len..][0..open.len], open);
+        len += open.len;
+    }
+    @memcpy(buf[len..][0..5], "(a=b)");
+    len += 5;
+    for (0..k) |_| {
+        buf[len] = ')';
+        len += 1;
+    }
+    return buf[0..len];
+}
+
+test "mutation 2026-12-03: filter nesting counts and/or levels, in the size pass as well" {
+    const n = ldap.max_filter_depth;
+    var text: [1024]u8 = undefined;
+    var out: [1024]u8 = undefined;
+    inline for (.{ "(&", "(|" }) |open| {
+        // n - 1 wrappers around one simple filter = depth n: accepted by both entry points
+        const ok = nested(&text, open, n - 1);
+        var w = std.Io.Writer.fixed(&out);
+        try ldap.writeFilter(&w, ok);
+        // each wrapper adds a0/a1 + length; the 63 levels sizes 10, 12, ..., 128, 131, 134, 137
+        try testing.expectEqual(@as(usize, 137), w.buffered().len);
+        try testing.expectEqual(@as(usize, 137), try ldap.filterSize(ok));
+        try testing.expectEqualSlices(u8, hx("81 86"), w.buffered()[1..3]);
+        try testing.expectEqualSlices(u8, hx("a3 06 04 01 61 04 01 62"), w.buffered()[129..137]);
+        // one more wrapper = depth n + 1: refused, nothing written
+        try expectBadFilter(nested(&text, open, n));
+    }
+}
+
+test "mutation 2026-12-03: filter: a composite must be closed by its own parenthesis" {
+    try expectBadFilter("(&(a=b)x");
+    try expectBadFilter("(|(a=b)x");
+    try expectBadFilter("(!(a=b)x");
+}
+
+test "mutation 2026-12-03: filter: extensible match grammar edges" {
+    // the filter ends right after a colon
+    try expectBadFilter("(a:");
+    try expectBadFilter("(a:dn:");
+    // a token that runs to the end of the text
+    try expectBadFilter("(a:b");
+    // a token must be followed by a colon, not by the closing parenthesis
+    try expectBadFilter("(a:b)=v)");
+    // a second `dn` after the first one is the matching rule named "dn"
+    // extensibleMatch [9] { matchingRule [1] "dn" (4), type [2] "a" (3), matchValue [3] "v" (3), dnAttributes [4] TRUE (3) } = 13 (0d)
+    try expectFilter("(a:dn:dn:=v)", "a9 0d 81 02 64 6e 82 01 61 83 01 76 84 01 ff");
+    // `dn` comes before the rule, never after it
+    try expectBadFilter("(a:1.2:dn:=v)");
+}
+
+const FlushProbe = struct {
+    w: std.Io.Writer,
+    buf: [256]u8 = undefined,
+    flushes: usize = 0,
+    pending_at_flush: usize = 0,
+
+    fn init(p: *FlushProbe) void {
+        p.* = .{ .w = .{ .vtable = &.{ .drain = drain, .flush = flush }, .buffer = &p.buf } };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        _ = w;
+        _ = data;
+        _ = splat;
+        return error.WriteFailed; // the 256-byte buffer holds every request below
+    }
+
+    fn flush(w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const p: *FlushProbe = @fieldParentPtr("w", w);
+        p.flushes += 1;
+        p.pending_at_flush += w.end;
+        w.end = 0;
+    }
+};
+
+test "mutation 2026-12-03: every request is flushed after it is written" {
+    var p: FlushProbe = undefined;
+    var rd = std.Io.Reader.fixed(hx(bind_ok));
+    p.init();
+    var c = ldap.Client.init(&rd, &p.w);
+    _ = try c.bindSimple(testing.allocator, "", "");
+    try testing.expectEqual(@as(usize, 1), p.flushes);
+    try testing.expectEqual(hx(sent_bind).len, p.pending_at_flush);
+
+    rd = std.Io.Reader.fixed(hx(done_ok));
+    p.init();
+    c = ldap.Client.init(&rd, &p.w);
+    c.next_id = 2;
+    var res = try c.search(testing.allocator, .{ .base = "dc=x", .scope = .whole_subtree, .attributes = &.{ "cn", "mail" } });
+    res.deinit();
+    try testing.expectEqual(@as(usize, 1), p.flushes);
+    try testing.expectEqual(hx(sent_search).len, p.pending_at_flush);
+
+    rd = std.Io.Reader.fixed("");
+    p.init();
+    c = ldap.Client.init(&rd, &p.w);
+    try c.unbind();
+    try testing.expectEqual(@as(usize, 1), p.flushes);
+    try testing.expectEqual(@as(usize, 7), p.pending_at_flush);
+}
+
+test "mutation 2026-12-03: bind skips answers with other ids, and id 0 is never an answer" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    // an answer for id 9 (a SearchResultDone) in front of ours is skipped
+    var c = newClient(hx(other_id ++ " " ++ bind_ok), &rd, &out, &wr);
+    const r = try c.bindSimple(testing.allocator, "", "");
+    try testing.expectEqual(ldap.ResultCode.success, r.code);
+    // message id 0 is reserved for unsolicited notifications (RFC 4511 4.1.1.1): even when the
+    // client's own id is 0, a BindResponse carrying 0 is not the answer
+    c = newClient(hx("30 0c 02 01 00 61 07 0a 01 00 04 00 04 00"), &rd, &out, &wr);
+    c.next_id = 0;
+    try testing.expectError(error.ConnectionLost, c.bindSimple(testing.allocator, "", ""));
+}
+
+test "mutation 2026-12-03: search: id 0 is unsolicited, a Notice of Disconnection ends the call" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    // the notice is followed by a complete answer; it must not be reached
+    var c = newClient(hx(disconnect ++ " " ++ done_ok), &rd, &out, &wr);
+    c.next_id = 2;
+    try testing.expectError(error.ConnectionLost, c.search(testing.allocator, .{ .base = "", .scope = .base_object }));
+    // a SearchResultDone carrying id 0 is not the answer, even for a client whose id is 0
+    c = newClient(hx("30 0c 02 01 00 65 07 0a 01 00 04 00 04 00"), &rd, &out, &wr);
+    c.next_id = 0;
+    try testing.expectError(error.ConnectionLost, c.search(testing.allocator, .{ .base = "", .scope = .base_object }));
+}
+
+test "mutation 2026-12-03: only an ExtendedResponse can be the Notice of Disconnection" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    // the bytes of `disconnect` with a SearchResultDone (0x65) in place of the ExtendedResponse (0x78)
+    const not_ext =
+        \\30 24 02 01 00 65 1f 0a 01 34 04 00 04 00 8a 16
+        \\31 2e 33 2e 36 2e 31 2e 34 2e 31 2e 31 34 36 36 2e 32 30 30 33 36
+    ;
+    var c = newClient(hx(not_ext ++ " " ++ bind_ok), &rd, &out, &wr);
+    const r = try c.bindSimple(testing.allocator, "", "");
+    try testing.expectEqual(ldap.ResultCode.success, r.code);
+    // and an id-0 message of another operation is skipped even when its body is garbage
+    c = newClient(hx("30 0a 02 01 00 64 05 04 00 30 01 04 " ++ bind_ok), &rd, &out, &wr);
+    _ = try c.bindSimple(testing.allocator, "", "");
+}
+
+test "mutation 2026-12-03: bind result: matchedDN is copied into the client, truncated to 256" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [64]u8 = undefined;
+    // noSuchObject (0x20), matchedDN "dc=x" (04 04 ..), diagnostic "": BindResponse content 3 + 6 + 2 = 11 (0b); message 16 (10)
+    var c = newClient(hx("30 10 02 01 01 61 0b 0a 01 20 04 04 64 63 3d 78 04 00"), &rd, &out, &wr);
+    const r = try c.bindSimple(testing.allocator, "", "");
+    try testing.expectEqual(ldap.ResultCode.no_such_object, r.code);
+    try testing.expectEqualStrings("dc=x", r.matched_dn);
+    try testing.expectEqual(@as(usize, 0), r.diagnostic.len);
+
+    // matchedDN of 300 bytes: 04 82 01 2c; BindResponse content 3 + 4 + 300 + 2 = 309 (82 01 35); message 3 + 4 + 309 = 316 (82 01 3c)
+    const head = hx("30 82 01 3c 02 01 01 61 82 01 35 0a 01 00 04 82 01 2c");
+    var script: [head.len + 300 + 2]u8 = undefined;
+    @memcpy(script[0..head.len], head);
+    @memset(script[head.len..][0..300], 'd');
+    script[head.len + 300] = 0x04;
+    script[head.len + 301] = 0x00;
+    c = newClient(&script, &rd, &out, &wr);
+    const r2 = try c.bindSimple(testing.allocator, "", "");
+    try testing.expectEqualSlices(u8, rep('d', 256), r2.matched_dn);
+    try testing.expectEqual(@as(usize, 0), r2.diagnostic.len);
+}
+
+test "mutation 2026-12-03: search: a failing write is ConnectionLost" {
+    var tiny: [1]u8 = undefined;
+    var wr = std.Io.Writer.fixed(&tiny);
+    var rd = std.Io.Reader.fixed("");
+    var c = ldap.Client.init(&rd, &wr);
+    try testing.expectError(error.ConnectionLost, c.search(testing.allocator, .{ .base = "", .scope = .base_object }));
+}
+
+test "mutation 2026-12-03: search: max_result_size is exceeded only by more than it" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    // the done after the entry / reference allocates nothing (both strings empty), so the arena
+    // holds the same bytes when the check runs as when the call returns
+    inline for (.{ entry_b, ref_h }) |first| {
+        const script = first ++ " " ++ done_ok;
+        var c = newClient(hx(script), &rd, &out, &wr);
+        c.next_id = 2;
+        var res = try c.search(testing.allocator, .{ .base = "", .scope = .base_object });
+        const cap = res.arena.queryCapacity();
+        res.deinit();
+        try testing.expect(cap > 1);
+        // a bound equal to the size is fine
+        c = newClient(hx(script), &rd, &out, &wr);
+        c.next_id = 2;
+        c.max_result_size = cap;
+        var res2 = try c.search(testing.allocator, .{ .base = "", .scope = .base_object });
+        res2.deinit();
+        // one byte less is not
+        c = newClient(hx(script), &rd, &out, &wr);
+        c.next_id = 2;
+        c.max_result_size = cap - 1;
+        try testing.expectError(error.ResultTooLarge, c.search(testing.allocator, .{ .base = "", .scope = .base_object }));
+    }
+}
+
+test "mutation 2026-12-03: search: the done's strings outlive the response buffer" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    // SearchResultDone id 2: noSuchObject (0x20), matchedDN "dc=x", diagnostic "bad":
+    // result content 3 + 6 + 5 = 14 (0e); 65 0e = 16; message 3 + 16 = 19 (13)
+    var c = newClient(hx("30 13 02 01 02 65 0e 0a 01 20 04 04 64 63 3d 78 04 03 62 61 64"), &rd, &out, &wr);
+    c.next_id = 2;
+    var res = try c.search(testing.allocator, .{ .base = "", .scope = .base_object });
+    defer res.deinit();
+    try testing.expectEqual(ldap.ResultCode.no_such_object, res.done.code);
+    try testing.expectEqualStrings("dc=x", res.done.matched_dn);
+    try testing.expectEqualStrings("bad", res.done.diagnostic);
+}
+
+test "mutation 2026-12-03: message ids wrap only after maxInt(i32)" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [64]u8 = undefined;
+    var c = newClient("", &rd, &out, &wr);
+    c.next_id = std.math.maxInt(i32) - 1;
+    try c.unbind();
+    try c.unbind();
+    try c.unbind();
+    // 0x7ffffffe, 0x7fffffff, then 1
+    try testing.expectEqualSlices(u8, hx("30 08 02 04 7f ff ff fe 42 00 30 08 02 04 7f ff ff ff 42 00 30 05 02 01 01 42 00"), wr.buffered());
+}
+
+test "mutation 2026-12-03: response length octets: 0x7f short, 0xc1 and 9 octets refused, 8 accepted" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    // a message of exactly 127 content octets in the short form: 3 + 2 + 3 + 2 + 2 + 115 = 127 (7f); BindResponse content 122 (7a)
+    const short = hx("30 7f 02 01 01 61 7a 0a 01 00 04 00 04 73") ++ rep('d', 115);
+    var c = newClient(short, &rd, &out, &wr);
+    const r = try c.bindSimple(testing.allocator, "", "");
+    try testing.expectEqual(@as(usize, 115), r.diagnostic.len);
+    // first octet 0xc1: 65 length octets announced, refused (not "1 octet" with the top bit dropped)
+    c = newClient(hx("30 c1 0c 02 01 01 61 07 0a 01 00 04 00 04 00"), &rd, &out, &wr);
+    try testing.expectError(error.ProtocolViolation, c.bindSimple(testing.allocator, "", ""));
+    // 9 length octets (value 12): refused although the value is small
+    c = newClient(hx("30 89 00 00 00 00 00 00 00 00 0c 02 01 01 61 07 0a 01 00 04 00 04 00"), &rd, &out, &wr);
+    try testing.expectError(error.ProtocolViolation, c.bindSimple(testing.allocator, "", ""));
+    // 8 length octets (value 12): accepted
+    c = newClient(hx("30 88 00 00 00 00 00 00 00 0c 02 01 01 61 07 0a 01 00 04 00 04 00"), &rd, &out, &wr);
+    const ok = try c.bindSimple(testing.allocator, "", "");
+    try testing.expectEqual(ldap.ResultCode.success, ok.code);
+}

@@ -139,10 +139,14 @@ pub const SearchRequest = struct {
     filter: []const u8 = "(objectClass=*)",
     /// Empty = all user attributes (RFC 4511 §4.5.1.8).
     attributes: []const []const u8 = &.{},
-    /// 0 = no client-side limit.
-    size_limit: u32 = 0,
-    /// Seconds; 0 = no limit.
-    time_limit_s: u32 = 0,
+    /// Most entries the server is asked to return; 0 = no limit. Sent, and
+    /// enforced by the server (`size_limit_exceeded` in `done`); the client's
+    /// own bound is `Client.max_result_size`. At most 2^31 - 1, the
+    /// protocol's INTEGER range (RFC 4511 §4.5.1.4).
+    size_limit: u31 = 0,
+    /// Seconds the server may spend; 0 = no limit. At most 2^31 - 1
+    /// (§4.5.1.5).
+    time_limit_s: u31 = 0,
     types_only: bool = false,
     // derefAliases is always neverDerefAliases.
 };

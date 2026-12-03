@@ -90,6 +90,10 @@ fn search(ctx: ?*anyopaque, gpa: std.mem.Allocator, q: config.LdapQuery, message
             error.InvalidFilter => "Bad search filter",
             error.ProtocolViolation => "Decoding error",
             error.MessageTooLarge => "Decoding error",
+            // ldap_err2string(LDAP_SIZELIMIT_EXCEEDED): the client's bound
+            error.ResultTooLarge => "Sizelimit exceeded",
+            // the bind here is anonymous; ldap_err2string(LDAP_INAPPROPRIATE_AUTH)
+            error.EmptyPassword => "Inappropriate authentication",
             error.ConnectionLost => "Can't contact LDAP server",
         }});
         return error.LdapLookupFailed;
