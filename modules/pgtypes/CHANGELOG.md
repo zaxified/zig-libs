@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-03** — **Performance + Added:** measured against rust-postgres `postgres-types` 0.2.14 (new Rust side `tools/rust_bench`, codec-level `value_*` rows in `bench-pgtypes`) and brought within 1.11× of it: a one-dimensional binary array of int2/4/8, float4/8 or bool decodes straight into a slice (was a `Value` per element: 4.2× rust-postgres, now 0.55×); a parameter of a plain-scalar slice or of a scalar's natural type is written without a `Value`; `bindFor`'s parameters are written into a stack buffer and copied out once (was a growing buffer per value); `container.binaryLen` knows the fixed-length forms (an array's elements were encoded twice). New `map.encodeTo(w, gpa, reg, x, type_oid)`: one value as `bindFor` sends it, appended to the caller's `Writer` (`map.Encoded`: type, format, NULL); binary COPY writes through it. Bind of eight parameters 0.44× → 0.15× pgx. `columnInto`/`plainInto` are `inline` (a second caller had stopped LLVM inlining them: `scan` of four scalar columns went 0.82× → 1.08× pgx). Results and errors unchanged: the direct paths fall back to the general one for anything unusual, and tests hold their bytes and errors to it.
 - **2026-12-03** — **Added:** binary COPY (`copy.zig`): `BinaryWriter` writes rows of Zig values
   into a `pg.conn.CopyIn` stream in the binary COPY format, `BinaryReader` reads a `CopyOut` stream
   into structs (`next`) or raw field bytes (`nextRaw`), typed by the caller's column OIDs, as pgx

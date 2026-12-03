@@ -14,7 +14,7 @@
 //! data. All integers big-endian.
 //!
 //! A value is converted to its column's type as `map.bindForIn` converts a
-//! parameter (`map.encodeAs`); one this module would send as text (a string
+//! parameter (`map.encodeTo`); one this module would send as text (a string
 //! for a non-bytea column) is read with the type's text reader and written in
 //! its binary form, so `"2026-12-03"` fills a date column. A type without a
 //! binary codec here is `error.NotBinary` (COPY's binary format has no text
@@ -79,15 +79,20 @@ pub const BinaryWriter = struct {
 
     fn field(bw: *BinaryWriter, x: anytype, t: u32) WriteError!void {
         const a = bw.arena.allocator();
-        const p = try map.encodeAs(a, bw.reg, x, t);
-        const bytes = p.bytes orelse return bw.w.writeInt(i32, -1, .big);
-        const bin: []const u8 = switch (p.format) {
-            .binary => bytes,
+        // Into the row's scratch buffer first: the length goes before it.
+        var buf: Writer.Allocating = .init(a);
+        const e = map.encodeTo(&buf.writer, a, bw.reg, x, t) catch |err| return switch (err) {
+            error.WriteFailed => error.OutOfMemory, // a growing buffer
+            else => |b| b,
+        };
+        if (e.is_null) return bw.w.writeInt(i32, -1, .big);
+        const bin: []const u8 = switch (e.format) {
+            .binary => buf.written(),
             // Text for this type: through its own text reader into its
             // binary form.
             .text => blk: {
                 if (!value.supportsIn(bw.reg, t)) return error.NotBinary;
-                const v = value.decodeIn(a, bw.reg, t, .text, bytes) catch |e| return switch (e) {
+                const v = value.decodeIn(a, bw.reg, t, .text, buf.written()) catch |err| return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     else => error.NotBinary,
                 };

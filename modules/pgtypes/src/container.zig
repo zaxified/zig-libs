@@ -200,11 +200,38 @@ pub fn binaryLen(v: Value) usize {
             for (rec.fields) |f| n += 8 + if (f.value) |x| binaryLen(x) else 0;
             return n;
         },
+        // The fixed-length forms, without encoding the value to count it
+        // (bench 2026-12-03: an int4[16] parameter encoded each element
+        // twice).
+        .bool => return 1,
+        .int2 => return 2,
+        .int4, .oid, .float4, .date => return 4,
+        .int8, .oid8, .float8, .timestamp, .timestamptz, .time => return 8,
+        .timetz => return 12,
+        .uuid, .interval => return 16,
+        .text, .bytea => |x| return x.len,
         else => {
             var cw: Writer.Discarding = .init(&.{});
             value.encodeBinary(&cw.writer, v) catch unreachable;
             return @intCast(cw.count);
         },
+    }
+}
+
+test "binaryLen: the fixed lengths are the encoded lengths" {
+    const vs = [_]Value{
+        .{ .bool = true },                              .{ .int2 = -2 },           .{ .int4 = 7 },                                            .{ .oid = 26 },
+        .{ .float4 = 1.5 },                             .{ .date = -3 },           .{ .int8 = -9 },                                           .{ .oid8 = 1 << 40 },
+        .{ .float8 = 2.25 },                            .{ .timestamp = 5 },       .{ .timestamptz = 6 },                                     .{ .time = 7 },
+        .{ .timetz = .{ .micros = 8, .zone = -3600 } }, .{ .uuid = @splat(0xab) }, .{ .interval = .{ .months = 1, .days = 2, .micros = 3 } },
+        .{ .text = "héllo" },
+        .{ .bytea = "\x00\x01" },
+    };
+    for (vs) |v| {
+        var buf: [64]u8 = undefined;
+        var w: Writer = .fixed(&buf);
+        try value.encodeBinary(&w, v);
+        try std.testing.expectEqual(w.buffered().len, binaryLen(v));
     }
 }
 

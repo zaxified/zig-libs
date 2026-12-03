@@ -56,9 +56,23 @@ const datefmt = @import("datefmt");
 const bench_name = "bench-pgtypes";
 const work_dir = ".zig-cache/bench-pgtypes";
 const go_dir = "modules/pgtypes/tools/go_bench";
+const rust_manifest = "modules/pgtypes/tools/rust_bench/Cargo.toml";
+const rust_target = work_dir ++ "/rust-target";
+const rust_exe = rust_target ++ "/release/rust_bench";
 const n_rows = 1000;
 
-const Op = enum { scan_scalars, scan_text, scan_numeric, scan_time, scan_array, bind };
+const Op = enum { scan_scalars, scan_text, scan_numeric, scan_time, scan_array, bind, value_scalars, value_text, value_numeric, value_array, value_bind };
+
+/// The codec-level rows (`value_*`), against rust-postgres `postgres-types`:
+/// it is codecs only (`FromSql::from_sql` over one value's bytes, `ToSql`
+/// into one buffer), with no row type to fill from bytes outside a live
+/// connection. Ours at that level: `map.column` per value (the typed decode
+/// `scan` runs per column, without the column-name search) and
+/// `map.encodeTo` per parameter into one buffer kept across rows (what
+/// `ToSql` does into a `BytesMut`).
+fn isValueLevel(op: Op) bool {
+    return @backingInt(op) >= @backingInt(Op.value_scalars);
+}
 
 const Scalars = struct { id: i32, account_id: i64, amount: f64, active: bool };
 const Texts = struct { title: []const u8, ref: [16]u8 };
@@ -80,6 +94,8 @@ const Ctx = struct {
     arena: std.heap.ArenaAllocator,
     tables: std.EnumArray(Op, Table),
     bind_rows: []const BindRow,
+    /// value_bind's one buffer for a row's parameters, kept across rows.
+    out: std.Io.Writer.Allocating,
 };
 
 /// A workload that stopped decoding measures nothing; never time past it.
@@ -93,10 +109,20 @@ fn field(name: []const u8, type_oid: u32) pg.query.Field {
 
 fn once(ctx: *Ctx) u64 {
     _ = ctx.arena.reset(.retain_capacity);
-    const a = ctx.arena.allocator();
-    const t = ctx.tables.get(ctx.op);
-    var sum: u64 = 0;
+    // Each workload is a function of its own, never inlined here: one
+    // function holding them all let a new workload move the code of the
+    // others (scan_scalars went 0.82× → 1.05× pgx when the value_* rows
+    // came in, with its own code unchanged).
     switch (ctx.op) {
+        inline else => |op| return @call(.never_inline, work, .{ op, ctx }),
+    }
+}
+
+fn work(comptime op: Op, ctx: *Ctx) u64 {
+    const a = ctx.arena.allocator();
+    const t = ctx.tables.get(op);
+    var sum: u64 = 0;
+    switch (op) {
         .scan_scalars => for (t.rows) |r| {
             const x = pgtypes.map.scanValues(Scalars, a, null, t.columns, r) catch |e| fail(e);
             sum +%= @bitCast(@as(i64, x.id) +% x.account_id +% @as(i64, @intFromFloat(x.amount)));
@@ -118,6 +144,38 @@ fn once(ctx: *Ctx) u64 {
         .scan_array => for (t.rows) |r| {
             const x = pgtypes.map.scanValues(Arrs, a, null, t.columns, r) catch |e| fail(e);
             for (x.samples) |v| sum +%= @bitCast(@as(i64, v));
+        },
+        .value_scalars => for (t.rows) |r| {
+            const id = pgtypes.map.column(i32, a, null, pgtypes.oid.int4, .binary, r[0]) catch |e| fail(e);
+            const account_id = pgtypes.map.column(i64, a, null, pgtypes.oid.int8, .binary, r[1]) catch |e| fail(e);
+            const amount = pgtypes.map.column(f64, a, null, pgtypes.oid.float8, .binary, r[2]) catch |e| fail(e);
+            const active = pgtypes.map.column(bool, a, null, pgtypes.oid.bool, .binary, r[3]) catch |e| fail(e);
+            sum +%= @bitCast(@as(i64, id) +% account_id +% @as(i64, @intFromFloat(amount)));
+            if (active) sum +%= 1;
+        },
+        .value_text => for (t.rows) |r| {
+            const title = pgtypes.map.column([]const u8, a, null, pgtypes.oid.text, .binary, r[0]) catch |e| fail(e);
+            const ref = pgtypes.map.column([16]u8, a, null, pgtypes.oid.uuid, .binary, r[1]) catch |e| fail(e);
+            sum +%= title.len + ref[0];
+        },
+        .value_numeric => for (t.rows) |r| {
+            const price = pgtypes.map.column(pgtypes.numeric.Numeric, a, null, pgtypes.oid.numeric, .binary, r[0]) catch |e| fail(e);
+            sum +%= 1;
+            if (price.sign == .neg) sum +%= 1000;
+        },
+        .value_array => for (t.rows) |r| {
+            const samples = pgtypes.map.column([]const i32, a, null, pgtypes.oid._int4, .binary, r[0]) catch |e| fail(e);
+            for (samples) |v| sum +%= @bitCast(@as(i64, v));
+        },
+        .value_bind => for (ctx.bind_rows) |row| {
+            ctx.out.clearRetainingCapacity();
+            var num_len: usize = 0;
+            inline for (0..bind_types.len) |i| {
+                const before = ctx.out.written().len;
+                _ = pgtypes.map.encodeTo(&ctx.out.writer, a, null, row[i], bind_types[i]) catch |e| fail(e);
+                if (i == 4) num_len = ctx.out.written().len - before;
+            }
+            sum +%= ctx.out.written().len - num_len + 1;
         },
         .bind => for (ctx.bind_rows) |row| {
             const b = pgtypes.map.bindFor(a, &bind_types, row) catch |e| fail(e);
@@ -159,7 +217,7 @@ fn table(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, op: Op, columns:
 fn setup(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !Ctx {
     var prng = std.Random.DefaultPrng.init(0x9a7e_5eed);
     const r = prng.random();
-    var ctx: Ctx = .{ .op = .scan_scalars, .arena = .init(std.heap.page_allocator), .tables = undefined, .bind_rows = undefined };
+    var ctx: Ctx = .{ .op = .scan_scalars, .arena = .init(std.heap.page_allocator), .tables = undefined, .bind_rows = undefined, .out = .init(std.heap.page_allocator) };
 
     var vs: std.ArrayList(pgtypes.Value) = .empty;
     for (0..n_rows) |_| try vs.appendSlice(arena, &.{
@@ -210,6 +268,11 @@ fn setup(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !Ctx {
     }
     ctx.tables.set(.scan_array, try table(arena, io, dir, .scan_array, &.{field("samples", pgtypes.oid._int4)}, vs.items));
     ctx.tables.set(.bind, .{ .columns = &.{}, .rows = &.{} });
+    ctx.tables.set(.value_scalars, ctx.tables.get(.scan_scalars));
+    ctx.tables.set(.value_text, ctx.tables.get(.scan_text));
+    ctx.tables.set(.value_numeric, ctx.tables.get(.scan_numeric));
+    ctx.tables.set(.value_array, ctx.tables.get(.scan_array));
+    ctx.tables.set(.value_bind, .{ .columns = &.{}, .rows = &.{} });
 
     // bind: the scan workloads' values, decoded once here, the way pgx's side
     // decodes them before its timing.
@@ -226,6 +289,26 @@ fn setup(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !Ctx {
     return ctx;
 }
 
+/// Build the Rust side (rust-postgres `postgres-types`) once, offline
+/// against the pinned `Cargo.lock` (its crates fetched and their build-time
+/// code reviewed before the first build, 2026-12-03).
+fn rustBuild(arena: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map) !void {
+    var env = try environ.clone(arena);
+    try env.put("CARGO_NET_OFFLINE", "true");
+    std.debug.print("{s}: building the Rust side ...\n", .{bench_name});
+    const res = std.process.run(arena, io, .{
+        .argv = &.{ "cargo", "build", "--release", "--offline", "--locked", "--manifest-path", rust_manifest, "--target-dir", rust_target },
+        .environ_map = &env,
+    }) catch |e| {
+        std.debug.print("{s}: could not run cargo ({t}) -- BENCH_FAST=0 skips the Rust side\n", .{ bench_name, e });
+        return error.RustBuildFailed;
+    };
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("{s}: cargo build failed:\n{s}\n", .{ bench_name, res.stderr });
+        return error.RustBuildFailed;
+    }
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -240,18 +323,39 @@ pub fn main(init: std.process.Init) !u8 {
 
     var ctx = try setup(arena, io, dir);
     const exe = try bench.goBuild(arena, io, bench_name, init.environ_map, .{ .exe = "go", .dir = go_dir, .abs = abs });
+    const use_fast = if (init.environ_map.get("BENCH_FAST")) |v| !std.mem.eql(u8, v, "0") else true;
+    if (use_fast) try rustBuild(arena, io, init.environ_map);
 
     const W = bench.Work(Op);
     var ws: [@typeInfo(Op).@"enum".field_names.len]W = undefined;
-    inline for (@typeInfo(Op).@"enum".field_names, 0..) |name, i| ws[i] = .{ .name = name, .op = @field(Op, name), .ref = name, .wall_only = true };
+    // The scan_* and bind rows against pgx (the reference, the same typed
+    // row API); the value_* rows against postgres-types, for the fastest
+    // ratio only. postgres-types has no interval codec: no value_time row.
+    var n_ws: usize = 0;
+    inline for (@typeInfo(Op).@"enum".field_names) |name| {
+        const op = @field(Op, name);
+        if (!isValueLevel(op)) {
+            ws[n_ws] = .{ .name = name, .op = op, .ref = name, .wall_only = true };
+            n_ws += 1;
+        } else if (use_fast) {
+            ws[n_ws] = .{ .name = name, .op = op, .ref = name, .ref_exe = 1, .wall_only = true, .fast_only = true };
+            n_ws += 1;
+        }
+    }
 
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &stdout.interface;
-    const s = try bench.drive(io, arena, .{ .name = bench_name, .exes = &.{exe}, .abs = abs, .filters = filters, .rounds = rounds }, &ctx, once, &ws, w);
+    const s = try bench.drive(io, arena, .{ .name = bench_name, .exes = &.{ exe, rust_exe }, .abs = abs, .filters = filters, .rounds = rounds }, &ctx, once, ws[0..n_ws], w);
     try w.print("reference: {s}\nworst ours/pgx = {d:.3} (best {d:.3})\n", .{ std.mem.trimEnd(u8, s.banner, "\n"), s.worst_ref, s.best_ref });
-    if (filters.len == 0)
-        try w.print("card: **Performance:** ref {d:.2}–{d:.2}× pgx v5.11.0 pgtype (Go 1.26.8) · fastest ? (measured <today>)\n", .{ s.best_ref, s.worst_ref });
+    if (s.worst_fast) |f| try w.print("fastest: {s}\nworst ours/fastest = {d:.3}\n", .{ std.mem.trimEnd(u8, s.alt_banner, "\n"), f });
+    if (filters.len == 0) {
+        try w.print("card: **Performance:** ref {d:.2}–{d:.2}× pgx v5.11.0 pgtype (Go 1.26.8) · ", .{ s.best_ref, s.worst_ref });
+        if (s.worst_fast) |f|
+            try w.print("fastest {d:.2}× (postgres-types 0.2.14 / rust_decimal 1.43.0, Rust; measured <today>)\n", .{f})
+        else
+            try w.writeAll("fastest ? (measured <today>)\n");
+    }
     try w.flush();
     return 0;
 }

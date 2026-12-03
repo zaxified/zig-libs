@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "rust_bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Reference side of tools/bench.zig: rust-postgres `postgres-types` decoding
+# (FromSql) and encoding (ToSql). Exact pins; features limited to what the
+# workloads need.
+[dependencies]
+postgres-types = { version = "=0.2.14", default-features = false, features = ["with-chrono-0_4", "with-uuid-1"] }
+rust_decimal = { version = "=1.43.0", default-features = false, features = ["std", "db-postgres"] }
+chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
+uuid = { version = "=1.29.3", default-features = false }
+bytes = "=1.12.2"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"

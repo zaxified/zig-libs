@@ -161,7 +161,11 @@ pub fn column(comptime F: type, gpa: Allocator, reg: ?*const Registry, type_oid:
 /// `ScanError!i32`, an integer field was stored in two parts and read back
 /// whole, a stalled store forward that was a sixth of `scan`'s time over
 /// integer columns (bench 2026-12-03).
-fn columnInto(comptime F: type, out: *F, gpa: Allocator, reg: ?*const Registry, type_oid: u32, format: Format, bytes: ?[]const u8) ScanError!void {
+/// `inline`: the plain-scalar path is a few instructions, and as a call it
+/// cost `scan` of four int/float/bool columns 30 % once a second caller
+/// (`column`) of the same field types kept LLVM from inlining it (bench
+/// 2026-12-03: 0.82× → 1.08× pgx).
+inline fn columnInto(comptime F: type, out: *F, gpa: Allocator, reg: ?*const Registry, type_oid: u32, format: Format, bytes: ?[]const u8) ScanError!void {
     if (F == datefmt.DateParts) {
         // A date or timestamp holds no pointer: decoded from the row's bytes.
         return partsInto(out, try value.decodeIn(gpa, reg, type_oid, format, bytes orelse return error.UnexpectedNull));
@@ -181,7 +185,187 @@ fn columnInto(comptime F: type, out: *F, gpa: Allocator, reg: ?*const Registry, 
         };
         if (try plainInto(C, dst, reg, type_oid, format, b)) return;
     };
+    if (comptime isPlainSlice(C)) if (bytes) |b| if (format == .binary) {
+        if (try plainSlice(@typeInfo(C).pointer.child, gpa, reg, type_oid, b)) |items| {
+            out.* = items;
+            return;
+        }
+    };
     out.* = try columnValue(F, gpa, reg, type_oid, format, bytes);
+}
+
+/// The array type whose elements a slice of `T` is sent as by default.
+fn naturalArray(comptime T: type) ?struct { array: u32, elem: u32, size: usize } {
+    return switch (T) {
+        bool => .{ .array = oid._bool, .elem = oid.bool, .size = 1 },
+        i16 => .{ .array = oid._int2, .elem = oid.int2, .size = 2 },
+        i32 => .{ .array = oid._int4, .elem = oid.int4, .size = 4 },
+        i64 => .{ .array = oid._int8, .elem = oid.int8, .size = 8 },
+        f32 => .{ .array = oid._float4, .elem = oid.float4, .size = 4 },
+        f64 => .{ .array = oid._float8, .elem = oid.float8, .size = 8 },
+        else => null,
+    };
+}
+
+/// A slice of bool, i16/32/64 or f32/64 as a binary array of its natural
+/// element type, written straight to `w`: the bytes `toValue` +
+/// `encodeBinary` give (one dimension, lower bound 1; no dimension when
+/// empty), without an item `Value` per element (bench 2026-12-03: an
+/// int4[16] parameter was two thirds of an eight-parameter bind). False for
+/// any other parameter type, nothing written: the general path converts.
+fn plainArrayTo(w: *Writer, reg: ?*const Registry, x: anytype, t: u32) Writer.Error!bool {
+    const T = @typeInfo(@TypeOf(x)).pointer.child;
+    const maybe = comptime naturalArray(T);
+    if (maybe == null) return false;
+    const nat = comptime maybe.?;
+    if (t != nat.array) return false;
+    if (reg) |r| if (r.get(t) != null or r.get(nat.elem) != null) return false;
+    if (x.len > max_array_items) return false;
+    // Assembled in a stack block and written a block at a time (a write
+    // per element was most of the cost).
+    var block: [256]u8 = undefined;
+    std.mem.writeInt(i32, block[0..4], @intFromBool(x.len != 0), .big);
+    std.mem.writeInt(i32, block[4..8], 0, .big);
+    std.mem.writeInt(u32, block[8..12], nat.elem, .big);
+    var at: usize = 12;
+    if (x.len != 0) {
+        std.mem.writeInt(i32, block[12..16], @intCast(x.len), .big);
+        std.mem.writeInt(i32, block[16..20], 1, .big);
+        at = 20;
+    }
+    for (x) |e| {
+        if (at + 4 + nat.size > block.len) {
+            try w.writeAll(block[0..at]);
+            at = 0;
+        }
+        fillItem(T, nat.size, block[at..][0 .. 4 + nat.size], e);
+        at += 4 + nat.size;
+    }
+    try w.writeAll(block[0..at]);
+    return true;
+}
+
+/// The type a bool, i16/32/64, f32/64 or 16-byte array is sent as by
+/// default, and its binary length.
+fn naturalScalar(comptime T: type) ?struct { oid: u32, size: usize } {
+    return switch (T) {
+        bool => .{ .oid = oid.bool, .size = 1 },
+        i16 => .{ .oid = oid.int2, .size = 2 },
+        i32 => .{ .oid = oid.int4, .size = 4 },
+        i64 => .{ .oid = oid.int8, .size = 8 },
+        f32 => .{ .oid = oid.float4, .size = 4 },
+        f64 => .{ .oid = oid.float8, .size = 8 },
+        [16]u8 => .{ .oid = oid.uuid, .size = 16 },
+        else => null,
+    };
+}
+
+/// `x` as a parameter of its own natural type, straight to `w`: the bytes
+/// `toValue` + `encodeBinary` give, without building a `Value` (bench
+/// 2026-12-03). False for any other parameter type (a conversion, a type
+/// the registry redefines), nothing written.
+fn plainScalarTo(w: *Writer, reg: ?*const Registry, x: anytype, t: u32) Writer.Error!bool {
+    const T = @TypeOf(x);
+    const nat = comptime naturalScalar(T).?;
+    if (t != nat.oid) return false;
+    if (reg) |r| if (r.get(t) != null) return false;
+    var b: [nat.size]u8 = undefined;
+    switch (T) {
+        bool => b[0] = @intFromBool(x),
+        f32 => std.mem.writeInt(u32, &b, @bitCast(x), .big),
+        f64 => std.mem.writeInt(u64, &b, @bitCast(x), .big),
+        [16]u8 => b = x,
+        else => std.mem.writeInt(T, &b, x, .big),
+    }
+    try w.writeAll(&b);
+    return true;
+}
+
+/// One element: its length word and its big-endian bytes.
+fn fillItem(comptime T: type, comptime size: usize, out: *[4 + size]u8, e: T) void {
+    std.mem.writeInt(i32, out[0..4], size, .big);
+    const dst = out[4..];
+    switch (T) {
+        bool => dst[0] = @intFromBool(e),
+        f32 => std.mem.writeInt(u32, dst, @bitCast(e), .big),
+        f64 => std.mem.writeInt(u64, dst, @bitCast(e), .big),
+        else => std.mem.writeInt(T, dst, e, .big),
+    }
+}
+
+/// `container`'s cap on an array's items, past which it refuses one.
+const max_array_items = (1 << 30) / 8;
+
+/// A slice of integers, floats or bools (not bytes, which are a string).
+fn isPlainSlice(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| p.size == .slice and p.child != u8 and isPlainScalar(p.child),
+        else => false,
+    };
+}
+
+/// A one-dimensional binary array of int2/4/8, float4/8 or bool straight
+/// into a slice, each element through `plainInto` (bench 2026-12-03: the
+/// general path builds a `Value` per element, 4.2× slower than
+/// rust-postgres' `Vec<i32>`). Null for anything else — more dimensions, a
+/// NULL element, an element of an unexpected length or out of the field's
+/// range, a type the registry redefines, a malformed array: the general
+/// path then decides, with its own errors.
+fn plainSlice(comptime T: type, gpa: Allocator, reg: ?*const Registry, type_oid: u32, b: []const u8) Allocator.Error!?[]T {
+    if (reg) |r| if (r.get(type_oid) != null) return null;
+    const elem = arrayElem(null, type_oid) orelse return null;
+    const size: usize = switch (elem) {
+        oid.bool => 1,
+        oid.int2 => 2,
+        oid.int4, oid.float4 => 4,
+        oid.int8, oid.float8 => 8,
+        else => return null,
+    };
+    if (reg) |r| if (r.get(elem) != null) return null;
+    if (b.len < 12) return null;
+    const ndim = std.mem.readInt(i32, b[0..4], .big);
+    const flags = std.mem.readInt(i32, b[4..8], .big);
+    if (std.mem.readInt(u32, b[8..12], .big) != elem or (flags != 0 and flags != 1)) return null;
+    var at: usize = 12;
+    const n: usize = switch (ndim) {
+        0 => 0,
+        1 => blk: {
+            if (b.len < 20) return null;
+            const len = std.mem.readInt(i32, b[12..16], .big);
+            const lower = std.mem.readInt(i32, b[16..20], .big);
+            if (len < 0 or len > max_array_items or @as(i64, lower) + len > std.math.maxInt(i32)) return null;
+            at = 20;
+            break :blk @intCast(len);
+        },
+        else => return null,
+    };
+    if (b.len - at != n * (4 + size)) return null;
+    const items = try gpa.alloc(T, n);
+    // The element type chosen once, outside the loop: `plainInto` is inline
+    // and decides by it.
+    switch (elem) {
+        inline oid.bool, oid.int2, oid.int4, oid.int8, oid.float4, oid.float8 => |e| {
+            const esize = comptime switch (e) {
+                oid.bool => 1,
+                oid.int2 => 2,
+                oid.int4, oid.float4 => 4,
+                else => 8,
+            };
+            for (items) |*o| {
+                if (std.mem.readInt(i32, b[at..][0..4], .big) != esize) return freeNull(gpa, items);
+                const ok = plainInto(T, o, null, e, .binary, b[at + 4 ..][0..esize]) catch return freeNull(gpa, items);
+                if (!ok) return freeNull(gpa, items);
+                at += 4 + esize;
+            }
+        },
+        else => unreachable, // `size` above admits only these
+    }
+    return items;
+}
+
+fn freeNull(gpa: Allocator, items: anytype) ?@TypeOf(items) {
+    gpa.free(items);
+    return null;
 }
 
 fn columnValue(comptime F: type, gpa: Allocator, reg: ?*const Registry, type_oid: u32, format: Format, bytes: ?[]const u8) ScanError!F {
@@ -208,7 +392,7 @@ fn isPlainScalar(comptime T: type) bool {
 /// converts them (the same range checks and errors) but without building a
 /// `Value` and switching on it again (bench 2026-12-03). False for any other
 /// pair, format, or a type the registry redefines: the general path decides.
-fn plainInto(comptime C: type, out: *C, reg: ?*const Registry, type_oid: u32, format: Format, b: []const u8) ScanError!bool {
+inline fn plainInto(comptime C: type, out: *C, reg: ?*const Registry, type_oid: u32, format: Format, b: []const u8) ScanError!bool {
     if (format != .binary) return false;
     if (reg) |r| if (r.get(type_oid) != null) return false;
     switch (@typeInfo(C)) {
@@ -675,16 +859,77 @@ fn param(gpa: Allocator, reg: ?*const Registry, x: anytype, want: ?u32) BindErro
         try encodeHook(x, &aw.writer, try baseOf(reg, t), f);
         return .{ .type = t, .format = f, .bytes = try aw.toOwnedSlice() };
     }
+    // The rest is written into a stack buffer first and copied out in one
+    // allocation of its exact length; only a value too long for it goes
+    // through a growing buffer (bench 2026-12-03: the growing buffer's
+    // reallocations and final shrink were most of a parameter's cost).
+    // `valueTo` is pure, so the second write repeats the first.
+    var stack: [256]u8 = undefined;
+    var fw: Writer = .fixed(&stack);
+    if (valueTo(&fw, gpa, reg, x, want)) |h| {
+        return .{ .type = h.type, .format = h.format, .bytes = try gpa.dupe(u8, fw.buffered()) };
+    } else |e| switch (e) {
+        error.WriteFailed => {},
+        else => |b| return b,
+    }
+    var aw: Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    const h = valueTo(&aw.writer, gpa, reg, x, want) catch |e| return switch (e) {
+        error.WriteFailed => error.OutOfMemory,
+        else => |b| b,
+    };
+    return .{ .type = h.type, .format = h.format, .bytes = try aw.toOwnedSlice() };
+}
+
+/// What `encodeTo` wrote: the parameter's type and format, or a NULL
+/// (nothing written).
+pub const Encoded = struct { type: u32, format: Format, is_null: bool = false };
+
+/// One value as `bindFor` would send it as a parameter of `type_oid`,
+/// appended to `w` (its bytes only, no length word): the shape of
+/// rust-postgres' `ToSql::to_sql` and pgx's `Map.Encode` into a buffer the
+/// caller keeps, so many values cost no allocation each (`encodeAs` gives
+/// each its own). `gpa` holds only the conversion's scratch (a numeric's
+/// digits, the items of an array of a type with no direct path), freed
+/// before it returns. A string for a non-bytea parameter is written as text
+/// (`format` says so). A caller codec writes to `w` itself.
+pub fn encodeTo(w: *Writer, gpa: Allocator, reg: ?*const Registry, x: anytype, type_oid: u32) EncodeError!Encoded {
+    const X = @TypeOf(x);
+    if (comptime isString(X)) {
+        const f: Format = if ((try baseOf(reg, type_oid)) == oid.bytea) .binary else .text;
+        try w.writeAll(x);
+        return .{ .type = type_oid, .format = f };
+    }
     switch (@typeInfo(X)) {
-        .@"enum", .enum_literal => return .{ .type = want orelse 0, .format = .text, .bytes = try gpa.dupe(u8, @tagName(x)) },
+        .optional => return if (x) |y| encodeTo(w, gpa, reg, y, type_oid) else .{ .type = type_oid, .format = .binary, .is_null = true },
+        .null => return .{ .type = type_oid, .format = .binary, .is_null = true },
         else => {},
     }
+    if (comptime hasEncode(X)) {
+        const f: Format = if (type_oid == 0) .text else hookFormat(X);
+        try x.pgEncode(w, try baseOf(reg, type_oid), f);
+        return .{ .type = type_oid, .format = f };
+    }
+    return valueTo(w, gpa, reg, x, type_oid);
+}
+
+/// An enum's label, a plain slice's direct array, or the general path
+/// (`toValue`, then its binary or text form) written to `w`.
+fn valueTo(w: *Writer, gpa: Allocator, reg: ?*const Registry, x: anytype, want: ?u32) EncodeError!Encoded {
+    const X = @TypeOf(x);
+    switch (@typeInfo(X)) {
+        .@"enum", .enum_literal => {
+            try w.writeAll(@tagName(x));
+            return .{ .type = want orelse 0, .format = .text };
+        },
+        else => {},
+    }
+    if (comptime isPlainSlice(X)) if (want) |t| if (try plainArrayTo(w, reg, x, t)) return .{ .type = t, .format = .binary };
+    if (comptime naturalScalar(X) != null) if (want) |t| if (try plainScalarTo(w, reg, x, t)) return .{ .type = t, .format = .binary };
     // The intermediate value (digits, array items) is scratch.
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     const v = try toValue(scratch.allocator(), reg, x, want);
-    var aw: Writer.Allocating = .init(gpa);
-    errdefer aw.deinit();
     // Text, with OID 0 when nothing names the type (an array of a user's
     // type, a user's multirange) or the value is a `.text` (a label, json, a
     // passed-through text, whose type `.text` does not say): the server
@@ -694,11 +939,11 @@ fn param(gpa: Allocator, reg: ?*const Registry, x: anytype, want: ?u32) BindErro
     const t = want orelse valueOid(v);
     // A caller codec's items are text: the array is too.
     if (t == 0 or v == .text or (comptime hasHookItem(X)) or !value.supportsIn(reg, t)) {
-        value.formatText(&aw.writer, v) catch return error.OutOfMemory;
-        return .{ .type = if (want) |w| w else if (t == 0 or v == .text) 0 else t, .format = .text, .bytes = try aw.toOwnedSlice() };
+        try value.formatText(w, v);
+        return .{ .type = if (want) |wt| wt else if (t == 0 or v == .text) 0 else t, .format = .text };
     }
-    value.encodeBinary(&aw.writer, v) catch return error.OutOfMemory;
-    return .{ .type = t, .format = .binary, .bytes = try aw.toOwnedSlice() };
+    try value.encodeBinary(w, v);
+    return .{ .type = t, .format = .binary };
 }
 
 fn encodeHook(x: anytype, w: *Writer, t: u32, f: Format) BindError!void {
@@ -1261,6 +1506,126 @@ test "bind and bindFor: OIDs and encodings" {
 
 fn decodeTo(a: Allocator, t: u32, f: Format, b: []const u8) !Value {
     return value.decode(a, t, f, b);
+}
+
+test "a slice parameter of plain scalars: the direct bytes are the general path's" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = .{
+        @as([]const bool, &.{ true, false, true }),
+        @as([]const i16, &.{ std.math.minInt(i16), -1, 0, std.math.maxInt(i16) }),
+        @as([]const i32, &.{}),
+        @as([]const i32, &.{ std.math.minInt(i32), 7, std.math.maxInt(i32) }),
+        @as([]const i64, &.{ std.math.minInt(i64), 1 << 40 }),
+        @as([]const f32, &.{ -0.0, std.math.inf(f32), 1.5 }),
+        @as([]const f64, &.{ std.math.nan(f64), -std.math.inf(f64), -0.0, 1e300 }),
+    };
+    inline for (cases) |x| {
+        const nat = naturalArray(@typeInfo(@TypeOf(x)).pointer.child).?;
+        const p = try encodeAs(a, null, x, nat.array);
+        var w: Writer.Allocating = .init(a);
+        try value.encodeBinary(&w.writer, try toValue(a, null, x, nat.array));
+        try testing.expectEqualSlices(u8, w.written(), p.bytes.?);
+        try testing.expectEqual(nat.array, p.type);
+        // And back through the direct decode path.
+        const back = try column(@TypeOf(x), a, null, nat.array, .binary, p.bytes.?);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(x), std.mem.sliceAsBytes(back));
+        // Another array type, or one the registry redefines: the general path.
+        var discard: Writer.Discarding = .init(&.{});
+        try testing.expect(!try plainArrayTo(&discard.writer, null, x, oid._text));
+        try testing.expectEqual(@as(u64, 0), discard.count);
+    }
+}
+
+test "encodeTo: the bytes, type and format encodeAs gives, appended" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const E = enum { red, green };
+    const Hook = struct {
+        n: u8,
+        pub const pg_oid = oid.int4;
+        pub fn pgEncode(h: @This(), w: *Writer, _: u32, _: Format) EncodeError!void {
+            try w.print("{d}", .{h.n});
+        }
+    };
+    const big: [300]i64 = @splat(-5);
+    var out: Writer.Allocating = .init(a);
+    var total: usize = 0;
+    const cases = .{
+        .{ @as(i32, -7), oid.int4 },                                                               .{ @as(i32, 7), oid.int8 },
+        .{ @as(f64, 2.5), oid.float8 },
+        .{ "héllo", oid.text },
+        .{ "\x00\x01", oid.bytea },                                                                .{ @as(?i64, null), oid.int8 },
+        .{ datefmt.DateParts{ .year = 2026, .month = 12, .day = 3, .hour = 1 }, oid.timestamptz }, .{ datefmt.DateParts{ .year = 1999, .month = 1, .day = 2 }, oid.date },
+        .{ try numeric.numeric.decodeText(a, "-12345.678"), oid.numeric },                         .{ @as([16]u8, @splat(0x5a)), oid.uuid },
+        .{ E.green, oid.text },                                                                    .{ @as([]const i32, &.{ 1, -2, 3 }), oid._int4 },
+        .{ @as([]const i32, &.{ 1, 2 }), oid._int8 },                                              .{ @as([]const i64, &big), oid._int8 },
+        .{ Hook{ .n = 42 }, oid.int4 },
+    };
+    inline for (cases) |c| {
+        const want = try encodeAs(a, null, c[0], c[1]);
+        const got = try encodeTo(&out.writer, a, null, c[0], c[1]);
+        try testing.expectEqual(want.type, got.type);
+        try testing.expectEqual(want.bytes == null, got.is_null);
+        if (want.bytes) |b| {
+            try testing.expectEqual(want.format, got.format);
+            try testing.expectEqualSlices(u8, b, out.written()[total..]);
+            total += b.len;
+        }
+        try testing.expectEqual(total, out.written().len);
+    }
+}
+
+test "a scalar parameter of its natural type: the direct bytes are the general path's" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = .{
+        true,                           @as(i16, std.math.minInt(i16)), @as(i32, -7),
+        @as(i64, std.math.maxInt(i64)), @as(f32, -0.0),                 @as(f64, std.math.nan(f64)),
+        @as([16]u8, @splat(0xc3)),
+    };
+    inline for (cases) |x| {
+        const nat = naturalScalar(@TypeOf(x)).?;
+        var direct: Writer.Allocating = .init(a);
+        try testing.expect(try plainScalarTo(&direct.writer, null, x, nat.oid));
+        var general: Writer.Allocating = .init(a);
+        try value.encodeBinary(&general.writer, try toValue(a, null, x, nat.oid));
+        try testing.expectEqualSlices(u8, general.written(), direct.written());
+        // Another type: nothing written, the general path converts.
+        var none: Writer.Discarding = .init(&.{});
+        try testing.expect(!try plainScalarTo(&none.writer, null, x, oid.text));
+        try testing.expectEqual(@as(u64, 0), none.count);
+    }
+}
+
+test "the direct array decode leaves the unusual to the general path" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // int4[] with a NULL, two dimensions, lower bound 0, a wrong element OID,
+    // a short element, trailing bytes: the same outcome as the general path.
+    const two: Value = .{ .array = .{ .elem = oid.int4, .dims = &.{ .{ .len = 1, .lower = 1 }, .{ .len = 2, .lower = 1 } }, .items = &.{ .{ .int4 = 1 }, .{ .int4 = 2 } } } };
+    const with_null: Value = .{ .array = .{ .elem = oid.int4, .dims = &.{.{ .len = 2, .lower = 1 }}, .items = &.{ .{ .int4 = 1 }, null } } };
+    const lower0: Value = .{ .array = .{ .elem = oid.int4, .dims = &.{.{ .len = 2, .lower = 0 }}, .items = &.{ .{ .int4 = 1 }, .{ .int4 = 2 } } } };
+    for ([_]Value{ two, with_null, lower0 }) |v| {
+        var w: Writer.Allocating = .init(a);
+        try value.encodeBinary(&w.writer, v);
+        const direct = column([]const i32, a, null, oid._int4, .binary, w.written());
+        const general = asOf([]const i32, a, null, oid._int4, value.decodeIn(a, null, oid._int4, .binary, w.written()) catch |e| return testing.expectError(e, direct));
+        if (general) |g| try testing.expectEqualSlices(i32, g, try direct) else |e| try testing.expectError(e, direct);
+    }
+    var w: Writer.Allocating = .init(a);
+    try value.encodeBinary(&w.writer, lower0);
+    const ok = w.written();
+    var bad = try a.dupe(u8, ok);
+    bad[11] = 21; // int2 as the element type
+    try testing.expectError(error.InvalidBinary, column([]const i32, a, null, oid._int4, .binary, bad));
+    try testing.expectError(error.InvalidBinary, column([]const i32, a, null, oid._int4, .binary, try std.mem.concat(a, u8, &.{ ok, "x" })));
+    // An element out of an i16 field's range: OutOfRange, as the general path.
+    try testing.expectError(error.OutOfRange, column([]const i16, a, null, oid._int4, .binary, (try encodeAs(a, null, @as([]const i32, &.{70000}), oid._int4)).bytes.?));
 }
 
 test "bindFor: H1 a string for a bytea parameter goes as raw binary" {
