@@ -20,7 +20,9 @@
 //!   (where the text is the server's) encodes to binary that decodes and
 //!   formats to that text again.
 //! - `pgtypes-map`: an accepted value through `map.as` into Zig types and
-//!   through `bind`/`bindFor`. Oracle: no panic, no leak; a binary parameter
+//!   through `bind`/`bindFor`. Oracle: no panic, no leak; `column` into a
+//!   scalar or calendar parts (its direct paths) gives what `as` gives over a
+//!   decode, value or error; a binary parameter
 //!   `bind` writes decodes as its type to the value's own encoding. A caller
 //!   codec (`RawHook`, binary) gets a column's bytes exactly as they came,
 //!   a decoded value as its own encoding, and writes its bytes as the
@@ -312,7 +314,7 @@ fn fuzzText(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
 
 // ── pgtypes-map ─────────────────────────────────────────────────────────────
 
-const MapLabel = enum { as_ok, as_refused, bound_binary, bound_text, bound_for, hook_value, hook_text };
+const MapLabel = enum { as_ok, as_refused, bound_binary, bound_text, bound_for, hook_value, hook_text, column_ok, column_refused };
 const MapMark = Marker(MapLabel);
 
 fn tryAs(comptime F: type, a: std.mem.Allocator, reg: *const pgtypes.Registry, v: ?Value) void {
@@ -336,6 +338,30 @@ const RawHook = struct {
     }
 };
 
+fn sameValue(comptime F: type, x: F, y: F) bool {
+    return switch (@typeInfo(F)) {
+        .optional => |o| if (x) |xv| (if (y) |yv| sameValue(o.child, xv, yv) else false) else y == null,
+        .float => (std.math.isNan(x) and std.math.isNan(y)) or x == y,
+        else => std.meta.eql(x, y),
+    };
+}
+
+/// `column`'s direct paths (scalars decoded into the field, calendar parts
+/// filled in place) give what `as` gives over a decode: the value or the error.
+fn sameColumn(comptime F: type, a: std.mem.Allocator, reg: *const pgtypes.Registry, t: u32, bytes: []const u8) !void {
+    const direct = pgtypes.map.column(F, a, reg, t, .binary, bytes);
+    const general: pgtypes.map.ScanError!F = if (reg.decode(a, t, .binary, bytes)) |v| pgtypes.as(F, a, reg, v) else |e| e;
+    if (general) |g| {
+        const d = direct catch |e| return fail("oid {d}: column({s}) refused ({t}), as gives a value", .{ t, @typeName(F), e });
+        if (!sameValue(F, d, g)) return fail("oid {d}: column({s}) differs from as", .{ t, @typeName(F) });
+        MapMark.mark(.column_ok);
+    } else |e| {
+        if (direct) |_| return fail("oid {d}: column({s}) gives a value, as refuses ({t})", .{ t, @typeName(F), e }) else |de| if (de != e)
+            return fail("oid {d}: column({s}) refuses with {t}, as with {t}", .{ t, @typeName(F), de, e });
+        MapMark.mark(.column_refused);
+    }
+}
+
 fn fuzzMap(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     const corpus = Corpus.get();
     const s = corpus.samples[src.index(corpus.samples.len)];
@@ -349,6 +375,16 @@ fn fuzzMap(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     // A caller codec takes the column's bytes as they came, whatever they are.
     const raw = try pgtypes.map.column(RawHook, a, &reg, s.t, .binary, buf[0..n]);
     if (raw.format != .binary or !std.mem.eql(u8, raw.bytes, buf[0..n])) return fail("oid {d}: a caller codec got other bytes", .{s.t});
+    switch (src.valueRangeAtMost(u8, 0, 7)) {
+        0 => try sameColumn(i16, a, &reg, s.t, buf[0..n]),
+        1 => try sameColumn(?i64, a, &reg, s.t, buf[0..n]),
+        2 => try sameColumn(u32, a, &reg, s.t, buf[0..n]),
+        3 => try sameColumn(f32, a, &reg, s.t, buf[0..n]),
+        4 => try sameColumn(?f64, a, &reg, s.t, buf[0..n]),
+        5 => try sameColumn(bool, a, &reg, s.t, buf[0..n]),
+        6 => try sameColumn(f16, a, &reg, s.t, buf[0..n]),
+        else => try sameColumn(?datefmt.DateParts, a, &reg, s.t, buf[0..n]),
+    }
     const v = reg.decode(a, s.t, .binary, buf[0..n]) catch return;
     // A decoded value: as its own encoding (a passed-through text as text).
     if (pgtypes.as(?RawHook, a, &reg, v)) |h| {

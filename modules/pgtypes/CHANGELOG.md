@@ -5,6 +5,18 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-03** — **Performance and Behaviour change:** `scan`/`scanValues` against pgx v5.11.0
+  `pgtype` (new `tools/bench.zig`, `zig build bench-pgtypes`): 5.03× slower over integer columns
+  and 2.09× over timestamps before, 0.87–0.95× after; the card reads ref 0.21–0.95×. `column`
+  copies a value's bytes only when the target type can hold a pointer, decodes int2/4/8,
+  float4/8 and bool straight into an integer, float or bool field, and fills `DateParts` in place;
+  the column search compares the length and the comptime name first and tries column j first
+  while the fields so far sat at their own positions (still the first column of a name); the
+  scalar conversions branch instead of selecting between error unions. `scan` and `scanValues`
+  are now `inline` (the struct is filled where the caller keeps it), so they cannot be taken as
+  a runtime function pointer. Results and errors are unchanged: a test over the scalar pairs, a
+  registry entry under a built-in OID, and a `pgtypes-map` fuzz oracle (`column` against `as`
+  over a decode) hold the direct paths to the general one; delta mutation 21/21.
 - **2026-12-03** — P3.h5: delta mutation audit (812 mutants over P3.h's code: 785 killed, 27
   argued) with `src/textsearch_test.zig` and `src/extension_test.zig`. Fixed: a tsvector text
   position number past 2^31 is read as the server reads it (a C int keeping its low 14 bits:

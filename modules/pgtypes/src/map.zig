@@ -71,6 +71,7 @@ const pg = @import("pg");
 const decimal = @import("decimal");
 const datefmt = @import("datefmt");
 const value = @import("value.zig");
+const scalar = @import("scalar.zig");
 const container = @import("container.zig");
 const numeric = @import("numeric.zig");
 const time = @import("time.zig");
@@ -95,32 +96,95 @@ pub const ScanError = value.DecodeError || error{
 
 /// Decodes `row` into `T` (a struct) by column name; `columns` is
 /// `Rows.columns()` (or `Statement.columns()` with the formats asked for).
-pub fn scan(comptime T: type, gpa: Allocator, reg: ?*const Registry, columns: []const pg.query.Field, row: pg.conn.Row) ScanError!T {
+pub inline fn scan(comptime T: type, gpa: Allocator, reg: ?*const Registry, columns: []const pg.query.Field, row: pg.conn.Row) ScanError!T {
     return scanValues(T, gpa, reg, columns, row.values);
 }
 
 /// `scan` over a row's values.
-pub fn scanValues(comptime T: type, gpa: Allocator, reg: ?*const Registry, columns: []const pg.query.Field, values: []const ?[]const u8) ScanError!T {
-    const info = @typeInfo(T).@"struct";
+///
+/// Inline, so the struct is filled where the caller keeps it: returned from
+/// a call, it was copied in words over fields just stored in parts (an i32
+/// beside a bool), a stalled store forward that was a fifth of `scan`'s
+/// time over integer columns (bench 2026-12-03).
+pub inline fn scanValues(comptime T: type, gpa: Allocator, reg: ?*const Registry, columns: []const pg.query.Field, values: []const ?[]const u8) ScanError!T {
     var out: T = undefined;
-    inline for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
-        const i = for (columns, 0..) |c, k| {
-            if (std.mem.eql(u8, c.name, name)) break k;
+    try scanInto(T, &out, gpa, reg, columns, values);
+    return out;
+}
+
+fn scanInto(comptime T: type, out: *T, gpa: Allocator, reg: ?*const Registry, columns: []const pg.query.Field, values: []const ?[]const u8) ScanError!void {
+    const info = @typeInfo(T).@"struct";
+    // While every field so far found its column at its own position, columns
+    // 0..j-1 carry the names of fields 0..j-1, none of them field j's (field
+    // names are distinct), so a match at column j is the first one: checked
+    // first, it spares the search in the usual case, a SELECT in the struct's
+    // order (bench 2026-12-03).
+    var in_order = true;
+    inline for (info.field_names, info.field_types, info.field_attrs, 0..) |name, F, attrs, j| {
+        const i = if (in_order and j < columns.len and nameIs(columns[j].name, name)) j else for (columns, 0..) |c, k| {
+            if (nameIs(c.name, name)) break k;
         } else null;
+        in_order = in_order and i == j;
         if (i) |k| {
             const col = columns[k];
             const v = if (k < values.len) values[k] else null;
-            @field(out, name) = try column(F, gpa, reg, col.type_oid, col.format, v);
+            try columnInto(F, &@field(out, name), gpa, reg, col.type_oid, col.format, v);
         } else if (attrs.default_value_ptr) |ptr| {
             @field(out, name) = @as(*const F, @ptrCast(@alignCast(ptr))).*;
         } else return error.MissingColumn;
     }
+}
+
+/// `std.mem.eql(u8, s, name)` with `name` comptime-known: the length first,
+/// then the bytes unrolled for a short name (a call to `eql` per column and
+/// field was a third of `scan`'s time over integer columns, bench 2026-12-03).
+inline fn nameIs(s: []const u8, comptime name: []const u8) bool {
+    if (s.len != name.len) return false;
+    if (name.len > 32) return std.mem.eql(u8, s, name);
+    inline for (name, 0..) |ch, k| if (s[k] != ch) return false;
+    return true;
+}
+
+/// One column's bytes (null: NULL) as `F`. Nothing in the result points
+/// into the row: the bytes are copied first when `F` can hold a pointer
+/// (a slice, a `Numeric`, a `Value`, …); a pointer-free `F` (an integer, a
+/// float, `[16]u8`, `DateParts`, `Interval`, …) cannot point anywhere, so it
+/// is decoded from the row's bytes directly (the copy was a third of
+/// `scan`'s time over integer columns, bench 2026-12-03).
+pub fn column(comptime F: type, gpa: Allocator, reg: ?*const Registry, type_oid: u32, format: Format, bytes: ?[]const u8) ScanError!F {
+    var out: F = undefined;
+    try columnInto(F, &out, gpa, reg, type_oid, format, bytes);
     return out;
 }
 
-/// One column's bytes (null: NULL) as `F`. The bytes are copied first, so
-/// nothing in the result points into the row.
-pub fn column(comptime F: type, gpa: Allocator, reg: ?*const Registry, type_oid: u32, format: Format, bytes: ?[]const u8) ScanError!F {
+/// `column` into `out`: `scan` writes each field in place. Returned as
+/// `ScanError!i32`, an integer field was stored in two parts and read back
+/// whole, a stalled store forward that was a sixth of `scan`'s time over
+/// integer columns (bench 2026-12-03).
+fn columnInto(comptime F: type, out: *F, gpa: Allocator, reg: ?*const Registry, type_oid: u32, format: Format, bytes: ?[]const u8) ScanError!void {
+    if (F == datefmt.DateParts) {
+        // A date or timestamp holds no pointer: decoded from the row's bytes.
+        return partsInto(out, try value.decodeIn(gpa, reg, type_oid, format, bytes orelse return error.UnexpectedNull));
+    } else if (F == ?datefmt.DateParts) {
+        const b = bytes orelse {
+            out.* = null;
+            return;
+        };
+        out.* = datefmt.DateParts{};
+        return partsInto(&out.*.?, try value.decodeIn(gpa, reg, type_oid, format, b));
+    }
+    const C = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
+    if (comptime isPlainScalar(C)) if (bytes) |b| {
+        const dst: *C = if (C == F) out else blk: {
+            out.* = @as(C, undefined);
+            break :blk &out.*.?;
+        };
+        if (try plainInto(C, dst, reg, type_oid, format, b)) return;
+    };
+    out.* = try columnValue(F, gpa, reg, type_oid, format, bytes);
+}
+
+fn columnValue(comptime F: type, gpa: Allocator, reg: ?*const Registry, type_oid: u32, format: Format, bytes: ?[]const u8) ScanError!F {
     const C = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
     if (comptime hasDecode(C)) {
         const b = bytes orelse return if (C == F) error.UnexpectedNull else null;
@@ -128,8 +192,72 @@ pub fn column(comptime F: type, gpa: Allocator, reg: ?*const Registry, type_oid:
         return try C.pgDecode(gpa, baseOf(reg, type_oid) catch return error.TypeMismatch, format, own);
     }
     const b = bytes orelse return as(F, gpa, reg, null);
-    const own = try gpa.dupe(u8, b);
+    const own = if (comptime holdsPointer(F)) try gpa.dupe(u8, b) else b;
     return asOf(F, gpa, reg, type_oid, try value.decodeIn(gpa, reg, type_oid, format, own));
+}
+
+fn isPlainScalar(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .bool, .int, .float => true,
+        else => false,
+    };
+}
+
+/// The natural binary pairs straight into the field: int2/4/8 into an
+/// integer, float4/8 into a float, bool into bool, as the general path
+/// converts them (the same range checks and errors) but without building a
+/// `Value` and switching on it again (bench 2026-12-03). False for any other
+/// pair, format, or a type the registry redefines: the general path decides.
+fn plainInto(comptime C: type, out: *C, reg: ?*const Registry, type_oid: u32, format: Format, b: []const u8) ScanError!bool {
+    if (format != .binary) return false;
+    if (reg) |r| if (r.get(type_oid) != null) return false;
+    switch (@typeInfo(C)) {
+        .int => {
+            const i: i64 = switch (type_oid) {
+                oid.int2 => try scalar.int2.decodeBinary(b),
+                oid.int4 => try scalar.int4.decodeBinary(b),
+                oid.int8 => try scalar.int8.decodeBinary(b),
+                else => return false,
+            };
+            out.* = std.math.cast(C, i) orelse return error.OutOfRange;
+        },
+        .float => |fi| switch (type_oid) {
+            oid.float4 => {
+                const f = try scalar.float4.decodeBinary(b);
+                out.* = if (fi.bits >= 32) @floatCast(f) else floatExact(C, f) orelse return error.OutOfRange;
+            },
+            oid.float8 => {
+                const f = try scalar.float8.decodeBinary(b);
+                out.* = if (fi.bits >= 64) @floatCast(f) else floatExact(C, f) orelse return error.OutOfRange;
+            },
+            else => return false,
+        },
+        .bool => {
+            if (type_oid != oid.bool) return false;
+            out.* = try scalar.bool_.decodeBinary(b);
+        },
+        else => return false,
+    }
+    return true;
+}
+
+/// Whether a value of `T` can point anywhere: a pointer, or a struct, union,
+/// array, vector or optional with one inside. Opaque and other types without
+/// a layout here count as pointers (copy, the safe side).
+fn holdsPointer(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .bool, .int, .float, .@"enum", .void => false,
+        .array => |a| holdsPointer(a.child),
+        .vector => |v| holdsPointer(v.child),
+        .optional => |o| holdsPointer(o.child),
+        .@"struct" => |info| inline for (info.field_types) |FT| {
+            if (holdsPointer(FT)) break true;
+        } else false,
+        .@"union" => |info| inline for (info.field_types) |FT| {
+            if (holdsPointer(FT)) break true;
+        } else false,
+        else => true,
+    };
 }
 
 /// Converts a decoded value (null: NULL) to `F` (the rules in the file's
@@ -162,18 +290,42 @@ fn asValue(comptime F: type, gpa: Allocator, reg: ?*const Registry, t: u32, x: V
     } else if (F == datefmt.DateParts) {
         return toParts(x);
     } else if (comptime payloadTag(F)) |tag| {
-        return if (x == @field(std.meta.Tag(Value), tag)) @field(x, tag) else error.TypeMismatch;
+        if (x != @field(std.meta.Tag(Value), tag)) return error.TypeMismatch;
+        return @field(x, tag);
     } else switch (@typeInfo(F)) {
-        .bool => return if (x == .bool) x.bool else error.TypeMismatch,
-        .int => {
-            if (x == .char) return if (F == u8) x.char else error.TypeMismatch;
-            if (x == .pg_lsn) return if (F == u64) x.pg_lsn else error.TypeMismatch;
-            return std.math.cast(F, intOf(x) orelse return error.TypeMismatch) orelse error.OutOfRange;
+        // The scalar arms branch to each return: `return if (ok) v else
+        // error.E` and `cast(…) orelse error.E` pick between two error unions
+        // in memory and load the pick, a stalled store forward per field
+        // (bench 2026-12-03: half of a bool column's time).
+        .bool => {
+            if (x != .bool) return error.TypeMismatch;
+            return x.bool;
         },
-        .float => |fi| return switch (x) {
-            .float4 => |f| if (fi.bits >= 32) @floatCast(f) else floatExact(F, f) orelse error.OutOfRange,
-            .float8 => |f| if (fi.bits >= 64) @floatCast(f) else floatExact(F, f) orelse error.OutOfRange,
-            else => error.TypeMismatch,
+        .int => {
+            if (x == .char) {
+                if (F != u8) return error.TypeMismatch;
+                return x.char;
+            }
+            if (x == .pg_lsn) {
+                if (F != u64) return error.TypeMismatch;
+                return x.pg_lsn;
+            }
+            const i = intOf(x) orelse return error.TypeMismatch;
+            if (std.math.cast(F, i)) |r| return r;
+            return error.OutOfRange;
+        },
+        .float => |fi| switch (x) {
+            .float4 => |f| {
+                if (fi.bits >= 32) return @floatCast(f);
+                if (floatExact(F, f)) |r| return r;
+                return error.OutOfRange;
+            },
+            .float8 => |f| {
+                if (fi.bits >= 64) return @floatCast(f);
+                if (floatExact(F, f)) |r| return r;
+                return error.OutOfRange;
+            },
+            else => return error.TypeMismatch,
         },
         .@"enum" => {
             if (x != .text) return error.TypeMismatch;
@@ -349,16 +501,29 @@ fn toBigDecimal(gpa: Allocator, x: Value) ScanError!decimal.BigDecimal {
 }
 
 fn toParts(x: Value) ScanError!datefmt.DateParts {
-    return switch (x) {
-        .date => |d| time.dateToParts(d) orelse error.OutOfRange,
-        .timestamp => |ts| time.timestampToParts(ts) orelse error.OutOfRange,
-        .timestamptz => |ts| blk: {
-            var p = time.timestampToParts(ts) orelse return error.OutOfRange;
-            p.off_min = 0;
-            break :blk p;
-        },
-        else => error.TypeMismatch,
-    };
+    var p: datefmt.DateParts = .{};
+    try partsInto(&p, x);
+    return p;
+}
+
+/// `toParts` into `out`, field by field: built in a frame and returned in
+/// an error union, the parts were stored in 4-byte fields and copied out in
+/// wider words, a stalled store forward that was half of a timestamp
+/// column's time (bench 2026-12-03).
+fn partsInto(out: *datefmt.DateParts, x: Value) ScanError!void {
+    const p = switch (x) {
+        .date => |d| time.dateToParts(d),
+        .timestamp, .timestamptz => |ts| time.timestampToParts(ts),
+        else => return error.TypeMismatch,
+    } orelse return error.OutOfRange;
+    out.year = p.year;
+    out.month = p.month;
+    out.day = p.day;
+    out.hour = p.hour;
+    out.minute = p.minute;
+    out.second = p.second;
+    out.nanosecond = p.nanosecond;
+    out.off_min = if (x == .timestamptz) 0 else null;
 }
 
 // ── parameters ──────────────────────────────────────────────────────────────
@@ -861,6 +1026,110 @@ const testing = std.testing;
 
 fn field(name: []const u8, t: u32, format: Format) pg.query.Field {
     return .{ .name = name, .table_oid = 0, .column = 0, .type_oid = t, .type_size = -1, .type_modifier = -1, .format = format };
+}
+
+test "column: a pointer-free target decodes in place, a slice target copies" {
+    try testing.expect(!holdsPointer(i32));
+    try testing.expect(!holdsPointer(?[16]u8));
+    try testing.expect(!holdsPointer(datefmt.DateParts));
+    try testing.expect(!holdsPointer(@import("time.zig").Interval));
+    try testing.expect(holdsPointer([]const u8));
+    try testing.expect(holdsPointer(Value));
+    try testing.expect(holdsPointer(numeric.Numeric));
+    try testing.expect(holdsPointer(struct { a: i32, b: ?[]const i32 }));
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var row = "abc".*;
+    const s = try column([]const u8, a, null, oid.text, .binary, &row);
+    var int = [4]u8{ 0, 0, 1, 0 };
+    const n = try column(i32, a, null, oid.int4, .binary, &int);
+    row[0] = 'x';
+    int[3] = 1;
+    try testing.expectEqualStrings("abc", s);
+    try testing.expectEqual(@as(i32, 256), n);
+}
+
+test "column: the direct scalar pairs agree with the general path" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { t: u32, b: []const u8 };
+    const cases = [_]Case{
+        .{ .t = oid.int2, .b = &.{ 0x80, 0x00 } },
+        .{ .t = oid.int4, .b = &.{ 0xff, 0xff, 0xff, 0xff } },
+        .{ .t = oid.int8, .b = &.{ 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff } },
+        .{ .t = oid.int8, .b = &.{ 0, 0, 0, 0, 0, 1, 0, 0 } },
+        .{ .t = oid.int4, .b = &.{ 0, 0, 1 } }, // short: InvalidBinary
+        .{ .t = oid.float4, .b = &.{ 0x3f, 0xc0, 0, 0 } },
+        .{ .t = oid.float4, .b = &.{ 0x3d, 0xcc, 0xcc, 0xcd } }, // 0.1: not exact in f16
+        .{ .t = oid.float8, .b = &.{ 0x3f, 0xb9, 0x99, 0x99, 0x99, 0x99, 0x99, 0x9a } }, // 0.1: not exact in f32
+        .{ .t = oid.float8, .b = &.{ 0x7f, 0xf0, 0, 0, 0, 0, 0, 0 } },
+        .{ .t = oid.bool, .b = &.{1} },
+        .{ .t = oid.bool, .b = &.{ 1, 0 } },
+        .{ .t = oid.oid, .b = &.{ 0, 0, 0, 7 } }, // not a direct pair
+    };
+    inline for (.{ i16, i32, u32, i64, u64, f16, f32, f64, bool, ?i32, ?f64, ?f16 }) |F| {
+        for (cases) |c| {
+            const direct = column(F, a, null, c.t, .binary, c.b);
+            const general = if (value.decode(a, c.t, .binary, c.b)) |v| as(F, a, null, v) else |e| @as(ScanError!F, e);
+            if (general) |g| {
+                try testing.expectEqual(g, try direct);
+            } else |e| try testing.expectError(e, direct);
+        }
+    }
+
+    // A registry entry under a built-in OID decides, as on the general path:
+    // here int4's OID names a domain over int8.
+    var reg: Registry = .init(testing.allocator);
+    defer reg.deinit();
+    try reg.add(.{ .oid = oid.int4, .name = "odd", .kind = .{ .domain = oid.int8 } });
+    try testing.expectEqual(@as(i64, 256), try column(i64, a, &reg, oid.int4, .binary, &.{ 0, 0, 0, 0, 0, 0, 1, 0 }));
+}
+
+test "scan: the first column of a name wins, in order or not; prefixes; calendar parts" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const one = "\x00\x00\x00\x01";
+    const two = "\x00\x00\x00\x02";
+    const three = "\x00\x00\x00\x03";
+    const four = "\x00\x00\x00\x04";
+
+    // A field ahead without a column: column 1's `x` must not win over column 0's.
+    const dup = [_]pg.query.Field{ field("x", oid.int4, .binary), field("x", oid.int4, .binary) };
+    const r = try scanValues(struct { a: i32 = 7, x: i32 }, a, null, &dup, &.{ one, two });
+    try testing.expectEqual(@as(i32, 7), r.a);
+    try testing.expectEqual(@as(i32, 1), r.x);
+
+    // Prefixes and names of one length; more fields than columns, in order.
+    const pc = [_]pg.query.Field{ field("idx", oid.int4, .binary), field("ac", oid.int4, .binary), field("id", oid.int4, .binary), field("ab", oid.int4, .binary) };
+    const p = try scanValues(struct { id: i32, ab: i32 }, a, null, &pc, &.{ one, two, three, four });
+    try testing.expectEqual(@as(i32, 3), p.id);
+    try testing.expectEqual(@as(i32, 4), p.ab);
+    const q = try scanValues(struct { idx: i32, ac: i32, id: i32, ab: i32, more: i32 = 5 }, a, null, &pc, &.{ one, two, three, four });
+    try testing.expectEqual(@as(i32, 2), q.ac);
+    try testing.expectEqual(@as(i32, 5), q.more);
+
+    // Calendar parts: a date and a timestamp carry no offset, a timestamptz
+    // UTC's; NULL into an optional; infinity refused.
+    var ts: [8]u8 = undefined;
+    std.mem.writeInt(i64, &ts, 3_601_500_000, .big);
+    const cc = [_]pg.query.Field{
+        field("d", oid.date, .binary),        field("tz", oid.timestamptz, .binary), field("t", oid.timestamp, .binary),
+        field("n", oid.timestamptz, .binary), field("m", oid.date, .binary),
+    };
+    const D = datefmt.DateParts;
+    const c = try scanValues(struct { d: D, tz: D, t: D, n: ?D, m: ?D }, a, null, &cc, &.{ one, &ts, &ts, null, two });
+    try testing.expectEqual(D{ .year = 2000, .month = 1, .day = 2 }, c.d);
+    try testing.expectEqual(D{ .year = 2000, .month = 1, .day = 1, .hour = 1, .second = 1, .nanosecond = 500_000_000, .off_min = 0 }, c.tz);
+    try testing.expectEqual(D{ .year = 2000, .month = 1, .day = 1, .hour = 1, .second = 1, .nanosecond = 500_000_000 }, c.t);
+    try testing.expectEqual(@as(?D, null), c.n);
+    try testing.expectEqual(@as(?D, .{ .year = 2000, .month = 1, .day = 3 }), c.m);
+    try testing.expectError(error.OutOfRange, scanValues(struct { d: D }, a, null, cc[0..1], &.{"\x7f\xff\xff\xff"}));
+    try testing.expectError(error.UnexpectedNull, scanValues(struct { d: D }, a, null, cc[0..1], &.{null}));
+    try testing.expectError(error.TypeMismatch, scanValues(struct { d: D }, a, null, &.{field("d", oid.int4, .binary)}, &.{one}));
 }
 
 test "scan: a row into a struct by column name, with NULL, defaults, extra columns" {
