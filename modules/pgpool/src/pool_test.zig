@@ -27,6 +27,12 @@ pub const Fake = struct {
     fail: std.atomic.Value(bool) = .init(false),
     /// `check` refuses every connection.
     refuse: bool = false,
+    /// `ping` fails with `error.Canceled` (the acquiring task canceled).
+    cancel_ping: bool = false,
+    /// Runs inside `connect`, after the connection is made: something the
+    /// pool does meanwhile on another task.
+    during_connect: ?*const fn (ctx: ?*anyopaque) void = null,
+    ctx: ?*anyopaque = null,
     deinits: ?*u32 = null,
 
     pub const Conn = *FakeConn;
@@ -40,6 +46,7 @@ pub const Fake = struct {
         c.* = .{ .id = f.next_id.fetchAdd(1, .monotonic) };
         const n = f.open.fetchAdd(1, .monotonic) + 1;
         _ = f.peak.fetchMax(n, .monotonic);
+        if (f.during_connect) |h| h(f.ctx);
         return c;
     }
 
@@ -50,6 +57,7 @@ pub const Fake = struct {
 
     pub fn ping(f: *Fake, c: *FakeConn) Io.Cancelable!bool {
         _ = f.pings.fetchAdd(1, .monotonic);
+        if (f.cancel_ping) return error.Canceled;
         return c.alive;
     }
 
@@ -640,4 +648,431 @@ fn session(gpa: Allocator, io: Io) !void {
 
 test "allocation failure anywhere leaves nothing behind" {
     try testing.checkAllAllocationFailures(testing.allocator, session, .{testing.io});
+}
+
+/// The fake with a clock and random draws of the test's own: exact
+/// boundaries and exact jitter.
+pub const Timed = struct {
+    fake: Fake,
+    t: i96 = 1000 * std.time.ns_per_s,
+    /// Every random byte.
+    rnd: u8 = 0,
+    /// Added to the clock by every connect.
+    connect_cost: i96 = 0,
+    /// Clock readings (from any task).
+    reads: std.atomic.Value(u32) = .init(0),
+
+    pub const Conn = Fake.Conn;
+    pub const ConnectError = Fake.ConnectError;
+
+    pub fn connect(m: *Timed, io: Io) ConnectError!Conn {
+        m.t += m.connect_cost;
+        return m.fake.connect(io);
+    }
+    pub fn close(m: *Timed, c: Conn) void {
+        m.fake.close(c);
+    }
+    pub fn ping(m: *Timed, c: Conn) Io.Cancelable!bool {
+        return m.fake.ping(c);
+    }
+    pub fn check(m: *Timed, c: Conn) bool {
+        return m.fake.check(c);
+    }
+    pub fn recycle(m: *Timed, c: Conn) bool {
+        return m.fake.recycle(c);
+    }
+    pub fn deinit(m: *Timed) void {
+        m.fake.deinit();
+    }
+    pub fn now(m: *Timed, io: Io) Io.Timestamp {
+        _ = io;
+        _ = m.reads.fetchAdd(1, .monotonic);
+        return .{ .nanoseconds = m.t };
+    }
+    pub fn random(m: *Timed, io: Io, buf: []u8) void {
+        _ = io;
+        @memset(buf, m.rnd);
+    }
+};
+
+const TP = pool.Pool(Timed);
+const s_ns = std.time.ns_per_s;
+
+fn timed() Timed {
+    return .{ .fake = .{ .gpa = testing.allocator } };
+}
+
+test "options: a negative duration and max_size 0 or over the limit are refused; a huge duration counts as a century" {
+    const io = testing.io;
+    var deinits: u32 = 0;
+    const neg: Io.Duration = .{ .nanoseconds = -1 };
+    inline for (.{ "max_lifetime", "max_lifetime_jitter", "max_idle", "ping_after_idle", "keepalive", "leak_threshold", "retry_min", "retry_max" }) |f| {
+        try testing.expectError(error.InvalidOptions, P.init(testing.allocator, io, .{ .gpa = testing.allocator, .deinits = &deinits }, with(quiet, f, neg)));
+    }
+    try testing.expectError(error.InvalidOptions, P.init(testing.allocator, io, .{ .gpa = testing.allocator, .deinits = &deinits }, with(quiet, "max_size", pool.max_size_limit + 1)));
+    try testing.expectEqual(@as(u32, 9), deinits);
+    const p0 = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, with(quiet, "max_size", pool.max_size_limit));
+    p0.deinit();
+
+    // "Forever", spelled with the largest value: nothing overflows.
+    const huge: Io.Duration = .{ .nanoseconds = std.math.maxInt(i96) };
+    var m = timed();
+    m.rnd = 0xff;
+    const p = try TP.init(testing.allocator, io, m, .{
+        .max_size = 1,
+        .min_size = 1,
+        .max_lifetime = huge,
+        .max_lifetime_jitter = huge,
+        .max_idle = huge,
+        .ping_after_idle = huge,
+        .keepalive = huge,
+        .leak_threshold = huge,
+        .retry_min = huge,
+        .retry_max = huge,
+    });
+    defer p.deinit();
+    try testing.expectEqual(pool.max_duration, p.max_lifetime.?);
+    try testing.expectEqual(pool.max_duration, p.retry_max);
+    const c = try p.acquire(.{ .timeout = huge });
+    try testing.expect(c.expires.?.nanoseconds >= c.created.nanoseconds);
+    c.release();
+    p.manager.fake.fail.store(true, .monotonic);
+    p.manager.t += 1;
+    const c2 = try p.acquire(.{ .timeout = huge });
+    c2.discard();
+    // Seventy failed connects, each after its backoff ran out: the delay
+    // doubles up to the cap and no more.
+    for (0..70) |_| {
+        try testing.expect(!p.maintain());
+        p.manager.t = p.retry_at.?.nanoseconds;
+    }
+    try testing.expectEqual(pool.max_duration, p.retry_delay);
+    try testing.expectEqual(@as(u64, 70), p.stats().connect_failures);
+}
+
+test "run with a zero interval does not spin: at least a millisecond between passes" {
+    const io = testing.io;
+    const p = try TP.init(testing.allocator, io, timed(), quiet);
+    defer p.deinit();
+    var task = try io.concurrent(TP.run, .{ p, .zero });
+    sleepMs(io, 30);
+    p.close();
+    try task.await(io);
+    // A pass reads the clock once; a spinning loop would read it millions
+    // of times in 30 ms.
+    try testing.expect(p.manager.reads.load(.monotonic) < 1000);
+}
+
+test "the lifetime ends at its expiry exactly; the ping starts at ping_after_idle exactly" {
+    const io = testing.io;
+    var o = with(quiet, "max_size", 1);
+    o.max_lifetime = .fromSeconds(10);
+    o.max_lifetime_jitter = .zero;
+    o.ping_after_idle = .fromSeconds(1);
+    const p = try TP.init(testing.allocator, io, timed(), o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    try testing.expectEqual(a.created.nanoseconds + 10 * s_ns, a.expires.?.nanoseconds);
+    a.release();
+    p.manager.t += 1 * s_ns;
+    const b = try p.acquire(.{});
+    try testing.expectEqual(@as(u32, 1), p.manager.fake.pings.load(.monotonic));
+    b.release();
+    p.manager.t += 1 * s_ns - 1;
+    const c = try p.acquire(.{});
+    try testing.expectEqual(@as(u32, 1), p.manager.fake.pings.load(.monotonic)); // a hair short of a second
+    c.release();
+    p.manager.t = c.expires.?.nanoseconds;
+    const d = try p.acquire(.{});
+    try testing.expectEqual(@as(u64, 1), p.stats().closed_lifetime);
+    try testing.expectEqual(@as(u32, 2), d.conn.id);
+    d.release();
+}
+
+test "jitter longer than the lifetime: the lifetime is cut by at most itself" {
+    const io = testing.io;
+    var m = timed();
+    m.rnd = 0xff;
+    var o = with(quiet, "max_size", 1);
+    o.max_lifetime = .{ .nanoseconds = 10 };
+    o.max_lifetime_jitter = .{ .nanoseconds = 1000 };
+    const p = try TP.init(testing.allocator, io, m, o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    const cut: i96 = @intCast(std.math.maxInt(u64) % 11);
+    try testing.expectEqual(a.created.nanoseconds + 10 - cut, a.expires.?.nanoseconds);
+    a.release();
+}
+
+test "backoff: retry_min, plus a tenth of it at most from the random draw, then doubled; the retry starts at its time exactly" {
+    const io = testing.io;
+    var m = timed();
+    m.rnd = 0xff;
+    var o = with(quiet, "min_size", 1);
+    o.retry_min = .fromSeconds(1);
+    o.retry_max = .fromSeconds(60);
+    const p = try TP.init(testing.allocator, io, m, o);
+    defer p.deinit();
+    p.manager.fake.fail.store(true, .monotonic);
+    const t0 = p.manager.t;
+    try testing.expect(!p.maintain());
+    const extra: i96 = @intCast(std.math.maxInt(u64) % (s_ns / 10 + 1));
+    try testing.expectEqual(t0 + s_ns + extra, p.retry_at.?.nanoseconds);
+    try testing.expectEqual(@as(i96, 2 * s_ns), p.retry_delay.nanoseconds);
+    p.manager.t = p.retry_at.?.nanoseconds - 1;
+    try testing.expect(!p.maintain());
+    try testing.expectEqual(@as(u32, 1), p.manager.fake.connects.load(.monotonic)); // still waiting
+    p.manager.t += 1;
+    p.manager.fake.fail.store(false, .monotonic);
+    try testing.expect(p.maintain());
+    try testing.expectEqual(@as(u32, 2), p.manager.fake.connects.load(.monotonic));
+    try testing.expect(p.retry_at == null);
+}
+
+test "keepalive: maintain pings idle connections not known alive, closes the dead, keeps the rest" {
+    const io = testing.io;
+    var o = with(quiet, "max_size", 3);
+    o.keepalive = .fromSeconds(10);
+    o.ping_after_idle = .fromSeconds(1);
+    const p = try TP.init(testing.allocator, io, timed(), o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    const b = try p.acquire(.{});
+    const dead = b.conn;
+    a.release();
+    b.release();
+    p.manager.t += 10 * s_ns;
+    try testing.expect(p.maintain());
+    try testing.expectEqual(@as(u32, 0), p.manager.fake.pings.load(.monotonic)); // not past it yet
+    p.manager.t += 1;
+    dead.alive = false;
+    try testing.expect(p.maintain());
+    try testing.expectEqual(@as(u32, 2), p.manager.fake.pings.load(.monotonic));
+    var s = p.stats();
+    try testing.expectEqual(@as(u64, 1), s.closed_ping);
+    try testing.expectEqual(@as(u32, 1), s.idle);
+    try testing.expectEqual(@as(u32, 1), s.total);
+    // Known alive now: no ping on acquire within ping_after_idle.
+    const c = try p.acquire(.{});
+    try testing.expectEqual(@as(u32, 2), p.manager.fake.pings.load(.monotonic));
+    c.release();
+    s = p.stats();
+    try testing.expectEqual(@as(u32, 0), s.in_use);
+}
+
+test "leak_threshold: a loan held past it is counted once" {
+    const io = testing.io;
+    const p = try TP.init(testing.allocator, io, timed(), with(quiet, "leak_threshold", Io.Duration.fromSeconds(5)));
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    p.manager.t += 5 * s_ns - 1;
+    _ = p.maintain();
+    try testing.expectEqual(@as(u64, 0), p.stats().leaks);
+    p.manager.t += 1;
+    _ = p.maintain();
+    _ = p.maintain();
+    try testing.expectEqual(@as(u64, 1), p.stats().leaks);
+    a.release();
+    const b = try p.acquire(.{});
+    p.manager.t += 5 * s_ns;
+    _ = p.maintain();
+    try testing.expectEqual(@as(u64, 2), p.stats().leaks);
+    b.release();
+}
+
+test "reset: idle connections closed now, those on loan when released; a connect in progress is kept" {
+    const io = testing.io;
+    const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, with(quiet, "max_size", 3));
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    const b = try p.acquire(.{});
+    b.release();
+    p.reset();
+    var s = p.stats();
+    try testing.expectEqual(@as(u64, 1), s.closed_reset);
+    try testing.expectEqual(@as(u32, 0), s.idle);
+    a.release();
+    s = p.stats();
+    try testing.expectEqual(@as(u64, 2), s.closed_reset);
+    try testing.expectEqual(@as(u32, 0), s.total);
+    try testing.expectEqual(@as(u32, 0), p.manager.open.load(.monotonic));
+    // A reset while a connect is in progress: that connection is new enough.
+    p.manager.during_connect = struct {
+        fn f(ctx: ?*anyopaque) void {
+            const q: *P = @ptrCast(@alignCast(ctx.?));
+            q.reset();
+        }
+    }.f;
+    p.manager.ctx = p;
+    const c = try p.acquire(.{});
+    p.manager.during_connect = null;
+    c.release();
+    const d = try p.acquire(.{});
+    try testing.expectEqual(c.conn.id, d.conn.id);
+    d.release();
+    try testing.expectEqual(@as(u64, 2), p.stats().closed_reset);
+    p.close();
+    p.reset(); // closed: nothing to do
+}
+
+test "detach: the connection is the caller's, its slot goes to a waiter" {
+    const io = testing.io;
+    const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, with(quiet, "max_size", 1));
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    var w: P.testing.Waiter = .{};
+    try testing.expect(try P.testing.enqueue(p, &w) == null);
+    const conn = a.detach();
+    try testing.expect(w.grant == .slot);
+    var s = p.stats();
+    try testing.expectEqual(@as(u64, 1), s.detached);
+    try testing.expectEqual(@as(u32, 1), s.creating);
+    try testing.expectEqual(@as(u32, 1), p.manager.open.load(.monotonic)); // ours, still open
+    p.manager.close(conn);
+    const b = (try P.testing.finish(p, &w, {})).?;
+    try testing.expectEqual(@as(u32, 2), p.manager.connects.load(.monotonic));
+    b.release();
+    s = p.stats();
+    try testing.expectEqual(@as(u32, 1), s.total);
+}
+
+test "warm: connects min_size now; the first failure is returned, with no backoff; closed is PoolClosed" {
+    const io = testing.io;
+    {
+        const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, with(with(quiet, "max_size", 4), "min_size", 3));
+        defer p.deinit();
+        try p.warm();
+        const s = p.stats();
+        try testing.expectEqual(@as(u32, 3), s.total);
+        try testing.expectEqual(@as(u32, 3), s.idle);
+        try p.warm(); // enough already
+        try testing.expectEqual(@as(u32, 3), p.manager.connects.load(.monotonic));
+        p.close();
+        try testing.expectError(error.PoolClosed, p.warm());
+    }
+    {
+        const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, with(with(quiet, "max_size", 4), "min_size", 2));
+        defer p.deinit();
+        p.manager.fail.store(true, .monotonic);
+        try testing.expectError(error.ConnectionFailed, p.warm());
+        try testing.expectEqual(@as(u64, 1), p.stats().connect_failures);
+        try testing.expectEqual(@as(u32, 0), p.stats().total);
+        try testing.expect(p.retry_at == null);
+    }
+}
+
+test "max_waiting: one more acquire than may wait fails at once" {
+    const io = testing.io;
+    var o = with(quiet, "max_size", 1);
+    o.max_waiting = 1;
+    const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    var w: P.testing.Waiter = .{};
+    try testing.expect(try P.testing.enqueue(p, &w) == null);
+    try testing.expectError(error.TooManyWaiting, p.acquire(.{ .timeout = .fromSeconds(10) }));
+    try testing.expectEqual(@as(u64, 1), p.stats().refused);
+    try testing.expectEqual(@as(u32, 1), p.stats().waiting);
+    a.release();
+    const b = (try P.testing.finish(p, &w, {})).?;
+    b.release();
+    // Zero: nobody waits.
+    p.max_waiting = 0;
+    const c = try p.acquire(.{});
+    try testing.expectError(error.TooManyWaiting, p.acquire(.{}));
+    c.release();
+}
+
+test "stats: acquire, wait and connect durations on the pool's clock" {
+    const io = testing.io;
+    var m = timed();
+    m.connect_cost = 7;
+    const p = try TP.init(testing.allocator, io, m, with(quiet, "max_size", 1));
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    var s = p.stats();
+    try testing.expectEqual(@as(u64, 7), s.connect_ns);
+    try testing.expectEqual(@as(u64, 7), s.acquire_ns);
+    try testing.expectEqual(@as(u64, 0), s.wait_ns);
+    // A waiter that waits 5 ns for the release.
+    var w: TP.testing.Waiter = .{ .since = .{ .nanoseconds = p.manager.t } };
+    try testing.expect(try TP.testing.enqueue(p, &w) == null);
+    p.manager.t += 5;
+    a.release();
+    const b = (try TP.testing.finish(p, &w, {})).?;
+    b.release();
+    s = p.stats();
+    try testing.expectEqual(@as(u64, 5), s.wait_ns);
+    // A failed connect counts too.
+    p.manager.fake.fail.store(true, .monotonic);
+    const c = try p.acquire(.{});
+    c.discard();
+    try testing.expectError(error.ConnectionFailed, p.acquire(.{}));
+    try testing.expectEqual(@as(u64, 14), p.stats().connect_ns);
+}
+
+test "close during a connect: the new connection is closed and the acquire fails with PoolClosed" {
+    const io = testing.io;
+    const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, with(quiet, "max_size", 1));
+    p.manager.during_connect = struct {
+        fn f(ctx: ?*anyopaque) void {
+            const q: *P = @ptrCast(@alignCast(ctx.?));
+            q.close();
+        }
+    }.f;
+    p.manager.ctx = p;
+    try testing.expectError(error.PoolClosed, p.acquire(.{}));
+    try testing.expectEqual(@as(u32, 0), p.manager.open.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), p.stats().total);
+    p.deinit();
+}
+
+test "a ping canceled on acquire puts the connection back: not closed as dead" {
+    const io = testing.io;
+    var o = with(quiet, "max_size", 1);
+    o.ping_after_idle = .zero;
+    const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    a.release();
+    p.manager.cancel_ping = true;
+    try testing.expectError(error.Canceled, p.acquire(.{}));
+    var s = p.stats();
+    try testing.expectEqual(@as(u64, 0), s.closed_ping);
+    try testing.expectEqual(@as(u32, 1), s.idle);
+    p.manager.cancel_ping = false;
+    const b = try p.acquire(.{});
+    try testing.expectEqual(@as(u32, 1), b.conn.id);
+    b.release();
+    s = p.stats();
+    try testing.expectEqual(@as(u32, 1), p.manager.connects.load(.monotonic));
+}
+
+test "a keepalive ping canceled in maintain puts the connection back" {
+    const io = testing.io;
+    var o = with(quiet, "max_size", 1);
+    o.keepalive = .zero;
+    const p = try TP.init(testing.allocator, io, timed(), o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    a.release();
+    p.manager.t += 1;
+    p.manager.fake.cancel_ping = true;
+    try testing.expect(!p.maintain());
+    const s = p.stats();
+    try testing.expectEqual(@as(u32, 1), s.idle);
+    try testing.expectEqual(@as(u64, 0), s.closed_ping);
+}
+
+test "the pool empty for a moment is not drained: deinit still waits for a later loan" {
+    const io = testing.io;
+    const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, with(quiet, "max_size", 1));
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    a.discard();
+    try testing.expectEqual(@as(u32, 0), p.stats().total);
+    try testing.expect(!p.drained.isSet());
+    const b = try p.acquire(.{});
+    try testing.expect(!p.drained.isSet());
+    b.release();
 }

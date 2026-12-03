@@ -6,8 +6,9 @@
 //! operations from a single task: acquire (with no wait), queue a waiter and
 //! later end its wait (woken, timed out or canceled — the pool's own
 //! `afterWait`, interleaved with everything else), release (clean, dirty, or
-//! with the connection dead), discard, `maintain`, the clock moved on,
-//! connects failing or not, and `close`. The manager's clock and random
+//! with the connection dead), discard, detach, `reset`, `warm`, `maintain`
+//! (with keepalive pings and leak counting), the clock moved on, connects
+//! failing or not, and `close`. The manager's clock and random
 //! draws come from the source, so a seed replays exactly.
 //!
 //! Oracles, after every operation: the connections open equal the pool's
@@ -15,8 +16,11 @@
 //! `max_size`; the counts in use and granted match the driver's own
 //! bookkeeping; no acquire waits while an idle connection or a free slot
 //! exists (no lost wakeup), and none at all once closed; a connection handed
-//! out is within its lifetime and idle limit, and a connection checked out
-//! by an acquire is not also idle. An acquire that times out did so only
+//! out is within its lifetime and idle limit, of the current generation, and
+//! not also idle; after `maintain`, no idle connection is past `keepalive`
+//! unpinged and every loan past `leak_threshold` is counted; an acquire
+//! refused for `max_waiting` had that many waiting; `drained` stays unset
+//! while a waiter `close` failed has not returned. An acquire that times out did so only
 //! with no idle connection and no free slot; one with a free slot, the
 //! server up and the pool open succeeds. At the end every waiter and loan is
 //! settled and `deinit` returns (a lost slot hangs it: the driver's watchdog
@@ -45,9 +49,16 @@ const Label = enum {
     waiter_canceled,
     waiter_gave_back,
     waiter_closed,
+    refused,
     released,
     release_refused,
     discarded,
+    detached,
+    reset,
+    warmed,
+    warm_failed,
+    keepalive_closed,
+    leak,
     maintained,
     closed,
 };
@@ -154,6 +165,9 @@ fn fuzzOps(comptime S: type, src: *S, gpa: Allocator) !void {
         .max_lifetime = optMs(S, src, 1, 100),
         .max_idle = optMs(S, src, 1, 100),
         .ping_after_idle = optMs(S, src, 0, 50),
+        .keepalive = optMs(S, src, 0, 10), // short: the pruning by age or idleness comes first
+        .leak_threshold = optMs(S, src, 0, 100),
+        .max_waiting = if (src.value(bool)) src.valueRangeAtMost(u8, 0, 3) else null,
         .retry_min = .fromMilliseconds(src.valueRangeAtMost(u8, 1, 20)),
         .retry_max = .fromMilliseconds(src.valueRangeAtMost(u8, 20, 80)),
     };
@@ -174,7 +188,7 @@ fn fuzzOps(comptime S: type, src: *S, gpa: Allocator) !void {
     const steps = src.valueRangeAtMost(u8, 1, 60);
     for (0..steps) |_| {
         const sim = &p.manager;
-        switch (src.valueRangeAtMost(u8, 0, 10)) {
+        switch (src.valueRangeAtMost(u8, 0, 14)) {
             0, 1 => {
                 const pre = p.stats();
                 if (p.acquire(.{ .timeout = .zero })) |c| {
@@ -192,6 +206,11 @@ fn fuzzOps(comptime S: type, src: *S, gpa: Allocator) !void {
                     error.PoolClosed => {
                         if (!m.closed) return fail("PoolClosed on an open pool", .{});
                         mark(.acquire_closed);
+                    },
+                    error.TooManyWaiting => {
+                        const mw = p.max_waiting orelse return fail("TooManyWaiting with no limit", .{});
+                        if (pre.waiting < mw or pre.idle != 0 or pre.total < max) return fail("TooManyWaiting with {d} of {d} waiting", .{ pre.waiting, mw });
+                        mark(.refused);
                     },
                     else => return e,
                 }
@@ -212,9 +231,16 @@ fn fuzzOps(comptime S: type, src: *S, gpa: Allocator) !void {
                             else => return e,
                         }
                     } else try m.waiters.append(gpa, w);
-                } else |_| {
-                    if (!m.closed) return fail("PoolClosed on an open pool", .{});
-                    mark(.acquire_closed);
+                } else |e| switch (e) {
+                    error.PoolClosed => {
+                        if (!m.closed) return fail("PoolClosed on an open pool", .{});
+                        mark(.acquire_closed);
+                    },
+                    error.TooManyWaiting => {
+                        const mw = p.max_waiting orelse return fail("TooManyWaiting with no limit", .{});
+                        if (p.stats().waiting < mw) return fail("TooManyWaiting with {d} of {d} waiting", .{ p.stats().waiting, mw });
+                        mark(.refused);
+                    },
                 }
             },
             3, 4 => if (m.waiters.items.len > 0) {
@@ -257,20 +283,59 @@ fn fuzzOps(comptime S: type, src: *S, gpa: Allocator) !void {
                     else => {},
                 }
                 const pre = p.stats();
-                if (src.valueRangeAtMost(u8, 0, 4) == 0) {
+                const how = src.valueRangeAtMost(u8, 0, 9);
+                if (how == 0) {
                     c.discard();
                     mark(.discarded);
+                } else if (how == 1) {
+                    // The connection is ours now: closed here, as a caller would.
+                    const conn = c.detach();
+                    if (p.stats().detached != pre.detached + 1) return fail("detach not counted", .{});
+                    sim.close(conn);
+                    mark(.detached);
                 } else {
                     c.release();
                     if (p.stats().closed_release > pre.closed_release) mark(.release_refused) else mark(.released);
                 }
             },
             7 => {
+                // Often after a while: what the background task would see.
+                if (src.value(bool)) sim.t += @as(i96, src.valueRangeAtMost(u8, 0, 30)) * ms;
+                const pre = p.stats();
                 _ = p.maintain();
+                const post = p.stats();
                 mark(.maintained);
+                if (post.closed_ping > pre.closed_ping) mark(.keepalive_closed);
+                if (post.leaks > pre.leaks) mark(.leak);
+                const t = sim.t;
+                if (!m.closed) if (p.keepalive) |k| for (p.idle[0..p.idle_len]) |c| {
+                    if (c.checked.nanoseconds < t - k.nanoseconds) return fail("idle past keepalive, unpinged", .{});
+                };
+                if (p.leak_threshold) |lt| for (m.held.items) |c| {
+                    if (t - c.lent_at.nanoseconds >= lt.nanoseconds and !c.leak_counted) return fail("a leak not counted", .{});
+                };
             },
             8 => sim.t += @as(i96, src.valueRangeAtMost(u8, 0, 120)) * ms,
             9 => sim.fail = !sim.fail,
+            10 => {
+                p.reset();
+                if (!m.closed) mark(.reset);
+                const gen = p.generation.raw;
+                for (p.idle[0..p.idle_len]) |c| if (c.generation != gen) return fail("an idle connection of an older generation after reset", .{});
+            },
+            11 => if (p.warm()) {
+                if (m.closed) return fail("warm succeeded on a closed pool", .{});
+                if (p.stats().total < p.min_size) return fail("warm returned short of min_size", .{});
+                mark(.warmed);
+            } else |e| switch (e) {
+                error.ConnectionFailed => {
+                    if (!sim.fail) return fail("warm: connect failed with the server up", .{});
+                    mark(.warm_failed);
+                },
+                error.PoolClosed => if (!m.closed) return fail("warm: PoolClosed on an open pool", .{}),
+                else => return e,
+            },
+            12, 13 => {},
             else => if (src.valueRangeAtMost(u8, 0, 5) == 0) {
                 p.close();
                 m.closed = true;
@@ -290,6 +355,7 @@ fn handedOut(p: *P, m: *Model, c: *P.Pooled, gpa: Allocator) !void {
     if (c.expires) |e| if (t >= e.nanoseconds) return fail("handed out past its lifetime", .{});
     if (p.max_idle) |mi| if (t - c.idle_since.nanoseconds >= mi.nanoseconds) return fail("handed out past its idle limit", .{});
     if (c.conn.dirty) return fail("a connection recycle refused was handed out again", .{});
+    if (c.generation != p.generation.raw) return fail("a connection of an older generation handed out", .{});
     for (p.idle[0..p.idle_len]) |i| if (i == c) return fail("handed out and idle at once", .{});
 }
 
@@ -298,11 +364,12 @@ fn invariants(p: *P, m: *Model, max: u32) !void {
     var granted_conn: u32 = 0;
     var granted_slot: u32 = 0;
     var queued: u32 = 0;
+    var closed_grants: u32 = 0;
     for (m.waiters.items) |w| switch (w.grant) {
         .none => queued += 1,
         .conn => granted_conn += 1,
         .slot => granted_slot += 1,
-        .closed => {},
+        .closed => closed_grants += 1,
         .idle => return fail("a waiter granted an idle connection", .{}),
     };
     if (s.total > max or p.manager.peak > max) return fail("{d} open (peak {d}) over max {d}", .{ s.total, p.manager.peak, max });
@@ -312,6 +379,7 @@ fn invariants(p: *P, m: *Model, max: u32) !void {
     if (s.in_use != m.held.items.len + granted_conn) return fail("{d} in use, {d} held + {d} granted", .{ s.in_use, m.held.items.len, granted_conn });
     if (s.waiting > 0 and (s.idle > 0 or s.total < max)) return fail("a waiter with idle {d}, total {d} of {d}", .{ s.idle, s.total, max });
     if (m.closed and (s.idle != 0 or s.waiting != 0)) return fail("closed with idle {d}, waiting {d}", .{ s.idle, s.waiting });
+    if (closed_grants > 0 and p.drained.isSet()) return fail("drained with {d} closed waiters still to return", .{closed_grants});
 }
 
 // ── driver ──────────────────────────────────────────────────────────────────

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-//! What a caller does with `pgpool`: one pool shared by several tasks, each
-//! borrowing a connection for a query and giving it back; a borrower that
-//! leaves a transaction open, whose connection is rolled back before anyone
-//! else gets it; the pool's counters; and a pool whose server is down, which
-//! is still made and says why its acquires fail.
+//! What a caller does with `pgpool`: a pool warmed at start (no database, no
+//! start); several tasks each borrowing a connection for a query and giving
+//! it back; `exec` and `query` on the pool itself; a borrower that leaves a
+//! transaction open, whose connection is rolled back before anyone else gets
+//! it; a backend the server ends; `reset`; the pool's counters; and a pool
+//! whose server is down, which is still made and says why its acquires fail.
 //!
 //!   zig build run-example-pgpool -- "host=localhost user=postgres dbname=postgres"
 //!
@@ -68,6 +69,9 @@ pub fn main(init: std.process.Init) !void {
     // A connection idle 100 ms or more is pinged before it is handed out.
     const pool = try pgpool.init(gpa, io, &cfg, .{ .max_size = 3, .min_size = 1, .on_release = .rollback, .ping_after_idle = .fromMilliseconds(100) });
     defer pool.deinit();
+    // min_size now, or the error: a service refuses to start without its database.
+    try pool.warm();
+    try out.print("warmed: {d} open\n", .{pool.stats().total});
 
     // Keeps min_size (and the idle and lifetime limits) in the background.
     var maintenance = try io.concurrent(pgpool.Pool.run, .{ pool, .fromSeconds(30) });
@@ -82,6 +86,17 @@ pub fn main(init: std.process.Init) !void {
     for (&tasks) |*t| t.* = try io.concurrent(worker, .{ pool, 25, &total });
     for (&tasks) |*t| try t.await(io);
     try out.print("8 tasks x 25 queries: sum {d}\n", .{total.load(.monotonic)});
+
+    // On the pool itself: a command, and rows that hold their connection.
+    {
+        const done = try pgpool.exec(pool, "SET application_name = 'pgpool-example'", .{}, .{});
+        try out.print("exec: {s}\n", .{done.tag()});
+        var rows = try pgpool.query(pool, "SELECT generate_series(1, 3)", .{}, .{});
+        defer rows.deinit();
+        var n: u32 = 0;
+        while (try rows.next()) |_| n += 1;
+        try out.print("query: {d} rows\n", .{n});
+    }
 
     // A transaction left open: rolled back before the connection is reused.
     {
@@ -111,6 +126,11 @@ pub fn main(init: std.process.Init) !void {
         try out.print("server ended backend {d}: acquire pinged it dead ({d} closed) and handed out backend {d}\n", .{ victim, pool.stats().closed_ping, c.conn.backend_pid.? });
     }
 
+    // Every connection suspect (a failover, a password change): idle ones
+    // closed now, borrowed ones when they come back.
+    pool.reset();
+    try out.print("reset: {d} closed, {d} open\n", .{ pool.stats().closed_reset, pool.stats().total });
+
     const s = pool.stats();
-    try out.print("open {d} (idle {d}), acquired {d}, waited {d}, created {d}\n", .{ s.total, s.idle, s.acquired, s.waited, s.created });
+    try out.print("open {d} (idle {d}), acquired {d}, waited {d} ({d} ms in all), created {d}\n", .{ s.total, s.idle, s.acquired, s.waited, s.wait_ns / std.time.ns_per_ms, s.created });
 }

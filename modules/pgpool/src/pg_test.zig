@@ -2,8 +2,9 @@
 
 //! The pg layer over an in-memory server (`pg.Config.dial`): every dial is a
 //! session that answers the simple protocol as it is written to (an empty
-//! query, BEGIN, ROLLBACK, a failing statement), and can be killed to stand
-//! for a server restart. No socket and no thread.
+//! query, BEGIN, ROLLBACK, a failing statement) and the extended one (every
+//! statement a command with no rows), and can be killed to stand for a
+//! server restart. No socket and no thread.
 
 const std = @import("std");
 const testing = std.testing;
@@ -94,6 +95,25 @@ const Session = struct {
             switch (tag) {
                 'Q' => try s.query(body[0 .. body.len - 1]),
                 'X' => s.terminated = true,
+                // The extended protocol: every statement a command with no
+                // rows (no parameters described), answered on Sync.
+                'P' => {
+                    const name_end = std.mem.indexOfScalar(u8, body, 0) orelse return error.Unexpected;
+                    const rest = body[name_end + 1 ..];
+                    const sql = rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse return error.Unexpected];
+                    if (s.log.items.len > 0) try s.log.append(gpa, ';');
+                    try s.log.appendSlice(gpa, sql);
+                    try s.say('1', "");
+                },
+                'B' => try s.say('2', ""),
+                'D' => {
+                    if (body[0] == 'S') try s.say('t', "\x00\x00");
+                    try s.say('n', "");
+                },
+                'E' => try s.say('C', "UPDATE 1\x00"),
+                'C' => try s.say('3', ""),
+                'S' => try s.say('Z', &.{s.tx}),
+                'H' => {},
                 else => return error.Unexpected,
             }
         }
@@ -113,7 +133,10 @@ const Session = struct {
             try s.say('C', "BEGIN\x00");
             s.tx = 'T';
         } else if (std.mem.eql(u8, sql, "ROLLBACK")) {
-            try s.say('C', "ROLLBACK\x00");
+            if (s.server.fail_rollback)
+                try s.say('E', "SERROR\x00VERROR\x0058000\x00Mrollback failed\x00\x00")
+            else
+                try s.say('C', "ROLLBACK\x00");
             s.tx = 'I';
         } else if (std.mem.eql(u8, sql, "FAIL")) {
             try s.say('E', "SERROR\x00VERROR\x00C42000\x00Mboom\x00\x00");
@@ -121,7 +144,8 @@ const Session = struct {
         } else {
             try s.say('C', "SELECT 0\x00");
         }
-        try s.say('Z', &.{s.tx});
+        const odd = sql.len == 0 or std.mem.eql(u8, sql, "ROLLBACK");
+        try s.say('Z', &.{if (odd) s.server.odd_status orelse s.tx else s.tx});
     }
 
     fn say(s: *Session, tag: u8, payload: []const u8) !void {
@@ -146,6 +170,11 @@ const Server = struct {
     sessions: std.ArrayList(*Session) = .empty,
     /// Dials fail (the server is down).
     down: bool = false,
+    /// The transaction status reported after an empty query or a ROLLBACK,
+    /// whatever the session's: a server (or a proxy) that misbehaves.
+    odd_status: ?u8 = null,
+    /// ROLLBACK fails (the session still ends up idle).
+    fail_rollback: bool = false,
 
     fn dialer(sv: *Server) pg.conn.Dialer {
         return .{ .ctx = sv, .dial = dial };
@@ -411,4 +440,167 @@ test "the configuration is copied: the caller's may go once the pool is made" {
     const a = try p.acquire(.{});
     a.release();
     try testing.expectEqual(@as(usize, 1), sv.sessions.items.len);
+}
+
+test "the options reach the core and the manager" {
+    const io = testing.io;
+    var sv: Server = .{ .gpa = testing.allocator };
+    defer sv.deinit();
+    const cfg = configFor(&sv);
+    var o = quiet;
+    o.max_size = 3;
+    o.min_size = 1;
+    o.max_lifetime = .fromSeconds(70);
+    o.max_lifetime_jitter = .fromSeconds(7);
+    o.max_idle = .fromSeconds(60);
+    o.ping_after_idle = .fromSeconds(3);
+    o.keepalive = .fromSeconds(30);
+    o.leak_threshold = .fromSeconds(40);
+    o.max_waiting = 5;
+    o.retry_min = .fromSeconds(2);
+    o.retry_max = .fromSeconds(9);
+    o.on_release = .rollback;
+    o.call_timeout = .fromSeconds(4);
+    const p = try pgpool.init(testing.allocator, io, &cfg, o);
+    defer p.deinit();
+    try testing.expectEqual(@as(u32, 3), p.max_size);
+    try testing.expectEqual(@as(u32, 1), p.min_size);
+    try testing.expectEqual(o.max_lifetime, p.max_lifetime);
+    try testing.expectEqual(o.max_lifetime_jitter.?, p.jitter);
+    try testing.expectEqual(o.max_idle, p.max_idle);
+    try testing.expectEqual(o.ping_after_idle, p.ping_after_idle);
+    try testing.expectEqual(o.keepalive, p.keepalive);
+    try testing.expectEqual(o.leak_threshold, p.leak_threshold);
+    try testing.expectEqual(o.max_waiting, p.max_waiting);
+    try testing.expectEqual(o.retry_min, p.retry_min);
+    try testing.expectEqual(o.retry_max, p.retry_max);
+    try testing.expectEqual(pgpool.OnRelease.rollback, p.manager.on_release);
+    try testing.expectEqual(o.call_timeout, p.manager.call_timeout);
+}
+
+test "ping: a connection the server reports in a transaction after the empty query is replaced" {
+    const io = testing.io;
+    var sv: Server = .{ .gpa = testing.allocator };
+    defer sv.deinit();
+    const cfg = configFor(&sv);
+    var o = quiet;
+    o.ping_after_idle = .zero;
+    const p = try pgpool.init(testing.allocator, io, &cfg, o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    a.release();
+    sv.odd_status = 'T';
+    const b = try p.acquire(.{});
+    sv.odd_status = null;
+    try testing.expectEqual(@as(usize, 2), sv.sessions.items.len);
+    try testing.expectEqual(@as(u64, 1), p.stats().closed_ping);
+    b.release();
+}
+
+test "release with .rollback: a ROLLBACK that fails, or leaves the session in a transaction, closes the connection" {
+    const io = testing.io;
+    var sv: Server = .{ .gpa = testing.allocator };
+    defer sv.deinit();
+    const cfg = configFor(&sv);
+    var o = quiet;
+    o.on_release = .rollback;
+    const p = try pgpool.init(testing.allocator, io, &cfg, o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    try run(a.conn, "BEGIN");
+    sv.fail_rollback = true;
+    a.release();
+    sv.fail_rollback = false;
+    try testing.expect(sv.sessions.items[0].closed);
+    try testing.expectEqual(@as(u64, 1), p.stats().closed_release);
+    const b = try p.acquire(.{});
+    try run(b.conn, "BEGIN");
+    sv.odd_status = 'T';
+    b.release();
+    sv.odd_status = null;
+    try testing.expect(sv.sessions.items[1].closed);
+    try testing.expectEqual(@as(u64, 2), p.stats().closed_release);
+}
+
+fn openTx(ctx: ?*anyopaque, c: *pg.conn.Conn) bool {
+    _ = ctx;
+    run(c, "BEGIN") catch return false;
+    return true;
+}
+
+test "reset hook: one that leaves a transaction open closes the connection" {
+    const io = testing.io;
+    var sv: Server = .{ .gpa = testing.allocator };
+    defer sv.deinit();
+    const cfg = configFor(&sv);
+    var o = quiet;
+    o.reset = .{ .run = openTx };
+    const p = try pgpool.init(testing.allocator, io, &cfg, o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    a.release();
+    try testing.expect(sv.sessions.items[0].closed);
+    try testing.expectEqual(@as(u64, 1), p.stats().closed_release);
+}
+
+test "exec: acquires, runs the statement, releases; the connection is reused" {
+    const io = testing.io;
+    var sv: Server = .{ .gpa = testing.allocator };
+    defer sv.deinit();
+    const cfg = configFor(&sv);
+    const p = try pgpool.init(testing.allocator, io, &cfg, quiet);
+    defer p.deinit();
+    const done = try pgpool.exec(p, "UPDATE t SET n = n + 1", .{}, .{});
+    try testing.expectEqualStrings("UPDATE 1", done.tag());
+    _ = try pgpool.exec(p, "UPDATE t SET n = 0", .{}, .{});
+    try testing.expectEqual(@as(usize, 1), sv.sessions.items.len);
+    try testing.expectEqualStrings("UPDATE t SET n = n + 1;UPDATE t SET n = 0", sv.log(0));
+    const s = p.stats();
+    try testing.expectEqual(@as(u32, 1), s.idle);
+    try testing.expectEqual(@as(u64, 2), s.acquired);
+}
+
+test "detach: the pg connection is the caller's, the slot is free" {
+    const io = testing.io;
+    var sv: Server = .{ .gpa = testing.allocator };
+    defer sv.deinit();
+    const cfg = configFor(&sv);
+    var o = quiet;
+    o.max_size = 1;
+    const p = try pgpool.init(testing.allocator, io, &cfg, o);
+    defer p.deinit();
+    const a = try p.acquire(.{});
+    const conn = a.detach();
+    try testing.expectEqual(@as(u32, 0), p.stats().total);
+    const b = try p.acquire(.{}); // the slot, for a new connection
+    try testing.expectEqual(@as(usize, 2), sv.sessions.items.len);
+    try run(conn, "SELECT 1");
+    conn.close();
+    try testing.expect(sv.sessions.items[0].closed);
+    b.release();
+}
+
+test "query: the rows hold the connection; deinit releases it" {
+    const io = testing.io;
+    var sv: Server = .{ .gpa = testing.allocator };
+    defer sv.deinit();
+    const cfg = configFor(&sv);
+    const p = try pgpool.init(testing.allocator, io, &cfg, quiet);
+    defer p.deinit();
+    var rows = try pgpool.query(p, "UPDATE t SET n = 1", .{}, .{});
+    try testing.expectEqual(@as(u32, 1), p.stats().in_use);
+    try testing.expect(try rows.next() == null);
+    try testing.expectEqualStrings("UPDATE 1", rows.rows.complete().?.tag());
+    rows.deinit();
+    const s = p.stats();
+    try testing.expectEqual(@as(u32, 0), s.in_use);
+    try testing.expectEqual(@as(u32, 1), s.idle);
+    // A refused statement: the connection goes back all the same.
+    sv.sessions.items[0].dead = true;
+    if (pgpool.query(p, "UPDATE t SET n = 2", .{}, .{})) |r| {
+        var rr = r;
+        rr.deinit();
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try testing.expectEqual(@as(u32, 0), p.stats().in_use);
 }

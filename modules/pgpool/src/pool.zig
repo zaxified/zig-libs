@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 
 //! The pool core, generic over what it pools: sizing, fair waiters with a
-//! deadline, lifetimes, idle limits, a liveness check on acquire, and the
-//! maintenance pass that prunes and refills. It knows nothing about
-//! PostgreSQL; `Manager` makes, checks and closes the connections (the pg
-//! one is in root.zig).
+//! deadline, lifetimes, idle limits, a liveness check on acquire and in the
+//! background, and the maintenance pass that prunes and refills. It knows
+//! nothing about PostgreSQL; `Manager` makes, checks and closes the
+//! connections (the pg one is in root.zig).
 //!
 //! A `Manager` is a struct the pool keeps by value, with:
 //!
@@ -13,9 +13,10 @@
 //!     pub fn connect(m: *Manager, io: Io) ConnectError!Conn;
 //!     pub fn close(m: *Manager, c: Conn) void;
 //!     /// Is the connection still alive? Called on acquire after
-//!     /// `Options.ping_after_idle` of idleness. `error.Canceled`: the
-//!     /// acquiring task was canceled; the connection goes back to the pool
-//!     /// (through `recycle`) and the acquire fails with it.
+//!     /// `Options.ping_after_idle` of idleness, and by `maintain` after
+//!     /// `Options.keepalive`. `error.Canceled`: the calling task was
+//!     /// canceled; the connection goes back to the pool (on acquire,
+//!     /// through `recycle`) and the call fails with it.
 //!     pub fn ping(m: *Manager, c: Conn) Io.Cancelable!bool;
 //!     /// May the connection be handed out now (pgx's BeforeAcquire)?
 //!     pub fn check(m: *Manager, c: Conn) bool;
@@ -38,12 +39,23 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const builtin = @import("builtin");
 
+/// The longest duration the pool keeps, about a century. A longer one in
+/// `Options`, `AcquireOptions.timeout` or `run`'s interval counts as this, so
+/// that adding it to a clock reading never overflows: "forever" can be
+/// spelled with any large value.
+pub const max_duration: Io.Duration = .{ .nanoseconds = 100 * 365 * 24 * 60 * 60 * std.time.ns_per_s };
+
+/// The largest `Options.max_size`. The pool allocates its bookkeeping for
+/// `max_size` connections up front, so the bound is also a memory bound.
+pub const max_size_limit: u32 = std.math.maxInt(u16);
+
 pub const Options = struct {
-    /// The most connections open at once (idle, in use and being made).
-    /// Null: the CPU count, at least 4 (pgxpool's default).
+    /// The most connections open at once (idle, in use and being made),
+    /// 1 .. `max_size_limit`. Null: the CPU count, at least 4 (pgxpool's
+    /// default).
     max_size: ?u32 = null,
-    /// `maintain` keeps at least this many open. Acquiring never waits for
-    /// them: a pool starts empty and fills as `maintain` runs.
+    /// `maintain` and `warm` keep at least this many open. Acquiring never
+    /// waits for them: a pool starts empty and fills as `maintain` runs.
     min_size: u32 = 0,
     /// A connection is closed instead of handed out once it is this old.
     /// Null: no limit.
@@ -56,11 +68,27 @@ pub const Options = struct {
     /// An idle connection is closed once it has been idle this long (by
     /// `maintain` down to `min_size`, and on acquire). Null: no limit.
     max_idle: ?Io.Duration = .fromSeconds(30 * 60),
-    /// A connection idle at least this long is pinged before it is handed
-    /// out; a dead one is closed and the next tried. Null: never pinged.
-    /// pgxpool pings after 1 s: the first query after a server restart then
-    /// finds a fresh connection instead of a dead one.
+    /// A connection not known alive for this long (idle since its release,
+    /// or since `maintain` last pinged it) is pinged before it is handed
+    /// out; a dead one is closed and the next tried. Null: never pinged on
+    /// acquire. pgxpool pings after 1 s: the first query after a server
+    /// restart then finds a fresh connection instead of a dead one.
     ping_after_idle: ?Io.Duration = .fromSeconds(1),
+    /// `maintain` pings an idle connection not known alive for longer than
+    /// this and closes a dead one (HikariCP's `keepaliveTime`): a dead idle
+    /// connection is found before an acquire meets it, and a firewall that
+    /// drops quiet connections sees traffic. Null: idle connections are
+    /// checked on acquire only.
+    keepalive: ?Io.Duration = null,
+    /// `maintain` counts a connection on loan longer than this in
+    /// `Stats.leaks`, once per loan (HikariCP's `leakDetectionThreshold`):
+    /// a borrower that never releases. Null: not checked.
+    leak_threshold: ?Io.Duration = null,
+    /// At most this many acquires wait; one more fails at once with
+    /// `error.TooManyWaiting` (psycopg_pool's `max_waiting`): a pool that
+    /// cannot keep up sheds load instead of queueing without bound. Null: no
+    /// limit.
+    max_waiting: ?u32 = null,
     /// After a failed connect in `maintain`, the next attempt waits this
     /// long, doubled after every further failure up to `retry_max`, with up
     /// to 10 % random added. Acquiring is not delayed: a caller that asks
@@ -69,10 +97,13 @@ pub const Options = struct {
     retry_max: Io.Duration = .fromSeconds(60),
 };
 
-/// What a pool counts. `acquired` .. `discarded` only grow.
+/// What a pool counts. `acquired` .. `connect_ns` only grow. Durations are
+/// in nanoseconds on the pool's clock (the boot clock, unless the manager
+/// has its own).
 pub const Stats = struct {
     /// Open now: idle + in use + being made.
     total: u32 = 0,
+    /// Idle, `maintain`'s keepalive pings included.
     idle: u32 = 0,
     in_use: u32 = 0,
     /// Connects in progress.
@@ -85,15 +116,31 @@ pub const Stats = struct {
     waited: u64 = 0,
     timeouts: u64 = 0,
     canceled: u64 = 0,
+    /// Acquires refused at once because `max_waiting` were waiting.
+    refused: u64 = 0,
     created: u64 = 0,
     connect_failures: u64 = 0,
     /// Closed for age, idleness, a failed ping or check, a release the
-    /// manager refused, or `discard`.
+    /// manager refused, `discard`, or `reset`.
     closed_lifetime: u64 = 0,
     closed_idle: u64 = 0,
     closed_ping: u64 = 0,
     closed_release: u64 = 0,
     discarded: u64 = 0,
+    closed_reset: u64 = 0,
+    /// Taken out of the pool with `detach`.
+    detached: u64 = 0,
+    /// Loans held past `leak_threshold`, each counted once.
+    leaks: u64 = 0,
+    /// All successful acquires together, from the call to the hand-out,
+    /// waiting and connecting included (pgxpool's `AcquireDuration`).
+    acquire_ns: u64 = 0,
+    /// All waits for a release together, those that timed out or were
+    /// canceled included (pgxpool's `EmptyAcquireWaitTime`, psycopg_pool's
+    /// `requests_wait_ms`): the number that says the pool is too small.
+    wait_ns: u64 = 0,
+    /// All connects together, failed ones included.
+    connect_ns: u64 = 0,
 };
 
 pub fn Pool(comptime M: type) type {
@@ -112,27 +159,43 @@ pub fn Pool(comptime M: type) type {
         jitter: Io.Duration,
         max_idle: ?Io.Duration,
         ping_after_idle: ?Io.Duration,
+        keepalive: ?Io.Duration,
+        leak_threshold: ?Io.Duration,
+        max_waiting: ?u32,
         retry_min: Io.Duration,
         retry_max: Io.Duration,
+        /// Every connection's bookkeeping, `max_size` of them, allocated by
+        /// `init`: a connect and a release never allocate, and a `Pooled`
+        /// stays valid memory until `deinit` (so a second release is caught).
+        slots: []Pooled,
+        /// Bumped by `reset`; read without the lock, written with it.
+        generation: std.atomic.Value(u32) = .init(0),
 
         /// Guards everything below.
         mutex: Io.Mutex = .init,
         /// Idle connections, the most recently released last (taken first:
         /// the others stay idle long enough for `max_idle` to close them).
-        /// Capacity `max_size`, so releasing never allocates.
+        /// Capacity `max_size`.
         idle: []*Pooled,
         idle_len: u32 = 0,
+        /// Slots with no connection.
+        free_head: ?*Pooled = null,
         /// Open + being made + slots granted to waiters about to connect.
         total: u32 = 0,
         creating: u32 = 0,
+        /// Idle connections out of `idle` while `maintain` pings them.
+        checking: u32 = 0,
         /// Waiting acquires, first come first served.
         waiters_head: ?*WaitNode = null,
         waiters_tail: ?*WaitNode = null,
         waiting: u32 = 0,
+        /// Waiters `close` failed whose tasks have yet to take the lock:
+        /// `deinit` waits for them as for connections on loan.
+        closed_grants: u32 = 0,
         closed: bool = false,
         /// Set by `close`: wakes `run`.
         closing: Io.Event = .unset,
-        /// Set once closed and every connection is gone.
+        /// Set once closed and every connection and waiter is gone.
         drained: Io.Event = .unset,
         /// `maintain`'s connect backoff.
         retry_at: ?Io.Timestamp = null,
@@ -141,27 +204,63 @@ pub fn Pool(comptime M: type) type {
 
         /// A connection on loan, or idle in the pool. `conn` is the
         /// manager's; the rest is the pool's.
+        ///
+        /// `release`, `discard` and `detach` end a loan. Calling one of them
+        /// twice for the same loan panics (in every build mode) while the
+        /// slot is not lent again; once it is, the stale pointer is another
+        /// borrower's connection, as with any pointer used after it was given
+        /// back. A `Pooled` must not be used after the pool's `deinit`.
         pub const Pooled = struct {
-            conn: Conn,
-            pool: *Self,
-            created: Io.Timestamp,
+            conn: Conn = undefined,
+            pool: *Self = undefined,
+            created: Io.Timestamp = .zero,
             /// Closed instead of handed out from here on.
-            expires: ?Io.Timestamp,
-            idle_since: Io.Timestamp,
+            expires: ?Io.Timestamp = null,
+            /// Idle since (made or released).
+            idle_since: Io.Timestamp = .zero,
+            /// Last known alive: made, released, or pinged by `maintain`.
+            checked: Io.Timestamp = .zero,
+            lent_at: Io.Timestamp = .zero,
+            /// `reset` closes the connections of older generations.
+            generation: u32 = 0,
+            state: State = .free,
+            leak_counted: bool = false,
+            next_free: ?*Pooled = null,
+
+            const State = enum { free, pooled, lent, returning };
 
             /// Gives the connection back: the manager's `recycle` decides
             /// whether it is reused (a waiting acquire gets it first) or
-            /// closed. `p` is not to be used afterwards.
-            pub fn release(p: *Pooled) void {
-                p.pool.put(p);
+            /// closed. `c` is not to be used afterwards.
+            pub fn release(c: *Pooled) void {
+                const p = c.pool;
+                p.endLoan(c);
+                p.put(c);
             }
 
             /// Closes the connection instead of giving it back (it is known
-            /// to be unusable, or must not be shared). `p` is not to be used
+            /// to be unusable, or must not be shared). `c` is not to be used
             /// afterwards.
-            pub fn discard(p: *Pooled) void {
-                const pool = p.pool;
-                pool.destroy(p, .discarded);
+            pub fn discard(c: *Pooled) void {
+                const p = c.pool;
+                p.endLoan(c);
+                p.destroy(c, .discarded);
+            }
+
+            /// Takes the connection out of the pool: it is the caller's from
+            /// here on, to use and to close (pgxpool's `Hijack`, deadpool's
+            /// `Object::take`), and its slot is free for another. `c` is not
+            /// to be used afterwards.
+            pub fn detach(c: *Pooled) Conn {
+                const p = c.pool;
+                p.endLoan(c);
+                const conn = c.conn;
+                p.mutex.lockUncancelable(p.io);
+                p.stats_.detached += 1;
+                p.freePooled(c);
+                p.freeSlot();
+                p.mutex.unlock(p.io);
+                return conn;
             }
         };
 
@@ -179,53 +278,85 @@ pub fn Pool(comptime M: type) type {
         const WaitNode = struct {
             event: Io.Event = .unset,
             grant: Grant = .none,
+            /// When the acquire started waiting (for `Stats.wait_ns`).
+            since: ?Io.Timestamp = null,
             prev: ?*WaitNode = null,
             next: ?*WaitNode = null,
         };
 
         pub const InitError = Allocator.Error || error{
-            /// `max_size` 0, or `min_size` over `max_size`.
+            /// `max_size` 0 or over `max_size_limit`, `min_size` over
+            /// `max_size`, or a negative duration.
             InvalidOptions,
         };
 
         /// A pool over `manager`, which it owns from here on (its `deinit`
         /// runs in the pool's, also when this fails). Makes no connection:
         /// a pool is created even with the server down, and fills on
-        /// demand and as `maintain` runs.
+        /// demand, as `maintain` runs, or on `warm`.
         pub fn init(gpa: Allocator, io: Io, manager: M, opts: Options) InitError!*Self {
             var m = manager;
             errdefer m.deinit();
             const max_size = opts.max_size orelse defaultMaxSize();
-            if (max_size == 0 or opts.min_size > max_size) return error.InvalidOptions;
+            if (max_size == 0 or max_size > max_size_limit or opts.min_size > max_size) return error.InvalidOptions;
+            const max_lifetime = try bounded(opts.max_lifetime);
+            const jitter = try bounded(opts.max_lifetime_jitter);
+            const max_idle = try bounded(opts.max_idle);
+            const ping_after_idle = try bounded(opts.ping_after_idle);
+            const keepalive = try bounded(opts.keepalive);
+            const leak_threshold = try bounded(opts.leak_threshold);
+            const retry_min = (try bounded(opts.retry_min)).?;
+            const retry_max = (try bounded(opts.retry_max)).?;
             const p = try gpa.create(Self);
             errdefer gpa.destroy(p);
             const idle = try gpa.alloc(*Pooled, max_size);
+            errdefer gpa.free(idle);
+            const slots = try gpa.alloc(Pooled, max_size);
             p.* = .{
                 .gpa = gpa,
                 .io = io,
                 .manager = m,
                 .max_size = max_size,
                 .min_size = opts.min_size,
-                .max_lifetime = opts.max_lifetime,
-                .jitter = opts.max_lifetime_jitter orelse if (opts.max_lifetime) |l| .{ .nanoseconds = @divTrunc(l.nanoseconds, 20) } else .zero,
-                .max_idle = opts.max_idle,
-                .ping_after_idle = opts.ping_after_idle,
-                .retry_min = opts.retry_min,
-                .retry_max = opts.retry_max,
-                .retry_delay = opts.retry_min,
+                .max_lifetime = max_lifetime,
+                .jitter = jitter orelse if (max_lifetime) |l| .{ .nanoseconds = @divTrunc(l.nanoseconds, 20) } else .zero,
+                .max_idle = max_idle,
+                .ping_after_idle = ping_after_idle,
+                .keepalive = keepalive,
+                .leak_threshold = leak_threshold,
+                .max_waiting = opts.max_waiting,
+                .retry_min = retry_min,
+                .retry_max = retry_max,
+                .retry_delay = retry_min,
                 .idle = idle,
+                .slots = slots,
             };
+            for (slots) |*s| {
+                s.* = .{ .next_free = p.free_head };
+                p.free_head = s;
+            }
             return p;
+        }
+
+        /// Null stays null; a negative duration is refused; a longer one
+        /// than `max_duration` becomes it.
+        fn bounded(d: ?Io.Duration) error{InvalidOptions}!?Io.Duration {
+            const v = d orelse return null;
+            if (v.nanoseconds < 0) return error.InvalidOptions;
+            return .{ .nanoseconds = @min(v.nanoseconds, max_duration.nanoseconds) };
         }
 
         fn defaultMaxSize() u32 {
             if (builtin.single_threaded) return 4;
             const n = std.Thread.getCpuCount() catch return 4;
-            return @intCast(@max(4, @min(n, std.math.maxInt(u16))));
+            return @intCast(@max(4, @min(n, max_size_limit)));
         }
 
         /// Closes the pool (`close`), waits until every connection on loan
-        /// is back, and frees it, the manager included.
+        /// is back and every waiter `close` failed has returned, and frees
+        /// it, the manager included. Called last, by a task that holds no
+        /// connection of this pool (it would wait for itself), when no other
+        /// task is about to enter `acquire`.
         pub fn deinit(p: *Self) void {
             p.close();
             p.drained.waitUncancelable(p.io);
@@ -235,6 +366,7 @@ pub fn Pool(comptime M: type) type {
             p.mutex.unlock(p.io);
             const gpa = p.gpa;
             p.manager.deinit();
+            gpa.free(p.slots);
             gpa.free(p.idle);
             gpa.destroy(p);
         }
@@ -249,14 +381,31 @@ pub fn Pool(comptime M: type) type {
                 return;
             }
             p.closed = true;
-            while (p.popWaiter()) |w| p.grant(w, .closed);
+            while (p.popWaiter()) |w| {
+                p.closed_grants += 1;
+                p.grant(w, .closed);
+            }
             // Nothing is put back once `closed` is set, so these are ours.
             const victims = p.idle[0..p.idle_len];
             p.idle_len = 0;
-            if (p.total == 0) p.drained.set(p.io);
+            p.maybeDrained();
             p.closing.set(p.io);
             p.mutex.unlock(p.io);
             for (victims) |v| p.destroy(v, null);
+        }
+
+        /// Closes every idle connection now, and every one on loan when it
+        /// is released (pgxpool's `Reset`): after a failover, a credential
+        /// change, or anything else that makes the open connections suspect.
+        /// A connect in progress is kept. The pool stays open and refills on
+        /// demand.
+        pub fn reset(p: *Self) void {
+            p.mutex.lockUncancelable(p.io);
+            const closed = p.closed;
+            if (!closed) p.generation.store(p.generation.raw +% 1, .monotonic);
+            p.mutex.unlock(p.io);
+            if (closed) return;
+            while (p.takeOutdated()) |c| p.destroy(c, .reset);
         }
 
         pub const AcquireOptions = struct {
@@ -266,25 +415,28 @@ pub fn Pool(comptime M: type) type {
             timeout: ?Io.Duration = null,
         };
 
-        pub const AcquireError = M.ConnectError || Allocator.Error || Io.Cancelable || error{
+        pub const AcquireError = M.ConnectError || Io.Cancelable || error{
             /// No connection came free within `AcquireOptions.timeout`.
             Timeout,
             PoolClosed,
+            /// `Options.max_waiting` acquires were already waiting.
+            TooManyWaiting,
         };
 
-        /// A connection: an idle one (pinged first if it has been idle
-        /// `ping_after_idle`; one past its lifetime or idle limit, or that
-        /// fails the ping or the manager's check, is closed and the next
-        /// tried), else a new one while fewer than `max_size` are open, else
-        /// the first one released, in the order the acquires came. Give it
-        /// back with `release`.
+        /// A connection: an idle one (pinged first if it has not been known
+        /// alive for `ping_after_idle`; one past its lifetime or idle limit,
+        /// or that fails the ping or the manager's check, is closed and the
+        /// next tried), else a new one while fewer than `max_size` are open,
+        /// else the first one released, in the order the acquires came. Give
+        /// it back with `release`.
         pub fn acquire(p: *Self, opts: AcquireOptions) AcquireError!*Pooled {
+            const since = p.clockNow();
             const deadline: Io.Timeout = if (opts.timeout) |t|
-                .{ .deadline = .fromNow(p.io, .{ .raw = t, .clock = .awake }) }
+                .{ .deadline = .fromNow(p.io, .{ .raw = .{ .nanoseconds = @min(t.nanoseconds, max_duration.nanoseconds) }, .clock = .awake }) }
             else
                 .none;
             while (true) {
-                if (try p.claim(try p.take(deadline))) |c| return c;
+                if (try p.claim(try p.take(deadline, since), since)) |c| return c;
             }
         }
 
@@ -294,20 +446,58 @@ pub fn Pool(comptime M: type) type {
             defer p.mutex.unlock(p.io);
             var s = p.stats_;
             s.total = p.total;
-            s.idle = p.idle_len;
+            s.idle = p.idle_len + p.checking;
             s.creating = p.creating;
             s.waiting = p.waiting;
-            s.in_use = p.total - p.idle_len - p.creating;
+            s.in_use = p.total - p.idle_len - p.checking - p.creating;
             return s;
         }
 
-        /// One maintenance pass: closes idle connections past their
-        /// lifetime, and those idle longer than `max_idle` while more than
-        /// `min_size` are open; then connects until `min_size` are open
-        /// (unless a failed attempt's backoff has not run out). Returns
-        /// whether all `min_size` are there.
+        /// Connects until `min_size` are open, now. The first failed connect
+        /// is returned (no backoff), so a program can refuse to start
+        /// without its database (HikariCP's `initializationFailTimeout`,
+        /// bb8's `build`); `maintain` keeps them afterwards.
+        pub fn warm(p: *Self) AcquireError!void {
+            while (true) {
+                p.mutex.lockUncancelable(p.io);
+                if (p.closed) {
+                    p.mutex.unlock(p.io);
+                    return error.PoolClosed;
+                }
+                if (p.total >= p.min_size) {
+                    p.mutex.unlock(p.io);
+                    return;
+                }
+                p.total += 1;
+                p.creating += 1;
+                p.mutex.unlock(p.io);
+                const c = try p.create();
+                p.mutex.lockUncancelable(p.io);
+                if (p.closed) {
+                    p.mutex.unlock(p.io);
+                    p.destroy(c, null);
+                    return error.PoolClosed;
+                }
+                p.idleOrHandOff(c);
+                p.mutex.unlock(p.io);
+            }
+        }
+
+        /// One maintenance pass: counts loans past `leak_threshold`; closes
+        /// idle connections past their lifetime, and those idle longer than
+        /// `max_idle` while more than `min_size` are open; pings those not
+        /// known alive for `keepalive`; then connects until `min_size` are
+        /// open (unless a failed attempt's backoff has not run out). Returns
+        /// whether all `min_size` are there (false also when the task was
+        /// canceled during a ping).
         pub fn maintain(p: *Self) bool {
-            while (p.takeStale()) |v| p.destroy(v.pooled, v.why);
+            const start = p.clockNow();
+            p.countLeaks(start);
+            while (p.takeStale(start)) |v| {
+                if (v.why) |why| {
+                    p.destroy(v.pooled, why);
+                } else p.keepAlive(v.pooled) catch return false;
+            }
             while (true) {
                 const t = p.clockNow();
                 p.mutex.lockUncancelable(p.io);
@@ -340,14 +530,15 @@ pub fn Pool(comptime M: type) type {
             }
         }
 
-        /// Runs `maintain` every `interval` until the pool is closed (or the
-        /// task canceled): start it with `io.concurrent` next to the pool
-        /// when `min_size` or the idle and lifetime limits should be kept
-        /// without acquires driving them.
+        /// Runs `maintain` every `interval` (at least 1 ms) until the pool
+        /// is closed (or the task canceled): start it with `io.concurrent`
+        /// next to the pool when `min_size`, `keepalive` or the idle and
+        /// lifetime limits should be kept without acquires driving them.
         pub fn run(p: *Self, interval: Io.Duration) Io.Cancelable!void {
+            const every: Io.Duration = .{ .nanoseconds = std.math.clamp(interval.nanoseconds, std.time.ns_per_ms, max_duration.nanoseconds) };
             while (true) {
                 _ = p.maintain();
-                p.closing.waitTimeout(p.io, .{ .duration = .{ .raw = interval, .clock = .awake } }) catch |e| switch (e) {
+                p.closing.waitTimeout(p.io, .{ .duration = .{ .raw = every, .clock = .awake } }) catch |e| switch (e) {
                     error.Timeout => continue,
                     error.Canceled => return error.Canceled,
                 };
@@ -368,17 +559,24 @@ pub fn Pool(comptime M: type) type {
             return std.mem.readInt(u64, &b, .little);
         }
 
+        /// Nanoseconds from `a` to `b`, as a counter adds them (0 if the
+        /// manager's clock went back).
+        fn elapsed(a: Io.Timestamp, b: Io.Timestamp) u64 {
+            const d = b.nanoseconds -| a.nanoseconds;
+            return @intCast(std.math.clamp(d, 0, std.math.maxInt(u64)));
+        }
+
         /// An idle connection, room for a new one, or (after waiting) what a
         /// release granted.
-        fn take(p: *Self, deadline: Io.Timeout) AcquireError!Grant {
-            var w: WaitNode = .{};
+        fn take(p: *Self, deadline: Io.Timeout, since: Io.Timestamp) AcquireError!Grant {
+            var w: WaitNode = .{ .since = since };
             if (try p.takeOrQueue(&w)) |g| return g;
             const outcome = w.event.waitTimeout(p.io, deadline);
             return p.afterWait(&w, outcome);
         }
 
         /// What an acquire gets without waiting, or null with `w` queued.
-        fn takeOrQueue(p: *Self, w: *WaitNode) error{PoolClosed}!?Grant {
+        fn takeOrQueue(p: *Self, w: *WaitNode) error{ PoolClosed, TooManyWaiting }!?Grant {
             p.mutex.lockUncancelable(p.io);
             defer p.mutex.unlock(p.io);
             if (p.closed) return error.PoolClosed;
@@ -391,6 +589,10 @@ pub fn Pool(comptime M: type) type {
                 p.creating += 1;
                 return .slot;
             }
+            if (p.max_waiting) |n| if (p.waiting >= n) {
+                p.stats_.refused += 1;
+                return error.TooManyWaiting;
+            };
             p.pushWaiter(w);
             p.stats_.waited += 1;
             return null;
@@ -400,7 +602,8 @@ pub fn Pool(comptime M: type) type {
         /// idle one found stale (closed: the acquire takes again). A stale
         /// connection that was handed to a waiter keeps its slot for that
         /// waiter, which connects: it does not lose its place in the queue.
-        fn claim(p: *Self, g: Grant) AcquireError!?*Pooled {
+        /// `since`: when the acquire started, for `Stats.acquire_ns`.
+        fn claim(p: *Self, g: Grant, since: ?Io.Timestamp) AcquireError!?*Pooled {
             const c = switch (g) {
                 .slot => try p.create(),
                 .idle, .conn => |c| c,
@@ -418,11 +621,16 @@ pub fn Pool(comptime M: type) type {
                         return null;
                     }
                     p.destroyKeepSlot(c, reason);
-                    return p.claim(.slot);
+                    return p.claim(.slot, since);
                 }
             }
+            const t = p.clockNow();
             p.mutex.lockUncancelable(p.io);
+            c.state = .lent;
+            c.lent_at = t;
+            c.leak_counted = false;
             p.stats_.acquired += 1;
+            if (since) |s| p.stats_.acquire_ns +|= elapsed(s, t);
             p.mutex.unlock(p.io);
             return c;
         }
@@ -433,7 +641,9 @@ pub fn Pool(comptime M: type) type {
         /// lock is taken even after a wake, so the releasing task is done
         /// with `w` before its frame goes.
         fn afterWait(p: *Self, w: *WaitNode, outcome: Io.Event.WaitTimeoutError!void) AcquireError!Grant {
+            const t = p.clockNow();
             p.mutex.lockUncancelable(p.io);
+            if (w.since) |s| p.stats_.wait_ns +|= elapsed(s, t);
             const g = w.grant;
             if (g == .none) {
                 p.unlinkWaiter(w);
@@ -446,6 +656,8 @@ pub fn Pool(comptime M: type) type {
                 return e;
             }
             if (g == .closed) {
+                p.closed_grants -= 1;
+                p.maybeDrained();
                 p.mutex.unlock(p.io);
                 return error.PoolClosed;
             }
@@ -483,37 +695,50 @@ pub fn Pool(comptime M: type) type {
             return g;
         }
 
+        /// Makes the connection for a slot already counted in `total` and
+        /// `creating`.
         fn create(p: *Self) AcquireError!*Pooled {
-            const c = p.manager.connect(p.io) catch |e| {
+            const t0 = p.clockNow();
+            const conn = p.manager.connect(p.io) catch |e| {
+                const t1 = p.clockNow();
                 p.mutex.lockUncancelable(p.io);
                 p.creating -= 1;
                 p.stats_.connect_failures += 1;
-                p.freeSlot();
-                p.mutex.unlock(p.io);
-                return e;
-            };
-            const pooled = p.gpa.create(Pooled) catch |e| {
-                p.manager.close(c);
-                p.mutex.lockUncancelable(p.io);
-                p.creating -= 1;
+                p.stats_.connect_ns +|= elapsed(t0, t1);
                 p.freeSlot();
                 p.mutex.unlock(p.io);
                 return e;
             };
             const t = p.clockNow();
-            pooled.* = .{ .conn = c, .pool = p, .created = t, .expires = p.expiry(t), .idle_since = t };
+            const expires = p.expiry(t);
             p.mutex.lockUncancelable(p.io);
+            // A connect in progress has its slot counted in `total`, so
+            // fewer than `max_size` slots hold a connection: one is free.
+            const c = p.free_head.?;
+            p.free_head = c.next_free;
+            c.* = .{
+                .conn = conn,
+                .pool = p,
+                .created = t,
+                .expires = expires,
+                .idle_since = t,
+                .checked = t,
+                .lent_at = t,
+                .generation = p.generation.raw,
+                .state = .pooled,
+            };
             p.creating -= 1;
             p.stats_.created += 1;
+            p.stats_.connect_ns +|= elapsed(t0, t);
             p.retry_at = null;
             p.retry_delay = p.retry_min;
             const closed = p.closed;
             p.mutex.unlock(p.io);
             if (closed) {
-                p.destroy(pooled, null);
+                p.destroy(c, null);
                 return error.PoolClosed;
             }
-            return pooled;
+            return c;
         }
 
         fn expiry(p: *Self, created: Io.Timestamp) ?Io.Timestamp {
@@ -525,30 +750,48 @@ pub fn Pool(comptime M: type) type {
             return .{ .nanoseconds = created.nanoseconds + life.nanoseconds - cut };
         }
 
-        const Why = enum { lifetime, idle, ping, release, discarded };
+        const Why = enum { lifetime, idle, ping, release, discarded, reset };
 
         /// Null when `c` may be handed out now; else why it is closed.
         fn fresh(p: *Self, c: *Pooled) Io.Cancelable!?Why {
+            if (c.generation != p.generation.load(.monotonic)) return .reset;
             const t = p.clockNow();
             if (c.expires) |e| if (t.nanoseconds >= e.nanoseconds) return .lifetime;
-            const idle_for = t.nanoseconds - c.idle_since.nanoseconds;
-            if (p.max_idle) |m| if (idle_for >= m.nanoseconds) return .idle;
-            if (p.ping_after_idle) |a| if (idle_for >= a.nanoseconds) {
+            if (p.max_idle) |m| if (t.nanoseconds - c.idle_since.nanoseconds >= m.nanoseconds) return .idle;
+            if (p.ping_after_idle) |a| if (t.nanoseconds - c.checked.nanoseconds >= a.nanoseconds) {
                 if (!try p.manager.ping(c.conn)) return .ping;
             };
             if (!p.manager.check(c.conn)) return .ping;
             return null;
         }
 
-        /// `release`: recycled into the pool (a waiter first), or closed.
-        fn put(p: *Self, c: *Pooled) void {
-            if (c.expires) |e| if (p.clockNow().nanoseconds >= e.nanoseconds) return p.destroy(c, .lifetime);
-            if (!p.manager.recycle(c.conn)) return p.destroy(c, .release);
-            c.idle_since = p.clockNow();
+        /// Ends a loan, or panics if `c` is not on loan: the one check that
+        /// turns a double release into a message instead of a corrupt pool.
+        fn endLoan(p: *Self, c: *Pooled) void {
             p.mutex.lockUncancelable(p.io);
-            if (p.closed) {
+            if (c.state != .lent) {
                 p.mutex.unlock(p.io);
-                return p.destroy(c, null);
+                @panic("pgpool: release, discard or detach of a connection that is not on loan (given back twice?)");
+            }
+            c.state = .returning;
+            p.mutex.unlock(p.io);
+        }
+
+        /// A connection coming back: recycled into the pool (a waiter
+        /// first), or closed.
+        fn put(p: *Self, c: *Pooled) void {
+            if (c.generation != p.generation.load(.monotonic)) return p.destroy(c, .reset);
+            const t0 = p.clockNow();
+            if (c.expires) |e| if (t0.nanoseconds >= e.nanoseconds) return p.destroy(c, .lifetime);
+            if (!p.manager.recycle(c.conn)) return p.destroy(c, .release);
+            const t = p.clockNow();
+            c.idle_since = t;
+            c.checked = t;
+            p.mutex.lockUncancelable(p.io);
+            if (p.closed or c.generation != p.generation.raw) {
+                const why: ?Why = if (p.closed) null else .reset;
+                p.mutex.unlock(p.io);
+                return p.destroy(c, why);
             }
             p.idleOrHandOff(c);
             p.mutex.unlock(p.io);
@@ -557,6 +800,7 @@ pub fn Pool(comptime M: type) type {
         /// (Locked, not closed.) A usable connection: to the first waiter,
         /// or idle.
         fn idleOrHandOff(p: *Self, c: *Pooled) void {
+            c.state = .pooled;
             if (p.popWaiter()) |w| {
                 p.grant(w, .{ .conn = c });
             } else {
@@ -568,9 +812,9 @@ pub fn Pool(comptime M: type) type {
         /// Closes `c` and frees its slot (to a waiter, if one waits).
         fn destroy(p: *Self, c: *Pooled, why: ?Why) void {
             p.manager.close(c.conn);
-            p.gpa.destroy(c);
             p.mutex.lockUncancelable(p.io);
             if (why) |w| p.count(w);
+            p.freePooled(c);
             p.freeSlot();
             p.mutex.unlock(p.io);
         }
@@ -578,11 +822,18 @@ pub fn Pool(comptime M: type) type {
         /// Closes `c`, keeping its slot for the caller, which connects.
         fn destroyKeepSlot(p: *Self, c: *Pooled, why: Why) void {
             p.manager.close(c.conn);
-            p.gpa.destroy(c);
             p.mutex.lockUncancelable(p.io);
             p.count(why);
+            p.freePooled(c);
             p.creating += 1;
             p.mutex.unlock(p.io);
+        }
+
+        /// (Locked.) `c`'s bookkeeping back on the free list.
+        fn freePooled(p: *Self, c: *Pooled) void {
+            c.state = .free;
+            c.next_free = p.free_head;
+            p.free_head = c;
         }
 
         fn count(p: *Self, why: Why) void {
@@ -592,6 +843,7 @@ pub fn Pool(comptime M: type) type {
                 .ping => p.stats_.closed_ping += 1,
                 .release => p.stats_.closed_release += 1,
                 .discarded => p.stats_.discarded += 1,
+                .reset => p.stats_.closed_reset += 1,
             }
         }
 
@@ -604,30 +856,102 @@ pub fn Pool(comptime M: type) type {
                 return;
             };
             p.total -= 1;
-            if (p.closed and p.total == 0) p.drained.set(p.io);
+            p.maybeDrained();
         }
 
-        const Stale = struct { pooled: *Pooled, why: Why };
+        /// (Locked.) Wakes `deinit` once nothing refers to the pool any more.
+        fn maybeDrained(p: *Self) void {
+            if (p.closed and p.total == 0 and p.closed_grants == 0) p.drained.set(p.io);
+        }
 
-        /// An idle connection `maintain` closes, taken out of the pool.
-        fn takeStale(p: *Self) ?Stale {
-            const t = p.clockNow();
+        /// (Locked.) Removes `idle[i]`, keeping the order of the rest.
+        fn removeIdle(p: *Self, i: usize) void {
+            std.mem.copyForwards(*Pooled, p.idle[i .. p.idle_len - 1], p.idle[i + 1 .. p.idle_len]);
+            p.idle_len -= 1;
+        }
+
+        /// An idle connection of an older generation, taken out of the pool.
+        fn takeOutdated(p: *Self) ?*Pooled {
+            p.mutex.lockUncancelable(p.io);
+            defer p.mutex.unlock(p.io);
+            const gen = p.generation.raw;
+            for (p.idle[0..p.idle_len], 0..) |c, i| {
+                if (c.generation == gen) continue;
+                p.removeIdle(i);
+                return c;
+            }
+            return null;
+        }
+
+        /// An idle connection `maintain` closes (`why`), or pings (`why`
+        /// null), taken out of the pool.
+        const Stale = struct { pooled: *Pooled, why: ?Why };
+
+        fn takeStale(p: *Self, t: Io.Timestamp) ?Stale {
             p.mutex.lockUncancelable(p.io);
             defer p.mutex.unlock(p.io);
             if (p.closed) return null;
+            const gen = p.generation.raw;
             // Oldest idle first: the front of the list.
             for (p.idle[0..p.idle_len], 0..) |c, i| {
-                const why: Why = if (c.expires != null and t.nanoseconds >= c.expires.?.nanoseconds)
+                const why: ?Why = if (c.generation != gen)
+                    .reset
+                else if (c.expires != null and t.nanoseconds >= c.expires.?.nanoseconds)
                     .lifetime
                 else if (p.max_idle != null and p.total > p.min_size and t.nanoseconds - c.idle_since.nanoseconds >= p.max_idle.?.nanoseconds)
                     .idle
+                else if (p.keepalive != null and c.checked.nanoseconds < t.nanoseconds - p.keepalive.?.nanoseconds)
+                    null
                 else
                     continue;
-                std.mem.copyForwards(*Pooled, p.idle[i .. p.idle_len - 1], p.idle[i + 1 .. p.idle_len]);
-                p.idle_len -= 1;
+                p.removeIdle(i);
+                if (why == null) p.checking += 1;
                 return .{ .pooled = c, .why = why };
             }
             return null;
+        }
+
+        /// `maintain`'s keepalive: `c` (out of the idle list) pinged, and
+        /// back, or closed if dead.
+        fn keepAlive(p: *Self, c: *Pooled) Io.Cancelable!void {
+            const alive = p.manager.ping(c.conn) catch |e| {
+                p.backToIdle(c, false);
+                return e;
+            };
+            if (!alive) {
+                p.mutex.lockUncancelable(p.io);
+                p.checking -= 1;
+                p.mutex.unlock(p.io);
+                return p.destroy(c, .ping);
+            }
+            p.backToIdle(c, true);
+        }
+
+        fn backToIdle(p: *Self, c: *Pooled, alive: bool) void {
+            const t = p.clockNow();
+            p.mutex.lockUncancelable(p.io);
+            p.checking -= 1;
+            if (alive) c.checked = t;
+            if (p.closed or c.generation != p.generation.raw) {
+                const why: ?Why = if (p.closed) null else .reset;
+                p.mutex.unlock(p.io);
+                return p.destroy(c, why);
+            }
+            p.idleOrHandOff(c);
+            p.mutex.unlock(p.io);
+        }
+
+        /// Counts the loans past `leak_threshold` at `t` not counted yet.
+        fn countLeaks(p: *Self, t: Io.Timestamp) void {
+            const limit = p.leak_threshold orelse return;
+            p.mutex.lockUncancelable(p.io);
+            defer p.mutex.unlock(p.io);
+            for (p.slots) |*c| {
+                if (c.state != .lent or c.leak_counted) continue;
+                if (t.nanoseconds - c.lent_at.nanoseconds < limit.nanoseconds) continue;
+                c.leak_counted = true;
+                p.stats_.leaks += 1;
+            }
         }
 
         /// (Locked.) The next connect from `maintain` waits.
@@ -666,16 +990,16 @@ pub fn Pool(comptime M: type) type {
             pub const Waiter = WaitNode;
             /// What an acquire gets without waiting, or null with `w`
             /// queued.
-            pub fn enqueue(p: *Self, w: *WaitNode) error{PoolClosed}!?Grant {
+            pub fn enqueue(p: *Self, w: *WaitNode) error{ PoolClosed, TooManyWaiting }!?Grant {
                 return p.takeOrQueue(w);
             }
             /// `w`'s wait ended with `outcome`; null: an idle connection
             /// found stale.
             pub fn finish(p: *Self, w: *WaitNode, outcome: Io.Event.WaitTimeoutError!void) AcquireError!?*Pooled {
-                return p.claim(try p.afterWait(w, outcome));
+                return p.claim(try p.afterWait(w, outcome), null);
             }
             pub fn claim(p: *Self, g: Grant) AcquireError!?*Pooled {
-                return p.claim(g);
+                return p.claim(g, null);
             }
         } else struct {};
 
@@ -710,6 +1034,7 @@ test "a grant that raced a cancel is given back; one that raced a timeout is hon
     s = p.stats();
     try testing.expectEqual(@as(u32, 1), s.idle);
     try testing.expectEqual(@as(u32, 1), s.total);
+    try testing.expectEqual(@as(u64, 1), s.canceled);
     // And a slot: given back, the pool shrinks.
     const c = try p.acquire(.{});
     var w2: P.WaitNode = .{};
@@ -731,7 +1056,7 @@ test "a grant that raced a cancel is given back; one that raced a timeout is hon
     d.release();
     const g = try p.afterWait(&w3, error.Timeout);
     try testing.expect(g == .conn);
-    g.conn.release();
+    (try p.claim(g, null)).?.release();
     try testing.expectEqual(@as(u64, 0), p.stats().timeouts);
 }
 
@@ -809,7 +1134,7 @@ test "a stale connection handed to a waiter: the waiter connects with its slot a
     c.conn.alive = false;
     c.release(); // to `first`, dead
     try testing.expect(first.grant == .conn);
-    const got = (try p.claim(try p.afterWait(&first, {}))).?;
+    const got = (try p.claim(try p.afterWait(&first, {}), null)).?;
     try testing.expectEqual(@as(u32, 2), got.conn.id); // a new one, for `first`
     try testing.expect(second.grant == .none); // still queued, still second
     var s = p.stats();
@@ -817,10 +1142,32 @@ test "a stale connection handed to a waiter: the waiter connects with its slot a
     try testing.expectEqual(@as(u32, 1), s.waiting);
     try testing.expectEqual(@as(u32, 1), s.total);
     got.release(); // to `second`
-    const next = (try p.claim(try p.afterWait(&second, {}))).?;
+    const next = (try p.claim(try p.afterWait(&second, {}), null)).?;
     try testing.expectEqual(@as(u32, 2), next.conn.id);
     next.release();
     s = p.stats();
     try testing.expectEqual(@as(u32, 1), s.idle);
     try testing.expectEqual(@as(u32, 0), s.creating);
+}
+
+test "a waiter close failed keeps the pool alive until it has returned: deinit waits for it" {
+    const testing = std.testing;
+    const pt = @import("pool_test.zig");
+    const P = Pool(pt.Fake);
+    const io = testing.io;
+    const p = try P.init(testing.allocator, io, .{ .gpa = testing.allocator }, pt.with(pt.quiet, "max_size", 1));
+    const c = try p.acquire(.{});
+    var w: P.WaitNode = .{};
+    p.mutex.lockUncancelable(io);
+    p.pushWaiter(&w);
+    p.mutex.unlock(io);
+    p.close();
+    try testing.expect(w.grant == .closed);
+    c.release();
+    try testing.expectEqual(@as(u32, 0), p.stats().total);
+    // Nothing open, but the waiter's task has yet to take the lock.
+    try testing.expect(!p.drained.isSet());
+    try testing.expectError(error.PoolClosed, p.afterWait(&w, {}));
+    try testing.expect(p.drained.isSet());
+    p.deinit();
 }

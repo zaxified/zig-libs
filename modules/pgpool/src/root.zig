@@ -75,6 +75,9 @@ pub const Options = struct {
     max_lifetime_jitter: ?Io.Duration = null,
     max_idle: ?Io.Duration = .fromSeconds(30 * 60),
     ping_after_idle: ?Io.Duration = .fromSeconds(1),
+    keepalive: ?Io.Duration = null,
+    leak_threshold: ?Io.Duration = null,
+    max_waiting: ?u32 = null,
     retry_min: Io.Duration = .fromSeconds(1),
     retry_max: Io.Duration = .fromSeconds(60),
 
@@ -97,6 +100,9 @@ pub const Options = struct {
             .max_lifetime_jitter = o.max_lifetime_jitter,
             .max_idle = o.max_idle,
             .ping_after_idle = o.ping_after_idle,
+            .keepalive = o.keepalive,
+            .leak_threshold = o.leak_threshold,
+            .max_waiting = o.max_waiting,
             .retry_min = o.retry_min,
             .retry_max = o.retry_max,
         };
@@ -116,6 +122,43 @@ pub fn init(gpa: Allocator, io: Io, cfg: *const pg.Config, opts: Options) InitEr
         .check_hook = opts.check,
         .call_timeout = opts.call_timeout,
     }, opts.limits());
+}
+
+pub const ExecError = AcquireError || pg.conn.CallError;
+
+/// Acquires a connection, runs `sql` with `args` on it (`pg.conn.Conn.exec`:
+/// the extended protocol, rows dropped), and releases it: how the command
+/// ended (pgxpool's `Exec`). For a statement whose rows are wanted, acquire
+/// and keep the connection until they are read.
+pub fn exec(p: *Pool, sql: []const u8, args: pg.conn.Args, opts: AcquireOptions) ExecError!pg.Complete {
+    const c = try p.acquire(opts);
+    defer c.release();
+    return c.conn.exec(sql, args);
+}
+
+/// A statement's rows on a connection of the pool's (pgxpool's `Query`):
+/// read them with `next`; `deinit` drains what is left and releases the
+/// connection, which is the caller's until then.
+pub const PooledRows = struct {
+    rows: pg.conn.Rows,
+    pooled: *Pooled,
+
+    pub fn next(r: *PooledRows) pg.conn.RowsError!?pg.conn.Row {
+        return r.rows.next();
+    }
+
+    pub fn deinit(r: *PooledRows) void {
+        r.rows.deinit();
+        r.pooled.release();
+    }
+};
+
+/// Acquires a connection and runs `sql` with `args` on it
+/// (`pg.conn.Conn.query`); the connection goes back on the rows' `deinit`.
+pub fn query(p: *Pool, sql: []const u8, args: pg.conn.Args, opts: AcquireOptions) ExecError!PooledRows {
+    const c = try p.acquire(opts);
+    errdefer c.release();
+    return .{ .rows = try c.conn.query(sql, args), .pooled = c };
 }
 
 /// Why the last connect failed (acquire's or `maintain`'s), until one
@@ -171,8 +214,9 @@ pub const Manager = struct {
         return try m.simple(c, "") and c.transactionStatus() == .idle;
     }
 
+    /// A pooled connection is idle: `recycle` saw to it, and its status
+    /// changes only by a reply it reads. So only the hook decides.
     pub fn check(m: *Manager, c: *pg.conn.Conn) bool {
-        if (c.transactionStatus() != .idle) return false;
         const h = m.check_hook orelse return true;
         return h.run(h.ctx, c);
     }

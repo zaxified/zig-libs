@@ -5,6 +5,27 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-03** — Panic sweep fixes and the Scope survey's gaps (pgxpool parity), with tests:
+  - **Behaviour change:** a negative duration in `Options` is refused (`InvalidOptions`), and
+    every duration (options, `AcquireOptions.timeout`, `run`'s interval) is capped at the new
+    `max_duration` (about a century). Huge values overflowed the clock arithmetic; negative ones
+    divided by zero. `run` waits at least 1 ms between passes.
+  - **Behaviour change:** `max_size` is at most `max_size_limit` (65,535).
+  - **Behaviour change:** every connection's bookkeeping is allocated by `init` and lives until
+    `deinit`: a connect never allocates, and a second `release`/`discard`/`detach` of the same
+    loan is a checked panic instead of a use after free. `AcquireError` no longer carries the
+    pool's own `OutOfMemory` (the manager's connect error still may).
+  - `deinit` waits for the waiters `close` failed to return as well (one could still be taking
+    the lock while the pool was freed).
+  - **ADDITIVE:** `Pool.warm`, `Pool.reset`, `Pooled.detach`; `Options.keepalive`,
+    `leak_threshold`, `max_waiting` (with `error.TooManyWaiting`); `Stats.refused`,
+    `closed_reset`, `detached`, `leaks`, `acquire_ns`, `wait_ns`, `connect_ns`;
+    `pgpool.exec`, `pgpool.query` with `PooledRows`.
+  - The pg manager's `check` no longer re-reads the transaction status (a pooled connection is
+    idle by construction); only the hook decides.
+  - The fuzz harness drives the new operations (6M runs clean); the survey is in SPEC's
+    *Compared with*.
+
 - **2026-12-03** — Review fixes, with tests:
   - `deinit` takes the lock once after `drained`: the last release may still hold it, and the
     pool was being freed under it.
