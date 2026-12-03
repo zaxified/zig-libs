@@ -137,6 +137,13 @@ pub fn main(init: std.process.Init) !u8 {
         bad += diff;
     }
 
+    std.debug.print("interop-pgtypes: step copy\n", .{});
+    {
+        const n, const diff = try copyStep(gpa, c);
+        std.debug.print("interop-pgtypes: copy: {d} checked, {d} differ\n", .{ n, diff });
+        bad += diff;
+    }
+
     std.debug.print("interop-pgtypes: step receive\n", .{});
     {
         var rec: std.Io.Writer.Allocating = .init(gpa);
@@ -1040,6 +1047,164 @@ const recv_corpus = [_]struct { []const u8, Gen, []const usize }{
 const labels = [_][]const u8{ "sad", "ok", "happy", "a b", "", "bad", "SAD", "ok " };
 
 /// A value near one of `marks` (within `spread`), or anywhere.
+/// Binary COPY both ways: rows written with `copy.BinaryWriter` go in with
+/// `COPY … FROM STDIN (FORMAT binary)` (the server's receive functions read
+/// them), come back with `COPY … TO STDOUT (FORMAT binary)` read by
+/// `copy.BinaryReader`, and must equal what was written; the server's text of
+/// each row must equal the text of the values written.
+fn copyStep(gpa: std.mem.Allocator, c: *pg.conn.Conn) !struct { usize, usize } {
+    const O = pgtypes.oid;
+    const CopyRow = struct {
+        id: i32,
+        small: ?i16,
+        big: i64,
+        f: ?f64,
+        ok: bool,
+        name: ?[]const u8,
+        raw: []const u8,
+        doc: []const u8,
+        u: [16]u8,
+        day: datefmt.DateParts,
+        at: datefmt.DateParts,
+        nums: []const i32,
+    };
+    const types = [_]u32{ O.int4, O.int2, O.int8, O.float8, O.bool, O.text, O.bytea, O.jsonb, O.uuid, O.date, O.timestamp, O._int4 };
+    _ = try c.exec("DROP TABLE IF EXISTS pgt_copy", .{});
+    _ = try c.exec("CREATE TABLE pgt_copy (id int4, small int2, big int8, f float8, ok bool, name text, raw bytea, doc jsonb, u uuid, day date, at timestamp, nums int4[])", .{});
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng: std.Random.DefaultPrng = .init(20261203);
+    const rnd = prng.random();
+    const n_rows = 300;
+    var rows: std.ArrayList(CopyRow) = .empty;
+    for (0..n_rows) |i| {
+        var u: [16]u8 = undefined;
+        rnd.bytes(&u);
+        const nums = try a.alloc(i32, rnd.uintLessThan(usize, 4));
+        for (nums) |*x| x.* = rnd.int(i32);
+        const raw = try a.alloc(u8, rnd.uintLessThan(usize, 40));
+        rnd.bytes(raw);
+        try rows.append(a, .{
+            .id = @intCast(i),
+            .small = if (i % 7 == 0) null else rnd.int(i16),
+            .big = rnd.int(i64),
+            .f = if (i % 5 == 0) null else @as(f64, @floatFromInt(rnd.int(i32))) / 64.0,
+            .ok = rnd.boolean(),
+            .name = if (i % 11 == 0) null else try std.fmt.allocPrint(a, "n\u{e9}{d}\t'\"", .{i}),
+            .raw = raw,
+            .doc = try std.fmt.allocPrint(a, "{{\"k\": {d}, \"s\": \"\u{4e2d}\"}}", .{i}),
+            .u = u,
+            .day = .{ .year = 1990 + @as(i32, @intCast(i % 60)), .month = @intCast(1 + i % 12), .day = @intCast(1 + i % 28) },
+            .at = .{ .year = 2000 + @as(i32, @intCast(i % 30)), .month = @intCast(1 + i % 12), .day = @intCast(1 + i % 28), .hour = @intCast(i % 24), .minute = @intCast(i % 60), .second = @intCast(i % 60), .nanosecond = @as(u32, @intCast(i % 1000)) * 1000 },
+            .nums = nums,
+        });
+    }
+
+    var n: usize = 0;
+    var bad: usize = 0;
+    {
+        var ci = try c.copyIn("COPY pgt_copy FROM STDIN (FORMAT binary)", .{});
+        defer ci.deinit();
+        var bw: pgtypes.copy.BinaryWriter = .init(gpa, ci.writer(), &types, null);
+        defer bw.deinit();
+        try bw.begin();
+        for (rows.items, 0..) |r, i| {
+            // Every other date goes as text, read by the date type's own reader.
+            if (i % 2 == 0) {
+                const day = try std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u32, @intCast(r.day.year)), r.day.month, r.day.day });
+                try bw.row(.{ r.id, r.small, r.big, r.f, r.ok, r.name, r.raw, r.doc, r.u, day, r.at, r.nums });
+            } else try bw.row(.{ r.id, r.small, r.big, r.f, r.ok, r.name, r.raw, r.doc, r.u, r.day, r.at, r.nums });
+        }
+        try bw.end();
+        const done = ci.finish() catch |e| {
+            std.debug.print("FAIL copy in: {t}{f}\n", .{ e, serverMessage(c) });
+            return .{ n, bad + 1 };
+        };
+        if (done.rowsAffected() != n_rows) {
+            std.debug.print("DIFF copy in: {s}\n", .{done.tag()});
+            bad += 1;
+        }
+    }
+    {
+        var co = try c.copyOut("COPY (SELECT * FROM pgt_copy ORDER BY id) TO STDOUT (FORMAT binary)", .{});
+        defer co.deinit();
+        var br: pgtypes.copy.BinaryReader = .init(gpa, co.reader(), &types, null);
+        defer br.deinit();
+        try br.begin();
+        var i: usize = 0;
+        while (try br.next(CopyRow, a)) |got| : (i += 1) {
+            n += 1;
+            if (i >= rows.items.len or !sameCopyRow(rows.items[i], got)) {
+                std.debug.print("DIFF copy out row {d}\n", .{i});
+                bad += 1;
+            }
+        }
+        _ = try co.finish();
+        if (i != n_rows) bad += 1;
+    }
+    // The server's text of what it stored, against ours of what was sent.
+    {
+        var rs = try c.query("SELECT id, small::text, big::text, f::text, ok::text, name, encode(raw, 'hex'), doc::text, u::text, day::text, at::text, nums::text FROM pgt_copy ORDER BY id", .{});
+        defer rs.deinit();
+        var i: usize = 0;
+        while (try rs.next()) |row| : (i += 1) {
+            const r = rows.items[i];
+            const want = [_]?[]const u8{
+                try std.fmt.allocPrint(a, "{d}", .{r.id}),
+                if (r.small) |x| try std.fmt.allocPrint(a, "{d}", .{x}) else null,
+                try std.fmt.allocPrint(a, "{d}", .{r.big}),
+                null, // float text: compared through the binary round trip above
+                if (r.ok) "true" else "false",
+                r.name,
+                try std.fmt.allocPrint(a, "{x}", .{r.raw}),
+                null, // jsonb's text is the server's normal form
+                try std.fmt.allocPrint(a, "{x}-{x}-{x}-{x}-{x}", .{ r.u[0..4], r.u[4..6], r.u[6..8], r.u[8..10], r.u[10..16] }),
+                try std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u32, @intCast(r.day.year)), r.day.month, r.day.day }),
+                null, // timestamp: through the round trip
+                null, // int4[]: through the round trip
+            };
+            for (want, 0..) |w, k| {
+                const w1 = w orelse if (k == 1 or k == 5) null else continue;
+                n += 1;
+                const got = row.get(k);
+                const same = if (w1) |x| (got != null and std.mem.eql(u8, x, got.?)) else got == null;
+                if (!same) {
+                    std.debug.print("DIFF copy text row {d} col {d}: want {?s} got {?s}\n", .{ i, k, w1, got });
+                    bad += 1;
+                }
+            }
+        }
+    }
+    _ = try c.exec("DROP TABLE pgt_copy", .{});
+    return .{ n, bad };
+}
+
+fn sameCopyRow(x: anytype, y: @TypeOf(x)) bool {
+    inline for (@typeInfo(@TypeOf(x)).@"struct".field_names) |name| {
+        const F = @TypeOf(@field(x, name));
+        const a = @field(x, name);
+        const b = @field(y, name);
+        const eq = switch (@typeInfo(F)) {
+            .optional => if (a) |av| (if (b) |bv| eqlAny(av, bv) else false) else b == null,
+            else => eqlAny(a, b),
+        };
+        if (!eq) return false;
+    }
+    return true;
+}
+
+fn eqlAny(a: anytype, b: @TypeOf(a)) bool {
+    const T = @TypeOf(a);
+    return switch (@typeInfo(T)) {
+        .pointer => |p| std.mem.eql(p.child, a, b),
+        .array => std.mem.eql(u8, &a, &b),
+        .@"struct" => std.meta.eql(a, b),
+        else => a == b,
+    };
+}
+
 fn near(comptime T: type, rnd: std.Random, marks: []const i128, spread: i128) T {
     if (rnd.uintLessThan(u8, 8) == 0) return rnd.int(T);
     const m = pick(i128, rnd, marks);

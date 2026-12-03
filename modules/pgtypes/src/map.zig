@@ -628,7 +628,16 @@ fn bindImpl(gpa: Allocator, reg: ?*const Registry, param_types: ?[]const u32, tu
     return b;
 }
 
-const Param = struct { type: u32, format: Format, bytes: ?[]const u8 };
+/// One value encoded as `bindFor`/`bindForIn` encode each parameter: its
+/// type, its format and its bytes (null: NULL).
+pub const Param = struct { type: u32, format: Format, bytes: ?[]const u8 };
+
+/// One value converted to `type_oid` and encoded, as `bindForIn` encodes a
+/// parameter of that type (the bytes from `gpa`). Binary when this module
+/// has a codec for it; a string for a type other than bytea stays text.
+pub fn encodeAs(gpa: Allocator, reg: ?*const Registry, x: anytype, type_oid: u32) BindError!Param {
+    return param(gpa, reg, x, type_oid);
+}
 
 /// The base type of a domain (`t` itself for any other type).
 fn baseOf(reg: ?*const Registry, t: u32) BindError!u32 {

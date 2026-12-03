@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-03** — **Added:** binary COPY (`copy.zig`): `BinaryWriter` writes rows of Zig values
+  into a `pg.conn.CopyIn` stream in the binary COPY format, `BinaryReader` reads a `CopyOut` stream
+  into structs (`next`) or raw field bytes (`nextRaw`), typed by the caller's column OIDs, as pgx
+  `CopyFrom` and rust-postgres `binary_copy`. A string for a non-text column is read by the type's
+  text reader and written in binary; a type without a binary codec is `error.NotBinary`. New
+  `map.encodeAs(gpa, reg, x, type_oid)` (one value as `bindFor` would send it, as a `map.Param`).
+  Checked live: the interop's new step copy writes 300 rows of twelve types, reads them back and
+  compares them and the server's text of them (2700 checks, 0 differ).
 - **2026-12-03** — **Performance and Behaviour change:** `scan`/`scanValues` against pgx v5.11.0
   `pgtype` (new `tools/bench.zig`, `zig build bench-pgtypes`): 5.03× slower over integer columns
   and 2.09× over timestamps before, 0.87–0.95× after; the card reads ref 0.21–0.95×. `column`

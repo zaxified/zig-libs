@@ -68,6 +68,8 @@ pub const Registry = @import("registry.zig").Registry;
 
 /// L2: rows into structs, Zig values into parameters (`map.zig`).
 pub const map = @import("map.zig");
+/// Binary COPY rows over `pg.conn.CopyIn` / `CopyOut` (`BinaryWriter`, `BinaryReader`).
+pub const copy = @import("copy.zig");
 pub const scan = map.scan;
 pub const as = map.as;
 pub const bind = map.bind;
@@ -91,6 +93,7 @@ test {
     _ = extension;
     _ = @import("registry.zig");
     _ = map;
+    _ = copy;
     _ = value;
     _ = replay;
     _ = @import("fuzz_test.zig");
