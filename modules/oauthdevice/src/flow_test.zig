@@ -130,7 +130,7 @@ const pending = "{\"error\":\"authorization_pending\"}";
 const granted = "{\"access_token\":\"tok-123\",\"token_type\":\"Bearer\",\"expires_in\":3600}";
 
 const Out = struct { provider: *Provider, clock: *Clock, prompter: *Prompter, diag: *od.Diagnostic };
-const RunOptions = struct { secret: ?[]const u8 = null, scope: ?[]const u8 = "db openid", issuer: []const u8 = iss, allow_http: bool = false, decline: bool = false, gpa: std.mem.Allocator = testing.allocator };
+const RunOptions = struct { secret: ?[]const u8 = null, scope: ?[]const u8 = "db openid", issuer: []const u8 = iss, allow_http: bool = false, decline: bool = false, gpa: std.mem.Allocator = testing.allocator, discovery_uri: []const u8 = disc_url };
 
 fn run(steps: []const Step, opts_in: RunOptions, out: Out) od.Error![]u8 {
     out.provider.* = .{ .steps = steps };
@@ -139,7 +139,7 @@ fn run(steps: []const Step, opts_in: RunOptions, out: Out) od.Error![]u8 {
     defer c.deinit();
     return od.token(&c, opts_in.gpa, .{
         .issuer = opts_in.issuer,
-        .discovery_uri = disc_url,
+        .discovery_uri = opts_in.discovery_uri,
         .client_id = "cid",
         .client_secret = opts_in.secret,
         .scope = opts_in.scope,
@@ -475,6 +475,18 @@ test "answers: status, content type, size, and JSON as libpq reads it" {
         defer x.deinit();
         try testing.expectError(error.IssuerMismatch, run(&.{.{ .method = .get, .url = disc_url, .content_type = ct, .body = "{\"issuer\":\"a\",\"token_endpoint\":\"b\"}" }}, .{}, x.out()));
     }
+    // An unknown string value with escapes is skipped whole, last field or
+    // not, at the top level and nested (review 2026-12-03: its rest was read
+    // as the next key, and as the last field it underflowed the depth).
+    for ([_][]const u8{
+        "{\"x\":\"a\\nb\",\"issuer\":\"a\",\"token_endpoint\":\"b\"}",
+        "{\"issuer\":\"a\",\"token_endpoint\":\"b\",\"x\":\"a\\/b\\u00e9\"}",
+        "{\"issuer\":\"a\",\"x\":{\"k\\\"\":[\"\\t\"]},\"token_endpoint\":\"b\"}",
+    }) |body| {
+        var e: Ctx = .{};
+        defer e.deinit();
+        try testing.expectError(error.IssuerMismatch, run(&.{.{ .method = .get, .url = disc_url, .body = body }}, .{}, e.out()));
+    }
     // Sixteen deep is still read.
     var x: Ctx = .{};
     defer x.deinit();
@@ -509,4 +521,99 @@ test "the prompt declined ends the flow; the default text is libpq's" {
     var w: std.Io.Writer = .fixed(&buf);
     try (od.Prompt{ .verification_uri = "https://v", .user_code = "ABC", .verification_uri_complete = null, .expires_in = 1 }).write(&w);
     try testing.expectEqualStrings("Visit https://v and enter the code: ABC\n", w.buffered());
+}
+
+test "review 2026-12-03: the discovery URI must be HTTPS too, as libpq's every request" {
+    {
+        var x: Ctx = .{};
+        defer x.deinit();
+        // refused before any request: the provider has no step to answer
+        try testing.expectError(error.InsecureEndpoint, run(&.{}, .{ .discovery_uri = "http://issuer.example/.well-known/openid-configuration" }, x.out()));
+        try testing.expectEqualStrings("cannot run OAuth device authorization: discovery URI \"http://issuer.example/.well-known/openid-configuration\" must use HTTPS", x.d.message());
+        try testing.expectEqual(@as(usize, 0), x.p.at);
+    }
+    // allow_http lets it through
+    var x: Ctx = .{};
+    defer x.deinit();
+    const tok = try run(&.{
+        .{ .method = .get, .url = "http://issuer.example/.well-known/openid-configuration", .body = discovery_ok },
+        .{ .method = .post, .url = "https://issuer.example/device", .body = device_ok },
+        .{ .method = .post, .url = "https://issuer.example/token", .body = granted },
+    }, .{ .allow_http = true, .discovery_uri = "http://issuer.example/.well-known/openid-configuration" }, x.out());
+    testing.allocator.free(tok);
+}
+
+/// Counts the bytes live through `testing.allocator` and their peak.
+const Peak = struct {
+    var live: usize = 0;
+    var peak: usize = 0;
+    fn allocator() std.mem.Allocator {
+        return .{ .ptr = undefined, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn note(old: usize, new: usize) void {
+        live = live - old + new;
+        peak = @max(peak, live);
+    }
+    fn alloc(_: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const p = testing.allocator.rawAlloc(len, al, ra) orelse return null;
+        note(0, len);
+        return p;
+    }
+    fn resize(_: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) bool {
+        if (!testing.allocator.rawResize(m, al, n, ra)) return false;
+        note(m.len, n);
+        return true;
+    }
+    fn remap(_: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const p = testing.allocator.rawRemap(m, al, n, ra) orelse return null;
+        note(m.len, n);
+        return p;
+    }
+    fn free(_: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
+        testing.allocator.rawFree(m, al, ra);
+        note(m.len, 0);
+    }
+};
+
+test "review 2026-12-03: polling holds one answer at a time, not one per poll" {
+    const pad: [100_000]u8 = @splat('x');
+    const big_pending = "{\"error\":\"authorization_pending\",\"pad\":\"" ++ pad ++ "\"}";
+    const tp = "https://issuer.example/token";
+    var x: Ctx = .{};
+    defer x.deinit();
+    Peak.live = 0;
+    Peak.peak = 0;
+    const tok = try run(&.{
+        .{ .method = .get, .url = disc_url, .body = discovery_ok },
+        .{ .method = .post, .url = "https://issuer.example/device", .body = device_ok },
+        .{ .method = .post, .url = tp, .status = 400, .body = big_pending },
+        .{ .method = .post, .url = tp, .status = 400, .body = big_pending },
+        .{ .method = .post, .url = tp, .status = 400, .body = big_pending },
+        .{ .method = .post, .url = tp, .status = 400, .body = big_pending },
+        .{ .method = .post, .url = tp, .status = 400, .body = big_pending },
+        .{ .method = .post, .url = tp, .body = granted },
+    }, .{ .gpa = Peak.allocator() }, x.out());
+    defer Peak.allocator().free(tok);
+    try testing.expectEqualStrings("tok-123", tok);
+    // five answers of 100 kB kept would pass 500 kB; one at a time (the
+    // arena keeps its capacity, growth included) stays under
+    try testing.expect(Peak.peak < 450_000);
+}
+
+fn flowUnder(gpa: std.mem.Allocator) !void {
+    var x: Ctx = .{};
+    defer x.deinit();
+    const tok = try run(&.{
+        // an unknown value nested 12 deep: the scanner's nesting stack grows
+        // (a second byte past 8 levels) while the value is skipped
+        .{ .method = .get, .url = disc_url, .body = "{\"deep\":[[[[[[[[[[[[1]]]]]]]]]]]]," ++ discovery_ok[1..] },
+        .{ .method = .post, .url = "https://issuer.example/device", .body = device_ok },
+        .{ .method = .post, .url = "https://issuer.example/token", .status = 400, .body = pending },
+        .{ .method = .post, .url = "https://issuer.example/token", .body = granted },
+    }, .{ .gpa = gpa }, x.out());
+    gpa.free(tok);
+}
+
+test "review 2026-12-03: a failed allocation is OutOfMemory at every step, never a JSON refusal" {
+    try testing.checkAllAllocationFailures(testing.allocator, flowUnder, .{});
 }

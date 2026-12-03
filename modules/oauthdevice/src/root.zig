@@ -132,7 +132,14 @@ pub fn token(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic)
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Discovery.
+    // Discovery. libpq restricts every request to https (curl's protocol
+    // list), this one included: a plain-http discovery document would let
+    // whoever is on the path pick the endpoints that receive the device
+    // code and the client secret.
+    if (!opts.allow_http and !isHttps(opts.discovery_uri)) {
+        d.set("cannot run OAuth device authorization: discovery URI \"{s}\" must use HTTPS", .{opts.discovery_uri});
+        return error.InsecureEndpoint;
+    }
     const disc = try exchange(c, a, .get, opts.discovery_uri, null, null, d, "could not fetch OpenID discovery document");
     if (disc.status != 200) {
         d.set("could not fetch OpenID discovery document: unexpected response code {d}", .{disc.status});
@@ -203,7 +210,15 @@ pub fn token(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic)
     // Polling, the user prompted after the first answer.
     const device_code = authz.get("device_code").?.string;
     var prompted = false;
+    // Each poll's request and answer live in an arena of their own, reset
+    // before the next poll: a provider that keeps answering
+    // `authorization_pending` (libpq has no deadline either) costs one
+    // answer's memory, not one per poll.
+    var poll_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer poll_arena.deinit();
+    const pa = poll_arena.allocator();
     while (true) {
+        _ = poll_arena.reset(.retain_capacity);
         var tp: [3]http.form.Pair = .{
             .{ .name = "device_code", .value = device_code },
             .{ .name = "grant_type", .value = "urn:ietf:params:oauth:grant-type:device_code" },
@@ -214,17 +229,17 @@ pub fn token(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic)
             tp[2] = .{ .name = "client_id", .value = opts.client_id };
             tn = 3;
         }
-        const res = try exchange(c, a, .post, token_ep, try http.form.encodeAlloc(a, tp[0..tn]), basic, d, "could not obtain access token");
+        const res = try exchange(c, pa, .post, token_ep, try http.form.encodeAlloc(pa, tp[0..tn]), basic, d, "could not obtain access token");
         var got: ?[]const u8 = null;
         var slow_down = false;
         if (res.status == 200) {
-            const tok = try parseJson(a, res, &.{
+            const tok = try parseJson(pa, res, &.{
                 .{ .name = "access_token", .kind = .string, .required = true },
                 .{ .name = "token_type", .kind = .string, .required = true },
             }, d, "could not parse access token response");
             got = tok.get("access_token").?.string;
         } else if (res.status == 400 or res.status == 401) {
-            const err = try parseJson(a, res, &.{
+            const err = try parseJson(pa, res, &.{
                 .{ .name = "error", .kind = .string, .required = true },
                 .{ .name = "error_description", .kind = .string },
             }, d, "could not parse token error response");
@@ -391,10 +406,19 @@ fn parseJson(a: Allocator, res: Response, comptime specs: []const Spec, d: *Diag
             return error.InvalidResponse;
         }
     }.f;
-    const first = sc.next() catch return bad(d, ctx, "the response is not JSON", .{});
+    // The scanner's errors: a failed allocation is the caller's
+    // `OutOfMemory`, anything else is not JSON (review 2026-12-03).
+    const notJson = struct {
+        fn f(dd: *Diagnostic, c: []const u8, e: anyerror) Error {
+            if (e == error.OutOfMemory) return error.OutOfMemory;
+            dd.set("{s}: the response is not JSON", .{c});
+            return error.InvalidResponse;
+        }
+    }.f;
+    const first = sc.next() catch |e| return notJson(d, ctx, e);
     if (first != .object_begin) return bad(d, ctx, "top-level element must be an object", .{});
     while (true) {
-        const key_tok = sc.nextAlloc(a, .alloc_always) catch return bad(d, ctx, "the response is not JSON", .{});
+        const key_tok = sc.nextAlloc(a, .alloc_always) catch |e| return notJson(d, ctx, e);
         const key = switch (key_tok) {
             .allocated_string => |k| k,
             .object_end => break,
@@ -402,19 +426,19 @@ fn parseJson(a: Allocator, res: Response, comptime specs: []const Spec, d: *Diag
         };
         const gop = try seen.getOrPut(a, key);
         if (gop.found_existing) return bad(d, ctx, "field \"{s}\" is duplicated", .{key});
-        const t = sc.peekNextTokenType() catch return bad(d, ctx, "the response is not JSON", .{});
+        const t = sc.peekNextTokenType() catch |e| return notJson(d, ctx, e);
         var known = false;
         inline for (specs, 0..) |spec, i| if (std.mem.eql(u8, spec.name, key)) {
             known = true;
             switch (spec.kind) {
                 .string => {
                     if (t != .string) return bad(d, ctx, "field \"{s}\" must be a string", .{key});
-                    const v = sc.nextAlloc(a, .alloc_always) catch return bad(d, ctx, "the response is not JSON", .{});
+                    const v = sc.nextAlloc(a, .alloc_always) catch |e| return notJson(d, ctx, e);
                     values[i] = .{ .string = v.allocated_string };
                 },
                 .number => {
                     if (t != .number) return bad(d, ctx, "field \"{s}\" must be a number", .{key});
-                    const v = sc.nextAlloc(a, .alloc_always) catch return bad(d, ctx, "the response is not JSON", .{});
+                    const v = sc.nextAlloc(a, .alloc_always) catch |e| return notJson(d, ctx, e);
                     values[i] = .{ .number = std.fmt.parseFloat(f64, v.allocated_number) catch return bad(d, ctx, "field \"{s}\" must be a number", .{key}) };
                 },
                 .strings => {
@@ -422,7 +446,7 @@ fn parseJson(a: Allocator, res: Response, comptime specs: []const Spec, d: *Diag
                     _ = sc.next() catch unreachable;
                     var list: std.ArrayList([]const u8) = .empty;
                     while (true) {
-                        const el = sc.nextAlloc(a, .alloc_always) catch return bad(d, ctx, "the response is not JSON", .{});
+                        const el = sc.nextAlloc(a, .alloc_always) catch |e| return notJson(d, ctx, e);
                         switch (el) {
                             .array_end => break,
                             .allocated_string => |s| try list.append(a, s),
@@ -435,7 +459,7 @@ fn parseJson(a: Allocator, res: Response, comptime specs: []const Spec, d: *Diag
         };
         if (!known) try skipValue(&sc, d, ctx);
     }
-    const end = sc.next() catch return bad(d, ctx, "the response is not JSON", .{});
+    const end = sc.next() catch |e| return notJson(d, ctx, e);
     if (end != .end_of_document) return bad(d, ctx, "the response is not JSON", .{});
     inline for (specs, 0..) |s, i| if (s.required and values[i] == null) return bad(d, ctx, "field \"{s}\" is missing", .{s.name});
     return .{ .specs = specs, .values = values };
@@ -467,7 +491,8 @@ fn checkContentType(ct: ?[]const u8, d: *Diagnostic, ctx: []const u8) Error!void
 fn skipValue(sc: *std.json.Scanner, d: *Diagnostic, ctx: []const u8) Error!void {
     var depth: usize = 0;
     while (true) {
-        const t = sc.next() catch {
+        const t = sc.next() catch |e| {
+            if (e == error.OutOfMemory) return error.OutOfMemory;
             d.set("{s}: the response is not JSON", .{ctx});
             return error.InvalidResponse;
         };
@@ -484,6 +509,10 @@ fn skipValue(sc: *std.json.Scanner, d: *Diagnostic, ctx: []const u8) Error!void 
                 d.set("{s}: the response is not JSON", .{ctx});
                 return error.InvalidResponse;
             },
+            // A string with escapes comes in parts; only its last part
+            // (`.string`) ends it. Read as the value's end, the rest of the
+            // string became the next key (review 2026-12-03).
+            .partial_string, .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4, .partial_number => continue,
             else => {},
         }
         if (depth == 0) return;
@@ -519,4 +548,5 @@ test "clampCeil and clampFloor: libpq's interval and expires_in bounds" {
 
 test {
     _ = @import("flow_test.zig");
+    _ = @import("fuzz_test.zig");
 }
