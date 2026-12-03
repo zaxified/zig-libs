@@ -915,16 +915,33 @@ test "baseBackup: a refusal at the start or in the COPY is ServerError, a malfor
     }
     // Malformed: start or tablespaces of another shape; a stream message
     // the format does not have.
+    // Each wrong part inside an otherwise whole reply (a COPY and the end
+    // follow), so that only the part's own check can refuse it.
+    const rest = try cat(a, &.{ copy_out, "d\x00\x00\x00\x0cnb.tar\x00\x00", copy_done, try rs(a, &pos_cols, &.{&.{ "0/2000100", "1" }}), "C\x00\x00\x00\x10BASE_BACKUP\x00" });
     const shapes = [_][]const u8{
-        try ok(a, try cat(a, &.{ try rs(a, pos_cols[0..1], &.{&.{"0/1"}}), "C\x00\x00\x00\x10BASE_BACKUP\x00" })),
-        try ok(a, try cat(a, &.{ try rs(a, &pos_cols, &.{&.{ "nope", "1" }}), "C\x00\x00\x00\x10BASE_BACKUP\x00" })),
-        try ok(a, try cat(a, &.{ try rs(a, &pos_cols, &.{}), "C\x00\x00\x00\x10BASE_BACKUP\x00" })),
-        try ok(a, try cat(a, &.{ try rs(a, &pos_cols, &.{ &.{ "0/1", "1" }, &.{ "0/2", "1" } }), "C\x00\x00\x00\x10BASE_BACKUP\x00" })),
-        try ok(a, try cat(a, &.{ start, try rs(a, ts_cols[0..2], &.{}), "C\x00\x00\x00\x10BASE_BACKUP\x00" })),
-        try ok(a, try cat(a, &.{ start, try rs(a, &ts_cols, &.{&.{ "x", null, null }}), "C\x00\x00\x00\x10BASE_BACKUP\x00" })),
-        try ok(a, try cat(a, &.{ start, try rs(a, &ts_cols, &.{&.{ null, null, "-1" }}), "C\x00\x00\x00\x10BASE_BACKUP\x00" })),
+        try ok(a, try cat(a, &.{ try rs(a, pos_cols[0..1], &.{&.{"0/1"}}), ts, rest })),
+        try ok(a, try cat(a, &.{ try rs(a, &(pos_cols ++ [_][]const u8{"extra"}), &.{&.{ "0/1", "1", "x" }}), ts, rest })),
+        try ok(a, try cat(a, &.{ try rs(a, &pos_cols, &.{&.{ "nope", "1" }}), ts, rest })),
+        try ok(a, try cat(a, &.{ try rs(a, &pos_cols, &.{}), ts, rest })),
+        try ok(a, try cat(a, &.{ try rs(a, &pos_cols, &.{ &.{ "0/1", "1" }, &.{ "0/2", "1" } }), ts, rest })),
+        try ok(a, try cat(a, &.{ start, try rs(a, ts_cols[0..2], &.{&.{ null, null }}), rest })),
+        try ok(a, try cat(a, &.{ start, try rs(a, &ts_cols, &.{&.{ "x", null, null }}), rest })),
+        try ok(a, try cat(a, &.{ start, try rs(a, &ts_cols, &.{&.{ null, null, "-1" }}), rest })),
         try ok(a, try cat(a, &.{ start, ts, "C\x00\x00\x00\x10BASE_BACKUP\x00" })),
     };
+    // The whole reply itself is taken.
+    {
+        var rig: Rig = .{};
+        try rig.open(&.{ try ok(a, try cat(a, &.{ start, ts, rest })), next_ok });
+        defer rig.close();
+        {
+            var b = try commands.baseBackup(rig.c, .{});
+            defer b.deinit();
+            try testing.expectEqualStrings("b.tar", (try b.next()).?.archive.name);
+            try testing.expectEqual(@as(?commands.BackupMessage, null), try b.next());
+        }
+        _ = try commands.identifySystem(rig.c);
+    }
     for (shapes) |r| {
         var rig: Rig = .{};
         try rig.open(&.{ r, next_ok });
