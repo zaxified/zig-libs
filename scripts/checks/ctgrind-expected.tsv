@@ -1971,7 +1971,8 @@ voprf	ReleaseFast	p521-keygen	1	3	ebb70cdbaf06f4ea	517083316574f2e7
 # NUL/CR/LF verdict per call (auth.zig).
 # 2026-12-03: the PLAIN message is sasl's (sasl.plain): 6 -> 3, the merged
 # NUL/CR/LF verdict of plainResponse, sasl's NUL verdict, loginResponse's.
-smtp	ReleaseFast	auth	1	3	1c685d753c2c1755	58737f369d111669
+# 2026-12-03 — digest only (an auth.zig test case changed): re-measured, 3 in-file.
+smtp	ReleaseFast	auth	1	3	85ecb44b3b8c962c	58737f369d111669
 # mcp-http (2026-10-10) — sid: the 16 CSPRNG bytes of an Mcp-Session-Id
 # through sidhex.encode (what Sessions.create runs). FIX: it used std.fmt
 # "{x}", a digit table indexed by the secret nibble. 0.
@@ -2688,3 +2689,17 @@ hashdigest	ReleaseFast	blake2b	1	0	0e1e86fe2e2d2033	374fd3c007d2890b
 # 2026-12-02 — digest only (SASLprep, PLUS, P2.7/P2.8): re-measured, 0 in-file (witness only).
 pg	ReleaseFast	scram	1	0	20b9300d38ea4294	6d23ac5df42b182f
 pg	ReleaseFast	md5	1	0	0d23d6ea466a4f2e	b8e85b22920de75e
+
+# sasl (2026-12-03) — client: SCRAM-SHA-1/256/512 with the password tainted
+# (PBKDF2, the keys, the proof declassified where it goes on the wire, the
+# server-signature verdict declassified before its branch) + StoredCredentials
+# derive/format; server: StoredKey/ServerKey tainted, a genuine and a forged
+# proof (the verdict declassified); saslprep: an ASCII password through
+# .stored/.query/.postgresql; all three in-file 0. simple: 4 = one validity
+# verdict per check (checkNoNul via plain.response and login.Client.init,
+# checkToken via oauthbearer/xoauth2 initialResponse) — a refusal is the
+# call's public answer.
+sasl	ReleaseFast	client	1	0	bc1ee0c6469e97b2	8496c0ee6df4985c
+sasl	ReleaseFast	server	1	0	bc1ee0c6469e97b2	ef681c403a97608d
+sasl	ReleaseFast	saslprep	1	0	08aeb699e725d2db	a33c5b8cad281c63
+sasl	ReleaseFast	simple	1	4	35ec0019ab13cc7f	da4228b64b7b2ad1

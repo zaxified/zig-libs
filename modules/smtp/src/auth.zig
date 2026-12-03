@@ -399,9 +399,9 @@ test "SCRAM-SHA-256: a wrong or missing server signature fails" {
 test "SCRAM-SHA-256: server-first is validated before any key is derived" {
     var buf: [256]u8 = undefined;
     const cases = [_]struct { sf: []const u8, err: AuthError }{
-        // nonce that does not extend ours, and one that merely equals ours
+        // a nonce that does not start with ours, one shorter than ours
         .{ .sf = "r=XXXXXXXXXXXXXXXXXXXXserver,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", .err = error.UnexpectedChallenge },
-        .{ .sf = "r=rOprNGfwEbeRWgbNEkqO,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", .err = error.UnexpectedChallenge },
+        .{ .sf = "r=rOprNGfwEbeRWgbNEk,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", .err = error.UnexpectedChallenge },
         // a mandatory extension; missing / reordered attributes
         .{ .sf = "m=ext,r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096", .err = error.UnexpectedChallenge },
         .{ .sf = "r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==", .err = error.MalformedChallenge },

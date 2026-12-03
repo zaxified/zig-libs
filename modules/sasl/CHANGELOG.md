@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-03** — Fix: `oauthbearer.parse` panicked (out-of-bounds slice) on a client message too short to hold its `\x01` separators, such as `n,,\x01`; it is now `error.MalformedMessage`. Found by the new fuzz driver (`src/fuzz_test.zig`, `SASL_FUZZ`); ctgrind rows `client`, `server`, `saslprep`, `simple` recorded (`src/ctgrind_harness.zig`).
+- **2026-12-03** — **BEHAVIOURAL:** the SCRAM client takes a server-first whose nonce is its own with nothing added (RFC 5802 §7: `s-nonce` is optional; xdg-go/scram and libpq take it), found by the new differential oracle against xdg-go/scram v1.4.0 (`tools/interop.zig`, `tools/go_oracle/`).
 - **2026-12-03** — New module: SASL mechanisms for any protocol, client and server,
   raw messages and no I/O — SCRAM-SHA-1/-256/-512 and -PLUS (tls-server-end-point,
   tls-exporter, tls-unique), RFC 5803 stored credentials, SASLprep (RFC 4013 and

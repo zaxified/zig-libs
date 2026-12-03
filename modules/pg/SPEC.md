@@ -178,7 +178,7 @@ ReadyForQuery. It is fed decoded messages and writes its answers to the caller's
   client (since 2026-12-03; the messages, key derivation and binding data are `sasl.scram`'s):
   - the nonce comes from `std.Io.randomSecure`;
   - the user name is empty, as libpq sends it (PostgreSQL takes the startup user);
-  - the server's nonce must extend ours;
+  - the server's nonce must start with ours (an empty server part is taken, as libpq takes it);
   - the salt must decode;
   - unknown mandatory extensions are refused, and any attribute after the defined ones (libpq's
     "garbage at end");

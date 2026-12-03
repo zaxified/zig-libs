@@ -285,6 +285,8 @@ declare -A TARGETS=(
     [tlsclient]="kex cv"
     # ── 2026-11-30: pg (the password: SCRAM-SHA-256 keys and proof, MD5) ──
     [pg]="scram md5"
+    # ── 2026-12-03: sasl (SCRAM both sides, SASLprep, the one-message mechanisms) ──
+    [sasl]="client server saslprep simple"
     # ── 2026-10-10: ct-wave: DTLS 1.3 PSK, key schedule, record keys ──
     [dtls]="hs app ku hs12 app12"
     # ── 2026-10-21: TLS 1.3 server first flight, record keys, ticket key ──
@@ -426,6 +428,7 @@ declare -A MODES=(
     [noise]="ReleaseFast"
     [tlsclient]="ReleaseFast"
     [pg]="ReleaseFast"
+    [sasl]="ReleaseFast"
     [dtls]="ReleaseFast"
     [tlsserver]="ReleaseFast"
     [quic-crypto]="ReleaseFast"
@@ -509,6 +512,13 @@ declare -A PATTERN=(
     # and MD5; their contexts are pg's property for those bytes.
     [pg/scram]='scram[.]zig|pbkdf2[.]zig|hmac[.]zig|sha2[.]zig|timing_safe[.]zig'
     [pg/md5]='startup[.]zig|md5[.]zig'
+    # sasl: the password and the stored keys go through sasl's own files and
+    # std's PBKDF2/HMAC/SHA; the credentials of the simple mechanisms
+    # through simple.zig/oauth.zig (one validity verdict per check).
+    [sasl/client]='scram[.]zig|pbkdf2[.]zig|hmac[.]zig|sha1[.]zig|sha2[.]zig|timing_safe[.]zig|b64ct[.]zig|base64[.]zig'
+    [sasl/server]='scram[.]zig|hmac[.]zig|sha2[.]zig|timing_safe[.]zig|base64[.]zig'
+    [sasl/saslprep]='saslprep[.]zig|unitext'
+    [sasl/simple]='simple[.]zig|oauth[.]zig'
     [oscore/protect]='root[.]zig|aes_ccm[.]zig|aes[.]zig|aes_gcm[.]zig|modes[.]zig'
     [oscore/unprotect]='root[.]zig|aes_ccm[.]zig|aes[.]zig|aes_gcm[.]zig|modes[.]zig'
     [ssh/dh]='transport[.]zig|montint[.]zig|limbs[.]zig'
@@ -1263,6 +1273,10 @@ declare -A LABEL=(
     [mqtt/encode]='mqtt encode CONNECT/AUTH (password+auth data)'
     [pg/scram]='pg SCRAM-SHA-256 proof + server signature check (password tainted)'
     [pg/md5]='pg MD5 password response (password tainted)'
+    [sasl/client]='sasl SCRAM client, SHA-1/256/512, + stored credentials (password tainted)'
+    [sasl/server]='sasl SCRAM server proof check + signature (stored keys tainted)'
+    [sasl/saslprep]='sasl SASLprep of an ASCII password, 3 profiles (password tainted)'
+    [sasl/simple]='sasl PLAIN/LOGIN/OAUTHBEARER/XOAUTH2 (password/token tainted)'
     [mqtt/decode]='mqtt decode CONNECT/AUTH (credential bytes tainted)'
     [mqtt/pwverify]='mqtt acl.Passwords.verify (password tainted)'
     [noise/hs]='noise XXpsk3 handshake (statics+ephemerals+psk tainted)'

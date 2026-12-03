@@ -151,8 +151,10 @@ pub const Error = error{
     MalformedMessage,
     /// A mandatory extension (`m=`) this implementation does not know.
     ExtensionsNotSupported,
-    /// Client: the server's nonce does not extend the client's, or is not
-    /// longer. Server: the client-final's nonce is not this exchange's.
+    /// Client: the server's nonce does not start with the client's (RFC 5802
+    /// §7 `nonce = "r=" c-nonce [s-nonce]`: the server's part may be empty,
+    /// as xdg-go/scram and libpq accept). Server: the client-final's nonce
+    /// is not this exchange's.
     NonceMismatch,
     /// The server's iteration count lies outside `Limits`.
     IterationCountRefused,
@@ -360,7 +362,7 @@ pub const Client = struct {
         try checkExtensions(&it, limits.extensions);
 
         const ours = c.clientNonce();
-        if (nonce.len <= ours.len or !std.mem.startsWith(u8, nonce, ours)) return error.NonceMismatch;
+        if (!std.mem.startsWith(u8, nonce, ours)) return error.NonceMismatch;
         for (nonce) |ch| if (!printable(ch)) return error.MalformedMessage;
 
         var salt_buf: [max_salt_len]u8 = undefined;

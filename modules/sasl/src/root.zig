@@ -142,4 +142,5 @@ test {
     _ = saslprep;
     _ = simple;
     _ = oauth;
+    _ = @import("fuzz_test.zig");
 }

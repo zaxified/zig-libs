@@ -236,6 +236,15 @@ test "the client nonce: printable ASCII without a comma (RFC 5802 §5.1), at mos
     _ = try Client.init(.{ .nonce = n });
 }
 
+test "client: a server nonce with no part of the server's is taken (RFC 5802 s-nonce is optional)" {
+    // xdg-go/scram and libpq accept it too; the client's own nonce is still fresh.
+    var buf: [512]u8 = undefined;
+    var c = try Client.init(.{ .user = "user", .nonce = rfc7677.nonce });
+    defer c.deinit();
+    const fin = try c.clientFinal("r=" ++ rfc7677.nonce ++ ",s=c2FsdA==,i=4096", "pencil", .{}, &buf);
+    try testing.expect(std.mem.startsWith(u8, fin, "c=biws,r=" ++ rfc7677.nonce ++ ",p="));
+}
+
 test "client: a hostile or malformed server-first is refused before any key work" {
     var buf: [512]u8 = undefined;
     const v = rfc7677;
@@ -243,8 +252,7 @@ test "client: a hostile or malformed server-first is refused before any key work
     for ([_]Case{
         .{ .msg = "garbage", .err = error.MalformedMessage },
         .{ .msg = "m=x,r=rOprNGfwEbeRWgbNEkqOx,s=c2FsdA==,i=4096", .err = error.ExtensionsNotSupported },
-        // The server's nonce must extend ours and be longer.
-        .{ .msg = "r=rOprNGfwEbeRWgbNEkqO,s=c2FsdA==,i=4096", .err = error.NonceMismatch },
+        // The server's nonce must start with ours.
         .{ .msg = "r=XOprNGfwEbeRWgbNEkqOx,s=c2FsdA==,i=4096", .err = error.NonceMismatch },
         .{ .msg = "r=rOpr,s=c2FsdA==,i=4096", .err = error.NonceMismatch },
         .{ .msg = "r=rOprNGfwEbeRWgbNEkqO x,s=c2FsdA==,i=4096", .err = error.MalformedMessage },

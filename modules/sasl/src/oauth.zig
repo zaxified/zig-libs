@@ -113,7 +113,9 @@ pub const oauthbearer = struct {
         if (a.len != 0 and !std.mem.startsWith(u8, a, "a=")) return error.MalformedMessage;
         var r: Initial = .{ .authzid = if (a.len == 0) "" else a[2..], .token = null };
         const rest = msg[c2 + 1 ..];
-        if (!std.mem.startsWith(u8, rest, kvsep) or !std.mem.endsWith(u8, rest, kvsep ++ kvsep)) return error.MalformedMessage;
+        // `\x01` … `\x01\x01`: at least three, the opening one not shared
+        // with the closing pair.
+        if (rest.len < 3 or !std.mem.startsWith(u8, rest, kvsep) or !std.mem.endsWith(u8, rest, kvsep ++ kvsep)) return error.MalformedMessage;
         var have_auth = false;
         var it = std.mem.splitScalar(u8, rest[1 .. rest.len - 2], kvsep[0]);
         while (it.next()) |kv| {
@@ -304,6 +306,13 @@ test "OAUTHBEARER: forged separators and bad tokens are refused" {
         try testing.expectError(error.InvalidCredential, written(&buf, .{ .token = bad }));
     try testing.expectError(error.InvalidCredential, written(&buf, .{ .authzid = "u\x01", .token = "t" }));
     try testing.expectError(error.InvalidCredential, written(&buf, .{ .host = "h\x01auth=x", .token = "t" }));
+}
+
+test "OAUTHBEARER: a message too short to hold its separators is malformed, not a panic" {
+    // Found by the fuzz driver (sasl-text): "\x01\x01" both starts with the
+    // opening separator and ends with the closing pair.
+    for ([_][]const u8{ "n,,\x01\x01", "n,,\x01", "n,,", "y,a=u,\x01\x01", "n,,\x01\x01\x01" }) |m|
+        try testing.expectError(error.MalformedMessage, oauthbearer.parse(m));
 }
 
 test "OAUTHBEARER: the server reads what the client writes" {
