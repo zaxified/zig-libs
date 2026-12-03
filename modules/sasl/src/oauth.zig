@@ -430,3 +430,30 @@ test "XOAUTH2: Google's form both ways; forged fields refused" {
     for ([_][]const u8{ "user=u\x01auth=Bearer \x01\x01", "user=u\x01auth=t\x01\x01", "u\x01auth=Bearer t\x01\x01" }) |bad|
         try testing.expectError(error.MalformedMessage, xoauth2.parse(bad));
 }
+
+test "tokens are VCHAR (0x21-0x7E); fields exclude only NUL and \\x01" {
+    var buf: [256]u8 = undefined;
+    var vchar: [0x7e - 0x21 + 1]u8 = undefined;
+    for (&vchar, 0x21..) |*c, i| c.* = @intCast(i);
+    const msg = try written(&buf, .{ .token = &vchar });
+    try testing.expectEqualStrings(&vchar, (try oauthbearer.parse(msg)).token.?);
+    // Other control bytes are fine in a user name, authzid or host (only \x00 and \x01 forge a separator).
+    _ = try written(&buf, .{ .authzid = "a\x02b", .host = "h\x1f", .token = "t" });
+    var w: Writer = .fixed(&buf);
+    try xoauth2.initialResponse(&w, "u\x02", "t");
+}
+
+test "OAUTHBEARER parse: GS2 header, separators, key alphabet and the Bearer scheme (RFC 7628 §3.1, RFC 6750 §2.1)" {
+    // y: the client supports binding but the server does not offer it (RFC 5801 §4): allowed.
+    try testing.expectEqualStrings("t", (try oauthbearer.parse("y,,\x01auth=Bearer t\x01\x01")).token.?);
+    for ([_][]const u8{
+        "nX,\x01auth=Bearer t\x01\x01", // the second byte of the header is a comma
+        "x,,\x01auth=Bearer t\x01\x01", // the flag is n, y or p=
+        "n,,Xauth=Bearer t\x01\x01", // the key-value part opens with \x01
+        "n,,\x01auth=Bearer tt\x01X", // and closes with \x01\x01
+        "n,,\x01a1=v\x01auth=Bearer t\x01\x01", // key = 1*ALPHA
+        "n,,\x01auth=Bear\x01\x01", // a value shorter than the scheme
+    }) |bad| try testing.expectError(error.MalformedMessage, oauthbearer.parse(bad));
+    // credentials = "Bearer" 1*SP b64token
+    try testing.expectEqualStrings("t", (try oauthbearer.parse("n,,\x01auth=Bearer   t\x01\x01")).token.?);
+}

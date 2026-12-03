@@ -207,3 +207,19 @@ test "EXTERNAL and ANONYMOUS" {
     for (0..256) |i| @memcpy(accents_over[2 * i ..][0..2], "\u{00e9}");
     try testing.expectError(error.MalformedMessage, anonymous.parse(&accents_over));
 }
+
+test "LOGIN, EXTERNAL and ANONYMOUS refuse what their mechanism cannot carry" {
+    // A NUL in the password, as in the user name.
+    try testing.expectError(error.InvalidCredential, login.Client.init("tim", "pa\x00ss"));
+    // EXTERNAL's authzid is UTF-8 (RFC 4422 App. A) without NUL.
+    try testing.expectError(error.MalformedMessage, external.parse("ad\xffmin"));
+    try testing.expectError(error.MalformedMessage, external.parse("ad\x00min"));
+    // An ANONYMOUS trace over 255 characters, with a NUL or not UTF-8 is refused when it is written, too (RFC 4505 §2).
+    var buf: [400]u8 = undefined;
+    const over: [256]u8 = @splat('x');
+    try testing.expectError(error.MalformedMessage, write(&buf, anonymous.response, .{@as([]const u8, &over)}));
+    try testing.expectError(error.MalformedMessage, write(&buf, anonymous.response, .{"a\x00b"}));
+    try testing.expectError(error.MalformedMessage, write(&buf, anonymous.response, .{"a\xffb"}));
+    try testing.expectError(error.MalformedMessage, anonymous.parse("a\x00b"));
+    try testing.expectError(error.MalformedMessage, anonymous.parse("a\xffb"));
+}

@@ -230,3 +230,15 @@ test "every allocation failure is reported, never a partial string, under every 
         }
     }
 }
+
+test "the prepared string is at most 1 MiB: exactly 1 MiB is taken, one more character is TooLarge" {
+    const a = testing.allocator;
+    const n = (1 << 20) / 2;
+    const s = try a.alloc(u8, 2 * (n + 1));
+    defer a.free(s);
+    for (0..n + 1) |i| @memcpy(s[2 * i ..][0..2], "\u{00e9}");
+    const ok = try prepare(a, s[0 .. 2 * n], .stored);
+    defer free(a, ok);
+    try testing.expectEqual(@as(usize, 1 << 20), ok.len);
+    try testing.expectError(error.TooLarge, prepare(a, s, .stored));
+}

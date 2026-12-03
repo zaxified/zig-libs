@@ -113,7 +113,8 @@ proof, the server signature until it is compared, PLAIN/LOGIN credentials, beare
   libpq take it). Salt: 1–256 bytes.
   Binding data: 1–64 bytes. The client-first-message-bare (the escaped user name, the
   nonce and their attribute names) 1 KiB, the GS2 header with the escaped authzid 512 bytes. A message over
-  4 KiB is malformed. All chosen by us, well above anything the field sends.
+  4 KiB is malformed (a client-first meets the two limits above first). All chosen by us, well above
+  anything the field sends.
 - A mandatory extension (`m=`) is refused (RFC 5802 §5.1). Optional extensions are
   ignored, or refused with `Limits.extensions = .refuse` (libpq's policy).
 - ANONYMOUS trace: 255 characters (RFC 4505 §2).

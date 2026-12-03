@@ -735,3 +735,290 @@ test "clientFinalWith: ClientKey and ServerKey in place of the password give the
         }
     }
 }
+
+// ── limits, state after a failure, message shapes (mutation audit 2026-12-03) ──
+// Expected values come from SPEC § "Limits and refusals", RFC 5802 §7 and the
+// declared contracts of the API, never from what the code returns.
+
+const filler: [5000]u8 = @splat('a');
+
+test "limits: the GS2 header is at most 512 bytes with the escaped authzid, on the client and on the server" {
+    var out: [2048]u8 = undefined;
+    // "n,a=" ++ authzid ++ "," is 512 bytes for a 507-character authzid.
+    const c = try Client.init(.{ .nonce = "n", .authzid = filler[0..507] });
+    try testing.expectEqual(@as(usize, 512 + "n=,r=n".len), (try c.clientFirst(&out)).len);
+    try testing.expectError(error.InvalidArgument, Client.init(.{ .nonce = "n", .authzid = filler[0..508] }));
+    var msg: [1200]u8 = undefined;
+    var s = try Server.init(.{ .nonce = "s" });
+    const who = try s.readClientFirst(try std.fmt.bufPrint(&msg, "n,a={s},n=u,r=x", .{filler[0..507]}));
+    try testing.expectEqual(@as(usize, 507), who.authzid.len);
+    for ([_]usize{ 508, 600 }) |n| {
+        var t = try Server.init(.{ .nonce = "s" });
+        try testing.expectError(error.MalformedMessage, t.readClientFirst(try std.fmt.bufPrint(&msg, "n,a={s},n=u,r=x", .{filler[0..n]})));
+    }
+}
+
+test "limits: the client-first-message-bare is at most 1 KiB, a nonce 128 characters, binding data 64 bytes, a salt 256 bytes" {
+    var msg: [1200]u8 = undefined;
+    // "n=u,r=x,x=" ++ padding: 1024 bytes are taken, 1025 are not.
+    for ([_]struct { pad: usize, ok: bool }{ .{ .pad = 1014, .ok = true }, .{ .pad = 1015, .ok = false } }) |case| {
+        var s = try Server.init(.{ .nonce = "s" });
+        const m = try std.fmt.bufPrint(&msg, "n,,n=u,r=x,x={s}", .{filler[0..case.pad]});
+        if (case.ok) _ = try s.readClientFirst(m) else try testing.expectError(error.MalformedMessage, s.readClientFirst(m));
+    }
+    // The client nonce 128 characters next to a server nonce of 128, 129 is malformed.
+    for ([_]struct { n: usize, ok: bool }{ .{ .n = 128, .ok = true }, .{ .n = 129, .ok = false } }) |case| {
+        var s = try Server.init(.{ .nonce = filler[0..128] });
+        const m = try std.fmt.bufPrint(&msg, "n,,n=u,r={s}", .{filler[0..case.n]});
+        if (case.ok) _ = try s.readClientFirst(m) else try testing.expectError(error.MalformedMessage, s.readClientFirst(m));
+    }
+    // Server.init: the server's nonce 1..128 characters, binding data 1..64 bytes.
+    _ = try Server.init(.{ .nonce = filler[0..128] });
+    try testing.expectError(error.InvalidArgument, Server.init(.{ .nonce = filler[0..129] }));
+    _ = try Server.init(.{ .nonce = "s", .channel_binding = .{ .type = .tls_exporter, .data = filler[0..64] } });
+    try testing.expectError(error.InvalidArgument, Server.init(.{ .nonce = "s", .channel_binding = .{ .type = .tls_exporter, .data = filler[0..65] } }));
+    // A salt: 1..256 bytes.
+    _ = try StoredCredentials.derive(.sha256, "pw", filler[0..256], 1);
+    try testing.expectError(error.InvalidArgument, StoredCredentials.derive(.sha256, "pw", filler[0..257], 1));
+}
+
+test "limits: a message of 4096 bytes is taken, 4097 is malformed (server-first, server-final, client-final)" {
+    const v = rfc7677;
+    var buf: [8192]u8 = undefined;
+    var m: [4200]u8 = undefined;
+    const Case = struct { total: usize, ok: bool };
+    const cases = [_]Case{ .{ .total = max_message_len, .ok = true }, .{ .total = max_message_len + 1, .ok = false } };
+    for (cases) |case| {
+        // server-first "r=n" ++ padding ++ ",s=c2FsdA==,i=4096"
+        const tail = ",s=c2FsdA==,i=4096";
+        const sf = try std.fmt.bufPrint(&m, "r=n{s}{s}", .{ filler[0 .. case.total - 3 - tail.len], tail });
+        var c = try Client.init(.{ .nonce = "n" });
+        if (case.ok) _ = try c.clientFinal(sf, "pw", .{}, &buf) else try testing.expectError(error.MalformedMessage, c.clientFinal(sf, "pw", .{}, &buf));
+    }
+    for (cases) |case| {
+        // server-final: the signature, then an ignored extension of any length
+        var c = try Client.init(.{ .user = "user", .nonce = v.nonce });
+        _ = try c.clientFinal(v.server_first, "pencil", .{}, &buf);
+        const sfin = try std.fmt.bufPrint(&m, "{s},x={s}", .{ v.server_final, filler[0 .. case.total - v.server_final.len - 3] });
+        if (case.ok) try c.verifyServerFinal(sfin) else try testing.expectError(error.MalformedMessage, c.verifyServerFinal(sfin));
+    }
+    const creds = try credsOf(v, "pencil");
+    const p_at = std.mem.lastIndexOf(u8, v.client_final, ",p=").?;
+    for (cases) |case| {
+        // client-final: an extension before the proof (the proof then fails: an outcome, not an error)
+        var s = try Server.init(.{ .nonce = v.server_nonce });
+        _ = try s.readClientFirst(v.client_first);
+        _ = try s.serverFirst(&creds, &buf);
+        const cf = try std.fmt.bufPrint(&m, "{s},x={s}{s}", .{ v.client_final[0..p_at], filler[0 .. case.total - v.client_final.len - 3], v.client_final[p_at..] });
+        try testing.expectEqual(case.total, cf.len);
+        var out: [64]u8 = undefined;
+        if (case.ok) {
+            const res = try s.serverFinal(cf, &out);
+            try testing.expectEqual(scram.ServerError.invalid_proof, res.failure.?);
+        } else try testing.expectError(error.MalformedMessage, s.serverFinal(cf, &out));
+    }
+}
+
+const max_message_len = scram.max_message_len;
+
+test "clientFirst: out of exactly the message's size is enough, one byte less is NoSpaceLeft and can be retried" {
+    const c = try Client.init(.{ .user = "user", .nonce = "nonce" });
+    const want = "n,,n=user,r=nonce";
+    var out: [64]u8 = undefined;
+    try testing.expectEqualStrings(want, try c.clientFirst(out[0..want.len]));
+    try testing.expectError(error.NoSpaceLeft, c.clientFirst(out[0 .. want.len - 1]));
+    try testing.expectEqualStrings(want, try c.clientFirst(&out));
+}
+
+test "serverFirst: a too small out ends the exchange; exactly enough is enough" {
+    const cr = try StoredCredentials.derive(.sha256, "pw", "saltsalt", 4096);
+    var big: [256]u8 = undefined;
+    var s = try Server.init(.{ .nonce = "S" });
+    _ = try s.readClientFirst("n,,n=u,r=x");
+    const full = try s.serverFirst(&cr, &big);
+    const n = full.len;
+    var s2 = try Server.init(.{ .nonce = "S" });
+    _ = try s2.readClientFirst("n,,n=u,r=x");
+    try testing.expectError(error.NoSpaceLeft, s2.serverFirst(&cr, big[0 .. n - 1]));
+    // From serverFirst the exchange is then over: a retry is InvalidState.
+    try testing.expectError(error.InvalidState, s2.serverFirst(&cr, &big));
+    var s3 = try Server.init(.{ .nonce = "S" });
+    _ = try s3.readClientFirst("n,,n=u,r=x");
+    try testing.expectEqual(n, (try s3.serverFirst(&cr, big[0..n])).len);
+}
+
+test "server: client-first shapes that are not RFC 5802's are malformed" {
+    for ([_][]const u8{
+        "nx,,n=u,r=x", // the flag is exactly n, y or p=<type>
+        "yz,,n=u,r=x",
+        "n,bxyz,n=u,r=x", // an authzid is a=<name>
+        "n,,n=u\x00v,r=x", // saslname has no NUL
+        "n,a=u\x00v,n=u,r=x",
+        "n,,n=u=2,r=x", // a truncated "=2C" / "=3D"
+        "n,,n=u=,r=x",
+        "n,,n=u=2D,r=x",
+    }) |m| {
+        var s = try Server.init(.{ .nonce = "s" });
+        try testing.expectError(error.MalformedMessage, s.readClientFirst(m));
+    }
+    // "=2C" and "=3D" at the very end of a name decode.
+    var s = try Server.init(.{ .nonce = "s" });
+    const who = try s.readClientFirst("n,a=x=3D,n=u=2C,r=x");
+    try testing.expectEqualStrings("u,", who.user);
+    try testing.expectEqualStrings("x=", who.authzid);
+}
+
+test "server: a hostile client-final — empty or short extension, a binding shorter than the header, a nonce with more" {
+    const v = rfc7677;
+    const creds = try credsOf(v, "pencil");
+    const proof = "p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+    const full_nonce = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0";
+    const Case = struct { msg: []const u8, failure: ?scram.ServerError = null, err: ?scram.Error = null };
+    for ([_]Case{
+        // An attribute is "<letter>=<value>": an empty or too short one is malformed.
+        .{ .msg = "c=biws," ++ full_nonce ++ ",zz," ++ proof, .err = error.MalformedMessage },
+        .{ .msg = "c=biws," ++ full_nonce ++ ",1=x," ++ proof, .err = error.MalformedMessage },
+        .{ .msg = "c=biws," ++ full_nonce ++ ",," ++ proof, .err = error.MalformedMessage },
+        // p= is the last attribute and comes once (RFC 5802 §7; PostgreSQL
+        // refuses anything else): a second one is not an extension.
+        .{ .msg = "c=biws," ++ full_nonce ++ ",p=AAAA," ++ proof, .err = error.MalformedMessage },
+        .{ .msg = "c=biws," ++ full_nonce ++ ",x=y,p=AAAA," ++ proof, .err = error.MalformedMessage },
+        // c= is "n" (one byte) where the header "n,," is three: no match.
+        .{ .msg = "c=bg==," ++ full_nonce ++ "," ++ proof, .failure = .channel_bindings_dont_match },
+        // The server's nonce is exact: more after it is not this exchange's.
+        .{ .msg = "c=biws," ++ full_nonce ++ "X," ++ proof, .failure = .other_error },
+    }) |case| {
+        var s = try Server.init(.{ .nonce = v.server_nonce });
+        _ = try s.readClientFirst(v.client_first);
+        var buf: [256]u8 = undefined;
+        _ = try s.serverFirst(&creds, &buf);
+        if (case.err) |e| {
+            try testing.expectError(e, s.serverFinal(case.msg, &buf));
+        } else {
+            const out = try s.serverFinal(case.msg, &buf);
+            try testing.expect(!out.authenticated);
+            try testing.expectEqual(case.failure.?, out.failure.?);
+        }
+    }
+    // An outcome that does not fit in out is NoSpaceLeft, and the exchange is over.
+    var s = try Server.init(.{ .nonce = v.server_nonce });
+    _ = try s.readClientFirst(v.client_first);
+    var buf: [256]u8 = undefined;
+    _ = try s.serverFirst(&creds, &buf);
+    try testing.expectError(error.NoSpaceLeft, s.serverFinal("c=biws," ++ full_nonce ++ ",p=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", buf[0..3]));
+    try testing.expectError(error.InvalidState, s.serverFinal(v.client_final, &buf));
+}
+
+test "client: server-first attributes are <letter>=<value>; a count has digits only; a salt is at most 256 bytes" {
+    var buf: [512]u8 = undefined;
+    const v = rfc7677;
+    const Case = struct { msg: []const u8, err: scram.Error };
+    for ([_]Case{
+        .{ .msg = "r=rOprNGfwEbeRWgbNEkqOx,s=c2FsdA==,i=4096,1=x", .err = error.MalformedMessage },
+        .{ .msg = "r=rOprNGfwEbeRWgbNEkqOx,s=c2FsdA==,i=4096,xy=1", .err = error.MalformedMessage },
+        .{ .msg = "r=rOprNGfwEbeRWgbNEkqOx,s=c2FsdA==,i=40/6", .err = error.MalformedMessage },
+        .{ .msg = "r=rOprNGfwEbeRWgbNEkqOx,s=c2FsdA==,i=40:6", .err = error.MalformedMessage },
+        .{ .msg = "r=rOprNGfwEbeRWgbNEkqOx,s=c2FsdA==,i=4096a", .err = error.MalformedMessage },
+    }) |case| {
+        var c = try Client.init(.{ .user = "user", .nonce = v.nonce });
+        try testing.expectError(case.err, c.clientFinal(case.msg, "pencil", .{}, &buf));
+    }
+    // 256 salt bytes are taken, 257 are not.
+    const raw: [257]u8 = @splat(7);
+    var salt_b64: [b64.Encoder.calcSize(257)]u8 = undefined;
+    var m: [800]u8 = undefined;
+    for ([_]struct { n: usize, ok: bool }{ .{ .n = 256, .ok = true }, .{ .n = 257, .ok = false } }) |case| {
+        const enc = b64.Encoder.encode(&salt_b64, raw[0..case.n]);
+        const sf = try std.fmt.bufPrint(&m, "r=rOprNGfwEbeRWgbNEkqOx,s={s},i=4096", .{enc});
+        var c = try Client.init(.{ .user = "user", .nonce = v.nonce });
+        if (case.ok) _ = try c.clientFinal(sf, "pencil", .{}, &buf) else try testing.expectError(error.MalformedMessage, c.clientFinal(sf, "pencil", .{}, &buf));
+    }
+}
+
+test "client: the server's e= is kept up to 64 bytes; a signature differing in its last byte is no signature" {
+    var buf: [256]u8 = undefined;
+    const v = rfc7677;
+    {
+        var c = try Client.init(.{ .user = "user", .nonce = v.nonce });
+        _ = try c.clientFinal(v.server_first, "pencil", .{}, &buf);
+        var m: [128]u8 = undefined;
+        const msg = try std.fmt.bufPrint(&m, "e={s}", .{filler[0..100]});
+        try testing.expectError(error.ServerRejected, c.verifyServerFinal(msg));
+        try testing.expectEqualStrings(filler[0..64], c.serverError());
+    }
+    // RFC 7677's v= with its last decoded byte changed.
+    var sig: [32]u8 = undefined;
+    try b64.Decoder.decode(&sig, v.server_final[2..]);
+    sig[31] ^= 1;
+    var enc: [44]u8 = undefined;
+    var m: [64]u8 = undefined;
+    const msg = try std.fmt.bufPrint(&m, "v={s}", .{b64.Encoder.encode(&enc, &sig)});
+    var c = try Client.init(.{ .user = "user", .nonce = v.nonce });
+    _ = try c.clientFinal(v.server_first, "pencil", .{}, &buf);
+    try testing.expectError(error.ServerSignatureMismatch, c.verifyServerFinal(msg));
+}
+
+test "stored credentials: fake keys are per user and per secret, stored and server keys differ; text needs room; a wiped key is zero" {
+    const a = StoredCredentials.fake(.sha256, "secret one", "ghost", 4096);
+    const a2 = StoredCredentials.fake(.sha256, "secret one", "ghost", 4096);
+    const b = StoredCredentials.fake(.sha256, "secret one", "other", 4096);
+    const c = StoredCredentials.fake(.sha256, "secret two", "ghost", 4096);
+    try testing.expectEqualSlices(u8, a.storedKey(), a2.storedKey());
+    try testing.expectEqualSlices(u8, a.serverKey(), a2.serverKey());
+    for ([_]StoredCredentials{ b, c }) |other| {
+        try testing.expect(!std.mem.eql(u8, a.storedKey(), other.storedKey()));
+        try testing.expect(!std.mem.eql(u8, a.serverKey(), other.serverKey()));
+        try testing.expect(!std.mem.eql(u8, a.salt(), other.salt()));
+    }
+    try testing.expect(!std.mem.eql(u8, a.storedKey(), a.serverKey()));
+
+    const creds = try credsOf(rfc7677, "pencil");
+    var text_buf: [StoredCredentials.max_text_len]u8 = undefined;
+    const text = try creds.format(&text_buf);
+    var small: [StoredCredentials.max_text_len]u8 = undefined;
+    try testing.expectEqualStrings(text, try creds.format(small[0..text.len]));
+    try testing.expectError(error.NoSpaceLeft, creds.format(small[0 .. text.len - 1]));
+
+    // A server key of another length than the hash's is malformed.
+    const head = "SCRAM-SHA-256$4096:W22ZaJ0SNY7soEsUEjb6gQ==$WG5d8oPm3OtcPnkdi4Uo7BkeZkBFzpcXkuLmtbsT4qY=:";
+    const key33: [33]u8 = @splat(5);
+    const key31: [31]u8 = @splat(5);
+    var enc: [b64.Encoder.calcSize(33)]u8 = undefined;
+    var m: [200]u8 = undefined;
+    try testing.expectError(error.MalformedMessage, StoredCredentials.parse(try std.fmt.bufPrint(&m, "{s}{s}", .{ head, b64.Encoder.encode(&enc, &key33) })));
+    try testing.expectError(error.MalformedMessage, StoredCredentials.parse(try std.fmt.bufPrint(&m, "{s}{s}", .{ head, b64.Encoder.encode(&enc, &key31) })));
+
+    var w = creds;
+    w.wipe();
+    try testing.expect(std.mem.allEqual(u8, &w.stored_key, 0));
+    try testing.expect(std.mem.allEqual(u8, &w.server_key, 0));
+}
+
+test "ServerError: RFC 5802 §7's e= values, and the mapping from this module's errors" {
+    const E = scram.ServerError;
+    for ([_]struct { e: E, text: []const u8 }{
+        .{ .e = .invalid_encoding, .text = "invalid-encoding" },
+        .{ .e = .extensions_not_supported, .text = "extensions-not-supported" },
+        .{ .e = .invalid_proof, .text = "invalid-proof" },
+        .{ .e = .channel_bindings_dont_match, .text = "channel-bindings-dont-match" },
+        .{ .e = .server_does_support_channel_binding, .text = "server-does-support-channel-binding" },
+        .{ .e = .channel_binding_not_supported, .text = "channel-binding-not-supported" },
+        .{ .e = .unsupported_channel_binding_type, .text = "unsupported-channel-binding-type" },
+        .{ .e = .unknown_user, .text = "unknown-user" },
+        .{ .e = .invalid_username_encoding, .text = "invalid-username-encoding" },
+        .{ .e = .no_resources, .text = "no-resources" },
+        .{ .e = .other_error, .text = "other-error" },
+    }) |row| try testing.expectEqualStrings(row.text, row.e.text());
+    try testing.expectEqual(E.extensions_not_supported, E.of(error.ExtensionsNotSupported));
+    try testing.expectEqual(E.channel_bindings_dont_match, E.of(error.ChannelBindingMismatch));
+    try testing.expectEqual(E.unsupported_channel_binding_type, E.of(error.UnsupportedChannelBindingType));
+    try testing.expectEqual(E.invalid_encoding, E.of(error.MalformedMessage));
+    try testing.expectEqual(E.other_error, E.of(error.InvalidState));
+}
+
+test "channel-binding type names are exact" {
+    try testing.expect(scram.CbType.fromName("tls-uniquex") == null);
+    try testing.expect(scram.CbType.fromName("tls-exporter-") == null);
+    try testing.expect(scram.CbType.fromName("tls-server-end-pointx") == null);
+    try testing.expect(scram.CbType.fromName("") == null);
+}

@@ -779,6 +779,8 @@ pub const Server = struct {
         // c=<cbind>,r=<nonce>[,extensions],p=<proof>
         const p_at = std.mem.lastIndexOf(u8, client_final, ",p=") orelse return error.MalformedMessage;
         const without_proof = client_final[0..p_at];
+        // A value holds no ',', so an earlier ",p=" is a second proof.
+        if (std.mem.indexOf(u8, without_proof, ",p=") != null) return error.MalformedMessage;
         const proof_b64 = client_final[p_at + 3 ..];
         var it = std.mem.splitScalar(u8, without_proof, ',');
         const cbind_b64 = try attr(it.next() orelse return error.MalformedMessage, 'c');
