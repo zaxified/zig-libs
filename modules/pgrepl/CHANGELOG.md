@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-03** — **BEHAVIOURAL (review, fuzz):** `Truncate.relation(i)` returns `?u32` (null past the list; it indexed out of range); flag bits the formats do not define are ignored instead of refused, and a keepalive's reply byte is a boolean, as the server's own subscriber and walreceiver read them; `Decoder.reset`; `pgoutput.Options.proto_version` is optional, null asking for the lowest version the options need (it was 4, which servers before 16 refuse); slot, plugin and option names over 63 bytes are refused (the server cuts them); option names go out in lower case. New deterministic fuzz driver (`src/fuzz_test.zig`, `PGREPL_FUZZ`) over the decoder, the stream messages and `Lsn`.
+
 - **2026-12-03** — New module: PostgreSQL streaming replication over `pg` — the replication
   commands (IDENTIFY_SYSTEM, CREATE/DROP/READ/ALTER_REPLICATION_SLOT, START_REPLICATION),
   XLogData, keepalive, standby status and hot standby feedback, and the pgoutput format

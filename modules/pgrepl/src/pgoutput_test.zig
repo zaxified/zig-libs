@@ -138,7 +138,8 @@ test "Truncate, Type, logical Message" {
     const tr = (try d.decode(b.u8_('T').int(u32, 2).u8_(3).int(u32, 10).int(u32, 11).get())).truncate;
     try testing.expect(tr.cascade and tr.restart_identity);
     try testing.expectEqual(@as(u32, 2), tr.nrelations);
-    try testing.expectEqual(@as(u32, 11), tr.relation(1));
+    try testing.expectEqual(@as(u32, 11), tr.relation(1).?);
+    try testing.expectEqual(@as(?u32, null), tr.relation(2));
     b = .{};
     const ty = (try d.decode(b.u8_('Y').int(u32, 70000).cstr("public").cstr("mood").get())).type;
     try testing.expectEqualStrings("mood", ty.name);
@@ -258,9 +259,21 @@ test "malformed: every message cut short or with bytes left over is refused, nev
     try testing.expectError(error.MalformedMessage, d.decode(b.u8_('D').int(u32, 1).u8_('N').int(i16, 0).get()));
     b = .{};
     try testing.expectError(error.MalformedMessage, d.decode(b.u8_('I').int(u32, 1).u8_('K').int(i16, 0).get()));
-    // Truncate flags beyond cascade/restart, a count larger than the message.
+    // Flag bits the format does not define are ignored (as the server's
+    // own subscriber does): Truncate, a column, a logical message, Stream Start.
     b = .{};
-    try testing.expectError(error.MalformedMessage, d.decode(b.u8_('T').int(u32, 0).u8_(4).get()));
+    const tr = (try d.decode(b.u8_('T').int(u32, 0).u8_(6).get())).truncate;
+    try testing.expect(!tr.cascade and tr.restart_identity);
+    b = .{};
+    const rel = (try d.decode(b.u8_('R').int(u32, 7).cstr("s").cstr("t").u8_('d').int(i16, 1).u8_(3).cstr("c").int(u32, 23).int(i32, -1).get())).relation;
+    var cols = rel.columns();
+    try testing.expect(cols.next().?.key);
+    b = .{};
+    try testing.expect((try d.decode(b.u8_('M').u8_(0x81).int(u64, 1).cstr("p").int(u32, 0).get())).message.transactional);
+    b = .{};
+    try testing.expect(!(try d.decode(b.u8_('S').int(u32, 9).u8_(2).get())).stream_start.first_segment);
+    d.reset();
+    // A count larger than the message.
     b = .{};
     try testing.expectError(error.MalformedMessage, d.decode(b.u8_('T').int(u32, 0x4000_0000).u8_(0).get()));
     // A value whose length runs past the message.

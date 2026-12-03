@@ -33,7 +33,7 @@ pub const Name = struct {
     }
 
     fn set(n: *Name, s: []const u8) error{UnexpectedResult}!void {
-        if (s.len > n.buf.len) return error.UnexpectedResult;
+        if (s.len > max_name_len) return error.UnexpectedResult;
         @memcpy(n.buf[0..s.len], s);
         n.len = @intCast(s.len);
     }
@@ -277,7 +277,8 @@ pub fn startText(buf: []u8, opts: StartOptions) error{InvalidArgument}![]const u
 
 /// `( name [value], ... )`, names as quoted identifiers, values as quoted
 /// strings; nothing written for no options. A quoted name keeps its case and
-/// the server compares option names in lower case, so they are written so.
+/// the server compares option names in lower case, so names are written in
+/// lower case (ASCII), as the server would fold them unquoted.
 const OptionList = struct {
     w: *std.Io.Writer,
     n: usize = 0,
@@ -289,7 +290,10 @@ const OptionList = struct {
 
     fn add(l: *OptionList, name: []const u8, value: ?[]const u8) error{InvalidArgument}!void {
         try l.sep();
-        try ident(l.w, name);
+        if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidArgument;
+        var lower: [max_name_len]u8 = undefined;
+        if (name.len > lower.len) return error.InvalidArgument;
+        try ident(l.w, std.ascii.lowerString(&lower, name));
         if (value) |v| {
             put(l.w, " ") catch return error.InvalidArgument;
             try literal(l.w, v);
@@ -305,9 +309,11 @@ fn put(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
     try w.writeAll(s);
 }
 
-/// `"…"` with `"` doubled.
+/// `"…"` with `"` doubled: a name of 1 to `max_name_len` bytes without NUL
+/// (the server would cut a longer one to 63 bytes, and two names that share
+/// their first 63 would be the same slot).
 fn ident(w: *std.Io.Writer, s: []const u8) error{InvalidArgument}!void {
-    if (s.len == 0 or std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidArgument;
+    if (s.len == 0 or s.len > max_name_len or std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidArgument;
     quoted(w, '"', s) catch return error.InvalidArgument;
 }
 
@@ -365,6 +371,16 @@ test "startText: logical with pgoutput options, physical with slot and timeline"
     try testing.expectError(error.InvalidArgument, startText(&buf, .{ .logical = .{ .slot = "a\x00b" } }));
     try testing.expectError(error.InvalidArgument, startText(&buf, .{ .logical = .{ .slot = "s", .plugin_options = &.{.{ .name = "x", .value = "\x00" }} } }));
     try testing.expectError(error.InvalidArgument, startText(buf[0..20], .{ .logical = .{ .slot = "slot" } }));
+    // Names are 1 to 63 bytes (the server cuts longer ones to 63); option
+    // names go out in lower case, as the server folds an unquoted one.
+    const n63: [63]u8 = @splat('s');
+    const n64: [64]u8 = @splat('s');
+    _ = try startText(&buf, .{ .logical = .{ .slot = &n63 } });
+    try testing.expectError(error.InvalidArgument, startText(&buf, .{ .logical = .{ .slot = &n64 } }));
+    try testing.expectError(error.InvalidArgument, startText(&buf, .{ .physical = .{ .slot = &n64, .start = .invalid } }));
+    try testing.expectEqualStrings(
+        \\START_REPLICATION SLOT "s" LOGICAL 0/0 ("proto_version" '1')
+    , try startText(&buf, .{ .logical = .{ .slot = "s", .plugin_options = &.{.{ .name = "Proto_Version", .value = "1" }} } }));
 }
 
 test "pgoutput.Options.list: versions gate streaming and two-phase" {

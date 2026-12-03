@@ -430,7 +430,7 @@ fn decodeStep(
                         var names: std.ArrayList([]const u8) = .empty;
                         defer names.deinit(gpa);
                         for (0..t.nrelations) |i| {
-                            const e = rels.get(t.relation(i)) orelse return error.UnknownRelation;
+                            const e = rels.get(t.relation(i) orelse return error.MalformedMessage) orelse return error.UnknownRelation;
                             try names.append(gpa, e.name);
                         }
                         std.mem.sort([]const u8, names.items, {}, lessThan);

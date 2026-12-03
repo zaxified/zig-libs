@@ -73,7 +73,7 @@ test "replay: every recorded message decodes, and says what the workload did" {
                 try testing.expect(t.cascade and t.restart_identity);
                 try testing.expectEqual(@as(u32, 2), t.nrelations);
                 var names: [2][]const u8 = undefined;
-                for (&names, 0..) |*nm, i| nm.* = rels.get(t.relation(i)).?.name;
+                for (&names, 0..) |*nm, i| nm.* = rels.get(t.relation(i).?).?.name;
                 std.mem.sort([]const u8, &names, {}, struct {
                     fn lt(_: void, a: []const u8, b: []const u8) bool {
                         return std.mem.order(u8, a, b) == .lt;

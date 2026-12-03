@@ -76,12 +76,15 @@ pub fn parse(msg: []const u8) Error!ServerMessage {
         },
         'k' => {
             if (msg.len != 18) return error.MalformedMessage;
-            if (msg[17] > 1) return error.MalformedMessage;
-            return .{ .keepalive = .{
-                .server_wal_end = .fromInt(be(u64, msg[1..9])),
-                .server_time = be(i64, msg[9..17]),
-                .reply_requested = msg[17] == 1,
-            } };
+            return .{
+                .keepalive = .{
+                    .server_wal_end = .fromInt(be(u64, msg[1..9])),
+                    .server_time = be(i64, msg[9..17]),
+                    // A boolean byte: any non-zero value asks (as the server's
+                    // own walreceiver reads it).
+                    .reply_requested = msg[17] != 0,
+                },
+            };
         },
         else => return error.UnknownMessage,
     }
@@ -177,13 +180,13 @@ test "parse: XLogData and keepalive, each field where the protocol puts it" {
     try testing.expect(!(try parse(k[0..17] ++ "\x00")).keepalive.reply_requested);
 }
 
-test "parse: wrong lengths, a reply flag other than 0/1 and unknown kinds are refused" {
+test "parse: wrong lengths and unknown kinds are refused; any non-zero reply byte asks" {
     const k = "k" ++ zeros(16) ++ "\x00";
     try testing.expectError(error.MalformedMessage, parse(""));
     try testing.expectError(error.MalformedMessage, parse("w" ++ zeros(23)));
     try testing.expectError(error.MalformedMessage, parse(k[0..17]));
     try testing.expectError(error.MalformedMessage, parse(k ++ "\x00"));
-    try testing.expectError(error.MalformedMessage, parse(k[0..17] ++ "\x02"));
+    try testing.expect((try parse(k[0..17] ++ "\x02")).keepalive.reply_requested);
     try testing.expectError(error.UnknownMessage, parse("r" ++ zeros(33)));
 }
 

@@ -57,4 +57,5 @@ test {
     _ = commands;
     _ = @import("pgoutput_test.zig");
     _ = @import("replay_test.zig");
+    _ = @import("fuzz_test.zig");
 }

@@ -31,7 +31,10 @@ pub const Error = error{
 pub const Options = struct {
     /// 1: the base protocol; 2 (PostgreSQL 14): streaming of in-progress
     /// transactions; 3 (15): two-phase commit; 4 (16): parallel streaming.
-    proto_version: u3 = 4,
+    /// Null: the lowest version the other options need (1 for none of
+    /// them), so a server too old for a feature that was not asked for still
+    /// takes the request.
+    proto_version: ?u3 = null,
     /// The publications to replicate (at least one).
     publication_names: []const []const u8,
     /// Column values in the types' binary format (`b` in TupleData).
@@ -61,9 +64,16 @@ pub const Options = struct {
     };
 
     /// The options as START_REPLICATION takes them. Each publication name
-    /// is quoted, as the plugin splits the list (a `"` inside doubled).
+    /// is quoted, as the plugin splits the list (a `"` inside doubled). The
+    /// result points into `out`: use it before `out` moves.
     pub fn list(o: Options, out: *List) error{InvalidArgument}![]const Option {
-        if (o.proto_version == 0 or o.proto_version > 4) return error.InvalidArgument;
+        const needed: u3 = switch (o.streaming) {
+            .off => if (o.two_phase) 3 else 1,
+            .on => if (o.two_phase) 3 else 2,
+            .parallel => 4,
+        };
+        const version = o.proto_version orelse needed;
+        if (version == 0 or version > 4) return error.InvalidArgument;
         if (o.publication_names.len == 0) return error.InvalidArgument;
         var w: std.Io.Writer = .fixed(&out.names);
         for (o.publication_names, 0..) |n, i| {
@@ -78,7 +88,7 @@ pub const Options = struct {
         }
         const versions = [_][]const u8{ "0", "1", "2", "3", "4" };
         out.len = 0;
-        out.items[out.len] = .{ .name = "proto_version", .value = versions[o.proto_version] };
+        out.items[out.len] = .{ .name = "proto_version", .value = versions[version] };
         out.len += 1;
         out.items[out.len] = .{ .name = "publication_names", .value = w.buffered() };
         out.len += 1;
@@ -93,18 +103,18 @@ pub const Options = struct {
         switch (o.streaming) {
             .off => {},
             .on => {
-                if (o.proto_version < 2) return error.InvalidArgument;
+                if (version < 2) return error.InvalidArgument;
                 out.items[out.len] = .{ .name = "streaming", .value = "on" };
                 out.len += 1;
             },
             .parallel => {
-                if (o.proto_version < 4) return error.InvalidArgument;
+                if (version < 4) return error.InvalidArgument;
                 out.items[out.len] = .{ .name = "streaming", .value = "parallel" };
                 out.len += 1;
             },
         }
         if (o.two_phase) {
-            if (o.proto_version < 3) return error.InvalidArgument;
+            if (version < 3) return error.InvalidArgument;
             out.items[out.len] = .{ .name = "two_phase", .value = "true" };
             out.len += 1;
         }
@@ -243,7 +253,9 @@ pub const Truncate = struct {
     /// The relation OIDs, big-endian, 4 bytes each: read through `relation(i)`.
     raw_relations: []const u8,
 
-    pub fn relation(t: Truncate, i: usize) u32 {
+    /// The OID of relation `i`; null from `nrelations` on.
+    pub fn relation(t: Truncate, i: usize) ?u32 {
+        if (i >= t.raw_relations.len / 4) return null;
         return std.mem.readInt(u32, t.raw_relations[i * 4 ..][0..4], .big);
     }
 };
@@ -306,6 +318,12 @@ pub const Message = union(enum) {
 pub const Decoder = struct {
     /// Between Stream Start and Stream Stop.
     in_stream: bool = false,
+
+    /// For a new stream (a new START_REPLICATION): a stream that ended
+    /// between Stream Start and Stream Stop left the decoder inside it.
+    pub fn reset(d: *Decoder) void {
+        d.* = .{};
+    }
 
     /// One message (`XLogData.data`). On an error the stream state is
     /// unchanged.
@@ -370,26 +388,27 @@ pub const Decoder = struct {
             'T' => blk: {
                 const xid = try d.streamXid(&r);
                 const n = try r.int(u32);
+                // Bits 0 and 1; others are not defined, and ignored.
                 const flags = try r.byte();
-                if (flags & ~@as(u8, 3) != 0) return error.MalformedMessage;
                 if (n > r.b.len / 4) return error.MalformedMessage;
                 const raw = try r.take(@as(usize, n) * 4);
                 break :blk .{ .truncate = .{ .xid = xid, .cascade = flags & 1 != 0, .restart_identity = flags & 2 != 0, .nrelations = n, .raw_relations = raw } };
             },
             'M' => blk: {
                 const xid = try d.streamXid(&r);
+                // Bit 0: transactional; others are not defined, and ignored.
                 const flags = try r.byte();
-                if (flags > 1) return error.MalformedMessage;
                 const at = try r.lsn();
                 const prefix = try r.cstr();
                 const len = try r.int(u32);
-                break :blk .{ .message = .{ .xid = xid, .transactional = flags == 1, .lsn = at, .prefix = prefix, .content = try r.take(len) } };
+                break :blk .{ .message = .{ .xid = xid, .transactional = flags & 1 != 0, .lsn = at, .prefix = prefix, .content = try r.take(len) } };
             },
             'S' => blk: {
                 if (d.in_stream) return error.StreamOutOfOrder;
                 const xid = try r.int(u32);
+                // 1 for the first segment (the server's own reader compares
+                // with 1).
                 const first = try r.byte();
-                if (first > 1) return error.MalformedMessage;
                 break :blk .{ .stream_start = .{ .xid = xid, .first_segment = first == 1 } };
             },
             'E' => blk: {
@@ -438,9 +457,10 @@ fn readPrepare(r: *Reader) Error!Prepare {
 }
 
 fn readColumn(r: *Reader) Error!Column {
+    // Bit 0: part of the key; other bits are not defined, and ignored (as
+    // the server's own subscriber does).
     const flags = try r.byte();
-    if (flags > 1) return error.MalformedMessage;
-    return .{ .key = flags == 1, .name = try r.cstr(), .type_oid = try r.int(u32), .type_modifier = try r.int(i32) };
+    return .{ .key = flags & 1 != 0, .name = try r.cstr(), .type_oid = try r.int(u32), .type_modifier = try r.int(i32) };
 }
 
 fn readTuple(r: *Reader) Error!Tuple {
@@ -558,6 +578,7 @@ pub const RelationCache = struct {
         gop.value_ptr.* = .{ .oid = rel.oid, .namespace = ns, .name = name, .replica_identity = rel.replica_identity, .columns = cols, .bytes = bytes };
     }
 
+    /// Valid until the next `put` (which may move or replace every entry).
     pub fn get(c: *const RelationCache, oid: u32) ?*const Entry {
         return c.map.getPtr(oid);
     }

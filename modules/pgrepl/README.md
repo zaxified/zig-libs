@@ -37,8 +37,10 @@ var dec: pgrepl.pgoutput.Decoder = .{};
 var rels: pgrepl.pgoutput.RelationCache = .init(gpa);
 defer rels.deinit();
 var applied: pgrepl.Lsn = .invalid;
+var in_tx = false;
 while (try cb.next()) |msg| switch (try pgrepl.stream.parse(msg)) {
     .xlog_data => |x| switch (try dec.decode(x.data)) {
+        .begin => in_tx = true,
         .relation => |r| try rels.put(&r),
         .insert => |ins| {
             const rel = rels.get(ins.relation).?;
@@ -49,13 +51,22 @@ while (try cb.next()) |msg| switch (try pgrepl.stream.parse(msg)) {
             };
             _ = rel;
         },
-        .commit => |cm| applied = cm.end_lsn,
+        .commit => |cm| {
+            // ... make the transaction durable, then:
+            applied = cm.end_lsn;
+            in_tx = false;
+        },
         else => {},
     },
-    .keepalive => |k| if (k.reply_requested) try pgrepl.stream.send(&cb, pgrepl.stream.StandbyStatus{
-        .write = k.server_wal_end, .flush = applied, .apply = applied,
-        .client_time = pgrepl.stream.now(io),
-    }),
+    .keepalive => |k| {
+        // Between transactions everything sent is applied: say so, or the
+        // slot stays put (and holds WAL) while the publication is idle.
+        if (!in_tx and k.server_wal_end.order(applied) == .gt) applied = k.server_wal_end;
+        if (k.reply_requested) try pgrepl.stream.send(&cb, pgrepl.stream.StandbyStatus{
+            .write = k.server_wal_end, .flush = applied, .apply = applied,
+            .client_time = pgrepl.stream.now(io),
+        });
+    },
 };
 ```
 
@@ -68,7 +79,14 @@ while (try cb.next()) |msg| switch (try pgrepl.stream.parse(msg)) {
   "unchanged TOAST". Turning them into typed values is
   [`pgtypes`](../pgtypes)' job.
 - Feedback is explicit: the caller sends `StandbyStatus` when it has made the data durable. The
-  slot never advances past what was confirmed.
+  slot never advances past what was confirmed. Send one at least every
+  `wal_receiver_status_interval` (10 s by default), not only when a keepalive asks: the server
+  ends a silent connection at `wal_sender_timeout`. A real loop reads with a deadline for that
+  (`cb.next()` blocks until the server sends something).
+- A `Decoder` belongs to one stream: `reset()` it (or make a new one) for the next
+  START_REPLICATION. `RelationCache.get`'s entry is valid until the next `put`.
+- `pgoutput.Options.proto_version` left null asks for the lowest version the chosen options
+  need, so a plain subscription works with any server from PostgreSQL 10 on.
 
 See [SPEC.md](SPEC.md) for the protocol details, the server behaviours checked live and the
 limits.
