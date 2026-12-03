@@ -431,6 +431,25 @@ test "XOAUTH2: Google's form both ways; forged fields refused" {
         try testing.expectError(error.MalformedMessage, xoauth2.parse(bad));
 }
 
+test "XOAUTH2: Google's documented example (frozen KAT)" {
+    // https://developers.google.com/workspace/gmail/imap/xoauth2-protocol,
+    // "SASL XOAUTH2 mechanism": the initial client response and its base64.
+    const raw = "user=someuser@example.com\x01auth=Bearer ya29.vF9dft4qmTc2Nvb3RlckBhdHRhdmlzdGEuY29tCg\x01\x01";
+    const b64 = "dXNlcj1zb21ldXNlckBleGFtcGxlLmNvbQFhdXRoPUJlYXJlciB5YTI5LnZGOWRmdDRxbVRjMk52YjNSbGNrQmhkSFJoZG1semRHRXVZMjl0Q2cBAQ==";
+    var buf: [128]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try xoauth2.initialResponse(&w, "someuser@example.com", "ya29.vF9dft4qmTc2Nvb3RlckBhdHRhdmlzdGEuY29tCg");
+    try testing.expectEqualStrings(raw, w.buffered());
+    var enc: [128]u8 = undefined;
+    try testing.expectEqualStrings(b64, std.base64.standard.Encoder.encode(&enc, w.buffered()));
+    var dec: [96]u8 = undefined;
+    const n = try std.base64.standard.Decoder.calcSizeForSlice(b64);
+    try std.base64.standard.Decoder.decode(dec[0..n], b64);
+    const r = try xoauth2.parse(dec[0..n]);
+    try testing.expectEqualStrings("someuser@example.com", r.user);
+    try testing.expectEqualStrings("ya29.vF9dft4qmTc2Nvb3RlckBhdHRhdmlzdGEuY29tCg", r.token);
+}
+
 test "tokens are VCHAR (0x21-0x7E); fields exclude only NUL and \\x01" {
     var buf: [256]u8 = undefined;
     var vchar: [0x7e - 0x21 + 1]u8 = undefined;

@@ -2708,4 +2708,4 @@ pg	ReleaseFast	md5	1	0	8365b24bd791a12c	b8e85b22920de75e
 sasl	ReleaseFast	client	1	0	5dca6dc0694f4c13	8496c0ee6df4985c
 sasl	ReleaseFast	server	1	0	5dca6dc0694f4c13	ef681c403a97608d
 sasl	ReleaseFast	saslprep	1	0	046e491b963de6fe	a33c5b8cad281c63
-sasl	ReleaseFast	simple	1	4	b4d57463a44d2689	da4228b64b7b2ad1
+sasl	ReleaseFast	simple	1	4	7e5639c3372f928a	da4228b64b7b2ad1

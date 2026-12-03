@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Differential driver against xdg-go/scram v1.4.0 and xdg-go/stringprep
-//! v1.0.4, the module's survey reference for SCRAM (`tools/go_oracle` is the
-//! Go side, driven through its public API only). A PROGRAM, not a test:
+//! v1.0.4, the module's survey reference for SCRAM, and emersion/go-sasl
+//! (pinned, MIT) for the simple mechanisms (`tools/go_oracle` is the Go side,
+//! driven through its public API only). A PROGRAM, not a test:
 //! `zig build interop-sasl` runs it, `zig build check-interop` compiles it.
 //! It needs the Go oracle binary and skips cleanly (exit 0, says so) without
 //! it:
@@ -26,7 +27,17 @@
 //!   bytes     this module's client run beside Go's client with the same
 //!             nonce, against the same server-first: client-first and
 //!             client-final must be byte for byte the same;
-//!   prep      the password through `saslprep .stored` and Go's SASLprep.
+//!   prep      the password through `saslprep .stored` and Go's SASLprep;
+//!   query     `saslprep .query` against stringprep's SASLprep profile
+//!             without Table A.1 (the unassigned-code-point prohibition), on
+//!             the same inputs and on code points from the whole range;
+//!   simple    PLAIN, LOGIN (a client only in Go), EXTERNAL, ANONYMOUS and
+//!             OAUTHBEARER against go-sasl: each client's bytes beside Go's,
+//!             each server's reading (the fields, or a refusal) beside Go's,
+//!             over credentials with NULs, `,` and `=`, invalid UTF-8, long
+//!             traces, and OAUTHBEARER messages with one damage each. The
+//!             cases of the last two draw from a second generator, so the
+//!             SCRAM and stored-SASLprep cases of a seed are unchanged.
 //!
 //! The expected verdict (authenticated or not) is computed from the set-up;
 //! each side's verdict must equal it. Every disagreement is printed and makes
@@ -253,6 +264,83 @@ const Class = enum {
     /// as PostgreSQL does; Go removes it. The outputs agree with every
     /// U+200B removed from the input.
     x_zwsp,
+
+    // The simple mechanisms against emersion/go-sasl, and SASLprep's query
+    // profile against stringprep's.
+    plain_client,
+    plain_server,
+    login_client,
+    external_client,
+    external_server,
+    anonymous_client,
+    anonymous_server,
+    oauthbearer_client,
+    oauthbearer_server,
+    /// Both sides refuse (a client's credentials, a server's message).
+    simple_both_refuse,
+    query_same,
+    query_both_refuse,
+    /// Of the `query_same` inputs, those `.stored` refuses as unassigned:
+    /// the difference between the two profiles, agreed with Go's.
+    query_unassigned,
+
+    /// Go's PLAIN, LOGIN, ANONYMOUS and OAUTHBEARER take a NUL (or, in
+    /// OAUTHBEARER, a `\x01`) inside a credential and write it out, forging
+    /// a field separator; ours refuses (RFC 4616 §2 `SAFE`, RFC 7628 §3.1).
+    x_nul_field,
+    /// Go's PLAIN server takes an empty authentication identity or password
+    /// (RFC 4616 §2: `authcid = 1*SAFE`, `passwd = 1*SAFE`).
+    x_empty_plain,
+    /// Go's PLAIN, EXTERNAL and ANONYMOUS servers do not check UTF-8
+    /// (RFC 4616 §2, RFC 4422 App. A, RFC 4505 §2 say UTF-8).
+    x_utf8,
+    /// Go's ANONYMOUS takes a trace over 255 characters (RFC 4505 §2).
+    x_anon_len,
+    /// Our LOGIN client answers the next prompt whatever the server called
+    /// it (servers word them differently); Go's refuses all but "Password:".
+    x_login_prompt,
+    /// A third LOGIN answer: ours is a malformed exchange, Go's repeats the
+    /// password.
+    x_login_extra_prompt,
+    /// Go's OAUTHBEARER client writes the authzid as given; GS2 (RFC 5801 §4)
+    /// wants `,` as `=2C` and `=` as `=3D`, as ours does.
+    x_oauth_escape,
+    /// Go's OAUTHBEARER takes a token that is empty or holds a space
+    /// (RFC 6750 §2.1: `1*SP b64token`).
+    x_oauth_token_chars,
+    /// Go's server takes a message without the opening `\x01` or with more
+    /// or fewer closing ones than RFC 7628 §3.1's `kvsep kvsep`.
+    x_oauth_framing,
+    /// Go's server takes a `host=`, `port=` or `auth=` twice (the last wins);
+    /// ours refuses the ambiguity.
+    x_oauth_duplicate,
+    /// Go's server keeps the spaces after `Bearer` in the token (RFC 6750
+    /// §2.1: `1*SP` separates them).
+    x_oauth_scheme_spaces,
+    /// Ours takes the GS2 flag `y` (RFC 7628 §3.1 allows it), Go's server
+    /// refuses it.
+    x_oauth_flag_y,
+    /// Ours ignores a key it does not know (RFC 7628 §3.1: "unknown
+    /// key/value pairs MUST be ignored"), Go's server refuses it.
+    x_oauth_unknown_key,
+    /// Ours hands on `port=` as text (a protocol that wants a number checks
+    /// it); Go's server refuses what is not a port.
+    x_oauth_port_text,
+    /// An empty `auth=` is the discovery request (RFC 7628 §3.2.2): ours
+    /// reads it, Go's server answers it with its error result.
+    x_oauth_empty_auth,
+    /// Code points unassigned in Unicode 3.2 (Table A.1) that the query
+    /// profile lets through: what NFKC does to one depends on the Unicode
+    /// version of the normalization tables (ours: current; Go's x/text: 13).
+    /// Attributed only when, with those code points removed, the two agree.
+    x_unicode_version,
+    /// U+1806 MONGOLIAN TODO SOFT HYPHEN: RFC 3454's published B.1 maps it to
+    /// nothing, as ours does; Go's SASLprep keeps it. Attributed only when
+    /// Go's answer on the input without U+1806 is ours.
+    x_b1_u1806,
+    /// A damaged server-first Go's client takes and ours refuses: an
+    /// attribute with no `=` (RFC 5802 §7 `attr-val = ALPHA "=" value`).
+    x_attr_no_equals,
     diff,
 };
 
@@ -391,6 +479,7 @@ fn mutClass(m: []const u8, ours_ok: bool) Class {
         // RFC 5802 §7 `attr-val = ALPHA "=" value`: an empty attribute
         // (a trailing or doubled comma) is not one.
         if (a.len == 0) return .x_empty_attribute;
+        if (std.mem.findScalar(u8, a, '=') == null) return .x_attr_no_equals;
         if (std.mem.startsWith(u8, a, "r=")) {
             for (a[2..]) |c| if (c < 0x21 or c > 0x7e) return .x_nonce_chars;
         }
@@ -580,7 +669,7 @@ fn prepCase(gpa: Alloc, o: *Oracle, rep: *Report, id: usize, s: []const u8) !voi
         const go = try hexDecode(gpa, line[2..]);
         if (ours != null and std.mem.eql(u8, ours.?, go)) {
             rep.add(.prep_same, "", .{});
-        } else if (zwspOnly(gpa, s, go)) {
+        } else if (zwspOnly(gpa, s, go, .stored)) {
             rep.add(.x_zwsp, "", .{});
         } else rep.add(.diff, "prep #{d}: input {x}: ours {?x}, Go {x}", .{ id, s, ours, go });
     } else {
@@ -591,10 +680,10 @@ fn prepCase(gpa: Alloc, o: *Oracle, rep: *Report, id: usize, s: []const u8) !voi
 }
 
 /// Whether our SASLprep of `s` with every U+200B removed is Go's answer.
-fn zwspOnly(gpa: Alloc, s: []const u8, go: []const u8) bool {
+fn zwspOnly(gpa: Alloc, s: []const u8, go: []const u8, profile: sasl.saslprep.Profile) bool {
     if (std.mem.find(u8, s, "\u{200B}") == null) return false;
     const stripped = std.mem.replaceOwned(u8, gpa, s, "\u{200B}", "") catch return false;
-    const ours = prepStored(gpa, stripped) orelse return false;
+    const ours = sasl.saslprep.prepare(gpa, stripped, profile) catch return false;
     return std.mem.eql(u8, ours, go);
 }
 
@@ -618,6 +707,520 @@ fn randPrepInput(gpa: Alloc, r: std.Random) ![]u8 {
         try out.appendSlice(gpa, b[0..k]);
     }
     return out.items;
+}
+
+// ── SASLprep's query profile ─────────────────────────────────────────────────
+
+fn prepQuery(gpa: Alloc, s: []const u8) ?[]u8 {
+    return sasl.saslprep.prepare(gpa, s, .query) catch null;
+}
+
+/// `.query` against stringprep's SASLprep minus Table A.1 (`SQ`).
+fn queryCase(gpa: Alloc, o: *Oracle, rep: *Report, id: usize, s: []const u8) !void {
+    var req: std.ArrayList(u8) = .empty;
+    try req.appendSlice(gpa, "SQ ");
+    try hexAppend(gpa, &req, s);
+    const line = try o.ask(gpa, req.items);
+    const ours = prepQuery(gpa, s);
+    if (std.mem.startsWith(u8, line, "R ")) {
+        const go = try hexDecode(gpa, line[2..]);
+        if (ours != null and std.mem.eql(u8, ours.?, go)) {
+            rep.add(.query_same, "", .{});
+            // The profiles differ in Table A.1 alone: a string `.stored`
+            // refuses and `.query` takes holds an unassigned code point.
+            if (prepStored(gpa, s) == null) rep.add(.query_unassigned, "", .{});
+        } else if (zwspOnly(gpa, s, go, .query)) {
+            rep.add(.x_zwsp, "", .{});
+        } else if (try u1806Only(gpa, o, s)) {
+            rep.add(.x_b1_u1806, "", .{});
+        } else if (try unicodeVersionOnly(gpa, o, s)) {
+            rep.add(.x_unicode_version, "", .{});
+        } else rep.add(.diff, "query #{d}: input {x}: ours {?x}, Go {x}", .{ id, s, ours, go });
+    } else {
+        if (ours == null) {
+            rep.add(.query_both_refuse, "", .{});
+        } else rep.add(.diff, "query #{d}: input {x}: ours {x}, Go refused ({s})", .{ id, s, ours.?, line });
+    }
+}
+
+/// Go's SASLprep answer (`SP` stored, `SQ` query) on `s`; null when it refuses.
+fn goPrep(gpa: Alloc, o: *Oracle, cmd: []const u8, s: []const u8) !?[]const u8 {
+    var req: std.ArrayList(u8) = .empty;
+    try req.print(gpa, "{s} ", .{cmd});
+    try hexAppend(gpa, &req, s);
+    const line = try o.ask(gpa, req.items);
+    if (!std.mem.startsWith(u8, line, "R ")) return null;
+    return try hexDecode(gpa, line[2..]);
+}
+
+/// Whether ours is Go's answer on `s` with every U+1806 removed.
+fn u1806Only(gpa: Alloc, o: *Oracle, s: []const u8) !bool {
+    if (std.mem.find(u8, s, "\u{1806}") == null) return false;
+    const stripped = try std.mem.replaceOwned(u8, gpa, s, "\u{1806}", "");
+    const go = try goPrep(gpa, o, "SQ", stripped) orelse return false;
+    const ours = prepQuery(gpa, s) orelse return false;
+    return std.mem.eql(u8, ours, go);
+}
+
+/// Whether the difference on `s` comes from code points unassigned in
+/// Unicode 3.2 alone. A code point is one when Go's query profile takes it,
+/// Go's stored profile refuses it (the two differ in Table A.1 only), and ours
+/// and Go's query answers on it differ; with every such code point removed,
+/// ours and Go's answers on the rest must be the same.
+fn unicodeVersionOnly(gpa: Alloc, o: *Oracle, s: []const u8) !bool {
+    var rest: std.ArrayList(u8) = .empty;
+    var offenders: usize = 0;
+    var it = std.unicode.Utf8View.initUnchecked(s).iterator();
+    while (it.nextCodepointSlice()) |cp| {
+        const go_q = try goPrep(gpa, o, "SQ", cp);
+        const go_s = try goPrep(gpa, o, "SP", cp);
+        const ours_q = prepQuery(gpa, cp);
+        const differs = if (go_q) |g| (ours_q == null or !std.mem.eql(u8, ours_q.?, g)) else false;
+        if (go_q != null and go_s == null and differs) {
+            offenders += 1;
+        } else try rest.appendSlice(gpa, cp);
+    }
+    if (offenders == 0) return false;
+    const go = try goPrep(gpa, o, "SQ", rest.items);
+    const ours = prepQuery(gpa, rest.items);
+    if (go == null or ours == null) return go == null and ours == null;
+    return std.mem.eql(u8, ours.?, go.?);
+}
+
+/// Code points from the whole range, unassigned ones included: the point of
+/// the query profile.
+fn randPrepWide(gpa: Alloc, r: std.Random) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const n = r.intRangeAtMost(usize, 1, 6);
+    for (0..n) |_| {
+        const cp: u21 = @intCast(switch (r.uintLessThan(u8, 6)) {
+            0 => r.intRangeAtMost(u32, 0x20, 0x7e),
+            1 => r.intRangeAtMost(u32, 0x80, 0x2ff),
+            2 => r.intRangeAtMost(u32, 0x300, 0x2fff),
+            3 => r.intRangeAtMost(u32, 0x3000, 0xffff),
+            4 => r.intRangeAtMost(u32, 0x10000, 0x2ffff),
+            else => r.intRangeAtMost(u32, 0xe0000, 0x10ffff),
+        });
+        var b: [4]u8 = undefined;
+        const k = std.unicode.utf8Encode(cp, &b) catch continue; // a surrogate
+        try out.appendSlice(gpa, b[0..k]);
+    }
+    if (out.items.len == 0) try out.append(gpa, 'a');
+    return out.items;
+}
+
+// ── the simple mechanisms against emersion/go-sasl ───────────────────────────
+//
+// Go has PLAIN, EXTERNAL, ANONYMOUS and OAUTHBEARER on both sides and a LOGIN
+// client; no XOAUTH2. A client is compared byte for byte, a server by the
+// fields it reads (or by refusing). Go's mechanisms take a good deal that the
+// RFCs' grammars refuse: every such difference is attributed to a documented
+// cause (`x_*`), by the cause the case was built with, never by "they differ".
+
+const GoStart = union(enum) { ir: []const u8, none, err: []const u8 };
+
+/// `GC`: a Go client for `mech` with these arguments, and its Start().
+fn goStart(gpa: Alloc, o: *Oracle, id: []const u8, mech: []const u8, args: []const []const u8) !GoStart {
+    var req: std.ArrayList(u8) = .empty;
+    try req.print(gpa, "GC {s} {s}", .{ id, mech });
+    for (args) |a| {
+        try req.append(gpa, ' ');
+        try hexAppend(gpa, &req, a);
+    }
+    const line = try o.ask(gpa, req.items);
+    if (std.mem.eql(u8, line, "N")) return .none;
+    if (line.len < 3 or line[1] != ' ') return error.BadAnswer;
+    const body = try hexDecode(gpa, line[2..]);
+    return switch (line[0]) {
+        'R' => .{ .ir = body },
+        'E' => .{ .err = body },
+        else => error.BadAnswer,
+    };
+}
+
+/// `GN`: the Go client's answer to a challenge; null when it refuses.
+fn goNext(gpa: Alloc, o: *Oracle, id: []const u8, challenge: []const u8) !?[]const u8 {
+    var req: std.ArrayList(u8) = .empty;
+    try req.print(gpa, "GN {s} ", .{id});
+    try hexAppend(gpa, &req, challenge);
+    const line = try o.ask(gpa, req.items);
+    if (line.len < 3 or line[1] != ' ') return error.BadAnswer;
+    return switch (line[0]) {
+        'R' => try hexDecode(gpa, line[2..]),
+        'E' => null,
+        else => error.BadAnswer,
+    };
+}
+
+fn goForget(gpa: Alloc, o: *Oracle, id: []const u8) void {
+    const req = std.fmt.allocPrint(gpa, "X {s}", .{id}) catch return;
+    _ = o.ask(gpa, req) catch {};
+}
+
+const GoServer = struct {
+    accepted: bool,
+    n: usize = 0,
+    f: [4][]const u8 = .{ "", "", "", "" },
+};
+
+/// `GS`: a fresh Go server for `mech` fed `msg`; `accepted` when its
+/// authenticator ran, with the fields it was given.
+fn goServer(gpa: Alloc, o: *Oracle, mech: []const u8, nfields: usize, msg: []const u8) !GoServer {
+    var req: std.ArrayList(u8) = .empty;
+    try req.print(gpa, "GS {s} ", .{mech});
+    try hexAppend(gpa, &req, msg);
+    const line = try o.ask(gpa, req.items);
+    var t = std.mem.tokenizeScalar(u8, line, ' ');
+    const tag = t.next() orelse return error.BadAnswer;
+    if (!std.mem.eql(u8, tag, "R")) return .{ .accepted = false };
+    _ = t.next() orelse return error.BadAnswer; // done
+    const called = t.next() orelse return error.BadAnswer;
+    if (called[0] != '1') return .{ .accepted = false };
+    var g: GoServer = .{ .accepted = true, .n = nfields };
+    for (0..nfields) |i| g.f[i] = try hexDecode(gpa, t.next() orelse return error.BadAnswer);
+    return g;
+}
+
+fn sameFields(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
+
+/// A client's bytes: this module's (null when it refuses the credentials)
+/// against Go's. `refuse_by` names the documented reason ours may refuse
+/// what Go writes, `differs_by` the one for different bytes.
+fn cmpClient(rep: *Report, what: []const u8, id: usize, ours: ?[]const u8, go: GoStart, same: Class, refuse_by: ?Class, differs_by: ?Class) void {
+    switch (go) {
+        .none => rep.add(.diff, "{s} #{d}: Go sent no initial response", .{ what, id }),
+        .err => |e| if (ours == null) {
+            rep.add(.simple_both_refuse, "", .{});
+        } else rep.add(.diff, "{s} #{d}: Go's client refused ({s}), ours wrote {x}", .{ what, id, e, ours.? }),
+        .ir => |g| if (ours) |m| {
+            if (std.mem.eql(u8, m, g)) {
+                rep.add(same, "", .{});
+            } else rep.add(differs_by orelse .diff, "{s} #{d}: bytes\n  ours {x}\n  Go   {x}", .{ what, id, m, g });
+        } else rep.add(refuse_by orelse .diff, "{s} #{d}: ours refused what Go wrote: {x}", .{ what, id, g }),
+    }
+}
+
+/// A server's reading of one message: this module's fields (null when it
+/// refuses) against Go's. Each `Class` names the documented reason for one
+/// kind of disagreement, null where there is none.
+fn cmpServer(rep: *Report, what: []const u8, id: usize, msg: []const u8, ours: ?[]const []const u8, go: GoServer, same: Class, go_lenient: ?Class, ours_lenient: ?Class, fields_differ: ?Class) void {
+    if (ours) |of| {
+        if (go.accepted) {
+            if (sameFields(of, go.f[0..go.n])) {
+                rep.add(same, "", .{});
+            } else rep.add(fields_differ orelse .diff, "{s} #{d}: {x}\n  ours {any}\n  Go   {any}", .{ what, id, msg, of, go.f[0..go.n] });
+        } else rep.add(ours_lenient orelse .diff, "{s} #{d}: ours takes, Go refuses: {x}", .{ what, id, msg });
+    } else if (go.accepted) {
+        rep.add(go_lenient orelse .diff, "{s} #{d}: Go takes, ours refuses: {x}", .{ what, id, msg });
+    } else rep.add(.simple_both_refuse, "", .{});
+}
+
+const field_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-@+ ,=:/";
+const token_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~+/=";
+const host_chars = "abcdefghijklmnopqrstuvwxyz0123456789.-";
+
+/// A short field: ASCII, sometimes an accent, and sometimes one of the
+/// hostile byte strings the caller lists.
+fn randField(gpa: Alloc, r: std.Random, hostile: []const []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const n = r.intRangeAtMost(usize, 0, 12);
+    for (0..n) |_| try out.append(gpa, field_chars[r.uintLessThan(usize, field_chars.len)]);
+    if (r.uintLessThan(u8, 8) == 0) try out.insertSlice(gpa, r.uintLessThan(usize, out.items.len + 1), "\u{00e9}");
+    if (hostile.len != 0 and r.uintLessThan(u8, 8) == 0) {
+        try out.insertSlice(gpa, r.uintLessThan(usize, out.items.len + 1), hostile[r.uintLessThan(usize, hostile.len)]);
+    }
+    return out.items;
+}
+
+fn hasByte(s: []const u8, b: u8) bool {
+    return std.mem.findScalar(u8, s, b) != null;
+}
+
+fn charCount(s: []const u8) usize {
+    return std.unicode.utf8CountCodepoints(s) catch s.len;
+}
+
+const Writer = std.Io.Writer;
+
+fn written(w: *Writer, res: anytype) ?[]const u8 {
+    return if (res) |_| w.buffered() else |_| null;
+}
+
+const nul_hostile: []const []const u8 = &.{"\x00"};
+const nul_utf8_hostile: []const []const u8 = &.{ "\x00", "\xff" };
+
+fn plainCase(gpa: Alloc, o: *Oracle, rep: *Report, id: usize, r: std.Random) !void {
+    // The client.
+    const az = try randField(gpa, r, nul_hostile);
+    const ac = try randField(gpa, r, nul_hostile);
+    const pw = try randField(gpa, r, nul_hostile);
+    var buf: [2048]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    const ours = written(&w, sasl.plain.response(&w, az, ac, pw));
+    const cid = try std.fmt.allocPrint(gpa, "p{d}", .{id});
+    defer goForget(gpa, o, cid);
+    const go = try goStart(gpa, o, cid, "PLAIN", &[_][]const u8{ az, ac, pw });
+    const refuse: ?Class = if (hasByte(az, 0) or hasByte(ac, 0) or hasByte(pw, 0))
+        .x_nul_field
+    else if (ac.len == 0 or pw.len == 0) .x_empty_plain else null;
+    cmpClient(rep, "plain client", id, ours, go, .plain_client, refuse, null);
+
+    // The server: two NULs mostly, sometimes fewer or more.
+    const k = if (r.uintLessThan(u8, 4) != 0) 2 else r.uintLessThan(usize, 5);
+    var msg: std.ArrayList(u8) = .empty;
+    for (0..k + 1) |i| {
+        if (i != 0) try msg.append(gpa, 0);
+        try msg.appendSlice(gpa, try randField(gpa, r, nul_utf8_hostile));
+    }
+    const parsed: ?sasl.plain.Message = sasl.plain.parse(msg.items) catch null;
+    const fields: [3][]const u8 = if (parsed) |m| .{ m.authzid, m.authcid, m.passwd } else undefined;
+    const g = try goServer(gpa, o, "PLAIN", 3, msg.items);
+    // Ours refuses what has exactly two NULs but an empty identity or
+    // password, or is not UTF-8; Go takes both.
+    const nuls = std.mem.countScalar(u8, msg.items, 0);
+    const go_lenient: ?Class = if (nuls != 2) null else blk: {
+        var it = std.mem.splitScalar(u8, msg.items, 0);
+        _ = it.next();
+        const c = it.next().?;
+        const p = it.next().?;
+        if (c.len == 0 or p.len == 0) break :blk .x_empty_plain;
+        if (!std.unicode.utf8ValidateSlice(msg.items)) break :blk .x_utf8;
+        break :blk null;
+    };
+    cmpServer(rep, "plain server", id, msg.items, if (parsed != null) &fields else null, g, .plain_server, go_lenient, null, null);
+}
+
+fn loginCase(gpa: Alloc, o: *Oracle, rep: *Report, id: usize, r: std.Random) !void {
+    const user = try randField(gpa, r, nul_hostile);
+    const pw = try randField(gpa, r, nul_hostile);
+    const cid = try std.fmt.allocPrint(gpa, "l{d}", .{id});
+    defer goForget(gpa, o, cid);
+    // Go's client sends the user name as its initial response, then answers
+    // the password prompt; ours answers the prompts in turn.
+    const go = try goStart(gpa, o, cid, "LOGIN", &[_][]const u8{ user, pw });
+    var c = sasl.login.Client.init(user, pw) catch {
+        const nul = hasByte(user, 0) or hasByte(pw, 0);
+        switch (go) {
+            .ir => rep.add(if (nul) .x_nul_field else .diff, "login #{d}: ours refused, Go took", .{id}),
+            else => rep.add(.simple_both_refuse, "", .{}),
+        }
+        return;
+    };
+    cmpClient(rep, "login user", id, c.next() catch null, go, .login_client, null, null);
+    // The prompt: mostly the one Go knows.
+    const prompts = [_][]const u8{ "password:", "Password", "Pass:", " Password:", "Password: " };
+    const exact = r.uintLessThan(u8, 4) != 0;
+    const prompt: []const u8 = if (exact) "Password:" else prompts[r.uintLessThan(usize, prompts.len)];
+    const gp = try goNext(gpa, o, cid, prompt);
+    const mine = c.next() catch null;
+    if (gp) |p| {
+        if (mine != null and std.mem.eql(u8, p, mine.?)) {
+            rep.add(.login_client, "", .{});
+        } else rep.add(.diff, "login #{d}: password ours {?x} Go {x}", .{ id, mine, p });
+    } else if (exact) {
+        rep.add(.diff, "login #{d}: Go refused its own prompt", .{id});
+    } else rep.add(if (mine != null) .x_login_prompt else .diff, "login #{d}: prompt {s}", .{ id, prompt });
+    // A third message.
+    const again = try goNext(gpa, o, cid, "Password:");
+    if (c.next()) |_| {
+        rep.add(.diff, "login #{d}: ours answered a third prompt", .{id});
+    } else |_| rep.add(if (again != null) .x_login_extra_prompt else .simple_both_refuse, "", .{});
+}
+
+fn externalCase(gpa: Alloc, o: *Oracle, rep: *Report, id: usize, r: std.Random) !void {
+    const ident = try randField(gpa, r, nul_utf8_hostile);
+    var buf: [2048]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    const ours = written(&w, sasl.external.response(&w, ident));
+    const cid = try std.fmt.allocPrint(gpa, "e{d}", .{id});
+    defer goForget(gpa, o, cid);
+    const go = try goStart(gpa, o, cid, "EXTERNAL", &[_][]const u8{ident});
+    // Ours writes only what its own reader takes back: NUL is refused when
+    // written, invalid UTF-8 when read.
+    cmpClient(rep, "external client", id, ours, go, .external_client, if (hasByte(ident, 0)) .x_nul_field else null, null);
+
+    const parsed: ?[]const u8 = sasl.external.parse(ident) catch null;
+    const fields = [1][]const u8{parsed orelse ""};
+    const g = try goServer(gpa, o, "EXTERNAL", 1, ident);
+    const lenient: ?Class = if (!std.unicode.utf8ValidateSlice(ident)) .x_utf8 else null;
+    cmpServer(rep, "external server", id, ident, if (parsed != null) &fields else null, g, .external_server, lenient, null, null);
+}
+
+fn anonymousCase(gpa: Alloc, o: *Oracle, rep: *Report, id: usize, r: std.Random) !void {
+    // Sometimes a trace around the 255-character limit.
+    const trace: []const u8 = if (r.uintLessThan(u8, 8) == 0) blk: {
+        var t: std.ArrayList(u8) = .empty;
+        for (0..r.intRangeAtMost(usize, 250, 262)) |_| try t.appendSlice(gpa, if (r.boolean()) "x" else "\u{00e9}");
+        break :blk t.items;
+    } else try randField(gpa, r, nul_utf8_hostile);
+    const cause: ?Class = if (hasByte(trace, 0))
+        .x_nul_field
+    else if (!std.unicode.utf8ValidateSlice(trace)) .x_utf8 else if (charCount(trace) > 255) .x_anon_len else null;
+
+    var buf: [2048]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    const ours = written(&w, sasl.anonymous.response(&w, trace));
+    const cid = try std.fmt.allocPrint(gpa, "a{d}", .{id});
+    defer goForget(gpa, o, cid);
+    const go = try goStart(gpa, o, cid, "ANONYMOUS", &[_][]const u8{trace});
+    cmpClient(rep, "anonymous client", id, ours, go, .anonymous_client, cause, null);
+
+    const parsed: ?[]const u8 = sasl.anonymous.parse(trace) catch null;
+    const fields = [1][]const u8{parsed orelse ""};
+    const g = try goServer(gpa, o, "ANONYMOUS", 1, trace);
+    cmpServer(rep, "anonymous server", id, trace, if (parsed != null) &fields else null, g, .anonymous_server, cause, null, null);
+}
+
+const OaTag = enum {
+    none,
+    flag_y,
+    bad_flag,
+    no_open_sep,
+    missing_close,
+    extra_close,
+    garbage_kv,
+    unknown_key,
+    dup_auth,
+    dup_host,
+    dup_port,
+    token_space,
+    token_empty,
+    scheme_spaces,
+    scheme_lower,
+    scheme_basic,
+    port_junk,
+    empty_auth,
+    bad_authzid,
+    empty_msg,
+};
+
+/// Which side is lenient for a message built with this damage, and the
+/// documented class of the difference.
+const OaCause = struct { go: ?Class = null, ours: ?Class = null, fields: ?Class = null };
+
+fn oaCause(tag: OaTag) OaCause {
+    return switch (tag) {
+        .flag_y => .{ .ours = .x_oauth_flag_y },
+        .no_open_sep, .missing_close, .extra_close => .{ .go = .x_oauth_framing },
+        .unknown_key => .{ .ours = .x_oauth_unknown_key },
+        .dup_auth, .dup_host, .dup_port => .{ .go = .x_oauth_duplicate },
+        .token_space, .token_empty => .{ .go = .x_oauth_token_chars },
+        .scheme_spaces => .{ .fields = .x_oauth_scheme_spaces },
+        .port_junk => .{ .ours = .x_oauth_port_text },
+        .empty_auth => .{ .ours = .x_oauth_empty_auth },
+        else => .{},
+    };
+}
+
+/// A genuine OAUTHBEARER initial response with at most one damage.
+fn drawOauthMsg(gpa: Alloc, r: std.Random) !struct { msg: []const u8, tag: OaTag } {
+    const tags = std.enums.values(OaTag);
+    const tag: OaTag = if (r.uintLessThan(u8, 4) == 0) .none else tags[r.uintLessThan(usize, tags.len)];
+    if (tag == .empty_msg) return .{ .msg = "", .tag = tag };
+
+    const token = try randString(gpa, r, token_chars, 1, 20);
+    const az: []const u8 = switch (r.uintLessThan(u8, 4)) {
+        0, 1 => "",
+        2 => try randString(gpa, r, "abcdefghijklmnopqrstuvwxyz@.", 1, 12),
+        else => "x=2Cy=3Dz",
+    };
+    var kvs: std.ArrayList([]const u8) = .empty;
+    if (r.boolean() or tag == .dup_host) try kvs.append(gpa, try std.fmt.allocPrint(gpa, "host={s}", .{try randString(gpa, r, host_chars, 1, 12)}));
+    if (tag == .port_junk) {
+        const junk = [_][]const u8{ "x", "99999", "12ab" };
+        try kvs.append(gpa, try std.fmt.allocPrint(gpa, "port={s}", .{junk[r.uintLessThan(usize, junk.len)]}));
+    } else if (r.boolean() or tag == .dup_port) {
+        try kvs.append(gpa, try std.fmt.allocPrint(gpa, "port={d}", .{r.intRangeAtMost(u16, 1, 65535)}));
+    }
+    const auth: []const u8 = switch (tag) {
+        .token_space => try std.fmt.allocPrint(gpa, "auth=Bearer {s} {s}", .{ token, token }),
+        .token_empty => "auth=Bearer ",
+        .scheme_spaces => try std.fmt.allocPrint(gpa, "auth=Bearer   {s}", .{token}),
+        .scheme_lower => try std.fmt.allocPrint(gpa, "auth=bearer {s}", .{token}),
+        .scheme_basic => try std.fmt.allocPrint(gpa, "auth=Basic {s}", .{token}),
+        .empty_auth => "auth=",
+        else => try std.fmt.allocPrint(gpa, "auth=Bearer {s}", .{token}),
+    };
+    try kvs.append(gpa, auth);
+    switch (tag) {
+        .dup_auth => try kvs.append(gpa, try std.fmt.allocPrint(gpa, "auth=Bearer {s}", .{try randString(gpa, r, token_chars, 1, 8)})),
+        .dup_host => try kvs.append(gpa, "host=second.example"),
+        .dup_port => try kvs.append(gpa, "port=7"),
+        .unknown_key => try kvs.insert(gpa, r.uintLessThan(usize, kvs.items.len), "foo=bar"),
+        .garbage_kv => try kvs.insert(gpa, r.uintLessThan(usize, kvs.items.len), "x"),
+        else => {},
+    }
+
+    var msg: std.ArrayList(u8) = .empty;
+    try msg.appendSlice(gpa, switch (tag) {
+        .flag_y => "y,",
+        .bad_flag => "p=tls-unique,",
+        .bad_authzid => "n,x=u,",
+        else => "n,",
+    });
+    if (tag != .bad_authzid) {
+        if (az.len != 0) try msg.print(gpa, "a={s}", .{az});
+        try msg.append(gpa, ',');
+    }
+    if (tag != .no_open_sep) try msg.append(gpa, 1);
+    for (kvs.items) |kv| {
+        try msg.appendSlice(gpa, kv);
+        try msg.append(gpa, 1);
+    }
+    switch (tag) {
+        .missing_close => {},
+        .extra_close => try msg.appendSlice(gpa, "\x01\x01"),
+        else => try msg.append(gpa, 1),
+    }
+    return .{ .msg = msg.items, .tag = tag };
+}
+
+fn oauthbearerCase(gpa: Alloc, o: *Oracle, rep: *Report, id: usize, r: std.Random) !void {
+    // The client: a user (the authzid), host, port and token, sometimes
+    // holding what would forge a separator or a token with a space.
+    const sep_hostile: []const []const u8 = &.{ "\x00", "\x01" };
+    const user = try randField(gpa, r, sep_hostile);
+    const host: ?[]const u8 = if (r.boolean()) try randString(gpa, r, host_chars, 1, 12) else null;
+    const port: ?u16 = if (r.boolean()) r.intRangeAtMost(u16, 1, 65535) else null;
+    const token: []const u8 = switch (r.uintLessThan(u8, 10)) {
+        0 => "",
+        1 => try std.mem.concat(gpa, u8, &.{ try randString(gpa, r, token_chars, 1, 8), " ", try randString(gpa, r, token_chars, 1, 8) }),
+        2 => try std.mem.concat(gpa, u8, &.{ try randString(gpa, r, token_chars, 1, 8), "\x01" }),
+        else => try randString(gpa, r, token_chars, 1, 20),
+    };
+    var buf: [2048]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    const ours = written(&w, sasl.oauthbearer.initialResponse(&w, .{ .authzid = user, .host = host, .port = port, .token = token }));
+    const cid = try std.fmt.allocPrint(gpa, "o{d}", .{id});
+    defer goForget(gpa, o, cid);
+    const port_text: []const u8 = if (port) |p| try std.fmt.allocPrint(gpa, "{d}", .{p}) else "";
+    const go = try goStart(gpa, o, cid, "OAUTHBEARER", &[_][]const u8{ user, token, host orelse "", port_text });
+    const forged = hasByte(user, 0) or hasByte(user, 1) or hasByte(token, 0) or hasByte(token, 1) or
+        (host != null and (hasByte(host.?, 0) or hasByte(host.?, 1)));
+    const refuse: ?Class = if (forged) .x_nul_field else .x_oauth_token_chars;
+    const differs: ?Class = if (hasByte(user, ',') or hasByte(user, '=')) .x_oauth_escape else null;
+    cmpClient(rep, "oauthbearer client", id, ours, go, .oauthbearer_client, refuse, differs);
+
+    // The server.
+    const m = try drawOauthMsg(gpa, r);
+    const parsed: ?sasl.oauthbearer.Initial = sasl.oauthbearer.parse(m.msg) catch null;
+    const fields: [4][]const u8 = if (parsed) |p| .{ p.authzid, p.token orelse "", p.host orelse "", p.port orelse "" } else undefined;
+    var g = try goServer(gpa, o, "OAUTHBEARER", 4, m.msg);
+    if (g.accepted and std.mem.eql(u8, g.f[3], "0")) g.f[3] = ""; // Go's port 0 is none
+    const c = oaCause(m.tag);
+    cmpServer(rep, "oauthbearer server", id, m.msg, if (parsed != null) &fields else null, g, .oauthbearer_server, c.go, c.ours, c.fields);
+}
+
+fn simpleCases(gpa: Alloc, o: *Oracle, rep: *Report, id: usize, r: std.Random) !void {
+    try plainCase(gpa, o, rep, id, r);
+    try loginCase(gpa, o, rep, id, r);
+    try externalCase(gpa, o, rep, id, r);
+    try anonymousCase(gpa, o, rep, id, r);
+    try oauthbearerCase(gpa, o, rep, id, r);
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -661,6 +1264,11 @@ pub fn main(init: std.process.Init) !u8 {
 
     var prng = std.Random.DefaultPrng.init(seed);
     const r = prng.random();
+    // The cases added with go-sasl and the query profile draw from a second
+    // generator: the SCRAM and stored-SASLprep cases are the same for a seed
+    // as before they existed.
+    var sprng = std.Random.DefaultPrng.init(seed +% 0x9e3779b97f4a7c15);
+    const sr = sprng.random();
     var rep: Report = .{};
     for (0..n_cases) |id| {
         _ = arena_state.reset(.retain_capacity);
@@ -670,7 +1278,12 @@ pub fn main(init: std.process.Init) !u8 {
         try oursToGo(gpa, &o, &rep, id, s);
         try goToOurs(gpa, &o, &rep, id, s);
         try prepCase(gpa, &o, &rep, id, s.pw_client);
-        try prepCase(gpa, &o, &rep, id, try randPrepInput(gpa, r));
+        const pin = try randPrepInput(gpa, r);
+        try prepCase(gpa, &o, &rep, id, pin);
+        try queryCase(gpa, &o, &rep, id, s.pw_client);
+        try queryCase(gpa, &o, &rep, id, pin);
+        try queryCase(gpa, &o, &rep, id, try randPrepWide(gpa, sr));
+        try simpleCases(gpa, &o, &rep, id, sr);
     }
 
     o.child.stdin.?.close(io);
@@ -679,7 +1292,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     std.debug.print("interop-sasl: {d} cases, seed {d}\n", .{ n_cases, seed });
     var it = rep.counts.iterator();
-    while (it.next()) |e| std.debug.print("  {t:<18} {d}\n", .{ e.key, e.value.* });
+    while (it.next()) |e| std.debug.print("  {t:<22} {d}\n", .{ e.key, e.value.* });
     if (rep.counts.get(.diff) != 0) {
         std.debug.print("interop-sasl: FAILED -- {d} differences\n", .{rep.counts.get(.diff)});
         return 1;

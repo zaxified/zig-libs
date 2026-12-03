@@ -8,8 +8,19 @@ for SCRAM) and **xdg-go/stringprep v1.0.4** (Apache-2.0), and uses their
 public API only: `SHA1`/`SHA256`/`SHA512`, `NewClient`, `NewClientUnprepped`,
 `NewServer`, `WithNonceGenerator`, `WithMinIterations`, the conversations'
 `Step`/`Done`/`Valid` (plain, advertising and binding), `ChannelBinding`,
-`GetStoredCredentialsWithError` and `stringprep.SASLprep.Prepare`. Input is
-in-memory strings only: no file, network, environment or process access.
+`GetStoredCredentialsWithError` and `stringprep.SASLprep.Prepare`.
+
+It also links **emersion/go-sasl**, pinned to
+`v0.0.0-20241020182733-b788ff22d5a6` (MIT), through `NewPlainClient`/`Server`,
+`NewLoginClient`, `NewExternalClient`/`Server`, `NewAnonymousClient`/`Server`
+and `NewOAuthBearerClient`/`Server` (no LOGIN server, no XOAUTH2 in that
+version), and builds SASLprep's query profile from stringprep's exported
+`Profile`, `SASLprep` and `TableA1` (the profile minus the unassigned
+prohibition, RFC 3454 §7). The go-sasl source was not read for this module;
+it was checked for the same access classes before the first build.
+
+Input is in-memory strings only: no file, network, environment or process
+access.
 
 The upstream modules are **fetched, not vendored** (their licence stays with
 them, and this module stays free of foreign source); `go.sum` pins their
