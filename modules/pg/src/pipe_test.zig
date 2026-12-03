@@ -5296,3 +5296,363 @@ test "gssencmode: a message the read buffer can hold beside a whole packet is wa
         try testing.expectEqual(!cs.waited, c.broken);
     }
 }
+
+const both_open = msg('W', "\x01\x00\x00");
+
+test "mutation 2026-12-03: CopyBoth.poll with a message buffered returns at once; with the stream over it reports it" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok ++ both_open ++ msg('d', "w1") ++ msg('d', "w2"));
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+    defer cb.deinit();
+    try testing.expectEqualStrings("w1", (try cb.next()).?);
+    // w2 is here whole: true without touching the transport.
+    try testing.expect(try cb.poll(.fromMilliseconds(5)));
+    try testing.expect(!c.broken);
+    try testing.expectEqualStrings("w2", (try cb.next()).?);
+    // Nothing buffered and the transport at its end: poll says so (true) and the connection is broken.
+    try testing.expect(try cb.poll(.fromMilliseconds(5)));
+    try testing.expect(c.broken);
+}
+
+test "mutation 2026-12-03: CopyBoth.poll after the server's end is true even when the COPY was left by another call" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok ++ both_open ++ msg('d', "w1") ++ msg('c', "") ++
+        msg('C', "START_REPLICATION\x00") ++ ok_ready ++ parsed_bound ++ msg('n', "") ++ msg('C', "SET\x00") ++ ok_ready);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+    defer cb.deinit();
+    try testing.expectEqualStrings("w1", (try cb.next()).?);
+    try testing.expectEqual(@as(?[]const u8, null), try cb.next());
+    try testing.expectEqualStrings("SET", (try c.exec("SET x = 1", .{})).tag());
+    try testing.expect(cb.gen != c.cursor_gen);
+    // The stream is over for this COPY: it says so, whatever the connection did since.
+    try testing.expect(try cb.poll(null));
+}
+
+test "mutation 2026-12-03: CopyBoth.poll waits only in COPY OUT and COPY BOTH" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const AsyncStatus = @import("query.zig").AsyncStatus;
+    // Each state over a transport with nothing more to give: a state that waits meets its end
+    // (the connection is broken), a state that does not is answered at once.
+    inline for (.{ .{ AsyncStatus.copy_out, true }, .{ AsyncStatus.copy_in, false }, .{ AsyncStatus.idle, false } }) |case| {
+        var p: Pipe = .init(testing.allocator, trust_ok ++ both_open ++ msg('d', "w1"));
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer cb.deinit();
+        try testing.expectEqualStrings("w1", (try cb.next()).?);
+        c.m.status = case[0];
+        try testing.expect(try cb.poll(.fromMilliseconds(5)));
+        try testing.expectEqual(case[1], c.broken);
+        c.m.status = .copy_both; // for the deinit
+    }
+}
+
+test "mutation 2026-12-03: CopyBoth.poll with the connection broken sends nothing; a failing send breaks it and ends the poll" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        var p: Pipe = .init(testing.allocator, trust_ok ++ both_open ++ msg('d', "w1"));
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer cb.deinit();
+        try cb.writer().writeAll("status-buffered");
+        c.broken = true;
+        try testing.expect(try cb.poll(null));
+        try testing.expect(std.mem.indexOf(u8, p.written.items, "status-buffered") == null);
+    }
+    {
+        // What this side buffered cannot be sent.
+        var p: Pipe = .init(testing.allocator, trust_ok ++ both_open ++ msg('d', "w1"));
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer cb.deinit();
+        try cb.writer().writeAll("status");
+        p.fail_writes = true;
+        try testing.expect(try cb.poll(.fromMilliseconds(5)));
+        try testing.expect(c.broken);
+    }
+    {
+        // What the connection itself buffered cannot be sent.
+        var p: Pipe = .init(testing.allocator, trust_ok ++ both_open ++ msg('d', "w1"));
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer cb.deinit();
+        try c.writer().writeAll("zz");
+        p.fail_writes = true;
+        try testing.expect(try cb.poll(.fromMilliseconds(5)));
+        try testing.expect(c.broken);
+    }
+}
+
+test "mutation 2026-12-03: Conn.configuredPassword is the connected host's, then the connection's" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok);
+    defer p.deinit();
+    var hosts = [_]conn.Config.Host{.{ .host = "127.0.0.1", .password = "host-pw" }};
+    var cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .password = "global-pw", .tls = .{ .mode = .disable }, .dial = p.dialer() };
+    var d: conn.Diagnostic = .{};
+    const c = try conn.connect(testing.allocator, io, &cfg, &d);
+    defer c.close();
+    try testing.expectEqualStrings("host-pw", c.configuredPassword());
+}
+
+test "mutation 2026-12-03: Conn.host is the host, else the hostaddr, else localhost; an empty one counts as none" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Case = struct { host: ?[]const u8, hostaddr: ?[]const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .host = "db.example", .hostaddr = "10.0.0.9", .want = "db.example" },
+        .{ .host = "", .hostaddr = "10.0.0.9", .want = "10.0.0.9" },
+        .{ .host = null, .hostaddr = "10.0.0.9", .want = "10.0.0.9" },
+        .{ .host = null, .hostaddr = "", .want = "localhost" },
+        .{ .host = null, .hostaddr = null, .want = "localhost" },
+    };
+    for (cases) |case| {
+        var p: Pipe = .init(testing.allocator, trust_ok);
+        defer p.deinit();
+        var hosts = [_]conn.Config.Host{.{ .host = case.host, .hostaddr = case.hostaddr }};
+        var cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer() };
+        var d: conn.Diagnostic = .{};
+        const c = try conn.connect(testing.allocator, io, &cfg, &d);
+        defer c.close();
+        try testing.expectEqualStrings(case.want, c.host());
+    }
+}
+
+test "mutation 2026-12-03: Conn.status is bad once the connection broke" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, trust_ok);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try testing.expectEqual(conn.Conn.Status.ok, c.status());
+    // The server has said everything it will: the answer never comes.
+    if (c.exec("SELECT 1", .{})) |_| return error.TestUnexpectedResult else |_| {}
+    try testing.expectEqual(conn.Conn.Status.bad, c.status());
+}
+
+test "mutation 2026-12-03: a tracer set on a live connection gets the query ends too" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var log: EventLog = .{ .out = .init(testing.allocator) };
+    defer log.out.deinit();
+    var p: Pipe = .init(testing.allocator, trust_ok ++ parsed_bound ++ msg('n', "") ++ msg('C', "SET\x00") ++ ok_ready);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    try c.setTracer(log.tracer());
+    _ = try c.exec("SET a = 1", .{});
+    c.close();
+    try testing.expect(std.mem.indexOf(u8, log.out.written(), "QS extended SET a = 1 -\nQE extended ok rows=0 statements=1 tag=SET\n") != null);
+}
+
+/// A tracer that keeps the connect and query events' facts for assertions.
+const FactLog = struct {
+    out: Writer.Allocating,
+    ce_dur: [4]u64 = @splat(0),
+    ce_n: usize = 0,
+    qe_dur: u64 = 0,
+
+    fn tracer(l: *FactLog) @import("trace.zig").Tracer {
+        return .{ .ctx = l, .event = ev };
+    }
+
+    fn ev(ctx: ?*anyopaque, e: @import("trace.zig").Event) void {
+        const l: *FactLog = @ptrCast(@alignCast(ctx.?));
+        const w = &l.out.writer;
+        switch (e) {
+            .message, .char_response => {},
+            .connect_start => |s| w.print("CS {d} {s}\n", .{ s.host_index, s.host }) catch {},
+            .connect_end => |x| {
+                w.print("CE {s} {t} {d}\n", .{ x.host, x.attempt.outcome, x.attempt.host_index }) catch {};
+                l.ce_dur[l.ce_n] = x.duration_ns;
+                l.ce_n += 1;
+            },
+            .query_start => |s| w.print("QS {t} {s} {s}\n", .{ s.kind, s.sql orelse "-", s.statement orelse "-" }) catch {},
+            .query_end => |x| l.qe_dur = x.duration_ns,
+        }
+    }
+};
+
+inline fn awakeNs(io: std.Io) i96 {
+    return std.Io.Clock.awake.now(io).toNanoseconds();
+}
+
+test "mutation 2026-12-03: connect events name the host, its index and their own durations; a skipped host's is 0" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var log: FactLog = .{ .out = .init(testing.allocator) };
+    defer log.out.deinit();
+    var p: Pipe = .init(testing.allocator, trust_ok);
+    defer p.deinit();
+    var hosts = [_]conn.Config.Host{
+        .{ .host = "skip.example", .port = .out_of_range },
+        .{ .host = "db.example", .hostaddr = "127.0.0.1" },
+    };
+    var cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer(), .tracer = log.tracer() };
+    var d: conn.Diagnostic = .{};
+    const t0 = awakeNs(io);
+    const c = try conn.connect(testing.allocator, io, &cfg, &d);
+    const elapsed: u64 = @intCast(awakeNs(io) - t0);
+    c.close();
+    // The host entry's name (its host, not its hostaddr), its index.
+    try testing.expectEqualStrings("CE skip.example port_out_of_range 0\nCS 1 db.example\nCE db.example connected 1\n", log.out.written());
+    try testing.expectEqual(@as(usize, 2), log.ce_n);
+    try testing.expectEqual(@as(u64, 0), log.ce_dur[0]);
+    // Measured from the attempt's start: no longer than the whole connect.
+    try testing.expect(log.ce_dur[1] > 0 and log.ce_dur[1] <= elapsed);
+}
+
+test "mutation 2026-12-03: a failed attempt's connect_end carries its duration" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var log: FactLog = .{ .out = .init(testing.allocator) };
+    defer log.out.deinit();
+    var p: Pipe = .init(testing.allocator, msg('E', "SFATAL\x00VFATAL\x00C28P01\x00Mpassword authentication failed\x00\x00"));
+    defer p.deinit();
+    var hosts = [_]conn.Config.Host{.{ .host = "127.0.0.1" }};
+    var cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer(), .tracer = log.tracer() };
+    var d: conn.Diagnostic = .{};
+    try testing.expectError(error.ServerError, conn.connect(testing.allocator, io, &cfg, &d));
+    try testing.expectEqual(@as(usize, 1), log.ce_n);
+    try testing.expect(std.mem.indexOf(u8, log.out.written(), "CE 127.0.0.1 failed 0") != null);
+    try testing.expect(log.ce_dur[0] > 0);
+}
+
+test "mutation 2026-12-03: query_end's duration runs from the send, and a statement run names its statement" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var log: FactLog = .{ .out = .init(testing.allocator) };
+    defer log.out.deinit();
+    var p: Pipe = .init(testing.allocator, trust_ok ++ parsed_bound ++ msg('n', "") ++ msg('C', "SET\x00") ++ ok_ready);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try c.setTracer(log.tracer());
+    const t0 = awakeNs(io);
+    _ = try c.exec("SET a = 1", .{});
+    const elapsed: u64 = @intCast(awakeNs(io) - t0);
+    try testing.expect(log.qe_dur <= elapsed);
+    // libpq's PQsendQueryPrepared names the statement too.
+    try conn.libpq.sendQueryPrepared(c, "stmt1", .{});
+    try testing.expect(std.mem.indexOf(u8, log.out.written(), "QS extended - stmt1\n") != null);
+}
+
+test "mutation 2026-12-03: a batch's statement run names its statement in the trace" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var log: FactLog = .{ .out = .init(testing.allocator) };
+    defer log.out.deinit();
+    var p: Pipe = .init(testing.allocator, trust_ok ++ prepared ++
+        bound ++ rd_id_name ++ row_1_ann ++ msg('C', "SELECT 1\x00") ++
+        parsed_bound ++ msg('n', "") ++ msg('C', "INSERT 0 1\x00") ++ ok_ready);
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    var st = try c.prepare("SELECT id, name FROM t WHERE id = $1", .{});
+    defer st.deinit();
+    try c.setTracer(log.tracer());
+    var b = try c.batch(.{});
+    defer b.deinit();
+    try b.queryStatement(&st, .{ .values = &.{"1"} });
+    var want: [64]u8 = undefined;
+    const line = try std.fmt.bufPrint(&want, "QS extended - {s}\n", .{st.name()});
+    try testing.expect(std.mem.indexOf(u8, log.out.written(), line) != null);
+}
+
+test "mutation 2026-12-03: configured SCRAM keys are handed to the exchange: no password is asked for" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, msg('R', "\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00") ++
+        msg('R', "\x00\x00\x00\x0br=other-nonce,s=c2FsdA==,i=4096"));
+    defer p.deinit();
+    var hosts = [_]conn.Config.Host{.{ .host = "127.0.0.1" }};
+    var cfg: conn.Config = .{ .hosts = &hosts, .user = "u", .tls = .{ .mode = .disable }, .dial = p.dialer(), .scram_client_key = @splat(1), .scram_server_key = @splat(2) };
+    var d: conn.Diagnostic = .{};
+    // With both keys the exchange goes on to check the server's nonce; with one
+    // missing the password would be asked for first.
+    if (conn.connect(testing.allocator, io, &cfg, &d)) |c| {
+        c.close();
+        return error.TestUnexpectedResult;
+    } else |e| try testing.expect(e != error.PasswordRequired);
+}
+
+const CaHook = struct {
+    seen: bool = false,
+    buf: [32]u8 = undefined,
+    len: usize = 0,
+
+    fn give(ctx: ?*anyopaque, gpa: std.mem.Allocator, req: @import("oauth.zig").TokenRequest) std.mem.Allocator.Error!?[]u8 {
+        const h: *CaHook = @ptrCast(@alignCast(ctx.?));
+        h.seen = true;
+        if (req.ca_file) |f| {
+            @memcpy(h.buf[0..f.len], f);
+            h.len = f.len;
+        }
+        return try gpa.dupe(u8, "tok-123");
+    }
+};
+
+test "mutation 2026-12-03: oauth_ca_file reaches the token hook" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, sasl_oauth ++ saslContinue("{\"status\":\"invalid_token\"}") ++
+        msg('E', "SFATAL\x00VFATAL\x00C28000\x00MOAuth bearer authentication failed\x00\x00"));
+    defer p.deinit();
+    var h: CaHook = .{};
+    var parsed = try conninfo.parse(testing.allocator, "host=db user=u sslmode=disable hostaddr=192.0.2.1 oauth_issuer=https://issuer.example/.well-known/openid-configuration oauth_client_id=cid oauth_ca_file=/etc/ca.pem");
+    defer parsed.deinit();
+    var r = try config.resolve(testing.allocator, &parsed, .none, null);
+    defer r.deinit();
+    try testing.expectError(error.ServerError, tc.connect(testing.allocator, io, &r, .{ .dial = p.dialer(), .oauth_token = @as(@import("oauth.zig").TokenHook, .{ .ctx = &h, .token = CaHook.give }) }, null));
+    try testing.expect(h.seen);
+    try testing.expectEqualStrings("/etc/ca.pem", h.buf[0..h.len]);
+}
+
+test "mutation 2026-12-03: serverVersion is 0 once the connection broke, as PQserverVersion" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .init(testing.allocator, msg('R', "\x00\x00\x00\x00") ++
+        msg('S', "server_version\x0019.0\x00") ++ msg('S', "client_encoding\x00UTF8\x00") ++
+        msg('K', "\x00\x00\x30\x39\x01\x02\x03\x04") ++ msg('Z', "I"));
+    defer p.deinit();
+    const c = try pipeConn(io, &p);
+    defer c.close();
+    try testing.expectEqual(@as(i32, 190000), c.serverVersion());
+    // The server has said everything it will: the answer never comes.
+    if (c.exec("SELECT 1", .{})) |_| return error.TestUnexpectedResult else |_| {}
+    try testing.expectEqual(conn.Conn.Status.bad, c.status());
+    try testing.expectEqual(@as(i32, 0), c.serverVersion());
+}

@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "rust_bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# The fastest-in-field side of tools/bench.zig: tokio-postgres on a
+# current-thread runtime. Exact pins (the versions pgpool's rust_bench
+# already reviewed); features limited to what the workloads need.
+[dependencies]
+tokio-postgres = { version = "=0.7.18", default-features = false, features = ["runtime"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["rt", "net"] }
+futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "alloc", "std"] }
+bytes = "=1.12.2"
+libc = "=0.2.191"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"

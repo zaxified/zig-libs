@@ -376,3 +376,15 @@ test "the discovery document may repeat but not change between attempts (same is
     // The document stays the first one.
     try testing.expectEqualStrings("https://ex.com/.well-known/openid-configuration", s.discovery_uri.?);
 }
+
+test "mutation 2026-12-03: initialResponse maps a forged token to OAuthTokenInvalid and a full writer to WriteFailed" {
+    var aw: Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    // A \x01 would forge the message's separators; empty is no token either.
+    try testing.expectError(error.OAuthTokenInvalid, initialResponse(&aw.writer, "a\x01b"));
+    try testing.expectError(error.OAuthTokenInvalid, initialResponse(&aw.writer, ""));
+    // A writer too small for the message: the write fails, the token is fine.
+    var tiny: [4]u8 = undefined;
+    var w: Writer = .fixed(&tiny);
+    try testing.expectError(error.WriteFailed, initialResponse(&w, "tok"));
+}

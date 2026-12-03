@@ -1867,3 +1867,13 @@ test "passwordFromFile and its field matching: libpq's defaults, comments, wildc
     // A password ending in a backslash keeps it.
     try testing.expectEqualStrings("ab\\", try unescapePassword(a, "ab\\"));
 }
+
+test "mutation 2026-12-03: the kept LDAP text is cut at the whole buffer, no byte short" {
+    var d: Diagnostic = .{};
+    const long: [700]u8 = @splat('x');
+    d.setLdapText(&long);
+    try testing.expectEqual(@as(usize, 512), d.ldapText().len);
+    try testing.expect(std.mem.allEqual(u8, d.ldapText(), 'x'));
+    d.setLdapText("short");
+    try testing.expectEqualStrings("short", d.ldapText());
+}

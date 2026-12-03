@@ -604,7 +604,7 @@ const Queue = struct {
         query: ?[]u8 = null,
         /// When it was sent (`Machine.stampSent`), on the driver's clock;
         /// handed back in its `QueryEnd`.
-        sent_ns: i96 = 0,
+        sent_ns: i64 = 0,
     };
 
     fn deinit(q: *Queue, gpa: Allocator) void {
@@ -755,7 +755,7 @@ pub const Machine = struct {
     /// The query at the head of the queue ended: tell `end_hook`, start
     /// the next one's count.
     fn endHead(m: *Machine, outcome: trace.QueryEnd.Outcome) void {
-        const kind = traced(m.queue.first()) orelse return;
+        const kind = (if (m.end_hook == null) null else traced(m.queue.first())) orelse return;
         const sent_ns = m.queue.items.items[m.queue.head].sent_ns;
         if (m.end_hook) |h| h.ended(h.ctx, .{
             .kind = kind,
@@ -771,7 +771,7 @@ pub const Machine = struct {
     /// Records when the command just sent (`sent`/`sentQuery`) went out.
     pub fn stampSent(m: *Machine, ns: i96) void {
         const items = m.queue.items.items;
-        if (items.len > m.queue.head) items[items.len - 1].sent_ns = ns;
+        if (items.len > m.queue.head) items[items.len - 1].sent_ns = std.math.lossyCast(i64, ns);
     }
 
     pub fn deinit(m: *Machine, gpa: Allocator) void {
@@ -854,7 +854,7 @@ pub const Machine = struct {
         if (b.status != .tuples_ok) return error.ProtocolViolation;
         if (row.count != b.fields.items.len) return error.ProtocolViolation;
         b.ntuples += 1;
-        m.acc.rows += 1;
+        if (m.end_hook != null) m.acc.rows += 1;
     }
 
     /// The number of commands sent and not finished.
@@ -939,8 +939,8 @@ pub const Machine = struct {
     /// the queue with the connection).
     pub fn lost(m: *Machine, gpa: Allocator) void {
         m.clearResults(gpa);
-        // Every query still waiting for its answer ends unanswered.
-        while (m.queue.len() != 0) {
+        // Every query still waiting for its answer ends unanswered (traced).
+        while (m.end_hook != null and m.queue.len() != 0) {
             m.endHead(.lost);
             m.queue.pop(gpa);
         }
@@ -1082,7 +1082,7 @@ pub const Machine = struct {
         const head = m.queue.first();
         switch (msg) {
             .command_complete => |tag| {
-                if (traced(head) != null) {
+                if (m.end_hook != null and traced(head) != null) {
                     m.acc.statements +|= 1;
                     m.acc.setTag(tag);
                     if (head == .extended) m.endHead(.ok);
@@ -1110,7 +1110,7 @@ pub const Machine = struct {
                 try m.finishPending(gpa);
             },
             .error_response => |f| {
-                if (traced(head) != null) {
+                if (m.end_hook != null and traced(head) != null) {
                     if (!m.acc.failed) {
                         m.acc.failed = true;
                         const code = f.get('C') orelse "";
@@ -1147,7 +1147,7 @@ pub const Machine = struct {
                 }
             },
             .empty_query_response => {
-                if (traced(head) != null) {
+                if (m.end_hook != null and traced(head) != null) {
                     m.acc.statements +|= 1;
                     if (head == .extended) m.endHead(.ok);
                 }
@@ -1188,7 +1188,7 @@ pub const Machine = struct {
             },
             .data_row => |row| {
                 if (m.stream_rows) return m.streamRow(row);
-                m.acc.rows += 1;
+                if (m.end_hook != null) m.acc.rows += 1;
                 const b = if (m.pending) |*p| p else return error.ProtocolViolation;
                 if (b.status != .tuples_ok) return error.ProtocolViolation;
                 if (m.chunk_size == 0) return b.addRow(gpa, row);
@@ -2389,4 +2389,219 @@ test "a command's tag not taken before the connection is lost is gone with it" {
     try m.feed(gpa_t, .{ .error_response = .{ .bytes = "SERROR\x00C42601\x00Mbad\x00\x00" } });
     var r = try expectResult(&m, .fatal_error);
     r.deinit();
+}
+
+/// Collects what `end_hook` reports.
+const EndRecorder = struct {
+    const Seen = struct { kind: trace.QueryKind, outcome: std.meta.Tag(trace.QueryEnd.Outcome), sent_ns: i96, statements: u32, tag_len: usize, rows: u64 = 0, sqlstate: ?[5]u8 = null };
+    seen: [4]Seen = undefined,
+    n: usize = 0,
+
+    fn hook(r: *EndRecorder) Machine.EndHook {
+        return .{ .ctx = r, .ended = ended };
+    }
+
+    fn ended(ctx: *anyopaque, e: Machine.QueryEnd) void {
+        const r: *EndRecorder = @ptrCast(@alignCast(ctx));
+        r.seen[r.n] = .{ .kind = e.kind, .outcome = e.outcome, .sent_ns = e.sent_ns, .statements = e.statements, .tag_len = e.tag.len, .rows = e.rows, .sqlstate = switch (e.outcome) {
+            .server_error => |st| st,
+            else => null,
+        } };
+        r.n += 1;
+    }
+};
+
+test "mutation 2026-12-03: Result.memorySize adds every block, each by its own element size" {
+    var fields = [_]Field{
+        .{ .name = "x", .table_oid = 0, .column = 0, .type_oid = 25, .type_size = -1, .type_modifier = -1, .format = .text },
+        .{ .name = "y", .table_oid = 0, .column = 0, .type_oid = 25, .type_size = -1, .type_modifier = -1, .format = .text },
+    };
+    var ptypes = [_]u32{ 23, 25, 1043 };
+    var cells = [_]?[]const u8{ "a", null, "bc", null };
+    var errs = [_]ErrorField{ .{ .code = 'C', .value = "22012" }, .{ .code = 'M', .value = "m" } };
+    var cfs = [_]wire.Format{ .text, .binary, .text, .text, .binary };
+    var bytes: [11]u8 = @splat(0);
+    var msg_text = "ERROR:  division by zero\n".*;
+    var q = "SELECT 1/0".*;
+    const r: Result = .{
+        .gpa = gpa_t,
+        .status = .fatal_error,
+        .fields = &fields,
+        .param_types = &ptypes,
+        .cells = &cells,
+        .error_fields = &errs,
+        .copy_column_formats = &cfs,
+        .bytes = &bytes,
+        .error_message = &msg_text,
+        .error_query = &q,
+    };
+    const want = @sizeOf(Result) + msg_text.len + q.len + 2 * @sizeOf(Field) + 3 * @sizeOf(u32) +
+        4 * @sizeOf(?[]const u8) + 2 * @sizeOf(ErrorField) + 5 * @sizeOf(wire.Format) + bytes.len;
+    try testing.expectEqual(want, r.memorySize());
+}
+
+fn wideSpy(cp: u21) bool {
+    return cp > 0x2e80;
+}
+
+test "mutation 2026-12-03: Result.clone keeps the parameter types, the COPY formats and the display of the result" {
+    var ptypes = [_]u32{ 23, 25, 1043 };
+    var cfs = [_]wire.Format{ .binary, .text, .binary };
+    inline for (.{ wire.Format.text, wire.Format.binary }) |copy_format| {
+        const hand: Result = .{
+            .gpa = gpa_t,
+            .status = .copy_out,
+            .param_types = &ptypes,
+            .copy_format = copy_format,
+            .copy_column_formats = &cfs,
+            .display = .{ .encoding = .sjis, .wide = wideSpy },
+        };
+        var c = try hand.clone(gpa_t);
+        defer c.deinit();
+        try testing.expectEqual(copy_format, c.copy_format);
+        try testing.expectEqualSlices(u32, &ptypes, c.param_types);
+        try testing.expectEqualSlices(wire.Format, &cfs, c.copy_column_formats);
+        try testing.expectEqual(@as(@TypeOf(hand.display.encoding), .sjis), c.display.encoding);
+        try testing.expect(c.display.wide == &wideSpy);
+        // A copy owns its blocks: it does not point into the original's.
+        try testing.expect(c.param_types.ptr != hand.param_types.ptr);
+    }
+}
+
+test "mutation 2026-12-03: end_hook's tag is the CommandComplete tag up to the 63 bytes libpq keeps" {
+    var rec: EndRecorder = .{};
+    var m: Machine = .{ .end_hook = rec.hook() };
+    defer m.deinit(gpa_t);
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .extended);
+    const tag63: [63]u8 = @splat('A');
+    try m.feed(gpa_t, tmsg('C', &tag63 ++ "\x00"));
+    try testing.expectEqual(@as(usize, 1), rec.n);
+    try testing.expectEqual(@as(usize, 63), rec.seen[0].tag_len);
+    try testing.expectEqual(@as(u32, 1), rec.seen[0].statements);
+}
+
+test "mutation 2026-12-03: only a query is reported to end_hook; a prepare is not, a lost query is, once" {
+    var rec: EndRecorder = .{};
+    var m: Machine = .{ .end_hook = rec.hook() };
+    defer m.deinit(gpa_t);
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .prepare);
+    m.lost(gpa_t);
+    try testing.expectEqual(@as(usize, 0), rec.n);
+    // The control: a simple query in the same state is reported.
+    var m2: Machine = .{ .end_hook = rec.hook() };
+    defer m2.deinit(gpa_t);
+    try m2.reserve(gpa_t);
+    m2.sent(gpa_t, .simple);
+    m2.lost(gpa_t);
+    try testing.expectEqual(@as(usize, 1), rec.n);
+    try testing.expectEqual(trace.QueryKind.simple, rec.seen[0].kind);
+    try testing.expectEqual(@as(std.meta.Tag(trace.QueryEnd.Outcome), .lost), rec.seen[0].outcome);
+}
+
+test "mutation 2026-12-03: each queued query ends with the time it was stamped with, the stamp going to the newest" {
+    var rec: EndRecorder = .{};
+    var m: Machine = .{ .end_hook = rec.hook() };
+    defer m.deinit(gpa_t);
+    // Stamping with nothing queued changes nothing (and reads no entry).
+    m.stampSent(7);
+    try testing.expect(m.enterPipeline());
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .extended);
+    m.stampSent(111);
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .extended);
+    m.stampSent(222);
+    try m.feed(gpa_t, tmsg('C', "SELECT 1\x00"));
+    try testing.expectEqual(@as(usize, 1), rec.n);
+    try testing.expectEqual(@as(i96, 111), rec.seen[0].sent_ns);
+    // Take the first result and the null that ends it: the second is the head.
+    try expectStatus(&m, .command_ok);
+    try expectTake(&m, .done);
+    try m.feed(gpa_t, tmsg('C', "SELECT 1\x00"));
+    try testing.expectEqual(@as(usize, 2), rec.n);
+    try testing.expectEqual(@as(i96, 222), rec.seen[1].sent_ns);
+}
+
+test "mutation 2026-12-03: end_hook counts the rows of a query" {
+    var rec: EndRecorder = .{};
+    var m: Machine = .{ .end_hook = rec.hook() };
+    defer m.deinit(gpa_t);
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .extended);
+    try feedAll(&m, &.{ tmsg('T', rd_two), tmsg('D', "\x00\x02\x00\x00\x00\x011\xff\xff\xff\xff"), tmsg('D', "\x00\x02\x00\x00\x00\x012\x00\x00\x00\x00"), tmsg('C', "SELECT 2\x00") });
+    try testing.expectEqual(@as(usize, 1), rec.n);
+    try testing.expectEqual(@as(u64, 2), rec.seen[0].rows);
+}
+
+test "mutation 2026-12-03: end_hook reports the SQLSTATE of the first error, only a five-character one, and ok when nothing failed" {
+    // An extended query's error: its SQLSTATE; a code of another length or none: null.
+    {
+        var rec: EndRecorder = .{};
+        var m: Machine = .{ .end_hook = rec.hook() };
+        defer m.deinit(gpa_t);
+        try m.reserve(gpa_t);
+        m.sent(gpa_t, .extended);
+        try m.feed(gpa_t, tmsg('E', "SERROR\x00C23505\x00Mdup\x00\x00"));
+        try testing.expectEqual(@as(usize, 1), rec.n);
+        try testing.expectEqualStrings("23505", &rec.seen[0].sqlstate.?);
+    }
+    {
+        var rec: EndRecorder = .{};
+        var m: Machine = .{ .end_hook = rec.hook() };
+        defer m.deinit(gpa_t);
+        try m.reserve(gpa_t);
+        m.sent(gpa_t, .extended);
+        try m.feed(gpa_t, tmsg('E', "SERROR\x00C235050\x00Mdup\x00\x00"));
+        try testing.expectEqual(@as(?[5]u8, null), rec.seen[0].sqlstate);
+    }
+    {
+        var rec: EndRecorder = .{};
+        var m: Machine = .{ .end_hook = rec.hook() };
+        defer m.deinit(gpa_t);
+        try m.reserve(gpa_t);
+        m.sent(gpa_t, .extended);
+        try m.feed(gpa_t, tmsg('E', "SERROR\x00Mno code\x00\x00"));
+        try testing.expectEqual(@as(?[5]u8, null), rec.seen[0].sqlstate);
+    }
+    // A simple query that fails twice reports the first error's code; one that did not fail ends ok.
+    {
+        var rec: EndRecorder = .{};
+        var m: Machine = .{ .end_hook = rec.hook() };
+        defer m.deinit(gpa_t);
+        try m.reserve(gpa_t);
+        m.sent(gpa_t, .simple);
+        try m.feed(gpa_t, tmsg('E', "SERROR\x00C23505\x00Mdup\x00\x00"));
+        try expectStatus(&m, .fatal_error);
+        try m.feed(gpa_t, tmsg('E', "SERROR\x00C42601\x00Msyntax\x00\x00"));
+        try expectStatus(&m, .fatal_error);
+        try m.feed(gpa_t, tmsg('Z', "I"));
+        try testing.expectEqual(@as(usize, 1), rec.n);
+        try testing.expectEqualStrings("23505", &rec.seen[0].sqlstate.?);
+    }
+    {
+        var rec: EndRecorder = .{};
+        var m: Machine = .{ .end_hook = rec.hook() };
+        defer m.deinit(gpa_t);
+        try m.reserve(gpa_t);
+        m.sent(gpa_t, .simple);
+        try m.feed(gpa_t, tmsg('C', "SET\x00"));
+        try expectStatus(&m, .command_ok);
+        try m.feed(gpa_t, tmsg('Z', "I"));
+        try testing.expectEqual(@as(usize, 1), rec.n);
+        try testing.expectEqual(@as(std.meta.Tag(trace.QueryEnd.Outcome), .ok), rec.seen[0].outcome);
+    }
+}
+
+test "mutation 2026-12-03: an extended EmptyQueryResponse counts a statement and ends the query ok" {
+    var rec: EndRecorder = .{};
+    var m: Machine = .{ .end_hook = rec.hook() };
+    defer m.deinit(gpa_t);
+    try m.reserve(gpa_t);
+    m.sent(gpa_t, .extended);
+    try m.feed(gpa_t, tmsg('I', ""));
+    try testing.expectEqual(@as(usize, 1), rec.n);
+    try testing.expectEqual(@as(u32, 1), rec.seen[0].statements);
+    try testing.expectEqual(@as(std.meta.Tag(trace.QueryEnd.Outcome), .ok), rec.seen[0].outcome);
 }

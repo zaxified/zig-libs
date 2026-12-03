@@ -27,8 +27,20 @@
 //! CPU affinity: pinned or shielded, both clients run on the same CPUs
 //! (`taskset -c N` around the program pins them; the server is elsewhere).
 //!
+//! The fastest in the field: tokio-postgres (`tools/rust_bench`, built with
+//! `cargo build --release --offline --locked`), on a current-thread runtime
+//! so its one thread does all of the client's work and its own user-mode
+//! cycles are as comparable as libpq's. tokio-postgres always reads results
+//! in binary, so its rows ("… (tokio)", `fast_only`) time ours with binary
+//! result formats too: both sides read the same bytes and count the same
+//! value bytes. Its pipeline sends a Sync per INSERT (tokio-postgres
+//! pipelines one Bind/Execute/Sync per call), ours one for the batch. No
+//! connect row: TLS would need another crate (postgres-openssl or a rustls
+//! adapter) of its own review. `BENCH_FAST=0` skips this side.
+//!
 //! Needs `podman` (rootless) and the image `tools/interop.zig` names (pulled
-//! by `zig build interop-pg`), and `zig` on PATH (or `ZIG=<path>`).
+//! by `zig build interop-pg`), `zig` on PATH (or `ZIG=<path>`), and `cargo`
+//! with the Rust side's crates fetched (see `tools/rust_bench/README.md`).
 //! BENCH_ROUNDS (default 3) rounds, alternating the sides per workload.
 
 const std = @import("std");
@@ -41,10 +53,13 @@ const work_dir = ".zig-cache/bench-pg";
 const image = "docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e";
 const certs_dir = "modules/pg/src/testdata/tls";
 
+/// A workload; `binary` asks for the rows in binary (the tokio-postgres rows).
+const Op = struct { w: work.Op, binary: bool = false };
+
 const Ctx = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    op: work.Op,
+    op: Op,
     c: *pg.conn.Conn,
     point: pg.conn.Statement,
     rows: pg.conn.Statement,
@@ -65,7 +80,7 @@ fn valueBytes(row: pg.conn.Row) u64 {
 
 fn once(ctx: *Ctx) u64 {
     return onceOr(ctx) catch |e| {
-        std.debug.print("{s}: {t} failed: {t}\n", .{ bench_name, ctx.op, e });
+        std.debug.print("{s}: {t} failed: {t}\n", .{ bench_name, ctx.op.w, e });
         if (ctx.c.serverError()) |se| std.debug.print("  server: {s}\n", .{se.messageText()});
         std.process.exit(1);
     };
@@ -73,16 +88,17 @@ fn once(ctx: *Ctx) u64 {
 
 fn onceOr(ctx: *Ctx) !u64 {
     const c = ctx.c;
-    switch (ctx.op) {
+    const rf: @FieldType(pg.conn.Args, "result_formats") = if (ctx.op.binary) &.{.binary} else &.{};
+    switch (ctx.op.w) {
         .point_select => {
-            var rows = try ctx.point.query(.{ .values = &.{work.point_id} });
+            var rows = try ctx.point.query(.{ .values = &.{work.point_id}, .result_formats = rf });
             defer rows.deinit();
             var n: u64 = 0;
             while (try rows.next()) |row| n += valueBytes(row);
             return n;
         },
         .rows_10k_collect, .rows_100k_collect => {
-            var rows = try ctx.rows.query(.{ .values = &.{ctx.op.rowCount()} });
+            var rows = try ctx.rows.query(.{ .values = &.{ctx.op.w.rowCount()}, .result_formats = rf });
             defer rows.deinit();
             var res = try rows.collect(ctx.gpa);
             defer res.deinit();
@@ -94,7 +110,7 @@ fn onceOr(ctx: *Ctx) !u64 {
             return n;
         },
         .rows_10k_stream, .rows_100k_stream => {
-            var rows = try ctx.rows.query(.{ .values = &.{ctx.op.rowCount()} });
+            var rows = try ctx.rows.query(.{ .values = &.{ctx.op.w.rowCount()}, .result_formats = rf });
             defer rows.deinit();
             var n: u64 = 0;
             while (try rows.next()) |row| n += valueBytes(row);
@@ -163,6 +179,27 @@ const HostEnv = struct {
     }
 };
 
+const rust_manifest = "modules/pg/tools/rust_bench/Cargo.toml";
+const rust_target = work_dir ++ "/rust-target";
+const rust_exe = rust_target ++ "/release/rust_bench";
+
+fn rustBuild(arena: std.mem.Allocator, io: std.Io, environ: *const std.process.Environ.Map) !void {
+    var env = try environ.clone(arena);
+    try env.put("CARGO_NET_OFFLINE", "true");
+    std.debug.print("{s}: building the Rust side ...\n", .{bench_name});
+    const res = std.process.run(arena, io, .{
+        .argv = &.{ "cargo", "build", "--release", "--offline", "--locked", "--manifest-path", rust_manifest, "--target-dir", rust_target },
+        .environ_map = &env,
+    }) catch |e| {
+        std.debug.print("{s}: could not run cargo ({t}) -- BENCH_FAST=0 skips the Rust side\n", .{ bench_name, e });
+        return error.RustBuildFailed;
+    };
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("{s}: cargo build failed:\n{s}\n", .{ bench_name, res.stderr });
+        return error.RustBuildFailed;
+    }
+}
+
 fn run(a: std.mem.Allocator, io: std.Io, argv: []const []const u8) ![]u8 {
     const res = try std.process.run(a, io, .{ .argv = argv, .stdout_limit = .limited(1 << 20), .stderr_limit = .limited(1 << 20) });
     if (res.term != .exited or res.term.exited != 0) {
@@ -192,6 +229,7 @@ pub fn main(init: std.process.Init) !u8 {
     const filters = if (args.len > 1) args[1..] else &[_][:0]const u8{};
     const rounds: usize = if (init.environ_map.get("BENCH_ROUNDS")) |r| try std.fmt.parseInt(usize, r, 10) else 3;
     const zig = init.environ_map.get("ZIG") orelse "zig";
+    const use_fast = if (init.environ_map.get("BENCH_FAST")) |v| !std.mem.eql(u8, v, "0") else true;
 
     if (run(arena, io, &.{ "podman", "image", "exists", image })) |_| {} else |_| {
         std.debug.print("{s}: the image is missing; `zig build interop-pg` pulls it\n", .{bench_name});
@@ -210,6 +248,8 @@ pub fn main(init: std.process.Init) !u8 {
     const side = try arena.print("{s}/libpq_side.sh", .{abs});
     try dir.writeFile(io, .{ .sub_path = "libpq_side.sh", .data = "#!/bin/sh\nexec podman run --rm --network host --security-opt label=disable --security-opt seccomp=unconfined --cgroups=disabled -v \"$1\":/w --entrypoint /w/libpq_bench " ++ image ++ " /w \"$2\"\n" });
     _ = try run(arena, io, &.{ "chmod", "+x", side });
+
+    if (use_fast) try rustBuild(arena, io, init.environ_map);
 
     // The server: SCRAM for every TCP connection, TLS with the fixture
     // certificate (CN localhost), durability off (the server's work is not
@@ -252,7 +292,7 @@ pub fn main(init: std.process.Init) !u8 {
     var ctx: Ctx = .{
         .gpa = gpa,
         .io = io,
-        .op = .point_select,
+        .op = .{ .w = .point_select },
         .c = c,
         .point = try c.prepare(work.point_sql, .{}),
         .rows = try c.prepare(work.rows_sql, .{}),
@@ -262,19 +302,27 @@ pub fn main(init: std.process.Init) !u8 {
         .env = env,
     };
 
-    const Work = bench.Work(work.Op);
+    const Work = bench.Work(Op);
     var ws: std.ArrayList(Work) = .empty;
     inline for (comptime std.meta.fieldNames(work.Op)) |name| {
-        try ws.append(arena, .{ .name = name, .op = @field(work.Op, name), .ref = name });
+        try ws.append(arena, .{ .name = name, .op = .{ .w = @field(work.Op, name) }, .ref = name });
     }
+    if (use_fast) inline for (comptime std.meta.fieldNames(work.Op)) |name| {
+        if (comptime std.mem.eql(u8, name, "connect_scram_tls")) continue;
+        try ws.append(arena, .{ .name = name ++ " (tokio)", .op = .{ .w = @field(work.Op, name), .binary = true }, .ref = "tokio_" ++ name, .ref_exe = 1, .fast_only = true });
+    };
 
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &stdout.interface;
-    const s = try bench.drive(io, arena, .{ .name = bench_name, .exes = &.{side}, .abs = abs, .filters = filters, .rounds = rounds }, &ctx, once, ws.items, w);
+    const s = try bench.drive(io, arena, .{ .name = bench_name, .exes = &.{ side, rust_exe }, .abs = abs, .filters = filters, .rounds = rounds }, &ctx, once, ws.items, w);
     try w.print("reference: {s}\nworst ours/libpq = {d:.3} (best {d:.3})\n", .{ std.mem.trimEnd(u8, s.banner, "\n"), s.worst_ref, s.best_ref });
-    if (filters.len == 0)
-        try w.print("card: **Performance:** ref {d:.2}–{d:.2}× libpq <version> · fastest ? (measured <today>)\n", .{ s.best_ref, s.worst_ref });
+    if (s.worst_fast) |f| try w.print("fastest: {s}\nworst ours/fastest = {d:.3}\n", .{ std.mem.trimEnd(u8, s.alt_banner, "\n"), f });
+    if (filters.len == 0) {
+        try w.print("card: **Performance:** ref {d:.2}–{d:.2}× libpq <version> · ", .{ s.best_ref, s.worst_ref });
+        if (s.worst_fast) |f| try w.print("fastest {d:.2}× tokio-postgres 0.7.18", .{f}) else try w.writeAll("fastest ?");
+        try w.writeAll(" (measured <today>)\n");
+    }
     try w.flush();
     return 0;
 }

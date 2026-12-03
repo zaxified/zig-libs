@@ -373,3 +373,21 @@ test "lengths and validity the recorded maps do not reach" {
     // GB18030's third byte 0x81 is in range.
     try testing.expectEqual(@as(?u3, 4), Encoding.gb18030.validChar("\x81\x30\x81\x30"));
 }
+
+test "mutation 2026-12-03: screen columns by the lead byte, at each range's edges (PQdsplen)" {
+    const cases = [_]struct { Encoding, u8, u2 }{
+        // ASCII is one column everywhere; the first byte past it is not.
+        .{ .big5, 0x7f, 1 },           .{ .big5, 0x80, 2 },
+        // EUC-JP: SS2 (half-width katakana) one, SS3 two.
+        .{ .euc_jp, 0x8e, 1 },         .{ .euc_jp, 0x8f, 2 },
+        .{ .euc_jis_2004, 0x8e, 1 },   .{ .euc_jp, 0xa4, 2 },
+        // Shift JIS: 0xa1..0xdf one, both neighbours two.
+        .{ .sjis, 0xa0, 2 },           .{ .sjis, 0xa1, 1 },
+        .{ .sjis, 0xdf, 1 },           .{ .sjis, 0xe0, 2 },
+        .{ .shift_jis_2004, 0xb1, 1 },
+        // A single-byte encoding's high half is one column.
+        .{ .latin1, 0xe9, 1 },
+        .{ .win1251, 0xc0, 1 },
+    };
+    for (cases) |c| try testing.expectEqual(c[2], c[0].columns(c[1]));
+}

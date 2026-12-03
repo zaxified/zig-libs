@@ -885,3 +885,46 @@ test "TLS: SCRAM-SHA-256-PLUS is chosen when offered, bound to the certificate; 
         try testing.expect(std.mem.startsWith(u8, body[case.mech.len + 4 ..], case.gs2));
     }
 }
+
+test "mutation 2026-12-03: sslAttribute names this module's TLS client and the protocol version" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var s: XServer = undefined;
+    try s.start(io, &.{.{}});
+    const c = try xConnect(io, &s, "require");
+    try testing.expectEqualStrings(conn.ssl_library, c.sslAttribute("library").?);
+    try testing.expectEqualStrings("TLSv1.3", c.sslAttribute("protocol").?);
+    c.close();
+    s.finish();
+}
+
+test "mutation 2026-12-03: sslAttribute answers every name it lists, from the connection's facts" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var s: XServer = undefined;
+    try s.start(io, &.{.{}});
+    const c = try xConnect(io, &s, "require");
+    for (conn.ssl_attribute_names) |name| try testing.expect(c.sslAttribute(name) != null);
+    try testing.expectEqual(@as(?[]const u8, null), c.sslAttribute("no-such-attribute"));
+    try testing.expectEqualStrings("off", c.sslAttribute("compression").?);
+    // The client offers ALPN "postgresql" and the server selects it.
+    try testing.expectEqualStrings("postgresql", c.sslAttribute("alpn").?);
+    try testing.expect(!std.mem.eql(u8, "unknown", c.sslAttribute("cipher").?));
+    try testing.expect(!std.mem.eql(u8, "0", c.sslAttribute("key_bits").?));
+    // The facts come from `tls_info`: set them and each name follows.
+    c.tls_info.cipher_suite = .AES_256_GCM_SHA384;
+    try testing.expectEqualStrings("TLS_AES_256_GCM_SHA384", c.sslAttribute("cipher").?);
+    try testing.expectEqualStrings("256", c.sslAttribute("key_bits").?);
+    c.tls_info.version = .tls_1_2;
+    try testing.expectEqualStrings("TLSv1.2", c.sslAttribute("protocol").?);
+    c.tls_info.version = .tls_1_1;
+    try testing.expectEqualStrings("unknown", c.sslAttribute("protocol").?);
+    c.tls_info.version = .tls_1_3;
+    try testing.expectEqualStrings("TLSv1.3", c.sslAttribute("protocol").?);
+    c.tls_info.alpn_protocol = null;
+    try testing.expectEqualStrings("", c.sslAttribute("alpn").?);
+    c.close();
+    s.finish();
+}

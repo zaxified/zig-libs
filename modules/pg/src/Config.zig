@@ -819,3 +819,60 @@ test "fromConninfo: scram_client_key and scram_server_key decoded to their 32 by
     defer plain.deinit();
     try testing.expect(plain.scram_client_key == null and plain.scram_server_key == null);
 }
+
+test "mutation 2026-12-03: an empty oauth_ca_file is unset, as the other empty oauth_* options" {
+    var sc: config.Scripted = .{ .vars = &.{.{ "HOME", "/home/t" }} };
+    var cfg = try fromConninfo(testing.allocator, "host=a user=u oauth_issuer=https://iss.example oauth_ca_file=''", sc.environment("t"), null);
+    defer cfg.deinit();
+    try testing.expect(cfg.oauth_issuer != null);
+    try testing.expectEqual(@as(?[]const u8, null), cfg.oauth_ca_file);
+}
+
+test "mutation 2026-12-03: scramKey is the 32 decoded bytes, or null for anything else" {
+    // Exactly 32 bytes: 44 characters with one pad.
+    var ck: [32]u8 = undefined;
+    for (&ck, 0..) |*b, i| b.* = @intCast(0x80 + i);
+    var enc: [44]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&enc, &ck);
+    try testing.expectEqualSlices(u8, &ck, &scramKey(&enc).?);
+    try testing.expectEqual(@as(?[32]u8, null), scramKey(null));
+    // 16 bytes (24 characters): shorter than a key.
+    try testing.expectEqual(@as(?[32]u8, null), scramKey("AAAAAAAAAAAAAAAAAAAAAA=="));
+    // 33 bytes (44 characters, no pad): longer than a key.
+    try testing.expectEqual(@as(?[32]u8, null), scramKey("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+    // Not a multiple of four characters.
+    try testing.expectEqual(@as(?[32]u8, null), scramKey(enc[0..43]));
+    // The right length, but not base64.
+    var bad = enc;
+    bad[7] = '!';
+    try testing.expectEqual(@as(?[32]u8, null), scramKey(&bad));
+}
+
+test "mutation 2026-12-03: deinit wipes the SCRAM pass-through keys (read after the call, as the memory lies)" {
+    const sc: config.Scripted = .{};
+    var ck: [32]u8 = undefined;
+    for (&ck, 0..) |*b, i| b.* = @intCast(i);
+    var sk: [32]u8 = undefined;
+    for (&sk, 0..) |*b, i| b.* = @intCast(255 - i);
+    var ckb: [44]u8 = undefined;
+    var skb: [44]u8 = undefined;
+    var buf: [160]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "host=a user=u scram_client_key={s} scram_server_key={s}", .{
+        std.base64.standard.Encoder.encode(&ckb, &ck), std.base64.standard.Encoder.encode(&skb, &sk),
+    });
+    var cfg = try fromConninfo(testing.allocator, text, sc.environment("t"), null);
+    const cp: [*]const volatile u8 = @ptrCast(&cfg.scram_client_key.?);
+    const sp: [*]const volatile u8 = @ptrCast(&cfg.scram_server_key.?);
+    cfg.deinit();
+    // `deinit` ends with `cfg.* = undefined`, which the safe modes fill with
+    // 0xaa whatever came before, so this tells the wipe from its absence only
+    // where that store is dropped (ReleaseFast); there a skipped wipe leaves the key.
+    var got_c: [32]u8 = undefined;
+    var got_s: [32]u8 = undefined;
+    for (0..32) |i| {
+        got_c[i] = cp[i];
+        got_s[i] = sp[i];
+    }
+    try testing.expect(!std.mem.eql(u8, &ck, &got_c));
+    try testing.expect(!std.mem.eql(u8, &sk, &got_s));
+}

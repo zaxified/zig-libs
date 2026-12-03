@@ -2694,8 +2694,8 @@ hashdigest	ReleaseFast	blake2b	1	0	0e1e86fe2e2d2033	374fd3c007d2890b
 # positive control 2026-11-30: a branch on the verdict and std.fmt hex each
 # add contexts (scram 1, md5 2).
 # 2026-12-02 — digest only (SASLprep, PLUS, P2.7/P2.8): re-measured, 0 in-file (witness only).
-pg	ReleaseFast	scram	1	0	86fa1b84968ae40d	6d23ac5df42b182f
-pg	ReleaseFast	md5	1	0	8365b24bd791a12c	b8e85b22920de75e
+pg	ReleaseFast	scram	1	0	0c35b28286ba6799	6d23ac5df42b182f
+pg	ReleaseFast	md5	1	0	a52f191ac72a08f4	b8e85b22920de75e
 
 # sasl (2026-12-03) — client: SCRAM-SHA-1/256/512 with the password tainted
 # (PBKDF2, the keys, the proof declassified where it goes on the wire, the

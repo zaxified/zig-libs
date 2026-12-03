@@ -319,3 +319,62 @@ test "buildSecret over a prepared password: the secret of what SASLprep gives" {
     defer testing.allocator.free(prepared);
     try testing.expectEqualStrings(try buildSecret(&b1, "IX", &salt, 4096), try buildSecret(&b2, prepared, &salt, 4096));
 }
+
+test "mutation 2026-12-03: an e= server-final is ServerRejected, not a state error" {
+    var buf: [256]u8 = undefined;
+    var c = try Client.init("user", rfc_nonce);
+    _ = try c.clientFinal(rfc_server_first, "pencil", .{}, &buf);
+    try testing.expectError(error.ServerRejected, c.verifyServerFinal("e=invalid-proof"));
+}
+
+test "mutation 2026-12-03: the iteration cap is inclusive (a count equal to max_iterations is accepted)" {
+    var buf: [256]u8 = undefined;
+    var c = try Client.init("user", rfc_nonce);
+    // rfc_server_first asks for 4096; a cap of exactly 4096 allows it, 4095 does not.
+    _ = try c.clientFinal(rfc_server_first, "pencil", .{ .max_iterations = 4096 }, &buf);
+    var d = try Client.init("user", rfc_nonce);
+    try testing.expectError(error.IterationCountRefused, d.clientFinal(rfc_server_first, "pencil", .{ .max_iterations = 4095 }, &buf));
+}
+
+test "mutation 2026-12-03: a bound exchange puts the whole certificate hash in c= (RFC 5802 section 7)" {
+    const hash: [32]u8 = blk: {
+        var h: [32]u8 = undefined;
+        for (&h, 0..) |*b, i| b.* = @intCast(0x40 + i);
+        break :blk h;
+    };
+    var c = try Client.initBound("user", rfc_nonce, .{ .tls_server_end_point = &hash });
+    var buf: [512]u8 = undefined;
+    const final = try c.clientFinal(rfc_server_first, "pencil", .{}, &buf);
+    // c= is the base64 of the GS2 header and then the channel-binding data.
+    const header = "p=tls-server-end-point,,";
+    var raw: [header.len + 32]u8 = undefined;
+    @memcpy(raw[0..header.len], header);
+    @memcpy(raw[header.len..], &hash);
+    var b64: [std.base64.standard.Encoder.calcSize(raw.len)]u8 = undefined;
+    var want_buf: [128]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "c={s},r=", .{std.base64.standard.Encoder.encode(&b64, &raw)});
+    try testing.expect(std.mem.startsWith(u8, final, want));
+}
+
+test "mutation 2026-12-03: clientFirst into a buffer that is too small is NoSpaceLeft" {
+    var c = try Client.init("user", rfc_nonce);
+    var small: [4]u8 = undefined;
+    try testing.expectError(error.NoSpaceLeft, c.clientFirst(&small));
+}
+
+test "mutation 2026-12-03: deinit wipes the server signature the exchange kept" {
+    var buf: [256]u8 = undefined;
+    var c = try Client.init("user", rfc_nonce);
+    _ = try c.clientFinal(rfc_server_first, "pencil", .{}, &buf);
+    var before: [32]u8 = undefined;
+    @memcpy(&before, c.inner.server_signature[0..32]);
+    // Not all zero or the check below proves nothing.
+    try testing.expect(!std.mem.allEqual(u8, &before, 0));
+    c.deinit();
+    // `deinit` leaves the struct undefined (0xaa in the safe modes), so the
+    // memory is read through a volatile pointer, as it lies after the call.
+    const p: [*]const volatile u8 = @ptrCast(&c.inner.server_signature);
+    var after: [32]u8 = undefined;
+    for (&after, 0..) |*b, i| b.* = p[i];
+    try testing.expect(!std.mem.eql(u8, &before, &after));
+}

@@ -1583,3 +1583,95 @@ test "SCRAM: the password is SASLprep'd before it keys the proof (RFC 4013 as Po
     try testing.expectEqual(Event.ready, try r.drive(&s, &w, null, null));
     try testing.expect(s.scram_client.?.verified());
 }
+
+/// The ClientKey and ServerKey of "pw-zig-libs" under the recorded salt and
+/// count (RFC 5802 section 3, derived with std).
+fn recordedKeys(r: *const ScramRecording) ![2][32]u8 {
+    const sf = r.msgs[1].payload[4..];
+    var it = std.mem.splitScalar(u8, sf, ',');
+    _ = it.next();
+    const salt_b64 = it.next().?[2..];
+    const iters = try std.fmt.parseInt(u32, it.next().?[2..], 10);
+    var salt: [64]u8 = undefined;
+    const sn = try std.base64.standard.Decoder.calcSizeForSlice(salt_b64);
+    try std.base64.standard.Decoder.decode(salt[0..sn], salt_b64);
+    const Mac = std.crypto.auth.hmac.sha2.HmacSha256;
+    var salted: [32]u8 = undefined;
+    try std.crypto.pwhash.pbkdf2(&salted, "pw-zig-libs", salt[0..sn], iters, Mac);
+    var keys: [2][32]u8 = undefined;
+    Mac.create(&keys[0], "Client Key", &salted);
+    Mac.create(&keys[1], "Server Key", &salted);
+    return keys;
+}
+
+test "mutation 2026-12-03: one SCRAM key given, the password supplies the other (the recorded 19.0 session)" {
+    const r = try ScramRecording.load();
+    const keys = try recordedKeys(&r);
+    var buf: [512]u8 = undefined;
+    const Given = enum { client, server };
+    for ([_]Given{ .client, .server }) |given| {
+        var s = Startup.init(testing.allocator, .{
+            .params = &user_params,
+            .password = "pw-zig-libs",
+            .test_nonce = r.nonce,
+            .scram_client_key = if (given == .client) &keys[0] else null,
+            .scram_server_key = if (given == .server) &keys[1] else null,
+        });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        w = .fixed(&buf);
+        try testing.expectEqual(Event.ready, try r.drive(&s, &w, null, null));
+        try testing.expect(s.scram_client.?.verified());
+    }
+}
+
+test "mutation 2026-12-03: SCRAM pass-through needs both keys, is a policy-checked SCRAM login and names its method" {
+    const offer = comptime tmsg('R', "\x00\x00\x00\x0aSCRAM-SHA-256\x00\x00");
+    const ck: [32]u8 = @splat(1);
+    const sk: [32]u8 = @splat(2);
+    var buf: [512]u8 = undefined;
+    // One key and no password: the missing password is reported at the offer
+    // (passwordFor), before anything is sent.
+    for ([_][2]?*const [32]u8{ .{ &ck, null }, .{ null, &sk } }) |keys| {
+        var s = Startup.init(testing.allocator, .{ .params = &user_params, .test_nonce = "nonce", .scram_client_key = keys[0], .scram_server_key = keys[1] });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        w = .fixed(&buf);
+        try testing.expectError(error.PasswordRequired, drive(&s, offer, &w));
+        try testing.expectEqual(@as(usize, 0), w.buffered().len);
+    }
+    // Both keys: no password needed, the method is recorded, the response goes out.
+    {
+        var s = Startup.init(testing.allocator, .{ .params = &user_params, .test_nonce = "nonce", .scram_client_key = &ck, .scram_server_key = &sk });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        w = .fixed(&buf);
+        try testing.expectEqual(Event.more, try drive(&s, offer, &w));
+        try testing.expectEqual(Method.scram_sha_256, s.method.?);
+        try testing.expect(w.buffered().len != 0);
+    }
+    // Both keys, but require_auth does not allow SCRAM: refused as with a password.
+    {
+        var s = Startup.init(testing.allocator, .{ .params = &user_params, .test_nonce = "nonce", .allowed = .initOne(.password), .scram_client_key = &ck, .scram_server_key = &sk });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        w = .fixed(&buf);
+        try testing.expectError(error.AuthMethodNotAllowed, drive(&s, offer, &w));
+    }
+}
+
+test "mutation 2026-12-03: a bearer token the exchange cannot carry is OAuthTokenInvalid, not an allocation failure" {
+    var sess = try tokenSession("a\x01b");
+    defer sess.deinit();
+    var s = Startup.init(testing.allocator, .{ .params = &user_params, .oauth = &sess });
+    defer s.deinit();
+    var buf: [256]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try s.begin(&w);
+    w = .fixed(&buf);
+    try testing.expectError(error.OAuthTokenInvalid, drive(&s, oauth_offer, &w));
+}
