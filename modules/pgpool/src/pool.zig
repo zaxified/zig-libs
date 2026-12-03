@@ -309,7 +309,7 @@ pub fn Pool(comptime M: type) type {
         pub fn maintain(p: *Self) bool {
             while (p.takeStale()) |v| p.destroy(v.pooled, v.why);
             while (true) {
-                const t = p.now();
+                const t = p.clockNow();
                 p.mutex.lockUncancelable(p.io);
                 if (p.closed or p.total >= p.min_size) {
                     p.mutex.unlock(p.io);
@@ -357,7 +357,7 @@ pub fn Pool(comptime M: type) type {
 
         // ── internals ───────────────────────────────────────────────────
 
-        fn now(p: *Self) Io.Timestamp {
+        fn clockNow(p: *Self) Io.Timestamp {
             if (@hasDecl(M, "now")) return p.manager.now(p.io);
             return Io.Clock.boot.now(p.io);
         }
@@ -500,7 +500,7 @@ pub fn Pool(comptime M: type) type {
                 p.mutex.unlock(p.io);
                 return e;
             };
-            const t = p.now();
+            const t = p.clockNow();
             pooled.* = .{ .conn = c, .pool = p, .created = t, .expires = p.expiry(t), .idle_since = t };
             p.mutex.lockUncancelable(p.io);
             p.creating -= 1;
@@ -529,7 +529,7 @@ pub fn Pool(comptime M: type) type {
 
         /// Null when `c` may be handed out now; else why it is closed.
         fn fresh(p: *Self, c: *Pooled) Io.Cancelable!?Why {
-            const t = p.now();
+            const t = p.clockNow();
             if (c.expires) |e| if (t.nanoseconds >= e.nanoseconds) return .lifetime;
             const idle_for = t.nanoseconds - c.idle_since.nanoseconds;
             if (p.max_idle) |m| if (idle_for >= m.nanoseconds) return .idle;
@@ -542,9 +542,9 @@ pub fn Pool(comptime M: type) type {
 
         /// `release`: recycled into the pool (a waiter first), or closed.
         fn put(p: *Self, c: *Pooled) void {
-            if (c.expires) |e| if (p.now().nanoseconds >= e.nanoseconds) return p.destroy(c, .lifetime);
+            if (c.expires) |e| if (p.clockNow().nanoseconds >= e.nanoseconds) return p.destroy(c, .lifetime);
             if (!p.manager.recycle(c.conn)) return p.destroy(c, .release);
-            c.idle_since = p.now();
+            c.idle_since = p.clockNow();
             p.mutex.lockUncancelable(p.io);
             if (p.closed) {
                 p.mutex.unlock(p.io);
@@ -611,7 +611,7 @@ pub fn Pool(comptime M: type) type {
 
         /// An idle connection `maintain` closes, taken out of the pool.
         fn takeStale(p: *Self) ?Stale {
-            const t = p.now();
+            const t = p.clockNow();
             p.mutex.lockUncancelable(p.io);
             defer p.mutex.unlock(p.io);
             if (p.closed) return null;
