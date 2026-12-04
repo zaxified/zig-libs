@@ -16,11 +16,6 @@ const SliceSrc = core.SliceSrc;
 const RingSrc = core.RingSrc;
 const PeekSrc = core.PeekSrc;
 
-fn nanSkip(p: anytype) bool {
-    if (@hasField(@TypeOf(p), "nan")) return p.nan == .skip;
-    return false;
-}
-
 // ── generic drivers over a core ─────────────────────────────────────────────
 
 /// Batch driver for a single-input, single-output core. `Core` provides
@@ -29,7 +24,7 @@ pub fn batch1(comptime T: type, comptime Core: type, in: []const T, out: []T, p:
     core.checkFloat(T);
     try core.checkLen(in.len, &.{out.len});
     var c = try Core.init(p);
-    runCore(T, &c, in, out, nanSkip(p));
+    runCore(T, &c, in, out, core.nanSkip(p));
     return Core.lookback(p);
 }
 
@@ -140,7 +135,7 @@ pub fn Rec1(comptime T: type, comptime Params: type, comptime Core: type) type {
         last: ?T = null,
 
         pub fn init(p: Params) Error!Self {
-            return .{ .c = try Core.init(p), .skip = nanSkip(p), .p = p };
+            return .{ .c = try Core.init(p), .skip = core.nanSkip(p), .p = p };
         }
         /// Back to the state `init` returned: no bar seen, `value()` null.
         pub fn reset(self: *Self) void {

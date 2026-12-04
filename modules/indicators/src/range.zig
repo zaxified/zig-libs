@@ -12,11 +12,6 @@ const Unstable = core.Unstable;
 const Bar = core.Bar;
 const pf = core.pf;
 
-fn nanSkip(p: anytype) bool {
-    if (@hasField(@TypeOf(p), "nan")) return p.nan == .skip;
-    return false;
-}
-
 fn barHasNan(b: Bar(f64)) bool {
     return core.isNan(b.high) or core.isNan(b.low) or core.isNan(b.close);
 }
@@ -26,7 +21,7 @@ pub fn batchBars(comptime T: type, comptime Core: type, hs: []const T, ls: []con
     core.checkFloat(T);
     try core.checkLen(hs.len, &.{ ls.len, cs.len, out.len });
     var c = try Core.init(p);
-    const skip = nanSkip(p);
+    const skip = core.nanSkip(p);
     if (@hasDecl(Core, "steadyRun") and !skip) {
         // Step through the warm-up, then the core's tight loop (bitwise `step`).
         var i: usize = 0;
@@ -61,7 +56,7 @@ pub fn BarStream(comptime T: type, comptime Params: type, comptime Core: type) t
         last: ?T = null,
 
         pub fn init(p: Params) Error!Self {
-            return .{ .c = try Core.init(p), .skip = nanSkip(p), .p = p };
+            return .{ .c = try Core.init(p), .skip = core.nanSkip(p), .p = p };
         }
         /// Back to the state `init` returned: no bar seen, `value()` null.
         pub fn reset(self: *Self) void {

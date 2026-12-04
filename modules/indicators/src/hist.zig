@@ -133,11 +133,6 @@ pub const PRing = struct {
     }
 };
 
-fn nanSkip(p: anytype) bool {
-    if (@hasField(@TypeOf(p), "nan")) return p.nan == .skip;
-    return false;
-}
-
 fn scratchLenOf(comptime Core: type, p: anytype) usize {
     if (@hasDecl(Core, "scratchLen")) return Core.scratchLen(p);
     return 0;
@@ -181,7 +176,7 @@ pub fn batch(comptime T: type, comptime Core: type, ins: [nf(Core.In)][]const T,
         c.bind(scratch[0..need]);
     }
     const h = SliceHist(T, Core.In){ .xs = ins };
-    const skip = nanSkip(p);
+    const skip = core.nanSkip(p);
     var last: ?Core.Out = null;
     for (0..n) |i| {
         const x = h.at(i);
@@ -235,7 +230,7 @@ pub fn Stream(comptime T: type, comptime Params: type, comptime Core: type) type
             const sl = scratchLenOf(Core, p);
             var c = try Core.init(p);
             if (@hasDecl(Core, "scratchLen")) c.bind(buf[rl * k .. need]);
-            return .{ .c = c, .buf = buf[0 .. rl * k], .ring_len = rl, .scratch_len = sl, .skip = nanSkip(p), .p = p };
+            return .{ .c = c, .buf = buf[0 .. rl * k], .ring_len = rl, .scratch_len = sl, .skip = core.nanSkip(p), .p = p };
         }
         /// Back to the state `init` returned: no bar seen, `value()` null, the ring cleared.
         pub fn reset(self: *Self) void {

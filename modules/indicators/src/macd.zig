@@ -160,16 +160,11 @@ pub const MacdfixCore = struct {
     }
 };
 
-fn nanSkip(p: anytype) bool {
-    if (@hasField(@TypeOf(p), "nan")) return p.nan == .skip;
-    return false;
-}
-
 fn batch3(comptime T: type, comptime Core: type, in: []const T, o_macd: []T, o_sig: []T, o_hist: []T, p: anytype) Error!usize {
     core.checkFloat(T);
     try core.checkLen(in.len, &.{ o_macd.len, o_sig.len, o_hist.len });
     var c = try Core.init(p);
-    const skip = nanSkip(p);
+    const skip = core.nanSkip(p);
     const nan = std.math.nan(T);
     var last = MacdOut(T){ .macd = nan, .signal = nan, .hist = nan };
     if (!skip) {
@@ -226,7 +221,7 @@ fn Rec3(comptime T: type, comptime Params: type, comptime Core: type) type {
         last: ?MacdOut(T) = null,
 
         pub fn init(p: Params) Error!Self {
-            return .{ .c = try Core.init(p), .skip = nanSkip(p), .p = p };
+            return .{ .c = try Core.init(p), .skip = core.nanSkip(p), .p = p };
         }
         /// Back to the state `init` returned: no bar seen, `value()` null.
         pub fn reset(self: *Self) void {

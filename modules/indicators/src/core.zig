@@ -132,6 +132,12 @@ pub fn fillNan(comptime T: type, out: []T) void {
     @memset(out, std.math.nan(T));
 }
 
+/// True when the params carry `nan = .skip` (params without a `nan` field never skip).
+pub inline fn nanSkip(p: anytype) bool {
+    if (@hasField(@TypeOf(p), "nan")) return p.nan == .skip;
+    return false;
+}
+
 pub fn isNan(x: f64) bool {
     return std.math.isNan(x);
 }
