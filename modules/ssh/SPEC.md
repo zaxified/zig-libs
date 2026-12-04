@@ -46,8 +46,8 @@ reason.
 | `agent` key management (`Add`, `Remove`, `Lock`), `ForwardToAgent` / `RequestAgentForwarding` | — | Backlog: a library client signing with the user's running agent needs neither |
 | `knownhosts` (`New`, `Line`, hashed hosts, `@revoked`) | `knownhosts` | done; `@cert-authority` as a `CertChecker` trust source: Backlog (small) |
 | Sessions: exec, shell, subsystem, pty, env, signals, exit status, several channels | `connection` | done |
-| `direct-tcpip` / `tcpip-forward` (client) | `connection` | done; server side refused (the module never opens sockets) |
-| Server API handing channels and requests to the application (`NewServerConn`, `NewChannel`, `Request`) | — | open: the server runs one-shot `CommandHandler`s; a streamed API is the largest remaining P3 piece |
+| `direct-tcpip` / `tcpip-forward` | `connection` (client), `serverconn` (server: handed to the application, which owns the sockets) | done |
+| Server API handing channels and requests to the application (`NewServerConn`, `NewChannel` Accept/Reject, `Request` Reply, global requests, `Conn.OpenChannel`/`SendRequest`, `Permissions`) | `serverconn` (`newServerConn`, `ServerConn.next`, `Channel`) | done (2026-12-04; pulled events instead of Go channels; podman lane: exec stream, `-W`, `-R`) |
 | `streamlocal@openssh.com` (Unix-socket forwarding) | — | open |
 | GSSAPI (`GSSAPIWithMICAuthMethod`) | — | open |
 | `Insecure*` algorithms (DSA, CBC, 3DES, RC4, SHA-1 DH, `ssh-rsa`) as explicit opt-in | — | open; never default |
@@ -295,6 +295,25 @@ reason.
   their bodies (std's X25519, the `mlkem` module's ML-KEM and the modexp frames included); the KEX rounds, `installCipher`,
   `deriveKeys` and `writePacket`/`readPacket` burn theirs (`burn.zig`). `stackprobe_test.zig` and
   `stackprobe2_test.zig` probe each method and role and a whole handshake per role for residue.
+- **The server's connection protocol in Go's shape (`serverconn.zig`).** Go hands a server's channels and
+  requests out on Go channels read by goroutines; with a single-owner transport this module pulls them
+  instead: `ServerConn.next` returns one `Event` per client action, in wire order (`new_channel`,
+  `channel_request`, `global_request`, `data`, `eof`, `closed`, `disconnected`). A blocking call
+  (`Channel.read` with nothing buffered, `write` waiting for window, `sendRequest` waiting for its reply,
+  `openChannel`) reads the connection meanwhile and queues what it meets, at most
+  `Options.max_pending_events` (then `error.TooManyPendingEvents`: a client flooding opens or requests
+  while the application is blocked cannot grow memory). Every event's slices live in a heap copy of its
+  packet, freed at the next `next`. An open or a `want_reply` request the application did not answer by
+  then is refused (OPEN_FAILURE `administratively_prohibited` / FAILURE), Go's `Reject` and
+  `DiscardRequests`; a late answer is `error.StaleEvent`, so a reply can never be sent for the wrong
+  request. Flow control is Go's: the window is re-granted only as the application reads (one
+  WINDOW_ADJUST per half window), so a channel's unread data never exceeds `Options.window_size`;
+  extended data from the client is counted and re-granted at once. The peer's CLOSE is answered with
+  ours immediately (§5.3) and after our CLOSE only the peer's CLOSE is applied. A `*Channel` lives until
+  the `next` after its `.closed` event. Authentication messages after success are ignored (RFC 4252
+  §5.1); any other unexpected message is `ProtocolError`. The module still opens no socket: a
+  `direct-tcpip` target or a `tcpip-forward` listener is the application's (the `connection` one-shot
+  server keeps refusing both).
 - **Public keys and `known_hosts` (`keys.zig`, `knownhosts.zig`).** `PublicKey.parse`/`verify`/`eql`,
   `fingerprintSha256`/`fingerprintMd5` (byte-equal to `ssh-keygen -lf`), the `authorized_keys` line
   parser (quoted options), `AuthorizedKeysIterator`, `findAuthorizedKey` and `writeAuthorizedKey` work
@@ -529,6 +548,19 @@ proves interop). `zig build interop-ssh` drives the Go `x/crypto/ssh` oracle (`t
   `force-command` `sshd` must apply; the same with the CA not trusted (refused); its `ssh` with
   `@cert-authority` and `CertificateFile` against our server presenting a hybrid host certificate
   `certs.sign` made. Run 2026-12-04 against OpenSSH_10.6p2: all 11 lane cases agree.
+- **`serverconn` (the Go-shape server API):** canned plaintext streams byte-assert every message the server
+  sends: a session driven by the application (open, `exec` reply, stdin read, stdout/stderr, `exit-status`,
+  EOF, CLOSE), opens and requests left unanswered refused at the next `next`, a reject with its reason and a
+  `tcpip-forward` reply carrying the bound port, `StaleEvent` for late and double answers, window overrun and
+  over-size packets refused, the window granted back per half window as the application reads, a write
+  waiting for window space and cut to the client's maximum packet size, the channel and pending-event
+  limits, channels the server opens (confirmed, refused with a reason, a zero maximum packet size), its
+  channel and global requests, the drop of traffic after our CLOSE, `exit-signal`, the payload decoders on
+  truncated input; loopback, our `connection.Connection` against a `ServerConn` application: a session,
+  `direct-tcpip` echo and a remote forward with the server opening `forwarded-tcpip` back. Live (podman lane,
+  OpenSSH 10.6p2's `ssh` against a `ServerConn` application): `SetEnv` + `exec` with stdin streamed and exit
+  status 3, `ssh -W` echoed, `ssh -W` refused with a reason (`ssh` prints it), `ssh -R 0:…` answered with a
+  port and the `forwarded-tcpip` channel connected by `ssh` to a listener of the lane.
 - **Certificates, live on the host** (`test-ssh`, OpenSSH 10.2): `ssh-keygen -s` user certificates for
   every classic key type with options and a validity window, parsed field by field and verified, one
   byte of the key id flipped (`BadSignature`); a host certificate under an RSA CA (`rsa-sha2-512`
@@ -726,6 +758,7 @@ can reach is named below it.
 | ssh-agent client: list, sign (ed25519; rsa with the rsa-sha2-512 flag), FAILURE for a key it lacks | OpenSSH `ssh-agent` + `ssh-add` live, signatures used for publickey auth against `sshd` | `src/interop_test.zig` |
 | Banners, `source-address` | OpenSSH `ssh` against our server | `src/interop_test.zig` |
 | Channels: session, exec, shell, pty-req, window-change, env, signal/exit-signal, flow control, several channels per connection, `direct-tcpip`, `tcpip-forward` | OpenSSH live, both roles (ControlMaster for the server's multiplexing) | `src/interop_test.zig` |
+| Server API (`serverconn`): channel open accept/reject, channel and global requests, streamed data, `exit-status`, server-opened `forwarded-tcpip` | OpenSSH portable `ssh` in podman: `SetEnv` + `exec`, `-W` (accepted and refused), `-R` | `tools/interop.zig` |
 | `authorized_keys`, fingerprints, `known_hosts` (hashed too) | `ssh-keygen -lf` / `-H` outputs | `src/keys.zig`, `src/knownhosts.zig` |
 
 **Self-only, by necessity:** the client half of the §8 password change (`PasswordChanger`). No

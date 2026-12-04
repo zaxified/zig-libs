@@ -1061,6 +1061,281 @@ fn hostbasedServerCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.proce
     return refused;
 }
 
+// ── the Go-shape server API (`ssh.serverconn`) against OpenSSH's `ssh` ─────
+//
+// The application side of each case is written against `ServerConn.next`:
+// channels accepted or refused with a reason, requests answered, data read
+// and written as a stream, a channel opened back to the client.
+
+const GoShape = enum {
+    /// `SetEnv` + `exec` with stdin streamed in, stdout/stderr and an exit
+    /// status out.
+    exec_stream,
+    /// `ssh -W 127.0.0.1:7` (stdio forwarding, a `direct-tcpip` channel):
+    /// the application echoes.
+    stdio_forward,
+    /// `ssh -W` to a target the application refuses with a reason.
+    stdio_refused,
+    /// `ssh -R 0:127.0.0.1:<port>`: `tcpip-forward` answered with a port, a
+    /// `forwarded-tcpip` channel opened back, `ssh` connecting it to a
+    /// listener of ours.
+    remote_forward,
+};
+
+const GoShapeOutcome = struct {
+    env_seen: bool = false,
+    exec_seen: bool = false,
+    back: [64]u8 = undefined,
+    back_len: usize = 0,
+    target_got: [64]u8 = undefined,
+    target_len: usize = 0,
+    forward_kind: [32]u8 = undefined,
+    forward_kind_len: usize = 0,
+};
+
+/// One connection served through `ssh.serverconn`.
+fn goShapeApp(conn: *ssh.serverconn.ServerConn, case: GoShape, out: *GoShapeOutcome) !void {
+    var stdin_buf: [256]u8 = undefined;
+    var stdin_len: usize = 0;
+    while (true) switch (try conn.next()) {
+        .new_channel => |nc| {
+            if (std.mem.eql(u8, nc.kind, "session") and case == .exec_stream) {
+                _ = try nc.accept();
+            } else if (std.mem.eql(u8, nc.kind, "direct-tcpip")) {
+                const d = try ssh.serverconn.DirectTcpip.parse(nc.extra);
+                if (case == .stdio_forward and std.mem.eql(u8, d.host, "127.0.0.1") and d.port == 7) {
+                    _ = try nc.accept();
+                } else try nc.reject(.connect_failed, "no route here");
+            } else try nc.reject(.unknown_channel_type, "not served");
+        },
+        .channel_request => |r| {
+            if (std.mem.eql(u8, r.kind, "env")) {
+                const e = try ssh.serverconn.EnvRequest.parse(r.payload);
+                out.env_seen = std.mem.eql(u8, e.name, "ZIGLIBS") and std.mem.eql(u8, e.value, "goshape");
+                try r.reply(out.env_seen, "");
+            } else if (std.mem.eql(u8, r.kind, "exec")) {
+                out.exec_seen = std.mem.eql(u8, try ssh.serverconn.stringPayload(r.payload), "upper");
+                try r.reply(out.exec_seen, "");
+            } else try r.reply(false, "");
+        },
+        .global_request => |r| {
+            if (case != .remote_forward or !std.mem.eql(u8, r.kind, "tcpip-forward")) {
+                try r.reply(false, "");
+                continue;
+            }
+            const f = try ssh.serverconn.TcpipForward.parse(r.payload);
+            var pb: [4]u8 = undefined;
+            try r.reply(true, if (f.port == 0) ssh.serverconn.tcpipForwardReply(&pb, 4242) else "");
+            var eb: [300]u8 = undefined;
+            const ch = try conn.openChannel("forwarded-tcpip", try ssh.serverconn.forwardedTcpipExtra(&eb, f.bind_address, 4242, "203.0.113.5", 40001));
+            try ch.write("hello-R");
+            try ch.closeWrite();
+            while (true) {
+                const n = try ch.read(out.back[out.back_len..]);
+                if (n == 0) break;
+                out.back_len += n;
+            }
+            try ch.close();
+            return; // ssh -N never ends on its own: we hang up
+        },
+        .data => |ch| {
+            var buf: [256]u8 = undefined;
+            const n = try ch.read(&buf);
+            if (std.mem.eql(u8, ch.kind(), "direct-tcpip")) {
+                if (n > 0) try ch.write(buf[0..n]);
+            } else {
+                const k = @min(n, stdin_buf.len - stdin_len);
+                @memcpy(stdin_buf[stdin_len..][0..k], buf[0..k]);
+                stdin_len += k;
+            }
+        },
+        .eof => |ch| {
+            if (std.mem.eql(u8, ch.kind(), "direct-tcpip")) {
+                try ch.closeWrite();
+                try ch.close();
+            } else {
+                var buf: [256]u8 = undefined;
+                while (true) {
+                    const n = try ch.read(&buf);
+                    if (n == 0) break;
+                    const k = @min(n, stdin_buf.len - stdin_len);
+                    @memcpy(stdin_buf[stdin_len..][0..k], buf[0..k]);
+                    stdin_len += k;
+                }
+                var up: [256]u8 = undefined;
+                try ch.write(std.ascii.upperString(&up, stdin_buf[0..stdin_len]));
+                try ch.writeStderr("note from the application\n");
+                try ch.exit(3);
+            }
+        },
+        .closed => {},
+        .disconnected => return,
+    };
+}
+
+/// The `-R` target: one connection, "hello-R" expected, "ok-R" answered.
+const Target = struct {
+    listener: *std.Io.net.Server,
+    io: std.Io,
+    got: [64]u8 = undefined,
+    got_len: usize = 0,
+    err: ?anyerror = null,
+
+    fn run(self: *Target) void {
+        self.body() catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn body(self: *Target) !void {
+        var fds = [_]std.posix.pollfd{.{ .fd = self.listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&fds, 60_000) == 0) return error.PeerNeverConnected;
+        const stream = try self.listener.accept(self.io);
+        defer stream.close(self.io);
+        var rb: [256]u8 = undefined;
+        var wb: [256]u8 = undefined;
+        var sr = stream.reader(self.io, &rb);
+        var sw = stream.writer(self.io, &wb);
+        try sr.interface.readSliceAll(self.got[0..7]);
+        self.got_len = 7;
+        try sw.interface.writeAll("ok-R");
+        try sw.interface.flush();
+    }
+};
+
+const ChkAuth = struct {
+    blob: []const u8,
+    fn check(ctx: *anyopaque, _: []const u8, _: []const u8, key_blob: []const u8) bool {
+        const self: *ChkAuth = @ptrCast(@alignCast(ctx));
+        return std.mem.eql(u8, key_blob, self.blob);
+    }
+};
+
+/// The container's `ssh` (ed25519 user key `/w/chk`) against our server
+/// whose connection protocol is the application in `goShapeApp`.
+fn goShapeCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, dir: []const u8, case: GoShape) !bool {
+    var host_keys = [1]ssh.server.HostKey{testKey(0x70)};
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&host_keys));
+    const port = try freePort(io);
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var ck_buf: [512]u8 = undefined;
+    const ck_text = try readFile(gpa, io, dir, "chk.pub");
+    defer gpa.free(ck_text);
+    var auth: ChkAuth = .{ .blob = try pubBlobOf("ssh-ed25519", ck_text, &ck_buf) };
+
+    // The -R target, on the host's loopback (the container shares it).
+    const tport = try freePort(io);
+    const taddr = try std.Io.net.IpAddress.parse("127.0.0.1", tport);
+    var tlistener = try taddr.listen(io, .{ .reuse_address = true });
+    defer tlistener.deinit(io);
+    var target: Target = .{ .listener = &tlistener, .io = io };
+    var target_thread: ?std.Thread = if (case == .remote_forward) try std.Thread.spawn(.{}, Target.run, .{&target}) else null;
+    defer if (target_thread) |th| th.join();
+
+    var pbuf: [8]u8 = undefined;
+    const port_s = try std.mem.print(&pbuf, "{d}", .{port});
+    var rbuf_arg: [64]u8 = undefined;
+    const tail: []const []const u8 = switch (case) {
+        .exec_stream => &.{ "-o", "SetEnv=ZIGLIBS=goshape", "alice@127.0.0.1", "upper" },
+        .stdio_forward => &.{ "-W", "127.0.0.1:7", "alice@127.0.0.1" },
+        .stdio_refused => &.{ "-o", "LogLevel=VERBOSE", "-W", "10.9.8.7:22", "alice@127.0.0.1" },
+        .remote_forward => &.{ "-N", "-o", "ExitOnForwardFailure=yes", "-R", try std.mem.print(&rbuf_arg, "0:127.0.0.1:{d}", .{tport}), "alice@127.0.0.1" },
+    };
+    const mount = try mountArg(gpa, dir);
+    defer gpa.free(mount);
+    const head = [_][]const u8{
+        "podman", "run",                          "--rm",      "-i",            "--network", "host",              "--security-opt", "label=disable", "-v",                 mount, ossh_image,
+        "ssh",    "-F",                           "/dev/null", "-p",            port_s,      "-i",                "/w/chk",         "-o",            "IdentitiesOnly=yes", "-o",  "StrictHostKeyChecking=no",
+        "-o",     "UserKnownHostsFile=/dev/null", "-o",        "BatchMode=yes", "-o",        "ConnectTimeout=20",
+    };
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    try argv.appendSlice(gpa, &head);
+    try argv.appendSlice(gpa, tail);
+    var child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .environ_map = env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(io);
+    {
+        const input: []const u8 = switch (case) {
+            .exec_stream => "abc from stdin\n",
+            .stdio_forward => "ping-W\n",
+            else => "",
+        };
+        var ib: [64]u8 = undefined;
+        var iw = child.stdin.?.writerStreaming(io, &ib);
+        try iw.interface.writeAll(input);
+        try iw.interface.flush();
+        child.stdin.?.close(io);
+        child.stdin = null;
+    }
+
+    var outcome: GoShapeOutcome = .{};
+    var served = false;
+    var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    if (try std.posix.poll(&fds, 60_000) == 0) return error.PeerNeverConnected;
+    const stream = try listener.accept(io);
+    var stream_open = true;
+    defer if (stream_open) stream.close(io);
+    const rbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(rbuf);
+    const wbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(wbuf);
+    var sr = stream.reader(io, rbuf);
+    var sw = stream.writer(io, wbuf);
+    if (ssh.server.accept(&sr.interface, &sw.interface, gpa, .{ .host_keys = &host_keys })) |t_val| {
+        var t = t_val;
+        defer t.deinit();
+        if (ssh.serverconn.newServerConn(&t, gpa, .{ .authorized_key = .{ .ctx = &auth, .checkFn = ChkAuth.check } }, .{})) |conn_val| {
+            var conn = conn_val;
+            defer conn.deinit();
+            served = true;
+            goShapeApp(&conn, case, &outcome) catch |e| {
+                std.debug.print("goShapeApp ({t}): {t}\n", .{ case, e });
+                served = false;
+            };
+        } else |e| std.debug.print("newServerConn: {t}\n", .{e});
+    } else |e| std.debug.print("server handshake: {t}\n", .{e});
+    stream.close(io);
+    stream_open = false;
+    if (target_thread) |th| {
+        th.join();
+        target_thread = null;
+    }
+
+    var out_buf: [4096]u8 = undefined;
+    var out_r = child.stdout.?.readerStreaming(io, &out_buf);
+    const out = out_r.interface.allocRemaining(gpa, .limited(64 * 1024)) catch try gpa.dupe(u8, "");
+    defer gpa.free(out);
+    var err_buf: [4096]u8 = undefined;
+    var err_r = child.stderr.?.readerStreaming(io, &err_buf);
+    const err_text = err_r.interface.allocRemaining(gpa, .limited(64 * 1024)) catch try gpa.dupe(u8, "");
+    defer gpa.free(err_text);
+    const term = try child.wait(io);
+    const code: ?u8 = switch (term) {
+        .exited => |c| c,
+        else => null,
+    };
+    const ok = served and switch (case) {
+        .exec_stream => code == 3 and outcome.env_seen and outcome.exec_seen and
+            std.mem.eql(u8, out, "ABC FROM STDIN\n") and std.mem.find(u8, err_text, "note from the application") != null,
+        .stdio_forward => code == 0 and std.mem.eql(u8, out, "ping-W\n"),
+        .stdio_refused => code == 255 and std.mem.find(u8, err_text, "no route here") != null,
+        .remote_forward => target.err == null and std.mem.eql(u8, target.got[0..target.got_len], "hello-R") and
+            std.mem.eql(u8, outcome.back[0..outcome.back_len], "ok-R"),
+    };
+    if (!ok) std.debug.print("ssh -> our ServerConn ({t}): exit={?d} served={} out={s} back={s} target={s} ({?t})\nssh stderr:\n{s}\n", .{
+        case, code, served, out, outcome.back[0..outcome.back_len], target.got[0..target.got_len], target.err, err_text,
+    });
+    return ok;
+}
+
 fn opensshLane(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !u8 {
     try ensureImage(gpa, io, env);
     const dir = try makeWorkDir(gpa, io);
@@ -1096,6 +1371,10 @@ fn opensshLane(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Envir
         .{ .what = "our client -> sshd, hybrid host certificate + hybrid user certificate", .ok = try certClientCase(gpa, io, env, dir, true) },
         .{ .what = "our client -> sshd, host certificate under an untrusted CA (refused)", .ok = try certClientCase(gpa, io, env, dir, false) },
         .{ .what = "ssh -> our server, hybrid host certificate (@cert-authority) + hybrid user certificate", .ok = try certServerCase(gpa, io, env, dir) },
+        .{ .what = "ssh -> ServerConn: SetEnv + exec, stdin streamed, stdout/stderr, exit status 3", .ok = try goShapeCase(gpa, io, env, dir, .exec_stream) },
+        .{ .what = "ssh -W 127.0.0.1:7 -> ServerConn: direct-tcpip accepted, echoed", .ok = try goShapeCase(gpa, io, env, dir, .stdio_forward) },
+        .{ .what = "ssh -W -> ServerConn: direct-tcpip rejected with a reason (refused)", .ok = try goShapeCase(gpa, io, env, dir, .stdio_refused) },
+        .{ .what = "ssh -R 0:... -> ServerConn: tcpip-forward granted, forwarded-tcpip opened back", .ok = try goShapeCase(gpa, io, env, dir, .remote_forward) },
     };
     for (cases) |c| {
         std.debug.print("{s}: {s}\n", .{ if (c.ok) "ok  " else "FAIL", c.what });
