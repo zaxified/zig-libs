@@ -669,7 +669,13 @@ fn intToFloatExact(comptime F: type, x: anytype) ?F {
     if (mag == 0) return 0;
     const sig: u32 = 128 - @as(u32, @clz(mag)) - @as(u32, @ctz(mag));
     if (sig > std.math.floatMantissaBits(F) + 1) return null;
-    return @floatFromInt(x);
+    // Converted from the u128 magnitude, never from `X`: LLVM has no
+    // int-to-float library call wider than 128 bits on aarch64, so
+    // `@floatFromInt` of an i256 aborts the build there ("unsupported library
+    // call operation", full CI 2026-12-04). Both conversions are exact here.
+    const f: F = @floatFromInt(mag);
+    const signed = X == comptime_int or @typeInfo(X).int.signedness == .signed;
+    return if (signed and x < 0) -f else f;
 }
 
 fn toBigDecimal(gpa: Allocator, x: Value) ScanError!decimal.BigDecimal {
