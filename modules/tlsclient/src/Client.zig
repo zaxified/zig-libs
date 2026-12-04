@@ -474,7 +474,13 @@ pub fn exportKeyingMaterial(c: *const Client, label: []const u8, context: ?[]con
     switch (c.exporter) {
         .none => return error.ExporterUnavailable,
         .tls13 => |*e| switch (e.hash) {
-            inline else => |k| try tls13Export(HashOf(k), e.secret[0..HashOf(k).digest_length], label, context orelse "", out),
+            inline else => |k| {
+                const H = HashOf(k);
+                const Hkdf = crypto.kdf.hkdf.Hkdf(crypto.auth.hmac.Hmac(H));
+                tls13.keyschedule.tls13.exportKeyingMaterial(H, Hkdf, out, e.secret[0..H.digest_length], label, context orelse "") catch |err| return switch (err) {
+                    error.LabelTooLong, error.OutputTooLong => error.ExporterLengthInvalid,
+                };
+            },
         },
         .tls12 => |*e| {
             const alg: tls13.prf12.HashAlg = switch (e.hash) {
@@ -491,37 +497,6 @@ pub fn exportKeyingMaterial(c: *const Client, label: []const u8, context: ?[]con
             };
         },
     }
-}
-
-/// HKDF-Expand-Label (RFC 8446 §7.1) with a run-time length.
-fn expandLabelRt(comptime H: type, prk: *const [H.digest_length]u8, label: []const u8, context: []const u8, out: []u8) ExportError!void {
-    const Hkdf = crypto.kdf.hkdf.Hkdf(crypto.auth.hmac.Hmac(H));
-    if (out.len > 255 * H.digest_length or label.len > 255 - 6 or context.len > 255) return error.ExporterLengthInvalid;
-    var info: [2 + 1 + 255 + 1 + 255]u8 = undefined;
-    var n: usize = 0;
-    mem.writeInt(u16, info[0..2], @intCast(out.len), .big);
-    info[2] = @intCast(6 + label.len);
-    n = 3;
-    @memcpy(info[n..][0..6], "tls13 ");
-    n += 6;
-    @memcpy(info[n..][0..label.len], label);
-    n += label.len;
-    info[n] = @intCast(context.len);
-    n += 1;
-    @memcpy(info[n..][0..context.len], context);
-    n += context.len;
-    Hkdf.expand(out, info[0..n], prk.*);
-}
-
-fn tls13Export(comptime H: type, secret: *const [H.digest_length]u8, label: []const u8, context: []const u8, out: []u8) ExportError!void {
-    var empty: [H.digest_length]u8 = undefined;
-    H.hash("", &empty, .{});
-    var derived: [H.digest_length]u8 = undefined;
-    defer crypto.secureZero(u8, &derived);
-    try expandLabelRt(H, secret, label, &empty, &derived);
-    var ctx_hash: [H.digest_length]u8 = undefined;
-    H.hash(context, &ctx_hash, .{});
-    try expandLabelRt(H, &derived, "exporter", &ctx_hash, out);
 }
 
 fn fillInfo(ci: *ConnectionInfo, version: tls.ProtocolVersion, suite: tls.CipherSuite, group: ?tls.NamedGroup, alpn: ?[]const u8, hrr: bool, ems: bool) void {
