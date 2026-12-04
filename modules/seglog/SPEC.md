@@ -672,6 +672,8 @@ sizes, not read back).
 
 ## Performance
 
+Our side of the `open` rows after the fsync skip and the direct mark read (2026-12-04, loaded host, minimum of 5): 0.7 ms for 155 MB, 1.9 ms for 410 MB (were 4.4 and 5.4-6.3 ms). Bench fairness note: the last column of `run.sh`'s TSV is the per-record overhead in bytes (file bytes per record minus the payload: 25.0 for seglog, 2.0 for tidwall/wal), not a segment count or size; both sides write one unsegmented-by-rotation log for the `open` rows (seglog never rotates in the bench, tidwall's 20 MB `SegmentSize` default applies), so the geometry differs only by what each format stores per record. `open` after a clean close skips the segment fsync when the `TAIL` mark vouches for the whole file (2026-12-04).
+
 The card's `**Performance:**` is `not measured` until the reference side of `tools/bench-go/run.sh` has run beside ours in one interleaved session (`tools/bench-go/ratios.sh` turns its TSV into the card's `ref` / `fastest` figures). Our side of the `open` rows, re-measured 2026-12-04 after the `TAIL` mark (ReleaseFast, clean close): 3.3 ms for 155 MB in one segment (1 M × 155 B), 4.4 ms for 410 MB (100 k × 4 KiB); before the mark the first was 70 ms.
 
 No re-measure diary here: `zig build bench-seglog` (`tools/bench.zig`; scenarios
