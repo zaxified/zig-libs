@@ -1,0 +1,178 @@
+/* SPDX-License-Identifier: MIT
+ *
+ * Frozen-vector driver for the tulipindicators half of the beyond-TA-Lib functions (see EXTRA_ORACLES.md):
+ *
+ *   cc -std=c99 -O2 -ffp-contract=off tulip_oracle.c -I<tulip dir> <tulip dir>/libindicators.a -lm -o tulip_oracle
+ *   ./tulip_oracle modules/indicators/src/testdata/tulip_vectors.zig
+ *
+ * Generates the same series set as tools/pandas_ta_oracle.py (splitmix64, only + - * and floor), calls the
+ * library through `ti_find_indicator` and writes the answers as f64 bit patterns in a Zig file replayed by
+ * src/extra_oracle_test.zig. Only the built archive and its header are used; nothing foreign is vendored.
+ */
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "indicators.h"
+
+#define N 500
+static uint64_t rs;
+static double rnd(void) {
+    uint64_t z;
+    rs += 0x9E3779B97F4A7C15ULL;
+    z = rs;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    return (double)(z >> 11) * (1.0 / 9007199254740992.0);
+}
+static double sets[4][5][N]; /* o h l c v */
+
+static uint64_t bits(double x) {
+    uint64_t b;
+    if (x != x) return 0x7FF8000000000000ULL;
+    memcpy(&b, &x, 8);
+    return b;
+}
+
+static void gen(void) {
+    int i, k;
+    double prev = 100.0, p;
+    rs = 0x1234ABCD5678EF01ULL;
+    for (i = 0; i < N; i++) {
+        double oo = prev + (rnd() - 0.5) * 0.8;
+        double cc = oo + (rnd() - 0.5) * 3.0 - (oo - 100.0) * 0.01;
+        double hh = (oo > cc ? oo : cc) + rnd() * 1.5;
+        double ll = (oo < cc ? oo : cc) - rnd() * 1.5;
+        double vv = 1000.0 + floor(rnd() * 9000.0);
+        sets[0][0][i] = oo; sets[0][3][i] = cc; sets[0][1][i] = hh; sets[0][2][i] = ll; sets[0][4][i] = vv;
+        prev = cc;
+    }
+    memcpy(sets[1], sets[0], sizeof sets[0]);
+    p = sets[1][3][149];
+    for (i = 150; i < 210; i++) {
+        sets[1][0][i] = sets[1][1][i] = sets[1][2][i] = sets[1][3][i] = p;
+        sets[1][4][i] = 500.0;
+    }
+    memcpy(sets[2], sets[0], sizeof sets[0]);
+    for (i = 300; i < 340; i++) sets[2][4][i] = 0.0;
+    for (i = 400; i < 420; i++) {
+        sets[2][3][i] = sets[2][0][i];
+        if (sets[2][0][i] > sets[2][1][i]) sets[2][1][i] = sets[2][0][i];
+        if (sets[2][0][i] < sets[2][2][i]) sets[2][2][i] = sets[2][0][i];
+    }
+    for (i = 0; i < N; i++) {
+        double x = (rnd() - 0.5) * 20.0, y = (rnd() - 0.5) * 20.0;
+        if (i % 7 == 0) x = floor(x) + 0.5;
+        if (i % 11 == 0) x = floor(x);
+        if (i % 17 == 0) y = x;
+        sets[3][3][i] = x;
+        sets[3][0][i] = y;
+    }
+    sets[3][3][0] = -2.5; sets[3][3][1] = 2.5; sets[3][3][2] = -0.5; sets[3][3][3] = 0.5; sets[3][3][4] = 0.49999999999999994;
+    for (k = 1; k < 5; k++) if (k != 3) memcpy(sets[3][k], sets[0][k], sizeof sets[0][k]);
+}
+
+static uint64_t fp(void) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    int s, c, i, k;
+    for (s = 0; s < 4; s++) for (c = 0; c < 5; c++) for (i = 0; i < N; i++) {
+        uint64_t b = bits(sets[s][c][i]);
+        for (k = 0; k < 8; k++) h = (h ^ ((b >> (8 * k)) & 0xFF)) * 0x100000001B3ULL;
+    }
+    return h;
+}
+
+static FILE *out;
+
+static void rec(const char *name, const char *ti_name, const double *opts, int nopt, int set, const char *ins, int nout) {
+    const ti_indicator_info *info = ti_find_indicator(ti_name);
+    static double res[4][N];
+    const double *inputs[8];
+    double *outputs[4];
+    int nin = (int)strlen(ins), i, k, start, r;
+    if (!info) { fprintf(stderr, "no indicator %s\n", ti_name); exit(1); }
+    if (info->inputs != nin || info->outputs != nout || info->options != nopt) {
+        fprintf(stderr, "shape mismatch %s: %d/%d/%d\n", ti_name, info->inputs, info->options, info->outputs);
+        exit(1);
+    }
+    for (i = 0; i < nin; i++) inputs[i] = sets[set][strchr("ohlcv", ins[i]) - "ohlcv"];
+    start = info->start(opts);
+    for (k = 0; k < nout; k++) { outputs[k] = res[k]; for (i = 0; i < N; i++) res[k][i] = 0.0; }
+    r = info->indicator(N, inputs, opts, outputs);
+    if (r != TI_OKAY) { fprintf(stderr, "%s failed %d\n", ti_name, r); exit(1); }
+    fprintf(out, "    .{ .func = \"%s\", .params = &.{", name);
+    for (i = 0; i < nopt; i++) fprintf(out, " %.17g,", opts[i]);
+    fprintf(out, " }, .set = %d, .ins = \"%s\", .lead = %d, .from = %d, .outs = &.{\n", set, ins, start, start);
+    for (k = 0; k < nout; k++) {
+        fprintf(out, "        &.{ ");
+        for (i = 0; i < N; i++) fprintf(out, "0x%llx, ", (unsigned long long)(i < start ? bits(NAN) : bits(res[k][i - start])));
+        fprintf(out, "},\n");
+    }
+    fprintf(out, "    } },\n");
+}
+
+int main(int argc, char **argv) {
+    int s, c, i;
+    const double none[1] = {0};
+    if (argc != 2) { fprintf(stderr, "usage: tulip_oracle <out.zig>\n"); return 2; }
+    gen();
+    out = fopen(argv[1], "w");
+    if (!out) return 1;
+    fprintf(out, "// SPDX-License-Identifier: MIT\n//! GENERATED by tools/tulip_oracle.c (tulipindicators 0.9.1, see tools/EXTRA_ORACLES.md): answers frozen as\n"
+                 "//! f64 bit patterns. `sets` are the shared input series (columns o h l c v), `vectors` reference a set and the\n"
+                 "//! input letters. Replayed by src/extra_oracle_test.zig.\n\n"
+                 "pub const Vec = struct {\n    func: []const u8,\n    params: []const f64,\n    set: u8,\n    ins: []const u8,\n    lead: u32,\n    from: u32,\n    outs: []const []const u64,\n};\n\n");
+    fprintf(out, "pub const source = \"tulipindicators 0.9.1\";\npub const fingerprint: u64 = 0x%016llx;\n\n", (unsigned long long)fp());
+    fprintf(out, "pub const sets = [_][5][]const u64{\n");
+    for (s = 0; s < 4; s++) {
+        fprintf(out, "    .{\n");
+        for (c = 0; c < 5; c++) {
+            fprintf(out, "        &.{ ");
+            for (i = 0; i < N; i++) fprintf(out, "0x%llx, ", (unsigned long long)bits(sets[s][c][i]));
+            fprintf(out, "},\n");
+        }
+        fprintf(out, "    },\n");
+    }
+    fprintf(out, "};\n\npub const vectors = [_]Vec{\n");
+    /* element-wise: the signed series of set 3 */
+    rec("abs", "abs", none, 0, 3, "c", 1);
+    rec("round", "round", none, 0, 3, "c", 1);
+    rec("trunc", "trunc", none, 0, 3, "c", 1);
+    rec("todeg", "todeg", none, 0, 3, "c", 1);
+    rec("torad", "torad", none, 0, 3, "c", 1);
+    { const double p5[1] = {5}, p1[1] = {1}, p14[1] = {14}, p2[1] = {2};
+      for (s = 0; s < 2; s++) {
+          rec("decay", "decay", p5, 1, s, "c", 1);
+          rec("decay", "decay", p1, 1, s, "c", 1);
+          rec("edecay", "edecay", p5, 1, s, "c", 1);
+          rec("edecay", "edecay", p2, 1, s, "c", 1);
+          rec("lag", "lag", p1, 1, s, "c", 1);
+          rec("lag", "lag", p5, 1, s, "c", 1);
+      }
+      rec("decay", "decay", p5, 1, 3, "c", 1);
+      rec("edecay", "edecay", p5, 1, 3, "c", 1);
+      /* two-input crossings: a = close, b = open; set 1 has ties (open == close in the flat stretch), set 3 forced ties */
+      rec("crossover", "crossover", none, 0, 0, "co", 1);
+      rec("crossany", "crossany", none, 0, 0, "co", 1);
+      rec("crossover", "crossover", none, 0, 1, "co", 1);
+      rec("crossany", "crossany", none, 0, 1, "co", 1);
+      rec("crossover", "crossover", none, 0, 3, "co", 1);
+      rec("crossany", "crossany", none, 0, 3, "co", 1);
+      /* STDERR and VOLATILITY run on running sums in tulip: the flat stretch (set 1) is left out (noise there) */
+      rec("stderr", "stderr", p14, 1, 0, "c", 1);
+      rec("stderr", "stderr", p5, 1, 0, "c", 1);
+      rec("volatility", "volatility", p14, 1, 0, "c", 1);
+      rec("volatility", "volatility", p5, 1, 0, "c", 1);
+    }
+    { const double v1[2] = {5, 34}, v2[2] = {2, 10};
+      rec("vosc", "vosc", v1, 2, 0, "v", 1);
+      rec("vosc", "vosc", v2, 2, 0, "v", 1);
+      rec("vosc", "vosc", v1, 2, 2, "v", 1);
+    }
+    fprintf(out, "};\n");
+    fclose(out);
+    printf("fingerprint: %016llx\n", (unsigned long long)fp());
+    return 0;
+}

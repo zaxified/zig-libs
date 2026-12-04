@@ -22,10 +22,9 @@
 //!   - HILO(high_length, low_length): Gann HiLo Activator. The trend turns long when the close rises
 //!     above the SMA of the previous `high_length` highs and short when it falls below the SMA of
 //!     the previous `low_length` lows, else it stays; the line is the SMA of the lows while long and
-//!     the SMA of the highs while short, both through the current bar. The first bar (before any
-//!     trigger) takes the side of the close against the middle of the two previous averages.
-//!     Output `hilo`, `trend` (+1 / -1). pandas-ta's `hilo` keeps the previous LINE where no trigger
-//!     fires and leaves it NaN until the first one; this is the standard trailing form.
+//!     the SMA of the highs while short, both through the current bar (pandas-ta `hilo`: no trigger
+//!     keeps the previous line, and the line and the trend are NaN until the first trigger). Output `hilo`,
+//!     `trend` (+1 / -1). Lookback `min(max(h, l - 1), max(l, h - 1))`, the first bar a trigger can produce a value.
 //!   - CHANDELIER(p, mult): `long_exit = highest high(p) - mult * ATR(p)`, `short_exit = lowest low(p) + mult * ATR(p)`
 //!     (Le Beau; the same first stops CKSP builds on), ATR as `atr`. Lookback `p` (+ unstable).
 //!   - VOSC(short, long): `100 (SMA(volume, short) - SMA(volume, long)) / SMA(volume, long)` (tulipindicators' `vosc`):
@@ -44,6 +43,7 @@ const Unstable = core.Unstable;
 const pf = core.pf;
 
 const empty_state = struct {};
+const nan = std.math.nan(f64);
 
 // ── FWMA / PWMA / SINWMA ────────────────────────────────────────────────────
 
@@ -210,9 +210,14 @@ pub fn HiloOut(comptime T: type) type {
     return struct { hilo: T, trend: T };
 }
 
+/// pandas-ta `hilo`: from bar 1 on, a close above the SMA of the previous `high_length` highs turns the activator
+/// long (`hilo` = SMA of the lows through this bar), a close below the SMA of the previous `low_length` lows turns
+/// it short (`hilo` = SMA of the highs through this bar), otherwise the previous `hilo` stays. It is NaN until the
+/// first trigger (and while the average of the new side is not complete); `trend` is +1 / -1 for the side of the
+/// last trigger, NaN before the first one.
 const HiloImpl = struct {
     pub const Params = HiloParams;
-    pub const State = struct { trend: f64 = 0.0 };
+    pub const State = struct { line: f64 = nan, trend: f64 = nan };
     pub const windowed = true;
     pub fn Outs(comptime T: type) type {
         return HiloOut(T);
@@ -224,38 +229,36 @@ const HiloImpl = struct {
     pub fn ringLen(p: Params) usize {
         return @max(p.high_length, p.low_length) + 1;
     }
+    /// The first bar at which a trigger can produce a value: both previous and current averages of the side
+    /// it needs exist (long: previous highs, current lows; short: previous lows, current highs).
     pub fn lookback(p: Params) usize {
-        return @max(p.high_length, p.low_length);
+        const hl = p.high_length;
+        const ll = p.low_length;
+        return @min(@max(hl, ll - 1), @max(ll, hl - 1));
     }
     pub fn init(_: Params) Error!State {
         return .{};
     }
+    /// SMA of `len` bars of the field ending at bar `end` (inclusive); NaN while the window is not complete.
+    fn avg(src: anytype, comptime field: []const u8, end: usize, len: usize) f64 {
+        if (end + 1 < len) return nan;
+        var sum: f64 = 0.0;
+        for (end + 1 - len..end + 1) |i| sum += @field(src.at(i), field);
+        return sum / pf(len);
+    }
     pub fn step(s: *State, p: Params, src: anytype, n: usize, b: K.Hlc(f64)) ?HiloOut(f64) {
-        if (n < lookback(p)) return null;
-        var hi_prev: f64 = 0.0;
-        var hi_now: f64 = 0.0;
-        for (0..p.high_length) |k| {
-            hi_prev += src.at(n - p.high_length + k).high;
-            hi_now += src.at(n - p.high_length + 1 + k).high;
-        }
-        var lo_prev: f64 = 0.0;
-        var lo_now: f64 = 0.0;
-        for (0..p.low_length) |k| {
-            lo_prev += src.at(n - p.low_length + k).low;
-            lo_now += src.at(n - p.low_length + 1 + k).low;
-        }
-        hi_prev /= pf(p.high_length);
-        hi_now /= pf(p.high_length);
-        lo_prev /= pf(p.low_length);
-        lo_now /= pf(p.low_length);
+        if (n == 0) return null;
+        const hi_prev = avg(src, "high", n - 1, p.high_length);
+        const lo_prev = avg(src, "low", n - 1, p.low_length);
         if (b.close > hi_prev) {
             s.trend = 1.0;
+            s.line = avg(src, "low", n, p.low_length);
         } else if (b.close < lo_prev) {
             s.trend = -1.0;
-        } else if (s.trend == 0.0) {
-            s.trend = if (b.close >= (hi_prev + lo_prev) / 2.0) 1.0 else -1.0;
+            s.line = avg(src, "high", n, p.high_length);
         }
-        return .{ .hilo = if (s.trend > 0.0) lo_now else hi_now, .trend = s.trend };
+        if (n < lookback(p)) return null;
+        return .{ .hilo = s.line, .trend = s.trend };
     }
 };
 pub const HiloCore = X.Core(K.Hlc, HiloImpl);
@@ -505,7 +508,7 @@ test "ssf and ssf3: DC gain 1, impulse response from the published recurrence" {
 test "hilo: hand vector" {
     // SMA 2 on both sides; bars (h, l, c): (10,8,9) (11,9,10) (15,11,14) (13,12,12.5)
     // bar 2: previous high SMA 10.5 < close 14 -> long, line = SMA(low, bars 1..2) = 10
-    // bar 3: no trigger (12.5 inside 10 .. 13), stays long, line = (11 + 12) / 2
+    // bar 3: no trigger (12.5 inside 10 .. 13): the line stays at its previous value 10 (pandas-ta), still long
     const h = [_]f64{ 10, 11, 15, 13 };
     const l = [_]f64{ 8, 9, 11, 12 };
     const cl = [_]f64{ 9, 10, 14, 12.5 };
@@ -515,13 +518,21 @@ test "hilo: hand vector" {
     try testing.expect(std.math.isNan(line[1]));
     try testing.expectEqual(@as(f64, 10.0), line[2]);
     try testing.expectEqual(@as(f64, 1.0), tr[2]);
-    try testing.expectEqual(@as(f64, 11.5), line[3]);
+    try testing.expectEqual(@as(f64, 10.0), line[3]);
     try testing.expectEqual(@as(f64, 1.0), tr[3]);
     // a close below the previous low SMA turns it short: line = SMA(high) of the bars through now
     const cl2 = [_]f64{ 9, 10, 14, 5 };
     _ = try hilo(f64, &h, &l, &cl2, &line, &tr, .{ .high_length = 2, .low_length = 2 });
     try testing.expectEqual(@as(f64, -1.0), tr[3]);
     try testing.expectEqual(@as(f64, 14.0), line[3]);
+    // no trigger: the line and the trend stay NaN (pandas-ta) while the close is inside the previous averages
+    const cl3 = [_]f64{ 9, 10, 10, 10, 10 };
+    const h3 = [_]f64{ 10, 11, 12, 12, 12 };
+    const l3 = [_]f64{ 8, 9, 9, 9, 9 };
+    var line3: [5]f64 = undefined;
+    var tr3: [5]f64 = undefined;
+    _ = try hilo(f64, &h3, &l3, &cl3, &line3, &tr3, .{ .high_length = 2, .low_length = 2 });
+    for (line3, tr3) |a, b| try testing.expect(std.math.isNan(a) and std.math.isNan(b));
 }
 
 test "chandelier: hand vector" {
