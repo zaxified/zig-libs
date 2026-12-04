@@ -427,9 +427,11 @@ pub const DateTime = struct {
 /// `datefmt.bufRfc2822`. A date it cannot represent (year outside 0..9999,
 /// an offset of a day or more) is `error.WriteFailed`.
 pub fn writeDate(w: *std.Io.Writer, dt: DateTime) std.Io.Writer.Error!void {
-    const local = dt.unix + @as(i64, dt.offset_minutes) * 60;
+    // Saturating: an instant within a day of the i64 range stays out of `datefmt`'s year range (so
+    // `error.WriteFailed`) instead of trapping on the sum.
+    const local = dt.unix +| @as(i64, dt.offset_minutes) * 60;
     const days = @divFloor(local, 86400);
-    const rem: u32 = @intCast(local - days * 86400); // [0, 86399]
+    const rem: u32 = @intCast(@mod(local, 86400)); // [0, 86399]; `days * 86400` overflows at minInt(i64)
     var parts = datefmt.epochDayToYmd(days);
     parts.hour = rem / 3600;
     parts.minute = rem % 3600 / 60;
@@ -575,6 +577,16 @@ test "formatDate: four-digit years (RFC 5322 §3.3) and dates it cannot represen
     try testing.expectEqualStrings("", formatDate(&buf, .{ .unix = -62167219201 }));
     try testing.expectEqualStrings("", formatDate(&buf, .{ .unix = 0, .offset_minutes = 1440 }));
     try testing.expectEqualStrings("Fri, 31 Dec 9999 23:59:59 +0000", formatDate(&buf, .{ .unix = 253402300799 }));
+    // An instant at the i64 range with a zone offset is not a date either (the sum used to overflow).
+    try testing.expectEqualStrings("", formatDate(&buf, .{ .unix = std.math.maxInt(i64), .offset_minutes = 1 }));
+    try testing.expectEqualStrings("", formatDate(&buf, .{ .unix = std.math.minInt(i64), .offset_minutes = -1 }));
+    try testing.expectEqualStrings("", formatDate(&buf, .{ .unix = std.math.maxInt(i64) }));
+    // Saturation never lands on a printable date: every instant within two days of either end of the
+    // i64 range, with any offset, is the empty string (its year is ~2.9e11, far past 9999).
+    for ([_]i64{ 0, 1, 86399, 86400, 172800 }) |d| for ([_]i32{ -1439, -1, 0, 1, 1439 }) |off| {
+        try testing.expectEqualStrings("", formatDate(&buf, .{ .unix = std.math.maxInt(i64) - d, .offset_minutes = off }));
+        try testing.expectEqualStrings("", formatDate(&buf, .{ .unix = std.math.minInt(i64) + d, .offset_minutes = off }));
+    };
 }
 
 test "RFC 5322 §3.3 date formatting, including negative offsets and epoch edges" {
