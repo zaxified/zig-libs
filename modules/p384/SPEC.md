@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenSSL 3.5.5 (surveyed 2026-10-13)
 
-**Audit:** review 2026-10-30 · mutation 2026-11-25 (105/116, 10 eq) · src 855a80647d3fc569
+**Audit:** review 2026-10-30 · mutation 2026-11-25 (105/116, 10 eq) · src 8ef083f105b62c23
 
 **Hardening:** fuzz 2026-10-13 (200,000 runs clean, P384_FUZZ, 8 jobs × 25,000, every reach label hit) · ct 2026-10-13 (ctgrind mul/keygen/sign/ecdh: secret tainted, 0 in-file; positive control `vartime` flags 11) · panic 2026-10-30 (sweep + blind review: nothing to fix (DER max already covers 48×0xff); pin tests only)
 
@@ -208,6 +208,7 @@ generate/fromSecretKey/sign/ecdh/mul in ReleaseFast: green.
 - **Delta mutation 2026-11-25** (`modinv`): 59 mutants, 50 killed, 9 equivalent or unobservable (two need an input near
   the Bernstein-Yang worst case), 0 open. New unit tests: divsteps59 against a reference, the updateDE range
   invariant, normalize.
+- **Source re-pin 2026-12-04 (no run):** since the 2026-11-25 mutation run the only change under `src/` is test code: the new probe file `stackprobe2_test.zig` (the `io` key generators on a deterministic `std.Io` double) and its import in `root.zig`'s test block. No production line changed, so no mutant was run; the counts and their date are unchanged, the src hash moved.
 
 ## Performance
 
