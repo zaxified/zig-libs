@@ -39,3 +39,14 @@ Provenance: original work of the zig-libs authors (MIT). The wire format comes f
 PostgreSQL protocol documentation. libpq (PostgreSQL License) is studied as a design reference
 only and nothing is copied; the record is in this module's [`NOTICE`](NOTICE) (a provenance note,
 no condition).
+
+Third-party notices in a binary: beyond the MIT notice of zig-libs and of Zig's standard library,
+a program built with `pg` carries material whose licence asks for a notice with the binary or its
+documentation:
+- the Unicode Character Database tables of `unitext` (SASLprep's NFKC and stringprep tables),
+  Unicode License v3, notice in [`modules/unitext/NOTICE`](../unitext/NOTICE);
+- through TLS (`tlsclient`'s Encrypted Client Hello, which is a runtime path, so it is compiled in):
+  `hpke`'s key-schedule and PQ code ported from Go's `crypto/hpke`, and on x86-64 ELF
+  `chachapoly`'s ChaCha20-Poly1305 assembly translated from `golang.org/x/crypto`. Both are under
+  Go's BSD-3-Clause licence, notices in [`modules/hpke/NOTICE`](../hpke/NOTICE) and
+  [`modules/chachapoly/NOTICE`](../chachapoly/NOTICE).

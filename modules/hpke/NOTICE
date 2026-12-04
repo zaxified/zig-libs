@@ -1,5 +1,9 @@
-hpke — provenance note
-======================
+hpke — third-party attribution
+==============================
+
+This file carries a CONDITION (§ "Go crypto/hpke" below, since 2026-10-31; header
+corrected 2026-12-04 — it read "provenance note", which CONVENTIONS.md reserves for
+records that carry none, so a header-based licence inventory missed it).
 
 Kept as a module-local NOTICE (same placement as the sibling `bip340`/
 `tlsresume`/`dtls`/`noise`/`falcon`/`slhdsa` modules, which are likewise
@@ -59,7 +63,8 @@ module docs for the specific API recon (e.g. P-256's raw ECDH is
 the shared X coordinate only, per RFC 9180 §4.1 — since std ships no
 packaged "P-256 DH keypair" type the way it does `X25519.KeyPair`).
 
-No GPL/LGPL/AGPL source was consulted or copied anywhere in this module.
+**Copyleft:** NONE-SHIPPED — no GPL/LGPL/AGPL source was consulted or copied anywhere in this
+module; the only third-party material is Go's BSD-3-Clause code below.
 
 **Status: complete — crypto-implementation pass done (2026-07-12).** All
 former stubs (DHKEM `Encap`/`Decap`/`AuthEncap`/`AuthDecap`/
