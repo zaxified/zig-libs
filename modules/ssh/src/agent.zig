@@ -217,6 +217,7 @@ test "list: FAILURE, a wrong type, a short or padded answer, an absurd count, an
     const Case = struct { typ: u8, body: []const u8, want: anyerror };
     const cases = [_]Case{
         .{ .typ = msg.failure, .body = "", .want = error.AgentFailure },
+        .{ .typ = msg.extension_failure, .body = "", .want = error.AgentFailure },
         .{ .typ = msg.sign_response, .body = "", .want = error.ProtocolError },
         .{ .typ = msg.identities_answer, .body = &.{ 0, 0, 0 }, .want = error.ProtocolError },
         .{ .typ = msg.identities_answer, .body = &.{ 0, 0, 0, 0, 9 }, .want = error.ProtocolError },
@@ -277,6 +278,17 @@ test "sign: request bytes, flags per algorithm, the signature returned; FAILURE 
     try tt.expectEqual(@as(u32, 2), flagsFor("rsa-sha2-256"));
     try tt.expectEqual(@as(u32, 0), flagsFor("ssh-ed25519"));
     try tt.expectEqual(@as(u32, 0), flagsFor("ssh-rsa"));
+    {
+        // A request the agent could not take is refused before a byte is
+        // written (the fixed writer would fail with WriteFailed otherwise).
+        const big = try tt.allocator.alloc(u8, max_message_len);
+        defer tt.allocator.free(big);
+        var r0: std.Io.Reader = .fixed("");
+        var w0: std.Io.Writer = .fixed(&sent);
+        var c0 = Client.init(&r0, &w0);
+        try tt.expectError(error.MessageTooLarge, c0.sign(tt.allocator, "KEY", big, 0));
+        try tt.expectEqual(@as(usize, 0), w0.buffered().len);
+    }
 
     {
         var r2: std.Io.Reader = .fixed(&.{ 0, 0, 0, 1, msg.failure });
@@ -314,6 +326,16 @@ test "AgentSigner: a signature under another algorithm name is SignFailed, FAILU
     const s = as.signer();
     try tt.expectError(error.SignFailed, s.signFn(s.ctx, tt.allocator, "rsa-sha2-512", "d"));
     try tt.expectError(error.SignFailed, s.signFn(s.ctx, tt.allocator, "rsa-sha2-512", "d"));
+    // Out of memory stays OutOfMemory (the caller's to handle), not a
+    // skipped key.
+    {
+        var r2: std.Io.Reader = .fixed(&.{ 0, 0, 0, 1, msg.failure });
+        var w2: std.Io.Writer = .fixed(&sent);
+        var c2 = Client.init(&r2, &w2);
+        var as2: AgentSigner = .{ .client = &c2, .blob = "KEY" };
+        const s2 = as2.signer();
+        try tt.expectError(error.OutOfMemory, s2.signFn(s2.ctx, tt.failing_allocator, "ssh-ed25519", "d"));
+    }
     // The matching name passes through untouched.
     const ok = try s.signFn(s.ctx, tt.allocator, "ssh-rsa", "d");
     defer tt.allocator.free(ok);

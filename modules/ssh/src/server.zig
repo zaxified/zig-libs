@@ -4214,3 +4214,23 @@ test "STACKPROBE: the container parsers, called directly, leave no key residue" 
     _ = try load_probe.P.run("parseEcdsaP256OpenSSH", load_probe.ecdsa256, .{}, &.{&load_probe.p256.secret_key.bytes}, .{});
     _ = try load_probe.P.run("parseEcdsaP384OpenSSH", load_probe.ecdsa384, .{}, &.{&load_probe.p384.secret_key.bytes}, .{});
 }
+
+test "checkHostCertificate: the key must be one of host_keys (by address), the certificate a host certificate for it" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const ca: HostKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x71)) };
+    const host_keys = [_]HostKey{.{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x72)) }};
+    const hb = try host_keys[0].publicBlob(gpa);
+    defer gpa.free(hb);
+    const pk = try @import("keys.zig").PublicKey.parse(hb);
+    const host_cert = try certs.sign(gpa, pk, .{ .nonce = "n", .cert_type = .host }, &ca, null);
+    defer gpa.free(host_cert);
+    const user_cert = try certs.sign(gpa, pk, .{ .nonce = "n", .cert_type = .user }, &ca, null);
+    defer gpa.free(user_cert);
+    try checkHostCertificate(gpa, &host_keys, .{ .key = &host_keys[0], .certificate = host_cert });
+    // The same key VALUE, but not an element of host_keys.
+    const copy = host_keys[0];
+    try t.expectError(error.UnsupportedAlgorithm, checkHostCertificate(gpa, &host_keys, .{ .key = &copy, .certificate = host_cert }));
+    try t.expectError(error.UnsupportedAlgorithm, checkHostCertificate(gpa, &host_keys, .{ .key = &host_keys[0], .certificate = user_cert }));
+    try t.expectError(error.UnsupportedAlgorithm, checkHostCertificate(gpa, &host_keys, .{ .key = &host_keys[0], .certificate = host_cert[0 .. host_cert.len - 1] }));
+}

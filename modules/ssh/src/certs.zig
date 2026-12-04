@@ -1008,4 +1008,149 @@ test "CertChecker as a host-key verifier: host cert for the dialled name, plain 
     };
     ch.host_key_fallback = .{ .verifyFn = Fb.yes };
     try tt.expect(v.verify(.{ .host = "server.example", .port = 22, .key_type = "ssh-ed25519", .key_blob = hb }) == .accept);
+    // A revoked host certificate is reported as revoked, not as "other"
+    // (`HostKeyFailure.revoked` is what a caller shows the user).
+    const Rev = struct {
+        fn yes(_: *anyopaque, _: *const Certificate) bool {
+            return true;
+        }
+    };
+    ch.is_revoked = .{ .checkFn = Rev.yes };
+    const verdict = v.verify(.{ .host = "server.example", .port = 22, .key_type = ct, .key_blob = host_cert });
+    try tt.expect(verdict == .reject and verdict.reject == .revoked);
+}
+
+/// A certificate blob written field by field, for the parse refusals no
+/// `sign` call can produce. `pk` is the ed25519 key field.
+const RawCert = struct {
+    nonce: []const u8 = "n",
+    pk: []const u8 = &@as([32]u8, @splat(7)),
+    principals_raw: []const u8 = "",
+    crit_raw: []const u8 = "",
+    ext_raw: []const u8 = "",
+    sig_raw: ?[]const u8 = null,
+
+    fn build(self: RawCert, gpa: std.mem.Allocator) ![]u8 {
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        errdefer aw.deinit();
+        const w = &aw.writer;
+        try messages.writeString(w, "ssh-ed25519-cert-v01@openssh.com");
+        try messages.writeString(w, self.nonce);
+        try messages.writeString(w, self.pk);
+        try w.writeInt(u64, 1, .big);
+        try w.writeInt(u32, 1, .big);
+        try messages.writeString(w, "id");
+        try messages.writeString(w, self.principals_raw);
+        try w.writeInt(u64, 0, .big);
+        try w.writeInt(u64, time_infinity, .big);
+        try messages.writeString(w, self.crit_raw);
+        try messages.writeString(w, self.ext_raw);
+        try messages.writeString(w, "");
+        const ca = edKey(30);
+        const cab = try blobOf(gpa, &ca);
+        defer gpa.free(cab);
+        try messages.writeString(w, cab);
+        if (self.sig_raw) |sr| {
+            try messages.writeString(w, sr);
+        } else {
+            var sb: [128]u8 = undefined;
+            var sw: std.Io.Writer = .fixed(&sb);
+            try messages.writeString(&sw, "ssh-ed25519");
+            try messages.writeString(&sw, &@as([64]u8, @splat(1)));
+            try messages.writeString(w, sw.buffered());
+        }
+        return aw.toOwnedSlice();
+    }
+};
+
+test "parse refuses, field by field: oversize blob, oversize or malformed key, bad principals, unordered options, a padded signature" {
+    const gpa = tt.allocator;
+    var cert: Certificate = undefined;
+    {
+        // The well-formed baseline parses: each case below changes one field.
+        const ok = try (RawCert{}).build(gpa);
+        defer gpa.free(ok);
+        try cert.parse(ok);
+    }
+    const big_nonce = try gpa.alloc(u8, max_cert_blob_len);
+    defer gpa.free(big_nonce);
+    @memset(big_nonce, 'n');
+    const big_pk = try gpa.alloc(u8, keys.max_blob_len);
+    defer gpa.free(big_pk);
+    @memset(big_pk, 'k');
+    var ord: [64]u8 = undefined;
+    var ow: std.Io.Writer = .fixed(&ord);
+    try messages.writeString(&ow, "b");
+    try messages.writeString(&ow, "");
+    try messages.writeString(&ow, "a");
+    try messages.writeString(&ow, "");
+    var padded: [128]u8 = undefined;
+    var pw: std.Io.Writer = .fixed(&padded);
+    try messages.writeString(&pw, "ssh-ed25519");
+    try messages.writeString(&pw, &@as([64]u8, @splat(1)));
+    try pw.writeByte(0);
+    const cases = [_]RawCert{
+        .{ .nonce = big_nonce }, // the whole blob over max_cert_blob_len
+        .{ .pk = big_pk }, // the reassembled key would not fit key_buf
+        .{ .pk = &@as([31]u8, @splat(7)) }, // not an ed25519 key
+        .{ .principals_raw = "\x00\x00\x00\x05ab" }, // a principal runs past its list
+        .{ .crit_raw = ow.buffered() },
+        .{ .ext_raw = ow.buffered() },
+        .{ .sig_raw = pw.buffered() }, // a byte after the signature's two strings
+    };
+    for (cases, 0..) |c, i| {
+        const blob = try c.build(gpa);
+        defer gpa.free(blob);
+        cert.parse(blob) catch |e| {
+            try tt.expectEqual(error.InvalidCertificate, e);
+            continue;
+        };
+        std.debug.print("case {d} parsed\n", .{i});
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "CertChecker grant limits: more than max_grant_options options, or more than max_grant_bytes, is TooManyOptions" {
+    const gpa = tt.allocator;
+    const max_grant_options = CertChecker.max_grant_options;
+    const max_grant_bytes = CertChecker.max_grant_bytes;
+    const ca = edKey(31);
+    const cab = try blobOf(gpa, &ca);
+    defer gpa.free(cab);
+    const subj = edKey(32);
+    const sb = try blobOf(gpa, &subj);
+    defer gpa.free(sb);
+    var clock: FixedClock = .{ .t = 5 };
+    var trust: TrustCa = .{ .ca = cab };
+    var ch: CertChecker = .{ .clock = .{ .ctx = &clock, .nowFn = FixedClock.now }, .is_user_authority = .{ .ctx = &trust, .checkFn = TrustCa.user } };
+    const cb = ch.publickeyCallback();
+    const req: userauth.AuthRequest = .{ .user = "alice", .completed = .empty, .session_id = "sid" };
+    const alg = "ssh-ed25519-cert-v01@openssh.com";
+
+    var names: [max_grant_options + 1][4]u8 = undefined;
+    var opts: [max_grant_options + 1]Option = undefined;
+    for (&names, &opts, 0..) |*n, *o, i| {
+        n.* = .{ 'e', '0' + @as(u8, @intCast(i / 10)), '0' + @as(u8, @intCast(i % 10)), 'x' };
+        o.* = .{ .name = n };
+    }
+    // Exactly the limit is granted; one more is refused.
+    for ([_]usize{ max_grant_options, max_grant_options + 1 }) |count| {
+        const cert = try sign(gpa, try PublicKey.parse(sb), .{ .nonce = "n", .cert_type = .user, .extensions = opts[0..count] }, &ca, null);
+        defer gpa.free(cert);
+        const d = cb.decideFn(cb.ctx, &req, alg, cert);
+        if (count == max_grant_options) {
+            try tt.expect(d == .accept);
+            try tt.expectEqual(max_grant_options, d.accept.extensions.len);
+        } else {
+            try tt.expect(d == .reject);
+            try tt.expectEqual(@as(?CheckError, error.TooManyOptions), ch.last_error);
+        }
+    }
+    const big = try gpa.alloc(u8, max_grant_bytes);
+    defer gpa.free(big);
+    @memset(big, 'v');
+    const cert = try sign(gpa, try PublicKey.parse(sb), .{ .nonce = "n", .cert_type = .user, .extensions = &.{.{ .name = "x", .value = big }} }, &ca, null);
+    defer gpa.free(cert);
+    try tt.expect(cb.decideFn(cb.ctx, &req, alg, cert) == .reject);
+    try tt.expectEqual(@as(?CheckError, error.TooManyOptions), ch.last_error);
 }

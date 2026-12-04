@@ -7010,3 +7010,39 @@ test "STACKPROBE: writePacket (chacha20-poly1305, aes256-gcm) and deriveKeys lea
     tp_probe.h = kr.exchange_hash[0..32].*;
     _ = try tp_probe.P.run("deriveKeys", tp_probe.derive, .{}, &.{ &tp_probe.k, std.mem.asBytes(&tp_probe.derived) }, .{});
 }
+
+test "verifyCertHostSignature: the cert type and the signature name are checked against the negotiated certificate algorithm" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const ca: srv.HostKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x61)) };
+    const hk: srv.HostKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x62)) };
+    const hb = try hk.publicBlob(gpa);
+    defer gpa.free(hb);
+    const cert = try certs.sign(gpa, try keys.PublicKey.parse(hb), .{ .nonce = "n", .cert_type = .host }, &ca, null);
+    defer gpa.free(cert);
+    const h = "exchange hash H";
+    const sig = try hk.signWithHash(gpa, h, null);
+    defer gpa.free(sig);
+    const alg = certs.algorithmFor("ssh-ed25519-cert-v01@openssh.com").?;
+    const cert_type = "ssh-ed25519-cert-v01@openssh.com";
+    var failure: HostKeyFailure = .bad_signature;
+    const pol: HostKeyPolicy = .{ .verifier = undefined, .failure = &failure };
+    // The good case.
+    try verifyCertHostSignature(pol, alg, cert_type, cert, sig, h);
+    // K_S of another type than the negotiated certificate algorithm.
+    try t.expectError(error.HostKeyVerificationFailed, verifyCertHostSignature(pol, alg, "ssh-ed25519", cert, sig, h));
+    try t.expect(failure == .algorithm_mismatch);
+    // A signature blob naming another algorithm than the certified key's.
+    failure = .bad_signature;
+    var other: [128]u8 = undefined;
+    var ow: std.Io.Writer = .fixed(&other);
+    try messages.writeString(&ow, "ssh-rsa");
+    try messages.writeString(&ow, sig[4 + "ssh-ed25519".len + 4 ..]);
+    try t.expectError(error.HostKeyVerificationFailed, verifyCertHostSignature(pol, alg, cert_type, cert, ow.buffered(), h));
+    try t.expect(failure == .algorithm_mismatch);
+    // A signature by another key under the right name.
+    const bad = try ca.signWithHash(gpa, h, null);
+    defer gpa.free(bad);
+    try t.expectError(error.HostKeyVerificationFailed, verifyCertHostSignature(pol, alg, cert_type, cert, bad, h));
+    try t.expect(failure == .bad_signature);
+}

@@ -6223,3 +6223,62 @@ test "mutation 2026-11-27: sourceAddressAllowed — a mapped entry matches an IP
     try t.expect(sourceAddressAllowed(sourceAddressPerms("::ffff:0.0.0.0/96", &o), testAddr("203.0.113.9")));
     try t.expect(!sourceAddressAllowed(sourceAddressPerms("::ffff:0.0.0.0/96", &o), testAddr("2001:db8::1")));
 }
+
+test "KeySigner: a certificate for another key is refused, a foreign algorithm is SignFailed, rsa signs the hash asked for" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const ca: AuthKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x41)) };
+    const key: AuthKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x42)) };
+    const other: AuthKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x43)) };
+    const ob = try other.publicBlob(gpa);
+    defer gpa.free(ob);
+    const other_cert = try certs.sign(gpa, try keys_mod.PublicKey.parse(ob), .{ .nonce = "n", .cert_type = .user }, &ca, null);
+    defer gpa.free(other_cert);
+    try t.expectError(error.CertificateMismatch, KeySigner.init(gpa, &key, other_cert));
+    try t.expectError(error.CertificateMismatch, KeySigner.init(gpa, &key, "not a certificate"));
+
+    var ks = try KeySigner.init(gpa, &key, null);
+    const s = ks.signer();
+    try t.expectError(error.SignFailed, s.signFn(s.ctx, gpa, "ecdsa-sha2-nistp256", "data"));
+    try t.expectError(error.SignFailed, s.signFn(s.ctx, gpa, "no-such-algorithm", "data"));
+    const ok = try s.signFn(s.ctx, gpa, "ssh-ed25519", "data");
+    defer gpa.free(ok);
+    try (try keys_mod.PublicKey.parse(s.public_blob)).verify(ok, "data");
+
+    // An rsa key pinned to rsa-sha2-256 still signs rsa-sha2-512 when asked.
+    var rk: AuthKey = undefined;
+    try AuthKey.fromOpenSSH(&rk, @import("hostkey_vectors.zig").rsa_key, null);
+    var rks = try KeySigner.init(gpa, &rk, null);
+    const rs = rks.signer();
+    for ([_][]const u8{ "rsa-sha2-512", "rsa-sha2-256" }) |alg| {
+        const sig = try rs.signFn(rs.ctx, gpa, alg, "data");
+        defer gpa.free(sig);
+        var c = Cursor{ .b = sig };
+        try t.expectEqualStrings(alg, try c.string());
+        try (try keys_mod.PublicKey.parse(rs.public_blob)).verify(sig, "data");
+    }
+}
+
+test "signerAlgorithms: rsa takes rsa-sha2-512 over -256 when server-sig-algs lists both, -256 when only it, a certificate its cert name" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var rk: AuthKey = undefined;
+    try AuthKey.fromOpenSSH(&rk, @import("hostkey_vectors.zig").rsa_key, null);
+    const blob = try rk.publicBlob(gpa);
+    defer gpa.free(blob);
+    var both: transport.ServerSigAlgs = .{};
+    var only256: transport.ServerSigAlgs = .{};
+    for (transport.public_key_algorithms, 0..) |name, i| {
+        both.accepted[i] = std.mem.eql(u8, name, "rsa-sha2-256") or std.mem.eql(u8, name, "rsa-sha2-512");
+        only256.accepted[i] = std.mem.eql(u8, name, "rsa-sha2-256");
+    }
+    try t.expectEqualStrings("rsa-sha2-512", signerAlgorithms(blob, both).?.request);
+    try t.expectEqualStrings("rsa-sha2-256", signerAlgorithms(blob, only256).?.request);
+    try t.expectEqualStrings("rsa-sha2-512", signerAlgorithms(blob, null).?.request);
+    const ca: AuthKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x44)) };
+    const cert = try certs.sign(gpa, try keys_mod.PublicKey.parse(blob), .{ .nonce = "n", .cert_type = .user }, &ca, null);
+    defer gpa.free(cert);
+    const a = signerAlgorithms(cert, both).?;
+    try t.expectEqualStrings("rsa-sha2-512-cert-v01@openssh.com", a.request);
+    try t.expectEqualStrings("rsa-sha2-512", a.sign);
+}

@@ -2492,3 +2492,95 @@ test "live: ssh-agent lists the key ssh-add loaded, signs for publickey auth aga
 test "live: ssh-agent signs rsa-sha2-512 on the flag (rsa key, sshd with server-sig-algs)" {
     try agentLogin("rsa");
 }
+
+// ── buffered channel sends: the flushes that keep a burst moving ───────────
+
+const StdinCount = struct {
+    port: u16,
+    listener: *std.Io.net.Server,
+    err: ?anyerror = null,
+
+    fn run(self: *StdinCount, io: std.Io) void {
+        self.serve(io) catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn serve(self: *StdinCount, io: std.Io) !void {
+        const gpa = std.testing.allocator;
+        const stream = try acceptBounded(io, self.listener, 30_000);
+        defer stream.close(io);
+        var rbuf: [32 * 1024]u8 = undefined;
+        var wbuf: [32 * 1024]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var sw = stream.writer(io, &wbuf);
+        const host_keys = [_]server.HostKey{testHostKey(0x51)};
+        var t = try server.accept(&sr.interface, &sw.interface, gpa, .{ .host_keys = &host_keys });
+        defer t.deinit();
+        const Any = struct {
+            fn yes(_: *anyopaque, _: []const u8, _: []const u8, _: []const u8) bool {
+                return true;
+            }
+        };
+        const auth = try userauth.serveUserauth(&t, gpa, .{ .authorized_key = .{ .checkFn = Any.yes } });
+        // A 4 KiB window: the client must stop, flush what it buffered and
+        // wait for WINDOW_ADJUST many times over.
+        try connection.serveSession(&t, gpa, .fromAuth(&auth, .{ .exec = count_handler, .window_size = 4096 }));
+    }
+
+    const count_handler: connection.CommandHandler = .{ .runFn = struct {
+        fn f(_: *anyopaque, gpa: std.mem.Allocator, _: []const u8, _: []const u8, stdin: []const u8, stdout: *std.ArrayList(u8), _: *std.ArrayList(u8)) connection.CommandError!u32 {
+            try stdout.print(gpa, "{d}", .{stdin.len});
+            return 0;
+        }
+    }.f };
+};
+
+test "loopback over TCP: 64 KiB of stdin into a 4 KiB server window (the client flushes before every window wait)" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var port: u16 = 0;
+    var listener = try listenLoopback(io, &port);
+    defer listener.deinit(io);
+    var sc: StdinCount = .{ .port = port, .listener = &listener };
+    const th = try std.Thread.spawn(.{}, StdinCount.run, .{ &sc, io });
+    var joined = false;
+    defer if (!joined) th.join();
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const stream = try addr.connect(io, .{ .mode = .stream });
+    var rbuf: [32 * 1024]u8 = undefined;
+    var wbuf: [32 * 1024]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+    var t = try transport.connect(&sr.interface, &sw.interface, gpa, accept_any_host_key);
+    const key = testHostKey(0x52);
+    try userauth.authenticate(&t, gpa, "alice", &key);
+    const input = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(input);
+    @memset(input, 'x');
+    var res = try connection.exec(&t, gpa, "count", .{ .stdin = input });
+    defer res.deinit(gpa);
+    try std.testing.expectEqualStrings("65536", res.stdout);
+    t.deinit();
+    stream.close(io);
+    th.join();
+    joined = true;
+}
+
+test "live: Session.writeData reaches sshd without a following EOF (the burst is flushed)" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    var fx = try Sshd.start(gpa, threaded.io(), .{});
+    defer fx.deinit();
+    var s = try connection.Session.open(&fx.t, gpa, .{});
+    defer s.deinit();
+    // `head -c 5` exits after five bytes; no EOF is sent, so only the flush
+    // at the end of writeData gets them to sshd.
+    try s.exec("head -c 5");
+    try s.writeData("hello");
+    try s.drain();
+    try std.testing.expectEqualStrings("hello", s.stdout.items);
+}
