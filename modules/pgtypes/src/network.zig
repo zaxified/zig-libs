@@ -148,8 +148,8 @@ pub fn Mac(comptime n: usize) type {
             var out: [n]u8 = undefined;
             for (&out, 0..) |*o, i| {
                 if (i > 0 and s[i * 3 - 1] != ':') return error.InvalidText;
-                const hi = lowerHex(s[i * 3]) orelse return error.InvalidText;
-                const lo = lowerHex(s[i * 3 + 1]) orelse return error.InvalidText;
+                const hi = scalar.lowerHex(s[i * 3]) orelse return error.InvalidText;
+                const lo = scalar.lowerHex(s[i * 3 + 1]) orelse return error.InvalidText;
                 o.* = hi << 4 | lo;
             }
             return out;
@@ -181,14 +181,6 @@ pub const macaddr8 = struct {
     pub const encodeBinary = M.encodeBinary;
     pub const formatText = M.formatText;
 };
-
-fn lowerHex(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        else => null,
-    };
-}
 
 // ── tests ───────────────────────────────────────────────────────────────────
 

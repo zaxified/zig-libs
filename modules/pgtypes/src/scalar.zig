@@ -347,12 +347,7 @@ pub const bytea = struct {
 };
 
 fn hexDigit(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => null,
-    };
+    return std.fmt.charToDigit(c, 16) catch null;
 }
 
 /// uuid: 16 bytes; text `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, lower case.
@@ -394,7 +389,8 @@ pub const uuid = struct {
     }
 };
 
-fn lowerHex(c: u8) ?u8 {
+/// Lower-case hex digit value (shared with `network.zig`).
+pub fn lowerHex(c: u8) ?u8 {
     return switch (c) {
         '0'...'9' => c - '0',
         'a'...'f' => c - 'a' + 10,
