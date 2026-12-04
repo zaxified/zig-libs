@@ -30,6 +30,7 @@
 //! ones that overlap or touch. Text: `{` ranges joined by `,` `}`.
 
 const std = @import("std");
+const pg = @import("pg");
 const time = @import("time.zig");
 const Writer = std.Io.Writer;
 const Allocator = std.mem.Allocator;
@@ -84,7 +85,7 @@ pub const Multirange = struct {
 /// Decodes an array of element type `elem` in binary (`reg`: user-defined
 /// element types).
 pub fn decodeArrayBinary(gpa: Allocator, reg: ?*const Registry, elem: u32, b: []const u8) DecodeError!Array {
-    var r: Reader = .{ .b = b };
+    var r: Reader = .{ .buf = b };
     const ndim = try r.int(i32);
     const flags = try r.int(i32);
     const elem_oid = try r.int(u32);
@@ -106,7 +107,7 @@ pub fn decodeArrayBinary(gpa: Allocator, reg: ?*const Registry, elem: u32, b: []
     if (ndim == 0) total = 0;
     // Each element takes at least its length word: no allocation past what
     // the bytes can hold.
-    if (total > (b.len - r.i) / 4) return error.InvalidBinary;
+    if (total > (b.len - r.pos) / 4) return error.InvalidBinary;
     const items = try gpa.alloc(?Value, @intCast(total));
     for (items) |*it| {
         const len = try r.int(i32);
@@ -121,7 +122,7 @@ pub fn decodeArrayBinary(gpa: Allocator, reg: ?*const Registry, elem: u32, b: []
             else => e,
         };
     }
-    if (!r.done()) return error.InvalidBinary;
+    if (!r.atEnd()) return error.InvalidBinary;
     const dims: []const Dim = if (total == 0) &.{} else try gpa.dupe(Dim, dims_buf[0..@intCast(ndim)]);
     return .{ .elem = elem, .dims = dims, .items = items, .delim = userDelim(reg, elem) };
 }
@@ -509,12 +510,12 @@ pub fn rangeInfo(reg: ?*const Registry, range_oid: u32) ?RangeInfo {
 /// Decodes a range in binary, made canonical as the server makes it.
 pub fn decodeRangeBinary(gpa: Allocator, reg: ?*const Registry, range_oid: u32, b: []const u8) DecodeError!Range {
     const info = rangeInfo(reg, range_oid) orelse return error.UnsupportedType;
-    var r: Reader = .{ .b = b };
+    var r: Reader = .{ .buf = b };
     const flags = try r.byte();
     var rg: Range = .{ .type = range_oid, .sub = info.sub, .empty = false, .lower = null, .upper = null, .lower_inc = flags & f_lb_inc != 0, .upper_inc = flags & f_ub_inc != 0 };
     if (flags & (f_empty | f_lb_inf) == 0) rg.lower = try boundBinary(gpa, reg, info.sub, &r);
     if (flags & (f_empty | f_ub_inf) == 0) rg.upper = try boundBinary(gpa, reg, info.sub, &r);
-    if (!r.done()) return error.InvalidBinary;
+    if (!r.atEnd()) return error.InvalidBinary;
     if (flags & f_empty != 0) return emptyRange(info);
     return canonical(gpa, rg, info) catch |e| switch (e) {
         error.InvalidText => error.InvalidBinary,
@@ -751,7 +752,7 @@ fn readQuoted(gpa: Allocator, s: []const u8, i: *usize) DecodeError![]const u8 {
 /// Decodes a multirange of range type `range_oid` in binary.
 pub fn decodeMultirangeBinary(gpa: Allocator, reg: ?*const Registry, range_oid: u32, b: []const u8) DecodeError!Multirange {
     _ = rangeInfo(reg, range_oid) orelse return error.UnsupportedType;
-    var r: Reader = .{ .b = b };
+    var r: Reader = .{ .buf = b };
     const n = try r.int(i32);
     if (n < 0) return error.InvalidBinary;
     var list: std.ArrayList(Range) = .empty;
@@ -760,7 +761,7 @@ pub fn decodeMultirangeBinary(gpa: Allocator, reg: ?*const Registry, range_oid: 
         if (len < 0) return error.InvalidBinary;
         try list.append(gpa, try decodeRangeBinary(gpa, reg, range_oid, try r.take(@intCast(len))));
     }
-    if (!r.done()) return error.InvalidBinary;
+    if (!r.atEnd()) return error.InvalidBinary;
     return .{ .range = range_oid, .ranges = try normalise(gpa, list.items) };
 }
 
@@ -898,12 +899,12 @@ pub const Field = struct {
 /// type is built-in (null: an anonymous record, any field type with a
 /// codec).
 pub fn decodeRecordBinary(gpa: Allocator, reg: ?*const Registry, type_oid: u32, attrs: ?[]const u32, b: []const u8) DecodeError!Record {
-    var r: Reader = .{ .b = b };
+    var r: Reader = .{ .buf = b };
     const n = try r.int(i32);
     if (n < 0) return error.InvalidBinary;
     if (attrs) |a| if (a.len != n) return error.InvalidBinary;
     // Each field takes at least 8 bytes: no allocation past what the bytes hold.
-    if (@as(usize, @intCast(n)) > (b.len - r.i) / 8) return error.InvalidBinary;
+    if (@as(usize, @intCast(n)) > (b.len - r.pos) / 8) return error.InvalidBinary;
     const fields = try gpa.alloc(Field, @intCast(n));
     for (fields, 0..) |*f, i| {
         const named = try r.int(u32);
@@ -919,7 +920,7 @@ pub fn decodeRecordBinary(gpa: Allocator, reg: ?*const Registry, type_oid: u32, 
             else => e,
         };
     }
-    if (!r.done()) return error.InvalidBinary;
+    if (!r.atEnd()) return error.InvalidBinary;
     return .{ .type = type_oid, .fields = fields };
 }
 
@@ -986,28 +987,7 @@ pub fn decodeRecordText(gpa: Allocator, reg: ?*const Registry, type_oid: u32, at
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-const Reader = struct {
-    b: []const u8,
-    i: usize = 0,
-
-    fn take(r: *Reader, n: usize) error{InvalidBinary}![]const u8 {
-        if (r.b.len - r.i < n) return error.InvalidBinary;
-        defer r.i += n;
-        return r.b[r.i..][0..n];
-    }
-
-    fn int(r: *Reader, comptime T: type) error{InvalidBinary}!T {
-        return std.mem.readInt(T, (try r.take(@sizeOf(T)))[0..@sizeOf(T)], .big);
-    }
-
-    fn byte(r: *Reader) error{InvalidBinary}!u8 {
-        return (try r.take(1))[0];
-    }
-
-    fn done(r: *const Reader) bool {
-        return r.i == r.b.len;
-    }
-};
+const Reader = pg.wire.Reader(error{InvalidBinary}, error.InvalidBinary);
 
 fn writeInt(w: *Writer, comptime T: type, v: T) Writer.Error!void {
     var buf: [@sizeOf(T)]u8 = undefined;

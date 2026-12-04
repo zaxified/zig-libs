@@ -539,35 +539,58 @@ pub const Backend = union(enum) {
     row_description: RowDescription,
 };
 
-/// A bounds-checked reader over one payload.
-const Reader = struct {
-    buf: []const u8,
-    pos: usize = 0,
+/// A bounds-checked big-endian cursor over one message payload, generic over
+/// the error a short or malformed read returns: `short` of the error set
+/// `Err`. `pg` decodes backend messages with it; `pgrepl` (pgoutput) and
+/// `pgtypes` (container binaries) use it with their own error. Every method
+/// is small and stays inlinable: each instantiation is its own type, so a
+/// second user adds no second caller to another one's helpers.
+pub fn Reader(comptime Err: type, comptime short: Err) type {
+    return struct {
+        buf: []const u8,
+        pos: usize = 0,
 
-    fn take(r: *Reader, n: usize) DecodeError![]const u8 {
-        if (r.buf.len - r.pos < n) return error.MalformedMessage;
-        const s = r.buf[r.pos..][0..n];
-        r.pos += n;
-        return s;
-    }
-    fn int(r: *Reader, comptime T: type) DecodeError!T {
-        return std.mem.readInt(T, (try r.take(@sizeOf(T)))[0..@sizeOf(T)], .big);
-    }
-    fn str(r: *Reader) DecodeError![]const u8 {
-        const end = std.mem.indexOfScalarPos(u8, r.buf, r.pos, 0) orelse return error.MalformedMessage;
-        const s = r.buf[r.pos..end];
-        r.pos = end + 1;
-        return s;
-    }
-    fn rest(r: *Reader) []const u8 {
-        const s = r.buf[r.pos..];
-        r.pos = r.buf.len;
-        return s;
-    }
-    fn done(r: *const Reader) DecodeError!void {
-        if (r.pos != r.buf.len) return error.MalformedMessage;
-    }
-};
+        const R = @This();
+
+        pub fn take(r: *R, n: usize) Err![]const u8 {
+            if (r.buf.len - r.pos < n) return short;
+            const s = r.buf[r.pos..][0..n];
+            r.pos += n;
+            return s;
+        }
+        pub fn int(r: *R, comptime T: type) Err!T {
+            return std.mem.readInt(T, (try r.take(@sizeOf(T)))[0..@sizeOf(T)], .big);
+        }
+        pub fn byte(r: *R) Err!u8 {
+            return (try r.take(1))[0];
+        }
+        /// A NUL-terminated string, without its NUL.
+        pub fn str(r: *R) Err![]const u8 {
+            const end = std.mem.indexOfScalarPos(u8, r.buf, r.pos, 0) orelse return short;
+            const s = r.buf[r.pos..end];
+            r.pos = end + 1;
+            return s;
+        }
+        pub fn rest(r: *R) []const u8 {
+            const s = r.buf[r.pos..];
+            r.pos = r.buf.len;
+            return s;
+        }
+        /// What is left, without consuming it.
+        pub fn remaining(r: *const R) []const u8 {
+            return r.buf[r.pos..];
+        }
+        pub fn atEnd(r: *const R) bool {
+            return r.pos == r.buf.len;
+        }
+        /// `short` unless every byte was read.
+        pub fn done(r: *const R) Err!void {
+            if (r.pos != r.buf.len) return short;
+        }
+    };
+}
+
+const MsgReader = Reader(DecodeError, error.MalformedMessage);
 
 fn format(code: u16) DecodeError!Format {
     return switch (code) {
@@ -579,7 +602,7 @@ fn format(code: u16) DecodeError!Format {
 
 /// Decodes one backend message. The result borrows from `msg.payload`.
 pub fn decode(msg: frame.Message) DecodeError!Backend {
-    var r: Reader = .{ .buf = msg.payload };
+    var r: MsgReader = .{ .buf = msg.payload };
     const out: Backend = switch (msg.tag) {
         'R' => .{ .authentication = try decodeAuthentication(&r) },
         'K' => blk: {
@@ -647,7 +670,7 @@ pub fn decode(msg: frame.Message) DecodeError!Backend {
     return out;
 }
 
-fn decodeAuthentication(r: *Reader) DecodeError!Authentication {
+fn decodeAuthentication(r: *MsgReader) DecodeError!Authentication {
     return switch (try r.int(u32)) {
         0 => .ok,
         2 => .kerberos_v5,
@@ -674,7 +697,7 @@ fn decodeAuthentication(r: *Reader) DecodeError!Authentication {
     };
 }
 
-fn decodeCopyResponse(r: *Reader) DecodeError!CopyResponse {
+fn decodeCopyResponse(r: *MsgReader) DecodeError!CopyResponse {
     const overall = try format((try r.take(1))[0]);
     const n = try r.int(u16);
     const codes = try r.take(2 * @as(usize, n));
@@ -683,7 +706,7 @@ fn decodeCopyResponse(r: *Reader) DecodeError!CopyResponse {
     return .{ .format = overall, .column_formats = codes, .count = n };
 }
 
-fn decodeDataRow(r: *Reader) DecodeError!DataRow {
+fn decodeDataRow(r: *MsgReader) DecodeError!DataRow {
     const n = try r.int(u16);
     const start = r.pos;
     var i: u16 = 0;
@@ -695,7 +718,7 @@ fn decodeDataRow(r: *Reader) DecodeError!DataRow {
     return .{ .bytes = r.buf[start..r.pos], .count = n };
 }
 
-fn decodeRowDescription(r: *Reader) DecodeError!RowDescription {
+fn decodeRowDescription(r: *MsgReader) DecodeError!RowDescription {
     const n = try r.int(u16);
     const start = r.pos;
     var i: u16 = 0;
@@ -707,7 +730,7 @@ fn decodeRowDescription(r: *Reader) DecodeError!RowDescription {
     return .{ .bytes = r.buf[start..r.pos], .count = n };
 }
 
-fn decodeFields(r: *Reader) DecodeError!Fields {
+fn decodeFields(r: *MsgReader) DecodeError!Fields {
     // (code byte, string)* then a terminating zero byte, which must be last.
     const start = r.pos;
     while (true) {
@@ -758,6 +781,24 @@ fn decodeBytes(bytes: []const u8) !Backend {
             return decode(m.msg);
         },
     }
+}
+
+test "Reader: take, int, byte, str, rest and done return the given error when short" {
+    const E = error{ Short, Other };
+    const R = Reader(E, error.Short);
+    var r: R = .{ .buf = "\x00\x01\x02ab\x00cd" };
+    try testing.expectEqual(@as(u16, 1), try r.int(u16));
+    try testing.expectEqual(@as(u8, 2), try r.byte());
+    try testing.expectEqualStrings("ab", try r.str());
+    try testing.expectEqualStrings("cd", r.remaining());
+    try testing.expect(!r.atEnd());
+    try testing.expectError(error.Short, r.done());
+    try testing.expectError(error.Short, r.take(3));
+    try testing.expectError(error.Short, r.str());
+    try testing.expectEqualStrings("cd", r.rest());
+    try testing.expect(r.atEnd());
+    try r.done();
+    try testing.expectError(error.Short, r.int(u8));
 }
 
 test "the startup packet carries the version and the parameters, and requires user" {

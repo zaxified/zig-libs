@@ -423,46 +423,21 @@ pub const DateTime = struct {
     offset_minutes: i32 = 0,
 };
 
-const day_names = [_][]const u8{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
-const month_names = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
-
-const Civil = struct { year: i64, month: u8, day: u8, hour: u8, minute: u8, second: u8, weekday: u8 };
-
-/// Calendar fields of a Unix time, from `datefmt`. `weekday` is Monday = 0.
-fn civilFromUnix(secs: i64) Civil {
-    const days = @divFloor(secs, 86400);
-    const rem = secs - days * 86400; // [0, 86399]
-    const c = datefmt.epochDayToYmd(days);
-    return .{
-        .year = c.year,
-        .month = @intCast(c.month),
-        .day = @intCast(c.day),
-        .hour = @intCast(@divTrunc(rem, 3600)),
-        .minute = @intCast(@divTrunc(@mod(rem, 3600), 60)),
-        .second = @intCast(@mod(rem, 60)),
-        .weekday = @intCast(datefmt.isoWeekday(days) - 1),
-    };
-}
-
-/// `Tue, 22 Jul 2026 10:00:00 +0200` — RFC 5322 §3.3 `date-time`.
+/// `Tue, 22 Jul 2026 10:00:00 +0200` — RFC 5322 §3.3 `date-time`, written by
+/// `datefmt.bufRfc2822`. A date it cannot represent (year outside 0..9999,
+/// an offset of a day or more) is `error.WriteFailed`.
 pub fn writeDate(w: *std.Io.Writer, dt: DateTime) std.Io.Writer.Error!void {
     const local = dt.unix + @as(i64, dt.offset_minutes) * 60;
-    const c = civilFromUnix(local);
-    const off = dt.offset_minutes;
-    const sign: u8 = if (off < 0) '-' else '+';
-    const abs: u32 = @intCast(if (off < 0) -off else off);
-    try w.print("{s}, {d:0>2} {s} {d} {d:0>2}:{d:0>2}:{d:0>2} {c}{d:0>2}{d:0>2}", .{
-        day_names[c.weekday],
-        c.day,
-        month_names[c.month - 1],
-        c.year,
-        c.hour,
-        c.minute,
-        c.second,
-        sign,
-        abs / 60,
-        abs % 60,
-    });
+    const days = @divFloor(local, 86400);
+    const rem: u32 = @intCast(local - days * 86400); // [0, 86399]
+    var parts = datefmt.epochDayToYmd(days);
+    parts.hour = rem / 3600;
+    parts.minute = rem % 3600 / 60;
+    parts.second = rem % 60;
+    parts.off_min = dt.offset_minutes;
+    var buf: [datefmt.rfc2822_len]u8 = undefined;
+    datefmt.bufRfc2822(&buf, parts) catch return error.WriteFailed;
+    try w.writeAll(&buf);
 }
 
 pub fn formatDate(buf: []u8, dt: DateTime) []const u8 {
@@ -589,6 +564,17 @@ fn renderHeader(gpa: std.mem.Allocator, comptime f: anytype, args: anytype) ![]u
     errdefer aw.deinit();
     try @call(.auto, f, .{&aw.writer} ++ args);
     return aw.toOwnedSlice();
+}
+
+test "formatDate: four-digit years (RFC 5322 §3.3) and dates it cannot represent" {
+    var buf: [64]u8 = undefined;
+    // Year 999 is padded to four digits.
+    try testing.expectEqualStrings("Tue, 01 Jan 0999 00:00:00 +0000", formatDate(&buf, .{ .unix = -30641760000 }));
+    // Year 10000, a negative year and an offset of a day or more fail: empty.
+    try testing.expectEqualStrings("", formatDate(&buf, .{ .unix = 253402300800 }));
+    try testing.expectEqualStrings("", formatDate(&buf, .{ .unix = -62167219201 }));
+    try testing.expectEqualStrings("", formatDate(&buf, .{ .unix = 0, .offset_minutes = 1440 }));
+    try testing.expectEqualStrings("Fri, 31 Dec 9999 23:59:59 +0000", formatDate(&buf, .{ .unix = 253402300799 }));
 }
 
 test "RFC 5322 §3.3 date formatting, including negative offsets and epoch edges" {

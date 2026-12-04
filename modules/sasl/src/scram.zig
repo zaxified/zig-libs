@@ -926,23 +926,13 @@ pub fn tlsServerEndPoint(cert_der: []const u8, out: *[max_cb_data_len]u8) EndPoi
 }
 
 /// One DER TLV at `at`: its tag, and where its content starts and ends,
-/// every bound checked (std's `der.Element.parse` indexes past the end of a
-/// short input).
+/// every bound checked. `x509.extensions.parseElement` does the header; this
+/// keeps the tag as a byte and refuses the indefinite form (`0x80`).
 fn tlv(bytes: []const u8, at: usize) EndPointError!struct { tag: u8, start: usize, end: usize } {
-    if (at + 2 > bytes.len) return error.MalformedCertificate;
-    const tag = bytes[at];
-    const first = bytes[at + 1];
-    var start = at + 2;
-    var len: usize = first;
-    if (first & 0x80 != 0) {
-        const n = first & 0x7f;
-        if (n == 0 or n > 4 or start + n > bytes.len) return error.MalformedCertificate;
-        len = 0;
-        for (bytes[start..][0..n]) |b| len = len << 8 | b;
-        start += n;
-    }
-    if (len > bytes.len - start) return error.MalformedCertificate;
-    return .{ .tag = tag, .start = start, .end = start + len };
+    if (at + 2 > bytes.len or at > std.math.maxInt(u32)) return error.MalformedCertificate;
+    if (bytes[at + 1] == 0x80) return error.MalformedCertificate;
+    const e = x509.extensions.parseElement(bytes, @intCast(at)) catch return error.MalformedCertificate;
+    return .{ .tag = @bitCast(e.identifier), .start = e.slice.start, .end = e.slice.end };
 }
 
 // ── nonces ──────────────────────────────────────────────────────────────────
