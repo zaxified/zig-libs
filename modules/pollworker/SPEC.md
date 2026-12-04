@@ -35,7 +35,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | Zig `std.Io` | Zig | MIT | — | Zig 0.16.0 | `std.Io` (Threaded / Evented) with groups and futures is the std answer to "push blocking work off the loop" *(inferred; not re-checked in std source this run)*. |
 | siblings in this repo | Zig | MIT | — | — | `procrun` (subprocess runner: capped capture, timeout, cancel) and `workerpool` (in-process worker pool) cover what `JobTable.spawnDetached` does with more features. |
 
-**Where we are ahead:** nothing at feature level; what it offers is small and dependency-free: allocation-free, lock-free per-slot `FREE→RUNNING→DONE` handoff with acquire/release, async-signal-safe fork/exec window with raw syscalls and no libc, `wait(2)` status decoded without libc macros. **Where we are behind:** no io_uring (`Loop.poll` is `poll(2)`, O(n) per call; `Poller` is the epoll alternative with an fd registry; signal handles are `Signals`; timers, async wake-up and child environment are here), no capture of child output *(`procrun` does)*, no queueing beyond a fixed slot count, Linux only.
+**Where we are ahead:** nothing at feature level; what it offers is small and std-only (one sibling, `stopsignal`, for `Signals`): allocation-free, lock-free per-slot `FREE→RUNNING→DONE` handoff with acquire/release, async-signal-safe fork/exec window with raw syscalls and no libc, `wait(2)` status decoded without libc macros. **Where we are behind:** no io_uring (`Loop.poll` is `poll(2)`, O(n) per call; `Poller` is the epoll alternative with an fd registry; signal handles are `Signals`; timers, async wake-up and child environment are here), no capture of child output *(`procrun` does)*, no queueing beyond a fixed slot count, Linux only.
 
 ## Design & invariants
 Two independent building blocks sharing only the "single owner drives the loop" discipline.
@@ -103,7 +103,7 @@ replaced, later duplicates win, as Rust `Command::env`). Without `.overlay` the 
 `error.EnvUnavailable`; the copy is owned by the worker and freed before DONE with the argv.
 **`procrun` was checked and not reused:** its environment handling is built on
 `std.process.Environ.Map` + `std.Io` and std's spawn; this module's fork window is raw-syscall
-by design and `deps` is none, so a dependency would cost more than the ~80 lines here.
+by design, so a dependency would cost more than the ~80 lines here. The one dependency is `stopsignal` (`SignalFd`, the signalfd core `Signals` shares with `StopSignals`; it is std-only and has no `std.Io` in that path).
 
 ## Threat model / out of scope
 Linux-only by design (raw `std.os.linux` errno-encoded syscalls: `poll`/`fork`/`execve`/`waitpid`/

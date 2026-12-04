@@ -131,6 +131,77 @@ pub const Set = struct {
     }
 };
 
+/// The generic signalfd core `StopSignals` is built on, exposed for other
+/// signalfd wrappers (`pollworker.Signals`): block `mask` in the calling
+/// thread, open the descriptor, remember what this call newly blocked, and
+/// read one record. No signal set policy, no `io`; everything the module
+/// header says about threads and masks applies to `open` as to `init`.
+pub const SignalFd = struct {
+    fd: linux.fd_t,
+    /// The subset of `mask` that this `open` moved from unblocked to blocked.
+    newly_blocked: linux.sigset_t,
+
+    pub const OpenError = error{
+        /// `EMFILE`: the process's descriptor limit.
+        ProcessFdQuotaExceeded,
+        /// `ENFILE`: the system's open-file limit.
+        SystemFdQuotaExceeded,
+        /// `ENOMEM` / `ENODEV`.
+        SystemResources,
+        /// The mask or the signalfd call failed in a way not modelled here.
+        Unexpected,
+    };
+
+    /// Block `mask` (`rt_sigprocmask`) and open a close-on-exec signalfd for it,
+    /// `O_NONBLOCK` when `nonblocking`. On failure the mask is restored.
+    pub fn open(mask: linux.sigset_t, nonblocking: bool) OpenError!SignalFd {
+        var old = linux.sigemptyset();
+        if (linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &mask, &old)) != .SUCCESS)
+            return error.Unexpected;
+        var newly = mask;
+        for (&newly, old) |*n, o| n.* &= ~o;
+
+        const flags: u32 = if (nonblocking) linux.SFD.CLOEXEC | linux.SFD.NONBLOCK else linux.SFD.CLOEXEC;
+        const rc = linux.signalfd(-1, &mask, flags);
+        const e = linux.errno(rc);
+        if (e == .SUCCESS) {
+            if (std.math.cast(linux.fd_t, rc)) |got| return .{ .fd = got, .newly_blocked = newly };
+        }
+        _ = linux.sigprocmask(linux.SIG.UNBLOCK, &newly, null);
+        return switch (e) {
+            .MFILE => error.ProcessFdQuotaExceeded,
+            .NFILE => error.SystemFdQuotaExceeded,
+            .NOMEM, .NODEV => error.SystemResources,
+            else => error.Unexpected,
+        };
+    }
+
+    /// Close the descriptor and unblock `newly_blocked` (in the calling thread).
+    pub fn close(self: *SignalFd) void {
+        _ = linux.sigprocmask(linux.SIG.UNBLOCK, &self.newly_blocked, null);
+        _ = linux.close(self.fd);
+        self.fd = -1;
+        self.newly_blocked = linux.sigemptyset();
+    }
+
+    /// One whole record from `fd`, or `null` when none is queued and the
+    /// descriptor is non-blocking (`EAGAIN`). A short record is `Unexpected`.
+    pub fn readRecord(fd: linux.fd_t) error{Unexpected}!?linux.signalfd_siginfo {
+        var info: linux.signalfd_siginfo = undefined;
+        while (true) {
+            const n = linux.read(fd, std.mem.asBytes(&info).ptr, @sizeOf(linux.signalfd_siginfo));
+            switch (linux.errno(n)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                .AGAIN => return null,
+                else => return error.Unexpected,
+            }
+            if (n != @sizeOf(linux.signalfd_siginfo)) return error.Unexpected;
+            return info;
+        }
+    }
+};
+
 pub const StopSignals = struct {
     fd_: linux.fd_t,
     /// Every signal of the set (what the signalfd delivers).
@@ -154,26 +225,11 @@ pub const StopSignals = struct {
         if (set.usr1) linux.sigaddset(&mask, .USR1);
         if (set.usr2) linux.sigaddset(&mask, .USR2);
 
-        var old = linux.sigemptyset();
-        if (linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &mask, &old)) != .SUCCESS)
-            return error.Unexpected;
-        var newly = mask;
-        for (&newly, old) |*n, o| n.* &= ~o;
-
-        const rc = linux.signalfd(-1, &mask, linux.SFD.CLOEXEC);
-        const got: ?linux.fd_t = switch (linux.errno(rc)) {
-            .SUCCESS => std.math.cast(linux.fd_t, rc),
-            else => null,
+        const sfd = SignalFd.open(mask, false) catch |e| return switch (e) {
+            error.Unexpected => error.Unexpected,
+            error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => error.SystemResources,
         };
-        if (got == null) {
-            const e = linux.errno(rc);
-            _ = linux.sigprocmask(linux.SIG.UNBLOCK, &newly, null);
-            return switch (e) {
-                .MFILE, .NFILE, .NOMEM, .NODEV => error.SystemResources,
-                else => error.Unexpected,
-            };
-        }
-        return .{ .fd_ = got.?, .mask = mask, .newly_blocked = newly };
+        return .{ .fd_ = sfd.fd, .mask = mask, .newly_blocked = sfd.newly_blocked };
     }
 
     /// Close the fd and unblock the signals `init` blocked (in the calling
@@ -231,18 +287,8 @@ pub const StopSignals = struct {
                 else => return error.Unexpected,
             }
         }
-        var info: linux.signalfd_siginfo = undefined;
-        while (true) {
-            const n = linux.read(self.fd_, std.mem.asBytes(&info).ptr, @sizeOf(linux.signalfd_siginfo));
-            switch (linux.errno(n)) {
-                .SUCCESS => {},
-                .INTR => continue,
-                .AGAIN => return null,
-                else => return error.Unexpected,
-            }
-            if (n != @sizeOf(linux.signalfd_siginfo)) return error.Unexpected;
-            return try toInfo(info);
-        }
+        const info = try SignalFd.readRecord(self.fd_) orelse return null;
+        return try toInfo(info);
     }
 
     /// Block until a signal arrives and return it. The read goes through `io`,
@@ -631,4 +677,33 @@ test "wait reports error.Canceled when its task is canceled (mutation 2026-11-15
     defer st.deinit();
     var fut = testing.io.concurrent(StopSignals.wait, .{ &st, testing.io }) catch return error.SkipZigTest;
     try testing.expectError(error.Canceled, fut.cancel(testing.io));
+}
+
+test "SignalFd: non-blocking open reads null when empty, then the record; close unblocks only what open blocked" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, .USR1);
+    try testing.expect(!isBlocked(.USR1));
+    var sfd = try SignalFd.open(mask, true);
+    try testing.expect(isBlocked(.USR1));
+    try testing.expect(linux.sigismember(&sfd.newly_blocked, .USR1));
+    try testing.expectEqual(@as(?u32, null), if (try SignalFd.readRecord(sfd.fd)) |r| r.signo else null);
+    try sendSelf(.USR1);
+    const rec = (try SignalFd.readRecord(sfd.fd)).?;
+    try testing.expectEqual(@as(u32, @backingInt(linux.SIG.USR1)), rec.signo);
+    sfd.close();
+    try testing.expect(!isBlocked(.USR1));
+    try testing.expectError(error.Unexpected, SignalFd.readRecord(-1));
+}
+
+test "SignalFd: a blocking open is not O_NONBLOCK, a non-blocking one is" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, .USR2);
+    inline for (.{ false, true }) |nb| {
+        var sfd = try SignalFd.open(mask, nb);
+        defer sfd.close();
+        const fl: linux.O = @bitCast(@as(u32, @intCast(linux.fcntl(sfd.fd, linux.F.GETFL, 0))));
+        try testing.expectEqual(nb, fl.NONBLOCK);
+    }
 }

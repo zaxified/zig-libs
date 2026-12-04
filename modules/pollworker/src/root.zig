@@ -23,6 +23,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const stopsignal = @import("stopsignal");
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
@@ -37,7 +38,7 @@ pub const meta = .{
     .role = .util,
     .concurrency = .single_owner,
     .model_after = "single-owner event loop + detached-fork worker pool",
-    .deps = .{},
+    .deps = .{"stopsignal"},
 };
 
 // ── Loop ────────────────────────────────────────────────────────────────────
@@ -895,31 +896,12 @@ pub const Signals = struct {
             if (s == .KILL or s == .STOP or @backingInt(s) == 0 or @backingInt(s) >= linux.NSIG) return error.InvalidSignal;
             linux.sigaddset(&mask, s);
         }
-        var old: linux.sigset_t = undefined;
-        if (linux.errno(linux.sigprocmask(linux.SIG.BLOCK, &mask, &old)) != .SUCCESS) return error.SignalsFailed;
-        const rc = linux.signalfd(-1, &mask, linux.SFD.CLOEXEC | linux.SFD.NONBLOCK);
-        const err = linux.errno(rc);
-        if (err != .SUCCESS) {
-            restore(&mask, &old);
-            return switch (err) {
-                .MFILE => error.ProcessFdQuotaExceeded,
-                .NFILE => error.SystemFdQuotaExceeded,
-                else => error.SignalsFailed,
-            };
-        }
-        return .{ .fd = @intCast(rc), .blocked_by_us = newlyBlocked(&mask, &old) };
-    }
-
-    fn newlyBlocked(mask: *const linux.sigset_t, old: *const linux.sigset_t) linux.sigset_t {
-        var out: linux.sigset_t = undefined;
-        for (&out, mask, old) |*o, m, p| o.* = m & ~p;
-        return out;
-    }
-
-    /// Unblock what `mask` blocked on top of `old`.
-    fn restore(mask: *const linux.sigset_t, old: *const linux.sigset_t) void {
-        const ours = newlyBlocked(mask, old);
-        _ = linux.sigprocmask(linux.SIG.UNBLOCK, &ours, null);
+        const sfd = stopsignal.SignalFd.open(mask, true) catch |e| return switch (e) {
+            error.ProcessFdQuotaExceeded => error.ProcessFdQuotaExceeded,
+            error.SystemFdQuotaExceeded => error.SystemFdQuotaExceeded,
+            error.SystemResources, error.Unexpected => error.SignalsFailed,
+        };
+        return .{ .fd = sfd.fd, .blocked_by_us = sfd.newly_blocked };
     }
 
     pub fn deinit(self: *Signals) void {
@@ -931,19 +913,8 @@ pub const Signals = struct {
     /// The next pending signal, or null when none is queued. Standard signals coalesce (one
     /// record for any number of raises while pending); real-time signals queue.
     pub fn read(self: *const Signals) error{SignalsFailed}!?Info {
-        var rec: linux.signalfd_siginfo = undefined;
-        while (true) {
-            const rc = linux.read(self.fd, @ptrCast(&rec), @sizeOf(linux.signalfd_siginfo));
-            switch (linux.errno(rc)) {
-                .SUCCESS => {
-                    if (rc != @sizeOf(linux.signalfd_siginfo)) return error.SignalsFailed;
-                    return .{ .signo = rec.signo, .pid = rec.pid, .uid = rec.uid, .code = rec.code, .status = rec.status };
-                },
-                .AGAIN => return null,
-                .INTR => continue,
-                else => return error.SignalsFailed,
-            }
-        }
+        const rec = (stopsignal.SignalFd.readRecord(self.fd) catch return error.SignalsFailed) orelse return null;
+        return .{ .signo = rec.signo, .pid = rec.pid, .uid = rec.uid, .code = rec.code, .status = rec.status };
     }
 };
 
