@@ -219,8 +219,54 @@ pub fn cmfLookback(p: CmfParams) Error!usize {
     try CmfCore.validate(p);
     return CmfCore.lookback(p);
 }
+/// The longest period whose batch keeps the money-flow volumes in a stack ring (TA-Lib's `mfv_flow` / `mfv_volume`)
+/// instead of recomputing the one that leaves the window from its bar (a division per bar).
+const cmf_ring_cap = 256;
+
+/// The first `period` bars run through the core (the first output, the NaN lead), then TA-Lib's loop: the flow and the
+/// volume that leave the window come from the ring, the same doubles `CmfCore.step` recomputes, so bitwise `CmfStream`.
 pub fn cmf(comptime T: type, high: []const T, low: []const T, close: []const T, volume: []const T, out: []T, p: CmfParams) Error!usize {
-    return K.batch(T, CmfCore, p, .{ .high = high, .low = low, .close = close, .volume = volume }, .{out});
+    const ins = .{ .high = high, .low = low, .close = close, .volume = volume };
+    const per = p.period;
+    const n = high.len;
+    if (per < 2 or per > cmf_ring_cap or n <= per or low.len != n or close.len != n or volume.len != n or out.len != n)
+        return K.batch(T, CmfCore, p, ins, .{out});
+    core.checkFloat(T);
+    var c = try CmfCore.init(p);
+    _ = try K.run(CmfCore, &c, p, .{ .high = high[0..per], .low = low[0..per], .close = close[0..per], .volume = volume[0..per] }, .{out[0..per]});
+    var flow_r: [cmf_ring_cap]f64 = undefined;
+    var vol_r: [cmf_ring_cap]f64 = undefined;
+    for (0..per) |j| {
+        const v: f64 = volume[j];
+        flow_r[j] = mfv(high[j], low[j], close[j], v);
+        vol_r[j] = v;
+    }
+    var sum_mfv = c.sum_mfv;
+    var sum_vol = c.sum_vol;
+    var null_run = c.null_run;
+    var slot: usize = 0;
+    for (high[per..], low[per..], close[per..], volume[per..], out[per..]) |hh, ll, cl, vv, *o| {
+        const v: f64 = vv;
+        sum_mfv -= flow_r[slot];
+        sum_vol -= vol_r[slot];
+        const f = mfv(hh, ll, cl, v);
+        flow_r[slot] = f;
+        vol_r[slot] = v;
+        slot += 1;
+        if (slot == per) slot = 0;
+        sum_mfv += f;
+        sum_vol += v;
+        null_run = if (@abs(v) <= 0.0) null_run + 1 else 0;
+        var r: f64 = 0.0;
+        if (null_run >= per) {
+            // A window of zero volumes is rare: a branch keeps the reset out of the sums' dependency chain.
+            @branchHint(.unlikely);
+            sum_mfv = 0.0;
+            sum_vol = 0.0;
+        } else if (sum_vol > 0.0) r = sum_mfv / sum_vol;
+        o.* = core.to(T, r);
+    }
+    return CmfCore.lookback(p);
 }
 pub fn CmfStream(comptime T: type) type {
     return K.Stream(T, CmfCore);
@@ -274,6 +320,38 @@ pub const EfiCore = struct {
         const force = (b.close - self.prev_close) * b.volume;
         self.prev_close = b.close;
         return self.ema.step({}, force);
+    }
+    /// True once every further `step` is `steadyStep`: past the first bar, with the EMA in its bare recurrence.
+    pub fn steady(self: *const EfiCore) bool {
+        return self.n >= 1 and self.ema.steady();
+    }
+    pub inline fn steadyStep(self: *EfiCore, _: anytype, b: In) f64 {
+        self.n += 1;
+        const force = (b.close - self.prev_close) * b.volume;
+        self.prev_close = b.close;
+        return self.ema.stepSteady(force);
+    }
+    /// The steady loop with the EMA state in locals (period 1 copies the force).
+    pub const has_fill = true;
+    pub fn steadyFill(self: *EfiCore, ins: anytype, outs: anytype, from: usize) void {
+        const close = ins.close;
+        const volume = ins.volume;
+        const out = outs[0];
+        self.n += close.len - from;
+        var prev_c = self.prev_close;
+        var prev = self.ema.prev;
+        const beta = self.ema.beta;
+        const k = self.ema.k;
+        const copy = self.ema.p == 1;
+        for (close[from..], volume[from..], out[from..]) |cl, vol, *o| {
+            const c: f64 = cl;
+            const force = (c - prev_c) * @as(f64, vol);
+            prev_c = c;
+            if (!copy) prev = @mulAdd(f64, beta, prev, k * force);
+            o.* = core.to(@TypeOf(o.*), if (copy) force else prev);
+        }
+        self.prev_close = prev_c;
+        self.ema.prev = prev;
     }
 };
 
@@ -1022,4 +1100,31 @@ test "pvo: an all-zero window of a windowed MA answers exactly 0" {
     // bars 6.. have 4 zero volumes in the window
     try testing.expectEqual(@as(f64, 0), out[6]);
     try testing.expectEqual(@as(f64, 0), out[11]);
+}
+
+test "cmf: the ring batch is bitwise the stream, across periods and lengths (leaving flow from the ring)" {
+    var o: [300]f64 = undefined;
+    var h: [300]f64 = undefined;
+    var l: [300]f64 = undefined;
+    var c: [300]f64 = undefined;
+    var v: [300]f64 = undefined;
+    K.fillBars(&o, &h, &l, &c, &v, 9);
+    // a long run of zero volumes (the window-empty reset) and a flat bar (high == low)
+    for (v[120..180]) |*x| x.* = 0.0;
+    h[200] = l[200];
+    var out: [300]f64 = undefined;
+    var buf: [4 * 300]f64 = undefined;
+    for ([_]usize{ 2, 3, 7, 20, 50, 255, 256, 257 }) |per| {
+        for ([_]usize{ per - 1, per, per + 1, per + 2, 2 * per, 300 }) |len| {
+            if (len > 300) continue;
+            const p = CmfParams{ .period = per };
+            const lb = try cmf(f64, h[0..len], l[0..len], c[0..len], v[0..len], out[0..len], p);
+            try testing.expectEqual(per - 1, lb);
+            var s = try CmfStream(f64).init(p, buf[0..try CmfStream(f64).bufLen(p)]);
+            for (0..len) |i| {
+                const got = s.update(.{ .high = h[i], .low = l[i], .close = c[i], .volume = v[i] });
+                if (got) |g| try testing.expect(th.sameBits(g, out[i])) else try testing.expect(std.math.isNan(out[i]));
+            }
+        }
+    }
 }

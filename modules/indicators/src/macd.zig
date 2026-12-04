@@ -168,8 +168,16 @@ fn batch3(comptime T: type, comptime Core: type, in: []const T, o_macd: []T, o_s
     const nan = std.math.nan(T);
     var last = MacdOut(T){ .macd = nan, .signal = nan, .hist = nan };
     if (!skip) {
-        // Step through the warm-up, then the three recurrences as one tight loop.
+        // Step through the warm-up (bars 0..lb: the last one is the first output), then the
+        // three recurrences as one tight loop. `steady()` is only asked once, after the warm-up.
         var i: usize = 0;
+        const warm = @min(in.len, c.lb + 1);
+        while (i < warm) : (i += 1) {
+            const o = if (c.step(NoSrc{}, in[i])) |r| core.to(MacdOut(T), r) else last;
+            o_macd[i] = o.macd;
+            o_sig[i] = o.signal;
+            o_hist[i] = o.hist;
+        }
         while (i < in.len and !c.steady()) : (i += 1) {
             const o = if (c.step(NoSrc{}, in[i])) |r| core.to(MacdOut(T), r) else last;
             o_macd[i] = o.macd;
@@ -177,6 +185,29 @@ fn batch3(comptime T: type, comptime Core: type, in: []const T, o_macd: []T, o_s
             o_hist[i] = o.hist;
         }
         c.n += in.len - i;
+        if (c.fast.p != 1 and c.slow.p != 1 and c.sig.p != 1) {
+            // Three bare fused recurrences held in registers (as TA_MACD's last loop).
+            const fb = c.fast.beta;
+            const fk = c.fast.k;
+            const sb = c.slow.beta;
+            const sk = c.slow.k;
+            const gb = c.sig.beta;
+            const gk = c.sig.k;
+            var pf_ = c.fast.prev;
+            var ps = c.slow.prev;
+            var pg = c.sig.prev;
+            for (in[i..], o_macd[i..], o_sig[i..], o_hist[i..]) |x, *a, *b, *h| {
+                const xv: f64 = x;
+                pf_ = @mulAdd(f64, fb, pf_, fk * xv);
+                ps = @mulAdd(f64, sb, ps, sk * xv);
+                const line = pf_ - ps;
+                pg = @mulAdd(f64, gb, pg, gk * line);
+                a.* = core.to(T, line);
+                b.* = core.to(T, pg);
+                h.* = core.to(T, line - pg);
+            }
+            return Core.lookback(p);
+        }
         for (in[i..], o_macd[i..], o_sig[i..], o_hist[i..]) |x, *a, *b, *h| {
             const xv: f64 = x;
             const line = c.fast.stepSteady(xv) - c.slow.stepSteady(xv);

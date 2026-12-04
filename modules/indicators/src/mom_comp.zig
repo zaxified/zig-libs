@@ -197,6 +197,28 @@ fn ApoGen(comptime pct: bool, comptime M: type) type {
         pub fn steady(self: *const Self) bool {
             return self.fast.steady() and self.slow.steady();
         }
+        /// Two EMAs: the batch's steady loop is two bare fused recurrences, branch-free (`win` is false for an EMA).
+        pub const has_fill = has_steady and M == EmaCore;
+        pub fn steadyFill(self: *Self, ins: anytype, outs: anytype, from: usize) void {
+            const in = ins.x;
+            const out = outs[0];
+            self.n += in.len - from;
+            const fb = self.fast.beta;
+            const fk = self.fast.k;
+            const sb = self.slow.beta;
+            const sk = self.slow.k;
+            var pfv = self.fast.prev;
+            var ps = self.slow.prev;
+            for (in[from..], out[from..]) |x, *o| {
+                const xv: f64 = x;
+                pfv = @mulAdd(f64, fb, pfv, fk * xv);
+                ps = @mulAdd(f64, sb, ps, sk * xv);
+                const v = if (!pct) pfv - ps else if (isZero(ps)) 0.0 else (pfv - ps) / ps * 100.0;
+                o.* = core.to(@TypeOf(o.*), v);
+            }
+            self.fast.prev = pfv;
+            self.slow.prev = ps;
+        }
         pub inline fn steadyStep(self: *Self, _: anytype, b: In) f64 {
             self.n += 1;
             const f = self.fast.stepSteady(b.x);
@@ -1170,5 +1192,28 @@ test "pso: the blocked f64 batch equals the core's steps bit for bit (flat stret
         const lb2 = try vs.batch(f64, PSO, p, .{ .high = @as([]const f64, &h), .low = @as([]const f64, &l), .close = @as([]const f64, &c) }, .{@as([]f64, &want)});
         try std.testing.expectEqual(lb2, lb);
         for (0..n) |i| try std.testing.expect(th.sameBits(got[i], want[i]));
+    }
+}
+
+test "ppo / apo: the fused EMA loop is bitwise the stream (zero stretches, near-zero slow line)" {
+    var x: [400]f64 = undefined;
+    var prng = std.Random.DefaultPrng.init(21);
+    const rnd = prng.random();
+    for (&x, 0..) |*e, i| e.* = if (i < 150 or i >= 300) rnd.float(f64) * 100.0 else 0.0;
+    var out: [400]f64 = undefined;
+    var buf: [400]f64 = undefined;
+    for ([_]ApoParams{ .{}, .{ .fast = 3, .slow = 5 }, .{ .fast = 26, .slow = 12 }, .{ .unstable = .{ .bars = 5 } } }) |p| {
+        for ([_]usize{ 20, 27, 28, 400 }) |len| {
+            _ = try ppo(f64, x[0..len], out[0..len], p);
+            var sp = try PpoStream(f64).init(p, buf[0..try PpoStream(f64).bufLen(p)]);
+            for (0..len) |i| {
+                if (sp.update(x[i])) |g| try testing.expect(@import("testhelp.zig").sameBits(g, out[i])) else try testing.expect(std.math.isNan(out[i]));
+            }
+            _ = try apo(f64, x[0..len], out[0..len], p);
+            var sa = try ApoStream(f64).init(p, buf[0..try ApoStream(f64).bufLen(p)]);
+            for (0..len) |i| {
+                if (sa.update(x[i])) |g| try testing.expect(@import("testhelp.zig").sameBits(g, out[i])) else try testing.expect(std.math.isNan(out[i]));
+            }
+        }
     }
 }

@@ -189,7 +189,8 @@ pub fn Win(comptime P: type, comptime View: type, comptime State: type) type {
                 self.tots[idx] / @as(f64, @floatFromInt(st.avg_period))
             else
                 rangeOf(st, self.v.at(b));
-            return st.factor * base / (if (st.range == .shadows) @as(f64, 2.0) else @as(f64, 1.0));
+            // `/ 2.0` and `* 0.5` are the same correctly rounded value, `/ 1.0` and `* 1.0` the identity: no division here.
+            return st.factor * base * (if (st.range == .shadows) @as(f64, 0.5) else @as(f64, 1.0));
         }
 
         fn totIndex(comptime set: SetId, comptime b: usize) usize {
@@ -325,7 +326,8 @@ pub fn Op(comptime P: type) type {
             var v = SliceView(T){ .open = open, .high = high, .low = low, .close = close, .i = 0 };
             for (0..n) |i| {
                 v.i = i;
-                out[i] = e.step(v) orelse 0;
+                // Inlined: the running totals and the settings then stay in registers across the bars.
+                out[i] = @call(.always_inline, E.step, .{ &e, v }) orelse 0;
             }
             return e.lb;
         }
