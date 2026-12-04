@@ -269,6 +269,11 @@ pub fn KdjStream(comptime T: type) type {
         pub fn init(p: KdjParams, buf: []f64) Error!Self {
             return .{ .s = try stoch_.StochStream(f64).init(stochParams(p), buf) };
         }
+        /// Back to the state `init` returned: no bar seen, `value()` null, the rings cleared.
+        pub fn reset(self: *Self) void {
+            self.s.reset();
+            self.last = null;
+        }
         fn conv(o: stoch_.StochOut(f64)) Output {
             return .{ .k = @floatCast(o.k), .d = @floatCast(o.d), .j = @floatCast(jOf(o.k, o.d)) };
         }

@@ -99,10 +99,15 @@ fn Stream(comptime T: type, comptime Core: type) type {
         pub const Output = Core.Outputs(T);
         c: Core,
         skip: bool,
+        p: Core.Params,
         last: ?Output = null,
 
         pub fn init(p: Core.Params) Error!Self {
-            return .{ .c = try Core.init(p), .skip = p.nan == .skip };
+            return .{ .c = try Core.init(p), .skip = p.nan == .skip, .p = p };
+        }
+        /// Back to the state `init` returned: no bar seen, `value()` null.
+        pub fn reset(self: *Self) void {
+            self.* = init(self.p) catch unreachable; // the same parameters initialised it once
         }
         /// Feed one bar; null until the lookback is satisfied.
         pub fn update(self: *Self, x: T) ?Output {

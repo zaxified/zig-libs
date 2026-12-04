@@ -336,6 +336,7 @@ pub fn Op(comptime P: type) type {
                 const Self = @This();
                 e: E,
                 buf: []Bar,
+                p: Params,
                 head: usize = 0,
                 last: ?i32 = null,
 
@@ -347,7 +348,14 @@ pub fn Op(comptime P: type) type {
                 pub fn init(p: Params, buf: []Bar) Error!Self {
                     const need = try bufLen(p);
                     if (buf.len < need) return error.BadParam;
-                    return .{ .e = try mk(p), .buf = buf[0..need] };
+                    return .{ .e = try mk(p), .buf = buf[0..need], .p = p };
+                }
+                /// Back to the state `init` returned: no bar seen, `value()` null, the ring cleared.
+                pub fn reset(self: *Self) void {
+                    self.e = mk(self.p) catch unreachable; // the same parameters initialised it once
+                    self.head = 0;
+                    self.last = null;
+                    @memset(self.buf, std.mem.zeroes(Bar));
                 }
                 fn mkBar(o: T, h: T, l: T, c: T) Bar {
                     return .{ .o = o, .h = h, .l = l, .c = c };

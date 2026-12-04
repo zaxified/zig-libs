@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! The whole public surface of `indicators` (every batch function, every
-//! `Lookback`, every streaming type, 237 functions) under hostile inputs: NaN,
+//! `Lookback`, every streaming type, 237 TA-Lib functions and 36 more) under hostile inputs: NaN,
 //! +-inf, huge, denormal and -0 values, lengths 0 .. 600, every parameter at and
 //! beyond its range (0, 1, 100000, 100001, 2^30, usize max, signed -1, NaN
 //! floats), slice lengths that disagree, output slices too short or too long,
@@ -26,7 +26,7 @@
 //! parameters, so the harness body is not generic over the choice source.
 //!
 //! `INDICATORS_FUZZ=<runs>[,<seed>]` runs the deterministic driver (and prints
-//! `RF` lines: per function runs / batch ok / f32 ok / stream passes); 237 x 6
+//! `RF` lines: per function runs / batch ok / f32 ok / stream passes); 273 x 6
 //! forced runs, one at least with default parameters, are part of every test run,
 //! and they must get everywhere.
 
@@ -231,6 +231,43 @@ const rows = .{
     .{ "sqrt", "io", ind.sqrt, ind.sqrtLookback, ind.SqrtStream },
     .{ "tan", "io", ind.tan, ind.tanLookback, ind.TanStream },
     .{ "tanh", "io", ind.tanh, ind.tanhLookback, ind.TanhStream },
+    // beyond TA-Lib (extra_*.zig)
+    .{ "abs", "io", ind.abs, ind.absLookback, ind.AbsStream },
+    .{ "round", "io", ind.round, ind.roundLookback, ind.RoundStream },
+    .{ "trunc", "io", ind.trunc, ind.truncLookback, ind.TruncStream },
+    .{ "todeg", "io", ind.todeg, ind.todegLookback, ind.TodegStream },
+    .{ "torad", "io", ind.torad, ind.toradLookback, ind.ToradStream },
+    .{ "lag", "iop", ind.lag, ind.lagLookback, ind.LagStream },
+    .{ "decay", "iop", ind.decay, ind.decayLookback, ind.DecayStream },
+    .{ "edecay", "iop", ind.edecay, ind.edecayLookback, ind.EdecayStream },
+    .{ "crossover", "iio", ind.crossover, ind.crossoverLookback, ind.CrossoverStream },
+    .{ "crossany", "iio", ind.crossany, ind.crossanyLookback, ind.CrossanyStream },
+    .{ "zscore", "iop", ind.zscore, ind.zscoreLookback, ind.ZscoreStream },
+    .{ "skew", "iop", ind.skew, ind.skewLookback, ind.SkewStream },
+    .{ "entropy", "iop", ind.entropy, ind.entropyLookback, ind.EntropyStream },
+    .{ "mad", "giop", ind.mad, ind.madLookback, ind.MadStream },
+    .{ "stderr", "iop", ind.stderr, ind.stderrLookback, ind.StderrStream },
+    .{ "ui", "giop", ind.ui, ind.uiLookback, ind.UiStream },
+    .{ "volatility", "iop", ind.volatility, ind.volatilityLookback, ind.VolatilityStream },
+    .{ "logReturn", "iop", ind.logReturn, ind.logReturnLookback, ind.LogReturnStream },
+    .{ "percentReturn", "iop", ind.percentReturn, ind.percentReturnLookback, ind.PercentReturnStream },
+    .{ "fwma", "iop", ind.fwma, ind.fwmaLookback, ind.FwmaStream },
+    .{ "pwma", "iop", ind.pwma, ind.pwmaLookback, ind.PwmaStream },
+    .{ "sinwma", "iop", ind.sinwma, ind.sinwmaLookback, ind.SinwmaStream },
+    .{ "hwma", "iop", ind.hwma, ind.hwmaLookback, ind.HwmaStream },
+    .{ "ssf", "iop", ind.ssf, ind.ssfLookback, ind.SsfStream },
+    .{ "ssf3", "iop", ind.ssf3, ind.ssf3Lookback, ind.Ssf3Stream },
+    .{ "hilo", "iiioop", ind.hilo, ind.hiloLookback, ind.HiloStream },
+    .{ "chandelier", "iiioop", ind.chandelier, ind.chandelierLookback, ind.ChandelierStream },
+    .{ "vosc", "iop", ind.vosc, ind.voscLookback, ind.VoscStream },
+    .{ "bias", "iop", ind.bias, ind.biasLookback, ind.BiasStream },
+    .{ "brar", "iiiioop", ind.brar, ind.brarLookback, ind.BrarStream },
+    .{ "pgo", "iiiop", ind.pgo, ind.pgoLookback, ind.PgoStream },
+    .{ "psl", "iop", ind.psl, ind.pslLookback, ind.PslStream },
+    .{ "rvgi", "iiiioop", ind.rvgi, ind.rvgiLookback, ind.RvgiStream },
+    .{ "pvol", "iio", ind.pvol, ind.pvolLookback, ind.PvolStream },
+    .{ "pvr", "iio", ind.pvr, ind.pvrLookback, ind.PvrStream },
+    .{ "pdist", "iiiio", ind.pdist, ind.pdistLookback, ind.PdistStream },
 };
 
 const n_rows = rows.len;
@@ -695,6 +732,18 @@ fn feed(
             if (u) |uv| if (!sameX(X, uc.?, uv)) return fail("clone differs from its original");
         }
     }
+    // Every stream type has `reset`, and a reset stream answers a second pass exactly like the fresh one.
+    if (comptime !@hasDecl(St, "reset")) @compileError("a stream type without reset()");
+    s.reset();
+    if (s.value() != null) return fail("value() is not null after reset");
+    for (0..n) |i| {
+        cur_bar = i;
+        var vals: [n_in]T = undefined;
+        for (0..n_in) |k| vals[k] = ins[k][i];
+        const u = callIn(St, "update", s, vals);
+        if ((u == null) != (outs[i] == null)) return fail("a reset stream differs from the fresh one (null)");
+        if (u) |uv| if (!sameX(X, uv, outs[i].?)) return fail("a reset stream differs from the fresh one");
+    }
 }
 
 fn sameX(comptime X: type, a: X, b: X) bool {
@@ -1035,7 +1084,7 @@ test "fuzz: the table covers the public surface" {
     try testing.expectEqual(@as(usize, n_rows), lb_count);
     try testing.expectEqual(@as(usize, n_rows), st_count);
     try testing.expectEqual(st_count, ts_count);
-    try testing.expectEqual(@as(usize, 237), n_entries);
+    try testing.expectEqual(@as(usize, 237 + 36), n_entries); // TA-Lib's 237 and the 36 functions of extra_*.zig
 }
 
 test "fuzz: every function, six forced runs each, and they get everywhere" {

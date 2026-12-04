@@ -57,10 +57,15 @@ pub fn BarStream(comptime T: type, comptime Params: type, comptime Core: type) t
         const Self = @This();
         c: Core,
         skip: bool,
+        p: Params,
         last: ?T = null,
 
         pub fn init(p: Params) Error!Self {
-            return .{ .c = try Core.init(p), .skip = nanSkip(p) };
+            return .{ .c = try Core.init(p), .skip = nanSkip(p), .p = p };
+        }
+        /// Back to the state `init` returned: no bar seen, `value()` null.
+        pub fn reset(self: *Self) void {
+            self.* = init(self.p) catch unreachable; // the same parameters initialised it once
         }
         pub fn update(self: *Self, bar: Bar(T)) ?T {
             const b = core.to(Bar(f64), bar);

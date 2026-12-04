@@ -185,6 +185,8 @@ pub fn StochfStream(comptime T: type) type {
         k: KStage,
         d: Stage,
         n: usize = 0,
+        p: StochfParams,
+        buf0: []f64,
         last: ?StochOut(T) = null,
 
         pub fn bufLen(p: StochfParams) Error!usize {
@@ -195,7 +197,12 @@ pub fn StochfStream(comptime T: type) type {
             const plan = try FPlan.make(p);
             var rest = buf;
             const k = try KStage.init(p.fastk, &rest);
-            return .{ .k = k, .d = try Stage.init(plan.d, &rest) };
+            return .{ .k = k, .d = try Stage.init(plan.d, &rest), .p = p, .buf0 = buf };
+        }
+        /// Back to the state `init` returned over the same buffer: no bar seen, `value()` null, the rings cleared.
+        pub fn reset(self: *Self) void {
+            @memset(self.buf0, 0.0);
+            self.* = init(self.p, self.buf0) catch unreachable; // the same parameters and buffer initialised it once
         }
         fn run(self: *Self, bar: Bar(T), comptime dry: bool) ?StochOut(T) {
             const b = core.to(Bar(f64), bar);
@@ -304,6 +311,8 @@ pub fn StochStream(comptime T: type) type {
         k: KStage,
         sk: Stage,
         sd: Stage,
+        p: StochParams,
+        buf0: []f64,
         last: ?StochOut(T) = null,
 
         pub fn bufLen(p: StochParams) Error!usize {
@@ -315,7 +324,12 @@ pub fn StochStream(comptime T: type) type {
             var rest = buf;
             const k = try KStage.init(p.fastk, &rest);
             const sk = try Stage.init(plan.sk, &rest);
-            return .{ .k = k, .sk = sk, .sd = try Stage.init(plan.sd, &rest) };
+            return .{ .k = k, .sk = sk, .sd = try Stage.init(plan.sd, &rest), .p = p, .buf0 = buf };
+        }
+        /// Back to the state `init` returned over the same buffer: no bar seen, `value()` null, the rings cleared.
+        pub fn reset(self: *Self) void {
+            @memset(self.buf0, 0.0);
+            self.* = init(self.p, self.buf0) catch unreachable; // the same parameters and buffer initialised it once
         }
         fn run(self: *Self, bar: Bar(T), comptime dry: bool) ?StochOut(T) {
             const b = core.to(Bar(f64), bar);

@@ -79,6 +79,7 @@ pub fn Stream1(comptime T: type, comptime Params: type, comptime Core: type) typ
         const Self = @This();
         c: Core,
         buf: []f64,
+        p: Params,
         last: ?T = null,
 
         /// Number of f64 the caller must provide to `init`.
@@ -89,7 +90,13 @@ pub fn Stream1(comptime T: type, comptime Params: type, comptime Core: type) typ
         pub fn init(p: Params, buf: []f64) Error!Self {
             const need = try bufLen(p);
             if (buf.len < need) return error.BadParam;
-            return .{ .c = try Core.init(p), .buf = buf[0..need] };
+            return .{ .c = try Core.init(p), .buf = buf[0..need], .p = p };
+        }
+        /// Back to the state `init` returned: no bar seen, `value()` null, the ring cleared.
+        pub fn reset(self: *Self) void {
+            self.c = Core.init(self.p) catch unreachable; // the same parameters initialised it once
+            self.last = null;
+            @memset(self.buf, 0.0);
         }
         /// Feed one bar; null until the lookback is satisfied.
         pub fn update(self: *Self, x: T) ?T {
@@ -129,10 +136,15 @@ pub fn Rec1(comptime T: type, comptime Params: type, comptime Core: type) type {
         const Self = @This();
         c: Core,
         skip: bool,
+        p: Params,
         last: ?T = null,
 
         pub fn init(p: Params) Error!Self {
-            return .{ .c = try Core.init(p), .skip = nanSkip(p) };
+            return .{ .c = try Core.init(p), .skip = nanSkip(p), .p = p };
+        }
+        /// Back to the state `init` returned: no bar seen, `value()` null.
+        pub fn reset(self: *Self) void {
+            self.* = init(self.p) catch unreachable; // the same parameters initialised it once
         }
         pub fn update(self: *Self, x: T) ?T {
             const xv: f64 = x;

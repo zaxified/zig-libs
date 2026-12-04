@@ -221,6 +221,7 @@ pub fn Stream(comptime T: type, comptime Params: type, comptime Core: type) type
         ring_len: usize,
         scratch_len: usize,
         skip: bool,
+        p: Params,
         last: ?OutT = null,
 
         pub fn bufLen(p: Params) Error!usize {
@@ -234,7 +235,15 @@ pub fn Stream(comptime T: type, comptime Params: type, comptime Core: type) type
             const sl = scratchLenOf(Core, p);
             var c = try Core.init(p);
             if (@hasDecl(Core, "scratchLen")) c.bind(buf[rl * k .. need]);
-            return .{ .c = c, .buf = buf[0 .. rl * k], .ring_len = rl, .scratch_len = sl, .skip = nanSkip(p) };
+            return .{ .c = c, .buf = buf[0 .. rl * k], .ring_len = rl, .scratch_len = sl, .skip = nanSkip(p), .p = p };
+        }
+        /// Back to the state `init` returned: no bar seen, `value()` null, the ring cleared.
+        pub fn reset(self: *Self) void {
+            var c = Core.init(self.p) catch unreachable; // the same parameters initialised it once
+            if (@hasDecl(Core, "scratchLen")) c.bind(self.c.scratchSlice());
+            self.c = c;
+            self.last = null;
+            @memset(self.buf, 0.0);
         }
         /// Feed one bar; null until the lookback is satisfied.
         pub fn update(self: *Self, x: InT) ?OutT {

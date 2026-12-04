@@ -56,6 +56,10 @@ var bb = try ind.BbandsStream(f64).init(.{}, buf);
 - **Candlestick patterns (61 functions, `ind.candles`):** every TA-Lib `CDL*` function: `ind.candles.cdldoji(f64, open, high, low, close, out, .{})` writes `i32` (0, +-100; +-80 and +-200 where TA-Lib does) and returns the lookback,
   `cdldojiLookback`, `CdldojiStream(f64)` (`update(o, h, l, c)`, ring buffer from the caller); TA-Lib's process-global candle settings are the `settings` field of every call's params (`.default` is TA-Lib's table), the seven
   penetration patterns also take `.penetration`. All 61 are bitwise equal to TA-Lib in the live oracle, with four settings presets and generated pattern-rich inputs. See SPEC.md.
+- **Beyond TA-Lib, parity set (2026-12-04, 36 functions):** ABS, ROUND, TRUNC, TODEG, TORAD, LAG, DECAY, EDECAY, CROSSOVER, CROSSANY; ZSCORE, SKEW, ENTROPY, MAD, STDERR, UI, VOLATILITY, LOG_RETURN, PERCENT_RETURN; FWMA, PWMA, SINWMA, HWMA, SSF, SSF3, HILO, CHANDELIER, VOSC; BIAS, BRAR, PGO, PSL, RVGI, PVOL, PVR, PDIST (definitions in SPEC; anchored by labelled hand vectors and the fuzz table, not by a foreign oracle).
+- **Function table:** `ind.catalog.functions` (273 entries: name, group, input / output ports, parameters with defaults, lookback), `catalog.find`, `catalog.lookbackWith(name, values)`.
+- **`reset()`** on every stream: back to a fresh `init` without allocating.
+- **Strict input layer (opt-in):** the functions validate parameters and lengths, never data (a NaN flows through the arithmetic); `ind.validate.call` / `validate.update` / `checkFinite` / `checkBars` refuse non-finite or impossible bars.
 - **Model after:** TA-Lib C 0.8.3 (`kand`, Rust, is the speed candidate for a later benchmark).
 - **Platform:** any (pure logic). **Role:** util. **Concurrency:** reentrant (no shared state).
 - **Depends on:** nothing. Math is f64 for both `f32` and `f64` input.
@@ -75,7 +79,7 @@ code is vendored or linked.
 
 ## Not provided
 
-TA-Lib's `startIdx` / `endIdx` range arguments and in-place calls (`out` must not alias `in`); process-global
+JMA, bindings / DataFrame / `offset` / `fillna` layers, aliases, state serialisation, TA-Lib's global `Function` object, performance / risk ratios (SHARPE, SORTINO, ...; SPEC *Backlog*), and TA-Lib's `startIdx` / `endIdx` range arguments and in-place calls (`out` must not alias `in`); process-global
 settings (the unstable period and the candle settings are per call). The libm-dependent functions (LINEARREG_ANGLE, PSO, the
 math transforms, the Hilbert family, MAMA) carry a 2-ULP / 1e-13 bound against TA-Lib and RSI answers NaN where TA-Lib's
 poisoned state reads 50. See SPEC.md *What is deliberately not done* and *Backlog / deferred*.
