@@ -339,7 +339,10 @@ pub const KamaCore = struct {
         return .{ .p = p.period, .u = unstableOf(p) };
     }
     fn ratio(sum_roc: f64, roc: f64) f64 {
-        if (sum_roc <= 0.0 or sum_roc <= roc) return 1.0;
+        if (sum_roc <= 0.0 or sum_roc <= roc) {
+            @branchHint(.unlikely); // |roc| is at most the sum of the steps: a monotone window only
+            return 1.0;
+        }
         const r = @abs(roc / sum_roc);
         return if (r > 1.0) 1.0 else r;
     }
@@ -413,6 +416,7 @@ pub const KamaCore = struct {
             null_run = if (@abs(x - yesterday) <= 0.0) null_run + 1 else 0;
             var er: f64 = undefined;
             if (null_run >= p) {
+                @branchHint(.unlikely); // a whole flat window; as a mask the reset would sit in the dependency chains
                 null_run = p;
                 sum_roc = 0.0;
                 er = 1.0;

@@ -203,6 +203,12 @@ pub fn run(comptime Core: type, c: *Core, p: Core.Params, ins: anytype, outs: an
         // too), and the recurrences would go through memory on every bar.
         var cc = c.*;
         defer c.* = cc;
+        // A core may hand-fuse its steady loop: `steadyFill(cc, ins, outs, from)` (bitwise `steadyStep` over the bars
+        // `from..`, `ins` / `outs` as given here).
+        if (comptime @hasDecl(Core, "steadyFill") and Core.has_fill) {
+            Core.steadyFill(&cc, ins, outs, i);
+            return Core.lookback(p);
+        }
         while (i < n) : (i += 1) {
             const r = cc.steadyStep(src, src.at(i));
             inline for (0..outs.len) |k| outs[k][i] = core.to(Child(@TypeOf(outs[k])), outAt(r, k));

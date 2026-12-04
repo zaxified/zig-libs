@@ -1663,6 +1663,8 @@ pub const MFI = struct {
         self.neg += f.neg;
         self.null_run = if (f.no_money) self.null_run + 1 else 0;
         if (self.null_run >= self.p) {
+            // An empty window is rare: a branch keeps the reset out of the sums' dependency chain (as a mask it is on it).
+            @branchHint(.unlikely);
             self.null_run = self.p;
             self.pos = 0.0;
             self.neg = 0.0;

@@ -185,7 +185,11 @@ pub fn bbands(comptime T: type, in: []const T, upper: []T, middle: []T, lower: [
     return plan.lb;
 }
 
-fn bbLoop(comptime T: type, cm: anytype, in: []const T, upper: []T, middle: []T, lower: []T, p: BbandsParams, plan: Plan) void {
+fn bbLoop(comptime T: type, cm_in: anytype, in: []const T, upper: []T, middle: []T, lower: []T, p: BbandsParams, plan: Plan) void {
+    // The average's state in a local: through the caller's pointer every output store could alias it (the outputs are
+    // f64 slices too) and the running sum would go through memory on every bar.
+    var cm_local = cm_in.*;
+    const cm = &cm_local;
     var cv = VarCore.init(p.period);
     // TA_BBANDS calls TA_MA from bar 0 (the average clamps to its own lookback and is
     // realigned); only the deviation is started late. Matters when the average's

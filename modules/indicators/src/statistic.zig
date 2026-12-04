@@ -177,20 +177,79 @@ pub fn LrCore(comptime mode: LrMode) type {
             return .{ .p = p.period, .sum_x = sum_x, .divisor = sum_x * sum_x - pp * sum_xsqr, .since = 32 * p.period };
         }
         fn result(self: *const Self) f64 {
+            return self.resultOf(self.sum_xy, self.sum_y);
+        }
+        inline fn resultOf(self: *const Self, sum_xy: f64, sum_y: f64) f64 {
             const pp = pf(self.p);
-            const m = (pp * self.sum_xy - self.sum_x * self.sum_y) / self.divisor;
+            const m = (pp * sum_xy - self.sum_x * sum_y) / self.divisor;
             switch (mode) {
                 .slope => return m,
                 .angle => return std.math.atan(m) * (@as(f64, 180.0) / @as(f64, 3.141592653589793)),
                 else => {},
             }
-            const b = (self.sum_y - m * self.sum_x) / pp;
+            const b = (sum_y - m * self.sum_x) / pp;
             return switch (mode) {
                 .intercept => b,
                 .value => @mulAdd(f64, m, pf(self.p - 1), b),
                 .forecast => @mulAdd(f64, m, pp, b),
                 else => unreachable,
             };
+        }
+        /// The sums rebuilt from the window ending at bar `n` (the periodic and the cancellation re-anchor).
+        fn reanchor(self: *Self, src: anytype, n: usize) void {
+            self.since = 32 * self.p;
+            self.sum_y = 0.0;
+            self.sum_xy = 0.0;
+            self.sum_abs = 0.0;
+            var w = pf(self.p - 1);
+            var j = n + 1 - self.p;
+            while (j <= n) : (j += 1) {
+                const v = src.at(j);
+                self.sum_y += v;
+                self.sum_xy += w * v;
+                self.sum_abs += @abs(v);
+                w -= 1.0;
+            }
+        }
+        /// True once every further `step` is the sliding recurrence (the first full window is past).
+        pub fn steady(self: *const Self) bool {
+            return self.n >= self.p;
+        }
+        /// The recurrence over the bars `i..` with the sums in locals, bitwise `step`; `in[j]` is bar `j`.
+        pub fn steadyRun(self: *Self, comptime T: type, in: []const T, out: []T, i: usize) void {
+            const src = core.SliceSrc(T){ .xs = in };
+            const k = self.*; // the constants in a local copy: through `self` the output stores could alias them
+            const pp = pf(self.p);
+            var sum_xy = self.sum_xy;
+            var sum_y = self.sum_y;
+            var sum_abs = self.sum_abs;
+            var since = self.since;
+            var trailing = self.trailing;
+            var j = i;
+            while (j < in.len) : (j += 1) {
+                const x: f64 = in[j];
+                const weighted = pp * trailing;
+                sum_xy = sum_xy + sum_y - weighted;
+                sum_y = sum_y - trailing + x;
+                sum_abs = sum_abs - @abs(trailing) + @abs(x);
+                since -= 1;
+                if (since == 0 or @abs(weighted) > 100.0 * sum_abs) {
+                    @branchHint(.unlikely);
+                    self.reanchor(src, j);
+                    sum_xy = self.sum_xy;
+                    sum_y = self.sum_y;
+                    sum_abs = self.sum_abs;
+                    since = self.since;
+                }
+                out[j] = core.to(T, k.resultOf(sum_xy, sum_y));
+                trailing = src.at(j + 1 - self.p);
+            }
+            self.n = in.len;
+            self.sum_xy = sum_xy;
+            self.sum_y = sum_y;
+            self.sum_abs = sum_abs;
+            self.since = since;
+            self.trailing = trailing;
         }
         pub fn step(self: *Self, src: anytype, x: f64) ?f64 {
             const n = self.n;
@@ -212,21 +271,7 @@ pub fn LrCore(comptime mode: LrMode) type {
                 self.sum_y = self.sum_y - self.trailing + x;
                 self.sum_abs = self.sum_abs - @abs(self.trailing) + @abs(x);
                 self.since -= 1;
-                if (self.since == 0 or @abs(weighted) > 100.0 * self.sum_abs) {
-                    self.since = 32 * self.p;
-                    self.sum_y = 0.0;
-                    self.sum_xy = 0.0;
-                    self.sum_abs = 0.0;
-                    var w = pf(self.p - 1);
-                    var j = n + 1 - self.p;
-                    while (j <= n) : (j += 1) {
-                        const v = src.at(j);
-                        self.sum_y += v;
-                        self.sum_xy += w * v;
-                        self.sum_abs += @abs(v);
-                        w -= 1.0;
-                    }
-                }
+                if (self.since == 0 or @abs(weighted) > 100.0 * self.sum_abs) self.reanchor(src, n);
             }
             const out = self.result();
             self.trailing = src.at(n + 1 - self.p);
@@ -1291,4 +1336,30 @@ test "var period 1: the shift is the first bar, so a huge first value answers 0,
     var out: [2]f64 = undefined;
     _ = try variance(f64, &.{ 1e200, 1e200 }, &out, .{ .period = 1 });
     try testing.expectEqualSlices(f64, &.{ 0.0, 0.0 }, &out);
+}
+
+test "linearreg family: the sliding recurrence loop is bitwise the stream, through re-anchors" {
+    var x: [500]f64 = undefined;
+    var prng = std.Random.DefaultPrng.init(33);
+    const rnd = prng.random();
+    // a huge stretch then tiny values: the leaving weight outgrows the window's sum (the cancellation re-anchor)
+    for (&x, 0..) |*e, i| e.* = if (i < 60 or (i >= 300 and i < 330)) 1.0e9 * (1.0 + rnd.float(f64)) else 1.0e-3 * rnd.float(f64);
+    var out: [500]f64 = undefined;
+    var buf: [500]f64 = undefined;
+    inline for (.{
+        .{ linearreg, LinearregStream },
+        .{ tsf, TsfStream },
+        .{ linearregSlope, LinearregSlopeStream },
+        .{ linearregAngle, LinearregAngleStream },
+        .{ linearregIntercept, LinearregInterceptStream },
+    }) |pair| {
+        for ([_]usize{ 2, 5, 14, 30 }) |per| {
+            const p = LinearregParams{ .period = per };
+            _ = try pair[0](f64, &x, &out, p);
+            var s = try pair[1](f64).init(p, buf[0..try pair[1](f64).bufLen(p)]);
+            for (x, out) |v, o| {
+                if (s.update(v)) |g| try testing.expect(th.sameBits(g, o)) else try testing.expect(std.math.isNan(o));
+            }
+        }
+    }
 }

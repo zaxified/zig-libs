@@ -183,6 +183,38 @@ pub fn extBatch(comptime T: type, comptime is_max: bool, in: []const T, out: []T
     const nan = std.math.nan(T);
     for (out[0..@min(lb, n)]) |*o| o.* = nan;
     var b: usize = 0; // block start; the block is [b, b + per - 1]
+    if (per <= block_cap) {
+        // The same scan with the suffix extrema in a small stack array (TA-Lib's own scratch) instead of parked in `out`:
+        // every output slot is written once, and the series is not read and rewritten as a whole.
+        var suf: [block_cap]f64 = undefined;
+        while (b + per <= n) : (b += per) {
+            const first = b + per - 1;
+            var ext: f64 = in[first];
+            suf[per - 1] = ext;
+            var m = per - 1;
+            while (m > 0) {
+                m -= 1;
+                const t: f64 = in[b + m];
+                if (if (is_max) t > ext else t < ext) ext = t;
+                suf[m] = ext;
+            }
+            out[first] = core.to(T, suf[0]);
+            const next = b + per;
+            if (next >= n) break;
+            const avail = @min(per - 1, n - next);
+            var pre: f64 = in[next];
+            var j: usize = 1;
+            while (j <= avail) : (j += 1) {
+                if (j > 1) {
+                    const t: f64 = in[next + j - 1];
+                    if (if (is_max) t > pre else t < pre) pre = t;
+                }
+                const sv = suf[j];
+                out[first + j] = core.to(T, if (if (is_max) pre > sv else pre < sv) pre else sv);
+            }
+        }
+        return lb;
+    }
     while (b + per <= n) : (b += per) {
         const first = b + per - 1; // output slot of suf[0]
         var ext = in[first];
