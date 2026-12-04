@@ -139,8 +139,31 @@ pub fn donchianLookback(p: DonchianParams) Error!usize {
     try DonchianCore.validate(p);
     return DonchianCore.lookback(p);
 }
+/// The batch runs the streaming extremum automaton (TA-Lib's DONCHIAN caches the extremum with its index too, so the
+/// tie rule is the same) as one inlined update per bar with the state in registers.
 pub fn donchian(comptime T: type, high: []const T, low: []const T, upper: []T, middle: []T, lower: []T, p: DonchianParams) Error!usize {
-    return hist.batch(T, DonchianCore, .{ high, low }, .{ upper, middle, lower }, p, &.{});
+    core.checkFloat(T);
+    try core.checkLen(high.len, &.{ low.len, upper.len, middle.len, lower.len });
+    const c = try DonchianCore.init(p);
+    const lb = DonchianCore.lookback(p);
+    const n = high.len;
+    const nan = std.math.nan(T);
+    for (upper[0..@min(lb, n)], middle[0..@min(lb, n)], lower[0..@min(lb, n)]) |*u, *m, *l| {
+        u.* = nan;
+        m.* = nan;
+        l.* = nan;
+    }
+    var hr = MaxCore.Run.of(&c.hi);
+    var lr = MinCore.Run.of(&c.lo);
+    var k = lb;
+    while (k < n) : (k += 1) {
+        const hh = hr.bar(T, high, k);
+        const ll = lr.bar(T, low, k);
+        upper[k] = core.to(T, hh);
+        middle[k] = core.to(T, (hh + ll) / 2.0);
+        lower[k] = core.to(T, ll);
+    }
+    return lb;
 }
 pub fn DonchianStream(comptime T: type) type {
     return hist.Stream(T, DonchianParams, DonchianCore);

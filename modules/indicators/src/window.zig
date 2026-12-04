@@ -143,16 +143,17 @@ pub fn ExtCore(comptime is_max: bool) type {
                     while (i < n) {
                         i += 1;
                         const t: f64 = xs[i];
-                        if (better(t, val)) {
-                            idx = i;
-                            val = t;
-                        }
+                        // Selects, not a branch: whether the next bar beats the running extremum is a coin flip.
+                        const gt = better(t, val);
+                        idx = if (gt) i else idx;
+                        val = if (gt) t else val;
                     }
                     r.idx1 = idx + 1;
                     r.val = val;
-                } else if (betterEq(x, r.val)) {
-                    r.idx1 = n + 1;
-                    r.val = x;
+                } else {
+                    const be = betterEq(x, r.val);
+                    r.idx1 = if (be) n + 1 else r.idx1;
+                    r.val = if (be) x else r.val;
                 }
                 return r.val;
             }
@@ -203,12 +204,14 @@ pub fn extBatch(comptime T: type, comptime is_max: bool, in: []const T, out: []T
             if (next >= n) break;
             const avail = @min(per - 1, n - next);
             var pre: f64 = in[next];
-            var j: usize = 1;
+            if (avail >= 1) {
+                const sv = suf[1];
+                out[first + 1] = core.to(T, if (if (is_max) pre > sv else pre < sv) pre else sv);
+            }
+            var j: usize = 2;
             while (j <= avail) : (j += 1) {
-                if (j > 1) {
-                    const t: f64 = in[next + j - 1];
-                    if (if (is_max) t > pre else t < pre) pre = t;
-                }
+                const t: f64 = in[next + j - 1];
+                if (if (is_max) t > pre else t < pre) pre = t;
                 const sv = suf[j];
                 out[first + j] = core.to(T, if (if (is_max) pre > sv else pre < sv) pre else sv);
             }
