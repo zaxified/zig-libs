@@ -40,6 +40,52 @@ const t_present: u8 = 0x87;
 const t_approx: u8 = 0xa8;
 const t_extensible: u8 = 0xa9;
 
+/// Writes `value` as an RFC 4515 §3 assertion value: `\`, `*`, `(`, `)` and NUL
+/// as `\XX` (two lowercase hex digits), every other byte as it is: the bytes
+/// of a UTF-8 text stay raw, which the grammar allows and `writeFilter` takes.
+/// For building a filter from untrusted text: `"(uid=" ++ escaped ++ ")"` can
+/// then match exactly that value, whatever it holds (go-ldap `EscapeFilter`,
+/// ldap3 `escape_filter_chars`, libldap `ldap_bv2escaped_filter_value`).
+///
+/// For an assertion value only (not an attribute description or an extensible
+/// match's rule). RFC 4515 §3 allows raw bytes only as UTF-8: a value that is
+/// not UTF-8 text must have its bytes written as `\XX` by the caller for a
+/// strict server; this module's own parser takes any byte.
+pub fn escapeFilterValue(w: *Writer, value: []const u8) Writer.Error!void {
+    var from: usize = 0;
+    for (value, 0..) |c, i| {
+        if (!needsEscape(c)) continue;
+        try w.writeAll(value[from..i]);
+        try w.writeAll(&.{ '\\', hex_digits[c >> 4], hex_digits[c & 15] });
+        from = i + 1;
+    }
+    try w.writeAll(value[from..]);
+}
+
+/// Size of `value` once escaped by `escapeFilterValue`.
+pub fn escapedFilterValueSize(value: []const u8) usize {
+    var n = value.len;
+    for (value) |c| {
+        if (needsEscape(c)) n += 2;
+    }
+    return n;
+}
+
+/// `value` escaped as `escapeFilterValue` does, in memory the caller frees.
+pub fn allocEscapedFilterValue(gpa: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error![]u8 {
+    const out = try gpa.alloc(u8, escapedFilterValueSize(value));
+    var w: Writer = .fixed(out);
+    escapeFilterValue(&w, value) catch unreachable; // sized by the pass above
+    std.debug.assert(w.end == out.len);
+    return out;
+}
+
+const hex_digits = "0123456789abcdef";
+
+fn needsEscape(c: u8) bool {
+    return c == 0 or c == '(' or c == ')' or c == '*' or c == '\\';
+}
+
 /// Parses the RFC 4515 string `text` and writes the BER `Filter` to `w`. The
 /// whole text is validated by a counting pass before the first byte is
 /// written, so `InvalidFilter` never leaves a partial filter in `w`.

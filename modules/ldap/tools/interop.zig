@@ -13,7 +13,7 @@
 //!
 //!   requests  The same search (filter, scope, size limit, typesOnly,
 //!             attributes) and the same binds and unbind are made by
-//!             `ldapsearch` and by this module. `ldapsearch` talks to a
+//!             `ldapsearch` and by this module (derefAliases too). `ldapsearch` talks to a
 //!             recording server here (`Recorder`), which answers every bind
 //!             and search with success; its request and ours, both brought to
 //!             minimal-length BER by `normalize` (written here, not the
@@ -25,7 +25,8 @@
 //!             `ldapsearch` (its LDIF read back by `Ldif`) and by this
 //!             module's `Client`: the entries (DN, attribute types and values
 //!             in the server's order), the continuation references, the
-//!             result code, matchedDN and diagnostic must be equal. Binds:
+//!             result code, matchedDN, diagnostic and the referral URLs of a
+//!             referral result must be equal. Binds:
 //!             anonymous, good password, wrong password, unknown DN, a
 //!             malformed DN -- the same result code from both.
 //!   session   One scripted session of this module's client against `slapd`;
@@ -70,6 +71,7 @@ const peer_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(300),
 
 const suffix = "dc=example,dc=org";
 const people = "ou=people," ++ suffix;
+const aliases = "ou=aliases," ++ suffix;
 const admin_dn = "cn=admin," ++ suffix;
 const admin_pw = "secret";
 /// The server's own size limit (`sizelimit` in slapd.conf), below the number
@@ -297,11 +299,12 @@ const Case = struct {
     base: []const u8 = suffix,
     size_limit: u31 = 0,
     types_only: bool = false,
+    deref: ldap.DerefAliases = .never,
     attrs: []const []const u8 = &.{},
     verdict: *Verdict,
 
     fn request(c: Case) ldap.SearchRequest {
-        return .{ .base = c.base, .scope = c.scope, .filter = c.filter, .attributes = c.attrs, .size_limit = c.size_limit, .types_only = c.types_only };
+        return .{ .base = c.base, .scope = c.scope, .filter = c.filter, .attributes = c.attrs, .size_limit = c.size_limit, .types_only = c.types_only, .deref_aliases = c.deref };
     }
 };
 
@@ -378,6 +381,21 @@ fn fixedCases(a: Alloc, out: *std.ArrayList(Case)) !void {
         .{ .filter = "(objectClass=*)", .base = "ou=deeper,ou=remote," ++ suffix, .verdict = u },
         .{ .filter = "(objectClass=*)", .base = "not a dn", .verdict = u },
         .{ .filter = "(objectClass=*)", .base = "", .scope = .base_object, .attrs = &.{ "namingContexts", "supportedLDAPVersion" }, .verdict = u },
+        // derefAliases: an alias below the base, an alias as the base, a
+        // subtree alias, a dangling one (`aliases` holds the aliases)
+        .{ .filter = "(objectClass=*)", .base = aliases, .scope = .single_level, .deref = .never, .attrs = &.{ "cn", "uid" }, .verdict = u },
+        .{ .filter = "(objectClass=*)", .base = aliases, .scope = .single_level, .deref = .in_searching, .attrs = &.{ "cn", "uid" }, .verdict = u },
+        .{ .filter = "(objectClass=*)", .base = aliases, .scope = .single_level, .deref = .finding_base_obj, .attrs = &.{ "cn", "uid" }, .verdict = u },
+        .{ .filter = "(objectClass=*)", .base = aliases, .scope = .single_level, .deref = .always, .attrs = &.{ "cn", "uid" }, .verdict = u },
+        .{ .filter = "(objectClass=*)", .base = "cn=a-people," ++ aliases, .scope = .base_object, .deref = .never, .attrs = &.{"1.1"}, .verdict = u },
+        .{ .filter = "(objectClass=*)", .base = "cn=a-people," ++ aliases, .scope = .base_object, .deref = .in_searching, .attrs = &.{"1.1"}, .verdict = u },
+        .{ .filter = "(objectClass=*)", .base = "cn=a-people," ++ aliases, .scope = .base_object, .deref = .finding_base_obj, .attrs = &.{"1.1"}, .verdict = u },
+        .{ .filter = "(objectClass=*)", .base = "cn=a-people," ++ aliases, .scope = .base_object, .deref = .always, .attrs = &.{"1.1"}, .verdict = u },
+        .{ .filter = "(uid=alice)", .base = "cn=a-people," ++ aliases, .scope = .single_level, .deref = .finding_base_obj, .attrs = &.{"1.1"}, .verdict = u },
+        .{ .filter = "(uid=alice)", .base = "cn=a-people," ++ aliases, .scope = .single_level, .deref = .never, .attrs = &.{"1.1"}, .verdict = u },
+        .{ .filter = "(objectClass=*)", .base = "cn=a-broken," ++ aliases, .scope = .base_object, .deref = .always, .verdict = u },
+        .{ .filter = "(objectClass=*)", .base = "cn=a-broken," ++ aliases, .scope = .base_object, .deref = .never, .attrs = &.{"1.1"}, .verdict = u },
+        .{ .filter = "(uid=alice)", .base = suffix, .scope = .whole_subtree, .deref = .always, .attrs = &.{"1.1"}, .verdict = u },
     };
     for (more) |c| try out.append(a, try mk(a, c));
 }
@@ -396,6 +414,7 @@ fn genCase(a: Alloc, r: std.Random) !Case {
     if (r.boolean()) c.base = people;
     if (r.uintLessThan(u8, 4) == 0) c.size_limit = r.uintLessThan(u31, 8);
     c.types_only = r.uintLessThan(u8, 8) == 0;
+    if (r.uintLessThan(u8, 4) == 0) c.deref = r.enumValue(ldap.DerefAliases);
     if (r.uintLessThan(u8, 3) == 0) {
         const n = 1 + r.uintLessThan(usize, 3);
         const at = try a.alloc([]const u8, n);
@@ -636,6 +655,12 @@ fn searchScript(a: Alloc, cases: []const Case, port: u16, results: bool) ![]cons
         } });
         if (c.size_limit != 0) try w.writer.print(" -z {d}", .{c.size_limit});
         if (c.types_only) try w.writer.writeAll(" -A");
+        if (c.deref != .never) try w.writer.print(" -a {s}", .{switch (c.deref) {
+            .never => unreachable,
+            .in_searching => "search",
+            .finding_base_obj => "find",
+            .always => "always",
+        }});
         try w.writer.print(" -- {s}", .{try shq(a, c.filter)});
         for (c.attrs) |at| try w.writer.print(" {s}", .{try shq(a, at)});
         try w.writer.writeAll(if (results) " 2>/dev/null\n" else " >/dev/null 2>&1\n");
@@ -845,6 +870,8 @@ const Ldif = struct {
     code: u32,
     matched: []const u8,
     text: []const u8,
+    /// The `ref:` lines of the result section: the URLs of a referral result.
+    result_refs: []const []const u8,
 
     const LEntry = struct { dn: []const u8, attrs: []const LAttr };
     const LAttr = struct { type: []const u8, value: []const u8 };
@@ -859,7 +886,8 @@ const Ldif = struct {
         var refs: std.ArrayList([]const u8) = .empty;
         var cur_dn: ?[]const u8 = null;
         var section: enum { none, entry, reference, result } = .none;
-        var res: Ldif = .{ .entries = &.{}, .refs = &.{}, .code = 999, .matched = "", .text = "" };
+        var res: Ldif = .{ .entries = &.{}, .refs = &.{}, .code = 999, .matched = "", .text = "", .result_refs = &.{} };
+        var result_refs: std.ArrayList([]const u8) = .empty;
         var lines = std.mem.splitScalar(u8, out, '\n');
         while (lines.next()) |line| {
             if (line.len == 0) {
@@ -894,6 +922,8 @@ const Ldif = struct {
                         res.matched = value;
                     } else if (std.mem.eql(u8, key, "text")) {
                         res.text = value;
+                    } else if (std.mem.eql(u8, key, "ref")) {
+                        try result_refs.append(a, value);
                     }
                 },
             }
@@ -902,6 +932,7 @@ const Ldif = struct {
         if (res.code == 999) return error.NoResult;
         res.entries = entries.items;
         res.refs = refs.items;
+        res.result_refs = result_refs.items;
         return res;
     }
 
@@ -931,9 +962,15 @@ fn sameResult(i: usize, c: Case, got: ldap.SearchResult, want: Ldif) bool {
         std.debug.print("RESULT #{d}: text ldapsearch \"{s}\", ours \"{s}\"\n", .{ i, want.text, got.done.diagnostic });
         ok = false;
     }
-    // A referral RESULT's URLs are not kept by the module (SPEC); ldapsearch
-    // lists them among `ref:` lines of the result section, which `parse`
-    // does not collect. Continuation references must agree.
+    // A referral RESULT's URLs (`ref:` lines of ldapsearch's result section),
+    // then the continuation references: both must agree.
+    if (got.done.referrals.len != want.result_refs.len) {
+        std.debug.print("RESULT #{d}: {d} referral URLs from ldapsearch, {d} ours\n", .{ i, want.result_refs.len, got.done.referrals.len });
+        ok = false;
+    } else for (got.done.referrals, want.result_refs) |g, w| if (!std.mem.eql(u8, g, w)) {
+        std.debug.print("RESULT #{d}: referral URL ldapsearch {s}, ours {s}\n", .{ i, w, g });
+        ok = false;
+    };
     if (got.references.len != want.refs.len) {
         std.debug.print("RESULT #{d}: {d} references from ldapsearch, {d} ours\n", .{ i, want.refs.len, got.references.len });
         ok = false;
@@ -1035,6 +1072,14 @@ fn scriptedSession(a: Alloc, io: std.Io, port: u16) ![]const u8 {
         .{ .base = suffix, .scope = .whole_subtree, .filter = "(&(description=\\28a\\2ab\\29\\5c)(cn:caseExactMatch:=Carol \\2a))", .attributes = &.{"1.1"} },
         // 11: past the server's size limit
         .{ .base = people, .scope = .single_level, .filter = "(objectClass=inetOrgPerson)", .attributes = &.{"uid"} },
+        // 12, 13: the aliases themselves, then followed
+        .{ .base = aliases, .scope = .single_level, .attributes = &.{ "cn", "aliasedObjectName" } },
+        .{ .base = aliases, .scope = .single_level, .attributes = &.{ "cn", "uid", "ou" }, .deref_aliases = .always },
+        // 14, 15: an alias as the base: followed only when finding the base
+        .{ .base = "cn=a-people," ++ aliases, .scope = .base_object, .attributes = &.{"1.1"}, .deref_aliases = .finding_base_obj },
+        .{ .base = "cn=a-people," ++ aliases, .scope = .single_level, .filter = "(uid=alice)", .attributes = &.{"1.1"}, .deref_aliases = .in_searching },
+        // 16: a dangling alias, followed
+        .{ .base = "cn=a-broken," ++ aliases, .scope = .base_object, .deref_aliases = .always },
     };
     for (searches) |s| {
         var r = try cl.search(gpa, s);
@@ -1067,7 +1112,7 @@ fn settle(gpa: Alloc, io: std.Io, capture: bool, path: []const u8, data: []const
 /// One line per fixed case: the case, then libldap's SearchRequest as sent
 /// (hex), or `refused`.
 fn tableLine(w: *std.Io.Writer, c: Case, theirs: ?[]const u8) !void {
-    try w.print("{x}\t{s}\t{x}\t{d}\t{d}\t", .{ c.filter, @tagName(c.scope), c.base, c.size_limit, @intFromBool(c.types_only) });
+    try w.print("{x}\t{s}\t{x}\t{d}\t{d}\t{d}\t", .{ c.filter, @tagName(c.scope), c.base, c.size_limit, @intFromBool(c.types_only), @backingInt(c.deref) });
     for (c.attrs, 0..) |at, k| {
         if (k != 0) try w.writeByte(',');
         try w.print("{x}", .{at});
@@ -1106,7 +1151,8 @@ fn b64(a: Alloc, v: []const u8) ![]const u8 {
 
 /// A fixed directory: the base, `ou=people` with alice, bob, carol and
 /// `n_people` numbered users (more than the server's size limit), a group,
-/// and `ou=remote`, a referral object.
+/// `ou=remote`, a referral object with two URLs, and `ou=aliases`, three
+/// aliases (to a user, to `ou=people`, to nothing).
 fn seedLdif(a: Alloc) ![]const u8 {
     var w: std.Io.Writer.Allocating = .init(a);
     const o = &w.writer;
@@ -1160,6 +1206,29 @@ fn seedLdif(a: Alloc) ![]const u8 {
         \\objectClass: extensibleObject
         \\ou: remote
         \\ref: ldap://remote.example/ou=remote,{s}
+        \\ref: ldaps://other.example/ou=remote,{s}??one
+        \\
+        \\dn: {s}
+        \\objectClass: organizationalUnit
+        \\ou: aliases
+        \\
+        \\dn: cn=a-alice,{s}
+        \\objectClass: alias
+        \\objectClass: extensibleObject
+        \\cn: a-alice
+        \\aliasedObjectName: uid=alice,{s}
+        \\
+        \\dn: cn=a-people,{s}
+        \\objectClass: alias
+        \\objectClass: extensibleObject
+        \\cn: a-people
+        \\aliasedObjectName: {s}
+        \\
+        \\dn: cn=a-broken,{s}
+        \\objectClass: alias
+        \\objectClass: extensibleObject
+        \\cn: a-broken
+        \\aliasedObjectName: uid=nobody,{s}
         \\
         \\
     , .{
@@ -1170,6 +1239,10 @@ fn seedLdif(a: Alloc) ![]const u8 {
         try b64(a, "(a*b)\\"),                                             people,
         people,                                                            people,
         suffix,                                                            suffix,
+        suffix,                                                            aliases,
+        aliases,                                                           people,
+        aliases,                                                           people,
+        aliases,                                                           people,
     });
     for (1..n_people + 1) |i| {
         try o.print(

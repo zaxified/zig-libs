@@ -1236,3 +1236,166 @@ test "mutation 2026-12-03: response length octets: 0x7f short, 0xc1 and 9 octets
     const ok = try c.bindSimple(testing.allocator, "", "");
     try testing.expectEqual(ldap.ResultCode.success, ok.code);
 }
+
+// ---- parity: filter-value escaping, referral URLs, derefAliases ---------------
+
+fn expectEscaped(value: []const u8, expected: []const u8) !void {
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try ldap.escapeFilterValue(&w, value);
+    try testing.expectEqualStrings(expected, w.buffered());
+    try testing.expectEqual(expected.len, ldap.escapedFilterValueSize(value));
+    const a = try ldap.allocEscapedFilterValue(testing.allocator, value);
+    defer testing.allocator.free(a);
+    try testing.expectEqualStrings(expected, a);
+}
+
+test "escapeFilterValue: exactly NUL ( ) * and backslash, as two lowercase hex digits" {
+    try expectEscaped("", "");
+    try expectEscaped("plain value 09 AZ", "plain value 09 AZ");
+    try expectEscaped("a*b", "a\\2ab");
+    try expectEscaped("(x)", "\\28x\\29");
+    try expectEscaped("C:\\dir", "C:\\5cdir");
+    try expectEscaped("a\x00b", "a\\00b");
+    // the five at the ends and back to back
+    try expectEscaped("*()\\\x00", "\\2a\\28\\29\\5c\\00");
+    try expectEscaped("\\*", "\\5c\\2a");
+    // the neighbours of each stay as they are: '\'' ')'+1='*'... ( ' ' '!' '+' ',' '[' ']' DEL
+    try expectEscaped("\x01\x1f \x27+,[]\x7f=<>~&|!:/", "\x01\x1f \x27+,[]\x7f=<>~&|!:/");
+    // UTF-8 and any other byte >= 0x80 stay raw
+    try expectEscaped("Lu\xc4\x8di\xc4\x87\xff\x80", "Lu\xc4\x8di\xc4\x87\xff\x80");
+}
+
+test "escapeFilterValue: an escaped hostile value is one equality value and nothing else" {
+    const hostile = "x)(uid=*))(|(uid=*";
+    var vbuf: [128]u8 = undefined;
+    var vw = std.Io.Writer.fixed(&vbuf);
+    try ldap.escapeFilterValue(&vw, hostile);
+    var fbuf: [160]u8 = undefined;
+    const text = try std.fmt.bufPrint(&fbuf, "(uid={s})", .{vw.buffered()});
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try ldap.writeFilter(&w, text);
+    // a3 LL 04 03 "uid" 04 NN <the hostile bytes themselves>
+    const f = w.buffered();
+    try testing.expectEqual(@as(u8, 0xa3), f[0]);
+    try testing.expectEqualSlices(u8, hx("04 03 75 69 64 04 12"), f[2..9]);
+    try testing.expectEqualStrings(hostile, f[9..]);
+    // unescaped, the same text is not that filter at all
+    var raw: [160]u8 = undefined;
+    const bad = try std.fmt.bufPrint(&raw, "(uid={s})", .{hostile});
+    var w2 = std.Io.Writer.fixed(&buf);
+    try testing.expectError(error.InvalidFilter, ldap.writeFilter(&w2, bad));
+}
+
+test "escapeFilterValue: every byte value round-trips through writeFilter" {
+    var value: [256]u8 = undefined;
+    for (&value, 0..) |*b, i| b.* = @intCast(i);
+    const esc = try ldap.allocEscapedFilterValue(testing.allocator, &value);
+    defer testing.allocator.free(esc);
+    try testing.expectEqual(@as(usize, 256 + 5 * 2), esc.len);
+    const text = try std.fmt.allocPrint(testing.allocator, "(cn={s})", .{esc});
+    defer testing.allocator.free(text);
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try ldap.writeFilter(&w, text);
+    const f = w.buffered();
+    // a3 82 01 08 | 04 02 "cn" | 04 82 01 00 <the 256 bytes>
+    try testing.expectEqualSlices(u8, hx("a3 82 01 08 04 02 63 6e 04 82 01 00"), f[0..12]);
+    try testing.expectEqualSlices(u8, &value, f[12..]);
+}
+
+test "escapeFilterValue: a failing writer is reported, nothing partial is claimed" {
+    var buf: [3]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try testing.expectError(error.WriteFailed, ldap.escapeFilterValue(&w, "a*b"));
+}
+
+test "SearchRequest: derefAliases is sent as the enumeration says" {
+    // octet 14 of this message is the derefAliases value: 30 1f 02 01 05 63 1a 04 00 0a 01 00 0a 01 <d>
+    const cases = [_]struct { d: ldap.DerefAliases, byte: u8 }{
+        .{ .d = .never, .byte = 0 },
+        .{ .d = .in_searching, .byte = 1 },
+        .{ .d = .finding_base_obj, .byte = 2 },
+        .{ .d = .always, .byte = 3 },
+    };
+    for (cases) |c| {
+        var buf: [128]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        try wire.writeSearchRequest(&w, 5, .{ .base = "", .scope = .base_object, .filter = "(a=b)", .deref_aliases = c.d });
+        try testing.expectEqualSlices(u8, hx("0a 01 00 0a 01"), w.buffered()[9..14]);
+        try testing.expectEqual(c.byte, w.buffered()[14]);
+        // the rest is the default request, unchanged
+        try testing.expectEqualSlices(u8, hx("02 01 00 02 01 00 01 01 00 a3 06 04 01 61 04 01 62 30 00"), w.buffered()[15..]);
+    }
+    // the default is neverDerefAliases, as libldap, go-ldap and ldap3 default
+    try testing.expectEqual(ldap.DerefAliases.never, (ldap.SearchRequest{ .base = "", .scope = .base_object }).deref_aliases);
+}
+
+// referral [3] { "abc", "de" }; code referral (10); matchedDN ""; diagnostic ""
+const done_referral = "30 17 02 01 01 65 12 0a 01 0a 04 00 04 00 a3 09 04 03 61 62 63 04 02 64 65";
+
+test "decodeResultAlloc: the referral URLs of a result, copied; none when absent or empty" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var body = hx("0a 01 0a 04 00 04 00 a3 09 04 03 61 62 63 04 02 64 65").*;
+    const r = try wire.decodeResultAlloc(a, &body);
+    @memset(&body, 'X'); // the result owns its copy
+    try testing.expectEqual(ldap.ResultCode.referral, r.code);
+    try testing.expectEqual(@as(usize, 2), r.referrals.len);
+    try testing.expectEqualStrings("abc", r.referrals[0]);
+    try testing.expectEqualStrings("de", r.referrals[1]);
+    // absent
+    const none = try wire.decodeResultAlloc(a, hx("0a 01 00 04 00 04 00"));
+    try testing.expectEqual(@as(usize, 0), none.referrals.len);
+    // an empty referral SEQUENCE: no URLs
+    const empty = try wire.decodeResultAlloc(a, hx("0a 01 0a 04 00 04 00 a3 00"));
+    try testing.expectEqual(@as(usize, 0), empty.referrals.len);
+    // the matchedDN and the text survive next to it
+    const both = try wire.decodeResultAlloc(a, hx("0a 01 0a 04 02 64 63 04 01 74 a3 05 04 03 78 79 7a"));
+    try testing.expectEqualStrings("dc", both.matched_dn);
+    try testing.expectEqualStrings("t", both.diagnostic);
+    try testing.expectEqualStrings("xyz", both.referrals[0]);
+    // something else than URIs in the referral
+    try testing.expectError(error.ProtocolViolation, wire.decodeResultAlloc(a, hx("0a 01 0a 04 00 04 00 a3 03 02 01 05")));
+    // a URI cut short inside the referral
+    try testing.expectError(error.ProtocolViolation, wire.decodeResultAlloc(a, hx("0a 01 0a 04 00 04 00 a3 04 04 05 61 62")));
+    // the plain decoder still just skips it (bind results carry no URLs)
+    try testing.expectEqual(@as(usize, 0), (try wire.decodeResult(hx("0a 01 0a 04 00 04 00 a3 09 04 03 61 62 63 04 02 64 65"))).referrals.len);
+}
+
+fn referralSearch(gpa: std.mem.Allocator) !void {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    var c = newClient(hx(ref_h_id1 ++ " " ++ done_referral), &rd, &out, &wr);
+    var res = try c.search(gpa, .{ .base = "dc=x", .scope = .whole_subtree, .filter = "(cn=a)" });
+    defer res.deinit();
+    try testing.expectEqual(ldap.ResultCode.referral, res.done.code);
+    try testing.expectEqual(@as(usize, 2), res.done.referrals.len);
+    try testing.expectEqualStrings("abc", res.done.referrals[0]);
+    try testing.expectEqualStrings("de", res.done.referrals[1]);
+    // the continuation reference is a separate list
+    try testing.expectEqual(@as(usize, 1), res.references.len);
+    try testing.expectEqualStrings("ldap://h/", res.references[0]);
+    try testing.expectEqual(@as(usize, 0), res.entries.len);
+}
+const ref_h_id1 = "30 10 02 01 01 73 0b 04 09 6c 64 61 70 3a 2f 2f 68 2f";
+
+test "Client: a search ending in a referral keeps its URLs apart from the continuation references" {
+    try referralSearch(testing.allocator);
+}
+
+test "Client: a referral search survives every allocation failing in turn" {
+    try testing.checkAllAllocationFailures(testing.allocator, referralSearch, .{});
+}
+
+test "Client: referral URLs count against max_result_size" {
+    var rd: std.Io.Reader = undefined;
+    var wr: std.Io.Writer = undefined;
+    var out: [128]u8 = undefined;
+    var c = newClient(hx(done_referral), &rd, &out, &wr);
+    c.max_result_size = 1;
+    try testing.expectError(error.ResultTooLarge, c.search(testing.allocator, .{ .base = "", .scope = .base_object }));
+}

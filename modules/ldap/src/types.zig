@@ -103,13 +103,32 @@ pub const ResultCode = enum(u32) {
     }
 };
 
-/// An LDAPResult (RFC 4511 §4.1.9) without its referral list. The strings
-/// are borrowed; who owns them depends on where the value came from (see
-/// `Client.bindSimple` and `SearchResult`).
+/// SearchRequest.derefAliases (RFC 4511 §4.5.1.3): when the server follows an
+/// alias entry (`alias` objectClass, `aliasedObjectName`) to its target.
+pub const DerefAliases = enum(u8) {
+    /// Aliases are returned as the entries they are (libldap's, go-ldap's
+    /// and ldap3's default).
+    never = 0,
+    /// Aliases below the base are followed while searching, the base's own is not.
+    in_searching = 1,
+    /// Only an alias that is the base object is followed.
+    finding_base_obj = 2,
+    always = 3,
+};
+
+/// An LDAPResult (RFC 4511 §4.1.9). The strings are borrowed; who owns them
+/// depends on where the value came from (see `Client.bindSimple` and
+/// `SearchResult`).
 pub const LdapResult = struct {
     code: ResultCode,
     matched_dn: []const u8,
     diagnostic: []const u8,
+    /// The `referral` URLs of the result (RFC 4511 §4.1.10; the `referral`
+    /// code, or a `noSuchObject` the server could answer with a referral):
+    /// LDAP URLs of other servers that may hold the entry. Filled by
+    /// `Client.search` only (in the `SearchResult`'s arena); a bind result
+    /// leaves it empty. The client never follows them.
+    referrals: []const []const u8 = &.{},
 };
 
 pub const Attribute = struct {
@@ -148,5 +167,6 @@ pub const SearchRequest = struct {
     /// (§4.5.1.5).
     time_limit_s: u31 = 0,
     types_only: bool = false,
-    // derefAliases is always neverDerefAliases.
+    /// Whether the server follows aliases while searching (§4.5.1.3).
+    deref_aliases: DerefAliases = .never,
 };

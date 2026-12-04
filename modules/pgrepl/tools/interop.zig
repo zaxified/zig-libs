@@ -283,6 +283,23 @@ pub fn main(init: std.process.Init) !u8 {
         defer gpa.free(lsn_text);
         bad += check((try Lsn.parse(lsn_text)) == slot.consistent_point, "slot {s}: consistent point {f} = confirmed_flush_lsn {s}", .{ name, slot.consistent_point, lsn_text });
     }
+    // ALTER_REPLICATION_SLOT (pglogrepl has no call for it): both options, then each alone,
+    // read back from pg_replication_slots.
+    {
+        _ = try pgrepl.createReplicationSlot(rc, "s_alt", .{ .kind = .{ .logical = .{ .snapshot = .nothing } } });
+        const steps = [_]struct { opts: pgrepl.commands.AlterOptions, want: []const u8 }{
+            .{ .opts = .{ .failover = true, .two_phase = true }, .want = "true|true" },
+            .{ .opts = .{ .failover = false }, .want = "false|true" },
+            .{ .opts = .{ .two_phase = false }, .want = "false|false" },
+        };
+        for (steps) |s| {
+            try pgrepl.alterReplicationSlot(rc, "s_alt", s.opts);
+            const got = try one(gpa, c, "SELECT failover::text || '|' || two_phase::text FROM pg_replication_slots WHERE slot_name = 's_alt'");
+            defer gpa.free(got);
+            bad += check(std.mem.eql(u8, got, s.want), "ALTER_REPLICATION_SLOT: failover|two_phase {s}, want {s}", .{ got, s.want });
+        }
+        try pgrepl.dropReplicationSlot(rc, "s_alt", false);
+    }
     {
         const prc = try connect(gpa, io, server.port, "replication=true");
         defer prc.close();

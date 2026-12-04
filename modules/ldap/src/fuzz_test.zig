@@ -11,8 +11,8 @@
 //!   refuse; whatever is accepted is well-formed BER, nested exactly.
 //! - `ldap-replies`: a `Client` binds and searches over a generated reply
 //!   stream (entries, references, unsolicited notices, messages for other
-//!   ids, the SearchResultDone), maybe damaged. Oracle: the genuine stream
-//!   gives back exactly the entries and references generated; a damaged one
+//!   ids, the SearchResultDone with or without a referral list), maybe damaged. Oracle: the genuine stream
+//!   gives back exactly the entries, references and referral URLs generated; a damaged one
 //!   ends in a result or an error, never a panic or a leak.
 //!
 //! Driver: `LDAP_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver).
@@ -141,6 +141,14 @@ fn genNode(comptime S: type, src: *S, a: std.mem.Allocator, depth: usize) !Node 
 /// An assertion value as RFC 4515 text: `( ) * \ NUL` always escaped, any
 /// other byte escaped at random (either case of hex).
 fn renderValue(comptime S: type, src: *S, w: *Writer, v: []const u8) !void {
+    if (src.valueRangeAtMost(u8, 0, 2) == 0) {
+        // The library's own escaper (minimal escaping): the same oracle holds,
+        // and its size function must agree with what it writes.
+        const before = w.end;
+        try ldap.escapeFilterValue(w, v);
+        if (w.end - before != ldap.escapedFilterValueSize(v)) return fail("escapedFilterValueSize {d}, wrote {d}", .{ ldap.escapedFilterValueSize(v), w.end - before });
+        return;
+    }
     for (v) |c| {
         const must = c == '(' or c == ')' or c == '*' or c == '\\' or c == 0;
         if (must or src.valueRangeAtMost(u8, 0, 7) == 0) {
@@ -343,16 +351,27 @@ fn message(a: std.mem.Allocator, out: *std.ArrayList(u8), id: i32, op: u8, body:
 }
 
 fn result(a: std.mem.Allocator, code: u8, diag: []const u8) ![]const u8 {
+    return resultReferral(a, code, diag, null);
+}
+
+/// An LDAPResult; `referral` (RFC 4511 §4.1.10) is written when not null,
+/// even an empty list.
+fn resultReferral(a: std.mem.Allocator, code: u8, diag: []const u8, referral: ?[]const []const u8) ![]const u8 {
     var b: std.ArrayList(u8) = .empty;
     try put(a, &b, 0x0a, &.{code});
     try put(a, &b, 0x04, "");
     try put(a, &b, 0x04, diag);
+    if (referral) |uris| {
+        var list: std.ArrayList(u8) = .empty;
+        for (uris) |u| try put(a, &list, 0x04, u);
+        try put(a, &b, 0xa3, list.items);
+    }
     return b.items;
 }
 
 const GenEntry = struct { dn: []const u8, attrs: []const struct { []const u8, []const []const u8 } };
 
-const RepliesLabel = enum { genuine, damaged_ok, damaged_error, references, unsolicited };
+const RepliesLabel = enum { genuine, damaged_ok, damaged_error, references, unsolicited, done_referral, done_referral_empty };
 const RepliesMark = Marker(RepliesLabel);
 
 fn fuzzReplies(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
@@ -402,8 +421,19 @@ fn fuzzReplies(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
         },
         else => try message(a, &stream, 9, 0x65, try result(a, 0, "")), // another id's
     };
-    const code: u8 = if (src.value(bool)) 0 else 4; // success, size limit exceeded
-    try message(a, &stream, 2, 0x65, try result(a, code, "d"));
+    // success, size limit exceeded, referral (with URLs, with an empty list, or without)
+    const code: u8 = switch (src.valueRangeAtMost(u8, 0, 3)) {
+        0 => 0,
+        1 => 4,
+        else => 10,
+    };
+    var done_refs: ?[]const []const u8 = null;
+    if (src.valueRangeAtMost(u8, 0, 2) != 0) {
+        const list = try a.alloc([]const u8, @as(usize, src.valueRangeAtMost(u8, 0, 3)));
+        for (list) |*u| u.* = try genValue(S, src, a, 0);
+        done_refs = list;
+    }
+    try message(a, &stream, 2, 0x65, try resultReferral(a, code, "d", done_refs));
 
     const damaged = src.valueRangeAtMost(u8, 0, 2) == 0;
     const bytes = try a.dupe(u8, stream.items);
@@ -432,6 +462,11 @@ fn fuzzReplies(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
         for (res.references, refs.items) |x, y| if (!std.mem.eql(u8, x, y)) return fail("reference {x}, sent {x}", .{ x, y });
         if (@backingInt(res.done.code) != code) return fail("done {t}, sent {d}", .{ res.done.code, code });
         if (refs.items.len != 0) RepliesMark.mark(.references);
+        const want_refs: []const []const u8 = done_refs orelse &.{};
+        if (res.done.referrals.len != want_refs.len) return fail("{d} referral URLs, sent {d}", .{ res.done.referrals.len, want_refs.len });
+        for (res.done.referrals, want_refs) |x, y| if (!std.mem.eql(u8, x, y)) return fail("referral {x}, sent {x}", .{ x, y });
+        if (want_refs.len != 0) RepliesMark.mark(.done_referral);
+        if (done_refs != null and want_refs.len == 0) RepliesMark.mark(.done_referral_empty);
     };
     if (outcome) |_| {
         if (damaged) RepliesMark.mark(.damaged_ok) else RepliesMark.mark(.genuine);

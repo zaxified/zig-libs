@@ -8,7 +8,7 @@ owns the connection; the module only reads and writes through a `*std.Io.Reader`
 - **Model after:** RFC 4511, RFC 4515, X.690. **Platform:** any. **Role:** client.
   **Concurrency:** reentrant (one `Client` per connection, one request at a time).
   **Deps:** none (std only).
-- **Not included:** TLS/StartTLS, SASL, controls, paging, referral chasing, write operations.
+- **Not included:** TLS/StartTLS, SASL, controls, paging, following referrals (their URLs are reported), write operations.
 
 ## Usage
 
@@ -46,5 +46,11 @@ error, close the connection.
 bytes); a search result owns its memory until `deinit`.
 
 Filters can be encoded on their own with `ldap.writeFilter(writer, "(cn=a*b)")`.
+
+A value from outside goes into a filter through `ldap.escapeFilterValue(writer, value)` (or
+`allocEscapedFilterValue(gpa, value)`), which escapes NUL, `(`, `)`, `*` and `\` per RFC 4515, so
+`(uid=<escaped>)` matches exactly that value. A search that ends in a `referral` result has the
+server's URLs in `res.done.referrals`; continuation references are in `res.references`. Neither
+is followed. `SearchRequest.deref_aliases` (`.never` by default) asks the server to follow aliases.
 
 Provenance: written from the RFCs and X.690; see `NOTICE`.

@@ -5,7 +5,7 @@
 //!
 //!   - `testdata/slapd_session.bin`: every byte OpenLDAP 2.6.10's `slapd`
 //!     sent during the scripted session of `scriptedSession` -- three binds,
-//!     eight searches, an unbind -- over the directory `seedLdif` builds. The
+//!     thirteen searches, an unbind -- over the directory `seedLdif` builds. The
 //!     client below makes the same calls in the same order and must read the
 //!     same results out of those bytes.
 //!   - `testdata/libldap_requests.txt`: for each fixed case of `fixedCases`,
@@ -60,10 +60,11 @@ test "slapd 2.6.10 session replay: binds, searches, references, limits, errors" 
         var s = try c.search(gpa, .{ .base = "dc=example,dc=org", .scope = .whole_subtree, .filter = "(|(objectClass=organizationalUnit)(objectClass=referral)(uid=user0*))" });
         defer s.deinit();
         try testing.expectEqual(ldap.ResultCode.success, s.done.code);
-        try testing.expectEqual(@as(usize, 10), s.entries.len); // ou=people + user01..user09
+        try testing.expectEqual(@as(usize, 11), s.entries.len); // ou=people, ou=aliases + user01..user09
         try testing.expectEqualStrings(people, s.entries[0].dn);
-        try testing.expectEqual(@as(usize, 1), s.references.len);
+        try testing.expectEqual(@as(usize, 2), s.references.len); // the object's two `ref` values, in one message
         try testing.expectEqualStrings("ldap://remote.example/ou=remote,dc=example,dc=org??sub", s.references[0]);
+        try testing.expectEqualStrings("ldaps://other.example/ou=remote,dc=example,dc=org??one", s.references[1]);
     }
     {
         // The client's size limit.
@@ -92,11 +93,15 @@ test "slapd 2.6.10 session replay: binds, searches, references, limits, errors" 
     }
     {
         // A base below the referral object: the result code is `referral`
-        // (its URLs are not kept, SPEC).
+        // and its two URLs (the object's `ref` values with the unmatched
+        // part of the base appended) are in `done.referrals`.
         var s = try c.search(gpa, .{ .base = "ou=deeper,ou=remote,dc=example,dc=org", .scope = .base_object });
         defer s.deinit();
         try testing.expectEqual(ldap.ResultCode.referral, s.done.code);
         try testing.expectEqualStrings("ou=remote,dc=example,dc=org", s.done.matched_dn);
+        try testing.expectEqual(@as(usize, 2), s.done.referrals.len);
+        try testing.expectEqualStrings("ldap://remote.example/ou=deeper,ou=remote,dc=example,dc=org??base", s.done.referrals[0]);
+        try testing.expectEqualStrings("ldaps://other.example/ou=deeper,ou=remote,dc=example,dc=org??one", s.done.referrals[1]);
     }
     {
         // Escapes and an extensible match select carol; `1.1` asks for no
@@ -114,6 +119,51 @@ test "slapd 2.6.10 session replay: binds, searches, references, limits, errors" 
         defer s.deinit();
         try testing.expectEqual(ldap.ResultCode.size_limit_exceeded, s.done.code);
         try testing.expectEqual(@as(usize, 40), s.entries.len);
+    }
+    // derefAliases over `ou=aliases`: cn=a-alice -> uid=alice, cn=a-people ->
+    // ou=people, cn=a-broken -> an entry that does not exist.
+    const aliases = "ou=aliases,dc=example,dc=org";
+    {
+        // never: the alias entries themselves, with their aliasedObjectName.
+        var s = try c.search(gpa, .{ .base = aliases, .scope = .single_level, .attributes = &.{ "cn", "aliasedObjectName" } });
+        defer s.deinit();
+        try testing.expectEqual(ldap.ResultCode.success, s.done.code);
+        try testing.expectEqual(@as(usize, 3), s.entries.len);
+        try testing.expectEqualStrings("cn=a-alice," ++ aliases, s.entries[0].dn);
+        try testing.expectEqualStrings("uid=alice," ++ people, s.entries[0].values("aliasedObjectName").?[0]);
+        try testing.expectEqualStrings("ou=people,dc=example,dc=org", s.entries[2].values("aliasedObjectName").?[0]);
+    }
+    {
+        // always: the targets come back instead (a dangling alias gives nothing).
+        var s = try c.search(gpa, .{ .base = aliases, .scope = .single_level, .attributes = &.{ "cn", "uid", "ou" }, .deref_aliases = .always });
+        defer s.deinit();
+        try testing.expectEqual(ldap.ResultCode.success, s.done.code);
+        try testing.expectEqual(@as(usize, 2), s.entries.len);
+        try testing.expectEqualStrings(people, s.entries[0].dn);
+        try testing.expectEqualStrings("uid=alice," ++ people, s.entries[1].dn);
+        try testing.expectEqualStrings("Alice Novak", s.entries[1].values("cn").?[0]);
+    }
+    {
+        // finding the base: an alias as the base object is followed.
+        var s = try c.search(gpa, .{ .base = "cn=a-people," ++ aliases, .scope = .base_object, .attributes = &.{"1.1"}, .deref_aliases = .finding_base_obj });
+        defer s.deinit();
+        try testing.expectEqual(@as(usize, 1), s.entries.len);
+        try testing.expectEqualStrings(people, s.entries[0].dn);
+    }
+    {
+        // searching only: the base alias is not followed, so nothing is below it.
+        var s = try c.search(gpa, .{ .base = "cn=a-people," ++ aliases, .scope = .single_level, .filter = "(uid=alice)", .attributes = &.{"1.1"}, .deref_aliases = .in_searching });
+        defer s.deinit();
+        try testing.expectEqual(ldap.ResultCode.success, s.done.code);
+        try testing.expectEqual(@as(usize, 0), s.entries.len);
+    }
+    {
+        // a dangling alias as the base, followed: aliasProblem, with the alias as matchedDN.
+        var s = try c.search(gpa, .{ .base = "cn=a-broken," ++ aliases, .scope = .base_object, .deref_aliases = .always });
+        defer s.deinit();
+        try testing.expectEqual(ldap.ResultCode.alias_problem, s.done.code);
+        try testing.expectEqualStrings("cn=a-broken," ++ aliases, s.done.matched_dn);
+        try testing.expectEqual(@as(usize, 0), s.entries.len);
     }
     try c.unbind();
     // Nothing of the transcript is left over: the session is the same one.
@@ -178,6 +228,7 @@ test "libldap 2.6.10 SearchRequests: the same BER, the same refusals" {
     var lines = std.mem.tokenizeScalar(u8, requests, '\n');
     var n: usize = 0;
     var compared: usize = 0;
+    var derefs: usize = 0;
     while (lines.next()) |line| : (n += 1) {
         var f = std.mem.splitScalar(u8, line, '\t');
         const filter = try hex(a, f.next().?);
@@ -185,6 +236,7 @@ test "libldap 2.6.10 SearchRequests: the same BER, the same refusals" {
         const base = try hex(a, f.next().?);
         const size_limit = try std.fmt.parseInt(u31, f.next().?, 10);
         const types_only = (try std.fmt.parseInt(u1, f.next().?, 10)) == 1;
+        const deref: ldap.DerefAliases = @fromBackingInt(try std.fmt.parseInt(u2, f.next().?, 10));
         var attrs: std.ArrayList([]const u8) = .empty;
         const attr_field = f.next().?;
         if (attr_field.len != 0) {
@@ -212,7 +264,8 @@ test "libldap 2.6.10 SearchRequests: the same BER, the same refusals" {
         // The message id libldap used (ldapsearch: 2, after its bind).
         try testing.expect(theirs.len > 4 and theirs[0] == 0x30);
         var ow: std.Io.Writer.Allocating = .init(a);
-        try ldap.wire.writeSearchRequest(&ow.writer, 2, .{ .base = base, .scope = scope, .filter = filter, .attributes = attrs.items, .size_limit = size_limit, .types_only = types_only });
+        try ldap.wire.writeSearchRequest(&ow.writer, 2, .{ .base = base, .scope = scope, .filter = filter, .attributes = attrs.items, .size_limit = size_limit, .types_only = types_only, .deref_aliases = deref });
+        if (deref != .never) derefs += 1;
         var nt: std.ArrayList(u8) = .empty;
         var no: std.ArrayList(u8) = .empty;
         try normalize(a, &nt, theirs);
@@ -220,6 +273,8 @@ test "libldap 2.6.10 SearchRequests: the same BER, the same refusals" {
         try testing.expectEqualSlices(u8, nt.items, no.items);
         compared += 1;
     }
-    try testing.expectEqual(@as(usize, 56), n);
+    try testing.expectEqual(@as(usize, 69), n);
     try testing.expect(compared >= 40);
+    // the cases with a derefAliases other than never (libldap's `-a`)
+    try testing.expectEqual(@as(usize, 9), derefs);
 }
