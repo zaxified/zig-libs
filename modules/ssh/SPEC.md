@@ -324,6 +324,12 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   certificate); the server presents `ServerConfig.host_certificates`, each validated at handshake start.
   Certificate host-key algorithms are offered by our client only when the caller lists them
   (`certs.algorithm_names`): a client without a CA configured has nothing to check them against.
+- **ssh-agent client (`agent.zig`).** draft-miller-ssh-agent §4.4 `REQUEST_IDENTITIES` and §4.5
+  `SIGN_REQUEST` over a reader/writer pair the caller connects (Go's `agent.NewClient(conn)` shape);
+  `AgentSigner` plugs an identity into `ClientMethod.signers`. The rsa hash is asked for with the §5.3
+  flags, and a reply signed under any other name is refused, so an old agent can never put SHA-1
+  `ssh-rsa` on the wire. Only the client's two requests are implemented: key management (`add`,
+  `remove`, `lock`) and agent forwarding are Backlog.
   Size bound: a certificate travels inside one packet. A hybrid key certified by a hybrid CA (two
   1.3 KiB key blobs plus a 2.4 KiB signature) fits a publickey request (`max_key_blob_len`, 7 KiB), but
   not a KEX reply next to a hybrid signature and the ML-KEM share inside the 8 KiB write frame: such a
@@ -629,6 +635,10 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
 - **`sntrup761x25519-sha512`**, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers,
   which also speak curve25519. (`ssh-mldsa44-ed25519` keys, the 2026-12-04 NEXT item here, are done — see
   Design, with their certificate form.)
+- **ssh-agent: key management and forwarding.** `ADD_IDENTITY`/`REMOVE_IDENTITY`/`LOCK`, the
+  `session-bind@openssh.com` extension, and `auth-agent@openssh.com` forwarding (a channel type the
+  server would open back to the client). Go has all of them; a library client signing with an agent the
+  user already runs needs none, so they wait for a consumer.
 - **`@cert-authority` lines of `known_hosts` as a `CertChecker.is_host_authority`.** `knownhosts.zig`
   parses the line but does not yet answer "is this CA trusted for this host"; today the caller writes that
   callback (Go's `knownhosts.New` does it for you). Small: the host-pattern matcher exists.
@@ -637,8 +647,8 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
 
 - **Go `x/crypto/ssh` parity, phase P3** (owner goal: "our ssh qualitatively at the level of the Go
   implementation"): a server API in Go's shape (channels and requests handed to the application, which
-  also lifts the batch-handler and server-side `signal`/`exit-signal` limits), streamlocal, a `Signer` +
-  `ssh-agent` client (OpenSSH certificates and the `Signer` seam are done, 2026-12-04), GSSAPI, and the legacy opt-ins (Go's `Insecure*`: DSA, CBC/3DES, RC4,
+  also lifts the batch-handler and server-side `signal`/`exit-signal` limits), streamlocal,
+  GSSAPI (OpenSSH certificates, the `Signer` seam and the `ssh-agent` client are done, 2026-12-04), and the legacy opt-ins (Go's `Insecure*`: DSA, CBC/3DES, RC4,
   DH-sha1, `ssh-rsa` SHA-1; the lists are runtime-configurable and a legacy name would live only in the
   `supported_*` ceiling, off by default). Older network gear that offers only CTR/HMAC-SHA1 is the use
   case. Effort: small-medium for certificates and the agent client, each.
@@ -671,6 +681,7 @@ can reach is named below it.
 | Partial success / auth chains | Go `PartialSuccessError`; `sshd` `AuthenticationMethods`; OpenSSH `ssh` through our two-step server | `tools/interop.zig`, `src/interop_test.zig` |
 | `hostbased`, both roles | OpenSSH portable in podman as root: our client against `sshd` (`.shosts` + `known_hosts`), its `ssh` through `ssh-keysign` against our server, each with a refused case | `tools/interop.zig` (since 2026-12-04) |
 | Certificates (user and host, every key type, options, validity, RSA CA) | `ssh-keygen -s` certificates parsed field by field and verified; `sshd` with `HostCertificate` + `TrustedUserCAKeys` against our client; OpenSSH `ssh` with `@cert-authority` known_hosts + `CertificateFile` against our server (host certificate made by `certs.sign`) | `src/interop_test.zig` |
+| ssh-agent client: list, sign (ed25519; rsa with the rsa-sha2-512 flag), FAILURE for a key it lacks | OpenSSH `ssh-agent` + `ssh-add` live, signatures used for publickey auth against `sshd` | `src/interop_test.zig` |
 | Banners, `source-address` | OpenSSH `ssh` against our server | `src/interop_test.zig` |
 | Channels: session, exec, shell, pty-req, window-change, env, signal/exit-signal, flow control, several channels per connection, `direct-tcpip`, `tcpip-forward` | OpenSSH live, both roles (ControlMaster for the server's multiplexing) | `src/interop_test.zig` |
 | `authorized_keys`, fingerprints, `known_hosts` (hashed too) | `ssh-keygen -lf` / `-H` outputs | `src/keys.zig`, `src/knownhosts.zig` |

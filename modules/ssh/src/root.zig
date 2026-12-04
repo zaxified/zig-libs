@@ -63,6 +63,7 @@ pub const knownhosts = @import("knownhosts.zig");
 /// carries).
 pub const mldsa_ed25519 = @import("mldsa_ed25519.zig");
 pub const certs = @import("certs.zig");
+pub const agent = @import("agent.zig");
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
@@ -128,6 +129,7 @@ test {
     _ = knownhosts;
     _ = mldsa_ed25519;
     _ = certs;
+    _ = agent;
     _ = @import("interop_test.zig");
     _ = @import("stackprobe_test.zig");
     _ = @import("stackprobe2_test.zig");

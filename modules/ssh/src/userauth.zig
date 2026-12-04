@@ -918,8 +918,8 @@ pub const SignerError = std.mem.Allocator.Error || error{
 };
 
 /// A `publickey` credential this module does not hold (Go `Signer`): a local
-/// key with its OpenSSH certificate (`fromCertificate`), an ssh-agent
-/// identity (`agent.Client.signer`), anything with a public blob and a way to
+/// key with or without its OpenSSH certificate (`KeySigner`), an ssh-agent
+/// identity (`agent.AgentSigner`), anything with a public blob and a way to
 /// sign. `ClientMethod.signers` tries a list of them in order.
 pub const Signer = struct {
     ctx: *anyopaque,

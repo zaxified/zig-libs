@@ -2392,3 +2392,100 @@ test "live: OpenSSH ssh — our host certificate passes @cert-authority, its ssh
     defer gpa.free(out);
     try std.testing.expectEqualStrings("echo hi\n0\n", out);
 }
+
+// ── ssh-agent client against OpenSSH's ssh-agent (live) ────────────────────
+
+const agent = @import("agent.zig");
+
+/// `ssh-agent -D -a <dir>/agent.sock` under `setpriv --pdeathsig KILL`;
+/// returns once the socket accepts.
+fn startAgent(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !struct { child: std.process.Child, sock: []u8 } {
+    std.Io.Dir.cwd().access(io, "/usr/bin/ssh-agent", .{}) catch return error.SkipZigTest;
+    const sock = try gpa.print("{s}/agent.sock", .{dir});
+    errdefer gpa.free(sock);
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "/usr/bin/setpriv", "--pdeathsig", "KILL", "--", "/usr/bin/ssh-agent", "-D", "-a", sock },
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return error.SkipZigTest;
+    errdefer child.kill(io);
+    const ua = try std.Io.net.UnixAddress.init(sock);
+    for (0..100) |_| {
+        if (ua.connect(io)) |s| {
+            s.close(io);
+            return .{ .child = child, .sock = sock };
+        } else |_| {}
+        var ts = std.os.linux.timespec{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
+        _ = std.os.linux.nanosleep(&ts, null);
+    }
+    return error.SkipZigTest;
+}
+
+fn agentAdd(gpa: std.mem.Allocator, io: std.Io, sock: []const u8, key_path: []const u8) !void {
+    const cmd = try gpa.print("SSH_AUTH_SOCK='{s}' exec /usr/bin/ssh-add -q '{s}'", .{ sock, key_path });
+    defer gpa.free(cmd);
+    var child = std.process.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", cmd }, .stdout = .ignore, .stderr = .ignore }) catch return error.SkipZigTest;
+    switch (child.wait(io) catch return error.SkipZigTest) {
+        .exited => |c| if (c != 0) return error.SkipZigTest,
+        else => return error.SkipZigTest,
+    }
+}
+
+fn agentLogin(key_type: []const u8) !void {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var fx = try Sshd.start(gpa, io, .{ .client_key_type = key_type, .authenticate = false });
+    defer fx.deinit();
+    var ag = try startAgent(gpa, io, fx.dir_path);
+    defer {
+        ag.child.kill(io);
+        gpa.free(ag.sock);
+    }
+    const ck = try gpa.print("{s}/ck", .{fx.dir_path});
+    defer gpa.free(ck);
+    try agentAdd(gpa, io, ag.sock, ck);
+
+    const ua = try std.Io.net.UnixAddress.init(ag.sock);
+    const s = try ua.connect(io);
+    defer s.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var sr = s.reader(io, &rbuf);
+    var sw = s.writer(io, &wbuf);
+    var client = agent.Client.init(&sr.interface, &sw.interface);
+    var ids = try client.list(gpa);
+    defer ids.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), ids.items.len);
+    try std.testing.expectEqualStrings("zig-ssh-interop", ids.items[0].comment);
+    const own = try fx.client_key.publicBlob(gpa);
+    defer gpa.free(own);
+    try std.testing.expectEqualSlices(u8, own, ids.items[0].blob);
+
+    // A key the agent does not hold is AgentFailure, and the connection
+    // stays usable.
+    const other = testHostKey(0x5e);
+    const ob = try other.publicBlob(gpa);
+    defer gpa.free(ob);
+    try std.testing.expectError(error.AgentFailure, client.sign(gpa, ob, "x", 0));
+
+    var as: agent.AgentSigner = .{ .client = &client, .blob = ids.items[0].blob };
+    const signers = [_]userauth.Signer{as.signer()};
+    var progress: userauth.AuthProgress = .{};
+    userauth.authenticateWith(&fx.t, gpa, fx.user, &.{.{ .signers = &signers }}, .{ .progress = &progress }) catch |e| {
+        fx.dumpLog();
+        return e;
+    };
+    var res = try connection.exec(&fx.t, gpa, "echo agent-ok", .{});
+    defer res.deinit(gpa);
+    try std.testing.expectEqualStrings("agent-ok\n", res.stdout);
+}
+
+test "live: ssh-agent lists the key ssh-add loaded, signs for publickey auth against sshd (ed25519)" {
+    try agentLogin("ed25519");
+}
+
+test "live: ssh-agent signs rsa-sha2-512 on the flag (rsa key, sshd with server-sig-algs)" {
+    try agentLogin("rsa");
+}
