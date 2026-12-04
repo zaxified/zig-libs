@@ -392,7 +392,7 @@ Consumer build options (CONVENTIONS §4.2), first in zig-libs (2026-10-17):
 
 ## Backlog / deferred
 
-None open.
+- **NEXT: review the 1024-bit floor and the key-size defaults against the 2026-12 guidance** (owner 2026-12-04, "real calls from upstream developers, we must respond"): Let's Encrypt (2026-12-03) now recommends 3072-bit RSA certificate keys and may move its RSA intermediates to 3072 or 4096 bits; OpenSSH (2026-12-03) moved RSA to the end of its signature preference. Decide, against Go `crypto/rsa` (still `rsa1024min`), OpenSSL 3.x security levels and NIST SP 800-131A rev. 3: whether `min_modulus_bits`/`min_private_modulus_bits` rise to 2048 (with an explicit opt-in for legacy verification, like `insecure_allow_small_modulus`), and whether any API that picks a size for the caller should default to 3072. Owner decided 2026-12-01 not to raise the floor without a practical attack; this item re-opens the question, it does not decide it.
 
 ## Anchoring
 

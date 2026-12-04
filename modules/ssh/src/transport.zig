@@ -147,14 +147,20 @@ pub const kex_algorithms = [_][]const u8{
     "diffie-hellman-group16-sha512",
 };
 
-/// Host-key algorithms this client accepts for server authentication.
+/// Host-key algorithms this client accepts for server authentication, in
+/// preference order (RFC 4253 §7.1: the client's order decides when the
+/// server holds several host keys). OpenSSH's order since 2026-12-03
+/// (`myproposal.h`, "prefer ML-DSA 44/ed25519 hybrid followed by ECDSA
+/// NISTP384") minus the hybrid, which this module does not implement yet:
+/// Ed25519, then P-384 ahead of P-256 and P-521, RSA last with SHA-512
+/// ahead of SHA-256.
 pub const server_host_key_algorithms = [_][]const u8{
     "ssh-ed25519",
-    "rsa-sha2-256",
-    "rsa-sha2-512",
-    "ecdsa-sha2-nistp256",
     "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp256",
     "ecdsa-sha2-nistp521",
+    "rsa-sha2-512",
+    "rsa-sha2-256",
 };
 
 /// Symmetric ciphers this client offers (same list both directions).

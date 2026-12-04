@@ -202,6 +202,8 @@ var client = acme.Client.init(io, gpa, &transport, &account_key, .{
     .eab = .{ .kid = "kid-from-the-ca", .hmac_key = mac_key_bytes },
 });
 
+// Certificate keys are ES384 (P-384) by default, Let's Encrypt's recommended
+// client default since 2026-12-03; `.cert_key_alg = .es256` asks for P-256.
 // ES384 account key and certificate keys (any of Es256.KeyPair, Es384.KeyPair,
 // or the jws.AnyKeyPair union is accepted wherever a key pair is):
 var key: acme.jws.AnyKeyPair = undefined;
@@ -259,7 +261,7 @@ _ = client.obtain(&.{"example.org"}) catch |err| switch (err) {
 RSA (RS256) keys are 2048–4096 bits and, being tens of KiB, are held by pointer: the
 account pair stays the caller's (it must outlive the `Client`, and the caller wipes it);
 certificate keys are minted on the heap by `obtain` with `.cert_key_alg = .rs256` (and
-`.cert_rsa_bits`, default 2048), and come back as an `RSA PRIVATE KEY` PEM.
+`.cert_rsa_bits`, default 3072), and come back as an `RSA PRIVATE KEY` PEM.
 
 ```zig
 const account = try gpa.create(acme.jws.rsa.KeyPair); // or x509.rsaPrivateKeyFromPem

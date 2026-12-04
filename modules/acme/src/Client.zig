@@ -200,13 +200,17 @@ pub const DirectoryMeta = struct {
 pub const Options = struct {
     /// External account binding for `register` (default none).
     eab: ?ExternalAccountBinding = null,
-    /// Algorithm of the certificate keys `obtain` mints (default ES256).
-    cert_key_alg: jws.Alg = .es256,
+    /// Algorithm of the certificate keys `obtain` mints (default ES384,
+    /// P-384). Let's Encrypt recommends that ACME clients default to 384-bit
+    /// ECDSA certificate keys (letsencrypt.org/2026/12/03/crypto-algorithms);
+    /// set `.es256` for a P-256 key where a peer cannot do P-384.
+    cert_key_alg: jws.Alg = .es384,
     /// Modulus size of the certificate keys `obtain` mints when
     /// `cert_key_alg = .rs256`: 2048, 3072 or 4096 (else
-    /// `error.UnsupportedKeySize`). Generation takes a while — seconds for
-    /// 4096 bits in an optimized build.
-    cert_rsa_bits: u16 = 2048,
+    /// `error.UnsupportedKeySize`). Default 3072, Let's Encrypt's recommended
+    /// RSA default (same announcement). Generation takes a while — seconds
+    /// for 4096 bits in an optimized build.
+    cert_rsa_bits: u16 = 3072,
     /// ACME directory URL. **Defaults to Let's Encrypt STAGING** (untrusted
     /// test certificates!) so accidental runs cannot burn production rate
     /// limits — set `letsencrypt_production` explicitly to go live.
@@ -4551,7 +4555,9 @@ test "integration: full issuance against a mock ACME CA (dogfood, JWS-verified)"
     // Client-side results.
     try testing.expectEqualStrings(x509.test_cert_pem ++ x509.test_root_cert_pem, cert.chain_pem);
     try testing.expectEqual(x509.test_cert_not_after, cert.not_after);
-    var key: jws.KeyPair = undefined;
+    // The default certificate key is P-384 (Let's Encrypt's 2026-12-03 client default).
+    try testing.expectEqual(@as(?jws.Alg, .es384), mock.csr_alg);
+    var key: jws.Es384.KeyPair = undefined;
     try x509.ecPrivateKeyFromPem(&key, testing.allocator, cert.key_pem); // parses back — a usable leaf key
     std.crypto.secureZero(u8, std.mem.asBytes(&key));
     try testing.expectEqualStrings(mock.account_url, client.accountUrl().?);
@@ -5668,7 +5674,7 @@ test "W2: RSA account key and RSA certificate key through the whole flow" {
         testing.allocator.destroy(back);
     }
     try x509.rsaPrivateKeyFromPem(back, cert.key_pem);
-    try testing.expectEqual(@as(usize, 2048), back.public_key.bits());
+    try testing.expectEqual(@as(usize, 3072), back.public_key.bits()); // `cert_rsa_bits` default
 
     c.options.cert_rsa_bits = 1024;
     try testing.expectError(error.UnsupportedKeySize, c.obtain(&.{MockCa.domain}));

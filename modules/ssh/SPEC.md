@@ -80,8 +80,8 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   `clientHandshake`) and `ServerConfig.algorithms` (server); every exchange of the connection,
   re-exchanges included, offers and negotiates from it. Defaults are `kex_algorithms`
   (mlkem768x25519-sha256, curve25519-sha256 + `@libssh.org`, ecdh-sha2-nistp256/384/521,
-  diffie-hellman-group-exchange-sha256, diffie-hellman-group14-sha256/group16-sha512), `server_host_key_algorithms` (ssh-ed25519, rsa-sha2-256/512,
-  ecdsa-sha2-nistp256/384/521), `encryption_algorithms` (chacha20-poly1305@openssh.com, aes256-ctr,
+  diffie-hellman-group-exchange-sha256, diffie-hellman-group14-sha256/group16-sha512), `server_host_key_algorithms` (ssh-ed25519, ecdsa-sha2-nistp384/256/521,
+  rsa-sha2-512/256 — OpenSSH's 2026-12-03 order without its ML-DSA-44/Ed25519 hybrid), `encryption_algorithms` (chacha20-poly1305@openssh.com, aes256-ctr,
   aes256-gcm@openssh.com, aes128-gcm@openssh.com, aes128-ctr, aes192-ctr), `mac_algorithms`
   (hmac-sha2-256-etm@openssh.com, hmac-sha2-512-etm@openssh.com, hmac-sha2-256, hmac-sha2-512 —
   Go's order); the ceiling is
@@ -521,7 +521,7 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
 
 ## Backlog / deferred
 
-- **Post-quantum host and user keys** (PQ audit 2026-12-03): KEX is already post-quantum by default (`mlkem768x25519-sha256`), but authentication is Ed25519/ECDSA/RSA. ML-DSA public-key algorithms for SSH exist only as an Internet-Draft and OpenSSH ships none as of 2026-12-03; add them when OpenSSH does (the interop reference). `sntrup761x25519-sha512`, OpenSSH's older PQ KEX, is not offered either: only needed for OpenSSH 8.5-9.8 peers, which also speak curve25519.
+- **NEXT: `ssh-mldsa44-ed25519` host and user keys** (PQ audit 2026-12-03, corrected 2026-12-04): KEX is already post-quantum by default (`mlkem768x25519-sha256`), but authentication is Ed25519/ECDSA/RSA. The 2026-12-03 entry here said OpenSSH ships no ML-DSA key; that was wrong. OpenSSH portable has the ML-DSA-44/Ed25519 composite `ssh-mldsa44-ed25519` (IANA allocated it a non-vendor name, portable commit 27eaaf0e0, 2026-09-02; enabled at low priority 8e964781e; allowed as a CA signature 33056ea1e, 2026-10-07; `-cert` form `ssh-mldsa44-ed25519-cert`), and on 2026-12-03 OpenBSD moved it to the head of the signature preference (`myproposal.h`, "prefer ML-DSA 44/ed25519 hybrid followed by ECDSA NISTP384") and switched `ssh-keygen`'s default key to ECDSA P-384. To do: the composite's public-key and signature wire format (from OpenSSH's source and the IETF draft it follows), verification as a host key at the head of `server_host_key_algorithms`, server signing (`HostKey`), client `publickey` auth and server-side verification, openssh-key-v1 private-key parse, the certificate form, live interop against an OpenSSH built from current sources both ways. ML-DSA-44 and Ed25519 are already here (std / `x509`'s ML-DSA). `sntrup761x25519-sha512`, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers, which also speak curve25519.
 
 ## Roadmap
 
