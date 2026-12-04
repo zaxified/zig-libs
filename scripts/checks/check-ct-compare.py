@@ -59,10 +59,11 @@ import sys
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PIN = os.path.join(REPO, "scripts", "checks", "ct-compare-expected.tsv")
 
-# `timing_safe` exposes three comparisons; all of them are the posture this
+# `timing_safe` exposes four comparisons (`compare` since the 2026-12-04 dupcode
+# pass moved dnp3, xmldsig, isis and iec62351 onto it); all of them are the posture this
 # gate is about, and a swap between them is as much a regression as a swap to
 # `std.mem`.
-CT_FNS = ("eql", "lt", "gt")
+CT_FNS = ("eql", "lt", "gt", "compare")
 
 
 def strip_comments(src: str) -> str:
@@ -182,7 +183,7 @@ HEADER = """\
 # ctap2pin, 2026-09-09: not one context moves), so the only thing that can hold
 # the decision in place is a count that goes red when it changes.
 #
-# path<TAB>constant-time compares (timing_safe.eql/lt/gt, aliases resolved)
+# path<TAB>constant-time compares (timing_safe.eql/lt/gt/compare, aliases resolved)
 #
 """
 
