@@ -6,7 +6,7 @@
 
 **Scope:** parity — GNU coreutils df 9.12 (surveyed 2026-11-02)
 
-**Audit:** review 2026-10-04 · mutation 2026-11-19 (268/279, 10 eq) · src eb669ed24ef3630d
+**Audit:** review 2026-10-04 · mutation 2026-11-19 (268/279, 10 eq) · src 5b1b936013eed5ee
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, DISKFREE_FUZZ) · ct n/a — statvfs reporting (keyword review, 2026-10-07) · panic 2026-10-31 (sweep + blind review: OutOfMemory propagates instead of "no data" / a short table; delta audit 14/14)
 
@@ -389,6 +389,7 @@ reads of the host; GNU `df`, namespaces and Go are needed only by the by-hand in
   Go `moby/sys/mountinfo`, `prometheus/procfs` and `x/sys`, plus informational `lookup` and `table`
   rows); the figures are the card's `**Performance:**` line.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
+- **Source re-pin 2026-12-04 (no run):** since the 2026-11-19 mutation run the only change under `src/` is `sweep_test.zig`: its local one-failure allocator is replaced by `testkit.fuzz.OnceFailing` with `.decline_resize = true` (the same "every grow and shrink goes through alloc" behaviour). No production line changed, so no mutant was run; the counts and their date are unchanged, the src hash moved.
 - Not mutated: the kernel-ABI struct declarations, their `comptime` size/offset assertions, the `St.*` constants and the `family` constant (compile-time, a runtime switch cannot reach them; the `familyFor` prongs and every `toUsage` arm are mutated and pinned by tests that run all families on any host), `tokenOffset`, the `|` joins of `unescapeOctal`'s three octal digits (disjoint bit fields, `+` is the same value) and printing.
 
 ## Open

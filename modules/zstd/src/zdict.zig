@@ -427,3 +427,13 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
     };
     return &rep_result;
 }
+
+test "finalizeDictionary at a level whose strategy this build leaves out is LevelUnsupported (zstd-all-strategies)" {
+    if (@import("params.zig").all_strategies) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var text: [4000]u8 = undefined;
+    for (&text, 0..) |*c, i| c.* = "the quick brown fox jumps over the lazy dog "[i % 44];
+    const sizes: [10]usize = @splat(200);
+    var dict: [8192]u8 = undefined;
+    try std.testing.expectError(error.LevelUnsupported, finalizeDictionary(gpa, &dict, text[0..2000], .{ .buffer = &text, .sizes = &sizes }, .{ .level = 19 }));
+}

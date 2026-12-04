@@ -150,3 +150,11 @@ test "fail_at fails exactly that alloc (0-based); resize is refused unless can_r
     var refuse: WipeSpy = .{ .child = fba.allocator() };
     try testing.expect(!refuse.allocator().rawResize(big[0..32], .of(u8), 16, @returnAddress()));
 }
+
+test "optimizedOnly skips exactly in Debug and ReleaseSafe" {
+    if (builtin.mode == .debug or builtin.mode == .safe) {
+        try testing.expectError(error.SkipZigTest, optimizedOnly());
+    } else {
+        try optimizedOnly();
+    }
+}

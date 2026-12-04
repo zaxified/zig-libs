@@ -436,3 +436,26 @@ test "generate with a public exponent: gcd(e, p - 1) = 1 (prime e = 3, 65537 and
         }
     }
 }
+
+test "generate with e = 3: half of all primes are 1 mod 3 and every one of them is refused" {
+    // The refusal is `e | p - 1`; with 24 draws a filter that missed it (the `>=` of the
+    // reduction, its masked subtraction, or the zero test) lets p = 1 (mod 3) through,
+    // which a fixed seed then shows (2^-24 under the original's own distribution).
+    var prng = std.Random.DefaultPrng.init(0x6e67);
+    var out: [16]u8 = undefined;
+    var seen_two: usize = 0;
+    for (0..24) |_| {
+        generate(D256, prng.random(), 128, &out, 3, 40);
+        const r = bytesModSlow(&out, 3);
+        try testing.expect(r != 1); // gcd(3, p - 1) = 1
+        if (r == 2) seen_two += 1;
+    }
+    try testing.expectEqual(@as(usize, 24), seen_two); // p mod 3 is 2 for every kept prime
+    // without a public exponent the filter is off: both classes appear.
+    var ones: usize = 0;
+    for (0..24) |_| {
+        generate(D256, prng.random(), 128, &out, null, 40);
+        if (bytesModSlow(&out, 3) == 1) ones += 1;
+    }
+    try testing.expect(ones > 0);
+}
