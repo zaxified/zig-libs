@@ -330,8 +330,9 @@ reason.
   host key (every KEX reply, every client `publickey` signature, `HostKey.fromOpenSSH`) needs at least
   512 KiB of free stack; the other key types stay under 130 KiB.
 - **OpenSSH certificates (`certs.zig`).** `PROTOCOL.certkeys` v01 for every key type above (the
-  `ssh-mldsa44-ed25519` certificate type name follows OpenSSH's `<name>-cert-v01@openssh.com` pattern and is
-  not yet confirmed against a live peer; the podman lane carries the case). RSA keys use the cert type
+  `ssh-mldsa44-ed25519` certificate type is `ssh-mldsa44-ed25519-cert`, without the `-v01@openssh.com`
+  suffix of the older types: that is what OpenSSH 10.6p2's `ssh -Q key` lists and `ssh-keygen -s` writes,
+  and its `sshd` refuses the suffixed name; the podman lane checks it). RSA keys use the cert type
   `ssh-rsa-cert-v01@openssh.com` and the algorithms `rsa-sha2-256/512-cert-v01@openssh.com`; the
   signature inside a request or KEX reply is the plain algorithm's. `Certificate.parse` refuses
   options out of lexical order or duplicated (Go's `parseTuples`, OpenSSH's `cert_parse_options`), a
@@ -521,13 +522,13 @@ proves interop). `zig build interop-ssh` drives the Go `x/crypto/ssh` oracle (`t
   makes it arrangeable: `sshd` reads root's `.shosts` and `known_hosts`, the client signs through
   `ssh-keysign`): our client against `sshd` with `HostbasedUsesNameFromPacketOnly`, and with a host key
   `sshd` does not list (refused); its `ssh` through `ssh-keysign` against our server, and our server told
-  another host key (refused). Not yet run (needs podman).
+  another host key (refused). Run 2026-12-04: agree.
   Also since 2026-12-04, certificates with hybrid keys (the only check of the
-  `ssh-mldsa44-ed25519-cert-v01@openssh.com` name and layout): our client against `sshd` with a
+  `ssh-mldsa44-ed25519-cert` name and layout): our client against `sshd` with a
   hybrid `HostCertificate` and `TrustedUserCAKeys`, logging in with a hybrid user certificate whose
   `force-command` `sshd` must apply; the same with the CA not trusted (refused); its `ssh` with
   `@cert-authority` and `CertificateFile` against our server presenting a hybrid host certificate
-  `certs.sign` made. Not yet run (needs podman).
+  `certs.sign` made. Run 2026-12-04 against OpenSSH_10.6p2: all 11 lane cases agree.
 - **Certificates, live on the host** (`test-ssh`, OpenSSH 10.2): `ssh-keygen -s` user certificates for
   every classic key type with options and a validity window, parsed field by field and verified, one
   byte of the key id flipped (`BadSignature`); a host certificate under an RSA CA (`rsa-sha2-512`

@@ -101,9 +101,12 @@ pub const algorithms = [_]Algorithm{
     .{ .name = "rsa-sha2-256-cert-v01@openssh.com", .cert_type = rsa_cert_type, .plain = "rsa-sha2-256", .kind = .rsa },
 };
 
-/// The certificate form of `ssh-mldsa44-ed25519` (OpenSSH portable
-/// 33056ea1e: the type name with OpenSSH's certificate suffix).
-pub const mldsa_cert_type = "ssh-mldsa44-ed25519-cert-v01@openssh.com";
+/// The certificate form of `ssh-mldsa44-ed25519`. Unlike the older
+/// certificate types it has no `-v01@openssh.com` suffix: OpenSSH 10.6p2's
+/// `ssh -Q key` lists `ssh-mldsa44-ed25519-cert`, its `ssh-keygen -s` writes
+/// that type string into the blob, and its `sshd` refuses the suffixed name
+/// ("Bad key types") as a `HostKeyAlgorithms` value.
+pub const mldsa_cert_type = "ssh-mldsa44-ed25519-cert";
 const rsa_cert_type = "ssh-rsa-cert-v01@openssh.com";
 
 /// The algorithm names of `algorithms`, for `transport.supported_host_key_algorithms`.

@@ -359,12 +359,13 @@ fn clientCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
     const mount = try mountArg(gpa, dir);
     defer gpa.free(mount);
     const id_raw = try run(gpa, io, env, &.{
-        "podman",         "run",                       "-d", "--rm",                            "--network", "host",
-        "--security-opt", "label=disable",             "-v", mount,                             ossh_image,  "/opt/openssh/sbin/sshd",
-        "-D",             "-e",                        "-f", "/dev/null",                       "-p",        port_s,
-        "-h",             "/w/hk",                     "-o", "ListenAddress=127.0.0.1",         "-o",        "AuthorizedKeysFile=/w/authorized_keys",
-        "-o",             "StrictModes=no",            "-o", "HostKeyAlgorithms=" ++ hybrid,    "-o",        "PubkeyAcceptedAlgorithms=" ++ hybrid,
-        "-o",             "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no", "-o",        "PidFile=none",
+        "podman",                    "run",                          "-d",                                    "--network",                           "host",
+        "--security-opt",            "label=disable",                "-v",                                    mount,                                 ossh_image,
+        "/opt/openssh/sbin/sshd",    "-D",                           "-e",                                    "-f",                                  "/dev/null",
+        "-p",                        port_s,                         "-h",                                    "/w/hk",                               "-o",
+        "ListenAddress=127.0.0.1",   "-o",                           "AuthorizedKeysFile=/w/authorized_keys", "-o",                                  "StrictModes=no",
+        "-o",                        "HostKeyAlgorithms=" ++ hybrid, "-o",                                    "PubkeyAcceptedAlgorithms=" ++ hybrid, "-o",
+        "PasswordAuthentication=no", "-o",                           "KbdInteractiveAuthentication=no",       "-o",                                  "PidFile=none",
     });
     defer gpa.free(id_raw);
     const id = std.mem.trim(u8, id_raw, " \n");
@@ -572,12 +573,12 @@ fn serverCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
 
 // ── OpenSSH certificates with hybrid keys, both roles ──────────────────────
 //
-// The `ssh-mldsa44-ed25519-cert-v01@openssh.com` type name and its blob
+// The `ssh-mldsa44-ed25519-cert` type name (no `-v01@openssh.com` suffix) and its blob
 // layout are checked here only: no fixture of it exists elsewhere. `sshd`
 // refuses to start on an unknown `HostKeyAlgorithms` name, so a wrong name
 // fails the case loudly.
 
-const hybrid_cert = "ssh-mldsa44-ed25519-cert-v01@openssh.com";
+const hybrid_cert = ssh.certs.mldsa_cert_type;
 
 /// `ca.pub`'s blob trusted for host 127.0.0.1 and for users.
 const CaTrust = struct {
@@ -610,13 +611,14 @@ fn certClientCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.En
     const mount = try mountArg(gpa, dir);
     defer gpa.free(mount);
     const id_raw = try run(gpa, io, env, &.{
-        "podman",         "run",                               "-d", "--rm",                                     "--network", "host",
-        "--security-opt", "label=disable",                     "-v", mount,                                      ossh_image,  "/opt/openssh/sbin/sshd",
-        "-D",             "-e",                                "-f", "/dev/null",                                "-p",        port_s,
-        "-h",             "/w/hk",                             "-o", "HostCertificate=/w/hk-cert.pub",           "-o",        "TrustedUserCAKeys=/w/ca.pub",
-        "-o",             "ListenAddress=127.0.0.1",           "-o", "AuthorizedKeysFile=/dev/null",             "-o",        "StrictModes=no",
-        "-o",             "HostKeyAlgorithms=" ++ hybrid_cert, "-o", "PubkeyAcceptedAlgorithms=" ++ hybrid_cert, "-o",        "PasswordAuthentication=no",
-        "-o",             "KbdInteractiveAuthentication=no",   "-o", "PidFile=none",
+        "podman",                            "run",                             "-d",                                       "--network",      "host",
+        "--security-opt",                    "label=disable",                   "-v",                                       mount,            ossh_image,
+        "/opt/openssh/sbin/sshd",            "-D",                              "-e",                                       "-f",             "/dev/null",
+        "-p",                                port_s,                            "-h",                                       "/w/hk",          "-o",
+        "HostCertificate=/w/hk-cert.pub",    "-o",                              "TrustedUserCAKeys=/w/ca.pub",              "-o",             "ListenAddress=127.0.0.1",
+        "-o",                                "AuthorizedKeysFile=/dev/null",    "-o",                                       "StrictModes=no", "-o",
+        "HostKeyAlgorithms=" ++ hybrid_cert, "-o",                              "PubkeyAcceptedAlgorithms=" ++ hybrid_cert, "-o",             "PasswordAuthentication=no",
+        "-o",                                "KbdInteractiveAuthentication=no", "-o",                                       "PidFile=none",
     });
     defer gpa.free(id_raw);
     const id = std.mem.trim(u8, id_raw, " \n");
@@ -642,7 +644,7 @@ fn certClientCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.En
     defer gpa.free(ca_text);
     const chk_text = try readFile(gpa, io, dir, "chk.pub");
     defer gpa.free(chk_text);
-    var trust: CaTrust = .{ .ca = if (trust_ca) try pubBlob(ca_text, &ca_buf) else try pubBlob(chk_text, &other_buf) };
+    var trust: CaTrust = .{ .ca = if (trust_ca) try pubBlobOf("ssh-ed25519", ca_text, &ca_buf) else try pubBlobOf("ssh-ed25519", chk_text, &other_buf) };
     var checker: ssh.certs.CertChecker = .{
         .clock = .{ .nowFn = WallClock.now },
         .is_host_authority = .{ .ctx = &trust, .checkFn = CaTrust.host },
@@ -735,7 +737,7 @@ fn certServerCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.En
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = line });
     }
     var ca_buf: [256]u8 = undefined;
-    var trust: CaTrust = .{ .ca = try pubBlob(ca_text, &ca_buf) };
+    var trust: CaTrust = .{ .ca = try pubBlobOf("ssh-ed25519", ca_text, &ca_buf) };
     var checker: ssh.certs.CertChecker = .{
         .clock = .{ .nowFn = WallClock.now },
         .is_user_authority = .{ .ctx = &trust, .checkFn = CaTrust.user },
@@ -746,16 +748,20 @@ fn certServerCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.En
     const port_s = try std.mem.print(&pbuf, "{d}", .{port});
     const mount = try mountArg(gpa, dir);
     defer gpa.free(mount);
+    // `PubkeyAcceptedAlgorithms` must list the plain type too: OpenSSH's
+    // client drops `-i` identities whose type it does not accept, and then
+    // finds no private key to pair the certificate with (it tries to load
+    // `uk-cert.pub` as one). Same for ed25519 certificates.
     var child = try std.process.spawn(io, .{
         .argv = &.{
-            "podman",                                   "run",                       "--rm",                              "--network",                         "host",
-            "--security-opt",                           "label=disable",             "-v",                                mount,                               ossh_image,
-            "ssh",                                      "-F",                        "/dev/null",                         "-p",                                port_s,
-            "-i",                                       "/w/uk",                     "-o",                                "CertificateFile=/w/uk-cert.pub",    "-o",
-            "IdentitiesOnly=yes",                       "-o",                        "UserKnownHostsFile=/w/known_hosts", "-o",                                "GlobalKnownHostsFile=/dev/null",
-            "-o",                                       "StrictHostKeyChecking=yes", "-o",                                "HostKeyAlgorithms=" ++ hybrid_cert, "-o",
-            "PubkeyAcceptedAlgorithms=" ++ hybrid_cert, "-o",                        "BatchMode=yes",                     "-o",                                "ConnectTimeout=20",
-            "alice@127.0.0.1",                          "hello-cert",
+            "podman",                                                    "run",                       "--rm",                              "--network",                         "host",
+            "--security-opt",                                            "label=disable",             "-v",                                mount,                               ossh_image,
+            "ssh",                                                       "-F",                        "/dev/null",                         "-p",                                port_s,
+            "-i",                                                        "/w/uk",                     "-o",                                "CertificateFile=/w/uk-cert.pub",    "-o",
+            "IdentitiesOnly=yes",                                        "-o",                        "UserKnownHostsFile=/w/known_hosts", "-o",                                "GlobalKnownHostsFile=/dev/null",
+            "-o",                                                        "StrictHostKeyChecking=yes", "-o",                                "HostKeyAlgorithms=" ++ hybrid_cert, "-o",
+            "PubkeyAcceptedAlgorithms=" ++ hybrid_cert ++ "," ++ hybrid, "-o",                        "BatchMode=yes",                     "-o",                                "ConnectTimeout=20",
+            "alice@127.0.0.1",                                           "hello-cert",
         },
         .environ_map = env,
         .stdout = .pipe,
@@ -858,7 +864,7 @@ fn hostbasedClientCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.proce
     const mount = try mountArg(gpa, dir);
     defer gpa.free(mount);
     const id_raw = try run(gpa, io, env, &.{
-        "podman", "run", "-d", "--rm", "--network", "host", "--security-opt", "label=disable", "-v", mount, ossh_image, "sh", "-c", flat,
+        "podman", "run", "-d", "--network", "host", "--security-opt", "label=disable", "-v", mount, ossh_image, "sh", "-c", flat,
     });
     defer gpa.free(id_raw);
     const id = std.mem.trim(u8, id_raw, " \n");
