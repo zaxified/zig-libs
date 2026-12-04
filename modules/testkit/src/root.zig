@@ -67,10 +67,20 @@ test {
     _ = @import("shrink.zig");
     _ = @import("arbitrary.zig");
     _ = @import("fault.zig");
+    _ = der;
+    _ = wipespy;
     _ = @import("fuzz_test.zig");
 }
 
 pub const hex = @import("hex.zig");
+
+/// DER TLV builders for test fixtures (`der.tlv`, `der.tlvInto`, `der.Buf`).
+pub const der = @import("der.zig");
+
+/// Allocator that inspects each block as it is freed: was the secret wiped
+/// first? `WipeSpy` counts zero/dirty frees by length or needle.
+pub const wipespy = @import("wipespy.zig");
+pub const WipeSpy = wipespy.WipeSpy;
 
 /// Corpus seeds in the format `std.testing.Smith` reads. See its doc comment
 /// for the three hazards it carries — the length prefix, the buffer ceiling,

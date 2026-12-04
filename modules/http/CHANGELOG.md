@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the test-only wipe-spy allocator in http's tests is `testkit.WipeSpy` (duplicate-code pass #23).
 - **2026-12-04** — **NEW (additive API):** `form.escapeComponent(w, s)`: RFC 3986 component escape (unreserved as is, every other octet `%XX`, a space `%20`), next to `form.escape` whose space is `+`. Test in `form.zig`.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the private `parsePort` copy is replaced by `netaddr.parsePort` (duplicate-code pass); same accept/reject set.
 - **2026-12-03** — Internal: the deadline on a blocking call now comes from the new `deadline` module (`deadline.run`) instead of this module's own copy of the helper; same outcomes, plus: when the caller's own task is canceled and the call still succeeds in the cancelation window, the success is returned and the cancel is re-armed for the caller's next cancelation point (before, it was lost). `connect_timeout_ms`/`total_timeout_ms` deadlines are built by `deadline.fromMillis` (0 = none, as before).

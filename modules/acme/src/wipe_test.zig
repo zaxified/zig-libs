@@ -25,42 +25,7 @@ fn needsOptimized() !void {
 /// Passes through to `child`; on every `free` of a block of `watch_len` bytes
 /// it records whether the bytes were all zero. `fail_at` makes that `alloc`
 /// call (0-based) fail.
-pub const Spy = struct {
-    child: std.mem.Allocator,
-    watch_len: usize,
-    fail_at: usize = std.math.maxInt(usize),
-    allocs: usize = 0,
-    zero_frees: usize = 0,
-    dirty_frees: usize = 0,
-
-    pub fn allocator(s: *Spy) std.mem.Allocator {
-        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const s: *Spy = @ptrCast(@alignCast(ctx));
-        const k = s.allocs;
-        s.allocs += 1;
-        if (k == s.fail_at) return null;
-        return s.child.rawAlloc(len, alignment, ra);
-    }
-
-    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
-        return false;
-    }
-
-    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
-        return null;
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        const s: *Spy = @ptrCast(@alignCast(ctx));
-        if (memory.len == s.watch_len) {
-            if (std.mem.allEqual(u8, memory, 0)) s.zero_frees += 1 else s.dirty_frees += 1;
-        }
-        s.child.rawFree(memory, alignment, ra);
-    }
-};
+pub const Spy = @import("testkit").WipeSpy;
 
 test "TlsAlpnResponder: the validation key is wiped before each free of a copy of it" {
     try needsOptimized();

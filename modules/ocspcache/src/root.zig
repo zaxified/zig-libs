@@ -1390,19 +1390,7 @@ const FuzzTransport = struct {
 
 /// Emit one DER TLV (`tag`, length, `content`) into `out`.
 fn derTlv(alloc: std.mem.Allocator, tag: u8, content: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-    try out.append(alloc, tag);
-    if (content.len < 0x80) {
-        try out.append(alloc, @intCast(content.len));
-    } else {
-        try out.append(alloc, 0x82);
-        var be: [2]u8 = undefined;
-        std.mem.writeInt(u16, &be, @intCast(content.len), .big);
-        try out.appendSlice(alloc, &be);
-    }
-    try out.appendSlice(alloc, content);
-    return out.toOwnedSlice(alloc);
+    return testkit.der.tlv(alloc, tag, &.{content});
 }
 
 /// `SEQUENCE { SEQUENCE { OID <oid>, [tag] <loc> } }` — the AIA extnValue

@@ -216,62 +216,31 @@ test "ensureUnusedCapacityWiped / toOwnedSliceWiped: contents survive, capacity 
     try testing.expectEqual(@as(usize, 0), none.len);
 }
 
-/// Counts frees of blocks that still hold `marker`; `can_resize` says whether
-/// `resize` (an in-place shrink) succeeds. Never remaps, so a move shows up as
-/// alloc + free. Meaningful in ReleaseFast only: a safe build's `free`
-/// poisons the block itself, hiding a missing wipe.
-pub const ScrubAlloc = struct {
-    marker: []const u8,
-    can_resize: bool,
-    dirty_frees: usize = 0,
-    /// The nth `alloc` call (1-based) fails; 0 = never.
-    fail_alloc_at: usize = 0,
-    allocs: usize = 0,
-
-    pub fn allocator(w: *ScrubAlloc) std.mem.Allocator {
-        return .{ .ptr = w, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const w: *ScrubAlloc = @ptrCast(@alignCast(ctx));
-        w.allocs += 1;
-        if (w.allocs == w.fail_alloc_at) return null;
-        return testing.allocator.rawAlloc(len, a, ra);
-    }
-    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
-        const w: *ScrubAlloc = @ptrCast(@alignCast(ctx));
-        if (!w.can_resize) return false;
-        return testing.allocator.rawResize(m, a, n, ra);
-    }
-    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
-        return null;
-    }
-    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
-        const w: *ScrubAlloc = @ptrCast(@alignCast(ctx));
-        if (std.mem.find(u8, m, w.marker) != null) w.dirty_frees += 1;
-        testing.allocator.rawFree(m, a, ra);
-    }
-};
+/// Counts frees of blocks that still hold the needle; `can_resize` says whether
+/// an in-place shrink succeeds. Meaningful in ReleaseFast only: a safe build's
+/// `free` poisons the block itself, hiding a missing wipe.
+pub const ScrubAlloc = @import("testkit").WipeSpy;
 
 test "ensureUnusedCapacityWiped: the block a growth frees holds no data" {
-    var w: ScrubAlloc = .{ .marker = "SECRET-MARKER-1", .can_resize = false };
+    var w: ScrubAlloc = .{ .child = testing.allocator, .needle = "SECRET-MARKER-1", .can_resize = false };
     const gpa = w.allocator();
     var list: std.ArrayList(u8) = .empty;
     defer list.deinit(gpa);
-    try appendSliceWiped(gpa, &list, w.marker);
+    try appendSliceWiped(gpa, &list, w.needle.?);
     try ensureUnusedCapacityWiped(gpa, &list, 4096); // moves
-    try testing.expectEqualStrings(w.marker, list.items);
+    try testing.expectEqualStrings(w.needle.?, list.items);
     try testing.expectEqual(@as(usize, 0), w.dirty_frees);
 }
 
 test "toOwnedSliceWiped: a shrink that moves frees a clean block" {
-    var w: ScrubAlloc = .{ .marker = "SECRET-MARKER-2", .can_resize = false };
+    var w: ScrubAlloc = .{ .child = testing.allocator, .needle = "SECRET-MARKER-2", .can_resize = false };
     const gpa = w.allocator();
     var list: std.ArrayList(u8) = .empty;
     errdefer list.deinit(gpa);
-    try appendSliceWiped(gpa, &list, w.marker);
+    try appendSliceWiped(gpa, &list, w.needle.?);
     const owned = try toOwnedSliceWiped(gpa, &list);
     defer gpa.free(owned);
-    try testing.expectEqualStrings(w.marker, owned);
+    try testing.expectEqualStrings(w.needle.?, owned);
     try testing.expectEqual(@as(usize, 0), w.dirty_frees);
 }
 
@@ -294,10 +263,10 @@ test "toOwnedSliceWiped: an empty result still zeroes the block it gives back" {
     // `Allocator.resize(block, 0)` frees the block: the shrink to nothing must
     // not be left to it.
     for ([_]bool{ false, true }) |can_resize| {
-        var w: ScrubAlloc = .{ .marker = "SECRET-MARKER-4", .can_resize = can_resize };
+        var w: ScrubAlloc = .{ .child = testing.allocator, .needle = "SECRET-MARKER-4", .can_resize = can_resize };
         const gpa = w.allocator();
         var list: std.ArrayList(u8) = .empty;
-        try appendSliceWiped(gpa, &list, w.marker);
+        try appendSliceWiped(gpa, &list, w.needle.?);
         list.shrinkRetainingCapacity(0); // the block still holds the marker
         const owned = try toOwnedSliceWiped(gpa, &list);
         try testing.expectEqual(@as(usize, 0), owned.len);

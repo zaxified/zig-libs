@@ -1625,36 +1625,7 @@ fn resolveEnv(s: []const u8, env: Environment, diag: ?*Diagnostic) Error!Resolve
 }
 
 /// An allocator that notes whether a buffer still holding `needle` is given back.
-const WipeSpy = struct {
-    backing: std.mem.Allocator,
-    needle: []const u8,
-    found: bool = false,
-
-    fn allocator(s: *WipeSpy) std.mem.Allocator {
-        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const s: *WipeSpy = @ptrCast(@alignCast(ctx));
-        return s.backing.rawAlloc(len, a, ra);
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
-        const s: *WipeSpy = @ptrCast(@alignCast(ctx));
-        return s.backing.rawResize(memory, a, new_len, ra);
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-        const s: *WipeSpy = @ptrCast(@alignCast(ctx));
-        return s.backing.rawRemap(memory, a, new_len, ra);
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ra: usize) void {
-        const s: *WipeSpy = @ptrCast(@alignCast(ctx));
-        if (std.mem.indexOf(u8, memory, s.needle) != null) s.found = true;
-        s.backing.rawFree(memory, a, ra);
-    }
-};
+const WipeSpy = @import("testkit").WipeSpy;
 
 test "homeDir: HOME when set and non-empty, else the password database's home" {
     const empty: Scripted = .{ .vars = &.{.{ "HOME", "" }} };
@@ -1679,20 +1650,20 @@ test "the password file's bytes and the copy kept for the host are wiped before 
         .infos = &.{.{ "/home/t/.pgpass", .{ .regular = true, .mode = 0o600 } }},
     };
     // A suffix: the stale prefixes a growing list leaves behind cannot hold it.
-    var spy: WipeSpy = .{ .backing = testing.allocator, .needle = secret[6..] };
+    var spy: WipeSpy = .{ .child = testing.allocator, .needle = secret[6..] };
     // The control: the spy does see an unwiped buffer. (`Allocator.free` would
     // poison it first; an arena gives its blocks back through `rawFree`.)
     const probe = try spy.allocator().alloc(u8, secret.len);
     @memcpy(probe, secret);
     spy.allocator().rawFree(probe, .of(u8), @returnAddress());
-    try testing.expect(spy.found);
-    spy.found = false;
+    try testing.expect(spy.dirty_frees > 0);
+    spy.dirty_frees = 0;
     var p = try conninfo.parse(testing.allocator, "host=localhost");
     defer p.deinit();
     var r = try resolve(spy.allocator(), &p, sc.environment("osuser"), null);
     try testing.expectEqualStrings(secret, r.password(0));
     r.deinit();
-    try testing.expect(!spy.found);
+    try testing.expectEqual(@as(usize, 0), spy.dirty_frees);
 }
 
 test "the service search ends at the first file that has the group; PGSYSCONFDIR, else the compiled directory" {

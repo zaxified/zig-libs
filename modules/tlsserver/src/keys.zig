@@ -584,16 +584,7 @@ fn vectorDer(buf: []u8, pem_text: []const u8) ![]u8 {
 
 /// `tag len content` with a one- or two-octet DER length.
 fn tlv(out: []u8, tag: u8, content: []const u8) []u8 {
-    out[0] = tag;
-    if (content.len < 0x80) {
-        out[1] = @intCast(content.len);
-        @memcpy(out[2..][0..content.len], content);
-        return out[0 .. 2 + content.len];
-    }
-    out[1] = 0x81;
-    out[2] = @intCast(content.len);
-    @memcpy(out[3..][0..content.len], content);
-    return out[0 .. 3 + content.len];
+    return @import("testkit").der.tlvInto(out, tag, &.{content});
 }
 
 fn pkcs8Pem(out: []u8, der: []const u8) ![]u8 {
@@ -721,33 +712,7 @@ fn optimizedOnly() !void {
 
 /// Passes through to `child`; on every `free` of a block of `watch_len` bytes it records
 /// whether the bytes were all zero (a secret must be wiped BEFORE it is freed).
-const Spy = struct {
-    child: std.mem.Allocator,
-    watch_len: usize,
-    zero_frees: usize = 0,
-    dirty_frees: usize = 0,
-
-    fn allocator(s: *Spy) std.mem.Allocator {
-        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const s: *Spy = @ptrCast(@alignCast(ctx));
-        return s.child.rawAlloc(len, alignment, ra);
-    }
-    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
-        return false;
-    }
-    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
-        return null;
-    }
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        const s: *Spy = @ptrCast(@alignCast(ctx));
-        if (memory.len == s.watch_len) {
-            if (std.mem.allEqual(u8, memory, 0)) s.zero_frees += 1 else s.dirty_frees += 1;
-        }
-        s.child.rawFree(memory, alignment, ra);
-    }
-};
+const Spy = @import("testkit").WipeSpy;
 
 fn heapKeySize(kind: key_vectors.Kind) ?usize {
     return switch (kind) {

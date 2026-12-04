@@ -10,6 +10,7 @@ const x509 = @import("x509.zig");
 
 const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const Allocator = std.mem.Allocator;
+const testkit = @import("testkit");
 
 const oid_ecdsa_sha256 = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02 };
 const oid_ec_public_key = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 };
@@ -21,19 +22,7 @@ const Der = struct {
     a: Allocator,
 
     fn tlv(d: Der, tag: u8, parts: []const []const u8) ![]u8 {
-        var n: usize = 0;
-        for (parts) |p| n += p.len;
-        var out: std.ArrayList(u8) = .empty;
-        try out.append(d.a, tag);
-        if (n < 0x80) {
-            try out.append(d.a, @intCast(n));
-        } else if (n < 0x100) {
-            try out.appendSlice(d.a, &.{ 0x81, @intCast(n) });
-        } else {
-            try out.appendSlice(d.a, &.{ 0x82, @intCast(n >> 8), @truncate(n) });
-        }
-        for (parts) |p| try out.appendSlice(d.a, p);
-        return out.items;
+        return testkit.der.tlv(d.a, tag, parts);
     }
 
     fn seq(d: Der, parts: []const []const u8) ![]u8 {

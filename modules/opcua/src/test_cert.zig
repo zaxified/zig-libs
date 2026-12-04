@@ -17,21 +17,10 @@ pub fn withModulusBits(buf: []u8, bits: usize) []const u8 {
     // Build backwards: SPKI pieces are small enough for fixed 2-byte lengths.
     const Der = struct {
         fn put(b: []u8, p: *usize, tag: u8, body_len: usize) void {
-            if (body_len < 128) {
-                p.* -= 1;
-                b[p.*] = @intCast(body_len);
-            } else if (body_len < 256) {
-                p.* -= 2;
-                b[p.*] = 0x81;
-                b[p.* + 1] = @intCast(body_len);
-            } else {
-                p.* -= 3;
-                b[p.*] = 0x82;
-                b[p.* + 1] = @intCast(body_len >> 8);
-                b[p.* + 2] = @intCast(body_len & 0xff);
-            }
-            p.* -= 1;
-            b[p.*] = tag;
+            var hdr: [5]u8 = undefined;
+            const h = @import("testkit").der.writeHeader(&hdr, tag, body_len);
+            p.* -= h;
+            @memcpy(b[p.*..][0..h], hdr[0..h]);
         }
     };
     const end = pos;

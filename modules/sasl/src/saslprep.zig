@@ -252,32 +252,7 @@ test "the prepared string is at most 1 MiB: exactly 1 MiB is taken, one more cha
 
 /// An allocator that, at every free, looks for `needle` in the bytes being
 /// freed: a copy of the password left there is a copy not wiped.
-const NeedleCheck = struct {
-    inner: Allocator,
-    needle: []const u8,
-    found: usize = 0,
-
-    fn allocator(n: *NeedleCheck) Allocator {
-        return .{ .ptr = n, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = freeFn } };
-    }
-    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const n: *NeedleCheck = @ptrCast(@alignCast(ctx));
-        return n.inner.rawAlloc(len, al, ra);
-    }
-    fn resize(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, new_len: usize, ra: usize) bool {
-        const n: *NeedleCheck = @ptrCast(@alignCast(ctx));
-        return n.inner.rawResize(m, al, new_len, ra);
-    }
-    fn remap(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-        const n: *NeedleCheck = @ptrCast(@alignCast(ctx));
-        return n.inner.rawRemap(m, al, new_len, ra);
-    }
-    fn freeFn(ctx: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
-        const n: *NeedleCheck = @ptrCast(@alignCast(ctx));
-        if (std.mem.indexOf(u8, m, n.needle) != null) n.found += 1;
-        n.inner.rawFree(m, al, ra);
-    }
-};
+const NeedleCheck = @import("testkit").WipeSpy;
 
 test "no copy of the password is freed unwiped: the result, the mapped string, a refused result" {
     const needle = "SECRET-9z";
@@ -288,7 +263,7 @@ test "no copy of the password is freed unwiped: the result, the mapped string, a
         // Refused after normalization (a control character): `out` is freed.
         .{ .s = "\u{00dc}n\u{00ef}code-SECRET-9z\x07", .profile = .stored, .ok = false },
     }) |case| {
-        var nc: NeedleCheck = .{ .inner = testing.allocator, .needle = needle };
+        var nc: NeedleCheck = .{ .child = testing.allocator, .needle = needle };
         const a = nc.allocator();
         if (prepare(a, case.s, case.profile)) |got| {
             try testing.expect(case.ok);
@@ -298,6 +273,6 @@ test "no copy of the password is freed unwiped: the result, the mapped string, a
             try testing.expect(!case.ok);
             try testing.expectEqual(error.Prohibited, e);
         }
-        try testing.expectEqual(@as(usize, 0), nc.found);
+        try testing.expectEqual(@as(usize, 0), nc.dirty_frees);
     }
 }
