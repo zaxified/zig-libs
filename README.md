@@ -513,7 +513,7 @@ Every one of the 278 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | Module | [Grade](#module-grades) | What it does | Platform | Deps |
 |---|:-:|---|---|---|
 | [`aesgcm`](modules/aesgcm/README.md) *(crypto)* | 2 (S,E,P) | AES-GCM (AES-128/192/256; any nonce length, SP 800-38D tag lengths) — stateful context caching the key schedule and GHASH powers, x86-64 AES-NI+PCLMULQDQ stitched one-pass kernel picked at run time, std fallback; std-shaped stateless API. | any (x86-64 AES-NI/PCLMULQDQ asm, run-time detected + std fallback) | aes192 |
-| [`asn1ber`](modules/asn1ber/README.md) *(format)* | 3 (S,E,A) | X.690 BER/DER tag-length-value headers: a reader with a strictness policy (DER, definite-length BER, full BER with high tags and bounded indefinite lengths) and a minimal-form header writer; no allocation, no panic on any input | any | — |
+| [`asn1ber`](modules/asn1ber/README.md) *(format)* | 3 (S,E) | X.690 BER/DER tag-length-value headers: a reader with a strictness policy (DER, definite-length BER, full BER with high tags and bounded indefinite lengths) and a minimal-form header writer; no allocation, no panic on any input | any | — |
 | [`http`](modules/http/README.md) *(web)* | 2 (A) | HTTP/1.1 client **and** server, hardened for direct exposure (slowloris caps, gzip, multipart, Range, negotiation); also speaks HTTP/2 (h2c/h2 client+server). Not `std.http`. | any | netaddr, datefmt, tlsclient, crc32, b64ct, proxyproto, tlsserver, deadline |
 | [`kvtree`](modules/kvtree/README.md) *(storage)* | 1 | Ordered transactional KV store — copy-on-write B-tree (LMDB/BoltDB lineage), MVCC snapshots, crash-safe range scans. | any | kv, crc32 |
 | [`ramcache`](modules/ramcache/README.md) *(storage)* | 2 (S,P) | Bounded in-memory cache — W-TinyLFU admission/eviction, TTL, generation invalidation; sharded thread-safe wrapper. | any | — |
@@ -663,14 +663,14 @@ Every one of the 278 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | Module | [Grade](#module-grades) | What it does | Platform | Deps |
 |---|:-:|---|---|---|
 | [`aescbc`](modules/aescbc/README.md) *(web)* | 2 (S,E) | AES-CBC (NIST SP800-38A): one-shot, incremental, streaming with six paddings, ciphertext stealing CS1-3; zero-alloc; padding-oracle caveat — consumers own authenticate-before-unpad | any | — |
-| [`asn1ber`](modules/asn1ber/README.md) *(format)* | 3 (S,E,A) | X.690 BER/DER tag-length-value headers: a reader with a strictness policy (DER, definite-length BER, full BER with high tags and bounded indefinite lengths) and a minimal-form header writer; no allocation, no panic on any input | any | — |
+| [`asn1ber`](modules/asn1ber/README.md) *(format)* | 3 (S,E) | X.690 BER/DER tag-length-value headers: a reader with a strictness policy (DER, definite-length BER, full BER with high tags and bounded indefinite lengths) and a minimal-form header writer; no allocation, no panic on any input | any | — |
 | [`http`](modules/http/README.md) *(web)* | 2 (A) | HTTP/1.1 client **and** server, hardened for direct exposure (slowloris caps, gzip, multipart, Range, negotiation); also speaks HTTP/2 (h2c/h2 client+server). Not `std.http`. | any | netaddr, datefmt, tlsclient, crc32, b64ct, proxyproto, tlsserver, deadline |
 
 ### Serialization / formats
 
 | Module | [Grade](#module-grades) | What it does | Platform | Deps |
 |---|:-:|---|---|---|
-| [`asn1ber`](modules/asn1ber/README.md) | 3 (S,E,A) | X.690 BER/DER tag-length-value headers: a reader with a strictness policy (DER, definite-length BER, full BER with high tags and bounded indefinite lengths) and a minimal-form header writer; no allocation, no panic on any input | any | — |
+| [`asn1ber`](modules/asn1ber/README.md) | 3 (S,E) | X.690 BER/DER tag-length-value headers: a reader with a strictness policy (DER, definite-length BER, full BER with high tags and bounded indefinite lengths) and a minimal-form header writer; no allocation, no panic on any input | any | — |
 | [`base32`](modules/base32/README.md) | 3 (S,H,P) | Base32 codec (RFC 4648 §6 + base32hex §7) — strict by default (canonical trailing bits, exact padding), opt-in lenient decode (optional padding, lowercase, whitespace); the encoding of TOTP secrets. | any | — |
 | [`blobmsg`](modules/blobmsg/README.md) | 2 (S,E,P) | OpenWRT ubus client + blob/blobmsg wire codec. | **linux** (codec itself: any) | — |
 | [`bzip2`](modules/bzip2/README.md) | 2 (S,P) | bzip2 (.bz2 and ZIP method 12): byte-exact libbzip2 1.0.8 compressor (levels 1-9) and a streaming CRC-checked decompressor with a bomb cap | any | — |

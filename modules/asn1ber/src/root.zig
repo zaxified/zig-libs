@@ -119,7 +119,8 @@ pub const Rules = struct {
     /// therefore always refused.
     max_length_octets: u8 = @sizeOf(usize),
     /// `.ber` only: nesting levels `readTlv` may descend through indefinite
-    /// lengths (each element read costs one level; see `readTlvBudget`).
+    /// lengths (each indefinite level costs one; a definite element only needs
+    /// a budget of at least 1; see `readTlvBudget`).
     max_depth: u8 = 24,
 };
 
@@ -242,7 +243,9 @@ pub const Tlv = struct {
     indefinite: bool = false,
 
     /// The first identifier octet — the whole identifier for a low-number tag,
-    /// the only kind `.der` and `.ber_definite` read.
+    /// the only kind `.der` and `.ber_definite` read. Under `.ber` a high-tag
+    /// element shares its first octet (`0x1f | class | constructed`) with every
+    /// other high tag of that class: compare `tag`, not this octet.
     pub fn identifier(self: Tlv) u8 {
         return self.raw[0];
     }
