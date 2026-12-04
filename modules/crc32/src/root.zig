@@ -636,8 +636,17 @@ test "run-time detection agrees with the kernel's CPU flags" {
         .aarch64 => .{ "Features", "crc32" },
         else => return error.SkipZigTest,
     };
-    const text = std.Io.Dir.cwd().readFileAlloc(testing.io, "/proc/cpuinfo", testing.allocator, .limited(4 << 20)) catch return error.SkipZigTest;
-    defer testing.allocator.free(text);
+    // Raw read: a procfs file reports size 0, and `readFileAlloc` then returned
+    // an empty buffer, so this test skipped on every host; the first CPU's
+    // flags line sits in the first 16 KiB.
+    const opened = std.os.linux.open("/proc/cpuinfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (std.os.linux.errno(opened) != .SUCCESS) return error.SkipZigTest;
+    const fd: i32 = @intCast(opened);
+    defer _ = std.os.linux.close(fd);
+    var buf: [16384]u8 = undefined;
+    const got = std.os.linux.read(fd, &buf, buf.len);
+    if (std.os.linux.errno(got) != .SUCCESS or got == 0) return error.SkipZigTest;
+    const text = buf[0..got];
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         if (!std.mem.startsWith(u8, line, key)) continue;
