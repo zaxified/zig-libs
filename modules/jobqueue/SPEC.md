@@ -229,6 +229,8 @@ deterministic.
   whole-module mutation run and the delta runs after it.
 - **Dependents:** `writebehind` builds on this module; run its modtest after a change here.
 
+**Kept copy (duplicate-code #26):** `computeBackoff` stays beside `resilience.Retry.nextDelay`: it works in nanoseconds (tests and SimStorage runs use sub-millisecond bases) where `Retry` is millisecond-granular, and its full-jitter draw is `uintAtMost(0..capped)` while `Retry` scales 64 random bits, so sharing would change the delay values.
+
 ## Backlog / deferred
 
 None open.
