@@ -636,7 +636,7 @@ const Server = struct {
     }
 
     fn kill(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, id: []const u8) void {
-        if (run(gpa, io, env, &.{ "podman", "rm", "-f", "-t", "0", id })) |o| gpa.free(o) else |_| {
+        if (run(gpa, io, env, &.{ "podman", "rm", "-f", "-v", "-t", "0", id })) |o| gpa.free(o) else |_| {
             std.debug.print("interop-pg: could not remove container {s}\n", .{id});
         }
     }

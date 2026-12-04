@@ -72,7 +72,7 @@ class Broker:
         raise RuntimeError("mosquitto not ready")
 
     def stop(self):
-        subprocess.run(["podman", "rm", "-f", "-t", "0", self.id], capture_output=True)
+        subprocess.run(["podman", "rm", "-f", "-v", "-t", "0", self.id], capture_output=True)
 
 
 def varint(n):

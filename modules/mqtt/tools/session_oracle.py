@@ -94,7 +94,7 @@ class Broker:
 
     def stop(self):
         if self.id:
-            subprocess.run(["podman", "rm", "-f", "-t", "0", self.id], capture_output=True)
+            subprocess.run(["podman", "rm", "-f", "-v", "-t", "0", self.id], capture_output=True)
         if self.proc:
             self.proc.kill()
             self.proc.wait()

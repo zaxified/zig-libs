@@ -1236,7 +1236,7 @@ fn writeFile(io: std.Io, path: []const u8, data: []const u8) !void {
 }
 
 fn kill(gpa: Alloc, io: std.Io, env: *const std.process.Environ.Map, id: []const u8) void {
-    if (run(gpa, io, env, &.{ "podman", "rm", "-f", "-t", "0", id })) |o| gpa.free(o) else |_| {
+    if (run(gpa, io, env, &.{ "podman", "rm", "-f", "-v", "-t", "0", id })) |o| gpa.free(o) else |_| {
         std.debug.print("interop-ldap: could not remove container {s}\n", .{id});
     }
 }

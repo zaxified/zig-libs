@@ -266,7 +266,7 @@ pub fn main(init: std.process.Init) !u8 {
         image,    "-c",                                      start,
     });
     const id = std.mem.trim(u8, raw_id, " \n");
-    defer _ = run(arena, io, &.{ "podman", "rm", "-f", "-t", "0", id }) catch {};
+    defer _ = run(arena, io, &.{ "podman", "rm", "-f", "-v", "-t", "0", id }) catch {};
 
     const ci = try arena.print("host=127.0.0.1 port={d} user=postgres password={s} dbname=postgres sslmode=disable gssencmode=disable", .{ port, work.scram_password });
     const ci_tls = try arena.print("host=localhost hostaddr=127.0.0.1 port={d} user=postgres password={s} dbname=postgres sslmode=verify-full sslrootcert={{R}}/ca.pem gssencmode=disable", .{ port, work.scram_password });

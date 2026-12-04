@@ -357,7 +357,7 @@ fn freePort() !u16 {
 fn removeContainer() void {
     const n = container_id_len.load(.acquire);
     if (n == 0) return;
-    const r = std.process.run(std.heap.page_allocator, io_g, .{ .argv = &.{ "podman", "rm", "-f", "-t", "0", container_id_buf[0..n] } }) catch return;
+    const r = std.process.run(std.heap.page_allocator, io_g, .{ .argv = &.{ "podman", "rm", "-f", "-v", "-t", "0", container_id_buf[0..n] } }) catch return;
     _ = r;
     container_id_len.store(0, .release);
 }

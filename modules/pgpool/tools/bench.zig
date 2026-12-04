@@ -175,7 +175,7 @@ pub fn main(init: std.process.Init) !u8 {
         "-c", "listen_addresses=127.0.0.1",      "-c",  "fsync=off", "-c", "synchronous_commit=off",
     } }));
     const id = std.mem.trim(u8, raw_id, " \n");
-    defer _ = run(arena, io, &.{ "podman", "rm", "-f", "-t", "0", id }) catch {};
+    defer _ = run(arena, io, &.{ "podman", "rm", "-f", "-v", "-t", "0", id }) catch {};
 
     const ci = try arena.print("host=127.0.0.1 port={d} user=postgres dbname=postgres sslmode=disable gssencmode=disable", .{port});
     // pgx takes a parameter it does not know as a server setting: no

@@ -122,7 +122,7 @@ fn watchdog(io: std.Io) void {
     if (n != 0) {
         // Bounded: a hung podman must not hold the exit either.
         if (std.process.run(std.heap.page_allocator, io, .{
-            .argv = &.{ "podman", "rm", "-f", "-t", "0", live_id_buf[0..n] },
+            .argv = &.{ "podman", "rm", "-f", "-v", "-t", "0", live_id_buf[0..n] },
             .timeout = .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } },
         })) |r| {
             std.heap.page_allocator.free(r.stdout);
@@ -343,7 +343,7 @@ const Mosquitto = struct {
     /// would leave the removal to conmon, which `hw run` reaps with the job.
     fn kill(gpa: std.mem.Allocator, io: std.Io, id: []const u8) void {
         live_id_len.store(0, .release);
-        const r = std.process.run(gpa, io, .{ .argv = &.{ "podman", "rm", "-f", "-t", "0", id }, .timeout = peer_timeout }) catch return;
+        const r = std.process.run(gpa, io, .{ .argv = &.{ "podman", "rm", "-f", "-v", "-t", "0", id }, .timeout = peer_timeout }) catch return;
         gpa.free(r.stdout);
         gpa.free(r.stderr);
     }

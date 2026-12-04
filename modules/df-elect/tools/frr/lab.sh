@@ -122,7 +122,7 @@ up() {
   podman network exists $NET || podman network create --subnet $SUBNET $NET >/dev/null
   for n in $(seq 1 $NPE); do
     write_conf "$n" "${prefs[$((n-1))]}"
-    podman rm -f "$(cname "$n")" >/dev/null 2>&1 || true
+    podman rm -f -v "$(cname "$n")" >/dev/null 2>&1 || true
     podman run -d --name "$(cname "$n")" --hostname "pe$n" --network $NET --ip "$(cip "$n")" \
       --memory 256m --cap-add NET_ADMIN,SYS_ADMIN,NET_RAW -v "$WORK/pe$n:/etc/frr" "$IMAGE" >/dev/null
   done
@@ -144,7 +144,7 @@ wait_bgp() {
 
 down() {
   local n
-  for n in $(seq 1 $NPE); do podman rm -f -t0 "$(cname "$n")" >/dev/null 2>&1 || true; done
+  for n in $(seq 1 $NPE); do podman rm -f -v -t0 "$(cname "$n")" >/dev/null 2>&1 || true; done
   podman network exists $NET && podman network rm -f $NET >/dev/null 2>&1 || true
   # work dir is bind-mounted with container-root ownership mapping to the user: plain rm works
   rm -f "$WORK"/pe*/* 2>/dev/null || true
