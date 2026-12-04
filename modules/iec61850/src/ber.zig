@@ -26,6 +26,32 @@
 //! it is why nothing in this module allocates.
 
 const std = @import("std");
+const asn1ber = @import("asn1ber");
+
+/// Full BER: high tag numbers, any definite length form, indefinite lengths
+/// on constructed elements. The depth budget is passed per call.
+const rules: asn1ber.Rules = .{ .policy = .ber, .max_length_octets = @sizeOf(usize), .max_depth = default_max_depth };
+
+/// `asn1ber`'s errors in this module's vocabulary (the same verdict for every
+/// input as the decoder this replaced).
+fn mapError(err: asn1ber.Error) Error {
+    return switch (err) {
+        error.Truncated => error.Truncated,
+        error.InvalidTag, error.HighTagNumber => error.BadTag,
+        error.IndefiniteLength, error.IndefinitePrimitive, error.LengthTooLong, error.NonMinimalLength => error.BadLength,
+        error.Overrun => error.Overrun,
+        error.MissingEoc => error.MissingEoc,
+        error.TooDeep => error.TooDeep,
+    };
+}
+
+fn fromAsn1(t: asn1ber.Tag) Tag {
+    return .{ .class = t.class, .constructed = t.constructed, .number = t.number };
+}
+
+fn toAsn1(t: Tag) asn1ber.Tag {
+    return .{ .class = t.class, .constructed = t.constructed, .number = t.number };
+}
 
 pub const Error = error{
     /// Ran out of octets mid-element.
@@ -65,12 +91,7 @@ pub const default_max_depth: u8 = 24;
 
 // ── tags ────────────────────────────────────────────────────────────────────
 
-pub const Class = enum(u2) {
-    universal = 0,
-    application = 1,
-    context = 2,
-    private = 3,
-};
+pub const Class = asn1ber.Class;
 
 /// Universal tag numbers this module cares about.
 pub const Universal = struct {
@@ -129,71 +150,20 @@ pub const Tag = struct {
 
     /// Octets the identifier occupies on the wire.
     pub fn encodedLen(self: Tag) usize {
-        if (self.number < 31) return 1;
-        var n: usize = 1;
-        var v = self.number;
-        while (v != 0) : (v >>= 7) n += 1;
-        return n;
+        return toAsn1(self).encodedLen();
     }
 };
 
 /// Decodes an identifier field. Returns the tag and how many octets it took.
+/// A long-form number must fit `u32`, take at most five octets, not start
+/// with the non-minimal group `0x80` and be 31 or more.
 pub fn decodeTag(bytes: []const u8) Error!struct { tag: Tag, len: usize } {
-    if (bytes.len < 1) return error.Truncated;
-    const first = bytes[0];
-    const class: Class = @fromBackingInt(@intCast(@as(u2, @truncate(first >> 6))));
-    const constructed = (first & 0x20) != 0;
-    const low: u32 = first & 0x1F;
-    if (low != 0x1F) {
-        return .{ .tag = .{ .class = class, .constructed = constructed, .number = low }, .len = 1 };
-    }
-    // Long form: base-128, high bit = continuation.
-    var number: u32 = 0;
-    var i: usize = 1;
-    while (true) : (i += 1) {
-        if (i >= bytes.len) return error.Truncated;
-        // More than five continuation octets cannot fit a u32; and a leading
-        // 0x80 is the non-minimal form X.690 §8.1.2.4.2 forbids.
-        if (i == 1 and bytes[i] == 0x80) return error.BadTag;
-        if (i > 5) return error.BadTag;
-        const b = bytes[i];
-        const shifted = @mulWithOverflow(number, 128);
-        if (shifted[1] != 0) return error.BadTag;
-        const added = @addWithOverflow(shifted[0], @as(u32, b & 0x7F));
-        if (added[1] != 0) return error.BadTag;
-        number = added[0];
-        if (b & 0x80 == 0) break;
-    }
-    // A long-form tag must not encode a number the short form could carry.
-    if (number < 31) return error.BadTag;
-    return .{ .tag = .{ .class = class, .constructed = constructed, .number = number }, .len = i + 1 };
+    const t = asn1ber.readTag(rules, bytes) catch |err| return mapError(err);
+    return .{ .tag = fromAsn1(t.tag), .len = t.len };
 }
 
 pub fn encodeTag(tag: Tag, out: []u8) Error!usize {
-    const first: u8 = (@as(u8, @backingInt(tag.class)) << 6) | (if (tag.constructed) @as(u8, 0x20) else 0);
-    if (tag.number < 31) {
-        if (out.len < 1) return error.BufferTooSmall;
-        out[0] = first | @as(u8, @intCast(tag.number));
-        return 1;
-    }
-    var tmp: [5]u8 = undefined;
-    var n: usize = 0;
-    var v = tag.number;
-    while (true) {
-        tmp[n] = @intCast(v & 0x7F);
-        n += 1;
-        v >>= 7;
-        if (v == 0) break;
-    }
-    if (out.len < n + 1) return error.BufferTooSmall;
-    out[0] = first | 0x1F;
-    // tmp holds least-significant group first; the wire wants the opposite.
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        const g = tmp[n - 1 - i];
-        out[1 + i] = if (i + 1 == n) g else g | 0x80;
-    }
-    return n + 1;
+    return toAsn1(tag).encode(out) catch error.BufferTooSmall;
 }
 
 // ── lengths ─────────────────────────────────────────────────────────────────
@@ -203,43 +173,23 @@ pub const Length = union(enum) {
     indefinite,
 };
 
+/// Any definite form up to `@sizeOf(usize)` octets (non-minimal accepted),
+/// or the indefinite form; `0xFF` (reserved) is `BadLength`.
 pub fn decodeLength(bytes: []const u8) Error!struct { length: Length, len: usize } {
-    if (bytes.len < 1) return error.Truncated;
-    const first = bytes[0];
-    if (first < 0x80) return .{ .length = .{ .definite = first }, .len = 1 };
-    if (first == 0x80) return .{ .length = .indefinite, .len = 1 };
-    if (first == 0xFF) return error.BadLength; // reserved by X.690 §8.1.3.5(c)
-    const count: usize = first & 0x7F;
-    if (count > @sizeOf(usize)) return error.BadLength;
-    if (bytes.len < 1 + count) return error.Truncated;
-    var v: usize = 0;
-    for (bytes[1 .. 1 + count]) |b| v = (v << 8) | b;
-    return .{ .length = .{ .definite = v }, .len = 1 + count };
+    const l = asn1ber.readLength(rules, bytes) catch |err| return mapError(err);
+    return .{ .length = switch (l.length) {
+        .definite => |n| .{ .definite = n },
+        .indefinite => .indefinite,
+    }, .len = l.len };
 }
 
 /// Octets a definite length occupies.
 pub fn lengthLen(v: usize) usize {
-    if (v < 0x80) return 1;
-    var n: usize = 0;
-    var x = v;
-    while (x != 0) : (x >>= 8) n += 1;
-    return n + 1;
+    return asn1ber.lengthSize(v);
 }
 
 pub fn encodeLength(v: usize, out: []u8) Error!usize {
-    const n = lengthLen(v);
-    if (out.len < n) return error.BufferTooSmall;
-    if (n == 1) {
-        out[0] = @intCast(v);
-        return 1;
-    }
-    out[0] = 0x80 | @as(u8, @intCast(n - 1));
-    var i: usize = 1;
-    while (i < n) : (i += 1) {
-        const shift: std.math.Log2Int(usize) = @intCast((n - 1 - i) * 8);
-        out[i] = @truncate(v >> shift);
-    }
-    return n;
+    return asn1ber.encodeLength(out, v) catch error.BufferTooSmall;
 }
 
 // ── elements ────────────────────────────────────────────────────────────────
@@ -267,51 +217,20 @@ pub fn decode(bytes: []const u8) Error!Element {
     return decodeDepth(bytes, default_max_depth);
 }
 
+/// `decode` with an explicit depth budget: 0 is `TooDeep` before anything is
+/// read, and each indefinite-length level spends one (X.690 §8.1.3.6: only a
+/// constructed element may be indefinite; its end-of-contents is found by
+/// walking the nested elements, which is where a hostile stream tries to
+/// recurse forever).
 pub fn decodeDepth(bytes: []const u8, budget: u8) Error!Element {
-    if (budget == 0) return error.TooDeep;
-    const t = try decodeTag(bytes);
-    const l = try decodeLength(bytes[t.len..]);
-    const head = t.len + l.len;
-    switch (l.length) {
-        .definite => |n| {
-            if (bytes.len - head < n) return error.Overrun;
-            return .{
-                .tag = t.tag,
-                .content = bytes[head..][0..n],
-                .raw = bytes[0 .. head + n],
-                .total_len = head + n,
-            };
-        },
-        .indefinite => {
-            // X.690 §8.1.3.6: only a constructed element may be indefinite.
-            if (!t.tag.constructed) return error.BadLength;
-            const span = try scanToEoc(bytes[head..], budget - 1);
-            return .{
-                .tag = t.tag,
-                .content = bytes[head..][0..span],
-                .raw = bytes[0 .. head + span + 2],
-                .total_len = head + span + 2,
-                .indefinite = true,
-            };
-        },
-    }
-}
-
-/// Walks nested elements until the end-of-contents marker, returning how many
-/// octets of content preceded it. This is where a hostile stream tries to
-/// recurse forever, so the budget is checked before every descent.
-fn scanToEoc(bytes: []const u8, budget: u8) Error!usize {
-    if (budget == 0) return error.TooDeep;
-    var off: usize = 0;
-    while (true) {
-        if (bytes.len - off < 2) return error.MissingEoc;
-        if (bytes[off] == 0x00 and bytes[off + 1] == 0x00) return off;
-        const e = try decodeDepth(bytes[off..], budget);
-        // A zero-length step would spin forever; decodeDepth cannot produce
-        // one (a header is at least two octets), but assert the invariant.
-        if (e.total_len == 0) return error.BadLength;
-        off += e.total_len;
-    }
+    const e = asn1ber.readTlvBudget(rules, bytes, budget) catch |err| return mapError(err);
+    return .{
+        .tag = fromAsn1(e.tag),
+        .content = e.content,
+        .raw = e.raw,
+        .total_len = e.raw.len,
+        .indefinite = e.indefinite,
+    };
 }
 
 /// Iterates the elements inside a constructed element's content.

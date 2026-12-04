@@ -296,7 +296,7 @@ pub const module_list = [_]Module{
     .{ .name = "pgrepl", .libs = &.{"net"}, .deps = &.{ "pg", "pgtypes" }, .test_deps = &.{"testkit"} }, // PostgreSQL streaming replication over pg: slots, START_REPLICATION, TIMELINE_HISTORY, BASE_BACKUP, the stream messages, pgoutput decoding; pgtypes: typed column values
     .{ .name = "pgpool", .libs = &.{"net"}, .deps = &.{"pg"}, .test_deps = &.{"testkit"} }, // PostgreSQL connection pool over pg (in development on branch `pgpool`); pg: the connections pooled
     .{ .name = "imap", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .live = true },
-    .{ .name = "iec61850", .libs = &.{"net"}, .deps = &.{"xml"}, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "iec61850", .libs = &.{"net"}, .deps = &.{ "xml", "asn1ber" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "iec62351", .libs = &.{"net"}, .deps = &.{ "asn1ber", "x509", "rsa", "p256", "aesgcm" }, .test_deps = &.{ "testkit", "iec61850" } },
     .{ .name = "s7comm", .libs = &.{"net"}, .deps = &.{"datefmt"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "enip", .libs = &.{"net"}, .deps = &.{"netaddr"}, .test_deps = &.{"testkit"}, .loopback = true },
