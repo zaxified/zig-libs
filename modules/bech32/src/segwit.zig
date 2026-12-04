@@ -28,14 +28,53 @@ const ConvertError = error{
     InvalidPadding,
 };
 
-/// 8-bit witness-program bytes -> 5-bit bech32 data words, zero-padding the
-/// final incomplete group (BIP173 encode direction). `out` must be at least
-/// `(program.len * 8 + 4) / 5` long.
-fn programToQuintets(program: []const u8, out: []u5) usize {
+/// Failure of `quintetsToBytes`.
+pub const ConvertBitsError = error{
+    /// The bits left after the last full byte are not all zero, or (with
+    /// `Padding.minimal`) there are five or more of them.
+    InvalidPadding,
+    /// `out` is shorter than the result.
+    OutputTooSmall,
+};
+
+/// What `quintetsToBytes` does with the bits left after the last full byte
+/// (0..7 of them when the input has `quintets.len * 5 % 8` bits over).
+pub const Padding = enum {
+    /// Leftover bits must all be zero (BIP173 `convertbits(5, 8, pad=false)`
+    /// minus the "less than 5 bits" rule): for a field whose own length
+    /// signal need not be minimal (BOLT#11 tagged fields).
+    zero,
+    /// `zero` plus: fewer than 5 leftover bits (BIP173 "Decoding", for a
+    /// whole data part with no other length signal: segwit programs,
+    /// BOLT#12).
+    minimal,
+    /// Never fails on padding: the leftover bits become the high bits of one
+    /// more byte, zero-extended (BOLT#11's signed preimage).
+    extend,
+};
+
+/// Number of bytes `quintetsToBytes(quintets, _, padding)` writes for
+/// `n_quintets` input quintets (before any padding error).
+pub fn quintetsToBytesLen(n_quintets: usize, padding: Padding) usize {
+    const bits = n_quintets * 5;
+    return if (padding == .extend) (bits + 7) / 8 else bits / 8;
+}
+
+/// Number of quintets `bytesToQuintets` writes for `n_bytes` input bytes.
+pub fn bytesToQuintetsLen(n_bytes: usize) usize {
+    return (n_bytes * 8 + 4) / 5;
+}
+
+/// 8-bit bytes -> 5-bit bech32 data words, MSB first, zero-padding the final
+/// incomplete group (BIP173 encode direction). `out` must hold at least
+/// `bytesToQuintetsLen(bytes.len)` words; returns the number written.
+/// Asserts that length (a caller-sized buffer, never untrusted input).
+pub fn bytesToQuintets(bytes: []const u8, out: []u5) usize {
+    std.debug.assert(out.len >= bytesToQuintetsLen(bytes.len));
     var acc: u32 = 0;
     var bits: u5 = 0;
     var n: usize = 0;
-    for (program) |byte| {
+    for (bytes) |byte| {
         acc = ((acc << 8) | byte) & 0xfff;
         bits += 8;
         while (bits >= 5) {
@@ -52,10 +91,13 @@ fn programToQuintets(program: []const u8, out: []u5) usize {
     return n;
 }
 
-/// 5-bit bech32 data words -> witness-program bytes (BIP173 decode
-/// direction). Rejects non-canonical padding per the spec's MUST rules.
-/// `out` must be at least `max_decode_program_bytes` long (see doc comment).
-fn quintetsToProgram(quintets: []const u5, out: []u8) ConvertError!usize {
+/// 5-bit bech32 data words -> bytes, MSB first (BIP173 decode direction).
+/// `padding` says what happens to the leftover bits; `out` must hold
+/// `quintetsToBytesLen(quintets.len, padding)` bytes (else `OutputTooSmall`).
+/// Returns the number of bytes written.
+pub fn quintetsToBytes(quintets: []const u5, out: []u8, padding: Padding) ConvertBitsError!usize {
+    if (padding == .minimal and (quintets.len * 5) % 8 >= 5) return error.InvalidPadding;
+    if (out.len < quintetsToBytesLen(quintets.len, padding)) return error.OutputTooSmall;
     var acc: u32 = 0;
     var bits: u5 = 0;
     var n: usize = 0;
@@ -64,15 +106,40 @@ fn quintetsToProgram(quintets: []const u5, out: []u8) ConvertError!usize {
         bits += 5;
         while (bits >= 8) {
             bits -= 8;
-            std.debug.assert(n < out.len); // see max_decode_program_bytes
             out[n] = @intCast((acc >> bits) & 0xff);
             n += 1;
         }
     }
-    if (bits >= 5) return error.InvalidPadding;
-    const shift: u5 = 8 - bits;
-    if (((acc << shift) & 0xff) != 0) return error.InvalidPadding;
+    if (bits > 0) {
+        const shift: u5 = 8 - bits;
+        switch (padding) {
+            .extend => {
+                out[n] = @intCast((acc << shift) & 0xff);
+                n += 1;
+            },
+            .zero, .minimal => if (((acc << shift) & 0xff) != 0) return error.InvalidPadding,
+        }
+    }
     return n;
+}
+
+/// 8-bit witness-program bytes -> 5-bit bech32 data words, zero-padding the
+/// final incomplete group (BIP173 encode direction). `out` must be at least
+/// `(program.len * 8 + 4) / 5` long.
+fn programToQuintets(program: []const u8, out: []u5) usize {
+    return bytesToQuintets(program, out);
+}
+
+/// 5-bit bech32 data words -> witness-program bytes (BIP173 decode
+/// direction). Rejects non-canonical padding per the spec's MUST rules.
+/// `out` must be at least `max_decode_program_bytes` long (see doc comment).
+fn quintetsToProgram(quintets: []const u5, out: []u8) ConvertError!usize {
+    return quintetsToBytes(quintets, out, .minimal) catch |e| switch (e) {
+        error.InvalidPadding => error.InvalidPadding,
+        // `out` is `max_decode_program_bytes`, which the 90-character cap on
+        // the whole string never exceeds.
+        error.OutputTooSmall => unreachable,
+    };
 }
 
 pub const SegwitError = bech32.DecodeError || ConvertError || error{
@@ -161,6 +228,33 @@ test "programToQuintets/quintetsToProgram round-trip, all program lengths 2..40"
 
         try testing.expectEqualSlices(u8, program[0..len], back[0..nb]);
     }
+}
+
+test "quintetsToBytes: padding policies, lengths and the output bound" {
+    // 2 quintets = 10 bits = 1 byte + 2 leftover bits.
+    var out: [4]u8 = undefined;
+    try testing.expectEqual(@as(usize, 1), try quintetsToBytes(&.{ 0b11111, 0b11100 }, &out, .zero));
+    try testing.expectEqual(@as(u8, 0xff), out[0]);
+    try testing.expectError(error.InvalidPadding, quintetsToBytes(&.{ 0b11111, 0b11111 }, &out, .zero));
+    try testing.expectError(error.InvalidPadding, quintetsToBytes(&.{ 0b11111, 0b11111 }, &out, .minimal));
+    // .extend never rejects: the leftover bits are kept as the high bits of one more byte.
+    try testing.expectEqual(@as(usize, 2), try quintetsToBytes(&.{ 0b11111, 0b11111 }, &out, .extend));
+    try testing.expectEqual(@as(u8, 0xc0), out[1]);
+    // 5 quintets = 25 bits = 3 bytes + 1 bit; 8 quintets = 40 bits = 5 bytes exactly.
+    try testing.expectEqual(@as(usize, 3), quintetsToBytesLen(5, .zero));
+    try testing.expectEqual(@as(usize, 4), quintetsToBytesLen(5, .extend));
+    // .minimal also refuses a whole extra padding quintet (5 leftover bits: 1 quintet = 5 bits, 0 bytes).
+    try testing.expectError(error.InvalidPadding, quintetsToBytes(&.{0}, &out, .minimal));
+    try testing.expectEqual(@as(usize, 0), try quintetsToBytes(&.{0}, &out, .zero));
+    var tiny: [1]u8 = undefined;
+    try testing.expectError(error.OutputTooSmall, quintetsToBytes(&.{ 0, 0, 0, 0 }, &tiny, .zero));
+    // bytes -> quintets -> bytes
+    const bytes = [_]u8{ 0xde, 0xad, 0xbe, 0xef, 0x01 };
+    var q: [8]u5 = undefined;
+    try testing.expectEqual(bytesToQuintetsLen(bytes.len), bytesToQuintets(&bytes, &q));
+    var back: [5]u8 = undefined;
+    try testing.expectEqual(@as(usize, 5), try quintetsToBytes(&q, &back, .minimal));
+    try testing.expectEqualSlices(u8, &bytes, &back);
 }
 
 test "encodeSegwit v0 then decodeSegwit round-trips" {

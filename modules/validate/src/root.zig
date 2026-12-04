@@ -95,7 +95,7 @@ pub const meta = .{
     // all of http.Server's connection threads.
     .concurrency = .reentrant,
     .model_after = "pydantic v2 (error shape + codes) + JSON Schema 2020-12 (keyword semantics + format vocabulary) + go-playground/validator (middleware ergonomics)",
-    .deps = .{ "router", "http", "netaddr", "datefmt" }, // datefmt: the civil calendar under date / date-time
+    .deps = .{ "router", "http", "netaddr", "datefmt", "bech32" }, // datefmt: the civil calendar under date / date-time; bech32: Base58Check and segwit checks of the btc formats
 };
 
 const Allocator = std.mem.Allocator;

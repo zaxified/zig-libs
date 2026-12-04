@@ -73,7 +73,7 @@ pub const meta = .{
     // nothing shared or global. Concurrency belongs to the caller.
     .concurrency = .single_owner,
     .model_after = "ISO 8073 class 0 / RFC 1006 + the S7comm frame layouts; wire behaviour cross-checked against captured traffic between two independent third-party stacks (see SPEC.md)",
-    .deps = .{},
+    .deps = .{"datefmt"}, // datefmt: the weekday and month length of the S7 DATE_AND_TIME value
 };
 
 // ── layers ──────────────────────────────────────────────────────────────────
@@ -191,8 +191,9 @@ test {
 
 const testing = std.testing;
 
-test "meta names no sibling dependencies" {
-    try testing.expectEqual(@as(usize, 0), meta.deps.len);
+test "meta names only the calendar dependency" {
+    try testing.expectEqual(@as(usize, 1), meta.deps.len);
+    try testing.expectEqualStrings("datefmt", meta.deps[0]);
 }
 
 /// A transport that hands every packet the client writes straight to a

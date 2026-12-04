@@ -378,21 +378,7 @@ pub const Url = struct {
     }
 };
 
-// Kept in sync with `netaddr.parsePort` (audit F8, closed 2026-09-12): a
-// leading zero is rejected the same way here as it is on the non-bracketed
-// `host:port` authority form four lines above, which goes through
-// `netaddr.parseHostPort`. Without this, `http://[::1]:0080/` and
-// `http://host:0080/` would disagree on whether "0080" is a valid port.
-fn parsePort(text: []const u8) ?u16 {
-    if (text.len == 0 or text.len > 5) return null;
-    if (text.len > 1 and text[0] == '0') return null; // leading zero, len >= 2
-    var v: u32 = 0;
-    for (text) |c| {
-        if (c < '0' or c > '9') return null;
-        v = v * 10 + (c - '0');
-    }
-    return if (v <= std.math.maxInt(u16)) @intCast(v) else null;
-}
+const parsePort = netaddr.parsePort;
 
 // ── redirect rules (Go net/http semantics) ──────────────────────────────────
 

@@ -854,7 +854,9 @@ pub fn parseHostPort(text: []const u8) ?HostPort {
 // behavior change across `parseHostPort`'s ~20 direct consumers; the ones
 // that actually reach `parsePort`/`parseHostPort` (`http`, `bacnet`, `probe`)
 // were checked in the same batch -- none had a leading-zero port fixture.
-fn parsePort(text: []const u8) ?u16 {
+/// Strict decimal port: 1-5 digits, no leading zero (a lone "0" is accepted),
+/// value <= 65535. Returns null otherwise.
+pub fn parsePort(text: []const u8) ?u16 {
     if (text.len == 0 or text.len > 5) return null;
     if (text.len > 1 and text[0] == '0') return null; // leading zero, len >= 2
     var v: u32 = 0;
@@ -2394,6 +2396,16 @@ test "parseHostPort" {
 // the same way. This test used to pin acceptance; it is flipped here to pin
 // rejection, so a future regression back to the old asymmetry is a
 // deliberate edit that touches this line, not a side effect nobody notices.
+test "parsePort is pub: strict decimal, no leading zero, <= 65535" {
+    try std.testing.expectEqual(@as(?u16, 0), parsePort("0"));
+    try std.testing.expectEqual(@as(?u16, 65535), parsePort("65535"));
+    try std.testing.expectEqual(@as(?u16, null), parsePort("65536"));
+    try std.testing.expectEqual(@as(?u16, null), parsePort("080"));
+    try std.testing.expectEqual(@as(?u16, null), parsePort(""));
+    try std.testing.expectEqual(@as(?u16, null), parsePort("123456"));
+    try std.testing.expectEqual(@as(?u16, null), parsePort("8a"));
+}
+
 test "F8: parsePort's leading zero is rejected, like other numeric fields" {
     try testing.expectEqual(@as(?HostPort, null), parseHostPort("host:0080"));
     try testing.expectEqual(@as(?HostPort, null), parseHostPort("host:00000"));

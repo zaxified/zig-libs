@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** `bitpack.quintetsToBytesStrict` / `quintetsToBytesPadded` / `bytesToQuintets` allocate the exact result and call `bech32.quintetsToBytes` / `bech32.bytesToQuintets` instead of carrying their own 5<->8-bit loops (duplicate-code pass); same bytes, same `NonZeroPadding` cases.
 - **2026-11-27** — **FIX (blinded paths and payinfo):** `PathIterator` / `HopIterator` / `PayInfoIterator` summed a `u16` length with a constant in `u16` (`35 + enclen`, `PayInfo.fixed_len + flen`), so a hop's `encrypted_recipient_data` or a payinfo's `features` of 65501..65535 bytes (legal for the writers, `appendPath` / `appendPayInfo`) panicked the reader in safe builds and wrapped the cursor in ReleaseFast; the sum is now taken in `usize`. Found by the delta mutation run (a round trip at the writer's maximum).
 - **2026-11-27** — **FIX (offer builder):** `offer.encodeOffer` with `.paths = &.{}` and an `issuer_id` wrote an empty type-16 `offer_paths` record, which `readOffer` refuses (`InvalidPaths`); an empty `paths` value is now no record at all (as the issuer-or-paths rule already treated it).
 - **2026-11-23** — **NO CONSUMER-VISIBLE CHANGE:** the dead-stack probe (`src/stackprobe_test.zig`) also applies the residue rule (`testkit.stackprobe.residueOf`) to its snapshots. Clean. Test only.

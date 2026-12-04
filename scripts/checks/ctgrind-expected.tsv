@@ -264,8 +264,8 @@ oscore	ReleaseFast	unprotect	1	1	5348e0af1901ba83	ed85db89e3d7e9fd
 # reaches the exchange hash whatever the code does. `ffpow`: POSITIVE CONTROL,
 # the same K through the std.crypto.ff pow dhPowModPrime used until this date
 # — its window select compiles to a jump in ReleaseFast. It must stay >= 1.
-isis	ReleaseFast	md5	1	0	c2d6c36db32da8b6	348beddaddc06aa1
-isis	ReleaseFast	sha256	1	0	c2d6c36db32da8b6	a8ea418331958712
+isis	ReleaseFast	md5	1	0	efbf836496b72c10	348beddaddc06aa1
+isis	ReleaseFast	sha256	1	0	efbf836496b72c10	a8ea418331958712
 ssh	ReleaseFast	dh	1	4	b9d84f64bbd075f2	95639ff37028e502
 # Zig 0.17.0 (2026-10-18): ffpow 3 -> 17, still the positive control (>=1). 0.17 std ff pow's
 # table select is now `cmov(ct.eql(k, i+1))` (ff.zig `powWithEncodedExponentInternal` -> `cmov`) and compiles to a jump per
@@ -1219,7 +1219,7 @@ ctap2pin	ReleaseFast	one	1	5	1b2ea97a80cc47e9	12de2588e792c80e
 # 2026-10-13: p256 `rejectIdentity` launders its verdict (one `je`, was two) -> every row whose count included the p256 comb/windowed identity check drops by 1 (--stacks diff vs the base: the second jump of `rejectIdentity` gone, no other context moved).
 ctap2pin	ReleaseFast	two	1	5	1b2ea97a80cc47e9	4f76909ff534c3cc
 ctap2pin	ReleaseFast	token	1	0	1b2ea97a80cc47e9	076a3a6729a924b0
-fss	ReleaseFast	gen	1	0	128aeb9126f237e0	b40b02f9cf423f05
+fss	ReleaseFast	gen	1	0	2cc2f18dd0d57c7a	b40b02f9cf423f05
 # Was `>=1` and a confirmed defect: `dpf.zig`'s xorMasked compiled to
 # `test $0x1,%r9b` / `je` on the secret control bit at THIS call site while
 # staying branch-free at genWithSeeds'. Fixed by laundering the mask through
@@ -1229,7 +1229,7 @@ fss	ReleaseFast	gen	1	0	128aeb9126f237e0	b40b02f9cf423f05
 # `key.cw_final & (0 -% @as(Elem, t))` (dpf.zig) compiled to `test $0x1,%r13b` / `je` over the
 # load of cw_final -- a jump on the secret final control bit. Every secret-bit mask over an `Elem`
 # now goes through `secretMask` (asm-laundered word, dpf.zig); back to 0.
-fss	ReleaseFast	eval	1	0	128aeb9126f237e0	da79011b1ab46d96
+fss	ReleaseFast	eval	1	0	2cc2f18dd0d57c7a	da79011b1ab46d96
 bfv	ReleaseFast	keygen	1	<=29	2fdbc34c4be7aa47	85d334608120f4fc
 bfv	ReleaseFast	encrypt	1	<=17	2fdbc34c4be7aa47	e4cdbb1aa2e9c9dc
 bfv	ReleaseFast	decrypt	1	<=6	2fdbc34c4be7aa47	51de1d1011ed3c4c
@@ -1987,18 +1987,18 @@ mcp-http	ReleaseFast	sid	1	0	21190bf46311e8fe	693d310c7437c6ed
 # HMAC truncations + AES-GMAC) and computeReplyMac/verifyReplyMac: 0.
 # keys: update + session keys through wrapSessionKeys/unwrapSessionKeys
 # (16/32-byte keys) + tampered unwrap: 2 = aeskw's integrity verdict.
-dnp3	ReleaseFast	mac	1	0	7f24eea64435e887	0dcd2c9e71d8d02f
-dnp3	ReleaseFast	keys	1	2	7f24eea64435e887	d2337903af778cbe
+dnp3	ReleaseFast	mac	1	0	98451638ddf07af2	0dcd2c9e71d8d02f
+dnp3	ReleaseFast	keys	1	2	98451638ddf07af2	d2337903af778cbe
 # keys5 (2026-11-19): update + session keys through wrapSessionKeysWithStatus/
 # unwrapSessionKeysWithStatus (SAv5 layout: length field + keys + key-status
 # message); 6 = aeskw's timing-safe integrity verdict (aeskw root.zig `unwrap`,
 # reached via sa.zig unwrapSessionKeysWithStatusBody) once per unwrap call site
 # in the harness (genuine, tampered, other status) x 16/32-octet keys. The
 # length field and status are declassified after AES-KW authenticates them.
-dnp3	ReleaseFast	keys5	1	6	7f24eea64435e887	d56cf320bfeb21d5
+dnp3	ReleaseFast	keys5	1	6	98451638ddf07af2	d56cf320bfeb21d5
 # iec62351 (2026-10-10) — mac: GOOSE/SV MAC key through computeMac/verifyMac
 # for HMAC-SHA256-80/128/256 and AES-GMAC-64/128 (AES-128/256): 0.
-iec62351	ReleaseFast	mac	1	0	ff413992e4aa0c2f	760ede68c6c5b472
+iec62351	ReleaseFast	mac	1	0	401fd5391df43f8a	760ede68c6c5b472
 # opcua (2026-10-10, Basic256Sha256) — kdf: both channel nonces through
 # deriveKeys: 0. chunk: channel keys + body through symmetricSignAndEncrypt/
 # symmetricDecryptAndVerify (Sign, SignAndEncrypt, wrong-direction reject).
@@ -2502,8 +2502,8 @@ saml	ReleaseFast	sign	1	45	9a05391d73ffba44	88075a41bcf0b2bb
 # -mcpu=x86_64.
 oscore	ReleaseFast	protect	1	80	5348e0af1901ba83	6eac6a90e3479ab8	cpu=x86_64 control=2 trap=2
 oscore	ReleaseFast	unprotect	1	81	5348e0af1901ba83	ed85db89e3d7e9fd	cpu=x86_64 control=1 trap=1
-fss	ReleaseFast	gen	1	0	128aeb9126f237e0	b40b02f9cf423f05	cpu=x86_64 control=4 trap=4
-fss	ReleaseFast	eval	1	0	128aeb9126f237e0	da79011b1ab46d96	cpu=x86_64 control=2 trap=2
+fss	ReleaseFast	gen	1	0	2cc2f18dd0d57c7a	b40b02f9cf423f05	cpu=x86_64 control=4 trap=4
+fss	ReleaseFast	eval	1	0	2cc2f18dd0d57c7a	da79011b1ab46d96	cpu=x86_64 control=2 trap=2
 aesgcm	ReleaseFast	generic	1	226	f53f30679e9e0b14	b60805fea700d105	cpu=x86_64 control=8 trap=8
 # aesccm on x86_64 (2026-11-21, full CI 44922862032 ctgrind-portable; read with --stacks and
 # valgrind --track-origins): claim 192 in-file = 184 A1 (std soft.zig `expandKey` masked S-box loads
@@ -2533,7 +2533,7 @@ aeskw	ReleaseFast	wrap	1	694	88dac35c72f0539b	23036d19c2656c6a	cpu=x86_64 contro
 aeadframe	ReleaseFast	aes	1	157	fcb76a730014f644	9e2cdfce46f95d92	cpu=x86_64 control=4 trap=4
 ctap2	ReleaseFast	pin	1	100	e20d2cc588863de8	01e08eb2902d2802	cpu=x86_64 control=6 trap=6
 ctap2	ReleaseFast	token	1	68	e20d2cc588863de8	e927dca40cedb432	cpu=x86_64 control=4 trap=4
-dnp3	ReleaseFast	keys	1	121	7f24eea64435e887	d2337903af778cbe	cpu=x86_64 control=2 trap=6
+dnp3	ReleaseFast	keys	1	121	98451638ddf07af2	d2337903af778cbe	cpu=x86_64 control=2 trap=6
 # dnp3 keys5 on x86_64 (2026-11-19): tainted in-file 121, identical to keys
 # (nothing extra in sa.zig). control=4: std/Io/Writer.zig `printHex` (printing).
 # trap=61 (-fvalgrind=false, nothing tainted): sa.zig `unwrapSessionKeysWithStatusBody` x16 + sa.zig `ctEql` x8
@@ -2543,7 +2543,7 @@ dnp3	ReleaseFast	keys	1	121	7f24eea64435e887	d2337903af778cbe	cpu=x86_64 control
 # definedness reaches the AES-KW plaintext; the length field and status are
 # public after the verdict and declassified in the -fvalgrind build, which this
 # trap build compiles out. Native (AES-NI) trap is 0.
-dnp3	ReleaseFast	keys5	1	121	7f24eea64435e887	d56cf320bfeb21d5	cpu=x86_64 control=4 trap=61
+dnp3	ReleaseFast	keys5	1	121	98451638ddf07af2	d56cf320bfeb21d5	cpu=x86_64 control=4 trap=61
 opcua	ReleaseFast	chunk	1	134	c082acfb9370fed0	17e08703a66ffe0f	cpu=x86_64 control=2 trap=34
 snmp	ReleaseFast	aes	1	312	f7b2d59406205574	07f7c9867f83b17e	cpu=x86_64 control=12 trap=12
 aes192	ReleaseFast	enc	1	128	690d1e5119f9b83a	0c5f76d6ab016242	cpu=x86_64

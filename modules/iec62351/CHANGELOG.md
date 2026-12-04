@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE (constant-time):** the private byte-slice comparison (a size switch over `timing_safe.eql` with an xor-loop fallback; `goose.constantTimeEql` keeps its signature) is replaced by a length check and `std.crypto.timing_safe.compare(u8, a, b, .big) == .eq` (duplicate-code pass); same verdicts.
 - **2026-11-23** — **NO CONSUMER-VISIBLE CHANGE:** the hand-written dead-stack probe (`src/stackprobe_test.zig`) also applies the residue rule (`testkit.stackprobe.residueOf`) to its snapshots: a non-zero byte below a measured call's burn now fails it, whatever secret the needle model names or misses. Clean. Test only.
 
 

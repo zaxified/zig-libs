@@ -299,17 +299,7 @@ pub fn parseOpts(buf: []const u8, opts: Options) ParseError!ParseResult {
     return .absent;
 }
 
-fn parsePort(s: []const u8) ?u16 {
-    if (s.len == 0 or s.len > 5) return null;
-    if (s.len > 1 and s[0] == '0') return null;
-    var v: u32 = 0;
-    for (s) |c| {
-        if (c < '0' or c > '9') return null;
-        v = v * 10 + (c - '0');
-    }
-    if (v > 65535) return null;
-    return @intCast(v);
-}
+const parsePort = netaddr.parsePort;
 
 fn parseV1(buf: []const u8) ParseError!ParseResult {
     const scan = buf[0..@min(buf.len, max_v1_len)];

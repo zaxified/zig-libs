@@ -382,9 +382,34 @@ pub fn escape(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
     };
 }
 
+/// RFC 3986 component escape: letters, digits and `-_.~` (the unreserved set)
+/// as is, every other octet `%XX` (uppercase hex) -- a space is `%20`, not
+/// the `+` of `escape`. For a URI query component or a token request body
+/// that must not use the form-specific `+`.
+pub fn escapeComponent(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
+    for (s) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '-', '_', '.', '~' => try w.writeByte(c),
+        else => try w.print("%{X:0>2}", .{c}),
+    };
+}
+
 // ── tests ────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+test "escapeComponent: unreserved as is, a space as %20, everything else %XX" {
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try escapeComponent(&w, "aZ09-_.~ +/=&\xe9");
+    try testing.expectEqualStrings("aZ09-_.~%20%2B%2F%3D%26%E9", w.buffered());
+    w = .fixed(&buf);
+    try escapeComponent(&w, "\xc3\xa9\x00");
+    try testing.expectEqualStrings("%C3%A9%00", w.buffered());
+    // `escape` differs only in the space.
+    w = .fixed(&buf);
+    try escape(&w, "a b");
+    try testing.expectEqualStrings("a+b", w.buffered());
+}
 
 fn testParse(arena: Allocator, method: http.Method, content_type: []const u8, query: []const u8, body_bytes: []const u8, limits: Limits) ParseError!Form {
     var r: std.Io.Reader = .fixed(body_bytes);

@@ -965,20 +965,15 @@ fn parseRfc3339(s: []const u8) ?i64 {
     return datefmt.partsToUnix(p) - @as(i64, off_min) * 60;
 }
 
-const rfc3339_len = "YYYY-MM-DDThh:mm:ssZ".len;
+const rfc3339_len = datefmt.rfc3339_max_len;
 
 /// Epoch seconds → `YYYY-MM-DDThh:mm:ssZ` (UTC; years past 9999 are not
 /// representable in four digits and clamp there).
 fn formatRfc3339(buf: *[rfc3339_len]u8, epoch: u64) []const u8 {
     const max: u64 = 253402300799; // 9999-12-31T23:59:59Z
-    const es: std.time.epoch.EpochSeconds = .{ .secs = @min(epoch, max) };
-    const yd = es.getEpochDay().calculateYearDay();
-    const md = yd.calculateMonthDay();
-    const ds = es.getDaySeconds();
-    return std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
-        yd.year,              md.month.numeric(),      @as(u8, md.day_index) + 1,
-        ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
-    }) catch unreachable; // exactly rfc3339_len
+    const parts = datefmt.unixToParts(@intCast(@min(epoch, max)));
+    // The date is in 0000..9999 and the offset is none, so this cannot fail.
+    return datefmt.bufRfc3339(buf, parts, 0) catch unreachable;
 }
 
 // ── the order flow ──────────────────────────────────────────────────────────

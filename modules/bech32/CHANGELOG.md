@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NEW (additive API):** `quintetsToBytes(quintets, out, padding)` / `quintetsToBytesLen`, `bytesToQuintets(bytes, out)` / `bytesToQuintetsLen`, `Padding` (`.zero`, `.minimal`, `.extend`) and `ConvertBitsError`: the 5-bit <-> 8-bit regrouping `segwit.zig` already did privately, on caller-sized fixed buffers (`OutputTooSmall` instead of an assert). `decodeSegwit`/`encodeSegwit` behave as before. Test in `segwit.zig`.
 - **2026-11-21** — **NEW (additive API):** `locateErrors(s, expected)`, `Located`, `Fault`: where the mistyped characters of a bech32/bech32m string are (Bitcoin Core's `LocateErrors`): the first structural fault with its positions, or the one or two substituted data-part characters that explain a failing checksum, with the character that belongs there. Meet-in-the-middle over the checksum's linear residue; no allocation.
 - **2026-11-18** — **NO CONSUMER-VISIBLE CHANGE:** constant-time: on baseline x86-64 (`-mcpu=x86_64`) LLVM compiled `base58.digitChar`'s `7 * geBit(...)` and `6 * geBit(...)` into `cmp`/`jae` on the secret digit in `encodeSecret` (ctgrind `bip32 xprv` and `btcaddr wif`: 2 in-file each, pinned 0). `geBit` now launders its bit through an asm `blackBox16`, on every target. Strings are bit-identical, and the portable rows are back to 0.
 - **2026-10-18** — Ported to Zig 0.17.0. No source change beyond the repo-wide codemod (all `@bitCast` sites audited; aesgcm's are x86-64-only, so LE memory order is unchanged).

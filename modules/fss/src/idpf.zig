@@ -28,16 +28,8 @@ const Seed = prg_mod.Seed;
 const seed_len = prg_mod.seed_len;
 const secretMask = dpf.secretMask;
 
-inline fn selectSeed(cond: u1, a: Seed, b: Seed) Seed {
-    const m: u8 = secretMask(u8, cond);
-    var out: Seed = undefined;
-    for (&out, a, b) |*o, x, y| o.* = (x & m) | (y & ~m);
-    return out;
-}
-
-inline fn selectBit(cond: u1, a: u1, b: u1) u1 {
-    return (a & cond) | (b & ~cond);
-}
+const selectSeed = dpf.selectSeed;
+const selectBit = dpf.selectBit;
 
 inline fn xorMasked(dst: *Seed, src: Seed, cond: u1) void {
     const m: u8 = secretMask(u8, cond);

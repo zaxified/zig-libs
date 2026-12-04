@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE (constant-time):** the private byte-slice comparison (an xor loop with no barrier) is replaced by a length check and `std.crypto.timing_safe.compare(u8, a, b, .big) == .eq` (duplicate-code pass); same verdicts.
 - **2026-11-21** — **Behaviour change:** a token `xmlns` in an exclusive-C14N `InclusiveNamespaces` `PrefixList` is ignored (the prefix is reserved and has no namespace node); it used to be rendered as `xmlns:xmlns="..."`.
 - **2026-11-21** — ADDED the algorithm URI constants as public declarations (`alg_*`, `dig_*`, `sig_*`: canonicalization, enveloped transform, digest and signature method URIs) so callers need not copy them. No behaviour change.
 - **2026-11-20** — **SOURCE-BREAKING (error set):** `VerifyError.DigestMismatch` and `VerifyError.SignatureMismatch` are removed. `verify` never returned them: a digest or signature mismatch is `Result.valid = false` (with `RefResult.digest_valid` per reference), as xmlsec reports it in the context status. Code that names either error (e.g. a `switch` arm) must drop it; behaviour is unchanged.

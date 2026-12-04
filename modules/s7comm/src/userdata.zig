@@ -30,6 +30,7 @@
 
 const std = @import("std");
 const items = @import("items.zig");
+const datefmt = @import("datefmt");
 
 pub const Error = error{
     /// Fewer octets than the sub-header needs.
@@ -768,7 +769,7 @@ pub const DateTime = struct {
     pub fn validate(self: DateTime) Error!void {
         if (self.year < 1990 or self.year > 2089) return error.BadDateTime;
         if (self.month < 1 or self.month > 12) return error.BadDateTime;
-        if (self.day < 1 or self.day > daysInMonth(self.year, self.month)) return error.BadDateTime;
+        if (self.day < 1 or self.day > datefmt.daysInMonth(self.year, self.month)) return error.BadDateTime;
         if (self.hour > 23 or self.minute > 59 or self.second > 59) return error.BadDateTime;
         if (self.millisecond > 999 or self.weekday > 7) return error.BadDateTime;
     }
@@ -816,21 +817,10 @@ pub const DateTime = struct {
     /// Weekday (1 = Sunday .. 7 = Saturday) of the calendar date, for callers
     /// that fill `weekday` from a clock.
     pub fn weekdayOf(year: u16, month: u8, day: u8) u8 {
-        // Sakamoto's method: 0 = Sunday.
-        const t = [12]u16{ 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
-        const y: u32 = if (month < 3) year - 1 else year;
-        const w = (y + y / 4 - y / 100 + y / 400 + t[month - 1] + day) % 7;
-        return @intCast(w + 1);
+        const iso = datefmt.isoWeekday(datefmt.ymdToEpochDay(year, month, day)); // Monday = 1 .. Sunday = 7
+        return @intCast(iso % 7 + 1);
     }
 };
-
-fn daysInMonth(year: u16, month: u8) u8 {
-    return switch (month) {
-        1, 3, 5, 7, 8, 10, 12 => 31,
-        4, 6, 9, 11 => 30,
-        else => if ((year % 4 == 0 and year % 100 != 0) or year % 400 == 0) 29 else 28,
-    };
-}
 
 fn bcd(v: u8) u8 {
     return ((v / 10) << 4) | (v % 10);
@@ -1095,6 +1085,22 @@ test "protection record: index word, five words, refusals" {
     var h0 = h;
     h0.record_count = 0;
     try testing.expect(protectionFrom(try SzlResponse.decode(try SzlResponse.encode(h0, &.{}, &wire))) == null);
+}
+
+test "weekdayOf agrees with Sakamoto's method over the whole S7 date range" {
+    const t = [12]u16{ 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    var year: u16 = 1990;
+    while (year <= 2089) : (year += 1) {
+        var month: u8 = 1;
+        while (month <= 12) : (month += 1) {
+            var day: u8 = 1;
+            while (day <= datefmt.daysInMonth(year, month)) : (day += 1) {
+                const y: u32 = if (month < 3) year - 1 else year;
+                const w = (y + y / 4 - y / 100 + y / 400 + t[month - 1] + day) % 7;
+                try testing.expectEqual(@as(u8, @intCast(w + 1)), DateTime.weekdayOf(year, month, day));
+            }
+        }
+    }
 }
 
 test "weekdayOf: 1 = Sunday" {

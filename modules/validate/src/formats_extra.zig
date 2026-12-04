@@ -21,7 +21,7 @@ const std = @import("std");
 const netaddr = @import("netaddr");
 const tables = @import("format_tables.zig");
 
-const Sha256 = std.crypto.hash.sha2.Sha256;
+const bech32 = @import("bech32");
 const Keccak256 = std.crypto.hash.sha3.Keccak256;
 
 // ── colors (regexes.go: hexColor, rgb, rgba, hsl, hsla, cmyk) ────────────────
@@ -245,8 +245,6 @@ pub fn isEthAddrChecksum(s: []const u8) bool {
     return true;
 }
 
-const base58_alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-
 /// Base58Check P2PKH / P2SH: `[13]` + 25..34 base58 characters, decoding to
 /// exactly 25 bytes whose last four are the double SHA-256 of the first 21, with
 /// version 0 behind `1` and 5 behind `3`, and one leading `1` per leading zero
@@ -254,41 +252,14 @@ const base58_alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvw
 /// high bytes.
 pub fn isBtcAddr(s: []const u8) bool {
     if (s.len < 26 or s.len > 35 or (s[0] != '1' and s[0] != '3')) return false;
-    var dec: [25]u8 = @splat(0);
-    for (s) |c| {
-        var d: u32 = @intCast(std.mem.findScalar(u8, base58_alphabet, c) orelse return false);
-        var i: usize = 25;
-        while (i > 0) {
-            i -= 1;
-            d += 58 * @as(u32, dec[i]);
-            dec[i] = @truncate(d);
-            d >>= 8;
-        }
-        if (d != 0) return false; // the number does not fit 25 bytes
-    }
-    if (dec[0] != @as(u8, if (s[0] == '1') 0 else 5)) return false;
-    var ones: usize = 0;
-    while (ones < s.len and s[ones] == '1') ones += 1;
-    var zeros: usize = 0;
-    while (zeros < dec.len and dec[zeros] == 0) zeros += 1;
-    if (ones != zeros) return false;
-    var h1: [32]u8 = undefined;
-    var h2: [32]u8 = undefined;
-    Sha256.hash(dec[0..21], &h1, .{});
-    Sha256.hash(&h1, &h2, .{});
-    return std.mem.eql(u8, h2[0..4], dec[21..25]);
+    // `checkDecode` keeps one zero byte per leading `1`, so the "one leading
+    // `1` per leading zero byte" rule holds by construction; a payload other
+    // than version + 20 bytes (25 bytes with the checksum) is refused below.
+    var buf: [21]u8 = undefined;
+    const payload = bech32.base58.checkDecode(s, &buf) catch return false;
+    if (payload.len != buf.len) return false;
+    return payload[0] == @as(u8, if (s[0] == '1') 0 else 5);
 }
-
-fn polymodStep(p: u32, v: u8, gen: *const [5]u32) u32 {
-    const b = p >> 25;
-    var r = ((p & 0x1ffffff) << 5) ^ v;
-    for (0..5) |i| {
-        if ((b >> @intCast(i)) & 1 == 1) r ^= gen[i];
-    }
-    return r;
-}
-
-const bech32_alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
 /// A mainnet segwit address (BIP 173 / BIP 350): `bc1` + 7..76 characters, one
 /// case, a witness version 0..16 (version 0 is 42 or 62 characters long), the
@@ -299,34 +270,11 @@ const bech32_alphabet = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 pub fn isBtcBech32(s: []const u8) bool {
     if (s.len < 10 or s.len > 79) return false;
     if (!std.ascii.eqlIgnoreCase(s[0..3], "bc1")) return false;
-    const upper = std.ascii.isUpper(s[0]);
-    for (s) |c| {
-        if (upper) {
-            if (std.ascii.isLower(c)) return false;
-        } else if (std.ascii.isUpper(c)) return false;
-    }
-    const am = s.len % 8;
-    if (am == 0 or am == 3 or am == 5) return false;
-    var dp: [76]u8 = undefined;
-    const body = s[3..];
-    for (body, 0..) |c, i| {
-        const ix = std.mem.findScalar(u8, bech32_alphabet, std.ascii.toLower(c)) orelse return false;
-        dp[i] = @intCast(ix);
-    }
-    const ver = dp[0];
-    if (ver > 16) return false;
-    if (ver == 0 and s.len != 42 and s.len != 62) return false;
-    const gen = [5]u32{ 0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3 };
-    var p: u32 = 1;
-    const hrp = [5]u8{ 3, 3, 0, 2, 3 };
-    for (hrp) |v| p = polymodStep(p, v, &gen);
-    for (dp[0..body.len]) |v| p = polymodStep(p, v, &gen);
-    if (p != (if (ver == 0) @as(u32, 1) else 0x2bc830a3)) return false;
-    const data_chars = body.len - 7;
-    const pad: u3 = @intCast(data_chars * 5 % 8);
-    if (pad != 0 and dp[data_chars] & ((@as(u8, 1) << pad) - 1) != 0) return false;
-    const prog = data_chars * 5 / 8;
-    return prog >= 2 and prog <= 40;
+    // `decodeSegwit` checks one case, the checksum constant of the version,
+    // the version range, the program length (20 or 32 bytes for version 0,
+    // 2..40 otherwise) and the zero padding bits.
+    _ = bech32.decodeSegwit("bc", s) catch return false;
+    return true;
 }
 
 // ── tokens ───────────────────────────────────────────────────────────────────

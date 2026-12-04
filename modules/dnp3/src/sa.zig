@@ -70,9 +70,7 @@ const burn = @import("burn.zig");
 /// public (an early `false` on length mismatch leaks nothing about content).
 fn ctEql(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
-    var diff: u8 = 0;
-    for (a, b) |x, y| diff |= x ^ y;
-    return diff == 0;
+    return std.crypto.timing_safe.compare(u8, a, b, .big) == .eq;
 }
 
 // ── MAC algorithms (the SA algorithm registry) ───────────────────────────────

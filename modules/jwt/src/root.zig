@@ -3315,23 +3315,10 @@ fn appendUrlEncodedField(
 }
 
 fn appendPercentEncoded(gpa: std.mem.Allocator, buf: *std.ArrayList(u8), raw: []const u8) error{OutOfMemory}!void {
-    const hex = "0123456789ABCDEF";
-    for (raw) |c| {
-        if (isUnreservedByte(c)) {
-            try buf.append(gpa, c);
-        } else {
-            try buf.appendSlice(gpa, &[_]u8{ '%', hex[c >> 4], hex[c & 0xF] });
-        }
-    }
-}
-
-/// RFC 3986 §2.3 unreserved characters — the only bytes this module ever
-/// emits unescaped in a query/form value.
-fn isUnreservedByte(c: u8) bool {
-    return switch (c) {
-        'A'...'Z', 'a'...'z', '0'...'9', '-', '.', '_', '~' => true,
-        else => false,
-    };
+    var aw: std.Io.Writer.Allocating = .fromArrayList(gpa, buf);
+    defer buf.* = aw.toArrayList();
+    // RFC 3986 unreserved-only, a space as `%20`: `http.form.escapeComponent`.
+    http.form.escapeComponent(&aw.writer, raw) catch return error.OutOfMemory;
 }
 
 /// A successful token-endpoint response (RFC 6749 §5.1 + OIDC Core §3.1.3.3

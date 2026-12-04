@@ -638,25 +638,12 @@ pub fn verifyMac(
     return constantTimeEql(computed, received);
 }
 
-/// Constant-time equality for two equal-length octet strings. Dispatches to
-/// `std.crypto.timing_safe.eql` on the fixed sizes this module produces, and
-/// falls back to an accumulate-XOR loop (which is itself branch-free over the
-/// content) for any other length, e.g. a signature.
+/// Constant-time equality for two equal-length octet strings: a length check
+/// (the lengths are public), then `std.crypto.timing_safe.compare`, which is
+/// branch-free over the content for any length (a MAC tag or a signature).
 pub fn constantTimeEql(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
-    const ts = std.crypto.timing_safe;
-    return switch (a.len) {
-        8 => ts.eql([8]u8, a[0..8].*, b[0..8].*),
-        10 => ts.eql([10]u8, a[0..10].*, b[0..10].*),
-        16 => ts.eql([16]u8, a[0..16].*, b[0..16].*),
-        32 => ts.eql([32]u8, a[0..32].*, b[0..32].*),
-        64 => ts.eql([64]u8, a[0..64].*, b[0..64].*),
-        else => blk: {
-            var diff: u8 = 0;
-            for (a, b) |x, y| diff |= x ^ y;
-            break :blk diff == 0;
-        },
-    };
+    return std.crypto.timing_safe.compare(u8, a, b, .big) == .eq;
 }
 
 // ── the escape seam ─────────────────────────────────────────────────────────
