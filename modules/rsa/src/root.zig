@@ -8717,3 +8717,53 @@ test "golden: generatePrime from a fixed seed (e = 65537 and e = 3 prime, e = 9 
     try testing.expectEqualStrings("e217c26671a038bcfa789c883c58bf8312940d7de50d5d49f570bfe125d08fc3", &goldenPrimeHex(0x6003, 256, 3, 32));
     try testing.expectEqualStrings("03cf561d0bb9721607037964f45f16465b8cbf6348bb8eb21a28005b8de9ad7d", &goldenPrimeHex(0x6004, 250, 9, 32));
 }
+
+// ── delta audit 2026-12-04 (montint.prime call sites) ──
+
+/// A random source for the closeness-guard test: a PRNG whose stream restarts at fill call `k`
+/// (so the next prime search redraws the first one's candidates) and switches to a second
+/// stream at `2k`. `k == 0` only counts the calls.
+const ReplayRng = struct {
+    seed: u64,
+    seed2: u64,
+    k: usize,
+    calls: usize = 0,
+    prng: std.Random.DefaultPrng,
+
+    fn init(seed: u64, seed2: u64, k: usize) ReplayRng {
+        return .{ .seed = seed, .seed2 = seed2, .k = k, .prng = .init(seed) };
+    }
+
+    fn fill(ptr: *anyopaque, buf: []u8) void {
+        const s: *ReplayRng = @ptrCast(@alignCast(ptr));
+        if (s.k != 0 and s.calls == s.k) s.prng = .init(s.seed);
+        if (s.k != 0 and s.calls == 2 * s.k) s.prng = .init(s.seed2);
+        s.calls += 1;
+        s.prng.random().bytes(buf);
+    }
+
+    fn random(s: *ReplayRng) std.Random {
+        return .{ .ptr = s, .fillFn = fill };
+    }
+};
+
+test "generate: q's first draw equals p -> the closeness guard redraws q only, p is kept (montint.prime.topBitsMatch at the call site)" {
+    // Dry run: how many fill calls one 256-bit prime search takes, and the prime it finds.
+    var dry = ReplayRng.init(0x7001, 0x7002, 0);
+    var p_dry: [32]u8 = undefined;
+    generatePrime(dry.random(), 256, 65537, &p_dry);
+    // The same stream twice, then a second stream: q's first search finds p again (p == q, top
+    // 100 bits equal). With the guard, q is redrawn from the second stream and p stays the key's
+    // prime; without it `fromPrimes` refuses p == q and the whole search restarts from the
+    // second stream, so p would change.
+    var rng = ReplayRng.init(0x7001, 0x7002, dry.calls);
+    var kp: KeyPair = undefined;
+    try generateWith(&kp, rng.random(), 512, 65537, .{ .insecure_allow_small_modulus = true });
+    defer kp.secret_key.deinit();
+    var pb: [32]u8 = undefined;
+    var qb: [32]u8 = undefined;
+    try kp.secret_key.p.toBytes(&pb, .big);
+    try kp.secret_key.q.toBytes(&qb, .big);
+    try testing.expect(std.mem.eql(u8, &pb, &p_dry) or std.mem.eql(u8, &qb, &p_dry));
+    try testing.expect(!std.mem.eql(u8, &pb, &qb));
+}
