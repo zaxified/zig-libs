@@ -304,6 +304,33 @@ What the measurement established, and the design that follows from it:
   `blackBox` denies LLVM the range fact it needs today, and nothing stops a future backend from finding another
   route. The value of the harness is that it is committed and re-runnable.
 
+## `prime` — the constant-time prime-candidate toolkit
+
+`montint.prime` (`src/prime.zig`) is the one copy of what a prime search needs besides Miller-Rabin
+(`DynModint.isProbablePrime`); `rsa.generate`, `paillier.generate` and `threshold_ecdsa`'s safe/Blum prime searches
+call it (three private copies before 2026-12-04). Contents: the odd primes below 1024 (`sieve_primes`, built at comptime) with
+their reciprocals; `bytesModCt` (big-endian remainder by a reciprocal multiplication, `d < 2^32`, no division
+instruction); `sieveRejects` (early exit) and `sieveRejectsCt` (every remainder computed, zero flags OR-ed, one branch
+on the verdict); `generate` (the candidate drawer: random bytes, top two bits set, odd, sieved, optional public
+exponent `gcd(e, p − 1) = 1`, then `isProbablePrime` with `mr_rounds` witnesses); `setBitBe`, `topBitsMatch`
+(FIPS 186-5 §A.1.3 100-bit closeness guard), `bitLenBe`/`bitLenLimbs` (PUBLIC values), `limbsToBe`, `isSmallPrime`
+(PUBLIC `x < 2^32`).
+
+What each caller picks, as parameters: the modulus type (`generate(Mod, …)`: `rsa` `DynModint(max_modulus_bits)`,
+`paillier` `DynModint(max_bits)`), the Miller-Rabin rounds (64 in both: FIPS 186-5 Table B.1's largest requirement is 44
+at no companion Lucas test; 64 gives a worst-case 4^-64 = 2^-128), and `e` (`rsa`'s public exponent; `null` for
+`paillier`). `threshold_ecdsa` keeps its own candidate loops (safe prime `p̃ = 2p' + 1`, Blum prime `≡ 3 mod 4`: other
+low bits, a second candidate, no `e`) and uses `sieveRejectsCt`, `setBitBe`.
+
+Constant time: a prime search's loop is data-dependent (what it reveals is about REJECTED candidates). On the path of a
+kept candidate the sieve remainders and the `p mod e` residue are multiplications only (a `%`'s latency depends on its
+operands) and Miller-Rabin is the constant-time `isProbablePrime`. Still observable: which small factor a rejected
+candidate had (`sieveRejects`'s early exit — `sieveRejectsCt` has none), `gcd(e, p − 1)` for a composite public `e`, and
+the 2-adic valuation of `p − 1` inside Miller-Rabin. Tests: remainder = `%` for every sieve prime on edge/random input,
+the table is exactly the odd primes below 1024, KATs (known primes pass; Carmichael numbers and strong pseudoprimes —
+with and without a small factor — are refused), `generate`'s shape and `e`-coprimality. Bit-exact golden primes from
+fixed seeds live in the three callers' tests (`golden:`), taken before the refactor.
+
 ## Verification
 
 Run `scripts/modtest montint` (add `--fresh` for a cache-free run). ReleaseFast: `zig build test-montint
