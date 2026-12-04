@@ -53,7 +53,7 @@ pub const meta = .{
     .role = .util,
     .concurrency = .reentrant,
     .model_after = "RFC 9496 (\"The ristretto255 and decaf448 Groups\") §5 — decaf448 specifically; std.crypto.ecc.Ristretto255 consulted as the structural reference for the sibling ristretto255 construction one curve family down (API shape only, no source copied — decaf448's own constants/curve/simpler p≡3(mod4) SQRT_RATIO_M1 all differ)",
-    .deps = .{"ed448"},
+    .deps = .{ "ed448", "sha2" },
 };
 
 pub const gate = @import("gate.zig");
