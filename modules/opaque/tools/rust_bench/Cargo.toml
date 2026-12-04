@@ -1,0 +1,17 @@
+[package]
+name = "opaque_bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The reference of opaque's maturity card: facebook/opaque-ke 4.0.1 (Apache-2.0 OR MIT).
+# No Cargo.lock is committed yet: generate it WITH a network, review the crates
+# (build scripts, proc macros) and commit it; the bench builds `--locked --offline`.
+[dependencies]
+opaque-ke = { version = "=4.0.1", default-features = false, features = ["ristretto255", "std"] }
+sha2 = "0.10"
+rand = "0.8"
+
+[profile.release]
+lto = true
+codegen-units = 1

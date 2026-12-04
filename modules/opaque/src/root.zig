@@ -231,6 +231,7 @@ const checkIdentities = Default.checkIdentities;
 pub const deriveAkeKeyPair = Default.deriveAkeKeyPair;
 pub const fakeRecord = Default.fakeRecord;
 pub const Argon2idKsf = Default.Argon2idKsf;
+pub const ScryptKsf = Default.ScryptKsf;
 const deriveAkeKeyPairBody = Default.deriveAkeKeyPairBody;
 const akeKeyPair = Default.akeKeyPair;
 const deriveOprfKey = Default.deriveOprfKey;
@@ -279,6 +280,7 @@ test {
     _ = @import("stackprobe_test.zig");
     _ = @import("stackprobe2_test.zig");
     _ = @import("kat_p256_test.zig");
+    _ = @import("config_test.zig");
     _ = @import("kat_x25519_test.zig");
     _ = @import("kat_vectors_x25519.zig");
     _ = @import("mutation_test.zig");
