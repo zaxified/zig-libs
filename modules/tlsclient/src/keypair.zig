@@ -438,43 +438,7 @@ test "ClientKeyPair: the right key bits under another algorithm do not match" {
 /// An allocator that, for every `free` of exactly `watch` bytes, notes
 /// whether the memory is all zero at that moment -- what a heap scan after
 /// the free would find. A key pair freed without its wipe shows up here.
-const FreeCheck = struct {
-    child: std.mem.Allocator,
-    watch: usize,
-    frees: usize = 0,
-    dirty: usize = 0,
-
-    fn allocator(s: *FreeCheck) std.mem.Allocator {
-        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const s: *FreeCheck = @ptrCast(@alignCast(ctx));
-        return s.child.rawAlloc(len, a, ra);
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
-        const s: *FreeCheck = @ptrCast(@alignCast(ctx));
-        return s.child.rawResize(memory, a, new_len, ra);
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-        const s: *FreeCheck = @ptrCast(@alignCast(ctx));
-        return s.child.rawRemap(memory, a, new_len, ra);
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ra: usize) void {
-        const s: *FreeCheck = @ptrCast(@alignCast(ctx));
-        if (memory.len == s.watch) {
-            s.frees += 1;
-            for (memory) |b| if (b != 0) {
-                s.dirty += 1;
-                break;
-            };
-        }
-        s.child.rawFree(memory, a, ra);
-    }
-};
+const FreeCheck = @import("testkit").WipeSpy;
 
 /// DER built bottom-up into one buffer: each `tlv` appends its element and
 /// returns it; the parts it wraps are earlier, disjoint slices.
@@ -525,7 +489,7 @@ test "mutation 2026-12-03: an ML-DSA client key loads from its seed; wipeKey zer
     var kd: DerBuf = .{};
     const key_der = mldsaKeyDer(&kd, &mldsa44_oid, &seed, "");
 
-    var chk: FreeCheck = .{ .child = testing.allocator, .watch = @sizeOf(M44.KeyPair) };
+    var chk: FreeCheck = .{ .child = testing.allocator, .watch_len = @sizeOf(M44.KeyPair) };
     const gpa = chk.allocator();
     var kp: ClientKeyPair = undefined;
     try kp.fromPem(gpa, cert_pem, key_der, null);
@@ -538,11 +502,11 @@ test "mutation 2026-12-03: an ML-DSA client key loads from its seed; wipeKey zer
     // `deinit`'s, must find nothing to free).
     kp.wipeKey(gpa);
     try testing.expect(kp.mldsa_key == .none);
-    try testing.expectEqual(@as(usize, 1), chk.frees);
+    try testing.expectEqual(@as(usize, 1), chk.frees());
     // The memory was all zero when it went back to the allocator.
-    try testing.expectEqual(@as(usize, 0), chk.dirty);
+    try testing.expectEqual(@as(usize, 0), chk.dirty_frees);
     kp.deinit(gpa);
-    try testing.expectEqual(@as(usize, 1), chk.frees);
+    try testing.expectEqual(@as(usize, 1), chk.frees());
 }
 
 test "mutation 2026-12-03: an ML-DSA both-form key whose expanded half is not the seed's is MalformedKey, the heap pair wiped and freed; the genuine one loads" {
@@ -556,7 +520,7 @@ test "mutation 2026-12-03: an ML-DSA both-form key whose expanded half is not th
     var pem_buf: [4096]u8 = undefined;
     const cert_pem = derToPem(&pem_buf, "CERTIFICATE", cert);
 
-    var chk: FreeCheck = .{ .child = testing.allocator, .watch = @sizeOf(M44.KeyPair) };
+    var chk: FreeCheck = .{ .child = testing.allocator, .watch_len = @sizeOf(M44.KeyPair) };
     const gpa = chk.allocator();
     var kp: ClientKeyPair = undefined;
     {
@@ -565,8 +529,8 @@ test "mutation 2026-12-03: an ML-DSA both-form key whose expanded half is not th
         try kp.fromPem(gpa, cert_pem, key_der, null);
         try testing.expect(kp.mldsa_key == .ml_dsa_44);
         kp.deinit(gpa);
-        try testing.expectEqual(@as(usize, 1), chk.frees);
-        try testing.expectEqual(@as(usize, 0), chk.dirty);
+        try testing.expectEqual(@as(usize, 1), chk.frees());
+        try testing.expectEqual(@as(usize, 0), chk.dirty_frees);
     }
     {
         var kd: DerBuf = .{};
@@ -574,8 +538,8 @@ test "mutation 2026-12-03: an ML-DSA both-form key whose expanded half is not th
         try testing.expectError(error.MalformedKey, kp.fromPem(gpa, cert_pem, key_der, null));
         // The pair made for the check was freed (no leak: `testing.allocator`
         // would also say so) and was all zero when it was.
-        try testing.expectEqual(@as(usize, 2), chk.frees);
-        try testing.expectEqual(@as(usize, 0), chk.dirty);
+        try testing.expectEqual(@as(usize, 2), chk.frees());
+        try testing.expectEqual(@as(usize, 0), chk.dirty_frees);
     }
 }
 

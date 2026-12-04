@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the test-only wipe-spy allocator in acme's tests is `testkit.WipeSpy` (duplicate-code pass #23).
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the test-only DER TLV builder(s) in acme's tests are `testkit.der` (duplicate-code pass #3); fixtures that wrote a non-minimal `0x82` length below 256 now get the minimal form.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the `notBefore` / `notAfter` order timestamps are written by `datefmt.bufRfc3339` instead of a private formatter (duplicate-code pass); same `YYYY-MM-DDThh:mm:ssZ` text, same clamp at 9999-12-31T23:59:59Z.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** delta audit of the ML-DSA certificate keys — new tests only (CSR malformations, encrypted PEM, `checkPair` refusing a foreign SPKI OID); no source line outside tests changed.

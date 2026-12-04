@@ -2800,7 +2800,7 @@ fn wipeLiteral(buf: []u8, first: u8, name: []const u8, value: []const u8) []u8 {
 
 test "wipe: HeaderList.deinit zeroes decoded storage (shrink that cannot resize, and one that can)" {
     for ([_]bool{ false, true }) |can_resize| {
-        var w: zeroize.ScrubAlloc = .{ .marker = wipe_marker, .can_resize = can_resize };
+        var w: zeroize.ScrubAlloc = .{ .child = testing.allocator, .needle = wipe_marker, .can_resize = can_resize };
         var dec: Decoder = .init(w.allocator(), .{});
         defer dec.deinit();
         var blk: [128]u8 = undefined;
@@ -2812,7 +2812,7 @@ test "wipe: HeaderList.deinit zeroes decoded storage (shrink that cannot resize,
 }
 
 test "wipe: HeaderList.deinit zeroes the strings of a hand-built list" {
-    var w: zeroize.ScrubAlloc = .{ .marker = wipe_marker, .can_resize = true };
+    var w: zeroize.ScrubAlloc = .{ .child = testing.allocator, .needle = wipe_marker, .can_resize = true };
     const gpa = w.allocator();
     const fields = try gpa.alloc(Field, 1);
     fields[0] = .{ .name = try gpa.dupe(u8, wipe_marker), .value = try gpa.dupe(u8, wipe_marker) };
@@ -2823,7 +2823,7 @@ test "wipe: HeaderList.deinit zeroes the strings of a hand-built list" {
 }
 
 test "wipe: decoder storage growth frees clean blocks (many long fields from one table entry)" {
-    var w: zeroize.ScrubAlloc = .{ .marker = wipe_marker, .can_resize = false };
+    var w: zeroize.ScrubAlloc = .{ .child = testing.allocator, .needle = wipe_marker, .can_resize = false };
     var dec: Decoder = .init(w.allocator(), .{});
     defer dec.deinit();
     var blk: [160]u8 = undefined;
@@ -2842,7 +2842,7 @@ test "wipe: decoder storage growth frees clean blocks (many long fields from one
 }
 
 test "wipe: dynamic-table eviction by a size update zeroes the entry" {
-    var w: zeroize.ScrubAlloc = .{ .marker = wipe_marker, .can_resize = true };
+    var w: zeroize.ScrubAlloc = .{ .child = testing.allocator, .needle = wipe_marker, .can_resize = true };
     var dec: Decoder = .init(w.allocator(), .{});
     defer dec.deinit();
     var blk: [128]u8 = undefined;
@@ -2856,7 +2856,7 @@ test "wipe: dynamic-table eviction by a size update zeroes the entry" {
 }
 
 test "wipe: dynamic-table eviction by overflowing inserts zeroes the oldest entry" {
-    var w: zeroize.ScrubAlloc = .{ .marker = wipe_marker, .can_resize = true };
+    var w: zeroize.ScrubAlloc = .{ .child = testing.allocator, .needle = wipe_marker, .can_resize = true };
     var dec: Decoder = .init(w.allocator(), .{ .max_table_size = 200 });
     defer dec.deinit();
     var blk: [128]u8 = undefined;
@@ -2870,7 +2870,7 @@ test "wipe: dynamic-table eviction by overflowing inserts zeroes the oldest entr
 }
 
 test "wipe: an entry larger than the whole table empties it zeroed" {
-    var w: zeroize.ScrubAlloc = .{ .marker = wipe_marker, .can_resize = true };
+    var w: zeroize.ScrubAlloc = .{ .child = testing.allocator, .needle = wipe_marker, .can_resize = true };
     var dec: Decoder = .init(w.allocator(), .{ .max_table_size = 128 });
     defer dec.deinit();
     var blk: [160]u8 = undefined;
@@ -2884,7 +2884,7 @@ test "wipe: an entry larger than the whole table empties it zeroed" {
 }
 
 test "wipe: Decoder.deinit zeroes the dynamic table" {
-    var w: zeroize.ScrubAlloc = .{ .marker = wipe_marker, .can_resize = true };
+    var w: zeroize.ScrubAlloc = .{ .child = testing.allocator, .needle = wipe_marker, .can_resize = true };
     var dec: Decoder = .init(w.allocator(), .{});
     var blk: [128]u8 = undefined;
     var hl = try dec.decodeBlock(wipeLiteral(&blk, 0x40, "x-secret", wipe_marker));
@@ -2901,7 +2901,7 @@ test "wipe: an allocation failure at any point frees only zeroed blocks" {
     var fail_at: usize = 1;
     while (fail_at <= 8) : (fail_at += 1) {
         for ([_]bool{ false, true }) |can_resize| {
-            var w: zeroize.ScrubAlloc = .{ .marker = wipe_marker, .can_resize = can_resize, .fail_alloc_at = fail_at };
+            var w: zeroize.ScrubAlloc = .{ .child = testing.allocator, .needle = wipe_marker, .can_resize = can_resize, .fail_at = fail_at - 1 };
             var dec: Decoder = .init(w.allocator(), .{});
             if (dec.decodeBlock(wipeLiteral(&blk, 0x40, "x-secret", wipe_marker))) |hl| {
                 var l = hl;
@@ -2914,7 +2914,7 @@ test "wipe: an allocation failure at any point frees only zeroed blocks" {
 }
 
 test "wipe: storage growth through name references (indexed name, empty value) frees clean blocks" {
-    var w: zeroize.ScrubAlloc = .{ .marker = wipe_marker, .can_resize = false };
+    var w: zeroize.ScrubAlloc = .{ .child = testing.allocator, .needle = wipe_marker, .can_resize = false };
     var dec: Decoder = .init(w.allocator(), .{});
     defer dec.deinit();
     var blk: [160]u8 = undefined;
@@ -2966,7 +2966,7 @@ test "wipe: growth inside a raw string literal and inside a Huffman literal free
         while (!wipeLastAppendGrows(refs, f, refs + lit_len, &tail)) : (refs += 1) {
             try testing.expect(refs < 400);
         }
-        var w: zeroize.ScrubAlloc = .{ .marker = wipe_marker, .can_resize = false };
+        var w: zeroize.ScrubAlloc = .{ .child = testing.allocator, .needle = wipe_marker, .can_resize = false };
         var dec: Decoder = .init(w.allocator(), .{});
         defer dec.deinit();
         var blk: [160]u8 = undefined;
@@ -2991,7 +2991,7 @@ test "wipe: growth inside a raw string literal and inside a Huffman literal free
 }
 
 test "wipe: Encoder.deinit and eviction zero the values it indexed" {
-    var w: zeroize.ScrubAlloc = .{ .marker = wipe_marker, .can_resize = true };
+    var w: zeroize.ScrubAlloc = .{ .child = testing.allocator, .needle = wipe_marker, .can_resize = true };
     var enc: Encoder = .init(w.allocator(), .{ .max_table_size = 200, .default_sensitive = false });
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
