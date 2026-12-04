@@ -671,6 +671,7 @@ Consumer build options (CONVENTIONS §4.2), added at the router-tool consumer's 
 
 ## Backlog / deferred
 
+- **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `curve25519_x25519` (full ladder, x86-64 and aarch64), `edwards25519_*` and the 4×64 field ops. Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here). Also the source to try first for the x86-64 shared secret: `tls13`'s `cli_x25519` row trails aws-lc-rs (whose core is s2n-bignum) at ≈ 1.27×, over the P1 bound 1.25 (next session's task, owner 2026-12-04).
 - **aarch64 field core for the X25519 shared secret and the comb:** the field core is x86-64 MULX/ADX inline assembly and other targets run `std`'s ladder unchanged, so an ARM server gets none of the win. Effort: medium (a 4×64 core with `umulh`, reusing the field differential of § P6). Fits CONVENTIONS §2 (inline asm is native Zig).
 
 ## Anchoring

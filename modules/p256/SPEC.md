@@ -360,6 +360,7 @@ formulas in nistz256's operation order, the Jacobian windowed multiply and comb)
 
 ## Backlog / deferred
 
+- **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `p256_montjdouble`/`p256_montjadd`, `bignum_montmul_p256`/`bignum_montsqr_p256` and the scalar-mult routines. Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here).
 - **ECDH lever — the uop cache (measured 2026-11-25).** ECDH is 1.054× OpenSSL 3.5.5 in the bench shield (spread
   0.6–0.9 %). `perf` with front-end counters: `mulUnburned` took 97 % of its µops from the legacy decoder (14.5 G
   `idq.mite_uops` against 0.5 G `idq.dsb_uops`), OpenSSL's nistz256 almost all from the uop cache. The generated point

@@ -274,5 +274,6 @@ Performance line is measured on it.
 
 ## Backlog / deferred
 
+- **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `p521_jdouble`/`p521_jadd`, `bignum_mul_p521`/`bignum_sqr_p521`. Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here).
 - **Measure the fastest in the field** — aws-lc's P-521
   (s2n-bignum) is the likely candidate; until then the card says `fastest ?`.

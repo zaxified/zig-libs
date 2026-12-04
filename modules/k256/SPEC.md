@@ -471,6 +471,7 @@ the integers from the lattice basis) with zero-run wNAF; sign rides the fixed-ba
 
 ## Backlog / deferred
 
+- **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `secp256k1_jdouble`/`secp256k1_jadd`, `bignum_mul_p256k1`/`bignum_sqr_p256k1`. Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here).
 - **Verify speed toward libsecp256k1**: a wider G table (libsecp's window is 15, ours 10; width 12
   read 0.95× vs 0.97× in one pair of runs, inside the noise, not kept), and the limb multiply's
   instruction count (field mul latency ~80 cycles: product rows ~27, reduction ~25, store/load).
