@@ -7082,6 +7082,31 @@ test "a seek reads a sliver of a big segment, not the segment" {
     try testing.expect(counting.bytes < seek_block);
 }
 
+test "after a clean close the marked active segment seeks through the mark's index, reading a sliver" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    {
+        var w = try Log.open(testing.allocator, sim.storage(), .{ .create = true });
+        defer w.close();
+        try w.rotate(1);
+        var buf: [100]u8 = @splat(7);
+        for (0..10_000) |k| _ = try w.appendAt(@intCast(k), &buf); // ~1.25 MB
+    }
+    var counting: CountingReads = .{ .inner = sim.storage() };
+    var log = try Log.open(testing.allocator, counting.storage(), .{});
+    defer log.close();
+    // The open read the mark, the last record and the tail past it: not the segment.
+    try testing.expect(log.stats().open_mark_used);
+    try testing.expect(counting.bytes < 100_000);
+    counting.bytes = 0;
+    try testing.expectEqual(@as(u64, 7_000), (try log.seek(7_000)).?.lsn);
+    // The segment's index came with the mark: one seek block, not the segment.
+    try testing.expect(counting.bytes < 3 * @max(4096, 2 * 4096));
+    counting.bytes = 0;
+    try testing.expectEqual(@as(u64, 7_001), (try log.seekTime(7_000)).?.lsn);
+    try testing.expect(counting.bytes < 3 * @max(4096, 2 * 4096));
+}
+
 test "a reader's seeks on the newest segment read a sliver after the first, and follow appends and a seal" {
     var sim = SimStorage.init(testing.allocator);
     defer sim.deinit();
@@ -10129,8 +10154,10 @@ test "truncateBefore: whole segments, then a trim of the next, the newest left a
     var buf: [16]u8 = undefined;
     try testing.expectError(error.NotFound, log.get(2, &buf));
     try testing.expectEqualStrings("r3", try log.get(3, &buf));
-    // Again: nothing left to do, nothing written.
+    // Again: nothing left to do, nothing written (no second compaction).
+    const compactions = log.stats().compactions;
     try testing.expectEqual(TruncateBeforeStats{}, try log.truncateBefore(3));
+    try testing.expectEqual(compactions, log.stats().compactions);
     // Lower than the first record left: nothing.
     try testing.expectEqual(TruncateBeforeStats{}, try log.truncateBefore(1));
     // 7 drops segment 1 whole, then trims segment 2 to 7, 8.
@@ -10163,6 +10190,7 @@ test "truncateBefore through Concurrent, and on a log without a closed segment" 
     try c.rotate(1);
     _ = try c.append("a");
     _ = try c.append("b");
+    try testing.expectEqual(TruncateBeforeStats{}, try c.truncateBefore(1)); // nothing is below LSN 1
     try testing.expectEqual(TruncateBeforeStats{ .kept_below = true }, try c.truncateBefore(2));
     try c.rotate(2);
     _ = try c.append("c");

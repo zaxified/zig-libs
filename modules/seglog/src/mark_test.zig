@@ -377,3 +377,185 @@ test "a crash at every side effect of a close (and of the recovering open) loses
     try testing.expect(used_mark > 0);
     try testing.expect(ignored_mark > 0);
 }
+
+// ── a mark that passes its CRC but is wrong ─────────────────────────────────
+//
+// The CRC covers every byte of the mark, so a flipped byte never reaches the
+// field checks; these forge a mark whose fields lie and whose CRC is right.
+
+const tail_len_fixed = 76;
+
+/// A log of `n` records closed cleanly, its mark edited by `edit` (given the
+/// mark's bytes and the segment's size) and re-sealed with a correct CRC; then
+/// opened: the mark must be ignored, and the records all there.
+fn forgedMarkIgnored(n: usize, junk: usize, edit: *const fn ([]u8, u64) void) !void {
+    var sim = SimStorage.init(gpa);
+    defer sim.deinit();
+    try written(&sim, n);
+    if (junk != 0) try sim.appendDurable(seg1, "\x00\x01\x02\x03\x04\x05\x06\x07"[0..junk]);
+    const size: u64 = sim.fileContent(seg1).?.len;
+    const m = try gpa.dupe(u8, sim.fileContent("TAIL").?);
+    defer gpa.free(m);
+    edit(m, size);
+    std.mem.writeInt(u32, m[m.len - 4 ..][0..4], @import("crc32c").hash(m[0 .. m.len - 4]), .little);
+    try sim.installFile("TAIL", m);
+    var log = try Log.open(gpa, sim.storage(), opts);
+    defer log.close();
+    try testing.expect(!log.stats().open_mark_used);
+    try expectRecords(&log, n);
+}
+
+fn setU32(m: []u8, at: usize, v: u32) void {
+    std.mem.writeInt(u32, m[at..][0..4], v, .little);
+}
+fn setU64(m: []u8, at: usize, v: u64) void {
+    std.mem.writeInt(u64, m[at..][0..8], v, .little);
+}
+fn getU64(m: []u8, at: usize) u64 {
+    return std.mem.readInt(u64, m[at..][0..8], .little);
+}
+
+const Forge = struct {
+    fn version(m: []u8, _: u64) void {
+        setU32(m, 4, 2);
+    }
+    fn otherId(m: []u8, _: u64) void {
+        setU64(m, 8, 2);
+    }
+    fn otherBase(m: []u8, _: u64) void {
+        setU64(m, 16, 2);
+    }
+    fn compactedFlag(m: []u8, _: u64) void {
+        setU32(m, 68, 1);
+    }
+    fn unknownFlag(m: []u8, _: u64) void {
+        setU32(m, 68, 2);
+    }
+    fn pastEof(m: []u8, size: u64) void {
+        setU64(m, 24, size + 1);
+    }
+    fn longerThanLast(m: []u8, _: u64) void {
+        // The verified end 3 bytes past the last record's end (junk lies there).
+        setU64(m, 24, getU64(m, 24) + 3);
+    }
+    fn storedCrc(m: []u8, _: u64) void {
+        m[40] ^= 1;
+    }
+    fn countOff(m: []u8, _: u64) void {
+        setU64(m, 44, getU64(m, 44) + 1);
+    }
+    fn indexPastEnd(m: []u8, _: u64) void {
+        const n = std.mem.readInt(u32, m[72..76], .little);
+        std.debug.assert(n > 0);
+        // The last entry names an offset at the verified end: outside the verified bytes.
+        setU64(m, tail_len_fixed + (n - 1) * 24 + 8, getU64(m, 24));
+    }
+    fn zeroLastOff(m: []u8, _: u64) void {
+        setU64(m, 32, 0);
+    }
+    /// "No record yet" with the verified end far past the header.
+    fn emptyButNot(m: []u8, _: u64) void {
+        setU64(m, 32, 0);
+        setU64(m, 44, 0);
+    }
+};
+
+test "a mark with a right CRC and a wrong field is ignored, whichever field" {
+    try forgedMarkIgnored(120, 0, &Forge.version);
+    try forgedMarkIgnored(120, 0, &Forge.otherId);
+    try forgedMarkIgnored(120, 0, &Forge.otherBase);
+    try forgedMarkIgnored(120, 0, &Forge.compactedFlag);
+    try forgedMarkIgnored(120, 0, &Forge.unknownFlag);
+    try forgedMarkIgnored(120, 0, &Forge.pastEof);
+    try forgedMarkIgnored(120, 8, &Forge.longerThanLast);
+    try forgedMarkIgnored(120, 0, &Forge.storedCrc);
+    try forgedMarkIgnored(120, 0, &Forge.countOff);
+    try forgedMarkIgnored(120, 0, &Forge.indexPastEnd);
+    try forgedMarkIgnored(120, 0, &Forge.zeroLastOff);
+    try forgedMarkIgnored(120, 0, &Forge.emptyButNot);
+}
+
+test "a deferred-sync close, a crash that keeps the mark and punches holes in the data: no mark vouches for bytes that were not synced" {
+    var vouched: usize = 0;
+    for ([_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }) |seed| {
+        for (0..8) |point| {
+            var sim = SimStorage.init(gpa);
+            defer sim.deinit();
+            const o: seglog.Options = .{ .create = true, .index_interval = 64, .sync = .manual };
+            {
+                var log = try Log.open(gpa, sim.storage(), o);
+                defer log.close();
+                try log.rotate(1);
+                try fill(&log, 0, 30);
+                try log.sync();
+            }
+            {
+                var log = try Log.open(gpa, sim.storage(), o);
+                try fill(&log, 30, 60); // 30 appends, none synced
+                sim.crash_mode = .reorder_unsynced;
+                sim.reorder_seed = seed;
+                sim.ops_until_crash = point;
+                log.close(); // syncs, then writes the mark
+                if (!sim.crashed) {
+                    // The close got through: the power goes right after it.
+                    // The name of the mark is made durable (something else did a
+                    // directory sync), its content was never synced.
+                    sim.ops_until_crash = 1;
+                    try sim.storage().syncDir();
+                    if (Log.open(gpa, sim.storage(), o)) |l| {
+                        var again = l;
+                        again.close();
+                        return error.DidNotCrash;
+                    } else |e| try testing.expectEqual(error.Crashed, e);
+                }
+                sim.reboot();
+            }
+            var log = try Log.open(gpa, sim.storage(), o);
+            defer log.close();
+            if (log.stats().open_mark_used) vouched += 1;
+            // Whatever survived is a clean prefix: no hole, nothing past one.
+            var it = log.iterator(null);
+            defer it.deinit();
+            var k: u64 = 0;
+            while (try it.next()) |r| : (k += 1) try testing.expectEqual(k + 1, r.lsn);
+            if (k < 30) std.debug.print("DBG k={} seed={} point={}\n", .{ k, seed, point });
+            try testing.expect(k >= 30);
+            var rep = try log.verify(gpa);
+            defer rep.deinit(gpa);
+            try testing.expect(rep.clean());
+        }
+    }
+    if (vouched == 0) std.debug.print("DBG vouched 0\n", .{});
+    try testing.expect(vouched > 0);
+}
+
+test "a compacted segment that is the newest and sealed goes on after the LSN range its seal names" {
+    // The state a crash inside `truncateAfter` leaves (the later segments out of the
+    // manifest, the segment not yet cut): a compacted segment, sealed, newest.
+    var sim = SimStorage.init(gpa);
+    defer sim.deinit();
+    {
+        var log = try Log.open(gpa, sim.storage(), opts);
+        defer log.close();
+        try log.rotate(1);
+        var b: [40]u8 = undefined;
+        for (0..5) |i| _ = try log.appendAt(@intCast(i), payloadOf(&b, i)); // LSNs 1-5
+        try log.rotate(2);
+        _ = try log.appendAt(5, "six"); // LSN 6
+        _ = try log.compact(1, {}, dropLast); // LSN 5 goes: the segment's records end at 4, its seal says 5
+    }
+    // Segment 1 alone in a new manifest.
+    try sim.installFile("MANIFEST", "");
+    try Log.rebuildManifest(gpa, sim.storage(), &.{1});
+    try sim.storage().delete("TAIL");
+    var log = try Log.open(gpa, sim.storage(), opts);
+    defer log.close();
+    try testing.expectEqual(@as(?u64, null), log.activeSegment());
+    try testing.expectEqual(@as(u64, 6), log.nextLsn());
+    try log.rotate(3);
+    try testing.expectEqual(@as(u64, 6), (try log.append("again")).lsn);
+}
+
+fn dropLast(_: void, r: seglog.Record) bool {
+    return r.lsn != 5;
+}

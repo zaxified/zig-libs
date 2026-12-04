@@ -67,6 +67,7 @@ _ = try log.dropBefore(today - 30);               // never drops the newest
 - `firstLsn()`, `lastLsn()` and `isEmpty()` (null on a read-only log),
   `get(lsn, buf)` (one record's payload by LSN) and `dropBeforeLsn(lsn)` (drops the
   closed segments wholly below it) are on `Log` and `Concurrent`.
+- `truncateBefore(lsn)` removes the records below `lsn` (whole segments, then a compaction of the oldest closed one); the newest segment is never rewritten (`kept_below` in the result). `close` writes a `TAIL` mark so that the next `open` walks only what was appended after the last clean close.
 - `truncateAfter(lsn)` removes every record above `lsn` (a replicated log's uncommitted tail); the next append reuses `lsn + 1`. A raw segment only; stale positions past `lsn` after it.
 
 **Seek.** `log.seek(lsn)` and `log.seekTime(t)` return the `Position` to start
@@ -165,12 +166,12 @@ sync), 2026-09-27, NVMe ext4, best of three rounds:
 | batch 1000 × 155 B | 246 k/s | 244 k/s | 116 k/s |
 | read 1 M × 155 B | **2.4 GB/s** | 1.2 GB/s | 1.5 GB/s |
 | read 100 k × 4 KiB | 5–6 GB/s | 2.7 GB/s | 5.7 GB/s |
-| open after 155 MB | 0.07 s (walks and checks the tail) | 3.5 ms (no tail check) | 0.1 ms (no check at all) |
+| open after 155 MB | **3.3 ms** after a clean close (the `TAIL` mark; 2026-12-04, our side only) — 0.07 s with no mark (walks and checks the whole newest segment) | 3.5 ms (no tail check) | 0.1 ms (no check at all) |
 | seek to a random record | ~17 k/s (LSN index) | ~150/s | — |
 | overhead per record | 25 B (CRC, type, length, LSN, time) | 2 B (no CRC) | 7 B |
 
 What the others leave out, and seglog does: a CRC on every record and a
-check of the tail on `open` (tidwall has neither; wlog checks only when a
+check of the tail on `open` (past the last clean close's mark) (tidwall has neither; wlog checks only when a
 reader reaches the damage), an LSN and a timestamp in every record, seals on
 closed segments, preallocation, compression of closed segments, compaction,
 and a reader in another process. Writing is disk-bound for all three.

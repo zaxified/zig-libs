@@ -686,7 +686,8 @@ test "model check: random operations, crashes and reopens against an in-memory m
             return e;
         };
     }
-    std.debug.print("vopr: {d} runs, {any}\n", .{ runs, counts });
+    // Silent by default: output on stderr makes the test step exit non-zero.
+    if (std.testing.environ.getPosix("SEGLOG_VOPR") != null) std.debug.print("vopr: {d} runs, {any}\n", .{ runs, counts });
     // Teeth: every kind of thing the check is about really happened.
     if (runs >= 40) {
         try testing.expect(counts.crashes > 20);
