@@ -64,11 +64,19 @@ pub const knownhosts = @import("knownhosts.zig");
 pub const mldsa_ed25519 = @import("mldsa_ed25519.zig");
 pub const certs = @import("certs.zig");
 pub const agent = @import("agent.zig");
+/// The server's connection protocol in Go `x/crypto/ssh`'s shape: channels
+/// and requests handed to the application as a stream of events
+/// (`newServerConn`, `ServerConn.next`, `NewChannel.accept`/`reject`,
+/// `Request.reply`, `Channel.read`/`write`).
+pub const serverconn = @import("serverconn.zig");
+/// RFC 4462 `gssapi-with-mic`: the caller-supplied GSS-API seam
+/// (`userauth.ClientMethod.gssapi_with_mic`, `userauth.AuthConfig.gssapi`).
+pub const gssapi = @import("gssapi.zig");
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "SSH-2.0 (RFC 4253) **client + server** — KEX incl. ML-KEM-768 hybrid, rekeying + strict KEX, userauth (publickey/password/keyboard-interactive), multiplexed channels (exec/subsystem/shell/pty/env/signal) and client TCP/IP forwarding; vs OpenSSH-validated. **Linux-only**",
+    .doc = "SSH-2.0 (RFC 4253) **client + server** — KEX incl. ML-KEM-768 hybrid, rekeying + strict KEX, userauth (publickey/password/keyboard-interactive/hostbased/gssapi-with-mic, certificates, ssh-agent), multiplexed channels (exec/subsystem/shell/pty/env/signal), TCP/IP and Unix-socket forwarding, a Go-shaped server API, legacy algorithms as opt-ins; vs OpenSSH- and Go-validated. **Linux-only**",
     // The catalog's Platform cell. Prose, because it carries nuance the
     // `platform` enum below cannot -- "any (packer: linux)", "amd64 asm +
     // portable fallback". Rendered by `gen-catalog` alongside `doc`.
@@ -85,7 +93,7 @@ pub const meta = .{
     // sequence-number/cipher state; nothing shared/global.
     .concurrency = .single_owner,
     .model_after = "RFC 4253/4251/4252/4254 + RFC 8731 (curve25519-sha256) + RFC 8332/8709/5656 + draft-miller-sshm-mldsa44-ed25519-composite-sigs (host+user key algorithms) + RFC 8308 (ext-info / server-sig-algs); design ref ringtailsoftware/misshod (MIT) shape only, no source copied",
-    .deps = .{ "rsa", "montint", "aes192", "p521", "keycodec", "aesgcm", "mlkem", "netaddr" }, // netaddr: the `source-address` critical option's address and CIDR matching; mlkem: ML-KEM-768 of mlkem768x25519-sha256; keycodec: the host-key PEM block walk and its constant-time base64; aesgcm: aes{128,256}-gcm@openssh.com packets (std AES-GCM is 2.6x slower on Zig 0.17, #36256)
+    .deps = .{ "rsa", "montint", "aes192", "p521", "keycodec", "aesgcm", "mlkem", "netaddr", "des" }, // des: the legacy 3des-cbc opt-in (insecure_encryption_algorithms); netaddr: the `source-address` critical option's address and CIDR matching; mlkem: ML-KEM-768 of mlkem768x25519-sha256; keycodec: the host-key PEM block walk and its constant-time base64; aesgcm: aes{128,256}-gcm@openssh.com packets (std AES-GCM is 2.6x slower on Zig 0.17, #36256)
 };
 
 // ── top-level entry points (the three names parts 2 and 3 grew into) ───────
@@ -130,6 +138,8 @@ test {
     _ = mldsa_ed25519;
     _ = certs;
     _ = agent;
+    _ = serverconn;
+    _ = gssapi;
     _ = @import("interop_test.zig");
     _ = @import("stackprobe_test.zig");
     _ = @import("stackprobe2_test.zig");
