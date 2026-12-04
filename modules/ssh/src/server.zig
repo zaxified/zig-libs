@@ -51,6 +51,7 @@ const Sha512 = std.crypto.hash.sha2.Sha512;
 const X25519 = std.crypto.dh.X25519;
 const MLKem768 = @import("mlkem").MLKem768;
 const mldsa_ed25519 = @import("mldsa_ed25519.zig");
+const certs = @import("certs.zig");
 
 // ── small wire/hash helpers (mirror transport.zig privates) ─────────────────
 
@@ -743,11 +744,118 @@ fn parseMldsa44Ed25519Body(out: *mldsa_ed25519.KeyPair, bin: []const u8, passphr
     if (!std.mem.eql(u8, pb_w.buffered(), hdr.public_blob)) return error.InvalidPrivateKey;
 }
 
-/// Room a KEX reply needs for `string K_S || string signature`: the largest
-/// host key is `ssh-mldsa44-ed25519` (1371-byte blob, 2511-byte signature
-/// blob; it was 2048 for everything before the hybrid). Each reply buffer
-/// adds its method's own fields on top.
-const kex_reply_host_key_room = 4 + @import("keys.zig").mldsa_blob_len + 4 + HostKey.sig_blob_buf_len;
+/// The identity a server key exchange signs as: a host key, and optionally
+/// an OpenSSH host certificate for it (`certs`; `K_S` is then the
+/// certificate, the exchange hash still signed by the key under the plain
+/// algorithm). Borrowed for the exchange.
+pub const HostIdentity = struct {
+    key: *const HostKey,
+    certificate: ?[]const u8 = null,
+
+    pub fn of(key: *const HostKey) HostIdentity {
+        return .{ .key = key };
+    }
+
+    /// `K_S`, allocated with `gpa`.
+    pub fn publicBlob(self: HostIdentity, gpa: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+        if (self.certificate) |c| return gpa.dupe(u8, c);
+        return self.key.publicBlob(gpa);
+    }
+};
+
+// The plain-key entry points (no certificate): `…As` with `HostIdentity.of(host_key)`.
+
+pub fn curve25519KexServer(
+    out: *transport.KexResult,
+    r: *std.Io.Reader,
+    w: *std.Io.Writer,
+    ciphers: transport.CipherPair,
+    entropy: transport.Entropy,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    client_id: []const u8,
+    server_id: []const u8,
+    host_key: *const HostKey,
+    gpa: std.mem.Allocator,
+) transport.TransportError!void {
+    return curve25519KexServerAs(out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, .of(host_key), gpa);
+}
+
+pub fn ecdhNistKexServer(
+    out: *transport.KexResult,
+    r: *std.Io.Reader,
+    w: *std.Io.Writer,
+    ciphers: transport.CipherPair,
+    entropy: transport.Entropy,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    client_id: []const u8,
+    server_id: []const u8,
+    host_key: *const HostKey,
+    gpa: std.mem.Allocator,
+    kex_name: []const u8,
+) transport.TransportError!void {
+    return ecdhNistKexServerAs(out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, .of(host_key), gpa, kex_name);
+}
+
+pub fn dhGroupKexServer(
+    out: *transport.KexResult,
+    r: *std.Io.Reader,
+    w: *std.Io.Writer,
+    ciphers: transport.CipherPair,
+    entropy: transport.Entropy,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    client_id: []const u8,
+    server_id: []const u8,
+    host_key: *const HostKey,
+    gpa: std.mem.Allocator,
+    kex_name: []const u8,
+) transport.TransportError!void {
+    return dhGroupKexServerAs(out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, .of(host_key), gpa, kex_name);
+}
+
+pub fn dhGexKexServer(
+    out: *transport.KexResult,
+    r: *std.Io.Reader,
+    w: *std.Io.Writer,
+    ciphers: transport.CipherPair,
+    entropy: transport.Entropy,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    client_id: []const u8,
+    server_id: []const u8,
+    host_key: *const HostKey,
+    gpa: std.mem.Allocator,
+) transport.TransportError!void {
+    return dhGexKexServerAs(out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, .of(host_key), gpa);
+}
+
+pub fn mlkem768x25519KexServer(
+    out: *transport.KexResult,
+    r: *std.Io.Reader,
+    w: *std.Io.Writer,
+    ciphers: transport.CipherPair,
+    entropy: transport.Entropy,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    client_id: []const u8,
+    server_id: []const u8,
+    host_key: *const HostKey,
+    gpa: std.mem.Allocator,
+) transport.TransportError!void {
+    return mlkem768x25519KexServerAs(out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, .of(host_key), gpa);
+}
+
+/// A host certificate the server presents for one of its host keys
+/// (`ServerConfig.host_certificates`).
+pub const HostCertificate = struct {
+    /// The key the certificate certifies; an element of
+    /// `ServerConfig.host_keys` (compared by address).
+    key: *const HostKey,
+    /// The certificate blob (`ssh-keygen -s` output, base64-decoded), borrowed.
+    certificate: []const u8,
+};
 
 // ── server configuration ────────────────────────────────────────────────────
 
@@ -761,6 +869,16 @@ pub const ServerConfig = struct {
     /// `server_host_key_algorithms` name-list for which a key is loaded
     /// here (RFC 4253 §7.1 negotiation is client-preference-ordered).
     host_keys: []const HostKey,
+    /// OpenSSH host certificates (`certs`, `ssh-keygen -s -h`) for keys in
+    /// `host_keys`, offered ahead of the plain keys (OpenSSH's order) to a
+    /// client that lists the certificate algorithm. Each must certify an
+    /// element of `host_keys` (by address) or `serverHandshake` refuses the
+    /// configuration with `error.UnsupportedAlgorithm`; like `host_keys`
+    /// they must outlive the transport. A certificate is sent as `K_S`, so a
+    /// KEX reply carrying it must fit one packet frame
+    /// (`transport.max_write_payload`): a hybrid key certified by a hybrid CA
+    /// does not fit under `mlkem768x25519-sha256`.
+    host_certificates: []const HostCertificate = &.{},
     /// Our identification `softwareversion` (RFC 4253 §4.2) — same field
     /// name/shape as `transport.IdentificationString.softwareversion`.
     /// Defaults to the client's own constant so a server and client built
@@ -799,7 +917,7 @@ pub const ServerConfig = struct {
 /// The result goes to `out` (never returned by value: it holds `K`); the body
 /// runs one frame down and the stack it dirtied is zeroed after it, std's
 /// X25519 / ML-KEM / modexp frames included.
-pub fn curve25519KexServer(
+pub fn curve25519KexServerAs(
     out: *transport.KexResult,
     r: *std.Io.Reader,
     w: *std.Io.Writer,
@@ -809,10 +927,10 @@ pub fn curve25519KexServer(
     server_kexinit_payload: []const u8,
     client_id: []const u8,
     server_id: []const u8,
-    host_key: *const HostKey,
+    host: HostIdentity,
     gpa: std.mem.Allocator,
 ) transport.TransportError!void {
-    return burn.run(burn.kex_x25519_burn, transport.TransportError!void, curve25519KexServerInto, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host_key, gpa });
+    return burn.run(burn.kex_x25519_burn, transport.TransportError!void, curve25519KexServerInto, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa });
 }
 
 fn curve25519KexServerInto(
@@ -825,10 +943,10 @@ fn curve25519KexServerInto(
     server_kexinit_payload: []const u8,
     client_id: []const u8,
     server_id: []const u8,
-    host_key: *const HostKey,
+    host: HostIdentity,
     gpa: std.mem.Allocator,
 ) transport.TransportError!void {
-    out.* = try curve25519KexServerBody(r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host_key, gpa);
+    out.* = try curve25519KexServerBody(r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa);
 }
 
 /// Run the server side of curve25519-sha256 key exchange (RFC 8731): receive
@@ -856,7 +974,7 @@ fn curve25519KexServerBody(
     server_kexinit_payload: []const u8,
     client_id: []const u8,
     server_id: []const u8,
-    host_key: *const HostKey,
+    host: HostIdentity,
     gpa: std.mem.Allocator,
 ) transport.TransportError!transport.KexResult {
     // SSH_MSG_KEX_ECDH_INIT: byte || string Q_C.
@@ -883,7 +1001,7 @@ fn curve25519KexServerBody(
     defer std.crypto.secureZero(u8, &kmbuf);
     const k_mpint = encodeMpint(&kmbuf, &shared);
 
-    const k_s = try host_key.publicBlob(gpa);
+    const k_s = try host.publicBlob(gpa);
     defer gpa.free(k_s);
 
     // H = SHA256(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K).
@@ -901,12 +1019,13 @@ fn curve25519KexServerBody(
         sh.final(&h);
     }
 
-    const sig = try host_key.sign(gpa, &h);
+    const sig = try host.key.sign(gpa, &h);
     defer gpa.free(sig);
 
     // SSH_MSG_KEX_ECDH_REPLY: byte || string K_S || string Q_S || string sig.
-    var obuf: [kex_reply_host_key_room + 256]u8 = undefined;
-    var ow: std.Io.Writer = .fixed(&obuf);
+    const obuf = try gpa.alloc(u8, 256 + 8 + k_s.len + sig.len);
+    defer gpa.free(obuf);
+    var ow: std.Io.Writer = .fixed(obuf);
     try ow.writeByte(@backingInt(messages.MessageType.SSH_MSG_KEXDH_REPLY));
     try messages.writeString(&ow, k_s);
     try messages.writeString(&ow, &q_s);
@@ -931,7 +1050,7 @@ fn isCurve25519Kex(name: []const u8) bool {
 ///
 /// The result goes to `out` (never returned by value: it holds `K`); the body
 /// runs one frame down and the stack it dirtied is zeroed after it.
-pub fn ecdhNistKexServer(
+pub fn ecdhNistKexServerAs(
     out: *transport.KexResult,
     r: *std.Io.Reader,
     w: *std.Io.Writer,
@@ -941,11 +1060,11 @@ pub fn ecdhNistKexServer(
     server_kexinit_payload: []const u8,
     client_id: []const u8,
     server_id: []const u8,
-    host_key: *const HostKey,
+    host: HostIdentity,
     gpa: std.mem.Allocator,
     kex_name: []const u8,
 ) transport.TransportError!void {
-    return burn.run(burn.kex_ecdh_burn, transport.TransportError!void, ecdhNistKexServerInto, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host_key, gpa, kex_name });
+    return burn.run(burn.kex_ecdh_burn, transport.TransportError!void, ecdhNistKexServerInto, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa, kex_name });
 }
 
 fn ecdhNistKexServerInto(
@@ -958,12 +1077,12 @@ fn ecdhNistKexServerInto(
     server_kexinit_payload: []const u8,
     client_id: []const u8,
     server_id: []const u8,
-    host_key: *const HostKey,
+    host: HostIdentity,
     gpa: std.mem.Allocator,
     kex_name: []const u8,
 ) transport.TransportError!void {
     switch (transport.EcdhNist.forName(kex_name) orelse return error.UnsupportedAlgorithm) {
-        inline else => |c| try ecdhNistKexServerBody(c, out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host_key, gpa),
+        inline else => |c| try ecdhNistKexServerBody(c, out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa),
     }
 }
 
@@ -982,7 +1101,7 @@ fn ecdhNistKexServerBody(
     server_kexinit_payload: []const u8,
     client_id: []const u8,
     server_id: []const u8,
-    host_key: *const HostKey,
+    host: HostIdentity,
     gpa: std.mem.Allocator,
 ) transport.TransportError!void {
     // SSH_MSG_KEX_ECDH_INIT: byte || string Q_C.
@@ -997,18 +1116,19 @@ fn ecdhNistKexServerBody(
     var shared = try transport.ecdhNistShared(c, &kp.secret, q_c);
     defer std.crypto.secureZero(u8, &shared);
 
-    const k_s = try host_key.publicBlob(gpa);
+    const k_s = try host.publicBlob(gpa);
     defer gpa.free(k_s);
 
     out.* = .{};
     try transport.ecdhNistFinish(c, out, &shared, client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, q_c, &kp.public);
 
-    const sig = try host_key.sign(gpa, out.hash());
+    const sig = try host.key.sign(gpa, out.hash());
     defer gpa.free(sig);
 
     // SSH_MSG_KEX_ECDH_REPLY: byte || string K_S || string Q_S || string sig.
-    var obuf: [kex_reply_host_key_room + 256]u8 = undefined;
-    var ow: std.Io.Writer = .fixed(&obuf);
+    const obuf = try gpa.alloc(u8, 256 + 8 + k_s.len + sig.len);
+    defer gpa.free(obuf);
+    var ow: std.Io.Writer = .fixed(obuf);
     try ow.writeByte(@backingInt(messages.MessageType.SSH_MSG_KEXDH_REPLY));
     try messages.writeString(&ow, k_s);
     try messages.writeString(&ow, &kp.public);
@@ -1021,7 +1141,7 @@ fn ecdhNistKexServerBody(
 /// The result goes to `out` (never returned by value: it holds `K`); the body
 /// runs one frame down and the stack it dirtied is zeroed after it, std's
 /// X25519 / ML-KEM / modexp frames included.
-pub fn dhGroupKexServer(
+pub fn dhGroupKexServerAs(
     out: *transport.KexResult,
     r: *std.Io.Reader,
     w: *std.Io.Writer,
@@ -1031,11 +1151,11 @@ pub fn dhGroupKexServer(
     server_kexinit_payload: []const u8,
     client_id: []const u8,
     server_id: []const u8,
-    host_key: *const HostKey,
+    host: HostIdentity,
     gpa: std.mem.Allocator,
     kex_name: []const u8,
 ) transport.TransportError!void {
-    return burn.run(burn.kex_dh_burn, transport.TransportError!void, dhGroupKexServerInto, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host_key, gpa, kex_name });
+    return burn.run(burn.kex_dh_burn, transport.TransportError!void, dhGroupKexServerInto, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa, kex_name });
 }
 
 fn dhGroupKexServerInto(
@@ -1048,11 +1168,11 @@ fn dhGroupKexServerInto(
     server_kexinit_payload: []const u8,
     client_id: []const u8,
     server_id: []const u8,
-    host_key: *const HostKey,
+    host: HostIdentity,
     gpa: std.mem.Allocator,
     kex_name: []const u8,
 ) transport.TransportError!void {
-    out.* = try dhGroupKexServerBody(r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host_key, gpa, kex_name);
+    out.* = try dhGroupKexServerBody(r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa, kex_name);
 }
 
 /// Responder side of classic MODP Diffie-Hellman key exchange (RFC 4253 §8.1,
@@ -1073,7 +1193,7 @@ fn dhGroupKexServerBody(
     server_kexinit_payload: []const u8,
     client_id: []const u8,
     server_id: []const u8,
-    host_key: *const HostKey,
+    host: HostIdentity,
     gpa: std.mem.Allocator,
     kex_name: []const u8,
 ) transport.TransportError!transport.KexResult {
@@ -1105,7 +1225,7 @@ fn dhGroupKexServerBody(
     defer std.crypto.secureZero(u8, &kbuf);
     const k_mag = try transport.dhPowModPrime(group.prime, e, yb, &kbuf);
 
-    const k_s = try host_key.publicBlob(gpa);
+    const k_s = try host.publicBlob(gpa);
     defer gpa.free(k_s);
 
     var res = transport.KexResult{ .hash_len = if (group.sha512) 64 else 32 };
@@ -1138,12 +1258,13 @@ fn dhGroupKexServerBody(
         res.k_enc_len = @intCast(kw.buffered().len);
     }
 
-    const sig = try host_key.sign(gpa, res.hash());
+    const sig = try host.key.sign(gpa, res.hash());
     defer gpa.free(sig);
 
     // SSH_MSG_KEXDH_REPLY: byte || string K_S || mpint f || string sig.
-    var obuf: [8 + transport.dh_max_prime_len + kex_reply_host_key_room]u8 = undefined;
-    var ow: std.Io.Writer = .fixed(&obuf);
+    const obuf = try gpa.alloc(u8, 8 + transport.dh_max_prime_len + 8 + k_s.len + sig.len);
+    defer gpa.free(obuf);
+    var ow: std.Io.Writer = .fixed(obuf);
     try ow.writeByte(@backingInt(messages.MessageType.SSH_MSG_KEXDH_REPLY));
     try messages.writeString(&ow, k_s);
     try messages.writeMpint(&ow, f);
@@ -1157,7 +1278,7 @@ fn dhGroupKexServerBody(
 ///
 /// The result goes to `out` (never returned by value: it holds `K`); the body
 /// runs one frame down and the stack it dirtied is zeroed after it.
-pub fn dhGexKexServer(
+pub fn dhGexKexServerAs(
     out: *transport.KexResult,
     r: *std.Io.Reader,
     w: *std.Io.Writer,
@@ -1167,10 +1288,10 @@ pub fn dhGexKexServer(
     server_kexinit_payload: []const u8,
     client_id: []const u8,
     server_id: []const u8,
-    host_key: *const HostKey,
+    host: HostIdentity,
     gpa: std.mem.Allocator,
 ) transport.TransportError!void {
-    return burn.run(burn.kex_gex_burn, transport.TransportError!void, dhGexKexServerBody, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host_key, gpa });
+    return burn.run(burn.kex_gex_burn, transport.TransportError!void, dhGexKexServerBody, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa });
 }
 
 /// Which of this module's fixed groups answers a GEX_REQUEST (min, n, max):
@@ -1201,7 +1322,7 @@ fn dhGexKexServerBody(
     server_kexinit_payload: []const u8,
     client_id: []const u8,
     server_id: []const u8,
-    host_key: *const HostKey,
+    host: HostIdentity,
     gpa: std.mem.Allocator,
 ) transport.TransportError!void {
     const g = [_]u8{2};
@@ -1245,18 +1366,19 @@ fn dhGexKexServerBody(
     defer std.crypto.secureZero(u8, &kbuf);
     const k_mag = try transport.dhPowModPrime(group.prime, e, yb, &kbuf);
 
-    const k_s = try host_key.publicBlob(gpa);
+    const k_s = try host.publicBlob(gpa);
     defer gpa.free(k_s);
 
     out.* = .{};
     try transport.gexFinish(out, client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, req, group.prime, &g, e, f, k_mag);
 
-    const sig = try host_key.sign(gpa, out.hash());
+    const sig = try host.key.sign(gpa, out.hash());
     defer gpa.free(sig);
 
     // SSH_MSG_KEX_DH_GEX_REPLY: byte || string K_S || mpint f || string sig.
-    var obuf: [8 + transport.dh_max_prime_len + kex_reply_host_key_room]u8 = undefined;
-    var ow: std.Io.Writer = .fixed(&obuf);
+    const obuf = try gpa.alloc(u8, 8 + transport.dh_max_prime_len + 8 + k_s.len + sig.len);
+    defer gpa.free(obuf);
+    var ow: std.Io.Writer = .fixed(obuf);
     try ow.writeByte(transport.msg_kex_dh_gex_reply);
     try messages.writeString(&ow, k_s);
     try messages.writeMpint(&ow, f);
@@ -1269,7 +1391,7 @@ fn dhGexKexServerBody(
 /// The result goes to `out` (never returned by value: it holds `K`); the body
 /// runs one frame down and the stack it dirtied is zeroed after it, std's
 /// X25519 / ML-KEM / modexp frames included.
-pub fn mlkem768x25519KexServer(
+pub fn mlkem768x25519KexServerAs(
     out: *transport.KexResult,
     r: *std.Io.Reader,
     w: *std.Io.Writer,
@@ -1279,10 +1401,10 @@ pub fn mlkem768x25519KexServer(
     server_kexinit_payload: []const u8,
     client_id: []const u8,
     server_id: []const u8,
-    host_key: *const HostKey,
+    host: HostIdentity,
     gpa: std.mem.Allocator,
 ) transport.TransportError!void {
-    return burn.run(burn.kex_mlkem_burn, transport.TransportError!void, mlkem768x25519KexServerInto, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host_key, gpa });
+    return burn.run(burn.kex_mlkem_burn, transport.TransportError!void, mlkem768x25519KexServerInto, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa });
 }
 
 fn mlkem768x25519KexServerInto(
@@ -1295,10 +1417,10 @@ fn mlkem768x25519KexServerInto(
     server_kexinit_payload: []const u8,
     client_id: []const u8,
     server_id: []const u8,
-    host_key: *const HostKey,
+    host: HostIdentity,
     gpa: std.mem.Allocator,
 ) transport.TransportError!void {
-    out.* = try mlkem768x25519KexServerBody(r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host_key, gpa);
+    out.* = try mlkem768x25519KexServerBody(r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa);
 }
 
 /// Responder side of `mlkem768x25519-sha256` (OpenSSH's post-quantum hybrid),
@@ -1317,7 +1439,7 @@ fn mlkem768x25519KexServerBody(
     server_kexinit_payload: []const u8,
     client_id: []const u8,
     server_id: []const u8,
-    host_key: *const HostKey,
+    host: HostIdentity,
     gpa: std.mem.Allocator,
 ) transport.TransportError!transport.KexResult {
     // SSH_MSG_KEX_ECDH_INIT: byte || string C.
@@ -1354,7 +1476,7 @@ fn mlkem768x25519KexServerBody(
     @memcpy(sreply[0..transport.mlkem_ct_len], &enc.ciphertext);
     @memcpy(sreply[transport.mlkem_ct_len..transport.mlkem_sreply_len], &x_kp.public_key);
 
-    const k_s = try host_key.publicBlob(gpa);
+    const k_s = try host.publicBlob(gpa);
     defer gpa.free(k_s);
 
     var res = transport.KexResult{ .hash_len = 32 };
@@ -1374,12 +1496,13 @@ fn mlkem768x25519KexServerBody(
         sh.final(res.exchange_hash[0..32]);
     }
 
-    const sig = try host_key.sign(gpa, res.hash());
+    const sig = try host.key.sign(gpa, res.hash());
     defer gpa.free(sig);
 
     // SSH_MSG_KEX_ECDH_REPLY: byte || string K_S || string S || string sig.
-    var obuf: [16 + transport.mlkem_sreply_len + kex_reply_host_key_room]u8 = undefined;
-    var ow: std.Io.Writer = .fixed(&obuf);
+    const obuf = try gpa.alloc(u8, 16 + transport.mlkem_sreply_len + 8 + k_s.len + sig.len);
+    defer gpa.free(obuf);
+    var ow: std.Io.Writer = .fixed(obuf);
     try ow.writeByte(@backingInt(messages.MessageType.SSH_MSG_KEXDH_REPLY));
     try messages.writeString(&ow, k_s);
     try messages.writeString(&ow, &sreply);
@@ -1452,6 +1575,8 @@ pub fn serverHandshake(t: *transport.Transport, gpa: std.mem.Allocator, config: 
     t.role = .server;
     t.gpa = gpa;
     t.server_host_keys = config.host_keys;
+    for (config.host_certificates) |hc| try checkHostCertificate(gpa, config.host_keys, hc);
+    t.server_host_certificates = config.host_certificates;
     t.algorithms = config.algorithms;
     try t.algorithms.validate(); // before the version exchange: nothing sent yet
 
@@ -1516,6 +1641,21 @@ pub fn serverHandshake(t: *transport.Transport, gpa: std.mem.Allocator, config: 
             else => return error.ProtocolError,
         }
     }
+}
+
+/// `hc` must be a certificate whose key is one of `host_keys` (`hc.key`
+/// pointing into the slice) and certifies exactly that key.
+fn checkHostCertificate(gpa: std.mem.Allocator, host_keys: []const HostKey, hc: HostCertificate) transport.TransportError!void {
+    const in_list = for (host_keys) |*k| {
+        if (k == hc.key) break true;
+    } else false;
+    if (!in_list) return error.UnsupportedAlgorithm;
+    var cert: certs.Certificate = undefined;
+    cert.parse(hc.certificate) catch return error.UnsupportedAlgorithm;
+    if (cert.cert_type != .host) return error.UnsupportedAlgorithm;
+    const blob = try hc.key.publicBlob(gpa);
+    defer gpa.free(blob);
+    if (!std.mem.eql(u8, blob, cert.key().blob)) return error.UnsupportedAlgorithm;
 }
 
 /// What the initial exchange learned that the handshake still needs.
@@ -1594,16 +1734,28 @@ fn serverKexRoundBody(
     // sent `ours`).
     const algs = t.algorithms;
     const kex_name = try pickTheirs(client_kex.kex_algorithms, algs.kex, &transport.supported_kex_algorithms);
-    var host_key: ?*const HostKey = null;
+    var identity: ?HostIdentity = null;
+    var hk_name: []const u8 = undefined;
     outer: for (client_kex.server_host_key_algorithms) |name| {
-        for (t.server_host_keys) |*hk| {
-            if (std.mem.eql(u8, name, hk.algorithmName())) {
-                host_key = hk;
+        if (certs.algorithmFor(name)) |ca| {
+            for (t.server_host_certificates) |hc| {
+                if (std.mem.eql(u8, ca.plain, hc.key.algorithmName())) {
+                    identity = .{ .key = hc.key, .certificate = hc.certificate };
+                    hk_name = ca.name;
+                    break :outer;
+                }
+            }
+            continue;
+        }
+        for (t.server_host_keys) |*key| {
+            if (std.mem.eql(u8, name, key.algorithmName())) {
+                identity = .of(key);
+                hk_name = key.algorithmName();
                 break :outer;
             }
         }
     }
-    const hk = host_key orelse return error.UnsupportedAlgorithm;
+    const hk = identity orelse return error.UnsupportedAlgorithm;
     const cipher_c2s = try pickTheirs(client_kex.encryption_algorithms_client_to_server, algs.ciphers, &transport.supported_encryption_algorithms);
     const cipher_s2c = try pickTheirs(client_kex.encryption_algorithms_server_to_client, algs.ciphers, &transport.supported_encryption_algorithms);
     // MAC only matters for a non-AEAD cipher (mirrors the client's policy),
@@ -1631,7 +1783,7 @@ fn serverKexRoundBody(
     // to keep past this function returning and freeing `client_kex`.
     t.negotiated = .{
         .kex = kex_name,
-        .host_key = hk.algorithmName(),
+        .host_key = hk_name,
         .cipher_c2s = cipher_c2s,
         .cipher_s2c = cipher_s2c,
         .mac_c2s = mac_c2s,
@@ -1647,7 +1799,7 @@ fn serverKexRoundBody(
         const guess_ok = client_kex.kex_algorithms.len > 0 and
             std.mem.eql(u8, client_kex.kex_algorithms[0], kex_name) and
             client_kex.server_host_key_algorithms.len > 0 and
-            std.mem.eql(u8, client_kex.server_host_key_algorithms[0], hk.algorithmName());
+            std.mem.eql(u8, client_kex.server_host_key_algorithms[0], hk_name);
         if (!guess_ok) {
             _ = try transport.readKexPacket(t.reader, ciphers, scratch);
         }
@@ -1663,15 +1815,15 @@ fn serverKexRoundBody(
     var kex_result: transport.KexResult = .{};
     defer kex_result.zeroize();
     if (transport.isMlkemKex(kex_name))
-        try mlkem768x25519KexServer(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa)
+        try mlkem768x25519KexServerAs(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa)
     else if (isCurve25519Kex(kex_name))
-        try curve25519KexServer(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa)
+        try curve25519KexServerAs(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa)
     else if (transport.isEcdhNistKex(kex_name))
-        try ecdhNistKexServer(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa, kex_name)
+        try ecdhNistKexServerAs(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa, kex_name)
     else if (transport.isDhGexKex(kex_name))
-        try dhGexKexServer(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa)
+        try dhGexKexServerAs(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa)
     else
-        try dhGroupKexServer(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa, kex_name);
+        try dhGroupKexServerAs(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa, kex_name);
 
     if (t.session_id == null) t.session_id = transport.SessionId.from(kex_result.hash());
 

@@ -62,6 +62,7 @@ pub const knownhosts = @import("knownhosts.zig");
 /// (raw sign/verify and the seed-held key pair `HostKey.mldsa44_ed25519`
 /// carries).
 pub const mldsa_ed25519 = @import("mldsa_ed25519.zig");
+pub const certs = @import("certs.zig");
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
@@ -126,6 +127,7 @@ test {
     _ = keys;
     _ = knownhosts;
     _ = mldsa_ed25519;
+    _ = certs;
     _ = @import("interop_test.zig");
     _ = @import("stackprobe_test.zig");
     _ = @import("stackprobe2_test.zig");
