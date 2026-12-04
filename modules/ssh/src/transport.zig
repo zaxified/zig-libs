@@ -1060,6 +1060,15 @@ pub const max_write_payload: usize = write_frame_len - 85;
 /// `cipher`'s state (computing padding, encrypting, appending the MAC as
 /// needed), then flush. Advances the sequence number.
 pub fn writePacket(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, payload: []const u8) TransportError!void {
+    try writePacketUnflushed(w, cipher, entropy, payload);
+    try w.flush();
+}
+
+/// `writePacket` without the flush: the packet sits in `w`'s buffer (or has
+/// already drained, if the buffer filled) until the caller flushes. For a run
+/// of packets the caller sends back to back (channel data): one write
+/// syscall per buffer instead of one per packet.
+pub fn writePacketUnflushed(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, payload: []const u8) TransportError!void {
     // The body's 8 KiB buffer holds the plaintext packet (a password in
     // userauth) and the cipher's per-packet key material: one frame down,
     // its stack zeroed after it.
@@ -1085,7 +1094,6 @@ fn writePacketBody(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, pa
             @memcpy(buf[5 .. 5 + payload.len], payload);
             entropy.fill(buf[5 + payload.len .. total]);
             try w.writeAll(buf[0..total]);
-            try w.flush();
             try bumpSequence(&st.sequence_number, &st.under_key);
         },
         .chacha20_poly1305 => |*st| {
@@ -1109,7 +1117,6 @@ fn writePacketBody(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, pa
             Poly1305.create(&tag, buf[0 .. 4 + pkt_len], &polykey);
             @memcpy(buf[4 + pkt_len .. 4 + pkt_len + 16], &tag);
             try w.writeAll(buf[0..total]);
-            try w.flush();
             try bumpSequence(&st.sequence_number, &st.under_key);
         },
         .aes_ctr_hmac => |*st| {
@@ -1137,7 +1144,6 @@ fn writePacketBody(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, pa
             }
             @memcpy(buf[total_pt .. total_pt + mlen], mac[0..mlen]);
             try w.writeAll(buf[0 .. total_pt + mlen]);
-            try w.flush();
             try bumpSequence(&st.sequence_number, &st.under_key);
         },
         .aes_gcm => |*st| {
@@ -1164,7 +1170,6 @@ fn writePacketBody(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, pa
             }
             @memcpy(buf[4 + pkt_len .. 4 + pkt_len + 16], &tag);
             try w.writeAll(buf[0..total]);
-            try w.flush();
             st.invocation_counter +%= 1;
             try bumpSequence(&st.sequence_number, &st.under_key);
         },
@@ -3176,9 +3181,23 @@ pub const Transport = struct {
     /// through `write_cipher` — first re-keying if a `rekey_limit_*` has been
     /// reached.
     pub fn sendPacket(t: *Transport, payload: []const u8) TransportError!void {
+        try t.sendPacketUnflushed(payload);
+        try t.flush();
+    }
+
+    /// `sendPacket` leaving the packet in the writer's buffer: for a burst
+    /// of packets, followed by `flush` before the caller waits for the peer.
+    /// A re-exchange started here flushes everything before it (its KEXINIT
+    /// goes out through `writePacket`), so the order on the wire holds.
+    pub fn sendPacketUnflushed(t: *Transport, payload: []const u8) TransportError!void {
         if (t.wantsRekey()) try t.rekey();
-        try writePacket(t.writer, &t.write_cipher, t.entropy, payload);
+        try writePacketUnflushed(t.writer, &t.write_cipher, t.entropy, payload);
         t.noteTraffic(payload.len);
+    }
+
+    /// Push out whatever `sendPacketUnflushed` left in the writer.
+    pub fn flush(t: *Transport) TransportError!void {
+        try t.writer.flush();
     }
 
     /// Receive the next packet for the layers above through `read_cipher`

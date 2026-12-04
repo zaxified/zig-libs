@@ -654,7 +654,12 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
   case. Effort: small-medium for certificates and the agent client, each.
   Size: months in total (a server API in Go's shape, an agent client, certificates, GSSAPI, the legacy opt-ins: each its own piece with Go/OpenSSH interop tests).
 - **SFTP client** (draft-ietf-secsh-filexfer-02 v3). File transfer is the other reason people use SSH from a
-  library (russh and libssh2 have it). It would be its own module on top of `subsystem`; no sibling exists.
+  library (russh and libssh2 have it). Decided 2026-12-04: its own module (`sftp`) on top of this
+  module's `subsystem` channel, not part of `ssh`. Reasons: Go keeps it out of `x/crypto/ssh` too (it is
+  `github.com/pkg/sftp`), russh ships it as the separate crate `russh-sftp`; it is a file protocol with
+  its own packet grammar, versioning (v3 vs the later drafts) and file-system semantics that a
+  transport consumer (netconf, a git client) should not compile or audit; and it needs nothing from
+  `ssh` beyond a byte stream, which `subsystem` already gives. No sibling exists yet.
   Effort: large. Fits the scope.
   Size: weeks (a new module over `subsystem`, draft-02 v3 packets, OpenSSH sftp-server interop).
 

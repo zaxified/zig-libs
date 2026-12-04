@@ -673,16 +673,19 @@ test "live: sshd re-keys every 32 KiB (RekeyLimit) while we read 300 KB — our 
     try std.testing.expect(fx.t.kex_count >= 5);
 }
 
-test "live: our client re-keys every 16 KiB while sending 200 KB to sshd — sshd follows" {
+test "live: our client re-keys every 8 KiB while sending 200 KB to sshd — sshd follows" {
     // Now WE start each re-exchange (`rekey_limit_bytes`), from inside
     // `sendPacket`, while sshd may still be sending (window adjusts); those
-    // packets must be queued and delivered after the exchange.
+    // packets must be queued and delivered after the exchange. The data
+    // packets carry `max_send_chunk` (about 8 KiB) each, so a limit of 8 KiB
+    // re-keys every second packet: a dozen exchanges over the 200 KB, with
+    // unflushed data packets ahead of each KEXINIT.
     const gpa = std.testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
     var fx = try Sshd.start(gpa, threaded.io(), .{});
     defer fx.deinit();
-    fx.t.rekey_limit_bytes = 16 * 1024;
+    fx.t.rekey_limit_bytes = 8 * 1024;
     const input = try gpa.alloc(u8, 200_000);
     defer gpa.free(input);
     for (input, 0..) |*b, i| b.* = @intCast('a' + i % 26);

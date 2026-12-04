@@ -48,10 +48,12 @@ pub const default_max_packet_size: u32 = 32 * 1024;
 
 /// The largest channel-data chunk this module will *send* in one packet,
 /// whatever the peer advertises. Bounded by `transport.writePacket`'s
-/// internal packet buffer (8 KiB) minus the CHANNEL_DATA header, padding and
-/// MAC; the peer's `maximum packet size` is honoured on top of this
-/// (`@min` of the two).
-pub const max_send_chunk: u32 = 4096;
+/// internal packet buffer: `transport.max_write_payload` less the
+/// CHANNEL_EXTENDED_DATA header (byte, two uint32 and the string length:
+/// 13). The peer's `maximum packet size` is honoured on top of this (`@min`
+/// of the two). 4096 until 2026-12-04: half of what the frame carries, and
+/// twice the packets (and write syscalls) for bulk data.
+pub const max_send_chunk: u32 = transport.max_write_payload - 13;
 
 /// Cap on collected stdout/stderr in the one-shot `exec` helper.
 pub const default_max_output: usize = 8 * 1024 * 1024;
@@ -435,6 +437,8 @@ pub const Session = struct {
         var rest = data;
         while (rest.len > 0) {
             while (self.ch.remote_window == 0) {
+                // What is buffered goes out before waiting for the peer.
+                try self.t.flush();
                 if (self.ch.got_close) return error.ChannelClosed;
                 _ = try self.pumpOnce();
             }
@@ -444,10 +448,11 @@ pub const Session = struct {
             var w: std.Io.Writer = .fixed(&buf);
             try writeChannelHeader(&w, .SSH_MSG_CHANNEL_DATA, self.ch.remote_id);
             try messages.writeString(&w, rest[0..n]);
-            try self.t.sendPacket(w.buffered());
+            try self.t.sendPacketUnflushed(w.buffered());
             self.ch.remote_window -= @intCast(n);
             rest = rest[n..];
         }
+        try self.t.flush();
     }
 
     /// §5.3 SSH_MSG_CHANNEL_EOF — "no more data from me".
@@ -1679,12 +1684,17 @@ const Server = struct {
         var rest = data;
         while (rest.len > 0) {
             while (sc.ch.remote_window == 0) {
+                // What is buffered goes out before waiting for the peer.
+                try srv.t.flush();
                 if (sc.ch.got_close) return false;
                 if (srv.disconnected) return error.ChannelClosed;
                 const pkt = try srv.t.recvPacket(srv.scratch);
                 try srv.dispatch(pkt.payload);
             }
-            if (sc.ch.got_close) return false;
+            if (sc.ch.got_close) {
+                try srv.t.flush();
+                return false;
+            }
             const limit = @min(@min(sc.ch.remote_max_packet, max_send_chunk), sc.ch.remote_window);
             const n = @min(@as(usize, limit), rest.len);
             var buf: [max_send_chunk + 64]u8 = undefined;
@@ -1696,10 +1706,11 @@ const Server = struct {
                 try writeChannelHeader(&w, .SSH_MSG_CHANNEL_DATA, sc.ch.remote_id);
             }
             try messages.writeString(&w, rest[0..n]);
-            try srv.t.sendPacket(w.buffered());
+            try srv.t.sendPacketUnflushed(w.buffered());
             sc.ch.remote_window -= @intCast(n);
             rest = rest[n..];
         }
+        try srv.t.flush();
         return true;
     }
 };
@@ -1867,6 +1878,8 @@ test "max_send_chunk fits in one binary packet" {
     // chunk plus CHANNEL_EXTENDED_DATA header, padding and a 32-byte MAC
     // must stay under it or `exec` would fail on large output.
     try std.testing.expect(max_send_chunk + 13 + 16 + 32 + 4 < 8192);
+    // And it is exactly what the frame promises under every cipher.
+    try std.testing.expectEqual(transport.max_write_payload, max_send_chunk + 13);
 }
 
 test "delivered flow-control and output-cap defaults are pinned to their documented values" {
