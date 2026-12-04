@@ -37,9 +37,6 @@ fn zeroScaled(v: f64, scale: f64) bool {
 fn ema(period: usize, un: Unstable) Error!EmaCore {
     return EmaCore.init(.{ .period = period, .unstable = un });
 }
-fn emaLb(period: usize, un: Unstable) usize {
-    return EmaCore.lookbackOf(period, un, .sma);
-}
 
 // ── TRIX ────────────────────────────────────────────────────────────────────
 
@@ -68,7 +65,7 @@ pub const TRIX = struct {
         try p.unstable.check();
     }
     pub fn lookback(p: Params) usize {
-        return 3 * emaLb(p.period, p.unstable) + 1;
+        return 3 * smooth.emaLb(p.period, p.unstable) + 1;
     }
     pub fn ringLen(_: Params) usize {
         return 0;
@@ -350,7 +347,7 @@ pub const ERI = struct {
         try p.unstable.check();
     }
     pub fn lookback(p: Params) usize {
-        return emaLb(p.period, p.unstable);
+        return smooth.emaLb(p.period, p.unstable);
     }
     pub fn ringLen(_: Params) usize {
         return 0;
@@ -414,7 +411,7 @@ pub const DOSC = struct {
         try p.unstable.check();
     }
     pub fn lookback(p: Params) usize {
-        return rsi_.RsiCore.lookback(.{ .period = p.period, .unstable = p.unstable }) + emaLb(p.first, p.unstable) + emaLb(p.second, p.unstable) + p.signal - 1;
+        return rsi_.RsiCore.lookback(.{ .period = p.period, .unstable = p.unstable }) + smooth.emaLb(p.first, p.unstable) + smooth.emaLb(p.second, p.unstable) + p.signal - 1;
     }
     pub fn ringLen(_: Params) usize {
         return 0;
@@ -632,7 +629,7 @@ pub const PSO = struct {
         try p.unstable.check();
     }
     pub fn lookback(p: Params) usize {
-        return p.fastk - 1 + 2 * emaLb(p.ema, p.unstable);
+        return p.fastk - 1 + 2 * smooth.emaLb(p.ema, p.unstable);
     }
     pub fn ringLen(p: Params) usize {
         return p.fastk;
@@ -762,7 +759,7 @@ pub const SMI = struct {
         try p.unstable.check();
     }
     pub fn lookback(p: Params) usize {
-        return p.period - 1 + emaLb(p.slow, p.unstable) + emaLb(p.fast, p.unstable) + emaLb(p.signal, p.unstable);
+        return p.period - 1 + smooth.emaLb(p.slow, p.unstable) + smooth.emaLb(p.fast, p.unstable) + smooth.emaLb(p.signal, p.unstable);
     }
     pub fn ringLen(p: Params) usize {
         return p.period;
@@ -846,7 +843,7 @@ pub const TSI = struct {
         try p.unstable.check();
     }
     pub fn lookback(p: Params) usize {
-        return 1 + emaLb(p.first, p.unstable) + emaLb(p.second, p.unstable);
+        return 1 + smooth.emaLb(p.first, p.unstable) + smooth.emaLb(p.second, p.unstable);
     }
     pub fn ringLen(_: Params) usize {
         return 0;
@@ -940,7 +937,7 @@ pub const WAVETREND = struct {
         try p.unstable.check();
     }
     pub fn lookback(p: Params) usize {
-        return 2 * emaLb(p.channel, p.unstable) + emaLb(p.average, p.unstable) + p.signal - 1;
+        return 2 * smooth.emaLb(p.channel, p.unstable) + smooth.emaLb(p.average, p.unstable) + p.signal - 1;
     }
     pub fn ringLen(_: Params) usize {
         return 0;

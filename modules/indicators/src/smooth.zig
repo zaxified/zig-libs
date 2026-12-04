@@ -16,6 +16,11 @@ const SliceSrc = core.SliceSrc;
 const RingSrc = core.RingSrc;
 const PeekSrc = core.PeekSrc;
 
+/// Lookback of an `EmaCore` seeded with the SMA, for composites that build EMA chains.
+pub inline fn emaLb(period: usize, un: Unstable) usize {
+    return EmaCore.lookbackOf(period, un, .sma);
+}
+
 // ── generic drivers over a core ─────────────────────────────────────────────
 
 /// Batch driver for a single-input, single-output core. `Core` provides
