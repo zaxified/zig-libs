@@ -1640,7 +1640,7 @@ fn askFull(r: *Resolver, server: netaddr.Ip, name: []const u8, ty: message.Type,
     if (edns and refusesEdns(&msg)) {
         msg.deinit();
         r.rememberNoEdns(server);
-        msg = (try r.askServer(server, name, ty, qbuf, rbuf, false, last_err)) orelse return null;
+        return try r.askServer(server, name, ty, qbuf, rbuf, false, last_err); // no cookie was sent: no BADCOOKIE to answer
     }
     // RFC 7873 §5.2.3: BADCOOKIE carries the server cookie to use;
     // `askServer` learned it, so asking once more sends it.
@@ -6464,4 +6464,283 @@ test "private_ranges: the usual rebinding targets are in, public addresses are o
         try testing.expect(filtered(&private_ranges, netaddr.parseIp(t).?));
     for ([_][]const u8{ "8.8.8.8", "172.32.0.1", "192.0.2.1", "2001:db8::1", "100.128.0.1" }) |t|
         try testing.expect(!filtered(&private_ranges, netaddr.parseIp(t).?));
+}
+
+// ── delta audit 2026-12-04: per-server memory (failover, metrics, cookies) ──
+
+const audit_lo1 = netaddr.Ip{ .v4 = .{ 127, 0, 0, 1 } };
+const audit_lo2 = netaddr.Ip{ .v4 = .{ 127, 0, 0, 2 } };
+
+fn auditResolver(io: std.Io, options: Options) Resolver {
+    return Resolver.init(io, testing.allocator, options);
+}
+
+/// A reply whose only additional record is an OPT carrying `options`.
+fn auditOptMessage(rec: *[1]message.Record, options: []const u8) message.Message {
+    rec[0] = .{ .name = "", .ty = .opt, .class = .in, .ttl = 0, .data = .{ .opt = .{
+        .udp_payload_size = 1232,
+        .extended_rcode = 0,
+        .version = 0,
+        .dnssec_ok = false,
+        .options = options,
+    } } };
+    return .{ .arena = undefined, .header = .{}, .questions = &.{}, .answers = &.{}, .authorities = &.{}, .additionals = rec };
+}
+
+/// One EDNS option `code`/`len`/data, `len` bytes of data starting with `head` (filler 'S').
+fn auditOption(buf: []u8, code: u16, len: usize, head: []const u8) []u8 {
+    std.mem.writeInt(u16, buf[0..2], code, .big);
+    std.mem.writeInt(u16, buf[2..4], @intCast(len), .big);
+    @memset(buf[4..][0..len], 'S');
+    @memcpy(buf[4..][0..head.len], head);
+    return buf[0 .. 4 + len];
+}
+
+test "needsState: only options that keep per-server memory allocate it" {
+    const o: Options = .{};
+    var r = auditResolver(undefined, o);
+    try testing.expect(!r.needsState());
+    r.options = .{ .server_failover = .{} };
+    try testing.expect(r.needsState());
+    r.options = .{ .server_metrics = true };
+    try testing.expect(r.needsState());
+    r.options = .{ .cookies = true };
+    try testing.expect(r.needsState());
+    r.options = .{ .cookies = true, .doh_url = "https://dns.example/dns-query" }; // DoH has no cookies
+    try testing.expect(!r.needsState());
+    if (dot_enabled) {
+        r.options = .{ .dot_reuse = true, .transport = .tls };
+        try testing.expect(r.needsState());
+        r.options = .{ .dot_reuse = false, .transport = .tls };
+        try testing.expect(!r.needsState());
+        r.options = .{ .dot_reuse = true, .transport = .tcp };
+        try testing.expect(!r.needsState());
+        r.options = .{ .dot_reuse = true, .transport = .tls, .doh_url = "https://dns.example/dns-query" };
+        try testing.expect(!r.needsState());
+    }
+}
+
+test "ensureState: allocates once, a second call keeps the state" {
+    var r = auditResolver(undefined, .{ .server_metrics = true });
+    defer r.deinit();
+    try r.ensureState();
+    const first = r.state.?;
+    try r.ensureState();
+    try testing.expect(r.state.? == first);
+}
+
+test "downMask: a failed server is masked until its delay passed, the retry chance counts only then" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var r = auditResolver(threaded.io(), .{ .server_failover = .{ .retry_delay_ms = 1000, .retry_percent = 0 } });
+    defer r.deinit();
+    try r.ensureState();
+    const servers = [_]netaddr.Ip{ audit_lo1, audit_lo2 };
+    try testing.expectEqual(@as(u64, 0), r.downMask(&servers)); // nothing known
+    r.noteServer(audit_lo1, .{ .no_reply = error.Timeout }, 0);
+    try testing.expectEqual(@as(u64, 1), r.downMask(&servers)); // failed just now
+    // Not due: even a certain retry does not apply.
+    r.options.server_failover = .{ .retry_delay_ms = 3_600_000, .retry_percent = 100 };
+    try testing.expectEqual(@as(u64, 1), r.downMask(&servers));
+    // Failed 10 s ago with a 1 s delay: due, so a certain retry lifts the mark ...
+    r.state.?.healthOf(audit_lo1).?.failed_ns = r.nowNs() - 10 * std.time.ns_per_s;
+    r.options.server_failover = .{ .retry_delay_ms = 1000, .retry_percent = 100 };
+    try testing.expectEqual(@as(u64, 0), r.downMask(&servers));
+    // ... and no chance of a retry keeps it.
+    r.options.server_failover = .{ .retry_delay_ms = 1000, .retry_percent = 0 };
+    try testing.expectEqual(@as(u64, 1), r.downMask(&servers));
+    // A server that answered again is not masked.
+    r.noteServer(audit_lo1, .{ .reply = .no_error }, 0);
+    try testing.expectEqual(@as(u64, 0), r.downMask(&servers));
+}
+
+test "noteServer: counters per outcome, no failover mark without the option" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var r = auditResolver(threaded.io(), .{ .server_metrics = true });
+    defer r.deinit();
+    try r.ensureState();
+    r.noteServer(audit_lo1, .{ .no_reply = null }, 0); // a socket-level failure: no error recorded
+    r.noteServer(audit_lo1, .{ .reply = .no_error }, 100);
+    r.noteServer(audit_lo1, .{ .reply = .no_error }, 300);
+    r.noteServer(audit_lo1, .{ .no_reply = error.Timeout }, 0);
+    r.noteServer(audit_lo1, .{ .reply = .serv_fail }, 50);
+    var out: [2]ServerStats = undefined;
+    try testing.expectEqual(@as(usize, 1), r.serverStats(&out));
+    const s = out[0];
+    try testing.expectEqual(@as(u64, 5), s.queries);
+    try testing.expectEqual(@as(u64, 3), s.replies);
+    try testing.expectEqual(@as(u64, 1), s.failure_rcodes);
+    try testing.expectEqual(@as(u64, 1), s.timeouts);
+    try testing.expectEqual(@as(u64, 1), s.errors);
+    try testing.expectEqual(@as(u64, 450), s.rtt_total_ns);
+    try testing.expectEqual(@as(u64, 50), s.rtt_last_ns);
+    try testing.expectEqual(@as(?u64, 150), s.rttMeanNs());
+    // Metrics alone keep no failover mark, failures included.
+    try testing.expect(r.state.?.healthOf(audit_lo1) == null);
+}
+
+test "noteServer: the failover mark follows the outcome, ring of marks advances" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var r = auditResolver(threaded.io(), .{ .server_failover = .{} });
+    defer r.deinit();
+    try r.ensureState();
+    const st = r.state.?;
+    r.noteServer(audit_lo1, .{ .reply = .no_error }, 0); // a good server is not remembered
+    try testing.expect(st.healthOf(audit_lo1) == null);
+    r.noteServer(audit_lo1, .{ .no_reply = error.Timeout }, 0);
+    try testing.expect(st.healthOf(audit_lo1).?.failed);
+    st.healthOf(audit_lo1).?.failed_ns = 5; // long ago
+    r.noteServer(audit_lo1, .{ .no_reply = error.Timeout }, 0);
+    try testing.expect(st.healthOf(audit_lo1).?.failed_ns > 5); // the new failure is dated
+    r.noteServer(audit_lo2, .{ .reply = .refused }, 0); // a failure rcode counts as a failure
+    try testing.expect(st.healthOf(audit_lo2).?.failed);
+    try testing.expect(st.healthOf(audit_lo1) != null); // the second mark did not overwrite the first
+    r.noteServer(audit_lo1, .{ .reply = .no_error }, 0);
+    try testing.expect(!st.healthOf(audit_lo1).?.failed);
+}
+
+test "statsOf: 16 servers kept, the oldest are replaced in turn" {
+    var st: State = .{};
+    const ip = struct {
+        fn at(i: u8) netaddr.Ip {
+            return .{ .v4 = .{ 10, 0, 0, i } };
+        }
+    }.at;
+    for (0..18) |i| _ = st.statsOf(ip(@intCast(i)));
+    try testing.expectEqual(@as(u8, max_tracked), st.stats_len);
+    for (0..18) |i| {
+        var present = false;
+        for (st.stats[0..st.stats_len]) |x| {
+            if (x.server.eql(ip(@intCast(i)))) present = true;
+        }
+        try testing.expectEqual(i >= 2, present); // servers 0 and 1 were the first to go
+    }
+    try testing.expectEqual(@as(u64, 0), st.statsOf(ip(17)).queries); // found again, not duplicated
+    try testing.expectEqual(@as(u8, max_tracked), st.stats_len);
+}
+
+test "rttMeanNs: the mean over the replies, null without any" {
+    const s: ServerStats = .{ .server = audit_lo1, .replies = 2, .rtt_total_ns = 400 };
+    try testing.expectEqual(@as(?u64, 200), s.rttMeanNs());
+    try testing.expectEqual(@as(?u64, null), (ServerStats{ .server = audit_lo1 }).rttMeanNs());
+}
+
+test "cookieReplyOk: COOKIE option of 8 or 16..40 bytes carrying our client cookie (RFC 7873 5.2.3)" {
+    const client = "CLIENTCK".*;
+    var buf: [64]u8 = undefined;
+    var rec: [1]message.Record = undefined;
+    const none = auditOptMessage(&rec, "");
+    try testing.expect(cookieReplyOk(&none, client)); // a server without cookies passes
+    for ([_]struct { len: usize, ok: bool }{
+        .{ .len = 0, .ok = false },
+        .{ .len = 7, .ok = false },
+        .{ .len = 8, .ok = true },
+        .{ .len = 9, .ok = false },
+        .{ .len = 15, .ok = false },
+        .{ .len = 16, .ok = true },
+        .{ .len = 40, .ok = true },
+        .{ .len = 41, .ok = false },
+    }) |c| {
+        const msg = auditOptMessage(&rec, auditOption(&buf, cookie_option, c.len, &client));
+        try testing.expectEqual(c.ok, cookieReplyOk(&msg, client));
+    }
+    const other = auditOptMessage(&rec, auditOption(&buf, cookie_option, 16, "OTHERCK!"));
+    try testing.expect(!cookieReplyOk(&other, client));
+}
+
+test "findCookie: skips other options, accepts an empty COOKIE option at the very end" {
+    var buf: [64]u8 = undefined;
+    var rec: [1]message.Record = undefined;
+    // The COOKIE option with no data is exactly four bytes: still an option.
+    const empty = auditOptMessage(&rec, auditOption(&buf, cookie_option, 0, ""));
+    try testing.expectEqual(@as(usize, 0), findCookie(&empty).?.len);
+    // A padding option of 3 bytes first, then a COOKIE of 8.
+    var two: [64]u8 = undefined;
+    _ = auditOption(&two, padding_option, 3, "xyz");
+    _ = auditOption(two[7..], cookie_option, 8, "ABCDEFGH");
+    const msg = auditOptMessage(&rec, two[0 .. 7 + 12]);
+    try testing.expectEqualStrings("ABCDEFGH", findCookie(&msg).?);
+    // A length that runs past the options ends the search.
+    const cut = auditOptMessage(&rec, auditOption(&buf, cookie_option, 8, "ABCDEFGH")[0..8]);
+    try testing.expect(findCookie(&cut) == null);
+}
+
+test "learnCookie: without state everything passes; a foreign client cookie is refused, ours is kept" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var r = auditResolver(threaded.io(), .{});
+    defer r.deinit();
+    var buf: [64]u8 = undefined;
+    var rec: [1]message.Record = undefined;
+    const junk = auditOptMessage(&rec, auditOption(&buf, cookie_option, 16, "NOTOURS!"));
+    try testing.expect(r.learnCookie(audit_lo1, &junk)); // no state: cookies are off
+    r.options.cookies = true;
+    try r.ensureState();
+    try testing.expect(!r.learnCookie(audit_lo1, &junk));
+    const client = r.clientCookie(audit_lo1).?;
+    const good = auditOptMessage(&rec, auditOption(&buf, cookie_option, 16, &client));
+    try testing.expect(r.learnCookie(audit_lo1, &good));
+    var out: [8 + max_server_cookie]u8 = undefined;
+    const sent = r.cookieOption(audit_lo1, &out);
+    try testing.expectEqual(@as(usize, 16), sent.len);
+    try testing.expectEqualSlices(u8, "SSSSSSSS", sent[8..]);
+}
+
+test "encodeFor: no COOKIE over DoH, no padding over plain transports, option count bounded" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var st: State = .{};
+    var r = auditResolver(threaded.io(), .{});
+    r.state = &st;
+    var buf: [message.max_query_len]u8 = undefined;
+    const plain_len = (try r.encodeFor(&buf, "example.com", .a, 0, true, audit_lo1)).len;
+    r.options.cookies = true;
+    // Cookies on a plain transport add the option: 4 bytes header + 8 client cookie.
+    try testing.expectEqual(plain_len + 12, (try r.encodeFor(&buf, "example.com", .a, 0, true, audit_lo1)).len);
+    r.options.doh_url = "https://dns.example/dns-query";
+    try testing.expectEqual(plain_len, (try r.encodeFor(&buf, "example.com", .a, 0, true, audit_lo1)).len);
+    r.options.doh_url = null;
+    r.options.cookies = false;
+    // Padding is for encrypted transports only; UDP/TCP stay as they are.
+    try testing.expect(plain_len % 64 != 0);
+    r.options.edns_padding_block = 64;
+    for ([_]Transport{ .auto, .tcp }) |t| {
+        r.options.transport = t;
+        try testing.expectEqual(plain_len, (try r.encodeFor(&buf, "example.com", .a, 0, true, audit_lo1)).len);
+    }
+    // More caller options than the message can carry, with an option of ours to add.
+    const many: [message.max_edns_options_len / 4 + 3]message.EdnsOption = @splat(.{ .code = 65001, .data = "" });
+    r.options.transport = .tls;
+    for ([_]usize{ message.max_edns_options_len / 4 + 1, many.len }) |n| {
+        r.options.edns_options = many[0..n];
+        try testing.expectError(error.InvalidOptions, r.encodeFor(&buf, "example.com", .a, 0, true, audit_lo1));
+    }
+}
+
+test "routeFor: of equally long domains the first listed wins" {
+    const a = [_]netaddr.Ip{audit_lo1};
+    const b = [_]netaddr.Ip{audit_lo2};
+    const routes = [_]Route{
+        .{ .domain = "example.com", .servers = &a },
+        .{ .domain = "EXAMPLE.com.", .servers = &b },
+    };
+    try testing.expect(routeFor(&routes, "www.example.com").?.servers[0].eql(audit_lo1));
+}
+
+test "asciiName: a lone continuation byte is invalid UTF-8, a name at the 253-byte limit still fits" {
+    if (comptime !idna_enabled) return error.SkipZigTest;
+    var r = auditResolver(undefined, .{});
+    r.options.idna = .{};
+    var buf: [message.max_name_text_len]u8 = undefined;
+    try testing.expectError(error.BadName, r.asciiName("a\x80b.example", &buf));
+    // 63 + 1 + 63 + 1 + 63 + 1 + 61 = 253 bytes; the last label starts with a fullwidth
+    // "a" (U+FF41, three UTF-8 bytes) that UTS #46 maps to ASCII "a".
+    const lab63: [63]u8 = @splat('b');
+    const tail60: [60]u8 = @splat('c');
+    const input = lab63 ++ ".".* ++ lab63 ++ ".".* ++ lab63 ++ ".\u{ff41}".* ++ tail60;
+    const want = lab63 ++ ".".* ++ lab63 ++ ".".* ++ lab63 ++ ".a".* ++ tail60;
+    try testing.expectEqual(@as(usize, message.max_name_text_len), want.len);
+    try testing.expectEqualStrings(&want, try r.asciiName(&input, &buf));
 }
