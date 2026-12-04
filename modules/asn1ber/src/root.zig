@@ -547,6 +547,27 @@ test "writer: minimal lengths, X.690 §10.1, read back under .der" {
     try testing.expectEqualSlices(u8, &.{ 0x02, 0x82, 0x12, 0x34 }, aw.written());
 }
 
+test "edges: a wrapped high tag number, 81 7f under DER, EOC needs two zero octets, empty outputs" {
+    // A sixth group's worth of bits: 0x10 << 28 overflows u32 even though the
+    // low bits read back as 0x7f (>= 31) — refused, not wrapped.
+    try testing.expectError(error.InvalidTag, readTag(full, &.{ 0x1f, 0x90, 0x80, 0x80, 0x80, 0x7f }));
+    // §10.1: 127 has a short form, so `81 7f` is not DER; BER allows it.
+    var b7f: [2 + 1 + 0x7f]u8 = @splat(0);
+    b7f[0..3].* = .{ 0x04, 0x81, 0x7f };
+    try testing.expectError(error.NonMinimalLength, readTlv(der, &b7f));
+    try testing.expectEqual(@as(usize, 0x7f), (try readTlv(def, &b7f)).content.len);
+    // §8.1.5: end-of-contents is two zero octets; a [UNIVERSAL 0] element of
+    // length 1 inside an indefinite body is content, not the end.
+    const e = try readTlv(full, &.{ 0x30, 0x80, 0x00, 0x01, 0xaa, 0x00, 0x00 });
+    try testing.expectEqual(@as(usize, 3), e.content.len);
+    try testing.expectEqual(@as(usize, 7), e.raw.len);
+    // Nothing fits an empty output.
+    var empty: [0]u8 = .{};
+    try testing.expectError(error.NoSpaceLeft, encodeHeader(&empty, 0x04, 0));
+    try testing.expectError(error.NoSpaceLeft, encodeLength(&empty, 0));
+    try testing.expectError(error.NoSpaceLeft, (Tag{ .class = .universal, .constructed = false, .number = 4 }).encode(&empty));
+}
+
 test "Tag.fromOctet: class, constructed, number" {
     try testing.expectEqual(Tag{ .class = .universal, .constructed = true, .number = 16 }, Tag.fromOctet(0x30));
     try testing.expectEqual(Tag{ .class = .application, .constructed = false, .number = 1 }, Tag.fromOctet(0x41));
