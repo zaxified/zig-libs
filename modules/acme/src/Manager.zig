@@ -1438,7 +1438,7 @@ pub const LeafValidity = struct { not_before: i64, not_after: i64 };
 /// `chain_pem` (leaf first) verifies under RFC 5280 at time `t` to
 /// `trust_anchors` (DER; empty: the chain's topmost certificate), with the
 /// serverAuth purpose; every one of `names` is covered by the leaf; and
-/// `key_pem` (EC or RSA) is the leaf's key.
+/// `key_pem` (EC, RSA or ML-DSA) is the leaf's key.
 pub fn checkPair(
     gpa: Allocator,
     names: []const []const u8,
@@ -1511,6 +1511,16 @@ fn leafCovers(leaf: []const u8, name: []const u8) bool {
 fn checkKey(gpa: Allocator, leaf: []const u8, key_pem: []const u8) CheckError!void {
     const spki = pkix.spkiOf(leaf) catch return error.MalformedChain;
     if (x509.pemBlockStart(key_pem, "RSA PRIVATE KEY") != null) return checkRsaKey(gpa, spki.der, key_pem);
+    // An ML-DSA key (RFC 9881 PKCS#8, seed or both form): the leaf's SPKI names
+    // the same id-ml-dsa-* OID and carries the public key the seed derives.
+    var ml: x509.MlDsaKeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&ml));
+    if (x509.mlDsaPrivateKeyFromPem(&ml, key_pem)) {
+        var pk_buf: [x509.MlDsaKeyPair.max_public_len]u8 = undefined;
+        if (!spki.algorithmIs(x509.mlDsaOid(ml.set)) or spki.parameters != null) return error.KeyMismatch;
+        if (!std.mem.eql(u8, ml.publicKey(&pk_buf), spki.key_bits)) return error.KeyMismatch;
+        return;
+    } else |_| {} // not an ML-DSA key: the EC and RSA readers below decide
     var pair: jws.AnyKeyPair = undefined;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&pair));
     x509.privateKeyFromPem(&pair, gpa, key_pem) catch |err| switch (err) {

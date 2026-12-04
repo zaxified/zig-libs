@@ -25,6 +25,7 @@ const rsa = @import("rsa");
 /// The `x509` module (named apart from this file, which `root.zig` exports
 /// as `acme.x509`): every READ of a CA-supplied certificate goes through it.
 const pkix = @import("x509");
+const entropy = @import("entropy");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 /// Test-only: the corpus format `Smith.slice` actually reads. A corpus entry is
@@ -158,7 +159,9 @@ pub const must_staple: Extension = .{
 
 /// Build a DER-encoded PKCS#10 CSR for `domains`, signed with `key_pair` (a
 /// pointer to an `Es256.KeyPair`, an `Es384.KeyPair`, an `Es512.KeyPair`, an
-/// `rsa.KeyPair` or a `jws.AnyKeyPair`; ecdsa-with-SHA256 / -SHA384 / -SHA512
+/// `rsa.KeyPair`, a `jws.AnyKeyPair` or an `MlDsaKeyPair` (id-ml-dsa-44/65/87,
+/// RFC 9881: SPKI and signature algorithm are the one OID, no parameters, the
+/// signature the raw FIPS 204 signature with an empty context); ecdsa-with-SHA256 / -SHA384 / -SHA512
 /// by curve, sha256WithRSAEncryption for RSA — the SPKI is rsaEncryption with
 /// NULL parameters over the PKCS#1 `RSAPublicKey`, the signature algorithm
 /// carries a NULL parameter and the signature is the raw PKCS#1 v1.5 value).
@@ -175,7 +178,9 @@ pub fn csrDer(gpa: Allocator, key_pair: anytype, domains: []const []const u8) Cs
 /// extensionRequest (autocert `ExtraExtensions`, certbot `--must-staple`).
 /// An OID given twice, or the subjectAltName itself, is `DuplicateExtension`.
 pub fn csrDerWith(gpa: Allocator, key_pair: anytype, domains: []const []const u8, extra: []const Extension) CsrError![]u8 {
-    if (comptime @TypeOf(key_pair.*) == jws.AnyKeyPair) {
+    if (comptime @TypeOf(key_pair.*) == MlDsaKeyPair) {
+        return csrDerMlDsa(gpa, key_pair, domains, extra);
+    } else if (comptime @TypeOf(key_pair.*) == jws.AnyKeyPair) {
         return switch (key_pair.*) {
             inline .es256, .es384, .es512 => |*kp| csrDerTyped(gpa, kp, domains, extra),
             .rs256 => |kp| csrDerTyped(gpa, kp, domains, extra),
@@ -197,8 +202,7 @@ fn CsrBody(comptime KP: type) type {
     };
 }
 
-fn csrDerBody(comptime KP: type, gpa: Allocator, key_pair: *const KP, domains: []const []const u8, extra: []const Extension) CsrError![]u8 {
-    const alg = comptime jws.algOf(KP);
+fn checkCsrInput(domains: []const []const u8, extra: []const Extension) CsrError!void {
     if (domains.len == 0) return error.InvalidDomain;
     for (domains) |name| {
         if (!isValidSanName(name)) return error.InvalidDomain;
@@ -207,26 +211,13 @@ fn csrDerBody(comptime KP: type, gpa: Allocator, key_pair: *const KP, domains: [
         if (std.mem.eql(u8, ext.oid, oid_subject_alt_name)) return error.DuplicateExtension;
         for (extra[0..i]) |prev| if (std.mem.eql(u8, prev.oid, ext.oid)) return error.DuplicateExtension;
     }
+}
 
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const d: Der = .{ .a = arena.allocator() };
-
-    // SubjectPublicKeyInfo: { { id-ecPublicKey, namedCurve }, BIT STRING key },
-    // or for RSA { { rsaEncryption, NULL }, BIT STRING { RSAPublicKey } } —
-    // which `rsa` already emits as a finished DER element.
-    const spki = if (comptime alg == .rs256) blk: {
-        var spki_buf: [rsa.max_spki_der_len]u8 = undefined;
-        const spki_der = key_pair.public_key.toSpkiDer(&spki_buf) catch unreachable; // sized for the largest key
-        break :blk try d.a.dupe(u8, spki_der);
-    } else blk: {
-        const pub_sec1 = key_pair.public_key.toUncompressedSec1();
-        break :blk try d.seq(&.{
-            try d.seq(&.{ try d.oid(oid_ec_public_key), try d.oid(curveOid(alg)) }),
-            try d.bitString(&pub_sec1),
-        });
-    };
-
+/// The `CertificationRequestInfo` (RFC 2986 §4.1) for `spki`: version 0, empty
+/// subject, the SPKI and one extensionRequest attribute (subjectAltName, then
+/// `extra`). Shared by the ECDSA/RSA and the ML-DSA encoders; the identifiers
+/// and extensions are checked by the caller (`checkCsrInput`).
+fn csrInfo(d: Der, spki: []const u8, domains: []const []const u8, extra: []const Extension) CsrError![]const u8 {
     // subjectAltName GeneralNames: dNSName is [2] IMPLICIT IA5String,
     // iPAddress [7] IMPLICIT OCTET STRING of 4 or 16 octets (RFC 5280
     // §4.2.1.6; an IP identifier, RFC 8738 §3).
@@ -255,12 +246,38 @@ fn csrDerBody(comptime KP: type, gpa: Allocator, key_pair: *const KP, domains: [
     });
     const attributes = try d.tlv(0xa0, attribute);
 
-    const info = try d.seq(&.{
+    return d.seq(&.{
         try d.tlv(0x02, "\x00"), // version 0
         try d.seq(&.{}), // empty subject — see the module doc
         spki,
         attributes,
     });
+}
+
+fn csrDerBody(comptime KP: type, gpa: Allocator, key_pair: *const KP, domains: []const []const u8, extra: []const Extension) CsrError![]u8 {
+    const alg = comptime jws.algOf(KP);
+    try checkCsrInput(domains, extra);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const d: Der = .{ .a = arena.allocator() };
+
+    // SubjectPublicKeyInfo: { { id-ecPublicKey, namedCurve }, BIT STRING key },
+    // or for RSA { { rsaEncryption, NULL }, BIT STRING { RSAPublicKey } } —
+    // which `rsa` already emits as a finished DER element.
+    const spki = if (comptime alg == .rs256) blk: {
+        var spki_buf: [rsa.max_spki_der_len]u8 = undefined;
+        const spki_der = key_pair.public_key.toSpkiDer(&spki_buf) catch unreachable; // sized for the largest key
+        break :blk try d.a.dupe(u8, spki_der);
+    } else blk: {
+        const pub_sec1 = key_pair.public_key.toUncompressedSec1();
+        break :blk try d.seq(&.{
+            try d.seq(&.{ try d.oid(oid_ec_public_key), try d.oid(curveOid(alg)) }),
+            try d.bitString(&pub_sec1),
+        });
+    };
+
+    const info = try csrInfo(d, spki, domains, extra);
 
     // The signature covers the full DER encoding of certificationRequestInfo.
     const sig_bits = if (comptime alg == .rs256) blk: {
@@ -280,6 +297,225 @@ fn csrDerBody(comptime KP: type, gpa: Allocator, key_pair: *const KP, domains: [
         sig_bits,
     });
     return gpa.dupe(u8, csr);
+}
+
+// ── ML-DSA certificate keys (RFC 9881) ──────────────────────────────────────
+
+/// The ML-DSA parameter sets (`x509.MlDsa`: ML-DSA-44, -65, -87).
+pub const MlDsa = pkix.MlDsa;
+
+/// The algorithm of the certificate keys `Client.obtain` mints
+/// (`Client.Options.cert_key_alg`): the ECDSA curves and RSA of `jws.Alg`,
+/// plus the three ML-DSA parameter sets (RFC 9881). A separate type from
+/// `jws.Alg` on purpose: that one is the JWS algorithm of the ACCOUNT key
+/// (RFC 7518), and ML-DSA is not a JWS algorithm of this module.
+pub const CertKeyAlg = enum {
+    es256,
+    es384,
+    es512,
+    rs256,
+    ml_dsa_44,
+    ml_dsa_65,
+    ml_dsa_87,
+
+    /// The `jws.Alg` of an ECDSA/RSA algorithm; null for ML-DSA.
+    pub fn jwsAlg(a: CertKeyAlg) ?Alg {
+        return switch (a) {
+            .es256 => .es256,
+            .es384 => .es384,
+            .es512 => .es512,
+            .rs256 => .rs256,
+            .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => null,
+        };
+    }
+
+    /// The ML-DSA parameter set; null for ECDSA/RSA.
+    pub fn mlDsa(a: CertKeyAlg) ?MlDsa {
+        return switch (a) {
+            .ml_dsa_44 => .ml_dsa_44,
+            .ml_dsa_65 => .ml_dsa_65,
+            .ml_dsa_87 => .ml_dsa_87,
+            else => null,
+        };
+    }
+};
+
+/// An ML-DSA certificate key: the parameter set and the 32-byte FIPS 204 seed
+/// `ξ`, nothing else. The expanded key (the matrix and secret vectors, 100+ KiB
+/// for ML-DSA-87) is derived inside a burned frame whenever it is needed
+/// (`publicKey`, `csrDer`) and never stored, so this struct is small enough to
+/// live in a `Certificate` flow like an EC key, and is the form PKCS#8 writes
+/// (`seed [0]`, RFC 9881 §6). Mint with `generateMlDsaKeyPair`, wipe with
+/// `std.crypto.secureZero`.
+pub const MlDsaKeyPair = struct {
+    set: MlDsa,
+    seed: [32]u8,
+
+    /// The longest public key (ML-DSA-87) and signature, in octets.
+    pub const max_public_len = 2592;
+    pub const max_signature_len = 4627;
+
+    /// The encoded public key (FIPS 204 `pkEncode`, what RFC 9881 puts in the
+    /// SubjectPublicKeyInfo BIT STRING), written to the front of `out`.
+    pub fn publicKey(kp: *const MlDsaKeyPair, out: *[max_public_len]u8) []const u8 {
+        switch (kp.set) {
+            inline else => |s| {
+                const n = burn.run(mlDsaBurn(s, .key), usize, MlOps(s).publicKey, .{ kp, out });
+                return out[0..n];
+            },
+        }
+    }
+
+    /// Sign `msg` (pure ML-DSA, empty context, deterministic: the hedge noise
+    /// is omitted because a certificate request is signed once and verified by
+    /// whoever reads it). The signature goes to the front of `out`.
+    pub fn sign(kp: *const MlDsaKeyPair, msg: []const u8, out: *[max_signature_len]u8) error{SigningFailed}![]const u8 {
+        switch (kp.set) {
+            inline else => |s| {
+                const n = try burn.run(mlDsaBurn(s, .sign), error{SigningFailed}!usize, MlOps(s).sign, .{ kp, msg, out });
+                return out[0..n];
+            },
+        }
+    }
+};
+
+fn mlDsaBurn(comptime s: MlDsa, comptime what: enum { key, sign }) usize {
+    const table = if (what == .key) burn.mldsa_key_burn else burn.mldsa_sign_burn;
+    return switch (s) {
+        .ml_dsa_44 => table.ml_dsa_44,
+        .ml_dsa_65 => table.ml_dsa_65,
+        .ml_dsa_87 => table.ml_dsa_87,
+    };
+}
+
+/// The std ML-DSA calls for one parameter set, each in a frame of its own so
+/// `burn.run` wipes what it dirtied.
+fn MlOps(comptime s: MlDsa) type {
+    const Impl = s.Impl();
+    return struct {
+        fn publicKey(kp: *const MlDsaKeyPair, out: *[MlDsaKeyPair.max_public_len]u8) usize {
+            const keys = Impl.newKeyFromSeed(&kp.seed);
+            const pk = keys.pk.toBytes();
+            @memcpy(out[0..pk.len], &pk);
+            return pk.len;
+        }
+
+        /// The `both` form's expanded key is the one `kp.seed` derives.
+        fn bothMatches(kp: *const MlDsaKeyPair, expanded: []const u8) bool {
+            if (expanded.len != Impl.SecretKey.encoded_length) return false;
+            const keys = Impl.newKeyFromSeed(&kp.seed);
+            var own = keys.sk.toBytes();
+            defer std.crypto.secureZero(u8, &own);
+            return std.crypto.timing_safe.eql([Impl.SecretKey.encoded_length]u8, own, expanded[0..Impl.SecretKey.encoded_length].*);
+        }
+
+        fn sign(kp: *const MlDsaKeyPair, msg: []const u8, out: *[MlDsaKeyPair.max_signature_len]u8) error{SigningFailed}!usize {
+            const keys = Impl.newKeyFromSeed(&kp.seed);
+            // The streaming signer reads the secret key in place; `KeyPair.sign`
+            // would copy the pair by value (jwt/src/encode.zig `signMlDsa`).
+            var st = keys.sk.signer(null) catch return error.SigningFailed;
+            st.update(msg);
+            const sig = st.finalize().toBytes();
+            @memcpy(out[0..sig.len], &sig);
+            return sig.len;
+        }
+    };
+}
+
+/// Mint an ML-DSA certificate key: a fresh seed from the fail-closed
+/// `entropy.fill` (never `io.random`), as for the EC keys. Every 32-byte seed is
+/// a valid key, so there is no retry loop. The pair goes into `out`.
+pub fn generateMlDsaKeyPair(out: *MlDsaKeyPair, set: MlDsa, io: std.Io) void {
+    out.* = .{ .set = set, .seed = undefined };
+    entropy.fill(io, &out.seed);
+    burn.stack(burn.key_burn);
+}
+
+fn mlDsaKeycodecAlg(set: MlDsa) keycodec.Algorithm {
+    return switch (set) {
+        .ml_dsa_44 => .ml_dsa_44,
+        .ml_dsa_65 => .ml_dsa_65,
+        .ml_dsa_87 => .ml_dsa_87,
+    };
+}
+
+/// The id-ml-dsa-44/65/87 OID content octets (2.16.840.1.101.3.4.3.17-19): the
+/// SubjectPublicKeyInfo algorithm AND the signature algorithm (RFC 9881 §2-3).
+pub fn mlDsaOid(set: MlDsa) []const u8 {
+    return mlDsaKeycodecAlg(set).oidBytes();
+}
+
+/// A `PKCS#10` CSR signed with an ML-DSA key (see `csrDer`).
+fn csrDerMlDsa(gpa: Allocator, kp: *const MlDsaKeyPair, domains: []const []const u8, extra: []const Extension) CsrError![]u8 {
+    try checkCsrInput(domains, extra);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const d: Der = .{ .a = arena.allocator() };
+
+    var pk_buf: [MlDsaKeyPair.max_public_len]u8 = undefined;
+    const spki = try d.seq(&.{
+        try d.seq(&.{try d.oid(mlDsaOid(kp.set))}), // parameters MUST be absent (RFC 9881 §2)
+        try d.bitString(kp.publicKey(&pk_buf)),
+    });
+    const info = try csrInfo(d, spki, domains, extra);
+    var sig_buf: [MlDsaKeyPair.max_signature_len]u8 = undefined;
+    const sig = kp.sign(info, &sig_buf) catch return error.SigningFailed;
+    const csr = try d.seq(&.{
+        info,
+        try d.seq(&.{try d.oid(mlDsaOid(kp.set))}),
+        try d.bitString(sig),
+    });
+    return gpa.dupe(u8, csr);
+}
+
+/// Serialize an ML-DSA key as a PKCS#8 `PRIVATE KEY` PEM in the seed form
+/// (`seed [0] IMPLICIT OCTET STRING`, RFC 9881 §6; the form OpenSSL 3.5's
+/// `-provparam ml-dsa.output_formats=seed-only` writes, and `keycodec` /
+/// `jwt` / `tlsserver` read). The text exists only in a wiped buffer and in
+/// the returned allocation, which the caller wipes.
+pub fn mlDsaPrivateKeyToPem(gpa: Allocator, kp: *const MlDsaKeyPair) error{OutOfMemory}![]u8 {
+    const k: keycodec.PrivateKey = .{
+        .algorithm = mlDsaKeycodecAlg(kp.set),
+        .encoding = .pkcs8,
+        .secret = &kp.seed,
+        .pq_form = .seed,
+    };
+    var buf: [keycodec.pem.encodedLen("PRIVATE KEY", 128)]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    const pem = keycodec.writePrivateKeyPem(&buf, k) catch unreachable; // a 32-byte seed of a known set fits
+    const r = gpa.dupe(u8, pem);
+    burn.stack(burn.pem_write_burn);
+    return r;
+}
+
+/// Load an ML-DSA key from a PKCS#8 `PRIVATE KEY` PEM (the first such block;
+/// other blocks before it are skipped): the `seed` form, or OpenSSL's `both`
+/// form with the expanded key checked against the one the seed derives. The
+/// `expandedKey`-only form is `MalformedKey` (no seed to keep; every issuing
+/// tool writes seed or both), as is any key that is not ML-DSA. `out` is
+/// zeroed on error.
+pub fn mlDsaPrivateKeyFromPem(out: *MlDsaKeyPair, text: []const u8) KeyPemError!void {
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
+    const block = (keycodec.pem.find(text, "PRIVATE KEY") catch return error.InvalidPem) orelse return error.MissingPemBlock;
+    if (block.isEncrypted()) return error.InvalidPem;
+    var der_buf: [keycodec.max_private_der_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &der_buf);
+    const der_bytes = block.decode(&der_buf) catch return error.InvalidPem;
+    const k = keycodec.parsePkcs8(der_bytes) catch return error.MalformedKey;
+    const set: MlDsa = switch (k.algorithm) {
+        .ml_dsa_44 => .ml_dsa_44,
+        .ml_dsa_65 => .ml_dsa_65,
+        .ml_dsa_87 => .ml_dsa_87,
+        else => return error.MalformedKey,
+    };
+    const form = k.pq_form orelse return error.MalformedKey;
+    if (form == .expanded or k.secret.len != 32) return error.MalformedKey;
+    out.* = .{ .set = set, .seed = k.secret[0..32].* };
+    if (form == .both) switch (set) {
+        inline else => |s| if (!burn.run(mlDsaBurn(s, .key), bool, MlOps(s).bothMatches, .{ out, k.expanded }))
+            return error.MalformedKey,
+    };
+    burn.stack(burn.pem_write_burn);
 }
 
 // ── RFC 8737 TLS-ALPN-01 validation certificate ─────────────────────────────
@@ -613,6 +849,50 @@ pub fn parseCsr(gpa: Allocator, der_bytes: []const u8) ParseCsrError!ParsedCsr {
 /// `jws.rsa_min_bits` .. `jws.rsa_max_bits` bits (rsaEncryption SPKI,
 /// sha256WithRSAEncryption — any other RSA signature OID is `UnsupportedCsr`).
 pub fn parseCsrAny(gpa: Allocator, der_bytes: []const u8) ParseCsrError!ParsedCsrAny {
+    var p = try parseCsrAnyKey(gpa, der_bytes);
+    switch (p.key) {
+        .classic => |k| return .{ .gpa = gpa, .sans = p.sans, .ip_sans = p.ip_sans, .public_key = k },
+        // An ML-DSA CSR has no `jws.AnyPublicKey` (that union is the JWS
+        // algorithms): `parseCsrAnyKey` reads it.
+        .ml_dsa => {
+            p.deinit();
+            return error.UnsupportedCsr;
+        },
+    }
+}
+
+/// The public key of a CSR read by `parseCsrAnyKey`.
+pub const CsrKey = union(enum) {
+    classic: jws.AnyPublicKey,
+    ml_dsa: MlDsaPublicKey,
+};
+
+/// An ML-DSA public key as it sits in a CSR or certificate (RFC 9881 §4).
+pub const MlDsaPublicKey = struct {
+    set: MlDsa,
+    /// FIPS 204 `pkEncode`, a slice of the DER that was parsed.
+    bytes: []const u8,
+};
+
+/// `ParsedCsrAny` with a `CsrKey`: also an ML-DSA CSR (`MlDsaKeyPair` /
+/// `csrDer`'s output, or another tool's: id-ml-dsa-44/65/87 SPKI, the same OID
+/// as the signature algorithm, parameters absent), its signature verified with
+/// std's ML-DSA over the exact `CertificationRequestInfo` bytes.
+pub const ParsedCsrKey = struct {
+    gpa: Allocator,
+    sans: []const []const u8,
+    ip_sans: []const []const u8 = &.{},
+    key: CsrKey,
+
+    pub fn deinit(p: *ParsedCsrKey) void {
+        p.gpa.free(p.sans);
+        p.gpa.free(p.ip_sans);
+        p.* = undefined;
+    }
+};
+
+/// `parseCsrAny` for every key a `Client` can mint, ML-DSA included.
+pub fn parseCsrAnyKey(gpa: Allocator, der_bytes: []const u8) ParseCsrError!ParsedCsrKey {
     return parseCsrInner(gpa, der_bytes) catch |err| switch (err) {
         error.Malformed => error.MalformedCsr,
         error.OutOfMemory => error.OutOfMemory,
@@ -621,10 +901,24 @@ pub fn parseCsrAny(gpa: Allocator, der_bytes: []const u8) ParseCsrError!ParsedCs
     };
 }
 
+/// Verify an ML-DSA signature (empty context) over `msg`.
+fn mlDsaVerify(set: MlDsa, pk: []const u8, sig: []const u8, msg: []const u8) error{ UnsupportedCsr, BadCsrSignature }!void {
+    switch (set) {
+        inline else => |s| {
+            const Impl = s.Impl();
+            if (pk.len != Impl.PublicKey.encoded_length) return error.UnsupportedCsr;
+            const pub_key = Impl.PublicKey.fromBytes(pk[0..Impl.PublicKey.encoded_length].*) catch return error.UnsupportedCsr;
+            if (sig.len != Impl.Signature.encoded_length) return error.BadCsrSignature;
+            const signature = Impl.Signature.fromBytes(sig[0..Impl.Signature.encoded_length].*) catch return error.BadCsrSignature;
+            signature.verify(msg, pub_key) catch return error.BadCsrSignature;
+        },
+    }
+}
+
 fn parseCsrInner(
     gpa: Allocator,
     bytes: []const u8,
-) (ReadError || error{ OutOfMemory, UnsupportedCsr, BadCsrSignature })!ParsedCsrAny {
+) (ReadError || error{ OutOfMemory, UnsupportedCsr, BadCsrSignature })!ParsedCsrKey {
     const csr = try expectElem(bytes, 0, 0x30);
     if (csr.end != bytes.len) return error.Malformed; // no trailing garbage
 
@@ -642,6 +936,31 @@ fn parseCsrInner(
     const spki = try expectElem(bytes, subject.end, 0x30);
     const spki_alg = try expectElem(bytes, spki.start, 0x30);
     const alg_oid = try expectElem(bytes, spki_alg.start, 0x06);
+    if (pkix.MlDsa.map.get(alg_oid.content(bytes))) |set| {
+        // RFC 9881 §2: parameters MUST be absent; the key is the raw pkEncode.
+        if (alg_oid.end != spki_alg.end) return error.UnsupportedCsr;
+        const key_bits = try expectElem(bytes, spki_alg.end, 0x03);
+        if (key_bits.end != spki.end) return error.Malformed;
+        const key_content = key_bits.content(bytes);
+        if (key_content.len < 1 or key_content[0] != 0) return error.UnsupportedCsr;
+        const pk = key_content[1..];
+
+        const attributes = try expectElem(bytes, spki.end, 0xa0);
+        const found = try findSans(gpa, bytes, attributes);
+        errdefer {
+            gpa.free(found.dns);
+            gpa.free(found.ip);
+        }
+        // The signature algorithm is the key's own OID, parameters absent (RFC 9881 §3).
+        const sig_alg = try expectElem(bytes, info.end, 0x30);
+        const sig_oid = try expectElem(bytes, sig_alg.start, 0x06);
+        if (!std.mem.eql(u8, sig_oid.content(bytes), mlDsaOid(set)) or sig_oid.end != sig_alg.end) return error.UnsupportedCsr;
+        const sig_bits = try expectElem(bytes, sig_alg.end, 0x03);
+        const sig_content = sig_bits.content(bytes);
+        if (sig_content.len < 1 or sig_content[0] != 0) return error.Malformed;
+        try mlDsaVerify(set, pk, sig_content[1..], info_full);
+        return .{ .gpa = gpa, .sans = found.dns, .ip_sans = found.ip, .key = .{ .ml_dsa = .{ .set = set, .bytes = pk } } };
+    }
     const public_key: jws.AnyPublicKey = if (std.mem.eql(u8, alg_oid.content(bytes), oid_rsa_encryption)) blk: {
         const params = try expectElem(bytes, alg_oid.end, 0x05); // NULL, required (RFC 3279 §2.3.1)
         if (params.end != params.start or params.end != spki_alg.end) return error.UnsupportedCsr;
@@ -704,7 +1023,7 @@ fn parseCsrInner(
         .rs256 => |*k| k.verifyPkcs1v15(Sha256, info_full, sig_content[1..]) catch return error.BadCsrSignature,
     }
 
-    return .{ .gpa = gpa, .sans = found.dns, .ip_sans = found.ip, .public_key = public_key };
+    return .{ .gpa = gpa, .sans = found.dns, .ip_sans = found.ip, .key = .{ .classic = public_key } };
 }
 
 fn findSans(
@@ -3354,4 +3673,217 @@ test "mutation 2026-11-12: pemBlockCount counts the blocks of its label and read
     // A well-formed BEGIN line without its END line is an iterator error: the
     // count is 0, not the one good block before it (fail closed).
     try testing.expectEqual(@as(usize, 0), try pemBlockCount("CERTIFICATE", test_cert_pem ++ "-----BEGIN CERTIFICATE-----\nAAAA\n"));
+}
+
+// ── ML-DSA certificate keys (RFC 9881) ──────────────────────────────────────
+
+fn mlTestKey(set: MlDsa, seed_byte: u8) MlDsaKeyPair {
+    return .{ .set = set, .seed = @splat(seed_byte) };
+}
+
+test "ML-DSA CSR: every parameter set round-trips; the signature verifies with std's ML-DSA over the exact CertificationRequestInfo" {
+    const gpa = testing.allocator;
+    inline for (.{ MlDsa.ml_dsa_44, MlDsa.ml_dsa_65, MlDsa.ml_dsa_87 }, 0..) |set, i| {
+        var kp = mlTestKey(set, 0x40 + i);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+        const der = try csrDer(gpa, &kp, &.{ "a.example", "*.a.example", "10.0.0.1" });
+        defer gpa.free(der);
+
+        var parsed = try parseCsrAnyKey(gpa, der);
+        defer parsed.deinit();
+        try testing.expectEqual(@as(usize, 2), parsed.sans.len);
+        try testing.expectEqualStrings("a.example", parsed.sans[0]);
+        try testing.expectEqual(@as(usize, 1), parsed.ip_sans.len);
+        try testing.expectEqual(set, parsed.key.ml_dsa.set);
+        var pk_buf: [MlDsaKeyPair.max_public_len]u8 = undefined;
+        try testing.expectEqualSlices(u8, kp.publicKey(&pk_buf), parsed.key.ml_dsa.bytes);
+
+        // The oracle: std's verifier on the bytes cut straight out of the DER
+        // (outer SEQUENCE { info, AlgorithmIdentifier, BIT STRING }), not our parser.
+        const Impl = set.Impl();
+        const csr = try expectElem(der, 0, 0x30);
+        const info = try expectElem(der, csr.start, 0x30);
+        const sig_alg = try expectElem(der, info.end, 0x30);
+        try testing.expectEqualSlices(u8, mlDsaOid(set), (try expectElem(der, sig_alg.start, 0x06)).content(der));
+        try testing.expectEqual(sig_alg.start + 2 + mlDsaOid(set).len, sig_alg.end); // no parameters
+        const sig_bits = try expectElem(der, sig_alg.end, 0x03);
+        const sig = sig_bits.content(der);
+        try testing.expectEqual(@as(u8, 0), sig[0]);
+        try testing.expectEqual(Impl.Signature.encoded_length, sig.len - 1);
+        const pk = try Impl.PublicKey.fromBytes(parsed.key.ml_dsa.bytes[0..Impl.PublicKey.encoded_length].*);
+        const sg = try Impl.Signature.fromBytes(sig[1..][0..Impl.Signature.encoded_length].*);
+        try sg.verify(der[info.hdr..info.end], pk);
+
+        // SPKI is { OID } with no parameters (RFC 9881 §2).
+        const spki = try expectElem(der, info.start + 3 + 2, 0x30); // version (3) + empty subject (2)
+        const spki_alg = try expectElem(der, spki.start, 0x30);
+        try testing.expectEqual(spki_alg.start + 2 + mlDsaOid(set).len, spki_alg.end);
+
+        // A classic parse refuses it by name; the typed parseCsr too.
+        try testing.expectError(error.UnsupportedCsr, parseCsrAny(gpa, der));
+        try testing.expectError(error.UnsupportedCsr, parseCsr(gpa, der));
+    }
+}
+
+test "ML-DSA CSR: tampering is refused by name and never panics; input checks match the ECDSA encoder" {
+    const gpa = testing.allocator;
+    var kp = mlTestKey(.ml_dsa_44, 7);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+    const der = try csrDer(gpa, &kp, &.{"a.example"});
+    defer gpa.free(der);
+    // Deterministic: the same key and names give the same bytes.
+    const again = try csrDer(gpa, &kp, &.{"a.example"});
+    defer gpa.free(again);
+    try testing.expectEqualSlices(u8, der, again);
+
+    // Last signature octet, a SAN octet, a public-key octet: each breaks the signature.
+    for ([_]usize{ der.len - 1, std.mem.find(u8, der, "a.example").? + 2, 40 }) |at| {
+        const mut = try gpa.dupe(u8, der);
+        defer gpa.free(mut);
+        mut[at] ^= 0x01;
+        if (parseCsrAnyKey(gpa, mut)) |p| {
+            var pp = p;
+            pp.deinit();
+            return error.TestExpectedError;
+        } else |err| try testing.expect(err == error.BadCsrSignature or err == error.UnsupportedCsr or err == error.MalformedCsr);
+    }
+    // Trailing bytes after the CSR.
+    {
+        const ext = try gpa.alloc(u8, der.len + 1);
+        defer gpa.free(ext);
+        @memcpy(ext[0..der.len], der);
+        ext[der.len] = 0;
+        try testing.expectError(error.MalformedCsr, parseCsrAnyKey(gpa, ext));
+    }
+    // Every strict prefix is refused without a panic (stride keeps the Debug run short).
+    var cut: usize = 0;
+    while (cut < der.len) : (cut += 37) {
+        if (parseCsrAnyKey(gpa, der[0..cut])) |p| {
+            var pp = p;
+            pp.deinit();
+            return error.TestExpectedError;
+        } else |_| {}
+    }
+    try testing.expectError(error.InvalidDomain, csrDer(gpa, &kp, &.{}));
+    try testing.expectError(error.InvalidDomain, csrDer(gpa, &kp, &.{"not a domain"}));
+    try testing.expectError(error.DuplicateExtension, csrDerWith(gpa, &kp, &.{"a.example"}, &.{ must_staple, must_staple }));
+    // A SAN-carrying extra extension is accepted and read back through the SAN list unchanged.
+    const with_ms = try csrDerWith(gpa, &kp, &.{"a.example"}, &.{must_staple});
+    defer gpa.free(with_ms);
+    var p2 = try parseCsrAnyKey(gpa, with_ms);
+    defer p2.deinit();
+    try testing.expectEqualStrings("a.example", p2.sans[0]);
+}
+
+test "ML-DSA PEM: the seed form is the PKCS#8 OpenSSL writes, round-trips, and the both form is checked against the seed" {
+    const gpa = testing.allocator;
+    inline for (.{ MlDsa.ml_dsa_44, MlDsa.ml_dsa_65, MlDsa.ml_dsa_87 }, .{ 0x11, 0x12, 0x13 }) |set, last| {
+        var kp = mlTestKey(set, 0x5a);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+        const pem = try mlDsaPrivateKeyToPem(gpa, &kp);
+        defer {
+            std.crypto.secureZero(u8, pem);
+            gpa.free(pem);
+        }
+        try testing.expect(std.mem.startsWith(u8, pem, "-----BEGIN PRIVATE KEY-----\n"));
+        // Independent encoding oracle: the RFC 9881 §6 seed-only PrivateKeyInfo, byte for byte:
+        // SEQ{ INTEGER 0, SEQ{ OID }, OCTET STRING { [0] seed } }.
+        const der_bytes = try pemDecode(gpa, "PRIVATE KEY", pem);
+        defer {
+            std.crypto.secureZero(u8, der_bytes);
+            gpa.free(der_bytes);
+        }
+        const head = "\x30\x34\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03" ++ [_]u8{last} ++ "\x04\x22\x80\x20";
+        var expect: [head.len + 32]u8 = undefined;
+        @memcpy(expect[0..head.len], head);
+        @memset(expect[head.len..], 0x5a);
+        try testing.expectEqualSlices(u8, &expect, der_bytes);
+
+        var back: MlDsaKeyPair = undefined;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&back));
+        try mlDsaPrivateKeyFromPem(&back, pem);
+        try testing.expectEqual(set, back.set);
+        try testing.expectEqualSlices(u8, &kp.seed, &back.seed);
+        // Other blocks before it are skipped.
+        const mixed = try std.mem.concat(gpa, u8, &.{ test_cert_pem, "\n", pem });
+        defer {
+            std.crypto.secureZero(u8, mixed);
+            gpa.free(mixed);
+        }
+        try mlDsaPrivateKeyFromPem(&back, mixed);
+        try testing.expectEqualSlices(u8, &kp.seed, &back.seed);
+
+        // OpenSSL's `both`: seed + expanded key. The right expanded key loads, a wrong one does not.
+        const Impl = set.Impl();
+        const keys = Impl.newKeyFromSeed(&kp.seed);
+        var sk = keys.sk.toBytes();
+        defer std.crypto.secureZero(u8, &sk);
+        var buf: [keycodec.max_private_der_len * 2]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buf);
+        const both: keycodec.PrivateKey = .{
+            .algorithm = mlDsaKeycodecAlg(set),
+            .encoding = .pkcs8,
+            .secret = &kp.seed,
+            .expanded = &sk,
+            .pq_form = .both,
+        };
+        const both_pem = try keycodec.writePrivateKeyPem(&buf, both);
+        try mlDsaPrivateKeyFromPem(&back, both_pem);
+        try testing.expectEqualSlices(u8, &kp.seed, &back.seed);
+        sk[sk.len - 1] ^= 1;
+        var buf2: [keycodec.max_private_der_len * 2]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buf2);
+        const bad_pem = try keycodec.writePrivateKeyPem(&buf2, both);
+        try testing.expectError(error.MalformedKey, mlDsaPrivateKeyFromPem(&back, bad_pem));
+        // `out` is zeroed on error.
+        try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), &back.seed);
+        // expandedKey-only: no seed to keep.
+        sk[sk.len - 1] ^= 1;
+        const expanded_only: keycodec.PrivateKey = .{
+            .algorithm = mlDsaKeycodecAlg(set),
+            .encoding = .pkcs8,
+            .secret = &sk,
+            .pq_form = .expanded,
+        };
+        const exp_pem = try keycodec.writePrivateKeyPem(&buf2, expanded_only);
+        try testing.expectError(error.MalformedKey, mlDsaPrivateKeyFromPem(&back, exp_pem));
+    }
+}
+
+test "ML-DSA PEM: other keys and junk are refused by name" {
+    const gpa = testing.allocator;
+    var out: MlDsaKeyPair = undefined;
+    var ec: jws.AnyKeyPair = undefined;
+    try jws.generateAnyKeyPair(&ec, .es256, testing.io);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&ec));
+    const ec_pkcs8 = try pkcs8PrivateKeyToPem(gpa, &ec);
+    defer gpa.free(ec_pkcs8);
+    try testing.expectError(error.MalformedKey, mlDsaPrivateKeyFromPem(&out, ec_pkcs8));
+    const ec_sec1 = try ecPrivateKeyToPem(gpa, &ec);
+    defer gpa.free(ec_sec1);
+    try testing.expectError(error.MissingPemBlock, mlDsaPrivateKeyFromPem(&out, ec_sec1));
+    try testing.expectError(error.MissingPemBlock, mlDsaPrivateKeyFromPem(&out, ""));
+    try testing.expectError(error.InvalidPem, mlDsaPrivateKeyFromPem(&out, "-----BEGIN PRIVATE KEY-----\n!!!\n-----END PRIVATE KEY-----\n"));
+    try testing.expectError(error.MalformedKey, mlDsaPrivateKeyFromPem(&out, "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"));
+    // The EC readers do not take an ML-DSA PEM either.
+    var kp = mlTestKey(.ml_dsa_65, 3);
+    const pem = try mlDsaPrivateKeyToPem(gpa, &kp);
+    defer gpa.free(pem);
+    var any: jws.AnyKeyPair = undefined;
+    try testing.expect(std.meta.isError(privateKeyFromPem(&any, gpa, pem)));
+}
+
+test "ML-DSA key generation: two draws differ, the PEM is a seed, and the CertKeyAlg bookkeeping" {
+    var a: MlDsaKeyPair = undefined;
+    var b: MlDsaKeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&a));
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&b));
+    generateMlDsaKeyPair(&a, .ml_dsa_65, testing.io);
+    generateMlDsaKeyPair(&b, .ml_dsa_65, testing.io);
+    try testing.expect(!std.mem.eql(u8, &a.seed, &b.seed));
+    try testing.expect(!std.mem.eql(u8, &a.seed, &@as([32]u8, @splat(0))));
+    try testing.expectEqual(@as(?MlDsa, .ml_dsa_87), CertKeyAlg.ml_dsa_87.mlDsa());
+    try testing.expectEqual(@as(?Alg, null), CertKeyAlg.ml_dsa_44.jwsAlg());
+    try testing.expectEqual(@as(?Alg, .rs256), CertKeyAlg.rs256.jwsAlg());
+    try testing.expectEqual(@as(?MlDsa, null), CertKeyAlg.es384.mlDsa());
 }

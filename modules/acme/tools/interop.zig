@@ -632,6 +632,8 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         challenge: acme.Client.ChallengeType,
         expect: Expect,
         rsa: bool = false,
+        /// ML-DSA certificate key (RFC 9881) instead of the default P-256.
+        ml_dsa: ?acme.x509.MlDsa = null,
     };
     const scenarios = [_]Scenario{
         .{ .name = "http01", .domains = &.{"a.test"}, .challenge = .http_01, .expect = .issued },
@@ -643,6 +645,10 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         .{ .name = "rsa", .domains = &.{"r.test"}, .challenge = .http_01, .expect = .issued, .rsa = true },
         .{ .name = "ip-http01", .domains = &.{"127.0.0.1"}, .challenge = .http_01, .expect = .issued },
         .{ .name = "ip-tlsalpn01", .domains = &.{"127.0.0.1"}, .challenge = .tls_alpn_01, .expect = .issued },
+        // 2026-12-04: Pebble v2.10.1 parses the finalize CSR with Go's crypto/x509, which has no ML-DSA
+        // public-key algorithm, so an ML-DSA CSR is expected to be refused (badCSR); `issued` here would
+        // mean a newer Pebble grew it and the acme SPEC's "interop pending" note can go.
+        .{ .name = "mldsa65", .domains = &.{"m.test"}, .challenge = .http_01, .expect = .acme_problem, .ml_dsa = .ml_dsa_65 },
     };
 
     var failures: usize = 0;
@@ -663,7 +669,11 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         } else account_key = .{ .es256 = ec_key };
         defer std.crypto.secureZero(u8, std.mem.asBytes(&account_key));
         var client = acme.Client.init(io, gpa, &transport, &account_key, .{
-            .cert_key_alg = if (sc.rsa) .rs256 else .es256,
+            .cert_key_alg = if (sc.ml_dsa) |set| switch (set) {
+                .ml_dsa_44 => .ml_dsa_44,
+                .ml_dsa_65 => .ml_dsa_65,
+                .ml_dsa_87 => .ml_dsa_87,
+            } else if (sc.rsa) .rs256 else .es256,
             .directory_url = "https://localhost:14001/dir",
             .challenge_type = sc.challenge,
             .dns_publisher = if (sc.challenge == .dns_01) .{ .ctx = &mgmt, .present = Mgmt.present, .cleanup = Mgmt.cleanup } else null,

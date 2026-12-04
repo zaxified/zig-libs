@@ -162,6 +162,38 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   covers RFC 5915 `EC PRIVATE KEY` and RFC 5958 PKCS#8 `PRIVATE KEY`, P-256, P-384 and P-521, and the RSA
   key PEMs through `rsa`.
 
+### ML-DSA certificate keys (2026-12-04)
+
+`Options.cert_key_alg` takes `.ml_dsa_44`, `.ml_dsa_65` or `.ml_dsa_87` (RFC 9881; documented choice
+`.ml_dsa_65`, never the default). It is `x509.CertKeyAlg`, not `jws.Alg`: the latter is the JWS algorithm of
+the ACCOUNT key and stays ES256/ES384/ES512/RS256 (ML-DSA is no JWS algorithm of this module).
+
+- **Key.** `x509.MlDsaKeyPair` is the parameter set and the 32-byte seed. The expanded key (100+ KiB for ML-DSA-87)
+  is derived from the seed inside a `noinline` frame that is burned afterwards, per use (public key, signature,
+  `both`-form check), never stored. The seed comes from `entropy.fill` (fail-closed), any 32 bytes are a valid key.
+- **CSR.** SPKI `{ id-ml-dsa-NN }` with no parameters, signature algorithm the same OID, signature = FIPS 204
+  `ML-DSA.Sign` over the DER `CertificationRequestInfo`, empty context, deterministic (no hedge noise: a CSR is signed once).
+  The structure around the key (empty subject, SAN extensionRequest, extra extensions) is the one ECDSA/RSA CSRs use
+  (`csrInfo`). `parseCsrAnyKey` is the reader (`ParsedCsrKey`), std's verifier checks the signature.
+- **PEM.** PKCS#8 `PRIVATE KEY`, seed form (`30 34 02 01 00 30 0b 06 09 <oid> 04 22 80 20 <seed>`, byte-checked in the test);
+  the loader also takes OpenSSL's `both` form (expanded key compared with the seed's) and refuses `expandedKey`-only
+  (no seed) and every non-ML-DSA key. All through `keycodec` (constant-time base64, strict DER).
+- **Manager.** `checkPair`/`checkKey` accept an ML-DSA key PEM: the leaf SPKI must carry the same id-ml-dsa OID
+  (parameters absent) and the public key the seed derives.
+- **Limits.** `revokeWithCertKey` does not take an ML-DSA key (a JWS under ML-DSA is not implemented): revoke with
+  the account key. Burn sizes are `jwt`'s (`mldsa_key_burn`, measured by `tlsserver`'s probe) plus the signer's, summed;
+  this module's `stackprobe_test.zig` has no ML-DSA case yet (its 256 KiB window is smaller than the burns).
+  **Stack need:** the burns are real stack arrays — up to ~1.6 MiB for ML-DSA-87 signing (`csrDer`) and ~1.3 MiB
+  for the key check in `Manager.checkPair` — so a thread that obtains or checks an ML-DSA certificate needs about
+  2 MiB of stack (Linux's default 8 MiB main thread is fine; a small custom worker stack is not). The CSR is signed
+  and verified by std only; an `openssl req -verify` cross-check (OpenSSL 3.5) is open, as is a CSR whose outer
+  SEQUENCE carries a trailing element (accepted, as the classic branch does; the signature covers the info only).
+- **Interop.** Pebble v2.10.1 answers `badCSR: Bad signature on CSR: x509: cannot verify signature: algorithm
+  unimplemented` (Go's `crypto/x509` has no ML-DSA): `tools/interop.zig` scenario `mldsa65` records that as the
+  expected outcome, so an `issued` after a Pebble upgrade is noticed. Not in the replay transcript. Let's Encrypt
+  staging is the next oracle once it offers ML-DSA leaves.
+- **An ML-DSA leaf under an ECDSA/RSA CA** (the realistic case) is verified through the `x509` module's subject-side fallback (2026-12-04: std cannot name the leaf's own key OID; the link is still checked whole). Tests: `Client.zig` "Manager over AcmeIssuer ... ML-DSA leaf", `signing_ca_test.zig` "SigningCa + checkPair: an ML-DSA leaf".
+
 ## Threat model / Limits
 - **Account-key custody is the security boundary** — whoever holds the ES256 account key controls
   the ACME account; the `Client` wipes its own copy in `deinit` (and the old key after a rollover),
@@ -325,7 +357,8 @@ and its offline replay inside the lane (see *Anchoring*); `zig build interop-acm
 
 ## Backlog / deferred
 
-- **NEXT: post-quantum certificates — Merkle Tree Certificates with ML-DSA** (PQ audit 2026-12-03, updated 2026-12-04): Let's Encrypt (letsencrypt.org/2026/12/03/crypto-algorithms) aims to offer MTCs (draft-ietf-plants-merkle-tree-certs-09, its ACME extensions section) to all subscribers in early February 2027 and asks ACME clients to start now on three things: certificate profiles (draft-ietf-acme-profiles, already here: `ObtainOptions.profile`), ML-DSA as a certificate-key algorithm, and fetching "landmark relative certificates". To do: ML-DSA certificate keys (`jws.Alg`/`AnyKeyPair` for the CSR, key PEM through `keycodec`; the parts exist in `jwt` RFC 9964 and `x509`), the MTC ACME extension and landmark fetch, the `Manager` keeping a classical and an MTC certificate side by side, and the serving side in `tlsserver`/`x509` (MTC verification and the TLS negotiation the draft defines, tracked there). Interop: Pebble or LE staging once either offers it; the profile names are not published yet. Same announcement, already done 2026-12-04: certificate keys default to P-384 / RSA-3072.
+- **ML-DSA burn sizes measured here** (review 2026-12-04, MEDIUM): a ReleaseFast stackprobe case for `csrDer`, `generateMlDsaKeyPair` and `checkPair` over ML-DSA-44/65/87 with a window larger than the burns, to replace `jwt`'s borrowed numbers; and the `openssl req -verify` cross-check of the ML-DSA CSR.
+- **NEXT: post-quantum certificates — Merkle Tree Certificates with ML-DSA** (PQ audit 2026-12-03, updated 2026-12-04): Let's Encrypt (letsencrypt.org/2026/12/03/crypto-algorithms) aims to offer MTCs (draft-ietf-plants-merkle-tree-certs-09, its ACME extensions section) to all subscribers in early February 2027 and asks ACME clients to start now on three things: certificate profiles (draft-ietf-acme-profiles, already here: `ObtainOptions.profile`), ML-DSA as a certificate-key algorithm, and fetching "landmark relative certificates". **DONE 2026-12-04: ML-DSA certificate keys** (`Options.cert_key_alg = .ml_dsa_44/65/87`, see § ML-DSA certificate keys; Pebble refuses the CSR, interop pending). To do: the MTC ACME extension and landmark fetch, the `Manager` keeping a classical and an MTC certificate side by side, and the serving side in `tlsserver`/`x509` (MTC verification and the TLS negotiation the draft defines, tracked there). Interop: Pebble or LE staging once either offers it; the profile names are not published yet. Same announcement, already done 2026-12-04: certificate keys default to P-384 / RSA-3072.
 
 - *BOUNCED (waits-external):* **dns-persist-01** *(owner: backlog)*: draft-ietf-acme-dns-persist, lego only; wait for Pebble / a production CA.
 - *BOUNCED (other):* **A scheduled run against Let's Encrypt STAGING itself** (Boulder, a public name, port 80): out of scope for a

@@ -767,6 +767,89 @@ test "ML-DSA: a wrong hostname is still rejected on the synthesized-name path" {
     ));
 }
 
+// ── Post-quantum LEAF KEYS under a classical (ECDSA) CA ────────────────────
+//
+// The shape a CA issuing ML-DSA certificate keys from its existing hierarchy
+// produces (Let's Encrypt, 2026-12-03). std's parse cannot name the leaf's own
+// key, so the link takes `partialSubjectParsed`; everything the link checks —
+// issuer name, both ends of the validity window, the ECDSA signature — must
+// still be checked, and the shape-based walks (host name, EKU) still run.
+// `data/mixed/*.der`: `tools/gen_mixed_pq_fixtures.sh`, each chain first
+// accepted by `openssl verify` 3.5.5 for that host and purpose.
+
+const pq_leaf = struct {
+    const root = @embedFile("data/mixed/root_p256.der");
+    const inter = @embedFile("data/mixed/inter_p384.der");
+    const leaf_mldsa = @embedFile("data/mixed/leaf_mldsa65.der");
+    const leaf_slh = @embedFile("data/mixed/leaf_slhdsa.der");
+};
+
+test "PQ leaf key under an ECDSA CA: ML-DSA-65 and SLH-DSA leaves verify, host and EKU checked (openssl-oracle cross-checked)" {
+    const anchors = [_]chain_mod.CertDer{pq_leaf.root};
+    for ([_]struct { leaf: []const u8, host: []const u8 }{
+        .{ .leaf = pq_leaf.leaf_mldsa, .host = "mldsa.example" },
+        .{ .leaf = pq_leaf.leaf_slh, .host = "slh.example" },
+    }) |c| {
+        const chain = [_]chain_mod.CertDer{ c.leaf, pq_leaf.inter };
+        const result = try chain_mod.verifyChain(testing.allocator, &chain, &anchors, .{
+            .now_sec = now_valid_mldsa,
+            .expected_host = c.host,
+            .required_eku = .server_auth,
+        });
+        try testing.expectEqual(@as(u32, 2), result.depth);
+        try testing.expect(result.leaf == null); // std cannot name the leaf's key
+    }
+    const r = try chain_mod.verifyChain(testing.allocator, &.{ pq_leaf.leaf_mldsa, pq_leaf.inter }, &anchors, .{ .now_sec = now_valid_mldsa });
+    try testing.expectEqual(algorithm.MlDsa.ml_dsa_65, r.leaf_pub_key_algo.ml_dsa);
+}
+
+test "PQ leaf key under an ECDSA CA: the fallback skips no check of the link" {
+    const anchors = [_]chain_mod.CertDer{pq_leaf.root};
+    const chain = [_]chain_mod.CertDer{ pq_leaf.leaf_mldsa, pq_leaf.inter };
+    // Signed bytes edited (same length): only the ECDSA verification catches it.
+    var tampered: [pq_leaf.leaf_mldsa.len]u8 = pq_leaf.leaf_mldsa.*;
+    const at = std.mem.find(u8, &tampered, "mldsa.example").?;
+    tampered[at] = 'x';
+    try testing.expectError(error.CertificateSignatureInvalid, chain_mod.verifyChain(testing.allocator, &.{ &tampered, pq_leaf.inter }, &anchors, .{ .now_sec = now_valid_mldsa }));
+    // Both ends of the validity window.
+    try testing.expectError(error.CertificateNotYetValid, chain_mod.verifyChain(testing.allocator, &chain, &anchors, .{ .now_sec = now_before }));
+    try testing.expectError(error.CertificateExpired, chain_mod.verifyChain(testing.allocator, &chain, &anchors, .{ .now_sec = now_after }));
+    // Host name and EKU still walk the leaf.
+    try testing.expectError(error.CertificateHostMismatch, chain_mod.verifyChain(testing.allocator, &chain, &anchors, .{ .now_sec = now_valid_mldsa, .expected_host = "other.example" }));
+    try testing.expectError(error.ExtendedKeyUsageMismatch, chain_mod.verifyChain(testing.allocator, &chain, &anchors, .{ .now_sec = now_valid_mldsa, .required_eku = .client_auth }));
+    // Issuer name: the leaf presented straight under the root (whose name is
+    // not the leaf's issuer) has no path.
+    try testing.expectError(error.NoTrustedPath, chain_mod.verifyChain(testing.allocator, &.{pq_leaf.leaf_mldsa}, &anchors, .{ .now_sec = now_valid_mldsa }));
+    // Under another hierarchy's anchor: no path either.
+    const other = [_]chain_mod.CertDer{mldsa.root65};
+    try testing.expectError(error.NoTrustedPath, chain_mod.verifyChain(testing.allocator, &chain, &other, .{ .now_sec = now_valid_mldsa }));
+}
+
+test "PQ leaf key under an ECDSA CA: the SLH-DSA leaf's signed bytes are checked too" {
+    const anchors = [_]chain_mod.CertDer{pq_leaf.root};
+    var tampered: [pq_leaf.leaf_slh.len]u8 = pq_leaf.leaf_slh.*;
+    const at = std.mem.find(u8, &tampered, "slh.example").?;
+    tampered[at] = 'x';
+    try testing.expectError(error.CertificateSignatureInvalid, chain_mod.verifyChain(testing.allocator, &.{ &tampered, pq_leaf.inter }, &anchors, .{ .now_sec = now_valid_mldsa }));
+}
+
+test "PQ leaf key under an ECDSA CA: a signature algorithm std cannot name is refused, not rescued by the fallback" {
+    // ecdsa-with-SHA384 (1.2.840.10045.4.3.3) turned into 1.2.840.10045.4.3.9 in BOTH copies (the inner
+    // copy is signed and must equal the outer one): an OID no table knows. The fallback must answer
+    // `CertificateSignatureAlgorithmUnsupported`, never verify the link some other way.
+    const oid = [_]u8{ 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03 };
+    var leaf: [pq_leaf.leaf_mldsa.len]u8 = pq_leaf.leaf_mldsa.*;
+    var n: usize = 0;
+    var from: usize = 0;
+    while (std.mem.findPos(u8, &leaf, from, &oid)) |at| : (from = at + oid.len) {
+        leaf[at + oid.len - 1] = 0x09;
+        n += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), n);
+    const anchors = [_]chain_mod.CertDer{pq_leaf.root};
+    try testing.expectError(error.CertificateSignatureAlgorithmUnsupported, chain_mod.verifyChain(testing.allocator, &.{ &leaf, pq_leaf.inter }, &anchors, .{ .now_sec = now_valid_mldsa }));
+}
+
 // ── SLH-DSA (RFC 9882): twelve parameter sets, all of them checked ─────────
 //
 // Coverage is deliberately two-tier, and the split is stated rather than

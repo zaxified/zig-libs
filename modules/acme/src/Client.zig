@@ -197,6 +197,9 @@ pub const DirectoryMeta = struct {
     external_account_required: bool = false,
 };
 
+/// `Options.cert_key_alg`: ES256/ES384/ES512, RS256 or ML-DSA-44/65/87.
+pub const CertKeyAlg = x509.CertKeyAlg;
+
 pub const Options = struct {
     /// External account binding for `register` (default none).
     eab: ?ExternalAccountBinding = null,
@@ -204,7 +207,18 @@ pub const Options = struct {
     /// P-384). Let's Encrypt recommends that ACME clients default to 384-bit
     /// ECDSA certificate keys (letsencrypt.org/2026/12/03/crypto-algorithms);
     /// set `.es256` for a P-256 key where a peer cannot do P-384.
-    cert_key_alg: jws.Alg = .es384,
+    ///
+    /// `.ml_dsa_44` / `.ml_dsa_65` / `.ml_dsa_87`: an ML-DSA certificate key
+    /// (RFC 9881; the CSR is signed with it and `Certificate.key_pem` is a
+    /// PKCS#8 `PRIVATE KEY` in the seed form). `.ml_dsa_65` is the documented
+    /// choice (NIST category 3, what the CA/B Forum drafts name first); none
+    /// is the default. It only helps against a CA that issues ML-DSA leaves
+    /// (Let's Encrypt announced Merkle Tree Certificates for February 2027;
+    /// today's trust-store chains are ECDSA/RSA-rooted, and a CA that does not
+    /// know the algorithm refuses the finalize). The ACCOUNT key (the
+    /// JWS) is unaffected. `revokeWithCertKey` does not take such a key:
+    /// revoke with the account key.
+    cert_key_alg: CertKeyAlg = .es384,
     /// Modulus size of the certificate keys `obtain` mints when
     /// `cert_key_alg = .rs256`: 2048, 3072 or 4096 (else
     /// `error.UnsupportedKeySize`). Default 3072, Let's Encrypt's recommended
@@ -974,8 +988,9 @@ fn formatRfc3339(buf: *[rfc3339_len]u8, epoch: u64) []const u8 {
 pub const Certificate = struct {
     /// `application/pem-certificate-chain` body, gpa-owned.
     chain_pem: []u8,
-    /// The leaf private key, gpa-owned: an `EC PRIVATE KEY` PEM (RFC 5915), or
-    /// an `RSA PRIVATE KEY` PEM (PKCS#1) for `cert_key_alg = .rs256`.
+    /// The leaf private key, gpa-owned: an `EC PRIVATE KEY` PEM (RFC 5915), an
+    /// `RSA PRIVATE KEY` PEM (PKCS#1) for `cert_key_alg = .rs256`, or a PKCS#8
+    /// `PRIVATE KEY` PEM (seed form, RFC 9881) for an ML-DSA key.
     key_pem: []u8,
     /// Leaf `notAfter`, epoch seconds — feed it to `needsRenewal` later.
     not_after: u64,
@@ -1035,6 +1050,9 @@ pub fn obtainWith(c: *Client, domains: []const []const u8, opts: ObtainOptions) 
         std.crypto.secureZero(u8, std.mem.asBytes(kp));
         c.gpa.destroy(kp);
     };
+    // An ML-DSA key is its 32-byte seed (the pair is derived per use).
+    var ml_pair: ?x509.MlDsaKeyPair = null;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&ml_pair));
     switch (c.options.cert_key_alg) {
         .rs256 => {
             const kp = try c.gpa.create(rsa.KeyPair);
@@ -1042,10 +1060,19 @@ pub fn obtainWith(c: *Client, domains: []const []const u8, opts: ObtainOptions) 
             jws.generateRsaKeyPair(kp, c.options.cert_rsa_bits, c.io) catch unreachable; // bits checked above
             cert_key = .{ .rs256 = kp };
         },
-        else => |alg| jws.generateAnyKeyPair(&cert_key, alg, c.io) catch unreachable, // .rs256 is the arm above
+        .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => |alg| {
+            // Not `= undefined` then `.?`: an optional assigned `undefined` is UB to unwrap.
+            ml_pair = .{ .set = alg.mlDsa().?, .seed = @splat(0) };
+            x509.generateMlDsaKeyPair(&ml_pair.?, alg.mlDsa().?, c.io);
+        },
+        .es256, .es384, .es512 => |alg| jws.generateAnyKeyPair(&cert_key, alg.jwsAlg().?, c.io) catch unreachable, // EC arms only
     }
     defer std.crypto.secureZero(u8, std.mem.asBytes(&cert_key));
-    const csr_der = x509.csrDerWith(c.gpa, &cert_key, domains, opts.csr_extensions) catch |err| switch (err) {
+    const csr_result = if (ml_pair) |*mp|
+        x509.csrDerWith(c.gpa, mp, domains, opts.csr_extensions)
+    else
+        x509.csrDerWith(c.gpa, &cert_key, domains, opts.csr_extensions);
+    const csr_der = csr_result catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidDomain => return error.InvalidDomain,
         error.DuplicateExtension => return error.InvalidCsr,
@@ -1055,7 +1082,9 @@ pub fn obtainWith(c: *Client, domains: []const []const u8, opts: ObtainOptions) 
 
     var chain = try c.finalizeAndDownload(&order, csr_der, opts.preferred_chain);
     errdefer chain.deinit(c.gpa);
-    const key_pem = if (rsa_pair) |kp|
+    const key_pem = if (ml_pair) |*mp|
+        try x509.mlDsaPrivateKeyToPem(c.gpa, mp)
+    else if (rsa_pair) |kp|
         try x509.rsaPrivateKeyToPem(c.gpa, kp)
     else
         try x509.ecPrivateKeyToPem(c.gpa, &cert_key);
@@ -1082,7 +1111,7 @@ pub const IssuedChain = struct {
 /// CSR's dNSName SANs, checked like `obtain`'s domains; the self-signature
 /// must verify (`x509.parseCsrAny`).
 pub fn obtainWithCsr(c: *Client, csr_der: []const u8, opts: ObtainOptions) Error!IssuedChain {
-    var csr = x509.parseCsrAny(c.gpa, csr_der) catch |err| switch (err) {
+    var csr = x509.parseCsrAnyKey(c.gpa, csr_der) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             c.note("the CSR does not parse or its signature does not verify");
@@ -3414,6 +3443,8 @@ const MockCa = struct {
     revoke_expect: []const u8 = "",
     /// Alg of the certificate key in the finalize CSR.
     csr_alg: ?jws.Alg = null,
+    /// Parameter set of an ML-DSA certificate key in the finalize CSR.
+    csr_ml_dsa: ?x509.MlDsa = null,
     badnonce_left: u8 = 1,
     // W1 (2026-10-16): new-order members seen, injected refusals, alternates.
     profile_seen: [32]u8 = undefined,
@@ -4184,7 +4215,7 @@ fn mcFinalize(ctx: *router.Ctx) anyerror!void {
         return mcRejected(ctx);
     };
     defer m.gpa.free(csr_der);
-    var parsed = x509.parseCsrAny(m.gpa, csr_der) catch {
+    var parsed = x509.parseCsrAnyKey(m.gpa, csr_der) catch {
         m.fail("csr does not parse/verify");
         return mcRejected(ctx);
     };
@@ -4195,12 +4226,19 @@ fn mcFinalize(ctx: *router.Ctx) anyerror!void {
         .v6 => |b| parsed.sans.len == 0 and parsed.ip_sans.len == 1 and std.mem.eql(u8, parsed.ip_sans[0], &b),
     } else parsed.sans.len == 1 and parsed.ip_sans.len == 0 and std.mem.eql(u8, parsed.sans[0], m.order_domain);
     if (!sans_ok) m.fail("csr SAN set mismatch");
-    const fresh_key = !parsed.public_key.eql(m.account_key.?);
+    // An ML-DSA key cannot be the account key (the account is ECDSA/RSA).
+    const fresh_key = switch (parsed.key) {
+        .classic => |k| !k.eql(m.account_key.?),
+        .ml_dsa => true,
+    };
     if (!fresh_key) m.fail("certificate key must not be the account key");
 
     lockSpin(&m.lock);
     m.csr_ok = sans_ok and fresh_key;
-    m.csr_alg = parsed.public_key.alg();
+    switch (parsed.key) {
+        .classic => |k| m.csr_alg = k.alg(),
+        .ml_dsa => |k| m.csr_ml_dsa = k.set,
+    }
     m.finalized = true;
     if (m.signer != null) {
         if (m.csr_der) |old| m.gpa.free(old);
@@ -7998,5 +8036,210 @@ test "Manager over AcmeIssuer against the signing mock CA: issues for the minted
     defer second.deinit(gpa);
     try testing.expect(!std.mem.eql(u8, first.chain_pem, second.chain_pem));
     try testing.expect(!std.mem.eql(u8, first.key_pem, second.key_pem));
+    try lab.expectClean();
+}
+
+// ── ML-DSA certificate keys (RFC 9881) ──────────────────────────────────────
+
+test "ML-DSA certificate key: obtain mints it, the CSR is ML-DSA-65, the key PEM loads back, the account key stays ECDSA" {
+    var lab: Lab = undefined;
+    try lab.start(false);
+    defer lab.stop();
+    var zone: TestZone = .{};
+    var account_key: jws.KeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&account_key));
+    try jws.Es256.KeyPair.generateDeterministicInto(&account_key, &@as([32]u8, @splat(91)));
+    lab.mock.mode = .dns_01;
+    lab.mock.zone = &zone;
+    var c = lab.client(&account_key, .{
+        .challenge_type = .dns_01,
+        .dns_publisher = zone.publisher(),
+        .cert_key_alg = .ml_dsa_65,
+    });
+    defer c.deinit();
+
+    var cert = try c.obtain(&.{MockCa.domain});
+    defer cert.deinit(testing.allocator);
+    try lab.expectClean();
+    try testing.expect(lab.mock.csr_ok and lab.mock.finalized);
+    try testing.expectEqual(@as(?x509.MlDsa, .ml_dsa_65), lab.mock.csr_ml_dsa);
+    try testing.expectEqual(@as(?jws.Alg, null), lab.mock.csr_alg); // no ECDSA/RSA key in the CSR
+    try testing.expectEqual(@as(?jws.Alg, .es256), lab.mock.account_alg); // the JWS is still ES256
+
+    try testing.expect(std.mem.startsWith(u8, cert.key_pem, "-----BEGIN PRIVATE KEY-----"));
+    var back: x509.MlDsaKeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&back));
+    try x509.mlDsaPrivateKeyFromPem(&back, cert.key_pem);
+    try testing.expectEqual(x509.MlDsa.ml_dsa_65, back.set);
+}
+
+test "ML-DSA certificate key: cert_rsa_bits is consulted for RS256 only" {
+    // `cert_rsa_bits` only matters for RS256; an ML-DSA option is not refused for a wrong RSA size.
+    var lab: Lab = undefined;
+    try lab.start(false);
+    defer lab.stop();
+    var zone: TestZone = .{};
+    var account_key: jws.KeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&account_key));
+    try jws.Es256.KeyPair.generateDeterministicInto(&account_key, &@as([32]u8, @splat(92)));
+    lab.mock.mode = .dns_01;
+    lab.mock.zone = &zone;
+    var c = lab.client(&account_key, .{
+        .challenge_type = .dns_01,
+        .dns_publisher = zone.publisher(),
+        .cert_key_alg = .ml_dsa_44,
+        .cert_rsa_bits = 1,
+    });
+    defer c.deinit();
+    var cert = try c.obtain(&.{MockCa.domain});
+    defer cert.deinit(testing.allocator);
+    try testing.expectEqual(@as(?x509.MlDsa, .ml_dsa_44), lab.mock.csr_ml_dsa);
+    var rsa_bad = lab.client(&account_key, .{ .cert_key_alg = .rs256, .cert_rsa_bits = 1 });
+    defer rsa_bad.deinit();
+    try testing.expectError(error.UnsupportedKeySize, rsa_bad.obtain(&.{MockCa.domain}));
+}
+
+test "ML-DSA certificate key: Manager over AcmeIssuer against the signing mock CA issues, checks and serves an ML-DSA leaf" {
+    // The realistic case: an ECDSA CA issuing a leaf whose own key is ML-DSA (x509's subject-side
+    // fallback for a key std cannot name, 2026-12-04).
+    const Manager_ = @import("Manager.zig");
+    const storage_mod = @import("storage.zig");
+    const gpa = testing.allocator;
+    const day_s: i64 = std.time.s_per_day;
+    const nb: i64 = 1767225600; // 2026-01-01T00:00:00Z
+
+    var lab: Lab = undefined;
+    try lab.start(false);
+    defer lab.stop();
+    var zone: TestZone = .{};
+    var account_key: jws.KeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&account_key));
+    try jws.Es256.KeyPair.generateDeterministicInto(&account_key, &@as([32]u8, @splat(93)));
+    lab.mock.mode = .dns_01;
+    lab.mock.zone = &zone;
+    var c = lab.client(&account_key, .{
+        .challenge_type = .dns_01,
+        .dns_publisher = zone.publisher(),
+        .cert_key_alg = .ml_dsa_65,
+    });
+    defer c.deinit();
+
+    var ca = try signing_ca.SigningCa.init(gpa, 5, 1735689600, 2051222400);
+    defer ca.deinit(gpa);
+    lab.mock.signer = &ca;
+    lab.mock.leaf_not_before = nb;
+    lab.mock.leaf_not_after = nb + 90 * day_s;
+
+    const Hooks = struct {
+        t: i64,
+        issued: u32 = 0,
+        failed: u32 = 0,
+        fn clock(h: *@This()) Manager_.Clock {
+            return .{ .ctx = h, .now = now };
+        }
+        fn now(ctx: ?*anyopaque) i64 {
+            const h: *@This() = @ptrCast(@alignCast(ctx.?));
+            return h.t;
+        }
+        fn hook(h: *@This()) Manager_.EventHook {
+            return .{ .ctx = h, .call = call };
+        }
+        fn call(ctx: ?*anyopaque, ev: *const Manager_.Event) void {
+            const h: *@This() = @ptrCast(@alignCast(ctx.?));
+            switch (ev.*) {
+                .installed => |i| if (i.source == .issued) {
+                    h.issued += 1;
+                },
+                .failed => |f| {
+                    std.debug.print("manager event failed: {s}\n", .{f.problem});
+                    h.failed += 1;
+                },
+                .storage_failed => h.failed += 1,
+                .ocsp => {},
+            }
+        }
+    };
+    var hooks: Hooks = .{ .t = nb + 3600 };
+    var mem = storage_mod.MemStorage.init(gpa);
+    defer mem.deinit();
+    var m = try Manager_.init(lab.threaded.io(), gpa, .{
+        .storage = mem.storage(),
+        .trust_anchors = &.{ca.ca_der},
+        .clock = hooks.clock(),
+        .on_event = hooks.hook(),
+        .random_seed = 3,
+        .use_ari = false,
+    });
+    defer m.deinit();
+    var issuer: Manager_.AcmeIssuer = .{ .client = &c, .name = "mock" };
+    try m.addIssuer(issuer.issuer());
+    try m.manage(&.{MockCa.domain});
+    _ = m.maintain();
+
+    try testing.expectEqual(@as(u32, 1), hooks.issued);
+    try testing.expectEqual(@as(u32, 0), hooks.failed);
+    try testing.expectEqual(@as(?x509.MlDsa, .ml_dsa_65), lab.mock.csr_ml_dsa);
+    var first = (try m.certificate(gpa, MockCa.domain)).?;
+    defer first.deinit(gpa);
+    try testing.expect(std.mem.startsWith(u8, first.key_pem, "-----BEGIN PRIVATE KEY-----"));
+    try testing.expectEqual(nb + 90 * day_s, first.not_after);
+
+    // The leaf carries id-ml-dsa-65 and the key of the PEM; `checkPair` agrees, and refuses another key.
+    const leaf_der = try x509.pemDecode(gpa, "CERTIFICATE", first.chain_pem);
+    defer gpa.free(leaf_der);
+    const spki = try @import("x509").spkiOf(leaf_der);
+    // The key the finalize CSR carried is the key the PEM holds.
+    var csr_seen = try x509.parseCsrAnyKey(gpa, lab.mock.csr_der.?);
+    defer csr_seen.deinit();
+    try testing.expect(spki.algorithmIs(x509.mlDsaOid(.ml_dsa_65)));
+    var key: x509.MlDsaKeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+    try x509.mlDsaPrivateKeyFromPem(&key, first.key_pem);
+    var pk_buf: [x509.MlDsaKeyPair.max_public_len]u8 = undefined;
+    try testing.expectEqualSlices(u8, key.publicKey(&pk_buf), spki.key_bits);
+    try testing.expectEqualSlices(u8, key.publicKey(&pk_buf), csr_seen.key.ml_dsa.bytes);
+    const t = nb + 3600;
+    const v = try Manager_.checkPair(gpa, &.{MockCa.domain}, first.chain_pem, first.key_pem, t, &.{ca.ca_der});
+    try testing.expectEqual(nb + 90 * day_s, v.not_after);
+    var other: x509.MlDsaKeyPair = .{ .set = .ml_dsa_65, .seed = @splat(0x77) };
+    const other_pem = try x509.mlDsaPrivateKeyToPem(gpa, &other);
+    defer gpa.free(other_pem);
+    try testing.expectError(error.KeyMismatch, Manager_.checkPair(gpa, &.{MockCa.domain}, first.chain_pem, other_pem, t, &.{ca.ca_der}));
+    var other44: x509.MlDsaKeyPair = .{ .set = .ml_dsa_44, .seed = key.seed };
+    const other44_pem = try x509.mlDsaPrivateKeyToPem(gpa, &other44);
+    defer gpa.free(other44_pem);
+    try testing.expectError(error.KeyMismatch, Manager_.checkPair(gpa, &.{MockCa.domain}, first.chain_pem, other44_pem, t, &.{ca.ca_der}));
+    var ec: jws.AnyKeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&ec));
+    try jws.generateAnyKeyPair(&ec, .es384, lab.threaded.io());
+    const ec_pem = try x509.ecPrivateKeyToPem(gpa, &ec);
+    defer gpa.free(ec_pem);
+    try testing.expectError(error.KeyMismatch, Manager_.checkPair(gpa, &.{MockCa.domain}, first.chain_pem, ec_pem, t, &.{ca.ca_der}));
+
+    try lab.expectClean();
+}
+
+test "ML-DSA certificate key: obtainWithCsr takes an ML-DSA CSR from another tool" {
+    var lab: Lab = undefined;
+    try lab.start(false);
+    defer lab.stop();
+    var zone: TestZone = .{};
+    var account_key: jws.KeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&account_key));
+    var c = try w1Client(&lab, &zone, 94, &account_key);
+    defer c.deinit();
+    var own: x509.MlDsaKeyPair = .{ .set = .ml_dsa_44, .seed = @splat(0x31) };
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&own));
+    const csr = try x509.csrDer(testing.allocator, &own, &.{MockCa.domain});
+    defer testing.allocator.free(csr);
+    var issued = try c.obtainWithCsr(csr, .{});
+    defer issued.deinit(testing.allocator);
+    try testing.expect(lab.mock.csr_ok and lab.mock.finalized);
+    try testing.expectEqual(@as(?x509.MlDsa, .ml_dsa_44), lab.mock.csr_ml_dsa);
+    // A CSR whose signature is broken is refused before any order is placed.
+    const bad = try testing.allocator.dupe(u8, csr);
+    defer testing.allocator.free(bad);
+    bad[bad.len - 1] ^= 1;
+    try testing.expectError(error.InvalidCsr, c.obtainWithCsr(bad, .{}));
     try lab.expectClean();
 }
