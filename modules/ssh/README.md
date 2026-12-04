@@ -18,7 +18,8 @@ as the server. No `@panic` stubs remain in this module.
   / *signing* (server) for ssh-ed25519, the post-quantum hybrid
   ssh-mldsa44-ed25519 (ML-DSA-44 + Ed25519, OpenSSH's; std's ML-DSA),
   rsa-sha2-256/512 (via the `rsa` module) and ecdsa-sha2-nistp256 / -nistp384 /
-  -nistp521 — the same set as user keys. Once a handshake completes, `Transport.negotiated`
+  -nistp521 — the same set as user keys (a hybrid host key needs about 512 KiB of free stack for signing and
+  loading, so fibers and small-stack threads serving one must be sized for it). Once a handshake completes, `Transport.negotiated`
   reports the negotiated KEX/host-key/cipher/MAC wire names (both roles) —
   diagnostics parity with `ssh -v`'s negotiation banner. **Key re-exchange**
   (RFC 4253 §9) runs inside `Transport.recvPacket`/`sendPacket` in either role

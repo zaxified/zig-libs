@@ -314,3 +314,57 @@ test "M' layout: prefix, label, context length, context, SHA-512(M)" {
     Sha512.hash("abc", &h, .{});
     try std.testing.expectEqualSlices(u8, &h, mp[63..]);
 }
+
+test "a 255-byte context signs and verifies; one byte more is refused" {
+    const t = std.testing;
+    const kp = try KeyPair.fromSeed(&@as([seed_length]u8, @splat(7)));
+    var ctx: [255]u8 = undefined;
+    for (&ctx, 0..) |*c, i| c.* = @intCast(i);
+    var sig: [signature_length]u8 = undefined;
+    try kp.signWithContext("msg", &ctx, &sig);
+    try verifyWithContext(&kp.public_key, &sig, "msg", &ctx);
+    // The context is bound (and SSH's empty one is another message).
+    try t.expectError(error.SignatureVerificationFailed, verifyWithContext(&kp.public_key, &sig, "msg", ctx[0..254]));
+    try t.expectError(error.SignatureVerificationFailed, verify(&kp.public_key, &sig, "msg"));
+    var long: [256]u8 = @splat(0);
+    try t.expectError(error.SignatureVerificationFailed, verifyWithContext(&kp.public_key, &sig, "msg", &long));
+}
+
+test "signing is deterministic FIPS 204 (rnd = 0) and RFC 8032: each half equals std's own signature over M'" {
+    // Expected values come from std's ML-DSA-44 and Ed25519 signing M' built
+    // by hand from the draft's layout, not from `messagePrime` or `sign`.
+    const t = std.testing;
+    var seed: [seed_length]u8 = undefined;
+    for (&seed, 0..) |*b, i| b.* = @intCast(0xA0 ^ i);
+    const kp = try KeyPair.fromSeed(&seed);
+    const msg = "the exchange hash";
+
+    var mp: [32 + 30 + 1 + 64]u8 = undefined;
+    @memcpy(mp[0..32], "CompositeAlgorithmSignatures2025");
+    @memcpy(mp[32..62], "COMPSIG-MLDSA44-Ed25519-SHA512");
+    mp[62] = 0;
+    Sha512.hash(msg, mp[63..][0..64], .{});
+
+    var want: [signature_length]u8 = undefined;
+    {
+        var keys = MlDsa44.newKeyFromSeed(seed[0..32]);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&keys));
+        var signer = try keys.sk.signerWithContext(null, "COMPSIG-MLDSA44-Ed25519-SHA512");
+        signer.update(&mp);
+        want[0..mldsa_sig_len].* = signer.finalize().toBytes();
+    }
+    {
+        const ed = try Ed25519.KeyPair.generateDeterministic(seed[32..64].*);
+        want[mldsa_sig_len..].* = (try ed.sign(&mp, null)).toBytes();
+    }
+    var got: [signature_length]u8 = undefined;
+    try kp.sign(msg, &got);
+    try t.expectEqualSlices(u8, &want, &got);
+}
+
+test "zeroize wipes the seed and the public key" {
+    var kp = try KeyPair.fromSeed(&@as([seed_length]u8, @splat(9)));
+    try std.testing.expect(!std.mem.allEqual(u8, &kp.seed, 0));
+    kp.zeroize();
+    try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&kp), 0));
+}

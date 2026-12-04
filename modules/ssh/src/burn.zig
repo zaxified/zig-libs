@@ -40,7 +40,11 @@ pub const sign_burn = 16 * 1024;
 /// `HostKey.sign` for `ssh-mldsa44-ed25519`: std's ML-DSA-44 expands the
 /// secret key from its seed (s1, s2, t0, the 4x4 matrix A and their NTT
 /// forms, ~60 KiB with the public half) and signs with its masking vectors
-/// on the stack. Measured by `stackprobe_test.zig` (ReleaseFast).
+/// on the stack. Measured by `stackprobe_test.zig` (ReleaseFast, burn cut to
+/// `sign_burn` so the dirty depth is the call's own, 2026-12-04): 233 551 B
+/// (228 KiB, probe frames included), so 256 KiB leaves 12 % of margin. The
+/// probe skips in Debug and ReleaseSafe (`undefined` is filled there), so
+/// those modes are not measured.
 pub const sign_mldsa_burn = 256 * 1024;
 
 /// `HostKey.fromOpenSSH` and the container parsers: the 16 KiB container and
@@ -54,8 +58,9 @@ pub const load_burn = 128 * 1024;
 /// `HostKey.fromOpenSSH` / `parseMldsa44Ed25519OpenSSH` for
 /// `ssh-mldsa44-ed25519`: re-deriving the pair from its seeds (std's
 /// ML-DSA-44 `newKeyFromSeed` returns the expanded key and public key by
-/// value) dirtied 259.5 KiB in ReleaseFast, probe frames included
-/// (`stackprobe_test.zig`, 2026-12-04; found at `load_burn`).
+/// value) dirtied 259 503 B (253.4 KiB) in ReleaseFast, probe frames included
+/// (`stackprobe_test.zig`, 2026-12-04; found at `load_burn`), so 320 KiB
+/// leaves 26 % of margin.
 pub const load_mldsa_burn = 320 * 1024;
 
 /// The six per-method KEX entry points (`transport.curve25519Kex`, …,

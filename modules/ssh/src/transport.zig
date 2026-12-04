@@ -6289,6 +6289,42 @@ test "dhGexKex (client): a group under another message number is KexFailed" {
     );
 }
 
+test "server_host_key_algorithms: the client's preference is OpenSSH's order for plain keys (myproposal.h 1.84)" {
+    // Spelled out, not derived: the order is the behaviour (RFC 4253 §7.1,
+    // the client's order decides among a server's several host keys).
+    const want = [_][]const u8{
+        "ssh-ed25519",
+        "ssh-mldsa44-ed25519",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp521",
+        "rsa-sha2-512",
+        "rsa-sha2-256",
+    };
+    try std.testing.expectEqual(want.len, server_host_key_algorithms.len);
+    for (want, server_host_key_algorithms) |w, got| try std.testing.expectEqualStrings(w, got);
+}
+
+test "dhGexKex: the request on the wire is (min 2048, preferred 3072, max gex_max_bits)" {
+    // RFC 8270 §4 / OpenSSH `dh_estimate` for a 128-bit cipher: 3072. The
+    // expected numbers are literals, not the constants under test.
+    var r: std.Io.Reader = .fixed("");
+    var out_scratch: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out_scratch);
+    var none: CipherState = .plaintext;
+    var kr: KexResult = .{};
+    if (dhGexKex(&kr, &r, &w, .single(&none), .os, "I_C", "I_S", "V_C", "V_S", unreachable_policy, "ssh-ed25519")) |_| {
+        return error.TestUnexpectedResult; // nothing answers: the exchange cannot succeed
+    } else |_| {}
+    // plaintext packet: uint32 length, byte padding length, payload.
+    const pkt = w.buffered();
+    try std.testing.expect(pkt.len >= 5 + 13);
+    try std.testing.expectEqual(@as(u8, 34), pkt[5]);
+    try std.testing.expectEqual(@as(u32, 2048), std.mem.readInt(u32, pkt[6..10], .big));
+    try std.testing.expectEqual(@as(u32, 3072), std.mem.readInt(u32, pkt[10..14], .big));
+    try std.testing.expectEqual(gex_max_bits, std.mem.readInt(u32, pkt[14..18], .big));
+}
+
 fn zeroEntropyIo(vt: *std.Io.VTable) std.Io {
     vt.* = std.Io.failing.vtable.*;
     vt.randomSecure = struct {
