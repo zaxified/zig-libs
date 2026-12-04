@@ -48,7 +48,7 @@ reason.
 | Sessions: exec, shell, subsystem, pty, env, signals, exit status, several channels | `connection` | done |
 | `direct-tcpip` / `tcpip-forward` | `connection` (client), `serverconn` (server: handed to the application, which owns the sockets) | done |
 | Server API handing channels and requests to the application (`NewServerConn`, `NewChannel` Accept/Reject, `Request` Reply, global requests, `Conn.OpenChannel`/`SendRequest`, `Permissions`) | `serverconn` (`newServerConn`, `ServerConn.next`, `Channel`) | done (2026-12-04; pulled events instead of Go channels; podman lane: exec stream, `-W`, `-R`) |
-| `streamlocal@openssh.com` (Unix-socket forwarding) | — | open |
+| `streamlocal@openssh.com` (Unix-socket forwarding: `DialUnix`, `ListenUnix`; server side handed to the application) | `connection` (`openDirectStreamlocal`, `requestStreamlocalForward`), `serverconn` (`DirectStreamlocal`, `StreamlocalForward`, `forwardedStreamlocalExtra`) | done (2026-12-04; podman lane both roles) |
 | GSSAPI (`GSSAPIWithMICAuthMethod`) | — | open |
 | `Insecure*` algorithms (DSA, CBC, 3DES, RC4, SHA-1 DH, `ssh-rsa`) as explicit opt-in | — | open; never default |
 | SFTP | — | its own module (Go: `pkg/sftp`, not `x/crypto/ssh`), see Roadmap |
@@ -561,6 +561,11 @@ proves interop). `zig build interop-ssh` drives the Go `x/crypto/ssh` oracle (`t
   OpenSSH 10.6p2's `ssh` against a `ServerConn` application): `SetEnv` + `exec` with stdin streamed and exit
   status 3, `ssh -W` echoed, `ssh -W` refused with a reason (`ssh` prints it), `ssh -R 0:…` answered with a
   port and the `forwarded-tcpip` channel connected by `ssh` to a listener of the lane.
+- **Unix-socket forwarding (streamlocal):** the payload decoders and encoder against hand-built bytes and
+  truncated input; loopback (our client against a `serverconn` application): `direct-streamlocal` echoed and
+  one refused with a reason, `streamlocal-forward` granted with the `forwarded-streamlocal` channel accepted
+  and its socket path reported, a cancel refused for another path and granted for the right one. Live in the
+  podman lane, both roles (four cases, see Anchoring).
 - **Certificates, live on the host** (`test-ssh`, OpenSSH 10.2): `ssh-keygen -s` user certificates for
   every classic key type with options and a validity window, parsed field by field and verified, one
   byte of the key id flipped (`BadSignature`); a host certificate under an RSA CA (`rsa-sha2-512`
@@ -759,6 +764,7 @@ can reach is named below it.
 | Banners, `source-address` | OpenSSH `ssh` against our server | `src/interop_test.zig` |
 | Channels: session, exec, shell, pty-req, window-change, env, signal/exit-signal, flow control, several channels per connection, `direct-tcpip`, `tcpip-forward` | OpenSSH live, both roles (ControlMaster for the server's multiplexing) | `src/interop_test.zig` |
 | Server API (`serverconn`): channel open accept/reject, channel and global requests, streamed data, `exit-status`, server-opened `forwarded-tcpip` | OpenSSH portable `ssh` in podman: `SetEnv` + `exec`, `-W` (accepted and refused), `-R` | `tools/interop.zig` |
+| Unix-socket forwarding (`direct-streamlocal`, `streamlocal-forward`, `forwarded-streamlocal@openssh.com`), both roles | OpenSSH portable in podman: `ssh -W /path`, `ssh -R /path:…` against `serverconn`; our client against `sshd` (a socket we listen on, a socket `sshd` binds) | `tools/interop.zig` |
 | `authorized_keys`, fingerprints, `known_hosts` (hashed too) | `ssh-keygen -lf` / `-H` outputs | `src/keys.zig`, `src/knownhosts.zig` |
 
 **Self-only, by necessity:** the client half of the §8 password change (`PasswordChanger`). No

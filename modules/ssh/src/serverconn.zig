@@ -896,6 +896,45 @@ pub fn forwardedTcpipExtra(buf: []u8, connected_address: []const u8, connected_p
     return w.buffered();
 }
 
+/// OpenSSH `direct-streamlocal@openssh.com` channel-open data (`PROTOCOL`
+/// §2.4, `ssh -L …:/remote.sock`, `ssh -W /remote.sock`): the Unix socket
+/// the client wants connected.
+pub const DirectStreamlocal = struct {
+    socket_path: []const u8,
+
+    pub fn parse(extra: []const u8) Error!DirectStreamlocal {
+        var c = Cursor{ .b = extra };
+        const path = try c.string();
+        _ = try c.string(); // reserved
+        _ = try c.uint32(); // reserved
+        return .{ .socket_path = path };
+    }
+};
+
+/// OpenSSH `streamlocal-forward@openssh.com` /
+/// `cancel-streamlocal-forward@openssh.com` request data (`PROTOCOL` §2.4,
+/// `ssh -R /remote.sock:…`): the Unix socket to listen on. A granted forward
+/// is answered with no payload.
+pub const StreamlocalForward = struct {
+    socket_path: []const u8,
+
+    pub fn parse(payload: []const u8) Error!StreamlocalForward {
+        var c = Cursor{ .b = payload };
+        return .{ .socket_path = try c.string() };
+    }
+};
+
+/// OpenSSH `forwarded-streamlocal@openssh.com` channel-open data for
+/// `ServerConn.openChannel` (`PROTOCOL` §2.4: the socket path the forward
+/// was requested for, then a reserved string), into `buf` (needs 8 + the
+/// path's length).
+pub fn forwardedStreamlocalExtra(buf: []u8, socket_path: []const u8) Error![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    try messages.writeString(&w, socket_path);
+    try messages.writeString(&w, "");
+    return w.buffered();
+}
+
 // ── tests ──────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -1288,6 +1327,22 @@ test "serverconn: request payload decoders refuse truncated input" {
     try testing.expectError(error.WriteFailed, forwardedTcpipExtra(&small, "127.0.0.1", 1, "", 2));
 }
 
+test "serverconn: streamlocal (OpenSSH PROTOCOL 2.4) payloads decode and encode" {
+    var a_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer a_state.deinit();
+    const a = a_state.allocator();
+    const d = try DirectStreamlocal.parse(try msg(a, &.{ .{ .s = "/run/app.sock" }, .{ .s = "" }, .{ .u = 0 } }));
+    try testing.expectEqualStrings("/run/app.sock", d.socket_path);
+    try testing.expectError(error.ProtocolError, DirectStreamlocal.parse(try msg(a, &.{ .{ .s = "/run/app.sock" }, .{ .s = "" } })));
+    const f = try StreamlocalForward.parse(try msg(a, &.{.{ .s = "/tmp/fwd.sock" }}));
+    try testing.expectEqualStrings("/tmp/fwd.sock", f.socket_path);
+    try testing.expectError(error.ProtocolError, StreamlocalForward.parse(&.{ 0, 0, 0 }));
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualSlices(u8, try msg(a, &.{ .{ .s = "/tmp/fwd.sock" }, .{ .s = "" } }), try forwardedStreamlocalExtra(&buf, "/tmp/fwd.sock"));
+    var small: [10]u8 = undefined;
+    try testing.expectError(error.WriteFailed, forwardedStreamlocalExtra(&small, "/tmp/fwd.sock"));
+}
+
 test "serverconn: exit-signal is sent before EOF and CLOSE" {
     var h = harness();
     defer h.deinit();
@@ -1331,6 +1386,11 @@ const LoopApp = struct {
                     const d = try DirectTcpip.parse(nc.extra);
                     if (!std.mem.eql(u8, d.host, "echo.invalid") or d.port != 7) return error.WrongTarget;
                     _ = try nc.accept();
+                } else if (std.mem.eql(u8, nc.kind, "direct-streamlocal@openssh.com")) {
+                    const d = try DirectStreamlocal.parse(nc.extra);
+                    if (std.mem.eql(u8, d.socket_path, "/run/echo.sock")) {
+                        _ = try nc.accept();
+                    } else try nc.reject(.connect_failed, "no such socket");
                 } else try nc.reject(.unknown_channel_type, "no");
             },
             .channel_request => |r| {
@@ -1339,6 +1399,20 @@ const LoopApp = struct {
                 try r.reply(ok, "");
             },
             .global_request => |r| {
+                if (std.mem.eql(u8, r.kind, "cancel-streamlocal-forward@openssh.com")) {
+                    try r.reply(std.mem.eql(u8, (try StreamlocalForward.parse(r.payload)).socket_path, "/tmp/fwd.sock"), "");
+                    continue;
+                }
+                if (std.mem.eql(u8, r.kind, "streamlocal-forward@openssh.com")) {
+                    const f = try StreamlocalForward.parse(r.payload);
+                    try r.reply(true, "");
+                    var eb: [64]u8 = undefined;
+                    const ch = try c.openChannel("forwarded-streamlocal@openssh.com", try forwardedStreamlocalExtra(&eb, f.socket_path));
+                    try ch.write("unix-hello");
+                    try ch.closeWrite();
+                    app.fwd = ch;
+                    continue;
+                }
                 if (!std.mem.eql(u8, r.kind, "tcpip-forward")) {
                     try r.reply(false, "");
                     continue;
@@ -1355,14 +1429,14 @@ const LoopApp = struct {
             .data => |ch| {
                 var buf: [256]u8 = undefined;
                 const n = try ch.read(&buf);
-                if (std.mem.eql(u8, ch.kind(), "direct-tcpip")) {
+                if (std.mem.eql(u8, ch.kind(), "direct-tcpip") or std.mem.eql(u8, ch.kind(), "direct-streamlocal@openssh.com")) {
                     if (n > 0) try ch.write(buf[0..n]);
                 } else if (ch == app.fwd) {
                     try app.back.appendSlice(gpa, buf[0..n]);
                 } else try app.session_in.appendSlice(gpa, buf[0..n]);
             },
             .eof => |ch| {
-                if (std.mem.eql(u8, ch.kind(), "direct-tcpip")) {
+                if (std.mem.eql(u8, ch.kind(), "direct-tcpip") or std.mem.eql(u8, ch.kind(), "direct-streamlocal@openssh.com")) {
                     try ch.closeWrite();
                     try ch.close();
                 } else if (ch == app.fwd) {
@@ -1394,6 +1468,11 @@ const LoopClient = struct {
     upper: []u8 = &.{},
     echo: []u8 = &.{},
     hello: []u8 = &.{},
+    unix_echo: []u8 = &.{},
+    unix_hello: []u8 = &.{},
+    unix_path: [64]u8 = undefined,
+    unix_path_len: usize = 0,
+    refused: bool = false,
     bound: u32 = 0,
     status: ?u32 = null,
 
@@ -1450,11 +1529,36 @@ const LoopClient = struct {
         try fwd.session.sendEof();
         try fwd.session.drain();
         self.hello = try fwd.session.stdout.toOwnedSlice(gpa);
+
+        const u = try conn.openDirectStreamlocal("/run/echo.sock", .{});
+        defer u.deinit();
+        try u.writeData("unix-ping");
+        try u.sendEof();
+        try u.drain();
+        self.unix_echo = try u.stdout.toOwnedSlice(gpa);
+        self.refused = if (conn.openDirectStreamlocal("/run/other.sock", .{})) |x| blk: {
+            x.deinit();
+            break :blk false;
+        } else |e| e == error.ChannelOpenFailed;
+
+        try conn.requestStreamlocalForward("/tmp/fwd.sock");
+        const uf = try conn.acceptForwarded();
+        defer uf.session.deinit();
+        self.unix_path_len = uf.origin.socketPath().len;
+        @memcpy(self.unix_path[0..self.unix_path_len], uf.origin.socketPath());
+        try uf.session.writeData("unix-back");
+        try uf.session.sendEof();
+        try uf.session.drain();
+        self.unix_hello = try uf.session.stdout.toOwnedSlice(gpa);
+        try testing.expectError(error.ChannelRequestFailed, conn.cancelStreamlocalForward("/tmp/other.sock"));
+        try testing.expectEqual(@as(u32, 1), conn.streamlocal_forwards);
+        try conn.cancelStreamlocalForward("/tmp/fwd.sock");
+        try testing.expectEqual(@as(u32, 0), conn.streamlocal_forwards);
         try t.sendDisconnect(@fromBackingInt(@intCast(11)), "done");
     }
 };
 
-test "serverconn loopback: our client's session, direct-tcpip and remote forward against an application-driven server" {
+test "serverconn loopback: our client's session, direct-tcpip, streamlocal and remote forwards against an application-driven server" {
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
@@ -1499,6 +1603,8 @@ test "serverconn loopback: our client's session, direct-tcpip and remote forward
     defer gpa.free(client.upper);
     defer gpa.free(client.echo);
     defer gpa.free(client.hello);
+    defer gpa.free(client.unix_echo);
+    defer gpa.free(client.unix_hello);
     if (client.err) |e| {
         std.debug.print("loopback client: {t} (server: {?t})\n", .{ e, server_err });
         return e;
@@ -1512,5 +1618,9 @@ test "serverconn loopback: our client's session, direct-tcpip and remote forward
     try testing.expectEqualStrings("ping", client.echo);
     try testing.expectEqual(@as(u32, 4242), client.bound);
     try testing.expectEqualStrings("hello", client.hello);
-    try testing.expectEqualStrings("back", app.back.items);
+    try testing.expectEqualStrings("unix-ping", client.unix_echo);
+    try testing.expect(client.refused);
+    try testing.expectEqualStrings("unix-hello", client.unix_hello);
+    try testing.expectEqualStrings("/tmp/fwd.sock", client.unix_path[0..client.unix_path_len]);
+    try testing.expectEqualStrings("backunix-back", app.back.items);
 }

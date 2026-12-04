@@ -671,7 +671,21 @@ pub const max_unaccepted_forwards = 16;
 pub const ForwardedOrigin = struct {
     connected_port: u32,
     originator_port: u32,
+    /// For a `forwarded-streamlocal@openssh.com` channel: the socket path
+    /// the server's listener was bound to (`socketPath`); ports are 0 then.
+    path_buf: [max_socket_path_len]u8 = undefined,
+    path_len: u16 = 0,
+
+    /// The Unix socket path of a streamlocal forward, empty for TCP/IP.
+    pub fn socketPath(self: *const ForwardedOrigin) []const u8 {
+        return self.path_buf[0..self.path_len];
+    }
 };
+
+/// Longest Unix socket path a `forwarded-streamlocal@openssh.com` channel may
+/// name (Linux `sun_path` is 108 bytes; longer names are refused with
+/// `connect_failed`).
+pub const max_socket_path_len = 256;
 
 /// A client-side channel multiplexer (RFC 4254 §5): several channels on one
 /// authenticated transport — sessions run side by side, TCP/IP forwarding
@@ -701,6 +715,10 @@ pub const Connection = struct {
     /// Remote forwards granted and not cancelled (incoming
     /// `forwarded-tcpip` is accepted only while this is non-zero).
     remote_forwards: u32 = 0,
+    /// Unix-socket remote forwards granted and not cancelled
+    /// (`forwarded-streamlocal@openssh.com` is accepted only while this is
+    /// non-zero).
+    streamlocal_forwards: u32 = 0,
     /// Replies to our global requests (§4), in order.
     global_reply: ?GlobalReply = null,
     /// Local ids of channels freed by `Session.deinit` before the peer's
@@ -817,7 +835,41 @@ pub const Connection = struct {
         self.remote_forwards -|= 1;
     }
 
-    fn globalRequest(self: *Connection, name: []const u8, address: []const u8, port: u32) ChannelError!GlobalReply {
+    /// OpenSSH `direct-streamlocal@openssh.com` (`PROTOCOL` §2.4, `ssh -L
+    /// local:/remote.sock`, Go's `Client.DialUnix`): the server connects to
+    /// the Unix socket `socket_path`; the returned channel carries that
+    /// stream.
+    pub fn openDirectStreamlocal(self: *Connection, socket_path: []const u8, opts: SessionOptions) ChannelError!*Session {
+        const buf = try self.gpa.alloc(u8, 16 + socket_path.len);
+        defer self.gpa.free(buf);
+        var w: std.Io.Writer = .fixed(buf);
+        try messages.writeString(&w, socket_path);
+        try messages.writeString(&w, ""); // reserved
+        try writeU32(&w, 0); // reserved
+        return self.openChannel("direct-streamlocal@openssh.com", w.buffered(), opts);
+    }
+
+    /// OpenSSH `streamlocal-forward@openssh.com` (`PROTOCOL` §2.4, `ssh -R
+    /// /remote.sock:…`, Go's `Client.ListenUnix`): ask the server to listen
+    /// on the Unix socket `socket_path` and open a
+    /// `forwarded-streamlocal@openssh.com` channel to us for every
+    /// connection (`acceptForwarded`; `ForwardedOrigin.socketPath`).
+    pub fn requestStreamlocalForward(self: *Connection, socket_path: []const u8) ChannelError!void {
+        const reply = try self.globalRequest("streamlocal-forward@openssh.com", socket_path, null);
+        if (!reply.ok) return error.ChannelRequestFailed;
+        self.streamlocal_forwards += 1;
+    }
+
+    /// OpenSSH `cancel-streamlocal-forward@openssh.com`.
+    pub fn cancelStreamlocalForward(self: *Connection, socket_path: []const u8) ChannelError!void {
+        const reply = try self.globalRequest("cancel-streamlocal-forward@openssh.com", socket_path, null);
+        if (!reply.ok) return error.ChannelRequestFailed;
+        self.streamlocal_forwards -|= 1;
+    }
+
+    /// A global request carrying `string address` and, when given, `uint32
+    /// port`.
+    fn globalRequest(self: *Connection, name: []const u8, address: []const u8, port: ?u32) ChannelError!GlobalReply {
         const buf = try self.gpa.alloc(u8, 32 + name.len + address.len);
         defer self.gpa.free(buf);
         var w: std.Io.Writer = .fixed(buf);
@@ -825,7 +877,7 @@ pub const Connection = struct {
         try messages.writeString(&w, name);
         try w.writeByte(1); // want_reply
         try messages.writeString(&w, address);
-        try writeU32(&w, port);
+        if (port) |p| try writeU32(&w, p);
         self.global_reply = null;
         try self.t.sendPacket(w.buffered());
         while (self.global_reply == null) _ = try self.pumpFor(null);
@@ -834,8 +886,9 @@ pub const Connection = struct {
         return r;
     }
 
-    /// The next `forwarded-tcpip` channel the server opened for a remote
-    /// forward (pumping until one arrives), with where it came from.
+    /// The next `forwarded-tcpip` or `forwarded-streamlocal@openssh.com`
+    /// channel the server opened for a remote forward (pumping until one
+    /// arrives), with where it came from.
     // secret-api-ok: channel layer; it reaches the Transport only through sendPacket/recvPacket, which run under record_burn (writePacket/readPacket), and holds no key material itself.
     pub fn acceptForwarded(self: *Connection) ChannelError!struct { session: *Session, origin: ForwardedOrigin } {
         while (self.forwarded.items.len == 0) _ = try self.pumpFor(null);
@@ -922,14 +975,26 @@ pub const Connection = struct {
         const sender = try c.uint32();
         const window = try c.uint32();
         const max_packet = try c.uint32();
-        if (!std.mem.eql(u8, kind, "forwarded-tcpip") or self.remote_forwards == 0) {
+        const tcpip = std.mem.eql(u8, kind, "forwarded-tcpip") and self.remote_forwards > 0;
+        const unix = std.mem.eql(u8, kind, "forwarded-streamlocal@openssh.com") and self.streamlocal_forwards > 0;
+        if (!tcpip and !unix) {
             return sendOpenFailure(self.t, sender, .administratively_prohibited, "not accepted by this client");
         }
         if (max_packet == 0) return sendOpenFailure(self.t, sender, .connect_failed, "zero maximum packet size");
-        _ = try c.string(); // address that was connected
-        const connected_port = try c.uint32();
-        _ = try c.string(); // originator address
-        const originator_port = try c.uint32();
+        var origin: ForwardedOrigin = .{ .connected_port = 0, .originator_port = 0 };
+        if (tcpip) {
+            _ = try c.string(); // address that was connected
+            origin.connected_port = try c.uint32();
+            _ = try c.string(); // originator address
+            origin.originator_port = try c.uint32();
+        } else {
+            // `PROTOCOL` §2.4: string socket path, string reserved.
+            const path = try c.string();
+            _ = try c.string();
+            if (path.len > max_socket_path_len) return sendOpenFailure(self.t, sender, .connect_failed, "socket path too long");
+            @memcpy(origin.path_buf[0..path.len], path);
+            origin.path_len = @intCast(path.len);
+        }
 
         // A server may open forwarded channels faster than the caller accepts
         // them; each would buffer up to `max_output` (review M4).
@@ -945,7 +1010,7 @@ pub const Connection = struct {
         s.ch.remote_max_packet = max_packet;
         s.ch.open = true;
         self.forwarded.appendAssumeCapacity(s);
-        self.forwarded_origin.appendAssumeCapacity(.{ .connected_port = connected_port, .originator_port = originator_port });
+        self.forwarded_origin.appendAssumeCapacity(origin);
 
         var buf: [32]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
