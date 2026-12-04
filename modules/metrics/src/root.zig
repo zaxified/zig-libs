@@ -3966,6 +3966,138 @@ test "middleware: a failed init unregisters the families it created, keeps the a
     try testing.expect(reg2.hasFamily("http_requests_in_flight"));
 }
 
+test "created: a histogram named *_total keeps its whole name (delta audit 2026-12-04)" {
+    var wall = clock_lib.ManualWallClock.init(1700000000250000000);
+    var reg = Registry.init(testing.allocator);
+    defer reg.deinit();
+    reg.created_clock = wall.clock();
+    const h = try reg.histogram("k_h_total", "H.", &.{}, &.{1});
+    h.observe(0.5);
+    var buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try reg.writeOpenMetrics(&w);
+    try testing.expect(std.mem.find(u8, w.buffered(), "k_h_total_created 1.7000000002499998e+09\n") != null);
+}
+
+test "summary registration: buf_cap equal to max_buf_cap is accepted, one above is refused and leaves no family (delta audit 2026-12-04)" {
+    var reg = Registry.init(testing.allocator);
+    defer reg.deinit();
+    const good: summary_mod.Objective = .{ .quantile = 0.5, .epsilon = 0.05 };
+    _ = try reg.summary("b_cap_eq", "h", &.{}, .{ .objectives = &.{good}, .buf_cap = 500, .max_buf_cap = 500 });
+    try testing.expectError(error.InvalidObjectives, reg.summary("b_cap_hi", "h", &.{}, .{ .objectives = &.{good}, .buf_cap = 501, .max_buf_cap = 500 }));
+    try testing.expect(!reg.hasFamily("b_cap_hi"));
+}
+
+fn gaugeAt(reg: *Registry, name: []const u8) !void {
+    _ = try reg.gauge(name, "app gauge", &.{});
+}
+
+test "middleware: a failed init keeps every compatible family of the application and removes each one it made, whichever step fails (delta audit 2026-12-04)" {
+    const o: RequestMetrics.Options = .{
+        .buckets = &.{ 0.5, 1 },
+        .request_size_buckets = &.{100},
+        .response_size_buckets = &.{100},
+        .time_to_write_header_buckets = &.{1},
+    };
+    // The application registered every family first, compatibly; the last step collides with a gauge.
+    {
+        var reg = Registry.init(testing.allocator);
+        defer reg.deinit();
+        _ = try reg.gauge(o.in_flight_name, o.in_flight_help, &.{});
+        _ = try reg.counter(o.counter_name, o.counter_help, &.{ .{ .name = "method", .value = "get" }, .{ .name = "code", .value = "2xx" } });
+        _ = try reg.histogram(o.histogram_name, o.histogram_help, &.{.{ .name = "method", .value = "get" }}, o.buckets);
+        _ = try reg.histogram(o.request_size_name, o.request_size_help, &.{.{ .name = "method", .value = "get" }}, &.{100});
+        _ = try reg.histogram(o.response_size_name, o.response_size_help, &.{.{ .name = "method", .value = "get" }}, &.{100});
+        try gaugeAt(&reg, o.time_to_write_header_name);
+        try testing.expectError(error.WrongType, RequestMetrics.init(&reg, o));
+        for ([_][]const u8{ o.in_flight_name, o.counter_name, o.histogram_name, o.request_size_name, o.response_size_name }) |n| try testing.expect(reg.hasFamily(n));
+    }
+    // Nothing of the application's: the step that collides decides what must be gone.
+    const names = [_][]const u8{ o.in_flight_name, o.counter_name, o.histogram_name, o.request_size_name, o.response_size_name, o.time_to_write_header_name };
+    for ([_]usize{ 3, 4, 5 }) |colliding| {
+        var reg = Registry.init(testing.allocator);
+        defer reg.deinit();
+        try gaugeAt(&reg, names[colliding]);
+        try testing.expectError(error.WrongType, RequestMetrics.init(&reg, o));
+        for (names[0..colliding]) |n| try testing.expect(!reg.hasFamily(n));
+        try testing.expect(reg.hasFamily(names[colliding]));
+    }
+    // A successful init pins its families, the time-to-write-header one included.
+    var reg = Registry.init(testing.allocator);
+    defer reg.deinit();
+    _ = try RequestMetrics.init(&reg, o);
+    for (names) |n| try testing.expect(!reg.unregister(n));
+}
+
+test "middleware: .route_label keeps one series per route for the same method and class (delta audit 2026-12-04)" {
+    var reg = Registry.init(testing.allocator);
+    defer reg.deinit();
+    var rm = try RequestMetrics.init(&reg, .{
+        .route_label = true,
+        .request_size_buckets = &.{ 100, 1000 },
+        .response_size_buckets = &.{ 10, 100 },
+        .time_to_write_header_buckets = &.{1},
+    });
+    var ep: Endpoint = .{ .registry = &reg };
+    var r = router.Router.init(testing.allocator);
+    defer r.deinit();
+    try r.use(ep.middleware());
+    try r.use(rm.middleware());
+    try r.get("/a", hOk);
+    try r.get("/b", hOk);
+    var buf: [16384]u8 = undefined;
+    try expectStatus(runWire(&r, wire("GET", "/a"), &buf), "200");
+    try expectStatus(runWire(&r, wire("GET", "/b"), &buf), "200");
+    try expectStatus(runWire(&r, wire("GET", "/a"), &buf), "200");
+    const got = runWire(&r, wire("GET", "/metrics"), &buf);
+    try expectBodyLine(got, "http_requests_total{method=\"get\",code=\"2xx\",route=\"/a\"} 2");
+    try expectBodyLine(got, "http_requests_total{method=\"get\",code=\"2xx\",route=\"/b\"} 1");
+    try expectBodyLine(got, "http_request_duration_seconds_count{method=\"get\",route=\"/b\"} 1");
+    try expectBodyLine(got, "http_request_size_bytes_count{method=\"get\",route=\"/b\"} 1");
+    try expectBodyLine(got, "http_response_size_bytes_count{method=\"get\",route=\"/b\"} 1");
+    try expectBodyLine(got, "http_request_time_to_write_header_seconds_count{method=\"get\",route=\"/b\"} 1");
+}
+
+var prev_hook_calls: usize = 0;
+var prev_hook_restored: bool = false;
+fn prevHeadHook(_: ?*anyopaque, _: *http.Server.ResponseWriter) void {
+    prev_hook_calls += 1;
+}
+fn installPrevHook(_: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerror!void {
+    ctx.res.on_head = .{ .ctx = null, .func = prevHeadHook };
+    try next.run(ctx);
+    prev_hook_restored = if (ctx.res.on_head) |h| h.func == prevHeadHook else false;
+}
+
+test "middleware: the time-to-write-header probe chains to an outer head hook and puts it back (delta audit 2026-12-04)" {
+    var reg = Registry.init(testing.allocator);
+    defer reg.deinit();
+    var rm = try RequestMetrics.init(&reg, .{ .time_to_write_header_buckets = &.{1} });
+    var r = router.Router.init(testing.allocator);
+    defer r.deinit();
+    try r.use(.{ .run = installPrevHook });
+    try r.use(rm.middleware());
+    try r.get("/ok", hOk);
+    try r.get("/flush", hFlushOnly);
+    prev_hook_calls = 0;
+    prev_hook_restored = false;
+    var buf: [4096]u8 = undefined;
+    try expectStatus(runWire(&r, wire("GET", "/ok"), &buf), "200");
+    try testing.expectEqual(@as(usize, 1), prev_hook_calls);
+    try testing.expect(prev_hook_restored);
+    // A handler that flushes sends the head through the probe's own hook, which must hand on to the outer one.
+    prev_hook_calls = 0;
+    prev_hook_restored = false;
+    try expectStatus(runWire(&r, wire("GET", "/flush"), &buf), "200");
+    try testing.expectEqual(@as(usize, 1), prev_hook_calls);
+    try testing.expect(prev_hook_restored);
+}
+
+fn hFlushOnly(ctx: *router.Ctx) anyerror!void {
+    try ctx.res.writeAll("x");
+    try ctx.res.flush();
+}
+
 const HookCapture = struct {
     entries: [8]struct {
         method: http.Method,
