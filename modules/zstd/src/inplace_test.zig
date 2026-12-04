@@ -97,3 +97,27 @@ test "in-place decompression with too little margin is an error or exact output,
         }
     }
 }
+
+test "in-place decompression: src at the start of dst leaves its first block no room to write; src beside dst is no overlap" {
+    const gpa = std.testing.allocator;
+    const data = try make(gpa, 0, 100_000);
+    defer gpa.free(data);
+    const frame = try zstd.compressAlloc(gpa, data, .{ .level = 3, .checksum = true });
+    defer gpa.free(frame);
+    var d = try zstd.Decompressor.init(gpa, .{});
+    defer d.deinit();
+    // src starts at dst's start: the first block's data sits a few octets in, so it may write only that many
+    const buf = try gpa.alloc(u8, data.len);
+    defer gpa.free(buf);
+    @memcpy(buf[0..frame.len], frame);
+    try std.testing.expectError(error.DstSizeTooSmall, d.decompress(buf, buf[0..frame.len]));
+    // src directly before dst, and directly after it: adjacent, not overlapping
+    const both = try gpa.alloc(u8, frame.len + data.len);
+    defer gpa.free(both);
+    @memcpy(both[0..frame.len], frame);
+    try std.testing.expectEqual(data.len, try d.decompress(both[frame.len..], both[0..frame.len]));
+    try std.testing.expectEqualSlices(u8, data, both[frame.len..]);
+    @memcpy(both[data.len..], frame);
+    try std.testing.expectEqual(data.len, try d.decompress(both[0..data.len], both[data.len..]));
+    try std.testing.expectEqualSlices(u8, data, both[0..data.len]);
+}

@@ -808,3 +808,13 @@ test "a dictionary of exactly 8 bytes inserts nothing (next_to_update stays at i
     defer cd.deinit();
     try std.testing.expectEqual(@as(u32, match.window_start), cd.ms.next_to_update);
 }
+
+test "a dictionary at a level whose strategy this build leaves out is LevelUnsupported (zstd-all-strategies)" {
+    if (@import("params.zig").all_strategies) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.LevelUnsupported, CDict.estimateSize(1000, .{ .level = 19 }, true));
+    try std.testing.expectError(error.LevelUnsupported, CDict.init(gpa, "abcdefgabcdefg", 19));
+    _ = try CDict.estimateSize(1000, .{ .level = 3 }, true);
+    var cd = try CDict.init(gpa, "abcdefgabcdefg", 3);
+    cd.deinit();
+}

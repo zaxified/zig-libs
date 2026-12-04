@@ -6,7 +6,7 @@
 
 **Scope:** parity — libzstd 1.5.7 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-26 · mutation 2026-11-20 (3104/4155, 331 eq) · src b4d835408e9fe06a
+**Audit:** review 2026-09-26 · mutation 2026-12-04 (3121/4178, 337 eq) · src 6a0faf8613559a67
 
 **Hardening:** fuzz 2026-10-07 (2,000–40,000 runs clean per target, 6 targets, ZSTD_FUZZ; found the stale raw-block underflow, fixed) · ct n/a — compression only (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point, decoder and encoder + dictionaries, + blind review: caller sequence offsets and `stable_in_buffer` positions refused, crafted dictionaries no longer drive negative shifts, ring-wrap copies and zero-byte `decompressContinue` writes stay inside dst; empty writer buffers total; a `decompress` whose src starts before dst and overlaps it a checked panic)
 
@@ -1930,6 +1930,7 @@ Test classes, by area:
 - **Constant time**: n/a, compression only (the card's Hardening line records the keyword review).
 - **Mutation**: the whole-module run (the decoder, then the encoder in groups) ended with open ids by decision; they are not a defect claim. They are worked down in batches of about 20 ids, one schemata build per batch, each batch updating the card's counts; later changes are covered by delta mutation of the changed lines, never a whole-module rerun. Not mutated by decision: `dict_builder.zig`, `zdict.zig`, `zstdmt.zig`, `seekable.zig`, `seqapi.zig`, `huf_asm.zig`.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
+- **Delta audit 2026-12-04 (in-place decompression, the `max_d` ceiling, `zstd-all-strategies`):** the production changes since the 2026-11-20 run are the in-place output limit and `@memmove` in `Decompressor.decompress`, the relaxed overlap guard, `CoverParams.max_d` / `OptimizeParams.max_d`, and the build option's `strategySupported` with its refusals in `Compressor.begin`, `CDict.estimateSize` / `create` and `zdict`. 23 mutants in two schemata builds (the default one and `-Dzstd-all-strategies=false`, whose refusal paths the default build compiles out): 17 killed, 6 equivalent/unobservable, 0 open. First run: the output limit (`block_cap`), its `memmove`, the two overlap-guard comparators, and `max_d`'s `>=` survived or were unprobed; three tests were added (`inplace_test.zig`: src at the very start of dst leaves the first block no room and is `DstSizeTooSmall`, src directly before and directly after dst are no overlap; `dict_builder.zig`: `d == max_d` passes the parameter check; `cdict.zig` and `zdict.zig`, small-profile build only: `estimateSize`, `init` and `finalizeDictionary` refuse a level the build left out). Not observable: a block starting exactly at the output cursor and the `+ 1` octet of the limit (a layout the compressor never produces), the overlap `@panic` itself (no panic observer), the wasm32-wasi thread-pool branch; equivalent: `<=` against `<` on `blk - op == cap`, and the `unreachable` arms behind the refusals. The mutation counts above are cumulative on a card whose whole-module run was cut into groups (see the card); that card's own unexplained survivors are older than this delta.
 
 ## Anchoring
 

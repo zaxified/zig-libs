@@ -2038,6 +2038,8 @@ test "refusals: libzstd's, and sizes past the buffer" {
     try testing.expectError(error.ParameterOutOfBound, OptimizeGrid.init(.cover, .{ .k = 100, .d = 12, .max_d = 11 }, 100, 4096));
     _ = try OptimizeGrid.init(.cover, .{ .k = 100, .d = 12, .max_d = 12 }, 100, 4096);
     _ = try OptimizeGrid.init(.cover, .{ .k = 100, .d = 12 }, 100, 4096);
+    // at the ceiling the parameter check passes (the next check, the dictionary's size, then refuses)
+    try testing.expectError(error.DstSizeTooSmall, coverContentInto(gpa, dict[0..100], s, .{ .k = 50, .d = 6, .max_d = 6 }));
     // a split point out of (0, 1] at the context level
     try testing.expectError(error.ParameterOutOfBound, CoverContext.init(gpa, s, 8, 0, default_memory_limit));
     try testing.expectError(error.ParameterOutOfBound, FastCoverContext.init(gpa, s, 8, 1.5, 20, accel_table[1], default_memory_limit));
