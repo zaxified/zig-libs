@@ -707,3 +707,61 @@ test "SignalFd: a blocking open is not O_NONBLOCK, a non-blocking one is" {
         try testing.expectEqual(nb, fl.NONBLOCK);
     }
 }
+
+test "SignalFd: the descriptor is close-on-exec in both modes; close closes it, forgets it and the mask it owned (mutation 2026-12-04)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, .USR1);
+    inline for (.{ false, true }) |nb| {
+        var sfd = try SignalFd.open(mask, nb);
+        const fd = sfd.fd;
+        const fl = linux.fcntl(fd, linux.F.GETFD, 0);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(fl));
+        try testing.expect(fl & linux.FD_CLOEXEC != 0);
+        sfd.close();
+        try testing.expectEqual(@as(linux.fd_t, -1), sfd.fd);
+        try testing.expectEqual(linux.sigemptyset(), sfd.newly_blocked);
+        try testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)));
+        try testing.expect(!isBlocked(.USR1));
+    }
+}
+
+test "SignalFd.open: the descriptor limit is ProcessFdQuotaExceeded and the mask stays as it was (mutation 2026-12-04)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, .USR2);
+    var old: linux.rlimit = undefined;
+    if (linux.errno(linux.getrlimit(.NOFILE, &old)) != .SUCCESS) return error.SkipZigTest;
+    const tight: linux.rlimit = .{ .cur = 0, .max = old.max };
+    if (linux.errno(linux.setrlimit(.NOFILE, &tight)) != .SUCCESS) return error.SkipZigTest;
+    const res = SignalFd.open(mask, true);
+    _ = linux.setrlimit(.NOFILE, &old);
+    try testing.expectError(error.ProcessFdQuotaExceeded, res);
+    try testing.expect(!isBlocked(.USR2));
+}
+
+fn noopHandler(_: linux.SIG) callconv(.c) void {}
+
+test "SignalFd.readRecord: a read interrupted by a handled signal is retried, not an error (mutation 2026-12-04)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var mask = linux.sigemptyset();
+    linux.sigaddset(&mask, .USR1);
+    var sfd = try SignalFd.open(mask, false);
+    defer sfd.close();
+    // USR2 is handled with no SA_RESTART: it interrupts the blocking read with EINTR.
+    const act: linux.Sigaction = .{ .handler = .{ .handler = noopHandler }, .mask = linux.sigemptyset(), .flags = 0 };
+    var prev: linux.Sigaction = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sigaction(.USR2, &act, &prev)));
+    defer _ = linux.sigaction(.USR2, &prev, null);
+    const t = try std.Thread.spawn(.{}, struct {
+        fn run(target: linux.pid_t) void {
+            testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
+            _ = linux.tgkill(linux.getpid(), target, .USR2);
+            testing.io.sleep(.fromMilliseconds(100), .awake) catch {};
+            _ = linux.tgkill(linux.getpid(), target, .USR1);
+        }
+    }.run, .{linux.gettid()});
+    defer t.join();
+    const rec = (try SignalFd.readRecord(sfd.fd)).?;
+    try testing.expectEqual(@as(u32, @backingInt(linux.SIG.USR1)), rec.signo);
+}
