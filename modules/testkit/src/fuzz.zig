@@ -55,6 +55,7 @@ pub const FaultPlan = fault.FaultPlan;
 pub const ChunkedReader = fault.ChunkedReader;
 pub const ChunkedWriter = fault.ChunkedWriter;
 pub const failingAllocator = fault.failingAllocator;
+pub const OnceFailing = fault.OnceFailing;
 const fault = @import("fault.zig");
 
 /// A corpus entry carrying `frame` verbatim.

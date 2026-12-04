@@ -1302,44 +1302,9 @@ test "a directory swapped for another between lstat and open is refused: counted
     }
 }
 
-/// Fails exactly one allocation (the `fail_at`-th) and lets every other one
-/// through. `std.testing.FailingAllocator` keeps failing from its index on, so
+/// Fails exactly one allocation; `std.testing.FailingAllocator` keeps failing from its index on, so
 /// a site that swallows the first failure is still rescued by a later one.
-const OnceFailing = struct {
-    inner: Allocator,
-    fail_at: usize,
-    count: usize = 0,
-    failed: bool = false,
-
-    fn allocator(self: *OnceFailing) Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const self: *OnceFailing = @ptrCast(@alignCast(ctx));
-        if (self.count == self.fail_at and !self.failed) {
-            self.failed = true;
-            return null;
-        }
-        self.count += 1;
-        return self.inner.rawAlloc(len, alignment, ra);
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
-        const self: *OnceFailing = @ptrCast(@alignCast(ctx));
-        return self.inner.rawResize(memory, alignment, new_len, ra);
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-        const self: *OnceFailing = @ptrCast(@alignCast(ctx));
-        return self.inner.rawRemap(memory, alignment, new_len, ra);
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        const self: *OnceFailing = @ptrCast(@alignCast(ctx));
-        self.inner.rawFree(memory, alignment, ra);
-    }
-};
+const OnceFailing = @import("testkit").fuzz.OnceFailing;
 
 test "an induced allocation failure is always reported, never swallowed" {
     // The sweep above accepts a run that succeeded after a failure was
@@ -1354,16 +1319,16 @@ test "an induced allocation failure is always reported, never swallowed" {
     var f = try Fixture.init(io);
     defer f.deinit();
 
-    var counting: OnceFailing = .{ .inner = testing.allocator, .fail_at = std.math.maxInt(usize) };
+    var counting: OnceFailing = .init(testing.allocator, std.math.maxInt(usize));
     _ = try scanFixture(counting.allocator(), &f, .{ .on_directory = .{ .func = ignoreDirectory } });
-    const total_allocations = counting.count;
+    const total_allocations = counting.count();
     try testing.expect(total_allocations > 0);
 
     var i: usize = 0;
     while (i < total_allocations) : (i += 1) {
-        var failing: OnceFailing = .{ .inner = testing.allocator, .fail_at = i };
+        var failing: OnceFailing = .init(testing.allocator, i);
         const result = scanFixture(failing.allocator(), &f, .{ .on_directory = .{ .func = ignoreDirectory } });
-        try testing.expect(failing.failed);
+        try testing.expect(failing.failed());
         try testing.expectError(error.OutOfMemory, result);
     }
 }

@@ -2,6 +2,7 @@
 //! No-panic sweep (wave GN) regression tests for the decimal module.
 
 const std = @import("std");
+const testkit = @import("testkit");
 const testing = std.testing;
 const big = @import("big.zig");
 const BigDecimal = big.BigDecimal;
@@ -316,40 +317,7 @@ test "toFloat and toStringAlloc decide out-of-range values before any digit conv
     try testing.expect(!fa.has_induced_failure);
 }
 
-/// Fails exactly the `fail_at`-th allocation and serves every other one.
-const OneShot = struct {
-    fail_at: usize,
-    n: usize = 0,
-    failed: bool = false,
-
-    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
-
-    fn allocator(self: *OneShot) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const self: *OneShot = @ptrCast(@alignCast(ctx));
-        defer self.n += 1;
-        if (self.n == self.fail_at) {
-            self.failed = true;
-            return null;
-        }
-        return testing.allocator.rawAlloc(len, a, ra);
-    }
-
-    fn resize(_: *anyopaque, m: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
-        return testing.allocator.rawResize(m, a, new_len, ra);
-    }
-
-    fn remap(_: *anyopaque, m: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-        return testing.allocator.rawRemap(m, a, new_len, ra);
-    }
-
-    fn free(_: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
-        testing.allocator.rawFree(m, a, ra);
-    }
-};
+const OneShot = testkit.fuzz.OnceFailing;
 
 test "exactPowerCandidate propagates OutOfMemory instead of swallowing it (sweep DC-8)" {
     // power(6.25, 0.5) = 2.5 exactly, a tie at 1 digit: the interval cannot decide, so the
@@ -367,11 +335,11 @@ test "exactPowerCandidate propagates OutOfMemory instead of swallowing it (sweep
     var idx: usize = 0;
     var oom: usize = 0;
     while (idx < 4000) : (idx += 1) {
-        var fa: OneShot = .{ .fail_at = idx };
+        var fa: OneShot = .init(testing.allocator, idx);
         if (BigDecimal.power(fa.allocator(), four, half, 1, .half_even)) |r_ok| {
             var r = r_ok;
             defer r.deinit();
-            try testing.expect(!fa.failed);
+            try testing.expect(!fa.failed());
             const s = try r.value.toSci(testing.allocator);
             defer testing.allocator.free(s);
             try testing.expectEqualStrings(want_s, s);
@@ -379,7 +347,7 @@ test "exactPowerCandidate propagates OutOfMemory instead of swallowing it (sweep
             try testing.expectEqual(error.OutOfMemory, err);
             oom += 1;
         }
-        if (!fa.failed) break;
+        if (!fa.failed()) break;
     }
     try testing.expect(oom > 10);
 }
