@@ -1299,7 +1299,7 @@ pub const XChaCha8Poly1305 = XChaChaPoly(8);
 /// the AEAD's block counter (starting at 1) can cover: `decrypt` then returns
 /// `error.AuthenticationFailed` without touching the MAC.
 fn refuseTooLong(m: []u8, c_len: usize) bool {
-    if (!counterWouldWrap(c_len, 1)) return false;
+    if (!counterWouldWrap(c_len, 1) and !(builtin.is_test and test_hooks.force_refuse)) return false;
     std.crypto.secureZero(u8, m);
     return true;
 }
@@ -1307,6 +1307,9 @@ fn refuseTooLong(m: []u8, c_len: usize) bool {
 /// Test-only access to internals (empty outside tests).
 pub const test_hooks = if (builtin.is_test) struct {
     pub const refuse = refuseTooLong;
+    /// Makes `refuseTooLong` refuse any length, so a test reaches the refusal
+    /// in `decryptBody` without a 256 GiB buffer.
+    pub var force_refuse: bool = false;
     /// The x/crypto engine's routing predicate, for tests with fabricated
     /// slices (it only compares addresses and lengths).
     pub const takes = xcryptoTakes;

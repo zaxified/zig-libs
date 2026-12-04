@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** test builds only: `test_hooks` gained `force_refuse`, which makes `refuseTooLong` refuse any length so a test reaches `decryptBody`'s counter-wrap refusal without a 256 GiB buffer (survivor triage; the refusal itself is unchanged).
 - **2026-11-23** — **NO CONSUMER-VISIBLE CHANGE:** the hand-written dead-stack probe (`src/stackprobe_test.zig`) also applies the residue rule (`testkit.stackprobe.residueOf`) to its snapshots: a non-zero byte below a measured call's burn now fails it, whatever secret the needle model names or misses. Clean. Test only.
 - **2026-11-20** — **NO CONSUMER-VISIBLE CHANGE:** removed `poly1305.zig`'s private `columns8` shuffle load and its branch in `loadBlocks`: `loadBlocks` is reached only through `loadBlocks64` when `!qwordLoad(W)` (a width other than 4/8, or a big-endian target), while the branch needed W = 8 on a little-endian target, so it was unreachable on every target. Same code generated.
 - **2026-11-20** — **NO CONSUMER-VISIBLE CHANGE:** test builds only: `test_hooks` gained `takes` (the x/crypto routing predicate) and `xcrypto_calls` (a counter of calls that reached the engine) so the engine's routing is observable to tests. Nothing in a non-test build changes.
