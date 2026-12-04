@@ -6,7 +6,7 @@
 
 **Scope:** parity — RFC 8439 ChaCha20-Poly1305 as shipped by OpenSSL 4.0, plus what `std`, libsodium, Go `x/crypto` and RustCrypto add around it: XChaCha20-Poly1305 and the XChaCha20 stream, HChaCha20, the 8/12-round variants and the original 64-bit-nonce ChaCha (surveyed 2026-09-30, gaps closed 2026-10-13); libsodium's legacy pre-RFC AEAD and `secretstream` are out of scope
 
-**Audit:** review 2026-09-02 · mutation 2026-11-20 (279/295, 13 eq) · src 39d1dac39aa13040
+**Audit:** review 2026-09-02 · mutation 2026-12-04 (296/312, 13 eq) · src df4c5f123d3b9bc2
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, _A_APOLY_FUZZ) · ct 2026-10-13 (ctgrind, re-checked after the variants and the u64-lane pass: counts unchanged, new `xaead` target for XChaCha20-Poly1305 and the 64-bit counter, digests updated) · panic 2026-10-30 (sweep + blind review: length asserts → checked panics, counterWouldWrap overflow-free, over-limit AEAD ciphertext refused before the MAC, aliasing documented; delta audit 11/12 + 1 call site reachable only above 256 GiB)
 
@@ -504,6 +504,7 @@ ends. A larger frame turns it red rather than printing. The margin is small on x
     pinned through `test_hooks.refuse`): reaching the call needs a 256 GiB output buffer. The
     zero of `computed_tag` after a failed compare: the probe's needles are keys, not the tag.
     HChaCha's burn halved (1 KiB to 512 B): the frame is under 512 B, a 2x margin by design.
+- **Delta audit 2026-12-04 (`poly1305.loadBlocks` after the dead `columns8` branch was dropped):** the production change since the 2026-11-20 run is the removal of the unreachable 8-lane shuffle (`columns8`) and with it the `W == 8` arm of `loadBlocks`, which is now only the per-word gather used for W = 1 and 2 (and for every W on a big-endian target). Nothing was left to mutate in the deleted code; the surviving function was mutated whole: 17 mutants (byte order, the word and block offsets, the limb mask, the 2^128 bit and its drop, each of the six shift counts, the mask of each of the four limbs). 17 killed, 0 open; the RFC 8439 and std-differential tests at lane widths 1 and 2 kill each. `ctgrind` source pins unchanged.
 
 ## Backlog / deferred
 
