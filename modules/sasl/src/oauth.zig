@@ -90,6 +90,21 @@ pub const oauthbearer = struct {
         try w.writeAll(kvsep ++ kvsep);
     }
 
+    /// Length of what `initialResponse` writes for `r` (the field checks aside).
+    pub fn initialResponseLen(r: Response) usize {
+        var n: usize = "n,".len;
+        if (r.authzid.len != 0) {
+            n += "a=".len;
+            for (r.authzid) |c| n += if (c == ',' or c == '=') @as(usize, 3) else 1;
+        }
+        n += ",".len + kvsep.len;
+        if (r.host) |h| n += "host=".len + h.len + kvsep.len;
+        if (r.port) |p| n += "port=".len + std.fmt.count("{d}", .{p}) + kvsep.len;
+        n += "auth=".len + 2 * kvsep.len;
+        if (r.token) |t| n += "Bearer ".len + t.len;
+        return n;
+    }
+
     /// The client's answer to the server's error result (RFC 7628 §3.2.3).
     pub const error_ack = kvsep;
 
@@ -290,6 +305,19 @@ fn written(buf: []u8, r: oauthbearer.Response) ![]const u8 {
     var w: Writer = .fixed(buf);
     try oauthbearer.initialResponse(&w, r);
     return w.buffered();
+}
+
+test "OAUTHBEARER initialResponseLen matches what initialResponse writes" {
+    var buf: [256]u8 = undefined;
+    const cases = [_]oauthbearer.Response{
+        .{ .token = "tok" },
+        .{ .token = null },
+        .{ .authzid = "a,b=c", .token = "tok" },
+        .{ .authzid = "user@example.com", .host = "server.example.com", .port = 143, .token = "vF9dft4q" },
+        .{ .port = 0, .token = "t" },
+        .{ .port = 65535, .token = "t" },
+    };
+    for (cases) |r| try testing.expectEqual((try written(&buf, r)).len, oauthbearer.initialResponseLen(r));
 }
 
 test "OAUTHBEARER initial responses: RFC 7628 §4.1's shape, discovery, bearer" {

@@ -141,18 +141,10 @@ pub fn xoauth2Response(buf: []u8, scratch: []u8, user: []const u8, token: []cons
     return encodeRaw(buf, scratch, xoauth2RawLen(user, token), sasl.xoauth2.initialResponse, .{ user, token });
 }
 
-/// RFC 5801 §4 GS2 name escaping inside `a=`: ',' is `=2C`, '=' is `=3D`.
-fn gs2EscapedLen(s: []const u8) usize {
-    var n: usize = 0;
-    for (s) |c| n += if (c == ',' or c == '=') @as(usize, 3) else 1;
-    return n;
-}
-
 /// Raw length of the OAUTHBEARER initial response; the `scratch` size for
 /// `oauthbearerResponse`.
 pub fn oauthbearerRawLen(user: []const u8, token: []const u8) usize {
-    const a = if (user.len == 0) 0 else "a=".len + gs2EscapedLen(user);
-    return "n,".len + a + ",".len + "\x01auth=Bearer ".len + token.len + 2;
+    return sasl.oauthbearer.initialResponseLen(.{ .authzid = user, .token = token });
 }
 
 /// OAUTHBEARER initial response (RFC 7628 §3.1), base64: the GS2 header
