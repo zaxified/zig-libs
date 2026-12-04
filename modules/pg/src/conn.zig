@@ -5958,3 +5958,12 @@ test "mutation 2026-12-03: pingVerdict: an allocation failure is no attempt" {
     try testing.expectEqual(Ping.no_attempt, pingVerdict(error.OutOfMemory, &d));
     try testing.expectEqual(Ping.no_response, pingVerdict(error.ConnectionLost, &d));
 }
+
+test "longMessageType: libpq 19's VALID_LONG_MESSAGE_TYPE, and no other tag" {
+    // fe-protocol3.c: RowDescription, DataRow, CopyData, FunctionCallResponse,
+    // ErrorResponse, NoticeResponse, NotificationResponse, ParameterDescription.
+    for (0..256) |i| {
+        const tag: u8 = @intCast(i);
+        try testing.expectEqual(std.mem.indexOfScalar(u8, "TDdVENAt", tag) != null, longMessageType(tag));
+    }
+}

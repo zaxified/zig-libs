@@ -1882,14 +1882,21 @@ test "a header or message the protocol does not allow breaks the connection, sma
     // command's error result; the second has no libpq text and stays an error.
     const bad = [_][]const u8{ "Z\x00\x00\x00\x02", msg('Z', ""), &x_z_big };
     const as_result = [_]bool{ true, false, true };
-    inline for (bad, as_result) |reply, res| {
+    // libpq's sentence, the length as the header holds it (big endian, the
+    // length field included) -- fe-protocol3.c handleSyncLoss.
+    const sync_text = [_][]const u8{
+        "lost synchronization with server: got message type \"Z\", length 2\n",
+        "",
+        "lost synchronization with server: got message type \"Z\", length 200004\n",
+    };
+    inline for (bad, as_result, sync_text) |reply, res, text| {
         var f: Fake = undefined;
         const c = try withQueries(io, &f, &.{ .{ .read = 'Q' }, .{ .send = reply } }, .{});
         if (res) {
             var r = try conn.libpq.exec(c, "SELECT 1");
             defer r.deinit();
             try testing.expectEqual(Status.fatal_error, r.status);
-            try testing.expect(std.mem.startsWith(u8, r.error_message, "lost synchronization with server: got message type \"Z\""));
+            try testing.expectEqualStrings(text, r.error_message);
         } else {
             try testing.expectError(error.ProtocolViolation, conn.libpq.exec(c, "SELECT 1"));
         }
@@ -4149,4 +4156,120 @@ test "CopyBoth.poll: false when the time passes first, the stream going on; true
     c.close();
     f.finish();
     try testing.expectEqual(@as(usize, 0), f.unexpected);
+}
+
+const closed_by_server = "server closed the connection unexpectedly\n" ++
+    "\tThis probably means the server terminated abnormally\n" ++
+    "\tbefore or while processing the request.\n";
+const partial_big_row: [5 + 100]u8 = blk: {
+    var a: [5 + 100]u8 = @splat('x');
+    a[0] = 'D';
+    std.mem.writeInt(u32, a[1..5], 100_000, .big); // longer than the read buffer: read into an allocation
+    break :blk a;
+};
+
+test "the end of a connection under a command: libpq's words for a close, the module's for a failed read" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    {
+        // The server closes with our query unread: the kernel resets the
+        // connection, a failed read and not an end of stream.
+        var f: Fake = undefined;
+        const c = try withQueries(io, &f, &.{ .{ .sleep = 300 }, .hangup }, .{});
+        var r = try conn.libpq.exec(c, "SELECT 1");
+        defer r.deinit();
+        try testing.expectEqual(Status.fatal_error, r.status);
+        try testing.expectEqualStrings("connection to the server lost\n", r.error_message);
+        c.close();
+        finishQueries(&f);
+    }
+    // The server closes (end of stream) in the middle of a message read
+    // into an allocation: libpq's pqReadData text, first thing in the
+    // reply and behind a message already taken.
+    const replies = [_][]const u8{ &partial_big_row, msg('T', rd_one_int) ++ &partial_big_row };
+    inline for (replies) |reply| {
+        var f: Fake = undefined;
+        const c = try withQueries(io, &f, &.{ .{ .read = 'Q' }, .{ .send = reply }, .hangup }, .{});
+        var r = try conn.libpq.exec(c, "SELECT 1");
+        defer r.deinit();
+        try testing.expectEqual(Status.fatal_error, r.status);
+        try testing.expectEqualStrings(closed_by_server, r.error_message);
+        c.close();
+        finishQueries(&f);
+    }
+}
+
+test "a violation as libpq's result: found first in a reply or behind a message, and taken once" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    // A message over max_message_len first in the reply (readBackend) ...
+    {
+        var f: Fake = undefined;
+        const c = try withQueries(io, &f, &.{ .{ .read = 'Q' }, .{ .send = "D\x00\x00\x07\xd0" } }, .{ .max_message_len = 1000 });
+        var r = try conn.libpq.exec(c, "SELECT 1");
+        defer r.deinit();
+        try testing.expectEqual(Status.fatal_error, r.status);
+        try testing.expectEqualStrings("cannot allocate memory for input buffer\n", r.error_message);
+        try testing.expectEqualStrings("cannot allocate memory for input buffer\n", conn.libpq.errorMessage(c));
+        try testing.expect(c.broken);
+        // ... and the command is over: the next call has nothing more.
+        try testing.expect((try conn.libpq.getResult(c)) == null);
+        try testing.expectEqualStrings("cannot allocate memory for input buffer\n", conn.libpq.errorMessage(c));
+        c.close();
+        finishQueries(&f);
+    }
+    // A bad header behind a RowDescription (parseBuffered).
+    {
+        var f: Fake = undefined;
+        const c = try withQueries(io, &f, &.{ .{ .read = 'Q' }, .{ .send = msg('T', rd_one_int) ++ "Z\x00\x00\x00\x02" } }, .{});
+        var r = try conn.libpq.exec(c, "SELECT 1");
+        defer r.deinit();
+        try testing.expectEqual(Status.fatal_error, r.status);
+        try testing.expectEqualStrings("lost synchronization with server: got message type \"Z\", length 2\n", r.error_message);
+        try testing.expect((try conn.libpq.getResult(c)) == null);
+        c.close();
+        finishQueries(&f);
+    }
+    // A message over max_message_len behind a RowDescription (parseBuffered).
+    {
+        var f: Fake = undefined;
+        const c = try withQueries(io, &f, &.{ .{ .read = 'Q' }, .{ .send = msg('T', rd_one_int) ++ "D\x00\x00\x07\xd0" } }, .{ .max_message_len = 1000 });
+        var r = try conn.libpq.exec(c, "SELECT 1");
+        defer r.deinit();
+        try testing.expectEqual(Status.fatal_error, r.status);
+        try testing.expectEqualStrings("cannot allocate memory for input buffer\n", r.error_message);
+        c.close();
+        finishQueries(&f);
+    }
+}
+
+/// A ParameterStatus whose whole message (length field included) is `total` bytes.
+fn paramStatusOfLen(comptime total: usize) []const u8 {
+    const name = "xxxxxxxxxx";
+    const pad: [total - 4 - name.len - 2]u8 = @splat('v');
+    return msg('S', name ++ "\x00" ++ &pad ++ "\x00");
+}
+
+test "startup: libpq's desync guard after AuthenticationOk, as on a query" {
+    const ok = comptime msg('R', "\x00\x00\x00\x00");
+    const rest = comptime msg('K', "\x00\x00\x30\x39\x01\x02\x03\x04") ++ msg('Z', "I");
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    // A short type of exactly 30000 bytes and a long one of 30001 and more are taken.
+    const notice = comptime msg('N', "SNOTICE\x00C00000\x00M" ++ &@as([30001]u8, @splat('n')) ++ "\x00\x00");
+    const takes = comptime [_][]const u8{ paramStatusOfLen(30000), notice };
+    inline for (takes) |extra| {
+        var f: Fake = undefined;
+        try f.start(io, &.{&.{ .startup, .{ .send = ok ++ extra ++ rest } }});
+        var buf: [128]u8 = undefined;
+        var d: conn.Diagnostic = .{};
+        const c = try connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable", .{f.port()}), &d);
+        c.close();
+        f.finish();
+    }
+    // A short type of 30001 bytes: libpq's "lost synchronization".
+    try expectRefused(&.{&.{ .startup, .{ .send = ok ++ comptime paramStatusOfLen(30001) ++ rest } }}, "host=127.0.0.1 port={d} sslmode=disable", error.ProtocolViolation);
 }
