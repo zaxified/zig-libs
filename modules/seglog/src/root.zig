@@ -402,8 +402,10 @@ const Tally = struct {
         t.last_lsn = lsn;
     }
 
+    /// The LSN after the segment's last: for a compacted segment, whose
+    /// records have gaps, past the last LSN seen, not past `count` of them.
     fn nextLsn(t: Tally) u64 {
-        return t.base + t.count;
+        return if (t.compacted) t.last_lsn +% 1 else t.base + t.count;
     }
 
     /// The newest timestamp so far, or the smallest there is for none.
@@ -416,7 +418,7 @@ const Tally = struct {
             .count = t.count,
             .offset = at,
             .first_lsn = t.base,
-            .last_lsn = t.base + t.count -% 1,
+            .last_lsn = if (t.compacted) t.last_lsn else t.base + t.count -% 1,
             .min_ts = t.min_ts,
             .max_ts = t.max_ts,
         };
@@ -1131,6 +1133,17 @@ pub const CompressError = Storage.Error || error{
     /// cannot catch, exactly what migration's own read-back-and-compare
     /// guards against on the other conversion path in this file.
     CompressVerifyFailed,
+};
+
+/// What `truncateBefore` did.
+pub const TruncateBeforeStats = struct {
+    /// Whole segments dropped.
+    segments_dropped: usize = 0,
+    /// Records removed from the oldest remaining segment by compaction.
+    records_removed: u64 = 0,
+    /// Records below the requested LSN remain: the oldest live segment is the
+    /// newest one, which is never rewritten.
+    kept_below: bool = false,
 };
 
 pub const CompressStats = struct {
@@ -2065,6 +2078,48 @@ pub const Log = struct {
         return self.dropBefore(self.live.items[k]);
     }
 
+    /// Remove every record below `lsn` that the log can remove without
+    /// rewriting the segment it appends to (tidwall/wal `TruncateFront`,
+    /// raft-wal's head truncation): `dropBeforeLsn`'s whole segments first,
+    /// then, when the oldest segment left is closed and still holds records
+    /// below `lsn`, `compact` of that segment keeping the records at or above
+    /// it, at their LSNs. Afterwards `iterator(null)` starts at the first
+    /// record at or above `lsn`, and `get` of an LSN below it is `NotFound`
+    /// (or `SegmentGone` once whole segments went). The two steps are each crash-atomic, the pair is not: a
+    /// crash between them leaves the whole-segment drops done and the rest
+    /// for the next call, which is idempotent.
+    ///
+    /// **The newest segment is never rewritten** (its id is where the log's
+    /// id sequence is remembered, and rotation ids are the caller's): when the
+    /// oldest live segment is the newest one and holds records below `lsn`,
+    /// they stay, `kept_below` says so, and `rotate` first makes them
+    /// removable. `firstLsn()` keeps naming the oldest live segment's first
+    /// LSN, which a compacted segment may have lost the first records of;
+    /// `seek(firstLsn())` lands on the first record left.
+    pub fn truncateBefore(self: *Log, lsn: u64) (DropError || CompactError)!TruncateBeforeStats {
+        var st: TruncateBeforeStats = .{};
+        st.segments_dropped = try self.dropBeforeLsn(lsn);
+        if (self.live.items.len == 0) return st;
+        const base = self.live_lsn.items[0];
+        if (base >= lsn) return st;
+        if (self.live.items.len == 1) {
+            // The newest segment: records below `lsn` stay if there are any.
+            st.kept_below = !(self.isEmpty() orelse true);
+            return st;
+        }
+        // Nothing to do when the segment's first record is already at or above `lsn`
+        // (an earlier call compacted it).
+        const first = (try self.seek(base)) orelse return st;
+        if ((first.lsn orelse lsn) >= lsn) return st;
+        const cs = try self.compact(self.live.items[0], lsn, keepFrom);
+        st.records_removed = cs.dropped;
+        return st;
+    }
+
+    fn keepFrom(from: u64, r: Record) bool {
+        return r.lsn >= from;
+    }
+
     /// Remove every record above `lsn`, so that `lsn` becomes the last one and
     /// the next append gets `lsn + 1` (tidwall/wal `TruncateBack`, commitlog
     /// `truncate`, raft-wal's suffix truncation, Kafka's leader-change
@@ -2981,7 +3036,9 @@ pub const Log = struct {
                     // The seal. Only a compacted segment can end before `lsn`
                     // without holding it: the next one has what follows.
                     if (seg.is_newest) return null;
-                    if (!seg.compacted) return error.Corrupt;
+                    // Past a compacted segment that ended below `lsn`, a segment with no
+                    // record at or above it (an empty one) ends the same way.
+                    if (!seg.compacted and !skipped_gap) return error.Corrupt;
                     skipped_gap = true;
                     break;
                 }
@@ -3071,6 +3128,8 @@ pub const Log = struct {
             .bound = a.synced,
             .is_newest = true,
             .max_ts = if (a.tally.count == 0) std.math.minInt(i64) else a.tally.max_ts,
+            // A compacted segment `truncateAfter` made the writer's again.
+            .compacted = a.tally.compacted,
         };
         var nb: [seg_name_len]u8 = undefined;
         const h = self.store.open(segName(&nb, id), .read_only) catch |e| switch (e) {
@@ -3821,6 +3880,9 @@ pub const Log = struct {
         const id = self.newest() orelse return;
         const base = self.live_lsn.items[self.live_lsn.items.len - 1];
         self.next_lsn = base;
+        // Nothing is waiting for a sync yet: the early returns below (a header
+        // `restartHeader` rewrote) used to leave `durableLsn()` at its initial 1.
+        self.synced_next_lsn = base;
         var nb: [seg_name_len]u8 = undefined;
         const name = segName(&nb, id);
         const h = try self.store.open(name, .open_or_create);
@@ -3930,6 +3992,9 @@ pub const Log = struct {
                     // it cannot be a torn write of ours. Zeros can be: the
                     // reservation `seal` cut, with the cut lost to a crash.
                     const sealed_end = off + raw.len;
+                    // A compacted segment's seal keeps the original last LSN, which
+                    // its records may no longer reach: the log goes on after it.
+                    if (compacted) tally.last_lsn = @max(tally.last_lsn, Seal.decode(raw.payload).?.last_lsn);
                     if (try lastNonZero(self.store, h, sealed_end, size) != sealed_end) return error.Corrupt;
                     return .{ .end = sealed_end, .tally = tally, .sealed = true };
                 },
@@ -4215,6 +4280,13 @@ pub const Concurrent = struct {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         return c.log.truncateAfter(lsn);
+    }
+
+    /// `Log.truncateBefore`, holding the lock throughout.
+    pub fn truncateBefore(c: *Concurrent, lsn: u64) (DropError || CompactError)!TruncateBeforeStats {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        return c.log.truncateBefore(lsn);
     }
 
     pub fn dropBeforeLsn(c: *Concurrent, lsn: u64) DropError!usize {
@@ -4768,6 +4840,7 @@ test {
     _ = @import("fuzz_test.zig");
     _ = @import("migrate_test.zig");
     _ = @import("mark_test.zig");
+    _ = @import("vopr_test.zig");
 }
 
 const testing = std.testing;
@@ -10031,4 +10104,72 @@ test "Concurrent: bytesCutOnOpen and isPoisoned report the log's own" {
     sim.ops_until_crash = 0;
     try testing.expectError(error.Crashed, c.append("y"));
     try testing.expect(c.isPoisoned());
+}
+
+test "truncateBefore: whole segments, then a trim of the next, the newest left alone" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    var log = try openSim(&sim);
+    var closed = false;
+    defer if (!closed) log.close();
+    // LSNs 1-4 in segment 1, 5-8 in 2, 9-12 in 3 (the newest).
+    var lsn: u64 = 0;
+    for ([_]u64{ 1, 2, 3 }) |id| {
+        try log.rotate(id);
+        for (0..4) |_| {
+            lsn += 1;
+            var b: [8]u8 = undefined;
+            _ = try log.append(std.mem.print(&b, "r{d}", .{lsn}) catch unreachable);
+        }
+    }
+    // Inside segment 1: the segment is rewritten without records 1 and 2.
+    const a = try log.truncateBefore(3);
+    try testing.expectEqual(TruncateBeforeStats{ .segments_dropped = 0, .records_removed = 2, .kept_below = false }, a);
+    try testing.expectEqual(@as(u64, 3), (try log.seek(log.firstLsn().?)).?.lsn);
+    var buf: [16]u8 = undefined;
+    try testing.expectError(error.NotFound, log.get(2, &buf));
+    try testing.expectEqualStrings("r3", try log.get(3, &buf));
+    // Again: nothing left to do, nothing written.
+    try testing.expectEqual(TruncateBeforeStats{}, try log.truncateBefore(3));
+    // Lower than the first record left: nothing.
+    try testing.expectEqual(TruncateBeforeStats{}, try log.truncateBefore(1));
+    // 7 drops segment 1 whole, then trims segment 2 to 7, 8.
+    const b = try log.truncateBefore(7);
+    try testing.expectEqual(TruncateBeforeStats{ .segments_dropped = 1, .records_removed = 2, .kept_below = false }, b);
+    try testing.expectEqual(@as(u64, 7), (try log.seek(log.firstLsn().?)).?.lsn);
+    try expectPayloads(&log, null, &.{ "r7", "r8", "r9", "r10", "r11", "r12" });
+    // Above everything: the closed segment goes, the newest keeps its records.
+    const c = try log.truncateBefore(100);
+    try testing.expectEqual(TruncateBeforeStats{ .segments_dropped = 1, .records_removed = 0, .kept_below = true }, c);
+    try expectPayloads(&log, null, &.{ "r9", "r10", "r11", "r12" });
+    // New records go on from the LSN sequence, not from the cut.
+    try testing.expectEqual(@as(u64, 13), (try log.append("r13")).lsn);
+    log.close();
+    closed = true;
+    var again = try Log.open(testing.allocator, sim.storage(), .{});
+    defer again.close();
+    try expectPayloads(&again, null, &.{ "r9", "r10", "r11", "r12", "r13" });
+    var ro = try Log.openReadOnly(testing.allocator, sim.storage(), .{});
+    defer ro.close();
+    try testing.expectError(error.ReadOnly, ro.truncateBefore(1));
+}
+
+test "truncateBefore through Concurrent, and on a log without a closed segment" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    var c = try Concurrent.open(testing.allocator, sim.storage(), testing.io, .{ .create = true });
+    defer c.close();
+    try testing.expectEqual(TruncateBeforeStats{}, try c.truncateBefore(5)); // no segment at all
+    try c.rotate(1);
+    _ = try c.append("a");
+    _ = try c.append("b");
+    try testing.expectEqual(TruncateBeforeStats{ .kept_below = true }, try c.truncateBefore(2));
+    try c.rotate(2);
+    _ = try c.append("c");
+    try testing.expectEqual(TruncateBeforeStats{ .segments_dropped = 0, .records_removed = 1, .kept_below = false }, try c.truncateBefore(2));
+    var it = c.iterator(null);
+    defer it.deinit();
+    try testing.expectEqualStrings("b", (try it.next()).?.payload);
+    try testing.expectEqualStrings("c", (try it.next()).?.payload);
+    try testing.expectEqual(@as(?Record, null), try it.next());
 }
