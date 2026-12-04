@@ -395,3 +395,14 @@ test "FaultPlan.chunk: an index past a hand-written n_chunks of 200 stays in bou
     _ = try r.interface.streamRemaining(&gw);
     try testing.expectEqualSlices(u8, &data, gw.buffered());
 }
+
+test "OnceFailing: without decline_resize, resize and remap are the child's" {
+    // A fixed buffer shrinks its last block in place, so both forward visibly.
+    var buf: [128]u8 align(16) = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&buf);
+    var of: OnceFailing = .init(fba.allocator(), std.math.maxInt(usize));
+    const a = of.allocator();
+    const big = try a.alloc(u8, 64);
+    try testing.expect(a.rawResize(big, .of(u8), 32, @returnAddress()));
+    try testing.expect(a.rawRemap(big[0..32], .of(u8), 16, @returnAddress()) != null);
+}
