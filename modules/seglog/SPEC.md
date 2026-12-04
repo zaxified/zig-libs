@@ -14,6 +14,8 @@
 
 **Evidence:** model-fuzz — seeded random operations (append, batch, rotate, sync, both drops, compact, compress, both truncations, reopen), random crashes under every crash model also inside the recovering open, compared after every step with an in-memory model through the whole read API (`src/vopr_test.zig`); the fixed crash sweeps (`src/fault_test.zig`) are the exhaustive half
 
+**Model:** src/vopr_test.zig:Model · src/vopr_test.zig:checkLive · src/vopr_test.zig:checkReader
+
 **Known defects:** none recorded
 
 **Downstream consumer:** no
