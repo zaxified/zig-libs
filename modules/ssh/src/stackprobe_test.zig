@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! Dead-stack residue probe for the host/user-key paths: `HostKey.sign` (all
-//! three key types, both rsa-sha2 hashes) and `HostKey.fromOpenSSH` (all three
-//! container types). Kept in the module per `CONVENTIONS.md` §9.
+//! Dead-stack residue probe for the host/user-key paths: `HostKey.sign` (every
+//! key type, both rsa-sha2 hashes, ssh-mldsa44-ed25519 included) and
+//! `HostKey.fromOpenSSH` (every container type). Kept in the module per `CONVENTIONS.md` §9.
 //!
 //! Method as `acme`'s probe: paint a stack window below the probe, run the
 //! call `PAD` bytes deeper, snapshot the window and look for secrets.
@@ -31,6 +31,7 @@ const rsa = @import("rsa");
 const server = @import("server.zig");
 const messages = @import("messages.zig");
 const vectors = @import("hostkey_vectors.zig");
+const mldsa_ed25519 = @import("mldsa_ed25519.zig");
 
 const HostKey = server.HostKey;
 const Ed25519 = std.crypto.sign.Ed25519;
@@ -436,6 +437,50 @@ fn caseSeed(i: u8) [32]u8 {
 }
 
 /// The raw signature bytes out of a `string(alg) ‖ string(raw)` blob.
+/// ssh-mldsa44-ed25519: the two seeds; the Ed25519 half's key images (and,
+/// for a signature over `msg`, its nonce over the composite message M');
+/// the ML-DSA half's expanded secret: the signing seed `K`, the packed key
+/// and s1, s2 in the NTT domain; for a signature also `rho'` (the seed of
+/// every masking vector; deterministic signing, so `rnd` = 0).
+fn hybridNeedles(n: *Needles, kp: *const mldsa_ed25519.KeyPair, msg: ?[]const u8) !void {
+    const Ml = mldsa_ed25519.MlDsa44;
+    n.addBoth("mldsa seed", kp.seed[0..32]);
+    const ed = try Ed25519.KeyPair.generateDeterministic(kp.seed[32..64].*);
+    var keys = Ml.newKeyFromSeed(kp.seed[0..32]);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&keys));
+    n.addBoth("mldsa K", &keys.sk.key);
+    n.addImage("mldsa sk", &keys.sk.toBytes());
+    n.addImage("mldsa s1^", std.mem.asBytes(&keys.sk.s1_hat));
+    n.addImage("mldsa s2^", std.mem.asBytes(&keys.sk.s2_hat));
+    if (msg) |m| {
+        // M' = prefix || label || 0 || SHA-512(m) (`mldsa_ed25519.zig`).
+        const label = "COMPSIG-MLDSA44-Ed25519-SHA512";
+        var mp: [32 + 30 + 1 + 64]u8 = undefined;
+        mp[0..32].* = "CompositeAlgorithmSignatures2025".*;
+        mp[32..62].* = label.*;
+        mp[62] = 0;
+        Sha512.hash(m, mp[63..], .{});
+        ed25519SignNeedles(n, &ed, &mp);
+        // FIPS 204 Sign_internal: mu = H(tr || 0 || |ctx| || ctx || M', 64),
+        // rho' = H(K || rnd || mu, 64).
+        const Shake = std.crypto.hash.sha3.Shake256;
+        var mu: [64]u8 = undefined;
+        var h = Shake.init(.{});
+        h.update(&keys.sk.tr);
+        h.update(&.{ 0, label.len });
+        h.update(label);
+        h.update(&mp);
+        h.squeeze(&mu);
+        var rho: [64]u8 = undefined;
+        var h2 = Shake.init(.{});
+        h2.update(&keys.sk.key);
+        h2.update(&@as([32]u8, @splat(0)));
+        h2.update(&mu);
+        h2.squeeze(&rho);
+        n.addBoth("mldsa rho'", &rho);
+    } else ed25519KeyNeedles(n, &ed);
+}
+
 fn rawSig(blob: []const u8) ![]const u8 {
     var cur = messages.Cursor{ .b = blob };
     _ = try cur.string();
@@ -605,6 +650,26 @@ test "STACKPROBE: no key, nonce or CRT residue on the dead stack after host-key 
             n.sort();
             cur_text = vectors.ecdsa_p521_key;
             bad += try runProbe("HostKey.fromOpenSSH ecdsa-p521", callFromOpenSSH, &n);
+        }
+    }
+
+    // ── ssh-mldsa44-ed25519: the OpenSSH-made fixture (sign + load) ──
+    {
+        try HostKey.fromOpenSSH(&cur_hk, vectors.mldsa44_ed25519_key, null);
+        const kp = &cur_hk.mldsa44_ed25519;
+        leak_src = kp.seed[0..32].*;
+        {
+            var n: Needles = .{};
+            try hybridNeedles(&n, kp, &exchange_hash);
+            n.sort();
+            bad += try runProbe("HostKey.sign ssh-mldsa44-ed25519", callSign, &n);
+        }
+        {
+            var n: Needles = .{};
+            try hybridNeedles(&n, kp, null);
+            n.sort();
+            cur_text = vectors.mldsa44_ed25519_key;
+            bad += try runProbe("HostKey.fromOpenSSH ssh-mldsa44-ed25519", callFromOpenSSH, &n);
         }
     }
 
@@ -925,7 +990,7 @@ fn kexNeedles(n: *Needles, k: Kex, role: Role, me: *const Recorder, peer: *const
             leak_src = mine[0..32].*;
         },
         .gex => {
-            // The client asks n = 2048, so the server answers with group14.
+            // The client asks n = 3072, so this module's server (`gexServerGroup`: n <= 3072 -> group14) answers with group14.
             // Client x: p.len - 1 bytes, low bit set; server y: p.len bytes,
             // top bit cleared, low bit set (see the two bodies).
             const group = transport.DhGroup.forName("diffie-hellman-group14-sha256").?;

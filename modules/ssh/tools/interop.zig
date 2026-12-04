@@ -14,10 +14,28 @@
 //! The hermetic half (our client against our own server over loopback) is in
 //! `src/interop_test.zig`; the OpenSSH live tests there cover the server role.
 //!
+//!
+//! Second lane (2026-12-04): `ssh-mldsa44-ed25519` against **OpenSSH portable
+//! built from a pinned commit** (`openssh.Containerfile`, image `ossh_image`,
+//! `ssh -V` checked against `ossh_version`), run through `podman`, both
+//! directions: our client (host key verified, publickey auth with a key
+//! `ssh-keygen` made and our `HostKey.fromOpenSSH` loaded) against its `sshd`
+//! restricted to the hybrid, a key it does not know refused; its `ssh`
+//! (restricted to the hybrid, `StrictHostKeyChecking=yes`) against our server
+//! signing with a hybrid host key and verifying its user key, and the same
+//! `ssh` refusing our server when its `known_hosts` pins another key.
+//!
 //! THIS IS A PROGRAM, NOT A TEST. `zig build interop-ssh` runs it (from the
 //! repository root), `zig build check-interop` compiles it. It needs `go` and
 //! the module cache for x/crypto (fetched by `go run` if absent, pinned by
-//! `go.sum`); a missing one is a failure, not a skip.
+//! `go.sum`), and `podman` with network access the first time (the image is
+//! built when missing); a missing one is a failure, not a skip.
+//!
+//!     zig build interop-ssh                      # both lanes
+//!     zig build interop-ssh -- --only go         # one lane (go | openssh)
+//!     zig build interop-ssh -- --capture         # print the OpenSSH-made
+//!         # fixtures `src/hostkey_vectors.zig` holds (mldsa44 key, its
+//!         # passphrase-protected twin, an `ssh-keygen -Y sign` signature)
 
 const std = @import("std");
 const ssh = @import("ssh");
@@ -134,8 +152,34 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     var env = try init.environ.createMap(gpa);
     defer env.deinit();
 
+    var run_go = true;
+    var run_openssh = true;
+    var it = init.args.iterate();
+    _ = it.next();
+    while (it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--capture")) {
+            try ensureImage(gpa, io, &env);
+            try capture(gpa, io, &env);
+            return 0;
+        } else if (std.mem.eql(u8, arg, "--only")) {
+            const which = it.next() orelse return error.MissingLane;
+            run_go = std.mem.eql(u8, which, "go");
+            run_openssh = std.mem.eql(u8, which, "openssh");
+            if (!run_go and !run_openssh) return error.UnknownLane;
+        } else {
+            std.debug.print("unknown argument {s}\n", .{arg});
+            return 2;
+        }
+    }
+    var failed = false;
+    if (run_go) failed = (try goLane(gpa, io, &env)) != 0;
+    if (run_openssh) failed = (try opensshLane(gpa, io, &env)) != 0 or failed;
+    return if (failed) 1 else 0;
+}
+
+fn goLane(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !u8 {
     var bad: u32 = 0;
-    const good = try runCase(gpa, io, &env, 23471, "123456", false);
+    const good = try runCase(gpa, io, env, 23471, "123456", false);
     defer if (good.out) |o| gpa.free(o);
     if (good.rounds != 2 or !good.saw_instruction or good.out == null or
         !std.mem.eql(u8, good.out.?, "kbd-ok user=alice cmd=whoami"))
@@ -143,13 +187,13 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         std.debug.print("FAIL good answers: rounds={d} instruction={} out={?s}\n", .{ good.rounds, good.saw_instruction, good.out });
         bad += 1;
     }
-    const wrong = try runCase(gpa, io, &env, 23472, "000000", false);
+    const wrong = try runCase(gpa, io, env, 23472, "000000", false);
     defer if (wrong.out) |o| gpa.free(o);
     if (wrong.rounds != 2 or wrong.out != null) {
         std.debug.print("FAIL wrong token: rounds={d} out={?s} (must be refused after 2 rounds)\n", .{ wrong.rounds, wrong.out });
         bad += 1;
     }
-    const two = try runCase(gpa, io, &env, 23473, "123456", true);
+    const two = try runCase(gpa, io, env, 23473, "123456", true);
     defer if (two.out) |o| gpa.free(o);
     if (!two.partial or two.rounds != 2 or two.out == null or
         !std.mem.eql(u8, two.out.?, "kbd-ok user=alice cmd=whoami"))
@@ -157,7 +201,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         std.debug.print("FAIL publickey→partial→kbd: partial={} rounds={d} out={?s}\n", .{ two.partial, two.rounds, two.out });
         bad += 1;
     }
-    const two_wrong = try runCase(gpa, io, &env, 23474, "000000", true);
+    const two_wrong = try runCase(gpa, io, env, 23474, "000000", true);
     defer if (two_wrong.out) |o| gpa.free(o);
     if (!two_wrong.partial or two_wrong.rounds != 2 or two_wrong.out != null) {
         std.debug.print("FAIL publickey→partial→wrong token: partial={} rounds={d} out={?s} (must be refused after 2 rounds)\n", .{ two_wrong.partial, two_wrong.rounds, two_wrong.out });
@@ -165,4 +209,427 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     }
     std.debug.print("keyboard-interactive + partial success vs Go x/crypto/ssh: {d} of 4 cases disagreed\n", .{bad});
     return if (bad == 0) 0 else 1;
+}
+
+// ── OpenSSH lane: ssh-mldsa44-ed25519 against OpenSSH portable, pinned ──────
+
+const ossh_image = "localhost/zig-libs-openssh:7eb0ba1cb";
+const ossh_containerfile = "modules/ssh/tools/openssh.Containerfile";
+const ossh_containerdir = "modules/ssh/tools";
+/// `ssh -V` of portable 7eb0ba1cb (version.h): an image built from another
+/// commit is refused, not silently used.
+const ossh_version = "OpenSSH_10.6p2";
+const hybrid = ssh.mldsa_ed25519.name;
+
+const peer_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(300), .clock = .awake } };
+
+const RunResult = struct { code: ?u8, stdout: []u8, stderr: []u8 };
+
+fn runAny(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, argv: []const []const u8) !RunResult {
+    const r = std.process.run(gpa, io, .{ .argv = argv, .environ_map = env, .timeout = peer_timeout }) catch |e| {
+        std.debug.print("`{s} {s}`: {t}\n", .{ argv[0], if (argv.len > 1) argv[1] else "", e });
+        return e;
+    };
+    return .{ .code = switch (r.term) {
+        .exited => |c| c,
+        else => null,
+    }, .stdout = r.stdout, .stderr = r.stderr };
+}
+
+/// Run `argv`; its stdout on exit 0 (caller frees), else an error after
+/// printing its stderr.
+fn run(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, argv: []const []const u8) ![]u8 {
+    const r = try runAny(gpa, io, env, argv);
+    defer gpa.free(r.stderr);
+    if (r.code == 0) return r.stdout;
+    std.debug.print("`{s} {s}` failed ({?d}): {s}\n", .{ argv[0], if (argv.len > 1) argv[1] else "", r.code, r.stderr });
+    gpa.free(r.stdout);
+    return error.PeerCommandFailed;
+}
+
+fn ensureImage(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !void {
+    gpa.free(run(gpa, io, env, &.{ "podman", "--version" }) catch {
+        std.debug.print("interop-ssh: podman is required for the OpenSSH lane\n", .{});
+        return error.NoPodman;
+    });
+    if (run(gpa, io, env, &.{ "podman", "image", "exists", ossh_image })) |o| gpa.free(o) else |_| {
+        std.debug.print("interop-ssh: building {s}\n", .{ossh_image});
+        gpa.free(try run(gpa, io, env, &.{ "podman", "build", "-q", "-t", ossh_image, "-f", ossh_containerfile, ossh_containerdir }));
+    }
+    const r = try runAny(gpa, io, env, &.{ "podman", "run", "--rm", "--network", "none", ossh_image, "ssh", "-V" });
+    defer gpa.free(r.stdout);
+    defer gpa.free(r.stderr);
+    if (std.mem.find(u8, r.stderr, ossh_version) == null) {
+        std.debug.print("interop-ssh: the image is not {s}: {s}\n", .{ ossh_version, r.stderr });
+        return error.WrongPeerVersion;
+    }
+}
+
+/// A fresh directory under the repository's `.zig-cache`, shared with the
+/// container as `/w`.
+fn makeWorkDir(gpa: std.mem.Allocator, io: std.Io) ![]u8 {
+    var rnd: [8]u8 = undefined;
+    io.random(&rnd);
+    const hex = std.fmt.bytesToHex(&rnd, .lower);
+    const rel = try gpa.print(".zig-cache/interop-ssh-{s}", .{&hex});
+    defer gpa.free(rel);
+    try std.Io.Dir.cwd().createDirPath(io, rel);
+    // `realPathFileAlloc` returns a sentinel-terminated slice; hand out a
+    // plain one, so every caller frees what it was given.
+    const abs = try std.Io.Dir.cwd().realPathFileAlloc(io, rel, gpa);
+    defer gpa.free(abs);
+    return gpa.dupe(u8, abs);
+}
+
+fn mountArg(gpa: std.mem.Allocator, dir: []const u8) ![]u8 {
+    return gpa.print("{s}:/w", .{dir});
+}
+
+/// One `podman run --rm` of `script` with the work directory at `/w` and the
+/// host's network (so 127.0.0.1 is shared both ways).
+fn inContainer(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, dir: []const u8, script: []const u8) !RunResult {
+    const mount = try mountArg(gpa, dir);
+    defer gpa.free(mount);
+    return runAny(gpa, io, env, &.{ "podman", "run", "--rm", "--network", "host", "--security-opt", "label=disable", "-v", mount, ossh_image, "sh", "-c", script });
+}
+
+fn readFile(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8) ![]u8 {
+    const path = try gpa.print("{s}/{s}", .{ dir, name });
+    defer gpa.free(path);
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 * 1024));
+}
+
+/// The wire blob of a `.pub` line (`type base64 comment`), into `buf`.
+fn pubBlob(text: []const u8, buf: []u8) ![]u8 {
+    var it = std.mem.tokenizeAny(u8, text, " \n");
+    const kind = it.next() orelse return error.BadPub;
+    if (!std.mem.eql(u8, kind, hybrid)) return error.BadPub;
+    const b64 = it.next() orelse return error.BadPub;
+    const n = try std.base64.standard.Decoder.calcSizeForSlice(b64);
+    if (n > buf.len) return error.BadPub;
+    try std.base64.standard.Decoder.decode(buf[0..n], b64);
+    return buf[0..n];
+}
+
+fn freePort(io: std.Io) !u16 {
+    var tries: usize = 0;
+    while (tries < 32) : (tries += 1) {
+        var pb: [2]u8 = undefined;
+        io.random(&pb);
+        const port: u16 = 30000 + (std.mem.readInt(u16, &pb, .big) % 20000);
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+        var srv = addr.listen(io, .{ .reuse_address = true }) catch continue;
+        srv.deinit(io);
+        return port;
+    }
+    return error.NoFreePort;
+}
+
+const PinnedHybrid = struct {
+    want: []const u8,
+    seen_type: [32]u8 = undefined,
+    seen_len: usize = 0,
+
+    fn verify(ctx: *anyopaque, info: ssh.transport.HostKeyInfo) ssh.transport.HostKeyVerdict {
+        const self: *PinnedHybrid = @ptrCast(@alignCast(ctx));
+        self.seen_len = @min(info.key_type.len, self.seen_type.len);
+        @memcpy(self.seen_type[0..self.seen_len], info.key_type[0..self.seen_len]);
+        if (!std.mem.eql(u8, info.key_type, hybrid)) return .{ .reject = .other };
+        if (!std.mem.eql(u8, info.key_blob, self.want)) return .{ .reject = .key_mismatch };
+        return .accept;
+    }
+};
+
+/// Our client against the container's `sshd`: host key and user key both
+/// `ssh-mldsa44-ed25519`, generated by its `ssh-keygen`. `known` = false
+/// offers a key the server does not authorize, which must be refused.
+fn clientCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, dir: []const u8, known: bool) !bool {
+    const port = try freePort(io);
+    var pbuf: [8]u8 = undefined;
+    const port_s = try std.mem.print(&pbuf, "{d}", .{port});
+    const mount = try mountArg(gpa, dir);
+    defer gpa.free(mount);
+    const id_raw = try run(gpa, io, env, &.{
+        "podman",         "run",                       "-d", "--rm",                            "--network", "host",
+        "--security-opt", "label=disable",             "-v", mount,                             ossh_image,  "/opt/openssh/sbin/sshd",
+        "-D",             "-e",                        "-f", "/dev/null",                       "-p",        port_s,
+        "-h",             "/w/hk",                     "-o", "ListenAddress=127.0.0.1",         "-o",        "AuthorizedKeysFile=/w/authorized_keys",
+        "-o",             "StrictModes=no",            "-o", "HostKeyAlgorithms=" ++ hybrid,    "-o",        "PubkeyAcceptedAlgorithms=" ++ hybrid,
+        "-o",             "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no", "-o",        "PidFile=none",
+    });
+    defer gpa.free(id_raw);
+    const id = std.mem.trim(u8, id_raw, " \n");
+    defer {
+        if (run(gpa, io, env, &.{ "podman", "rm", "-f", "-v", "-t", "0", id })) |o| gpa.free(o) else |_| {}
+    }
+
+    // Wait for the listener (sshd forks nothing before it binds).
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const stream = for (0..100) |_| {
+        if (addr.connect(io, .{ .mode = .stream })) |st| break st else |_| {}
+        try io.sleep(.fromMilliseconds(100), .awake);
+    } else {
+        const logs = try runAny(gpa, io, env, &.{ "podman", "logs", id });
+        defer gpa.free(logs.stdout);
+        defer gpa.free(logs.stderr);
+        std.debug.print("sshd never listened:\n{s}{s}\n", .{ logs.stdout, logs.stderr });
+        return error.PeerNeverListened;
+    };
+    defer stream.close(io);
+
+    var hk_buf: [2048]u8 = undefined;
+    const hk_text = try readFile(gpa, io, dir, "hk.pub");
+    defer gpa.free(hk_text);
+    var pin: PinnedHybrid = .{ .want = try pubBlob(hk_text, &hk_buf) };
+
+    var key: ssh.server.HostKey = undefined;
+    if (known) {
+        const uk_text = try readFile(gpa, io, dir, "uk");
+        defer gpa.free(uk_text);
+        try key.fromOpenSSH(uk_text, null);
+    } else {
+        key = .{ .mldsa44_ed25519 = try .fromSeed(&@as([64]u8, @splat(0x5a))) };
+    }
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+    if (key != .mldsa44_ed25519) return error.NotAHybridKey;
+
+    const rbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(rbuf);
+    const wbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(wbuf);
+    var sr = stream.reader(io, rbuf);
+    var sw = stream.writer(io, wbuf);
+    var t = try ssh.transport.connect(&sr.interface, &sw.interface, gpa, .{
+        .verifier = .{ .ctx = &pin, .verifyFn = PinnedHybrid.verify },
+        .host = "127.0.0.1",
+        .port = port,
+    });
+    defer t.deinit();
+    const neg = t.negotiated orelse return error.NoNegotiation;
+    if (!std.mem.eql(u8, neg.host_key, hybrid)) {
+        std.debug.print("negotiated host key {s}, want {s}\n", .{ neg.host_key, hybrid });
+        return false;
+    }
+    ssh.authenticate(&t, gpa, "root", &key) catch |e| switch (e) {
+        error.AuthenticationFailed => return !known,
+        else => return e,
+    };
+    if (!known) {
+        std.debug.print("sshd accepted a key it does not authorize\n", .{});
+        return false;
+    }
+    var res = try ssh.exec(&t, gpa, "echo hybrid-ok", .{});
+    defer res.deinit(gpa);
+    if (!std.mem.eql(u8, res.stdout, "hybrid-ok\n") or res.exit_status != 0) {
+        std.debug.print("exec: stdout={s} stderr={s} status={?d}\n", .{ res.stdout, res.stderr, res.exit_status });
+        return false;
+    }
+    return true;
+}
+
+const ServerSide = struct {
+    authorized: []const u8,
+    saw_algorithm: [32]u8 = undefined,
+    saw_len: usize = 0,
+
+    fn check(ctx: *anyopaque, user: []const u8, algorithm: []const u8, key_blob: []const u8) bool {
+        const self: *ServerSide = @ptrCast(@alignCast(ctx));
+        _ = user;
+        self.saw_len = @min(algorithm.len, self.saw_algorithm.len);
+        @memcpy(self.saw_algorithm[0..self.saw_len], algorithm[0..self.saw_len]);
+        return std.mem.eql(u8, algorithm, hybrid) and std.mem.eql(u8, key_blob, self.authorized);
+    }
+};
+
+const echo_handler: ssh.connection.CommandHandler = .{ .runInfoFn = struct {
+    fn f(
+        _: *anyopaque,
+        gpa: std.mem.Allocator,
+        info: *const ssh.connection.RequestInfo,
+        _: []const u8,
+        stdout: *std.ArrayList(u8),
+        _: *std.ArrayList(u8),
+    ) ssh.connection.CommandError!u32 {
+        try stdout.print(gpa, "served cmd={s}\n", .{info.command});
+        return 0;
+    }
+}.f };
+
+/// The container's `ssh` against our server holding a hybrid host key.
+/// `pin_ours` = false writes another hybrid key into its `known_hosts`, and
+/// `ssh` must refuse to go on.
+fn serverCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, dir: []const u8, pin_ours: bool) !bool {
+    var host_keys = [1]ssh.server.HostKey{.{ .mldsa44_ed25519 = try .fromSeed(&@as([64]u8, @splat(0x48))) }};
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&host_keys));
+    const port = try freePort(io);
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    // known_hosts: ours, or a stranger's under our address.
+    {
+        const other: ssh.mldsa_ed25519.KeyPair = try .fromSeed(&@as([64]u8, @splat(0x49)));
+        const pk = if (pin_ours) &host_keys[0].mldsa44_ed25519.public_key else &other.public_key;
+        var blob: [ssh.keys.mldsa_blob_len]u8 = undefined;
+        var bw: std.Io.Writer = .fixed(&blob);
+        try ssh.messages.writeString(&bw, hybrid);
+        try ssh.messages.writeString(&bw, pk);
+        var line: [4096]u8 = undefined;
+        var lw: std.Io.Writer = .fixed(&line);
+        try lw.print("[127.0.0.1]:{d} ", .{port});
+        try ssh.keys.writeAuthorizedKey(&lw, try ssh.keys.PublicKey.parse(bw.buffered()), "");
+        const path = try gpa.print("{s}/known_hosts", .{dir});
+        defer gpa.free(path);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = lw.buffered() });
+    }
+
+    var uk_buf: [2048]u8 = undefined;
+    const uk_text = try readFile(gpa, io, dir, "uk.pub");
+    defer gpa.free(uk_text);
+    var side: ServerSide = .{ .authorized = try pubBlob(uk_text, &uk_buf) };
+
+    var pbuf: [8]u8 = undefined;
+    const port_s = try std.mem.print(&pbuf, "{d}", .{port});
+    const mount = try mountArg(gpa, dir);
+    defer gpa.free(mount);
+    var child = try std.process.spawn(io, .{
+        .argv = &.{
+            "podman",                            "run",                          "--rm",                           "--network",                           "host",
+            "--security-opt",                    "label=disable",                "-v",                             mount,                                 ossh_image,
+            "ssh",                               "-F",                           "/dev/null",                      "-p",                                  port_s,
+            "-i",                                "/w/uk",                        "-o",                             "IdentitiesOnly=yes",                  "-o",
+            "UserKnownHostsFile=/w/known_hosts", "-o",                           "GlobalKnownHostsFile=/dev/null", "-o",                                  "StrictHostKeyChecking=yes",
+            "-o",                                "HostKeyAlgorithms=" ++ hybrid, "-o",                             "PubkeyAcceptedAlgorithms=" ++ hybrid, "-o",
+            "BatchMode=yes",                     "-o",                           "ConnectTimeout=20",              "alice@127.0.0.1",                     "hello-from-openssh",
+        },
+        .environ_map = env,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(io);
+
+    var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    if (try std.posix.poll(&fds, 60_000) == 0) return error.PeerNeverConnected;
+    const stream = try listener.accept(io);
+    var stream_open = true;
+    defer if (stream_open) stream.close(io);
+    const rbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(rbuf);
+    const wbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(wbuf);
+    var sr = stream.reader(io, rbuf);
+    var sw = stream.writer(io, wbuf);
+
+    var served = false;
+    if (ssh.server.accept(&sr.interface, &sw.interface, gpa, .{ .host_keys = &host_keys })) |t_val| {
+        var t = t_val;
+        defer t.deinit();
+        if (ssh.userauth.serveUserauth(&t, gpa, .{ .authorized_key = .{ .ctx = &side, .checkFn = ServerSide.check } })) |auth| {
+            ssh.connection.serveSession(&t, gpa, .fromAuth(&auth, .{ .exec = echo_handler, .stdin_mode = .ignore })) catch |e|
+                std.debug.print("serveSession: {t}\n", .{e});
+            served = true;
+        } else |e| std.debug.print("serveUserauth: {t}\n", .{e});
+    } else |e| {
+        // The refusal case ends here: ssh hangs up after the KEX reply.
+        if (pin_ours) std.debug.print("server handshake: {t}\n", .{e});
+    }
+    stream.close(io);
+    stream_open = false;
+
+    var out_buf: [4096]u8 = undefined;
+    var out_r = child.stdout.?.readerStreaming(io, &out_buf);
+    const out = out_r.interface.allocRemaining(gpa, .limited(64 * 1024)) catch try gpa.dupe(u8, "");
+    defer gpa.free(out);
+    var err_buf: [4096]u8 = undefined;
+    var err_r = child.stderr.?.readerStreaming(io, &err_buf);
+    const err_text = err_r.interface.allocRemaining(gpa, .limited(64 * 1024)) catch try gpa.dupe(u8, "");
+    defer gpa.free(err_text);
+    const term = try child.wait(io);
+    const code: ?u8 = switch (term) {
+        .exited => |c| c,
+        else => null,
+    };
+
+    if (pin_ours) {
+        const ok = served and code == 0 and std.mem.eql(u8, out, "served cmd=hello-from-openssh\n") and
+            std.mem.eql(u8, side.saw_algorithm[0..side.saw_len], hybrid);
+        if (!ok) std.debug.print("ssh -> our server: exit={?d} out={s} alg={s}\nssh stderr:\n{s}\n", .{ code, out, side.saw_algorithm[0..side.saw_len], err_text });
+        return ok;
+    }
+    const refused = !served and code == 255 and std.mem.find(u8, err_text, "Host key verification failed") != null;
+    if (!refused) std.debug.print("ssh with a stranger pinned: exit={?d} served={}\nssh stderr:\n{s}\n", .{ code, served, err_text });
+    return refused;
+}
+
+fn opensshLane(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !u8 {
+    try ensureImage(gpa, io, env);
+    const dir = try makeWorkDir(gpa, io);
+    defer gpa.free(dir);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const gen = try inContainer(gpa, io, env, dir,
+        \\ssh-keygen -q -t mldsa44-ed25519 -N '' -C interop-hk -f /w/hk &&
+        \\ssh-keygen -q -t mldsa44-ed25519 -N '' -C interop-uk -f /w/uk &&
+        \\cp /w/uk.pub /w/authorized_keys
+    );
+    defer gpa.free(gen.stdout);
+    defer gpa.free(gen.stderr);
+    if (gen.code != 0) {
+        std.debug.print("ssh-keygen in the container failed: {s}\n", .{gen.stderr});
+        return 1;
+    }
+
+    var bad: u32 = 0;
+    const cases = [_]struct { what: []const u8, ok: bool }{
+        .{ .what = "our client -> sshd (hybrid host key + hybrid user key)", .ok = try clientCase(gpa, io, env, dir, true) },
+        .{ .what = "our client -> sshd with an unauthorized hybrid key (refused)", .ok = try clientCase(gpa, io, env, dir, false) },
+        .{ .what = "ssh -> our server (hybrid host key + hybrid user key)", .ok = try serverCase(gpa, io, env, dir, true) },
+        .{ .what = "ssh -> our server, known_hosts pins another hybrid key (refused)", .ok = try serverCase(gpa, io, env, dir, false) },
+    };
+    for (cases) |c| {
+        std.debug.print("{s}: {s}\n", .{ if (c.ok) "ok  " else "FAIL", c.what });
+        if (!c.ok) bad += 1;
+    }
+    std.debug.print("ssh-mldsa44-ed25519 vs {s} (portable 7eb0ba1cb): {d} of {d} cases disagreed\n", .{ ossh_version, bad, cases.len });
+    return if (bad == 0) 0 else 1;
+}
+
+/// `--capture`: the fixtures in `src/hostkey_vectors.zig`, made by the
+/// pinned `ssh-keygen` and printed as Zig source.
+fn capture(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !void {
+    const dir = try makeWorkDir(gpa, io);
+    defer gpa.free(dir);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    const r = try inContainer(gpa, io, env, dir,
+        \\set -e
+        \\ssh-keygen -q -t mldsa44-ed25519 -N '' -C zig-ssh-kat -f /w/k
+        \\cp /w/k /w/ke && ssh-keygen -q -p -N 'correct horse battery staple' -f /w/ke
+        \\printf 'zig-libs ssh-mldsa44-ed25519 known-answer message\n' > /w/msg
+        \\ssh-keygen -q -Y sign -f /w/k -n zig-ssh-kat /w/msg
+    );
+    defer gpa.free(r.stdout);
+    defer gpa.free(r.stderr);
+    if (r.code != 0) {
+        std.debug.print("capture failed: {s}\n", .{r.stderr});
+        return error.CaptureFailed;
+    }
+    var buf: [16 * 1024]u8 = undefined;
+    var stdout_w = std.Io.File.stdout().writerStreaming(io, &buf);
+    const w = &stdout_w.interface;
+    const files = [_]struct { file: []const u8, name: []const u8 }{
+        .{ .file = "k", .name = "mldsa44_ed25519_key" },
+        .{ .file = "k.pub", .name = "mldsa44_ed25519_pub_line" },
+        .{ .file = "ke", .name = "mldsa44_ed25519_enc_key" },
+        .{ .file = "msg", .name = "mldsa44_ed25519_sshsig_msg" },
+        .{ .file = "msg.sig", .name = "mldsa44_ed25519_sshsig" },
+    };
+    for (files) |f| {
+        const text = try readFile(gpa, io, dir, f.file);
+        defer gpa.free(text);
+        try w.print("pub const {s} =\n", .{f.name});
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\n"), '\n');
+        while (lines.next()) |line| try w.print("    \\\\{s}\n", .{line});
+        try w.writeAll("    ++ \"\\n\";\n");
+    }
+    try w.flush();
 }

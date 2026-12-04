@@ -37,6 +37,12 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 /// frames; this one only has to cover ours above it.
 pub const sign_burn = 16 * 1024;
 
+/// `HostKey.sign` for `ssh-mldsa44-ed25519`: std's ML-DSA-44 expands the
+/// secret key from its seed (s1, s2, t0, the 4x4 matrix A and their NTT
+/// forms, ~60 KiB with the public half) and signs with its masking vectors
+/// on the stack. Measured by `stackprobe_test.zig` (ReleaseFast).
+pub const sign_mldsa_burn = 256 * 1024;
+
 /// `HostKey.fromOpenSSH` and the container parsers: the 16 KiB container and
 /// 24 KiB base64 buffers plus the key derivation dirtied 48.8 KiB (ed25519)
 /// and 52.6 KiB (ecdsa-p256) in ReleaseFast; ecdsa-p521 (the
@@ -44,6 +50,13 @@ pub const sign_burn = 16 * 1024;
 /// 64 KiB). The 24 KiB base64 copy is gone (b64ct decodes from the text); the
 /// size is kept, not re-measured. `rsa.fromOpenSSH` burns its own frames.
 pub const load_burn = 128 * 1024;
+
+/// `HostKey.fromOpenSSH` / `parseMldsa44Ed25519OpenSSH` for
+/// `ssh-mldsa44-ed25519`: re-deriving the pair from its seeds (std's
+/// ML-DSA-44 `newKeyFromSeed` returns the expanded key and public key by
+/// value) dirtied 259.5 KiB in ReleaseFast, probe frames included
+/// (`stackprobe_test.zig`, 2026-12-04; found at `load_burn`).
+pub const load_mldsa_burn = 320 * 1024;
 
 /// The six per-method KEX entry points (`transport.curve25519Kex`, …,
 /// `server.dhGroupKexServer`), one size per method: one size for all would
