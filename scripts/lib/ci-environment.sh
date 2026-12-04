@@ -377,6 +377,28 @@ podman pull -q docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757
 else not_needed pg; fi
 echo "::endgroup::"
 
+echo "::group::interop: ldap (OpenLDAP slapd container)"
+if needs ldap; then
+# Built here, not by tools/interop.zig, for the same reason as pg's pull: the
+# apt download is the slow part. Debian's slapd + ldap-utils from the snapshot
+# of the pinned base image (modules/ldap/tools/slapd.Containerfile); the
+# interop program refuses an image whose `slapd -VV` is another version.
+podman build -q -t localhost/zig-libs-ldap-slapd:13.7-20261027 \
+    -f modules/ldap/tools/slapd.Containerfile modules/ldap/tools >/dev/null 2>&1 \
+    && echo "slapd image: OK" || echo "slapd image: build failed"
+else not_needed ldap; fi
+echo "::endgroup::"
+
+echo "::group::interop: oauthdevice (libpq-oauth container)"
+if needs oauthdevice; then
+# libpq 19.0's built-in device flow: PGDG's libpq-oauth at the version of the
+# pinned postgres image's libpq5 (modules/oauthdevice/tools/libpq-oauth.Containerfile).
+podman build -q -t localhost/zig-libs-libpq-oauth:19.0-2 \
+    -f modules/oauthdevice/tools/libpq-oauth.Containerfile modules/oauthdevice/tools >/dev/null 2>&1 \
+    && echo "libpq-oauth image: OK" || echo "libpq-oauth image: build failed"
+else not_needed oauthdevice; fi
+echo "::endgroup::"
+
 echo "::group::interop: mqtt (mosquitto container + paho)"
 if needs mqtt; then
 # Pulled here, not by `podman run`: tools/interop.zig bounds every podman call,

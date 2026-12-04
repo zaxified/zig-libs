@@ -298,7 +298,7 @@ fn build(comptime S: type, src: *S, a: Allocator, specs: []const FieldSpec, good
         3 => {
             var w: Writer.Allocating = .init(a);
             var closers: std.ArrayList(u8) = .empty;
-            try deepChain(S, src, &w.writer, 17 + src.valueRangeAtMost(u8, 0, 3), &closers, a);
+            try deepChain(S, src, &w.writer, od.max_nesting + src.valueRangeAtMost(u8, 0, 3), &closers, a);
             deep_tail = w.written();
             bad = true;
         },
@@ -324,10 +324,10 @@ fn build(comptime S: type, src: *S, a: Allocator, specs: []const FieldSpec, good
     if (!bad and src.valueRangeAtMost(u8, 0, 9) == 0) {
         var cw: Writer.Allocating = .init(a);
         var closers: std.ArrayList(u8) = .empty;
-        const n = 15 + src.valueRangeAtMost(u8, 0, 1);
+        const n = (od.max_nesting - 2) + src.valueRangeAtMost(u8, 0, 1);
         try deepChain(S, src, &cw.writer, n, &closers, a);
         try fields.append(a, .{ .key = "\"limit\"", .value = cw.written() });
-        at_limit = n == od.max_nesting;
+        at_limit = n == od.max_nesting - 1; // the top-level object is the first level
     }
     // Unknown fields, each key once (a name nearly one of the known ones, or a
     // fresh one), their values of any shape up to the depth limit.
@@ -343,7 +343,7 @@ fn build(comptime S: type, src: *S, a: Allocator, specs: []const FieldSpec, good
         }
         if (taken) continue;
         var vw: Writer.Allocating = .init(a);
-        _ = try genJson(S, src, a, &vw.writer, 16);
+        _ = try genJson(S, src, a, &vw.writer, od.max_nesting - 1);
         try fields.append(a, .{ .key = try strJson(S, src, a, key), .value = vw.written() });
     }
     // The near-names do not repeat each other's decoded text above: their

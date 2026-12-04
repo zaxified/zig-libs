@@ -1,0 +1,352 @@
+case pending-twice-then-token
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 400	application/json	{"error":"authorization_pending"}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 400	application/json	{"error":"authorization_pending"}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 200	application/json	{"access_token":"tok-1","token_type":"Bearer","expires_in":3600}
+prompt Visit {base}/activate and enter the code: ABCD-EFGH
+result token tok-1
+case token-at-once
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 200	application/json	{"access_token":"tok-1","token_type":"Bearer","expires_in":3600}
+prompt Visit {base}/activate and enter the code: ABCD-EFGH
+result token tok-1
+case slow-down
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 400	application/json	{"error":"slow_down"}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 200	application/json	{"access_token":"tok-1","token_type":"Bearer","expires_in":3600}
+prompt Visit {base}/activate and enter the code: ABCD-EFGH
+result token tok-1
+case access-denied-described
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 400	application/json	{"error":"access_denied","error_description":"the user said no"}
+prompt -
+result error could not obtain access token: the user said no (access_denied)
+case access-denied-bare
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 400	application/json	{"error":"access_denied"}
+prompt -
+result error could not obtain access token: (access_denied)
+case expired-token
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 400	application/json	{"error":"authorization_pending"}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 400	application/json	{"error":"expired_token","error_description":"too slow"}
+prompt Visit {base}/activate and enter the code: ABCD-EFGH
+result error could not obtain access token: too slow (expired_token)
+case 401-no-secret
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 401	application/json	{"error":"invalid_client"}
+prompt -
+result error could not obtain access token: provider requires client authentication, and no oauth_client_secret is set (invalid_client)
+case 401-with-secret
+input secret=s3cr:t/&+ x scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=Basic Y2lkLTE6czNjciUzQXQlMkYlMjYlMkIreA== ctype=application/x-www-form-urlencoded body=scope=db+openid
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=Basic Y2lkLTE6czNjciUzQXQlMkYlMjYlMkIreA== ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code
+<- 401	application/json	{"error":"invalid_client"}
+prompt -
+result error could not obtain access token: provider rejected the oauth_client_secret (invalid_client)
+case secret-basic
+input secret=s3cr:t/&+ x scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=Basic Y2lkLTE6czNjciUzQXQlMkYlMjYlMkIreA== ctype=application/x-www-form-urlencoded body=scope=db+openid
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=Basic Y2lkLTE6czNjciUzQXQlMkYlMjYlMkIreA== ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code
+<- 200	application/json	{"access_token":"tok-1","token_type":"Bearer","expires_in":3600}
+prompt Visit {base}/activate and enter the code: ABCD-EFGH
+result token tok-1
+case scope-given
+input secret=- scope=openid email
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=openid+email&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 200	application/json	{"access_token":"tok-1","token_type":"Bearer","expires_in":3600}
+prompt Visit {base}/activate and enter the code: ABCD-EFGH
+result token tok-1
+case issuer-mismatch
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}/other","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device"}
+prompt -
+result error could not parse OpenID discovery document: issuer identifier ({base}/other) does not match oauth_issuer ({base})
+case no-device-endpoint
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token"}
+prompt -
+result error cannot run OAuth device authorization: issuer \"{base}\" does not provide a device authorization endpoint
+case discovery-404
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 404	application/json	{}
+prompt -
+result error could not fetch OpenID discovery document: unexpected response code 404
+case discovery-html
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	text/html	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+prompt -
+result error could not parse OpenID discovery document: unexpected content type: \"text/html\"
+case discovery-no-ctype
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	-	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+prompt -
+result error could not parse OpenID discovery document: no content type was provided
+case discovery-duplicate
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device"}
+prompt -
+result error could not parse OpenID discovery document: field \"issuer\" is duplicated
+case discovery-wrong-type
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":7,"device_authorization_endpoint":"{base}/device"}
+prompt -
+result error could not parse OpenID discovery document: field \"token_endpoint\" must be a string
+case discovery-not-object
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	[1]
+prompt -
+result error could not parse OpenID discovery document: top-level element must be an object
+case discovery-not-json
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":
+prompt -
+result error could not parse OpenID discovery document: The input string ended unexpectedly.
+case grant-types-without-device
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 200	application/json	{"access_token":"tok-1","token_type":"Bearer","expires_in":3600}
+prompt Visit {base}/activate and enter the code: ABCD-EFGH
+result token tok-1
+case device-refused
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 400	application/json	{"error":"invalid_scope","error_description":"no such scope"}
+prompt -
+result error could not obtain device authorization: no such scope (invalid_scope)
+case device-401
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 401	application/json	{"error":"invalid_client"}
+prompt -
+result error could not obtain device authorization: provider requires client authentication, and no oauth_client_secret is set (invalid_client)
+case device-500
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 500	application/json	{}
+prompt -
+result error could not obtain device authorization: unexpected response code 500
+case device-no-user-code
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+prompt -
+result error could not parse device authorization: field \"user_code\" is missing
+case device-verification-url
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"U-1","verification_url":"{base}/act","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 200	application/json	{"access_token":"tok-1","token_type":"Bearer","expires_in":3600}
+prompt Visit {base}/act and enter the code: U-1
+result token tok-1
+case device-no-verification
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"U-1","expires_in":600,"interval":1}
+prompt -
+result error could not parse device authorization: field \"verification_uri\" is missing
+case device-complete-uri
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"U-1","verification_uri":"{base}/act","verification_uri_complete":"{base}/act?c=U-1","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 200	application/json	{"access_token":"tok-1","token_type":"Bearer","expires_in":3600}
+prompt Visit {base}/act and enter the code: U-1
+result token tok-1
+case device-interval-fraction
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"U-1","verification_uri":"{base}/act","expires_in":1.9,"interval":0.4}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 400	application/json	{"error":"authorization_pending"}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 200	application/json	{"access_token":"tok-1","token_type":"Bearer","expires_in":3600}
+prompt Visit {base}/act and enter the code: U-1
+result token tok-1
+case device-interval-string
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"U-1","verification_uri":"{base}/act","expires_in":600,"interval":"1"}
+prompt -
+result error could not parse device authorization: field \"interval\" must be a number
+case device-escapes
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"note":"a\"b\\c\/d\u00e9","device_code":"dc\/1","user_code":"A\u0042C","verification_uri":"{base}\/act","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc%2F1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 200	application/json	{"access_token":"tok-1","token_type":"Bearer","expires_in":3600}
+prompt Visit {base}/act and enter the code: ABC
+result token tok-1
+case token-500
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 500	application/json	{}
+prompt -
+result error could not obtain access token: unexpected response code 500
+case token-no-type
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 200	application/json	{"access_token":"tok-1"}
+prompt -
+result error could not parse access token response: field \"token_type\" is missing
+case token-ctype-charset
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 200	application/json; charset=utf-8	{"access_token":"tok-1","token_type":"Bearer","expires_in":3600}
+prompt Visit {base}/activate and enter the code: ABCD-EFGH
+result token tok-1
+case token-ctype-case
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 200	Application/JSON	{"access_token":"tok-1","token_type":"Bearer","expires_in":3600}
+prompt Visit {base}/activate and enter the code: ABCD-EFGH
+result token tok-1
+case token-ctype-jsonp
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 200	application/jsonp	{"access_token":"tok-1","token_type":"Bearer","expires_in":3600}
+prompt -
+result error could not parse access token response: unexpected content type: \"application/jsonp\"
+case token-nested-16
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 200	application/json	{"x":[[[[[[[[[[[[[[[]]]]]]]]]]]]]]],"access_token":"tok-deep","token_type":"Bearer"}
+prompt Visit {base}/activate and enter the code: ABCD-EFGH
+result token tok-deep
+case token-nested-17
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 200	application/json	{"x":[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]],"access_token":"tok-deep","token_type":"Bearer"}
+prompt -
+result error could not parse access token response: JSON is too deeply nested
+case token-error-unknown
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 400	application/json	{"error":"invalid_grant","error_uri":"{base}/e"}
+prompt -
+result error could not obtain access token: (invalid_grant)
+case token-error-not-json
+input secret=- scope=db openid
+GET /.well-known/openid-configuration auth=- ctype=- body=
+<- 200	application/json	{"issuer":"{base}","token_endpoint":"{base}/token","device_authorization_endpoint":"{base}/device","grant_types_supported":["authorization_code","urn:ietf:params:oauth:grant-type:device_code"]}
+POST /device auth=- ctype=application/x-www-form-urlencoded body=scope=db+openid&client_id=cid-1
+<- 200	application/json	{"device_code":"dc-1","user_code":"ABCD-EFGH","verification_uri":"{base}/activate","expires_in":600,"interval":1}
+POST /token auth=- ctype=application/x-www-form-urlencoded body=device_code=dc-1&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid-1
+<- 400	application/json	oops
+prompt -
+result error could not parse token error response: Token \"oops\" is invalid.

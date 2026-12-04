@@ -32,7 +32,9 @@ pub const meta = .{
 
 /// The largest answer read from any endpoint (libpq's MAX_OAUTH_RESPONSE_SIZE).
 pub const max_response = 256 * 1024;
-/// The deepest nesting a JSON answer may have (MAX_OAUTH_NESTING_LEVEL).
+/// The deepest nesting a JSON answer may have, its top-level object counted
+/// as the first level (libpq's MAX_OAUTH_NESTING_LEVEL): a field's value
+/// may hold `max_nesting - 1` levels of containers.
 pub const max_nesting = 16;
 /// The polling interval when the server names none (RFC 8628 §3.2).
 pub const default_interval_s = 5;
@@ -153,7 +155,7 @@ pub fn token(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic)
     }, d, "could not parse OpenID discovery document");
     const issuer = provider.get("issuer").?.string;
     if (!std.mem.eql(u8, issuer, opts.issuer)) {
-        d.set("issuer identifier ({s}) does not match oauth_issuer ({s})", .{ issuer, opts.issuer });
+        d.set("could not parse OpenID discovery document: issuer identifier ({s}) does not match oauth_issuer ({s})", .{ issuer, opts.issuer });
         return error.IssuerMismatch;
     }
     const device_ep = (provider.get("device_authorization_endpoint") orelse {
@@ -487,7 +489,9 @@ fn checkContentType(ct: ?[]const u8, d: *Diagnostic, ctx: []const u8) Error!void
     return error.UnexpectedContentType;
 }
 
-/// Skips one value, nested at most `max_nesting` deep.
+/// Skips one field's value. The top-level object is the first level, so the
+/// value may open `max_nesting - 1` levels (libpq counts the same way; the
+/// libpq differential found the off-by-one, 2026-12-04).
 fn skipValue(sc: *std.json.Scanner, d: *Diagnostic, ctx: []const u8) Error!void {
     var depth: usize = 0;
     while (true) {
@@ -499,7 +503,7 @@ fn skipValue(sc: *std.json.Scanner, d: *Diagnostic, ctx: []const u8) Error!void 
         switch (t) {
             .object_begin, .array_begin => {
                 depth += 1;
-                if (depth > max_nesting) {
+                if (depth + 1 > max_nesting) {
                     d.set("{s}: JSON is too deeply nested", .{ctx});
                     return error.InvalidResponse;
                 }
@@ -549,4 +553,5 @@ test "clampCeil and clampFloor: libpq's interval and expires_in bounds" {
 test {
     _ = @import("flow_test.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("libpq_replay_test.zig");
 }

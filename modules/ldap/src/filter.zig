@@ -9,7 +9,10 @@
 //! filter. Departures from the letter of the grammar, all on the tolerant
 //! side and encoding to the same meaning: an empty `any` piece (`a**b`) is
 //! skipped, and raw bytes >= 0x80 are passed through unvalidated (the caller
-//! supplies UTF-8; `\XX` escapes can produce any byte).
+//! supplies UTF-8; `\XX` escapes can produce any byte). An attribute
+//! description must be RFC 4512 §2.5's (`descr` or `numericoid`, then
+//! `;options`), a matching rule an `oid`; a numericoid's numbers may have
+//! leading zeros, as libldap allows.
 //!
 //! Encoding is single pass over the text with a size pre-pass per composite
 //! (`and`, `or`, `not`), so the work is O(length × nesting depth) and the
@@ -103,6 +106,38 @@ fn item(w: ?*Writer, s: []const u8, i: *usize, depth: usize) Err!usize {
 
 fn isAttrChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '-' or c == '.' or c == ';';
+}
+
+/// RFC 4512 §1.4 `oid`: a `descr` (ALPHA *(ALPHA / DIGIT / "-")) or a
+/// `numericoid` (numbers joined by single dots; leading zeros tolerated, as
+/// libldap tolerates them).
+fn isOid(a: []const u8) bool {
+    if (a.len == 0) return false;
+    if (std.ascii.isAlphabetic(a[0])) {
+        for (a[1..]) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
+        return true;
+    }
+    var dot = true; // at the start, or just after a dot: a digit must follow
+    for (a) |c| {
+        if (std.ascii.isDigit(c)) {
+            dot = false;
+        } else if (c == '.' and !dot) {
+            dot = true;
+        } else return false;
+    }
+    return !dot;
+}
+
+/// RFC 4512 §2.5 `attributedescription`: an `oid`, then `*( ";" option )`
+/// with `option = 1*keychar` (ALPHA / DIGIT / "-").
+fn isAttrDesc(a: []const u8) bool {
+    var it = std.mem.splitScalar(u8, a, ';');
+    if (!isOid(it.first())) return false;
+    while (it.next()) |opt| {
+        if (opt.len == 0) return false;
+        for (opt) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
+    }
+    return true;
 }
 
 fn hexVal(c: u8) ?u8 {
@@ -200,7 +235,7 @@ fn simple(w: ?*Writer, s: []const u8, i: *usize) Err!usize {
         },
         else => return error.InvalidFilter,
     }
-    if (attr.len == 0) return error.InvalidFilter;
+    if (!isAttrDesc(attr)) return error.InvalidFilter;
     var vend = vstart;
     while (vend < s.len and s[vend] != ')') vend += 1;
     if (vend >= s.len) return error.InvalidFilter;
@@ -288,6 +323,8 @@ fn extensible(w: ?*Writer, s: []const u8, i: *usize, attr: []const u8, colon: us
         j = k;
     }
     if (attr.len == 0 and !have_rule) return error.InvalidFilter;
+    if (attr.len != 0 and !isAttrDesc(attr)) return error.InvalidFilter;
+    if (have_rule and !isOid(rule)) return error.InvalidFilter;
     var vend = j;
     while (vend < s.len and s[vend] != ')') vend += 1;
     if (vend >= s.len) return error.InvalidFilter;

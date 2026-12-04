@@ -74,3 +74,7 @@ scripts/modtest oauthdevice
 Provenance: original work of the zig-libs authors (MIT). The behaviour follows
 RFC 8628, RFC 6749, OpenID Connect Discovery 1.0 and libpq's `libpq-oauth`
 (PostgreSQL License), read as a reference only; no code was copied.
+`tools/interop.zig` runs libpq 19.0's own flow (PGDG's `libpq-oauth` package,
+in a container; nothing of it is distributed) against a stand-in provider, and
+`src/testdata/libpq_flows.txt` keeps what it observed: the requests, the
+provider's answers, the prompt and the outcome of each case.

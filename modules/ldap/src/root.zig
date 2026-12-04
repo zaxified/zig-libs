@@ -234,4 +234,5 @@ fn handleUnsolicited(msg: wire.Message) Error!void {
 test {
     _ = @import("tests.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("slapd_replay_test.zig");
 }

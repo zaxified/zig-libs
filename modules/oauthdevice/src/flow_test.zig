@@ -248,7 +248,7 @@ test "a Diagnostic used before is cleared; a message longer than its buffer is c
     const long_issuer = "https://" ++ @as([600]u8, @splat('i'));
     try testing.expectError(error.IssuerMismatch, run(&.{.{ .method = .get, .url = disc_url, .body = discovery_ok }}, .{ .issuer = long_issuer }, y.out()));
     try testing.expectEqual(@as(usize, 512), y.d.message().len);
-    try testing.expectStringStartsWith(y.d.message(), "issuer identifier (https://issuer.example) does not match oauth_issuer (https://iii");
+    try testing.expectStringStartsWith(y.d.message(), "could not parse OpenID discovery document: issuer identifier (https://issuer.example) does not match oauth_issuer (https://iii");
 }
 
 test "a client secret goes as HTTP Basic of the form-encoded id and secret, and client_id leaves the body" {
@@ -410,8 +410,8 @@ test "the provider's refusal: its description and code; a 401 without one names 
 
 test "discovery: the issuer must match exactly, the endpoints must be HTTPS, a device endpoint must exist" {
     const cases = [_]struct { disc: []const u8, issuer: []const u8 = iss, allow_http: bool = false, err: od.Error, msg: []const u8 }{
-        .{ .disc = discovery_ok, .issuer = "HTTPS://ISSUER.EXAMPLE", .err = error.IssuerMismatch, .msg = "issuer identifier (https://issuer.example) does not match oauth_issuer (HTTPS://ISSUER.EXAMPLE)" },
-        .{ .disc = discovery_ok, .issuer = "https://issuer.example/", .err = error.IssuerMismatch, .msg = "issuer identifier (https://issuer.example) does not match oauth_issuer (https://issuer.example/)" },
+        .{ .disc = discovery_ok, .issuer = "HTTPS://ISSUER.EXAMPLE", .err = error.IssuerMismatch, .msg = "could not parse OpenID discovery document: issuer identifier (https://issuer.example) does not match oauth_issuer (HTTPS://ISSUER.EXAMPLE)" },
+        .{ .disc = discovery_ok, .issuer = "https://issuer.example/", .err = error.IssuerMismatch, .msg = "could not parse OpenID discovery document: issuer identifier (https://issuer.example) does not match oauth_issuer (https://issuer.example/)" },
         .{ .disc = "{\"issuer\":\"https://issuer.example\",\"token_endpoint\":\"https://issuer.example/token\"}", .err = error.NoDeviceEndpoint, .msg = "cannot run OAuth device authorization: issuer \"https://issuer.example\" does not provide a device authorization endpoint" },
         .{ .disc = "{\"issuer\":\"https://issuer.example\",\"token_endpoint\":\"https://issuer.example/token\",\"device_authorization_endpoint\":\"http://issuer.example/device\"}", .err = error.InsecureEndpoint, .msg = "cannot run OAuth device authorization: device authorization endpoint \"http://issuer.example/device\" must use HTTPS" },
         .{ .disc = "{\"issuer\":\"https://issuer.example\",\"token_endpoint\":\"http://issuer.example/token\",\"device_authorization_endpoint\":\"HTTPS://issuer.example/device\"}", .err = error.InsecureEndpoint, .msg = "cannot run OAuth device authorization: token endpoint \"http://issuer.example/token\" must use HTTPS" },
@@ -455,6 +455,9 @@ test "answers: status, content type, size, and JSON as libpq reads it" {
         .{ .body = "{\"issuer\":\"a\",\"token_endpoint\":\"b\"}{}", .err = error.InvalidResponse, .msg = p ++ "the response is not JSON" },
         .{ .body = "{\"issuer\":\"a\",\"token_endpoint\":\"b\",\"x\":[1,", .err = error.InvalidResponse, .msg = p ++ "the response is not JSON" },
         .{ .body = "{\"issuer\":\"a\",\"token_endpoint\":\"b\",\"deep\":" ++ @as([17]u8, @splat('[')) ++ @as([17]u8, @splat(']')) ++ "}", .err = error.InvalidResponse, .msg = p ++ "JSON is too deeply nested" },
+        // The top-level object is the first of the 16 levels: a value opening
+        // 16 more is one too many (libpq differential, 2026-12-04).
+        .{ .body = "{\"issuer\":\"a\",\"token_endpoint\":\"b\",\"deep\":" ++ @as([16]u8, @splat('[')) ++ @as([16]u8, @splat(']')) ++ "}", .err = error.InvalidResponse, .msg = p ++ "JSON is too deeply nested" },
     };
     for (cases) |cs| {
         var x: Ctx = .{};
@@ -487,10 +490,11 @@ test "answers: status, content type, size, and JSON as libpq reads it" {
         defer e.deinit();
         try testing.expectError(error.IssuerMismatch, run(&.{.{ .method = .get, .url = disc_url, .body = body }}, .{}, e.out()));
     }
-    // Sixteen deep is still read.
+    // Sixteen levels, the top-level object counted, are still read: a
+    // value of 15 (libpq's MAX_OAUTH_NESTING_LEVEL, checked live 2026-12-04).
     var x: Ctx = .{};
     defer x.deinit();
-    try testing.expectError(error.IssuerMismatch, run(&.{.{ .method = .get, .url = disc_url, .body = "{\"issuer\":\"a\",\"token_endpoint\":\"b\",\"deep\":" ++ @as([16]u8, @splat('[')) ++ @as([16]u8, @splat(']')) ++ "}" }}, .{}, x.out()));
+    try testing.expectError(error.IssuerMismatch, run(&.{.{ .method = .get, .url = disc_url, .body = "{\"issuer\":\"a\",\"token_endpoint\":\"b\",\"deep\":" ++ @as([15]u8, @splat('[')) ++ @as([15]u8, @splat(']')) ++ "}" }}, .{}, x.out()));
 }
 
 test "an answer past 256 KiB is refused" {

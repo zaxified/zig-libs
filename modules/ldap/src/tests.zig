@@ -412,6 +412,29 @@ test "filter: refusals" {
     try expectBadFilter("(cn:1.2:=a*b)");
 }
 
+test "filter: attribute descriptions and rules are RFC 4512's (found by the libldap differential, 2026-12-04)" {
+    // libldap refused `(.5.4.4=…)` and this module sent it.
+    try expectBadFilter("(.5.4.4=x)"); // numericoid starting with a dot
+    try expectBadFilter("(2.5.=x)"); // ... ending with one
+    try expectBadFilter("(2..5=x)"); // empty number
+    try expectBadFilter("(2.5a=x)"); // a letter in a numericoid
+    try expectBadFilter("(-cn=x)"); // descr starts with a letter
+    try expectBadFilter("(c.n=x)"); // no dot in a descr
+    try expectBadFilter("(cn;=x)"); // empty option
+    try expectBadFilter("(cn;lang-en;=x)");
+    try expectBadFilter("(cn;lang.en=x)"); // option: keychars only
+    try expectBadFilter("(;x=y)");
+    try expectBadFilter("(.5:=x)"); // in an extensible match too
+    try expectBadFilter("(cn:1..2:=x)"); // a rule is an oid
+    try expectBadFilter("(cn:a;b:=x)"); // ... with no options
+    try expectBadFilter("(cn:-x:=x)");
+    // Valid ones still encode.
+    try expectFilter("(2.5.4.3=x)", "a3 0c 04 07 32 2e 35 2e 34 2e 33 04 01 78");
+    try expectFilter("(02.05=x)", "a3 0a 04 05 30 32 2e 30 35 04 01 78"); // leading zeros, as libldap
+    try expectFilter("(cn;lang-en;x-1=*)", "87 0e 63 6e 3b 6c 61 6e 67 2d 65 6e 3b 78 2d 31");
+    try expectFilter("(cn-2:caseExactMatch:=x)", "a9 19 81 0e 63 61 73 65 45 78 61 63 74 4d 61 74 63 68 82 04 63 6e 2d 32 83 01 78");
+}
+
 test "filter: nesting limit" {
     const n = ldap.max_filter_depth;
     var buf: [1024]u8 = undefined;
