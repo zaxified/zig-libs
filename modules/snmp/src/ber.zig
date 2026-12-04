@@ -16,6 +16,10 @@
 //! trivial: children are emitted first, then wrapped (`wrap`).
 
 const std = @import("std");
+const asn1ber = @import("asn1ber");
+
+/// Any definite length form, at most four length octets, low-number tags.
+const rules: asn1ber.Rules = .{ .policy = .ber_definite, .max_length_octets = 4 };
 const oid_mod = @import("oid.zig");
 
 pub const Oid = oid_mod.Oid;
@@ -102,33 +106,16 @@ pub const Decoder = struct {
 
     /// Read the next TLV whatever its tag.
     pub fn any(d: *Decoder) DecodeError!Tlv {
-        var i = d.pos;
-        if (i >= d.data.len) return error.Truncated;
-        const t = d.data[i];
-        if (t & 0x1f == 0x1f) return error.InvalidTag;
-        i += 1;
-
-        if (i >= d.data.len) return error.Truncated;
-        const l0 = d.data[i];
-        i += 1;
-        var content_len: usize = undefined;
-        if (l0 < 0x80) {
-            content_len = l0;
-        } else if (l0 == 0x80) {
-            return error.InvalidLength; // indefinite form
-        } else {
-            const n: usize = l0 & 0x7f;
-            if (n > 4) return error.LengthOverflow;
-            if (n > d.data.len - i) return error.Truncated;
-            var v: u32 = 0;
-            for (d.data[i..][0..n]) |b| v = (v << 8) | b;
-            i += n;
-            content_len = v;
-        }
-        if (content_len > d.data.len - i) return error.Truncated;
-        const content = d.data[i..][0..content_len];
-        d.pos = i + content_len;
-        return .{ .tag = t, .content = content };
+        // `asn1ber` checks in wire order, so each input keeps its error.
+        const e = asn1ber.readTlv(rules, d.data[@min(d.pos, d.data.len)..]) catch |err| return switch (err) {
+            error.Truncated, error.Overrun => error.Truncated,
+            error.HighTagNumber => error.InvalidTag,
+            error.LengthTooLong => error.LengthOverflow,
+            // The last five are `.ber`/`.der`-only and cannot occur here.
+            error.IndefiniteLength, error.NonMinimalLength, error.InvalidTag, error.IndefinitePrimitive, error.MissingEoc, error.TooDeep => error.InvalidLength,
+        };
+        d.pos += e.raw.len;
+        return .{ .tag = e.identifier(), .content = e.content };
     }
 
     /// Read the next TLV and require its tag; returns the content octets.
@@ -314,14 +301,8 @@ pub const Encoder = struct {
 
     /// Definite-length octets: short form below 128, else minimal long form.
     pub fn prependLength(e: *Encoder, content_len: usize) EncodeError!void {
-        if (content_len < 0x80) return e.prependByte(@intCast(content_len));
-        var n: u8 = 0;
-        var x = content_len;
-        while (x > 0) : (x >>= 8) {
-            try e.prependByte(@truncate(x));
-            n += 1;
-        }
-        try e.prependByte(0x80 | n);
+        const l: asn1ber.LengthBytes = .init(content_len);
+        return e.prependBytes(l.slice());
     }
 
     /// Length octets, then the tag byte (call after the content is in).
@@ -650,6 +631,17 @@ test "malformed TLVs are typed errors, never panics" {
 
     d = Decoder.init(&.{ 0x04, 0x01, 0x41 });
     try testing.expectError(error.UnexpectedTag, d.expect(tag.integer));
+
+    // Error order: the tag is judged before a missing length octet, the
+    // length width before missing length octets, the reserved 0xff is a width.
+    d = Decoder.init(&.{0x1f});
+    try testing.expectError(error.InvalidTag, d.any());
+    d = Decoder.init(&.{ 0x02, 0x85 });
+    try testing.expectError(error.LengthOverflow, d.any());
+    d = Decoder.init(&.{ 0x30, 0xff, 0x00 });
+    try testing.expectError(error.LengthOverflow, d.any());
+    // A refused element leaves the cursor where it was.
+    try testing.expectEqual(@as(usize, 0), d.pos);
 }
 
 test "full varbind SEQUENCE golden KAT" {
