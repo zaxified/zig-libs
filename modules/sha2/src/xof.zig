@@ -191,3 +191,12 @@ test "lengths: 0 and 65535 bytes; run-time form equals the comptime form" {
     expandMessageXofInto(Shake256, 224, &rt, &.{"m"}, "D");
     try testing.expectEqualSlices(u8, &big, &rt);
 }
+
+test "oversizeDstLength is ceil(2k/8) for k that is not a multiple of 4 too" {
+    // The instantiated levels (128, 224) are multiples of 4, where the `+ 7` rounding is
+    // invisible; 127 and 129 are not.
+    try testing.expectEqual(@as(usize, 32), oversizeDstLength(128));
+    try testing.expectEqual(@as(usize, 32), oversizeDstLength(127));
+    try testing.expectEqual(@as(usize, 33), oversizeDstLength(129));
+    try testing.expectEqual(@as(usize, 56), oversizeDstLength(224));
+}
