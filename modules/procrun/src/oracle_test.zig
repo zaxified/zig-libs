@@ -293,13 +293,26 @@ fn countZombieChildren(io: std.Io, gpa: std.mem.Allocator) !usize {
     defer dir.close(io);
     const me = std.os.linux.getpid();
     var n: usize = 0;
+    // At least our own /proc/<pid>/stat must read: a counter that read nothing
+    // would report 0 zombies forever.
+    var read_any = false;
     var it = dir.iterate();
     while (try it.next(io)) |e| {
         _ = std.fmt.parseInt(u32, e.name, 10) catch continue;
-        const path = try std.fmt.allocPrint(gpa, "/proc/{s}/stat", .{e.name});
+        // Raw read, not `readFileAlloc`: a procfs file reports size 0 and
+        // `readFileAlloc` returns an empty buffer for it (Zig 0.17.1), which made
+        // every entry `continue` and this count always 0.
+        const path = try std.fmt.allocPrintSentinel(gpa, "/proc/{s}/stat", .{e.name}, 0);
         defer gpa.free(path);
-        const stat = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(4096)) catch continue;
-        defer gpa.free(stat);
+        const opened = std.os.linux.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (std.os.linux.errno(opened) != .SUCCESS) continue;
+        const fd: i32 = @intCast(opened);
+        defer _ = std.os.linux.close(fd);
+        var stat_buf: [4096]u8 = undefined;
+        const got = std.os.linux.read(fd, &stat_buf, stat_buf.len);
+        if (std.os.linux.errno(got) != .SUCCESS or got == 0) continue;
+        const stat = stat_buf[0..got];
+        read_any = true;
         // "pid (comm) S ppid ...": comm may contain anything, so cut at the LAST ')'.
         const close = std.mem.lastIndexOfScalar(u8, stat, ')') orelse continue;
         var f = std.mem.tokenizeScalar(u8, stat[close + 1 ..], ' ');
@@ -307,6 +320,7 @@ fn countZombieChildren(io: std.Io, gpa: std.mem.Allocator) !usize {
         const ppid = std.fmt.parseInt(i32, f.next() orelse continue, 10) catch continue;
         if (ppid == me and state[0] == 'Z') n += 1;
     }
+    if (!read_any) return error.ProcStatUnreadable;
     return n;
 }
 
