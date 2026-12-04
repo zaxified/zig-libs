@@ -377,7 +377,8 @@ fn Sweep(comptime sc: []const Step, comptime ids: []const u64, comptime policy: 
                 error.Crashed => return .{ .completed = 0, .crashed = true },
                 else => std.debug.panic("workload open failed with {t}, not a crash", .{e}),
             };
-            defer c.close();
+            var closed = false;
+            defer if (!closed) c.close();
             for (sc, 0..) |step, i| {
                 const before = sim.ops_seen;
                 const result: anyerror!void = switch (step) {
@@ -396,7 +397,11 @@ fn Sweep(comptime sc: []const Step, comptime ids: []const u64, comptime policy: 
                 };
                 if (per_step) |ps| ps[i] = sim.ops_seen - before;
             }
-            return .{ .completed = sc.len, .crashed = false };
+            // The clean close syncs and writes the `TAIL` mark: side effects a
+            // crash can land in, with every step acknowledged.
+            c.close();
+            closed = true;
+            return .{ .completed = sc.len, .crashed = sim.crashed };
         }
 
         fn runLog(sim: *SimStorage, per_step: ?*[sc.len]usize) Outcome {
@@ -404,7 +409,8 @@ fn Sweep(comptime sc: []const Step, comptime ids: []const u64, comptime policy: 
                 error.Crashed => return .{ .completed = 0, .crashed = true },
                 else => std.debug.panic("workload open failed with {t}, not a crash", .{e}),
             };
-            defer log.close();
+            var closed = false;
+            defer if (!closed) log.close();
             for (sc, 0..) |step, i| {
                 const before = sim.ops_seen;
                 const result: anyerror!void = switch (step) {
@@ -423,7 +429,9 @@ fn Sweep(comptime sc: []const Step, comptime ids: []const u64, comptime policy: 
                 };
                 if (per_step) |ps| ps[i] = sim.ops_seen - before;
             }
-            return .{ .completed = sc.len, .crashed = false };
+            log.close();
+            closed = true;
+            return .{ .completed = sc.len, .crashed = sim.crashed };
         }
 
         /// What a recovered log holds, read through its public API only. Also checks
