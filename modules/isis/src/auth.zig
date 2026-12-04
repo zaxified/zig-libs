@@ -441,8 +441,5 @@ fn declassified(verdict: bool) bool {
 /// Constant-time equality of two byte strings whose LENGTHS are public.
 fn ctEql(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
-    var d: u8 = 0;
-    for (a, b) |x, y| d |= x ^ y;
-    const vd: *volatile u8 = &d;
-    return vd.* == 0;
+    return std.crypto.timing_safe.compare(u8, a, b, .big) == .eq;
 }

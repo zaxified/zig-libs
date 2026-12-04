@@ -768,9 +768,7 @@ fn verifySignature(alg: SigAlg, key: VerifyKey, signed_info_canon: []const u8, s
 /// the comparison branch-free once lengths match).
 fn constantTimeEql(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
-    var diff: u8 = 0;
-    for (a, b) |x, y| diff |= x ^ y;
-    return diff == 0;
+    return std.crypto.timing_safe.compare(u8, a, b, .big) == .eq;
 }
 
 fn isDs(el: *const xml.Element, local: []const u8) bool {
