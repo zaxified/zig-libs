@@ -8,6 +8,7 @@
 #
 modules/aaa-gate/src/root.zig	5
 modules/acme/src/jws.zig	1
+modules/acme/src/x509.zig	1
 modules/aeadframe/src/channel.zig	1
 modules/aesccm/src/root.zig	1
 modules/aesgcm/src/root.zig	2

@@ -2009,8 +2009,8 @@ iec62351	ReleaseFast	mac	1	0	ff413992e4aa0c2f	760ede68c6c5b472
 # 2026-11-21 — opcua Aes128_Sha256_RsaOaep / Aes256_Sha256_RsaPss: ChannelKeys gained `encrypting_key_len`, so the
 # kdf harness prints one more octet (output pin moved; counts unchanged). The chunk harness marks that public
 # length defined after tainting the keys (it chooses AES-128 or AES-256); chunk stays 14.
-opcua	ReleaseFast	kdf	1	0	19e1a1c0ec210142	17ce49d4d1054236
-opcua	ReleaseFast	chunk	1	14	19e1a1c0ec210142	17e08703a66ffe0f
+opcua	ReleaseFast	kdf	1	0	c082acfb9370fed0	17ce49d4d1054236
+opcua	ReleaseFast	chunk	1	14	c082acfb9370fed0	17e08703a66ffe0f
 # sha2 (2026-10-10) — hash: the message tainted through hash/update/peek for
 # SHA-224/256/384/512 at 0..1000 bytes; hmac: std Hmac over sha2.Sha256/512
 # with key + message tainted. Both 0.
@@ -2193,10 +2193,10 @@ tlsresume	ReleaseFast	early	1	0	537f44d125a792ad	042b8c43588c7881
 # the body's first line for '\n' and ':' (1 each per read; base64 holds neither, so each compare
 # is false on every key character and the outcome is the layout's); p256's comb (1). Witness 4
 # (the harness's printHex), unattributed 0. Nothing branches on a key byte's value.
-acme	ReleaseFast	pem	1	44	5338dfdbd665eb9f	e3f3e71bec825dd7
-acme	ReleaseFast	pem384	1	45	5338dfdbd665eb9f	5eb84a3bc4959381
-acme	ReleaseFast	pkcs8	1	45	5338dfdbd665eb9f	b26448f1c577ca4e
-acme	ReleaseFast	anykey	1	15	5338dfdbd665eb9f	7dff1d27c302259e
+acme	ReleaseFast	pem	1	44	d8dfc0803c41c537	e3f3e71bec825dd7
+acme	ReleaseFast	pem384	1	45	d8dfc0803c41c537	5eb84a3bc4959381
+acme	ReleaseFast	pkcs8	1	45	d8dfc0803c41c537	b26448f1c577ca4e
+acme	ReleaseFast	anykey	1	15	d8dfc0803c41c537	7dff1d27c302259e
 # jwt (2026-10-13) — every secret the module holds: HMAC secrets (HS256/384/512,
 # sign and verify), ES256 (p256 module), ES384 (std), ES512 (p521 module), EdDSA
 # (std Ed25519; only the 32-byte seed is tainted) and RSA (RS256 + PS256 through
@@ -2544,7 +2544,7 @@ dnp3	ReleaseFast	keys	1	121	7f24eea64435e887	d2337903af778cbe	cpu=x86_64 control
 # public after the verdict and declassified in the -fvalgrind build, which this
 # trap build compiles out. Native (AES-NI) trap is 0.
 dnp3	ReleaseFast	keys5	1	121	7f24eea64435e887	d56cf320bfeb21d5	cpu=x86_64 control=4 trap=61
-opcua	ReleaseFast	chunk	1	134	19e1a1c0ec210142	17e08703a66ffe0f	cpu=x86_64 control=2 trap=34
+opcua	ReleaseFast	chunk	1	134	c082acfb9370fed0	17e08703a66ffe0f	cpu=x86_64 control=2 trap=34
 snmp	ReleaseFast	aes	1	312	f7b2d59406205574	07f7c9867f83b17e	cpu=x86_64 control=12 trap=12
 aes192	ReleaseFast	enc	1	128	690d1e5119f9b83a	0c5f76d6ab016242	cpu=x86_64
 aes192	ReleaseFast	dec	1	304	690d1e5119f9b83a	68602ef849690825	cpu=x86_64
@@ -2646,10 +2646,10 @@ paillier	ReleaseFast	keygen	1	<=270	2d29f0c59fea5bf3	61a35e2d95a376cf	cpu=x86_64
 # involved. On native the same table load is attributed to addAffineVt (-2), because the asm field
 # mul is inlined there.
 voprf	ReleaseFast	p384-server	1	32	ebb70cdbaf06f4ea	5ed6c2e0c382fda2	cpu=x86_64
-acme	ReleaseFast	pem	1	43	5338dfdbd665eb9f	e3f3e71bec825dd7	cpu=x86_64
-acme	ReleaseFast	pem384	1	44	5338dfdbd665eb9f	5eb84a3bc4959381	cpu=x86_64
-acme	ReleaseFast	pkcs8	1	46	5338dfdbd665eb9f	b26448f1c577ca4e	cpu=x86_64
-acme	ReleaseFast	anykey	1	16	5338dfdbd665eb9f	7dff1d27c302259e	cpu=x86_64
+acme	ReleaseFast	pem	1	43	d8dfc0803c41c537	e3f3e71bec825dd7	cpu=x86_64
+acme	ReleaseFast	pem384	1	44	d8dfc0803c41c537	5eb84a3bc4959381	cpu=x86_64
+acme	ReleaseFast	pkcs8	1	46	d8dfc0803c41c537	b26448f1c577ca4e	cpu=x86_64
+acme	ReleaseFast	anykey	1	16	d8dfc0803c41c537	7dff1d27c302259e	cpu=x86_64
 webhooksig	ReleaseFast	sign	1	61	99ebf741d5c4c50b	854ae236c5fea038	cpu=x86_64
 #
 # falcon -- the OPEN fpr question (SPEC Threat model: 112 of 133 native contexts in fpr.zig), larger
