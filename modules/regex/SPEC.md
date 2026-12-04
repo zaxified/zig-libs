@@ -107,13 +107,13 @@ cached); a search that reports positions or groups runs a backtracker or a Pike 
   same ranges as an earlier one in the pattern points at those (`\p{L}` is ~700 ranges). `(?i)` folds each
   class member *before* its own negation and the class's `^` after that (Go's order:
   `(?i)\W` excludes U+017F and U+212A, which fold into `\w`).
-- **Case folding is Unicode's simple folding as orbits** (`casefold.zig`, Unicode 18.0,
-  generated from the UCD by `tools/ucd_unicode`): 392 runs, each mapping a code point to its orbit successor by a constant
+- **Case folding is Unicode's simple folding as orbits** (`unitext.ucd_orbits`, Unicode 18.0,
+  generated from the UCD by unitext's `tools/ucd_gen/ranges_gen.py`): 392 runs, each mapping a code point to its orbit successor by a constant
   delta or as alternating upper/lower pairs. A class folds run by run — the successors of a range
   are ranges — taken `max_orbit - 1` (3) times, so even `(?i)[\x{0}-\x{10FFFF}]` costs a few
   hundred ranges and compiles at comptime; a literal walks its orbit directly.
-- **Unicode classes** (`unicode_tables.zig`, Unicode 18.0, generated from the UCD by
-  `tools/ucd_unicode` by Rust's `regex-syntax` rules — the same generator run on UCD 16.0 gives
+- **Unicode classes** (`unitext.ucd_ranges`, Unicode 18.0, generated from the UCD by
+  unitext's `tools/ucd_gen/ranges_gen.py` by Rust's `regex-syntax` rules — the same generator run on UCD 16.0 gives
   that crate's tables byte for byte, checked on the interop lane): every class the Rust grammar
   names (categories, scripts, script extensions, binary properties, age, break properties) as
   LEB128-varint ranges (94 KB); the Go grammar accepts the names Go lists
@@ -284,7 +284,7 @@ cached); a search that reports positions or groups runs a backtracker or a Pike 
   A bytes-mode `Regex` reads byte by byte through a window of the last and next four bytes
   (`BytesReader`: what `bytesBefore` and the sequence decoder look at), so the same engines
   serve a slice and a reader.
-- **Unicode tables** (`unicode_tables.zig`, 94 KB, every property the Rust grammar names) are built in
+- **Unicode tables** (`unitext.ucd_ranges`, 94 KB, every property the Rust grammar names) are built in
   whole by default. `-Dregex-unicode=go` (or `-Dprofile=small`) builds in only the tables Go's `regexp` lists plus the Perl
   classes and the few the engine looks up itself (`\w \s \d`, `l`, `n`, `nd`, `alphabetic`), compacted at
   compile time (`reduced_tables`, a fraction of the size); a Rust-grammar property that is then missing
@@ -342,7 +342,7 @@ Run with `scripts/modtest regex`; the interop lane re-takes the oracles with `zi
   `Longest()`), through a slice and through a one-byte-per-read reader; ReplaceAll / Literal / Func, Split,
   FindAllSubmatch and LiteralPrefix; QuoteMeta of every ASCII byte; every Unicode class name. `src/rust_oracle_test.zig`
   does the same for Rust `regex` (`src/rust_vectors.zig`, `tools/rust_regex_oracle`): the Rust grammar, bytes mode,
-  `RegexSet`, `shortestMatch`. Pinned divergences: see *Anchoring*. `tools/ucd_unicode` regenerates the Unicode tables and
+  `RegexSet`, `shortestMatch`. Pinned divergences: see *Anchoring*. unitext's `tools/ucd_gen/ranges_gen.py` regenerates the Unicode tables and
   `tools/rust_unicode` holds its rules to Rust's `regex-syntax`.
 - **Unit and robustness tests** (`src/root.zig`, `src/syntax.zig`, `src/teddy.zig`): per-feature tests and a
   deterministic robustness driver (random patterns x inputs with invalid UTF-8: compile or refuse, the entry points agree,
@@ -440,7 +440,7 @@ Consumer build options (CONVENTIONS §4.2), after Rust `regex-syntax`'s `unicode
 
 Open items.
 
-- *BOUNCED (waits-external):* **The next Unicode version** — `tools/ucd_unicode/fetch.sh <v>` and `gen.py --ucd data/<v> -out src`; re-run the Go replay
+- *BOUNCED (waits-external):* **The next Unicode version** — unitext's `tools/ucd_gen/fetch.sh <v>` and `ranges_gen.py --ucd data/<v> -out src`; re-run the Go replay
   (its UNICODE_VERSION count moves) and check new binary properties or property values against regex-syntax once it carries
   that version.
 
@@ -458,7 +458,7 @@ box over ~280 crafted syntax cases, every Unicode class name with the code point
 `FindStringSubmatchIndex` and `FindAllStringIndex` — again after `Longest()` — plus, for 460
 patterns, `ReplaceAllString` (31 templates), `ReplaceAllLiteralString`, `ReplaceAllStringFunc`,
 `Split`, `FindAllStringSubmatchIndex` and `LiteralPrefix`, and `QuoteMeta` of every ASCII byte.
-`tools/ucd_unicode` builds the Unicode tables from the UCD 18.0; its rules are held to Rust's
+unitext's `ranges_gen.py` builds the Unicode tables from the UCD 18.0; its rules are held to Rust's
 `regex-syntax` (run as a black box by `tools/rust_unicode`) on UCD 16.0, byte for byte. `src/go_oracle_test.zig` requires every answer, through a slice and through
 a one-byte-per-read reader; the listed divergences are counted and pinned — GO_DEFECT (46: the
 multi-word script names Go refuses), LITERAL_PREFIX (5: ours extends Go's), CAPACITY (1: past

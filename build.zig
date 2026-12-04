@@ -278,7 +278,7 @@ pub const module_list = [_]Module{
     .{ .name = "trie", .libs = &.{"storage"}, .test_deps = &.{"testkit"} },
     .{ .name = "sort", .libs = &.{"storage"}, .test_deps = &.{"testkit"} },
     .{ .name = "fuzzysearch", .libs = &.{"storage"}, .deps = &.{"trie"}, .test_deps = &.{"testkit"} },
-    .{ .name = "regex", .libs = &.{ "format", "web" }, .test_deps = &.{"testkit"} },
+    .{ .name = "regex", .libs = &.{ "format", "web" }, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} }, // unitext: the generated UCD tables (ucd_ranges, ucd_orbits), one set for both modules
     .{ .name = "geoindex", .libs = &.{"storage"}, .test_deps = &.{"testkit"} },
     .{ .name = "readthrough", .libs = &.{"net"}, .deps = &.{"ramcache"} },
     .{ .name = "timelock_envelope", .libs = &.{"crypto"}, .deps = &.{ "tlock", "hqc", "chachapoly", "entropy" }, .test_deps = &.{"testkit"} },

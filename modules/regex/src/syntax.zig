@@ -11,8 +11,11 @@
 //! never a truncated program.
 
 const std = @import("std");
-const casefold = @import("casefold.zig");
-const full_tables = @import("unicode_tables.zig");
+// The UCD tables are `unitext`'s (one generated set for the collection); only
+// the two namespaces below are referenced, so nothing else of unitext is built in.
+const unitext = @import("unitext");
+const casefold = unitext.ucd_orbits;
+const full_tables = unitext.ucd_ranges;
 const zl_options = @import("zl_options");
 
 /// `-Dregex-unicode=go` (also `-Dprofile=small`): build in only the tables Go's `regexp` names plus
@@ -807,7 +810,7 @@ pub fn BuilderOf(comptime cap: Capacity) type {
         /// loosely (Unicode TR18: ASCII case ignored, spaces, `_` and `-`
         /// dropped — what Go 1.25+ documents): a name Go lists (`Any`,
         /// `ASCII`, `Assigned`, the general categories and their aliases, the
-        /// scripts), with its class from `unicode_tables.zig` (Unicode 18.0).
+        /// scripts), with its class from `unitext.ucd_ranges` (Unicode 18.0).
         fn addUnicodeClass(b: *Self, name: []const u8) Error!void {
             var buf: [max_class_name]u8 = undefined;
             const key = looseName(name, &buf) orelse return error.InvalidUnicodeClass;
@@ -949,7 +952,7 @@ pub fn BuilderOf(comptime cap: Capacity) type {
         }
 
         /// Add the case variants of `ranges[start..]`: every code point of each
-        /// one's simple case-folding orbit (`casefold.zig`, Unicode's
+        /// one's simple case-folding orbit (`unitext.ucd_orbits`, Unicode's
         /// CaseFolding.txt as Go walks it), so `(?i)é` takes `É` and `(?i)k`
         /// takes U+212A KELVIN SIGN. An orbit has at most `max_orbit` members, so
         /// taking the successors of what was added `max_orbit - 1` times reaches
@@ -2123,7 +2126,7 @@ fn looseName(name: []const u8, buf: *[max_class_name]u8) ?[]const u8 {
 }
 
 /// Whether `cp` is in the Unicode class of key `key` (one of
-/// `unicode_tables.names`) — a walk over its stored ranges.
+/// `ucd_ranges.names`) — a walk over its stored ranges.
 pub fn unicodeClassContains(comptime key: []const u8, cp: u21) bool {
     return inTable(comptime findName(key).?, cp);
 }

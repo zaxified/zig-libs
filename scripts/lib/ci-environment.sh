@@ -684,14 +684,14 @@ if needs dtls; then
 bash modules/dtls/tools/mbedtls.sh >/dev/null 2>&1 \
     && echo "mbedtls 3.6.7 (dtls peer): OK" || echo "mbedtls 3.6.7 (dtls peer): build failed"
 else not_needed dtls; fi
-# regex compares its generator against UCD 16.0.0 (regex-syntax 0.8.11's version, the
-# rules check) and 18.0.0 (the tables' version) text files
-# (gitignored, fetched from unicode.org).
+# regex's Unicode tables are unitext's (ranges_gen.py): compare the generator against UCD
+# 16.0.0 (regex-syntax 0.8.11's version, the rules check) and 18.0.0 (the tables' version)
+# text files (gitignored, fetched from unicode.org by unitext's fetch.sh).
 if needs regex; then
 for ucd in 16.0.0 18.0.0; do
-    [[ -e "modules/regex/tools/ucd_unicode/data/$ucd/UnicodeData.txt" ]] \
-        || bash modules/regex/tools/ucd_unicode/fetch.sh "$ucd" >/dev/null 2>&1
-    [[ -e "modules/regex/tools/ucd_unicode/data/$ucd/UnicodeData.txt" ]] \
+    [[ -e "modules/unitext/tools/ucd_gen/data/$ucd/UnicodeData.txt" ]] \
+        || bash modules/unitext/tools/ucd_gen/fetch.sh "$ucd" >/dev/null 2>&1
+    [[ -e "modules/unitext/tools/ucd_gen/data/$ucd/UnicodeData.txt" ]] \
         && echo "UCD $ucd: OK" || echo "UCD $ucd: fetch failed"
 done
 else not_needed regex; fi

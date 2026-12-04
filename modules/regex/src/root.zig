@@ -40,7 +40,7 @@ pub const meta = .{
     // A compiled Regex is immutable; matching uses caller/stack scratch.
     .concurrency = .reentrant,
     .model_after = "Go regexp / RE2 (syntax and leftmost-first semantics)",
-    .deps = .{},
+    .deps = .{"unitext"}, // unitext: the generated UCD tables (ucd_ranges, ucd_orbits); nothing else of it is built in
 };
 
 pub const Error = syntax.Error;

@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the generated Unicode tables (`unicode_tables.zig`, `casefold.zig`) and their generator moved to `unitext` (`ucd_ranges`, `ucd_orbits`, `tools/ucd_gen/ranges_gen.py`): one UCD table set for both modules. New dependency `unitext`; the class and fold code is untouched. `tools/sizeprobe.zig` at ReleaseSmall (`-Dprofile=default`): 443,880 B before and after, byte-identical binary (unreferenced tables of `unitext` are not built in).
+
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** delta mutation run over the bytes-mode and large-program work (220/273, 53 eq); tests in `src/mutation_delta_test.zig` and `src/root.zig`. Test only.
 - **2026-11-24** — **Performance:** a program with 33 to 64 distinct literal prefixes keeps its Teddy prefilter (`teddy.max_pats` 32 to 64, the `Teddy` struct ~800 B): 40 six-byte words, each with its own first two bytes, over 1 MiB of noise took 47-93 ms (the prefixes were cut shorter and then dropped, leaving a first-byte scan) and now 0.12 ms. Programs of up to 32 prefixes are unchanged. Same matches; the prefilter only skips positions where no match can start.
 - **2026-11-24** — **Performance:** in ReleaseSafe a compile is about 35 % faster (`compile` + `isMatch` of `INV-([0-9]+)-([0-9]+)`: 2642 ns to 1718 ns; ReleaseFast unchanged): the literal-prefix walk's 16 KiB `undefined` work stack, which safety builds fill byte by byte on every call, is sized by the program (129 / 513 / 2049 / 8193 entries).
