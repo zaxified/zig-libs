@@ -1,19 +1,35 @@
 // SPDX-License-Identifier: MIT
 
-//! dtls.prf12 — the TLS 1.2 key derivation DTLS 1.2 (RFC 6347 §4.1.2) uses
-//! unchanged: the RFC 5246 §5 PRF (`P_SHA256` / `P_SHA384`), the master
-//! secret (RFC 5246 §8.1) and its extended form (RFC 7627 §4), the key block
-//! (RFC 5246 §6.3), the Finished `verify_data` (RFC 5246 §7.4.9) and the
-//! RFC 5705 §4 exporter.
+//! tls13.prf12 — the TLS 1.2 key derivation shared by the collection's
+//! TLS 1.2 code paths (`dtls`'s DTLS 1.2, RFC 6347 §4.1.2, and `tlsclient`'s
+//! TLS 1.2 exporter): the RFC 5246 §5 PRF (`P_SHA256` / `P_SHA384`), the
+//! master secret (RFC 5246 §8.1) and its extended form (RFC 7627 §4), the key
+//! block (RFC 5246 §6.3), the Finished `verify_data` (RFC 5246 §7.4.9) and
+//! the RFC 5705 §4 exporter. Every P_hash temporary (the chain value A(i)
+//! and each output block) is wiped on return, which std's
+//! `std.crypto.tls.hmacExpandLabel` does not do.
 //!
-//! The PRF hash is the cipher suite's: SHA-256 for every suite here except
-//! the `_SHA384` ones (RFC 5288 §3, RFC 5289 §3.2). Every function takes it
-//! as a runtime `HashAlg` and dispatches to a comptime-typed body.
+//! The PRF hash is the cipher suite's: SHA-256 for every suite except the
+//! `_SHA384` ones (RFC 5288 §3, RFC 5289 §3.2). Every function takes it as a
+//! runtime `HashAlg` and dispatches to a comptime-typed body. Moved from
+//! `dtls/src/prf12.zig` 2026-12-04 (its earlier history is that file's).
 
 const std = @import("std");
-const suitehash = @import("suitehash.zig");
 
-pub const HashAlg = suitehash.HashAlg;
+/// The hash of a TLS 1.2 PRF or a TLS 1.3 / DTLS 1.3 cipher suite. `dtls`'s
+/// `suitehash.HashAlg` is this type.
+pub const HashAlg = enum {
+    sha256,
+    sha384,
+
+    /// `Hash.length` (RFC 8446 §7.1).
+    pub fn len(self: HashAlg) usize {
+        return switch (self) {
+            .sha256 => 32,
+            .sha384 => 48,
+        };
+    }
+};
 
 /// RFC 5246 §8.1: the master secret is always 48 bytes.
 pub const master_secret_len = 48;
@@ -22,7 +38,10 @@ pub const master_secret_len = 48;
 pub const verify_data_len = 12;
 
 fn HmacOf(comptime alg: HashAlg) type {
-    return std.crypto.auth.hmac.Hmac(suitehash.Types(alg).Hash);
+    return switch (alg) {
+        .sha256 => std.crypto.auth.hmac.sha2.HmacSha256,
+        .sha384 => std.crypto.auth.hmac.sha2.HmacSha384,
+    };
 }
 
 fn pHashT(comptime alg: HashAlg, secret: []const u8, seed: []const []const u8, out: []u8) void {

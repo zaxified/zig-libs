@@ -355,6 +355,20 @@ fix in the handshake record read: an alert under the handshake key
 is `TlsAlert` (std: `TlsUnexpectedMessage`), marked the same way.
 `keygen.zig`'s std copy (`deterministicSecret`) is pinned by its differential
 tests against the new std; re-copy it if those go red.
+
+**Shared TLS 1.3 core (2026-12-04).** The TLS 1.3 key schedule (early, handshake and master
+secrets, traffic secrets, finished keys, traffic keys and IVs, KeyUpdate, the exporter and
+resumption master secrets, the RFC 8446 §7.5 exporter), the Finished MAC and its check, the
+CertificateVerify signed content of both sides and the HelloRetryRequest `message_hash` rewrite
+run on `tls13` (`keyschedule.tls13`, `certverify.buildSignedContent`, `transcript`), the
+TLS 1.2 RFC 5705 exporter on `tls13.prf12` — the code `tlsserver` and `dtls` use. On a re-copy,
+point std's `hkdfExpandLabel` / `tls.hmac` calls there again. Kept apart, on purpose: the running
+transcript stays the plain std hash (`transcript_hash.update` over whole wrapped messages; it is
+shared by TLS 1.2 and the SHA-512 suite, which `tls13.transcript.Transcript`'s framed `append`
+does not fit); the TLS 1.2 handshake's master secret, key block and Finished stay std's
+`hmacExpandLabel` (comptime lengths, inside `Client.init`'s stack burn, which wipes what it leaves);
+the test-side servers in `stackprobe_test.zig`, `fuzz_test.zig` and `ctgrind_harness.zig` keep
+std's `hkdfExpandLabel` as the independent oracle.
 ## Key shares
 
 std's ClientHello shape (`std_groups`, still reachable through the options and

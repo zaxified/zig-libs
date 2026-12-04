@@ -21,7 +21,7 @@ const sp = @import("testkit").stackprobe;
 const conn13 = @import("Connection.zig");
 const c12 = @import("Connection12.zig");
 const record = @import("record.zig");
-const prf12 = @import("prf12.zig");
+const prf12 = @import("tls13").prf12;
 const cert_kat = @import("certauth_kat_vectors.zig");
 const tlsresume = @import("tlsresume");
 

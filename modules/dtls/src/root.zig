@@ -396,7 +396,9 @@ pub const CipherSuite12 = connection.CipherSuite12;
 pub const suite12 = @import("suite12.zig");
 pub const messages12 = @import("messages12.zig");
 pub const record12 = @import("record12.zig");
-pub const prf12 = @import("prf12.zig");
+/// The TLS 1.2 PRF and its derivations — `tls13.prf12` (moved there
+/// 2026-12-04 so `tlsclient` shares it); re-exported under the old name.
+pub const prf12 = @import("tls13").prf12;
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:

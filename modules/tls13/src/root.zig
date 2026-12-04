@@ -49,6 +49,12 @@ pub const kex = @import("kex.zig");
 /// truncation and the HelloRetryRequest message_hash rewrite.
 pub const transcript = @import("transcript.zig");
 
+/// The TLS 1.2 key derivation (RFC 5246 §5 PRF, master secret, extended
+/// master secret, key block, Finished, RFC 5705 exporter), P_hash
+/// temporaries wiped — shared by `dtls`'s DTLS 1.2 and `tlsclient`'s TLS 1.2
+/// exporter.
+pub const prf12 = @import("prf12.zig");
+
 /// `certverify`'s known-answer vectors (fixture keys, fixed transcript
 /// hashes, the signed content and signatures) — exported because `dtls`'s
 /// tests sign and frame with them too.
@@ -59,6 +65,7 @@ test {
     _ = certverify;
     _ = kex;
     _ = transcript;
+    _ = prf12;
     _ = @import("fuzz_test.zig");
     _ = @import("stackprobe_test.zig");
     _ = @import("kex_nist_hybrid_kat.zig");
