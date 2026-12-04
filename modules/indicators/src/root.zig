@@ -66,6 +66,8 @@ const extra_util_ = @import("extra_util.zig");
 const extra_stats_ = @import("extra_stats.zig");
 const extra_ma_ = @import("extra_ma.zig");
 const extra_osc_ = @import("extra_osc.zig");
+const catalog_ = @import("catalog.zig");
+const validate_ = @import("validate.zig");
 // END extra imports
 const mom_comp2 = @import("mom_comp2.zig");
 const mom_comp = @import("mom_comp.zig");
@@ -76,7 +78,7 @@ const mom_simple = @import("mom_simple.zig");
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "Technical-analysis indicators (TA-Lib parity): moving averages (SMA to T3, KAMA, HMA, ALMA), MACD, RSI, Bollinger / Keltner / Donchian bands, ATR, stochastic, SAR, Supertrend, Ichimoku, rolling max/min/sum, plus 50 volume, volatility, price-transform, statistic and math-operator functions (OBV, VWAP, CMF, KVO, BBW, LINEARREG, MEDIAN, ...), the Hilbert-transform cycle indicators with MAMA (HT_DCPERIOD, HT_SINE, HT_TRENDLINE, ...), three Swiss-Army-Knife filters, the 15 math transforms (SIN, LN, SQRT, ...), 57 momentum functions (ADX, AROON, ROC, CCI, MFI, TRIX, APO / PPO, KST, KDJ, STOCHRSI, ...) and the 61 candlestick patterns (CDLDOJI, CDLENGULFING, CDLHIKKAKE, ... with TA-Lib's candle settings as a per-call parameter); all 237 of TA-Lib 0.8.3's functions.",
+    .doc = "Technical-analysis indicators (TA-Lib parity): moving averages (SMA to T3, KAMA, HMA, ALMA), MACD, RSI, Bollinger / Keltner / Donchian bands, ATR, stochastic, SAR, Supertrend, Ichimoku, rolling max/min/sum, plus 50 volume, volatility, price-transform, statistic and math-operator functions (OBV, VWAP, CMF, KVO, BBW, LINEARREG, MEDIAN, ...), the Hilbert-transform cycle indicators with MAMA (HT_DCPERIOD, HT_SINE, HT_TRENDLINE, ...), three Swiss-Army-Knife filters, the 15 math transforms (SIN, LN, SQRT, ...), 57 momentum functions (ADX, AROON, ROC, CCI, MFI, TRIX, APO / PPO, KST, KDJ, STOCHRSI, ...) and the 61 candlestick patterns (CDLDOJI, CDLENGULFING, CDLHIKKAKE, ... with TA-Lib's candle settings as a per-call parameter); all 237 of TA-Lib 0.8.3's functions, 36 more from the competitor survey (ZSCORE, SKEW, HILO, CHANDELIER, RVGI, CROSSOVER, ...), a function table (`catalog`), stream `reset()` and an opt-in strict input layer (`validate`).",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
@@ -932,6 +934,11 @@ pub const PvrStream = extra_osc_.PvrStream;
 pub const pdistLookback = extra_osc_.pdistLookback;
 pub const pdist = extra_osc_.pdist;
 pub const PdistStream = extra_osc_.PdistStream;
+
+/// The function table (names, groups, inputs, outputs, parameters with defaults) and the lookback by name: see catalog.zig.
+pub const catalog = catalog_;
+/// The optional strict layer: refuse NaN / infinite input and impossible bars instead of propagating them: see validate.zig.
+pub const validate = validate_;
 // END extra exports
 
 test {
@@ -968,6 +975,8 @@ test {
     _ = extra_ma_;
     _ = extra_osc_;
     _ = @import("xkit.zig");
+    _ = catalog_;
+    _ = validate_;
     // END extra tests
     _ = mom_comp2;
     _ = mom_comp;
