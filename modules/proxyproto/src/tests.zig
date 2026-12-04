@@ -102,6 +102,9 @@ test "v1: malformed forms" {
         "PROXY TCP4 1.2.3.4 5.6.7.8 65536 2\r\n",
         "PROXY TCP4 1.2.3.4 5.6.7.8 01 2\r\n", // leading zero
         "PROXY TCP4 1.2.3.4 5.6.7.8 -1 2\r\n",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 1 65536\r\n", // the destination port is checked as the source port is
+        "PROXY TCP4 1.2.3.4 5.6.7.8 1 02\r\n",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 1 +2\r\n",
         "PROXY TCP4 1.2.3.4 5.6.7.8 1 \r\n",
         "PROXY TCP4 256.2.3.4 5.6.7.8 1 2\r\n",
         "PROXY TCP4 ::1 ::1 1 2\r\n", // wrong family
