@@ -2193,10 +2193,10 @@ tlsresume	ReleaseFast	early	1	0	537f44d125a792ad	042b8c43588c7881
 # the body's first line for '\n' and ':' (1 each per read; base64 holds neither, so each compare
 # is false on every key character and the outcome is the layout's); p256's comb (1). Witness 4
 # (the harness's printHex), unattributed 0. Nothing branches on a key byte's value.
-acme	ReleaseFast	pem	1	44	d8dfc0803c41c537	e3f3e71bec825dd7
-acme	ReleaseFast	pem384	1	45	d8dfc0803c41c537	5eb84a3bc4959381
-acme	ReleaseFast	pkcs8	1	45	d8dfc0803c41c537	b26448f1c577ca4e
-acme	ReleaseFast	anykey	1	15	d8dfc0803c41c537	7dff1d27c302259e
+acme	ReleaseFast	pem	1	44	efd12fa927101d2b	e3f3e71bec825dd7
+acme	ReleaseFast	pem384	1	45	efd12fa927101d2b	5eb84a3bc4959381
+acme	ReleaseFast	pkcs8	1	45	efd12fa927101d2b	b26448f1c577ca4e
+acme	ReleaseFast	anykey	1	15	efd12fa927101d2b	7dff1d27c302259e
 # jwt (2026-10-13) — every secret the module holds: HMAC secrets (HS256/384/512,
 # sign and verify), ES256 (p256 module), ES384 (std), ES512 (p521 module), EdDSA
 # (std Ed25519; only the 32-byte seed is tainted) and RSA (RS256 + PS256 through
@@ -2646,10 +2646,10 @@ paillier	ReleaseFast	keygen	1	<=270	2d29f0c59fea5bf3	61a35e2d95a376cf	cpu=x86_64
 # involved. On native the same table load is attributed to addAffineVt (-2), because the asm field
 # mul is inlined there.
 voprf	ReleaseFast	p384-server	1	32	ebb70cdbaf06f4ea	5ed6c2e0c382fda2	cpu=x86_64
-acme	ReleaseFast	pem	1	43	d8dfc0803c41c537	e3f3e71bec825dd7	cpu=x86_64
-acme	ReleaseFast	pem384	1	44	d8dfc0803c41c537	5eb84a3bc4959381	cpu=x86_64
-acme	ReleaseFast	pkcs8	1	46	d8dfc0803c41c537	b26448f1c577ca4e	cpu=x86_64
-acme	ReleaseFast	anykey	1	16	d8dfc0803c41c537	7dff1d27c302259e	cpu=x86_64
+acme	ReleaseFast	pem	1	43	efd12fa927101d2b	e3f3e71bec825dd7	cpu=x86_64
+acme	ReleaseFast	pem384	1	44	efd12fa927101d2b	5eb84a3bc4959381	cpu=x86_64
+acme	ReleaseFast	pkcs8	1	46	efd12fa927101d2b	b26448f1c577ca4e	cpu=x86_64
+acme	ReleaseFast	anykey	1	16	efd12fa927101d2b	7dff1d27c302259e	cpu=x86_64
 webhooksig	ReleaseFast	sign	1	61	99ebf741d5c4c50b	854ae236c5fea038	cpu=x86_64
 #
 # falcon -- the OPEN fpr question (SPEC Threat model: 112 of 133 native contexts in fpr.zig), larger
@@ -2695,7 +2695,7 @@ hashdigest	ReleaseFast	blake2b	1	0	0e1e86fe2e2d2033	374fd3c007d2890b
 # add contexts (scram 1, md5 2).
 # 2026-12-02 — digest only (SASLprep, PLUS, P2.7/P2.8): re-measured, 0 in-file (witness only).
 pg	ReleaseFast	scram	1	0	0c35b28286ba6799	6d23ac5df42b182f
-pg	ReleaseFast	md5	1	0	a52f191ac72a08f4	b8e85b22920de75e
+pg	ReleaseFast	md5	1	0	8911457fef269cb5	b8e85b22920de75e
 
 # sasl (2026-12-03) — client: SCRAM-SHA-1/256/512 with the password tainted
 # (PBKDF2, the keys, the proof declassified where it goes on the wire, the
