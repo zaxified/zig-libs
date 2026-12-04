@@ -8071,6 +8071,8 @@ test "ML-DSA certificate key: obtain mints it, the CSR is ML-DSA-65, the key PEM
     defer std.crypto.secureZero(u8, std.mem.asBytes(&back));
     try x509.mlDsaPrivateKeyFromPem(&back, cert.key_pem);
     try testing.expectEqual(x509.MlDsa.ml_dsa_65, back.set);
+    // The seed is drawn from the entropy source, not left at the zero the pair is initialised with.
+    try testing.expect(!std.mem.eql(u8, &back.seed, &@as([32]u8, @splat(0))));
 }
 
 test "ML-DSA certificate key: cert_rsa_bits is consulted for RS256 only" {
