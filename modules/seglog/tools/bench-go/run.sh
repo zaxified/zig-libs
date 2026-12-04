@@ -8,6 +8,9 @@
 # The Zig side is `zig build bench-seglog -- <scenario> <dir> ...` (always
 # ReleaseFast, built on the first call and cached after); needs go and the
 # module cache `go.mod`/`go.sum` pin (GOPROXY=off, as the other go_bench tools).
+# Summarise with ratios.sh (worst seglog/tidwall time ratio = the card's
+# `ref` figure; `open` is after a CLEAN close: seglog's `TAIL` mark, tidwall's
+# plain reopen):  run.sh 5 | tee out.tsv | bench-go/ratios.sh
 # Scratch goes to .zig-cache/seglog-bench (a real disk; never tmpfs).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -35,5 +38,7 @@ for r in $(seq "$rounds"); do
     one "$impl" read 4096 100000
     one "$impl" open 155 1000000
     one "$impl" open 4096 100000
+    # seglog and tidwall only: wlog has no read by position.
+    if [ "$impl" != wlog ]; then one "$impl" seek 155 1000000; fi
   done
 done
