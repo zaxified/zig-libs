@@ -1624,3 +1624,17 @@ test "serverconn loopback: our client's session, direct-tcpip, streamlocal and r
     try testing.expectEqualStrings("/tmp/fwd.sock", client.unix_path[0..client.unix_path_len]);
     try testing.expectEqualStrings("backunix-back", app.back.items);
 }
+
+test "serverconn: answering a request sent without want_reply puts nothing on the wire" {
+    var h = harness();
+    defer h.deinit();
+    const a = h.arena.allocator();
+    try h.init(&.{
+        try msg(a, &.{ ty(.SSH_MSG_GLOBAL_REQUEST), .{ .s = "keepalive@openssh.com" }, .{ .b = 0 } }),
+    }, .{});
+    const req = (try h.conn.next()).global_request;
+    try testing.expect(!req.want_reply);
+    const before = (try h.sent()).len;
+    try req.reply(true, "");
+    try testing.expectEqual(before, (try h.sent()).len);
+}

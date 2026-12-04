@@ -6532,3 +6532,28 @@ test "signerAlgorithms: rsa takes rsa-sha2-512 over -256 when server-sig-algs li
     try t.expectEqualStrings("rsa-sha2-512-cert-v01@openssh.com", a.request);
     try t.expectEqualStrings("rsa-sha2-512", a.sign);
 }
+
+test "serveUserauth REJECT: gssapi-with-mic without the Kerberos V5 OID is refused before any GSS exchange" {
+    var started: bool = false;
+    const G = struct {
+        fn start(ctx: ?*anyopaque, _: std.mem.Allocator) gssapi.Error!gssapi.ServerContext {
+            const flag: *bool = @ptrCast(@alignCast(ctx.?));
+            flag.* = true;
+            return error.GssFailed;
+        }
+        fn allow(_: ?*anyopaque, _: *const AuthRequest, _: []const u8) Decision {
+            return .accepted;
+        }
+    };
+    var tail_buf: [64]u8 = undefined;
+    var tw: std.Io.Writer = .fixed(&tail_buf);
+    try tw.writeAll(&.{ 0, 0, 0, 1 });
+    try messages.writeString(&tw, &.{ 0x06, 0x03, 0x2b, 0x06, 0x01 }); // not Kerberos
+    var wire: [512]u8 = undefined;
+    var payload: [256]u8 = undefined;
+    const framed = try frameAuthRequest(&wire, &payload, "gssapi-with-mic", tw.buffered());
+    var why: AuthFailure = .no_acceptable_method;
+    _ = runServeUserauth(framed, .{ .gssapi = .{ .ctx = &started, .start = G.start, .allow_login = G.allow }, .failure = &why }) catch {};
+    try std.testing.expectEqual(AuthFailure.gssapi_refused, why);
+    try std.testing.expect(!started);
+}

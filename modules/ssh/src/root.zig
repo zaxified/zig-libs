@@ -76,7 +76,7 @@ pub const gssapi = @import("gssapi.zig");
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "SSH-2.0 (RFC 4253) **client + server** — KEX incl. ML-KEM-768 hybrid, rekeying + strict KEX, userauth (publickey/password/keyboard-interactive), multiplexed channels (exec/subsystem/shell/pty/env/signal) and client TCP/IP forwarding; vs OpenSSH-validated. **Linux-only**",
+    .doc = "SSH-2.0 (RFC 4253) **client + server** — KEX incl. ML-KEM-768 hybrid, rekeying + strict KEX, userauth (publickey/password/keyboard-interactive/hostbased/gssapi-with-mic, certificates, ssh-agent), multiplexed channels (exec/subsystem/shell/pty/env/signal), TCP/IP and Unix-socket forwarding, a Go-shaped server API, legacy algorithms as opt-ins; vs OpenSSH- and Go-validated. **Linux-only**",
     // The catalog's Platform cell. Prose, because it carries nuance the
     // `platform` enum below cannot -- "any (packer: linux)", "amd64 asm +
     // portable fallback". Rendered by `gen-catalog` alongside `doc`.

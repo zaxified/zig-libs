@@ -4145,7 +4145,10 @@ test "the RFC 8308 indicators are never negotiable" {
     }
     var offered: [offered_kex_len][]const u8 = undefined;
     const as_client = offeredKexAlgorithms(&offered, &kex_algorithms, .client, .initial);
-    try t.expectEqual(offered_kex_len, as_client.len);
+    try t.expectEqual(kex_algorithms.len + 2, as_client.len);
+    // The ceiling (legacy opt-ins included) still fits with both indicators.
+    var offered_all: [offered_kex_len][]const u8 = undefined;
+    try t.expectEqual(offered_kex_len, offeredKexAlgorithms(&offered_all, &supported_kex_algorithms, .client, .initial).len);
     try t.expectEqualStrings(ext_info_c, as_client[as_client.len - 2]);
     try t.expectEqualStrings(kex_strict_c, as_client[as_client.len - 1]);
     try t.expectEqualStrings(kex_algorithms[0], as_client[0]);

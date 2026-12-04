@@ -4295,3 +4295,40 @@ test "server channels: with no subsystem_names any subsystem name is served" {
     _ = serveWith(.{ .subsystem = fuzz_label.handler(), .stdin_mode = .ignore }, &.{ open, sw.buffered() }, &sink) catch {};
     try t.expectEqual(@as(usize, 1), try countPackets(sink.buffered(), @backingInt(messages.MessageType.SSH_MSG_CHANNEL_SUCCESS), null, t.allocator));
 }
+
+test "Connection REJECT: forwarded-streamlocal only while a streamlocal forward is held, and a path within max_socket_path_len" {
+    const t = std.testing;
+    const S = struct {
+        fn open(buf: []u8, path_len: usize) ![]const u8 {
+            var w: std.Io.Writer = .fixed(buf);
+            try w.writeByte(@backingInt(messages.MessageType.SSH_MSG_CHANNEL_OPEN));
+            try messages.writeString(&w, "forwarded-streamlocal@openssh.com");
+            try w.writeAll(&[_]u8{ 0, 0, 0, 7, 0, 0, 4, 0, 0, 0, 4, 0 });
+            var p: [max_socket_path_len + 1]u8 = @splat('s');
+            p[0] = '/';
+            try messages.writeString(&w, p[0..path_len]);
+            try messages.writeString(&w, ""); // reserved
+            return w.buffered();
+        }
+    };
+    var b: [512]u8 = undefined;
+    // No forward held: refused, nothing queued.
+    {
+        var cc: CannedConn = .{};
+        var conn = try cc.init(&.{try S.open(&b, 12)});
+        defer conn.deinit();
+        conn.remote_forwards = 1; // a TCP forward does not admit a Unix one
+        _ = try conn.pumpFor(null);
+        try t.expectEqual(@as(usize, 0), conn.forwarded.items.len);
+    }
+    // Held, path at the limit: accepted; one byte over: refused.
+    inline for (.{ .{ max_socket_path_len, 1 }, .{ max_socket_path_len + 1, 0 } }) |c| {
+        var cc: CannedConn = .{};
+        var conn = try cc.init(&.{try S.open(&b, c[0])});
+        defer conn.deinit();
+        conn.streamlocal_forwards = 1;
+        _ = try conn.pumpFor(null);
+        try t.expectEqual(@as(usize, c[1]), conn.forwarded.items.len);
+        if (c[1] == 1) conn.forwarded.items[0].deinit();
+    }
+}
