@@ -463,6 +463,7 @@ pub const module_list = [_]Module{
     .{ .name = "p256", .libs = &.{ "crypto", "web" }, .test_deps = &.{"testkit"} },
     .{ .name = "ripemd160", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
     .{ .name = "b64ct", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
+    .{ .name = "asn1ber", .libs = &.{ "format", "crypto", "net" }, .test_deps = &.{"testkit"} }, // X.690 BER/DER TLV headers under a strictness policy; shared by keycodec, ldap, snmp, iec62351, iec61850, rsa
     .{ .name = "keycodec", .libs = &.{ "crypto", "web" }, .deps = &.{ "b64ct", "aescbc", "aes192", "des" }, .test_deps = &.{ "testkit", "p521", "mlkem" } }, // PKCS#8/SEC1/PKCS#1/SPKI + PEM, type-agnostic
     .{ .name = "sha2", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
     .{ .name = "bech32", .libs = &.{"crypto"}, .deps = &.{"ripemd160"}, .test_deps = &.{"testkit"} },
