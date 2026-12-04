@@ -244,8 +244,54 @@ pub fn kcLookback(p: KcParams) Error!usize {
     try KcCore.validate(p);
     return KcCore.lookback(p);
 }
+/// The core steps until both the EMA and the ATR are bare recurrences, then one fused loop with their state in locals.
 pub fn kc(comptime T: type, high: []const T, low: []const T, close: []const T, upper: []T, middle: []T, lower: []T, p: KcParams) Error!usize {
-    return hist.batch(T, KcCore, .{ high, low, close }, .{ upper, middle, lower }, p, &.{});
+    if (p.nan == .skip) return hist.batch(T, KcCore, .{ high, low, close }, .{ upper, middle, lower }, p, &.{});
+    core.checkFloat(T);
+    try core.checkLen(high.len, &.{ low.len, close.len, upper.len, middle.len, lower.len });
+    var c = try KcCore.init(p);
+    const n = high.len;
+    const nan = std.math.nan(T);
+    var i: usize = 0;
+    while (i < n and !(c.ema.steady() and c.atr.steady())) : (i += 1) {
+        const x = Bar(f64){ .high = high[i], .low = low[i], .close = close[i] };
+        if (c.step({}, x)) |r| {
+            upper[i] = core.to(T, r.upper);
+            middle[i] = core.to(T, r.middle);
+            lower[i] = core.to(T, r.lower);
+        } else {
+            upper[i] = nan;
+            middle[i] = nan;
+            lower[i] = nan;
+        }
+    }
+    const eb = c.ema.beta;
+    const ek = c.ema.k;
+    const ab = c.atr.beta;
+    const aa = c.atr.alpha;
+    const dev = c.dev;
+    var em = c.ema.prev;
+    var at = c.atr.prev;
+    var cy = c.atr.tr.prev_close;
+    while (i < n) : (i += 1) {
+        const h: f64 = high[i];
+        const l: f64 = low[i];
+        const cl: f64 = close[i];
+        const tp = (h + l + cl) / 3.0;
+        em = @mulAdd(f64, eb, em, ek * tp);
+        var greatest = h - l;
+        const v2 = @abs(cy - h);
+        if (v2 > greatest) greatest = v2;
+        const v3 = @abs(cy - l);
+        if (v3 > greatest) greatest = v3;
+        cy = cl;
+        at = @mulAdd(f64, ab, at, aa * greatest);
+        const t = at * dev;
+        upper[i] = core.to(T, em + t);
+        middle[i] = core.to(T, em);
+        lower[i] = core.to(T, em - t);
+    }
+    return KcCore.lookback(p);
 }
 pub fn KcStream(comptime T: type) type {
     return hist.Stream(T, KcParams, KcCore);
@@ -346,4 +392,30 @@ fn ichimokuBlocks(high: []const f64, low: []const f64, tenkan: []f64, kijun: []f
 }
 pub fn IchimokuStream(comptime T: type) type {
     return hist.Stream(T, IchimokuParams, IchimokuCore);
+}
+
+const testing = std.testing;
+
+test "kc: the fused steady loop is bitwise the stream (periods, ATR period 1, unstable bars, short inputs)" {
+    var o: [300]f64 = undefined;
+    var h: [300]f64 = undefined;
+    var l: [300]f64 = undefined;
+    var c: [300]f64 = undefined;
+    var v: [300]f64 = undefined;
+    @import("vs_kit.zig").fillBars(&o, &h, &l, &c, &v, 17);
+    var u: [300]f64 = undefined;
+    var m: [300]f64 = undefined;
+    var lo: [300]f64 = undefined;
+    var buf: [64]f64 = undefined;
+    for ([_]KcParams{ .{}, .{ .period = 2, .atr_period = 1 }, .{ .period = 5, .atr_period = 30, .nb_dev = 1.5 }, .{ .unstable = .{ .bars = 7 } } }) |p| {
+        for ([_]usize{ 3, 12, 40, 300 }) |len| {
+            _ = try kc(f64, h[0..len], l[0..len], c[0..len], u[0..len], m[0..len], lo[0..len], p);
+            var s = try KcStream(f64).init(p, buf[0..try KcStream(f64).bufLen(p)]);
+            for (0..len) |i| {
+                if (s.update(.{ .high = h[i], .low = l[i], .close = c[i] })) |r| {
+                    try testing.expect(th.sameBits(r.upper, u[i]) and th.sameBits(r.middle, m[i]) and th.sameBits(r.lower, lo[i]));
+                } else try testing.expect(std.math.isNan(u[i]) and std.math.isNan(m[i]) and std.math.isNan(lo[i]));
+            }
+        }
+    }
 }
