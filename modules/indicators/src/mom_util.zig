@@ -13,6 +13,10 @@
 
 const std = @import("std");
 const core = @import("core.zig");
+const fieldNames = core.fieldNames;
+const Child = core.Child;
+const OutAt = core.OutAt;
+const outAt = core.outAt;
 const vs = @import("vs_kit.zig");
 const th = @import("testhelp.zig");
 const Error = core.Error;
@@ -107,24 +111,10 @@ pub fn peekRings(comptime Core: type, self: *const Core, src: anytype, in: anyty
 
 // ── batch driver with integer-output support ────────────────────────────────
 
-fn fieldNames(comptime S: type) []const [:0]const u8 {
-    return @typeInfo(S).@"struct".field_names;
-}
-fn Child(comptime S: type) type {
-    return @typeInfo(S).pointer.child;
-}
 fn leadOf(comptime E: type) E {
     if (@typeInfo(E) == .float) return std.math.nan(E);
     if (E == usize) return std.math.maxInt(usize);
     return 0;
-}
-fn OutAt(comptime R: type, comptime k: usize) type {
-    if (@typeInfo(R) == .@"struct") return @typeInfo(R).@"struct".field_types[k];
-    return R;
-}
-fn outAt(r: anytype, comptime k: usize) OutAt(@TypeOf(r), k) {
-    if (@typeInfo(@TypeOf(r)) == .@"struct") return @field(r, fieldNames(@TypeOf(r))[k]);
-    return r;
 }
 
 /// Batch driver for a scratch core (allocator variant, f64 scratch only) with

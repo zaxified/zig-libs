@@ -151,6 +151,28 @@ pub inline fn zeroScaled(v: f64, scale: f64) bool {
     return @abs(v) <= ta_epsilon * scale;
 }
 
+/// Field names of a struct type (the input / output record of a core).
+pub fn fieldNames(comptime S: type) []const [:0]const u8 {
+    return @typeInfo(S).@"struct".field_names;
+}
+
+/// Element type of a pointer / slice type.
+pub fn Child(comptime S: type) type {
+    return @typeInfo(S).pointer.child;
+}
+
+/// Type of output slot `k` of a core's result `R` (a struct, or the bare value for a single output).
+pub fn OutAt(comptime R: type, comptime k: usize) type {
+    if (@typeInfo(R) == .@"struct") return @typeInfo(R).@"struct".field_types[k];
+    return R;
+}
+
+/// Output slot `k` of a core's result `r` (the value itself for a single output).
+pub fn outAt(r: anytype, comptime k: usize) OutAt(@TypeOf(r), k) {
+    if (@typeInfo(@TypeOf(r)) == .@"struct") return @field(r, fieldNames(@TypeOf(r))[k]);
+    return r;
+}
+
 pub fn isNan(x: f64) bool {
     return std.math.isNan(x);
 }

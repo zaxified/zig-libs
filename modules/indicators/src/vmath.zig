@@ -370,9 +370,7 @@ pub fn tanh4(x_in: V) V {
 
 // ── tests ───────────────────────────────────────────────────────────────────
 
-fn sameBits(a: f64, b: f64) bool {
-    return @as(u64, @bitCast(a)) == @as(u64, @bitCast(b)) or (std.math.isNan(a) and std.math.isNan(b));
-}
+const sameBits = @import("testhelp.zig").sameBits;
 
 test "log4 equals @log bit for bit (random positives over many binades, and the special lanes)" {
     var prng = std.Random.DefaultPrng.init(0x10c0ffee);

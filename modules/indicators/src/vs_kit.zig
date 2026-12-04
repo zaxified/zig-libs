@@ -21,6 +21,10 @@
 
 const std = @import("std");
 const core = @import("core.zig");
+const fieldNames = core.fieldNames;
+const Child = core.Child;
+const OutAt = core.OutAt;
+const outAt = core.outAt;
 const Error = core.Error;
 
 pub fn Hlcv(comptime T: type) type {
@@ -54,9 +58,6 @@ pub fn Xy(comptime T: type) type {
 /// "No index" marker of the index-valued outputs (the lead of MAXINDEX & co).
 pub const no_index: usize = std.math.maxInt(usize);
 
-fn fieldNames(comptime S: type) []const [:0]const u8 {
-    return @typeInfo(S).@"struct".field_names;
-}
 fn nFields(comptime S: type) usize {
     return fieldNames(S).len;
 }
@@ -170,19 +171,8 @@ fn scratchOf(comptime Core: type, p: Core.Params) usize {
     return 0;
 }
 
-fn Child(comptime S: type) type {
-    return @typeInfo(S).pointer.child;
-}
 fn nullOf(comptime E: type) E {
     return if (@typeInfo(E) == .float) std.math.nan(E) else std.math.maxInt(E);
-}
-fn OutAt(comptime R: type, comptime k: usize) type {
-    if (@typeInfo(R) == .@"struct") return @typeInfo(R).@"struct".field_types[k];
-    return R;
-}
-fn outAt(r: anytype, comptime k: usize) OutAt(@TypeOf(r), k) {
-    if (@typeInfo(@TypeOf(r)) == .@"struct") return @field(r, fieldNames(@TypeOf(r))[k]);
-    return r;
 }
 
 /// The batch loop over an initialised core `c` (also for cores built by hand,

@@ -21,6 +21,9 @@
 
 const std = @import("std");
 const core = @import("core.zig");
+const Child = core.Child;
+const OutAt = core.OutAt;
+const outAt = core.outAt;
 const xmath = @import("xmath.zig");
 const Error = core.Error;
 const Nan = core.Nan;
@@ -49,17 +52,6 @@ fn conv(comptime D: type, v: anytype) D {
     return core.to(D, v);
 }
 
-fn OutAt(comptime R: type, comptime k: usize) type {
-    if (@typeInfo(R) == .@"struct") return @typeInfo(R).@"struct".field_types[k];
-    return R;
-}
-fn outAt(r: anytype, comptime k: usize) OutAt(@TypeOf(r), k) {
-    if (@typeInfo(@TypeOf(r)) == .@"struct") return @field(r, @typeInfo(@TypeOf(r)).@"struct".field_names[k]);
-    return r;
-}
-fn Child(comptime S: type) type {
-    return @typeInfo(S).pointer.child;
-}
 /// What an output slot holds before the lookback is satisfied.
 fn lead(comptime E: type) E {
     return if (@typeInfo(E) == .float) std.math.nan(E) else 0;

@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the test-only `sameBits` copy in `vmath.zig` is replaced by the one in `testhelp.zig` (same predicate); no code outside tests changed.
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the comptime record helpers `fieldNames` / `Child` / `OutAt` / `outAt` that cycle, vs_kit and mom_util each carried privately now live once in `core.zig`; every output is bit-identical.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the `isZero` / `zeroScaled` epsilon helpers (and the `TA_EPSILON` constant) that mom_wilder, mom_comp and mom_simple each carried privately now live once in `core.zig` (inline); every output is bit-identical.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the `emaLb` helper (EMA lookback with the SMA seed) that volume, volatility and mom_comp each carried privately now lives once in `smooth.zig` (inline); every output is bit-identical.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the `nanSkip` helper that smooth, range, macd and hist each carried as a private copy now lives once in `core.zig` (inline); every output is bit-identical.
