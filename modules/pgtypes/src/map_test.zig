@@ -581,6 +581,48 @@ test "bindFor: the count, an optional, NULL" {
     try testing.expectEqual(@as(u32, 0), n.types[0]);
 }
 
+fn floatBytes(comptime F: type, f: F) [@sizeOf(F)]u8 {
+    var b: [@sizeOf(F)]u8 = undefined;
+    const U = @Int(.unsigned, @bitSizeOf(F));
+    std.mem.writeInt(U, &b, @as(U, @bitCast(f)), .big);
+    return b;
+}
+
+test "bindFor: an integer into a float4/float8 keeps its value and its sign, exactly or not at all" {
+    const gpa = testing.allocator;
+    // Every width and signedness, positive and negative, one with trailing
+    // zero bits (the exactness test reads from the lowest set bit), a literal.
+    var b = try pgtypes.bindFor(gpa, &.{
+        oid.float8, oid.float8, oid.float8, oid.float8, oid.float8, oid.float8, oid.float8,
+        oid.float4, oid.float4, oid.float4, oid.float8,
+    }, .{
+        @as(i32, 5),                      @as(i32, -5),      @as(u64, 6),
+        @as(i64, -(@as(i64, 3) << 40)),   @as(i256, -12345), @as(u256, 1) << 100,
+        @as(i128, std.math.minInt(i128)), @as(i16, 1),       @as(i16, -300),
+        @as(u32, 1) << 24,                -7,
+    });
+    defer b.deinit(gpa);
+    try testing.expectEqualSlices(u8, &floatBytes(f64, 5), b.values[0].?);
+    try testing.expectEqualSlices(u8, &floatBytes(f64, -5), b.values[1].?);
+    try testing.expectEqualSlices(u8, &floatBytes(f64, 6), b.values[2].?);
+    try testing.expectEqualSlices(u8, &floatBytes(f64, -3298534883328.0), b.values[3].?);
+    try testing.expectEqualSlices(u8, &floatBytes(f64, -12345), b.values[4].?);
+    try testing.expectEqualSlices(u8, &floatBytes(f64, 1267650600228229401496703205376.0), b.values[5].?);
+    try testing.expectEqualSlices(u8, &floatBytes(f64, -170141183460469231731687303715884105728.0), b.values[6].?);
+    try testing.expectEqualSlices(u8, &floatBytes(f32, 1), b.values[7].?);
+    try testing.expectEqualSlices(u8, &floatBytes(f32, -300), b.values[8].?);
+    try testing.expectEqualSlices(u8, &floatBytes(f32, 16777216), b.values[9].?);
+    try testing.expectEqualSlices(u8, &floatBytes(f64, -7), b.values[10].?);
+    // Not exactly representable: refused, either sign, either float.
+    try testing.expectError(error.OutOfRange, pgtypes.bindFor(gpa, &.{oid.float4}, .{@as(i32, 16777217)}));
+    try testing.expectError(error.OutOfRange, pgtypes.bindFor(gpa, &.{oid.float4}, .{@as(i32, -16777217)}));
+    try testing.expectError(error.OutOfRange, pgtypes.bindFor(gpa, &.{oid.float8}, .{(@as(i64, 1) << 53) + 1}));
+    try testing.expectError(error.OutOfRange, pgtypes.bindFor(gpa, &.{oid.float8}, .{-(@as(i256, 1) << 53) - 1}));
+    // A magnitude past u128 is refused whatever its width or sign.
+    try testing.expectError(error.OutOfRange, pgtypes.bindFor(gpa, &.{oid.float8}, .{@as(u256, 1) << 128}));
+    try testing.expectError(error.OutOfRange, pgtypes.bindFor(gpa, &.{oid.float8}, .{-(@as(i256, 1) << 128)}));
+}
+
 test "bindFor: an integer that does not fit, a zero, a very wide integer into a float" {
     const gpa = testing.allocator;
     try testing.expectError(error.OutOfRange, pgtypes.bindFor(gpa, &.{oid.int8}, .{@as(u64, std.math.maxInt(u64))}));

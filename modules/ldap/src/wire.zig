@@ -67,7 +67,7 @@ pub fn writeSearchRequest(
     try ber.writeHeader(w, op.search_request, body);
     try ber.writeOctets(w, ber.tag.octet_string, req.base);
     try ber.writeInt(w, ber.tag.enumerated, @backingInt(req.scope));
-    try ber.writeInt(w, ber.tag.enumerated, 0); // neverDerefAliases
+    try ber.writeInt(w, ber.tag.enumerated, @backingInt(req.deref_aliases));
     try ber.writeInt(w, ber.tag.integer, req.size_limit);
     try ber.writeInt(w, ber.tag.integer, req.time_limit_s);
     try ber.writeBool(w, ber.tag.boolean, req.types_only);
@@ -106,14 +106,29 @@ pub fn parseContent(content: []const u8) DecodeError!Message {
 
 /// Decodes the LDAPResult components at the cursor (resultCode, matchedDN,
 /// diagnosticMessage, optional referral), leaving the cursor after them. The
-/// returned strings borrow from the reader's buffer.
+/// returned strings borrow from the reader's buffer; the referral URLs are
+/// consumed, not returned (`decodeResultAlloc` keeps them).
 pub fn decodeResultAt(r: *ber.Reader) DecodeError!types.LdapResult {
+    return (try decodeResultParts(r)).result;
+}
+
+const ResultParts = struct {
+    result: types.LdapResult,
+    /// Content octets of the `referral [3]`, if present.
+    referral: ?[]const u8,
+};
+
+fn decodeResultParts(r: *ber.Reader) DecodeError!ResultParts {
     const raw = try ber.decodeInt(try r.expect(ber.tag.enumerated));
     const code = std.math.cast(u32, raw) orelse return error.ProtocolViolation;
     const matched = try r.expect(ber.tag.octet_string);
     const diag = try r.expect(ber.tag.octet_string);
-    if (r.peekTag() == (ber.tag.context | ber.tag.constructed | 3)) _ = try r.next(); // referral
-    return .{ .code = @fromBackingInt(@intCast(code)), .matched_dn = matched, .diagnostic = diag };
+    var referral: ?[]const u8 = null;
+    if (r.peekTag() == (ber.tag.context | ber.tag.constructed | 3)) referral = (try r.next()).content;
+    return .{
+        .result = .{ .code = @fromBackingInt(@intCast(code)), .matched_dn = matched, .diagnostic = diag },
+        .referral = referral,
+    };
 }
 
 /// Decodes a BindResponse / SearchResultDone body (an LDAPResult, possibly
@@ -123,10 +138,30 @@ pub fn decodeResult(body: []const u8) DecodeError!types.LdapResult {
     return decodeResultAt(&r);
 }
 
+/// Decodes a SearchResultDone body (an LDAPResult) into `a`, referral URLs
+/// included (RFC 4511 §4.1.10: `Referral ::= SEQUENCE SIZE (1..MAX) OF uri`).
+/// A referral that holds anything but OCTET STRINGs is a ProtocolViolation; an
+/// empty one is read as none.
+pub fn decodeResultAlloc(a: Allocator, body: []const u8) (DecodeError || Allocator.Error)!types.LdapResult {
+    var r = ber.Reader.init(body);
+    const parts = try decodeResultParts(&r);
+    var out = try dupeResult(a, parts.result);
+    if (parts.referral) |content| {
+        var list = ber.Reader.init(content);
+        var uris: std.ArrayList([]const u8) = .empty;
+        while (!list.atEnd()) {
+            const u = try list.expect(ber.tag.octet_string);
+            try uris.append(a, try a.dupe(u8, u));
+        }
+        out.referrals = uris.items;
+    }
+    return out;
+}
+
 pub fn dupeResult(a: Allocator, res: types.LdapResult) Allocator.Error!types.LdapResult {
     const dn = try a.dupe(u8, res.matched_dn);
     const diag = try a.dupe(u8, res.diagnostic);
-    return .{ .code = res.code, .matched_dn = dn, .diagnostic = diag };
+    return .{ .code = res.code, .matched_dn = dn, .diagnostic = diag, .referrals = &.{} };
 }
 
 /// True when an unsolicited ExtendedResponse body (RFC 4511 §4.4) is the

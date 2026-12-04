@@ -40,11 +40,15 @@ pub const LdapResult = types.LdapResult;
 pub const Attribute = types.Attribute;
 pub const Entry = types.Entry;
 pub const SearchRequest = types.SearchRequest;
+pub const DerefAliases = types.DerefAliases;
 
 pub const FilterError = filter_mod.FilterError;
 pub const max_filter_depth = filter_mod.max_depth;
 pub const writeFilter = filter_mod.writeFilter;
 pub const filterSize = filter_mod.filterSize;
+pub const escapeFilterValue = filter_mod.escapeFilterValue;
+pub const escapedFilterValueSize = filter_mod.escapedFilterValueSize;
+pub const allocEscapedFilterValue = filter_mod.allocEscapedFilterValue;
 
 /// Failures of a `Client` call. A server's refusal (`invalid_credentials`,
 /// `no_such_object`, …) is not one of them: it comes back as a value.
@@ -75,7 +79,10 @@ pub const default_max_result_size = 64 * 1024 * 1024;
 pub const SearchResult = struct {
     arena: std.heap.ArenaAllocator,
     entries: []Entry,
-    /// SearchResultReference URIs (continuation references), all of them.
+    /// SearchResultReference URIs (continuation references), all of them: LDAP
+    /// URLs of other servers holding a part of the searched subtree (RFC 4511
+    /// §4.5.3). The client does not follow them. The referral URLs of a
+    /// `referral` result are in `done.referrals`.
     references: []const []const u8,
     /// The SearchResultDone. A non-success code (`size_limit_exceeded`,
     /// `no_such_object`, `referral`, …) is reported here, with the entries
@@ -177,7 +184,8 @@ pub const Client = struct {
                     if (arena.queryCapacity() > c.max_result_size) return error.ResultTooLarge;
                 },
                 wire.op.search_done => {
-                    const done = try wire.dupeResult(a, try wire.decodeResult(msg.body));
+                    const done = try wire.decodeResultAlloc(a, msg.body);
+                    if (arena.queryCapacity() > c.max_result_size) return error.ResultTooLarge;
                     return .{ .arena = arena, .entries = entries.items, .references = refs.items, .done = done };
                 },
                 else => return error.ProtocolViolation,

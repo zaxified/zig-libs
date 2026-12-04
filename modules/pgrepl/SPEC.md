@@ -141,7 +141,8 @@ decodes what travels inside the stream.
   `logical_decoding_work_mem` (so a large transaction streams) and prepared transactions on. It
   checks IDENTIFY_SYSTEM against `pg_control_system()`/`pg_control_checkpoint()`; created slots,
   `confirmed_flush_lsn` and a physical slot's `restart_lsn` against `pg_replication_slots` and
-  READ_REPLICATION_SLOT; a standby status and a hot standby feedback against
+  READ_REPLICATION_SLOT; ALTER_REPLICATION_SLOT's `failover` and `two_phase`, together and each
+  alone, read back from `pg_replication_slots` (since 2026-12-04); a standby status and a hot standby feedback against
   `pg_stat_replication` (that walsender's row) and the slot's `xmin`. It then decodes a workload
   through two slots (`streaming = on` and `parallel`, both two-phase): every DML kind, REPLICA
   IDENTITY FULL, an unchanged TOAST value, a key change, an enum type, TRUNCATE with CASCADE and
