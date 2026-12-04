@@ -34,6 +34,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const Sha512 = std.crypto.hash.sha2.Sha512;
 const X25519 = std.crypto.dh.X25519;
 const Ed25519 = std.crypto.sign.Ed25519;
+const mldsa_ed25519 = @import("mldsa_ed25519.zig");
 const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const EcdsaP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
 const Sha384 = std.crypto.hash.sha2.Sha384;
@@ -149,13 +150,17 @@ pub const kex_algorithms = [_][]const u8{
 
 /// Host-key algorithms this client accepts for server authentication, in
 /// preference order (RFC 4253 §7.1: the client's order decides when the
-/// server holds several host keys). OpenSSH's order since 2026-12-03
-/// (`myproposal.h`, "prefer ML-DSA 44/ed25519 hybrid followed by ECDSA
-/// NISTP384") minus the hybrid, which this module does not implement yet:
-/// Ed25519, then P-384 ahead of P-256 and P-521, RSA last with SHA-512
-/// ahead of SHA-256.
+/// server holds several host keys). OpenSSH's plain-key order since
+/// 2026-12-03 (OpenBSD `myproposal.h` 1.84, openbsd/src 1bccee5e7a, "prefer
+/// ML-DSA 44/ed25519 hybrid followed by ECDSA NISTP384"; the hybrid leads
+/// only the certificate half of that list, among plain keys it follows
+/// Ed25519; portable 7eb0ba1cb, 2026-11-30, has not synced it yet and still
+/// lists the hybrid last):
+/// Ed25519, the ML-DSA-44/Ed25519 composite, then P-384 ahead of P-256 and
+/// P-521, RSA last with SHA-512 ahead of SHA-256.
 pub const server_host_key_algorithms = [_][]const u8{
     "ssh-ed25519",
+    mldsa_ed25519.name,
     "ecdsa-sha2-nistp384",
     "ecdsa-sha2-nistp256",
     "ecdsa-sha2-nistp521",
@@ -297,6 +302,7 @@ pub const ext_info_s = "ext-info-s";
 /// §3.1 attaches no meaning to the order on the wire.
 pub const public_key_algorithms = [_][]const u8{
     "ssh-ed25519",
+    mldsa_ed25519.name,
     "rsa-sha2-512",
     "rsa-sha2-256",
     "ecdsa-sha2-nistp256",
@@ -1414,6 +1420,7 @@ fn msgType(p: Packet) u8 {
 /// a second copy that could silently diverge from this one.
 pub fn keyBlobTypeFor(algorithm: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, algorithm, "ssh-ed25519")) return "ssh-ed25519";
+    if (std.mem.eql(u8, algorithm, mldsa_ed25519.name)) return mldsa_ed25519.name;
     if (std.mem.eql(u8, algorithm, "rsa-sha2-256")) return "ssh-rsa";
     if (std.mem.eql(u8, algorithm, "rsa-sha2-512")) return "ssh-rsa";
     if (std.mem.eql(u8, algorithm, "ecdsa-sha2-nistp256")) return "ecdsa-sha2-nistp256";
@@ -1503,6 +1510,17 @@ pub fn verifySignature(key_type: []const u8, k_s: []const u8, sig_blob: []const 
         try verifyEcdsa(EcdsaP384, "nistp384", k_s, sig_bytes, h);
     } else if (std.mem.eql(u8, key_type, "ecdsa-sha2-nistp521")) {
         try verifyEcdsa(EcdsaP521, "nistp521", k_s, sig_bytes, h);
+    } else if (std.mem.eql(u8, key_type, mldsa_ed25519.name)) {
+        // `string name || string(mldsa_pk || ed25519_pk)` and
+        // `string name || string(mldsa_sig || ed25519_sig)`; both halves
+        // must verify (`mldsa_ed25519.verify`).
+        var ksr = SliceReader{ .b = k_s };
+        _ = try ksr.string(); // type
+        const pk_bytes = try ksr.string();
+        if (pk_bytes.len != mldsa_ed25519.public_length or sig_bytes.len != mldsa_ed25519.signature_length)
+            return error.HostKeyVerificationFailed;
+        mldsa_ed25519.verify(pk_bytes[0..mldsa_ed25519.public_length], sig_bytes[0..mldsa_ed25519.signature_length], h) catch
+            return error.HostKeyVerificationFailed;
     } else return error.UnsupportedAlgorithm;
 }
 
@@ -2257,10 +2275,15 @@ pub const msg_kex_dh_gex_init: u8 = 32;
 pub const msg_kex_dh_gex_reply: u8 = 33;
 
 /// What a client asks for (min, n, max), and the range of server primes it
-/// accepts — Go's `dhGroupExchangeMinimumBits` / `PreferredBits` /
-/// `MaximumBits` (2048 / 2048 / 8192). RFC 8270 raised the floor to 2048.
+/// accepts. The floor is RFC 8270's 2048 (OpenSSH `DH_GRP_MIN`, Go's
+/// `dhGroupExchangeMinimumBits`), and stays there: a server that offers only
+/// 2048-bit groups is still accepted. The preferred size is 3072 since
+/// 2026-12-04 (was Go's 2048): the group size matched to a 128-bit cipher
+/// (RFC 8270 §4 / NIST SP 800-57), what OpenSSH's `dh_estimate` asks for with
+/// AES-128 (it asks 7680/8192 for 256-bit keys). A server choosing between
+/// 2048 and 4096 now sees a client that wants more than 2048.
 pub const gex_min_bits: u32 = 2048;
-pub const gex_preferred_bits: u32 = 2048;
+pub const gex_preferred_bits: u32 = 3072;
 /// **Consumer build option** (CONVENTIONS §4.2): `-Dssh-gex-max-bits=N`
 /// (4096..8192, a multiple of 1024), or `-Dprofile=small` → 4096. The client
 /// then asks for at most N bits and refuses a larger server group with
@@ -3740,7 +3763,7 @@ test "server-sig-algs names exactly what the verifier accepts" {
     // extension exists to prevent, one algorithm further along. The list is
     // spelled out rather than derived from `keyBlobTypeFor` so that adding a
     // branch there without adding the name here fails HERE.
-    const verifiable = [_][]const u8{ "ssh-ed25519", "rsa-sha2-256", "rsa-sha2-512", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521" };
+    const verifiable = [_][]const u8{ "ssh-ed25519", "ssh-mldsa44-ed25519", "rsa-sha2-256", "rsa-sha2-512", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521" };
     try t.expectEqual(verifiable.len, public_key_algorithms.len);
     for (verifiable) |name| {
         try t.expect(pickFirst(&public_key_algorithms, &.{name}) != null);

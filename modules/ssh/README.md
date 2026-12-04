@@ -15,8 +15,10 @@ as the server. No `@panic` stubs remain in this module.
   exchange, the RFC 4253 §6 Binary Packet Protocol,
   `chacha20-poly1305@openssh.com` / `aes{128,192,256}-ctr` with `hmac-sha2-256`/`-512` (plain and `-etm`) /
   `aes{128,256}-gcm@openssh.com` ciphers, and host-key *verification* (client)
-  / *signing* (server) for ssh-ed25519, rsa-sha2-256/512 (via the `rsa` module)
-  and ecdsa-sha2-nistp256 / -nistp384 / -nistp521. Once a handshake completes, `Transport.negotiated`
+  / *signing* (server) for ssh-ed25519, the post-quantum hybrid
+  ssh-mldsa44-ed25519 (ML-DSA-44 + Ed25519, OpenSSH's; std's ML-DSA),
+  rsa-sha2-256/512 (via the `rsa` module) and ecdsa-sha2-nistp256 / -nistp384 /
+  -nistp521 — the same set as user keys. Once a handshake completes, `Transport.negotiated`
   reports the negotiated KEX/host-key/cipher/MAC wire names (both roles) —
   diagnostics parity with `ssh -v`'s negotiation banner. **Key re-exchange**
   (RFC 4253 §9) runs inside `Transport.recvPacket`/`sendPacket` in either role

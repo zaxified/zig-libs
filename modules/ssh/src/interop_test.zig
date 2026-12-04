@@ -1706,3 +1706,135 @@ test "live: a real ssh client is refused by a source-address its address does no
     try std.testing.expectEqual(@as(usize, 0), hooks.logged_accept);
     try std.testing.expectEqual(@as(?userauth.AuthFailure, .source_address_denied), hooks.last_reject);
 }
+
+// ── ssh-mldsa44-ed25519: our client <-> our server ─────────────────────────
+
+const mldsa_ed25519 = @import("mldsa_ed25519.zig");
+
+const HybridLoopback = struct {
+    port: u16,
+    user_key: *const server.HostKey,
+    seen_host_key_type: [32]u8 = undefined,
+    seen_len: usize = 0,
+    negotiated_ok: bool = false,
+    err: ?anyerror = null,
+
+    fn verify(ctx: *anyopaque, info: transport.HostKeyInfo) transport.HostKeyVerdict {
+        const self: *HybridLoopback = @ptrCast(@alignCast(ctx));
+        self.seen_len = @min(info.key_type.len, self.seen_host_key_type.len);
+        @memcpy(self.seen_host_key_type[0..self.seen_len], info.key_type[0..self.seen_len]);
+        return .accept;
+    }
+
+    fn run(self: *HybridLoopback, io: std.Io) void {
+        self.client(io) catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn client(self: *HybridLoopback, io: std.Io) !void {
+        const gpa = std.testing.allocator;
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", self.port);
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var rbuf: [32 * 1024]u8 = undefined;
+        var wbuf: [32 * 1024]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var sw = stream.writer(io, &wbuf);
+        var t = try transport.connect(&sr.interface, &sw.interface, gpa, .{
+            .verifier = .{ .ctx = self, .verifyFn = verify },
+            .host = "127.0.0.1",
+        });
+        defer t.deinit();
+        self.negotiated_ok = std.mem.eql(u8, t.negotiated.?.host_key, mldsa_ed25519.name);
+        try userauth.authenticate(&t, gpa, "alice", self.user_key);
+    }
+};
+
+const HybridGate = struct {
+    want: []const u8,
+    algorithm: [32]u8 = undefined,
+    algorithm_len: usize = 0,
+
+    fn check(ctx: *anyopaque, _: []const u8, algorithm: []const u8, key_blob: []const u8) bool {
+        const self: *HybridGate = @ptrCast(@alignCast(ctx));
+        self.algorithm_len = @min(algorithm.len, self.algorithm.len);
+        @memcpy(self.algorithm[0..self.algorithm_len], algorithm[0..self.algorithm_len]);
+        return std.mem.eql(u8, key_blob, self.want);
+    }
+};
+
+fn hybridLoopback(host_keys: []const server.HostKey, user_key: *const server.HostKey, authorized: []const u8) !struct {
+    client_err: ?anyerror,
+    host_key_type_ok: bool,
+    negotiated_ok: bool,
+    algorithm_ok: bool,
+    server: anyerror!userauth.AuthResult,
+} {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var port: u16 = 0;
+    var listener = try listenLoopback(io, &port);
+    defer listener.deinit(io);
+    var c: HybridLoopback = .{ .port = port, .user_key = user_key };
+    const th = try std.Thread.spawn(.{}, HybridLoopback.run, .{ &c, io });
+    var joined = false;
+    defer if (!joined) th.join();
+    const stream = try acceptBounded(io, &listener, 30_000);
+    var rbuf: [32 * 1024]u8 = undefined;
+    var wbuf: [32 * 1024]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+    var gate: HybridGate = .{ .want = authorized };
+    var t = server.accept(&sr.interface, &sw.interface, gpa, .{ .host_keys = host_keys }) catch |e| {
+        stream.close(io);
+        return e;
+    };
+    const r = userauth.serveUserauth(&t, gpa, .{ .authorized_key = .{ .ctx = &gate, .checkFn = HybridGate.check } });
+    t.deinit();
+    stream.close(io);
+    th.join();
+    joined = true;
+    return .{
+        .client_err = c.err,
+        .host_key_type_ok = std.mem.eql(u8, c.seen_host_key_type[0..c.seen_len], mldsa_ed25519.name),
+        .negotiated_ok = c.negotiated_ok,
+        .algorithm_ok = std.mem.eql(u8, gate.algorithm[0..gate.algorithm_len], mldsa_ed25519.name),
+        .server = r,
+    };
+}
+
+test "loopback: a hybrid host key is negotiated and verified, a hybrid user key authenticates" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    // The server also holds an ecdsa-p384 key: the client's order (hybrid
+    // ahead of P-384) decides. The OpenSSH-made user key goes through
+    // `fromOpenSSH`.
+    const p384 = server.HostKey{ .ecdsa_p384 = try std.crypto.sign.ecdsa.EcdsaP384Sha384.KeyPair.generateDeterministic(@splat(0x38)) };
+    const hybrid_host = server.HostKey{ .mldsa44_ed25519 = try .fromSeed(&@as([64]u8, @splat(0x61))) };
+    var user: server.HostKey = undefined;
+    try user.fromOpenSSH(@import("hostkey_vectors.zig").mldsa44_ed25519_key, null);
+    const blob = try user.publicBlob(gpa);
+    defer gpa.free(blob);
+
+    const r = try hybridLoopback(&.{ p384, hybrid_host }, &user, blob);
+    if (r.client_err) |e| {
+        std.debug.print("hybrid loopback: client {t}, server {any}\n", .{ e, r.server });
+        return e;
+    }
+    _ = r.server catch |e| {
+        std.debug.print("hybrid loopback: server {t}\n", .{e});
+        return e;
+    };
+    try t.expect(r.host_key_type_ok);
+    try t.expect(r.negotiated_ok);
+    try t.expect(r.algorithm_ok);
+
+    // Teeth: a hybrid user key the server does not authorize is refused.
+    const stranger = server.HostKey{ .mldsa44_ed25519 = try .fromSeed(&@as([64]u8, @splat(0x62))) };
+    const refused = try hybridLoopback(&.{hybrid_host}, &stranger, blob);
+    try t.expect(refused.client_err != null);
+    try t.expect(std.meta.isError(refused.server));
+}

@@ -80,8 +80,9 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   `clientHandshake`) and `ServerConfig.algorithms` (server); every exchange of the connection,
   re-exchanges included, offers and negotiates from it. Defaults are `kex_algorithms`
   (mlkem768x25519-sha256, curve25519-sha256 + `@libssh.org`, ecdh-sha2-nistp256/384/521,
-  diffie-hellman-group-exchange-sha256, diffie-hellman-group14-sha256/group16-sha512), `server_host_key_algorithms` (ssh-ed25519, ecdsa-sha2-nistp384/256/521,
-  rsa-sha2-512/256 — OpenSSH's 2026-12-03 order without its ML-DSA-44/Ed25519 hybrid), `encryption_algorithms` (chacha20-poly1305@openssh.com, aes256-ctr,
+  diffie-hellman-group-exchange-sha256, diffie-hellman-group14-sha256/group16-sha512), `server_host_key_algorithms` (ssh-ed25519, ssh-mldsa44-ed25519,
+  ecdsa-sha2-nistp384/256/521, rsa-sha2-512/256 — OpenBSD `myproposal.h` 1.84's plain-key order of
+  2026-12-03, openbsd/src 1bccee5e7a; portable 7eb0ba1cb has not synced it), `encryption_algorithms` (chacha20-poly1305@openssh.com, aes256-ctr,
   aes256-gcm@openssh.com, aes128-gcm@openssh.com, aes128-ctr, aes192-ctr), `mac_algorithms`
   (hmac-sha2-256-etm@openssh.com, hmac-sha2-512-etm@openssh.com, hmac-sha2-256, hmac-sha2-512 —
   Go's order); the ceiling is
@@ -282,10 +283,28 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   (byte-equal to `ssh-keygen -H`) are matched; `writeLine` writes a plain or hashed line. A
   `@cert-authority` line is parsed and never treated as a host key.
 - **Algorithm menu.** Besides the defaults above, the cipher/MAC set is Go's non-legacy set; host and
-  user keys cover ed25519, rsa-sha2-256/512 and ecdsa nistp256/384/521 (loading, signing, verifying;
-  passphrase-protected ed25519 and ecdsa-p256 OpenSSH keys load; a wrong or missing passphrase is refused). Group exchange: the client takes any
-  server prime of 2048..8192 bits (the build option below caps it), the server answers from the fixed
-  group14/group16 primes as Go's does.
+  user keys cover ed25519, ssh-mldsa44-ed25519, rsa-sha2-256/512 and ecdsa nistp256/384/521 (loading,
+  signing, verifying; passphrase-protected ed25519, ecdsa-p256 and ssh-mldsa44-ed25519 OpenSSH keys load; a wrong or missing passphrase is refused). Group exchange: the client asks
+  for n = 3072 (RFC 8270 / NIST SP 800-57's size for a 128-bit cipher, OpenSSH's `dh_estimate` with
+  AES-128) and takes any server prime of 2048..8192 bits (the build option below caps it), the server
+  answers from the fixed group14/group16 primes as Go's does.
+- **`ssh-mldsa44-ed25519` (`mldsa_ed25519.zig`).** The ML-DSA-44 + Ed25519 composite. Wire format from
+  OpenSSH portable `ssh-mldsa-eddsa.c` 1.7 (portable 7eb0ba1cb, 2026-11-30; algorithm name from
+  27eaaf0e0, enabled 8e964781e) and draft-miller-sshm-mldsa44-ed25519-composite-sigs-00, whose SSH
+  layer it follows (the draft still says `@openssh.com` and gives the ML-DSA signature ML-DSA-65's
+  3309 bytes; OpenSSH has the IANA name and ML-DSA-44's 2420). Key blob `string name ||
+  string(mldsa_pk[1312] || ed25519_pk[32])`; signature blob `string name || string(mldsa_sig[2420] ||
+  ed25519_sig[64])`; openssh-key-v1 private part `string pk || string(mldsa_seed[32] ||
+  ed25519_seed[32])`. Both halves sign `M' = "CompositeAlgorithmSignatures2025" ||
+  "COMPSIG-MLDSA44-Ed25519-SHA512" || len(ctx) || ctx || SHA-512(M)` (draft-ietf-lamps-pq-composite-sigs-18,
+  `ctx` empty in SSH), ML-DSA with the label as its FIPS 204 context; a signature verifies only when
+  both halves do. ML-DSA-44 and Ed25519 are std's. A key is held as its two seeds plus the public key
+  (1.4 KiB); the ML-DSA secret is expanded per signature on the stack, wiped, and covered by
+  `burn.sign_mldsa_burn` (loading: `burn.load_mldsa_burn`, measured 259.5 KiB deep). Signing is FIPS 204's deterministic variant (OpenSSH hedges; a verifier
+  cannot tell): it keeps a session under a deterministic `std.Io` reproducible, like the module's
+  RFC 6979 ECDSA, and gives up the hedged variant's fault-injection margin. A loaded key is re-derived
+  from the seeds and must equal both public copies of its container. No key writer (none exists for any
+  type here). Certificates: see Roadmap.
 
 ## Threat model / out of scope
 
@@ -387,11 +406,22 @@ proves interop). `zig build interop-ssh` drives the Go `x/crypto/ssh` oracle (`t
   sequence numbers, a re-exchange refusing a different host key, UNIMPLEMENTED handling, KEX messages
   outside an exchange refused, the guessing-server case (a discarded guess still counts a sequence
   number), the group-exchange cap (`gexGroupBitsOk` at the cap and one bit over).
-- **Host/user keys:** `HostKey.fromOpenSSH` fixtures (ed25519, rsa, ecdsa P-256/384/521, and
-  passphrase-protected ed25519 and ecdsa-p256) with `K_S` byte-compared against `ssh-keygen`'s `.pub`, ecdsa signature wire shape, error paths
+- **Host/user keys:** `HostKey.fromOpenSSH` fixtures (ed25519, rsa, ecdsa P-256/384/521,
+  ssh-mldsa44-ed25519, and passphrase-protected ed25519, ecdsa-p256 and ssh-mldsa44-ed25519) with `K_S`
+  byte-compared against `ssh-keygen`'s `.pub`, ecdsa signature wire shape, error paths
   (a curve other than the expected one inside a well-formed ecdsa container, an Ed25519 seed that does
   not derive the container's public key, run in ReleaseFast), `out` zeroed on every parser error, the
   `zeroize` methods, fingerprints and `known_hosts` (hashed entries, `writeLine`) against `ssh-keygen`.
+- **ssh-mldsa44-ed25519:** the draft-ietf-lamps-pq-composite-sigs KAT as OpenSSH portable ships it
+  (`regress/unittests/crypto/testdata`, 5a474d1b): key expansion from the seeds byte-equal, its
+  signatures with and without context verify and fail under each other's context; an OpenSSH 10.6p2
+  `ssh-keygen -Y sign` signature verifies through `keys.PublicKey.verify` and fails for another message
+  or namespace (fixtures and recipe in `hostkey_vectors.zig`, taken by `zig build interop-ssh --
+  --capture`); both halves must verify (each half swapped for another key's, one bit flipped in each,
+  a mixed public key, a plain ML-DSA signature of `M` instead of `M'`); wrong key/signature lengths,
+  trailing bytes and a non-canonical Ed25519 half refused; a seed that does not derive the container's
+  public key and a wrong seed length refused with `out` zeroed; loopback client <-> server with a hybrid
+  host key chosen over P-384 and a hybrid user key, a stranger's hybrid key refused.
 - **Userauth units:** `signedBlob` field order and framing, session-id sensitivity, the algorithm <->
   key-blob-type pairing table, the borrow-not-copy `sessionId` regression, crafted-wire oversize
   rejections, the freed-scratch password-scrub regression (observable only in unsafe optimize modes,
@@ -428,6 +458,15 @@ proves interop). `zig build interop-ssh` drives the Go `x/crypto/ssh` oracle (`t
   through `SSH_ASKPASS_REQUIRE=force`; a real `ssh` shown our pre-auth and per-connection banners and
   logging in under a `source-address` grant it meets, and refused by one it does not; the Go oracle for keyboard-interactive and for
   `PartialSuccessError`, with a wrong second answer refused.
+- **Live interop, ssh-mldsa44-ed25519 (`zig build interop-ssh -- --only openssh`):** no packaged OpenSSH
+  has the hybrid, so `tools/interop.zig` runs OpenSSH portable 7eb0ba1cb (`OpenSSH_10.6p2`, checked)
+  built by `tools/openssh.Containerfile` (pinned Debian base and snapshot, source archive SHA-256
+  checked) under podman. Our client against its `sshd` limited to `HostKeyAlgorithms` and
+  `PubkeyAcceptedAlgorithms=ssh-mldsa44-ed25519`, with a key its `ssh-keygen` made loaded through
+  `fromOpenSSH`, runs `exec`; a hybrid key it does not authorize is refused. Its `ssh`, limited the same
+  way with `StrictHostKeyChecking=yes`, logs into our server signing with a hybrid host key and runs
+  `exec`; with another hybrid key pinned in its `known_hosts` it refuses ("Host key verification
+  failed"). 2026-12-04: 0 of 4 cases disagreed.
 - **Fuzz** (`SSH_FUZZ=<runs>[,<first seed>]`, testkit's deterministic driver, ReleaseSafe; never
   `zig build --fuzz`): `ssh-readstring`, `ssh-readmpint`, `ssh-kexinit`, `ssh-readpacket`,
   `ssh-keyload`, `ssh-pubkey`, `ssh-userauth` (both roles over one stream, with corpus seeds and reach
@@ -441,7 +480,9 @@ proves interop). `zig build interop-ssh` drives the Go `x/crypto/ssh` oracle (`t
   `std.crypto.ff` path) and `pemstd` (the old std base64 path) that must keep finding contexts; rows,
   counts and attribution live in `scripts/checks/ctgrind-expected.tsv`. The packet-MAC compares have no
   ctgrind target (unobservable).
-- **Stack residue:** `stackprobe_test.zig` (ReleaseFast) checks every key type and every KEX method and
+- **Stack residue:** `stackprobe_test.zig` (ReleaseFast) checks every key type (ssh-mldsa44-ed25519: both
+  seeds, the Ed25519 half's scalar, prefix and nonce over `M'`, the ML-DSA half's `K`, packed key, `s1`/`s2`
+  in NTT form and `rho'`) and every KEX method and
   role for zero residue; `stackprobe2_test.zig` replays a peer's transcript from a fixed reader to measure
   `connectInto`, `serverHandshake` and `serverKexRound`, the container parsers, `writePacket` under
   chacha20-poly1305 and AES-GCM, `deriveKeys`, and the keyboard-interactive and prompted-password paths.
@@ -478,7 +519,7 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
   stripped): `-Dssh-gex-max-bits=4096` alone 184 720 → 115 160 B; `-Dprofile=small` (with montint's looped kernel)
   → 29 440 B.
 - **What the consumer loses:** group exchange with a server that will only offer a group above the cap (OpenSSH's moduli
-  file goes to 8192; a server picks the group closest to the client's preferred 2048, so this is rare). `curve25519`,
+  file goes to 8192; a server picks the group closest to the client's preferred 3072, so this is rare). `curve25519`,
   `ecdh-*`, `mlkem768x25519` and the fixed MODP groups are unaffected.
 
 ## What is deliberately not done
@@ -521,7 +562,9 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
 
 ## Backlog / deferred
 
-- **NEXT: `ssh-mldsa44-ed25519` host and user keys** (PQ audit 2026-12-03, corrected 2026-12-04): KEX is already post-quantum by default (`mlkem768x25519-sha256`), but authentication is Ed25519/ECDSA/RSA. The 2026-12-03 entry here said OpenSSH ships no ML-DSA key; that was wrong. OpenSSH portable has the ML-DSA-44/Ed25519 composite `ssh-mldsa44-ed25519` (IANA allocated it a non-vendor name, portable commit 27eaaf0e0, 2026-09-02; enabled at low priority 8e964781e; allowed as a CA signature 33056ea1e, 2026-10-07; `-cert` form `ssh-mldsa44-ed25519-cert`), and on 2026-12-03 OpenBSD moved it to the head of the signature preference (`myproposal.h`, "prefer ML-DSA 44/ed25519 hybrid followed by ECDSA NISTP384") and switched `ssh-keygen`'s default key to ECDSA P-384. To do: the composite's public-key and signature wire format (from OpenSSH's source and the IETF draft it follows), verification as a host key at the head of `server_host_key_algorithms`, server signing (`HostKey`), client `publickey` auth and server-side verification, openssh-key-v1 private-key parse, the certificate form, live interop against an OpenSSH built from current sources both ways. ML-DSA-44 and Ed25519 are already here (std / `x509`'s ML-DSA). `sntrup761x25519-sha512`, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers, which also speak curve25519.
+- **`sntrup761x25519-sha512`**, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers,
+  which also speak curve25519. (`ssh-mldsa44-ed25519` keys, the 2026-12-04 NEXT item here, are done — see
+  Design; its certificate form waits for the certificates item of the Roadmap.)
 
 ## Roadmap
 
@@ -529,7 +572,8 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
   implementation"): a server API in Go's shape (channels and requests handed to the application, which
   also lifts the batch-handler and server-side `signal`/`exit-signal` limits), streamlocal, a `Signer` +
   `ssh-agent` client, OpenSSH certificates (`*-cert-v01@openssh.com`, user and host; `@cert-authority`
-  in `known_hosts` follows), GSSAPI, and the legacy opt-ins (Go's `Insecure*`: DSA, CBC/3DES, RC4,
+  in `known_hosts` follows; `ssh-mldsa44-ed25519-cert` as a certified key and `ssh-mldsa44-ed25519` as a
+  CA signature algorithm, OpenSSH 33056ea1e, join it then), GSSAPI, and the legacy opt-ins (Go's `Insecure*`: DSA, CBC/3DES, RC4,
   DH-sha1, `ssh-rsa` SHA-1; the lists are runtime-configurable and a legacy name would live only in the
   `supported_*` ceiling, off by default). Older network gear that offers only CTR/HMAC-SHA1 is the use
   case. Effort: small-medium for certificates and the agent client, each.
@@ -546,7 +590,7 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
 - **Class A** — wire/interop format — other implementations must byte-agree with it.
 - **Oracle MIXED** — anchored for some paths, self for others — the evidence below names which.
 
-**What the tests actually contain.** self loopback client<->server baseline; live OpenSSH interop (both roles) and Go x/crypto/ssh (keyboard-interactive) — skip when the peer is absent
+**What the tests actually contain.** self loopback client<->server baseline; live OpenSSH interop (both roles) and Go x/crypto/ssh (keyboard-interactive) — skip when the peer is absent; ssh-mldsa44-ed25519: the draft-ietf-lamps-pq-composite-sigs KAT, OpenSSH-made keys and an OpenSSH-made signature committed as fixtures, and the podman lane against OpenSSH portable 7eb0ba1cb in both roles (`zig build interop-ssh`, not in `test-ssh`)
 
 **How it got there.** No external oracle exists for what remains. self-loopback can't be anchored by construction; real anchor already lives in OpenSSH interop
 
