@@ -36,7 +36,7 @@ Nothing panics.
   subset — mirrored, not invented.
 - **Platform:** any (pure logic, no OS calls). **Role:** util.
   **Concurrency:** reentrant (no shared state).
-- **Depends on:** `datefmt` (civil calendar arithmetic). **f64 throughout** — no
+- **Depends on:** `datefmt` (civil calendar arithmetic), `sort` (order statistics). **f64 throughout** — no
   `decimal` dependency: risk statistics are inherently floating-point;
   `decimal` is for exact ledger arithmetic, not variance/quantile math.
 

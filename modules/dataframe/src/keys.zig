@@ -18,6 +18,7 @@
 //! row at the 1/2 load kept here). A seed never reaches a result: ids are first-seen.
 
 const std = @import("std");
+const sort = @import("sort");
 const dtype = @import("dtype.zig");
 const ds = @import("value.zig");
 const Value = ds.Value;
@@ -843,41 +844,9 @@ fn nanLastAsc(_: void, a: f64, b: f64) bool {
 
 /// In-place k-th smallest: afterwards `xs[k]` is the value a full sort would put
 /// there, everything before it is <= it. A NaN is the greatest value (polars' order), so it ends
-/// last. Hoare quickselect, with a
-/// sort as the fallback when the partitions stop shrinking.
+/// last. `sort.selectNth` (introselect) with the NaN-last order.
 pub fn selectKth(xs: []f64, k: usize) void {
-    var lo: usize = 0;
-    var hi: usize = xs.len - 1;
-    var fuel: usize = 2 * (std.math.log2_int(usize, xs.len | 1) + 1);
-    while (lo < hi) {
-        if (fuel == 0) {
-            std.mem.sort(f64, xs[lo .. hi + 1], {}, nanLastAsc);
-            return;
-        }
-        fuel -= 1;
-        const mid = lo + (hi - lo) / 2;
-        if (ltNan(xs[mid], xs[lo])) std.mem.swap(f64, &xs[mid], &xs[lo]);
-        if (ltNan(xs[hi], xs[lo])) std.mem.swap(f64, &xs[hi], &xs[lo]);
-        if (ltNan(xs[hi], xs[mid])) std.mem.swap(f64, &xs[hi], &xs[mid]);
-        const pivot = xs[mid];
-        var i = lo;
-        var j = hi;
-        while (i <= j) {
-            while (ltNan(xs[i], pivot)) i += 1;
-            while (ltNan(pivot, xs[j])) j -= 1;
-            if (i <= j) {
-                std.mem.swap(f64, &xs[i], &xs[j]);
-                i += 1;
-                if (j == 0) break;
-                j -= 1;
-            }
-        }
-        if (k <= j) {
-            hi = j;
-        } else if (k >= i) {
-            lo = i;
-        } else return;
-    }
+    sort.selectNth(f64, xs, k, {}, nanLastAsc);
 }
 
 const testing = std.testing;

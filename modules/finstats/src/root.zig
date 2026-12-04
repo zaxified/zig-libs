@@ -28,7 +28,7 @@ pub const meta = .{
     .role = .util,
     .concurrency = .reentrant,
     .model_after = "Python empyrical/ffn; QuantLib subset",
-    .deps = .{"datefmt"},
+    .deps = .{ "datefmt", "sort" },
 };
 
 /// Deprecated alias for the root namespace, kept for one release: `finstats.slice.X`

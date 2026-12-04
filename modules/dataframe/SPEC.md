@@ -625,7 +625,7 @@ refinement steps.
 
 ### Dependencies, verb inventory and cross-cutting features
 
-Production dependencies are `datefmt`, `csvstream`, `regex`, `tz` and `unitext` (`meta.deps` and the `build.zig` entry agree); `testkit`, `encoding` and `bzip2` are test-only. `regex` and `unitext` are heavy (Unicode tables), see § Backlog / deferred for the size knobs.
+Production dependencies are `datefmt`, `csvstream`, `regex`, `tz`, `unitext` and `sort` (`meta.deps` and the `build.zig` entry agree); `testkit`, `encoding` and `bzip2` are test-only. `regex` and `unitext` are heavy (Unicode tables), see § Backlog / deferred for the size knobs.
 
 **Verbs built from the survey's rows (tests in `src/structure_test.zig`,
 `src/analysis_test.zig`, `src/exprfn_test.zig`):** `info`/`memory_usage`/`estimated_size`

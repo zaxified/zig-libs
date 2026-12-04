@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const datefmt = @import("datefmt");
+const sort = @import("sort");
 
 /// The rate-space search interval every IRR here works in: `[-0.99, 10]`, i.e.
 /// −99 % to +1000 % a year. Deliberately not wider — a genuine +1000 % IRR
@@ -285,44 +286,25 @@ pub fn moments(xs: []const f64) Moments {
 }
 
 /// Rearranges `xs` so that `xs[k]` is the k-th smallest, everything before it
-/// is <= and everything after is >= (quickselect: median-of-three pivot,
-/// three-way partition so that runs of equal values cost nothing). A bounded
-/// number of rounds, then a full sort of what is left: a hostile input cannot
-/// drive it quadratic. NaN must not be present (every comparison with it is false).
+/// is <= and everything after is >= (`sort.selectNth`: introselect, `O(n)`
+/// worst case, so a hostile input cannot drive it quadratic). NaN must not be
+/// present (every comparison with it is false). `k >= xs.len` sorts `xs`
+/// whole and selects nothing (the behaviour before `sort.selectNth`, kept so a
+/// caller's out-of-range `k` is never a panic).
 pub fn selectNth(xs: []f64, k: usize) void {
-    var lo: usize = 0;
-    var hi: usize = xs.len;
-    var budget: usize = 2 * @as(usize, std.math.log2_int_ceil(usize, @max(xs.len, 2))) + 8;
-    while (hi - lo > 16) {
-        if (budget == 0) break;
-        budget -= 1;
-        const x0 = xs[lo];
-        const x1 = xs[lo + (hi - lo) / 2];
-        const x2 = xs[hi - 1];
-        const p = @max(@min(x0, x1), @min(@max(x0, x1), x2)); // median of three
-        var lt = lo;
-        var i = lo;
-        var gt = hi;
-        while (i < gt) {
-            const v = xs[i];
-            if (v < p) {
-                xs[i] = xs[lt];
-                xs[lt] = v;
-                lt += 1;
-                i += 1;
-            } else if (v > p) {
-                gt -= 1;
-                xs[i] = xs[gt];
-                xs[gt] = v;
-            } else i += 1;
-        }
-        if (k < lt) {
-            hi = lt;
-        } else if (k >= gt) {
-            lo = gt;
-        } else return; // k sits inside the run equal to the pivot
+    if (k >= xs.len) {
+        std.mem.sort(f64, xs, {}, f64lt);
+        return;
     }
-    std.mem.sort(f64, xs[lo..hi], {}, f64lt);
+    sort.selectNth(f64, xs, k, {}, f64lt);
+}
+
+test "selectNth with k past the end sorts and does not panic" {
+    var xs = [_]f64{ 3, 1, 2 };
+    selectNth(&xs, 3);
+    try std.testing.expectEqualSlices(f64, &.{ 1, 2, 3 }, &xs);
+    var empty = [_]f64{};
+    selectNth(&empty, 0);
 }
 
 /// `quantileSorted(sorted(xs), q)` for a NaN-free `xs`, without the full sort:
