@@ -6,8 +6,12 @@
 //! the structure's (public) layout, never on content bytes.
 
 const std = @import("std");
+const asn1ber = @import("asn1ber");
 
 pub const Error = error{MalformedKey};
+
+/// Strict DER lengths, at most three length octets (16 MiB).
+const length_rules: asn1ber.Rules = .{ .policy = .der, .max_length_octets = 3 };
 
 pub const Reader = struct {
     b: []const u8,
@@ -27,18 +31,12 @@ pub const Reader = struct {
 
     /// The next element's content, which must carry `tag`.
     pub fn expect(r: *Reader, tag: u8) Error![]const u8 {
-        if (r.b.len - r.pos < 2 or r.b[r.pos] != tag) return error.MalformedKey;
-        var len: usize = r.b[r.pos + 1];
-        var at = r.pos + 2;
-        if (len >= 0x80) {
-            const n = len & 0x7f;
-            if (n == 0 or n > 3 or n > r.b.len - at) return error.MalformedKey;
-            len = 0;
-            for (r.b[at..][0..n]) |o| len = len << 8 | o;
-            // Minimal: the long form only from 0x80, and no leading zero octet.
-            if (len < 0x80 or r.b[at] == 0) return error.MalformedKey;
-            at += n;
-        }
+        // The identifier is compared as one opaque octet (no key structure
+        // uses a high tag number); the length is asn1ber's strict DER form.
+        if (r.pos >= r.b.len or r.b[r.pos] != tag) return error.MalformedKey;
+        const l = asn1ber.readLength(length_rules, r.b[r.pos + 1 ..]) catch return error.MalformedKey;
+        const at = r.pos + 1 + l.len;
+        const len = l.length.definite;
         if (len > r.b.len - at) return error.MalformedKey;
         r.pos = at + len;
         return r.b[at..][0..len];
@@ -64,14 +62,7 @@ pub const Reader = struct {
 
 /// Bytes a TLV with `content_len` content octets takes.
 pub fn tlvLen(content_len: usize) usize {
-    return 1 + lenOctets(content_len) + content_len;
-}
-
-fn lenOctets(n: usize) usize {
-    if (n < 0x80) return 1;
-    if (n <= 0xff) return 2;
-    if (n <= 0xffff) return 3;
-    return 4;
+    return asn1ber.tlvSize(content_len);
 }
 
 /// Writes DER forward into a caller buffer. A TLV whose content has parts is
@@ -106,13 +97,8 @@ pub const Writer = struct {
             w.overflow = true;
             return;
         }
-        w.byte(tag);
-        switch (lenOctets(content_len)) {
-            1 => w.byte(@intCast(content_len)),
-            2 => w.bytes(&.{ 0x81, @intCast(content_len) }),
-            3 => w.bytes(&.{ 0x82, @intCast(content_len >> 8), @truncate(content_len) }),
-            else => w.bytes(&.{ 0x83, @intCast(content_len >> 16), @truncate(content_len >> 8), @truncate(content_len) }),
-        }
+        const h: asn1ber.HeaderBytes = .init(tag, content_len);
+        w.bytes(h.slice());
     }
 
     /// A primitive TLV.
@@ -167,6 +153,29 @@ test "reader: minimal lengths only, bounded, tags checked" {
     long[0..3].* = .{ 0x04, 0x81, 0x80 };
     r = Reader.init(&long);
     try t.expectEqual(@as(usize, 0x80), (try r.expect(0x04)).len);
+}
+
+test "tlvLen: X.690 §8.1.3.5 long form at the 3/4-octet boundary" {
+    // 0xffffff takes 0x83 + 3 octets; 0x1000000 takes 0x84 + 4 octets.
+    try t.expectEqual(@as(usize, 1 + 4 + 0xffffff), tlvLen(0xffffff));
+    try t.expectEqual(@as(usize, 1 + 5 + 0x1000000), tlvLen(0x1000000));
+    try t.expectEqual(@as(usize, 1 + 2 + 0x80), tlvLen(0x80));
+    try t.expectEqual(@as(usize, 1 + 1 + 0x7f), tlvLen(0x7f));
+}
+
+test "reader: the identifier is one opaque octet, the length is strict DER" {
+    // A low-five-bits-0x1f identifier is compared as-is (keycodec never reads
+    // a high tag number, so it never parses one).
+    var r = Reader.init(&.{ 0x9f, 0x01, 0xaa });
+    try t.expectEqualSlices(u8, &.{0xaa}, try r.expect(0x9f));
+    // A failed expect leaves the cursor where it was.
+    r = Reader.init(&.{ 0x04, 0x81, 0x05, 1, 2, 3, 4, 5 });
+    try t.expectError(error.MalformedKey, r.expect(0x04));
+    try t.expectEqual(@as(usize, 0), r.pos);
+    // Three length octets are the most: 0xffffff would need 16 MiB of input,
+    // so a truncated three-octet form is refused for its length, not its width.
+    r = Reader.init(&.{ 0x04, 0x83, 0x01, 0x00, 0x00 });
+    try t.expectError(error.MalformedKey, r.expect(0x04));
 }
 
 test "reader: smallInt refuses negative and non-minimal" {

@@ -42,7 +42,7 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "Go crypto/x509 (ParsePKCS8PrivateKey, ParseECPrivateKey, ParsePKIXPublicKey, Marshal*) + encoding/pem; RustCrypto pkcs8/sec1/spki/pem-rfc7468",
-    .deps = .{ "b64ct", "aescbc", "aes192", "des" }, // aescbc/aes192: PBES2 encrypted PKCS#8 and legacy AES-CBC PEM; des: legacy DES-EDE3-CBC PEM
+    .deps = .{ "asn1ber", "b64ct", "aescbc", "aes192", "des" }, // aescbc/aes192: PBES2 encrypted PKCS#8 and legacy AES-CBC PEM; des: legacy DES-EDE3-CBC PEM
 };
 
 // ── algorithms ──────────────────────────────────────────────────────────────
