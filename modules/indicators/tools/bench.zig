@@ -85,10 +85,10 @@ fn generate(r: std.Random) void {
 // ── rows ─────────────────────────────────────────────────────────────────────
 
 const Ins = enum { c, hl, hlc, hlcv, ohlc, cv, oc };
-const Outs = enum { f1, f2, f3, f4, i1 };
+const OutKind = enum { f1, f2, f3, f4, i1 };
 
 const RowFn = *const fn (usize) usize;
-const Row = struct { name: []const u8, f: RowFn, outs: Outs };
+const Row = struct { name: []const u8, f: RowFn, outs: OutKind };
 
 fn inputs(comptime k: Ins, n: usize) switch (k) {
     .c => struct { []const f64 },
@@ -107,7 +107,7 @@ fn inputs(comptime k: Ins, n: usize) switch (k) {
     };
 }
 
-fn outputs(comptime k: Outs, n: usize) switch (k) {
+fn outputs(comptime k: OutKind, n: usize) switch (k) {
     .f1 => struct { []f64 },
     .f2 => struct { []f64, []f64 },
     .f3 => struct { []f64, []f64, []f64 },
@@ -131,7 +131,7 @@ fn lastParam(comptime f: anytype) type {
 
 /// One batch row: `f(f64, [gpa,] inputs..., outputs..., params)`. The parameters are copied
 /// through memory the optimizer cannot see through, so they are runtime values as in a caller.
-fn W(comptime name: []const u8, comptime f: anytype, comptime ins: Ins, comptime outs: Outs, comptime needs_gpa: bool, comptime init: lastParam(f)) Row {
+fn W(comptime name: []const u8, comptime f: anytype, comptime ins: Ins, comptime outs: OutKind, comptime needs_gpa: bool, comptime init: lastParam(f)) Row {
     const P = lastParam(f);
     const G = struct {
         fn run(n: usize) usize {
@@ -146,7 +146,7 @@ fn W(comptime name: []const u8, comptime f: anytype, comptime ins: Ins, comptime
 }
 
 /// A row of a function with no parameters.
-fn W0(comptime name: []const u8, comptime f: anytype, comptime ins: Ins, comptime outs: Outs) Row {
+fn W0(comptime name: []const u8, comptime f: anytype, comptime ins: Ins, comptime outs: OutKind) Row {
     const G = struct {
         fn run(n: usize) usize {
             const args = .{f64} ++ inputs(ins, n) ++ outputs(outs, n);
