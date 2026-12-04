@@ -132,6 +132,7 @@ against every Zig release).
   a key is the caller's.
 - **Side-channel hardening of BLAKE2b beyond what `std.crypto` provides** (its inputs here are public).
 - **A caller-supplied nonce.** The nonce is derived (`BLAKE2b-192(epk ‖ pk)`, libsodium's), so it cannot be reused.
+- **A second Poly1305 to deduplicate (checked 2026-12-05).** Nothing to dedupe: `xsalsa20poly1305.zig` takes `chachapoly`'s `Poly1305` (the module's own copy was deleted 2026-11-26), and no non-test code in this module names `std.crypto.onetimeauth` or `std.crypto.aead.salsa_poly` (those appear only in the differential tests). A ReleaseSmall `open` probe (default profile, stripped, 2026-12-05) is 33 584 B in total, so no second MAC implementation of any size is in it. The only std Poly1305 in a sealedbox binary is the serial core `chachapoly` itself uses for short inputs, which is chachapoly's design, not duplication here.
 
 ## Verification
 

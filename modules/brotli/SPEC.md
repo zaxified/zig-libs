@@ -647,6 +647,7 @@ from source on the same payloads; the reference decode is the preallocated-buffe
   the part only `.q10`/`.q11` use (the shortest-path parse inside `compressBlock`, 62 KB shared with every level)
   is far below the 100 KB a knob must save, and a cap that removes the dictionary search (≤ `.q4`) would be a
   different library. No knob.
+  Re-measured 2026-12-05 (ReleaseSmall, stripped, default profile, one `decompress` call vs `compress` + `decompress`): decoder-only probe 168 752 B, encode + decode probe 666 256 B, so the encoder adds ~497 KB, but only to a consumer that calls it; a decoder-only consumer already carries none of it (Sema is lazy), so a knob has nothing to remove for them and cannot remove what an encoding consumer uses. No knob.
 - **The last distances' neighbours at `.q9` (google qualities 7–9 try 10 or 16 distances: the ring's four and
   the last and second-last ±1..3):** built and measured on the bench payloads, `.q9` sizes json 28 937 → 28 941
   B, html 13 434 → 13 435, text 50 978 → 50 979, font 115 736 → 115 557 (−0.15 %); the synthetic
