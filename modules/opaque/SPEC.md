@@ -388,7 +388,7 @@ asks for one for grade 1-2).
   undefined behaviour in ReleaseFast on a value their caller passes; they are checked
   `@panic`s with a message now. No entry point can reach them: every internal call asks for
   at most `masked_response_length` bytes, passes a hash or `""`, and `checkIdentities` runs
-  before any `i2osp2`. Their exact boundaries (255 blocks, 0xffff, 255 bytes) are tested.
+  before any `i2osp2`. Their exact boundaries (255 blocks, 0xffff, 255 bytes) are tested; the 255-block test found that the block counter overflowed after the last block (fixed: `+%=`).
 - **Internal invariants:** `Argon2idKsf`/`ScryptKsf`'s `ctx.?` is set by their own
   `ksf()`; `deriveSecret`'s label bound is a `comptime` assert; the `@intCast`s are the
   ones above, guarded.

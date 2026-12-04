@@ -375,7 +375,7 @@ pub fn Opaque(comptime C: type) type {
             var t: [Nx]u8 = undefined;
             var off: usize = 0;
             var i: u8 = 1;
-            while (off < out.len) : (i += 1) {
+            while (off < out.len) : (i +%= 1) { // wraps only after the 255th block, when the loop ends
                 var mac = C.Hmac.init(prk);
                 if (i > 1) mac.update(&t);
                 for (info_parts) |part| mac.update(part);
