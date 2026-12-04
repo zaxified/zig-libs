@@ -477,12 +477,18 @@ pub fn exportKeyingMaterial(c: *const Client, label: []const u8, context: ?[]con
             inline else => |k| try tls13Export(HashOf(k), e.secret[0..HashOf(k).digest_length], label, context orelse "", out),
         },
         .tls12 => |*e| {
-            for ([_][]const u8{ "client finished", "server finished", "master secret", "key expansion", "extended master secret" }) |r|
-                if (mem.eql(u8, label, r)) return error.ExporterLabelReserved;
-            switch (e.hash) {
-                inline .sha256, .sha384 => |k| try tls12Export(HashOf(k), &e.master, &e.randoms, label, context, out),
+            const alg: tls13.prf12.HashAlg = switch (e.hash) {
+                .sha256 => .sha256,
+                .sha384 => .sha384,
                 .sha512 => unreachable, // no TLS 1.2 suite here uses SHA-512
-            }
+            };
+            // RFC 5705 §4 through the shared TLS 1.2 PRF (P_hash temporaries
+            // wiped); it refuses the PRF's own labels first, then a context
+            // over its u16 length field.
+            tls13.prf12.exportKeyingMaterial(alg, &e.master, e.randoms[0..32], e.randoms[32..64], label, context, out) catch |err| return switch (err) {
+                error.ReservedLabel => error.ExporterLabelReserved,
+                error.ContextTooLong => error.ExporterLengthInvalid,
+            };
         },
     }
 }
@@ -516,36 +522,6 @@ fn tls13Export(comptime H: type, secret: *const [H.digest_length]u8, label: []co
     var ctx_hash: [H.digest_length]u8 = undefined;
     H.hash(context, &ctx_hash, .{});
     try expandLabelRt(H, &derived, "exporter", &ctx_hash, out);
-}
-
-/// RFC 5705 §4: PRF(master, label, client_random ‖ server_random [‖ u16
-/// context length ‖ context]) with the suite's P_hash (RFC 5246 §5).
-fn tls12Export(comptime H: type, master: *const [48]u8, randoms: *const [64]u8, label: []const u8, context: ?[]const u8, out: []u8) ExportError!void {
-    const Hmac = crypto.auth.hmac.Hmac(H);
-    if (context) |ctx| if (ctx.len > 0xffff) return error.ExporterLengthInvalid;
-    var ctx_len: [2]u8 = undefined;
-    if (context) |ctx| mem.writeInt(u16, &ctx_len, @intCast(ctx.len), .big);
-    const seed = [_][]const u8{ label, randoms, if (context != null) &ctx_len else "", context orelse "" };
-    var a: [Hmac.mac_length]u8 = undefined; // A(1) = HMAC(secret, seed)
-    defer crypto.secureZero(u8, &a);
-    {
-        var h = Hmac.init(master);
-        for (seed) |part| h.update(part);
-        h.final(&a);
-    }
-    var off: usize = 0;
-    while (off < out.len) {
-        var block: [Hmac.mac_length]u8 = undefined;
-        defer crypto.secureZero(u8, &block);
-        var h = Hmac.init(master);
-        h.update(&a);
-        for (seed) |part| h.update(part);
-        h.final(&block);
-        const k = @min(block.len, out.len - off);
-        @memcpy(out[off..][0..k], block[0..k]);
-        off += k;
-        Hmac.create(&a, &a, master);
-    }
 }
 
 fn fillInfo(ci: *ConnectionInfo, version: tls.ProtocolVersion, suite: tls.CipherSuite, group: ?tls.NamedGroup, alpn: ?[]const u8, hrr: bool, ems: bool) void {

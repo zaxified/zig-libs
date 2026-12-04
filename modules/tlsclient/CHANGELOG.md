@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the TLS 1.2 RFC 5705 exporter (`exportKeyingMaterial` on a TLS 1.2 connection) runs on `tls13.prf12.exportKeyingMaterial` instead of tlsclient's own P_hash copy (duplicate-code pass #6). Same bytes, same errors (`ExporterLabelReserved` for a PRF label, `ExporterLengthInvalid` for a context over 65535 octets), temporaries wiped as before.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the test-only wipe-spy allocator in tlsclient's tests is `testkit.WipeSpy` (duplicate-code pass #23).
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the test-only DER TLV builder(s) in tlsclient's tests are `testkit.der` (duplicate-code pass #3); fixtures that wrote a non-minimal `0x82` length below 256 now get the minimal form.
 - **2026-12-03** — **Tests:** delta mutation audit over the post-quantum changes (91/103): new tests pin the ML-DSA client-key paths, the anchored TLS 1.2 resumption with and without `connection_info`, the certificate-verify scheme checks and the fuzz targets' refusals. No behaviour change.

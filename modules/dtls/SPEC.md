@@ -411,7 +411,8 @@ engine, unchanged):
 §4.2's 12-byte headers, which the transcript hashes too, §4.2.6). Record
 protection RFC 6347 §4.1.2.1 over RFC 5288 (GCM: 4-byte salt + 8-byte
 explicit nonce = this record's epoch‖sequence) and RFC 7905 (ChaCha: IV xor
-epoch‖sequence). Key derivation `prf12.zig` (RFC 5246 §5 P_SHA256 /
+epoch‖sequence). Key derivation `tls13.prf12` (moved
+from `prf12.zig` here 2026-12-04, still re-exported as `dtls.prf12`; RFC 5246 §5 P_SHA256 /
 P_SHA384, RFC 7627 master secret, key block, Finished, RFC 5705 exporter).
 ECDHE groups X25519, secp256r1, secp384r1 (`tls13.kex`). Signatures
 (`sig12.zig`): every `tls13.certverify` scheme except ML-DSA, then

@@ -18,19 +18,9 @@ const std = @import("std");
 const keyschedule = @import("keyschedule.zig");
 const tls13_transcript = @import("tls13").transcript;
 
-/// The hash of a TLS 1.3 / DTLS 1.3 cipher suite.
-pub const HashAlg = enum {
-    sha256,
-    sha384,
-
-    /// `Hash.length` (RFC 8446 §7.1).
-    pub fn len(self: HashAlg) usize {
-        return switch (self) {
-            .sha256 => 32,
-            .sha384 => 48,
-        };
-    }
-};
+/// The hash of a TLS 1.3 / DTLS 1.3 cipher suite: `tls13.prf12.HashAlg`,
+/// the same type the DTLS 1.2 PRF takes (`sha256` / `sha384`, `len()`).
+pub const HashAlg = @import("tls13").prf12.HashAlg;
 
 /// The longest `Hash.length` of any wired suite.
 pub const max_hash_len = 48;

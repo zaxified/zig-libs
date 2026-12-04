@@ -54,7 +54,12 @@ needs, so each is written, anchored and audited once:
 - the RFC 8446 §7.1 key schedule (`keyschedule.zig`);
 - the RFC 8446 §4.4.3 CertificateVerify signed content and sign/verify, and the `PublicKey` of a certificate's or raw public key's SubjectPublicKeyInfo (`certverify.publicKeyFromCert`, `publicKeyFromSpkiDer`: RSA, ECDSA P-256/384/521, Ed25519, ML-DSA, through `x509`'s bounds-checked walk; the one place both engines read a peer's key) (`certverify.zig`);
 - the (EC)DHE key exchange for x25519, secp256r1, secp384r1, secp521r1, ffdhe2048..ffdhe8192, ML-KEM-512/768/1024 and the hybrids X25519MLKEM768, SecP256r1MLKEM768 and SecP384r1MLKEM1024 (`kex.zig`, `ffdhe.zig`);
-- the handshake transcript hash, generic over the suite hash (`transcript.zig`).
+- the handshake transcript hash, generic over the suite hash (`transcript.zig`);
+- the TLS 1.2 key derivation (`prf12.zig`, moved from `dtls` 2026-12-04): the RFC 5246 §5 PRF
+  (`P_SHA256` / `P_SHA384`, its A(i) and block temporaries wiped), RFC 5246 §8.1 / RFC 7627 §4
+  master secret, §6.3 key block, §7.4.9 Finished and the RFC 5705 §4 exporter (reserved PRF
+  labels refused, context over 65535 octets refused) — `dtls`'s DTLS 1.2 and `tlsclient`'s
+  TLS 1.2 exporter share it. Its `HashAlg` (`sha256` / `sha384`) is also `dtls`'s suite hash.
 
 **Not here:** anything that sends, parses or decides — handshake messages, the state machine,
 record protection, certificate chain verification (policy and anchors differ per engine), choosing a signature scheme or
