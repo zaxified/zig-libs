@@ -4937,6 +4937,21 @@ test "gssencmode: GSSENCRequest first, the context over length-prefixed tokens, 
     try testing.expectEqual(@as(usize, 1), m.deinits);
 }
 
+test "gssencmode: AuthenticationOk inside the encryption satisfies require_auth=gss, as in libpq" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const server = comptime ("G" ++ gssPacket("srv1") ++ gssPacket("W" ++ trust_ok));
+    var p: Pipe = .init(testing.allocator, server);
+    p.read_fails = true;
+    p.splits = &.{ 1, 1 + 8 };
+    defer p.deinit();
+    var m: MockGss = .{};
+    const c = try gssConnect(io, &p, "host=db hostaddr=127.0.0.1 user=u sslmode=require require_auth=gss", &m);
+    try testing.expect(c.gssEncInUse() and c.used_gss);
+    c.close();
+}
+
 test "gssencmode: 'N' goes on with the next method on the same connection; required, it fails" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
