@@ -103,6 +103,17 @@ test "SecretKey.fromBytes rejects a dk whose H(ek) does not match" {
     try testing.expectError(error.InconsistentKey, MLKem768.SecretKey.fromBytes(&dk));
 }
 
+test "SecretKey.fromBytesInto zeroes `out` on error (documented contract)" {
+    const seed: [64]u8 = @splat(7);
+    const kp = MLKem768.KeyPair.generateDeterministic(seed);
+    var dk = kp.secret_key.toBytes();
+    dk[MLKem768.SecretKey.encoded_length - 40] ^= 1; // inside H(ek): the error comes after the fields were written
+    var out: MLKem768.SecretKey = undefined;
+    @memset(std.mem.asBytes(&out), 0xA5);
+    try testing.expectError(error.InconsistentKey, MLKem768.SecretKey.fromBytesInto(&out, &dk));
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&out), 0));
+}
+
 test "PublicKey.fromBytes rejects a coefficient ≥ q" {
     const seed: [64]u8 = @splat(9);
     const kp = MLKem512.KeyPair.generateDeterministic(seed);

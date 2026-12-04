@@ -3116,6 +3116,17 @@ test "ct timeout: the per-state list decodes through the view, without an alloca
     try testing.expect((try decodeCtTimeout(&.{})) == null);
 }
 
+test "decodeCtTimeout: both protocol attributes are required, either one alone is not enough" {
+    // NFTA_CT_TIMEOUT_L3PROTO (1, be16) alone, L4PROTO (2, u8) alone, then both.
+    const l3 = [_]u8{ 6, 0, 1, 0, 0, 2, 0, 0 };
+    const l4 = [_]u8{ 5, 0, 2, 0, 6, 0, 0, 0 };
+    try testing.expect((try decodeCtTimeout(&l3)) == null);
+    try testing.expect((try decodeCtTimeout(&l4)) == null);
+    const both = (try decodeCtTimeout(&(l3 ++ l4))).?;
+    try testing.expectEqual(@as(u16, 2), both.l3proto);
+    try testing.expectEqual(@as(u8, 6), both.l4proto);
+}
+
 test "decoders read the new set, chain and flowtable attributes" {
     const gpa = testing.allocator;
     var b = try Batch.init(gpa, 0, .{ .ack = false });

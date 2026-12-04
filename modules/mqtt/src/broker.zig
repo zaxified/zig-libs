@@ -10260,6 +10260,7 @@ test "review F8: expired retained and queued messages are swept, not left holdin
     try testing.expectEqual(@as(?usize, 0), b.sessionQueued("q"));
     try testing.expectEqual(@as(u64, 2), b.messagesExpired());
     try testing.expectEqual(@as(usize, 0), b.retainedBytes());
+    try testing.expectEqual(@as(usize, 0), b.queued_total.load(.monotonic)); // the swept queue gave its bytes back
 }
 
 test "review F11: a PUBREC for a QoS 1 id is an unknown QoS 2 id (0x92), and changes nothing" {
@@ -11730,4 +11731,334 @@ test "Shared Subscription groups live in a trie: wildcard shapes, $-topics, many
     try testing.expectEqual(@as(usize, 44), b.shared.items.len);
     try testing.expectEqual(Disposition.keep, try feedPublish(&b, pubc, .{ .topic = "room/0", .payload = "v" }));
     try testing.expect((try ts[0].next()) != null);
+}
+
+// ── delta audit 2026-12-04: byte caps, group index, $SYS load, inline subscriber, outbox ──
+
+test "a session's queue bytes go down as messages leave, so the per-session cap frees up" {
+    var b = Broker.init(testing.allocator, .{ .max_queued_bytes = 10 });
+    defer b.deinit();
+    var t1 = TestTransport{};
+    const s1 = try connectSession(&b, &t1, "web", false, 0);
+    try feedSubscribe(&b, s1.conn, 1, &.{.{ .filter = "a", .qos = .at_least_once }});
+    b.remove(s1.conn);
+    try b.publish("a", "12345678", .at_least_once, false); // 1 + 8 = 9 of 10 bytes
+    try testing.expectEqual(@as(?usize, 1), b.sessionQueued("web"));
+    // The reconnect hands it out: the queue is empty and its bytes are free again.
+    var t2 = TestTransport{};
+    const s2 = try connectSession(&b, &t2, "web", false, 1);
+    try testing.expectEqual(@as(?usize, 0), b.sessionQueued("web"));
+    b.remove(s2.conn);
+    try b.publish("a", "12345678", .at_least_once, false); // fits again: 9 <= 10
+    try testing.expectEqual(@as(?usize, 1), b.sessionQueued("web"));
+    try testing.expectEqual(@as(u64, 0), b.queueDrops());
+}
+
+test "max_queued_bytes_total accepts a sum that equals the cap exactly" {
+    var b = Broker.init(testing.allocator, .{ .max_queued_bytes_total = 18 });
+    defer b.deinit();
+    for ([_][]const u8{ "web", "app" }) |id| {
+        var t = TestTransport{};
+        const s = try connectSession(&b, &t, id, false, 0);
+        try feedSubscribe(&b, s.conn, 1, &.{.{ .filter = "a", .qos = .at_least_once }});
+        b.remove(s.conn);
+    }
+    try b.publish("a", "12345678", .at_least_once, false); // 9 bytes for each: 18 = the cap
+    try testing.expectEqual(@as(usize, 18), b.queued_total.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), b.queueDrops());
+    try b.publish("a", "x", .at_least_once, false); // 2 more bytes each: past the cap
+    try testing.expectEqual(@as(u64, 2), b.queueDrops());
+}
+
+test "subscription bytes: an exact fit is accepted on restore, a refused restore and an UNSUBSCRIBE give them back" {
+    var b = Broker.init(testing.allocator, .{ .max_subscription_bytes_total = 5 });
+    defer b.deinit();
+    try b.restoreSession("r1", null, &.{ .{ .filter = "abc", .qos = .at_least_once }, .{ .filter = "de", .qos = .at_least_once } }, 0);
+    try testing.expectEqual(@as(usize, 5), b.subscription_bytes); // 3 + 2 = the cap
+    // Over the cap: refused, and the session it had half built is discarded with its bytes.
+    var b2 = Broker.init(testing.allocator, .{ .max_subscription_bytes_total = 5 });
+    defer b2.deinit();
+    try testing.expectError(error.TooManySubscriptions, b2.restoreSession("r2", null, &.{
+        .{ .filter = "abc", .qos = .at_least_once },
+        .{ .filter = "de", .qos = .at_least_once },
+        .{ .filter = "f", .qos = .at_least_once },
+    }, 0));
+    try testing.expectEqual(@as(usize, 0), b2.subscription_bytes);
+    try testing.expectEqual(@as(usize, 0), b2.sessionCount());
+    // UNSUBSCRIBE gives the bytes back.
+    var t = TestTransport{};
+    const c = try connectClient(&b2, &t, "c", 60, 0);
+    try feedSubscribe(&b2, c, 1, &.{.{ .filter = "abc" }});
+    try testing.expectEqual(@as(usize, 3), b2.subscription_bytes);
+    var ub: [32]u8 = undefined;
+    try b2.feed(c, try packet.encodeUnsubscribe(&ub, 2, &.{"abc"}));
+    try testing.expectEqual(Disposition.keep, try b2.process(c, 1));
+    try testing.expectEqual(@as(usize, 0), b2.subscription_bytes);
+}
+
+test "a PUBLISH whose shared groups hit max_fanout_matches is counted as truncated" {
+    var b = Broker.init(testing.allocator, .{ .max_fanout_matches = 1 });
+    defer b.deinit();
+    var tp = TestTransport{};
+    const pubc = try connectClient(&b, &tp, "P", 60, 0);
+    var ta = TestTransport{};
+    const ca = try connectClient(&b, &ta, "A", 60, 0);
+    try feedSubscribe(&b, ca, 1, &.{.{ .filter = "$share/a/t" }});
+    var tb = TestTransport{};
+    const cb = try connectClient(&b, &tb, "B", 60, 0);
+    try feedSubscribe(&b, cb, 1, &.{.{ .filter = "$share/b/t" }});
+    try testing.expectEqual(@as(u64, 0), b.fanoutTruncations());
+    try testing.expectEqual(Disposition.keep, try feedPublish(&b, pubc, .{ .topic = "t", .payload = "x" }));
+    try testing.expectEqual(@as(u64, 1), b.fanoutTruncations());
+}
+
+test "findShared returns each group's slot, also after a group in the middle is dropped" {
+    var b = Broker.init(testing.allocator, .{});
+    defer b.deinit();
+    var ts: [3]TestTransport = .{ .{}, .{}, .{} };
+    var conns: [3]*Connection = undefined;
+    const names = [3][]const u8{ "$share/g1/a", "$share/g2/b", "$share/g3/c" };
+    for (0..3) |i| {
+        var idb: [4]u8 = undefined;
+        conns[i] = try connectClient(&b, &ts[i], try std.fmt.bufPrint(&idb, "m{d}", .{i}), 60, 0);
+        try feedSubscribe(&b, conns[i], 1, &.{.{ .filter = names[i] }});
+    }
+    for (b.shared.items, 0..) |g, i| try testing.expectEqual(@as(?usize, i), b.findShared(g.full));
+    var ub: [32]u8 = undefined;
+    try b.feed(conns[0], try packet.encodeUnsubscribe(&ub, 2, &.{names[0]}));
+    try testing.expectEqual(Disposition.keep, try b.process(conns[0], 1));
+    try testing.expectEqual(@as(usize, 2), b.shared.items.len);
+    for (b.shared.items, 0..) |g, i| {
+        try testing.expectEqual(i, g.pos);
+        try testing.expectEqual(@as(?usize, i), b.findShared(g.full));
+    }
+}
+
+test "Index and GroupIndex, directly: a leading wildcard skips '$' topics, a cap is flagged where it cuts, pruning keeps live nodes" {
+    const a = testing.allocator;
+    const owner: Owner = .{ .session = @ptrFromInt(@alignOf(Session) * 4) };
+    var idx: Index = .{};
+    defer idx.deinit(a);
+    try idx.add(a, "+/y", .{ .owner = owner, .qos = .at_most_once });
+    var refs: std.ArrayListUnmanaged(SubRef) = .empty;
+    defer refs.deinit(a);
+    try testing.expect(!try idx.collect(a, "$s/y", &refs, 10)); // 4.7.2: '+' does not match a '$' first level
+    try testing.expectEqual(@as(usize, 0), refs.items.len);
+    try testing.expect(!try idx.collect(a, "q/y", &refs, 10));
+    try testing.expectEqual(@as(usize, 1), refs.items.len);
+
+    var g_h = Shared{ .full = @constCast("$share/g/#"), .filter = "#" };
+    var g_h2 = Shared{ .full = @constCast("$share/h/#"), .filter = "#" };
+    var g_qz = Shared{ .full = @constCast("$share/g/q/z"), .filter = "q/z" };
+    var g_a = Shared{ .full = @constCast("$share/g/a"), .filter = "a" };
+    var g_ap = Shared{ .full = @constCast("$share/g/a/+/x"), .filter = "a/+/x" };
+    var gs: std.ArrayListUnmanaged(*Shared) = .empty;
+    defer gs.deinit(a);
+
+    // Cap reached on arriving at a node: flagged, even if that node has nothing more.
+    var g1: GroupIndex = .{};
+    defer g1.deinit(a);
+    try g1.add(a, "#", &g_h);
+    try g1.add(a, "q/z", &g_qz);
+    try testing.expect(try g1.collect(a, "q/y", &gs, 1));
+    try testing.expectEqual(@as(usize, 1), gs.items.len);
+    gs.clearRetainingCapacity();
+    try testing.expect(!try g1.collect(a, "q/y", &gs, 2)); // room to spare: not flagged
+    try testing.expectEqual(@as(usize, 1), gs.items.len);
+
+    // Two groups in one list, cap 1: the second is refused and the cut is flagged.
+    var g2: GroupIndex = .{};
+    defer g2.deinit(a);
+    try g2.add(a, "#", &g_h);
+    try g2.add(a, "#", &g_h2);
+    gs.clearRetainingCapacity();
+    try testing.expect(try g2.collect(a, "q", &gs, 1));
+    try testing.expectEqual(@as(usize, 1), gs.items.len);
+
+    // Removing "a" must keep the node that still has a '+' child; removing the
+    // last group prunes the whole path.
+    var g3: GroupIndex = .{};
+    defer g3.deinit(a);
+    try g3.add(a, "a", &g_a);
+    try g3.add(a, "a/+/x", &g_ap);
+    g3.remove(a, "a", &g_a);
+    gs.clearRetainingCapacity();
+    try testing.expect(!try g3.collect(a, "a/k/x", &gs, 10));
+    try testing.expectEqual(@as(usize, 1), gs.items.len);
+    try testing.expect(gs.items[0] == &g_ap);
+    g3.remove(a, "a/+/x", &g_ap);
+    try testing.expectEqual(@as(u32, 0), g3.root.children.count());
+}
+
+test "$SYS load: a window that is not one minute, and held bytes count what is queued for a session" {
+    var b = Broker.init(testing.allocator, .{ .sys_interval_ms = 1000 });
+    defer b.deinit();
+    var to = TestTransport{};
+    const o = try connectClient(&b, &to, "O", 60, 0);
+    try feedSubscribe(&b, o, 1, &.{.{ .filter = "$SYS/broker/#" }});
+    _ = (try to.next()).?;
+    var ts = TestTransport{};
+    const s = try connectSession(&b, &ts, "S", false, 0);
+    try feedSubscribe(&b, s.conn, 1, &.{.{ .filter = "a", .qos = .at_least_once }});
+    b.remove(s.conn);
+    try testing.expectEqual(@as(usize, 45), b.publishSys(0));
+    _ = try SysSeen.drain(&to);
+
+    var tx = TestTransport{};
+    const x = try connectClient(&b, &tx, "X", 60, 0);
+    // Two PUBLISHes in half a minute: 4 per minute. The first is queued for S (1 + 8 bytes).
+    try testing.expectEqual(Disposition.keep, try feedPublish(&b, x, .{ .topic = "a", .payload = "12345678", .qos = .at_least_once, .packet_id = 1 }));
+    try testing.expectEqual(Disposition.keep, try feedPublish(&b, x, .{ .topic = "z", .payload = "x" }));
+    try testing.expectEqual(@as(usize, 45), b.publishSys(30_000));
+    const r = try SysSeen.drain(&to);
+    // rate * (1 - e^(-0.5/w)) with w = 1, 5, 15 minutes.
+    try testing.expectEqualStrings("1.57", r.get("$SYS/broker/load/publish/received/1min").?);
+    try testing.expectEqualStrings("0.38", r.get("$SYS/broker/load/publish/received/5min").?);
+    try testing.expectEqualStrings("0.13", r.get("$SYS/broker/load/publish/received/15min").?);
+    try testing.expectEqual(@as(u64, 9), try r.num("$SYS/broker/heap/current"));
+}
+
+test "InlineSubscriber: the packet id wraps past 65535 to 1, a clean session leaves nothing behind, a refused attach leaves no connection" {
+    var b = Broker.init(testing.allocator, .{});
+    defer b.deinit();
+    var log: InlineLog = .{};
+    var sub: InlineSubscriber = undefined;
+    try sub.attach(&b, "inl", InlineLog.record, &log, 0);
+    sub.next_packet_id = std.math.maxInt(u16);
+    try sub.subscribe("x", 0); // id 65535
+    try testing.expectEqual(@as(u16, 1), sub.next_packet_id); // 0 is not a valid id
+    try sub.subscribe("y", 0);
+    sub.detach();
+    try testing.expectEqual(@as(usize, 0), b.sessionCount());
+    try testing.expectEqual(@as(usize, 0), b.connections.items.len);
+    var s2: InlineSubscriber = undefined;
+    const long: [max_client_id + 1]u8 = @splat('a');
+    try testing.expectError(error.Refused, s2.attach(&b, &long, InlineLog.record, &log, 0));
+    try testing.expectEqual(@as(usize, 0), b.connections.items.len);
+}
+
+/// A loopback pair of connected streams for the `Outbox` tests below.
+const LoopPair = struct {
+    listener: std.Io.net.Server,
+    peer: std.Io.net.Stream,
+    srv: std.Io.net.Stream,
+
+    fn open(io: std.Io) !LoopPair {
+        const ip = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var listener = try ip.listen(io, .{ .reuse_address = true });
+        errdefer listener.deinit(io);
+        const peer = try listener.socket.address.connect(io, .{ .mode = .stream });
+        errdefer peer.close(io);
+        const srv = try listener.accept(io);
+        return .{ .listener = listener, .peer = peer, .srv = srv };
+    }
+
+    fn close(p: *LoopPair, io: std.Io) void {
+        p.srv.close(io);
+        p.peer.close(io);
+        p.listener.deinit(io);
+    }
+};
+
+test "Outbox, directly: the cap is exact, the flags refuse writes, the writer drains in order and honours broken / drain_close" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+
+    // The cap: 10 bytes fit exactly, one more breaks the outbox.
+    {
+        var p = LoopPair.open(io) catch |err| return testkit.loopbackSkip("loopback failed ({t})", .{err});
+        defer p.close(io);
+        var w: Watchdog = .{ .io = io, .stream = p.srv, .config = .{}, .write_timeout_ms = 1000, .start_ms = 0 };
+        var o: Outbox = .{ .io = io, .gpa = gpa, .stream = p.srv, .watch = &w, .secure = null, .cap = 10 };
+        defer o.deinit();
+        try o.put("123456");
+        try o.put("7890");
+        try testing.expect(!o.broken);
+        try testing.expectError(error.TransportFailed, o.put("1"));
+        try testing.expect(o.broken);
+        try testing.expectEqual(@as(usize, 10), o.pending.items.len);
+    }
+    // finish / closeAfterDrain set their own flag and each refuses further writes.
+    {
+        var p = LoopPair.open(io) catch |err| return testkit.loopbackSkip("loopback failed ({t})", .{err});
+        defer p.close(io);
+        var w: Watchdog = .{ .io = io, .stream = p.srv, .config = .{}, .start_ms = 0 };
+        var o1: Outbox = .{ .io = io, .gpa = gpa, .stream = p.srv, .watch = &w, .secure = null, .cap = 100 };
+        defer o1.deinit();
+        o1.finish();
+        try testing.expect(o1.done and !o1.drain_close and !o1.broken);
+        try testing.expectError(error.TransportFailed, o1.put("x"));
+        var o2: Outbox = .{ .io = io, .gpa = gpa, .stream = p.srv, .watch = &w, .secure = null, .cap = 100 };
+        defer o2.deinit();
+        o2.closeAfterDrain();
+        try testing.expect(o2.drain_close and !o2.done and !o2.broken);
+        try testing.expectError(error.TransportFailed, o2.put("x"));
+    }
+    // The writer sends what is pending, in order, clears its buffer and ends the write window.
+    {
+        var p = LoopPair.open(io) catch |err| return testkit.loopbackSkip("loopback failed ({t})", .{err});
+        defer p.close(io);
+        var w: Watchdog = .{ .io = io, .stream = p.srv, .config = .{}, .write_timeout_ms = 1000, .start_ms = 0 };
+        var o: Outbox = .{ .io = io, .gpa = gpa, .stream = p.srv, .watch = &w, .secure = null, .cap = 100 };
+        defer o.deinit();
+        try o.put("ab");
+        try o.put("c");
+        o.finish();
+        try o.run();
+        try testing.expectEqual(@as(usize, 0), o.pending.items.len);
+        try testing.expect(w.write_since == null);
+        var rb: [16]u8 = undefined;
+        var rd = p.peer.reader(io, &rb);
+        try testing.expectEqualStrings("abc", try rd.interface.takeArray(3));
+    }
+    // A broken outbox with nothing pending ends the writer at once.
+    {
+        var p = LoopPair.open(io) catch |err| return testkit.loopbackSkip("loopback failed ({t})", .{err});
+        defer p.close(io);
+        var w: Watchdog = .{ .io = io, .stream = p.srv, .config = .{}, .start_ms = 0 };
+        var o: Outbox = .{ .io = io, .gpa = gpa, .stream = p.srv, .watch = &w, .secure = null, .cap = 100, .broken = true };
+        defer o.deinit();
+        try o.run();
+    }
+    // A broken outbox does not write what is still pending.
+    {
+        var p = LoopPair.open(io) catch |err| return testkit.loopbackSkip("loopback failed ({t})", .{err});
+        defer p.close(io);
+        var w: Watchdog = .{ .io = io, .stream = p.srv, .config = .{}, .start_ms = 0 };
+        var o: Outbox = .{ .io = io, .gpa = gpa, .stream = p.srv, .watch = &w, .secure = null, .cap = 100 };
+        defer o.deinit();
+        try o.put("zz");
+        o.broken = true;
+        try o.run();
+        p.srv.shutdown(io, .both) catch {};
+        var rb: [16]u8 = undefined;
+        var rd = p.peer.reader(io, &rb);
+        try testing.expectError(error.EndOfStream, rd.interface.fillMore());
+    }
+    // drain_close with nothing pending shuts the stream down: the peer reads EOF.
+    {
+        var p = LoopPair.open(io) catch |err| return testkit.loopbackSkip("loopback failed ({t})", .{err});
+        defer p.close(io);
+        var w: Watchdog = .{ .io = io, .stream = p.srv, .config = .{}, .start_ms = 0 };
+        var o: Outbox = .{ .io = io, .gpa = gpa, .stream = p.srv, .watch = &w, .secure = null, .cap = 100 };
+        defer o.deinit();
+        o.closeAfterDrain();
+        try o.run();
+        var rb: [16]u8 = undefined;
+        var rd = p.peer.reader(io, &rb);
+        try testing.expectError(error.EndOfStream, rd.interface.fillMore());
+    }
+    // A socket transport with an outbox closes through it: drain, then shut down.
+    {
+        var p = LoopPair.open(io) catch |err| return testkit.loopbackSkip("loopback failed ({t})", .{err});
+        defer p.close(io);
+        var w: Watchdog = .{ .io = io, .stream = p.srv, .config = .{}, .start_ms = 0 };
+        var o: Outbox = .{ .io = io, .gpa = gpa, .stream = p.srv, .watch = &w, .secure = null, .cap = 100 };
+        defer o.deinit();
+        var st: SocketTransport = .{ .io = io, .stream = p.srv, .outbox = &o };
+        SocketTransport.closeFn(&st);
+        try testing.expect(o.drain_close);
+    }
 }

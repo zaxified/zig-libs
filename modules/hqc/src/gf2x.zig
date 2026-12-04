@@ -632,6 +632,38 @@ test "hqc ring: CLMUL+Karatsuba multiply == schoolbook oracle (differential)" {
     try testClmulDifferential(R256, 103);
 }
 
+test "run-time CLMUL detection agrees with the kernel's CPU flags (first call and cached)" {
+    // `cpuidPclmul` / `clmulAvailable` are what a baseline x86_64 build
+    // dispatches `mul` on; both multiplies give the same product, so only this
+    // reading of the bit tells a wrong answer. /proc/cpuinfo is the kernel's own
+    // reading of the same CPUID bit (same oracle as the crc32 module's test).
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) return error.SkipZigTest;
+    // Raw read: a procfs file reports size 0, and the first CPU's `flags` line is all that is needed.
+    const raw = std.os.linux.open("/proc/cpuinfo", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (std.os.linux.errno(raw) != .SUCCESS) return error.SkipZigTest;
+    const fd: i32 = @intCast(raw);
+    defer _ = std.os.linux.close(fd);
+    var buf: [16384]u8 = undefined;
+    const got = std.os.linux.read(fd, &buf, buf.len);
+    if (std.os.linux.errno(got) != .SUCCESS or got == 0) return error.SkipZigTest;
+    const text = buf[0..got];
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "flags")) continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        var has = false;
+        var toks = std.mem.tokenizeAny(u8, line[colon + 1 ..], " \t");
+        while (toks.next()) |t| {
+            if (std.mem.eql(u8, t, "pclmulqdq")) has = true;
+        }
+        try std.testing.expectEqual(has, cpuidPclmul());
+        try std.testing.expectEqual(has, clmulAvailable()); // may be the first call (cache empty)
+        try std.testing.expectEqual(has, clmulAvailable()); // the cached answer
+        return;
+    }
+    return error.SkipZigTest;
+}
+
 /// Differential (A1 finding M3): the word-batched `reduceProduct` must fold
 /// every extended accumulator identically to `reduceProductBitwiseRef`, the
 /// original bit-at-a-time definition. Random accumulators plus the two
