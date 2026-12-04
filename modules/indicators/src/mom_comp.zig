@@ -26,13 +26,8 @@ const pf = core.pf;
 const EmaCore = smooth.EmaCore;
 const NoSrc = smooth.NoSrc;
 
-const eps: f64 = 0.00000000000001; // TA_EPSILON
-fn isZero(v: f64) bool {
-    return (-eps < v) and (v < eps);
-}
-fn zeroScaled(v: f64, scale: f64) bool {
-    return @abs(v) <= eps * scale;
-}
+const isZero = core.isZero;
+const zeroScaled = core.zeroScaled;
 
 fn ema(period: usize, un: Unstable) Error!EmaCore {
     return EmaCore.init(.{ .period = period, .unstable = un });

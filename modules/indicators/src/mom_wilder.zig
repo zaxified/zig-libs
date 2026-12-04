@@ -25,10 +25,7 @@ pub const WilderParams = struct {
     unstable: Unstable = core.no_unstable,
 };
 
-const eps: f64 = 0.00000000000001; // TA_EPSILON
-fn isZero(v: f64) bool {
-    return (-eps < v) and (v < eps);
-}
+const isZero = core.isZero;
 
 fn trueRange(high: f64, low: f64, prev_close: f64) f64 {
     var range = high - low;

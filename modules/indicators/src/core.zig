@@ -138,6 +138,19 @@ pub inline fn nanSkip(p: anytype) bool {
     return false;
 }
 
+/// TA-Lib's `TA_EPSILON`.
+pub const ta_epsilon: f64 = 0.00000000000001;
+
+/// `-TA_EPSILON < v < TA_EPSILON` (TA-Lib's `TA_IS_ZERO`).
+pub inline fn isZero(v: f64) bool {
+    return (-ta_epsilon < v) and (v < ta_epsilon);
+}
+
+/// `fabs(v) <= TA_EPSILON * scale`
+pub inline fn zeroScaled(v: f64, scale: f64) bool {
+    return @abs(v) <= ta_epsilon * scale;
+}
+
 pub fn isNan(x: f64) bool {
     return std.math.isNan(x);
 }
