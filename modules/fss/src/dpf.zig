@@ -67,16 +67,19 @@ pub const KeyFormatError = error{
     UnsupportedKeyFormat,
 };
 
-/// branch-free `if (cond == 1) a else b` over a seed.
-inline fn selectSeed(cond: u1, a: Seed, b: Seed) Seed {
-    const m: u8 = 0 -% @as(u8, cond);
+/// branch-free `if (cond == 1) a else b` over a seed. File-pub: `dcf.zig` and
+/// `idpf.zig` select with this one copy. The mask goes through `secretMask`'s
+/// barrier, so LLVM cannot turn the select on a secret control bit into a jump.
+pub inline fn selectSeed(cond: u1, a: Seed, b: Seed) Seed {
+    const m: u8 = secretMask(u8, cond);
     var out: Seed = undefined;
     for (&out, a, b) |*o, x, y| o.* = (x & m) | (y & ~m);
     return out;
 }
 
-/// branch-free `if (cond == 1) a else b` over a control bit.
-inline fn selectBit(cond: u1, a: u1, b: u1) u1 {
+/// branch-free `if (cond == 1) a else b` over a control bit (file-pub, shared
+/// with `dcf.zig` and `idpf.zig`).
+pub inline fn selectBit(cond: u1, a: u1, b: u1) u1 {
     return (a & cond) | (b & ~cond);
 }
 
@@ -748,6 +751,16 @@ test "firstMismatch: a correct sharing passes, a wrong one is caught (REAL, no c
     // Corrupt one point → must be caught.
     e1[2] = D.G.add(e1[2], 1);
     try std.testing.expectEqual(@as(?usize, 2), D.firstMismatch(&e0, &e1, alpha, beta));
+}
+
+test "selectSeed / selectBit pick a on 1 and b on 0" {
+    const a: Seed = @splat(0xa5);
+    const b: Seed = @splat(0x3c);
+    try std.testing.expectEqual(a, selectSeed(1, a, b));
+    try std.testing.expectEqual(b, selectSeed(0, a, b));
+    try std.testing.expectEqual(@as(u1, 1), selectBit(1, 1, 0));
+    try std.testing.expectEqual(@as(u1, 0), selectBit(0, 1, 0));
+    try std.testing.expectEqual(@as(u1, 1), selectBit(0, 0, 1));
 }
 
 test "secretMask is 0 or all-ones at every width, at runtime and at comptime" {

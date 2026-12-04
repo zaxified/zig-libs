@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE (constant-time hardening):** `dcf.zig` and `idpf.zig` use `dpf.selectSeed` / `dpf.selectBit` instead of their own copies, and the seed select's mask now goes through `secretMask`'s barrier in `dpf.zig` too (it was a bare `0 -% cond`, unlike `dcf`/`idpf`). Same outputs; a select test in `dpf.zig`; ctgrind `fss` re-run.
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** killing tests and the first stack probe of `Dcf` from the 2026-11-25 delta mutation run.
 - **2026-11-21** — Added: `group.Vector(L, k)`, a homogeneous vector of `k` `Z_{2^{8L}}` components as a DPF output group (`DpfGroup`).
 - **2026-11-21** — Added: the incremental DPF `Idpf`/`IdpfWith` (`idpf.zig`, Boneh et al. S&P 2021 §4): one key pair, an output correction word per level, `evalPrefix` at any prefix length; its last level is `Dpf` share for share.
