@@ -244,6 +244,8 @@ pub fn BbandsStream(comptime T: type) type {
         up: f64,
         dn: f64,
         n: usize = 0,
+        p: BbandsParams,
+        buf0: []f64,
         last: ?BbandsOut(T) = null,
 
         pub fn bufLen(p: BbandsParams) Error!usize {
@@ -263,7 +265,14 @@ pub fn BbandsStream(comptime T: type) type {
                 .skip_v = plan.lb - plan.lb_sd,
                 .up = p.dev_up,
                 .dn = p.dev_dn,
+                .p = p,
+                .buf0 = buf,
             };
+        }
+        /// Back to the state `init` returned over the same buffer: no bar seen, `value()` null, the rings cleared.
+        pub fn reset(self: *Self) void {
+            @memset(self.buf0, 0.0);
+            self.* = init(self.p, self.buf0) catch unreachable; // the same parameters and buffer initialised it once
         }
         fn run(self: *Self, x: T, comptime dry: bool) ?BbandsOut(T) {
             const xv: f64 = x;

@@ -222,10 +222,15 @@ fn Rec3(comptime T: type, comptime Params: type, comptime Core: type) type {
         const Self = @This();
         c: MacdCore,
         skip: bool,
+        p: Params,
         last: ?MacdOut(T) = null,
 
         pub fn init(p: Params) Error!Self {
-            return .{ .c = try Core.init(p), .skip = nanSkip(p) };
+            return .{ .c = try Core.init(p), .skip = nanSkip(p), .p = p };
+        }
+        /// Back to the state `init` returned: no bar seen, `value()` null.
+        pub fn reset(self: *Self) void {
+            self.* = init(self.p) catch unreachable; // the same parameters initialised it once
         }
         pub fn update(self: *Self, x: T) ?MacdOut(T) {
             const xv: f64 = x;
@@ -408,6 +413,8 @@ pub fn MacdextStream(comptime T: type) type {
         skip_s: usize,
         lmax: usize,
         n: usize = 0,
+        p: MacdextParams,
+        buf0: []f64,
         last: ?MacdOut(T) = null,
 
         pub fn bufLen(p: MacdextParams) Error!usize {
@@ -424,7 +431,14 @@ pub fn MacdextStream(comptime T: type) type {
                 .skip_f = plan.lmax - plan.lb_fast,
                 .skip_s = plan.lmax - plan.lb_slow,
                 .lmax = plan.lmax,
+                .p = p,
+                .buf0 = buf,
             };
+        }
+        /// Back to the state `init` returned over the same buffer: no bar seen, `value()` null, the rings cleared.
+        pub fn reset(self: *Self) void {
+            @memset(self.buf0, 0.0);
+            self.* = init(self.p, self.buf0) catch unreachable; // the same parameters and buffer initialised it once
         }
         fn run(self: *Self, x: T, comptime dry: bool) ?MacdOut(T) {
             const xv: f64 = x;

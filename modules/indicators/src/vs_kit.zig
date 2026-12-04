@@ -251,7 +251,9 @@ pub fn Stream(comptime T: type, comptime Core: type) type {
         pub const Output = Core.Outputs(T);
         c: Core,
         buf: []f64 = &.{},
+        scratch: []f64 = &.{},
         ring: usize = 0,
+        p: Core.Params,
         last: ?Output = null,
 
         /// Number of f64 the caller must provide to `init` (windowed cores).
@@ -264,12 +266,20 @@ pub fn Stream(comptime T: type, comptime Core: type) type {
             if (buf.len < need) return error.BadParam;
             const rl = Core.ringLen(p);
             const c = if (@hasDecl(Core, "scratchLen")) try Core.init(p, buf[rl * K .. need]) else try Core.init(p);
-            return .{ .c = c, .buf = buf[0 .. rl * K], .ring = rl };
+            return .{ .c = c, .buf = buf[0 .. rl * K], .scratch = buf[rl * K .. need], .ring = rl, .p = p };
         }
         fn initPlain(p: Core.Params) Error!Self {
-            return .{ .c = try Core.init(p) };
+            return .{ .c = try Core.init(p), .p = p };
         }
         pub const init = if (Core.windowed) initBuf else initPlain;
+
+        /// Back to the state `init` returned: no bar seen, `value()` null, the ring cleared.
+        pub fn reset(self: *Self) void {
+            const fresh = if (comptime @hasDecl(Core, "scratchLen")) Core.init(self.p, self.scratch) else Core.init(self.p);
+            self.c = fresh catch unreachable; // the same parameters initialised it once
+            self.last = null;
+            @memset(self.buf, 0.0);
+        }
 
         /// Feed one bar; null until the lookback is satisfied.
         pub fn update(self: *Self, in: Input) ?Output {
@@ -329,6 +339,10 @@ pub fn SingleStream(comptime T: type, comptime Core: type) type {
         }
         pub fn value(self: *const Self) ?Output {
             return self.s.value();
+        }
+        /// Back to the state `init` returned: no bar seen, `value()` null, the ring cleared.
+        pub fn reset(self: *Self) void {
+            self.s.reset();
         }
     };
 }
