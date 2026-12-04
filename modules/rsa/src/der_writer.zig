@@ -17,38 +17,22 @@
 //! `marshal.zig`, which writes them by position.
 
 const std = @import("std");
+const asn1ber = @import("asn1ber");
 
 pub const Error = std.mem.Allocator.Error;
 
 pub const Builder = struct {
     a: std.mem.Allocator,
 
-    /// Identifier + definite length in minimal form (short form below 128,
-    /// else `0x80 | n` and n big-endian octets). Returns the header length.
-    fn encodeHeader(buf: *[2 + @sizeOf(usize)]u8, tag: u8, len: usize) usize {
-        buf[0] = tag;
-        if (len < 0x80) {
-            buf[1] = @intCast(len);
-            return 2;
-        }
-        const n: usize = @sizeOf(usize) - @clz(len) / 8;
-        buf[1] = @intCast(0x80 | n);
-        var v = len;
-        var i = n;
-        while (i > 0) : (i -= 1) {
-            buf[1 + i] = @truncate(v);
-            v >>= 8;
-        }
-        return 2 + n;
-    }
-
-    /// One TLV with an explicit identifier octet and already-built content.
+    /// One TLV with an explicit identifier octet and already-built content;
+    /// the header is `asn1ber`'s minimal form (short below 128, else `0x80 | n`
+    /// and n big-endian octets).
     pub fn tlv(d: Builder, tag: u8, content: []const u8) Error![]const u8 {
-        var head: [2 + @sizeOf(usize)]u8 = undefined;
-        const head_len = encodeHeader(&head, tag, content.len);
-        const out = try d.a.alloc(u8, head_len + content.len);
-        @memcpy(out[0..head_len], head[0..head_len]);
-        @memcpy(out[head_len..], content);
+        const head: asn1ber.HeaderBytes = .init(tag, content.len);
+        const h = head.slice();
+        const out = try d.a.alloc(u8, h.len + content.len);
+        @memcpy(out[0..h.len], h);
+        @memcpy(out[h.len..], content);
         return out;
     }
 
