@@ -19,10 +19,6 @@ const pf = core.pf;
 const EmaCore = smooth.EmaCore;
 const VarCore = bands.VarCore;
 
-fn emaLb(period: usize, un: Unstable) usize {
-    return EmaCore.lookbackOf(period, un, .sma);
-}
-
 // ── ADR ─────────────────────────────────────────────────────────────────────
 
 pub const AdrParams = struct { period: usize = 14 };
@@ -246,7 +242,7 @@ pub const CviCore = struct {
         return p.roc + 1;
     }
     pub fn lookback(p: Params) usize {
-        return emaLb(p.period, p.unstable) + p.roc;
+        return smooth.emaLb(p.period, p.unstable) + p.roc;
     }
     pub fn init(p: Params) Error!CviCore {
         try validate(p);
@@ -356,12 +352,12 @@ pub const MassiCore = struct {
         return p.slow;
     }
     pub fn lookback(p: Params) usize {
-        return emaLb(p.fast, p.unstable) * 2 + (p.slow - 1);
+        return smooth.emaLb(p.fast, p.unstable) * 2 + (p.slow - 1);
     }
     pub fn init(p: Params) Error!MassiCore {
         try validate(p);
         const bk = EmaCore.betaK(p.fast);
-        const pipe = MassiPipe{ .fast = p.fast, .lem = emaLb(p.fast, p.unstable), .beta = bk[0], .k = bk[1] };
+        const pipe = MassiPipe{ .fast = p.fast, .lem = smooth.emaLb(p.fast, p.unstable), .beta = bk[0], .k = bk[1] };
         return .{ .slow = p.slow, .lb = lookback(p), .cur = pipe, .lag = pipe };
     }
     pub fn step(self: *MassiCore, src: anytype, b: In) ?f64 {

@@ -18,10 +18,6 @@ const MaType = core.MaType;
 const pf = core.pf;
 const EmaCore = smooth.EmaCore;
 
-fn emaLb(period: usize, un: Unstable) usize {
-    return EmaCore.lookbackOf(period, un, .sma);
-}
-
 /// Accumulation / distribution step shared by AD, ADOSC (and the money flow
 /// volume of CMF): `(close-low - (high-close)) / (high-low) * volume`.
 fn mfv(h: f64, l: f64, c: f64, v: f64) f64 {
@@ -126,7 +122,7 @@ pub const AdoscCore = struct {
             .bars => 0,
             else => adoscAuto(p.fast, p.slow),
         };
-        return emaLb(@max(p.fast, p.slow), p.unstable) + auto;
+        return smooth.emaLb(@max(p.fast, p.slow), p.unstable) + auto;
     }
     pub fn init(p: Params) Error!AdoscCore {
         try validate(p);
@@ -262,7 +258,7 @@ pub const EfiCore = struct {
         return 0;
     }
     pub fn lookback(p: Params) usize {
-        return 1 + emaLb(p.period, p.unstable);
+        return 1 + smooth.emaLb(p.period, p.unstable);
     }
     pub fn init(p: Params) Error!EfiCore {
         try validate(p);
@@ -434,7 +430,7 @@ pub const KvoCore = struct {
             .auto4 => (21 * longest + 1) / 2 - (10 * longest + 1) / 2,
             .auto8 => (33 * longest + 1) / 2 - (19 * longest + 1) / 2,
         };
-        return 1 + emaLb(longest, p.unstable) + extra;
+        return 1 + smooth.emaLb(longest, p.unstable) + extra;
     }
     pub fn init(p: Params) Error!KvoCore {
         try validate(p);

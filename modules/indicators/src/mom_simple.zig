@@ -24,12 +24,8 @@ const Error = core.Error;
 const Unstable = core.Unstable;
 const pf = core.pf;
 
-const eps: f64 = 0.00000000000001; // TA_EPSILON
-
-/// `fabs(v) <= TA_EPSILON * scale`
-fn zeroScaled(v: f64, scale: f64) bool {
-    return @abs(v) <= eps * scale;
-}
+const eps = core.ta_epsilon;
+const zeroScaled = core.zeroScaled;
 
 pub fn PeriodParams(comptime default: usize) type {
     return struct { period: usize = default };
