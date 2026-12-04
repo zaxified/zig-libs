@@ -28,6 +28,9 @@ holds.
   Miller-Rabin `isProbablePrime`, element predicates and `compare`.
 - `nt` — constant-time `gcd`/`lcm`/`oddPart`/`divExact` on limb arrays; `safegcd` — the batched divsteps engine behind
   `DynModint.inverse`.
+- `prime` — the constant-time prime-candidate toolkit (`rsa`, `paillier`, `threshold_ecdsa` share it): the sieve with
+  reciprocal-multiplication remainders `bytesModCt`, `sieveRejects`/`sieveRejectsCt`, the candidate drawer `generate`,
+  `topBitsMatch` (FIPS 186-5 closeness guard), `setBitBe`, `bitLenBe`/`bitLenLimbs`, `limbsToBe`.
 - `asm_core`, `limbs`, `gate` — the asm kernels, the full-width limb helpers and the dispatch switch.
 
 `SPEC.md` has the design of each.

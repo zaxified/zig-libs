@@ -75,6 +75,12 @@ pub const nt = @import("nt.zig");
 /// two-problem `invert2`. `DynModint.inverse` runs on it.
 pub const safegcd = @import("safegcd.zig");
 
+/// The constant-time prime-candidate toolkit `rsa`, `paillier` and
+/// `threshold_ecdsa` share: the sieve (remainders by reciprocal
+/// multiplication), the candidate drawer `prime.generate`, `topBitsMatch`, the
+/// bit-length and limb-to-bytes helpers — see `prime.zig`.
+pub const prime = @import("prime.zig");
+
 pub const gate = @import("gate.zig");
 pub const asm_core = @import("asm_core.zig");
 pub const limbs = @import("limbs.zig");
@@ -86,6 +92,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = montint;
     _ = limbs;
+    _ = prime;
     _ = kat_vectors;
     _ = @import("field.zig");
     _ = @import("dyn.zig");

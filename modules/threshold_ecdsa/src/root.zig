@@ -710,9 +710,10 @@ const min_aux_hard_bits = 32;
 // so N_tilde = p̃·q̃ has a large-order group of squares whose order p'·q' we
 // can sample the secret exponent `lambda` from. This is the genuine number
 // theory the Phase-2a scaffold deferred; `AuxParams`' struct + codec were
-// already real. Reuses the same Miller-Rabin / trial-sieve shape
-// `paillier`/`rsa` establish (re-implemented locally — those are private to
-// their modules), typed onto `AuxModulus`.
+// already real. The trial-sieve table, its remainders and `setBitBe` are
+// `montint.prime`'s, shared with `paillier` and `rsa`; the candidate loops
+// stay here (safe prime p̃ = 2p' + 1 and Blum prime ≡ 3 mod 4 draw other low
+// bits and test a second number).
 
 const BigInt = std.math.big.int.Managed;
 
@@ -740,74 +741,19 @@ fn bigFromBytes(gpa: std.mem.Allocator, bytes: []const u8) !BigInt {
     return x;
 }
 
-/// Odd primes below 1024 for the trial-division pre-sieve (comptime sieve of
-/// Eratosthenes) — same construction as `paillier.sieve_primes`.
-const sieve_primes = blk: {
-    @setEvalBranchQuota(20_000);
-    const limit = 1024;
-    var composite = @as([limit]bool, @splat(false));
-    var count: usize = 0;
-    var i: usize = 3;
-    while (i < limit) : (i += 2) {
-        if (composite[i]) continue;
-        count += 1;
-        var j = i * i;
-        while (j < limit) : (j += 2 * i) composite[j] = true;
-    }
-    var list: [count]u16 = undefined;
-    var idx: usize = 0;
-    i = 3;
-    while (i < limit) : (i += 2) {
-        if (composite[i]) continue;
-        list[idx] = i;
-        idx += 1;
-    }
-    break :blk list;
-};
-
 /// Miller-Rabin rounds per candidate — matches `paillier.mr_rounds`
 /// (4^-64 = 2^-128 worst-case error per accepted candidate).
 const aux_mr_rounds = 64;
 
-/// `⌊2^32 / p⌋` for every sieve prime — the reciprocals `bytesModCt`
-/// multiplies by instead of dividing.
-const sieve_recips = blk: {
-    var out: [sieve_primes.len]u64 = undefined;
-    for (sieve_primes, &out) |sp, *m| m.* = (@as(u64, 1) << 32) / sp;
-    break :blk out;
-};
-
-/// Big-endian unsigned `bytes` mod `d` (`d < 2^10`, `m = ⌊2^32/d⌋`) without
-/// a division: per byte `x = 256·r + b < 2^18`, `q = ⌊x·m / 2^32⌋` is the
-/// true quotient or one less (the error is `< x / 2^32 < 1`), and one masked
-/// subtraction fixes the remainder. Constant time in the bytes: a hardware
-/// or compiler-rt division takes value-dependent time, and the sieve runs
-/// on the secret candidate that ends up being the prime (was
-/// `u128 % u64`).
-fn bytesModCt(bytes: []const u8, d: u64, m: u64) u64 {
-    var r: u64 = 0;
-    for (bytes) |b| {
-        const x = (r << 8) | b;
-        const q = (x * m) >> 32;
-        const rr = x - q * d; // in [0, 2d)
-        const ge = 1 -% ((rr -% d) >> 63); // 1 iff rr >= d
-        r = rr - (d & (0 -% ge));
-    }
-    return r;
-}
-
 /// True when some sieve prime divides the big-endian `candidate`. Every
-/// remainder is computed (`bytesModCt`) and the zero flags are OR-ed, so the
-/// one branch is the verdict — a candidate that survives (the secret prime)
-/// takes the same path as every other survivor. `pub` for the ctgrind
-/// harness (target `prime`).
+/// remainder is computed (`montint.prime.bytesModCt`, a multiplication by a
+/// reciprocal: a hardware or compiler-rt division takes value-dependent time,
+/// and the sieve runs on the secret candidate that ends up being the prime) and
+/// the zero flags are OR-ed, so the one branch is the verdict — a candidate
+/// that survives (the secret prime) takes the same path as every other
+/// survivor. `pub` for the ctgrind harness (target `prime`).
 pub fn sieveRejects(candidate: []const u8) bool {
-    var hit: u64 = 0;
-    for (sieve_primes, sieve_recips) |sp, m| {
-        const r = bytesModCt(candidate, sp, m);
-        hit |= (r -% 1) >> 63; // 1 iff r == 0 (r < 2^10)
-    }
-    return montint.nt.blackBox(hit) != 0;
+    return montint.prime.sieveRejectsCt(candidate);
 }
 
 /// In-place big-endian right shift by `s` bits — mirrors `paillier.shrBytesBe`.
@@ -821,11 +767,6 @@ fn shrBytesBe(buf: []u8, s: usize) void {
         const hi: u16 = if (i >= byte_sh + 1) buf[i - byte_sh - 1] else 0;
         buf[i] = @truncate(((hi << 8) | lo) >> bit_sh);
     }
-}
-
-/// Set bit `bit` (LSB = 0) of a big-endian byte string.
-fn setBitBe(buf: []u8, bit: usize) void {
-    buf[buf.len - 1 - bit / 8] |= @as(u8, 1) << @intCast(bit % 8);
 }
 
 /// Miller-Rabin probable-prime test. `m` must be odd (every `AuxModulus` is)
@@ -883,8 +824,8 @@ fn generateSafePrime(random: std.Random, prime_bits: usize, out: []u8) void {
     candidates: while (true) {
         random.bytes(out);
         out[0] &= top_mask;
-        setBitBe(out, prime_bits - 1); // exact bit length…
-        setBitBe(out, prime_bits - 2); // …and p̃·q̃ >= 2^(2·prime_bits - 1)
+        montint.prime.setBitBe(out, prime_bits - 1); // exact bit length…
+        montint.prime.setBitBe(out, prime_bits - 2); // …and p̃·q̃ >= 2^(2·prime_bits - 1)
         out[out.len - 1] |= 0x03; // p̃ ≡ 3 (mod 4): odd AND p' = (p̃-1)/2 odd
 
         // p' = (p̃ - 1) / 2, computed for the sieve + its own primality test.
@@ -914,8 +855,8 @@ fn generateBlumPrime(random: std.Random, prime_bits: usize, out: []u8) void {
     candidates: while (true) {
         random.bytes(out);
         out[0] &= top_mask;
-        setBitBe(out, prime_bits - 1);
-        setBitBe(out, prime_bits - 2);
+        montint.prime.setBitBe(out, prime_bits - 1);
+        montint.prime.setBitBe(out, prime_bits - 2);
         out[out.len - 1] |= 0x03; // ≡ 3 (mod 4)
         if (sieveRejects(out)) continue :candidates;
         if (isProbablePrimeBE(out, prime_bits, random)) return;
@@ -3420,10 +3361,10 @@ test "bytesModCt equals % for every sieve prime, and sieveRejects finds a small 
     var buf: [128]u8 = undefined;
     for (0..64) |_| {
         random.bytes(&buf);
-        for (sieve_primes, sieve_recips) |sp, m| {
+        for (montint.prime.sieve_primes, montint.prime.sieve_reciprocals) |sp, m| {
             var r: u64 = 0;
             for (buf) |b| r = @intCast(((@as(u128, r) << 8) | b) % sp);
-            try testing.expectEqual(r, bytesModCt(&buf, sp, m));
+            try testing.expectEqual(r, montint.prime.bytesModCt(&buf, sp, m));
         }
     }
     // 1021 (the largest sieve prime) times a large number: rejected. The top

@@ -617,7 +617,7 @@ fn fromPrimesImpl(p_bytes_in: []const u8, q_bytes_in: []const u8, comptime origi
     var nw: [2 * L]u64 = undefined;
     montint.limbs.mulSchoolbook(&nw, &pv, &qv);
     for (nw[modulus_bits / 64 ..]) |w| if (w != 0) return error.Overflow;
-    const n_bits = bitLen(nw[0..L]);
+    const n_bits = montint.prime.bitLenLimbs(nw[0..L]);
     // The factor checks run after the size cap: an oversized product stays
     // `Overflow`, and Miller-Rabin is never spent on it.
     if (origin == .checked) {
@@ -625,21 +625,21 @@ fn fromPrimesImpl(p_bytes_in: []const u8, q_bytes_in: []const u8, comptime origi
         if (factorsTooClose(&pv, &qv, n_bits)) return error.InvalidPrimes;
     }
     var n_buf: [modulus_bytes]u8 = undefined;
-    limbsToBe(nw[0..L], &n_buf);
+    montint.prime.limbsToBe(nw[0..L], &n_buf);
     const n = Modulus.fromBytes(&n_buf, .big) catch return error.InvalidPrimes; // rejects even n
 
     // n² and 3. g = n + 1 — public.
     var nsq_w: [2 * L]u64 = undefined;
     montint.limbs.mulSchoolbook(&nsq_w, nw[0..L], nw[0..L]);
     var nsq_buf: [modulus_sq_bytes]u8 = undefined;
-    limbsToBe(nsq_w[0..L], &nsq_buf); // n < 2^modulus_bits ⇒ n² fits
+    montint.prime.limbsToBe(nsq_w[0..L], &nsq_buf); // n < 2^modulus_bits ⇒ n² fits
     const n_sq = Modulus.fromBytes(&nsq_buf, .big) catch return error.InvalidPrimes;
     var gw: MontElem = nw[0..L].*;
     var one = MontParams.zero;
     one[0] = 1;
     _ = montint.limbs.addInto(&gw, &one);
     var g_buf: [modulus_sq_bytes]u8 = undefined;
-    limbsToBe(&gw, &g_buf);
+    montint.prime.limbsToBe(&gw, &g_buf);
     // Canonical mod n_sq per the Fe construction contract (n+1 < n² always).
     const g = Fe.fromBytes(n_sq, &g_buf, .big) catch return error.InvalidPrimes;
 
@@ -736,7 +736,7 @@ fn crtExponent(lam: *const MontElem, rv: *const MontElem, r1: *const MontElem, r
     var e: [2 * L]u64 = undefined;
     defer std.crypto.secureZero(u64, &e);
     montint.limbs.mulSchoolbook(&e, r1, &kr);
-    limbsToBe(e[0 .. modulus_bits / 64], out); // < r(r−1) < n < 2^modulus_bits
+    montint.prime.limbsToBe(e[0 .. modulus_bits / 64], out); // < r(r−1) < n < 2^modulus_bits
 }
 
 /// A montint modulus for a square of known maximal length `bits2`.
@@ -750,23 +750,6 @@ fn below3(v: *const MontElem) bool {
     var hi: u64 = 0;
     for (v[1..]) |w| hi |= w;
     return hi == 0 and v[0] < 3;
-}
-
-/// Bit length of a PUBLIC limb value (scans from the top).
-fn bitLen(v: []const u64) usize {
-    var i: usize = v.len;
-    while (i > 0) : (i -= 1) {
-        if (v[i - 1] != 0) return 64 * (i - 1) + (64 - @clz(v[i - 1]));
-    }
-    return 0;
-}
-
-/// Little-endian limbs → big-endian bytes filling `out` (positions only).
-fn limbsToBe(v: []const u64, out: []u8) void {
-    for (out, 0..) |*o, i| {
-        const pos = out.len - 1 - i;
-        o.* = if (pos / 8 < v.len) @truncate(v[pos / 8] >> @intCast(8 * (pos % 8))) else 0;
-    }
 }
 
 // ── prime generation (mirrors `rsa`'s probable-prime search) ──────────────
@@ -794,61 +777,6 @@ fn limbsToBe(v: []const u64, out: []u8) void {
 /// Miller-Rabin rounds per candidate — see the section comment above.
 const mr_rounds = 64;
 
-/// Odd primes below 1024 for the trial-division pre-sieve, generated at
-/// comptime (sieve of Eratosthenes). Filters ~84% of random odd candidates
-/// with cheap byte-wise remainders before any Miller-Rabin modexp runs.
-const sieve_primes = blk: {
-    @setEvalBranchQuota(20_000);
-    const limit = 1024;
-    var composite = @as([limit]bool, @splat(false));
-    var count: usize = 0;
-    var i: usize = 3;
-    while (i < limit) : (i += 2) {
-        if (composite[i]) continue;
-        count += 1;
-        var j = i * i;
-        while (j < limit) : (j += 2 * i) composite[j] = true;
-    }
-    var list: [count]u16 = undefined;
-    var idx: usize = 0;
-    i = 3;
-    while (i < limit) : (i += 2) {
-        if (composite[i]) continue;
-        list[idx] = i;
-        idx += 1;
-    }
-    break :blk list;
-};
-
-/// `⌊2^80 / d⌋ + 1` for every sieve prime `d` — `bytesModCt`'s reciprocals.
-const sieve_reciprocals: [sieve_primes.len]u128 = blk: {
-    var r: [sieve_primes.len]u128 = undefined;
-    for (&r, sieve_primes) |*x, sp| x.* = (@as(u128, 1) << 80) / sp + 1;
-    break :blk r;
-};
-
-/// Big-endian unsigned `bytes` mod `d` (`d < 2^32`, `m = sieve_reciprocals[i]`
-/// for `d = sieve_primes[i]`) with no division instruction: each step's
-/// quotient is `(x·m) >> 80` for `x = 256·r + byte < 2^40`, exact because
-/// `m·d − 2^80 ≤ d` and `x·d < 2^80`. The candidate prime goes through here,
-/// so a `%` — whose latency depends on its operands — would time a kept
-/// prime's residues; a multiplication does not. (`rsa`'s prime search uses
-/// the same construction.)
-fn bytesModCt(bytes: []const u8, d: u64, m: u128) u64 {
-    var r: u64 = 0;
-    for (bytes) |b| {
-        const x: u128 = (@as(u128, r) << 8) | b;
-        const q = (x * m) >> 80;
-        r = @intCast(x - q * d);
-    }
-    return r;
-}
-
-/// Set bit `bit` (LSB = 0) of a big-endian byte string.
-fn setBitBe(buf: []u8, bit: usize) void {
-    buf[buf.len - 1 - bit / 8] |= @as(u8, 1) << @intCast(bit % 8);
-}
-
 /// Miller-Rabin with `mr_rounds` witnesses on a candidate whose bit length
 /// `bits` is known (public: the search's size) — `montint`'s constant-time
 /// test (see the section comment). `false` for an even or wrongly sized `v`.
@@ -868,38 +796,11 @@ fn isProbablePrime(m: Modulus, random: std.Random) bool {
 /// Draw random odd candidates of exactly `prime_bits` bits with the top two
 /// bits set (so p·q of two such primes always reaches 2·`prime_bits` bits),
 /// pre-sieve by trial division, and Miller-Rabin test until a probable
-/// prime lands in `out` (`out.len == byteLen(prime_bits)`).
+/// prime lands in `out` (`out.len == byteLen(prime_bits)`) —
+/// `montint.prime.generate` without a public exponent.
 fn generatePrime(random: std.Random, prime_bits: usize, out: []u8) void {
     std.debug.assert(out.len == byteLen(prime_bits));
-    std.debug.assert(prime_bits >= 128); // callers: >= 256 (bits >= 512)
-    const top_mask = @as(u8, 0xff) >> @intCast(8 * out.len - prime_bits);
-    candidates: while (true) {
-        random.bytes(out);
-        out[0] &= top_mask;
-        setBitBe(out, prime_bits - 1); // exact bit length…
-        setBitBe(out, prime_bits - 2); // …and p·q >= 2^(2·prime_bits - 1)
-        out[out.len - 1] |= 1; // odd
-
-        // Trial-division pre-sieve. Candidates are >= 2^127, so a zero
-        // remainder always means a proper factor, never candidate == prime.
-        for (sieve_primes, sieve_reciprocals) |sp, m| {
-            if (bytesModCt(out, sp, m) == 0) continue :candidates;
-        }
-
-        // Odd, exactly prime_bits bits (both set above).
-        var v = MontParams.loadBE(out) catch unreachable; // <= modulus_bytes bytes
-        defer std.crypto.secureZero(u64, &v);
-        if (isProbablePrimeLimbs(&v, prime_bits, random)) return;
-    }
-}
-
-/// FIPS 186-5 §A.1.3 closeness guard: reject q when the top 100 bits of p
-/// and q coincide (a sufficient condition for |p − q| <= 2^(plen − 100),
-/// which would expose n to Fermat factorization). Also subsumes p == q.
-fn topBitsMatch(p: []const u8, q: []const u8) bool {
-    std.debug.assert(p.len == q.len and p.len >= 13);
-    if (!std.mem.eql(u8, p[0..12], q[0..12])) return false; // 96 bits
-    return (p[12] ^ q[12]) & 0xf0 == 0; // + 4 more = 100 bits
+    montint.prime.generate(MontParams, random, prime_bits, out, null, mr_rounds);
 }
 
 /// Primality of a caller-supplied factor (stripped big-endian, >= 3) for
@@ -921,8 +822,8 @@ fn factorIsPrime(bytes: []const u8) bool {
         }
         return true;
     }
-    for (sieve_primes, sieve_reciprocals) |sp, m| {
-        if (bytesModCt(bytes, sp, m) == 0) return false;
+    for (montint.prime.sieve_primes, montint.prime.sieve_reciprocals) |sp, m| {
+        if (montint.prime.bytesModCt(bytes, sp, m) == 0) return false;
     }
     var v = MontParams.loadBE(bytes) catch return false;
     defer std.crypto.secureZero(u64, &v);
@@ -996,7 +897,7 @@ fn generateByValue(random: std.Random, bits: usize) GenerateError!KeyPair {
         generatePrime(random, half, p_bytes);
         while (true) {
             generatePrime(random, half, q_bytes);
-            if (!topBitsMatch(p_bytes, q_bytes)) break;
+            if (!montint.prime.topBitsMatch(p_bytes, q_bytes)) break;
         }
         // p ≠ q and both (probable) primes: `fromPrimes` can only fail here
         // if a Miller-Rabin false positive slipped through (<= 2^-128 per
@@ -1991,7 +1892,7 @@ test "fromPrimes refuses two Fermat-factorably-close primes, which the derivatio
     }
     try testing.expectEqual(@as(u2, 2), found);
     try testing.expect(gap_steps < 10_000); // a magnitude 2^28 below the 100-bit closeness threshold at this size
-    try testing.expect(topBitsMatch(&p_bytes, &q_bytes)); // exactly what generate()'s call site checks before accepting q
+    try testing.expect(montint.prime.topBitsMatch(&p_bytes, &q_bytes)); // exactly what generate()'s call site checks before accepting q
 
     try testing.expectError(error.InvalidPrimes, fromPrimes(&p_bytes, &q_bytes, &scratch_kp));
     // Control: the unchecked derivation still accepts them, so the refusal is
@@ -2072,7 +1973,7 @@ test "generate refuses a Fermat-close q offered as its very first candidate (F7 
         const m = Modulus.fromBytes(&q_close, .big) catch unreachable;
         if (isProbablePrime(m, search_prng.random())) break;
     }
-    try testing.expect(topBitsMatch(&p, &q_close));
+    try testing.expect(montint.prime.topBitsMatch(&p, &q_close));
     // Control: the checked path refuses this pair on its own.
     try testing.expectError(error.InvalidPrimes, fromPrimes(&p, &q_close, &scratch_kp));
 
@@ -2107,7 +2008,7 @@ test "generate refuses a Fermat-close q offered as its very first candidate (F7 
     // Without the call-site guard, q == q_close and the pair is one the
     // checked path refuses; with it, q is a later draw and the pair passes.
     try testing.expect(!std.mem.eql(u8, &q, &q_close));
-    try testing.expect(!topBitsMatch(&p, &q));
+    try testing.expect(!montint.prime.topBitsMatch(&p, &q));
     try fromPrimes(&p, &q, &scratch_kp);
 }
 
@@ -2655,23 +2556,23 @@ test "topBitsMatch: FIPS 186-5 closeness guard fires exactly at the 100-bit boun
     // too (low nibble differs, irrelevant to the 100-bit window) -> matches.
     p[12] = 0xF3;
     q[12] = 0xF7;
-    try testing.expect(topBitsMatch(&p, &q));
+    try testing.expect(montint.prime.topBitsMatch(&p, &q));
 
     // Same first 96 bits, but the high nibble of byte 12 now differs ->
     // exactly 96 bits match, not 100 -> must NOT match.
     p[12] = 0x0F;
     q[12] = 0xF0;
-    try testing.expect(!topBitsMatch(&p, &q));
+    try testing.expect(!montint.prime.topBitsMatch(&p, &q));
 
     // Differ well before the 96-bit mark -> never matches.
     p[12] = 0xF3;
     q[12] = 0xF3;
     q[0] = 0xFF;
-    try testing.expect(!topBitsMatch(&p, &q));
+    try testing.expect(!montint.prime.topBitsMatch(&p, &q));
 
     // p == q (every real bit matches) is of course caught too.
     q[0] = p[0];
-    try testing.expect(topBitsMatch(&p, &q));
+    try testing.expect(montint.prime.topBitsMatch(&p, &q));
 }
 
 test "generate rejects invalid bit sizes" {
@@ -3657,13 +3558,13 @@ test "topBitsMatch: a difference in byte 11 (bits 88-95) already prevents a matc
     var p = @as([16]u8, @splat(0x5a));
     var q = p;
     q[11] ^= 0x01;
-    try testing.expect(!topBitsMatch(&p, &q));
+    try testing.expect(!montint.prime.topBitsMatch(&p, &q));
     // Past bit 100 nothing matters: bytes 13.. and the low nibble of byte 12.
     q = p;
     q[12] ^= 0x0f;
     q[13] ^= 0xff;
     q[15] ^= 0xff;
-    try testing.expect(topBitsMatch(&p, &q));
+    try testing.expect(montint.prime.topBitsMatch(&p, &q));
 }
 
 test "generate: n has exactly the requested bits, for every seed and also when bits/2 is not a multiple of 8" {
@@ -3772,10 +3673,10 @@ test "bytesModCt equals % for every sieve prime, at the step bounds and on rando
             1 => @memset(&buf, 0),
             else => rnd.bytes(&buf),
         }
-        for (sieve_primes, sieve_reciprocals) |sp, m| {
+        for (montint.prime.sieve_primes, montint.prime.sieve_reciprocals) |sp, m| {
             var want: u64 = 0;
             for (buf) |b| want = @intCast(((@as(u128, want) << 8) | b) % sp);
-            try testing.expectEqual(want, bytesModCt(&buf, sp, m));
+            try testing.expectEqual(want, montint.prime.bytesModCt(&buf, sp, m));
         }
     }
 }
@@ -3842,19 +3743,6 @@ test "golden: generatePrime from a fixed seed is bit-identical" {
     try testing.expectEqualStrings("e55b609ae7f557b02db4a5735c02baf6a7305945acc87af290d12f68c394093b", &goldenPrimeHex(0x7001, 256, 32));
     try testing.expectEqualStrings("d3136a09337b102f801417a082fe53beb08b485086987659fc684cdf3b0909dbe74248f8f27ae885d8693c664aa244dc5d8850df8d99d766fe584062ae6dd34f", &goldenPrimeHex(0x7002, 512, 64));
     try testing.expectEqualStrings("035a38a302e078d61d6ab7606251e61ce97807dfc1d76731f151e499ddc8fb65", &goldenPrimeHex(0x7003, 250, 32));
-}
-
-test "golden: topBitsMatch is the 100-bit closeness guard" {
-    var p: [16]u8 = @splat(0xab);
-    var q = p;
-    try testing.expect(topBitsMatch(&p, &q));
-    q[12] ^= 0x80;
-    try testing.expect(!topBitsMatch(&p, &q));
-    q = p;
-    q[12] ^= 0x0f;
-    try testing.expect(topBitsMatch(&p, &q));
-    q[11] ^= 0x01;
-    try testing.expect(!topBitsMatch(&p, &q));
 }
 
 test "golden: factorIsPrime verdicts on known primes and composites (sieve + Miller-Rabin path)" {
