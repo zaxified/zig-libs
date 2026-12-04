@@ -582,7 +582,8 @@ pub const X25519 = struct {
 // "Efficient arithmetic in (pseudo-)Mersenne prime order fields", 2018) and
 // is implemented here from that description and from RFC 7748 §5 — no code
 // from any implementation was read or transcribed (SPEC.md § P6,
-// provenance).
+// provenance), with one exception: the ADX squaring `sq_adx` is
+// fiat-crypto's CryptOpt assembly, under BSD-1-Clause (NOTICE, SPEC.md § P11).
 //
 // Representation: `[4]u64`, little-endian limbs, value in `[0, 2^256)`,
 // only CONGRUENT mod p = 2^255 − 19 — never reduced below p until `toBytes`.
@@ -677,22 +678,22 @@ fn ladder(comptime adx: bool, k: *const [32]u8, u: *const [32]u8) [32]u8 {
         fe64.cswap(swap, &st, .x2, .x3);
         fe64.cswap(swap, &st, .z2, .z3);
         swap = bit;
-        // RFC 7748 §5, the operations ordered so that independent ones sit
-        // next to each other (DA ∥ CB, BB ∥ AA, ...) and the core overlaps
-        // their multiply chains — OpenSSL's `x25519_scalar_mulx` order; the
-        // dependent order kept IPC at 1.6 (2026-10-31).
-        F.addsub(&st, .c, .d, .x3, .z3); // C = x3 + z3, D = x3 − z3
+        // RFC 7748 §5 in its own order, each operation issued as soon as its
+        // inputs exist and paired with an independent one (AA ∥ BB, DA ∥ CB,
+        // E ∥ x2, ...), so the core overlaps their multiply chains; the
+        // fully dependent order kept IPC at 1.6 (2026-10-31).
         F.addsub(&st, .a, .b, .x2, .z2); // A = x2 + z2, B = x2 − z2
+        F.addsub(&st, .c, .d, .x3, .z3); // C = x3 + z3, D = x3 − z3
+        F.sq(&st, .aa, .a); // AA = A²
+        F.sq(&st, .bb, .b); // BB = B²
         F.fmul(&st, .da, .d, .a); // DA = D·A
         F.fmul(&st, .cb, .c, .b); // CB = C·B
-        F.sq(&st, .bb, .b); // BB = B²
-        F.sq(&st, .aa, .a); // AA = A²
-        F.addsub(&st, .x3, .t, .da, .cb); // DA + CB, DA − CB
-        F.fmul(&st, .x2, .aa, .bb); // x2 = AA·BB
         F.sub(&st, .e, .aa, .bb); // E = AA − BB
-        F.sq(&st, .t, .t); // (DA − CB)²
+        F.fmul(&st, .x2, .aa, .bb); // x2 = AA·BB
+        F.addsub(&st, .x3, .t, .da, .cb); // DA + CB, DA − CB
         F.mul121665(&st, .c, .e); // a24·E
         F.sq(&st, .x3, .x3); // x3 = (DA + CB)²
+        F.sq(&st, .t, .t); // (DA − CB)²
         F.add(&st, .c, .aa, .c); // AA + a24·E
         F.fmul(&st, .z3, .x1, .t); // z3 = x1·(DA − CB)²
         F.fmul(&st, .z2, .e, .c); // z2 = E·(AA + a24·E)
@@ -1168,57 +1169,112 @@ const fe64 = struct {
         \\
     ++ reduce_r8_r15;
 
-    /// `a²` with ADX: the cross products, their doubling and the diagonal
-    /// squares on two interleaved carry chains (CF via `adcx`, OF via
-    /// `adox`), rcx the zero register, then the ADX reduction. Ported from
-    /// OpenSSL 3.5.5 `crypto/ec/asm/x25519-x86_64.pl` `x25519_fe64_sqr`
-    /// (Apache-2.0, see NOTICE): the same instruction order, operands read
-    /// from memory instead of rcx/rbp/rsi. The single-chain `sq_mulx` kept
-    /// the ADX build 1.21x OpenSSL's shared secret (2026-10-31).
+    /// `a²` with ADX: fiat-crypto's CryptOpt-generated 4×64 Solinas squaring
+    /// for p = 2^255 − 19 (`fiat-amd64/fiat_curve25519_solinas_square/
+    /// seed0000000983879581_ratio13284.asm`, mit-plv/fiat-crypto at
+    /// `2da19aafedbfde7d10130abb74895db4a16f1782`, used under the BSD-1-Clause
+    /// option of its `MIT OR Apache-2.0 OR BSD-1-Clause` licence; see
+    /// NOTICE). CryptOpt checked that instruction sequence equivalent to
+    /// fiat-crypto's verified Solinas squaring; this port keeps every
+    /// instruction and its order and changes only what the inline-asm form
+    /// needs: Intel → AT&T syntax, operands at `N(%[a])` / `N(%[o])` instead
+    /// of rsi/rdi, the callee-save and out-pointer spills dropped (the
+    /// clobber list covers them), and registers renamed by a liveness pass
+    /// so the sequence fits the twelve registers of `clobbers`. Input any
+    /// `[0, 2^256)`, output in `[0, 2^256)` congruent to `a²` (the
+    /// representation above); every read of `a`
+    /// precedes the first store to `o`, so `o` may alias `a`. Uses `setcc`,
+    /// `movzx`, `lea`, `inc`, `clc`, `test` and `cmovo` besides the classes in the
+    /// section comment — all data-operand-independent on Intel's list.
     const sq_adx =
+        \\movq 16(%[a]), %%rdx
+        \\mulxq 0(%[a]), %%rax, %%r10
         \\movq 0(%[a]), %%rdx
-        \\mulxq %%rdx, %%r8, %%r15
-        \\mulxq 8(%[a]), %%r9, %%rax
-        \\xorl %%ecx, %%ecx
-        \\mulxq 16(%[a]), %%r10, %%rbx
-        \\adcxq %%rax, %%r10
-        \\mulxq 24(%[a]), %%r11, %%r12
+        \\mulxq 8(%[a]), %%r11, %%rcx
+        \\xorq %%rdx, %%rdx
+        \\adoxq %%rcx, %%rax
+        \\movq 0(%[a]), %%rdx
+        \\mulxq %%rdx, %%r8, %%r9
+        \\movq 0(%[a]), %%rdx
+        \\mulxq 24(%[a]), %%rcx, %%rbx
+        \\adoxq %%r10, %%rcx
         \\movq 8(%[a]), %%rdx
-        \\adcxq %%rbx, %%r11
-        \\adcxq %%rcx, %%r12
-        \\mulxq 16(%[a]), %%rax, %%rbx
-        \\adoxq %%rax, %%r11
-        \\adcxq %%rbx, %%r12
-        \\mulxq 24(%[a]), %%rax, %%r13
+        \\mulxq 24(%[a]), %%r12, %%r10
         \\movq 16(%[a]), %%rdx
-        \\adoxq %%rax, %%r12
-        \\adcxq %%rcx, %%r13
-        \\mulxq 24(%[a]), %%rax, %%r14
-        \\movq 8(%[a]), %%rdx
-        \\adoxq %%rax, %%r13
+        \\mulxq 8(%[a]), %%r14, %%r13
+        \\adoxq %%rbx, %%r12
         \\adcxq %%rcx, %%r14
-        \\adoxq %%rcx, %%r14
-        \\adcxq %%r9, %%r9
-        \\adoxq %%r15, %%r9
-        \\adcxq %%r10, %%r10
-        \\mulxq %%rdx, %%rax, %%rbx
-        \\movq 16(%[a]), %%rdx
-        \\adcxq %%r11, %%r11
-        \\adoxq %%rax, %%r10
-        \\adcxq %%r12, %%r12
-        \\adoxq %%rbx, %%r11
-        \\mulxq %%rdx, %%rax, %%rbx
         \\movq 24(%[a]), %%rdx
-        \\adcxq %%r13, %%r13
-        \\adoxq %%rax, %%r12
-        \\adcxq %%r14, %%r14
-        \\adoxq %%rbx, %%r13
+        \\mulxq 16(%[a]), %%rbx, %%rcx
+        \\adcxq %%r12, %%r13
+        \\adoxq %%r10, %%rbx
+        \\movq $0, %%rdx
+        \\adoxq %%rdx, %%rcx
+        \\movq $-3, %%r10
+        \\incq %%r10
+        \\adoxq %%r11, %%r11
+        \\adoxq %%rax, %%rax
+        \\adoxq %%r14, %%r14
+        \\adoxq %%r13, %%r13
+        \\movq %%rdx, %%r10
+        \\adcxq %%rbx, %%r10
+        \\movq %%rdx, %%rbx
+        \\adcxq %%rcx, %%rbx
+        \\adoxq %%r10, %%r10
+        \\setc %%cl
+        \\clc
+        \\adcxq %%r11, %%r9
+        \\movq 8(%[a]), %%rdx
+        \\mulxq %%rdx, %%r12, %%r11
+        \\adcxq %%rax, %%r12
+        \\movq 16(%[a]), %%rdx
         \\mulxq %%rdx, %%rax, %%r15
+        \\adoxq %%rbx, %%rbx
+        \\adcxq %%r14, %%r11
+        \\movzbq %%cl, %%rdx
+        \\movq $0, %%r14
+        \\adoxq %%r14, %%rdx
+        \\adcxq %%r13, %%rax
+        \\movzbq %%cl, %%r13
+        \\leaq (%%r13,%%rdx), %%r13
+        \\adcxq %%r10, %%r15
+        \\movq 24(%[a]), %%rdx
+        \\mulxq %%rdx, %%rcx, %%r10
+        \\adcxq %%rbx, %%rcx
+        \\movq $38, %%rdx
+        \\mulxq %%r15, %%r14, %%rbx
+        \\mulxq %%rax, %%r15, %%rax
+        \\adcxq %%r10, %%r13
+        \\xorq %%r10, %%r10
+        \\adoxq %%r8, %%r15
+        \\mulxq %%r13, %%r13, %%r8
+        \\adcxq %%r9, %%r14
+        \\mulxq %%rcx, %%r9, %%rcx
+        \\adcxq %%r12, %%r9
+        \\adoxq %%r14, %%rax
+        \\adoxq %%r9, %%rbx
+        \\adcxq %%r11, %%r13
+        \\adoxq %%r13, %%rcx
+        \\adcxq %%r10, %%r8
+        \\adoxq %%r10, %%r8
+        \\mulxq %%r8, %%r11, %%r14
+        \\testb %%r10b, %%r10b
+        \\adoxq %%r15, %%r11
+        \\movq %%r10, %%r14
         \\adoxq %%rax, %%r14
-        \\adcxq %%rcx, %%r15
+        \\movq %%r10, %%rax
+        \\adoxq %%rbx, %%rax
+        \\movq %%r10, %%r15
         \\adoxq %%rcx, %%r15
+        \\movq %%r15, 24(%[o])
+        \\movq %%r10, %%rbx
+        \\cmovoq %%rdx, %%rbx
+        \\adcxq %%rbx, %%r11
+        \\movq %%r11, 0(%[o])
+        \\movq %%r14, 8(%[o])
+        \\movq %%rax, 16(%[o])
         \\
-    ++ reduce_r8_r15_adx;
+    ;
 
     /// `a + b`: a 257-bit sum, the carry folded as +38, and a second +38 if
     /// that fold carried (then the low words are < 38, so no third).
