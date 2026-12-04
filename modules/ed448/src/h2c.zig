@@ -20,6 +20,7 @@
 const std = @import("std");
 const field = @import("field.zig");
 const ed = @import("ed448.zig");
+const sha2 = @import("sha2");
 
 const Fe = field.Fe;
 const Point = ed.Point;
@@ -27,32 +28,13 @@ const Shake256 = std.crypto.hash.sha3.Shake256;
 
 /// `L = ceil((ceil(log2(p)) + k) / 8)` with `k = 224`.
 pub const field_l = 84;
-/// `ceil(2k/8)`: the length of a reduced oversize DST.
-const oversize_dst_length = 56;
-
 /// RFC 9380 §5.3.2 `expand_message_xof` with SHAKE256, `k = 224`, over a
 /// message given as consecutive parts; any DST length (§5.3.3 above 255),
-/// `len_in_bytes` 1..65535.
+/// `len_in_bytes` 1..65535. `sha2.expandMessageXof`, the collection's one
+/// copy; the oversize DST is reduced to `ceil(2k/8) = 56` bytes.
 pub fn expandMessageXof(comptime len_in_bytes: usize, parts: []const []const u8, dst: []const u8) [len_in_bytes]u8 {
-    comptime std.debug.assert(len_in_bytes > 0 and len_in_bytes <= 65535);
-    var reduced: [oversize_dst_length]u8 = undefined;
-    const tag: []const u8 = if (dst.len > 255) blk: {
-        var r = Shake256.init(.{});
-        r.update("H2C-OVERSIZE-DST-");
-        r.update(dst);
-        r.squeeze(&reduced);
-        break :blk &reduced;
-    } else dst;
-    var h = Shake256.init(.{});
-    for (parts) |part| h.update(part);
-    var lib: [2]u8 = undefined;
-    std.mem.writeInt(u16, &lib, len_in_bytes, .big);
-    h.update(&lib);
-    h.update(tag);
-    h.update(&[_]u8{@intCast(tag.len)});
-    var out: [len_in_bytes]u8 = undefined;
-    h.squeeze(&out);
-    return out;
+    comptime std.debug.assert(len_in_bytes > 0);
+    return sha2.expandMessageXof(Shake256, 224, len_in_bytes, parts, dst);
 }
 
 /// A 28-byte big-endian value (< 2^224 < p) as a field element.

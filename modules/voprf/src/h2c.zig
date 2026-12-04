@@ -57,13 +57,9 @@ pub fn expandMessageXof(
         if (len_in_bytes > 65535) @compileError("expand_message_xof: len_in_bytes out of range");
         if (dst.len == 0 or dst.len > 255) @compileError("expand_message_xof: DST must be 1..255 bytes");
     }
-    var h = std.crypto.hash.sha3.Shake256.init(.{});
-    for (parts) |part| h.update(part);
-    h.update(&[2]u8{ @intCast(len_in_bytes >> 8), @intCast(len_in_bytes & 0xff) });
-    h.update(dst ++ [1]u8{@intCast(dst.len)});
-    var out: [len_in_bytes]u8 = undefined;
-    h.squeeze(&out);
-    return out;
+    // `dst` is at most 255 bytes, so the oversize reduction (k = 224, RFC 9496
+    // §5) never runs; the bytes are `sha2.expandMessageXof`'s.
+    return sha2.expandMessageXof(std.crypto.hash.sha3.Shake256, 224, len_in_bytes, parts, dst);
 }
 
 /// `OS2IP(bytes) mod m` for a big-endian `bytes` of even length `L` into a

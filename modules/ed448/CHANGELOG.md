@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** `h2c.expandMessageXof` now calls `sha2.expandMessageXof` (SHAKE256, k = 224) instead of its own copy; same bytes (RFC 9380 J.7 and the oversize-DST tests unchanged). New dependency `sha2`.
+
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep, wave 3: a `testkit.stackprobe` probe of the public secret entry points no probe called — `SecretKey.fromBytesInto` / `toBytesInto` (appended to `src/stackprobe2_test.zig`). Clean. Test only.
 - **2026-11-24** — **SPEED + CONSTANT TIME (no API change, same results):** `Fe.mul` and `Fe.square` use a Karatsuba split on the Goldilocks halves (`φ = 2^224`, `φ² ≡ φ + 1`): three 4-limb products (48 instead of 64 multiplications; 30 instead of 36 for the square), recombined column by column before the unchanged fold. Shield A/B against the schoolbook: verify 279 → 234 µs (1.11× → 0.93× OpenSSL), sign 110 → 91 µs, X448 212 → 184 µs. The `std.crypto.ff` oracle tests and the RFC/Wycheproof vectors pass; ctgrind counts unchanged (digests re-pinned).
 - **2026-11-24** — **SPEED + CONSTANT TIME (no API change, same results):** `scalar.reduceWide`/`mul`/`mulAdd` reduce by folding the part above bit 448 with `2^448 ≡ 4δ (mod L)` and three branch-free conditional subtracts, instead of a 912-step bitwise long division. `sign` 130 → 107 µs (1.2×) in the shield; verify is unchanged within spread. New test against a `u1024` remainder on structured and pseudo-random digests and on the multiples of `L` at the top of the 912-bit range.

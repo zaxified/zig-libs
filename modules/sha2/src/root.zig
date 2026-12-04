@@ -50,7 +50,8 @@
 //! the FIPS 180-4 / NIST example vectors.
 //!
 //! Also here: `expandMessageXmd` (RFC 9380 §5.3.1, `xmd.zig`), the SHA-2
-//! expander of hash-to-curve, shared by the curve modules.
+//! expander of hash-to-curve, shared by the curve modules, and its XOF twin
+//! `expandMessageXof` (RFC 9380 §5.3.2, `xof.zig`, over SHAKE).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -87,6 +88,11 @@ pub const Sha512T256 = Sha2(u64, iv512, 256);
 /// curve module (`xmd.zig`).
 pub const xmd = @import("xmd.zig");
 pub const expandMessageXmd = xmd.expandMessageXmd;
+
+/// RFC 9380 §5.3.2 `expand_message_xof`, generic over a std XOF (SHAKE128/256):
+/// the XOF twin of `xmd`, kept here once for every curve module (`xof.zig`).
+pub const xof = @import("xof.zig");
+pub const expandMessageXof = xof.expandMessageXof;
 
 /// How the compression function runs, per word size. Fixed at compile time,
 /// except the two `.cryptogams_*` paths, chosen at run time when the CPU has
@@ -773,6 +779,7 @@ test {
     _ = @import("count.zig");
     _ = @import("stackprobe_test.zig");
     _ = xmd;
+    _ = xof;
 }
 
 fn unhex(comptime n: usize, hex: []const u8) [n]u8 {
