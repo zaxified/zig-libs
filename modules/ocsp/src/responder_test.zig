@@ -25,6 +25,7 @@
 const std = @import("std");
 const testing = std.testing;
 const ocsp = @import("root.zig");
+const testkit = @import("testkit");
 
 const ca256 = @embedFile("testdata/responder/ca256.der");
 const leaf256 = @embedFile("testdata/responder/leaf256.der");
@@ -266,21 +267,7 @@ test "createResponse: an embedded certificate rides in certs" {
 
 // ── delta mutation 2026-11-25 ───────────────────────────────────────────────
 
-/// DER TLV with a short or two-byte length (test fixtures only).
-fn tlv(gpa: std.mem.Allocator, tag: u8, parts: []const []const u8) ![]u8 {
-    var n: usize = 0;
-    for (parts) |p| n += p.len;
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    try out.append(gpa, tag);
-    if (n < 128) {
-        try out.append(gpa, @intCast(n));
-    } else {
-        try out.appendSlice(gpa, &.{ 0x82, @intCast(n >> 8), @intCast(n & 0xff) });
-    }
-    for (parts) |p| try out.appendSlice(gpa, p);
-    return out.toOwnedSlice(gpa);
-}
+const tlv = testkit.der.tlv;
 
 /// One OCSPRequest built by hand, each structural element's tag and trailing bytes overridable.
 const Shape = struct {

@@ -584,16 +584,7 @@ fn vectorDer(buf: []u8, pem_text: []const u8) ![]u8 {
 
 /// `tag len content` with a one- or two-octet DER length.
 fn tlv(out: []u8, tag: u8, content: []const u8) []u8 {
-    out[0] = tag;
-    if (content.len < 0x80) {
-        out[1] = @intCast(content.len);
-        @memcpy(out[2..][0..content.len], content);
-        return out[0 .. 2 + content.len];
-    }
-    out[1] = 0x81;
-    out[2] = @intCast(content.len);
-    @memcpy(out[3..][0..content.len], content);
-    return out[0 .. 3 + content.len];
+    return @import("testkit").der.tlvInto(out, tag, &.{content});
 }
 
 fn pkcs8Pem(out: []u8, der: []const u8) ![]u8 {

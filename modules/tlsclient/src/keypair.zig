@@ -478,32 +478,7 @@ const FreeCheck = struct {
 
 /// DER built bottom-up into one buffer: each `tlv` appends its element and
 /// returns it; the parts it wraps are earlier, disjoint slices.
-const DerBuf = struct {
-    buf: [16384]u8 = undefined,
-    n: usize = 0,
-
-    fn tlv(d: *DerBuf, tag: u8, parts: []const []const u8) []const u8 {
-        var len: usize = 0;
-        for (parts) |p| len += p.len;
-        const start = d.n;
-        d.buf[d.n] = tag;
-        d.n += 1;
-        if (len < 0x80) {
-            d.buf[d.n] = @intCast(len);
-            d.n += 1;
-        } else {
-            d.buf[d.n] = 0x82;
-            d.buf[d.n + 1] = @intCast(len >> 8);
-            d.buf[d.n + 2] = @truncate(len);
-            d.n += 3;
-        }
-        for (parts) |p| {
-            @memcpy(d.buf[d.n..][0..p.len], p);
-            d.n += p.len;
-        }
-        return d.buf[start..d.n];
-    }
-};
+const DerBuf = @import("testkit").der.Buf(16384);
 
 const mldsa44_oid = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11 };
 const mldsa65_oid = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12 };

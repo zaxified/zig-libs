@@ -5,6 +5,7 @@
 //! writer as `tools/interop.zig`, cut down to what the tests use.
 
 const std = @import("std");
+const testkit = @import("testkit");
 
 pub const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 
@@ -23,19 +24,7 @@ pub const Gen = struct {
     serial: u32 = 0x100,
 
     pub fn tlv(g: *Gen, tag: u8, parts: []const []const u8) ![]const u8 {
-        var n: usize = 0;
-        for (parts) |p| n += p.len;
-        var out: std.ArrayList(u8) = .empty;
-        try out.append(g.a, tag);
-        if (n < 0x80) {
-            try out.append(g.a, @intCast(n));
-        } else if (n < 0x100) {
-            try out.appendSlice(g.a, &.{ 0x81, @intCast(n) });
-        } else {
-            try out.appendSlice(g.a, &.{ 0x82, @intCast(n >> 8), @truncate(n) });
-        }
-        for (parts) |p| try out.appendSlice(g.a, p);
-        return out.items;
+        return testkit.der.tlv(g.a, tag, parts);
     }
 
     pub fn seq(g: *Gen, parts: []const []const u8) ![]const u8 {

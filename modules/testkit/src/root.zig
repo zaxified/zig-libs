@@ -67,10 +67,14 @@ test {
     _ = @import("shrink.zig");
     _ = @import("arbitrary.zig");
     _ = @import("fault.zig");
+    _ = der;
     _ = @import("fuzz_test.zig");
 }
 
 pub const hex = @import("hex.zig");
+
+/// DER TLV builders for test fixtures (`der.tlv`, `der.tlvInto`, `der.Buf`).
+pub const der = @import("der.zig");
 
 /// Corpus seeds in the format `std.testing.Smith` reads. See its doc comment
 /// for the three hazards it carries — the length prefix, the buffer ceiling,

@@ -1801,33 +1801,16 @@ test "AcmeIssuer.fail: only a CA refusal reports the client's last problem and R
 
 /// A minimal certificate around `spki` (only `pkix.spkiOf` reads it).
 fn testCertAround(gpa: Allocator, spki: []const u8) ![]u8 {
-    const T = struct {
-        fn tlv(list: *std.ArrayList(u8), a: Allocator, tag: u8, content: []const u8) !void {
-            try list.append(a, tag);
-            if (content.len < 0x80) {
-                try list.append(a, @intCast(content.len));
-            } else if (content.len <= 0xff) {
-                try list.appendSlice(a, &.{ 0x81, @intCast(content.len) });
-            } else {
-                try list.appendSlice(a, &.{ 0x82, @intCast(content.len >> 8), @truncate(content.len) });
-            }
-            try list.appendSlice(a, content);
-        }
-    };
+    const der = @import("testkit").der;
     const sig_alg = "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x05\x00";
-    var tbs: std.ArrayList(u8) = .empty;
-    defer tbs.deinit(gpa);
-    try tbs.appendSlice(gpa, "\xa0\x03\x02\x01\x02" ++ "\x02\x01\x01" ++ sig_alg ++ "\x30\x00");
-    try tbs.appendSlice(gpa, "\x30\x1e\x17\x0d260101000000Z\x17\x0d270101000000Z" ++ "\x30\x00");
-    try tbs.appendSlice(gpa, spki);
-    var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(gpa);
-    try T.tlv(&body, gpa, 0x30, tbs.items);
-    try body.appendSlice(gpa, sig_alg ++ "\x03\x02\x00\x00");
-    var cert: std.ArrayList(u8) = .empty;
-    errdefer cert.deinit(gpa);
-    try T.tlv(&cert, gpa, 0x30, body.items);
-    return cert.toOwnedSlice(gpa);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const tbs = try der.tlv(arena.allocator(), 0x30, &.{
+        "\xa0\x03\x02\x01\x02" ++ "\x02\x01\x01" ++ sig_alg ++ "\x30\x00",
+        "\x30\x1e\x17\x0d260101000000Z\x17\x0d270101000000Z" ++ "\x30\x00",
+        spki,
+    });
+    return der.tlv(gpa, 0x30, &.{ tbs, sig_alg ++ "\x03\x02\x00\x00" });
 }
 
 /// The SPKI of `x509.test_rsa_pkcs1_pem`'s key; `flip` changes one modulus octet.

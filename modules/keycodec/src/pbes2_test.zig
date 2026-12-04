@@ -14,6 +14,7 @@ const pbes2 = kc.pbes2;
 const vectors = @import("vectors.zig");
 const enc_vectors = @import("vectors_enc.zig");
 const t = std.testing;
+const testkit = @import("testkit");
 
 /// scrypt memory for the largest fixture (N = 16384, r = 8, p = 1).
 var work: [17 * 1024 * 1024]u8 = undefined;
@@ -187,21 +188,7 @@ test "the longest keys fit max_encrypted_der_len and max_encrypted_pem_len" {
 
 // ── a hand-built EncryptedPrivateKeyInfo, for the structures OpenSSL never writes ──
 
-fn tlv(a: std.mem.Allocator, tag: u8, parts: []const []const u8) ![]u8 {
-    var n: usize = 0;
-    for (parts) |p| n += p.len;
-    var out: std.ArrayList(u8) = .empty;
-    try out.append(a, tag);
-    if (n < 0x80) {
-        try out.append(a, @intCast(n));
-    } else if (n <= 0xff) {
-        try out.appendSlice(a, &.{ 0x81, @intCast(n) });
-    } else {
-        try out.appendSlice(a, &.{ 0x82, @intCast(n >> 8), @truncate(n) });
-    }
-    for (parts) |p| try out.appendSlice(a, p);
-    return out.items;
-}
+const tlv = testkit.der.tlv;
 
 const oid_hmac_sha256 = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x09 };
 

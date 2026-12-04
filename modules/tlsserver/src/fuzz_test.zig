@@ -1243,22 +1243,8 @@ const DerOut = struct {
     /// `[tag][len][content written since start]`, shifting the content.
     fn wrap(o: *DerOut, start: usize, tag: u8) void {
         const n = o.len - start;
-        var hdr: [4]u8 = undefined;
-        var h: usize = 0;
-        hdr[0] = tag;
-        if (n < 0x80) {
-            hdr[1] = @intCast(n);
-            h = 2;
-        } else if (n < 0x100) {
-            hdr[1] = 0x81;
-            hdr[2] = @intCast(n);
-            h = 3;
-        } else {
-            hdr[1] = 0x82;
-            hdr[2] = @intCast(n >> 8);
-            hdr[3] = @intCast(n & 0xff);
-            h = 4;
-        }
+        var hdr: [5]u8 = undefined;
+        const h = testkit.der.writeHeader(&hdr, tag, n);
         std.mem.copyBackwards(u8, o.buf[start + h ..][0..n], o.buf[start..][0..n]);
         @memcpy(o.buf[start..][0..h], hdr[0..h]);
         o.len += h;
