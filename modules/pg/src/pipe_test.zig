@@ -5404,6 +5404,115 @@ test "mutation 2026-12-03: CopyBoth.poll with the connection broken sends nothin
     }
 }
 
+/// A CopyData header announcing 1 MiB (more than any read buffer waits
+/// for), then the first 100 bytes of it.
+const large_partial = blk: {
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, (1 << 20) + 4, .big);
+    break :blk "d" ++ len ++ @as([100]u8, @splat('x'));
+};
+
+test "mutation 2026-12-04: CopyBoth.poll with a message too large to wait for returns as soon as it starts" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const head = trust_ok ++ both_open ++ msg('d', "w1");
+    {
+        // Already buffered: true at once, with no read (the next read would fail).
+        var p: Pipe = .init(testing.allocator, head ++ large_partial);
+        p.read_fails = true;
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer cb.deinit();
+        try testing.expectEqualStrings("w1", (try cb.next()).?);
+        try testing.expect(c.reader().bufferedLen() == large_partial.len);
+        try testing.expect(try cb.poll(.fromMilliseconds(5)));
+        try testing.expect(!c.broken);
+    }
+    {
+        // Its start arrives during the wait: true, though it is not whole.
+        var p: Pipe = .init(testing.allocator, head ++ large_partial);
+        p.read_fails = true;
+        p.splits = &.{head.len};
+        defer p.deinit();
+        const c = try pipeConn(io, &p);
+        defer c.close();
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer cb.deinit();
+        try testing.expectEqualStrings("w1", (try cb.next()).?);
+        try testing.expectEqual(@as(usize, 0), c.reader().bufferedLen());
+        try testing.expect(try cb.poll(.fromMilliseconds(5)));
+        try testing.expect(!c.broken);
+        try testing.expectEqual(large_partial.len, c.reader().bufferedLen());
+    }
+}
+
+test "mutation 2026-12-04: CopyBoth.poll over GSS encryption counts the packets received whole, before and after the wait" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const info = "host=127.0.0.1 user=u sslmode=disable gssencmode=require";
+    const head = comptime ("G" ++ gssPacket("srv1") ++ gssPacket("W" ++ trust_ok) ++ gssPacket("W" ++ both_open ++ msg('d', "w1")));
+    const w2 = comptime gssPacket("W" ++ msg('d', "w2"));
+    {
+        // w2's packet came with w1's, still sealed: unwrapped, it is a
+        // message buffered, so no read (the next one would fail).
+        var p: Pipe = .init(testing.allocator, head ++ w2);
+        p.read_fails = true;
+        p.splits = &.{1};
+        defer p.deinit();
+        var m: MockGss = .{};
+        const c = try gssConnect(io, &p, info, &m);
+        defer c.close();
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer cb.deinit();
+        try testing.expectEqualStrings("w1", (try cb.next()).?);
+        try testing.expectEqual(w2.len, c.gss_stream.?.inner_r.bufferedLen());
+        try testing.expect(try cb.poll(.fromMilliseconds(5)));
+        try testing.expect(!c.broken);
+        try testing.expectEqualStrings("w2", (try cb.next()).?);
+    }
+    {
+        // w2's packet arrives during the wait: unwrapped, it is buffered.
+        var p: Pipe = .init(testing.allocator, head ++ w2);
+        p.read_fails = true;
+        p.splits = &.{ 1, head.len };
+        defer p.deinit();
+        var m: MockGss = .{};
+        const c = try gssConnect(io, &p, info, &m);
+        defer c.close();
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer cb.deinit();
+        try testing.expectEqualStrings("w1", (try cb.next()).?);
+        try testing.expectEqual(@as(usize, 0), c.gss_stream.?.inner_r.bufferedLen());
+        try testing.expect(try cb.poll(.fromMilliseconds(5)));
+        try testing.expect(!c.broken);
+        try testing.expectEqualStrings("w2", (try cb.next()).?);
+    }
+    {
+        // A packet that does not unwrap came with w1's: the connection is
+        // broken and poll says so without waiting (the bytes after it are
+        // not read).
+        const bad = comptime gssPacket("Xnot sealed");
+        var p: Pipe = .init(testing.allocator, head ++ bad ++ w2);
+        p.read_fails = true;
+        p.splits = &.{ 1, head.len + bad.len };
+        defer p.deinit();
+        var m: MockGss = .{};
+        const c = try gssConnect(io, &p, info, &m);
+        defer c.close();
+        var cb = try c.copyBoth("START_REPLICATION 0/0", .{});
+        defer cb.deinit();
+        try testing.expectEqualStrings("w1", (try cb.next()).?);
+        const read_before = p.tail.pos;
+        try testing.expect(try cb.poll(.fromMilliseconds(5)));
+        try testing.expect(c.broken);
+        try testing.expectEqual(read_before, p.tail.pos);
+    }
+}
+
 test "mutation 2026-12-03: Conn.configuredPassword is the connected host's, then the connection's" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
