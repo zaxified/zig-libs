@@ -565,7 +565,6 @@ pub const X25519 = struct {
         switch (b) {
             .stdlib => return Std.scalarmult(secret_key, public_key),
             .mulx => if (comptime fe64.bmi2) return sharedSecret(.mulx, secret_key, public_key) else unreachable,
-            .mulx_adx => if (comptime fe64.adx) return sharedSecret(.mulx_adx, secret_key, public_key) else unreachable,
             .s2n => if (comptime fe64.adx) return sharedSecret(.s2n, secret_key, public_key) else unreachable,
         }
     }
@@ -608,8 +607,6 @@ const X25519Backend = enum {
     stdlib,
     /// 4×64-bit field, `mulx` with single `adc` carry chains (BMI2).
     mulx,
-    /// 4×64-bit field, `mulx` with two carry chains `adcx`/`adox` (BMI2+ADX).
-    mulx_adx,
     /// s2n-bignum's formally verified `curve25519_x25519` (BMI2+ADX): lazy
     /// reduction below 2p, a mux instead of the swap, divstep inversion
     /// (§ P12, `s2n_x25519.zig`).
@@ -637,7 +634,7 @@ pub const test_hooks = if (builtin.is_test) struct {
         return switch (b) {
             .stdlib => true,
             .mulx => fe64.bmi2,
-            .mulx_adx, .s2n => fe64.adx,
+            .s2n => fe64.adx,
         };
     }
 } else struct {};
@@ -648,8 +645,7 @@ fn sharedSecret(comptime b: X25519Backend, secret_key: [32]u8, public_key: [32]u
     defer std.crypto.secureZero(u8, &k);
     Edwards25519.scalar.clamp(&k); // std's clamp: bits 0-2 and 255 cleared, 254 set
     const out = switch (b) {
-        .mulx => ladder(false, &k, &public_key),
-        .mulx_adx => ladder(true, &k, &public_key),
+        .mulx => ladder(&k, &public_key),
         .s2n => s2nLadder(&k, &public_key),
         .stdlib => comptime unreachable,
     };
@@ -671,9 +667,11 @@ fn sharedSecret(comptime b: X25519Backend, secret_key: [32]u8, public_key: [32]u
 
 /// The Montgomery ladder of RFC 7748 §5 over bits 254..0 of the clamped `k`
 /// (bit 255 is zero after clamping — std's `ladder(p, s, 255)` does the same
-/// 255 steps), `u` with its top bit masked.
-fn ladder(comptime adx: bool, k: *const [32]u8, u: *const [32]u8) [32]u8 {
-    const F = fe64.Ops(adx);
+/// 255 steps), `u` with its top bit masked. The BMI2-only path: on BMI2+ADX
+/// the whole ladder is s2n-bignum's (`s2nLadder`, § P12), and this one's
+/// former ADX instance was dropped with it (2026-12-04).
+fn ladder(k: *const [32]u8, u: *const [32]u8) [32]u8 {
+    const F = fe64.Ops(false);
     var st: fe64.State = undefined;
     st[@backingInt(fe64.Slot.x1)] = fe64.fromBytes(u);
     st[@backingInt(fe64.Slot.x2)] = .{ 1, 0, 0, 0 };
@@ -720,8 +718,10 @@ fn ladder(comptime adx: bool, k: *const [32]u8, u: *const [32]u8) [32]u8 {
 /// (s2n ignores bits 0-2 and 255 and takes 254 as set, so the clamp above is
 /// a no-op for it), `u` with its top bit masked, the result fully reduced.
 /// One asm block that saves every callee-saved register it uses and keeps its
-/// 0.4 KiB of temporaries below the red zone; the caller's `x25519_burn`
-/// covers them. `asm volatile` is only reached when `fe64.adx`.
+/// ≈ 0.6 KiB below rsp (the 128-byte red zone it steps over, 72 B of saved
+/// registers, 416 B of temporaries) unseen by LLVM; the caller's
+/// `x25519_burn` covers them. Contract test: "P12 X25519: the s2n block
+/// restores ...". `asm volatile` is only reached when `fe64.adx`.
 fn s2nLadder(k: *const [32]u8, u: *const [32]u8) [32]u8 {
     var out: [32]u8 = undefined;
     asm volatile (s2n_x25519.x25519
@@ -2875,7 +2875,7 @@ const hex32 = testkit.hex.literal;
 
 // ── X25519 shared secret on the 4×64 field (P6) ──────────────────────────
 
-const all_x25519_backends = [_]X25519Backend{ .stdlib, .mulx, .mulx_adx, .s2n };
+const all_x25519_backends = [_]X25519Backend{ .stdlib, .mulx, .s2n };
 
 /// Every backend compiled into this build, forced in turn. `.stdlib` is
 /// always there; the asm ones exist on an x86-64 LLVM build whose target
@@ -2892,9 +2892,71 @@ test "P6 X25519: the dispatch follows the target's CPU features" {
     if (builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm) {
         const f = builtin.cpu.features;
         try testing.expectEqual(std.Target.x86.featureSetHas(f, .bmi2), test_hooks.available(.mulx));
-        try testing.expectEqual(std.Target.x86.featureSetHas(f, .bmi2) and std.Target.x86.featureSetHas(f, .adx), test_hooks.available(.mulx_adx));
-        try testing.expectEqual(test_hooks.available(.mulx_adx), test_hooks.available(.s2n));
+        try testing.expectEqual(std.Target.x86.featureSetHas(f, .bmi2) and std.Target.x86.featureSetHas(f, .adx), test_hooks.available(.s2n));
     }
+}
+
+test "P12 X25519: the s2n block restores rbx, rbp, r12-r15, rdi/rsi/rdx and rsp, and leaves the red zone alone" {
+    // The wrapper contract `s2nLadder` relies on (`tools/port_s2n_x25519.py`):
+    // LLVM may keep values in callee-saved registers, in the three input
+    // registers and below rsp (red zone) across the block. A Debug test of the
+    // result alone cannot see a broken wrapper; this one runs the body inside
+    // an asm block that plants canaries first and checks them after, in any mode.
+    if (comptime !fe64.adx) return error.SkipZigTest;
+    const k = hex32("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+    const u = hex32("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+    const want = hex32("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
+    var out: [32]u8 = undefined;
+    // Own 512-byte frame first, so the canaries below the new rsp are not in
+    // LLVM's red zone of this test function. rbx = rsp, r12 = canary,
+    // r13..r15 = the input registers, rbp saved at [rsp].
+    const bad = asm volatile (".intel_syntax noprefix\n" ++
+            \\lea rsp, [rsp-512]
+            \\mov [rsp], rbp
+            \\mov rbx, rsp
+            \\mov r12, 0x5a5ac3c35a5ac3c3
+            \\mov r13, rdi
+            \\mov r14, rsi
+            \\mov r15, rdx
+            \\mov [rsp-8], r12
+            \\mov [rsp-128], r12
+            \\
+        ++ "\n.att_syntax prefix\n" ++ s2n_x25519.x25519 ++ "\n.intel_syntax noprefix\n" ++
+            \\xor eax, eax
+            \\mov rcx, rsp
+            \\xor rcx, rbx
+            \\or rax, rcx
+            \\mov rcx, 0x5a5ac3c35a5ac3c3
+            \\xor rcx, r12
+            \\or rax, rcx
+            \\mov rcx, [rsp-8]
+            \\xor rcx, r12
+            \\or rax, rcx
+            \\mov rcx, [rsp-128]
+            \\xor rcx, r12
+            \\or rax, rcx
+            \\mov rcx, rdi
+            \\xor rcx, r13
+            \\or rax, rcx
+            \\mov rcx, rsi
+            \\xor rcx, r14
+            \\or rax, rcx
+            \\mov rcx, rdx
+            \\xor rcx, r15
+            \\or rax, rcx
+            \\mov rcx, [rsp]
+            \\xor rcx, rbp
+            \\or rax, rcx
+            \\lea rsp, [rsp+512]
+            \\
+        ++ "\n.att_syntax prefix\n"
+        : [bad] "={rax}" (-> u64),
+        : [res] "{rdi}" (&out),
+          [k] "{rsi}" (&k),
+          [u] "{rdx}" (&u),
+        : .{ .rbx = true, .rcx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .r12 = true, .r13 = true, .r14 = true, .r15 = true, .cc = true, .memory = true });
+    try testing.expectEqual(@as(u64, 0), bad);
+    try testing.expectEqualSlices(u8, &want, &out);
 }
 
 test "P6 X25519: RFC 7748 §5.2 vectors and the 1 / 1,000 iteration chains, every backend" {
