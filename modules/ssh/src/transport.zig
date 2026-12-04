@@ -1059,6 +1059,10 @@ pub fn writePacket(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, pa
 
 fn writePacketBody(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, payload: []const u8) TransportError!void {
     var buf: [write_frame_len]u8 = undefined;
+    // Checked before the per-cipher `pkt_len` casts below: a caller's payload
+    // of 4 GiB or more would otherwise overflow the `u32` cast (a panic in safe
+    // builds, UB in ReleaseFast) before the frame-size check could refuse it.
+    if (payload.len > buf.len) return error.PacketTooLarge;
     switch (cipher.*) {
         .none => |*st| {
             const block: usize = 8;
@@ -1370,6 +1374,9 @@ pub const SessionId = struct {
     len: u8 = 0,
 
     pub fn from(h: []const u8) SessionId {
+        // A caller contract (an exchange hash is at most SHA-512's 64 bytes),
+        // checked in every build mode rather than left to `@intCast`.
+        if (h.len > 64) @panic("ssh: SessionId.from: exchange hash longer than 64 bytes");
         var s = SessionId{ .len = @intCast(h.len) };
         @memcpy(s.bytes[0..h.len], h);
         return s;
@@ -3347,7 +3354,10 @@ pub const Transport = struct {
             .write => &t.write_cipher,
         };
         const seq: u32 = if (t.strict_kex) 0 else state.sequenceNumber();
-        const next = try buildCipher(name, mac_name, dir, kr, t.session_id.?.slice(), seq);
+        // No session id before the first exchange: a caller installing keys
+        // by hand ahead of it gets an error, not an unwrap of null.
+        const sid = t.session_id orelse return error.KexFailed;
+        const next = try buildCipher(name, mac_name, dir, kr, sid.slice(), seq);
         std.crypto.secureZero(u8, std.mem.asBytes(state));
         state.* = next;
     }
@@ -6786,6 +6796,25 @@ test "Transport.deinit leaves no byte of either cipher state behind" {
     tr.deinit();
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, std.mem.asBytes(&tr.read_cipher), 0x5a));
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, std.mem.asBytes(&tr.write_cipher), 0x5a));
+}
+
+test "installCipher before the first exchange is KexFailed, the slot untouched (no-panic sweep)" {
+    var tr = Transport.init(undefined, undefined);
+    var kr: KexResult = .{};
+    @memset(&kr.shared_secret, 0x31);
+    try std.testing.expectError(error.KexFailed, tr.installCipher(.read, "aes256-ctr", "hmac-sha2-512", .s2c, &kr));
+    try std.testing.expect(tr.read_cipher == .none);
+}
+
+test "writePacket: a payload larger than the frame is PacketTooLarge before any length cast (no-panic sweep)" {
+    // Larger than `write_frame_len` under every cipher arm: the up-front
+    // check refuses it; nothing is written.
+    var big: [write_frame_len + 1]u8 = @splat(0);
+    var out: [16]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out);
+    var c: CipherState = .{ .none = .{} };
+    try std.testing.expectError(error.PacketTooLarge, writePacket(&w, &c, .os, &big));
+    try std.testing.expectEqual(@as(usize, 0), w.buffered().len);
 }
 
 test "installCipher: the replaced state's key bytes do not survive in the slot" {

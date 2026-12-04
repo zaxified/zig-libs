@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-10-06 · mutation 2026-12-04 (1084/1223, 139 eq) · src 85da134c063eac98
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, SSH_FUZZ; ssh-pubkey added 2026-10-10) · ct 2026-10-18 (ctgrind; host-key PEM target `pem` added 2026-10-18)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, SSH_FUZZ; ssh-pubkey added 2026-10-10) · ct 2026-10-18 (ctgrind; host-key PEM target `pem` added 2026-10-18) · panic 2026-12-04 (sweep of every pub entry point of `messages`, `transport`, `server`, `userauth`, `connection`, `keys`, `knownhosts`, `mldsa_ed25519`: every `@intCast` / `.?` / `unreachable` / `assert` / `@panic` / unchecked slice outside tests read against what reaches it. Peer bytes: none reaches one — every decoder is `messages.Cursor`, a message's body is sliced only after its type byte dispatched it, enum conversions are over non-exhaustive `MessageType`, copied peer strings are `@min`-clamped, channel windows are checked before they are subtracted, every peer string and count is capped (`max_*`), the pending queue by `max_pending_bytes`, auth by `max_attempts` / `max_auth_requests` / `max_kbd_rounds`, the client by `max_client_auth_steps`. Caller contracts, three findings fixed: `writePacket` cast a payload's length to `u32` before its frame check (a 4 GiB payload: UB in ReleaseFast), now `PacketTooLarge` first; `Transport.installCipher` before the first exchange unwrapped a null session id, now `KexFailed`; `messages.writeString` / `writeMpint` / `writeNameList` of 4 GiB or more and `SessionId.from` over 64 bytes are checked panics with a message instead of `@intCast`. Kept as checked panics: a host-key signature failing on a key validated at load (`server.zig`, the delta audit 2026-12-04's verdict) and the OS entropy source failing)
 
 **Performance:** not measured
 
@@ -470,6 +470,11 @@ proves interop). `zig build interop-ssh` drives the Go `x/crypto/ssh` oracle (`t
   way with `StrictHostKeyChecking=yes`, logs into our server signing with a hybrid host key and runs
   `exec`; with another hybrid key pinned in its `known_hosts` it refuses ("Host key verification
   failed"). 2026-12-04: 0 of 4 cases disagreed.
+  Since 2026-12-04 the same lane also runs `hostbased` in both roles (root inside the container is what
+  makes it arrangeable: `sshd` reads root's `.shosts` and `known_hosts`, the client signs through
+  `ssh-keysign`): our client against `sshd` with `HostbasedUsesNameFromPacketOnly`, and with a host key
+  `sshd` does not list (refused); its `ssh` through `ssh-keysign` against our server, and our server told
+  another host key (refused). Not yet run (needs podman).
 - **Fuzz** (`SSH_FUZZ=<runs>[,<first seed>]`, testkit's deterministic driver, ReleaseSafe; never
   `zig build --fuzz`): `ssh-readstring`, `ssh-readmpint`, `ssh-kexinit`, `ssh-readpacket`,
   `ssh-keyload`, `ssh-pubkey`, `ssh-userauth` (both roles over one stream, with corpus seeds and reach
@@ -583,11 +588,6 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
   SSH_MSG_USERAUTH_PASSWD_CHANGEREQ and refuses a change request as a wrong password: `sshd` does the
   same (`auth2-passwd.c` logs "password change not supported" and fails the attempt) and Go's server
   refuses one outright. The client half is implemented.
-- **`hostbased` against OpenSSH, live.** Not tested: a real `ssh` signs hostbased requests only
-  through the setuid `ssh-keysign` with `EnableSSHKeysign` in the system `ssh_config`, and `sshd`
-  reads `shosts.equiv`/`~/.shosts` and `ssh_known_hosts` from fixed paths; neither can be arranged
-  without root or the user's home. Our client and server are tested against each other and the
-  signed blob field by field.
 - **`@cert-authority` known_hosts lines as trust anchors** (they need certificates), Go's
   `KeyError.Want` host-key-algorithm preference and the `CheckHostIP` second lookup by address.
 
@@ -616,12 +616,35 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
 
 ## Anchoring
 
-**Anchor grade:** class A · oracle MIXED
+**Anchor grade:** class A · oracle EXTERNAL
 
 - **Class A** — wire/interop format — other implementations must byte-agree with it.
-- **Oracle MIXED** — anchored for some paths, self for others — the evidence below names which.
+- **Oracle EXTERNAL** — published vectors, goldens captured from a foreign implementation, or a test run against a live foreign peer.
 
-**What the tests actually contain.** self loopback client<->server baseline; live OpenSSH interop (both roles) and Go x/crypto/ssh (keyboard-interactive) — skip when the peer is absent; ssh-mldsa44-ed25519: the draft-ietf-lamps-pq-composite-sigs KAT, OpenSSH-made keys and an OpenSSH-made signature committed as fixtures, and the podman lane against OpenSSH portable 7eb0ba1cb in both roles (`zig build interop-ssh`, not in `test-ssh`)
+**What the tests actually contain.** Every wire path has a foreign peer or foreign bytes behind it; the
+loopback tests (our client against our server) are the hermetic baseline in `test-ssh`, not the
+anchor. Reclassified 2026-12-04 (MIXED until then) with this table; the one path no foreign peer
+can reach is named below it.
 
-**How it got there.** No external oracle exists for what remains. self-loopback can't be anchored by construction; real anchor already lives in OpenSSH interop
+| Path | Foreign anchor | Where |
+|---|---|---|
+| Version exchange, KEXINIT, every KEX (mlkem768x25519, curve25519, ecdh-nistp256/384/521, DH group14/16, group exchange) x every cipher and MAC, strict KEX on and off, UNIMPLEMENTED, re-exchanges by either side | OpenSSH 10.2 live, both roles | `src/interop_test.zig` |
+| Host keys ed25519, rsa-sha2-256/512, ecdsa nistp256/384/521 (sign and verify) | OpenSSH live both roles; `ssh-keygen` fixtures (`K_S` byte-equal to `.pub`) | `src/interop_test.zig`, `src/hostkey_vectors.zig` |
+| `ssh-mldsa44-ed25519` keys | draft KAT as OpenSSH ships it, `ssh-keygen` keys and an `ssh-keygen -Y sign` signature; OpenSSH portable 7eb0ba1cb live, both roles | `src/mldsa_ed25519_vectors.zig`, `src/hostkey_vectors.zig`, `tools/interop.zig` |
+| RFC 8308 `server-sig-algs` | OpenSSH live, both roles (RSA user key each way) | `src/interop_test.zig` |
+| Userauth `publickey` (query + signed), several keys, `password`, `none` | OpenSSH live, both roles | `src/interop_test.zig` |
+| Keyboard-interactive, multi-round | Go `x/crypto/ssh` server; OpenSSH `ssh` (askpass) against our server | `tools/interop.zig`, `src/interop_test.zig` |
+| Partial success / auth chains | Go `PartialSuccessError`; `sshd` `AuthenticationMethods`; OpenSSH `ssh` through our two-step server | `tools/interop.zig`, `src/interop_test.zig` |
+| `hostbased`, both roles | OpenSSH portable in podman as root: our client against `sshd` (`.shosts` + `known_hosts`), its `ssh` through `ssh-keysign` against our server, each with a refused case | `tools/interop.zig` (since 2026-12-04) |
+| Banners, `source-address` | OpenSSH `ssh` against our server | `src/interop_test.zig` |
+| Channels: session, exec, shell, pty-req, window-change, env, signal/exit-signal, flow control, several channels per connection, `direct-tcpip`, `tcpip-forward` | OpenSSH live, both roles (ControlMaster for the server's multiplexing) | `src/interop_test.zig` |
+| `authorized_keys`, fingerprints, `known_hosts` (hashed too) | `ssh-keygen -lf` / `-H` outputs | `src/keys.zig`, `src/knownhosts.zig` |
 
+**Self-only, by necessity:** the client half of the §8 password change (`PasswordChanger`). No
+foreign server sends SSH_MSG_USERAUTH_PASSWD_CHANGEREQ: `sshd` performs a PAM password change
+through keyboard-interactive, not through this message, and Go's server has no password change.
+It is checked field by field against RFC 4252 §8 by canned streams.
+
+**How it got there.** The OpenSSH live tests in `src/interop_test.zig` need `sshd`/`ssh`/`ssh-keygen`
+on the host and skip without them; the Go and podman lanes are `zig build interop-ssh`
+(`tools/interop.zig`), the pre-release take.
