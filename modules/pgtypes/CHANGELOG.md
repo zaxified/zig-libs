@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the container binaries' payload cursor is `pg.wire.Reader` instead of a private copy of it; same results and errors.
 - **2026-12-04** — Container binaries read through `pg.wire.Reader`; one `lowerHex` shared by scalar and network; the other hex digit reader is `std.fmt.charToDigit`. Same results.
 - **2026-12-04** — **Tests:** a non-zero integer bound to a float4/float8 was not tested at all (the sign and the magnitude of `intToFloatExact`); a test now holds every width, both signs and the exactness limits. Delta audit of the aarch64 i256 fix: no code change.
 - **2026-12-04** — **Fix (build, aarch64):** a build that binds an integer wider than 128 bits (an `i256`) to a float parameter aborted LLVM on aarch64 ("unsupported library call operation", full CI arm64 lane): `intToFloatExact` converted from the wide type itself. It now converts the checked `u128` magnitude and applies the sign. Same values and errors; no API change.

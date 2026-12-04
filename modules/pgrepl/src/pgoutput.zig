@@ -15,6 +15,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Lsn = @import("lsn.zig").Lsn;
+const pg = @import("pg");
 
 pub const Error = error{
     /// A message cut short, with bytes left over, or with a field outside
@@ -176,9 +177,9 @@ pub const ColumnIterator = struct {
     pub fn next(it: *ColumnIterator) ?Column {
         if (it.left == 0) return null;
         it.left -= 1;
-        var r: Reader = .{ .b = it.rest };
+        var r: Reader = .{ .buf = it.rest };
         const c = readColumn(&r) catch unreachable; // checked by decode
-        it.rest = r.b;
+        it.rest = r.remaining();
         return c;
     }
 };
@@ -221,9 +222,9 @@ pub const ValueIterator = struct {
     pub fn next(it: *ValueIterator) ?Value {
         if (it.left == 0) return null;
         it.left -= 1;
-        var r: Reader = .{ .b = it.rest };
+        var r: Reader = .{ .buf = it.rest };
         const v = readValue(&r) catch unreachable; // checked by decode
-        it.rest = r.b;
+        it.rest = r.remaining();
         return v;
     }
 };
@@ -328,21 +329,21 @@ pub const Decoder = struct {
     /// One message (`XLogData.data`). On an error the stream state is
     /// unchanged.
     pub fn decode(d: *Decoder, data: []const u8) Error!Message {
-        var r: Reader = .{ .b = data };
+        var r: Reader = .{ .buf = data };
         const tag = try r.byte();
         const m: Message = switch (tag) {
-            'B' => .{ .begin = .{ .final_lsn = try r.lsn(), .commit_time = try r.int(i64), .xid = try r.int(u32) } },
-            'C' => .{ .commit = .{ .flags = try r.byte(), .commit_lsn = try r.lsn(), .end_lsn = try r.lsn(), .commit_time = try r.int(i64) } },
-            'O' => .{ .origin = .{ .commit_lsn = try r.lsn(), .name = try r.cstr() } },
+            'B' => .{ .begin = .{ .final_lsn = try lsnOf(&r), .commit_time = try r.int(i64), .xid = try r.int(u32) } },
+            'C' => .{ .commit = .{ .flags = try r.byte(), .commit_lsn = try lsnOf(&r), .end_lsn = try lsnOf(&r), .commit_time = try r.int(i64) } },
+            'O' => .{ .origin = .{ .commit_lsn = try lsnOf(&r), .name = try r.str() } },
             'R' => blk: {
                 const xid = try d.streamXid(&r);
                 const oid = try r.int(u32);
-                const ns = try r.cstr();
-                const name = try r.cstr();
+                const ns = try r.str();
+                const name = try r.str();
                 const ri: ReplicaIdentity = @fromBackingInt(@intCast(try r.byte()));
                 const n = try r.int(i16);
                 if (n < 0) return error.MalformedMessage;
-                const start = r.b;
+                const start = r.remaining();
                 for (0..@intCast(n)) |_| _ = try readColumn(&r);
                 break :blk .{ .relation = .{
                     .xid = xid,
@@ -351,10 +352,10 @@ pub const Decoder = struct {
                     .name = name,
                     .replica_identity = ri,
                     .ncolumns = @intCast(n),
-                    .raw_columns = start[0 .. start.len - r.b.len],
+                    .raw_columns = start[0 .. start.len - r.remaining().len],
                 } };
             },
-            'Y' => .{ .type = .{ .xid = try d.streamXid(&r), .oid = try r.int(u32), .namespace = try r.cstr(), .name = try r.cstr() } },
+            'Y' => .{ .type = .{ .xid = try d.streamXid(&r), .oid = try r.int(u32), .namespace = try r.str(), .name = try r.str() } },
             'I' => blk: {
                 const xid = try d.streamXid(&r);
                 const rel = try r.int(u32);
@@ -390,7 +391,7 @@ pub const Decoder = struct {
                 const n = try r.int(u32);
                 // Bits 0 and 1; others are not defined, and ignored.
                 const flags = try r.byte();
-                if (n > r.b.len / 4) return error.MalformedMessage;
+                if (n > r.remaining().len / 4) return error.MalformedMessage;
                 const raw = try r.take(@as(usize, n) * 4);
                 break :blk .{ .truncate = .{ .xid = xid, .cascade = flags & 1 != 0, .restart_identity = flags & 2 != 0, .nrelations = n, .raw_relations = raw } };
             },
@@ -398,8 +399,8 @@ pub const Decoder = struct {
                 const xid = try d.streamXid(&r);
                 // Bit 0: transactional; others are not defined, and ignored.
                 const flags = try r.byte();
-                const at = try r.lsn();
-                const prefix = try r.cstr();
+                const at = try lsnOf(&r);
+                const prefix = try r.str();
                 const len = try r.int(u32);
                 break :blk .{ .message = .{ .xid = xid, .transactional = flags & 1 != 0, .lsn = at, .prefix = prefix, .content = try r.take(len) } };
             },
@@ -415,30 +416,30 @@ pub const Decoder = struct {
                 if (!d.in_stream) return error.StreamOutOfOrder;
                 break :blk .stream_stop;
             },
-            'c' => .{ .stream_commit = .{ .xid = try r.int(u32), .flags = try r.byte(), .commit_lsn = try r.lsn(), .end_lsn = try r.lsn(), .commit_time = try r.int(i64) } },
+            'c' => .{ .stream_commit = .{ .xid = try r.int(u32), .flags = try r.byte(), .commit_lsn = try lsnOf(&r), .end_lsn = try lsnOf(&r), .commit_time = try r.int(i64) } },
             'A' => blk: {
                 const xid = try r.int(u32);
                 const sub = try r.int(u32);
                 // The parallel form adds the abort's LSN and time.
-                if (r.b.len == 0) break :blk .{ .stream_abort = .{ .xid = xid, .subxid = sub, .abort_lsn = null, .abort_time = null } };
-                break :blk .{ .stream_abort = .{ .xid = xid, .subxid = sub, .abort_lsn = try r.lsn(), .abort_time = try r.int(i64) } };
+                if (r.remaining().len == 0) break :blk .{ .stream_abort = .{ .xid = xid, .subxid = sub, .abort_lsn = null, .abort_time = null } };
+                break :blk .{ .stream_abort = .{ .xid = xid, .subxid = sub, .abort_lsn = try lsnOf(&r), .abort_time = try r.int(i64) } };
             },
-            'b' => .{ .begin_prepare = .{ .prepare_lsn = try r.lsn(), .end_lsn = try r.lsn(), .prepare_time = try r.int(i64), .xid = try r.int(u32), .gid = try r.cstr() } },
+            'b' => .{ .begin_prepare = .{ .prepare_lsn = try lsnOf(&r), .end_lsn = try lsnOf(&r), .prepare_time = try r.int(i64), .xid = try r.int(u32), .gid = try r.str() } },
             'P' => .{ .prepare = try readPrepare(&r) },
             'p' => .{ .stream_prepare = try readPrepare(&r) },
-            'K' => .{ .commit_prepared = .{ .flags = try r.byte(), .commit_lsn = try r.lsn(), .end_lsn = try r.lsn(), .commit_time = try r.int(i64), .xid = try r.int(u32), .gid = try r.cstr() } },
+            'K' => .{ .commit_prepared = .{ .flags = try r.byte(), .commit_lsn = try lsnOf(&r), .end_lsn = try lsnOf(&r), .commit_time = try r.int(i64), .xid = try r.int(u32), .gid = try r.str() } },
             'r' => .{ .rollback_prepared = .{
                 .flags = try r.byte(),
-                .prepare_end_lsn = try r.lsn(),
-                .rollback_end_lsn = try r.lsn(),
+                .prepare_end_lsn = try lsnOf(&r),
+                .rollback_end_lsn = try lsnOf(&r),
                 .prepare_time = try r.int(i64),
                 .rollback_time = try r.int(i64),
                 .xid = try r.int(u32),
-                .gid = try r.cstr(),
+                .gid = try r.str(),
             } },
             else => return error.UnknownMessage,
         };
-        if (r.b.len != 0) return error.MalformedMessage;
+        if (r.remaining().len != 0) return error.MalformedMessage;
         switch (m) {
             .stream_start => d.in_stream = true,
             .stream_stop => d.in_stream = false,
@@ -453,22 +454,22 @@ pub const Decoder = struct {
 };
 
 fn readPrepare(r: *Reader) Error!Prepare {
-    return .{ .flags = try r.byte(), .prepare_lsn = try r.lsn(), .end_lsn = try r.lsn(), .prepare_time = try r.int(i64), .xid = try r.int(u32), .gid = try r.cstr() };
+    return .{ .flags = try r.byte(), .prepare_lsn = try lsnOf(r), .end_lsn = try lsnOf(r), .prepare_time = try r.int(i64), .xid = try r.int(u32), .gid = try r.str() };
 }
 
 fn readColumn(r: *Reader) Error!Column {
     // Bit 0: part of the key; other bits are not defined, and ignored (as
     // the server's own subscriber does).
     const flags = try r.byte();
-    return .{ .key = flags & 1 != 0, .name = try r.cstr(), .type_oid = try r.int(u32), .type_modifier = try r.int(i32) };
+    return .{ .key = flags & 1 != 0, .name = try r.str(), .type_oid = try r.int(u32), .type_modifier = try r.int(i32) };
 }
 
 fn readTuple(r: *Reader) Error!Tuple {
     const n = try r.int(i16);
     if (n < 0) return error.MalformedMessage;
-    const start = r.b;
+    const start = r.remaining();
     for (0..@intCast(n)) |_| _ = try readValue(r);
-    return .{ .ncolumns = @intCast(n), .raw = start[0 .. start.len - r.b.len] };
+    return .{ .ncolumns = @intCast(n), .raw = start[0 .. start.len - r.remaining().len] };
 }
 
 fn readValue(r: *Reader) Error!Value {
@@ -481,39 +482,11 @@ fn readValue(r: *Reader) Error!Value {
     };
 }
 
-const Reader = struct {
-    b: []const u8,
+const Reader = pg.wire.Reader(Error, error.MalformedMessage);
 
-    fn byte(r: *Reader) Error!u8 {
-        if (r.b.len < 1) return error.MalformedMessage;
-        defer r.b = r.b[1..];
-        return r.b[0];
-    }
-
-    fn int(r: *Reader, comptime T: type) Error!T {
-        const n = @sizeOf(T);
-        if (r.b.len < n) return error.MalformedMessage;
-        defer r.b = r.b[n..];
-        return std.mem.readInt(T, r.b[0..n], .big);
-    }
-
-    fn lsn(r: *Reader) Error!Lsn {
-        return .fromInt(try r.int(u64));
-    }
-
-    fn take(r: *Reader, n: usize) Error![]const u8 {
-        if (r.b.len < n) return error.MalformedMessage;
-        defer r.b = r.b[n..];
-        return r.b[0..n];
-    }
-
-    /// A NUL-terminated string, without its NUL.
-    fn cstr(r: *Reader) Error![]const u8 {
-        const end = std.mem.indexOfScalar(u8, r.b, 0) orelse return error.MalformedMessage;
-        defer r.b = r.b[end + 1 ..];
-        return r.b[0..end];
-    }
-};
+fn lsnOf(r: anytype) Error!Lsn {
+    return .fromInt(try r.int(u64));
+}
 
 // ── the relation cache ──────────────────────────────────────────────────────
 
