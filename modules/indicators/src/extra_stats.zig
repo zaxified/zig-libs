@@ -8,13 +8,14 @@
 //!     `p - ddof` (ddof 1, the sample deviation, is pandas-ta's `zscore`; ddof 0 the population one).
 //!   - SKEW(p): the adjusted Fisher-Pearson coefficient `G1 = sqrt(n(n-1))/(n-2) * m3 / m2^1.5`
 //!     (pandas `rolling().skew()`, Excel `SKEW`), moments about the window mean with divisor n.
-//!   - ENTROPY(p, base): Shannon entropy of the window normalised to a distribution,
-//!     `-sum p ln p / ln base`, `p = x / sum(x)` within ONE window (the values must be >= 0;
-//!     a negative value or an all-zero window answers NaN). pandas-ta's `entropy` normalises
-//!     each bar by its own trailing window and then sums those terms; that is not a distribution
-//!     and is not reproduced.
-//!   - MAD(p): the median of `|x - median(window)|` (robust spread; the MEAN absolute deviation is
-//!     AVGDEV). A NaN in the window answers NaN.
+//!   - ENTROPY(p, base, mode): pandas-ta's `entropy` (default `.per_bar`): every bar is normalised by the sum of
+//!     its own trailing window, `q_j = x_j / sum(x[j-p+1..j])`, and `-q_j ln q_j / ln base` is summed over the
+//!     last `p` bars (lookback `2 (p - 1)`; not a distribution, but the reference). `.window` is Shannon's
+//!     entropy of ONE window normalised to a distribution (lookback `p - 1`, values must be >= 0). `0 ln 0` is
+//!     0; pandas-ta's NaN there is an artifact of `0 * log(0)`, an all-zero window answers NaN.
+//!   - MAD(p, kind): pandas-ta's `mad` (default `.mean`): the MEAN absolute deviation about the window mean
+//!     (the same value as AVGDEV); `.median` is the median of `|x - median(window)|` (robust spread). A NaN in
+//!     the window answers NaN.
 //!   - STDERR(p): population deviation over `sqrt(p)` (tulipindicators' `stderr`).
 //!   - UI(p): Martin's Ulcer Index as pandas-ta computes it: `100 (x - max(window)) / max(window)`
 //!     squared per bar, `sqrt(mean of the last p such terms)`, lookback `2 (p - 1)`.
@@ -145,10 +146,22 @@ pub const SkewCore = X.Core(K.X, SkewImpl);
 
 // ── ENTROPY ─────────────────────────────────────────────────────────────────
 
+/// How the window is turned into a distribution.
+pub const EntropyMode = enum {
+    /// pandas-ta `entropy`: every bar `j` is normalised by the sum of ITS trailing window of `period` bars
+    /// (`p_j = x_j / sum(x[j-period+1..j])`), the terms `-p_j ln p_j` are summed over the last `period` bars.
+    /// Lookback `2 (period - 1)`.
+    per_bar,
+    /// One window normalised to a distribution, `p_k = x_k / sum(window)`: Shannon's entropy of the window.
+    /// Lookback `period - 1`; a negative value or an all-zero window answers NaN.
+    window,
+};
+
 pub const EntropyParams = struct {
     period: usize = 10,
     /// Logarithm base (pandas-ta `base`): 2 gives bits.
     base: f64 = 2.0,
+    mode: EntropyMode = .per_bar,
 };
 
 const EntropyImpl = struct {
@@ -160,37 +173,74 @@ const EntropyImpl = struct {
         if (!(p.base > 0.0 and p.base != 1.0 and std.math.isFinite(p.base))) return error.BadParam;
     }
     pub fn ringLen(p: Params) usize {
-        return p.period;
+        return switch (p.mode) {
+            .per_bar => 2 * p.period - 1,
+            .window => p.period,
+        };
     }
     pub fn lookback(p: Params) usize {
-        return p.period - 1;
+        return switch (p.mode) {
+            .per_bar => 2 * (p.period - 1),
+            .window => p.period - 1,
+        };
     }
     pub fn init(_: Params) Error!State {
         return .{};
     }
+    /// `-q ln q / ln base` for a probability `q`; `0 ln 0` is taken as 0 (the limit), a negative or NaN `q` is NaN.
+    fn term(q: f64, base: f64) f64 {
+        if (q > 0.0) return -q * @log(q) / @log(base);
+        if (q == 0.0) return 0.0;
+        return nan;
+    }
     pub fn step(_: *State, p: Params, src: anytype, n: usize, _: K.X(f64)) ?f64 {
-        if (n + 1 < p.period) return null;
-        const first = n + 1 - p.period;
-        var total: f64 = 0.0;
-        for (0..p.period) |k| {
-            const v = src.at(first + k).x;
-            if (!(v >= 0.0)) return nan; // negative or NaN
-            total += v;
+        if (n < lookback(p)) return null;
+        const per = p.period;
+        switch (p.mode) {
+            .window => {
+                const first = n + 1 - per;
+                var total: f64 = 0.0;
+                for (0..per) |k| {
+                    const v = src.at(first + k).x;
+                    if (!(v >= 0.0)) return nan; // negative or NaN
+                    total += v;
+                }
+                if (!(total > 0.0)) return nan;
+                var h: f64 = 0.0;
+                for (0..per) |k| h += term(src.at(first + k).x / total, p.base);
+                return h;
+            },
+            .per_bar => {
+                // window sums S_j for the bars j = n-per+1 .. n, each over x[j-per+1 .. j], by a sliding sum
+                const base0 = n + 2 - 2 * per; // first bar of the earliest window
+                var sum: f64 = 0.0;
+                for (0..per) |k| sum += src.at(base0 + k).x;
+                var h: f64 = 0.0;
+                var j = n + 1 - per;
+                while (true) {
+                    if (sum == 0.0) return nan;
+                    h += term(src.at(j).x / sum, p.base);
+                    if (j == n) break;
+                    sum += src.at(j + 1).x - src.at(j + 1 - per).x;
+                    j += 1;
+                }
+                return h;
+            },
         }
-        if (!(total > 0.0)) return nan;
-        var h: f64 = 0.0;
-        for (0..p.period) |k| {
-            const q = src.at(first + k).x / total;
-            if (q > 0.0) h -= q * @log(q);
-        }
-        return h / @log(p.base);
     }
 };
 pub const EntropyCore = X.Core(K.X, EntropyImpl);
 
-// ── MAD (median absolute deviation) ─────────────────────────────────────────
+// ── MAD (mean or median absolute deviation) ─────────────────────────────────────────
 
-pub const MadParams = struct { period: usize = 30 };
+pub const MadKind = enum {
+    /// Mean absolute deviation about the window mean (pandas-ta `mad`).
+    mean,
+    /// Median absolute deviation about the window median.
+    median,
+};
+
+pub const MadParams = struct { period: usize = 30, kind: MadKind = .mean };
 
 const MadImpl = struct {
     pub const Params = MadParams;
@@ -214,6 +264,14 @@ const MadImpl = struct {
     pub fn step(s: *State, p: Params, src: anytype, n: usize, _: K.X(f64)) ?f64 {
         if (n + 1 < p.period) return null;
         const first = n + 1 - p.period;
+        if (p.kind == .mean) {
+            var sum: f64 = 0.0;
+            for (0..p.period) |k| sum += src.at(first + k).x;
+            const mean = sum / pf(p.period);
+            var dev: f64 = 0.0;
+            for (0..p.period) |k| dev += @abs(src.at(first + k).x - mean);
+            return dev / pf(p.period);
+        }
         const buf = s.sc[0..p.period];
         for (buf, 0..) |*d, k| {
             const v = src.at(first + k).x;
@@ -533,32 +591,46 @@ test "skew: hand vector" {
     try testing.expectError(error.BadParam, skew(f64, &in, &out, .{ .period = 2 }));
 }
 
-test "entropy: hand vector" {
-    // (1,1,1,1): uniform over 4 -> 2 bits; (1,1,0,0)-> 1 bit; natural log base e -> ln 2
+test "entropy: hand vectors, both modes" {
+    // window mode, (1,1,1,1): uniform over 4 -> 2 bits; (1,1,0,0)-> 1 bit; natural log base e -> ln 2
     var out: [4]f64 = undefined;
-    _ = try entropy(f64, &[_]f64{ 1, 1, 1, 1 }, &out, .{ .period = 4 });
+    _ = try entropy(f64, &[_]f64{ 1, 1, 1, 1 }, &out, .{ .period = 4, .mode = .window });
     try testing.expectApproxEqAbs(@as(f64, 2.0), out[3], 1e-15);
-    _ = try entropy(f64, &[_]f64{ 1, 1, 0, 0 }, &out, .{ .period = 4 });
+    _ = try entropy(f64, &[_]f64{ 1, 1, 0, 0 }, &out, .{ .period = 4, .mode = .window });
     try testing.expectApproxEqAbs(@as(f64, 1.0), out[3], 1e-15);
-    _ = try entropy(f64, &[_]f64{ 1, 1, 0, 0 }, &out, .{ .period = 4, .base = std.math.e });
+    _ = try entropy(f64, &[_]f64{ 1, 1, 0, 0 }, &out, .{ .period = 4, .base = std.math.e, .mode = .window });
     try testing.expectApproxEqAbs(@log(2.0), out[3], 1e-15);
-    _ = try entropy(f64, &[_]f64{ 1, -1, 1, 1 }, &out, .{ .period = 4 });
+    _ = try entropy(f64, &[_]f64{ 1, -1, 1, 1 }, &out, .{ .period = 4, .mode = .window });
     try testing.expect(std.math.isNan(out[3]));
-    _ = try entropy(f64, &[_]f64{ 0, 0, 0, 0 }, &out, .{ .period = 4 });
+    _ = try entropy(f64, &[_]f64{ 0, 0, 0, 0 }, &out, .{ .period = 4, .mode = .window });
     try testing.expect(std.math.isNan(out[3]));
     try testing.expectError(error.BadParam, entropy(f64, &[_]f64{ 1, 1, 1, 1 }, &out, .{ .period = 4, .base = 1.0 }));
+    // per_bar (default, pandas-ta), period 2 on (1,3,2): bar 1 has window sum 4, q = 3/4; bar 2 has sum 5, q = 2/5
+    var o3: [3]f64 = undefined;
+    try testing.expectEqual(@as(usize, 2), try entropy(f64, &[_]f64{ 1, 3, 2 }, &o3, .{ .period = 2 }));
+    try testing.expectEqual(@as(usize, 1), try entropyLookback(.{ .period = 2, .mode = .window }));
+    const want = (-0.75 * @log(0.75) - 0.4 * @log(0.4)) / @log(2.0);
+    try testing.expectApproxEqAbs(want, o3[2], 1e-15);
+    // a zero keeps its term at 0 (0 ln 0 = 0): (0,2,2): q = 0/2 at bar 1, 2/4 at bar 2
+    _ = try entropy(f64, &[_]f64{ 0, 2, 2 }, &o3, .{ .period = 2 });
+    try testing.expectApproxEqAbs(@as(f64, 0.5), o3[2], 1e-15);
 }
 
-test "mad: hand vector" {
-    // (1,2,4,7,100): median 4, |dev| = 3,2,0,3,96 -> sorted 0,2,3,3,96 -> median 3
+test "mad: hand vectors, mean and median" {
     var out: [5]f64 = undefined;
+    // mean (default): (1,2,4,7,100) has mean 22.8, |dev| 21.8 20.8 18.8 15.8 77.2, sum 154.4
     try testing.expectEqual(@as(usize, 4), try mad(f64, testing.allocator, &[_]f64{ 1, 2, 4, 7, 100 }, &out, .{ .period = 5 }));
+    try testing.expectApproxEqAbs(@as(f64, 30.88), out[4], 1e-12);
+    // median: (1,2,4,7,100): median 4, |dev| = 3,2,0,3,96 -> sorted 0,2,3,3,96 -> median 3
+    _ = try mad(f64, testing.allocator, &[_]f64{ 1, 2, 4, 7, 100 }, &out, .{ .period = 5, .kind = .median });
     try testing.expectEqual(@as(f64, 3.0), out[4]);
     // even window (1,3,5,9): median 4, |dev| = 3,1,1,5 -> sorted 1,1,3,5 -> (1+3)/2 = 2
-    _ = try mad(f64, testing.allocator, &[_]f64{ 1, 3, 5, 9, 9 }, &out, .{ .period = 4 });
+    _ = try mad(f64, testing.allocator, &[_]f64{ 1, 3, 5, 9, 9 }, &out, .{ .period = 4, .kind = .median });
     try testing.expectEqual(@as(f64, 2.0), out[3]);
-    _ = try mad(f64, testing.allocator, &[_]f64{ 1, std.math.nan(f64), 5, 9, 9 }, &out, .{ .period = 4 });
-    try testing.expect(std.math.isNan(out[3]));
+    for ([_]MadKind{ .mean, .median }) |k| {
+        _ = try mad(f64, testing.allocator, &[_]f64{ 1, std.math.nan(f64), 5, 9, 9 }, &out, .{ .period = 4, .kind = k });
+        try testing.expect(std.math.isNan(out[3]));
+    }
     try testing.expectError(error.BadParam, mad(f64, testing.allocator, &[_]f64{ 1, 2 }, out[0..2], .{ .period = 1 }));
 }
 
@@ -609,7 +681,9 @@ test "stats cores: batch == stream, peek == update" {
     try K.checkCore(ZscoreCore, .{ .period = 10 }, .{ .x = &xs });
     try K.checkCore(SkewCore, .{ .period = 10 }, .{ .x = &xs });
     try K.checkCore(EntropyCore, .{ .period = 10 }, .{ .x = &xs });
+    try K.checkCore(EntropyCore, .{ .period = 10, .mode = .window }, .{ .x = &xs });
     try K.checkCore(MadCore, .{ .period = 10 }, .{ .x = &xs });
+    try K.checkCore(MadCore, .{ .period = 10, .kind = .median }, .{ .x = &xs });
     try K.checkCore(StderrCore, .{ .period = 10 }, .{ .x = &xs });
     try K.checkCore(UiCore, .{ .period = 7 }, .{ .x = &xs });
     try K.checkCore(VolatilityCore, .{ .period = 10 }, .{ .x = &xs });

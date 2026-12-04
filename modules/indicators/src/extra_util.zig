@@ -3,11 +3,12 @@
 //! ABS, ROUND, TRUNC, TODEG, TORAD (element-wise, like the math transforms), LAG, DECAY,
 //! EDECAY (a series shifted / a decaying maximum) and CROSSOVER, CROSSANY (two series
 //! crossing). The definitions are tulipindicators' (`abs.c`, `lag.c`, `decay.c`,
-//! `edecay.c`, `crossover.c`, `crossany.c`; the C was not run, see SPEC § Anchoring):
+//! `edecay.c`, `crossover.c`, `crossany.c`, replayed against the frozen tulipindicators
+//! 0.9.1 answers in `extra_oracle_test.zig`):
 //!
-//!   - ABS, TRUNC, TODEG (`x * 180 / pi`), TORAD (`x * pi / 180`): lookback 0. ROUND is the
-//!     C library's `round` (halves away from zero); tulip's `floor(x + 0.5)` differs on
-//!     negative halves only.
+//!   - ABS, TRUNC, TODEG (`x * 180 / pi`), TORAD (`x * pi / 180`): lookback 0. ROUND is tulip's
+//!     `floor(x + 0.5)` (halves go up: -2.5 -> -2, 2.5 -> 3; the C library's `round`, halves away
+//!     from zero, differs on negative halves; `0.49999999999999994 + 0.5` rounds to 1 as in tulip).
 //!   - LAG(p): `out[i] = in[i - p]`, lookback `p`.
 //!   - DECAY(p): `out[i] = max(in[i], out[i-1] - 1/p)`, EDECAY(p): `max(in[i], out[i-1] * (p-1)/p)`;
 //!     the first output is the first input (lookback 0), a NaN input never wins the
@@ -30,7 +31,7 @@ fn absFn(b: K.X(f64)) f64 {
     return @abs(b.x);
 }
 fn roundFn(b: K.X(f64)) f64 {
-    return @round(b.x);
+    return @floor(b.x + 0.5);
 }
 fn truncFn(b: K.X(f64)) f64 {
     return @trunc(b.x);
@@ -233,8 +234,8 @@ test "abs, round, trunc, todeg, torad: hand values" {
     try testing.expectEqual(@as(usize, 0), try abs(f64, &in, &out));
     try testing.expectEqualSlices(f64, &.{ 2.5, 0.4, 0.0, 0.5, 2.5, 180.0 }, &out);
     _ = try round(f64, &in, &out);
-    try testing.expectEqualSlices(f64, &.{ -3.0, 0.0, 0.0, 1.0, 3.0, 180.0 }, &out); // halves away from zero
-    try testing.expect(std.math.signbit(out[1])); // round(-0.4) = -0.0
+    try testing.expectEqualSlices(f64, &.{ -2.0, 0.0, 0.0, 1.0, 3.0, 180.0 }, &out); // floor(x + 0.5): halves go up (tulip)
+    try testing.expect(!std.math.signbit(out[1])); // floor(-0.4 + 0.5) = 0.0
     _ = try trunc(f64, &in, &out);
     try testing.expectEqualSlices(f64, &.{ -2.0, 0.0, 0.0, 0.0, 2.0, 180.0 }, &out);
     _ = try todeg(f64, &[_]f64{ std.math.pi, std.math.pi / 2.0 }, out[0..2]);

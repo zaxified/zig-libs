@@ -6,20 +6,22 @@
 //!   - BRAR(p): `AR = 100 sum(high - open) / sum(open - low)` and
 //!     `BR = 100 sum(max(0, high - prev close)) / sum(max(0, prev close - low))` over the last `p` bars,
 //!     two outputs, lookback `p`; a zero denominator answers NaN.
-//!   - PGO(p) (Mark Johnson's Pretty Good Oscillator): `(close - SMA(close, p)) / EMA(true range, p)`;
-//!     the true range starts at bar 1, the EMA is seeded with the mean of its first `p` values (as `ema`),
-//!     lookback `p`; a zero EMA answers NaN. pandas-ta divides by the EMA of the Wilder ATR, which smooths twice.
+//!   - PGO(p) (Mark Johnson's Pretty Good Oscillator), as pandas-ta: `(close - SMA(close, p)) / EMA(ATR(p), p)`, the
+//!     ATR the Wilder average (alpha `1/p`) of the true range seeded with the mean of the first `p` true ranges (bar 0
+//!     included, its true range `high - low`), the EMA (alpha `2/(p+1)`) seeded with the first ATR: the true range is
+//!     smoothed twice. Lookback `p - 1`; a zero EMA answers NaN.
 //!   - PSL(p): the psychological line, `100 * (number of closes above the previous close in the last p bars) / p`.
-//!     Lookback `p` (the first bar has no previous close; pandas-ta counts it as a down bar and starts a bar earlier).
+//!     Lookback `p - 1`: the first bar has no previous close and counts as a down bar (pandas-ta).
 //!   - RVGI(length, swma_length): Relative Vigor Index (Ehlers). `swma` is the symmetric triangle average
 //!     (weights `min(j+1, L-j)`, i.e. `1 2 2 1` for 4); `rvgi = sum(swma(close - open), length) / sum(swma(high - low), length)`,
 //!     `signal = swma(rvgi, L)`; lookback `length + 2 L - 3`, both outputs start there. length 1..1000, L 1..16;
 //!     a zero denominator answers NaN.
-//!   - PVOL: `close * volume`. PVR: price-volume rank, 1 price up and volume up, 2 price up and volume not,
-//!     3 neither up, 4 price not up and volume up (a NaN input answers NaN), lookback 1.
+//!   - PVOL: `close * volume`. PVR: price-volume rank as pandas-ta: 1 close and volume both not down (change >= 0),
+//!     2 close not down and volume down, 3 close down and volume not down, 4 both down; bar 0 has no change and
+//!     ranks 1, lookback 0 (a NaN input answers NaN, where pandas-ta's `fillna(0)` would hide it).
 //!   - PDIST: `2 (high - low) + |open - previous close| - |close - open|`, lookback 1.
 //!
-//! The definitions are the published ones named above; the C / Python references were not run (SPEC § Anchoring).
+//! The definitions are pandas-ta's (0.4.71b0); the frozen answers are replayed by `extra_oracle_test.zig`.
 
 const std = @import("std");
 const core = @import("core.zig");
@@ -127,7 +129,7 @@ pub const PgoParams = struct { period: usize = 14 };
 
 const PgoImpl = struct {
     pub const Params = PgoParams;
-    pub const State = struct { prev_close: f64 = 0.0, k: usize = 0, total: f64 = 0.0, ema: f64 = 0.0 };
+    pub const State = struct { prev_close: f64 = 0.0, total: f64 = 0.0, atr: f64 = 0.0, ema: f64 = 0.0 };
     pub const windowed = true;
     pub fn validate(p: Params) Error!void {
         try core.checkPeriod(p.period, 2);
@@ -136,38 +138,42 @@ const PgoImpl = struct {
         return p.period;
     }
     pub fn lookback(p: Params) usize {
-        return p.period;
+        return p.period - 1;
     }
     pub fn init(_: Params) Error!State {
         return .{};
     }
+    /// pandas-ta `pgo`: `(close - SMA(close, p)) / EMA(ATR(p), p)` where its ATR is the Wilder average (alpha 1/p) of
+    /// the true range seeded with the mean of the first `p` true ranges, bar 0 included (its true range is
+    /// `high - low`), and the EMA (alpha 2/(p+1)) is seeded with the first ATR: the true range is smoothed twice.
     pub fn step(s: *State, p: Params, src: anytype, n: usize, b: K.Hlc(f64)) ?f64 {
-        if (n == 0) {
-            s.prev_close = b.close;
-            return null;
-        }
         var tr = b.high - b.low;
-        const v2 = @abs(s.prev_close - b.high);
-        if (v2 > tr) tr = v2;
-        const v3 = @abs(s.prev_close - b.low);
-        if (v3 > tr) tr = v3;
+        if (n > 0) {
+            const v2 = @abs(s.prev_close - b.high);
+            if (v2 > tr) tr = v2;
+            const v3 = @abs(s.prev_close - b.low);
+            if (v3 > tr) tr = v3;
+        }
         s.prev_close = b.close;
-        s.k += 1;
-        if (s.k < p.period) {
+        const per = pf(p.period);
+        if (n + 1 < p.period) {
             s.total += tr;
             return null;
         }
-        if (s.k == p.period) {
+        if (n + 1 == p.period) {
             s.total += tr;
-            s.ema = s.total / pf(p.period);
+            s.atr = s.total / per;
+            s.ema = s.atr;
         } else {
-            const alpha = 2.0 / (pf(p.period) + 1.0);
-            s.ema = s.ema + (tr - s.ema) * alpha;
+            const a = 1.0 / per;
+            s.atr = (1.0 - a) * s.atr + a * tr;
+            const e = 2.0 / (per + 1.0);
+            s.ema = (1.0 - e) * s.ema + e * s.atr;
         }
         var sum: f64 = 0.0;
         for (n + 1 - p.period..n + 1) |i| sum += src.at(i).close;
         if (s.ema == 0.0) return nan;
-        return (b.close - sum / pf(p.period)) / s.ema;
+        return (b.close - sum / per) / s.ema;
     }
 };
 pub const PgoCore = X.Core(K.Hlc, PgoImpl);
@@ -187,16 +193,16 @@ const PslImpl = struct {
         return p.period + 1;
     }
     pub fn lookback(p: Params) usize {
-        return p.period;
+        return p.period - 1;
     }
     pub fn init(_: Params) Error!State {
         return .{};
     }
     pub fn step(_: *State, p: Params, src: anytype, n: usize, _: K.X(f64)) ?f64 {
-        if (n < p.period) return null;
+        if (n + 1 < p.period) return null;
         var up: usize = 0;
         for (n + 1 - p.period..n + 1) |i| {
-            if (src.at(i).x > src.at(i - 1).x) up += 1;
+            if (i > 0 and src.at(i).x > src.at(i - 1).x) up += 1; // bar 0 has no previous close: not up (pandas-ta)
         }
         return 100.0 * pf(up) / pf(p.period);
     }
@@ -304,19 +310,19 @@ const PvrImpl = struct {
         return 2;
     }
     pub fn lookback(_: Params) usize {
-        return 1;
+        return 0;
     }
     pub fn init(_: Params) Error!State {
         return .{};
     }
     pub fn step(_: *State, _: Params, src: anytype, n: usize, b: K.Cv(f64)) ?f64 {
-        if (n < 1) return null;
-        const q = src.at(n - 1);
+        // bar 0 has no previous bar: both changes are 0 (pandas-ta fills the first difference with 0), rank 1
+        const q = if (n > 0) src.at(n - 1) else b;
         const dc = b.close - q.close;
         const dv = b.volume - q.volume;
         if (std.math.isNan(dc) or std.math.isNan(dv)) return nan;
-        if (dc > 0.0) return if (dv > 0.0) 1.0 else 2.0;
-        return if (dv > 0.0) 4.0 else 3.0;
+        if (dc >= 0.0) return if (dv >= 0.0) 1.0 else 2.0;
+        return if (dv >= 0.0) 3.0 else 4.0;
     }
 };
 pub const PvrCore = X.Core(K.Cv, PvrImpl);
@@ -405,7 +411,7 @@ pub fn PvolStream(comptime T: type) type {
     return K.Stream(T, PvolCore);
 }
 pub fn pvrLookback() usize {
-    return 1;
+    return 0;
 }
 pub fn pvr(comptime T: type, close: []const T, volume: []const T, out: []T) Error!usize {
     return K.batch(T, PvrCore, .{}, .{ .close = close, .volume = volume }, .{out});
@@ -460,21 +466,24 @@ test "brar: hand vector" {
 }
 
 test "pgo: hand vector" {
-    // bars (h, l, c): (10,8,9) (11,9,10) (15,11,14) (13,12,12.5); true ranges 2, 5, 2
-    // EMA(2): seed (2 + 5) / 2 = 3.5 at bar 2, then 3.5 + (2 - 3.5) * 2/3 = 2.5 at bar 3
+    // bars (h, l, c): (10,8,9) (11,9,10) (15,11,14) (13,12,12.5); true ranges 2 (bar 0: high - low), 2, 5, 2
+    // ATR(2): seed (2 + 2) / 2 = 2 at bar 1, then 2 / 2 + 5 / 2 = 3.5, then 3.5 / 2 + 2 / 2 = 2.75
+    // EMA(2) of the ATR (alpha 2/3): seed 2 at bar 1, then 2 / 3 + 2 * 3.5 / 3 = 3, then 3 / 3 + 2 * 2.75 / 3
     const h = [_]f64{ 10, 11, 15, 13 };
     const l = [_]f64{ 8, 9, 11, 12 };
     const c = [_]f64{ 9, 10, 14, 12.5 };
     var out: [4]f64 = undefined;
-    try testing.expectEqual(@as(usize, 2), try pgo(f64, &h, &l, &c, &out, .{ .period = 2 }));
-    try testing.expectApproxEqAbs((14.0 - 12.0) / 3.5, out[2], 1e-12); // SMA(close, 2) = 12
-    try testing.expectApproxEqAbs((12.5 - 13.25) / 2.5, out[3], 1e-12);
+    try testing.expectEqual(@as(usize, 1), try pgo(f64, &h, &l, &c, &out, .{ .period = 2 }));
+    try testing.expectApproxEqAbs((10.0 - 9.5) / 2.0, out[1], 1e-12); // SMA(close, 2) = 9.5
+    try testing.expectApproxEqAbs((14.0 - 12.0) / 3.0, out[2], 1e-12);
+    try testing.expectApproxEqAbs((12.5 - 13.25) / (1.0 + 2.0 * 2.75 / 3.0), out[3], 1e-12);
 }
 
 test "psl: hand vector" {
+    // closes 1 2 1 2 3, window 2: bar 0 has no previous close (not up); ups at bars 1, 3, 4
     var out: [5]f64 = undefined;
-    try testing.expectEqual(@as(usize, 2), try psl(f64, &[_]f64{ 1, 2, 1, 2, 3 }, &out, .{ .period = 2 }));
-    try testing.expectEqualSlices(f64, &.{ 50, 50, 100 }, out[2..]);
+    try testing.expectEqual(@as(usize, 1), try psl(f64, &[_]f64{ 1, 2, 1, 2, 3 }, &out, .{ .period = 2 }));
+    try testing.expectEqualSlices(f64, &.{ 50, 50, 50, 100 }, out[1..]);
 }
 
 test "rvgi: hand vectors" {
@@ -513,9 +522,12 @@ test "pvol, pvr, pdist: hand vectors" {
     var out: [5]f64 = undefined;
     try testing.expectEqual(@as(usize, 0), try pvol(f64, &[_]f64{ 1, 2, 3 }, &[_]f64{ 10, 20, 30 }, out[0..3]));
     try testing.expectEqualSlices(f64, &.{ 10, 40, 90 }, out[0..3]);
-    // close 1 2 2 1 1, volume 1 2 1 2 1
-    try testing.expectEqual(@as(usize, 1), try pvr(f64, &[_]f64{ 1, 2, 2, 1, 1 }, &[_]f64{ 1, 2, 1, 2, 1 }, &out));
-    try testing.expectEqualSlices(f64, &.{ 1, 3, 4, 3 }, out[1..]);
+    // close 1 2 2 1 1, volume 1 2 1 2 1: bar 0 ranks 1; both up 1; close flat (not down), volume down 2;
+    // close down, volume up 3; close flat, volume down 2
+    try testing.expectEqual(@as(usize, 0), try pvr(f64, &[_]f64{ 1, 2, 2, 1, 1 }, &[_]f64{ 1, 2, 1, 2, 1 }, &out));
+    try testing.expectEqualSlices(f64, &.{ 1, 1, 2, 3, 2 }, &out);
+    _ = try pvr(f64, &[_]f64{ 2, 1 }, &[_]f64{ 1, 0 }, out[0..2]);
+    try testing.expectEqual(@as(f64, 4.0), out[1]); // both down
     _ = try pvr(f64, &[_]f64{ 1, 2 }, &[_]f64{ 2, 1 }, out[0..2]);
     try testing.expectEqual(@as(f64, 2.0), out[1]); // price up, volume down
     // bar 1: 2 (13 - 10) + |11 - 11| - |12 - 11| = 5

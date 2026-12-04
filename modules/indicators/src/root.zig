@@ -833,7 +833,9 @@ pub const CrossanyStream = extra_util_.CrossanyStream;
 pub const ZscoreParams = extra_stats_.ZscoreParams;
 pub const SkewParams = extra_stats_.SkewParams;
 pub const EntropyParams = extra_stats_.EntropyParams;
+pub const EntropyMode = extra_stats_.EntropyMode;
 pub const MadParams = extra_stats_.MadParams;
+pub const MadKind = extra_stats_.MadKind;
 pub const StderrParams = extra_stats_.StderrParams;
 pub const UiParams = extra_stats_.UiParams;
 pub const VolatilityParams = extra_stats_.VolatilityParams;
@@ -991,6 +993,7 @@ test {
     _ = @import("testhelp.zig");
     _ = @import("vs_kit.zig");
     _ = @import("oracle_test.zig");
+    _ = @import("extra_oracle_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("audit_test.zig");
     _ = @import("mutation_test.zig");

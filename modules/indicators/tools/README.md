@@ -4,6 +4,7 @@
   `zig build interop-indicators` (compiled by `check-interop`); header comment says what it needs.
   `-- --emit-vectors modules/indicators/src/testdata/talib_vectors.zig` regenerates the frozen
   vectors `src/oracle_test.zig` replays.
+- `tulip_oracle.c` + `pandas_ta_oracle.py`: the drivers of the foreign oracles for the 36 beyond-TA-Lib functions (tulipindicators 0.9.1, pandas-ta 0.4.71b0); they write `src/testdata/{tulip,pandas_ta}_vectors.zig`, replayed by `src/extra_oracle_test.zig`. Recipe, versions and quirks: `EXTRA_ORACLES.md`.
 - `bench.zig` + `bench_talib.c` + `bench_rows.h`: the comparative benchmark against the same TA-Lib archive (`zig build bench-indicators`; 88 batch rows plus 3 streams,
   ratios by user-mode cycles, a pre-check that both sides agree; table and method in SPEC § Benchmark). The C driver is linked by the system `cc`, never `zig cc` (compiler-rt's
   software `fma` would make TA-Lib 5-20x slower). Env `CC`, `TALIB_A`, `TALIB_INC`, `BENCH_ROUNDS`, `BENCH_CHECK_ONLY`; arguments filter rows.
