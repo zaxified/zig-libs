@@ -48,7 +48,9 @@ const max_ciphertext_len = tls.max_ciphertext_len;
 /// during the handshake (Go `crypto/tls` conn.go `maxUselessRecords`).
 const max_useless_records = 16;
 const hmacExpandLabel = tls.hmacExpandLabel;
-const hkdfExpandLabel = tls.hkdfExpandLabel;
+/// The RFC 8446 §7.1 key schedule with `"tls13 "` labels, shared with
+/// tlsserver and dtls.
+const KS = tls13.keyschedule.tls13;
 const int = tls.int;
 const array = tls.array;
 
@@ -1464,12 +1466,14 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                             }
                             switch (handshake_cipher) {
                                 inline else => |*p| {
-                                    // Transcript: message_hash(Hash(ClientHello1)), HRR.
+                                    // Transcript: message_hash(Hash(ClientHello1)), HRR
+                                    // (RFC 8446 §4.4.1, `tls13.transcript`).
                                     const H = @TypeOf(p.transcript_hash);
                                     var h1: [H.digest_length]u8 = undefined;
                                     H.hash(hello_msg, &h1, .{});
-                                    p.transcript_hash.update(&.{ @backingInt(tls.HandshakeType.message_hash), 0, 0, H.digest_length });
-                                    p.transcript_hash.update(&h1);
+                                    var t: tls13.transcript.Transcript(H) = .{};
+                                    t.resetToMessageHash(h1);
+                                    p.transcript_hash = t.hasher;
                                     p.transcript_hash.update(wrapped_handshake);
                                 },
                             }
@@ -1590,34 +1594,41 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                         const p = &@field(handshake_cipher, @tagName(tag.with()));
                                         const P = @TypeOf(p.*).A;
                                         const hello_hash = p.transcript_hash.peek();
-                                        const zeroes = @as([P.Hash.digest_length]u8, @splat(0));
-                                        // zig-libs tlsclient: a resumption PSK keys the
-                                        // early secret (RFC 8446 §7.1).
-                                        const early_secret = if (psk_accepted)
-                                            P.Hkdf.extract(&zeroes, offer.?.psk[0..P.Hash.digest_length])
-                                        else
-                                            P.Hkdf.extract(&[1]u8{0}, &zeroes);
+                                        const L = P.Hash.digest_length;
                                         const empty_hash = tls.emptyHash(P.Hash);
                                         p.version = .{ .tls_1_3 = undefined };
                                         const pv = &p.version.tls_1_3;
-                                        const hs_derived_secret = hkdfExpandLabel(P.Hkdf, early_secret, "derived", &empty_hash, P.Hash.digest_length);
-                                        pv.handshake_secret = P.Hkdf.extract(&hs_derived_secret, sk);
-                                        const ap_derived_secret = hkdfExpandLabel(P.Hkdf, pv.handshake_secret, "derived", &empty_hash, P.Hash.digest_length);
-                                        pv.master_secret = P.Hkdf.extract(&ap_derived_secret, &zeroes);
-                                        const client_secret = hkdfExpandLabel(P.Hkdf, pv.handshake_secret, "c hs traffic", &hello_hash, P.Hash.digest_length);
-                                        const server_secret = hkdfExpandLabel(P.Hkdf, pv.handshake_secret, "s hs traffic", &hello_hash, P.Hash.digest_length);
+                                        // RFC 8446 §7.1 through the shared schedule
+                                        // (`tls13.keyschedule`). zig-libs tlsclient: a
+                                        // resumption PSK keys the early secret.
+                                        if (L <= 48 and !psk_accepted) {
+                                            // No PSK: the "derived" salt is a constant
+                                            // of the hash (SHA-256 / SHA-384 only; `L` is
+                                            // comptime, so SHA-512 never instantiates it).
+                                            KS.deriveHandshakeSecretNoPsk(P.Hkdf, &pv.handshake_secret, sk);
+                                        } else {
+                                            const zeroes = @as([L]u8, @splat(0));
+                                            var early_secret: [L]u8 = undefined;
+                                            defer crypto.secureZero(u8, &early_secret);
+                                            KS.earlySecret(P.Hkdf, &early_secret, if (psk_accepted) offer.?.psk[0..L] else &zeroes);
+                                            KS.deriveHandshakeSecret(P.Hkdf, &pv.handshake_secret, &early_secret, &empty_hash, sk);
+                                        }
+                                        KS.deriveMasterSecret(P.Hkdf, &pv.master_secret, &pv.handshake_secret, &empty_hash);
+                                        var client_secret: [L]u8 = undefined;
+                                        defer crypto.secureZero(u8, &client_secret);
+                                        var server_secret: [L]u8 = undefined;
+                                        defer crypto.secureZero(u8, &server_secret);
+                                        KS.deriveHandshakeTrafficSecrets(P.Hkdf, &client_secret, &server_secret, &pv.handshake_secret, &hello_hash);
                                         if (options.ssl_key_log) |key_log| logSecrets(key_log.writer, .{
                                             .client_random = if (ech_rejected) &ech_outer_random else &client_hello_rand,
                                         }, .{
                                             .SERVER_HANDSHAKE_TRAFFIC_SECRET = &server_secret,
                                             .CLIENT_HANDSHAKE_TRAFFIC_SECRET = &client_secret,
                                         });
-                                        pv.client_finished_key = hkdfExpandLabel(P.Hkdf, client_secret, "finished", "", P.Hmac.key_length);
-                                        pv.server_finished_key = hkdfExpandLabel(P.Hkdf, server_secret, "finished", "", P.Hmac.key_length);
-                                        pv.client_handshake_key = hkdfExpandLabel(P.Hkdf, client_secret, "key", "", P.AEAD.key_length);
-                                        pv.server_handshake_key = hkdfExpandLabel(P.Hkdf, server_secret, "key", "", P.AEAD.key_length);
-                                        pv.client_handshake_iv = hkdfExpandLabel(P.Hkdf, client_secret, "iv", "", P.AEAD.nonce_length);
-                                        pv.server_handshake_iv = hkdfExpandLabel(P.Hkdf, server_secret, "iv", "", P.AEAD.nonce_length);
+                                        KS.deriveFinishedKey(P.Hkdf, P.Hmac.key_length, &pv.client_finished_key, &client_secret);
+                                        KS.deriveFinishedKey(P.Hkdf, P.Hmac.key_length, &pv.server_finished_key, &server_secret);
+                                        KS.deriveTrafficKeyIv(P.Hkdf, P.AEAD.key_length, P.AEAD.nonce_length, &pv.client_handshake_key, &pv.client_handshake_iv, &client_secret);
+                                        KS.deriveTrafficKeyIv(P.Hkdf, P.AEAD.key_length, P.AEAD.nonce_length, &pv.server_handshake_key, &pv.server_handshake_iv, &server_secret);
                                     },
                                     else => return error.TlsIllegalParameter,
                                 }
@@ -2170,10 +2181,12 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                         }
                         switch (handshake_cipher) {
                             inline else => |*p| {
-                                try main_cert_pub_key.verifySignature(.tls_1_3, &hsd, &.{
-                                    strRepeat(" ", 64) ++ "TLS 1.3, server CertificateVerify\x00",
-                                    &p.transcript_hash.peek(),
-                                }, options.signature_algorithms);
+                                // RFC 8446 §4.4.3 signed content (`tls13.certverify`):
+                                // the buffer holds the widest, a suite hash is at most
+                                // 64 octets, so it cannot fail.
+                                var cv_content: [tls13.certverify.max_signed_content_len]u8 = undefined;
+                                const content = tls13.certverify.buildSignedContent(.server, &p.transcript_hash.peek(), &cv_content) catch unreachable;
+                                try main_cert_pub_key.verifySignature(.tls_1_3, &hsd, &.{content}, options.signature_algorithms);
                                 p.transcript_hash.update(wrapped_handshake);
                             },
                         }
@@ -2200,8 +2213,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                     try hsd.ensure(P.Hmac.mac_length);
                                     const finished_digest = p.transcript_hash.peek();
                                     p.transcript_hash.update(wrapped_handshake);
-                                    const expected_server_verify_data = tls.hmac(P.Hmac, &finished_digest, pv.server_finished_key);
-                                    if (!std.crypto.timing_safe.eql([P.Hmac.mac_length]u8, expected_server_verify_data, hsd.array(P.Hmac.mac_length).*)) return error.TlsDecryptError;
+                                    if (!KS.verifyFinished(P.Hmac, &pv.server_finished_key, &finished_digest, hsd.array(P.Hmac.mac_length))) return error.TlsDecryptError;
                                     // zig-libs tlsclient: `peek`, not std's
                                     // `finalResult` (the same digest) -- client
                                     // authentication extends the transcript.
@@ -2215,7 +2227,8 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                         try clientAuthMessages(&auth_buf, req, &p.transcript_hash, auth_csprng.random())
                                     else
                                         "";
-                                    const verify_data = tls.hmac(P.Hmac, &p.transcript_hash.peek(), pv.client_finished_key);
+                                    var verify_data: [P.Hmac.mac_length]u8 = undefined;
+                                    KS.computeFinishedVerifyData(P.Hmac, &verify_data, &pv.client_finished_key, &p.transcript_hash.peek());
                                     const out_cleartext = .{@backingInt(tls.HandshakeType.finished)} ++
                                         array(u24, u8, verify_data) ++
                                         .{@backingInt(tls.ContentType.handshake)};
@@ -2248,9 +2261,18 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                         try output.flush();
                                     }
 
-                                    // zig-libs tlsclient: RFC 8446 §7.5 exporter_master_secret.
+                                    // RFC 8446 §7.1: the application traffic secrets and
+                                    // (zig-libs tlsclient) the RFC 8446 §7.5
+                                    // exporter_master_secret, one pass over the master
+                                    // secret's HMAC pads (`tls13.keyschedule`).
+                                    var client_secret: [P.Hash.digest_length]u8 = undefined;
+                                    defer crypto.secureZero(u8, &client_secret);
+                                    var server_secret: [P.Hash.digest_length]u8 = undefined;
+                                    defer crypto.secureZero(u8, &server_secret);
                                     {
-                                        const exp = hkdfExpandLabel(P.Hkdf, pv.master_secret, "exp master", &handshake_hash, P.Hash.digest_length);
+                                        var exp: [P.Hash.digest_length]u8 = undefined;
+                                        defer crypto.secureZero(u8, &exp);
+                                        KS.deriveApplicationSecrets(P.Hkdf, &client_secret, &server_secret, &exp, &pv.master_secret, &handshake_hash);
                                         exporter = .{ .tls13 = .{ .hash = hashKind(P.Hash.digest_length), .secret = undefined } };
                                         @memcpy(exporter.tls13.secret[0..exp.len], &exp);
                                     }
@@ -2261,7 +2283,8 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                     if (options.session_cache) |cache| if (host.len != 0 and !ech_rejected) {
                                         var t = p.transcript_hash;
                                         t.update(out_cleartext[0 .. out_cleartext.len - 1]);
-                                        var res = hkdfExpandLabel(P.Hkdf, pv.master_secret, "res master", &t.peek(), P.Hash.digest_length);
+                                        var res: [P.Hash.digest_length]u8 = undefined;
+                                        KS.deriveResumptionMasterSecret(P.Hkdf, &res, &pv.master_secret, &t.peek());
                                         defer crypto.secureZero(u8, &res);
                                         cache.acquire();
                                         defer cache.release();
@@ -2288,8 +2311,6 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                             session_generation = e.generation;
                                         }
                                     };
-                                    const client_secret = hkdfExpandLabel(P.Hkdf, pv.master_secret, "c ap traffic", &handshake_hash, P.Hash.digest_length);
-                                    const server_secret = hkdfExpandLabel(P.Hkdf, pv.master_secret, "s ap traffic", &handshake_hash, P.Hash.digest_length);
                                     if (options.ssl_key_log) |key_log| logSecrets(key_log.writer, .{
                                         .counter = key_seq,
                                         .client_random = if (ech_rejected) &ech_outer_random else &client_hello_rand,
@@ -2298,14 +2319,18 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                                         .CLIENT_TRAFFIC_SECRET = &client_secret,
                                     });
                                     key_seq += 1;
-                                    break :app_cipher @unionInit(cipher.ApplicationCipher, @tagName(tag), .{ .tls_1_3 = .{
+                                    var ap: P.Tls_1_3 = .{
                                         .client_secret = client_secret,
                                         .server_secret = server_secret,
-                                        .client_key = hkdfExpandLabel(P.Hkdf, client_secret, "key", "", P.AEAD.key_length),
-                                        .server_key = hkdfExpandLabel(P.Hkdf, server_secret, "key", "", P.AEAD.key_length),
-                                        .client_iv = hkdfExpandLabel(P.Hkdf, client_secret, "iv", "", P.AEAD.nonce_length),
-                                        .server_iv = hkdfExpandLabel(P.Hkdf, server_secret, "iv", "", P.AEAD.nonce_length),
-                                    } });
+                                        .client_key = undefined,
+                                        .server_key = undefined,
+                                        .client_iv = undefined,
+                                        .server_iv = undefined,
+                                    };
+                                    KS.deriveTrafficKeyIv(P.Hkdf, P.AEAD.key_length, P.AEAD.nonce_length, &ap.client_key, &ap.client_iv, &client_secret);
+                                    KS.deriveTrafficKeyIv(P.Hkdf, P.AEAD.key_length, P.AEAD.nonce_length, &ap.server_key, &ap.server_iv, &server_secret);
+                                    defer crypto.secureZero(u8, mem.asBytes(&ap));
+                                    break :app_cipher @unionInit(cipher.ApplicationCipher, @tagName(tag), .{ .tls_1_3 = ap });
                                 },
                                 .tls_1_2 => {
                                     const pv = &p.version.tls_1_2;
@@ -3106,12 +3131,10 @@ noinline fn clientAuthMessages(buf: *[max_client_auth_len]u8, req: *const CertRe
     // context string, a zero byte and the transcript hash through our
     // Certificate.
     const cv_start = w.end;
-    const content = strRepeat(" ", 64) ++ "TLS 1.3, client CertificateVerify\x00";
-    var msg: [content.len + 64]u8 = undefined;
+    var msg: [tls13.certverify.max_signed_content_len]u8 = undefined;
     const th = transcript.peek();
-    @memcpy(msg[0..content.len], content);
-    @memcpy(msg[content.len..][0..th.len], &th);
-    const signed = msg[0 .. content.len + th.len];
+    // A suite hash is at most 64 octets and `msg` holds the widest content.
+    const signed = tls13.certverify.buildSignedContent(.client, &th, &msg) catch unreachable;
     var sig_buf: [max_signature_len]u8 = undefined;
     const sig = try signCertificateVerify(&sig_buf, req.auth.?.key, req.scheme, .{ .message = signed }, random);
     try writeCertificateVerify(&w, req.scheme, sig);
@@ -3436,16 +3459,15 @@ fn prepareCiphertextRecord(
                             .cleartext_len = bytes_i,
                         };
                         ciphertext_end += sealRecord13(P, pv, c.write_seq, ciphertext_buf[ciphertext_end..], &.{ @backingInt(tls.HandshakeType.key_update), 0, 0, 1, @backingInt(tls.KeyUpdateRequest.update_not_requested) }, .handshake);
-                        const client_secret = hkdfExpandLabel(P.Hkdf, pv.client_secret, "traffic upd", "", P.Hash.digest_length);
+                        // RFC 8446 §7.2 (`tls13.keyschedule`, in place).
+                        KS.nextApplicationTrafficSecret(P.Hkdf, &pv.client_secret, &pv.client_secret);
                         if (c.ssl_key_log) |key_log| logSecrets(key_log.writer, .{
                             .counter = key_log.clientCounter(),
                             .client_random = &key_log.client_random,
                         }, .{
-                            .CLIENT_TRAFFIC_SECRET = &client_secret,
+                            .CLIENT_TRAFFIC_SECRET = &pv.client_secret,
                         });
-                        pv.client_secret = client_secret;
-                        pv.client_key = hkdfExpandLabel(P.Hkdf, client_secret, "key", "", P.AEAD.key_length);
-                        pv.client_iv = hkdfExpandLabel(P.Hkdf, client_secret, "iv", "", P.AEAD.nonce_length);
+                        KS.deriveTrafficKeyIv(P.Hkdf, P.AEAD.key_length, P.AEAD.nonce_length, &pv.client_key, &pv.client_iv, &pv.client_secret);
                         c.write_seq = 0;
                         c.key_update_pending = false;
                         continue; // re-size the content against the space left
@@ -3715,16 +3737,15 @@ fn readIndirect(c: *Client) Reader.Error!usize {
                             inline else => |*p| {
                                 const pv = &p.tls_1_3;
                                 const P = @TypeOf(p.*);
-                                const server_secret = hkdfExpandLabel(P.Hkdf, pv.server_secret, "traffic upd", "", P.Hash.digest_length);
+                                // RFC 8446 §7.2 (`tls13.keyschedule`, in place).
+                                KS.nextApplicationTrafficSecret(P.Hkdf, &pv.server_secret, &pv.server_secret);
                                 if (c.ssl_key_log) |key_log| logSecrets(key_log.writer, .{
                                     .counter = key_log.serverCounter(),
                                     .client_random = &key_log.client_random,
                                 }, .{
-                                    .SERVER_TRAFFIC_SECRET = &server_secret,
+                                    .SERVER_TRAFFIC_SECRET = &pv.server_secret,
                                 });
-                                pv.server_secret = server_secret;
-                                pv.server_key = hkdfExpandLabel(P.Hkdf, server_secret, "key", "", P.AEAD.key_length);
-                                pv.server_iv = hkdfExpandLabel(P.Hkdf, server_secret, "iv", "", P.AEAD.nonce_length);
+                                KS.deriveTrafficKeyIv(P.Hkdf, P.AEAD.key_length, P.AEAD.nonce_length, &pv.server_key, &pv.server_iv, &pv.server_secret);
                             },
                         }
                         c.read_seq = 0;
