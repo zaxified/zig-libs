@@ -254,3 +254,91 @@ test "addTimeOfDay wraps and reports the days" {
     try testing.expectEqual(p.hour, d.parts.hour);
     try testing.expectEqual(@as(u32, 9), dt.addDays(d.parts, d.days).day);
 }
+
+// ── delta audit 2026-12-04: expected values from chrono / RFC 9110 / RFC 3339 reading rules ──
+
+test "strftime: %G is the ISO year, %-I the unpadded 12-hour clock, %.3 needs its f" {
+    const gpa = testing.allocator;
+    // Friday 2021-01-01 belongs to ISO week 53 of 2020.
+    const jan1 = DateParts{ .year = 2021, .month = 1, .day = 1 };
+    const g = try dt.formatStrftime(gpa, jan1, "%G-W%V-%u|%Y");
+    defer gpa.free(g);
+    try testing.expectEqualStrings("2020-W53-5|2021", g);
+    const evening = DateParts{ .year = 2021, .month = 3, .day = 4, .hour = 21 };
+    const midnight = DateParts{ .year = 2021, .month = 3, .day = 4 };
+    const e = try dt.formatStrftime(gpa, evening, "%-I|%I|%-H");
+    defer gpa.free(e);
+    try testing.expectEqualStrings("9|09|21", e);
+    const m = try dt.formatStrftime(gpa, midnight, "%-I|%-H");
+    defer gpa.free(m);
+    try testing.expectEqualStrings("12|0", m);
+    // `%.3f` is the dot and a fraction: the `f` must be there.
+    for ([_][]const u8{ "%.3", "%.6", "%.9", "%.3x" }) |f| {
+        try testing.expectError(error.InvalidFormatString, dt.parseStrftime("x", f));
+    }
+    try testing.expectError(error.InvalidFormatString, dt.parseStrftime("x", "%3"));
+}
+
+test "strftime: %T expands to exactly five tokens, the 64-token limit counts them" {
+    // 12 x %T (5 tokens each) + %R (3) + %S (1) = 64: the limit itself compiles ...
+    const at_limit = "%T%T%T%T%T%T%T%T%T%T%T%T%R%S";
+    _ = try dt.Layout.compileStrftime(at_limit);
+    // ... and one more token does not.
+    try testing.expectError(error.TooManyTokens, dt.Layout.compileStrftime(at_limit ++ "%S"));
+}
+
+test "flexible_width: a field followed by a number keeps its full width" {
+    // Next token starts with a digit: the field is read at its full width, so a
+    // non-digit inside it is an invalid date, and a short input an invalid format.
+    try testing.expectError(error.InvalidDate, dt.parseOpts("3x1", "MM1", flex));
+    try testing.expectError(error.InvalidFormat, dt.parseOpts("3", "MMDD", flex));
+    try testing.expectError(error.InvalidFormat, dt.parseOpts("3", "MM1", flex));
+    // Same for a number token after it: the hour field spans `3x`, a time error (not the month's).
+    try testing.expectError(error.InvalidTime, dt.parseOpts("3x4", "hhMM", flex));
+}
+
+test "strict: the 12-hour clock is 1..12 for every hour token" {
+    const s: dt.ParseOptions = .{ .strict = true };
+    try testing.expectEqual(@as(u32, 1), (try dt.parseOpts("01:00 AM", "ii:mm A", s)).hour);
+    try testing.expectEqual(@as(u32, 0), (try dt.parseOpts("12:00 AM", "ii:mm A", s)).hour); // 12 AM is midnight
+    try testing.expectEqual(@as(u32, 1), (try dt.parseOpts("1:00 AM", "i:mm A", s)).hour);
+    try testing.expectEqual(@as(u32, 12), (try dt.parseOpts("12:00 PM", "i:mm A", s)).hour);
+    try testing.expectError(error.InvalidTime, dt.parseOpts("00:00 AM", "ii:mm A", s));
+    try testing.expectError(error.InvalidTime, dt.parseOpts("0:00 AM", "i:mm A", s));
+    // Not strict: no range check on either token.
+    try testing.expectEqual(@as(u32, 13), (try dt.parse("13:00 AM", "i:mm A")).hour);
+    try testing.expectEqual(@as(u32, 0), (try dt.parse("0:00 AM", "i:mm A")).hour);
+}
+
+test "strftime: %z followed by something that is not minutes is +hh alone" {
+    // After `+09` come `5` and `x`: not two digits, so no minutes.
+    const p = try dt.parseStrftime("+095x", "%z%S");
+    try testing.expectEqual(@as(?i32, 540), p.off_min);
+    try testing.expectEqual(@as(u32, 5), p.second);
+}
+
+test "WeekdaySet: adding a member twice and uniting overlapping sets keep the members" {
+    const s = dt.WeekdaySet.of(&.{.mon}).with(.mon);
+    try testing.expect(s.contains(.mon));
+    try testing.expectEqual(@as(u32, 1), s.len());
+    const u = dt.WeekdaySet.of(&.{ .mon, .tue }).unionWith(dt.WeekdaySet.of(&.{ .tue, .wed }));
+    try testing.expectEqual(@as(u32, 3), u.len());
+    try testing.expect(u.contains(.tue));
+    // Sunday is the seventh day from Monday.
+    try testing.expectEqual(@as(?dt.Weekday, .sun), dt.WeekdaySet.of(&.{.sun}).firstFrom(.mon));
+}
+
+test "parseHttpDateLenient: :60 in every form, a day name must be one of the form's" {
+    const imf = try dt.parseHttpDateLenient("Sun, 06 Nov 1994 08:49:60 GMT");
+    try testing.expectEqual(@as(u32, 60), imf.second);
+    const rfc850 = try dt.parseHttpDateLenient("Sunday, 06-Nov-94 08:49:60 GMT");
+    try testing.expectEqual(@as(u32, 60), rfc850.second);
+    const asctime = try dt.parseHttpDateLenient("Sun Nov  6 08:49:60 1994");
+    try testing.expectEqual(@as(u32, 60), asctime.second);
+    // Strict forms keep refusing it.
+    try testing.expectError(error.InvalidTime, dt.parseHttpDate("Sunday, 06-Nov-94 08:49:60 GMT"));
+    try testing.expectError(error.InvalidTime, dt.parseHttpDate("Sun Nov  6 08:49:60 1994"));
+    // A name that is no day name of the form is a format error, not a wrong date.
+    try testing.expectError(error.InvalidFormat, dt.parseHttpDateLenient("Foo, 06 Nov 1994 08:49:37 GMT"));
+    try testing.expectError(error.InvalidFormat, dt.parseHttpDateLenient("Foo Nov  6 08:49:37 1994"));
+}

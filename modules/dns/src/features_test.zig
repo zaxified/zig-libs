@@ -44,7 +44,7 @@ const Stub = struct {
     /// 45114863972, schedule 45174288171: `seen` 0).
     wait_seen: []const *const Stub = &.{},
 
-    const Mode = enum { answer, servfail, silent, cookie_good, cookie_bad_client, badcookie };
+    const Mode = enum { answer, servfail, silent, cookie_good, cookie_bad_client, badcookie, formerr_then_badcookie };
 
     fn run(st: *Stub) void {
         while (st.served < st.max) st.serveOne() catch return;
@@ -90,6 +90,29 @@ const Stub = struct {
             st.cookie_len[i] = cookie.len;
             if (cookie.len >= 8) st.client[i] = cookie[0..8].*;
             if (cookie.len >= 16) st.server_part[i] = cookie[8..16].*;
+        }
+
+        if (st.mode == .formerr_then_badcookie) {
+            // A server that refuses EDNS (FORMERR, no OPT), and whose plain reply
+            // nevertheless carries an OPT with the BADCOOKIE extended rcode.
+            const has_opt = std.mem.readInt(u16, q[10..12], .big) == 1;
+            var out2: [512]u8 = undefined;
+            var w2: std.Io.Writer = .fixed(&out2);
+            try w2.writeAll(q[0..2]);
+            try w2.writeInt(u16, if (has_opt) 0x8181 else 0x8187, .big);
+            try w2.writeInt(u16, 1, .big);
+            try w2.writeInt(u16, 0, .big);
+            try w2.writeInt(u16, 0, .big);
+            try w2.writeInt(u16, @intFromBool(!has_opt), .big);
+            try w2.writeAll(question);
+            if (!has_opt) {
+                try w2.writeAll("\x00\x00\x29\x04\xd0");
+                try w2.writeInt(u32, 0x01000000, .big);
+                try w2.writeInt(u16, 0, .big);
+            }
+            st.served += 1;
+            try st.sock.send(st.io, &incoming.from, w2.buffered());
+            return;
         }
 
         var out: [512]u8 = undefined;
@@ -241,6 +264,29 @@ test "cookies: BADCOOKIE is asked once more with the server cookie it carried" {
     try testing.expectEqual(@as(usize, 8), stub.cookie_len[0]);
     try testing.expectEqual(@as(usize, 16), stub.cookie_len[1]);
     try testing.expectEqualSlices(u8, server_cookie, &stub.server_part[1]);
+}
+
+test "cookies: BADCOOKIE from a server asked without EDNS is not asked again" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var stub = try bindStub(io, .{ 127, 0, 0, 1 }, 0, .formerr_then_badcookie, 5);
+    defer stub.sock.close(io);
+    var fut = try io.concurrent(Stub.run, .{&stub});
+    defer fut.cancel(io);
+    var r = resolver(io, &one_server, stub.sock.address.getPort());
+    r.options.cookies = true;
+    defer r.deinit();
+    // BADCOOKIE exists only in an OPT record (RFC 7873 5.3, RFC 6891 6.1.3), and a
+    // plain query has none, so it is never repeated. First contact: the EDNS query, FORMERR, then the plain form: two
+    // asks, and no third for the BADCOOKIE the plain reply claims.
+    var m = try r.query("example.com", .a); // the settled reply (a failure rcode) is not what is checked
+    m.deinit();
+    try testing.expectEqual(@as(usize, 2), @atomicLoad(usize, &stub.served, .acquire));
+    // The server is now known not to speak EDNS: one plain ask, again no retry.
+    m = try r.query("example.com", .a);
+    m.deinit();
+    try testing.expectEqual(@as(usize, 3), @atomicLoad(usize, &stub.served, .acquire));
 }
 
 test "failover memory: a server that failed goes last until retried; none without the option" {
