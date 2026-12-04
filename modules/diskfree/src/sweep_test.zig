@@ -6,6 +6,7 @@ const testing = std.testing;
 const mounts = @import("mounts.zig");
 const mountinfo = @import("mountinfo.zig");
 const statfs = @import("statfs.zig");
+const testkit = @import("testkit");
 
 const mounts_text =
     "sysfs /sys sysfs rw 0 0\n" ++
@@ -161,43 +162,17 @@ test "readVirtualFile: an allocation failure is OutOfMemory, never null (sweep D
 
 // ── GY audit: a SINGLE failing allocation (FailingAllocator keeps failing) ──
 
-/// Fails exactly the `fail_at`-th `alloc` call and no other; `remap` and
-/// `resize` always decline, so every grow/shrink goes through `alloc`.
-const OnceFail = struct {
-    child: std.mem.Allocator,
-    fail_at: usize,
-    count: usize = 0,
-
-    fn allocator(self: *OnceFail) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const self: *OnceFail = @ptrCast(@alignCast(ctx));
-        const k = self.count;
-        self.count += 1;
-        if (k == self.fail_at) return null;
-        return self.child.rawAlloc(len, alignment, ra);
-    }
-    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
-        return false;
-    }
-    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
-        return null;
-    }
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        const self: *OnceFail = @ptrCast(@alignCast(ctx));
-        self.child.rawFree(memory, alignment, ra);
-    }
-};
+/// `decline_resize`: every grow/shrink goes through `alloc`, so the sweep reaches it.
+const OnceFail = testkit.fuzz.OnceFailing;
 
 test "parseMounts: one failed allocation anywhere is OutOfMemory, never a row dropped (sweep audit GY-DF3)" {
-    var cnt = OnceFail{ .child = testing.allocator, .fail_at = std.math.maxInt(usize) };
+    var cnt = OnceFail{ .child = testing.allocator, .fail_at = std.math.maxInt(usize), .decline_resize = true };
     const base = try mounts.parseMounts(cnt.allocator(), mounts_text);
     try testing.expectEqual(@as(usize, 3), base.len);
     mounts.freeAll(cnt.allocator(), base);
     var i: usize = 0;
-    while (i < cnt.count) : (i += 1) {
-        var of = OnceFail{ .child = testing.allocator, .fail_at = i };
+    while (i < cnt.count()) : (i += 1) {
+        var of = OnceFail{ .child = testing.allocator, .fail_at = i, .decline_resize = true };
         if (mounts.parseMounts(of.allocator(), mounts_text)) |entries| {
             defer mounts.freeAll(testing.allocator, entries);
             return error.ShortOrSuccessAfterFailedAllocation;
@@ -223,14 +198,14 @@ test "readVirtualFile: one failed allocation while growing or shrinking is OutOf
     var path_buf: [128]u8 = undefined;
     const path = try std.mem.print(&path_buf, ".zig-cache/tmp/{s}/big.txt", .{&tmp.sub_path});
 
-    var cnt = OnceFail{ .child = testing.allocator, .fail_at = std.math.maxInt(usize) };
+    var cnt = OnceFail{ .child = testing.allocator, .fail_at = std.math.maxInt(usize), .decline_resize = true };
     const base = (try mounts.readVirtualFile(cnt.allocator(), io, path, 1 << 20)).?;
     try testing.expectEqual(@as(usize, 24000), base.len);
     cnt.allocator().free(base);
-    try testing.expect(cnt.count >= 3);
+    try testing.expect(cnt.count() >= 3);
     var i: usize = 0;
-    while (i < cnt.count) : (i += 1) {
-        var of = OnceFail{ .child = testing.allocator, .fail_at = i };
+    while (i < cnt.count()) : (i += 1) {
+        var of = OnceFail{ .child = testing.allocator, .fail_at = i, .decline_resize = true };
         if (mounts.readVirtualFile(of.allocator(), io, path, 1 << 20)) |maybe| {
             if (maybe) |t| testing.allocator.free(t);
             return error.NullOrSuccessAfterFailedAllocation;
@@ -242,13 +217,13 @@ test "readMounts / readMountinfo: one failed allocation is OutOfMemory, never nu
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    var cnt = OnceFail{ .child = testing.allocator, .fail_at = std.math.maxInt(usize) };
+    var cnt = OnceFail{ .child = testing.allocator, .fail_at = std.math.maxInt(usize), .decline_resize = true };
     const m = (try mounts.readMounts(cnt.allocator(), io)) orelse return error.SkipZigTest;
     const n_rows = m.len;
     mounts.freeAll(cnt.allocator(), m);
     var i: usize = 0;
-    while (i < cnt.count) : (i += 1) {
-        var of = OnceFail{ .child = testing.allocator, .fail_at = i };
+    while (i < cnt.count()) : (i += 1) {
+        var of = OnceFail{ .child = testing.allocator, .fail_at = i, .decline_resize = true };
         if (mounts.readMounts(of.allocator(), io)) |maybe| {
             if (maybe) |t| mounts.freeAll(testing.allocator, t);
             return error.NullOrSuccessAfterFailedAllocation;
@@ -256,12 +231,12 @@ test "readMounts / readMountinfo: one failed allocation is OutOfMemory, never nu
     }
     _ = n_rows;
 
-    var cnt2 = OnceFail{ .child = testing.allocator, .fail_at = std.math.maxInt(usize) };
+    var cnt2 = OnceFail{ .child = testing.allocator, .fail_at = std.math.maxInt(usize), .decline_resize = true };
     const mi = (try mountinfo.readMountinfo(cnt2.allocator(), io)) orelse return error.SkipZigTest;
     mountinfo.freeAll(cnt2.allocator(), mi);
     i = 0;
-    while (i < cnt2.count) : (i += 1) {
-        var of = OnceFail{ .child = testing.allocator, .fail_at = i };
+    while (i < cnt2.count()) : (i += 1) {
+        var of = OnceFail{ .child = testing.allocator, .fail_at = i, .decline_resize = true };
         if (mountinfo.readMountinfo(of.allocator(), io)) |maybe| {
             if (maybe) |t| mountinfo.freeAll(testing.allocator, t);
             return error.NullOrSuccessAfterFailedAllocation;

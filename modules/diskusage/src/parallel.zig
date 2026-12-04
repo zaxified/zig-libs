@@ -1343,44 +1343,9 @@ test "parallel: a directory swapped between lstat and open is refused, and its d
     try testing.expectEqual(fds_before, try openFdCount(io));
 }
 
-/// Fails exactly one allocation (the `fail_at`-th) and lets every other one
-/// through. `std.testing.FailingAllocator` keeps failing from its index on, so
+/// Fails exactly one allocation; `std.testing.FailingAllocator` keeps failing from its index on, so
 /// a site that swallows the first failure is still rescued by a later one.
-const OnceFailing = struct {
-    inner: Allocator,
-    fail_at: usize,
-    count: usize = 0,
-    failed: bool = false,
-
-    fn allocator(self: *OnceFailing) Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const self: *OnceFailing = @ptrCast(@alignCast(ctx));
-        if (self.count == self.fail_at and !self.failed) {
-            self.failed = true;
-            return null;
-        }
-        self.count += 1;
-        return self.inner.rawAlloc(len, alignment, ra);
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
-        const self: *OnceFailing = @ptrCast(@alignCast(ctx));
-        return self.inner.rawResize(memory, alignment, new_len, ra);
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-        const self: *OnceFailing = @ptrCast(@alignCast(ctx));
-        return self.inner.rawRemap(memory, alignment, new_len, ra);
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        const self: *OnceFailing = @ptrCast(@alignCast(ctx));
-        self.inner.rawFree(memory, alignment, ra);
-    }
-};
+const OnceFailing = @import("testkit").fuzz.OnceFailing;
 
 test "an induced allocation failure is always reported by a parallel scan, never swallowed" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{ .async_limit = .nothing });
@@ -1397,16 +1362,16 @@ test "an induced allocation failure is always reported by a parallel scan, never
     try d.hardLink("a/b/f", d, "z/g", io, .{});
 
     const opts: Options = .{ .threads = 3, .on_directory = .{ .func = ignoreDirectory } };
-    var counting: OnceFailing = .{ .inner = testing.allocator, .fail_at = std.math.maxInt(usize) };
+    var counting: OnceFailing = .init(testing.allocator, std.math.maxInt(usize));
     _ = try scan.scanAt(counting.allocator(), io, d, ".", opts);
-    const total_allocations = counting.count;
+    const total_allocations = counting.count();
     try testing.expect(total_allocations > 0);
 
     var i: usize = 0;
     while (i < total_allocations) : (i += 1) {
-        var failing: OnceFailing = .{ .inner = testing.allocator, .fail_at = i };
+        var failing: OnceFailing = .init(testing.allocator, i);
         const result = scan.scanAt(failing.allocator(), io, d, ".", opts);
-        try testing.expect(failing.failed);
+        try testing.expect(failing.failed());
         try testing.expectError(error.OutOfMemory, result);
     }
 }

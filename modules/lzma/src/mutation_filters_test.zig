@@ -8,6 +8,7 @@
 //! shows its arithmetic), never from running this module.
 
 const std = @import("std");
+const testkit = @import("testkit");
 const testing = std.testing;
 const lzma = @import("root.zig");
 const filters = @import("filters.zig");
@@ -323,43 +324,9 @@ test "mutation 2026-11-27: threaded compress validates its options even for empt
     }
 }
 
-/// An allocator that fails exactly one allocation (the `fail_at`-th, counted over all threads) and serves every other one,
-/// unlike `std.testing.FailingAllocator`, which keeps failing after the first: a failed worker would be hidden by the
-/// later failures of the thread that assembles the stream.
-const OnceFailing = struct {
-    child: std.mem.Allocator,
-    fail_at: usize,
-    count: std.atomic.Value(usize) = .init(0),
-    hit: std.atomic.Value(bool) = .init(false),
-
-    fn allocator(self: *OnceFailing) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const self: *OnceFailing = @ptrCast(@alignCast(ctx));
-        if (self.count.fetchAdd(1, .monotonic) == self.fail_at) {
-            self.hit.store(true, .monotonic);
-            return null;
-        }
-        return self.child.rawAlloc(len, alignment, ra);
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
-        const self: *OnceFailing = @ptrCast(@alignCast(ctx));
-        return self.child.rawResize(memory, alignment, new_len, ra);
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
-        const self: *OnceFailing = @ptrCast(@alignCast(ctx));
-        return self.child.rawRemap(memory, alignment, new_len, ra);
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        const self: *OnceFailing = @ptrCast(@alignCast(ctx));
-        self.child.rawFree(memory, alignment, ra);
-    }
-};
+/// Fails exactly one allocation (counted over all threads): a failed worker would be hidden by the later failures of the
+/// thread that assembles the stream if it kept failing, as `std.testing.FailingAllocator` does.
+const OnceFailing = testkit.fuzz.OnceFailing;
 
 test "mutation 2026-11-27: a failure in a worker thread is reported, never an incomplete stream" {
     var plain: [3000]u8 = undefined;
@@ -371,14 +338,14 @@ test "mutation 2026-11-27: a failure in a worker thread is reported, never an in
     var fail_at: usize = 0;
     // Every single allocation of the compression (workers included) fails once: an error, or the complete correct stream.
     while (fail_at < 80) : (fail_at += 1) {
-        var of: OnceFailing = .{ .child = gpa, .fail_at = fail_at };
+        var of: OnceFailing = .init(gpa, fail_at);
         if (lzma.compress(of.allocator(), &plain, .xz, o)) |z| {
             defer gpa.free(z);
             try testing.expectEqualSlices(u8, want, z);
         } else |e| {
             // a Writer.Allocating reports its allocator's failure as WriteFailed
             try testing.expect(e == error.OutOfMemory or e == error.WriteFailed);
-            try testing.expect(of.hit.load(.monotonic));
+            try testing.expect(of.failed());
             errors += 1;
         }
     }

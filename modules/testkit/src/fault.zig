@@ -154,7 +154,98 @@ pub fn failingAllocator(src: anytype, backing: std.mem.Allocator, max_index: usi
     return .init(backing, .{ .fail_index = if (fail) @as(usize, @intCast(src.valueRangeAtMost(u64, 0, max_index))) else std.math.maxInt(usize) });
 }
 
+/// Fails exactly ONE allocation — the `fail_at`-th `alloc` call (counted over all
+/// threads, the failed call included) — and serves every other one from `child`.
+/// `std.testing.FailingAllocator` keeps failing from its index on, so a site that
+/// swallows the first failure is rescued by a later one and the sweep never sees
+/// the swallowed error; this one is for sweeps that must tell the two apart.
+/// `fail_at = maxInt(usize)` never fails: a counting run, read `count()` after it.
+/// `decline_resize`: `resize` refuses and `remap` returns null, so every grow and
+/// shrink goes through `alloc` (and through the failure index); otherwise both pass
+/// through to `child`.
+pub const OnceFailing = struct {
+    child: std.mem.Allocator,
+    fail_at: usize = std.math.maxInt(usize),
+    decline_resize: bool = false,
+    n: std.atomic.Value(usize) = .init(0),
+    hit: std.atomic.Value(bool) = .init(false),
+
+    pub fn init(child: std.mem.Allocator, fail_at: usize) OnceFailing {
+        return .{ .child = child, .fail_at = fail_at };
+    }
+
+    pub fn allocator(self: *OnceFailing) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    /// The `alloc` calls so far (the failed one included).
+    pub fn count(self: *const OnceFailing) usize {
+        return self.n.load(.monotonic);
+    }
+
+    /// Whether the failure was injected.
+    pub fn failed(self: *const OnceFailing) bool {
+        return self.hit.load(.monotonic);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *OnceFailing = @ptrCast(@alignCast(ctx));
+        if (self.n.fetchAdd(1, .monotonic) == self.fail_at) {
+            self.hit.store(true, .monotonic);
+            return null;
+        }
+        return self.child.rawAlloc(len, alignment, ra);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *OnceFailing = @ptrCast(@alignCast(ctx));
+        if (self.decline_resize) return false;
+        return self.child.rawResize(memory, alignment, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *OnceFailing = @ptrCast(@alignCast(ctx));
+        if (self.decline_resize) return null;
+        return self.child.rawRemap(memory, alignment, new_len, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *OnceFailing = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ra);
+    }
+};
+
 // ── tests ────────────────────────────────────────────────────────────────────
+
+test "OnceFailing: fails the one allocation, serves the rest, counts every call" {
+    var of: OnceFailing = .init(testing.allocator, 1);
+    const a = of.allocator();
+    const x = try a.alloc(u8, 8);
+    defer a.free(x);
+    try testing.expectError(error.OutOfMemory, a.alloc(u8, 8));
+    try testing.expect(of.failed());
+    const y = try a.alloc(u8, 8); // later ones are served, unlike std's FailingAllocator
+    defer a.free(y);
+    try testing.expectEqual(@as(usize, 3), of.count());
+
+    var counting: OnceFailing = .init(testing.allocator, std.math.maxInt(usize));
+    const b = try counting.allocator().alloc(u8, 4);
+    counting.allocator().free(b);
+    try testing.expect(!counting.failed());
+    try testing.expectEqual(@as(usize, 1), counting.count());
+}
+
+test "OnceFailing: decline_resize routes growth through alloc" {
+    var of: OnceFailing = .{ .child = testing.allocator, .decline_resize = true };
+    const a = of.allocator();
+    var buf = try a.alloc(u8, 16);
+    try testing.expect(!a.resize(buf, 32));
+    try testing.expect(a.remap(buf, 32) == null);
+    a.free(buf);
+    buf = try a.alloc(u8, 4);
+    a.free(buf);
+    try testing.expectEqual(@as(usize, 2), of.count());
+}
 
 const testing = std.testing;
 const Rng = @import("fuzz_driver.zig").Rng;
