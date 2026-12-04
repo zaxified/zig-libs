@@ -24,6 +24,10 @@
 //! (restricted to the hybrid, `StrictHostKeyChecking=yes`) against our server
 //! signing with a hybrid host key and verifying its user key, and the same
 //! `ssh` refusing our server when its `known_hosts` pins another key.
+//! Same lane, same image (2026-12-04): `hostbased` (RFC 4252 §9) in both
+//! roles, which only root inside the container can arrange — our client
+//! against `sshd` (root's `.shosts` + `known_hosts`), its `ssh` through
+//! `ssh-keysign` against our server, each with a refused twin.
 //!
 //! THIS IS A PROGRAM, NOT A TEST. `zig build interop-ssh` runs it (from the
 //! repository root), `zig build check-interop` compiles it. It needs `go` and
@@ -301,9 +305,14 @@ fn readFile(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u
 
 /// The wire blob of a `.pub` line (`type base64 comment`), into `buf`.
 fn pubBlob(text: []const u8, buf: []u8) ![]u8 {
+    return pubBlobOf(hybrid, text, buf);
+}
+
+/// `pubBlob` for a key of type `want`.
+fn pubBlobOf(want: []const u8, text: []const u8, buf: []u8) ![]u8 {
     var it = std.mem.tokenizeAny(u8, text, " \n");
     const kind = it.next() orelse return error.BadPub;
-    if (!std.mem.eql(u8, kind, hybrid)) return error.BadPub;
+    if (!std.mem.eql(u8, kind, want)) return error.BadPub;
     const b64 = it.next() orelse return error.BadPub;
     const n = try std.base64.standard.Decoder.calcSizeForSlice(b64);
     if (n > buf.len) return error.BadPub;
@@ -350,12 +359,13 @@ fn clientCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
     const mount = try mountArg(gpa, dir);
     defer gpa.free(mount);
     const id_raw = try run(gpa, io, env, &.{
-        "podman",         "run",                       "-d", "--rm",                            "--network", "host",
-        "--security-opt", "label=disable",             "-v", mount,                             ossh_image,  "/opt/openssh/sbin/sshd",
-        "-D",             "-e",                        "-f", "/dev/null",                       "-p",        port_s,
-        "-h",             "/w/hk",                     "-o", "ListenAddress=127.0.0.1",         "-o",        "AuthorizedKeysFile=/w/authorized_keys",
-        "-o",             "StrictModes=no",            "-o", "HostKeyAlgorithms=" ++ hybrid,    "-o",        "PubkeyAcceptedAlgorithms=" ++ hybrid,
-        "-o",             "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no", "-o",        "PidFile=none",
+        "podman",                    "run",                          "-d",                                    "--network",                           "host",
+        "--security-opt",            "label=disable",                "-v",                                    mount,                                 ossh_image,
+        "/opt/openssh/sbin/sshd",    "-D",                           "-e",                                    "-f",                                  "/dev/null",
+        "-p",                        port_s,                         "-h",                                    "/w/hk",                               "-o",
+        "ListenAddress=127.0.0.1",   "-o",                           "AuthorizedKeysFile=/w/authorized_keys", "-o",                                  "StrictModes=no",
+        "-o",                        "HostKeyAlgorithms=" ++ hybrid, "-o",                                    "PubkeyAcceptedAlgorithms=" ++ hybrid, "-o",
+        "PasswordAuthentication=no", "-o",                           "KbdInteractiveAuthentication=no",       "-o",                                  "PidFile=none",
     });
     defer gpa.free(id_raw);
     const id = std.mem.trim(u8, id_raw, " \n");
@@ -561,6 +571,496 @@ fn serverCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
     return refused;
 }
 
+// ── OpenSSH certificates with hybrid keys, both roles ──────────────────────
+//
+// The `ssh-mldsa44-ed25519-cert` type name (no `-v01@openssh.com` suffix) and its blob
+// layout are checked here only: no fixture of it exists elsewhere. `sshd`
+// refuses to start on an unknown `HostKeyAlgorithms` name, so a wrong name
+// fails the case loudly.
+
+const hybrid_cert = ssh.certs.mldsa_cert_type;
+
+/// `ca.pub`'s blob trusted for host 127.0.0.1 and for users.
+const CaTrust = struct {
+    ca: []const u8,
+    fn host(ctx: *anyopaque, ca: ssh.keys.PublicKey, h: []const u8, _: u16) bool {
+        const self: *CaTrust = @ptrCast(@alignCast(ctx));
+        return std.mem.eql(u8, h, "127.0.0.1") and std.mem.eql(u8, ca.blob, self.ca);
+    }
+    fn user(ctx: *anyopaque, ca: ssh.keys.PublicKey) bool {
+        const self: *CaTrust = @ptrCast(@alignCast(ctx));
+        return std.mem.eql(u8, ca.blob, self.ca);
+    }
+};
+
+const WallClock = struct {
+    fn now(_: *anyopaque) i64 {
+        var ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+        return ts.sec;
+    }
+};
+
+/// Our client against `sshd` presenting `hk-cert.pub` and trusting `ca.pub`
+/// for users; we log in with `uk` and its certificate (no authorized_keys).
+/// `trust_ca` = false trusts another CA, and the handshake must fail.
+fn certClientCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, dir: []const u8, trust_ca: bool) !bool {
+    const port = try freePort(io);
+    var pbuf: [8]u8 = undefined;
+    const port_s = try std.mem.print(&pbuf, "{d}", .{port});
+    const mount = try mountArg(gpa, dir);
+    defer gpa.free(mount);
+    const id_raw = try run(gpa, io, env, &.{
+        "podman",                            "run",                             "-d",                                       "--network",      "host",
+        "--security-opt",                    "label=disable",                   "-v",                                       mount,            ossh_image,
+        "/opt/openssh/sbin/sshd",            "-D",                              "-e",                                       "-f",             "/dev/null",
+        "-p",                                port_s,                            "-h",                                       "/w/hk",          "-o",
+        "HostCertificate=/w/hk-cert.pub",    "-o",                              "TrustedUserCAKeys=/w/ca.pub",              "-o",             "ListenAddress=127.0.0.1",
+        "-o",                                "AuthorizedKeysFile=/dev/null",    "-o",                                       "StrictModes=no", "-o",
+        "HostKeyAlgorithms=" ++ hybrid_cert, "-o",                              "PubkeyAcceptedAlgorithms=" ++ hybrid_cert, "-o",             "PasswordAuthentication=no",
+        "-o",                                "KbdInteractiveAuthentication=no", "-o",                                       "PidFile=none",
+    });
+    defer gpa.free(id_raw);
+    const id = std.mem.trim(u8, id_raw, " \n");
+    defer {
+        if (run(gpa, io, env, &.{ "podman", "rm", "-f", "-v", "-t", "0", id })) |o| gpa.free(o) else |_| {}
+    }
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const stream = for (0..100) |_| {
+        if (addr.connect(io, .{ .mode = .stream })) |st| break st else |_| {}
+        try io.sleep(.fromMilliseconds(100), .awake);
+    } else {
+        const logs = try runAny(gpa, io, env, &.{ "podman", "logs", id });
+        defer gpa.free(logs.stdout);
+        defer gpa.free(logs.stderr);
+        std.debug.print("sshd never listened:\n{s}{s}\n", .{ logs.stdout, logs.stderr });
+        return error.PeerNeverListened;
+    };
+    defer stream.close(io);
+
+    var ca_buf: [256]u8 = undefined;
+    var other_buf: [256]u8 = undefined;
+    const ca_text = try readFile(gpa, io, dir, "ca.pub");
+    defer gpa.free(ca_text);
+    const chk_text = try readFile(gpa, io, dir, "chk.pub");
+    defer gpa.free(chk_text);
+    var trust: CaTrust = .{ .ca = if (trust_ca) try pubBlobOf("ssh-ed25519", ca_text, &ca_buf) else try pubBlobOf("ssh-ed25519", chk_text, &other_buf) };
+    var checker: ssh.certs.CertChecker = .{
+        .clock = .{ .nowFn = WallClock.now },
+        .is_host_authority = .{ .ctx = &trust, .checkFn = CaTrust.host },
+    };
+
+    var key: ssh.server.HostKey = undefined;
+    {
+        const uk_text = try readFile(gpa, io, dir, "uk");
+        defer gpa.free(uk_text);
+        try key.fromOpenSSH(uk_text, null);
+    }
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+    var cert_buf: [8192]u8 = undefined;
+    const uc_text = try readFile(gpa, io, dir, "uk-cert.pub");
+    defer gpa.free(uc_text);
+    const user_cert = try pubBlobOf(hybrid_cert, uc_text, &cert_buf);
+
+    const rbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(rbuf);
+    const wbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(wbuf);
+    var sr = stream.reader(io, rbuf);
+    var sw = stream.writer(io, wbuf);
+    var t = ssh.transport.Transport.init(&sr.interface, &sw.interface);
+    defer t.deinit();
+    t.algorithms.host_keys = &.{hybrid_cert};
+    t.clientHandshake(gpa, .{ .verifier = checker.hostKeyVerifier(), .host = "127.0.0.1", .port = port }) catch |e| {
+        const unknown_ca = if (checker.last_error) |ce| ce == error.UnknownAuthority else false;
+        if (!trust_ca and e == error.HostKeyVerificationFailed and unknown_ca) return true;
+        std.debug.print("cert handshake: {t} (checker {any})\n", .{ e, checker.last_error });
+        return false;
+    };
+    if (!trust_ca) {
+        std.debug.print("a host certificate under an untrusted CA was accepted\n", .{});
+        return false;
+    }
+    var ks = try ssh.userauth.KeySigner.init(gpa, &key, user_cert);
+    const signers = [_]ssh.userauth.Signer{ks.signer()};
+    ssh.userauth.authenticateWith(&t, gpa, "root", &.{.{ .signers = &signers }}, .{}) catch |e| {
+        std.debug.print("user certificate refused: {t}\n", .{e});
+        return false;
+    };
+    var res = try ssh.exec(&t, gpa, "echo cert-ok", .{});
+    defer res.deinit(gpa);
+    // The certificate's force-command replaces ours: sshd runs "cert-forced"
+    // (not found: 127), which proves the grant came from the certificate.
+    if (res.exit_status != 127 or std.mem.find(u8, res.stderr, "cert-forced") == null) {
+        std.debug.print("exec: stdout={s} stderr={s} status={?d}\n", .{ res.stdout, res.stderr, res.exit_status });
+        return false;
+    }
+    return true;
+}
+
+/// The container's `ssh` against our server presenting a hybrid host key
+/// with a certificate `ssh.certs.sign` made under `ca`; `ssh` trusts it
+/// through `@cert-authority` and logs in with `uk` + `uk-cert.pub`, which our
+/// `CertChecker` accepts with the force-command grant.
+fn certServerCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, dir: []const u8) !bool {
+    var host_keys = [1]ssh.server.HostKey{.{ .mldsa44_ed25519 = try .fromSeed(&@as([64]u8, @splat(0x4a))) }};
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&host_keys));
+    var ca_key: ssh.server.HostKey = undefined;
+    {
+        const ca_priv = try readFile(gpa, io, dir, "ca");
+        defer gpa.free(ca_priv);
+        try ca_key.fromOpenSSH(ca_priv, null);
+    }
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&ca_key));
+    const hb = try host_keys[0].publicBlob(gpa);
+    defer gpa.free(hb);
+    const host_cert = try ssh.certs.sign(gpa, try ssh.keys.PublicKey.parse(hb), .{
+        .nonce = "interop-hybrid-host-cert",
+        .cert_type = .host,
+        .key_id = "zig-ssh hybrid host",
+        .principals = &.{"127.0.0.1"},
+    }, &ca_key, null);
+    defer gpa.free(host_cert);
+    const hcs = [_]ssh.server.HostCertificate{.{ .key = &host_keys[0], .certificate = host_cert }};
+
+    const port = try freePort(io);
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const ca_text = try readFile(gpa, io, dir, "ca.pub");
+    defer gpa.free(ca_text);
+    {
+        const line = try gpa.print("@cert-authority [127.0.0.1]:{d} {s}", .{ port, ca_text });
+        defer gpa.free(line);
+        const path = try gpa.print("{s}/known_hosts", .{dir});
+        defer gpa.free(path);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = line });
+    }
+    var ca_buf: [256]u8 = undefined;
+    var trust: CaTrust = .{ .ca = try pubBlobOf("ssh-ed25519", ca_text, &ca_buf) };
+    var checker: ssh.certs.CertChecker = .{
+        .clock = .{ .nowFn = WallClock.now },
+        .is_user_authority = .{ .ctx = &trust, .checkFn = CaTrust.user },
+        .supported_critical_options = &.{"force-command"},
+    };
+
+    var pbuf: [8]u8 = undefined;
+    const port_s = try std.mem.print(&pbuf, "{d}", .{port});
+    const mount = try mountArg(gpa, dir);
+    defer gpa.free(mount);
+    // `PubkeyAcceptedAlgorithms` must list the plain type too: OpenSSH's
+    // client drops `-i` identities whose type it does not accept, and then
+    // finds no private key to pair the certificate with (it tries to load
+    // `uk-cert.pub` as one). Same for ed25519 certificates.
+    var child = try std.process.spawn(io, .{
+        .argv = &.{
+            "podman",                                                    "run",                       "--rm",                              "--network",                         "host",
+            "--security-opt",                                            "label=disable",             "-v",                                mount,                               ossh_image,
+            "ssh",                                                       "-F",                        "/dev/null",                         "-p",                                port_s,
+            "-i",                                                        "/w/uk",                     "-o",                                "CertificateFile=/w/uk-cert.pub",    "-o",
+            "IdentitiesOnly=yes",                                        "-o",                        "UserKnownHostsFile=/w/known_hosts", "-o",                                "GlobalKnownHostsFile=/dev/null",
+            "-o",                                                        "StrictHostKeyChecking=yes", "-o",                                "HostKeyAlgorithms=" ++ hybrid_cert, "-o",
+            "PubkeyAcceptedAlgorithms=" ++ hybrid_cert ++ "," ++ hybrid, "-o",                        "BatchMode=yes",                     "-o",                                "ConnectTimeout=20",
+            "alice@127.0.0.1",                                           "hello-cert",
+        },
+        .environ_map = env,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(io);
+
+    var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    if (try std.posix.poll(&fds, 60_000) == 0) return error.PeerNeverConnected;
+    const stream = try listener.accept(io);
+    var stream_open = true;
+    defer if (stream_open) stream.close(io);
+    const rbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(rbuf);
+    const wbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(wbuf);
+    var sr = stream.reader(io, rbuf);
+    var sw = stream.writer(io, wbuf);
+
+    var served = false;
+    var forced = false;
+    if (ssh.server.accept(&sr.interface, &sw.interface, gpa, .{ .host_keys = &host_keys, .host_certificates = &hcs })) |t_val| {
+        var t = t_val;
+        defer t.deinit();
+        if (ssh.userauth.serveUserauth(&t, gpa, .{ .callbacks = .{ .publickey = checker.publickeyCallback() } })) |auth| {
+            if (auth.permissions.criticalOption("force-command")) |v| forced = std.mem.eql(u8, v, "cert-forced");
+            ssh.connection.serveSession(&t, gpa, .fromAuth(&auth, .{ .exec = echo_handler, .stdin_mode = .ignore })) catch |e|
+                std.debug.print("serveSession: {t}\n", .{e});
+            served = true;
+        } else |e| std.debug.print("serveUserauth: {t} (checker {any})\n", .{ e, checker.last_error });
+    } else |e| std.debug.print("server handshake: {t}\n", .{e});
+    stream.close(io);
+    stream_open = false;
+
+    var out_buf: [4096]u8 = undefined;
+    var out_r = child.stdout.?.readerStreaming(io, &out_buf);
+    const out = out_r.interface.allocRemaining(gpa, .limited(64 * 1024)) catch try gpa.dupe(u8, "");
+    defer gpa.free(out);
+    var err_buf: [4096]u8 = undefined;
+    var err_r = child.stderr.?.readerStreaming(io, &err_buf);
+    const err_text = err_r.interface.allocRemaining(gpa, .limited(64 * 1024)) catch try gpa.dupe(u8, "");
+    defer gpa.free(err_text);
+    const term = try child.wait(io);
+    const code: ?u8 = switch (term) {
+        .exited => |c| c,
+        else => null,
+    };
+    const ok = served and forced and code == 0 and std.mem.eql(u8, out, "served cmd=hello-cert\n");
+    if (!ok) std.debug.print("ssh -> our server (certs): exit={?d} forced={} out={s}\nssh stderr:\n{s}\n", .{ code, forced, out, err_text });
+    return ok;
+}
+
+// ── hostbased (RFC 4252 §9) against OpenSSH, both roles ────────────────────
+//
+// Root inside the container is what makes this testable at all: `sshd` reads
+// `~/.shosts` and the user's `known_hosts` for hostbased, and the client side
+// signs through `ssh-keysign`, which reads the host keys under the system
+// configuration directory and `EnableSSHKeysign` from the system
+// `ssh_config`. Neither is arrangeable on the host without root.
+
+/// The name our client claims as its host (OpenSSH appends the '.').
+const hb_client_host = "hbhost.example";
+
+/// Our client signs a `hostbased` request with an Ed25519 HOST key; the
+/// container's `sshd` (`HostbasedUsesNameFromPacketOnly`, so no reverse DNS)
+/// finds `hbhost.example root` in root's `.shosts` and the key in root's
+/// `known_hosts`. `trusted` = false lists another key for that name: refused.
+fn hostbasedClientCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, dir: []const u8, trusted: bool) !bool {
+    const host_key: ssh.userauth.AuthKey = testKey(0x61);
+    const listed: ssh.userauth.AuthKey = if (trusted) host_key else testKey(0x62);
+    {
+        const blob = try listed.publicBlob(gpa);
+        defer gpa.free(blob);
+        var line: [512]u8 = undefined;
+        var lw: std.Io.Writer = .fixed(&line);
+        try lw.writeAll(hb_client_host ++ " ");
+        try ssh.keys.writeAuthorizedKey(&lw, try ssh.keys.PublicKey.parse(blob), "");
+        try lw.writeByte('\n');
+        const path = try gpa.print("{s}/hb_known_hosts", .{dir});
+        defer gpa.free(path);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = lw.buffered() });
+    }
+    const port = try freePort(io);
+    var sbuf: [1024]u8 = undefined;
+    const script = try std.mem.print(&sbuf,
+        \\mkdir -p /root/.ssh && cp /w/hb_known_hosts /root/.ssh/known_hosts &&
+        \\echo '{s} root' > /root/.shosts &&
+        \\exec /opt/openssh/sbin/sshd -D -e -f /dev/null -p {d} -h /w/hk
+        \\ -o ListenAddress=127.0.0.1 -o StrictModes=no -o PidFile=none
+        \\ -o HostKeyAlgorithms={s}
+        \\ -o HostbasedAuthentication=yes -o HostbasedUsesNameFromPacketOnly=yes
+        \\ -o HostbasedAcceptedAlgorithms=ssh-ed25519 -o IgnoreRhosts=no
+        \\ -o PubkeyAuthentication=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no
+    , .{ hb_client_host, port, hybrid });
+    const flat = try gpa.dupe(u8, script);
+    defer gpa.free(flat);
+    for (flat) |*c| if (c.* == '\n') {
+        c.* = ' ';
+    };
+    const mount = try mountArg(gpa, dir);
+    defer gpa.free(mount);
+    const id_raw = try run(gpa, io, env, &.{
+        "podman", "run", "-d", "--network", "host", "--security-opt", "label=disable", "-v", mount, ossh_image, "sh", "-c", flat,
+    });
+    defer gpa.free(id_raw);
+    const id = std.mem.trim(u8, id_raw, " \n");
+    defer {
+        if (run(gpa, io, env, &.{ "podman", "rm", "-f", "-v", "-t", "0", id })) |o| gpa.free(o) else |_| {}
+    }
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const stream = for (0..100) |_| {
+        if (addr.connect(io, .{ .mode = .stream })) |st| break st else |_| {}
+        try io.sleep(.fromMilliseconds(100), .awake);
+    } else {
+        const logs = try runAny(gpa, io, env, &.{ "podman", "logs", id });
+        defer gpa.free(logs.stdout);
+        defer gpa.free(logs.stderr);
+        std.debug.print("sshd (hostbased) never listened:\n{s}{s}\n", .{ logs.stdout, logs.stderr });
+        return error.PeerNeverListened;
+    };
+    defer stream.close(io);
+
+    var hk_buf: [2048]u8 = undefined;
+    const hk_text = try readFile(gpa, io, dir, "hk.pub");
+    defer gpa.free(hk_text);
+    var pin: PinnedHybrid = .{ .want = try pubBlob(hk_text, &hk_buf) };
+    const rbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(rbuf);
+    const wbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(wbuf);
+    var sr = stream.reader(io, rbuf);
+    var sw = stream.writer(io, wbuf);
+    var t = try ssh.transport.connect(&sr.interface, &sw.interface, gpa, .{
+        .verifier = .{ .ctx = &pin, .verifyFn = PinnedHybrid.verify },
+        .host = "127.0.0.1",
+        .port = port,
+    });
+    defer t.deinit();
+    const methods = [_]ssh.userauth.ClientMethod{.{ .hostbased = .{
+        .key = &host_key,
+        .client_host = hb_client_host ++ ".",
+        .client_user = "root",
+    } }};
+    ssh.userauth.authenticateWith(&t, gpa, "root", &methods, .{}) catch |e| switch (e) {
+        error.AuthenticationFailed => {
+            if (trusted) {
+                const logs = try runAny(gpa, io, env, &.{ "podman", "logs", id });
+                defer gpa.free(logs.stdout);
+                defer gpa.free(logs.stderr);
+                std.debug.print("sshd refused a hostbased login it should take:\n{s}{s}\n", .{ logs.stdout, logs.stderr });
+            }
+            return !trusted;
+        },
+        else => return e,
+    };
+    if (!trusted) {
+        std.debug.print("sshd accepted a hostbased key its known_hosts does not list\n", .{});
+        return false;
+    }
+    var res = try ssh.exec(&t, gpa, "echo hostbased-ok", .{});
+    defer res.deinit(gpa);
+    if (!std.mem.eql(u8, res.stdout, "hostbased-ok\n") or res.exit_status != 0) {
+        std.debug.print("exec: stdout={s} stderr={s} status={?d}\n", .{ res.stdout, res.stderr, res.exit_status });
+        return false;
+    }
+    return true;
+}
+
+const HbServer = struct {
+    /// The container's host key blob (`/w/chk.pub`).
+    key: []const u8,
+    host: [256]u8 = undefined,
+    host_len: usize = 0,
+    cuser: [64]u8 = undefined,
+    cuser_len: usize = 0,
+    asked: bool = false,
+
+    fn check(ctx: *anyopaque, user: []const u8, hb: *const ssh.userauth.HostbasedRequest) bool {
+        const self: *HbServer = @ptrCast(@alignCast(ctx));
+        self.asked = true;
+        self.host_len = @min(hb.client_host.len, self.host.len);
+        @memcpy(self.host[0..self.host_len], hb.client_host[0..self.host_len]);
+        self.cuser_len = @min(hb.client_user.len, self.cuser.len);
+        @memcpy(self.cuser[0..self.cuser_len], hb.client_user[0..self.cuser_len]);
+        // The host NAME is whatever `ssh-keysign` resolved the loopback
+        // address to (`localhost` in podman's /etc/hosts); it is reported,
+        // not pinned. The key and the client user are what is checked.
+        return std.mem.eql(u8, user, "alice") and std.mem.eql(u8, hb.client_user, "root") and
+            std.mem.eql(u8, hb.algorithm, "ssh-ed25519") and std.mem.eql(u8, hb.key_blob, self.key);
+    }
+};
+
+/// The container's `ssh` (root; `HostbasedAuthentication`, `EnableSSHKeysign`
+/// in the system `ssh_config`, the host key `/w/chk` installed as its
+/// `ssh_host_ed25519_key`) logs in to our server by `hostbased` only:
+/// `ssh-keysign` signs, our server checks the signature against the key it
+/// was told. `known` = false tells our server another key: refused.
+fn hostbasedServerCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, dir: []const u8, known: bool) !bool {
+    var host_keys = [1]ssh.server.HostKey{testKey(0x63)};
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&host_keys));
+    const port = try freePort(io);
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    {
+        const blob = try host_keys[0].publicBlob(gpa);
+        defer gpa.free(blob);
+        var line: [512]u8 = undefined;
+        var lw: std.Io.Writer = .fixed(&line);
+        try lw.print("[127.0.0.1]:{d} ", .{port});
+        try ssh.keys.writeAuthorizedKey(&lw, try ssh.keys.PublicKey.parse(blob), "");
+        try lw.writeByte('\n');
+        const path = try gpa.print("{s}/hb_server_known_hosts", .{dir});
+        defer gpa.free(path);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = lw.buffered() });
+    }
+    var ck_buf: [512]u8 = undefined;
+    const ck_text = try readFile(gpa, io, dir, "chk.pub");
+    defer gpa.free(ck_text);
+    const real_key = try pubBlobOf("ssh-ed25519", ck_text, &ck_buf);
+    const stranger = try testKey(0x64).publicBlob(gpa);
+    defer gpa.free(stranger);
+    var side: HbServer = .{ .key = if (known) real_key else stranger };
+
+    var sbuf: [1536]u8 = undefined;
+    const script = try std.mem.print(&sbuf,
+        \\cp /w/chk /opt/openssh/etc/ssh_host_ed25519_key && chmod 600 /opt/openssh/etc/ssh_host_ed25519_key &&
+        \\cp /w/chk.pub /opt/openssh/etc/ssh_host_ed25519_key.pub &&
+        \\printf 'EnableSSHKeysign yes\nHostbasedAuthentication yes\n' >> /opt/openssh/etc/ssh_config &&
+        \\exec ssh -F /dev/null -p {d} -o UserKnownHostsFile=/w/hb_server_known_hosts
+        \\ -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519
+        \\ -o HostbasedAuthentication=yes -o EnableSSHKeysign=yes -o HostbasedAcceptedAlgorithms=ssh-ed25519
+        \\ -o PreferredAuthentications=hostbased -o BatchMode=yes -o ConnectTimeout=20
+        \\ alice@127.0.0.1 hello-hostbased
+    , .{port});
+    const flat = try gpa.dupe(u8, script);
+    defer gpa.free(flat);
+    for (flat) |*c| if (c.* == '\n') {
+        c.* = ' ';
+    };
+    const mount = try mountArg(gpa, dir);
+    defer gpa.free(mount);
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "podman", "run", "--rm", "--network", "host", "--security-opt", "label=disable", "-v", mount, ossh_image, "sh", "-c", flat },
+        .environ_map = env,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(io);
+
+    var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    if (try std.posix.poll(&fds, 60_000) == 0) return error.PeerNeverConnected;
+    const stream = try listener.accept(io);
+    var stream_open = true;
+    defer if (stream_open) stream.close(io);
+    const rbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(rbuf);
+    const wbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(wbuf);
+    var sr = stream.reader(io, rbuf);
+    var sw = stream.writer(io, wbuf);
+    var served = false;
+    if (ssh.server.accept(&sr.interface, &sw.interface, gpa, .{ .host_keys = &host_keys })) |t_val| {
+        var t = t_val;
+        defer t.deinit();
+        if (ssh.userauth.serveUserauth(&t, gpa, .{ .hostbased = .{ .ctx = &side, .checkFn = HbServer.check } })) |auth| {
+            ssh.connection.serveSession(&t, gpa, .fromAuth(&auth, .{ .exec = echo_handler, .stdin_mode = .ignore })) catch |e|
+                std.debug.print("serveSession: {t}\n", .{e});
+            served = auth.method == .hostbased;
+        } else |e| if (known) std.debug.print("serveUserauth (hostbased): {t}\n", .{e});
+    } else |e| std.debug.print("server handshake (hostbased): {t}\n", .{e});
+    stream.close(io);
+    stream_open = false;
+
+    var out_buf: [4096]u8 = undefined;
+    var out_r = child.stdout.?.readerStreaming(io, &out_buf);
+    const out = out_r.interface.allocRemaining(gpa, .limited(64 * 1024)) catch try gpa.dupe(u8, "");
+    defer gpa.free(out);
+    var err_buf: [4096]u8 = undefined;
+    var err_r = child.stderr.?.readerStreaming(io, &err_buf);
+    const err_text = err_r.interface.allocRemaining(gpa, .limited(64 * 1024)) catch try gpa.dupe(u8, "");
+    defer gpa.free(err_text);
+    const term = try child.wait(io);
+    const code: ?u8 = switch (term) {
+        .exited => |c| c,
+        else => null,
+    };
+    std.debug.print("  hostbased request seen: asked={} client_host={s} client_user={s}\n", .{ side.asked, side.host[0..side.host_len], side.cuser[0..side.cuser_len] });
+    if (known) {
+        const ok = served and code == 0 and std.mem.eql(u8, out, "served cmd=hello-hostbased\n");
+        if (!ok) std.debug.print("ssh (hostbased) -> our server: exit={?d} out={s}\nssh stderr:\n{s}\n", .{ code, out, err_text });
+        return ok;
+    }
+    // The key our server was told is not the one `ssh-keysign` signs with.
+    const refused = !served and side.asked and code == 255;
+    if (!refused) std.debug.print("ssh (hostbased) with an unknown host key: exit={?d} served={}\nssh stderr:\n{s}\n", .{ code, served, err_text });
+    return refused;
+}
+
 fn opensshLane(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !u8 {
     try ensureImage(gpa, io, env);
     const dir = try makeWorkDir(gpa, io);
@@ -570,7 +1070,11 @@ fn opensshLane(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Envir
     const gen = try inContainer(gpa, io, env, dir,
         \\ssh-keygen -q -t mldsa44-ed25519 -N '' -C interop-hk -f /w/hk &&
         \\ssh-keygen -q -t mldsa44-ed25519 -N '' -C interop-uk -f /w/uk &&
-        \\cp /w/uk.pub /w/authorized_keys
+        \\cp /w/uk.pub /w/authorized_keys &&
+        \\ssh-keygen -q -t ed25519 -N '' -C interop-chk -f /w/chk &&
+        \\ssh-keygen -q -t ed25519 -N '' -C interop-ca -f /w/ca &&
+        \\ssh-keygen -q -s /w/ca -I interop-hk -h -n 127.0.0.1 /w/hk.pub &&
+        \\ssh-keygen -q -s /w/ca -I interop-uk -n root,alice -O force-command=cert-forced /w/uk.pub
     );
     defer gpa.free(gen.stdout);
     defer gpa.free(gen.stderr);
@@ -585,12 +1089,19 @@ fn opensshLane(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Envir
         .{ .what = "our client -> sshd with an unauthorized hybrid key (refused)", .ok = try clientCase(gpa, io, env, dir, false) },
         .{ .what = "ssh -> our server (hybrid host key + hybrid user key)", .ok = try serverCase(gpa, io, env, dir, true) },
         .{ .what = "ssh -> our server, known_hosts pins another hybrid key (refused)", .ok = try serverCase(gpa, io, env, dir, false) },
+        .{ .what = "our client -> sshd, hostbased (.shosts + known_hosts)", .ok = try hostbasedClientCase(gpa, io, env, dir, true) },
+        .{ .what = "our client -> sshd, hostbased with a host key sshd does not list (refused)", .ok = try hostbasedClientCase(gpa, io, env, dir, false) },
+        .{ .what = "ssh (ssh-keysign) -> our server, hostbased", .ok = try hostbasedServerCase(gpa, io, env, dir, true) },
+        .{ .what = "ssh (ssh-keysign) -> our server told another host key (refused)", .ok = try hostbasedServerCase(gpa, io, env, dir, false) },
+        .{ .what = "our client -> sshd, hybrid host certificate + hybrid user certificate", .ok = try certClientCase(gpa, io, env, dir, true) },
+        .{ .what = "our client -> sshd, host certificate under an untrusted CA (refused)", .ok = try certClientCase(gpa, io, env, dir, false) },
+        .{ .what = "ssh -> our server, hybrid host certificate (@cert-authority) + hybrid user certificate", .ok = try certServerCase(gpa, io, env, dir) },
     };
     for (cases) |c| {
         std.debug.print("{s}: {s}\n", .{ if (c.ok) "ok  " else "FAIL", c.what });
         if (!c.ok) bad += 1;
     }
-    std.debug.print("ssh-mldsa44-ed25519 vs {s} (portable 7eb0ba1cb): {d} of {d} cases disagreed\n", .{ ossh_version, bad, cases.len });
+    std.debug.print("ssh-mldsa44-ed25519 + hostbased + certificates vs {s} (portable 7eb0ba1cb): {d} of {d} cases disagreed\n", .{ ossh_version, bad, cases.len });
     return if (bad == 0) 0 else 1;
 }
 

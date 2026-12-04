@@ -35,6 +35,7 @@ const Sha512 = std.crypto.hash.sha2.Sha512;
 const X25519 = std.crypto.dh.X25519;
 const Ed25519 = std.crypto.sign.Ed25519;
 const mldsa_ed25519 = @import("mldsa_ed25519.zig");
+const certs = @import("certs.zig");
 const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const EcdsaP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
 const Sha384 = std.crypto.hash.sha2.Sha384;
@@ -208,8 +209,16 @@ pub const compression_algorithms = [_][]const u8{
 /// equal today; a name that is implemented but not offered by default (e.g.
 /// a legacy algorithm behind an explicit opt-in) goes here only.
 pub const supported_kex_algorithms = kex_algorithms;
-/// Every host-key algorithm a client here can verify (`Algorithms.host_keys`).
-pub const supported_host_key_algorithms = server_host_key_algorithms;
+/// Every host-key algorithm a client here can verify (`Algorithms.host_keys`):
+/// the plain defaults plus the OpenSSH host CERTIFICATE algorithms
+/// (`certs.algorithm_names`). Certificates are an opt-in, not a default: a
+/// server that holds one would present it to every client offering the
+/// name, and a verifier that knows only plain keys (`knownhosts.KnownHosts`,
+/// `FixedHostKey`) would then refuse the connection. A caller that checks
+/// certificates (`certs.CertChecker.hostKeyVerifier`) lists them in
+/// `Algorithms.host_keys`, usually ahead of the plain names (OpenSSH and Go
+/// put them first).
+pub const supported_host_key_algorithms = server_host_key_algorithms ++ certs.algorithm_names;
 /// Every cipher implemented by `buildCipher` (`Algorithms.ciphers`).
 pub const supported_encryption_algorithms = encryption_algorithms;
 /// Every MAC implemented for a non-AEAD cipher (`Algorithms.macs`).
@@ -1051,6 +1060,15 @@ pub const max_write_payload: usize = write_frame_len - 85;
 /// `cipher`'s state (computing padding, encrypting, appending the MAC as
 /// needed), then flush. Advances the sequence number.
 pub fn writePacket(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, payload: []const u8) TransportError!void {
+    try writePacketUnflushed(w, cipher, entropy, payload);
+    try w.flush();
+}
+
+/// `writePacket` without the flush: the packet sits in `w`'s buffer (or has
+/// already drained, if the buffer filled) until the caller flushes. For a run
+/// of packets the caller sends back to back (channel data): one write
+/// syscall per buffer instead of one per packet.
+pub fn writePacketUnflushed(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, payload: []const u8) TransportError!void {
     // The body's 8 KiB buffer holds the plaintext packet (a password in
     // userauth) and the cipher's per-packet key material: one frame down,
     // its stack zeroed after it.
@@ -1059,6 +1077,10 @@ pub fn writePacket(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, pa
 
 fn writePacketBody(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, payload: []const u8) TransportError!void {
     var buf: [write_frame_len]u8 = undefined;
+    // Checked before the per-cipher `pkt_len` casts below: a caller's payload
+    // of 4 GiB or more would otherwise overflow the `u32` cast (a panic in safe
+    // builds, UB in ReleaseFast) before the frame-size check could refuse it.
+    if (payload.len > buf.len) return error.PacketTooLarge;
     switch (cipher.*) {
         .none => |*st| {
             const block: usize = 8;
@@ -1072,7 +1094,6 @@ fn writePacketBody(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, pa
             @memcpy(buf[5 .. 5 + payload.len], payload);
             entropy.fill(buf[5 + payload.len .. total]);
             try w.writeAll(buf[0..total]);
-            try w.flush();
             try bumpSequence(&st.sequence_number, &st.under_key);
         },
         .chacha20_poly1305 => |*st| {
@@ -1096,7 +1117,6 @@ fn writePacketBody(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, pa
             Poly1305.create(&tag, buf[0 .. 4 + pkt_len], &polykey);
             @memcpy(buf[4 + pkt_len .. 4 + pkt_len + 16], &tag);
             try w.writeAll(buf[0..total]);
-            try w.flush();
             try bumpSequence(&st.sequence_number, &st.under_key);
         },
         .aes_ctr_hmac => |*st| {
@@ -1124,7 +1144,6 @@ fn writePacketBody(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, pa
             }
             @memcpy(buf[total_pt .. total_pt + mlen], mac[0..mlen]);
             try w.writeAll(buf[0 .. total_pt + mlen]);
-            try w.flush();
             try bumpSequence(&st.sequence_number, &st.under_key);
         },
         .aes_gcm => |*st| {
@@ -1151,7 +1170,6 @@ fn writePacketBody(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, pa
             }
             @memcpy(buf[4 + pkt_len .. 4 + pkt_len + 16], &tag);
             try w.writeAll(buf[0..total]);
-            try w.flush();
             st.invocation_counter +%= 1;
             try bumpSequence(&st.sequence_number, &st.under_key);
         },
@@ -1370,6 +1388,9 @@ pub const SessionId = struct {
     len: u8 = 0,
 
     pub fn from(h: []const u8) SessionId {
+        // A caller contract (an exchange hash is at most SHA-512's 64 bytes),
+        // checked in every build mode rather than left to `@intCast`.
+        if (h.len > 64) @panic("ssh: SessionId.from: exchange hash longer than 64 bytes");
         var s = SessionId{ .len = @intCast(h.len) };
         @memcpy(s.bytes[0..h.len], h);
         return s;
@@ -1579,6 +1600,13 @@ fn gateHostKey(
         },
     }
 
+    // A host CERTIFICATE (`certs`): `K_S` is the certificate, the exchange
+    // hash is signed by the certified key under the plain algorithm. Whether
+    // the certificate itself is good (CA, validity, principal) was the
+    // verifier's question above (`certs.CertChecker`).
+    if (certs.algorithmFor(negotiated_host_key_algorithm)) |ca| {
+        return verifyCertHostSignature(policy, ca, key_type, k_s, sig, h);
+    }
     checkHostKeyAlgorithmAgreement(negotiated_host_key_algorithm, key_type, sig) catch |e| {
         if (policy.failure) |out| switch (e) {
             error.HostKeyVerificationFailed => out.* = .algorithm_mismatch,
@@ -1588,6 +1616,39 @@ fn gateHostKey(
         return e;
     };
     verifySignature(key_type, k_s, sig, h) catch |e| {
+        if (policy.failure) |out| switch (e) {
+            error.HostKeyVerificationFailed => out.* = .bad_signature,
+            error.UnsupportedAlgorithm => out.* = .unsupported_algorithm,
+            else => {},
+        };
+        return e;
+    };
+}
+
+/// `gateHostKey` for a negotiated certificate algorithm `ca`: `K_S` must be
+/// a certificate of `ca`'s type, the signature blob must name `ca`'s plain
+/// algorithm, and it must verify under the certified key.
+fn verifyCertHostSignature(
+    policy: HostKeyPolicy,
+    ca: certs.Algorithm,
+    key_type: []const u8,
+    k_s: []const u8,
+    sig: []const u8,
+    h: []const u8,
+) TransportError!void {
+    var sr = SliceReader{ .b = sig };
+    const sig_algo = try sr.string();
+    if (!std.mem.eql(u8, key_type, ca.cert_type) or !std.mem.eql(u8, sig_algo, ca.plain)) {
+        if (policy.failure) |out| out.* = .algorithm_mismatch;
+        return error.HostKeyVerificationFailed;
+    }
+    var cert: certs.Certificate = undefined;
+    cert.parse(k_s) catch {
+        if (policy.failure) |out| out.* = .bad_signature;
+        return error.HostKeyVerificationFailed;
+    };
+    const key = cert.key();
+    verifySignature(key.kind.name(), key.blob, sig, h) catch |e| {
         if (policy.failure) |out| switch (e) {
             error.HostKeyVerificationFailed => out.* = .bad_signature,
             error.UnsupportedAlgorithm => out.* = .unsupported_algorithm,
@@ -3050,6 +3111,9 @@ pub const Transport = struct {
     /// Server: the host keys a re-exchange signs with (the caller's
     /// `ServerConfig.host_keys`, which must outlive the transport).
     server_host_keys: []const srv.HostKey = &.{},
+    /// Server: host certificates offered beside them
+    /// (`ServerConfig.host_certificates`, same lifetime rule).
+    server_host_certificates: []const srv.HostCertificate = &.{},
     in_kex: bool = false,
     pending: std.ArrayList(PendingPacket) = .empty,
     /// Index of the next queued packet (popping from the front without
@@ -3117,9 +3181,23 @@ pub const Transport = struct {
     /// through `write_cipher` — first re-keying if a `rekey_limit_*` has been
     /// reached.
     pub fn sendPacket(t: *Transport, payload: []const u8) TransportError!void {
+        try t.sendPacketUnflushed(payload);
+        try t.flush();
+    }
+
+    /// `sendPacket` leaving the packet in the writer's buffer: for a burst
+    /// of packets, followed by `flush` before the caller waits for the peer.
+    /// A re-exchange started here flushes everything before it (its KEXINIT
+    /// goes out through `writePacket`), so the order on the wire holds.
+    pub fn sendPacketUnflushed(t: *Transport, payload: []const u8) TransportError!void {
         if (t.wantsRekey()) try t.rekey();
-        try writePacket(t.writer, &t.write_cipher, t.entropy, payload);
+        try writePacketUnflushed(t.writer, &t.write_cipher, t.entropy, payload);
         t.noteTraffic(payload.len);
+    }
+
+    /// Push out whatever `sendPacketUnflushed` left in the writer.
+    pub fn flush(t: *Transport) TransportError!void {
+        try t.writer.flush();
     }
 
     /// Receive the next packet for the layers above through `read_cipher`
@@ -3296,12 +3374,23 @@ pub const Transport = struct {
         t.entropy.fill(&cookie);
         const empty: []const []const u8 = &.{};
         var offered_kex: [offered_kex_len][]const u8 = undefined;
-        var hk_buf: [8][]const u8 = undefined;
+        var hk_buf: [16][]const u8 = undefined;
         const host_keys: []const []const u8 = switch (t.role) {
             .client => t.algorithms.host_keys,
             .server => blk: {
-                const n = @min(t.server_host_keys.len, hk_buf.len);
-                for (t.server_host_keys[0..n], hk_buf[0..n]) |*hk, *name| name.* = hk.algorithmName();
+                // Certificates first (OpenSSH's order), then the plain keys.
+                var n: usize = 0;
+                for (t.server_host_certificates) |hc| {
+                    if (n == hk_buf.len) break;
+                    const ca = certs.algorithmForPlain(hc.key.algorithmName()) orelse continue;
+                    hk_buf[n] = ca.name;
+                    n += 1;
+                }
+                for (t.server_host_keys) |*hk| {
+                    if (n == hk_buf.len) break;
+                    hk_buf[n] = hk.algorithmName();
+                    n += 1;
+                }
                 break :blk hk_buf[0..n];
             },
         };
@@ -3347,7 +3436,10 @@ pub const Transport = struct {
             .write => &t.write_cipher,
         };
         const seq: u32 = if (t.strict_kex) 0 else state.sequenceNumber();
-        const next = try buildCipher(name, mac_name, dir, kr, t.session_id.?.slice(), seq);
+        // No session id before the first exchange: a caller installing keys
+        // by hand ahead of it gets an error, not an unwrap of null.
+        const sid = t.session_id orelse return error.KexFailed;
+        const next = try buildCipher(name, mac_name, dir, kr, sid.slice(), seq);
         std.crypto.secureZero(u8, std.mem.asBytes(state));
         state.* = next;
     }
@@ -6788,6 +6880,25 @@ test "Transport.deinit leaves no byte of either cipher state behind" {
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, std.mem.asBytes(&tr.write_cipher), 0x5a));
 }
 
+test "installCipher before the first exchange is KexFailed, the slot untouched (no-panic sweep)" {
+    var tr = Transport.init(undefined, undefined);
+    var kr: KexResult = .{};
+    @memset(&kr.shared_secret, 0x31);
+    try std.testing.expectError(error.KexFailed, tr.installCipher(.read, "aes256-ctr", "hmac-sha2-512", .s2c, &kr));
+    try std.testing.expect(tr.read_cipher == .none);
+}
+
+test "writePacket: a payload larger than the frame is PacketTooLarge before any length cast (no-panic sweep)" {
+    // Larger than `write_frame_len` under every cipher arm: the up-front
+    // check refuses it; nothing is written.
+    var big: [write_frame_len + 1]u8 = @splat(0);
+    var out: [16]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out);
+    var c: CipherState = .{ .none = .{} };
+    try std.testing.expectError(error.PacketTooLarge, writePacket(&w, &c, .os, &big));
+    try std.testing.expectEqual(@as(usize, 0), w.buffered().len);
+}
+
 test "installCipher: the replaced state's key bytes do not survive in the slot" {
     var tr = Transport.init(undefined, undefined);
     var kr: KexResult = .{};
@@ -6898,4 +7009,40 @@ test "STACKPROBE: writePacket (chacha20-poly1305, aes256-gcm) and deriveKeys lea
     tp_probe.k = kr.shared_secret;
     tp_probe.h = kr.exchange_hash[0..32].*;
     _ = try tp_probe.P.run("deriveKeys", tp_probe.derive, .{}, &.{ &tp_probe.k, std.mem.asBytes(&tp_probe.derived) }, .{});
+}
+
+test "verifyCertHostSignature: the cert type and the signature name are checked against the negotiated certificate algorithm" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const ca: srv.HostKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x61)) };
+    const hk: srv.HostKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x62)) };
+    const hb = try hk.publicBlob(gpa);
+    defer gpa.free(hb);
+    const cert = try certs.sign(gpa, try keys.PublicKey.parse(hb), .{ .nonce = "n", .cert_type = .host }, &ca, null);
+    defer gpa.free(cert);
+    const h = "exchange hash H";
+    const sig = try hk.signWithHash(gpa, h, null);
+    defer gpa.free(sig);
+    const alg = certs.algorithmFor("ssh-ed25519-cert-v01@openssh.com").?;
+    const cert_type = "ssh-ed25519-cert-v01@openssh.com";
+    var failure: HostKeyFailure = .bad_signature;
+    const pol: HostKeyPolicy = .{ .verifier = undefined, .failure = &failure };
+    // The good case.
+    try verifyCertHostSignature(pol, alg, cert_type, cert, sig, h);
+    // K_S of another type than the negotiated certificate algorithm.
+    try t.expectError(error.HostKeyVerificationFailed, verifyCertHostSignature(pol, alg, "ssh-ed25519", cert, sig, h));
+    try t.expect(failure == .algorithm_mismatch);
+    // A signature blob naming another algorithm than the certified key's.
+    failure = .bad_signature;
+    var other: [128]u8 = undefined;
+    var ow: std.Io.Writer = .fixed(&other);
+    try messages.writeString(&ow, "ssh-rsa");
+    try messages.writeString(&ow, sig[4 + "ssh-ed25519".len + 4 ..]);
+    try t.expectError(error.HostKeyVerificationFailed, verifyCertHostSignature(pol, alg, cert_type, cert, ow.buffered(), h));
+    try t.expect(failure == .algorithm_mismatch);
+    // A signature by another key under the right name.
+    const bad = try ca.signWithHash(gpa, h, null);
+    defer gpa.free(bad);
+    try t.expectError(error.HostKeyVerificationFailed, verifyCertHostSignature(pol, alg, cert_type, cert, bad, h));
+    try t.expect(failure == .bad_signature);
 }

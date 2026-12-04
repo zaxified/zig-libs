@@ -164,10 +164,18 @@ pub const max_wire_string_len: u32 = 1 << 20; // 1 MiB
 pub const ReadStringError = error{StringTooLarge} ||
     std.mem.Allocator.Error || std.Io.Reader.Error;
 
+/// The `uint32` length field of an RFC 4251 §5 string. A string of 4 GiB or
+/// more cannot be framed at all; that is a caller contract (nothing this
+/// module reads from a peer comes near it: `max_wire_string_len`), checked
+/// in every build mode instead of left to `@intCast` (UB in ReleaseFast).
+fn wireLen(n: usize) u32 {
+    return std.math.cast(u32, n) orelse @panic("ssh: string of 4 GiB or more cannot be framed");
+}
+
 /// Write a length-prefixed byte string: `uint32 len || bytes` (RFC 4251 §5).
 pub fn writeString(w: *std.Io.Writer, data: []const u8) std.Io.Writer.Error!void {
     var hdr: [4]u8 = undefined;
-    std.mem.writeInt(u32, &hdr, @intCast(data.len), .big);
+    std.mem.writeInt(u32, &hdr, wireLen(data.len), .big);
     try w.writeAll(&hdr);
     try w.writeAll(data);
 }
@@ -201,7 +209,7 @@ pub fn writeMpint(w: *std.Io.Writer, magnitude_be: []const u8) std.Io.Writer.Err
     }
     if (m[0] & 0x80 != 0) {
         var hdr: [4]u8 = undefined;
-        std.mem.writeInt(u32, &hdr, @intCast(m.len + 1), .big);
+        std.mem.writeInt(u32, &hdr, wireLen(m.len + 1), .big);
         try w.writeAll(&hdr);
         try w.writeAll(&.{0x00});
         try w.writeAll(m);
@@ -257,7 +265,7 @@ pub fn writeNameList(w: *std.Io.Writer, names: []const []const u8) std.Io.Writer
         if (i != 0) total += 1;
     }
     var hdr: [4]u8 = undefined;
-    std.mem.writeInt(u32, &hdr, @intCast(total), .big);
+    std.mem.writeInt(u32, &hdr, wireLen(total), .big);
     try w.writeAll(&hdr);
     for (names, 0..) |n, i| {
         if (i != 0) try w.writeAll(",");

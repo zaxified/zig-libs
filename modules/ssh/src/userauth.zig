@@ -77,6 +77,8 @@ const transport = @import("transport.zig");
 const messages = @import("messages.zig");
 const burn = @import("burn.zig");
 const server_mod = @import("server.zig");
+const certs = @import("certs.zig");
+const keys_mod = @import("keys.zig");
 const netaddr = @import("netaddr");
 /// Test-only (`build.zig`'s `test_deps`, never `deps`): the fuzz corpus seed
 /// helpers, in the format `std.testing.Smith` actually reads.
@@ -104,10 +106,12 @@ pub const max_service_len = 64;
 pub const max_password_len = 1024;
 /// A `hostbased` client host name (§9: an FQDN; DNS caps one at 253).
 pub const max_host_len = 255;
-/// 4 KiB comfortably holds any key blob this module can verify (an rsa-4096
-/// blob is ~535 bytes) while keeping the SSH_MSG_USERAUTH_PK_OK echo of it
-/// inside one binary packet.
-pub const max_key_blob_len = 4 * 1024;
+/// 7 KiB holds any plain key blob this module can verify (an rsa-4096 blob is
+/// ~535 bytes, `ssh-mldsa44-ed25519` 1371) and an OpenSSH certificate of one
+/// (a hybrid key certified by a hybrid CA is about 5.4 KiB), while keeping
+/// the SSH_MSG_USERAUTH_PK_OK echo of it inside one `transport.writePacket`
+/// frame (`transport.max_write_payload`). Was 4 KiB before certificates.
+pub const max_key_blob_len = 7 * 1024;
 pub const max_signature_len = 4 * 1024;
 /// The longest banner a client accepts (SSH_MSG_USERAUTH_BANNER, §5.4).
 pub const max_banner_len = 8 * 1024;
@@ -442,7 +446,86 @@ fn publickeyOne(
     const algorithm = key.algorithmNameFor(rsa_hash);
     const blob = try key.publicBlob(gpa);
     defer gpa.free(blob);
+    var local: LocalKeySign = .{ .key = key, .rsa_hash = rsa_hash };
+    return publickeyOffer(t, gpa, scratch, user, blob, algorithm, algorithm, local.signer(blob), service, banner, probe_first, session_id);
+}
 
+/// Signs for `publickeyOne` with an `AuthKey` under the hash it chose.
+const LocalKeySign = struct {
+    key: *const AuthKey,
+    rsa_hash: ?AuthKey.RsaHash,
+
+    fn signer(self: *LocalKeySign, blob: []const u8) Signer {
+        return .{ .ctx = self, .public_blob = blob, .signFn = sign };
+    }
+
+    fn sign(ctx: *anyopaque, gpa: std.mem.Allocator, _: []const u8, data: []const u8) SignerError![]u8 {
+        const self: *LocalKeySign = @ptrCast(@alignCast(ctx));
+        return self.key.signWithHash(gpa, data, self.rsa_hash);
+    }
+};
+
+/// One `Signer` through RFC 4252 §7, the algorithm chosen from its blob's
+/// type and the server's `server-sig-algs` (`signerAlgorithms`).
+fn signerOne(
+    t: *transport.Transport,
+    gpa: std.mem.Allocator,
+    scratch: []u8,
+    user: []const u8,
+    signer: Signer,
+    service: []const u8,
+    banner: ?BannerHandler,
+    probe_first: bool,
+    session_id: []const u8,
+) UserauthError!StepResult {
+    const algs = signerAlgorithms(signer.public_blob, t.server_sig_algs) orelse return .{ .outcome = .failure };
+    return publickeyOffer(t, gpa, scratch, user, signer.public_blob, algs.request, algs.sign, signer, service, banner, probe_first, session_id);
+}
+
+const SignerAlgorithms = struct {
+    /// Named in the request (a certificate algorithm for a certificate).
+    request: []const u8,
+    /// Handed to `Signer.signFn`: the plain signature algorithm.
+    sign: []const u8,
+};
+
+/// The algorithms a `Signer` offering `blob` uses: its key type's one
+/// signature algorithm, for `ssh-rsa` the strongest rsa-sha2 the server's
+/// `server-sig-algs` lists (`rsa-sha2-512` when the server sent none — no
+/// `Signer` is pinned to a hash, and SHA-1 `ssh-rsa` is never used); for a
+/// certificate the same, under its certificate name. Null for a blob type
+/// this module cannot name.
+fn signerAlgorithms(blob: []const u8, server_sig_algs: ?transport.ServerSigAlgs) ?SignerAlgorithms {
+    var c = Cursor{ .b = blob };
+    const type_name = c.string() catch return null;
+    const kind = certs.kindOfCertType(type_name) orelse keys_mod.KeyType.fromName(type_name) orelse return null;
+    const plain: []const u8 = switch (kind) {
+        .rsa => if (server_sig_algs) |a| a.pick(&.{ "rsa-sha2-512", "rsa-sha2-256" }) orelse "rsa-sha2-512" else "rsa-sha2-512",
+        else => kind.name(),
+    };
+    if (certs.isCertType(type_name)) {
+        const ca = certs.algorithmForPlain(plain) orelse return null;
+        return .{ .request = ca.name, .sign = ca.plain };
+    }
+    return .{ .request = plain, .sign = plain };
+}
+
+/// The §7 dialogue for one offered blob: the optional signature-less query,
+/// then the request signed by `signer` under `sign_algorithm`.
+fn publickeyOffer(
+    t: *transport.Transport,
+    gpa: std.mem.Allocator,
+    scratch: []u8,
+    user: []const u8,
+    blob: []const u8,
+    algorithm: []const u8,
+    sign_algorithm: []const u8,
+    signer: Signer,
+    service: []const u8,
+    banner: ?BannerHandler,
+    probe_first: bool,
+    session_id: []const u8,
+) UserauthError!StepResult {
     if (probe_first) {
         try sendPublickeyRequest(t, gpa, user, service, algorithm, blob, null);
         switch (try awaitAuthReply(t, scratch, banner)) {
@@ -462,7 +545,11 @@ fn publickeyOne(
     defer gpa.free(to_sign);
     var bw: std.Io.Writer = .fixed(to_sign);
     try signedBlob(&bw, session_id, user, service, algorithm, blob);
-    const signature = try key.signWithHash(gpa, bw.buffered(), rsa_hash);
+    const signature = signer.signFn(signer.ctx, gpa, sign_algorithm, bw.buffered()) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // An agent that refuses or fails: this key is out, the next is tried.
+        error.SignFailed => return .{ .outcome = .failure },
+    };
     defer gpa.free(signature);
 
     try sendPublickeyRequest(t, gpa, user, service, algorithm, blob, signature);
@@ -483,7 +570,7 @@ fn pkOkNamesKey(body: []const u8, blob: []const u8) bool {
     const echoed = c.string() catch return false;
     if (!std.mem.eql(u8, echoed, blob)) return false;
     // A bare key type (`ssh-rsa`) names itself.
-    const want = transport.keyBlobTypeFor(algorithm) orelse algorithm;
+    const want = if (certs.algorithmFor(algorithm)) |ca| ca.cert_type else transport.keyBlobTypeFor(algorithm) orelse algorithm;
     var bc = Cursor{ .b = blob };
     const blob_type = bc.string() catch return false;
     return std.mem.eql(u8, want, blob_type);
@@ -773,6 +860,12 @@ pub const ClientMethod = union(enum) {
     password: []const u8,
     /// §8 with a secret fetched when needed (Go `PasswordCallback`).
     password_prompt: PasswordPrompt,
+    /// §7 through `Signer`s, in order (Go `PublicKeys(signers...)`): local
+    /// keys with their certificates (`KeySigner`), ssh-agent identities.
+    /// The same method as `publickey` on the wire, so a list holding both
+    /// variants tries only the first that runs; put every credential of a
+    /// login into one of them.
+    signers: []const Signer,
     /// RFC 4256 (Go `KeyboardInteractive`).
     keyboard_interactive: KbdResponder,
     /// RFC 4252 §9 (OpenSSH `HostbasedAuthentication`): `key` is the client
@@ -805,7 +898,7 @@ pub const ClientMethod = union(enum) {
     // secret-api-ok: a switch over the method tag, no secret is read.
     pub fn method(self: ClientMethod) AuthMethod {
         return switch (self) {
-            .publickey => .publickey,
+            .publickey, .signers => .publickey,
             .password, .password_prompt => .password,
             .keyboard_interactive => .keyboard_interactive,
             .hostbased => .hostbased,
@@ -814,6 +907,79 @@ pub const ClientMethod = union(enum) {
                 else => r.method.method(),
             },
         };
+    }
+};
+
+pub const SignerError = std.mem.Allocator.Error || error{
+    /// The signer could not or would not sign (an agent's
+    /// SSH_AGENT_FAILURE, a locked agent, an algorithm the key cannot sign
+    /// with). The key is skipped; the next one is tried.
+    SignFailed,
+};
+
+/// A `publickey` credential this module does not hold (Go `Signer`): a local
+/// key with or without its OpenSSH certificate (`KeySigner`), an ssh-agent
+/// identity (`agent.AgentSigner`), anything with a public blob and a way to
+/// sign. `ClientMethod.signers` tries a list of them in order.
+pub const Signer = struct {
+    ctx: *anyopaque,
+    /// What is offered: a plain key blob, or an OpenSSH certificate blob
+    /// (`certs`). Borrowed for the call it is handed to.
+    public_blob: []const u8,
+    /// Sign `data` with the plain signature `algorithm` (`ssh-ed25519`,
+    /// `rsa-sha2-512`, …; for a certificate its certified key's), returning
+    /// the SSH signature blob `string algorithm || string signature`,
+    /// allocated with `gpa`.
+    signFn: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, algorithm: []const u8, data: []const u8) SignerError![]u8,
+};
+
+/// A local `AuthKey` offered as a `Signer`, with or without its OpenSSH
+/// certificate (Go `NewCertSigner`). Holds the key's plain blob; the key and
+/// the certificate are borrowed and must outlive it.
+pub const KeySigner = struct {
+    key: *const AuthKey,
+    certificate: ?[]const u8,
+    plain: [keys_mod.max_blob_len]u8 = undefined,
+    plain_len: usize = 0,
+
+    pub const InitError = std.mem.Allocator.Error || error{
+        /// The certificate does not parse, or certifies another key.
+        CertificateMismatch,
+    };
+
+    /// `certificate` null offers the plain key. A certificate must certify
+    /// `key` (its key field equals `key`'s public blob).
+    pub fn init(gpa: std.mem.Allocator, key: *const AuthKey, certificate: ?[]const u8) InitError!KeySigner {
+        const blob = try key.publicBlob(gpa);
+        defer gpa.free(blob);
+        var ks: KeySigner = .{ .key = key, .certificate = certificate };
+        if (blob.len > ks.plain.len) return error.CertificateMismatch;
+        @memcpy(ks.plain[0..blob.len], blob);
+        ks.plain_len = blob.len;
+        if (certificate) |cb| {
+            var cert: certs.Certificate = undefined;
+            cert.parse(cb) catch return error.CertificateMismatch;
+            if (!std.mem.eql(u8, cert.key().blob, blob)) return error.CertificateMismatch;
+        }
+        return ks;
+    }
+
+    pub fn signer(self: *KeySigner) Signer {
+        return .{ .ctx = self, .public_blob = self.certificate orelse self.plain[0..self.plain_len], .signFn = sign };
+    }
+
+    fn sign(ctx: *anyopaque, gpa: std.mem.Allocator, algorithm: []const u8, data: []const u8) SignerError![]u8 {
+        const self: *KeySigner = @ptrCast(@alignCast(ctx));
+        // The algorithm must be one of this key's own (an rsa key picks its
+        // hash from it).
+        const blob_type = transport.keyBlobTypeFor(algorithm) orelse return error.SignFailed;
+        var c = Cursor{ .b = self.plain[0..self.plain_len] };
+        const own = c.string() catch return error.SignFailed;
+        if (!std.mem.eql(u8, own, blob_type)) return error.SignFailed;
+        const rsa_hash: ?AuthKey.RsaHash = if (std.mem.eql(u8, algorithm, "rsa-sha2-512"))
+            .sha2_512
+        else if (std.mem.eql(u8, algorithm, "rsa-sha2-256")) .sha2_256 else null;
+        return self.key.signWithHash(gpa, data, rsa_hash);
     }
 };
 
@@ -959,6 +1125,16 @@ fn runMethod(
                 if (r.outcome != .failure) return .{ .outcome = r.outcome, .allowed = allowed };
                 // RFC 4252 §7 / Go: a server that no longer lists publickey
                 // is not offered another key.
+                if (allowed) |a| if (!a.contains(.publickey)) break;
+            }
+            return .{ .outcome = .failure, .allowed = allowed };
+        },
+        .signers => |list| {
+            var allowed: ?MethodSet = null;
+            for (list) |sg| {
+                const r = try signerOne(t, gpa, scratch, user, sg, connection_service, opts.banner, opts.probe_first, session_id);
+                if (r.allowed) |a| allowed = a;
+                if (r.outcome != .failure) return .{ .outcome = r.outcome, .allowed = allowed };
                 if (allowed) |a| if (!a.contains(.publickey)) break;
             }
             return .{ .outcome = .failure, .allowed = allowed };
@@ -2064,7 +2240,12 @@ fn servePublickey(
     // of the type that algorithm implies (RFC 8332 §3 for the rsa-sha2-*
     // name/`ssh-rsa` blob-type split). Rejecting a mismatch here stops an
     // "announce ed25519, present an RSA blob" style confusion at the door.
-    const want_blob_type = transport.keyBlobTypeFor(algorithm) orelse
+    // An OpenSSH certificate (`certs`): the blob is the certificate, its
+    // type the certificate type; the signature is the certified key's, under
+    // the plain algorithm. Whether the certificate is any good is the
+    // callback's question (`certs.CertChecker.publickeyCallback`).
+    const cert_alg = certs.algorithmFor(algorithm);
+    const want_blob_type = if (cert_alg) |ca| ca.cert_type else transport.keyBlobTypeFor(algorithm) orelse
         return .{ .rejected = .unsupported_algorithm };
     var kc = Cursor{ .b = key_blob };
     const blob_type = kc.string() catch return .{ .rejected = .algorithm_mismatch };
@@ -2111,9 +2292,16 @@ fn servePublickey(
     // through: it either fails to verify or is an unsupported algorithm.
     var sc = Cursor{ .b = signature };
     const sig_algorithm = sc.string() catch return .{ .rejected = .bad_signature };
-    if (!std.mem.eql(u8, sig_algorithm, algorithm)) return .{ .rejected = .algorithm_mismatch };
+    const want_sig_algorithm = if (cert_alg) |ca| ca.plain else algorithm;
+    if (!std.mem.eql(u8, sig_algorithm, want_sig_algorithm)) return .{ .rejected = .algorithm_mismatch };
 
-    transport.verifySignature(blob_type, key_blob, signature, bw.buffered()) catch |e| switch (e) {
+    var cert: certs.Certificate = undefined;
+    const verify_type, const verify_blob = if (cert_alg != null) blk: {
+        cert.parse(key_blob) catch return .{ .rejected = .bad_signature };
+        const k = cert.key();
+        break :blk .{ k.kind.name(), k.blob };
+    } else .{ blob_type, key_blob };
+    transport.verifySignature(verify_type, verify_blob, signature, bw.buffered()) catch |e| switch (e) {
         error.HostKeyVerificationFailed, error.ProtocolError => return .{ .rejected = .bad_signature },
         error.UnsupportedAlgorithm => return .{ .rejected = .unsupported_algorithm },
         else => return e,
@@ -2999,7 +3187,9 @@ test "delivered DoS-limit defaults are pinned to their documented values" {
     try t.expectEqual(@as(usize, 255), max_user_len);
     try t.expectEqual(@as(usize, 64), max_service_len);
     try t.expectEqual(@as(usize, 1024), max_password_len);
-    try t.expectEqual(@as(usize, 4 * 1024), max_key_blob_len);
+    try t.expectEqual(@as(usize, 7 * 1024), max_key_blob_len);
+    // The PK_OK echo of the largest blob (longest algorithm name) fits one frame.
+    try t.expect(1 + 4 + "ecdsa-sha2-nistp521-cert-v01@openssh.com".len + 4 + max_key_blob_len <= transport.max_write_payload);
     try t.expectEqual(@as(usize, 4 * 1024), max_signature_len);
     try t.expectEqual(@as(usize, 8 * 1024), max_banner_len);
     try t.expectEqual(@as(usize, 8098), max_sent_banner_len);
@@ -6032,4 +6222,63 @@ test "mutation 2026-11-27: sourceAddressAllowed — a mapped entry matches an IP
     // Go compares the 96-bit network with an IPv4 peer through To4: a /0 over IPv4.
     try t.expect(sourceAddressAllowed(sourceAddressPerms("::ffff:0.0.0.0/96", &o), testAddr("203.0.113.9")));
     try t.expect(!sourceAddressAllowed(sourceAddressPerms("::ffff:0.0.0.0/96", &o), testAddr("2001:db8::1")));
+}
+
+test "KeySigner: a certificate for another key is refused, a foreign algorithm is SignFailed, rsa signs the hash asked for" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const ca: AuthKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x41)) };
+    const key: AuthKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x42)) };
+    const other: AuthKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x43)) };
+    const ob = try other.publicBlob(gpa);
+    defer gpa.free(ob);
+    const other_cert = try certs.sign(gpa, try keys_mod.PublicKey.parse(ob), .{ .nonce = "n", .cert_type = .user }, &ca, null);
+    defer gpa.free(other_cert);
+    try t.expectError(error.CertificateMismatch, KeySigner.init(gpa, &key, other_cert));
+    try t.expectError(error.CertificateMismatch, KeySigner.init(gpa, &key, "not a certificate"));
+
+    var ks = try KeySigner.init(gpa, &key, null);
+    const s = ks.signer();
+    try t.expectError(error.SignFailed, s.signFn(s.ctx, gpa, "ecdsa-sha2-nistp256", "data"));
+    try t.expectError(error.SignFailed, s.signFn(s.ctx, gpa, "no-such-algorithm", "data"));
+    const ok = try s.signFn(s.ctx, gpa, "ssh-ed25519", "data");
+    defer gpa.free(ok);
+    try (try keys_mod.PublicKey.parse(s.public_blob)).verify(ok, "data");
+
+    // An rsa key pinned to rsa-sha2-256 still signs rsa-sha2-512 when asked.
+    var rk: AuthKey = undefined;
+    try AuthKey.fromOpenSSH(&rk, @import("hostkey_vectors.zig").rsa_key, null);
+    var rks = try KeySigner.init(gpa, &rk, null);
+    const rs = rks.signer();
+    for ([_][]const u8{ "rsa-sha2-512", "rsa-sha2-256" }) |alg| {
+        const sig = try rs.signFn(rs.ctx, gpa, alg, "data");
+        defer gpa.free(sig);
+        var c = Cursor{ .b = sig };
+        try t.expectEqualStrings(alg, try c.string());
+        try (try keys_mod.PublicKey.parse(rs.public_blob)).verify(sig, "data");
+    }
+}
+
+test "signerAlgorithms: rsa takes rsa-sha2-512 over -256 when server-sig-algs lists both, -256 when only it, a certificate its cert name" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var rk: AuthKey = undefined;
+    try AuthKey.fromOpenSSH(&rk, @import("hostkey_vectors.zig").rsa_key, null);
+    const blob = try rk.publicBlob(gpa);
+    defer gpa.free(blob);
+    var both: transport.ServerSigAlgs = .{};
+    var only256: transport.ServerSigAlgs = .{};
+    for (transport.public_key_algorithms, 0..) |name, i| {
+        both.accepted[i] = std.mem.eql(u8, name, "rsa-sha2-256") or std.mem.eql(u8, name, "rsa-sha2-512");
+        only256.accepted[i] = std.mem.eql(u8, name, "rsa-sha2-256");
+    }
+    try t.expectEqualStrings("rsa-sha2-512", signerAlgorithms(blob, both).?.request);
+    try t.expectEqualStrings("rsa-sha2-256", signerAlgorithms(blob, only256).?.request);
+    try t.expectEqualStrings("rsa-sha2-512", signerAlgorithms(blob, null).?.request);
+    const ca: AuthKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x44)) };
+    const cert = try certs.sign(gpa, try keys_mod.PublicKey.parse(blob), .{ .nonce = "n", .cert_type = .user }, &ca, null);
+    defer gpa.free(cert);
+    const a = signerAlgorithms(cert, both).?;
+    try t.expectEqualStrings("rsa-sha2-512-cert-v01@openssh.com", a.request);
+    try t.expectEqualStrings("rsa-sha2-512", a.sign);
 }

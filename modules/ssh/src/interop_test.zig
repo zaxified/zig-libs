@@ -289,6 +289,12 @@ pub const SshClientOptions = struct {
     /// The client's `-o` authentication options instead of the defaults
     /// (publickey only, or keyboard-interactive only with `askpass_script`).
     auth_options: ?[]const u8 = null,
+    /// OpenSSH certificates both ways: `ssh-keygen` makes a CA, certifies the
+    /// client key for principal `alice` (with `force-command=cert-forced`),
+    /// and our server presents a host certificate `certs.sign` made under the
+    /// same CA; `ssh` checks it against a `@cert-authority` known_hosts line
+    /// with `StrictHostKeyChecking=yes`. The CA blob is `ca_blob[0..ca_len]`.
+    cert: bool = false,
 };
 
 /// A real `ssh` dialling our server; `start` returns after OUR server
@@ -310,6 +316,14 @@ pub const SshClient = struct {
     host_keys: [1]server.HostKey,
     authorized_blob: [1024]u8 = undefined,
     authorized_len: usize = 0,
+    host_cert: ?[]u8 = null,
+    host_certs: [1]server.HostCertificate = undefined,
+    ca_blob: [128]u8 = undefined,
+    ca_len: usize = 0,
+
+    fn hostCertificates(self: *SshClient) []const server.HostCertificate {
+        return if (self.host_cert != null) &self.host_certs else &.{};
+    }
 
     pub fn start(gpa: std.mem.Allocator, io: std.Io, opts: SshClientOptions) !*SshClient {
         const cwd = std.Io.Dir.cwd();
@@ -344,6 +358,56 @@ pub const SshClient = struct {
         var listener = try listenLoopback(io, &port);
         errdefer listener.deinit(io);
 
+        var host_cert: ?[]u8 = null;
+        errdefer if (host_cert) |hc| gpa.free(hc);
+        var ca_blob: [128]u8 = undefined;
+        var ca_len: usize = 0;
+        var cert_opts_buf: [1024]u8 = undefined;
+        const known_hosts_opts: []const u8 = if (opts.cert) blk: {
+            const ca_path = try gpa.print("{s}/ca", .{dir_path});
+            defer gpa.free(ca_path);
+            try keygen(io, "ed25519", ca_path);
+            const ck_pub = try gpa.print("{s}.pub", .{ck_path});
+            defer gpa.free(ck_pub);
+            try certSign(io, ca_path, ck_pub, false, "alice", &.{ "-O", "force-command=cert-forced" });
+            const ca_pub_path = try gpa.print("{s}.pub", .{ca_path});
+            defer gpa.free(ca_pub_path);
+            const ca_pub = cwd.readFileAlloc(io, ca_pub_path, gpa, .limited(4096)) catch return error.SkipZigTest;
+            defer gpa.free(ca_pub);
+            {
+                const b = try readPubBlob(gpa, io, ca_pub_path);
+                defer gpa.free(b);
+                if (b.len > ca_blob.len) return error.SkipZigTest;
+                @memcpy(ca_blob[0..b.len], b);
+                ca_len = b.len;
+            }
+            var ca_key: server.HostKey = undefined;
+            {
+                const text = cwd.readFileAlloc(io, ca_path, gpa, .limited(16384)) catch return error.SkipZigTest;
+                defer gpa.free(text);
+                try server.HostKey.fromOpenSSH(&ca_key, text, null);
+            }
+            const our_host = testHostKey(0x44);
+            const hb = try our_host.publicBlob(gpa);
+            defer gpa.free(hb);
+            host_cert = try certs.sign(gpa, try ssh_keys.PublicKey.parse(hb), .{
+                .nonce = "interop-host-cert-nonce",
+                .serial = 7,
+                .cert_type = .host,
+                .key_id = "zig-ssh host",
+                .principals = &.{"127.0.0.1"},
+            }, &ca_key, null);
+            const kh_path = try gpa.print("{s}/known_hosts", .{dir_path});
+            defer gpa.free(kh_path);
+            // A non-default port: ssh looks the CA up under `[host]:port`
+            // and checks the certificate's principal against the bare host.
+            const line = try gpa.print("@cert-authority [127.0.0.1]:{d} {s}", .{ port, ca_pub });
+            defer gpa.free(line);
+            writeFile(io, kh_path, line) catch return error.SkipZigTest;
+            break :blk try std.mem.print(&cert_opts_buf, " -o StrictHostKeyChecking=yes -o UserKnownHostsFile={s}" ++
+                " -o GlobalKnownHostsFile=/dev/null -o CertificateFile={s}-cert.pub", .{ kh_path, ck_path });
+        } else " -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null";
+
         const out_path = try gpa.print("{s}/out", .{dir_path});
         errdefer gpa.free(out_path);
         var auth_buf: [512]u8 = undefined;
@@ -363,8 +427,7 @@ pub const SshClient = struct {
         else
             "-o PreferredAuthentications=publickey -o BatchMode=yes";
         const ssh_cmd = try gpa.print("{s} /usr/bin/ssh -p {d} -F /dev/null -i {s} -o IdentitiesOnly=yes" ++
-            " -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null" ++
-            " {s} -o ConnectTimeout=10 {s}", .{ auth_opts, port, ck_path, methods, opts.ssh_args });
+            "{s} {s} -o ConnectTimeout=10 {s}", .{ auth_opts, port, ck_path, known_hosts_opts, methods, opts.ssh_args });
         defer gpa.free(ssh_cmd);
         const cmdline = if (opts.script) |script|
             try gpa.print("SSH='{s}'; H=alice@127.0.0.1; OUT={s}; exec 2>{s}.err; {s}", .{ ssh_cmd, out_path, out_path, script })
@@ -392,15 +455,19 @@ pub const SshClient = struct {
             .stream = stream,
             .host_keys = .{testHostKey(0x44)},
             .authorized_len = blob_len,
+            .host_cert = host_cert,
+            .ca_blob = ca_blob,
+            .ca_len = ca_len,
         };
         @memcpy(self.authorized_blob[0..blob_len], blob[0..blob_len]);
+        if (host_cert) |hc| self.host_certs = .{.{ .key = &self.host_keys[0], .certificate = hc }};
         errdefer {
             self.stream.close(io);
             gpa.destroy(self);
         }
         self.sr = self.stream.reader(io, &self.rbuf);
         self.sw = self.stream.writer(io, &self.wbuf);
-        self.t = try server.accept(&self.sr.interface, &self.sw.interface, gpa, .{ .host_keys = &self.host_keys });
+        self.t = try server.accept(&self.sr.interface, &self.sw.interface, gpa, .{ .host_keys = &self.host_keys, .host_certificates = self.hostCertificates() });
         return self;
     }
 
@@ -414,7 +481,7 @@ pub const SshClient = struct {
         self.stream_open = true;
         self.sr = self.stream.reader(self.io, &self.rbuf);
         self.sw = self.stream.writer(self.io, &self.wbuf);
-        self.t = try server.accept(&self.sr.interface, &self.sw.interface, self.gpa, .{ .host_keys = &self.host_keys });
+        self.t = try server.accept(&self.sr.interface, &self.sw.interface, self.gpa, .{ .host_keys = &self.host_keys, .host_certificates = self.hostCertificates() });
     }
 
     fn checkKey(ctx: *anyopaque, user: []const u8, algorithm: []const u8, key_blob: []const u8) bool {
@@ -457,6 +524,7 @@ pub const SshClient = struct {
         self.child.kill(io);
         self.listener.deinit(io);
         std.Io.Dir.cwd().deleteTree(io, self.dir_path) catch {};
+        if (self.host_cert) |hc| gpa.free(hc);
         gpa.free(self.out_path);
         gpa.free(self.dir_path);
         gpa.destroy(self);
@@ -605,16 +673,19 @@ test "live: sshd re-keys every 32 KiB (RekeyLimit) while we read 300 KB — our 
     try std.testing.expect(fx.t.kex_count >= 5);
 }
 
-test "live: our client re-keys every 16 KiB while sending 200 KB to sshd — sshd follows" {
+test "live: our client re-keys every 8 KiB while sending 200 KB to sshd — sshd follows" {
     // Now WE start each re-exchange (`rekey_limit_bytes`), from inside
     // `sendPacket`, while sshd may still be sending (window adjusts); those
-    // packets must be queued and delivered after the exchange.
+    // packets must be queued and delivered after the exchange. The data
+    // packets carry `max_send_chunk` (about 8 KiB) each, so a limit of 8 KiB
+    // re-keys every second packet: a dozen exchanges over the 200 KB, with
+    // unflushed data packets ahead of each KEXINIT.
     const gpa = std.testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
     var fx = try Sshd.start(gpa, threaded.io(), .{});
     defer fx.deinit();
-    fx.t.rekey_limit_bytes = 16 * 1024;
+    fx.t.rekey_limit_bytes = 8 * 1024;
     const input = try gpa.alloc(u8, 200_000);
     defer gpa.free(input);
     for (input, 0..) |*b, i| b.* = @intCast('a' + i % 26);
@@ -1837,4 +1908,679 @@ test "loopback: a hybrid host key is negotiated and verified, a hybrid user key 
     const refused = try hybridLoopback(&.{hybrid_host}, &stranger, blob);
     try t.expect(refused.client_err != null);
     try t.expect(std.meta.isError(refused.server));
+}
+
+// ── OpenSSH certificates: our client <-> our server ────────────────────────
+
+const certs = @import("certs.zig");
+const ssh_keys = @import("keys.zig");
+
+const CertClock = struct {
+    fn now(_: *anyopaque) i64 {
+        return 1_800_000_000; // 2027-01-15
+    }
+};
+
+const TrustOne = struct {
+    ca: []const u8,
+    host_asked: bool = false,
+
+    fn user(ctx: *anyopaque, ca: ssh_keys.PublicKey) bool {
+        const self: *TrustOne = @ptrCast(@alignCast(ctx));
+        return std.mem.eql(u8, ca.blob, self.ca);
+    }
+    fn host(ctx: *anyopaque, ca: ssh_keys.PublicKey, h: []const u8, _: u16) bool {
+        const self: *TrustOne = @ptrCast(@alignCast(ctx));
+        self.host_asked = true;
+        return std.mem.eql(u8, h, "127.0.0.1") and std.mem.eql(u8, ca.blob, self.ca);
+    }
+};
+
+const CertLoopback = struct {
+    port: u16,
+    ca_blob: []const u8,
+    user_key: *const server.HostKey,
+    user_cert: []const u8,
+    negotiated: [64]u8 = undefined,
+    negotiated_len: usize = 0,
+    host_check: ?certs.CheckError = null,
+    err: ?anyerror = null,
+
+    fn run(self: *CertLoopback, io: std.Io) void {
+        self.client(io) catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn client(self: *CertLoopback, io: std.Io) !void {
+        const gpa = std.testing.allocator;
+        const addr = try std.Io.net.IpAddress.parse("127.0.0.1", self.port);
+        const stream = try addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var rbuf: [32 * 1024]u8 = undefined;
+        var wbuf: [32 * 1024]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var sw = stream.writer(io, &wbuf);
+        var trust: TrustOne = .{ .ca = self.ca_blob };
+        var checker: certs.CertChecker = .{
+            .clock = .{ .nowFn = CertClock.now },
+            .is_host_authority = .{ .ctx = &trust, .checkFn = TrustOne.host },
+        };
+        var t = transport.Transport.init(&sr.interface, &sw.interface);
+        defer t.deinit();
+        t.algorithms.host_keys = &(certs.algorithm_names ++ transport.server_host_key_algorithms);
+        t.clientHandshake(gpa, .{ .verifier = checker.hostKeyVerifier(), .host = "127.0.0.1" }) catch |e| {
+            self.host_check = checker.last_error;
+            return e;
+        };
+        const n = t.negotiated.?.host_key;
+        self.negotiated_len = @min(n.len, self.negotiated.len);
+        @memcpy(self.negotiated[0..self.negotiated_len], n[0..self.negotiated_len]);
+        var ks = try userauth.KeySigner.init(gpa, self.user_key, self.user_cert);
+        const signers = [_]userauth.Signer{ks.signer()};
+        try userauth.authenticateWith(&t, gpa, "alice", &.{.{ .signers = &signers }}, .{});
+    }
+};
+
+fn certLoopback(
+    host_key: *const server.HostKey,
+    host_cert: []const u8,
+    ca_blob: []const u8,
+    user_key: *const server.HostKey,
+    user_cert: []const u8,
+) !struct { client: CertLoopback, server: anyerror!userauth.AuthResult, why: ?certs.CheckError, crit: [64]u8, crit_len: usize } {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var port: u16 = 0;
+    var listener = try listenLoopback(io, &port);
+    defer listener.deinit(io);
+    var c: CertLoopback = .{ .port = port, .ca_blob = ca_blob, .user_key = user_key, .user_cert = user_cert };
+    const th = try std.Thread.spawn(.{}, CertLoopback.run, .{ &c, io });
+    var joined = false;
+    defer if (!joined) th.join();
+    const stream = try acceptBounded(io, &listener, 30_000);
+    var rbuf: [32 * 1024]u8 = undefined;
+    var wbuf: [32 * 1024]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+    const host_keys: []const server.HostKey = host_key[0..1];
+    const hcs = [_]server.HostCertificate{.{ .key = &host_keys[0], .certificate = host_cert }};
+    var trust: TrustOne = .{ .ca = ca_blob };
+    var checker: certs.CertChecker = .{
+        .clock = .{ .nowFn = CertClock.now },
+        .is_user_authority = .{ .ctx = &trust, .checkFn = TrustOne.user },
+        .supported_critical_options = &.{"force-command"},
+    };
+    var t = server.accept(&sr.interface, &sw.interface, gpa, .{ .host_keys = host_keys, .host_certificates = &hcs }) catch |e| {
+        stream.close(io);
+        th.join();
+        joined = true;
+        return .{ .client = c, .server = e, .why = null, .crit = undefined, .crit_len = 0 };
+    };
+    const r = userauth.serveUserauth(&t, gpa, .{ .callbacks = .{ .publickey = checker.publickeyCallback() } });
+    var crit: [64]u8 = undefined;
+    var crit_len: usize = 0;
+    if (r) |res| {
+        if (res.permissions.criticalOption("force-command")) |v| {
+            crit_len = @min(v.len, crit.len);
+            @memcpy(crit[0..crit_len], v[0..crit_len]);
+        }
+    } else |_| {}
+    t.deinit();
+    stream.close(io);
+    th.join();
+    joined = true;
+    return .{ .client = c, .server = r, .why = checker.last_error, .crit = crit, .crit_len = crit_len };
+}
+
+test "loopback: a host certificate is negotiated and checked, a user certificate authenticates with its grant" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const ca = testHostKey(0x70);
+    const ca_blob = try ca.publicBlob(gpa);
+    defer gpa.free(ca_blob);
+    const host = [_]server.HostKey{testHostKey(0x71)};
+    const hb = try host[0].publicBlob(gpa);
+    defer gpa.free(hb);
+    const user = testHostKey(0x72);
+    const ub = try user.publicBlob(gpa);
+    defer gpa.free(ub);
+    const host_cert = try certs.sign(gpa, try ssh_keys.PublicKey.parse(hb), .{ .nonce = "host-nonce", .cert_type = .host, .principals = &.{"127.0.0.1"} }, &ca, null);
+    defer gpa.free(host_cert);
+    const user_cert = try certs.sign(gpa, try ssh_keys.PublicKey.parse(ub), .{
+        .nonce = "user-nonce",
+        .cert_type = .user,
+        .principals = &.{"alice"},
+        .critical_options = &.{.{ .name = "force-command", .value = "uptime" }},
+    }, &ca, null);
+    defer gpa.free(user_cert);
+
+    const r = try certLoopback(&host[0], host_cert, ca_blob, &user, user_cert);
+    if (r.client.err) |e| {
+        std.debug.print("cert loopback: client {t} (host check {any}), server {any} ({any})\n", .{ e, r.client.host_check, r.server, r.why });
+        return e;
+    }
+    const res = try r.server;
+    try t.expectEqual(userauth.AuthMethod.publickey, res.method);
+    try t.expectEqualStrings("ssh-ed25519-cert-v01@openssh.com", r.client.negotiated[0..r.client.negotiated_len]);
+    try t.expectEqualStrings("uptime", r.crit[0..r.crit_len]);
+
+    // Teeth 1: a user certificate for another principal is refused.
+    const bob_cert = try certs.sign(gpa, try ssh_keys.PublicKey.parse(ub), .{ .nonce = "n", .cert_type = .user, .principals = &.{"bob"} }, &ca, null);
+    defer gpa.free(bob_cert);
+    const r2 = try certLoopback(&host[0], host_cert, ca_blob, &user, bob_cert);
+    try t.expect(r2.client.err != null);
+    try t.expect(std.meta.isError(r2.server));
+    try t.expectEqual(@as(?certs.CheckError, error.PrincipalNotAllowed), r2.why);
+
+    // Teeth 2: a host certificate by another CA is refused by the client.
+    const rogue = testHostKey(0x73);
+    const rogue_cert = try certs.sign(gpa, try ssh_keys.PublicKey.parse(hb), .{ .nonce = "n", .cert_type = .host, .principals = &.{"127.0.0.1"} }, &rogue, null);
+    defer gpa.free(rogue_cert);
+    const r3 = try certLoopback(&host[0], rogue_cert, ca_blob, &user, user_cert);
+    try t.expectEqual(@as(?anyerror, error.HostKeyVerificationFailed), r3.client.err);
+    try t.expectEqual(@as(?certs.CheckError, error.UnknownAuthority), r3.client.host_check);
+
+    // Teeth 3: a certificate signed for another key cannot be presented by
+    // this one (the server checks it at configuration time).
+    const other = testHostKey(0x74);
+    const ob = try other.publicBlob(gpa);
+    defer gpa.free(ob);
+    const wrong_cert = try certs.sign(gpa, try ssh_keys.PublicKey.parse(ob), .{ .nonce = "n", .cert_type = .host }, &ca, null);
+    defer gpa.free(wrong_cert);
+    const r4 = try certLoopback(&host[0], wrong_cert, ca_blob, &user, user_cert);
+    try t.expectError(error.UnsupportedAlgorithm, r4.server);
+}
+
+// ── OpenSSH certificates against OpenSSH (live) ────────────────────────────
+
+/// `ssh-keygen -s ca -I id [-n principals] [-h] [opts…] key.pub` -> key-cert.pub.
+fn certSign(io: std.Io, ca_path: []const u8, pub_path: []const u8, host: bool, principals: []const u8, extra: []const []const u8) !void {
+    var argv_buf: [24][]const u8 = undefined;
+    var n: usize = 0;
+    for ([_][]const u8{ "ssh-keygen", "-q", "-s", ca_path, "-I", "zig-ssh-cert", "-z", "4242" }) |a| {
+        argv_buf[n] = a;
+        n += 1;
+    }
+    // No `-n`: a certificate valid for any principal (`-n ""` is refused).
+    if (principals.len != 0) {
+        argv_buf[n] = "-n";
+        argv_buf[n + 1] = principals;
+        n += 2;
+    }
+    if (host) {
+        argv_buf[n] = "-h";
+        n += 1;
+    }
+    for (extra) |a| {
+        argv_buf[n] = a;
+        n += 1;
+    }
+    argv_buf[n] = pub_path;
+    n += 1;
+    var child = std.process.spawn(io, .{ .argv = argv_buf[0..n], .stdout = .ignore, .stderr = .ignore }) catch return error.SkipZigTest;
+    switch (child.wait(io) catch return error.SkipZigTest) {
+        .exited => |c| if (c != 0) return error.SkipZigTest,
+        else => return error.SkipZigTest,
+    }
+}
+
+/// The blob of a `.pub` / `-cert.pub` line (`type base64 comment`), allocated.
+fn readPubBlob(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 * 1024)) catch return error.SkipZigTest;
+    defer gpa.free(text);
+    var it = std.mem.tokenizeAny(u8, text, " \n");
+    _ = it.next() orelse return error.SkipZigTest;
+    const b64 = it.next() orelse return error.SkipZigTest;
+    const dec = std.base64.standard.Decoder;
+    const out = try gpa.alloc(u8, try dec.calcSizeForSlice(b64));
+    errdefer gpa.free(out);
+    try dec.decode(out, b64);
+    return out;
+}
+
+test "live: ssh-keygen certificates parse field by field and verify under the CA ssh-keygen used" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dir = try makeWorkDir(gpa, io, "certparse");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+        gpa.free(dir);
+    }
+    const ca_path = try gpa.print("{s}/ca", .{dir});
+    defer gpa.free(ca_path);
+    try keygen(io, "ed25519", ca_path);
+    const ca_pub = try gpa.print("{s}/ca.pub", .{dir});
+    defer gpa.free(ca_pub);
+    const ca_blob = try readPubBlob(gpa, io, ca_pub);
+    defer gpa.free(ca_blob);
+    // Every key type, as a user certificate with options, under an ed25519
+    // CA; then an rsa CA (ssh-keygen signs with rsa-sha2-512 by default).
+    for ([_][]const u8{ "ed25519", "ecdsa", "ecdsa384", "ecdsa521", "rsa" }) |kt| {
+        const k = try gpa.print("{s}/k-{s}", .{ dir, kt });
+        defer gpa.free(k);
+        try keygen(io, kt, k);
+        const kp = try gpa.print("{s}.pub", .{k});
+        defer gpa.free(kp);
+        try certSign(io, ca_path, kp, false, "alice,bob", &.{ "-V", "20260101000000:20300101000000", "-O", "clear", "-O", "force-command=/bin/date", "-O", "source-address=192.0.2.0/24", "-O", "permit-pty" });
+        const cp = try gpa.print("{s}-cert.pub", .{k});
+        defer gpa.free(cp);
+        const blob = try readPubBlob(gpa, io, cp);
+        defer gpa.free(blob);
+        const key_blob = try readPubBlob(gpa, io, kp);
+        defer gpa.free(key_blob);
+        var cert: certs.Certificate = undefined;
+        try cert.parse(blob);
+        try std.testing.expectEqualSlices(u8, key_blob, cert.key().blob);
+        try std.testing.expectEqual(certs.CertType.user, cert.cert_type);
+        try std.testing.expectEqual(@as(u64, 4242), cert.serial);
+        try std.testing.expectEqualStrings("zig-ssh-cert", cert.key_id);
+        try std.testing.expect(cert.allowsPrincipal("bob") and !cert.allowsPrincipal("carol"));
+        try std.testing.expectEqualSlices(u8, ca_blob, cert.signature_key.blob);
+        var oi = cert.criticalOptions();
+        const o1 = oi.next().?;
+        try std.testing.expectEqualStrings("force-command", o1.name);
+        try std.testing.expectEqualStrings("/bin/date", o1.value);
+        const o2 = oi.next().?;
+        try std.testing.expectEqualStrings("source-address", o2.name);
+        try std.testing.expectEqualStrings("192.0.2.0/24", o2.value);
+        try std.testing.expectEqual(@as(?certs.Option, null), oi.next());
+        var ei = cert.extensions();
+        try std.testing.expectEqualStrings("permit-pty", ei.next().?.name);
+        try std.testing.expectEqual(@as(?certs.Option, null), ei.next());
+        try cert.verifySignature();
+        // The validity window ssh-keygen wrote (local time, so only the
+        // order and the year range are pinned).
+        try std.testing.expect(cert.valid_after > 1_760_000_000 and cert.valid_after < cert.valid_before and cert.valid_before < 1_900_000_000);
+        // A bit flipped in the key id breaks the CA signature.
+        const bad = try gpa.dupe(u8, blob);
+        defer gpa.free(bad);
+        const at = std.mem.find(u8, bad, "zig-ssh-cert").?;
+        bad[at] ^= 1;
+        var bc: certs.Certificate = undefined;
+        try bc.parse(bad);
+        try std.testing.expectError(error.BadSignature, bc.verifySignature());
+    }
+    {
+        const rca = try gpa.print("{s}/rca", .{dir});
+        defer gpa.free(rca);
+        try keygen(io, "rsa", rca);
+        const k = try gpa.print("{s}/k-host", .{dir});
+        defer gpa.free(k);
+        try keygen(io, "ed25519", k);
+        const kp = try gpa.print("{s}.pub", .{k});
+        defer gpa.free(kp);
+        try certSign(io, rca, kp, true, "", &.{});
+        const cp = try gpa.print("{s}-cert.pub", .{k});
+        defer gpa.free(cp);
+        const blob = try readPubBlob(gpa, io, cp);
+        defer gpa.free(blob);
+        var cert: certs.Certificate = undefined;
+        try cert.parse(blob);
+        try std.testing.expectEqual(certs.CertType.host, cert.cert_type);
+        try std.testing.expectEqual(@as(u64, certs.time_infinity), cert.valid_before);
+        try std.testing.expect(cert.allowsPrincipal("anything"));
+        var sc = messages.Cursor{ .b = cert.signature };
+        try std.testing.expectEqualStrings("rsa-sha2-512", try sc.string());
+        try cert.verifySignature();
+    }
+}
+
+test "live: our client — sshd with a host certificate and TrustedUserCAKeys, a user certificate logs in" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const sshd_path = "/usr/sbin/sshd";
+    cwd.access(io, sshd_path, .{}) catch return error.SkipZigTest;
+    const user = currentUser() orelse return error.SkipZigTest;
+    const dir = try makeWorkDir(gpa, io, "certsshd");
+    defer {
+        cwd.deleteTree(io, dir) catch {};
+        gpa.free(dir);
+    }
+    const p = struct {
+        fn at(a: std.mem.Allocator, d: []const u8, name: []const u8) ![]u8 {
+            return a.print("{s}/{s}", .{ d, name });
+        }
+    };
+    const ca = try p.at(gpa, dir, "ca");
+    defer gpa.free(ca);
+    const hk = try p.at(gpa, dir, "hk");
+    defer gpa.free(hk);
+    const ck = try p.at(gpa, dir, "ck");
+    defer gpa.free(ck);
+    try keygen(io, "ed25519", ca);
+    try keygen(io, "ecdsa384", hk);
+    try keygen(io, "ed25519", ck);
+    const hk_pub = try p.at(gpa, dir, "hk.pub");
+    defer gpa.free(hk_pub);
+    const ck_pub = try p.at(gpa, dir, "ck.pub");
+    defer gpa.free(ck_pub);
+    try certSign(io, ca, hk_pub, true, "127.0.0.1", &.{});
+    try certSign(io, ca, ck_pub, false, user, &.{});
+    const ca_pub = try p.at(gpa, dir, "ca.pub");
+    defer gpa.free(ca_pub);
+    const ca_blob = try readPubBlob(gpa, io, ca_pub);
+    defer gpa.free(ca_blob);
+    const ck_cert_path = try p.at(gpa, dir, "ck-cert.pub");
+    defer gpa.free(ck_cert_path);
+    const ck_cert = try readPubBlob(gpa, io, ck_cert_path);
+    defer gpa.free(ck_cert);
+    var client_key: userauth.AuthKey = undefined;
+    {
+        const text = cwd.readFileAlloc(io, ck, gpa, .limited(16384)) catch return error.SkipZigTest;
+        defer gpa.free(text);
+        try userauth.AuthKey.fromOpenSSH(&client_key, text, null);
+    }
+
+    var portbuf: [2]u8 = undefined;
+    fillRandom(&portbuf);
+    const port: u16 = 20000 + (std.mem.readInt(u16, &portbuf, .big) % 20000);
+    const port_opt = try gpa.print("Port={d}", .{port});
+    defer gpa.free(port_opt);
+    const hc_opt = try gpa.print("HostCertificate={s}/hk-cert.pub", .{dir});
+    defer gpa.free(hc_opt);
+    const ca_opt = try gpa.print("TrustedUserCAKeys={s}", .{ca_pub});
+    defer gpa.free(ca_opt);
+    const log_path = try p.at(gpa, dir, "sshd.log");
+    defer gpa.free(log_path);
+    var child = std.process.spawn(io, .{
+        .argv = &.{
+            "/usr/bin/setpriv", "--pdeathsig",              "KILL", "--",                        sshd_path, "-D",                              "-E", log_path,                       "-f", "/dev/null",    "-h", hk,
+            "-o",               port_opt,                   "-o",   "ListenAddress=127.0.0.1",   "-o",      "UsePAM=no",                       "-o", "StrictModes=no",               "-o", "PidFile=none", "-o", "LogLevel=VERBOSE",
+            "-o",               "PubkeyAuthentication=yes", "-o",   "PasswordAuthentication=no", "-o",      "KbdInteractiveAuthentication=no", "-o", "AuthorizedKeysFile=/dev/null", "-o", hc_opt,         "-o", ca_opt,
+        },
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return error.SkipZigTest;
+    defer child.kill(io);
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const stream: std.Io.net.Stream = blk: {
+        var tries: usize = 0;
+        while (tries < 60) : (tries += 1) {
+            if (addr.connect(io, .{ .mode = .stream })) |s| break :blk s else |_| {}
+            var ts = std.os.linux.timespec{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
+            _ = std.os.linux.nanosleep(&ts, null);
+        }
+        return error.SkipZigTest;
+    };
+    defer stream.close(io);
+    const rbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(rbuf);
+    const wbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(wbuf);
+    var sr = stream.reader(io, rbuf);
+    var sw = stream.writer(io, wbuf);
+    const Now = struct {
+        fn now(_: *anyopaque) i64 {
+            var ts: std.os.linux.timespec = undefined;
+            _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+            return ts.sec;
+        }
+    };
+    var trust: TrustOne = .{ .ca = ca_blob };
+    var checker: certs.CertChecker = .{ .clock = .{ .nowFn = Now.now }, .is_host_authority = .{ .ctx = &trust, .checkFn = TrustOne.host } };
+    var t = transport.Transport.init(&sr.interface, &sw.interface);
+    defer t.deinit();
+    t.algorithms.host_keys = &(certs.algorithm_names ++ transport.server_host_key_algorithms);
+    t.clientHandshake(gpa, .{ .verifier = checker.hostKeyVerifier(), .host = "127.0.0.1", .port = port }) catch |e| {
+        std.debug.print("host cert: {t} ({any})\n", .{ e, checker.last_error });
+        return e;
+    };
+    try std.testing.expectEqualStrings("ecdsa-sha2-nistp384-cert-v01@openssh.com", t.negotiated.?.host_key);
+    try std.testing.expect(trust.host_asked);
+    var ks = try userauth.KeySigner.init(gpa, &client_key, ck_cert);
+    const signers = [_]userauth.Signer{ks.signer()};
+    var progress: userauth.AuthProgress = .{};
+    userauth.authenticateWith(&t, gpa, user, &.{.{ .signers = &signers }}, .{ .progress = &progress }) catch |e| {
+        std.debug.print("user cert refused by sshd: {t}\n", .{e});
+        return e;
+    };
+    var res = try connection.exec(&t, gpa, "echo cert-ok", .{});
+    defer res.deinit(gpa);
+    try std.testing.expectEqualStrings("cert-ok\n", res.stdout);
+
+    // Teeth: the plain key without its certificate is refused (no
+    // authorized_keys at all).
+    const stream2 = try addr.connect(io, .{ .mode = .stream });
+    defer stream2.close(io);
+    var sr2 = stream2.reader(io, rbuf);
+    var sw2 = stream2.writer(io, wbuf);
+    var t2 = try transport.connect(&sr2.interface, &sw2.interface, gpa, accept_any_host_key);
+    defer t2.deinit();
+    var plain = try userauth.KeySigner.init(gpa, &client_key, null);
+    const plain_signers = [_]userauth.Signer{plain.signer()};
+    try std.testing.expectError(error.AuthenticationFailed, userauth.authenticateWith(&t2, gpa, user, &.{.{ .signers = &plain_signers }}, .{}));
+}
+
+const echo_command_handler: connection.CommandHandler = .{ .runFn = struct {
+    fn f(_: *anyopaque, gpa: std.mem.Allocator, _: []const u8, command: []const u8, _: []const u8, stdout: *std.ArrayList(u8), _: *std.ArrayList(u8)) connection.CommandError!u32 {
+        try stdout.appendSlice(gpa, command);
+        try stdout.append(gpa, '\n');
+        return 0;
+    }
+}.f };
+
+test "live: OpenSSH ssh — our host certificate passes @cert-authority, its ssh-keygen user certificate logs in with the grant" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    var fx = try SshClient.start(gpa, threaded.io(), .{ .cert = true, .remote = "'echo hi'" });
+    defer fx.deinit();
+    // ssh orders the certificate algorithm first because known_hosts names
+    // a CA for this host; StrictHostKeyChecking=yes would have refused a
+    // plain key (no known_hosts entry for it).
+    try std.testing.expectEqualStrings("ssh-ed25519-cert-v01@openssh.com", fx.t.negotiated.?.host_key);
+    var trust: TrustOne = .{ .ca = fx.ca_blob[0..fx.ca_len] };
+    var checker: certs.CertChecker = .{
+        .clock = .{ .nowFn = CertClock.now },
+        .is_user_authority = .{ .ctx = &trust, .checkFn = TrustOne.user },
+        .supported_critical_options = &.{"force-command"},
+    };
+    const auth = userauth.serveUserauth(&fx.t, gpa, .{ .callbacks = .{ .publickey = checker.publickeyCallback() } }) catch |e| {
+        fx.dumpErr();
+        std.debug.print("checker: {any}\n", .{checker.last_error});
+        return e;
+    };
+    try std.testing.expectEqual(userauth.AuthMethod.publickey, auth.method);
+    try std.testing.expectEqualStrings("cert-forced", auth.permissions.criticalOption("force-command").?);
+    try connection.serveSession(&fx.t, gpa, .{ .user = auth.user(), .exec = echo_command_handler, .stdin_mode = .ignore });
+    const out = try fx.finish();
+    defer gpa.free(out);
+    try std.testing.expectEqualStrings("echo hi\n0\n", out);
+}
+
+// ── ssh-agent client against OpenSSH's ssh-agent (live) ────────────────────
+
+const agent = @import("agent.zig");
+
+/// `ssh-agent -D -a <dir>/agent.sock` under `setpriv --pdeathsig KILL`;
+/// returns once the socket accepts.
+fn startAgent(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !struct { child: std.process.Child, sock: []u8 } {
+    std.Io.Dir.cwd().access(io, "/usr/bin/ssh-agent", .{}) catch return error.SkipZigTest;
+    const sock = try gpa.print("{s}/agent.sock", .{dir});
+    errdefer gpa.free(sock);
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "/usr/bin/setpriv", "--pdeathsig", "KILL", "--", "/usr/bin/ssh-agent", "-D", "-a", sock },
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return error.SkipZigTest;
+    errdefer child.kill(io);
+    const ua = try std.Io.net.UnixAddress.init(sock);
+    for (0..100) |_| {
+        if (ua.connect(io)) |s| {
+            s.close(io);
+            return .{ .child = child, .sock = sock };
+        } else |_| {}
+        var ts = std.os.linux.timespec{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
+        _ = std.os.linux.nanosleep(&ts, null);
+    }
+    return error.SkipZigTest;
+}
+
+fn agentAdd(gpa: std.mem.Allocator, io: std.Io, sock: []const u8, key_path: []const u8) !void {
+    const cmd = try gpa.print("SSH_AUTH_SOCK='{s}' exec /usr/bin/ssh-add -q '{s}'", .{ sock, key_path });
+    defer gpa.free(cmd);
+    var child = std.process.spawn(io, .{ .argv = &.{ "/bin/sh", "-c", cmd }, .stdout = .ignore, .stderr = .ignore }) catch return error.SkipZigTest;
+    switch (child.wait(io) catch return error.SkipZigTest) {
+        .exited => |c| if (c != 0) return error.SkipZigTest,
+        else => return error.SkipZigTest,
+    }
+}
+
+fn agentLogin(key_type: []const u8) !void {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var fx = try Sshd.start(gpa, io, .{ .client_key_type = key_type, .authenticate = false });
+    defer fx.deinit();
+    var ag = try startAgent(gpa, io, fx.dir_path);
+    defer {
+        ag.child.kill(io);
+        gpa.free(ag.sock);
+    }
+    const ck = try gpa.print("{s}/ck", .{fx.dir_path});
+    defer gpa.free(ck);
+    try agentAdd(gpa, io, ag.sock, ck);
+
+    const ua = try std.Io.net.UnixAddress.init(ag.sock);
+    const s = try ua.connect(io);
+    defer s.close(io);
+    var rbuf: [4096]u8 = undefined;
+    var wbuf: [4096]u8 = undefined;
+    var sr = s.reader(io, &rbuf);
+    var sw = s.writer(io, &wbuf);
+    var client = agent.Client.init(&sr.interface, &sw.interface);
+    var ids = try client.list(gpa);
+    defer ids.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), ids.items.len);
+    try std.testing.expectEqualStrings("zig-ssh-interop", ids.items[0].comment);
+    const own = try fx.client_key.publicBlob(gpa);
+    defer gpa.free(own);
+    try std.testing.expectEqualSlices(u8, own, ids.items[0].blob);
+
+    // A key the agent does not hold is AgentFailure, and the connection
+    // stays usable.
+    const other = testHostKey(0x5e);
+    const ob = try other.publicBlob(gpa);
+    defer gpa.free(ob);
+    try std.testing.expectError(error.AgentFailure, client.sign(gpa, ob, "x", 0));
+
+    var as: agent.AgentSigner = .{ .client = &client, .blob = ids.items[0].blob };
+    const signers = [_]userauth.Signer{as.signer()};
+    var progress: userauth.AuthProgress = .{};
+    userauth.authenticateWith(&fx.t, gpa, fx.user, &.{.{ .signers = &signers }}, .{ .progress = &progress }) catch |e| {
+        fx.dumpLog();
+        return e;
+    };
+    var res = try connection.exec(&fx.t, gpa, "echo agent-ok", .{});
+    defer res.deinit(gpa);
+    try std.testing.expectEqualStrings("agent-ok\n", res.stdout);
+}
+
+test "live: ssh-agent lists the key ssh-add loaded, signs for publickey auth against sshd (ed25519)" {
+    try agentLogin("ed25519");
+}
+
+test "live: ssh-agent signs rsa-sha2-512 on the flag (rsa key, sshd with server-sig-algs)" {
+    try agentLogin("rsa");
+}
+
+// ── buffered channel sends: the flushes that keep a burst moving ───────────
+
+const StdinCount = struct {
+    port: u16,
+    listener: *std.Io.net.Server,
+    err: ?anyerror = null,
+
+    fn run(self: *StdinCount, io: std.Io) void {
+        self.serve(io) catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn serve(self: *StdinCount, io: std.Io) !void {
+        const gpa = std.testing.allocator;
+        const stream = try acceptBounded(io, self.listener, 30_000);
+        defer stream.close(io);
+        var rbuf: [32 * 1024]u8 = undefined;
+        var wbuf: [32 * 1024]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var sw = stream.writer(io, &wbuf);
+        const host_keys = [_]server.HostKey{testHostKey(0x51)};
+        var t = try server.accept(&sr.interface, &sw.interface, gpa, .{ .host_keys = &host_keys });
+        defer t.deinit();
+        const Any = struct {
+            fn yes(_: *anyopaque, _: []const u8, _: []const u8, _: []const u8) bool {
+                return true;
+            }
+        };
+        const auth = try userauth.serveUserauth(&t, gpa, .{ .authorized_key = .{ .checkFn = Any.yes } });
+        // A 4 KiB window: the client must stop, flush what it buffered and
+        // wait for WINDOW_ADJUST many times over.
+        try connection.serveSession(&t, gpa, .fromAuth(&auth, .{ .exec = count_handler, .window_size = 4096 }));
+    }
+
+    const count_handler: connection.CommandHandler = .{ .runFn = struct {
+        fn f(_: *anyopaque, gpa: std.mem.Allocator, _: []const u8, _: []const u8, stdin: []const u8, stdout: *std.ArrayList(u8), _: *std.ArrayList(u8)) connection.CommandError!u32 {
+            try stdout.print(gpa, "{d}", .{stdin.len});
+            return 0;
+        }
+    }.f };
+};
+
+test "loopback over TCP: 64 KiB of stdin into a 4 KiB server window (the client flushes before every window wait)" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var port: u16 = 0;
+    var listener = try listenLoopback(io, &port);
+    defer listener.deinit(io);
+    var sc: StdinCount = .{ .port = port, .listener = &listener };
+    const th = try std.Thread.spawn(.{}, StdinCount.run, .{ &sc, io });
+    var joined = false;
+    defer if (!joined) th.join();
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const stream = try addr.connect(io, .{ .mode = .stream });
+    var rbuf: [32 * 1024]u8 = undefined;
+    var wbuf: [32 * 1024]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+    var t = try transport.connect(&sr.interface, &sw.interface, gpa, accept_any_host_key);
+    const key = testHostKey(0x52);
+    try userauth.authenticate(&t, gpa, "alice", &key);
+    const input = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(input);
+    @memset(input, 'x');
+    var res = try connection.exec(&t, gpa, "count", .{ .stdin = input });
+    defer res.deinit(gpa);
+    try std.testing.expectEqualStrings("65536", res.stdout);
+    t.deinit();
+    stream.close(io);
+    th.join();
+    joined = true;
+}
+
+test "live: Session.writeData reaches sshd without a following EOF (the burst is flushed)" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    var fx = try Sshd.start(gpa, threaded.io(), .{});
+    defer fx.deinit();
+    var s = try connection.Session.open(&fx.t, gpa, .{});
+    defer s.deinit();
+    // `head -c 5` exits after five bytes; no EOF is sent, so only the flush
+    // at the end of writeData gets them to sshd.
+    try s.exec("head -c 5");
+    try s.writeData("hello");
+    try s.drain();
+    try std.testing.expectEqualStrings("hello", s.stdout.items);
 }
