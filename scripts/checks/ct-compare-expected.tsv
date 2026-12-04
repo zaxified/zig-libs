@@ -89,7 +89,8 @@ modules/tlock/src/age.zig	1
 modules/tls13/src/keyschedule.zig	3
 # tlsclient Client 2026-10-30: the 7th plain compare is a test's (da5c973a: the key changed after a KeyUpdate) -- public.
 # tlsclient Client 2026-11-21: +2 constant-time, the ECH accept confirmations (ServerHello random, HelloRetryRequest extension; RFC 9849 §7.2).
-modules/tlsclient/src/Client.zig	4
+# tlsclient Client 2026-12-04: -1 constant-time, the TLS 1.3 server Finished check moved into tls13.keyschedule.verifyFinished (timing_safe.eql there, keyschedule.zig unchanged at 3).
+modules/tlsclient/src/Client.zig	3
 # tlsclient keypair 2026-12-03: an ML-DSA `both` client key's expanded half against its seed's is timing_safe.eql (secret, as tlsserver/jwt); the public key against the leaf's SPKI stays plain (public).
 modules/tlsclient/src/keypair.zig	1
 modules/tlsresume/src/cache.zig	1
