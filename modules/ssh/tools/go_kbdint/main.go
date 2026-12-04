@@ -11,12 +11,17 @@
 // PartialSuccessError (RFC 4252 §5.1 partial success) whose Next enables
 // only keyboard-interactive.
 //
-//	go run . <port> [partial <fingerprint>]    prints "READY" once listening; serves one connection
+// With "legacy <kex> <cipher> <mac>" the server allows exactly those (Go's
+// InsecureAlgorithms opt-in) and signs with an RSA host key as "ssh-rsa"
+// (SHA-1): the peer for the module's legacy algorithm opt-ins.
+//
+//	go run . <port> [partial <fingerprint> | legacy <kex> <cipher> <mac>]    prints "READY" once listening; serves one connection
 package main
 
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/binary"
 	"fmt"
 	"net"
@@ -51,6 +56,17 @@ func main() {
 			}
 			return nil, &ssh.PartialSuccessError{Next: ssh.ServerAuthCallbacks{KeyboardInteractiveCallback: kbd}}
 		}
+	}
+	if len(os.Args) == 6 && os.Args[2] == "legacy" {
+		rk, err := rsa.GenerateKey(rand.Reader, 2048)
+		must(err)
+		rs, err := ssh.NewSignerFromKey(rk)
+		must(err)
+		signer, err = ssh.NewSignerWithAlgorithms(rs.(ssh.AlgorithmSigner), []string{ssh.KeyAlgoRSA})
+		must(err)
+		cfg.KeyExchanges = []string{os.Args[3]}
+		cfg.Ciphers = []string{os.Args[4]}
+		cfg.MACs = []string{os.Args[5]}
 	}
 	cfg.AddHostKey(signer)
 

@@ -84,7 +84,15 @@ fn testKey(seed_byte: u8) ssh.userauth.AuthKey {
     return .{ .ed25519 = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(seed_byte)) catch unreachable };
 }
 
+/// A legacy algorithm triple (kex, cipher, MAC) both peers are told to use,
+/// with an `ssh-rsa` (SHA-1) host key.
+const Legacy = struct { kex: []const u8, cipher: []const u8, mac: []const u8 };
+
 fn runCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, port: u16, token: []const u8, partial: bool) !Outcome {
+    return runCaseWith(gpa, io, env, port, token, partial, null);
+}
+
+fn runCaseWith(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, port: u16, token: []const u8, partial: bool, legacy: ?Legacy) !Outcome {
     var pbuf: [8]u8 = undefined;
     const port_s = try std.mem.print(&pbuf, "{d}", .{port});
     const stranger = testKey(0x31);
@@ -96,7 +104,7 @@ fn runCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.M
         break :blk (try ssh.keys.PublicKey.parse(blob)).fingerprintSha256(&fp_buf);
     };
     var child = std.process.spawn(io, .{
-        .argv = if (partial) &.{ "go", "-C", tool, "run", ".", port_s, "partial", fp } else &.{ "go", "-C", tool, "run", ".", port_s },
+        .argv = if (legacy) |l| &.{ "go", "-C", tool, "run", ".", port_s, "legacy", l.kex, l.cipher, l.mac } else if (partial) &.{ "go", "-C", tool, "run", ".", port_s, "partial", fp } else &.{ "go", "-C", tool, "run", ".", port_s },
         .stdout = .pipe,
         .stderr = .inherit,
         .environ_map = env,
@@ -119,8 +127,18 @@ fn runCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.M
     var wbuf: [32 * 1024]u8 = undefined;
     var sr = stream.reader(io, &rbuf);
     var sw = stream.writer(io, &wbuf);
-    var t = try ssh.transport.connect(&sr.interface, &sw.interface, gpa, accept_any);
+    var t = ssh.transport.Transport.init(&sr.interface, &sw.interface);
+    const lk = if (legacy) |l| [1][]const u8{l.kex} else undefined;
+    const lc = if (legacy) |l| [1][]const u8{l.cipher} else undefined;
+    const lm = if (legacy) |l| [1][]const u8{l.mac} else undefined;
+    if (legacy != null) t.algorithms = .{ .kex = &lk, .ciphers = &lc, .macs = &lm, .host_keys = &.{"ssh-rsa"} };
+    try t.clientHandshake(gpa, accept_any);
     defer t.deinit();
+    if (legacy) |l| {
+        const n = t.negotiated.?;
+        if (!std.mem.eql(u8, n.kex, l.kex) or !std.mem.eql(u8, n.cipher_c2s, l.cipher) or
+            !std.mem.eql(u8, n.mac_s2c.?, l.mac) or !std.mem.eql(u8, n.host_key, "ssh-rsa")) return error.NegotiatedOtherAlgorithms;
+    }
     var answers: Answers = .{ .token = token };
     var progress: ssh.userauth.AuthProgress = .{};
     if (partial) {
@@ -211,7 +229,24 @@ fn goLane(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
         std.debug.print("FAIL publickey→partial→wrong token: partial={} rounds={d} out={?s} (must be refused after 2 rounds)\n", .{ two_wrong.partial, two_wrong.rounds, two_wrong.out });
         bad += 1;
     }
-    std.debug.print("keyboard-interactive + partial success vs Go x/crypto/ssh: {d} of 4 cases disagreed\n", .{bad});
+    const legacy_cases = [_]Legacy{
+        .{ .kex = "diffie-hellman-group14-sha1", .cipher = "aes128-cbc", .mac = "hmac-sha1-96" },
+        .{ .kex = "diffie-hellman-group1-sha1", .cipher = "3des-cbc", .mac = "hmac-sha1" },
+        .{ .kex = "diffie-hellman-group-exchange-sha1", .cipher = "aes128-cbc", .mac = "hmac-sha1" },
+    };
+    for (legacy_cases, 0..) |l, i| {
+        const o = runCaseWith(gpa, io, env, @intCast(23475 + i), "123456", false, l) catch |e| {
+            std.debug.print("FAIL legacy {s} {s} {s} + ssh-rsa: {t}\n", .{ l.kex, l.cipher, l.mac, e });
+            bad += 1;
+            continue;
+        };
+        defer if (o.out) |x| gpa.free(x);
+        if (o.out == null or !std.mem.eql(u8, o.out.?, "kbd-ok user=alice cmd=whoami")) {
+            std.debug.print("FAIL legacy {s} {s} {s} + ssh-rsa: out={?s}\n", .{ l.kex, l.cipher, l.mac, o.out });
+            bad += 1;
+        } else std.debug.print("ok   legacy opt-in vs Go: {s} + {s} + {s} + ssh-rsa host key\n", .{ l.kex, l.cipher, l.mac });
+    }
+    std.debug.print("keyboard-interactive + partial success + legacy opt-ins vs Go x/crypto/ssh: {d} of {d} cases disagreed\n", .{ bad, 4 + legacy_cases.len });
     return if (bad == 0) 0 else 1;
 }
 
@@ -1509,6 +1544,192 @@ fn streamlocalClientCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.pro
     return ok;
 }
 
+/// A host key pinned by its exact blob, whatever its type.
+const PinnedBlob = struct {
+    want: []const u8,
+
+    fn verify(ctx: *anyopaque, info: ssh.transport.HostKeyInfo) ssh.transport.HostKeyVerdict {
+        const self: *PinnedBlob = @ptrCast(@alignCast(ctx));
+        if (!std.mem.eql(u8, info.key_blob, self.want)) return .{ .reject = .key_mismatch };
+        return .accept;
+    }
+};
+
+/// Our client against an `sshd` that allows only the legacy triple `l` and
+/// an RSA host key as `ssh-rsa` (SHA-1). `opt_in` = false: our client keeps
+/// its defaults and must find nothing in common (the opt-in is explicit).
+fn legacyClientCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, dir: []const u8, l: Legacy, opt_in: bool) !bool {
+    const port = try freePort(io);
+    var pbuf: [8]u8 = undefined;
+    const port_s = try std.mem.print(&pbuf, "{d}", .{port});
+    const mount = try mountArg(gpa, dir);
+    defer gpa.free(mount);
+    const kex_o = try gpa.print("KexAlgorithms={s}", .{l.kex});
+    defer gpa.free(kex_o);
+    const c_o = try gpa.print("Ciphers={s}", .{l.cipher});
+    defer gpa.free(c_o);
+    const m_o = try gpa.print("MACs={s}", .{l.mac});
+    defer gpa.free(m_o);
+    const id_raw = try run(gpa, io, env, &.{
+        "podman",                    "run",                       "-d",                                    "--network",                           "host",
+        "--security-opt",            "label=disable",             "-v",                                    mount,                                 ossh_image,
+        "/opt/openssh/sbin/sshd",    "-D",                        "-e",                                    "-f",                                  "/dev/null",
+        "-p",                        port_s,                      "-h",                                    "/w/rk",                               "-o",
+        "ListenAddress=127.0.0.1",   "-o",                        "AuthorizedKeysFile=/w/authorized_keys", "-o",                                  "StrictModes=no",
+        "-o",                        "HostKeyAlgorithms=ssh-rsa", "-o",                                    "PubkeyAcceptedAlgorithms=" ++ hybrid, "-o",
+        "PasswordAuthentication=no", "-o",                        "KbdInteractiveAuthentication=no",       "-o",                                  "PidFile=none",
+        "-o",                        kex_o,                       "-o",                                    c_o,                                   "-o",
+        m_o,
+    });
+    defer gpa.free(id_raw);
+    const id = std.mem.trim(u8, id_raw, " \n");
+    defer {
+        if (run(gpa, io, env, &.{ "podman", "rm", "-f", "-v", "-t", "0", id })) |o| gpa.free(o) else |_| {}
+    }
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const stream = for (0..100) |_| {
+        if (addr.connect(io, .{ .mode = .stream })) |st| break st else |_| {}
+        try io.sleep(.fromMilliseconds(100), .awake);
+    } else return error.PeerNeverListened;
+    defer stream.close(io);
+
+    var rk_buf: [2048]u8 = undefined;
+    const rk_text = try readFile(gpa, io, dir, "rk.pub");
+    defer gpa.free(rk_text);
+    var pin: PinnedBlob = .{ .want = try pubBlobOf("ssh-rsa", rk_text, &rk_buf) };
+    var key: ssh.server.HostKey = undefined;
+    {
+        const uk_text = try readFile(gpa, io, dir, "uk");
+        defer gpa.free(uk_text);
+        try key.fromOpenSSH(uk_text, null);
+    }
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&key));
+    const rbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(rbuf);
+    const wbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(wbuf);
+    var sr = stream.reader(io, rbuf);
+    var sw = stream.writer(io, wbuf);
+    var t = ssh.transport.Transport.init(&sr.interface, &sw.interface);
+    const lk = [1][]const u8{l.kex};
+    const lc = [1][]const u8{l.cipher};
+    const lm = [1][]const u8{l.mac};
+    if (opt_in) t.algorithms = .{ .kex = &lk, .ciphers = &lc, .macs = &lm, .host_keys = &.{"ssh-rsa"} };
+    const policy: ssh.transport.HostKeyPolicy = .{ .verifier = .{ .ctx = &pin, .verifyFn = PinnedBlob.verify }, .host = "127.0.0.1", .port = port };
+    t.clientHandshake(gpa, policy) catch |e| {
+        t.deinit();
+        if (!opt_in and e == error.UnsupportedAlgorithm) return true;
+        std.debug.print("legacy client {s}/{s}/{s} opt_in={}: handshake {t}\n", .{ l.kex, l.cipher, l.mac, opt_in, e });
+        return false;
+    };
+    defer t.deinit();
+    if (!opt_in) {
+        std.debug.print("legacy client without opt-in: negotiated {s}\n", .{t.negotiated.?.kex});
+        return false;
+    }
+    const n = t.negotiated.?;
+    if (!std.mem.eql(u8, n.kex, l.kex) or !std.mem.eql(u8, n.cipher_s2c, l.cipher) or
+        !std.mem.eql(u8, n.mac_c2s.?, l.mac) or !std.mem.eql(u8, n.host_key, "ssh-rsa")) return false;
+    try ssh.authenticate(&t, gpa, "root", &key);
+    const res = try ssh.exec(&t, gpa, "echo legacy-ok", .{});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    const ok = std.mem.eql(u8, res.stdout, "legacy-ok\n");
+    if (!ok) std.debug.print("legacy client exec: out={s} err={s}\n", .{ res.stdout, res.stderr });
+    return ok;
+}
+
+/// OpenSSH's `ssh` told to use only the legacy triple `l` against our
+/// server, which allows exactly that triple.
+fn legacyServerCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, dir: []const u8, l: Legacy) !bool {
+    var host_keys = [1]ssh.server.HostKey{.{ .mldsa44_ed25519 = try .fromSeed(&@as([64]u8, @splat(0x4a))) }};
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&host_keys));
+    const port = try freePort(io);
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+
+    var uk_buf: [2048]u8 = undefined;
+    const uk_text = try readFile(gpa, io, dir, "uk.pub");
+    defer gpa.free(uk_text);
+    var side: ServerSide = .{ .authorized = try pubBlob(uk_text, &uk_buf) };
+
+    var pbuf: [8]u8 = undefined;
+    const port_s = try std.mem.print(&pbuf, "{d}", .{port});
+    const mount = try mountArg(gpa, dir);
+    defer gpa.free(mount);
+    const kex_o = try gpa.print("KexAlgorithms={s}", .{l.kex});
+    defer gpa.free(kex_o);
+    const c_o = try gpa.print("Ciphers={s}", .{l.cipher});
+    defer gpa.free(c_o);
+    const m_o = try gpa.print("MACs={s}", .{l.mac});
+    defer gpa.free(m_o);
+    var child = try std.process.spawn(io, .{
+        .argv = &.{
+            "podman",                       "run",               "--rm",                                "--network",          "host",
+            "--security-opt",               "label=disable",     "-v",                                  mount,                ossh_image,
+            "ssh",                          "-F",                "/dev/null",                           "-p",                 port_s,
+            "-i",                           "/w/uk",             "-o",                                  "IdentitiesOnly=yes", "-o",
+            "UserKnownHostsFile=/dev/null", "-o",                "StrictHostKeyChecking=no",            "-o",                 kex_o,
+            "-o",                           c_o,                 "-o",                                  m_o,                  "-o",
+            "HostKeyAlgorithms=" ++ hybrid, "-o",                "PubkeyAcceptedAlgorithms=" ++ hybrid, "-o",                 "BatchMode=yes",
+            "-o",                           "ConnectTimeout=20", "alice@127.0.0.1",                     "hello-from-openssh",
+        },
+        .environ_map = env,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(io);
+
+    var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    if (try std.posix.poll(&fds, 60_000) == 0) return error.PeerNeverConnected;
+    const stream = try listener.accept(io);
+    var stream_open = true;
+    defer if (stream_open) stream.close(io);
+    const rbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(rbuf);
+    const wbuf = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(wbuf);
+    var sr = stream.reader(io, rbuf);
+    var sw = stream.writer(io, wbuf);
+
+    const lk = [1][]const u8{l.kex};
+    const lc = [1][]const u8{l.cipher};
+    const lm = [1][]const u8{l.mac};
+    var served = false;
+    var negotiated_ok = false;
+    if (ssh.server.accept(&sr.interface, &sw.interface, gpa, .{ .host_keys = &host_keys, .algorithms = .{ .kex = &lk, .ciphers = &lc, .macs = &lm } })) |t_val| {
+        var t = t_val;
+        defer t.deinit();
+        const n = t.negotiated.?;
+        negotiated_ok = std.mem.eql(u8, n.kex, l.kex) and std.mem.eql(u8, n.cipher_c2s, l.cipher) and std.mem.eql(u8, n.mac_s2c.?, l.mac);
+        if (ssh.userauth.serveUserauth(&t, gpa, .{ .authorized_key = .{ .ctx = &side, .checkFn = ServerSide.check } })) |auth| {
+            ssh.connection.serveSession(&t, gpa, .fromAuth(&auth, .{ .exec = echo_handler, .stdin_mode = .ignore })) catch |e|
+                std.debug.print("serveSession: {t}\n", .{e});
+            served = true;
+        } else |e| std.debug.print("serveUserauth: {t}\n", .{e});
+    } else |e| std.debug.print("legacy server handshake: {t}\n", .{e});
+    stream.close(io);
+    stream_open = false;
+
+    var out_buf: [4096]u8 = undefined;
+    var out_r = child.stdout.?.readerStreaming(io, &out_buf);
+    const out = out_r.interface.allocRemaining(gpa, .limited(64 * 1024)) catch try gpa.dupe(u8, "");
+    defer gpa.free(out);
+    var err_buf: [4096]u8 = undefined;
+    var err_r = child.stderr.?.readerStreaming(io, &err_buf);
+    const err_text = err_r.interface.allocRemaining(gpa, .limited(64 * 1024)) catch try gpa.dupe(u8, "");
+    defer gpa.free(err_text);
+    const term = try child.wait(io);
+    const code: ?u8 = switch (term) {
+        .exited => |c| c,
+        else => null,
+    };
+    const ok = served and negotiated_ok and code == 0 and std.mem.eql(u8, out, "served cmd=hello-from-openssh\n");
+    if (!ok) std.debug.print("ssh legacy {s}/{s}/{s} -> our server: exit={?d} negotiated={} out={s}\nssh stderr:\n{s}\n", .{ l.kex, l.cipher, l.mac, code, negotiated_ok, out, err_text });
+    return ok;
+}
+
 fn opensshLane(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !u8 {
     try ensureImage(gpa, io, env);
     const dir = try makeWorkDir(gpa, io);
@@ -1520,6 +1741,7 @@ fn opensshLane(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Envir
         \\ssh-keygen -q -t mldsa44-ed25519 -N '' -C interop-uk -f /w/uk &&
         \\cp /w/uk.pub /w/authorized_keys &&
         \\ssh-keygen -q -t ed25519 -N '' -C interop-chk -f /w/chk &&
+        \\ssh-keygen -q -t rsa -b 2048 -N '' -C interop-rk -f /w/rk &&
         \\ssh-keygen -q -t ed25519 -N '' -C interop-ca -f /w/ca &&
         \\ssh-keygen -q -s /w/ca -I interop-hk -h -n 127.0.0.1 /w/hk.pub &&
         \\ssh-keygen -q -s /w/ca -I interop-uk -n root,alice -O force-command=cert-forced /w/uk.pub
@@ -1552,6 +1774,13 @@ fn opensshLane(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Envir
         .{ .what = "ssh -R /w/srv.sock:... -> ServerConn: streamlocal-forward granted, forwarded-streamlocal opened back", .ok = try goShapeCase(gpa, io, env, dir, .remote_unix) },
         .{ .what = "our client -> sshd: direct-streamlocal to a socket in /w", .ok = try streamlocalClientCase(gpa, io, env, dir, true) },
         .{ .what = "our client -> sshd: streamlocal-forward, forwarded-streamlocal accepted", .ok = try streamlocalClientCase(gpa, io, env, dir, false) },
+        .{ .what = "our client -> sshd: group1-sha1 + 3des-cbc + hmac-sha1-96 + ssh-rsa (opt-in)", .ok = try legacyClientCase(gpa, io, env, dir, .{ .kex = "diffie-hellman-group1-sha1", .cipher = "3des-cbc", .mac = "hmac-sha1-96" }, true) },
+        .{ .what = "our client -> sshd: group14-sha1 + aes128-cbc + hmac-sha1 + ssh-rsa (opt-in)", .ok = try legacyClientCase(gpa, io, env, dir, .{ .kex = "diffie-hellman-group14-sha1", .cipher = "aes128-cbc", .mac = "hmac-sha1" }, true) },
+        .{ .what = "our client -> sshd: gex-sha1 + aes256-cbc + hmac-sha1 + ssh-rsa (opt-in)", .ok = try legacyClientCase(gpa, io, env, dir, .{ .kex = "diffie-hellman-group-exchange-sha1", .cipher = "aes256-cbc", .mac = "hmac-sha1" }, true) },
+        .{ .what = "our client (defaults) -> legacy-only sshd: nothing in common (refused)", .ok = try legacyClientCase(gpa, io, env, dir, .{ .kex = "diffie-hellman-group14-sha1", .cipher = "aes192-cbc", .mac = "hmac-sha1" }, false) },
+        .{ .what = "ssh group1-sha1 + 3des-cbc + hmac-sha1 -> our server (opt-in)", .ok = try legacyServerCase(gpa, io, env, dir, .{ .kex = "diffie-hellman-group1-sha1", .cipher = "3des-cbc", .mac = "hmac-sha1" }) },
+        .{ .what = "ssh gex-sha1 + aes192-cbc + hmac-sha1-96 -> our server (opt-in)", .ok = try legacyServerCase(gpa, io, env, dir, .{ .kex = "diffie-hellman-group-exchange-sha1", .cipher = "aes192-cbc", .mac = "hmac-sha1-96" }) },
+        .{ .what = "ssh group14-sha1 + aes256-cbc + hmac-sha1 -> our server (opt-in)", .ok = try legacyServerCase(gpa, io, env, dir, .{ .kex = "diffie-hellman-group14-sha1", .cipher = "aes256-cbc", .mac = "hmac-sha1" }) },
     };
     for (cases) |c| {
         std.debug.print("{s}: {s}\n", .{ if (c.ok) "ok  " else "FAIL", c.what });

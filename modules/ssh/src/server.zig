@@ -1228,30 +1228,8 @@ fn dhGroupKexServerBody(
     const k_s = try host.publicBlob(gpa);
     defer gpa.free(k_s);
 
-    var res = transport.KexResult{ .hash_len = if (group.sha512) 64 else 32 };
-    if (group.sha512) {
-        var sh = Sha512.init(.{});
-        transport.hashStringH(Sha512, &sh, client_id);
-        transport.hashStringH(Sha512, &sh, server_id);
-        transport.hashStringH(Sha512, &sh, client_kexinit_payload);
-        transport.hashStringH(Sha512, &sh, server_kexinit_payload);
-        transport.hashStringH(Sha512, &sh, k_s);
-        transport.hashMpint(Sha512, &sh, e);
-        transport.hashMpint(Sha512, &sh, f);
-        transport.hashMpint(Sha512, &sh, k_mag);
-        sh.final(res.exchange_hash[0..64]);
-    } else {
-        var sh = Sha256.init(.{});
-        transport.hashStringH(Sha256, &sh, client_id);
-        transport.hashStringH(Sha256, &sh, server_id);
-        transport.hashStringH(Sha256, &sh, client_kexinit_payload);
-        transport.hashStringH(Sha256, &sh, server_kexinit_payload);
-        transport.hashStringH(Sha256, &sh, k_s);
-        transport.hashMpint(Sha256, &sh, e);
-        transport.hashMpint(Sha256, &sh, f);
-        transport.hashMpint(Sha256, &sh, k_mag);
-        sh.final(res.exchange_hash[0..32]);
-    }
+    var res = transport.KexResult{};
+    transport.dhGroupExchangeHash(&res, group.digest(), client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, e, f, k_mag);
     {
         var kw: std.Io.Writer = .fixed(&res.k_enc);
         messages.writeMpint(&kw, k_mag) catch return error.KexFailed;
@@ -1291,7 +1269,25 @@ pub fn dhGexKexServerAs(
     host: HostIdentity,
     gpa: std.mem.Allocator,
 ) transport.TransportError!void {
-    return burn.run(burn.kex_gex_burn, transport.TransportError!void, dhGexKexServerBody, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa });
+    return dhGexKexServerDigest(.sha256, out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa);
+}
+
+/// `dhGexKexServerAs` for the method digest `d` (`transport.gexDigest`).
+fn dhGexKexServerDigest(
+    d: transport.KexDigest,
+    out: *transport.KexResult,
+    r: *std.Io.Reader,
+    w: *std.Io.Writer,
+    ciphers: transport.CipherPair,
+    entropy: transport.Entropy,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    client_id: []const u8,
+    server_id: []const u8,
+    host: HostIdentity,
+    gpa: std.mem.Allocator,
+) transport.TransportError!void {
+    return burn.run(burn.kex_gex_burn, transport.TransportError!void, dhGexKexServerBody, .{ d, out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, host, gpa });
 }
 
 /// Which of this module's fixed groups answers a GEX_REQUEST (min, n, max):
@@ -1313,6 +1309,7 @@ pub fn gexServerGroup(min: u32, n: u32, max: u32) ?transport.DhGroup {
 /// RFC 4419 §3 server: GEX_REQUEST → GEX_GROUP(p, 2) → GEX_INIT(e), checked
 /// `1 < e < p-1` → GEX_REPLY(K_S, f, sig over H).
 fn dhGexKexServerBody(
+    d: transport.KexDigest,
     out: *transport.KexResult,
     r: *std.Io.Reader,
     w: *std.Io.Writer,
@@ -1370,7 +1367,7 @@ fn dhGexKexServerBody(
     defer gpa.free(k_s);
 
     out.* = .{};
-    try transport.gexFinish(out, client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, req, group.prime, &g, e, f, k_mag);
+    try transport.gexFinishDigest(d, out, client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, req, group.prime, &g, e, f, k_mag);
 
     const sig = try host.key.sign(gpa, out.hash());
     defer gpa.free(sig);
@@ -1821,7 +1818,7 @@ fn serverKexRoundBody(
     else if (transport.isEcdhNistKex(kex_name))
         try ecdhNistKexServerAs(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa, kex_name)
     else if (transport.isDhGexKex(kex_name))
-        try dhGexKexServerAs(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa)
+        try dhGexKexServerDigest(transport.gexDigest(kex_name), &kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa)
     else
         try dhGroupKexServerAs(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, hk, gpa, kex_name);
 
@@ -2785,6 +2782,64 @@ fn selfConsistencyWith(host_key: *const HostKey, client_algs: transport.Algorith
     return ours;
 }
 
+test "transport.verifySignature: an ssh-rsa (SHA-1) signature by the fixture RSA key" {
+    const t = std.testing;
+    var hk: HostKey = undefined;
+    try HostKey.fromOpenSSH(&hk, fixture_rsa_key, null);
+    const blob = try hk.publicBlob(t.allocator);
+    defer t.allocator.free(blob);
+    const h = @as([20]u8, @splat(0x5a));
+    var sbuf: [rsa.max_modulus_len]u8 = undefined;
+    const raw = try rsa.signPkcs1v15(&hk.rsa.secret_key, std.crypto.hash.Sha1, &h, &sbuf);
+    var bb: [rsa.max_modulus_len + 32]u8 = undefined;
+    var bw: std.Io.Writer = .fixed(&bb);
+    try messages.writeString(&bw, "ssh-rsa");
+    try messages.writeString(&bw, raw);
+    try transport.verifySignature("ssh-rsa", blob, bw.buffered(), &h);
+    var h2 = h;
+    h2[19] ^= 1;
+    try t.expectError(error.HostKeyVerificationFailed, transport.verifySignature("ssh-rsa", blob, bw.buffered(), &h2));
+    // The same SHA-1 signature under an rsa-sha2-256 label fails.
+    var cb: [rsa.max_modulus_len + 32]u8 = undefined;
+    var cw: std.Io.Writer = .fixed(&cb);
+    try messages.writeString(&cw, "rsa-sha2-256");
+    try messages.writeString(&cw, raw);
+    try t.expectError(error.HostKeyVerificationFailed, transport.verifySignature("ssh-rsa", blob, cw.buffered(), &h));
+}
+
+test "Algorithms: legacy opt-ins (SHA-1 KEX, CBC, 3DES, hmac-sha1) negotiate end to end when both sides name them" {
+    var hk: HostKey = undefined;
+    try HostKey.fromOpenSSH(&hk, fixture_ed25519_key, null);
+    for (transport.insecure_kex_algorithms) |kex| {
+        const k = [_][]const u8{kex};
+        const c = [_][]const u8{"aes128-cbc"};
+        const m = [_][]const u8{"hmac-sha1"};
+        const neg = try selfConsistencyWith(&hk, .{ .kex = &k, .ciphers = &c, .macs = &m }, .{ .kex = &k, .ciphers = &c, .macs = &m });
+        try std.testing.expectEqualStrings(kex, neg.kex);
+    }
+    for (transport.insecure_encryption_algorithms) |cipher| {
+        for (transport.insecure_mac_algorithms) |mac| {
+            const c = [_][]const u8{cipher};
+            const m = [_][]const u8{mac};
+            const neg = try selfConsistencyWith(&hk, .{ .ciphers = &c, .macs = &m }, .{ .ciphers = &c, .macs = &m });
+            try std.testing.expectEqualStrings(cipher, neg.cipher_c2s);
+            try std.testing.expectEqualStrings(cipher, neg.cipher_s2c);
+            try std.testing.expectEqualStrings(mac, neg.mac_s2c.?);
+        }
+    }
+}
+
+test "Algorithms: a legacy name on one side only is never negotiated" {
+    var hk: HostKey = undefined;
+    try HostKey.fromOpenSSH(&hk, fixture_ed25519_key, null);
+    // The client opts in, the server keeps its defaults: no common cipher.
+    const c = [_][]const u8{"3des-cbc"};
+    try std.testing.expectError(error.UnsupportedAlgorithm, selfConsistencyWith(&hk, .{ .ciphers = &c }, .{}));
+    // The server opts in to a SHA-1 KEX; the default client never offers it.
+    const k = [_][]const u8{"diffie-hellman-group14-sha1"};
+    try std.testing.expectError(error.UnsupportedAlgorithm, selfConsistencyWith(&hk, .{}, .{ .kex = &k }));
+}
+
 test "self-consistency: our client ↔ our server (ed25519 host key)" {
     var hk: HostKey = undefined;
     try HostKey.fromOpenSSH(&hk, fixture_ed25519_key, null);
@@ -2859,7 +2914,7 @@ test "serverHandshake REJECT: an unsupported configured name is refused before a
     var wbuf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&wbuf);
     var t = transport.Transport.init(&r, &w);
-    const bogus = [_][]const u8{"3des-cbc"};
+    const bogus = [_][]const u8{"arcfour"};
     try std.testing.expectError(error.UnsupportedAlgorithm, serverHandshake(&t, std.testing.allocator, .{
         .host_keys = (&hk)[0..1],
         .algorithms = .{ .ciphers = &bogus },
@@ -2927,7 +2982,7 @@ const DirectKexClient = struct {
         var none: transport.CipherState = .plaintext;
         var res: transport.KexResult = .{};
         if (transport.isDhGexKex(self.kex_name))
-            try transport.dhGexKex(&res, &sr.interface, &sw.interface, .single(&none), .os, dkx_i_c, dkx_i_s, dkx_v_c, dkx_v_s, accept_any_host_key, self.negotiated_host_key_algorithm)
+            try transport.dhGexKexDigest(transport.gexDigest(self.kex_name), &res, &sr.interface, &sw.interface, .single(&none), .os, dkx_i_c, dkx_i_s, dkx_v_c, dkx_v_s, accept_any_host_key, self.negotiated_host_key_algorithm)
         else if (transport.isEcdhNistKex(self.kex_name))
             try transport.ecdhNistKex(&res, &sr.interface, &sw.interface, .single(&none), .os, dkx_i_c, dkx_i_s, dkx_v_c, dkx_v_s, accept_any_host_key, self.kex_name, self.negotiated_host_key_algorithm)
         else
@@ -2968,7 +3023,7 @@ fn directDhConsistency(kex_name: []const u8) !void {
     var none: transport.CipherState = .plaintext;
     var res: transport.KexResult = .{};
     if (transport.isDhGexKex(kex_name))
-        try dhGexKexServer(&res, &sr.interface, &sw.interface, .single(&none), .os, dkx_i_c, dkx_i_s, dkx_v_c, dkx_v_s, &hk, gpa)
+        try dhGexKexServerDigest(transport.gexDigest(kex_name), &res, &sr.interface, &sw.interface, .single(&none), .os, dkx_i_c, dkx_i_s, dkx_v_c, dkx_v_s, .of(&hk), gpa)
     else if (transport.isEcdhNistKex(kex_name))
         try ecdhNistKexServer(&res, &sr.interface, &sw.interface, .single(&none), .os, dkx_i_c, dkx_i_s, dkx_v_c, dkx_v_s, &hk, gpa, kex_name)
     else
@@ -2995,6 +3050,10 @@ test "self-consistency (direct KEX): diffie-hellman-group16-sha512" {
 
 test "self-consistency (direct KEX): diffie-hellman-group-exchange-sha256" {
     try directDhConsistency("diffie-hellman-group-exchange-sha256");
+}
+
+test "self-consistency (direct KEX): the legacy SHA-1 methods (group1, group14, GEX) agree on a 20-byte H" {
+    for (transport.insecure_kex_algorithms) |name| try directDhConsistency(name);
 }
 
 test "gexServerGroup: picks the fixed group closest to n inside [min, max], or none" {

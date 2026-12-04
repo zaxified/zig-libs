@@ -54,6 +54,9 @@ const ChaCha = std.crypto.stream.chacha.ChaCha20With64BitNonce;
 const Poly1305 = std.crypto.onetimeauth.Poly1305;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const HmacSha512 = std.crypto.auth.hmac.sha2.HmacSha512;
+const HmacSha1 = std.crypto.auth.hmac.HmacSha1;
+const Sha1 = std.crypto.hash.Sha1;
+const des = @import("des");
 
 /// The sibling `rsa` module's public-key type — referenced here so a
 /// `HostKeyVerifier` implementation can parse an `rsa-sha2-*` host key with
@@ -196,6 +199,47 @@ pub const mac_algorithms = [_][]const u8{
     "hmac-sha2-512",
 };
 
+/// Legacy algorithms, implemented but never offered or accepted unless the
+/// caller names them in `Algorithms` — the counterpart of Go x/crypto/ssh's
+/// `InsecureAlgorithms()` (`insecureKexAlgos`, `insecureCiphers`,
+/// `insecureMACs`, `insecureHostKeyAlgos`). They exist to reach old servers
+/// and devices; each is weak for a documented reason (SHA-1 collisions, a
+/// 1024-bit MODP group, CBC's padding-oracle history, 3DES's 64-bit block).
+/// Every list here is part of the matching `supported_*` ceiling and of no
+/// default.
+///
+/// `diffie-hellman-group1-sha1` (RFC 4253 §8.1, the RFC 2409 §6.2 1024-bit
+/// Oakley group 2), `diffie-hellman-group14-sha1` (RFC 4253 §8.2) and
+/// `diffie-hellman-group-exchange-sha1` (RFC 4419): the exchange hash and the
+/// KDF run on SHA-1. Both roles.
+pub const insecure_kex_algorithms = [_][]const u8{
+    "diffie-hellman-group14-sha1",
+    "diffie-hellman-group-exchange-sha1",
+    "diffie-hellman-group1-sha1",
+};
+/// `aes128-cbc` / `aes192-cbc` / `aes256-cbc` (RFC 4253 §6.3, RFC 4344 for
+/// the AES names) and `3des-cbc` (RFC 4253 §6.3, three-key EDE via the `des`
+/// module), each with one of `mac_algorithms` or `insecure_mac_algorithms`.
+/// Both roles.
+pub const insecure_encryption_algorithms = [_][]const u8{
+    "aes128-cbc",
+    "aes192-cbc",
+    "aes256-cbc",
+    "3des-cbc",
+};
+/// `hmac-sha1` (RFC 4253 §6.4) and `hmac-sha1-96` (its first 12 bytes; the
+/// key stays 20 bytes). Both roles.
+pub const insecure_mac_algorithms = [_][]const u8{
+    "hmac-sha1",
+    "hmac-sha1-96",
+};
+/// `ssh-rsa` host keys signed with RSA PKCS#1 v1.5 over SHA-1 (RFC 4253
+/// §6.6). The client verifies it; a server here never signs with it, and the
+/// server's `publickey` check never accepts it (see SPEC § Compared with).
+pub const insecure_host_key_algorithms = [_][]const u8{
+    "ssh-rsa",
+};
+
 /// Compression methods this client offers. Only `none` — this module never
 /// implements compression.
 pub const compression_algorithms = [_][]const u8{
@@ -205,10 +249,10 @@ pub const compression_algorithms = [_][]const u8{
 // ── runtime-configurable algorithm lists ───────────────────────────────────
 
 /// Every KEX method this module implements — what `Algorithms.kex` may name.
-/// The lists above are the DEFAULT offers; these are the ceiling. They are
-/// equal today; a name that is implemented but not offered by default (e.g.
-/// a legacy algorithm behind an explicit opt-in) goes here only.
-pub const supported_kex_algorithms = kex_algorithms;
+/// The lists above are the DEFAULT offers; these are the ceiling: the
+/// defaults plus the legacy `insecure_*` names, which only an explicit
+/// `Algorithms` list turns on.
+pub const supported_kex_algorithms = kex_algorithms ++ insecure_kex_algorithms;
 /// Every host-key algorithm a client here can verify (`Algorithms.host_keys`):
 /// the plain defaults plus the OpenSSH host CERTIFICATE algorithms
 /// (`certs.algorithm_names`). Certificates are an opt-in, not a default: a
@@ -218,11 +262,11 @@ pub const supported_kex_algorithms = kex_algorithms;
 /// certificates (`certs.CertChecker.hostKeyVerifier`) lists them in
 /// `Algorithms.host_keys`, usually ahead of the plain names (OpenSSH and Go
 /// put them first).
-pub const supported_host_key_algorithms = server_host_key_algorithms ++ certs.algorithm_names;
+pub const supported_host_key_algorithms = server_host_key_algorithms ++ certs.algorithm_names ++ insecure_host_key_algorithms;
 /// Every cipher implemented by `buildCipher` (`Algorithms.ciphers`).
-pub const supported_encryption_algorithms = encryption_algorithms;
+pub const supported_encryption_algorithms = encryption_algorithms ++ insecure_encryption_algorithms;
 /// Every MAC implemented for a non-AEAD cipher (`Algorithms.macs`).
-pub const supported_mac_algorithms = mac_algorithms;
+pub const supported_mac_algorithms = mac_algorithms ++ insecure_mac_algorithms;
 
 /// The caller's algorithm preferences for one connection, most-preferred
 /// first — the counterpart of Go x/crypto/ssh `Config.KeyExchanges` /
@@ -722,10 +766,18 @@ pub const NoneState = struct {
 /// before anything is decrypted). Per-direction state. `enc_iv` is the
 /// running 128-bit CTR counter, advanced one block per 16 encrypted bytes and
 /// carried across packets (never reset).
+///
+/// The same state carries the legacy CBC ciphers (`insecure_encryption_algorithms`):
+/// with `cbc` set, `enc_iv` is the CBC chaining value (the previous
+/// ciphertext block, RFC 4253 §6.3: carried across packets), and `tdes`
+/// selects three-key 3DES with its 8-byte block. Framing and MAC are the
+/// same as CTR's; only the block size and the mode differ.
 pub const AesCtrHmacState = struct {
-    /// The first 16 (`aes128`) or all 32 (`aes256`) bytes are the key.
+    /// The first 16 (`aes128`), 24 (`aes192`, `tdes`) or all 32 (`aes256`)
+    /// bytes are the key.
     enc_key: [32]u8,
-    key_bits: enum { aes128, aes192, aes256 },
+    key_bits: enum { aes128, aes192, aes256, tdes },
+    /// The first `blockLen()` bytes are the counter (CTR) or chaining value (CBC).
     enc_iv: [16]u8,
     /// The first `macLen()` bytes are the HMAC key (RFC 6668: key = output size).
     mac_key: [64]u8,
@@ -734,9 +786,16 @@ pub const AesCtrHmacState = struct {
     /// See `Chacha20Poly1305State.sequence_number`.
     sequence_number: u32,
     under_key: u32 = 0,
+    /// CBC instead of CTR (`aes*-cbc`, `3des-cbc`).
+    cbc: bool = false,
 
     pub fn macLen(self: *const AesCtrHmacState) usize {
         return self.mac.len();
+    }
+
+    /// The cipher block size: 8 for 3DES, 16 for AES.
+    pub fn blockLen(self: *const AesCtrHmacState) usize {
+        return if (self.key_bits == .tdes) des.block_length else 16;
     }
 };
 
@@ -744,11 +803,27 @@ pub const AesCtrHmacState = struct {
 pub const MacAlgorithm = enum {
     hmac_sha2_256,
     hmac_sha2_512,
+    /// Legacy (`insecure_mac_algorithms`).
+    hmac_sha1,
+    /// Legacy: HMAC-SHA1 cut to its first 12 bytes on the wire.
+    hmac_sha1_96,
 
+    /// The MAC's length on the wire.
     pub fn len(self: MacAlgorithm) usize {
         return switch (self) {
             .hmac_sha2_256 => HmacSha256.mac_length,
             .hmac_sha2_512 => HmacSha512.mac_length,
+            .hmac_sha1 => HmacSha1.mac_length,
+            .hmac_sha1_96 => 12,
+        };
+    }
+
+    /// The HMAC key length: the full output size (RFC 4253 §6.4, RFC 6668
+    /// §2), which for `hmac-sha1-96` is longer than what goes on the wire.
+    pub fn keyLen(self: MacAlgorithm) usize {
+        return switch (self) {
+            .hmac_sha1_96 => HmacSha1.mac_length,
+            else => self.len(),
         };
     }
 
@@ -759,6 +834,8 @@ pub const MacAlgorithm = enum {
             .{ "hmac-sha2-512", MacAlgorithm.hmac_sha2_512, false },
             .{ "hmac-sha2-256-etm@openssh.com", MacAlgorithm.hmac_sha2_256, true },
             .{ "hmac-sha2-512-etm@openssh.com", MacAlgorithm.hmac_sha2_512, true },
+            .{ "hmac-sha1", MacAlgorithm.hmac_sha1, false },
+            .{ "hmac-sha1-96", MacAlgorithm.hmac_sha1_96, false },
         };
         inline for (table) |e| {
             if (std.mem.eql(u8, name, e[0])) return .{ e[1], e[2] };
@@ -767,17 +844,26 @@ pub const MacAlgorithm = enum {
     }
 };
 
-/// HMAC of `seq || parts...` under `st`'s MAC into `out[0..st.macLen()]`.
+/// HMAC of `seq || parts...` under `st`'s MAC into `out[0..st.macLen()]`;
+/// the rest of `out` is zeroed (a truncated MAC compares whole arrays).
 fn packetMac(st: *const AesCtrHmacState, seq: u32, parts: []const []const u8, out: *[64]u8) void {
     var seqb: [4]u8 = undefined;
     std.mem.writeInt(u32, &seqb, seq, .big);
+    @memset(out, 0);
     switch (st.mac) {
         inline else => |m| {
-            const H = if (m == .hmac_sha2_256) HmacSha256 else HmacSha512;
+            const H = switch (m) {
+                .hmac_sha2_256 => HmacSha256,
+                .hmac_sha2_512 => HmacSha512,
+                .hmac_sha1, .hmac_sha1_96 => HmacSha1,
+            };
             var hm = H.init(st.mac_key[0..H.mac_length]);
             hm.update(&seqb);
             for (parts) |p| hm.update(p);
-            hm.final(out[0..H.mac_length]);
+            var full: [H.mac_length]u8 = undefined;
+            hm.final(&full);
+            const n = comptime m.len();
+            @memcpy(out[0..n], full[0..n]);
         },
     }
 }
@@ -789,6 +875,62 @@ fn ctrXor(st: *const AesCtrHmacState, counter: *[16]u8, data: []u8) void {
         .aes128 => aesCtrXor(Aes128.initEnc(st.enc_key[0..16].*), counter, data),
         .aes192 => aesCtrXor(Aes192.initEnc(st.enc_key[0..24].*), counter, data),
         .aes256 => aesCtrXor(Aes256.initEnc(st.enc_key), counter, data),
+        .tdes => unreachable, // `buildCipher` pairs 3DES with CBC only
+    }
+}
+
+/// Encrypt `data` (a whole number of blocks) in place under `st`'s mode,
+/// advancing `iv` (the counter, or the CBC chaining value).
+fn bodyEncrypt(st: *const AesCtrHmacState, iv: *[16]u8, data: []u8) void {
+    if (!st.cbc) return ctrXor(st, iv, data);
+    switch (st.key_bits) {
+        .aes128 => cbcRun(true, Aes128.initEnc(st.enc_key[0..16].*), 16, iv, data),
+        .aes192 => cbcRun(true, Aes192.initEnc(st.enc_key[0..24].*), 16, iv, data),
+        .aes256 => cbcRun(true, Aes256.initEnc(st.enc_key), 16, iv, data),
+        .tdes => {
+            var c = des.TripleDes.init(st.enc_key[0..24].*);
+            defer c.wipe();
+            cbcRun(true, &c, 8, iv, data);
+        },
+    }
+}
+
+/// Decrypt `data` (a whole number of blocks) in place; see `bodyEncrypt`.
+fn bodyDecrypt(st: *const AesCtrHmacState, iv: *[16]u8, data: []u8) void {
+    if (!st.cbc) return ctrXor(st, iv, data);
+    switch (st.key_bits) {
+        .aes128 => cbcRun(false, Aes128.initDec(st.enc_key[0..16].*), 16, iv, data),
+        .aes192 => cbcRun(false, Aes192.initDec(st.enc_key[0..24].*), 16, iv, data),
+        .aes256 => cbcRun(false, Aes256.initDec(st.enc_key), 16, iv, data),
+        .tdes => {
+            var c = des.TripleDes.init(st.enc_key[0..24].*);
+            defer c.wipe();
+            cbcRun(false, &c, 8, iv, data);
+        },
+    }
+}
+
+/// CBC over `data` in place with block size `bs`, the chaining value in
+/// `iv[0..bs]` (left holding the last ciphertext block). `ctx` is an AES
+/// context (`encrypt`/`decrypt`) or a `des.TripleDes` (`encryptBlock`/
+/// `decryptBlock`).
+fn cbcRun(comptime enc: bool, ctx: anytype, comptime bs: usize, iv: *[16]u8, data: []u8) void {
+    std.debug.assert(data.len % bs == 0);
+    const is_des = comptime bs == 8;
+    var i: usize = 0;
+    while (i < data.len) : (i += bs) {
+        const blk: *[bs]u8 = data[i..][0..bs];
+        if (enc) {
+            for (blk, iv[0..bs]) |*b, v| b.* ^= v;
+            const pt = blk.*;
+            if (is_des) ctx.encryptBlock(blk, &pt) else ctx.encrypt(blk, &pt);
+            iv[0..bs].* = blk.*;
+        } else {
+            const ct = blk.*;
+            if (is_des) ctx.decryptBlock(blk, &ct) else ctx.decrypt(blk, &ct);
+            for (blk, iv[0..bs]) |*b, v| b.* ^= v;
+            iv[0..bs].* = ct;
+        }
     }
 }
 
@@ -951,6 +1093,7 @@ fn readPacketBody(r: *std.Io.Reader, cipher: *CipherState, buf: []u8) TransportE
         },
         .aes_ctr_hmac => |*st| {
             const mlen = st.macLen();
+            const block = st.blockLen();
             var counter = st.enc_iv;
             var pkt_len: u32 = undefined;
             var total_pt: usize = undefined;
@@ -963,25 +1106,24 @@ fn readPacketBody(r: *std.Io.Reader, cipher: *CipherState, buf: []u8) TransportE
                 const lenb = try r.takeArray(4);
                 @memcpy(buf[0..4], lenb);
                 pkt_len = std.mem.readInt(u32, buf[0..4], .big);
-                if (pkt_len < 16 or pkt_len % 16 != 0 or pkt_len > messages.max_wire_string_len) return error.ProtocolError;
+                if (pkt_len < block or pkt_len % block != 0 or pkt_len > messages.max_wire_string_len) return error.ProtocolError;
                 total_pt = 4 + @as(usize, pkt_len);
                 if (total_pt + mlen > buf.len) return error.PacketTooLarge;
                 try r.readSliceAll(buf[4..total_pt]);
                 try r.readSliceAll(mac_recv[0..mlen]);
                 packetMac(st, st.sequence_number, &.{buf[0..total_pt]}, &mac);
                 if (!std.crypto.timing_safe.eql([64]u8, mac, mac_recv)) return error.MacVerificationFailed;
-                ctrXor(st, &counter, buf[4..total_pt]);
+                bodyDecrypt(st, &counter, buf[4..total_pt]);
             } else {
-                const b0 = try r.takeArray(16);
-                @memcpy(buf[0..16], b0);
-                ctrXor(st, &counter, buf[0..16]);
+                try r.readSliceAll(buf[0..block]);
+                bodyDecrypt(st, &counter, buf[0..block]);
                 pkt_len = std.mem.readInt(u32, buf[0..4], .big);
                 total_pt = 4 + @as(usize, pkt_len);
-                if (pkt_len < 12 or total_pt % 16 != 0 or pkt_len > messages.max_wire_string_len) return error.ProtocolError;
+                if (pkt_len < 12 or total_pt % block != 0 or pkt_len > messages.max_wire_string_len) return error.ProtocolError;
                 if (total_pt + mlen > buf.len) return error.PacketTooLarge;
-                if (total_pt > 16) {
-                    try r.readSliceAll(buf[16..total_pt]);
-                    ctrXor(st, &counter, buf[16..total_pt]);
+                if (total_pt > block) {
+                    try r.readSliceAll(buf[block..total_pt]);
+                    bodyDecrypt(st, &counter, buf[block..total_pt]);
                 }
                 try r.readSliceAll(mac_recv[0..mlen]);
                 packetMac(st, st.sequence_number, &.{buf[0..total_pt]}, &mac);
@@ -1120,7 +1262,7 @@ fn writePacketBody(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, pa
             try bumpSequence(&st.sequence_number, &st.under_key);
         },
         .aes_ctr_hmac => |*st| {
-            const block: usize = 16;
+            const block = st.blockLen();
             const mlen = st.macLen();
             // Encrypt-then-MAC aligns what is encrypted; encrypt-and-MAC
             // aligns the whole packet, length field included.
@@ -1136,11 +1278,11 @@ fn writePacketBody(w: *std.Io.Writer, cipher: *CipherState, entropy: Entropy, pa
             entropy.fill(buf[5 + payload.len .. total_pt]);
             var mac: [64]u8 = undefined;
             if (st.etm) {
-                ctrXor(st, &st.enc_iv, buf[4..total_pt]);
+                bodyEncrypt(st, &st.enc_iv, buf[4..total_pt]);
                 packetMac(st, st.sequence_number, &.{buf[0..total_pt]}, &mac);
             } else {
                 packetMac(st, st.sequence_number, &.{buf[0..total_pt]}, &mac);
-                ctrXor(st, &st.enc_iv, buf[0..total_pt]);
+                bodyEncrypt(st, &st.enc_iv, buf[0..total_pt]);
             }
             @memcpy(buf[total_pt .. total_pt + mlen], mac[0..mlen]);
             try w.writeAll(buf[0 .. total_pt + mlen]);
@@ -1472,7 +1614,13 @@ fn checkHostKeyAlgorithmAgreement(
     key_type: []const u8,
     sig_blob: []const u8,
 ) TransportError!void {
-    const expected_blob_type = keyBlobTypeFor(negotiated_algorithm) orelse return error.UnsupportedAlgorithm;
+    // `ssh-rsa` (SHA-1, `insecure_host_key_algorithms`) is a host-key name
+    // only: `keyBlobTypeFor` also gates `publickey` userauth, which never
+    // accepts it.
+    const expected_blob_type = if (std.mem.eql(u8, negotiated_algorithm, "ssh-rsa"))
+        "ssh-rsa"
+    else
+        keyBlobTypeFor(negotiated_algorithm) orelse return error.UnsupportedAlgorithm;
     if (!std.mem.eql(u8, key_type, expected_blob_type)) return error.HostKeyVerificationFailed;
     var sr = SliceReader{ .b = sig_blob };
     const sig_algo = try sr.string();
@@ -1524,6 +1672,11 @@ pub fn verifySignature(key_type: []const u8, k_s: []const u8, sig_blob: []const 
             rsa.verifyPkcs1v15(pk, Sha256, h, sig_bytes) catch return error.HostKeyVerificationFailed;
         } else if (std.mem.eql(u8, sig_algo, "rsa-sha2-512")) {
             rsa.verifyPkcs1v15(pk, Sha512, h, sig_bytes) catch return error.HostKeyVerificationFailed;
+        } else if (std.mem.eql(u8, sig_algo, "ssh-rsa")) {
+            // Legacy SHA-1 (RFC 4253 §6.6). Reached only from the KEX host-key
+            // check when the caller opted into `ssh-rsa`: `publickey` userauth
+            // refuses the name before it gets here (`keyBlobTypeFor`).
+            rsa.verifyPkcs1v15(pk, Sha1, h, sig_bytes) catch return error.HostKeyVerificationFailed;
         } else return error.UnsupportedAlgorithm;
     } else if (std.mem.eql(u8, key_type, "ecdsa-sha2-nistp256")) {
         try verifyEcdsa(EcdsaP256, "nistp256", k_s, sig_bytes, h);
@@ -2030,6 +2183,14 @@ const group14_prime_hex =
 const group16_prime_hex =
     "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AAAC42DAD33170D04507A33A85521ABDF1CBA64ECFB850458DBEF0A8AEA71575D060C7DB3970F85A6E1E4C7ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6BF12FFA06D98A0864D87602733EC86A64521F2B18177B200CBBE117577A615D6C770988C0BAD946E208E24FA074E5AB3143DB5BFCE0FD108E4B82D120A92108011A723C12A787E6D788719A10BDBA5B2699C327186AF4E23C1A946834B6150BDA2583E9CA2AD44CE8DBBBC2DB04DE8EF92E8EFC141FBECAA6287C59474E6BC05D99B2964FA090C3A2233BA186515BE7ED1F612970CEE2D7AFB81BDD762170481CD0069127D5B05AA993B4EA988D8FDDC186FFB7DC90A6C08F4DF435C934063199FFFFFFFFFFFFFFFF";
 
+/// RFC 2409 §6.2 1024-bit MODP group ("Oakley group 2",
+/// `diffie-hellman-group1-sha1`, RFC 4253 §8.1): `p = 2^1024 - 2^960 - 1 +
+/// 2^64 * (floor(2^894 * pi) + 129093)`. It shares its leading digits with
+/// the RFC 3526 primes (the test "group1 prime" checks that). Generator 2.
+/// Legacy only (`insecure_kex_algorithms`).
+const group1_prime_hex =
+    "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE65381FFFFFFFFFFFFFFFF";
+
 /// Decode a compile-time hex string into a byte array.
 fn hexBytes(comptime hex: []const u8) [hex.len / 2]u8 {
     @setEvalBranchQuota(20000);
@@ -2038,6 +2199,7 @@ fn hexBytes(comptime hex: []const u8) [hex.len / 2]u8 {
     return out;
 }
 
+const group1_prime = hexBytes(group1_prime_hex);
 const group14_prime = hexBytes(group14_prime_hex);
 const group16_prime = hexBytes(group16_prime_hex);
 
@@ -2060,6 +2222,7 @@ fn decrementBigEndian(comptime n: usize, bytes: [n]u8) [n]u8 {
     return out;
 }
 
+const group1_prime_minus_1 = decrementBigEndian(group1_prime.len, group1_prime);
 const group14_prime_minus_1 = decrementBigEndian(group14_prime.len, group14_prime);
 const group16_prime_minus_1 = decrementBigEndian(group16_prime.len, group16_prime);
 
@@ -2082,15 +2245,26 @@ pub const DhGroup = struct {
     /// `prime - 1`, precomputed, for the RFC 4253 §8 `1 < e,f < p-1` upper-
     /// bound peer-value check (`magnitudeGreaterOrEqual`).
     prime_minus_1: []const u8,
-    /// true → SHA-512 (group16), false → SHA-256 (group14).
+    /// true → SHA-512 (group16), false → SHA-256 (group14) unless `sha1`.
     sha512: bool,
+    /// true → SHA-1 (the legacy `-sha1` methods); `sha512` is then false.
+    sha1: bool = false,
 
     pub fn forName(name: []const u8) ?DhGroup {
         if (std.mem.eql(u8, name, "diffie-hellman-group14-sha256"))
             return .{ .prime = &group14_prime, .prime_minus_1 = &group14_prime_minus_1, .sha512 = false };
         if (std.mem.eql(u8, name, "diffie-hellman-group16-sha512"))
             return .{ .prime = &group16_prime, .prime_minus_1 = &group16_prime_minus_1, .sha512 = true };
+        if (std.mem.eql(u8, name, "diffie-hellman-group14-sha1"))
+            return .{ .prime = &group14_prime, .prime_minus_1 = &group14_prime_minus_1, .sha512 = false, .sha1 = true };
+        if (std.mem.eql(u8, name, "diffie-hellman-group1-sha1"))
+            return .{ .prime = &group1_prime, .prime_minus_1 = &group1_prime_minus_1, .sha512 = false, .sha1 = true };
         return null;
+    }
+
+    /// The exchange-hash digest of this method.
+    pub fn digest(self: DhGroup) KexDigest {
+        return if (self.sha1) .sha1 else if (self.sha512) .sha512 else .sha256;
     }
 
     /// RFC 4253 §8: `1 < v < p-1`. Rejects `v == 0`, `v == 1`, `v >= p-1`
@@ -2104,6 +2278,55 @@ pub const DhGroup = struct {
         return false;
     }
 };
+
+/// The hash a finite-field DH method (fixed group or GEX) runs its exchange
+/// hash and KDF on.
+pub const KexDigest = enum {
+    sha1,
+    sha256,
+    sha512,
+
+    fn Hash(comptime d: KexDigest) type {
+        return switch (d) {
+            .sha1 => Sha1,
+            .sha256 => Sha256,
+            .sha512 => Sha512,
+        };
+    }
+};
+
+/// RFC 4253 §8 `H = HASH(V_C || V_S || I_C || I_S || K_S || e || f || K)`
+/// for a fixed-group method into `res` (`exchange_hash`, `hash_len`); both
+/// roles call it. `e`, `f`, `k` are minimal magnitudes, hashed as mpints.
+pub fn dhGroupExchangeHash(
+    res: *KexResult,
+    d: KexDigest,
+    client_id: []const u8,
+    server_id: []const u8,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    k_s: []const u8,
+    e: []const u8,
+    f: []const u8,
+    k: []const u8,
+) void {
+    switch (d) {
+        inline else => |dd| {
+            const H = dd.Hash();
+            var sh = H.init(.{});
+            hashStringH(H, &sh, client_id);
+            hashStringH(H, &sh, server_id);
+            hashStringH(H, &sh, client_kexinit_payload);
+            hashStringH(H, &sh, server_kexinit_payload);
+            hashStringH(H, &sh, k_s);
+            hashMpint(H, &sh, e);
+            hashMpint(H, &sh, f);
+            hashMpint(H, &sh, k);
+            sh.final(res.exchange_hash[0..H.digest_length]);
+            res.hash_len = H.digest_length;
+        },
+    }
+}
 
 /// The largest DH-group prime magnitude byte length (group16, 4096-bit).
 pub const dh_max_prime_len = group16_prime.len;
@@ -2139,6 +2362,7 @@ pub fn hashStringH(comptime H: type, sh: *H, data: []const u8) void {
 /// jump in ReleaseFast, so the DH secret's 4-bit windows leaked here.
 pub fn dhPowModPrime(prime_be: []const u8, base_be: []const u8, exp_be: []const u8, out: []u8) TransportError![]const u8 {
     return switch (prime_be.len) {
+        group1_prime.len => dhPowN(1024, prime_be, base_be, exp_be, out),
         group14_prime.len => dhPowN(2048, prime_be, base_be, exp_be, out),
         group16_prime.len => dhPowN(4096, prime_be, base_be, exp_be, out),
         else => error.KexFailed,
@@ -2282,30 +2506,8 @@ fn dhGroupKexBody(
     defer std.crypto.secureZero(u8, &kbuf);
     const k_mag = try dhPowModPrime(group.prime, f_mag, xb, &kbuf);
 
-    var res = KexResult{ .hash_len = if (group.sha512) 64 else 32 };
-    if (group.sha512) {
-        var sh = Sha512.init(.{});
-        hashStringH(Sha512, &sh, client_id);
-        hashStringH(Sha512, &sh, server_id);
-        hashStringH(Sha512, &sh, client_kexinit_payload);
-        hashStringH(Sha512, &sh, server_kexinit_payload);
-        hashStringH(Sha512, &sh, k_s);
-        hashMpint(Sha512, &sh, e);
-        hashMpint(Sha512, &sh, f_mag);
-        hashMpint(Sha512, &sh, k_mag);
-        sh.final(res.exchange_hash[0..64]);
-    } else {
-        var sh = Sha256.init(.{});
-        hashStringH(Sha256, &sh, client_id);
-        hashStringH(Sha256, &sh, server_id);
-        hashStringH(Sha256, &sh, client_kexinit_payload);
-        hashStringH(Sha256, &sh, server_kexinit_payload);
-        hashStringH(Sha256, &sh, k_s);
-        hashMpint(Sha256, &sh, e);
-        hashMpint(Sha256, &sh, f_mag);
-        hashMpint(Sha256, &sh, k_mag);
-        sh.final(res.exchange_hash[0..32]);
-    }
+    var res = KexResult{};
+    dhGroupExchangeHash(&res, group.digest(), client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, e, f_mag, k_mag);
 
     // K into the result's KDF-encoding buffer as an mpint.
     {
@@ -2323,9 +2525,17 @@ fn dhGroupKexBody(
 // ── DH group exchange (RFC 4419: diffie-hellman-group-exchange-sha256) ─────
 
 pub const dh_gex_name = "diffie-hellman-group-exchange-sha256";
+/// The legacy SHA-1 variant (`insecure_kex_algorithms`): the same exchange,
+/// hashed with SHA-1 (RFC 4419 §4.1).
+pub const dh_gex_sha1_name = "diffie-hellman-group-exchange-sha1";
 
 pub fn isDhGexKex(name: []const u8) bool {
-    return std.mem.eql(u8, name, dh_gex_name);
+    return std.mem.eql(u8, name, dh_gex_name) or std.mem.eql(u8, name, dh_gex_sha1_name);
+}
+
+/// The exchange-hash digest of a GEX method name (`isDhGexKex`).
+pub fn gexDigest(name: []const u8) KexDigest {
+    return if (std.mem.eql(u8, name, dh_gex_sha1_name)) .sha1 else .sha256;
 }
 
 /// RFC 4419 message numbers. They reuse 31..33 of the fixed-group exchange
@@ -2429,29 +2639,54 @@ pub fn gexFinish(
     f: []const u8,
     k_mag: []const u8,
 ) TransportError!void {
+    return gexFinishDigest(.sha256, res, client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, req, p, g, e, f, k_mag);
+}
+
+/// `gexFinish` with the method's digest `d` (`gexDigest`): SHA-1 for
+/// `diffie-hellman-group-exchange-sha1`.
+pub fn gexFinishDigest(
+    d: KexDigest,
+    res: *KexResult,
+    client_id: []const u8,
+    server_id: []const u8,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    k_s: []const u8,
+    req: [3]u32,
+    p: []const u8,
+    g: []const u8,
+    e: []const u8,
+    f: []const u8,
+    k_mag: []const u8,
+) TransportError!void {
     {
         var kw: std.Io.Writer = .fixed(&res.k_enc);
         messages.writeMpint(&kw, k_mag) catch return error.KexFailed;
         res.k_enc_len = @intCast(kw.buffered().len);
     }
-    res.hash_len = 32;
-    var sh = Sha256.init(.{});
-    hashStringH(Sha256, &sh, client_id);
-    hashStringH(Sha256, &sh, server_id);
-    hashStringH(Sha256, &sh, client_kexinit_payload);
-    hashStringH(Sha256, &sh, server_kexinit_payload);
-    hashStringH(Sha256, &sh, k_s);
-    for (req) |v| {
-        var b: [4]u8 = undefined;
-        std.mem.writeInt(u32, &b, v, .big);
-        sh.update(&b);
+    switch (d) {
+        inline else => |dd| {
+            const H = dd.Hash();
+            res.hash_len = H.digest_length;
+            var sh = H.init(.{});
+            hashStringH(H, &sh, client_id);
+            hashStringH(H, &sh, server_id);
+            hashStringH(H, &sh, client_kexinit_payload);
+            hashStringH(H, &sh, server_kexinit_payload);
+            hashStringH(H, &sh, k_s);
+            for (req) |v| {
+                var b: [4]u8 = undefined;
+                std.mem.writeInt(u32, &b, v, .big);
+                sh.update(&b);
+            }
+            hashMpint(H, &sh, p);
+            hashMpint(H, &sh, g);
+            hashMpint(H, &sh, e);
+            hashMpint(H, &sh, f);
+            sh.update(res.k_enc[0..res.k_enc_len]);
+            sh.final(res.exchange_hash[0..H.digest_length]);
+        },
     }
-    hashMpint(Sha256, &sh, p);
-    hashMpint(Sha256, &sh, g);
-    hashMpint(Sha256, &sh, e);
-    hashMpint(Sha256, &sh, f);
-    sh.update(res.k_enc[0..res.k_enc_len]);
-    sh.final(res.exchange_hash[0..32]);
 }
 
 /// diffie-hellman-group-exchange-sha256 client side (see the body below).
@@ -2471,7 +2706,26 @@ pub fn dhGexKex(
     policy: HostKeyPolicy,
     negotiated_host_key_algorithm: []const u8,
 ) TransportError!void {
-    return burn.run(burn.kex_gex_burn, TransportError!void, dhGexKexBody, .{ out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, policy, negotiated_host_key_algorithm });
+    return dhGexKexDigest(.sha256, out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, policy, negotiated_host_key_algorithm);
+}
+
+/// `dhGexKex` for the method digest `d` (`gexDigest` of the negotiated
+/// name): `.sha1` runs the legacy `diffie-hellman-group-exchange-sha1`.
+pub fn dhGexKexDigest(
+    d: KexDigest,
+    out: *KexResult,
+    r: *std.Io.Reader,
+    w: *std.Io.Writer,
+    ciphers: CipherPair,
+    entropy: Entropy,
+    client_kexinit_payload: []const u8,
+    server_kexinit_payload: []const u8,
+    client_id: []const u8,
+    server_id: []const u8,
+    policy: HostKeyPolicy,
+    negotiated_host_key_algorithm: []const u8,
+) TransportError!void {
+    return burn.run(burn.kex_gex_burn, TransportError!void, dhGexKexBody, .{ d, out, r, w, ciphers, entropy, client_kexinit_payload, server_kexinit_payload, client_id, server_id, policy, negotiated_host_key_algorithm });
 }
 
 /// RFC 4419 §3 client: GEX_REQUEST(min, n, max) → GEX_GROUP(p, g), checked
@@ -2479,6 +2733,7 @@ pub fn dhGexKex(
 /// Go and OpenSSH, p is not tested for primality) → GEX_INIT(e) →
 /// GEX_REPLY(K_S, f, sig), then the same host-key gate as every method.
 fn dhGexKexBody(
+    d: KexDigest,
     out: *KexResult,
     r: *std.Io.Reader,
     w: *std.Io.Writer,
@@ -2547,7 +2802,7 @@ fn dhGexKexBody(
     const k_mag = try gexPow(&m, f, xb, &kbuf);
 
     out.* = .{};
-    try gexFinish(out, client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, req, pc, gc, e, f, k_mag);
+    try gexFinishDigest(d, out, client_id, server_id, client_kexinit_payload, server_kexinit_payload, k_s, req, pc, gc, e, f, k_mag);
     try gateHostKey(policy, k_s, sig, out.hash(), negotiated_host_key_algorithm);
     Sha256.hash(k_s, &out.host_key_digest, .{});
 }
@@ -2805,15 +3060,31 @@ fn deriveKeyBytesH(comptime H: type, out: []u8, letter: u8, k_enc: []const u8, h
 }
 
 /// Derive `out` for one key letter, dispatching on the KEX method's hash width
-/// (`hash_len` 32 → SHA-256, 48 → SHA-384, 64 → SHA-512).
+/// (`hash_len` 20 → SHA-1, 32 → SHA-256, 48 → SHA-384, 64 → SHA-512).
 fn deriveKey(out: []u8, letter: u8, k_enc: []const u8, h: []const u8, session_id: []const u8, hash_len: u8) void {
-    if (hash_len == 64) {
+    if (hash_len == 20) {
+        deriveKeyBytesH(Sha1, out, letter, k_enc, h, session_id);
+    } else if (hash_len == 64) {
         deriveKeyBytesH(Sha512, out, letter, k_enc, h, session_id);
     } else if (hash_len == 48) {
         deriveKeyBytesH(Sha384, out, letter, k_enc, h, session_id);
     } else {
         deriveKeyBytesH(Sha256, out, letter, k_enc, h, session_id);
     }
+}
+
+/// The non-AEAD block ciphers `AesCtrHmacState` runs: key size and mode.
+fn blockCipherFor(name: []const u8) ?struct { kb: @FieldType(AesCtrHmacState, "key_bits"), cbc: bool } {
+    const table = .{
+        .{ "aes128-ctr", .aes128, false }, .{ "aes192-ctr", .aes192, false },
+        .{ "aes256-ctr", .aes256, false }, .{ "aes128-cbc", .aes128, true },
+        .{ "aes192-cbc", .aes192, true },  .{ "aes256-cbc", .aes256, true },
+        .{ "3des-cbc", .tdes, true },
+    };
+    inline for (table) |e| {
+        if (std.mem.eql(u8, name, e[0])) return .{ .kb = e[1], .cbc = e[2] };
+    }
+    return null;
 }
 
 /// Build the installed `CipherState` for one direction from a negotiated
@@ -2836,32 +3107,28 @@ fn buildCipher(name: []const u8, mac_name: ?[]const u8, dir: Direction, kr: *con
             .key_header = km[32..64].*,
             .sequence_number = seq,
         } };
-    } else if (std.mem.eql(u8, name, "aes256-ctr") or std.mem.eql(u8, name, "aes192-ctr") or
-        std.mem.eql(u8, name, "aes128-ctr"))
-    {
+    } else if (blockCipherFor(name)) |bc| {
         const m = MacAlgorithm.fromName(mac_name orelse return error.UnsupportedAlgorithm) orelse
             return error.UnsupportedAlgorithm;
-        const kb: @FieldType(AesCtrHmacState, "key_bits") = if (std.mem.eql(u8, name, "aes256-ctr"))
-            .aes256
-        else if (std.mem.eql(u8, name, "aes192-ctr")) .aes192 else .aes128;
-        const key_len: usize = switch (kb) {
+        const key_len: usize = switch (bc.kb) {
             .aes128 => 16,
-            .aes192 => 24,
+            .aes192, .tdes => 24,
             .aes256 => 32,
         };
         var st: AesCtrHmacState = .{
             .enc_key = @splat(0),
-            .key_bits = kb,
-            .enc_iv = undefined,
+            .key_bits = bc.kb,
+            .enc_iv = @splat(0),
             .mac_key = @splat(0),
             .mac = m[0],
             .etm = m[1],
             .sequence_number = seq,
+            .cbc = bc.cbc,
         };
-        deriveKey(&st.enc_iv, if (dir == .c2s) 'A' else 'B', k_enc, h, sid, hl);
+        deriveKey(st.enc_iv[0..st.blockLen()], if (dir == .c2s) 'A' else 'B', k_enc, h, sid, hl);
         deriveKey(st.enc_key[0..key_len], if (dir == .c2s) 'C' else 'D', k_enc, h, sid, hl);
-        // RFC 6668 §2: the HMAC key is as long as its output.
-        deriveKey(st.mac_key[0..m[0].len()], if (dir == .c2s) 'E' else 'F', k_enc, h, sid, hl);
+        // RFC 6668 §2 / RFC 4253 §6.4: the HMAC key is as long as its output.
+        deriveKey(st.mac_key[0..m[0].keyLen()], if (dir == .c2s) 'E' else 'F', k_enc, h, sid, hl);
         return .{ .aes_ctr_hmac = st };
     } else if (std.mem.eql(u8, name, "aes256-gcm@openssh.com") or
         std.mem.eql(u8, name, "aes128-gcm@openssh.com"))
@@ -3641,7 +3908,7 @@ fn clientKexRoundBody(
     else if (isEcdhNistKex(neg.kex))
         try ecdhNistKex(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, policy, neg.kex, neg.host_key)
     else if (isDhGexKex(neg.kex))
-        try dhGexKex(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, policy, neg.host_key)
+        try dhGexKexDigest(gexDigest(neg.kex), &kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, policy, neg.host_key)
     else
         try dhGroupKex(&kex_result, t.reader, t.writer, ciphers, t.entropy, i_c, i_s, v_c, v_s, policy, neg.kex, neg.host_key);
 
@@ -3738,7 +4005,7 @@ test "Algorithms.validate: defaults pass; empty, unknown, duplicate and pseudo-a
     try (Algorithms{}).validate();
     const empty: []const []const u8 = &.{};
     try t.expectError(error.UnsupportedAlgorithm, (Algorithms{ .macs = empty }).validate());
-    const unknown = [_][]const u8{ "chacha20-poly1305@openssh.com", "3des-cbc" };
+    const unknown = [_][]const u8{ "chacha20-poly1305@openssh.com", "arcfour" };
     try t.expectError(error.UnsupportedAlgorithm, (Algorithms{ .ciphers = &unknown }).validate());
     const dup = [_][]const u8{ "curve25519-sha256", "curve25519-sha256" };
     try t.expectError(error.UnsupportedAlgorithm, (Algorithms{ .kex = &dup }).validate());
@@ -4604,7 +4871,7 @@ test "buildCipher: the negotiated MAC name selects the HMAC and the EtM framing"
             try t.expect(std.mem.allEqual(u8, cs.aes_ctr_hmac.mac_key[m[0].len()..], 0));
         }
         try t.expectError(error.UnsupportedAlgorithm, buildCipher(cipher, null, .c2s, &kr, &sid, 0));
-        try t.expectError(error.UnsupportedAlgorithm, buildCipher(cipher, "hmac-sha1", .c2s, &kr, &sid, 0));
+        try t.expectError(error.UnsupportedAlgorithm, buildCipher(cipher, "hmac-md5", .c2s, &kr, &sid, 0));
     }
 }
 
@@ -7045,4 +7312,362 @@ test "verifyCertHostSignature: the cert type and the signature name are checked 
     defer gpa.free(bad);
     try t.expectError(error.HostKeyVerificationFailed, verifyCertHostSignature(pol, alg, cert_type, cert, bad, h));
     try t.expect(failure == .bad_signature);
+}
+
+// ── legacy opt-ins (insecure_*) ─────────────────────────────────────────────
+
+test "insecure algorithms: in the supported ceiling, in no default list" {
+    const t = std.testing;
+    const pairs = .{
+        .{ &insecure_kex_algorithms, &kex_algorithms, &supported_kex_algorithms },
+        .{ &insecure_encryption_algorithms, &encryption_algorithms, &supported_encryption_algorithms },
+        .{ &insecure_mac_algorithms, &mac_algorithms, &supported_mac_algorithms },
+        .{ &insecure_host_key_algorithms, &server_host_key_algorithms, &supported_host_key_algorithms },
+    };
+    inline for (pairs) |p| {
+        for (p[0]) |name| {
+            try t.expect(canonicalName(p[1], name) == null);
+            try t.expect(canonicalName(p[2], name) != null);
+        }
+    }
+    // A default `Algorithms` validates and offers none of them; naming them
+    // explicitly is accepted.
+    try (Algorithms{}).validate();
+    try (Algorithms{
+        .kex = &insecure_kex_algorithms,
+        .ciphers = &insecure_encryption_algorithms,
+        .macs = &insecure_mac_algorithms,
+        .host_keys = &insecure_host_key_algorithms,
+    }).validate();
+    // `ssh-rsa` is a host-key name only: `publickey` userauth's gate refuses it.
+    try t.expect(keyBlobTypeFor("ssh-rsa") == null);
+    try t.expect(canonicalName(&public_key_algorithms, "ssh-rsa") == null);
+    // Removed upstream and not implemented here (SPEC § Compared with).
+    const absent = [_][]const u8{ "ssh-dss", "arcfour", "arcfour128", "arcfour256", "blowfish-cbc", "hmac-md5" };
+    for (absent) |name| try t.expectError(error.UnsupportedAlgorithm, (Algorithms{ .ciphers = &.{name} }).validate());
+}
+
+test "legacy KEX names: SHA-1 digest, the right group, GEX by name" {
+    const t = std.testing;
+    const g1 = DhGroup.forName("diffie-hellman-group1-sha1").?;
+    try t.expectEqual(KexDigest.sha1, g1.digest());
+    try t.expectEqual(@as(usize, 128), g1.prime.len);
+    const g14s1 = DhGroup.forName("diffie-hellman-group14-sha1").?;
+    try t.expectEqual(KexDigest.sha1, g14s1.digest());
+    try t.expectEqualSlices(u8, &group14_prime, g14s1.prime);
+    try t.expectEqual(KexDigest.sha256, DhGroup.forName("diffie-hellman-group14-sha256").?.digest());
+    try t.expectEqual(KexDigest.sha512, DhGroup.forName("diffie-hellman-group16-sha512").?.digest());
+    try t.expect(isDhGexKex(dh_gex_sha1_name));
+    try t.expect(isDhGexKex(dh_gex_name));
+    try t.expect(!isDhGexKex("diffie-hellman-group-exchange-sha512"));
+    try t.expectEqual(KexDigest.sha1, gexDigest(dh_gex_sha1_name));
+    try t.expectEqual(KexDigest.sha256, gexDigest(dh_gex_name));
+    // Every insecure KEX name has an implementation behind it.
+    for (insecure_kex_algorithms) |name| try t.expect(isDhGroupKex(name) or isDhGexKex(name));
+}
+
+test "group1 prime: the RFC 2409 Oakley group 2 layout" {
+    const t = std.testing;
+    // 1024 bits, the top and bottom 64 bits all ones (RFC 2409 §6.2), and
+    // the same pi-derived digits as the RFC 3526 primes up to where the
+    // smaller modulus forces its own +129093 correction.
+    try t.expectEqual(@as(usize, 1024), magnitudeBits(&group1_prime));
+    for (group1_prime[0..8]) |b| try t.expectEqual(@as(u8, 0xff), b);
+    for (group1_prime[120..128]) |b| try t.expectEqual(@as(u8, 0xff), b);
+    try t.expectEqualSlices(u8, group14_prime[0..117], group1_prime[0..117]);
+    try t.expect(group14_prime[117] != group1_prime[117]);
+    try t.expectEqual(@as(u8, 0xfe), group1_prime_minus_1[127]);
+}
+
+test "dhGroupExchangeHash: the digest picks the hash and its width" {
+    const t = std.testing;
+    var want: [20]u8 = undefined;
+    var sh = Sha1.init(.{});
+    hashStringH(Sha1, &sh, "V_C");
+    hashStringH(Sha1, &sh, "V_S");
+    hashStringH(Sha1, &sh, "I_C");
+    hashStringH(Sha1, &sh, "I_S");
+    hashStringH(Sha1, &sh, "K_S");
+    hashMpint(Sha1, &sh, &.{0x05});
+    hashMpint(Sha1, &sh, &.{0x81});
+    hashMpint(Sha1, &sh, &.{0x07});
+    sh.final(&want);
+    var res = KexResult{};
+    dhGroupExchangeHash(&res, .sha1, "V_C", "V_S", "I_C", "I_S", "K_S", &.{0x05}, &.{0x81}, &.{0x07});
+    try t.expectEqual(@as(u8, 20), res.hash_len);
+    try t.expectEqualSlices(u8, &want, res.hash());
+    dhGroupExchangeHash(&res, .sha512, "V_C", "V_S", "I_C", "I_S", "K_S", &.{0x05}, &.{0x81}, &.{0x07});
+    try t.expectEqual(@as(u8, 64), res.hash_len);
+    dhGroupExchangeHash(&res, .sha256, "V_C", "V_S", "I_C", "I_S", "K_S", &.{0x05}, &.{0x81}, &.{0x07});
+    try t.expectEqual(@as(u8, 32), res.hash_len);
+
+    // GEX: SHA-1 over the same fields `gexFinish` hashes with SHA-256.
+    var r1 = KexResult{};
+    try gexFinishDigest(.sha1, &r1, "V_C", "V_S", "I_C", "I_S", "K_S", .{ 1, 2, 3 }, &.{0x17}, &.{2}, &.{5}, &.{6}, &.{7});
+    var r2 = KexResult{};
+    try gexFinish(&r2, "V_C", "V_S", "I_C", "I_S", "K_S", .{ 1, 2, 3 }, &.{0x17}, &.{2}, &.{5}, &.{6}, &.{7});
+    try t.expectEqual(@as(u8, 20), r1.hash_len);
+    try t.expectEqual(@as(u8, 32), r2.hash_len);
+    try t.expectEqualSlices(u8, r1.k_enc[0..r1.k_enc_len], r2.k_enc[0..r2.k_enc_len]);
+    var h1: [20]u8 = undefined;
+    var g = Sha1.init(.{});
+    hashStringH(Sha1, &g, "V_C");
+    hashStringH(Sha1, &g, "V_S");
+    hashStringH(Sha1, &g, "I_C");
+    hashStringH(Sha1, &g, "I_S");
+    hashStringH(Sha1, &g, "K_S");
+    g.update(&.{ 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3 });
+    hashMpint(Sha1, &g, &.{0x17});
+    hashMpint(Sha1, &g, &.{2});
+    hashMpint(Sha1, &g, &.{5});
+    hashMpint(Sha1, &g, &.{6});
+    g.update(r1.k_enc[0..r1.k_enc_len]);
+    g.final(&h1);
+    try t.expectEqualSlices(u8, &h1, r1.hash());
+}
+
+test "deriveKey: a 20-byte exchange hash runs the KDF on SHA-1" {
+    const t = std.testing;
+    var out: [24]u8 = undefined;
+    deriveKey(&out, 'C', "K", "H", "S", 20);
+    var want: [24]u8 = undefined;
+    deriveKeyBytesH(Sha1, &want, 'C', "K", "H", "S");
+    try t.expectEqualSlices(u8, &want, &out);
+    // RFC 4253 §7.2: K1 = HASH(K || H || "C" || session_id), then
+    // K2 = HASH(K || H || K1); 24 bytes need two SHA-1 blocks.
+    var k1: [20]u8 = undefined;
+    var s = Sha1.init(.{});
+    s.update("KHCS");
+    s.final(&k1);
+    try t.expectEqualSlices(u8, &k1, out[0..20]);
+    var k2: [20]u8 = undefined;
+    s = Sha1.init(.{});
+    s.update("KH");
+    s.update(&k1);
+    s.final(&k2);
+    try t.expectEqualSlices(u8, k2[0..4], out[20..24]);
+}
+
+test "CBC: AES-128 against NIST SP 800-38A F.2.1/F.2.2, chaining across calls" {
+    const t = std.testing;
+    var st: AesCtrHmacState = .{
+        .enc_key = @splat(0),
+        .key_bits = .aes128,
+        .enc_iv = undefined,
+        .mac_key = @splat(0),
+        .mac = .hmac_sha1,
+        .etm = false,
+        .sequence_number = 0,
+        .cbc = true,
+    };
+    _ = try std.fmt.hexToBytes(st.enc_key[0..16], "2b7e151628aed2a6abf7158809cf4f3c");
+    _ = try std.fmt.hexToBytes(&st.enc_iv, "000102030405060708090a0b0c0d0e0f");
+    var pt: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&pt, "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51");
+    var ct_want: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&ct_want, "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2");
+    var buf = pt;
+    var iv = st.enc_iv;
+    // Two calls of one block each = one call of two blocks (the chaining
+    // value carries over, as it does across packets).
+    bodyEncrypt(&st, &iv, buf[0..16]);
+    bodyEncrypt(&st, &iv, buf[16..32]);
+    try t.expectEqualSlices(u8, &ct_want, &buf);
+    try t.expectEqualSlices(u8, ct_want[16..32], &iv);
+    iv = st.enc_iv;
+    bodyDecrypt(&st, &iv, &buf);
+    try t.expectEqualSlices(u8, &pt, &buf);
+    try t.expectEqualSlices(u8, ct_want[16..32], &iv);
+}
+
+test "CBC: 3DES encrypts what the des module's own CBC decrypts" {
+    const t = std.testing;
+    var st: AesCtrHmacState = .{
+        .enc_key = @splat(0),
+        .key_bits = .tdes,
+        .enc_iv = @splat(0),
+        .mac_key = @splat(0),
+        .mac = .hmac_sha1,
+        .etm = false,
+        .sequence_number = 0,
+        .cbc = true,
+    };
+    for (st.enc_key[0..24], 0..) |*b, i| b.* = @intCast(i * 7 + 1);
+    for (st.enc_iv[0..8], 0..) |*b, i| b.* = @intCast(0xa0 + i);
+    try t.expectEqual(@as(usize, 8), st.blockLen());
+    const pt = "twenty-four byte message";
+    var buf = pt.*;
+    var iv = st.enc_iv;
+    bodyEncrypt(&st, &iv, &buf);
+    try t.expect(!std.mem.eql(u8, pt, &buf));
+    try t.expectEqualSlices(u8, buf[16..24], iv[0..8]);
+    const c = des.TripleDes.init(st.enc_key[0..24].*);
+    try des.decryptCbc(c, st.enc_iv[0..8].*, &buf);
+    try t.expectEqualStrings(pt, &buf);
+}
+
+test "hmac-sha1 / hmac-sha1-96: full and truncated SHA-1 HMAC, rest zeroed, 20-byte key" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 20), MacAlgorithm.hmac_sha1.len());
+    try t.expectEqual(@as(usize, 12), MacAlgorithm.hmac_sha1_96.len());
+    try t.expectEqual(@as(usize, 20), MacAlgorithm.hmac_sha1_96.keyLen());
+    try t.expectEqual(@as(usize, 20), MacAlgorithm.hmac_sha1.keyLen());
+    try t.expectEqual(@as(usize, 64), MacAlgorithm.hmac_sha2_512.keyLen());
+    try t.expect(MacAlgorithm.fromName("hmac-sha1").?[0] == .hmac_sha1);
+    try t.expect(!MacAlgorithm.fromName("hmac-sha1-96").?[1]);
+    var st: AesCtrHmacState = .{
+        .enc_key = @splat(0),
+        .key_bits = .aes128,
+        .enc_iv = @splat(0),
+        .mac_key = @splat(0x0b),
+        .mac = .hmac_sha1,
+        .etm = false,
+        .sequence_number = 0,
+    };
+    var want: [20]u8 = undefined;
+    var h = HmacSha1.init(st.mac_key[0..20]);
+    h.update(&.{ 0, 0, 0, 9 });
+    h.update("abc");
+    h.final(&want);
+    var out: [64]u8 = @splat(0xee);
+    packetMac(&st, 9, &.{"abc"}, &out);
+    try t.expectEqualSlices(u8, &want, out[0..20]);
+    for (out[20..]) |b| try t.expectEqual(@as(u8, 0), b);
+    st.mac = .hmac_sha1_96;
+    @memset(&out, 0xee);
+    packetMac(&st, 9, &.{"abc"}, &out);
+    try t.expectEqualSlices(u8, want[0..12], out[0..12]);
+    for (out[12..]) |b| try t.expectEqual(@as(u8, 0), b);
+}
+
+const legacy_combos = blk: {
+    var out: [15]AesCtrHmacState = undefined;
+    var i: usize = 0;
+    for ([_]@FieldType(AesCtrHmacState, "key_bits"){ .aes128, .aes192, .aes256, .tdes }) |kb| {
+        for ([_]struct { MacAlgorithm, bool }{ .{ .hmac_sha1, false }, .{ .hmac_sha1_96, false }, .{ .hmac_sha2_256, true } }) |m| {
+            out[i] = .{
+                .enc_key = @as([32]u8, @splat(5)),
+                .key_bits = kb,
+                .enc_iv = @as([16]u8, @splat(1)),
+                .mac_key = @as([64]u8, @splat(7)),
+                .mac = m[0],
+                .etm = m[1],
+                .sequence_number = 3,
+                .cbc = true,
+            };
+            i += 1;
+        }
+    }
+    for ([_]MacAlgorithm{ .hmac_sha1, .hmac_sha1_96, .hmac_sha2_512 }) |m| {
+        out[i] = .{
+            .enc_key = @as([32]u8, @splat(5)),
+            .key_bits = .aes128,
+            .enc_iv = @as([16]u8, @splat(1)),
+            .mac_key = @as([64]u8, @splat(7)),
+            .mac = m,
+            .etm = false,
+            .sequence_number = 3,
+        };
+        i += 1;
+    }
+    break :blk out;
+};
+
+test "packet codec round-trip: aes*-cbc / 3des-cbc × hmac-sha1(-96) / EtM, and CTR × SHA-1 (multi-packet)" {
+    const t = std.testing;
+    for (legacy_combos) |combo| {
+        var wc: CipherState = .{ .aes_ctr_hmac = combo };
+        var rc: CipherState = .{ .aes_ctr_hmac = combo };
+        var out: [1024]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&out);
+        try writePacket(&w, &wc, .os, "first legacy packet");
+        const first_len = w.end;
+        try writePacket(&w, &wc, .os, "second legacy packet, another length");
+        const wire = w.buffered();
+        const bl = combo.blockLen();
+        const mlen = combo.mac.len();
+        if (combo.etm) {
+            const len_field = std.mem.readInt(u32, wire[0..4], .big);
+            try t.expectEqual(@as(usize, 4 + len_field + mlen), first_len);
+            try t.expectEqual(@as(u32, 0), len_field % @as(u32, @intCast(bl)));
+        } else {
+            try t.expectEqual(@as(usize, 0), (first_len - mlen) % bl);
+        }
+        var r: std.Io.Reader = .fixed(wire);
+        var rbuf: [512]u8 = undefined;
+        const p1 = try readPacket(&r, &rc, &rbuf);
+        try t.expectEqualStrings("first legacy packet", p1.payload);
+        try t.expectEqual(mlen, p1.mac.len);
+        var rbuf2: [512]u8 = undefined;
+        const p2 = try readPacket(&r, &rc, &rbuf2);
+        try t.expectEqualStrings("second legacy packet, another length", p2.payload);
+        try t.expectEqual(wc.aes_ctr_hmac.enc_iv, rc.aes_ctr_hmac.enc_iv);
+        try t.expectEqual(@as(u32, 5), rc.aes_ctr_hmac.sequence_number);
+        // A flipped MAC or ciphertext octet is refused.
+        for ([_]usize{ first_len - 1, 9 }) |at| {
+            var tampered: [1024]u8 = undefined;
+            @memcpy(tampered[0..wire.len], wire);
+            tampered[at] ^= 0x80;
+            var rc2: CipherState = .{ .aes_ctr_hmac = combo };
+            var r2: std.Io.Reader = .fixed(tampered[0..wire.len]);
+            var rbuf3: [512]u8 = undefined;
+            if (readPacket(&r2, &rc2, &rbuf3)) |_| return error.TestUnexpectedResult else |e| switch (e) {
+                error.MacVerificationFailed, error.ProtocolError, error.PacketTooLarge, error.EndOfStream => {},
+                else => return e,
+            }
+        }
+    }
+}
+
+test "buildCipher: legacy names install CBC/3DES state with the right key, IV and MAC-key sizes" {
+    const t = std.testing;
+    var kr = KexResult{ .hash_len = 20 };
+    @memset(kr.exchange_hash[0..20], 0x33);
+    kr.k_enc[0..5].* = .{ 0, 0, 0, 1, 0x42 };
+    kr.k_enc_len = 5;
+    const sid = kr.hash();
+    const cases = .{
+        .{ "aes128-cbc", .aes128, 16, 16 }, .{ "aes192-cbc", .aes192, 24, 16 },
+        .{ "aes256-cbc", .aes256, 32, 16 }, .{ "3des-cbc", .tdes, 24, 8 },
+    };
+    inline for (cases) |c| {
+        const cs = try buildCipher(c[0], "hmac-sha1-96", .c2s, &kr, sid, 0);
+        const st = cs.aes_ctr_hmac;
+        try t.expect(st.cbc);
+        try t.expectEqual(@as(@FieldType(AesCtrHmacState, "key_bits"), c[1]), st.key_bits);
+        var key: [c[2]]u8 = undefined;
+        deriveKey(&key, 'C', kr.k_enc[0..5], sid, sid, 20);
+        try t.expectEqualSlices(u8, &key, st.enc_key[0..c[2]]);
+        for (st.enc_key[c[2]..]) |b| try t.expectEqual(@as(u8, 0), b);
+        var iv: [c[3]]u8 = undefined;
+        deriveKey(&iv, 'A', kr.k_enc[0..5], sid, sid, 20);
+        try t.expectEqualSlices(u8, &iv, st.enc_iv[0..c[3]]);
+        var mk: [20]u8 = undefined;
+        deriveKey(&mk, 'E', kr.k_enc[0..5], sid, sid, 20);
+        try t.expectEqualSlices(u8, &mk, st.mac_key[0..20]);
+        for (st.mac_key[20..]) |b| try t.expectEqual(@as(u8, 0), b);
+    }
+    const ctr = try buildCipher("aes128-ctr", "hmac-sha1", .s2c, &kr, sid, 0);
+    try t.expect(!ctr.aes_ctr_hmac.cbc);
+    try t.expectError(error.UnsupportedAlgorithm, buildCipher("3des-cbc", null, .c2s, &kr, sid, 0));
+}
+
+test "checkHostKeyAlgorithmAgreement: ssh-rsa pins the SHA-1 signature name both ways" {
+    const t = std.testing;
+    var sb: [64]u8 = undefined;
+    var sw: std.Io.Writer = .fixed(&sb);
+    try messages.writeString(&sw, "ssh-rsa");
+    try messages.writeString(&sw, "sig");
+    const sig_blob = sw.buffered();
+    try checkHostKeyAlgorithmAgreement("ssh-rsa", "ssh-rsa", sig_blob);
+    // Negotiated rsa-sha2-256 but signed ssh-rsa: the weaker hash is refused.
+    try t.expectError(error.HostKeyVerificationFailed, checkHostKeyAlgorithmAgreement("rsa-sha2-256", "ssh-rsa", sig_blob));
+    // Negotiated ssh-rsa with a key of another type.
+    try t.expectError(error.HostKeyVerificationFailed, checkHostKeyAlgorithmAgreement("ssh-rsa", "ssh-ed25519", sig_blob));
+    // Negotiated ssh-rsa, signed rsa-sha2-512: refused too (the name must match exactly).
+    var sb2: [64]u8 = undefined;
+    var sw2: std.Io.Writer = .fixed(&sb2);
+    try messages.writeString(&sw2, "rsa-sha2-512");
+    try messages.writeString(&sw2, "sig");
+    try t.expectError(error.HostKeyVerificationFailed, checkHostKeyAlgorithmAgreement("ssh-rsa", "ssh-rsa", sw2.buffered()));
 }

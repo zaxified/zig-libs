@@ -90,7 +90,7 @@ pub const meta = .{
     // sequence-number/cipher state; nothing shared/global.
     .concurrency = .single_owner,
     .model_after = "RFC 4253/4251/4252/4254 + RFC 8731 (curve25519-sha256) + RFC 8332/8709/5656 + draft-miller-sshm-mldsa44-ed25519-composite-sigs (host+user key algorithms) + RFC 8308 (ext-info / server-sig-algs); design ref ringtailsoftware/misshod (MIT) shape only, no source copied",
-    .deps = .{ "rsa", "montint", "aes192", "p521", "keycodec", "aesgcm", "mlkem", "netaddr" }, // netaddr: the `source-address` critical option's address and CIDR matching; mlkem: ML-KEM-768 of mlkem768x25519-sha256; keycodec: the host-key PEM block walk and its constant-time base64; aesgcm: aes{128,256}-gcm@openssh.com packets (std AES-GCM is 2.6x slower on Zig 0.17, #36256)
+    .deps = .{ "rsa", "montint", "aes192", "p521", "keycodec", "aesgcm", "mlkem", "netaddr", "des" }, // des: the legacy 3des-cbc opt-in (insecure_encryption_algorithms); netaddr: the `source-address` critical option's address and CIDR matching; mlkem: ML-KEM-768 of mlkem768x25519-sha256; keycodec: the host-key PEM block walk and its constant-time base64; aesgcm: aes{128,256}-gcm@openssh.com packets (std AES-GCM is 2.6x slower on Zig 0.17, #36256)
 };
 
 // ── top-level entry points (the three names parts 2 and 3 grew into) ───────
