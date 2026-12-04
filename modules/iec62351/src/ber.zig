@@ -24,6 +24,10 @@
 //!   never a slice past the end.
 
 const std = @import("std");
+const asn1ber = @import("asn1ber");
+
+/// Strict DER lengths, low-number tags, up to `@sizeOf(usize)` length octets.
+const rules: asn1ber.Rules = .{ .policy = .der };
 
 pub const Error = error{
     /// The buffer ends inside the tag, the length, or the content.
@@ -53,55 +57,28 @@ pub const Element = struct {
     }
 };
 
-/// Number of octets `writeHeader` spends on the length field for `n`.
+/// Number of octets `writeHeader` spends on the length field for `n`
+/// (X.690 §8.1.3.5, minimal: `0x80 | k` and k octets above 0x7f).
 pub fn lengthSize(n: usize) usize {
-    if (n < 0x80) return 1;
-    if (n <= 0xff) return 2;
-    if (n <= 0xffff) return 3;
-    if (n <= 0xff_ffff) return 4;
-    return 5;
+    return asn1ber.lengthSize(n);
 }
 
 /// Total encoded size of an element with `content_len` content octets.
 pub fn encodedSize(content_len: usize) usize {
-    return 1 + lengthSize(content_len) + content_len;
+    return asn1ber.tlvSize(content_len);
 }
 
-/// Decode the element at the start of `bytes`.
+/// Decode the element at the start of `bytes` (`asn1ber`'s `.der` policy).
 pub fn read(bytes: []const u8) Error!Element {
+    // Two octets before anything else: a lone `0x1f` is `Truncated` here.
     if (bytes.len < 2) return error.Truncated;
-    const tag = bytes[0];
-    if (tag & 0x1f == 0x1f) return error.UnsupportedTag;
-
-    const first = bytes[1];
-    var content_start: usize = 2;
-    var content_len: usize = undefined;
-    if (first < 0x80) {
-        content_len = first;
-    } else {
-        const n: usize = first & 0x7f;
-        // 0x80 is the indefinite form; 0xff is reserved.
-        if (n == 0 or n == 0x7f) return error.InvalidLength;
-        if (n > @sizeOf(usize)) return error.InvalidLength;
-        if (bytes.len < 2 + n) return error.Truncated;
-        const octets = bytes[2..][0..n];
-        // Minimal encoding: no leading zero octet, and the value must not
-        // have fitted in the short form.
-        if (octets[0] == 0) return error.InvalidLength;
-        var v: usize = 0;
-        for (octets) |b| v = (v << 8) | b;
-        if (v < 0x80) return error.InvalidLength;
-        content_len = v;
-        content_start = 2 + n;
-    }
-
-    // Overflow-safe bound: `content_start` is already <= bytes.len here.
-    if (content_len > bytes.len - content_start) return error.Truncated;
-    return .{
-        .tag = tag,
-        .content = bytes[content_start..][0..content_len],
-        .encoded_len = content_start + content_len,
+    const e = asn1ber.readTlv(rules, bytes) catch |err| return switch (err) {
+        error.Truncated, error.Overrun => error.Truncated,
+        error.HighTagNumber => error.UnsupportedTag,
+        // The last four are `.ber`-only and cannot occur under `.der`.
+        error.IndefiniteLength, error.LengthTooLong, error.NonMinimalLength, error.InvalidTag, error.IndefinitePrimitive, error.MissingEoc, error.TooDeep => error.InvalidLength,
     };
+    return .{ .tag = e.identifier(), .content = e.content, .encoded_len = e.raw.len };
 }
 
 /// `read`, additionally requiring a specific tag.
@@ -114,21 +91,7 @@ pub fn readTagged(bytes: []const u8, tag: u8) Error!Element {
 /// Write an identifier + length into `out`, returning the header size. The
 /// caller writes `content_len` content octets immediately after it.
 pub fn writeHeader(out: []u8, tag: u8, content_len: usize) Error!usize {
-    const hdr = 1 + lengthSize(content_len);
-    if (out.len < hdr) return error.BufferTooSmall;
-    out[0] = tag;
-    if (content_len < 0x80) {
-        out[1] = @intCast(content_len);
-        return 2;
-    }
-    const n = hdr - 2;
-    out[1] = @intCast(0x80 | n);
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        const shift: std.math.Log2Int(usize) = @intCast(8 * (n - 1 - i));
-        out[2 + i] = @truncate(content_len >> shift);
-    }
-    return hdr;
+    return asn1ber.encodeHeader(out, tag, content_len) catch error.BufferTooSmall;
 }
 
 /// Write a complete element (header + `content`) into `out`, returning the
@@ -189,6 +152,11 @@ test "read: rejects indefinite, non-minimal, truncated and high-tag forms" {
     try testing.expectError(error.Truncated, read(&.{ 0x04, 0x05, 1, 2 }));
     try testing.expectError(error.UnsupportedTag, read(&.{ 0xbf, 0x01, 0x00 }));
     try testing.expectError(error.Truncated, read(&.{0x04}));
+    // Pinned edges of the error order: a lone high-tag octet is Truncated
+    // (two octets are required first), the reserved 0xff is InvalidLength.
+    try testing.expectError(error.Truncated, read(&.{0x1f}));
+    try testing.expectError(error.InvalidLength, read(&.{ 0x30, 0xff, 0x00 }));
+    try testing.expectError(error.InvalidLength, read(&.{ 0x30, 0x80 }));
 }
 
 test "writeHeader/writeElement round-trip across the length-form boundary" {
@@ -303,6 +271,21 @@ test "mutation: length-size edges, exact output buffers, 8- and 9-octet lengths"
     try testing.expectEqual(@as(usize, 4), lengthSize(0x1_0000));
     try testing.expectEqual(@as(usize, 4), lengthSize(0xff_ffff));
     try testing.expectEqual(@as(usize, 5), lengthSize(0x100_0000));
+    try testing.expectEqual(@as(usize, 1 + 4 + 0xff_ffff), encodedSize(0xff_ffff));
+    try testing.expectEqual(@as(usize, 1 + 5 + 0x100_0000), encodedSize(0x100_0000));
+    // X.690 §8.1.3.5: 2^32 needs 0x85 + five octets, 2^64 - 1 needs 0x88 +
+    // eight. These used to count five octets for anything over 0xffffff, and
+    // writeHeader wrote a four-octet length truncated from n.
+    if (@sizeOf(usize) == 8) {
+        const n32: usize = @as(usize, 1) << 32;
+        try testing.expectEqual(@as(usize, 6), lengthSize(n32));
+        try testing.expectEqual(@as(usize, 1 + 6 + n32), encodedSize(n32));
+        try testing.expectEqual(@as(usize, 9), lengthSize(std.math.maxInt(usize)));
+        var h: [9]u8 = undefined;
+        try testing.expectEqual(@as(usize, 7), try writeHeader(&h, 0x04, n32));
+        try testing.expectEqualSlices(u8, &.{ 0x04, 0x85, 0x01, 0x00, 0x00, 0x00, 0x00 }, h[0..7]);
+        try testing.expectError(error.BufferTooSmall, writeHeader(h[0..6], 0x04, n32));
+    }
 
     var h4: [4]u8 = undefined;
     try testing.expectEqual(@as(usize, 4), try writeHeader(&h4, 0x30, 0x1ff));

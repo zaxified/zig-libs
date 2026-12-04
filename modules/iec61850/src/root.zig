@@ -82,7 +82,7 @@ pub const meta = .{
     .concurrency = .single_owner,
     .model_after = "ISO 9506 (MMS) as profiled by IEC 61850-8-1, over ISO 8073/8327/8823/8650, plus the IEC 61850-7-2 control model and IEC 61850-6 SCL; wire behaviour cross-checked against captured traffic between two independent third-party stacks, against the Wireshark mms/goose dissectors, and — for SCL — against the GetNameList of the IEDs the parsed files configure (see SPEC.md)",
     // `xml` is used by `scl` alone; every other file here is std-only.
-    .deps = .{"xml"},
+    .deps = .{ "xml", "asn1ber" },
 };
 
 // ── layers ──────────────────────────────────────────────────────────────────
@@ -263,12 +263,14 @@ test {
 
 const testing = std.testing;
 
-test "meta.deps names the one module this one is built on" {
+test "meta.deps names the two modules this one is built on" {
     // SCL is XML, and the sibling `xml` module is a hardened, C14N-grade parser
     // built for XML-DSig. Writing a second one here would be a worse parser and
-    // a second attack surface.
-    try testing.expectEqual(@as(usize, 1), meta.deps.len);
+    // a second attack surface. The BER tag/length layer is the shared
+    // `asn1ber` (full-BER policy), for the same reason.
+    try testing.expectEqual(@as(usize, 2), meta.deps.len);
     try testing.expectEqualStrings("xml", meta.deps[0]);
+    try testing.expectEqualStrings("asn1ber", meta.deps[1]);
 }
 
 test "the MMS and GOOSE halves share one BER codec" {

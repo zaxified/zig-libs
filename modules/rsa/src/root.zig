@@ -123,7 +123,7 @@ pub const meta = .{
     .role = .util, // pure computation (no I/O, no wire framing of its own) -> util, not .codec
     .concurrency = .reentrant, // no shared/global state; PublicKey/SecretKey are plain value types
     .model_after = "RFC 8017 (PKCS#1 v2.2); std.crypto internal RSA (Certificate/rsa)",
-    .deps = .{ "montint", "aescbc", "aes192", "b64ct", "keycodec" }, // b64ct: PEM base64 of private keys written, constant time; keycodec: the PEM block walk, PKCS#8 and SPKI readers; std.crypto.ff carrier + montint modexp hot path; aescbc/aes192: PBES2 encrypted PKCS#8
+    .deps = .{ "asn1ber", "montint", "aescbc", "aes192", "b64ct", "keycodec" }, // b64ct: PEM base64 of private keys written, constant time; keycodec: the PEM block walk, PKCS#8 and SPKI readers; std.crypto.ff carrier + montint modexp hot path; aescbc/aes192: PBES2 encrypted PKCS#8
 };
 
 /// Largest RSA modulus this module supports, in bits: 8192 since 2026-10-14

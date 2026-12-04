@@ -25,7 +25,7 @@ pub const meta = .{
     .role = .client,
     .concurrency = .reentrant,
     .model_after = "RFC 4511 / RFC 4515 / X.690 (written from the specifications)",
-    .deps = .{},
+    .deps = .{"asn1ber"},
 };
 
 pub const ber = @import("ber.zig");

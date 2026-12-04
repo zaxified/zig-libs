@@ -67,7 +67,7 @@ pub const meta = .{
     .role = .client, // manager + reusable wire codec
     .concurrency = .single_owner, // Client owns request-id counter + buffers
     .model_after = "SNMP v1 RFC 1157 + v2c RFC 3416/1905 + v3 RFC 3412/3414/3826/7860; net-snmp behavior",
-    .deps = .{ "aes192", "des" }, // AES-192 and DES block ciphers for privacy (std has neither); the rest is std only
+    .deps = .{ "asn1ber", "aes192", "des" }, // AES-192 and DES block ciphers for privacy (std has neither); the rest is std only
 };
 
 /// BER (ITU-T X.690) codec — the subset SNMP uses.

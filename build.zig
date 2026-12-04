@@ -221,7 +221,7 @@ pub const module_list = [_]Module{
     .{ .name = "mcp", .libs = &.{"os"}, .deps = &.{ "jsontext", "yaml" }, .test_deps = &.{"testkit"} },
     .{ .name = "mcp-http", .libs = &.{"os"}, .deps = &.{ "router", "http", "mcp", "clock", "aaa-gate", "netaddr" }, .test_deps = &.{"testkit"} },
     .{ .name = "coap", .libs = &.{"net"}, .test_deps = &.{"testkit"} },
-    .{ .name = "ldap", .libs = &.{"net"}, .test_deps = &.{"testkit"} }, // minimal LDAPv3 client (bind/search/unbind) + BER + RFC 4515 filters; pg resolves LDAP service entries with it
+    .{ .name = "ldap", .libs = &.{"net"}, .deps = &.{"asn1ber"}, .test_deps = &.{"testkit"} }, // minimal LDAPv3 client (bind/search/unbind) + BER + RFC 4515 filters; pg resolves LDAP service entries with it
     .{ .name = "crc32", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"} },
     .{ .name = "crc32c", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"} },
     .{ .name = "crc64", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"} },
@@ -270,7 +270,7 @@ pub const module_list = [_]Module{
     .{ .name = "wipealloc", .libs = &.{"crypto"} },
     .{ .name = "hashdigest", .libs = &.{ "crypto", "storage" }, .deps = &.{"sha2"}, .test_deps = &.{"testkit"} },
     .{ .name = "sealedbox", .libs = &.{"crypto"}, .deps = &.{ "ct25519", "b64ct", "chachapoly" }, .test_deps = &.{"testkit"} },
-    .{ .name = "rsa", .libs = &.{ "crypto", "net", "web" }, .deps = &.{ "montint", "aescbc", "aes192", "b64ct", "keycodec" }, .test_deps = &.{"testkit"}, .heavy = true },
+    .{ .name = "rsa", .libs = &.{ "crypto", "net", "web" }, .deps = &.{ "asn1ber", "montint", "aescbc", "aes192", "b64ct", "keycodec" }, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "blindrsa", .libs = &.{"crypto"}, .deps = &.{"rsa"}, .test_deps = &.{"testkit"} },
     .{ .name = "ssh", .libs = &.{"net"}, .deps = &.{ "rsa", "montint", "aes192", "p521", "keycodec", "aesgcm", "mlkem", "netaddr" }, .test_deps = &.{"testkit"}, .heavy = true, .live = true },
     .{ .name = "netconf", .libs = &.{"net"}, .deps = &.{ "ssh", "xml" }, .test_deps = &.{"testkit"} },
@@ -296,15 +296,15 @@ pub const module_list = [_]Module{
     .{ .name = "pgrepl", .libs = &.{"net"}, .deps = &.{ "pg", "pgtypes" }, .test_deps = &.{"testkit"} }, // PostgreSQL streaming replication over pg: slots, START_REPLICATION, TIMELINE_HISTORY, BASE_BACKUP, the stream messages, pgoutput decoding; pgtypes: typed column values
     .{ .name = "pgpool", .libs = &.{"net"}, .deps = &.{"pg"}, .test_deps = &.{"testkit"} }, // PostgreSQL connection pool over pg (in development on branch `pgpool`); pg: the connections pooled
     .{ .name = "imap", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .live = true },
-    .{ .name = "iec61850", .libs = &.{"net"}, .deps = &.{"xml"}, .test_deps = &.{"testkit"}, .loopback = true },
-    .{ .name = "iec62351", .libs = &.{"net"}, .deps = &.{ "x509", "rsa", "p256", "aesgcm" }, .test_deps = &.{ "testkit", "iec61850" } },
+    .{ .name = "iec61850", .libs = &.{"net"}, .deps = &.{ "xml", "asn1ber" }, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "iec62351", .libs = &.{"net"}, .deps = &.{ "asn1ber", "x509", "rsa", "p256", "aesgcm" }, .test_deps = &.{ "testkit", "iec61850" } },
     .{ .name = "s7comm", .libs = &.{"net"}, .deps = &.{"datefmt"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "enip", .libs = &.{"net"}, .deps = &.{"netaddr"}, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "bacnet", .libs = &.{"net"}, .deps = &.{ "netaddr", "websocket" }, .test_deps = &.{"testkit"} },
     .{ .name = "whois", .libs = &.{"net"}, .deps = &.{ "netaddr", "unitext", "deadline" }, .test_deps = &.{"testkit"}, .timing = true, .loopback = true },
     .{ .name = "uci", .libs = &.{"os"}, .test_deps = &.{"testkit"}, .timing = true },
     .{ .name = "mqtt", .libs = &.{"net"}, .deps = &.{"b64ct"}, .test_deps = &.{ "testkit", "websocket", "http", "tlsclient", "tlsserver" }, .loopback = true }, // websocket/http: the MQTT-over-WebSocket recipe test; tlsclient: the TLS case of tools/interop.zig; tlsserver (+ tlsclient): the TLS-listener recipe test (`TcpServer.secure`)
-    .{ .name = "snmp", .libs = &.{"net"}, .deps = &.{ "aes192", "des" }, .test_deps = &.{"testkit"}, .loopback = true },
+    .{ .name = "snmp", .libs = &.{"net"}, .deps = &.{ "asn1ber", "aes192", "des" }, .test_deps = &.{"testkit"}, .loopback = true },
     .{ .name = "wireguard", .libs = &.{"net"}, .deps = &.{ "netlink", "genetlink", "chachapoly", "ct25519", "entropy", "netaddr", "b64ct", "clock", "wipealloc" }, .test_deps = &.{"testkit"}, .netns = true },
     .{ .name = "tc", .libs = &.{"net"}, .deps = &.{"netlink"}, .test_deps = &.{"testkit"}, .netns = true, .timing = true },
     .{ .name = "traceroute", .libs = &.{"net"}, .deps = &.{ "icmp", "netaddr", "latency-stats" }, .test_deps = &.{"testkit"} },
@@ -463,7 +463,8 @@ pub const module_list = [_]Module{
     .{ .name = "p256", .libs = &.{ "crypto", "web" }, .test_deps = &.{"testkit"} },
     .{ .name = "ripemd160", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
     .{ .name = "b64ct", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
-    .{ .name = "keycodec", .libs = &.{ "crypto", "web" }, .deps = &.{ "b64ct", "aescbc", "aes192", "des" }, .test_deps = &.{ "testkit", "p521", "mlkem" } }, // PKCS#8/SEC1/PKCS#1/SPKI + PEM, type-agnostic
+    .{ .name = "asn1ber", .libs = &.{ "format", "crypto", "net" }, .test_deps = &.{"testkit"} }, // X.690 BER/DER TLV headers under a strictness policy; shared by keycodec, ldap, snmp, iec62351, iec61850, rsa
+    .{ .name = "keycodec", .libs = &.{ "crypto", "web" }, .deps = &.{ "asn1ber", "b64ct", "aescbc", "aes192", "des" }, .test_deps = &.{ "testkit", "p521", "mlkem" } }, // PKCS#8/SEC1/PKCS#1/SPKI + PEM, type-agnostic
     .{ .name = "sha2", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
     .{ .name = "bech32", .libs = &.{"crypto"}, .deps = &.{"ripemd160"}, .test_deps = &.{"testkit"} },
     .{ .name = "bip32", .libs = &.{"crypto"}, .deps = &.{ "k256", "ripemd160", "bech32", "unitext" }, .test_deps = &.{"testkit"} },

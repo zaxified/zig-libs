@@ -157,6 +157,17 @@ test "BER Reader refusals" {
     // wrong tag
     r = ber.Reader.init(hx("04 01 61"));
     try testing.expectError(error.ProtocolViolation, r.expect(ber.tag.integer));
+    // ... which still consumes the element (the cursor moves before the tag
+    // check), while a refused header leaves the cursor where it was.
+    try testing.expect(r.atEnd());
+    r = ber.Reader.init(hx("04 85 00 00 00 00 01 61"));
+    try testing.expectError(error.ProtocolViolation, r.next());
+    try testing.expectEqual(@as(usize, 0), r.pos);
+    // four length octets are the most, and the reserved 0xff is refused
+    r = ber.Reader.init(hx("04 84 00 00 00 01 61"));
+    try testing.expectEqualStrings("a", try r.expect(ber.tag.octet_string));
+    r = ber.Reader.init(hx("30 ff 00"));
+    try testing.expectError(error.ProtocolViolation, r.next());
     // integers: empty, 9 octets
     try testing.expectError(error.ProtocolViolation, ber.decodeInt(&.{}));
     try testing.expectError(error.ProtocolViolation, ber.decodeInt(hx("00 01 02 03 04 05 06 07 08")));

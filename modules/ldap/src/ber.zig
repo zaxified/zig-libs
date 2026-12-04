@@ -9,6 +9,10 @@
 //! lengths and multi-octet identifiers.
 
 const std = @import("std");
+const asn1ber = @import("asn1ber");
+
+/// Any definite length form, at most four length octets, low-number tags.
+const rules: asn1ber.Rules = .{ .policy = .ber_definite, .max_length_octets = 4 };
 
 /// Universal and LDAP identifier octets used by RFC 4511.
 pub const tag = struct {
@@ -28,35 +32,24 @@ pub const tag = struct {
 
 /// Number of octets the length field of a TLV with `len` content octets takes.
 pub fn lengthSize(len: usize) usize {
-    if (len < 0x80) return 1;
-    var n: usize = 1;
-    var v = len;
-    while (v != 0) : (v >>= 8) n += 1;
-    return n;
+    return asn1ber.lengthSize(len);
 }
 
 /// Total size of a TLV with a single-octet tag and `len` content octets.
 pub fn tlvSize(len: usize) usize {
-    return 1 + lengthSize(len) + len;
+    return asn1ber.tlvSize(len);
 }
 
 /// Writes the length octets for `len` content octets (shortest form).
 pub fn writeLength(w: *std.Io.Writer, len: usize) std.Io.Writer.Error!void {
-    if (len < 0x80) return w.writeByte(@intCast(len));
-    const n = lengthSize(len) - 1;
-    try w.writeByte(0x80 | @as(u8, @intCast(n)));
-    var i: usize = n;
-    while (i > 0) {
-        i -= 1;
-        try w.writeByte(@truncate(len >> @intCast(8 * i)));
-    }
+    const l: asn1ber.LengthBytes = .init(len);
+    try w.writeAll(l.slice());
 }
 
 /// Writes identifier and length octets of a constructed or primitive value
 /// whose `len` content octets the caller writes next.
 pub fn writeHeader(w: *std.Io.Writer, t: u8, len: usize) std.Io.Writer.Error!void {
-    try w.writeByte(t);
-    try writeLength(w, len);
+    try asn1ber.writeHeader(w, t, len);
 }
 
 pub fn writeOctets(w: *std.Io.Writer, t: u8, bytes: []const u8) std.Io.Writer.Error!void {
@@ -120,25 +113,9 @@ pub const Reader = struct {
     /// bits all set), an indefinite length, a length that does not fit in
     /// 4 octets and a length that reaches past the end of the buffer.
     pub fn next(r: *Reader) DecodeError!Element {
-        const rest = r.buf[r.pos..];
-        if (rest.len < 2) return error.ProtocolViolation;
-        const t = rest[0];
-        if (t & 0x1f == 0x1f) return error.ProtocolViolation;
-        const first = rest[1];
-        var hdr: usize = 2;
-        var len: usize = undefined;
-        if (first < 0x80) {
-            len = first;
-        } else {
-            const n: usize = first & 0x7f;
-            if (n == 0 or n > 4 or rest.len < 2 + n) return error.ProtocolViolation;
-            len = 0;
-            for (rest[2 .. 2 + n]) |b| len = (len << 8) | b;
-            hdr += n;
-        }
-        if (len > rest.len - hdr) return error.ProtocolViolation;
-        r.pos += hdr + len;
-        return .{ .tag = t, .content = rest[hdr..][0..len] };
+        const e = asn1ber.readTlv(rules, r.buf[r.pos..]) catch return error.ProtocolViolation;
+        r.pos += e.raw.len;
+        return .{ .tag = e.identifier(), .content = e.content };
     }
 
     /// Next TLV, which must carry tag `t`; returns its content.

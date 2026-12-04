@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the DER `Reader`'s length decode and the `Writer`'s header bytes come from the new `asn1ber` module (`.der` policy, at most three length octets); the identifier is still compared as one opaque octet, `MalformedKey`, the sticky overflow and the wipe in `finish` are unchanged. New dependency `asn1ber`.
+- **2026-12-04** — **Fixed:** `der.tlvLen(n)` counted four length octets for n in [16 MiB, 4 GiB) and beyond, where X.690 §8.1.3.5 needs five or more (`0x84` + four octets for 0x1000000); it is now `asn1ber.tlvSize`. The `Writer` still refuses content over 0xffffff, so no written key was affected.
 - **2026-12-02** — **BEHAVIOURAL, not breaking:** `parseEncryptedPrivateKeyPem` reads OpenSSL's legacy PEM encryption (`Proc-Type: 4,ENCRYPTED` + `DEK-Info` on `PRIVATE KEY`, `RSA PRIVATE KEY`, `EC PRIVATE KEY`): AES-128/192/256-CBC and DES-EDE3-CBC with OpenSSL's `EVP_BytesToKey` (MD5, one round), as libpq, pgx and OpenSSL read it; before, such a block was `UnsupportedEncryption`. Other ciphers stay `UnsupportedEncryption`, a wrong password `IncorrectPasswordOrCorrupt`, a malformed `DEK-Info` `MalformedKey`. Read only, never written. New dependency `des`; 8 OpenSSL 3.5.5 fixtures (`src/vectors_legacy.zig`, `tools/vectors.py --legacy`).
 - **2026-11-20** — **Behaviour change:** an encrypted traditional PEM is written with `DEK-Info` second, after `Proc-Type`, as RFC 1421 §4.6.1 orders them (OpenSSL writes the same order); readers that accepted the old order still accept the new one.
 - **2026-11-08** — **NO CONSUMER-VISIBLE CHANGE:** `pem`'s private `eqMask` is `b64ct.eqMask`.
