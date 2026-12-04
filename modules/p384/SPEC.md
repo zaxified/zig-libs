@@ -236,6 +236,7 @@ inversions now run as safegcd).
   (key generation on `mulCt(basePoint, s)`), a ReleaseSmall key-generation probe shrank 197 424 → 140 080 B, a gain of
   57 344 B — under the ~100 KB a knob has to save (CONVENTIONS §4.2 practice), because the table's 119 808 bytes are
   partly paid back by the variable-base code that replaces it. No consumer has asked.
+  Recorded again 2026-12-05 (consumer build-option plan close-out): no knob; the 2026-11-21 figures stand (the probe that produced them was a disposable patched copy, not kept).
 - **Hash-to-curve (RFC 9380 `P384_XMD:SHA-384_SSWU_RO_`) as a point API here.** The reference, OpenSSL 3.5.5, has none, nor
   do std and Go's `crypto/ecdh`; the collection's RFC 9380 hashing to the NIST curves lives with its consumer, `voprf`
   (`src/h2c.zig`, generic over the three curves, with the RFC's vectors).
