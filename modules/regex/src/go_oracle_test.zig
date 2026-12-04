@@ -23,7 +23,7 @@
 //!    complete depends on its one-pass engine. Both are prefixes every match
 //!    begins with; ours always extends Go's and is never complete where Go's
 //!    is not.
-//!  - UNICODE_VERSION: the classes are Unicode 18.0's (`unicode_tables.zig`,
+//!  - UNICODE_VERSION: the classes are Unicode 18.0's (`unitext.ucd_ranges`,
 //!    shared with the Rust grammar), Go 1.26's are 15.0: an input holding a
 //!    code point assigned since (`\p{Kawi}` on U+11F5A, 16.0; `\p{Lo}` on
 //!    U+323B0, 17.0; `\p{Latin}` on U+1DF2B, 18.0) matches here, not in Go.
@@ -38,12 +38,12 @@ const std = @import("std");
 const testing = std.testing;
 const regex = @import("root.zig");
 const v = @import("go_vectors.zig");
-const full_tables = @import("unicode_tables.zig");
+const full_tables = @import("unitext").ucd_ranges;
 
 /// `-Dregex-unicode=go` (what `-Dprofile=small` selects) leaves the Age tables out of the build.
 const go_unicode = @import("zl_options").regex_unicode == .go;
 
-/// The ranges of one table of the full tables (`unicode_tables.zig`, which is in every build whatever
+/// The ranges of one table of the full tables (`unitext.ucd_ranges`, which is in every build whatever
 /// the knob), by its key: `cp` is in it. A walk over the stored varints, as the engine reads them.
 fn inFullTable(key: []const u8, cp: u21) bool {
     const t = for (full_tables.names) |nm| {

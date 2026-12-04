@@ -27,6 +27,7 @@
 
 const std = @import("std");
 const ed448 = @import("ed448");
+const sha2 = @import("sha2");
 const element = @import("element.zig");
 const scalar = @import("scalar.zig");
 
@@ -56,12 +57,7 @@ pub const oversize_dst_length = (2 * security_bits + 7) / 8;
 /// `SHAKE256("H2C-OVERSIZE-DST-" || dst, ceil(2k/8))`, `k = 224`.
 /// `expandMessageXof` applies it to any DST over 255 bytes on its own.
 pub fn reduceOversizeDst(dst: []const u8) [oversize_dst_length]u8 {
-    var h = Shake256.init(.{});
-    h.update("H2C-OVERSIZE-DST-");
-    h.update(dst);
-    var out: [oversize_dst_length]u8 = undefined;
-    h.squeeze(&out);
-    return out;
+    return sha2.xof.reduceOversizeDst(Shake256, security_bits, dst);
 }
 
 /// RFC 9380 §5.3.2 `expand_message_xof` with `H = SHAKE256`, writing
@@ -80,19 +76,8 @@ pub fn reduceOversizeDst(dst: []const u8) [oversize_dst_length]u8 {
 /// `k = 224`, oversize DST reduced the same way).
 pub fn expandMessageXof(out: []u8, msg: []const u8, dst: []const u8) HashError!void {
     if (dst.len == 0) return error.DstEmpty;
-    if (dst.len > max_dst_length) {
-        const reduced = reduceOversizeDst(dst);
-        return expandMessageXof(out, msg, &reduced);
-    }
     if (out.len > max_output_length) return error.OutputTooLong;
-    var h = Shake256.init(.{});
-    h.update(msg);
-    var len_be: [2]u8 = undefined;
-    std.mem.writeInt(u16, &len_be, @intCast(out.len), .big);
-    h.update(&len_be);
-    h.update(dst);
-    h.update(&[1]u8{@intCast(dst.len)});
-    h.squeeze(out);
+    sha2.xof.expandMessageXofInto(Shake256, security_bits, out, &.{msg}, dst);
 }
 
 /// `hash_to_decaf448(msg)` (RFC 9380 Appendix C): 112 uniform bytes from

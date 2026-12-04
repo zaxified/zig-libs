@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** `h2c.expandMessageXof` (pub signature unchanged) now calls `sha2.expandMessageXof` instead of its own SHAKE256 copy; same bytes.
+
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep: a `testkit.stackprobe` probe of the public secret entry points no probe called — the batch evaluators and the three servers' `blindEvaluateBatch`, every group (`src/stackprobe2_test.zig`). Clean. Test only.
 - **2026-11-23** — Added: `OprfServer.deriveInto`, `VoprfServer.deriveInto`, `PoprfServer.deriveInto` — `derive` into caller memory, so no copy of `skS` stays in a returning frame (the by-value `derive` now delegates to it). ctgrind counts unchanged, digests re-taken.
 - **2026-11-23** — **NO CONSUMER-VISIBLE CHANGE:** the dead-stack probe (`src/stackprobe_test.zig`) also applies the residue rule (`testkit.stackprobe.residueOf`) to its snapshots: a non-zero byte below a measured call's burn now fails it, whatever secret the needle model names or misses. Clean. Test only.

@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the generic `expandXofParts` engine moved to `sha2.expandMessageXof`; `expandMessageXof`/`expandMessageXofParts` keep their signatures and bytes. The K.4/K.5 SHAKE128 engine vectors now live in sha2's tests; the K.6 and oversize-DST tests stay here.
+
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** delta mutation run over the code since the 2026-11-20 card (157/165, 8 eq); one new test in `src/msm.zig` (batch-affine rounds with `min_pairs = 0`). Test only.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep, wave 3: a `testkit.stackprobe` probe of the public secret entry points no probe called — `bls_sig.keyGenV4` (`src/stackprobe2_test.zig`). Clean. Test only.
 - **2026-11-24** — **Faster, same results:** `msm` (`g1Msm`/`g2Msm`, KZG) accumulates each window's buckets with batch-inverted affine additions from 512 points on (Montgomery's trick: one inversion per round of pairwise bucket additions, Jacobian mixed additions for what is left): `n = 4096` 0.74x (G1) / 0.70x (G2), `n = 65536` (G1) 0.67x, in-process A/B ReleaseFast; neutral at 256. Tests: equal to the Jacobian-only accumulation for `n = 1..70` with every round forced and up to 8192, with identity points, edge scalars, repeated and negated points.

@@ -278,7 +278,7 @@ pub const module_list = [_]Module{
     .{ .name = "trie", .libs = &.{"storage"}, .test_deps = &.{"testkit"} },
     .{ .name = "sort", .libs = &.{"storage"}, .test_deps = &.{"testkit"} },
     .{ .name = "fuzzysearch", .libs = &.{"storage"}, .deps = &.{"trie"}, .test_deps = &.{"testkit"} },
-    .{ .name = "regex", .libs = &.{ "format", "web" }, .test_deps = &.{"testkit"} },
+    .{ .name = "regex", .libs = &.{ "format", "web" }, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} }, // unitext: the generated UCD tables (ucd_ranges, ucd_orbits), one set for both modules
     .{ .name = "geoindex", .libs = &.{"storage"}, .test_deps = &.{"testkit"} },
     .{ .name = "readthrough", .libs = &.{"net"}, .deps = &.{"ramcache"} },
     .{ .name = "timelock_envelope", .libs = &.{"crypto"}, .deps = &.{ "tlock", "hqc", "chachapoly", "entropy" }, .test_deps = &.{"testkit"} },
@@ -427,8 +427,8 @@ pub const module_list = [_]Module{
     // `zig build check-testonly` proves that.
     .{ .name = "ibe", .libs = &.{"crypto"}, .deps = &.{ "bls12_381", "entropy" }, .test_deps = &.{ "tlock", "testkit" }, .heavy = true },
     .{ .name = "bn254", .libs = &.{"crypto"}, .deps = &.{ "montint", "sha2" }, .test_deps = &.{"testkit"}, .heavy = true },
-    .{ .name = "ed448", .libs = &.{"crypto"}, .deps = &.{"entropy"}, .test_deps = &.{"testkit"} },
-    .{ .name = "decaf448", .libs = &.{"crypto"}, .deps = &.{"ed448"}, .test_deps = &.{"testkit"} },
+    .{ .name = "ed448", .libs = &.{"crypto"}, .deps = &.{ "entropy", "sha2" }, .test_deps = &.{"testkit"} },
+    .{ .name = "decaf448", .libs = &.{"crypto"}, .deps = &.{ "ed448", "sha2" }, .test_deps = &.{"testkit"} },
     .{ .name = "paillier", .libs = &.{"crypto"}, .deps = &.{"montint"}, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "threshold_ecdsa", .libs = &.{"crypto"}, .deps = &.{ "paillier", "montint" }, .heavy = true, .test_deps = &.{"testkit"} },
     .{ .name = "dkg", .libs = &.{"crypto"}, .deps = &.{ "threshold_ecdsa", "paillier" }, .heavy = true, .test_deps = &.{"testkit"} },

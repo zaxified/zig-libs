@@ -229,6 +229,22 @@ and K.3 (SHA-512), every message and both lengths, through std's and this
 module's hash types; parts equal the concatenated message; a long DST equals
 its reduced form, 255 bytes is not reduced; `ell = 255`.
 
+## expand_message_xof
+
+`expandMessageXof(Xof, k_bits, len_in_bytes, parts, dst)` and the run-time
+form `expandMessageXofInto(Xof, k_bits, out, parts, dst)` are RFC 9380 §5.3.2
+over a std SHAKE type: `Xof(msg || I2OSP(len, 2) || DST || I2OSP(len(DST), 1),
+len)`. `k_bits` is the suite's security level (edwards448/decaf448 224,
+BLS12-381 128), used only for §5.3.3's oversize-DST length `ceil(2k/8)`; a DST
+over 255 bytes is reduced to `Xof("H2C-OVERSIZE-DST-" || DST, ceil(2k/8))`
+(`reduceOversizeDst`), any shorter one (even empty: the caller's contract per
+RFC 9380 §3.1) is used as is. `len_in_bytes` 0..65535 (comptime: a compile
+error beyond; run-time: asserted, the caller refuses first). The hasher state
+is wiped before return. Tests (`src/xof.zig`): RFC 9380 Appendix K.4 and K.5
+(SHAKE128, short and 256-byte DST) and K.6 (SHAKE256); parts and the run-time
+form equal the one-shot; reduced DST lengths for k = 224 and 128; lengths 0
+and 65535.
+
 ## Limits and refusals
 
 None beyond FIPS 180-4's: any length, any split of `update` calls, any
