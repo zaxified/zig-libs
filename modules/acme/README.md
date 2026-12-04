@@ -274,6 +274,12 @@ among the names. It is validated over HTTP-01 or TLS-ALPN-01 (the TLS listener i
 reverse name, `1.2.0.192.in-addr.arpa`, which `tlsAlpnResponder().getMaterial` answers), never
 DNS-01. Let's Encrypt issues IP certificates only on the `shortlived` profile.
 
+ML-DSA certificate keys (RFC 9881, ahead of Let's Encrypt's Merkle Tree Certificates, February 2027):
+`.cert_key_alg = .ml_dsa_65` (also `.ml_dsa_44`, `.ml_dsa_87`; never the default). The CSR is signed with
+the ML-DSA key and `Certificate.key_pem` is a PKCS#8 `PRIVATE KEY` in the seed form
+(`x509.mlDsaPrivateKeyFromPem` reads it back). The account key stays ECDSA/RSA, and a CA that does not issue
+ML-DSA leaves refuses the finalize (Pebble v2.10.1 does: `badCSR`).
+
 `ES512` (P-521, via `p521`) is the third key type next to ES256 and ES384:
 `try jws.generateAnyKeyPair(&key, .es512, io)`, `Options.cert_key_alg = .es512`.
 A `503` is resent up to `Options.max_unavailable_retries` times (default 2) when the CA's

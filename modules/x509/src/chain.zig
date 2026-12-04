@@ -784,7 +784,20 @@ fn verifyLink(subject_der: CertDer, issuer_der: CertDer, now_sec: i64, allow_sha
         if (isP521(issuer_shape.pub_key_algo)) return verifyP521Link(subject_shape, issuer_der, issuer_shape, now_sec);
     }
 
-    const subject_parsed = try memo.parse(subject_der);
+    // A subject whose OWN key is post-quantum (an ML-DSA or SLH-DSA
+    // SubjectPublicKeyInfo) signed by a classical algorithm: std's parse names
+    // neither key OID and stops with `CertificateHasUnrecognizedObjectId`, but
+    // the link is perfectly checkable (issuer name, validity window and the
+    // classical signature are all it reads). Any other parse failure, or the
+    // same error on a certificate whose key std DOES name (an unknown OID
+    // elsewhere), still fails the link.
+    const subject_parsed = memo.parse(subject_der) catch |err| switch (err) {
+        error.CertificateHasUnrecognizedObjectId => if (subject_shape.pub_key_algo.toStd() == null)
+            try partialSubjectParsed(subject_der, subject_shape)
+        else
+            return err,
+        else => |e| return e,
+    };
 
     const issuer_cert: Certificate = .{ .buffer = issuer_der, .index = 0 };
     const issuer_parsed = memo.parse(issuer_der) catch |err| switch (err) {
@@ -1446,6 +1459,42 @@ fn parseShape(cert: Certificate) Certificate.ParseError!Shape {
         .spki = bytes[subject.slice.end..pub_key_info.slice.end],
         .pub_key_algo = pub_key_algo,
         .pub_key_slice = pub_key_slice,
+    };
+}
+
+/// The `sub` slice of `buf` (a slice INTO `buf`) as offsets, the form
+/// `Certificate.Parsed` stores.
+fn offsetsIn(buf: []const u8, sub: []const u8) der.Element.Slice {
+    const start = @intFromPtr(sub.ptr) - @intFromPtr(buf.ptr);
+    return .{ .start = @intCast(start), .end = @intCast(start + sub.len) };
+}
+
+/// A `Certificate.Parsed` for the *subject* side of a link whose own public key
+/// std cannot name (ML-DSA, SLH-DSA), carrying exactly what
+/// `Parsed.verify` reads from its subject argument: the issuer name, the real
+/// validity window, the signature algorithm, the signed message and the
+/// signature, all from `shape` (the bounded walk `parseShape` did). Nothing is
+/// skipped: `verifyParsed` still checks the issuer name, both ends of the
+/// window and the signature. `pub_key_algo` and the name slices are inert
+/// placeholders never read through a subject (as in `partialIssuerParsed` for
+/// the issuer side). An unsupported signature algorithm is refused here, as
+/// std's own parse refuses it.
+fn partialSubjectParsed(cert_der: CertDer, shape: Shape) error{CertificateSignatureAlgorithmUnsupported}!Certificate.Parsed {
+    const sig_alg = Certificate.Algorithm.map.get(shape.sig_alg_oid) orelse
+        return error.CertificateSignatureAlgorithmUnsupported;
+    return .{
+        .certificate = .{ .buffer = cert_der, .index = 0 },
+        .issuer_slice = shape.issuer_slice,
+        .subject_slice = shape.subject_slice,
+        .common_name_slice = der.Element.Slice.empty,
+        .signature_slice = offsetsIn(cert_der, shape.signature),
+        .signature_algorithm = sig_alg,
+        .pub_key_algo = .rsaEncryption, // not read from the subject side
+        .pub_key_slice = shape.pub_key_slice,
+        .message_slice = offsetsIn(cert_der, shape.message),
+        .subject_alt_name_slice = der.Element.Slice.empty,
+        .validity = .{ .not_before = shape.not_before, .not_after = shape.not_after },
+        .version = .v3,
     };
 }
 

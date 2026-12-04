@@ -190,7 +190,7 @@ pub const SigningCa = struct {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
         const d: Der = .{ .a = arena_state.allocator() };
-        var parsed = try x509.parseCsrAny(gpa, csr_der);
+        var parsed = try x509.parseCsrAnyKey(gpa, csr_der); // any key: the leaf copies the CSR's SPKI
         defer parsed.deinit();
         if (parsed.sans.len == 0) return error.NoNames;
 
@@ -303,4 +303,28 @@ test "SigningCa: a leaf for a CSR verifies under the CA and carries the CSR's ke
     defer csr_parsed.deinit();
     try testing.expectEqualSlices(u8, &csr_parsed.public_key.es256.toUncompressedSec1(), parsed.pubKey());
     try testing.expect(std.mem.count(u8, chain, "BEGIN CERTIFICATE") == 2);
+}
+
+test "SigningCa + checkPair: an ML-DSA leaf (no network) is accepted for its own key and refused for another" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const Manager = @import("Manager.zig");
+    inline for (.{ x509.MlDsa.ml_dsa_44, x509.MlDsa.ml_dsa_65, x509.MlDsa.ml_dsa_87 }) |set| {
+        var kp: x509.MlDsaKeyPair = .{ .set = set, .seed = @splat(0x21) };
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+        const csr = try x509.csrDer(gpa, &kp, &.{"a.example"});
+        defer gpa.free(csr);
+        var ca = try SigningCa.init(gpa, 7, 1735689600, 2051222400);
+        defer ca.deinit(gpa);
+        const chain = try ca.issue(gpa, csr, 1767225600, 1769817600);
+        defer gpa.free(chain);
+        const pem = try x509.mlDsaPrivateKeyToPem(gpa, &kp);
+        defer gpa.free(pem);
+        const v = try Manager.checkPair(gpa, &.{"a.example"}, chain, pem, 1768000000, &.{ca.ca_der});
+        try testing.expectEqual(@as(i64, 1769817600), v.not_after);
+        var other: x509.MlDsaKeyPair = .{ .set = set, .seed = @splat(0x22) };
+        const other_pem = try x509.mlDsaPrivateKeyToPem(gpa, &other);
+        defer gpa.free(other_pem);
+        try testing.expectError(error.KeyMismatch, Manager.checkPair(gpa, &.{"a.example"}, chain, other_pem, 1768000000, &.{ca.ca_der}));
+    }
 }
