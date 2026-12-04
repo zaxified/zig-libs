@@ -141,3 +141,13 @@ test "bic: the 2022 form takes no digit in the sixth place, and a Z" {
 test "cron: a field may start with a question mark" {
     try expectAll(.cron, &.{"?/5 * * * *"}, &.{});
 }
+
+test "btc_addr: a valid Base58Check of a payload other than version + 20 bytes is refused" {
+    // Checksums computed independently (double SHA-256, Python hashlib): payload
+    // 0x00 + 19 bytes, and 0x00 + 21 bytes. Both have a correct checksum and a
+    // length inside 26..35; only the 21-byte payload (25 with checksum) is an address.
+    try expectAll(.btc_addr, &.{"16L5yRNPTuciSgXGHqYwn9N6NeoKqopAu"}, &.{
+        "12D2adLM3UKy4Z4giRbReR6gjWx1w6Dz",
+        "1QXEx2ZQ9mEdvMSaVKHznFv6iZq2LQbDz8",
+    });
+}
