@@ -3793,3 +3793,27 @@ test "mut 441,442: KeyShare.fromBytesAlloc refuses trailing bytes and a header s
     @memcpy(swapped[vs_at..][0..Ne], good[12 + Ns ..][0..Ne]);
     try testing.expectError(error.InvalidEncoding, KeyShare.fromBytesAlloc(allocator, swapped, &scratch_ks));
 }
+
+// ── golden primes (2026-12-04): the searches from a fixed seed are pinned bit for bit, so moving
+// the prime-candidate toolkit into `montint.prime` cannot change what a seed produces.
+
+fn goldenSafeHex(seed: u64, prime_bits: usize, comptime len: usize) [2 * len]u8 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    var out: [len]u8 = undefined;
+    generateSafePrime(prng.random(), prime_bits, &out);
+    return std.fmt.bytesToHex(out, .lower);
+}
+
+fn goldenBlumHex(seed: u64, prime_bits: usize, comptime len: usize) [2 * len]u8 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    var out: [len]u8 = undefined;
+    generateBlumPrime(prng.random(), prime_bits, &out);
+    return std.fmt.bytesToHex(out, .lower);
+}
+
+test "golden: generateSafePrime and generateBlumPrime from a fixed seed are bit-identical" {
+    try testing.expectEqualStrings("c3b8bcfe5a6dcf37e5e95bdb", &goldenSafeHex(0x8001, 96, 12));
+    try testing.expectEqualStrings("1fbaa7a9aa61739740771c997a83dfa7", &goldenSafeHex(0x8002, 125, 16));
+    try testing.expectEqualStrings("c01b1d37bf16c95b2a63acb04c62a41983363eacf36d3c15430ccf5ec6056deb", &goldenBlumHex(0x8003, 256, 32));
+    try testing.expectEqualStrings("061940598ac1bb16686ab850971910a7a2ecae61c3b34c877deec215e4a814a0309aaa9ca4e124c247bbbf0482b3ffad4f6ddce89e321e1c8574f2972118a736df", &goldenBlumHex(0x8004, 515, 65));
+}

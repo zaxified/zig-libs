@@ -8850,3 +8850,34 @@ test "mutation 2026-11-25: a raised PBKDF2 cap is honoured by the KDF too; an ov
     const both = try (Epki{ .iter = &.{ 0x03, 0xe8 }, .data_len = max_pkcs8_der_len + 17 }).build(a);
     try testing.expectError(error.InvalidDer, fromPkcs8EncryptedLimited(&test_sk_out, both, "pw", .{ .max_pbkdf2_iterations = 999 }));
 }
+
+// ── golden primes (2026-12-04): `generatePrime` from a fixed seed is pinned bit for bit, so
+// moving the prime-candidate toolkit into `montint.prime` cannot change what a seed produces
+// (same draws, same candidates, same sieve verdicts, same Miller-Rabin rounds, same order).
+
+fn goldenPrimeHex(seed: u64, prime_bits: usize, e: u64, comptime len: usize) [2 * len]u8 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    var out: [len]u8 = undefined;
+    generatePrime(prng.random(), prime_bits, e, &out);
+    return std.fmt.bytesToHex(out, .lower);
+}
+
+test "golden: generatePrime from a fixed seed (e = 65537 and e = 3 prime, e = 9 composite) is bit-identical" {
+    try testing.expectEqualStrings("e8aac2d5c7e746c33617c8cb692de59f6a89fa9e5337f58caba8669afdbc5491", &goldenPrimeHex(0x6001, 256, 65537, 32));
+    try testing.expectEqualStrings("c022cf265a923d230a391bc0e96670bb647fed272ee92178a360466dec21f48e9d38d5d61851508e3da86b86a72455228c1c4b1258e461a3b04bcce5e00151ed", &goldenPrimeHex(0x6002, 512, 65537, 64));
+    try testing.expectEqualStrings("e217c26671a038bcfa789c883c58bf8312940d7de50d5d49f570bfe125d08fc3", &goldenPrimeHex(0x6003, 256, 3, 32));
+    try testing.expectEqualStrings("03cf561d0bb9721607037964f45f16465b8cbf6348bb8eb21a28005b8de9ad7d", &goldenPrimeHex(0x6004, 250, 9, 32));
+}
+
+test "golden: topBitsMatch is the 100-bit closeness guard" {
+    var p: [16]u8 = @splat(0xab);
+    var q = p;
+    try testing.expect(topBitsMatch(&p, &q));
+    q[12] ^= 0x80; // inside the 100 bits (top nibble of byte 12)
+    try testing.expect(topBitsMatch(&p, &q) == false);
+    q = p;
+    q[12] ^= 0x0f; // the low nibble of byte 12 is beyond bit 100
+    try testing.expect(topBitsMatch(&p, &q));
+    q[11] ^= 0x01;
+    try testing.expect(!topBitsMatch(&p, &q));
+}

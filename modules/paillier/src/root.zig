@@ -3827,3 +3827,46 @@ test "pack/unpack: round trip, component-wise homomorphic add and scalar multipl
     try testing.expectError(error.TooManyComponents, unpack(pk, &ma, 40, many[0 .. cap + 1]));
     try testing.expectEqual(@as(usize, 0), packCapacity(pk, 0));
 }
+
+// ── golden primes (2026-12-04): `generatePrime` from a fixed seed is pinned bit for bit, so
+// moving the prime-candidate toolkit into `montint.prime` cannot change what a seed produces.
+
+fn goldenPrimeHex(seed: u64, prime_bits: usize, comptime len: usize) [2 * len]u8 {
+    var prng = std.Random.DefaultPrng.init(seed);
+    var out: [len]u8 = undefined;
+    generatePrime(prng.random(), prime_bits, &out);
+    return std.fmt.bytesToHex(out, .lower);
+}
+
+test "golden: generatePrime from a fixed seed is bit-identical" {
+    try testing.expectEqualStrings("e55b609ae7f557b02db4a5735c02baf6a7305945acc87af290d12f68c394093b", &goldenPrimeHex(0x7001, 256, 32));
+    try testing.expectEqualStrings("d3136a09337b102f801417a082fe53beb08b485086987659fc684cdf3b0909dbe74248f8f27ae885d8693c664aa244dc5d8850df8d99d766fe584062ae6dd34f", &goldenPrimeHex(0x7002, 512, 64));
+    try testing.expectEqualStrings("035a38a302e078d61d6ab7606251e61ce97807dfc1d76731f151e499ddc8fb65", &goldenPrimeHex(0x7003, 250, 32));
+}
+
+test "golden: topBitsMatch is the 100-bit closeness guard" {
+    var p: [16]u8 = @splat(0xab);
+    var q = p;
+    try testing.expect(topBitsMatch(&p, &q));
+    q[12] ^= 0x80;
+    try testing.expect(!topBitsMatch(&p, &q));
+    q = p;
+    q[12] ^= 0x0f;
+    try testing.expect(topBitsMatch(&p, &q));
+    q[11] ^= 0x01;
+    try testing.expect(!topBitsMatch(&p, &q));
+}
+
+test "golden: factorIsPrime verdicts on known primes and composites (sieve + Miller-Rabin path)" {
+    var prng = std.Random.DefaultPrng.init(0x7004);
+    var p: [32]u8 = undefined;
+    generatePrime(prng.random(), 256, &p);
+    try testing.expect(factorIsPrime(&p));
+    var c = p;
+    var composites: usize = 0;
+    for (0..8) |i| {
+        c[31] = p[31] +% @as(u8, @intCast(2 * (i + 1)));
+        if (!factorIsPrime(&c)) composites += 1;
+    }
+    try testing.expect(composites >= 6);
+}
