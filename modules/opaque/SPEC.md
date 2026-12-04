@@ -6,7 +6,7 @@
 
 **Scope:** parity — facebook/opaque-ke and bytemare/opaque (RFC 9807) (surveyed 2026-12-04)
 
-**Audit:** review 2026-09-15 · mutation 2026-11-25 (260/287, 27 eq) · src ebad38ff9220a285
+**Audit:** review 2026-09-15 · mutation 2026-12-04 (273/303, 30 eq) · src 35ada73046f86fa1
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget, clean; `opaque-login` at `.scale` 4 = 50,000 runs — a run is a registration plus a login — `opaque-hostile` 200,000, OPAQUE_FUZZ; P256-SHA256 and curve25519-3DH harnesses 2026-11-23, 40,000-run budget, clean) · ct 2026-09-16 (ctgrind) · panic 2026-12-04 (every pub entry point and every pub RFC step swept by the implementing agent, independent re-read still to do: data and limits are typed errors, the three caller-contract checks are checked panics, see § No-panic sweep)
 
@@ -447,6 +447,7 @@ Offline. Run `scripts/modtest opaque`.
   X25519 key); each harness has an in-suite reach check.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 16 mutants over the changes since 2026-11-17 (Argon2id parameter sets, `fakeRecord`, the stack burns); 13 killed, 3 equivalent (two wipes the call's stack burn already covers; one VOPRF-internal intermediate the probe cannot name). New tests pin all three fields of both RFC 9807 parameter sets, and the `fakeRecord` stack probe now also looks for the private key it derives.
+- **Delta mutation 2026-12-04** (base `11375e2ff`): 16 mutants over the functions the change touched, `expandMulti`, `i2osp2`, `deriveSecret` and `ScryptKsf` (the new bound checks, the block loop, the salt, the parameters, the allocator, the context pointer), ReleaseSafe schemata run on a detached copy; 13 killed (one by the 20 s timeout: `off <= out.len`), 3 unobservable (dropping a caller-contract `@panic` guard is visible only as the panic it replaces, which a test cannot assert; the `@intCast` behind it panics anyway). Two further candidates (the `rfc9807_params` literals) are comptime constants the switch cannot reach; a test pins all three fields. The checked-panic boundaries are pinned from both sides (255 blocks, 0xffff, 255 bytes). The stack-wipe mutants of these functions belong to the 2026-11-17 whole-module run and are unchanged. ctgrind re-checked the same day: every count and output unchanged, source digests re-pinned.
 
 ## Backlog / deferred
 
