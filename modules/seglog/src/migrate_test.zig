@@ -318,8 +318,10 @@ fn migratingOpenOps() !usize {
     try writeV1(&sim, &fixture, &.{}, null);
     const before = sim.ops_seen;
     var log = try openAuto(&sim, null);
+    // Counted before the close: its sync and `TAIL` mark are not `open`'s.
+    const ops = sim.ops_seen - before;
     log.close();
-    return sim.ops_seen - before;
+    return ops;
 }
 
 /// After a crash at `point`, possibly another inside the recovering `open`

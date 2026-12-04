@@ -82,6 +82,7 @@ const Reach = enum {
     damaged_idx_file,
     damaged_zst_file,
     damaged_manifest,
+    damaged_tail_mark,
     open_refused,
     verify_found_damage,
     resync,
@@ -201,10 +202,11 @@ fn dropOdd(_: void, r: seglog.Record) bool {
 
 /// Names the fuzzer may damage.
 fn fileName(buf: *[40]u8, which: u8, seg: u64) []const u8 {
-    return switch (which % 4) {
+    return switch (which % 5) {
         0 => std.mem.print(buf, "seg-{d:0>20}.log", .{seg}) catch unreachable,
         1 => std.mem.print(buf, "seg-{d:0>20}.idx", .{seg}) catch unreachable,
         2 => std.mem.print(buf, "seg-{d:0>20}.zst", .{seg}) catch unreachable,
+        3 => "TAIL",
         else => "MANIFEST",
     };
 }
@@ -385,6 +387,7 @@ fn fuzzReadDamaged(comptime S: type, smith: *S) !void {
             'g' => .damaged_log_file,
             'x' => .damaged_idx_file,
             't' => .damaged_zst_file,
+            'L' => .damaged_tail_mark,
             else => .damaged_manifest,
         });
         switch (smith.valueRangeAtMost(u8, 0, 3)) {

@@ -172,6 +172,25 @@ const manifest_name = "MANIFEST";
 const manifest_tmp = "MANIFEST.tmp";
 /// Where `compact` builds a segment before renaming it into place.
 const compact_tmp = "COMPACT.tmp";
+
+// The clean-close mark `TAIL` (derived data, like `.idx`): written by a
+// writer's `close` after it synced the newest segment, it says "the bytes of
+// segment <id> below `end` were checked" so the next `open` walks and CRCs
+// only what lies past it. Absent, torn, CRC-bad, or not matching the segment
+// (id, base LSN, size, the last record it names), it is ignored and `open`
+// walks the whole segment as before.
+//   [0..4)   magic "SGLT"           [4..8)   version u32 = 1
+//   [8..16)  segment id u64         [16..24) the segment's base LSN u64
+//   [24..32) verified end u64       [32..40) offset of the last record (0: none)
+//   [40..44) that record's stored CRC32C
+//   [44..52) data records counted   [52..60) min ts i64   [60..68) max ts i64
+//   [68..72) flags u32 (bit 0: compacted)
+//   [72..76) index entry count u32  [76..) entries, 24 bytes each (as `.idx`)
+//   [-4..)   crc32c over everything before it
+const tail_name = "TAIL";
+const tail_magic = "SGLT";
+const tail_version: u32 = 1;
+const tail_fixed = 76;
 /// Where a migration builds a segment in the current format before renaming
 /// it over the old one.
 const migrate_tmp = "MIGRATE.tmp";
@@ -383,8 +402,10 @@ const Tally = struct {
         t.last_lsn = lsn;
     }
 
+    /// The LSN after the segment's last: for a compacted segment, whose
+    /// records have gaps, past the last LSN seen, not past `count` of them.
     fn nextLsn(t: Tally) u64 {
-        return t.base + t.count;
+        return if (t.compacted) t.last_lsn +% 1 else t.base + t.count;
     }
 
     /// The newest timestamp so far, or the smallest there is for none.
@@ -397,7 +418,7 @@ const Tally = struct {
             .count = t.count,
             .offset = at,
             .first_lsn = t.base,
-            .last_lsn = t.base + t.count -% 1,
+            .last_lsn = if (t.compacted) t.last_lsn else t.base + t.count -% 1,
             .min_ts = t.min_ts,
             .max_ts = t.max_ts,
         };
@@ -1052,6 +1073,13 @@ pub const Stats = struct {
     /// `.zst` deleted. Should stay 0; the encoder is a young zig-libs port.
     compress_verify_failed: u64 = 0,
     bytes_cut_on_open: u64 = 0,
+    /// Bytes of the newest segment `open` walked and checksummed: all of it
+    /// after an unclean close, only what lies past the verified end after a
+    /// clean one (`open_mark_used`).
+    open_walked_bytes: u64 = 0,
+    /// `open` found a valid clean-close mark (`TAIL`) and skipped the walk
+    /// up to its verified end.
+    open_mark_used: bool = false,
     segments: usize = 0,
     next_lsn: u64 = 0,
     durable_lsn: u64 = 0,
@@ -1105,6 +1133,17 @@ pub const CompressError = Storage.Error || error{
     /// cannot catch, exactly what migration's own read-back-and-compare
     /// guards against on the other conversion path in this file.
     CompressVerifyFailed,
+};
+
+/// What `truncateBefore` did.
+pub const TruncateBeforeStats = struct {
+    /// Whole segments dropped.
+    segments_dropped: usize = 0,
+    /// Records removed from the oldest remaining segment by compaction.
+    records_removed: u64 = 0,
+    /// Records below the requested LSN remain: the oldest live segment is the
+    /// newest one, which is never rewritten.
+    kept_below: bool = false,
 };
 
 pub const CompressStats = struct {
@@ -1477,6 +1516,9 @@ pub const Log = struct {
     /// Bytes `open` cut from the newest segment: a torn record, or a torn
     /// header of a segment whose creation it finished.
     cut_on_open: u64 = 0,
+    /// What `open`'s walk of the newest segment did (see `Stats`).
+    open_walked: u64 = 0,
+    open_mark: bool = false,
     /// Scratch for encoding records and the manifest.
     scratch: std.ArrayList(u8) = .empty,
     /// A reader's index of the newest segment, which has no `.idx` until it
@@ -1511,6 +1553,9 @@ pub const Log = struct {
         created: i64,
         /// The segment's sparse index so far, written out when it is sealed.
         index: SparseIndex = .{},
+        /// Where the last data record starts (0: none yet): the clean-close
+        /// mark names it.
+        last_off: u64 = 0,
     };
 
     /// Open the log in `store`'s directory. Repairs the newest segment's
@@ -1771,6 +1816,7 @@ pub const Log = struct {
 
     /// Release every handle and buffer. Iterators must be gone first.
     pub fn close(self: *Log) void {
+        self.writeTailMark();
         self.release();
         self.* = undefined;
     }
@@ -1860,6 +1906,8 @@ pub const Log = struct {
     pub fn stats(self: *const Log) Stats {
         var st = self.counters;
         st.bytes_cut_on_open = self.cut_on_open;
+        st.open_walked_bytes = self.open_walked;
+        st.open_mark_used = self.open_mark;
         st.segments = self.live.items.len;
         st.next_lsn = self.next_lsn;
         st.durable_lsn = self.synced_next_lsn;
@@ -2030,6 +2078,48 @@ pub const Log = struct {
         return self.dropBefore(self.live.items[k]);
     }
 
+    /// Remove every record below `lsn` that the log can remove without
+    /// rewriting the segment it appends to (tidwall/wal `TruncateFront`,
+    /// raft-wal's head truncation): `dropBeforeLsn`'s whole segments first,
+    /// then, when the oldest segment left is closed and still holds records
+    /// below `lsn`, `compact` of that segment keeping the records at or above
+    /// it, at their LSNs. Afterwards `iterator(null)` starts at the first
+    /// record at or above `lsn`, and `get` of an LSN below it is `NotFound`
+    /// (or `SegmentGone` once whole segments went). The two steps are each crash-atomic, the pair is not: a
+    /// crash between them leaves the whole-segment drops done and the rest
+    /// for the next call, which is idempotent.
+    ///
+    /// **The newest segment is never rewritten** (its id is where the log's
+    /// id sequence is remembered, and rotation ids are the caller's): when the
+    /// oldest live segment is the newest one and holds records below `lsn`,
+    /// they stay, `kept_below` says so, and `rotate` first makes them
+    /// removable. `firstLsn()` keeps naming the oldest live segment's first
+    /// LSN, which a compacted segment may have lost the first records of;
+    /// `seek(firstLsn())` lands on the first record left.
+    pub fn truncateBefore(self: *Log, lsn: u64) (DropError || CompactError)!TruncateBeforeStats {
+        var st: TruncateBeforeStats = .{};
+        st.segments_dropped = try self.dropBeforeLsn(lsn);
+        if (self.live.items.len == 0) return st;
+        const base = self.live_lsn.items[0];
+        if (base >= lsn) return st;
+        if (self.live.items.len == 1) {
+            // The newest segment: records below `lsn` stay if there are any.
+            st.kept_below = !(self.isEmpty() orelse true);
+            return st;
+        }
+        // Nothing to do when the segment's first record is already at or above `lsn`
+        // (an earlier call compacted it).
+        const first = (try self.seek(base)) orelse return st;
+        if ((first.lsn orelse lsn) >= lsn) return st;
+        const cs = try self.compact(self.live.items[0], lsn, keepFrom);
+        st.records_removed = cs.dropped;
+        return st;
+    }
+
+    fn keepFrom(from: u64, r: Record) bool {
+        return r.lsn >= from;
+    }
+
     /// Remove every record above `lsn`, so that `lsn` becomes the last one and
     /// the next append gets `lsn + 1` (tidwall/wal `TruncateBack`, commitlog
     /// `truncate`, raft-wal's suffix truncation, Kafka's leader-change
@@ -2119,6 +2209,11 @@ pub const Log = struct {
             // The later segments leave the log here, atomically.
             try self.commitManifest();
         }
+        // So does the clean-close mark, which vouches for them.
+        self.store.delete(tail_name) catch |e| switch (e) {
+            error.FileNotFound => {},
+            else => |x| return self.poison(x),
+        };
         // The sealed segment's index describes bytes that are about to go.
         var ib: [seg_name_len]u8 = undefined;
         self.store.delete(idxName(&ib, id)) catch |e| switch (e) {
@@ -2209,6 +2304,7 @@ pub const Log = struct {
             const rec_lsn = self.next_lsn + i;
             if (self.opts.index_interval != 0) a.index.note(self.opts.index_interval, .{ .lsn = rec_lsn, .offset = rec_off, .max_before = a.tally.maxOrMin() });
             a.tally.add(self.boundedTs(batch.tsOf(i)), rec_lsn);
+            a.last_off = rec_off;
             rec_off += rec_header_len + batch.payload(i).len;
         }
         a.end += total;
@@ -2940,7 +3036,9 @@ pub const Log = struct {
                     // The seal. Only a compacted segment can end before `lsn`
                     // without holding it: the next one has what follows.
                     if (seg.is_newest) return null;
-                    if (!seg.compacted) return error.Corrupt;
+                    // Past a compacted segment that ended below `lsn`, a segment with no
+                    // record at or above it (an empty one) ends the same way.
+                    if (!seg.compacted and !skipped_gap) return error.Corrupt;
                     skipped_gap = true;
                     break;
                 }
@@ -3030,6 +3128,8 @@ pub const Log = struct {
             .bound = a.synced,
             .is_newest = true,
             .max_ts = if (a.tally.count == 0) std.math.minInt(i64) else a.tally.max_ts,
+            // A compacted segment `truncateAfter` made the writer's again.
+            .compacted = a.tally.compacted,
         };
         var nb: [seg_name_len]u8 = undefined;
         const h = self.store.open(segName(&nb, id), .read_only) catch |e| switch (e) {
@@ -3780,6 +3880,9 @@ pub const Log = struct {
         const id = self.newest() orelse return;
         const base = self.live_lsn.items[self.live_lsn.items.len - 1];
         self.next_lsn = base;
+        // Nothing is waiting for a sync yet: the early returns below (a header
+        // `restartHeader` rewrote) used to leave `durableLsn()` at its initial 1.
+        self.synced_next_lsn = base;
         var nb: [seg_name_len]u8 = undefined;
         const name = segName(&nb, id);
         const h = try self.store.open(name, .open_or_create);
@@ -3813,7 +3916,12 @@ pub const Log = struct {
 
         var index: SparseIndex = .{};
         errdefer index.deinit(self.gpa);
-        const tail = try self.scanTail(h, size, base, flags & flag_compacted != 0, if (self.opts.index_interval != 0) &index else null);
+        const compacted = flags & flag_compacted != 0;
+        const resume_at = try self.readTailMark(id, base, compacted, h, size, &index);
+        var last_off: u64 = if (resume_at) |r| r.last_off else 0;
+        const tail = try self.scanTail(h, size, base, compacted, if (self.opts.index_interval != 0) &index else null, resume_at, &last_off);
+        self.open_mark = resume_at != null;
+        self.open_walked = tail.end -| (if (resume_at) |r| r.end else segment_header_len);
         if (tail.end < size) {
             // Zeros are reserved space (`Options.preallocate`), not a torn
             // write: only what ends at the last nonzero byte was cut. The
@@ -3836,7 +3944,7 @@ pub const Log = struct {
         var stamp_buf: [8]u8 = undefined;
         try self.store.preadFull(h, &stamp_buf, 24);
         const created = std.mem.readInt(i64, &stamp_buf, .little);
-        self.active = .{ .id = id, .handle = h, .end = tail.end, .synced = tail.end, .reserved = tail.end, .tally = tail.tally, .created = created, .index = index };
+        self.active = .{ .id = id, .handle = h, .end = tail.end, .synced = tail.end, .reserved = tail.end, .tally = tail.tally, .created = created, .index = index, .last_off = last_off };
         keep = true;
     }
 
@@ -3847,11 +3955,11 @@ pub const Log = struct {
     /// file, a CRC that does not match — ends the walk there, to be cut off.
     /// A record that passes its CRC and is still wrong cannot come from a
     /// torn write, and is `error.Corrupt`.
-    fn scanTail(self: *Log, h: Storage.Handle, size: u64, base: u64, compacted: bool, index: ?*SparseIndex) OpenError!Tail {
+    fn scanTail(self: *Log, h: Storage.Handle, size: u64, base: u64, compacted: bool, index: ?*SparseIndex, resume_at: ?TailMark, last_off: *u64) OpenError!Tail {
         var w: Window = .{};
         defer w.deinit(self.gpa);
-        var off: u64 = segment_header_len;
-        var tally: Tally = Tally.init(base, compacted);
+        var off: u64 = if (resume_at) |r| r.end else segment_header_len;
+        var tally: Tally = if (resume_at) |r| r.tally else Tally.init(base, compacted);
         while (true) {
             const raw = switch (try parseAt(&w, self.gpa, self.store, h, off, size, self.opts.max_record_len)) {
                 .record => |r| r,
@@ -3876,6 +3984,7 @@ pub const Log = struct {
                         ix.note(self.opts.index_interval, .{ .lsn = raw.lsn, .offset = off, .max_before = tally.maxOrMin() });
                     }
                     tally.add(raw.ts, raw.lsn);
+                    last_off.* = off;
                 },
                 rec_seal => {
                     if (!sealAgrees(raw, tally, off)) return error.Corrupt;
@@ -3883,6 +3992,9 @@ pub const Log = struct {
                     // it cannot be a torn write of ours. Zeros can be: the
                     // reservation `seal` cut, with the cut lost to a crash.
                     const sealed_end = off + raw.len;
+                    // A compacted segment's seal keeps the original last LSN, which
+                    // its records may no longer reach: the log goes on after it.
+                    if (compacted) tally.last_lsn = @max(tally.last_lsn, Seal.decode(raw.payload).?.last_lsn);
                     if (try lastNonZero(self.store, h, sealed_end, size) != sealed_end) return error.Corrupt;
                     return .{ .end = sealed_end, .tally = tally, .sealed = true };
                 },
@@ -3891,6 +4003,139 @@ pub const Log = struct {
             off += raw.len;
         }
         return .{ .end = off, .tally = tally, .sealed = false };
+    }
+
+    /// What a valid clean-close mark vouches for: the walk resumes at `end`
+    /// with `tally`, and `last_off` is where the last data record starts.
+    const TailMark = struct { end: u64, tally: Tally, last_off: u64 };
+
+    /// The newest segment's clean-close mark, if there is one and it matches
+    /// the segment; `index` then holds the entries it carried. Anything
+    /// short of a match — no file, torn, CRC, another segment, a verified
+    /// end past the file, a last record that is not where and what it says
+    /// — is null, and `open` walks the whole segment.
+    fn readTailMark(self: *Log, id: u64, base: u64, compacted: bool, h: Storage.Handle, size: u64, index: *SparseIndex) OpenError!?TailMark {
+        const m = self.readTailMarkFile(id, base, compacted, h, size, index) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        if (m == null) index.entries.clearRetainingCapacity();
+        return m;
+    }
+
+    fn readTailMarkFile(self: *Log, id: u64, base: u64, compacted: bool, h: Storage.Handle, size: u64, index: *SparseIndex) (Storage.Error || error{OutOfMemory})!?TailMark {
+        const mh = self.store.open(tail_name, .read_only) catch |e| switch (e) {
+            error.FileNotFound => return null,
+            else => |x| return x,
+        };
+        defer self.store.close(mh);
+        const msize = try self.store.size(mh);
+        if (msize < tail_fixed + man_crc_len or (msize - tail_fixed - man_crc_len) % idx_entry_len != 0) return null;
+        // Entries have distinct offsets inside the segment (as `readIndexFile`).
+        if ((msize - tail_fixed - man_crc_len) / idx_entry_len > size) return null;
+        const buf = try self.gpa.alloc(u8, @intCast(msize));
+        defer self.gpa.free(buf);
+        self.store.preadFull(mh, buf, 0) catch |e| switch (e) {
+            error.Corrupt => return null,
+            else => |x| return x,
+        };
+        const body = buf[0 .. buf.len - man_crc_len];
+        if (crc32c(body) != std.mem.readInt(u32, buf[buf.len - man_crc_len ..][0..4], .little)) return null;
+        if (!std.mem.eql(u8, buf[0..4], tail_magic)) return null;
+        if (std.mem.readInt(u32, buf[4..8], .little) != tail_version) return null;
+        if (std.mem.readInt(u64, buf[8..16], .little) != id) return null;
+        if (std.mem.readInt(u64, buf[16..24], .little) != base) return null;
+        const vend = std.mem.readInt(u64, buf[24..32], .little);
+        const last_off = std.mem.readInt(u64, buf[32..40], .little);
+        const count = std.mem.readInt(u64, buf[44..52], .little);
+        const flags = std.mem.readInt(u32, buf[68..72], .little);
+        const n = std.mem.readInt(u32, buf[72..76], .little);
+        if (flags & ~flag_compacted != 0 or (flags & flag_compacted != 0) != compacted) return null;
+        // "Pointing past EOF": the segment is shorter than the mark says.
+        if (vend < segment_header_len or vend > size) return null;
+        if (body.len != tail_fixed + @as(usize, n) * idx_entry_len) return null;
+        var tally = Tally.init(base, compacted);
+        tally.count = count;
+        tally.min_ts = std.mem.readInt(i64, buf[52..60], .little);
+        tally.max_ts = std.mem.readInt(i64, buf[60..68], .little);
+        if (count == 0) {
+            if (last_off != 0 or vend != segment_header_len) return null;
+        } else {
+            if (last_off < segment_header_len or last_off >= vend) return null;
+            // The last record is re-read: where it was, what it was, and ending
+            // exactly at the verified end.
+            var w: Window = .{};
+            defer w.deinit(self.gpa);
+            const raw = switch (try parseAt(&w, self.gpa, self.store, h, last_off, vend, self.opts.max_record_len)) {
+                .record => |r| r,
+                else => return null,
+            };
+            if (raw.typ != rec_data or last_off + raw.len != vend) return null;
+            var stored: [4]u8 = undefined;
+            self.store.preadFull(h, &stored, last_off) catch |e| switch (e) {
+                error.Corrupt => return null,
+                else => |x| return x,
+            };
+            if (!std.mem.eql(u8, &stored, buf[40..44])) return null;
+            if (!compacted and raw.lsn != base + count - 1) return null;
+            if (raw.lsn > max_lsn or raw.lsn < base) return null;
+            tally.last_lsn = raw.lsn;
+        }
+        if (self.opts.index_interval != 0) {
+            try index.entries.ensureTotalCapacity(self.gpa, n);
+            var prev: ?IndexEntry = null;
+            for (0..n) |k| {
+                const e = body[tail_fixed + k * idx_entry_len ..][0..idx_entry_len];
+                const entry: IndexEntry = .{
+                    .lsn = std.mem.readInt(u64, e[0..8], .little),
+                    .offset = std.mem.readInt(u64, e[8..16], .little),
+                    .max_before = std.mem.readInt(i64, e[16..24], .little),
+                };
+                if (entry.offset < segment_header_len or entry.offset >= vend) return null;
+                if (prev) |q| if (entry.lsn <= q.lsn or entry.offset <= q.offset or entry.max_before < q.max_before) return null;
+                index.entries.appendAssumeCapacity(entry);
+                prev = entry;
+            }
+        }
+        return .{ .end = vend, .tally = tally, .last_off = last_off };
+    }
+
+    /// A writer's clean close: sync what waits, then write the mark. Derived
+    /// data, as `.idx`: not synced itself and its failure costs only a walk.
+    /// The data it vouches for was synced first, so a mark that reaches the
+    /// disk never names bytes that did not.
+    fn writeTailMark(self: *Log) void {
+        if (self.read_only or self.poisoned) return;
+        const a = if (self.active) |*act| act else return;
+        self.sync() catch return;
+        const entries: []const IndexEntry = if (self.opts.index_interval != 0) a.index.entries.items else &.{};
+        const size = tail_fixed + entries.len * idx_entry_len + man_crc_len;
+        var stored: [4]u8 = @splat(0);
+        if (a.last_off != 0) self.store.preadFull(a.handle, &stored, a.last_off) catch return;
+        self.scratch.resize(self.gpa, size) catch return;
+        const b = self.scratch.items;
+        @memcpy(b[0..4], tail_magic);
+        std.mem.writeInt(u32, b[4..8], tail_version, .little);
+        std.mem.writeInt(u64, b[8..16], a.id, .little);
+        std.mem.writeInt(u64, b[16..24], a.tally.base, .little);
+        std.mem.writeInt(u64, b[24..32], a.end, .little);
+        std.mem.writeInt(u64, b[32..40], a.last_off, .little);
+        @memcpy(b[40..44], &stored);
+        std.mem.writeInt(u64, b[44..52], a.tally.count, .little);
+        std.mem.writeInt(i64, b[52..60], a.tally.min_ts, .little);
+        std.mem.writeInt(i64, b[60..68], a.tally.max_ts, .little);
+        std.mem.writeInt(u32, b[68..72], if (a.tally.compacted) flag_compacted else 0, .little);
+        std.mem.writeInt(u32, b[72..76], @intCast(entries.len), .little);
+        for (entries, 0..) |e, k| {
+            const o = b[tail_fixed + k * idx_entry_len ..][0..idx_entry_len];
+            std.mem.writeInt(u64, o[0..8], e.lsn, .little);
+            std.mem.writeInt(u64, o[8..16], e.offset, .little);
+            std.mem.writeInt(i64, o[16..24], e.max_before, .little);
+        }
+        std.mem.writeInt(u32, b[size - man_crc_len ..][0..4], crc32c(b[0 .. size - man_crc_len]), .little);
+        const h = self.store.open(tail_name, .create_truncate) catch return;
+        defer self.store.close(h);
+        self.store.writeAll(h, b, 0) catch return;
     }
 };
 
@@ -4035,6 +4280,13 @@ pub const Concurrent = struct {
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         return c.log.truncateAfter(lsn);
+    }
+
+    /// `Log.truncateBefore`, holding the lock throughout.
+    pub fn truncateBefore(c: *Concurrent, lsn: u64) (DropError || CompactError)!TruncateBeforeStats {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        return c.log.truncateBefore(lsn);
     }
 
     pub fn dropBeforeLsn(c: *Concurrent, lsn: u64) DropError!usize {
@@ -4587,6 +4839,8 @@ test {
     _ = @import("fault_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("migrate_test.zig");
+    _ = @import("mark_test.zig");
+    _ = @import("vopr_test.zig");
 }
 
 const testing = std.testing;
@@ -6828,6 +7082,31 @@ test "a seek reads a sliver of a big segment, not the segment" {
     try testing.expect(counting.bytes < seek_block);
 }
 
+test "after a clean close the marked active segment seeks through the mark's index, reading a sliver" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    {
+        var w = try Log.open(testing.allocator, sim.storage(), .{ .create = true });
+        defer w.close();
+        try w.rotate(1);
+        var buf: [100]u8 = @splat(7);
+        for (0..10_000) |k| _ = try w.appendAt(@intCast(k), &buf); // ~1.25 MB
+    }
+    var counting: CountingReads = .{ .inner = sim.storage() };
+    var log = try Log.open(testing.allocator, counting.storage(), .{});
+    defer log.close();
+    // The open read the mark, the last record and the tail past it: not the segment.
+    try testing.expect(log.stats().open_mark_used);
+    try testing.expect(counting.bytes < 100_000);
+    counting.bytes = 0;
+    try testing.expectEqual(@as(u64, 7_000), (try log.seek(7_000)).?.lsn);
+    // The segment's index came with the mark: one seek block, not the segment.
+    try testing.expect(counting.bytes < 3 * @max(4096, 2 * 4096));
+    counting.bytes = 0;
+    try testing.expectEqual(@as(u64, 7_001), (try log.seekTime(7_000)).?.lsn);
+    try testing.expect(counting.bytes < 3 * @max(4096, 2 * 4096));
+}
+
 test "a reader's seeks on the newest segment read a sliver after the first, and follow appends and a seal" {
     var sim = SimStorage.init(testing.allocator);
     defer sim.deinit();
@@ -8120,11 +8399,12 @@ test "the durability protocol, call by call: open, rotate, append, reopen, drop"
         // The manifest first (the segments leave the log), then the files, then the pending list is cleared.
         try expectTrace("wsrD" ++ "dddddd" ++ "wsrD");
     }
+    // The first block's clean close wrote the `TAIL` mark ("w"; creating the file is not traced).
     // Reopen: the two temp files and the stray of the one live segment are deleted, and the newest segment is synced before it is trusted.
     {
         var log = try Log.open(testing.allocator, st, .{});
         defer log.close();
-        try expectTrace("ddds");
+        try expectTrace("w" ++ "ddds");
     }
 }
 
@@ -9849,4 +10129,75 @@ test "Concurrent: bytesCutOnOpen and isPoisoned report the log's own" {
     sim.ops_until_crash = 0;
     try testing.expectError(error.Crashed, c.append("y"));
     try testing.expect(c.isPoisoned());
+}
+
+test "truncateBefore: whole segments, then a trim of the next, the newest left alone" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    var log = try openSim(&sim);
+    var closed = false;
+    defer if (!closed) log.close();
+    // LSNs 1-4 in segment 1, 5-8 in 2, 9-12 in 3 (the newest).
+    var lsn: u64 = 0;
+    for ([_]u64{ 1, 2, 3 }) |id| {
+        try log.rotate(id);
+        for (0..4) |_| {
+            lsn += 1;
+            var b: [8]u8 = undefined;
+            _ = try log.append(std.mem.print(&b, "r{d}", .{lsn}) catch unreachable);
+        }
+    }
+    // Inside segment 1: the segment is rewritten without records 1 and 2.
+    const a = try log.truncateBefore(3);
+    try testing.expectEqual(TruncateBeforeStats{ .segments_dropped = 0, .records_removed = 2, .kept_below = false }, a);
+    try testing.expectEqual(@as(u64, 3), (try log.seek(log.firstLsn().?)).?.lsn);
+    var buf: [16]u8 = undefined;
+    try testing.expectError(error.NotFound, log.get(2, &buf));
+    try testing.expectEqualStrings("r3", try log.get(3, &buf));
+    // Again: nothing left to do, nothing written (no second compaction).
+    const compactions = log.stats().compactions;
+    try testing.expectEqual(TruncateBeforeStats{}, try log.truncateBefore(3));
+    try testing.expectEqual(compactions, log.stats().compactions);
+    // Lower than the first record left: nothing.
+    try testing.expectEqual(TruncateBeforeStats{}, try log.truncateBefore(1));
+    // 7 drops segment 1 whole, then trims segment 2 to 7, 8.
+    const b = try log.truncateBefore(7);
+    try testing.expectEqual(TruncateBeforeStats{ .segments_dropped = 1, .records_removed = 2, .kept_below = false }, b);
+    try testing.expectEqual(@as(u64, 7), (try log.seek(log.firstLsn().?)).?.lsn);
+    try expectPayloads(&log, null, &.{ "r7", "r8", "r9", "r10", "r11", "r12" });
+    // Above everything: the closed segment goes, the newest keeps its records.
+    const c = try log.truncateBefore(100);
+    try testing.expectEqual(TruncateBeforeStats{ .segments_dropped = 1, .records_removed = 0, .kept_below = true }, c);
+    try expectPayloads(&log, null, &.{ "r9", "r10", "r11", "r12" });
+    // New records go on from the LSN sequence, not from the cut.
+    try testing.expectEqual(@as(u64, 13), (try log.append("r13")).lsn);
+    log.close();
+    closed = true;
+    var again = try Log.open(testing.allocator, sim.storage(), .{});
+    defer again.close();
+    try expectPayloads(&again, null, &.{ "r9", "r10", "r11", "r12", "r13" });
+    var ro = try Log.openReadOnly(testing.allocator, sim.storage(), .{});
+    defer ro.close();
+    try testing.expectError(error.ReadOnly, ro.truncateBefore(1));
+}
+
+test "truncateBefore through Concurrent, and on a log without a closed segment" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    var c = try Concurrent.open(testing.allocator, sim.storage(), testing.io, .{ .create = true });
+    defer c.close();
+    try testing.expectEqual(TruncateBeforeStats{}, try c.truncateBefore(5)); // no segment at all
+    try c.rotate(1);
+    _ = try c.append("a");
+    _ = try c.append("b");
+    try testing.expectEqual(TruncateBeforeStats{}, try c.truncateBefore(1)); // nothing is below LSN 1
+    try testing.expectEqual(TruncateBeforeStats{ .kept_below = true }, try c.truncateBefore(2));
+    try c.rotate(2);
+    _ = try c.append("c");
+    try testing.expectEqual(TruncateBeforeStats{ .segments_dropped = 0, .records_removed = 1, .kept_below = false }, try c.truncateBefore(2));
+    var it = c.iterator(null);
+    defer it.deinit();
+    try testing.expectEqualStrings("b", (try it.next()).?.payload);
+    try testing.expectEqualStrings("c", (try it.next()).?.payload);
+    try testing.expectEqual(@as(?Record, null), try it.next());
 }

@@ -43,6 +43,8 @@ const Step = union(enum) {
     compress: u64,
     /// `truncateAfter(lsn)`.
     truncate_after: u64,
+    /// `truncateBefore(lsn)`.
+    truncate_before: u64,
 };
 
 fn dropX(_: void, r: seglog.Record) bool {
@@ -172,6 +174,34 @@ const truncate_no_io = [_]usize{10};
 
 const truncate_ids = [_]u64{ 50, 51, 52, 53 };
 
+/// `truncateBefore`: a cut inside the oldest closed segment (compaction), the
+/// same cut again (no I/O), a cut that drops whole segments and then trims
+/// the next, and one whose oldest segment is the newest (it stays whole).
+/// A crash leaves the log as it was, with only the whole-segment drops done,
+/// or fully cut.
+const script_front = [_]Step{
+    .{ .rotate = 60 },
+    .{ .append = "a" },
+    .{ .append = "b" },
+    .{ .append = "c" },
+    .{ .rotate = 61 },
+    .{ .append = "d" },
+    .{ .append = "e" },
+    .{ .rotate = 62 },
+    .{ .append = "f" },
+    .{ .truncate_before = 3 }, // trims segment 60 to "c"
+    .{ .truncate_before = 3 }, // already so: reads only
+    .{ .truncate_before = 5 }, // drops 60, trims 61 to "e"
+    .{ .append = "g" },
+    .{ .truncate_before = 100 }, // drops 61; 62 is the newest and stays whole
+    .{ .append = "h" },
+};
+
+// (Reads count as side effects in the simulator, so the repeated cut is not a no-I/O step.)
+const front_no_io = [_]usize{};
+
+const front_ids = [_]u64{ 60, 61, 62 };
+
 /// The model, the driver and the recovery check for one script under one
 /// sync policy.
 /// `concurrent`: drive the script through `Concurrent` (one thread) instead
@@ -224,6 +254,10 @@ fn Sweep(comptime sc: []const Step, comptime ids: []const u64, comptime policy: 
                     },
                     .sync => s.unsynced = 0,
                     .compress => {},
+                    .truncate_before => |l| {
+                        s.dropLsn(l);
+                        s.trimFirst(l);
+                    },
                     .truncate_after => |l| {
                         if (l + 1 >= s.next_lsn) return;
                         var seg: u64 = 0;
@@ -260,6 +294,38 @@ fn Sweep(comptime sc: []const Step, comptime ids: []const u64, comptime policy: 
                             if (s.recs.items[i].seg < first_kept) _ = s.recs.orderedRemove(i) else i += 1;
                         }
                     },
+                }
+            }
+
+            /// The first record LSN of live segment `i`, if it has one.
+            fn firstOf(s: *const State, i: usize) ?u64 {
+                for (s.recs.items) |r| if (r.seg == s.live.items[i]) return r.lsn;
+                return null;
+            }
+
+            /// `dropBeforeLsn`: closed segments whose successor starts at or below `l`.
+            fn dropLsn(s: *State, l: u64) void {
+                var k: usize = 0;
+                while (k + 1 < s.live.items.len) : (k += 1) {
+                    const nxt = s.firstOf(k + 1) orelse break;
+                    if (nxt > l) break;
+                }
+                if (k == 0) return;
+                const first_kept = s.live.items[k];
+                s.live.replaceRange(gpa, 0, k, &.{}) catch unreachable;
+                var i: usize = 0;
+                while (i < s.recs.items.len) {
+                    if (s.recs.items[i].seg < first_kept) _ = s.recs.orderedRemove(i) else i += 1;
+                }
+            }
+
+            /// The compaction half: the oldest segment, when closed, loses its records below `l`.
+            fn trimFirst(s: *State, l: u64) void {
+                if (s.live.items.len < 2) return;
+                const id = s.live.items[0];
+                var i: usize = 0;
+                while (i < s.recs.items.len) {
+                    if (s.recs.items[i].seg == id and s.recs.items[i].lsn < l) _ = s.recs.orderedRemove(i) else i += 1;
                 }
             }
 
@@ -322,6 +388,14 @@ fn Sweep(comptime sc: []const Step, comptime ids: []const u64, comptime policy: 
 
             switch (sc[completed]) {
                 .append, .drop_before, .sync, .compact, .compress => try out.append(gpa, try State.after(sc[0 .. completed + 1])),
+                .truncate_before => |l| {
+                    // The whole-segment drops leave the log before the trim.
+                    var dropped = try base.clone();
+                    errdefer dropped.deinit();
+                    dropped.dropLsn(l);
+                    try out.append(gpa, dropped);
+                    try out.append(gpa, try State.after(sc[0 .. completed + 1]));
+                },
                 .truncate_after => |l| {
                     // The later segments leave the log before the segment is
                     // cut: between the two it is the newest, sealed, whole.
@@ -377,7 +451,8 @@ fn Sweep(comptime sc: []const Step, comptime ids: []const u64, comptime policy: 
                 error.Crashed => return .{ .completed = 0, .crashed = true },
                 else => std.debug.panic("workload open failed with {t}, not a crash", .{e}),
             };
-            defer c.close();
+            var closed = false;
+            defer if (!closed) c.close();
             for (sc, 0..) |step, i| {
                 const before = sim.ops_seen;
                 const result: anyerror!void = switch (step) {
@@ -389,6 +464,7 @@ fn Sweep(comptime sc: []const Step, comptime ids: []const u64, comptime policy: 
                     .compact => |id| if (c.compact(id, {}, dropX)) |_| {} else |e| e,
                     .compress => |id| if (c.compress(id)) |_| {} else |e| e,
                     .truncate_after => |l| c.truncateAfter(l),
+                    .truncate_before => |l| if (c.truncateBefore(l)) |_| {} else |e| e,
                 };
                 result catch |e| switch (e) {
                     error.Crashed => return .{ .completed = i, .crashed = true },
@@ -396,7 +472,11 @@ fn Sweep(comptime sc: []const Step, comptime ids: []const u64, comptime policy: 
                 };
                 if (per_step) |ps| ps[i] = sim.ops_seen - before;
             }
-            return .{ .completed = sc.len, .crashed = false };
+            // The clean close syncs and writes the `TAIL` mark: side effects a
+            // crash can land in, with every step acknowledged.
+            c.close();
+            closed = true;
+            return .{ .completed = sc.len, .crashed = sim.crashed };
         }
 
         fn runLog(sim: *SimStorage, per_step: ?*[sc.len]usize) Outcome {
@@ -404,7 +484,8 @@ fn Sweep(comptime sc: []const Step, comptime ids: []const u64, comptime policy: 
                 error.Crashed => return .{ .completed = 0, .crashed = true },
                 else => std.debug.panic("workload open failed with {t}, not a crash", .{e}),
             };
-            defer log.close();
+            var closed = false;
+            defer if (!closed) log.close();
             for (sc, 0..) |step, i| {
                 const before = sim.ops_seen;
                 const result: anyerror!void = switch (step) {
@@ -416,6 +497,7 @@ fn Sweep(comptime sc: []const Step, comptime ids: []const u64, comptime policy: 
                     .compact => |id| if (log.compact(id, {}, dropX)) |_| {} else |e| e,
                     .compress => |id| if (log.compress(id)) |_| {} else |e| e,
                     .truncate_after => |l| log.truncateAfter(l),
+                    .truncate_before => |l| if (log.truncateBefore(l)) |_| {} else |e| e,
                 };
                 result catch |e| switch (e) {
                     error.Crashed => return .{ .completed = i, .crashed = true },
@@ -423,7 +505,9 @@ fn Sweep(comptime sc: []const Step, comptime ids: []const u64, comptime policy: 
                 };
                 if (per_step) |ps| ps[i] = sim.ops_seen - before;
             }
-            return .{ .completed = sc.len, .crashed = false };
+            log.close();
+            closed = true;
+            return .{ .completed = sc.len, .crashed = sim.crashed };
         }
 
         /// What a recovered log holds, read through its public API only. Also checks
@@ -574,6 +658,8 @@ const Compacting = Sweep(&script_compact, &compact_ids, .always, false, 0);
 const Compressing = Sweep(&script_compress, &compress_ids, .always, false, 0);
 const Truncating = Sweep(&script_truncate, &truncate_ids, .always, false, 0);
 const TruncatingConcurrent = Sweep(&script_truncate, &truncate_ids, .always, true, 0);
+const FrontTruncating = Sweep(&script_front, &front_ids, .always, false, 0);
+const FrontTruncatingConcurrent = Sweep(&script_front, &front_ids, .always, true, 0);
 const PreallocAlways = Sweep(&script, &script_ids, .always, false, 128);
 const PreallocManual = Sweep(&script_deferred, &deferred_ids, .manual, false, 128);
 const PreallocConcurrent = Sweep(&script, &script_ids, .always, true, 128);
@@ -694,6 +780,13 @@ test "the workload is sane: no-op steps do no I/O, and a clean run verifies" {
     try workloadIsSane(Always, &script, &no_io_steps, 60);
     // Deferred: the second of two syncs in a row has nothing to do.
     try workloadIsSane(Manual, &script_deferred, &.{4}, 50);
+    try workloadIsSane(FrontTruncating, &script_front, &front_no_io, 40);
+}
+
+test "fault sweep with truncateBefore: whole segments dropped, then the next trimmed, never a gap and never a mix" {
+    try sweepEveryModel(FrontTruncating);
+    try sweepEveryModel(FrontTruncatingConcurrent);
+    try sweepInsideRecovery(FrontTruncating);
 }
 
 test "fault sweep: crash at every side effect, under every crash model" {

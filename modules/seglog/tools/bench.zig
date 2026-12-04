@@ -13,7 +13,8 @@
 //! - `append`  one record per `append`, so one fsync per record
 //! - `batch`   `batch` records per `appendMany`, one fsync per batch
 //! - `read`    write the records (batches of 1000), reopen, time a full scan
-//! - `open`    write the records into one unsealed segment, time `Log.open`
+//! - `open`    write the records into one unsealed segment, close cleanly (the
+//!             `TAIL` mark), time `Log.open`
 //!             (the recovery walk of the newest segment)
 //! - `seek`    write the records, reopen, then `batch` random reads by LSN:
 //!             `seek` + one iterator step each (ops/s = reads/s)
@@ -216,7 +217,7 @@ fn run(gpa: std.mem.Allocator, io: std.Io, scen: Scenario, path: []const u8, pay
         var nb: [64]u8 = undefined;
         for ([_][]const u8{ "log", "zst", "idx" }) |ext| d.deleteFile(io, try std.mem.print(&nb, "seg-{d:0>20}.{s}", .{ id, ext })) catch {};
     }
-    for ([_][]const u8{ "MANIFEST", "MANIFEST.tmp", "LOCK" }) |name| d.deleteFile(io, name) catch {};
+    for ([_][]const u8{ "MANIFEST", "MANIFEST.tmp", "LOCK", "TAIL" }) |name| d.deleteFile(io, name) catch {};
 
     const secs = @as(f64, @floatFromInt(elapsed)) / 1e9;
     const recs_f: f64 = @floatFromInt(if (scen == .seek) batch_arg else records);
@@ -288,7 +289,7 @@ fn runRealz(gpa: std.mem.Allocator, io: std.Io, path: []const u8, file: []const 
         var nb: [64]u8 = undefined;
         for ([_][]const u8{ "log", "zst", "idx" }) |ext| d.deleteFile(io, try std.mem.print(&nb, "seg-{d:0>20}.{s}", .{ id, ext })) catch {};
     }
-    for ([_][]const u8{ "MANIFEST", "MANIFEST.tmp", "LOCK" }) |name| d.deleteFile(io, name) catch {};
+    for ([_][]const u8{ "MANIFEST", "MANIFEST.tmp", "LOCK", "TAIL" }) |name| d.deleteFile(io, name) catch {};
 
     const recs_f: f64 = @floatFromInt(records);
     const raw_mb = @as(f64, @floatFromInt(raw)) / 1e6;
@@ -348,7 +349,7 @@ fn runGroup(gpa: std.mem.Allocator, io: std.Io, st: seglog.Storage, d: std.Io.Di
         var nb: [64]u8 = undefined;
         for ([_][]const u8{ "log", "zst", "idx" }) |ext| d.deleteFile(io, try std.mem.print(&nb, "seg-{d:0>20}.{s}", .{ id, ext })) catch {};
     }
-    for ([_][]const u8{ "MANIFEST", "MANIFEST.tmp", "LOCK" }) |name| d.deleteFile(io, name) catch {};
+    for ([_][]const u8{ "MANIFEST", "MANIFEST.tmp", "LOCK", "TAIL" }) |name| d.deleteFile(io, name) catch {};
     const secs = @as(f64, @floatFromInt(elapsed)) / 1e9;
     const recs_f: f64 = @floatFromInt(done);
     var out_buf: [512]u8 = undefined;
