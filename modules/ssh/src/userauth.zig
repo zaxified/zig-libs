@@ -78,6 +78,7 @@ const messages = @import("messages.zig");
 const burn = @import("burn.zig");
 const server_mod = @import("server.zig");
 const certs = @import("certs.zig");
+const gssapi = @import("gssapi.zig");
 const keys_mod = @import("keys.zig");
 const netaddr = @import("netaddr");
 /// Test-only (`build.zig`'s `test_deps`, never `deps`): the fuzz corpus seed
@@ -152,6 +153,10 @@ pub const AuthMethod = enum {
     none,
     /// RFC 4252 §9: the client HOST's key vouches for its user.
     hostbased,
+    /// RFC 4462 §3 through a caller-supplied GSS-API (`gssapi.zig`). A
+    /// client uses it only with `ClientMethod.gssapi_with_mic`, a server
+    /// offers it only with `AuthConfig.gssapi`.
+    gssapi_with_mic,
 
     pub fn wireName(m: AuthMethod) []const u8 {
         return switch (m) {
@@ -160,11 +165,11 @@ pub const AuthMethod = enum {
             .keyboard_interactive => "keyboard-interactive",
             .none => "none",
             .hostbased => "hostbased",
+            .gssapi_with_mic => "gssapi-with-mic",
         };
     }
 
-    /// `null` for a name this module does not implement (`gssapi-with-mic`,
-    /// anything else).
+    /// `null` for a name this module does not implement.
     pub fn fromWire(name: []const u8) ?AuthMethod {
         inline for (comptime std.enums.values(AuthMethod)) |m| {
             if (std.mem.eql(u8, name, comptime m.wireName())) return m;
@@ -871,6 +876,9 @@ pub const ClientMethod = union(enum) {
     /// RFC 4252 §9 (OpenSSH `HostbasedAuthentication`): `key` is the client
     /// HOST's key, signing for `client_user` on `client_host`. Borrowed.
     hostbased: Hostbased,
+    /// RFC 4462 §3 `gssapi-with-mic` through the caller's GSS-API (Go
+    /// `GSSAPIWithMICAuthMethod`). Kerberos V5 is the mechanism offered.
+    gssapi_with_mic: gssapi.Client,
     /// Go `RetryableAuthMethod`: try `method` again after a plain failure,
     /// up to `max_tries` times in all (0: until `max_client_auth_steps`), as
     /// long as the server still lists it — a mistyped password or code
@@ -902,6 +910,7 @@ pub const ClientMethod = union(enum) {
             .password, .password_prompt => .password,
             .keyboard_interactive => .keyboard_interactive,
             .hostbased => .hostbased,
+            .gssapi_with_mic => .gssapi_with_mic,
             .retryable => |r| switch (r.method.*) {
                 .retryable => .none, // refused by `authenticateWith` before use
                 else => r.method.method(),
@@ -1149,6 +1158,7 @@ fn runMethod(
         },
         .keyboard_interactive => |resp| return kbdStep(t, gpa, scratch, user, resp, opts.banner),
         .hostbased => |hb| return hostbasedStep(t, gpa, scratch, user, hb, opts.banner, session_id),
+        .gssapi_with_mic => |g| return gssapiStep(t, gpa, scratch, user, g, opts.banner, session_id),
         .retryable => |rt| {
             const limit: u32 = if (rt.max_tries == 0) max_client_auth_steps else rt.max_tries;
             var r: StepResult = .{ .outcome = .failure };
@@ -1165,6 +1175,119 @@ fn runMethod(
         },
     }
 }
+
+/// RFC 4462 §3 from the client's side: the request naming Kerberos V5, the
+/// server's SSH_MSG_USERAUTH_GSSAPI_RESPONSE, the token exchange through
+/// the caller's context, then the MIC over the §3.5 field and the server's
+/// verdict. A server that answers the request with FAILURE (it does not
+/// take the mechanism) is a plain `.failure`; a context the provider cannot
+/// establish, or a GSSAPI_ERROR/ERRTOK from the server, ends the step as
+/// `.failure` too (RFC 4462 §3.8/§3.9: the server follows with FAILURE,
+/// which the next request abandons).
+fn gssapiStep(
+    t: *transport.Transport,
+    gpa: std.mem.Allocator,
+    scratch: []u8,
+    user: []const u8,
+    g: gssapi.Client,
+    banner: ?BannerHandler,
+    session_id: []const u8,
+) UserauthError!StepResult {
+    {
+        var buf: [max_user_len + 96]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.writeByte(@backingInt(messages.MessageType.SSH_MSG_USERAUTH_REQUEST));
+        try messages.writeString(&w, user);
+        try messages.writeString(&w, connection_service);
+        try messages.writeString(&w, "gssapi-with-mic");
+        try w.writeAll(&.{ 0, 0, 0, 1 }); // one mechanism
+        try messages.writeString(&w, &gssapi.krb5_oid);
+        try t.sendPacket(w.buffered());
+    }
+    // SSH_MSG_USERAUTH_GSSAPI_RESPONSE names the mechanism the server took.
+    while (true) {
+        const pkt = try t.recvPacket(scratch);
+        switch (msgType(pkt)) {
+            @backingInt(messages.MessageType.SSH_MSG_USERAUTH_FAILURE) => return .fromFailure(try parseFailure(pkt.payload)),
+            @backingInt(messages.MessageType.SSH_MSG_USERAUTH_BANNER) => try showBanner(pkt.payload, banner),
+            @backingInt(messages.MessageType.SSH_MSG_EXT_INFO) => try t.takeExtInfo(pkt.payload),
+            gssapi.msg_response => {
+                var c = Cursor{ .b = pkt.payload[1..] };
+                if (!std.mem.eql(u8, try c.string(), &gssapi.krb5_oid)) return error.ProtocolError;
+                break;
+            },
+            else => return error.ProtocolError,
+        }
+    }
+
+    var hb: [max_user_len + 8]u8 = undefined;
+    const service_host = gssapi.serviceHost(&hb, g.target) catch return error.NameTooLong;
+    const ctx = g.start(g.ctx, gpa, service_host, g.delegate) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.GssFailed => return .{ .outcome = .declined },
+    };
+    defer ctx.deinit();
+    var step = ctx.step(gpa, null) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.GssFailed => return .{ .outcome = .declined },
+    };
+    var rounds: usize = 0;
+    while (true) {
+        if (step.token.len > 0) {
+            defer gpa.free(step.token);
+            try sendGssToken(t, gpa, gssapi.msg_token, step.token);
+        }
+        if (step.complete) break;
+        rounds += 1;
+        if (rounds > gssapi.max_rounds) return error.ProtocolError;
+        const pkt = try t.recvPacket(scratch);
+        switch (msgType(pkt)) {
+            gssapi.msg_token => {
+                var c = Cursor{ .b = pkt.payload[1..] };
+                const tok = try c.string();
+                step = ctx.step(gpa, tok) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.GssFailed => return .{ .outcome = .failure },
+                };
+            },
+            // §3.8/§3.9: the server's mechanism failed; FAILURE follows.
+            gssapi.msg_error, gssapi.msg_errtok => return .{ .outcome = .failure },
+            @backingInt(messages.MessageType.SSH_MSG_USERAUTH_FAILURE) => return .fromFailure(try parseFailure(pkt.payload)),
+            @backingInt(messages.MessageType.SSH_MSG_USERAUTH_BANNER) => try showBanner(pkt.payload, banner),
+            else => return error.ProtocolError,
+        }
+    }
+
+    var fb: [max_user_len + 160]u8 = undefined;
+    var fw: std.Io.Writer = .fixed(&fb);
+    gssapi.writeMicField(&fw, session_id, user, connection_service) catch return error.NameTooLong;
+    const mic = ctx.getMic(gpa, fw.buffered()) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.GssFailed => return .{ .outcome = .failure },
+    };
+    defer gpa.free(mic);
+    try sendGssToken(t, gpa, gssapi.msg_mic, mic);
+    return switch (try awaitAuthReply(t, scratch, banner)) {
+        .success => .{ .outcome = .success },
+        .failure => |f| .fromFailure(f),
+        .pk_ok => error.ProtocolError,
+    };
+}
+
+/// `byte type || string body` (an RFC 4462 token or MIC message).
+fn sendGssToken(t: *transport.Transport, gpa: std.mem.Allocator, msg: u8, body: []const u8) UserauthError!void {
+    if (body.len > max_gss_token_len) return error.NameTooLong;
+    const buf = try gpa.alloc(u8, 5 + body.len);
+    defer gpa.free(buf);
+    var w: std.Io.Writer = .fixed(buf);
+    try w.writeByte(msg);
+    try messages.writeString(&w, body);
+    try t.sendPacket(w.buffered());
+}
+
+/// The largest GSS token or MIC either side sends or takes (a Kerberos
+/// AP-REQ with a PAC is a few KiB; OpenSSH caps its packets at 256 KiB).
+pub const max_gss_token_len = 32 * 1024;
 
 /// RFC 4252 §9 from the client's side: one signed request, no query phase
 /// (the method has none).
@@ -1425,6 +1548,23 @@ pub const AuthFailure = enum {
     /// `AuthConfig.hostbased` (or `callbacks.hostbased`) refused the client
     /// host, its key or its user.
     unauthorized_host,
+    /// `gssapi-with-mic`: the request named no Kerberos V5 mechanism, the
+    /// context could not be established, the MIC did not verify, or
+    /// `GssapiServer.allow_login` refused the authenticated name.
+    gssapi_refused,
+};
+
+/// The server half of RFC 4462 `gssapi-with-mic` (`AuthConfig.gssapi`; Go
+/// `ServerConfig.GSSAPIWithMICConfig`): the caller's acceptor and the login
+/// decision for the authenticated initiator name.
+pub const GssapiServer = struct {
+    ctx: ?*anyopaque = null,
+    /// A new acceptor context for one attempt (gss_accept_sec_context with
+    /// the server's own credentials).
+    start: *const fn (ctx: ?*anyopaque, gpa: std.mem.Allocator) gssapi.Error!gssapi.ServerContext,
+    /// Go `AllowLogin`: may `src_name` (e.g. `alice@EXAMPLE.COM`) log in as
+    /// `req.user`? Called after the MIC verified.
+    allow_login: *const fn (ctx: ?*anyopaque, req: *const AuthRequest, src_name: []const u8) Decision,
 };
 
 /// Called synchronously, once, every time `serveUserauth` rejects a
@@ -1800,6 +1940,11 @@ pub const AuthConfig = struct {
     authorized_key: ?AuthorizedKeyCheck = null,
     /// Enables the `password` method when set (or `callbacks.password`).
     password: ?PasswordCheck = null,
+    /// Enables RFC 4462 `gssapi-with-mic` when set (Kerberos V5 through the
+    /// caller's GSS-API). Off by default: a server without it never lists
+    /// the method. Active in the first step only (not after a partial
+    /// success), next to hooks or callbacks alike.
+    gssapi: ?GssapiServer = null,
     /// Enables the RFC 4256 `keyboard-interactive` method with one fixed
     /// round when set (or `callbacks.keyboard_interactive`, any number).
     keyboard_interactive: ?KbdInteractiveCheck = null,
@@ -2045,6 +2190,10 @@ pub fn serveUserauth(
                     try serveKbdInteractive(t, scratch, &req, hook)
                 else
                     .{ .rejected = .no_acceptable_method },
+                .gssapi_with_mic => if (active.gss) |g|
+                    try serveGssapi(t, gpa, scratch, &c, &req, service, g)
+                else
+                    .{ .rejected = .no_acceptable_method },
                 // §5.2: the conventional way to ask what can continue; a
                 // login only under `no_client_auth`, never after a partial
                 // success.
@@ -2067,7 +2216,7 @@ pub fn serveUserauth(
                 .accepted => h.onFn(h.ctx, &req, name, .accepted),
                 .partial => h.onFn(h.ctx, &req, name, .partial),
                 .rejected => |w| h.onFn(h.ctx, &req, name, .{ .rejected = w }),
-                .abandoned => h.onFn(h.ctx, &req, name, .{ .rejected = .wrong_answers }),
+                .abandoned => h.onFn(h.ctx, &req, name, .{ .rejected = abandonedWhy(method) }),
             }
         }
 
@@ -2076,7 +2225,7 @@ pub fn serveUserauth(
             .rejected, .abandoned => {
                 const why: AuthFailure = switch (step) {
                     .rejected => |w| w,
-                    else => .wrong_answers,
+                    else => abandonedWhy(method),
                 };
                 if (config.failure) |out| out.* = why;
                 if (config.on_rejected) |h| h.call(res.user(), why);
@@ -2118,6 +2267,7 @@ const Active = struct {
     pw: ?PwHook = null,
     kbd: ?KbdHook = null,
     hb: ?HbHook = null,
+    gss: ?GssapiServer = null,
 
     fn initial(config: AuthConfig) UserauthError!Active {
         const cb = config.callbacks;
@@ -2135,6 +2285,7 @@ const Active = struct {
         if (config.password) |h| a.pw = .{ .check = h };
         if (config.keyboard_interactive) |h| a.kbd = .{ .check = h };
         if (config.hostbased) |h| a.hb = .{ .check = h };
+        a.gss = config.gssapi;
         return a;
     }
 
@@ -2153,6 +2304,7 @@ const Active = struct {
         if (self.pw != null) s.insert(.password);
         if (self.kbd != null) s.insert(.keyboard_interactive);
         if (self.hb != null) s.insert(.hostbased);
+        if (self.gss != null) s.insert(.gssapi_with_mic);
         return s;
     }
 };
@@ -2223,6 +2375,102 @@ fn serveKbdInteractive(t: *transport.Transport, scratch: []u8, req: *const AuthR
 
 /// The `publickey` half of `serveUserauth`. `c` is positioned just after the
 /// method name.
+/// What an exchange the client dropped mid-way counts as.
+fn abandonedWhy(method: ?AuthMethod) AuthFailure {
+    return if (method != null and method.? == .gssapi_with_mic) .gssapi_refused else .wrong_answers;
+}
+
+/// RFC 4462 §3 from the server's side, after the request's method name:
+/// pick Kerberos V5 from the offered OIDs (none: FAILURE, §3.2), answer
+/// GSSAPI_RESPONSE, run the token exchange through the caller's acceptor,
+/// then require the MIC (§3.5; an EXCHANGE_COMPLETE without integrity is
+/// refused, as Go refuses it) over the §3.5 field and ask `allow_login`.
+/// A new USERAUTH_REQUEST mid-exchange abandons it (§3.4).
+fn serveGssapi(
+    t: *transport.Transport,
+    gpa: std.mem.Allocator,
+    scratch: []u8,
+    c: *Cursor,
+    req: *const AuthRequest,
+    service: []const u8,
+    g: GssapiServer,
+) UserauthError!Step {
+    const n = try c.uint32();
+    if (n > 32) return error.ProtocolError;
+    var found = false;
+    for (0..n) |_| {
+        if (std.mem.eql(u8, try c.string(), &gssapi.krb5_oid)) found = true;
+    }
+    if (!found) return .{ .rejected = .gssapi_refused };
+    // `service` lives in the scratch the next packet overwrites.
+    var svc_buf: [max_service_len]u8 = undefined;
+    @memcpy(svc_buf[0..service.len], service);
+    const svc = svc_buf[0..service.len];
+    {
+        var buf: [5 + gssapi.krb5_oid.len]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.writeByte(gssapi.msg_response);
+        try messages.writeString(&w, &gssapi.krb5_oid);
+        try t.sendPacket(w.buffered());
+    }
+    const ctx = g.start(g.ctx, gpa) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.GssFailed => return .{ .rejected = .gssapi_refused },
+    };
+    defer ctx.deinit();
+    var rounds: usize = 0;
+    var src_name: []const u8 = "";
+    while (true) {
+        rounds += 1;
+        if (rounds > gssapi.max_rounds) return error.ProtocolError;
+        const pkt = try t.recvPacket(scratch);
+        switch (msgType(pkt)) {
+            gssapi.msg_token => {},
+            @backingInt(messages.MessageType.SSH_MSG_USERAUTH_REQUEST) => return .{ .abandoned = pkt },
+            @backingInt(messages.MessageType.SSH_MSG_IGNORE), @backingInt(messages.MessageType.SSH_MSG_DEBUG) => continue,
+            gssapi.msg_errtok => return .{ .rejected = .gssapi_refused },
+            else => return error.ProtocolError,
+        }
+        var tc = Cursor{ .b = pkt.payload[1..] };
+        const tok = try tc.string();
+        if (tok.len > max_gss_token_len) return error.ProtocolError;
+        const st = ctx.accept(gpa, tok) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.GssFailed => return .{ .rejected = .gssapi_refused },
+        };
+        if (st.token.len > 0) {
+            defer gpa.free(st.token);
+            try sendGssToken(t, gpa, gssapi.msg_token, st.token);
+        }
+        if (st.complete) {
+            src_name = st.src_name;
+            break;
+        }
+    }
+    while (true) {
+        const pkt = try t.recvPacket(scratch);
+        switch (msgType(pkt)) {
+            gssapi.msg_mic => {
+                var mc = Cursor{ .b = pkt.payload[1..] };
+                const mic = try mc.string();
+                var fb: [max_user_len + max_service_len + 96]u8 = undefined;
+                var fw: std.Io.Writer = .fixed(&fb);
+                gssapi.writeMicField(&fw, req.session_id, req.user, svc) catch return error.NameTooLong;
+                ctx.verifyMic(fw.buffered(), mic) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.GssFailed => return .{ .rejected = .gssapi_refused },
+                };
+                return decided(g.allow_login(g.ctx, req, src_name), .gssapi_refused);
+            },
+            @backingInt(messages.MessageType.SSH_MSG_IGNORE), @backingInt(messages.MessageType.SSH_MSG_DEBUG) => continue,
+            @backingInt(messages.MessageType.SSH_MSG_USERAUTH_REQUEST) => return .{ .abandoned = pkt },
+            // No integrity protection: refused (Go: "not supported").
+            gssapi.msg_exchange_complete => return .{ .rejected = .gssapi_refused },
+            else => return error.ProtocolError,
+        }
+    }
+}
+
 fn servePublickey(
     t: *transport.Transport,
     c: *Cursor,
@@ -2401,9 +2649,10 @@ fn sendFailure(t: *transport.Transport, set: MethodSet, partial: bool) UserauthE
     var buf: [128]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try w.writeByte(@backingInt(messages.MessageType.SSH_MSG_USERAUTH_FAILURE));
-    var names: [4][]const u8 = undefined;
+    var names: [5][]const u8 = undefined;
     var n: usize = 0;
-    for ([_]AuthMethod{ .publickey, .password, .keyboard_interactive, .hostbased }) |m| {
+    // OpenSSH sshd's order (`authmethods[]`), gssapi-with-mic after publickey.
+    for ([_]AuthMethod{ .publickey, .gssapi_with_mic, .password, .keyboard_interactive, .hostbased }) |m| {
         if (!set.contains(m)) continue;
         names[n] = m.wireName();
         n += 1;
@@ -4007,9 +4256,10 @@ test "authenticateWith: several keys in order — only one the server answers PK
 
 test "parseMethodList: known names only, unknown and empty ignored" {
     const t = std.testing;
-    const s = parseMethodList("gssapi-with-mic,publickey,,keyboard-interactive,hostbased,password-change");
-    try t.expectEqual(@as(usize, 3), s.count());
+    const s = parseMethodList("gssapi-keyex,publickey,,keyboard-interactive,hostbased,password-change,gssapi-with-mic");
+    try t.expectEqual(@as(usize, 4), s.count());
     try t.expect(s.contains(.publickey) and s.contains(.keyboard_interactive) and s.contains(.hostbased));
+    try t.expect(s.contains(.gssapi_with_mic));
     try t.expectEqual(@as(usize, 0), parseMethodList("").count());
     for (std.enums.values(AuthMethod)) |m| try t.expectEqual(@as(?AuthMethod, m), AuthMethod.fromWire(m.wireName()));
 }

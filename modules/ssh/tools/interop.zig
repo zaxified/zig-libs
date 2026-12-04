@@ -199,6 +199,138 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     return if (failed) 1 else 0;
 }
 
+/// The mock GSS mechanism `tools/go_kbdint` speaks (no Kerberos: the RFC
+/// 4462 framing is what is under test): client "c1" → server "s1",
+/// complete for "alice@EXAMPLE.COM"; MIC = SHA-256("mock-mic" || field).
+const MockGss = struct {
+    steps: u8 = 0,
+    target: [64]u8 = undefined,
+    target_len: usize = 0,
+
+    fn mic(out: *[32]u8, field: []const u8) void {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("mock-mic");
+        h.update(field);
+        h.final(out);
+    }
+
+    const client_vtable: ssh.gssapi.ClientContext.VTable = .{ .step = cStep, .get_mic = cMic, .deinit = noop };
+    fn cStep(p: *anyopaque, gpa: std.mem.Allocator, tok: ?[]const u8) ssh.gssapi.Error!ssh.gssapi.Step {
+        const self: *MockGss = @ptrCast(@alignCast(p));
+        self.steps += 1;
+        if (tok == null) return .{ .token = try gpa.dupe(u8, "c1"), .complete = false };
+        if (std.mem.eql(u8, tok.?, "s1")) return .{ .complete = true };
+        return error.GssFailed;
+    }
+    fn cMic(_: *anyopaque, gpa: std.mem.Allocator, field: []const u8) ssh.gssapi.Error![]u8 {
+        const out = try gpa.alloc(u8, 32);
+        mic(out[0..32], field);
+        return out;
+    }
+    fn noop(_: *anyopaque) void {}
+    fn cStart(ctx: ?*anyopaque, _: std.mem.Allocator, service_host: []const u8, _: bool) ssh.gssapi.Error!ssh.gssapi.ClientContext {
+        const self: *MockGss = @ptrCast(@alignCast(ctx.?));
+        self.target_len = @min(service_host.len, self.target.len);
+        @memcpy(self.target[0..self.target_len], service_host[0..self.target_len]);
+        return .{ .ptr = self, .vtable = &client_vtable };
+    }
+
+    const server_vtable: ssh.gssapi.ServerContext.VTable = .{ .accept = sAccept, .verify_mic = sVerify, .deinit = noop };
+    fn sAccept(p: *anyopaque, gpa: std.mem.Allocator, tok: []const u8) ssh.gssapi.Error!ssh.gssapi.Step {
+        const self: *MockGss = @ptrCast(@alignCast(p));
+        self.steps += 1;
+        if (!std.mem.eql(u8, tok, "c1")) return error.GssFailed;
+        return .{ .token = try gpa.dupe(u8, "s1"), .complete = true, .src_name = "alice@EXAMPLE.COM" };
+    }
+    fn sVerify(_: *anyopaque, field: []const u8, m: []const u8) ssh.gssapi.Error!void {
+        var want: [32]u8 = undefined;
+        mic(&want, field);
+        if (!std.mem.eql(u8, &want, m)) return error.GssFailed;
+    }
+    fn sStart(ctx: ?*anyopaque, _: std.mem.Allocator) ssh.gssapi.Error!ssh.gssapi.ServerContext {
+        return .{ .ptr = ctx.?, .vtable = &server_vtable };
+    }
+    fn allow(_: ?*anyopaque, req: *const ssh.userauth.AuthRequest, src_name: []const u8) ssh.userauth.Decision {
+        return if (std.mem.eql(u8, src_name, "alice@EXAMPLE.COM") and std.mem.eql(u8, req.user, "alice")) .accepted else .reject;
+    }
+};
+
+/// Our client, gssapi-with-mic only, against Go's server with its mock GSSAPIServer.
+fn goGssClientCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, port: u16) !bool {
+    var pbuf: [8]u8 = undefined;
+    const port_s = try std.mem.print(&pbuf, "{d}", .{port});
+    var child = try std.process.spawn(io, .{ .argv = &.{ "go", "-C", tool, "run", ".", port_s, "gssapi" }, .stdout = .pipe, .stderr = .inherit, .environ_map = env });
+    defer child.kill(io);
+    {
+        var lbuf: [64]u8 = undefined;
+        var r = child.stdout.?.readerStreaming(io, &lbuf);
+        const line = try r.interface.takeDelimiterExclusive('\n');
+        if (!std.mem.eql(u8, line, "READY")) return error.OracleNotReady;
+    }
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var rbuf: [32 * 1024]u8 = undefined;
+    var wbuf: [32 * 1024]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+    var t = try ssh.transport.connect(&sr.interface, &sw.interface, gpa, accept_any);
+    defer t.deinit();
+    var mock: MockGss = .{};
+    try ssh.userauth.authenticateWith(&t, gpa, "alice", &.{.{ .gssapi_with_mic = .{ .ctx = &mock, .target = "srv.example.com", .start = MockGss.cStart } }}, .{});
+    const res = try ssh.exec(&t, gpa, "whoami", .{});
+    defer gpa.free(res.stdout);
+    defer gpa.free(res.stderr);
+    const ok = std.mem.eql(u8, res.stdout, "kbd-ok user=alice cmd=whoami") and mock.steps == 2 and
+        std.mem.eql(u8, mock.target[0..mock.target_len], "host@srv.example.com");
+    if (!ok) std.debug.print("our gss client vs Go: out={s} steps={d}\n", .{ res.stdout, mock.steps });
+    return ok;
+}
+
+/// Go's client (`GSSAPIWithMICAuthMethod` with its mock GSSAPIClient) against our server.
+fn goGssServerCase(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, port: u16) !bool {
+    var host_keys = [1]ssh.server.HostKey{.{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x4b)) }};
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&host_keys));
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var pbuf: [8]u8 = undefined;
+    const port_s = try std.mem.print(&pbuf, "{d}", .{port});
+    var child = try std.process.spawn(io, .{ .argv = &.{ "go", "-C", tool, "run", ".", port_s, "gssclient" }, .stdout = .pipe, .stderr = .inherit, .environ_map = env });
+    defer child.kill(io);
+    var fds = [_]std.posix.pollfd{.{ .fd = listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    if (try std.posix.poll(&fds, 120_000) == 0) return error.PeerNeverConnected;
+    const stream = try listener.accept(io);
+    var open = true;
+    defer if (open) stream.close(io);
+    var rbuf: [32 * 1024]u8 = undefined;
+    var wbuf: [32 * 1024]u8 = undefined;
+    var sr = stream.reader(io, &rbuf);
+    var sw = stream.writer(io, &wbuf);
+    var mock: MockGss = .{};
+    var method: ?ssh.userauth.AuthMethod = null;
+    if (ssh.server.accept(&sr.interface, &sw.interface, gpa, .{ .host_keys = &host_keys })) |t_val| {
+        var t = t_val;
+        defer t.deinit();
+        if (ssh.userauth.serveUserauth(&t, gpa, .{ .gssapi = .{ .ctx = &mock, .start = MockGss.sStart, .allow_login = MockGss.allow } })) |auth| {
+            method = auth.method;
+            ssh.connection.serveSession(&t, gpa, .fromAuth(&auth, .{ .exec = echo_handler, .stdin_mode = .ignore })) catch |e|
+                std.debug.print("serveSession: {t}\n", .{e});
+        } else |e| std.debug.print("serveUserauth (gss): {t}\n", .{e});
+    } else |e| std.debug.print("server handshake (gss): {t}\n", .{e});
+    stream.close(io);
+    open = false;
+    var out_buf: [4096]u8 = undefined;
+    var out_r = child.stdout.?.readerStreaming(io, &out_buf);
+    const out = out_r.interface.allocRemaining(gpa, .limited(64 * 1024)) catch try gpa.dupe(u8, "");
+    defer gpa.free(out);
+    _ = try child.wait(io);
+    const ok = method == .gssapi_with_mic and mock.steps == 1 and
+        std.mem.find(u8, out, "served cmd=whoami") != null and std.mem.find(u8, out, "target=host@srv.example.com") != null;
+    if (!ok) std.debug.print("Go gss client vs our server: method={?t} steps={d} out={s}\n", .{ method, mock.steps, out });
+    return ok;
+}
+
 fn goLane(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !u8 {
     var bad: u32 = 0;
     const good = try runCase(gpa, io, env, 23471, "123456", false);
@@ -246,7 +378,14 @@ fn goLane(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Ma
             bad += 1;
         } else std.debug.print("ok   legacy opt-in vs Go: {s} + {s} + {s} + ssh-rsa host key\n", .{ l.kex, l.cipher, l.mac });
     }
-    std.debug.print("keyboard-interactive + partial success + legacy opt-ins vs Go x/crypto/ssh: {d} of {d} cases disagreed\n", .{ bad, 4 + legacy_cases.len });
+    inline for (.{ .{ "our client -> Go server, gssapi-with-mic (mock mechanism)", goGssClientCase, 23480 }, .{ "Go client -> our server, gssapi-with-mic (mock mechanism)", goGssServerCase, 23481 } }) |g| {
+        const ok = g[1](gpa, io, env, g[2]) catch |e| blk: {
+            std.debug.print("FAIL {s}: {t}\n", .{ g[0], e });
+            break :blk false;
+        };
+        if (ok) std.debug.print("ok   {s}\n", .{g[0]}) else bad += 1;
+    }
+    std.debug.print("keyboard-interactive + partial success + legacy opt-ins + gssapi-with-mic vs Go x/crypto/ssh: {d} of {d} cases disagreed\n", .{ bad, 6 + legacy_cases.len });
     return if (bad == 0) 0 else 1;
 }
 

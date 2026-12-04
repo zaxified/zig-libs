@@ -69,6 +69,9 @@ pub const agent = @import("agent.zig");
 /// (`newServerConn`, `ServerConn.next`, `NewChannel.accept`/`reject`,
 /// `Request.reply`, `Channel.read`/`write`).
 pub const serverconn = @import("serverconn.zig");
+/// RFC 4462 `gssapi-with-mic`: the caller-supplied GSS-API seam
+/// (`userauth.ClientMethod.gssapi_with_mic`, `userauth.AuthConfig.gssapi`).
+pub const gssapi = @import("gssapi.zig");
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
@@ -136,6 +139,7 @@ test {
     _ = certs;
     _ = agent;
     _ = serverconn;
+    _ = gssapi;
     _ = @import("interop_test.zig");
     _ = @import("stackprobe_test.zig");
     _ = @import("stackprobe2_test.zig");

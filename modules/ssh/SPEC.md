@@ -49,7 +49,7 @@ reason.
 | `direct-tcpip` / `tcpip-forward` | `connection` (client), `serverconn` (server: handed to the application, which owns the sockets) | done |
 | Server API handing channels and requests to the application (`NewServerConn`, `NewChannel` Accept/Reject, `Request` Reply, global requests, `Conn.OpenChannel`/`SendRequest`, `Permissions`) | `serverconn` (`newServerConn`, `ServerConn.next`, `Channel`) | done (2026-12-04; pulled events instead of Go channels; podman lane: exec stream, `-W`, `-R`) |
 | `streamlocal@openssh.com` (Unix-socket forwarding: `DialUnix`, `ListenUnix`; server side handed to the application) | `connection` (`openDirectStreamlocal`, `requestStreamlocalForward`), `serverconn` (`DirectStreamlocal`, `StreamlocalForward`, `forwardedStreamlocalExtra`) | done (2026-12-04; podman lane both roles) |
-| GSSAPI (`GSSAPIWithMICAuthMethod`) | — | open |
+| GSSAPI (`GSSAPIWithMICAuthMethod`, `ServerConfig.GSSAPIWithMICConfig`) | `gssapi` (the caller's GSS-API seam), `userauth.ClientMethod.gssapi_with_mic`, `userauth.AuthConfig.gssapi` | done (2026-12-04; both roles; Go with mock mechanisms both ways; live Kerberos not run, see Anchoring) |
 | `Insecure*` algorithms (DSA, CBC, 3DES, RC4, SHA-1 DH, `ssh-rsa`) as explicit opt-in | `transport.insecure_*`: `diffie-hellman-group1-sha1` / `-group14-sha1` / `-group-exchange-sha1`, `aes128/192/256-cbc`, `3des-cbc`, `hmac-sha1`, `hmac-sha1-96` (both roles), `ssh-rsa` host keys (client verifies) | done 2026-12-04; never default. DSA, RC4 (`arcfour*`) and server-side `ssh-rsa` omitted, reasons in *What is deliberately not done* |
 | SFTP | — | its own module (Go: `pkg/sftp`, not `x/crypto/ssh`), see Roadmap |
 
@@ -746,11 +746,9 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
 - **Go `x/crypto/ssh` parity, phase P3** (owner goal: "our ssh qualitatively at the level of the Go
   implementation"): a server API in Go's shape (channels and requests handed to the application, which
   also lifts the batch-handler and server-side `signal`/`exit-signal` limits), streamlocal,
-  GSSAPI (OpenSSH certificates, the `Signer` seam and the `ssh-agent` client are done, 2026-12-04), and the legacy opt-ins (Go's `Insecure*`: DSA, CBC/3DES, RC4,
-  DH-sha1, `ssh-rsa` SHA-1; the lists are runtime-configurable and a legacy name would live only in the
-  `supported_*` ceiling, off by default). Older network gear that offers only CTR/HMAC-SHA1 is the use
-  case. Effort: small-medium for certificates and the agent client, each.
-  Size: months in total (a server API in Go's shape, an agent client, certificates, GSSAPI, the legacy opt-ins: each its own piece with Go/OpenSSH interop tests).
+  GSSAPI and the legacy opt-ins: all done 2026-12-04 (see the parity table). What remains of the
+  phase is the Backlog rows (agent key management and forwarding, `@cert-authority` as a
+  `CertChecker` source) and a live Kerberos run of `gssapi-with-mic` (Anchoring, named gap).
 - **SFTP client** (draft-ietf-secsh-filexfer-02 v3). File transfer is the other reason people use SSH from a
   library (russh and libssh2 have it). Decided 2026-12-04: its own module (`sftp`) on top of this
   module's `subsystem` channel, not part of `ssh`. Reasons: Go keeps it out of `x/crypto/ssh` too (it is
@@ -790,6 +788,14 @@ can reach is named below it.
 | Server API (`serverconn`): channel open accept/reject, channel and global requests, streamed data, `exit-status`, server-opened `forwarded-tcpip` | OpenSSH portable `ssh` in podman: `SetEnv` + `exec`, `-W` (accepted and refused), `-R` | `tools/interop.zig` |
 | Unix-socket forwarding (`direct-streamlocal`, `streamlocal-forward`, `forwarded-streamlocal@openssh.com`), both roles | OpenSSH portable in podman: `ssh -W /path`, `ssh -R /path:…` against `serverconn`; our client against `sshd` (a socket we listen on, a socket `sshd` binds) | `tools/interop.zig` |
 | `authorized_keys`, fingerprints, `known_hosts` (hashed too) | `ssh-keygen -lf` / `-H` outputs | `src/keys.zig`, `src/knownhosts.zig` |
+| Legacy opt-ins: SHA-1 KEX (group1, group14, GEX), `aes*-cbc`, `3des-cbc`, `hmac-sha1(-96)`, `ssh-rsa` host key | OpenSSH 10.6p2 in podman, both roles (and a default client refused by a legacy-only `sshd`); Go `x/crypto/ssh` v0.57.0 server with the same names and an `ssh-rsa` host key | `tools/interop.zig` |
+| `gssapi-with-mic` framing (RFC 4462 §3: request, GSSAPI_RESPONSE, tokens, MIC over the §3.5 field), both roles | Go `x/crypto/ssh` v0.57.0 server (`GSSAPIWithMICConfig`) and client (`GSSAPIWithMICAuthMethod`) with a mock GSS mechanism on both sides | `tools/interop.zig` |
+
+**Named gap: `gssapi-with-mic` with real Kerberos.** The mechanism is the caller's (`gssapi.zig`), so
+the module's part is the RFC 4462 message flow, and that is checked against Go in both roles. No live
+Kerberos run exists: the pinned OpenSSH image is built without `--with-kerberos5`, and adding krb5
+to it needs a network fetch the lane does not do. A Kerberos run would need that image rebuilt and a
+real GSS-API binding in `tools/` (as `pg`'s `tools/gssprov.zig` does for libpq).
 
 **Self-only, by necessity:** the client half of the §8 password change (`PasswordChanger`). No
 foreign server sends SSH_MSG_USERAUTH_PASSWD_CHANGEREQ: `sshd` performs a PAM password change
