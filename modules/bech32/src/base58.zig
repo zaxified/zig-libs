@@ -321,8 +321,13 @@ inline fn charDigit(c: u8) struct { u8, u8 } {
 /// constant is rounded UP, and a test pins the result against exact big-integer
 /// powers for every length this module accepts). WIF: 37 B -> 51, 38 B -> 52;
 /// xprv: 82 B -> 112.
+///
+/// Total for every `usize` (computed in `u128`, saturating at `maxInt(usize)`): the
+/// `usize` product overflowed for `n` > ~1.3e10 on 64-bit and for `n` >= 4 on a
+/// 32-bit target (panic sweep 2026-12-04).
 pub fn maxEncodedLenFor(n: usize) usize {
-    return (n * 1_365_658_238 + 999_999_999) / 1_000_000_000;
+    const wide = (@as(u128, n) * 1_365_658_238 + 999_999_999) / 1_000_000_000;
+    return std.math.lossyCast(usize, wide);
 }
 
 /// `encode` for a SECRET payload: the same string, computed in time and
@@ -623,6 +628,25 @@ test "ct base58: digitChar/charDigit agree with the tables on every input" {
             try testing.expectEqual(@as(u8, @intCast(want)), dv[0]);
         }
     }
+}
+
+test "panic sweep: maxEncodedLenFor is total (no usize overflow) and monotone into saturation" {
+    // Before 2026-12-04 `n * 1_365_658_238` overflowed `usize`: for n > ~1.3e10 on
+    // 64-bit, for n >= 4 on a 32-bit target (where every payload panicked).
+    const max = std.math.maxInt(usize);
+    try testing.expectEqual(@as(usize, 0), maxEncodedLenFor(0));
+    try testing.expectEqual(@as(usize, 2), maxEncodedLenFor(1));
+    try testing.expectEqual(@as(usize, 6), maxEncodedLenFor(4));
+    var prev: usize = 0;
+    for ([_]usize{ 0, 1, 4, 1 << 16, 1 << 31, 1 << 33, max / 2, max - 1, max }) |n| {
+        const l = maxEncodedLenFor(n);
+        try testing.expect(l >= prev);
+        prev = l;
+    }
+    if (@bitSizeOf(usize) == 64) try testing.expectEqual(max, maxEncodedLenFor(max));
+    // a hostile length reaches `encodeSecret` as a refusal, never an overflow
+    var out: [4]u8 = undefined;
+    try testing.expectError(error.PayloadTooLarge, encodeSecret(&@as([max_payload_len + 1]u8, @splat(1)), &out));
 }
 
 test "ct base58: maxEncodedLenFor is the exact ceil(n*log(256)/log(58)) for every accepted length" {

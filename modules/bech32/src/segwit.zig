@@ -55,22 +55,27 @@ pub const Padding = enum {
 
 /// Number of bytes `quintetsToBytes(quintets, _, padding)` writes for
 /// `n_quintets` input quintets (before any padding error).
+/// Total for every `usize` (split by 8 so `n * 5` is never formed).
 pub fn quintetsToBytesLen(n_quintets: usize, padding: Padding) usize {
-    const bits = n_quintets * 5;
-    return if (padding == .extend) (bits + 7) / 8 else bits / 8;
+    const rest_bits = (n_quintets % 8) * 5;
+    const rest = if (padding == .extend) (rest_bits + 7) / 8 else rest_bits / 8;
+    return n_quintets / 8 * 5 + rest;
 }
 
 /// Number of quintets `bytesToQuintets` writes for `n_bytes` input bytes.
+/// Total for every `usize`: split by 5 so `n * 8` is never formed, and
+/// saturating (a result beyond `usize` cannot be a slice length anyway).
 pub fn bytesToQuintetsLen(n_bytes: usize) usize {
-    return (n_bytes * 8 + 4) / 5;
+    return n_bytes / 5 *| 8 +| ((n_bytes % 5) * 8 + 4) / 5;
 }
 
 /// 8-bit bytes -> 5-bit bech32 data words, MSB first, zero-padding the final
 /// incomplete group (BIP173 encode direction). `out` must hold at least
 /// `bytesToQuintetsLen(bytes.len)` words; returns the number written.
-/// Asserts that length (a caller-sized buffer, never untrusted input).
+/// A shorter `out` is a caller bug: it panics with a message in every build
+/// mode (never an out-of-bounds write in ReleaseFast).
 pub fn bytesToQuintets(bytes: []const u8, out: []u5) usize {
-    std.debug.assert(out.len >= bytesToQuintetsLen(bytes.len));
+    if (out.len < bytesToQuintetsLen(bytes.len)) @panic("bech32.bytesToQuintets: out is shorter than bytesToQuintetsLen(bytes.len)");
     var acc: u32 = 0;
     var bits: u5 = 0;
     var n: usize = 0;
@@ -96,7 +101,8 @@ pub fn bytesToQuintets(bytes: []const u8, out: []u5) usize {
 /// `quintetsToBytesLen(quintets.len, padding)` bytes (else `OutputTooSmall`).
 /// Returns the number of bytes written.
 pub fn quintetsToBytes(quintets: []const u5, out: []u8, padding: Padding) ConvertBitsError!usize {
-    if (padding == .minimal and (quintets.len * 5) % 8 >= 5) return error.InvalidPadding;
+    // `len * 5 % 8` without forming `len * 5` (5 * (len % 8) == 5 * len mod 8).
+    if (padding == .minimal and ((quintets.len % 8) * 5) % 8 >= 5) return error.InvalidPadding;
     if (out.len < quintetsToBytesLen(quintets.len, padding)) return error.OutputTooSmall;
     var acc: u32 = 0;
     var bits: u5 = 0;
@@ -255,6 +261,49 @@ test "quintetsToBytes: padding policies, lengths and the output bound" {
     var back: [5]u8 = undefined;
     try testing.expectEqual(@as(usize, 5), try quintetsToBytes(&q, &back, .minimal));
     try testing.expectEqualSlices(u8, &bytes, &back);
+}
+
+test "panic sweep: the *Len helpers are total, equal the old formula where it was defined, and saturate" {
+    // Panic sweep 2026-12-04: `n * 5` / `n * 8 + 4` overflowed `usize` for a
+    // large `n` (on a 32-bit target already for n > ~5e8).
+    const max = std.math.maxInt(usize);
+    var n: usize = 0;
+    while (n < 200) : (n += 1) {
+        try testing.expectEqual((n * 8 + 4) / 5, bytesToQuintetsLen(n));
+        try testing.expectEqual(n * 5 / 8, quintetsToBytesLen(n, .zero));
+        try testing.expectEqual(n * 5 / 8, quintetsToBytesLen(n, .minimal));
+        try testing.expectEqual((n * 5 + 7) / 8, quintetsToBytesLen(n, .extend));
+    }
+    _ = quintetsToBytesLen(max, .zero);
+    _ = quintetsToBytesLen(max, .extend);
+    try testing.expectEqual(max, bytesToQuintetsLen(max));
+    try testing.expectEqual(max, bytesToQuintetsLen(max / 5 * 4));
+    // the 0.625 * n bound holds, so no saturation on that side
+    try testing.expect(quintetsToBytesLen(max, .extend) <= max / 8 * 5 + 5);
+}
+
+test "panic sweep: quintetsToBytes with a huge-looking length accounting and exact-size buffers" {
+    // `.minimal`'s residue test no longer multiplies `len * 5`.
+    var out: [8]u8 = undefined;
+    const q8: [8]u5 = @splat(0); // 40 bits: exactly 5 bytes, no leftover
+    try testing.expectEqual(@as(usize, 5), try quintetsToBytes(&q8, &out, .minimal));
+    const q13: [13]u5 = @splat(0); // 65 bits: 8 bytes + 1 bit: fine
+    try testing.expectEqual(@as(usize, 8), try quintetsToBytes(&q13, &out, .minimal));
+    const q5: [5]u5 = @splat(0); // 25 bits: 3 bytes + 1 bit
+    try testing.expectEqual(@as(usize, 3), try quintetsToBytes(&q5, &out, .minimal));
+    const q1 = [_]u5{0}; // 5 leftover bits
+    try testing.expectError(error.InvalidPadding, quintetsToBytes(&q1, &out, .minimal));
+    // an exactly-sized `out` is enough, one byte less is `OutputTooSmall`, an empty input is empty
+    var exact: [3]u8 = undefined;
+    try testing.expectEqual(@as(usize, 3), try quintetsToBytes(&q5, &exact, .minimal));
+    var short: [2]u8 = undefined;
+    try testing.expectError(error.OutputTooSmall, quintetsToBytes(&q5, &short, .minimal));
+    try testing.expectEqual(@as(usize, 0), try quintetsToBytes(&.{}, out[0..0], .extend));
+    // bytesToQuintets: the exact `bytesToQuintetsLen` buffer suffices (the checked panic is the
+    // caller-contract guard for a shorter one; it cannot be asserted in-process).
+    var qb: [bytesToQuintetsLen(5)]u5 = undefined;
+    try testing.expectEqual(@as(usize, 8), bytesToQuintets(&.{ 1, 2, 3, 4, 5 }, &qb));
+    try testing.expectEqual(@as(usize, 0), bytesToQuintets(&.{}, qb[0..0]));
 }
 
 test "encodeSegwit v0 then decodeSegwit round-trips" {

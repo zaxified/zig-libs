@@ -105,6 +105,9 @@ pub fn polymod(values: []const u5) u32 {
 /// cap), so it is public for the same length-uncapped-caller reason as
 /// `polymod` — see M6 in `A1/bech32.md`.
 pub fn hrpExpandInto(hrp: []const u8, out: []u5) usize {
+    // Caller contract: `out.len >= 2 * hrp.len + 1`. A shorter `out` panics with a
+    // message in every build mode (never an out-of-bounds write in ReleaseFast).
+    if (out.len < 2 * hrp.len + 1) @panic("bech32.hrpExpandInto: out is shorter than 2 * hrp.len + 1");
     for (hrp, 0..) |c, i| out[i] = @intCast(c >> 5);
     out[hrp.len] = 0;
     for (hrp, 0..) |c, i| out[hrp.len + 1 + i] = @intCast(c & 31);
@@ -506,6 +509,52 @@ const testing = std.testing;
 
 test "polymod of empty values is the multiplicative identity (1)" {
     try testing.expectEqual(@as(u32, 1), polymod(&.{}));
+}
+
+test "panic sweep: hrpExpandInto accepts exactly-sized and larger buffers, every HRP byte value" {
+    // The checked-panic guard must not fire at the boundary (the too-small panic
+    // itself is a caller-contract abort and cannot be asserted in-process).
+    var all: [256]u8 = undefined;
+    for (&all, 0..) |*b, i| b.* = @intCast(i);
+    var out: [2 * 256 + 1]u5 = undefined;
+    try testing.expectEqual(@as(usize, 513), hrpExpandInto(&all, &out));
+    try testing.expectEqual(@as(u5, 0), out[256]);
+    try testing.expectEqual(@as(u5, 7), out[255]); // 0xff >> 5
+    try testing.expectEqual(@as(u5, 31), out[513 - 1]); // 0xff & 31
+    var one: [1]u5 = undefined;
+    try testing.expectEqual(@as(usize, 1), hrpExpandInto("", &one));
+}
+
+test "panic sweep: decode, locateErrors, encode on every length 0..95 of hostile bytes" {
+    // Every prefix length around the 90-char ceiling, with the separator at every
+    // position, over bytes that hit each branch (separator, uppercase, charset, high bit).
+    const alphabet = "1qpzry9x8gf2tvdw0s3jn54khce6mua7lQPZ\x00\xff!~";
+    var buf: [95]u8 = undefined;
+    var seed: u32 = 12345;
+    var len: usize = 0;
+    while (len <= 95) : (len += 1) {
+        for (0..40) |_| {
+            for (buf[0..len]) |*b| {
+                seed = seed *% 1664525 +% 1013904223;
+                b.* = alphabet[(seed >> 16) % alphabet.len];
+            }
+            _ = decode(buf[0..len]) catch {};
+            _ = locateErrors(buf[0..len], null);
+            _ = locateErrors(buf[0..len], .bech32m);
+        }
+        // a separator at every position over a charset-clean body
+        if (len > 0) for (0..len) |sep| {
+            @memset(buf[0..len], 'q');
+            buf[sep] = '1';
+            _ = decode(buf[0..len]) catch {};
+            _ = locateErrors(buf[0..len], .bech32);
+        };
+    }
+    // encode with the extreme lengths the guards must catch before any write
+    var data: [100]u5 = @splat(31);
+    for (0..100) |dl| _ = encode("a", data[0..dl], .bech32) catch {};
+    var hrp: [90]u8 = @splat('a');
+    for (0..90) |hl| _ = encode(hrp[0..hl], data[0..3], .bech32m) catch {};
 }
 
 test "hrpExpandInto: 'a' -> [3, 0, 1] (0x61 = 0b011_00001)" {
