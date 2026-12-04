@@ -518,14 +518,13 @@ test "a deferred-sync close, a crash that keeps the mark and punches holes in th
             defer it.deinit();
             var k: u64 = 0;
             while (try it.next()) |r| : (k += 1) try testing.expectEqual(k + 1, r.lsn);
-            if (k < 30) std.debug.print("DBG k={} seed={} point={}\n", .{ k, seed, point });
+            if (k < 30) std.debug.print("only {} records survived (seed {}, crash point {})\n", .{ k, seed, point });
             try testing.expect(k >= 30);
             var rep = try log.verify(gpa);
             defer rep.deinit(gpa);
             try testing.expect(rep.clean());
         }
     }
-    if (vouched == 0) std.debug.print("DBG vouched 0\n", .{});
     try testing.expect(vouched > 0);
 }
 
