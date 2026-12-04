@@ -328,3 +328,66 @@ test "SigningCa + checkPair: an ML-DSA leaf (no network) is accepted for its own
         try testing.expectError(error.KeyMismatch, Manager.checkPair(gpa, &.{"a.example"}, chain, other_pem, 1768000000, &.{ca.ca_der}));
     }
 }
+
+/// `leaf_der` with its SubjectPublicKeyInfo AlgorithmIdentifier replaced by `new_alg` (a finished
+/// DER element); the key bits and every length above the SPKI stay consistent, and `ca` signs the
+/// result again, so the chain still verifies.
+fn withSpkiAlg(d: Der, ca: *const SigningCa, leaf_der: []const u8, new_alg: []const u8) ![]u8 {
+    const E = std.crypto.Certificate.der.Element;
+    const cert = try E.parse(leaf_der, 0);
+    const tbs = try E.parse(leaf_der, cert.slice.start);
+    var at = tbs.slice.start;
+    for (0..6) |_| at = (try E.parse(leaf_der, at)).slice.end; // version .. subject
+    const spki = try E.parse(leaf_der, at);
+    const alg = try E.parse(leaf_der, spki.slice.start);
+    const new_spki = try d.seq(&.{ new_alg, leaf_der[alg.slice.end..spki.slice.end] });
+    const new_tbs = try d.seq(&.{ leaf_der[tbs.slice.start..at], new_spki, leaf_der[spki.slice.end..tbs.slice.end] });
+    return d.signed(ca.kp, new_tbs);
+}
+
+fn pemChain(gpa: Allocator, leaf_der: []const u8, ca_pem: []const u8) ![]u8 {
+    const leaf_pem = try x509.pemEncode(gpa, "CERTIFICATE", leaf_der);
+    defer gpa.free(leaf_pem);
+    return std.mem.concat(gpa, u8, &.{ leaf_pem, ca_pem });
+}
+
+test "checkPair: a leaf whose SPKI names another OID, or carries parameters, is not the ML-DSA key's leaf (delta audit 2026-12-04)" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const Manager = @import("Manager.zig");
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const d: Der = .{ .a = arena_state.allocator() };
+
+    var kp: x509.MlDsaKeyPair = .{ .set = .ml_dsa_65, .seed = @splat(0x23) };
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+    const csr = try x509.csrDer(gpa, &kp, &.{"a.example"});
+    defer gpa.free(csr);
+    var ca = try SigningCa.init(gpa, 9, 1735689600, 2051222400);
+    defer ca.deinit(gpa);
+    const chain = try ca.issue(gpa, csr, 1767225600, 1769817600);
+    defer gpa.free(chain);
+    const leaf_der = try x509.pemDecode(gpa, "CERTIFICATE", chain); // the first block: the leaf
+    defer gpa.free(leaf_der);
+    const key_pem = try x509.mlDsaPrivateKeyToPem(gpa, &kp);
+    defer gpa.free(key_pem);
+    const t: i64 = 1768000000;
+
+    const oid65 = try d.oid(x509.mlDsaOid(.ml_dsa_65));
+    // Sanity: the rebuilt and re-signed, otherwise unchanged leaf is accepted for its key.
+    const same_pem = try pemChain(gpa, try withSpkiAlg(d, &ca, leaf_der, try d.seq(&.{oid65})), ca.ca_pem);
+    defer gpa.free(same_pem);
+    _ = try Manager.checkPair(gpa, &.{"a.example"}, same_pem, key_pem, t, &.{ca.ca_der});
+
+    // The ML-DSA-44 OID over ML-DSA-65 key bits, and the right OID with NULL parameters.
+    const bad_algs = [_][]u8{
+        try d.seq(&.{try d.oid(x509.mlDsaOid(.ml_dsa_44))}),
+        try d.seq(&.{ oid65, try d.tlv(0x05, &.{}) }),
+    };
+    for (bad_algs, 0..) |alg, i| {
+        errdefer std.debug.print("bad alg {d}\n", .{i});
+        const bad_pem = try pemChain(gpa, try withSpkiAlg(d, &ca, leaf_der, alg), ca.ca_pem);
+        defer gpa.free(bad_pem);
+        try testing.expectError(error.KeyMismatch, Manager.checkPair(gpa, &.{"a.example"}, bad_pem, key_pem, t, &.{ca.ca_der}));
+    }
+}

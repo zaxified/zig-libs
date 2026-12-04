@@ -3887,3 +3887,87 @@ test "ML-DSA key generation: two draws differ, the PEM is a seed, and the CertKe
     try testing.expectEqual(@as(?Alg, .rs256), CertKeyAlg.rs256.jwsAlg());
     try testing.expectEqual(@as(?MlDsa, null), CertKeyAlg.es384.mlDsa());
 }
+
+// ── ML-DSA CSR reader: each structural refusal on its own (delta audit 2026-12-04) ──
+
+const MlCsrOpts = struct {
+    spki_null_param: bool = false,
+    spki_trailing: bool = false,
+    key_lead: u8 = 0,
+    pk_extra: bool = false,
+    sig_oid_other: bool = false,
+    sig_null_param: bool = false,
+    sig_lead: u8 = 0,
+    sig_extra: bool = false,
+};
+
+/// A CSR for `kp` with exactly one malformation (`o`), signed over the malformed
+/// `CertificationRequestInfo` with the real key: the signature is valid, so only
+/// the reader's structural check can refuse it.
+fn mlCsrWith(gpa: Allocator, kp: *const MlDsaKeyPair, o: MlCsrOpts) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const d: Der = .{ .a = arena.allocator() };
+    var pk_buf: [MlDsaKeyPair.max_public_len]u8 = undefined;
+    const pk = kp.publicKey(&pk_buf);
+    const key_bits = try d.a.alloc(u8, 1 + pk.len + @intFromBool(o.pk_extra));
+    @memset(key_bits, 0);
+    key_bits[0] = o.key_lead;
+    @memcpy(key_bits[1..][0..pk.len], pk);
+    const alg_oid = try d.oid(mlDsaOid(kp.set));
+    const null_el = try d.tlv(0x05, "");
+    const alg_el = if (o.spki_null_param) try d.seq(&.{ alg_oid, null_el }) else try d.seq(&.{alg_oid});
+    const bits_el = try d.tlv(0x03, key_bits);
+    const spki = if (o.spki_trailing) try d.seq(&.{ alg_el, bits_el, null_el }) else try d.seq(&.{ alg_el, bits_el });
+    const info = try csrInfo(d, spki, &.{"a.example"}, &.{});
+    var sig_buf: [MlDsaKeyPair.max_signature_len]u8 = undefined;
+    const sig = try kp.sign(info, &sig_buf);
+    const sig_bits = try d.a.alloc(u8, 1 + sig.len + @intFromBool(o.sig_extra));
+    @memset(sig_bits, 0);
+    sig_bits[0] = o.sig_lead;
+    @memcpy(sig_bits[1..][0..sig.len], sig);
+    const other: MlDsa = if (kp.set == .ml_dsa_44) .ml_dsa_65 else .ml_dsa_44;
+    const sa_oid = try d.oid(mlDsaOid(if (o.sig_oid_other) other else kp.set));
+    const sa_el = if (o.sig_null_param) try d.seq(&.{ sa_oid, null_el }) else try d.seq(&.{sa_oid});
+    const csr = try d.seq(&.{ info, sa_el, try d.tlv(0x03, sig_bits) });
+    return gpa.dupe(u8, csr);
+}
+
+test "ML-DSA CSR reader: every structural refusal fires on its own, with a valid signature under it" {
+    const gpa = testing.allocator;
+    var kp = mlTestKey(.ml_dsa_44, 0x52);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+    const cases = [_]struct { o: MlCsrOpts, want: ?ParseCsrError }{
+        .{ .o = .{}, .want = null }, // the builder itself is sound
+        .{ .o = .{ .spki_null_param = true }, .want = error.UnsupportedCsr }, // RFC 9881 §2: parameters absent
+        .{ .o = .{ .spki_trailing = true }, .want = error.MalformedCsr }, // the key is the SPKI's last element
+        .{ .o = .{ .key_lead = 1 }, .want = error.UnsupportedCsr }, // unused-bits octet
+        .{ .o = .{ .pk_extra = true }, .want = error.UnsupportedCsr }, // public key longer than the set's
+        .{ .o = .{ .sig_oid_other = true }, .want = error.UnsupportedCsr }, // signature OID is another set's
+        .{ .o = .{ .sig_null_param = true }, .want = error.UnsupportedCsr }, // RFC 9881 §3: parameters absent
+        .{ .o = .{ .sig_lead = 1 }, .want = error.MalformedCsr },
+        .{ .o = .{ .sig_extra = true }, .want = error.BadCsrSignature }, // signature longer than the set's
+    };
+    for (cases, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const der = try mlCsrWith(gpa, &kp, c.o);
+        defer gpa.free(der);
+        if (c.want) |e| {
+            try testing.expectError(e, parseCsrAnyKey(gpa, der));
+        } else {
+            var p = try parseCsrAnyKey(gpa, der);
+            p.deinit();
+        }
+    }
+}
+
+test "ML-DSA key PEM: an encrypted PEM block is refused by name, not read as a key" {
+    var kp = mlTestKey(.ml_dsa_65, 5);
+    const pem = try mlDsaPrivateKeyToPem(testing.allocator, &kp);
+    defer testing.allocator.free(pem);
+    const nl = std.mem.find(u8, pem, "\n").?;
+    const enc = try std.mem.concat(testing.allocator, u8, &.{ pem[0 .. nl + 1], "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00112233445566778899AABBCCDDEEFF\n\n", pem[nl + 1 ..] });
+    defer testing.allocator.free(enc);
+    var out: MlDsaKeyPair = undefined;
+    try testing.expectError(error.InvalidPem, mlDsaPrivateKeyFromPem(&out, enc));
+}

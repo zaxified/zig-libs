@@ -850,6 +850,52 @@ test "PQ leaf key under an ECDSA CA: a signature algorithm std cannot name is re
     try testing.expectError(error.CertificateSignatureAlgorithmUnsupported, chain_mod.verifyChain(testing.allocator, &.{ &leaf, pq_leaf.inter }, &anchors, .{ .now_sec = now_valid_mldsa }));
 }
 
+/// Replace the single occurrence of `from` in `buf` by `to` (same length).
+fn patchOnce(buf: []u8, from: []const u8, to: []const u8) !void {
+    try testing.expectEqual(from.len, to.len);
+    const at = std.mem.find(u8, buf, from) orelse return error.PatternMissing;
+    try testing.expectEqual(@as(?usize, null), std.mem.findPos(u8, buf, at + from.len, from));
+    @memcpy(buf[at..][0..to.len], to);
+}
+
+test "PQ leaf key under an ECDSA CA: the fallback's validity window is the leaf's own, both ends" {
+    // The fixture chain shares one window (2026..2036), so a bad window anywhere else would raise the
+    // same error: edit the LEAF's window only. The window is checked before the signature, so the
+    // (now invalid) signature must not be what answers.
+    const anchors = [_]chain_mod.CertDer{pq_leaf.root};
+    var late: [pq_leaf.leaf_mldsa.len]u8 = pq_leaf.leaf_mldsa.*;
+    try patchOnce(&late, "260101000000Z", "280101000000Z"); // notBefore 2028
+    try testing.expectError(error.CertificateNotYetValid, chain_mod.verifyChain(testing.allocator, &.{ &late, pq_leaf.inter }, &anchors, .{ .now_sec = now_valid_mldsa }));
+    var early: [pq_leaf.leaf_mldsa.len]u8 = pq_leaf.leaf_mldsa.*;
+    try patchOnce(&early, "360101000000Z", "260601000000Z"); // notAfter 2026-06
+    try testing.expectError(error.CertificateExpired, chain_mod.verifyChain(testing.allocator, &.{ &early, pq_leaf.inter }, &anchors, .{ .now_sec = now_valid_mldsa }));
+}
+
+test "PQ leaf key under an ECDSA CA: the fallback rescues only the unnamed-key case, not other parse failures or a classical subject" {
+    const anchors = [_]chain_mod.CertDer{pq_leaf.root};
+    // (1) A parse failure std reports as something other than an unrecognized OID, on a subject whose
+    // key std names (the P-384 intermediate: its commonName attribute's type is no longer an OBJECT
+    // IDENTIFIER, which `parseShape` never reads), is not rescued by the fallback: the mutated bytes
+    // would otherwise reach the signature check and fail there. (A PQ-key subject cannot show this:
+    // std stops at its key OID before it gets anywhere an error other than that one can arise.)
+    var odd: [pq_leaf.inter.len]u8 = pq_leaf.inter.*;
+    try patchOnce(&odd, &.{ 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x18, 'm' }, &.{ 0x04, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x18, 'm' });
+    try testing.expectError(error.CertificateFieldHasWrongDataType, chain_mod.verifyChain(testing.allocator, &.{&odd}, &anchors, .{ .now_sec = now_valid_mldsa }));
+    // (2) The same unrecognized-OID error on a subject whose key std DOES name (the P-384
+    // intermediate, signature OID turned into one no table knows, in both copies) keeps std's error
+    // instead of becoming the fallback's `CertificateSignatureAlgorithmUnsupported`.
+    var inter: [pq_leaf.inter.len]u8 = pq_leaf.inter.*;
+    const oid = [_]u8{ 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02 }; // ecdsa-with-SHA256
+    var n: usize = 0;
+    var from: usize = 0;
+    while (std.mem.findPos(u8, &inter, from, &oid)) |at| : (from = at + oid.len) {
+        inter[at + oid.len - 1] = 0x09;
+        n += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expectError(error.CertificateHasUnrecognizedObjectId, chain_mod.verifyChain(testing.allocator, &.{ pq_leaf.leaf_mldsa, &inter }, &anchors, .{ .now_sec = now_valid_mldsa }));
+}
+
 // ── SLH-DSA (RFC 9882): twelve parameter sets, all of them checked ─────────
 //
 // Coverage is deliberately two-tier, and the split is stated rather than
