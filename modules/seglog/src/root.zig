@@ -8428,6 +8428,70 @@ test "the durability protocol, call by call: open, rotate, append, reopen, drop"
     }
 }
 
+test "the durability protocol: open syncs the newest segment unless a clean-close mark vouches for all of it" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    const opts: Options = .{ .create = true, .index_interval = 64 };
+    {
+        var log = try Log.open(testing.allocator, sim.storage(), opts);
+        defer log.close();
+        try log.rotate(1);
+        _ = try log.append("one");
+        _ = try log.append("two");
+    }
+    var vt: Storage.VTable = undefined;
+    const st = OpTrace.wrap(&sim, &vt);
+    // A mark covering the whole file: nothing unsynced to flush (the two temp files and the
+    // stray of the live segment are deleted, as in every open).
+    {
+        _ = OpTrace.take();
+        var log = try Log.open(testing.allocator, st, .{});
+        defer log.close();
+        try testing.expect(log.stats().open_mark_used);
+        try expectTrace("ddd");
+    }
+    // No mark: the whole segment is walked and was never vouched for, so it is synced.
+    try sim.storage().delete("TAIL");
+    {
+        _ = OpTrace.take();
+        var log = try Log.open(testing.allocator, st, .{});
+        defer log.close();
+        try testing.expect(!log.stats().open_mark_used);
+        try expectTrace("ddds");
+    }
+    // A mark, then records written after it by a writer that died: found by the walk, synced.
+    {
+        var log = try Log.open(testing.allocator, sim.storage(), opts);
+        _ = try log.append("three");
+        sim.crash_mode = .keep_unsynced;
+        sim.ops_until_crash = 0;
+        log.close();
+        sim.reboot();
+    }
+    {
+        _ = OpTrace.take();
+        var log = try Log.open(testing.allocator, st, .{});
+        defer log.close();
+        try testing.expect(log.stats().open_mark_used);
+        try testing.expect(log.stats().open_walked_bytes > 0);
+        try expectTrace("ddds");
+    }
+    // A mark, then junk after it: cut and synced, and synced again before it is trusted.
+    {
+        var log = try Log.open(testing.allocator, sim.storage(), opts);
+        log.close();
+    }
+    try sim.appendDurable("seg-00000000000000000001.log", "\x01\x02\x03");
+    {
+        _ = OpTrace.take();
+        var log = try Log.open(testing.allocator, st, .{});
+        defer log.close();
+        try testing.expect(log.stats().open_mark_used);
+        try testing.expectEqual(@as(u64, 3), log.bytesCutOnOpen());
+        try expectTrace("dddtss");
+    }
+}
+
 test "the durability protocol: a torn tail is cut, synced, and the log synced again before it is trusted" {
     var sim = SimStorage.init(testing.allocator);
     defer sim.deinit();

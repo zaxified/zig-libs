@@ -297,6 +297,9 @@ test "a mark with compaction in the log's other segments, and a compacted newest
         prev = r.lsn;
     }
     try testing.expect(n > 0 and n < 25);
+    // Records 2, 4, .. 24 survive: the next LSN is past the last one seen (25), not
+    // past the record count (base + 12), whether or not a mark was read.
+    try testing.expectEqual(@as(u64, 25), log.nextLsn());
     var rep = try log.verify(gpa);
     defer rep.deinit(gpa);
     try testing.expect(rep.clean());
@@ -453,6 +456,29 @@ const Forge = struct {
     fn zeroLastOff(m: []u8, _: u64) void {
         setU64(m, 32, 0);
     }
+    fn magic(m: []u8, _: u64) void {
+        m[0] ^= 1;
+    }
+    /// The entry count the header claims is not the number of entries the file holds.
+    fn entryCountOff(m: []u8, _: u64) void {
+        setU32(m, 72, std.mem.readInt(u32, m[72..76], .little) + 1);
+    }
+    /// "No record yet" (count 0, verified end at the header) but a last-record offset.
+    fn emptyWithLastOff(m: []u8, _: u64) void {
+        setU64(m, 32, 100);
+    }
+    fn entryBelowHeader(m: []u8, _: u64) void {
+        setU64(m, tail_len_fixed + 8, 8);
+    }
+    fn entryLsnNotRising(m: []u8, _: u64) void {
+        setU64(m, tail_len_fixed + 24, getU64(m, tail_len_fixed));
+    }
+    fn entryOffsetNotRising(m: []u8, _: u64) void {
+        setU64(m, tail_len_fixed + 24 + 8, getU64(m, tail_len_fixed + 8));
+    }
+    fn entryMaxBeforeFalls(m: []u8, _: u64) void {
+        setU64(m, tail_len_fixed + 16, std.math.maxInt(i64));
+    }
     /// "No record yet" with the verified end far past the header.
     fn emptyButNot(m: []u8, _: u64) void {
         setU64(m, 32, 0);
@@ -473,6 +499,31 @@ test "a mark with a right CRC and a wrong field is ignored, whichever field" {
     try forgedMarkIgnored(120, 0, &Forge.indexPastEnd);
     try forgedMarkIgnored(120, 0, &Forge.zeroLastOff);
     try forgedMarkIgnored(120, 0, &Forge.emptyButNot);
+    try forgedMarkIgnored(120, 0, &Forge.magic);
+    try forgedMarkIgnored(120, 0, &Forge.entryCountOff);
+    try forgedMarkIgnored(0, 0, &Forge.emptyWithLastOff);
+    // The sparse index must be the ordered, in-segment list `.idx` holds: offsets inside
+    // the verified bytes, LSN and offset strictly rising, the timestamp bound never falling.
+    try forgedMarkIgnored(120, 0, &Forge.entryBelowHeader);
+    try forgedMarkIgnored(120, 0, &Forge.entryLsnNotRising);
+    try forgedMarkIgnored(120, 0, &Forge.entryOffsetNotRising);
+    try forgedMarkIgnored(120, 0, &Forge.entryMaxBeforeFalls);
+}
+
+test "a clean reopen keeps the mark: open, close with nothing appended, open again uses it" {
+    var sim = SimStorage.init(gpa);
+    defer sim.deinit();
+    try written(&sim, 100);
+    {
+        var log = try Log.open(gpa, sim.storage(), opts);
+        defer log.close();
+        try testing.expect(log.stats().open_mark_used);
+    }
+    var log = try Log.open(gpa, sim.storage(), opts);
+    defer log.close();
+    try testing.expect(log.stats().open_mark_used);
+    try testing.expectEqual(@as(u64, 0), log.stats().open_walked_bytes);
+    try expectRecords(&log, 100);
 }
 
 test "a deferred-sync close, a crash that keeps the mark and punches holes in the data: no mark vouches for bytes that were not synced" {
