@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const bech32 = @import("bech32");
 
 pub const PaddingError = error{ NonZeroPadding, PaddingTooLong };
 
@@ -43,23 +44,18 @@ pub const PaddingError = error{ NonZeroPadding, PaddingTooLong };
 /// long as the extra bits are zero. Conflating the two lost real BOLT#11
 /// vectors during development (see `quintetsToBytesMinimal`'s doc comment).
 pub fn quintetsToBytesStrict(allocator: Allocator, quintets: []const u5) (PaddingError || Allocator.Error)![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var acc: u32 = 0;
-    var bits: u8 = 0;
-    for (quintets) |q| {
-        acc = (acc << 5) | q;
-        bits += 5;
-        if (bits >= 8) {
-            bits -= 8;
-            try out.append(allocator, @intCast((acc >> @intCast(bits)) & 0xff));
-        }
-    }
-    if (bits > 0) {
-        const mask: u32 = (@as(u32, 1) << @intCast(bits)) - 1;
-        if ((acc & mask) != 0) return error.NonZeroPadding;
-    }
-    return out.toOwnedSlice(allocator);
+    return convertToBytes(allocator, quintets, .zero);
+}
+
+fn convertToBytes(allocator: Allocator, quintets: []const u5, padding: bech32.Padding) (error{NonZeroPadding} || Allocator.Error)![]u8 {
+    const out = try allocator.alloc(u8, bech32.quintetsToBytesLen(quintets.len, padding));
+    errdefer allocator.free(out);
+    const n = bech32.quintetsToBytes(quintets, out, padding) catch |e| switch (e) {
+        error.InvalidPadding => return error.NonZeroPadding,
+        error.OutputTooSmall => unreachable, // `out` has the exact length
+    };
+    std.debug.assert(n == out.len);
+    return out;
 }
 
 /// `quintetsToBytesStrict` PLUS the "leftover < 5 bits" invariant that only
@@ -97,45 +93,20 @@ pub fn quintetsToBytesMinimal(allocator: Allocator, quintets: []const u5) (Paddi
 /// the signature), with 0 bits appended to pad to a byte boundary"). Never
 /// fails: there is nothing to reject, the padding bits are ours to add.
 pub fn quintetsToBytesPadded(allocator: Allocator, quintets: []const u5) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    var acc: u32 = 0;
-    var bits: u8 = 0;
-    for (quintets) |q| {
-        acc = (acc << 5) | q;
-        bits += 5;
-        if (bits >= 8) {
-            bits -= 8;
-            try out.append(allocator, @intCast((acc >> @intCast(bits)) & 0xff));
-        }
-    }
-    if (bits > 0) {
-        const pad: u8 = 8 - bits;
-        try out.append(allocator, @intCast((acc << @intCast(pad)) & 0xff));
-    }
-    return out.toOwnedSlice(allocator);
+    return convertToBytes(allocator, quintets, .extend) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NonZeroPadding => unreachable, // `.extend` never rejects
+    };
 }
 
 /// Byte-string encode: zero-pads the final quintet (the `encode` side of
 /// `quintetsToBytesStrict`).
 pub fn bytesToQuintets(allocator: Allocator, bytes: []const u8) Allocator.Error![]u5 {
-    var out: std.ArrayList(u5) = .empty;
-    errdefer out.deinit(allocator);
-    var acc: u32 = 0;
-    var bits: u8 = 0;
-    for (bytes) |b| {
-        acc = (acc << 8) | b;
-        bits += 8;
-        while (bits >= 5) {
-            bits -= 5;
-            try out.append(allocator, @intCast((acc >> @intCast(bits)) & 0x1f));
-        }
-    }
-    if (bits > 0) {
-        const pad: u3 = @intCast(5 - bits);
-        try out.append(allocator, @intCast((acc << pad) & 0x1f));
-    }
-    return out.toOwnedSlice(allocator);
+    const out = try allocator.alloc(u5, bech32.bytesToQuintetsLen(bytes.len));
+    errdefer allocator.free(out);
+    const n = bech32.bytesToQuintets(bytes, out);
+    std.debug.assert(n == out.len);
+    return out;
 }
 
 // ── BOLT#11 `9` (features): a bit vector, NOT a byte string ──────────────

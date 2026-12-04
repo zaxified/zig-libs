@@ -102,6 +102,18 @@ pub const decodeSegwit = segwit_impl.decodeSegwit;
 /// Encodes a segwit address (v0 -> bech32, v1+ -> bech32m per BIP350).
 pub const encodeSegwit = segwit_impl.encodeSegwit;
 
+// ── 5-bit <-> 8-bit regrouping (BIP173 `convertbits`) ──────────────────────
+
+pub const ConvertBitsError = segwit_impl.ConvertBitsError;
+/// What `quintetsToBytes` does with the leftover bits: `.zero`, `.minimal`, `.extend`.
+pub const Padding = segwit_impl.Padding;
+/// 8-bit bytes -> 5-bit words into a caller-sized fixed buffer.
+pub const bytesToQuintets = segwit_impl.bytesToQuintets;
+pub const bytesToQuintetsLen = segwit_impl.bytesToQuintetsLen;
+/// 5-bit words -> bytes into a caller-sized fixed buffer, with a padding policy.
+pub const quintetsToBytes = segwit_impl.quintetsToBytes;
+pub const quintetsToBytesLen = segwit_impl.quintetsToBytesLen;
+
 // ── base58 / base58check (pre-segwit P2PKH/P2SH/WIF encoding) ──────────────
 
 /// Namespaced (not flattened) because `encode`/`decode` would otherwise
