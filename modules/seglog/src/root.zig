@@ -243,7 +243,12 @@ const idx_entry_len = 24;
 
 /// A record the index can jump to: its LSN, where it starts, and the newest
 /// timestamp of the segment's records before it (minInt for none).
-const IndexEntry = struct { lsn: u64, offset: u64, max_before: i64 };
+/// `extern`: the clean-close mark's entries are read straight into an array
+/// of these (little-endian hosts; others swap), so the layout is the file's.
+const IndexEntry = extern struct { lsn: u64, offset: u64, max_before: i64 };
+comptime {
+    std.debug.assert(@sizeOf(IndexEntry) == 24);
+}
 
 const SparseIndex = struct {
     entries: std.ArrayList(IndexEntry) = .empty,
@@ -3939,8 +3944,16 @@ pub const Log = struct {
             return;
         }
         // What `open` found on disk may still sit in the page cache, never
-        // synced by the writer that died: sync it before trusting it.
-        try self.store.sync(h);
+        // synced by the writer that died: sync it before trusting it. Not
+        // when a valid clean-close mark vouches for the whole file and the
+        // walk past it found nothing (`tail.end` is the mark's end, no cut):
+        // `writeTailMark` synced exactly those bytes before it wrote the
+        // mark, and a segment only ever grows past its mark, so there is
+        // nothing unsynced to flush. The fsync of a clean reopen was ~55% of
+        // `open`'s time on a 180 MB segment (a device cache flush, nothing
+        // dirty).
+        const vouched = if (resume_at) |r| tail.end == r.end and tail.end == size else false;
+        if (!vouched) try self.store.sync(h);
         var stamp_buf: [8]u8 = undefined;
         try self.store.preadFull(h, &stamp_buf, 24);
         const created = std.mem.readInt(i64, &stamp_buf, .little);
@@ -4033,31 +4046,43 @@ pub const Log = struct {
         if (msize < tail_fixed + man_crc_len or (msize - tail_fixed - man_crc_len) % idx_entry_len != 0) return null;
         // Entries have distinct offsets inside the segment (as `readIndexFile`).
         if ((msize - tail_fixed - man_crc_len) / idx_entry_len > size) return null;
-        const buf = try self.gpa.alloc(u8, @intCast(msize));
-        defer self.gpa.free(buf);
-        self.store.preadFull(mh, buf, 0) catch |e| switch (e) {
-            error.Corrupt => return null,
-            else => |x| return x,
-        };
-        const body = buf[0 .. buf.len - man_crc_len];
-        if (crc32c(body) != std.mem.readInt(u32, buf[buf.len - man_crc_len ..][0..4], .little)) return null;
-        if (!std.mem.eql(u8, buf[0..4], tail_magic)) return null;
-        if (std.mem.readInt(u32, buf[4..8], .little) != tail_version) return null;
-        if (std.mem.readInt(u64, buf[8..16], .little) != id) return null;
-        if (std.mem.readInt(u64, buf[16..24], .little) != base) return null;
-        const vend = std.mem.readInt(u64, buf[24..32], .little);
-        const last_off = std.mem.readInt(u64, buf[32..40], .little);
-        const count = std.mem.readInt(u64, buf[44..52], .little);
-        const flags = std.mem.readInt(u32, buf[68..72], .little);
-        const n = std.mem.readInt(u32, buf[72..76], .little);
+        // The entries are read straight into the index's own array (one copy
+        // and one set of page faults fewer than through a staging buffer on
+        // a mark of a few MB), checksummed as they lie.
+        const n_entries: usize = @intCast((msize - tail_fixed - man_crc_len) / idx_entry_len);
+        var hdr: [tail_fixed]u8 = undefined;
+        var stored_crc: [man_crc_len]u8 = undefined;
+        try index.entries.ensureTotalCapacity(self.gpa, n_entries);
+        index.entries.items.len = n_entries;
+        const ebytes = std.mem.sliceAsBytes(index.entries.items);
+        inline for (.{ .{ &hdr, 0 }, .{ ebytes, tail_fixed }, .{ &stored_crc, msize - man_crc_len } }) |part| {
+            self.store.preadFull(mh, part[0], part[1]) catch |e| switch (e) {
+                error.Corrupt => return null,
+                else => |x| return x,
+            };
+        }
+        var sum = crc32c_mod.Crc32c.init();
+        sum.update(&hdr);
+        sum.update(ebytes);
+        if (sum.final() != std.mem.readInt(u32, &stored_crc, .little)) return null;
+        if (@import("builtin").cpu.arch.endian() != .little) for (index.entries.items) |*e| std.mem.byteSwapAllFields(IndexEntry, e);
+        if (!std.mem.eql(u8, hdr[0..4], tail_magic)) return null;
+        if (std.mem.readInt(u32, hdr[4..8], .little) != tail_version) return null;
+        if (std.mem.readInt(u64, hdr[8..16], .little) != id) return null;
+        if (std.mem.readInt(u64, hdr[16..24], .little) != base) return null;
+        const vend = std.mem.readInt(u64, hdr[24..32], .little);
+        const last_off = std.mem.readInt(u64, hdr[32..40], .little);
+        const count = std.mem.readInt(u64, hdr[44..52], .little);
+        const flags = std.mem.readInt(u32, hdr[68..72], .little);
+        const n = std.mem.readInt(u32, hdr[72..76], .little);
         if (flags & ~flag_compacted != 0 or (flags & flag_compacted != 0) != compacted) return null;
         // "Pointing past EOF": the segment is shorter than the mark says.
         if (vend < segment_header_len or vend > size) return null;
-        if (body.len != tail_fixed + @as(usize, n) * idx_entry_len) return null;
+        if (n != n_entries) return null;
         var tally = Tally.init(base, compacted);
         tally.count = count;
-        tally.min_ts = std.mem.readInt(i64, buf[52..60], .little);
-        tally.max_ts = std.mem.readInt(i64, buf[60..68], .little);
+        tally.min_ts = std.mem.readInt(i64, hdr[52..60], .little);
+        tally.max_ts = std.mem.readInt(i64, hdr[60..68], .little);
         if (count == 0) {
             if (last_off != 0 or vend != segment_header_len) return null;
         } else {
@@ -4076,26 +4101,21 @@ pub const Log = struct {
                 error.Corrupt => return null,
                 else => |x| return x,
             };
-            if (!std.mem.eql(u8, &stored, buf[40..44])) return null;
+            if (!std.mem.eql(u8, &stored, hdr[40..44])) return null;
             if (!compacted and raw.lsn != base + count - 1) return null;
             if (raw.lsn > max_lsn or raw.lsn < base) return null;
             tally.last_lsn = raw.lsn;
         }
         if (self.opts.index_interval != 0) {
-            try index.entries.ensureTotalCapacity(self.gpa, n);
             var prev: ?IndexEntry = null;
-            for (0..n) |k| {
-                const e = body[tail_fixed + k * idx_entry_len ..][0..idx_entry_len];
-                const entry: IndexEntry = .{
-                    .lsn = std.mem.readInt(u64, e[0..8], .little),
-                    .offset = std.mem.readInt(u64, e[8..16], .little),
-                    .max_before = std.mem.readInt(i64, e[16..24], .little),
-                };
+            for (index.entries.items) |entry| {
                 if (entry.offset < segment_header_len or entry.offset >= vend) return null;
                 if (prev) |q| if (entry.lsn <= q.lsn or entry.offset <= q.offset or entry.max_before < q.max_before) return null;
-                index.entries.appendAssumeCapacity(entry);
                 prev = entry;
             }
+        } else {
+            // Read only to be checksummed; this open keeps no index.
+            index.entries.clearAndFree(self.gpa);
         }
         return .{ .end = vend, .tally = tally, .last_off = last_off };
     }
@@ -8400,11 +8420,75 @@ test "the durability protocol, call by call: open, rotate, append, reopen, drop"
         try expectTrace("wsrD" ++ "dddddd" ++ "wsrD");
     }
     // The first block's clean close wrote the `TAIL` mark ("w"; creating the file is not traced).
-    // Reopen: the two temp files and the stray of the one live segment are deleted, and the newest segment is synced before it is trusted.
+    // Reopen: the two temp files and the stray of the one live segment are deleted, and the newest segment is not synced: the mark vouches for it and nothing lies past the mark.
     {
         var log = try Log.open(testing.allocator, st, .{});
         defer log.close();
-        try expectTrace("w" ++ "ddds");
+        try expectTrace("w" ++ "ddd");
+    }
+}
+
+test "the durability protocol: open syncs the newest segment unless a clean-close mark vouches for all of it" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    const opts: Options = .{ .create = true, .index_interval = 64 };
+    {
+        var log = try Log.open(testing.allocator, sim.storage(), opts);
+        defer log.close();
+        try log.rotate(1);
+        _ = try log.append("one");
+        _ = try log.append("two");
+    }
+    var vt: Storage.VTable = undefined;
+    const st = OpTrace.wrap(&sim, &vt);
+    // A mark covering the whole file: nothing unsynced to flush (the two temp files and the
+    // stray of the live segment are deleted, as in every open).
+    {
+        _ = OpTrace.take();
+        var log = try Log.open(testing.allocator, st, .{});
+        defer log.close();
+        try testing.expect(log.stats().open_mark_used);
+        try expectTrace("ddd");
+    }
+    // No mark: the whole segment is walked and was never vouched for, so it is synced.
+    try sim.storage().delete("TAIL");
+    {
+        _ = OpTrace.take();
+        var log = try Log.open(testing.allocator, st, .{});
+        defer log.close();
+        try testing.expect(!log.stats().open_mark_used);
+        try expectTrace("ddds");
+    }
+    // A mark, then records written after it by a writer that died: found by the walk, synced.
+    {
+        var log = try Log.open(testing.allocator, sim.storage(), opts);
+        _ = try log.append("three");
+        sim.crash_mode = .keep_unsynced;
+        sim.ops_until_crash = 0;
+        log.close();
+        sim.reboot();
+    }
+    {
+        _ = OpTrace.take();
+        var log = try Log.open(testing.allocator, st, .{});
+        defer log.close();
+        try testing.expect(log.stats().open_mark_used);
+        try testing.expect(log.stats().open_walked_bytes > 0);
+        try expectTrace("ddds");
+    }
+    // A mark, then junk after it: cut and synced, and synced again before it is trusted.
+    {
+        var log = try Log.open(testing.allocator, sim.storage(), opts);
+        log.close();
+    }
+    try sim.appendDurable("seg-00000000000000000001.log", "\x01\x02\x03");
+    {
+        _ = OpTrace.take();
+        var log = try Log.open(testing.allocator, st, .{});
+        defer log.close();
+        try testing.expect(log.stats().open_mark_used);
+        try testing.expectEqual(@as(u64, 3), log.bytesCutOnOpen());
+        try expectTrace("dddtss");
     }
 }
 
