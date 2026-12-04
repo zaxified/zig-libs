@@ -98,6 +98,11 @@ pub const default_port: u16 = 5432;
 
 /// The text of the error result for a connection lost under a command.
 const lost_text = "connection to the server lost\n";
+/// libpq's text when the server closed the connection under a command
+/// (fe-misc.c pqReadData, definitelyEOF).
+const closed_text = "server closed the connection unexpectedly\n" ++
+    "\tThis probably means the server terminated abnormally\n" ++
+    "\tbefore or while processing the request.\n";
 /// The ALPN protocol PostgreSQL 17+ servers speak.
 pub const alpn_protocol = "postgresql";
 
@@ -1343,6 +1348,14 @@ pub const Conn = struct {
     used_gss: bool = false,
     cancel_key_buf: [wire.max_cancel_key_len]u8 = undefined,
     cancel_key_len: usize = 0,
+    /// libpq's words for the protocol violation `readBackend` just found
+    /// (empty: none, or one libpq has no such text for): `getResult` turns it
+    /// into the command's error result, as libpq's pqParseInput3 does.
+    violation_buf: [160]u8 = undefined,
+    violation_len: usize = 0,
+    /// The connection was lost by the server closing it (end of stream), not
+    /// by a failed read: libpq's text for the command's result differs.
+    lost_eof: bool = false,
     /// The authentication method the server used.
     auth_method: ?startup.Method = null,
     /// ParameterStatus values, owned.
@@ -2679,6 +2692,15 @@ pub const Conn = struct {
         };
     }
 
+    /// A protocol violation with libpq's words for it: `desync`, the text kept
+    /// for `getResult`.
+    fn violate(c: *Conn, e: QueryError, comptime fmt: []const u8, args: anytype) QueryError {
+        c.desync();
+        const text = std.fmt.bufPrint(&c.violation_buf, fmt, args) catch c.violation_buf[0..0];
+        c.violation_len = text.len;
+        return e;
+    }
+
     /// A protocol violation: broken, and the stream out of step, so nothing
     /// more is parsed from it.
     fn desync(c: *Conn) void {
@@ -2852,14 +2874,14 @@ pub const Conn = struct {
         // Peeked, then taken: a read canceled while waiting consumes
         // nothing, and the stream is still at a message start.
         const h = rd.peekArray(frame.header_len) catch |e| return c.readFailed(e, false);
-        const hdr = frame.parseHeader(h) catch {
-            c.desync();
-            return error.ProtocolViolation;
-        };
-        if (hdr.payload_len > c.max_message_len) {
-            c.desync();
-            return error.MessageTooLarge;
-        }
+        const hdr = frame.parseHeader(h) catch
+            return c.violate(error.ProtocolViolation, "lost synchronization with server: got message type \"{c}\", length {d}", .{ h[0], std.mem.readInt(i32, h[1..5], .big) });
+        if (hdr.payload_len > c.max_message_len)
+            return c.violate(error.MessageTooLarge, "cannot allocate memory for input buffer", .{});
+        // libpq's desync guard (fe-protocol3.c pqParseInput3): over 30000 bytes,
+        // length field included, only the long message types are believed.
+        if (hdr.payload_len + 4 > max_short_message and !longMessageType(hdr.tag))
+            return c.violate(error.ProtocolViolation, "lost synchronization with server: got message type \"{c}\", length {d}", .{ hdr.tag, hdr.payload_len + 4 });
         if (hdr.payload_len <= rd.buffer.len - frame.header_len) {
             // Lost after the header: the stream stops mid-message, so what
             // is left buffered is not a message start.
@@ -2867,9 +2889,9 @@ pub const Conn = struct {
             rd.toss(frame.header_len + hdr.payload_len);
             const payload = whole[frame.header_len..];
             c.traceBackend(hdr.tag, payload);
-            const msg = wire.decode(.{ .tag = hdr.tag, .payload = payload }) catch {
-                c.desync();
-                return error.ProtocolViolation;
+            const msg = wire.decode(.{ .tag = hdr.tag, .payload = payload }) catch |e| return switch (e) {
+                error.UnknownMessage => c.violate(error.ProtocolViolation, "unexpected response from server; first received character was \"{c}\"", .{hdr.tag}),
+                else => c.violate(error.ProtocolViolation, "", .{}),
             };
             return .{ .msg = msg };
         }
@@ -2883,7 +2905,10 @@ pub const Conn = struct {
             const want = @min(hdr.payload_len - list.items.len, @max(list.items.len, 1 << 16));
             try list.ensureUnusedCapacity(c.gpa, want);
             const dst = list.unusedCapacitySlice()[0..want];
-            rd.readSliceAll(dst) catch return c.lostMidMessage();
+            rd.readSliceAll(dst) catch |e| {
+                c.lost_eof = e == error.EndOfStream;
+                return c.lostMidMessage();
+            };
             list.items.len += want;
         }
         const buf = try list.toOwnedSlice(c.gpa);
@@ -2900,6 +2925,7 @@ pub const Conn = struct {
     /// connection intact), else a lost connection.
     fn readFailed(c: *Conn, e: Reader.Error, mid_message: bool) QueryError {
         if (e == error.ReadFailed) if (c.transport) |t| if (t.vtable.readCanceled(t.ctx)) return error.Canceled;
+        c.lost_eof = e == error.EndOfStream;
         return if (mid_message) c.lostMidMessage() else c.lost();
     }
 
@@ -3752,9 +3778,27 @@ pub const libpq = struct {
         return c.m.setPartial(@intCast(chunk_size), false);
     }
 
+    /// A protocol violation `readBackend` gave libpq's words to, as libpq's
+    /// error result for the command (pqParseInput3 → handleSyncLoss /
+    /// pqSaveErrorResult); null when it has no such text (the error stands).
+    fn violationResult(c: *Conn) QueryError!?pgq.Result {
+        if (c.violation_len == 0) return null;
+        c.m.lost(c.gpa);
+        try c.m.conn_error.appendSlice(c.gpa, c.violation_buf[0..c.violation_len]);
+        try c.m.conn_error.append(c.gpa, '\n');
+        c.violation_len = 0;
+        return pgq.connectionLost(c.gpa, try c.gpa.dupe(u8, c.m.conn_error.items));
+    }
+
     pub fn getResult(c: *Conn) QueryError!?pgq.Result {
         while (true) {
-            try c.parseBuffered();
+            c.parseBuffered() catch |e| switch (e) {
+                // A message read whole from here (larger than the buffer) that
+                // the connection ended in: the lost result below.
+                error.ConnectionLost => {},
+                error.ProtocolViolation, error.MessageTooLarge => return (try violationResult(c)) orelse e,
+                else => return e,
+            };
             // What arrived before the connection ended is handed out first
             // (as libpq's READY state does); a COPY's results would repeat.
             const copying = switch (c.m.status) {
@@ -3771,7 +3815,7 @@ pub const libpq = struct {
                 // The connection ended under a command: an error result of
                 // the module's own, then the end.
                 c.m.lost(c.gpa);
-                try c.m.conn_error.appendSlice(c.gpa, lost_text);
+                try c.m.conn_error.appendSlice(c.gpa, if (c.lost_eof) closed_text else lost_text);
                 return pgq.connectionLost(c.gpa, try c.gpa.dupe(u8, c.m.conn_error.items));
             }
             // Unsent requests first: the reply may wait on them.
@@ -3781,6 +3825,9 @@ pub const libpq = struct {
             };
             var msg = c.readBackend() catch |e| switch (e) {
                 error.ConnectionLost => continue,
+                // A stream libpq calls lost or unexpected: its error result for the
+                // command, with its text (the native API returns the error).
+                error.ProtocolViolation, error.MessageTooLarge => return (try violationResult(c)) orelse e,
                 else => return e,
             };
             defer msg.deinit(c.gpa);
@@ -5110,6 +5157,7 @@ fn runStartup(c: *Conn, cfg: *const Config, hi: usize, d: *Diagnostic) Error!Sta
         .oauth = if (c.oauth_session) |*o| o else null,
         .gss = cfg.gss,
         .gss_target = gss_target,
+        .gss_enc = c.gss_stream != null,
     });
     defer s.deinit();
     const w = c.writer();
@@ -5172,6 +5220,21 @@ fn runStartup(c: *Conn, cfg: *const Config, hi: usize, d: *Diagnostic) Error!Sta
     return .ready;
 }
 
+/// libpq's limit for a message whose type is not a long one, length field
+/// included (fe-protocol3.c, `pqParseInput3`/`pqGetErrorNotice3` callers).
+const max_short_message: u32 = 30000;
+
+/// libpq 19.0's VALID_LONG_MESSAGE_TYPE: the backend messages that may exceed
+/// `max_short_message` — RowDescription, DataRow, CopyData, FunctionCallResponse,
+/// ErrorResponse, NoticeResponse, NotificationResponse, ParameterDescription
+/// (probed live, `pgoracle longtypes`, 2026-12-04).
+fn longMessageType(tag: u8) bool {
+    return switch (tag) {
+        'T', 'D', 'd', 'V', 'E', 'N', 'A', 't' => true,
+        else => false,
+    };
+}
+
 fn readMessage(rd: *Reader, authenticated: bool, tracer: ?trace.Tracer) Error!wire.Backend {
     const h = rd.takeArray(frame.header_len) catch return error.ConnectionLost;
     const hdr = frame.parseHeader(h) catch return error.ProtocolViolation;
@@ -5180,6 +5243,7 @@ fn readMessage(rd: *Reader, authenticated: bool, tracer: ?trace.Tracer) Error!wi
         else => max_auth_message,
     };
     if (hdr.payload_len > limit - 4) return error.ProtocolViolation;
+    if (authenticated and hdr.payload_len + 4 > max_short_message and !longMessageType(hdr.tag)) return error.ProtocolViolation;
     const payload = rd.take(hdr.payload_len) catch return error.ConnectionLost;
     if (tracer) |t| t.event(t.ctx, .{ .message = .{ .direction = .backend, .tag = hdr.tag, .payload = payload } });
     return wire.decode(.{ .tag = hdr.tag, .payload = payload }) catch error.ProtocolViolation;

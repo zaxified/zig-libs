@@ -75,6 +75,9 @@ pub const Options = struct {
     gss: ?gss.Provider = null,
     /// The context's target (`<krbsrvname>@<host>`, delegation).
     gss_target: gss.Target = .{ .service_host = "" },
+    /// The connection is GSS-encrypted (`gssencmode`): the server authenticated
+    /// the user inside it, so its AuthenticationOk satisfies `gss`, as in libpq.
+    gss_enc: bool = false,
     /// Tests only (ignored outside `zig test`): a fixed SCRAM client nonce,
     /// so a recorded session can be replayed.
     test_nonce: ?[]const u8 = null,
@@ -338,7 +341,7 @@ pub const Startup = struct {
     fn authenticate(s: *Startup, a: wire.Authentication, w: *Writer) Error!Event {
         switch (a) {
             .ok => {
-                if (!s.options.allowed.contains(.none)) return error.AuthMethodNotAllowed;
+                if (!s.options.allowed.contains(.none) and !(s.options.gss_enc and s.options.allowed.contains(.gss))) return error.AuthMethodNotAllowed;
                 if (s.options.channel_binding == .require) return error.ChannelBindingRequired;
                 s.method = .none;
                 s.auth_ok = true;
@@ -1364,6 +1367,29 @@ test "GSS and SSPI are refused by policy first, and named unsupported only when 
         var w: Writer = .fixed(&buf);
         try s.begin(&w);
         try testing.expectError(c.want, drive(&s, c.msg, &w));
+    }
+}
+
+test "AuthenticationOk inside GSS encryption satisfies a required gss, and only that" {
+    const ok = comptime tmsg('R', "\x00\x00\x00\x00");
+    const Case = struct { allowed: Methods, gss_enc: bool, ok: bool };
+    const cases = [_]Case{
+        .{ .allowed = .initOne(.gss), .gss_enc = true, .ok = true },
+        .{ .allowed = .initOne(.gss), .gss_enc = false, .ok = false },
+        .{ .allowed = .initOne(.password), .gss_enc = true, .ok = false },
+        .{ .allowed = .initOne(.none), .gss_enc = false, .ok = true },
+    };
+    // `!gss`: everything but gss. libpq (live, PostgreSQL 19.0) accepts it even
+    // inside GSS encryption, as `none` is allowed.
+    var not_gss: Methods = .empty;
+    for ([_]Method{ .password, .md5, .scram_sha_256, .oauth, .sspi, .none }) |m| not_gss.insert(m);
+    var buf: [128]u8 = undefined;
+    for (cases ++ [_]Case{ .{ .allowed = not_gss, .gss_enc = true, .ok = true }, .{ .allowed = not_gss, .gss_enc = false, .ok = true } }) |c| {
+        var s = Startup.init(testing.allocator, .{ .params = &user_params, .allowed = c.allowed, .gss_enc = c.gss_enc });
+        defer s.deinit();
+        var w: Writer = .fixed(&buf);
+        try s.begin(&w);
+        if (c.ok) _ = try drive(&s, ok, &w) else try testing.expectError(error.AuthMethodNotAllowed, drive(&s, ok, &w));
     }
 }
 
