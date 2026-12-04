@@ -48,8 +48,9 @@ try opaque_pake.serverFinish(&server.state, finished.ke3, &session_key);
 ```
 
 `ksf` is mandatory: `opaque_pake.Argon2idKsf{ .allocator, .io, .params =
-Argon2idKsf.rfc9807_params }` and `.ksf()` gives RFC 9807 §7's Argon2id (the only
-part of the module that allocates, through the caller's allocator). For an
+Argon2idKsf.rfc9807_params }` and `.ksf()` gives RFC 9807 §7's Argon2id, and
+`opaque_pake.ScryptKsf{ .allocator, .params = ScryptKsf.rfc9807_params }` its scrypt row
+(the only parts of the module that allocate, through the caller's allocator). For an
 unregistered user, `opaque_pake.fakeRecord(&random_seed, &random_masking_key,
 &record)` builds the §6.3.2.2 fake record once; `generateKE2` answers with it.
 
@@ -65,7 +66,7 @@ the 3DH schedule.
 
 ## Not provided
 
-The P-384/P-521 configurations (no RFC vectors), a bundled scrypt KSF, HMQV/SIGMA-I and the
+The P-384/P-521 configurations (no RFC vectors, the OPRF-key seed length is ambiguous), PBKDF2/bcrypt KSFs, HMQV/SIGMA-I and the
 `randomized_password` backup login: see `SPEC.md`
 *What is deliberately not done* and *Backlog / deferred*.
 

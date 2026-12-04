@@ -366,11 +366,16 @@ pub fn Opaque(comptime C: type) type {
         /// every KAT).
         // secret-api-ok: an RFC 9807 KDF step, public for the module's KATs (`expandMulti agrees with std`); every entry point runs it under its burn
         pub fn expandMulti(out: []u8, prk: *const [Nx]u8, info_parts: []const []const u8) void {
-            std.debug.assert(out.len >= 1 and out.len <= 255 * Nx);
+            // RFC 5869 §2.3: L <= 255 * HashLen. Every call in this module asks for at
+            // most `masked_response_length` bytes, so this is a caller-contract check on
+            // the public step (never reachable through an entry point), and a checked
+            // panic rather than an `assert`, which ReleaseFast compiles out (the block
+            // counter below would wrap).
+            if (out.len > 255 * Nx) @panic("opaque.expandMulti: output longer than 255 * Nx bytes (RFC 5869)");
             var t: [Nx]u8 = undefined;
             var off: usize = 0;
             var i: u8 = 1;
-            while (off < out.len) : (i += 1) {
+            while (off < out.len) : (i +%= 1) { // wraps only after the 255th block, when the loop ends
                 var mac = C.Hmac.init(prk);
                 if (i > 1) mac.update(&t);
                 for (info_parts) |part| mac.update(part);
@@ -390,7 +395,9 @@ pub fn Opaque(comptime C: type) type {
         /// only in ReleaseFast, where the assert below compiles out and the
         /// length silently wraps mod 65536 (A1 audit M2).
         pub fn i2osp2(len: usize) [2]u8 {
-            std.debug.assert(len <= 0xffff);
+            // Checked panic, not an `assert`: ReleaseFast would wrap the length.
+            // Unreachable through an entry point (`checkIdentities` runs first).
+            if (len > 0xffff) @panic("opaque.i2osp2: length does not fit in two bytes");
             var out: [2]u8 = undefined;
             std.mem.writeInt(u16, &out, @intCast(len), .big);
             return out;
@@ -570,6 +577,30 @@ pub fn Opaque(comptime C: type) type {
                 const self: *Argon2idKsf = @ptrCast(@alignCast(ctx.?));
                 const salt: [16]u8 = @splat(0);
                 std.crypto.pwhash.argon2.kdf(self.allocator, out, &in, &salt, self.params, .argon2id, self.io) catch
+                    return error.KsfFailed;
+            }
+        };
+
+        /// RFC 9807 §7's scrypt row as a `Ksf`: `scrypt(S = zeroes(16), N = 2^15, r = 8,
+        /// p = 1, len = Nh)`, `adapter.ksf()`. Opt-in like `Argon2idKsf`; the
+        /// allocator is the caller's (scrypt needs `128 * r * N` bytes, 32 MiB for
+        /// `rfc9807_params`). Any failure is `error.KsfFailed`. bytemare/opaque
+        /// ships scrypt; opaque-ke ships Argon2 only.
+        pub const ScryptKsf = struct {
+            allocator: std.mem.Allocator,
+            params: std.crypto.pwhash.scrypt.Params,
+
+            /// §7: `N = 32768` (`ln = 15`), `r = 8`, `p = 1`.
+            pub const rfc9807_params: std.crypto.pwhash.scrypt.Params = .{ .ln = 15, .r = 8, .p = 1 };
+
+            pub fn ksf(self: *ScryptKsf) Ksf {
+                return .{ .ctx = self, .stretchFn = stretch };
+            }
+
+            fn stretch(ctx: ?*anyopaque, in: [Nh]u8, out: *[Nh]u8) error{KsfFailed}!void {
+                const self: *ScryptKsf = @ptrCast(@alignCast(ctx.?));
+                const salt: [16]u8 = @splat(0);
+                std.crypto.pwhash.scrypt.kdf(self.allocator, out, &in, &salt, self.params) catch
                     return error.KsfFailed;
             }
         };
@@ -1155,7 +1186,8 @@ pub fn Opaque(comptime C: type) type {
         pub fn deriveSecret(secret: *const [Nx]u8, comptime label: []const u8, transcript: []const u8) [Nx]u8 {
             const full_label = "OPAQUE-" ++ label;
             comptime std.debug.assert(full_label.len >= 8 and full_label.len <= 255);
-            std.debug.assert(transcript.len <= 255);
+            // The 1-byte `len(Context)`; every internal call passes a hash or "".
+            if (transcript.len > 255) @panic("opaque.deriveSecret: Context longer than 255 bytes");
             var out: [Nx]u8 = undefined;
             expandMulti(&out, secret, &.{
                 &[2]u8{ 0, Nx },
