@@ -808,6 +808,9 @@ test "Url.parse: rejects malformed input" {
 test "Url.parse: a leading zero on the port is rejected on both authority forms" {
     try testing.expectError(error.BadUrl, Url.parse("http://host:0080/"));
     try testing.expectError(error.BadUrl, Url.parse("http://[::1]:0080/"));
+    // exactly one leading zero, on both forms (`netaddr.parsePort` is shared)
+    try testing.expectError(error.BadUrl, Url.parse("http://host:08/"));
+    try testing.expectError(error.BadUrl, Url.parse("http://[::1]:08/"));
     // A bare "0" is not a *leading* zero -- still valid on both forms.
     const a = try Url.parse("http://host:0/");
     try testing.expectEqual(@as(u16, 0), a.port);

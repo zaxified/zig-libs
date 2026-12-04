@@ -405,6 +405,28 @@ test "escapeComponent: unreserved as is, a space as %20, everything else %XX" {
     w = .fixed(&buf);
     try escapeComponent(&w, "\xc3\xa9\x00");
     try testing.expectEqualStrings("%C3%A9%00", w.buffered());
+    // Every octet against RFC 3986 section 2.3 (unreserved = ALPHA / DIGIT / "-" / "." / "_" / "~"),
+    // so a boundary on either side of a range is pinned.
+    var all: [256]u8 = undefined;
+    for (&all, 0..) |*b, i| b.* = @intCast(i);
+    var want: [256 * 3]u8 = undefined;
+    var wn: usize = 0;
+    const hex = "0123456789ABCDEF";
+    for (all) |c| {
+        const unreserved = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or
+            c == '-' or c == '.' or c == '_' or c == '~';
+        if (unreserved) {
+            want[wn] = c;
+            wn += 1;
+        } else {
+            want[wn..][0..3].* = .{ '%', hex[c >> 4], hex[c & 15] };
+            wn += 3;
+        }
+    }
+    var big: [256 * 3]u8 = undefined;
+    var bw: std.Io.Writer = .fixed(&big);
+    try escapeComponent(&bw, &all);
+    try testing.expectEqualStrings(want[0..wn], bw.buffered());
     // `escape` differs only in the space.
     w = .fixed(&buf);
     try escape(&w, "a b");
