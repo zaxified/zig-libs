@@ -446,3 +446,18 @@ test "mutation: a base-32 integer takes at most 13 digits, and the 13th may lead
     const fourteen: [14]u5 = @splat(0);
     try testing.expectError(error.TooManyQuintets, quintetsToUint(&fourteen));
 }
+
+test "mutation 2026-12-04: Strict takes up to 7 zero leftover bits (a BOLT#11 field), Minimal refuses 5 or more" {
+    // 3 quintets = 15 bits = 0xAB + 7 zero bits (BIP173 `convertbits(5, 8, pad=false)` would refuse the
+    // 7 leftover bits for a whole data part; a BOLT#11 tagged field has its own length signal).
+    const q = [_]u5{ 0b10101, 0b01100, 0 };
+    const got = try quintetsToBytesStrict(testing.allocator, &q);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, &.{0xab}, got);
+    try testing.expectError(error.PaddingTooLong, quintetsToBytesMinimal(testing.allocator, &q));
+    // 2 quintets = 10 bits: 2 leftover bits, accepted by both.
+    const two = [_]u5{ 0b10101, 0b01100 };
+    const m = try quintetsToBytesMinimal(testing.allocator, &two);
+    defer testing.allocator.free(m);
+    try testing.expectEqualSlices(u8, &.{0xab}, m);
+}
