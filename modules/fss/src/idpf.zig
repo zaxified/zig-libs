@@ -31,10 +31,7 @@ const secretMask = dpf.secretMask;
 const selectSeed = dpf.selectSeed;
 const selectBit = dpf.selectBit;
 
-inline fn xorMasked(dst: *Seed, src: Seed, cond: u1) void {
-    const m: u8 = secretMask(u8, cond);
-    for (dst, src) |*d, q| d.* ^= q & m;
-}
+const xorMasked = dpf.xorMasked;
 
 /// An incremental DPF over `{0,1}^n_bits`, output group `Z_{2^{8·out_bytes}}`
 /// at every level, with the module's default PRG.

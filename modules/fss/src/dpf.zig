@@ -94,7 +94,8 @@ inline fn blackBox(x: u8) u8 {
     );
 }
 
-/// branch-free `if (cond == 1) dst ^= src`.
+/// branch-free `if (cond == 1) dst ^= src`. File-pub: `dcf.zig` and `idpf.zig`
+/// use this one copy (they had their own with `secretMask`).
 ///
 /// ⛔ The mask is laundered, and that is LOAD-BEARING, not defensive. `cond` is
 /// a `u1`, so without the barrier LLVM can recover "`cond == 0` makes `m` zero
@@ -105,7 +106,7 @@ inline fn blackBox(x: u8) u8 {
 /// secret control bit `t`, which memcheck reported as a conditional jump on
 /// uninitialised data. Writing the mask correctly is not enough; the optimiser
 /// has to be denied the provenance that lets it undo the masking.
-inline fn xorMasked(dst: *Seed, src: Seed, cond: u1) void {
+pub inline fn xorMasked(dst: *Seed, src: Seed, cond: u1) void {
     const m: u8 = blackBox(0 -% @as(u8, cond));
     for (dst, src) |*d, q| d.* ^= q & m;
 }

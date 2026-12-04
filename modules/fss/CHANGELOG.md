@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE (constant-time hygiene):** `dcf.zig` and `idpf.zig` use `dpf.xorMasked` (now file-pub, mask through the `blackBox` barrier) instead of their own `xorMasked` copies that used `secretMask`; one laundered helper for the seed XOR-select. Same outputs. ctgrind covers only `dpf` gen/eval (rows `fss/gen`, `fss/eval`), so `dcf`/`idpf` stay outside the harness and no row was added (the harness has no dcf/idpf entry point to extend by one line).
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE (constant-time hardening):** `dcf.zig` and `idpf.zig` use `dpf.selectSeed` / `dpf.selectBit` instead of their own copies, and the seed select's mask now goes through `secretMask`'s barrier in `dpf.zig` too (it was a bare `0 -% cond`, unlike `dcf`/`idpf`). Same outputs; a select test in `dpf.zig`; ctgrind `fss` re-run.
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** killing tests and the first stack probe of `Dcf` from the 2026-11-25 delta mutation run.
 - **2026-11-21** — Added: `group.Vector(L, k)`, a homogeneous vector of `k` `Z_{2^{8L}}` components as a DPF output group (`DpfGroup`).
