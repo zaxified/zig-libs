@@ -115,6 +115,31 @@ test "decodeExpr: names and values the model cannot name stay raw" {
     try testing.expect((try expr.decodeExpr((try it3.next()).?)) == .raw);
 }
 
+test "decodeExpr: a bitwise operator outside 0..5 stays raw even with both registers present" {
+    // NFTA_BITWISE_SREG, DREG, LEN, OP = 6 (no such operator), SREG2.
+    const bw = [_]u8{ 8, 0, 1, 0, 0, 0, 0, 1, 8, 0, 2, 0, 0, 0, 0, 1, 8, 0, 3, 0, 0, 0, 0, 4, 8, 0, 6, 0, 0, 0, 0, 6, 8, 0, 8, 0, 0, 0, 0, 2 };
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(testing.allocator);
+    try expr.appendExpr(testing.allocator, &list, .{ .raw = .{ .name = "bitwise", .data = &bw } });
+    var it: expr.ExprIterator = .{ .attrs = .{ .buf = list.items } };
+    try testing.expect((try expr.decodeExpr((try it.next()).?)) == .raw);
+}
+
+test "Program.queueTo: bypass and fanout set the UAPI flag bits (0x01, 0x02) of a register queue" {
+    var p = expr.Program.init(testing.allocator, .inet);
+    defer p.deinit();
+    _ = p.queueTo(.r1, .{});
+    _ = p.queueTo(.r1, .{ .bypass = true });
+    _ = p.queueTo(.r1, .{ .fanout = true });
+    _ = p.queueTo(.r1, .{ .bypass = true, .fanout = true });
+    const want = [_]u16{ 0, 1, 2, 3 };
+    try testing.expectEqual(want.len, p.items.items.len);
+    for (want, p.items.items) |w, e| {
+        try testing.expectEqual(w, e.queue.flags);
+        try testing.expectEqual(@as(?expr.Reg, .r1), e.queue.sreg);
+    }
+}
+
 test "decodeExpr: a truncated attribute is an error, never a panic" {
     // A `counter` whose BYTES attribute is 4 bytes long.
     const view: expr.ExprView = .{ .name = "counter", .data = &.{ 8, 0, 1, 0, 0, 0, 0, 1 } };
