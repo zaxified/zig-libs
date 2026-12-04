@@ -311,16 +311,20 @@ pub const ClientCredentials = struct {
     public_key: rsa.PublicKey,
 
     pub const GenerateSelfSignedOptions = struct {
-        /// RSA modulus size in bits. 2048 (the default) is the conventional
-        /// application-certificate size for Basic256Sha256 (what
-        /// `SecurityLengths.basic256sha256` documents); other sizes work —
-        /// all asymmetric lengths are computed from the actual modulus.
+        /// RSA modulus size in bits. 3072 by default (since 2026-12-04,
+        /// following Let's Encrypt's 2026-12-03 advice for new RSA keys;
+        /// 2048 before): inside every RSA policy's OPC 10000-7 band, so any
+        /// conformant peer accepts it. 2048 is the conventional
+        /// application-certificate size (open62541's and node-opcua's
+        /// default, what `SecurityLengths.basic256sha256` documents) — pass
+        /// it for a peer that cannot handle more; all asymmetric lengths are
+        /// computed from the actual modulus.
         /// Must fit `policy`'s OPC 10000-7 band (2048..4096 for
         /// Basic256Sha256) or `generateSelfSigned` returns
         /// `error.KeyLengthOutOfPolicy`; below 1024 (`rsa.min_modulus_bits`)
         /// `rsa.generate` itself refuses (`error.InvalidBits`, Go 1.24's
         /// floor) when the band check is skipped.
-        modulus_bits: usize = 2048,
+        modulus_bits: usize = 3072,
         /// The policy whose key-length band `modulus_bits` must fit
         /// (`SecurityPolicy.minAsymmetricKeyBits` .. `maxAsymmetricKeyBits`:
         /// 2048..4096 for `Basic256Sha256`); outside it `generateSelfSigned`

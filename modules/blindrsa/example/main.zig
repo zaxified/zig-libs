@@ -29,7 +29,8 @@
 //! including every published intermediate (`encoded_msg`, `r`, `inv`,
 //! `blinded_msg`, `blind_sig`, `sig`) — this file does NOT restate that
 //! table, and deliberately uses a FRESH `rsa.generate()` keypair (1024
-//! bits — small purely for this example's runtime, `rsa` itself is
+//! bits — small purely for this example's runtime; a real issuer key
+//! should be 3072 bits or more (RFC 9474's vectors use 4096); `rsa` itself is
 //! exercised at realistic sizes in its own test suite) rather than the
 //! RFC's fixed 4096-bit modulus.
 //!

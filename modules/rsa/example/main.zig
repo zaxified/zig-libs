@@ -7,8 +7,9 @@
 //!
 //! Built by `zig build check-examples` against the PUBLISHED module — no
 //! access to anything `rsa` does not export. The modulus size below (1024
-//! bits) is a toy size chosen ONLY so this example runs fast — a real
-//! deployment needs >= 2048 bits. It must stay large enough for OAEP/SHA-256
+//! bits) is a toy size chosen ONLY so this example runs fast — for a new
+//! real key use 3072 bits (Let's Encrypt's advice of 2026-12-03; 2048 is
+//! the least NIST still allows for a new key). It must stay large enough for OAEP/SHA-256
 //! to fit the label hash twice plus the message (§7.1.1 step 1.b): 512 bits
 //! is NOT enough (64-byte modulus < 66-byte OAEP floor for SHA-256 alone,
 //! before the message), so `encryptOaep` below always failed with
