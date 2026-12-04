@@ -11,7 +11,7 @@
 
 **Hardening:** fuzz 2026-10-31 (`certverify.verify` 320,000 runs 2026-10-20; `kex` over all 10 groups incl. secp521r1, MLKEM512/768 and the NIST hybrids, 20,000 runs clean 2026-11-01, TLS13_FUZZ; planted mutants caught) · ct 2026-10-31 (own ctgrind harness: key schedule SHA-256/384, kex shared/server per group, CertificateVerify signers; re-pinned 2026-11-01 after the switch to the `mlkem` module: the ML-KEM rows went from 17–65 in-file contexts (std's rejection sampling over public rho and its FO `ctneq`) to 0; nonzero contexts attributed — the NIST rejection-sampling verdict on a discarded draw (P-256 rows), FFDHE's zero-exponent rejection (ffdhe*_shared 1, ffdhe*_server 2: reveals only x == 0, p ≤ 2^-225), sibling modules' own rows) · panic 2026-10-28 (independent sweep of every pub entry point: `HkdfLabel` bounds checked in every mode, exporter bounds are errors, u24 transcript length checked; hybrids 2026-10-31 reviewed blind, 0 findings in kex)
 
-**Performance:** ref 0.26–1.06× OpenSSL 3.5.5 libcrypto (key schedule, 7 key-exchange groups, FFDHE 2048/3072/4096 at 0.82–0.98×, 4 CertificateVerify schemes; worst sign_rsa_pss_rsae_sha256 1.06×) · fastest 1.32× aws-lc-rs 1.18.0 (AWS-LC; 31 rows, 1 over 1.25×: cli_x25519 1.32× — ct25519's ladder against s2n-bignum; ML-KEM rows 0.73–0.98× since the switch to the `mlkem` module, were 2.0–2.3×; FFDHE rows OpenSSL-only, aws-lc-rs has none) (measured 2026-11-01)
+**Performance:** ref 0.24–1.02× OpenSSL 3.5.5 libcrypto (key schedule, 7 key-exchange groups, FFDHE 2048/3072/4096 at 0.81–0.90×, 4 CertificateVerify schemes; worst sign_rsa_pss_rsae_sha256 1.02×) · fastest 1.24× aws-lc-rs 1.18.0 (AWS-LC; 32 rows, none over 1.25×: worst sign_ed25519 1.24×; cli_x25519 1.01× since ct25519 runs s2n-bignum's ladder, was 1.27–1.32×; FFDHE rows OpenSSL-only, aws-lc-rs has none) (measured 2026-12-04, in the bench shield)
 
 **Known defects:** none recorded
 
@@ -401,7 +401,4 @@ benchmark `zig build bench-tls13` (see *Performance*), the example `zig build ru
 
 ## Backlog / deferred
 
-- *BOUNCED (quiet-host):* **Performance: `cli_x25519`.** `cli_x25519` (`ct25519`'s ladder against s2n-bignum) is the row over the 1.25×
-  fastest-candidate bound; re-measure on a quiet host before the card says P1.
-
-None open.
+None open. (`cli_x25519`, the one row over the 1.25× fastest-candidate bound, closed 2026-12-04: `ct25519` § P12, 1.01×.)

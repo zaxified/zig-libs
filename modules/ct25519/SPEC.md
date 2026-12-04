@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-11-01 (160,000 runs clean, CT25519_FUZZ, 8 jobs × 20,000, every reach label hit) · ct 2026-09-29 (ctgrind) · panic 2026-10-30 (sweep + blind review: nothing to fix (fixed-size inputs, mulMulti already a checked panic); stack minimum in Backlog)
 
-**Performance:** ref 0.33–0.81× libsodium 1.0.18 · fastest 0.91× OpenSSL 3.5.5 (measured 2026-12-04)
+**Performance:** ref 0.33–0.63× libsodium 1.0.18 · fastest 0.71× OpenSSL 3.5.5 (measured 2026-12-04)
 
 **Known defects:** none recorded
 
@@ -289,7 +289,7 @@ compiled path to std.
 - *External vectors, every backend:* RFC 7748 §5.2's two vectors (the second has the top bit of `u` set), the 1- and 1 000-iteration chains, §6.1's key pairs through the LADDER over `u = 9` and the shared secret both ways. The 1 000 000-iteration chain is opt-in (`CT25519_RFC7748_MILLION=1`, the build's default backend only) (`root.zig`–`:2613`).
 - *Differential vs std, every asm backend:* random raw (scalar, `u`) pairs per backend (raw means the top bit of `u` is set half the time and the scalar is unclamped); and the edge `u`s 0, 1, 2, 9, 19, p−1, p, p+1, p+9, p+18, 2^255−1, 2^256−1, 2^255, limb boundaries, every Montgomery `u` of the order-2/4/8 points (mapped from an order-8 Edwards point) and their non-canonical `+p` twins, each × several scalars (incl. all-zero and all-one) × top bit of `u` clear and set; the value AND `error.IdentityElement` must agree, and the test asserts std rejects at least 6 of the edge points, so the error path is exercised (`root.zig`, `:2725`).
 - *Field level vs `u512` mod p, both asm paths:* `mul`, `sq`, `add`, `sub`, `·121665`, `toBytes` over edge values × edge values (0, 1, 18, 19, 37, 38, 39, p−1, p, p+1, p+18, 2^255±1, 2p−1, 2p, 2p+1, 2^256−1, 2^256−38, 2^256−39, every limb boundary, alternating half-words) and random pairs, two thirds biased to saturated limbs so every carry chain runs its full length; the in-place forms (`o` = an input) of every op that allows them; `invert` as `z·z⁻¹ ≡ 1` and `0, p ↦ 0`. Every state slot is pre-filled with junk, so a stale answer cannot pass (`root.zig`, `:2850`).
-- *ctgrind target `x25519`* (`scripts/checks/ctgrind.sh ct25519`, ReleaseFast, `-fvalgrind`, native MULX+ADX host): runs `recoverPublicKey` AND `scalarmult` of the same tainted key against RFC 7748 §6.1 Bob's key (decoded at run time) and prints both results. Tainted: no context in `root.zig`, the witnesses are the `result=` and `shared=` prints (taint reached the shared secret); untainted and no-`-fvalgrind` controls 0. The `-mcpu=x86_64_v3` (MULX-only) path is measured by hand with the same harness. Positive controls, each adding one in-file context at the mutated line: declassify removed (at `if (acc == 0)` in `sharedSecret`), and `cswap` as `if (swap != 0) swap(…)` on both the native and the MULX-only build. On a build without BMI2 the target measures std's ladder, whose own `isZero` branch the pattern does not attribute — the row would go red there, which is the right failure: it would be measuring a different path.
+- *ctgrind target `x25519`* (`scripts/checks/ctgrind.sh ct25519`, ReleaseFast, `-fvalgrind`, native MULX+ADX host): since 2026-12-04 the native host's `scalarmult` is the `.s2n` backend (§ P12, with its own positive control); runs `recoverPublicKey` AND `scalarmult` of the same tainted key against RFC 7748 §6.1 Bob's key (decoded at run time) and prints both results. Tainted: no context in `root.zig`, the witnesses are the `result=` and `shared=` prints (taint reached the shared secret); untainted and no-`-fvalgrind` controls 0. The `-mcpu=x86_64_v3` (MULX-only) path is measured by hand with the same harness. Positive controls, each adding one in-file context at the mutated line: declassify removed (at `if (acc == 0)` in `sharedSecret`), and `cswap` as `if (swap != 0) swap(…)` on both the native and the MULX-only build. On a build without BMI2 the target measures std's ladder, whose own `isZero` branch the pattern does not attribute — the row would go red there, which is the right failure: it would be measuring a different path.
 - *Bench:* `CT25519_BENCH=1 scripts/modtest ct25519 -Doptimize=ReleaseFast` times the new ladder against `std.crypto.dh.X25519.scalarmult` in the same process; the card's Performance line carries the figures.
 
 ## Threat model / limits
@@ -630,6 +630,55 @@ only, while MIT's notice would travel with every binary under a second copyright
 unchanged. The `tls13` `cli_x25519` row against aws-lc-rs (1.26× at P10, P1 bound 1.25) moves by the
 same ≈ 1 %.
 
+## P12 — X25519 shared secret: s2n-bignum's verified ladder (2026-12-04)
+
+**Why.** `tls13`'s `cli_x25519` row was 1.26–1.27× aws-lc-rs 1.18.0, over the P1 bound of 1.25. aws-lc-rs takes
+its X25519 from AWS s2n-bignum. P10 named what was left: lazy reduction and a fused field core, not another
+tuning pass. The owner chose s2n-bignum as the source (Backlog, 2026-12-04). It is licensed
+`Apache-2.0 OR ISC OR MIT-0`, and its x86-64 and aarch64 assembly is proved in HOL Light.
+
+**Measured first.** A scratch C harness linked s2n-bignum's `curve25519_x25519_byte` next to OpenSSL 3.5.5, in one
+process: 0.70–0.72× OpenSSL in cycles, against the module's 0.906×. That is a ceiling of about 1.28× over the ladder of
+§ P11, enough to close the gap to aws-lc-rs.
+
+**What changed.**
+1. `src/s2n_x25519.zig` is `curve25519_x25519.S` at a pinned commit (NOTICE has the commit and SHA-256), taken
+   under MIT-0. `tools/port_s2n_x25519.py` generates it from a checkout and checks the hash. It expands the macros
+   with `cpp`, drops the function directives (symbols, CFI, `endbr64`, `ret`), renumbers the three local
+   labels to numeric ones, and wraps the body: `lea rsp,[rsp-128]` steps over the red zone, because the block
+   pushes and moves rsp inside a Zig function, and rdi/rsi/rdx are saved and restored, because LLVM cannot
+   be told an input register is clobbered. The instructions and their order are s2n's. The block saves
+   rbx, rbp and r12–r15 itself, so its clobber list is rax, rcx, r8–r11, flags and memory, and a frame
+   pointer survives it.
+2. A new backend, `.s2n`, is the default when the target has BMI2 and ADX on an LLVM build. `.mulx`
+   (BMI2 only) and `.stdlib` are unchanged. `.mulx_adx`, the module's own ladder, is no longer
+   dispatched but stays compiled for the tests and the bench as the A/B baseline. Its field core is the
+   one the Edwards comb and verify use.
+3. What s2n does differently from § P11's ladder: elements are kept below 2p rather than reduced; the
+   adding step's products are left as five words (`mul_5`) and folded once; a `cmov` mux picks the
+   doubling's inputs instead of two swaps; the last three steps are plain doublings, which is the clamp
+   of the low bits; and the inversion is a constant-time divstep loop instead of the 265-operation Fermat chain.
+
+**Constant time.** The only jumps are on the loop counters (public). The scalar bit drives `cmov` only, and
+the address of the scalar word is `i >> 6`, which is public. ctgrind `x25519` (the native ADX host now
+runs `.s2n`): 0 in-file, 4 witness contexts, controls and traps 0, the same as before. Positive control
+(2026-12-04): a `test byte ptr [rsi],0x10; jz` inserted at the top of the block gives 1 in-file context.
+A leak in the asm is therefore attributed to `root.zig` (the asm statement's line), not lost.
+`s2n_x25519[.]zig` was added to the row's source pin.
+
+**Stack.** The block uses ≈ 0.6 KiB below the red zone (416 B of temporaries, the inverse's 208 B within them,
+nine saved registers). That is inside `scalarmultUnburned`'s frame depth, which `burn.x25519_burn` (4 KiB)
+already zeroes; the ReleaseFast stack probes pass unchanged.
+
+**Correctness.** `.s2n` joins every test that runs over all backends: RFC 7748 §5.2 vectors and the 1/1 000
+chains, the §6.1 key pairs through the ladder, edge and low-order u (canonical and `+p`, top bit set) with
+`error.IdentityElement` parity, and 5 000 random raw (k, u) against std. They pass in Debug, ReleaseFast,
+`-Dcpu=x86_64_v3` (MULX only: `.s2n` is not compiled), baseline `x86_64` and aarch64 under qemu (std's ladder).
+
+**Cost.** In-process A/B (`CT25519_BENCH`, ReleaseFast): `.s2n` 27.5 µs against `.mulx_adx` 34.3 µs, 1.25×.
+`bench-ct25519` in the shield, x25519 row: 0.801–0.807 → **0.630× libsodium**, 0.906 → **0.706× OpenSSL 3.5.5**,
+spread ≤ 0.3 %. The `tls13` `cli_x25519` row in the shield: **1.006× aws-lc-rs** (spread 0.1–0.5 %; it was 1.26–1.27×).
+
 ## Performance — `bench-ct25519`
 
 `zig build bench-ct25519` (`tools/bench.zig` driving `tools/c_bench/foreign_bench.c`) is the comparative benchmark behind the card's `**Performance:**` line, which carries the figures and is authoritative. **Reference: libsodium 1.0.18** (system `libsodium.so.23`) as a stand-in: the scope's reference, curve25519-dalek 5.0, is a Rust crate that is not measured here. The X25519 rows also run OpenSSL 3.5.5 (`libcrypto.so.3`, the `x25519-x86_64` MULX/ADX assembly), the faster of the two there and the card's `fastest`. The foreign side is built with `zig cc -O3 -march=native`.
@@ -663,15 +712,15 @@ Consumer build options (CONVENTIONS §4.2), added at the router-tool consumer's 
 
 ## What is deliberately not done
 
-- **A fused X25519 ladder step** — one asm block per step with `x2, z2, x3, z3` kept in registers and the add/sub pairs merged is where the published x86-64 ladders get their remaining margin. Not planned: it trades about 200 lines of reviewable asm per operation for one ~1 000-line block, for an estimated further 10–25 %.
+- **A fused X25519 ladder step of our own** — one asm block per step with the add/sub pairs merged is where the published x86-64 ladders get their remaining margin. Not written: on BMI2+ADX the module takes s2n-bignum's whole verified ladder instead (§ P12, 1.25× over the module's own); the MULX-only path keeps the per-operation blocks.
 - **Sizing the Straus tables by `points.len`.** The chunk (`msm_chunk = 8`) is a stack bound, not a tuning knob; more terms run in further passes (README *Stack use*).
-- **A constant-time safegcd (Bernstein–Yang) inverse in place of the Fermat chain** at the end of the ladder (about 10 % of a ladder). Not built: the shared-secret rows reached their target without it (§ P7).
+- **A constant-time safegcd (Bernstein–Yang) inverse of our own in place of the Fermat chain** at the end of the ladder (about 10 % of a ladder). Not built: the s2n-bignum path (§ P12) carries its own verified divstep inverse; the MULX-only path keeps the Fermat chain.
 - **Validating the input point, or rejecting an identity result.** `mul` and its siblings take no `WeakPublicKey` check and return the neutral element as a value; the caller validates the point (§ Threat model / limits).
 - **Variable-time MSM, hash-to-curve, Elligator and the point types themselves** — public-data operations `std` provides, outside this module's secret-scalar scope (§ Compared with).
 
 ## Backlog / deferred
 
-- **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `curve25519_x25519` (full ladder, x86-64 and aarch64), `edwards25519_*` and the 4×64 field ops. Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here). Also the source to try first for the x86-64 shared secret: `tls13`'s `cli_x25519` row trails aws-lc-rs (whose core is s2n-bignum) at ≈ 1.27×, over the P1 bound 1.25 (next session's task, owner 2026-12-04).
+- **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `curve25519_x25519` (full ladder, x86-64 and aarch64), `edwards25519_*` and the 4×64 field ops. Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here). The x86-64 shared secret has been on s2n-bignum since 2026-12-04 (§ P12); the aarch64 `curve25519_x25519` would go in through the same generator (`tools/port_s2n_x25519.py`).
 - **aarch64 field core for the X25519 shared secret and the comb:** the field core is x86-64 MULX/ADX inline assembly and other targets run `std`'s ladder unchanged, so an ARM server gets none of the win. Effort: medium (a 4×64 core with `umulh`, reusing the field differential of § P6). Fits CONVENTIONS §2 (inline asm is native Zig).
 
 ## Anchoring

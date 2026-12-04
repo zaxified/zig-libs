@@ -93,6 +93,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const burn = @import("burn.zig");
+const s2n_x25519 = @import("s2n_x25519.zig");
 const entropy = @import("entropy");
 
 /// Re-exported so callers can name the types without a second std path.
@@ -104,7 +105,7 @@ const Fe = Edwards25519.Fe;
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "Constant-time-on-secrets scalar multiplication for Edwards25519/Ristretto255 (ladder `mul`/`mulRistretto`, fixed-base comb `mulBase`/`mulRistrettoBase`, Straus `mulMulti`/`mulMultiRistretto`) — drops std's secret-dependent `rejectIdentity` branch. Caller must validate points. `X25519` (key generation on the comb, 2.4× std; x86-64 MULX/ADX shared-secret ladder), `verifyEd25519Strict`, `signEd25519` (std's `KeyPair.sign` bytes on the comb), `mulBaseEncode` encoders.",
+    .doc = "Constant-time-on-secrets scalar multiplication for Edwards25519/Ristretto255 (ladder `mul`/`mulRistretto`, fixed-base comb `mulBase`/`mulRistrettoBase`, Straus `mulMulti`/`mulMultiRistretto`) — drops std's secret-dependent `rejectIdentity` branch. Caller must validate points. `X25519` (key generation on the comb, 2.4× std; x86-64 shared secret on s2n-bignum's verified MULX/ADX ladder), `verifyEd25519Strict`, `signEd25519` (std's `KeyPair.sign` bytes on the comb), `mulBaseEncode` encoders.",
     // The catalog's Platform cell. Prose, because it carries nuance the
     // `platform` enum below cannot -- "any (packer: linux)", "amd64 asm +
     // portable fallback". Rendered by `gen-catalog` alongside `doc`.
@@ -563,8 +564,9 @@ pub const X25519 = struct {
         const b: X25519Backend = if (builtin.is_test) (test_hooks.forced orelse x25519_backend) else x25519_backend;
         switch (b) {
             .stdlib => return Std.scalarmult(secret_key, public_key),
-            .mulx => if (comptime fe64.bmi2) return sharedSecret(false, secret_key, public_key) else unreachable,
-            .mulx_adx => if (comptime fe64.adx) return sharedSecret(true, secret_key, public_key) else unreachable,
+            .mulx => if (comptime fe64.bmi2) return sharedSecret(.mulx, secret_key, public_key) else unreachable,
+            .mulx_adx => if (comptime fe64.adx) return sharedSecret(.mulx_adx, secret_key, public_key) else unreachable,
+            .s2n => if (comptime fe64.adx) return sharedSecret(.s2n, secret_key, public_key) else unreachable,
         }
     }
 };
@@ -608,6 +610,10 @@ const X25519Backend = enum {
     mulx,
     /// 4×64-bit field, `mulx` with two carry chains `adcx`/`adox` (BMI2+ADX).
     mulx_adx,
+    /// s2n-bignum's formally verified `curve25519_x25519` (BMI2+ADX): lazy
+    /// reduction below 2p, a mux instead of the swap, divstep inversion
+    /// (§ P12, `s2n_x25519.zig`).
+    s2n,
 };
 
 /// The backend `X25519.scalarmult` uses in this build (tests read it as
@@ -616,7 +622,7 @@ const X25519Backend = enum {
 /// emits the code (the self-hosted x86 backend is for the edit loop only,
 /// `.claude/rules/zig-pitfalls.md`). A baseline `x86_64` target — or any
 /// other architecture — gets std's ladder.
-const x25519_backend: X25519Backend = if (fe64.adx) .mulx_adx else if (fe64.bmi2) .mulx else .stdlib;
+const x25519_backend: X25519Backend = if (fe64.adx) .s2n else if (fe64.bmi2) .mulx else .stdlib;
 
 /// Test-only: force a backend so one test run holds every compiled path to
 /// std. Empty outside `zig test`, so no production path can read it.
@@ -631,17 +637,22 @@ pub const test_hooks = if (builtin.is_test) struct {
         return switch (b) {
             .stdlib => true,
             .mulx => fe64.bmi2,
-            .mulx_adx => fe64.adx,
+            .mulx_adx, .s2n => fe64.adx,
         };
     }
 } else struct {};
 
 /// RFC 7748 §5 `X25519(k, u)` on the 4×64 field, then std's all-zero check.
-fn sharedSecret(comptime adx: bool, secret_key: [32]u8, public_key: [32]u8) std.crypto.errors.IdentityElementError![32]u8 {
+fn sharedSecret(comptime b: X25519Backend, secret_key: [32]u8, public_key: [32]u8) std.crypto.errors.IdentityElementError![32]u8 {
     var k = secret_key;
     defer std.crypto.secureZero(u8, &k);
     Edwards25519.scalar.clamp(&k); // std's clamp: bits 0-2 and 255 cleared, 254 set
-    const out = ladder(adx, &k, &public_key);
+    const out = switch (b) {
+        .mulx => ladder(false, &k, &public_key),
+        .mulx_adx => ladder(true, &k, &public_key),
+        .s2n => s2nLadder(&k, &public_key),
+        .stdlib => comptime unreachable,
+    };
     // std returns `error.IdentityElement` when the result is zero, and the
     // shape is kept. The zero flag is computed without a branch; the one
     // branch is on that flag, which is a function of the PUBLIC point alone:
@@ -703,6 +714,23 @@ fn ladder(comptime adx: bool, k: *const [32]u8, u: *const [32]u8) [32]u8 {
     F.invert(&st, .zi, .z2);
     F.fmul(&st, .r, .x2, .zi);
     return fe64.toBytes(&st[@backingInt(fe64.Slot.r)]);
+}
+
+/// s2n-bignum's whole X25519 (`s2n_x25519.zig`, MIT-0): the clamped `k`
+/// (s2n ignores bits 0-2 and 255 and takes 254 as set, so the clamp above is
+/// a no-op for it), `u` with its top bit masked, the result fully reduced.
+/// One asm block that saves every callee-saved register it uses and keeps its
+/// 0.4 KiB of temporaries below the red zone; the caller's `x25519_burn`
+/// covers them. `asm volatile` is only reached when `fe64.adx`.
+fn s2nLadder(k: *const [32]u8, u: *const [32]u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    asm volatile (s2n_x25519.x25519
+        :
+        : [res] "{rdi}" (&out),
+          [k] "{rsi}" (k),
+          [u] "{rdx}" (u),
+        : .{ .rax = true, .rcx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .cc = true, .memory = true });
+    return out;
 }
 
 /// GF(2^255 − 19) on four 64-bit limbs; see the section comment above.
@@ -2847,7 +2875,7 @@ const hex32 = testkit.hex.literal;
 
 // ── X25519 shared secret on the 4×64 field (P6) ──────────────────────────
 
-const all_x25519_backends = [_]X25519Backend{ .stdlib, .mulx, .mulx_adx };
+const all_x25519_backends = [_]X25519Backend{ .stdlib, .mulx, .mulx_adx, .s2n };
 
 /// Every backend compiled into this build, forced in turn. `.stdlib` is
 /// always there; the asm ones exist on an x86-64 LLVM build whose target
@@ -2859,12 +2887,13 @@ fn x25519BackendCount() usize {
 }
 
 test "P6 X25519: the dispatch follows the target's CPU features" {
-    const want: X25519Backend = if (fe64.adx) .mulx_adx else if (fe64.bmi2) .mulx else .stdlib;
+    const want: X25519Backend = if (fe64.adx) .s2n else if (fe64.bmi2) .mulx else .stdlib;
     try testing.expectEqual(want, test_hooks.default);
     if (builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm) {
         const f = builtin.cpu.features;
         try testing.expectEqual(std.Target.x86.featureSetHas(f, .bmi2), test_hooks.available(.mulx));
         try testing.expectEqual(std.Target.x86.featureSetHas(f, .bmi2) and std.Target.x86.featureSetHas(f, .adx), test_hooks.available(.mulx_adx));
+        try testing.expectEqual(test_hooks.available(.mulx_adx), test_hooks.available(.s2n));
     }
 }
 
