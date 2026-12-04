@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! ssh-agent client (draft-miller-ssh-agent §4.4 and §4.5; Go
 //! `x/crypto/ssh/agent` `Client.List` / `Client.Sign` / `SignWithFlags`).
 //!

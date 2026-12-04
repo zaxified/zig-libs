@@ -266,7 +266,7 @@ oscore	ReleaseFast	unprotect	1	1	5348e0af1901ba83	ed85db89e3d7e9fd
 # — its window select compiles to a jump in ReleaseFast. It must stay >= 1.
 isis	ReleaseFast	md5	1	0	efbf836496b72c10	348beddaddc06aa1
 isis	ReleaseFast	sha256	1	0	efbf836496b72c10	a8ea418331958712
-ssh	ReleaseFast	dh	1	4	b9d84f64bbd075f2	95639ff37028e502
+ssh	ReleaseFast	dh	1	4	594e4473bd9d171d	95639ff37028e502
 # Zig 0.17.0 (2026-10-18): ffpow 3 -> 17, still the positive control (>=1). 0.17 std ff pow's
 # table select is now `cmov(ct.eql(k, i+1))` (ff.zig `powWithEncodedExponentInternal` -> `cmov`) and compiles to a jump per
 # table entry (16) instead of 2 `eql` jumps: std ff pow leaks the secret exponent's window values

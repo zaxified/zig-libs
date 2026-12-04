@@ -693,6 +693,12 @@ const TrustCa = struct {
     }
 };
 
+test "hybrid certificate type string is OpenSSH 10.6's (no -v01 suffix)" {
+    // Expected value from OpenSSH 10.6p2 `ssh -Q key` / the type string
+    // `ssh-keygen -s` writes; the interop lane checks it against a live sshd.
+    try std.testing.expectEqualStrings("ssh-mldsa44-ed25519-cert", mldsa_cert_type);
+}
+
 test "every key type has a certificate type, and each table name round-trips" {
     inline for (@typeInfo(KeyType).@"enum".field_names) |f| {
         const k = @field(KeyType, f);

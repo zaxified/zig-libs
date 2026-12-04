@@ -6,7 +6,7 @@
 
 **Scope:** core — OpenSSH 10.x (client/server), Go `x/crypto/ssh` as library yardstick (surveyed 2026-09-30; re-assessed 2026-10-06)
 
-**Audit:** review 2026-10-06 · mutation 2026-12-04 (1151/1294, 143 eq) · src d5765ea2cfbf56cc
+**Audit:** review 2026-10-06 · mutation 2026-12-04 (1152/1295, 143 eq) · src 94cc7ce197d1d625
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, SSH_FUZZ; ssh-pubkey added 2026-10-10) · ct 2026-10-18 (ctgrind; host-key PEM target `pem` added 2026-10-18) · panic 2026-12-04 (sweep of every pub entry point of `messages`, `transport`, `server`, `userauth`, `connection`, `keys`, `knownhosts`, `mldsa_ed25519`: every `@intCast` / `.?` / `unreachable` / `assert` / `@panic` / unchecked slice outside tests read against what reaches it. Peer bytes: none reaches one — every decoder is `messages.Cursor`, a message's body is sliced only after its type byte dispatched it, enum conversions are over non-exhaustive `MessageType`, copied peer strings are `@min`-clamped, channel windows are checked before they are subtracted, every peer string and count is capped (`max_*`), the pending queue by `max_pending_bytes`, auth by `max_attempts` / `max_auth_requests` / `max_kbd_rounds`, the client by `max_client_auth_steps`. Caller contracts, three findings fixed: `writePacket` cast a payload's length to `u32` before its frame check (a 4 GiB payload: UB in ReleaseFast), now `PacketTooLarge` first; `Transport.installCipher` before the first exchange unwrapped a null session id, now `KexFailed`; `messages.writeString` / `writeMpint` / `writeNameList` of 4 GiB or more and `SessionId.from` over 64 bytes are checked panics with a message instead of `@intCast`. Kept as checked panics: a host-key signature failing on a key validated at load (`server.zig`, the delta audit 2026-12-04's verdict) and the OS entropy source failing)
 
@@ -580,6 +580,10 @@ proves interop). `zig build interop-ssh` drives the Go `x/crypto/ssh` oracle (`t
   revoked host-certificate verdict, `verifyCertHostSignature`'s failure reasons, `checkHostCertificate`,
   `KeySigner`, the rsa-sha2-512 preference, the agent's extension-failure, request-size and out-of-memory
   paths, a 4 KiB server window over TCP and a `writeData` that `sshd` must see without an EOF.
+- **Delta audit 2026-12-04, second (hybrid certificate type string):** after the P3 delta, the interop lane showed
+  OpenSSH 10.6p2 names the hybrid certificate `ssh-mldsa44-ed25519-cert` (no `-v01@openssh.com` suffix);
+  `certs.mldsa_cert_type` was corrected and a test pins the string. Mutation: 1 mutant (the old suffixed name),
+  1 killed, 0 open.
 - **Delta audit 2026-12-04 (`ssh-mldsa44-ed25519` host and user keys, host-key order, GEX preferred 3072):** an
   independent read-only review first (0 high, 1 medium: the stack requirement of a hybrid host key, now stated in
   the doc comment of `HostKey.mldsa44_ed25519`, here and in the README; 3 low). Two of the lows are reviewed and
