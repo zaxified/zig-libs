@@ -1978,7 +1978,7 @@ voprf	ReleaseFast	p521-keygen	1	3	ebb70cdbaf06f4ea	517083316574f2e7
 # 2026-12-03: the PLAIN message is sasl's (sasl.plain): 6 -> 3, the merged
 # NUL/CR/LF verdict of plainResponse, sasl's NUL verdict, loginResponse's.
 # 2026-12-03 — digest only (an auth.zig test case changed): re-measured, 3 in-file.
-smtp	ReleaseFast	auth	1	3	b77fd93fdd3477e9	58737f369d111669
+smtp	ReleaseFast	auth	1	3	acdb919e4eba8ba4	58737f369d111669
 # mcp-http (2026-10-10) — sid: the 16 CSPRNG bytes of an Mcp-Session-Id
 # through sidhex.encode (what Sessions.create runs). FIX: it used std.fmt
 # "{x}", a digit table indexed by the secret nibble. 0.
