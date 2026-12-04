@@ -170,7 +170,7 @@ fn knownQuotedSource(inner: []const u8) bool {
     inline for (.{ .{ "sha256-", 32 }, .{ "sha384-", 48 }, .{ "sha512-", 64 } }) |h| {
         if (inner.len > h[0].len and std.ascii.eqlIgnoreCase(inner[0..h[0].len], h[0])) {
             const body = base64Value(inner[h[0].len..]) orelse return false;
-            return body == (h[1] * 4 + 2) / 3 or body == (h[1] + 2) / 3 * 4;
+            return body == (h[1] * 4 + 2) / 3;
         }
     }
     return false;
@@ -512,6 +512,19 @@ test "validation: a quoted source is a CSP3 keyword, a nonce or a hash of the ri
     try testing.expectError(error.UnknownQuotedSource, one(.script_src, "'selff'"));
     try testing.expectError(error.UnknownQuotedSource, one(.style_src, "'nonce-'"));
     try testing.expectError(error.UnknownQuotedSource, one(.style_src, "'sha256-short'"));
+    // The padded length is not a second spelling of the unpadded one: 44 characters without `=` decode to 33 bytes (delta audit 2026-12-04).
+    const h256_44: [44]u8 = @splat('A');
+    const h512_88: [88]u8 = @splat('C');
+    try testing.expectError(error.UnknownQuotedSource, one(.style_src, "'sha256-" ++ &h256_44 ++ "'"));
+    try testing.expectError(error.UnknownQuotedSource, one(.style_src, "'sha512-" ++ &h512_88 ++ "'"));
+    // The correct forms stay accepted: unpadded (43 / 64 / 86 characters), padded (44 / 88), base64url characters.
+    const h512_86: [86]u8 = @splat('C');
+    const url256: [43]u8 = "ab-_AB09ab-_AB09ab-_AB09ab-_AB09ab-_AB09abc".*;
+    try one(.style_src, "'sha512-" ++ &h512_86 ++ "'");
+    try one(.style_src, "'sha512-" ++ &h512_86 ++ "=='");
+    try one(.style_src, "'sha256-" ++ &url256 ++ "'");
+    try one(.style_src, "'sha256-" ++ &url256 ++ "='");
+    try one(.style_src, "'sha384-" ++ &h384 ++ "'");
     try testing.expectError(error.UnknownQuotedSource, one(.style_src, "'sha384-" ++ h256 ++ "'"));
     // not a source list: the raw tokens stay free
     try one(.trusted_types, "'selff'");

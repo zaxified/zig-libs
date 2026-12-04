@@ -1283,6 +1283,20 @@ test "HSTS: value format for every flag combination" {
     try testing.expectEqualStrings("", off.hstsValue());
 }
 
+test "HSTS predicate: apply without a request never sets HSTS when hsts_if is configured (delta audit 2026-12-04)" {
+    const sh: SecurityHeaders = try .init(.{ .hsts_if = onlyTls });
+    var out_buf: [http_header_budget_bytes + 1024]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var body_buf: [256]u8 = undefined;
+    var chunk_buf: [64]u8 = undefined;
+    var rw: http.Server.ResponseWriter = .init(&out, &body_buf, &chunk_buf, .{});
+    try sh.apply(&rw);
+    try rw.end();
+    const got = out.buffered();
+    try expectNoHeader(got, "Strict-Transport-Security");
+    try expectHeaderLine(got, "X-Frame-Options: DENY");
+}
+
 test "HSTS predicate: onlyTls sends the header over TLS only (RFC 6797 section 7.2)" {
     const sh: SecurityHeaders = try .init(.{ .hsts_if = onlyTls });
     var r = router.Router.init(testing.allocator);

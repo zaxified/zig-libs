@@ -6,7 +6,7 @@
 
 **Scope:** parity — Go 1.26 `crypto/x509` key codecs + `encoding/pem`, RustCrypto `pkcs8`/`sec1`/`spki`, OpenSSL 3.5.5 (surveyed 2026-11-05; both gaps of the survey, encrypted PKCS#8 and PEM headers on encode, closed 2026-11-07)
 
-**Audit:** review 2026-11-05 · mutation 2026-12-02 (649/688, 39 eq) · src 5998007a4b714d2e
+**Audit:** review 2026-11-05 · mutation 2026-12-02 (649/688, 39 eq) · src 429d0144f8ef8025
 
 **Hardening:** fuzz 2026-11-05 (24,000,000 runs clean, KEYCODEC_FUZZ, ReleaseSafe, 8 jobs in 44 s; all 10 reach labels hit in the 2000 seeds of every test run; oracles: round trip of random parts, an independent big-integer scalar-range model, write/read fixpoint of every accepted mutated DER and PEM) · ct 2026-11-06 (ctgrind, ReleaseFast: der 2 / write 4 / pem 3 in-file, every one the public scalar-range verdict or a scan false on every base64 character) · panic 2026-11-05 (sweep of every pub entry point by the author + the independent review's panic pass: every `.?`/`unreachable`/assert guarded by an earlier check, DER and PEM arithmetic bounded incl. 32-bit; `pem.encodedLen` made saturating; random-mutation sweep over all 33 vectors in `tests.zig`)
 

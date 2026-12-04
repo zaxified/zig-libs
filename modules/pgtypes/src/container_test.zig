@@ -540,6 +540,19 @@ test "pgtypes mutants: record binary" {
         try testing.expectError(error.InvalidBinary, container.decodeRecordBinary(fa.allocator(), null, oid.record, null, b.bytes()));
     }
 
+    // One field announced, 7 bytes after the count (a field takes at least 8):
+    // refused before allocating (the bound is over the bytes after the count).
+    {
+        var b: B = .{ .a = a };
+        try b.put(i32, 1);
+        try b.put(u32, oid.int4);
+        try b.put(u8, 0);
+        try b.put(u8, 0);
+        try b.put(u8, 0);
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        try testing.expectError(error.InvalidBinary, container.decodeRecordBinary(fa.allocator(), null, oid.record, null, b.bytes()));
+    }
+
     // A field length below -1.
     {
         var b: B = .{ .a = a };

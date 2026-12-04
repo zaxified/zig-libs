@@ -1403,6 +1403,105 @@ test "Netscape cookies.txt: curl's lines load, anything the jar would refuse fro
     try testing.expectEqualStrings("good=value with space; domain=kept for the host; sec=only https", try header(&j, "https://example.org/", t0));
 }
 
+fn loadOne(j: *Jar, comptime fmt: []const u8, args: anytype) !usize {
+    const text = try std.fmt.allocPrint(testing.allocator, fmt, args);
+    defer testing.allocator.free(text);
+    return j.loadNetscapeAt(text, t0);
+}
+
+test "Netscape cookies.txt save: the first-stored order survives a replacement, a tab in a name or value leaves the cookie out (delta audit 2026-12-04)" {
+    var j = Jar.init(testing.allocator, undefined, .{});
+    defer j.deinit();
+    try j.setCookieAt(u("http://a.test/"), "a=1; Max-Age=1000", t0);
+    try j.setCookieAt(u("http://a.test/"), "b=2; Max-Age=1000", t0);
+    // A replacement is appended again but keeps the old creation time: `a` still comes first.
+    try j.setCookieAt(u("http://a.test/"), "a=3; Max-Age=1000", t0);
+    try j.setCookieAt(u("http://a.test/"), "t\tn=4; Max-Age=1000", t0);
+    try j.setCookieAt(u("http://a.test/"), "tv=5\t6; Max-Age=1000", t0);
+    try testing.expectEqual(@as(usize, 4), j.count());
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try j.saveNetscapeAt(&w, t0);
+    try testing.expectEqualStrings(Jar.netscape_header ++
+        "a.test\tFALSE\t/\tFALSE\t1800001000\ta\t3\n" ++
+        "a.test\tFALSE\t/\tFALSE\t1800001000\tb\t2\n", w.buffered());
+}
+
+test "Netscape cookies.txt load: every malformed or unsafe line is skipped, each by its own rule (delta audit 2026-12-04)" {
+    var j = Jar.init(testing.allocator, undefined, .{});
+    defer j.deinit();
+    const ok = "\tFALSE\t/\tFALSE\t1900000000\tx\tv";
+    // A commented-out cookie, eight fields, an empty domain / path / name.
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "#example.org" ++ ok, .{}));
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "example.org" ++ ok ++ "\textra", .{}));
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "" ++ ok, .{}));
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, ".\tFALSE\t/\tFALSE\t1900000000\tx\tv", .{}));
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "example.org\tFALSE\t\tFALSE\t1900000000\tx\tv", .{}));
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "example.org\tFALSE\t/\tFALSE\t1900000000\t\tv", .{}));
+    // A control byte in the name, the value, the domain, the path.
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "example.org\tFALSE\t/\tFALSE\t1900000000\ta\x01b\tv", .{}));
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "example.org\tFALSE\t/\tFALSE\t1900000000\tx\tv\x01", .{}));
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "ex\x01.org\tFALSE\t/\tFALSE\t1900000000\tx\tv", .{}));
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "example.org\tFALSE\t/\x01\tFALSE\t1900000000\tx\tv", .{}));
+    // `=` in the name, `;` in the value, a name or value with a blank at the edge.
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "example.org\tFALSE\t/\tFALSE\t1900000000\ta=b\tv", .{}));
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "example.org\tFALSE\t/\tFALSE\t1900000000\tx\tv;w", .{}));
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "example.org\tFALSE\t/\tFALSE\t1900000000\t a\tv", .{}));
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "example.org\tFALSE\t/\tFALSE\t1900000000\tx\tv ", .{}));
+    // Name and value over the 4096-byte cap together, though each is within it.
+    const big_name = try testing.allocator.alloc(u8, 3000);
+    defer testing.allocator.free(big_name);
+    @memset(big_name, 'n');
+    const big_value = try testing.allocator.alloc(u8, 1500);
+    defer testing.allocator.free(big_value);
+    @memset(big_value, 'v');
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "example.org\tFALSE\t/\tFALSE\t1900000000\t{s}\t{s}", .{ big_name, big_value }));
+    // A 300-byte host is too long for the jar's lowercase buffer (256): refused, though under the 1 KiB attribute cap.
+    const long_host = try testing.allocator.alloc(u8, 300);
+    defer testing.allocator.free(long_host);
+    @memset(long_host, 'h');
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "{s}.org\tFALSE\t/\tFALSE\t1900000000\tx\tv", .{long_host}));
+    // The jar's own cookie rules: a domain with a trailing dot, `__Secure-` without Secure.
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, ".example.org.\tTRUE\t/\tFALSE\t1900000000\tx\tv", .{}));
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "example.org\tFALSE\t/\tFALSE\t1900000000\t__Secure-x\tv", .{}));
+    try testing.expectEqual(@as(usize, 0), j.count());
+    // A plain http line may not replace or shadow a Secure cookie of the same name.
+    try testing.expectEqual(@as(usize, 1), try loadOne(&j, "example.org\tFALSE\t/\tTRUE\t1900000000\tdup\tsecure", .{}));
+    try testing.expectEqual(@as(usize, 0), try loadOne(&j, "example.org\tFALSE\t/\tFALSE\t1900000000\tdup\tplain", .{}));
+    try testing.expectEqualStrings("dup=secure", try header(&j, "https://example.org/", t0));
+}
+
+test "Netscape cookies.txt load: TRUE and FALSE are read without regard to case (delta audit 2026-12-04)" {
+    var list = try PublicSuffixList.parse(testing.allocator, "");
+    defer list.deinit();
+    var j = Jar.init(testing.allocator, undefined, .{ .psl = &list });
+    defer j.deinit();
+    try testing.expectEqual(@as(usize, 1), try loadOne(&j, ".example.org\ttrue\t/\ttrue\t1900000000\tx\tv", .{}));
+    // Secure: not over http; domain cookie: reaches the sibling host.
+    try testing.expectEqualStrings("", try header(&j, "http://www.example.org/", t0));
+    try testing.expectEqualStrings("x=v", try header(&j, "https://www.example.org/", t0));
+}
+
+test "writeCookiesAt: a header of exactly 2048 and 2049 bytes, around the stack buffer (delta audit 2026-12-04)" {
+    var j = Jar.init(testing.allocator, undefined, .{});
+    defer j.deinit();
+    const v: [2047]u8 = @splat('v');
+    try j.setCookieAt(u("http://a.test/"), "a=" ++ &v, t0);
+    // 2049 bytes is the first that needs the heap copy; the writer must still run without the lock.
+    var p = LockProbe.init(&j);
+    try testing.expect(try j.writeCookiesAt(u("http://a.test/"), t0, &p.w, ""));
+    try testing.expectEqual(@as(usize, 2049), p.bytes);
+    var out: [4096]u8 = undefined;
+    for ([_]usize{ 2047, 2046 }) |vlen| {
+        var w: std.Io.Writer = .fixed(&out);
+        try testing.expect(try j.writeCookiesAt(u("http://a.test/"), t0, &w, ""));
+        try testing.expectEqual(vlen + 2, w.buffered().len);
+        // Shorten by one for the second round: replace the cookie.
+        var field: [2100]u8 = undefined;
+        try j.setCookieAt(u("http://a.test/"), try std.fmt.bufPrint(&field, "a={s}", .{v[0 .. vlen - 1]}), t0);
+    }
+}
+
 test "writeCookiesAt: the prefix, and nothing at all when no cookie applies" {
     var j = Jar.init(testing.allocator, undefined, .{});
     defer j.deinit();

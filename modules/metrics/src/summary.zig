@@ -427,6 +427,26 @@ test "compress: a two-sample list merges when the invariant allows it" {
     try testing.expectEqual(@as(f64, 2), st.l.items[0].width);
 }
 
+test "flush: a failing merge counts only this batch's unmerged values as lost (delta audit 2026-12-04)" {
+    const a = testing.allocator;
+    var st: Stream = .{};
+    defer st.deinit(a);
+    try st.b.ensureTotalCapacityPrecise(a, stream_buf_cap);
+    const targets = [_]Objective{.{ .quantile = 0.5, .epsilon = 0.01 }};
+    // A first batch of one value merges: n = 1 before the failing batch.
+    try st.insert(a, &targets, 0.5);
+    try st.flush(a, &targets);
+    try testing.expectEqual(@as(f64, 1), st.n);
+    // A second batch whose list growth is refused: some values merge, the rest are lost; none are counted twice.
+    var fa = testing.FailingAllocator.init(a, .{ .resize_fail_index = 0, .fail_index = 3 });
+    const batch = 100;
+    for (0..batch) |i| try st.insert(fa.allocator(), &targets, @floatFromInt(i + 1));
+    try testing.expectError(error.OutOfMemory, st.flush(fa.allocator(), &targets));
+    const merged: usize = @intFromFloat(st.n - 1);
+    try testing.expect(merged < batch);
+    try testing.expectEqual(@as(u64, batch - merged), st.lost);
+}
+
 test "a flush that fails part-way drops exactly the values it did not merge" {
     // Resizes and remaps are refused, so the list grows by fresh allocations only: whether a buffer grows in
     // place depends on the heap's layout (it differs per optimize mode), and would move the failing allocation.

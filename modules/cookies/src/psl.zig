@@ -254,3 +254,14 @@ test "toAscii: DEL is an ASCII byte (lowercased in place), not a reason for an x
     defer arena.deinit();
     try testing.expectEqualStrings("a\x7fb.c", try toAscii(arena.allocator(), "A\x7fB.c"));
 }
+
+test "toAscii: an allocation failure is OutOfMemory, never Unencodable (delta audit 2026-12-04)" {
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        var arena = std.heap.ArenaAllocator.init(fa.allocator());
+        defer arena.deinit();
+        if (toAscii(arena.allocator(), "公司.cn")) |_| break else |err| try testing.expectEqual(error.OutOfMemory, err);
+    }
+    try testing.expect(i > 0);
+}
