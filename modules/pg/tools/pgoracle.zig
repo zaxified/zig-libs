@@ -36,6 +36,11 @@
 //!                                 `\t<keyword hex>=<value hex, or ~ for NULL>` per pair
 //!     pgoracle connect <file>     for each hex-encoded connection string: PQconnectdb's
 //!                                 outcome, `OK\t<PQsslInUse>` or `ERR\t<hex error message>`
+//!     pgoracle gssconnect <file>  as `connect`, `OK\t<PQsslInUse>\t<PQgssEncInUse>` (the Kerberos
+//!                                 step; the caller sets KRB5_CONFIG and KRB5CCNAME)
+//!     pgoracle framing <scenario> a stand-in server (`framing_fake.zig`) in this process and PQconnectdb
+//!                                 + PQexec("SELECT 1") against it: `connect OK|ERR\t<hex message>`,
+//!                                 then `query <PQresStatus>\t<hex message>` when connected
 //!     pgoracle target <file>      for each hex-encoded connection string: `OK\t<PQport>`
 //!                                 (the host it settled on) or `ERR`
 //!     pgoracle exec <file>        a query script (`query_script.zig`) through libpq, one
@@ -62,6 +67,7 @@ const std = @import("std");
 const script = @import("query_script.zig");
 const corpus = @import("enc_corpus.zig");
 const oauth_fake = @import("oauth_fake.zig");
+const framing_fake = @import("framing_fake.zig");
 
 const default_libpq = "/usr/lib/x86_64-linux-gnu/libpq.so.5";
 
@@ -281,6 +287,33 @@ pub fn main(init: std.process.Init) !u8 {
                     try out.print("ERR\t{x}\n", .{msg});
                 }
             }
+        } else if (std.mem.eql(u8, cmd, "gssconnect")) {
+            // As `connect`, with PQgssEncInUse too: `OK\t<ssl>\t<gssenc>`.
+            const path = args.next() orelse return usage();
+            const Conn = opaque {};
+            const connectdb = lib.lookup(*const fn ([*:0]const u8) callconv(.c) ?*Conn, "PQconnectdb") orelse return missing("PQconnectdb");
+            const status = lib.lookup(*const fn (?*Conn) callconv(.c) c_int, "PQstatus") orelse return missing("PQstatus");
+            const errmsg = lib.lookup(*const fn (?*Conn) callconv(.c) ?[*:0]const u8, "PQerrorMessage") orelse return missing("PQerrorMessage");
+            const finish = lib.lookup(*const fn (?*Conn) callconv(.c) void, "PQfinish") orelse return missing("PQfinish");
+            const ssl_in_use = lib.lookup(*const fn (?*Conn) callconv(.c) c_int, "PQsslInUse") orelse return missing("PQsslInUse");
+            const gss_in_use = lib.lookup(*const fn (?*Conn) callconv(.c) c_int, "PQgssEncInUse") orelse return missing("PQgssEncInUse");
+            const data = try std.Io.Dir.cwd().readFileAlloc(io, path, init.gpa, .limited(64 << 20));
+            defer init.gpa.free(data);
+            const body = if (std.mem.endsWith(u8, data, "\n")) data[0 .. data.len - 1] else data;
+            var lines = std.mem.splitScalar(u8, body, '\n');
+            while (lines.next()) |hex| {
+                const raw = try init.gpa.allocSentinel(u8, hex.len / 2, 0);
+                defer init.gpa.free(raw);
+                _ = try std.fmt.hexToBytes(raw, hex);
+                const conn = connectdb(raw.ptr);
+                defer finish(conn);
+                if (status(conn) == 0) {
+                    try out.print("OK\t{d}\t{d}\n", .{ ssl_in_use(conn), gss_in_use(conn) });
+                } else {
+                    const msg = if (errmsg(conn)) |m| std.mem.span(m) else "";
+                    try out.print("ERR\t{x}\n", .{msg});
+                }
+            }
         } else if (std.mem.eql(u8, cmd, "target")) {
             const path = args.next() orelse return usage();
             const Conn = opaque {};
@@ -312,6 +345,28 @@ pub fn main(init: std.process.Init) !u8 {
             const scenario = std.meta.stringToEnum(oauth_fake.Scenario, args.next() orelse return usage()) orelse return usage();
             const extra = args.next() orelse "";
             try oauthRun(io, init.gpa, &lib, scenario, extra, out);
+        } else if (std.mem.eql(u8, cmd, "framing")) {
+            const scenario = std.meta.stringToEnum(framing_fake.Scenario, args.next() orelse return usage()) orelse return usage();
+            try framingRun(io, init.gpa, &lib, scenario, out);
+        } else if (std.mem.eql(u8, cmd, "longtypes")) {
+            // Which message types libpq lets be longer than 30000 bytes: the tags
+            // for which a 40000-byte message is not "lost synchronization".
+            const l = try Lq.load(&lib);
+            var tag: u8 = 0x21;
+            while (tag < 0x7f) : (tag += 1) {
+                var server: framing_fake.Server = undefined;
+                try server.start(io, init.gpa, .probe_query);
+                server.probe_tag = tag;
+                const ci = try std.fmt.allocPrintSentinel(init.gpa, "host=127.0.0.1 port={d} user=u dbname=d sslmode=disable gssencmode=disable max_protocol_version=3.0 connect_timeout=10", .{server.port()}, 0);
+                defer init.gpa.free(ci);
+                const conn = l.connectdb(ci.ptr);
+                const res = l.exec(conn, "SELECT 1");
+                const msg = std.mem.span(l.resultErrorMessage(res));
+                if (std.mem.indexOf(u8, msg, "lost synchronization") == null) try out.print("{c}\n", .{tag});
+                l.clear(res);
+                l.finish(conn);
+                server.finish();
+            }
         } else if (std.mem.eql(u8, cmd, "exec")) {
             const path = args.next() orelse return usage();
             try execScript(io, init.gpa, &lib, path, out);
@@ -1129,6 +1184,25 @@ const OAuthHook = struct {
         return 1;
     }
 };
+
+fn framingRun(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, scenario: framing_fake.Scenario, out: *std.Io.Writer) !void {
+    const l = try Lq.load(lib);
+    var server: framing_fake.Server = undefined;
+    try server.start(io, gpa, scenario);
+    const ci = try std.fmt.allocPrintSentinel(gpa, "host=127.0.0.1 port={d} user=u dbname=d sslmode=disable gssencmode=disable max_protocol_version=3.0 connect_timeout=10", .{server.port()}, 0);
+    defer gpa.free(ci);
+    const conn = l.connectdb(ci.ptr);
+    if (l.status(conn) != 0) {
+        try out.print("connect ERR\t{x}\n", .{if (l.errmsg(conn)) |m| std.mem.span(m) else ""});
+    } else {
+        try out.writeAll("connect OK\n");
+        const res = l.exec(conn, "SELECT 1");
+        try out.print("query {s}\t{x}\n", .{ std.mem.span(l.resStatus(l.resultStatus(res))), if (l.errmsg(conn)) |m| std.mem.span(m) else "" });
+        l.clear(res);
+    }
+    l.finish(conn);
+    server.finish();
+}
 
 fn oauthRun(io: std.Io, gpa: std.mem.Allocator, lib: *std.DynLib, scenario: oauth_fake.Scenario, extra: []const u8, out: *std.Io.Writer) !void {
     const l = try Lq.load(lib);

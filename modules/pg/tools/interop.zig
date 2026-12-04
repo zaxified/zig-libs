@@ -65,6 +65,7 @@ const pg = @import("pg");
 const script = @import("query_script.zig");
 const enc = @import("enc_corpus.zig");
 const oauth_fake = @import("oauth_fake.zig");
+const framing_fake = @import("framing_fake.zig");
 const unitext = @import("unitext");
 
 const image = "docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e";
@@ -127,11 +128,14 @@ pub fn main(init: std.process.Init) !u8 {
     var only_encodings = false;
     var only_api = false;
     var only_query = false;
+    var only_gss = false;
+    var only_peer = false;
+    var only_framing = false;
     var args = init.minimal.args.iterate();
     _ = args.next();
     while (args.next()) |a| {
-        if (std.mem.eql(u8, a, "--capture")) capture = true else if (std.mem.eql(u8, a, "--only=encodings")) only_encodings = true else if (std.mem.eql(u8, a, "--only=api")) only_api = true else if (std.mem.eql(u8, a, "--only=query")) only_query = true else {
-            std.debug.print("interop-pg: unknown argument {s} (--capture, --only=encodings, --only=api, --only=query)\n", .{a});
+        if (std.mem.eql(u8, a, "--capture")) capture = true else if (std.mem.eql(u8, a, "--only=encodings")) only_encodings = true else if (std.mem.eql(u8, a, "--only=api")) only_api = true else if (std.mem.eql(u8, a, "--only=query")) only_query = true else if (std.mem.eql(u8, a, "--only=gss")) only_gss = true else if (std.mem.eql(u8, a, "--only=peer")) only_peer = true else if (std.mem.eql(u8, a, "--only=framing")) only_framing = true else {
+            std.debug.print("interop-pg: unknown argument {s} (--capture, --only=encodings, --only=api, --only=query, --only=gss, --only=peer, --only=framing)\n", .{a});
             return 2;
         }
     }
@@ -172,6 +176,37 @@ pub fn main(init: std.process.Init) !u8 {
     if (lib_version != pinned) {
         std.debug.print("FAIL: the image's libpq is {d}, the module pins {s} ({d}) — bump one of them\n", .{ lib_version, pg.libpq_version, pinned });
         return 1;
+    }
+    if (only_gss or only_peer or only_framing) {
+        var bad_steps: usize = 0;
+        if (only_gss) {
+            std.debug.print("interop-pg: step Kerberos / GSS (KDC, pg_hba gss lines, gssencmode)\n", .{});
+            var recorded: std.Io.Writer.Allocating = .init(gpa);
+            defer recorded.deinit();
+            const n, const mismatches = try gssMatrix(gpa, io, env, mount, &recorded.writer);
+            std.debug.print("interop-pg: Kerberos / GSS: {d} outcomes, {d} differ\n", .{ n, mismatches });
+            if (mismatches != 0) bad_steps += 1;
+            if (!try verdictFile(gpa, io, gss_verdicts, recorded.written(), capture)) bad_steps += 1;
+        }
+        if (only_framing) {
+            std.debug.print("interop-pg: step framing (a stand-in server: lengths, pieces, unknown types)\n", .{});
+            var recorded: std.Io.Writer.Allocating = .init(gpa);
+            defer recorded.deinit();
+            const n, const mismatches = try framingMatrix(gpa, io, env, mount, &recorded.writer);
+            std.debug.print("interop-pg: framing: {d} outcomes, {d} differ\n", .{ n, mismatches });
+            if (mismatches != 0) bad_steps += 1;
+            if (!try verdictFile(gpa, io, framing_verdicts, recorded.written(), capture)) bad_steps += 1;
+        }
+        if (only_peer) {
+            std.debug.print("interop-pg: step requirepeer (Unix socket, one user ID, three passwd files)\n", .{});
+            var recorded: std.Io.Writer.Allocating = .init(gpa);
+            defer recorded.deinit();
+            const n, const mismatches = try peerMatrix(gpa, io, env, mount, &recorded.writer);
+            std.debug.print("interop-pg: requirepeer: {d} outcomes, {d} differ\n", .{ n, mismatches });
+            if (mismatches != 0) bad_steps += 1;
+            if (!try verdictFile(gpa, io, peer_verdicts, recorded.written(), capture)) bad_steps += 1;
+        }
+        return if (bad_steps == 0) 0 else 1;
     }
     if (only_query) {
         var recorded: std.Io.Writer.Allocating = .init(gpa);
@@ -398,6 +433,36 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("interop-pg: target_session_attrs: {d} outcomes, {d} differ\n", .{ n, mismatches });
     }
 
+    std.debug.print("interop-pg: step Kerberos / GSS (KDC, pg_hba gss lines, gssencmode)\n", .{});
+    {
+        var recorded: std.Io.Writer.Allocating = .init(gpa);
+        defer recorded.deinit();
+        const n, const mismatches = try gssMatrix(gpa, io, env, mount, &recorded.writer);
+        std.debug.print("interop-pg: Kerberos / GSS: {d} outcomes, {d} differ\n", .{ n, mismatches });
+        if (mismatches != 0) bad += 1;
+        if (!try verdictFile(gpa, io, gss_verdicts, recorded.written(), capture)) bad += 1;
+    }
+
+    std.debug.print("interop-pg: step requirepeer (Unix socket, one user ID, several passwd files)\n", .{});
+    {
+        var recorded: std.Io.Writer.Allocating = .init(gpa);
+        defer recorded.deinit();
+        const n, const mismatches = try peerMatrix(gpa, io, env, mount, &recorded.writer);
+        std.debug.print("interop-pg: requirepeer: {d} outcomes, {d} differ\n", .{ n, mismatches });
+        if (mismatches != 0) bad += 1;
+        if (!try verdictFile(gpa, io, peer_verdicts, recorded.written(), capture)) bad += 1;
+    }
+
+    std.debug.print("interop-pg: step framing (a stand-in server: lengths, pieces, unknown types)\n", .{});
+    {
+        var recorded: std.Io.Writer.Allocating = .init(gpa);
+        defer recorded.deinit();
+        const n, const mismatches = try framingMatrix(gpa, io, env, mount, &recorded.writer);
+        std.debug.print("interop-pg: framing: {d} outcomes, {d} differ\n", .{ n, mismatches });
+        if (mismatches != 0) bad += 1;
+        if (!try verdictFile(gpa, io, framing_verdicts, recorded.written(), capture)) bad += 1;
+    }
+
     std.debug.print("interop-pg: step encodings and escaping\n", .{});
     if (!try encodingStep(gpa, io, env, mount, capture)) bad += 1;
 
@@ -471,6 +536,25 @@ pub fn main(init: std.process.Init) !u8 {
     if (bad != 0) return 1;
     std.debug.print("interop-pg: OK — libpq {d}, {d} connection options, {d} exports; {d} server sessions, {d} messages decoded\n", .{ lib_version, countLines(defaults_out), countLines(exports_out), sessions.len, session_messages });
     return 0;
+}
+
+/// A recorded verdict file against the live one (`capture` rewrites it): true when they agree.
+fn verdictFile(gpa: std.mem.Allocator, io: std.Io, path: []const u8, live: []const u8, capture: bool) !bool {
+    if (capture) {
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = live });
+        std.debug.print("interop-pg: wrote {s}\n", .{path});
+        return true;
+    }
+    const committed = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 << 20)) catch |e| {
+        std.debug.print("FAIL: {s}: {s} (run with --capture)\n", .{ path, @errorName(e) });
+        return false;
+    };
+    defer gpa.free(committed);
+    if (!std.mem.eql(u8, committed, live)) {
+        std.debug.print("FAIL: {s} differs from libpq's live outcomes — run with --capture and review\n", .{path});
+        return false;
+    }
+    return true;
 }
 
 /// `pg.libpq_version` ("19.0") as libpq's PQlibVersion number (190000).
@@ -1487,18 +1571,23 @@ fn adminQuery(gpa: std.mem.Allocator, io: std.Io, port: u16, sql: []const u8) ![
 /// authentication on 127.0.0.1. The key must belong to the server's user, so
 /// the certificates are copied in before the image's entrypoint runs.
 /// Returns the port and the container id (allocated in `a`).
-fn startTlsServer(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, certs_abs: []const u8) !struct { u16, []const u8 } {
+/// With `krb_abs` (the Kerberos step's directory: `krb5.conf`, `postgres.keytab`) the server
+/// also has `krb_server_keyfile`, so `gss` lines in pg_hba work.
+fn startTlsServer(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, certs_abs: []const u8, krb_abs: ?[]const u8) !struct { u16, []const u8 } {
     const port = try Server.freePort(io);
     // The certificate files are fixed paths: a -c setting outranks ALTER SYSTEM,
     // so a leaf is swapped by copying it over current.* and reloading.
+    const krb_prep = if (krb_abs != null) "mkdir -p /tmp/krb && cp /krb/postgres.keytab /krb/krb5.conf /tmp/krb/ && chown -R postgres:postgres /tmp/krb && " else "";
+    const krb_opt = if (krb_abs != null) " -c krb_server_keyfile=/tmp/krb/postgres.keytab" else "";
     const start = try std.fmt.allocPrint(a, "mkdir -p /tmp/certs && cp -r /certs/* /tmp/certs/ && cp /tmp/certs/server.pem /tmp/certs/current.pem && " ++
-        "cp /tmp/certs/server.key /tmp/certs/current.key && chown -R postgres:postgres /tmp/certs && chmod 600 /tmp/certs/*.key && " ++
+        "cp /tmp/certs/server.key /tmp/certs/current.key && chown -R postgres:postgres /tmp/certs && chmod 600 /tmp/certs/*.key && {s}" ++
         "exec docker-entrypoint.sh postgres -c ssl_cert_file=/tmp/certs/current.pem -c ssl_key_file=/tmp/certs/current.key " ++
-        "-c listen_addresses=127.0.0.1 -c port={d}", .{port});
-    const raw_id = try run(a, io, env, &.{
-        "podman", "run",                                                    "-d",           "--rm", "--network", "host", "-e",  "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_PASSWORD=unused",
-        "-v",     try std.fmt.allocPrint(a, "{s}:/certs:ro", .{certs_abs}), "--entrypoint", "sh",   image,       "-c",   start,
-    });
+        "-c listen_addresses=127.0.0.1 -c port={d}{s}", .{ krb_prep, port, krb_opt });
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, &.{ "podman", "run", "-d", "--rm", "--network", "host", "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_PASSWORD=unused" });
+    if (krb_abs) |k| try argv.appendSlice(a, &.{ "-e", "KRB5_CONFIG=/tmp/krb/krb5.conf", "-v", try std.fmt.allocPrint(a, "{s}:/krb:ro", .{k}) });
+    try argv.appendSlice(a, &.{ "-v", try std.fmt.allocPrint(a, "{s}:/certs:ro", .{certs_abs}), "--entrypoint", "sh", image, "-c", start });
+    const raw_id = try run(a, io, env, argv.items);
     const id = std.mem.trim(u8, raw_id, " \n");
     errdefer Server.kill(a, io, env, id);
     for (0..300) |_| {
@@ -1620,6 +1709,8 @@ const tls_extra = [_][]const u8{
 const HostEnv = struct {
     home: []const u8,
     io: std.Io,
+    /// Read for `/etc/passwd` instead (the `requirepeer` step names the peer's user with it).
+    passwd_path: ?[]const u8 = null,
 
     fn environment(h: *const HostEnv) pg.config.Environment {
         return .{ .ctx = @constCast(h), .getenvFn = getenv, .readFileFn = readFile, .statFn = stat, .listDirFn = listDir, .appendFileFn = appendFile, .os_user = "postgres", .os_home = h.home };
@@ -1655,7 +1746,8 @@ const HostEnv = struct {
     }
     fn readFile(ctx: ?*anyopaque, gpa: std.mem.Allocator, path: []const u8) pg.config.ReadFileError!?[]u8 {
         const h: *const HostEnv = @ptrCast(@alignCast(ctx.?));
-        return std.Io.Dir.cwd().readFileAlloc(h.io, path, gpa, .limited(1 << 20)) catch |e| switch (e) {
+        const real = if (h.passwd_path != null and std.mem.eql(u8, path, "/etc/passwd")) h.passwd_path.? else path;
+        return std.Io.Dir.cwd().readFileAlloc(h.io, real, gpa, .limited(1 << 20)) catch |e| switch (e) {
             error.FileNotFound => null,
             error.OutOfMemory => error.OutOfMemory,
             else => error.ReadFailed,
@@ -1723,7 +1815,7 @@ fn tlsMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ
     try prepareKeys(a, io, tls_fixtures, keys_rel);
     const keys_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, keys_rel, a);
 
-    const port, const id = try startTlsServer(a, io, env, certs_abs);
+    const port, const id = try startTlsServer(a, io, env, certs_abs, null);
     defer Server.kill(gpa, io, env, id);
     const hba_file = try adminQuery(a, io, port, "SHOW hba_file");
 
@@ -1864,7 +1956,7 @@ fn hostNameDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.proc
     try std.Io.Dir.cwd().createDirPath(io, work);
     const work_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, work, a);
 
-    const port, const id = try startTlsServer(a, io, env, certs_abs);
+    const port, const id = try startTlsServer(a, io, env, certs_abs, null);
     defer Server.kill(gpa, io, env, id);
 
     var n: usize = 0;
@@ -4231,4 +4323,680 @@ fn oauthDifferential(gpa: std.mem.Allocator, io: std.Io, env: *const std.process
     }
     std.debug.print("interop-pg: OAuth exchanges against libpq: {d} cases, {d} differ\n", .{ n, bad });
     return .{ n, bad };
+}
+
+// ── Kerberos / GSS, live ───────────────────────────────────────────────────
+//
+// A KDC (MIT krb5, Debian's package, in its own container: realm PG.TEST), the
+// image's PostgreSQL with a keytab for `postgres/db.example.com`, libpq of the image
+// with a ticket cache, and this module with the same cache through
+// `tools/gssprov.zig`, a `pg.gss.Provider` over the host's real
+// `libgssapi_krb5` (the tool only; the module has no Kerberos). The credentials
+// are tickets `kinit` obtained in the KDC container for two users, `alice` and
+// `bob`, and a third scenario with none.
+
+const kdc_image = "localhost/zig-libs-pg-krb5-kdc:20261027";
+const kdc_containerfile = "modules/pg/tools/krb5-kdc.Containerfile";
+const kdc_containerdir = "modules/pg/tools";
+/// The KDC image's `krb5-kdc` package: an image from another snapshot is refused.
+const kdc_package = "1.21.3-5";
+const gssprov_src = "modules/pg/tools/gssprov.zig";
+const gssprov_bin = work_dir ++ "/gssprov";
+const gss_verdicts = "modules/pg/src/testdata/gss_libpq.txt";
+
+const krb5_conf_tmpl =
+    \\[libdefaults]
+    \\ default_realm = PG.TEST
+    \\ dns_lookup_kdc = false
+    \\ dns_lookup_realm = false
+    \\ dns_canonicalize_hostname = false
+    \\ rdns = false
+    \\ udp_preference_limit = 1
+    \\ ticket_lifetime = 1d
+    \\[domain_realm]
+    \\ .example.com = PG.TEST
+    \\ db.example.com = PG.TEST
+    \\[realms]
+    \\ PG.TEST = {{
+    \\  kdc = 127.0.0.1:{d}
+    \\ }}
+    \\
+;
+const kdc_conf_tmpl =
+    \\[kdcdefaults]
+    \\ kdc_listen = 127.0.0.1:{d}
+    \\ kdc_tcp_listen = 127.0.0.1:{d}
+    \\[realms]
+    \\ PG.TEST = {{
+    \\  database_name = /tmp/kdb/principal
+    \\  key_stash_file = /tmp/kdb/.k5
+    \\  acl_file = /tmp/kdb/kadm5.acl
+    \\  max_life = 1d
+    \\ }}
+    \\
+;
+/// Runs in the KDC container: the database, the service principal (its
+/// keytab goes to PostgreSQL), two users with tickets, then the KDC.
+const kdc_setup_sh =
+    \\set -e
+    \\mkdir -p /tmp/kdb
+    \\export KRB5_CONFIG=/out/krb5.conf KRB5_KDC_PROFILE=/out/kdc.conf
+    \\kdb5_util create -r PG.TEST -s -P masterpw >/dev/null
+    \\kadmin.local -q "addprinc -randkey postgres/db.example.com" >/dev/null
+    \\kadmin.local -q "ktadd -k /out/postgres.keytab postgres/db.example.com" >/dev/null
+    \\for u in alice bob; do kadmin.local -q "addprinc -pw ${u}pw $u" >/dev/null; done
+    \\krb5kdc -n &
+    \\sleep 1
+    \\for u in alice bob; do echo ${u}pw | KRB5CCNAME=FILE:/out/cc_$u kinit $u >/dev/null; done
+    \\touch /out/ready
+    \\exec sleep 3600
+    \\
+;
+
+/// The tools the step needs, built once: `gssprov` for glibc, like `pgoracle`.
+fn buildGssprov(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !void {
+    try std.Io.Dir.cwd().createDirPath(io, work_dir);
+    const zig = env.get("ZIG") orelse "zig";
+    gpa.free(try run(gpa, io, env, &.{
+        zig,                          "build-exe",   gssprov_src,  "-lc", "-target", "native-linux-gnu.2.36", "-OReleaseSafe",
+        "-femit-bin=" ++ gssprov_bin, "--cache-dir", ".zig-cache",
+    }));
+}
+
+fn ensureKdcImage(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !void {
+    if (run(gpa, io, env, &.{ "podman", "image", "exists", kdc_image })) |o| gpa.free(o) else |_| {
+        std.debug.print("interop-pg: building {s}\n", .{kdc_image});
+        gpa.free(try run(gpa, io, env, &.{ "podman", "build", "-q", "-t", kdc_image, "-f", kdc_containerfile, kdc_containerdir }));
+    }
+    const v = try run(gpa, io, env, &.{ "podman", "run", "--rm", "--network", "none", kdc_image, "dpkg-query", "-W", "-f", "${Package} ${Version}\n", "krb5-kdc" });
+    defer gpa.free(v);
+    if (std.mem.find(u8, v, "krb5-kdc " ++ kdc_package) == null) {
+        std.debug.print("interop-pg: the KDC image is not krb5-kdc {s}: {s}\n", .{ kdc_package, v });
+        return error.WrongKdcImage;
+    }
+}
+
+/// The KDC container: returns its id (allocated in `a`) and the absolute
+/// directory with `krb5.conf`, `postgres.keytab` and the ticket caches.
+fn startKdc(a: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !struct { []const u8, []const u8 } {
+    const dir = work_dir ++ "/gss/krb";
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    for ([_][]const u8{ "ready", "postgres.keytab", "cc_alice", "cc_bob" }) |f| std.Io.Dir.cwd().deleteFile(io, try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, f })) catch {};
+    const port = try Server.freePort(io);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/krb5.conf", .data = try std.fmt.allocPrint(a, krb5_conf_tmpl, .{port}) });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/kdc.conf", .data = try std.fmt.allocPrint(a, kdc_conf_tmpl, .{ port, port }) });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dir ++ "/setup.sh", .data = kdc_setup_sh });
+    const abs = try std.Io.Dir.cwd().realPathFileAlloc(io, dir, a);
+    const raw = try run(a, io, env, &.{
+        "podman", "run",                                         "-d",           "--rm", "--network", "host",          "--security-opt", "label=disable",
+        "-v",     try std.fmt.allocPrint(a, "{s}:/out", .{abs}), "--entrypoint", "sh",   kdc_image,   "/out/setup.sh",
+    });
+    const id = std.mem.trim(u8, raw, " \n");
+    errdefer Server.kill(a, io, env, id);
+    for (0..300) |_| {
+        if (std.Io.Dir.cwd().access(io, dir ++ "/ready", .{})) |_| return .{ id, abs } else |_| {}
+        try io.sleep(.fromMilliseconds(200), .awake);
+    }
+    return error.KdcNotReady;
+}
+
+/// The real GSS-API of this host, behind a `gssprov` process whose
+/// environment names one ticket cache.
+const GssHelper = struct {
+    child: std.process.Child,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    wbuf: [1 << 16]u8 = undefined,
+    rbuf: [1 << 20]u8 = undefined,
+    w: std.Io.File.Writer = undefined,
+    r: std.Io.File.Reader = undefined,
+    /// The mechanism's text of the last failure (for a failed case's report).
+    err_buf: [512]u8 = undefined,
+    err_len: usize = 0,
+
+    fn noteError(h: *GssHelper, ans: []const u8) void {
+        h.err_len = 0;
+        if (!std.mem.startsWith(u8, ans, "ERR ")) return h.noteText(ans);
+        const hex = ans[4..];
+        const n = @min(hex.len / 2, h.err_buf.len);
+        _ = std.fmt.hexToBytes(h.err_buf[0..n], hex[0 .. n * 2]) catch return;
+        h.err_len = n;
+    }
+
+    fn noteText(h: *GssHelper, text: []const u8) void {
+        h.err_len = @min(text.len, h.err_buf.len);
+        @memcpy(h.err_buf[0..h.err_len], text[0..h.err_len]);
+    }
+
+    fn spawn(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, krb5_conf: []const u8, ccname: []const u8) !*GssHelper {
+        var m = try env.clone(gpa);
+        defer m.deinit();
+        try m.put("KRB5_CONFIG", krb5_conf);
+        try m.put("KRB5CCNAME", ccname);
+        const h = try gpa.create(GssHelper);
+        errdefer gpa.destroy(h);
+        h.* = .{
+            .child = try std.process.spawn(io, .{ .argv = &.{gssprov_bin}, .stdin = .pipe, .stdout = .pipe, .stderr = .inherit, .environ_map = &m }),
+            .gpa = gpa,
+            .io = io,
+        };
+        h.w = h.child.stdin.?.writer(io, &h.wbuf);
+        h.r = h.child.stdout.?.reader(io, &h.rbuf);
+        return h;
+    }
+
+    fn stop(h: *GssHelper) void {
+        h.w.interface.writeAll("quit\n") catch {};
+        h.w.interface.flush() catch {};
+        _ = h.child.wait(h.io) catch {};
+        h.gpa.destroy(h);
+    }
+
+    /// One request line, one answer line (valid until the next call).
+    fn call(h: *GssHelper, comptime fmt: []const u8, args: anytype) ![]const u8 {
+        h.w.interface.print(fmt ++ "\n", args) catch |e| {
+            h.noteText(@errorName(e));
+            return e;
+        };
+        h.w.interface.flush() catch |e| {
+            h.noteText(@errorName(e));
+            return e;
+        };
+        return (h.r.interface.takeDelimiter('\n') catch |e| {
+            h.noteText(@errorName(e));
+            return e;
+        }) orelse {
+            h.noteText("helper closed");
+            return error.HelperClosed;
+        };
+    }
+
+    fn fail(h: *GssHelper, ans: []const u8) error{GssFailed} {
+        h.noteError(ans);
+        return error.GssFailed;
+    }
+
+    fn provider(h: *GssHelper) pg.gss.Provider {
+        return .{ .ctx = h, .has_credentials = hasCredentials, .start = start };
+    }
+
+    fn hasCredentials(ctx: ?*anyopaque) bool {
+        const h: *GssHelper = @ptrCast(@alignCast(ctx.?));
+        const ans = h.call("cred", .{}) catch return false;
+        return std.mem.eql(u8, ans, "OK 1");
+    }
+
+    fn start(ctx: ?*anyopaque, gpa: std.mem.Allocator, target: pg.gss.Target) pg.gss.Error!pg.gss.Context {
+        const h: *GssHelper = @ptrCast(@alignCast(ctx.?));
+        const ans = h.call("start {d} {d} {x}", .{ @intFromBool(target.delegate), @intFromBool(target.encryption), target.service_host }) catch return error.GssFailed;
+        if (!std.mem.startsWith(u8, ans, "OK ")) return h.fail(ans);
+        const id = std.fmt.parseInt(usize, ans[3..], 10) catch return error.GssFailed;
+        const c = try gpa.create(HelperContext);
+        c.* = .{ .h = h, .id = id, .gpa = gpa };
+        return .{ .ptr = c, .vtable = &helper_vtable };
+    }
+};
+
+const HelperContext = struct { h: *GssHelper, id: usize, gpa: std.mem.Allocator };
+
+const helper_vtable: pg.gss.Context.VTable = .{ .step = hcStep, .wrap = hcWrap, .unwrap = hcUnwrap, .max_plain = hcMax, .deinit = hcDeinit };
+
+fn hcOf(p: *anyopaque) *HelperContext {
+    return @ptrCast(@alignCast(p));
+}
+
+/// `-` is the empty token on the wire.
+fn hexOrDash(gpa: std.mem.Allocator, hex: []const u8) pg.gss.Error![]u8 {
+    if (std.mem.eql(u8, hex, "-")) return gpa.alloc(u8, 0);
+    const b = try gpa.alloc(u8, hex.len / 2);
+    errdefer gpa.free(b);
+    _ = std.fmt.hexToBytes(b, hex) catch return error.GssFailed;
+    return b;
+}
+
+fn hcStep(p: *anyopaque, gpa: std.mem.Allocator, server_token: ?[]const u8) pg.gss.Error!pg.gss.Step {
+    const c = hcOf(p);
+    const tok = server_token orelse "";
+    const ans = (if (tok.len == 0) c.h.call("step {d} -", .{c.id}) else c.h.call("step {d} {x}", .{ c.id, tok })) catch return error.GssFailed;
+    if (!std.mem.startsWith(u8, ans, "OK ")) return c.h.fail(ans);
+    var f = std.mem.splitScalar(u8, ans[3..], ' ');
+    const complete = std.mem.eql(u8, f.next() orelse return error.GssFailed, "1");
+    return .{ .token = try hexOrDash(gpa, f.next() orelse return error.GssFailed), .complete = complete };
+}
+
+fn hcWrap(p: *anyopaque, gpa: std.mem.Allocator, plain: []const u8) pg.gss.Error![]u8 {
+    const c = hcOf(p);
+    const ans = (if (plain.len == 0) c.h.call("wrap {d} -", .{c.id}) else c.h.call("wrap {d} {x}", .{ c.id, plain })) catch return error.GssFailed;
+    if (!std.mem.startsWith(u8, ans, "OK ")) return c.h.fail(ans);
+    return hexOrDash(gpa, ans[3..]);
+}
+
+fn hcUnwrap(p: *anyopaque, gpa: std.mem.Allocator, token: []const u8) pg.gss.Error![]u8 {
+    const c = hcOf(p);
+    const ans = (if (token.len == 0) c.h.call("unwrap {d} -", .{c.id}) else c.h.call("unwrap {d} {x}", .{ c.id, token })) catch return error.GssFailed;
+    if (!std.mem.startsWith(u8, ans, "OK ")) return c.h.fail(ans);
+    return hexOrDash(gpa, ans[3..]);
+}
+
+fn hcMax(p: *anyopaque, max_token: usize) usize {
+    const c = hcOf(p);
+    const ans = c.h.call("max {d} {d}", .{ c.id, max_token }) catch return 0;
+    if (!std.mem.startsWith(u8, ans, "OK ")) return 0;
+    return std.fmt.parseInt(usize, ans[3..], 10) catch 0;
+}
+
+fn hcDeinit(p: *anyopaque) void {
+    const c = hcOf(p);
+    _ = c.h.call("free {d}", .{c.id}) catch {};
+    c.gpa.destroy(c);
+}
+
+const GssVariant = struct { name: []const u8, hba: []const u8 };
+const gss_auth = "gss include_realm=0 krb_realm=PG.TEST";
+/// pg_hba lines for the test users: GSS authentication and encryption alone and
+/// together, each with the lines that refuse the other transport.
+const gss_variants = [_]GssVariant{
+    .{ .name = "gss", .hba = "host all all 127.0.0.1/32 " ++ gss_auth },
+    .{ .name = "gssenc-gss", .hba = "hostgssenc all all 127.0.0.1/32 " ++ gss_auth },
+    .{ .name = "nogssenc-gss", .hba = "hostnogssenc all all 127.0.0.1/32 " ++ gss_auth ++ "\nhostgssenc all all 127.0.0.1/32 reject" },
+    .{ .name = "sslgss", .hba = "hostssl all all 127.0.0.1/32 " ++ gss_auth },
+    .{ .name = "gssenc-trust", .hba = "hostgssenc all all 127.0.0.1/32 trust\nhostnogssenc all all 127.0.0.1/32 reject" },
+    .{ .name = "nogssenc-trust", .hba = "hostnogssenc all all 127.0.0.1/32 trust\nhostgssenc all all 127.0.0.1/32 reject" },
+    .{ .name = "trust", .hba = "host all all 127.0.0.1/32 trust" },
+};
+const gss_creds = [_][]const u8{ "alice", "bob", "none" };
+/// `require_auth` against a server that authenticated by GSS (inside the
+/// encryption or by an exchange of its own), or did not authenticate at all.
+const gss_requires = [_][]const u8{ "gss", "none", "password", "scram-sha-256", "!gss", "!none", "gss,none", "!password", "password,gss" };
+const gss_encmodes = [_][]const u8{ "gssencmode=disable", "gssencmode=prefer", "gssencmode=require" };
+const gss_sslmodes = [_][]const u8{ "sslmode=disable", "sslmode=prefer", "sslmode=require", "sslmode=verify-full sslrootcert={R}/ca.pem" };
+const gss_users = [_][]const u8{ "user=alice", "user=bob" };
+/// On the `gss` and `trust` servers with alice's tickets: a service name the
+/// KDC does not know, delegation, a host the keytab has no principal for.
+const gss_extra = [_][]const u8{
+    "host=db.example.com hostaddr=127.0.0.1 gssencmode=prefer krbsrvname=nosuch user=alice",
+    "host=db.example.com hostaddr=127.0.0.1 gssencmode=require krbsrvname=nosuch user=alice",
+    "host=db.example.com hostaddr=127.0.0.1 gssencmode=disable sslmode=disable krbsrvname=nosuch user=alice",
+    "host=db.example.com hostaddr=127.0.0.1 gssencmode=prefer gssdelegation=1 user=alice",
+    "host=db.example.com hostaddr=127.0.0.1 gssencmode=disable sslmode=disable gssdelegation=1 user=alice",
+    "host=127.0.0.1 gssencmode=prefer user=alice",
+    "host=127.0.0.1 gssencmode=require user=alice",
+    "host=127.0.0.1 gssencmode=disable sslmode=disable user=alice",
+    "host=db.example.com hostaddr=127.0.0.1 gssencmode=prefer user=alice target_session_attrs=read-write",
+    "host=db.example.com hostaddr=127.0.0.1 gssencmode=prefer user=alice require_auth=gss",
+    "host=db.example.com hostaddr=127.0.0.1 gssencmode=prefer user=alice require_auth=none",
+    "host=db.example.com hostaddr=127.0.0.1 gssencmode=disable sslmode=disable user=alice require_auth=gss",
+    "host=db.example.com hostaddr=127.0.0.1 gssencmode=disable sslmode=disable user=alice require_auth=password",
+};
+
+/// libpq's outcome of one connection: `OK ssl gss`, or the message of the
+/// last attempt (`failed: ` to the end of its line, the severity cut).
+fn libpqGssVerdict(a: std.mem.Allocator, line: []const u8) ![]const u8 {
+    if (std.mem.startsWith(u8, line, "OK\t")) return try a.dupe(u8, line);
+    const hex = if (std.mem.startsWith(u8, line, "ERR\t")) line[4..] else return try a.dupe(u8, line);
+    const raw = try a.alloc(u8, hex.len / 2);
+    _ = std.fmt.hexToBytes(raw, hex) catch {};
+    var text: []const u8 = std.mem.trim(u8, raw, "\n ");
+    if (std.mem.lastIndexOf(u8, text, "failed: ")) |i| text = text[i + "failed: ".len ..];
+    if (std.mem.indexOfScalar(u8, text, '\n')) |nl| text = text[0..nl];
+    if (std.mem.startsWith(u8, text, "FATAL:  ")) text = text["FATAL:  ".len..];
+    return try std.fmt.allocPrint(a, "ERR\t{s}", .{text});
+}
+
+/// Ours, in the same form: the server's message when it refused, else the
+/// message this side composed, else the error's name.
+fn oursGssVerdict(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, env: pg.config.Environment, provider: ?pg.gss.Provider, info: []const u8) ![]const u8 {
+    var p = pg.conninfo.parse(gpa, info) catch |e| return std.fmt.allocPrint(a, "ERR\tconninfo {s}", .{@errorName(e)});
+    defer p.deinit();
+    var r = pg.config.resolve(gpa, &p, env, null) catch |e| return std.fmt.allocPrint(a, "ERR\tresolve {s}", .{@errorName(e)});
+    defer r.deinit();
+    var cfg = pg.Config.fromResolved(gpa, &r, env) catch |e| return std.fmt.allocPrint(a, "ERR\tconfig {s}", .{@errorName(e)});
+    defer cfg.deinit();
+    cfg.gss = provider;
+    var diag: pg.conn.Diagnostic = .{};
+    const c = pg.conn.connect(gpa, io, &cfg, &diag) catch |e| {
+        const msg = diag.message();
+        return std.fmt.allocPrint(a, "ERR\t{s}\t{s}", .{ @errorName(e), msg });
+    };
+    defer c.close();
+    return std.fmt.allocPrint(a, "OK\t{d}\t{d}", .{ @intFromBool(c.sslInUse()), @intFromBool(c.gssEncInUse()) });
+}
+
+/// The libpq verdict and ours agree: the same success (TLS, GSS) or both
+/// refused with the same text (the server's, or the one libpq composes: the
+/// prefix this side's own message has).
+fn gssSame(theirs: []const u8, ours: []const u8) bool {
+    if (std.mem.startsWith(u8, theirs, "OK")) return std.mem.eql(u8, theirs, ours);
+    if (!std.mem.startsWith(u8, ours, "ERR\t") or !std.mem.startsWith(u8, theirs, "ERR\t")) return false;
+    const t = theirs[4..];
+    var it = std.mem.splitScalar(u8, ours[4..], '\t');
+    const name = it.next().?;
+    const msg = it.rest();
+    // This side's own error, by name: the texts libpq prints for it.
+    const Known = struct { []const u8, []const u8 };
+    const known = [_]Known{
+        .{ "GssEncryptionRequired", "GSSAPI encryption required" },
+        .{ "GssFailed", "could not initiate GSSAPI security context" },
+        .{ "GssFailed", "GSSAPI continuation error" },
+        .{ "AuthMethodNotAllowed", "server requested" },
+        .{ "AuthMethodNotAllowed", "server did not complete authentication" },
+        .{ "ServerNameMismatch", "server certificate for" },
+    };
+    for (known) |k| if (std.mem.eql(u8, name, k[0]) and std.mem.startsWith(u8, t, k[1])) return true;
+    // The server's refusal, or a refusal of this side's own with libpq's
+    // words (`requirepeer`): the diagnostic's message is the one both report.
+    return msg.len > 0 and (std.mem.eql(u8, t, msg) or std.mem.startsWith(u8, t, msg));
+}
+
+fn gssMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, oracle_mount: []const u8, recorded: *std.Io.Writer) !struct { usize, usize } {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try buildGssprov(gpa, io, env);
+    try ensureKdcImage(gpa, io, env);
+    const kdc_id, const krb_abs = try startKdc(a, io, env);
+    defer Server.kill(gpa, io, env, kdc_id);
+
+    const certs_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, tls_fixtures, a);
+    const work = work_dir ++ "/gss/matrix";
+    try std.Io.Dir.cwd().createDirPath(io, work ++ "/home");
+    const work_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, work, a);
+    const host_env: HostEnv = .{ .home = try std.fmt.allocPrint(a, "{s}/home", .{work_abs}), .io = io };
+
+    // Our side's own copies of the ticket caches (the library stores service
+    // tickets into the cache it uses), one helper process per cache.
+    const krb5_conf = try std.fmt.allocPrint(a, "{s}/krb5.conf", .{krb_abs});
+    var helpers: [gss_creds.len]*GssHelper = undefined;
+    var started: usize = 0;
+    defer for (helpers[0..started]) |h| h.stop();
+    for (gss_creds, 0..) |cred, i| {
+        const mine = try std.fmt.allocPrint(a, "{s}/cc_{s}", .{ work_abs, cred });
+        std.Io.Dir.cwd().deleteFile(io, mine) catch {};
+        if (!std.mem.eql(u8, cred, "none")) {
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/cc_{s}", .{ krb_abs, cred }), a, .limited(1 << 20));
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = mine, .data = bytes });
+        }
+        helpers[i] = try GssHelper.spawn(gpa, io, env, krb5_conf, try std.fmt.allocPrint(a, "FILE:{s}", .{mine}));
+        started += 1;
+    }
+
+    const port, const id = try startTlsServer(a, io, env, certs_abs, krb_abs);
+    defer Server.kill(gpa, io, env, id);
+    gpa.free(try adminQuery(gpa, io, port, "CREATE ROLE alice LOGIN"));
+    gpa.free(try adminQuery(gpa, io, port, "CREATE ROLE bob LOGIN"));
+    const hba_file = try adminQuery(a, io, port, "SHOW hba_file");
+
+    var n: usize = 0;
+    var mismatches: usize = 0;
+    var oks: usize = 0;
+    var gss_enc_oks: usize = 0;
+    for (gss_variants) |v| {
+        const hba = try std.fmt.allocPrint(a, "local all all trust\nhost postgres postgres 127.0.0.1/32 trust\n{s}\n", .{v.hba});
+        gpa.free(try run(gpa, io, env, &.{ "podman", "exec", id, "sh", "-c", try std.fmt.allocPrint(a, "printf '%s' '{s}' > {s}", .{ hba, hba_file }) }));
+        try reloadAndWait(gpa, io, port, try std.fmt.allocPrint(a, "%m [%p] gss-{s} ", .{v.name}));
+
+        for (gss_creds, 0..) |cred, ci| {
+            var cases: std.ArrayList([]const u8) = .empty;
+            for (gss_encmodes) |gm| for (gss_sslmodes) |sm| for (gss_users) |u| {
+                try cases.append(a, try std.fmt.allocPrint(a, "host=db.example.com hostaddr=127.0.0.1 {s} {s} {s}", .{ gm, sm, u }));
+            };
+            if (std.mem.eql(u8, cred, "alice") and (std.mem.eql(u8, v.name, "gss") or std.mem.eql(u8, v.name, "trust"))) try cases.appendSlice(a, &gss_extra);
+            if (!std.mem.eql(u8, cred, "none") and (std.mem.eql(u8, v.name, "gss") or std.mem.eql(u8, v.name, "trust") or std.mem.eql(u8, v.name, "gssenc-trust") or std.mem.eql(u8, v.name, "nogssenc-gss"))) {
+                for (gss_requires) |rq| for ([_][]const u8{ "prefer", "disable" }) |gm| {
+                    try cases.append(a, try std.fmt.allocPrint(a, "host=db.example.com hostaddr=127.0.0.1 gssencmode={s} sslmode=disable user=alice require_auth={s}", .{ gm, rq }));
+                };
+            }
+
+            var inputs: std.Io.Writer.Allocating = .init(a);
+            for (cases.items) |cs| {
+                const ci_text = try std.fmt.allocPrint(a, "{s} port={d} dbname=template1 connect_timeout=10", .{ try expandRoot(a, cs, "/certs", "/keys"), port });
+                try inputs.writer.print("{x}\n", .{ci_text});
+            }
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work ++ "/in.hex", .data = inputs.written() });
+            const out = try run(a, io, env, &.{
+                "podman",                     "run",        "--rm",                                                            "--network",                                              "host",       "--security-opt",                                       "label=disable", "--entrypoint",                                       "/pgoracle",
+                "-v",                         oracle_mount, "-v",                                                              try std.fmt.allocPrint(a, "{s}:/certs:ro", .{certs_abs}), "-v",         try std.fmt.allocPrint(a, "{s}:/work:ro", .{work_abs}), "-v",            try std.fmt.allocPrint(a, "{s}:/krb:ro", .{krb_abs}), "-e",
+                "KRB5_CONFIG=/krb/krb5.conf", "-e",         try std.fmt.allocPrint(a, "KRB5CCNAME=FILE:/krb/cc_{s}", .{cred}), image,                                                    "gssconnect", "/work/in.hex",
+            });
+            var lines = std.mem.splitScalar(u8, out, '\n');
+            for (cases.items) |cs| {
+                const line = lines.next() orelse return error.OracleShort;
+                const theirs = try libpqGssVerdict(a, line);
+                const ci_text = try std.fmt.allocPrint(a, "{s} port={d} dbname=template1 connect_timeout=10", .{ try expandRoot(a, cs, certs_abs, ""), port });
+                helpers[ci].err_len = 0;
+                const ours = try oursGssVerdict(a, gpa, io, host_env.environment(), helpers[ci].provider(), ci_text);
+                try recorded.print("{s}\t{s}\t{x}\t{s}\n", .{ v.name, cred, cs, theirs });
+                n += 1;
+                if (std.mem.startsWith(u8, theirs, "OK")) oks += 1;
+                if (std.mem.startsWith(u8, theirs, "OK") and std.mem.endsWith(u8, theirs, "\t1")) gss_enc_oks += 1;
+                if (!gssSame(theirs, ours)) {
+                    mismatches += 1;
+                    std.debug.print("FAIL: gss [{s}] cred={s} {s}\n  libpq {s}\n  ours  {s}\n  gss   {s}\n", .{ v.name, cred, cs, theirs, ours, helpers[ci].err_buf[0..helpers[ci].err_len] });
+                }
+            }
+        }
+    }
+    std.debug.print("interop-pg: Kerberos / GSS: {d} cases ({d} connected, {d} of them with GSS encryption)\n", .{ n, oks, gss_enc_oks });
+    return .{ n, mismatches };
+}
+
+// ── requirepeer, live ──────────────────────────────────────────────────────
+//
+// The server runs in a container started with `--userns=keep-id`, so its process
+// has the HOST user's ID, and listens on a Unix socket in a directory shared
+// with the host and with a second container that runs libpq (the same user
+// namespace again): all three see the same peer ID. What the ID is NAMED is
+// each side's own passwd file: libpq reads the container's `/etc/passwd`, which
+// is mounted from a file this step writes; this module reads the same file
+// through `Config.env`.
+
+const peer_verdicts = "modules/pg/src/testdata/peer_libpq.txt";
+const peer_port = 5432;
+
+/// The passwd files the two sides read: the image's own, with entries for the
+/// host user's ID added (or not), in the shapes `getpwuid_r` meets.
+const PeerPasswd = struct { name: []const u8, extra: []const u8, server: bool = false };
+const peer_passwds = [_]PeerPasswd{
+    // The ID has one name; the server container needs this one to start.
+    .{ .name = "named", .extra = "hostpg:x:{d}:{d}::/var/lib/postgresql:/bin/sh\n", .server = true },
+    // The ID has no name at all.
+    .{ .name = "unnamed", .extra = "" },
+    // Two names for one ID: the first line wins.
+    .{ .name = "first-wins", .extra = "alias:x:{d}:{d}::/:/bin/sh\nhostpg:x:{d}:{d}::/var/lib/postgresql:/bin/sh\n" },
+    // Comments, blank and short lines, a bad ID and a name with the ID of
+    // somebody else before the real entry.
+    .{ .name = "noise", .extra = "# hostpg:x:{d}:{d}::/:/bin/sh\n\nhostpg:x:{d}\nbroken:x:notanumber:5::/:/bin/sh\nother:x:424242:{d}::/:/bin/sh\nhostpg:x:{d}:{d}::/var/lib/postgresql:/bin/sh\n" },
+    // An empty database.
+    .{ .name = "empty", .extra = "", .server = false },
+};
+const peer_requires = [_][]const u8{
+    "",
+    "requirepeer=hostpg",
+    "requirepeer=alias",
+    "requirepeer=postgres",
+    "requirepeer=root",
+    "requirepeer=HOSTPG",
+    "requirepeer='hostpg '",
+    "requirepeer=",
+    "requirepeer=other",
+    "requirepeer=ho",
+    "requirepeer=hostpgx",
+};
+
+fn writePasswd(a: std.mem.Allocator, io: std.Io, stock: []const u8, p: PeerPasswd, uid: u32, path: []const u8) !void {
+    var w: std.Io.Writer.Allocating = .init(a);
+    if (!std.mem.eql(u8, p.name, "empty")) {
+        try w.writer.writeAll(stock);
+        if (stock.len > 0 and stock[stock.len - 1] != '\n') try w.writer.writeByte('\n');
+        // The extra lines name the ID as many times as their templates say.
+        var it = std.mem.splitSequence(u8, p.extra, "{d}");
+        var first = true;
+        while (it.next()) |piece| {
+            if (!first) try w.writer.print("{d}", .{uid});
+            first = false;
+            try w.writer.writeAll(piece);
+        }
+    }
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = w.written() });
+}
+
+fn peerMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, oracle_mount: []const u8, recorded: *std.Io.Writer) !struct { usize, usize } {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const uid: u32 = @intCast(std.os.linux.getuid());
+
+    const work = work_dir ++ "/peer";
+    try std.Io.Dir.cwd().createDirPath(io, work ++ "/sock");
+    try std.Io.Dir.cwd().createDirPath(io, work ++ "/home");
+    for ([_][]const u8{ ".s.PGSQL.5432", ".s.PGSQL.5432.lock" }) |f| std.Io.Dir.cwd().deleteFile(io, try std.fmt.allocPrint(a, "{s}/sock/{s}", .{ work, f })) catch {};
+    const work_abs = try std.Io.Dir.cwd().realPathFileAlloc(io, work, a);
+    const sock_abs = try std.fmt.allocPrint(a, "{s}/sock", .{work_abs});
+    const stock = try run(a, io, env, &.{ "podman", "run", "--rm", "--network", "none", "--entrypoint", "cat", image, "/etc/passwd" });
+    for (peer_passwds) |p| try writePasswd(a, io, stock, p, uid, try std.fmt.allocPrint(a, "{s}/passwd.{s}", .{ work, p.name }));
+
+    // The server: initdb and postgres as the host's user ID, a socket only.
+    const server_script = try std.fmt.allocPrint(a, "initdb -D /tmp/pgd -U postgres -A trust >/dev/null && " ++
+        "exec postgres -D /tmp/pgd -c listen_addresses= -c unix_socket_directories=/sock -c port={d} -c unix_socket_permissions=0777", .{peer_port});
+    const raw_id = try run(a, io, env, &.{
+        "podman", "run",                                               "-d", "--rm",                                                                    "--network",    "none", "--security-opt", "label=disable", "--userns=keep-id",
+        "-v",     try std.fmt.allocPrint(a, "{s}:/sock", .{sock_abs}), "-v", try std.fmt.allocPrint(a, "{s}/passwd.named:/etc/passwd:ro", .{work_abs}), "--entrypoint", "sh",   image,            "-c",            server_script,
+    });
+    const id = std.mem.trim(u8, raw_id, " \n");
+    defer Server.kill(gpa, io, env, id);
+
+    var n: usize = 0;
+    var mismatches: usize = 0;
+    var connected: usize = 0;
+    // Ready when a plain connection (no requirepeer) is served.
+    const probe_env: HostEnv = .{ .home = try std.fmt.allocPrint(a, "{s}/home", .{work_abs}), .io = io };
+    const probe_info = try std.fmt.allocPrint(a, "host={s} port={d} user=postgres dbname=postgres connect_timeout=3", .{ sock_abs, peer_port });
+    for (0..300) |_| {
+        const v = try oursGssVerdict(a, gpa, io, probe_env.environment(), null, probe_info);
+        if (std.mem.startsWith(u8, v, "OK")) break;
+        try io.sleep(.fromMilliseconds(200), .awake);
+    } else return error.PeerServerNotReady;
+
+    for (peer_passwds) |p| {
+        const passwd_abs = try std.fmt.allocPrint(a, "{s}/passwd.{s}", .{ work_abs, p.name });
+        var cases: std.ArrayList([]const u8) = .empty;
+        for (peer_requires) |rq| try cases.append(a, try std.fmt.allocPrint(a, "user=postgres dbname=postgres connect_timeout=5 {s}", .{rq}));
+
+        var inputs: std.Io.Writer.Allocating = .init(a);
+        for (cases.items) |cs| try inputs.writer.print("{x}\n", .{try std.fmt.allocPrint(a, "host=/sock port={d} {s}", .{ peer_port, cs })});
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = work ++ "/in.hex", .data = inputs.written() });
+        const out = try run(a, io, env, &.{
+            "podman",  "run",        "--rm", "--network",                                         "none", "--security-opt",                                               "label=disable", "--userns=keep-id",                                              "--entrypoint", "/pgoracle",
+            "-v",      oracle_mount, "-v",   try std.fmt.allocPrint(a, "{s}:/sock", .{sock_abs}), "-v",   try std.fmt.allocPrint(a, "{s}:/etc/passwd:ro", .{passwd_abs}), "-v",            try std.fmt.allocPrint(a, "{s}/in.hex:/in.hex:ro", .{work_abs}), image,          "gssconnect",
+            "/in.hex",
+        });
+        var lines = std.mem.splitScalar(u8, out, '\n');
+        const penv: HostEnv = .{ .home = try std.fmt.allocPrint(a, "{s}/home", .{work_abs}), .io = io, .passwd_path = passwd_abs };
+        for (cases.items) |cs| {
+            const line = lines.next() orelse return error.OracleShort;
+            const theirs = try libpqGssVerdict(a, line);
+            const ours = try oursGssVerdict(a, gpa, io, penv.environment(), null, try std.fmt.allocPrint(a, "host={s} port={d} {s}", .{ sock_abs, peer_port, cs }));
+            try recorded.print("{s}\t{x}\t{s}\n", .{ p.name, cs, theirs });
+            n += 1;
+            if (std.mem.startsWith(u8, theirs, "OK")) connected += 1;
+            if (!gssSame(theirs, ours)) {
+                mismatches += 1;
+                std.debug.print("FAIL: requirepeer [{s}] {s}\n  libpq {s}\n  ours  {s}\n", .{ p.name, cs, theirs, ours });
+            }
+        }
+    }
+    std.debug.print("interop-pg: requirepeer: {d} cases ({d} connected)\n", .{ n, connected });
+    return .{ n, mismatches };
+}
+
+// ── framing, live ──────────────────────────────────────────────────────────
+//
+// The same stand-in server (`framing_fake.zig`) answers libpq (in the image, through
+// `pgoracle framing`) and this module with the same bytes: whole, one byte at a time,
+// cut mid-header and mid-body, with a length field of 3, a length of 2 GiB, an
+// unknown message type. What is compared is the outcome class: connected or not, the
+// status of the query's result, and the query's error text word for word (the
+// connect phase's texts are recorded beside it).
+
+const framing_verdicts = "modules/pg/src/testdata/framing_libpq.txt";
+
+/// The stand-in server's port changes per run: `port 41335` → `port N`.
+fn maskPort(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const key = "port ";
+    const at = std.mem.find(u8, text, key) orelse return text;
+    var end = at + key.len;
+    while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+    return std.mem.concat(a, u8, &.{ text[0 .. at + key.len], "N", text[end..] });
+}
+
+fn framingMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, oracle_mount: []const u8, recorded: *std.Io.Writer) !struct { usize, usize } {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var n: usize = 0;
+    var mismatches: usize = 0;
+    inline for (comptime std.meta.fieldNames(framing_fake.Scenario)) |name| {
+        const out = try run(a, io, env, &.{
+            "podman", "run",        "--rm", "--network", "none", "--security-opt", "label=disable", "--entrypoint", "/pgoracle",
+            "-v",     oracle_mount, image,  "framing",   name,
+        });
+        // libpq: `connect OK` | `connect ERR\t<hex>`, then `query <status>\t<hex>`.
+        var theirs_class: std.Io.Writer.Allocating = .init(a);
+        var theirs_text: []const u8 = "";
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out, "\n"), '\n');
+        while (lines.next()) |line| {
+            var f = std.mem.splitScalar(u8, line, '\t');
+            const head = f.next().?;
+            try theirs_class.writer.print("{s} ", .{head});
+            const hex = f.next() orelse "";
+            const msg = try a.alloc(u8, hex.len / 2);
+            _ = std.fmt.hexToBytes(msg, hex) catch {};
+            if (msg.len > 0) theirs_text = std.mem.trim(u8, std.mem.sliceTo(msg, '\n'), " ");
+        }
+
+        // Ours.
+        var server: framing_fake.Server = undefined;
+        try server.start(io, gpa, @field(framing_fake.Scenario, name));
+        const info = try std.fmt.allocPrint(a, "host=127.0.0.1 port={d} user=u dbname=d sslmode=disable gssencmode=disable max_protocol_version=3.0 connect_timeout=10", .{server.port()});
+        var ours_class: std.Io.Writer.Allocating = .init(a);
+        var ours_text: []const u8 = "";
+        // Error texts of the query phase are libpq's own words here and compared;
+        // the connect phase answers with error names.
+        var query_texts = false;
+        framing_ours: {
+            var cfg = try pg.Config.fromConninfo(gpa, info, .none, null);
+            defer cfg.deinit();
+            const c = pg.conn.connect(gpa, io, &cfg, null) catch |e| {
+                try ours_class.writer.writeAll("connect ERR ");
+                ours_text = @errorName(e);
+                break :framing_ours;
+            };
+            defer c.close();
+            try ours_class.writer.writeAll("connect OK ");
+            var res = pg.libpq.exec(c, "SELECT 1") catch |e| {
+                // libpq gives a result for every violation it has words for; an error
+                // return here is a difference.
+                try ours_class.writer.writeAll("query ERR ");
+                ours_text = @errorName(e);
+                break :framing_ours;
+            };
+            defer res.deinit();
+            try ours_class.writer.print("query {s} ", .{res.status.name()});
+            ours_text = try a.dupe(u8, std.mem.trim(u8, std.mem.sliceTo(res.error_message, '\n'), " "));
+            query_texts = true;
+        }
+        server.finish();
+
+        n += 1;
+        try recorded.print("{s}\t{s}\t{s}\n", .{ name, theirs_class.written(), try maskPort(a, theirs_text) });
+        std.debug.print("interop-pg: framing [{s}]: libpq {s}({s}); ours {s}({s})\n", .{ name, theirs_class.written(), theirs_text, ours_class.written(), ours_text });
+        if (!std.mem.eql(u8, theirs_class.written(), ours_class.written()) or
+            (query_texts and !std.mem.eql(u8, theirs_text, ours_text)))
+        {
+            mismatches += 1;
+            std.debug.print("FAIL: framing [{s}]\n", .{name});
+        }
+    }
+    return .{ n, mismatches };
 }

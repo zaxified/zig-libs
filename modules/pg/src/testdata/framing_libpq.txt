@@ -1,0 +1,13 @@
+plain	connect OK query PGRES_TUPLES_OK 	
+onebyte	connect OK query PGRES_TUPLES_OK 	
+split	connect OK query PGRES_TUPLES_OK 	
+len3_startup	connect ERR 	connection to server at "127.0.0.1", port N failed: lost synchronization with server: got message type "S", length 3
+len3_query	connect OK query PGRES_FATAL_ERROR 	lost synchronization with server: got message type "D", length 3
+huge_startup	connect ERR 	connection to server at "127.0.0.1", port N failed: lost synchronization with server: got message type "S", length 2147483647
+huge_query	connect OK query PGRES_FATAL_ERROR 	cannot allocate memory for input buffer
+big_query	connect OK query PGRES_FATAL_ERROR 	server closed the connection unexpectedly
+s40k_startup	connect ERR 	connection to server at "127.0.0.1", port N failed: lost synchronization with server: got message type "S", length 39997
+bigrow	connect OK query PGRES_TUPLES_OK 	
+unknown_startup	connect ERR 	connection to server at "127.0.0.1", port N failed: unexpected response from server; first received character was "~"
+unknown_query	connect OK query PGRES_FATAL_ERROR 	unexpected response from server; first received character was "~"
+probe_query	connect OK query PGRES_FATAL_ERROR 	lost synchronization with server: got message type "~", length 40004
