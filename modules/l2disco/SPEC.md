@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-11-04 (`L2DISCO_FUZZ=200000` run directly on the final test binary: lldp, cdp, arp, dhcp, dhcp6 and their damaged-corpus twins plus the dhcp6 Builder harness, 200000 runs each, clean; `nd` has no harness) · ct n/a — LLDP/CDP codec (keyword review, 2026-10-07) · panic 2026-10-31 (sweep + blind review: caller-input asserts → checked panics, `arp.Packet.encode` → `EncodeError`, iterators end after the first error, CDP checksum u64; delta audit 28/29 + 1 eq)
 
-**Performance:** ref 0.38–0.56× Go gopacket v1.7.5 (`zig build bench-l2disco -Djcc-safe`, decode only, 9 rounds, spreads up to 15 % on a shared host; like for like, reused-layer decode, same facts summed, default configuration: arp 0.40, dhcp4 0.38, dhcp6 0.50, nd_ra 0.56; reported apart and outside the range, library path against ours, not parser-for-parser, since gopacket builds a packet object, strings and a second Info layer per frame and ours slices and allocates nothing: lldp 0.04, cdp 0.02) · fastest ? (nothing measured beat the reference; insomniacslk/dhcp, measured on the two DHCP rows, is slower than gopacket there, doing more work per message; no encode row) (measured 2026-11-04)
+**Performance:** ref 0.31–0.78× Go gopacket v1.7.5 (`zig build install-bench-l2disco -Doptimize=ReleaseFast`, run pinned to one core inside the bench shield; median of 7 interleaved runs of 5 rounds, wall time, spreads 1–7 % per run; like for like, reused-layer decode, same facts summed: arp 0.47, dhcp4 0.31, dhcp6 0.49, nd_ra 0.55; ENCODE, our builders against `SerializeTo` of the decoded layer, output lengths equal: enc_arp 0.17, enc_dhcp4 0.20, enc_dhcp6 0.78 (gopacket copies the option bytes it decoded, ours writes typed IAs, DUIDs and lists, so that row favours gopacket; one run in seven had a 92 % spread on the gopacket side and gave 1.37); reported apart and outside the range, library path against ours, not parser-for-parser, since gopacket builds a packet object, strings and a second Info layer per frame and ours slices and allocates nothing: lldp 0.03, cdp 0.015) · fastest ? (nothing measured beat the reference; insomniacslk/dhcp, the only typed DHCP codec measured, is far slower: ours/idhcp dhcp4 0.014, dhcp6 0.010, enc_dhcp6 0.016, and the paired typed DHCPv6 decode that also reads DUIDs, IA_NA/IA_PD addresses and prefixes, DNS, domain list and preference 0.027 over 64 messages (7.5 us against 276 us); no row against a codec in another language) (measured 2026-12-05)
 
 **Known defects:** none recorded
 
@@ -178,10 +178,7 @@ Run: `scripts/modtest l2disco` (the module's tests; the Go benchmark is `zig bui
 
 ## Backlog / deferred
 
-- *BOUNCED (quiet-host):* **Two benchmark rows** (`tools/bench.zig` + `tools/go_bench`): an encode row (our builders against gopacket's
-  `SerializeTo`), and a paired decode row for DHCPv4/v6 in which ours also decodes the IAs and DUIDs, so that
-  insomniacslk/dhcp can be compared like for like. Measured runs on a shared host, no claim on the card until
-  the spread is below the effect. *Needs a quiet host: a measured claim needs a spread below the effect, and this host is shared.*
+- **Benchmark rows measured (2026-12-05, closes the former quiet-host item):** encode rows `enc_arp`, `enc_dhcp4`, `enc_dhcp6` (ours builders against gopacket `SerializeTo` of the decoded layer, count = bytes written, equal on both sides; `enc_dhcp6` also against insomniacslk `Message.ToBytes`) and the typed DHCPv6 decode row `dhcp6_typed` (ours also decodes DUIDs, IA_NA/IA_PD addresses and prefixes, DNS, domain list, preference; insomniacslk typed accessors; sums equal). Not measured: LLDP and CDP encode (gopacket's LLDP `SerializeTo` only copies raw TLV values, so a row would not compare builders), `enc_dhcp4` against insomniacslk (its `ToBytes` re-encodes 65 bytes more over the 64 messages than the input, so the outputs are not the same work and the count gate cannot hold).
 
 ## Anchoring
 

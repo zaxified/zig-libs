@@ -53,6 +53,18 @@
 //! typed options and could only re-encode them to know a length. It decodes the IAs and
 //! DUIDs; ours does not, which favours ours.
 //!
+//! Rows added 2026-12-05 (all paired by the same count gate):
+//!   dhcp6_typed  the dhcp6 corpus, decoded as typed facts: both DUIDs, IA_NA and IA_PD with
+//!          their addresses and prefixes and timers, DNS list, domain list, preference. Ours
+//!          the `Message` accessors; the reference is insomniacslk/dhcp `MessageFromBytes`
+//!          with its typed accessors (gopacket does not decode these).
+//!   enc_arp, enc_dhcp4, enc_dhcp6  encode: the facts of each corpus message (recorded by the
+//!          builders below) written again with our `Builder`s / `EthIpv4.encode`; the Go side
+//!          decodes the same bytes once (untimed) and times `SerializeTo` on the decoded layer
+//!          into a reused buffer. enc_dhcp6 also has insomniacslk `ToBytes` as `alt`. Count =
+//!          bytes written. gopacket re-serialises what it decoded (option bytes are copied),
+//!          ours composes typed options, so this favours gopacket, most on dhcp6.
+//!
 //! Both sides sum the same decoded facts (see the two `sum` blocks); the counts
 //! must agree or the run fails. Ratios are ours/Go by wall time; the verdict is
 //! the WORST ratio. Arguments filter workloads.
@@ -73,11 +85,11 @@ const work_dir = ".zig-cache/bench-l2disco";
 const go_dir = "modules/l2disco/tools/go_bench";
 const N = 64;
 
-const Op = enum { lldp, cdp, arp, dhcp4, dhcp6, nd_ra };
+const Op = enum { lldp, cdp, arp, dhcp4, dhcp6, nd_ra, dhcp6_typed, enc_arp, enc_dhcp4, enc_dhcp6 };
 
 const Ctx = struct {
     op: Op = .lldp,
-    msgs: [6][N][]const u8 = undefined, // indexed by Op
+    msgs: [10][N][]const u8 = undefined, // indexed by Op (the encode and typed rows share a decode corpus)
 };
 
 // ── the timed ops ────────────────────────────────────────────────────────────
@@ -158,6 +170,115 @@ fn sumNd(m: []const u8) u64 {
     return t;
 }
 
+/// The typed DHCPv6 decode: DUIDs, IA_NA / IA_PD with their addresses and prefixes, the
+/// DNS and domain lists and the preference -- the facts insomniacslk/dhcp builds as typed
+/// options. Same sum as `dhcp6_idhcp_typed` on the Go side.
+fn sumDhcp6Typed(m: []const u8) u64 {
+    const d = l2.dhcp6.Message.parse(m) catch @panic("bench-l2disco: dhcp6");
+    var t: u64 = @as(u64, @backingInt(d.msg_type)) + d.xid;
+    inline for (.{ d.clientId(), d.serverId() }) |r| if (r catch @panic("bench-l2disco: duid")) |du| {
+        t += @as(u64, @backingInt(du.kind)) + (du.hardwareType() orelse 0) + lenOf(du.linkLayerAddress()) + (du.time() orelse 0);
+    };
+    var nas = d.identityAssociations(.na);
+    while (nas.next() catch @panic("bench-l2disco: ia")) |ia| {
+        t += @as(u64, ia.iaid) + ia.t1 + ia.t2;
+        var ad = ia.addresses();
+        while (ad.next() catch @panic("bench-l2disco: ia addr")) |a| {
+            for (a.addr) |c| t += c;
+            t += @as(u64, a.preferred) + a.valid;
+        }
+    }
+    var pds = d.identityAssociations(.pd);
+    while (pds.next() catch @panic("bench-l2disco: ia")) |ia| {
+        t += @as(u64, ia.iaid) + ia.t1 + ia.t2;
+        var pf = ia.prefixes();
+        while (pf.next() catch @panic("bench-l2disco: ia prefix")) |p| {
+            for (p.prefix) |c| t += c;
+            t += @as(u64, p.prefix_len) + p.preferred + p.valid;
+        }
+    }
+    if (d.dnsServers() catch @panic("bench-l2disco: dns")) |l| {
+        var i: usize = 0;
+        while (l.at(i)) |a| : (i += 1) {
+            t += 1;
+            for (a) |c| t += c;
+        }
+    }
+    if (d.domainList()) |dl0| {
+        var dl = dl0;
+        var buf: [l2.dhcp6.DomainListIterator.max_name_len]u8 = undefined;
+        while (dl.next(&buf) catch @panic("bench-l2disco: domains")) |n| t += 1 + n.len;
+    }
+    t += (d.preference() catch @panic("bench-l2disco: pref")) orelse 0;
+    return t;
+}
+
+// The encode rows: the facts of each message of the decode corpus, recorded when the
+// corpus is built (the Go side decodes the same bytes), re-encoded with our builders. One
+// op = all N messages; the count is the number of bytes written.
+const Arp = struct { req: bool, m1: l2.Mac, m2: l2.Mac, ip1: [4]u8, ip2: [4]u8 };
+const D4 = struct { ip: [4]u8, sv: [4]u8, xid: u32, secs: u16, bcast: bool, mac: l2.Mac, offer: bool, lease: u32, dom: []const u8, host: []const u8 };
+const D6 = struct { xid: u24, m1: l2.Mac, t1: u32, m2: l2.Mac, a: [16]u8, iaid_na: u32, iaid_pd: u32, pref: u8 };
+var fa: [N]Arp = undefined;
+var f4: [N]D4 = undefined;
+var f6: [N]D6 = undefined;
+var rec_i: usize = 0; // the next record the corpus builders fill
+
+fn encArp(i: usize) u64 {
+    const f = fa[i];
+    const p = if (f.req) l2.arp.EthIpv4.request(f.m1, f.ip1, f.ip2) else l2.arp.EthIpv4.reply(f.m1, f.ip1, f.m2, f.ip2);
+    const w = p.encode();
+    std.mem.doNotOptimizeAway(&w);
+    return w.len;
+}
+
+fn encDhcp4(i: usize) u64 {
+    const f = f4[i];
+    var buf: [600]u8 = undefined;
+    var b = l2.dhcp.Builder.init(&buf, .{
+        .op = .boot_reply,
+        .xid = f.xid,
+        .secs = f.secs,
+        .broadcast = f.bcast,
+        .yiaddr = f.ip,
+        .siaddr = f.sv,
+        .chaddr = l2.dhcp.Builder.chaddrFromMac(f.mac),
+    }) catch @panic("bench-l2disco: enc dhcp4");
+    b.addMessageType(if (f.offer) .offer else .ack) catch @panic("bench-l2disco: enc dhcp4");
+    b.addServerId(f.sv) catch @panic("bench-l2disco: enc dhcp4");
+    b.addLeaseTime(f.lease) catch @panic("bench-l2disco: enc dhcp4");
+    b.addSubnetMask(.{ 255, 255, 255, 0 }) catch @panic("bench-l2disco: enc dhcp4");
+    b.addRouters(&f.sv) catch @panic("bench-l2disco: enc dhcp4");
+    b.addDnsServers(&.{ 1, 1, 1, 1, 8, 8, 8, 8 }) catch @panic("bench-l2disco: enc dhcp4");
+    b.addDomainName(f.dom) catch @panic("bench-l2disco: enc dhcp4");
+    b.addHostName(f.host) catch @panic("bench-l2disco: enc dhcp4");
+    const out = b.finish(.{}) catch @panic("bench-l2disco: enc dhcp4");
+    std.mem.doNotOptimizeAway(out.ptr);
+    return out.len;
+}
+
+fn encDhcp6(i: usize) u64 {
+    const f = f6[i];
+    var buf: [600]u8 = undefined;
+    var b = l2.dhcp6.Builder.init(&buf, .reply, f.xid) catch @panic("bench-l2disco: enc dhcp6");
+    var llt: [14]u8 = undefined;
+    b.addClientId(l2.dhcp6.duidLlt(&llt, f.m1, f.t1)) catch @panic("bench-l2disco: enc dhcp6");
+    var ll: [10]u8 = undefined;
+    b.addServerId(l2.dhcp6.duidLl(&ll, f.m2)) catch @panic("bench-l2disco: enc dhcp6");
+    const na = b.beginIa(.na, f.iaid_na, 3600, 5400) catch @panic("bench-l2disco: enc dhcp6");
+    b.addIaAddr(f.a, 7200, 14400) catch @panic("bench-l2disco: enc dhcp6");
+    b.end(na) catch @panic("bench-l2disco: enc dhcp6");
+    const pd = b.beginIa(.pd, f.iaid_pd, 3600, 5400) catch @panic("bench-l2disco: enc dhcp6");
+    b.addIaPrefix(f.a, 56, 7200, 14400) catch @panic("bench-l2disco: enc dhcp6");
+    b.end(pd) catch @panic("bench-l2disco: enc dhcp6");
+    b.addAddressList(l2.dhcp6.OptionCode.dns_servers, &.{ f.a, f.a }) catch @panic("bench-l2disco: enc dhcp6");
+    b.addDomainList(&.{ "example.com", "lab.example.org" }) catch @panic("bench-l2disco: enc dhcp6");
+    b.addPreference(f.pref) catch @panic("bench-l2disco: enc dhcp6");
+    const out = b.finish();
+    std.mem.doNotOptimizeAway(out.ptr);
+    return out.len;
+}
+
 fn once(c: *Ctx) u64 {
     var t: u64 = 0;
     const msgs = c.msgs[@backingInt(c.op)];
@@ -170,8 +291,23 @@ fn once(c: *Ctx) u64 {
                 .dhcp4 => sumDhcp4,
                 .dhcp6 => sumDhcp6,
                 .nd_ra => sumNd,
+                .dhcp6_typed => sumDhcp6Typed,
+                .enc_arp, .enc_dhcp4, .enc_dhcp6 => sumArp, // never called: see the switch below
             };
-            for (msgs) |m| t +%= f(m);
+            switch (op) {
+                .enc_arp => for (0..N) |i| {
+                    t +%= encArp(i);
+                },
+                .enc_dhcp4 => for (0..N) |i| {
+                    t +%= encDhcp4(i);
+                },
+                .enc_dhcp6 => for (0..N) |i| {
+                    t +%= encDhcp6(i);
+                },
+                else => for (msgs) |m| {
+                    t +%= f(m);
+                },
+            }
         },
     }
     return t;
@@ -236,54 +372,73 @@ fn buildArp(arena: std.mem.Allocator, r: std.Random) ![]const u8 {
     var ip2: [4]u8 = undefined;
     r.bytes(&ip1);
     r.bytes(&ip2);
-    const p = if (r.boolean()) l2.arp.EthIpv4.request(m1, ip1, ip2) else l2.arp.EthIpv4.reply(m1, ip1, macOf(r), ip2);
+    const req = r.boolean();
+    const m2 = macOf(r);
+    fa[rec_i] = .{ .req = req, .m1 = m1, .m2 = m2, .ip1 = ip1, .ip2 = ip2 };
+    const p = if (req) l2.arp.EthIpv4.request(m1, ip1, ip2) else l2.arp.EthIpv4.reply(m1, ip1, m2, ip2);
     return arena.dupe(u8, &p.encode());
 }
 
 fn buildDhcp4(arena: std.mem.Allocator, r: std.Random) ![]const u8 {
     const buf = try arena.alloc(u8, 600);
-    var ip: [4]u8 = undefined;
-    r.bytes(&ip);
-    var sv: [4]u8 = undefined;
-    r.bytes(&sv);
+    var f: D4 = undefined;
+    r.bytes(&f.ip);
+    r.bytes(&f.sv);
+    f.xid = r.int(u32);
+    f.secs = r.int(u16);
+    f.bcast = r.boolean();
+    f.mac = macOf(r);
+    f.offer = r.boolean();
+    f.lease = r.int(u32);
+    f.dom = try text(arena, r, 6, 20);
+    f.host = try text(arena, r, 4, 12);
+    f4[rec_i] = f;
     var b = try l2.dhcp.Builder.init(buf, .{
         .op = .boot_reply,
-        .xid = r.int(u32),
-        .secs = r.int(u16),
-        .broadcast = r.boolean(),
-        .yiaddr = ip,
-        .siaddr = sv,
-        .chaddr = l2.dhcp.Builder.chaddrFromMac(macOf(r)),
+        .xid = f.xid,
+        .secs = f.secs,
+        .broadcast = f.bcast,
+        .yiaddr = f.ip,
+        .siaddr = f.sv,
+        .chaddr = l2.dhcp.Builder.chaddrFromMac(f.mac),
     });
-    try b.addMessageType(if (r.boolean()) .offer else .ack);
-    try b.addServerId(sv);
-    try b.addLeaseTime(r.int(u32));
+    try b.addMessageType(if (f.offer) .offer else .ack);
+    try b.addServerId(f.sv);
+    try b.addLeaseTime(f.lease);
     try b.addSubnetMask(.{ 255, 255, 255, 0 });
-    try b.addRouters(&sv);
+    try b.addRouters(&f.sv);
     try b.addDnsServers(&.{ 1, 1, 1, 1, 8, 8, 8, 8 });
-    try b.addDomainName(try text(arena, r, 6, 20));
-    try b.addHostName(try text(arena, r, 4, 12));
+    try b.addDomainName(f.dom);
+    try b.addHostName(f.host);
     return try b.finish(.{});
 }
 
 fn buildDhcp6(arena: std.mem.Allocator, r: std.Random) ![]const u8 {
     const buf = try arena.alloc(u8, 600);
-    var b = try l2.dhcp6.Builder.init(buf, .reply, r.int(u24));
+    var f: D6 = undefined;
+    f.xid = r.int(u24);
+    f.m1 = macOf(r);
+    f.t1 = r.int(u32);
+    f.m2 = macOf(r);
+    r.bytes(&f.a);
+    f.iaid_na = r.int(u32);
+    f.iaid_pd = r.int(u32);
+    f.pref = r.int(u8);
+    f6[rec_i] = f;
+    var b = try l2.dhcp6.Builder.init(buf, .reply, f.xid);
     var llt: [14]u8 = undefined;
-    try b.addClientId(l2.dhcp6.duidLlt(&llt, macOf(r), r.int(u32)));
+    try b.addClientId(l2.dhcp6.duidLlt(&llt, f.m1, f.t1));
     var ll: [10]u8 = undefined;
-    try b.addServerId(l2.dhcp6.duidLl(&ll, macOf(r)));
-    var a: [16]u8 = undefined;
-    r.bytes(&a);
-    const na = try b.beginIa(.na, r.int(u32), 3600, 5400);
-    try b.addIaAddr(a, 7200, 14400);
+    try b.addServerId(l2.dhcp6.duidLl(&ll, f.m2));
+    const na = try b.beginIa(.na, f.iaid_na, 3600, 5400);
+    try b.addIaAddr(f.a, 7200, 14400);
     try b.end(na);
-    const pd = try b.beginIa(.pd, r.int(u32), 3600, 5400);
-    try b.addIaPrefix(a, 56, 7200, 14400);
+    const pd = try b.beginIa(.pd, f.iaid_pd, 3600, 5400);
+    try b.addIaPrefix(f.a, 56, 7200, 14400);
     try b.end(pd);
-    try b.addAddressList(l2.dhcp6.OptionCode.dns_servers, &.{ a, a });
+    try b.addAddressList(l2.dhcp6.OptionCode.dns_servers, &.{ f.a, f.a });
     try b.addDomainList(&.{ "example.com", "lab.example.org" });
-    try b.addPreference(r.int(u8));
+    try b.addPreference(f.pref);
     return b.finish();
 }
 
@@ -342,9 +497,15 @@ fn setup(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, c: *Ctx) !void {
         .{ Op.nd_ra, "nd_ra.bin", buildNd },
     }) |b| {
         const slot = &c.msgs[@backingInt(b[0])];
-        for (slot) |*m| m.* = try b[2](arena, r);
+        rec_i = 0;
+        for (slot) |*m| {
+            m.* = try b[2](arena, r);
+            rec_i += 1;
+        }
         try writeMsgs(arena, io, dir, b[1], slot);
     }
+    // The typed and encode rows read the corpora written above.
+    c.msgs[@backingInt(Op.dhcp6_typed)] = c.msgs[@backingInt(Op.dhcp6)];
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -370,6 +531,10 @@ pub fn main(init: std.process.Init) !u8 {
         .{ .name = "dhcp4", .op = .dhcp4, .ref = "dhcp4", .alt = "dhcp4_idhcp", .wall_only = true },
         .{ .name = "dhcp6", .op = .dhcp6, .ref = "dhcp6", .alt = "dhcp6_idhcp", .wall_only = true },
         .{ .name = "nd_ra", .op = .nd_ra, .ref = "nd_ra", .wall_only = true },
+        .{ .name = "dhcp6_typed", .op = .dhcp6_typed, .ref = "dhcp6_typed_idhcp", .wall_only = true },
+        .{ .name = "enc_arp", .op = .enc_arp, .ref = "enc_arp", .wall_only = true },
+        .{ .name = "enc_dhcp4", .op = .enc_dhcp4, .ref = "enc_dhcp4", .wall_only = true },
+        .{ .name = "enc_dhcp6", .op = .enc_dhcp6, .ref = "enc_dhcp6", .alt = "enc_dhcp6_idhcp", .wall_only = true },
     };
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);

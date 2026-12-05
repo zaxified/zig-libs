@@ -18,9 +18,11 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gopacket/gopacket"
@@ -133,6 +135,20 @@ func cdp(b []byte) uint64 {
 	return t
 }
 
+// duidSum: the DUID type, hardware type, link-layer address length and time, as ours sums.
+func duidSum(d dhcpv6.DUID) uint64 {
+	switch x := d.(type) {
+	case *dhcpv6.DUIDLLT:
+		return uint64(x.DUIDType()) + uint64(x.HWType) + uint64(len(x.LinkLayerAddr)) + uint64(x.Time)
+	case *dhcpv6.DUIDLL:
+		return uint64(x.DUIDType()) + uint64(x.HWType) + uint64(len(x.LinkLayerAddr))
+	case *dhcpv6.DUIDEN:
+		return uint64(x.DUIDType())
+	}
+	die(fmt.Errorf("duid: unexpected %T", d))
+	return 0
+}
+
 func main() {
 	if len(os.Args) != 3 {
 		fmt.Fprintln(os.Stderr, "usage: go_bench <work dir> <workload>")
@@ -140,10 +156,7 @@ func main() {
 	}
 	dir, name := os.Args[1], os.Args[2]
 	fmt.Fprintln(os.Stderr, "github.com/gopacket/gopacket v1.7.5, github.com/insomniacslk/dhcp c6bb46ad3f3a (rows *_idhcp)")
-	file := name
-	if n := len(name); n > 6 && name[n-6:] == "_idhcp" {
-		file = name[:n-6]
-	}
+	file := strings.TrimSuffix(strings.TrimSuffix(strings.TrimPrefix(name, "enc_"), "_idhcp"), "_typed")
 	msgs := readMsgs(filepath.Join(dir, file+".bin"))
 	var f func() uint64
 	switch name {
@@ -246,6 +259,143 @@ func main() {
 				for _, o := range d.Options.Options {
 					t += uint64(o.Code()) + 1
 				}
+			}
+			return t
+		}
+	case "dhcp6_typed_idhcp":
+		// The typed decode ours does (bench.zig `sumDhcp6Typed`): DUIDs, IA_NA and IA_PD
+		// with addresses and prefixes, DNS, domain list, preference.
+		f = func() uint64 {
+			var t uint64
+			for _, m := range msgs {
+				d, err := dhcpv6.MessageFromBytes(m)
+				if err != nil {
+					die(err)
+				}
+				x := d.TransactionID
+				t += uint64(d.MessageType) + (uint64(x[0])<<16 | uint64(x[1])<<8 | uint64(x[2]))
+				t += duidSum(d.Options.ClientID()) + duidSum(d.Options.ServerID())
+				for _, ia := range d.Options.IANA() {
+					t += uint64(binary.BigEndian.Uint32(ia.IaId[:])) + uint64(ia.T1/time.Second) + uint64(ia.T2/time.Second)
+					for _, a := range ia.Options.Addresses() {
+						for _, c := range a.IPv6Addr.To16() {
+							t += uint64(c)
+						}
+						t += uint64(a.PreferredLifetime/time.Second) + uint64(a.ValidLifetime/time.Second)
+					}
+				}
+				for _, ia := range d.Options.IAPD() {
+					t += uint64(binary.BigEndian.Uint32(ia.IaId[:])) + uint64(ia.T1/time.Second) + uint64(ia.T2/time.Second)
+					for _, p := range ia.Options.Prefixes() {
+						for _, c := range p.Prefix.IP.To16() {
+							t += uint64(c)
+						}
+						ones, _ := p.Prefix.Mask.Size()
+						t += uint64(ones) + uint64(p.PreferredLifetime/time.Second) + uint64(p.ValidLifetime/time.Second)
+					}
+				}
+				for _, ip := range d.Options.DNS() {
+					t++
+					for _, c := range ip.To16() {
+						t += uint64(c)
+					}
+				}
+				if dl := d.Options.DomainSearchList(); dl != nil {
+					for _, n := range dl.Labels {
+						t += 1 + uint64(len(n))
+					}
+				}
+				t += uint64(d.Options.Preference())
+			}
+			return t
+		}
+	case "enc_arp":
+		// Serialize the decoded layers again (the decode is not timed).
+		as := make([]layers.ARP, len(msgs))
+		for i, m := range msgs {
+			if err := as[i].DecodeFromBytes(m, gopacket.NilDecodeFeedback); err != nil {
+				die(err)
+			}
+		}
+		sb := gopacket.NewSerializeBuffer()
+		f = func() uint64 {
+			var t uint64
+			for i := range as {
+				sb.Clear()
+				if err := as[i].SerializeTo(sb, gopacket.SerializeOptions{}); err != nil {
+					die(err)
+				}
+				t += uint64(len(sb.Bytes()))
+			}
+			return t
+		}
+	case "enc_dhcp4":
+		ds := make([]layers.DHCPv4, len(msgs))
+		for i, m := range msgs {
+			if err := ds[i].DecodeFromBytes(m, gopacket.NilDecodeFeedback); err != nil {
+				die(err)
+			}
+		}
+		sb := gopacket.NewSerializeBuffer()
+		f = func() uint64 {
+			var t uint64
+			for i := range ds {
+				sb.Clear()
+				if err := ds[i].SerializeTo(sb, gopacket.SerializeOptions{}); err != nil {
+					die(err)
+				}
+				t += uint64(len(sb.Bytes()))
+			}
+			return t
+		}
+	case "enc_dhcp4_idhcp":
+		ds := make([]*dhcpv4.DHCPv4, len(msgs))
+		for i, m := range msgs {
+			d, err := dhcpv4.FromBytes(m)
+			if err != nil {
+				die(err)
+			}
+			ds[i] = d
+		}
+		f = func() uint64 {
+			var t uint64
+			for _, d := range ds {
+				t += uint64(len(d.ToBytes()))
+			}
+			return t
+		}
+	case "enc_dhcp6":
+		ds := make([]layers.DHCPv6, len(msgs))
+		for i, m := range msgs {
+			if err := ds[i].DecodeFromBytes(m, gopacket.NilDecodeFeedback); err != nil {
+				die(err)
+			}
+		}
+		sb := gopacket.NewSerializeBuffer()
+		f = func() uint64 {
+			var t uint64
+			for i := range ds {
+				sb.Clear()
+				if err := ds[i].SerializeTo(sb, gopacket.SerializeOptions{}); err != nil {
+					die(err)
+				}
+				t += uint64(len(sb.Bytes()))
+			}
+			return t
+		}
+	case "enc_dhcp6_idhcp":
+		ds := make([]dhcpv6.DHCPv6, len(msgs))
+		for i, m := range msgs {
+			d, err := dhcpv6.MessageFromBytes(m)
+			if err != nil {
+				die(err)
+			}
+			ds[i] = d
+		}
+		f = func() uint64 {
+			var t uint64
+			for _, d := range ds {
+				t += uint64(len(d.ToBytes()))
 			}
 			return t
 		}
