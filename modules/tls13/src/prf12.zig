@@ -231,3 +231,33 @@ test "prf12: SHA-384 extended master secret and server Finished (RFC 7627 §4, R
     try testing.expectEqualSlices(u8, &hex("faa551b1f57e356ade37d571f1a8e367364b731d6f393d854dd69df706dff783dca45d6382476802f73e8bf9f76c5131"), &ems);
     try testing.expectEqualSlices(u8, &hex("aae1fdaa988a6c68b33508f7"), &finishedVerifyData(.sha384, &ems, false, &sh));
 }
+
+// ── 2026-12-05 delta mutation audit: the exporter's guards and the hash lengths ──
+
+const kat_ems = hex("ca9f95cba66c4281dc1a564fba01a9dd1d9f3693429407f6801826a59d262072d2319ed096389a7f0b467725c9f9d511");
+
+test "prf12: exporter refuses each of the five reserved PRF labels (RFC 5705 §4), an unreserved one passes" {
+    var exp: [20]u8 = undefined;
+    for (reserved_labels) |l| {
+        try testing.expectError(error.ReservedLabel, exportKeyingMaterial(.sha256, &kat_ems, &kat_cr, &kat_sr, l, null, &exp));
+        try testing.expectError(error.ReservedLabel, exportKeyingMaterial(.sha256, &kat_ems, &kat_cr, &kat_sr, l, "ctx", &exp));
+    }
+    try exportKeyingMaterial(.sha256, &kat_ems, &kat_cr, &kat_sr, "EXPORTER-test", null, &exp);
+}
+
+test "prf12: exporter context: empty differs from none (RFC 5705 §4), the length bound is exactly 0xffff" {
+    // Goldens from Python 3 hmac/hashlib over the RFC 5246 §5 definition: seed = client_random + server_random +
+    // u16 length + context.
+    var exp: [20]u8 = undefined;
+    try exportKeyingMaterial(.sha256, &kat_ems, &kat_cr, &kat_sr, "EXPORTER-test", "", &exp);
+    try testing.expectEqualSlices(u8, &hex("fa0202226693d2349a1e6e00553e5049a6b3efc1"), &exp);
+    const big: [0x10000]u8 = @splat(0xa5);
+    try exportKeyingMaterial(.sha256, &kat_ems, &kat_cr, &kat_sr, "EXPORTER-test", big[0..0xffff], &exp);
+    try testing.expectEqualSlices(u8, &hex("f59d46a12c5839ce3b4117259acdfa81bf0bf1b7"), &exp);
+    try testing.expectError(error.ContextTooLong, exportKeyingMaterial(.sha256, &kat_ems, &kat_cr, &kat_sr, "EXPORTER-test", &big, &exp));
+}
+
+test "prf12: HashAlg.len is Hash.length (RFC 8446 §7.1)" {
+    try testing.expectEqual(@as(usize, 32), HashAlg.sha256.len());
+    try testing.expectEqual(@as(usize, 48), HashAlg.sha384.len());
+}
