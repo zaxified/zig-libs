@@ -166,6 +166,32 @@ httpdate, humantime, chrono and jiff (`tools/rust_fast_bench`, pinned by its `Ca
 carries the figures. The canned RFC 3339 / IMF-fixdate rows are paired with Go's canned RFC 3339 path, and the token
 engine with a layout Go does not special-case (`fmt_rfc3339_tokens`).
 
+**Parse rows across `abc5f34e6` (flexible width, strict, lenient HTTP date), A/B (measured 2026-12-05, bench shield (`~/workspace/qap/bench/shield.sh`: bench cpu 3, sibling 7 idle), ReleaseFast LLVM, Zig 0.17.1, x86_64 desktop).** Two single-file builds of the module
+(source copied under `.zig-cache`, never checked out: `d62d1ca48`, the parent, and the tree after the fix below) behind one
+driver that times the parse rows of the bench (64 inputs per op, best of five batches per run, ns per input); the two
+binaries interleaved ABAB, 6 rounds, median [min-max]:
+
+| row | before `abc5f34e6` | `abc5f34e6` tree | after the fix |
+|---|--:|--:|--:|
+| `parse_imf_canned` (`parseImfFixdate`) | 15.9 [15.3-16.7] | 31.3 [30.3-32.0] | 16.0 [15.7-16.8] |
+| `parse_imf` (`parse` + `EEE, DD MMM ...`) | 205 [203-207] | 226 [219-238] | 220 [217-223] |
+| `parse_imf_layout` | 112 [108-113] | 121 [118-125] | 115 [114-119] |
+| `parse_ymd` (`parse(s, "YYYY-MM-DD")`) | 70.3 [69.8-71.7] | 76.9 [75.2-78.7] | 75.3 [73.2-76.3] |
+| `parse_rfc3339` (`parseXsdDateTime`) | 23.4 [22.9-23.4] | 24.8 [24.4-25.7] | 25.0 [24.7-25.2] |
+| `parse_rfc3339_frac` (`parseXsdDateTimeNs`) | 38.0 [37.1-38.5] | 43.1 [41.8-43.9] | 43.5 [41.9-44.8] |
+| `parse_rfc3339_parts` (`parseRfc3339`) | 15.2 [15.1-15.3] | 14.9 [14.7-15.4] | 15.0 [14.9-15.2] |
+
+Findings: (1) `parseImfFixdate` had doubled (15.9 to 31.3 ns): `lenient` and the day-name table were runtime parameters of a shared
+`parseImfFixdateMode`, so the strict default paid the `:60` and weekday-table branches and a non-inlined `checkDayName`. They are
+`comptime` now (the three public entry points instantiate their own copy) and the row is back at its old value, inside the spread.
+(2) The token engine's `parse` rows stay 7 to 8 percent above the old value after `parseTokens` was made one instantiation per
+`ParseOptions` combination (comptime `flexible_width`/`strict`) and `dayNameNumber` was gated behind `strict`: the delta is larger
+than the spread (about 2 to 3 percent) but is not one branch we can remove, the rest being the wider `Builder`/`fieldLen` shape of the
+new code; recorded as measured, not as a regression owed a fix. (3) `parseXsdDateTime`, `parseXsdDateTimeNs` have byte-identical source
+(function md5 before and after) and still moved 6 and 14 percent between the builds: a code-layout effect of the surrounding file, not a
+source change (`parseRfc3339`, which shares the helpers, did not move). `dataframe`'s `strptime` profile (2026-11-29) is the same
+`parseTokens` effect; it no longer tokenizes per cell.
+
 ## What is deliberately not done
 - **Locale-aware month/day names** — English `Jan`…`Dec`/`Mon`…`Sun` only, no i18n hook: the CLDR data would dwarf
   the module, and neither reference ships it by default (Go has none; chrono's is opt-in).
@@ -188,12 +214,6 @@ engine with a layout Go does not special-case (`fmt_rfc3339_tokens`).
 - **Leap-second `:60` in RFC 3339 / RFC 5322** — refused by design (the grammar leads on the card).
 
 ## Backlog / deferred
-- **(2026-11-29, measure) `parseTokens` after the 2026-11-21 parse options.** A `perf` profile of `dataframe`'s
-  `strptime` bench row (1 M `%Y-%m-%d` dates, the same calls on both sides) shows `parseTokens` at 2957 samples on
-  today's main against 2250 at 2026-11-08, before `abc5f34e6` (flexible width, strict). Not yet a measurement: A/B
-  `bench-datefmt`'s parse rows across `abc5f34e6` in the shield; if the default path (no options) pays for
-  `fieldLen`/`flexible_width`, give it a branch-free fast path. `dataframe` no longer tokenizes per cell, so the
-  card there does not wait on this.
 
 ## Anchoring
 

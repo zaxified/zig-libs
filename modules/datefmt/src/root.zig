@@ -1047,7 +1047,7 @@ pub fn parsePrefixOpts(input: []const u8, fmt: []const u8, opts: ParseOptions) P
 /// How many bytes a numeric field of `width` digits takes at `input[p..]`:
 /// `width` (the caller checks the length), or with `flexible_width` 1..`width`
 /// digits when the next token cannot start with a digit.
-fn fieldLen(input: []const u8, p: usize, width: usize, toks: []const Token, idx: usize, opts: ParseOptions) usize {
+inline fn fieldLen(input: []const u8, p: usize, width: usize, toks: []const Token, idx: usize, comptime opts: ParseOptions) usize {
     if (!opts.flexible_width or startsWithDigit(toks, idx + 1)) return width;
     return findNumberEnd(input, p, width) - p;
 }
@@ -1063,7 +1063,17 @@ fn startsWithDigit(toks: []const Token, i: usize) bool {
     };
 }
 
+/// One instantiation per option combination (2026-12-05): the default `parse`
+/// path pays for neither `flexible_width` nor `strict` at run time.
 fn parseTokens(input: []const u8, toks: []const Token, consumed: *usize, opts: ParseOptions) ParseError!DateParts {
+    return switch (opts.flexible_width) {
+        inline else => |f| switch (opts.strict) {
+            inline else => |s| parseTokensT(.{ .flexible_width = f, .strict = s }, input, toks, consumed),
+        },
+    };
+}
+
+fn parseTokensT(comptime opts: ParseOptions, input: []const u8, toks: []const Token, consumed: *usize) ParseError!DateParts {
     var b = Builder{};
     var dow_seen: ?u32 = null; // weekday read from a name or `e`, for `opts.strict`
     var p: usize = 0;
@@ -1125,7 +1135,7 @@ fn parseTokens(input: []const u8, toks: []const Token, consumed: *usize, opts: P
             },
             .day_name_long, .day_name_short => {
                 const used = try parseDayName(input[p..]);
-                dow_seen = dayNameNumber(input[p .. p + used]); // checked only under `opts.strict`
+                if (opts.strict) dow_seen = dayNameNumber(input[p .. p + used]); // only `strict` reads it
                 p += used;
             },
             .day_of_week => {
@@ -2043,7 +2053,7 @@ pub fn parseImfFixdate(s: []const u8) ParseError!DateParts {
     return parseImfFixdateMode(s, false);
 }
 
-fn parseImfFixdateMode(s: []const u8, lenient: bool) ParseError!DateParts {
+fn parseImfFixdateMode(s: []const u8, comptime lenient: bool) ParseError!DateParts {
     if (s.len != imf_fixdate_len) return ParseError.InvalidFormat;
     if (!std.mem.eql(u8, s[3..5], ", ") or s[7] != ' ' or s[11] != ' ' or s[16] != ' ' or
         s[19] != ':' or s[22] != ':' or !std.mem.eql(u8, s[25..29], " GMT")) return ParseError.InvalidFormat;
@@ -2090,14 +2100,14 @@ pub fn parseHttpDateLenient(s: []const u8) ParseError!DateParts {
     return parseHttpDateMode(s, true);
 }
 
-fn parseHttpDateMode(s: []const u8, lenient: bool) ParseError!DateParts {
+fn parseHttpDateMode(s: []const u8, comptime lenient: bool) ParseError!DateParts {
     if (s.len == imf_fixdate_len and s[3] == ',') return parseImfFixdateMode(s, lenient);
     if (s.len == 24 and s[3] == ' ') return parseAsctime(s, lenient);
     return parseRfc850(s, lenient);
 }
 
 /// `checkParsed`, with the leap second `:60` allowed when `lenient`.
-fn checkHttp(p: DateParts, lenient: bool) ParseError!void {
+inline fn checkHttp(p: DateParts, comptime lenient: bool) ParseError!void {
     if (lenient and p.second == 60) {
         var q = p;
         q.second = 59;
@@ -2108,7 +2118,7 @@ fn checkHttp(p: DateParts, lenient: bool) ParseError!void {
 
 /// The day name of an HTTP date: strict -- the date's real weekday;
 /// lenient -- any of the form's names.
-fn checkDayName(name: []const u8, names: []const []const u8, p: DateParts, lenient: bool) ParseError!void {
+inline fn checkDayName(name: []const u8, comptime names: []const []const u8, p: DateParts, comptime lenient: bool) ParseError!void {
     if (lenient) {
         for (names) |n| if (std.mem.eql(u8, name, n)) return;
         return ParseError.InvalidFormat;
@@ -2118,7 +2128,7 @@ fn checkDayName(name: []const u8, names: []const []const u8, p: DateParts, lenie
 }
 
 /// `Sunday, 06-Nov-94 08:49:37 GMT`.
-fn parseRfc850(s: []const u8, lenient: bool) ParseError!DateParts {
+fn parseRfc850(s: []const u8, comptime lenient: bool) ParseError!DateParts {
     const comma = std.mem.indexOfScalar(u8, s, ',') orelse return ParseError.InvalidFormat;
     const dow_name = s[0..comma];
     const r = s[comma..];
@@ -2141,7 +2151,7 @@ fn parseRfc850(s: []const u8, lenient: bool) ParseError!DateParts {
 }
 
 /// `Sun Nov  6 08:49:37 1994`.
-fn parseAsctime(s: []const u8, lenient: bool) ParseError!DateParts {
+fn parseAsctime(s: []const u8, comptime lenient: bool) ParseError!DateParts {
     if (s[7] != ' ' or s[10] != ' ' or s[13] != ':' or s[16] != ':' or s[19] != ' ') return ParseError.InvalidFormat;
     // date3 day = 2DIGIT / ( SP DIGIT )
     const day_field = if (s[8] == ' ') s[9..10] else s[8..10];
