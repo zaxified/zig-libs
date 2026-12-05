@@ -2174,3 +2174,15 @@ test "response decoders read every field" {
     try testing.expectEqual(@as(u32, 256), e.size);
     try testing.expect((try it.next()) == null);
 }
+
+// ── 2026-12-05 delta mutation audit: the responder's side of the file services ──
+
+test "decodeFileOpenRequest: a request without a file name is MissingField" {
+    try testing.expectError(error.MissingField, decodeFileOpenRequest(&[_]u8{ 0x81, 0x01, 0x05 }));
+}
+
+test "encodeFileCloseResponse carries the invoke id, a confirmed response with the primitive [74] NULL" {
+    var out: [32]u8 = undefined;
+    const b = try encodeFileCloseResponse(7, &out);
+    try testing.expectEqualSlices(u8, &.{ 0xA1, 0x06, 0x02, 0x01, 0x07, 0x9F, 0x4A, 0x00 }, b);
+}

@@ -566,3 +566,164 @@ test "the table is bounded: the least recently used source is evicted" {
     // A recent one survived.
     try testing.expect((try fil.accept(try frame(&buf, 200, 1), &out, 1002)).duplicate);
 }
+
+// ── 2026-12-05 delta mutation audit: boundaries, raw layouts, window edges ──
+// Expected values come from IEC 62439-3 (the PRP trailer and the HSR tag layouts) and from the
+// documented window and forget semantics, never from the encoder's own output.
+
+fn plainFrame(comptime n: usize, vlan: bool) [n]u8 {
+    var f: [n]u8 = @splat(0);
+    f[6] = 0x02; // source MAC 02:..:..
+    if (vlan and n >= 18) {
+        f[12] = 0x81;
+        f[13] = 0x00;
+        f[16] = 0x88;
+        f[17] = 0xB8;
+    } else if (!vlan and n >= 14) {
+        f[12] = 0x88;
+        f[13] = 0xB8;
+    }
+    return f;
+}
+
+test "Ethernet header and trailer size edges: 14 (18 with 802.1Q) octets, a trailer of exactly 6 octets" {
+    var fil = Filter.init(.{});
+    var out: [64]u8 = undefined;
+    const f13 = plainFrame(13, false);
+    try testing.expectError(error.ShortFrame, fil.accept(&f13, &out, 0));
+    const f14 = plainFrame(14, false);
+    try testing.expectEqual(Kind.untagged, (try fil.accept(&f14, &out, 0)).kind);
+    const v18 = plainFrame(18, true);
+    try testing.expectError(error.ShortFrame, fil.accept(v18[0..17], &out, 0));
+    try testing.expectEqual(Kind.untagged, (try fil.accept(&v18, &out, 0)).kind);
+    // A frame that is nothing but the header and a six-octet trailer whose LSDU size is 6.
+    var t = plainFrame(20, false);
+    t[14] = 0x12;
+    t[15] = 0x34;
+    t[16] = 0xA0;
+    t[17] = 0x06;
+    t[18] = 0x88;
+    t[19] = 0xFB;
+    const rct = parseRct(&t).?;
+    try testing.expectEqual(@as(u16, 0x1234), rct.seq);
+    try testing.expectEqual(Lan.a, rct.lan);
+    try testing.expectEqual(@as(u12, 6), rct.lsdu_size);
+}
+
+test "appendRct writes the IEC 62439-3 trailer: SeqNr, LanId|LSDUsize (size counts the trailer), suffix; the size saturates at 0xFFF" {
+    var buf: [5006]u8 = undefined;
+    const f = plainFrame(60, false);
+    @memcpy(buf[0..60], &f);
+    // Exactly enough room.
+    const n = try appendRct(buf[0..66], 60, 0xBEEF, .b);
+    try testing.expectEqual(@as(usize, 66), n);
+    // payload 60 - 14 = 46, plus the trailer's 6 = 52 = 0x034
+    try testing.expectEqualSlices(u8, &.{ 0xBE, 0xEF, 0xB0, 0x34, 0x88, 0xFB }, buf[60..66]);
+    // 802.1Q: header 18
+    const fv = plainFrame(60, true);
+    @memcpy(buf[0..60], &fv);
+    _ = try appendRct(&buf, 60, 1, .a);
+    try testing.expectEqualSlices(u8, &.{ 0x00, 0x01, 0xA0, 0x30, 0x88, 0xFB }, buf[60..66]);
+    // A frame whose payload exceeds 12 bits.
+    @memset(buf[0..5000], 0);
+    buf[12] = 0x88;
+    buf[13] = 0xB8;
+    _ = try appendRct(&buf, 5000, 2, .a);
+    try testing.expectEqualSlices(u8, &.{ 0x00, 0x02, 0xAF, 0xFF, 0x88, 0xFB }, buf[5000..5006]);
+}
+
+test "encodeHsr writes the IEC 62439-3 tag in front of the encapsulated EtherType, behind an 802.1Q tag when there is one" {
+    var out: [5100]u8 = undefined;
+    const plain = plainFrame(60, false);
+    const t = try encodeHsr(&plain, 0xA, 0x1234, &out);
+    try testing.expectEqual(@as(usize, 66), t.len);
+    // size = octets from the encapsulated EtherType to the end = 60 - 12 = 48 = 0x030
+    try testing.expectEqualSlices(u8, &.{ 0x89, 0x2F, 0xA0, 0x30, 0x12, 0x34, 0x88, 0xB8 }, t[12..20]);
+    try testing.expectEqualSlices(u8, plain[0..12], t[0..12]);
+    const tag = parseHsr(t).?;
+    try testing.expectEqual(@as(u4, 0xA), tag.path);
+    try testing.expectEqual(@as(u12, 48), tag.lsdu_size);
+    try testing.expectEqual(@as(u16, 0x1234), tag.seq);
+    const pv = plainFrame(60, true);
+    const tv = try encodeHsr(&pv, 1, 7, &out);
+    try testing.expectEqualSlices(u8, &.{ 0x81, 0x00 }, tv[12..14]);
+    try testing.expectEqualSlices(u8, &.{ 0x89, 0x2F, 0x10, 0x2C, 0x00, 0x07, 0x88, 0xB8 }, tv[16..24]);
+    // The size saturates at 0xFFF.
+    var big: [5000]u8 = @splat(0);
+    big[12] = 0x88;
+    big[13] = 0xB8;
+    const tb = try encodeHsr(&big, 0xA, 3, &out);
+    try testing.expectEqualSlices(u8, &.{ 0xAF, 0xFF }, tb[14..16]);
+    // The shortest plain frame that has an EtherType, with exactly enough room.
+    const tiny = plainFrame(14, false);
+    const tt = try encodeHsr(&tiny, 0, 1, out[0..20]);
+    try testing.expectEqual(@as(usize, 20), tt.len);
+    // A tag with nothing behind it but the encapsulated EtherType is a tag; stripping it needs exactly 14 octets.
+    try testing.expect(parseHsr(tt) != null);
+    var plain_out: [14]u8 = undefined;
+    const s = try stripHsr(tt, &plain_out);
+    try testing.expectEqualSlices(u8, &tiny, s);
+}
+
+test "sequence window edges: a jump of exactly 64, a step back of exactly 64, the previous newest stays remembered" {
+    var out: [64]u8 = undefined;
+    var buf: [512]u8 = undefined;
+    const frame = struct {
+        fn f(b: *[512]u8, seq: u16) ![]const u8 {
+            const plain = try gooseFrame(1, 1, false, b);
+            const n = try appendRct(b, plain.len, seq, .a);
+            return b[0..n];
+        }
+    }.f;
+    // Two forward jumps in a row: the newest of the first is still remembered after the second.
+    var fil = Filter.init(.{ .forget_ms = 0 });
+    try testing.expect(!(try fil.accept(try frame(&buf, 10), &out, 0)).duplicate);
+    try testing.expect(!(try fil.accept(try frame(&buf, 12), &out, 0)).duplicate);
+    try testing.expect(!(try fil.accept(try frame(&buf, 14), &out, 0)).duplicate);
+    try testing.expect((try fil.accept(try frame(&buf, 12), &out, 0)).duplicate);
+    try testing.expect((try fil.accept(try frame(&buf, 10), &out, 0)).duplicate);
+    // 64 ahead forgets everything (the window is 64 wide: offsets 0..63) and 64 behind is a restart, not a late copy.
+    fil = Filter.init(.{ .forget_ms = 0 });
+    try testing.expect(!(try fil.accept(try frame(&buf, 100), &out, 0)).duplicate);
+    try testing.expect(!(try fil.accept(try frame(&buf, 164), &out, 0)).duplicate);
+    try testing.expect(!(try fil.accept(try frame(&buf, 100), &out, 0)).duplicate);
+    // 63 behind is still inside.
+    fil = Filter.init(.{ .forget_ms = 0 });
+    try testing.expect(!(try fil.accept(try frame(&buf, 200), &out, 0)).duplicate);
+    try testing.expect(!(try fil.accept(try frame(&buf, 137), &out, 0)).duplicate);
+    try testing.expect((try fil.accept(try frame(&buf, 137), &out, 0)).duplicate);
+    // A restart clears the window: the bits of the old counter are not carried over.
+    fil = Filter.init(.{ .forget_ms = 0 });
+    _ = try fil.accept(try frame(&buf, 1000), &out, 0);
+    _ = try fil.accept(try frame(&buf, 1002), &out, 0);
+    try testing.expect(!(try fil.accept(try frame(&buf, 700), &out, 0)).duplicate);
+    try testing.expect(!(try fil.accept(try frame(&buf, 698), &out, 0)).duplicate);
+}
+
+test "forget time: the edge is inclusive, and every new or late-but-new frame renews it" {
+    var out: [64]u8 = undefined;
+    var buf: [512]u8 = undefined;
+    const frame = struct {
+        fn f(b: *[512]u8, seq: u16) ![]const u8 {
+            const plain = try gooseFrame(1, 1, false, b);
+            const n = try appendRct(b, plain.len, seq, .a);
+            return b[0..n];
+        }
+    }.f;
+    var fil = Filter.init(.{ .forget_ms = 400 });
+    _ = try fil.accept(try frame(&buf, 5), &out, 0);
+    // Exactly forget_ms later the source is forgotten: the same number is new again.
+    try testing.expect(!(try fil.accept(try frame(&buf, 5), &out, 400)).duplicate);
+    // 399 ms is still inside.
+    try testing.expect((try fil.accept(try frame(&buf, 5), &out, 799)).duplicate);
+    // A forward step renews the timer.
+    fil = Filter.init(.{ .forget_ms = 400 });
+    _ = try fil.accept(try frame(&buf, 1), &out, 0);
+    _ = try fil.accept(try frame(&buf, 2), &out, 300);
+    try testing.expect((try fil.accept(try frame(&buf, 2), &out, 500)).duplicate);
+    // So does a late copy that was new.
+    fil = Filter.init(.{ .forget_ms = 400 });
+    _ = try fil.accept(try frame(&buf, 10), &out, 0);
+    try testing.expect(!(try fil.accept(try frame(&buf, 8), &out, 300)).duplicate);
+    try testing.expect((try fil.accept(try frame(&buf, 8), &out, 500)).duplicate);
+}

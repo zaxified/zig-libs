@@ -1819,3 +1819,292 @@ test "a data attribute that merely names a long structure type does not make the
     const do_types = [_]scl.DoType{.{ .id = "DX", .das = &enum_da }};
     try checkTypeGraph(.{ .do_types = &do_types, .da_types = da_types });
 }
+
+// ── delta audit 2026-12-05: the single-line diagram, SmvOpts and carried namespaces ──
+
+/// A substation in which every level, every kind of child and every kind of
+/// carried element occurs alone as well as together, so a writer that tests
+/// "is this element empty" with one condition too many loses content.
+const rich_scd =
+    \\<?xml version="1.0" encoding="UTF-8"?>
+    \\<SCL xmlns="http://www.iec.ch/61850/2007/SCL" xmlns:ext="urn:vendor:ext" version="2007" revision="B" release="4">
+    \\  <Header id="X"/>
+    \\  <Substation name="S" desc="d" xmlns:ext="urn:other">
+    \\    <Text>st</Text>
+    \\    <Private type="p"/>
+    \\    <PowerTransformer name="P0"><LNode iedName="A" lnClass="L0"/></PowerTransformer>
+    \\    <GeneralEquipment name="G0" type="AXN"><LNode iedName="A" lnClass="L1"/></GeneralEquipment>
+    \\    <LNode iedName="A" lnClass="L2" lnInst="1"/>
+    \\    <LNode lnClass="L3"/>
+    \\    <LNode iedName="" lnClass="L4"/>
+    \\    <VoltageLevel name="V1" nomFreq="50" numPhases="3">
+    \\      <Text>vt</Text>
+    \\      <PowerTransformer name="P1" virtual="true">
+    \\        <Text>pt</Text>
+    \\        <LNode iedName="A" lnClass="L5"/>
+    \\        <Terminal name="t" cNodeName="n" connectivityNode="S/V1/B1/n"/>
+    \\        <TransformerWinding name="W" type="PTW" virtual="true"><Text>wt</Text><LNode iedName="A" lnClass="L6"/><Terminal cNodeName="n" connectivityNode="S/V1/B1/n"/><SubEquipment name="se"/></TransformerWinding>
+    \\        <SubEquipment name="ps"/>
+    \\      </PowerTransformer>
+    \\      <GeneralEquipment name="G1" type="AXN"><LNode iedName="A" lnClass="LF"/><Terminal cNodeName="n" connectivityNode="c"/></GeneralEquipment>
+    \\      <LNode iedName="A" lnClass="L7"/>
+    \\      <Voltage multiplier="k">  110  </Voltage>
+    \\      <Bay name="B1" desc="b">
+    \\        <Text>bt</Text>
+    \\        <PowerTransformer name="P2" type="PTR"><LNode iedName="A" lnClass="L8"/></PowerTransformer>
+    \\        <GeneralEquipment name="G2" type="AXN"><LNode iedName="A" lnClass="L9"/></GeneralEquipment>
+    \\        <LNode iedName="A" lnClass="LA"/>
+    \\        <ConductingEquipment name="C1" type="CBR"><LNode iedName="A" lnClass="LB"/></ConductingEquipment>
+    \\        <ConductingEquipment name="C2" type="DIS"><SubEquipment name="x"/></ConductingEquipment>
+    \\        <ConnectivityNode name="n" pathName="S/V1/B1/n" desc="cn"/>
+    \\        <Function name="bf"/>
+    \\      </Bay>
+    \\      <Function name="vf"/>
+    \\    </VoltageLevel>
+    \\    <VoltageLevel name="LV"><Voltage unit="A" multiplier="m">5</Voltage></VoltageLevel>
+    \\    <VoltageLevel name="LB"><Bay name="b"/></VoltageLevel>
+    \\    <VoltageLevel name="LG"><GeneralEquipment name="g" type="AXN"/></VoltageLevel>
+    \\    <VoltageLevel name="LP"><PowerTransformer name="p"/></VoltageLevel>
+    \\    <VoltageLevel name="LL"><LNode iedName="A" lnClass="LC"/></VoltageLevel>
+    \\    <VoltageLevel name="LX" xmlns:x="urn:vendor:ext"><Function name="fx"/><x:Mark/></VoltageLevel>
+    \\    <VoltageLevel name="LE"/>
+    \\    <VoltageLevel name="LH">
+    \\      <Bay name="be"><ConductingEquipment name="c" type="CBR"/></Bay>
+    \\      <Bay name="bg"><GeneralEquipment name="g" type="AXN"/></Bay>
+    \\      <Bay name="bp"><PowerTransformer name="p"/></Bay>
+    \\      <Bay name="bc"><ConnectivityNode name="n" pathName="p"/></Bay>
+    \\      <Bay name="bl"><LNode lnClass="LD"/></Bay>
+    \\      <Bay name="bx"><Function name="f"/></Bay>
+    \\      <Bay name="b0"/>
+    \\      <Bay name="bq">
+    \\        <PowerTransformer name="p1"><TransformerWinding name="w" type="PTW"/></PowerTransformer>
+    \\        <PowerTransformer name="p2"><Terminal cNodeName="n" connectivityNode="c"/></PowerTransformer>
+    \\        <PowerTransformer name="p3"><LNode lnClass="LE"/></PowerTransformer>
+    \\        <PowerTransformer name="p4"><SubEquipment name="s"/></PowerTransformer>
+    \\      </Bay>
+    \\    </VoltageLevel>
+    \\    <Function name="sf"/>
+    \\    <ext:Mark/>
+    \\  </Substation>
+    \\  <IED name="A">
+    \\    <AccessPoint name="P"><Server>
+    \\      <LDevice inst="LD0">
+    \\        <LN0 lnClass="LLN0" inst="" lnType="L">
+    \\          <SampledValueControl name="M1" smvID="m" confRev="bad" smpRate="1" nofASDU="1"><SmvOpts refreshTime="true" sampleSynchronized="true" sampleRate="true" dataSet="true" security="true" timestamp="true" synchSourceId="true"/><Private type="x"/></SampledValueControl>
+    \\          <SampledValueControl name="M2" confRev="0"><SmvOpts sampleRate="true"/><Private type="y"/></SampledValueControl>
+    \\          <SampledValueControl name="M3"><SmvOpts/></SampledValueControl>
+    \\        </LN0>
+    \\        <LN lnClass="XCBR" inst="1" lnType="X"><SampledValueControl name="U1" multicast="false"/></LN>
+    \\      </LDevice>
+    \\    </Server></AccessPoint>
+    \\  </IED>
+    \\  <DataTypeTemplates>
+    \\    <LNodeType id="L" lnClass="LLN0"><DO name="Mod" type="MOD"/></LNodeType>
+    \\    <LNodeType id="X" lnClass="XCBR"><DO name="Mod" type="MOD"/></LNodeType>
+    \\    <DOType id="MOD" cdc="ENC"><DA name="stVal" fc="ST" bType="INT32"/></DOType>
+    \\  </DataTypeTemplates>
+    \\</SCL>
+;
+
+fn weighExtras(e: scl.Extras) usize {
+    return e.head.len + e.tail.len;
+}
+
+fn weighEquipment(e: scl.Equipment) usize {
+    return 1 + e.terminals.len + e.lnodes.len + weighExtras(e.extras);
+}
+
+fn weighTransformer(p: scl.PowerTransformer) usize {
+    var n: usize = 1 + p.terminals.len + p.lnodes.len + weighExtras(p.extras);
+    for (p.windings) |w| n += weighEquipment(w);
+    return n;
+}
+
+/// How many elements the model holds below (and including) one substation.
+fn weighSubstation(s: scl.Substation) usize {
+    var n: usize = 1 + s.lnodes.len + weighExtras(s.extras);
+    for (s.general_equipment) |e| n += weighEquipment(e);
+    for (s.power_transformers) |p| n += weighTransformer(p);
+    for (s.voltage_levels) |v| {
+        n += 1 + @as(usize, @intFromBool(v.voltage != null)) + v.lnodes.len + weighExtras(v.extras);
+        for (v.general_equipment) |e| n += weighEquipment(e);
+        for (v.power_transformers) |p| n += weighTransformer(p);
+        for (v.bays) |b| {
+            n += 1 + b.lnodes.len + b.connectivity_nodes.len + weighExtras(b.extras);
+            for (b.equipment) |e| n += weighEquipment(e);
+            for (b.general_equipment) |e| n += weighEquipment(e);
+            for (b.power_transformers) |p| n += weighTransformer(p);
+        }
+    }
+    return n;
+}
+
+fn checkRichModel(doc: *const scl.Scl, source_elements: usize) !void {
+    const sub = doc.substations[0];
+    // Independent of the writer: the start tags the source has below <Substation>.
+    try testing.expectEqual(source_elements, weighSubstation(sub));
+    try testing.expectEqual(@as(usize, 12), sub.boundLnodeCount());
+    try testing.expectEqualStrings("PTR", sub.power_transformers[0].type);
+    try testing.expectEqualStrings("PTR", sub.voltage_levels[0].power_transformers[0].type);
+    try testing.expect(sub.voltage_levels[0].power_transformers[0].virtual);
+    try testing.expect(!sub.power_transformers[0].virtual);
+    try testing.expect(sub.voltage_levels[0].power_transformers[0].windings[0].virtual);
+    try testing.expectEqualStrings("3", sub.voltage_levels[0].num_phases);
+    try testing.expectEqualStrings("", sub.voltage_levels[1].num_phases);
+    // A Voltage without a unit is volts, and its text is trimmed.
+    const v0 = sub.voltage_levels[0].voltage.?;
+    try testing.expectEqualStrings("110", v0.value);
+    try testing.expectEqualStrings("V", v0.unit);
+    try testing.expectEqualStrings("k", v0.multiplier);
+    const v1 = sub.voltage_levels[1].voltage.?;
+    try testing.expectEqualStrings("5", v1.value);
+    try testing.expectEqualStrings("A", v1.unit);
+    try testing.expectEqualStrings("m", v1.multiplier);
+    // Text and Private are carried first, everything else after the children.
+    try testing.expectEqual(@as(usize, 2), sub.extras.head.len);
+    try testing.expectEqual(@as(usize, 2), sub.extras.tail.len);
+    try testing.expectEqualStrings("Text", sub.extras.head[0].local);
+    try testing.expectEqualStrings("Private", sub.extras.head[1].local);
+    try testing.expectEqualStrings("Function", sub.extras.tail[0].local);
+    try testing.expectEqual(@as(usize, 1), sub.voltage_levels[0].extras.head.len);
+    try testing.expectEqual(@as(usize, 1), sub.voltage_levels[0].extras.tail.len);
+    try testing.expectEqualStrings("Text", sub.voltage_levels[0].extras.head[0].local);
+    try testing.expectEqualStrings("Function", sub.voltage_levels[0].extras.tail[0].local);
+    const bay = sub.voltage_levels[0].bays[0];
+    try testing.expectEqual(@as(usize, 1), bay.extras.head.len);
+    try testing.expectEqualStrings("Text", bay.extras.head[0].local);
+    try testing.expectEqualStrings("Function", bay.extras.tail[0].local);
+    // Prefixes redeclared below the root keep the namespace the file means.
+    try testing.expectEqualStrings("urn:other", sub.extras.find("Mark").?.uri);
+    try testing.expectEqualStrings("urn:vendor:ext", sub.voltage_levels[6].extras.find("Mark").?.uri);
+    try testing.expect(sub.voltage_levels[6].extras.find("Function") != null);
+}
+
+test "emit: every level of the single-line diagram keeps every kind of child, alone or together" {
+    var doc = try scl.parse(testing.allocator, rich_scd, .{});
+    defer doc.deinit();
+    const from = std.mem.find(u8, rich_scd, "<Substation").?;
+    const to = std.mem.find(u8, rich_scd, "</Substation>").?;
+    const section = rich_scd[from..to];
+    const elements = std.mem.count(u8, section, "<") - std.mem.count(u8, section, "</");
+    try checkRichModel(&doc, elements);
+
+    const out = try emitParsed(testing.allocator, &doc, .{});
+    defer testing.allocator.free(out);
+    var again = try scl.parse(testing.allocator, out, .{});
+    defer again.deinit();
+    try checkRichModel(&again, elements);
+    // The default unit is not written back, a unit that is not volts is.
+    try testing.expectEqual(@as(usize, 0), std.mem.count(u8, out, "unit=\"V\""));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "unit=\"A\""));
+
+    const out2 = try emitParsed(testing.allocator, &again, .{});
+    defer testing.allocator.free(out2);
+    try testing.expectEqualStrings(out, out2);
+}
+
+fn checkRichSmv(doc: *const scl.Scl) !void {
+    const ln0 = doc.ieds[0].access_points[0].devices[0].lns[0];
+    const all = ln0.smv_controls[0].opts;
+    try testing.expect(all.refresh_time and all.sample_synchronized and all.sample_rate and all.data_set);
+    try testing.expect(all.security and all.timestamp and all.synch_source_id);
+    // A malformed confRev reads as the default, an explicit zero stays zero.
+    try testing.expectEqual(@as(u32, 1), ln0.smv_controls[0].conf_rev);
+    try testing.expectEqual(@as(u32, 0), ln0.smv_controls[1].conf_rev);
+    // One flag set sets exactly that flag, and a sibling that is not SmvOpts does not reset it.
+    const one = ln0.smv_controls[1].opts;
+    try testing.expect(one.sample_rate);
+    try testing.expect(!one.refresh_time and !one.sample_synchronized and !one.data_set);
+    try testing.expect(!one.security and !one.timestamp and !one.synch_source_id);
+    const none = ln0.smv_controls[2].opts;
+    try testing.expect(!none.sample_rate and !none.refresh_time and !none.sample_synchronized and !none.data_set);
+    try testing.expect(!none.security and !none.timestamp and !none.synch_source_id);
+    try testing.expectEqual(@as(u32, 1), ln0.smv_controls[2].conf_rev);
+}
+
+test "SampledValueControl: SmvOpts flags, confRev defaults and a non-SmvOpts child survive parse and emit" {
+    var doc = try scl.parse(testing.allocator, rich_scd, .{});
+    defer doc.deinit();
+    try checkRichSmv(&doc);
+    const out = try emitParsed(testing.allocator, &doc, .{});
+    defer testing.allocator.free(out);
+    var again = try scl.parse(testing.allocator, out, .{});
+    defer again.deinit();
+    try checkRichSmv(&again);
+}
+
+test "resolve: a logical node has the MS constraint for multicast blocks only and US for unicast only" {
+    var doc = try scl.parse(testing.allocator, rich_scd, .{});
+    defer doc.deinit();
+    var model = try scl.resolve(&doc, testing.allocator, "A");
+    defer model.deinit();
+    // LLN0 holds multicast blocks only, XCBR1 a unicast one only.
+    try testing.expect(model.has("ALD0", "LLN0$MS"));
+    try testing.expect(model.has("ALD0", "LLN0$MS$M1"));
+    try testing.expect(!model.has("ALD0", "LLN0$US"));
+    try testing.expect(model.has("ALD0", "XCBR1$US"));
+    try testing.expect(model.has("ALD0", "XCBR1$US$U1"));
+    try testing.expect(!model.has("ALD0", "XCBR1$MS"));
+    // Only DstAddress is a structure: no other attribute has members.
+    try testing.expect(model.has("ALD0", "LLN0$MS$M1$DstAddress$APPID"));
+    try testing.expect(!model.has("ALD0", "LLN0$MS$M1$MsvID$APPID"));
+    try testing.expect(!model.has("ALD0", "LLN0$MS$M1$SvEna$APPID"));
+    try testing.expect(!model.has("ALD0", "XCBR1$US$U1$UsvID$APPID"));
+}
+
+test "a Substation section with a required attribute missing is MissingAttribute" {
+    const head =
+        \\<SCL xmlns="http://www.iec.ch/61850/2007/SCL" version="2007" revision="B" release="4"><Header id="X"/>
+    ;
+    const sub_open = "<Substation name=\"S\">";
+    const cases = [_][]const u8{
+        "<Substation/>",
+        sub_open ++ "<VoltageLevel/></Substation>",
+        sub_open ++ "<VoltageLevel name=\"V\"><Bay/></VoltageLevel></Substation>",
+        sub_open ++ "<PowerTransformer/></Substation>",
+        sub_open ++ "<PowerTransformer name=\"P\"><TransformerWinding type=\"PTW\"/></PowerTransformer></Substation>",
+        sub_open ++ "<GeneralEquipment type=\"AXN\"/></Substation>",
+        sub_open ++ "<VoltageLevel name=\"V\"><Bay name=\"B\"><ConductingEquipment type=\"X\"/></Bay></VoltageLevel></Substation>",
+        sub_open ++ "<LNode iedName=\"A\"/></Substation>",
+        sub_open ++ "<PowerTransformer name=\"P\"><Terminal connectivityNode=\"c\"/></PowerTransformer></Substation>",
+        sub_open ++ "<PowerTransformer name=\"P\"><Terminal cNodeName=\"n\"/></PowerTransformer></Substation>",
+        sub_open ++ "<VoltageLevel name=\"V\"><Bay name=\"B\"><ConnectivityNode pathName=\"p\"/></Bay></VoltageLevel></Substation>",
+        sub_open ++ "<VoltageLevel name=\"V\"><Bay name=\"B\"><ConnectivityNode name=\"n\"/></Bay></VoltageLevel></Substation>",
+        "<IED name=\"A\"><AccessPoint name=\"P\"><Server><LDevice inst=\"D\"><LN0 lnClass=\"LLN0\" inst=\"\" lnType=\"L\"><SampledValueControl/></LN0></LDevice></Server></AccessPoint></IED>",
+    };
+    for (cases) |body| {
+        const src = try std.fmt.allocPrint(testing.allocator, "{s}{s}</SCL>", .{ head, body });
+        defer testing.allocator.free(src);
+        try testing.expectError(error.MissingAttribute, scl.parse(testing.allocator, src, .{}));
+    }
+    // The same documents with the attribute present parse.
+    const fixed = head ++ sub_open ++ "<PowerTransformer name=\"P\"><Terminal cNodeName=\"n\" connectivityNode=\"c\"/></PowerTransformer></Substation></SCL>";
+    var ok = try scl.parse(testing.allocator, fixed, .{});
+    ok.deinit();
+}
+
+test "emit: a prefix declared on the element itself is written once" {
+    var doc = try scl.parse(testing.allocator, scd_source, .{});
+    defer doc.deinit();
+    const out = try emitParsed(testing.allocator, &doc, .{});
+    defer testing.allocator.free(out);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "xmlns:inner="));
+}
+
+test "emit: a carried element that is not well-formed XML is IllegalCharacter, not an allocation failure" {
+    // Injection: an element no parser would hand out (text with a control
+    // character), built by hand so the serialiser itself refuses it.
+    const text = [_]xml.Child{.{ .content = .{ .text = "a\x01b" }, .span = .{ .start = 0, .end = 0 } }};
+    const bad = xml.Element{
+        .prefix = "",
+        .local = "x",
+        .uri = "",
+        .ns_decls = &.{},
+        .attributes = &.{},
+        .children = &text,
+        .parent = null,
+        .span = .{ .start = 0, .end = 0 },
+    };
+    const raw = [_]scl.Raw{&bad};
+    try testing.expectError(error.IllegalCharacter, emit(testing.allocator, .{ .extras = .{ .tail = &raw } }, .{}));
+}
