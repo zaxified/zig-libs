@@ -30,6 +30,7 @@
 //! `.declared_node_id` carries an actual verification.
 
 const std = @import("std");
+const hexToBytes = @import("testkit").hex.bytes;
 const Allocator = std.mem.Allocator;
 const k256 = @import("k256");
 const bech32raw = @import("bech32_raw.zig");
@@ -667,12 +668,6 @@ fn encodeBody(allocator: Allocator, params: EncodeParams, sign_input: SignInput)
 
 const testing = std.testing;
 const testkit = @import("testkit");
-
-fn hexToBytes(comptime n: usize, hex: []const u8) [n]u8 {
-    var out: [n]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
 
 // BOLT#11's own worked examples are all signed with this private key, node
 // ID `03e7156ae33b0a208d0744199163177e909e80176e55d97a2f221ede0f934dd9ad`.

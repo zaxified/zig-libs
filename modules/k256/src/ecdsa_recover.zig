@@ -32,6 +32,7 @@
 //! implemented generically.
 
 const std = @import("std");
+const specHex = @import("testkit").hex.bytes;
 const group = @import("group.zig");
 const scalarmod = @import("scalar.zig");
 const fieldmod = @import("field.zig");
@@ -435,12 +436,6 @@ test "recoverPubkey: r=0 and s=0 are rejected (error.InvalidScalar), not silentl
 // secp256k1 section. BOLT#11 is the published secp256k1 RFC-6979 artifact
 // this repository actually has offline, and it pins the nonce just as
 // tightly: the signature is a function of it.
-fn specHex(comptime n: usize, comptime hex: []const u8) [n]u8 {
-    var out: [n]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
-
 const spec_privkey = specHex(32, "e126f68f7eafcc8b74f54d269fe206be715000f94dac067d1c04a8ca3b2db734");
 const spec_node_id = specHex(33, "03e7156ae33b0a208d0744199163177e909e80176e55d97a2f221ede0f934dd9ad");
 const spec_hash = specHex(32, "6daf4d488be41ce7cbb487cab1ef2975e5efcea879b20d421f0ef86b07cbb987");

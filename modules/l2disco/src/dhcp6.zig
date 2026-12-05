@@ -24,6 +24,7 @@
 //! RFC 4075 (SNTP servers). No third-party DHCPv6 source was consulted.
 
 const std = @import("std");
+const hex = @import("testkit").hex.literal;
 const testing = std.testing;
 // Test-only (`build.zig`'s `test_deps`, never `deps`): the fuzz corpus seed
 // helpers, in the format `std.testing.Smith` actually reads.
@@ -939,12 +940,6 @@ pub const Builder = struct {
 };
 
 // ── tests ────────────────────────────────────────────────────────────────────
-
-fn hex(comptime s: []const u8) [s.len / 2]u8 {
-    var out: [s.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
 
 fn hp(comptime s: []const u8) *const [s.len / 2]u8 {
     const v = comptime hex(s);

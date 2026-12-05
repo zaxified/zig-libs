@@ -8,16 +8,11 @@
 //! the wrong frame type and an unknown even record.
 
 const std = @import("std");
+const hex = @import("testkit").hex.alloc;
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const message = @import("message.zig");
 const v2 = @import("bolt2_v2.zig");
-
-fn hex(a: Allocator, s: []const u8) ![]u8 {
-    const out = try a.alloc(u8, s.len / 2);
-    _ = try std.fmt.hexToBytes(out, s);
-    return out;
-}
 
 const cid = blk: {
     var b: [32]u8 = undefined;

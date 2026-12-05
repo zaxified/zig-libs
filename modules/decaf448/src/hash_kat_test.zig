@@ -36,6 +36,7 @@
 //! fails the test rather than agreeing with it.
 
 const std = @import("std");
+const hexN = @import("testkit").hex.bytes;
 const testing = std.testing;
 
 const element = @import("element.zig");
@@ -43,13 +44,6 @@ const scalar = @import("scalar.zig");
 const hash = @import("hash.zig");
 
 const Element = element.Element;
-
-fn hexN(comptime n: usize, comptime hex: *const [2 * n:0]u8) [n]u8 {
-    @setEvalBranchQuota(100_000);
-    var buf: [n]u8 = undefined;
-    _ = std.fmt.hexToBytes(&buf, hex) catch unreachable;
-    return buf;
-}
 
 // ── RFC 9380 Appendix K.6: expand_message_xof(SHAKE256) ──────────────────
 

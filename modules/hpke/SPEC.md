@@ -8,7 +8,7 @@
 
 **Ahead:** feature — psk, auth and auth_psk modes (Go 1.26 `crypto/hpke` is base mode only; one-stage psk per draft-ietf-hpke-hpke §5.1), ML-KEM-512 and the TurboSHAKE128/256 KDFs (Go skips both of its own vectors; here they pass byte-exact, `kat_go_test.zig`) (measured 2026-10-31)
 
-**Audit:** review 2026-11-01 · mutation 2026-12-04 (412/492, 80 eq) · src cb626bd8a6e184f6
+**Audit:** review 2026-11-01 · mutation 2026-12-05 (412/492, 80 eq) · src 7fdceb4adf987917
 
 **Hardening:** fuzz 2026-10-31 (pq KEMs and one-stage KDFs: `hpke-pq-kem`/`hpke-pq-kdf`, 8 × 100,000 runs clean, every reach label hit, 8 planted mutants caught; RFC 9180 harnesses 2026-10-10, 200,000-run budget, HPKE_FUZZ) · ct 2026-10-31 (ctgrind: pq decap per family + one-stage schedule added, P-384 rows 0 contexts on the `p384` module; every nonzero context attributed; 2026-11-21 X448 decap / authDecap rows added, every context itemized) · panic 2026-10-31 (sweep + blind review: export length past 255·Nh → `LabelTooLong`, `out` zeroed on every error path, i2osp/os2ip checked panics; delta audit 27/27; pq/kdf/schedule blind review 2026-10-31: 2 MED fixed — stale or garbage expanded AES key — and an over-long plaintext refused instead of the AEAD's panic)
 
@@ -626,6 +626,7 @@ fuzz drivers and the stack probe run inside it), `zig build interop-hpke`
 - **Open:** one-stage `psk` mode has no published vector (*Backlog / deferred*).
   Every other surface this module implements has an external vector or the live oracle.
 - **Delta audit 2026-12-04 (src since the 2026-11-25 whole-module run, base 483441fe6):** test-only. The diff extends the dead-stack probes (`stackprobe_test.zig`, `stackprobe3_test.zig`); no production line changed, so no mutants were generated. The card's counts are carried and its `src` refreshed.
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Performance
 

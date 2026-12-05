@@ -6,7 +6,7 @@
 
 **Scope:** core — RFC 9496 decaf448 as in RustCrypto `ed448-goldilocks` (surveyed 2026-09-30; re-assessed 2026-10-06 against that survey, no new survey: mvp -> core after the full scalar field — sub/negate/invert/random/wide reduction — and `hash_to_decaf448`/RFC 9497 `HashToScalar` landed)
 
-**Audit:** review 2026-07-18 · mutation 2026-12-04 (117/129, 12 eq) · src dfdfe77ccdd7923e
+**Audit:** review 2026-07-18 · mutation 2026-12-05 (117/129, 12 eq) · src f00f5363cc5ddafd
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DECAF448_FUZZ; decode at 1/2, group at 1/8, hash at 1/4 of it) · ct 2026-08-11 (ctgrind)
 
@@ -205,7 +205,7 @@ Run: `scripts/modtest decaf448`. `gate.core_implemented` is `true`; with it `fal
   as `>=` and dropped), 7 killed, 0 open. `ctgrind.sh --check decaf448`: counts unchanged. No defect, no new test.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Mutation run (2026-11-25, whole module):** 122 mutants over every production file (`element.zig`, `scalar.zig`, `modinv.zig`, `hash.zig`, `root.zig`), the stack burns and wipes included as one-site ReleaseFast builds against `stackprobe_test.zig`: 110 killed, 12 equivalent or unobservable, 0 open. Equivalent: five sign-mask shifts by 62 instead of 63 in `modinv.zig` (the values stay far below 2^62); `isUnit` testing the low limb only (the module's one modulus is the prime l); three wipe pairs where one wipe alone stays green and removing both turns the probe red (`scalarMul`'s burn and the `wide` wipe; `randomValue`'s `buf` wipe and its burn). Unobservable: the `(t.v & se)` / `(t.r & se)` terms of `updateDE` (they keep d and e inside the proven (-2m, m) range; the final correction makes the division exact either way and no input found breaks the range without them) and the `errdefer` wipe in `randomUnburned` (needs an Io whose `randomSecure` fails). The 2026-11-21 run's three open stack mutants are closed (two killed, one equivalent as above).
-
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## What is deliberately not done
 

@@ -49,6 +49,7 @@
 //! `../SPEC.md` for the exact list of typed vs. raw fields.
 
 const std = @import("std");
+const hexToBytes = @import("testkit").hex.bytes;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const lnwire = @import("lnwire");
@@ -893,12 +894,6 @@ const testing = std.testing;
 const seed = @import("testkit").fuzz.seedHex;
 const offers_kat = @import("bolt12_offers_kat_vectors.zig");
 const format_string_kat = @import("bolt12_format_string_kat_vectors.zig");
-
-fn hexToBytes(comptime n: usize, hex: []const u8) [n]u8 {
-    var out: [n]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
 
 // Hand-built (not fetched from a spec vector -- BOLT#12's own JSON test
 // vectors are invoice_request/invoice-oriented, out of this pass's scope)

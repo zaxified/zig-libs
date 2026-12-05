@@ -3,14 +3,7 @@
 //! black-box oracle: the request bytes it sends and the scripted authenticator
 //! responses it was given, per PIN operation and protocol.
 const std = @import("std");
-
-/// Comptime hex decoder for the tables below.
-pub fn hex(comptime s: []const u8) [s.len / 2]u8 {
-    var out: [s.len / 2]u8 = undefined;
-    @setEvalBranchQuota(1_000_000);
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
+pub const hex = @import("testkit").hex.literal;
 
 pub const Case = struct {
     name: []const u8,

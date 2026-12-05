@@ -6,7 +6,7 @@
 
 **Scope:** core — snarkjs 0.7.6 + circom 2.2.3 (reference), rapidsnark v0.0.8, arkworks-rs/groth16 0.6.0 (surveyed 2026-10-05)
 
-**Audit:** review 2026-10-02 · mutation 2026-11-28 (592/646, 54 eq) · src af6f658f21dcd9a7
+**Audit:** review 2026-10-02 · mutation 2026-12-05 (592/646, 54 eq) · src c1cbc83e1b531624
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, GROTH16_FUZZ) · ct 2026-10-09 (ctgrind)
 
@@ -377,7 +377,7 @@ stderr). Test classes:
   `solidity`): 76 mutants, 71 killed, 5 equivalent (three burns with slack, two wipes inside the contribute burn). New
   tests: `readCut`'s refusals, `cutLen`'s section-12 rule, points at infinity written as zeros, allocation failures, and
   a ReleaseFast scanning-heap test that `contribute` wipes its rescaling scratch before freeing it.
-
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## 8. Provenance
 

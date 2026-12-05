@@ -15,6 +15,7 @@
 //!   the same (implicitly rejected or garbage) shared secret.
 
 const std = @import("std");
+const unhex = @import("testkit").hex.alloc;
 const testing = std.testing;
 const hpke = @import("root.zig");
 const aesgcm = @import("aesgcm");
@@ -113,12 +114,6 @@ fn judgeByName(arena: std.mem.Allocator, suite: []const u8, r: Row) ![]const u8 
         if (std.mem.eql(u8, suite, S.name)) return S.judge(arena, r);
     }
     return error.UnknownSuite;
-}
-
-fn unhex(arena: std.mem.Allocator, s: []const u8) ![]u8 {
-    const out = try arena.alloc(u8, s.len / 2);
-    _ = try std.fmt.hexToBytes(out, s);
-    return out;
 }
 
 fn flipped(arena: std.mem.Allocator, b: []const u8, pos: u32) ![]u8 {

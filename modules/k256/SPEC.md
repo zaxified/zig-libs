@@ -6,7 +6,7 @@
 
 **Scope:** core — libsecp256k1 v0.8.0 (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-08 · mutation 2026-11-25 (476/530, 54 eq) · src 775ba20840f67543
+**Audit:** review 2026-10-08 · mutation 2026-12-05 (476/530, 54 eq) · src 950c2fc3495bf8e8
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, K256_FUZZ; mul at 1/4, sign at 1/4 of it) · ct 2026-09-15 (ctgrind)
 
@@ -437,6 +437,7 @@ adds the opt-in ns/op micro-benchmark (`src/bench.zig`).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last
   whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 121 mutants over the changes since 2026-11-18 (the new `modinv.zig` whole, `scalar.invert`, `Blinding`, the blinded comb and signers, their burns); 103 killed, 13 equivalent, 5 unobservable (a seed hashing to zero; an `Io` with known randomness for `Blinding.random`'s seed wipe; inputs that reach the full proven divstep bound). `Blinding` golden values come from an independent Python implementation; two `modinv` mutants die only to synthetic transition matrices of the proven shape.
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Performance
 

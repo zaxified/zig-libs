@@ -6,7 +6,7 @@
 
 **Scope:** parity — RFC 8439 ChaCha20-Poly1305 as shipped by OpenSSL 4.0, plus what `std`, libsodium, Go `x/crypto` and RustCrypto add around it: XChaCha20-Poly1305 and the XChaCha20 stream, HChaCha20, the 8/12-round variants and the original 64-bit-nonce ChaCha (surveyed 2026-09-30, gaps closed 2026-10-13); libsodium's legacy pre-RFC AEAD and `secretstream` are out of scope
 
-**Audit:** review 2026-09-02 · mutation 2026-12-04 (297/312, 15 eq) · src 78f687bff9f0d1fe
+**Audit:** review 2026-09-02 · mutation 2026-12-05 (297/312, 15 eq) · src 1a4d85dd0702d58d
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, _A_APOLY_FUZZ) · ct 2026-10-13 (ctgrind, re-checked after the variants and the u64-lane pass: counts unchanged, new `xaead` target for XChaCha20-Poly1305 and the 64-bit counter, digests updated) · panic 2026-10-30 (sweep + blind review: length asserts → checked panics, counterWouldWrap overflow-free, over-limit AEAD ciphertext refused before the MAC, aliasing documented; delta audit 11/12 + 1 call site reachable only above 256 GiB)
 
@@ -506,6 +506,7 @@ ends. A larger frame turns it red rather than printing. The margin is small on x
     HChaCha's burn halved (1 KiB to 512 B): the frame is under 512 B, a 2x margin by design.
 - **Delta audit 2026-12-04 (`poly1305.loadBlocks` after the dead `columns8` branch was dropped):** the production change since the 2026-11-20 run is the removal of the unreachable 8-lane shuffle (`columns8`) and with it the `W == 8` arm of `loadBlocks`, which is now only the per-word gather used for W = 1 and 2 (and for every W on a big-endian target). Nothing was left to mutate in the deleted code; the surviving function was mutated whole: 17 mutants (byte order, the word and block offsets, the limb mask, the 2^128 bit and its drop, each of the six shift counts, the mask of each of the four limbs). 17 killed, 0 open; the RFC 8439 and std-differential tests at lane widths 1 and 2 kill each. `ctgrind` source pins unchanged.
 - **Survivor triage 2026-12-04:** the three open survivors of the 2026-11-20 run are closed, 1 killed and 2 argued (a re-run of mutants already counted: 296/312, 13 eq becomes 297/312, 15 eq, 0 open). (1) `decryptBody`'s call to `refuseTooLong`: killed. `refuseTooLong` now also refuses when the test-only `test_hooks.force_refuse` is set, so a 600-byte message with a valid tag reaches the refusal without a 256 GiB buffer; the new sweep test requires `AuthenticationFailed` and a zeroed `m` for the valid tag (the mutant without the call decrypts it) and the plain success first. (2) The `secureZero` of `computed_tag` after a failed compare: equivalent, the entry point's `defer burnAead` zeroes the same frame (the argument of the seven other `secureZero` calls on locals above); the value is a MAC over attacker-chosen input, not a key, so no needle exists for the stack probe. It survives the schemata run. (3) HChaCha's burn halved (1024 to 512 bytes): unobservable, `hchacha_burn` is a comptime argument (no runtime switch) and the frame is under 512 bytes, a 2x margin by design. The other production lines are unchanged.
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Backlog / deferred
 

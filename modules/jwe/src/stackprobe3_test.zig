@@ -9,6 +9,7 @@
 //! Coverage sweep 2026-11-26.
 
 const std = @import("std");
+const hexLit = @import("testkit").hex.literal;
 const jwe = @import("root.zig");
 const rsa = @import("rsa");
 const sp = @import("testkit").stackprobe;
@@ -21,12 +22,6 @@ const P = sp.Probe(.{ .window = 512 * 1024, .max_windows = 1 << 17 });
 const kat_p = hexLit("cd91a6496cfb79576c073ddea09edc423deebdaa3b103017d00572ebb61b1a05b9e7340239fd8019790b76ec74233842f786d620f80362ca455e6c0b26859db9e5c50d71c551759ffd2ef2facc98c10d6c2e8e0662a5d25a0d847c4fc54a062fc4bb75c552ae1cdef197916cd81c4dd102f314a8a4eb8c73c5c6b3e85c40a11d");
 const kat_q = hexLit("c9c4dbb594569066caaaadbf5be98990357e0ea3d3619601b2155bac8ed96b28d6eec9578163dd3b08e0132a0f91a99c98a139b3e7b016f7e83dfe6e18d97b4448dccab617a3ac3aa6aa1359c3f5396473f4b0b20038252ae1d77e8cdf1fce2a9f4ea3208269f79d516e7b9a22e2fe4b4dad87621173348f896e2303cae5b59f");
 const kat_e = [_]u8{ 0x01, 0x00, 0x01 };
-
-fn hexLit(comptime hex: []const u8) [hex.len / 2]u8 {
-    var b: [hex.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&b, hex) catch unreachable;
-    return b;
-}
 
 var sk: rsa.SecretKey = undefined;
 var cek: [64]u8 = undefined;

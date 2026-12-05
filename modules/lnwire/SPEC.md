@@ -6,7 +6,7 @@
 
 **Scope:** core — LDK `lightning::ln::msgs` / lnd `lnwire` (BOLT#1/2/7 message sets) (surveyed 2026-09-30; re-assessed 2026-10-06 against that survey, no new survey: mvp -> core after `channel_reestablish`, `update_fail_malformed_htlc`, `announcement_signatures`, `gossip_timestamp_filter`, typed address descriptors and feature-bit helpers landed)
 
-**Audit:** review 2026-09-03 · mutation 2026-11-25 (209/210, 1 eq) · src 429846e1101f4fd0
+**Audit:** review 2026-09-03 · mutation 2026-12-05 (209/210, 1 eq) · src cba9fffab3298bc1
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, LNWIRE_FUZZ) · ct n/a — public wire messages (keyword review, 2026-10-07)
 
@@ -182,6 +182,7 @@ Run with `scripts/modtest lnwire` (`zig build test-lnwire`, Debug and `-Doptimiz
 - **Constant time:** n/a — public wire messages.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it. Not mutated: the TLV type constants and the known-type arrays (comptime).
 - **Delta mutation 2026-11-25:** 83 mutants over the new `bolt2_v2.zig` (whole) and the bolt7 zlib / list decoders; all 83 killed, five new tests (the `checkLengths` call sites were covered in only 4 of 20 places before). `features.zig`'s BOLT#9 table is data, pinned by its own asserts.
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Backlog / deferred
 

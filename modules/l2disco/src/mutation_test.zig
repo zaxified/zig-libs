@@ -2,6 +2,7 @@
 //! Killing tests of the 2026-11-25 delta mutation run (LLDP org TLV adders and decoders, DHCPv4
 //! RFC 3396 helpers, DHCPv6 vendorOpts).
 const std = @import("std");
+const hexb = @import("testkit").hex.literal;
 const testing = std.testing;
 const lldp = @import("lldp.zig");
 const dhcp = @import("dhcp.zig");
@@ -10,12 +11,6 @@ const dhcp6 = @import("dhcp6.zig");
 /// The org TLV a fresh builder wrote (`b.pos` bytes: 2 header bytes, then the value).
 fn org(buf: []const u8, end: usize) !lldp.OrgSpecific {
     return lldp.OrgSpecific.parse(buf[2..end]);
-}
-
-fn hexb(comptime s: []const u8) [s.len / 2]u8 {
-    var out: [s.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
 }
 
 test "mutation 2026-11-25: EVB decodes subtype 0 only, Cisco PoE needs a byte and roundtrips through its adder" {

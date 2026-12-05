@@ -45,6 +45,7 @@
 //! (public specification; see `NOTICE`).
 
 const std = @import("std");
+const hx64 = @import("testkit").hex.literal;
 const Aes256 = std.crypto.core.aes.Aes256;
 // P-256 curve group from the asm-accelerated `p256` module (byte-exact to
 // `std.crypto.ecc.P256`) — the COSE ECDH + ES256 primitives.
@@ -595,19 +596,6 @@ fn fuzzPublicKeyToPoint(comptime S: type, src: *S, _: std.mem.Allocator) anyerro
     const pk2 = PublicKey{ .x = flipped[0..32].*, .y = flipped[32..64].* };
     if (pk2.toPoint()) |_| return error.FlippedPointAccepted else |_| {}
     ToPointMark.mark(.flipped_refused);
-}
-
-/// ⛔ Audit finding I1 (2026-09-05): `smith.bytes(&buf)` draws 64 UNIFORM
-/// random bytes and asks them to land on P-256 — probability ≈ 2⁻²⁵⁶. An
-/// unseeded run of this harness can never reach `toPoint`'s accept path, and
-/// (after the M1 fix above) never reaches its `rejectIdentity` path either.
-/// Seed with one genuine on-curve point (the base point `G`) and the
-/// identity element's affine encoding `(0, 1)`, so both outcomes are
-/// exercised at least once and mutation has somewhere on-curve to start from.
-fn hx64(comptime hex_str: []const u8) [hex_str.len / 2]u8 {
-    var out: [hex_str.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex_str) catch unreachable;
-    return out;
 }
 
 const to_point_seeds = [_][]const u8{

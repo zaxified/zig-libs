@@ -6,7 +6,7 @@
 
 **Scope:** core — Unbound validator / ldns-verify semantics (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-12 · mutation 2026-11-25 (420/451, 31 eq) · src ad0daf436eb1ea89
+**Audit:** review 2026-09-12 · mutation 2026-12-05 (420/451, 31 eq) · src f33b38162f575e3f
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (oracle-validate at 1/5 scale), DNSSEC_FUZZ) · ct n/a — public key verification (keyword review, 2026-10-07)
 
@@ -187,6 +187,7 @@ Run: `scripts/modtest dnssec` (offline); `DNSSEC_FUZZ=<runs>` for the fuzz drive
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it.
 - **Delta mutation 2026-11-25:** 127 mutants over the files added since 2026-11-17 (`sign.zig`, `rollover.zig`, `walk.zig`, each whole) and the 2026-11-27 `signRrset` burn; 121 killed, 6 equivalent (unreachable or cost-only). The burn mutants are killed by the ReleaseFast stack probe.
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Anchoring
 

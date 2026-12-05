@@ -25,6 +25,7 @@
 //!     over `clientDataHash`).
 
 const std = @import("std");
+const hx = @import("testkit").hex.literal;
 const t = std.testing;
 const ctap2pin = @import("root.zig");
 const o = @import("pin_protocol_oracle_vectors.zig");
@@ -61,12 +62,6 @@ fn kdf2(z: [32]u8) Two.SharedSecret {
 fn encap(comptime P: type, d: [32]u8, peer: ctap2pin.PublicKey) ctap2pin.EcdhError!P.Encaps {
     var out: P.Encaps = undefined;
     try P.encapsulate(&out, &d, peer);
-    return out;
-}
-
-fn hx(comptime hex_str: []const u8) [hex_str.len / 2]u8 {
-    var out: [hex_str.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex_str) catch unreachable;
     return out;
 }
 

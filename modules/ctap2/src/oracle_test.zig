@@ -6,6 +6,7 @@
 //! scripted response equals the token python-fido2 obtained.
 
 const std = @import("std");
+const unhex = @import("testkit").hex.bytes;
 const v = @import("fido2_vectors.zig");
 const framing = @import("framing.zig");
 const getinfo = @import("getinfo.zig");
@@ -14,12 +15,6 @@ const ctap2pin = @import("ctap2pin");
 const testutil = @import("testutil.zig");
 
 const testing = std.testing;
-
-fn unhex(comptime N: usize, s: []const u8) [N]u8 {
-    var out: [N]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
 
 const Op = enum {
     get_pin_retries,

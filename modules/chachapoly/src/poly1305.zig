@@ -129,6 +129,7 @@
 //! contract, therefore: **ship `ReleaseFast` if constant time matters.**
 
 const std = @import("std");
+const hex = @import("testkit").hex.literal;
 const builtin = @import("builtin");
 const mem = std.mem;
 
@@ -867,12 +868,6 @@ test "RFC 8439 §2.5.2 worked example, every lane width" {
 // conditional subtraction, and the two "imperfect carry propagation" vectors
 // #10/#11 that were written to catch a wrong carry chain.
 const A3Vector = struct { key: [32]u8, msg: []const u8, tag: [16]u8 };
-
-fn hex(comptime s: []const u8) [s.len / 2]u8 {
-    var out: [s.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
 
 test "RFC 8439 §A.3 Poly1305 vectors, every lane width" {
     // #1: r = 0, s = 0 over 64 zero bytes → zero tag.

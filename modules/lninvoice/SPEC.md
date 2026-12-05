@@ -6,7 +6,7 @@
 
 **Scope:** core — LDK `lightning-invoice` + `offers` (BOLT#11 and BOLT#12) / lnd `zpay32` (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-12-04 (522/541, 19 eq) · src d99bc68486b26265
+**Audit:** review 2026-09-10 · mutation 2026-12-05 (522/541, 19 eq) · src 906663722a4ae13b
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (`lninvoice-bolt11-sign` at its scale, 10,000), LNINVOICE_FUZZ) · ct n/a — the node key is only forwarded by pointer to `k256` (BOLT#11 ECDSA) and `bip340` (BOLT#12 Schnorr), which carry their own ctgrind rows; invoice fields, signatures and node ids are public (review, 2026-10-10)
 **Performance:** not measured
@@ -305,6 +305,7 @@ are held by these rows.
   the encoder, the padding-error mapping), 5 killed, 0 open. One survived the first pass: `Strict` run with the `.minimal`
   policy (a BOLT#11 field of 15 bits, 7 zero leftover bits, must be accepted by `Strict` and refused by `Minimal`); a new
   test pins both. The shared conversion itself is mutated in `bech32`'s delta audit. No defect.
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Secret residue on the dead stack
 

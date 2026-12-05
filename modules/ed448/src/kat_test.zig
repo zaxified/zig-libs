@@ -5,6 +5,7 @@
 //! tamper-reject, context binding, Ed448 vs Ed448ph domain separation).
 
 const std = @import("std");
+const unhex = @import("testkit").hex.alloc;
 const x448 = @import("x448.zig");
 const ed448 = @import("ed448.zig");
 const scalar = @import("scalar.zig");
@@ -154,13 +155,6 @@ test "RFC 8032 §7.4: Ed448 plain 'verify' rejects a signature made for Ed448ph,
 
 const rfc = @import("rfc8032_vectors.zig");
 const wp = @import("wycheproof_vectors.zig");
-
-fn unhex(gpa: std.mem.Allocator, hex: []const u8) ![]u8 {
-    const out = try gpa.alloc(u8, hex.len / 2);
-    errdefer gpa.free(out);
-    _ = try std.fmt.hexToBytes(out, hex);
-    return out;
-}
 
 test "RFC 8032 §7.4/§7.5: every vector (9 Ed448 incl. 1023 octets, 2 Ed448ph) — keygen, sign, verify, tamper" {
     const gpa = std.testing.allocator;

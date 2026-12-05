@@ -4,6 +4,7 @@
 //! pages are in `sb_tables_test.zig`; the fuzz kinds in `fuzz_test.zig`.)
 
 const std = @import("std");
+const hex = @import("testkit").hex.alloc;
 const testing = std.testing;
 const enc = @import("root.zig");
 const Encoding = enc.Encoding;
@@ -29,13 +30,6 @@ const utf32_cases = [_]Utf32Case{
     .{ .hex = "ffffffff", .le = "\u{FFFD}", .be = "\u{FFFD}" },
     .{ .hex = "00dc000000d8000041000000", .le = "\u{FFFD}\u{FFFD}A", .be = "\u{FFFD}\u{FFFD}\u{FFFD}" },
 };
-
-fn hex(a: std.mem.Allocator, h: []const u8) ![]u8 {
-    const out = try a.alloc(u8, h.len / 2);
-    errdefer a.free(out);
-    _ = try std.fmt.hexToBytes(out, h);
-    return out;
-}
 
 /// Decode through `decodeInto`, `room` output bytes at a time, the input cut at `cut`.
 fn decodeTiny32(a: std.mem.Allocator, endian: enc.Utf32Endian, src: []const u8, room: usize, cut: usize) ![]u8 {

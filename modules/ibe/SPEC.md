@@ -6,7 +6,7 @@
 
 **Scope:** core — Boneh-Franklin FullIdent; Encryption4All/ibe, drand/tlock (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-11-25 (70/76, 6 eq) · src 2d070b44b8653425
+**Audit:** review 2026-09-09 · mutation 2026-12-05 (70/76, 6 eq) · src a903862d399e0054
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, IBE_FUZZ) · ct 2026-10-02 (ctgrind)
 
@@ -281,6 +281,7 @@ Run: `scripts/modtest ibe` (the whole module is `heavy`); `IBE_FUZZ=<runs>` for 
 - **Delta mutation 2026-11-25** (`gid.pow`, the key burn raised to 40 KiB, ReleaseFast): 8 mutants, 7 killed, 1
   equivalent, 0 open. Equivalent: a 16 KiB burn after `extract` still covers its ~12.3 KiB of dirtied stack (the 40 KiB
   constant is sized by `setup`, where 16 KiB is killed).
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## What is deliberately not done
 

@@ -16,6 +16,7 @@
 //! OpenSSL 3.5 (`cryptography` Ed448) over the same bytes.
 
 const std = @import("std");
+const hex = @import("testkit").hex.literal;
 const testing = std.testing;
 const dns = @import("dns");
 
@@ -34,12 +35,6 @@ const Example = struct {
     ds_digest: [32]u8,
     sig: [114]u8,
 };
-
-fn hex(comptime s: []const u8) [s.len / 2]u8 {
-    var out: [s.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
 
 const ex1: Example = .{
     .key = hex("01010310" ++ "de481139a0e3ae1d07da2ba2c5606b73c8361290412c2746cc79a7f86d8ca533e1a63fce8815471d27cfa1dc751586147092a6d4c0e926d200"),

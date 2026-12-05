@@ -5,6 +5,7 @@
 //! entry points byte for byte, and the misuse errors.
 
 const std = @import("std");
+const unhex = @import("testkit").hex.alloc;
 const testing = std.testing;
 const go = @import("testdata/go_vectors.zig");
 const agile = @import("agile.zig");
@@ -13,12 +14,6 @@ const pq = @import("pq.zig");
 const kdf = @import("kdf.zig");
 const schedule = @import("schedule.zig");
 const aesgcm = @import("aesgcm");
-
-fn unhex(a: std.mem.Allocator, h: []const u8) ![]u8 {
-    const b = try a.alloc(u8, h.len / 2);
-    _ = try std.fmt.hexToBytes(b, h);
-    return b;
-}
 
 fn expectHex(a: std.mem.Allocator, want_hex: []const u8, got: []const u8) !void {
     try testing.expectEqualSlices(u8, try unhex(a, want_hex), got);

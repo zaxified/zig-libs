@@ -6,7 +6,7 @@
 
 **Scope:** parity — gopacket v1.7.5 `layers` (LLDP, CDP, ARP, DHCPv4/v6, ICMPv6 ND), insomniacslk/dhcp (DHCPv4/v6 option set) and lldpd 1.0.22 docs (LLDP/CDP) (surveyed 2026-11-04); the rejections and `not built: budget` items are listed under Compared with and Backlog
 
-**Audit:** review 2026-10-04 · mutation 2026-11-25 (156/159, 3 eq) · src 9601fd970cb0f853
+**Audit:** review 2026-10-04 · mutation 2026-12-05 (156/159, 3 eq) · src abeaa9dd292c8e83
 
 **Hardening:** fuzz 2026-11-04 (`L2DISCO_FUZZ=200000` run directly on the final test binary: lldp, cdp, arp, dhcp, dhcp6 and their damaged-corpus twins plus the dhcp6 Builder harness, 200000 runs each, clean; `nd` has no harness) · ct n/a — LLDP/CDP codec (keyword review, 2026-10-07) · panic 2026-10-31 (sweep + blind review: caller-input asserts → checked panics, `arp.Packet.encode` → `EncodeError`, iterators end after the first error, CDP checksum u64; delta audit 28/29 + 1 eq)
 
@@ -144,6 +144,7 @@ Run: `scripts/modtest l2disco` (the module's tests; the Go benchmark is `zig bui
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 116 mutants over the changes since 2026-11-18; 113 killed, 3 equivalent; new tests in `src/mutation_test.zig`.
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## What is deliberately not done
 

@@ -48,6 +48,8 @@
 //! `root.zig`).
 
 const std = @import("std");
+const unhex = @import("testkit").hex.literal;
+const hexBytes = @import("testkit").hex.bytes;
 const bls12_381 = @import("bls12_381");
 const ibe = @import("ibe.zig");
 const ciphersuite = @import("ciphersuite.zig");
@@ -493,12 +495,6 @@ const drand_ciphersuite = struct {
 /// `ibe.zig`'s OWN assembly, driven with drand's parameters.
 const DrandIbe = ibe.Scheme(drand_ciphersuite);
 
-fn hexBytes(comptime n: usize, comptime hex: []const u8) [n]u8 {
-    var out: [n]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
-
 /// quicknet-t (testnet) master public key, `G2` compressed.
 const quicknet_t_pubkey_hex =
     "b15b65b46fb29104f6a4b5d1e11a8da6344463973d423661bb0804846a0ecd1" ++
@@ -843,12 +839,6 @@ fn testDecrypt(comptime S: type, d_id: g1.Affine, ct: S.Ciphertext) ![S.block_by
 // recomputed independently with Python's `hashlib` (`h3`: big-endian
 // SHA-512 mod r); `h1` and the ciphertext are pins of this code's own output
 // (hash-to-curve under a private DST has no foreign value to match).
-
-fn unhex(comptime hex: []const u8) [hex.len / 2]u8 {
-    var out: [hex.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
 
 test "pins: h2, h3 and h4 equal independently computed SHA-2 digests" {
     // h4(sigma) = SHA-256("zig-libs/ibe/H4" || sigma)

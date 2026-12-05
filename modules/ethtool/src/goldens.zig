@@ -89,6 +89,7 @@
 //! and keeping them makes the capture commands in the comments reproducible.
 
 const std = @import("std");
+const hex = @import("testkit").hex.literal;
 const builtin = @import("builtin");
 const testing = std.testing;
 const native_endian = builtin.cpu.arch.endian();
@@ -110,13 +111,6 @@ const client = @import("client.zig");
 /// The family id nlctrl handed out on the machine the captures came from.
 /// Dynamic in reality — see the file header.
 const fam: u16 = 23;
-
-fn hex(comptime s: []const u8) [s.len / 2]u8 {
-    @setEvalBranchQuota(40 * s.len + 1000);
-    var out: [s.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
 
 /// Netlink is host-endian, so these little-endian goldens only mean anything
 /// on a little-endian host.

@@ -186,12 +186,6 @@ pub fn frToLe(v: Fr) [32]u8 {
     return reverse32(v.toBytes());
 }
 
-fn hexBe(comptime hex: *const [64]u8) [32]u8 {
-    var out: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
-
 /// `Fr` from a zkey coefficient: 32 LE bytes holding `v·2⁵¹² mod r`.
 /// `r2_inv` is `r2Inv()`, computed once by the caller (an inversion per
 /// coefficient was 13 % of loading a 10k-constraint key, measured).
@@ -353,7 +347,7 @@ test "Fp Montgomery codec round-trips and refuses >= p" {
 }
 
 test "double-Montgomery Fr codec round-trips" {
-    const v = Fr.fromBytes(hexBe("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")) catch unreachable;
+    const v = Fr.fromBytes(@import("testkit").hex.bytes(32, "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef")) catch unreachable;
     const enc = frToMont2Le(v, r2());
     try std.testing.expect((try frFromMont2Le(&enc, r2Inv())).eql(v));
     try std.testing.expect(r2().mul(r2Inv()).eql(Fr.one));
@@ -379,8 +373,8 @@ fn testNonMemberG2() G2.Affine {
     return .{
         .x = .{ .c0 = Fp.zero, .c1 = Fp.fromBytes(c1) catch unreachable },
         .y = .{
-            .c0 = Fp.fromBytes(hexBe("0cf32d3c49a2cb8a092f24ec3201e68dc299b6216e6321ee60573e3a7f596ea8")) catch unreachable,
-            .c1 = Fp.fromBytes(hexBe("07bca656753ef8cbee60335acbffe3def91636952d4ab9eb0b839c7f3566c0e2")) catch unreachable,
+            .c0 = Fp.fromBytes(@import("testkit").hex.bytes(32, "0cf32d3c49a2cb8a092f24ec3201e68dc299b6216e6321ee60573e3a7f596ea8")) catch unreachable,
+            .c1 = Fp.fromBytes(@import("testkit").hex.bytes(32, "07bca656753ef8cbee60335acbffe3def91636952d4ab9eb0b839c7f3566c0e2")) catch unreachable,
         },
     };
 }

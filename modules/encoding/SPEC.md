@@ -6,7 +6,7 @@
 
 **Scope:** parity — WHATWG Encoding Standard, encoding_rs 0.8, Go x/text, Python codecs: every WHATWG encoding (29 single-byte pages + x-user-defined, UTF-8, UTF-16, the seven CJK encodings in `encoding.cjk`, `replacement`), plus UTF-32 and DOS CP437/850/852; labels, BOM sniffing, fatal mode, streaming decoders and encoders, caller-buffer API, unmappable modes, custom pages; deliberately not: statistical encoding detection (R13, later), normalization/IDNA/UTF-7 (R14, other charters) (surveyed 2026-10-20; raised from core)
 
-**Audit:** review 2026-10-04 · mutation 2026-11-28 (1280/1468, 188 eq) · src 848350cf15671643
+**Audit:** review 2026-10-04 · mutation 2026-12-05 (1280/1468, 188 eq) · src abcba87aa978f0da
 
 **Hardening:** fuzz 2026-10-20 (200,000-run budget per harness clean, ENCODING_FUZZ; every page, any cut and output room against the whole-buffer answer, byte-by-byte input against the UTF state machines, `validUtf8` against std) · ct n/a — charset codecs (keyword review, 2026-10-07) · panic 2026-10-30 (sweep + blind review: caller-buffer encoder carry fixed (unreachable on a 10–12-byte dst), ASCII scan bounded by the dst room (was quadratic), fatal-mode read past the unmappable code point; delta audit 19/21 + 2 eq)
 
@@ -99,6 +99,7 @@ Limits a consumer relies on: decode output is at most 3 bytes per input byte (pl
   (`mutation_test.zig`, `mutation_cjk_test.zig`); expected values from the WHATWG Standard, the anchored index
   tables and `std.unicode`.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Backlog / deferred
 

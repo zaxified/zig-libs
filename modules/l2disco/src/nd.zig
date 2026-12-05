@@ -16,6 +16,7 @@
 //! every expected value is what tcpdump printed.
 
 const std = @import("std");
+const hex = @import("testkit").hex.literal;
 const Mac = @import("mac.zig").Mac;
 const inet = @import("icmp").checksum;
 
@@ -291,13 +292,6 @@ pub fn buildRouterSolicitation(out: []u8, src: [16]u8, dst: [16]u8, src_mac: Mac
 // ── tests ───────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
-
-fn hex(comptime s: []const u8) [s.len / 2]u8 {
-    @setEvalBranchQuota(10000);
-    var out: [s.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
 
 const ll1 = hex("fe800000000000000211223344556677"); // fe80::211:2233:4455:6677
 const ll2 = hex("fe80000000000000020000fffe000001"); // fe80::200:ff:fe00:1

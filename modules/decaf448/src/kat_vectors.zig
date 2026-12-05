@@ -10,13 +10,7 @@
 //! behind `gate.core_implemented` (see that file).
 
 const std = @import("std");
-
-fn hexN(comptime n: usize, comptime hex: *const [2 * n:0]u8) [n]u8 {
-    @setEvalBranchQuota(100_000);
-    var buf: [n]u8 = undefined;
-    _ = std.fmt.hexToBytes(&buf, hex) catch unreachable;
-    return buf;
-}
+const hexN = @import("testkit").hex.bytes;
 
 /// RFC 9496 Appendix B.1, "Multiples of the Generator" -- the encodings of
 /// `[0]G .. [15]G` (`generator_multiples[k]` is the encoding of `[k]G`).

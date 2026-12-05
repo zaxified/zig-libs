@@ -10,18 +10,13 @@
 //! hand from the RFC rules — each such case says how.
 
 const std = @import("std");
+const unhex = @import("testkit").hex.literal;
 const testing = std.testing;
 const cbor = @import("root.zig");
 const Value = cbor.Value;
 const MapEntry = cbor.MapEntry;
 const diag_vectors = @import("diag_vectors.zig");
 const cbor2 = @import("cbor2_vectors.zig");
-
-fn unhex(comptime h: []const u8) [h.len / 2]u8 {
-    var out: [h.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, h) catch unreachable;
-    return out;
-}
 
 fn unhexAlloc(a: std.mem.Allocator, h: []const u8) ![]u8 {
     const out = try a.alloc(u8, h.len / 2);

@@ -16,6 +16,7 @@
 //!     § Anchoring.
 
 const std = @import("std");
+const hex = @import("testkit").hex.alloc;
 const ldap = @import("root.zig");
 
 const testing = std.testing;
@@ -180,12 +181,6 @@ const divergent = [_]struct { []const u8, bool }{
     .{ "uid=alice", false }, // libldap adds the parentheses
     .{ "(cn=a**b)", true }, // libldap refuses an empty `any` piece
 };
-
-fn hex(a: std.mem.Allocator, h: []const u8) ![]u8 {
-    const out = try a.alloc(u8, h.len / 2);
-    _ = try std.fmt.hexToBytes(out, h);
-    return out;
-}
 
 /// Minimal-length re-encoding of BER (definite lengths), recursing into
 /// constructed values. Independent of the module's `ber.zig`.

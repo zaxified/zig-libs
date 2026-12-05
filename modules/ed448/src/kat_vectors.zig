@@ -10,14 +10,7 @@
 //! public API — all byte-exact green.
 
 const std = @import("std");
-
-/// Decode a hex string into a fixed-size byte array at comptime.
-fn hexN(comptime n: usize, comptime hex: *const [2 * n:0]u8) [n]u8 {
-    @setEvalBranchQuota(100_000);
-    var out: [n]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
+const hexN = @import("testkit").hex.bytes;
 
 pub const x448 = struct {
     pub const ScalarmultVec = struct {

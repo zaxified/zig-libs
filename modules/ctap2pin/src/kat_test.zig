@@ -18,6 +18,7 @@
 //!     `IV || ciphertext` framing + kdf info-string anchoring.
 
 const std = @import("std");
+const hx = @import("testkit").hex.literal;
 const t = std.testing;
 const ctap2pin = @import("root.zig");
 const v = @import("kat_vectors.zig");
@@ -55,14 +56,6 @@ fn kdf2(z: [32]u8) Two.SharedSecret {
 fn encap(comptime P: type, d: [32]u8, peer: ctap2pin.PublicKey) ctap2pin.EcdhError!P.Encaps {
     var out: P.Encaps = undefined;
     try P.encapsulate(&out, &d, peer);
-    return out;
-}
-
-/// Hex → bytes for the comptime-known vectors (all of which are valid hex,
-/// asserted by the well-formedness test in `kat_vectors.zig`).
-fn hx(comptime hex_str: []const u8) [hex_str.len / 2]u8 {
-    var out: [hex_str.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex_str) catch unreachable;
     return out;
 }
 

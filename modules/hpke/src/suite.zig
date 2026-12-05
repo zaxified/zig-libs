@@ -14,6 +14,7 @@
 //! definitions threaded through §4/§5.1/§5.2/§7.1.3.
 
 const std = @import("std");
+const hexBytes = @import("testkit").hex.bytes;
 const burn = @import("burn.zig");
 
 // ── §1.3 conventions: I2OSP / OS2IP ─────────────────────────────────────
@@ -313,13 +314,4 @@ test "labeledExtract/labeledExpand: RFC 9180 A.1.1 key_schedule_context + secret
     var exporter_secret: [32]u8 = undefined;
     try labeledExpand(HkdfSha256, &suite_id, &secret, "exp", &ksc, &exporter_secret);
     try testing.expectEqualSlices(u8, &hexBytes(32, "45ff1c2e220db587171952c0592d5f5ebe103f1561a2614e38f2ffd47e99e3f8"), &exporter_secret);
-}
-
-/// Test-only hex decode helper (this module's KAT constants are inlined as
-/// hex strings straight from the RFC text, not pre-converted byte arrays).
-fn hexBytes(comptime n: usize, hex: *const [n * 2]u8) [n]u8 {
-    @setEvalBranchQuota(10_000);
-    var out: [n]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
 }

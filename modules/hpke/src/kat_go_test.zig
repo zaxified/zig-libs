@@ -17,6 +17,7 @@
 //! ML-KEM-512 and TurboSHAKE; they run here.
 
 const std = @import("std");
+const unhex = @import("testkit").hex.alloc;
 const testing = std.testing;
 const go = @import("testdata/go_vectors.zig");
 const suite = @import("suite.zig");
@@ -65,12 +66,6 @@ fn AeadOf(comptime id: u16) type {
         0xffff => schedule.ExportOnly,
         else => @compileError("unknown aead"),
     };
-}
-
-fn unhex(a: std.mem.Allocator, h: []const u8) ![]u8 {
-    const b = try a.alloc(u8, h.len / 2);
-    _ = try std.fmt.hexToBytes(b, h);
-    return b;
 }
 
 fn expectHex(a: std.mem.Allocator, want_hex: []const u8, got: []const u8) !void {
