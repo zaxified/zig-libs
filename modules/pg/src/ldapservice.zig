@@ -95,6 +95,9 @@ fn search(ctx: ?*anyopaque, gpa: std.mem.Allocator, q: config.LdapQuery, message
             // the bind here is anonymous; ldap_err2string(LDAP_INAPPROPRIATE_AUTH)
             error.EmptyPassword => "Inappropriate authentication",
             error.ConnectionLost => "Can't contact LDAP server",
+            // only `searchPaged` raises it and this lookup does not page;
+            // ldap_err2string(LDAP_PARAM_ERROR)
+            error.InvalidPageSize => "Bad parameter to an ldap routine",
         }});
         return error.LdapLookupFailed;
     };
