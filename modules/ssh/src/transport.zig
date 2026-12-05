@@ -1693,7 +1693,11 @@ pub fn verifySignature(key_type: []const u8, k_s: []const u8, sig_blob: []const 
         const pk_bytes = try ksr.string();
         if (pk_bytes.len != mldsa_ed25519.public_length or sig_bytes.len != mldsa_ed25519.signature_length)
             return error.HostKeyVerificationFailed;
-        mldsa_ed25519.verify(pk_bytes[0..mldsa_ed25519.public_length], sig_bytes[0..mldsa_ed25519.signature_length], h) catch
+        // Its own frame (`never_inline`): ReleaseSmall inlined std's ML-DSA
+        // verify here, a 124 KiB frame every host-key check paid for, whatever
+        // the key type, deeper than the curve25519/DH/ECDH client KEX burns
+        // (stack probe residue rule, 2026-12-05).
+        @call(.never_inline, mldsa_ed25519.verify, .{ pk_bytes[0..mldsa_ed25519.public_length], sig_bytes[0..mldsa_ed25519.signature_length], h }) catch
             return error.HostKeyVerificationFailed;
     } else return error.UnsupportedAlgorithm;
 }
@@ -3087,10 +3091,13 @@ fn blockCipherFor(name: []const u8) ?struct { kb: @FieldType(AesCtrHmacState, "k
     return null;
 }
 
-/// Build the installed `CipherState` for one direction from a negotiated
-/// cipher name (and, for a non-AEAD cipher, MAC name) and the KEX result,
-/// deriving exactly the needed key material.
-fn buildCipher(name: []const u8, mac_name: ?[]const u8, dir: Direction, kr: *const KexResult, sid: []const u8, seq: u32) TransportError!CipherState {
+/// Build the installed `CipherState` for one direction into `out` from a
+/// negotiated cipher name (and, for a non-AEAD cipher, MAC name) and the KEX
+/// result, deriving exactly the needed key material. Only the chosen arm is
+/// written: the caller zeroes `out` first, so the union's bytes past a
+/// smaller arm are zero, not whatever the stack held there
+/// (`Transport.installCipherBody`).
+fn buildCipherInto(out: *CipherState, name: []const u8, mac_name: ?[]const u8, dir: Direction, kr: *const KexResult, sid: []const u8, seq: u32) TransportError!void {
     var kmbuf: [4 + 33]u8 = undefined;
     defer std.crypto.secureZero(u8, &kmbuf);
     // K as fed to the KDF: the KEX's explicit encoding, or (legacy curve25519)
@@ -3102,11 +3109,12 @@ fn buildCipher(name: []const u8, mac_name: ?[]const u8, dir: Direction, kr: *con
         var km: [64]u8 = undefined;
         defer std.crypto.secureZero(u8, &km);
         deriveKey(&km, if (dir == .c2s) 'C' else 'D', k_enc, h, sid, hl);
-        return .{ .chacha20_poly1305 = .{
+        out.* = .{ .chacha20_poly1305 = .{
             .key_main = km[0..32].*,
             .key_header = km[32..64].*,
             .sequence_number = seq,
         } };
+        return;
     } else if (blockCipherFor(name)) |bc| {
         const m = MacAlgorithm.fromName(mac_name orelse return error.UnsupportedAlgorithm) orelse
             return error.UnsupportedAlgorithm;
@@ -3129,7 +3137,9 @@ fn buildCipher(name: []const u8, mac_name: ?[]const u8, dir: Direction, kr: *con
         deriveKey(st.enc_key[0..key_len], if (dir == .c2s) 'C' else 'D', k_enc, h, sid, hl);
         // RFC 6668 §2 / RFC 4253 §6.4: the HMAC key is as long as its output.
         deriveKey(st.mac_key[0..m[0].keyLen()], if (dir == .c2s) 'E' else 'F', k_enc, h, sid, hl);
-        return .{ .aes_ctr_hmac = st };
+        out.* = .{ .aes_ctr_hmac = st };
+        std.crypto.secureZero(u8, std.mem.asBytes(&st));
+        return;
     } else if (std.mem.eql(u8, name, "aes256-gcm@openssh.com") or
         std.mem.eql(u8, name, "aes128-gcm@openssh.com"))
     {
@@ -3141,7 +3151,7 @@ fn buildCipher(name: []const u8, mac_name: ?[]const u8, dir: Direction, kr: *con
         defer std.crypto.secureZero(u8, &key);
         const is256 = std.mem.eql(u8, name, "aes256-gcm@openssh.com");
         deriveKey(key[0..if (is256) @as(usize, 32) else 16], if (dir == .c2s) 'C' else 'D', k_enc, h, sid, hl);
-        return .{ .aes_gcm = .{
+        out.* = .{ .aes_gcm = .{
             .ctx = if (is256)
                 .{ .aes256 = Aes256Gcm.init(key) }
             else
@@ -3150,8 +3160,18 @@ fn buildCipher(name: []const u8, mac_name: ?[]const u8, dir: Direction, kr: *con
             .invocation_counter = std.mem.readInt(u64, iv12[4..12], .big),
             .sequence_number = seq,
         } };
+        return;
     }
     return error.UnsupportedAlgorithm;
+}
+
+/// `buildCipherInto` returning the state, for tests (the transport itself
+/// installs through `Transport.installCipher`, never through a by-value copy).
+fn buildCipher(name: []const u8, mac_name: ?[]const u8, dir: Direction, kr: *const KexResult, sid: []const u8, seq: u32) TransportError!CipherState {
+    var cs: CipherState = undefined;
+    std.crypto.secureZero(u8, std.mem.asBytes(&cs));
+    try buildCipherInto(&cs, name, mac_name, dir, kr, sid, seq);
+    return cs;
 }
 
 /// First client-offered name that the server also lists (RFC 4253 §7.1).
@@ -3690,8 +3710,8 @@ pub const Transport = struct {
     /// Install the keys of a finished exchange for one direction: wipe the
     /// old state and continue (or, under strict KEX, restart) its sequence.
     pub fn installCipher(t: *Transport, which: CipherSlot, name: []const u8, mac_name: ?[]const u8, dir: Direction, kr: *const KexResult) TransportError!void {
-        // The new state is built by value (`buildCipher`): body one frame
-        // down, its stack zeroed after it.
+        // The new state is built in a local (`buildCipherInto`): body one
+        // frame down, its stack zeroed after it.
         return burn.run(burn.install_burn, TransportError!void, installCipherBody, .{ t, which, name, mac_name, dir, kr });
     }
 
@@ -3706,7 +3726,14 @@ pub const Transport = struct {
         // No session id before the first exchange: a caller installing keys
         // by hand ahead of it gets an error, not an unwrap of null.
         const sid = t.session_id orelse return error.KexFailed;
-        const next = try buildCipher(name, mac_name, dir, kr, sid.slice(), seq);
+        // Built in a zeroed local, never returned by value: a union literal
+        // defines only its arm, and the 72-byte chacha20-poly1305 state left
+        // the rest of the 448-byte union as whatever this frame last held
+        // (return addresses, pointers, an earlier install's keys), copied into
+        // the slot with it (stack probe, handshake server, 2026-12-05).
+        var next: CipherState = undefined;
+        std.crypto.secureZero(u8, std.mem.asBytes(&next));
+        try buildCipherInto(&next, name, mac_name, dir, kr, sid.slice(), seq);
         std.crypto.secureZero(u8, std.mem.asBytes(state));
         state.* = next;
     }
@@ -4859,22 +4886,24 @@ test "aes-ctr + hmac REJECT: a flipped MAC, ciphertext or length octet fails, in
     }
 }
 
-test "buildCipher: the negotiated MAC name selects the HMAC and the EtM framing" {
+test "buildCipherInto: the negotiated MAC name selects the HMAC and the EtM framing" {
     const t = std.testing;
     var kr: KexResult = .{};
     kr.hash_len = 32;
     const sid = @as([32]u8, @splat(0x11));
     for ([_][]const u8{ "aes128-ctr", "aes192-ctr", "aes256-ctr" }) |cipher| {
         for (mac_algorithms) |mac| {
-            const cs = try buildCipher(cipher, mac, .c2s, &kr, &sid, 0);
+            var cs: CipherState = undefined;
+            try buildCipherInto(&cs, cipher, mac, .c2s, &kr, &sid, 0);
             const m = MacAlgorithm.fromName(mac).?;
             try t.expectEqual(m[0], cs.aes_ctr_hmac.mac);
             try t.expectEqual(m[1], cs.aes_ctr_hmac.etm);
             // RFC 6668: the HMAC key is as long as its output; the rest stays zero.
             try t.expect(std.mem.allEqual(u8, cs.aes_ctr_hmac.mac_key[m[0].len()..], 0));
         }
-        try t.expectError(error.UnsupportedAlgorithm, buildCipher(cipher, null, .c2s, &kr, &sid, 0));
-        try t.expectError(error.UnsupportedAlgorithm, buildCipher(cipher, "hmac-md5", .c2s, &kr, &sid, 0));
+        var cs: CipherState = undefined;
+        try t.expectError(error.UnsupportedAlgorithm, buildCipherInto(&cs, cipher, null, .c2s, &kr, &sid, 0));
+        try t.expectError(error.UnsupportedAlgorithm, buildCipherInto(&cs, cipher, "hmac-md5", .c2s, &kr, &sid, 0));
     }
 }
 
@@ -7156,6 +7185,30 @@ test "installCipher before the first exchange is KexFailed, the slot untouched (
     @memset(&kr.shared_secret, 0x31);
     try std.testing.expectError(error.KexFailed, tr.installCipher(.read, "aes256-ctr", "hmac-sha2-512", .s2c, &kr));
     try std.testing.expect(tr.read_cipher == .none);
+}
+
+/// Leave 16 KiB of non-zero bytes below the caller's frame.
+noinline fn dirtyStackForTest() void {
+    var b: [16 * 1024]u8 = undefined;
+    const p: [*]volatile u8 = &b;
+    for (0..b.len) |i| p[i] = @truncate(i *% 0x9d + 0x5b);
+}
+
+test "installCipher: the union bytes past the installed arm are zero, not stack leftovers" {
+    // chacha20-poly1305's arm is far smaller than the union: before the fix
+    // the rest of the installed state was whatever the install frame held
+    // (return addresses and pointers in the 2026-12-05 stack probe).
+    var tr = Transport.init(undefined, undefined);
+    var kr: KexResult = .{};
+    @memset(&kr.shared_secret, 0x31);
+    @memset(kr.exchange_hash[0..32], 0x32);
+    tr.session_id = SessionId.from(kr.hash());
+    dirtyStackForTest();
+    try tr.installCipher(.write, "chacha20-poly1305@openssh.com", null, .s2c, &kr);
+    var want: CipherState = undefined;
+    @memset(std.mem.asBytes(&want), 0);
+    try buildCipherInto(&want, "chacha20-poly1305@openssh.com", null, .s2c, &kr, tr.session_id.?.slice(), 0);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&tr.write_cipher));
 }
 
 test "writePacket: a payload larger than the frame is PacketTooLarge before any length cast (no-panic sweep)" {

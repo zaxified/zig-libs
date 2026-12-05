@@ -166,19 +166,32 @@ pub const KeyPair = struct {
         var mp_buf: [max_m_prime_len]u8 = undefined;
         const mp = messagePrime(&mp_buf, msg, ctx);
         {
-            var keys = MlDsa44.newKeyFromSeed(self.seed[0..MlDsa44.seed_length]);
+            // Key expansion and signing each in a frame of their own
+            // (`never_inline`), side by side under this one: inlined here,
+            // std's signing locals (masking vectors, `w`, the signature)
+            // sat next to the 62 KiB expanded key and added to
+            // `newKeyFromSeed`'s depth instead of reusing it — 305 KB of
+            // stack, past `HostKey.sign`'s 256 KiB burn (stack probe,
+            // 2026-12-05).
+            var keys = @call(.never_inline, MlDsa44.newKeyFromSeed, .{self.seed[0..MlDsa44.seed_length]});
             defer std.crypto.secureZero(u8, std.mem.asBytes(&keys));
             // The label is 30 bytes, far under FIPS 204's 255-byte context cap.
             var signer = keys.sk.signerWithContext(null, label) catch unreachable;
             defer std.crypto.secureZero(u8, std.mem.asBytes(&signer));
             signer.update(mp);
-            out[0..mldsa_sig_len].* = signer.finalize().toBytes();
+            @call(.never_inline, mldsaFinalize, .{ &signer, out[0..mldsa_sig_len] });
         }
         var ed = Ed25519.KeyPair.generateDeterministic(self.seed[MlDsa44.seed_length..][0..32].*) catch
             return error.InvalidPrivateKey;
         defer std.crypto.secureZero(u8, std.mem.asBytes(&ed));
         const ed_sig = ed.sign(mp, null) catch return error.InvalidPrivateKey;
         out[mldsa_sig_len..].* = ed_sig.toBytes();
+    }
+
+    /// FIPS 204 `Sign_internal` of the absorbed message into `out` (the
+    /// signature is public; its own frame, see `signWithContext`).
+    fn mldsaFinalize(signer: *MlDsa44.Signer, out: *[mldsa_sig_len]u8) void {
+        out.* = signer.finalize().toBytes();
     }
 
     /// Zero the whole pair (seed and public key).
