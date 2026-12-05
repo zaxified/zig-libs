@@ -242,7 +242,38 @@ Run `scripts/modtest finstats` (also `-Doptimize=ReleaseFast`) and `zig fmt --ch
 
 The bench is `zig build bench-finstats`: the period functions and `riskMetrics` on a 1 M-return series against
 empyrical-reloaded on NumPy. The card's Performance line holds the figures and their spread (the card is
-authoritative). The newer functions have no bench row; see *Backlog / deferred*.
+authoritative).
+
+**Own rows for the newer functions (`zig build bench-finstats -- own` prints only these; ours only, no foreign side, so no ratio and
+the card's `fastest ?` stands; measured 2026-12-05, bench shield (`~/workspace/qap/bench/shield.sh`: bench cpu 3, sibling 7 idle), ReleaseFast LLVM, Zig 0.17.1, x86_64 desktop).** The same 1 M-return series as the paired rows (a second seeded series is the benchmark,
+0.5 * series + noise); the rolling rows use the first 100 k. Five runs of the binary (each row the best of five batches), median
+[min-max], us per call:
+
+| function | us/call | ns/return |
+|---|--:|--:|
+| `volatility` | 892 [792-920] | 0.89 |
+| `downsideDeviation` | 1853 [1780-1902] | 1.85 |
+| `skewness` | 2421 [2319-2439] | 2.42 |
+| `excessKurtosis` | 2396 [2299-2433] | 2.40 |
+| `ulcerIndex` | 5415 [5232-5433] | 5.41 |
+| `ulcerPerformanceIndex` | 8270 [7922-8305] | 8.27 |
+| `hurstExponent` | 54762 [52603-57540] | 54.8 |
+| `varHistoric` (95 %, sorts a copy) | 6499 [6297-6768] | 6.50 |
+| `cvarHistoric` (95 %) | 7807 [7232-7997] | 7.81 |
+| `conditionalDrawdownAtRisk` (95 %) | 13614 [12937-14000] | 13.6 |
+| `ewmaVolatility` (lambda 0.94, output series) | 3130 [3047-3142] | 3.13 |
+| `tradeStats` | 134533 [132512-137808] | 134.5 |
+| `periodStats` | 30744 [30258-31414] | 30.7 |
+| `betaAlpha` | 4945 [4803-5155] | 4.94 |
+| `trackingRisk` | 4041 [3800-4155] | 4.04 |
+| `informationRatio` | 4962 [4728-4988] | 4.96 |
+| `benchmarkStats` | 22391 [21062-22901] | 22.4 |
+| `upCapture` | 12222 [11638-12412] | 12.2 |
+| `rollingVolatility` (100 k, window 60) | 10386 [9998-10837] | 104 |
+| `rollingBetaAlpha` (100 k, window 60) | 24371 [23489-25508] | 244 |
+
+Outliers worth a look when a P-axis audit comes (not profiled here): `tradeStats` (134 ns per return, several times any other
+function: it computes win rate, payoff, profit factor, Kelly and tail ratio) and `hurstExponent` (55 ns per return).
 
 ## What is deliberately not done
 
@@ -269,9 +300,6 @@ authoritative). The newer functions have no bench row; see *Backlog / deferred*.
 
 ## Backlog / deferred
 
-- *BOUNCED (quiet-host):* **Speed of the newer functions:** `tools/bench.zig` measures the period functions and `riskMetrics`; the newer
-  functions have no row, and the card's `fastest ?` stands. Rust `quantstats` and `quant-metrics` are the candidates to
-  measure. *Needs a quiet host: a measured claim needs a spread below the effect, and this host is shared.*
 - **No mutants yet:** the `xirrPrecise` 1e-14 derivative guard and bracket exits, `gpdFit`'s grid bounds and
   golden-section constants, `distOf`'s percentile positions, the `tradeStats` and `periodStats` wrappers.
 

@@ -64,6 +64,82 @@ fn once(c: *Ctx) u64 {
     return c.xs.len;
 }
 
+// ── own rows (2026-12-05): the newer functions, ours only ────────────────────
+// No foreign side (no compiled implementation of these was found; empyrical's
+// counterparts differ in definition), so no ratio: `bench-finstats -- own`
+// prints ns per call and ns per return on the same 1 M series (a second
+// seeded series is the benchmark; the rolling rows use its first 100 k).
+
+const own_names = [_][]const u8{
+    "volatility",       "downsideDeviation", "skewness",    "excessKurtosis",              "ulcerIndex",
+    "ulcerPerformance", "hurstExponent",     "varHistoric", "cvarHistoric",                "conditionalDrawdownAtRisk",
+    "ewmaVolatility",   "tradeStats",        "periodStats", "betaAlpha",                   "trackingRisk",
+    "informationRatio", "benchmarkStats",    "upCapture",   "rollingVolatility(100k,w60)", "rollingBetaAlpha(100k,w60)",
+};
+
+const OwnCtx = struct {
+    xs: []const f64,
+    bs: []const f64,
+    arena: std.heap.ArenaAllocator,
+};
+
+fn ownOnce(c: *OwnCtx, w: usize) u64 {
+    const a = c.arena.allocator();
+    _ = c.arena.reset(.retain_capacity);
+    const xs = c.xs;
+    const bs = c.bs;
+    var sink: f64 = 0;
+    var n: u64 = xs.len;
+    switch (w) {
+        0 => sink = fin.volatility(xs, 252),
+        1 => sink = fin.downsideDeviation(xs, 0, 252),
+        2 => sink = fin.skewness(xs),
+        3 => sink = fin.excessKurtosis(xs),
+        4 => sink = fin.ulcerIndex(xs),
+        5 => sink = fin.ulcerPerformanceIndex(xs, 0),
+        6 => sink = fin.hurstExponent(xs),
+        7 => sink = fin.varHistoric(a, xs, 0.95) catch @panic("bench-finstats: varHistoric"),
+        8 => sink = fin.cvarHistoric(a, xs, 0.95) catch @panic("bench-finstats: cvarHistoric"),
+        9 => sink = fin.conditionalDrawdownAtRisk(a, xs, 0.95) catch @panic("bench-finstats: cdar"),
+        10 => sink = (fin.ewmaVolatility(a, xs, 0.94, 252) catch @panic("bench-finstats: ewma"))[xs.len - 1],
+        11 => sink = (fin.tradeStats(a, xs) catch @panic("bench-finstats: tradeStats")).win_rate,
+        12 => sink = fin.periodStats(xs, 252, 0).sharpe,
+        13 => sink = fin.betaAlpha(xs, bs, 0.1, 0.08).beta,
+        14 => sink = fin.trackingRisk(xs, bs, 252).tracking_error,
+        15 => sink = fin.informationRatio(xs, bs),
+        16 => sink = (fin.benchmarkStats(a, xs, bs, 0.1, 0, 252) catch @panic("bench-finstats: benchmarkStats")).up_capture,
+        17 => sink = fin.upCapture(a, xs, bs, 252) catch @panic("bench-finstats: upCapture"),
+        18 => {
+            n = 100_000;
+            sink = (fin.rollingVolatility(a, xs[0..n], 60) catch @panic("bench-finstats: rollingVolatility"))[n - 1];
+        },
+        19 => {
+            n = 100_000;
+            const r = fin.rollingBetaAlpha(a, xs[0..n], bs[0..n], 60, 252) catch @panic("bench-finstats: rollingBetaAlpha");
+            sink = r[r.len - 1].beta;
+        },
+        else => unreachable,
+    }
+    std.mem.doNotOptimizeAway(sink);
+    return n;
+}
+
+fn runOwn(io: std.Io, arena: std.mem.Allocator, xs: []const f64, w: *std.Io.Writer) !void {
+    var prng = std.Random.DefaultPrng.init(20261205);
+    const rnd = prng.random();
+    const bs = try arena.alloc(f64, xs.len);
+    for (bs, xs) |*b, x| b.* = 0.5 * x + 0.0001 + 0.005 * (rnd.float(f64) - 0.5);
+    var c: OwnCtx = .{ .xs = xs, .bs = bs, .arena = .init(std.heap.page_allocator) };
+    const cyc: bench.Cycles = .open();
+    defer cyc.close();
+    try w.print("{s: <30} {s: >14} {s: >12}\n", .{ "row", "us/op", "ns/return" });
+    for (own_names, 0..) |name, i| {
+        const row = bench.timeIt(io, cyc, ownOnce, .{ &c, i }, true);
+        try w.print("{s: <30} {d: >14.1} {d: >12.3}\n", .{ name, row.ns / 1000.0, row.ns / @as(f64, @floatFromInt(row.count)) });
+        try w.flush();
+    }
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -87,6 +163,12 @@ pub fn main(init: std.process.Init) !u8 {
     }
     try dir.writeFile(io, .{ .sub_path = "returns.f64", .data = std.mem.sliceAsBytes(xs) });
 
+    {
+        var ob: [1024]u8 = undefined;
+        var ow = std.Io.File.stdout().writerStreaming(io, &ob);
+        try runOwn(io, arena, xs, &ow.interface);
+    }
+    if (args.len > 1 and std.mem.eql(u8, args[1], "own")) return 0;
     var ctx: Ctx = .{ .xs = xs, .arena = .init(std.heap.page_allocator) };
 
     const W = bench.Work(Op);
