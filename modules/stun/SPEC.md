@@ -162,8 +162,20 @@ two Go libraries' byte agreement in the bench (`tools/README.md`); no oracle ser
 
 `zig build bench-stun` (`tools/bench.zig`, Go sides `tools/go_bench` for pion and `tools/go_bench_gortc`
 for gortc): 64-message batches of `enc_req`, `dec_resp` and `dec_garbage` against both Go libraries.
-The card's Performance line carries the figures. Speed of `longTermKey*`, `parseUri` and
-`bindingResponse` is outside the bench (see *Backlog / deferred*).
+The card's Performance line carries the figures.
+
+**Own rows (no foreign side; `zig build bench-stun -- own` prints only these, measured 2026-12-05, bench shield (`~/workspace/qap/bench/shield.sh`: bench cpu 3, sibling 7 idle), ReleaseFast LLVM, Zig 0.17.1, x86_64 desktop).** Best of five batches per run, five runs
+of the binary, median [min-max], ns per call:
+
+| row | ns/call | per item |
+|---|--:|--:|
+| `longTermKey` (MD5, 9+11+22-byte inputs, with the dead-stack burn) | 251 [250-262] | |
+| `longTermKeySha256` | 371 [367-377] | |
+| `parseUri` (8 URIs: stun/stuns/turn/turns, host name, IPv4, bracketed IPv6, `?transport=`, upper case scheme) | 270 [256-278] | 33.8 ns per URI |
+| `bindingResponse` (request with SOFTWARE, USERNAME, MESSAGE-INTEGRITY, FINGERPRINT; answer verifies the key, signs, fingerprints, SOFTWARE) | 1341 [1285-1349] | |
+
+`bindingResponse` is two HMAC-SHA1 passes (verify the request, sign the response) over about 100 bytes each; `longTermKey` is one
+MD5 block plus the burn that clears the stack frame. No ratio is claimed: the paired Go rows cover only encode and decode, and no foreign side was built for these four functions.
 
 ## What is deliberately not done
 
@@ -180,8 +192,6 @@ building is built and described above.
 
 ## Backlog / deferred
 
-- *BOUNCED (quiet-host):* **Speed rows outside the bench** — `longTermKey*`, URI parsing and `bindingResponse` are
-  unmeasured. Effort: small. *Needs a quiet host: a measured claim needs a spread below the effect, and this host is shared.*
 
 ## Anchoring
 

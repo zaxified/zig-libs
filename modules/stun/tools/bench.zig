@@ -70,6 +70,76 @@ const Ctx = struct {
     garbage: [N][]const u8 = undefined,
 };
 
+// ── own rows (2026-12-05): no foreign side, ours only ───────────────────────
+// `bench-stun -- own` runs only these (no Go build); a plain run prints them
+// first. ns per call, the best of five batches, same timing as the paired rows.
+
+const uris = [_][]const u8{
+    "stun:stun.example.org",
+    "stun:198.51.100.7:3479",
+    "stuns:stun.example.org:5349",
+    "turn:turn.example.org?transport=udp",
+    "turns:[2001:db8::1]:5349",
+    "turn:203.0.113.9:3478?transport=tcp",
+    "STUN:Stun.Example.ORG:19302",
+    "turns:relay.example.net",
+};
+
+const Own = struct {
+    req: stun.Message,
+    from: stun.AddressPort,
+};
+
+fn ownOnce(c: *const Own, w: usize) u64 {
+    var t: u64 = 0;
+    switch (w) {
+        0 => {
+            var k: [16]u8 = undefined;
+            stun.longTermKey(&k, "evtj:h6vY", "example.org", password);
+            for (k) |x| t += x;
+        },
+        1 => {
+            var k: [32]u8 = undefined;
+            stun.longTermKeySha256(&k, "evtj:h6vY", "example.org", password);
+            for (k) |x| t += x;
+        },
+        2 => for (uris) |u| {
+            const r = stun.parseUri(u) catch @panic("bench-stun: uri");
+            t += r.port + r.host.len;
+        },
+        3 => {
+            var out: [160]u8 = undefined;
+            const resp = stun.bindingResponse(c.req, c.from, &out, .{ .software = "zig-libs bench", .integrity_key = password }) catch @panic("bench-stun: bindingResponse");
+            for (resp) |x| t += x;
+        },
+        else => unreachable,
+    }
+    return t;
+}
+
+fn runOwn(io: std.Io, w: *std.Io.Writer) !void {
+    var buf: [160]u8 = undefined;
+    var b = try stun.Builder.init(&buf, .request, .binding, .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 });
+    try b.addSoftware("zig-libs bench");
+    try b.addUsername("evtj:h6vY");
+    try b.addMessageIntegrity(password);
+    try b.addFingerprint();
+    const own: Own = .{ .req = try stun.decode(b.finish()), .from = .{ .ip = .{ .v4 = .{ 192, 0, 2, 1 } }, .port = 54321 } };
+    const rows = [_]struct { name: []const u8, per: u64 }{
+        .{ .name = "own_longTermKey", .per = 1 },
+        .{ .name = "own_longTermKeySha256", .per = 1 },
+        .{ .name = "own_parseUri (8 URIs)", .per = uris.len },
+        .{ .name = "own_bindingResponse", .per = 1 },
+    };
+    const cyc: bench.Cycles = .open();
+    defer cyc.close();
+    for (rows, 0..) |r, i| {
+        const row = bench.timeIt(io, cyc, ownOnce, .{ &own, i }, true);
+        try w.print("{s: <26} {d: >9.1} ns/op  {d: >8.1} ns/item\n", .{ r.name, row.ns, row.ns / @as(f64, @floatFromInt(r.per)) });
+    }
+    try w.flush();
+}
+
 // ── the timed ops ────────────────────────────────────────────────────────────
 
 fn once(c: *Ctx) u64 {
@@ -214,6 +284,10 @@ pub fn main(init: std.process.Init) !u8 {
 
     var ctx: Ctx = .{};
     try setup(arena, io, dir, &ctx);
+    var obuf: [1024]u8 = undefined;
+    var ostdout = std.Io.File.stdout().writerStreaming(io, &obuf);
+    try runOwn(io, &ostdout.interface);
+    if (args.len > 1 and std.mem.eql(u8, args[1], "own")) return 0;
 
     const pion = try bench.goBuild(arena, io, bench_name, init.environ_map, .{ .exe = "go", .dir = "modules/stun/tools/go_bench", .abs = abs });
     const gortc = try bench.goBuild(arena, io, bench_name, init.environ_map, .{ .exe = "go", .dir = "modules/stun/tools/go_bench_gortc", .abs = abs, .out = "go_bench_gortc" });
