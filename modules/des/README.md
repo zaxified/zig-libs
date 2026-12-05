@@ -23,7 +23,9 @@ const des = @import("des");
 var cipher = des.TripleDes.init(key);
 defer cipher.wipe();
 try des.decryptCbc(cipher, iv, ciphertext_in_place); // error.InvalidLength unless len % 8 == 0
-// the caller checks and strips the PKCS#7 padding
+const n = try des.unpadPkcs7(ciphertext_in_place); // PKCS#7, error.InvalidPadding
+// also: des.TripleDes.init2(key16) (EDE2), des.isWeakKey(key8);
+// TripleDes.initInto(&out, &key) keeps no copy of the key or the schedule on the stack
 ```
 
 Provenance: written from the standards (US Government works, public domain); see `NOTICE`.

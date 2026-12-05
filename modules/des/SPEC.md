@@ -32,8 +32,11 @@ DES (FIPS 46-3), three-key Triple DES in EDE order (SP 800-67 Rev. 2, keying opt
 in-place CBC decryption, so old OpenSSL `DES-EDE3-CBC` encrypted keys can be read. Purpose and
 usage: [README.md](README.md).
 
-**Not here:** CBC or any other mode for *encryption*, padding handling (the caller checks
-PKCS#7), two-key TDEA, DESX, key derivation (OpenSSL's `EVP_BytesToKey` lives with the PEM reader).
+**Also here (2026-12-05):** two-key TDEA (`TripleDes.init2`, `k3 = k1`), `isWeakKey` (the 4 weak and
+12 semi-weak keys, parity ignored, constant time) and `unpadPkcs7` (8-byte blocks, same branch-free
+shape as `aescbc.unpadPkcs7`).
+
+**Not here:** CBC or any other mode for *encryption*, other paddings, DESX, key derivation (OpenSSL's `EVP_BytesToKey` lives with the PEM reader).
 
 ## Algorithm
 
@@ -75,16 +78,21 @@ with it.
   takes the key by value and slices it into three by-value copies that are not wiped (the
   dead-stack class in the backlog; the caller's own copy is theirs); this SPEC still said
   ctgrind had not run (fixed).
+- Dead-stack probe 2026-12-05 (`src/stackprobe_test.zig`, ReleaseFast, needles only, nothing burns here):
+  `Des.init` / `TripleDes.init` first left round-key bytes on the dead stack (72 needle windows 135..503 B
+  below the entry: `init`'s local round-key array, built and then copied into the result). Fixed by
+  `Des.initInto` / `TripleDes.initInto` / `init2Into` (round keys written straight into the caller's struct,
+  the key by pointer); `init` and `init2` wrap them (by-value key copies stay the caller's). The probe
+  now reads clean on `initInto`. Not covered: the EDE middle block `t` of `TripleDes.encryptBlock` (8 bytes;
+  `testkit.stackprobe`'s needle window is 16 bytes), so the two `secureZero(t)` wipe mutants stay unobservable.
+  `isWeakKey` and `unpadPkcs7` are not ctgrind-measured (`unpadPkcs7` has the shape of `aescbc`'s, which is).
 - Mutation delta 2026-12-03: 0/0. Since the 2026-12-02 run only an SPDX header was added to
   the generated `testdata/openssl_vectors.zig`; no code changed, the card's counts stand.
 
 ## Backlog / deferred
 
 - SP 800-67 Rev. 2 TDEA example vector, if the text is available.
-- A dead-stack probe for `Des.init` and the EDE middle block (5 wipe mutants unobservable
-  without it).
-- From the scope survey: two-key EDE2 (S), a weak-key check (S), a PKCS#7 unpad helper (S);
-  encryption in CBC/ECB (M) stays out while no consumer writes DES.
+- From the scope survey: encryption in CBC/ECB (M) stays out while no consumer writes DES.
 
 ## Open
 

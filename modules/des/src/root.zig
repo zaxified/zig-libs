@@ -199,21 +199,29 @@ pub const Des = struct {
     subkeys: [16]u64,
 
     /// Parity bits (the low bit of every key byte) are ignored, as FIPS 46-3
-    /// allows: PC-1 never selects them.
+    /// allows: PC-1 never selects them. `key` is taken by value: the copy is
+    /// the caller's and is not wiped here; `initInto` takes it by pointer.
     pub fn init(key: [8]u8) Des {
-        var k = permute(pc1_table, 64, std.mem.readInt(u64, &key, .big));
+        var d: Des = undefined;
+        initInto(&d, &key);
+        return d;
+    }
+
+    /// `init` writing the round keys straight into `out`, with no local copy
+    /// of the schedule left on the stack (`src/stackprobe_test.zig`: the by-value
+    /// form's local array left round-key bytes on the dead stack).
+    pub fn initInto(out: *Des, key: *const [8]u8) void {
+        var k = permute(pc1_table, 64, std.mem.readInt(u64, key, .big));
         var c: u64 = k >> 28;
         var d: u64 = k & ((1 << 28) - 1);
-        var sk: [16]u64 = undefined;
         inline for (shifts, 0..) |s, i| {
             c = rol28(c, s);
             d = rol28(d, s);
-            sk[i] = permute(pc2_table, 56, (c << 28) | d);
+            out.subkeys[i] = permute(pc2_table, 56, (c << 28) | d);
         }
         std.crypto.secureZero(u64, (&c)[0..1]);
         std.crypto.secureZero(u64, (&d)[0..1]);
         std.crypto.secureZero(u64, (&k)[0..1]);
-        return .{ .subkeys = sk };
     }
 
     fn crypt(d: *const Des, out: *[8]u8, in: *const [8]u8, comptime decrypt: bool) void {
@@ -244,7 +252,9 @@ pub const Des = struct {
     }
 };
 
-/// Three-key Triple DES, EDE: E(k3, D(k2, E(k1, x))).
+/// Triple DES, EDE: E(k3, D(k2, E(k1, x))). `init` takes three independent
+/// keys (keying option 1, SP 800-67 Rev. 2); `init2` the two-key form
+/// (keying option 2, `k3 = k1`).
 pub const TripleDes = struct {
     pub const key_length = 24;
 
@@ -253,11 +263,33 @@ pub const TripleDes = struct {
     k3: Des,
 
     pub fn init(key: [24]u8) TripleDes {
-        return .{
-            .k1 = Des.init(key[0..8].*),
-            .k2 = Des.init(key[8..16].*),
-            .k3 = Des.init(key[16..24].*),
-        };
+        var t: TripleDes = undefined;
+        initInto(&t, &key);
+        return t;
+    }
+
+    /// `init` by pointer, writing into `out`: no by-value copy of the key and
+    /// no local round-key array (see `Des.initInto`).
+    pub fn initInto(out: *TripleDes, key: *const [24]u8) void {
+        Des.initInto(&out.k1, key[0..8]);
+        Des.initInto(&out.k2, key[8..16]);
+        Des.initInto(&out.k3, key[16..24]);
+    }
+
+    /// Two-key TDEA (EDE2): `key = k1 || k2`, `k3 = k1`. SP 800-67 Rev. 2
+    /// disallows it for encryption (80 bits of strength); it exists to read
+    /// old data, as OpenSSL's `DES-EDE-CBC` does.
+    pub fn init2(key: [16]u8) TripleDes {
+        var t: TripleDes = undefined;
+        init2Into(&t, &key);
+        return t;
+    }
+
+    /// `init2` by pointer, writing into `out`.
+    pub fn init2Into(out: *TripleDes, key: *const [16]u8) void {
+        Des.initInto(&out.k1, key[0..8]);
+        Des.initInto(&out.k2, key[8..16]);
+        out.k3 = out.k1;
     }
 
     pub fn encryptBlock(d: *const TripleDes, out: *[8]u8, in: *const [8]u8) void {
@@ -283,9 +315,69 @@ pub const TripleDes = struct {
     }
 };
 
+const weak_keys = [_]u64{
+    // The four weak keys (parity bits cleared, see `isWeakKey`).
+    0x0101010101010101 & parity_mask, 0xFEFEFEFEFEFEFEFE & parity_mask,
+    0xE0E0E0E0F1F1F1F1 & parity_mask, 0x1F1F1F1F0E0E0E0E & parity_mask,
+    // The twelve semi-weak keys (six pairs: each key of a pair decrypts what the other encrypts).
+    0x01FE01FE01FE01FE & parity_mask, 0xFE01FE01FE01FE01 & parity_mask,
+    0x1FE01FE00EF10EF1 & parity_mask, 0xE01FE01FF10EF10E & parity_mask,
+    0x01E001E001F101F1 & parity_mask, 0xE001E001F101F101 & parity_mask,
+    0x1FFE1FFE0EFE0EFE & parity_mask, 0xFE1FFE1FFE0EFE0E & parity_mask,
+    0x011F011F010E010E & parity_mask, 0x1F011F010E010E01 & parity_mask,
+    0xE0FEE0FEF1FEF1FE & parity_mask, 0xFEE0FEE0FEF1FEF1 & parity_mask,
+};
+
+const parity_mask: u64 = 0xFEFEFEFEFEFEFEFE;
+
+/// True when `key` is one of the 4 weak or 12 semi-weak DES keys (FIPS 74 /
+/// SP 800-67), whatever its parity bits: with such a key encryption is its own
+/// inverse (weak) or equals the decryption of the partner key (semi-weak).
+/// Constant time: every table entry is compared, none is skipped. Only the
+/// `Des` key is checked; a `TripleDes` caller checks each of its 8-byte parts.
+pub fn isWeakKey(key: [8]u8) bool {
+    const k = std.mem.readInt(u64, &key, .big) & parity_mask;
+    var hit: u64 = 0;
+    inline for (weak_keys) |w| {
+        const diff = k ^ w;
+        // 1 iff diff == 0
+        hit |= ((diff | (0 -% diff)) >> 63) ^ 1;
+    }
+    return hit != 0;
+}
+
+pub const PaddingError = error{InvalidPadding};
+
+/// Strip PKCS#7 padding (8-byte blocks) from a decrypted, block-aligned
+/// buffer, e.g. after `decryptCbc`: `buf.len` must be a non-zero multiple of 8,
+/// the last byte `n` in 1..8 and the last `n` bytes all equal `n`, else
+/// `error.InvalidPadding`. Returns the unpadded length. The checks accumulate
+/// into one flag with no secret-dependent early exit, so the error does not
+/// say which one failed (the padding-oracle precondition); the verdict itself
+/// is still observable by the caller. Same shape as `aescbc.unpadPkcs7`.
+pub fn unpadPkcs7(buf: []const u8) PaddingError!usize {
+    if (buf.len == 0 or buf.len % block_length != 0) return error.InvalidPadding;
+    const n = buf[buf.len - 1];
+    var invalid: u1 = @intFromBool(n == 0) | @intFromBool(n > block_length);
+    // Clamp so the scan stays in bounds even for an out-of-range `n` (`invalid` is latched then).
+    const pad_len: usize = @min(@as(usize, n), block_length);
+    var k: usize = 0;
+    while (k < block_length) : (k += 1) {
+        const in_pad: u1 = @intFromBool(k < pad_len);
+        const mismatch: u1 = @intFromBool(buf[buf.len - 1 - k] != n);
+        invalid |= in_pad & mismatch;
+    }
+    const flag: u8 = if (@inComptime()) invalid else asm volatile (""
+        : [ret] "=r" (-> u8),
+        : [x] "0" (@as(u8, invalid)),
+    );
+    if (flag != 0) return error.InvalidPadding;
+    return buf.len - pad_len;
+}
+
 /// CBC decryption in place. `buf.len` must be a multiple of 8, else
-/// `error.InvalidLength` (nothing is modified). No padding handling: the
-/// caller checks PKCS#7. `cipher` is a `Des` or `TripleDes` (value or pointer).
+/// `error.InvalidLength` (nothing is modified). No padding handling: strip
+/// PKCS#7 with `unpadPkcs7`. `cipher` is a `Des` or `TripleDes` (value or pointer).
 pub fn decryptCbc(cipher: anytype, iv: [8]u8, buf: []u8) error{InvalidLength}!void {
     if (buf.len % block_length != 0) return error.InvalidLength;
     var prev = iv;
@@ -302,6 +394,7 @@ pub fn decryptCbc(cipher: anytype, iv: [8]u8, buf: []u8) error{InvalidLength}!vo
 test {
     _ = @import("tests.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("stackprobe_test.zig");
 }
 
 test "S-boxes: every row is a permutation of 0..15" {

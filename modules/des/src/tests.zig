@@ -175,3 +175,162 @@ test "wipe zeroes every round key, of each of TripleDes's three keys too" {
     d.wipe();
     for (d.subkeys) |sk| try std.testing.expectEqual(@as(u64, 0), sk);
 }
+
+test "TripleDes.init2: k3 = k1, matches the three-key form and the openssl EDE2 relation" {
+    var key16: [16]u8 = undefined;
+    for (&key16, 0..) |*b, i| b.* = @intCast(i * 11 + 3);
+    const t2 = des.TripleDes.init2(key16);
+    const t3 = des.TripleDes.init(key16 ++ key16[0..8].*);
+    var pt: [8]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var a: [8]u8 = undefined;
+    var b: [8]u8 = undefined;
+    t2.encryptBlock(&a, &pt);
+    t3.encryptBlock(&b, &pt);
+    try testing.expectEqualSlices(u8, &b, &a);
+    var back: [8]u8 = undefined;
+    t2.decryptBlock(&back, &a);
+    try testing.expectEqualSlices(u8, &pt, &back);
+    // Independent composition from single DES: E(k1, D(k2, E(k1, x))).
+    const d1 = des.Des.init(key16[0..8].*);
+    const d2 = des.Des.init(key16[8..16].*);
+    var t: [8]u8 = undefined;
+    d1.encryptBlock(&t, &pt);
+    d2.decryptBlock(&t, &t);
+    d1.encryptBlock(&t, &t);
+    try testing.expectEqualSlices(u8, &t, &a);
+    // k1 = k2 degenerates to single DES under k1.
+    const same = des.TripleDes.init2(key16[0..8].* ++ key16[0..8].*);
+    same.encryptBlock(&a, &pt);
+    d1.encryptBlock(&b, &pt);
+    try testing.expectEqualSlices(u8, &b, &a);
+}
+
+const weak_hex = [_][]const u8{
+    "0101010101010101", "FEFEFEFEFEFEFEFE", "E0E0E0E0F1F1F1F1", "1F1F1F1F0E0E0E0E",
+};
+const semi_hex = [_][2][]const u8{
+    .{ "01FE01FE01FE01FE", "FE01FE01FE01FE01" }, .{ "1FE01FE00EF10EF1", "E01FE01FF10EF10E" },
+    .{ "01E001E001F101F1", "E001E001F101F101" }, .{ "1FFE1FFE0EFE0EFE", "FE1FFE1FFE0EFE0E" },
+    .{ "011F011F010E010E", "1F011F010E010E01" }, .{ "E0FEE0FEF1FEF1FE", "FEE0FEE0FEF1FEF1" },
+};
+
+test "isWeakKey: the 4 weak and 12 semi-weak keys, parity bits ignored; defined by behaviour" {
+    var count: usize = 0;
+    var prng = std.Random.DefaultPrng.init(0x3ea6);
+    const r = prng.random();
+    var pt: [8]u8 = .{ 0xde, 0xad, 0xbe, 0xef, 0x01, 0x23, 0x45, 0x67 };
+    for (weak_hex) |h| {
+        const k = hex(8, h);
+        try testing.expect(des.isWeakKey(k));
+        // Behavioural definition: a weak key's encryption is an involution.
+        const d = des.Des.init(k);
+        var c: [8]u8 = undefined;
+        var back: [8]u8 = undefined;
+        d.encryptBlock(&c, &pt);
+        d.encryptBlock(&back, &c);
+        try testing.expectEqualSlices(u8, &pt, &back);
+        count += 1;
+    }
+    for (semi_hex) |pair| {
+        const ka = hex(8, pair[0]);
+        const kb = hex(8, pair[1]);
+        try testing.expect(des.isWeakKey(ka));
+        try testing.expect(des.isWeakKey(kb));
+        // A semi-weak pair: E_ka(E_kb(x)) = x.
+        const da = des.Des.init(ka);
+        const db = des.Des.init(kb);
+        var c: [8]u8 = undefined;
+        var back: [8]u8 = undefined;
+        db.encryptBlock(&c, &pt);
+        da.encryptBlock(&back, &c);
+        try testing.expectEqualSlices(u8, &pt, &back);
+        count += 2;
+    }
+    try testing.expectEqual(@as(usize, 16), count);
+    // Parity bits do not matter: every parity pattern of a weak key still matches.
+    for (0..64) |_| {
+        var k = hex(8, weak_hex[r.uintLessThan(usize, 4)]);
+        for (&k) |*b| b.* ^= r.int(u1);
+        try testing.expect(des.isWeakKey(k));
+    }
+    // Random keys are almost never weak; one off-by-a-bit key is not.
+    var k = hex(8, weak_hex[0]);
+    k[3] ^= 0x02;
+    try testing.expect(!des.isWeakKey(k));
+    try testing.expect(!des.isWeakKey(hex(8, "133457799BBCDFF1")));
+    try testing.expect(des.isWeakKey(@splat(0x00))); // parity bits ignored: 00.. is the weak key 0101..01
+    for (0..2000) |_| {
+        var rk: [8]u8 = undefined;
+        r.bytes(&rk);
+        try testing.expect(!des.isWeakKey(rk));
+    }
+}
+
+test "unpadPkcs7: valid padding of every length, and every way to be invalid" {
+    var buf: [16]u8 = undefined;
+    for (1..9) |n| {
+        buf = @splat(0x41);
+        for (buf[16 - n ..]) |*b| b.* = @intCast(n);
+        try testing.expectEqual(16 - n, try des.unpadPkcs7(&buf));
+    }
+    // A full block of padding in a one-block buffer.
+    try testing.expectEqual(@as(usize, 0), try des.unpadPkcs7(&@as([8]u8, @splat(8))));
+    // Length: empty or not a multiple of 8.
+    try testing.expectError(error.InvalidPadding, des.unpadPkcs7(&.{}));
+    try testing.expectError(error.InvalidPadding, des.unpadPkcs7(buf[0..7]));
+    try testing.expectError(error.InvalidPadding, des.unpadPkcs7(buf[0..9]));
+    // Last byte 0 or above the block length.
+    for ([_]u8{ 0, 9, 16, 255 }) |n| {
+        buf = @splat(n);
+        try testing.expectError(error.InvalidPadding, des.unpadPkcs7(&buf));
+    }
+    // A wrong byte anywhere inside the claimed pad.
+    for (2..9) |n| for (0..n - 1) |i| {
+        buf = @splat(0x41);
+        for (buf[16 - n ..]) |*b| b.* = @intCast(n);
+        buf[16 - n + i] ^= 0x10;
+        try testing.expectError(error.InvalidPadding, des.unpadPkcs7(&buf));
+    };
+    // A byte just outside the pad is data, not padding.
+    buf = @splat(3);
+    try testing.expectEqual(@as(usize, 13), try des.unpadPkcs7(&buf));
+}
+
+test "decryptCbc then unpadPkcs7 recovers a padded message" {
+    // Encrypt a PKCS#7-padded message block by block, decrypt in place, strip.
+    const t = des.TripleDes.init(hex(24, "000102030405060708090A0B0C0D0E0F1011121314151617"));
+    const iv = hex(8, "0102030405060708");
+    var msg: [16]u8 = "hello, des pad".* ++ [_]u8{ 2, 2 };
+    const orig = msg;
+    var prev = iv;
+    var i: usize = 0;
+    while (i < 16) : (i += 8) {
+        const blk: *[8]u8 = msg[i..][0..8];
+        for (blk, prev) |*b, p| b.* ^= p;
+        t.encryptBlock(blk, blk);
+        prev = blk.*;
+    }
+    try des.decryptCbc(t, iv, &msg);
+    try testing.expectEqualSlices(u8, &orig, &msg);
+    const n = try des.unpadPkcs7(&msg);
+    try testing.expectEqualStrings("hello, des pad", msg[0..n]);
+}
+
+test "init, initInto and init2Into agree" {
+    var key: [24]u8 = undefined;
+    for (&key, 0..) |*b, i| b.* = @truncate(i * 13 + 5);
+    const t = des.TripleDes.init(key);
+    var u: des.TripleDes = undefined;
+    des.TripleDes.initInto(&u, &key);
+    try testing.expectEqualSlices(u64, &t.k1.subkeys, &u.k1.subkeys);
+    try testing.expectEqualSlices(u64, &t.k2.subkeys, &u.k2.subkeys);
+    try testing.expectEqualSlices(u64, &t.k3.subkeys, &u.k3.subkeys);
+    var v: des.TripleDes = undefined;
+    des.TripleDes.init2Into(&v, key[0..16]);
+    const w = des.TripleDes.init2(key[0..16].*);
+    try testing.expectEqualSlices(u64, &w.k3.subkeys, &v.k1.subkeys);
+    try testing.expectEqualSlices(u64, &w.k2.subkeys, &v.k2.subkeys);
+    var d: des.Des = undefined;
+    des.Des.initInto(&d, key[0..8]);
+    try testing.expectEqualSlices(u64, &des.Des.init(key[0..8].*).subkeys, &d.subkeys);
+}
