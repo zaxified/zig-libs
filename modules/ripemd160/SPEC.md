@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-10-07 (200,000 runs clean, RIPEMD160_FUZZ) · ct 2026-10-09 (ctgrind: message tainted, `hash` + `hash160`, 0 in-file) · panic 2026-10-30 (sweep + blind review: `final` with 56..63 buffered bytes resets `buf_len` (second final/update was OOB in ReleaseFast); delta audit 1/1)
 
-**Performance:** ref 1.02–1.05× Bitcoin Core v29.0 CRIPEMD160 · fastest ? (measured 2026-10-20)
+**Performance:** ref 1.02–1.03× Bitcoin Core v29.0 CRIPEMD160 · fastest ? (measured 2026-12-05)
 
 **Known defects:** none recorded
 
@@ -120,11 +120,32 @@ Bitcoin does).
 
 The figures are the card's Performance line (`zig build bench-ripemd160`, ReleaseFast).
 
+Re-measured 2026-12-05 (7 interleaved runs, one pinned core in the shield, `-march=native` on both sides, medians of the
+per-run ours/Bitcoin ratio): 64 B 1.017 (1.003–1.039), 64 KiB 1.028, 1 MiB 1.029 (spread of the other runs 1.02–1.04;
+the one-off 1.7× runs seen on both ours and the reference were host-state steps, not code). Ours is about 314 ns at 64 B,
+156 µs at 64 KiB, 2.5 ms at 1 MiB against OpenSSL's 500 ns / 240 µs / 3.8 ms.
+
+Profile finding: `compress` is bound by the dependency chain `b → f → +… → rotl → +e` of each line, with the two
+lines interleaved to hide it, and the generated code keeps the interleaved form but spills state words to the stack (the reference's own
+disassembly was not inspected). Four changes were tried, each against the baseline in the same shield
+session:
+
+- Message-word loads (`*align(1) const [16]u32` + `littleToNative`, and `readInt` at each use instead of the `x[16]`
+  copy): 1.7–1.9× **slower** on 64 KiB / 1 MiB (LLVM schedules the two lines apart once the loads are not hoisted).
+- The two lines as two separate 80-round loops (fewer live registers): 1.7× **slower** (one dependency chain, no ILP).
+- `f2` / `f4` as three-operation selects (`z ^ (x & (y ^ z))`): within noise (ratio 1.00–1.04 versus 1.02–1.05).
+- `(a + x + k) + f` re-association to shorten the chain after `f`: within noise.
+
+The remaining 2–3 % is therefore a scheduling difference at the instruction level (not analysed further), not a defect
+of the algorithm.
+
 ## Backlog / deferred
 
-- A few percent slower than the reference (Bitcoin Core `CRIPEMD160`, the card's Performance line). Not profiled; a
-  candidate is the compression function's register/schedule shape versus Bitcoin's hand-unrolled macros.
-  Closing it needs a change in `src/`.
+- 2–3 % slower than the reference (Bitcoin Core `CRIPEMD160`, the card's Performance line). Profiled 2026-12-05 (see
+  *Performance*): `compress` is chain-bound with the two lines interleaved; four rewrites (load
+  form, line order, `f2`/`f4` selects, add re-association) gave no measurable gain or a 1.7× loss. What is left is a
+  different instruction schedule from the same LLVM; closing it would mean hand-scheduling the 160 rounds or a
+  SIMD two-line (AVX2/NEON) form, not worth the code against the OpenSSL lead (ours 0.62–0.66×).
 
 ## What is deliberately not done
 
