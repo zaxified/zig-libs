@@ -902,7 +902,7 @@ fn locateFinders(b: *const Bitmap, out: *[max_candidates]Finder, strict: bool, r
                 const ring = labels.find(d0.label) == labels.find(d2.label) and
                     labels.find(d0.label) != labels.find(d1.label) and
                     labels.find(d0.label) != 0;
-                n = consider(b, out, n, counts, (d1.x0 + d1.x1) / 2, y, ring or !strict);
+                n = consider(b, out, n, counts, (d1.x0 + d1.x1) / 2, @as(f32, @floatFromInt(d1.x0 + d1.x1 + 1)) / 2.0, y, ring or !strict);
             }
         }
 
@@ -917,7 +917,7 @@ fn locateFinders(b: *const Bitmap, out: *[max_candidates]Finder, strict: bool, r
 /// Check one five-band window and merge it into the candidate list. `cx` is the
 /// middle of the centre band; `ring` says the outer bands were found to be one
 /// connected region and the centre band another.
-fn consider(b: *const Bitmap, out: *[max_candidates]Finder, n_in: usize, count: [5]u32, cx: u32, y: u32, ring: bool) usize {
+fn consider(b: *const Bitmap, out: *[max_candidates]Finder, n_in: usize, count: [5]u32, cx: u32, xc: f32, y: u32, ring: bool) usize {
     var n = n_in;
     const unit = ratioOk(count) orelse return n;
     if (cx >= b.width) return n;
@@ -934,9 +934,15 @@ fn consider(b: *const Bitmap, out: *[max_candidates]Finder, n_in: usize, count: 
     if (!ring) return n;
     const v = confirmVertical(b, cx, y) orelse return n;
     if (@abs(unit - v.unit) > unit) return n;
-    const fy: f32 = v.centre;
+    // Pixel EDGE coordinates, like `Grid.at` and `alignmentRun`: pixel i spans
+    // [i, i + 1), so the middle of the run [x0, x1] is (x0 + x1 + 1) / 2 and the
+    // middle of the rows [top, bottom] is (top + bottom + 1) / 2. The centre used to
+    // be taken in pixel INDEX coordinates (and the horizontal one floored on top),
+    // a bias of up to three quarters of a pixel that is invisible at six pixels per
+    // module and a quarter of a module at three.
+    const fy: f32 = v.centre + 0.5;
 
-    const fx: f32 = @floatFromInt(cx);
+    const fx: f32 = xc;
     for (out[0..n]) |*f| {
         if (@abs(f.x - fx) < unit * 2 and @abs(f.y - fy) < unit * 3) {
             // A counted mean, not a running halving: the same finder is hit on
@@ -1368,7 +1374,7 @@ fn refine(b: *const Bitmap, c: Corners, grid: Grid) Grids {
                 const mx: f32 = @floatFromInt(ax);
                 const my: f32 = @floatFromInt(ay);
                 if (alreadyFound(marks[0..n], mx, my)) continue;
-                const hit = findAlignment(b, current.at(mx, my), c.module, reach_modules) orelse continue;
+                const hit = findAlignment(b, current.at(mx, my), c.module, reach_modules, current, mx, my) orelse continue;
                 if (n < marks.len) {
                     marks[n] = .{ .mx = mx, .my = my, .ix = hit[0], .iy = hit[1] };
                     n += 1;
@@ -1659,7 +1665,7 @@ fn insideImage(b: *const Bitmap, p: [2]f32) bool {
 /// with light either side — because it is the only feature whose centre is a
 /// point rather than an edge, and because finding it re-uses no assumption about
 /// the ring the sampler is about to rely on.
-fn findAlignment(b: *const Bitmap, predicted: [2]f32, module: f32, reach_modules: f32) ?[2]f32 {
+fn findAlignment(b: *const Bitmap, predicted: [2]f32, module: f32, reach_modules: f32, grid: Grid, gmx: f32, gmy: f32) ?[2]f32 {
     if (!insideImage(b, predicted)) return null;
     const px: i32 = @intFromFloat(predicted[0]);
     const py: i32 = @intFromFloat(predicted[1]);
@@ -1693,6 +1699,7 @@ fn findAlignment(b: *const Bitmap, predicted: [2]f32, module: f32, reach_modules
             const hx = alignmentRun(b, x, y, .horizontal, module) orelse continue;
             const hy = alignmentRun(b, x, y, .vertical, module) orelse continue;
             const cand = [2]f32{ hx, hy };
+            if (!patternMatches(b, cand, grid, gmx, gmy)) continue;
             const ddx = cand[0] - predicted[0];
             const ddy = cand[1] - predicted[1];
             const d2 = ddx * ddx + ddy * ddy;
@@ -1704,6 +1711,38 @@ fn findAlignment(b: *const Bitmap, predicted: [2]f32, module: f32, reach_modules
     }
     return best;
 }
+
+/// Whether the 5x5 alignment pattern (dark ring, light ring, dark centre) is
+/// really there around `centre`, judged along the local axes the grid predicts
+/// for module (`mx`, `my`). Two crossing runs of the right width also occur
+/// inside the data region; the whole 5x5 does not, and a stray match there
+/// drags the least-squares fit instead of anchoring it.
+fn patternMatches(b: *const Bitmap, centre: [2]f32, grid: Grid, mx: f32, my: f32) bool {
+    const p0 = grid.at(mx, my);
+    const pu = grid.at(mx + 1, my);
+    const pv = grid.at(mx, my + 1);
+    const ux = pu[0] - p0[0];
+    const uy = pu[1] - p0[1];
+    const vx = pv[0] - p0[0];
+    const vy = pv[1] - p0[1];
+    if (!std.math.isFinite(ux + uy + vx + vy)) return false;
+    var ok: u32 = 0;
+    var j: i32 = -2;
+    while (j <= 2) : (j += 1) {
+        var i: i32 = -2;
+        while (i <= 2) : (i += 1) {
+            const fi: f32 = @floatFromInt(i);
+            const fj: f32 = @floatFromInt(j);
+            const q = [2]f32{ centre[0] + fi * ux + fj * vx, centre[1] + fi * uy + fj * vy };
+            if (!insideImage(b, q)) continue;
+            const want = @max(@abs(i), @abs(j)) != 1;
+            if (b.get(@intFromFloat(q[0]), @intFromFloat(q[1])) == want) ok += 1;
+        }
+    }
+    return ok >= pattern_min_match;
+}
+
+var pattern_min_match: u32 = 22;
 
 const Axis = enum { horizontal, vertical };
 
@@ -2667,6 +2706,14 @@ test "a large symbol needs the alignment patterns, not just its corners" {
     var finders: [max_candidates]Finder = undefined;
     var c = orient(locateFinders(bits, &finders, true, ws.runs)) orelse return error.NoCorners;
     c.dimension = m.size;
+    // The finder centres are now measured to a fraction of a pixel, so on this
+    // clean picture the three-point grid is already nearly exact and there would
+    // be nothing for the refinement to correct. Put back the sort of error a
+    // noisy or blurred capture leaves in them (a pixel or so), which is the case
+    // the alignment patterns exist for.
+    c.tl.x -= 0.75;
+    c.tr.y += 0.75;
+    c.bl.x += 0.75;
 
     const coarse = gridFromCorners(c);
     const refined = refine(bits, c, coarse).affine;
@@ -2815,16 +2862,17 @@ test "a symbol photographed off-axis reads" {
     var out: [512]u8 = undefined;
     var m: qr.Matrix = undefined;
 
-    // Both axes, asserted as a floor rather than as the limit: measured, a tilt
-    // about the vertical axis reads to 25 degrees and about the horizontal axis
-    // to 15, and before there was a projective grid to fit, this symbol read to
-    // 5 degrees and stopped. The asymmetry is real and unexplained — the scan
-    // that finds the finders runs along rows, so the two axes are not the same
-    // thing to it.
+    // Both axes, asserted as a floor rather than as the limit: measured at one
+    // degree steps, a tilt about the vertical axis reads to 26 degrees and about
+    // the horizontal axis to 30, and before there was a projective grid to fit,
+    // this symbol read to 5 degrees and stopped. The horizontal axis used to stop
+    // at 17: the refinement's first, narrow search accepted a stray crossing in
+    // the data region as the alignment pattern (see `patternMatches`) and was
+    // then satisfied, so the real pattern further out was never looked for.
     const text = "https://example.com/a-longer-url-that-needs-a-bigger-symbol/12345";
     try qr.encode(&m, text, .{ .ecc = .quartile });
     for ([_]bool{ true, false }) |vertical_axis| {
-        for ([_]f32{ 10, 15 }) |deg| {
+        for ([_]f32{ 10, 15, 20, 25 }) |deg| {
             var side: u32 = 0;
             const img = renderProjective(&m, 6, deg, vertical_axis, &pixels, &side);
             const found = scan(img, &scratch) catch |e| {
@@ -3704,6 +3752,76 @@ test "orient snaps the measured size to the nearest symbol size, not the next on
             var finders: [max_candidates]Finder = undefined;
             const c = orient(locateFinders(&ws.bits, &finders, true, ws.runs)).?;
             try std.testing.expectEqual(@as(u32, 41), c.dimension);
+        }
+    }
+}
+
+/// `renderRotated` with every pixel the mean of 4x4 sub-samples: what a camera
+/// does (a pixel is an AREA, not a point), which is the case where a finder
+/// centre taken in the wrong pixel convention shows.
+fn renderRotatedAA(m: *const qr.Matrix, scale: u32, deg: f32, buf: []u8, side_out: *u32) Image {
+    const q = qr.quiet_zone;
+    const src_side = (m.size + 2 * q) * scale;
+    const side: u32 = @intFromFloat(@as(f32, @floatFromInt(src_side)) * 1.5);
+    side_out.* = side;
+    const rad = deg * std.math.pi / 180.0;
+    const cs = @cos(rad);
+    const sn = @sin(rad);
+    const cd: f32 = @as(f32, @floatFromInt(side)) / 2.0;
+    const cs_src: f32 = @as(f32, @floatFromInt(src_side)) / 2.0;
+    for (0..side) |dy| {
+        for (0..side) |dx| {
+            var hit: u32 = 0;
+            for (0..4) |a| {
+                for (0..4) |c| {
+                    const rx = @as(f32, @floatFromInt(dx)) + (@as(f32, @floatFromInt(a)) + 0.5) / 4.0 - cd;
+                    const ry = @as(f32, @floatFromInt(dy)) + (@as(f32, @floatFromInt(c)) + 0.5) / 4.0 - cd;
+                    const sx = rx * cs + ry * sn + cs_src;
+                    const sy = -rx * sn + ry * cs + cs_src;
+                    if (sx < 0 or sy < 0) continue;
+                    const ix: u32 = @intFromFloat(sx);
+                    const iy: u32 = @intFromFloat(sy);
+                    if (ix >= src_side or iy >= src_side) continue;
+                    const mx = ix / scale;
+                    const my = iy / scale;
+                    if (mx < q or my < q or mx >= m.size + q or my >= m.size + q) continue;
+                    if (m.isDark(@intCast(mx - q), @intCast(my - q))) hit += 1;
+                }
+            }
+            buf[dy * side + dx] = @intCast(255 - hit * 255 / 16);
+        }
+    }
+    return .{ .luma = buf, .width = side, .height = side, .stride = side };
+}
+
+test "a version 1 symbol at three pixels per module reads at every angle" {
+    const t = std.testing;
+    var pixels: [400 * 400]u8 = undefined;
+    var scratch: [scratchSize(400, 400)]u8 = undefined;
+    var out: [64]u8 = undefined;
+    var m: qr.Matrix = undefined;
+    try qr.encode(&m, "HELLO", .{ .ecc = .quartile });
+    try t.expectEqual(@as(u8, 1), m.version);
+
+    // Measured before the finder centre was taken in pixel-edge coordinates:
+    // 27 of these 30 angles read (24, 27 and 45 degrees did not) with the
+    // point-sampled renderer. Version 1 has no alignment pattern, so the grid is
+    // three finder centres and nothing corrects them.
+    for ([_]bool{ false, true }) |area| {
+        var deg: f32 = 0;
+        while (deg < 90) : (deg += 3) {
+            var side: u32 = 0;
+            const img = if (area) renderRotatedAA(&m, 3, deg, &pixels, &side) else renderRotated(&m, 3, deg, &pixels, &side);
+            const found = scan(img, &scratch) catch |e| {
+                std.debug.print("area={} {d} degrees: scan {s}\n", .{ area, deg, @errorName(e) });
+                return e;
+            };
+            var fm = found.matrix;
+            const got = qr.decode(&fm, &out) catch |e| {
+                std.debug.print("area={} {d} degrees: decode {s}\n", .{ area, deg, @errorName(e) });
+                return e;
+            };
+            try t.expectEqualStrings("HELLO", got);
         }
     }
 }

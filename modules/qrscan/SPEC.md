@@ -30,7 +30,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [makiuchi-d/gozxing](https://github.com/makiuchi-d/gozxing) | Go | Apache-2.0 per its LICENSE *(API says NOASSERTION; inferred)* | 672 | pushed 2025-07-20 (no releases) | Go port of ZXing, all symbologies *(inferred)*. |
 | Zig ecosystem / `std` | Zig | — | — | — | No QR reader found: `gh search repos` for zig + "qr scanner"/"qr reader" returned nothing relevant; `std` has none. |
 
-**Where we are ahead:** the only pure-Zig QR reader found; allocation-free with one caller-owned scratch buffer (`scratchSize`), luma plus explicit `stride` so a V4L2 plane is read in place; Reed-Solomon decode is in the sibling `qr` module; a fuzzed and damage-tested pipeline; inverted (light-on-dark) and mirrored symbols through `scanAny`. **Where we are behind:** tilt limited to 25–30° about the vertical axis in the zxing-cpp differential (`tools/README.md`, 2026-09-17; ZXing reads to 40°) and 10–25° in the in-repo render sweep, where the horizontal axis lags (*Verification*), with no curvature model, a three-pixel-per-module floor, and none of Micro QR / Model 1 / rMQR.
+**Where we are ahead:** the only pure-Zig QR reader found; allocation-free with one caller-owned scratch buffer (`scratchSize`), luma plus explicit `stride` so a V4L2 plane is read in place; Reed-Solomon decode is in the sibling `qr` module; a fuzzed and damage-tested pipeline; inverted (light-on-dark) and mirrored symbols through `scanAny`. **Where we are behind:** tilt limited to 25–30° about the vertical axis in the zxing-cpp differential (`tools/README.md`, 2026-09-17; ZXing reads to 40°) and 10–30° in the in-repo render sweep (*Verification*), with no curvature model, a three-pixel-per-module floor, and none of Micro QR / Model 1 / rMQR.
 
 ## Design & invariants
 
@@ -134,6 +134,12 @@ pass finds nothing.** Those are different conditions: the first pass looks 1.5 m
 alignment pattern sits further than that past about 15° of tilt, and a loop that
 returns as soon as a pass adds nothing never reaches the wider window that would
 have found it. It stops when everything expected has been found.
+
+⚠ **A candidate alignment pattern is accepted only when the whole 5x5 is there** (`patternMatches`: 22 of 25 modules
+along the axes the current grid predicts at that spot). Two crossing one-module runs also occur in the data region,
+and the first, narrow pass takes the nearest such crossing; with its landmarks complete `refine` then stops, and
+the real pattern in a wider pass is never looked for. A genuine pattern matches 25/25 on a good grid and a stray
+crossing 13–20.
 
 ⚠ **`@intFromFloat` panics rather than saturating.** A projective grid can send a
 module to the horizon and a badly conditioned fit can overflow f32 to an
@@ -263,8 +269,8 @@ success for a grid it merely sampled would hide every decode failure behind a
 detection success.
 
 **Measured limits** (six pixels per module, tilt about each axis, rendered by
-`renderProjective`): version 6 reads to 25°/15° (vertical/horizontal axis), version 13
-to 15°/20°, version 1 to 10° (it has no alignment patterns, so nothing a projective fit
+`renderProjective`): version 6 reads to 26°/30° (vertical/horizontal axis, one-degree steps, 2026-12-05; it was
+25°/15°), version 13 to 15°/20° (not re-measured since), version 1 to 10° (it has no alignment patterns, so nothing a projective fit
 could be built from). The zxing-cpp differential (`tools/README.md`) measured 25° at
 versions 1 and 15 and 30° at version 4, vertical axis only. Curvature is not modelled:
 a version 1 reads wrapped on a cylinder 18 modules across, a version 6 to 45, a version
@@ -369,21 +375,13 @@ tilt angles where only ZXing still reads the symbol). See `tools/README.md`.
 
 ## Backlog / deferred
 
-- **Tilt about the horizontal axis lags the vertical one** — 15° against 25° at version 6. Partly explained
-  (2026-11-21, a version 6 text at 6 px per module, finders found on both axes up to 34°): the size estimate
-  snapped *down* to a symbol size, so a 40.2-module span read as 37 where 41 is nearer (fixed: nearest size);
-  the remaining gap is the grid fit, not the finders or the size: at the right size and from 19° the timing
-  score of the best sampled grid is 0.55–0.57 about the horizontal axis, where about the vertical axis it is 1.0
-  to 25°. The refinement (alignment patterns, `refine`) is the suspect: it takes one module size for both
-  directions (`findAlignment` and `dropOutliers` are handed `c.module`), and a tilt about the horizontal axis changes the vertical one.
-  *Not attempted (wave 15, budget): it needs an experiment loop (render a tilted symbol, read it, change the vertical run's
-  module size, repeat over the sweep); the first thing to try is a separate vertical module size from the finder runs.*
-- **Small symbols at three pixels per module.** A version 1 reads at about 79 % of angles there, against 100 % at four
-  pixels. The fix has to happen in binarisation (see *What is deliberately not done* for the sampling idea that failed).
-  Diagnosed 2026-11-21 (version 1, "HELLO", 3 px per module, every 3° of rotation): 27 of 30 angles read; at the
-  three that do not (24°, 27°, 45°) the finders are found and the size is right (21), and 18-31 of the 441 modules
-  come out wrong, scattered over finder edges and data alike. With no alignment pattern the grid is three finder
-  centres and nothing refines it, so a sub-pixel error in them moves every sample by a third of a module. It is
-  the grid, not the binarisation: the cure would be a sub-pixel finder centre (edge fit rather than the run
-  midpoint), not tried. *Not attempted (wave 15, budget): the same experiment loop (a binarisation or centre-fit change judged against the
-  3-pixel version 1 sweep and the whole differential).*
+- **Tilt beyond about 26° (vertical axis) / 30° (horizontal axis) at version 6 — not diagnosed.** Both axes now fail
+  together, so it is no longer one axis lagging. Not looked at since the 2026-12-05 fixes; the first thing to print is
+  the timing score of the best sampled grid and the landmarks `refine` found at 27–35°.
+  Tried 2026-12-05 for the old horizontal-axis gap: a separate vertical module size from the finder columns passed to
+  `findAlignment` (the suspect named at the time): no change on either sweep (13 and 20 of 41 angles), because the
+  window and the run bounds were never the limit. What was: pass 0 of `refine` (window 1.5 modules) accepted a stray
+  five-run crossing in the data region 11 pixels from the prediction as the version 6 alignment pattern, `refine`
+  then had its four landmarks and stopped before the wider passes could reach the real one 14 pixels the other way.
+  Fixed by `patternMatches` (the whole 5x5 must match, 22 of 25 modules, along the grid's local axes): the sweep went
+  13 -> 26 of 41 angles (5°–45°) about the horizontal axis and 20 -> 22 about the vertical.

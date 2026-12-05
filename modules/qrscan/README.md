@@ -80,11 +80,12 @@ takes the tilt from the top edge and corrects for it.
 
 ## Limits, stated plainly
 
-- **Tilt is handled to about 15–25°, not to 60.** A symbol photographed
+- **Tilt is handled to about 15–30°, not to 60.** A symbol photographed
   off-axis is a projective image and gets a projective grid, fitted to the
   alignment patterns. Measured at six pixels per module: a version 6 reads to
-  25° about the vertical axis and 15° about the horizontal, a version 13 to
-  15°/20°, a version 1 to 10° — it has no alignment patterns at all, so there is
+  26° about the vertical axis and 30° about the horizontal (one-degree steps),
+  a version 13 to 15°/20° (measured before the 2026-12-05 alignment-pattern
+  check, not repeated), a version 1 to 10° — it has no alignment patterns at all, so there is
   nothing a projective fit could be built from. Before there was a projective
   grid, those were 5°, 0° and 10°. The zxing-cpp differential
   (`tools/README.md`, its own pinhole renders, vertical axis only) measured
@@ -94,9 +95,10 @@ takes the tilt from the top edge and corrects for it.
   down to 45 and a version 13 down to 200. A label on a can is fine; a large
   symbol round a small bottle is not. Correcting it needs a mesh over the
   alignment patterns rather than one global map.
-- **Three pixels per module is the floor.** There, a version 37 reads at about
-  94 % of angles and a version 1 at about 79 %; at four pixels per module both
-  are 100 %. Below three, binarisation is deciding modules from single pixels.
+- **Three pixels per module is the floor.** There, a version 1 reads at every
+  angle of a 3° sweep (point-sampled and area-sampled rendering); a version 37
+  read at about 94 % of angles before the finder centre was corrected (not
+  measured since), and at four pixels per module both are 100 %. Below three, binarisation is deciding modules from single pixels.
 - **`scan` and `scanAny` return one symbol, the best.** `scanAll(img, &scratch, &out, .{})` returns
   every readable one, up to `out.len` (at most `qrscan.max_symbols`, 16).
 - **`stride` below `width`, or a `luma` shorter than `stride * height`, is refused with
