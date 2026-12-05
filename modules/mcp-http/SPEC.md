@@ -173,14 +173,16 @@ Surveyed 2026-11-25 per `SURVEY-PLAYBOOK.md` (replaces the 2026-09-30 survey); s
   session **peer handle** derived from it scopes response correlation only; it inherits the id's
   trust level and is not an authentication of the answering party. Auth in front does not change
   that: an authenticated tenant B who obtains tenant A's id is still tenant A. The replay buffer
-  is bounded (`replay_depth`, old events drop); there is no cross-process session sharing
+  is bounded (`replay_depth` events and `replay_max_bytes` payload bytes per session, oldest drop first; an event larger than the byte cap is delivered live only); there is no cross-process session sharing
   (single server).
 - **A full session table heals, bounded.** `max_sessions` (10 000) bounds memory. When it is full,
   `create` reclaims the least-recently-touched session **only if it has been idle past
   `max_idle_ns`** (30 min), and the transport then calls `mcp.Server.forgetPeer` for it;
   otherwise the new `initialize` is refused with **429**. Deliberately not a plain LRU: evicting
   a live session to admit a new one would turn a flood into a cross-client denial, which is worse
-  than the outage an abandoned flood causes and then heals.
+  than the outage an abandoned flood causes and then heals. The idle test is separate from the order: sessions
+  sit on a touch-ordered list, so the candidate is the list head (O(1), no scan of the table).
+  A session minted for an `initialize` that fails (JSON path) is released at once and announces no id.
 - **Hostile bodies.** The body is capped (`max_body`, default 4 MiB, exactly that many bytes
   accepted, one more is **413**). The pre-parse scanners (`isInitialize`, `correlatableResponse`)
   run on unauthenticated bytes and are fuzzed: a member with no value (`{"a":}`) is "not a body",
@@ -361,11 +363,8 @@ tools that reach the transport or wait for a cancellation).
 ## Backlog / deferred
 
 From the 2026-11-25 no-panic sweep (bounded today, cheaper with these):
-- The replay buffer is bounded by event count, not bytes (`replay_depth` × event size × `max_sessions`):
-  a byte cap per session.
-- `evictIdle` is an O(n) scan on every `initialize` while the table is full: an LRU list.
-- A session minted for an `initialize` that then fails stays until idle eviction (counts toward
-  `max_sessions`).
+- A session minted for an `initialize` that fails on the **SSE** POST path (headers are committed before
+  the answer is known) still stays until idle eviction; the JSON path releases it.
 - A `create` that evicts and then fails with OOM loses the evicted tag, so `forgetPeer` is never
   called for it (OOM only).
 - The `Value` parse of a body costs about 16–32× `max_body` (`classify` and `mcp` alike): a consumer

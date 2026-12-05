@@ -212,9 +212,16 @@ pub const Sessions = struct {
     /// are O(1) instead of a scan of the whole table (sweep HS-5).
     by_tag: std.AutoHashMapUnmanaged(u64, *Session) = .empty,
     seq: u64 = 0,
+    /// Ends of the touch-order list threaded through `Session.older`/`newer`.
+    lru_oldest: ?*Session = null,
+    lru_newest: ?*Session = null,
     /// Buffered events retained per session for resumable replay. Older events
     /// are evicted; a client reconnecting past this depth loses them.
     replay_depth: usize = 256,
+    /// Cap on the payload bytes buffered per session (on top of
+    /// `replay_depth`): the oldest events go first, and an event larger than
+    /// the cap is delivered live but never stored. 0 = no byte cap.
+    replay_max_bytes: usize = 8 * 1024 * 1024,
     /// Hard cap on live sessions. `create` refuses a new session past this,
     /// so an unauthenticated peer spamming `initialize` cannot grow the
     /// registry (and its per-session replay buffers) without bound.
@@ -232,6 +239,8 @@ pub const Sessions = struct {
         /// POSTed on session B can never resolve a request issued to session A.
         tag: u64,
         events: std.ArrayList(StoredEvent) = .empty,
+        /// Sum of `events[i].data.len`.
+        event_bytes: usize = 0,
         next_event_id: u64 = 1,
         closing: bool = false,
         /// Monotonic nanoseconds at the last request that named this session.
@@ -242,6 +251,10 @@ pub const Sessions = struct {
         /// The `GET` stream held open on this session (`heldGet`), or null.
         /// Set and cleared under the registry lock; `enqueue` feeds it.
         held: ?*http.Server.Hold = null,
+        /// Touch-order list (`Sessions.lru_oldest` .. `lru_newest`), so the
+        /// least-recently-touched session is found in O(1) (`evictIdle`).
+        older: ?*Session = null,
+        newer: ?*Session = null,
     };
     const StoredEvent = struct { id: u64, data: []const u8 }; // data gpa-owned
 
@@ -263,10 +276,28 @@ pub const Sessions = struct {
         // A held `GET` ends (its owner finds the session gone and writes no more).
         if (s.held) |h| h.finish();
         _ = self.by_tag.remove(s.tag);
+        self.lruUnlink(s);
         for (s.events.items) |e| self.gpa.free(e.data);
         s.events.deinit(self.gpa);
         self.gpa.free(s.id);
         self.gpa.destroy(s);
+    }
+
+    fn lruUnlink(self: *Sessions, s: *Session) void {
+        if (s.older) |o| o.newer = s.newer else if (self.lru_oldest == s) self.lru_oldest = s.newer;
+        if (s.newer) |n| n.older = s.older else if (self.lru_newest == s) self.lru_newest = s.older;
+        s.older = null;
+        s.newer = null;
+    }
+
+    /// Mark `s` as the most recently touched. Caller holds the lock.
+    fn touch(self: *Sessions, s: *Session) void {
+        s.last_seen_ns = monoNs();
+        if (self.lru_newest == s) return;
+        self.lruUnlink(s);
+        s.older = self.lru_newest;
+        if (self.lru_newest) |n| n.newer = s else self.lru_oldest = s;
+        self.lru_newest = s;
     }
 
     /// A freshly created session: its id (store-owned, stable — the caller
@@ -335,6 +366,7 @@ pub const Sessions = struct {
         try self.by_tag.put(self.gpa, s.tag, s);
         errdefer _ = self.by_tag.remove(s.tag);
         try self.map.put(self.gpa, id, s);
+        self.touch(s);
         return .{ .id = id, .tag = s.tag, .evicted = evicted };
     }
 
@@ -350,18 +382,12 @@ pub const Sessions = struct {
     /// flood self-heals; a busy server still refuses.
     fn evictIdle(self: *Sessions) ?u64 {
         const now = monoNs();
-        var oldest_key: ?[]const u8 = null;
-        var oldest_seen: u64 = std.math.maxInt(u64);
-        var it = self.map.iterator();
-        while (it.next()) |e| {
-            const seen = e.value_ptr.*.last_seen_ns;
-            if (seen < oldest_seen) {
-                oldest_seen = seen;
-                oldest_key = e.key_ptr.*;
-            }
-        }
-        const key = oldest_key orelse return null;
-        if (now -| oldest_seen < self.max_idle_ns) return null;
+        // The list head is the least recently touched session: O(1) instead of
+        // a scan of the table. The idle test below is what keeps this from
+        // being a plain LRU.
+        const oldest = self.lru_oldest orelse return null;
+        if (now -| oldest.last_seen_ns < self.max_idle_ns) return null;
+        const key = oldest.id;
         const kv = self.map.fetchRemove(key) orelse return null;
         const tag = kv.value.tag;
         self.freeSession(kv.value);
@@ -379,7 +405,7 @@ pub const Sessions = struct {
         lockSpin(&self.lock);
         defer self.lock.unlock();
         const s = self.map.get(id) orelse return null;
-        s.last_seen_ns = monoNs();
+        self.touch(s);
         return s.tag;
     }
 
@@ -425,22 +451,28 @@ pub const Sessions = struct {
     /// Caller holds the lock.
     fn enqueue(self: *Sessions, s: *Session, data: []const u8) error{OutOfMemory}!void {
         const copy = try self.gpa.dupe(u8, data);
-        errdefer self.gpa.free(copy);
-        defer if (self.replay_depth == 0) self.gpa.free(copy); // not stored
+        var stored = false;
+        defer if (!stored) self.gpa.free(copy); // not buffered (or an error)
         // `replay_depth == 0` keeps no replay buffer at all (a held `GET` still
         // gets the event live); it used to index `items[0]` of an empty list.
-        while (s.events.items.len > 0 and s.events.items.len >= self.replay_depth) {
+        const oversized = self.replay_max_bytes != 0 and copy.len > self.replay_max_bytes;
+        while (s.events.items.len > 0 and (s.events.items.len >= self.replay_depth or
+            (!oversized and self.replay_max_bytes != 0 and s.event_bytes + copy.len > self.replay_max_bytes)))
+        {
+            s.event_bytes -= s.events.items[0].data.len;
             self.gpa.free(s.events.items[0].data);
             _ = s.events.orderedRemove(0);
         }
         const id = s.next_event_id;
         s.next_event_id += 1;
-        if (self.replay_depth > 0) {
+        if (self.replay_depth > 0 and !oversized) {
             // The id is consumed only once the event is stored (or deliberately not).
             s.events.append(self.gpa, .{ .id = id, .data = copy }) catch |e| {
                 s.next_event_id -= 1;
                 return e;
             };
+            s.event_bytes += copy.len;
+            stored = true;
         }
         // A held `GET` gets it at once; the buffer keeps it for a reconnect
         // (`Last-Event-ID`). A queue overflow ends that stream: the client
@@ -1236,6 +1268,7 @@ fn handlePost(t: *const Transport, ctx: *router.Ctx) anyerror!void {
     // what scopes server→client request correlation (see `Session.tag`).
     var sid: ?[]const u8 = null;
     var peer: u64 = 0;
+    var minted = false; // `sid` was created for this `initialize` (JSON path)
     if (t.sessions) |sessions| {
         if (isInitialize(t.gpa, body)) {
             const created = sessions.create() catch |err| switch (err) {
@@ -1255,7 +1288,13 @@ fn handlePost(t: *const Transport, ctx: *router.Ctx) anyerror!void {
                 t.server.forgetPeer(gone);
                 t.lock.release();
             }
-            try ctx.res.setHeader("Mcp-Session-Id", created.id);
+            // The JSON path sets the header itself once the `initialize` has
+            // succeeded (a failed one releases its session, see
+            // `jsonResponse`); a stream commits its headers first, so it
+            // announces the id now.
+            const streaming = t.stream == .auto and acceptsSse(ctx.req);
+            if (streaming) try ctx.res.setHeader("Mcp-Session-Id", created.id);
+            minted = !streaming;
             sid = created.id;
             // The tag comes back from `create` itself: there is no second
             // lookup that could fail, so no failure to answer inconsistently
@@ -1280,7 +1319,7 @@ fn handlePost(t: *const Transport, ctx: *router.Ctx) anyerror!void {
     }
 
     if (t.stream == .auto and acceptsSse(ctx.req)) return streamResponse(t, ctx, body, peer);
-    return jsonResponse(t, ctx, body, sid, peer);
+    return jsonResponse(t, ctx, body, sid, peer, minted);
 }
 
 /// The single-JSON-response path (client did not ask for SSE): capture what the
@@ -1296,7 +1335,12 @@ fn handlePost(t: *const Transport, ctx: *router.Ctx) anyerror!void {
 /// (the response) becomes the body; the earlier server→client lines are queued
 /// on the session's `GET` stream when a registry is configured, and dropped
 /// when it is not — a stateless endpoint has no channel to deliver them on.
-fn jsonResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8, sid: ?[]const u8, peer: u64) anyerror!void {
+///
+/// `minted`: `sid` was created for this very `initialize`. If the handshake
+/// then fails (a JSON-RPC error answer, or OOM) the session is released at once
+/// and no `Mcp-Session-Id` is announced, so failed handshakes do not count
+/// toward `max_sessions` until idle eviction.
+fn jsonResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8, sid: ?[]const u8, peer: u64, minted: bool) anyerror!void {
     var out: std.Io.Writer.Allocating = .init(t.gpa);
     defer out.deinit();
 
@@ -1305,7 +1349,21 @@ fn jsonResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8, sid: ?[
     t.lock.release();
     // handleMessage only fails on OOM or a transport write failure; the
     // Allocating writer fails solely on OOM, so both surface as a 500.
-    rc catch return error.OutOfMemory;
+    rc catch {
+        if (minted) releaseMinted(t, sid.?);
+        return error.OutOfMemory;
+    };
+    if (minted) {
+        if (responseIsError(t.gpa, lastLine(out.written()))) {
+            releaseMinted(t, sid.?);
+            // Same answer, no session id: the client has nothing to resume.
+            ctx.res.setStatus(200);
+            try ctx.res.setHeader("Content-Type", "application/json");
+            try ctx.res.writeAll(lastLine(out.written()));
+            return;
+        }
+        try ctx.res.setHeader("Mcp-Session-Id", sid.?);
+    }
 
     // Split into lines; the last non-empty one is the response to this POST.
     var resp: []const u8 = "";
@@ -1355,6 +1413,25 @@ fn streamResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8, peer:
     if (!adapter.started) ctx.res.setStatus(202); // notification: no stream, no body
     // else: the SSE stream carried the response; returning ends it (end() writes
     // the terminating chunk), which is the server-closes-after-response contract.
+}
+
+/// Drop a session minted for an `initialize` that failed, with its handshake
+/// state (`mcp.Server.forgetPeer`).
+fn releaseMinted(t: *const Transport, sid: []const u8) void {
+    const sessions = t.sessions orelse return;
+    const tag = sessions.destroy(sid) orelse return;
+    t.lock.acquire();
+    t.server.forgetPeer(tag);
+    t.lock.release();
+}
+
+/// Whether a JSON-RPC response line is an error response (has an `error`
+/// member). Anything unparseable counts as an error.
+fn responseIsError(gpa: std.mem.Allocator, line: []const u8) bool {
+    const Shape = struct { @"error": ?std.json.Value = null };
+    const parsed = std.json.parseFromSlice(Shape, gpa, line, .{ .ignore_unknown_fields = true }) catch return true;
+    defer parsed.deinit();
+    return parsed.value.@"error" != null;
 }
 
 /// `modern.Headers` over an `http` request.
@@ -2743,6 +2820,30 @@ test "Sessions.push: past replay_depth, the OLDEST event is evicted (mutation gu
     try testing.expectEqualStrings("c", batch.items[1].data);
 }
 
+test "Sessions.push: replay_max_bytes evicts oldest first; an oversized event is not stored" {
+    var s = Sessions.init(testing.allocator);
+    defer s.deinit();
+    s.replay_max_bytes = 10;
+    const id = (try s.create()).id;
+
+    _ = try s.push(id, "aaaa"); // 4
+    _ = try s.push(id, "bbbb"); // 8
+    _ = try s.push(id, "cccc"); // 12 > 10 -> "aaaa" goes
+    _ = try s.push(id, "this is longer than the cap"); // live only
+    _ = try s.push(id, "dd"); // 4 + 4 + 2 = 10, fits exactly
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var batch: std.ArrayList(Sessions.StoredEvent) = .empty;
+    _ = (try s.drainAfter(id, 0, arena_state.allocator(), &batch)).?;
+    try testing.expectEqual(@as(usize, 3), batch.items.len);
+    try testing.expectEqualStrings("bbbb", batch.items[0].data);
+    try testing.expectEqualStrings("cccc", batch.items[1].data);
+    try testing.expectEqualStrings("dd", batch.items[2].data);
+    // The oversized event consumed id 4: the gap is visible to the client.
+    try testing.expectEqual(@as(u64, 5), batch.items[2].id);
+}
+
 test "GET: a malformed Last-Event-ID header replays the whole buffer, not nothing (mutation guard)" {
     // parseLastEventId's error fallback (catch 0) is documented as "replay the
     // whole buffer" but no test ever sent an actually malformed header value
@@ -3228,6 +3329,62 @@ test "a table filled by an abandoned flood heals; a busy one still refuses" {
     const fresh = try s.create();
     try testing.expect(s.exists(fresh.id));
     try testing.expectEqual(@as(usize, 3), s.map.count());
+}
+
+test "evictIdle takes the least recently TOUCHED session, not the oldest created" {
+    const gpa = testing.allocator;
+    var s = Sessions.init(gpa);
+    defer s.deinit();
+    s.max_sessions = 3;
+    const a = try s.create();
+    const b = try s.create();
+    const c = try s.create();
+    // `a` is the oldest by creation, but a request names it: `b` is now the
+    // least recently touched one and must be the one that makes room.
+    _ = s.tagOf(a.id).?;
+    s.max_idle_ns = 0;
+    const d = try s.create();
+    try testing.expectEqual(@as(?u64, b.tag), d.evicted);
+    try testing.expect(s.map.contains(a.id));
+    try testing.expect(!s.map.contains(b.id));
+    try testing.expect(s.map.contains(c.id));
+    // Order after that: c (untouched) < a (touched) < d (created last).
+    const e = try s.create();
+    try testing.expectEqual(@as(?u64, c.tag), e.evicted);
+    const f = try s.create();
+    try testing.expectEqual(@as(?u64, a.tag), f.evicted);
+    // DELETE unlinks: the list never points at a freed session.
+    try testing.expect(s.destroy(d.id) != null);
+    const g = try s.create();
+    try testing.expectEqual(@as(?u64, null), g.evicted); // room, no eviction
+    const h = try s.create();
+    try testing.expectEqual(@as(?u64, e.tag), h.evicted);
+}
+
+test "a failed initialize releases its session and announces no id (JSON path)" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var sessions = Sessions.init(gpa);
+    defer sessions.deinit();
+    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+
+    var rbuf: [1024]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    // `initialize` with a non-conforming id: answered with a JSON-RPC error.
+    const bad = runWire(&r, postWithSession(&rbuf, "", "{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"initialize\"}"), &out);
+    try testing.expect(std.mem.find(u8, bad, "\"error\"") != null);
+    try testing.expect(headerValue(bad, "Mcp-Session-Id") == null);
+    try testing.expectEqual(@as(usize, 0), sessions.map.count());
+    try testing.expectEqual(@as(usize, 0), sessions.by_tag.count());
+
+    // A good one still gets its session.
+    const good = runWire(&r, postWithSession(&rbuf, "", init_body), &out);
+    try testing.expect(headerValue(good, "Mcp-Session-Id") != null);
+    try testing.expectEqual(@as(usize, 1), sessions.map.count());
 }
 
 test "close() actually ends the session it marks" {

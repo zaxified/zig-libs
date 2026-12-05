@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-05** — **Behaviour change (additive field):** `Sessions.replay_max_bytes` (default 8 MiB, 0 = none) caps the payload bytes buffered per session (oldest events drop first; an event larger than the cap is delivered live only and its id is skipped). `evictIdle` takes the head of a touch-ordered list instead of scanning the table (same choice of victim, same idle rule). On the JSON path a session minted for an `initialize` that fails (JSON-RPC error answer, or OOM) is released at once and no `Mcp-Session-Id` header is sent; the SSE path still announces it. 3 tests.
 - **2026-12-03** — **NO CONSUMER-VISIBLE CHANGE:** the SDK transcript check (`tools/interop.zig --check`) puts the held `GET` after its session's `notifications/initialized` also when the `GET` arrived after a later `POST` (the 2026-11-29 fix moved it only forward); this race failed the scheduled release of 2026-12-01.
 - **2026-11-29** — **NO CONSUMER-VISIBLE CHANGE:** delta mutation run over the socket-free held GET fix (12/13, 1 unobservable); 3 tests.
 - **2026-11-29** — **FIX (consumer-visible):** a held `GET /mcp` without a real connection (a test, `router`'s in-memory runs) failed with `StreamFailed` since `http`'s `Hold.begin` commits the response head (2026-11-28): the drain-and-close fallback started a second event stream on a committed response. It now drains and closes on the stream `heldGet` opened.
