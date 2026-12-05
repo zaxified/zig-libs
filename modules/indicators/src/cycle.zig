@@ -40,7 +40,7 @@ const libm = struct {
     fn cos(x: f64) f64 {
         return @cos(x);
     }
-    fn atan(x: f64) f64 {
+    inline fn atan(x: f64) f64 {
         return xmath.atan(x);
     }
 };
@@ -134,33 +134,39 @@ const rad2deg: f64 = 180.0 / (4.0 * atan1);
 const deg2rad: f64 = 1.0 / rad2deg;
 const two_pi: f64 = atan1 * 8.0;
 
-/// One 3-slot circular delay of a Hilbert stage with its two scalar taps.
-fn stage(arr: *[3]f64, prev: *f64, prev_in: *f64, idx: usize, input: f64, adj: f64) f64 {
-    const t = a_coef * input;
-    var r = -arr[idx];
-    arr[idx] = t;
-    r += t;
-    r -= prev.*;
-    prev.* = b_coef * prev_in.*;
-    r += prev.*;
-    prev_in.* = input;
-    r *= adj;
-    return r;
-}
+/// One Hilbert stage of one bar parity: the C's 3-slot circular delay (written
+/// and read at the same slot, so the value read is the one written three bars
+/// of this parity ago) as a shift register, plus its two scalar taps. Scalars
+/// only, with no runtime index, so a batch loop holds the state in registers or
+/// fixed stack slots (the parity is a comptime branch, as the C's two copies).
+const Stage = struct {
+    d1: f64 = 0.0,
+    d2: f64 = 0.0,
+    d3: f64 = 0.0,
+    prev: f64 = 0.0,
+    prev_in: f64 = 0.0,
+
+    inline fn run(st: *Stage, input: f64, adj: f64) f64 {
+        const t = a_coef * input;
+        var r = -st.d3;
+        st.d3 = st.d2;
+        st.d2 = st.d1;
+        st.d1 = t;
+        r += t;
+        r -= st.prev;
+        st.prev = b_coef * st.prev_in;
+        r += st.prev;
+        st.prev_in = input;
+        r *= adj;
+        return r;
+    }
+};
 
 const Par = struct {
-    det: [3]f64 = @splat(0.0),
-    q1: [3]f64 = @splat(0.0),
-    ji: [3]f64 = @splat(0.0),
-    jq: [3]f64 = @splat(0.0),
-    prev_det: f64 = 0.0,
-    prev_det_in: f64 = 0.0,
-    prev_q1: f64 = 0.0,
-    prev_q1_in: f64 = 0.0,
-    prev_ji: f64 = 0.0,
-    prev_ji_in: f64 = 0.0,
-    prev_jq: f64 = 0.0,
-    prev_jq_in: f64 = 0.0,
+    det: Stage = .{},
+    q1: Stage = .{},
+    ji: Stage = .{},
+    jq: Stage = .{},
 };
 
 /// What one bar of the transform leaves behind.
@@ -179,160 +185,191 @@ pub const HBar = struct {
     period: f64,
     /// Smoothed period (after this bar).
     smooth_period: f64,
-    /// Slot of the smoothed price in `Hil.sm`.
-    sidx: usize,
+    /// Slot of the bar in the history rings (`Hil.raw`, `Hil.sm`; 0 without them).
+    slot: usize,
 };
 
-const Hil = struct {
-    /// First bar that runs the transform (3 + the C's initial smoother loop).
-    start: usize,
-    n: usize = 0,
-    raw: [50]f64 = @splat(0.0),
-    sm: [50]f64 = @splat(0.0),
-    sidx: usize = 0,
-    wsub: f64 = 0.0,
-    wsum: f64 = 0.0,
-    trailing: f64 = 0.0,
-    hidx: usize = 0,
-    par: [2]Par = .{ .{}, .{} },
-    dl3: [2]f64 = .{ 0.0, 0.0 },
-    dl2: [2]f64 = .{ 0.0, 0.0 },
-    prev_q2: f64 = 0.0,
-    prev_i2: f64 = 0.0,
-    re: f64 = 0.0,
-    im: f64 = 0.0,
-    period: f64 = 0.0,
-    smooth_period: f64 = 0.0,
+/// The transform's state. `history`: keep the last 50 raw and smoothed prices
+/// (the phase and the trendline read them); without it the state is scalars only.
+fn Hil(comptime history: bool) type {
+    return struct {
+        const Self = @This();
+        const Ring = if (history) [50]f64 else void;
+        const ring_init: Ring = if (history) @splat(0.0) else {};
 
-    fn step(self: *Hil, x: f64) ?HBar {
-        const n = self.n;
-        self.n += 1;
-        self.raw[n % 50] = x;
-        // The price smoother, initialised like TA_WMA with the first three bars unrolled.
-        if (n == 0) {
-            self.wsub = x;
-            self.wsum = x;
-            return null;
-        }
-        if (n == 1) {
-            self.wsub += x;
-            self.wsum += x * 2.0;
-            return null;
-        }
-        if (n == 2) {
-            self.wsub += x;
-            self.wsum += x * 3.0;
-            return null;
-        }
-        self.wsub += x;
-        self.wsub -= self.trailing;
-        self.wsum += x * 4.0;
-        self.trailing = self.raw[(n - 3) % 50];
-        const smoothed = self.wsum * 0.1;
-        self.wsum -= self.wsub;
-        if (n < self.start) return null;
+        /// First bar that runs the transform (3 + the C's initial smoother loop).
+        start: usize,
+        n: usize = 0,
+        raw: Ring = ring_init,
+        sm: Ring = ring_init,
+        slot: usize = 0,
+        // the last three prices, for the smoother's trailing value
+        x1: f64 = 0.0,
+        x2: f64 = 0.0,
+        x3: f64 = 0.0,
+        wsub: f64 = 0.0,
+        wsum: f64 = 0.0,
+        trailing: f64 = 0.0,
+        even: Par = .{},
+        odd: Par = .{},
+        // the detrender delayed: [0] for the even bars, [1] for the odd ones
+        dl3_0: f64 = 0.0,
+        dl3_1: f64 = 0.0,
+        dl2_0: f64 = 0.0,
+        dl2_1: f64 = 0.0,
+        prev_q2: f64 = 0.0,
+        prev_i2: f64 = 0.0,
+        re: f64 = 0.0,
+        im: f64 = 0.0,
+        period: f64 = 0.0,
+        smooth_period: f64 = 0.0,
 
-        const adj = @mulAdd(f64, 0.075, self.period, 0.54);
-        const sidx = self.sidx;
-        self.sm[sidx] = smoothed;
-        const pi: usize = n % 2; // 0 even, 1 odd
-        const po = &self.par[pi];
-        const other = 1 - pi;
-        const det = stage(&po.det, &po.prev_det, &po.prev_det_in, self.hidx, smoothed, adj);
-        const q1 = stage(&po.q1, &po.prev_q1, &po.prev_q1_in, self.hidx, det, adj);
-        const ip1 = self.dl3[pi];
-        const ji = stage(&po.ji, &po.prev_ji, &po.prev_ji_in, self.hidx, ip1, adj);
-        const jq = stage(&po.jq, &po.prev_jq, &po.prev_jq_in, self.hidx, q1, adj);
-        if (pi == 0) {
-            self.hidx += 1;
-            if (self.hidx == 3) self.hidx = 0;
-        }
-        const q2 = @mulAdd(f64, 0.2, q1 + ji, 0.8 * self.prev_q2);
-        const ip2 = @mulAdd(f64, 0.2, ip1 - jq, 0.8 * self.prev_i2);
-        // I1 is the detrender delayed three bars; the other parity picks this bar's up later.
-        self.dl3[other] = self.dl2[other];
-        self.dl2[other] = det;
-
-        // Adjust the period for the next bar.
-        self.re = @mulAdd(f64, 0.8, self.re, 0.2 * @mulAdd(f64, ip2, self.prev_i2, q2 * self.prev_q2));
-        self.im = @mulAdd(f64, 0.8, self.im, 0.2 * (ip2 * self.prev_q2 - q2 * self.prev_i2));
-        self.prev_q2 = q2;
-        self.prev_i2 = ip2;
-        const old = self.period;
-        var period = old;
-        if (self.im != 0.0 and self.re != 0.0) {
-            period = 360.0 / (libm.atan(self.im / self.re) * rad2deg);
-        }
-        var t = 1.5 * old;
-        if (period > t) period = t;
-        t = 0.67 * old;
-        if (period < t) period = t;
-        if (period < 6.0) {
-            period = 6.0;
-        } else if (period > 50.0) {
-            period = 50.0;
-        }
-        period = @mulAdd(f64, 0.2, period, 0.8 * old);
-        self.period = period;
-        self.smooth_period = @mulAdd(f64, 0.67, self.smooth_period, 0.33 * period);
-        self.sidx = if (sidx == 49) 0 else sidx + 1;
-        return .{ .n = n, .x = x, .smoothed = smoothed, .q1 = q1, .ip1 = ip1, .period = period, .smooth_period = self.smooth_period, .sidx = sidx };
-    }
-
-    /// `(int)(smoothPeriod + 0.5)` of the C, 0 for a NaN.
-    fn periodInt(b: HBar) usize {
-        const d = b.smooth_period + 0.5;
-        if (d >= 0.0) return @intFromFloat(@min(d, 1.0e9));
-        return 0;
-    }
-
-    /// The dominant-cycle phase (degrees) of the bar, updating `phase` in place
-    /// (some branches add to the previous phase).
-    fn dcPhase(self: *const Hil, b: HBar, phase: f64) f64 {
-        const dci = periodInt(b);
-        var real: f64 = 0.0;
-        var imag: f64 = 0.0;
-        var idx = b.sidx;
-        var i: usize = 0;
-        const dcf: f64 = @floatFromInt(dci);
-        while (i < dci) : (i += 1) {
-            const t = @as(f64, @floatFromInt(i)) * two_pi / dcf;
-            const v = self.sm[idx];
-            real += libm.sin(t) * v;
-            imag += libm.cos(t) * v;
-            idx = if (idx == 0) 49 else idx - 1;
-        }
-        var ph = phase;
-        const ai = @abs(imag);
-        if (ai > 0.0) {
-            ph = libm.atan(real / imag) * rad2deg;
-        } else if (ai <= 0.01) {
-            if (real < 0.0) {
-                ph -= 90.0;
-            } else if (real > 0.0) {
-                ph += 90.0;
+        inline fn step(self: *Self, x: f64) ?HBar {
+            const n = self.n;
+            self.n += 1;
+            const slot = self.slot;
+            if (history) {
+                self.raw[slot] = x;
+                self.slot = if (slot == 49) 0 else slot + 1;
             }
+            const back3 = self.x3;
+            self.x3 = self.x2;
+            self.x2 = self.x1;
+            self.x1 = x;
+            // The price smoother, initialised like TA_WMA with the first three bars unrolled.
+            if (n < 3) {
+                @branchHint(.unlikely);
+                switch (n) {
+                    0 => {
+                        self.wsub = x;
+                        self.wsum = x;
+                    },
+                    1 => {
+                        self.wsub += x;
+                        self.wsum += x * 2.0;
+                    },
+                    else => {
+                        self.wsub += x;
+                        self.wsum += x * 3.0;
+                    },
+                }
+                return null;
+            }
+            self.wsub += x;
+            self.wsub -= self.trailing;
+            self.wsum += x * 4.0;
+            self.trailing = back3;
+            const smoothed = self.wsum * 0.1;
+            self.wsum -= self.wsub;
+            if (n < self.start) {
+                @branchHint(.unlikely);
+                return null;
+            }
+            // Only the transform's bars enter the smoothed ring (the C's smoothPrice[]); older slots read 0.
+            if (history) self.sm[slot] = smoothed;
+            return if (n % 2 == 0) self.transform(0, n, x, smoothed, slot) else self.transform(1, n, x, smoothed, slot);
         }
-        ph += 90.0;
-        // Compensate for one bar lag of the weighted moving average.
-        ph += 360.0 / b.smooth_period;
-        if (imag < 0.0) ph += 180.0;
-        if (ph > 315.0) ph -= 360.0;
-        return ph;
-    }
 
-    /// The raw-price average over the dominant cycle period.
-    fn rawAverage(self: *const Hil, b: HBar) f64 {
-        const dci = periodInt(b);
-        var sum: f64 = 0.0;
-        var i: usize = 0;
-        while (i < 50) : (i += 1) {
-            if (i < dci) sum += self.raw[(b.n + 50 - i) % 50];
+        inline fn transform(self: *Self, comptime pi: u1, n: usize, x: f64, smoothed: f64, slot: usize) HBar {
+            const adj = @mulAdd(f64, 0.075, self.period, 0.54);
+            const po = if (pi == 0) &self.even else &self.odd;
+            const ip1 = if (pi == 0) self.dl3_0 else self.dl3_1;
+            const det = po.det.run(smoothed, adj);
+            const q1 = po.q1.run(det, adj);
+            const ji = po.ji.run(ip1, adj);
+            const jq = po.jq.run(q1, adj);
+            const q2 = @mulAdd(f64, 0.2, q1 + ji, 0.8 * self.prev_q2);
+            const ip2 = @mulAdd(f64, 0.2, ip1 - jq, 0.8 * self.prev_i2);
+            // I1 is the detrender delayed three bars; the other parity picks this bar's up later.
+            if (pi == 0) {
+                self.dl3_1 = self.dl2_1;
+                self.dl2_1 = det;
+            } else {
+                self.dl3_0 = self.dl2_0;
+                self.dl2_0 = det;
+            }
+
+            // Adjust the period for the next bar.
+            self.re = @mulAdd(f64, 0.8, self.re, 0.2 * @mulAdd(f64, ip2, self.prev_i2, q2 * self.prev_q2));
+            self.im = @mulAdd(f64, 0.8, self.im, 0.2 * (ip2 * self.prev_q2 - q2 * self.prev_i2));
+            self.prev_q2 = q2;
+            self.prev_i2 = ip2;
+            const old = self.period;
+            var period = old;
+            if (self.im != 0.0 and self.re != 0.0) {
+                period = 360.0 / (libm.atan(self.im / self.re) * rad2deg);
+            }
+            var t = 1.5 * old;
+            if (period > t) period = t;
+            t = 0.67 * old;
+            if (period < t) period = t;
+            if (period < 6.0) {
+                period = 6.0;
+            } else if (period > 50.0) {
+                period = 50.0;
+            }
+            period = @mulAdd(f64, 0.2, period, 0.8 * old);
+            self.period = period;
+            self.smooth_period = @mulAdd(f64, 0.67, self.smooth_period, 0.33 * period);
+            return .{ .n = n, .x = x, .smoothed = smoothed, .q1 = q1, .ip1 = ip1, .period = period, .smooth_period = self.smooth_period, .slot = slot };
         }
-        if (dci > 0) sum = sum / @as(f64, @floatFromInt(dci));
-        return sum;
-    }
-};
+
+        /// `(int)(smoothPeriod + 0.5)` of the C, 0 for a NaN, at most 50 (the rings' depth).
+        fn periodInt(b: HBar) usize {
+            const d = b.smooth_period + 0.5;
+            if (d >= 0.0) return @min(@as(usize, @intFromFloat(@min(d, 1.0e9))), 50);
+            return 0;
+        }
+
+        /// The dominant-cycle phase (degrees) of the bar, updating `phase` in place
+        /// (some branches add to the previous phase).
+        fn dcPhase(self: *const Self, b: HBar, phase: f64) f64 {
+            const dci = periodInt(b);
+            var real: f64 = 0.0;
+            var imag: f64 = 0.0;
+            var idx = b.slot;
+            var i: usize = 0;
+            const dcf: f64 = @floatFromInt(dci);
+            while (i < dci) : (i += 1) {
+                const t = @as(f64, @floatFromInt(i)) * two_pi / dcf;
+                const v = self.sm[idx];
+                real += libm.sin(t) * v;
+                imag += libm.cos(t) * v;
+                idx = if (idx == 0) 49 else idx - 1;
+            }
+            var ph = phase;
+            const ai = @abs(imag);
+            if (ai > 0.0) {
+                ph = libm.atan(real / imag) * rad2deg;
+            } else if (ai <= 0.01) {
+                if (real < 0.0) {
+                    ph -= 90.0;
+                } else if (real > 0.0) {
+                    ph += 90.0;
+                }
+            }
+            ph += 90.0;
+            // Compensate for one bar lag of the weighted moving average.
+            ph += 360.0 / b.smooth_period;
+            if (imag < 0.0) ph += 180.0;
+            if (ph > 315.0) ph -= 360.0;
+            return ph;
+        }
+
+        /// The raw-price average over the dominant cycle period (newest bar first, as the C sums).
+        fn rawAverage(self: *const Self, b: HBar) f64 {
+            const dci = periodInt(b);
+            var sum: f64 = 0.0;
+            var idx = b.slot;
+            for (0..dci) |_| {
+                sum += self.raw[idx];
+                idx = if (idx == 0) 49 else idx - 1;
+            }
+            if (dci > 0) sum = sum / @as(f64, @floatFromInt(dci));
+            return sum;
+        }
+    };
+}
 
 // ── HT_* ────────────────────────────────────────────────────────────────────
 
@@ -368,9 +405,8 @@ pub fn HtCore(comptime kind: HtKind) type {
                 else => T,
             };
         }
-        h: Hil,
+        h: Hil(kind != .dcperiod and kind != .phasor),
         lb: usize,
-        n: usize = 0,
         dcphase: f64 = 0.0,
         prev_dcphase: f64 = 0.0,
         sine: f64 = 0.0,
@@ -399,10 +435,8 @@ pub fn HtCore(comptime kind: HtKind) type {
             };
             return .{ .h = .{ .start = start }, .lb = lookback(p) };
         }
-        pub fn step(self: *Self, x: f64) ?Out {
-            const bar = self.h.step(x);
-            self.n += 1;
-            const b = bar orelse return null;
+        pub inline fn step(self: *Self, x: f64) ?Out {
+            const b = self.h.step(x) orelse return null;
             const emit = b.n >= self.lb;
             switch (kind) {
                 .dcperiod => return if (emit) b.smooth_period else null,
@@ -445,7 +479,7 @@ pub fn HtCore(comptime kind: HtKind) type {
                     if (@as(f64, @floatFromInt(self.days)) < 0.5 * sp) trend = 0;
                     const d = self.dcphase - self.prev_dcphase;
                     if (sp != 0.0 and (d > 0.67 * 360.0 / sp and d < 1.5 * 360.0 / sp)) trend = 0;
-                    const price = self.h.sm[b.sidx];
+                    const price = self.h.sm[b.slot];
                     if (tl != 0.0 and @abs((price - tl) / tl) >= 0.015) trend = 1;
                     return if (emit) trend else null;
                 },
@@ -557,7 +591,7 @@ pub const MamaCore = struct {
     pub fn Outputs(comptime T: type) type {
         return MamaOut(T);
     }
-    h: Hil,
+    h: Hil(false),
     lb: usize,
     fast: f64,
     slow: f64,
@@ -584,7 +618,7 @@ pub const MamaCore = struct {
         try validate(p);
         return .{ .h = .{ .start = 12 }, .lb = lookback(p), .fast = p.fast_limit, .slow = p.slow_limit };
     }
-    pub fn step(self: *MamaCore, x: f64) ?Out {
+    pub inline fn step(self: *MamaCore, x: f64) ?Out {
         const b = self.h.step(x) orelse return null;
         // The phase of the in-phase / quadrature pair drives the adaptive alpha.
         var phase: f64 = 0.0;
