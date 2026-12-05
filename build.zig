@@ -221,7 +221,7 @@ pub const module_list = [_]Module{
     .{ .name = "mcp", .libs = &.{"os"}, .deps = &.{ "jsontext", "yaml" }, .test_deps = &.{"testkit"} },
     .{ .name = "mcp-http", .libs = &.{"os"}, .deps = &.{ "router", "http", "mcp", "clock", "aaa-gate", "netaddr" }, .test_deps = &.{"testkit"} },
     .{ .name = "coap", .libs = &.{"net"}, .test_deps = &.{"testkit"} },
-    .{ .name = "ldap", .libs = &.{"net"}, .deps = &.{"asn1ber"}, .test_deps = &.{"testkit"} }, // minimal LDAPv3 client (bind/search/unbind) + BER + RFC 4515 filters; pg resolves LDAP service entries with it
+    .{ .name = "ldap", .libs = &.{"net"}, .deps = &.{ "asn1ber", "sasl" }, .test_deps = &.{"testkit"} }, // LDAPv3 client (go-ldap parity: bind incl. SASL, search + paging, writes, extended ops) + RFC 4515 filters; sasl: PLAIN/SCRAM binds; pg resolves LDAP service entries with it
     .{ .name = "crc32", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"} },
     .{ .name = "crc32c", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"} },
     .{ .name = "crc64", .libs = &.{ "format", "storage" }, .test_deps = &.{"testkit"} },
