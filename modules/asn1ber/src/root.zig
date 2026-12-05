@@ -20,7 +20,7 @@ const std = @import("std");
 pub const meta = .{
     .doc = "X.690 BER/DER tag-length-value headers: a reader with a strictness policy (DER, definite-length BER, full BER with high tags and bounded indefinite lengths) and a minimal-form header writer; no allocation, no panic on any input",
     .platform_note = "any",
-    .targets = .{.linux64},
+    .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
     .role = .codec,
     .concurrency = .reentrant,
@@ -118,9 +118,11 @@ pub const Rules = struct {
     /// (1 ..= @sizeOf(usize)). 0xff (127 octets, reserved by §8.1.3.5 c) is
     /// therefore always refused.
     max_length_octets: u8 = @sizeOf(usize),
-    /// `.ber` only: nesting levels `readTlv` may descend through indefinite
-    /// lengths (each indefinite level costs one; a definite element only needs
-    /// a budget of at least 1; see `readTlvBudget`).
+    /// `.ber` only: the depth budget of `readTlv`. Each indefinite level costs
+    /// one and the innermost element still needs a budget of 1 (a definite
+    /// element only needs that; see `readTlvBudget`), so `max_depth = N`
+    /// reads up to N - 1 nested indefinite-length levels and refuses the Nth
+    /// with `TooDeep`.
     max_depth: u8 = 24,
 };
 
@@ -258,7 +260,7 @@ pub const Tlv = struct {
 
 /// Reads one element from the front of `bytes`: its header and a view of its
 /// content, bounds-checked. Under `.ber` an indefinite-length element costs
-/// one level of `rules.max_depth` per nesting level.
+/// one unit of `rules.max_depth` per nesting level (N - 1 levels fit in N).
 pub fn readTlv(comptime rules: Rules, bytes: []const u8) Error!Tlv {
     return readTlvBudget(rules, bytes, rules.max_depth);
 }
@@ -466,6 +468,27 @@ test ".ber: the depth budget bounds a hostile a0 80 a0 80 …" {
     _ = try readTlvBudget(full, &.{ 0x30, 0x80, 0x00, 0x00 }, 2);
     // Other policies ignore the budget.
     _ = try readTlvBudget(der, &.{ 0x05, 0x00 }, 0);
+}
+
+test ".ber: max_depth = N reads exactly N - 1 nested indefinite levels (review 2026-12-05)" {
+    // k levels of `a0 80`, a definite NULL, k end-of-contents markers.
+    const k_max = 8;
+    var buf: [2 * k_max + 2 + 2 * k_max]u8 = undefined;
+    inline for (.{ 1, 2, 3, 8 }) |n| {
+        const r: Rules = .{ .policy = .ber, .max_depth = n };
+        for ([_]usize{ n - 1, n }) |k| {
+            for (0..k) |i| buf[2 * i ..][0..2].* = .{ 0xa0, 0x80 };
+            buf[2 * k ..][0..2].* = .{ 0x05, 0x00 };
+            @memset(buf[2 * k + 2 ..][0 .. 2 * k], 0x00);
+            const len = 2 * k + 2 + 2 * k;
+            if (k == n) {
+                try testing.expectError(error.TooDeep, readTlv(r, buf[0..len]));
+            } else {
+                const e = try readTlv(r, buf[0..len]);
+                try testing.expectEqual(len, e.raw.len);
+            }
+        }
+    }
 }
 
 test "X.690 §8.1.2.4: high tag numbers, .ber only, minimal groups" {

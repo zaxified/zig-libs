@@ -125,11 +125,11 @@ review/mutation score.
 - **Accepting indefinite lengths outside `.ber`** — never: they need a content scan, which
   a consumer reading key material or untrusted network PDUs must opt into.
 
+- **Second read-only review 2026-12-05** (module's own author-side re-read of `src/root.zig` against X.690 §8.1.2-§8.1.5/§10.1, after the 2026-12-04 independent one): one low finding, a doc/behaviour mismatch: `Rules.max_depth = N` reads N - 1 nested indefinite levels, not N (the innermost element needs a budget of 1; the existing test pinned budget 1 refusing one level). Doc comments fixed and `.ber: max_depth = N reads exactly N - 1 nested indefinite levels` added; no behaviour change. Checked and fine: length/tag arithmetic (u32 overflow guarded before the add, `usize` shift bounded by `max_length_octets`), `Overrun` never wraps, `scanToEoc` makes progress (every element >= 2 octets) and is linear, the writer's size and encode agree. This was not an independent reviewer (same session family as the writer).
+- **Portable targets 2026-12-05:** `zig build -Dportable-measure-all portable-asn1ber-{linux32,windows,wasm32}` compile (tests and the public surface) on all three, so `meta.targets` now claims them.
+
 ## Backlog / deferred
 
 - A forward builder with a deferred length (cryptobyte `Builder.AddASN1`, `der`'s nested
   encoder): each consumer precomputes lengths or writes backwards today. Needs a consumer
   that would drop its own builder for it.
-- An independent review (the Audit axis's review half).
-- `meta.targets` beyond `.linux64` once `zig build portable-asn1ber-<target>` is run
-  (the code is std-only and has no target-specific part).
