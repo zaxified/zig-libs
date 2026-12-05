@@ -36,7 +36,7 @@ lengths) and the RFC 4515 string-filter parser it needs. Purpose and usage:
 **Not here:** connecting, timeouts, TLS / StartTLS, SASL, controls (paging, ManageDsaIT, ...),
 referral chasing (continuation references and the URLs of a `referral` result are reported, never
 followed; a bind result's referral URLs are skipped), modify / add / delete / compare, abandon,
-extended operations other than recognising the Notice of Disconnection, LDAP URL parsing,
+extended operations other than recognising the Notice of Disconnection,
 DN parsing, attribute-syntax interpretation (values are raw octets), pipelining several
 requests.
 
@@ -184,13 +184,19 @@ cases remain beside them.
 - **Delta audit 2026-12-04 (hex digit reader onto `std.fmt.charToDigit`, a228779dc):** own review of the production diff: `filter.zig` unescape of `\XX` now reads a nibble with `charToDigit(c, 16) catch null` instead of a hand-written table; the accepted set is unchanged (0-9, a-f, A-F; any other byte is `InvalidFilter`), no panic path. 2 mutants: the radix 16 -> 10 (hex letters refused) and the `catch null` arm turned into a valid nibble 0 (garbage escapes accepted). 2 killed, 0 equivalent, 0 open; no new test needed (the escape tests and the rival-oracle vectors kill both).
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
+- **LDAP URLs (RFC 4516), added 2026-12-05** (`src/url.zig`, `ldap.url.parse` / `unescape`): the
+  libldap `ldap_url_parse` equivalent, no allocation, fields are slices of the input and stay
+  escaped. Tests: the RFC 4516 §3 examples, scheme/scope case, IPv6 hosts, `ldapi` socket paths,
+  every refusal (scheme, host, port, scope, escape, fifth part) and `unescape` bounds.
+  Not measured against a foreign parser (OpenLDAP `ldap_url_parse` not run).
+
 ## Backlog / deferred
 
 - StartTLS / LDAPS (needs a transport hook), SASL, paged results control.
 - RFC 4526 `(&)` / `(|)` if a consumer needs them.
-- From the scope survey: moving the LDAP URL parser (libldap `ldap_url_parse`) from `pg`'s
-  `ldapservice` here (S) — the filter-value escape helper, the referral URLs and `derefAliases`
-  of the same survey are in (2026-12-04).
+- `pg`'s service-entry parser (`config.parseLdapUrl`) is libpq's own manual reading (no
+  percent-escapes, exactly one attribute, libpq's error texts), not `ldap_url_parse`, so it was
+  not moved onto `ldap.url` (2026-12-05); revisit only if a consumer wants RFC 4516 semantics there.
 
 ## Open
 

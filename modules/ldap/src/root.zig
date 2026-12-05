@@ -30,6 +30,8 @@ pub const meta = .{
 
 pub const ber = @import("ber.zig");
 pub const wire = @import("wire.zig");
+/// LDAP URLs (RFC 4516), libldap's `ldap_url_parse`.
+pub const url = @import("url.zig");
 
 const types = @import("types.zig");
 const filter_mod = @import("filter.zig");
@@ -241,6 +243,7 @@ fn handleUnsolicited(msg: wire.Message) Error!void {
 
 test {
     _ = @import("tests.zig");
+    _ = @import("url.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("slapd_replay_test.zig");
 }
