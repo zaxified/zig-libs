@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-10-20 (200,000 runs clean, AES192_FUZZ, every reach label hit; on `-Dcpu=x86_64`, the bitsliced backend — 2026-10-10 on AES-NI) · ct 2026-10-20 (ctgrind enc/dec: key + plaintext/ciphertext tainted, 0 in-file on AES-NI; bitsliced: key + batch tainted through packKeys and both directions, 0 in-file) · panic 2026-10-30 (sweep + blind review: `ctr` short dst is a checked panic (was OOB in ReleaseFast); delta audit 3/3)
 
-**Performance:** ref 0.83–1.01× OpenSSL 3.5.5 EVP AES-192 · fastest ? (measured 2026-10-20)
+**Performance:** ref 0.83–1.01× OpenSSL 3.5.5 EVP AES-192 · fastest 2.88× AWS-LC 5.5.0 (aws-lc-sys 0.44.0) EVP (key setup: `key_enc` 2.88×, `key_dec` 2.32×; the five bulk rows 0.99–1.01×) (measured 2026-12-05, `bench-aes192 -- --vs=awslc`, median of 7 interleaved runs)
 
 **Known defects:** none recorded
 
@@ -203,7 +203,9 @@ crypto benches) times, against OpenSSL's EVP AES-192 (system `libcrypto`, the AE
 (`init`, burn included). Each side takes the best of `BENCH_ROUNDS` rounds and ratio = ours/theirs by user-mode cycles;
 before timing, OpenSSL's ECB, CBC and CTR outputs of the 16 KiB message must equal ours byte for byte and our ECB
 decryption must invert it. The card's Performance line holds the current figures; the grade is P2 (worst row within
-`p2_ref_tolerance`, fastest in the field not measured).
+`p2_ref_tolerance`, fastest in the field 2.88× on key setup, see the next paragraph).
+
+`zig build bench-aes192 -- --vs=awslc` runs the same workloads against AWS-LC 5.5.0 (`tools/rust_bench`, aws-lc-sys 0.44.0 EVP AES-192, built offline with cargo; interop gate first: its ECB/CBC/CTR outputs must equal ours). Median of 7 interleaved runs (one round each, pinned to one shielded core, user-mode cycles), 2026-12-05: ecb_enc 0.999, ecb_dec 1.012, cbc_enc 1.009, ctr 0.993 (run-to-run spread under 1.5 %), key_enc 2.88 (79 vs 28 ns), key_dec 2.32 (78 vs 34 ns, spread 7 %). So bulk work is level with the fastest in the field and only key setup is behind.
 
 The rounds are the same AES-NI instructions on both sides, so bulk work meets at 1.00x within noise. Key setup is ahead
 of EVP because the burn is 512 bytes and the expansion works on `u32` words (*Design*). The `ctr` row times
@@ -225,8 +227,10 @@ of EVP because the burn is 512 bytes and the expansion works on `u32` words (*De
 
 ## Backlog / deferred
 
-- **Performance P2 to P1:** P1 needs `fastest <= 1.25x` and only OpenSSL is measured. Candidates: aws-lc / BoringSSL,
-  Go `crypto/aes` (as an `alt` side in `tools/bench.zig`).
+- **Performance P2 to P1: key setup is 2.88x (`init`, encrypt) and 2.32x (decrypt) AWS-LC's** (79/78 ns vs 28/34 ns,
+  measured 2026-12-05, `bench-aes192 -- --vs=awslc`); P1 needs `fastest <= 1.25x`. The burn of the schedule (512 bytes) is on our side of the
+  clock and not on theirs; separating that cost from the expansion would say how much is the expansion. Bulk rows are level (0.99–1.01x).
+  Go `crypto/aes` is not measured.
 
 ## Open
 

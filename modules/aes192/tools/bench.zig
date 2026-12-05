@@ -97,6 +97,29 @@ fn once(x: *Ctx) usize {
     return len;
 }
 
+/// `--vs=awslc`: build `tools/rust_bench` (AWS-LC through aws-lc-sys, pinned
+/// like hpke's) with cargo, offline; `CARGO_TARGET_DIR` from the environment
+/// is honoured, else `<work dir>/target`. Returns the program's path.
+fn buildAwslc(init: std.process.Init, abs: []const u8) ![]const u8 {
+    const arena = init.arena.allocator();
+    var env = try init.environ_map.clone(arena);
+    const target = init.environ_map.get("CARGO_TARGET_DIR") orelse try arena.print("{s}/target", .{abs});
+    try env.put("CARGO_TARGET_DIR", target);
+    std.debug.print("{s}: building the AWS-LC side ...\n", .{bench_name});
+    const cargo = std.process.run(arena, init.io, .{
+        .argv = &.{ "cargo", "build", "--release", "--locked", "--offline", "--quiet", "--manifest-path", "modules/aes192/tools/rust_bench/Cargo.toml" },
+        .environ_map = &env,
+    }) catch |e| {
+        std.debug.print("{s}: could not run cargo ({t}) -- --vs=awslc needs it\n", .{ bench_name, e });
+        return error.CargoFailed;
+    };
+    if (cargo.term != .exited or cargo.term.exited != 0) {
+        std.debug.print("{s}: cargo build failed:\n{s}\n", .{ bench_name, cargo.stderr });
+        return error.CargoFailed;
+    }
+    return try arena.print("{s}/release/rust_bench", .{target});
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -106,7 +129,12 @@ pub fn main(init: std.process.Init) !u8 {
     defer dir.close(io);
     const abs = try cwd.realPathFileAlloc(io, work_dir, arena);
     const args = try init.minimal.args.toSlice(arena);
-    const filters = if (args.len > 1) args[1..] else &[_][:0]const u8{};
+    var vs_awslc = false;
+    var filter_list: std.ArrayList([:0]const u8) = .empty;
+    for (args[1..]) |a| {
+        if (std.mem.eql(u8, a, "--vs=awslc")) vs_awslc = true else try filter_list.append(arena, a);
+    }
+    const filters = filter_list.items;
     const rounds: usize = if (init.environ_map.get("BENCH_ROUNDS")) |r| try std.fmt.parseInt(usize, r, 10) else 3;
 
     var prng = std.Random.DefaultPrng.init(0xae5_192_b3c4);
@@ -124,17 +152,19 @@ pub fn main(init: std.process.Init) !u8 {
     try dir.writeFile(io, .{ .sub_path = "msg16384.bin", .data = ctx.msg });
 
     const so = init.environ_map.get("LIBCRYPTO_SO") orelse default_so;
-    const exe = try bench.buildForeign(arena, io, bench_name, &.{ "zig", "cc" }, abs, "modules/aes192/tools/c_bench/foreign_bench.c", &.{so});
+    const exe = if (vs_awslc) try buildAwslc(init, abs) else try bench.buildForeign(arena, io, bench_name, &.{ "zig", "cc" }, abs, "modules/aes192/tools/c_bench/foreign_bench.c", &.{so});
+    const who = if (vs_awslc) "AWS-LC" else "OpenSSL";
+    const pre = if (vs_awslc) "awslc_" else "ossl_";
 
     // Interop before timing: ECB both ways, CBC, CTR.
     try bench.foreignOnce(arena, io, bench_name, exe, abs, "interop");
-    const checks = [_]struct { file: []const u8, op: Op }{ .{ .file = "ossl_ecb.bin", .op = .ecb_enc }, .{ .file = "ossl_cbc.bin", .op = .cbc_enc }, .{ .file = "ossl_ctr.bin", .op = .ctr } };
+    const checks = [_]struct { file: []const u8, op: Op }{ .{ .file = "ecb.bin", .op = .ecb_enc }, .{ .file = "cbc.bin", .op = .cbc_enc }, .{ .file = "ctr.bin", .op = .ctr } };
     for (checks) |c| {
-        const theirs = try dir.readFileAlloc(io, c.file, arena, .limited(1 << 20));
+        const theirs = try dir.readFileAlloc(io, try arena.print("{s}{s}", .{ pre, c.file }), arena, .limited(1 << 20));
         ctx.op = c.op;
         _ = once(&ctx);
         if (!std.mem.eql(u8, theirs, ctx.out)) {
-            std.debug.print("bench-aes192: FAILED -- OpenSSL's {s} differs from ours\n", .{c.file});
+            std.debug.print("bench-aes192: FAILED -- {s}'s {s} differs from ours\n", .{ who, c.file });
             return 1;
         }
         if (c.op == .ecb_enc) {
@@ -157,8 +187,10 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &stdout.interface;
     const s = try bench.drive(io, arena, .{ .name = bench_name, .exes = &.{exe}, .abs = abs, .filters = filters, .rounds = rounds }, &ctx, once, ws.items, w);
-    try w.print("reference: {s}\nworst ours/OpenSSL = {d:.3} (best {d:.3})\n", .{ std.mem.trimEnd(u8, s.banner, "\n"), s.worst_ref, s.best_ref });
-    if (filters.len == 0)
+    try w.print("reference: {s}\nworst ours/{s} = {d:.3} (best {d:.3})\n", .{ std.mem.trimEnd(u8, s.banner, "\n"), who, s.worst_ref, s.best_ref });
+    if (filters.len == 0 and vs_awslc)
+        try w.print("card: fastest {d:.2}× AWS-LC (worst row; best {d:.2}×) (measured <today>)\n", .{ s.worst_ref, s.best_ref })
+    else if (filters.len == 0)
         try w.print("card: **Performance:** ref {d:.2}–{d:.2}× OpenSSL <version> EVP AES-192 · fastest ? (measured <today>)\n", .{ s.best_ref, s.worst_ref });
     try w.flush();
     return 0;
