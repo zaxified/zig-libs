@@ -644,6 +644,13 @@ test "panic sweep: maxEncodedLenFor is total (no usize overflow) and monotone in
         prev = l;
     }
     if (@bitSizeOf(usize) == 64) try testing.expectEqual(max, maxEncodedLenFor(max));
+    // An UPPER bound for lengths no payload reaches: at least floor(n * log(256)/log(58)) with
+    // the ratio truncated to 15 decimals (1.365658237309761..., below the true value), so a
+    // constant that has lost its last digits (a delta audit mutant: ...237) is caught.
+    if (@bitSizeOf(usize) == 64) for ([_]usize{ 1 << 33, 1 << 40, 1 << 50 }) |n| {
+        const floor_bound: u128 = @as(u128, n) * 1_365_658_237_309_761 / 1_000_000_000_000_000;
+        try testing.expect(maxEncodedLenFor(n) >= floor_bound);
+    };
     // a hostile length reaches `encodeSecret` as a refusal, never an overflow
     var out: [4]u8 = undefined;
     try testing.expectError(error.PayloadTooLarge, encodeSecret(&@as([max_payload_len + 1]u8, @splat(1)), &out));

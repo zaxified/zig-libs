@@ -513,6 +513,7 @@ pub const Session = struct {
     pub fn feedReply(self: *Session, r: reply_mod.Reply) SessionError!void {
         if (self.phase != .wait) return error.InvalidState;
         if (self.last) |*l| l.deinit(self.gpa);
+        self.last = null; // `deinit` left the payload undefined: a failing `clone` must not leave it for `Session.deinit`
         self.last = try r.clone(self.gpa);
 
         switch (self.state) {
@@ -532,6 +533,7 @@ pub const Session = struct {
                 if (r.code != 250) return error.UnexpectedReply;
                 self.esmtp = false;
                 self.caps.deinit();
+                self.caps = .empty(self.gpa); // a failing `parse` must leave something `deinit` can free
                 self.caps = try capabilities.parse(self.gpa, r.text, self.opts.cap_limits);
                 try self.afterGreeting();
             },
@@ -625,6 +627,7 @@ pub const Session = struct {
         }
         self.esmtp = true;
         self.caps.deinit();
+        self.caps = .empty(self.gpa); // a failing `parse` must leave something `deinit` can free
         self.caps = try capabilities.parse(self.gpa, r.text, self.opts.cap_limits);
         try self.afterGreeting();
     }
@@ -2765,4 +2768,75 @@ test "a refused greeting, plaintext AUTH or missing mechanism closes the session
         try testing.expectError(error.NoSupportedAuthMechanism, sc.run(&s));
         try testing.expectEqual(State.closed, s.state);
     }
+}
+
+/// Delegates to `child` but never remaps, so a shrink (`toOwnedSlice`) has to allocate, and can fail.
+const NoRemap = struct {
+    child: std.mem.Allocator,
+
+    fn allocator(self: *NoRemap) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *NoRemap = @ptrCast(@alignCast(ctx));
+        return self.child.rawAlloc(len, a, ra);
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const self: *NoRemap = @ptrCast(@alignCast(ctx));
+        return self.child.rawResize(m, a, n, ra);
+    }
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *NoRemap = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(m, a, ra);
+    }
+};
+
+test "an allocation failure at any point of a BDAT transaction leaves a session `deinit` can free (mutation 2026-12-04)" {
+    // Sites: `feedReply` replaces the recorded reply and the capabilities (a failing `clone` / `parse`
+    // after the old value was `deinit`ed, i.e. set undefined), `nextChunk` replaces the chunk buffer.
+    // Every allocation index in turn fails; `remap` never succeeds, so `toOwnedSlice` allocates.
+    var k: usize = 0;
+    var hit_oom = false;
+    while (k < 120) : (k += 1) {
+        var fa: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = k });
+        var nr: NoRemap = .{ .child = fa.allocator() };
+        const gpa = nr.allocator();
+        var sc: Script = .{ .gpa = gpa, .replies = &.{} };
+        defer sc.deinit();
+        var s: Session = .init(gpa, .{ .tls = .disabled, .bdat = true, .bdat_chunk = 8 });
+        defer s.deinit();
+        sc.replies = &.{ "220 ready\r\n", ehlo_chunking };
+        sc.run(&s) catch {
+            hit_oom = true;
+            continue;
+        };
+        sc.sent.clearRetainingCapacity();
+        s.beginTransaction(.{ .from = "a@example.com", .to = &.{"b@example.net"}, .body = "Subject: x\n.dot\nend" }) catch {
+            hit_oom = true;
+            continue;
+        };
+        sc.idx = 0;
+        sc.replies = &.{ "250 ok\r\n", "250 ok\r\n", "250 c1\r\n", "250 c2\r\n", "250 queued\r\n" };
+        sc.run(&s) catch {
+            hit_oom = true;
+            continue;
+        };
+    }
+    // The HELO fallback replaces the capabilities of a refused EHLO the same way.
+    k = 0;
+    while (k < 40) : (k += 1) {
+        var fa: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = k });
+        const gpa = fa.allocator();
+        var sc: Script = .{ .gpa = gpa, .replies = &.{ "220 old.example.com SMTP\r\n", "500 5.5.1 unrecognized: EHLO\r\n", "250 old.example.com\r\n" } };
+        defer sc.deinit();
+        var s: Session = .init(gpa, .{ .ehlo_domain = "c.example.org", .tls = .disabled });
+        defer s.deinit();
+        sc.run(&s) catch {
+            hit_oom = true;
+        };
+    }
+    try testing.expect(hit_oom);
 }

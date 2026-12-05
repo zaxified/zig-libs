@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-04** — **FIXED (allocation failure, consumer-reachable):** `Session.feedReply` released the recorded reply and the capabilities (`deinit()` leaves them undefined) before the `clone` / `parse` that replaces them; when that allocation failed, `Session.deinit` freed garbage. Each is reset to null / empty first. Test: an allocation-failure sweep through a BDAT transaction and the HELO fallback.
+- **2026-12-04** — **FIXED (consumer-reachable panic):** `writeDate`/`formatDate` trapped in safe builds (silent wrap in ReleaseFast) for an instant within a day of the `i64` range: `unix + offset * 60` overflowed near `maxInt`, and `local - days * 86400` overflowed at `minInt`. The sum now saturates and the remainder is `@mod`, so such an instant is `error.WriteFailed` / the empty string from `formatDate` (its year is far past 9999), never a printed date. Test: `formatDate: four-digit years ...`.
 - **2026-12-04** — **FIX (behavioural, RFC 5322 §3.3):** `writeDate`/`formatDate` write the date through `datefmt.bufRfc2822`: a year under 1000 is padded to four digits (`0999`, it was `999`), and a date it cannot represent (year outside 0..9999, an offset of a day or more) is `error.WriteFailed` / an empty `formatDate` result instead of a malformed Date.
 - **2026-12-04** — `oauthbearerRawLen` is `sasl.oauthbearer.initialResponseLen` (no private GS2 length copy); same values.
 - **2026-12-03** — **BEHAVIOURAL:** SCRAM takes a server nonce with no server part added (RFC 5802's `s-nonce` is optional; was `UnexpectedChallenge`); from `sasl`.
