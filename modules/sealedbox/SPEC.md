@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-10-07 (200,000 runs clean per harness, SEALEDBOX_FUZZ) · ct 2026-10-07 (ctgrind) · panic 2026-10-30 (sweep + blind review: sealedLen saturates; delta audit 2/2)
 
-**Performance:** ref 0.78–1.04× libsodium 1.0.18 crypto_box_seal · fastest ? (measured 2026-10-20, worst of 3 runs per workload)
+**Performance:** ref 0.46–0.73× libsodium 1.0.18 crypto_box_seal · fastest ? (measured 2026-12-05, median of 7 runs per workload, shielded core)
 
 **Known defects:** none recorded
 
@@ -30,7 +30,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [sodiumoxide/sodiumoxide](https://github.com/sodiumoxide/sodiumoxide) | Rust | Apache-2.0 | 644 | 0.1.0 (2018), push 2022-09 | libsodium binding, unmaintained (deprecated). |
 | [Zig `std.crypto.nacl.SealedBox`](https://ziglang.org/documentation/master/std/#std.crypto.nacl.SealedBox) | Zig | MIT | — | Zig std | Supplies BLAKE2b here (X25519 is ct25519's); its XSalsa20-Poly1305 (one block per step) is replaced by this module's multi-block one, ~2x faster on 64 KiB. Ours also adds buffer/alloc APIs with typed errors, base64/hex key codecs (secret ones table-free, ctgrind-pinned), keypair recovery from a stored secret, and an external KAT and differential. |
 
-**Where we are ahead:** over plain `std`: key text codecs with a measured constant-time claim, typed errors instead of assertions, fixed-size buffer API, PyNaCl differential in both directions · **Where we are behind:** speed, not at libsodium on every row (the card's Performance line: `open` of a large message is two passes over the ciphertext, and a 64-byte one is one X25519 ladder against libsodium's), no full authenticated `crypto_box` (see *What is deliberately not done*).
+**Where we are ahead:** over plain `std`: key text codecs with a measured constant-time claim, typed errors instead of assertions, fixed-size buffer API, PyNaCl differential in both directions · **Where we are behind:** no full authenticated `crypto_box` (see *What is deliberately not done*).
 
 ## Design & invariants
 
@@ -210,14 +210,16 @@ against every Zig release).
 sealed must open here first) compares `seal` and `open` at 64 B and 64 KiB with libsodium's `crypto_box_seal`;
 the card's Performance line carries the figures. The 64 KiB rows are the bulk path (for `open`, Poly1305 over
 the ciphertext and then Salsa20: two passes); the 64 B rows are one X25519 ladder against libsodium's.
-Salsa20 bulk is near the AVX2 limit of the 32-bit-lane schedule (rotations by 7/9/13/18 are no byte
-shuffle), so further bulk gain would come from fusing the Poly1305 pass into the encrypt loop.
+Re-measured 2026-12-05 (i7-7920HQ, bench pinned to one shielded core, 7 runs, median [min-max] of ours/libsodium):
+`seal_64` 0.50 [0.46-0.50], `seal_64k` 0.60 [0.59-0.62], `open_64` 0.64 [0.63-0.66], `open_64k` 0.72 [0.71-0.73].
+Every row is below 1x, so the 2026-10 figures (up to 1.04x) are obsolete: they predate the X25519 switch to
+`ct25519` and the move to `chachapoly`'s lane-parallel Poly1305 (2026-11-21). The Poly1305/Salsa20 fusion
+that was on the backlog was therefore not needed and not built; `open` still reads the ciphertext twice
+(tag first, then keystream, which is what keeps the tag check before any plaintext is released).
 
 ## Backlog / deferred
 
-- **Speed to parity (P2 needs at most 1x on every row):** fuse the Poly1305 pass into the encrypt/decrypt
-  loop (one read of the ciphertext instead of two). Not measured against the fastest field implementation yet
-  (the card's `fastest ?`).
+- Not measured against the fastest field implementation yet (the card's `fastest ?`).
 
 ## Anchoring
 
