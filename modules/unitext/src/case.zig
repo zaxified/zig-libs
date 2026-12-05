@@ -97,6 +97,55 @@ fn emitLower(em: anytype, s: []const u8, next: usize, cp: u21, ctx_cased: bool) 
     return emitFull(.lower, em, cp);
 }
 
+// Flat per-code-point copies of the three-stage tables for U+0000..U+07FF (every
+// one- and two-byte sequence), filled at compile time from the same tables, so the
+// hot path of Latin, Greek, Cyrillic, Hebrew and Arabic text is one load, not three
+// dependent ones. Built from the generated tables: never out of step with them.
+const flat_n = 0x800;
+
+fn flatMap(comptime kind: Kind) [flat_n]i32 {
+    @setEvalBranchQuota(1_000_000);
+    var a: [flat_n]i32 = undefined;
+    for (&a, 0..) |*e, cp| e.* = ucd.look(table(kind), @intCast(cp));
+    return a;
+}
+
+fn flatFlags() [flat_n]u16 {
+    @setEvalBranchQuota(1_000_000);
+    var a: [flat_n]u16 = undefined;
+    for (&a, 0..) |*e, cp| e.* = ucd.flags(@intCast(cp));
+    return a;
+}
+
+const flat_flags = flatFlags();
+const flat_lower = flatMap(.lower);
+const flat_upper = flatMap(.upper);
+const flat_fold = flatMap(.fold);
+
+inline fn flatOrLook(comptime kind: Kind, cp: u21) i32 {
+    if (cp < flat_n) return switch (kind) {
+        .lower => flat_lower[cp],
+        .upper => flat_upper[cp],
+        .fold => flat_fold[cp],
+        .title => ucd.look(t.title, cp),
+    };
+    return ucd.look(table(kind), cp);
+}
+
+inline fn flagsOf(cp: u21) u16 {
+    return if (cp < flat_n) flat_flags[cp] else ucd.flags(cp);
+}
+
+/// ASCII: bit 0 Cased, bit 1 Case_Ignorable (the Final_Sigma context of `lower`).
+const ascii_ctx: [128]u8 = blk: {
+    var a: [128]u8 = undefined;
+    for (&a, 0..) |*e, c| {
+        const fl = ucd.flags(@intCast(c));
+        e.* = @as(u8, @intFromBool(fl & ucd.f_cased != 0)) | (@as(u8, @intFromBool(fl & ucd.f_ignorable != 0)) << 1);
+    }
+    break :blk a;
+};
+
 /// Map `s` with `mode` into `out` (a `common` sink).
 pub fn mapTo(comptime mode: Mode, out: anytype, s: []const u8, policy: utf8.InvalidUtf8) !void {
     const Out = @typeInfo(@TypeOf(out)).pointer.child;
@@ -105,7 +154,79 @@ pub fn mapTo(comptime mode: Mode, out: anytype, s: []const u8, policy: utf8.Inva
     var ctx_cased = false; // the last non-case-ignorable code point was Cased (Final_Sigma context)
     var prev_cased = false; // Python title(): the previous code point was Cased
     var first = true;
+    // lower / upper / casefold carry no state but `ctx_cased` (lower only): a fast path
+    // below takes ASCII runs and well-formed two- and three-byte sequences with a plain
+    // simple mapping; everything else (Σ, special casing, other lengths, invalid bytes)
+    // falls through to the general body, which sees untouched state.
+    const fast = mode == .lower or mode == .upper or mode == .casefold;
+    const kind: Kind = switch (mode) {
+        .upper => .upper,
+        .casefold => .fold,
+        else => .lower,
+    };
     while (i < s.len) {
+        if (fast) {
+            const b0 = s[i];
+            if (b0 < 0x80) {
+                if (em.n == em.buf.len) try em.flush();
+                const room = em.buf.len - em.n;
+                const end = i + @min(s.len - i, room);
+                var j = i;
+                var o = em.n;
+                var cc = ctx_cased;
+                while (j < end) : (j += 1) {
+                    const c = s[j];
+                    if (c >= 0x80) break;
+                    em.buf[o] = switch (kind) {
+                        .upper => if (c >= 'a' and c <= 'z') c - 0x20 else c,
+                        else => if (c >= 'A' and c <= 'Z') c + 0x20 else c,
+                    };
+                    o += 1;
+                    if (mode == .lower) {
+                        const x = ascii_ctx[c];
+                        cc = if (x & 2 != 0) cc else x & 1 != 0;
+                    }
+                }
+                em.n = o;
+                ctx_cased = cc;
+                i = j;
+                prev_cased = false;
+                first = false;
+                continue;
+            }
+            var cp: u21 = undefined;
+            var len: usize = undefined;
+            if (b0 >= 0xC2 and b0 <= 0xDF and i + 1 < s.len and s[i + 1] & 0xC0 == 0x80) {
+                cp = (@as(u21, b0 & 0x1F) << 6) | (s[i + 1] & 0x3F);
+                len = 2;
+            } else if (b0 >= 0xE1 and b0 <= 0xEF and b0 != 0xED and i + 2 < s.len and s[i + 1] & 0xC0 == 0x80 and s[i + 2] & 0xC0 == 0x80) {
+                cp = (@as(u21, b0 & 0x0F) << 12) | (@as(u21, s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F);
+                len = 3;
+            } else cp = 0xFFFFF; // sentinel: general path
+            if (cp != 0xFFFFF and !(mode == .lower and cp == 0x03A3)) {
+                const v = flatOrLook(kind, cp);
+                if (v & 1 == 0) {
+                    if (em.n + 4 > em.buf.len) try em.flush();
+                    const d = v >> 1;
+                    if (d == 0) {
+                        em.buf[em.n] = b0;
+                        em.buf[em.n + 1] = s[i + 1];
+                        if (len == 3) em.buf[em.n + 2] = s[i + 2];
+                        em.n += len;
+                    } else {
+                        em.n += utf8.encode(@intCast(@as(i32, cp) + d), em.buf[em.n..][0..4]);
+                    }
+                    if (mode == .lower) {
+                        const fl = flagsOf(cp);
+                        if (fl & ucd.f_ignorable == 0) ctx_cased = fl & ucd.f_cased != 0;
+                    }
+                    prev_cased = false;
+                    first = false;
+                    i += len;
+                    continue;
+                }
+            }
+        }
         const u = try utf8.unit(s, i, policy);
         const next = i + u.len;
         if (u.raw) {
@@ -236,4 +357,48 @@ pub fn toTitleCp(cp: u21) u21 {
 /// orbit step, not this; Python has no per-character equivalent).
 pub fn foldCp(cp: u21) u21 {
     return simple(.fold, cp);
+}
+
+test "fast path agrees with the general decode on random byte soup (upper, lower without sigma, casefold)" {
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xca5e);
+    const r = prng.random();
+    const alphabet = [_]u8{ 'a', 'Z', '0', ' ', 0xC3, 0xA9, 0xC2, 0x80, 0xE2, 0x82, 0xAC, 0xE1, 0xBA, 0x9E, 0xED, 0xA0, 0xF0, 0x9F, 0x98, 0x80, 0xC0, 0xFF, 0xCF, 0x83, 0xCE, 0xA3, 0xC7, 0x85, 0xEF, 0xAC, 0x80, 0xE0 };
+    var buf: [40]u8 = undefined;
+    for (0..20000) |_| {
+        const n = r.uintLessThan(usize, buf.len);
+        for (buf[0..n]) |*b| b.* = alphabet[r.uintLessThan(usize, alphabet.len)];
+        const s = buf[0..n];
+        inline for (.{ Mode.upper, Mode.lower, Mode.casefold }) |mode| {
+            inline for (.{ utf8.InvalidUtf8.replace, utf8.InvalidUtf8.pass_through }) |pol| {
+                var got: common.ListOut = .{ .a = a, .cap = 1 << 20 };
+                defer got.deinit();
+                try mapTo(mode, &got, s, pol);
+                var want: common.ListOut = .{ .a = a, .cap = 1 << 20 };
+                defer want.deinit();
+                var em: Emitter(common.ListOut) = .{ .out = &want };
+                var i: usize = 0;
+                var ctx = false;
+                while (i < s.len) {
+                    const u = try utf8.unit(s, i, pol);
+                    const next = i + u.len;
+                    if (u.raw) {
+                        try em.bytes(s[i..next]);
+                        ctx = false;
+                    } else {
+                        switch (mode) {
+                            .upper => try emitFull(.upper, &em, u.cp),
+                            .casefold => try emitFull(.fold, &em, u.cp),
+                            else => try emitLower(&em, s, next, u.cp, ctx),
+                        }
+                        const fl = ucd.flags(u.cp);
+                        if (fl & ucd.f_ignorable == 0) ctx = fl & ucd.f_cased != 0;
+                    }
+                    i = next;
+                }
+                try em.flush();
+                try std.testing.expectEqualSlices(u8, want.list.items, got.list.items);
+            }
+        }
+    }
 }

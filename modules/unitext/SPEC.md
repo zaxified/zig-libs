@@ -77,14 +77,13 @@ Both sides allocate the result. 5 rounds, ratio ours / Rust by wall time, spread
 
 | workload | ours us | Rust us | ours / Rust | spread ours / Rust |
 |---|--:|--:|--:|--:|
-| `lower` | 1596 | 965 | 1.65 | 1.2 % / 1.0 % |
-| `upper` | 1256 | 904 | 1.39 | 3.0 % / 3.8 % |
+| `lower` | 690 | 1070 | 0.65 | 1.9 % / 1.5 % |
+| `upper` | 725 | 995 | 0.73 | 1.9 % / 1.6 % |
 | `normalize(.nfc)` | 2211 | 3159 | 0.70 | 3.4 % / 2.5 % |
 | `normalize(.nfd)` | 1592 | 2223 | 0.72 | 0.9 % / 0.8 % |
 | `normalize(.nfkc)` | 2229 | 3317 | 0.67 | 0.6 % / 3.4 % |
 
-Normalization is faster than the Rust crate (0.67 to 0.72), case mapping is slower than std (1.39 to 1.65; no profile was taken, so the
-cause is open). That is a measured P-axis gap on the two simplest functions; no fastest-in-field comparison (ICU, Go `x/text` not built). The card's
+Normalization is faster than the Rust crate (0.67 to 0.72), case mapping is faster than std (`lower` 0.65, `upper` 0.73; was 1.65 and 1.42 before the 2026-12-05 fast path: the profile showed the general per-scalar path, `utf8.step` call plus three dependent table loads for the mapping and three more for the flags, as the cost, with Rust's `to_lowercase` taking an ASCII run at a time). No fastest-in-field comparison (ICU, Go `x/text` not built). The card's
 Performance line is not changed by this entry. Size, ReleaseSmall, stripped, single-threaded, `std.heap.page_allocator`, a program that reads one argument and prints the result: baseline (copy the argument) 120,632 B; calling only `lower` 149,912 B (+29,280 B); calling only `normalize` (NFKC) 226,560 B (+105,928 B). Unused tables are not linked (Zig compiles only what is referenced).
 
 ## Anchoring
@@ -183,5 +182,4 @@ The CPython comparison covers the tables where 16.0.0, 17.0.0 and 18.0.0 all agr
 
 ## Backlog / deferred
 
-- **Case mapping speed:** `lower` 1.65× and `upper` 1.39× Rust std on the bench corpus (2026-12-05, bench shield); normalization is 0.67–0.72×. Not profiled yet: the ASCII fast path and the table lookup per scalar are the first suspects.
 
