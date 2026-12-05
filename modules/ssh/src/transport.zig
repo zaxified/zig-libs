@@ -1693,7 +1693,11 @@ pub fn verifySignature(key_type: []const u8, k_s: []const u8, sig_blob: []const 
         const pk_bytes = try ksr.string();
         if (pk_bytes.len != mldsa_ed25519.public_length or sig_bytes.len != mldsa_ed25519.signature_length)
             return error.HostKeyVerificationFailed;
-        mldsa_ed25519.verify(pk_bytes[0..mldsa_ed25519.public_length], sig_bytes[0..mldsa_ed25519.signature_length], h) catch
+        // Its own frame (`never_inline`): ReleaseSmall inlined std's ML-DSA
+        // verify here, a 124 KiB frame every host-key check paid for, whatever
+        // the key type, deeper than the curve25519/DH/ECDH client KEX burns
+        // (stack probe residue rule, 2026-12-05).
+        @call(.never_inline, mldsa_ed25519.verify, .{ pk_bytes[0..mldsa_ed25519.public_length], sig_bytes[0..mldsa_ed25519.signature_length], h }) catch
             return error.HostKeyVerificationFailed;
     } else return error.UnsupportedAlgorithm;
 }
