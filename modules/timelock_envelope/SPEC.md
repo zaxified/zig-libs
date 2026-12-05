@@ -6,7 +6,7 @@
 
 **Scope:** core — drand `tle` / age (time-lock and hybrid-PQ file encryption); no equivalent AND-of-locks envelope exists (surveyed 2026-09-30; mvp -> core 2026-10-06 after the streaming format landed)
 
-**Audit:** review 2026-08-06 · mutation 2026-11-25 (213/243, 30 eq) · src 79bb61d5112d6932
+**Audit:** review 2026-08-06 · mutation 2026-12-05 (213/243, 30 eq) · src 20157ba80739c298
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget, clean at `.scale` 10 = 20,000 runs per harness — a run is a pairing plus an HQC decapsulation, TLE_FUZZ) · ct 2026-10-10 (ctgrind: lock secrets through the KDFs 0; seal/open with randomness, plaintext and HQC dk tainted 8 in-file, all in tlock/HQC/AEAD reached through the envelope, none in this module)
 **Performance:** not measured
@@ -323,6 +323,7 @@ Run `scripts/modtest timelock_envelope`.
   deterministic draw-order test, probes of `sealMulti` / `openMulti` / `Multi.seal`, and the probe now asserts each
   burn starts within 1 KiB of its entry (deleting a `burn.run` passed before).
 - **Wire layout:** `security_test.zig` recomputes the version-1 header, both lock regions, tag and content from `tlock.encrypt`, `Kem.encaps`, `deriveKeys` and the AEAD, and checks `parse`'s views; `stream_test.zig` does the same for the version-2 header and locks.
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Backlog / deferred
 

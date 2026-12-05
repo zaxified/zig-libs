@@ -749,12 +749,7 @@ test "privacy round-trip over a real v3 datagram: AES-192/256 (both extension fa
     try expectPrivRoundTrip(.aes256_cisco_cfb);
 }
 
-fn unhex(comptime hex: []const u8) [hex.len / 2]u8 {
-    @setEvalBranchQuota(hex.len * 40 + 1000);
-    var out: [hex.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
+const unhex = @import("testkit").hex.literal;
 
 test "AES-192/256 KATs: every auth hash x each new privacy protocol (tools/gen_aes_priv_kat.py)" {
     const kat = @import("priv_kat.zig");

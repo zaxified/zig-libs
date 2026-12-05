@@ -510,11 +510,7 @@ fn parsePreSharedKey(data: []const u8, data_at: usize) Error!PreSharedKey {
 const testing = std.testing;
 const kat = @import("message_kat_vectors.zig");
 
-fn hexDecode(comptime hex: []const u8) [hex.len / 2]u8 {
-    var out: [hex.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
+const hexDecode = @import("testkit").hex.literal;
 
 test "RFC 8448 §3 ClientHello" {
     const ch = try parseClientHello(kat.rfc8448_s3[4..]);

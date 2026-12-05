@@ -6,7 +6,7 @@
 
 **Scope:** core — Net-SNMP manager tools (snmpget/snmpwalk/snmpbulkwalk/snmpset/snmptrapd), gosnmp v1.45 as library yardstick (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-04 (449/462, 13 eq) · src 9c5286dc07461be9
+**Audit:** review 2026-09-02 · mutation 2026-12-05 (449/462, 13 eq) · src 145d46f233573857
 
 **Hardening:** fuzz 2026-10-10 (SNMP_FUZZ: `snmp-wire` and `snmp-auth-priv` 200,000-run budget clean; `snmp-v3-reply` at `.scale` 64 = 3,125 runs — every run derives USM keys from passwords, ~65/s; the existing decode harnesses are unchanged) · ct 2026-12-03 (ctgrind: password KDF + AES-192/256 key extension, all auth digests, AES-128/192/256-CFB and DES-CBC privacy 0 in-file; DES-CBC on the `des` module since 2026-12-03, the table-driven DES it replaced measured 256)
 **Performance:** not measured
@@ -305,6 +305,7 @@ over both the captured net-snmp datagrams and a live authPriv reply. Every one i
   functions' `defer d.wipe()`: the frame runs inside `burn.run`, which clears it anyway, and the stack probe that
   could see it is ReleaseFast-only. (The DES permutation tables named above now live in `des`, whose own audit
   covers them.)
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Backlog / deferred
 

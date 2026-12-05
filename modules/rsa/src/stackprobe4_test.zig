@@ -90,11 +90,7 @@ test "STACKPROBE: opensshDecryptSection leaves no AES key, schedule or keystream
 
 const Pk = sp.Probe(.{ .window = 512 * 1024, .max_windows = 1 << 17 });
 
-fn katHex(comptime hex: []const u8) [hex.len / 2]u8 {
-    var b: [hex.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&b, hex) catch unreachable;
-    return b;
-}
+const katHex = @import("testkit").hex.literal;
 
 // The module's own 2048-bit KAT key (public in this repository, as in the other probes).
 const kat_p = katHex("cd91a6496cfb79576c073ddea09edc423deebdaa3b103017d00572ebb61b1a05b9e7340239fd8019790b76ec74233842f786d620f80362ca455e6c0b26859db9e5c50d71c551759ffd2ef2facc98c10d6c2e8e0662a5d25a0d847c4fc54a062fc4bb75c552ae1cdef197916cd81c4dd102f314a8a4eb8c73c5c6b3e85c40a11d");

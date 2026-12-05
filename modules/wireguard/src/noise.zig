@@ -282,12 +282,7 @@ test "constants: exact WireGuard protocol strings" {
     try testing.expectEqual(@as(usize, 8), LABEL_COOKIE.len);
 }
 
-/// Hex-decode a compile-time string into a fixed byte array (test helper).
-fn hex(comptime s: []const u8) [s.len / 2]u8 {
-    var out: [s.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
+const hex = @import("testkit").hex.literal;
 
 test "KAT: KDF against the official wireguard-go test vectors" {
     // Source: wireguard-go `device/kdf_test.go` (git.zx2c4.com/wireguard-go /

@@ -23,11 +23,4 @@ pub const u2f_aaguid_ext_sig = hexLit("304502207a10f94288df708b031d4d00f585f110a
 pub const u2f_aaguid_ext_x = hexLit("28881c9af2072df2a6fd0ea393d63f3002e081caf01656439e4bee058b126d94");
 pub const u2f_aaguid_ext_y = hexLit("99bbc664ed3959f2fabb355f0224ce038d2a2698c2ddaff06bdaf16783104669");
 
-fn hexLit(comptime hex: []const u8) [hex.len / 2]u8 {
-    comptime {
-        @setEvalBranchQuota(200_000);
-        var out: [hex.len / 2]u8 = undefined;
-        _ = @import("std").fmt.hexToBytes(&out, hex) catch unreachable;
-        return out;
-    }
-}
+const hexLit = @import("testkit").hex.literal;

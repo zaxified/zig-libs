@@ -50,11 +50,7 @@ fn isSuite(comptime S: type, entry: std.json.Value) bool {
     return asI64(entry.object.get("cipher_suite").?) == @as(i64, @backingInt(S.id));
 }
 
-fn hexDecode(allocator: std.mem.Allocator, hex: []const u8) ![]u8 {
-    const out = try allocator.alloc(u8, hex.len / 2);
-    _ = try std.fmt.hexToBytes(out, hex);
-    return out;
-}
+const hexDecode = @import("testkit").hex.alloc;
 
 fn asI64(v: std.json.Value) i64 {
     return switch (v) {

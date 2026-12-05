@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-05** — **NO CONSUMER-VISIBLE CHANGE:** test-only vector helpers replaced by `testkit.hex` (a test dependency); same bytes, no change outside tests.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the test-only wipe-spy allocator in tlsserver's tests is `testkit.WipeSpy` (duplicate-code pass #23).
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** killing tests from the 2026-11-25 delta mutation run.
 - **2026-11-21** — **NO CONSUMER-VISIBLE CHANGE:** `clientauth.leafPublicKey` / `rawPublicKey` delegate to `tls13.certverify.publicKeyFromCert` / `publicKeyFromSpkiDer` (the SubjectPublicKeyInfo-to-key mapping moved there, shared with `dtls`); same keys accepted, same errors.

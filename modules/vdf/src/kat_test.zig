@@ -48,14 +48,7 @@ fn fiveElement() [group.modulus_bytes]u8 {
     return buf;
 }
 
-/// Decode a fixed-length hex literal into an array at comptime-known
-/// length — small local helper so the vectors below can be written as
-/// plain hex strings.
-fn hexBytes(comptime hex: []const u8) [hex.len / 2]u8 {
-    var out: [hex.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
+const hexBytes = @import("testkit").hex.literal;
 
 test "eval: RSA-2048 challenge modulus, x=5, T=1 (KAT: 5^2 mod N)" {
     const m = group.rsa2048ChallengeModulus();

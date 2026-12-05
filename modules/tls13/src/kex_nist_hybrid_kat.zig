@@ -43,11 +43,7 @@ const zig_server_p384 = "0453cb7387eaf10c1191354d437f3dde18c3fbbcf41f45d7a89b944
 const zig_shared_p384 = "4871b776da225cd800dcda5ab51282b99b057475a0f3de608937323cff4abf1ae22b9ea7b73fb2bb74aaf086914fc13216190a7ca6c35317690f0c5200b659616cdbdfd9a611957c6b93ec53f2ac928a";
 const go_decap_p384 = "4871b776da225cd800dcda5ab51282b99b057475a0f3de608937323cff4abf1ae22b9ea7b73fb2bb74aaf086914fc13216190a7ca6c35317690f0c5200b659616cdbdfd9a611957c6b93ec53f2ac928a";
 
-fn unhex(comptime s: []const u8) [s.len / 2]u8 {
-    var out: [s.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
+const unhex = @import("testkit").hex.literal;
 
 fn check(
     comptime group: u16,

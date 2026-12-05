@@ -33,12 +33,7 @@ const Env = envelope.Envelope128;
 const Kem = hqc.Hqc128;
 const Aead = chachapoly.ChaCha20Poly1305;
 
-fn hexBytes(comptime n: usize, comptime hex: *const [2 * n:0]u8) [n]u8 {
-    @setEvalBranchQuota(100_000);
-    var out: [n]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
+const hexBytes = @import("testkit").hex.bytes;
 
 // ── genuine drand quicknet production vector (via tlock/kat_test.zig) ──
 //

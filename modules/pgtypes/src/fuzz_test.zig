@@ -89,11 +89,7 @@ const Corpus = struct {
         return .{ .arena = arena, .samples = list.items, .passed = passed.items };
     }
 
-    fn unhex(a: std.mem.Allocator, h: []const u8) ![]u8 {
-        const out = try a.alloc(u8, h.len / 2);
-        _ = try std.fmt.hexToBytes(out, h);
-        return out;
-    }
+    const unhex = @import("testkit").hex.alloc;
 };
 
 /// `template` into `buf` with 0-3 octets damaged (half of them within the

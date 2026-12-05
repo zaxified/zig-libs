@@ -38,11 +38,7 @@ const psk_secret_json = @embedFile("data/psk_secret.json");
 
 const testing = std.testing;
 
-fn hexDecode(allocator: std.mem.Allocator, hex: []const u8) ![]u8 {
-    const out = try allocator.alloc(u8, hex.len / 2);
-    _ = try std.fmt.hexToBytes(out, hex);
-    return out;
-}
+const hexDecode = @import("testkit").hex.alloc;
 
 /// A vector field that must be exactly one KDF output wide.
 fn hexSecret(comptime S: type, hex: []const u8) ![S.Nh]u8 {

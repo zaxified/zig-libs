@@ -353,11 +353,7 @@ fn millerRabin(be: []const u8) bool {
     return m.isProbablePrime(prng.random(), 40);
 }
 
-fn fromHex(comptime hex: []const u8) [hex.len / 2]u8 {
-    var out: [hex.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
+const fromHex = @import("testkit").hex.literal;
 
 /// Big-endian bytes of `x` without leading zeros.
 fn stripped(x: u128, buf: *[16]u8) []const u8 {

@@ -116,9 +116,4 @@ pub const rfc8448_s6_client_finished = hx(36, "140000209afe2ba2f63a09d229d8a429e
 /// key of the client's Finished.
 pub const rfc8448_s6_client_handshake_secret = hx(32, "cec7a30c6872070f22a7eeb065768db67c45e29533db879908ce6dc66f5911de");
 
-fn hx(comptime n: usize, comptime hex: []const u8) [n]u8 {
-    @setEvalBranchQuota(1_000_000);
-    var out: [n]u8 = undefined;
-    _ = @import("std").fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
+const hx = @import("testkit").hex.bytes;

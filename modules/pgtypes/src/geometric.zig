@@ -407,11 +407,7 @@ fn hexOf(comptime f: anytype, v: anytype, out: []u8) ![]const u8 {
     return std.fmt.bufPrint(out, "{x}", .{aw.written()});
 }
 
-fn unhex(comptime hex: []const u8) [hex.len / 2]u8 {
-    var out: [hex.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
+const unhex = @import("testkit").hex.literal;
 
 /// text, binary roundtrip of one fixed-size value.
 fn checkFixed(comptime ns: type, v: anytype, text: []const u8, comptime hex: []const u8) !void {

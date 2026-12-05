@@ -56,11 +56,7 @@ const random_json = @embedFile("data/passive-client-random.json");
 
 const testing = std.testing;
 
-fn hexDecode(allocator: std.mem.Allocator, hex: []const u8) ![]u8 {
-    const out = try allocator.alloc(u8, hex.len / 2);
-    _ = try std.fmt.hexToBytes(out, hex);
-    return out;
-}
+const hexDecode = @import("testkit").hex.alloc;
 
 fn hexArray(comptime n: usize, hex: []const u8) ![n]u8 {
     var out: [n]u8 = undefined;

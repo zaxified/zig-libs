@@ -11,14 +11,7 @@
 
 const std = @import("std");
 
-fn h(comptime s: []const u8) [s.len / 2]u8 {
-    comptime {
-        @setEvalBranchQuota(20_000);
-        var out: [s.len / 2]u8 = undefined;
-        _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-        return out;
-    }
-}
+const h = @import("testkit").hex.literal;
 
 // ── shared key-derivation inputs (Appendix A.1.1/A.1.2/A.1.3 headers) ────
 

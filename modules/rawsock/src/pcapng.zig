@@ -345,12 +345,7 @@ const testing = std.testing;
 
 const pcap = @import("pcap.zig");
 
-fn hex(comptime s: []const u8) [s.len / 2]u8 {
-    @setEvalBranchQuota(100000);
-    var out: [s.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
+const hex = @import("testkit").hex.literal;
 
 // Three frames (an ARP request, a 13-byte runt that needs padding, a UDP
 // datagram), as two classic pcap files this module's own `pcap` codec reads

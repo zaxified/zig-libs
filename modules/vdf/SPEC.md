@@ -6,7 +6,7 @@
 
 **Scope:** mvp — chiavdf (class-group Wesolowski, the deployed VDF), poanetwork/vdf (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-11 · mutation 2026-11-17 (125/145, 20 eq) · src 4de89ca9ecd2316e
+**Audit:** review 2026-09-11 · mutation 2026-12-05 (125/145, 20 eq) · src 4fd87722d0431a8c
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget clean for the codec harness; verify at 1/20 and eval at 1/50 of it (10,000 and 4,000 runs, ~200 and ~80 runs/s), VDF_FUZZ) · ct n/a — every input is public and the code is not constant-time by design (see Caveats in root.zig); the squarings run on montint's Montgomery core, covered by montint's own ctgrind rows; vdf has no harness or row of its own
 
@@ -303,6 +303,7 @@ a ceiling; a caller that takes `T` from the wire must impose one itself.
   and the delta runs after it. That run covered every non-test line of `src/vdf.zig` and `src/group.zig`; constants
   (the RSA-2048 hex literal, `prime_bits`, `mr_rounds`, the sieve table, the domain strings), the test-only
   references and the test files are not mutated.
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## What is deliberately not done
 

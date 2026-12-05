@@ -26,11 +26,7 @@ const hs = @import("handshake.zig");
 const transport = @import("transport.zig");
 const rec = @import("testdata/kernel_handshake.zig");
 
-fn hex(comptime s: []const u8) [s.len / 2]u8 {
-    var out: [s.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
+const hex = @import("testkit").hex.literal;
 
 // The capture's fixed side: `handshake.zig`'s KAT constants.
 const si_priv = hex("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");

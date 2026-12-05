@@ -494,11 +494,7 @@ noinline fn bcryptPbkdfUnburned(pass: []const u8, salt: []const u8, rounds: u32,
 
 const testing = std.testing;
 
-fn hexArr(comptime hex: []const u8) [hex.len / 2]u8 {
-    var out: [hex.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
+const hexArr = @import("testkit").hex.literal;
 
 test "blowfish initial state matches the published pi constants" {
     // Corner words as printed in the Blowfish spec's constant listings.

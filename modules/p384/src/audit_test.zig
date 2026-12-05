@@ -14,11 +14,7 @@ const P384 = root.P384;
 const Fe = root.Fe;
 const E = root.EcdsaP384Sha384;
 
-fn hex(comptime n: usize, comptime s: []const u8) [n]u8 {
-    var out: [n]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
+const hex = @import("testkit").hex.bytes;
 
 fn nBytes() [48]u8 {
     var b: [48]u8 = undefined;

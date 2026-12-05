@@ -1938,12 +1938,7 @@ fn parseIpv4(s: []const u8) ?[4]u8 {
 const testing = std.testing;
 const pcap = @import("pcap.zig");
 
-fn hex(comptime s: []const u8) [s.len / 2]u8 {
-    @setEvalBranchQuota(100000);
-    var out: [s.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
+const hex = @import("testkit").hex.literal;
 
 // A 20-frame corpus (a pcap file, generated for this test, frame i stamped
 // at second 1000+i): ARP; IPv4 TCP both directions; UDP with and without IP

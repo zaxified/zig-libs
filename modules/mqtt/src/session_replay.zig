@@ -123,11 +123,7 @@ fn withoutConnackProperties(gpa: std.mem.Allocator, stream: []const u8) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-fn unhex(gpa: std.mem.Allocator, h: []const u8) ![]u8 {
-    const out = try gpa.alloc(u8, h.len / 2);
-    _ = try std.fmt.hexToBytes(out, h);
-    return out;
-}
+const unhex = @import("testkit").hex.alloc;
 
 test "session replay: every scenario reproduces what Mosquitto sent and when it closed" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
