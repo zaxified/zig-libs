@@ -17,6 +17,7 @@
 //! Spec: https://eips.ethereum.org/EIPS/eip-2333 (CC0).
 
 const std = @import("std");
+const hexAlloc = @import("testkit").hex.literal;
 const scalarmod = @import("scalar.zig");
 const bls_sig = @import("bls_sig.zig");
 const burn = @import("burn.zig");
@@ -184,12 +185,6 @@ fn decBytes(comptime dec: []const u8) [32]u8 {
     const v = comptime std.fmt.parseInt(u256, dec, 10) catch unreachable;
     var out: [32]u8 = undefined;
     std.mem.writeInt(u256, &out, v, .big);
-    return out;
-}
-
-fn hexAlloc(comptime hex: []const u8) [hex.len / 2]u8 {
-    var out: [hex.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
     return out;
 }
 

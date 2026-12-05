@@ -6,7 +6,7 @@
 
 **Scope:** core — blst v0.3.17 (surveyed 2026-10-06; raised from mvp 2026-10-06 when all six ciphersuites, batch verification, EIP-2333 and the G1/G2 MSM landed)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-04 (221/233, 12 eq) · src d2b7afaccb3a86ab
+**Audit:** review 2026-09-09 · mutation 2026-12-05 (221/233, 12 eq) · src 18039d9906b44e6b
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BLS12_381_FUZZ; codec at 1/10, sign-verify at 1/200 of it) · ct 2026-10-02 (ctgrind)
 
@@ -901,6 +901,7 @@ supranational/blst as a black box and emits `src/blst_vectors.zig`).
   which neither group has since #E(Fp) and #E'(Fp2) are odd; the two `secureZero`s inside a body that
   `burn.run` already zeroes). The burn-skip mutants die in the ReleaseFast stack probe. New test in
   `msm.zig`: the batch-affine rounds with `min_pairs = 0` (the mutant hung).
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## What is deliberately not done
 

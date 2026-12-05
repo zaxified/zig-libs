@@ -45,6 +45,7 @@
 //! -> Bytes32` is SHA256 — see `NOTICE`).
 
 const std = @import("std");
+const hexBytesN = @import("testkit").hex.bytes;
 const g1 = @import("g1.zig");
 const g2 = @import("g2.zig");
 const scalar = @import("scalar.zig");
@@ -1332,12 +1333,6 @@ fn loadTestBlobConstant2() Blob {
     var blob: Blob = undefined;
     _ = std.fmt.hexToBytes(&blob, test_blob_constant_2_hex) catch unreachable;
     return blob;
-}
-
-fn hexBytesN(comptime n: usize, hex: []const u8) [n]u8 {
-    var out: [n]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
 }
 
 // commitment = a572cbea... — ALSO g1.zig's own independently-sourced

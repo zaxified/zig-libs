@@ -24,6 +24,7 @@
 //! The tag check is `std.crypto.timing_safe.eql`.
 
 const std = @import("std");
+const hex = @import("testkit").hex.literal;
 const crypto = std.crypto;
 const mem = std.mem;
 const aes192 = @import("aes192");
@@ -219,12 +220,6 @@ test {
 }
 
 const testing = std.testing;
-
-fn hex(comptime s: []const u8) [s.len / 2]u8 {
-    var out: [s.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
 
 test "NIST SP 800-38C Appendix C Example 3: 12-byte nonce, 8-byte tag" {
     const key = hex("404142434445464748494a4b4c4d4e4f");

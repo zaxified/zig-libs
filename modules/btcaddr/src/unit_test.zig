@@ -9,11 +9,7 @@ const btcaddr = @import("root.zig");
 const bech32 = @import("bech32");
 
 fn hex(comptime s: []const u8) *const [s.len / 2]u8 {
-    const out = comptime blk: {
-        var o: [s.len / 2]u8 = undefined;
-        _ = std.fmt.hexToBytes(&o, s) catch unreachable;
-        break :blk o;
-    };
+    const out = comptime @import("testkit").hex.literal(s);
     return &out;
 }
 

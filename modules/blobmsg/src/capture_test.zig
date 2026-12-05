@@ -16,6 +16,7 @@
 //!    which has no ubusd.
 
 const std = @import("std");
+const unhex = @import("testkit").hex.alloc;
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const testing = std.testing;
@@ -28,13 +29,6 @@ const cap = @import("testdata/ubusd_capture.zig");
 fn find(name: []const u8) *const cap.Capture {
     for (&cap.captures) |*c| if (std.mem.eql(u8, c.name, name)) return c;
     std.debug.panic("capture {s} missing from testdata/ubusd_capture.zig", .{name});
-}
-
-fn unhex(gpa: std.mem.Allocator, hex: []const u8) ![]u8 {
-    const out = try gpa.alloc(u8, hex.len / 2);
-    errdefer gpa.free(out);
-    _ = try std.fmt.hexToBytes(out, hex);
-    return out;
 }
 
 /// The connection of the capture that carries the CLI's HELLO (the provider's

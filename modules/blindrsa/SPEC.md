@@ -6,7 +6,7 @@
 
 **Scope:** parity — RFC 9474 (RSABSSA, all four variants) as implemented by jedisct1's blind-rsa-signatures and CIRCL `blindrsa` (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-16 · mutation 2026-12-04 (95/114, 19 eq) · src b20cbbb6089d3c64
+**Audit:** review 2026-09-16 · mutation 2026-12-05 (95/114, 19 eq) · src 059fe914b0cceb7b
 
 **Hardening:** fuzz 2026-10-07 (20,000 runs clean, BLINDRSA_FUZZ, forgery check) · ct 2026-11-13 (ctgrind: blind 3, sign 4 in-file contexts, all accept/reject verdicts) · panic 2026-11-13 (sweep of every pub entry point: `blindSign` with a `pk` that is not `sk`'s public half is `SigningFailure` in every build mode, no longer a debug assert; `blind`'s sampling of `r` makes at most 128 draws and then reports `InvalidBlindingFactor`, so a generator that only yields zeros no longer hangs it; the rsa-side blinding redraw in `blindSign` is bounded too: `rsa` reports `EntropyFailure` after 128 draws)
 
@@ -326,6 +326,7 @@ zeros cannot hang `blind`. `blindSign`'s §7.2 blinding factor is drawn by
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
 - **Delta audit 2026-12-04 (src since the 2026-11-20 tree, base e76396857: `blindCore` and the new `blindSignBody` made `noinline` so the entry points' burns reach their frames; `blindSign` delegates):** own review: `blindSignBody` is the old body moved down one frame, unchanged; the delegation passes the same five arguments. 6 mutants: the two entry-point burns dropped, `blindSign`'s message argument swapped, `blind`'s salt cut to zero length, and `noinline` removed from each body; 5 killed (the message and salt mutants by the sign and blind tests, `blind`'s burn by the ReleaseFast residue probe, the two `noinline` removals statically by `check-secret-api`'s `burnframe` rule, since the compiler keeps both calls out of line either way in the pinned toolchain: `blindCore` has two callers), 1 unobservable: `blindSign`'s burn. Its frames hold the public blinded message and signature only; `p`, `q` and the blinding factor are wiped inside `rsa`/`montint` (the needles stay clean without the burn), so the probe has nothing to see; it would need a secret-bearing local in `blindSignBody`.
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Performance
 

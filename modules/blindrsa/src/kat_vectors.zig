@@ -32,15 +32,7 @@
 //! the same key and blinding factor).
 
 const std = @import("std");
-
-fn hexLit(comptime hex: []const u8) [hex.len / 2]u8 {
-    comptime {
-        @setEvalBranchQuota(200_000);
-        var out: [hex.len / 2]u8 = undefined;
-        _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-        return out;
-    }
-}
+const hexLit = @import("testkit").hex.literal;
 
 // Shared 4096-bit RSA key -- RFC 9474 Appendix A.1/A.2/A.3/A.4 all use this
 // SAME key (all four are wired; A.2/A.3 in `kat_test.zig`'s B14 block).

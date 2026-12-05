@@ -15,15 +15,10 @@
 //!   this codec refuses (listed below).
 
 const std = @import("std");
+const unhex = @import("testkit").hex.alloc;
 const testing = std.testing;
 const codec = @import("codec.zig");
 const rec = @import("testdata/libubox_oracle.zig");
-
-fn unhex(a: std.mem.Allocator, h: []const u8) ![]u8 {
-    const out = try a.alloc(u8, h.len / 2);
-    _ = try std.fmt.hexToBytes(out, h);
-    return out;
-}
 
 /// Structural JSON equality; numbers compare by value (int 2 == float 2.0).
 fn same(x: std.json.Value, y: std.json.Value) bool {
