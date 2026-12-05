@@ -63,6 +63,7 @@
 //! jurisdictions, different infrastructure), this protocol gives you nothing.
 
 const std = @import("std");
+const lew = @import("lew.zig");
 const fss = @import("fss");
 const db_mod = @import("db.zig");
 const burn = @import("burn.zig");
@@ -406,7 +407,7 @@ pub fn PirWith(comptime Prg: type, comptime domain_bits: usize, comptime word_by
                 return error.AnswerLengthMismatch;
             if (buf.len != need) return error.AnswerLengthMismatch;
             for (words, 0..) |w, j| {
-                std.mem.writeInt(Word, buf[j * word_bytes ..][0..word_bytes], w, .little);
+                lew.writeLe(Word, buf[j * word_bytes ..][0..word_bytes], w);
             }
         }
 
@@ -419,7 +420,7 @@ pub fn PirWith(comptime Prg: type, comptime domain_bits: usize, comptime word_by
                 return error.AnswerLengthMismatch;
             if (buf.len != need) return error.AnswerLengthMismatch;
             for (out, 0..) |*w, j| {
-                w.* = std.mem.readInt(Word, buf[j * word_bytes ..][0..word_bytes], .little);
+                w.* = lew.readLe(Word, buf[j * word_bytes ..][0..word_bytes]);
             }
         }
 
@@ -448,8 +449,8 @@ pub fn PirWith(comptime Prg: type, comptime domain_bits: usize, comptime word_by
             if (a0.len != need or a1.len != need) return error.AnswerLengthMismatch;
             var j: usize = 0;
             while (j < n_words) : (j += 1) {
-                const w0 = std.mem.readInt(Word, a0[j * word_bytes ..][0..word_bytes], .little);
-                const w1 = std.mem.readInt(Word, a1[j * word_bytes ..][0..word_bytes], .little);
+                const w0 = lew.readLe(Word, a0[j * word_bytes ..][0..word_bytes]);
+                const w1 = lew.readLe(Word, a1[j * word_bytes ..][0..word_bytes]);
                 writeWord(record_out, j, w0 +% w1);
             }
         }
@@ -784,14 +785,14 @@ pub fn PirWith(comptime Prg: type, comptime domain_bits: usize, comptime word_by
                 const n = @min(word_bytes, record.len - start);
                 @memcpy(buf[0..n], record[start..][0..n]);
             }
-            return std.mem.readInt(Word, &buf, .little);
+            return lew.readLe(Word, &buf);
         }
 
         /// Write word `j` back into `out`, dropping the zero padding of the
         /// final partial word.
         fn writeWord(out: []u8, j: usize, w: Word) void {
             var buf: [word_bytes]u8 = undefined;
-            std.mem.writeInt(Word, &buf, w, .little);
+            lew.writeLe(Word, &buf, w);
             const start = j * word_bytes;
             const n = @min(word_bytes, out.len - start);
             @memcpy(out[start..][0..n], buf[0..n]);

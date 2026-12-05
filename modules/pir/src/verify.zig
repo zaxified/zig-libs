@@ -76,6 +76,7 @@
 //!   meaningful advantage (unlike hash-in-the-record designs; see SPEC).
 
 const std = @import("std");
+const lew = @import("lew.zig");
 const fss = @import("fss");
 const db_mod = @import("db.zig");
 const burn = @import("burn.zig");
@@ -409,7 +410,7 @@ pub fn VerifiedWith(
                 return error.AnswerLengthMismatch;
             if (buf.len != need) return error.AnswerLengthMismatch;
             for (words, 0..) |w, j| {
-                std.mem.writeInt(TagWord, buf[j * tag_word_len ..][0..tag_word_len], w, .little);
+                lew.writeLe(TagWord, buf[j * tag_word_len ..][0..tag_word_len], w);
             }
         }
 
@@ -421,7 +422,7 @@ pub fn VerifiedWith(
                 return error.AnswerLengthMismatch;
             if (buf.len != need) return error.AnswerLengthMismatch;
             for (out, 0..) |*w, j| {
-                w.* = std.mem.readInt(TagWord, buf[j * tag_word_len ..][0..tag_word_len], .little);
+                w.* = lew.readLe(TagWord, buf[j * tag_word_len ..][0..tag_word_len]);
             }
         }
 
@@ -517,14 +518,14 @@ pub fn VerifiedWith(
             var diff: TagWord = 0;
             var j: usize = 0;
             while (j < per) : (j += 1) {
-                const w0 = std.mem.readInt(Word, v0[j * word_bytes ..][0..word_bytes], .little);
-                const w1 = std.mem.readInt(Word, v1[j * word_bytes ..][0..word_bytes], .little);
-                const g0 = std.mem.readInt(TagWord, t0[j * tag_word_len ..][0..tag_word_len], .little);
-                const g1 = std.mem.readInt(TagWord, t1[j * tag_word_len ..][0..tag_word_len], .little);
+                const w0 = lew.readLe(Word, v0[j * word_bytes ..][0..word_bytes]);
+                const w1 = lew.readLe(Word, v1[j * word_bytes ..][0..word_bytes]);
+                const g0 = lew.readLe(TagWord, t0[j * tag_word_len ..][0..tag_word_len]);
+                const g1 = lew.readLe(TagWord, t1[j * tag_word_len ..][0..tag_word_len]);
                 diff |= (g0 +% g1) ^ (secret.m *% @as(TagWord, w0 +% w1));
             }
-            const p0 = std.mem.readInt(TagWord, t0[per * tag_word_len ..][0..tag_word_len], .little);
-            const p1 = std.mem.readInt(TagWord, t1[per * tag_word_len ..][0..tag_word_len], .little);
+            const p0 = lew.readLe(TagWord, t0[per * tag_word_len ..][0..tag_word_len]);
+            const p1 = lew.readLe(TagWord, t1[per * tag_word_len ..][0..tag_word_len]);
             diff |= (p0 +% p1) ^ secret.m;
             if (diff != 0) return error.AnswerRejected;
 

@@ -762,7 +762,17 @@ Without them the STAT test would prove nothing about its own sensitivity.
 
 ## Backlog / deferred
 
-- **Zig 0.17: a wide `@bitCast` on a possibly hot path** — 0.17 lowers a `@bitCast` between `[N]u8` (N > 8) and a wider-element type (here: `u128/u256`) to a per-byte loop (~8x the instructions; codeberg ziglang/zig #36256): `wordAt`, `writeWord`, `reconstructFromBytes*`, `queryBody` (per database word). Measure first (cycles + instructions 0.16 vs 0.17, or the cast's share in a profile); fix only if it shows: load/store through `*align(1) uN` + `std.mem.nativeToBig`/`bigToNative` (identical bytes, 8 instructions).
+- *(none open)*
+
+### Performance note: wide word loads/stores (2026-12-05, shield, ReleaseFast)
+
+`wordAt`, `writeWord`, `answerToBytes`/`answerFromBytes`, `reconstruct*` and the `Verified` layer's word/tag loops go
+through `src/lew.zig` (`*align(1)` load/store + `littleToNative`; same bytes) instead of `std.mem.readInt`/`writeInt`,
+which Zig 0.17 lowers per byte above 64 bits (ziglang/zig #36256). `answer` over 2^14 records of 64 bytes, interleaved
+ABAB, 6 rounds, pinned core, ns/record (median [min-max]), old / `fss` change only / both:
+`word_bytes=16` 87.7 [87.2-90.3] / 67.9 [66.7-79.0] / 44.5 [44.1-45.3]; `word_bytes=32` 113.2 [111.8-113.7] /
+79.7 [78.1-81.1] / 49.1 [48.6-50.0]; `word_bytes=4` 80.2 [78.6-80.9] / 77.3 [76.4-79.4] / 77.4 [75.3-77.6] (u32 never
+had the problem).
 
 ## Anchoring — no external vector exists, and why
 
