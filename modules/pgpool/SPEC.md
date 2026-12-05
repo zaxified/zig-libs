@@ -240,20 +240,4 @@ release, contended loans and a query through the pool (*Performance*); not claim
 
 ## Backlog / deferred
 
-- ~~The fastest in the field (P1)~~: done 2026-12-03 — deadpool-postgres and bb8-postgres in
-  `tools/rust_bench` (crates fetched, build scripts and proc-macros read before the first build,
-  `--offline --locked`), HikariCP left out (a JVM).
-- Independent review 2026-12-03 (Sonnet, read-only) found two HIGH defects before the first
-  commit left the branch, both fixed with tests: `deinit` could free the pool while the last
-  release still held its lock (it now takes the lock once after `drained`), and a grant settled
-  after `close` with a cancellation put a connection into the closed pool's idle list (leak,
-  `deinit` hang). Also fixed: a canceled ping read as a dead connection, a stale granted
-  connection lost its queue place, and `maintain` backed off on `PoolClosed`.
-- Second independent review 2026-12-03 (Sonnet, read-only), of the panic-sweep and parity
-  commit, fixed with tests: `deinit` could free the pool under a `maintain`/`run`/`warm` in
-  progress (they now register with the pool); a connect in progress at `reset` came back as
-  current; a release after `close` still ran the rollback; a stale granted connection after
-  `close` connected anew for a closed pool; a canceled grant made before a `reset` was parked
-  idle; a canceled connect in `maintain` started the backoff; a keepalive ping moved the
-  connection to the wrong end of the idle list.
 - A per-acquire hook for borrowers' metadata.

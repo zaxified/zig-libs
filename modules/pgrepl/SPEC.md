@@ -179,11 +179,6 @@ See *What this module is, and what it is not*.
 
 ## Backlog / deferred
 
-- Parity 2026-12-03: TIMELINE_HISTORY, BASE_BACKUP, UPLOAD_MANIFEST, `typed`, the slot
-  creation's timeout and `pg.conn.CopyBoth.poll` (the bounded wait between status updates; the
-  call's `timeout` bounds a whole COPY instead). Unit tests over the in-memory server; fuzz
-  harness `pgrepl-commands` (history files and backup stream messages, 8 jobs × 10M runs, 18 s,
-  clean); live as in *Anchoring*. The `Lsn` text follows PostgreSQL 18+'s padded form.
 - Mutation delta 2026-12-03 (the parity work: `HistoryIterator`, `timelineHistory`,
   `uploadManifest`, `backupText`, `Backup`, `baseBackup`, `parseBackupMessage`, the reply
   readers, `typed`, `Lsn.format`; 63 mutants): 62 killed (2 of them hangs), 1 unobservable —
@@ -192,22 +187,5 @@ See *What this module is, and what it is not*.
   The first run left four alive in the reply readers (a tablespace or start result set of
   another shape refused only because the reply ended right after it): the shape tests now put
   each wrong part inside an otherwise whole reply.
-- Mutation 2026-12-03 (whole module, 259 mutants over `lsn`, `stream`, `pgoutput`, `commands`):
-  the first run left 134 alive, mostly in `commands.zig`'s result readers, which only the live
-  oracle exercised. `commands_test.zig` now drives every command through an in-memory server
-  over `pg.Config.dial` (the text sent, each result column, results of another shape, server
-  errors, START_REPLICATION and one CopyData per status), and the decoder's tests assert every
-  field. 245 killed, 14 equivalent (a dropped write on a full fixed writer whose next write
-  fails the same way; checks repeated by `ident` or `Reader.take`), no finding. Not mutated:
-  the command buffers' overflow paths (1 KiB / 256 B always hold the longest text).
 - `RelationCache` grows with every distinct relation OID the server describes (bounded by the
   publication in practice).
-- Review 2026-12-03 (Sonnet, independent): no high findings. Fixed the same day:
-  `Truncate.relation(i)` out of range panicked (now `?u32`); flag bytes were refused on bits the
-  format does not define (now ignored, as the server's subscriber does); no way to reuse a
-  decoder after a stream ended inside Stream Start/Stop (`Decoder.reset`); `proto_version`
-  defaulted to 4, which servers before 16 refuse (now the lowest the options need); names longer
-  than 63 bytes went to the server, which cuts them; option names were not lowered; the README
-  example only advanced the slot on commits (an idle publication held WAL); SPEC said 25 bytes for
-  Stream Abort's v4 tail (24). Documented: `RelationCache.get` is valid until the next `put`,
-  `Options.list`'s result points into its `List`.

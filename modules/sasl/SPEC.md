@@ -199,30 +199,4 @@ See *What this module is, and what it is not*.
 
 ## Backlog / deferred
 
-- Mutation 2026-12-03: the main list (509 mutants: 410 killed by the existing tests, 77 by tests the
-  audit added, 22 equivalent) is on the card; the 26 wipe and burn sites need a ReleaseFast
-  schemata build read by `stackprobe_test.zig` (`scripts/mutation/README.md` §5) and are not run
-  yet. The audit's one finding (a second `p=` in client-final taken as an extension) is fixed.
-- Mutation delta 2026-12-03, the 26 wipe and burn sites (ReleaseFast schemata, the switch inside
-  the callee): 10/26, 16 eq, 0 open. The three skipped burns die at the stack probe; five key
-  wipes inside the burned frames are masked by the burn (they matter only without it, and then
-  the burn's own mutants die); `serverFinal`'s and `deinit`'s credential wipes back each other
-  up (both off dies); four wipes clear values that go on the wire (the proof, the server
-  signature). The first run left 13 alive; the probe gained `fake` (needles: the server's
-  secret and the HMAC's outer pad), `parse` refused after a key was decoded, and the client's
-  ClientSignature as a needle, and `saslprep.zig` a test whose allocator looks for the
-  password in every block freed. That test found a real one in ReleaseFast: `unitext`'s
-  normalization freed an intermediate copy of the password unwiped (Debug and ReleaseSafe
-  poison freed blocks, so they hid it). SASLprep now hands unitext a `wipealloc.WipingAllocator`.
-- Review 2026-12-03 (Sonnet, independent): two medium findings fixed the same day — the
-  server's StoredKey/ServerKey HMACs ran outside the burn with their contexts left on the
-  stack (now under `burn.run`, contexts wiped), and `offered_plus` without binding data
-  turned the downgrade check off (now refused by `Server.init`); the low ones fixed
-  (duplicate `host`/`port` in OAUTHBEARER refused, DSA-with-SHA-2 for tls-server-end-point,
-  `parse` wipes on every path, the docs) or kept: `oauthbearer.parseErrorResult` has no
-  length cap of its own (its allocations are bounded by the input; a protocol caps the
-  message, as `pg` does).
-- The new stack probe found one more: `Server.serverFirst` copied the credentials through a
-  stack temporary (a struct assignment from a pointer that may alias), leaving both keys
-  on the dead stack under SHA-512; fixed with an in-place copy.
 - Consumers: `imap` (AUTHENTICATE), `ldap` (SASL bind), `mqtt` 5 enhanced authentication.

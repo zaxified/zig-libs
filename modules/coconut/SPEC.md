@@ -339,8 +339,10 @@ them. Do not use either outside a test.
 - **Multi-authority / cross-credential optimizations, a SHAKE ciphersuite, aggregated-attribute batching**: neither
   the Coconut paper nor the reference implementation (asonnino/coconut) defines them as an interface, and no in-repo
   consumer asks; they would be this module's own constructions.
+- **Burn constants with slack:** keygen/sign/prove burn 52/32/60 KiB, 2-3x what the probe needs; kept as they are on purpose (decided 2026-12-05: the slack is a deliberate safety margin).
 
 ## Backlog / deferred
 
-- **Burn constants with slack.** keygen/sign/prove burn 52/32/60 KiB, 2-3x what the probe needs; left as they are.
+- None open.
+
 

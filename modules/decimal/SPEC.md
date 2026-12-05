@@ -194,16 +194,10 @@ in constant time instead of attempting an astronomical allocation. Round-trippin
 - **A scale carried in `Decimal`:** the fixed `DECIMAL(38,12)` shape is the point of the type; variable scale is `BigDecimal`. The survey's other not-doing items: serde, an allocation helper and parse extras (grouping/locale: the caller strips separators); serde stays optional if a consumer asks.
 - **The IBM General Decimal Arithmetic test cases:** they carry "Copyright (c) IBM ... All rights reserved" with no licence grant, so they are not used; our own generated vectors (expected values from Python `decimal`) replace them. The IBM *specification* stays a design reference only.
 - **`remainder` raising `Division_impossible`:** see the GDA divergence in the BigDecimal section.
+- **Defensive checks that are dead by invariant:** the 2026-11-27 mutation run found them; `BigDecimal.power`'s `shift >= 0` branch was removed (2026-11-28), the others are kept on purpose and argued equivalent (`pow10_256`'s `e >= 61` fallback loop, `power`'s `abs_y == 0` guard, `exactPowerCandidate`'s `have < prec` branch, `decideInterval`'s exp10 check, `scaleToFixed`'s align-shift checks, sqrt's three i32 range checks, `expFixed`'s `dg > wt + 10`), because their deadness rests on invariants that other functions keep and, without them, a broken invariant would become an out-of-bounds index or an `@intCast` UB in ReleaseFast instead of a correct fallback or an error.
 
 ## Backlog / deferred
 
-- **Dead code found by the 2026-11-27 mutation run.** Removed 2026-11-28: `BigDecimal.power`'s `shift >= 0` branch
-  (provably dead from the function's own lines). Kept on purpose, each argued equivalent: `pow10_256`'s `e >= 61`
-  fallback loop, `power`'s `abs_y == 0` guard, `exactPowerCandidate`'s `have < prec` branch, and the checks repeated
-  by others (`decideInterval`'s exp10 check, `scaleToFixed`'s align-shift checks, sqrt's three i32 range checks,
-  `expFixed`'s `dg > wt + 10`). Their deadness rests on invariants that OTHER functions keep (every caller's
-  exponent bound, y != 0 on that path, the digit count of the Ziv midpoint). Without them a broken invariant would
-  become an out-of-bounds index or an `@intCast` UB in ReleaseFast instead of a correct fallback or an error.
 
 - *BOUNCED (quiet-host):* **`normalize` division is schoolbook:** 50,000 zeros take 15 ms in Debug and 4x zeros costs about 11x; a divide-and-conquer or Hensel exact division would make it linear. It is a timing claim (the A/B needs a quiet machine) and needs a sub-quadratic division that `std.math.big.int` does not have.
 

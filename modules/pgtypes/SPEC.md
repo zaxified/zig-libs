@@ -502,20 +502,3 @@ The P3 plan, in order (each step closes with the live oracle at 0 differences):
 
 - Text of the time types in `IntervalStyle` iso_8601/sql_standard and the other DateStyles (a
   consumer that sets them reads binary instead); deferred until someone needs it.
-- ~~No-panic sweep, class 2~~ — done 2026-12-02 (P3.h4): `encodeBinary`/`formatText` of a
-  hand-built value breaking decode's guarantees is a checked panic (Limits), `bind` of an integer
-  wider than 128 bits goes as numeric (the digit buffer was 48 bytes), `time.toUnixMicros` is
-  null past i64. Inventory by an independent read-only reviewer.
-- **Survey 2026-12-02, missing and it matters** (ranked; P3.h works through them):
-  1. ~~A caller-registered codec~~ — done 2026-12-02 (P3.h3) as caller codecs on a Zig type
-     (`pgDecode`/`pgEncode`, `pg_oid`, `pg_binary`, `resultFormatsFor`) rather than callbacks in
-     the `Registry`: the typed mapping is where a caller's type meets a column, and a comptime
-     declaration needs no vtable or opaque `Value` payload.
-  2. ~~hstore and ltree~~ — done 2026-12-02 (P3.h2, `extension.zig`, with lquery, ltxtquery, cube
-     and citext; named built-ins resolved through `Registry.load`).
-  3. ~~tsvector and tsquery binary codecs~~ — done 2026-12-02 (P3.h1, `textsearch.zig`).
-- **g** gates: fuzz (decoders, the receive differential), panic sweep, whole-module mutation, scope
-  survey (pgx pgtype, rust-postgres postgres-types, psycopg 3, Npgsql).
-- ~~The fastest in the field (P1)~~: done 2026-12-03 — postgres-types in `tools/rust_bench`
-  (crates fetched, build scripts and proc-macros read before the first build, `--offline
-  --locked`), compared at its own level (the `value_*` rows).

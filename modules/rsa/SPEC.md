@@ -370,6 +370,7 @@ What the figures depend on:
   keys are read and written (Go's PKCS#8 parser takes the same line).
 - **JWK and OpenSSH public-key text** belong to `jwt`/`jwe`/`acme` and `ssh`.
 - **scrypt in PBES2** (owner: not now) — `std.crypto.pwhash.scrypt.kdf` needs an allocator and this module allocates nothing; OpenSSL writes scrypt only on `-scrypt`.
+- **Raising the 1024-bit floor** (decided 2026-12-04, owner): the floor stays, because no consumer gets a backward-incompatible ban of weak parameters and the field still accepts 1024 (Go `crypto/rsa` refuses only under 1024, OpenSSL security level 2 refuses under 2048 in TLS only, NIST SP 800-131A rev. 3 draft keeps 1024 verification as legacy use); `generate` takes the size from the caller, so there is no default to move, and the APIs that pick a size raise their own defaults (`acme` `cert_rsa_bits` 3072, `opcua` `generateSelfSigned` 3072).
 
 ## Build options
 
@@ -394,7 +395,8 @@ Consumer build options (CONVENTIONS §4.2), first in zig-libs (2026-10-17):
 
 ## Backlog / deferred
 
-- *DECIDED 2026-12-04 (owner):* **the 1024-bit floor stays; key-size defaults raised where an API picks one.** Re-opened after Let's Encrypt (2026-12-03: new RSA certificate keys 3072 bits) and OpenSSH (2026-12-03: RSA last in the signature preference). Owner: no backward-incompatible ban of weak parameters for consumers — a caller who wants a 1025-bit key may have one. Field at the decision: Go `crypto/rsa` through 1.28 still refuses only under 1024 (`rsa1024min`, no 2048 setting); OpenSSL 3.2+ security level 2 refuses RSA under 2048 in TLS only; NIST SP 800-131A rev. 3 (still a draft) disallows *generating* signature keys under 2048 and keeps 1024 verification as legacy use; no 1024-bit modulus has been factored in public. This module's `generate` takes the size from the caller, so it has no default to move. APIs elsewhere that pick a size: `acme` `cert_rsa_bits` 3072 and `cert_key_alg` P-384 (2026-12-04), `opcua` `generateSelfSigned` 3072 (2026-12-04); the examples' comments recommend 3072.
+- None open.
+
 
 ## Anchoring
 

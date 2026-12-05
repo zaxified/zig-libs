@@ -1665,6 +1665,7 @@ pglogrepl and Npgsql's replication API) — and query-level tracing (`trace.Even
     `PQencryptPassword`.
   - `sslcompression` is accepted and ignored, as libpq does.
   - MD5 authentication is deprecated too, but servers still use it, so it stays.
+- **An unexpected message is `ProtocolViolation`** where libpq makes an error result of it: a broken stream should not look like a server error (kept as it is, decided).
 
 ## Open
 
@@ -1692,19 +1693,6 @@ is gone from here.
 
 **Left from earlier phases:**
 
-- Results: a value larger than memory read as it arrives — moved to "What is deliberately not
-  done" (2026-12-03). (libpq's single-row and chunked modes: done 2026-12-02, P2.8.)
-- Tracing: query-level events and connect attempts: done 2026-12-03 (`trace.Event.query_*`,
-  `connect_*`).
-- The error cursor over the multibyte encodings other than UTF-8: done 2026-12-03 (lengths and
-  columns by the first bytes; the `dsplen` lines of the encodings differential and the live
-  error texts in twelve client encodings).
-- Connection string: done 2026-12-02 (P2.8) — `client_encoding=auto` for every codeset with
-  an encoding, LDAP service entries, `dbname` expansion (`Config.fromParams`).
-- TLS: done 2026-12-02 (P2.8) — SCRAM-SHA-256-PLUS with an RSASSA-PSS server certificate,
-  OpenSSL's legacy encrypted keys (AES-CBC, DES-EDE3-CBC).
 - Tooling: a dry run of `tools/libpq-bump.sh` on the first minor release (REL_19_1); the sync
   ledger as a gate in the CI interop lane; an index of libpq's historical CVEs against the
   regression tests that cover them (the tests exist, the index does not).
-- Kept as it is: an unexpected message is `ProtocolViolation` here where libpq makes an error
-  result of it (a broken stream should not look like a server error).
