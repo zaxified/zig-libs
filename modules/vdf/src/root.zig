@@ -159,6 +159,9 @@ pub const PrimeFe = vdf_mod.PrimeFe;
 
 /// REAL — the sequential delay itself.
 pub const eval = vdf_mod.eval;
+/// Width-generic instance: `Vdf(bits)` carries `eval`/`Proof`/`prove`/`verify` for a `bits`-bit
+/// modulus (multiple of 64, 128..4096); the plain names above are `Vdf(2048)`.
+pub const Vdf = vdf_mod.Vdf;
 /// REAL — the Fiat-Shamir challenge-prime derivation.
 pub const hashToPrime = vdf_mod.hashToPrime;
 /// REAL — the mechanical half of `verify`'s soundness check.
@@ -191,6 +194,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = kat_test;
     _ = @import("fuzz_test.zig");
+    _ = @import("sized_test.zig");
 }
 
 test "meta.model_after names Wesolowski" {

@@ -327,12 +327,6 @@ The class-group variant and Pietrzak's proof are the two biggest gaps against th
 competition; both are refused above under *What is deliberately not done* with a
 reason, so they are not repeated here as backlog. What is open:
 
-- **Moduli other than 2048 bits.** `group.modulus_bits = 2048`
-  is a constant; a caller with a 3072- or 4096-bit `N` (a ceremony-generated modulus,
-  or a policy floor above 2048) cannot use `eval`/`prove`/`verify`. Moderate: make
-  the width a comptime parameter through `group.zig`, `vdf.zig` and the montint
-  instantiation, KATs per size from the OpenSSL oracle in `tools/`. Pure Zig,
-  fits CONVENTIONS §2.
 - **Squaring throughput against chiavdf's assembly pipeline.** The delay is defined by the sequential squaring
   rate; a user calibrating `T` against chiavdf needs the ratio, which is not measured (the ratio against OpenSSL's
   `BN_mod_exp` was measured once, see *`T` calibration and trust*; the timing tool was not kept, see

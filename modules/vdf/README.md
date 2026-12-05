@@ -146,6 +146,6 @@ judgment calls `prove` and `verify` hinge on.
 
 ## Not provided
 
-No class-group variant (the construction without a trusted setup), no Pietrzak proof and no trusted-setup ceremony; moduli other than 2048 bits are not supported yet. SPEC's *What is deliberately not done* gives the reasons and *Backlog / deferred* what is open.
+No class-group variant (the construction without a trusted setup), no Pietrzak proof and no trusted-setup ceremony; moduli other than 2048 bits go through `Vdf(bits)` / `group.Group(bits)` (comptime width, multiple of 64, 128..4096; the plain names are the 2048-bit instance). SPEC's *What is deliberately not done* gives the reasons and *Backlog / deferred* what is open.
 
 Provenance: see [NOTICE](NOTICE).
