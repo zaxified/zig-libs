@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-05** — **NO CONSUMER-VISIBLE CHANGE:** the ML-DSA burn sizes are measured in this module (`src/stackprobe4_test.zig`, ReleaseFast, 3 MiB window: `publicKey`, `csrDer`, `generateMlDsaKeyPair`, `mlDsaPrivateKeyFromPem`, `Manager.checkPair` over ML-DSA-44/65/87; no seed needle, no residue below the burns), and the ML-DSA-44 CSR is pinned byte-exact in `src/testdata/mldsa44_csr.zig` after `openssl req -verify` (3.5.5) accepted it. Tests and a comment only.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the test-only wipe-spy allocator in acme's tests is `testkit.WipeSpy` (duplicate-code pass #23).
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the test-only DER TLV builder(s) in acme's tests are `testkit.der` (duplicate-code pass #3); fixtures that wrote a non-minimal `0x82` length below 256 now get the minimal form.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the `notBefore` / `notAfter` order timestamps are written by `datefmt.bufRfc3339` instead of a private formatter (duplicate-code pass); same `YYYY-MM-DDThh:mm:ssZ` text, same clamp at 9999-12-31T23:59:59Z.

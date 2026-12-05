@@ -57,8 +57,8 @@ pub const sign_burn = 32 * 1024;
 /// and the secret vectors in the body's frame. Sizes copied from `jwt`'s
 /// `mldsa_key_burn` (itself measured by `tlsserver`'s stack probe for the same
 /// std calls, 2026-10-21). Per parameter set, because a burn deeper than the
-/// body is stack the caller may not have. Not re-measured in this module: see
-/// SPEC § ML-DSA certificate keys.
+/// body is stack the caller may not have. Probed in this module since 2026-12-05
+/// (`stackprobe4_test.zig`): no residue below them. See SPEC § ML-DSA certificate keys.
 pub const mldsa_key_burn = .{ .ml_dsa_44 = 448 * 1024, .ml_dsa_65 = 704 * 1024, .ml_dsa_87 = 1280 * 1024 };
 
 /// ML-DSA signing from a seed (`x509.csrDer`): the key expansion above and then

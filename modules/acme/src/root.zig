@@ -144,6 +144,7 @@ test {
     _ = @import("stackprobe_test.zig");
     _ = @import("stackprobe2_test.zig");
     _ = @import("stackprobe3_test.zig");
+    _ = @import("stackprobe4_test.zig");
     _ = @import("wave2_test.zig");
     _ = @import("wipe_test.zig");
 }

@@ -380,3 +380,20 @@ test "checkPair: a leaf whose SPKI names another OID, or carries parameters, is 
         try testing.expectError(error.KeyMismatch, Manager.checkPair(gpa, &.{"a.example"}, bad_pem, key_pem, t, &.{ca.ca_der}));
     }
 }
+
+test "ML-DSA-44 CSR: byte-exact golden, which `openssl req -verify` (3.5.5) accepted" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var kp: x509.MlDsaKeyPair = .{ .set = .ml_dsa_44, .seed = @splat(0x21) };
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+    const csr = try x509.csrDer(gpa, &kp, &.{"a.example"});
+    defer gpa.free(csr);
+    const pem = try x509.pemEncode(gpa, "CERTIFICATE REQUEST", csr);
+    defer gpa.free(pem);
+    try testing.expectEqualStrings(@import("testdata/mldsa44_csr.zig").pem, pem);
+    // And the module's own reader takes the golden back, signature included.
+    var parsed = try x509.parseCsrAnyKey(gpa, csr);
+    defer parsed.deinit();
+    try testing.expectEqual(x509.MlDsa.ml_dsa_44, parsed.key.ml_dsa.set);
+    try testing.expectEqual(@as(usize, 1), parsed.sans.len);
+}

@@ -182,11 +182,15 @@ the ACCOUNT key and stays ES256/ES384/ES512/RS256 (ML-DSA is no JWS algorithm of
   (parameters absent) and the public key the seed derives.
 - **Limits.** `revokeWithCertKey` does not take an ML-DSA key (a JWS under ML-DSA is not implemented): revoke with
   the account key. Burn sizes are `jwt`'s (`mldsa_key_burn`, measured by `tlsserver`'s probe) plus the signer's, summed;
-  this module's `stackprobe_test.zig` has no ML-DSA case yet (its 256 KiB window is smaller than the burns).
+  measured here since 2026-12-05 by `src/stackprobe4_test.zig` (3 MiB window, ReleaseFast): for ML-DSA-44/65/87 and
+  `MlDsaKeyPair.publicKey`, `csrDer`, `generateMlDsaKeyPair`, `mlDsaPrivateKeyFromPem` and `Manager.checkPair` there is no
+  seed needle and no residue below the burns, so `jwt`'s numbers are enough (the deepest frame, `csrDer` ML-DSA-87, dirties
+  1.57 MiB against its 1600 KiB burn). The probe shows a burn is sufficient, not that it is tight.
   **Stack need:** the burns are real stack arrays — up to ~1.6 MiB for ML-DSA-87 signing (`csrDer`) and ~1.3 MiB
   for the key check in `Manager.checkPair` — so a thread that obtains or checks an ML-DSA certificate needs about
   2 MiB of stack (Linux's default 8 MiB main thread is fine; a small custom worker stack is not). The CSR is signed
-  and verified by std only; an `openssl req -verify` cross-check (OpenSSL 3.5) is open, as is a CSR whose outer
+  and verified by std only; the ML-DSA-44 CSR is pinned byte-for-byte (`src/testdata/mldsa44_csr.zig`, deterministic signature) and `openssl req -verify`
+  (OpenSSL 3.5.5) accepted it on 2026-12-05; open is a CSR whose outer
   SEQUENCE carries a trailing element (accepted, as the classic branch does; the signature covers the info only).
 - **Interop.** Pebble v2.10.1 answers `badCSR: Bad signature on CSR: x509: cannot verify signature: algorithm
   unimplemented` (Go's `crypto/x509` has no ML-DSA): `tools/interop.zig` scenario `mldsa65` records that as the
@@ -330,7 +334,7 @@ and its offline replay inside the lane (see *Anchoring*); `zig build interop-acm
   (`tools/pebble_helper`) froze Pebble's answers in `src/testdata/pebble_transcript.zig`, and
   `src/pebble_replay_test.zig` serves them back in the module's own lane, including the `badNonce` retries; the
   `manager` scenario is live only (`tools/pebble.sh --check`).
-- **Stack and heap hygiene:** `src/stackprobe_test.zig`, `stackprobe2_test.zig` and `stackprobe3_test.zig` probe the
+- **Stack and heap hygiene:** `src/stackprobe_test.zig`, `stackprobe2_test.zig`, `stackprobe3_test.zig` and `stackprobe4_test.zig` (ML-DSA) probe the
   dead stack for key residue below the burns in `src/burn.zig`; `src/wipe_test.zig` watches heap blocks at the moment
   they are freed and requires secret buffers to be zero by then.
 - **Fuzz:** deterministic driver `ACME_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `acme-csr` in `src/x509.zig`,
@@ -364,7 +368,6 @@ and its offline replay inside the lane (see *Anchoring*); `zig build interop-acm
 
 ## Backlog / deferred
 
-- **ML-DSA burn sizes measured here** (review 2026-12-04, MEDIUM): a ReleaseFast stackprobe case for `csrDer`, `generateMlDsaKeyPair` and `checkPair` over ML-DSA-44/65/87 with a window larger than the burns, to replace `jwt`'s borrowed numbers; and the `openssl req -verify` cross-check of the ML-DSA CSR.
 - **NEXT: post-quantum certificates — Merkle Tree Certificates with ML-DSA** (PQ audit 2026-12-03, updated 2026-12-04): Let's Encrypt (letsencrypt.org/2026/12/03/crypto-algorithms) aims to offer MTCs (draft-ietf-plants-merkle-tree-certs-09, its ACME extensions section) to all subscribers in early February 2027 and asks ACME clients to start now on three things: certificate profiles (draft-ietf-acme-profiles, already here: `ObtainOptions.profile`), ML-DSA as a certificate-key algorithm, and fetching "landmark relative certificates". **DONE 2026-12-04: ML-DSA certificate keys** (`Options.cert_key_alg = .ml_dsa_44/65/87`, see § ML-DSA certificate keys; Pebble refuses the CSR, interop pending). To do: the MTC ACME extension and landmark fetch, the `Manager` keeping a classical and an MTC certificate side by side, and the serving side in `tlsserver`/`x509` (MTC verification and the TLS negotiation the draft defines, tracked there). Interop: Pebble or LE staging once either offers it; the profile names are not published yet. Same announcement, already done 2026-12-04: certificate keys default to P-384 / RSA-3072.
 
 - *BOUNCED (waits-external):* **dns-persist-01** *(owner: backlog)*: draft-ietf-acme-dns-persist, lego only; wait for Pebble / a production CA.
