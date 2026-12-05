@@ -3758,3 +3758,29 @@ test "golden: factorIsPrime verdicts on known primes and composites (sieve + Mil
     }
     try testing.expect(composites >= 6);
 }
+
+test "generatePrime runs all mr_rounds Miller-Rabin rounds on the prime it keeps (one witness draw per round)" {
+    // Delta mutation audit 2026-12-04: `mr_rounds` passed on to `montint.prime.generate` as 1 changed no verdict a
+    // test could see. The first candidate offered is a known 256-bit prime (independently checked with Miller-Rabin
+    // over 42 bases), so the search keeps it and draws once for it, then once per round (`witness`, no retry loop).
+    const Counting = struct {
+        prng: std.Random.DefaultPrng,
+        first: [32]u8,
+        fills: usize = 0,
+        fn fill(ptr: *anyopaque, buf: []u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.fills += 1;
+            if (self.fills == 1) {
+                @memcpy(buf, &self.first);
+            } else {
+                self.prng.random().bytes(buf);
+            }
+        }
+    };
+    var c: Counting = .{ .prng = std.Random.DefaultPrng.init(0x7010), .first = undefined };
+    _ = try std.fmt.hexToBytes(&c.first, "e55b609ae7f557b02db4a5735c02baf6a7305945acc87af290d12f68c394093b");
+    var out: [32]u8 = undefined;
+    generatePrime(.{ .ptr = &c, .fillFn = Counting.fill }, 256, &out);
+    try testing.expectEqualSlices(u8, &c.first, &out);
+    try testing.expectEqual(@as(usize, 1 + mr_rounds), c.fills);
+}
