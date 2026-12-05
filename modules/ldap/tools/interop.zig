@@ -278,6 +278,13 @@ pub fn main(init: std.process.Init) !u8 {
     failures += try settle(gpa, io, capture, session_path, transcript);
     failures += try settle(gpa, io, capture, requests_path, table.written());
 
+    // ── paging, writes, extended operations, StartTLS, SASL ─────────────────
+    std.debug.print("interop-ldap: step ext (controls, writes, extended, StartTLS, SASL)\n", .{});
+    var ck: Chk = .{};
+    try extChecks(gpa, a, io, env, id, slapd_port, &ck);
+    failures += ck.failures;
+
+    std.debug.print("interop-ldap: {d} ext checks against slapd/libldap tools\n", .{ck.n});
     std.debug.print("interop-ldap: {d} cases ({d} more not a filter to ldapsearch's command line), {d} result comparisons, {d} binds; divergences (documented):", .{ cases.items.len, n_cli, compared, bind_cases.len });
     for (std.enums.values(Divergence), 0..) |d, k| std.debug.print(" x_{s}={d}", .{ @tagName(d), div[k] });
     std.debug.print("\ninterop-ldap: {s} ({d} failure(s))\n", .{ if (failures == 0) "OK" else "FAILED", failures });
@@ -1258,6 +1265,297 @@ fn seedLdif(a: Alloc) ![]const u8 {
         , .{ i, people, i, i, i, i, 1000 + i });
     }
     return w.written();
+}
+
+// ── operations beyond search: controls, writes, extended, StartTLS, SASL ─────
+
+/// Counts the checks of the `ext` step and the ones that failed.
+const Chk = struct {
+    n: usize = 0,
+    failures: usize = 0,
+
+    fn expect(c: *Chk, ok: bool, comptime fmt: []const u8, args: anytype) void {
+        c.n += 1;
+        if (!ok) {
+            std.debug.print("EXT " ++ fmt ++ "\n", args);
+            c.failures += 1;
+        }
+    }
+
+    fn code(c: *Chk, what: []const u8, got: ldap.ResultCode, want: ldap.ResultCode) void {
+        c.expect(got == want, "{s}: slapd answered {t} ({d}), expected {t}", .{ what, got, @backingInt(got), want });
+    }
+};
+
+fn lessDn(_: void, x: []const u8, y: []const u8) bool {
+    return std.mem.lessThan(u8, x, y);
+}
+
+/// `sh -c script` inside the container, its stdout (failure of the last command is not an error).
+fn execSh(a: Alloc, io: std.Io, env: *const std.process.Environ.Map, id: []const u8, script: []const u8) ![]u8 {
+    return run(a, io, env, &.{ "podman", "exec", id, "sh", "-c", script });
+}
+
+fn countLines(text: []const u8, prefix: []const u8) usize {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |l| if (std.mem.startsWith(u8, l, prefix)) {
+        n += 1;
+    };
+    return n;
+}
+
+const LiveConn = struct {
+    conn: *Conn,
+    cl: ldap.Client,
+
+    fn open(io: std.Io, port: u16) !*LiveConn {
+        const s = try std.heap.page_allocator.create(LiveConn);
+        s.conn = try Conn.open(io, port);
+        s.cl = ldap.Client.init(&s.conn.reader.interface, &s.conn.writer.interface);
+        return s;
+    }
+    fn close(s: *LiveConn, io: std.Io) void {
+        s.conn.close(io);
+        std.heap.page_allocator.destroy(s);
+    }
+};
+
+fn entryValues(gpa: Alloc, cl: *ldap.Client, dn: []const u8, attr: []const u8, out: *std.ArrayList([]const u8), a: Alloc) !ldap.ResultCode {
+    var r = try cl.search(gpa, .{ .base = dn, .scope = .base_object, .attributes = &.{attr} });
+    defer r.deinit();
+    if (r.done.code != .success) return r.done.code;
+    if (r.entries.len != 1) return .other;
+    if (r.entries[0].values(attr)) |vs| for (vs) |v| try out.append(a, try a.dupe(u8, v));
+    return .success;
+}
+
+fn extChecks(gpa: Alloc, a: Alloc, io: std.Io, env: *const std.process.Environ.Map, id: []const u8, port: u16, ck: *Chk) !void {
+    const url = try std.fmt.allocPrint(a, "ldap://127.0.0.1:{d}", .{port});
+    const alice_dn = "uid=alice," ++ people;
+    const zed = "uid=zed," ++ people;
+    const zed2 = "uid=zed2," ++ people;
+    const zed_moved = "uid=zed2," ++ aliases;
+
+    var s = try LiveConn.open(io, port);
+    defer s.close(io);
+    const cl = &s.cl;
+    ck.code("admin bind", (try cl.bindSimple(gpa, admin_dn, admin_pw)).code, .success);
+
+    // ── Simple Paged Results over the 51 people: 6 pages of 10 ──────────────
+    {
+        const req: ldap.SearchRequest = .{ .base = people, .scope = .single_level, .filter = "(objectClass=inetOrgPerson)", .attributes = &.{"uid"} };
+        var full = try cl.search(gpa, req);
+        defer full.deinit();
+        ck.code("unpaged search", full.done.code, .success);
+        ck.expect(full.entries.len == n_people + 3, "unpaged: {d} entries", .{full.entries.len});
+
+        var dns: std.ArrayList([]const u8) = .empty;
+        var cookie: []const u8 = "";
+        var pages: usize = 0;
+        while (true) {
+            const pc = try ldap.controls.paged.control(a, 10, cookie, true);
+            var r = try cl.search(gpa, .{ .base = req.base, .scope = req.scope, .filter = req.filter, .attributes = req.attributes, .controls = &.{pc} });
+            defer r.deinit();
+            ck.code("page", r.done.code, .success);
+            ck.expect(r.entries.len <= 10, "a page of {d} entries", .{r.entries.len});
+            for (r.entries) |e| try dns.append(a, try a.dupe(u8, e.dn));
+            pages += 1;
+            const v = (try ldap.controls.paged.fromResponse(r.controls)) orelse {
+                ck.expect(false, "page {d} came without the paging control", .{pages});
+                break;
+            };
+            cookie = try a.dupe(u8, v.cookie);
+            if (cookie.len == 0 or pages > 20) break;
+        }
+        ck.expect(pages == 6, "{d} pages, expected 6", .{pages});
+        ck.expect(dns.items.len == full.entries.len, "pages hold {d} entries, one search {d}", .{ dns.items.len, full.entries.len });
+
+        var paged = try cl.searchPaged(gpa, req, 10);
+        defer paged.deinit();
+        ck.code("searchPaged", paged.done.code, .success);
+        const want = try a.alloc([]const u8, full.entries.len);
+        for (want, full.entries) |*w, e| w.* = e.dn;
+        const got = try a.alloc([]const u8, paged.entries.len);
+        for (got, paged.entries) |*w, e| w.* = e.dn;
+        ck.expect(got.len == want.len, "searchPaged {d} entries, plain search {d}", .{ got.len, want.len });
+        const same_order = got.len == want.len and for (got, want) |x, y| {
+            if (!std.mem.eql(u8, x, y)) break false;
+        } else true;
+        std.mem.sort([]const u8, got, {}, lessDn);
+        std.mem.sort([]const u8, want, {}, lessDn);
+        if (got.len == want.len) for (got, want) |x, y| ck.expect(std.mem.eql(u8, x, y), "searchPaged DN {s} vs plain {s}", .{ x, y });
+        std.debug.print("interop-ldap: ext: paged search order {s} the plain search's\n", .{if (same_order) "equals" else "differs from"});
+
+        // libldap as the second oracle: the same DN count, plain and paged.
+        const lo = try execSh(a, io, env, id, try std.fmt.allocPrint(a, "ldapsearch -x -LLL -H {s} -D '{s}' -w {s} -b '{s}' -s one '(objectClass=inetOrgPerson)' 1.1 | grep -c '^dn:'; " ++
+            "ldapsearch -x -LLL -H {s} -D '{s}' -w {s} -E pr=10/noprompt -b '{s}' -s one '(objectClass=inetOrgPerson)' 1.1 | grep -c '^dn:'", .{ url, admin_dn, admin_pw, people, url, admin_dn, admin_pw, people }));
+        var it = std.mem.tokenizeScalar(u8, lo, '\n');
+        const c1 = std.fmt.parseInt(usize, it.next() orelse "x", 10) catch 0;
+        const c2 = std.fmt.parseInt(usize, it.next() orelse "x", 10) catch 0;
+        ck.expect(c1 == full.entries.len and c2 == full.entries.len, "ldapsearch counts {d} / {d} (paged), ours {d}", .{ c1, c2, full.entries.len });
+    }
+
+    // ── Add, Compare, Modify, read back, ModifyDN, Delete ───────────────────
+    const zed_attrs = [_]ldap.Attribute{
+        .{ .type = "objectClass", .values = &.{"inetOrgPerson"} },
+        .{ .type = "uid", .values = &.{"zed"} },
+        .{ .type = "cn", .values = &.{"Zed Test"} },
+        .{ .type = "sn", .values = &.{"Test"} },
+        .{ .type = "mail", .values = &.{"zed@example.org"} },
+        .{ .type = "userPassword", .values = &.{"zedpw"} },
+    };
+    ck.code("add", (try cl.add(gpa, .{ .dn = zed, .attributes = &zed_attrs })).code, .success);
+    ck.code("add again", (try cl.add(gpa, .{ .dn = zed, .attributes = &zed_attrs })).code, .entry_already_exists);
+    ck.code("add without sn", (try cl.add(gpa, .{ .dn = "uid=zed3," ++ people, .attributes = zed_attrs[0..3] })).code, .object_class_violation);
+    {
+        const r = try cl.add(gpa, .{ .dn = "uid=q,ou=nowhere," ++ people, .attributes = &zed_attrs });
+        ck.code("add below a missing parent", r.code, .no_such_object);
+        ck.expect(std.mem.eql(u8, r.matched_dn, people), "matchedDN {s}, expected {s}", .{ r.matched_dn, people });
+    }
+    ck.code("compare true", (try cl.compare(gpa, .{ .dn = zed, .attribute = "cn", .value = "Zed Test" })).code, .compare_true);
+    ck.code("compare false", (try cl.compare(gpa, .{ .dn = zed, .attribute = "cn", .value = "Zed Tesx" })).code, .compare_false);
+    ck.code("compare undefined attribute", (try cl.compare(gpa, .{ .dn = zed, .attribute = "noSuchAttr", .value = "x" })).code, .undefined_attribute_type);
+    ck.code("compare missing entry", (try cl.compare(gpa, .{ .dn = "uid=ghost," ++ people, .attribute = "cn", .value = "x" })).code, .no_such_object);
+    {
+        // ldapcompare as the second oracle for the two answers.
+        const lo = try execSh(a, io, env, id, try std.fmt.allocPrint(a, "ldapcompare -x -H {s} -D '{s}' -w {s} '{s}' 'cn:Zed Test'; ldapcompare -x -H {s} -D '{s}' -w {s} '{s}' 'cn:Zed Tesx'; true", .{ url, admin_dn, admin_pw, zed, url, admin_dn, admin_pw, zed }));
+        var it = std.mem.tokenizeScalar(u8, lo, '\n');
+        const t1 = it.next() orelse "";
+        const t2 = it.next() orelse "";
+        ck.expect(std.mem.eql(u8, t1, "TRUE") and std.mem.eql(u8, t2, "FALSE"), "ldapcompare says '{s}' / '{s}'", .{ t1, t2 });
+    }
+
+    ck.code("modify", (try cl.modify(gpa, .{ .dn = zed, .changes = &.{
+        .{ .operation = .add, .modification = .{ .type = "mail", .values = &.{"zed2@example.org"} } },
+        .{ .operation = .replace, .modification = .{ .type = "sn", .values = &.{"Tester"} } },
+        .{ .operation = .delete, .modification = .{ .type = "mail", .values = &.{"zed@example.org"} } },
+    } })).code, .success);
+    {
+        var sn: std.ArrayList([]const u8) = .empty;
+        var mail: std.ArrayList([]const u8) = .empty;
+        ck.code("read back sn", try entryValues(gpa, cl, zed, "sn", &sn, a), .success);
+        ck.code("read back mail", try entryValues(gpa, cl, zed, "mail", &mail, a), .success);
+        ck.expect(sn.items.len == 1 and std.mem.eql(u8, sn.items[0], "Tester"), "sn after replace: {d} values", .{sn.items.len});
+        ck.expect(mail.items.len == 1 and std.mem.eql(u8, mail.items[0], "zed2@example.org"), "mail after add+delete: {d} values", .{mail.items.len});
+        const lo = try execSh(a, io, env, id, try std.fmt.allocPrint(a, "ldapsearch -x -LLL -H {s} -D '{s}' -w {s} -b '{s}' -s base sn mail", .{ url, admin_dn, admin_pw, zed }));
+        ck.expect(std.mem.find(u8, lo, "sn: Tester") != null and std.mem.find(u8, lo, "mail: zed2@example.org") != null and std.mem.find(u8, lo, "mail: zed@example.org") == null, "ldapsearch reads back:\n{s}", .{lo});
+    }
+    ck.code("modify: delete a missing attribute", (try cl.modify(gpa, .{ .dn = zed, .changes = &.{
+        .{ .operation = .delete, .modification = .{ .type = "telephoneNumber", .values = &.{} } },
+    } })).code, .no_such_attribute);
+    ck.code("modify: undefined attribute", (try cl.modify(gpa, .{ .dn = zed, .changes = &.{
+        .{ .operation = .add, .modification = .{ .type = "noSuchAttr", .values = &.{"x"} } },
+    } })).code, .undefined_attribute_type);
+    ck.code("modify: duplicate value", (try cl.modify(gpa, .{ .dn = zed, .changes = &.{
+        .{ .operation = .add, .modification = .{ .type = "mail", .values = &.{"zed2@example.org"} } },
+    } })).code, .attribute_or_value_exists);
+    ck.code("modify: missing entry", (try cl.modify(gpa, .{ .dn = "uid=ghost," ++ people, .changes = &.{
+        .{ .operation = .replace, .modification = .{ .type = "sn", .values = &.{"x"} } },
+    } })).code, .no_such_object);
+
+    ck.code("modifyDN rename", (try cl.modifyDn(gpa, .{ .dn = zed, .new_rdn = "uid=zed2", .delete_old_rdn = true })).code, .success);
+    {
+        var uid: std.ArrayList([]const u8) = .empty;
+        ck.code("old name gone", try entryValues(gpa, cl, zed, "uid", &uid, a), .no_such_object);
+        ck.code("new name present", try entryValues(gpa, cl, zed2, "uid", &uid, a), .success);
+        ck.expect(uid.items.len == 1 and std.mem.eql(u8, uid.items[0], "zed2"), "uid after the rename (old RDN value deleted): {d} values", .{uid.items.len});
+    }
+    ck.code("modifyDN missing entry", (try cl.modifyDn(gpa, .{ .dn = zed, .new_rdn = "uid=zed9" })).code, .no_such_object);
+    ck.code("modifyDN move", (try cl.modifyDn(gpa, .{ .dn = zed2, .new_rdn = "uid=zed2", .delete_old_rdn = false, .new_superior = aliases })).code, .success);
+    {
+        var uid: std.ArrayList([]const u8) = .empty;
+        ck.code("moved entry present", try entryValues(gpa, cl, zed_moved, "uid", &uid, a), .success);
+        ck.code("moved from", try entryValues(gpa, cl, zed2, "uid", &uid, a), .no_such_object);
+    }
+    ck.code("delete a non-leaf", (try cl.delete(gpa, .{ .dn = aliases })).code, .not_allowed_on_non_leaf);
+    ck.code("delete", (try cl.delete(gpa, .{ .dn = zed_moved })).code, .success);
+    ck.code("delete again", (try cl.delete(gpa, .{ .dn = zed_moved })).code, .no_such_object);
+    {
+        var uid: std.ArrayList([]const u8) = .empty;
+        ck.code("deleted entry gone", try entryValues(gpa, cl, zed_moved, "uid", &uid, a), .no_such_object);
+    }
+
+    // ── WhoAmI, anonymous and bound ─────────────────────────────────────────
+    {
+        const anon = try LiveConn.open(io, port);
+        defer anon.close(io);
+        ck.code("anonymous bind", (try anon.cl.bindSimple(gpa, "", "")).code, .success);
+        var who = try anon.cl.whoAmI(gpa);
+        defer who.deinit();
+        ck.code("whoami (anonymous)", who.response.result.code, .success);
+        ck.expect(who.authz_id.len == 0, "anonymous authzId '{s}'", .{who.authz_id});
+
+        const al = try LiveConn.open(io, port);
+        defer al.close(io);
+        ck.code("alice bind", (try al.cl.bindSimple(gpa, alice_dn, "wonderland")).code, .success);
+        var who2 = try al.cl.whoAmI(gpa);
+        defer who2.deinit();
+        ck.code("whoami (alice)", who2.response.result.code, .success);
+        ck.expect(std.mem.eql(u8, who2.authz_id, "dn:" ++ alice_dn), "alice authzId '{s}'", .{who2.authz_id});
+
+        const lo = try execSh(a, io, env, id, try std.fmt.allocPrint(a, "ldapwhoami -x -H {s}; ldapwhoami -x -H {s} -D '{s}' -w wonderland", .{ url, url, alice_dn }));
+        var it = std.mem.tokenizeScalar(u8, lo, '\n');
+        const w1 = it.next() orelse "";
+        const w2 = it.next() orelse "";
+        ck.expect(std.mem.eql(u8, w1, "anonymous"), "ldapwhoami (anonymous) says '{s}'", .{w1});
+        ck.expect(std.mem.eql(u8, w2, who2.authz_id), "ldapwhoami (alice) says '{s}', ours '{s}'", .{ w2, who2.authz_id });
+
+        // ── Password Modify (RFC 3062; slapd has it built in) ───────────────
+        var pm = try cl.passwordModify(gpa, .{ .user_identity = alice_dn, .new_password = "newpass" });
+        ck.code("passwd modify", pm.response.result.code, .success);
+        ck.expect(pm.generated_password == null, "a password generated though one was given", .{});
+        pm.deinit();
+        const a2 = try LiveConn.open(io, port);
+        defer a2.close(io);
+        ck.code("bind with the new password", (try a2.cl.bindSimple(gpa, alice_dn, "newpass")).code, .success);
+        ck.code("bind with the old password", (try a2.cl.bindSimple(gpa, alice_dn, "wonderland")).code, .invalid_credentials);
+        var pg = try cl.passwordModify(gpa, .{ .user_identity = alice_dn });
+        defer pg.deinit();
+        ck.code("passwd modify (generate)", pg.response.result.code, .success);
+        if (pg.generated_password) |g| {
+            ck.expect(g.len > 0, "empty generated password", .{});
+            ck.code("bind with the generated password", (try a2.cl.bindSimple(gpa, alice_dn, g)).code, .success);
+            // The user may not write her own userPassword here (the ACL): slapd's
+            // Password Modify answers unwillingToPerform, not insufficientAccess.
+            var self = try a2.cl.passwordModify(gpa, .{ .old_password = g, .new_password = "x" });
+            defer self.deinit();
+            ck.code("passwd modify by the user (ACL)", self.response.result.code, .unwilling_to_perform);
+        } else ck.expect(false, "no generated password in the response", .{});
+    }
+
+    // ── StartTLS: this slapd has no certificate, so it refuses (the handshake itself is the caller's) ──────────
+    {
+        const t = try LiveConn.open(io, port);
+        defer t.close(io);
+        const r = try t.cl.startTls(gpa);
+        ck.expect(!r.isSuccess(), "slapd without TLS answered StartTLS with success", .{});
+        // slapd answers protocolError (not unavailable) when it has no TLS context.
+        ck.code("StartTLS without TLS configured", r.code, .protocol_error);
+        std.debug.print("interop-ldap: ext: StartTLS without TLS configured: {t} '{s}'\n", .{ r.code, r.diagnostic });
+        // The connection is still plain LDAP and usable.
+        var who = try t.cl.whoAmI(gpa);
+        defer who.deinit();
+        ck.code("whoami after a refused StartTLS", who.response.result.code, .success);
+    }
+
+    // ── SASL bind: slapd offers nothing over plain TCP without a mechanism set up ─
+    {
+        const t = try LiveConn.open(io, port);
+        defer t.close(io);
+        var r1 = try t.cl.bindSasl(gpa, .{ .mechanism = "NO-SUCH-MECH" });
+        defer r1.deinit(gpa);
+        ck.code("SASL unknown mechanism", r1.result.code, .auth_method_not_supported);
+        // EXTERNAL on a connection of its own: slapd keeps a SASL context per connection.
+        const t2 = try LiveConn.open(io, port);
+        defer t2.close(io);
+        const r2 = try t2.cl.bindExternal(gpa, "");
+        ck.expect(!r2.isSuccess(), "EXTERNAL over plain TCP succeeded", .{});
+        std.debug.print("interop-ldap: ext: SASL EXTERNAL over plain TCP: {t} '{s}'\n", .{ r2.code, r2.diagnostic });
+        var who = try t.cl.whoAmI(gpa);
+        defer who.deinit();
+        ck.code("whoami after refused SASL binds", who.response.result.code, .success);
+    }
 }
 
 // ── plumbing ─────────────────────────────────────────────────────────────────

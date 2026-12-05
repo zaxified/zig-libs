@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-04 · mutation 2026-12-05 (446/453, 7 eq) · src f51f8640d4da0ebc
 
-**Hardening:** fuzz 2026-12-04 (deterministic driver, LDAP_FUZZ: `ldap-filter` RFC 4515 filters generated from a tree with values of any byte, escaped where required and at random, maybe damaged — a generated filter is accepted and its BER, read back by an independent X.690 decoder in the harness, is the tree; `filterSize` equals the bytes written or both refuse; a refusal writes nothing; `ldap-replies` bind + search over generated reply streams with entries, references, unsolicited notices and other ids' messages, maybe damaged — the genuine stream gives exactly what was sent, a damaged one a result or an error; 16,000,000 runs, 8 jobs, 81 s, clean; after the referral lists (the done carries a `referral [3]` of 0–3 URLs, or an empty one, that must come back as sent) and the library's own `escapeFilterValue` (a third of the values; its size function held to what it writes) joined the harness: again 16,000,000 runs, 8 jobs, 58 s, clean, every reach label hit; planted mutants (escape nibbles swapped, `>=` encoded as `<=`) both found in 600 seeds) · ct n/a — a simple bind's password is copied into the request as given; nothing is computed on a secret · panic 2026-12-04 (delta: the new entry points `escapeFilterValue`/`escapedFilterValueSize`/`allocEscapedFilterValue` take any bytes, the referral list of a SearchResultDone is read element by element under `max_result_size`, `deref_aliases` is an enum — independent review, no reachable panic; before, 2026-12-03: every index, unwrap, cast and arithmetic on server input in `ber.zig`, `wire.zig`, `root.zig` and on filter text in `filter.zig`: every index is bounded first, the `.?` unwraps run only after `valueLen` or the `*` check proved them, the casts are range-checked; no reachable panic)
+**Hardening:** fuzz 2026-12-04 (deterministic driver, LDAP_FUZZ: `ldap-filter` RFC 4515 filters generated from a tree with values of any byte, escaped where required and at random, maybe damaged — a generated filter is accepted and its BER, read back by an independent X.690 decoder in the harness, is the tree; `filterSize` equals the bytes written or both refuse; a refusal writes nothing; `ldap-replies` bind + search over generated reply streams with entries, references, unsolicited notices and other ids' messages, maybe damaged — the genuine stream gives exactly what was sent, a damaged one a result or an error; 16,000,000 runs, 8 jobs, 81 s, clean; after the referral lists (the done carries a `referral [3]` of 0–3 URLs, or an empty one, that must come back as sent) and the library's own `escapeFilterValue` (a third of the values; its size function held to what it writes) joined the harness: again 16,000,000 runs, 8 jobs, 58 s, clean, every reach label hit; planted mutants (escape nibbles swapped, `>=` encoded as `<=`) both found in 600 seeds); fuzz 2026-12-05 (delta: `ldap-ops` generates a SASL step with serverSaslCreds, the five write results with referrals and controls, an ExtendedResponse with name, value and controls, WhoAmI, Password Modify with and without genPasswd, and a paged search whose pages carry the paging control and a cookie, maybe damaged; the genuine stream must come back as sent: 100,000 runs, 29 s, clean, every reach label hit) · ct n/a — a simple bind's password is copied into the request as given; nothing is computed on a secret · panic 2026-12-04 (delta: the new entry points `escapeFilterValue`/`escapedFilterValueSize`/`allocEscapedFilterValue` take any bytes, the referral list of a SearchResultDone is read element by element under `max_result_size`, `deref_aliases` is an enum — independent review, no reachable panic; before, 2026-12-03: every index, unwrap, cast and arithmetic on server input in `ber.zig`, `wire.zig`, `root.zig` and on filter text in `filter.zig`: every index is bounded first, the `.?` unwraps run only after `valueLen` or the `*` check proved them, the casts are range-checked; no reachable panic)
 
 **Performance:** n/a — a bind and a search per lookup; every step waits on the network
 
@@ -158,6 +158,32 @@ The hand-derived request and response encodings in `tests.zig` (RFC 4511's ASN.1
 arithmetic in the comments, several cross-read with `openssl asn1parse`) and RFC 4515 §4's filter
 cases remain beside them.
 
+**Beyond search, live (`interop.zig` step `ext`, 125 checks, 2026-12-05).** Against the same slapd, as the
+root DN unless noted:
+
+- **Controls and paging:** the 51 people paged by 10 with a hand-written cookie loop (the Simple Paged
+  Results control, critical): 6 pages, a paging control in every response, the last with an empty cookie; the
+  union equals one plain search, and so does `Client.searchPaged`; `ldapsearch` plain and with `-E pr=10`
+  counts the same DNs. (slapd's page order differs from its plain order; the sets are compared.)
+- **Writes:** Add (success, again: `entryAlreadyExists`, no `sn`: `objectClassViolation`, missing parent:
+  `noSuchObject` with the parent as matchedDN), Compare (true, false, undefined attribute, missing entry;
+  `ldapcompare` agrees on TRUE/FALSE), Modify (add, replace and delete in one request, read back by search and
+  by `ldapsearch`; deleting an absent attribute `noSuchAttribute`, undefined type `undefinedAttributeType`,
+  duplicate value `attributeOrValueExists`, missing entry), ModifyDN (rename with `deleteoldrdn`, the old
+  value gone; move under another parent; missing entry), Delete (non-leaf `notAllowedOnNonLeaf`, success,
+  again `noSuchObject`, read back).
+- **Extended:** WhoAmI anonymous (empty) and as alice (`dn:uid=alice,...`, the same string `ldapwhoami`
+  prints); Password Modify by the root DN (set, then the new password binds and the old one gives
+  `invalidCredentials`; generated, the generated password binds); by the user herself slapd's ACL answers
+  `unwillingToPerform`. ppolicy is not loaded (the passwd operation is core slapd).
+- **StartTLS:** this slapd has no certificate, so it answers `protocolError` ("unsupported extended
+  operation") and the connection stays plain and usable (WhoAmI after it). The success path and the
+  handshake are not exercised live (caller's, no TLS peer in the container).
+- **SASL step:** an unknown mechanism and EXTERNAL over plain TCP get `authMethodNotSupported` (the
+  diagnostic carries Cyrus SASL's text); the connection stays usable. No mechanism exchange with a server that
+  completes one (PLAIN/SCRAM need a SASL database in the container): `serverSaslCreds` decoding is covered by
+  the fuzz harness and the hand-derived tests only.
+
 **Anchor grade:** class A · oracle EXTERNAL
 
 ## Verification
@@ -221,8 +247,8 @@ cases remain beside them.
 - **Parity additions 2026-12-05** (controls, paging, writes, extended, StartTLS, SASL step): `src/controls_test.zig`
   and `src/write_test.zig`, every request's bytes derived by hand from RFC 4511 / 2696 / 3062 / 4532 (arithmetic in
   the comments), scripted client sessions (two-page search, two-step SASL, StartTLS transport switch and
-  injected byte), refusals, allocation failure. **Not yet:** the live slapd lane (`tools/interop.zig`) does not
-  exercise paging or the writes, no mutation run (owner: mutations last), the fuzz harness does not generate the new messages.
+  injected byte), refusals, allocation failure. Live against slapd and libldap's tools since the same day, see
+  "Beyond search" under Anchoring; the fuzz harness `ldap-ops` generates the new responses; no mutation run yet (owner: mutations last).
 
 ## Backlog / deferred
 

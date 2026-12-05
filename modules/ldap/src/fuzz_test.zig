@@ -15,6 +15,12 @@
 //!   gives back exactly the entries, references and referral URLs generated; a damaged one
 //!   ends in a result or an error, never a panic or a leak.
 //!
+//! - `ldap-ops` (2026-12-05): a `Client` runs a SASL bind step, the five write operations,
+//!   an extended operation, WhoAmI, Password Modify and a paged search over a generated
+//!   reply stream (response controls, serverSaslCreds, responseName/Value, the paging
+//!   control and its cookie, result referrals), maybe damaged. Oracle: the genuine stream
+//!   gives back exactly what was generated; a damaged one never panics or leaks.
+//!
 //! Driver: `LDAP_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver).
 
 const std = @import("std");
@@ -476,6 +482,239 @@ fn fuzzReplies(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
     }
 }
 
+// ── ldap-ops ────────────────────────────────────────────────────────────────
+
+/// An LDAPMessage with the optional `controls [0]` after the operation.
+fn messageCtl(a: std.mem.Allocator, out: *std.ArrayList(u8), id: i32, op: u8, body: []const u8, ctls: []const ldap.Control) !void {
+    var inner: std.ArrayList(u8) = .empty;
+    var w: Writer.Allocating = .init(a);
+    try ber.writeInt(&w.writer, 0x02, id);
+    try inner.appendSlice(a, w.written());
+    try put(a, &inner, op, body);
+    var cw: Writer.Allocating = .init(a);
+    try ldap.controls.writeControls(&cw.writer, ctls);
+    try inner.appendSlice(a, cw.written());
+    try put(a, out, 0x30, inner.items);
+}
+
+const result_codes = [_]u8{ 0, 1, 2, 4, 5, 6, 10, 14, 16, 19, 32, 34, 49, 50, 53, 68 };
+
+fn genControls(comptime S: type, src: *S, a: std.mem.Allocator) ![]const ldap.Control {
+    const list = try a.alloc(ldap.Control, @as(usize, src.valueRangeAtMost(u8, 0, 2)));
+    for (list) |*c| c.* = .{
+        .oid = try genValue(S, src, a, 1),
+        .critical = src.value(bool),
+        .value = if (src.value(bool)) try genValue(S, src, a, 0) else null,
+    };
+    return list;
+}
+
+fn sameControls(x: []const ldap.Control, y: []const ldap.Control) bool {
+    if (x.len != y.len) return false;
+    for (x, y) |p, q| {
+        if (!std.mem.eql(u8, p.oid, q.oid) or p.critical != q.critical) return false;
+        if ((p.value == null) != (q.value == null)) return false;
+        if (p.value) |v| if (!std.mem.eql(u8, v, q.value.?)) return false;
+    }
+    return true;
+}
+
+fn extendedMsg(a: std.mem.Allocator, out: *std.ArrayList(u8), id: i32, code: u8, name: ?[]const u8, value: ?[]const u8, ctls: []const ldap.Control) !void {
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(a, try result(a, code, "e"));
+    if (name) |s| try put(a, &body, 0x8a, s);
+    if (value) |s| try put(a, &body, 0x8b, s);
+    try messageCtl(a, out, id, 0x78, body.items, ctls);
+}
+
+const OpsLabel = enum { genuine, damaged_ok, damaged_error, sasl_creds, sasl_in_progress, ext_name, ext_controls, passwd_generated, paged_multi, paged_no_control, refused_code };
+const OpsMark = Marker(OpsLabel);
+
+/// A `Client` runs one SASL step, the five write operations, an arbitrary
+/// extended operation, WhoAmI, Password Modify and a paged search over a
+/// generated reply stream (controls, serverSaslCreds, responseName/Value,
+/// the paging control with its cookie), maybe damaged. Oracle: the genuine
+/// stream gives back exactly what was generated; a damaged one ends in a
+/// result or an error, never a panic or a leak.
+fn fuzzOps(comptime S: type, src: *S, gpa: std.mem.Allocator) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var stream: std.ArrayList(u8) = .empty;
+
+    // 1: bind step
+    const sasl_code: u8 = if (src.value(bool)) 14 else result_codes[src.index(result_codes.len)];
+    const sasl_creds: ?[]const u8 = if (src.value(bool)) try genValue(S, src, a, 0) else null;
+    {
+        var body: std.ArrayList(u8) = .empty;
+        try body.appendSlice(a, try result(a, sasl_code, "s"));
+        if (sasl_creds) |s| try put(a, &body, 0x87, s);
+        try message(a, &stream, 1, 0x61, body.items);
+    }
+    // 2..6: add, modify, delete, modifyDN, compare
+    const op_tags = [_]u8{ 0x69, 0x67, 0x6b, 0x6d, 0x6f };
+    var codes: [5]u8 = undefined;
+    var dns: [5][]const u8 = undefined;
+    for (&codes, &dns, op_tags, 0..) |*code, *dn, tag, i| {
+        code.* = result_codes[src.index(result_codes.len)];
+        dn.* = try genValue(S, src, a, 0);
+        var refs: ?[]const []const u8 = null;
+        if (src.valueRangeAtMost(u8, 0, 3) == 0) {
+            const list = try a.alloc([]const u8, @as(usize, src.valueRangeAtMost(u8, 0, 2)));
+            for (list) |*u| u.* = try genValue(S, src, a, 0);
+            refs = list;
+        }
+        var body: std.ArrayList(u8) = .empty;
+        try put(a, &body, 0x0a, &.{code.*});
+        try put(a, &body, 0x04, dn.*);
+        try put(a, &body, 0x04, "w");
+        if (refs) |l| {
+            var inner: std.ArrayList(u8) = .empty;
+            for (l) |u| try put(a, &inner, 0x04, u);
+            try put(a, &body, 0xa3, inner.items);
+        }
+        try messageCtl(a, &stream, @intCast(2 + i), tag, body.items, try genControls(S, src, a));
+    }
+    // 7: an extended operation, with name, value and controls
+    const ext_code = result_codes[src.index(result_codes.len)];
+    const ext_name: ?[]const u8 = if (src.value(bool)) try genValue(S, src, a, 1) else null;
+    const ext_value: ?[]const u8 = if (src.value(bool)) try genValue(S, src, a, 0) else null;
+    const ext_ctls = try genControls(S, src, a);
+    try extendedMsg(a, &stream, 7, ext_code, ext_name, ext_value, ext_ctls);
+    // 8: WhoAmI
+    const who_code: u8 = if (src.valueRangeAtMost(u8, 0, 3) == 0) 50 else 0;
+    const who_value: ?[]const u8 = if (src.value(bool)) try genValue(S, src, a, 0) else null;
+    try extendedMsg(a, &stream, 8, who_code, null, who_value, &.{});
+    // 9: Password Modify: no value, an empty sequence, or genPasswd
+    const pw_kind = src.valueRangeAtMost(u8, 0, 2);
+    const gen_pw = try genValue(S, src, a, 0);
+    {
+        var inner: std.ArrayList(u8) = .empty;
+        if (pw_kind == 2) try put(a, &inner, 0x80, gen_pw);
+        var value: std.ArrayList(u8) = .empty;
+        try put(a, &value, 0x30, inner.items);
+        try extendedMsg(a, &stream, 9, 0, null, if (pw_kind == 0) null else value.items, &.{});
+    }
+    // 10..: pages of a paged search
+    const pages = 1 + @as(usize, src.valueRangeAtMost(u8, 0, 2));
+    var total: usize = 0;
+    var last_ctls: []const ldap.Control = &.{};
+    var paged_missing = false;
+    for (0..pages) |p| {
+        for (0..@as(usize, src.valueRangeAtMost(u8, 0, 2))) |_| {
+            var body: std.ArrayList(u8) = .empty;
+            try put(a, &body, 0x04, try genValue(S, src, a, 0));
+            try put(a, &body, 0x30, "");
+            try message(a, &stream, @intCast(10 + p), 0x64, body.items);
+            total += 1;
+        }
+        const last = p + 1 == pages;
+        var ctls: std.ArrayList(ldap.Control) = .empty;
+        try ctls.appendSlice(a, try genControls(S, src, a));
+        for (ctls.items) |*c| if (std.mem.eql(u8, c.oid, ldap.controls.oid.paged_results)) {
+            c.oid = "1.2.3";
+        };
+        if (last and src.valueRangeAtMost(u8, 0, 3) == 0) {
+            paged_missing = true;
+        } else {
+            const cookie = if (last) "" else try genValue(S, src, a, 1);
+            var wv: Writer.Allocating = .init(a);
+            try ldap.controls.paged.writeValue(&wv.writer, src.valueRangeAtMost(u31, 0, 100000), cookie);
+            try ctls.append(a, .{ .oid = ldap.controls.oid.paged_results, .value = wv.written() });
+        }
+        last_ctls = ctls.items;
+        try messageCtl(a, &stream, @intCast(10 + p), 0x65, try result(a, 0, ""), ctls.items);
+    }
+
+    const damaged = src.valueRangeAtMost(u8, 0, 2) == 0;
+    const bytes = try a.dupe(u8, stream.items);
+    const n = if (damaged) damage(src, bytes, bytes.len) else bytes.len;
+    var rd = std.Io.Reader.fixed(bytes[0..n]);
+    var out: [1024]u8 = undefined;
+    var wr = std.Io.Writer.fixed(&out);
+    var c = ldap.Client.init(&rd, &wr);
+    const outcome = run: {
+        {
+            var r = c.bindSasl(gpa, .{ .mechanism = "X", .credentials = "c" }) catch |e| break :run e;
+            defer r.deinit(gpa);
+            if (!damaged) {
+                if (@backingInt(r.result.code) != sasl_code) return fail("sasl code {t}, sent {d}", .{ r.result.code, sasl_code });
+                if ((r.server_creds == null) != (sasl_creds == null)) return fail("serverSaslCreds presence", .{});
+                if (sasl_creds) |s| {
+                    if (!std.mem.eql(u8, s, r.server_creds.?)) return fail("serverSaslCreds {x}, sent {x}", .{ r.server_creds.?, s });
+                    OpsMark.mark(.sasl_creds);
+                }
+                if (sasl_code == 14) OpsMark.mark(.sasl_in_progress);
+            }
+        }
+        for (0..5) |i| {
+            const res = switch (i) {
+                0 => c.add(gpa, .{ .dn = "a", .attributes = &.{} }),
+                1 => c.modify(gpa, .{ .dn = "a", .changes = &.{} }),
+                2 => c.delete(gpa, .{ .dn = "a" }),
+                3 => c.modifyDn(gpa, .{ .dn = "a", .new_rdn = "b=c" }),
+                else => c.compare(gpa, .{ .dn = "a", .attribute = "b", .value = "c" }),
+            } catch |e| break :run e;
+            if (!damaged) {
+                if (@backingInt(res.code) != codes[i]) return fail("op {d}: code {t}, sent {d}", .{ i, res.code, codes[i] });
+                const want = dns[i][0..@min(dns[i].len, 256)];
+                if (!std.mem.eql(u8, res.matched_dn, want)) return fail("op {d}: matchedDN {x}, sent {x}", .{ i, res.matched_dn, want });
+            }
+        }
+        {
+            var r = c.extended(gpa, .{ .name = "1.2.3" }) catch |e| break :run e;
+            defer r.deinit();
+            if (!damaged) {
+                if (@backingInt(r.result.code) != ext_code) return fail("ext code {t}, sent {d}", .{ r.result.code, ext_code });
+                if ((r.name == null) != (ext_name == null) or (r.value == null) != (ext_value == null)) return fail("ext name/value presence", .{});
+                if (ext_name) |s| {
+                    if (!std.mem.eql(u8, s, r.name.?)) return fail("responseName {x}, sent {x}", .{ r.name.?, s });
+                    OpsMark.mark(.ext_name);
+                }
+                if (ext_value) |s| if (!std.mem.eql(u8, s, r.value.?)) return fail("responseValue {x}, sent {x}", .{ r.value.?, s });
+                if (!sameControls(r.controls, ext_ctls)) return fail("ext controls differ", .{});
+                if (ext_ctls.len != 0) OpsMark.mark(.ext_controls);
+            }
+        }
+        {
+            var r = c.whoAmI(gpa) catch |e| break :run e;
+            defer r.deinit();
+            if (!damaged) {
+                const want: []const u8 = if (who_code == 0) (who_value orelse "") else "";
+                if (!std.mem.eql(u8, r.authz_id, want)) return fail("authzId {x}, sent {x}", .{ r.authz_id, want });
+                if (who_code != 0) OpsMark.mark(.refused_code);
+            }
+        }
+        {
+            var r = c.passwordModify(gpa, .{ .user_identity = "u", .new_password = "p" }) catch |e| break :run e;
+            defer r.deinit();
+            if (!damaged) {
+                if (pw_kind == 2) {
+                    const g = r.generated_password orelse return fail("genPasswd lost", .{});
+                    if (!std.mem.eql(u8, g, gen_pw)) return fail("genPasswd {x}, sent {x}", .{ g, gen_pw });
+                    OpsMark.mark(.passwd_generated);
+                } else if (r.generated_password != null) return fail("genPasswd invented", .{});
+            }
+        }
+        {
+            var r = c.searchPaged(gpa, .{ .base = "dc=x", .scope = .whole_subtree }, 5) catch |e| break :run e;
+            defer r.deinit();
+            if (!damaged) {
+                if (r.entries.len != total) return fail("{d} entries, sent {d}", .{ r.entries.len, total });
+                if (!sameControls(r.controls, last_ctls)) return fail("last page's controls differ", .{});
+                if (pages > 1) OpsMark.mark(.paged_multi);
+                if (paged_missing) OpsMark.mark(.paged_no_control);
+            }
+        }
+    };
+    if (outcome) |_| {
+        if (damaged) OpsMark.mark(.damaged_ok) else OpsMark.mark(.genuine);
+    } else |e| {
+        if (!damaged) return fail("genuine stream: {t}", .{e});
+        OpsMark.mark(.damaged_error);
+    }
+}
+
 // ── driver ──────────────────────────────────────────────────────────────────
 
 test "fuzz driver: LDAP_FUZZ (filter)" {
@@ -484,6 +723,14 @@ test "fuzz driver: LDAP_FUZZ (filter)" {
 
 test "fuzz driver: LDAP_FUZZ (replies)" {
     try fuzz_driver.run(fuzzReplies, .{ .prefix = "LDAP_FUZZ", .name = "ldap-replies" });
+}
+
+test "fuzz driver: LDAP_FUZZ (ops)" {
+    try fuzz_driver.run(fuzzOps, .{ .prefix = "LDAP_FUZZ", .name = "ldap-ops" });
+}
+
+test "fuzz harness: ops, 600 seeds, reaches every outcome" {
+    try OpsMark.reach(fuzzOps, "ldap-ops", 600);
 }
 
 test "fuzz harness: filter, 600 seeds, reaches every outcome" {
@@ -505,4 +752,5 @@ fn smith(comptime harness: anytype) fn (void, *std.testing.Smith) anyerror!void 
 test "fuzz: filter and replies never panic" {
     try testing.fuzz({}, smith(fuzzFilter), .{});
     try testing.fuzz({}, smith(fuzzReplies), .{});
+    try testing.fuzz({}, smith(fuzzOps), .{});
 }
