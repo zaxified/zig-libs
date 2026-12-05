@@ -59,7 +59,7 @@ const live_ns_uri = "urn:zig-libs:opcua:interop";
 /// writes and monitors (it addresses it as `UA_NODEID_STRING(1,
 /// "the.answer")`), so this server publishes exactly that NodeId in exactly
 /// that namespace index.
-const answer_node: encoding.NodeId = .{ .string = .{ .namespace = 1, .id = "the.answer" } };
+pub const answer_node: encoding.NodeId = .{ .string = .{ .namespace = 1, .id = "the.answer" } };
 /// `Objects/the.array` — an Int32[5] the loopback test reads and writes by NumericRange.
 const array_node: encoding.NodeId = .{ .string = .{ .namespace = 1, .id = "the.array" } };
 /// `UA_NODEID_NUMERIC(1, 62541)` on the Objects folder — the method that
@@ -82,7 +82,7 @@ fn opcUaNow() encoding.DateTime {
     return (@as(i64, ts.sec) + 11_644_473_600) * 10_000_000 + @divTrunc(@as(i64, ts.nsec), 100);
 }
 
-fn sleepMs(ms: u64) void {
+pub fn sleepMs(ms: u64) void {
     var ts: std.os.linux.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * 1_000_000) };
     _ = std.os.linux.nanosleep(&ts, null);
 }
@@ -111,7 +111,7 @@ fn echoMethod(
     return services.status.good;
 }
 
-const Driver = struct {
+pub const Driver = struct {
     gpa: std.mem.Allocator,
     /// The caller owns the `std.Io.Threaded` behind this — it must outlive
     /// the driver (socket lifecycle goes through `std.Io.net`; the serve loop
@@ -169,7 +169,7 @@ const Driver = struct {
     /// — a test fixture, not a credential of anything real.
     const users = [_]server.UserCredential{.{ .user_name = "user1", .password = "password" }};
 
-    const InitOptions = struct {
+    pub const InitOptions = struct {
         /// Stand the server up with `SecurityPolicy#Basic256Sha256` at Sign
         /// and SignAndEncrypt as well as None, generating a fresh test key
         /// pair + self-signed certificate for it.
@@ -182,7 +182,7 @@ const Driver = struct {
         return d.initWith(gpa, io, .{});
     }
 
-    fn initWith(d: *Driver, gpa: std.mem.Allocator, io: std.Io, options: InitOptions) !void {
+    pub fn initWith(d: *Driver, gpa: std.mem.Allocator, io: std.Io, options: InitOptions) !void {
         var bound_host: []const u8 = live_hosts[0];
         const listener = blk: {
             var last_err: anyerror = error.AddressInUse;
@@ -291,7 +291,7 @@ const Driver = struct {
         d.srv.wall_clock_epoch = d.start_time;
     }
 
-    fn deinit(d: *Driver) void {
+    pub fn deinit(d: *Driver) void {
         d.listener.socket.close(d.io);
         if (d.creds) |c| c.deinit(d.gpa);
         d.srv.deinit();
@@ -360,7 +360,7 @@ const Driver = struct {
     /// about the conversation rather than a guess about the machine. Everything
     /// else in this file that shortened a wait by lowering a number was wrong
     /// for the same reason and had to be undone.
-    const StopWhen = struct {
+    pub const StopWhen = struct {
         ctx: *anyopaque,
         call: *const fn (ctx: *anyopaque) bool,
         /// Asking costs a subprocess, so it is asked on a timer rather than on
@@ -369,7 +369,7 @@ const Driver = struct {
         every_ms: i64 = 500,
     };
 
-    const ServeOptions = struct {
+    pub const ServeOptions = struct {
         /// Give up after this long no matter what.
         ///
         /// ⚠ A BACKSTOP, NOT A BUDGET, and only once `peer_alive` is supplied.
@@ -397,7 +397,7 @@ const Driver = struct {
 
     /// The whole runtime contract of this module, in one loop: poll, feed
     /// bytes in, tick the clock, write bytes back.
-    fn serve(d: *Driver, options: ServeOptions) !void {
+    pub fn serve(d: *Driver, options: ServeOptions) !void {
         var conn: ?server.Connection = null;
         var stream: ?std.Io.net.Stream = null;
         var write_buf: [64 * 1024]u8 = undefined;

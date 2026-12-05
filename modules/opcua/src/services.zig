@@ -3336,7 +3336,7 @@ pub const Channel = struct {
         var e = encoding.Encoder.init(&allocating.writer);
 
         try e.writer.writeInt(u32, ch.channel_id, .little);
-        const sec_mode: security.SecurityMode = if (ch.security) |sec| sec.mode else .none;
+        const sec_mode: security.SecurityMode = if (ch.security) |*sec| sec.mode else .none;
         // For a secure OPN: where the encrypted region (the SequenceHeader)
         // starts within the body being built — right after the
         // AsymmetricAlgorithmSecurityHeader (OPC 10000-6 §6.7.2).
@@ -3356,7 +3356,7 @@ pub const Channel = struct {
                     // client's certificate + the pinned server certificate's
                     // SHA-1 thumbprint.
                     const sec = &ch.security.?;
-                    const creds = sec.credentials orelse @panic("opcua security: SecurityMode != none requires ClientCredentials");
+                    const creds: *const security.ClientCredentials = if (sec.credentials) |*c| c else @panic("opcua security: SecurityMode != none requires ClientCredentials");
                     const server_cert = sec.server_certificate orelse @panic("opcua security: SecurityMode != none requires a pinned server certificate");
                     const thumbprint = security.certificateThumbprint(server_cert);
                     try security.encodeAsymmetricAlgorithmSecurityHeader(&e, .{
@@ -3393,7 +3393,7 @@ pub const Channel = struct {
         // is part of the signed range, so the security layer builds it).
         // `ch.security == null` or `.mode == .none` skips this block
         // entirely — `body` is sent exactly as built above, unchanged.
-        if (ch.security) |sec| if (sec.mode != .none) {
+        if (ch.security) |*sec| if (sec.mode != .none) {
             const secured = switch (message_type) {
                 .open_secure_channel => blk: {
                     // Presence of credentials/server certificate was already
@@ -3472,14 +3472,14 @@ pub const Channel = struct {
                 std.crypto.secureZero(u8, o);
                 ch.allocator.free(o);
             };
-            if (ch.security) |sec| if (sec.mode != .none) {
+            if (ch.security) |*sec| if (sec.mode != .none) {
                 var header_bytes: [8]u8 = undefined;
                 header_bytes[0..3].* = chunk.header.message_type.code().*;
                 header_bytes[3] = @backingInt(chunk.header.chunk_type);
                 std.mem.writeInt(u32, header_bytes[4..8], chunk.header.message_size, .little);
                 opened = switch (message_type) {
                     .open_secure_channel => blk: {
-                        const creds = sec.credentials orelse @panic("opcua security: SecurityMode != none requires ClientCredentials");
+                        const creds: *const security.ClientCredentials = if (sec.credentials) |*c| c else @panic("opcua security: SecurityMode != none requires ClientCredentials");
                         const server_cert = sec.server_certificate orelse @panic("opcua security: SecurityMode != none requires a pinned server certificate");
                         break :blk try security.openAsymmetricMessage(ch.allocator, sec.policy, &header_bytes, chunk.body, &creds.private_key, server_cert);
                     },

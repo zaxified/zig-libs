@@ -661,7 +661,7 @@ pub const SecurityContext = struct {
 /// `.none` and when `insecure_allow_key_length_outside_policy` is set.
 pub fn checkContextKeyLengths(ctx: *const SecurityContext) (CertificatePublicKeyError || KeyLengthError)!void {
     if (ctx.insecure_allow_key_length_outside_policy or ctx.mode == .none) return;
-    if (ctx.credentials) |c| {
+    if (ctx.credentials) |*c| {
         if (!ctx.policy.allowsKeyBits(c.public_key.bits())) return error.KeyLengthOutOfPolicy;
     }
     if (ctx.server_certificate) |cert| _ = try certificatePublicKeyForPolicy(ctx.policy, cert);

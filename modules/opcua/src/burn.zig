@@ -54,12 +54,14 @@ pub const rsa_burn = 256 * 1024;
 /// Client request methods (`Session.*`, `Subscription.*`, `SecureChannel.close`):
 /// one service round trip through `services.Channel` — encode, seal (copies of
 /// the security context live in these frames), socket write/read, open, decode.
-/// Per request, so kept moderate (not yet measured).
-pub const req_burn = 32 * 1024;
+/// Measured 2026-12-05 (ReleaseFast, live loopback probe): a secured `readAttribute` reaches ~142 KB (the
+/// `services.Channel.call` frame holds the chunk buffers), so 32 KiB left ~110 KB of request data below the burn.
+pub const req_burn = 160 * 1024;
 
 /// `SecureChannel.open`: the OPN exchange — two RSA operations and the nonce
-/// derivation, on top of a request round trip (one-shot; not yet measured).
-pub const open_burn = 128 * 1024;
+/// derivation, on top of a request round trip (one-shot). Measured 2026-12-05: its frames sit ~230 KB deep before
+/// the `rsa` module's own 256 KiB burn starts, hence 256 KiB (128 KiB left the 128..230 KB band unzeroed).
+pub const open_burn = 256 * 1024;
 
 /// `Connection.tick`: the server's whole per-event state machine, including
 /// the RSA work of an OpenSecureChannel and the symmetric chunk open/seal

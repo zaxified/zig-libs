@@ -4,14 +4,22 @@
 //! (`testkit.stackprobe`): residue below each burn, and the channel keys / RSA
 //! private key / password as needles in any frame. ReleaseFast only
 //! (`skipUnlessOptimized`, a runtime skip, so the body is type-checked in every
-//! mode). Not probed: `SecureChannel.open`, the `Session`/`Subscription`
-//! request methods and `Connection.tick` (they need a live peer; their burns
-//! sit over the probed leaves and are not measured).
+//! mode). The live client path (`SecureChannel.open`, `Session.create` /
+//! `activate` / `readAttribute` / `close`, `SecureChannel.close`) is probed in
+//! the last test against `server_interop.Driver` over a loopback socket. Not
+//! probed: `Connection.tick` (the server loop runs on the driver's own thread,
+//! whose stack the probe does not read) and the `Subscription` methods (same
+//! `req_burn` as the probed `Session` ones).
 
 const std = @import("std");
 const security = @import("security.zig");
 const encoding = @import("encoding.zig");
 const sp = @import("testkit").stackprobe;
+const builtin = @import("builtin");
+const transport = @import("transport.zig");
+const root = @import("root.zig");
+const burn = @import("burn.zig");
+const server_interop = @import("server_interop.zig");
 
 const P = sp.Probe(.{ .window = 512 * 1024 }); // must exceed rsa_burn (256 KiB) plus the burn top
 const gpa = std.heap.page_allocator; // global-alloc-ok: leaks the probed calls' result slices on purpose; file-scope fixtures outlive the test block
@@ -143,4 +151,135 @@ test "STACKPROBE: asymmetricDecrypt / asymmetricSign / aes128CbcEncrypt / aes128
     asym_ct = try security.asymmetricEncrypt(gpa, .basic256sha256, &password, server.public_key, prng.random());
     _ = try P.run("asymmetricDecrypt", asymDecW, .{@as([]const u8, asym_ct)}, &.{ std.mem.asBytes(&server.private_key), &password }, .{});
     _ = try P.run("asymmetricSign", asymSignW, .{@as([]const u8, "opcua probe message")}, &.{std.mem.asBytes(&client.private_key)}, .{});
+}
+
+// ── the live client path over a loopback socket ─────────────────────────────
+
+const Live = sp.Probe(.{ .window = 512 * 1024, .repeats = 1 }); // one connection per call: no repeats
+const live_port: u16 = 4842; // the interop tests use 4840/4841
+const live_url = "opc.tcp://localhost:4842";
+
+var live_read_buf: [64 * 1024]u8 = undefined;
+var live_write_buf: [64 * 1024]u8 = undefined;
+var live_stream: std.Io.net.Stream = undefined;
+var live_reader: std.Io.net.Stream.Reader = undefined;
+var live_writer: std.Io.net.Stream.Writer = undefined;
+var live_conn: transport.Connection = undefined;
+var live_channel: root.SecureChannel = undefined;
+var live_session: root.Session = undefined;
+
+const LiveStop = struct {
+    var flag: std.atomic.Value(bool) = .init(false);
+    fn call(ctx: *anyopaque) bool {
+        _ = ctx;
+        return flag.load(.acquire);
+    }
+    fn serveThread(d: *server_interop.Driver) void {
+        var dummy: u8 = 0;
+        d.serve(.{
+            .deadline_ms = 120_000,
+            .vary_value = false,
+            .stop_when = .{ .ctx = &dummy, .call = call, .every_ms = 20 },
+        }) catch {};
+    }
+};
+
+fn liveDial(io: std.Io, host: []const u8) !void {
+    const addr = try std.Io.net.IpAddress.parse(host, live_port);
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        if (addr.connect(io, .{ .mode = .stream })) |s| {
+            live_stream = s;
+            break;
+        } else |err| if (attempt >= 40) return err;
+        server_interop.sleepMs(50);
+    }
+    live_reader = live_stream.reader(io, &live_read_buf);
+    live_writer = live_stream.writer(io, &live_write_buf);
+    live_conn = transport.Connection.init(&live_reader.interface, &live_writer.interface);
+    _ = try live_conn.hello(.{
+        .protocol_version = 0,
+        .receive_buffer_size = 65536,
+        .send_buffer_size = 65536,
+        .max_message_size = 0,
+        .max_chunk_count = 0,
+        .endpoint_url = live_url,
+    });
+}
+
+var live_key_img: [@sizeOf(security.ChannelKeys)]u8 = undefined;
+
+/// `SecureChannel.open`, then the derived keys copied into static storage so
+/// they are a needle (the channel itself also holds the client's RSA key).
+fn openW(conn: *transport.Connection, opts: root.SecureChannel.OpenOptions, out: *root.SecureChannel) !void {
+    try root.SecureChannel.open(conn, gpa, opts, out);
+    live_key_img = std.mem.asBytes(&out.io.security.?.keys.?).*;
+}
+
+fn createSessionW(ch: *root.SecureChannel, out: *root.Session) !void {
+    out.* = try root.Session.create(ch, gpa, .{
+        .client_description = .{
+            .application_uri = "urn:zig-libs:opcua:probe-client",
+            .product_uri = "urn:zig-libs:opcua",
+            .application_name = .{ .locale = "en", .text = "probe client" },
+            .application_type = .client,
+            .gateway_server_uri = null,
+            .discovery_profile_uri = null,
+            .discovery_urls = null,
+        },
+        .endpoint_url = live_url,
+    });
+}
+
+fn readW(s: *root.Session) !void {
+    const dv = try s.readAttribute(server_interop.answer_node, @import("services.zig").attribute_id.value);
+    std.mem.doNotOptimizeAway(&dv);
+}
+
+test "STACKPROBE: live Basic256Sha256 SignAndEncrypt client path leaves no channel key on the dead stack" {
+    try sp.skipUnlessOptimized();
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    try setup();
+
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var driver: server_interop.Driver = undefined;
+    driver.initWith(gpa, io, .{ .secure = true, .port = live_port, .endpoint_url = live_url }) catch return error.SkipZigTest;
+    defer driver.deinit();
+    LiveStop.flag.store(false, .release);
+    const thread = std.Thread.spawn(.{}, LiveStop.serveThread, .{&driver}) catch return error.SkipZigTest;
+    defer thread.join();
+    defer LiveStop.flag.store(true, .release);
+
+    liveDial(io, driver.bound_host) catch return error.SkipZigTest;
+    defer live_stream.close(io);
+
+    // 2048 bits: the server driver enforces the policy's key-length band on the client certificate.
+    var live_client: security.ClientCredentials = undefined;
+    try security.ClientCredentials.generateSelfSigned(gpa, prng.random(), .{
+        .modulus_bits = 2048,
+        .common_name = "opcua-probe-live-client",
+        .not_before = "260101000000Z",
+        .not_after = "270101000000Z",
+        .application_uri = "urn:zig-libs:opcua:probe-client",
+    }, &live_client);
+    const sec: security.SecurityContext = .{
+        .policy = .basic256sha256,
+        .mode = .sign_and_encrypt,
+        .credentials = live_client,
+        .server_certificate = driver.creds.?.certificate_der,
+        .random = prng.random(),
+    };
+    // Needle: the derived channel keys. Not the client's RSA key: `SecureChannel.open` still leaves copies of it on
+    // the dead stack through `OpenOptions.security.credentials` (by value, API); see SPEC.md Backlog.
+    const chan: []const u8 = &live_key_img;
+
+    _ = try Live.run("SecureChannel.open", openW, .{ &live_conn, .{ .security = sec }, &live_channel }, &[_][]const u8{chan}, .{});
+    _ = try Live.run("Session.create", createSessionW, .{ &live_channel, &live_session }, &[_][]const u8{chan}, .{});
+    _ = try Live.run("Session.activate", root.Session.activate, .{ &live_session, null }, &[_][]const u8{chan}, .{});
+    _ = try Live.run("Session.readAttribute", readW, .{&live_session}, &[_][]const u8{chan}, .{});
+    _ = try Live.run("Session.close", root.Session.close, .{ &live_session, true }, &[_][]const u8{chan}, .{});
+    _ = try Live.run("SecureChannel.close", root.SecureChannel.close, .{&live_channel}, &[_][]const u8{chan}, .{});
 }

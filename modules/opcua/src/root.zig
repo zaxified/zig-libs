@@ -246,7 +246,7 @@ pub const SecureChannel = struct {
     fn renewBody(ch: *SecureChannel, now_ms: i64, options: RenewOptions) services.ServiceError!void {
         // Not opened yet, or closed (the keys are gone): nothing to renew.
         if (ch.io.channel_id == 0) return error.InvalidSecureMessage;
-        if (ch.io.security) |sec| if (sec.mode != .none and sec.keys == null) return error.InvalidSecureMessage;
+        if (ch.io.security) |*sec| if (sec.mode != .none and sec.keys == null) return error.InvalidSecureMessage;
         try ch.exchange(.renew, options.requested_lifetime_ms orelse ch.token_lifetime_ms, options.timeout_hint_ms, now_ms);
     }
 
@@ -263,7 +263,7 @@ pub const SecureChannel = struct {
     /// checked and, when secured, the new keys derived).
     fn exchange(ch: *SecureChannel, request_type: services.SecurityTokenRequestType, requested_lifetime_ms: u32, timeout_hint_ms: u32, now_ms: i64) services.ServiceError!void {
         const allocator = ch.io.allocator;
-        const security_mode: services.MessageSecurityMode = if (ch.io.security) |sec| sec.mode else .none;
+        const security_mode: services.MessageSecurityMode = if (ch.io.security) |*sec| sec.mode else .none;
         const secure = security_mode != .none;
 
         // OPC 10000-6 §6.7.5: the nonce length matches the symmetric key
@@ -392,12 +392,18 @@ pub const Session = struct {
 
     /// Perform the CreateSession request/response.
     pub fn create(channel: *SecureChannel, allocator: std.mem.Allocator, options: CreateOptions) services.ServiceError!Session {
+        // `rsa_burn`: the secured path verifies the server's signature (RSA), measured to reach ~200 KB.
+        return burn.run(burn.rsa_burn, services.ServiceError!Session, createBody, .{ channel, allocator, options });
+    }
+
+    fn createBody(channel: *SecureChannel, allocator: std.mem.Allocator, options: CreateOptions) services.ServiceError!Session {
         var session: Session = .{ .channel = channel, .allocator = allocator };
 
         // Over a Sign/SignAndEncrypt channel the server validates that
         // ClientCertificate matches the channel's client certificate and
         // signs ClientNonce back (OPC 10000-4 §5.6.2.2) — both must be real.
-        const chan_sec = channel.io.security;
+        // By pointer: a by-value copy of the context would park the client's RSA key in this frame.
+        const chan_sec: ?*const security.SecurityContext = if (channel.io.security) |*s| s else null;
         const secure = chan_sec != null and chan_sec.?.mode != .none;
         var session_nonce: [32]u8 = undefined;
         if (secure) chan_sec.?.random.?.bytes(&session_nonce);
@@ -484,6 +490,11 @@ pub const Session = struct {
     /// advertised an Anonymous policy — several servers, e.g. open62541,
     /// accept an empty PolicyId for compatibility).
     pub fn activate(session: *Session, policy_id: ?[]const u8) services.ServiceError!void {
+        // `rsa_burn`: the secured path signs with the client's RSA private key.
+        return burn.run(burn.rsa_burn, services.ServiceError!void, activateBody, .{ session, policy_id });
+    }
+
+    fn activateBody(session: *Session, policy_id: ?[]const u8) services.ServiceError!void {
         const resolved_policy_id = policy_id orelse (session.findAnonymousPolicyId() orelse "");
 
         var token_buf = std.Io.Writer.Allocating.init(session.allocator);
@@ -498,7 +509,7 @@ pub const Session = struct {
         // serverCertificate ‖ serverNonce (OPC 10000-4 §5.6.3.2, "SignedData"
         // — open62541 `checkSignature` verifies exactly this
         // concatenation). Null at SecurityMode=None, as before.
-        const chan_sec = session.channel.io.security;
+        const chan_sec: ?*const security.SecurityContext = if (session.channel.io.security) |*s| s else null;
         const secure = chan_sec != null and chan_sec.?.mode != .none;
         var signature_bytes: ?[]u8 = null;
         defer if (signature_bytes) |s| session.allocator.free(s);
