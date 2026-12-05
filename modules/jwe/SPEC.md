@@ -277,9 +277,31 @@ Run: `scripts/modtest jwe`. Tests sit beside the code (`src/root.zig`, `enc.zig`
 
 **What the tests actually contain.** RFC 7516 App A full-token KAT (kat_rfc7516.zig) + RFC 7518 App B/C KATs
 
+## Performance
+
+`zig build bench-jwe` (`tools/bench.zig`; ours only, no foreign side, so the card's line stays `not measured` as to a ratio and no
+claim is made against go-jose, which `tools/interop.zig` uses as an interop oracle only). measured 2026-12-05, bench shield (`~/workspace/qap/bench/shield.sh`: bench cpu 3, sibling 7 idle), ReleaseFast LLVM, Zig 0.17.1, x86_64 desktop. Compact serialization,
+`encryptCompact` / `decryptCompact` including the header JSON and base64url, the plaintext returned bytes compared on setup; five runs
+of the binary (each row the best of five batches), median [min-max]:
+
+| alg + enc | plaintext | encrypt us | decrypt us | MB/s enc / dec |
+|---|--:|--:|--:|--:|
+| `dir` + `A256GCM` | 64 B | 1.37 [1.33-1.45] | 2.56 [2.56-2.59] | 47 / 25 |
+| `dir` + `A256GCM` | 4 KiB | 5.58 [5.48-5.71] | 5.83 [5.76-5.98] | 734 / 702 |
+| `dir` + `A256GCM` | 1 MiB | 2188 [2107-2260] | 1829 [1763-1871] | 479 / 573 |
+| `dir` + `A256CBC-HS512` | 64 B | 2.97 [2.81-3.11] | 4.18 [4.15-4.30] | 22 / 15 |
+| `dir` + `A256CBC-HS512` | 4 KiB | 21.1 [20.3-21.3] | 15.9 [15.6-16.4] | 195 / 258 |
+| `dir` + `A256CBC-HS512` | 1 MiB | 5717 [5557-5871] | 4082 [4015-4209] | 183 / 257 |
+| `A256KW` + `A256GCM` | 64 B | 2.77 [2.71-2.90] | 3.98 [3.96-4.15] | 23 / 16 |
+| `A256KW` + `A256GCM` | 4 KiB | 6.94 [6.83-7.14] | 7.20 [7.14-7.74] | 590 / 569 |
+| `A256KW` + `A256GCM` | 1 MiB | 2096 [2045-2192] | 1791 [1739-1867] | 500 / 586 |
+
+The module has no default pair; `dir` + `A256GCM` is the usual token shape. A small token costs 1.4 to 4 us, dominated by the header
+and base64; from 4 KiB up the content cipher decides, and `A256GCM` runs at the `aesgcm` module's speed (the AES-GCM bulk path the
+Zig 0.17 #36256 change had slowed on the std side). The 1 MiB `A256GCM` figure (about 0.5 GB/s) is below `aesgcm`'s own bulk
+rate; where the rest goes (base64url, copies) was not profiled.
+
 ## Backlog / deferred
 
 - **ML-KEM key management** (PQ audit 2026-12-03): no post-quantum `alg`; draft-ietf-jose-pqc-kem defines ML-KEM (and hybrid) key agreement for JWE, and `hpke`/`mlkem` have the parts. Waits for registered `alg` names (and a go-jose or panva/jose release to interoperate with).
 
-- *BOUNCED (quiet-host):* **Performance not measured** — the AES-GCM bulk path runs in `aesgcm` (see its Performance); jwe has no
-  bench of its own. Needs a quiet host for numbers (quiet phase).
