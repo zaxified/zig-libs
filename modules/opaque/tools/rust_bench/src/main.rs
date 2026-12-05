@@ -106,6 +106,31 @@ fn main() {
         "register" => time_it(|| register(&setup)),
         "login" => time_it(|| login(&setup, &record)),
         "login_server" => time_it(|| login_server(&setup, &record, &ke1)),
+        // Per-operation workloads (diagnosis of the register/login ratios): one variable-base
+        // multiplication, one hash-to-group (from_uniform_bytes), one compress+decompress.
+        "mul" => {
+            use curve25519_dalek::{ristretto::RistrettoPoint, scalar::Scalar};
+            let mut w = [0u8; 64];
+            for (i, b) in w.iter_mut().enumerate() { *b = (i * 131 + 7) as u8; }
+            let p = RistrettoPoint::from_uniform_bytes(&w);
+            let mut sb = [0u8; 32];
+            for (i, b) in sb.iter_mut().enumerate() { *b = (i * 29 + 3) as u8; }
+            let s = Scalar::from_bytes_mod_order(sb);
+            time_it(|| (std::hint::black_box(p) * std::hint::black_box(s)).compress().as_bytes()[0] as usize)
+        }
+        "h2g" => {
+            use curve25519_dalek::ristretto::RistrettoPoint;
+            let mut w = [0u8; 64];
+            for (i, b) in w.iter_mut().enumerate() { *b = (i * 131 + 7) as u8; }
+            time_it(|| RistrettoPoint::from_uniform_bytes(std::hint::black_box(&w)).compress().as_bytes()[0] as usize)
+        }
+        "codec" => {
+            use curve25519_dalek::ristretto::RistrettoPoint;
+            let mut w = [0u8; 64];
+            for (i, b) in w.iter_mut().enumerate() { *b = (i * 131 + 7) as u8; }
+            let c = RistrettoPoint::from_uniform_bytes(&w).compress();
+            time_it(|| std::hint::black_box(c).decompress().unwrap().compress().as_bytes()[0] as usize)
+        }
         other => panic!("unknown workload {other}"),
     };
     println!("{name}\t{ns:.1}\t{count}");
