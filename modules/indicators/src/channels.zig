@@ -419,3 +419,16 @@ test "kc: the fused steady loop is bitwise the stream (periods, ATR period 1, un
         }
     }
 }
+
+test "donchian: every slice's length is compared with the input's" {
+    var h = [_]f64{ 3, 4, 5, 6, 7 };
+    var l = [_]f64{ 1, 2, 3, 4, 5 };
+    var u: [5]f64 = undefined;
+    var m: [5]f64 = undefined;
+    var lo: [5]f64 = undefined;
+    _ = try donchian(f64, &h, &l, &u, &m, &lo, .{ .period = 2 });
+    try testing.expectError(error.BadParam, donchian(f64, &h, l[0..4], &u, &m, &lo, .{ .period = 2 }));
+    try testing.expectError(error.BadParam, donchian(f64, &h, &l, u[0..4], &m, &lo, .{ .period = 2 }));
+    try testing.expectError(error.BadParam, donchian(f64, &h, &l, &u, m[0..4], &lo, .{ .period = 2 }));
+    try testing.expectError(error.BadParam, donchian(f64, &h, &l, &u, &m, lo[0..4], .{ .period = 2 }));
+}

@@ -495,3 +495,20 @@ test "bbands: a NaN poisons the running sums and the variance (as in TA-Lib)" {
     try testing.expect(!std.math.isNan(u[1]));
     for (2..6) |i| try testing.expect(std.math.isNan(u[i]) and std.math.isNan(m[i]) and std.math.isNan(l[i]));
 }
+
+test "bbands: a NaN in the variance window gives NaN bands even when the average itself is finite (MA disabled = the price)" {
+    var xs: [300]f64 = undefined;
+    th.walk(&xs, 5);
+    xs[20] = std.math.nan(f64);
+    var u: [300]f64 = undefined;
+    var m: [300]f64 = undefined;
+    var l: [300]f64 = undefined;
+    for ([_][2]f64{ .{ 2.0, 2.0 }, .{ 2.0, 1.5 } }) |dev| {
+        _ = try bbands(f64, &xs, &u, &m, &l, .{ .period = 5, .ma = .disabled, .dev_up = dev[0], .dev_dn = dev[1] });
+        for (21..25) |i| {
+            try testing.expectEqual(xs[i], m[i]); // the "average" is the price itself: finite
+            try testing.expect(std.math.isNan(u[i]));
+            try testing.expect(std.math.isNan(l[i]));
+        }
+    }
+}

@@ -824,3 +824,30 @@ test "hma on every short length equals the stream; mfi around its ring threshold
     _ = try ind.mfi(f64, &pz, &pz, &pz, &vz, &oz, .{ .period = 3 });
     try testing.expectEqual(@as(f64, 100.0), oz[4]);
 }
+
+test "allFiniteNonzero: the scalar tail (length not a multiple of 4) is checked too" {
+    try std.testing.expect(allFiniteNonzero(&[_]f64{ 1, 2, 3, 4, 5, 6, 7 }));
+    try std.testing.expect(allFiniteNonzero(&[_]f64{ -1, 2, -3 }));
+    try std.testing.expect(!allFiniteNonzero(&[_]f64{ 1, 2, 3, 4, 0 }));
+    try std.testing.expect(!allFiniteNonzero(&[_]f64{ 1, 2, 3, 4, 5, -0.0 }));
+    try std.testing.expect(!allFiniteNonzero(&[_]f64{ 1, 2, 3, 4, 5, std.math.inf(f64) }));
+    try std.testing.expect(!allFiniteNonzero(&[_]f64{ 1, 2, 3, 4, std.math.nan(f64), 6, 7 }));
+    try std.testing.expect(!allFiniteNonzero(&[_]f64{ 0, 1, 2 }));
+}
+
+test "extBatch: periods at and above the stack block cap (256) equal a window rescan" {
+    var prng = std.Random.DefaultPrng.init(0x256);
+    const r = prng.random();
+    var x: [1700]f64 = undefined;
+    for (&x) |*e| e.* = r.float(f64) * 10.0 - 5.0;
+    var got: [1700]f64 = undefined;
+    for ([_]usize{ 255, 256, 257, 300, 513 }) |per| {
+        for ([_]usize{ x.len, 3 * per + 7, 2 * per }) |len| {
+            const lb = try max(f64, x[0..len], got[0..len], .{ .period = per });
+            try std.testing.expectEqual(per - 1, lb);
+            for (lb..len) |i| try std.testing.expectEqual(std.mem.max(f64, x[i + 1 - per .. i + 1]), got[i]);
+            _ = try min(f64, x[0..len], got[0..len], .{ .period = per });
+            for (lb..len) |i| try std.testing.expectEqual(std.mem.min(f64, x[i + 1 - per .. i + 1]), got[i]);
+        }
+    }
+}

@@ -1013,6 +1013,8 @@ test "cksp: the block-wise pass equals the generic core bit for bit (f64 and f32
         .{ .period = 10, .stop_period = 9, .unstable = .auto4 },
         .{ .period = 300, .stop_period = 300 },
         .{ .period = 800, .stop_period = 5 },
+        .{ .period = 20, .stop_period = 200 }, // a short period with a stop window beyond the chunk buffers' 128
+        .{ .period = 128, .stop_period = 129 },
     };
     for (params) |p| {
         const lb = try cksp(f64, gpa, &h, &l, &c, &got[0], &got[1], p);
@@ -1056,4 +1058,77 @@ test "cksp: the block-wise pass equals the generic core bit for bit (f64 and f32
     lb2[300] = -1e308;
     try std.testing.expect(ckspBlocks(f64, gpa, &hb, &lb2, &c, &got[0], &got[1], .{ .multiplier = 1e30 }) == null);
     _ = try cksp(f64, gpa, &hb, &lb2, &c, &got[0], &got[1], .{ .multiplier = 1e30 });
+}
+
+test "cksp: an overflowing stop is caught in the vector lanes and in the scalar tail of a chunk alike" {
+    const gpa = std.testing.allocator;
+    const p: CkspParams = .{ .multiplier = 1e30 };
+    const fs = CkspCore.firstStop(p);
+    var out: [2][600]f64 = undefined;
+    // (a) every chunk a multiple of 4 bars: only the lanes see the overflow (an infinite true range stays in the ATR)
+    {
+        const n = fs + 4 * 100;
+        var h: [600]f64 = undefined;
+        var l: [600]f64 = undefined;
+        var c: [600]f64 = undefined;
+        th.walkBars(h[0..n], l[0..n], c[0..n], 3);
+        h[fs + 10] = 1e308;
+        l[fs + 10] = -1e308;
+        try std.testing.expect(ckspBlocks(f64, gpa, h[0..n], l[0..n], c[0..n], out[0][0..n], out[1][0..n], p) == null);
+    }
+    // (b) a 3-bar scalar tail, the overflow in its last bar only
+    {
+        const n = fs + 4 * 100 + 3;
+        var h: [600]f64 = undefined;
+        var l: [600]f64 = undefined;
+        var c: [600]f64 = undefined;
+        th.walkBars(h[0..n], l[0..n], c[0..n], 3);
+        try std.testing.expect(ckspBlocks(f64, gpa, h[0..n], l[0..n], c[0..n], out[0][0..n], out[1][0..n], p) != null);
+        h[n - 1] = 1e308;
+        l[n - 1] = -1e308;
+        try std.testing.expect(ckspBlocks(f64, gpa, h[0..n], l[0..n], c[0..n], out[0][0..n], out[1][0..n], p) == null);
+    }
+}
+
+test "sar: a low equal to the projected SAR reverses the trend (the comparison is <=), batch and stream agree" {
+    const n = 40;
+    var h: [n]f64 = undefined;
+    var l: [n]f64 = undefined;
+    var c: [n]f64 = undefined;
+    th.walkBars(&h, &l, &c, 0x77);
+    var out: [n]f64 = undefined;
+    // an uptrend of 30 bars, so the SAR is long and well below the lows; then set the low of bar k to the SAR it is compared with
+    for (0..n) |i| {
+        h[i] = 100.0 + @as(f64, @floatFromInt(i)) * 2.0;
+        l[i] = h[i] - 1.0;
+    }
+    const k = 25;
+    _ = try sar(f64, &h, &l, &out, .{});
+    l[k] = out[k]; // out[k] is the projected SAR bar k is tested against (no reversal at k yet)
+    var got: [n]f64 = undefined;
+    var want: [n]f64 = undefined;
+    _ = try sar(f64, &h, &l, &got, .{});
+    _ = try hist.batch(f64, SarCoreT, .{ &h, &l }, .{&want}, SarParams{}, &.{});
+    try th.expectSameBits(&want, &got);
+    // the touch reversed it: the SAR of bar k is the old extreme point, raised to the bar's high (TA-Lib's reversal), above its low
+    try std.testing.expectEqual(h[k], got[k]);
+}
+
+test "sar and cksp: a short low or output slice is BadParam, a zero in the scalar tail of the plain-input scan is seen" {
+    var h = [_]f64{ 10, 11, 12, 13, 14 };
+    var l = [_]f64{ 9, 10, 11, 12, 13 };
+    var o: [5]f64 = undefined;
+    try std.testing.expectError(error.BadParam, sar(f64, &h, l[0..4], &o, .{}));
+    try std.testing.expectError(error.BadParam, sar(f64, &h, &l, o[0..4], .{}));
+    // 7 bars: the vector scan covers 4, the 3-bar scalar tail must see a zero low
+    const gpa = std.testing.allocator;
+    var hh = [_]f64{ 10, 11, 12, 13, 14, 15, 16 };
+    var ll = [_]f64{ 9, 10, 11, 12, 13, 14, 15 };
+    var cc = [_]f64{ 9.5, 10.5, 11.5, 12.5, 13.5, 14.5, 15.5 };
+    var a: [7]f64 = undefined;
+    var b: [7]f64 = undefined;
+    try std.testing.expect(ckspInputsPlain(f64, &hh, &ll, &cc));
+    ll[6] = 0.0;
+    try std.testing.expect(!ckspInputsPlain(f64, &hh, &ll, &cc));
+    _ = try cksp(f64, gpa, &hh, &ll, &cc, &a, &b, .{ .period = 2, .stop_period = 2 });
 }

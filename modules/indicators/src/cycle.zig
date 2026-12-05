@@ -1061,3 +1061,47 @@ test "ht functions: BadParam for a huge unstable, length mismatch; nan skip; f32
     _ = try htDcperiod(f64, &x64, &o64, .{});
     for (o32[32..], o64[32..]) |p, q| try testing.expectEqual(@as(f32, @floatCast(q)), p);
 }
+
+fn hbarAt(sp: f64) HBar {
+    return .{ .n = 0, .x = 0.0, .smoothed = 0.0, .q1 = 0.0, .ip1 = 0.0, .period = 0.0, .smooth_period = sp, .slot = 0 };
+}
+
+test "Hil.transform: a period estimate needs BOTH re and im non-zero (one exactly zero leaves the period)" {
+    // all stages zero: ip2 = q2 = 0, so re' = 0.8 re and im' = 0.8 im
+    var h = Hil(true){ .start = 0, .period = 20.0, .smooth_period = 20.0, .re = 1.0, .im = 0.0 };
+    var b = h.transform(0, 100, 0.0, 0.0, 0);
+    // im == 0: no atan(0) = 0 -> 360 / 0 = inf: the period stays 20 (0.2 * 20 + 0.8 * 20)
+    try std.testing.expectApproxEqAbs(@as(f64, 20.0), b.period, 1e-12);
+    h = Hil(true){ .start = 0, .period = 20.0, .smooth_period = 20.0, .re = 0.0, .im = 1.0 };
+    b = h.transform(0, 100, 0.0, 0.0, 0);
+    // re == 0: atan(im / 0) = pi / 2 would give a period of 4 (clamped to 13.4): not taken, the period stays 20
+    try std.testing.expectApproxEqAbs(@as(f64, 20.0), b.period, 1e-12);
+}
+
+test "Hil: periodInt reaches 50, dcPhase's zero-imaginary branches and the 315 wrap, rawAverage over an empty period" {
+    const H = Hil(true);
+    // (int)(sp + 0.5) capped at the rings' depth 50: 49.6 -> 50, 1e12 -> 50, a NaN or a negative period -> 0
+    try std.testing.expectEqual(@as(usize, 50), H.periodInt(hbarAt(49.6)));
+    try std.testing.expectEqual(@as(usize, 50), H.periodInt(hbarAt(1e12)));
+    try std.testing.expectEqual(@as(usize, 49), H.periodInt(hbarAt(48.9)));
+    try std.testing.expectEqual(@as(usize, 0), H.periodInt(hbarAt(std.math.nan(f64))));
+    try std.testing.expectEqual(@as(usize, 0), H.periodInt(hbarAt(-3.0)));
+    var h = H{ .start = 0 };
+    // an all-zero smoothed history: real = imag = 0, the phase is kept: phase + 90 + 360 / sp = 10 + 90 + 18
+    try std.testing.expectEqual(@as(f64, 118.0), h.dcPhase(hbarAt(20.0), 10.0));
+    // the wrap: 207.5 + 90 + 18 = 315.5 > 315 -> -44.5
+    try std.testing.expectEqual(@as(f64, -44.5), h.dcPhase(hbarAt(20.0), 207.5));
+    // period 2 (sp = 1.5): the two smoothed values v, v give imag = v + cos(pi) v = 0 exactly and real = sin(pi) v = +-1.2e-16:
+    // real > 0 adds 90, real < 0 subtracts 90, then + 90 + 360 / 1.5 = 240 (and the 315 wrap)
+    h.sm[0] = 1.0;
+    h.sm[49] = 1.0;
+    try std.testing.expectEqual(@as(f64, 60.0), h.dcPhase(hbarAt(1.5), 0.0)); // 0 + 90 + 90 + 240 = 420 -> 60
+    h.sm[0] = -1.0;
+    h.sm[49] = -1.0;
+    try std.testing.expectEqual(@as(f64, 240.0), h.dcPhase(hbarAt(1.5), 0.0)); // 0 - 90 + 90 + 240
+    // rawAverage over an empty period (a NaN smooth period) is 0, not 0 / 0
+    try std.testing.expectEqual(@as(f64, 0.0), h.rawAverage(hbarAt(std.math.nan(f64))));
+    h.raw[0] = 4.0;
+    h.raw[49] = 8.0;
+    try std.testing.expectEqual(@as(f64, 6.0), h.rawAverage(hbarAt(1.5))); // newest first: (4 + 8) / 2
+}

@@ -829,3 +829,40 @@ test "macdext: f32 output is the f64 result of the f32-rounded input, rounded on
         };
     }
 }
+
+test "macd: the batch (warm-up fast path, fused tail) is the core step bit for bit with unstable bars, a first seed, signal 1 and an overflowing line" {
+    const n = 120;
+    var xs: [n]f64 = undefined;
+    th.walk(&xs, 91);
+    // an input whose line overflows to +inf and stays there: 30 bars at -big (the slow EMA follows), then +big (the fast EMA follows at once)
+    var big: [n]f64 = undefined;
+    for (&big, 0..) |*v, i| v.* = if (i < 30) -1.7e308 else 1.7e308;
+    const configs = [_]MacdParams{
+        .{},
+        .{ .fast = 3, .slow = 5, .signal = 1 },
+        .{ .fast = 3, .slow = 5, .signal = 2 },
+        .{ .unstable = .{ .bars = 4 } },
+        .{ .fast = 3, .slow = 5, .signal = 1, .unstable = .{ .bars = 3 } },
+        .{ .fast = 2, .slow = 26, .signal = 1 }, // the infinite line lasts several bars: the signal copies it (a fused 0 * inf would be NaN)
+        .{ .seed = .first },
+        .{ .fast = 4, .slow = 9, .signal = 1, .seed = .first },
+    };
+    for ([_]*const [n]f64{ &xs, &big }) |in| {
+        for (configs) |p| {
+            var a: [n]f64 = undefined;
+            var b: [n]f64 = undefined;
+            var h: [n]f64 = undefined;
+            _ = try macd(f64, in, &a, &b, &h, p);
+            var c = try MacdCore.init(p);
+            for (in, 0..) |x, i| {
+                const r = c.step(NoSrc{}, x);
+                const want_m = if (r) |o| o.macd else std.math.nan(f64);
+                const want_s = if (r) |o| o.signal else std.math.nan(f64);
+                const want_h = if (r) |o| o.hist else std.math.nan(f64);
+                try testing.expect(th.sameBits(want_m, a[i]));
+                try testing.expect(th.sameBits(want_s, b[i]));
+                try testing.expect(th.sameBits(want_h, h[i]));
+            }
+        }
+    }
+}

@@ -691,3 +691,37 @@ test "stats cores: batch == stream, peek == update" {
     try K.checkCore(LogReturnCore, .{ .cumulative = true }, .{ .x = &xs });
     try K.checkCore(PercentReturnCore, .{ .length = 3 }, .{ .x = &xs });
 }
+
+test "stats: parameter edges, a flat window of an inexact value, window entropy of a non-trivial distribution, negative q" {
+    var o4: [4]f64 = undefined;
+    var o5: [5]f64 = undefined;
+    // ZSCORE: an infinite multiplier is refused; a flat window of 0.1 (its mean 0.1 * 3 / 3 is off by an ulp) still answers NaN
+    try testing.expectError(error.BadParam, zscoreLookback(.{ .std = std.math.inf(f64) }));
+    var o3: [3]f64 = undefined;
+    _ = try zscore(f64, &[_]f64{ 0.1, 0.1, 0.1 }, &o3, .{ .period = 3 });
+    try testing.expect(std.math.isNan(o3[2]));
+    // ENTROPY window mode on (1,2,3,4): p = (.1,.2,.3,.4), H = -sum p log2 p = 1.8464393446710154 (computed independently)
+    _ = try entropy(f64, &[_]f64{ 1, 2, 3, 4 }, &o4, .{ .period = 4, .mode = .window });
+    try testing.expectApproxEqAbs(@as(f64, 1.8464393446710154), o4[3], 1e-15);
+    // an all-zero window answers NaN in both modes
+    _ = try entropy(f64, &[_]f64{ 0, 0, 0, 0, 0 }, &o5, .{ .period = 2 });
+    try testing.expect(std.math.isNan(o5[4]));
+    // per_bar: bar 1 has window sum 2 + (-1) = 1 and q = -1, a negative probability is NaN (it is not the 0 ln 0 limit)
+    var o3b: [3]f64 = undefined;
+    _ = try entropy(f64, &[_]f64{ 2, -1, 3 }, &o3b, .{ .period = 2 });
+    try testing.expect(std.math.isNan(o3b[2]));
+    // ENTROPY / VOLATILITY: a period of 1 and a degenerate base or annual factor are refused
+    try testing.expectError(error.BadParam, entropyLookback(.{ .period = 1 }));
+    try testing.expectError(error.BadParam, entropyLookback(.{ .base = 0.0 }));
+    try testing.expectError(error.BadParam, volatilityLookback(.{ .period = 1 }));
+    try testing.expectError(error.BadParam, volatilityLookback(.{ .annual = 0.0 }));
+    // MAD and UI: the period range is 2 .. 10000
+    try testing.expectEqual(@as(usize, 9999), try madLookback(.{ .period = 10000 }));
+    try testing.expectError(error.BadParam, madLookback(.{ .period = 10001 }));
+    try testing.expectEqual(@as(usize, 2 * 9999), try uiLookback(.{ .period = 10000 }));
+    try testing.expectError(error.BadParam, uiLookback(.{ .period = 10001 }));
+    try testing.expectError(error.BadParam, uiLookback(.{ .period = 1 }));
+    // MAD median: an infinity in the window answers NaN (the mean kind carries it as arithmetic)
+    _ = try mad(f64, testing.allocator, &[_]f64{ 1, 2, std.math.inf(f64), 4, 5 }, &o5, .{ .period = 5, .kind = .median });
+    try testing.expect(std.math.isNan(o5[4]));
+}

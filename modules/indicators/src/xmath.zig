@@ -574,3 +574,16 @@ test "sinh, cosh, tanh: values and special cases" {
         try testing.expect(ulpsApart(tanh(x), std.math.tanh(x)) <= 3);
     }
 }
+
+test "atan: the sign is kept above 2^54 and for infinity, below 2^-27 the argument itself" {
+    const half_pi_hi: f64 = 1.5707963267948966;
+    try testing.expectEqual(-half_pi_hi, atan(-0x1p55));
+    try testing.expectEqual(-half_pi_hi, atan(-1e300));
+    try testing.expectEqual(-half_pi_hi, atan(-std.math.inf(f64)));
+    try testing.expectEqual(half_pi_hi, atan(0x1p55));
+    try testing.expectEqual(@as(f64, -1e-10), atan(-1e-10));
+    try testing.expectEqual(@as(f64, 1e-10), atan(1e-10));
+    try testing.expect(std.math.isNan(atan(std.math.nan(f64))));
+    // the slow (double-double) path is odd in its argument
+    for ([_]f64{ 0.7, 1.0e-3, 3.25, 123.5, 0x1p40 }) |x| try testing.expectEqual(-atanSlow(x), atanSlow(-x));
+}
