@@ -2069,9 +2069,9 @@ snmp	ReleaseFast	des	1	0	8dcfbd3436b75eab	f7e7b8e6152d7073
 # code): 0 in-file. The software key expansion is still std's masked S-box
 # via subWord (std's soft expandKey has the same posture); see
 # modules/aes192/SPEC.md.
-aes192	ReleaseFast	enc	1	0	690d1e5119f9b83a	0c5f76d6ab016242
-aes192	ReleaseFast	dec	1	0	690d1e5119f9b83a	68602ef849690825
-aes192	ReleaseFast	bitsliced	1	0	54ed5f212e4f0dd5	5ea64f081b0ffcbb
+aes192	ReleaseFast	enc	1	0	00fe96aba2e89369	0c5f76d6ab016242
+aes192	ReleaseFast	dec	1	0	00fe96aba2e89369	68602ef849690825
+aes192	ReleaseFast	bitsliced	1	0	2c12deb173412e4c	5ea64f081b0ffcbb
 # p521 (2026-10-10) — NIST P-521, new module. mul / keygen / sign / ecdh: the
 # secret (scalar, d, seed, ECDH secret) tainted end to end: 0 in-file on all
 # four. The branches the API reveals (range and identity verdicts, r = 0 /
@@ -2557,9 +2557,9 @@ dnp3	ReleaseFast	keys	1	121	98451638ddf07af2	d2337903af778cbe	cpu=x86_64 control
 dnp3	ReleaseFast	keys5	1	121	98451638ddf07af2	d56cf320bfeb21d5	cpu=x86_64 control=4 trap=57
 opcua	ReleaseFast	chunk	1	134	ab1cbd1a50d4a117	17e08703a66ffe0f	cpu=x86_64 control=2 trap=34
 snmp	ReleaseFast	aes	1	312	14bb7aff58fe62a7	07f7c9867f83b17e	cpu=x86_64 control=12 trap=12
-aes192	ReleaseFast	enc	1	128	690d1e5119f9b83a	0c5f76d6ab016242	cpu=x86_64
-aes192	ReleaseFast	dec	1	304	690d1e5119f9b83a	68602ef849690825	cpu=x86_64
-aes192	ReleaseFast	bitsliced	1	128	54ed5f212e4f0dd5	5ea64f081b0ffcbb	cpu=x86_64
+aes192	ReleaseFast	enc	1	128	00fe96aba2e89369	0c5f76d6ab016242	cpu=x86_64
+aes192	ReleaseFast	dec	1	304	00fe96aba2e89369	68602ef849690825	cpu=x86_64
+aes192	ReleaseFast	bitsliced	1	128	2c12deb173412e4c	5ea64f081b0ffcbb	cpu=x86_64
 # jwe, megolm, xmlenc (joined the portable lane 2026-11-18, wave 6). Attributed context by context
 # against a native --stacks run of the same rows; nothing is a branch of these modules' own on a key:
 #   A1  every claim context with a std/crypto/aes/soft.zig frame among its innermost four is a
