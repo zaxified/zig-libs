@@ -17,6 +17,7 @@ const verbs = @import("verbs.zig");
 const ex = @import("expr.zig");
 const dtf = @import("dtfn.zig");
 const tz = @import("tz");
+const knobs = @import("knobs.zig");
 const rs = @import("reshape.zig");
 const ip = @import("interpfn.zig");
 const Column = vm.Column;
@@ -884,7 +885,7 @@ fn inWindow(closed: DynamicClosed, t: i64, lo: i64, up: i64) bool {
 fn groupByDynamicGeneral(a: std.mem.Allocator, f: Frame, spec: DynamicSpec) Error!Frame {
     const ii = try mustIndex(f, spec.index);
     const zn = f.columns[ii].time_zone orelse return groupByDynamicNaive(a, f, spec, null);
-    const zone = tz.find(zn) orelse return error.BadArgument;
+    const zone = knobs.tzFind(zn) orelse return error.BadArgument;
     if (elapsedGrid(spec)) return groupByDynamicNaive(a, f, spec, zone);
     try checkRows(f);
     const cols = try a.dupe(Column, f.columns);
@@ -1250,7 +1251,7 @@ pub fn groupByDynamic(a: std.mem.Allocator, f: Frame, spec: DynamicSpec) Error!F
     const cells = try a.alloc(Value, f.len);
     defer a.free(cells);
     // A zoned index is cut on its wall clock (see `groupByDynamicGeneral`).
-    const zone: ?*const tz.Zone = if (f.columns[ii].time_zone) |zn| (tz.find(zn) orelse return error.BadArgument) else null;
+    const zone: ?*const tz.Zone = if (f.columns[ii].time_zone) |zn| (knobs.tzFind(zn) orelse return error.BadArgument) else null;
     for (cells, 0..) |*c, ri| {
         const v = f.columnAt(ii).get(ri);
         c.* = if (isNullCell(v)) .null else if (zone) |z| try dtf.roundToZoned(a, v, d, .floor, z) else try dtf.truncate(a, v, d);

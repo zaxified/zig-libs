@@ -8,6 +8,7 @@ const std = @import("std");
 const datefmt = @import("datefmt");
 const dtype = @import("dtype.zig");
 const tz = @import("tz");
+const knobs = @import("knobs.zig");
 
 pub const ColumnType = enum {
     int,
@@ -110,7 +111,7 @@ pub const Column = struct {
 
     fn checkZoneAt(self: Column, depth: u8) error{BadArgument}!void {
         if (self.time_zone) |z| {
-            if (self.type != .timestamp or tz.find(z) == null) return error.BadArgument;
+            if (self.type != .timestamp or knobs.tzFind(z) == null) return error.BadArgument;
         }
         if (depth >= max_nesting_depth) return;
         for (self.inner) |c| try checkZoneAt(c, depth + 1);

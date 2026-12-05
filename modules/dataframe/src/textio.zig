@@ -6,6 +6,7 @@
 const std = @import("std");
 const value = @import("value.zig");
 const tz = @import("tz");
+const knobs = @import("knobs.zig");
 
 /// Longest `formatFloat` result: `-1.7976931348623157e+308`.
 pub const max_float_len = 32;
@@ -206,7 +207,7 @@ pub fn formatStampSpace(buf: *[max_stamp_len]u8, us: i64, digits: u8) []const u8
 /// column with a bad zone writes as a naive one, never an error: the writers have no channel
 /// for it, `Column.checkZone` is where it is refused).
 pub fn zoneOf(name: ?[]const u8) ?*const tz.Zone {
-    return tz.find(name orelse return null);
+    return knobs.tzFind(name orelse return null);
 }
 
 /// `+HH:MM` / `-HH:MM` of a UTC offset in seconds (a second part is cut), into `buf`.

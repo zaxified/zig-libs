@@ -42,6 +42,7 @@ const catfn = @import("catfn.zig");
 const textio = @import("textio.zig");
 const jsonio = @import("jsonio.zig");
 const tz = @import("tz");
+const knobs = @import("knobs.zig");
 
 const Frame = frame_mod.Frame;
 const ColBuilder = frame_mod.ColBuilder;
@@ -241,7 +242,7 @@ fn applyTableZones(a: std.mem.Allocator, bytes: []const u8, f: Frame, opts: Json
                 const zn = zone orelse continue;
                 const ci = f.columnIndex(name orelse continue) orelse continue;
                 if (f.columns[ci].type != .timestamp) continue;
-                if (tz.find(zn) == null) return error.BadValue;
+                if (knobs.tzFind(zn) == null) return error.BadValue;
                 if (out == null) out = try a.dupe(Column, f.columns);
                 out.?[ci].time_zone = try a.dupe(u8, zn); // not the caller's bytes: `zn` may slice them
             }

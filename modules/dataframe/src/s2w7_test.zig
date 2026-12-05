@@ -161,13 +161,15 @@ test "the zone follows an expression that keeps an instant an instant" {
     try testing.expectError(error.BadExpr, eval(a, f, .{ .cast = .{ .x = &X, .to = .int, .zone = "UTC" } }));
 }
 
-test "before 1970 the zone shows its state at the epoch (tz.zones has no history)" {
+test "before 1970 the zone shows its state at the epoch (tz.zones has no history); -Ddataframe-tz-history shows the real offset" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     // 1960-06-15T12:00Z was EDT (07:00... 08:00 local) in New York; the table gives EST, 07:00.
     const f = try one(a, "America/New_York", &.{stamp("1960-06-15T12:00:00Z")});
-    try expectInt(7, cellOf(try eval(a, f, .{ .dt = .{ .x = &X, .part = .hour } }), 0));
+    // With `-Ddataframe-tz-history=true` the zone has its history: EDT, 08:00.
+    const want: i64 = if (@import("knobs.zig").tz_history) 8 else 7;
+    try expectInt(want, cellOf(try eval(a, f, .{ .dt = .{ .x = &X, .part = .hour } }), 0));
 }
 
 test "groupByDynamic on a zoned index through the general path (rule D) cuts at local midnight" {

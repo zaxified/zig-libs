@@ -12,11 +12,16 @@
 
 const std = @import("std");
 const zl_options = @import("zl_options");
+const tz = @import("tz");
 
 /// `-Ddataframe-regex`: the regex functions are built in.
 pub const regex_enabled: bool = zl_options.dataframe_regex orelse true;
 /// `-Ddataframe-unicode`: the Unicode text functions are built in.
 pub const unicode_enabled: bool = zl_options.dataframe_unicode orelse true;
+
+/// `-Ddataframe-tz-history`: a zoned column resolves its zone in `tz.full` (the history back to
+/// local mean time, +79 KB) instead of the default table, which starts at 1970. Default off.
+pub const tz_history: bool = zl_options.dataframe_tz_history orelse false;
 
 pub const regex = if (regex_enabled) @import("regex") else regex_off;
 pub const ut = if (unicode_enabled) @import("unitext") else ut_off;
@@ -138,3 +143,9 @@ const ut_off = struct {
         return cp < 0x80 and std.ascii.isDigit(@intCast(cp));
     }
 };
+
+/// The zone a name names, in the table the build chose (`tz_history`): `null` for an unknown
+/// name. Every zoned conversion of the module looks its zone up here.
+pub fn tzFind(name: []const u8) ?*const tz.Zone {
+    return if (tz_history) tz.full.find(name) else tz.find(name);
+}

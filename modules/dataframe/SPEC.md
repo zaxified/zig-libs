@@ -873,7 +873,7 @@ field gets pandas' `"tz"`. Reading: `TypeOverride.time_zone` (CSV, JSON, NDJSON)
 offset or `Z` is that instant, **a cell without one is read as UTC (polars; pandas reads the wall clock in the zone)**;
 `readJson` with `orient = .table` takes the schema field's `tz` for a timestamp column (`parse_dates`). Offsets are
 `tz.zones`' (from 1970 on; earlier instants get the zone's state at the epoch, which the 1960 New York summer vector
-shows and the replay lists as known — `tz.full`'s history would add about 79 KB to every binary that calls `mutate`).
+shows and the replay lists as known; `-Ddataframe-tz-history=true` makes every zone lookup of the module use `tz.full`, the history back to local mean time, which adds about 79 KB to every binary that calls `mutate`, § Build options).
 The vectors are `src/oracle2g_vectors.json` (`tools/oracle2g.py`, 136 cases: wall-clock fields in four zones around the
 DST changes and before 1970, `strftime`, `replace_time_zone` under every policy, `truncate`, comparison, casts,
 `group_by_dynamic`/`resample`, text I/O).
@@ -1223,13 +1223,14 @@ block of 2 MiB or more (`src/frame.zig`).
 
 ## Build options
 
-Consumer build options (CONVENTIONS §4.2). Both are explicit-only: `-Dprofile=small` leaves them alone, so the
-`small` lane's test run stays on the full build (a consumer that wants the small binary passes the two flags).
+Consumer build options (CONVENTIONS §4.2). All are explicit-only: `-Dprofile=small` leaves them alone, so the
+`small` lane's test run stays on the full build (a consumer that wants the small binary passes the two size flags).
 
 | option | values | default | `-Dprofile=small` |
 |---|---|---|---|
 | `dataframe-regex` | `true` / `false` | `true` (graded) | unchanged |
 | `dataframe-unicode` | `true` / `false` | `true` (graded) | unchanged |
+| `dataframe-tz-history` | `true` / `false` | `false` (the `tz` table from 1970) | unchanged |
 
 - **`dataframe-regex=false`:** the `regex` module is not imported (`src/knobs.zig` holds a stand-in with the surface the module
   uses, which cannot compile a pattern), so none of its engine or Unicode tables is in the binary. Every function that takes a
@@ -1243,11 +1244,12 @@ Consumer build options (CONVENTIONS §4.2). Both are explicit-only: `-Dprofile=s
   anyway); `strip` with no `chars` strips ASCII whitespace; the `alpha`/`alphanumeric`/`digit` selectors by name are ASCII.
   `normalize` and `unaccent` of a text with a non-ASCII character are `error.UnicodeNotBuilt` (ASCII text is returned as it is;
   the capability cut is an error, never a silent no-op).
+- **`dataframe-tz-history=true` (owner decision 2026-12-05):** every zone the module looks up (`Column.time_zone` checks, the zoned `Expr` functions, `groupByDynamic`, the CSV/JSON readers and writers) is found in `tz.full` instead of `tz.find`'s table, so an instant before 1970 gets the zone's real offset (local mean time before the first standard time) instead of its state at the epoch. This is a size choice, not a semantics one: it adds about 79 KB (`tz`'s measurement) to a binary that calls `mutate`; nothing is refused either way. A zoned timestamp is the same instant under both; only the wall clock before 1970 differs. `tz-zones` filters both tables alike. Not measured here for the dataframe binary; no floor row (the knob grows the binary).
 - **Gain** (read-only probe `tools/sizeprobe.zig`: a one-cell frame through `mutate` with a regex test, `lower` and
   `unaccent`; ReleaseSmall, native x86_64): 1,269,968 B on the default build; 979,800 B with `dataframe-regex=false` (-290,168);
   997,056 B with `dataframe-unicode=false` (-272,912); 821,344 B with both (-448,624). The floor row in
   `scripts/checks/small-size-expected.tsv` holds the both-off gain (`scripts/checks/small-sizes.sh` passes both flags).
-- **Tests:** `scripts/modtest dataframe -Ddataframe-regex=false -Ddataframe-unicode=false` runs the off paths (`src/knobs_test.zig`);
+- **Tests:** `scripts/modtest dataframe -Ddataframe-regex=false -Ddataframe-unicode=false` runs the off paths (`src/knobs_test.zig`); `scripts/modtest dataframe -Ddataframe-tz-history=true` runs the on path (`src/knobs_test.zig` "dataframe-tz-history"; `s2w7_test.zig`'s 1960 New York test expects hour 8 there, 7 by default);
   a test that needs the regex module or the Unicode tables starts with `knob_skip.needRegex()` / `needUnicode()` / `needBoth()`
   and is skipped there (38 of 885; 844 run).
 
@@ -1340,9 +1342,7 @@ the end cell with 0).
 
 ## Backlog / deferred
 
-- *FX1 review (2026-11-29), deferred:* the window `quantile` (`rolling`, `expanding`, `transform` over a window) still interpolates `linear`, polars' `rolling_quantile` defaults to `nearest`; `WinFn.quantile` has no interpolation field yet (needs one on `Rolling`/`expanding` and the `winStat` call).
 - **NaN/null semantics to polars (owner 2026-11-29): defaults and the `nan_is_missing` options landed** (§ Reference roles). The option on the verbs W3 left landed the same day (§ Reference roles, "Added 2026-11-29"; the JSON writers, `upsample`, `toMarkdown` and `glimpse` need none, reasons there). Left: polars APIs the replay needs (a mode returning every value, polars' 1-based `cum_count`, the box-table repr); the 64 pandas-side known entries in `src/oracle_nan_test.zig` (pandas raising where the module answers null, `ewm` over a missing row, Python-repr names in pivot/dummies, …). Under `nan_is_missing` the columns a verb reads come back with a null where the input held a NaN (pandas has one missing value; the module spells it null).
 
 Open items only; everything here is LOW unless marked, and none is a known wrong answer without a refusal or a note in the sections above.
 
-- *BOUNCED (owner):* **Time zones:** `tz.full`'s pre-1970 history (+79 KB per binary that calls `mutate`) is the open choice in `tz`; until it is made a zoned column before 1970 shows the zone's state at the epoch.

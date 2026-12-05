@@ -36,6 +36,7 @@ const textio = @import("textio.zig");
 const jsonio = @import("jsonio.zig");
 const regex = @import("knobs.zig").regex;
 const tz = @import("tz");
+const knobs = @import("knobs.zig");
 const lf = @import("listfn.zig");
 const sf = @import("strfn.zig");
 const bf = @import("binfn.zig");
@@ -1242,7 +1243,7 @@ const Compiler = struct {
                 try c.fitWidth(e);
             },
             .cast => |k| {
-                if (k.zone) |zn| if (k.to != .timestamp or tz.find(zn) == null) return error.BadExpr;
+                if (k.zone) |zn| if (k.to != .timestamp or knobs.tzFind(zn) == null) return error.BadExpr;
                 const src_bin = binTypeOf(c.f, k.x) == .yes;
                 // polars casts Binary to String (valid UTF-8 only) and to Binary, nothing else.
                 if (src_bin and k.to != .binary and k.to != .text and k.to != .categorical) return error.BadExpr;
@@ -1348,28 +1349,28 @@ const Compiler = struct {
                 try c.push(.{ .regex = .{ .op = .replace, .m = try c.matcher(r.pattern), .groups = &.{}, .with = r.with, .all = r.all, .literal = r.literal, .limit = r.n } }, 1);
             },
             .to_local => |r| {
-                const zone = tz.find(r.zone) orelse return error.BadExpr;
+                const zone = knobs.tzFind(r.zone) orelse return error.BadExpr;
                 try c.go(r.x, depth + 1);
                 try c.refuseTime(r.x);
                 try c.push(.{ .to_local = zone }, 1);
             },
             .from_local => |r| {
-                const zone = tz.find(r.zone) orelse return error.BadExpr;
+                const zone = knobs.tzFind(r.zone) orelse return error.BadExpr;
                 try c.go(r.x, depth + 1);
                 try c.refuseTime(r.x);
                 try c.push(.{ .from_local = .{ .zone = zone, .policy = r.policy } }, 1);
             },
             .convert_time_zone => |r| {
-                if (r.zone) |zn| if (tz.find(zn) == null) return error.BadExpr;
+                if (r.zone) |zn| if (knobs.tzFind(zn) == null) return error.BadExpr;
                 try c.go(r.x, depth + 1); // metadata only: the instants stay
                 // After `go`: the static helpers walk only an operand `go` has bounded.
                 if (temporalType(c.f, r.x)) |t| if (t != .timestamp) return error.BadExpr;
             },
             .replace_time_zone => |r| {
-                const to: ?*const tz.Zone = if (r.zone) |zn| (tz.find(zn) orelse return error.BadExpr) else null;
+                const to: ?*const tz.Zone = if (r.zone) |zn| (knobs.tzFind(zn) orelse return error.BadExpr) else null;
                 try c.go(r.x, depth + 1);
                 if (temporalType(c.f, r.x)) |t| if (t != .timestamp) return error.BadExpr;
-                if (zoneOf(c.f, r.x)) |old| try c.push(.{ .to_local = tz.find(old) orelse return error.BadExpr }, 1);
+                if (zoneOf(c.f, r.x)) |old| try c.push(.{ .to_local = knobs.tzFind(old) orelse return error.BadExpr }, 1);
                 if (to) |z| try c.push(.{ .from_local = .{ .zone = z, .policy = r.policy } }, 1);
             },
             .dt => |r| {
@@ -1379,7 +1380,7 @@ const Compiler = struct {
                 // A zoned column shows its zone's wall clock (polars and pandas); the epoch and
                 // duration parts are the instant's own. `month_start`/`month_end` are instants
                 // again: cut on the wall clock, read back in the zone.
-                const zone = if (zoneOf(c.f, r.x)) |zn| (tz.find(zn) orelse return error.BadExpr) else null;
+                const zone = if (zoneOf(c.f, r.x)) |zn| (knobs.tzFind(zn) orelse return error.BadExpr) else null;
                 if (zone) |z| if (localPart(r.part)) try c.push(.{ .to_local = z }, 1);
                 try c.push(.{ .dt = r.part }, 1);
                 if (zone) |z| if (r.part == .month_start or r.part == .month_end) try c.push(.{ .from_local = .{ .zone = z, .policy = .compatible } }, 1);
@@ -1393,13 +1394,13 @@ const Compiler = struct {
                 try c.go(r.x, depth + 1); // first: `zoneOf` walks only an operand `go` has bounded
                 if (dtf.hasFrac(r.format)) {
                     // `%.f` (chrono): the fraction's digits follow the cell, so the format is translated per cell.
-                    const zone: ?*const tz.Zone = if (zoneOf(c.f, r.x)) |zn| (tz.find(zn) orelse return error.BadExpr) else null;
+                    const zone: ?*const tz.Zone = if (zoneOf(c.f, r.x)) |zn| (knobs.tzFind(zn) orelse return error.BadExpr) else null;
                     dtf.checkFracFormat(c.a, r.format) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.BadExpr;
                     try c.push(.{ .strftime_frac = .{ .fmt = r.format, .zone = zone } }, 1);
                     return;
                 }
                 if (zoneOf(c.f, r.x)) |zn| {
-                    const zone = tz.find(zn) orelse return error.BadExpr;
+                    const zone = knobs.tzFind(zn) orelse return error.BadExpr;
                     // `%Z` (the abbreviation) changes with the cell, so its format is translated per cell.
                     const per_cell = std.mem.find(u8, r.format, "%Z") != null;
                     if (per_cell) dtf.checkZonedFormat(c.a, r.format) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.BadExpr;
@@ -1416,7 +1417,7 @@ const Compiler = struct {
                 try c.refuseTime(r.x);
                 // A zoned column moves its calendar units on the wall clock (see `dtfn.offsetByZoned`).
                 if (zoneOf(c.f, r.x)) |zn| {
-                    const z = tz.find(zn) orelse return error.BadExpr;
+                    const z = knobs.tzFind(zn) orelse return error.BadExpr;
                     try c.push(.{ .offset_by_zoned = .{ .d = d, .zone = z } }, 1);
                     return;
                 }
@@ -1430,7 +1431,7 @@ const Compiler = struct {
                 try c.refuseTime(r.x);
                 // A zoned column cuts on its wall clock, whatever the step (see `dtfn.roundToZoned`).
                 if (zoneOf(c.f, r.x)) |zn| {
-                    const z = tz.find(zn) orelse return error.BadExpr;
+                    const z = knobs.tzFind(zn) orelse return error.BadExpr;
                     try c.push(.{ .truncate_zoned = .{ .d = d, .mode = r.mode, .zone = z } }, 1);
                     return;
                 }
@@ -1610,7 +1611,7 @@ const Compiler = struct {
                 for ([2]*const Expr{ r.start, r.end }) |side| {
                     try c.go(side, depth + 1);
                     try c.refuseTime(side);
-                    if (zoneOf(c.f, side)) |zn| try c.push(.{ .to_local = tz.find(zn) orelse return error.BadExpr }, 1);
+                    if (zoneOf(c.f, side)) |zn| try c.push(.{ .to_local = knobs.tzFind(zn) orelse return error.BadExpr }, 1);
                 }
                 try c.push(.{ .business_day_count = .{ .mask = r.week_mask, .holidays = days[0..k] } }, 2);
             },
@@ -1771,7 +1772,7 @@ const Compiler = struct {
                 try c.go(r.x, depth + 1);
                 try c.refuseTime(r.x);
                 // A zoned column replaces fields of its wall clock and reads the result back in its zone.
-                const zone = if (zoneOf(c.f, r.x)) |zn| (tz.find(zn) orelse return error.BadExpr) else null;
+                const zone = if (zoneOf(c.f, r.x)) |zn| (knobs.tzFind(zn) orelse return error.BadExpr) else null;
                 if (zone) |z| try c.push(.{ .to_local = z }, 1);
                 const given = [7]?*const Expr{ r.year, r.month, r.day, r.hour, r.minute, r.second, r.microsecond };
                 var mask: u8 = 0;
@@ -1785,7 +1786,7 @@ const Compiler = struct {
                 if (zone) |z| try c.push(.{ .from_local = .{ .zone = z, .policy = .compatible } }, 1);
             },
             .tz_offset => |r| {
-                const zone = tz.find(r.zone) orelse return error.BadExpr;
+                const zone = knobs.tzFind(r.zone) orelse return error.BadExpr;
                 try c.go(r.x, depth + 1);
                 try c.refuseTime(r.x);
                 try c.push(.{ .tz_offset = .{ .zone = zone, .kind = r.kind } }, 1);
@@ -1794,7 +1795,7 @@ const Compiler = struct {
                 try c.go(r.x, depth + 1);
                 try c.refuseTime(r.x);
                 // A zoned column's business day is its local day (as the `dt` part reads it).
-                if (zoneOf(c.f, r.x)) |zn| try c.push(.{ .to_local = tz.find(zn) orelse return error.BadExpr }, 1);
+                if (zoneOf(c.f, r.x)) |zn| try c.push(.{ .to_local = knobs.tzFind(zn) orelse return error.BadExpr }, 1);
                 try c.push(.{ .is_business_day = .{ .mask = r.week_mask, .holidays = try holidayDays(c.a, r.holidays) } }, 1);
             },
             .normalize => |r| {
@@ -4210,7 +4211,7 @@ pub fn cast(a: std.mem.Allocator, f: Frame, spec: CastSpec) CastError!Frame {
     if (spec.to == .array and f.columns[ci].type == .array and f.columns[ci].array_width != spec.array_width) return error.BadExpr;
     // A zone names the column's instants: a cast to a timestamp sets it (null: naive), any
     // other target has none.
-    if (spec.zone) |zn| if (spec.to != .timestamp or tz.find(zn) == null) return error.BadExpr;
+    if (spec.zone) |zn| if (spec.to != .timestamp or knobs.tzFind(zn) == null) return error.BadExpr;
     if (spec.ordered and spec.to != .categorical) return error.BadExpr;
     cols[ci].time_zone = spec.zone;
     const vals = try a.alloc(Value, f.len);

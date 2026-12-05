@@ -9,6 +9,7 @@ const testing = std.testing;
 const df = @import("root.zig");
 const st = @import("structure_test.zig");
 const Value = df.Value;
+const t0 = @import("spec.zig");
 const Column = df.Column;
 const Frame = df.Frame;
 const mk = st.mk;
@@ -274,4 +275,27 @@ test "series functions: rle, peaks, autocorr, entropy, extremes, positions" {
     try testing.expectEqual(@as(usize, 6), ext.len);
     try testing.expectEqual(@as(i64, 7), ext.get(5).int);
     try testing.expect(ext.get(0) == .null);
+}
+
+test "window quantile interpolation: rolling, expanding and transform (polars default nearest)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try col1(a, "x", .int, &.{ i(1), i(2), i(4), i(8) });
+    // Sorted [1 2 4 8], q = 0.6: h = (n-1) q = 1.8. linear 2 + 0.8 * 2 = 3.6, lower 2, higher 4,
+    // midpoint 3, nearest idx 2 -> 4, equiprobable idx ceil(4 * 0.6) - 1 = 2 -> 4.
+    const cases = [_]struct { m: df.Interpolation, want: f64 }{
+        .{ .m = .linear, .want = 3.6 }, .{ .m = .lower, .want = 2 },   .{ .m = .higher, .want = 4 },
+        .{ .m = .midpoint, .want = 3 }, .{ .m = .nearest, .want = 4 }, .{ .m = .equiprobable, .want = 4 },
+    };
+    for (cases) |c| {
+        try expectCol(try win(a, f, .{ .rolling = .{ .window = 4, .func = .quantile, .q = 0.6, .interpolation = c.m } }), "r", &.{ .null, .null, .null, fl(c.want) });
+        try expectCol(try win(a, f, .{ .expanding = .{ .func = .quantile, .min_periods = 4, .q = 0.6, .interpolation = c.m } }), "r", &.{ .null, .null, .null, fl(c.want) });
+        try expectCol(try win(a, f, .{ .transform = .{ .func = .quantile, .q = 0.6, .interpolation = c.m } }), "r", &.{ fl(c.want), fl(c.want), fl(c.want), fl(c.want) });
+    }
+    // The default is polars' `nearest`.
+    try expectCol(try win(a, f, .{ .rolling = .{ .window = 4, .func = .quantile, .q = 0.6 } }), "r", &.{ .null, .null, .null, fl(4) });
+    // Rolling over time takes the same field.
+    const rt = df.RollingTime{ .time_col = "t", .period = 10, .func = .quantile, .q = 0.6, .interpolation = .linear };
+    try testing.expectEqual(t0.Interpolation.linear, rt.interpolation);
 }

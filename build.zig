@@ -691,6 +691,11 @@ pub fn build(b: *std.Build) void {
         "dataframe-unicode",
         "dataframe: Unicode text functions over the unitext module (default true; false = no unitext tables in the binary, case mapping and the is* classes are ASCII, normalize and unaccent of non-ASCII text are error.UnicodeNotBuilt; the explicit knob only, profile=small leaves it alone)",
     ));
+    zl_options.addOption(?bool, "dataframe_tz_history", b.option(
+        bool,
+        "dataframe-tz-history",
+        "dataframe: zoned columns use tz.full, the zone history back to local mean time (default false = the tz table from 1970, an earlier instant shows the zone's state at the epoch; true adds about 79 KB to a binary that calls mutate; the explicit knob only, profile=small leaves it alone)",
+    ));
     zl_options.addOption(?[]const u8, "tz_zones", b.option(
         []const u8,
         "tz-zones",

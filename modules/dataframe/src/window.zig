@@ -90,6 +90,9 @@ pub const Rolling = struct {
     center: bool = false,
     /// `quantile`'s probability.
     q: f64 = 0.5,
+    /// `quantile`'s method between two order statistics (polars `rolling_quantile(interpolation=)`,
+    /// default `nearest`; pandas' `interpolation` default is `linear`).
+    interpolation: t0.Interpolation = .nearest,
     /// `std`/`var`/`sem`'s delta degrees of freedom (pandas' and polars' `ddof`).
     ddof: u32 = 1,
     /// pandas `closed=` for a window of rows (`Closed`); `.right` is the plain window.
@@ -129,6 +132,9 @@ pub const RollingTime = struct {
     func: WinFn = .mean,
     min_periods: usize = 1,
     q: f64 = 0.5,
+    /// `quantile`'s method between two order statistics (polars `rolling_quantile(interpolation=)`,
+    /// default `nearest`; pandas' `interpolation` default is `linear`).
+    interpolation: t0.Interpolation = .nearest,
     ddof: u32 = 1,
     /// Which ends of `(t - period, t]` belong to the window (`Closed`; polars
     /// `rolling_*_by(closed=)`, pandas `rolling("2D", closed=)`).
@@ -263,7 +269,7 @@ pub const WindowOp = union(enum) {
     rolling: Rolling,
     rolling_time: RollingTime,
     /// Every row sees the partition's prefix, itself included. `min_periods` 0 = 1.
-    expanding: struct { func: WinFn = .mean, min_periods: usize = 1, q: f64 = 0.5, ddof: u32 = 1 },
+    expanding: struct { func: WinFn = .mean, min_periods: usize = 1, q: f64 = 0.5, interpolation: t0.Interpolation = .nearest, ddof: u32 = 1 },
     ewm: Ewm,
     /// polars `ewm_mean_by` / `ewm_sum_by` (`EwmBy`).
     ewm_by: EwmBy,
@@ -294,7 +300,7 @@ pub const WindowOp = union(enum) {
     interpolate: struct { extend_last: bool = false },
     /// The partition's aggregate, on every row of it (pandas' `transform`). Takes
     /// `AggFn`, skipping missing cells.
-    transform: struct { func: t0.AggFn, q: f64 = 0.5 },
+    transform: struct { func: t0.AggFn, q: f64 = 0.5, interpolation: t0.Interpolation = .nearest },
 };
 
 /// What a window result looks like next to the table (polars `over(mapping_strategy=)`).
@@ -572,7 +578,7 @@ fn windowImpl(a: std.mem.Allocator, f_in: Frame, spec: WindowSpec, typed: bool) 
     if (op == .transform and int_col and op.transform.func == .sum) {
         try transformIntSum(a, vcol, fac, out);
     } else if (op == .transform) {
-        try transform(a, f, vi, fac.ids, fac.groups(), op.transform.func, op.transform.q, out);
+        try transform(a, f, vi, fac.ids, fac.groups(), op.transform.func, op.transform.q, op.transform.interpolation, out);
     } else {
         const mem = try keys.members(a, fac.ids, fac.groups());
         try checkTotalWork(op, GroupSizes{ .mem = mem, .n = f.len }, fac.groups());
@@ -720,7 +726,7 @@ fn mapped(a: std.mem.Allocator, f: Frame, spec: WindowSpec, fac: keys.Factors, m
     const one: Frame = .{ .columns = &.{Column.withShape(.{ .name = "v", .type = out_type, .time_zone = zone }, src)}, .data = &.{vals}, .len = f.len };
     const cells = try a.alloc(Value, f.len);
     defer a.free(cells);
-    try transform(a, one, 0, sorted_ids, fac.groups(), .implode, 0.5, cells);
+    try transform(a, one, 0, sorted_ids, fac.groups(), .implode, 0.5, .nearest, cells);
     // `cells` is indexed by sorted position; put each partition's list on its rows.
     const res = try a.alloc(Value, f.len);
     defer a.free(res);
@@ -1067,7 +1073,7 @@ fn rollingKernel(comptime T: type, comptime contig: bool, c: fm.TypedColumn(T), 
             }
             if (sl) {
                 o.put(row, if (rr.func == .sum) s else s / @as(f64, @floatFromInt(k)));
-            } else switch (winStat(bf[0..k], rr.func, .{ .q = rr.q, .ddof = rr.ddof })) {
+            } else switch (winStat(bf[0..k], rr.func, .{ .q = rr.q, .interp = rr.interpolation, .ddof = rr.ddof })) {
                 .float => |x| o.put(row, x),
                 else => o.putNull(row),
             }
@@ -1156,7 +1162,7 @@ fn castFill(a: std.mem.Allocator, fill: Value, ty: ColumnType) Error!?Value {
 /// 2^26 elements; past it `error.TooLarge`.
 pub const max_implode_window_cells: usize = 1 << 26;
 
-fn transform(a: std.mem.Allocator, f: Frame, vi: usize, ids: []const u32, ng: usize, func: t0.AggFn, q: f64, out: []Value) Error!void {
+fn transform(a: std.mem.Allocator, f: Frame, vi: usize, ids: []const u32, ng: usize, func: t0.AggFn, q: f64, interp: t0.Interpolation, out: []Value) Error!void {
     if (func == .implode) {
         const sizes = try a.alloc(usize, ng);
         defer a.free(sizes);
@@ -1177,7 +1183,7 @@ fn transform(a: std.mem.Allocator, f: Frame, vi: usize, ids: []const u32, ng: us
     const data = [_]ColumnData{ .{ .int = .{ .values = gs } }, f.columnAt(vi) };
     const res = try verbs.aggregate(a, .{ .columns = &cols, .data = &data, .len = f.len }, .{
         .group_by = &.{"g"},
-        .aggs = &.{.{ .src = "v", .out = "r", .func = func, .q = q }},
+        .aggs = &.{.{ .src = "v", .out = "r", .func = func, .q = q, .interpolation = interp }},
         .skip_na = true,
     });
     // Ids are first-seen, and so are the aggregate's rows.
@@ -1321,7 +1327,7 @@ fn computeOne(a: std.mem.Allocator, cells: []const Value, extra: Extra, op: Wind
         .rolling_rank => |r| try rollingRank(a, cells, extra.times, r, out),
         .rolling_corr => |r| try rollingPair(a, cells, extra.others, extra.times, r, .corr, out),
         .rolling_cov => |r| try rollingPair(a, cells, extra.others, extra.times, r, .cov, out),
-        .expanding => |e| try expanding(a, cells, e.func, @max(e.min_periods, 1), .{ .q = e.q, .ddof = e.ddof }, out),
+        .expanding => |e| try expanding(a, cells, e.func, @max(e.min_periods, 1), .{ .q = e.q, .interp = e.interpolation, .ddof = e.ddof }, out),
         .ewm => |e| try ewm(cells, extra.times, e, out),
         .ewm_by => |e| try ewmBy(cells, extra.times, e, out),
         .ewm_cov => |p| try ewmPair(a, cells, extra.others, p, .cov, out),
@@ -1401,7 +1407,7 @@ fn offset(i: usize, by: i64, n: usize) ?usize {
     return @intCast(target);
 }
 
-const StatOpts = struct { q: f64 = 0.5, ddof: u32 = 1 };
+const StatOpts = struct { q: f64 = 0.5, interp: t0.Interpolation = .nearest, ddof: u32 = 1 };
 
 fn winStat(vals: []f64, func: WinFn, o: StatOpts) Value {
     const n = vals.len;
@@ -1426,7 +1432,7 @@ fn winStat(vals: []f64, func: WinFn, o: StatOpts) Value {
         },
         .quantile => {
             if (!(o.q >= 0 and o.q <= 1)) return .null;
-            return core.quantileInPlace(vals, o.q);
+            return core.quantileInterp(vals, o.q, o.interp);
         },
         .sem, .skew, .kurt => {
             var s: core.Moments = .{};
@@ -1520,7 +1526,7 @@ fn rolling(a: std.mem.Allocator, cells: []const Value, r: Rolling, win_weights: 
                 }
             }
         }
-        o.* = if (k >= @max(min_p, needed(r.func))) winStat(buf[0..k], r.func, .{ .q = r.q, .ddof = r.ddof }) else .null;
+        o.* = if (k >= @max(min_p, needed(r.func))) winStat(buf[0..k], r.func, .{ .q = r.q, .interp = r.interpolation, .ddof = r.ddof }) else .null;
     }
 }
 
@@ -1569,7 +1575,7 @@ fn rollingTime(a: std.mem.Allocator, cells: []const Value, times: []const ?i64, 
         }
         work.* += b[1] - b[0] + @intFromBool(b[1] == b[0]);
         if (work.* > max_window_work) return error.TooLarge;
-        if (k >= @max(r.min_periods, needed(r.func))) o.* = winStat(buf[0..k], r.func, .{ .q = r.q, .ddof = r.ddof });
+        if (k >= @max(r.min_periods, needed(r.func))) o.* = winStat(buf[0..k], r.func, .{ .q = r.q, .interp = r.interpolation, .ddof = r.ddof });
     }
 }
 
@@ -2291,7 +2297,7 @@ fn rollingGeneral(a: std.mem.Allocator, cells: []const Value, r: Rolling, win_we
             }
         }
         if (k < need) continue;
-        o.* = if (wv != null) weightedStat(buf[0..k], wbuf[0..k], r.func) else winStat(buf[0..k], r.func, .{ .q = r.q, .ddof = r.ddof });
+        o.* = if (wv != null) weightedStat(buf[0..k], wbuf[0..k], r.func) else winStat(buf[0..k], r.func, .{ .q = r.q, .interp = r.interpolation, .ddof = r.ddof });
     }
 }
 

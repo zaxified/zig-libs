@@ -84,3 +84,19 @@ test "dataframe-unicode off: ASCII case mapping and classes, normalize and unacc
     const x: df.Expr = .{ .col = "x" };
     try testing.expectError(error.UnicodeNotBuilt, df.mutate(a, f, &.{.{ .out = "o", .expr = .{ .unary = .{ .op = .unaccent, .x = &x } } }}));
 }
+
+test "dataframe-tz-history: a zoned lookup uses tz.full only when the knob is on" {
+    const tz = @import("tz");
+    const z = knobs.tzFind("Europe/Prague").?;
+    // 1850: before the zone's first standard time. tz.full keeps local mean time (+0:57:44
+    // for Prague), the default table the state at the epoch (CET, +01:00).
+    const off = tz.offsetAt(z, -3_000_000_000).off;
+    if (knobs.tz_history) {
+        try testing.expect(off != 3600);
+        try testing.expectEqual(tz.full.find("Europe/Prague").?, z);
+    } else {
+        try testing.expectEqual(@as(i32, 3600), off);
+        try testing.expectEqual(tz.find("Europe/Prague").?, z);
+    }
+    try testing.expect(knobs.tzFind("Not/AZone") == null);
+}

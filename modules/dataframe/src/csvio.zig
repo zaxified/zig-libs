@@ -22,6 +22,7 @@ const textio = @import("textio.zig");
 const jsonio = @import("jsonio.zig");
 const dtfn = @import("dtfn.zig");
 const tz = @import("tz");
+const knobs = @import("knobs.zig");
 const catfn = @import("catfn.zig");
 const sf = @import("strfn.zig");
 
@@ -116,7 +117,7 @@ pub fn applyZones(a: std.mem.Allocator, f: Frame, types: []const TypeOverride) e
     var cols: ?[]Column = null;
     for (types) |t| {
         const zn = t.time_zone orelse continue;
-        if (t.type != .timestamp or tz.find(zn) == null) return error.BadOptions;
+        if (t.type != .timestamp or knobs.tzFind(zn) == null) return error.BadOptions;
         const ci = f.columnIndex(t.name) orelse continue;
         if (f.columns[ci].type != .timestamp) continue;
         if (cols == null) cols = try a.dupe(Column, f.columns);
@@ -682,7 +683,7 @@ fn prepareOptions(a: std.mem.Allocator, o: *CsvReadOptions) CsvReadError!void {
     // A zone that cannot apply is refused before the read, not after the whole file.
     for (o.types) |t| {
         const zn = t.time_zone orelse continue;
-        if (t.type != .timestamp or tz.find(zn) == null) return error.BadOptions;
+        if (t.type != .timestamp or knobs.tzFind(zn) == null) return error.BadOptions;
     }
     if (!o.na_filter) {
         o.null_values = &.{};
