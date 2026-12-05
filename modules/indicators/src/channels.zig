@@ -407,7 +407,7 @@ test "kc: the fused steady loop is bitwise the stream (periods, ATR period 1, un
     var m: [300]f64 = undefined;
     var lo: [300]f64 = undefined;
     var buf: [64]f64 = undefined;
-    for ([_]KcParams{ .{}, .{ .period = 2, .atr_period = 1 }, .{ .period = 5, .atr_period = 30, .nb_dev = 1.5 }, .{ .unstable = .{ .bars = 7 } } }) |p| {
+    for ([_]KcParams{ .{}, .{ .period = 2, .atr_period = 1 }, .{ .period = 5, .atr_period = 30, .nb_dev = 1.5 }, .{ .unstable = .{ .bars = 7 } }, .{ .period = 2, .atr_period = 1, .unstable = .auto4 } }) |p| {
         for ([_]usize{ 3, 12, 40, 300 }) |len| {
             _ = try kc(f64, h[0..len], l[0..len], c[0..len], u[0..len], m[0..len], lo[0..len], p);
             var s = try KcStream(f64).init(p, buf[0..try KcStream(f64).bufLen(p)]);

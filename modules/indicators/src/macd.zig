@@ -837,6 +837,11 @@ test "macd: the batch (warm-up fast path, fused tail) is the core step bit for b
     // an input whose line overflows to +inf and stays there: 30 bars at -big (the slow EMA follows), then +big (the fast EMA follows at once)
     var big: [n]f64 = undefined;
     for (&big, 0..) |*v, i| v.* = if (i < 30) -1.7e308 else 1.7e308;
+    // an input whose line overflows to -inf for several bars and then recovers: the SMA seeds stay finite (zeros), the slow EMA
+    // climbs to +big, then the fast EMA falls to -big while the slow one is still high. Signal 1 copies the line (a fused
+    // `0 * -inf` in the signal's recurrence would make the second infinite bar NaN).
+    var dip: [n]f64 = undefined;
+    for (&dip, 0..) |*v, i| v.* = if (i < 30) 0.0 else if (i < 70) 1.7e308 else if (i < 90) -1.7e308 else 1.0;
     const configs = [_]MacdParams{
         .{},
         .{ .fast = 3, .slow = 5, .signal = 1 },
@@ -847,12 +852,21 @@ test "macd: the batch (warm-up fast path, fused tail) is the core step bit for b
         .{ .seed = .first },
         .{ .fast = 4, .slow = 9, .signal = 1, .seed = .first },
     };
-    for ([_]*const [n]f64{ &xs, &big }) |in| {
+    for ([_]*const [n]f64{ &xs, &big, &dip }) |in| {
         for (configs) |p| {
             var a: [n]f64 = undefined;
             var b: [n]f64 = undefined;
             var h: [n]f64 = undefined;
             _ = try macd(f64, in, &a, &b, &h, p);
+            if (in == &dip and p.fast == 2 and p.signal == 1) {
+                var run: usize = 0;
+                var longest: usize = 0;
+                for (a) |v| {
+                    run = if (std.math.isInf(v)) run + 1 else 0;
+                    longest = @max(longest, run);
+                }
+                try testing.expect(longest >= 2); // the premise: at least two infinite lines in a row
+            }
             var c = try MacdCore.init(p);
             for (in, 0..) |x, i| {
                 const r = c.step(NoSrc{}, x);

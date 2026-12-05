@@ -486,6 +486,20 @@ test "find: inputs, outputs, parameters and defaults" {
     const st = find("supertrend").?;
     try testing.expectEqual(IoKind.int, st.outputs[1].kind);
     try testing.expectEqualStrings("VAR", find("variance").?.ta_name);
+    // the internal field name `x` never surfaces as a port name: a single series is `real`, also inside a two-series struct (correl)
+    for (functions) |f| {
+        for (f.inputs) |port| try testing.expect(!std.mem.eql(u8, port.name, "x"));
+        for (f.outputs) |port| try testing.expect(!std.mem.eql(u8, port.name, "x"));
+    }
+    try testing.expectEqual(IoKind.float, sma.inputs[0].kind);
+    const lr = find("logReturn").?;
+    try testing.expectEqualStrings("cumulative", lr.params[1].name);
+    try testing.expectEqual(ValueKind.bool, lr.params[1].kind);
+    try testing.expectEqualStrings("false", lr.params[1].default);
+    try testing.expectEqualStrings("SWAK_2PHP", find("swak2php").?.ta_name);
+    const correl = find("correl").?;
+    try testing.expectEqual(@as(usize, 2), correl.inputs.len);
+    try testing.expectEqualStrings("real", correl.inputs[0].name);
     try testing.expect(find("nosuch") == null);
     const ad = find("ad").?;
     try testing.expectEqual(@as(usize, 0), ad.params.len);
