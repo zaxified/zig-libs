@@ -227,9 +227,9 @@ always working regardless, this test would stop failing.
   of scope — they need a restarted node to re-learn a sequence number from its
   neighbours' copies of its own LSP.
 - **LSP purge & aging races.** Modelled in §11 (P2P, lossless and lossy):
-  refresh, MaxAge purge, ZeroAgeLifetime removal. Not modelled: a node that
-  *purges its own* LSP on purpose (graceful shutdown), sequence-number
-  exhaustion, and Remaining-Lifetime decrement in transit.
+  refresh, MaxAge purge, ZeroAgeLifetime removal; the node that purges its own LSP
+  on purpose and sequence-number exhaustion are §15. Not modelled: Remaining-Lifetime
+  decrement in transit.
 - **LAN / pseudonodes.** Modelled in §12 (DIS election, pseudonode LSP, CSNP/PSNP). Not
   modelled: LAN hellos (membership is static, changed only by scheduled events), a
   restarting DIS, multi-level DIS, LAN and P2P between the same node pair. SPF routes
@@ -503,6 +503,33 @@ circuit id the circuit index). What changes against the default run:
   at sequence 1 and, because it now answers challenges (a neighbour's newer copy of its
   own LSP, ISO 10589 §7.3.16.1), re-originates above the copy its neighbours still hold.
   With `Options.adjacency` the adjacencies re-form by hello.
+- **Sequence-number exhaustion (ISO 10589 §7.3.16.1; `Fabric.preset_sequence`,
+  `Stats.sequence_exhaustions`).** `isis-lsdb` refuses to originate at
+  `max_sequence_number` (`SequenceExhausted`): a copy there could never be superseded.
+  The fabric's reaction: the node goes **dormant** — it originates nothing, hears
+  nothing, sends nothing and its timers lapse; like a crashed node it is not counted in
+  the quiescence or agreement checks — and after MaxAge + ZeroAgeLifetime (plus one
+  aging tick, the granularity at which a purge is entered and removed; from the moment of
+  exhaustion, not from the last origination, so it is conservative) it cold-starts
+  exactly as a restarted crashed node does: empty database, sequence 1, challenge answers
+  on, adjacencies re-formed by hello. The wait is what lets the old LSP age out of every
+  database; the neighbours purge it at MaxAge from its last origination (a purge at the
+  stale sequence, so no node ever takes a lower sequence for newer), remove it after
+  ZeroAgeLifetime and so hold nothing that outranks sequence 1. A restarted node learns
+  the others' LSPs by CSNP, so the scenario needs `csnp_interval` (as the crash restart
+  does). The trigger is the generator reaching the top (`preset_sequence` starts a node's
+  own LSP near it so a run does not need 2^32 originations) or a neighbour's claim of
+  `max_sequence_number` for the node's own LSP. Pseudonode LSPs are not covered (their
+  sequence number lives in the LAN circuit and is never driven there); a LAN member that
+  exhausts replays its scheduled LAN events as the crash restart does.
+  **Why a first attempt ended not quiescent** (reproduced, `Fabric.exhaustion_wait` is
+  the negative control): a restart before the old copies have aged out is answered by the
+  neighbours' still-live copy at the top of the space, which outranks sequence 1; the
+  node must re-originate above it, which is the top again, and exhausts a second time —
+  a restart loop that never drains (restart 100 ticks after the exhaustion: with a node that
+  kept hearing, the run ended `not_quiescent`; the silent node of today re-exhausts, `sequence_exhaustions` ≥ 2,
+  which the test pins). A restarted node that is not given CSNPs
+  also never relearns the others' LSPs (the databases disagree, `lsdbsAgree`).
 
 ## 16. Described and random fabrics (`spec.zig`)
 
@@ -540,7 +567,8 @@ not `ok`).
   queued payloads, because a receiver with `auth_snp` off accepts unsigned SNPs unchecked).
 - **Spec and random fabrics** (`src/spec.zig`): every directive and every malformed input, a described ring with a failure, a described partition, a described LAN with a priority change, 24 random fabrics of up to 24 nodes, determinism, the verdict's teeth, both `minimize` outcomes.
 - **Adjacency** (§14): line, hold-timer detection against the shim (timing windows), crash detection against the static harness, a lossy medium across 8 seeds, a wrong key refusing the hello, replay, an LSP before any hello ignored.
-- **Lifecycle** (§15): shutdown purge on both modes, the crash control, restart with a challenge.
+- **Lifecycle** (§15): shutdown purge on both modes, the crash control, restart with a challenge; sequence exhaustion
+  (mid-wait and after the restart, with adjacencies, the early-restart negative control, a forged claim at the top).
 - **Fuzz:** none; the card's Hardening line says why (no fuzz obligation).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
@@ -549,8 +577,6 @@ Provenance: composes sibling modules over `netsim`; clean-room from ISO/IEC 1058
 ported (the README's `Provenance:` line).
 
 ## Backlog / deferred
-
-- **Sequence exhaustion** in the aging run: a node whose next origination would pass `max_sequence_number` stops for MaxAge + ZeroAgeLifetime and restarts (ISO 10589 §7.3.16.1). A first version was written and not kept: the run ended not quiescent and the cause was not found.
 
 ## Roadmap
 

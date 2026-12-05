@@ -198,6 +198,8 @@ const timer_age: u64 = 2;
 const timer_hello: u64 = 3;
 /// "Retire this node gracefully now" (`Fabric.shutdown`).
 const timer_shutdown: u64 = 4;
+/// End of a sequence-exhaustion wait (§7.3.16.1): restart at sequence 1.
+const timer_resume: u64 = 5;
 /// Ticks between a graceful shutdown's purges and its links going down.
 pub const shutdown_grace: Time = 10;
 /// Failure-reaction timer ids start here (distinct from `timer_poll`); the
@@ -448,6 +450,8 @@ pub const Stats = struct {
     refreshes: u64 = 0,
     purges_entered: u64 = 0,
     purges_removed: u64 = 0,
+    /// Nodes that ran out of sequence numbers (§7.3.16.1) and went silent.
+    sequence_exhaustions: u64 = 0,
     /// PDUs a node's `isis-lsdb` refused for authentication (`Options.auth`):
     /// LSPs and SNPs with a missing or wrong #10.
     auth_refused: u64 = 0,
@@ -540,6 +544,22 @@ pub const Fabric = struct {
     /// restarted after a crash.
     retired: []bool = &.{},
     rebooted: []bool = &.{},
+    /// Per node: its own LSP's sequence-number space is exhausted and it is
+    /// waiting out MaxAge + ZeroAgeLifetime (ISO 10589 §7.3.16.1, SPEC §15): it is
+    /// silent, like a crashed node, until `resume_due`, then restarts at sequence 1.
+    dormant: []bool = &.{},
+    resume_due: []Time = &.{},
+    /// The `timer_resume` of the current wait has been set.
+    resume_armed: []bool = &.{},
+    /// Negative control: the length of the sequence-exhaustion wait, instead of
+    /// MaxAge + ZeroAgeLifetime + one aging tick. A node that restarts before
+    /// the stale copies of its LSP have aged out is challenged by them and
+    /// exhausts again (`Stats.sequence_exhaustions`).
+    exhaustion_wait: ?Time = null,
+    /// Scenario knob: `node`'s own LSP starts counting at `sequence`, so its
+    /// first origination is `sequence + 1` (ISO 10589 §7.3.16.1 needs 2^32 real
+    /// originations otherwise). Applied at the node's first start only.
+    preset_sequence: ?struct { node: NodeId, sequence: u32 } = null,
 
     /// Counters of the last run (see `Stats`); zeroed at the top of every drive.
     stats: Stats = .{},
@@ -755,7 +775,16 @@ pub const Fabric = struct {
         errdefer gpa.free(retired);
         @memset(retired, false);
         const rebooted = try gpa.alloc(bool, topo.node_count);
+        errdefer gpa.free(rebooted);
         @memset(rebooted, false);
+        const dormant = try gpa.alloc(bool, topo.node_count);
+        errdefer gpa.free(dormant);
+        @memset(dormant, false);
+        const resume_due = try gpa.alloc(Time, topo.node_count);
+        errdefer gpa.free(resume_due);
+        @memset(resume_due, 0);
+        const resume_armed = try gpa.alloc(bool, topo.node_count);
+        @memset(resume_armed, false);
 
         return .{
             .gpa = gpa,
@@ -771,6 +800,9 @@ pub const Fabric = struct {
             .seen_pn_purge = seen_pn_purge,
             .retired = retired,
             .rebooted = rebooted,
+            .dormant = dormant,
+            .resume_due = resume_due,
+            .resume_armed = resume_armed,
         };
     }
 
@@ -789,6 +821,9 @@ pub const Fabric = struct {
         self.gpa.free(self.seen_pn_purge);
         self.gpa.free(self.retired);
         self.gpa.free(self.rebooted);
+        self.gpa.free(self.dormant);
+        self.gpa.free(self.resume_due);
+        self.gpa.free(self.resume_armed);
         self.gpa.free(self.lans);
         self.lan_events.deinit(self.gpa);
         self.lan_run.deinit(self.gpa);
@@ -942,6 +977,8 @@ pub const Fabric = struct {
         self.violation = null;
         @memset(self.retired, false);
         @memset(self.rebooted, false);
+        @memset(self.dormant, false);
+        @memset(self.resume_armed, false);
         self.wipe_done = false;
         self.stats = .{};
     }
@@ -966,7 +1003,7 @@ pub const Fabric = struct {
         const now = sim.timeNow();
         // netsim starts a restarted node again: a crashed node that comes back has
         // lost its control-plane state (SPEC §15).
-        const is_reboot = if (self.crash) |c| c.node == node and now > c.time else false;
+        const is_reboot = self.resume_armed[node] or if (self.crash) |c| c.node == node and now > c.time else false;
         if (is_reboot) {
             self.wipeState(node);
             resetAdjacencies(&self.nodes[node], self.opts);
@@ -983,6 +1020,18 @@ pub const Fabric = struct {
                 try self.originatePseudonode(node, c, now);
             }
         }
+        if (self.preset_sequence) |ps| if (ps.node == node and !is_reboot) {
+            const ns = &self.nodes[node];
+            var pbuf: [256]u8 = undefined;
+            var pb = try isis.pdu.LspBuilder.init(&pbuf, .{
+                .remaining_lifetime = self.stampedLifetime(),
+                .lsp_id = lspIdOf(ns.system_id, 0),
+                .sequence_number = ps.sequence,
+                .flags = .{ .partition_repair = false, .attached = 0, .overload = false, .is_type = 1 },
+            });
+            try ns.addAuth(&pb.tlvs);
+            _ = try ns.lsdb.insert(try ns.finishLsp(&pb, &pbuf), null, now);
+        };
         try self.originate(node, now);
         if (self.opts.adjacency) |a| {
             for (self.nodes[node].adjs, 0..) |*adj, iface| {
@@ -1059,6 +1108,8 @@ pub const Fabric = struct {
 
     fn onMessage(ctx: *anyopaque, sim: *netsim.Sim, node: NodeId, from: NodeId, payload: []const u8) anyerror!void {
         const self = cast(ctx);
+        // A node waiting out sequence exhaustion hears nothing (§7.3.16.1).
+        if (self.dormant[node]) return;
         const ns = &self.nodes[node];
         const iface = self.ifaceOf(node, from) orelse return; // not a known neighbour
         const lan = ns.lanByIface(iface);
@@ -1228,6 +1279,12 @@ pub const Fabric = struct {
     fn onTimer(ctx: *anyopaque, sim: *netsim.Sim, node: NodeId, timer_id: u64) anyerror!void {
         const self = cast(ctx);
         const now = sim.timeNow();
+        if (self.dormant[node]) {
+            // Silent: only the end of the wait is acted on; every other timer chain
+            // (poll, aging, hellos) lapses and is re-armed by the restart.
+            try self.armResume(sim, node, now);
+            if (timer_id != timer_resume) return;
+        }
         if (timer_id == timer_poll) {
             // Only the poll `setPoll` armed runs; a stale one (armed before a
             // restart, or a duplicate at the same time) must not start a chain.
@@ -1252,6 +1309,14 @@ pub const Fabric = struct {
             try self.onLanEvent(node, self.lan_run.items[@intCast(timer_id - lan_timer_base)], now);
         } else if (timer_id == timer_restart) {
             try self.coldRestart(node, now);
+        } else if (timer_id == timer_resume) {
+            // End of the wait: a cold start (SPEC §15) from an empty database, at
+            // sequence 1. Every copy of the old LSP has aged out of the fabric.
+            self.dormant[node] = false;
+            self.stats.last_change = now;
+            try onStart(ctx, sim, node);
+            self.resume_armed[node] = false;
+            return;
         } else if (timer_id == timer_age) {
             try self.ageNode(sim, node, now);
         } else if (timer_id == timer_hello) {
@@ -1485,7 +1550,7 @@ pub const Fabric = struct {
     /// currently-up neighbour, at a freshly bumped sequence number, inserted
     /// self-originated (floods out every circuit).
     fn originate(self: *Fabric, node: NodeId, now: Time) anyerror!void {
-        if (self.retired[node]) return;
+        if (self.retired[node] or self.dormant[node]) return;
         const ns = &self.nodes[node];
         self.stats.last_change = now;
         // The neighbours as `isis-lsdb`'s generator takes them: one Extended IS
@@ -1509,10 +1574,24 @@ pub const Fabric = struct {
         // for a changed, challenged or due fragment, nothing for an unchanged
         // one. It also stamps the checksum (§7.3.11) and signs when keyed.
         var scratch: [isis_lsdb.generate.default_buffer_size]u8 = undefined;
-        _ = try isis_lsdb.generate.generate(&ns.lsdb, .{
+        _ = isis_lsdb.generate.generate(&ns.lsdb, .{
             .lifetime = self.stampedLifetime(),
             .neighbours = nbrs[0..n],
-        }, now, &scratch);
+        }, now, &scratch) catch |e| switch (e) {
+            error.SequenceExhausted => {
+                // §7.3.16.1: a copy at the top of the space can never be superseded.
+                // The node stops — originates nothing, hears and sends nothing —
+                // and restarts at sequence 1 once every copy has aged out.
+                if (!self.dormant[node]) {
+                    self.dormant[node] = true;
+                    self.resume_due[node] = now + self.exhaustionWait();
+                    self.stats.sequence_exhaustions += 1;
+                    self.stats.last_change = now;
+                }
+                return;
+            },
+            else => return e,
+        };
         if (ns.lsdb.get(lspIdOf(ns.system_id, 0), now)) |v| ns.seq = v.sequence_number;
 
         // Positive control for `check`'s LSDB-count tripwire: emit additional
@@ -1534,6 +1613,21 @@ pub const Fabric = struct {
         }
     }
 
+    /// Set the end-of-wait timer of a node that has just gone dormant.
+    fn armResume(self: *Fabric, sim: *netsim.Sim, node: NodeId, now: Time) anyerror!void {
+        if (!self.dormant[node] or self.resume_armed[node]) return;
+        self.resume_armed[node] = true;
+        try sim.setTimer(node, self.resume_due[node] - now, timer_resume);
+    }
+
+    /// MaxAge + ZeroAgeLifetime (+ one aging tick, the granularity at which a
+    /// purge is entered and removed).
+    fn exhaustionWait(self: *const Fabric) Time {
+        if (self.exhaustion_wait) |w| return w;
+        const a = self.opts.aging orelse return 1_260;
+        return @as(Time, a.lifetime) + a.zero_age_lifetime + a.tick_interval;
+    }
+
     /// The Remaining Lifetime an originated LSP carries: MaxAge when aging is on,
     /// otherwise "high enough that nothing ever ages" (the harness never ticks).
     fn stampedLifetime(self: *const Fabric) u16 {
@@ -1543,6 +1637,8 @@ pub const Fabric = struct {
     /// Run one flooding poll for `node` and physically send every effect to the
     /// neighbour on its circuit; re-arm the poll while flooding work remains.
     fn pollAndSend(self: *Fabric, sim: *netsim.Sim, node: NodeId, now: Time) anyerror!void {
+        try self.armResume(sim, node, now);
+        if (self.dormant[node]) return;
         const ns = &self.nodes[node];
         const up = self.upInterfaces(node);
 
@@ -1704,8 +1800,11 @@ pub const Fabric = struct {
         return n;
     }
 
-    /// Whether `node` has been crashed by `Fabric.crash` by the end of the run.
+    /// Whether `node` has been crashed by `Fabric.crash` by the end of the run, or
+    /// is silent waiting out sequence-number exhaustion.
     fn isDead(self: *const Fabric, node: NodeId) bool {
+        // A node waiting out sequence exhaustion is silent like a crashed one.
+        if (self.dormant[node]) return true;
         const c = self.crash orelse return false;
         if (self.restart_crashed) |r| if (r <= self.horizon) return false;
         return c.node == node and c.time <= self.horizon;
@@ -3930,4 +4029,102 @@ test "lifecycle: a crashed node that restarts has lost its state, is challenged 
     // The severed 2-3 link is still unused: 2 reaches 3 around the ring.
     try testing.expectEqual(systemIdForNode(1), (try fab.reaches(testing.allocator, 2, 3)).?);
     try testing.expect(fab.rebooted[2]);
+}
+
+// ── sequence-number exhaustion (ISO 10589 §7.3.16.1) ─────────────────────────
+//
+// Node 1 of a ring starts its own LSP two below the top of the space, so its
+// first origination (t = 0) is `max - 1` and the refresh at t = 900 would be
+// `max`: exhausted. Its neighbours' copies expire at t ≈ 1200 (MaxAge from the
+// last origination, which was t = 0), the purge is removed ≈ 60 later, and the
+// wait that starts at the exhaustion is MaxAge + ZeroAgeLifetime = 1260.
+
+const exhaust_top = isis_lsdb.max_sequence_number - 2;
+
+fn exhaustionRun(opts: Options, horizon: Time, wait: ?Time) !Fabric {
+    var fab = try Fabric.initWithOptions(testing.allocator, .{ .node_count = 4, .edges = &age_ring }, 0x5E9, opts);
+    errdefer fab.deinit();
+    fab.preset_sequence = .{ .node = 1, .sequence = exhaust_top };
+    fab.exhaustion_wait = wait;
+    _ = try fab.runToConvergence(horizon);
+    return fab;
+}
+
+test "exhaustion: a node at the top of the sequence space stops, waits MaxAge + ZeroAgeLifetime and restarts at sequence 1" {
+    // Mid-wait (t = 1 400): the copies of node 1's LSP have aged out of the other
+    // three nodes, which no longer route to it; node 1 is silent.
+    {
+        var fab = try exhaustionRun(.{ .aging = .{}, .retransmit_interval = 40, .csnp_interval = 20 }, 1_400, null);
+        defer fab.deinit();
+        try testing.expectEqual(@as(?anyerror, null), fab.violation);
+        try testing.expectEqual(@as(u64, 1), fab.stats.sequence_exhaustions);
+        try testing.expect(fab.dormant[1]);
+        try testing.expect(fab.selfSequence(1) == exhaust_top + 1);
+        for ([_]NodeId{ 0, 2, 3 }) |n| {
+            try testing.expect(!fab.holds(n, 1));
+            try testing.expect((try fab.reaches(testing.allocator, n, 1)) == null);
+        }
+        try testing.expect((try fab.reaches(testing.allocator, 0, 3)) != null);
+    }
+    // After the restart (t = 2 160 + a tick) and several refreshes: converged,
+    // every node holds node 1's LSP at the sequence node 1 itself is on, which
+    // started again from 1 (restart, then refreshes at +900, +1800, +2700).
+    var fab = try exhaustionRun(.{ .aging = .{}, .retransmit_interval = 40, .csnp_interval = 20 }, 5_000, null);
+    defer fab.deinit();
+    try testing.expectEqual(@as(?anyerror, null), fab.violation);
+    try testing.expectEqual(@as(u64, 1), fab.stats.sequence_exhaustions);
+    try testing.expect(!fab.dormant[1] and fab.rebooted[1]);
+    try testing.expectEqual(@as(u32, 4), fab.selfSequence(1));
+    try testing.expect(fab.lsdbsAgree());
+    var n: NodeId = 0;
+    while (n < 4) : (n += 1) {
+        try testing.expectEqual(@as(?u32, 4), fab.storedSequence(n, 1));
+        try testing.expect((try fab.reaches(testing.allocator, n, 1)) != null);
+    }
+    // Node 1's neighbours purged and removed its old LSP on the way (3 nodes).
+    try testing.expectEqual(@as(u64, 3), fab.stats.purges_entered);
+    try testing.expectEqual(@as(u64, 3), fab.stats.purges_removed);
+}
+
+test "exhaustion: the same run with adjacencies (the neighbours find the silent node by their hold timers)" {
+    var fab = try exhaustionRun(.{ .aging = .{}, .adjacency = .{}, .retransmit_interval = 40, .csnp_interval = 20 }, 5_000, null);
+    defer fab.deinit();
+    try testing.expectEqual(@as(?anyerror, null), fab.violation);
+    try testing.expectEqual(@as(u64, 1), fab.stats.sequence_exhaustions);
+    try testing.expect(!fab.dormant[1] and fab.lsdbsAgree());
+    try testing.expect(fab.nodes[1].adjs[0].currentState() == .up);
+    try testing.expect((try fab.reaches(testing.allocator, 0, 1)) != null);
+}
+
+test "exhaustion: NEGATIVE CONTROL — a restart before the old copies have aged out is challenged by them and exhausts again" {
+    // The cause of the first attempt's non-quiescent run. Restart 100 ticks after
+    // the exhaustion (t = 1 000): the neighbours still hold the old LSP at `max - 1`
+    // (live until ≈ 1 200). It outranks the restarted sequence 1, it is flooded
+    // back, the node must re-originate above it (§7.3.16.1) — which is `max` —
+    // and runs out again. With the full wait this never happens.
+    var early = try exhaustionRun(.{ .aging = .{}, .retransmit_interval = 40, .csnp_interval = 20 }, 5_000, 100);
+    defer early.deinit();
+    try testing.expect(early.stats.sequence_exhaustions >= 2);
+    var full = try exhaustionRun(.{ .aging = .{}, .retransmit_interval = 40, .csnp_interval = 20 }, 5_000, null);
+    defer full.deinit();
+    try testing.expectEqual(@as(u64, 1), full.stats.sequence_exhaustions);
+}
+
+test "exhaustion: a neighbour's claim at the top of the space (a forged copy of our own LSP) exhausts the node the same way" {
+    var edges: [3]Edge = undefined;
+    var fab = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 3, .{ .aging = .{} });
+    defer fab.deinit();
+    var d: Direct = .{};
+    try d.start(&fab);
+    defer d.deinit();
+    var buf: [128]u8 = undefined;
+    const wire = try foreignCopy(&buf, lspIdOf(systemIdForNode(1), 0), isis_lsdb.max_sequence_number);
+    try Fabric.onMessage(&fab, &d.sim, 1, 0, wire);
+    try testing.expect(fab.dormant[1]);
+    try testing.expectEqual(@as(u64, 1), fab.stats.sequence_exhaustions);
+    // Silent from now on: a message is ignored, not stored.
+    var b2: [128]u8 = undefined;
+    const other = try foreignCopy(&b2, lspIdOf(systemIdForNode(3), 0), 7);
+    try Fabric.onMessage(&fab, &d.sim, 1, 0, other);
+    try testing.expect(!fab.holds(1, 3));
 }
