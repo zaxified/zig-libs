@@ -18,11 +18,7 @@ test {
     _ = @import("stackprobe2_test.zig");
 }
 
-fn hexDecode32(comptime hex: []const u8) [32]u8 {
-    var out: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
+const hexb = @import("testkit").hex.bytes;
 
 fn hexDecodeAlloc(a: std.mem.Allocator, hex: []const u8) ![]u8 {
     const out = try a.alloc(u8, hex.len / 2);
@@ -50,10 +46,10 @@ fn fixedIo(io: std.Io, vt: *std.Io.VTable, fixed: *FixedRandom) std.Io {
 }
 
 test "external anchor: deterministic-ephemeral seal() matches an independently-computed libsodium (PyNaCl) vector" {
-    const recipient_pk = hexDecode32(kat.recipient_pk_hex);
-    const recipient_sk = hexDecode32(kat.recipient_sk_hex);
+    const recipient_pk = hexb(32, kat.recipient_pk_hex);
+    const recipient_sk = hexb(32, kat.recipient_sk_hex);
 
-    var fixed = FixedRandom{ .bytes = hexDecode32(kat.fixed_ephemeral_seed_hex) };
+    var fixed = FixedRandom{ .bytes = hexb(32, kat.fixed_ephemeral_seed_hex) };
     var vt: std.Io.VTable = undefined;
     const io = fixedIo(std.testing.io, &vt, &fixed);
 
@@ -71,8 +67,8 @@ test "external anchor: deterministic-ephemeral seal() matches an independently-c
 }
 
 test "TEETH CHECK: corrupting the expected vector's last byte makes the comparison fail" {
-    const recipient_pk = hexDecode32(kat.recipient_pk_hex);
-    var fixed = FixedRandom{ .bytes = hexDecode32(kat.fixed_ephemeral_seed_hex) };
+    const recipient_pk = hexb(32, kat.recipient_pk_hex);
+    var fixed = FixedRandom{ .bytes = hexb(32, kat.fixed_ephemeral_seed_hex) };
     var vt: std.Io.VTable = undefined;
     const io = fixedIo(std.testing.io, &vt, &fixed);
 
@@ -92,8 +88,8 @@ test "external anchor: classic djb/NaCl crypto_box vector (libsodium test/defaul
     defer arena.deinit();
     const a = arena.allocator();
 
-    const alice_sk = hexDecode32(kat.box_alice_sk_hex);
-    const bob_pk = hexDecode32(kat.box_bob_pk_hex);
+    const alice_sk = hexb(32, kat.box_alice_sk_hex);
+    const bob_pk = hexb(32, kat.box_bob_pk_hex);
     var nonce: [std.crypto.nacl.Box.nonce_length]u8 = undefined;
     _ = try std.fmt.hexToBytes(&nonce, kat.box_nonce_hex);
     const msg = try hexDecodeAlloc(a, kat.box_message_hex);
@@ -113,8 +109,8 @@ test "TEETH CHECK: corrupting the classic box vector's expected ciphertext makes
     defer arena.deinit();
     const a = arena.allocator();
 
-    const alice_sk = hexDecode32(kat.box_alice_sk_hex);
-    const bob_pk = hexDecode32(kat.box_bob_pk_hex);
+    const alice_sk = hexb(32, kat.box_alice_sk_hex);
+    const bob_pk = hexb(32, kat.box_bob_pk_hex);
     var nonce: [std.crypto.nacl.Box.nonce_length]u8 = undefined;
     _ = try std.fmt.hexToBytes(&nonce, kat.box_nonce_hex);
     const msg = try hexDecodeAlloc(a, kat.box_message_hex);
@@ -202,8 +198,8 @@ fn fuzzOpen(_: void, smith: *std.testing.Smith) !void {
 pub fn openHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     _ = gpa;
     const kp = sealedbox.KeyPair{
-        .public_key = hexDecode32(kat.recipient_pk_hex),
-        .secret_key = hexDecode32(kat.recipient_sk_hex),
+        .public_key = hexb(32, kat.recipient_pk_hex),
+        .secret_key = hexb(32, kat.recipient_sk_hex),
     };
 
     var sealed_buf: [256]u8 = undefined;
@@ -271,8 +267,8 @@ pub fn sealHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     _ = gpa;
     const io = std.testing.io;
     const kp = sealedbox.KeyPair{
-        .public_key = hexDecode32(kat.recipient_pk_hex),
-        .secret_key = hexDecode32(kat.recipient_sk_hex),
+        .public_key = hexb(32, kat.recipient_pk_hex),
+        .secret_key = hexb(32, kat.recipient_sk_hex),
     };
 
     var msg_buf: [256]u8 = undefined;
@@ -372,7 +368,7 @@ const degenerate_x25519_points = [_][]const u8{
 test "L5: seal rejects a degenerate/small-order recipient key, matching libsodium" {
     const io = std.testing.io;
     inline for (degenerate_x25519_points) |hex| {
-        const pk = hexDecode32(hex);
+        const pk = @import("testkit").hex.literal(hex);
         var out: [4 + sealedbox.overhead]u8 = undefined;
         try testing.expectError(error.IdentityElement, sealedbox.seal(io, &out, "test", pk));
     }
@@ -380,11 +376,11 @@ test "L5: seal rejects a degenerate/small-order recipient key, matching libsodiu
 
 test "L5: open rejects a sealed box whose ephemeral-key prefix is a degenerate/small-order point" {
     const kp = sealedbox.KeyPair{
-        .public_key = hexDecode32(kat.recipient_pk_hex),
-        .secret_key = hexDecode32(kat.recipient_sk_hex),
+        .public_key = hexb(32, kat.recipient_pk_hex),
+        .secret_key = hexb(32, kat.recipient_sk_hex),
     };
     inline for (degenerate_x25519_points) |hex| {
-        const epk = hexDecode32(hex);
+        const epk = @import("testkit").hex.literal(hex);
         // epk (32) || tag (16, arbitrary — the point rejection fires before
         // the tag is ever consulted) || body (4, arbitrary).
         var sealed: [32 + 16 + 4]u8 = @as([32 + 16 + 4]u8, @splat(0xAA));
@@ -404,8 +400,8 @@ test "corpus: every ciphertext reaches open, and the opened count is pinned" {
     // dies before the AEAD. `recovered` pins the plaintext length beside it,
     // so shortening the KAT seed is caught too.
     const kp = sealedbox.KeyPair{
-        .public_key = hexDecode32(kat.recipient_pk_hex),
-        .secret_key = hexDecode32(kat.recipient_sk_hex),
+        .public_key = hexb(32, kat.recipient_pk_hex),
+        .secret_key = hexb(32, kat.recipient_sk_hex),
     };
     var nonempty: usize = 0;
     var opened: usize = 0;

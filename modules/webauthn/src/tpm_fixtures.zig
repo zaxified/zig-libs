@@ -7,14 +7,7 @@ pub const Fixture = struct {
     client_data_json: []const u8,
 };
 
-fn hexLit(comptime hex: []const u8) [hex.len / 2]u8 {
-    comptime {
-        @setEvalBranchQuota(2_000_000);
-        var out: [hex.len / 2]u8 = undefined;
-        _ = @import("std").fmt.hexToBytes(&out, hex) catch unreachable;
-        return out;
-    }
-}
+const hexLit = @import("testkit").hex.literal;
 
 pub const fixtures = [_]Fixture{
     .{

@@ -36,9 +36,4 @@ pub const leaf_pkcs8 = hx(138, "308187020100301306072a8648ce3d020106082a8648ce3d
 /// The private scalar, big-endian.
 pub const leaf_scalar = hx(32, "d011ef50a78642d5267dc73bf09b26d216a82f9290ea8f16f0322f496232485c");
 
-fn hx(comptime n: usize, comptime hex: []const u8) [n]u8 {
-    @setEvalBranchQuota(1_000_000);
-    var out: [n]u8 = undefined;
-    _ = @import("std").fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
+const hx = @import("testkit").hex.bytes;

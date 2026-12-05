@@ -49,12 +49,7 @@ const g1 = bls12_381.g1;
 const g2 = bls12_381.g2;
 const pairing = bls12_381.pairing;
 
-fn hexBytes(comptime n: usize, comptime hex: *const [2 * n:0]u8) [n]u8 {
-    @setEvalBranchQuota(100_000);
-    var out: [n]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
+const hexBytes = @import("testkit").hex.bytes;
 
 // ── genuine drand quicknet production data (fetched 2026-07-16) ─────
 //

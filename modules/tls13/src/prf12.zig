@@ -157,11 +157,7 @@ pub fn exportKeyingMaterial(
 
 const testing = std.testing;
 
-fn hex(comptime s: []const u8) [s.len / 2]u8 {
-    var out: [s.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
+const hex = @import("testkit").hex.literal;
 
 const test_seed = blk: {
     var s: [16]u8 = undefined;

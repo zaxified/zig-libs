@@ -1426,12 +1426,7 @@ test "key type widths" {
 // vectors before generating this. The kernel interop test below provides
 // the non-derived, third-party oracle for the full wire protocol.
 
-/// Hex-decode a compile-time string into a fixed byte array (test helper).
-fn hex(comptime s: []const u8) [s.len / 2]u8 {
-    var out: [s.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
+const hex = @import("testkit").hex.literal;
 
 /// The fixed inputs of the known-answer vector (also reused as deterministic
 /// keys by other tests below).

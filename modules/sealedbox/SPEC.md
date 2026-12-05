@@ -6,7 +6,7 @@
 
 **Scope:** parity — libsodium `crypto_box_seal` (surveyed 2026-09-30 at release 1.0.22; interop and the benchmark run against the installed 1.0.18)
 
-**Audit:** review 2026-11-13 · mutation 2026-11-13 (126/152, 26 eq) · src dd28352de476b497
+**Audit:** review 2026-11-13 · mutation 2026-12-05 (126/152, 26 eq) · src e27362f802ff61a0
 
 **Hardening:** fuzz 2026-10-07 (200,000 runs clean per harness, SEALEDBOX_FUZZ) · ct 2026-10-07 (ctgrind) · panic 2026-10-30 (sweep + blind review: sealedLen saturates; delta audit 2/2)
 
@@ -202,6 +202,7 @@ against every Zig release).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
 - **Rescore 2026-11-26 (no run):** the module's own `poly1305.zig` was replaced by chachapoly's `Poly1305` (one import), so the 59 mutants of the deleted file (57 killed, 2 equivalent) leave the 2026-11-13 whole-module count: 183/211, 28 eq becomes 126/152, 26 eq. Nothing else in production changed; src hash moved to the current tree.
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Performance
 

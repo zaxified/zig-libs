@@ -1071,12 +1071,7 @@ pub fn dearmor(out: []u8, armored: []const u8) ArmorError![]u8 {
 
 const testing = std.testing;
 
-fn hexBytes(comptime n: usize, comptime hex: []const u8) [n]u8 {
-    @setEvalBranchQuota(100_000);
-    var out: [n]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-    return out;
-}
+const hexBytes = @import("testkit").hex.bytes;
 
 // quicknet mainnet: public key and round-1000 signature (kat_test.zig section 1).
 const quicknet_chain = hexBytes(32, "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971");

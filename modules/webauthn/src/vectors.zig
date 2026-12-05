@@ -31,14 +31,7 @@
 
 const std = @import("std");
 
-fn hexLit(comptime hex: []const u8) [hex.len / 2]u8 {
-    comptime {
-        @setEvalBranchQuota(200_000);
-        var out: [hex.len / 2]u8 = undefined;
-        _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-        return out;
-    }
-}
+const hexLit = @import("testkit").hex.literal;
 
 pub const rp_id = "example.org";
 pub const origin = "https://example.org";
