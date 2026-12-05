@@ -288,6 +288,35 @@ pub const Client = struct {
         }
     }
 
+    /// StartTLS (RFC 4511 §4.14): sends the Start TLS extended request and
+    /// returns the server's result. The module does no I/O of its own, so the
+    /// upgrade is the caller's: on `success` run the TLS handshake over the
+    /// connection (for instance with `tlsclient`), then hand the client the
+    /// TLS stream's reader and writer with `setTransport`; every later message
+    /// goes through TLS. On any other code (`protocol_error`, `unavailable`,
+    /// `operations_error`, ...) the connection is still plain LDAP and usable.
+    ///
+    /// A server that sends bytes after a successful StartTLS answer, before
+    /// the handshake, is attacking the upgrade (plaintext injection):
+    /// buffered unread bytes in `reader` after the answer are a
+    /// `ProtocolViolation`. LDAPS (ldaps://, port 636) needs nothing here:
+    /// the caller starts TLS before the first message and passes the TLS
+    /// stream to `init`. The wrapper's own `Reader`/`Writer` must not buffer
+    /// more than the plain ones did across the switch: use fresh ones.
+    pub fn startTls(c: *Client, gpa: std.mem.Allocator) Error!LdapResult {
+        const id = try c.sendWrite(wire.writeExtendedRequest, ExtendedRequest{ .name = wire.start_tls_oid });
+        const res = try c.awaitResult(gpa, id, wire.op.extended_response);
+        if (res.isSuccess() and c.reader.bufferedLen() != 0) return error.ProtocolViolation;
+        return res;
+    }
+
+    /// Replaces the connection's reader and writer, after the caller has
+    /// upgraded the transport (see `startTls`). Ids and limits carry on.
+    pub fn setTransport(c: *Client, reader: *std.Io.Reader, writer: *std.Io.Writer) void {
+        c.reader = reader;
+        c.writer = writer;
+    }
+
     /// Password Modify (RFC 3062). The passwords go in clear: use a protected
     /// connection (StartTLS / LDAPS). The request value buffer is wiped after
     /// sending; the caller's writer buffer is not (as for `bindSimple`).

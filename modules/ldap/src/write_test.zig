@@ -244,3 +244,35 @@ test "write: operations under allocation failure" {
     };
     try testing.checkAllAllocationFailures(testing.allocator, S.run, .{});
 }
+
+const starttls_oid = "31 2e 33 2e 36 2e 31 2e 34 2e 31 2e 31 34 36 36 2e 32 30 30 33 37"; // 1.3.6.1.4.1.1466.20037 (22)
+const starttls_req = "30 1d 02 01 01 77 18 80 16 " ++ starttls_oid;
+
+test "StartTLS: request, success, switch of transport" {
+    // success response: body 7 + 24 (8a 16 + 22) = 31 (1f); message 3 + 33 = 36 (24)
+    var h: Harness(starttls_req, "30 24 02 01 01 78 1f 0a 01 00 04 00 04 00 8a 16 " ++ starttls_oid) = .{};
+    h.start();
+    const r = try h.c.startTls(testing.allocator);
+    try testing.expect(r.isSuccess());
+    try h.finish();
+    // the caller upgrades and hands over the new stream: the next message goes there (id 2)
+    var rd2 = std.Io.Reader.fixed(hx("30 0c 02 01 02 61 07 0a 01 00 04 00 04 00"));
+    var out2: [64]u8 = undefined;
+    var wr2 = std.Io.Writer.fixed(&out2);
+    h.c.setTransport(&rd2, &wr2);
+    try testing.expect((try h.c.bindSimple(testing.allocator, "", "")).isSuccess());
+    try testing.expectEqualSlices(u8, hx("30 0c 02 01 02 60 07 02 01 03 04 00 80 00"), wr2.buffered());
+    try testing.expectEqualSlices(u8, hx(starttls_req), h.wr.buffered()); // nothing more went to the old writer
+}
+
+test "StartTLS: a refusal is a value, bytes after a success are refused" {
+    // protocolError (2): the connection stays plain
+    var h: Harness(starttls_req, "30 0c 02 01 01 78 07 0a 01 02 04 00 04 00") = .{};
+    h.start();
+    const r = try h.c.startTls(testing.allocator);
+    try testing.expectEqual(ldap.ResultCode.protocol_error, r.code);
+    // a byte after the success answer, before any handshake
+    var h2: Harness(starttls_req, "30 24 02 01 01 78 1f 0a 01 00 04 00 04 00 8a 16 " ++ starttls_oid ++ " 16") = .{};
+    h2.start();
+    try testing.expectError(error.ProtocolViolation, h2.c.startTls(testing.allocator));
+}

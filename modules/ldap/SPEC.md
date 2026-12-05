@@ -96,6 +96,13 @@ requests.
   changes are sent in the order given (the server applies them atomically, §4.6). Not here: Abandon
   and Cancel (one request in flight, so nothing to abandon), Transactions (RFC 5805).
 
+- **StartTLS and LDAPS (transport hook).** The module owns no socket, so the TLS upgrade is the caller's:
+  `startTls` is the Extended operation (RFC 4511 §4.14.1) and its result; after `success` the caller
+  handshakes (with `tlsclient`, say) and calls `setTransport` with the TLS stream's reader and writer.
+  Unread bytes buffered after the answer are refused, so a plaintext injection by a man in the middle
+  cannot reach the TLS session. LDAPS is a TLS stream passed to `init`. No `tlsclient` dependency edge:
+  nothing in this module needs a TLS type.
+
 ## Anchoring
 
 **External, live: `tools/interop.zig`** (`zig build interop-ldap`, since 2026-12-04). It runs
