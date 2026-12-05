@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-10-10 (200,000 runs clean, P521_FUZZ, every reach label hit) · ct 2026-10-11 (ctgrind mul/keygen/sign/ecdh: secret tainted, 0 in-file; positive control `vartime` flags) · panic 2026-10-30 (sweep + blind review: `der_encoded_length_max` 139 → 141, `toDer` of any `fromBytes` input no longer overflows; delta audit 1/1)
 
-**Performance:** ref 0.73–0.97× OpenSSL 3.5.5 ecp_nistp521 · fastest ? (measured 2026-10-20)
+**Performance:** ref 0.73–0.97× OpenSSL 3.5.5 ecp_nistp521 · fastest 1.46× AWS-LC 5.5.0 (aws-lc-sys 0.44.0) (ECDH; keygen 1.04×, sign 0.62×, verify 1.04×) (measured 2026-12-05, `bench-p521`, median of 7 interleaved runs)
 
 **Known defects:** none recorded
 
@@ -27,14 +27,14 @@ source was read: OpenSSL and Go by their documentation and `openssl speed` / Go'
 | [openssl/openssl](https://github.com/openssl/openssl) — **reference** | C | Apache-2.0 | 30.9k | openssl-4.0.3 (2026-09-29); measured 3.5.5 | ECDH, ECDSA, PKCS#8/SPKI/PEM keys in the same library, `ecp_nistp521` 64-bit code with a precomputed base table *(inferred, from its build options)*. Measured on the author's host (2026-10-11, paired runs): ECDH 372 µs, sign 322 µs, verify 607 µs — this module 0.97×, 0.74×, 0.84× (*Performance*). |
 | [Go `crypto/ecdh` + `crypto/ecdsa`](https://pkg.go.dev/crypto/ecdsa) `P521()` | Go | BSD-3-Clause | 139k | go1.27.2; measured go1.26.0 | ECDH, ECDSA with RFC 6979 when `rand` is nil (docs), constant-time private-key operations (docs); keys in PKCS#8/SPKI through `crypto/x509`. Go's own benchmarks on the same host (2026-10-10), best of 5: sign 781 µs, verify 2.43 ms, key generation 497 µs — this module (2026-10-11) 0.30×, 0.21×, 0.25×. (`BenchmarkECDH` 2.25 ms is not comparable: what it times per op is not stated in its docs.) |
 | [RustCrypto/elliptic-curves](https://github.com/RustCrypto/elliptic-curves) `p521` | Rust | Apache-2.0 OR MIT | 878 | crate 0.14.0 (2026-07-08); pushed 2026-10-05 | ECDH and ECDSA behind features, PKCS#8/SPKI/PEM codecs (README); README warns it was never audited and its constant-time assembly is not assessed. Not measured. |
-| [aws/aws-lc](https://github.com/aws/aws-lc) | C/asm | Apache-2.0 OR ISC (LICENSE read; API says NOASSERTION) | 839 | v5.11.0 (2026-10-01) | Likely the **fastest** P-521 in the field (formally verified s2n-bignum kernels *(inferred, not measured)*) — hence `fastest ?`. |
+| [aws/aws-lc](https://github.com/aws/aws-lc) | C/asm | Apache-2.0 OR ISC (LICENSE read; API says NOASSERTION) | 839 | v5.11.0 (2026-10-01) | Likely the **fastest** P-521 in the field (formally verified s2n-bignum kernels — measured 2026-12-05 (`zig build bench-p521`): ours/aws-lc keygen 1.04, ECDH 1.46, sign 0.62, verify 1.04. |
 | Zig `std.crypto` 0.16.0, Zig ecosystem | Zig | MIT | — | Zig 0.16.0 | std has P-256 and P-384 only; a GitHub search (`p521`, `secp521r1`, language Zig) found no other Zig P-521. This module is the only one. |
 
 **Where we are ahead:** the only Zig P-521; at or below OpenSSL's ecp_nistp521 on every measured
 operation (ECDH 0.97×, sign 0.74×, verify 0.84×) and 3–5× faster than Go's standard library on the
 same host; RFC 6979 signatures byte-identical to OpenSSL's; ctgrind-checked
 secret paths and a dead-stack burn (neither Go nor RustCrypto states a machine check).
-**Where we are behind:** no measured fastest (aws-lc's s2n-bignum kernels → Backlog), no hash-to-curve (→ *What is deliberately not done*; none of the compared
+**Where we are behind:** ECDH 1.46× aws-lc's s2n-bignum kernels (the one row over P1's 1.25×; → Backlog), no hash-to-curve (→ *What is deliberately not done*; none of the compared
 libraries ships it for P-521 either). Key codecs (PKCS#8/SPKI/PEM) deliberately live with the
 consumers, as Go keeps them in `crypto/x509`.
 
@@ -250,8 +250,7 @@ by-value forms carry `secret-api-ok` with the `*Into` twin named).
 `P521_BENCH=1 scripts/modtest p521 -Doptimize=ReleaseFast` (`src/bench.zig`) against `openssl speed -seconds 2
 ecdsap521 ecdhp521` on the same host: ECDH, sign and verify against OpenSSL's `ecp_nistp521`, and key generation;
 the card's `**Performance:**` line holds the current figures (measured before the MULX core; its own A/B is under
-*Algorithm*). The field bench times `mul`/`sq` next to `mulPortable`/`sqPortable` in the same run. The fastest implementation in the field is not
-measured (aws-lc is the likely one).
+*Algorithm*). The field bench times `mul`/`sq` next to `mulPortable`/`sqPortable` in the same run. The fastest implementation in the field is aws-lc: `zig build bench-p521` (`tools/bench.zig`, ours in-process against `tools/rust_bench`, AWS-LC 5.5.0 through aws-lc-sys 0.44.0 `EC_KEY`/`ECDSA_do_sign`/`ECDH_compute_key`, pinned like hpke's, built offline with cargo; interop gate first: its verifier takes our signature, ours takes its, ECDH secrets equal) gives ours/aws-lc keygen 1.04, ECDH 1.46, sign 0.62 (ours RFC 6979, theirs a random nonce), verify 1.04 (median of 7 interleaved runs, one shielded core, user-mode cycles, 2026-12-05; ECDH spread 9 %, others 1–7 %).
 
 ## Build options
 
@@ -276,5 +275,4 @@ Performance line is measured on it.
 ## Backlog / deferred
 
 - **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `p521_jdouble`/`p521_jadd`, `bignum_mul_p521`/`bignum_sqr_p521`. Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here).
-- **Measure the fastest in the field** — aws-lc's P-521
-  (s2n-bignum) is the likely candidate; until then the card says `fastest ?`.
+- **ECDH is 1.46× aws-lc's** (324 vs 219 µs, median of 7 runs, range 1.34–1.48; measured 2026-12-05, `bench-p521`); P1 needs `fastest <= 1.25×`. Keygen and verify are level (1.04), sign is ahead (0.62). Ours parses and validates the peer point per op, as does the AWS-LC side of the bench; the gap is the scalar multiplication of an arbitrary point.
