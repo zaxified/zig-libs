@@ -178,5 +178,4 @@ input. `decaps` cannot fail (implicit rejection).
 
 ## Backlog / deferred
 
-- A faster scalar Keccak (H(ek) and J(z ‖ c) are 12 serial permutations for ML-KEM-1024 and
-  the largest single cost); std's is used. H(ek) and J(z ‖ c) are sponge absorptions (serial by construction; `keccak4` cannot batch them), so the lever is a faster single-state Keccak-f[1600] than std's, to be shown by an interleaved A/B on a quiet machine.
+- *Measured 2026-12-05, no gain:* a faster scalar Keccak-f[1600] than std's. Candidate: fully scalar-register round (theta/rho-pi/chi written out, 2 rounds per loop iteration, `~b & b` chi) checked byte-exact against `std.crypto.core.keccak.KeccakF(1600)` on 1000 random states; interleaved ABAB, 7 rounds, 2e6 permutations each, shield, ReleaseFast: std 360.3 ns/perm [345.5-370.3] vs candidate 350.0 [345.3-372.5] (3 %, inside the spread); the same code fully unrolled over all 24 rounds is slower, 395.3 [391.8-408.9] vs std 371.0 [364.8-386.3]. std's 3-round `inline` body is already at the scalar limit on this CPU (BMI1 `andn` makes lane complementing pointless; it would only help baseline x86-64). The lever for H(ek)/J(z || c) is therefore not the single-state permutation; it stays std's.
