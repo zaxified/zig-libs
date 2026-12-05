@@ -74,6 +74,9 @@ private keys, measured by ctgrind). That is sound because **the reader touches o
 identifier and length octets, never a content octet** (under `.der` and `.ber_definite`
 always; under `.ber` the end-of-contents scan reads the nested *headers* of an indefinite
 element, which no secret-bearing consumer uses). Each branch is on public structure.
+ctgrind reports `readLength` (`root.zig:202-203`) as a context in the acme `pem`/`pem384`/`pkcs8`/`anykey` rows
+(keycodec/acme are on the stack, so they count in-file): length-octet decisions on bytes that share base64 characters
+with key bits, reviewed 2026-12-05 and itemised in `scripts/checks/ctgrind-expected.tsv`.
 The writer reads no input bytes at all.
 
 ## Limits and refusals

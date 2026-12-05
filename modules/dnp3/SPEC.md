@@ -431,9 +431,9 @@ The keys stay tainted. Native (skylake):
 x86_64 portable:
 - tainted in-file 121, identical to `keys`.
 - control 4: printing, Writer.zig–1945.
-- trap 61, histogram:
-  - sa.zig ×16 and sa.zig ×8 (the status `ctEql`);
-  - sa.zig ×4 each (the length checks);
+- trap 57 (61 until 2026-12-05: the status `ctEql` is now std `timing_safe.compare`, 89d59db4b), histogram:
+  - sa.zig ×16 (length checks and status);
+  - timing_safe.zig ×12 (the status `ctEql`);
   - aeskw root.zig ×6;
   - Writer.zig ×12;
   - memcpy.zig ×11.

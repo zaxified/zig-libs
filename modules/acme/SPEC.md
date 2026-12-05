@@ -337,6 +337,11 @@ and its offline replay inside the lane (see *Anchoring*); `zig build interop-acm
   `acme-order` in `src/Client.zig`).
 - **ctgrind:** `src/ctgrind_harness.zig`; the rows (jws signer, CSR, PEM codecs, `pem384`, `pkcs8`, `anykey`) are itemised
   in `scripts/checks/ctgrind-expected.tsv`, the card's `**Hardening:**` line summarises them.
+  Current in-file counts (2026-12-05): `pem` 41, `pem384` 41, `pkcs8` 44, `anykey` 15 (portable `cpu=x86_64`: 41 / 41 / 43 / 15).
+  They fell from 44 / 45 / 45 / 15 (portable 43 / 44 / 46 / 16) because contexts moved into asn1ber with the 2026-12-04
+  adoption: keycodec's DER length decisions are now asn1ber `readLength`. Every context re-read in a `--stacks` run; all
+  are the documented classes (DER tag/length decisions, public-length scalar copy and range, verdicts, curve-OID compare,
+  END-line / header scans over base64, p256 comb), none a branch on a key byte's value.
 - **Competitor probe:** `tools/autocert_lead` (Go) drives `x/crypto/acme/autocert` against Pebble for the `**Ahead:**`
   measurements (`tools/autocert_lead/run.sh`, scenarios `fleet` and `renew`).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run

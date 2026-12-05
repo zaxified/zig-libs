@@ -2195,9 +2195,18 @@ tlsresume	ReleaseFast	early	1	0	537f44d125a792ad	042b8c43588c7881
 # the body's first line for '\n' and ':' (1 each per read; base64 holds neither, so each compare
 # is false on every key character and the outcome is the layout's); p256's comb (1). Witness 4
 # (the harness's printHex), unattributed 0. Nothing branches on a key byte's value.
-acme	ReleaseFast	pem	1	44	efd12fa927101d2b	e3f3e71bec825dd7
-acme	ReleaseFast	pem384	1	45	efd12fa927101d2b	5eb84a3bc4959381
-acme	ReleaseFast	pkcs8	1	45	efd12fa927101d2b	b26448f1c577ca4e
+# 2026-12-05 re-pin (full CI red on count changes): acme pem 44 -> 41, pem384 45 -> 41, pkcs8 45 -> 44 (native;
+# anykey stays 15); cpu=x86_64 pem 43 -> 41, pem384 44 -> 41, pkcs8 46 -> 43, anykey 16 -> 15 (portable now equals
+# native on pem/pem384/anykey). Cause: contexts moved into asn1ber with the 2026-12-04 adoption (duplicate-code wave):
+# keycodec's DER length decisions are now asn1ber `readLength` (root.zig:202-203, via der.zig `expect`/`sub`). Re-read in
+# a --stacks run of the day: every context is one of the classes above (DER tag/length decisions, public-length scalar
+# copy/range, verdicts, curve-OID compare, END-line / header scans on base64, p256 comb, harness printHex); asn1ber
+# frames count in-file because keycodec/acme are on their stacks. No branch on a key byte's value.
+# dnp3 keys5 cpu=x86_64 trap 61 -> 57: the status `ctEql` is now std `timing_safe.compare` (89d59db4b); same cause as
+# its note (soft-AES pad-lane definedness, nothing tainted), fewer contexts attributed.
+acme	ReleaseFast	pem	1	41	efd12fa927101d2b	e3f3e71bec825dd7
+acme	ReleaseFast	pem384	1	41	efd12fa927101d2b	5eb84a3bc4959381
+acme	ReleaseFast	pkcs8	1	44	efd12fa927101d2b	b26448f1c577ca4e
 acme	ReleaseFast	anykey	1	15	efd12fa927101d2b	7dff1d27c302259e
 # jwt (2026-10-13) — every secret the module holds: HMAC secrets (HS256/384/512,
 # sign and verify), ES256 (p256 module), ES384 (std), ES512 (p521 module), EdDSA
@@ -2545,7 +2554,7 @@ dnp3	ReleaseFast	keys	1	121	98451638ddf07af2	d2337903af778cbe	cpu=x86_64 control
 # definedness reaches the AES-KW plaintext; the length field and status are
 # public after the verdict and declassified in the -fvalgrind build, which this
 # trap build compiles out. Native (AES-NI) trap is 0.
-dnp3	ReleaseFast	keys5	1	121	98451638ddf07af2	d56cf320bfeb21d5	cpu=x86_64 control=4 trap=61
+dnp3	ReleaseFast	keys5	1	121	98451638ddf07af2	d56cf320bfeb21d5	cpu=x86_64 control=4 trap=57
 opcua	ReleaseFast	chunk	1	134	c082acfb9370fed0	17e08703a66ffe0f	cpu=x86_64 control=2 trap=34
 snmp	ReleaseFast	aes	1	312	14bb7aff58fe62a7	07f7c9867f83b17e	cpu=x86_64 control=12 trap=12
 aes192	ReleaseFast	enc	1	128	690d1e5119f9b83a	0c5f76d6ab016242	cpu=x86_64
@@ -2648,10 +2657,10 @@ paillier	ReleaseFast	keygen	1	<=270	80237e39343e1793	61a35e2d95a376cf	cpu=x86_64
 # involved. On native the same table load is attributed to addAffineVt (-2), because the asm field
 # mul is inlined there.
 voprf	ReleaseFast	p384-server	1	32	e56eaa26a6b25de4	5ed6c2e0c382fda2	cpu=x86_64
-acme	ReleaseFast	pem	1	43	efd12fa927101d2b	e3f3e71bec825dd7	cpu=x86_64
-acme	ReleaseFast	pem384	1	44	efd12fa927101d2b	5eb84a3bc4959381	cpu=x86_64
-acme	ReleaseFast	pkcs8	1	46	efd12fa927101d2b	b26448f1c577ca4e	cpu=x86_64
-acme	ReleaseFast	anykey	1	16	efd12fa927101d2b	7dff1d27c302259e	cpu=x86_64
+acme	ReleaseFast	pem	1	41	efd12fa927101d2b	e3f3e71bec825dd7	cpu=x86_64
+acme	ReleaseFast	pem384	1	41	efd12fa927101d2b	5eb84a3bc4959381	cpu=x86_64
+acme	ReleaseFast	pkcs8	1	43	efd12fa927101d2b	b26448f1c577ca4e	cpu=x86_64
+acme	ReleaseFast	anykey	1	15	efd12fa927101d2b	7dff1d27c302259e	cpu=x86_64
 webhooksig	ReleaseFast	sign	1	61	99ebf741d5c4c50b	854ae236c5fea038	cpu=x86_64
 #
 # falcon -- the OPEN fpr question (SPEC Threat model: 112 of 133 native contexts in fpr.zig), larger
