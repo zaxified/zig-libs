@@ -405,29 +405,97 @@ pub const KamaCore = struct {
         var null_run = self.null_run;
         var prev = self.prev;
         var trailing = self.trailing;
-        var j = i;
-        while (j < in.len) : (j += 1) {
-            const x: f64 = in[j];
-            const t2: f64 = in[j - p];
-            const roc = x - t2;
-            const yesterday: f64 = in[j - 1];
-            sum_roc -= @abs(trailing - t2);
-            sum_roc += @abs(x - yesterday);
-            null_run = if (@abs(x - yesterday) <= 0.0) null_run + 1 else 0;
-            var er: f64 = undefined;
-            if (null_run >= p) {
-                @branchHint(.unlikely); // a whole flat window; as a mask the reset would sit in the dependency chains
-                null_run = p;
-                sum_roc = 0.0;
-                er = 1.0;
-            } else {
-                er = ratio(sum_roc, roc);
+        // Chunks of `kama_chunk` bars in three stages: the window's step sum (`sum_roc`, a latency chain) with
+        // `roc` and the flat-window reset; the efficiency ratio and smoothing constant four lanes at a time (the
+        // division); the `prev` recurrence (the other latency chain). Stage 1 of chunk t runs in one loop with
+        // stage 3 of chunk t - 1, so the two chains overlap instead of queueing behind the division.
+        const V = @Vector(4, f64);
+        var sa: [kama_chunk]f64 = undefined; // sum_roc after the bar
+        var ra: [kama_chunk]f64 = undefined; // roc
+        var fa: [kama_chunk]bool = undefined; // the flat-window reset fired (er = 1)
+        var sca: [kama_chunk]f64 = undefined; // sc of the chunk one behind
+        var ready: ?usize = null; // start of the chunk `sca` holds
+        var ready_m: usize = 0;
+        var next = i;
+        while (true) {
+            const m1 = if (next < in.len) @min(kama_chunk, in.len - next) else 0;
+            const m3 = if (ready != null) ready_m else 0;
+            if (m1 == 0 and m3 == 0) break;
+            const a1 = next;
+            const a3 = ready orelse 0;
+            const common = @min(m1, m3);
+            for (0..common) |k| {
+                const x: f64 = in[a1 + k];
+                const t2: f64 = in[a1 + k - p];
+                const yesterday: f64 = in[a1 + k - 1];
+                sum_roc -= @abs(trailing - t2);
+                sum_roc += @abs(x - yesterday);
+                null_run = if (@abs(x - yesterday) <= 0.0) null_run + 1 else 0;
+                var flat = false;
+                if (null_run >= p) {
+                    @branchHint(.unlikely);
+                    null_run = p;
+                    sum_roc = 0.0;
+                    flat = true;
+                }
+                trailing = t2;
+                sa[k] = sum_roc;
+                ra[k] = x - t2;
+                fa[k] = flat;
+                const x3: f64 = in[a3 + k];
+                prev = @mulAdd(f64, x3 - prev, sca[k], prev);
+                out[a3 + k] = core.to(T, prev);
             }
-            trailing = t2;
-            var sc = @mulAdd(f64, er, kama_diff, kama_max);
-            sc *= sc;
-            prev = @mulAdd(f64, x - prev, sc, prev);
-            out[j] = core.to(T, prev);
+            for (common..m1) |k| {
+                const x: f64 = in[a1 + k];
+                const t2: f64 = in[a1 + k - p];
+                const yesterday: f64 = in[a1 + k - 1];
+                sum_roc -= @abs(trailing - t2);
+                sum_roc += @abs(x - yesterday);
+                null_run = if (@abs(x - yesterday) <= 0.0) null_run + 1 else 0;
+                var flat = false;
+                if (null_run >= p) {
+                    @branchHint(.unlikely);
+                    null_run = p;
+                    sum_roc = 0.0;
+                    flat = true;
+                }
+                trailing = t2;
+                sa[k] = sum_roc;
+                ra[k] = x - t2;
+                fa[k] = flat;
+            }
+            for (common..m3) |k| {
+                const x3: f64 = in[a3 + k];
+                prev = @mulAdd(f64, x3 - prev, sca[k], prev);
+                out[a3 + k] = core.to(T, prev);
+            }
+            // er and sc of chunk 1 (`ratio`, lane by lane: 1 for a reset, a non-positive sum or `sum <= roc`,
+            // else `|roc / sum|` capped at 1).
+            var q: usize = 0;
+            const one: V = @splat(1.0);
+            const zero: V = @splat(0.0);
+            while (q + 4 <= m1) : (q += 4) {
+                const sv: V = sa[q..][0..4].*;
+                const rv: V = ra[q..][0..4].*;
+                const fv: @Vector(4, bool) = fa[q..][0..4].*;
+                const r = @abs(rv / sv);
+                const capped = @select(f64, r > one, one, r);
+                const yes: @Vector(4, bool) = @splat(true);
+                const lone = @select(bool, sv <= zero, yes, @select(bool, sv <= rv, yes, fv));
+                const er = @select(f64, lone, one, capped);
+                const sc = @mulAdd(V, er, @as(V, @splat(kama_diff)), @as(V, @splat(kama_max)));
+                sca[q..][0..4].* = sc * sc;
+            }
+            while (q < m1) : (q += 1) {
+                const er = if (fa[q]) 1.0 else ratio(sa[q], ra[q]);
+                var sc = @mulAdd(f64, er, kama_diff, kama_max);
+                sc *= sc;
+                sca[q] = sc;
+            }
+            ready = if (m1 > 0) a1 else null;
+            ready_m = m1;
+            next += m1;
         }
         self.sum_roc = sum_roc;
         self.null_run = null_run;
@@ -435,6 +503,10 @@ pub const KamaCore = struct {
         self.trailing = trailing;
     }
 };
+
+/// `KamaCore.steadyRun`'s chunk (bars): short, because the first chunk's step sums and the last chunk's
+/// recurrence run without the other stage beside them (at 1e3 bars, 256-bar chunks left kama at 1.14x of TA-Lib).
+const kama_chunk = 64;
 
 pub fn kamaLookback(p: KamaParams) Error!usize {
     try KamaCore.validate(p);
