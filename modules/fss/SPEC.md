@@ -31,7 +31,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [weikengchen/libdpf](https://github.com/weikengchen/libdpf) | C / Rust | none detected by the API (not verified) | 14 | push 2026-03-20 | "A template for 2-server 1-bit DPF" with hardware AES for x86_64 and ARM64. |
 | Zig ecosystem | Zig | — | — | — | No FSS or DPF in `std`; none found on GitHub (search 2026-09-30). Sibling `pir` builds two-server PIR on this module; there is no sibling for Prio / VDAF. |
 
-**Where we are ahead:** the only FSS/DPF found for Zig, and maintained where libfss (2018) and dpf-go (2021) are not; beyond point functions it has multi-point FSS (`Mpf`), tree-reuse prefix and range evaluation (`evalFull`, `evalRangeWith`, interleaved `evalEachFullWith`), two PRGs (fixed-key AES by default, SHA-256 kept as the anchor) with a tagged key format, KATs from an independent re-derivation, and a ctgrind-measured branch-free evaluator. It also has the distributed comparison function (`Dcf`, BCGIKRS21; intervals as the difference of two), which Google's tree (`dcf/`) and libfss offer. It has the reference's headline feature too, the incremental DPF (`Idpf`, per-level outputs for private heavy hitters), and XOR and `Z_N` output groups (`DpfGroup`). **Where we are behind:** no tuple/vector output groups, and no byte-exact interoperability with Google's keys (→ Backlog; the last is under *What is deliberately not done*).
+**Where we are ahead:** the only FSS/DPF found for Zig, and maintained where libfss (2018) and dpf-go (2021) are not; beyond point functions it has multi-point FSS (`Mpf`), tree-reuse prefix and range evaluation (`evalFull`, `evalRangeWith`, interleaved `evalEachFullWith`), two PRGs (fixed-key AES by default, SHA-256 kept as the anchor) with a tagged key format, KATs from an independent re-derivation, and a ctgrind-measured branch-free evaluator. It also has the distributed comparison function (`Dcf`, BCGIKRS21; intervals as the difference of two), which Google's tree (`dcf/`) and libfss offer. It has the reference's headline feature too, the incremental DPF (`Idpf`, per-level outputs for private heavy hitters), and XOR and `Z_N` output groups (`DpfGroup`). **Where we are behind:** no byte-exact interoperability with Google's keys (→ Backlog; the last is under *What is deliberately not done*).
 
 ## What this module is
 
@@ -84,7 +84,7 @@ little-endian, wrapping add), `L = out_bytes` a compile-time parameter
   a library `%` on a secret 192-bit value would be variable-time) and whose
   `add`/`neg` reduce with a mask; `group.Vector(L, k)` — `k` independent
   `Z_{2^{8L}}` components packed in one integer, added per component with no
-  carry between them (`L·k ≤ 32`). `Mpf`, `Idpf` and `Dcf` stay on `Z_{2^{8L}}`.
+  carry between them (wider than 32 bytes: one PRG `convert` per 32-byte chunk, chunk seeds chained through `expand(..).s_l`); `group.ZModWide(N)` for `2 ≤ N ≤ 2^128` (256 PRG bits reduced bit-serially, `u128` elements); and `group.Tuple(.{G0, G1, ...})` — a heterogeneous tuple of groups packed in one integer, per-component laws, component `i` seeded by the chained `expand(..).s_l`. `Mpf`, `Idpf` and `Dcf` stay on `Z_{2^{8L}}`.
 
 **Domain parameterization:** the input domain is `{0,1}^n` (indices
 `0..2^n`), `n = n_bits` a compile-time parameter, `n ∈ 1..31`. Bits are read
@@ -574,9 +574,6 @@ does not observe `α` itself; for `α` the guarantee is by construction.
   codec (`dpf.zig`), per tree node in `convert`. Measure first (cycles + instructions 0.16 vs 0.17, or the
   share in a profile); fix only if it shows: load/store through `*align(1) uN` + `std.mem.nativeToBig`/`bigToNative`
   (identical bytes, 8 instructions).
-- **Heterogeneous tuples and wide fields** *(survey, inferred from Google's API)*: `Z_{2^{8L}}`, `Xor(L)`, `ZMod(N)`
-  and the homogeneous `Vector(L, k)` exist (`DpfGroup`); a tuple mixing group types (Google's `Tuple<...>`), a
-  vector wider than 32 bytes, and `ZMod` for `N > 2^64` (a 128-bit VDAF field) do not. Small-medium.
 
 ## Anchoring
 
