@@ -295,3 +295,9 @@ test "util cores: batch == stream, peek == update" {
     try K.checkCore(CrossoverCore, .{}, .{ .x = &xs, .y = &ys });
     try K.checkCore(CrossanyCore, .{}, .{ .x = &xs, .y = &ys });
 }
+
+test "decay and edecay: a period of 0 is refused (the step would divide by it)" {
+    try testing.expectError(error.BadParam, decayLookback(.{ .period = 0 }));
+    try testing.expectError(error.BadParam, edecayLookback(.{ .period = 0 }));
+    try testing.expectEqual(@as(usize, 0), try decayLookback(.{ .period = 1 }));
+}

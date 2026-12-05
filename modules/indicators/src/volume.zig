@@ -1128,3 +1128,30 @@ test "cmf: the ring batch is bitwise the stream, across periods and lengths (lea
         }
     }
 }
+
+test "cmf: every slice's length is compared, a zero-volume stretch answers 0 (not 0 / 0), efi's steadyStep is the force" {
+    const gpa = std.testing.allocator;
+    const n = 200;
+    var h: [n]f64 = undefined;
+    var l: [n]f64 = undefined;
+    var c: [n]f64 = undefined;
+    var v: [n]f64 = undefined;
+    @import("testhelp.zig").walkBars(&h, &l, &c, 12);
+    for (&v, 0..) |*e, i| e.* = if (i >= 100 and i < 160) 0.0 else 1000.0 + @as(f64, @floatFromInt(i * 37 % 91)) * 0.1234567;
+    var o: [n]f64 = undefined;
+    try std.testing.expectError(error.BadParam, cmf(f64, &h, l[0 .. n - 1], &c, &v, &o, .{ .period = 10 }));
+    try std.testing.expectError(error.BadParam, cmf(f64, &h, &l, c[0 .. n - 1], &v, &o, .{ .period = 10 }));
+    try std.testing.expectError(error.BadParam, cmf(f64, &h, &l, &c, v[0 .. n - 1], &o, .{ .period = 10 }));
+    try std.testing.expectError(error.BadParam, cmf(f64, &h, &l, &c, &v, o[0 .. n - 1], .{ .period = 10 }));
+    for ([_]usize{ 2, 10, 14 }) |per| {
+        _ = try cmf(f64, &h, &l, &c, &v, &o, .{ .period = per });
+        // a window of zero volumes (bars 100 + per - 1 .. 159) has no volume to weigh: CMF is 0 there, exactly
+        for (100 + per - 1..160) |i| try std.testing.expectEqual(@as(f64, 0.0), o[i]);
+    }
+    _ = gpa;
+    // efi: the steady step is (close - previous close) * volume; period 1 copies the force
+    var e = try EfiCore.init(.{ .period = 1 });
+    e.prev_close = 10.0;
+    try std.testing.expectEqual(@as(f64, 6.0), e.steadyStep({}, .{ .close = 12.0, .volume = 3.0 }));
+    try std.testing.expectEqual(@as(f64, -6.0), e.steadyStep({}, .{ .close = 10.0, .volume = 3.0 }));
+}

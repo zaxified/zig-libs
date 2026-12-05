@@ -525,3 +525,21 @@ test "lookbackWith: overrides, enums, unstable, refusals" {
     try testing.expectEqual(@as(usize, 22), try lookbackWith("chandelier", &.{}));
     try testing.expectEqual(try root.candles.cdldojiLookback(.{}), try lookbackDefault("cdldoji"));
 }
+
+test "fromValue: bool, enum and unstable edges (0 and 1 and the first refused number)" {
+    try testing.expectEqual(false, try fromValue(bool, 0.0));
+    try testing.expectEqual(true, try fromValue(bool, 1.0));
+    try testing.expectEqual(true, try fromValue(bool, 2.0)); // any non-zero number is true
+    // enum by its tag number: 0 is the first tag, the u8 range ends at 255 (a tag that does not exist), 256 is no u8
+    try testing.expectEqual(core.MaType.sma, try fromValue(core.MaType, 0.0));
+    try testing.expectError(error.BadParam, fromValue(core.MaType, 255.0));
+    try testing.expectError(error.BadParam, fromValue(core.MaType, 256.0));
+    try testing.expectError(error.BadParam, fromValue(core.MaType, -1.0));
+    try testing.expectError(error.BadParam, fromValue(core.MaType, 0.5));
+    // unstable bars: a non-negative whole number up to 1e15
+    try testing.expectEqual(@as(usize, 0), (try fromValue(core.Unstable, 0.0)).bars);
+    try testing.expectEqual(@as(usize, 1_000_000_000_000_000), (try fromValue(core.Unstable, 1e15)).bars);
+    try testing.expectError(error.BadParam, fromValue(core.Unstable, 2e15));
+    try testing.expectError(error.BadParam, fromValue(core.Unstable, -1.0));
+    try testing.expectError(error.BadParam, fromValue(core.Unstable, 1.5));
+}

@@ -1409,3 +1409,34 @@ test "linearreg family: the sliding recurrence loop is bitwise the stream, throu
         }
     }
 }
+
+test "linearreg family: the sums survive many re-anchors, against a window-by-window least squares" {
+    var xs: [1500]f64 = undefined;
+    @import("testhelp.zig").walk(&xs, 21);
+    var v: [1500]f64 = undefined;
+    var sl: [1500]f64 = undefined;
+    var ic: [1500]f64 = undefined;
+    for ([_]usize{ 2, 3, 5, 14 }) |per| {
+        const lb = try linearreg(f64, &xs, &v, .{ .period = per });
+        _ = try linearregSlope(f64, &xs, &sl, .{ .period = per });
+        _ = try linearregIntercept(f64, &xs, &ic, .{ .period = per });
+        const pn: f64 = @floatFromInt(per);
+        const sx = pn * (pn - 1.0) / 2.0;
+        const sxx = (pn - 1.0) * pn * (2.0 * pn - 1.0) / 6.0;
+        for (lb..xs.len) |i| {
+            var sy: f64 = 0.0;
+            var sxy: f64 = 0.0;
+            for (0..per) |k| {
+                const y = xs[i + 1 - per + k];
+                sy += y;
+                sxy += @as(f64, @floatFromInt(k)) * y;
+            }
+            const slope = (pn * sxy - sx * sy) / (pn * sxx - sx * sx);
+            const icpt = (sy - slope * sx) / pn;
+            const tol = 1e-9 * (1.0 + @abs(sy));
+            try std.testing.expectApproxEqAbs(slope, sl[i], tol);
+            try std.testing.expectApproxEqAbs(icpt, ic[i], tol);
+            try std.testing.expectApproxEqAbs(icpt + slope * (pn - 1.0), v[i], tol);
+        }
+    }
+}

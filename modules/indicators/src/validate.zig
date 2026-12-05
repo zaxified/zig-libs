@@ -168,3 +168,23 @@ test "update: a refused bar leaves the stream untouched" {
     try testing.expect(try update(&ad, In{ .high = 2.0, .low = 1.0, .close = 1.5, .volume = 10.0 }) != null);
     try testing.expectError(error.NonFinite, update(&ad, In{ .high = 2.0, .low = std.math.inf(f64), .close = 1.5, .volume = 10.0 }));
 }
+
+test "checkBars: each slice's length is compared, a NaN open is refused, and the boundaries low == high, close and open on an edge pass" {
+    const h = [_]f64{ 10, 11 };
+    const l = [_]f64{ 8, 9 };
+    const c = [_]f64{ 9, 10 };
+    // the close and the open are each compared with the high's length
+    try testing.expectError(error.LengthMismatch, checkBars(f64, null, &h, &l, c[0..1]));
+    try testing.expectError(error.LengthMismatch, checkBars(f64, &[_]f64{9}, &h, &l, &c));
+    // a NaN open is not caught by the low/high comparisons (they are false for NaN): only checkFinite refuses it
+    try testing.expectError(error.NonFinite, checkBars(f64, &[_]f64{ 9, std.math.nan(f64) }, &h, &l, &c));
+    // flat bar (low == high == close == open), close on the low edge, close on the high edge, open on either edge
+    try checkBars(f64, &[_]f64{ 5, 8, 11 }, &[_]f64{ 5, 10, 11 }, &[_]f64{ 5, 8, 9 }, &[_]f64{ 5, 8, 11 });
+    try checkBars(f64, &[_]f64{ 10, 9 }, &[_]f64{ 10, 11 }, &[_]f64{ 8, 9 }, &[_]f64{ 9, 11 });
+    // one step past each edge is refused
+    try testing.expectError(error.BadBar, checkBars(f64, null, &[_]f64{10}, &[_]f64{8}, &[_]f64{7.5}));
+    try testing.expectError(error.BadBar, checkBars(f64, null, &[_]f64{10}, &[_]f64{8}, &[_]f64{10.5}));
+    try testing.expectError(error.BadBar, checkBars(f64, &[_]f64{7.5}, &[_]f64{10}, &[_]f64{8}, &[_]f64{9}));
+    try testing.expectError(error.BadBar, checkBars(f64, &[_]f64{10.5}, &[_]f64{10}, &[_]f64{8}, &[_]f64{9}));
+    try testing.expectError(error.BadBar, checkBars(f64, null, &[_]f64{ 8, 10 }, &[_]f64{ 8, 10.5 }, &[_]f64{ 8, 10 }));
+}

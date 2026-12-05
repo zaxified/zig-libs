@@ -2438,3 +2438,55 @@ test "ultosc: the f64 batch over the slices equals the core's steps bit for bit 
         for (0..n) |i| try std.testing.expect(thp.sameBits(got[i], want[i]));
     }
 }
+
+test "mfi: the f32 batch is the f64 batch of the f32-rounded input, rounded once (chunk edges, flat and zero-volume stretches)" {
+    const thp = @import("testhelp.zig");
+    var prng = std.Random.DefaultPrng.init(0x0f32);
+    const r = prng.random();
+    const n = 700;
+    var h32: [n]f32 = undefined;
+    var l32: [n]f32 = undefined;
+    var c32: [n]f32 = undefined;
+    var v32: [n]f32 = undefined;
+    var h: [n]f64 = undefined;
+    var l: [n]f64 = undefined;
+    var c: [n]f64 = undefined;
+    var v: [n]f64 = undefined;
+    var m: f64 = 50.0;
+    for (0..n) |i| {
+        // a flat stretch (equal typical prices: no money flow) and a zero-volume stretch, apart
+        if (i < 200 or i >= 260) m *= 1.0 + (r.float(f64) - 0.5) * 0.05;
+        const hi = m * 1.01;
+        const lo = m * 0.99;
+        h32[i] = @floatCast(hi);
+        l32[i] = @floatCast(lo);
+        c32[i] = @floatCast(lo + (hi - lo) * r.float(f64));
+        v32[i] = if (i >= 400 and i < 460) 0.0 else @floatCast(1.0 + r.float(f64) * 1000.0);
+        if (i >= 200 and i < 260) {
+            h32[i] = 50.0;
+            l32[i] = 50.0;
+            c32[i] = 50.0;
+        }
+        h[i] = h32[i];
+        l[i] = l32[i];
+        c[i] = c32[i];
+        v[i] = v32[i];
+    }
+    var got: [n]f32 = undefined;
+    var want: [n]f64 = undefined;
+    for ([_]usize{ 2, 3, 5, 14, 30, 255 }) |per| {
+        for ([_]usize{ n, 300, 3 * per + 2, per + 2 }) |len| {
+            if (len > n) continue;
+            const p = MfiParams{ .period = per };
+            const lb = try mfi(f32, h32[0..len], l32[0..len], c32[0..len], v32[0..len], got[0..len], p);
+            const lb2 = try mfi(f64, h[0..len], l[0..len], c[0..len], v[0..len], want[0..len], p);
+            try std.testing.expectEqual(lb2, lb);
+            // a flat stretch of `per` bars has no money flow: the index is 0, exactly, once its window holds only those bars
+            if (@min(len, 260) > 200 + per + 1) for (200 + per + 1..@min(len, 260)) |i| try std.testing.expectEqual(@as(f64, 0.0), want[i]);
+            for (0..len) |i| {
+                const w: f64 = if (i < lb) std.math.nan(f64) else @as(f64, @as(f32, @floatCast(want[i])));
+                try std.testing.expect(thp.sameBits(@as(f64, got[i]), w));
+            }
+        }
+    }
+}

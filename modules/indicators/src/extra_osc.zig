@@ -554,3 +554,38 @@ test "extra oscillator cores: batch == stream, peek == update" {
     try K.checkCore(PvrCore, .{}, .{ .close = &c, .volume = &v });
     try K.checkCore(PdistCore, .{}, .{ .open = &o, .high = &h, .low = &l, .close = &c });
 }
+
+test "extra oscillators: period bounds, a gap in PGO's second true range, zero denominators, a NaN close in PVR" {
+    // a period of 0 is refused (PSL's lookback would underflow), and PGO needs 2
+    try testing.expectError(error.BadParam, biasLookback(.{ .period = 0 }));
+    try testing.expectError(error.BadParam, brarLookback(.{ .period = 0 }));
+    try testing.expectError(error.BadParam, pslLookback(.{ .period = 0 }));
+    try testing.expectError(error.BadParam, pgoLookback(.{ .period = 1 }));
+    // RVGI: length 1 .. 1000 and swma_length 1 .. 16, both ends included
+    try testing.expectEqual(@as(usize, 1000 + 2 - 3), try rvgiLookback(.{ .length = 1000, .swma_length = 1 }));
+    try testing.expectEqual(@as(usize, 1 + 32 - 3), try rvgiLookback(.{ .length = 1, .swma_length = 16 }));
+    try testing.expectError(error.BadParam, rvgiLookback(.{ .length = 0 }));
+    try testing.expectError(error.BadParam, rvgiLookback(.{ .length = 1001 }));
+    try testing.expectError(error.BadParam, rvgiLookback(.{ .swma_length = 0 }));
+    try testing.expectError(error.BadParam, rvgiLookback(.{ .swma_length = 17 }));
+    // PGO period 2, bars (h, l, c) = (10, 8, 9), (14, 13, 13.5): the second true range is the gap |9 - 14| = 5 (not 14 - 13 = 1),
+    // ATR = (2 + 5) / 2 = 3.5, EMA seeded with it, SMA(close) = 11.25 -> (13.5 - 11.25) / 3.5
+    var o2: [2]f64 = undefined;
+    try testing.expectEqual(@as(usize, 1), try pgo(f64, &[_]f64{ 10, 14 }, &[_]f64{ 8, 13 }, &[_]f64{ 9, 13.5 }, &o2, .{ .period = 2 }));
+    try testing.expectApproxEqAbs(@as(f64, 0.6428571428571429), o2[1], 1e-15);
+    // BRAR: the open on the low every bar -> the AR denominator is 0 and the answer NaN (not +inf)
+    var ar: [3]f64 = undefined;
+    var br: [3]f64 = undefined;
+    _ = try brar(f64, &[_]f64{ 10, 10, 10 }, &[_]f64{ 11, 12, 13 }, &[_]f64{ 10, 10, 10 }, &[_]f64{ 10.5, 11, 12 }, &ar, &br, .{ .period = 2 });
+    try testing.expect(std.math.isNan(ar[2]));
+    // RVGI length 1, swma 1: rvgi = (close - open) / (high - low); a zero range answers NaN even with a non-zero numerator
+    var rv: [3]f64 = undefined;
+    var sg: [3]f64 = undefined;
+    _ = try rvgi(f64, &[_]f64{ 9, 9, 9 }, &[_]f64{ 10, 10, 12 }, &[_]f64{ 10, 10, 9 }, &[_]f64{ 10, 10, 10 }, &rv, &sg, .{ .length = 1, .swma_length = 1 });
+    try testing.expect(std.math.isNan(rv[0]) and std.math.isNan(rv[1]));
+    try testing.expectEqual(@as(f64, 1.0 / 3.0), rv[2]);
+    // PVR: a NaN close change answers NaN (it is not ranked as a falling close)
+    var pv: [3]f64 = undefined;
+    _ = try pvr(f64, &[_]f64{ 1, std.math.nan(f64), 3 }, &[_]f64{ 1, 2, 3 }, &pv);
+    try testing.expect(std.math.isNan(pv[1]) and std.math.isNan(pv[2]));
+}

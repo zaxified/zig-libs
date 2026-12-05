@@ -582,3 +582,33 @@ test "extra moving-average cores: batch == stream, peek == update" {
     try K.checkCore(ChandelierCore, .{ .period = 7, .unstable = .auto4 }, .{ .high = &h, .low = &l, .close = &c });
     try K.checkCore(VoscCore, .{ .short = 3, .long = 9 }, .{ .volume = &v });
 }
+
+test "extra ma: the period and unit-interval bounds are inclusive, hilo needs a strict cross" {
+    // the weighted averages' period ranges end at 1000 / 500 / core.max_period
+    try testing.expectEqual(@as(usize, 999), try fwmaLookback(.{ .period = 1000 }));
+    try testing.expectError(error.BadParam, fwmaLookback(.{ .period = 1001 }));
+    try testing.expectEqual(@as(usize, 499), try pwmaLookback(.{ .period = 500 }));
+    try testing.expectError(error.BadParam, pwmaLookback(.{ .period = 501 }));
+    try testing.expectEqual(@as(usize, core.max_period - 1), try sinwmaLookback(.{ .period = core.max_period }));
+    try testing.expectError(error.BadParam, sinwmaLookback(.{ .period = core.max_period + 1 }));
+    // HWMA smoothing factors lie in [0, 1], both ends included
+    try testing.expectEqual(@as(usize, 0), try hwmaLookback(.{ .na = 0.0, .nb = 0.0, .nc = 0.0 }));
+    try testing.expectEqual(@as(usize, 0), try hwmaLookback(.{ .na = 1.0, .nb = 1.0, .nc = 1.0 }));
+    try testing.expectError(error.BadParam, hwmaLookback(.{ .nb = -0.1 }));
+    try testing.expectError(error.BadParam, hwmaLookback(.{ .nc = 1.1 }));
+    // HILO: a period of 0 is refused on either side
+    try testing.expectError(error.BadParam, hiloLookback(.{ .low_length = 0 }));
+    try testing.expectError(error.BadParam, hiloLookback(.{ .high_length = 0 }));
+    // a close EQUAL to the previous high average is no cross (bar 2: (10 + 11) / 2 = 10.5), nor equal to the previous low average
+    const h = [_]f64{ 10, 11, 15, 13 };
+    const l = [_]f64{ 8, 9, 11, 12 };
+    var line: [4]f64 = undefined;
+    var tr: [4]f64 = undefined;
+    _ = try hilo(f64, &h, &l, &[_]f64{ 9, 10, 10.5, 10.5 }, &line, &tr, .{ .high_length = 2, .low_length = 2 });
+    for (line[2..], tr[2..]) |a, b| try testing.expect(std.math.isNan(a) and std.math.isNan(b));
+    // bar 2: previous low average (8 + 9) / 2 = 8.5, the close 8.5 is no cross below; bar 3 (previous low average 10) is one
+    _ = try hilo(f64, &h, &l, &[_]f64{ 9, 10, 8.5, 8.5 }, &line, &tr, .{ .high_length = 2, .low_length = 2 });
+    try testing.expect(std.math.isNan(line[2]) and std.math.isNan(tr[2]));
+    try testing.expectEqual(@as(f64, -1.0), tr[3]);
+    try testing.expectEqual(@as(f64, 14.0), line[3]); // SMA of the highs, bars 2 and 3: (15 + 13) / 2
+}
