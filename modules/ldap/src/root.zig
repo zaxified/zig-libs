@@ -5,8 +5,7 @@
 //!
 //! Transport-agnostic: the caller connects (TCP, a unix socket, a pipe in a
 //! test), applies its own timeouts and hands over a `*std.Io.Reader` and a
-//! `*std.Io.Writer`. No TLS/StartTLS, no SASL, no controls, no paging, no
-//! referral chasing, no modify/add/delete in this version.
+//! `*std.Io.Writer`. Controls and paged search are here; referral chasing is not.
 //!
 //! One request is in flight at a time; a `Client` is not thread-safe. After an
 //! error (anything but a returned non-success `ResultCode`, which is a value)
@@ -35,6 +34,11 @@ pub const url = @import("url.zig");
 
 const types = @import("types.zig");
 const filter_mod = @import("filter.zig");
+const controls_mod = @import("controls.zig");
+
+/// Controls (RFC 4511 §4.1.11) and Simple Paged Results (RFC 2696).
+pub const controls = controls_mod;
+pub const Control = controls_mod.Control;
 
 pub const Scope = types.Scope;
 pub const ResultCode = types.ResultCode;
@@ -63,6 +67,9 @@ pub const Error = error{
     MessageTooLarge,
     /// A search's entries and references past `Client.max_result_size`.
     ResultTooLarge,
+    /// `searchPaged` with a page size of 0 (RFC 2696 §2: a size of 0 in a
+    /// request abandons a paged search).
+    InvalidPageSize,
     /// `bindSimple` with a name and an empty password: an "unauthenticated"
     /// bind (RFC 4513 §5.1.2), which some servers answer with success
     /// without checking anything. Refused before sending, as go-ldap's
@@ -90,6 +97,9 @@ pub const SearchResult = struct {
     /// `no_such_object`, `referral`, …) is reported here, with the entries
     /// received so far still in `entries`.
     done: LdapResult,
+    /// The controls of the SearchResultDone (RFC 4511 §4.1.11); for a
+    /// `searchPaged` result those of the last page.
+    controls: []const Control = &.{},
 
     pub fn deinit(r: *SearchResult) void {
         r.arena.deinit();
@@ -153,7 +163,66 @@ pub const Client = struct {
 
     /// Runs a search and collects every entry and reference up to the
     /// SearchResultDone. The result owns its memory (`SearchResult.deinit`).
+    /// `req.controls` are sent with the request; the done's controls come back
+    /// in `SearchResult.controls`.
     pub fn search(c: *Client, gpa: std.mem.Allocator, req: SearchRequest) Error!SearchResult {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        var entries: std.ArrayList(Entry) = .empty;
+        var refs: std.ArrayList([]const u8) = .empty;
+        const d = try c.searchInto(gpa, &arena, &entries, &refs, req);
+        return .{ .arena = arena, .entries = entries.items, .references = refs.items, .done = d.done, .controls = d.controls };
+    }
+
+    /// A search over several pages of `page_size` entries (RFC 2696; go-ldap's
+    /// `SearchWithPaging`): sends the Simple Paged Results control, follows the
+    /// server's cookie until it is empty and returns every entry and reference
+    /// of all pages in one result. `done` and `controls` are the last page's.
+    /// A non-success `done` ends the loop and is returned as it is (the entries
+    /// so far stay); so does a response without the paging control (a server
+    /// that does not page, or a request control that disabled it). The
+    /// result is bounded by `max_result_size` as a whole. `req.controls` are
+    /// sent with every page.
+    pub fn searchPaged(c: *Client, gpa: std.mem.Allocator, req: SearchRequest, page_size: u31) Error!SearchResult {
+        if (page_size == 0) return error.InvalidPageSize;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        var entries: std.ArrayList(Entry) = .empty;
+        var refs: std.ArrayList([]const u8) = .empty;
+        var cookie: []const u8 = "";
+        while (true) {
+            const ctls = try a.alloc(Control, req.controls.len + 1);
+            @memcpy(ctls[0..req.controls.len], req.controls);
+            ctls[req.controls.len] = try controls_mod.paged.control(a, page_size, cookie, false);
+            var page_req = req;
+            page_req.controls = ctls;
+            const d = try c.searchInto(gpa, &arena, &entries, &refs, page_req);
+            const next: ?[]const u8 = if (d.done.code != .success) null else blk: {
+                const v = (try controls_mod.paged.fromResponse(d.controls)) orelse break :blk null;
+                break :blk if (v.cookie.len == 0) null else v.cookie;
+            };
+            cookie = next orelse return .{
+                .arena = arena,
+                .entries = entries.items,
+                .references = refs.items,
+                .done = d.done,
+                .controls = d.controls,
+            };
+        }
+    }
+
+    const SearchEnd = struct { done: LdapResult, controls: []const Control };
+
+    /// One search, appending to `entries` and `refs` (memory in `arena`).
+    fn searchInto(
+        c: *Client,
+        gpa: std.mem.Allocator,
+        arena: *std.heap.ArenaAllocator,
+        entries: *std.ArrayList(Entry),
+        refs: *std.ArrayList([]const u8),
+        req: SearchRequest,
+    ) Error!SearchEnd {
         const id = c.takeId();
         wire.writeSearchRequest(c.writer, id, req) catch |e| switch (e) {
             error.InvalidFilter => return error.InvalidFilter,
@@ -161,11 +230,7 @@ pub const Client = struct {
         };
         c.writer.flush() catch return error.ConnectionLost;
 
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        errdefer arena.deinit();
         const a = arena.allocator();
-        var entries: std.ArrayList(Entry) = .empty;
-        var refs: std.ArrayList([]const u8) = .empty;
         while (true) {
             const buf = try c.readMessage(gpa);
             defer gpa.free(buf);
@@ -187,8 +252,9 @@ pub const Client = struct {
                 },
                 wire.op.search_done => {
                     const done = try wire.decodeResultAlloc(a, msg.body);
+                    const ctls = if (msg.controls) |cc| try controls_mod.decode(a, cc) else &.{};
                     if (arena.queryCapacity() > c.max_result_size) return error.ResultTooLarge;
-                    return .{ .arena = arena, .entries = entries.items, .references = refs.items, .done = done };
+                    return .{ .done = done, .controls = ctls };
                 },
                 else => return error.ProtocolViolation,
             }
@@ -244,6 +310,8 @@ fn handleUnsolicited(msg: wire.Message) Error!void {
 test {
     _ = @import("tests.zig");
     _ = @import("url.zig");
+    _ = @import("controls.zig");
+    _ = @import("controls_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("slapd_replay_test.zig");
 }

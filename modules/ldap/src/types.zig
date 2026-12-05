@@ -3,6 +3,9 @@
 //! Value types of the LDAP client API (RFC 4511).
 
 const std = @import("std");
+const controls = @import("controls.zig");
+
+pub const Control = controls.Control;
 
 /// SearchRequest.scope (RFC 4511 §4.5.1).
 pub const Scope = enum(u8) {
@@ -169,4 +172,6 @@ pub const SearchRequest = struct {
     types_only: bool = false,
     /// Whether the server follows aliases while searching (§4.5.1.3).
     deref_aliases: DerefAliases = .never,
+    /// Request controls (RFC 4511 §4.1.11), sent after the SearchRequest.
+    controls: []const Control = &.{},
 };

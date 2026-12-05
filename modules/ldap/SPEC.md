@@ -79,6 +79,14 @@ requests.
   `"(uid=" ++ escaped ++ ")"` is an equality filter on exactly that value (go-ldap `EscapeFilter`,
   ldap3 `escape_filter_chars`, libldap `ldap_bv2escaped_filter_value`).
 
+- **Controls and paging.** `SearchRequest.controls` are sent after the request; the done's controls
+  are in `SearchResult.controls` (the other messages' controls are skipped). `Client.searchPaged`
+  (RFC 2696; go-ldap `SearchWithPaging`) adds a non-critical paged-results control per page, follows
+  the cookie until it is empty, and returns every page's entries and references in one arena-owned
+  result bounded by `max_result_size` as a whole; a non-success done or a done without the control
+  ends it and is returned as a value. Page size 0 is `error.InvalidPageSize`. A criticality of FALSE
+  is left out of the encoding (DEFAULT FALSE).
+
 ## Anchoring
 
 **External, live: `tools/interop.zig`** (`zig build interop-ldap`, since 2026-12-04). It runs

@@ -8,6 +8,7 @@ const std = @import("std");
 const ber = @import("ber.zig");
 const filter = @import("filter.zig");
 const types = @import("types.zig");
+const controls = @import("controls.zig");
 
 const Writer = std.Io.Writer;
 const Allocator = std.mem.Allocator;
@@ -62,7 +63,7 @@ pub fn writeSearchRequest(
     const bool_size = 3;
     const body = ber.tlvSize(req.base.len) + 3 + 3 + ber.intSize(req.size_limit) +
         ber.intSize(req.time_limit_s) + bool_size + fsize + ber.tlvSize(attrs);
-    try ber.writeHeader(w, ber.tag.sequence, ber.intSize(id) + ber.tlvSize(body));
+    try ber.writeHeader(w, ber.tag.sequence, ber.intSize(id) + ber.tlvSize(body) + controls.controlsSize(req.controls));
     try ber.writeInt(w, ber.tag.integer, id);
     try ber.writeHeader(w, op.search_request, body);
     try ber.writeOctets(w, ber.tag.octet_string, req.base);
@@ -74,17 +75,20 @@ pub fn writeSearchRequest(
     try filter.writeFilter(w, req.filter);
     try ber.writeHeader(w, ber.tag.sequence, attrs);
     for (req.attributes) |a| try ber.writeOctets(w, ber.tag.octet_string, a);
+    try controls.writeControls(w, req.controls);
 }
 
 // ---- responses -------------------------------------------------------------
 
 /// An LDAPMessage with its protocolOp still undecoded. `body` is the content
-/// of the protocolOp and borrows from the buffer given to the parser. Controls
-/// (RFC 4511 §4.1.11) are skipped.
+/// of the protocolOp and borrows from the buffer given to the parser.
+/// `controls` is the content of the optional `[0]` controls field (RFC 4511
+/// §4.1.11); `controls.decode` reads it.
 pub const Message = struct {
     id: i64,
     op: u8,
     body: []const u8,
+    controls: ?[]const u8 = null,
 };
 
 /// Parses a complete LDAPMessage (its outer SEQUENCE included).
@@ -101,7 +105,9 @@ pub fn parseContent(content: []const u8) DecodeError!Message {
     const id = try ber.decodeInt(try r.expect(ber.tag.integer));
     if (id < 0) return error.ProtocolViolation;
     const o = try r.next();
-    return .{ .id = id, .op = o.tag, .body = o.content };
+    var ctl: ?[]const u8 = null;
+    if (r.peekTag() == (ber.tag.context | ber.tag.constructed | 0)) ctl = (try r.next()).content;
+    return .{ .id = id, .op = o.tag, .body = o.content, .controls = ctl };
 }
 
 /// Decodes the LDAPResult components at the cursor (resultCode, matchedDN,
