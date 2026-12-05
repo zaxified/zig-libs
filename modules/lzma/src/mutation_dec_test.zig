@@ -1097,3 +1097,156 @@ test "decompressStream and DecompressReader: flush, the returned length, the err
         off += k;
     }
 }
+
+// ── survivor triage 2026-12-04: the eight open decoder mutants of the 2026-10-31 run ──
+
+test "survivor triage: lzma_alone, unknown size and an end marker: the segment end is still checked" {
+    var e = try SymEnc.init(3, 0, 2);
+    defer e.deinit();
+    for ("abc") |ch| try e.literal(ch);
+    try e.eopm();
+    const z = try e.endRun();
+    defer gpa.free(z);
+    var s: std.ArrayList(u8) = .empty;
+    defer s.deinit(gpa);
+    try s.append(gpa, propsByte(3, 0, 2));
+    try s.appendSlice(gpa, &.{ 0x00, 0x10, 0x00, 0x00 }); // dictionary 4096
+    try s.appendNTimes(gpa, 0xFF, 8); // size unknown
+    try s.appendSlice(gpa, z);
+    try expectDecodes("abc", s.items, .lzma_alone, .{});
+    // One byte after the marker is TrailingData (a decoder that stops at the marker never looks).
+    const st = try withTail(s.items, 1);
+    defer gpa.free(st);
+    try testing.expectError(error.TrailingData, lzma.decompress(gpa, st, .lzma_alone, .{}));
+    try expectDecodes("abc", st, .lzma_alone, .{ .ignore_trailing_garbage = true });
+    // The same one chunk of exactly the output at a time: the read that meets the marker
+    // produces nothing and still has to run the segment end (the tail is TrailingData).
+    {
+        var in: Reader = .fixed(st);
+        var d = try lzma.Decoder.init(gpa, &in, .lzma_alone, .{});
+        defer d.deinit();
+        var got: std.ArrayList(u8) = .empty;
+        defer got.deinit(gpa);
+        try testing.expectError(error.TrailingData, readAllChunked(&d, &got, 3));
+        try testing.expectEqualStrings("abc", got.items);
+    }
+    // A bent last byte of the marker's range coder is not a clean end.
+    const bad = try gpa.dupe(u8, s.items);
+    defer gpa.free(bad);
+    bad[bad.len - 1] ^= 0x01;
+    try expectAnyError(lzma.decompress(gpa, bad, .lzma_alone, .{}));
+}
+
+test "survivor triage: a second stream whose block starts with a stored chunk without a dictionary reset is CorruptData" {
+    var p1: std.ArrayList(u8) = .empty;
+    defer p1.deinit(gpa);
+    try appendStored(&p1, 1, "ab"); // dictionary reset
+    try p1.append(gpa, 0);
+    var p2: std.ArrayList(u8) = .empty;
+    defer p2.deinit(gpa);
+    try appendStored(&p2, 2, "cd"); // no dictionary reset: a block must begin with one
+    try p2.append(gpa, 0);
+    const s1 = try buildXz(.{ .payload = p1.items, .unc = 2 });
+    defer gpa.free(s1);
+    const s2 = try buildXz(.{ .payload = p2.items, .unc = 2 });
+    defer gpa.free(s2);
+    const both = try std.mem.concat(gpa, u8, &.{ s1, s2 });
+    defer gpa.free(both);
+    try testing.expectError(error.CorruptData, lzma.decompress(gpa, both, .xz, .{}));
+    // The same second block behind its own dictionary reset is fine.
+    var p3: std.ArrayList(u8) = .empty;
+    defer p3.deinit(gpa);
+    try appendStored(&p3, 1, "cd");
+    try p3.append(gpa, 0);
+    const s3 = try buildXz(.{ .payload = p3.items, .unc = 2 });
+    defer gpa.free(s3);
+    const ok = try std.mem.concat(gpa, u8, &.{ s1, s3 });
+    defer gpa.free(ok);
+    try expectDecodes("abcd", ok, .xz, .{});
+}
+
+test "survivor triage: an index that announces more records than the stream holds is BadIndex, not TruncatedInput" {
+    const stored = try storedPayload("0123456789");
+    defer gpa.free(stored);
+    // count = 2 with one record: the input then ends right after that record (0x00, count,
+    // unpadded, uncompressed = 4 bytes of the index, then its CRC32 and the 12-byte footer).
+    const z = try buildXz(.{ .payload = stored, .unc = 10, .idx_count_raw = &.{2} });
+    defer gpa.free(z);
+    const cut = z[0 .. z.len - 12 - 4 - 4 + 4];
+    try testing.expectError(error.BadIndex, lzma.decompress(gpa, cut, .xz, .{}));
+}
+
+test "survivor triage: an index count VLI of eleven bytes is BadIndex (pins the verdict; allowing a tenth byte changes none, see the SPEC)" {
+    const stored = try storedPayload("0123456789");
+    defer gpa.free(stored);
+    var raw: [11]u8 = @splat(0x80);
+    raw[10] = 0x01;
+    const z = try buildXz(.{ .payload = stored, .unc = 10, .idx_count_raw = &raw });
+    defer gpa.free(z);
+    try testing.expectError(error.BadIndex, lzma.decompress(gpa, z, .xz, .{}));
+}
+
+test "survivor triage: a failed decoder repeats its error on every later read" {
+    const stored = try storedPayload("0123456789");
+    defer gpa.free(stored);
+    // The index CRC is wrong: the data comes out, then BadIndex. Without a sticky failure the
+    // next read would resume at the (consumed) footer and answer something else.
+    const z = try buildXz(.{ .payload = stored, .unc = 10, .idx_crc_xor = 1 });
+    defer gpa.free(z);
+    var in: Reader = .fixed(z);
+    var d = try lzma.Decoder.init(gpa, &in, .xz, .{});
+    defer d.deinit();
+    var buf: [64]u8 = undefined;
+    var got: usize = 0;
+    const first = while (true) {
+        const n = d.read(&buf) catch |e| break e;
+        try testing.expect(n != 0);
+        got += n;
+    };
+    try testing.expectEqual(@as(usize, 10), got);
+    try testing.expectEqual(error.BadIndex, first);
+    try testing.expectError(first, d.read(&buf));
+    try testing.expectError(first, d.read(&buf));
+    // The same through the pull reader: the cause stays, the next call is ReadFailed again.
+    var in2: Reader = .fixed(z);
+    var rb: [16]u8 = undefined;
+    var r = try lzma.DecompressReader.init(gpa, &in2, &rb, .xz, .{});
+    defer r.deinit();
+    var tmp: [64]u8 = undefined;
+    try testing.expectError(error.ReadFailed, r.reader.readSliceAll(&tmp));
+    try testing.expectEqual(@as(?lzma.DecodeError, error.BadIndex), r.err);
+}
+
+test "survivor triage: decompressStream flushes a writer that still buffers the last bytes" {
+    const plain = "hello hello hello";
+    const z = try lzma.compress(gpa, plain, .xz, .{});
+    defer gpa.free(z);
+    var wb: [64]u8 = undefined; // larger than the whole output: nothing is drained before the flush
+    var sink = Sink.init(&wb);
+    defer sink.list.deinit(gpa);
+    var in: Reader = .fixed(z);
+    const n = try lzma.decompressStream(gpa, &in, &sink.w, .xz, .{});
+    try testing.expectEqual(@as(u64, plain.len), n);
+    try testing.expectEqualStrings(plain, sink.list.items);
+}
+
+test "survivor triage: DecompressReader refills its whole buffer on a small read after the buffer was used up" {
+    var big: [4000]u8 = undefined;
+    for (&big, 0..) |*b, i| b.* = @truncate(i *% 31 +% i / 7);
+    const zb = try lzma.compress(gpa, &big, .xz, .{});
+    defer gpa.free(zb);
+    var in: Reader = .fixed(zb);
+    var rb: [16]u8 = undefined;
+    var r = try lzma.DecompressReader.init(gpa, &in, &rb, .xz, .{});
+    defer r.deinit();
+    try r.reader.fill(16);
+    r.reader.toss(16); // seek == end == buffer.len
+    var one: [1]u8 = undefined;
+    try r.reader.readSliceAll(&one);
+    try testing.expectEqual(big[16], one[0]);
+    // The read went through the buffer (rebased and refilled), not straight into `one`.
+    try testing.expect(r.reader.bufferedLen() > 0);
+    var rest: [32]u8 = undefined;
+    try r.reader.readSliceAll(&rest);
+    try testing.expectEqualSlices(u8, big[17..49], &rest);
+}
