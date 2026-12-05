@@ -1,0 +1,18 @@
+[package]
+name = "rust_bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Rust side of `zig build bench-sntp -- --vs=rust` (modules/sntp/tools/bench.zig):
+# sntpc 0.11.0 (MIT OR Apache-2.0) over an in-memory `NtpUdpSocket`.
+[dependencies]
+sntpc = { version = "=0.11.0", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+# Not part of any enclosing Cargo workspace.
+[workspace]

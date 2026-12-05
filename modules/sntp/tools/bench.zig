@@ -45,13 +45,16 @@ const N = 64;
 const unit_frac: u32 = 1 << 23; // 2^-9 s
 const t1_unix_s: u64 = 1_793_000_000;
 
-const Op = enum { exchange };
+const cargo_manifest = "modules/sntp/tools/rust_bench/Cargo.toml";
+
+const Op = enum { exchange, exchange_rs, exchange_rs_rand };
 
 const Ctx = struct {
     op: Op = .exchange,
     replies: [N][48]u8 = undefined,
     t1: sntp.Timestamp = .zero,
     t4: sntp.Timestamp = .zero,
+    cookie_ctr: u64 = 1,
 };
 
 fn unitsToTs(units: u64) sntp.Timestamp {
@@ -63,10 +66,19 @@ fn low(x: i128) u64 {
 }
 
 fn once(c: *Ctx) u64 {
+    const rs = c.op != .exchange;
     var t: u64 = 0;
+    // `--vs=rust`: sntpc takes the origin cookie from its clock reading, so
+    // `exchange_rs` derives ours from a counter too (no syscall);
+    // `exchange_rs_rand` keeps the `getrandom` of the Go comparison.
+    var ctr: u64 = c.cookie_ctr;
+    defer c.cookie_ctr = ctr;
     for (&c.replies) |*rep| {
         var cookie: [8]u8 = undefined;
-        _ = std.os.linux.getrandom(&cookie, 8, 0);
+        if (c.op == .exchange_rs) {
+            ctr +%= 0x9E37_79B9_7F4A_7C15;
+            std.mem.writeInt(u64, &cookie, ctr, .little);
+        } else _ = std.os.linux.getrandom(&cookie, 8, 0);
         const req = (sntp.Packet{ .version = 4, .mode = .client, .transmit = sntp.Timestamp.fromBytes(&cookie) }).encode();
         var wire = rep.*;
         @memcpy(wire[24..32], req[40..48]);
@@ -86,9 +98,36 @@ fn once(c: *Ctx) u64 {
         const off = s.offsetNanos();
         const rtt: i128 = @max(s.roundtripDelayNanos(), 0);
         const root: i128 = @divTrunc(rtt + reply.rootDelayNanos(), 2) + reply.rootDispersionNanos();
+        // `--vs=rust`: sntpc works in whole microseconds and has no MinError or
+        // RootDistance, so the sum both sides can form identically is the
+        // outcome class: stratum + 1 for an accepted exchange.
+        if (rs) {
+            t +%= @as(u64, reply.stratum) + 1;
+            continue;
+        }
         t +%= low(off) +% low(rtt) +% low(s.minErrorNanos()) +% low(root);
     }
     return t;
+}
+
+/// The facts the Rust side must reproduce, one line per reply:
+/// `accepted offset_ns rtt_ns stratum` (the origin cookie is irrelevant to them).
+fn writeExpect(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, c: *const Ctx) !void {
+    var out: std.ArrayList(u8) = .empty;
+    for (&c.replies) |*rep| {
+        const reply = sntp.decodeResponse(rep, null) catch {
+            try out.appendSlice(arena, "0 0 0 0\n");
+            continue;
+        };
+        sntp.checkSynchronization(reply) catch {
+            try out.appendSlice(arena, "0 0 0 0\n");
+            continue;
+        };
+        const s: sntp.Sample = .{ .originate = c.t1, .receive = reply.receive, .transmit = reply.transmit, .destination = c.t4 };
+        const rtt: i128 = @max(s.roundtripDelayNanos(), 0);
+        try out.appendSlice(arena, try std.fmt.allocPrint(arena, "1 {d} {d} {d}\n", .{ s.offsetNanos(), rtt, reply.stratum }));
+    }
+    try dir.writeFile(io, .{ .sub_path = "rust_expect.txt", .data = out.items });
 }
 
 fn setup(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, c: *Ctx) !void {
@@ -131,6 +170,51 @@ fn setup(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, c: *Ctx) !void {
     try dir.writeFile(io, .{ .sub_path = "clock.bin", .data = &clk });
 }
 
+/// `--vs=rust`: build the sntpc side, the interop gate, then ours against it.
+fn rustMain(init: std.process.Init, dir: std.Io.Dir, ctx: *Ctx, abs: []const u8, filters: []const [:0]const u8, rounds: usize) !u8 {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    try writeExpect(arena, io, dir, ctx);
+    var env = try init.environ_map.clone(arena);
+    const target = try arena.print("{s}/target", .{abs});
+    try env.put("CARGO_TARGET_DIR", target);
+    std.debug.print("{s}: building the sntpc side ...\n", .{bench_name});
+    const cargo = std.process.run(arena, io, .{
+        .argv = &.{ "cargo", "build", "--release", "--locked", "--offline", "--quiet", "--manifest-path", cargo_manifest },
+        .environ_map = &env,
+    }) catch |e| {
+        std.debug.print("{s}: could not run cargo ({t}) -- --vs=rust needs it\n", .{ bench_name, e });
+        return 1;
+    };
+    if (cargo.term != .exited or cargo.term.exited != 0) {
+        std.debug.print("{s}: cargo build failed:\n{s}\n", .{ bench_name, cargo.stderr });
+        return 1;
+    }
+    const rust_exe = try arena.print("{s}/release/rust_bench", .{target});
+    bench.foreignOnce(arena, io, bench_name, rust_exe, abs, "interop") catch {
+        std.debug.print("{s}: FAILED -- sntpc's exchange facts differ from ours\n", .{bench_name});
+        return 1;
+    };
+    std.debug.print("{s}: interop OK (sntpc agrees on accept/refuse, offset, round trip, stratum for all {d} replies)\n", .{ bench_name, N });
+    const W = bench.Work(Op);
+    // The same sntpc number is the reference of both rows; the second is
+    // informational (it adds the `getrandom` syscall sntpc does not make).
+    const ws = [_]W{
+        .{ .name = "exchange", .op = .exchange_rs, .ref = "exchange", .wall_only = true },
+        .{ .name = "exchange+getrandom", .op = .exchange_rs_rand, .ref = "exchange", .wall_only = true, .info = true },
+    };
+    var buf: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
+    const w = &stdout.interface;
+    const s = bench.drive(io, arena, .{ .name = bench_name, .exes = &.{rust_exe}, .abs = abs, .filters = filters, .rounds = rounds }, ctx, once, &ws, w) catch |e| switch (e) {
+        error.CountMismatch => return 1,
+        else => return e,
+    };
+    try w.print("\nsntpc: {s}ours/sntpc = {d:.3}\n", .{ std.mem.trimEnd(u8, s.banner, "\n"), s.worst_ref });
+    try w.flush();
+    return 0;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -144,6 +228,8 @@ pub fn main(init: std.process.Init) !u8 {
 
     var ctx: Ctx = .{};
     try setup(arena, io, dir, &ctx);
+
+    if (args.len > 1 and std.mem.eql(u8, args[1], "--vs=rust")) return rustMain(init, dir, &ctx, abs, args[2..], rounds);
 
     const exe = try bench.goBuild(arena, io, bench_name, init.environ_map, .{ .exe = "go", .dir = go_dir, .abs = abs });
     const W = bench.Work(Op);
