@@ -41,10 +41,15 @@ pub const sign_burn = 16 * 1024;
 /// secret key from its seed (s1, s2, t0, the 4x4 matrix A and their NTT
 /// forms, ~60 KiB with the public half) and signs with its masking vectors
 /// on the stack. Measured by `stackprobe_test.zig` (ReleaseFast, burn cut to
-/// `sign_burn` so the dirty depth is the call's own, 2026-12-04): 233 551 B
-/// (228 KiB, probe frames included), so 256 KiB leaves 12 % of margin. The
-/// probe skips in Debug and ReleaseSafe (`undefined` is filled there), so
-/// those modes are not measured.
+/// `sign_burn` so the dirty depth is the call's own): 233 551 B on
+/// 2026-12-04, then 305 103 B in the full CI's ReleaseFast lane (2026-12-05):
+/// std's signing sat inlined in the frame that holds the expanded key (a
+/// 146 KiB frame, `newKeyFromSeed`'s 127 KiB below it).
+/// Key expansion and signing now run in sibling frames
+/// (`mldsa_ed25519.KeyPair.signWithContext`): 223 551 B (218 KiB, probe
+/// frames included), so 256 KiB leaves 17 % of margin. The probe skips in
+/// Debug and ReleaseSafe (`undefined` is filled there), so those modes are
+/// not measured.
 pub const sign_mldsa_burn = 256 * 1024;
 
 /// `HostKey.fromOpenSSH` and the container parsers: the 16 KiB container and
