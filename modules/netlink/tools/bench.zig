@@ -70,6 +70,8 @@ const go_dir = "modules/netlink/tools/go_bench";
 const N = 64;
 const rec_len = 4 + 1 + 4 + 4 + 4 + 4 + 4;
 
+const cargo_manifest = "modules/netlink/tools/rust_bench/Cargo.toml";
+
 const Op = enum { dec_link, dec_addr, dec_route, dec_neigh, enc_route };
 
 const Ctx = struct {
@@ -357,6 +359,49 @@ fn decMp(c: *MpCtx) u64 {
     return t;
 }
 
+/// `--vs=rust`: build the netlink-packet-route side and time ours against it
+/// over the same files. The gate is the count: both sides add up the same
+/// decoded fields (or, for the encoder, the same message bytes), and the run
+/// fails when a count differs.
+fn rustMain(init: std.process.Init, ctx: *Ctx, abs: []const u8, filters: []const [:0]const u8, rounds: usize) !u8 {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    var env = try init.environ_map.clone(arena);
+    const target = try arena.print("{s}/target", .{abs});
+    try env.put("CARGO_TARGET_DIR", target);
+    std.debug.print("{s}: building the netlink-packet-route side ...\n", .{bench_name});
+    const cargo = std.process.run(arena, io, .{
+        .argv = &.{ "cargo", "build", "--release", "--locked", "--offline", "--quiet", "--manifest-path", cargo_manifest },
+        .environ_map = &env,
+    }) catch |e| {
+        std.debug.print("{s}: could not run cargo ({t}) -- --vs=rust needs it\n", .{ bench_name, e });
+        return 1;
+    };
+    if (cargo.term != .exited or cargo.term.exited != 0) {
+        std.debug.print("{s}: cargo build failed:\n{s}\n", .{ bench_name, cargo.stderr });
+        return 1;
+    }
+    const rust_exe = try arena.print("{s}/release/rust_bench", .{target});
+    const W = bench.Work(Op);
+    const ws = [_]W{
+        .{ .name = "dec_link", .op = .dec_link, .ref = "dec_link", .wall_only = true },
+        .{ .name = "dec_addr", .op = .dec_addr, .ref = "dec_addr", .wall_only = true },
+        .{ .name = "dec_route", .op = .dec_route, .ref = "dec_route", .wall_only = true },
+        .{ .name = "dec_neigh", .op = .dec_neigh, .ref = "dec_neigh", .wall_only = true },
+        .{ .name = "enc_route", .op = .enc_route, .ref = "enc_route", .wall_only = true },
+    };
+    var buf: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
+    const w = &stdout.interface;
+    const s = bench.drive(io, arena, .{ .name = bench_name, .exes = &.{rust_exe}, .abs = abs, .filters = filters, .rounds = rounds }, ctx, once, &ws, w) catch |e| switch (e) {
+        error.CountMismatch => return 1,
+        else => return e,
+    };
+    try w.print("\nrust: {s}; worst ours/netlink-packet-route = {d:.3} (best {d:.3}); counts agree on every row (the interop gate)\n", .{ std.mem.trimEnd(u8, s.banner, "\n"), s.worst_ref, s.best_ref });
+    try w.flush();
+    return 0;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -370,6 +415,8 @@ pub fn main(init: std.process.Init) !u8 {
 
     var ctx: Ctx = .{};
     try setup(arena, io, dir, &ctx);
+
+    if (args.len > 1 and std.mem.eql(u8, args[1], "--vs=rust")) return rustMain(init, &ctx, abs, args[2..], rounds);
 
     const exe = try bench.goBuild(arena, io, bench_name, init.environ_map, .{ .exe = "go", .dir = go_dir, .abs = abs });
     const W = bench.Work(Op);
