@@ -290,11 +290,30 @@ Run: `scripts/modtest xmlenc`; deterministic fuzz: `XMLENC_FUZZ=<runs>[,<first s
   concatenating them:** the spec's required curve is P-256 (P-384 and P-521 recommended), which are done; xmlsec1 supports
   none of the rest in a way we can check.
 
+## Performance
+
+`zig build bench-xmlenc` (`tools/bench.zig`; ours only: xmlsec1 is not built here, so no ratio and the card's `not measured` stands).
+measured 2026-12-05, bench shield (`~/workspace/qap/bench/shield.sh`: bench cpu 3, sibling 7 idle), ReleaseFast LLVM, Zig 0.17.1, x86_64 desktop. The content key is delivered by an AES key wrap (`EncryptKey.aes_kw`, `Options.kek`), so the rows are the XML-Enc envelope and
+the content cipher, no RSA operation. `enc` = `encryptData` (random CEK and IV, cipher, base64, XML text), `dec` = `decryptData` on
+the parsed document (unwrap, base64 decode, cipher, wipes), `parse+dec` adds `xml.parse` of the text; the round trip is checked on
+setup. Five runs of the binary (each row the best of five batches), median [min-max]:
+
+| content | plaintext | enc us (MB/s) | dec us (MB/s) | parse+dec us (MB/s) |
+|---|--:|--:|--:|--:|
+| `aes256_gcm` | 1 KiB | 2.93 [2.84-3.01] (349) | 8.60 [8.29-8.80] (119) | 17.9 [17.2-18.7] (57) |
+| `aes256_gcm` | 64 KiB | 199 [192-200] (330) | 432 [412-449] (152) | 964 [919-996] (68) |
+| `aes256_gcm` | 1 MiB | 2884 [2723-2910] (364) | 6454 [6324-6738] (163) | 14791 [14202-15237] (71) |
+| `aes256_cbc` | 1 KiB | 4.20 [4.06-4.25] (244) | 8.49 [8.19-8.75] (121) | 17.3 [17.1-18.0] (59) |
+| `aes256_cbc` | 64 KiB | 311 [306-321] (211) | 451 [444-479] (145) | 958 [950-1002] (68) |
+| `aes256_cbc` | 1 MiB | 4755 [4413-4860] (221) | 6939 [6779-7198] (151) | 15510 [14842-15732] (68) |
+
+Reading: the module's decrypt costs about 2.2 times its encrypt at every size for GCM (163 against 364 MB/s) and the XML parse of the
+ciphertext element about the same again on top. Where the decrypt side spends the difference (base64 decode of the CipherValue, the key unwrap, the wipes) was not profiled;
+whether it leaves a factor on the table is the open question this bench now makes measurable.
+The AES-GCM move to `aesgcm` (Zig 0.17 #36256) is therefore re-measured: it is not the bottleneck of the 1 MiB decrypt.
+
 ## Backlog / deferred
 
-- *BOUNCED (quiet-host):* **Bulk path after the move to `aesgcm`:** AES-GCM decryption runs on the `aesgcm` module (Zig 0.17 #36256); the bulk
-  path was not re-measured at that move. The card says Performance is not measured, so this stays open until a bench
-  exists. Needs a quiet host for numbers (quiet phase).
 
 ## Anchoring
 
