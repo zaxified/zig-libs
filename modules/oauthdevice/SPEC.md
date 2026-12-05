@@ -63,6 +63,17 @@ resource server's to validate).
    `expired_token` when the code runs out. Each poll's request and answer live in an arena of
    their own, reset before the next poll: a provider that keeps answering costs one answer's
    memory, not one per poll.
+   **Beyond libpq (2026-12-05, from the scope survey; defaults are libpq's behaviour):**
+   `Options.client_auth = .body` sends `client_id` and `client_secret` in the form body instead of HTTP
+   Basic (RFC 6749 §2.3.1's alternative; Go's `AuthStyleInParams`); `device_params` / `token_params` are extra
+   form parameters (`audience`, `resource`, ...) appended to the device authorization request and to every
+   token request, a name the flow sets itself (`client_id`, `client_secret`, `device_code`, `grant_type`,
+   `scope`) being `error.ReservedParameter`; `endpoints` gives the device and token endpoints directly, so no
+   discovery request is made and `issuer` / `discovery_uri` are not read (the https rule of `allow_http` holds
+   for them; neither given is the empty discovery URI, `InsecureEndpoint`); `tokenResponse` returns `Token` (`access_token`,
+   `token_type`, `expires_in` rounded down, `refresh_token`, `scope`; RFC 6749 §5.1), reading the optional
+   fields strictly (a wrong type is `InvalidResponse`), while `token` still ignores them as libpq does. No
+   refresh flow. Tests: `src/flow_test.zig` (the five tests after "review 2026-12-03: a failed allocation").
 4. **The prompt** comes after the first token request has answered (pending or granted), once:
    a broken token endpoint fails before the user is asked to act. A declining hook ends the flow.
    `Prompt.write` is libpq's default text ("Visit … and enter the code: …").
@@ -179,7 +190,4 @@ See *Backlog / deferred*.
 
 ## Backlog / deferred
 
-- From the scope survey (against the field, beyond libpq): a client-authentication style
-  option, body or Basic (S); extra request parameters (`audience`, `resource`) (S); a device
-  endpoint given without discovery (S); the token's type, lifetime and refresh token returned
-  as a struct (M). A refresh flow stays out (libpq has none).
+None open. A refresh flow stays out (libpq has none).

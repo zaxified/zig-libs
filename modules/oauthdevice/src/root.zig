@@ -67,6 +67,9 @@ pub const Error = Allocator.Error || std.Io.Cancelable || error{
     AuthorizationFailed,
     /// `slow_down` pushed the interval past what an `i32` holds.
     IntervalOverflow,
+    /// `Options.device_params` or `token_params` names a parameter the flow sets itself
+    /// (`client_id`, `client_secret`, `device_code`, `grant_type`, `scope`).
+    ReservedParameter,
 };
 
 /// What went wrong, in libpq's words.
@@ -106,15 +109,43 @@ pub const PromptHook = struct {
     show: *const fn (ctx: ?*anyopaque, p: Prompt) error{Declined}!void,
 };
 
+/// How the client secret reaches the provider (RFC 6749 §2.3.1; Go's `oauth2.AuthStyle`,
+/// the Rust crate's `AuthType`).
+pub const ClientAuth = enum {
+    /// HTTP Basic of the form-encoded id and secret when there is a secret (libpq's way, the
+    /// default); a public client sends `client_id` in the body.
+    basic,
+    /// `client_id` and, when there is one, `client_secret` in the request body.
+    body,
+};
+
+/// The two endpoints the flow needs, when the provider has no discovery document.
+pub const Endpoints = struct {
+    /// RFC 8628 §3.1's device authorization endpoint.
+    device_authorization: []const u8,
+    token: []const u8,
+};
+
 pub const Options = struct {
-    /// The issuer identifier expected (libpq's `oauth_issuer`).
-    issuer: []const u8,
+    /// The issuer identifier expected (libpq's `oauth_issuer`). Not read with `endpoints`.
+    issuer: []const u8 = "",
     /// The discovery document's URL (the database server's, or the
-    /// issuer's `/.well-known/openid-configuration`).
-    discovery_uri: []const u8,
+    /// issuer's `/.well-known/openid-configuration`). Not read with `endpoints`.
+    discovery_uri: []const u8 = "",
+    /// The endpoints given directly: no discovery request is made and `issuer` and
+    /// `discovery_uri` are not read (Go's `oauth2.Config.Endpoint`). The https rule
+    /// of `allow_http` still holds for both.
+    endpoints: ?Endpoints = null,
     client_id: []const u8,
-    /// Sent with HTTP Basic (RFC 6749 §2.3.1) when given.
+    /// Sent as `client_auth` says (HTTP Basic by default, RFC 6749 §2.3.1) when given.
     client_secret: ?[]const u8 = null,
+    client_auth: ClientAuth = .basic,
+    /// Extra form parameters of the device authorization request (`audience`, `resource`, ...;
+    /// Go's `oauth2.SetAuthURLParam`), after the flow's own. A name the flow sets itself is
+    /// `error.ReservedParameter`.
+    device_params: []const http.form.Pair = &.{},
+    /// The same for every token request.
+    token_params: []const http.form.Pair = &.{},
     /// Asked for when non-empty.
     scope: ?[]const u8 = null,
     prompt: PromptHook,
@@ -125,8 +156,56 @@ pub const Options = struct {
     io: std.Io,
 };
 
+/// The token answer: the access token with its type, lifetime, refresh token and scope
+/// (RFC 6749 §5.1; Go's `oauth2.Token`). Owned by the caller.
+pub const Token = struct {
+    access_token: []u8,
+    token_type: []u8,
+    /// Seconds the access token lives, rounded down; null when the provider names none.
+    expires_in: ?i32 = null,
+    refresh_token: ?[]u8 = null,
+    scope: ?[]u8 = null,
+
+    /// Wipes the secrets (access and refresh token), then frees everything.
+    pub fn deinit(t: *Token, gpa: Allocator) void {
+        std.crypto.secureZero(u8, t.access_token);
+        gpa.free(t.access_token);
+        gpa.free(t.token_type);
+        if (t.refresh_token) |r| {
+            std.crypto.secureZero(u8, r);
+            gpa.free(r);
+        }
+        if (t.scope) |s| gpa.free(s);
+        t.* = undefined;
+    }
+};
+
 /// The access token, owned by the caller (a secret: wipe it before freeing).
 pub fn token(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic) Error![]u8 {
+    const t = try run(c, gpa, opts, diag, false);
+    gpa.free(t.token_type);
+    return t.access_token;
+}
+
+/// The same flow as `token`, returning the whole answer. Unlike `token`, it reads the
+/// optional fields `expires_in` (a number), `refresh_token` and `scope` (strings) and refuses
+/// the answer when one has another type (`InvalidResponse`); `token` ignores them, as libpq.
+pub fn tokenResponse(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic) Error!Token {
+    return run(c, gpa, opts, diag, true);
+}
+
+/// Appends `extra` to `list`, refusing the names the flow sets itself.
+fn addExtra(a: Allocator, list: *std.ArrayList(http.form.Pair), extra: []const http.form.Pair, d: *Diagnostic) Error!void {
+    for (extra) |p| {
+        for ([_][]const u8{ "client_id", "client_secret", "device_code", "grant_type", "scope" }) |r| if (std.mem.eql(u8, p.name, r)) {
+            d.set("cannot run OAuth device authorization: parameter \"{s}\" is set by the flow", .{p.name});
+            return error.ReservedParameter;
+        };
+        try list.append(a, p);
+    }
+}
+
+fn run(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic, comptime full: bool) Error!Token {
     var local: Diagnostic = .{};
     const d = diag orelse &local;
     d.* = .{};
@@ -134,35 +213,42 @@ pub fn token(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic)
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Discovery. libpq restricts every request to https (curl's protocol
-    // list), this one included: a plain-http discovery document would let
-    // whoever is on the path pick the endpoints that receive the device
-    // code and the client secret.
-    if (!opts.allow_http and !isHttps(opts.discovery_uri)) {
-        d.set("cannot run OAuth device authorization: discovery URI \"{s}\" must use HTTPS", .{opts.discovery_uri});
-        return error.InsecureEndpoint;
+    var device_ep: []const u8 = undefined;
+    var token_ep: []const u8 = undefined;
+    if (opts.endpoints) |ep| {
+        device_ep = ep.device_authorization;
+        token_ep = ep.token;
+    } else {
+        // Discovery. libpq restricts every request to https (curl's protocol
+        // list), this one included: a plain-http discovery document would let
+        // whoever is on the path pick the endpoints that receive the device
+        // code and the client secret.
+        if (!opts.allow_http and !isHttps(opts.discovery_uri)) {
+            d.set("cannot run OAuth device authorization: discovery URI \"{s}\" must use HTTPS", .{opts.discovery_uri});
+            return error.InsecureEndpoint;
+        }
+        const disc = try exchange(c, a, .get, opts.discovery_uri, null, null, d, "could not fetch OpenID discovery document");
+        if (disc.status != 200) {
+            d.set("could not fetch OpenID discovery document: unexpected response code {d}", .{disc.status});
+            return error.UnexpectedStatus;
+        }
+        const provider = try parseJson(a, disc, &.{
+            .{ .name = "issuer", .kind = .string, .required = true },
+            .{ .name = "token_endpoint", .kind = .string, .required = true },
+            .{ .name = "device_authorization_endpoint", .kind = .string },
+            .{ .name = "grant_types_supported", .kind = .strings },
+        }, d, "could not parse OpenID discovery document");
+        const issuer = provider.get("issuer").?.string;
+        if (!std.mem.eql(u8, issuer, opts.issuer)) {
+            d.set("could not parse OpenID discovery document: issuer identifier ({s}) does not match oauth_issuer ({s})", .{ issuer, opts.issuer });
+            return error.IssuerMismatch;
+        }
+        device_ep = (provider.get("device_authorization_endpoint") orelse {
+            d.set("cannot run OAuth device authorization: issuer \"{s}\" does not provide a device authorization endpoint", .{issuer});
+            return error.NoDeviceEndpoint;
+        }).string;
+        token_ep = provider.get("token_endpoint").?.string;
     }
-    const disc = try exchange(c, a, .get, opts.discovery_uri, null, null, d, "could not fetch OpenID discovery document");
-    if (disc.status != 200) {
-        d.set("could not fetch OpenID discovery document: unexpected response code {d}", .{disc.status});
-        return error.UnexpectedStatus;
-    }
-    const provider = try parseJson(a, disc, &.{
-        .{ .name = "issuer", .kind = .string, .required = true },
-        .{ .name = "token_endpoint", .kind = .string, .required = true },
-        .{ .name = "device_authorization_endpoint", .kind = .string },
-        .{ .name = "grant_types_supported", .kind = .strings },
-    }, d, "could not parse OpenID discovery document");
-    const issuer = provider.get("issuer").?.string;
-    if (!std.mem.eql(u8, issuer, opts.issuer)) {
-        d.set("could not parse OpenID discovery document: issuer identifier ({s}) does not match oauth_issuer ({s})", .{ issuer, opts.issuer });
-        return error.IssuerMismatch;
-    }
-    const device_ep = (provider.get("device_authorization_endpoint") orelse {
-        d.set("cannot run OAuth device authorization: issuer \"{s}\" does not provide a device authorization endpoint", .{issuer});
-        return error.NoDeviceEndpoint;
-    }).string;
-    const token_ep = provider.get("token_endpoint").?.string;
     if (!opts.allow_http) {
         if (!isHttps(device_ep)) {
             d.set("cannot run OAuth device authorization: device authorization endpoint \"{s}\" must use HTTPS", .{device_ep});
@@ -175,19 +261,14 @@ pub fn token(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic)
     }
 
     // The device authorization request.
-    const basic = if (opts.client_secret) |secret| try basicAuth(a, opts.client_id, secret) else null;
-    var pairs: [3]http.form.Pair = undefined;
-    var n: usize = 0;
-    if (opts.scope) |s| if (s.len > 0) {
-        pairs[n] = .{ .name = "scope", .value = s };
-        n += 1;
-    };
-    if (basic == null) {
-        pairs[n] = .{ .name = "client_id", .value = opts.client_id };
-        n += 1;
-    }
-    const authz_res = try exchange(c, a, .post, device_ep, try http.form.encodeAlloc(a, pairs[0..n]), basic, d, "could not obtain device authorization");
-    if (authz_res.status != 200) return tokenError(a, authz_res, basic != null, d, "could not obtain device authorization");
+    const basic = if (opts.client_secret) |secret| (if (opts.client_auth == .basic) try basicAuth(a, opts.client_id, secret) else null) else null;
+    var pairs: std.ArrayList(http.form.Pair) = .empty;
+    if (opts.scope) |sc| if (sc.len > 0) try pairs.append(a, .{ .name = "scope", .value = sc });
+    if (basic == null) try pairs.append(a, .{ .name = "client_id", .value = opts.client_id });
+    if (opts.client_auth == .body) if (opts.client_secret) |secret| try pairs.append(a, .{ .name = "client_secret", .value = secret });
+    try addExtra(a, &pairs, opts.device_params, d);
+    const authz_res = try exchange(c, a, .post, device_ep, try http.form.encodeAlloc(a, pairs.items), basic, d, "could not obtain device authorization");
+    if (authz_res.status != 200) return tokenError(a, authz_res, opts.client_secret != null, d, "could not obtain device authorization");
     const authz = try parseJson(a, authz_res, &.{
         .{ .name = "device_code", .kind = .string, .required = true },
         .{ .name = "user_code", .kind = .string, .required = true },
@@ -221,25 +302,26 @@ pub fn token(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic)
     const pa = poll_arena.allocator();
     while (true) {
         _ = poll_arena.reset(.retain_capacity);
-        var tp: [3]http.form.Pair = .{
-            .{ .name = "device_code", .value = device_code },
-            .{ .name = "grant_type", .value = "urn:ietf:params:oauth:grant-type:device_code" },
-            undefined,
-        };
-        var tn: usize = 2;
-        if (basic == null) {
-            tp[2] = .{ .name = "client_id", .value = opts.client_id };
-            tn = 3;
-        }
-        const res = try exchange(c, pa, .post, token_ep, try http.form.encodeAlloc(pa, tp[0..tn]), basic, d, "could not obtain access token");
-        var got: ?[]const u8 = null;
+        var tp: std.ArrayList(http.form.Pair) = .empty;
+        try tp.append(pa, .{ .name = "device_code", .value = device_code });
+        try tp.append(pa, .{ .name = "grant_type", .value = "urn:ietf:params:oauth:grant-type:device_code" });
+        if (basic == null) try tp.append(pa, .{ .name = "client_id", .value = opts.client_id });
+        if (opts.client_auth == .body) if (opts.client_secret) |secret| try tp.append(pa, .{ .name = "client_secret", .value = secret });
+        try addExtra(pa, &tp, opts.token_params, d);
+        const res = try exchange(c, pa, .post, token_ep, try http.form.encodeAlloc(pa, tp.items), basic, d, "could not obtain access token");
+        var got: ?Doc = null;
         var slow_down = false;
         if (res.status == 200) {
-            const tok = try parseJson(pa, res, &.{
+            got = try parseJson(pa, res, if (full) &.{
+                .{ .name = "access_token", .kind = .string, .required = true },
+                .{ .name = "token_type", .kind = .string, .required = true },
+                .{ .name = "expires_in", .kind = .number },
+                .{ .name = "refresh_token", .kind = .string },
+                .{ .name = "scope", .kind = .string },
+            } else &.{
                 .{ .name = "access_token", .kind = .string, .required = true },
                 .{ .name = "token_type", .kind = .string, .required = true },
             }, d, "could not parse access token response");
-            got = tok.get("access_token").?.string;
         } else if (res.status == 400 or res.status == 401) {
             const err = try parseJson(pa, res, &.{
                 .{ .name = "error", .kind = .string, .required = true },
@@ -248,7 +330,7 @@ pub fn token(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic)
             const code = err.get("error").?.string;
             slow_down = std.mem.eql(u8, code, "slow_down");
             if (!slow_down and !std.mem.eql(u8, code, "authorization_pending")) {
-                recordError(d, "could not obtain access token", err, res.status, basic != null);
+                recordError(d, "could not obtain access token", err, res.status, opts.client_secret != null);
                 return error.AuthorizationFailed;
             }
         } else {
@@ -262,7 +344,20 @@ pub fn token(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic)
             };
             prompted = true;
         }
-        if (got) |t| return gpa.dupe(u8, t);
+        if (got) |tok| {
+            const access = try gpa.dupe(u8, tok.get("access_token").?.string);
+            errdefer gpa.free(access);
+            const ttype = try gpa.dupe(u8, tok.get("token_type").?.string);
+            errdefer gpa.free(ttype);
+            var out: Token = .{ .access_token = access, .token_type = ttype };
+            if (full) {
+                if (tok.get("expires_in")) |v| out.expires_in = clampFloor(v.number);
+                if (tok.get("refresh_token")) |v| out.refresh_token = try gpa.dupe(u8, v.string);
+                errdefer if (out.refresh_token) |r| gpa.free(r);
+                if (tok.get("scope")) |v| out.scope = try gpa.dupe(u8, v.string);
+            }
+            return out;
+        }
         if (slow_down) {
             interval = std.math.add(i32, interval, 5) catch {
                 d.set("could not obtain access token: slow_down interval overflow", .{});

@@ -621,3 +621,162 @@ fn flowUnder(gpa: std.mem.Allocator) !void {
 test "review 2026-12-03: a failed allocation is OutOfMemory at every step, never a JSON refusal" {
     try testing.checkAllAllocationFailures(testing.allocator, flowUnder, .{});
 }
+
+/// `od.tokenResponse` over the scripted provider, with `tweak` applied to the options.
+fn runFull(steps: []const Step, out: Out, tweak: *const fn (*od.Options) void) od.Error!od.Token {
+    out.provider.* = .{ .steps = steps };
+    out.prompter.* = .{ .log = &out.provider.log };
+    var c = http.Client.init(std.testing.io, testing.allocator, .{ .round_tripper = out.provider.tripper() });
+    defer c.deinit();
+    var o: od.Options = .{
+        .issuer = iss,
+        .discovery_uri = disc_url,
+        .client_id = "cid",
+        .client_secret = "sec",
+        .scope = null,
+        .prompt = out.prompter.hook(),
+        .io = out.clock.io(),
+    };
+    tweak(&o);
+    return od.tokenResponse(&c, testing.allocator, o, out.diag);
+}
+
+fn tweakBody(o: *od.Options) void {
+    o.client_auth = .body;
+}
+
+test "client_auth .body: client_id and client_secret in the form body, no Authorization header (RFC 6749 section 2.3.1)" {
+    var x: Ctx = .{};
+    defer x.deinit();
+    var tok = try runFull(&.{
+        .{ .method = .get, .url = disc_url, .body = discovery_ok },
+        .{ .method = .post, .url = "https://issuer.example/device", .body = device_ok },
+        .{ .method = .post, .url = "https://issuer.example/token", .body = granted },
+    }, x.out(), tweakBody);
+    defer tok.deinit(testing.allocator);
+    try testing.expect(x.p.auth[1] == null and x.p.auth[2] == null);
+    try testing.expectEqualStrings("client_id=cid&client_secret=sec", x.p.body(1));
+    try testing.expectEqualStrings("device_code=DC&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=cid&client_secret=sec", x.p.body(2));
+}
+
+fn tweakExtra(o: *od.Options) void {
+    o.scope = "db";
+    o.device_params = &.{ .{ .name = "audience", .value = "https://api/x y" }, .{ .name = "resource", .value = "r1" } };
+    o.token_params = &.{.{ .name = "resource", .value = "r2" }};
+}
+
+test "device_params and token_params follow the flow's own parameters, form-encoded" {
+    var x: Ctx = .{};
+    defer x.deinit();
+    var tok = try runFull(&.{
+        .{ .method = .get, .url = disc_url, .body = discovery_ok },
+        .{ .method = .post, .url = "https://issuer.example/device", .body = device_ok },
+        .{ .method = .post, .url = "https://issuer.example/token", .status = 400, .body = pending },
+        .{ .method = .post, .url = "https://issuer.example/token", .body = granted },
+    }, x.out(), tweakExtra);
+    defer tok.deinit(testing.allocator);
+    try testing.expectEqualStrings("scope=db&audience=https%3A%2F%2Fapi%2Fx+y&resource=r1", x.p.body(1));
+    try testing.expectEqualStrings("device_code=DC&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&resource=r2", x.p.body(2));
+    try testing.expectEqualStrings("device_code=DC&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&resource=r2", x.p.body(3));
+}
+
+fn tweakReserved(o: *od.Options) void {
+    o.device_params = &.{.{ .name = "grant_type", .value = "x" }};
+}
+
+fn tweakReservedToken(o: *od.Options) void {
+    o.token_params = &.{.{ .name = "client_id", .value = "x" }};
+}
+
+test "an extra parameter named like one the flow sets is refused, before the request is sent" {
+    var x: Ctx = .{};
+    defer x.deinit();
+    const steps = [_]Step{
+        .{ .method = .get, .url = disc_url, .body = discovery_ok },
+        .{ .method = .post, .url = "https://issuer.example/device", .body = device_ok },
+        .{ .method = .post, .url = "https://issuer.example/token", .body = granted },
+    };
+    try testing.expectError(error.ReservedParameter, runFull(&steps, x.out(), tweakReserved));
+    try testing.expectEqualStrings("R", x.p.log.items); // discovery only
+    var x2: Ctx = .{};
+    defer x2.deinit();
+    try testing.expectError(error.ReservedParameter, runFull(&steps, x2.out(), tweakReservedToken));
+    try testing.expectEqualStrings("RR", x2.p.log.items); // the device request went, the first poll did not
+}
+
+fn tweakEndpoints(o: *od.Options) void {
+    o.issuer = "";
+    o.discovery_uri = "";
+    o.endpoints = .{ .device_authorization = "https://issuer.example/device", .token = "https://issuer.example/token" };
+}
+
+fn tweakEndpointsHttp(o: *od.Options) void {
+    tweakEndpoints(o);
+    o.endpoints = .{ .device_authorization = "https://issuer.example/device", .token = "http://issuer.example/token" };
+}
+
+fn tweakNothing(o: *od.Options) void {
+    o.issuer = "";
+    o.discovery_uri = "";
+}
+
+test "endpoints given: no discovery request; the https rule still holds; neither given is an insecure (empty) discovery URI" {
+    var x: Ctx = .{};
+    defer x.deinit();
+    var tok = try runFull(&.{
+        .{ .method = .post, .url = "https://issuer.example/device", .body = device_ok },
+        .{ .method = .post, .url = "https://issuer.example/token", .body = granted },
+    }, x.out(), tweakEndpoints);
+    defer tok.deinit(testing.allocator);
+    try testing.expectEqualStrings("RRP", x.p.log.items);
+    var x2: Ctx = .{};
+    defer x2.deinit();
+    try testing.expectError(error.InsecureEndpoint, runFull(&.{}, x2.out(), tweakEndpointsHttp));
+    var x6: Ctx = .{};
+    defer x6.deinit();
+    // Neither given: the empty discovery URI is refused as any non-https one.
+    try testing.expectError(error.InsecureEndpoint, runFull(&.{}, x6.out(), tweakNothing));
+}
+
+fn tweakNone(_: *od.Options) void {}
+
+test "tokenResponse: type, lifetime, refresh token and scope; token() ignores them, even malformed" {
+    var x: Ctx = .{};
+    defer x.deinit();
+    var tok = try runFull(&.{
+        .{ .method = .get, .url = disc_url, .body = discovery_ok },
+        .{ .method = .post, .url = "https://issuer.example/device", .body = device_ok },
+        .{ .method = .post, .url = "https://issuer.example/token", .body = "{\"access_token\":\"AT\",\"token_type\":\"bearer\",\"expires_in\":3599.9,\"refresh_token\":\"RT\",\"scope\":\"a b\",\"x\":1}" },
+    }, x.out(), tweakNone);
+    defer tok.deinit(testing.allocator);
+    try testing.expectEqualStrings("AT", tok.access_token);
+    try testing.expectEqualStrings("bearer", tok.token_type);
+    try testing.expectEqual(@as(?i32, 3599), tok.expires_in);
+    try testing.expectEqualStrings("RT", tok.refresh_token.?);
+    try testing.expectEqualStrings("a b", tok.scope.?);
+    // The optional fields absent: null.
+    var x3: Ctx = .{};
+    defer x3.deinit();
+    var bare = try runFull(&.{
+        .{ .method = .get, .url = disc_url, .body = discovery_ok },
+        .{ .method = .post, .url = "https://issuer.example/device", .body = device_ok },
+        .{ .method = .post, .url = "https://issuer.example/token", .body = "{\"access_token\":\"AT\",\"token_type\":\"Bearer\"}" },
+    }, x3.out(), tweakNone);
+    defer bare.deinit(testing.allocator);
+    try testing.expect(bare.expires_in == null and bare.refresh_token == null and bare.scope == null);
+    // A string `expires_in`: refused by tokenResponse, ignored by token().
+    const odd = "{\"access_token\":\"AT\",\"token_type\":\"Bearer\",\"expires_in\":\"3600\"}";
+    const steps = [_]Step{
+        .{ .method = .get, .url = disc_url, .body = discovery_ok },
+        .{ .method = .post, .url = "https://issuer.example/device", .body = device_ok },
+        .{ .method = .post, .url = "https://issuer.example/token", .body = odd },
+    };
+    var x4: Ctx = .{};
+    defer x4.deinit();
+    try testing.expectError(error.InvalidResponse, runFull(&steps, x4.out(), tweakNone));
+    var x5: Ctx = .{};
+    defer x5.deinit();
+    const plain = try run(&steps, .{ .secret = "sec" }, x5.out());
+    defer testing.allocator.free(plain);
+    try testing.expectEqualStrings("AT", plain);
+}
