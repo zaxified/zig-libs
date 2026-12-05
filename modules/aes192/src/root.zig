@@ -26,6 +26,7 @@
 //! work (see SPEC.md).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const aes = std.crypto.core.aes;
 const burn = @import("burn.zig");
 const bitsliced = @import("bitsliced.zig");
@@ -116,6 +117,7 @@ const rcon = [_]u8{ 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80 };
 /// expansion compiled to byte operations and cost half of `init`
 /// (bench-aes192 `key_enc`, 2026-10-11).
 fn expand(out: *KeySchedule, key: *const [key_length]u8) void {
+    if (comptime vector_expand) return expandVec(out, key);
     const nk = 6;
     var w: [4 * (rounds + 1)]u32 = undefined;
     inline for (0..nk) |i| w[i] = std.mem.readInt(u32, key[4 * i ..][0..4], .little);
@@ -127,6 +129,69 @@ fn expand(out: *KeySchedule, key: *const [key_length]u8) void {
     var bytes: [16 * (rounds + 1)]u8 = undefined;
     inline for (0..w.len) |i| std.mem.writeInt(u32, bytes[4 * i ..][0..4], w[i], .little);
     inline for (0..rounds + 1) |r| out.round_keys[r] = Block.fromBytes(bytes[16 * r ..][0..16]);
+}
+
+/// The AES-NI expansion keeps the schedule in vector registers (`expandVec`);
+/// every other backend uses the word-wise one above.
+const vector_expand = builtin.cpu.arch == .x86_64 and has_hardware_support;
+
+const V4 = @Vector(4, u32);
+
+/// Lanes moved up by one / two places (zero comes in at the bottom): the
+/// building block of a prefix XOR over the lanes.
+inline fn laneUp(x: V4, comptime n: comptime_int) V4 {
+    const z: V4 = @splat(0);
+    return switch (n) {
+        1 => @shuffle(u32, x, z, [4]i32{ -1, 0, 1, 2 }),
+        2 => @shuffle(u32, x, z, [4]i32{ -1, -2, 0, 1 }),
+        else => unreachable,
+    };
+}
+
+/// Key expansion with the schedule in vector registers (the AES-NI scheme for
+/// Nk = 6, `aesenclast` instead of `aeskeygenassist`). Step s turns the six
+/// words a = (w0..w3), b = (w4, w5, -, -) of the stream (offset 6s) into the
+/// next six: with t = SubWord(RotWord(w5)) ^ Rcon, one `aesenclast` on
+/// RotWord(w5) in all four columns (ShiftRows is the identity there, as in
+/// `subWord`), a' = prefixXor(a) ^ t and b' = prefixXor(b) ^ w9'. Round key r
+/// is the window w[4r..4r+3] of the stream. No secret-dependent branch or
+/// index: constant-mask shuffles, XOR and `aesenclast` only.
+fn expandVec(out: *KeySchedule, key: *const [key_length]u8) void {
+    // RotWord(w5) = bytes (5, 6, 7, 4) of b, in every column.
+    const rot = comptime blk: {
+        var m: [16]i32 = undefined;
+        for (0..4) |c| for (0..4) |j| {
+            m[4 * c + j] = 4 + @as(i32, @intCast((j + 1) % 4));
+        };
+        break :blk m;
+    };
+    // Little-endian lanes: x86-64 only, so a plain unaligned load is the word
+    // order (a `@bitCast` of the byte array lowered to per-byte assembly).
+    const tail: u64 = @as(*align(1) const u64, @ptrCast(key[16..24])).*;
+    var av: [9]V4 = undefined;
+    var bv: [8]V4 = undefined;
+    av[0] = @as(*align(1) const V4, @ptrCast(key[0..16])).*;
+    bv[0] = @bitCast(@Vector(2, u64){ tail, 0 });
+    inline for (0..8) |s| {
+        const bb: @Vector(16, u8) = @bitCast(bv[s]);
+        const r: Block = .{ .repr = @bitCast(@shuffle(u8, bb, undefined, rot)) };
+        const rc: Block = .{ .repr = @bitCast(@as(V4, @splat(rcon[s]))) };
+        const t: V4 = @bitCast(r.encryptLast(rc).repr);
+        // w6..w9 = prefixXor(a) ^ t and w10, w11 = prefixXor(b) ^ w9, with
+        // w9 = prefixXor(a)[3] ^ t: the part not depending on t is ready
+        // before `aesenclast` returns, so the chain per step is one XOR, one
+        // shuffle and one `aesenclast`.
+        const p1 = av[s] ^ laneUp(av[s], 1);
+        const pa = p1 ^ laneUp(p1, 2);
+        av[s + 1] = pa ^ t;
+        if (s < 7) bv[s + 1] = (bv[s] ^ laneUp(bv[s], 1) ^ @shuffle(u32, pa, undefined, [4]i32{ 3, 3, 3, 3 })) ^ t;
+    }
+    inline for (0..4) |j| {
+        out.round_keys[3 * j] = .{ .repr = @bitCast(av[2 * j]) };
+        out.round_keys[3 * j + 1] = .{ .repr = @bitCast(@shuffle(u32, bv[2 * j], av[2 * j + 1], [4]i32{ 0, 1, -1, -2 })) };
+        out.round_keys[3 * j + 2] = .{ .repr = @bitCast(@shuffle(u32, av[2 * j + 1], bv[2 * j + 1], [4]i32{ 2, 3, -1, -2 })) };
+    }
+    out.round_keys[rounds] = .{ .repr = @bitCast(av[8]) };
 }
 
 /// `subWord` on a little-endian word (see `expand`).

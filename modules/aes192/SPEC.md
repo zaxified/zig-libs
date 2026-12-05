@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-10-20 (200,000 runs clean, AES192_FUZZ, every reach label hit; on `-Dcpu=x86_64`, the bitsliced backend — 2026-10-10 on AES-NI) · ct 2026-10-20 (ctgrind enc/dec: key + plaintext/ciphertext tainted, 0 in-file on AES-NI; bitsliced: key + batch tainted through packKeys and both directions, 0 in-file) · panic 2026-10-30 (sweep + blind review: `ctr` short dst is a checked panic (was OOB in ReleaseFast); delta audit 3/3)
 
-**Performance:** ref 0.83–1.01× OpenSSL 3.5.5 EVP AES-192 · fastest 2.88× AWS-LC 5.5.0 (aws-lc-sys 0.44.0) EVP (key setup: `key_enc` 2.88×, `key_dec` 2.32×; the five bulk rows 0.99–1.01×) (measured 2026-12-05, `bench-aes192 -- --vs=awslc`, median of 7 interleaved runs)
+**Performance:** ref 0.83–1.01× OpenSSL 3.5.5 EVP AES-192 · fastest 1.01× AWS-LC 5.5.0 (aws-lc-sys 0.44.0) EVP (worst row `ecb_dec` 1.011×, `key_enc` 1.03×, `key_dec` 0.87×; the other bulk rows 0.995–1.006×) (measured 2026-12-05, `bench-aes192 -- --vs=awslc`, median of 7 interleaved runs)
 
 **Known defects:** none recorded
 
@@ -52,6 +52,9 @@ FIPS-197 (2001; 2023 update `-upd1`), Nk = 6, Nr = 12.
   i = 6..51, `temp = w[i-1]`, every sixth word `SubWord(RotWord(temp)) ⊕ Rcon[i/6]` with
   Rcon = 01, 02, 04, …, 80, and `w[i] = w[i-6] ⊕ temp`. Round key r = w[4r..4r+3], in
   std's byte order (`Block.fromBytes` of the 16 bytes). Every branch is on the loop index.
+  On x86-64 AES-NI the same recurrence runs in vector registers (`expandVec`): six words per step as a
+  4-lane and a 2-lane vector, prefix XOR by constant lane shuffles, SubWord(RotWord) ⊕ Rcon from one `aesenclast`.
+  The word-wise `expand` stays for every other backend; the independent model in `model_test.zig` pins both.
 - **SubWord** — std's last-round primitive on a state of four identical columns:
   `encryptLast(w‖w‖w‖w, 0)` = ShiftRows(SubBytes(·)) ⊕ 0, and ShiftRows is the identity when
   each row holds one repeated byte, so the first column is SubWord(w). This keeps the only
@@ -203,12 +206,12 @@ crypto benches) times, against OpenSSL's EVP AES-192 (system `libcrypto`, the AE
 (`init`, burn included). Each side takes the best of `BENCH_ROUNDS` rounds and ratio = ours/theirs by user-mode cycles;
 before timing, OpenSSL's ECB, CBC and CTR outputs of the 16 KiB message must equal ours byte for byte and our ECB
 decryption must invert it. The card's Performance line holds the current figures; the grade is P2 (worst row within
-`p2_ref_tolerance`, fastest in the field 2.88× on key setup, see the next paragraph).
+`p2_ref_tolerance`, fastest in the field 1.01×, see the next paragraph).
 
-`zig build bench-aes192 -- --vs=awslc` runs the same workloads against AWS-LC 5.5.0 (`tools/rust_bench`, aws-lc-sys 0.44.0 EVP AES-192, built offline with cargo; interop gate first: its ECB/CBC/CTR outputs must equal ours). Median of 7 interleaved runs (one round each, pinned to one shielded core, user-mode cycles), 2026-12-05: ecb_enc 0.999, ecb_dec 1.012, cbc_enc 1.009, ctr 0.993 (run-to-run spread under 1.5 %), key_enc 2.88 (79 vs 28 ns), key_dec 2.32 (78 vs 34 ns, spread 7 %). So bulk work is level with the fastest in the field and only key setup is behind.
+`zig build bench-aes192 -- --vs=awslc` runs the same workloads against AWS-LC 5.5.0 (`tools/rust_bench`, aws-lc-sys 0.44.0 EVP AES-192, built offline with cargo; interop gate first: its ECB/CBC/CTR outputs must equal ours). Median of 7 interleaved runs (3 rounds each, pinned to one shielded core, user-mode cycles), 2026-12-05: ecb_enc 1.001, ecb_dec 1.011, cbc_enc 1.006, ctr 0.995 (run-to-run spread under 2 %), key_enc 1.03 (30 vs 29 ns; runs 1.026–1.034, one outlier 1.12), key_dec 0.87 (31 vs 36 ns). So every row is level with the fastest in the field or ahead of it. Before the vector expansion (below) key setup was 2.88× / 2.32× (79 / 78 ns): the burn of the 512-byte schedule frame was about 10 ns of that (a build with the burn cut to 16 bytes: 38–39 ns against 48), the rest the expansion, whose key load and word-to-byte round trip dominated.
 
 The rounds are the same AES-NI instructions on both sides, so bulk work meets at 1.00x within noise. Key setup is ahead
-of EVP because the burn is 512 bytes and the expansion works on `u32` words (*Design*). The `ctr` row times
+of EVP because the expansion runs in vector registers (*Design*) and the burn is 512 bytes. The `ctr` row times
 `Aes192EncryptCtx.ctr`, not std's `modes.ctr` (*Design*: the per-block `writeInt` lowering).
 
 ## What is deliberately not done
@@ -221,16 +224,11 @@ of EVP because the burn is 512 bytes and the expansion works on `u32` words (*De
   through `bitsliced.Wide.encrypt`'s S-box would make the expansion constant time too, at a bitsliced batch per SubWord
   (8 per key), for a software-only path whose expansion runs once per key. The AES-NI backend, which is what consumers
   run, does not use it.
-- **aeskeygenassist-based expansion on AES-NI:** not done. The generic expansion is the same
-  code on every backend and runs once per key; with word-wide XORs it is already 0.74–0.81×
-  OpenSSL's EVP key setup (*Performance*), so a second, x86-only path buys nothing a user sees.
+- **`aeskeygenassist` on AES-NI:** not used. The x86-64 AES-NI expansion (`expandVec`) keeps the schedule in vector registers and takes SubWord from `aesenclast` on RotWord in all four columns (as `subWord` does), which also folds Rcon into the round-key operand and is shorter on the dependency chain; every other backend keeps the word-wise `expand`.
 
 ## Backlog / deferred
 
-- **Performance P2 to P1: key setup is 2.88x (`init`, encrypt) and 2.32x (decrypt) AWS-LC's** (79/78 ns vs 28/34 ns,
-  measured 2026-12-05, `bench-aes192 -- --vs=awslc`); P1 needs `fastest <= 1.25x`. The burn of the schedule (512 bytes) is on our side of the
-  clock and not on theirs; separating that cost from the expansion would say how much is the expansion. Bulk rows are level (0.99–1.01x).
-  Go `crypto/aes` is not measured.
+- Go `crypto/aes` key setup is not measured.
 
 ## Open
 
