@@ -5014,6 +5014,83 @@ test "KeyUpdate: one ends its record; a message after it in the same record is u
     }
 }
 
+/// HKDF-Expand-Label (RFC 8446 §7.1) written out for the tests, SHA-256.
+fn testExpandLabel(secret: *const [32]u8, label: []const u8, context: []const u8, out: []u8) void {
+    var info: [2 + 1 + 6 + 32 + 1 + 64]u8 = undefined;
+    mem.writeInt(u16, info[0..2], @intCast(out.len), .big);
+    info[2] = @intCast(6 + label.len);
+    @memcpy(info[3..9], "tls13 ");
+    @memcpy(info[9..][0..label.len], label);
+    var n = 9 + label.len;
+    info[n] = @intCast(context.len);
+    @memcpy(info[n + 1 ..][0..context.len], context);
+    n += 1 + context.len;
+    crypto.kdf.hkdf.HkdfSha256.expand(out, info[0..n], secret.*);
+}
+
+test "mutation 2026-12-05: exportKeyingMaterial TLS 1.3 hashes its context (RFC 8446 §7.5) and maps the length limits; TLS 1.2 maps its context limit" {
+    var c: Client = undefined;
+    const secret: [32]u8 = @splat(3);
+    c.exporter = .{ .tls13 = .{ .hash = .sha256, .secret = @splat(3) } };
+    var got: [20]u8 = undefined;
+    var want: [20]u8 = undefined;
+    // Exporter(label, context, n) = Expand-Label(Derive-Secret(secret, label, ""), "exporter", Hash(context), n).
+    var empty: [32]u8 = undefined;
+    crypto.hash.sha2.Sha256.hash("", &empty, .{});
+    var derived: [32]u8 = undefined;
+    testExpandLabel(&secret, "EXPERIMENTAL-x", &empty, &derived);
+    var ctx_hash: [32]u8 = undefined;
+    crypto.hash.sha2.Sha256.hash("some context", &ctx_hash, .{});
+    testExpandLabel(&derived, "exporter", &ctx_hash, &want);
+    try c.exportKeyingMaterial("EXPERIMENTAL-x", "some context", &got);
+    try std.testing.expectEqualSlices(u8, &want, &got);
+    // The limits: a label of 250 octets (6 + 250 > 255), an output over 255 hash blocks.
+    const long_label: [250]u8 = @splat('l');
+    try std.testing.expectError(error.ExporterLengthInvalid, c.exportKeyingMaterial(&long_label, null, &got));
+    var huge: [255 * 32 + 1]u8 = undefined;
+    try std.testing.expectError(error.ExporterLengthInvalid, c.exportKeyingMaterial("EXPERIMENTAL-x", null, &huge));
+    // TLS 1.2: a context over the u16 length field.
+    c.exporter = .{ .tls12 = .{ .hash = .sha256, .master = @splat(1), .randoms = @splat(2) } };
+    const big_ctx = try std.testing.allocator.alloc(u8, 0x10000);
+    defer std.testing.allocator.free(big_ctx);
+    @memset(big_ctx, 'c');
+    try std.testing.expectError(error.ExporterLengthInvalid, c.exportKeyingMaterial("EXPERIMENTAL-x", big_ctx, &got));
+    try c.exportKeyingMaterial("EXPERIMENTAL-x", big_ctx[0..0xffff], &got);
+}
+
+test "mutation 2026-12-05: a KeyUpdate logs the next traffic secret of its own direction (RFC 8446 §7.2)" {
+    const A = crypto.aead.aes_gcm.Aes128Gcm;
+    var log_w: Writer.Allocating = .init(std.testing.allocator);
+    defer log_w.deinit();
+    var key_log: SslKeyLog = .{ .client_key_seq = 0, .server_key_seq = 0, .client_random = @splat(9), .writer = &log_w.writer };
+    var rnd_hex: [64]u8 = undefined;
+    _ = std.fmt.bufPrint(&rnd_hex, "{x}", .{key_log.client_random}) catch unreachable;
+    // Server direction: one KeyUpdate record (key 4, iv 6, sequence 0).
+    const ku = [_]u8{ @backingInt(tls.HandshakeType.key_update), 0, 0, 1, 0, @backingInt(tls.ContentType.handshake) };
+    var rec: [5 + ku.len + A.tag_length]u8 = undefined;
+    rec[0..5].* = .{ @backingInt(tls.ContentType.application_data), 3, 3, 0, @intCast(ku.len + A.tag_length) };
+    A.encrypt(rec[5..][0..ku.len], rec[5 + ku.len ..][0..A.tag_length], &ku, rec[0..5], @splat(6), @splat(4));
+    var input: Reader = .fixed(&rec);
+    var out_buf: [min_buffer_len]u8 = undefined;
+    var dw: Writer.Discarding = .init(&out_buf);
+    var read_buf: [max_ciphertext_len]u8 = undefined;
+    var write_buf: [64]u8 = undefined;
+    var c = testAppClient(&input, &dw.writer, &write_buf, &read_buf);
+    c.ssl_key_log = &key_log;
+    try std.testing.expectEqual(@as(usize, 0), try readIndirect(&c));
+    var next_server: [32]u8 = undefined;
+    testExpandLabel(&@as([32]u8, @splat(2)), "traffic upd", "", &next_server);
+    // Client direction: a due KeyUpdate goes out before the next record.
+    c.key_update_pending = true;
+    try c.writer.writeAll("x");
+    try c.writer.flush();
+    var next_client: [32]u8 = undefined;
+    testExpandLabel(&@as([32]u8, @splat(1)), "traffic upd", "", &next_client);
+    var want: [2 * 160]u8 = undefined;
+    const text = std.fmt.bufPrint(&want, "SERVER_TRAFFIC_SECRET_0 {s} {x}\nCLIENT_TRAFFIC_SECRET_0 {s} {x}\n", .{ rnd_hex, next_server, rnd_hex, next_client }) catch unreachable;
+    try std.testing.expectEqualStrings(text, log_w.written());
+}
+
 test "init: a realtime_now outside i64 milliseconds is RealtimeInvalid (sweep 2026-10-28)" {
     var entropy: [Options.entropy_len]u8 = @splat(7);
     var in_buf: [min_buffer_len]u8 = undefined;
