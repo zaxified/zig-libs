@@ -184,11 +184,7 @@ pub const Reader = struct {
 
 const testing = std.testing;
 
-fn hex(comptime s: []const u8) [s.len / 2]u8 {
-    var out: [s.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
+const hex = @import("testkit").hex.literal;
 
 // `tcpdump -Z root -i lo -U -w us.pcap -c 4 udp` inside `unshare -rn`, while
 // four `printf helloN > /dev/udp/127.0.0.1/9` ran (Linux 7.0, tcpdump 4.99.6,

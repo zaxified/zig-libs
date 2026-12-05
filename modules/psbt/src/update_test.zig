@@ -9,11 +9,7 @@ const bitcointx = @import("bitcointx");
 const psbt = @import("root.zig");
 const vec = @import("bip_vectors.zig");
 
-fn unhex(allocator: Allocator, hex: []const u8) ![]u8 {
-    const out = try allocator.alloc(u8, hex.len / 2);
-    _ = try std.fmt.hexToBytes(out, hex);
-    return out;
-}
+const unhex = @import("testkit").hex.alloc;
 
 fn txidBytes(display_hex: []const u8) ![32]u8 {
     var b: [32]u8 = undefined;

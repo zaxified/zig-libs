@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenSSL 3.5.5 (surveyed 2026-10-13)
 
-**Audit:** review 2026-10-30 · mutation 2026-12-04 (106/116, 10 eq) · src 8260ccf08febedcf
+**Audit:** review 2026-10-30 · mutation 2026-12-05 (106/116, 10 eq) · src 8b2c2a59b96df693
 
 **Hardening:** fuzz 2026-10-13 (200,000 runs clean, P384_FUZZ, 8 jobs × 25,000, every reach label hit) · ct 2026-10-13 (ctgrind mul/keygen/sign/ecdh: secret tainted, 0 in-file; positive control `vartime` flags 11) · panic 2026-10-30 (sweep + blind review: nothing to fix (DER max already covers 48×0xff); pin tests only)
 
@@ -210,6 +210,7 @@ generate/fromSecretKey/sign/ecdh/mul in ReleaseFast: green.
   invariant, normalize.
 - **Survivor triage 2026-12-04:** the card's one open survivor, the square's `movl $0, %edi` before the final carry (`fast_core.sqTail`), is killed. A stale rdi (the carry out of the sixth reduction round's `q + hi(q*(2^32-1))`) changes the result only when that carry is 1 AND the final sum carries no 2^384 (otherwise the final subtraction fires either way): about 2^-33 per square, found by a search over random inputs with a small top limb (C, about 30 CPU-minutes): `x = {0x2f82bea9d5dabf21, 0x04dd97ecb1c73995, 0x0894b8e619fc7526, 0x2715289992217d0c, 0x06b16e218406fce8, 0x000000687b71c7e5}` has q5 = 0xffffffffb5b8d3b0. The new test `field: amd64 square when the last reduction round carries out ...` checks the asm square against the wide-integer reference (res*R = x^2 mod p) and the portable square. The mutant is a comptime asm string, so it cannot sit behind a runtime switch: the line was removed in a scratch copy, one ReleaseSafe build of `test-p384` re-run: the new test fails (as do the `Kind.n` square tests, which the stale rdi breaks for any input). A re-run of a mutant already counted: 105/116, 10 eq becomes 106/116, 10 eq, 0 open. No production line changed.
 - **Source re-pin 2026-12-04 (no run):** since the 2026-11-25 mutation run the only change under `src/` is test code: the new probe file `stackprobe2_test.zig` (the `io` key generators on a deterministic `std.Io` double) and its import in `root.zig`'s test block. No production line changed, so no mutant was run; the counts and their date are unchanged, the src hash moved.
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Performance
 

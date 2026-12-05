@@ -114,12 +114,7 @@ const client = @import("client.zig");
 /// Dynamic in reality — see the file header.
 const fam: u16 = 41;
 
-fn hex(comptime s: []const u8) [s.len / 2]u8 {
-    @setEvalBranchQuota(20 * s.len + 1000);
-    var out: [s.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, s) catch unreachable;
-    return out;
-}
+const hex = @import("testkit").hex.literal;
 
 /// Compare a request this module built against bytes captured from `iw`,
 /// ignoring only `nlmsg_pid` (a runtime port id — see the file header).

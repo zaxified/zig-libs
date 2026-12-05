@@ -3856,14 +3856,7 @@ const testing = std.testing;
 var test_sk_out: SecretKey = undefined;
 var test_kp_out: KeyPair = undefined;
 
-fn hexLit(comptime hex: []const u8) [hex.len / 2]u8 {
-    comptime {
-        @setEvalBranchQuota(100_000);
-        var out: [hex.len / 2]u8 = undefined;
-        _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
-        return out;
-    }
-}
+const hexLit = @import("testkit").hex.literal;
 
 // 2048-bit OpenSSL KAT key + signatures (see provenance note above).
 const kat2048 = struct {

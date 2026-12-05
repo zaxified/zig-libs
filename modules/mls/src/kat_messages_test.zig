@@ -46,11 +46,7 @@ const messages_json = @embedFile("data/messages.json");
 const testing = std.testing;
 const S = suite.default;
 
-fn hexDecode(allocator: std.mem.Allocator, hex: []const u8) ![]u8 {
-    const out = try allocator.alloc(u8, hex.len / 2);
-    _ = try std.fmt.hexToBytes(out, hex);
-    return out;
-}
+const hexDecode = @import("testkit").hex.alloc;
 
 /// Compares a re-encoding against the vector's own bytes, naming the stage
 /// and entry on divergence — and, when the lengths differ, saying by how

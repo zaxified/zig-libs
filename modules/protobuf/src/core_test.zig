@@ -60,11 +60,7 @@ pub const C = struct {
     };
 };
 
-fn unhex(a: std.mem.Allocator, h: []const u8) ![]u8 {
-    const out = try a.alloc(u8, h.len / 2);
-    _ = try std.fmt.hexToBytes(out, h);
-    return out;
-}
+const unhex = @import("testkit").hex.alloc;
 
 fn expectEncodes(a: std.mem.Allocator, value: anytype, want_hex: []const u8) !void {
     const want = try unhex(a, want_hex);

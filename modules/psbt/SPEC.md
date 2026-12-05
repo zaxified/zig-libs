@@ -6,7 +6,7 @@
 
 **Scope:** core — Bitcoin Core `psbt.h`/`rpc_psbt` (BIP174/370/371) + rust-bitcoin `psbt` (surveyed 2026-09-30, S3 2026-11-13); gaps: no Signer, script-path finalize only for `<key> CHECKSIG` / `multi_a` leaves
 
-**Audit:** review 2026-09-10 · mutation 2026-11-25 (215/229, 12 eq) · src 2d68cb1d418927e4
+**Audit:** review 2026-09-10 · mutation 2026-12-05 (215/229, 12 eq) · src da26d6f617d286c4
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, PSBT_FUZZ) · ct n/a — public partial transactions (keyword review, 2026-10-07)
 
@@ -231,6 +231,7 @@ Run with `scripts/modtest psbt` (`zig build test-psbt`).
 - **Delta mutation 2026-11-25** (`combine`'s TX_MODIFIABLE merge): 10 mutants, 9 killed, 1 equivalent (the `~bit2`
   mask: bit 2 of `x & y` is already inside `(x | y) & 4`), 0 open. New test: only the empty-key TX_MODIFIABLE record is
   rewritten, on version 2 only (the keytype, keydata and version gates had survived).
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Threat model / out of scope
 

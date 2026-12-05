@@ -23,11 +23,7 @@ const kat_q = hexLit("c9c4dbb594569066caaaadbf5be98990357e0ea3d3619601b2155bac8e
 const kat_n = hexLit("a2056f805f21fbf8815681fc5f7bb07bb8c7cba3be6e10ef3c3905981d666aa60adde3a7ebd258efae4e0d120e109c42cde35c6c322287135644e25eb79640aa91bc69a63b96fc3a72d85641cf567f4d4775c70c11d3c319989e764bc94c68002eb159d8fb05b73cafe489fb33b99e8f58ada35d59577e657f5097bb0e7a3f53e74b3592dbb31772092b96ab5aac70cef3b2afb54d1a35da41e895222c898f0306f9cd9ecb5b4e3bee111dcd5bfc44b976e7620b0e01b3072d0d3f5e995dcf20aa78d6633ef658bc1468f311ac4e6e005b2cf37d18f82cdc661f7d8cbd93709a4c122dd732bd243632b4a9d51da2f1d3c677a54d0f36c8f8458165d2fefe9203");
 const kat_e = [_]u8{ 0x01, 0x00, 0x01 };
 
-fn hexLit(comptime hex: []const u8) [hex.len / 2]u8 {
-    var b: [hex.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&b, hex) catch unreachable;
-    return b;
-}
+const hexLit = @import("testkit").hex.literal;
 
 var sk: rsa.SecretKey = undefined;
 var p_le: [128]u8 = undefined;

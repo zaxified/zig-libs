@@ -56,11 +56,7 @@ const testing = std.testing;
 const vector_group_size: usize = 2;
 const vector_sender_leaf: u32 = 1;
 
-fn hexDecode(allocator: std.mem.Allocator, hex: []const u8) ![]u8 {
-    const out = try allocator.alloc(u8, hex.len / 2);
-    _ = try std.fmt.hexToBytes(out, hex);
-    return out;
-}
+const hexDecode = @import("testkit").hex.alloc;
 
 fn hexSecret(comptime S: type, hex: []const u8) ![S.Nh]u8 {
     var out: [S.Nh]u8 = undefined;

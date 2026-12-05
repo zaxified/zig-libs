@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenSSL 4.0 RSA and Go `crypto/rsa` + the `crypto/x509` RSA key codecs: PKCS#1 v1.5 and PSS sign/verify (run-time hash, prehashed digests, PSS salt recovery, decoupled MGF1), OAEP, key generation, PKCS#1/PKCS#8/SPKI/PEM read and write including encrypted PKCS#8 (PBES2/PBKDF2/AES-CBC), OpenSSH private keys, moduli up to 8192 bits (surveyed 2026-09-30 and 2026-10-14, gaps closed 2026-10-14); RSAES-PKCS1-v1_5, multi-prime keys, scrypt/PBES1/legacy-PEM encryption and > 8192-bit moduli are out (see "What is deliberately not done")
 
-**Audit:** review 2026-11-13 · mutation 2026-12-04 (268/321, 53 eq) · src e2c8c82662474b84
+**Audit:** review 2026-11-13 · mutation 2026-12-05 (268/321, 53 eq) · src 5da392a767eb1fc6
 
 **Hardening:** fuzz 2026-10-09 (8 x 25,000 seeds per harness clean, RSA_FUZZ) · ct 2026-11-17 (ctgrind; private-key PEM rows `pemenc` 0 / `pemdec` 2 added) · panic 2026-10-30 (sweep + blind review: e ≥ 2^32 private keys rejected (were catch unreachable on every private op), nested-SPKI recursion removed, short modulus_len primitives → error, PSS/byteLen/modinverse asserts → errors; delta audit 19/20 + 1 eq)
 
@@ -295,6 +295,7 @@ PublicKey.fromBytes does" covers both the default and the escape floor.
 - **Delta mutation 2026-11-25:** 49 mutants over the changes since 2026-11-19 (factor checks in `fromPrimes`, `generatePrime`'s sieve and e-coprimality pre-checks, the 2026-11-26 dead-stack burns); 35 killed, 14 equivalent: defence-in-depth factor checks that `montint`'s modulus constructor repeats with the same error, and cost-only candidate filters whose cases `fromPrimesWith`'s gcd(e, λ(n)) = 1 refuses before a key is returned. Every new stack burn is killed by the ReleaseFast stack probe. Four new tests.
 - **Delta mutation 2026-11-27 (after the 2026-11-27 dead-stack fix):** 23 mutants over `opensshDecryptSection`'s new self-burn and the functions it touched; 20 killed, 3 equivalent (two wipes redundant under the following burn, one slack). A new `fromOpenSSH` stack probe in `src/stackprobe4_test.zig` kills the skip-the-wipe mutant.
 - **Delta audit 2026-12-04 (the move onto `montint.prime` and `asn1ber`):** 14 mutants over `der_writer.Builder.tlv` (the header now `asn1ber.HeaderBytes`: tag, length, allocation size, both copies), `generatePrime`'s call into `montint.prime.generate` (public-exponent filter, Miller-Rabin rounds), the `topBitsMatch` guard at its call site in `generateValue`, and the `bitLenBe`/`limbsToBe` sites in `fromPrimesImpl` and `factorIsPrime`. 14 killed (one by `HANG`: zero Miller-Rabin rounds), 0 equivalent, 0 open. The first run left the closeness guard at the call site alive (a random q never shares 100 bits with p, and a dropped guard only restarts the search on `p == q`); a test with a replaying random source (`ReplayRng`: q's first search redraws p) pins that p is kept. The moved functions themselves are covered by `montint`'s whole-module run of `prime.zig` the same day; the golden-prime test from earlier today pins what a seed produces. `ctgrind` counts unchanged; the eight `rsa` rows' source digests re-pinned.
+- **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Performance
 

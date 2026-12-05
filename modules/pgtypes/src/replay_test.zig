@@ -78,11 +78,7 @@ fn emptyVector(v: pgtypes.Value) bool {
     };
 }
 
-fn unhex(a: std.mem.Allocator, h: []const u8) ![]u8 {
-    const out = try a.alloc(u8, h.len / 2);
-    _ = try std.fmt.hexToBytes(out, h);
-    return out;
-}
+const unhex = @import("testkit").hex.alloc;
 
 fn textOf(a: std.mem.Allocator, v: pgtypes.Value) ![]const u8 {
     var w: std.Io.Writer.Allocating = .init(a);

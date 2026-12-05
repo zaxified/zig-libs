@@ -2435,11 +2435,7 @@ fn expectRoundTrip5(buf: []u8, p: Packet) !Packet {
     return dec.packet;
 }
 
-fn hex(comptime h: []const u8) [h.len / 2]u8 {
-    var out: [h.len / 2]u8 = undefined;
-    _ = std.fmt.hexToBytes(&out, h) catch unreachable;
-    return out;
-}
+const hex = @import("testkit").hex.literal;
 
 test "v5 CONNECT: the variable header is byte-for-byte the spec's own example (Figure 3-6)" {
     // 5.0 §3.1.2.12: protocol name, level 5, flags 0xCE (user name, password,

@@ -39,11 +39,7 @@ const testing = std.testing;
 /// real check rather than an eviction test.
 const window_capacity = 32;
 
-fn hexDecode(allocator: std.mem.Allocator, hex: []const u8) ![]u8 {
-    const out = try allocator.alloc(u8, hex.len / 2);
-    _ = try std.fmt.hexToBytes(out, hex);
-    return out;
-}
+const hexDecode = @import("testkit").hex.alloc;
 
 fn hexSecret(comptime S: type, hex: []const u8) ![S.Nh]u8 {
     var out: [S.Nh]u8 = undefined;

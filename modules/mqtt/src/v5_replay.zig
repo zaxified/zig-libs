@@ -28,11 +28,7 @@ const broker_mod = @import("broker.zig");
 
 const transcript = @embedFile("testdata/v5_transcript.txt");
 
-fn unhex(gpa: std.mem.Allocator, h: []const u8) ![]u8 {
-    const out = try gpa.alloc(u8, h.len / 2);
-    _ = try std.fmt.hexToBytes(out, h);
-    return out;
-}
+const unhex = @import("testkit").hex.alloc;
 
 /// The packets of one direction of one recorded connection.
 fn packets(gpa: std.mem.Allocator, bytes: []const u8) ![]packet.Packet {
