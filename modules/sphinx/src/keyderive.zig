@@ -5,7 +5,7 @@
 //! from. Both are plain `std.crypto` — no elliptic-curve math here at all.
 //!
 //! - `generateKey`: BOLT#4 "Key Generation" — `HMAC-SHA256(key_type_label,
-//!   shared_secret)`. Five key types are named by the spec: `rho` (streams
+//!   shared_secret)`. Seven key types are named by the spec: `rho` (streams
 //!   the obfuscating keystream), `mu` (the packet-integrity HMAC key), `um`
 //!   (the error-message HMAC key — return-path only, used by `failure.zig`),
 //!   `ammag` (the return-path obfuscation stream, "Returning Errors"), `ammagext` (the same for
@@ -26,7 +26,7 @@ const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const ChaCha20IETF = std.crypto.stream.chacha.ChaCha20IETF;
 const burn = @import("burn.zig");
 
-/// BOLT#4 "Key Generation"'s four named key types, with their exact
+/// BOLT#4 "Key Generation"'s named key types, with their exact
 /// (unterminated) ASCII HMAC-key labels.
 pub const KeyType = enum {
     rho,
