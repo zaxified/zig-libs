@@ -127,90 +127,164 @@ fn finish(r: DD, x: f64) f64 {
 /// atan(x), correctly rounded except for a ~1e-30 sliver around the rounding boundaries.
 ///
 /// Ziv's strategy: `atanFast` answers `atan |x|` as an unevaluated sum `h + l`
-/// whose relative error is provably below 2^-64 (bound used: 2^-62); when every
+/// whose relative error is below 2^-64.9 (bound used: 2^-64); when every
 /// value within that bound of `h + l` rounds to the same double, that double is
-/// the correctly rounded atan and is returned. Otherwise (about 1 call in 500) the
+/// the correctly rounded atan and is returned. Otherwise (about 1 call in 1400) the
 /// double-double evaluation `atanPos` decides, so the answer is the same double
 /// the double-double path alone gives, wherever that one is correctly rounded.
-pub fn atan(x: f64) f64 {
-    if (std.math.isNan(x) or x == 0.0) return x;
+/// Inline: the fast path is short, and a call would make the caller spill every
+/// live floating-point register (the Hilbert recursion keeps its state in them).
+pub inline fn atan(x: f64) f64 {
     const ax = @abs(x);
-    if (ax < 7.450580596923828e-9) return x; // 2^-27: atan x rounds to x
-    if (std.math.isInf(ax)) return std.math.copysign(half_pi.hi, x);
+    // One test sends NaN, zero, |x| < 2^-27 (atan x rounds to x) and |x| > 2^54
+    // (atan x rounds to pi/2) to the rare cases.
+    if (!(ax >= 7.450580596923828e-9 and ax <= 0x1p54)) return atanRare(x);
     const f = atanFast(ax);
     if (fastRounds(f)) |r| return std.math.copysign(r, x);
-    return finish(atanPos(.{ .hi = ax, .lo = 0.0 }), x);
+    return atanSlow(x);
+}
+
+fn atanSlow(x: f64) f64 {
+    @branchHint(.unlikely);
+    return finish(atanPos(.{ .hi = @abs(x), .lo = 0.0 }), x);
+}
+
+fn atanRare(x: f64) f64 {
+    @branchHint(.unlikely);
+    const ax = @abs(x);
+    if (std.math.isNan(x) or ax < 7.450580596923828e-9) return x;
+    // |x| > 2^54: pi/2 - atan(1/|x|) lies within pi/2's low part (2^-53.9) minus
+    // at most 2^-54 of pi/2's double, i.e. inside its half ULP (2^-53).
+    return std.math.copysign(half_pi.hi, x);
 }
 
 // ── atan fast path ──────────────────────────────────────────────────────────
 //
-// For 0 <= y <= 1 pick c = i/64 (i = round(64 y)) and use
-//     atan y = atan c + atan t,   t = (y - c) / (1 + y c),   |t| <= 1/128,
-// with atan c from a 65-entry double-double table and atan t from its Taylor
-// series to t^9 (truncation t^11/11 <= 2^-73.5 |t|). y - c is exact (Sterbenz:
-// c/2 <= y <= 2c for i >= 1), t is a double-double (one division plus a
-// correction), the series' correction term t^3 Q(t^2) <= 2^-15.6 |t| is computed
-// in double (relative error a few 2^-53, i.e. <= 2^-66 |t| absolute; the 1/3
-// coefficient's own rounding adds 2^-69.6 |t|). Since |atan y| >= 0.78 |t| when
-// i >= 1 (and atan y ~ t when i = 0), the sum is within 2^-64 of atan y,
-// relative. For y > 1, atan y = pi/2 - atan(1/y) with 1/y as a double-double;
-// the subtraction cannot cancel (atan(1/y) <= pi/4). The bound `fast_err` is
-// 2^-62, four times the analysis; the test "atan fast path" checks the measured
-// distance to the double-double value against 2^-64 over a large sample.
+// For 0 <= y <= 1 pick the node c = i/128 (i = round(128 y)) and evaluate the
+// Taylor polynomial of atan around c in h = y - c, |h| <= 1/256:
+//     atan y = a0 + a1 h + h^2 (a2 + a3 h + ... + a8 h^6) + R,
+// with a0 = atan c and a1 = 1/(1+c^2) as double-doubles and a2..a8 as doubles
+// from a 129-entry table; a_k = (-1)^(k-1) Im((c+i)^k / (1+c^2)^k) / k, so
+// |a_k| <= 1/k. No division: h is exact (Sterbenz, c/2 <= y <= 2c for i >= 1;
+// h = y at i = 0, where the table holds atan's own series), and a1h * h is split
+// exactly by an fma. Error, relative to atan y (worst at node 1, c = 1/128,
+// y >= 1/256, atan y >= 0.0039):
+//   - R <= |h|^9 / 9: (1/256)^9 / 9 / 0.0039 < 2^-67.1;
+//   - the h^2 part, evaluated in double (Estrin: three fma levels, the product
+//     by h^2, and the coefficients' own rounding: at most 5 roundings of 2^-53
+//     each, relative to sum |a_k h^k| <= (1/128 + 1/768) 2^-16): < 2^-65.4;
+//   - the final additions into `l` (|l| <= 2^-14.8 of the value): < 2^-67.8;
+//   - the tables' double-double parts (~2^-104) and a1l * h: negligible.
+// Total below 2^-64.9; the bound `fast_err` used for rounding is 2^-64 (the test
+// "atan fast path" checks the measured distance to the double-double value
+// against 2^-65 over a large sample; 2^-66.0 was the worst of 2e7 arguments).
+// For y > 1, atan y = pi/2 - atan(1/y) with 1/y = yh + yl (yl from an fma), the
+// table's second base pi/2 - atan c, and yl entering through atan's derivative
+// a1 + 2 a2 h (the next term, 3 a3 h^2 yl, is below 2^-69 of pi/4); every error
+// above is then relative to atan(1/y) <= pi/4 <= atan y, so the bound holds.
 
-const fast_err: f64 = 0x1p-62;
+const fast_err: f64 = 0x1p-64;
 
-const atan_tbl: [65]DD = blk: {
-    @setEvalBranchQuota(10_000_000);
-    var t: [65]DD = undefined;
-    t[0] = .{ .hi = 0.0, .lo = 0.0 };
-    for (1..65) |i| t[i] = atanUnit(.{ .hi = @as(f64, @floatFromInt(i)) / 64.0, .lo = 0.0 });
+/// One node of the fast path: atan c and pi/2 - atan c as double-doubles, the
+/// derivative 1/(1+c^2) as a double-double, the Taylor coefficients a2..a8.
+const Node = extern struct {
+    a0h: f64,
+    a0l: f64,
+    bh: f64,
+    bl: f64,
+    a1h: f64,
+    a1l: f64,
+    c: [7]f64,
+    _pad: [3]f64 = .{ 0.0, 0.0, 0.0 },
+};
+
+const n_nodes = 128;
+
+fn splitF128(q: f128) DD {
+    const hi: f64 = @floatCast(q);
+    const lo: f64 = @floatCast(q - @as(f128, hi));
+    return .{ .hi = hi, .lo = lo };
+}
+
+const atan_nodes: [n_nodes + 1]Node align(64) = blk: {
+    @setEvalBranchQuota(40_000_000);
+    var t: [n_nodes + 1]Node = undefined;
+    for (0..n_nodes + 1) |i| {
+        const c: f128 = @as(f128, @floatFromInt(i)) / n_nodes;
+        const a0: DD = if (i == 0) .{ .hi = 0.0, .lo = 0.0 } else atanUnit(.{ .hi = @floatCast(c), .lo = 0.0 });
+        const b = sub(half_pi, a0);
+        const den: f128 = 1.0 + c * c;
+        const a1 = splitF128(1.0 / den);
+        // w = (c + i) / (1 + c^2); a_k = (-1)^(k-1) Im(w^k) / k
+        const wr: f128 = c / den;
+        const wi: f128 = 1.0 / den;
+        var pr: f128 = wr;
+        var pim: f128 = wi;
+        var cs: [7]f64 = undefined;
+        for (2..9) |k| {
+            const nr = pr * wr - pim * wi;
+            const ni = pr * wi + pim * wr;
+            pr = nr;
+            pim = ni;
+            const sgn: f128 = if (k % 2 == 0) -1.0 else 1.0;
+            cs[k - 2] = @floatCast(sgn * pim / @as(f128, @floatFromInt(k)));
+        }
+        t[i] = .{ .a0h = a0.hi, .a0l = a0.lo, .bh = b.hi, .bl = b.lo, .a1h = a1.hi, .a1l = a1.lo, .c = cs };
+    }
     break :blk t;
 };
 
 const Fast = struct { h: f64, l: f64 };
 
-/// atan of a double-double y = yh + yl in [0, 1] (yl tiny), as atan c + atan t.
-inline fn atanFastUnit(yh: f64, yl: f64) Fast {
-    const i: usize = @intFromFloat(@round(yh * 64.0));
-    const c: f64 = @as(f64, @floatFromInt(i)) * (1.0 / 64.0);
-    // numerator (y - c) as a double-double
-    const num = twoSum(yh - c, yl);
-    // denominator 1 + y c as a double-double
-    const p = yh * c;
-    const pe = @mulAdd(f64, yh, c, -p) + yl * c;
-    const d = quickTwoSum(1.0, p);
-    const dl = d.lo + pe;
-    // t = num / d
-    const th = num.hi / d.hi;
-    const r = @mulAdd(f64, -th, d.hi, num.hi) + num.lo - th * dl;
-    const tl = r / d.hi;
-    // atan t = t - t^3 (1/3 - z/5 + z^2/7 - z^3/9), z = t^2
-    const z = th * th;
-    const q = @mulAdd(f64, @mulAdd(f64, @mulAdd(f64, -1.0 / 9.0, z, 1.0 / 7.0), z, -1.0 / 5.0), z, 1.0 / 3.0);
-    const cubic = th * z * q;
-    const a = atan_tbl[i];
-    const s = twoSum(a.hi, th);
-    const l = s.lo + (a.lo + (tl - cubic));
-    return .{ .h = s.hi, .l = l };
+/// atan of y = yh + yl in [0, 1] (|yl| <= ulp(yh)/2; 0 unless `inverted`), or with
+/// `inverted` pi/2 - that, as an unevaluated sum.
+inline fn atanFastUnit(comptime inverted: bool, yh: f64, yl: f64) Fast {
+    const magic: f64 = 0x1.8p52;
+    // round(128 yh) in the low bits of k, ties to even (either neighbour keeps |h| <= 1/256)
+    const k = @mulAdd(f64, yh, n_nodes, magic);
+    const i: usize = @intCast(@as(u64, @bitCast(k)) & 0xff);
+    const h = @mulAdd(f64, k - magic, -1.0 / @as(f64, n_nodes), yh); // exact
+    const e = &atan_nodes[i];
+    const p = e.a1h * h;
+    const pe = @mulAdd(f64, e.a1h, h, -p);
+    // h^2 (a2 + a3 h + ... + a8 h^6), Estrin
+    const h2 = h * h;
+    const h4 = h2 * h2;
+    const l0 = @mulAdd(f64, e.c[1], h, e.c[0]);
+    const l1 = @mulAdd(f64, e.c[3], h, e.c[2]);
+    const l2 = @mulAdd(f64, e.c[5], h, e.c[4]);
+    const m0 = @mulAdd(f64, l1, h2, l0);
+    const m1 = @mulAdd(f64, e.c[6], h2, l2);
+    const tail = h2 * @mulAdd(f64, m1, h4, m0);
+    var small = pe + e.a1l * h;
+    if (inverted) small += yl * @mulAdd(f64, e.c[0] * 2.0, h, e.a1h);
+    if (inverted) {
+        const s = quickTwoSum(e.bh, -p); // |bh| >= pi/4 > |p|
+        return .{ .h = s.hi, .l = ((e.bl + s.lo) - small) - tail };
+    } else {
+        const s = quickTwoSum(e.a0h, p); // |a0h| >= |p| (atan c >= 0.78 c >= 1.5 |h| for i >= 1; a0 = 0 at i = 0)
+        return .{ .h = s.hi, .l = ((e.a0l + s.lo) + small) + tail };
+    }
 }
 
-/// atan of a finite ax >= 2^-27 as an unevaluated sum within 2^-64 (relative).
-fn atanFast(ax: f64) Fast {
-    if (ax <= 1.0) return atanFastUnit(ax, 0.0);
+/// atan of a finite ax in [2^-27, 2^54] as an unevaluated sum within 2^-64.9 (relative).
+inline fn atanFast(ax: f64) Fast {
+    if (ax <= 1.0) return atanFastUnit(false, ax, 0.0);
     const yh = 1.0 / ax;
-    const yl = @mulAdd(f64, -yh, ax, 1.0) / ax;
-    const u = atanFastUnit(yh, yl);
-    const s = twoSum(half_pi.hi, -u.h);
-    return .{ .h = s.hi, .l = s.lo + (half_pi.lo - u.l) };
+    const yl = @mulAdd(f64, -yh, ax, 1.0) * yh;
+    return atanFastUnit(true, yh, yl);
 }
 
 /// The correctly rounded double of `f`, or null when the error bound straddles a
-/// rounding boundary.
+/// rounding boundary. Rounding is monotone, so when both ends of
+/// [h + l - e, h + l + e] round to the same double, so does every value inside;
+/// the two inner sums' own rounding (|l| <= 2^-13 |h|, so 2^-66 |h|) is far below
+/// the margin e - 2^-64.9 |h|.
 inline fn fastRounds(f: Fast) ?f64 {
-    const n = quickTwoSum(f.h, f.l);
-    const e = @abs(n.hi) * fast_err;
-    if (n.hi + (n.lo + e) == n.hi and n.hi + (n.lo - e) == n.hi) return n.hi;
+    const e = @abs(f.h) * fast_err;
+    const up = f.h + (f.l + e);
+    const dn = f.h + (f.l - e);
+    if (up == dn) return up;
     return null;
 }
 
@@ -388,18 +462,18 @@ fn atanDD(x: f64) f64 {
     return finish(atanPos(.{ .hi = ax, .lo = 0.0 }), x);
 }
 
-/// Checks one argument: the fast sum is within 2^-64 of the double-double value
-/// (a quarter of the bound the rounding test assumes), and `atan` is bitwise the
+/// Checks one argument: the fast sum is within 2^-65 of the double-double value
+/// (half the bound the rounding test assumes), and `atan` is bitwise the
 /// double-double answer. Returns whether the fast path decided.
 fn checkFast(x: f64) !bool {
     const want = atanDD(x);
     try testing.expectEqual(@as(u64, @bitCast(want)), @as(u64, @bitCast(atan(x))));
     const ax = @abs(x);
-    if (!(ax >= 7.450580596923828e-9) or std.math.isInf(ax)) return true;
+    if (!(ax >= 7.450580596923828e-9 and ax <= 0x1p54)) return true;
     const f = atanFast(ax);
     const dd = atanPos(.{ .hi = ax, .lo = 0.0 });
     const dist = @abs((f.h - dd.hi) + (f.l - dd.lo));
-    if (!(dist <= 0x1p-64 * dd.hi)) {
+    if (!(dist <= 0x1p-65 * dd.hi)) {
         std.debug.print("atan fast path off: x={e} dist/val={e}\n", .{ x, dist / dd.hi });
         return error.TestUnexpectedResult;
     }
@@ -408,10 +482,13 @@ fn checkFast(x: f64) !bool {
 
 test "atan fast path: table, error bound and bitwise agreement with the double-double path" {
     // the comptime table is the runtime double-double value
-    for (1..65) |i| {
-        const want = atanUnit(.{ .hi = @as(f64, @floatFromInt(i)) / 64.0, .lo = 0.0 });
-        try testing.expectEqual(want.hi, atan_tbl[i].hi);
-        try testing.expectEqual(want.lo, atan_tbl[i].lo);
+    for (1..n_nodes + 1) |i| {
+        const want = atanUnit(.{ .hi = @as(f64, @floatFromInt(i)) / n_nodes, .lo = 0.0 });
+        try testing.expectEqual(want.hi, atan_nodes[i].a0h);
+        try testing.expectEqual(want.lo, atan_nodes[i].a0l);
+        const b = sub(half_pi, want);
+        try testing.expectEqual(b.hi, atan_nodes[i].bh);
+        try testing.expectEqual(b.lo, atan_nodes[i].bl);
     }
     var prng = std.Random.DefaultPrng.init(0x5eed_a7a);
     const r = prng.random();
@@ -426,13 +503,13 @@ test "atan fast path: table, error bound and bitwise agreement with the double-d
         // and a uniform draw in (-4, 4), where the indicators' ratios mostly land
         _ = try checkFast((r.float(f64) - 0.5) * 8.0);
     }
-    // the fast path decides all but a few in a thousand
+    // the fast path decides all but about one in a thousand
     try testing.expect(decided > n - n / 100);
     // hard cases: the table nodes, their reciprocals and neighbours, the branch
-    // edges (1/128, 1, 2^-27), the extremes
-    for (0..65) |i| {
-        const c = @as(f64, @floatFromInt(i)) / 64.0;
-        for ([_]f64{ c, c + 1.0 / 128.0, c - 1.0 / 128.0 }) |b| {
+    // edges (1/256, 1, 2^-27, 2^54), the extremes
+    for (0..n_nodes + 1) |i| {
+        const c = @as(f64, @floatFromInt(i)) / n_nodes;
+        for ([_]f64{ c, c + 0.5 / @as(f64, n_nodes), c - 0.5 / @as(f64, n_nodes) }) |b| {
             if (!(b > 0.0)) continue;
             var v = b;
             for (0..4) |_| v = std.math.nextAfter(f64, v, 0.0);
@@ -444,31 +521,31 @@ test "atan fast path: table, error bound and bitwise agreement with the double-d
             }
         }
     }
-    for ([_]f64{ 7.450580596923828e-9, 7.450580596923829e-9, 1e-8, 0.5, 1.0, 2.0, 1e15, 0x1p53, 1e300, std.math.floatMax(f64), std.math.floatMin(f64), 3.0, 0.1, 1.0 / 3.0 }) |v| {
+    for ([_]f64{ 7.450580596923828e-9, 7.450580596923829e-9, 1e-8, 0.5, 1.0, 2.0, 1e15, 0x1p53, 0x1p54, 0x1.0000000000001p54, 0x1.fffffffffffffp53, 1e300, std.math.inf(f64), std.math.nan(f64), 0.0, std.math.floatMax(f64), std.math.floatMin(f64), 3.0, 0.1, 1.0 / 3.0 }) |v| {
         _ = try checkFast(v);
         _ = try checkFast(-v);
     }
 }
 
 test "atan fast path: Ziv's test declines every argument whose value lies near a rounding boundary" {
-    // The fast sum is within 2^-64 of atan (relative); when the double-double value lies within 2^-63 of the
-    // midpoint between two doubles, the sum may be on either side of it, so `fastRounds` must decline.
-    // About 1 argument in 1000 is that close; the sample holds about two hundred of them.
+    // The fast sum is within 2^-65 of atan (relative, as measured by "atan fast path"); when the double-double
+    // value lies within 2^-65 of the midpoint between two doubles, the sum lies within 2^-64 (`fast_err`) of it,
+    // so `fastRounds` must decline. About 1 argument in 3000 is that close; the sample holds about 140 of them.
     var prng = std.Random.DefaultPrng.init(0x21_7a_11);
     const r = prng.random();
     var close: usize = 0;
-    for (0..150_000) |_| {
+    for (0..400_000) |_| {
         const ax = std.math.exp2(r.float(f64) * 40.0 - 20.0);
         const dd = atanPos(.{ .hi = ax, .lo = 0.0 });
         const v = dd.hi + dd.lo;
         const half_ulp = (std.math.nextAfter(f64, v, std.math.inf(f64)) - v) * 0.5;
         const off = @abs((dd.hi - v) + dd.lo); // distance of the exact value from the double it rounds to
-        if (@abs(half_ulp - off) < 0x1p-63 * v) {
+        if (@abs(half_ulp - off) < 0x1p-65 * v) {
             close += 1;
             try testing.expect(fastRounds(atanFast(ax)) == null);
         }
     }
-    try testing.expect(close >= 50);
+    try testing.expect(close >= 60);
 }
 
 test "sinh, cosh, tanh: values and special cases" {
