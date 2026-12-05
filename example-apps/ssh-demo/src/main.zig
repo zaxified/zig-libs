@@ -657,6 +657,7 @@ const ServerState = struct {
             .wrong_answers => "the keyboard-interactive answers were refused",
             .source_address_denied => "the granted permissions carry a source-address option this peer's address does not match",
             .unauthorized_host => "the hostbased check refused the client host, its key or its user",
+            .gssapi_refused => "gssapi-with-mic was refused (this example enables no GSSAPI acceptor)",
         };
         std.debug.print("Failed authentication from {s}: {t} — {s}\n", .{ peer, why, detail });
     }
