@@ -258,3 +258,17 @@ pub const ExtendedRequest = struct {
     value: ?[]const u8 = null,
     controls: []const Control = &.{},
 };
+
+/// BindRequest with `authentication sasl [3]` (RFC 4511 §4.2, RFC 4513 §5.2).
+pub const SaslBindRequest = struct {
+    /// The bind DN; empty for most mechanisms (the identity comes from the
+    /// mechanism's own exchange).
+    name: []const u8 = "",
+    /// The SASL mechanism name, e.g. `EXTERNAL`.
+    mechanism: []const u8,
+    /// The client's credentials of this step; null leaves the field out (the
+    /// first message of a mechanism the server starts), empty sends an empty
+    /// OCTET STRING (EXTERNAL without an authorization identity).
+    credentials: ?[]const u8 = null,
+    controls: []const Control = &.{},
+};

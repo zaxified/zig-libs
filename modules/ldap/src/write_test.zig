@@ -276,3 +276,62 @@ test "StartTLS: a refusal is a value, bytes after a success are refused" {
     h2.start();
     try testing.expectError(error.ProtocolViolation, h2.c.startTls(testing.allocator));
 }
+
+const ext_mech = "45 58 54 45 52 4e 41 4c"; // EXTERNAL
+
+test "SASL bind: request bytes (RFC 4511 §4.2 sasl [3])" {
+    // sasl [3] { "EXTERNAL", "" }: inner 10 + 2 = 12 (0c) -> a3 0c; body 3 + 2 + 14 = 19 (13); message 24 (18)
+    try expectWire(wire.writeBindSaslRequest, ldap.SaslBindRequest{ .mechanism = "EXTERNAL", .credentials = "" }, "30 18 02 01 01 60 13 02 01 03 04 00 a3 0c 04 08 " ++ ext_mech ++ " 04 00");
+    // credentials omitted: inner 10 (0a); body 17 (11); message 22 (16)
+    try expectWire(wire.writeBindSaslRequest, ldap.SaslBindRequest{ .mechanism = "EXTERNAL" }, "30 16 02 01 01 60 11 02 01 03 04 00 a3 0a 04 08 " ++ ext_mech);
+    // with a bind DN "cn=a" and credentials "xyz": inner 10 + 5 = 15 (0f) -> 17; body 3 + 6 + 17 = 26 (1a); message 31 (1f)
+    try expectWire(wire.writeBindSaslRequest, ldap.SaslBindRequest{ .name = "cn=a", .mechanism = "EXTERNAL", .credentials = "xyz" }, "30 1f 02 01 01 60 1a 02 01 03 " ++ dn_a ++ " a3 0f 04 08 " ++ ext_mech ++ " 04 03 78 79 7a");
+}
+
+test "SASL bind: a two-step exchange with serverSaslCreds" {
+    // step 1 answer: saslBindInProgress (14), serverSaslCreds [7] "abc": body 7 + 5 = 12 (0c); message 17 (11)
+    // step 2 (id 2) answer: success without creds
+    const step1 = "30 11 02 01 01 61 0c 0a 01 0e 04 00 04 00 87 03 61 62 63";
+    const step2 = "30 0c 02 01 02 61 07 0a 01 00 04 00 04 00";
+    var rd = std.Io.Reader.fixed(hx(step1 ++ " " ++ step2));
+    var out: [128]u8 = undefined;
+    var wr = std.Io.Writer.fixed(&out);
+    var c = ldap.Client.init(&rd, &wr);
+    var a = try c.bindSasl(testing.allocator, .{ .mechanism = "EXTERNAL" });
+    defer a.deinit(testing.allocator);
+    try testing.expectEqual(ldap.ResultCode.sasl_bind_in_progress, a.result.code);
+    try testing.expectEqualStrings("abc", a.server_creds.?);
+    var b = try c.bindSasl(testing.allocator, .{ .mechanism = "EXTERNAL", .credentials = "xyz" });
+    defer b.deinit(testing.allocator);
+    try testing.expect(b.result.isSuccess());
+    try testing.expect(b.server_creds == null);
+    // inner 10 + 5 = 15 (0f) -> 17; body 3 + 2 + 17 = 22 (16); message 27 (1b), id 2
+    try testing.expectEqualSlices(u8, hx("30 16 02 01 01 60 11 02 01 03 04 00 a3 0a 04 08 " ++ ext_mech ++
+        " 30 1b 02 01 02 60 16 02 01 03 04 00 a3 0f 04 08 " ++ ext_mech ++ " 04 03 78 79 7a"), wr.buffered());
+}
+
+test "SASL bind: EXTERNAL helper, refusal, malformed response, allocation failure" {
+    var h: Harness("30 18 02 01 01 60 13 02 01 03 04 00 a3 0c 04 08 " ++ ext_mech ++ " 04 00", "30 0f 02 01 01 61 0a 0a 01 31 04 00 04 03 62 61 64") = .{};
+    h.start();
+    const r = try h.c.bindExternal(testing.allocator, "");
+    try testing.expectEqual(ldap.ResultCode.invalid_credentials, r.code);
+    try testing.expectEqualStrings("bad", r.diagnostic);
+    try h.finish();
+    // serverSaslCreds followed by something else is a protocol violation by the next reader;
+    // here the BindResponse is read element by element: a wrong tag where [7] may stand is ignored,
+    // a truncated [7] is refused
+    try testing.expectError(error.ProtocolViolation, wire.decodeBindResponse(hx("0a 01 00 04 00 04 00 87 05 61")));
+    const p = try wire.decodeBindResponse(hx("0a 01 00 04 00 04 00"));
+    try testing.expect(p.server_creds == null);
+    const S = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var rd = std.Io.Reader.fixed(hx("30 11 02 01 01 61 0c 0a 01 0e 04 00 04 00 87 03 61 62 63"));
+            var out: [128]u8 = undefined;
+            var wr = std.Io.Writer.fixed(&out);
+            var c = ldap.Client.init(&rd, &wr);
+            var a = try c.bindSasl(gpa, .{ .mechanism = "EXTERNAL" });
+            a.deinit(gpa);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, S.run, .{});
+}

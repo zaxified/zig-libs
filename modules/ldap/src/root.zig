@@ -5,7 +5,9 @@
 //!
 //! Transport-agnostic: the caller connects (TCP, a unix socket, a pipe in a
 //! test), applies its own timeouts and hands over a `*std.Io.Reader` and a
-//! `*std.Io.Writer`. Controls and paged search are here; referral chasing is not.
+//! `*std.Io.Writer`. Controls, paged search, the write operations, extended
+//! operations (StartTLS as a transport hook, Password Modify, WhoAmI) and SASL
+//! binds are here; referral chasing is not. The TLS handshake is the caller's.
 //!
 //! One request is in flight at a time; a `Client` is not thread-safe. After an
 //! error (anything but a returned non-success `ResultCode`, which is a value)
@@ -55,6 +57,7 @@ pub const DeleteRequest = types.DeleteRequest;
 pub const ModifyDnRequest = types.ModifyDnRequest;
 pub const CompareRequest = types.CompareRequest;
 pub const ExtendedRequest = types.ExtendedRequest;
+pub const SaslBindRequest = types.SaslBindRequest;
 
 pub const FilterError = filter_mod.FilterError;
 pub const max_filter_depth = filter_mod.max_depth;
@@ -132,6 +135,22 @@ pub const ExtendedResponse = struct {
     }
 };
 
+/// What `Client.bindSasl` returns.
+pub const SaslBindResult = struct {
+    /// `success` ends the exchange; `sasl_bind_in_progress` asks for another
+    /// step; anything else is the server's refusal. Strings in the client's
+    /// buffers (as for `bindSimple`).
+    result: LdapResult,
+    /// `serverSaslCreds`: the server's challenge or final message, owned by
+    /// the caller's allocator (`deinit`).
+    server_creds: ?[]u8,
+
+    pub fn deinit(r: *SaslBindResult, gpa: std.mem.Allocator) void {
+        if (r.server_creds) |s| gpa.free(s);
+        r.* = undefined;
+    }
+};
+
 /// What `Client.passwordModify` returns (RFC 3062).
 pub const PasswordModifyResult = struct {
     response: ExtendedResponse,
@@ -201,6 +220,51 @@ pub const Client = struct {
         wire.writeBindRequest(c.writer, id, name, password) catch return error.ConnectionLost;
         c.writer.flush() catch return error.ConnectionLost;
         return c.awaitResult(gpa, id, wire.op.bind_response);
+    }
+
+    /// One step of a SASL bind (RFC 4513 §5.2, RFC 4422 §4). The mechanism's
+    /// messages are the caller's: a one-step mechanism (EXTERNAL, PLAIN) is
+    /// one call; a challenge-response one (SCRAM, DIGEST-MD5) is a loop that
+    /// calls again, with the same `mechanism` and the next `credentials`
+    /// computed from `server_creds`, while `result.code` is
+    /// `sasl_bind_in_progress`. The final answer's `server_creds` (SCRAM's
+    /// server signature) must be checked by the caller before it trusts the
+    /// server. Credentials of a password mechanism go in clear unless the
+    /// connection is protected (StartTLS / LDAPS).
+    pub fn bindSasl(c: *Client, gpa: std.mem.Allocator, req: SaslBindRequest) Error!SaslBindResult {
+        const id = try c.sendWrite(wire.writeBindSaslRequest, req);
+        while (true) {
+            const buf = try c.readMessage(gpa);
+            defer gpa.free(buf);
+            const msg = try wire.parseContent(buf);
+            if (msg.id == 0) {
+                try handleUnsolicited(msg);
+                continue;
+            }
+            if (msg.id != id) continue;
+            if (msg.op != wire.op.bind_response) return error.ProtocolViolation;
+            const parts = try wire.decodeBindResponse(msg.body);
+            const creds: ?[]u8 = if (parts.server_creds) |s| try gpa.dupe(u8, s) else null;
+            const res = parts.result;
+            const dn_n = @min(res.matched_dn.len, c.dn_buf.len);
+            const diag_n = @min(res.diagnostic.len, c.diag_buf.len);
+            @memcpy(c.dn_buf[0..dn_n], res.matched_dn[0..dn_n]);
+            @memcpy(c.diag_buf[0..diag_n], res.diagnostic[0..diag_n]);
+            return .{
+                .result = .{ .code = res.code, .matched_dn = c.dn_buf[0..dn_n], .diagnostic = c.diag_buf[0..diag_n] },
+                .server_creds = creds,
+            };
+        }
+    }
+
+    /// SASL EXTERNAL (RFC 4422 App. A, RFC 4513 §5.2): the identity comes
+    /// from the connection (a TLS client certificate); `authzid` is the
+    /// identity to act as, empty for none (an empty credentials string is
+    /// sent, as go-ldap does).
+    pub fn bindExternal(c: *Client, gpa: std.mem.Allocator, authzid: []const u8) Error!LdapResult {
+        var r = try c.bindSasl(gpa, .{ .mechanism = "EXTERNAL", .credentials = authzid });
+        defer r.deinit(gpa);
+        return r.result;
     }
 
     /// Reads messages until the one with `id`, which must be the response `op`,

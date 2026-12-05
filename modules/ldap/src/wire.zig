@@ -120,6 +120,20 @@ fn writeAttribute(w: *Writer, a: types.Attribute) Writer.Error!void {
     for (a.values) |v| try ber.writeOctets(w, ber.tag.octet_string, v);
 }
 
+/// BindRequest with `sasl [3] SEQUENCE { mechanism LDAPString, credentials OCTET STRING OPTIONAL }`.
+pub fn writeBindSaslRequest(w: *Writer, id: i32, req: types.SaslBindRequest) Writer.Error!void {
+    var inner = ber.tlvSize(req.mechanism.len);
+    if (req.credentials) |c| inner += ber.tlvSize(c.len);
+    const body = ber.intSize(ldap_version) + ber.tlvSize(req.name.len) + ber.tlvSize(inner);
+    try writeHead(w, id, op.bind_request, body, req.controls);
+    try ber.writeInt(w, ber.tag.integer, ldap_version);
+    try ber.writeOctets(w, ber.tag.octet_string, req.name);
+    try ber.writeHeader(w, ber.tag.context | ber.tag.constructed | 3, inner);
+    try ber.writeOctets(w, ber.tag.octet_string, req.mechanism);
+    if (req.credentials) |c| try ber.writeOctets(w, ber.tag.octet_string, c);
+    try controls.writeControls(w, req.controls);
+}
+
 /// AddRequest ::= [APPLICATION 8] SEQUENCE { entry LDAPDN, attributes AttributeList }
 pub fn writeAddRequest(w: *Writer, id: i32, req: types.AddRequest) Writer.Error!void {
     var list: usize = 0;
@@ -253,6 +267,21 @@ fn decodeResultParts(r: *ber.Reader) DecodeError!ResultParts {
 pub fn decodeResult(body: []const u8) DecodeError!types.LdapResult {
     var r = ber.Reader.init(body);
     return decodeResultAt(&r);
+}
+
+/// A BindResponse (RFC 4511 §4.2.2): the LDAPResult and `serverSaslCreds [7]`.
+pub const BindParts = struct {
+    result: types.LdapResult,
+    /// Borrowed from `body`.
+    server_creds: ?[]const u8,
+};
+
+pub fn decodeBindResponse(body: []const u8) DecodeError!BindParts {
+    var r = ber.Reader.init(body);
+    const parts = try decodeResultParts(&r);
+    var creds: ?[]const u8 = null;
+    if (r.peekTag() == (ber.tag.context | 7)) creds = (try r.next()).content;
+    return .{ .result = parts.result, .server_creds = creds };
 }
 
 /// Decodes a SearchResultDone body (an LDAPResult) into `a`, referral URLs
