@@ -57,7 +57,7 @@ zig build bench-ripemd160     # always ReleaseFast; run from the repository root
 
 The card's reference is Bitcoin Core v29.0's `CRIPEMD160`: the shim
 `c_bench/bitcoin_bench.cpp` is built with `zig c++ -O3 -std=c++20` together with
-Core's own `ripemd160.cpp` (+ `crypto/ripemd160.h`, `crypto/common.h`,
+Core's own `ripemd160.cpp` (upstream `src/crypto/ripemd160.cpp`, kept at the top of the directory; + `crypto/ripemd160.h`, `crypto/common.h`,
 `compat/endian.h`, `compat/byteswap.h`), looked up in
 `.zig-cache/foreign/bitcoin-ripemd` or `$BITCOIN_RIPEMD_SRC`. If missing, the
 program prints the fetch recipe (raw.githubusercontent.com, tag v29.0, sha256 of

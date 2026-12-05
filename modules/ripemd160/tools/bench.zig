@@ -32,7 +32,8 @@ const btc_recipe =
     \\bench-ripemd160: Bitcoin Core v29.0 sources not found at {s}
     \\  fetch (and review before compiling) these 5 files into one directory, same layout:
     \\    base=https://raw.githubusercontent.com/bitcoin/bitcoin/v29.0/src
-    \\    ripemd160.cpp  crypto/ripemd160.h  crypto/common.h  compat/endian.h  compat/byteswap.h
+    \\    crypto/ripemd160.cpp (saved at the top: ripemd160.cpp)  crypto/ripemd160.h  crypto/common.h
+    \\    compat/endian.h  compat/byteswap.h
     \\  expected sha256 of ripemd160.cpp: 126156e7107e8636be1b92869c1b7c3aa2b8067d6cdaf143595b23a2d26c66a3
     \\  then: BITCOIN_RIPEMD_SRC=<dir> zig build bench-ripemd160
     \\
