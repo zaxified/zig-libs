@@ -1049,6 +1049,12 @@ const FakeLdap = struct {
     server: std.Io.net.Server,
     reply: LdapReply,
     task: ?std.Io.Future(void) = null,
+    /// Set by `stop` before the cancel request: `Future.cancel` signals only the
+    /// next cancelation point, and a session that sees `error.Canceled` in a
+    /// read just returns, so the loop in `serve` would block in `accept` for
+    /// good (the CI hang of 2026-12-05: a client connection still open when the
+    /// scenario ended; locally every client had closed first).
+    stopping: std.atomic.Value(bool) = .init(false),
 
     fn start(io: std.Io, reply: LdapReply) !*FakeLdap {
         const f = try std.heap.page_allocator.create(FakeLdap);
@@ -1058,6 +1064,7 @@ const FakeLdap = struct {
         return f;
     }
     fn stop(f: *FakeLdap, io: std.Io) void {
+        f.stopping.store(true, .seq_cst);
         if (f.task) |*t| t.cancel(io);
         f.server.deinit(io);
         std.heap.page_allocator.destroy(f);
@@ -1067,6 +1074,7 @@ const FakeLdap = struct {
     }
     fn serve(f: *FakeLdap, io: std.Io) void {
         while (true) {
+            if (f.stopping.load(.seq_cst)) return;
             const conn = f.server.accept(io) catch return;
             f.session(io, conn);
             conn.close(io);
