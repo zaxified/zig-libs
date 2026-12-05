@@ -7,10 +7,10 @@
 //! THIS IS A PROGRAM, NOT A TEST. `zig build bench-opaque` runs it (always
 //! ReleaseFast); `zig build check-interop` compiles it. Needs `cargo` and the
 //! crates of `tools/rust_bench/Cargo.toml` in the cargo registry: nothing is
-//! downloaded (`--offline`). On a first run the lockfile does not exist yet:
-//! fetch it once WITH a network and review the crates before building (the
-//! collection's rule for foreign code, SURVEY-PLAYBOOK.md):
-//!   (cd modules/opaque/tools/rust_bench && cargo generate-lockfile && cargo fetch --locked)
+//! downloaded (`--offline`). The lockfile is committed;
+//! fetch the crates once WITH a network (`cargo fetch --locked` in
+//! `modules/opaque/tools/rust_bench`) and review any changed crate before
+//! building (the collection's rule for foreign code, SURVEY-PLAYBOOK.md).
 //! Run from the repository root.
 //!
 //! Configuration: ristretto255-SHA512 / 3DH, the Identity KSF on both sides (a

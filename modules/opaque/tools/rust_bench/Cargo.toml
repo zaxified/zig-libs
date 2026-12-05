@@ -5,8 +5,9 @@ edition = "2021"
 publish = false
 
 # The reference of opaque's maturity card: facebook/opaque-ke 4.0.1 (Apache-2.0 OR MIT).
-# No Cargo.lock is committed yet: generate it WITH a network, review the crates
-# (build scripts, proc macros) and commit it; the bench builds `--locked --offline`.
+# Cargo.lock is committed (reviewed crates: build scripts and proc macros read);
+# the bench builds `--locked --offline`. To bump a crate: update the lock WITH a
+# network, review the changed crates again, commit the lock.
 [dependencies]
 opaque-ke = { version = "=4.0.1", default-features = false, features = ["ristretto255", "std"] }
 sha2 = "0.10"

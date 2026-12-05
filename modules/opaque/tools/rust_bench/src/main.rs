@@ -5,11 +5,8 @@
 // <work dir> <workload>` prints `name \t ns/op \t count` on stdout and a banner
 // on stderr; workloads `register`, `login`, `login_server`.
 //
-// STATUS: DRAFT, NEVER COMPILED (written offline, the crate was not in the registry
-// when this was written). opaque-ke's API moves between majors: check every call
-// against the 4.0.1 documentation before the first build. The `count` of each
-// workload must equal ours (288 / 480 / 320 wire bytes); a mismatch makes the Zig
-// driver refuse the run.
+// The `count` of each workload equals ours (288 / 480 / 320 wire bytes); a mismatch
+// makes the Zig driver refuse the run. Built against opaque-ke 4.0.1 (Cargo.lock).
 
 use opaque_ke::{
     ksf::Identity, CipherSuite, ClientLogin, ClientLoginFinishParameters, ClientRegistration,
