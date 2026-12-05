@@ -52,6 +52,13 @@ pub const readFile = stream.readFile;
 /// Opens an Arrow IPC file for random access to its record batches.
 pub const openFile = stream.openFile;
 pub const File = stream.File;
+/// Writes record batches to a `std.Io.Writer` as they are produced (types declared up front).
+pub const StreamWriter = stream.StreamWriter;
+pub const StreamWriteOptions = stream.StreamWriteOptions;
+pub const StreamWriteError = stream.StreamWriteError;
+/// Reads an IPC stream from a `std.Io.Reader` one record batch at a time.
+pub const StreamReader = stream.StreamReader;
+pub const StreamReadError = stream.StreamReadError;
 
 test {
     _ = fb;
@@ -65,5 +72,6 @@ test {
     _ = @import("guards_test.zig");
     _ = @import("dict_test.zig");
     _ = @import("sweep_test.zig");
+    _ = @import("incremental_test.zig");
     _ = @import("mutation_test.zig");
 }

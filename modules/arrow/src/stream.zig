@@ -200,6 +200,8 @@ const Writer = struct {
     zc: ?zstd.Compressor = null,
     /// Set when `opts.compression` is `.lz4`: the frame options from `compression_level`.
     lz4o: ?lz4.EncodeOptions = null,
+    /// Set by `StreamWriter`: the types are the declared ones, not what the data would pick.
+    stream: ?StreamWriteOptions = null,
 
     fn plan(w: *Writer, name: []const u8, decl: ?Column, data: ColumnData, rows: usize, depth: usize) Error!WField {
         if (depth >= schema.max_depth) return error.Unsupported;
@@ -230,10 +232,11 @@ const Writer = struct {
             },
             .decimal => {
                 f.kind = .dec;
-                f.arrow = .{ .decimal = .{ .precision = try decimalPrecision(data, rows), .scale = decimal_digits } };
+                const precision: i32 = if (w.stream) |s| s.decimal_precision else try decimalPrecision(data, rows);
+                f.arrow = .{ .decimal = .{ .precision = precision, .scale = decimal_digits } };
             },
             .text, .binary => {
-                const large = textBytes(data, rows) >= w.opts.large_from;
+                const large = if (w.stream) |s| s.large_offsets else textBytes(data, rows) >= w.opts.large_from;
                 f.kind = if (large) .var64 else .var32;
                 f.arrow = if (ty == .text)
                     (if (large) .large_utf8 else .utf8)
@@ -363,7 +366,7 @@ const Writer = struct {
 
     /// One message holding `fields` over the rows `sel` (a DictionaryBatch when `dict_id` is
     /// set); returns where it landed in `out`.
-    fn emit(w: *Writer, out: *std.ArrayList(u8), fields: []const WField, sel: []const usize, dict_id: ?usize) Error!Block {
+    fn emit(w: *Writer, out: *std.ArrayList(u8), fields: []const WField, sel: []const usize, dict_id: ?usize, delta: bool) Error!Block {
         const at = out.items.len;
         var bo: BatchOut = .{};
         defer bo.deinit(w.gpa);
@@ -381,7 +384,7 @@ const Writer = struct {
         const rb: ipc.RecordBatch = .{ .length = @intCast(sel.len), .nodes = bo.nodes.items, .buffers = bb.locs.items, .compression = codec };
         const body_len: i64 = @intCast(bb.bytes.items.len);
         const meta = if (dict_id) |id|
-            try ipc.encodeDictionaryBatchMessage(&b, .{ .id = @intCast(id), .data = rb, .is_delta = false }, body_len)
+            try ipc.encodeDictionaryBatchMessage(&b, .{ .id = @intCast(id), .data = rb, .is_delta = delta }, body_len)
         else
             try ipc.encodeRecordBatchMessage(&b, rb, body_len);
         try ipc.writeMessage(w.gpa, out, meta, bb.bytes.items);
@@ -437,6 +440,9 @@ const Writer = struct {
                 for (sel, 0..) |row, i| {
                     const v = cellAt(wf.data, row);
                     const x: T = if (v == .null) 0 else try rawCell(k, v);
+                    // A declared precision (`StreamWriter`) is a promise to the reader: a value
+                    // with more digits is refused, never written under a precision it exceeds.
+                    if (k == .dec and v != .null) if (w.stream) |s| if (digitCount(x) > s.decimal_precision) return error.Unsupported;
                     bits.set(i, v != .null);
                     putLe(T, bytes[i * @sizeOf(T) ..][0..@sizeOf(T)], x);
                 }
@@ -787,14 +793,14 @@ fn write(gpa: Allocator, f: df.Frame, opts: WriteOptions, file: bool) Error![]u8
     var dict_blocks: std.ArrayList(Block) = .empty;
     var batch_blocks: std.ArrayList(Block) = .empty;
     for (w.dicts.items, 0..) |*d, id| {
-        try dict_blocks.append(w.arena, try w.emit(&out, (&d.values)[0..1], try iota(w.tmp, 0, d.len), id));
+        try dict_blocks.append(w.arena, try w.emit(&out, (&d.values)[0..1], try iota(w.tmp, 0, d.len), id, false));
         _ = tmp_state.reset(.retain_capacity);
     }
     const per = if (opts.rows_per_batch == 0) f.len else opts.rows_per_batch;
     var start: usize = 0;
     while (start < f.len) {
         const end = start + @min(per, f.len - start);
-        try batch_blocks.append(w.arena, try w.emit(&out, fields, try iota(w.tmp, start, end), null));
+        try batch_blocks.append(w.arena, try w.emit(&out, fields, try iota(w.tmp, start, end), null, false));
         _ = tmp_state.reset(.retain_capacity);
         start = end;
     }
@@ -890,6 +896,14 @@ const RDict = struct {
     used: bool = true,
     /// While its value field is planned: a dictionary inside its own values is a cycle.
     planning: bool = false,
+    /// `StreamReader` only: this dictionary's chunks, generations and decoded values live in
+    /// its own arena, dropped when a replacement arrives (so N replacements cost one dictionary).
+    own: ?std.heap.ArenaAllocator = null,
+    /// `StreamReader` only: chunks arrived since `data` was decoded.
+    dirty: bool = false,
+    /// Planned inside another dictionary's values: a `StreamReader` refuses to replace or extend it
+    /// once sent (the outer dictionary was decoded against it).
+    nested: bool = false,
 
     /// The generation a batch read at `seq` indexes: the latest one begun by then; null
     /// when none was begun by then. Such a batch is read only if its indices are all null
@@ -938,6 +952,11 @@ const Reader = struct {
     /// The schema says Big endian: every numeric buffer is swapped after it is read
     /// (`swapBody`).
     big: bool = false,
+    /// `StreamReader`: where state that outlives a batch (the zstd tables) comes from, while `a`
+    /// is the batch's arena. Null: `a`.
+    keep: ?Allocator = null,
+    /// How many dictionaries' value fields are being planned (a dictionary found there is nested).
+    in_dict: usize = 0,
 
     /// Counts `n` array slots against `ReadOptions.max_cells`.
     fn charge(r: *Reader, n: u64) Error!void {
@@ -966,6 +985,7 @@ const Reader = struct {
             vf.dictionary = null;
             if (r.by_id.get(d.id)) |rd| {
                 if (rd.planning) return error.Malformed; // a dictionary inside its own values
+                if (r.in_dict > 0) rd.nested = true;
                 // Two fields sharing one dictionary, which Arrow allows: their value types
                 // must agree (each field keeps its own index type).
                 if (!sameValueType(rd.field, vf)) return error.Malformed;
@@ -986,9 +1006,12 @@ const Reader = struct {
                 .ordered = d.ordered,
                 .categorical = vf.type == .utf8 or vf.type == .large_utf8 or vf.type == .utf8_view,
                 .planning = true,
+                .nested = r.in_dict > 0,
             };
             try r.by_id.put(r.a, d.id, rd);
+            r.in_dict += 1;
             rd.value = try r.plan(vf, &vctr, depth);
+            r.in_dict -= 1;
             rd.ctr = vctr;
             rd.planning = false;
             try r.dicts.append(r.a, rd);
@@ -1325,6 +1348,62 @@ const Reader = struct {
         try d.chunks.append(r.a, c);
     }
 
+    /// `StreamReader`'s `takeDict`: the dictionary's state lives in its own arena, which a
+    /// replacement drops (only the current generation is kept: every batch is decoded when it
+    /// is read), and the body is copied into it (the message buffer is the batch's). The
+    /// dictionary is decoded by `decodeDirty`, when a batch needs it. `r.a` is the message's
+    /// (batch) arena on entry and again on return.
+    fn takeDictStream(r: *Reader, gpa: Allocator, msg: schema.Message, body: []const u8) Error!void {
+        const h = msg.header orelse return error.Malformed;
+        const first = ipc.decodeDictionaryBatch(r.a, h, body.len) catch |e| return noEos(e);
+        const d = r.by_id.get(first.id) orelse return error.Malformed;
+        if (first.is_delta) {
+            if (d.gens.items.len == 0) return error.Malformed; // nothing to extend
+            if (d.nested) return error.Unsupported;
+        } else {
+            if (d.nested and d.gens.items.len > 0) return error.Unsupported;
+            r.seq += 1;
+            d.own.?.deinit();
+            d.own = std.heap.ArenaAllocator.init(gpa);
+            d.gens = .empty;
+            d.chunks = .empty;
+            d.data = .nulls;
+            d.len = 0;
+            d.dirty = false;
+        }
+        const batch_a = r.a;
+        defer r.a = batch_a;
+        r.a = d.own.?.allocator();
+        if (!first.is_delta) try d.gens.append(r.a, .{ .seq = r.seq, .base = 0, .len = 0 });
+        const db = ipc.decodeDictionaryBatch(r.a, h, body.len) catch |e| return noEos(e);
+        try r.checkBatch(db.data, d.ctr, (&d.value)[0..1], null, d.used);
+        const n: u64 = @intCast(db.data.length);
+        if (d.used and @as(u64, d.len) + n > r.opts.max_rows) return error.LimitExceeded;
+        d.len +|= std.math.cast(usize, n) orelse std.math.maxInt(usize);
+        d.gens.items[d.gens.items.len - 1].len +|= n;
+        if (!d.used) return;
+        const owned = if (db.data.compression == null) try r.a.dupe(u8, body) else body;
+        var c = try r.prepare(db.data, owned, d.ctr, null);
+        if (r.big) c.body = try r.swapBody(c, (&d.value)[0..1]);
+        c.seq = r.seq;
+        try d.chunks.append(r.a, c);
+        d.dirty = true;
+    }
+
+    /// Decodes every dictionary that received chunks since it was last decoded (`StreamReader`).
+    fn decodeDirty(r: *Reader) Error!void {
+        const batch_a = r.a;
+        defer r.a = batch_a;
+        const saved = r.cells;
+        defer r.cells = saved;
+        for (r.dicts.items) |d| if (d.used and d.dirty) {
+            r.cells = 0;
+            r.a = d.own.?.allocator();
+            d.data = try r.decode(&d.value, d.chunks.items);
+            d.dirty = false;
+        };
+    }
+
     fn finishDicts(r: *Reader) Error!void {
         // Post-order: a dictionary inside another's values is decoded before it.
         for (r.dicts.items) |d| {
@@ -1456,7 +1535,7 @@ const Reader = struct {
                     // A frame declaring more than it can hold is refused before decoding.
                     const bound = zstd.decompressBound(frames) catch return error.Malformed;
                     if (n > bound) return error.Malformed;
-                    if (r.zd == null) r.zd = try zstd.Decompressor.init(r.a, .{});
+                    if (r.zd == null) r.zd = try zstd.Decompressor.init(r.keep orelse r.a, .{});
                     const got = r.zd.?.decompress(dst, frames) catch return error.Malformed;
                     if (got != n) return error.Malformed;
                 }
@@ -2547,3 +2626,383 @@ const Top = struct { fields: []RField, ctr: Counter, pick: []const usize, need: 
 
 /// Which nodes and buffers of a record batch a projection decodes.
 const Need = struct { nodes: []const bool, bufs: []const bool };
+
+// ── incremental writer ──────────────────────────────────────────────────────
+
+/// What `StreamWriter` is told up front (a streaming writer cannot look at the whole frame).
+pub const StreamWriteOptions = struct {
+    /// Body compression, as `WriteOptions.compression` / `compression_level`.
+    compression: Compression = .none,
+    compression_level: i32 = 0,
+    /// The schema's key/value metadata, written as given (borrowed only during `open`).
+    schema_metadata: []const KeyValue = &.{},
+    /// Per-column field metadata, as `WriteOptions.field_metadata` (borrowed only during `open`).
+    field_metadata: []const FieldMetadata = &.{},
+    /// Every text / binary column (and dictionary) is LargeUtf8 / LargeBinary (64-bit offsets).
+    /// Off: Utf8 / Binary, and a batch whose column reaches 2^31 bytes is `error.Unsupported`.
+    large_offsets: bool = false,
+    /// The precision of every Decimal128 column (12..38, scale 12). A value with more digits is
+    /// `error.Unsupported`: nothing is widened.
+    decimal_precision: u8 = max_precision,
+    /// Per dictionary id (dictionary-encoded fields numbered in schema pre-order), whether the
+    /// dictionary is ordered; missing entries are unordered. A batch whose categorical column
+    /// disagrees is `error.SchemaMismatch`.
+    ordered_dictionaries: []const bool = &.{},
+};
+
+/// `SchemaMismatch`: a batch whose columns are not the declared ones. `WriteFailed`: the
+/// underlying `std.Io.Writer` failed.
+pub const StreamWriteError = Error || error{ SchemaMismatch, WriteFailed };
+
+/// A dictionary as last sent, to decide between nothing, a delta and a replacement.
+const PrevDict = struct { offs: []usize, bytes: []u8 };
+
+/// Writes record batches to a `std.Io.Writer` as they are produced. The types are declared at
+/// `open`; each batch is one record batch of the stream. A categorical batch whose dictionary
+/// extends the one last sent (the old entries as a prefix) sends a delta dictionary batch, any
+/// other change a replacement dictionary batch, an unchanged one nothing.
+pub const StreamWriter = struct {
+    gpa: Allocator,
+    out: *std.Io.Writer,
+    w: Writer,
+    schema_arena: std.heap.ArenaAllocator,
+    batch_arena: std.heap.ArenaAllocator,
+    tmp_arena: std.heap.ArenaAllocator,
+    fields: []WField = &.{},
+    ordered: []bool = &.{},
+    prev: []?PrevDict = &.{},
+    msg: std.ArrayList(u8) = .empty,
+    finished: bool = false,
+
+    /// Declares the stream's columns and writes its Schema message. `columns` need not outlive
+    /// the call. Free with `deinit`.
+    pub fn open(gpa: Allocator, out: *std.Io.Writer, columns: []const Column, opts: StreamWriteOptions) StreamWriteError!*StreamWriter {
+        if (opts.decimal_precision < decimal_digits or opts.decimal_precision > max_precision) return error.Unsupported;
+        const self = try gpa.create(StreamWriter);
+        self.* = .{
+            .gpa = gpa,
+            .out = out,
+            .w = .{ .gpa = gpa, .arena = undefined, .tmp = undefined, .opts = .{ .compression = opts.compression, .compression_level = opts.compression_level }, .stream = opts },
+            .schema_arena = std.heap.ArenaAllocator.init(gpa),
+            .batch_arena = std.heap.ArenaAllocator.init(gpa),
+            .tmp_arena = std.heap.ArenaAllocator.init(gpa),
+        };
+        errdefer self.deinit();
+        const a = self.schema_arena.allocator();
+        self.w.arena = a;
+        self.w.tmp = self.tmp_arena.allocator();
+        switch (opts.compression) {
+            .none => {},
+            .zstd => self.w.zc = zstd.Compressor.init(gpa),
+            .lz4 => {
+                if (opts.compression_level >= 3) return error.Unsupported;
+                self.w.lz4o = .{ .acceleration = if (opts.compression_level < 0) @abs(opts.compression_level) + 1 else 1 };
+            },
+        }
+        if (opts.field_metadata.len > columns.len) return error.Unsupported;
+        const decl = try dupeColumns(a, columns);
+        const fields = try a.alloc(WField, decl.len);
+        for (fields, decl) |*wf, c| wf.* = try self.w.plan(c.name, c, .nulls, 0, 0);
+        const nd = self.w.dicts.items.len;
+        if (opts.ordered_dictionaries.len > nd) return error.Unsupported;
+        const ordered = try a.alloc(bool, nd);
+        for (ordered, 0..) |*o, i| {
+            o.* = i < opts.ordered_dictionaries.len and opts.ordered_dictionaries[i];
+            self.w.dicts.items[i].ordered = o.*;
+        }
+        const sfields = try a.alloc(schema.Field, fields.len);
+        for (sfields, fields, 0..) |*s, *wf, i| s.* = try self.w.toField(wf, if (i < opts.field_metadata.len) opts.field_metadata[i] else null);
+        const prev = try a.alloc(?PrevDict, nd);
+        @memset(prev, null);
+        self.fields = fields;
+        self.ordered = ordered;
+        self.prev = prev;
+        self.w.dicts = .empty;
+        {
+            var b = fb.Builder.init(gpa);
+            defer b.deinit();
+            const meta = try schema.encodeSchemaMessage(&b, .{ .fields = sfields, .metadata = opts.schema_metadata });
+            try ipc.writeMessage(gpa, &self.msg, meta, &.{});
+        }
+        try self.send();
+        return self;
+    }
+
+    pub fn deinit(self: *StreamWriter) void {
+        const gpa = self.gpa;
+        for (self.prev) |p| if (p) |x| {
+            gpa.free(x.offs);
+            gpa.free(x.bytes);
+        };
+        if (self.w.zc) |*c| c.deinit();
+        self.msg.deinit(gpa);
+        self.schema_arena.deinit();
+        self.batch_arena.deinit();
+        self.tmp_arena.deinit();
+        gpa.destroy(self);
+    }
+
+    /// Writes `self.msg` to the output and empties it.
+    fn send(self: *StreamWriter) StreamWriteError!void {
+        defer self.msg.clearRetainingCapacity();
+        self.out.writeAll(self.msg.items) catch return error.WriteFailed;
+    }
+
+    /// The frame as one record batch (preceded by the dictionary batches it needs). Its columns
+    /// must be the declared ones (`error.SchemaMismatch`); a value the declared type cannot hold
+    /// is `error.Unsupported`. A failed call writes no record batch; the stream stays valid.
+    pub fn writeBatch(self: *StreamWriter, f: df.Frame) StreamWriteError!void {
+        if (self.finished) return error.Unsupported;
+        _ = self.batch_arena.reset(.retain_capacity);
+        _ = self.tmp_arena.reset(.retain_capacity);
+        const a = self.batch_arena.allocator();
+        self.w.arena = a;
+        self.w.dicts = .empty;
+        if (f.columns.len != self.fields.len) return error.SchemaMismatch;
+        const fields = try a.alloc(WField, f.columns.len);
+        for (fields, f.columns, 0..) |*wf, c, ci| wf.* = try self.w.plan(c.name, c, f.columnAt(ci), f.len, 0);
+        for (fields, self.fields) |*x, *y| if (!sameField(x, y)) return error.SchemaMismatch;
+        if (self.w.dicts.items.len != self.ordered.len) return error.SchemaMismatch;
+        for (self.w.dicts.items, self.ordered) |d, o| if (d.ordered != o) return error.SchemaMismatch;
+        for (self.w.dicts.items, 0..) |*d, id| try self.sendDict(d, id);
+        self.msg.clearRetainingCapacity();
+        _ = try self.w.emit(&self.msg, fields, try iota(self.w.tmp, 0, f.len), null, false);
+        try self.send();
+    }
+
+    fn sendDict(self: *StreamWriter, d: *WDict, id: usize) StreamWriteError!void {
+        const t = d.values.data.text;
+        const n = d.len;
+        var delta_from: ?usize = null;
+        if (self.prev[id]) |p| if (t.valid == null and t.offsets.len >= p.offs.len) {
+            const same_offs = std.mem.eql(usize, p.offs, t.offsets[0..p.offs.len]);
+            const pn = p.offs.len -| 1;
+            const lo = if (p.offs.len > 0) p.offs[0] else 0;
+            const hi = if (p.offs.len > 0) p.offs[pn] else 0;
+            if (same_offs and std.mem.eql(u8, p.bytes, t.bytes[lo..hi])) {
+                if (n == pn) return; // unchanged
+                delta_from = pn;
+            }
+        };
+        self.msg.clearRetainingCapacity();
+        _ = try self.w.emit(&self.msg, (&d.values)[0..1], try iota(self.w.tmp, delta_from orelse 0, n), id, delta_from != null);
+        try self.send();
+        // Remember what the reader now holds.
+        if (self.prev[id]) |p| {
+            self.gpa.free(p.offs);
+            self.gpa.free(p.bytes);
+            self.prev[id] = null;
+        }
+        if (t.valid != null) return; // never compared: sent in full every time
+        const offs = try self.gpa.dupe(usize, t.offsets[0..@min(t.offsets.len, n + 1)]);
+        errdefer self.gpa.free(offs);
+        const lo = if (offs.len > 0) offs[0] else 0;
+        const hi = if (offs.len > 0) offs[offs.len - 1] else 0;
+        // The bytes first: a result location written before a failing `try` would leave `prev`
+        // half set next to the errdefer above.
+        const bytes = try self.gpa.dupe(u8, t.bytes[lo..hi]);
+        self.prev[id] = .{ .offs = offs, .bytes = bytes };
+    }
+
+    /// Hands what was written to the underlying writer's destination.
+    pub fn flush(self: *StreamWriter) StreamWriteError!void {
+        self.out.flush() catch return error.WriteFailed;
+    }
+
+    /// Writes the end-of-stream marker and flushes. Idempotent; no batch may follow.
+    pub fn finish(self: *StreamWriter) StreamWriteError!void {
+        if (self.finished) return;
+        self.msg.clearRetainingCapacity();
+        try ipc.writeEos(self.gpa, &self.msg);
+        try self.send();
+        self.finished = true;
+        try self.flush();
+    }
+};
+
+fn dupeColumns(a: Allocator, cols: []const Column) Allocator.Error![]Column {
+    const out = try a.alloc(Column, cols.len);
+    for (out, cols) |*o, c| o.* = .{
+        .name = try a.dupe(u8, c.name),
+        .type = c.type,
+        .inner = try dupeColumns(a, c.inner),
+        .time_zone = if (c.time_zone) |z| try a.dupe(u8, z) else null,
+        .array_width = c.array_width,
+    };
+    return out;
+}
+
+fn sameArrow(x: schema.Type, y: schema.Type) bool {
+    if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+    return switch (x) {
+        .timestamp => |t| t.unit == y.timestamp.unit and
+            ((t.tz == null and y.timestamp.tz == null) or (t.tz != null and y.timestamp.tz != null and std.mem.eql(u8, t.tz.?, y.timestamp.tz.?))),
+        else => std.meta.eql(x, y),
+    };
+}
+
+fn sameField(x: *const WField, y: *const WField) bool {
+    if (x.kind != y.kind or x.width != y.width or !std.mem.eql(u8, x.name, y.name)) return false;
+    if (!sameArrow(x.arrow, y.arrow)) return false;
+    if (x.dict != y.dict) return false;
+    if (x.children.len != y.children.len) return false;
+    for (x.children, y.children) |*a, *b| if (!sameField(a, b)) return false;
+    return true;
+}
+
+// ── incremental reader ──────────────────────────────────────────────────────
+
+/// `ReadFailed`: the underlying `std.Io.Reader` failed.
+pub const StreamReadError = Error || error{ReadFailed};
+
+const StreamMsg = struct { msg: schema.Message, body: []const u8 };
+
+/// Reads `n` bytes into a fresh buffer in steps, so a header claiming more than the input holds
+/// costs what was actually read, not what it claimed.
+fn readOwned(a: Allocator, in: *std.Io.Reader, n: u64) StreamReadError![]u8 {
+    const step: usize = 1 << 20;
+    if (n <= step) {
+        const buf = try a.alloc(u8, @intCast(n));
+        try readExact(in, buf);
+        return buf;
+    }
+    var list: std.ArrayList(u8) = .empty;
+    var left = n;
+    while (left > 0) {
+        const k: usize = @intCast(@min(left, step));
+        const dst = try list.addManyAsSlice(a, k);
+        try readExact(in, dst);
+        left -= k;
+    }
+    return list.items;
+}
+
+fn readExact(in: *std.Io.Reader, buf: []u8) StreamReadError!void {
+    in.readSliceAll(buf) catch |e| switch (e) {
+        error.EndOfStream => return error.Malformed, // cut inside a message
+        error.ReadFailed => return error.ReadFailed,
+    };
+}
+
+/// Reads an Arrow IPC stream from a `std.Io.Reader` one record batch at a time. Memory is
+/// bounded by one batch plus the current dictionaries (a replacement frees the old one); the
+/// input is not borrowed. Limits (`ReadOptions.max_rows`, `max_cells`, `max_body_bytes`)
+/// apply per message; a message larger than `max_body_bytes` is `error.LimitExceeded`.
+/// A categorical column's categories are the dictionary current when its batch was read.
+/// A dictionary inside another dictionary's values cannot be replaced or extended once sent
+/// (`error.Unsupported`). Decoding a delta re-decodes its whole dictionary, once per batch
+/// that follows.
+pub const StreamReader = struct {
+    gpa: Allocator,
+    in: *std.Io.Reader,
+    state: std.heap.ArenaAllocator,
+    batch: std.heap.ArenaAllocator,
+    r: Reader,
+    top: Top,
+    cols: []const Column = &.{},
+    /// The schema's, the columns' and (none, a stream has no footer) key/value metadata,
+    /// valid until `deinit`.
+    metadata: Metadata = .{},
+    done: bool = false,
+    failed: ?StreamReadError = null,
+
+    /// Reads the Schema message and plans the columns. Free with `deinit`.
+    pub fn open(gpa: Allocator, in: *std.Io.Reader, opts: ReadOptions) StreamReadError!*StreamReader {
+        const self = try gpa.create(StreamReader);
+        self.* = .{
+            .gpa = gpa,
+            .in = in,
+            .state = std.heap.ArenaAllocator.init(gpa),
+            .batch = std.heap.ArenaAllocator.init(gpa),
+            .r = .{ .a = undefined, .opts = opts, .replace = true },
+            .top = undefined,
+        };
+        errdefer self.deinit();
+        const sa = self.state.allocator();
+        self.r.a = sa;
+        self.r.keep = sa;
+        const first = (try self.readMessage(sa)) orelse return error.Malformed;
+        if (first.msg.header_type != .schema) return error.Malformed;
+        const s = try schema.decodeSchema(sa, first.msg.header orelse return error.Malformed);
+        self.r.big = s.big_endian;
+        self.top = try self.r.planAll(s);
+        for (self.r.dicts.items) |d| d.own = std.heap.ArenaAllocator.init(gpa);
+        const cols = try sa.alloc(Column, self.top.pick.len);
+        for (cols, self.top.pick) |*c, i| c.* = self.top.fields[i].col;
+        self.cols = cols;
+        self.metadata = try copyMetadata(sa, s, self.top.pick, &.{});
+        if (opts.metadata) |m| m.* = self.metadata;
+        return self;
+    }
+
+    pub fn deinit(self: *StreamReader) void {
+        const gpa = self.gpa;
+        for (self.r.dicts.items) |d| if (d.own) |*o| o.deinit();
+        self.batch.deinit();
+        self.state.deinit();
+        gpa.destroy(self);
+    }
+
+    /// The (projected) columns every frame `next` returns has, valid until `deinit`.
+    pub fn columns(self: *const StreamReader) []const Column {
+        return self.cols;
+    }
+
+    /// The next record batch as a frame, null at the end of the stream (the end-of-stream
+    /// marker, or the input ending between messages). The frame is valid until the next call
+    /// of `next` or `deinit`. After an error every later call returns the same error.
+    pub fn next(self: *StreamReader) StreamReadError!?df.Frame {
+        if (self.failed) |e| return e;
+        if (self.done) return null;
+        return self.step() catch |e| {
+            self.failed = e;
+            return e;
+        };
+    }
+
+    fn step(self: *StreamReader) StreamReadError!?df.Frame {
+        _ = self.batch.reset(.retain_capacity);
+        const ba = self.batch.allocator();
+        while (true) {
+            const m = (try self.readMessage(ba)) orelse {
+                self.done = true;
+                return null;
+            };
+            const r = &self.r;
+            r.a = ba;
+            r.cells = 0;
+            r.inflated = 0;
+            switch (m.msg.header_type) {
+                .dictionary_batch => try r.takeDictStream(self.gpa, m.msg, m.body),
+                .record_batch => {
+                    const chunks = [1]Chunk{try r.takeBatch(&self.top, m.msg, m.body)};
+                    try r.decodeDirty();
+                    return try r.frame(&self.top, &chunks);
+                },
+                .schema => return error.Malformed, // a second schema
+                else => return error.Unsupported, // tensors
+            }
+        }
+    }
+
+    /// One encapsulated message; null at the end-of-stream marker or a clean end of input.
+    fn readMessage(self: *StreamReader, a: Allocator) StreamReadError!?StreamMsg {
+        const cap = self.r.opts.max_body_bytes;
+        var head: [4]u8 = undefined;
+        const got = self.in.readSliceShort(&head) catch return error.ReadFailed;
+        if (got == 0) return null;
+        if (got < 4) return error.Malformed;
+        var len = std.mem.readInt(u32, &head, .little);
+        if (len == ipc.continuation) {
+            try readExact(self.in, &head);
+            len = std.mem.readInt(u32, &head, .little);
+        }
+        if (len == 0) return null;
+        if (len > cap) return error.LimitExceeded;
+        const meta = try readOwned(a, self.in, len);
+        const msg = schema.decodeMessage(meta) catch |e| return noEos(e);
+        const body_len: u64 = @intCast(msg.body_length);
+        if (body_len > cap) return error.LimitExceeded;
+        return .{ .msg = msg, .body = try readOwned(a, self.in, body_len) };
+    }
+};

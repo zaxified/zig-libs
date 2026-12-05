@@ -10,8 +10,8 @@ ways (`ReadOptions.metadata`, `WriteOptions.*_metadata`), column projection on r
 
 ## Not provided
 
-No zero-copy or memory-mapped read (the reader copies every buffer into `dataframe`'s storage), no incremental reader
-or writer (the input and the output are whole byte slices), no C data interface, Flight,
+No zero-copy or memory-mapped read (the reader copies every buffer into `dataframe`'s storage), the file format has no incremental reader
+or writer (`StreamWriter` / `StreamReader` do the stream format batch by batch over `std.Io`), no C data interface, Flight,
 tensors or compute kernels. Interval and Union are refused (`Unsupported`); RunEndEncoded, the view types and Map are
 read as the plain columns they encode (Map as a list of its entries struct) and never written; LZ4 is written at its
 fast levels only. See SPEC.md *What is deliberately not done* and *Backlog / deferred*.

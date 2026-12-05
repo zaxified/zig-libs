@@ -56,8 +56,8 @@ Interval) are refused; Map is read as a list of its entries struct, so a write-b
 arrow-rs and polars 2.x keep a map type of their own); the view types, RunEndEncoded, Map and Decimal32/64/256 are
 read but never written; LZ4_FRAME is written only at LZ4's fast levels (liblz4's
 levels 3..12, LZ4 HC, are refused: the `lz4` module has no HC); there is no
-zero-copy or memory-mapped read, no incremental reader or writer over `std.Io` (the input and the
-output are whole byte slices); the writer's output is read by pyarrow (`tools/interop.zig`, 12 files agree) and it is
+zero-copy or memory-mapped read (the incremental `StreamReader` / `StreamWriter` over `std.Io` exist, for the
+stream format only: no incremental file); the writer's output is read by pyarrow (`tools/interop.zig`, 12 files agree) and it is
 9-13x slower than pyarrow on a 1 M-row table (`tools/bench.zig`).
 
 ## What this module is, and what it is not
@@ -79,6 +79,50 @@ output, and the types `dataframe` has no column for (Interval, Union) — those 
 (`Unsupported`). RunEndEncoded is read expanded into a plain column, BinaryView / Utf8View as `binary` /
 `text`, ListView / LargeListView as `list`, Map as a `list` of its entries `struct`, Decimal32 / Decimal64 /
 Decimal256 as `decimal`; none of them is written.
+
+## Incremental stream IO
+
+`StreamWriter` (over `std.Io.Writer`) and `StreamReader` (over `std.Io.Reader`) do the IPC **stream** format one
+record batch at a time (Arrow C++ `RecordBatchStreamWriter` / `Reader`, arrow-rs `StreamWriter` / `StreamReader`,
+Go `ipc.NewWriter` / `NewReader`); the file format stays whole-slice (`writeFile`, `openFile`).
+
+**Writer.** `StreamWriter.open(gpa, out, columns, StreamWriteOptions)` declares the types up front (as arrow-rs
+`StreamWriter::try_new(w, &schema)` and Go `ipc.WithSchema` do) and writes the Schema message; `writeBatch(frame)`
+writes one record batch; `finish()` the end-of-stream marker. The whole-frame writer infers what a frame shows
+(Decimal128 precision from the widest value, Large offsets where the text reaches 2^31, the frame's dictionary); a
+stream cannot, so the declaration carries it: `decimal_precision` (default 38, scale 12), `large_offsets` (every text
+and binary column), `ordered_dictionaries` (by dictionary id, schema pre-order), and nothing is widened afterwards: a
+value with more digits than the precision, or a Utf8 column past 2^31 bytes, is `error.Unsupported`, a batch whose
+columns differ from the declared ones (count, name, type, zone, width, a dictionary's order) is
+`error.SchemaMismatch`. A failed `writeBatch` writes no record batch (dictionary batches already sent stay, and the
+writer remembers them), so the stream stays valid. The frame is one batch (`rows_per_batch` does not apply);
+compression and schema / field metadata are as in `WriteOptions`.
+
+**Dictionaries in a stream.** Each batch carries its own categorical dictionary. The writer remembers what it last
+sent per dictionary id and, before the batch that needs it, sends nothing when the dictionary is unchanged, a
+**delta** dictionary batch (`isDelta`) holding the new entries when the old entries are its prefix, otherwise a
+**replacement** (`isDelta = false`), which the stream format allows (Columnar.rst, "IPC Streaming Format"). A
+dictionary with null entries is always sent in full. Text storage under a categorical declaration builds its
+dictionary per batch (the sorted distinct texts), so it replaces or extends the same way.
+
+**Reader.** `StreamReader.open(gpa, in, ReadOptions)` reads the Schema message; `next()` returns the next record
+batch as a `df.Frame` (null at the end-of-stream marker or when the input ends between messages), valid until the
+next `next()` / `deinit()`; `columns()` and `metadata` describe the schema. It reads one message at a time into a
+buffer that grows with the bytes actually read (a header that claims more than the input holds costs nothing), and
+borrows nothing from the input: the schema and plan live in a state arena, each batch in an arena reset by `next()`,
+each dictionary in its own arena. Both **replacement and delta** dictionary batches are accepted: a replacement drops
+the old dictionary (a categorical's categories in a frame are the dictionary current when its batch was read, not the
+union a whole-stream read merges; N replacements cost one dictionary), a delta extends it. A dictionary is decoded
+when a batch needs it, so a delta re-decodes its whole dictionary once per following batch. A dictionary inside
+another dictionary's values (the `nested_dictionary` shape) can be sent once and not replaced or extended
+(`error.Unsupported`). `ReadOptions.max_rows`, `max_cells` and `max_body_bytes` apply per message (the cumulative
+budgets of the whole-frame read have nothing to accumulate over an unbounded stream); a message whose metadata or body
+exceeds `max_body_bytes` is `error.LimitExceeded`. After an error every later `next()` returns it again.
+
+Tests: `src/incremental_test.zig` (round trips over all mapped types and the three compressions, delta / replacement /
+unchanged dictionaries by message kind, hand-built streams with replacement and delta from another writer, declared
+type refusals, truncation at every byte and byte flips, allocation failure at every allocation of open / write / read).
+Not run against pyarrow: no pyarrow in this environment (`tools/interop.zig` needs its venv) — see Open.
 
 ## Wire format / algorithm
 
@@ -410,6 +454,7 @@ reads one batch on its own.
 
 ## Open
 
+- `StreamWriter` / `StreamReader` have not been run against pyarrow (no pyarrow venv on the host that wrote them): extend `tools/interop.zig` / `check_ours.py` with one stream carrying a delta and a replacement dictionary, and have the reader read `pa.ipc.new_stream` output with `emit_dictionary_deltas`.
 - `openFile` reads the schema from the footer only; it does not compare it with the stream schema at offset 8.
 - RunEndEncoded requires `values.length == run_ends.length` per batch (Arrow C++ is believed to refuse only
   fewer values than runs). Relaxing it needs a per-batch values base in the run index, or another batch's
@@ -428,12 +473,5 @@ reads one batch on its own.
   the writer. Not here until `dataframe` has one.
 - **Interval (YEAR_MONTH, DAY_TIME, MONTH_DAY_NANO).** No `dataframe` column; reading as an int or a struct would lose
   the type. Needs a column kind first.
-- *BOUNCED (owner):* **Incremental IO over `std.Io.Reader` / `std.Io.Writer`** (a batch-at-a-time reader, a `StreamWriter` that takes
-  frames as they are produced; Arrow C++, arrow-rs and Go all have one). Not a mechanical split of what is here: the
-  writer decides types from the whole frame (a Decimal128's precision is the widest value's, Large offsets start where
-  a frame's text reaches 2^31 bytes, a dictionary is the frame's), so a streaming writer needs the types declared up
-  front and a rule for a frame whose dictionary differs (a replacement batch, legal in a stream); the reader decodes
-  dictionaries after the last batch (`RDict.gens`), so a batch-at-a-time reader needs per-batch dictionary state and
-  must stop borrowing `bytes` for dictionaries and footers. Needs a decision on the declared-type API first.
 - *BOUNCED (quiet-host):* **Performance.** The bench (`tools/bench.zig`) shows this module 9-13x behind pyarrow on write and on a materialising
   read of a 1 M-row Int64/Float64/Utf8 table; a profile of `write` and `read` comes before any rewrite. *Needs a quiet host: a measured claim needs a spread below the effect, and this host is shared.*
