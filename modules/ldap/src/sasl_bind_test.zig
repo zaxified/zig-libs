@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! `Client.bindPlain` and `Client.bindScram` over scripted server answers.
 //! The SCRAM exchange is RFC 7677 §3's SCRAM-SHA-256 example (user "user",
 //! password "pencil"): the expected client messages and the server's
