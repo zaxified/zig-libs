@@ -334,6 +334,95 @@ pub fn MinStream(comptime T: type) type {
     return smooth.Stream1(T, MinParams, MinCore);
 }
 
+// ── vector rolling extrema (batch fast paths) ───────────────────────────────
+
+/// `dst[i] = best(src[i], src[i + off])` for every `i < dst.len`: a compare-select, one
+/// `maxpd` / `minpd` (no NaN fix-up; the callers' values are never NaN). A tie takes the
+/// newer `src[i + off]`.
+fn joinExt(comptime is_max: bool, dst: []f64, src: []const f64, off: usize) void {
+    const V = @Vector(4, f64);
+    var i: usize = 0;
+    while (i + 4 <= dst.len) : (i += 4) {
+        const a: V = src[i..][0..4].*;
+        const b: V = src[i + off ..][0..4].*;
+        dst[i..][0..4].* = if (is_max) @select(f64, a > b, a, b) else @select(f64, a < b, a, b);
+    }
+    while (i < dst.len) : (i += 1) {
+        const a = src[i];
+        const b = src[i + off];
+        dst[i] = if (is_max) (if (a > b) a else b) else (if (a < b) a else b);
+    }
+}
+
+/// `r[k]` = the extremum (max if `is_max`) of `x[k .. k + w]` for every `k < r.len`
+/// (`x.len == r.len + w - 1`; `u`, `v` scratch of at least `x.len`), by doubling: level `s`
+/// holds the extrema of `s` consecutive values, and a window of `w` joins two overlapping
+/// level-`s` windows (`s` the largest power of two <= `w`), about `log2(w) + 1` vector
+/// passes. FOR VALUES WHOSE TIES ARE EQUAL BITS ONLY (no NaN, no zero of either sign mixed
+/// with the other): then an extremum is one exact value, and this is bit for bit what any
+/// other window scan (van Herk blocks, a deque, a rescan) answers.
+pub fn rollExt(comptime is_max: bool, x: []const f64, w: usize, r: []f64, u: []f64, v: []f64) void {
+    std.debug.assert(w >= 1 and x.len + 1 == r.len + w);
+    var src: []const f64 = x;
+    var s: usize = 1;
+    var flip = false;
+    while (2 * s <= w) : (s *= 2) {
+        // Level `s` has `x.len - s + 1` valid values, level `2s` one window of `s` fewer.
+        const dst = (if (flip) v else u)[0 .. x.len + 1 - 2 * s];
+        joinExt(is_max, dst, src, s);
+        src = dst;
+        flip = !flip;
+    }
+    joinExt(is_max, r, src, w - s);
+}
+
+/// Whether every value of `xs` is finite and not zero (so `rollExt` may scan it).
+/// Branch-free: `x - x` is 0 for a finite `x`, NaN otherwise; the least `|x|` is above 0
+/// exactly when no value is a zero.
+pub fn allFiniteNonzero(xs: []const f64) bool {
+    const V = @Vector(4, f64);
+    var acc: V = @splat(0.0);
+    var least: V = @splat(std.math.inf(f64));
+    var i: usize = 0;
+    while (i + 4 <= xs.len) : (i += 4) {
+        const x: V = xs[i..][0..4].*;
+        acc += x - x;
+        const a = @abs(x);
+        least = @select(f64, a < least, a, least);
+    }
+    var s = @reduce(.Add, acc);
+    var m = @reduce(.Min, least);
+    while (i < xs.len) : (i += 1) {
+        s += xs[i] - xs[i];
+        m = @min(m, @abs(xs[i]));
+    }
+    return s == 0.0 and m > 0.0;
+}
+
+test "rollExt equals a window rescan, every width, both kinds" {
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    var x: [300]f64 = undefined;
+    for (&x) |*e| e.* = r.float(f64) * 2.0 - 1.0 + 0.001;
+    var got: [300]f64 = undefined;
+    var u: [300]f64 = undefined;
+    var v: [300]f64 = undefined;
+    for (1..70) |w| {
+        const m = x.len + 1 - w;
+        rollExt(true, &x, w, got[0..m], &u, &v);
+        for (0..m) |k| try std.testing.expectEqual(std.mem.max(f64, x[k .. k + w]), got[k]);
+        rollExt(false, &x, w, got[0..m], &u, &v);
+        for (0..m) |k| try std.testing.expectEqual(std.mem.min(f64, x[k .. k + w]), got[k]);
+    }
+    try std.testing.expect(allFiniteNonzero(&x));
+    x[123] = 0.0;
+    try std.testing.expect(!allFiniteNonzero(&x));
+    x[123] = std.math.nan(f64);
+    try std.testing.expect(!allFiniteNonzero(&x));
+    x[123] = -std.math.inf(f64);
+    try std.testing.expect(!allFiniteNonzero(&x));
+}
+
 // ── tests ───────────────────────────────────────────────────────────────────
 
 const testing = std.testing;

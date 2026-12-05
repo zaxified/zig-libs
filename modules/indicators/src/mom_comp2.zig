@@ -20,6 +20,7 @@ const overlap = @import("overlap.zig");
 const comp = @import("mom_comp.zig");
 const vs = @import("vs_kit.zig");
 const mu = @import("mom_util.zig");
+const window = @import("window.zig");
 const Error = core.Error;
 const Unstable = core.Unstable;
 const MaType = core.MaType;
@@ -576,6 +577,19 @@ const BlockWin = struct {
         const r = @select(f64, sfx > w.pre, sfx, w.pre);
         return .{ r[0], -r[1] };
     }
+    /// The state after the pushes that ended with `hist[hist.len - 1]`, rebuilt from those values alone: `phase`
+    /// is `idx` after that push, so the current block is the last `phase` values and the block before it the `len`
+    /// values ahead of them (`hist.len >= len + phase`). Pushing those again from a block start gives the same
+    /// suffix arrays and the same running `pre`; `count` is not touched.
+    fn replay(w: *BlockWin, hist: []const f64, phase: usize) void {
+        const count = w.count;
+        w.idx = 0;
+        for (hist[hist.len - phase - w.ring.len ..]) |v| {
+            _ = w.extremes(v);
+            w.commit(v);
+        }
+        w.count = count;
+    }
     /// After `extremes(v)`: park `v`; at the end of a block, rebuild the suffix extremes from it.
     fn commit(w: *BlockWin, v: f64) void {
         w.ring[w.idx] = v;
@@ -718,12 +732,184 @@ pub const STC = struct {
         self.pff = @mulAdd(f64, 0.5, self.frac2 - self.pff, self.pff);
         return self.pff;
     }
+    /// The steady loop chunk by chunk (`stc_chunk` bars), each stage as its own pass, bitwise `steadyStep`: the two
+    /// EMAs and the line; the line's window extremes (`window.rollExt` when the window's values are finite and not
+    /// zero, so that a tie is between equal bits; the block scan otherwise); `frac1` (the divisions as one vector
+    /// pass, the hold on `r1 <= 0` and the `pf_v` recurrence as a scalar pass); the same for `pf_v`'s window,
+    /// `frac2` and `pff`. In the fused per-bar step the two divisions and both recurrences sit in one ~80-cycle
+    /// dependency path per bar, and the reorder buffer holds only ~3 bars of it.
+    pub const has_fill = true;
+    pub fn steadyFill(self: *Self, ins: anytype, outs: anytype, from: usize) void {
+        const x = ins.x;
+        const out = outs[0];
+        const O = @typeInfo(@TypeOf(out)).pointer.child;
+        const n = x.len;
+        const cyc = self.cycle;
+        const hl = 2 * cyc; // history kept ahead of a chunk: a window's `cyc - 1` and a replay's `2 * cyc - 1`
+        var i = from;
+        // Bar by bar until the history holds `hl` lines and `pf_v` values (and for a long cycle, to the end).
+        const warm_end = if (cyc > stc_max_cycle) n else @min(n, from + hl);
+        var lh: [stc_len]f64 = undefined;
+        var ph: [stc_len]f64 = undefined;
+        while (i < warm_end) : (i += 1) {
+            out[i] = core.to(O, self.steadyStep({}, .{ .x = x[i] }));
+            if (cyc <= stc_max_cycle) {
+                lh[i - from] = self.fast.prev - self.slow.prev;
+                ph[i - from] = self.pf_v;
+            }
+        }
+        if (i == n) return;
+        var fp = self.fast.prev;
+        const fb = self.fast.beta;
+        const fk = self.fast.k;
+        var sp = self.slow.prev;
+        const sb = self.slow.beta;
+        const sk = self.slow.k;
+        var frac1 = self.frac1;
+        var pf_v = self.pf_v;
+        var frac2 = self.frac2;
+        var pff = self.pff;
+        // `idx` of each window after the last push, and whether its block-scan state is current.
+        var lphase = self.lw.idx;
+        var pphase = self.pw.idx;
+        var lw_ok = true;
+        var pw_ok = true;
+        var ua: [stc_len]f64 = undefined;
+        var va: [stc_len]f64 = undefined;
+        var hi: [stc_chunk]f64 = undefined;
+        var lo: [stc_chunk]f64 = undefined;
+        var fr1: [stc_chunk]f64 = undefined;
+        var rr1: [stc_chunk]f64 = undefined;
+        var fr2: [stc_chunk]f64 = undefined;
+        var rr2: [stc_chunk]f64 = undefined;
+        const hundred: @Vector(4, f64) = @splat(100.0);
+        // Three recurrences per chunk (the EMAs, `pf_v`, `pff`), each latency-bound: they run software-pipelined,
+        // the EMAs of chunk t in one loop with `pf_v` of chunk t - 1 and `pff` of chunk t - 2.
+        const Chunk = struct { start: usize, m: usize };
+        var ready1: ?Chunk = null; // fr1 / rr1 hold this chunk (`pf_v` is next)
+        var ready2: ?Chunk = null; // fr2 / rr2 hold this chunk (`pff` is next)
+        var next = i;
+        while (true) {
+            const c1: ?Chunk = if (next < n) .{ .start = next, .m = @min(stc_chunk, n - next) } else null;
+            const c3 = ready1;
+            const c5 = ready2;
+            if (c1 == null and c3 == null and c5 == null) break;
+            const m1 = if (c1) |c| c.m else 0;
+            const m3 = if (c3) |c| c.m else 0;
+            const m5 = if (c5) |c| c.m else 0;
+            const a1 = if (c1) |c| c.start else 0;
+            const a5 = if (c5) |c| c.start else 0;
+            // The bars all three stages have, in one loop; the rest stage by stage.
+            const common = if (c1 != null and c3 != null and c5 != null) @min(m1, @min(m3, m5)) else 0;
+            for (0..common) |k| {
+                const v: f64 = x[a1 + k];
+                sp = @mulAdd(f64, sb, sp, sk * v);
+                fp = @mulAdd(f64, fb, fp, fk * v);
+                lh[hl + k] = fp - sp;
+                if (rr1[k] > 0.0) frac1 = fr1[k];
+                pf_v = @mulAdd(f64, 0.5, frac1 - pf_v, pf_v);
+                ph[hl + k] = pf_v;
+                if (rr2[k] > 0.0) frac2 = fr2[k];
+                pff = @mulAdd(f64, 0.5, frac2 - pff, pff);
+                out[a5 + k] = core.to(O, pff);
+            }
+            for (common..m1) |k| {
+                const v: f64 = x[a1 + k];
+                sp = @mulAdd(f64, sb, sp, sk * v);
+                fp = @mulAdd(f64, fb, fp, fk * v);
+                lh[hl + k] = fp - sp;
+            }
+            for (common..m3) |k| {
+                if (rr1[k] > 0.0) frac1 = fr1[k];
+                pf_v = @mulAdd(f64, 0.5, frac1 - pf_v, pf_v);
+                ph[hl + k] = pf_v;
+            }
+            for (common..m5) |k| {
+                if (rr2[k] > 0.0) frac2 = fr2[k];
+                pff = @mulAdd(f64, 0.5, frac2 - pff, pff);
+                out[a5 + k] = core.to(O, pff);
+            }
+            // pf_v's window extremes, frac2 (chunk c3); before fr1 is overwritten below nothing reads fr2.
+            if (c3 != null) {
+                stcStage(&self.pw, &ph, hl, m3, &pw_ok, &pphase, hi[0..m3], lo[0..m3], fr2[0..m3], rr2[0..m3], &ua, &va, hundred);
+            }
+            // The line's window extremes, frac1 (chunk c1).
+            if (c1 != null) {
+                stcStage(&self.lw, &lh, hl, m1, &lw_ok, &lphase, hi[0..m1], lo[0..m1], fr1[0..m1], rr1[0..m1], &ua, &va, hundred);
+            }
+            ready2 = c3;
+            ready1 = c1;
+            next += m1;
+        }
+        // Leave the core as `steadyStep` would have.
+        self.n += n - warm_end;
+        self.fast.n += n - warm_end;
+        self.slow.n += n - warm_end;
+        self.fast.prev = fp;
+        self.slow.prev = sp;
+        self.frac1 = frac1;
+        self.pf_v = pf_v;
+        self.frac2 = frac2;
+        self.pff = pff;
+        self.lw.count += n - warm_end;
+        self.pw.count += n - warm_end;
+        if (!lw_ok) self.lw.replay(lh[0..hl], lphase);
+        if (!pw_ok) self.pw.replay(ph[0..hl], pphase);
+    }
     /// A step that writes nothing outside the copy: the extremes read the suffix arrays, only `commit` writes them.
     pub fn peekStep(self: *const Self, src: anytype, b: In) ?f64 {
         var c = self.*;
         return c.stepImpl(false, src, b);
     }
 };
+/// `steadyFill`'s chunk (bars), and the longest cycle it runs chunked (a longer one steps bar by bar).
+const stc_chunk = 256;
+const stc_max_cycle = 64;
+const stc_len = stc_chunk + 2 * stc_max_cycle;
+
+/// One window stage of `STC.steadyFill` over the `m` values at `hist[hl..]` (history `hist[0..hl]`): their
+/// window extremes (`window.rollExt` when every value of the windows is finite and not zero, the block scan `w`
+/// otherwise, replayed from the history when it is stale), then `stcFracs`, then the history moved on by `m`.
+fn stcStage(w: *BlockWin, hist: *[stc_len]f64, hl: usize, m: usize, ok: *bool, phase: *usize, hi: []f64, lo: []f64, f: []f64, r: []f64, u: *[stc_len]f64, v: *[stc_len]f64, hundred: @Vector(4, f64)) void {
+    const cyc = w.ring.len;
+    const vals = hist[hl..][0..m];
+    const win = hist[hl + 1 - cyc .. hl + m];
+    if (window.allFiniteNonzero(win)) {
+        window.rollExt(true, win, cyc, hi, u, v);
+        window.rollExt(false, win, cyc, lo, u, v);
+        ok.* = false;
+    } else {
+        if (!ok.*) w.replay(hist[0..hl], phase.*);
+        for (vals, hi, lo) |x, *h, *l| {
+            const e = w.extremes(x);
+            w.commit(x);
+            h.* = e[0];
+            l.* = e[1];
+        }
+        ok.* = true;
+    }
+    phase.* = (phase.* + m) % cyc;
+    stcFracs(vals, hi, lo, f, r, hundred);
+    std.mem.copyForwards(f64, hist[0..hl], hist[m..][0..hl]);
+}
+
+/// `r[k] = hi[k] - lo[k]` and `f[k] = (v[k] - lo[k]) / r[k] * 100` (`STC.steadyStep`'s `r1` / `frac1`, its
+/// `r2` / `frac2`), four lanes at a time; the caller keeps `f[k]` only where `r[k] > 0`, as the step does.
+fn stcFracs(v: []const f64, hi: []const f64, lo: []const f64, f: []f64, r: []f64, hundred: @Vector(4, f64)) void {
+    const V = @Vector(4, f64);
+    var k: usize = 0;
+    while (k + 4 <= v.len) : (k += 4) {
+        const l: V = lo[k..][0..4].*;
+        const rv = @as(V, hi[k..][0..4].*) - l;
+        r[k..][0..4].* = rv;
+        f[k..][0..4].* = (@as(V, v[k..][0..4].*) - l) / rv * hundred;
+    }
+    while (k < v.len) : (k += 1) {
+        r[k] = hi[k] - lo[k];
+        f[k] = (v[k] - lo[k]) / r[k] * 100.0;
+    }
+}
+
 pub fn stcLookback(p: StcParams) Error!usize {
     try STC.validate(p);
     return STC.lookback(p);
@@ -1191,6 +1377,33 @@ test "stc equals the window rescan it replaced, on a walk and on a flat series" 
     for (lb..flat.len) |i| try testing.expectEqual(fw[i], fo[i]);
     try testing.expect(!std.math.isNan(fo[flat.len - 1]));
     try testing.expect(fo[flat.len - 1] != fo[lb]);
+}
+
+test "stc: the chunked, pipelined steady fill equals the bar-by-bar stream, bit for bit" {
+    // Long enough for every pipeline stage to run together (several chunks past the warm-up); a zero start (lines
+    // exactly 0: the block-scan fallback), a walk (the vector scan), a constant stretch, and a NaN tail.
+    const gpa = testing.allocator;
+    const n = 4000;
+    const x = try gpa.alloc(f64, n);
+    defer gpa.free(x);
+    @memset(x[0..700], 0.0);
+    @import("testhelp.zig").walk(x[700..2600], 0x57c3);
+    @memset(x[2600..3000], 5.0);
+    @import("testhelp.zig").walk(x[3000..], 0x57c4);
+    const out = try gpa.alloc(f64, n);
+    defer gpa.free(out);
+    const S = StcStream(f64);
+    for ([_]StcParams{ .{}, .{ .fast = 5, .slow = 12, .cycle = 3 }, .{ .fast = 12, .slow = 5, .cycle = 2 }, .{ .cycle = 64 }, .{ .cycle = 65 }, .{ .fast = 3, .slow = 4, .cycle = 7 } }) |p| {
+        for ([_]bool{ false, true }) |with_nan| {
+            if (with_nan) x[3900] = std.math.nan(f64);
+            defer x[3900] = 0.5;
+            _ = try stc(f64, gpa, x, out, p);
+            const buf = try gpa.alloc(f64, try S.bufLen(p));
+            defer gpa.free(buf);
+            var st = try S.init(p, buf);
+            for (x, out) |v, want| try testing.expect(@import("testhelp.zig").sameOpt(st.update(v), want));
+        }
+    }
 }
 
 test "stc: peekStep leaves the core as it was, and a short scratch is refused" {

@@ -230,7 +230,80 @@ pub fn sarLookback(p: SarParams) Error!usize {
     return SarCoreT.lookback(p);
 }
 pub fn sar(comptime T: type, high: []const T, low: []const T, out: []T, p: SarParams) Error!usize {
-    return hist.batch(T, SarCoreT, .{ high, low }, .{out}, p, &.{});
+    const n = high.len;
+    if (n < 3 or low.len != n or out.len != n) return hist.batch(T, SarCoreT, .{ high, low }, .{out}, p, &.{});
+    // Bars 0 and 1 through the core (the start and the first direction), then `SarCore.step`'s branch for every
+    // later bar with the state in locals: through the core's pointer every output store could alias it, and the
+    // SAR / extreme point / factors would make a round trip through memory on every bar.
+    var c = try SarCoreT.init(p);
+    for (0..2) |i| {
+        const r = c.step({}, .{ .high = high[i], .low = low[i] });
+        out[i] = if (r) |v| core.to(T, v) else std.math.nan(T);
+    }
+    const cf = c.cfg;
+    var is_long = c.is_long;
+    var ep = c.ep;
+    var sv = c.sar;
+    var af_long = c.af_long;
+    var af_short = c.af_short;
+    var prev_low: f64 = c.last_low;
+    var prev_high: f64 = c.last_high;
+    for (high[2..], low[2..], out[2..]) |hx, lx, *o| {
+        const new_high: f64 = hx;
+        const new_low: f64 = lx;
+        var r: f64 = undefined;
+        if (is_long) {
+            if (new_low <= sv) {
+                is_long = false;
+                sv = ep;
+                if (sv < prev_high) sv = prev_high;
+                if (sv < new_high) sv = new_high;
+                if (cf.offset != 0.0) sv += sv * cf.offset;
+                r = sv;
+                af_short = cf.init_short;
+                ep = new_low;
+                sv = @mulAdd(f64, af_short, ep - sv, sv);
+                if (sv < prev_high) sv = prev_high;
+                if (sv < new_high) sv = new_high;
+            } else {
+                r = sv;
+                if (new_high > ep) {
+                    ep = new_high;
+                    af_long += cf.inc_long;
+                    if (af_long > cf.max_long) af_long = cf.max_long;
+                }
+                sv = @mulAdd(f64, af_long, ep - sv, sv);
+                if (sv > prev_low) sv = prev_low;
+                if (sv > new_low) sv = new_low;
+            }
+        } else if (new_high >= sv) {
+            is_long = true;
+            sv = ep;
+            if (sv > prev_low) sv = prev_low;
+            if (sv > new_low) sv = new_low;
+            if (cf.offset != 0.0) sv -= sv * cf.offset;
+            r = sv;
+            af_long = cf.init_long;
+            ep = new_high;
+            sv = @mulAdd(f64, af_long, ep - sv, sv);
+            if (sv > prev_low) sv = prev_low;
+            if (sv > new_low) sv = new_low;
+        } else {
+            r = sv;
+            if (new_low < ep) {
+                ep = new_low;
+                af_short += cf.inc_short;
+                if (af_short > cf.max_short) af_short = cf.max_short;
+            }
+            sv = @mulAdd(f64, af_short, ep - sv, sv);
+            if (sv < prev_high) sv = prev_high;
+            if (sv < new_high) sv = new_high;
+        }
+        prev_low = new_low;
+        prev_high = new_high;
+        o.* = core.to(T, r);
+    }
+    return SarCoreT.lookback(p);
 }
 pub fn SarStream(comptime T: type) type {
     return hist.Stream(T, SarParams, SarCoreT);
@@ -506,13 +579,7 @@ fn ckspBlocks(comptime T: type, gpa: std.mem.Allocator, high: []const T, low: []
     const n = high.len;
     if (low.len != n or close.len != n or high_stop.len != n or low_stop.len != n) return null;
     CkspCore.validate(p) catch return null;
-    var bad = false;
-    for (high, low, close) |h, l, c| {
-        const hv: f64 = h;
-        const lv: f64 = l;
-        bad = bad or !std.math.isFinite(hv) or !std.math.isFinite(lv) or !std.math.isFinite(@as(f64, c)) or hv == 0.0 or lv == 0.0;
-    }
-    if (bad) return null;
+    if (!ckspInputsPlain(T, high, low, close)) return null;
     const lb = CkspCore.lookback(p);
     const nan = std.math.nan(T);
     @memset(high_stop[0..@min(lb, n)], nan);
@@ -521,6 +588,9 @@ fn ckspBlocks(comptime T: type, gpa: std.mem.Allocator, high: []const T, low: []
 
     const pp = p.period;
     const q = p.stop_period;
+    if (pp <= ck_max_w and q <= ck_max_w) {
+        return if (ckspChunked(T, high, low, close, high_stop, low_stop, p)) lb else null;
+    }
     // No room for the four buffers: the generic core, which needs `2 * q`, answers.
     const bufs = gpa.alloc(f64, 2 * (pp + q)) catch return null;
     defer gpa.free(bufs);
@@ -621,9 +691,163 @@ fn ckspBlocks(comptime T: type, gpa: std.mem.Allocator, high: []const T, low: []
     return lb;
 }
 
-/// `gpa` provides scratch: `2 * (period + stop_period)` f64 for finite,
-/// non-zero input (one pass of block-wise extrema; the generic core answers if
-/// that cannot be had), `2 * stop_period` for any other input (the generic core).
+/// Every high and low finite and not zero, every close finite (equal lengths). Branch-free
+/// over vectors: `x - x` is 0 for a finite `x` and NaN otherwise, so the sum of them is 0
+/// exactly when all are finite; the least `|high|`, `|low|` is above 0 exactly when none is
+/// a zero (a NaN never wins `@min` against a number, and the sum catches it).
+fn ckspInputsPlain(comptime T: type, high: []const T, low: []const T, close: []const T) bool {
+    const L = 8;
+    const V = @Vector(L, T);
+    const n = high.len;
+    var sum: V = @splat(0);
+    var least: V = @splat(std.math.inf(T));
+    var i: usize = 0;
+    while (i + L <= n) : (i += L) {
+        const h: V = high[i..][0..L].*;
+        const l: V = low[i..][0..L].*;
+        const c: V = close[i..][0..L].*;
+        sum += (h - h) + (l - l) + (c - c);
+        // A compare-select, not `@min` (whose NaN fix-up is a blend): a NaN is the sum's.
+        const ah = @abs(h);
+        const al = @abs(l);
+        least = @select(T, ah < least, ah, least);
+        least = @select(T, al < least, al, least);
+    }
+    var s = @reduce(.Add, sum);
+    var m = @reduce(.Min, least);
+    while (i < n) : (i += 1) {
+        s += (high[i] - high[i]) + (low[i] - low[i]) + (close[i] - close[i]);
+        m = @min(m, @min(@abs(high[i]), @abs(low[i])));
+    }
+    return s == 0 and m > 0;
+}
+
+/// Bars per chunk of `ckspChunked`, and the longest window it takes (`period` and
+/// `stop_period`; a longer one goes through the block-wise path).
+const ck_chunk = 256;
+const ck_max_w = 128;
+const ck_len = ck_chunk + ck_max_w;
+
+/// The batch CKSP for windows up to `ck_max_w` (inputs as for `ckspBlocks`), chunk by
+/// chunk: the Wilder ATR bar by bar (`CkspCore`'s arithmetic), then the four rolling
+/// extrema over the chunk as vector passes (`ckRollExt`) instead of one bar at a time.
+/// Every value is the one `ckspBlocks`'s block-wise loop forms: the same ATR, `band =
+/// multiplier * atr`, `high - band` / `low + band`, and exact extrema. Returns whether
+/// every stop was finite (the caller falls back otherwise).
+fn ckspChunked(comptime T: type, high: []const T, low: []const T, close: []const T, high_stop: []T, low_stop: []T, p: CkspParams) bool {
+    const n = high.len;
+    const pp = p.period;
+    const q = p.stop_period;
+    const mult = p.multiplier;
+    const first_stop = CkspCore.firstStop(p);
+    const lb = CkspCore.lookback(p);
+    var atr = CkspCore.atrCore(p) catch return false;
+    var i: usize = 0;
+    while (i < first_stop) : (i += 1) {
+        _ = atr.step(.{ .high = high[i], .low = low[i], .close = close[i] });
+    }
+    var steady = atr.steady();
+    var prev = atr.prev;
+    var cy = atr.tr.prev_close;
+    const beta = atr.beta;
+    const alpha = atr.alpha;
+
+    var xa: [ck_len]f64 = undefined;
+    var ua: [ck_len]f64 = undefined;
+    var va: [ck_len]f64 = undefined;
+    // The stops of the chunk after the last `q - 1` of the one before (in the first
+    // chunk, placeholders no written output reads).
+    var sh: [ck_len]f64 = undefined;
+    var sl: [ck_len]f64 = undefined;
+    var av: [ck_chunk]f64 = undefined;
+    var hv: [ck_chunk]f64 = undefined;
+    var lv: [ck_chunk]f64 = undefined;
+    @memset(sh[0 .. q - 1], -std.math.inf(f64));
+    @memset(sl[0 .. q - 1], std.math.inf(f64));
+    var chk: f64 = 0.0;
+    var chk4: @Vector(4, f64) = @splat(0.0);
+    var a = first_stop;
+    while (a < n) {
+        const m = @min(ck_chunk, n - a);
+        // The ATR of every bar of the chunk: through the core until it is the bare
+        // recurrence (`AtrCore.steadyRun`'s arithmetic), then inline.
+        var k: usize = 0;
+        while (k < m and !steady) : (k += 1) {
+            const b = a + k;
+            av[k] = atr.step(.{ .high = high[b], .low = low[b], .close = close[b] }).?;
+            if (atr.steady()) {
+                steady = true;
+                prev = atr.prev;
+                cy = atr.tr.prev_close;
+            }
+        }
+        while (k < m) : (k += 1) {
+            const b = a + k;
+            const h: f64 = high[b];
+            const l: f64 = low[b];
+            const cl: f64 = close[b];
+            var greatest = h - l;
+            const v2 = @abs(cy - h);
+            if (v2 > greatest) greatest = v2;
+            const v3 = @abs(cy - l);
+            if (v3 > greatest) greatest = v3;
+            cy = cl;
+            prev = @mulAdd(f64, beta, prev, alpha * greatest);
+            av[k] = prev;
+        }
+        // The period extrema of bars a .. a + m: windows over a + 1 - pp .. a + m.
+        const base = a + 1 - pp;
+        const wl = m + pp - 1;
+        for (xa[0..wl], high[base..][0..wl]) |*d, x| d.* = x;
+        window.rollExt(true, xa[0..wl], pp, hv[0..m], &ua, &va);
+        for (xa[0..wl], low[base..][0..wl]) |*d, x| d.* = x;
+        window.rollExt(false, xa[0..wl], pp, lv[0..m], &ua, &va);
+        // The first stops; `x - x` is 0 for a finite `x`, NaN otherwise (summed in four
+        // lanes: one scalar sum would make the loop a chain of additions).
+        {
+            const V = @Vector(4, f64);
+            const hs = sh[q - 1 ..];
+            const ls = sl[q - 1 ..];
+            const mv: V = @splat(mult);
+            var k4: usize = 0;
+            while (k4 + 4 <= m) : (k4 += 4) {
+                const band = mv * @as(V, av[k4..][0..4].*);
+                const hsv = @as(V, hv[k4..][0..4].*) - band;
+                const lsv = @as(V, lv[k4..][0..4].*) + band;
+                chk4 += (hsv - hsv) + (lsv - lsv);
+                hs[k4..][0..4].* = hsv;
+                ls[k4..][0..4].* = lsv;
+            }
+            while (k4 < m) : (k4 += 1) {
+                const band = mult * av[k4];
+                const hsv = hv[k4] - band;
+                const lsv = lv[k4] + band;
+                chk += (hsv - hsv) + (lsv - lsv);
+                hs[k4] = hsv;
+                ls[k4] = lsv;
+            }
+        }
+        // The stop extrema, written from the lookback on (`hv` / `lv` reused).
+        const sw = m + q - 1;
+        window.rollExt(true, sh[0..sw], q, hv[0..m], &ua, &va);
+        window.rollExt(false, sl[0..sw], q, lv[0..m], &ua, &va);
+        const k0 = @min(m, lb -| a);
+        for (high_stop[a + k0 .. a + m], low_stop[a + k0 .. a + m], hv[k0..m], lv[k0..m]) |*ho, *lo, hx, lx| {
+            ho.* = core.to(T, hx);
+            lo.* = core.to(T, lx);
+        }
+        std.mem.copyForwards(f64, sh[0 .. q - 1], sh[m..][0 .. q - 1]);
+        std.mem.copyForwards(f64, sl[0 .. q - 1], sl[m..][0 .. q - 1]);
+        a += m;
+    }
+    return chk == 0.0 and @reduce(.Add, chk4) == 0.0;
+}
+
+/// `gpa` provides scratch: none for finite, non-zero input when `period` and
+/// `stop_period` are at most 128 (chunked vector extrema), `2 * (period +
+/// stop_period)` f64 for such input with a longer window (one pass of block-wise
+/// extrema; the generic core answers if that cannot be had), `2 * stop_period`
+/// for any other input (the generic core).
 pub fn cksp(comptime T: type, gpa: std.mem.Allocator, high: []const T, low: []const T, close: []const T, high_stop: []T, low_stop: []T, p: CkspParams) core.AllocError!usize {
     if (ckspBlocks(T, gpa, high, low, close, high_stop, low_stop, p)) |lb| return lb;
     return hist.batchAlloc(T, CkspCore, gpa, .{ high, low, close }, .{ high_stop, low_stop }, p);
@@ -743,6 +967,32 @@ test "zigzag: a bar index past 2^31 saturates the i32 pivot index instead of tra
     try std.testing.expectEqual(@as(i32, 1000), q.pivot_idx);
 }
 
+test "sar: the batch loop with the state in locals equals the generic core bit for bit" {
+    const gpa = std.testing.allocator;
+    const n = 3000;
+    const h = try gpa.alloc(f64, n);
+    defer gpa.free(h);
+    const l = try gpa.alloc(f64, n);
+    defer gpa.free(l);
+    const c = try gpa.alloc(f64, n);
+    defer gpa.free(c);
+    th.walkBars(h, l, c, 0x5a5);
+    const got = try gpa.alloc(f64, n);
+    defer gpa.free(got);
+    const want = try gpa.alloc(f64, n);
+    defer gpa.free(want);
+    for ([_]SarParams{ .{}, .{ .acceleration = 0.05, .maximum = 0.1 }, .{ .acceleration = 0.3, .maximum = 0.2 } }) |p| {
+        _ = try sar(f64, h, l, got, p);
+        _ = try hist.batch(f64, SarCoreT, .{ h, l }, .{want}, p, &.{});
+        try th.expectSameBits(want, got);
+        for (2..5) |m| {
+            _ = try sar(f64, h[0..m], l[0..m], got[0..m], p);
+            _ = try hist.batch(f64, SarCoreT, .{ h[0..m], l[0..m] }, .{want[0..m]}, p, &.{});
+            try th.expectSameBits(want[0..m], got[0..m]);
+        }
+    }
+}
+
 test "cksp: the block-wise pass equals the generic core bit for bit (f64 and f32), and steps aside for zeros, NaN and overflow" {
     const gpa = std.testing.allocator;
     const n = 700;
@@ -788,9 +1038,11 @@ test "cksp: the block-wise pass equals the generic core bit for bit (f64 and f32
     _ = try cksp(f32, gpa, &h32, &l32, &c32, &g32[0], &g32[1], p32);
     _ = try hist.batchAlloc(f32, CkspCore, gpa, .{ &h32, &l32, &c32 }, .{ &w32[0], &w32[1] }, p32);
     for (0..2) |k| for (g32[k], w32[k]) |a, b| try std.testing.expect(th.sameBits(a, b));
-    // an allocator with no room for the four buffers: the generic core answers
+    // windows up to `ck_max_w` need no scratch (the chunked pass); a longer one with no room for the four
+    // buffers: the generic core answers
     var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
-    try std.testing.expect(ckspBlocks(f64, fa.allocator(), &h, &l, &c, &got[0], &got[1], .{}) == null);
+    try std.testing.expect(ckspBlocks(f64, fa.allocator(), &h, &l, &c, &got[0], &got[1], .{}) != null);
+    try std.testing.expect(ckspBlocks(f64, fa.allocator(), &h, &l, &c, &got[0], &got[1], .{ .period = 300, .stop_period = 300 }) == null);
     // a zero, a NaN or an overflow: the generic core answers (null from the fast pass)
     var hz = h;
     hz[100] = 0.0;

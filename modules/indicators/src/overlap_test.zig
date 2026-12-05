@@ -700,3 +700,13 @@ test "frama: the batch steps the newer half-window extremes from their first ful
     // r1 = 3 - 0.5, r2 = 3 - 0, r = 3: the bar blends (a NaN extreme would answer the bar's price, 1.75).
     try testing.expect(got[6] != 1.75 and !std.math.isNan(got[6]));
 }
+
+test "kama: the chunked, pipelined steady run equals the stream bit for bit (several chunks, flat stretches)" {
+    var xs: [2500]f64 = undefined;
+    th.walk(&xs, 0x6a3a);
+    @memset(xs[900..960], xs[899]); // a flat window: the reset path inside a chunk
+    @memset(xs[1500..1530], 42.0);
+    for ([_]ind.KamaParams{ .{}, .{ .period = 2 }, .{ .period = 30 }, .{ .period = 1 }, .{ .period = 10, .unstable = .{ .bars = 7 } } }) |p| {
+        try th.checkOne(ind.KamaParams, ind.KamaStream, ind.kama, ind.kamaLookback, &xs, p);
+    }
+}

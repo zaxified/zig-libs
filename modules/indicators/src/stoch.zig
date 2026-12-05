@@ -94,6 +94,34 @@ pub fn kSeries(comptime T: type, hs: []const T, ls: []const T, cs: []const T, ou
     }
 }
 
+/// `kSeries` with a second series of scratch (`tmp.len == out.len`): the extremes of every window first (`hh` in
+/// `out`, `ll` in `tmp`), then the %K arithmetic four lanes at a time. In one loop each bar's division waits behind
+/// the extremum rescans of the bars around it.
+fn kSeriesSplit(comptime T: type, hs: []const T, ls: []const T, cs: []const T, out: []f64, tmp: []f64, period: usize) void {
+    const n = hs.len;
+    const lead = @min(period - 1, n);
+    for (out[0..lead]) |*o| o.* = std.math.nan(f64);
+    var hr = HiCore.Run{ .p = period, .idx1 = 0, .val = 0.0 };
+    var lr = LoCore.Run{ .p = period, .idx1 = 0, .val = 0.0 };
+    var i = lead;
+    while (i < n) : (i += 1) {
+        out[i] = hr.bar(T, hs, i);
+        tmp[i] = lr.bar(T, ls, i);
+    }
+    const V = @Vector(4, f64);
+    const VT = @Vector(4, T);
+    i = lead;
+    while (i + 4 <= n) : (i += 4) {
+        const hh: V = out[i..][0..4].*;
+        const ll: V = tmp[i..][0..4].*;
+        const close: V = @floatCast(@as(VT, cs[i..][0..4].*));
+        const range = hh - ll;
+        const flat = @abs(range) <= @as(V, @splat(0.00000000000001)) * (@abs(hh) + @abs(ll));
+        out[i..][0..4].* = @select(f64, flat, @as(V, @splat(0.0)), (close - ll) / range * @as(V, @splat(100.0)));
+    }
+    while (i < n) : (i += 1) out[i] = kOf(out[i], tmp[i], cs[i]);
+}
+
 /// Raw %K from the window's extremes (`KCore.step`'s arithmetic).
 inline fn kOf(hh: f64, ll: f64, close: f64) f64 {
     const range = hh - ll;
@@ -279,8 +307,8 @@ pub fn stoch(comptime T: type, gpa: std.mem.Allocator, high: []const T, low: []c
         owned = try gpa.alloc(f64, 2 * n);
         break :blk .{ owned[0..n], owned[n..] };
     };
-    // 1. raw %K -> a
-    kSeries(T, high, low, close, a, p.fastk);
+    // 1. raw %K -> a (b as scratch)
+    kSeriesSplit(T, high, low, close, a, b, p.fastk);
     // 2. slow %K = MA(raw %K) -> b
     maStage(try MaCore.init(plan.sk), a, b, plan.lb_k);
     // 3. slow %D = MA(slow %K) -> a (the raw %K is no longer needed)

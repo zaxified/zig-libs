@@ -160,6 +160,57 @@ pub const MacdfixCore = struct {
     }
 };
 
+/// The warm-up of `batch3` (bars `0 ..= lb`) as TA-Lib's tight loops, for the plain configuration (SMA seeds, no
+/// unstable bars, every period above 1): the two seed sums, the recurrences until the signal's seed, the signal's
+/// sum. Bitwise `MacdCore.step` bar by bar (the same sums in bar order, the same divisions and fused steps), which
+/// costs ~30 cycles a bar in its branches: at 1e3 bars the 34 warm-up bars were a sixth of the call. Leaves `c` with
+/// the three EMAs' `prev` and `n` (`steady()` true) and returns true; false (nothing done) otherwise.
+fn macdWarmFast(comptime T: type, c: *MacdCore, in: []const T, o_macd: []T, o_sig: []T, o_hist: []T) bool {
+    const ps = c.slow.p;
+    const pfast = c.fast.p;
+    const pg = c.sig.p;
+    if (ps < 2 or pfast < 2 or pg < 2 or c.slow.first or c.fast.first or c.sig.first) return false;
+    if (c.slow.u != 0 or c.fast.u != 0 or c.sig.u != 0 or c.n != 0) return false;
+    const lb = c.lb;
+    if (lb != ps - 1 + pg - 1 or c.skip_fast + pfast != ps or in.len <= lb) return false;
+    var ss: f64 = 0.0;
+    for (in[0..ps]) |x| ss += @as(f64, x);
+    var sf: f64 = 0.0;
+    for (in[c.skip_fast..ps]) |x| sf += @as(f64, x);
+    var s_prev = ss / core.pf(ps);
+    var f_prev = sf / core.pf(pfast);
+    var line = f_prev - s_prev;
+    var gs: f64 = line;
+    const sb = c.slow.beta;
+    const sk = c.slow.k;
+    const fb = c.fast.beta;
+    const fk = c.fast.k;
+    for (in[ps .. lb + 1]) |x| {
+        const xv: f64 = x;
+        s_prev = @mulAdd(f64, sb, s_prev, sk * xv);
+        f_prev = @mulAdd(f64, fb, f_prev, fk * xv);
+        line = f_prev - s_prev;
+        gs += line;
+    }
+    const g = gs / core.pf(pg);
+    const nan = std.math.nan(T);
+    @memset(o_macd[0..lb], nan);
+    @memset(o_sig[0..lb], nan);
+    @memset(o_hist[0..lb], nan);
+    o_macd[lb] = core.to(T, line);
+    o_sig[lb] = core.to(T, g);
+    o_hist[lb] = core.to(T, line - g);
+    c.slow.prev = s_prev;
+    c.fast.prev = f_prev;
+    c.sig.prev = g;
+    c.slow.n = lb + 1;
+    c.fast.n = lb + 1 - c.skip_fast;
+    c.sig.n = pg;
+    c.n = lb + 1;
+    c.sig_first = false;
+    return true;
+}
+
 fn batch3(comptime T: type, comptime Core: type, in: []const T, o_macd: []T, o_sig: []T, o_hist: []T, p: anytype) Error!usize {
     core.checkFloat(T);
     try core.checkLen(in.len, &.{ o_macd.len, o_sig.len, o_hist.len });
@@ -171,6 +222,9 @@ fn batch3(comptime T: type, comptime Core: type, in: []const T, o_macd: []T, o_s
         // Step through the warm-up (bars 0..lb: the last one is the first output), then the
         // three recurrences as one tight loop. `steady()` is only asked once, after the warm-up.
         var i: usize = 0;
+        if (Core == MacdCore and macdWarmFast(T, &c, in, o_macd, o_sig, o_hist)) {
+            i = c.lb + 1;
+        }
         const warm = @min(in.len, c.lb + 1);
         while (i < warm) : (i += 1) {
             const o = if (c.step(NoSrc{}, in[i])) |r| core.to(MacdOut(T), r) else last;
@@ -525,6 +579,25 @@ fn check3(comptime Stream: anytype, comptime batch: anytype, comptime lbFn: anyt
             try testing.expect(pk != null and th.sameBits(pk.?.signal, g.signal) and th.sameBits(pk.?.macd, g.macd));
         } else {
             try testing.expect(std.math.isNan(wa) and std.math.isNan(wb) and std.math.isNan(wh) and pk == null);
+        }
+    }
+}
+
+test "macd: the tight warm-up and the generic one give the stream's bits" {
+    var xs: [300]f64 = undefined;
+    th.walk(&xs, 0x3ac);
+    var a: [300]f64 = undefined;
+    var b: [300]f64 = undefined;
+    var h: [300]f64 = undefined;
+    for ([_]MacdParams{ .{}, .{ .fast = 26, .slow = 12, .signal = 9 }, .{ .fast = 2, .slow = 3, .signal = 2 }, .{ .fast = 5, .slow = 5, .signal = 3 }, .{ .signal = 1 }, .{ .unstable = .{ .bars = 4 } } }) |p| {
+        for ([_]usize{ 300, 35, 34, 33 }) |n| {
+            _ = try macd(f64, xs[0..n], a[0..n], b[0..n], h[0..n], p);
+            var st = try MacdStream(f64).init(p);
+            for (xs[0..n], a[0..n], b[0..n], h[0..n]) |x, wa, wb, wh| {
+                if (st.update(x)) |o| {
+                    try testing.expect(th.sameBits(o.macd, wa) and th.sameBits(o.signal, wb) and th.sameBits(o.hist, wh));
+                } else try testing.expect(std.math.isNan(wa) and std.math.isNan(wb) and std.math.isNan(wh));
+            }
         }
     }
 }
