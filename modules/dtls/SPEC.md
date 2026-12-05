@@ -992,8 +992,17 @@ into a duplicate of the no-retry test if the exchange stops taking effect.
 ## Backlog / deferred
 
 - **AES sequence-number mask key per epoch** (RFC 9147 §4.2.3): `snMaskDispatch` expands `sn_key` with std's AES on
-  every record. Keeping an `AesEncryptCtx` per epoch measured −12 % at 64 B and −6 % at 1400 B on a `send` + `recv`
-  (bench shield ABAB 2026-11-26), but `ctgrind.sh --check dtls` with `CTGRIND_CPU=x86_64` (soft AES) then reported
-  more contexts in the `hs` row (in-file 302 → 321, untainted control 177 → 269); native counts were unchanged. Not
-  kept until those contexts are read one by one and the portable expectation is either explained or avoided (e.g.
-  expanding the mask key through `aesgcm`'s constant-time core instead of std's table AES).
+  every record. Keeping an `AesEncryptCtx` per epoch (`DirKeys.sn_aes`, expanded in `installDir` next to `gcm`)
+  measured −12 % at 64 B and −6 % at 1400 B on a `send` + `recv` (bench shield ABAB 2026-11-26), but
+  `CTGRIND_CPU=x86_64` (soft AES) reports `hs` in-file 302 → 321 and untainted control 177 → 269 (2026-12-05
+  re-measured identically; native counts unchanged, AES-NI has no table lookups). Read through `--stacks` and a
+  per-signature diff against the unchanged tree: every added context is a "use of uninitialised value" inside
+  std's `crypto/aes/soft.zig` `expandKey` (`func` = SubWord's S-box lookup and its `readInt`), reached from
+  `installDir` through `Aes128.initEnc` (+30, +23 `readInt`) and `Aes256.initEnc` (+37, +2) — table lookups
+  indexed by the bytes of the secret `sn_key`, i.e. the SECRET side, not public data. The untainted control rises
+  too (the same sites report there). Making the
+  expansion a `noinline` helper (one stack for all inlined `installDir` sites) changed no count. Not kept: the
+  rise is inherent to std's soft key expansion at a new call site, not an artefact. The only way to add no
+  contexts is an AES core that is constant time in software, which `aesgcm` does not expose (its `Generic` backend
+  is std's `crypto.core.aes` as well, and its pub surface has no single-block encrypt): needs a new `aesgcm`
+  API (`Context`-level single-block encrypt with a precomputed schedule) or a bitsliced core, decided by the owner.
