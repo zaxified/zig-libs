@@ -34,7 +34,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 
 **Go `x/crypto/ssh` parity (P3, re-assessed 2026-12-04).** Feature by feature against the yardstick
 library the owner named. Since 2026-12-04 every row is done or carries its reason (Backlog: agent key
-management and forwarding, `@cert-authority` as a `CertChecker` source; omitted: DSA, RC4, server-side
+management and forwarding; omitted: DSA, RC4, server-side
 SHA-1 `ssh-rsa`), so the Scope word is `parity`.
 
 | Go feature | Here | Status |
@@ -45,7 +45,7 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
 | `Signer`, `NewCertSigner`, `Certificate`, `CertChecker` (`CheckCert`, `CheckHostKey`, `Authenticate`) | `userauth.Signer`/`KeySigner`, `certs` | done (2026-12-04) |
 | `agent.Client` `List` / `Sign` / `SignWithFlags`, agent keys as signers | `agent` | done (2026-12-04) |
 | `agent` key management (`Add`, `Remove`, `Lock`), `ForwardToAgent` / `RequestAgentForwarding` | — | Backlog: a library client signing with the user's running agent needs neither |
-| `knownhosts` (`New`, `Line`, hashed hosts, `@revoked`) | `knownhosts` | done; `@cert-authority` as a `CertChecker` trust source: Backlog (small) |
+| `knownhosts` (`New`, `Line`, hashed hosts, `@revoked`) | `knownhosts` | done, `@cert-authority` as a `CertChecker` trust source too (`HostAuthorities`, 2026-12-05) |
 | Sessions: exec, shell, subsystem, pty, env, signals, exit status, several channels | `connection` | done |
 | `direct-tcpip` / `tcpip-forward` | `connection` (client), `serverconn` (server: handed to the application, which owns the sockets) | done |
 | Server API handing channels and requests to the application (`NewServerConn`, `NewChannel` Accept/Reject, `Request` Reply, global requests, `Conn.OpenChannel`/`SendRequest`, `Permissions`) | `serverconn` (`newServerConn`, `ServerConn.next`, `Channel`) | done (2026-12-04; pulled events instead of Go channels; podman lane: exec stream, `-W`, `-R`) |
@@ -333,7 +333,9 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
   (OpenSSH goes to 16384). `knownhosts.check` decides in OpenSSH's order: `@revoked` -> accept ->
   same-type mismatch -> unknown; wildcards, negation, `[host]:port` and hashed `|1|` entries
   (byte-equal to `ssh-keygen -H`) are matched; `writeLine` writes a plain or hashed line. A
-  `@cert-authority` line is parsed and never treated as a host key.
+  `@cert-authority` line is parsed, never treated as a host key, and answered by `knownhosts.HostAuthorities`
+  (`CertChecker.is_host_authority`; tests: patterns, negation, port form, `@revoked` CA, plain line is no CA;
+  not run against OpenSSH's own `@cert-authority` evaluation beyond the existing interop test).
 - **Algorithm menu.** Besides the defaults above, the cipher/MAC set is Go's non-legacy set; host and
   user keys cover ed25519, ssh-mldsa44-ed25519, rsa-sha2-256/512 and ecdsa nistp256/384/521 (loading,
   signing, verifying; passphrase-protected ed25519, ecdsa-p256 and ssh-mldsa44-ed25519 OpenSSH keys load; a wrong or missing passphrase is refused). Group exchange: the client asks
@@ -783,9 +785,6 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
   `session-bind@openssh.com` extension, and `auth-agent@openssh.com` forwarding (a channel type the
   server would open back to the client). Go has all of them; a library client signing with an agent the
   user already runs needs none, so they wait for a consumer.
-- **`@cert-authority` lines of `known_hosts` as a `CertChecker.is_host_authority`.** `knownhosts.zig`
-  parses the line but does not yet answer "is this CA trusted for this host"; today the caller writes that
-  callback (Go's `knownhosts.New` does it for you). Small: the host-pattern matcher exists.
 
 ## Roadmap
 
@@ -793,8 +792,7 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
   implementation"): a server API in Go's shape (channels and requests handed to the application, which
   also lifts the batch-handler and server-side `signal`/`exit-signal` limits), streamlocal,
   GSSAPI and the legacy opt-ins: all done 2026-12-04 (see the parity table). What remains of the
-  phase is the Backlog rows (agent key management and forwarding, `@cert-authority` as a
-  `CertChecker` source) and a live Kerberos run of `gssapi-with-mic` (Anchoring, named gap).
+  phase is the Backlog row (agent key management and forwarding) and a live Kerberos run of `gssapi-with-mic` (Anchoring, named gap).
 - **SFTP client** (draft-ietf-secsh-filexfer-02 v3). File transfer is the other reason people use SSH from a
   library (russh and libssh2 have it). Decided 2026-12-04: its own module (`sftp`) on top of this
   module's `subsystem` channel, not part of `ssh`. Reasons: Go keeps it out of `x/crypto/ssh` too (it is

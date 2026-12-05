@@ -10,8 +10,9 @@
 //!     negates; a non-22 port is spelled `[host]:port`; or one hashed entry
 //!     `|1|base64(salt)|base64(HMAC-SHA1(salt, name))`;
 //!   - `@revoked` — this key is refused for every host, whatever else says;
-//!   - `@cert-authority` — a CA for host certificates (not supported here
-//!     yet: certificates are the Go-parity plan's P3), skipped.
+//!   - `@cert-authority` — a CA trusted for host certificates of the hosts
+//!     the patterns name; not a host key (`check` skips it), answered by
+//!     `HostAuthorities` for `certs.CertChecker.is_host_authority`.
 //!
 //! The name looked up is the host lowercased, as OpenSSH's client does before
 //! it consults the file (and `ssh-keygen -H` before it hashes): `host` for
@@ -26,6 +27,7 @@
 const std = @import("std");
 const keys = @import("keys.zig");
 const transport = @import("transport.zig");
+const certs = @import("certs.zig");
 
 const HmacSha1 = std.crypto.auth.hmac.HmacSha1;
 const b64 = std.base64.standard;
@@ -218,6 +220,43 @@ pub const KnownHosts = struct {
     }
 };
 
+/// `@cert-authority` lines of `known_hosts` text as the answer to "is this CA
+/// trusted to sign a host certificate for `host`:`port`" (Go `knownhosts.New`
+/// does it for `CertChecker.IsHostAuthority`). A CA is trusted when a
+/// `@cert-authority` line names the host and carries exactly the CA's key and
+/// no `@revoked` line carries that key. `text` must outlive the checker.
+///
+///     var ha: knownhosts.HostAuthorities = .{ .text = known_hosts_text };
+///     var checker: certs.CertChecker = .{ .clock = clock, .is_host_authority = ha.hostAuthority() };
+pub const HostAuthorities = struct {
+    text: []const u8,
+
+    pub fn isHostAuthority(self: *const HostAuthorities, ca: keys.PublicKey, host: []const u8, port: u16) bool {
+        var name_buf: [max_name_len]u8 = undefined;
+        const name = lookupName(&name_buf, host, port) orelse return false;
+        var buf: [keys.max_blob_len]u8 = undefined;
+        var it = Iterator.init(self.text);
+        while (it.next(&buf)) |e| {
+            if (e.marker == .revoked and e.key.eql(ca)) return false;
+        }
+        it = Iterator.init(self.text);
+        while (it.next(&buf)) |e| {
+            if (e.marker == .cert_authority and e.key.eql(ca) and matchPatterns(e.patterns, name)) return true;
+        }
+        return false;
+    }
+
+    fn authorityFn(ctx: *anyopaque, ca: keys.PublicKey, host: []const u8, port: u16) bool {
+        const self: *const HostAuthorities = @ptrCast(@alignCast(ctx));
+        return self.isHostAuthority(ca, host, port);
+    }
+
+    /// For `CertChecker.is_host_authority`; the checker keeps `self`.
+    pub fn hostAuthority(self: *HostAuthorities) certs.CertChecker.HostAuthorityCheck {
+        return .{ .ctx = self, .checkFn = authorityFn };
+    }
+};
+
 /// A `transport.HostKeyVerifier` that accepts exactly one key (Go's
 /// `FixedHostKey`); `blob` is borrowed for the verifier's lifetime.
 pub const FixedHostKey = struct {
@@ -345,6 +384,42 @@ test "check: accept, mismatch, unknown type, revoked, port form" {
     while (it.next(&b4)) |_| n += 1;
     try tt.expectEqual(@as(usize, 4), n);
     try tt.expectEqual(@as(usize, 1), it.skipped);
+}
+
+test "HostAuthorities: @cert-authority lines answer is_host_authority" {
+    var b1: [keys.max_blob_len]u8 = undefined;
+    var b2: [keys.max_blob_len]u8 = undefined;
+    var b3: [keys.max_blob_len]u8 = undefined;
+    const ca = try keys.PublicKey.parse(blobOf(&b1, hv.ed25519_enc_cbc_pub_b64));
+    const other = try keys.PublicKey.parse(blobOf(&b2, hv.ed25519_enc_ctr_pub_b64));
+    const plain = try keys.PublicKey.parse(blobOf(&b3, hv.ed25519_pub_b64));
+    var ha: HostAuthorities = .{ .text = "# CAs\n" ++
+        "@cert-authority *.lan,!evil.lan ssh-ed25519 " ++ hv.ed25519_enc_cbc_pub_b64 ++ " lan CA\n" ++
+        "@cert-authority [gw.example]:2222 ssh-ed25519 " ++ hv.ed25519_enc_ctr_pub_b64 ++ "\n" ++
+        "plain.lan ssh-ed25519 " ++ hv.ed25519_pub_b64 ++ "\n" ++
+        "broken\n" };
+    // The pattern, case-insensitively, and the CA's own key.
+    try tt.expect(ha.isHostAuthority(ca, "box.lan", 22));
+    try tt.expect(ha.isHostAuthority(ca, "BOX.LAN", 22));
+    // Off port 22 the name looked up is `[box.lan]:2222`, which `*.lan` does not match.
+    try tt.expect(!ha.isHostAuthority(ca, "box.lan", 2222));
+    try tt.expect(!ha.isHostAuthority(ca, "evil.lan", 22));
+    try tt.expect(!ha.isHostAuthority(ca, "box.example", 22));
+    try tt.expect(!ha.isHostAuthority(other, "box.lan", 22));
+    // A port-qualified line.
+    try tt.expect(ha.isHostAuthority(other, "gw.example", 2222));
+    try tt.expect(!ha.isHostAuthority(other, "gw.example", 22));
+    // A plain host key line is not a CA, an empty host never matches.
+    try tt.expect(!ha.isHostAuthority(plain, "plain.lan", 22));
+    try tt.expect(!ha.isHostAuthority(ca, "", 22));
+    // @revoked beats the authority line, for any host.
+    var rv: HostAuthorities = .{ .text = "@cert-authority * ssh-ed25519 " ++ hv.ed25519_enc_cbc_pub_b64 ++ "\n" ++
+        "@revoked other.lan ssh-ed25519 " ++ hv.ed25519_enc_cbc_pub_b64 ++ "\n" };
+    try tt.expect(!rv.isHostAuthority(ca, "box.lan", 22));
+    // Through the CertChecker hook shape.
+    const h = ha.hostAuthority();
+    try tt.expect(h.checkFn(h.ctx, ca, "box.lan", 22));
+    try tt.expect(!h.checkFn(h.ctx, other, "box.lan", 22));
 }
 
 test "check: a host known only under another key type is unknown, not mismatched" {
