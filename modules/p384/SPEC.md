@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-10-13 (200,000 runs clean, P384_FUZZ, 8 jobs × 25,000, every reach label hit) · ct 2026-10-13 (ctgrind mul/keygen/sign/ecdh: secret tainted, 0 in-file; positive control `vartime` flags 11) · panic 2026-10-30 (sweep + blind review: nothing to fix (DER max already covers 48×0xff); pin tests only)
 
-**Performance:** ref 0.40–0.58× OpenSSL 3.5.5 · fastest ? (measured 2026-10-20)
+**Performance:** ref 0.40–0.58× OpenSSL 3.5.5 · fastest 1.10× AWS-LC 5.5.0 (aws-lc-sys 0.44.0) (ECDH; keygen 0.79×, sign 0.57×, verify 0.89×) (measured 2026-12-05, `bench-p384`, median of 7 interleaved runs)
 
 **Known defects:** none recorded
 
@@ -27,14 +27,14 @@ and `openssl speed` / Go's own `go test -bench` only, RustCrypto and aws-lc by t
 | [openssl/openssl](https://github.com/openssl/openssl) — **reference** | C | Apache-2.0 | 30.9k | openssl-4.0.3 (2026-09-29); measured 3.5.5 | ECDH, ECDSA over any digest, PKCS#8/SPKI/PEM keys in the same library. Measured on the author's host (2026-10-13, three alternating rounds): ECDH 424–446 µs, sign 257–264 µs, verify 595–609 µs — this module 0.95–1.00×, 0.60–0.61×, 0.82–0.84× (*Performance*). |
 | [Go `crypto/ecdh` + `crypto/ecdsa`](https://pkg.go.dev/crypto/ecdsa) `P384()` | Go | BSD-3-Clause | 139k | go1.27.2; measured go1.26.0 | ECDH, ECDSA with RFC 6979 when `rand` is nil (docs), constant-time private-key operations (docs); keys through `crypto/x509`. Go's own benchmarks on the same host (2026-10-13, 3 runs): sign 305–315 µs, verify 868–876 µs, key generation 181–186 µs — this module 0.51×, 0.58×, 0.59×. (`BenchmarkECDH` 774–785 µs is not comparable: what it times per op is not stated in its docs.) |
 | [RustCrypto/elliptic-curves](https://github.com/RustCrypto/elliptic-curves) `p384` | Rust | Apache-2.0 OR MIT | 878 | crate 0.14.0 (2026-07-08); pushed 2026-10-05 | ECDH and ECDSA behind features, PKCS#8/SPKI/PEM codecs, hash-to-curve (README); README warns it was never audited. Not measured. |
-| [aws/aws-lc](https://github.com/aws/aws-lc) | C/asm | Apache-2.0 OR ISC (LICENSE read; API says NOASSERTION) | 839 | v5.11.0 (2026-10-01) | Likely the **fastest** P-384 in the field (s2n-bignum kernels with formal proofs *(inferred, not measured)*) — hence `fastest ?`. |
+| [aws/aws-lc](https://github.com/aws/aws-lc) | C/asm | Apache-2.0 OR ISC (LICENSE read; API says NOASSERTION) | 839 | v5.11.0 (2026-10-01) | Likely the **fastest** P-384 in the field (s2n-bignum kernels with formal proofs) — measured 2026-12-05 (`zig build bench-p384`): ours/aws-lc keygen 0.79, ECDH 1.10, sign 0.57, verify 0.89. |
 | Zig `std.crypto.ecc.P384` + `sign.ecdsa` | Zig | MIT | — | Zig 0.16.0 | Portable fiat-crypto field, complete formulas and a generic windowed ladder, no base table. Same host, same bench (`bench.zig`, 2026-10-13): ECDH 1140–1167 µs, sign 1293–1311 µs, verify 2391–2456 µs — this module 0.37×, 0.12×, 0.21×. std's deterministic nonces are not RFC 6979 (it mixes a zero noise block in), so its signatures differ from ours and from OpenSSL's. |
 
 **Where we are ahead:** of Zig `std` by 2.7–8× on every operation, with the same `limbs`
 representation (`Fe` converts one to one) and std's API shape; at or below OpenSSL 3.5.5 on every
 measured operation and about twice Go's speed on the same host; RFC 6979 signatures byte-identical
 to OpenSSL's; ctgrind-checked secret paths and a dead-stack burn. **Where we are behind:** no
-measured fastest (aws-lc); no hash-to-curve in this module (RFC 9380 P384_XMD:SHA-384_SSWU — RustCrypto has it; `voprf` carries its own
+ECDH 1.10× aws-lc (the only row behind it; keygen/sign/verify are ahead, *Performance*); no hash-to-curve in this module (RFC 9380 P384_XMD:SHA-384_SSWU — RustCrypto has it; `voprf` carries its own
 built on `Fe`; → *What is deliberately not done*); asm only on amd64 with ADX, BMI2 and AVX (elsewhere the portable product, ~1.4× slower field).
 Key codecs (PKCS#8/SPKI/PEM) deliberately live with the consumers, as in `p521`.
 
@@ -222,7 +222,7 @@ independent products written next to each other in the Jacobian formulas (the co
 tail with the next block's head only when the next does not wait for it), and the ECDSA x-check without
 an affine conversion (`xEqualsDoubleBasePublic`). Dropped: `*m` operands instead of pointer registers
 plus a `memory` clobber (Zig 0.17 passes the address of a slot holding the pointer; the products came out
-wrong). What remains against aws-lc is the per-product cost of the asm blocks and the rest of ECDH (its two field
+wrong). `zig build bench-p384` (`tools/bench.zig`, ours in-process against `tools/rust_bench`: AWS-LC 5.5.0 through aws-lc-sys 0.44.0 `EC_KEY`/`ECDSA_do_sign`/`ECDH_compute_key`, pinned like hpke's, built offline with cargo; interop gate first: its verifier takes our signature, ours takes its, ECDH secrets equal) puts keygen at 0.79, ECDH 1.10, sign 0.57 (ours RFC 6979, theirs a random nonce), verify 0.89 times aws-lc's time (median of 7 interleaved runs, pinned to one shielded core, user-mode cycles, 2026-12-05; run-to-run spread 2–5 %, keygen 75 % from one outlier run, median stable). What remains against aws-lc is the per-product cost of the asm blocks and the rest of ECDH (its two field
 inversions now run as safegcd).
 
 ## What is deliberately not done
@@ -251,4 +251,4 @@ inversions now run as safegcd).
 ## Backlog / deferred
 
 - **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `p384_montjdouble`/`p384_montjadd`, `bignum_montmul_p384`/`bignum_montsqr_p384`. Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here).
-- **Measure the fastest in the field** (aws-lc) — until then `fastest ?`.
+- **Closed 2026-12-05: fastest in the field measured** (AWS-LC 5.5.0, `bench-p384`): worst row ECDH 1.10×, inside P1's 1.25×. What stays open: ECDH is the one row behind aws-lc's s2n-bignum code (spread 2.6 %); the arm64 path above would be measured on the CI's arm64 runners.
