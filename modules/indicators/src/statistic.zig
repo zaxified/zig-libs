@@ -866,14 +866,26 @@ fn countBoth(s: []const f64, x: f64, old: f64) [2]usize {
     const zero: U = @splat(0);
     var le: U = zero;
     var lt: U = zero;
+    var le2: U = zero;
+    var lt2: U = zero;
     var i: usize = 0;
-    while (i + L <= s.len) : (i += L) {
+    // Two vectors per round, two pairs of counters: half the loop overhead for the ~25 rounds of a 100-bar window.
+    while (i + 2 * L <= s.len) : (i += 2 * L) {
+        const v: V = s[i..][0..L].*;
+        const w: V = s[i + L ..][0..L].*;
+        le += @select(u64, v <= xv, one, zero);
+        lt += @select(u64, v < ov, one, zero);
+        le2 += @select(u64, w <= xv, one, zero);
+        lt2 += @select(u64, w < ov, one, zero);
+    }
+    if (i + L <= s.len) {
         const v: V = s[i..][0..L].*;
         le += @select(u64, v <= xv, one, zero);
         lt += @select(u64, v < ov, one, zero);
+        i += L;
     }
-    var a: usize = @reduce(.Add, le);
-    var b: usize = @reduce(.Add, lt);
+    var a: usize = @reduce(.Add, le + le2);
+    var b: usize = @reduce(.Add, lt + lt2);
     while (i < s.len) : (i += 1) {
         a += @intFromBool(s[i] <= x);
         b += @intFromBool(s[i] < old);
@@ -903,12 +915,45 @@ fn sortedReplace(s: []f64, old: f64, new: f64) void {
 fn replaceAt(s: []f64, pos: usize, low: usize, new: f64) void {
     const j = @min(low, s.len - 1);
     if (j < pos) {
-        @memmove(s[j .. pos - 1], s[j + 1 .. pos]);
+        shiftDown1(s[j..pos]);
         s[pos - 1] = new;
     } else {
-        @memmove(s[pos + 1 .. j + 1], s[pos..j]);
+        shiftUp1(s[pos .. j + 1]);
         s[pos] = new;
     }
+}
+
+/// `@memmove(s[0 .. s.len - 1], s[1..])` inline, four lanes at a time from the low end (every load is ahead of
+/// the stores that could overwrite it). The shifts here are a few dozen values: compiler-rt's `memmove` call and
+/// size dispatch cost more than the move (percentile 1.20x of TA-Lib, whose glibc `memmove` is cheaper).
+inline fn shiftDown1(s: []f64) void {
+    if (s.len < 2) return;
+    const V = @Vector(4, f64);
+    const m = s.len - 1;
+    if (m < 4) {
+        for (0..m) |i| s[i] = s[i + 1];
+        return;
+    }
+    // The last four moves loaded first and stored last: they overlap the loop's last stores with the same values,
+    // and no scalar tail loop (a second loop exit to mispredict) is needed.
+    const tail: V = s[m - 3 ..][0..4].*;
+    var i: usize = 0;
+    while (i + 4 <= m) : (i += 4) s[i..][0..4].* = @as(V, s[i + 1 ..][0..4].*);
+    s[m - 4 ..][0..4].* = tail;
+}
+
+/// `@memmove(s[1..], s[0 .. s.len - 1])` inline, four lanes at a time from the high end.
+inline fn shiftUp1(s: []f64) void {
+    if (s.len < 2) return;
+    const V = @Vector(4, f64);
+    var e = s.len - 1; // values s[0..e] move to s[1..e + 1]
+    if (e < 4) {
+        while (e > 0) : (e -= 1) s[e] = s[e - 1];
+        return;
+    }
+    const head: V = s[0..4].*; // the first four moves (s[1..5] = s[0..4]), stored last as in `shiftDown1`
+    while (e >= 4) : (e -= 4) s[e - 3 ..][0..4].* = @as(V, s[e - 4 ..][0..4].*);
+    s[1..5].* = head;
 }
 
 pub const MedianParams = struct { period: usize = 30 };
@@ -1055,9 +1100,10 @@ pub const PercentileCore = struct {
     fn computeAt(self: *const @This(), x: f64, pos: usize) f64 {
         const retained = self.sorted[0 .. self.p - 1];
         const k = self.rank - 1;
-        if (k < pos) return retained[k];
-        if (k == pos) return x;
-        return retained[k - 1];
+        // Selects, not branches: on a random walk `pos` falls on either side of the rank about half the time.
+        // (`retained` holds `period - 1 >= 1` values, so index `k -| 1` is in range.)
+        const v = retained[if (k < pos) k else k -| 1];
+        return if (k == pos) x else v;
     }
     pub fn peekStep(self: *const PercentileCore, _: anytype, b: In) ?f64 {
         if (self.n + 1 < self.p) return null;

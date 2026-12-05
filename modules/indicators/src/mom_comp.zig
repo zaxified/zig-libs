@@ -1021,6 +1021,142 @@ pub const WAVETREND = struct {
         self.prev_esa = self.esa.prev;
         return .{ .wt1 = w1, .wt2 = t / pf(self.sig.p) };
     }
+    /// The steady loop chunk by chunk (`wt_chunk` bars), bitwise `steadyStep`: the typical prices and (later) the
+    /// `ci` and `wt2` divisions four lanes at a time; the two channel EMAs as one scalar pass, the `wt1` EMA and the
+    /// signal sum as another, the second software-pipelined one chunk behind the first (fused per bar, the division
+    /// between them and the four recurrences fill the reorder buffer with a few bars).
+    pub const has_fill = true;
+    pub fn steadyFill(self: *Self, ins: anytype, outs: anytype, from: usize) void {
+        const O = @typeInfo(@TypeOf(outs[0])).pointer.child;
+        const T = @typeInfo(@TypeOf(ins.high)).pointer.child;
+        const n = ins.high.len;
+        const sl = self.ring.buf.len;
+        if (sl > wt_max_signal) {
+            for (from..n) |i| {
+                const r = self.steadyStep({}, .{ .high = ins.high[i], .low = ins.low[i], .close = ins.close[i] });
+                outs[0][i] = core.to(O, r.wt1);
+                outs[1][i] = core.to(O, r.wt2);
+            }
+            return;
+        }
+        const V = @Vector(4, f64);
+        const VT = @Vector(4, T);
+        const hl = sl - 1; // the wt1 values ahead of a chunk that its signal windows still hold
+        var wh: [wt_max_signal + wt_chunk]f64 = undefined;
+        for (0..hl) |j| wh[j] = self.ring.buf[(self.slot + 1 + j) % sl];
+        var esa = self.esa.prev;
+        const eb = self.esa.beta;
+        const ek = self.esa.k;
+        var dp = self.d.prev;
+        const db = self.d.beta;
+        const dk = self.d.k;
+        var wp = self.wt1.prev;
+        const wb = self.wt1.beta;
+        const wk = self.wt1.k;
+        const w_copy = self.wt1.p == 1;
+        var pap = self.prev_ap;
+        var pes = self.prev_esa;
+        var sum = self.sig.sum;
+        const sp: V = @splat(pf(self.sig.p));
+        std.debug.assert(self.esa.p > 1 and self.d.p > 1); // channel >= 2
+        var ap: [wt_chunk]f64 = undefined;
+        var num: [wt_chunk]f64 = undefined;
+        var dv: [wt_chunk]f64 = undefined;
+        var ci: [wt_chunk]f64 = undefined; // of the chunk one behind
+        var tt: [wt_chunk]f64 = undefined;
+        const Chunk = struct { start: usize, m: usize };
+        var ready: ?Chunk = null; // `ci` holds this chunk
+        var next = from;
+        while (true) {
+            const c1: ?Chunk = if (next < n) .{ .start = next, .m = @min(wt_chunk, n - next) } else null;
+            const c2 = ready;
+            if (c1 == null and c2 == null) break;
+            const m1 = if (c1) |c| c.m else 0;
+            const m2 = if (c2) |c| c.m else 0;
+            const a1 = if (c1) |c| c.start else 0;
+            const a2 = if (c2) |c| c.start else 0;
+            // Typical prices of chunk c1.
+            var q: usize = 0;
+            while (q + 4 <= m1) : (q += 4) {
+                const h: V = @floatCast(@as(VT, ins.high[a1 + q ..][0..4].*));
+                const l: V = @floatCast(@as(VT, ins.low[a1 + q ..][0..4].*));
+                const cl: V = @floatCast(@as(VT, ins.close[a1 + q ..][0..4].*));
+                ap[q..][0..4].* = (h + l + cl) / @as(V, @splat(3.0));
+            }
+            while (q < m1) : (q += 1) ap[q] = (@as(f64, ins.high[a1 + q]) + @as(f64, ins.low[a1 + q]) + @as(f64, ins.close[a1 + q])) / 3.0;
+            // The channel EMAs of chunk c1 with wt1 and the signal sum of chunk c2.
+            const common = @min(m1, m2);
+            for (0..common) |k| {
+                const x = ap[k];
+                esa = @mulAdd(f64, eb, esa, ek * x);
+                var nu = x - esa;
+                if (x == pap and esa == pes) nu = 0.0;
+                dp = @mulAdd(f64, db, dp, dk * @abs(nu));
+                pap = x;
+                pes = esa;
+                num[k] = nu;
+                dv[k] = dp;
+                const w1 = if (w_copy) ci[k] else @mulAdd(f64, wb, wp, wk * ci[k]);
+                wp = w1;
+                wh[hl + k] = w1;
+                sum += w1;
+                tt[k] = sum;
+                sum -= wh[k];
+            }
+            for (common..m1) |k| {
+                const x = ap[k];
+                esa = @mulAdd(f64, eb, esa, ek * x);
+                var nu = x - esa;
+                if (x == pap and esa == pes) nu = 0.0;
+                dp = @mulAdd(f64, db, dp, dk * @abs(nu));
+                pap = x;
+                pes = esa;
+                num[k] = nu;
+                dv[k] = dp;
+            }
+            for (common..m2) |k| {
+                const w1 = if (w_copy) ci[k] else @mulAdd(f64, wb, wp, wk * ci[k]);
+                wp = w1;
+                wh[hl + k] = w1;
+                sum += w1;
+                tt[k] = sum;
+                sum -= wh[k];
+            }
+            // Outputs of chunk c2: wt1 and the signal average.
+            if (c2 != null) {
+                q = 0;
+                while (q + 4 <= m2) : (q += 4) {
+                    const w2 = @as(V, tt[q..][0..4].*) / sp;
+                    inline for (0..4) |e| {
+                        outs[0][a2 + q + e] = core.to(O, wh[hl + q + e]);
+                        outs[1][a2 + q + e] = core.to(O, w2[e]);
+                    }
+                }
+                while (q < m2) : (q += 1) {
+                    outs[0][a2 + q] = core.to(O, wh[hl + q]);
+                    outs[1][a2 + q] = core.to(O, tt[q] / pf(self.sig.p));
+                }
+                std.mem.copyForwards(f64, wh[0..hl], wh[m2..][0..hl]);
+            }
+            // ci of chunk c1 (`scaled > 0 ? num / scaled : 0`), for the next round.
+            if (c1 != null) {
+                q = 0;
+                const zero: V = @splat(0.0);
+                while (q + 4 <= m1) : (q += 4) {
+                    const scaled = @as(V, @splat(0.015)) * @as(V, dv[q..][0..4].*);
+                    ci[q..][0..4].* = @select(f64, scaled > zero, @as(V, num[q..][0..4].*) / scaled, zero);
+                }
+                while (q < m1) : (q += 1) {
+                    const scaled = 0.015 * dv[q];
+                    ci[q] = if (scaled > 0.0) num[q] / scaled else 0.0;
+                }
+            }
+            ready = c1;
+            next += m1;
+        }
+        // The core is left where `from` found it apart from the bar count: the batch (`vs.run`) never steps it again.
+        self.n += n - from;
+    }
     pub fn step(self: *Self, _: anytype, b: In) ?Out {
         const n_ap = self.n;
         self.n += 1;
@@ -1034,6 +1170,10 @@ pub const WAVETREND = struct {
         return mu.peekRings(Self, self, src, b);
     }
 };
+/// `WAVETREND.steadyFill`'s chunk (bars), and the longest signal window it runs chunked.
+const wt_chunk = 256;
+const wt_max_signal = 256;
+
 pub fn wavetrendLookback(p: WavetrendParams) Error!usize {
     try WAVETREND.validate(p);
     return WAVETREND.lookback(p);
@@ -1073,6 +1213,11 @@ test "comp group: batch == streaming, lookback == NaN lead" {
     try mu.checkCore(TSI, .{ .first = 2, .second = 2, .unstable = .auto4 }, 200, 20);
     try mu.checkCore(WAVETREND, .{}, 200, 21);
     try mu.checkCore(WAVETREND, .{ .channel = 2, .average = 1, .signal = 1, .unstable = .{ .bars = 2 } }, 100, 22);
+    // long enough for the chunked, pipelined steady fill (several chunks), and past its signal cap
+    try mu.checkCore(WAVETREND, .{}, 3000, 23);
+    try mu.checkCore(WAVETREND, .{ .channel = 2, .average = 1, .signal = 1 }, 2000, 24);
+    try mu.checkCore(WAVETREND, .{ .average = 5, .signal = 7 }, 1500, 25);
+    try mu.checkCore(WAVETREND, .{ .signal = 300 }, 2000, 26);
 }
 
 test "comp group: f32 path" {

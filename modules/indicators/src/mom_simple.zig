@@ -1710,25 +1710,106 @@ pub fn mfi(comptime T: type, high: []const T, low: []const T, close: []const T, 
         neg_r[j % per] = f.neg;
         prev = a;
     }
-    var cc = c;
-    var slot = k % per;
+    // The rest chunk by chunk in three passes: the typical prices and flows four bars at a time (`MFI.tp`,
+    // `MFI.flowTp`, lane by lane), the two running sums with the empty-window reset (`MFI.tail`'s, scalar: a
+    // latency chain), then the ratio four bars at a time. Fused, the two divisions per bar and the sums' chain
+    // fill the reorder buffer with ~3 bars. `fp` / `fn_` hold the flows of the `per` bars before the chunk, then
+    // the chunk's.
+    var fp: [mfi_ring_cap + mfi_chunk]f64 = undefined;
+    var fn_: [mfi_ring_cap + mfi_chunk]f64 = undefined;
+    for (0..per) |j| {
+        fp[j] = pos_r[(j + 1) % per];
+        fn_[j] = neg_r[(j + 1) % per];
+    }
+    var tpa: [mfi_chunk + 1]f64 = undefined;
+    var nm: [mfi_chunk]bool = undefined;
+    var sp: [mfi_chunk]f64 = undefined;
+    var sn: [mfi_chunk]f64 = undefined;
+    var pos = c.pos;
+    var neg = c.neg;
+    var null_run = c.null_run;
+    var tp_prev = c.tp_prev;
+    const V = @Vector(4, f64);
+    const VT = @Vector(4, T);
+    const zero: V = @splat(0.0);
     var i = k;
-    while (i < n) : (i += 1) {
-        cc.pos -= pos_r[slot];
-        cc.neg -= neg_r[slot];
-        const b = src.at(i);
-        const a = MFI.tp(b);
-        const f = MFI.flowTp(a, cc.tp_prev, b.volume);
-        cc.tp_prev = a;
-        pos_r[slot] = f.pos;
-        neg_r[slot] = f.neg;
-        slot += 1;
-        if (slot == per) slot = 0;
-        cc.n += 1;
-        out[i] = core.to(T, cc.tail(f, i).?);
+    while (i < n) {
+        const m = @min(mfi_chunk, n - i);
+        // Typical prices of bars i - 1 .. i + m.
+        tpa[0] = tp_prev;
+        var q: usize = 0;
+        while (q + 4 <= m) : (q += 4) {
+            const h: V = @floatCast(@as(VT, high[i + q ..][0..4].*));
+            const l: V = @floatCast(@as(VT, low[i + q ..][0..4].*));
+            const cl: V = @floatCast(@as(VT, close[i + q ..][0..4].*));
+            tpa[1 + q ..][0..4].* = (h + l + cl) / @as(V, @splat(3.0));
+        }
+        while (q < m) : (q += 1) tpa[1 + q] = MFI.tp(src.at(i + q));
+        tp_prev = tpa[m];
+        // Flows (`flowTp`).
+        q = 0;
+        while (q + 4 <= m) : (q += 4) {
+            const a: V = tpa[1 + q ..][0..4].*;
+            const pv: V = tpa[q..][0..4].*;
+            const vol: V = @floatCast(@as(VT, volume[i + q ..][0..4].*));
+            const diff = a - pv;
+            const scale = @abs(a) + @abs(pv);
+            const raw = a * vol;
+            const small = @abs(diff) <= @as(V, @splat(eps)) * scale;
+            const down = diff < zero;
+            fp[per + q ..][0..4].* = @select(f64, small, zero, @select(f64, down, zero, raw));
+            fn_[per + q ..][0..4].* = @select(f64, small, zero, @select(f64, down, raw, zero));
+            const no_money = @select(bool, small, @as(@Vector(4, bool), @splat(true)), raw == zero);
+            nm[q..][0..4].* = no_money;
+        }
+        while (q < m) : (q += 1) {
+            const f = MFI.flowTp(tpa[1 + q], tpa[q], @as(f64, volume[i + q]));
+            fp[per + q] = f.pos;
+            fn_[per + q] = f.neg;
+            nm[q] = f.no_money;
+        }
+        // The sums (`tail`): the leaving flow out, the new one in.
+        for (0..m) |j| {
+            pos -= fp[j];
+            neg -= fn_[j];
+            pos += fp[per + j];
+            neg += fn_[per + j];
+            null_run = if (nm[j]) null_run + 1 else 0;
+            if (null_run >= per) {
+                @branchHint(.unlikely);
+                null_run = per;
+                pos = 0.0;
+                neg = 0.0;
+            }
+            sp[j] = pos;
+            sn[j] = neg;
+        }
+        // The ratio (`tail`'s end).
+        q = 0;
+        while (q + 4 <= m) : (q += 4) {
+            const ps: V = sp[q..][0..4].*;
+            const t = ps + @as(V, sn[q..][0..4].*);
+            const clamped = @select(f64, ps < zero, zero, @select(f64, ps > t, t, ps));
+            const r = @select(f64, t <= zero, zero, @as(V, @splat(100.0)) * (clamped / t));
+            if (T == f64) {
+                out[i + q ..][0..4].* = r;
+            } else {
+                inline for (0..4) |e| out[i + q + e] = core.to(T, r[e]);
+            }
+        }
+        while (q < m) : (q += 1) {
+            const ps = sp[q];
+            const t = ps + sn[q];
+            const clamped = if (ps < 0.0) 0.0 else if (ps > t) t else ps;
+            out[i + q] = core.to(T, if (t <= 0.0) 0.0 else 100.0 * (clamped / t));
+        }
+        std.mem.copyForwards(f64, fp[0..per], fp[m..][0..per]);
+        std.mem.copyForwards(f64, fn_[0..per], fn_[m..][0..per]);
+        i += m;
     }
     return MFI.lookback(p);
 }
+const mfi_chunk = 256;
 pub fn MfiStream(comptime T: type) type {
     return vs.Stream(T, MFI);
 }

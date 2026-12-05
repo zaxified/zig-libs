@@ -230,7 +230,80 @@ pub fn sarLookback(p: SarParams) Error!usize {
     return SarCoreT.lookback(p);
 }
 pub fn sar(comptime T: type, high: []const T, low: []const T, out: []T, p: SarParams) Error!usize {
-    return hist.batch(T, SarCoreT, .{ high, low }, .{out}, p, &.{});
+    const n = high.len;
+    if (n < 3 or low.len != n or out.len != n) return hist.batch(T, SarCoreT, .{ high, low }, .{out}, p, &.{});
+    // Bars 0 and 1 through the core (the start and the first direction), then `SarCore.step`'s branch for every
+    // later bar with the state in locals: through the core's pointer every output store could alias it, and the
+    // SAR / extreme point / factors would make a round trip through memory on every bar.
+    var c = try SarCoreT.init(p);
+    for (0..2) |i| {
+        const r = c.step({}, .{ .high = high[i], .low = low[i] });
+        out[i] = if (r) |v| core.to(T, v) else std.math.nan(T);
+    }
+    const cf = c.cfg;
+    var is_long = c.is_long;
+    var ep = c.ep;
+    var sv = c.sar;
+    var af_long = c.af_long;
+    var af_short = c.af_short;
+    var prev_low: f64 = c.last_low;
+    var prev_high: f64 = c.last_high;
+    for (high[2..], low[2..], out[2..]) |hx, lx, *o| {
+        const new_high: f64 = hx;
+        const new_low: f64 = lx;
+        var r: f64 = undefined;
+        if (is_long) {
+            if (new_low <= sv) {
+                is_long = false;
+                sv = ep;
+                if (sv < prev_high) sv = prev_high;
+                if (sv < new_high) sv = new_high;
+                if (cf.offset != 0.0) sv += sv * cf.offset;
+                r = sv;
+                af_short = cf.init_short;
+                ep = new_low;
+                sv = @mulAdd(f64, af_short, ep - sv, sv);
+                if (sv < prev_high) sv = prev_high;
+                if (sv < new_high) sv = new_high;
+            } else {
+                r = sv;
+                if (new_high > ep) {
+                    ep = new_high;
+                    af_long += cf.inc_long;
+                    if (af_long > cf.max_long) af_long = cf.max_long;
+                }
+                sv = @mulAdd(f64, af_long, ep - sv, sv);
+                if (sv > prev_low) sv = prev_low;
+                if (sv > new_low) sv = new_low;
+            }
+        } else if (new_high >= sv) {
+            is_long = true;
+            sv = ep;
+            if (sv > prev_low) sv = prev_low;
+            if (sv > new_low) sv = new_low;
+            if (cf.offset != 0.0) sv -= sv * cf.offset;
+            r = sv;
+            af_long = cf.init_long;
+            ep = new_high;
+            sv = @mulAdd(f64, af_long, ep - sv, sv);
+            if (sv > prev_low) sv = prev_low;
+            if (sv > new_low) sv = new_low;
+        } else {
+            r = sv;
+            if (new_low < ep) {
+                ep = new_low;
+                af_short += cf.inc_short;
+                if (af_short > cf.max_short) af_short = cf.max_short;
+            }
+            sv = @mulAdd(f64, af_short, ep - sv, sv);
+            if (sv < prev_high) sv = prev_high;
+            if (sv < new_high) sv = new_high;
+        }
+        prev_low = new_low;
+        prev_high = new_high;
+        o.* = core.to(T, r);
+    }
+    return SarCoreT.lookback(p);
 }
 pub fn SarStream(comptime T: type) type {
     return hist.Stream(T, SarParams, SarCoreT);
@@ -892,6 +965,32 @@ test "zigzag: a bar index past 2^31 saturates the i32 pivot index instead of tra
     d.pivot = 10.0;
     const q = d.step({}, .{ .high = 10.0, .low = 10.0 }) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(i32, 1000), q.pivot_idx);
+}
+
+test "sar: the batch loop with the state in locals equals the generic core bit for bit" {
+    const gpa = std.testing.allocator;
+    const n = 3000;
+    const h = try gpa.alloc(f64, n);
+    defer gpa.free(h);
+    const l = try gpa.alloc(f64, n);
+    defer gpa.free(l);
+    const c = try gpa.alloc(f64, n);
+    defer gpa.free(c);
+    th.walkBars(h, l, c, 0x5a5);
+    const got = try gpa.alloc(f64, n);
+    defer gpa.free(got);
+    const want = try gpa.alloc(f64, n);
+    defer gpa.free(want);
+    for ([_]SarParams{ .{}, .{ .acceleration = 0.05, .maximum = 0.1 }, .{ .acceleration = 0.3, .maximum = 0.2 } }) |p| {
+        _ = try sar(f64, h, l, got, p);
+        _ = try hist.batch(f64, SarCoreT, .{ h, l }, .{want}, p, &.{});
+        try th.expectSameBits(want, got);
+        for (2..5) |m| {
+            _ = try sar(f64, h[0..m], l[0..m], got[0..m], p);
+            _ = try hist.batch(f64, SarCoreT, .{ h[0..m], l[0..m] }, .{want[0..m]}, p, &.{});
+            try th.expectSameBits(want[0..m], got[0..m]);
+        }
+    }
 }
 
 test "cksp: the block-wise pass equals the generic core bit for bit (f64 and f32), and steps aside for zeros, NaN and overflow" {
