@@ -87,6 +87,15 @@ requests.
   ends it and is returned as a value. Page size 0 is `error.InvalidPageSize`. A criticality of FALSE
   is left out of the encoding (DEFAULT FALSE).
 
+- **Write operations.** `add`, `modify`, `delete`, `modifyDn`, `compare` and `extended` send one request
+  and return the server's answer as an `LdapResult` value, held in the client's buffers like a bind's
+  (256 bytes per string); a refusal is a value, never an error (`LdapResult.check` turns it into
+  `error.LdapFailure` for callers that want go-ldap's err-or-nil shape; `{f}` prints go-ldap's text).
+  A compare's answer is the code `compare_true` / `compare_false`. `extended` returns an owned
+  `ExtendedResponse`; `passwordModify` (RFC 3062) and `whoAmI` (RFC 4532) are built on it. Modify
+  changes are sent in the order given (the server applies them atomically, §4.6). Not here: Abandon
+  and Cancel (one request in flight, so nothing to abandon), Transactions (RFC 5805).
+
 ## Anchoring
 
 **External, live: `tools/interop.zig`** (`zig build interop-ldap`, since 2026-12-04). It runs

@@ -132,6 +132,25 @@ pub const LdapResult = struct {
     /// `Client.search` only (in the `SearchResult`'s arena); a bind result
     /// leaves it empty. The client never follows them.
     referrals: []const []const u8 = &.{},
+
+    /// True for `success` (the code a bind, add, modify, delete, modifyDN or
+    /// extended operation answers with when it worked). A compare answers
+    /// `compare_true` / `compare_false` instead; a search's `done` may also
+    /// carry `size_limit_exceeded` with entries that are valid.
+    pub fn isSuccess(r: LdapResult) bool {
+        return r.code == .success;
+    }
+
+    /// `error.LdapFailure` unless `isSuccess`; the code and text stay in `r`
+    /// (go-ldap's `*ldap.Error` carries them in the error: here the value does).
+    pub fn check(r: LdapResult) error{LdapFailure}!void {
+        if (!r.isSuccess()) return error.LdapFailure;
+    }
+
+    /// `LDAP Result Code 49 "invalidCredentials": <diagnostic>` (go-ldap's text).
+    pub fn format(r: LdapResult, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("LDAP Result Code {d} \"{s}\": {s}", .{ @backingInt(r.code), r.code.name(), r.diagnostic });
+    }
 };
 
 pub const Attribute = struct {
@@ -173,5 +192,69 @@ pub const SearchRequest = struct {
     /// Whether the server follows aliases while searching (§4.5.1.3).
     deref_aliases: DerefAliases = .never,
     /// Request controls (RFC 4511 §4.1.11), sent after the SearchRequest.
+    controls: []const Control = &.{},
+};
+
+/// ModifyRequest change operation (RFC 4511 §4.6; `increment` is RFC 4525).
+pub const ChangeOp = enum(u8) {
+    add = 0,
+    delete = 1,
+    replace = 2,
+    increment = 3,
+};
+
+/// One change of a ModifyRequest: `modification.type` with `values` (for
+/// `delete`, no values deletes the whole attribute).
+pub const Change = struct {
+    operation: ChangeOp,
+    modification: Attribute,
+};
+
+/// AddRequest (RFC 4511 §4.7): the entry's DN and all its attributes.
+pub const AddRequest = struct {
+    dn: []const u8,
+    attributes: []const Attribute,
+    controls: []const Control = &.{},
+};
+
+/// ModifyRequest (§4.6): the changes are applied in order, atomically.
+pub const ModifyRequest = struct {
+    dn: []const u8,
+    changes: []const Change,
+    controls: []const Control = &.{},
+};
+
+/// DelRequest (§4.8): a leaf entry.
+pub const DeleteRequest = struct {
+    dn: []const u8,
+    controls: []const Control = &.{},
+};
+
+/// ModifyDNRequest (§4.9): rename and/or move.
+pub const ModifyDnRequest = struct {
+    dn: []const u8,
+    /// The new RDN, e.g. `cn=new`.
+    new_rdn: []const u8,
+    /// Remove the old RDN's attribute value from the entry (go-ldap's
+    /// `NewModifyDNRequest` argument `delOld`).
+    delete_old_rdn: bool = true,
+    /// DN of the new parent, or null to keep the parent.
+    new_superior: ?[]const u8 = null,
+    controls: []const Control = &.{},
+};
+
+/// CompareRequest (§4.10): does the entry have `attribute` = `value`?
+pub const CompareRequest = struct {
+    dn: []const u8,
+    attribute: []const u8,
+    value: []const u8,
+    controls: []const Control = &.{},
+};
+
+/// ExtendedRequest (§4.12).
+pub const ExtendedRequest = struct {
+    /// requestName: the OID.
+    name: []const u8,
+    value: ?[]const u8 = null,
     controls: []const Control = &.{},
 };

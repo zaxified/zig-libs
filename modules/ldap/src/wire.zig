@@ -25,8 +25,24 @@ pub const op = struct {
     pub const search_entry: u8 = 0x64;
     pub const search_done: u8 = 0x65;
     pub const search_reference: u8 = 0x73; // [APPLICATION 19]
+    pub const modify_request: u8 = 0x66; // [APPLICATION 6]
+    pub const modify_response: u8 = 0x67;
+    pub const add_request: u8 = 0x68; // [APPLICATION 8]
+    pub const add_response: u8 = 0x69;
+    pub const delete_request: u8 = 0x4a; // [APPLICATION 10], primitive LDAPDN
+    pub const delete_response: u8 = 0x6b;
+    pub const modify_dn_request: u8 = 0x6c; // [APPLICATION 12]
+    pub const modify_dn_response: u8 = 0x6d;
+    pub const compare_request: u8 = 0x6e; // [APPLICATION 14]
+    pub const compare_response: u8 = 0x6f;
+    pub const extended_request: u8 = 0x77; // [APPLICATION 23]
     pub const extended_response: u8 = 0x78; // [APPLICATION 24]
 };
+
+/// OIDs of the extended operations this module knows.
+pub const start_tls_oid = "1.3.6.1.4.1.1466.20037"; // RFC 4511 §4.14.1
+pub const password_modify_oid = "1.3.6.1.4.1.4203.1.11.1"; // RFC 3062
+pub const who_am_i_oid = "1.3.6.1.4.1.4203.1.11.3"; // RFC 4532
 
 /// The OID of the Notice of Disconnection (RFC 4511 §4.4.1).
 pub const notice_of_disconnection_oid = "1.3.6.1.4.1.1466.20036";
@@ -75,6 +91,101 @@ pub fn writeSearchRequest(
     try filter.writeFilter(w, req.filter);
     try ber.writeHeader(w, ber.tag.sequence, attrs);
     for (req.attributes) |a| try ber.writeOctets(w, ber.tag.octet_string, a);
+    try controls.writeControls(w, req.controls);
+}
+
+// ---- write operations, extended ---------------------------------------------
+
+/// SEQUENCE { messageID, protocolOp header } — the caller then writes the op's
+/// `body` octets and the controls.
+fn writeHead(w: *Writer, id: i32, op_tag: u8, body: usize, ctls: []const types.Control) Writer.Error!void {
+    try ber.writeHeader(w, ber.tag.sequence, ber.intSize(id) + ber.tlvSize(body) + controls.controlsSize(ctls));
+    try ber.writeInt(w, ber.tag.integer, id);
+    try ber.writeHeader(w, op_tag, body);
+}
+
+/// Content size of an Attribute / PartialAttribute: type + SET OF value.
+fn attributeContentSize(a: types.Attribute) usize {
+    var vals: usize = 0;
+    for (a.values) |v| vals += ber.tlvSize(v.len);
+    return ber.tlvSize(a.type.len) + ber.tlvSize(vals);
+}
+
+fn writeAttribute(w: *Writer, a: types.Attribute) Writer.Error!void {
+    var vals: usize = 0;
+    for (a.values) |v| vals += ber.tlvSize(v.len);
+    try ber.writeHeader(w, ber.tag.sequence, attributeContentSize(a));
+    try ber.writeOctets(w, ber.tag.octet_string, a.type);
+    try ber.writeHeader(w, ber.tag.set, vals);
+    for (a.values) |v| try ber.writeOctets(w, ber.tag.octet_string, v);
+}
+
+/// AddRequest ::= [APPLICATION 8] SEQUENCE { entry LDAPDN, attributes AttributeList }
+pub fn writeAddRequest(w: *Writer, id: i32, req: types.AddRequest) Writer.Error!void {
+    var list: usize = 0;
+    for (req.attributes) |a| list += ber.tlvSize(attributeContentSize(a));
+    try writeHead(w, id, op.add_request, ber.tlvSize(req.dn.len) + ber.tlvSize(list), req.controls);
+    try ber.writeOctets(w, ber.tag.octet_string, req.dn);
+    try ber.writeHeader(w, ber.tag.sequence, list);
+    for (req.attributes) |a| try writeAttribute(w, a);
+    try controls.writeControls(w, req.controls);
+}
+
+/// ModifyRequest ::= [APPLICATION 6] SEQUENCE { object LDAPDN,
+///   changes SEQUENCE OF change SEQUENCE { operation ENUMERATED, modification PartialAttribute } }
+pub fn writeModifyRequest(w: *Writer, id: i32, req: types.ModifyRequest) Writer.Error!void {
+    var list: usize = 0;
+    for (req.changes) |c| list += ber.tlvSize(3 + ber.tlvSize(attributeContentSize(c.modification)));
+    try writeHead(w, id, op.modify_request, ber.tlvSize(req.dn.len) + ber.tlvSize(list), req.controls);
+    try ber.writeOctets(w, ber.tag.octet_string, req.dn);
+    try ber.writeHeader(w, ber.tag.sequence, list);
+    for (req.changes) |c| {
+        try ber.writeHeader(w, ber.tag.sequence, 3 + ber.tlvSize(attributeContentSize(c.modification)));
+        try ber.writeInt(w, ber.tag.enumerated, @backingInt(c.operation));
+        try writeAttribute(w, c.modification);
+    }
+    try controls.writeControls(w, req.controls);
+}
+
+/// DelRequest ::= [APPLICATION 10] LDAPDN
+pub fn writeDeleteRequest(w: *Writer, id: i32, req: types.DeleteRequest) Writer.Error!void {
+    try writeHead(w, id, op.delete_request, req.dn.len, req.controls);
+    try w.writeAll(req.dn);
+    try controls.writeControls(w, req.controls);
+}
+
+/// ModifyDNRequest ::= [APPLICATION 12] SEQUENCE { entry, newrdn, deleteoldrdn BOOLEAN,
+///   newSuperior [0] LDAPDN OPTIONAL }
+pub fn writeModifyDnRequest(w: *Writer, id: i32, req: types.ModifyDnRequest) Writer.Error!void {
+    var body = ber.tlvSize(req.dn.len) + ber.tlvSize(req.new_rdn.len) + 3;
+    if (req.new_superior) |s| body += ber.tlvSize(s.len);
+    try writeHead(w, id, op.modify_dn_request, body, req.controls);
+    try ber.writeOctets(w, ber.tag.octet_string, req.dn);
+    try ber.writeOctets(w, ber.tag.octet_string, req.new_rdn);
+    try ber.writeBool(w, ber.tag.boolean, req.delete_old_rdn);
+    if (req.new_superior) |s| try ber.writeOctets(w, ber.tag.context | 0, s);
+    try controls.writeControls(w, req.controls);
+}
+
+/// CompareRequest ::= [APPLICATION 14] SEQUENCE { entry LDAPDN, ava AttributeValueAssertion }
+pub fn writeCompareRequest(w: *Writer, id: i32, req: types.CompareRequest) Writer.Error!void {
+    const ava = ber.tlvSize(req.attribute.len) + ber.tlvSize(req.value.len);
+    try writeHead(w, id, op.compare_request, ber.tlvSize(req.dn.len) + ber.tlvSize(ava), req.controls);
+    try ber.writeOctets(w, ber.tag.octet_string, req.dn);
+    try ber.writeHeader(w, ber.tag.sequence, ava);
+    try ber.writeOctets(w, ber.tag.octet_string, req.attribute);
+    try ber.writeOctets(w, ber.tag.octet_string, req.value);
+    try controls.writeControls(w, req.controls);
+}
+
+/// ExtendedRequest ::= [APPLICATION 23] SEQUENCE { requestName [0] LDAPOID,
+///   requestValue [1] OCTET STRING OPTIONAL }
+pub fn writeExtendedRequest(w: *Writer, id: i32, req: types.ExtendedRequest) Writer.Error!void {
+    var body = ber.tlvSize(req.name.len);
+    if (req.value) |v| body += ber.tlvSize(v.len);
+    try writeHead(w, id, op.extended_request, body, req.controls);
+    try ber.writeOctets(w, ber.tag.context | 0, req.name);
+    if (req.value) |v| try ber.writeOctets(w, ber.tag.context | 1, v);
     try controls.writeControls(w, req.controls);
 }
 
@@ -150,7 +261,11 @@ pub fn decodeResult(body: []const u8) DecodeError!types.LdapResult {
 /// empty one is read as none.
 pub fn decodeResultAlloc(a: Allocator, body: []const u8) (DecodeError || Allocator.Error)!types.LdapResult {
     var r = ber.Reader.init(body);
-    const parts = try decodeResultParts(&r);
+    return decodeResultAllocAt(a, &r);
+}
+
+fn decodeResultAllocAt(a: Allocator, r: *ber.Reader) (DecodeError || Allocator.Error)!types.LdapResult {
+    const parts = try decodeResultParts(r);
     var out = try dupeResult(a, parts.result);
     if (parts.referral) |content| {
         var list = ber.Reader.init(content);
@@ -161,6 +276,25 @@ pub fn decodeResultAlloc(a: Allocator, body: []const u8) (DecodeError || Allocat
         }
         out.referrals = uris.items;
     }
+    return out;
+}
+
+/// A decoded ExtendedResponse (RFC 4511 §4.12), copied into the allocator.
+pub const ExtendedParts = struct {
+    result: types.LdapResult,
+    name: ?[]const u8,
+    value: ?[]const u8,
+};
+
+/// Decodes an ExtendedResponse body: the LDAPResult, then `responseName [10]`
+/// and `responseValue [11]`, each optional.
+pub fn decodeExtendedAlloc(a: Allocator, body: []const u8) (DecodeError || Allocator.Error)!ExtendedParts {
+    var r = ber.Reader.init(body);
+    const result = try decodeResultAllocAt(a, &r);
+    var out: ExtendedParts = .{ .result = result, .name = null, .value = null };
+    if (r.peekTag() == (ber.tag.context | 10)) out.name = try a.dupe(u8, (try r.next()).content);
+    if (r.peekTag() == (ber.tag.context | 11)) out.value = try a.dupe(u8, (try r.next()).content);
+    if (!r.atEnd()) return error.ProtocolViolation;
     return out;
 }
 
@@ -213,4 +347,40 @@ pub fn decodeReference(a: Allocator, body: []const u8) (DecodeError || Allocator
         try uris.append(a, try a.dupe(u8, u));
     }
     return uris.items;
+}
+
+// ---- Password Modify (RFC 3062) ---------------------------------------------
+
+/// PasswdModifyRequestValue ::= SEQUENCE { userIdentity [0] OCTET STRING OPTIONAL,
+///   oldPasswd [1] OCTET STRING OPTIONAL, newPasswd [2] OCTET STRING OPTIONAL }
+fn passwordModifyContentSize(user: ?[]const u8, old: ?[]const u8, new: ?[]const u8) usize {
+    var n: usize = 0;
+    inline for (.{ user, old, new }) |f| {
+        if (f) |v| n += ber.tlvSize(v.len);
+    }
+    return n;
+}
+
+pub fn passwordModifyValueSize(user: ?[]const u8, old: ?[]const u8, new: ?[]const u8) usize {
+    return ber.tlvSize(passwordModifyContentSize(user, old, new));
+}
+
+pub fn writePasswordModifyValue(w: *Writer, user: ?[]const u8, old: ?[]const u8, new: ?[]const u8) Writer.Error!void {
+    try ber.writeHeader(w, ber.tag.sequence, passwordModifyContentSize(user, old, new));
+    if (user) |v| try ber.writeOctets(w, ber.tag.context | 0, v);
+    if (old) |v| try ber.writeOctets(w, ber.tag.context | 1, v);
+    if (new) |v| try ber.writeOctets(w, ber.tag.context | 2, v);
+}
+
+/// The generated password of a Password Modify response value
+/// (`PasswdModifyResponseValue ::= SEQUENCE { genPasswd [0] OCTET STRING OPTIONAL }`),
+/// borrowed from `value`, or null when it holds none.
+pub fn decodePasswordModifyResponse(value: []const u8) DecodeError!?[]const u8 {
+    var r = ber.Reader.init(value);
+    var s = ber.Reader.init(try r.expect(ber.tag.sequence));
+    if (!r.atEnd()) return error.ProtocolViolation;
+    if (s.atEnd()) return null;
+    const pw = try s.expect(ber.tag.context | 0);
+    if (!s.atEnd()) return error.ProtocolViolation;
+    return pw;
 }

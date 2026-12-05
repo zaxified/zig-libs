@@ -47,6 +47,14 @@ pub const Attribute = types.Attribute;
 pub const Entry = types.Entry;
 pub const SearchRequest = types.SearchRequest;
 pub const DerefAliases = types.DerefAliases;
+pub const ChangeOp = types.ChangeOp;
+pub const Change = types.Change;
+pub const AddRequest = types.AddRequest;
+pub const ModifyRequest = types.ModifyRequest;
+pub const DeleteRequest = types.DeleteRequest;
+pub const ModifyDnRequest = types.ModifyDnRequest;
+pub const CompareRequest = types.CompareRequest;
+pub const ExtendedRequest = types.ExtendedRequest;
 
 pub const FilterError = filter_mod.FilterError;
 pub const max_filter_depth = filter_mod.max_depth;
@@ -107,6 +115,56 @@ pub const SearchResult = struct {
     }
 };
 
+/// What `Client.extended` returns. Everything in it lives in `arena`.
+pub const ExtendedResponse = struct {
+    arena: std.heap.ArenaAllocator,
+    /// The LDAPResult, referral URLs included.
+    result: LdapResult,
+    /// `responseName`, if the server sent one.
+    name: ?[]const u8,
+    /// `responseValue`, if the server sent one (BER or text, per the operation).
+    value: ?[]const u8,
+    controls: []const Control,
+
+    pub fn deinit(r: *ExtendedResponse) void {
+        r.arena.deinit();
+        r.* = undefined;
+    }
+};
+
+/// What `Client.passwordModify` returns (RFC 3062).
+pub const PasswordModifyResult = struct {
+    response: ExtendedResponse,
+    /// The password the server generated (asked by sending no new password),
+    /// borrowed from `response`.
+    generated_password: ?[]const u8,
+
+    pub fn deinit(r: *PasswordModifyResult) void {
+        r.response.deinit();
+    }
+};
+
+/// What `Client.whoAmI` returns (RFC 4532).
+pub const WhoAmIResult = struct {
+    response: ExtendedResponse,
+    /// The authorization identity (`dn:cn=…` or `u:…`), empty for an anonymous
+    /// connection; borrowed from `response`.
+    authz_id: []const u8,
+
+    pub fn deinit(r: *WhoAmIResult) void {
+        r.response.deinit();
+    }
+};
+
+/// The fields of `Client.passwordModify`'s request; all optional (RFC 3062 §2).
+pub const PasswordModifyRequest = struct {
+    /// The entry whose password changes (empty: the bound user).
+    user_identity: ?[]const u8 = null,
+    old_password: ?[]const u8 = null,
+    /// Null asks the server to generate one.
+    new_password: ?[]const u8 = null,
+};
+
 pub const Client = struct {
     reader: *std.Io.Reader,
     writer: *std.Io.Writer,
@@ -142,6 +200,13 @@ pub const Client = struct {
         const id = c.takeId();
         wire.writeBindRequest(c.writer, id, name, password) catch return error.ConnectionLost;
         c.writer.flush() catch return error.ConnectionLost;
+        return c.awaitResult(gpa, id, wire.op.bind_response);
+    }
+
+    /// Reads messages until the one with `id`, which must be the response `op`,
+    /// and returns its LDAPResult copied into the client's buffers (valid until
+    /// the next call; text truncated to 256 bytes). Other ids are skipped.
+    fn awaitResult(c: *Client, gpa: std.mem.Allocator, id: i32, op: u8) Error!LdapResult {
         while (true) {
             const buf = try c.readMessage(gpa);
             defer gpa.free(buf);
@@ -151,7 +216,7 @@ pub const Client = struct {
                 continue;
             }
             if (msg.id != id) continue;
-            if (msg.op != wire.op.bind_response) return error.ProtocolViolation;
+            if (msg.op != op) return error.ProtocolViolation;
             const res = try wire.decodeResult(msg.body);
             const dn_n = @min(res.matched_dn.len, c.dn_buf.len);
             const diag_n = @min(res.diagnostic.len, c.diag_buf.len);
@@ -159,6 +224,97 @@ pub const Client = struct {
             @memcpy(c.diag_buf[0..diag_n], res.diagnostic[0..diag_n]);
             return .{ .code = res.code, .matched_dn = c.dn_buf[0..dn_n], .diagnostic = c.diag_buf[0..diag_n] };
         }
+    }
+
+    fn sendWrite(c: *Client, comptime writeFn: anytype, req: anytype) Error!i32 {
+        const id = c.takeId();
+        writeFn(c.writer, id, req) catch return error.ConnectionLost;
+        c.writer.flush() catch return error.ConnectionLost;
+        return id;
+    }
+
+    /// AddRequest (RFC 4511 §4.7). The result (here and for every operation
+    /// below) is a value like a bind's: check `code`, or `LdapResult.check`;
+    /// its strings live in the client until the next call.
+    pub fn add(c: *Client, gpa: std.mem.Allocator, req: AddRequest) Error!LdapResult {
+        const id = try c.sendWrite(wire.writeAddRequest, req);
+        return c.awaitResult(gpa, id, wire.op.add_response);
+    }
+
+    /// ModifyRequest (§4.6).
+    pub fn modify(c: *Client, gpa: std.mem.Allocator, req: ModifyRequest) Error!LdapResult {
+        const id = try c.sendWrite(wire.writeModifyRequest, req);
+        return c.awaitResult(gpa, id, wire.op.modify_response);
+    }
+
+    /// DelRequest (§4.8).
+    pub fn delete(c: *Client, gpa: std.mem.Allocator, req: DeleteRequest) Error!LdapResult {
+        const id = try c.sendWrite(wire.writeDeleteRequest, req);
+        return c.awaitResult(gpa, id, wire.op.delete_response);
+    }
+
+    /// ModifyDNRequest (§4.9): rename and/or move an entry.
+    pub fn modifyDn(c: *Client, gpa: std.mem.Allocator, req: ModifyDnRequest) Error!LdapResult {
+        const id = try c.sendWrite(wire.writeModifyDnRequest, req);
+        return c.awaitResult(gpa, id, wire.op.modify_dn_response);
+    }
+
+    /// CompareRequest (§4.10). The answer is the code: `compare_true` or
+    /// `compare_false` (neither is a failure); anything else is an error result.
+    pub fn compare(c: *Client, gpa: std.mem.Allocator, req: CompareRequest) Error!LdapResult {
+        const id = try c.sendWrite(wire.writeCompareRequest, req);
+        return c.awaitResult(gpa, id, wire.op.compare_response);
+    }
+
+    /// Any ExtendedRequest (§4.12). The response owns its memory.
+    pub fn extended(c: *Client, gpa: std.mem.Allocator, req: ExtendedRequest) Error!ExtendedResponse {
+        const id = try c.sendWrite(wire.writeExtendedRequest, req);
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        while (true) {
+            const buf = try c.readMessage(gpa);
+            defer gpa.free(buf);
+            const msg = try wire.parseContent(buf);
+            if (msg.id == 0) {
+                try handleUnsolicited(msg);
+                continue;
+            }
+            if (msg.id != id) continue;
+            if (msg.op != wire.op.extended_response) return error.ProtocolViolation;
+            const parts = try wire.decodeExtendedAlloc(a, msg.body);
+            const ctls = if (msg.controls) |cc| try controls_mod.decode(a, cc) else &.{};
+            return .{ .arena = arena, .result = parts.result, .name = parts.name, .value = parts.value, .controls = ctls };
+        }
+    }
+
+    /// Password Modify (RFC 3062). The passwords go in clear: use a protected
+    /// connection (StartTLS / LDAPS). The request value buffer is wiped after
+    /// sending; the caller's writer buffer is not (as for `bindSimple`).
+    pub fn passwordModify(c: *Client, gpa: std.mem.Allocator, req: PasswordModifyRequest) Error!PasswordModifyResult {
+        const n = wire.passwordModifyValueSize(req.user_identity, req.old_password, req.new_password);
+        const value = try gpa.alloc(u8, n);
+        defer {
+            std.crypto.secureZero(u8, value);
+            gpa.free(value);
+        }
+        var w = std.Io.Writer.fixed(value);
+        wire.writePasswordModifyValue(&w, req.user_identity, req.old_password, req.new_password) catch unreachable; // sized above
+        var resp = try c.extended(gpa, .{ .name = wire.password_modify_oid, .value = value });
+        errdefer resp.deinit();
+        var generated: ?[]const u8 = null;
+        if (resp.result.isSuccess()) {
+            if (resp.value) |v| generated = try wire.decodePasswordModifyResponse(v);
+        }
+        return .{ .response = resp, .generated_password = generated };
+    }
+
+    /// "Who am I?" (RFC 4532).
+    pub fn whoAmI(c: *Client, gpa: std.mem.Allocator) Error!WhoAmIResult {
+        var resp = try c.extended(gpa, .{ .name = wire.who_am_i_oid });
+        errdefer resp.deinit();
+        const id: []const u8 = if (resp.result.isSuccess()) (resp.value orelse "") else "";
+        return .{ .response = resp, .authz_id = id };
     }
 
     /// Runs a search and collects every entry and reference up to the
@@ -312,6 +468,7 @@ test {
     _ = @import("url.zig");
     _ = @import("controls.zig");
     _ = @import("controls_test.zig");
+    _ = @import("write_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("slapd_replay_test.zig");
 }
