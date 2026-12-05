@@ -100,8 +100,73 @@ def check(path):
     return problems
 
 
+# The batches `tools/interop.zig` writes with StreamWriter (incr-*.arrows): a dictionary
+# that stays, grows (delta), and changes (replacement). (id, categorical values) per batch.
+INCR = [
+    ([1, 2, 3], ["a", "b", "b"]),
+    ([4, 5], ["b", "a"]),
+    ([6, 7], ["c", "a"]),
+    ([8, 9, 10], ["y", None, "x"]),
+]
+
+
+def check_incremental(path):
+    """Reads a StreamWriter stream batch by batch with pyarrow; compares each batch."""
+    problems = []
+    reader = pa.ipc.open_stream(path)
+    batches = [b for b in reader]
+    if len(batches) != len(INCR):
+        return [f"{len(batches)} batches, expected {len(INCR)}"]
+    if str(reader.schema.field("c").type) != "dictionary<values=string, indices=int32, ordered=0>":
+        problems.append(f"type {reader.schema.field('c').type}")
+    for i, (b, (ids, cs)) in enumerate(zip(batches, INCR)):
+        if b.column(0).to_pylist() != ids:
+            problems.append(f"batch {i} ids {b.column(0).to_pylist()!r}")
+        if b.column(1).to_pylist() != cs:
+            problems.append(f"batch {i} c {b.column(1).to_pylist()!r}")
+    return problems
+
+
+def write_pyarrow_streams(d):
+    """Streams written by pyarrow for OUR reader (`tools/interop.zig` reads them back):
+    a dictionary that grows (a delta with emit_dictionary_deltas) and one that changes
+    (a replacement), plain and zstd-compressed."""
+    schema = pa.schema([("id", pa.int64()), ("c", pa.dictionary(pa.int32(), pa.string()))])
+
+    def batch(ids, idx, dic):
+        c = pa.DictionaryArray.from_arrays(pa.array(idx, pa.int32()), pa.array(dic, pa.string()))
+        return pa.record_batch([pa.array(ids, pa.int64()), c], schema=schema)
+
+    batches = [
+        batch([1, 2, 3], [0, 1, 1], ["a", "b"]),
+        batch([4, 5], [1, 0], ["a", "b"]),
+        batch([6, 7], [2, 0], ["a", "b", "c"]),
+        batch([8, 9, 10], [1, None, 0], ["x", "y"]),
+    ]
+    # Writing the same schema with deltas on: with a dictionary that changes, pyarrow's
+    # stream writer refuses unless replacement is allowed, which is its default for streams.
+    for name, comp in (("pa-dict-plain", None), ("pa-dict-zstd", "zstd")):
+        opts = pa.ipc.IpcWriteOptions(emit_dictionary_deltas=True, compression=comp)
+        with pa.ipc.new_stream(os.path.join(d, name + ".arrows"), schema, options=opts) as w:
+            for b in batches:
+                w.write_batch(b)
+
+
 def main():
     d = sys.argv[1]
+    write_pyarrow_streams(d)
+    bad_incr = 0
+    for n in sorted(x for x in os.listdir(d) if x.startswith("incr-") and x.endswith(".arrows")):
+        problems = check_incremental(os.path.join(d, n))
+        if problems:
+            bad_incr += 1
+            print(f"FAIL {n}", file=sys.stderr)
+            for p in problems:
+                print("   ", p, file=sys.stderr)
+        else:
+            print(f"ok   {n}")
+    if bad_incr:
+        return 1
     names = sorted(n for n in os.listdir(d) if n.endswith(".arrow"))
     if not names:
         print("no files", file=sys.stderr)

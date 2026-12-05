@@ -149,6 +149,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     std.debug.print("interop-arrow: wrote {d} files to {s}\n", .{ written, out_dir });
+    try writeIncremental(gpa, a, io, cwd);
 
     const python: []const u8 = if (init.environ_map.get("ARROW_PYTHON")) |p| p else blk: {
         cwd.access(io, venv_python, .{}) catch break :blk "python3";
@@ -161,8 +162,79 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("cannot run `{s} {s}`: {t}\nThis program needs python3 with pyarrow (see the header).\n", .{ python, checker, e });
         return 2;
     };
-    switch (try child.wait(io)) {
-        .exited => |code| return code,
+    const code: u8 = switch (try child.wait(io)) {
+        .exited => |c| c,
         else => return 2,
+    };
+    if (code != 0) return code;
+    try readPyarrowStreams(gpa, io, cwd);
+    return 0;
+}
+
+/// `StreamWriter` streams (a dictionary that stays, grows, changes), for pyarrow to read
+/// batch by batch (`check_ours.py` `check_incremental`).
+fn writeIncremental(gpa: Allocator, a: Allocator, io: std.Io, cwd: std.Io.Dir) !void {
+    const cols = [_]Column{ .{ .name = "id", .type = .int }, .{ .name = "c", .type = .categorical } };
+    const dicts = [_][]const []const u8{ &.{ "a", "b" }, &.{ "a", "b" }, &.{ "a", "b", "c" }, &.{ "x", "y" } };
+    const codes = [_][]const u32{ &.{ 0, 1, 1 }, &.{ 1, 0 }, &.{ 2, 0 }, &.{ 1, 0, 0 } };
+    const ids = [_][]const i64{ &.{ 1, 2, 3 }, &.{ 4, 5 }, &.{ 6, 7 }, &.{ 8, 9, 10 } };
+    var frames: [4]df.Frame = undefined;
+    for (&frames, dicts, codes, ids, 0..) |*f, dict, cs, idv, i| {
+        var cells: std.ArrayList(?[]const u8) = .empty;
+        for (dict) |t| try cells.append(a, t);
+        // The last batch's second row is null (code ignored).
+        const valid: ?[]u64 = if (i == 3) try validBits(a, cs.len, &.{1}) else null;
+        f.* = .{
+            .columns = &cols,
+            .data = try a.dupe(ColumnData, &.{
+                .{ .int = .{ .values = idv } },
+                .{ .categorical = .{ .codes = .{ .values = cs, .valid = valid }, .dict = try textCol(a, cells.items) } },
+            }),
+            .len = cs.len,
+        };
+    }
+    inline for (.{ arrow.Compression.none, .zstd, .lz4 }) |comp| {
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        const w = try arrow.StreamWriter.open(gpa, &aw.writer, &cols, .{ .compression = comp });
+        defer w.deinit();
+        for (frames) |f| try w.writeBatch(f);
+        try w.finish();
+        const name = try std.fmt.allocPrint(a, "{s}/incr-{s}.arrows", .{ out_dir, @tagName(comp) });
+        try cwd.writeFile(io, .{ .sub_path = name, .data = aw.written() });
+    }
+}
+
+/// The streams pyarrow wrote (`check_ours.py` `write_pyarrow_streams`), read batch by batch.
+fn readPyarrowStreams(gpa: Allocator, io: std.Io, cwd: std.Io.Dir) !void {
+    const want_ids = [_][]const i64{ &.{ 1, 2, 3 }, &.{ 4, 5 }, &.{ 6, 7 }, &.{ 8, 9, 10 } };
+    const want = [_][]const ?[]const u8{ &.{ "a", "b", "b" }, &.{ "b", "a" }, &.{ "c", "a" }, &.{ "y", null, "x" } };
+    // The categories of each frame: the dictionary current when its batch was written.
+    const cats = [_][]const []const u8{ &.{ "a", "b" }, &.{ "a", "b" }, &.{ "a", "b", "c" }, &.{ "x", "y" } };
+    for ([_][]const u8{ "pa-dict-plain", "pa-dict-zstd" }) |nm| {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const path = try std.fmt.allocPrint(arena_state.allocator(), "{s}/{s}.arrows", .{ out_dir, nm });
+        const bytes = try cwd.readFileAlloc(io, path, arena_state.allocator(), .limited(1 << 20));
+        var in: std.Io.Reader = .fixed(bytes);
+        const r = try arrow.StreamReader.open(gpa, &in, .{});
+        defer r.deinit();
+        var n: usize = 0;
+        while (try r.next()) |f| : (n += 1) {
+            if (n >= want.len) return error.TooManyBatches;
+            if (f.len != want[n].len) return error.WrongRows;
+            for (want[n], want_ids[n], 0..) |w, id, i| {
+                if (f.columnAt(0).get(i).int != id) return error.WrongId;
+                const v = f.columnAt(1).get(i);
+                if (w) |t| {
+                    if (v != .text or !std.mem.eql(u8, v.text, t)) return error.WrongText;
+                } else if (v != .null) return error.WrongNull;
+            }
+            const c = f.columnAt(1).categorical;
+            if (c.dict.offsets.len != cats[n].len + 1) return error.WrongCategories;
+            for (cats[n], 0..) |t, i| if (!std.mem.eql(u8, c.dict.at(i).?, t)) return error.WrongCategories;
+        }
+        if (n != want.len) return error.WrongBatchCount;
+        std.debug.print("ok   {s}: our StreamReader read pyarrow's {d} batches (delta + replacement dictionaries)\n", .{ nm, n });
     }
 }

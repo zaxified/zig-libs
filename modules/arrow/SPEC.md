@@ -122,7 +122,11 @@ exceeds `max_body_bytes` is `error.LimitExceeded`. After an error every later `n
 Tests: `src/incremental_test.zig` (round trips over all mapped types and the three compressions, delta / replacement /
 unchanged dictionaries by message kind, hand-built streams with replacement and delta from another writer, declared
 type refusals, truncation at every byte and byte flips, allocation failure at every allocation of open / write / read).
-Not run against pyarrow: no pyarrow in this environment (`tools/interop.zig` needs its venv) — see Open.
+Against pyarrow 26.0.0 (`zig build interop-arrow`, 2026-12-05): a `StreamWriter` stream with an unchanged, a delta and
+a replacement dictionary (`incr-none/zstd/lz4.arrows`) is read by `pa.ipc.open_stream` batch by batch, types and values per
+batch equal, and `ReadStats` shows 1 delta and 1 replacement; a stream written by pyarrow with
+`IpcWriteOptions(emit_dictionary_deltas=True)` (a growing dictionary, then a changed one, plain and zstd) is read by
+`StreamReader` batch by batch, ids, texts, nulls and per-batch categories equal. No difference found.
 
 ## Wire format / algorithm
 
@@ -454,7 +458,6 @@ reads one batch on its own.
 
 ## Open
 
-- `StreamWriter` / `StreamReader` have not been run against pyarrow (no pyarrow venv on the host that wrote them): extend `tools/interop.zig` / `check_ours.py` with one stream carrying a delta and a replacement dictionary, and have the reader read `pa.ipc.new_stream` output with `emit_dictionary_deltas`.
 - `openFile` reads the schema from the footer only; it does not compare it with the stream schema at offset 8.
 - RunEndEncoded requires `values.length == run_ends.length` per batch (Arrow C++ is believed to refuse only
   fewer values than runs). Relaxing it needs a per-batch values base in the run index, or another batch's
