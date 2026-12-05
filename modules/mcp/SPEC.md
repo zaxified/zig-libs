@@ -599,12 +599,6 @@ teeth pass where a tampered file must be refused. Taken 2026-11-25: 87 checks, 0
 
 ## Backlog / deferred
 
-- **`listenUriBytes` is O(listens × uris)** per `subscriptions/listen` when `max_listen_bytes` is set (review
-  RV-15, 2026-11-25): bounded by `max_listens` and the per-listen cap, but a running counter would make it O(1).
-- **Non-UTF-8 text through `ResourceRequest.text`** is written by `std.json.Stringify` as an array of byte values
-  (valid JSON, wrong type); `skills` serves such bytes as a `blob`, other handlers are trusted to pass UTF-8. A
-  fallback to `blob` in the module itself would make every handler safe.
-
 - **Re-check two equivalence arguments** at the next whole-module mutation run: `compileText`'s `literalDepthOk` and
   `cancelInflight`'s `conformingId` guard are judged equivalent because `std.json` and `Stringify` are bounded by a
   buffer.

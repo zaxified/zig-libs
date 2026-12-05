@@ -3017,10 +3017,13 @@ pub const ResourceRequest = struct {
         is_blob: bool,
     };
 
-    /// Append one text content item. `mime_type` "" omits the field. OOM is
+    /// Append one text content item. `mime_type` "" omits the field. `data`
+    /// that is not valid UTF-8 cannot be a JSON string, so it is served as a
+    /// `blob` instead (as `blob` would, base64). OOM is
     /// swallowed (a truncated resource surfaces as short contents, never as a
     /// crash — same policy as `ToolCall.write`).
     pub fn text(self: *ResourceRequest, uri: []const u8, mime_type: []const u8, data: []const u8) void {
+        if (!std.unicode.utf8ValidateSlice(data)) return self.blob(uri, mime_type, data);
         self.contents.append(self.arena, .{ .uri = uri, .mime_type = mime_type, .data = data, .is_blob = false }) catch {};
     }
 
@@ -3483,6 +3486,12 @@ const Listen = struct {
     resources: bool,
     uris: [][]u8,
 
+    fn uriBytes(self: Listen) usize {
+        var n: usize = 0;
+        for (self.uris) |u| n += u.len;
+        return n;
+    }
+
     fn free(self: Listen, gpa: std.mem.Allocator) void {
         for (self.uris) |u| gpa.free(u);
         gpa.free(self.uris);
@@ -3650,6 +3659,9 @@ pub const Server = struct {
     /// answered "Too many subscriptions". Unbounded by default, as the
     /// references are; a server that takes many peers should set it.
     max_listen_bytes: usize = std.math.maxInt(usize),
+    /// Running sum of the uri bytes of `listens` (kept by `addListenBytes` /
+    /// `removeListenAt`), so the `max_listen_bytes` check is O(1).
+    listen_uri_bytes: usize = 0,
     /// Outbound (server→client) requests awaiting the client's response.
     pending: std.ArrayList(Pending) = .empty,
     /// Next server→client request id. Monotonic and **never reused**: an id is
@@ -4726,7 +4738,7 @@ pub const Server = struct {
         }
         if (uris.items.len > max_subscriptions_per_peer or uri_bytes > max_listen_uri_bytes or
             self.countListens(peer) >= max_subscriptions_per_peer or self.listens.items.len >= max_listens or
-            (self.max_listen_bytes != std.math.maxInt(usize) and self.listenUriBytes() +| uri_bytes > self.max_listen_bytes))
+            (self.max_listen_bytes != std.math.maxInt(usize) and self.listen_uri_bytes +| uri_bytes > self.max_listen_bytes))
             return sendError(arena, out, id, error_code.invalid_params, "Too many subscriptions");
         l = try self.ownListen(l, id, uris.items);
         // The acknowledgment is built before the entry is registered and the
@@ -4742,7 +4754,9 @@ pub const Server = struct {
             l.free(self.gpa);
             return error.OutOfMemory;
         };
+        self.listen_uri_bytes += l.uriBytes();
         flushLine(out, aw.written()) catch |e| {
+            self.listen_uri_bytes -= l.uriBytes();
             const dropped = self.listens.pop().?;
             dropped.free(self.gpa);
             return e;
@@ -4767,13 +4781,10 @@ pub const Server = struct {
         return owned;
     }
 
-    /// The uri bytes of every open listen (only asked when `max_listen_bytes` is set).
-    fn listenUriBytes(self: *const Server) usize {
-        var n: usize = 0;
-        for (self.listens.items) |l| for (l.uris) |u| {
-            n += u.len;
-        };
-        return n;
+    /// Remove `listens[i]` (the caller frees it) keeping `listen_uri_bytes`.
+    fn removeListenAt(self: *Server, i: usize) void {
+        self.listen_uri_bytes -= self.listens.items[i].uriBytes();
+        _ = self.listens.swapRemove(i);
     }
 
     fn countListens(self: *const Server, peer: u64) usize {
@@ -4832,8 +4843,8 @@ pub const Server = struct {
         std.json.Stringify.value(request_id, .{}, &w) catch return false;
         for (self.listens.items, 0..) |l, i| {
             if (l.peer == peer and std.mem.eql(u8, l.id_json, w.buffered())) {
+                self.removeListenAt(i);
                 l.free(self.gpa);
-                _ = self.listens.swapRemove(i);
                 return true;
             }
         }
@@ -4853,8 +4864,9 @@ pub const Server = struct {
         while (i > 0) {
             i -= 1;
             if (self.listens.items[i].peer == peer) {
-                self.listens.items[i].free(self.gpa);
-                _ = self.listens.swapRemove(i);
+                const l = self.listens.items[i];
+                self.removeListenAt(i);
+                l.free(self.gpa);
             }
         }
     }
@@ -4936,7 +4948,7 @@ pub const Server = struct {
             i -= 1;
             const l = self.listens.items[i];
             if (l.peer != peer) continue;
-            _ = self.listens.swapRemove(i);
+            self.removeListenAt(i);
             defer l.free(self.gpa);
             var aw: std.Io.Writer.Allocating = .init(self.gpa);
             defer aw.deinit();
@@ -13712,6 +13724,41 @@ test "max_listen_bytes: the uris of all open listens together are capped, per pe
     // Dropping a peer's listens frees its share.
     s.forgetPeer(0);
     try testing.expect(try answeredWith(&s, try listenLine(a, "f", &uris), 2, ack));
+    // The running counter always equals the sum over the table, also after a
+    // client's cancel and after the listens are ended.
+    try testing.expectEqual(@as(usize, 100), s.listen_uri_bytes);
+    try testing.expect(s.cancelListen(1, .{ .integer = 0 }) == false);
+    try testing.expect(s.cancelListen(1, .{ .string = "e" }));
+    try testing.expectEqual(@as(usize, 60), s.listen_uri_bytes);
+    var sink: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    _ = try s.endSubscriptions(&sink.writer, 2);
+    try testing.expectEqual(@as(usize, 0), s.listen_uri_bytes);
+}
+
+test "ResourceRequest.text: bytes that are not UTF-8 are served as a blob, not as an array of numbers" {
+    var s = Server.init(testing.allocator, .{ .name = "t", .version = "0" });
+    defer s.deinit();
+    try s.addResource(.{ .uri = "x://bad", .name = "bad", .handler = badTextResource });
+    try s.addResource(.{ .uri = "x://ok", .name = "ok", .handler = goodTextResource });
+    try expectResponse(&s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"x://bad\"}}",
+        \\{"jsonrpc":"2.0","id":1,"result":{"contents":[{"uri":"x://bad","mimeType":"text/plain","blob":"+//+"}]}}
+        \\
+    );
+    try expectResponse(&s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"x://ok\"}}",
+        \\{"jsonrpc":"2.0","id":2,"result":{"contents":[{"uri":"x://ok","mimeType":"text/plain","text":"héllo"}]}}
+        \\
+    );
+}
+
+fn badTextResource(_: ?*anyopaque, req: *ResourceRequest) bool {
+    req.text(req.uri, "text/plain", &.{ 0xfb, 0xff, 0xfe });
+    return true;
+}
+
+fn goodTextResource(_: ?*anyopaque, req: *ResourceRequest) bool {
+    req.text(req.uri, "text/plain", "h\xc3\xa9llo");
+    return true;
 }
 
 test "mutation 2026-11-11: subscribe and unsubscribe are per peer, idempotent, and unsubscribing an unknown uri adds nothing" {
