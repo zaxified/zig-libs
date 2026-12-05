@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-05** — **NO CONSUMER-VISIBLE CHANGE:** test: a raw h2 backend (`h2_upstream`'s `Wave4Origin`, new script `bad_content_length`) announcing a non-numeric `content-length` makes the reverse proxy answer 502. The SPEC's test-gap bullet now says which remaining gaps are observable only in optimized builds.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the test-only wipe-spy allocator in http's tests is `testkit.WipeSpy` (duplicate-code pass #23).
 - **2026-12-04** — **NEW (additive API):** `form.escapeComponent(w, s)`: RFC 3986 component escape (unreserved as is, every other octet `%XX`, a space `%20`), next to `form.escape` whose space is `+`. Test in `form.zig`.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the private `parsePort` copy is replaced by `netaddr.parsePort` (duplicate-code pass); same accept/reject set.

@@ -1213,6 +1213,9 @@ const Wave4Origin = struct {
         hangup,
         /// 200 HEADERS, then the connection is closed.
         head_then_hangup,
+        /// 200 HEADERS announcing a non-numeric `content-length`, then "ok"
+        /// with END_STREAM.
+        bad_content_length,
     };
 
     fn run(p: *Wave4Origin) void {
@@ -1289,6 +1292,13 @@ const Wave4Origin = struct {
                     .head_only => try conn.sendHeaders(&wire, id, &w5_ok, false),
                     .complete_early => {
                         try conn.sendHeaders(&wire, id, &w5_ok, false);
+                        try conn.sendData(&wire, id, "ok", true);
+                    },
+                    .bad_content_length => {
+                        try conn.sendHeaders(&wire, id, &.{
+                            .{ .name = ":status", .value = "200" },
+                            .{ .name = "content-length", .value = "abc" },
+                        }, false);
                         try conn.sendData(&wire, id, "ok", true);
                     },
                     .hangup => return,
@@ -1612,4 +1622,49 @@ test "mutation 2026-11-28: h2_upstream: beginStream keeps a session after an err
         try testing.expectError(error.BodyTooLarge, pool.complete(call));
     }
     try testing.expectEqual(@as(usize, 1), pool.dialCount());
+}
+
+test "proxy over h2: a backend announcing a non-numeric content-length is a 502, never relayed" {
+    // Needs a raw h2 origin: an `http.Server` backend cannot be made to emit
+    // the field. The proxy reads the announced length to refuse a body past
+    // `h2_max_body_bytes` before any of it flows; an unparseable one counts as
+    // past every bound.
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = addr.listen(io, .{}) catch |err| {
+        return testkit.loopbackSkip("bad content-length h2 origin listen failed ({t})", .{err});
+    };
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    var origin: Wave4Origin = .{ .io = io, .listener = &listener, .script = .bad_content_length };
+    const origin_thread = try std.Thread.spawn(.{}, Wave4Origin.run, .{&origin});
+    defer origin_thread.join();
+    defer origin.release(port);
+
+    var proxy_client = Client.init(io, gpa, .{});
+    defer proxy_client.deinit();
+    var up = Pool.init(gpa, .{ .client = &proxy_client });
+    defer up.deinit();
+    var ph = try @import("proxy.zig").ProxyHandler.init(.{
+        .client = &proxy_client,
+        .h2_upstream = &up,
+        .backend = .{ .host = "127.0.0.1", .port = port, .protocol = .h2c },
+    });
+    var proxy = Server.init(io, gpa, .{ .handler = @import("proxy.zig").ProxyHandler.handler, .context = &ph });
+    defer proxy.deinit();
+    proxy.bind() catch |err| return testkit.loopbackSkip("proxy bind failed ({t})", .{err});
+    const pt = try std.Thread.spawn(.{}, serveWrap, .{&proxy});
+    defer pt.join();
+    defer proxy.shutdown();
+
+    var client = Client.init(io, gpa, .{});
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/x", .{proxy.boundAddress().getPort()});
+    var res = try client.request(.get, url, .{});
+    defer res.deinit();
+    try testing.expectEqual(@as(u16, 502), res.status);
 }
