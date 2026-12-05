@@ -568,12 +568,17 @@ does not observe `α` itself; for `α` the guarantee is by construction.
 
 ## Backlog / deferred
 
-- **Zig 0.17: wide integer loads/stores on a possibly hot path**: 0.17 lowers a `@bitCast` between `[N]u8` (N > 8)
-  and a wider-element type to a per-byte loop (~8x the instructions; codeberg ziglang/zig #36256). The widths here go
-  through `std.mem.readInt`/`writeInt` of `Elem` (up to `u256`) in `prg.zig`, `group.zig` and the key
-  codec (`dpf.zig`), per tree node in `convert`. Measure first (cycles + instructions 0.16 vs 0.17, or the
-  share in a profile); fix only if it shows: load/store through `*align(1) uN` + `std.mem.nativeToBig`/`bigToNative`
-  (identical bytes, 8 instructions).
+- *(none open)*
+
+### Performance note: wide integer loads/stores (2026-12-05, shield, ReleaseFast)
+
+Zig 0.17 lowers `std.mem.readInt`/`writeInt` of a type wider than 64 bits to a per-byte loop (ziglang/zig #36256;
+micro-row: `u128` write 7.9 ns vs 0.6 ns, read 2.6 vs 1.2 ns; `u256` write 15.6 vs 1.2 ns, read 5.0 vs 1.8 ns).
+`src/wide.zig` (`readLe`/`writeLe`: `*align(1)` load/store + `littleToNative`, identical bytes; widths that do not
+fill their storage, `u72`/`u200`, keep `std.mem`) is used by `prg.zig` `convert`, `group.zig` `toBytes`/`fromBytes`
+and the key codecs. Interleaved ABAB, 6 rounds, pinned core, `Dpf` over fixed-key AES, 2^14 domain, best-of-40 per
+round: `evalFull` L=8 35.8 -> 24.5 ns/pt, L=16 45.9 -> 24.9 ns/pt, L=32 60.2 -> 28.8 ns/pt (round spread <= 1.5 ns);
+single-point `eval` L=8 455 -> 369 ns, L=16/L=32 unchanged within spread (357-366 vs 369; 376-380 vs 353-356).
 
 ## Anchoring
 

@@ -51,6 +51,7 @@
 //! element-for-element.
 
 const std = @import("std");
+const lew = @import("wide.zig");
 const prg_mod = @import("prg.zig");
 const group = @import("group.zig");
 const burn = @import("burn.zig");
@@ -224,7 +225,7 @@ pub fn DpfGroupWith(comptime P: type, comptime n_bits: usize, comptime Gr: type)
                     buf[off] = c.t_cw_r;
                     off += 1;
                 }
-                std.mem.writeInt(Elem, buf[off..][0..out_bytes], self.cw_final, .little);
+                lew.writeLe(Elem, buf[off..][0..out_bytes], self.cw_final);
             }
 
             /// Serialize a full key: `seed(16) || serializeCw`. REAL/ungated.
@@ -256,7 +257,7 @@ pub fn DpfGroupWith(comptime P: type, comptime n_bits: usize, comptime Gr: type)
                     c.t_cw_r = @truncate(buf[off]);
                     off += 1;
                 }
-                key.cw_final = std.mem.readInt(Elem, buf[off..][0..out_bytes], .little);
+                key.cw_final = lew.readLe(Elem, buf[off..][0..out_bytes]);
             }
 
             /// Serialize for STORAGE: `format_tag(1) || toBytes`.

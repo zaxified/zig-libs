@@ -14,6 +14,7 @@
 //! the subtlety lives in the correction-word core (`dpf.zig`), not here.
 
 const std = @import("std");
+const lew = @import("wide.zig");
 
 /// The additive group Z_{2^{8L}} of `L`-byte little-endian integers.
 /// `L` must be > 0. Common choices: `L=4` (Z_{2^32}), `L=8` (Z_{2^64}),
@@ -52,13 +53,13 @@ pub fn Z2k(comptime L: usize) type {
         /// little-endian encoding of a group element
         pub fn toBytes(a: Int) [L]u8 {
             var out: [L]u8 = undefined;
-            std.mem.writeInt(Int, &out, a, .little);
+            lew.writeLe(Int, &out, a);
             return out;
         }
 
         /// decode a group element from its little-endian encoding
         pub fn fromBytes(b: [L]u8) Int {
-            return std.mem.readInt(Int, &b, .little);
+            return lew.readLe(Int, &b);
         }
     };
 }

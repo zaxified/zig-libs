@@ -27,6 +27,7 @@
 //! evaluator, but the walk still selects by mask, as `dpf.eval` does.
 
 const std = @import("std");
+const lew = @import("wide.zig");
 const prg_mod = @import("prg.zig");
 const group = @import("group.zig");
 const burn = @import("burn.zig");
@@ -92,13 +93,13 @@ pub fn DcfWith(comptime P: type, comptime n_bits: usize, comptime out_bytes: usi
                 for (self.cw) |c| {
                     @memcpy(buf[off..][0..seed_len], &c.s_cw);
                     off += seed_len;
-                    std.mem.writeInt(Elem, buf[off..][0..out_bytes], c.v_cw, .little);
+                    lew.writeLe(Elem, buf[off..][0..out_bytes], c.v_cw);
                     off += out_bytes;
                     buf[off] = c.t_cw_l;
                     buf[off + 1] = c.t_cw_r;
                     off += 2;
                 }
-                std.mem.writeInt(Elem, buf[off..][0..out_bytes], self.cw_final, .little);
+                lew.writeLe(Elem, buf[off..][0..out_bytes], self.cw_final);
             }
 
             /// Decode `toBytes` output into `out` (a control-bit byte keeps
@@ -113,13 +114,13 @@ pub fn DcfWith(comptime P: type, comptime n_bits: usize, comptime out_bytes: usi
                 for (&out.cw) |*c| {
                     c.s_cw = buf[off..][0..seed_len].*;
                     off += seed_len;
-                    c.v_cw = std.mem.readInt(Elem, buf[off..][0..out_bytes], .little);
+                    c.v_cw = lew.readLe(Elem, buf[off..][0..out_bytes]);
                     off += out_bytes;
                     c.t_cw_l = @truncate(buf[off]);
                     c.t_cw_r = @truncate(buf[off + 1]);
                     off += 2;
                 }
-                out.cw_final = std.mem.readInt(Elem, buf[off..][0..out_bytes], .little);
+                out.cw_final = lew.readLe(Elem, buf[off..][0..out_bytes]);
             }
         };
 

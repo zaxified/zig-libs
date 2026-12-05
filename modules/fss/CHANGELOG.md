@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-05** — **Faster (no API change):** wide (`u128`/`u256`) integer loads/stores in `prg.convert`, `group.toBytes`/`fromBytes` and the key codecs go through `src/wide.zig` (`*align(1)` + `littleToNative`) instead of `std.mem.readInt`/`writeInt`, which Zig 0.17 lowers per byte (ziglang/zig #36256). `evalFull` 1.5-2.1x faster at 16/32-byte elements (see SPEC § Performance note). Bytes identical; new self-test against `std.mem` for every width.
+
 - **2026-12-05** — **Added** (`group.zig`): `group.Tuple(.{G0, G1, ...})` heterogeneous tuple output group, `group.ZModWide(N)` for `2 <= N <= 2^128` (u128 elements), and `group.Vector(L, k)` now accepts `L*k > 32` (one PRG `convert` per 32-byte chunk, seeds chained through `expand(..).s_l`; `L*k <= 32` unchanged byte for byte). Tests: group laws, `fromPrg` against the chained converts / `% N`, and `DpfGroupWith` reconstruction over the new groups under both PRGs.
 
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE (constant-time hygiene):** `dcf.zig` and `idpf.zig` use `dpf.xorMasked` (now file-pub, mask through the `blackBox` barrier) instead of their own `xorMasked` copies that used `secretMask`; one laundered helper for the seed XOR-select. Same outputs. ctgrind covers only `dpf` gen/eval (rows `fss/gen`, `fss/eval`), so `dcf`/`idpf` stay outside the harness and no row was added (the harness has no dcf/idpf entry point to extend by one line).

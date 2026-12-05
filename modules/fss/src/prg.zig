@@ -93,6 +93,7 @@
 //! `dpf.zig` — is branch-free on secret bits for both instantiations.
 
 const std = @import("std");
+const lew = @import("wide.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const aes = std.crypto.core.aes;
 const Aes128 = aes.Aes128;
@@ -167,7 +168,7 @@ pub const Sha256Prg = struct {
         const Int = @Int(.unsigned, 8 * L);
         var buf: [L]u8 = undefined;
         @memcpy(&buf, cv[0..L]);
-        return std.mem.readInt(Int, &buf, .little);
+        return lew.readLe(Int, &buf);
     }
 };
 
@@ -274,7 +275,7 @@ pub const Aes128Mmo = struct {
         if (L > 16) cv[16..32].* = self.h(seed, tweak_convert + 1);
         var buf: [L]u8 = undefined;
         @memcpy(&buf, cv[0..L]);
-        return std.mem.readInt(Int, &buf, .little);
+        return lew.readLe(Int, &buf);
     }
 };
 

@@ -19,6 +19,7 @@
 //! bits only drive masked selects.
 
 const std = @import("std");
+const lew = @import("wide.zig");
 const prg_mod = @import("prg.zig");
 const group = @import("group.zig");
 const burn = @import("burn.zig");
@@ -78,7 +79,7 @@ pub fn IdpfWith(comptime P: type, comptime n_bits: usize, comptime out_bytes: us
                     buf[off + seed_len] = c.t_cw_l;
                     buf[off + seed_len + 1] = c.t_cw_r;
                     off += seed_len + 2;
-                    std.mem.writeInt(Elem, buf[off..][0..out_bytes], o, .little);
+                    lew.writeLe(Elem, buf[off..][0..out_bytes], o);
                     off += out_bytes;
                 }
             }
@@ -95,7 +96,7 @@ pub fn IdpfWith(comptime P: type, comptime n_bits: usize, comptime out_bytes: us
                     c.t_cw_l = @truncate(buf[off + seed_len]);
                     c.t_cw_r = @truncate(buf[off + seed_len + 1]);
                     off += seed_len + 2;
-                    o.* = std.mem.readInt(Elem, buf[off..][0..out_bytes], .little);
+                    o.* = lew.readLe(Elem, buf[off..][0..out_bytes]);
                     off += out_bytes;
                 }
             }

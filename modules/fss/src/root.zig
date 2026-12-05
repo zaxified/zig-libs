@@ -117,6 +117,7 @@ test {
     _ = @import("kat_test.zig");
     _ = @import("mpf_test.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("wide.zig");
     _ = @import("bench.zig");
     _ = @import("stackprobe_test.zig");
 }
