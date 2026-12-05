@@ -1011,10 +1011,8 @@ records (the per-record 4 KiB burn).
 
 ## Backlog / deferred
 
-- *BOUNCED (owner):* **M3: differential run against the fork and the web-server consumer on a branch.** The seams are in (one send
-  buffer, `Connection.reader()`/`writer()` in place, `Server.writeSlot`/`commitWrite`, rekey bound
-  `max_records_per_key`); the run itself — same traffic through the fork and through this server, outputs and
-  throughput compared — has not been done. The run needs the web-server consumer's branch and the std fork it replaces, which only the owner can point a session at; nothing in this repository can stand in for either.
+- None open. (M3, the differential run against the fork, closed 2026-12-05: the web-server consumer switched to this
+  module on 2026-10-22 after the tlsfuzzer comparison above and its own before/after lanes, and deleted the fork.)
 
 ## Open
 

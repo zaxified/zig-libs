@@ -469,6 +469,9 @@ The 36 functions of *Beyond TA-Lib* are anchored on two foreign libraries (not T
 
 ## What is deliberately not done
 
+- **Performance / risk ratios** (Sharpe, Sortino, Calmar, drawdown, alpha, Kelly, win rate; survey item 5): they live in the sibling
+  `finstats` (`riskMetrics`, anchored to ffn and quantstats), whose conventions (risk-free rate, annualisation) are already
+  decided there; this module stays per-bar technical analysis (decided 2026-12-05).
 - **A ring shared between the components of one streaming composite** (`BbandsStream` keeps two rings of the same window when the average is an SMA). It would save one ring of `period` f64s per stream, in a buffer the caller sized with `bufLen`, at the price of coupling `Stage`'s and `VarCore`'s ring layouts; TA-Lib, the reference, has no streaming API to compare with.
 - **SIMD fast paths that change the arithmetic.** The vector code of the batch loops only runs bars or counts side by side; every lane is the scalar operations in their order, so the results stay bit for bit TA-Lib's.
 - **Process-global configuration** (the unstable period, the candle settings): options are per call.
@@ -549,6 +552,5 @@ after the pre-check).
 
 ## Backlog / deferred
 
-- **Performance / risk ratios (survey item 5)**: SHARPE, SORTINO, CALMAR, DRAWDOWN (max / duration), ALPHA, KELLY, WINRATE. Each has more than one convention (risk-free rate scaling, annualisation, downside deviation target, sample vs population); the convention is the substance and was not verifiable offline. Needs the kand documentation read first, then a decision on the defaults.
 - **HWC** (Holt-Winter Channel) and the pandas-ta functions listed under *What is deliberately not done* as unverifiable: when a definition is fetched.
 - **Streaming of `catalog`-driven generic calls** (a runtime-typed `call(name, ...)`): the table is comptime reflection; a type-erased dispatcher is not part of parity and waits for a consumer that needs one.
