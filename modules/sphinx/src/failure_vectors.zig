@@ -10,7 +10,7 @@
 //!     `incorrect_or_unknown_payment_details` failure that the vector pads to
 //!     `failure_len + pad_len = 1024` (not the SHOULD value 256), with the packet
 //!     after every hop's obfuscation (the 1060-byte packets of nodes 2 and 0 are kept).
-//!     The spec's attribution-data columns of that trace are not used.
+//!     The spec's attribution-data columns of that trace (and every hop's packet) are in `attribution_vectors.zig`.
 
 pub const shared_secrets = [_][]const u8{
     "53eb63ea8a3fec3b3cd433b85cd62a4b145e1dda09391b348c4e1cd36a03ea66",

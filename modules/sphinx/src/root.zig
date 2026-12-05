@@ -41,6 +41,10 @@
 //! relay's obfuscation (`forward`) and the origin's unwrap, which names the failing hop
 //! (`unwrap`); byte-exact against `bolt04/onion-error-test.json` and the spec's trace.
 //!
+//! `attribution` / `fulfillment` — BOLT#4 `option_attribution_data`: per-hop hold times with truncated HMACs next to a
+//! failure packet (`failure.createAttributed` / `forwardAttributed` / `unwrapAttributed`) or a success, and the final
+//! node's `fulfillment_payload` (`fulfillment.create` / `relay` / `open`); byte-exact against the spec's vectors.
+//!
 //! KAT: the official BOLT#4 test vector (`bolt04/onion-test.json` +
 //! `04-onion-routing.md`'s "Test Vector" section, `lightning/bolts` —
 //! see `kat_vectors.zig`'s doc comment for exact provenance and `SPEC.md`
@@ -82,6 +86,10 @@ pub const packet = @import("packet.zig");
 pub const hopframe = @import("hopframe.zig");
 pub const core = @import("core.zig");
 pub const failure = @import("failure.zig");
+/// BOLT#4 `option_attribution_data`: hold times and truncated HMACs (`attribution.zig`).
+pub const attribution = @import("attribution.zig");
+/// BOLT#4 "Successful Payments": `fulfillment_payload` and its attribution (`fulfillment.zig`).
+pub const fulfillment = @import("fulfillment.zig");
 /// BOLT#4 route blinding: blinded paths, `createPath` / `unblind` (`blinded.zig`).
 pub const blinded = @import("blinded.zig");
 
@@ -128,6 +136,9 @@ test {
     _ = hopframe;
     _ = core;
     _ = failure;
+    _ = attribution;
+    _ = fulfillment;
+    _ = @import("attribution_test.zig");
     _ = blinded;
     _ = @import("kat_vectors.zig");
     _ = @import("kat_test.zig");

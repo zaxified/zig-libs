@@ -31,7 +31,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [ACINQ/eclair](https://github.com/ACINQ/eclair) | Scala | Apache-2.0 | 1.3k | v0.14.3 (2026-09-14) | `Sphinx.scala`: packets, replay-protected peel, failure packets, blinded routes *(inferred)*. |
 | Zig ecosystem | Zig | — | — | — | GitHub search for Lightning/BOLT Zig repositories (2026-09-30) found none besides this collection. |
 
-**Where we are ahead:** the only Zig BOLT#4 sphinx; reproduces the spec's onion-test.json byte-exact, constant-time HMAC compare. **Where we are behind:** `attribution_data` (BOLT#4 `option_attribution_data`: per-hop hold times and truncated HMACs), a replay log (only the hook), BOLT#4 TLV payload semantics (opaque by design).
+**Where we are ahead:** the only Zig BOLT#4 sphinx; reproduces the spec's onion-test.json byte-exact, constant-time HMAC compare. **Where we are behind:** a replay log (only the hook), BOLT#4 TLV payload semantics (opaque by design).
 
 ## Design
 
@@ -216,7 +216,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   `short_channel_id`, `payment_data`, etc. — BOLT#4's own payload-format
   section defines these; this module treats `payload` as an opaque byte
   string throughout).
-- **Not yet — see Backlog:** `attribution_data` on the return path.
+- `attribution_data` and the `fulfillment_payload` are implemented (see their sections below).
 
 ## Route blinding (`blinded.zig`)
 
@@ -266,10 +266,48 @@ stream of the dummy rounds (same cost, packet left decrypted at the source); a r
 (lnd stops at 27). Unverified by reading: LDK and Core Lightning were not read for this module; a packet where no hop verifies is
 `SourceUnidentified` in every implementation the author knows of, but that is from memory.
 
-**Not provided:** `attribution_data` and the success-path `fulfillment_payload` (the spec's attributable-failure rev;
-see Backlog); the spec's trace vectors for those are not used (only their `error packet for node n` columns, which
-are plain classic packets). Failure messages with `path_key` (blinded paths turn every error into
+**Not provided:** failure messages with `path_key` (blinded paths turn every error into
 `invalid_onion_blinding`) are the caller's decision.
+
+## Attribution data and the fulfillment payload (`attribution.zig`, `fulfillment.zig`)
+
+BOLT#4 `option_attribution_data` (spec text of `lightning/bolts` master read offline 2026-12-05). `attribution.Data` is the
+920-byte BOLT#2 field: 20 hold times (u32 BE, units of 100 ms; index 0 = the node that handled it last) and the 210
+truncated (4-byte) HMACs as rows, row `j` holding `hmac_j_{19-j} .. hmac_j_0` (`hmac_x_y`: added by node `x`, assuming the
+failing node is `y` further downstream).
+
+- **Node side** (`attribution.update`; `failure.createAttributed` / `forwardAttributed`, `fulfillment.relay` /
+  `finalAttribution`): shift (hold times right, each row one row down minus its leftmost entry), or an all-zero block when nothing
+  was received (the failing node, the final node, and the spec's rule for an intermediate node that received none), the node's
+  hold time at index 0, its 20 HMACs `HMAC-SHA256(um, covered ‖ hold_times[0..y+1] ‖ hmac_1_{y-1} ‖ .. ‖ hmac_y_0)[0..4]`, then
+  XOR with the ChaCha20 stream of the `ammagext` key (new `KeyType.ammagext`; success payloads use `KeyType.fulfillment`).
+  `covered` is the return packet before the node's `ammag` pass (truncated to 32768 first), in a success the
+  `fulfillment_payload` as received (empty for the final node: its HMACs exclude it).
+- **Origin** (`attribution.Verifier`; `failure.unwrapAttributed`, `fulfillment.open`): per hop peel `ammagext`, check
+  `hmac_0_{n-1-i}` with a constant-time compare, record the hold time, then undo the node's shift for the next hop. The position
+  is the route's end, not a search: every honest hop computes all 20 positions over what it received, so `hmac_0_0` verifies at
+  every hop (a first draft that searched for the position found 0 everywhere) and a larger `y` only covers more of the data.
+  `Report.verified` hops (a prefix) have authentic hold times; the first hop after them dropped or altered the data, or has no
+  support (BOLT#4: attribution reaches "up to the first node downstream without support"), and blame goes to that pair. Entries
+  off the diagonal `hmac_j_{y-j}` are not covered by any hop (spec design). `unwrapAttributed` is `unwrap` plus the walk: the
+  classic source (null when no packet HMAC verified) and the report are independent results; the packet is peeled to the source only.
+- **Hold times in the spec's vectors**: the text lists `htlc_hold_time[i] = i + 1` next to `pubkey[i]`, but the attribution data
+  published for the trace carries 1 for node 4 and 5 for node 0 (verified byte-exact; `attribution_vectors.zig`). The module takes
+  the hold time as a parameter, so only the test's choice follows the vectors.
+- **`fulfillment_payload`**: `fulfillment.create` builds `padding` (type 1) ‖ the caller's records (types above 1, ascending),
+  padded to a multiple of 256 (at least 256, exactly 256 when a padding record fits: its length is 2..254 or 257.., 255 and 256
+  cannot occur, so an empty stream takes 512), ChaCha20-Poly1305 under `HMAC("fulfillment", ss)`, zero nonce, empty AD; at most
+  32768 bytes with the tag (`PayloadTooLong`; a relay refuses a longer one, `open` ignores it). `open` peels the intermediate
+  `ammag` layers in place, decrypts with the last hop's key and ignores (`Payload.ignored`) a bad tag or a stream with
+  malformed lengths, unordered or duplicate types, or an unknown even type; `records` iterates the rest without `padding`.
+- **Vectors** (`attribution_vectors.zig`, `attribution_test.zig`): the spec's attribution data and return packet of nodes 4..0
+  (failure), the attribution data of nodes 4..0 of a success without payload, the `fulfillment_payload` and attribution data of nodes
+  4..0 with the 272-byte payload, all byte-exact at every hop, and the origin verifying all five hops of each (hold times 5, 4, 3, 2, 1).
+  Tamper: a flipped byte in node k's output (hold time, own HMAC entry, the packet) stops the report at exactly `k` hops;
+  a node without support in the middle (report ends below it, packet source still found); truncation at 32768 before covering;
+  an over-long create and relay; payload ignore reasons.
+- **Not verified here / open**: no ctgrind row and no stack probe for the new functions (they hold only `um`/`ammagext`/`fulfillment`
+  keys, burned under 8 KiB like `failure`); not compared against LDK or lnd; no mutation run.
 
 ## The crypto cores
 
@@ -354,7 +392,6 @@ are plain classic packets). Failure messages with `path_key` (blinded paths turn
 
 ## Backlog / deferred
 
-- **`attribution_data` and the success-path `fulfillment_payload`** (BOLT#4 `option_attribution_data`: per-hop hold times and truncated HMACs) — the attributable-failure revision of "Returning Errors"; the classic failure packets are implemented. Effort: medium; fits §2.
 
 ## Anchoring
 

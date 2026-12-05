@@ -18,7 +18,9 @@
 //! shorter than 292 bytes and always runs a constant number of rounds (27), a
 //! relay obfuscates whatever it received. `failuremsg` is opaque here (BOLT#4
 //! "Failure Messages" is the caller's); `parseFailure` only cuts it out.
-//! Not implemented: `attribution_data` (BOLT#4 "option_attribution_data").
+//! `attribution_data` (BOLT#4 "option_attribution_data", `attribution.zig`) travels next to the packet:
+//! `createAttributed` / `forwardAttributed` are `create` / `forward` that also initialize or update it,
+//! `unwrapAttributed` is `unwrap` that also verifies it hop by hop and reports the authenticated hold times.
 
 const std = @import("std");
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
@@ -26,6 +28,7 @@ const ChaCha20IETF = std.crypto.stream.chacha.ChaCha20IETF;
 const timing_safe = std.crypto.timing_safe;
 const keyderive = @import("keyderive.zig");
 const burn = @import("burn.zig");
+const attribution = @import("attribution.zig");
 
 pub const hmac_len = 32;
 /// BOLT#4: `failure_len + pad_len` is at least this, and `create` pads to exactly this.
@@ -84,6 +87,22 @@ pub fn create(out: []u8, shared_secret: *const [32]u8, failuremsg: []const u8) C
     return createPadded(out, shared_secret, failuremsg, @intCast(min_padded_len -| failuremsg.len));
 }
 
+/// `create` for a node that advertises `option_attribution_data`: also initializes `attr` (the attribution data to send
+/// next to the packet) with this node's `hold_time` (units of 100 ms; 0 if unknown), its HMACs covering the packet
+/// before the `ammag` pass.
+pub fn createAttributed(out: []u8, attr: *attribution.Data, shared_secret: *const [32]u8, failuremsg: []const u8, hold_time: u32) CreateError![]u8 {
+    return createPaddedAttributed(out, attr, shared_secret, failuremsg, @intCast(min_padded_len -| failuremsg.len), hold_time);
+}
+
+/// `createAttributed` with an explicit pad length, see `createPadded`.
+pub fn createPaddedAttributed(out: []u8, attr: *attribution.Data, shared_secret: *const [32]u8, failuremsg: []const u8, pad_len: u16, hold_time: u32) CreateError![]u8 {
+    const total = hmac_len + 2 + failuremsg.len + 2 + pad_len;
+    if (total > max_packet_len) return error.FailureTooLong;
+    if (out.len < total) return error.OutputTooSmall;
+    burn.run(burn_len, void, createBody, .{ out[0..total], shared_secret, failuremsg, @as(?*attribution.Data, attr), hold_time });
+    return out[0..total];
+}
+
 /// `create` with an explicit pad length (zero bytes). BOLT#4 requires
 /// `failuremsg.len + pad_len >= 256`; this is not checked, a shorter packet is
 /// refused by `unwrap` as `PacketTooShort`.
@@ -91,11 +110,11 @@ pub fn createPadded(out: []u8, shared_secret: *const [32]u8, failuremsg: []const
     const total = hmac_len + 2 + failuremsg.len + 2 + pad_len;
     if (total > max_packet_len) return error.FailureTooLong;
     if (out.len < total) return error.OutputTooSmall;
-    burn.run(burn_len, void, createBody, .{ out[0..total], shared_secret, failuremsg });
+    burn.run(burn_len, void, createBody, .{ out[0..total], shared_secret, failuremsg, @as(?*attribution.Data, null), 0 });
     return out[0..total];
 }
 
-fn createBody(buf: []u8, shared_secret: *const [32]u8, failuremsg: []const u8) void {
+fn createBody(buf: []u8, shared_secret: *const [32]u8, failuremsg: []const u8, attr: ?*attribution.Data, hold_time: u32) void {
     const fl = failuremsg.len;
     std.mem.writeInt(u16, buf[hmac_len..][0..2], @intCast(fl), .big);
     @memcpy(buf[hmac_len + 2 ..][0..fl], failuremsg);
@@ -106,6 +125,7 @@ fn createBody(buf: []u8, shared_secret: *const [32]u8, failuremsg: []const u8) v
     keyderive.generateKey(&um, .um, shared_secret);
     HmacSha256.create(buf[0..hmac_len], buf[hmac_len..], &um);
     std.crypto.secureZero(u8, &um);
+    if (attr) |a| attribution.initialize(a, buf, shared_secret, hold_time);
     obfuscate(buf, shared_secret);
 }
 
@@ -120,6 +140,17 @@ pub fn forward(packet: []u8, shared_secret: *const [32]u8) []u8 {
 
 fn forwardBody(p: []u8, shared_secret: *const [32]u8) void {
     obfuscate(p, shared_secret);
+}
+
+/// `forward` for a node that advertises `option_attribution_data`: first (after the truncation) transforms and updates
+/// `attr`, which holds the attribution data received from downstream when `attr_present` and is overwritten with this node's
+/// outgoing data; without `attr_present` the node starts from an all-zero block (BOLT#4). The HMACs cover the packet
+/// as received, before the `ammag` pass.
+pub fn forwardAttributed(packet: []u8, attr: *attribution.Data, attr_present: bool, shared_secret: *const [32]u8, hold_time: u32) []u8 {
+    const p = packet[0..@min(packet.len, max_packet_len)];
+    attribution.update(attr, attr_present, p, shared_secret, hold_time);
+    burn.run(burn_len, void, forwardBody, .{ p, shared_secret });
+    return p;
 }
 
 pub const UnwrapError = error{
@@ -172,6 +203,51 @@ fn unwrapBody(packet: []u8, shared_secrets: []const [32]u8) ?usize {
         std.crypto.secureZero(u8, &um);
     }
     return found;
+}
+
+pub const Attributed = struct {
+    /// The hop whose `um` HMAC over the packet verified (as `unwrap`), null when none did.
+    source: ?Source,
+    /// What the attribution data proves (`attribution.Report`).
+    report: attribution.Report,
+};
+
+/// `unwrap` for a return that carries `attribution_data` (`attr`, as received; copied). Besides the
+/// classic search for the failing hop, every hop's attribution HMAC is verified against the packet as that hop received
+/// it, and its hold time recorded. When no hop's packet HMAC verifies (`source` is null) but `report.verified > 0`,
+/// use `report` to find the failing hop (BOLT#4: "SHOULD use `attribution_data` to identify the failure source"):
+/// the hop after the last verified one (or that one itself) is where the data stops being authentic (`attribution.Report`).
+/// The packet is peeled only up to the source hop (as `unwrap`), so attribution cannot extend beyond it.
+/// Same rounds and dummy-secret rule as `unwrap`.
+pub fn unwrapAttributed(packet: []u8, attr: *const attribution.Data, route_secrets: []const [32]u8) UnwrapError!Attributed {
+    if (packet.len < min_packet_len) return error.PacketTooShort;
+    const r = burn.run(burn_len, AttributedRaw, unwrapAttributedBody, .{ packet, attr, route_secrets });
+    return .{ .source = if (r.found) |hop| .{ .hop = hop, .data = packet[hmac_len..] } else null, .report = r.report };
+}
+
+const AttributedRaw = struct { found: ?usize, report: attribution.Report };
+
+fn unwrapAttributedBody(packet: []u8, attr: *const attribution.Data, route_secrets: []const [32]u8) AttributedRaw {
+    const dummy: [32]u8 = @splat(1);
+    var found: ?usize = null;
+    var v = attribution.Verifier.init(attr, route_secrets.len);
+    for (0..@max(origin_rounds, route_secrets.len)) |i| {
+        const real = i < route_secrets.len;
+        const peel = found == null and real;
+        const ss = if (real) &route_secrets[i] else &dummy;
+        var ammag: [32]u8 = undefined;
+        var um: [32]u8 = undefined;
+        keyderive.generateKey(&ammag, .ammag, ss);
+        keyderive.generateKey(&um, .um, ss);
+        if (peel) applyStream(&ammag, packet, true) else applyStream(&ammag, packet, false);
+        var mac: [hmac_len]u8 = undefined;
+        HmacSha256.create(&mac, packet[hmac_len..], &um);
+        if (peel and timing_safe.eql([hmac_len]u8, mac, packet[0..hmac_len].*)) found = i;
+        if (real) v.step(packet, ss);
+        std.crypto.secureZero(u8, &ammag);
+        std.crypto.secureZero(u8, &um);
+    }
+    return .{ .found = found, .report = v.report() };
 }
 
 pub const ParseError = error{MalformedFailure};

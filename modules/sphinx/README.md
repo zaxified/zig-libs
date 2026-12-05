@@ -114,7 +114,19 @@ const src = try sphinx.failure.unwrap(p, route_secrets); // error.SourceUnidenti
 const failure = try sphinx.failure.parseFailure(src.data); // src.hop = index of the failing hop
 ```
 
-`attribution_data` is not implemented.
+With `option_attribution_data` (per-hop hold times and truncated HMACs, 920 bytes next to the packet):
+
+```zig
+// the erring node, a relay, the origin (hold times in units of 100 ms)
+var attr: sphinx.attribution.Data = undefined;
+var p = try sphinx.failure.createAttributed(&buf, &attr, &ss, failuremsg, hold);
+p = sphinx.failure.forwardAttributed(p, &attr, true, &my_ss, my_hold); // `true`: attribution data was received
+const r = try sphinx.failure.unwrapAttributed(p, &attr, route_secrets);
+// r.source (null if no packet HMAC verified), r.report.verified hops with authentic r.report.hold_times
+```
+
+Success: the final node `sphinx.fulfillment.create` (the encrypted `fulfillment_payload`) and
+`finalAttribution`, relays `fulfillment.relay`, the origin `fulfillment.open`.
 
 Route blinding (BOLT#4; the TLV payloads are the caller's bytes):
 
