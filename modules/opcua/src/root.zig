@@ -152,7 +152,7 @@ pub const SecureChannel = struct {
         /// `null` (the default) opens the channel at SecurityMode=None,
         /// byte-for-byte identical to F2's original behavior. Pass a
         /// `security.SecurityContext` (`.policy = .basic256sha256`, `.mode
-        /// = .sign`/`.sign_and_encrypt`, `.credentials`, a pinned
+        /// = .sign`/`.sign_and_encrypt`, `.credentials = &creds` (a pointer: it must outlive the channel), a pinned
         /// `.server_certificate`, and a CSPRNG `.random`) to open a signed/
         /// encrypted channel: the OPN request is RSA-signed + RSA-OAEP-
         /// encrypted to the server certificate, the response verified +
@@ -1943,7 +1943,7 @@ test "SecureChannel.open refuses a server certificate or an own key outside the 
     try testing.expectError(error.KeyLengthOutOfPolicy, SecureChannel.open(&conn, testing.allocator, .{ .security = .{
         .policy = .basic256sha256,
         .mode = .sign,
-        .credentials = creds,
+        .credentials = &creds,
         .server_certificate = test_cert.withModulusBits(&buf, 2048),
         .random = prng.random(),
     } }, &ch));
@@ -2048,7 +2048,7 @@ test "secure offline self-consistency: sealed OPN handshake (Basic256Sha256/Sign
                 .policy = .basic256sha256,
                 .insecure_allow_key_length_outside_policy = true,
                 .mode = .sign_and_encrypt,
-                .credentials = client_creds,
+                .credentials = &client_creds,
                 .server_certificate = server_creds.certificate_der,
                 .random = random,
             },
@@ -3009,7 +3009,7 @@ fn liveSecureSequence(
     gpa: std.mem.Allocator,
     io: std.Io,
     mode: security.SecurityMode,
-    credentials: security.ClientCredentials,
+    credentials: *const security.ClientCredentials,
     server_certificate: []const u8,
     random: std.Random,
     capture_tag: []const u8,
@@ -3227,8 +3227,8 @@ test "LIVE open62541 secure interop: Basic256Sha256 SignAndEncrypt + Sign -> OPN
     // SignAndEncrypt is the headline mode; Sign proves the
     // signature-only symmetric framing (no padding, no encryption) against
     // the same server.
-    try liveSecureSequence(gpa, io, .sign_and_encrypt, credentials, server_certificate, random, "opcua-live-client-open62541-server_ctt-sign_and_encrypt", &run);
-    try liveSecureSequence(gpa, io, .sign, credentials, server_certificate, random, "opcua-live-client-open62541-server_ctt-sign", &run);
+    try liveSecureSequence(gpa, io, .sign_and_encrypt, &credentials, server_certificate, random, "opcua-live-client-open62541-server_ctt-sign_and_encrypt", &run);
+    try liveSecureSequence(gpa, io, .sign, &credentials, server_certificate, random, "opcua-live-client-open62541-server_ctt-sign", &run);
 }
 
 // ── scripted peers for the client bookkeeping that a real server never exercises ──
@@ -3444,7 +3444,7 @@ test "secure offline scripted: open and renew refuse a zero lifetime and any ser
             .policy = .basic256sha256,
             .insecure_allow_key_length_outside_policy = true,
             .mode = .sign_and_encrypt,
-            .credentials = client_creds,
+            .credentials = &client_creds,
             .server_certificate = server_creds.certificate_der,
             .random = random,
         };
@@ -3554,7 +3554,7 @@ test "secure offline scripted: a secured OpenSecureChannel answer with an empty 
             .policy = .basic256sha256,
             .insecure_allow_key_length_outside_policy = true,
             .mode = .sign_and_encrypt,
-            .credentials = client_creds,
+            .credentials = &client_creds,
             .server_certificate = server_creds.certificate_der,
             .random = random,
         },
@@ -3705,7 +3705,7 @@ test "secure offline scripted: a renewal answer for another channel, or without 
                     .policy = .basic256sha256,
                     .insecure_allow_key_length_outside_policy = true,
                     .mode = .sign_and_encrypt,
-                    .credentials = client_creds,
+                    .credentials = &client_creds,
                     .server_certificate = server_creds.certificate_der,
                     .random = random,
                     .keys = old_keys,

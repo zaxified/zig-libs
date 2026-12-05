@@ -4410,7 +4410,7 @@ const TestRig = struct {
 
     /// Point the rig's client half at a Basic256Sha256 channel. Must be called
     /// before `openChannelSecure`.
-    fn armSecurity(rig: *TestRig, mode: services.MessageSecurityMode, client: security.Credentials, server_certificate: []const u8) void {
+    fn armSecurity(rig: *TestRig, mode: services.MessageSecurityMode, client: *const security.Credentials, server_certificate: []const u8) void {
         rig.channel.security = .{
             .policy = rig.policy,
             .insecure_allow_key_length_outside_policy = true,
@@ -4578,9 +4578,9 @@ const TestRig = struct {
     }
 
     /// HEL → secure OPN → CreateSession → ActivateSession(anonymous).
-    fn connectSecure(rig: *TestRig, mode: services.MessageSecurityMode, pki: TestPki) !void {
+    fn connectSecure(rig: *TestRig, mode: services.MessageSecurityMode, pki: *const TestPki) !void {
         try rig.handshake();
-        rig.armSecurity(mode, pki.client, pki.server.certificate_der);
+        rig.armSecurity(mode, &pki.client, pki.server.certificate_der);
         _ = try rig.openChannelSecure(mode, .issue, 600_000);
         try rig.createSessionSecure(pki.client, pki.server.certificate_der);
         var sig_buf: []u8 = &.{};
@@ -6675,7 +6675,7 @@ test "secure: Basic256Sha256 end-to-end at Sign and at SignAndEncrypt" {
         var rig: TestRig = undefined;
         try rig.init(gpa, secureTestConfig(endpoints, pki));
         defer rig.deinit();
-        try rig.connectSecure(mode, pki);
+        try rig.connectSecure(mode, &pki);
 
         // The channel really is secured on the server side.
         try testing.expectEqual(mode, rig.conn.sec_mode);
@@ -6830,7 +6830,7 @@ test "secure: Aes128_Sha256_RsaOaep and Aes256_Sha256_RsaPss end-to-end at Sign 
             // The server signature (CreateSession) is checked against the
             // policy's algorithm in `createSessionSecure`, the client's
             // (ActivateSession) by the server.
-            try rig.connectSecure(mode, pki);
+            try rig.connectSecure(mode, &pki);
             try testing.expectEqual(mode, rig.conn.sec_mode);
             try testing.expectEqual(policy, rig.conn.sec_policy);
             try testing.expectEqual(@as(u8, @intCast(policy.encryptingKeyLen())), rig.conn.keys.?.encrypting_key_len);
@@ -6899,7 +6899,7 @@ test "secure negatives: a policy no endpoint offers, and a client signature of a
         defer rig.deinit();
         rig.policy = policy;
         try rig.handshake();
-        rig.armSecurity(.sign_and_encrypt, pki.client, pki.server.certificate_der);
+        rig.armSecurity(.sign_and_encrypt, &pki.client, pki.server.certificate_der);
         var nonce: [32]u8 = @splat(0x5D);
         try rig.sendOpenSecure(.sign_and_encrypt, .issue, &nonce);
         try rig.expectTransportError(status.bad_security_mode_rejected);
@@ -6911,7 +6911,7 @@ test "secure negatives: a policy no endpoint offers, and a client signature of a
     defer rig.deinit();
     rig.policy = .aes256_sha256_rsapss;
     try rig.handshake();
-    rig.armSecurity(.sign_and_encrypt, pki.client, pki.server.certificate_der);
+    rig.armSecurity(.sign_and_encrypt, &pki.client, pki.server.certificate_der);
     _ = try rig.openChannelSecure(.sign_and_encrypt, .issue, 600_000);
     try rig.createSessionSecure(pki.client, pki.server.certificate_der);
     rig.policy = .basic256sha256;
@@ -6936,7 +6936,7 @@ test "secure: token renewal keeps the old token alive for the overlap, then stop
     var rig: TestRig = undefined;
     try rig.init(gpa, config);
     defer rig.deinit();
-    try rig.connectSecure(.sign_and_encrypt, pki);
+    try rig.connectSecure(.sign_and_encrypt, &pki);
 
     const first_token = rig.conn.token_id;
     const first_keys = rig.conn.keys.?;
@@ -7049,7 +7049,7 @@ test "secure: a None channel cannot be renewed into Basic256Sha256 (H1)" {
     try testing.expect(rig.conn.keys == null);
 
     // The same channel id, now under Basic256Sha256 as a `renew`.
-    rig.armSecurity(.sign, pki.client, pki.server.certificate_der);
+    rig.armSecurity(.sign, &pki.client, pki.server.certificate_der);
     var client_nonce: [32]u8 = undefined;
     prng.random().bytes(&client_nonce);
     try rig.sendOpenSecure(.sign, .renew, &client_nonce);
@@ -7087,7 +7087,7 @@ test "secure: a replayed MSG chunk is refused by its SequenceNumber (M1)" {
     var rig: TestRig = undefined;
     try rig.init(gpa, secureTestConfig(endpoints, pki));
     defer rig.deinit();
-    try rig.connectSecure(.sign_and_encrypt, pki);
+    try rig.connectSecure(.sign_and_encrypt, &pki);
 
     try rig.channel.sendService(.message, services.type_id.write_request, services.WriteRequest, .{
         .request_header = rig.header(rig.authToken()),
@@ -7192,7 +7192,7 @@ test "secure: max_opn_encrypted_len admits a real OPN at its size and refuses it
         try rig.init(gpa, secureTestConfig(endpoints, pki));
         defer rig.deinit();
         try rig.handshake();
-        rig.armSecurity(.sign_and_encrypt, pki.client, pki.server.certificate_der);
+        rig.armSecurity(.sign_and_encrypt, &pki.client, pki.server.certificate_der);
         var client_nonce: [32]u8 = undefined;
         prng.random().bytes(&client_nonce);
         try rig.channel.sendService(.open_secure_channel, services.type_id.open_secure_channel_request, services.OpenSecureChannelRequest, .{
@@ -7216,7 +7216,7 @@ test "secure: max_opn_encrypted_len admits a real OPN at its size and refuses it
         try rig.init(gpa, config);
         defer rig.deinit();
         try rig.handshake();
-        rig.armSecurity(.sign_and_encrypt, pki.client, pki.server.certificate_der);
+        rig.armSecurity(.sign_and_encrypt, &pki.client, pki.server.certificate_der);
         if (cap == real_len) {
             _ = try rig.openChannelSecure(.sign_and_encrypt, .issue, 600_000);
             try testing.expect(!rig.conn.isClosed());
@@ -7323,7 +7323,7 @@ test "secure: an expired SecurityToken is refused" {
     try rig.init(gpa, config);
     defer rig.deinit();
     try rig.handshake();
-    rig.armSecurity(.sign_and_encrypt, pki.client, pki.server.certificate_der);
+    rig.armSecurity(.sign_and_encrypt, &pki.client, pki.server.certificate_der);
     const token = try rig.openChannelSecure(.sign_and_encrypt, .issue, 2_000);
     try testing.expectEqual(@as(u32, 2_000), token.revised_lifetime); // clamped into the band
 
@@ -7358,7 +7358,7 @@ test "secure negatives: tampered signature, wrong keys, malformed padding" {
         var rig: TestRig = undefined;
         try rig.init(gpa, secureTestConfig(endpoints, pki));
         defer rig.deinit();
-        try rig.connectSecure(.sign_and_encrypt, pki);
+        try rig.connectSecure(.sign_and_encrypt, &pki);
 
         rig.channel.sendService(
             .message,
@@ -7388,7 +7388,7 @@ test "secure negatives: tampered signature, wrong keys, malformed padding" {
         var rig: TestRig = undefined;
         try rig.init(gpa, secureTestConfig(endpoints, pki));
         defer rig.deinit();
-        try rig.connectSecure(.sign_and_encrypt, pki);
+        try rig.connectSecure(.sign_and_encrypt, &pki);
 
         const wrong_keys = security.deriveKeys("wrong-client-nonce-0123456789abc", "wrong-server-nonce-0123456789abc", .basic256sha256);
         var body: [64]u8 = undefined;
@@ -7410,7 +7410,7 @@ test "secure negatives: tampered signature, wrong keys, malformed padding" {
         var rig: TestRig = undefined;
         try rig.init(gpa, secureTestConfig(endpoints, pki));
         defer rig.deinit();
-        try rig.connectSecure(.sign_and_encrypt, pki);
+        try rig.connectSecure(.sign_and_encrypt, &pki);
         const keys = rig.conn.keys.?;
 
         var raw: [8 + 16 + 24 + 32]u8 = undefined;
@@ -7441,7 +7441,7 @@ test "secure negatives: the OpenSecureChannel gate" {
         try rig.init(gpa, .{ .endpoints = &test_endpoints, .security = .{ .credentials = pki.server, .insecure_allow_key_length_outside_policy = true } });
         defer rig.deinit();
         try rig.handshake();
-        rig.armSecurity(.sign_and_encrypt, pki.client, pki.server.certificate_der);
+        rig.armSecurity(.sign_and_encrypt, &pki.client, pki.server.certificate_der);
         var nonce: [32]u8 = @splat(0x5C);
         try rig.sendOpenSecure(.sign_and_encrypt, .issue, &nonce);
         try rig.expectTransportError(status.bad_security_mode_rejected);
@@ -7453,7 +7453,7 @@ test "secure negatives: the OpenSecureChannel gate" {
         try rig.init(gpa, TestRig.defaultConfig());
         defer rig.deinit();
         try rig.handshake();
-        rig.armSecurity(.sign_and_encrypt, pki.client, pki.server.certificate_der);
+        rig.armSecurity(.sign_and_encrypt, &pki.client, pki.server.certificate_der);
         var nonce: [32]u8 = @splat(0x5C);
         try rig.sendOpenSecure(.sign_and_encrypt, .issue, &nonce);
         try rig.expectTransportError(status.bad_security_policy_rejected);
@@ -7483,7 +7483,7 @@ test "secure negatives: the OpenSecureChannel gate" {
         try rig.init(gpa, secureTestConfig(endpoints, pki));
         defer rig.deinit();
         try rig.handshake();
-        rig.armSecurity(.sign_and_encrypt, pki.client, stranger.certificate_der);
+        rig.armSecurity(.sign_and_encrypt, &pki.client, stranger.certificate_der);
         var nonce: [32]u8 = @splat(0x5C);
         try rig.sendOpenSecure(.sign_and_encrypt, .issue, &nonce);
         try rig.expectTransportError(status.bad_certificate_invalid);
@@ -7498,7 +7498,7 @@ test "secure negatives: the OpenSecureChannel gate" {
         try rig.init(gpa, secureTestConfig(endpoints, pki));
         defer rig.deinit();
         try rig.handshake();
-        rig.armSecurity(.sign_and_encrypt, pki.client, pki.server.certificate_der);
+        rig.armSecurity(.sign_and_encrypt, &pki.client, pki.server.certificate_der);
         rig.channel.sendService(
             .open_secure_channel,
             services.type_id.open_secure_channel_request,
@@ -7532,7 +7532,7 @@ test "secure negatives: the OpenSecureChannel gate" {
         try rig.init(gpa, config);
         defer rig.deinit();
         try rig.handshake();
-        rig.armSecurity(.sign_and_encrypt, pki.client, pki.server.certificate_der);
+        rig.armSecurity(.sign_and_encrypt, &pki.client, pki.server.certificate_der);
         var nonce: [32]u8 = @splat(0x5C);
         try rig.sendOpenSecure(.sign_and_encrypt, .issue, &nonce);
         try rig.expectTransportError(status.bad_certificate_untrusted);
@@ -7553,7 +7553,7 @@ test "secure negatives: the OpenSecureChannel gate" {
         try rig.init(gpa, secureTestConfig(endpoints, expired));
         defer rig.deinit();
         try rig.handshake();
-        rig.armSecurity(.sign_and_encrypt, expired.client, expired.server.certificate_der);
+        rig.armSecurity(.sign_and_encrypt, &expired.client, expired.server.certificate_der);
         var nonce: [32]u8 = @splat(0x5C);
         try rig.sendOpenSecure(.sign_and_encrypt, .issue, &nonce);
         try rig.expectTransportError(status.bad_certificate_time_invalid);
@@ -7611,7 +7611,7 @@ test "secure: a server whose own key is outside the policy band refuses the OPN 
     try rig.init(gpa, config);
     defer rig.deinit();
     try rig.handshake();
-    rig.armSecurity(.sign_and_encrypt, pki.client, pki.server.certificate_der);
+    rig.armSecurity(.sign_and_encrypt, &pki.client, pki.server.certificate_der);
     var nonce: [32]u8 = @splat(0x5C);
     try rig.sendOpenSecure(.sign_and_encrypt, .issue, &nonce);
     try rig.expectTransportError(status.bad_security_policy_rejected);
@@ -7631,7 +7631,7 @@ test "secure: the session's ClientSignature must cover serverCertificate + serve
         try rig.init(gpa, secureTestConfig(endpoints, pki));
         defer rig.deinit();
         try rig.handshake();
-        rig.armSecurity(.sign_and_encrypt, pki.client, pki.server.certificate_der);
+        rig.armSecurity(.sign_and_encrypt, &pki.client, pki.server.certificate_der);
         _ = try rig.openChannelSecure(.sign_and_encrypt, .issue, 600_000);
         try rig.createSessionSecure(pki.client, pki.server.certificate_der);
         var token_buf: [128]u8 = undefined;
@@ -7649,7 +7649,7 @@ test "secure: the session's ClientSignature must cover serverCertificate + serve
         try rig.init(gpa, secureTestConfig(endpoints, pki));
         defer rig.deinit();
         try rig.handshake();
-        rig.armSecurity(.sign_and_encrypt, pki.client, pki.server.certificate_der);
+        rig.armSecurity(.sign_and_encrypt, &pki.client, pki.server.certificate_der);
         _ = try rig.openChannelSecure(.sign_and_encrypt, .issue, 600_000);
         try rig.createSessionSecure(pki.client, pki.server.certificate_der);
         var stale_nonce: [32]u8 = rig.server_nonce;
@@ -7683,7 +7683,7 @@ test "secure: the session's ClientSignature must cover serverCertificate + serve
         try rig.init(gpa, secureTestConfig(endpoints, pki));
         defer rig.deinit();
         try rig.handshake();
-        rig.armSecurity(.sign_and_encrypt, pki.client, pki.server.certificate_der);
+        rig.armSecurity(.sign_and_encrypt, &pki.client, pki.server.certificate_der);
         _ = try rig.openChannelSecure(.sign_and_encrypt, .issue, 600_000);
         try rig.createSessionSecure(pki.client, pki.server.certificate_der);
         var sig_buf: []u8 = &.{};
@@ -7715,7 +7715,7 @@ test "secure: the session's ClientSignature must cover serverCertificate + serve
         try rig.init(gpa, secureTestConfig(endpoints, pki));
         defer rig.deinit();
         try rig.handshake();
-        rig.armSecurity(.sign_and_encrypt, pki.client, pki.server.certificate_der);
+        rig.armSecurity(.sign_and_encrypt, &pki.client, pki.server.certificate_der);
         _ = try rig.openChannelSecure(.sign_and_encrypt, .issue, 600_000);
         try testing.expectError(error.ServiceFault, rig.createSessionSecure(other, pki.server.certificate_der));
         try testing.expectEqual(status.bad_certificate_invalid, rig.channel.last_service_result);
@@ -7733,7 +7733,7 @@ test "secure: a session presented on a different SecureChannel is refused" {
     var rig: TestRig = undefined;
     try rig.init(gpa, secureTestConfig(endpoints, pki));
     defer rig.deinit();
-    try rig.connectSecure(.sign_and_encrypt, pki);
+    try rig.connectSecure(.sign_and_encrypt, &pki);
     const stolen_token = rig.auth_token;
 
     // Second connection, second channel, same server — the AuthenticationToken
@@ -7749,7 +7749,7 @@ test "secure: a session presented on a different SecureChannel is refused" {
     rig.conn = conn2;
     rig.channel = .{ .conn = &rig.client_conn, .allocator = gpa };
     try rig.handshake();
-    rig.armSecurity(.sign_and_encrypt, pki.client, pki.server.certificate_der);
+    rig.armSecurity(.sign_and_encrypt, &pki.client, pki.server.certificate_der);
     _ = try rig.openChannelSecure(.sign_and_encrypt, .issue, 600_000);
     rig.auth_token = stolen_token;
 
@@ -8070,13 +8070,13 @@ fn scenarioNone(rig: *TestRig) !void {
     try closeSession(rig);
 }
 
-fn scenarioSecure(rig: *TestRig, pki: TestPki) !void {
+fn scenarioSecure(rig: *TestRig, pki: *const TestPki) !void {
     // `connectSecure`, except that the client draws from its OWN generator:
     // the rig's one is the server's too, and a replay (no client) would then
     // hand the server a different random sequence than the recording saw.
     var client_prng = std.Random.DefaultPrng.init(0xC11E);
     try rig.handshake();
-    rig.armSecurity(.sign_and_encrypt, pki.client, pki.server.certificate_der);
+    rig.armSecurity(.sign_and_encrypt, &pki.client, pki.server.certificate_der);
     rig.channel.security.?.random = client_prng.random();
     _ = try rig.openChannelSecure(.sign_and_encrypt, .issue, 600_000);
     try rig.createSessionSecure(pki.client, pki.server.certificate_der);
@@ -8181,7 +8181,7 @@ fn ensureTape(comptime secure: bool) !*Tape {
         try rig.init(gpa, if (secure) sc.cfg else TestRig.defaultConfig());
         defer rig.deinit();
         rig.tape = tape;
-        if (secure) try scenarioSecure(&rig, sc.pki) else try scenarioNone(&rig);
+        if (secure) try scenarioSecure(&rig, &sc.pki) else try scenarioNone(&rig);
         rig.tape = null;
     }
     // Baseline: the undamaged replay on a fresh rig.
@@ -8914,7 +8914,7 @@ test "secure: the previous token ends exactly at its deadline, an unknown token 
     var rig: TestRig = undefined;
     try rig.init(gpa, config);
     defer rig.deinit();
-    try rig.connectSecure(.sign, pki);
+    try rig.connectSecure(.sign, &pki);
     const first_token = rig.conn.token_id;
     const first_keys = rig.conn.keys.?;
     rig.now_ms = 1_000;
@@ -8983,8 +8983,8 @@ test "secure: a renewal with another certificate, a #None renewal and an unknown
         var rig: TestRig = undefined;
         try rig.init(gpa, config);
         defer rig.deinit();
-        try rig.connectSecure(.sign, pki);
-        rig.channel.security.?.credentials = other;
+        try rig.connectSecure(.sign, &pki);
+        rig.channel.security.?.credentials = &other;
         try rig.sendOpenSecure(.sign, .renew, &nonce);
         const e = try readErr(&rig, &reason);
         try testing.expectEqual(status.bad_certificate_invalid, e.code);
@@ -8995,7 +8995,7 @@ test "secure: a renewal with another certificate, a #None renewal and an unknown
         var rig: TestRig = undefined;
         try rig.init(gpa, config);
         defer rig.deinit();
-        try rig.connectSecure(.sign, pki);
+        try rig.connectSecure(.sign, &pki);
         rig.channel.security = null;
         rig.channel.sendService(.open_secure_channel, services.type_id.open_secure_channel_request, services.OpenSecureChannelRequest, .{
             .request_header = rig.channel.nextRequestHeader(services.null_node_id, 10_000),
@@ -9039,7 +9039,7 @@ test "secure: a renewal with another certificate, a #None renewal and an unknown
         var rig: TestRig = undefined;
         try rig.init(gpa, cfg);
         defer rig.deinit();
-        try rig.connectSecure(.sign, pki);
+        try rig.connectSecure(.sign, &pki);
     }
     {
         var cfg = config;
@@ -9048,7 +9048,7 @@ test "secure: a renewal with another certificate, a #None renewal and an unknown
         try rig.init(gpa, cfg);
         defer rig.deinit();
         try rig.handshake();
-        rig.armSecurity(.sign, pki.client, pki.server.certificate_der);
+        rig.armSecurity(.sign, &pki.client, pki.server.certificate_der);
         try rig.sendOpenSecure(.sign, .issue, &nonce);
         const e = try readErr(&rig, &reason);
         try testing.expectEqual(status.bad_certificate_invalid, e.code);
@@ -9387,7 +9387,7 @@ test "secure CreateSession: the certificate must be the channel's and the nonce 
     try rig.init(gpa, secureTestConfig(endpoints, pki));
     defer rig.deinit();
     try rig.handshake();
-    rig.armSecurity(.sign, pki.client, pki.server.certificate_der);
+    rig.armSecurity(.sign, &pki.client, pki.server.certificate_der);
     _ = try rig.openChannelSecure(.sign, .issue, 600_000);
 
     const Try = struct {
@@ -9734,7 +9734,7 @@ test "secure: closing the channel (deinit) clears the ids, the token deadline, t
     var rig: TestRig = undefined;
     try rig.init(gpa, secureTestConfig(endpoints, pki));
     defer rig.deinit();
-    try rig.connectSecure(.sign_and_encrypt, pki);
+    try rig.connectSecure(.sign_and_encrypt, &pki);
     rig.now_ms = 1_000;
     _ = try rig.openChannelSecure(.sign_and_encrypt, .renew, 600_000);
     try testing.expect(rig.conn.channel_id != 0 and rig.conn.token_id != 0 and rig.conn.prev_token_id != 0);
@@ -9764,7 +9764,7 @@ test "secure: token lifetime boundary, token 0 never rides on an unset previous 
     var rig: TestRig = undefined;
     try rig.init(gpa, secureTestConfig(endpoints, pki));
     defer rig.deinit();
-    try rig.connectSecure(.sign, pki);
+    try rig.connectSecure(.sign, &pki);
     var reason: [96]u8 = undefined;
 
     // tokenExpired: strictly after the lifetime, only when secured, only when a lifetime is set
@@ -9801,7 +9801,7 @@ test "secure: a secured chunk body of 6 bytes is truncated, one of exactly 8 get
         var rig: TestRig = undefined;
         try rig.init(gpa, secureTestConfig(endpoints, pki));
         defer rig.deinit();
-        try rig.connectSecure(.sign, pki);
+        try rig.connectSecure(.sign, &pki);
         try feedRaw(&rig, "MSG", 'F', &.{ 1, 0, 0, 0, 9, 9 });
         const e = try readErr(&rig, &reason);
         try testing.expectEqual(status.bad_tcp_internal_error, e.code);
@@ -9811,7 +9811,7 @@ test "secure: a secured chunk body of 6 bytes is truncated, one of exactly 8 get
         var rig: TestRig = undefined;
         try rig.init(gpa, secureTestConfig(endpoints, pki));
         defer rig.deinit();
-        try rig.connectSecure(.sign, pki);
+        try rig.connectSecure(.sign, &pki);
         try feedRaw(&rig, "MSG", 'F', &words(2, .{ rig.conn.channel_id, rig.conn.token_id }));
         const e = try readErr(&rig, &reason);
         try testing.expectEqual(status.bad_security_checks_failed, e.code);
@@ -9828,7 +9828,7 @@ test "secure: a replayed OpenSecureChannel renewal is refused by its SequenceNum
     var rig: TestRig = undefined;
     try rig.init(gpa, secureTestConfig(endpoints, pki));
     defer rig.deinit();
-    try rig.connectSecure(.sign, pki);
+    try rig.connectSecure(.sign, &pki);
     var nonce: [32]u8 = @splat(0x42);
     rig.channel.security.?.mode = .sign;
     rig.channel.sendService(.open_secure_channel, services.type_id.open_secure_channel_request, services.OpenSecureChannelRequest, .{
@@ -9938,7 +9938,7 @@ test "OpenSecureChannel (secured): an issue drops the previous token, a renewal 
         var rig: TestRig = undefined;
         try rig.init(gpa, secureTestConfig(endpoints, pki));
         defer rig.deinit();
-        try rig.connectSecure(.sign, pki);
+        try rig.connectSecure(.sign, &pki);
         rig.now_ms = 1_000;
         _ = try rig.openChannelSecure(.sign, .renew, 600_000);
         try testing.expect(rig.conn.prev_keys != null and rig.conn.prev_token_id != 0);
@@ -9953,7 +9953,7 @@ test "OpenSecureChannel (secured): an issue drops the previous token, a renewal 
         var rig: TestRig = undefined;
         try rig.init(gpa, secureTestConfig(endpoints, pki));
         defer rig.deinit();
-        try rig.connectSecure(.sign, pki);
+        try rig.connectSecure(.sign, &pki);
         rig.conn.token_id = 0;
         rig.now_ms = 1_000;
         _ = try rig.openChannelSecure(.sign, .renew, 600_000);
@@ -9967,7 +9967,7 @@ test "OpenSecureChannel (secured): an issue drops the previous token, a renewal 
         try rig.init(gpa, secureTestConfig(endpoints, pki));
         defer rig.deinit();
         try rig.handshake();
-        rig.armSecurity(.sign, pki.client, pki.server.certificate_der);
+        rig.armSecurity(.sign, &pki.client, pki.server.certificate_der);
         rig.channel.recv_sequence_number = 5000;
         _ = try rig.openChannelSecure(.sign, .issue, 600_000);
         try testing.expect(rig.channel.recv_sequence_number.? != 5000);
@@ -11139,7 +11139,7 @@ test "root client over a pipe (SignAndEncrypt): the secure branches of open/crea
             .policy = .basic256sha256,
             .insecure_allow_key_length_outside_policy = true,
             .mode = .sign_and_encrypt,
-            .credentials = pki.client,
+            .credentials = &pki.client,
             .server_certificate = pki.server.certificate_der,
             .random = rig.prng.random(),
         },
@@ -11199,7 +11199,7 @@ test "OpenSecureChannel: a #None OPN after a refused secured renewal is served u
     try rig.init(gpa, secureTestConfig(endpoints, pki));
     defer rig.deinit();
     try rig.handshake();
-    rig.armSecurity(.sign, pki.client, pki.server.certificate_der);
+    rig.armSecurity(.sign, &pki.client, pki.server.certificate_der);
     var nonce: [32]u8 = @splat(0x24);
     // a renewal with no channel to renew: a ServiceFault, the connection stays open
     try rig.sendOpenSecure(.sign, .renew, &nonce);
@@ -11291,7 +11291,7 @@ test "root client over a pipe (Sign): a CreateSession answer signed with another
         .policy = .basic256sha256,
         .insecure_allow_key_length_outside_policy = true,
         .mode = .sign,
-        .credentials = pki.client,
+        .credentials = &pki.client,
         .server_certificate = pki.server.certificate_der,
         .random = rig.prng.random(),
     } }, &channel);
@@ -11573,7 +11573,7 @@ test "root client over a pipe (SignAndEncrypt): renewal timeline at 75 % of the 
             .policy = .basic256sha256,
             .insecure_allow_key_length_outside_policy = true,
             .mode = .sign_and_encrypt,
-            .credentials = pki.client,
+            .credentials = &pki.client,
             .server_certificate = pki.server.certificate_der,
             .random = rig.prng.random(),
         },
@@ -11674,7 +11674,7 @@ test "root client over a pipe (SignAndEncrypt): a second renewal chains, a reque
             .policy = .basic256sha256,
             .insecure_allow_key_length_outside_policy = true,
             .mode = .sign,
-            .credentials = pki.client,
+            .credentials = &pki.client,
             .server_certificate = pki.server.certificate_der,
             .random = rig.prng.random(),
         },

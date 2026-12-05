@@ -634,7 +634,7 @@ pub const SecurityContext = struct {
     policy: SecurityPolicy,
     mode: SecurityMode,
     /// This client's key pair + certificate. Required once `mode != .none`.
-    credentials: ?ClientCredentials = null,
+    credentials: ?*const ClientCredentials = null,
     /// The server's DER certificate, pinned out-of-band by the caller ahead
     /// of time (fetch it via a SecurityMode=None GetEndpoints/CreateSession
     /// exchange, or from the server's PKI directory). Required once
@@ -661,7 +661,7 @@ pub const SecurityContext = struct {
 /// `.none` and when `insecure_allow_key_length_outside_policy` is set.
 pub fn checkContextKeyLengths(ctx: *const SecurityContext) (CertificatePublicKeyError || KeyLengthError)!void {
     if (ctx.insecure_allow_key_length_outside_policy or ctx.mode == .none) return;
-    if (ctx.credentials) |*c| {
+    if (ctx.credentials) |c| {
         if (!ctx.policy.allowsKeyBits(c.public_key.bits())) return error.KeyLengthOutOfPolicy;
     }
     if (ctx.server_certificate) |cert| _ = try certificatePublicKeyForPolicy(ctx.policy, cert);

@@ -3356,7 +3356,7 @@ pub const Channel = struct {
                     // client's certificate + the pinned server certificate's
                     // SHA-1 thumbprint.
                     const sec = &ch.security.?;
-                    const creds: *const security.ClientCredentials = if (sec.credentials) |*c| c else @panic("opcua security: SecurityMode != none requires ClientCredentials");
+                    const creds: *const security.ClientCredentials = sec.credentials orelse @panic("opcua security: SecurityMode != none requires ClientCredentials");
                     const server_cert = sec.server_certificate orelse @panic("opcua security: SecurityMode != none requires a pinned server certificate");
                     const thumbprint = security.certificateThumbprint(server_cert);
                     try security.encodeAsymmetricAlgorithmSecurityHeader(&e, .{
@@ -3406,7 +3406,7 @@ pub const Channel = struct {
                         message_type.code(),
                         body,
                         opn_encrypted_region_offset,
-                        &sec.credentials.?,
+                        sec.credentials.?,
                         sec.server_certificate.?,
                     );
                 },
@@ -3479,7 +3479,7 @@ pub const Channel = struct {
                 std.mem.writeInt(u32, header_bytes[4..8], chunk.header.message_size, .little);
                 opened = switch (message_type) {
                     .open_secure_channel => blk: {
-                        const creds: *const security.ClientCredentials = if (sec.credentials) |*c| c else @panic("opcua security: SecurityMode != none requires ClientCredentials");
+                        const creds: *const security.ClientCredentials = sec.credentials orelse @panic("opcua security: SecurityMode != none requires ClientCredentials");
                         const server_cert = sec.server_certificate orelse @panic("opcua security: SecurityMode != none requires a pinned server certificate");
                         break :blk try security.openAsymmetricMessage(ch.allocator, sec.policy, &header_bytes, chunk.body, &creds.private_key, server_cert);
                     },

@@ -268,15 +268,15 @@ test "STACKPROBE: live Basic256Sha256 SignAndEncrypt client path leaves no chann
     const sec: security.SecurityContext = .{
         .policy = .basic256sha256,
         .mode = .sign_and_encrypt,
-        .credentials = live_client,
+        .credentials = &live_client,
         .server_certificate = driver.creds.?.certificate_der,
         .random = prng.random(),
     };
-    // Needle: the derived channel keys. Not the client's RSA key: `SecureChannel.open` still leaves copies of it on
-    // the dead stack through `OpenOptions.security.credentials` (by value, API); see SPEC.md Backlog.
+    // Needles: the derived channel keys and, on `open` (the only call that sees the credentials), the client's RSA
+    // private key.
     const chan: []const u8 = &live_key_img;
 
-    _ = try Live.run("SecureChannel.open", openW, .{ &live_conn, .{ .security = sec }, &live_channel }, &[_][]const u8{chan}, .{});
+    _ = try Live.run("SecureChannel.open", openW, .{ &live_conn, .{ .security = sec }, &live_channel }, &[_][]const u8{ chan, std.mem.asBytes(&live_client.private_key) }, .{});
     _ = try Live.run("Session.create", createSessionW, .{ &live_channel, &live_session }, &[_][]const u8{chan}, .{});
     _ = try Live.run("Session.activate", root.Session.activate, .{ &live_session, null }, &[_][]const u8{chan}, .{});
     _ = try Live.run("Session.readAttribute", readW, .{&live_session}, &[_][]const u8{chan}, .{});

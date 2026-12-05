@@ -984,7 +984,7 @@ fn runClientPolicies(gpa: std.mem.Allocator, io: std.Io, csprng: *std.Random.Def
     var legs: usize = 0;
     for ([_]security.SecurityPolicy{ .aes128_sha256_rsaoaep, .aes256_sha256_rsapss }) |policy| {
         for ([_]security.SecurityMode{ .sign, .sign_and_encrypt }) |mode| {
-            clientLeg(gpa, io, policy, mode, creds, server_cert, csprng.random()) catch |err| {
+            clientLeg(gpa, io, policy, mode, &creds, server_cert, csprng.random()) catch |err| {
                 std.debug.print("client leg {t} {t} against asyncua: {t}\n", .{ policy, mode, err });
                 return 1;
             };
@@ -995,7 +995,7 @@ fn runClientPolicies(gpa: std.mem.Allocator, io: std.Io, csprng: *std.Random.Def
     return 0;
 }
 
-fn clientLeg(gpa: std.mem.Allocator, io: std.Io, policy: security.SecurityPolicy, mode: security.SecurityMode, creds: security.Credentials, server_cert: []const u8, random: std.Random) !void {
+fn clientLeg(gpa: std.mem.Allocator, io: std.Io, policy: security.SecurityPolicy, mode: security.SecurityMode, creds: *const security.Credentials, server_cert: []const u8, random: std.Random) !void {
     const addr = try std.Io.net.IpAddress.parse("127.0.0.1", client_port);
     var stream = try addr.connect(io, .{ .mode = .stream });
     defer stream.close(io);
