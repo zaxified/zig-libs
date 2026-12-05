@@ -7211,6 +7211,69 @@ test "installCipher: the union bytes past the installed arm are zero, not stack 
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&tr.write_cipher));
 }
 
+test "installCipher: a larger old state leaves no byte in the slot past the new arm" {
+    // The slot is overwritten whole: the previous aes-ctr state (a bigger arm
+    // than chacha20-poly1305's) must not show through behind the new one.
+    var tr = Transport.init(undefined, undefined);
+    var kr: KexResult = .{};
+    @memset(&kr.shared_secret, 0x31);
+    @memset(kr.exchange_hash[0..32], 0x32);
+    tr.session_id = SessionId.from(kr.hash());
+    var old: CipherState = undefined;
+    @memset(std.mem.asBytes(&old), 0xee);
+    old = .{ .aes_ctr_hmac = .{
+        .enc_key = @splat(0x77),
+        .key_bits = .aes256,
+        .enc_iv = @splat(0x78),
+        .mac_key = @splat(0x79),
+        .mac = .hmac_sha2_512,
+        .etm = true,
+        .sequence_number = 0,
+        .cbc = false,
+    } };
+    tr.write_cipher = old;
+    try tr.installCipher(.write, "chacha20-poly1305@openssh.com", null, .s2c, &kr);
+    var want: CipherState = undefined;
+    @memset(std.mem.asBytes(&want), 0);
+    try buildCipherInto(&want, "chacha20-poly1305@openssh.com", null, .s2c, &kr, tr.session_id.?.slice(), 0);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&tr.write_cipher));
+}
+
+test "installCipher: every arm continues the old sequence number, strict KEX restarts it at 0" {
+    // RFC 4253 §6.4 / OpenSSH strict KEX: a rekey keeps the packet counter,
+    // the strict initial exchange resets it.
+    const names = [_]struct { []const u8, ?[]const u8 }{
+        .{ "chacha20-poly1305@openssh.com", null },
+        .{ "aes256-gcm@openssh.com", null },
+        .{ "aes128-gcm@openssh.com", null },
+        .{ "aes256-ctr", "hmac-sha2-256" },
+        .{ "aes128-cbc", "hmac-sha2-256" },
+    };
+    var kr: KexResult = .{};
+    @memset(&kr.shared_secret, 0x31);
+    @memset(kr.exchange_hash[0..32], 0x32);
+    for (names) |n| {
+        for ([_]bool{ false, true }) |strict| {
+            var tr = Transport.init(undefined, undefined);
+            tr.session_id = SessionId.from(kr.hash());
+            tr.strict_kex = strict;
+            tr.write_cipher = .{ .chacha20_poly1305 = .{ .key_main = @splat(1), .key_header = @splat(2), .sequence_number = 9 } };
+            try tr.installCipher(.write, n[0], n[1], .c2s, &kr);
+            try std.testing.expectEqual(@as(u32, if (strict) 0 else 9), tr.write_cipher.sequenceNumber());
+        }
+    }
+}
+
+test "installCipher: an unknown cipher name is UnsupportedAlgorithm and the slot is untouched" {
+    var tr = Transport.init(undefined, undefined);
+    var kr: KexResult = .{};
+    @memset(&kr.shared_secret, 0x31);
+    @memset(kr.exchange_hash[0..32], 0x32);
+    tr.session_id = SessionId.from(kr.hash());
+    try std.testing.expectError(error.UnsupportedAlgorithm, tr.installCipher(.read, "aes999-gcm@openssh.com", null, .s2c, &kr));
+    try std.testing.expect(tr.read_cipher == .none);
+}
+
 test "writePacket: a payload larger than the frame is PacketTooLarge before any length cast (no-panic sweep)" {
     // Larger than `write_frame_len` under every cipher arm: the up-front
     // check refuses it; nothing is written.
