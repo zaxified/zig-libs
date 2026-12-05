@@ -187,8 +187,19 @@ pub fn mul(p: Edwards25519, s: [32]u8) Edwards25519 {
     return r;
 }
 
-/// `mul` without the burn, one frame down (the callers burn).
+/// `mul` without the burn, one frame down (the callers burn). A runtime point
+/// goes to the 4×64 field (`fastMulVar`) where the target has MULX; the base
+/// point (a PUBLIC flag) and every other target take the std-field ladder.
 noinline fn mulBody(p: Edwards25519, s: *const [32]u8) Edwards25519 {
+    if (comptime fast_ed) {
+        if (!p.is_base) return if (comptime fe64.adx) fastMulVar(true, p, s) else fastMulVar(false, p, s);
+    }
+    return ladderBody(p, s);
+}
+
+/// The 4-bit window ladder on std's 5×51 field: the reference `fastMulVar`
+/// is differentially tested against, and the fallback without MULX.
+fn ladderBody(p: Edwards25519, s: *const [32]u8) Edwards25519 {
     const sc = s;
     const pc = if (p.is_base) base_pc else precompute(p);
     var q = Edwards25519.identityElement;
@@ -1730,6 +1741,64 @@ fn EdOps(comptime use_adx: bool) type {
             }
         }
 
+        /// Constant-time `n ← row[digit − 1]` over the 15 non-neutral multiples
+        /// (digit 0 leaves the neutral element `(1, 1, 2, 0)`): every entry is
+        /// touched by a masked move, nothing is indexed or branched on `digit`.
+        fn selectCached(st: *fe64.State, tab: *const [15]Cached, digit: u4) void {
+            const V = @Vector(4, u64);
+            var ypx: V = .{ 1, 0, 0, 0 };
+            var ymx: V = .{ 1, 0, 0, 0 };
+            var z2: V = .{ 2, 0, 0, 0 };
+            var t2d: V = .{ 0, 0, 0, 0 };
+            comptime var k: u8 = 1;
+            inline while (k <= 15) : (k += 1) {
+                const c: u64 = ((@as(usize, @as(u8, digit) ^ k) -% 1) >> 8) & 1;
+                const m: V = @splat(opaque_mask(0 -% c));
+                const ent = &tab[k - 1];
+                const e0: V = ent.ypx;
+                const e1: V = ent.ymx;
+                const e2: V = ent.z2;
+                const e3: V = ent.t2d;
+                ypx ^= (ypx ^ e0) & m;
+                ymx ^= (ymx ^ e1) & m;
+                z2 ^= (z2 ^ e2) & m;
+                t2d ^= (t2d ^ e3) & m;
+            }
+            slot(st, .n0).* = ypx;
+            slot(st, .n1).* = ymx;
+            slot(st, .n2).* = z2;
+            slot(st, .n3).* = t2d;
+        }
+
+        /// `p ← s·P` for a runtime point, constant time in `s` (all 256 bits,
+        /// no reduction): the 4-bit window ladder of `ladderBody` on the 4×64
+        /// field. `tab[i − 1] = i·P` for `i` in `1..15`, built with 14 additions.
+        fn mulVar(st: *fe64.State, tab: *[15]Cached, pt: Edwards25519, s: *const [32]u8) void {
+            init(st);
+            slot(st, .px).* = limbsOfFe(pt.x);
+            slot(st, .py).* = limbsOfFe(pt.y);
+            slot(st, .pz).* = limbsOfFe(pt.z);
+            slot(st, .pt).* = limbsOfFe(pt.t);
+            tab[0] = toCached(st);
+            for (1..15) |i| {
+                loadCached(st, &tab[0]);
+                addEntry(st, false, false);
+                tab[i] = toCached(st);
+            }
+            setIdentity(st);
+            var pos: usize = 252;
+            while (true) : (pos -= 4) {
+                const digit: u4 = @truncate(s[pos >> 3] >> @as(u3, @truncate(pos)));
+                selectCached(st, tab, digit);
+                addEntry(st, false, false);
+                if (pos == 0) break;
+                dbl(st, false);
+                dbl(st, false);
+                dbl(st, false);
+                dbl(st, true);
+            }
+        }
+
         /// Canonical affine `x` and `y` of the point in the `p` slots.
         fn affine(st: *fe64.State) struct { x: [32]u8, y: [32]u8 } {
             F.invert(st, .zi, .pz);
@@ -1773,6 +1842,23 @@ fn EdOps(comptime use_adx: bool) type {
             return .{ .x = Fe.fromBytes(x), .y = Fe.fromBytes(y), .z = Fe.fromBytes(z), .t = Fe.fromBytes(t) };
         }
     };
+}
+
+/// `s·p` for a runtime (non-base) point on the 4×64 field; same group element
+/// as `ladderBody` (possibly another projective representative). The multiples
+/// table and the working state are wiped.
+noinline fn fastMulVar(comptime adx: bool, p: Edwards25519, s: *const [32]u8) Edwards25519 {
+    const E = EdOps(adx);
+    var st: fe64.State = undefined;
+    var tab: [15]Cached = undefined;
+    defer wipeState(&st);
+    defer {
+        const V = @Vector(2, u64);
+        const w: [*]align(8) volatile V = @ptrCast(&tab);
+        for (0..@sizeOf([15]Cached) / @sizeOf(V)) |i| w[i] = @splat(0);
+    }
+    E.mulVar(&st, &tab, p, s);
+    return E.toStd(&st);
 }
 
 /// Signed odd-digit width-`w` representation of a PUBLIC scalar below 2^255:
@@ -2365,6 +2451,81 @@ test "mulRistretto: bit-exact against std's Ristretto255.mul" {
         try testing.expect(mulRistretto(p, s).equivalent(want));
         try testing.expectEqualSlices(u8, &want.toBytes(), &mulRistretto(p, s).toBytes());
     }
+}
+
+fn u256Bytes(v: u256) [32]u8 {
+    var out: [32]u8 = undefined;
+    std.mem.writeInt(u256, &out, v, .little);
+    return out;
+}
+
+// The 4×64 variable-base multiplication against the std-field ladder it
+// replaces (`ladderBody`, the fallback), expected values from the ladder and
+// from std's own `mul`, never from `fastMulVar`: edge scalars (0, 1, 2, L−1,
+// L, 2^252, 2^255, all-ones: all 256 bits are read), random ones, and
+// random / basepoint / neutral / small-order points. Both field paths.
+test "fastMulVar: bit-exact against the std-field ladder, edge scalars and points" {
+    if (comptime !fast_ed) return error.SkipZigTest;
+    const L: u256 = (1 << 252) + 27742317777372353535851937790883648493;
+    var ones: [32]u8 = @splat(0xff);
+    ones[31] = 0xff;
+    const edge = [_][32]u8{
+        u256Bytes(0),        u256Bytes(1),        u256Bytes(2), u256Bytes(15),
+        u256Bytes(16),       u256Bytes(L - 1),    u256Bytes(L), u256Bytes(L + 1),
+        u256Bytes(1 << 252), u256Bytes(1 << 255), ones,         u256Bytes((1 << 255) - 19),
+    };
+    var y_minus_one: [32]u8 = @splat(0xff);
+    y_minus_one[0] = 0xec;
+    y_minus_one[31] = 0x7f;
+    var base = Edwards25519.basePoint;
+    base.is_base = false;
+    var pts: [8]Edwards25519 = .{
+        base,
+        Edwards25519.identityElement,
+        try Edwards25519.fromBytes(y_minus_one), // order 2
+        try Edwards25519.fromBytes(@splat(0)), // order 4
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+    };
+    for (4..8) |i| pts[i] = try Edwards25519.basePoint.mul(nthScalar(@intCast(7_000 + i)));
+    inline for (.{ false, true }) |adx| {
+        if (comptime (if (adx) fe64.adx else fe64.bmi2)) {
+            for (pts) |p| {
+                for (edge) |s| {
+                    try testing.expectEqualSlices(u8, &ladderBody(p, &s).toBytes(), &fastMulVar(adx, p, &s).toBytes());
+                }
+                var i: u32 = 0;
+                while (i < 12) : (i += 1) {
+                    const s = if (i % 2 == 0) nthScalar(8_000 + i) else blk: {
+                        var raw = nthScalar(9_000 + i);
+                        raw[31] |= 0xe0; // unreduced: bits 253..255 set
+                        break :blk raw;
+                    };
+                    const want = ladderBody(p, &s).toBytes();
+                    try testing.expectEqualSlices(u8, &want, &fastMulVar(adx, p, &s).toBytes());
+                }
+            }
+            // std's own multiplication, where std answers (reduced scalar, non-identity result).
+            for (pts[4..]) |p| for (0..8) |i| {
+                const s = nthScalar(@intCast(10_000 + i));
+                const want = try p.mul(s);
+                try testing.expectEqualSlices(u8, &want.toBytes(), &fastMulVar(adx, p, &s).toBytes());
+            };
+        }
+    }
+}
+
+test "mulRistretto: the public mulBody dispatch agrees with the ladder, zero and identity included" {
+    const zero: [32]u8 = @splat(0);
+    const g = try Ristretto255.basePoint.mul(nthScalar(11_000));
+    const ident_r: Ristretto255 = .{ .p = Edwards25519.identityElement };
+    for ([_][32]u8{ zero, nthScalar(11_001), u256Bytes(1) }) |s| {
+        try testing.expectEqualSlices(u8, &ladderBody(g.p, &s).toBytes(), &mulRistretto(g, s).p.toBytes());
+        try testing.expectEqualSlices(u8, &ident_r.toBytes(), &mulRistretto(ident_r, s).toBytes());
+    }
+    try testing.expectEqualSlices(u8, &zero, &mulRistretto(g, zero).toBytes());
 }
 
 test "mul: the neutral element is a VALUE, where std raises an error" {
