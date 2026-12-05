@@ -170,14 +170,21 @@ pub fn collect(gpa: std.mem.Allocator, entries: []const mounts.MountEntry, opts:
 pub fn readTable(gpa: std.mem.Allocator, io: std.Io, opts: Options) !?Owned {
     const r = (try mountinfo.readMountinfoLimited(gpa, io, opts.read_limit)) orelse return null;
     errdefer r.deinit(gpa);
-    const view = try gpa.alloc(mounts.MountEntry, r.entries.len);
+    return try ownedFromInfos(gpa, r.entries, r.truncated, opts, statfs.query);
+}
+
+/// The tail of `readTable` on parsed mountinfo (injectable: the tests give it
+/// a tree with a covered mount and a fake query). `infos` belongs to the
+/// caller until this returns.
+fn ownedFromInfos(gpa: std.mem.Allocator, infos: []mountinfo.MountinfoEntry, truncated: bool, opts: Options, comptime query: anytype) !Owned {
+    const view = try gpa.alloc(mounts.MountEntry, infos.len);
     errdefer gpa.free(view);
-    for (r.entries, view) |i, *v| v.* = .{ .device = i.mount_source, .mount_point = i.mount_point, .fs_type = i.fs_type, .options = i.options };
+    for (infos, view) |i, *v| v.* = .{ .device = i.mount_source, .mount_point = i.mount_point, .fs_type = i.fs_type, .options = i.options };
     var o = opts;
-    o.input_truncated = r.truncated;
-    o.tree = r.entries;
-    const t = try collect(gpa, view, o);
-    return .{ .infos = r.entries, .entries = view, .table = t };
+    o.input_truncated = truncated;
+    o.tree = infos;
+    const t = try collectWith(gpa, view, o, query);
+    return .{ .infos = infos, .entries = view, .table = t };
 }
 
 const testing = std.testing;
@@ -357,6 +364,22 @@ test "collectWith: with the mount tree, a mount covered by a later ancestor moun
     try testing.expectEqualStrings("/h", t.rows[1].mount_point);
     try testing.expectEqualStrings("/a", t.rows[2].mount_point);
     try testing.expectEqualStrings("a2", t.rows[2].device);
+}
+
+test "readTable tail: the mount tree is supplied, so a mount covered by a later ancestor mount is not listed (survivor triage 2026-12-04)" {
+    const g = testing.allocator;
+    const info = try mountinfo.parseMountinfo(g, "1 0 0:1 / / rw - ext4 r rw\n2 1 0:2 / /h/inner rw - tmpfs i rw\n3 1 0:3 / /h rw - tmpfs h rw\n");
+    // On success `o` owns `info`; on failure the test frees it.
+    const o = ownedFromInfos(g, info, true, .{}, fakeQuery) catch |e| {
+        mountinfo.freeAll(g, info);
+        return e;
+    };
+    defer o.deinit(g);
+    try testing.expectEqual(@as(usize, 2), o.table.rows.len);
+    try testing.expectEqualStrings("/", o.table.rows[0].mount_point);
+    try testing.expectEqualStrings("/h", o.table.rows[1].mount_point);
+    try testing.expect(o.table.read_truncated);
+    try testing.expectEqualStrings("h", o.table.rows[1].device);
 }
 
 test "readTable: a tiny read limit cuts the table and the table says so" {

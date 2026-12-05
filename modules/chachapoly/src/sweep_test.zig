@@ -31,6 +31,25 @@ test "decrypt refuses a ciphertext beyond the block counter before the MAC (swee
     try std.testing.expect(refuse(&m, std.math.maxInt(usize)));
 }
 
+test "decryptBody calls refuseTooLong before the MAC: a valid tag is still refused, m zeroed (survivor triage 2026-12-04)" {
+    const A = root.ChaCha20Poly1305;
+    const key: [32]u8 = @splat(7);
+    const nonce: [12]u8 = @splat(9);
+    var pt: [600]u8 = undefined;
+    for (&pt, 0..) |*b, i| b.* = @intCast((i * 13 + 1) & 0xff);
+    var c: [600]u8 = undefined;
+    var tag: [16]u8 = undefined;
+    A.encrypt(&c, &tag, &pt, "ad", nonce, key); // 600 + 2 > 192: the wide path
+    var m: [600]u8 = @splat(0xaa);
+    try A.decrypt(&m, &c, tag, "ad", nonce, key);
+    try std.testing.expectEqualSlices(u8, &pt, &m);
+    root.test_hooks.force_refuse = true;
+    defer root.test_hooks.force_refuse = false;
+    m = @splat(0xaa);
+    try std.testing.expectError(error.AuthenticationFailed, A.decrypt(&m, &c, tag, "ad", nonce, key));
+    for (m) |b| try std.testing.expectEqual(@as(u8, 0), b);
+}
+
 test "AEAD overlap: in place, m before c (decrypt) and c before m (encrypt) match the disjoint result (sweep REV-CP-2)" {
     const A = root.ChaCha20Poly1305;
     var key: [32]u8 = undefined;

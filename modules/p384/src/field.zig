@@ -456,6 +456,26 @@ test "field: amd64 core == portable product (edges and random)" {
     }
 }
 
+test "field: amd64 square when the last reduction round carries out of the modulus part (survivor triage 2026-12-04)" {
+    if (comptime !fast_core.supported) return error.SkipZigTest;
+    // Found by a search over random inputs with a small top limb (C, about 30
+    // CPU-minutes): the sixth reduction round's q is 0xffffffffb5b8d3b0, so
+    // `q + hi(q·(2^32−1))` carries out (rdi = 1 when the square's tail starts)
+    // while the final sum does not (carry flag 0), the one case where a stale rdi
+    // changes the result. The expected value is a wide-integer reference
+    // (res·R = x² mod p), not our own output.
+    const x: Fe = .{ .limbs = .{ 0x2f82bea9d5dabf21, 0x04dd97ecb1c73995, 0x0894b8e619fc7526, 0x2715289992217d0c, 0x06b16e218406fce8, 0x000000687b71c7e5 } };
+    var xi: u768 = 0;
+    var got: u768 = 0;
+    const y = x.sq();
+    inline for (0..6) |i| {
+        xi += @as(u768, x.limbs[i]) << (64 * i);
+        got += @as(u768, y.limbs[i]) << (64 * i);
+    }
+    try testing.expectEqual((xi * xi) % P_INT, (got << 384) % P_INT);
+    try testing.expectEqualSlices(u64, &x.sqPortable().limbs, &x.sq().limbs);
+}
+
 test "field: std P384.Fe holds the same limbs" {
     const S = std.crypto.ecc.P384.Fe;
     var prng = std.Random.DefaultPrng.init(0x3841);

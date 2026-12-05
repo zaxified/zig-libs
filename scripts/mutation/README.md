@@ -149,6 +149,7 @@ python3 -I scripts/mutation/score.py --self-test        # in the checks-fast pha
   42 eq). It prints the delta's own numbers for the dated SPEC paragraph, and
   REFUSES (exit 1, card untouched) when the card's mutation entry has no counts
   (`src ?`, `none`): whole-module run needed.
+- `--rerun N` (delta): N of the table's rows re-run mutants that were OPEN on the card (survivor triage); they move from open to killed/eq and the total does not grow (refused when N exceeds the card's open survivors).
 - `--write` rewrites the mutation and `src` parts of the card's `**Audit:**`
   line; the review part is untouched. `--src-from-report` reads the `src now`
   column of `zig build maturity-report` (the hash is never computed here).

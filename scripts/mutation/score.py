@@ -166,6 +166,10 @@ def cli(argv):
     ap.add_argument("--src-from-report")
     ap.add_argument("--module")
     ap.add_argument("--total", type=int)
+    ap.add_argument("--rerun", type=int, default=0,
+                    help="delta only: N of the table's rows re-run mutants that were OPEN on the card "
+                         "(survivor triage): their total is already counted, so they move from open to "
+                         "killed/eq instead of adding to the total")
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     a = ap.parse_args(argv)
@@ -209,9 +213,18 @@ def cli(argv):
         print("REFUSED: the card's mutation entry has no counts (`%s`): a delta's counts would read as a "
               "whole-module score. Card NOT written; whole-module run needed." % m.group(2), file=sys.stderr)
         return 1
-    nk, nt, ne = old[0] + k, old[1] + t, old[2] + e
+    if a.rerun:
+        old_open = old[1] - old[0] - old[2]
+        if a.rerun > t or a.rerun > old_open:
+            print("REFUSED: --rerun %d exceeds the table's %d rows or the card's %d open survivors. "
+                  "Card NOT written." % (a.rerun, t, old_open), file=sys.stderr)
+            return 1
+        if o:
+            print("warning: %d of the delta's mutants are still open" % o, file=sys.stderr)
+    nk, nt, ne = old[0] + k, old[1] + t - a.rerun, old[2] + e
     entry = fmt_entry(a.date, nk, nt, ne)
-    print("cumulative: %d/%d, %d eq + %d/%d, %d eq = %d/%d, %d eq" % (old[0], old[1], old[2], k, t, e, nk, nt, ne))
+    print("cumulative: %d/%d, %d eq + %d/%d, %d eq%s = %d/%d, %d eq" % (
+        old[0], old[1], old[2], k, t, e, " (%d re-runs of open survivors)" % a.rerun if a.rerun else "", nk, nt, ne))
     print("%s · src %s" % (entry, src))
     if a.write:
         write_card(a.card, text, m, entry, src)
@@ -282,6 +295,20 @@ def self_test():
         check("delta write rc", rc, 0)
         check("delta write", open(card_p).read(),
               "# x\n**Audit:** review 2026-11-12 · mutation 2026-11-22 (784/826, 41 eq) · src fedcba9876543210\nnext line\n")
+
+        # --rerun: two of the card's open survivors re-run (1 killed, 1 eq): total unchanged, open 3 -> 1
+        open(card_p, "w").write("**Audit:** review 2026-11-12 · mutation 2026-11-11 (90/100, 7 eq) · src 0123456789abcdef\n")
+        with open(tsv, "w") as f:
+            f.write("1\tKILLED\n2\tUNOBSERVABLE\n")
+        rc = quiet_cli(["delta", "--card", card_p, "--table", tsv, "--date", "2026-12-04",
+                  "--src", "fedcba9876543210", "--rerun", "2", "--write"])
+        check("rerun rc", rc, 0)
+        check("rerun write", open(card_p).read(),
+              "**Audit:** review 2026-11-12 · mutation 2026-12-04 (91/100, 8 eq) · src fedcba9876543210\n")
+        open(card_p, "w").write("**Audit:** review 2026-11-12 · mutation 2026-11-11 (99/100, 0 eq) · src 0123456789abcdef\n")
+        rc = quiet_cli(["delta", "--card", card_p, "--table", tsv, "--date", "2026-12-04",
+                  "--src", "fedcba9876543210", "--rerun", "2", "--write"])
+        check("rerun beyond open survivors refused", rc, 1)
 
         # rule 3: a cut-short whole run: 3 killed (one HANG), 1 EQ, 1 survived, 1 UNCLEAR, ids 7..10 never run
         with open(tsv, "w") as f:

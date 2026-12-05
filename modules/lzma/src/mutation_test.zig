@@ -958,3 +958,68 @@ test "LZMA state machine: the transitions of lzma_common.h" {
     try testing.expectEqual(@as(u32, 3), c.distState(6));
     try testing.expectEqual(@as(u32, 3), c.distState(273));
 }
+
+// ── survivor triage 2026-12-04: encoder mutants that only differ from liblzma on crafted parses ──
+//
+// `tieGen` is a seeded generator of LZ-shaped text (literal runs, copies at the previous distance,
+// at distances around 2^9 and 2^15, at short distances and anywhere in the history). The digests
+// are those of the xz 5.8.3 command line (`xz -T1 -<level>`) on the same bytes.
+
+fn tieGen(a: std.mem.Allocator, k: u32) ![]u8 {
+    var r = std.Random.DefaultPrng.init(0x1234 +% k *% 7919);
+    const rnd = r.random();
+    const kind = k % 4;
+    const n: usize = switch (kind) {
+        0 => 2000 + rnd.uintLessThan(usize, 8000),
+        1 => 40000 + rnd.uintLessThan(usize, 30000),
+        2 => 3000 + rnd.uintLessThan(usize, 30000),
+        else => 90000 + rnd.uintLessThan(usize, 70000),
+    };
+    const alpha: u8 = switch (kind) {
+        0 => 4,
+        1 => 8,
+        2 => 16,
+        else => 6,
+    };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var last_d: usize = 1;
+    const forced = [_]usize{ 513, 32769, 512, 32768, 514, 32770, 256, 129, 130 };
+    while (out.items.len < n) {
+        const act = rnd.uintLessThan(u8, 10);
+        if (out.items.len < 4 or act < 3) {
+            const m = 1 + rnd.uintLessThan(usize, 6);
+            for (0..m) |_| try out.append(a, 'a' + rnd.uintLessThan(u8, alpha));
+            continue;
+        }
+        var d: usize = undefined;
+        if (act < 5) d = last_d else if (act < 7) d = forced[rnd.uintLessThan(usize, forced.len)] else if (act < 9) d = 1 + rnd.uintLessThan(usize, 40) else d = 1 + rnd.uintLessThan(usize, out.items.len);
+        if (d > out.items.len) d = out.items.len;
+        last_d = d;
+        const len = if (rnd.uintLessThan(u8, 4) == 0) 2 + rnd.uintLessThan(usize, 3) else 2 + rnd.uintLessThan(usize, 70);
+        for (0..len) |_| try out.append(a, out.items[out.items.len - d]);
+        if (rnd.uintLessThan(u8, 3) == 0) try out.append(a, 'a' + rnd.uintLessThan(u8, alpha));
+    }
+    return out.toOwnedSlice(a);
+}
+
+test "survivor triage: parser edges and a price tie match xz 5.8.3 byte for byte (distances 512 and 32768 back, literal+rep)" {
+    const cases = [_]struct { k: u32, level: u4, len: usize, sha: []const u8 }{
+        .{ .k = 72, .level = 0, .len = 796, .sha = "91259622b49e21c8c1130e76296e68d9813cd7cd061a08fd761bd8df575a9e5e" },
+        .{ .k = 63, .level = 2, .len = 12036, .sha = "85d74db9ec470de3b1869345f2b7baf7034a86c527d7ecc2813e839d035f97f3" },
+        // The optimal parser (level 6): a literal+rep parse that ties another on price.
+        .{ .k = 953, .level = 6, .len = 4112, .sha = "b4efaa1d498f083151ae31d9f8350db52abde5346e86f48929fa826456406a84" },
+    };
+    for (cases) |cs| {
+        const data = try tieGen(gpa, cs.k);
+        defer gpa.free(data);
+        const z = try lzma.compress(gpa, data, .xz, .{ .lzma = lzma.preset(cs.level, false) });
+        defer gpa.free(z);
+        try testing.expectEqual(cs.len, z.len);
+        const hex = sha256Hex(z);
+        try testing.expectEqualStrings(cs.sha, &hex);
+        const back = try lzma.decompress(gpa, z, .xz, .{});
+        defer gpa.free(back);
+        try testing.expectEqualSlices(u8, data, back);
+    }
+}
