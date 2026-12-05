@@ -575,9 +575,7 @@ Consumer build options (CONVENTIONS §4.2):
 - *BOUNCED (hardware):* **aarch64 asm core (`UMULH`/`ADCS`)** (survey 2026-09-30): arm64 servers and phones run the portable CIOS only (~1.5×
   slower than amd64 asm at 2048 bits, by the module's own ff→portable→asm ratios). Effort M-L, untestable without arm64
   CI. Fits §2.
-- **Large-size SOS + Karatsuba modmul path.** The Karatsuba/schoolbook full-product pair in `limbs.zig`
-  (`karatsuba_threshold = 16`, descriptive) is the building block for a separate full multiply followed by a Montgomery
-  reduce at large sizes; it is not wired into the modmul, and the tuned crossover is a bench-time question.
+- *Measured 2026-12-05, not done:* **Large-size SOS + Karatsuba modmul path.** Best of 7 timing rounds, pinned core in the shield, ReleaseFast, full-width random modulus, ns per operation: `montMul` (asm CIOS, reduce included) vs the portable `limbs.mulSchoolbook` full product alone vs `limbs.mulKaratsuba` (one level, schoolbook sub-products): 1024 bit 233.7 / 166.2 / 319.0; 2048 bit 830.5 / 938.4 / 926.9; 4096 bit 3172 / 4144 / 3209; 8192 bit 12452 / 16169 / 12862; 16384 bit 49330 / 67319 / 50605. The product alone, before any Montgomery reduce, is no faster than the whole asm `montMul` at any size from 2048 to 16384 bits (the asm limb multiply-add runs at about 1.2 cycles, the portable `u128` one at about 2.6), so an SOS path built on the portable Karatsuba cannot win, however the crossover is tuned; two more Karatsuba levels would reach about 38 us at 16384 bits for the product plus a portable n^2 reduce (about 33 us) against 49 us. A win needs an asm full-product kernel (a different project: the `MULX/ADX` schoolbook with Karatsuba above it), so the item is closed as no-gain. `karatsuba_threshold` stays descriptive.
 - *BOUNCED (hardware):* **Per-µarch tuning of the small-L cutoffs** (`asm_min_limbs`, `sqr_min_limbs`, `fixed_min_limbs` are single-host
   measurements).
 
