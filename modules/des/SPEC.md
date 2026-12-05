@@ -83,8 +83,14 @@ with it.
   below the entry: `init`'s local round-key array, built and then copied into the result). Fixed by
   `Des.initInto` / `TripleDes.initInto` / `init2Into` (round keys written straight into the caller's struct,
   the key by pointer); `init` and `init2` wrap them (by-value key copies stay the caller's). The probe
-  now reads clean on `initInto`. Not covered: the EDE middle block `t` of `TripleDes.encryptBlock` (8 bytes;
-  `testkit.stackprobe`'s needle window is 16 bytes), so the two `secureZero(t)` wipe mutants stay unobservable.
+  now reads clean on `initInto`. The EDE middle block `t` of
+  `TripleDes.encryptBlock` / `decryptBlock` (8 bytes) is probed too, with `testkit.stackprobe` at `.w = 8`
+  (`.min_distinct = 6`), EDE3 and EDE2 keys, needles = both intermediate blocks: clean with the wipes. Measured
+  mutants: replacing a `secureZero(t)` by `doNotOptimizeAway(&t)` (the block stays on the stack) turns the
+  probe red for encrypt and decrypt separately (2 needle windows 119 B deep). Deleting the wipe outright is
+  NOT observable: without it `t` is a dead local and the optimizer keeps the block in registers (dirty depth
+  unchanged, no hit), so that mutant is equivalent in ReleaseFast; the wipe is what pins `t` in memory and
+  clears it.
   `isWeakKey` and `unpadPkcs7` are not ctgrind-measured (`unpadPkcs7` has the shape of `aescbc`'s, which is).
 - Mutation delta 2026-12-03: 0/0. Since the 2026-12-02 run only an SPDX header was added to
   the generated `testdata/openssl_vectors.zig`; no code changed, the card's counts stand.

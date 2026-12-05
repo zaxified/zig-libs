@@ -6,9 +6,10 @@
 //! left round-key bytes at 135..503 B below the entry (72 needle windows: the
 //! schedule's local array, plus the by-value key copies, which are the
 //! caller's); they now wrap the `initInto`s. Needles only: nothing here burns, so there is no residue
-//! rule. The EDE middle block (`TripleDes.encryptBlock`'s `t`, 8 bytes) is NOT
-//! probed: `testkit.stackprobe`'s needle window is 16 bytes (`readInt(u128)`),
-//! `Config.w` below 16 does not compile. ReleaseFast only (`skipUnlessOptimized`).
+//! rule. The EDE middle block (`TripleDes.encryptBlock`'s `t`, 8 bytes) is probed
+//! by a second probe with an 8-byte needle window (`.w = 8`, 2026-12-05): the
+//! two `secureZero(t)` wipes are observed there, `encryptBlock`/`decryptBlock`
+//! for EDE3 and EDE2 keys. ReleaseFast only (`skipUnlessOptimized`).
 
 const std = @import("std");
 const root = @import("root.zig");
@@ -38,4 +39,49 @@ test "STACKPROBE: TripleDes.initInto and Des.initInto leave no key or round-key 
     // local array is copied into the result).
     _ = try P.run("TripleDes.initInto", initTdes, .{&key}, &.{ &key, std.mem.asBytes(&tdes) }, .{ .burn = false, .residue = false });
     _ = try P.run("Des.initInto", initDes, .{key[0..8]}, &.{std.mem.asBytes(&des_sink)}, .{ .burn = false, .residue = false });
+}
+
+// ── the EDE middle block ─────────────────────────────────────────────────────
+
+/// 8-byte needle window; 6 distinct bytes are enough (a random block has them
+/// with probability 99.9%, zero runs and counters do not).
+const P8 = sp.Probe(.{ .window = 64 * 1024, .w = 8, .min_distinct = 6 });
+var blk_in: [8]u8 = undefined;
+var blk_out: [8]u8 = undefined;
+var mid1: [8]u8 = undefined; // after the first DES step
+var mid2: [8]u8 = undefined; // after the middle DES step: `t` at the third step
+
+fn encBlock(d: *const root.TripleDes) void {
+    d.encryptBlock(&blk_out, &blk_in);
+}
+
+fn decBlock(d: *const root.TripleDes) void {
+    d.decryptBlock(&blk_out, &blk_in);
+}
+
+fn probeEde(comptime label: []const u8, d: *const root.TripleDes) !void {
+    var h: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("des probe block " ++ label, &h, .{});
+    @memcpy(&blk_in, h[0..8]);
+    // The intermediate blocks, recomputed from the single-DES steps (which
+    // are not wiped and not under test): both values live in `t`.
+    d.k1.encryptBlock(&mid1, &blk_in);
+    d.k2.decryptBlock(&mid2, &mid1);
+    const enc = try P8.run(label ++ " encryptBlock", encBlock, .{d}, &.{ &mid1, &mid2 }, .{ .burn = false, .residue = false });
+    try std.testing.expectEqual(@as(usize, 0), enc.unprobed_secrets);
+    // decrypt: t = D(k3, in), then E(k2, t)
+    d.k3.decryptBlock(&mid1, &blk_in);
+    d.k2.encryptBlock(&mid2, &mid1);
+    const dec = try P8.run(label ++ " decryptBlock", decBlock, .{d}, &.{ &mid1, &mid2 }, .{ .burn = false, .residue = false });
+    try std.testing.expectEqual(@as(usize, 0), dec.unprobed_secrets);
+}
+
+test "STACKPROBE: TripleDes.encryptBlock/decryptBlock leave no middle block on the dead stack" {
+    try sp.skipUnlessOptimized();
+    var h: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("des probe ede key", &h, .{});
+    const ede3 = root.TripleDes.init(h[0..24].*);
+    try probeEde("EDE3", &ede3);
+    const ede2 = root.TripleDes.init2(h[0..16].*);
+    try probeEde("EDE2", &ede2);
 }
