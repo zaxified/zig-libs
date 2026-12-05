@@ -17,6 +17,7 @@
 //! X.690 (BER); see `NOTICE`.
 
 const std = @import("std");
+const sasl = @import("sasl");
 
 pub const meta = .{
     .doc = "Minimal LDAPv3 client core (RFC 4511): simple bind, search, unbind over a caller-supplied reader/writer; BER and RFC 4515 filters included",
@@ -90,6 +91,20 @@ pub const Error = error{
     /// of Disconnection.
     ConnectionLost,
     OutOfMemory,
+};
+
+/// Failures of `Client.bindPlain` / `Client.bindScram`: `Error` plus the two the
+/// SASL helpers add. Kept apart from `Error` so a switch over the other calls'
+/// errors does not grow with them.
+pub const SaslError = Error || error{
+    /// A credential SASL refuses before anything is sent: a NUL in a PLAIN
+    /// name or password, an empty user or password, a password SASLprep
+    /// prohibits, a bad SCRAM nonce.
+    InvalidCredential,
+    /// A SCRAM exchange the server answered with `success` but whose
+    /// server signature (`v=`) was missing or wrong: the server did not
+    /// prove it knows the password (RFC 5802 §5.1, mutual authentication).
+    ServerNotAuthenticated,
 };
 
 pub const default_max_message_size = 16 * 1024 * 1024;
@@ -265,6 +280,91 @@ pub const Client = struct {
         var r = try c.bindSasl(gpa, .{ .mechanism = "EXTERNAL", .credentials = authzid });
         defer r.deinit(gpa);
         return r.result;
+    }
+
+    /// SASL PLAIN bind (RFC 4616): `authzid NUL user NUL password` in one
+    /// step. The password crosses the wire as it is, so use it only over TLS
+    /// (`startTls` or LDAPS). The credentials buffer is wiped before it is
+    /// freed. A server's refusal comes back as the value.
+    pub fn bindPlain(c: *Client, gpa: std.mem.Allocator, authzid: []const u8, user: []const u8, password: []const u8) SaslError!LdapResult {
+        const len = sasl.plain.responseLen(authzid, user, password);
+        const buf = try gpa.alloc(u8, len);
+        defer {
+            std.crypto.secureZero(u8, buf);
+            gpa.free(buf);
+        }
+        var w: std.Io.Writer = .fixed(buf);
+        sasl.plain.response(&w, authzid, user, password) catch |e| switch (e) {
+            error.WriteFailed => unreachable, // sized by responseLen
+            else => return error.InvalidCredential,
+        };
+        var r = try c.bindSasl(gpa, .{ .mechanism = sasl.plain.name, .credentials = buf });
+        defer r.deinit(gpa);
+        return r.result;
+    }
+
+    pub const ScramOptions = struct {
+        hash: sasl.scram.Hash = .sha256,
+        /// The user name as the server stores it (escaped here as RFC 5802
+        /// requires).
+        user: []const u8,
+        /// The password; prepared here with SASLprep (RFC 5802 §2.2, the
+        /// `query` profile, as the client side of RFC 4013).
+        password: []const u8,
+        authzid: []const u8 = "",
+        /// The client nonce: `sasl.scram.nonceFromRandom` over fresh random
+        /// bytes from the caller's `Io` (this module does no I/O of its own).
+        nonce: []const u8,
+    };
+
+    /// SASL SCRAM bind (RFC 5802 over RFC 4513 §5.2): client-first, the
+    /// server's challenge, client-final with the proof, then the server's
+    /// signature, which is verified: a `success` whose `v=` does not match
+    /// is `error.ServerNotAuthenticated` (the server did not prove it knows
+    /// the password), never a success. The server-final may come with the
+    /// `success` result (RFC 4513 allows additional data with success) or in
+    /// a further `saslBindInProgress` step, which is then closed with an
+    /// empty response. A refusal at any step comes back as the value.
+    pub fn bindScram(c: *Client, gpa: std.mem.Allocator, opts: ScramOptions) SaslError!LdapResult {
+        var sc = sasl.scram.Client.init(.{ .hash = opts.hash, .user = opts.user, .authzid = opts.authzid, .nonce = opts.nonce }) catch
+            return error.InvalidCredential;
+        defer sc.deinit();
+        const mech = sc.mechanism();
+        var out: [sasl.scram.max_message_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &out);
+
+        const first = sc.clientFirst(&out) catch return error.InvalidCredential;
+        var r1 = try c.bindSasl(gpa, .{ .mechanism = mech, .credentials = first });
+        defer r1.deinit(gpa);
+        if (r1.result.code != .sasl_bind_in_progress) return r1.result;
+        const server_first = r1.server_creds orelse return error.ProtocolViolation;
+
+        const prepared = sasl.saslprep.prepare(gpa, opts.password, .query) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidCredential,
+        };
+        defer {
+            std.crypto.secureZero(u8, prepared);
+            gpa.free(prepared);
+        }
+        const final = sc.clientFinal(server_first, prepared, .{}, &out) catch return error.ProtocolViolation;
+        var r2 = try c.bindSasl(gpa, .{ .mechanism = mech, .credentials = final });
+        defer r2.deinit(gpa);
+        switch (r2.result.code) {
+            .success => {
+                const server_final = r2.server_creds orelse return error.ServerNotAuthenticated;
+                sc.verifyServerFinal(server_final) catch return error.ServerNotAuthenticated;
+                return r2.result;
+            },
+            .sasl_bind_in_progress => {
+                const server_final = r2.server_creds orelse return error.ProtocolViolation;
+                sc.verifyServerFinal(server_final) catch return error.ServerNotAuthenticated;
+                var r3 = try c.bindSasl(gpa, .{ .mechanism = mech, .credentials = "" });
+                defer r3.deinit(gpa);
+                return r3.result;
+            },
+            else => return r2.result,
+        }
     }
 
     /// Reads messages until the one with `id`, which must be the response `op`,
@@ -562,6 +662,7 @@ test {
     _ = @import("controls.zig");
     _ = @import("controls_test.zig");
     _ = @import("write_test.zig");
+    _ = @import("sasl_bind_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("slapd_replay_test.zig");
 }
