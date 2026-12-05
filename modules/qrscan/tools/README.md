@@ -58,6 +58,8 @@ cd <scratch> && <repo>/.zig-cache/o1-qrscan/venv/bin/python3 <repo>/modules/qrsc
   note suggested**, so this is a conservative, not a false, limit.
 - **Total: ZXing 57/61, qrscan 52/61.** Both figures match the original audit run
   exactly (37/37 and 24/24 case counts, same 4+5 misses).
+- **Re-run 2026-12-05** after the finder-centre and alignment-pattern fixes (zxing-cpp 3.2.1):
+  the same verdict as the previous tree on every one of the 61 images (ZXing 57/61, qrscan 52/61).
 
 **Licences, verified at the installed package's own metadata (`pip show <pkg>`):**
 zxing-cpp 3.1.1 → `License-Expression: Apache-2.0` (Apache License 2.0 text also
