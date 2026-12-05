@@ -54,23 +54,20 @@ pub const max_prime_bits = 62;
 /// microarchitecture. It removes the *written* data-dependent control flow;
 /// it is not a verified-codegen guarantee.
 ///
-/// The mask goes through `blackBox`: on baseline x86-64
-/// (`-mcpu=x86_64`) LLVM did rematerialise it, as `cmp`/`jb` inside the Shoup
-/// NTT butterflies of `RnsPoly.mul` on the secret key (ctgrind `bfv keygen` 292
-/// in-file, `decrypt` 194). Unconditional, every target.
+/// The mask is the sign bit of `x - q` (valid because `x < 2q < 2^63`), not a
+/// compare: a compare-derived mask was rematerialised by LLVM as `cmp`/`jb`
+/// at `-mcpu=x86_64` inside the Shoup NTT butterflies on the secret key
+/// (ctgrind `bfv keygen`/`decrypt`), which a `blackBox` barrier then had to
+/// stop at a 13-20 % cost to BEHZ HomMul. The sign-mask form is checked
+/// branch-free by ctgrind on both `native` and `CTGRIND_CPU=x86_64`.
 pub inline fn csub(x: u64, q: u64) u64 {
-    const mask: u64 = blackBox(0 -% @as(u64, @intFromBool(x >= q)));
-    return x -% (q & mask);
+    const d = x -% q;
+    return d +% (q & signMask(d));
 }
 
-/// Optimization barrier: an empty inline asm, so LLVM loses what it knows
-/// about `x` and cannot turn a masked select back into a branch (the idiom of
-/// `fss/src/dpf.zig` and `hqc/src/reedsolomon.zig`). No-op at runtime.
-inline fn blackBox(x: u64) u64 {
-    return asm volatile (""
-        : [ret] "=r" (-> u64),
-        : [x] "0" (x),
-    );
+/// All-ones when bit 63 of `d` is set, else zero (arithmetic shift).
+inline fn signMask(d: u64) u64 {
+    return @bitCast(@as(i64, @bitCast(d)) >> 63);
 }
 
 pub fn addMod(a: u64, b: u64, q: u64) u64 {
@@ -79,9 +76,8 @@ pub fn addMod(a: u64, b: u64, q: u64) u64 {
 }
 
 pub fn subMod(a: u64, b: u64, q: u64) u64 {
-    const d = a -% b;
-    const mask: u64 = blackBox(0 -% @as(u64, @intFromBool(a < b))); // see `csub`
-    return d +% (q & mask);
+    const d = a -% b; // a,b < q < 2^62: bit 63 of d is set iff a < b
+    return d +% (q & signMask(d)); // see `csub`
 }
 
 /// Reference modular multiply — a real 128-by-64 division. **Kept as the
