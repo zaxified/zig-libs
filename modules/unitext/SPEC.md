@@ -69,7 +69,23 @@ Also here, as `unitext.idna`: UTS #46 domain-name processing (`toAscii`, `toUnic
 
 ## Performance
 
-Not measured (no bench). Size, ReleaseSmall, stripped, single-threaded, `std.heap.page_allocator`, a program that reads one argument and prints the result: baseline (copy the argument) 120,632 B; calling only `lower` 149,912 B (+29,280 B); calling only `normalize` (NFKC) 226,560 B (+105,928 B). Unused tables are not linked (Zig compiles only what is referenced).
+`zig build bench-unitext` (`tools/bench.zig`; Rust side `tools/rust_bench`: std `str::to_lowercase` / `to_uppercase` and
+`unicode-normalization` 0.1.26, Cargo.lock committed, built offline from the cargo registry cache, no fetch) (measured 2026-12-05, bench shield (`~/workspace/qap/bench/shield.sh`: bench cpu 3, sibling 7 idle), ReleaseFast LLVM, Zig 0.17.1, x86_64 desktop). One op is a
+200 KiB fixed-seed mixed-script corpus (Latin precomposed and decomposed, sharp s, Greek with final sigma, Cyrillic, CJK, fullwidth forms,
+ligatures; old characters only, so Rust's Unicode 17.0 and these 18.0 tables agree: the result byte counts are required to match and do).
+Both sides allocate the result. 5 rounds, ratio ours / Rust by wall time, spread of the sides in brackets:
+
+| workload | ours us | Rust us | ours / Rust | spread ours / Rust |
+|---|--:|--:|--:|--:|
+| `lower` | 1596 | 965 | 1.65 | 1.2 % / 1.0 % |
+| `upper` | 1256 | 904 | 1.39 | 3.0 % / 3.8 % |
+| `normalize(.nfc)` | 2211 | 3159 | 0.70 | 3.4 % / 2.5 % |
+| `normalize(.nfd)` | 1592 | 2223 | 0.72 | 0.9 % / 0.8 % |
+| `normalize(.nfkc)` | 2229 | 3317 | 0.67 | 0.6 % / 3.4 % |
+
+Normalization is faster than the Rust crate (0.67 to 0.72), case mapping is slower than std (1.39 to 1.65; no profile was taken, so the
+cause is open). That is a measured P-axis gap on the two simplest functions; no fastest-in-field comparison (ICU, Go `x/text` not built). The card's
+Performance line is not changed by this entry. Size, ReleaseSmall, stripped, single-threaded, `std.heap.page_allocator`, a program that reads one argument and prints the result: baseline (copy the argument) 120,632 B; calling only `lower` 149,912 B (+29,280 B); calling only `normalize` (NFKC) 226,560 B (+105,928 B). Unused tables are not linked (Zig compiles only what is referenced).
 
 ## Anchoring
 
@@ -167,4 +183,3 @@ The CPython comparison covers the tables where 16.0.0, 17.0.0 and 18.0.0 all agr
 
 ## Backlog / deferred
 
-- *BOUNCED (quiet-host):* A bench against Rust `str::to_lowercase` and `unicode-normalization` (not written: the card's Performance line stays `not measured`); `tools/rust_case.rs` already drives Rust over the same inputs. *Needs a quiet host: a measured claim needs a spread below the effect, and this host is shared.*
