@@ -4873,3 +4873,134 @@ test "a refused operate still raises opRcvd but never opOk" {
     srv.tick(100_000);
     try testing.expect(try (try mmsdata.Data.decode(vars[1].value())).boolean());
 }
+
+// ── 2026-12-05 delta mutation audit: file-service edges, the OR pulse edge ──
+
+fn longSize(_: ?*anyopaque, name: []const u8) ?u32 {
+    return if (name.len >= 64) 5 else null;
+}
+
+fn deadRead(_: ?*anyopaque, _: []const u8, _: u32, _: []u8) usize {
+    return 0;
+}
+
+fn noEntry(_: ?*anyopaque, _: usize, _: []u8) ?FileStore.Entry {
+    return null;
+}
+
+fn manyEntry(_: ?*anyopaque, index: usize, name_buf: []u8) ?FileStore.Entry {
+    if (index >= max_directory_entries + 1) return null;
+    name_buf[0] = 'A' + @as(u8, @intCast(index));
+    return .{ .name_len = 1, .size = 1 };
+}
+
+test "file services: a name of exactly max_file_name_len is accepted, a start at exactly the size is accepted" {
+    var vars = [_]Variable{};
+    var srv = Server.init(.{}, .{ .variables = &vars, .domains = &.{}, .files = .{ .sizeFn = longSize, .readFn = deadRead, .entryFn = noEntry } });
+    var req: [256]u8 = undefined;
+    var body: [1024]u8 = undefined;
+    const name64: [max_file_name_len]u8 = @splat('n');
+    const open = (try askService(&srv, try mms.encodeFileOpen(1, &name64, 0, &req), &body)).confirmed_response;
+    const o = try mms.decodeFileOpenResponse(open.body);
+    try testing.expectEqual(@as(u32, 5), o.size);
+    const name65: [max_file_name_len + 1]u8 = @splat('n');
+    try expectFileError(try askService(&srv, try mms.encodeFileOpen(2, &name65, 0, &req), &body), 7);
+    // A start exactly at the end is allowed; one past it is not.
+    _ = (try askService(&srv, try mms.encodeFileOpen(3, &name64, 5, &req), &body)).confirmed_response;
+    try expectFileError(try askService(&srv, try mms.encodeFileOpen(4, &name64, 6, &req), &body), 5);
+    // The store returns nothing before the end (a failing file): no moreFollows, an empty read, no endless loop.
+    const rd = (try askService(&srv, try mms.encodeFileRead(5, o.frsm_id, &req), &body)).confirmed_response;
+    const r = try mms.decodeFileReadResponse(rd.body);
+    try testing.expectEqual(@as(usize, 0), r.data.len);
+    try testing.expect(!r.more_follows);
+}
+
+test "file services: the first chunk is the negotiated PDU less 160 octets, and the eighth slot is usable" {
+    var vars = [_]Variable{};
+    var srv = fileServer(&vars);
+    var req: [256]u8 = undefined;
+    var body: [16384]u8 = undefined;
+    var last: i32 = 0;
+    for (0..max_open_files) |i| {
+        const o = (try askService(&srv, try mms.encodeFileOpen(@intCast(1 + i), "FAULT1.CFG", 0, &req), &body)).confirmed_response;
+        last = (try mms.decodeFileOpenResponse(o.body)).frsm_id;
+    }
+    try testing.expectEqual(@as(i32, max_open_files), last);
+    // Nothing negotiated: 1024 both ways, 864 octets of data.
+    const rd = (try askService(&srv, try mms.encodeFileRead(20, last, &req), &body)).confirmed_response;
+    const r = try mms.decodeFileReadResponse(rd.body);
+    try testing.expectEqual(@as(usize, 864), r.data.len);
+    try testing.expect(r.more_follows);
+    // The smaller of the two negotiated sizes decides.
+    srv.negotiated_pdu_len = 2000;
+    srv.negotiated_tpdu_len = 500;
+    const rd2 = (try askService(&srv, try mms.encodeFileRead(21, last, &req), &body)).confirmed_response;
+    try testing.expectEqual(@as(usize, 340), (try mms.decodeFileReadResponse(rd2.body)).data.len);
+    srv.negotiated_pdu_len = 500;
+    srv.negotiated_tpdu_len = 2000;
+    const rd3 = (try askService(&srv, try mms.encodeFileRead(22, last, &req), &body)).confirmed_response;
+    try testing.expectEqual(@as(usize, 340), (try mms.decodeFileReadResponse(rd3.body)).data.len);
+    // An id past the table is refused.
+    try expectFileError(try askService(&srv, try mms.encodeFileRead(23, max_open_files + 1, &req), &body), 0);
+}
+
+test "file services: a directory longer than max_directory_entries says moreFollows and a continuation picks up" {
+    var vars = [_]Variable{};
+    var srv = Server.init(.{}, .{ .variables = &vars, .domains = &.{}, .files = .{ .sizeFn = longSize, .readFn = deadRead, .entryFn = manyEntry } });
+    var req: [256]u8 = undefined;
+    var body: [4096]u8 = undefined;
+    const d1 = (try askService(&srv, try mms.encodeFileDirectory(1, null, null, &req), &body)).confirmed_response;
+    const r1 = try mms.decodeFileDirectoryResponse(d1.body);
+    try testing.expect(r1.more_follows);
+    var it = r1.entries;
+    var n: usize = 0;
+    while (try it.next()) |_| n += 1;
+    try testing.expectEqual(@as(usize, max_directory_entries), n);
+    const d2 = (try askService(&srv, try mms.encodeFileDirectory(2, null, "X", &req), &body)).confirmed_response;
+    const r2 = try mms.decodeFileDirectoryResponse(d2.body);
+    try testing.expect(!r2.more_follows);
+    var it2 = r2.entries;
+    try testing.expectEqualStrings("Y", (try it2.next()).?.name);
+}
+
+test "the opRcvd/opOk pulse ends exactly at its hold time" {
+    var st: [8]u8 = undefined;
+    var rcvd: [8]u8 = undefined;
+    var ok: [8]u8 = undefined;
+    var vars = [_]Variable{
+        .{ .domain = domain, .item = "GGIO1$ST$SPCSO1$stVal", .storage = &st, .len = try emitBool(&st, false) },
+        .{ .domain = domain, .item = "GGIO1$OR$SPCSO1$opRcvd", .storage = &rcvd, .len = try emitBool(&rcvd, false) },
+        .{ .domain = domain, .item = "GGIO1$OR$SPCSO1$opOk", .storage = &ok, .len = try emitBool(&ok, false) },
+    };
+    var points = [_]ControlPoint{.{
+        .domain = domain,
+        .item = "GGIO1$CO$SPCSO1",
+        .ctl_model = .direct_with_normal_security,
+        .st_val = 0,
+        .op_rcvd = 1,
+        .op_ok = 2,
+        .op_hold_ms = 1000,
+    }};
+    const doms = [_][]const u8{domain};
+    var srv = Server.init(.{}, .{ .variables = &vars, .controls = &points, .domains = &doms });
+    srv.tick(10_000);
+    var val: [8]u8 = undefined;
+    var vw = ber.Writer.init(&val);
+    try onCommand(&vw);
+    const cmd = control.Command{ .ctl_val = vw.done(), .ctl_num = 1, .t = mmsdata.UtcTime.fromMillis(10_000, null), .check = .{} };
+    var enc: [control.Command.max_encoded_len]u8 = undefined;
+    const name = mms.ObjectName{ .domain_specific = .{ .domain = domain, .item = "GGIO1$CO$SPCSO1$Oper" } };
+    try testing.expect(srv.controlWrite(name, try cmd.encode(&enc)).? == .success);
+    const up = struct {
+        fn f(v: *const Variable) !bool {
+            return (try mmsdata.Data.decode(v.value())).boolean();
+        }
+    }.f;
+    try testing.expect(try up(&vars[1]));
+    srv.tick(10_999);
+    try testing.expect(try up(&vars[1]));
+    try testing.expect(try up(&vars[2]));
+    srv.tick(11_000);
+    try testing.expect(!try up(&vars[1]));
+    try testing.expect(!try up(&vars[2]));
+}

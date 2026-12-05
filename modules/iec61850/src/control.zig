@@ -2439,3 +2439,49 @@ test "SboClass: ordinals and SCL spellings, anything else is null" {
     const d = try mmsdata.Data.decode(&[_]u8{ 0x85, 0x01, 0x01 });
     try testing.expectEqual(@as(?SboClass, .operate_many), try SboClass.fromData(d));
 }
+
+// ── 2026-12-05 delta mutation audit: scheduled operate edges ──
+
+test "SboClass.sclName: both spellings" {
+    try testing.expectEqualStrings("operate-once", SboClass.operate_once.sclName());
+    try testing.expectEqualStrings("operate-many", SboClass.operate_many.sclName());
+}
+
+test "Point: a 16-octet value is kept for a waiting operate whole, with its test flag; 17 is refused" {
+    var p = Point{ .item = "GGIO1$CO$SPCSO1", .domain = "LD", .ctl_model = .direct_with_normal_security, .oper_tm = true };
+    var c = timedCmd(5000);
+    const v16: [16]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    c.ctl_val = &v16;
+    c.test_mode = true;
+    try testing.expect(p.operate(1, c, 0).accepted.scheduled);
+    const a = p.activate(5000).?;
+    try testing.expectEqualSlices(u8, &v16, a.ctl_val);
+    try testing.expect(a.test_mode);
+}
+
+test "Point: a waiting operate on a direct-control object belongs to the client that issued it" {
+    var p = Point{ .item = "GGIO1$CO$SPCSO1", .domain = "LD", .ctl_model = .direct_with_enhanced_security, .oper_tm = true };
+    try testing.expect(p.operate(1, timedCmd(5000), 0).accepted.scheduled);
+    try testing.expectEqual(AddCause.locked_by_other_client, p.cancel(2, audit_cmd, 100).rejected);
+    try testing.expect(p.cancel(1, audit_cmd, 200).accepted.terminate);
+    try testing.expectEqual(PointState.unselected, p.state);
+}
+
+test "Point: after activation the execution timeout runs from the activation instant, not before it" {
+    var p = Point{ .item = "GGIO1$CO$SPCSO1", .domain = "LD", .ctl_model = .direct_with_enhanced_security, .oper_tm = true };
+    try testing.expect(p.operate(1, timedCmd(5000), 0).accepted.scheduled);
+    try testing.expect(p.activate(5000) != null);
+    try testing.expect(!p.tick(5000 + p.execution_timeout_ms - 1));
+    try testing.expect(p.tick(5000 + p.execution_timeout_ms));
+}
+
+test "Point: operate-many with enhanced security leaves no execution timeout behind when it returns to the select" {
+    var p = Point{ .item = "GGIO1$CO$SPCSO1", .domain = "LD", .ctl_model = .sbo_with_enhanced_security, .sbo_class = .operate_many, .sbo_timeout_ms = 100_000, .execution_timeout_ms = 100 };
+    _ = p.select(1, audit_cmd, 0);
+    try testing.expect(p.operate(1, audit_cmd, 10).accepted.terminate);
+    try testing.expect(p.completed());
+    try testing.expectEqual(PointState.selected, p.state);
+    // Past the former execution deadline (110), well before the renewed select deadline.
+    try testing.expect(!p.tick(5000));
+    try testing.expectEqual(PointState.selected, p.state);
+}

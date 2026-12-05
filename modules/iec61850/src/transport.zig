@@ -970,3 +970,114 @@ test "LoopTransport: clearSent forgets what was written, and the next write star
     try lt.transport().write("de");
     try testing.expectEqualStrings("de", lt.sent());
 }
+
+// ── delta audit 2026-12-05: the timed reader's bookkeeping ─────────────────
+
+test "a timeout round does not leave its flag behind for a later cancel" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var server = try silentListener(io);
+    defer server.deinit(io);
+    var fixture = try SilentPeer.open(io, &server);
+    defer fixture.close(io);
+
+    // Round one: nothing arrives, the wait times out, the read answers "idle".
+    fixture.tt.setReadTimeout(30);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), try fixture.tt.transport().read(&buf));
+    try testing.expect(fixture.tt.reader.?.timed_out);
+
+    // Round two is canceled. A stale `timed_out` would make it look like a
+    // second idle round and the caller would poll on for ever.
+    fixture.tt.setReadTimeout(600);
+    var fut = try io.concurrent(readOnce, .{ &fixture.tt, &buf });
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try testing.expectError(error.Canceled, fut.cancel(io));
+}
+
+test "waitReadableMs: a wait of its own length restores the reader's timeout, and a closed peer is readable" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var server = try silentListener(io);
+    defer server.deinit(io);
+    var fixture = try SilentPeer.open(io, &server);
+    defer fixture.close(io);
+
+    fixture.tt.ensure();
+    fixture.tt.reader.?.timeout_ms = 777;
+    try testing.expect(!try fixture.tt.waitReadableMs(20));
+    try testing.expectEqual(@as(?u32, 777), fixture.tt.reader.?.timeout_ms);
+
+    // A clean close is "readable": the read that follows reports the end of the
+    // stream, it is not an idle round.
+    fixture.peer.shutdown(io, .both) catch {};
+    try testing.expect(try fixture.tt.waitReadableMs(500));
+}
+
+test "a peer that closes before a frame is EndOfStream under a read timeout, not an idle round" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var server = try silentListener(io);
+    defer server.deinit(io);
+    var fixture = try SilentPeer.open(io, &server);
+    defer fixture.close(io);
+
+    fixture.tt.setReadTimeout(500);
+    fixture.peer.shutdown(io, .both) catch {};
+    var buf: [64]u8 = undefined;
+    try testing.expectError(error.EndOfStream, fixture.tt.transport().read(&buf));
+}
+
+test "TimedReader.stream stops at the caller's writer: octets beyond it stay buffered" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var server = try silentListener(io);
+    defer server.deinit(io);
+    var fixture = try SilentPeer.open(io, &server);
+    defer fixture.close(io);
+
+    const ten = "0123456789";
+    _ = std.posix.system.write(fixture.peer.socket.handle, ten, ten.len);
+    fixture.tt.ensure();
+    fixture.tt.reader.?.timeout_ms = 500;
+    var small: [4]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&small);
+    const n = try fixture.tt.reader.?.interface.stream(&w, .limited(4));
+    try testing.expectEqual(@as(usize, 4), n);
+    try testing.expectEqualStrings("0123", &small);
+    try testing.expectEqual(@as(usize, 6), fixture.tt.reader.?.interface.bufferedLen());
+}
+
+/// An `Io` fault injector: a timed wait that the scheduler cannot run concurrently.
+fn noConcurrency(_: ?*anyopaque, _: *std.Io.Batch, _: std.Io.Timeout) std.Io.Batch.AwaitConcurrentError!void {
+    return error.ConcurrencyUnavailable;
+}
+
+test "a timed read on an Io that cannot run it concurrently fails as a resource error" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var server = try silentListener(io);
+    defer server.deinit(io);
+    var fixture = try SilentPeer.open(io, &server);
+    defer fixture.close(io);
+
+    var vtable = io.vtable.*;
+    vtable.batchAwaitConcurrent = noConcurrency;
+    fixture.tt.io = .{ .userdata = io.userdata, .vtable = &vtable };
+    fixture.tt.setReadTimeout(30);
+    var buf: [64]u8 = undefined;
+    try testing.expectError(error.ReadFailed, fixture.tt.transport().read(&buf));
+    try testing.expectEqual(@as(?std.Io.net.Stream.Reader.Error, error.SystemResources), fixture.tt.reader.?.err);
+    try testing.expect(!fixture.tt.reader.?.timed_out);
+    fixture.tt.io = io;
+}
