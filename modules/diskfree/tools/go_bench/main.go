@@ -3,7 +3,8 @@
 // Go side of `zig build bench-diskfree` (modules/diskfree/tools/bench.zig):
 // times github.com/moby/sys/mountinfo v0.7.3 (the reference),
 // github.com/prometheus/procfs v0.21.1 (a second mountinfo reader) and
-// golang.org/x/sys v0.49.0 `unix.Statfs`, over the corpus the Zig program
+// golang.org/x/sys v0.50.0 `unix.Statfs` and github.com/shirou/gopsutil/v4
+// (disk: Partitions), over the corpus the Zig program
 // writes into the directory given as the first argument, for the one workload
 // named by the second. Prints one line: name, ns/op, result count
 // (tab-separated). See bench.zig for what each workload does and how the
@@ -18,11 +19,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/moby/sys/mountinfo"
 	"github.com/prometheus/procfs"
 	"golang.org/x/sys/unix"
+
+	"github.com/shirou/gopsutil/v4/disk"
 )
 
 var sink uint64
@@ -64,7 +68,7 @@ func main() {
 		os.Exit(2)
 	}
 	dir, name := os.Args[1], os.Args[2]
-	fmt.Fprintln(os.Stderr, "moby/sys/mountinfo v0.7.3, prometheus/procfs v0.21.1, golang.org/x/sys v0.49.0")
+	fmt.Fprintln(os.Stderr, "moby/sys/mountinfo v0.7.3, prometheus/procfs v0.21.1, golang.org/x/sys v0.50.0, shirou/gopsutil/v4 v4.26.11")
 	var f func() uint64
 	switch name {
 	case "parse_mountinfo":
@@ -109,6 +113,25 @@ func main() {
 				t += uint64(m.MountID + m.ParentID)
 			}
 			return t
+		}
+	case "parse_mounts":
+		// gopsutil reads `$HOST_PROC/1/mounts` when `$HOST_PROC/1/mountinfo` is
+		// absent and parses it (`parseFieldsOnMounts`, not exported); the
+		// directory the driver wrote holds only `1/mounts`. Ours does the same
+		// work: `readVirtualFile` + `parseMounts`. Both unescape the mount point.
+		if err := os.Setenv("HOST_PROC", filepath.Join(dir, "proc")); err != nil {
+			die(err)
+		}
+		f = func() uint64 {
+			ps, err := disk.Partitions(true)
+			if err != nil {
+				die(err)
+			}
+			var t uint64
+			for _, p := range ps {
+				t += uint64(len(p.Device) + len(p.Mountpoint) + len(p.Fstype) + len(strings.Join(p.Opts, ",")))
+			}
+			return t + uint64(len(ps))
 		}
 	case "statfs":
 		f = func() uint64 {

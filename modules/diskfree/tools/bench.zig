@@ -50,12 +50,13 @@ const work_dir = ".zig-cache/bench-diskfree";
 const go_dir = "modules/diskfree/tools/go_bench";
 const rows_n = 120;
 
-const Op = enum { parse_mountinfo, live_mountinfo, statfs, lookup_64, table_live };
+const Op = enum { parse_mountinfo, live_mountinfo, statfs, parse_mounts, table_live, lookup_64 };
 
 const Ctx = struct {
     op: Op = .parse_mountinfo,
     io: std.Io,
     text: []const u8 = "",
+    mounts_path: []const u8 = "",
     arena: std.heap.ArenaAllocator,
     entries: []diskfree.mountinfo.MountinfoEntry = &.{},
     paths: [64][]const u8 = undefined,
@@ -82,6 +83,14 @@ fn once(c: *Ctx) u64 {
             const u = diskfree.query("/") catch @panic("bench-diskfree: statfs");
             t = u.blocks_total + @as(u64, @intCast(u.name_max)) + u.fs_type_magic;
         },
+        .parse_mounts => {
+            _ = c.arena.reset(.retain_capacity);
+            const a = c.arena.allocator();
+            const file = (diskfree.mounts.readVirtualFile(a, c.io, c.mounts_path, diskfree.mounts.mount_table_read_limit) catch @panic("bench-diskfree: read")) orelse @panic("bench-diskfree: no mounts file");
+            const es = diskfree.mounts.parseMounts(a, file) catch @panic("bench-diskfree: parseMounts");
+            for (es) |e| t += e.device.len + e.mount_point.len + e.fs_type.len + e.options.len;
+            t += es.len;
+        },
         .lookup_64 => for (c.paths) |p| {
             t += (diskfree.lookup.containing(c.entries, p) catch @panic("bench-diskfree: lookup") orelse 999) + 1;
         },
@@ -97,6 +106,18 @@ fn once(c: *Ctx) u64 {
 // ── the corpus ───────────────────────────────────────────────────────────────
 
 const fs_types = [_][]const u8{ "ext4", "tmpfs", "proc", "sysfs", "overlay", "cgroup2", "vfat", "squashfs", "devpts", "xfs" };
+
+/// The same shape as `/proc/self/mounts`: device, mount point (~12 % `\040`),
+/// type, options, `0 0`.
+fn buildMountsCorpus(arena: std.mem.Allocator, r: std.Random) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (0..rows_n) |i| {
+        const ty = fs_types[r.uintLessThan(usize, fs_types.len)];
+        const space = r.uintLessThan(u8, 8) == 0;
+        try out.print(arena, "/dev/src{d} /mnt/m{d}{s}d{d} {s} rw,nosuid,nodev,relatime,size={d}k 0 0\n", .{ i, i, if (space) "\\040" else "", i, ty, r.uintLessThan(u32, 1 << 20) });
+    }
+    return out.items;
+}
 
 fn buildCorpus(arena: std.mem.Allocator, r: std.Random) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -132,9 +153,16 @@ pub fn main(init: std.process.Init) !u8 {
     try dir.writeFile(io, .{ .sub_path = "mountinfo.txt", .data = text });
     std.debug.print("{s}: mountinfo.txt: {d} rows, {d} bytes\n", .{ bench_name, rows_n, text.len });
 
+    // The mounts file lives where gopsutil looks: $HOST_PROC/1/mounts.
+    try dir.createDirPath(io, "proc/1");
+    const mtext = try buildMountsCorpus(arena, prng.random());
+    try dir.writeFile(io, .{ .sub_path = "proc/1/mounts", .data = mtext });
+    std.debug.print("{s}: proc/1/mounts: {d} rows, {d} bytes\n", .{ bench_name, rows_n, mtext.len });
+
     // global-alloc-ok: a benchmark program, not module code; the arena's backing store.
     var ctx: Ctx = .{ .io = io, .text = text, .arena = .init(std.heap.page_allocator) };
     defer ctx.arena.deinit();
+    ctx.mounts_path = try std.fmt.allocPrint(arena, "{s}/proc/1/mounts", .{abs});
     ctx.entries = try diskfree.mountinfo.parseMountinfo(arena, text);
     if (ctx.entries.len != rows_n) return error.CorpusRowsLost;
     for (&ctx.paths) |*p| {
@@ -148,6 +176,7 @@ pub fn main(init: std.process.Init) !u8 {
         .{ .name = "parse_mountinfo", .op = .parse_mountinfo, .ref = "parse_mountinfo", .wall_only = true },
         .{ .name = "live_mountinfo", .op = .live_mountinfo, .ref = "live_moby", .alt = "live_procfs", .wall_only = true },
         .{ .name = "statfs", .op = .statfs, .ref = "statfs", .wall_only = true },
+        .{ .name = "parse_mounts", .op = .parse_mounts, .ref = "parse_mounts", .wall_only = true },
     };
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
