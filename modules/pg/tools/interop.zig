@@ -177,6 +177,19 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("FAIL: the image's libpq is {d}, the module pins {s} ({d}) — bump one of them\n", .{ lib_version, pg.libpq_version, pinned });
         return 1;
     }
+    // The sync ledger as a gate of the interop lane: an upstream libpq commit
+    // nobody has resolved fails the run. `--capture` (the bump's own step, which
+    // runs while the bump's commits are still `open`) is exempt.
+    if (!capture) {
+        var open: usize = 0;
+        for (pg.libpq_sync.entries) |e| {
+            if (e.disposition == .open) {
+                std.debug.print("FAIL: libpq sync ledger: {s} ({s}) is still open — resolve it in src/libpq_sync.zig\n", .{ e.commit, e.tag });
+                open += 1;
+            }
+        }
+        if (open != 0) return 1;
+    }
     if (only_gss or only_peer or only_framing) {
         var bad_steps: usize = 0;
         if (only_gss) {

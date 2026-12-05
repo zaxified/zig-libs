@@ -311,7 +311,9 @@ pub const LdapLookup = struct {
 
 pub const LdapSearchError = std.mem.Allocator.Error || error{LdapLookupFailed};
 
-/// libpq's checks of an LDAP service URL, with its texts.
+/// libpq's checks of an LDAP service URL, with its texts. This is libpq's own
+/// narrow reading (no percent-escapes, exactly one attribute), not RFC 4516:
+/// `ldap.url.parse` is the general parser and deliberately not used here.
 pub fn parseLdapUrl(url: []const u8, message: *std.ArrayList(u8), gpa: std.mem.Allocator) (std.mem.Allocator.Error || error{InvalidLdapUrl})!LdapQuery {
     const bad = struct {
         fn f(m: *std.ArrayList(u8), g: std.mem.Allocator, u: []const u8, why: []const u8) (std.mem.Allocator.Error || error{InvalidLdapUrl}) {

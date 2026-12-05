@@ -718,8 +718,9 @@ there (0x00030002 for 3.2). `newest_version` holds that number, and the replay t
 - **SCRAM iterations:** at most `scram.Limits.max_iterations`, default 1,000,000. PostgreSQL's
   default is 4096; libpq accepts any count. A deliberate deviation: the server chooses the count,
   and without a cap a hostile server makes the client do any amount of PBKDF2 work (a mutant
-  without the cap hangs the test on 4,294,967,295 iterations). Pinned by "hostile or malformed
-  server-first messages are refused before any PBKDF2 work".
+  without the cap hangs the test on 4,294,967,295 iterations). Pinned by "any positive count up
+  to the cap, as libpq; the errors as pg reports them" (`scram.zig`) and the over-the-cap step of
+  "SCRAM: a wrong password, a forged server signature, or an Ok without the server's proof are refused".
 - **SCRAM message sizes:** nonce ≤ 128 characters, client-first-bare ≤ 1024 bytes, server
   messages ≤ 4096 bytes, salt ≤ 256 bytes (`sasl.scram`'s; before 2026-12-03 64, 512, 1024 and
   128); over them is refused (fixed buffers, no allocation).
@@ -758,7 +759,7 @@ there (0x00030002 for 3.2). `newest_version` holds that number, and the replay t
 | CVE-2025-12818: undersized allocations from server lengths | every length checked (frame, wire, the reply builder's u32 offsets), large messages grown as they arrive | "a length field below 4 or above the Int32 range is refused", `pg-replies` fuzz, "limits a server cannot push past" |
 | SCRAM skipped by the server (zgorm's class) | AuthenticationOk without the server's proof refused | "SCRAM: a wrong password, a forged server signature, or an Ok without the server's proof are refused", `pg-startup` fuzz |
 | SASLContinue without SASL, an unknown or downgraded method | refused by the startup machine | "a server that skips authentication is refused when the caller requires a method", the SASL selection table |
-| A hostile SCRAM iteration count | capped before PBKDF2 | "hostile or malformed server-first messages are refused before any PBKDF2 work" |
+| A hostile SCRAM iteration count | capped before PBKDF2 | "any positive count up to the cap, as libpq; the errors as pg reports them" (`scram.zig`), and the over-the-cap step of "SCRAM: a wrong password, a forged server signature, or an Ok without the server's proof are refused" (`startup.zig`) |
 | CVE-2025-1094, CVE-2025-4207 (escaping, encoding validation) | every multibyte character checked before a literal or identifier is written; PQescapeStringConn's shape writes the encoding's invalid pair for a bad character; a GBK trail byte 0x5c/0x27 stays inside its character | "escaping follows the client encoding the server reports…", the live escape differential (64,981 buckets) |
 | CVE-2026-6477 (`lo_*`) | a `loread` answer longer than asked for is refused (query API: `ProtocolViolation`; libpq's shape: -1, "server returned more data than requested") before anything is copied | "large objects: … a read answered with more than asked is a protocol violation" |
 | CVE-2022-41862 (Kerberos) | GSS encryption through the provider: a packet's length is checked against PQ_GSS_MAX_PACKET_SIZE before it is read, a handshake token's against the handshake bound, and the plaintext handed on is only what `unwrap` returned | "gssencmode: …" (`gssenc.zig`, `pipe_test.zig`) |
@@ -1693,6 +1694,8 @@ is gone from here.
 
 **Left from earlier phases:**
 
-- Tooling: a dry run of `tools/libpq-bump.sh` on the first minor release (REL_19_1); the sync
-  ledger as a gate in the CI interop lane; an index of libpq's historical CVEs against the
-  regression tests that cover them (the tests exist, the index does not).
+- Tooling: a dry run of `tools/libpq-bump.sh` on the first minor release (REL_19_1; it waits for
+  that release). Done 2026-12-05: the sync ledger is a gate of `zig build interop-pg` (it
+  fails while an entry is `open`, except under `--capture`, the bump's own step), and the
+  index of libpq's historical CVEs against the tests that pin them is the table "libpq's
+  vulnerability classes → the tests that pin them" (every quoted test name checked against the sources on 2026-12-05; one, the SCRAM iteration-count row, named a test that did not exist and was corrected).
