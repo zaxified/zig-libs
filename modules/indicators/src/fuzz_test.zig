@@ -676,6 +676,18 @@ fn fillAny(comptime E: type, buf: []E, v: f64) void {
     }
 }
 
+/// Every element of a ring buffer (f64s or structs of f64) is zero.
+fn clearedRing(buf: anytype) bool {
+    for (buf) |e| {
+        if (@TypeOf(e) == f64) {
+            if (e != 0.0) return false;
+        } else inline for (@typeInfo(@TypeOf(e)).@"struct".field_names) |nm| {
+            if (@field(e, nm) != 0.0) return false;
+        }
+    }
+    return true;
+}
+
 fn isBad(e: anyerror) bool {
     return std.mem.eql(u8, @errorName(e), "BadParam");
 }
@@ -736,6 +748,13 @@ fn feed(
     if (comptime !@hasDecl(St, "reset")) @compileError("a stream type without reset()");
     s.reset();
     if (s.value() != null) return fail("value() is not null after reset");
+    // `reset` clears the ring (its doc comment says so): the caller's buffer holds zeros again.
+    if (comptime @hasField(St, "buf")) {
+        if (!clearedRing(s.buf)) return fail("the ring is not zero after reset");
+    }
+    if (comptime @hasField(St, "buf0")) {
+        if (!clearedRing(s.buf0)) return fail("the ring is not zero after reset");
+    }
     for (0..n) |i| {
         cur_bar = i;
         var vals: [n_in]T = undefined;

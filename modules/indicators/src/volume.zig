@@ -1149,6 +1149,12 @@ test "cmf: every slice's length is compared, a zero-volume stretch answers 0 (no
         for (100 + per - 1..160) |i| try std.testing.expectEqual(@as(f64, 0.0), o[i]);
     }
     _ = gpa;
+    // a window whose volumes cancel to exactly zero (no zero-volume run, so no reset) has no volume to weigh either: 0, not +-inf or NaN
+    for (&v, 0..) |*e, i| e.* = if (i % 2 == 0) 640.0 else -640.0;
+    for ([_]usize{ 2, 4 }) |per| {
+        _ = try cmf(f64, &h, &l, &c, &v, &o, .{ .period = per });
+        for (per - 1..n) |i| try std.testing.expectEqual(@as(f64, 0.0), o[i]);
+    }
     // efi: the steady step is (close - previous close) * volume; period 1 copies the force
     var e = try EfiCore.init(.{ .period = 1 });
     e.prev_close = 10.0;
