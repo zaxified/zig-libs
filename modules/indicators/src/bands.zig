@@ -216,21 +216,72 @@ fn bbLoop(comptime T: type, cm_in: anytype, in: []const T, upper: []T, middle: [
         m.* = b.middle;
         l.* = b.lower;
     }
-    for (in[head..], upper[head..], middle[head..], lower[head..]) |x, *u, *m, *l| {
-        const xv: f64 = x;
-        const mv = cm.step(sm, xv);
-        std.debug.assert(cv.steady());
-        const vv = cv.steadyStep(sv, xv);
-        if (mv == null) {
-            u.* = nan;
-            m.* = nan;
-            l.* = nan;
-            continue;
+    // The steady bars chunk by chunk, in two passes as TA-Lib's own loop is: the average and the variance (two
+    // latency-bound running sums) into chunk buffers, then the square roots and the bands four lanes at a time. In
+    // one fused loop the square root and the band arithmetic queue behind the sums' chains.
+    const chunk = 256;
+    var mids: [chunk]f64 = undefined;
+    var vars: [chunk]f64 = undefined;
+    var has: [chunk]bool = undefined;
+    var i = head;
+    while (i < in.len) {
+        const m = @min(chunk, in.len - i);
+        var all = true;
+        for (in[i..][0..m], mids[0..m], vars[0..m], has[0..m]) |x, *md, *vr, *h| {
+            const xv: f64 = x;
+            const mv = cm.step(sm, xv);
+            std.debug.assert(cv.steady());
+            vr.* = cv.steadyStep(sv, xv);
+            md.* = mv orelse 0.0;
+            h.* = mv != null;
+            all = all and mv != null;
         }
-        const b = core.to(BbandsOut(T), bands(mv.?, vv, p.dev_up, p.dev_dn));
-        u.* = b.upper;
-        m.* = b.middle;
-        l.* = b.lower;
+        if (T == f64 and all) {
+            bandsVec(mids[0..m], vars[0..m], upper[i..][0..m], middle[i..][0..m], lower[i..][0..m], p.dev_up, p.dev_dn);
+        } else {
+            for (mids[0..m], vars[0..m], has[0..m], upper[i..][0..m], middle[i..][0..m], lower[i..][0..m]) |md, vr, h, *u, *mo, *l| {
+                if (!h) {
+                    u.* = nan;
+                    mo.* = nan;
+                    l.* = nan;
+                    continue;
+                }
+                const b = core.to(BbandsOut(T), bands(md, vr, p.dev_up, p.dev_dn));
+                u.* = b.upper;
+                mo.* = b.middle;
+                l.* = b.lower;
+            }
+        }
+        i += m;
+    }
+}
+
+/// `bands` over a chunk, four lanes at a time (the same operations lane by lane).
+fn bandsVec(mids: []const f64, vars: []const f64, upper: []f64, middle: []f64, lower: []f64, up: f64, dn: f64) void {
+    const V = @Vector(4, f64);
+    const zero: V = @splat(0.0);
+    const upv: V = @splat(up);
+    const dnv: V = @splat(dn);
+    var k: usize = 0;
+    while (k + 4 <= mids.len) : (k += 4) {
+        const mid: V = mids[k..][0..4].*;
+        const vr: V = vars[k..][0..4].*;
+        const sd = @select(f64, vr != zero, @sqrt(vr), zero);
+        if (up == dn) {
+            const t = sd * upv;
+            upper[k..][0..4].* = mid + t;
+            lower[k..][0..4].* = mid - t;
+        } else {
+            upper[k..][0..4].* = @mulAdd(V, sd, upv, mid);
+            lower[k..][0..4].* = mid - sd * dnv;
+        }
+        middle[k..][0..4].* = mid;
+    }
+    while (k < mids.len) : (k += 1) {
+        const b = bands(mids[k], vars[k], up, dn);
+        upper[k] = b.upper;
+        middle[k] = b.middle;
+        lower[k] = b.lower;
     }
 }
 
