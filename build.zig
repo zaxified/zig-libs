@@ -1862,12 +1862,19 @@ pub fn build(b: *std.Build) void {
     const check_ctgrind = b.step("check-ctgrind", "Compile every ctgrind harness — rot guard, runs no valgrind");
     for (ctgrindHarnesses(b)) |name| {
         const src = b.path(b.fmt("modules/{s}/src/ctgrind_harness.zig", .{name}));
-        const deps = blk: {
+        const entry = blk: {
             for (module_list) |m| {
-                if (std.mem.eql(u8, m.name, name)) break :blk m.deps;
+                if (std.mem.eql(u8, m.name, name)) break :blk m;
             }
             unreachable; // derived FROM module_list
         };
+        const deps = entry.deps;
+        // A harness is a test instrument: it may share fixtures with the module's
+        // tests (blindrsa's `kat_vectors.zig` builds its keys with `testkit.hex`),
+        // so it gets the module's `test_deps` too. An import nothing uses compiles
+        // nothing, so the measured code is unchanged. Without this the harness
+        // stopped compiling on 2026-12-04 and only the full lane noticed.
+        const test_deps = entry.test_deps;
 
         var selected = ctgrind_only.len == 0;
         for (ctgrind_only) |want| {
@@ -1897,6 +1904,7 @@ pub fn build(b: *std.Build) void {
             });
             hmod.addImport("zl_options", zl_options_mod);
             for (deps) |dep| hmod.addImport(dep, mods.get(dep).?);
+            for (test_deps) |dep| if (hmod.import_table.get(dep) == null) hmod.addImport(dep, mods.get(dep).?);
             const exe = b.addExecutable(.{ .name = b.fmt("ctgrind-{s}", .{name}), .root_module = hmod, .use_llvm = use_llvm });
             const inst = b.addInstallArtifact(exe, .{
                 .dest_dir = .{ .override = .{ .custom = "ctgrind" } },
@@ -1953,6 +1961,7 @@ pub fn build(b: *std.Build) void {
         });
         cmod.addImport("zl_options", zl_options_mod);
         for (deps) |dep| cmod.addImport(dep, mods.get(dep).?);
+        for (test_deps) |dep| if (cmod.import_table.get(dep) == null) cmod.addImport(dep, mods.get(dep).?);
         const cexe = b.addExecutable(.{ .name = b.fmt("check-ctgrind-{s}", .{name}), .root_module = cmod, .use_llvm = use_llvm });
         check_ctgrind.dependOn(&cexe.step);
     }

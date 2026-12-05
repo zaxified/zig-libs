@@ -4849,6 +4849,15 @@ fn writePasswd(a: std.mem.Allocator, io: std.Io, stock: []const u8, p: PeerPassw
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = w.written() });
 }
 
+/// libpq names the host user's ID in "local user with ID 1000 does not exist",
+/// and that ID is whoever runs the step (1000 on a desktop, 1001 on a CI
+/// runner): the recorded verdicts say `ID N` so the file is the same anywhere.
+fn maskUid(a: std.mem.Allocator, text: []const u8, uid: u32) ![]const u8 {
+    const needle = try std.fmt.allocPrint(a, "user with ID {d} ", .{uid});
+    const at = std.mem.find(u8, text, needle) orelse return text;
+    return std.mem.concat(a, u8, &.{ text[0..at], "user with ID N ", text[at + needle.len ..] });
+}
+
 fn peerMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, oracle_mount: []const u8, recorded: *std.Io.Writer) !struct { usize, usize } {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -4905,7 +4914,7 @@ fn peerMatrix(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Enviro
             const line = lines.next() orelse return error.OracleShort;
             const theirs = try libpqGssVerdict(a, line);
             const ours = try oursGssVerdict(a, gpa, io, penv.environment(), null, try std.fmt.allocPrint(a, "host={s} port={d} {s}", .{ sock_abs, peer_port, cs }));
-            try recorded.print("{s}\t{x}\t{s}\n", .{ p.name, cs, theirs });
+            try recorded.print("{s}\t{x}\t{s}\n", .{ p.name, cs, try maskUid(a, theirs, uid) });
             n += 1;
             if (std.mem.startsWith(u8, theirs, "OK")) connected += 1;
             if (!gssSame(theirs, ours)) {

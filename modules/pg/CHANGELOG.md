@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-05** — **NO CONSUMER-VISIBLE CHANGE:** the live requirepeer verdicts (`src/testdata/peer_libpq.txt`) record libpq's "local user with ID N does not exist" with the host user's ID masked as `N`, so the file is the same on every machine (it held 1000 and failed on a CI runner whose user is another ID).
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the test-only wipe-spy allocator in pg's tests is `testkit.WipeSpy` (duplicate-code pass #23).
 - **2026-12-04** — **ADDITIVE:** `wire.Reader(Err, short)`, the bounds-checked big-endian payload cursor `wire.decode` uses, now generic over its error and public (`pgrepl`'s pgoutput and `pgtypes`' container binaries had two copies of it and use it). No behaviour change; each instantiation is its own type, so the decode path compiles as before.
 - **2026-12-04** — The escape module's hex digit reader is `std.fmt.charToDigit`; same results.
