@@ -59,10 +59,23 @@ pub const Config = struct {
     window: usize = 256 * 1024,
     /// Distance between the probe's own frame and the region top.
     pad: usize = 2048,
-    /// Needle window: any `w` consecutive bytes of a secret.
+    /// Needle window: any `w` consecutive bytes of a secret, 1..16. 16 by
+    /// default; 8 serves a secret that is itself 8 bytes (a DES block, a
+    /// 64-bit tag). A window is stored as an unsigned integer of `8 * w`
+    /// bits. Chance of a false hit: a random `w`-byte window equals one of
+    /// the needles at any given position with probability `n / 256^w`; a
+    /// 256 KiB region has 2^18 positions, so for `w = 8` and a handful of
+    /// needles that is about 2^18 * 2^3 / 2^64 = 2^-43 per run (for
+    /// `w = 16` 2^-107). Below `w = 6` a hit is no longer evidence of a
+    /// leak (2^21 / 2^48 per needle, and structured data is common), so it
+    /// is refused at compile time.
     w: usize = 16,
     /// A window needs this many distinct bytes to be a needle (limb padding
-    /// and zero runs are on every dead stack).
+    /// and zero runs are on every dead stack). Capped at `w`. At `w = 8` the
+    /// default of 8 asks for 8 different bytes, which holds for 90% of random
+    /// blocks (the rest are reported by `unprobed_secrets`); `.min_distinct =
+    /// 6` admits 99.9% of them and still rejects zero runs, limb padding and
+    /// counters (at most 4 or 5 distinct values in 8 bytes).
     min_distinct: usize = 8,
     max_windows: usize = 1 << 16,
     /// The shortest zero run taken for a burn (a zeroed local is not one;
@@ -76,7 +89,7 @@ pub const Config = struct {
 };
 
 pub const Report = struct {
-    /// 16-byte needle windows found (one per run of overlapping windows).
+    /// `Config.w`-byte needle windows found (one per run of overlapping windows).
     needle_hits: usize = 0,
     needle_shallowest: usize = 0,
     needle_deepest: usize = 0,
@@ -220,6 +233,12 @@ pub fn Probe(comptime cfg: Config) type {
         const WINDOW = cfg.window;
         const PAD = cfg.pad;
         const W = cfg.w;
+        comptime {
+            if (W < 6 or W > 16) @compileError("stackprobe: Config.w must be 6..16");
+        }
+        /// One needle window as an integer (`u128` for the default w = 16).
+        const Win = @Int(.unsigned, 8 * W);
+        const MIN_DISTINCT = @min(cfg.min_distinct, W);
         const PAINT: u8 = 0xC7;
 
         var region_lo: usize = 0;
@@ -227,7 +246,7 @@ pub fn Probe(comptime cfg: Config) type {
 
         // ── needles ───────────────────────────────────────────────────────
 
-        var win: [cfg.max_windows]u128 = undefined;
+        var win: [cfg.max_windows]Win = undefined;
         var n_win: usize = 0;
         var overflow: bool = false;
 
@@ -240,12 +259,12 @@ pub fn Probe(comptime cfg: Config) type {
             var i: usize = 0;
             while (i + W <= image.len) : (i += 1) {
                 const s = image[i..][0..W];
-                if (distinct(s) < cfg.min_distinct) continue;
+                if (distinct(s) < MIN_DISTINCT) continue;
                 if (n_win == cfg.max_windows) {
                     overflow = true;
                     return;
                 }
-                win[n_win] = std.mem.readInt(u128, s, .little);
+                win[n_win] = std.mem.readInt(Win, s, .little);
                 n_win += 1;
             }
         }
@@ -261,10 +280,10 @@ pub fn Probe(comptime cfg: Config) type {
         }
 
         fn sortNeedles() void {
-            std.mem.sort(u128, win[0..n_win], {}, std.sort.asc(u128));
+            std.mem.sort(Win, win[0..n_win], {}, std.sort.asc(Win));
         }
 
-        fn isNeedle(v: u128) bool {
+        fn isNeedle(v: Win) bool {
             var lo: usize = 0;
             var hi: usize = n_win;
             while (lo < hi) {
@@ -343,7 +362,7 @@ pub fn Probe(comptime cfg: Config) type {
             var k: usize = 0;
             while (k + W <= WINDOW) : (k += 1) {
                 if (k < skip_until) continue;
-                if (isNeedle(std.mem.readInt(u128, snap[k..][0..W], .little))) {
+                if (isNeedle(std.mem.readInt(Win, snap[k..][0..W], .little))) {
                     r.needle_hits += 1;
                     const d = depthOf(k);
                     if (r.needle_shallowest == 0 or d < r.needle_shallowest) r.needle_shallowest = d;
@@ -903,6 +922,70 @@ test "stackprobe: runWorker reports too many needle windows" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
     defer threaded.deinit();
     try std.testing.expectError(error.TooManyNeedles, P.runWorker("overflow (expected to fail)", &threaded, entrySpawnsGood, .{threaded.io()}, &.{&t_secret}, .{ .quiet = true }));
+}
+
+/// A probe of an 8-byte secret (a DES-block-sized intermediate) that the
+/// 16-byte window cannot see: `w = 8`.
+const T8 = Probe(.{ .window = 64 * 1024, .w = 8, .min_distinct = 6 });
+var t8_block: [8]u8 = undefined;
+
+noinline fn leakBlock(block: *const [8]u8) void {
+    var local: [512]u8 = @splat(0);
+    local[64..][0..8].* = block.*;
+    std.mem.doNotOptimizeAway(&local);
+}
+
+fn leakBlockEntry(block: *const [8]u8) void {
+    burnStack(4096);
+    @call(.never_inline, leakBlock, .{block}); // after the burn, as `leakAfterBurnEntry`
+}
+
+/// The same frame, but only 7 of the block's 8 bytes reach the stack.
+noinline fn leakFragment(block: *const [8]u8) void {
+    var local: [512]u8 = @splat(0);
+    local[64..][0..7].* = block[0..7].*;
+    std.mem.doNotOptimizeAway(&local);
+}
+
+fn leakFragmentEntry(block: *const [8]u8) void {
+    burnStack(4096);
+    @call(.never_inline, leakFragment, .{block}); // after the burn, as `leakAfterBurnEntry`
+}
+
+test "stackprobe w = 8: a planted 8-byte needle is found, a 7-byte fragment is not" {
+    try skipUnlessOptimized();
+    var h: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("testkit stackprobe w8", &h, .{});
+    t8_block = h[0..8].*;
+    // placed in a local that outlives nothing: the dead frame holds the 8 bytes
+    try std.testing.expectError(error.DeadStackResidue, T8.run("w8 needle (expected to fail)", leakBlockEntry, .{&t8_block}, &.{&t8_block}, .{ .residue = false, .quiet = true }));
+    const r = try T8.run("w8 fragment", leakFragmentEntry, .{&t8_block}, &.{&t8_block}, .{ .residue = false });
+    try std.testing.expectEqual(@as(usize, 0), r.needle_hits);
+}
+
+test "stackprobe w = 8: min_distinct selects the needle windows" {
+    // 8-byte window, `analyse`-free: addImage alone.
+    const strict = Probe(.{ .window = 4096, .w = 8, .min_distinct = 8 });
+    const loose = Probe(.{ .window = 4096, .w = 8, .min_distinct = 6 });
+    const six = [8]u8{ 1, 2, 3, 4, 5, 6, 6, 6 }; // 6 distinct
+    const eight = [8]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    strict.resetNeedles();
+    strict.addImage(&six);
+    try std.testing.expectEqual(@as(usize, 0), strict.n_win);
+    strict.addImage(&eight);
+    try std.testing.expectEqual(@as(usize, 1), strict.n_win);
+    loose.resetNeedles();
+    loose.addImage(&six);
+    try std.testing.expectEqual(@as(usize, 1), loose.n_win);
+    // 7 bytes: shorter than the window, no window at all
+    loose.resetNeedles();
+    loose.addImage(eight[0..7]);
+    try std.testing.expectEqual(@as(usize, 0), loose.n_win);
+    // a cap above `w` is capped at `w`
+    const capped = Probe(.{ .window = 4096, .w = 8, .min_distinct = 16 });
+    capped.resetNeedles();
+    capped.addImage(&eight);
+    try std.testing.expectEqual(@as(usize, 1), capped.n_win);
 }
 
 test "analyse: residue counts bytes that are neither zero nor paint, below the burn" {
