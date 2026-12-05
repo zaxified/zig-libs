@@ -1,0 +1,46 @@
+# HELP ks_hits_total Hits.
+# TYPE ks_hits_total counter
+ks_hits_total 12
+# HELP ks_temp Temp.
+# TYPE ks_temp gauge
+ks_temp -3
+# HELP ks_ratio Ratio.
+# TYPE ks_ratio gauge
+ks_ratio 1000000000000000000000
+# HELP ks_tiny Tiny.
+# TYPE ks_tiny gauge
+ks_tiny 0.00000015
+# HELP ks_latency_seconds Latency.
+# TYPE ks_latency_seconds histogram
+ks_latency_seconds_bucket{le="0.005"} 1
+ks_latency_seconds_bucket{le="0.01"} 2
+ks_latency_seconds_bucket{le="0.1"} 3
+ks_latency_seconds_bucket{le="1"} 4
+ks_latency_seconds_bucket{le="5"} 5
+ks_latency_seconds_bucket{le="+Inf"} 6
+ks_latency_seconds_sum 103.763
+ks_latency_seconds_count 6
+# HELP ks_requests_total Requests.
+# TYPE ks_requests_total counter
+ks_requests_total{status="500",path="e\nf"} 1
+ks_requests_total{status="200",path="/"} 5
+ks_requests_total{status="404",path="a\"b"} 1
+ks_requests_total{status="500",path="c\\d"} 1
+# HELP ks_level Level.
+# TYPE ks_level gauge
+ks_level{kind="x"} 0.25
+ks_level{kind="y"} -3.5
+# HELP ks_size Size.
+# TYPE ks_size histogram
+ks_size_bucket{le="5",path="/q"} 0
+ks_size_bucket{le="10",path="/q"} 0
+ks_size_bucket{le="25",path="/q"} 1
+ks_size_bucket{le="+Inf",path="/q"} 1
+ks_size_sum{path="/q"} 25
+ks_size_count{path="/q"} 1
+ks_size_bucket{le="5",path="/p"} 2
+ks_size_bucket{le="10",path="/p"} 3
+ks_size_bucket{le="25",path="/p"} 3
+ks_size_bucket{le="+Inf",path="/p"} 4
+ks_size_sum{path="/p"} 43
+ks_size_count{path="/p"} 4

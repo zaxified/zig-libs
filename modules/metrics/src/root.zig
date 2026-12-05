@@ -5714,6 +5714,7 @@ test "retire/reap: freed at once with no scrape; the oldest running ticket decid
 test {
     _ = summary_mod;
     _ = @import("go_oracle_test.zig");
+    _ = @import("karlseguin_oracle_test.zig");
     _ = @import("go_register_test.zig");
     _ = @import("lead_test.zig");
     _ = @import("audit_test.zig");
