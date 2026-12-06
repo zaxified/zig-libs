@@ -342,3 +342,17 @@ test "parseHttpDateLenient: :60 in every form, a day name must be one of the for
     try testing.expectError(error.InvalidFormat, dt.parseHttpDateLenient("Foo, 06 Nov 1994 08:49:37 GMT"));
     try testing.expectError(error.InvalidFormat, dt.parseHttpDateLenient("Foo Nov  6 08:49:37 1994"));
 }
+
+test "mutation 2026-12-06: strict range applies to the 12-hour tokens only; the offset's minutes end at 59; hour-only needs two digits to stay" {
+    const s: dt.ParseOptions = .{ .strict = true };
+    // The 24-hour tokens keep hour 0 under `strict` (only `ii`/`i` are 1..12).
+    try testing.expectEqual(@as(u32, 0), (try dt.parseOpts("00:00", "hh:mm", s)).hour);
+    try testing.expectEqual(@as(u32, 0), (try dt.parseOpts("0:00", "h:mm", s)).hour);
+    // Offset minutes 60 are no minutes.
+    try testing.expectError(error.InvalidTime, dt.parseOpts("12:00 +01:60", "hh:mm ZZ", .{}));
+    // `+hh` with a single digit after it: the hour is alone, the digit is left
+    // over (and must not be read as the minutes' second digit past the end).
+    const m = try dt.parsePrefixOpts("12:00 +051", "hh:mm ZZ", flex);
+    try testing.expectEqual(@as(?i32, 300), m.parts.off_min);
+    try testing.expectEqual(@as(usize, 9), m.len);
+}
