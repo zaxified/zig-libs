@@ -624,6 +624,10 @@ test "review 2026-12-03: a failed allocation is OutOfMemory at every step, never
 
 /// `od.tokenResponse` over the scripted provider, with `tweak` applied to the options.
 fn runFull(steps: []const Step, out: Out, tweak: *const fn (*od.Options) void) od.Error!od.Token {
+    return runFullGpa(testing.allocator, steps, out, tweak);
+}
+
+fn runFullGpa(gpa: std.mem.Allocator, steps: []const Step, out: Out, tweak: *const fn (*od.Options) void) od.Error!od.Token {
     out.provider.* = .{ .steps = steps };
     out.prompter.* = .{ .log = &out.provider.log };
     var c = http.Client.init(std.testing.io, testing.allocator, .{ .round_tripper = out.provider.tripper() });
@@ -638,7 +642,7 @@ fn runFull(steps: []const Step, out: Out, tweak: *const fn (*od.Options) void) o
         .io = out.clock.io(),
     };
     tweak(&o);
-    return od.tokenResponse(&c, testing.allocator, o, out.diag);
+    return od.tokenResponse(&c, gpa, o, out.diag);
 }
 
 fn tweakBody(o: *od.Options) void {
@@ -779,4 +783,84 @@ test "tokenResponse: type, lifetime, refresh token and scope; token() ignores th
     const plain = try run(&steps, .{ .secret = "sec" }, x5.out());
     defer testing.allocator.free(plain);
     try testing.expectEqualStrings("AT", plain);
+}
+
+// ── killing tests of the 2026-12-06 delta mutation run ─────────────────────────
+
+test "delta mutation 2026-12-06: every name the flow sets itself is refused in device_params and in token_params" {
+    const names = [_][]const u8{ "client_id", "client_secret", "device_code", "grant_type", "scope" };
+    const steps = [_]Step{
+        .{ .method = .get, .url = disc_url, .body = discovery_ok },
+        .{ .method = .post, .url = "https://issuer.example/device", .body = device_ok },
+        .{ .method = .post, .url = "https://issuer.example/token", .body = granted },
+    };
+    inline for (names) |n| {
+        const T = struct {
+            fn dev(o: *od.Options) void {
+                o.device_params = &.{.{ .name = n, .value = "x" }};
+            }
+            fn tok(o: *od.Options) void {
+                o.token_params = &.{.{ .name = n, .value = "x" }};
+            }
+        };
+        var x: Ctx = .{};
+        defer x.deinit();
+        try testing.expectError(error.ReservedParameter, runFull(&steps, x.out(), T.dev));
+        try testing.expectEqualStrings("R", x.p.log.items);
+        var x2: Ctx = .{};
+        defer x2.deinit();
+        try testing.expectError(error.ReservedParameter, runFull(&steps, x2.out(), T.tok));
+        try testing.expectEqualStrings("RR", x2.p.log.items);
+    }
+}
+
+test "delta mutation 2026-12-06: with client_auth .body a 401 without a description still names the client secret, as with Basic" {
+    const inv = "{\"error\":\"invalid_client\"}";
+    var x: Ctx = .{};
+    defer x.deinit();
+    try testing.expectError(error.AuthorizationFailed, runFull(&.{
+        .{ .method = .get, .url = disc_url, .body = discovery_ok },
+        .{ .method = .post, .url = "https://issuer.example/device", .status = 401, .body = inv },
+    }, x.out(), tweakBody));
+    try testing.expectEqualStrings("could not obtain device authorization: provider rejected the oauth_client_secret (invalid_client)", x.d.message());
+    var x2: Ctx = .{};
+    defer x2.deinit();
+    try testing.expectError(error.AuthorizationFailed, runFull(&.{
+        .{ .method = .get, .url = disc_url, .body = discovery_ok },
+        .{ .method = .post, .url = "https://issuer.example/device", .body = device_ok },
+        .{ .method = .post, .url = "https://issuer.example/token", .status = 401, .body = inv },
+    }, x2.out(), tweakBody));
+    try testing.expectEqualStrings("could not obtain access token: provider rejected the oauth_client_secret (invalid_client)", x2.d.message());
+}
+
+test "delta mutation 2026-12-06: a token answer without access_token or without token_type is refused by token() and by tokenResponse()" {
+    const bodies = [_][]const u8{ "{\"token_type\":\"Bearer\"}", "{\"access_token\":\"AT\"}" };
+    for (bodies) |b| {
+        const steps = [_]Step{
+            .{ .method = .get, .url = disc_url, .body = discovery_ok },
+            .{ .method = .post, .url = "https://issuer.example/device", .body = device_ok },
+            .{ .method = .post, .url = "https://issuer.example/token", .body = b },
+        };
+        var x: Ctx = .{};
+        defer x.deinit();
+        try testing.expectError(error.InvalidResponse, runFull(&steps, x.out(), tweakNone));
+        var x2: Ctx = .{};
+        defer x2.deinit();
+        try testing.expectError(error.InvalidResponse, run(&steps, .{}, x2.out()));
+    }
+}
+
+fn fullUnder(gpa: std.mem.Allocator) !void {
+    var x: Ctx = .{};
+    defer x.deinit();
+    var tok = try runFullGpa(gpa, &.{
+        .{ .method = .get, .url = disc_url, .body = discovery_ok },
+        .{ .method = .post, .url = "https://issuer.example/device", .body = device_ok },
+        .{ .method = .post, .url = "https://issuer.example/token", .body = "{\"access_token\":\"AT\",\"token_type\":\"bearer\",\"expires_in\":3599.9,\"refresh_token\":\"RT\",\"scope\":\"a b\"}" },
+    }, x.out(), tweakNone);
+    tok.deinit(gpa);
+}
+
+test "delta mutation 2026-12-06: tokenResponse frees what it already copied when a later copy fails, at every allocation" {
+    try testing.checkAllAllocationFailures(testing.allocator, fullUnder, .{});
 }
