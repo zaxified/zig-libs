@@ -276,7 +276,7 @@ fn expectReadFails(comptime T: type, v: Value) !void {
     const x = try testing.allocator.create(T);
     defer testing.allocator.destroy(x);
     if (interop.readMessage(T, testing.allocator, v, x)) |_| {
-        if (@hasDecl(T, "deinit")) x.deinit() else if (T == keygen.Round2Broad) testing.allocator.free(x.f);
+        if (T == keygen.Round2Broad) testing.allocator.free(x.f); // the only slice of these bodies
         return error.TestUnexpectedResult;
     } else |_| {}
 }
