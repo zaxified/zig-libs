@@ -1254,7 +1254,7 @@ tfhe	ReleaseFast	noise	1	0	bf2fd88be74b1e41	57f844d8aeb1660a
 # (commitments, X_i), and the verdicts `CoreKeyShare.validate` (x_i·G = X_i,
 # protocol.zig:313; reshare.zig `init`/`finish`), `jointCommitments` and
 # `newPublicShares` (reshare.zig). No branch inside the arithmetic. Bound kept.
-dkg	ReleaseFast	reshare	1	<=110	45090a50bd61175d	2d7bccb3fa55f5a8
+dkg	ReleaseFast	reshare	1	<=110	eda57078013ccdc0	2d7bccb3fa55f5a8
 # aescbc — the two padding strippers, the only place this module does its own
 # arithmetic over a secret. ⭐ The claim these rows test is NOT "zero": both
 # functions END in `if (invalid != 0) return error.InvalidPadding` and return
