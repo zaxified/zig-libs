@@ -50,4 +50,5 @@ test {
     _ = @import("cggmp24/protocol_test.zig");
     _ = @import("cggmp24/zig_run_test.zig");
     _ = @import("cggmp24/hd_test.zig");
+    _ = @import("cggmp24/data_to_sign_test.zig");
 }

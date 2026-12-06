@@ -95,6 +95,83 @@ pub const SignOptions = struct {
     derivation_path: ?[]const u32 = null,
 };
 
+// ── data to sign ─────────────────────────────────────────────────────────────────────
+
+/// The message scalar of a signature whose preimage is known: the only input
+/// `issuePartialSignature` and `combine` take (the crate's `DataToSign`,
+/// `cggmp24/src/signing.rs:30-79`). Build it with `digest` (the message bytes) or
+/// `fromDigest` / `fromDifferentDigest` (a hash state the caller fed with the message);
+/// it is `SHA-256(message)` read big-endian and reduced mod q.
+///
+/// Why a type: signing a raw hash with a PRESIGNATURE lets an attacker who picks that hash
+/// after the presignature exists forge a signature on a message of their choice
+/// (eprint 2021/1330 §1.1.2; cggmp24 0.7.0 forbids it on API level). Full signing is not
+/// exposed to it and also takes a `PrehashedDataToSign` (`AnyDataToSign`).
+///
+/// `scalar` is public only because Zig has no private fields: writing it by hand is the
+/// crate's `insecure_assume_preimage_known` and voids the guarantee above.
+pub const DataToSign = struct {
+    scalar: [32]u8,
+
+    /// `DataToSign::digest(data)`: `SHA-256(message) mod q`.
+    pub fn digest(message: []const u8) DataToSign {
+        return .{ .scalar = hashrng.dataToSign(message) };
+    }
+
+    /// `DataToSign::from_digest(hash)`: finalizes a SHA-256 state the caller fed with the
+    /// message (streaming), then reduces mod q. Same value as `digest` of the whole message.
+    pub fn fromDigest(state: *std.crypto.hash.sha2.Sha256) DataToSign {
+        return fromDifferentDigest(std.crypto.hash.sha2.Sha256, state);
+    }
+
+    /// `DataToSign::from_different_digest::<D>(hash)`: another hash function with a
+    /// 32-byte output (`H.digest_length == 32`, checked at compile time). The crate
+    /// advises the suite's own SHA-256 unless a protocol requires otherwise.
+    pub fn fromDifferentDigest(comptime H: type, state: *H) DataToSign {
+        comptime std.debug.assert(H.digest_length == 32);
+        var wide: [64]u8 = @splat(0);
+        state.final(wide[32..64]);
+        return .{ .scalar = Secp256k1.scalar.reduce64(wide, .big) };
+    }
+
+    pub fn toScalar(self: DataToSign) [32]u8 {
+        return self.scalar;
+    }
+};
+
+/// A message scalar computed outside (the preimage may be unknown): the crate's
+/// `PrehashedDataToSign` (`signing.rs:81-170`). Accepted only where that is safe: as the
+/// message of full signing (`Signer.init`, via `AnyDataToSign`) and by `verify`; never by
+/// `issuePartialSignature` / `combine` (see `DataToSign`).
+pub const PrehashedDataToSign = struct {
+    scalar: [32]u8,
+
+    /// `PrehashedDataToSign::from_scalar`: a canonical big-endian scalar (`< q`), which
+    /// must be the output of a cryptographic hash of the message to be signed.
+    pub fn fromScalar(s: *const [32]u8) error{InvalidScalar}!PrehashedDataToSign {
+        _ = try protocol.scalar(s);
+        return .{ .scalar = s.* };
+    }
+
+    pub fn toScalar(self: PrehashedDataToSign) [32]u8 {
+        return self.scalar;
+    }
+};
+
+/// Either kind of data to sign: the crate's `&dyn AnyDataToSign`, taken where it does not
+/// matter for security whether the preimage is known (full signing, `verify`).
+pub const AnyDataToSign = union(enum) {
+    data: DataToSign,
+    prehashed: PrehashedDataToSign,
+
+    pub fn toScalar(self: AnyDataToSign) [32]u8 {
+        return switch (self) {
+            .data => |d| d.scalar,
+            .prehashed => |p| p.scalar,
+        };
+    }
+};
+
 // ── messages ─────────────────────────────────────────────────────────────────────────
 
 /// `MsgRound1a` (tag `…signing.round1`).
@@ -230,13 +307,14 @@ pub fn rerandomizer(gamma: *const [33]u8, msg: *const [32]u8) [32]u8 {
 }
 
 /// `Presignature::issue_partial_signature` (`signing.rs:1527-1546`):
-/// σ_i = μ⁻¹·(k̃_i·m + r·χ̃_i), r = x(μ·Γ). `msg` is the `DataToSign` scalar (canonical).
+/// σ_i = μ⁻¹·(k̃_i·m + r·χ̃_i), r = x(μ·Γ), m = `data.scalar`. Takes `DataToSign` only:
+/// a raw or prehashed scalar is refused by type, as in cggmp24 0.7.0 (see `DataToSign`).
 /// Consumes `presig`: it is wiped and marked used on success and on error alike;
 /// `error.PresignatureUsed` if it already was.
-pub fn issuePartialSignature(presig: *Presignature, msg: *const [32]u8, out: *[32]u8) error{ InvalidInput, PresignatureUsed }!void {
+pub fn issuePartialSignature(presig: *Presignature, data: DataToSign, out: *[32]u8) error{ InvalidInput, PresignatureUsed }!void {
     if (presig.used) return error.PresignatureUsed;
     defer presig.wipe();
-    const r = issueBody(presig, msg, out);
+    const r = issueBody(presig, &data.scalar, out);
     burn.stack(8 * 1024);
     return r;
 }
@@ -255,12 +333,14 @@ noinline fn issueBody(presig: *const Presignature, msg: *const [32]u8, out: *[32
 }
 
 /// `PartialSignature::combine` (`signing.rs:1609-1640`): checks every σ_j against its
-/// commitment (σ_j·μΓ = m·Δ̃_j + r·S̃_j), sums, normalizes s. Null on any mismatch, a
-/// non-canonical `msg` or σ_j, or a bad commitment point. When `blame` is given, bit j
-/// is set for every σ_j that fails its commitment (the crate reports no blame here).
-pub fn combine(partials: []const [32]u8, public: *const PresignaturePublicData, msg: *const [32]u8, blame: ?*Blame) ?Signature {
+/// commitment (σ_j·μΓ = m·Δ̃_j + r·S̃_j), sums, normalizes s. Takes `DataToSign` only, as
+/// the crate does. Null on any mismatch, a non-canonical `data` (only a hand-written one
+/// can be) or σ_j, or a bad commitment point. When `blame` is given, bit j is set for
+/// every σ_j that fails its commitment (the crate reports no blame here).
+pub fn combine(partials: []const [32]u8, public: *const PresignaturePublicData, data: DataToSign, blame: ?*Blame) ?Signature {
     if (blame) |b| b.* = 0;
     if (partials.len == 0 or partials.len != public.commitments.len or partials.len > protocol.max_parties) return null;
+    const msg = &data.scalar;
     _ = protocol.scalar(msg) catch return null;
     const mu = rerandomizer(&public.gamma, msg);
     const g = protocol.point(&public.gamma) catch return null;
@@ -292,11 +372,14 @@ pub fn normalizeS(s: [32]u8) [32]u8 {
     return if (std.mem.order(u8, &neg, &s) == .lt) neg else s;
 }
 
-/// `Signature::verify` (`signing.rs:1645-1658`): x((m·G + r·pk)·s⁻¹) = r. The crate's
-/// types make `pk` and `r`, `s` non-zero and every scalar canonical; so does this.
-pub fn verify(pk: *const [33]u8, msg: *const [32]u8, sig: *const Signature) bool {
+/// `Signature::verify` (`signing.rs:1645-1658`): x((m·G + r·pk)·s⁻¹) = r, m the scalar of
+/// either kind of data to sign. The crate's types make `pk` and `r`, `s` non-zero and every
+/// scalar canonical; so does this.
+pub fn verify(pk: *const [33]u8, message: AnyDataToSign, sig: *const Signature) bool {
     const p = protocol.point(pk) catch return false;
     if (common.isIdentity(p)) return false;
+    const m = message.toScalar();
+    const msg = &m;
     _ = protocol.scalar(msg) catch return false;
     const s = protocol.scalar(&sig.s) catch return false;
     if (s.isZero()) return false;
@@ -330,7 +413,7 @@ pub const Signer = struct {
     /// Borrowed: must outlive the signer.
     sid: []const u8,
     stage: Stage,
-    /// The `DataToSign` scalar for full signing; null for presigning only.
+    /// The message scalar for full signing (`AnyDataToSign`); null for presigning only.
     message: ?[32]u8,
     /// Own Paillier secret key (from the aux info's p, q).
     dec: protocol.PaillierSecret,
@@ -373,7 +456,7 @@ pub const Signer = struct {
         key: *const protocol.CoreKeyShare,
         aux: *const protocol.AuxInfo,
         sid: []const u8,
-        message: ?*const [32]u8,
+        message: ?AnyDataToSign,
         random: std.Random,
         out: *Signer,
         out1a: *Round1a,
@@ -383,8 +466,9 @@ pub const Signer = struct {
     }
 
     /// Round 1 (`signing.rs:659-958`). `signers[k]` is the keygen index of signer k, `i`
-    /// this party's position in it; `message` is the `DataToSign` scalar for full signing
-    /// (null: presigning); `options.derivation_path` signs for a child key. Validates
+    /// this party's position in it; `message` is the data to sign for full signing, either
+    /// kind (`AnyDataToSign`: a prehashed scalar is safe here, the message is fixed before
+    /// the presignature exists — `signing.rs:1474-1479`; null: presigning); `options.derivation_path` signs for a child key. Validates
     /// `key` and `aux` (`CoreKeyShare.validate`, `AuxInfo.validate`, `N_{S_i} = p·q`) as
     /// the crate's `KeyShare` does. Writes the broadcast into `out1a` and ψ⁰, ψ¹ for each
     /// peer j into `out1b[j]`. On error `out` is invalid — its buffers are freed and its
@@ -396,7 +480,7 @@ pub const Signer = struct {
         key: *const protocol.CoreKeyShare,
         aux: *const protocol.AuxInfo,
         sid: []const u8,
-        message: ?*const [32]u8,
+        message: ?AnyDataToSign,
         options: SignOptions,
         random: std.Random,
         out: *Signer,
@@ -415,7 +499,7 @@ pub const Signer = struct {
         key: *const protocol.CoreKeyShare,
         aux: *const protocol.AuxInfo,
         sid: []const u8,
-        message: ?*const [32]u8,
+        message: ?AnyDataToSign,
         options: SignOptions,
         random: std.Random,
         out: *Signer,
@@ -433,7 +517,7 @@ pub const Signer = struct {
         }
         if (signers[i] != key.i) return error.InvalidInput;
         _ = encode.proofEnc(sid, 0, 0) catch return error.InvalidInput;
-        if (message) |m| _ = protocol.scalar(m) catch return error.InvalidInput;
+        if (message) |m| _ = protocol.scalar(&m.toScalar()) catch return error.InvalidInput;
         key.validate() catch return error.InvalidKeyShare;
         aux.validate() catch return error.InvalidAuxInfo;
         // SigningBuilder::set_derivation_path (signing.rs:518-540)
@@ -495,7 +579,7 @@ pub const Signer = struct {
             .t = t,
             .sid = sid,
             .stage = .round1,
-            .message = if (message) |m| m.* else null,
+            .message = if (message) |m| m.toScalar() else null,
             .dec = undefined,
             .keys = keys,
             .auxes = auxes,
@@ -883,8 +967,10 @@ pub const Signer = struct {
     pub fn round4(self: *Signer, out: *Round4) Error!void {
         if (self.stage != .presigned) return error.WrongStage;
         const m = self.message orelse return error.WrongStage;
-        // consumes (wipes) self.presig on every path
-        issuePartialSignature(&self.presig, &m, &self.sigma_i) catch return error.InternalError;
+        // A prehashed scalar is safe here: the message was fixed before the presignature
+        // existed (`signing.rs:1474-1479`, the crate's `DataToSign(message_to_sign)`).
+        // Consumes (wipes) self.presig on every path.
+        issuePartialSignature(&self.presig, .{ .scalar = m }, &self.sigma_i) catch return error.InternalError;
         out.sigma = self.sigma_i;
         self.stage = .signed;
     }
@@ -896,7 +982,7 @@ pub const Signer = struct {
         if (received.len != self.t) return error.InvalidInput;
         var sigmas: [protocol.max_parties][32]u8 = undefined;
         for (received, 0..) |m, j| sigmas[j] = if (j == self.i) self.sigma_i else m.sigma;
-        return combine(sigmas[0..self.t], public, &self.message.?, &self.blame) orelse error.SignatureInvalid;
+        return combine(sigmas[0..self.t], public, .{ .scalar = self.message.? }, &self.blame) orelse error.SignatureInvalid;
     }
 };
 

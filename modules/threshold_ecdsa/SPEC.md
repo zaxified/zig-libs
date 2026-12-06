@@ -679,6 +679,20 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
     presignature (δ·G = Σ Δ_j and the S check), then either `issuePartialSignature` +
     `combine` (presigning; the crate's rerandomisation μ = H(Γ, m)) or round 4 + `finishSign`
     (full signing). `verify` / `normalizeS` are standalone, as in the crate.
+  - *Data to sign* (`signing.rs:30-196`, cggmp24 0.7.0's "raw signing with a presignature is
+    prohibited on API level"). `DataToSign` is the only message `issuePartialSignature` and
+    `combine` take; it is built from the message bytes (`DataToSign.digest`: SHA-256, read
+    big-endian, reduced mod q) or from a SHA-256 state the caller fed (`fromDigest`;
+    `fromDifferentDigest` for another 32-byte hash, the crate's `from_different_digest`).
+    `PrehashedDataToSign.fromScalar` (canonical scalar, `error.InvalidScalar` otherwise) wraps
+    an externally computed hash and is accepted only where the crate accepts `&dyn
+    AnyDataToSign`: the message of full signing (`Signer.init`'s `?AnyDataToSign`; the message
+    is fixed before the presignature exists, so the eprint 2021/1330 §1.1.2 forgery — choose a
+    hash after seeing the presignature — does not apply) and `verify`. Zig has no private
+    fields: `DataToSign.scalar` written by hand is the crate's `insecure_assume_preimage_known`
+    and voids the guarantee (documented on the type). KATs: `data_to_sign_test.zig` against
+    `testdata/data_to_sign.json` from the oracle's `data-to-sign` mode (`digest` and streaming
+    `from_digest` of six messages, 0–1000 bytes); a ≥ q digest is reduced.
   - *Reliable broadcast* is always enforced (the crate's default); its opt-out is not
     implemented. Paillier decryption is `L(c^φ mod N²)·φ⁻¹ mod N` with the exact division by
     N done as a multiplication by N⁻¹ mod 2^8192, centred like fast-paillier's `decrypt`.

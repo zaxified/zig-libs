@@ -1876,6 +1876,7 @@ fn main() {
         Some("primes") if args.len() == 3 => cmd_primes(&PathBuf::from(&args[2])),
         Some("fixtures") if args.len() == 4 => cmd_fixtures(&PathBuf::from(&args[2]), &PathBuf::from(&args[3])),
         Some("reverse") if args.len() == 3 => cmd_reverse(&PathBuf::from(&args[2])),
+        Some("data-to-sign") if args.len() == 3 => data_to_sign::cmd_data_to_sign(&PathBuf::from(&args[2])),
         _ => {
             eprintln!("usage: cggmp24-oracle primes <out.json> | fixtures <primes.json> <out_dir> | reverse <zig_run_dir>");
             eprintln!("(the hd-wallet modes need the `--features hd` build, see README.md)");
@@ -1889,6 +1890,7 @@ fn main() {
 // binary runs only the hd modes; the P0/P3 modes above stay in the default build.
 #[cfg(feature = "hd")]
 mod hd;
+mod data_to_sign;
 
 #[cfg(feature = "hd")]
 fn main() {

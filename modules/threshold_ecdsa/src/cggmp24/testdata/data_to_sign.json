@@ -1,0 +1,52 @@
+{
+  "cases": [
+    {
+      "message_hex": "",
+      "name": "empty",
+      "scalar": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "message_hex": "616263",
+      "name": "abc",
+      "scalar": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    },
+    {
+      "message_hex": "7a69672d6c696273207468726573686f6c645f6563647361202f206367676d70323420696e7465726f70207631",
+      "name": "interop message",
+      "scalar": "cf3360a8497f71c19b1529f5f065bc55875cf865a6ccccea1d3eadd26290ce7e",
+      "sha256": "cf3360a8497f71c19b1529f5f065bc55875cf865a6ccccea1d3eadd26290ce7e"
+    },
+    {
+      "message_hex": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "name": "64 zero bytes",
+      "scalar": "f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b",
+      "sha256": "f5a5fd42d16a20302798ef6ed309979b43003d2320d9f0e8ea9831a92759fb4b"
+    },
+    {
+      "message_hex": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "name": "200 bytes 0xff",
+      "scalar": "d0f9b20e11b4dee02da0e8da52ebeda2c6f00792f241238819f2b280ad10ba33",
+      "sha256": "d0f9b20e11b4dee02da0e8da52ebeda2c6f00792f241238819f2b280ad10ba33"
+    },
+    {
+      "message_hex": "00070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e353c434a51585f666d747b828990979ea5acb3bac1c8cfd6dde4ebf2f900070e151c232a31383f464d545b626970777e858c939aa1a8afb6bdc4cbd2d9e0e7eef5fc030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bcc3cad1d8dfe6edf4fb020910171e252c333a41484f565d646b727980878e959ca3aab1b8bfc6cdd4dbe2e9f0f7fe050c131a21282f363d444b525960676e757c838a91989fa6adb4bbc2c9d0d7dee5ecf3fa01080f161d242b323940474e555c636a71787f868d949ba2a9b0b7bec5ccd3dae1e8eff6fd040b121920272e353c434a51",
+      "name": "1000 bytes i*7 mod 256",
+      "scalar": "89f4ff56a25dd1db06a4ce6033603775d705fb96f30f8693733fef602a1ca532",
+      "sha256": "89f4ff56a25dd1db06a4ce6033603775d705fb96f30f8693733fef602a1ca532"
+    }
+  ],
+  "crate": "cggmp24 0.7.0 (cggmp24-keygen 0.7.0, paillier-zk 0.7.0, fast-paillier 0.4.0, generic-ec 0.5.2, generic-ec-zkp 0.5.0, udigest 0.2.4, rand_hash 0.1.1, key-share 0.7.1, round-based 0.4.3), default features + suite-secp256k1, backend-num-bigint",
+  "from_digest_chunks_checked": [
+    1,
+    7,
+    64
+  ],
+  "generator": "modules/threshold_ecdsa/tools/cggmp24 (cggmp24-oracle)",
+  "integer_hex": "signed big-endian hex of the magnitude, '-' prefix if negative, zero = \"00\"",
+  "point_hex": "SEC1 compressed (33 bytes)",
+  "scalar_hex": "32-byte big-endian",
+  "serde": "fields named *_serde are serde_json of the crate's own types (Integer = {radix:16,value:hex}, Point = uncompressed SEC1)",
+  "what": "DataToSign::digest / from_digest (SHA-256 of the message, big-endian, reduced mod q)"
+}

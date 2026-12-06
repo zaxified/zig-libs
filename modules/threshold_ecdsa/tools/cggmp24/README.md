@@ -406,6 +406,27 @@ The Zig run uses the crate's aux info (`protocols.json`). It writes `zig_hd_keyg
 
 The result is `hd_reverse_report.json` and the line `hd-reverse: OK`.
 
+## DataToSign (`data-to-sign`, default build)
+
+cggmp24 0.7.0 refuses to sign raw or prehashed data with a presignature (`signing.rs:30-196`):
+`issue_partial_signature` takes a `DataToSign`, built from the message by `DataToSign::digest`
+(SHA-256, read big-endian, reduced mod q) or from a digest state (`from_digest`). The
+`data-to-sign` mode writes `src/cggmp24/testdata/data_to_sign.json` (committed): six messages
+of 0 to 1000 bytes with their SHA-256 and the crate's scalar. The mode also asserts that
+`from_digest` over chunks of 1, 7 and 64 bytes equals `digest`.
+
+```sh
+# from modules/threshold_ecdsa/tools/cggmp24, default build
+hw run --slots 1 --name dts --timeout 600 -- ./target/release/cggmp24-oracle data-to-sign ../../src/cggmp24/testdata/data_to_sign.json
+```
+
+`src/cggmp24/data_to_sign_test.zig` checks `DataToSign.digest`, the streaming `fromDigest`
+and `AnyDataToSign` against every case. Two runs are byte-identical:
+
+```
+ccaa08cd590aeb072b0c12ea0ccfa10c2712161045a35c1e5ebf7601b292aa4a  ../../src/cggmp24/testdata/data_to_sign.json
+```
+
 ## What the spec leaves abstract and how the crate instantiates it
 
 Paths are relative to `vendor/`. `H` is SHA-256 everywhere for suite::Secp256k1

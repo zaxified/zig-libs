@@ -183,7 +183,10 @@ accepts Zig's runs, key shares and signatures). HD wallets work as in the crate'
 `hd-wallet` feature, chosen at run time: `keygen.KeygenOptions.hd_wallet = .on` adds a
 jointly generated chain code to the key share, and `signing.SignOptions.derivation_path`
 signs for the BIP-32 non-hardened child key at that path (`CoreKeyShare.deriveChildPublicKey`
-gives the key to verify under; `cggmp24.hd` the derivation). The API is unreleased; see
+gives the key to verify under; `cggmp24.hd` the derivation). As in cggmp24 0.7.0, a
+presignature signs only a `signing.DataToSign` (`DataToSign.digest(message)`: the library
+hashes the message itself), never a raw or externally computed hash; full signing also
+takes a `PrehashedDataToSign` (`signing.AnyDataToSign`). The API is unreleased; see
 `SPEC.md` "cggmp24 layer".
 
 ## Not provided

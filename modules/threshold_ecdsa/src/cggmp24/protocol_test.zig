@@ -32,6 +32,9 @@ const Value = std.json.Value;
 
 pub const json_bytes = @embedFile("testdata/protocols.json");
 
+/// The oracle's `MESSAGE`: every presign/sign transcript signs `DataToSign::digest` of it.
+pub const fixture_message = "zig-libs threshold_ecdsa / cggmp24 interop v1";
+
 pub const Data = struct {
     parsed: std.json.Parsed(Value),
 
@@ -533,6 +536,9 @@ pub fn signingViewIn(key_root: Value, aux_root: Value, tr: Value, me: u16, optio
     var signers: [t]u16 = undefined;
     for (tv.get(tr, &.{"signers"}).array.items, &signers) |s, *o| o.* = @intCast(s.integer);
     const msg = hex32(tv.str(tr, &.{"data_to_sign"}));
+    // the crate's DataToSign::digest of the message, byte for byte
+    const data = signing.DataToSign.digest(fixture_message);
+    try testing.expectEqualSlices(u8, &msg, &data.scalar);
     const full = tr.object.get("round4") != null;
 
     var r1a: [t]signing.Round1a = undefined;
@@ -591,7 +597,7 @@ pub fn signingViewIn(key_root: Value, aux_root: Value, tr: Value, me: u16, optio
     const my1b = try alloc.alloc(signing.Round1b, t);
     defer alloc.free(my1b);
     var my1b_p: [t]*signing.Round1b = .{ &my1b[0], &my1b[1] };
-    try signing.Signer.initWith(alloc, me, &signers, &key, &aux, sid, if (full) &msg else null, options, prng.random(), &signer, &my1a, &my1b_p);
+    try signing.Signer.initWith(alloc, me, &signers, &key, &aux, sid, if (full) signing.AnyDataToSign{ .data = data } else null, options, prng.random(), &signer, &my1a, &my1b_p);
     defer signer.deinit();
     // the crate signer's state after round 1: its own round-1a message, k_i and γ_i
     // recovered by decrypting its own K_i, G_i
@@ -651,25 +657,24 @@ pub fn signingViewIn(key_root: Value, aux_root: Value, tr: Value, me: u16, optio
         }
         try testing.expectEqualSlices(u8, &hex32(tv.get(tr, &.{"mu"}).array.items[me].string), &signing.rerandomizer(&public.gamma, &msg));
         var sigma: [32]u8 = undefined;
-        try signing.issuePartialSignature(&presig, &msg, &sigma);
+        try signing.issuePartialSignature(&presig, data, &sigma);
         // consumed: wiped, and a second issue is refused (review F1)
         try testing.expect(presig.used and std.mem.allEqual(u8, &presig.tilde_k, 0) and std.mem.allEqual(u8, &presig.tilde_chi, 0));
         var again: [32]u8 = undefined;
-        try testing.expectError(error.PresignatureUsed, signing.issuePartialSignature(&presig, &msg, &again));
+        try testing.expectError(error.PresignatureUsed, signing.issuePartialSignature(&presig, data, &again));
         var partials: [t][32]u8 = undefined;
         for (tv.get(tr, &.{"partial_signatures"}).array.items, &partials) |p, *o| o.* = hex32(p.string);
         try testing.expectEqualSlices(u8, &partials[me], &sigma);
         var blame: protocol.Blame = undefined;
-        const sig = signing.combine(&partials, &public, &msg, &blame) orelse return error.TestUnexpectedResult;
+        const sig = signing.combine(&partials, &public, data, &blame) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(protocol.Blame, 0), blame);
         try testing.expectEqualSlices(u8, &sig_want.r, &sig.r);
         try testing.expectEqualSlices(u8, &sig_want.s, &sig.s);
         partials[1 - me] = tv.scalarPlusOne(&partials[1 - me]);
-        try testing.expect(signing.combine(&partials, &public, &msg, &blame) == null);
+        try testing.expect(signing.combine(&partials, &public, data, &blame) == null);
         try testing.expectEqual(protocol.bit(1 - me), blame);
-        // a non-canonical message is refused (review F3)
-        const q_msg = params.q_be;
-        try testing.expect(signing.combine(&partials, &public, &q_msg, null) == null);
+        // a non-canonical message (only a hand-written DataToSign can be one) is refused (review F3)
+        try testing.expect(signing.combine(&partials, &public, .{ .scalar = params.q_be }, null) == null);
     }
     if (full) {
         var r4: [t]signing.Round4 = undefined;
@@ -690,13 +695,13 @@ pub fn signingViewIn(key_root: Value, aux_root: Value, tr: Value, me: u16, optio
         const child = try key.deriveChildPublicKey(path);
         try testing.expectEqualSlices(u8, &hex33(tv.str(tr, &.{ "derivation", "child_public_key" })), &child.public_key);
         try testing.expectEqualSlices(u8, &child.public_key, &signer.pk);
-        try testing.expect(!signing.verify(&key.shared_public_key, &msg, &sig_want));
+        try testing.expect(!signing.verify(&key.shared_public_key, .{ .data = data }, &sig_want));
         verify_pk = child.public_key;
     }
-    try testing.expect(signing.verify(&verify_pk, &msg, &sig_want));
+    try testing.expect(signing.verify(&verify_pk, .{ .data = data }, &sig_want));
     var bad = sig_want;
     bad.s = tv.scalarPlusOne(&bad.s);
-    try testing.expect(!signing.verify(&verify_pk, &msg, &bad));
+    try testing.expect(!signing.verify(&verify_pk, .{ .data = data }, &bad));
 }
 
 test "cggmp24 presign: both signers' views of the crate transcript (proofs, δ/S/Δ, presignature data, partial signatures, signature)" {
@@ -851,7 +856,8 @@ test "cggmp24 verify: identity key, r = 0, non-canonical scalars are refused (re
     };
     const forged: signing.Signature = .{ .r = protocol.xScalar(common.mulPublic(Secp.basePoint, &msg)), .s = one };
     const identity: [33]u8 = @splat(0);
-    try testing.expect(!signing.verify(&identity, &msg, &forged));
+    const m: signing.AnyDataToSign = .{ .prehashed = try signing.PrehashedDataToSign.fromScalar(&msg) };
+    try testing.expect(!signing.verify(&identity, m, &forged));
 
     // an honest signature over a key k·G: accepted; then r = 0, s = 0, m = q refused
     var k: [32]u8 = @splat(0);
@@ -868,10 +874,12 @@ test "cggmp24 verify: identity key, r = 0, non-canonical scalars are refused (re
     // s = n⁻¹·(m + r·k)
     const sv = fq(&nonce).invert().mul(fq(&msg).add(fq(&r).mul(fq(&k)))).toBytes(.big);
     const good: signing.Signature = .{ .r = r, .s = sv };
-    try testing.expect(signing.verify(&pk, &msg, &good));
-    try testing.expect(!signing.verify(&pk, &msg, &.{ .r = @splat(0), .s = sv }));
-    try testing.expect(!signing.verify(&pk, &msg, &.{ .r = r, .s = @splat(0) }));
-    try testing.expect(!signing.verify(&pk, &params.q_be, &good));
+    try testing.expect(signing.verify(&pk, m, &good));
+    try testing.expect(!signing.verify(&pk, m, &.{ .r = @splat(0), .s = sv }));
+    try testing.expect(!signing.verify(&pk, m, &.{ .r = r, .s = @splat(0) }));
+    // m = q: PrehashedDataToSign refuses it; a hand-written one is refused by verify
+    try testing.expectError(error.InvalidScalar, signing.PrehashedDataToSign.fromScalar(&params.q_be));
+    try testing.expect(!signing.verify(&pk, .{ .prehashed = .{ .scalar = params.q_be } }, &good));
     // a non-canonical r (≥ q)
-    try testing.expect(!signing.verify(&pk, &msg, &.{ .r = params.q_be, .s = sv }));
+    try testing.expect(!signing.verify(&pk, m, &.{ .r = params.q_be, .s = sv }));
 }

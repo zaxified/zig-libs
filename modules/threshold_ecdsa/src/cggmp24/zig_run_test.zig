@@ -474,7 +474,7 @@ fn runKeygen(alloc: std.mem.Allocator, eid: []const u8, mode: keygen.HdWallet, r
 fn runSigning(
     alloc: std.mem.Allocator,
     signers: *const [threshold]u16,
-    data: *const [32]u8,
+    data: signing.DataToSign,
     full: bool,
     eid: []const u8,
     options: signing.SignOptions,
@@ -498,7 +498,7 @@ fn runSigning(
         var outs: [t]*signing.Round1b = undefined;
         for (&outs, 0..) |*o, m| o.* = &r1b[k * t + m];
         const s = signers[k];
-        try signing.Signer.initWith(alloc, @intCast(k), signers, &out.shares[s], &out.aux[s], eid, if (full) data else null, options, rnd, &sg[k], &r1a[k], &outs);
+        try signing.Signer.initWith(alloc, @intCast(k), signers, &out.shares[s], &out.aux[s], eid, if (full) signing.AnyDataToSign{ .data = data } else null, options, rnd, &sg[k], &r1a[k], &outs);
         inited += 1;
         const m = &r1a[k];
         const j = try file.msg(k, null);
@@ -619,9 +619,9 @@ fn runSigning(
     if (options.derivation_path) |p| {
         derived = try hd.deriveShift(&out.shares[0].extendedPublicKey().?, p);
         try testing.expectEqualSlices(u8, &derived.?.child.public_key, &sg[0].pk);
-        try testing.expect(signing.verify(&derived.?.child.public_key, data, &sig));
-        try testing.expect(!signing.verify(&out.shares[0].shared_public_key, data, &sig));
-    } else try testing.expect(signing.verify(&out.shares[0].shared_public_key, data, &sig));
+        try testing.expect(signing.verify(&derived.?.child.public_key, .{ .data = data }, &sig));
+        try testing.expect(!signing.verify(&out.shares[0].shared_public_key, .{ .data = data }, &sig));
+    } else try testing.expect(signing.verify(&out.shares[0].shared_public_key, .{ .data = data }, &sig));
 
     try file.closeTranscript();
     const j = file.j();
@@ -642,7 +642,7 @@ fn runSigning(
         try j.w.print("{d}", .{s});
     }
     try j.raw("],\"data_to_sign_scalar\":");
-    try j.hexStr(data);
+    try j.hexStr(&data.scalar);
     try j.raw(",\"presignature_public_data_serde\":{\"Gamma\":");
     try j.point(&public[0].gamma);
     try j.raw(",\"commitments\":[");
@@ -692,13 +692,8 @@ test "cggmp24 zig-only run: aux info, keygen, presign, sign (crate serde transcr
     defer out.deinit();
 
     // DataToSign::digest(MESSAGE): SHA-256 reduced mod q — the oracle's value
-    var data: [32]u8 = undefined;
-    {
-        var wide: [64]u8 = @splat(0);
-        Sha256.hash(message, wide[32..], .{});
-        data = Secp256k1.scalar.reduce64(wide, .big);
-        try testing.expectEqualSlices(u8, &pt.hex32(tv.str(root, &.{ "sign", "data_to_sign" })), &data);
-    }
+    const data = signing.DataToSign.digest(message);
+    try testing.expectEqualSlices(u8, &pt.hex32(tv.str(root, &.{ "sign", "data_to_sign" })), &data.scalar);
 
     {
         var f = try Run.init(alloc, "aux info generation, n = 3 (Zig parties)", eid_aux);
@@ -715,13 +710,13 @@ test "cggmp24 zig-only run: aux info, keygen, presign, sign (crate serde transcr
     {
         var f = try Run.init(alloc, "presigning with signers [0, 2], partial signatures, combine (Zig parties)", eid_presign);
         defer f.deinit();
-        _ = try runSigning(alloc, &presign_signers, &data, false, eid_presign, .{}, rnd, &out, &f);
+        _ = try runSigning(alloc, &presign_signers, data, false, eid_presign, .{}, rnd, &out, &f);
         try writeOut(dir, "zig_presign.json", try f.finish());
     }
     {
         var f = try Run.init(alloc, "full 4-round signing with signers [1, 2] (Zig parties)", eid_sign);
         defer f.deinit();
-        _ = try runSigning(alloc, &sign_signers, &data, true, eid_sign, .{}, rnd, &out, &f);
+        _ = try runSigning(alloc, &sign_signers, data, true, eid_sign, .{}, rnd, &out, &f);
         try writeOut(dir, "zig_sign.json", try f.finish());
     }
 }
@@ -758,12 +753,7 @@ test "cggmp24 zig-only hd run: keygen with chain code (and feature-on hd off), p
         try pt.auxInfo(alloc, root, i, &out.aux[i]);
         out.aux_done += 1;
     }
-    var data: [32]u8 = undefined;
-    {
-        var wide: [64]u8 = @splat(0);
-        Sha256.hash(message, wide[32..], .{});
-        data = Secp256k1.scalar.reduce64(wide, .big);
-    }
+    const data = signing.DataToSign.digest(message);
 
     {
         // HdWallet.off_with_field: a separate key set, only for the transcript
@@ -785,13 +775,13 @@ test "cggmp24 zig-only hd run: keygen with chain code (and feature-on hd off), p
     {
         var f = try Run.init(alloc, "hd presigning with signers [0, 2], path [7], partial signatures, combine (Zig parties)", eid_hd_presign);
         defer f.deinit();
-        _ = try runSigning(alloc, &presign_signers, &data, false, eid_hd_presign, .{ .derivation_path = &hd_path_presign }, rnd, &out, &f);
+        _ = try runSigning(alloc, &presign_signers, data, false, eid_hd_presign, .{ .derivation_path = &hd_path_presign }, rnd, &out, &f);
         try writeOut(dir, "zig_hd_presign.json", try f.finish());
     }
     {
         var f = try Run.init(alloc, "hd full signing with signers [1, 2], path [1, 999, 2^31-1] (Zig parties)", eid_hd_sign);
         defer f.deinit();
-        _ = try runSigning(alloc, &sign_signers, &data, true, eid_hd_sign, .{ .derivation_path = &hd_path_sign }, rnd, &out, &f);
+        _ = try runSigning(alloc, &sign_signers, data, true, eid_hd_sign, .{ .derivation_path = &hd_path_sign }, rnd, &out, &f);
         try writeOut(dir, "zig_hd_sign.json", try f.finish());
     }
 }
