@@ -603,7 +603,10 @@ It writes `shapes_reverse_report.json` and prints `reverse-shapes: OK`.
 ### Hashes (one run)
 
 Determinism: each of these files depends only on seeds and on `primes.json`, as the P0 files
-do. A second byte-identical run was **not** repeated for A5.
+do. A second byte-identical run was **not** repeated for these crate files. The Zig side was
+repeated: the 12 `zig_<label>_*.json` files of the zig-only shapes run were byte-identical in
+two runs, before and after the DataToSign API change (2026-12-06). `shapes_reverse_report.json`
+was also identical across the two runs.
 
 ```
 72461b551d67cf663a9f181604404edeff6c2bd2afb743dd1493a7c1955b4132  primes.json
