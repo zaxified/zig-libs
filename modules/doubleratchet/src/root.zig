@@ -12,7 +12,11 @@
 //! a transactional fail-closed `decrypt`, and a versioned state codec
 //! (`toBytes`/`fromBytes`). `ratchet.zig`'s own doc comment has the
 //! instantiation (HKDF-SHA256 `KDF_RK`, HMAC-SHA256 `KDF_CK`,
-//! ChaCha20-Poly1305).
+//! ChaCha20-Poly1305). `State` is `Session(default_suite)`: the engine is
+//! generic over a comptime `Suite` (KDF `info`, AEAD or AES-256-CBC +
+//! HMAC-SHA256 protection, associated-data length, Signal's skipped-key store
+//! or vodozemac's bounded receiver chains), so the Olm and OMEMO profile
+//! modules reuse it instead of copying it.
 //!
 //! Consumer: an end-to-end-encrypted messaging application — after the key
 //! agreement, seed a `State` (`initAlice`/`initBob`), then `encrypt`/`decrypt`
@@ -36,14 +40,21 @@ pub const meta = .{
     .model_after = "Signal Double Ratchet (signal.org/docs/specifications/doubleratchet); std.crypto.dh.X25519 supplies the DH ratchet, std.crypto.kdf.hkdf.HkdfSha256 supplies KDF_RK, std.crypto.auth.hmac.sha2.HmacSha256 supplies KDF_CK, the chachapoly sibling (byte-exact to std.crypto.aead.chacha_poly.ChaCha20Poly1305) supplies the ratchet AEAD",
     // chachapoly: the ratchet AEAD (byte-exact to std; one audited
     // ChaCha20-Poly1305 across the repo). entropy: the seed behind every
-    // ratchet DH key this module mints. Everything else is std.
-    .deps = .{ "chachapoly", "entropy" },
+    // ratchet DH key this module mints. aescbc: the AES-256-CBC + PKCS#7 of
+    // the CBC-HMAC protection (Olm / OMEMO suites). Everything else is std.
+    .deps = .{ "chachapoly", "entropy", "aescbc" },
 };
 
 pub const ratchet = @import("ratchet.zig");
 
 // Flat re-exports of the Double Ratchet surface.
 pub const State = ratchet.State;
+pub const Session = ratchet.Session;
+pub const Suite = ratchet.Suite;
+pub const Protection = ratchet.Protection;
+pub const Receive = ratchet.Receive;
+pub const MacInputFn = ratchet.MacInputFn;
+pub const default_suite = ratchet.default_suite;
 pub const Header = ratchet.Header;
 pub const Message = ratchet.Message;
 pub const AgreementError = ratchet.AgreementError;
@@ -59,12 +70,14 @@ test {
     _ = @import("end_to_end_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("stackprobe_test.zig");
+    _ = @import("suite_test.zig");
 }
 
-test "meta.deps is exactly {chachapoly, entropy} (the ratchet AEAD + the fail-closed key draw)" {
-    try std.testing.expectEqual(@as(usize, 2), meta.deps.len);
+test "meta.deps is exactly {chachapoly, entropy, aescbc} (the default AEAD, the fail-closed key draw, the CBC protection)" {
+    try std.testing.expectEqual(@as(usize, 3), meta.deps.len);
     try std.testing.expectEqualStrings("chachapoly", meta.deps[0]);
     try std.testing.expectEqualStrings("entropy", meta.deps[1]);
+    try std.testing.expectEqualStrings("aescbc", meta.deps[2]);
 }
 
 test "meta.role is .util (no owned transport/socket, unlike a .client/.server module)" {

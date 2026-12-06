@@ -52,6 +52,16 @@
 //!   associated data = `AD ‖ serialize(header)` (spec §3.4), binding the
 //!   ciphertext to the sender's ratchet key + message counters.
 //!
+//! ## Suites
+//!
+//! Everything above describes `default_suite`. The engine itself is
+//! `Session(suite)`; a `Suite` changes the `KDF_RK` `info`, the protection
+//! (ChaCha20-Poly1305, or AES-256-CBC + truncated HMAC-SHA256 as Olm and OMEMO
+//! use it), the associated-data length and the receive model (Signal's
+//! skipped-key store, or vodozemac's bounded receiver chains). `State` is
+//! `Session(default_suite)` and is byte-identical to the module before suites.
+//! Wire framing is never the engine's: a profile supplies `Suite.mac_input`.
+//!
 //! ## Out of scope (deferred — see README.md / SPEC.md)
 //!
 //! - **Header encryption (HE, spec §4)** — headers here are sent in the
@@ -69,12 +79,14 @@
 
 const std = @import("std");
 const chachapoly = @import("chachapoly");
+const aescbc = @import("aescbc");
 const entropy = @import("entropy");
 const burn = @import("burn.zig");
 
 const X25519 = std.crypto.dh.X25519;
 const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+const Aes256 = std.crypto.core.aes.Aes256;
 /// The ratchet AEAD — the SIMD `chachapoly` sibling, byte-exact to
 /// `StdChaCha20Poly1305` below. A Double Ratchet message is one AEAD call over
 /// a chat-sized payload, so this is uniformity with the rest of the repo far
@@ -176,14 +188,18 @@ pub const Header = struct {
 };
 
 /// What `encrypt` produces / `decrypt` consumes: a cleartext `header` plus
-/// the AEAD `ciphertext` (raw ciphertext followed by the 16-byte Poly1305
-/// tag). `ciphertext` is heap-owned by the caller (`deinit`).
+/// the `ciphertext`. AEAD suites (the default): raw ciphertext followed by the
+/// 16-byte Poly1305 tag, `mac` empty. CBC-HMAC suites: the padded AES-CBC
+/// ciphertext, with the truncated HMAC in `mac` (the profile frames both).
+/// `ciphertext` and `mac` are heap-owned by the caller (`deinit`).
 pub const Message = struct {
     header: Header,
     ciphertext: []u8,
+    mac: []const u8 = &.{},
 
     pub fn deinit(m: Message, allocator: std.mem.Allocator) void {
         allocator.free(m.ciphertext);
+        if (m.mac.len != 0) allocator.free(m.mac);
     }
 };
 
@@ -202,7 +218,7 @@ const SkippedEntry = struct {
     mk: [message_key_length]u8,
 };
 
-// ── State ───────────────────────────────────────────────────────────────
+// ── errors ──────────────────────────────────────────────────────────────
 
 pub const AgreementError = error{
     /// An `X25519.scalarmult` in the DH ratchet landed on the identity
@@ -221,434 +237,1056 @@ pub const EncryptError = error{
 } || std.mem.Allocator.Error;
 
 pub const DecryptError = error{
-    /// The header asks us to skip more than `max_skip` keys in one chain,
-    /// or would grow the skipped-key store past `max_skip_store`. Rejected
-    /// before any derivation/allocation (DoS guard).
+    /// The header asks us to skip more than the suite's limit: `max_skip` in
+    /// one chain or `max_skip_store` in the store (`.spec` receive model), or
+    /// a message index more than `max_gap` ahead of the chain (`.chains`).
+    /// Rejected before any derivation/allocation (DoS guard).
     TooManySkippedMessages,
-    /// AEAD authentication failed (tampered ciphertext / wrong associated
-    /// data / truncated ciphertext). Fail-closed; no state is mutated.
+    /// Authentication failed (tampered ciphertext / wrong associated data /
+    /// truncated ciphertext or MAC / malformed padding behind a valid MAC).
+    /// Fail-closed; no state is mutated.
     MessageAuthenticationFailed,
     /// The message names a position whose key is no longer derivable (a
     /// replayed/duplicate message whose one-time key was already consumed,
-    /// or a message that arrived before its chain could be established).
+    /// a key evicted from a bounded store, or a message that arrived before
+    /// its chain could be established).
     MessageKeyNotAvailable,
 } || AgreementError || std.mem.Allocator.Error;
 
-/// A live Double Ratchet session (one party's view). Owns a heap-backed
-/// skipped-key store — **the caller MUST call `deinit` exactly once**,
-/// which frees that store AND `secureZero`s every secret the state holds
-/// (root key, both chain keys, the local DH secret key, and every stored
-/// message key).
-pub const State = struct {
-    /// `DHs` — our current ratchet keypair.
-    dhs: X25519.KeyPair,
-    /// `DHr` — the remote party's current ratchet public key (`null` for
-    /// Bob until his first `decrypt`).
-    dhr: ?[key_length]u8,
-    /// `RK` — root key.
-    rk: [root_key_length]u8,
-    /// `CKs` — sending chain key (`null` until a sending chain exists).
-    cks: ?[chain_key_length]u8,
-    /// `CKr` — receiving chain key (`null` until a receiving chain exists).
-    ckr: ?[chain_key_length]u8,
-    /// `Ns`/`Nr` — message numbers in the current sending/receiving chain.
-    ns: u32,
-    nr: u32,
-    /// `PN` — length of the previous sending chain (for the receiver's
-    /// skip-before-ratchet bookkeeping).
-    pn: u32,
-    /// `AD` from X3DH — mixed into every message's AEAD associated data.
-    ad: [associated_data_length]u8,
-    /// `MKSKIPPED` — out-of-order message keys awaiting their message.
-    mkskipped: std.AutoHashMapUnmanaged(SkippedKey, [message_key_length]u8),
+// ── the suite ───────────────────────────────────────────────────────────
 
-    /// Alice's side (spec `RatchetInitAlice`): she already knows Bob's
-    /// initial ratchet public key (his signed prekey's public half from
-    /// the X3DH bundle), so she immediately performs the first DH + root
-    /// KDF and can send right away. `sk`/`ad` come from the key agreement (e.g. `x3dh.initiate`).
-    ///
-    /// `sk` by pointer, the state through `out` (written only on success);
-    /// stack burned before return.
-    pub fn initAlice(
-        sk: *const [shared_secret_length]u8,
-        ad: [associated_data_length]u8,
-        bob_ratchet_pub: [key_length]u8,
-        io: std.Io,
-        out: *State,
-    ) AgreementError!void {
-        return burn.run(burn.ratchet_burn, AgreementError!void, initAliceBody, .{ sk, ad, bob_ratchet_pub, io, out });
+/// A profile's serializer of the authenticated bytes: from the header and the
+/// ciphertext it returns the heap-owned (`allocator`) byte string that the
+/// MAC covers after the associated data. Olm: the whole wire message without
+/// its MAC (`0x03 ‖ fields`); OMEMO: the serialized `OMEMOMessage`. The engine
+/// never frames wire messages itself. Only used by `.aes256cbc_hmac_sha256`.
+/// The bytes are public; the engine frees them with `allocator.free`.
+pub const MacInputFn = *const fn (
+    allocator: std.mem.Allocator,
+    header: Header,
+    ciphertext: []const u8,
+) std.mem.Allocator.Error![]u8;
+
+/// How a message key `MK` becomes a protected message.
+pub const Protection = union(enum) {
+    /// This module's default: `key ‖ nonce` = HKDF-Expand(PRK = MK, `info`),
+    /// ChaCha20-Poly1305 over `AD ‖ Header.toBytes()` as associated data; the
+    /// 16-byte tag trails the ciphertext, `Message.mac` stays empty.
+    chacha20poly1305: struct { info: []const u8 },
+    /// Olm / OMEMO: `enc_key(32) ‖ auth_key(32) ‖ iv(16)` = HKDF-SHA256(salt =
+    /// 32 zero bytes, ikm = MK, `info`, 80 bytes); ciphertext = AES-256-CBC
+    /// with PKCS#7 padding; `mac` = HMAC-SHA256(auth_key, AD ‖
+    /// `suite.mac_input(header, ciphertext)`) cut to `mac_length` bytes. The
+    /// MAC is verified in constant time BEFORE anything is decrypted or
+    /// unpadded (no padding oracle).
+    aes256cbc_hmac_sha256: struct { info: []const u8, mac_length: usize },
+};
+
+/// What `decrypt` does with a message from a chain it has not (or no longer)
+/// got in order.
+pub const Receive = union(enum) {
+    /// Signal's model (spec §2.6/§3.5): `pn` on the wire; on a new remote
+    /// ratchet key the tail of the old receiving chain (up to `pn`) is
+    /// skipped into one store of at most `max_skip_store` keys, at most
+    /// `max_skip` per call; a full store REFUSES, it never evicts.
+    spec: struct { max_skip: u32, max_skip_store: usize },
+    /// vodozemac's Olm model: no `pn`; the old receiving chain is KEPT (the
+    /// oldest of `max_chains` is evicted), each chain keeps at most
+    /// `max_keys_per_chain` skipped keys (the oldest is dropped), and a
+    /// header more than `max_gap` ahead of its chain is rejected before any
+    /// derivation.
+    chains: struct { max_chains: usize, max_keys_per_chain: usize, max_gap: u32 },
+};
+
+/// Everything a profile chooses. `name` is the suite's identity: it is part
+/// of every non-default state encoding (its SHA-256 prefix), so a state
+/// cannot be loaded into a different suite — give every parameter set its
+/// own name and never reuse one for different parameters.
+pub const Suite = struct {
+    name: []const u8,
+    /// HKDF `info` of `KDF_RK`. `KDF_RK` = HKDF-SHA256(salt = RK, ikm = DH),
+    /// 64 bytes = `RK' ‖ CK`; `KDF_CK` = HMAC(CK, 0x01) → MK, HMAC(CK, 0x02)
+    /// → CK' — in all three instantiations (default, Olm, OMEMO).
+    kdf_rk_info: []const u8,
+    protection: Protection,
+    /// Length of the associated data `AD` the key agreement hands over.
+    ad_length: usize,
+    receive: Receive,
+    /// Required by `.aes256cbc_hmac_sha256`, ignored otherwise.
+    mac_input: ?MacInputFn = null,
+};
+
+/// This module's own instantiation — the behaviour before `Suite` existed,
+/// byte for byte (KATs, interop vectors, the version-1 state encoding).
+pub const default_suite: Suite = .{
+    .name = "zig-libs/doubleratchet/default/v1",
+    .kdf_rk_info = kdf_rk_info,
+    .protection = .{ .chacha20poly1305 = .{ .info = aead_info } },
+    .ad_length = associated_data_length,
+    .receive = .{ .spec = .{ .max_skip = max_skip, .max_skip_store = max_skip_store } },
+};
+
+fn suiteTag(comptime name: []const u8) [8]u8 {
+    @setEvalBranchQuota(100_000);
+    var h: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(name, &h, .{});
+    return h[0..8].*;
+}
+
+fn checkSuite(comptime suite: Suite) void {
+    if (suite.name.len == 0) @compileError("doubleratchet: Suite.name must not be empty");
+    if (suite.kdf_rk_info.len == 0) @compileError("doubleratchet: Suite.kdf_rk_info must not be empty");
+    switch (suite.protection) {
+        .chacha20poly1305 => |p| if (p.info.len == 0) @compileError("doubleratchet: the AEAD info must not be empty"),
+        .aes256cbc_hmac_sha256 => |p| {
+            if (p.info.len == 0) @compileError("doubleratchet: the CBC key-material info must not be empty");
+            if (p.mac_length == 0 or p.mac_length > HmacSha256.mac_length)
+                @compileError("doubleratchet: mac_length must be in 1...32");
+            if (suite.mac_input == null) @compileError("doubleratchet: a CBC-HMAC suite needs Suite.mac_input");
+        },
     }
+    switch (suite.receive) {
+        .spec => |r| if (r.max_skip_store == 0 or r.max_skip_store > 1 << 20)
+            @compileError("doubleratchet: max_skip_store must be in 1...2^20"),
+        .chains => |r| {
+            if (r.max_chains == 0 or r.max_chains > 255)
+                @compileError("doubleratchet: max_chains must be in 1...255");
+            if (r.max_keys_per_chain == 0 or r.max_keys_per_chain > 4096)
+                @compileError("doubleratchet: max_keys_per_chain must be in 1...4096");
+        },
+    }
+    // The default name selects the legacy (version 1) encoding, which has no
+    // room for parameters: it is only valid for the default parameters.
+    if (std.mem.eql(u8, suite.name, default_suite.name)) {
+        const same = suite.ad_length == associated_data_length and
+            std.mem.eql(u8, suite.kdf_rk_info, kdf_rk_info) and
+            suite.protection == .chacha20poly1305 and
+            std.mem.eql(u8, suite.protection.chacha20poly1305.info, aead_info) and
+            suite.receive == .spec and
+            suite.receive.spec.max_skip == max_skip and
+            suite.receive.spec.max_skip_store == max_skip_store;
+        if (!same) @compileError("doubleratchet: the name of default_suite is reserved for its parameters");
+    }
+}
 
-    fn initAliceBody(
-        sk: *const [shared_secret_length]u8,
-        ad: [associated_data_length]u8,
-        bob_ratchet_pub: [key_length]u8,
-        io: std.Io,
-        out: *State,
-    ) AgreementError!void {
-        // Alice's first sending ratchet key. Everything after it is derived
-        // from a chain this DH seeds, so a weak draw here is not recovered
-        // by any later ratchet step.
-        var dhs: X25519.KeyPair = undefined;
-        generateKeyPair(io, &dhs);
-        const dh_out = X25519.scalarmult(dhs.secret_key, bob_ratchet_pub) catch
-            return error.KeyAgreementFailed;
-        const derived = kdfRk(sk.*, dh_out);
-        out.* = .{
-            .dhs = dhs,
-            .dhr = bob_ratchet_pub,
-            .rk = derived.rk,
-            .cks = derived.ck,
-            .ckr = null,
-            .ns = 0,
-            .nr = 0,
-            .pn = 0,
-            .ad = ad,
-            .mkskipped = .empty,
+// ── Session: the engine, generic over a Suite ───────────────────────────
+
+/// A live Double Ratchet session (one party's view) for `suite`. Owns a
+/// heap-backed skipped-key store — **the caller MUST call `deinit` exactly
+/// once**, which frees that store AND `secureZero`s every secret the state
+/// holds (root key, both chain keys, the local DH secret key, every stored
+/// message key, every receiver chain).
+pub fn Session(comptime suite: Suite) type {
+    comptime checkSuite(suite);
+    return struct {
+        const Self = @This();
+
+        /// The suite this type was instantiated with.
+        pub const config: Suite = suite;
+        pub const ad_length: usize = suite.ad_length;
+
+        const is_chains = suite.receive == .chains;
+        const has_mac = suite.protection == .aes256cbc_hmac_sha256;
+        const legacy = std.mem.eql(u8, suite.name, default_suite.name);
+        const n_chains: usize = if (is_chains) suite.receive.chains.max_chains else 0;
+        const n_keys: usize = if (is_chains) suite.receive.chains.max_keys_per_chain else 0;
+        const store_cap: usize = if (is_chains) 0 else suite.receive.spec.max_skip_store;
+        const name_tag = suiteTag(suite.name);
+
+        const ChainKey = struct { n: u32, mk: [message_key_length]u8 };
+
+        /// One receiving chain of the `.chains` model (inline, no allocation):
+        /// the sender's ratchet key, our chain key, the next index, and the
+        /// skipped keys oldest-first.
+        const Chain = struct {
+            dh: [key_length]u8,
+            ck: [chain_key_length]u8,
+            n: u32,
+            nkeys: u32,
+            keys: [n_keys]ChainKey,
+
+            fn zeroize(c: *Chain) void {
+                std.crypto.secureZero(u8, std.mem.asBytes(c));
+            }
+
+            fn findKey(c: *const Chain, n: u32) ?usize {
+                for (c.keys[0..c.nkeys], 0..) |k, i| if (k.n == n) return i;
+                return null;
+            }
+
+            /// `ArrayVec::push` with the oldest key dropped when full
+            /// (vodozemac receiver_chain.rs `MessageKeyStore::push`).
+            fn pushKey(c: *Chain, n: u32, mk: [message_key_length]u8) void {
+                if (c.nkeys == n_keys) {
+                    std.crypto.secureZero(u8, &c.keys[0].mk);
+                    std.mem.copyForwards(ChainKey, c.keys[0 .. n_keys - 1], c.keys[1..n_keys]);
+                    c.nkeys -= 1;
+                }
+                c.keys[c.nkeys] = .{ .n = n, .mk = mk };
+                c.nkeys += 1;
+            }
+
+            /// `retain(|k| k.chain_index() != n)`: order of the others kept.
+            fn removeKeyAt(c: *Chain, i: usize) void {
+                std.crypto.secureZero(u8, &c.keys[i].mk);
+                std.mem.copyForwards(ChainKey, c.keys[i .. c.nkeys - 1], c.keys[i + 1 .. c.nkeys]);
+                std.crypto.secureZero(u8, std.mem.asBytes(&c.keys[c.nkeys - 1]));
+                c.nkeys -= 1;
+            }
+
+            /// vodozemac receiver_chain.rs:`find_message_key`, the `New` arm:
+            /// advance to `target`; when still more than `n_keys` away only the
+            /// chain key moves (the key is never expanded), otherwise the key
+            /// is stored. The result is identical to building a fresh store
+            /// and merging it, because `merge` is a sequence of `push`.
+            fn advanceTo(c: *Chain, target: u32) void {
+                while (c.n < target) {
+                    if (target - c.n > n_keys) {
+                        var next: [chain_key_length]u8 = undefined;
+                        HmacSha256.create(&next, &[_]u8{0x02}, &c.ck);
+                        c.ck = next;
+                    } else {
+                        var step = kdfCk(c.ck);
+                        c.pushKey(c.n, step.mk);
+                        std.crypto.secureZero(u8, &step.mk);
+                        c.ck = step.ck;
+                    }
+                    c.n += 1;
+                }
+            }
         };
-    }
 
-    /// Bob's side (spec `RatchetInitBob`): his ratchet keypair IS his
-    /// signed-prekey keypair (the DH key Alice already mixed into X3DH),
-    /// the root key starts as `SK`, and he has NO sending chain yet — his
-    /// first `decrypt` triggers the DH ratchet that gives him one. `sk`/
-    /// `ad` come from the key agreement (e.g. `x3dh.respond`; identical to Alice's).
-    ///
-    /// `sk` and the ratchet key pair by pointer, the state through `out`.
-    pub fn initBob(
-        sk: *const [shared_secret_length]u8,
-        ad: [associated_data_length]u8,
-        bob_ratchet_keypair: *const X25519.KeyPair,
-        out: *State,
-    ) void {
-        out.* = .{
-            .dhs = bob_ratchet_keypair.*,
-            .dhr = null,
-            .rk = sk.*,
-            .cks = null,
-            .ckr = null,
-            .ns = 0,
-            .nr = 0,
-            .pn = 0,
-            .ad = ad,
-            .mkskipped = .empty,
-        };
-    }
+        /// `DHs` — our current ratchet keypair.
+        dhs: X25519.KeyPair,
+        /// `DHr` — the remote party's current ratchet public key (`null` for
+        /// Bob until his first `decrypt`). In the `.chains` model: the newest
+        /// receiving chain's key.
+        dhr: ?[key_length]u8,
+        /// `RK` — root key.
+        rk: [root_key_length]u8,
+        /// `CKs` — sending chain key (`null` until a sending chain exists).
+        cks: ?[chain_key_length]u8,
+        /// `CKr` — receiving chain key (`null` until a receiving chain exists;
+        /// always `null` in the `.chains` model, whose chains are in `chains`).
+        ckr: ?[chain_key_length]u8,
+        /// `Ns`/`Nr` — message numbers in the current sending/receiving chain.
+        ns: u32,
+        nr: u32,
+        /// `PN` — length of the previous sending chain (always 0 in the
+        /// `.chains` model, which has no `pn` on the wire).
+        pn: u32,
+        /// `AD` from the key agreement — mixed into every message's
+        /// authentication.
+        ad: [suite.ad_length]u8,
+        /// `MKSKIPPED` — out-of-order message keys awaiting their message
+        /// (`.spec` model; stays empty in `.chains`).
+        mkskipped: std.AutoHashMapUnmanaged(SkippedKey, [message_key_length]u8),
+        /// Receiving chains, oldest first (`.chains` model; zero-length else).
+        chains: [n_chains]Chain,
+        chain_count: u32,
 
-    /// Frees the skipped-key store and zeroes all secret material.
-    pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
-        var it = self.mkskipped.valueIterator();
-        while (it.next()) |mk| std.crypto.secureZero(u8, mk);
-        self.mkskipped.deinit(allocator);
-        std.crypto.secureZero(u8, &self.rk);
-        if (self.cks) |*ck| std.crypto.secureZero(u8, ck);
-        if (self.ckr) |*ck| std.crypto.secureZero(u8, ck);
-        std.crypto.secureZero(u8, &self.dhs.secret_key);
-        self.* = undefined;
-    }
+        fn emptyChains() [n_chains]Chain {
+            return std.mem.zeroes([n_chains]Chain);
+        }
 
-    /// Advance the sending chain and seal `plaintext` under the fresh
-    /// message key (spec `RatchetEncrypt`). The returned `Message.header`
-    /// carries our current ratchet public key + `PN` + `Ns`; `Ns` is then
-    /// incremented. `CKs` is advanced by `KDF_CK` (forward secrecy). The
-    /// message key is `secureZero`d before return.
-    pub fn encrypt(
-        self: *State,
-        allocator: std.mem.Allocator,
-        plaintext: []const u8,
-    ) EncryptError!Message {
-        return burn.run(burn.ratchet_burn, EncryptError!Message, encryptBody, .{ self, allocator, plaintext });
-    }
+        /// Alice's side (spec `RatchetInitAlice`): she already knows Bob's
+        /// initial ratchet public key (his signed prekey's public half from
+        /// the X3DH bundle), so she immediately performs the first DH + root
+        /// KDF and can send right away. `sk`/`ad` come from the key agreement (e.g. `x3dh.initiate`).
+        ///
+        /// `sk` by pointer, the state through `out` (written only on success);
+        /// stack burned before return.
+        pub fn initAlice(
+            sk: *const [shared_secret_length]u8,
+            ad: [suite.ad_length]u8,
+            bob_ratchet_pub: [key_length]u8,
+            io: std.Io,
+            out: *Self,
+        ) AgreementError!void {
+            return burn.run(burn.ratchet_burn, AgreementError!void, initAliceBody, .{ sk, ad, bob_ratchet_pub, io, out });
+        }
 
-    fn encryptBody(
-        self: *State,
-        allocator: std.mem.Allocator,
-        plaintext: []const u8,
-    ) EncryptError!Message {
-        const cks = self.cks orelse return error.NotInitializedForSending;
-        const step = kdfCk(cks);
-        var mk = step.mk;
-        defer std.crypto.secureZero(u8, &mk);
+        fn initAliceBody(
+            sk: *const [shared_secret_length]u8,
+            ad: [suite.ad_length]u8,
+            bob_ratchet_pub: [key_length]u8,
+            io: std.Io,
+            out: *Self,
+        ) AgreementError!void {
+            // Alice's first sending ratchet key. Everything after it is derived
+            // from a chain this DH seeds, so a weak draw here is not recovered
+            // by any later ratchet step.
+            var dhs: X25519.KeyPair = undefined;
+            generateKeyPair(io, &dhs);
+            const dh_out = X25519.scalarmult(dhs.secret_key, bob_ratchet_pub) catch
+                return error.KeyAgreementFailed;
+            const derived = kdfRkWithInfo(suite.kdf_rk_info, sk.*, dh_out);
+            out.* = .{
+                .dhs = dhs,
+                .dhr = bob_ratchet_pub,
+                .rk = derived.rk,
+                .cks = derived.ck,
+                .ckr = null,
+                .ns = 0,
+                .nr = 0,
+                .pn = 0,
+                .ad = ad,
+                .mkskipped = .empty,
+                .chains = emptyChains(),
+                .chain_count = 0,
+            };
+        }
 
-        const header: Header = .{ .dh = self.dhs.public_key, .pn = self.pn, .n = self.ns };
-        const ciphertext = try aeadSeal(allocator, mk, header, plaintext, self.ad);
+        /// Bob's side (spec `RatchetInitBob`): his ratchet keypair IS his
+        /// signed-prekey keypair (the DH key Alice already mixed into X3DH),
+        /// the root key starts as `SK`, and he has NO sending chain yet — his
+        /// first `decrypt` triggers the DH ratchet that gives him one. `sk`/
+        /// `ad` come from the key agreement (e.g. `x3dh.respond`; identical to Alice's).
+        ///
+        /// `sk` and the ratchet key pair by pointer, the state through `out`.
+        pub fn initBob(
+            sk: *const [shared_secret_length]u8,
+            ad: [suite.ad_length]u8,
+            bob_ratchet_keypair: *const X25519.KeyPair,
+            out: *Self,
+        ) void {
+            out.* = .{
+                .dhs = bob_ratchet_keypair.*,
+                .dhr = null,
+                .rk = sk.*,
+                .cks = null,
+                .ckr = null,
+                .ns = 0,
+                .nr = 0,
+                .pn = 0,
+                .ad = ad,
+                .mkskipped = .empty,
+                .chains = emptyChains(),
+                .chain_count = 0,
+            };
+        }
 
-        // Commit only after the (infallible-past-alloc) seal succeeded.
-        self.cks = step.ck;
-        self.ns += 1;
-        return .{ .header = header, .ciphertext = ciphertext };
-    }
+        /// For profiles whose key agreement yields the first chain directly
+        /// (Olm: `R0 ‖ C0` = HKDF(0, S, "OLM_ROOT", 64)). The sender side
+        /// (Olm's Alice): `rk` is the root key, `ck` her first SENDING chain
+        /// key, `own_ratchet_keypair` her first ratchet key `T0`; no remote key
+        /// yet (`dhr = null`), no receiving chain. Her first `decrypt`
+        /// (a reply under Bob's new ratchet key) performs the DH ratchet with
+        /// `T0` against `R0`, exactly as libolm/vodozemac do.
+        pub fn initSenderFromChain(
+            rk: *const [root_key_length]u8,
+            ck: *const [chain_key_length]u8,
+            ad: [suite.ad_length]u8,
+            own_ratchet_keypair: *const X25519.KeyPair,
+            out: *Self,
+        ) void {
+            out.* = .{
+                .dhs = own_ratchet_keypair.*,
+                .dhr = null,
+                .rk = rk.*,
+                .cks = ck.*,
+                .ckr = null,
+                .ns = 0,
+                .nr = 0,
+                .pn = 0,
+                .ad = ad,
+                .mkskipped = .empty,
+                .chains = emptyChains(),
+                .chain_count = 0,
+            };
+        }
 
-    /// Decrypt `message.ciphertext` under `message.header` (spec
-    /// `RatchetDecrypt`), **transactionally**: all ratchet advancement is
-    /// computed on a working copy and committed to `self` ONLY after the
-    /// AEAD tag verifies. A forged/tampered message therefore never
-    /// mutates, advances, or corrupts the session (fail-closed) — it
-    /// returns `error.MessageAuthenticationFailed` and leaves `self`
-    /// untouched. Returns heap-owned plaintext (`allocator.free`).
-    pub fn decrypt(
-        self: *State,
-        allocator: std.mem.Allocator,
-        header: Header,
-        ciphertext: []const u8,
-        io: std.Io,
-    ) DecryptError![]u8 {
-        return burn.run(burn.decrypt_burn, DecryptError![]u8, decryptBody, .{ self, allocator, header, ciphertext, io });
-    }
+        /// The receiver side (Olm's Bob): `rk` the root key, `ck` the sender's
+        /// first chain key (his receiving chain under `remote_ratchet_pub`,
+        /// the sender's `T0`). The sending half is performed EAGERLY: a fresh
+        /// ratchet key is drawn and `KDF_RK(rk, DH(DHs, remote))` gives the
+        /// root key and the sending chain, so the receiver can reply at once.
+        /// This is byte-equivalent to Olm/vodozemac's lazy "inactive" ratchet,
+        /// which runs the very same `KDF_RK(R, DH(T_new, T_remote))` at the
+        /// first send (vodozemac session/root_key.rs `RemoteRootKey::advance`,
+        /// double_ratchet.rs `InactiveDoubleRatchet::activate`): only the
+        /// moment the new key is drawn differs, not one derived byte.
+        pub fn initReceiverFromChain(
+            rk: *const [root_key_length]u8,
+            ck: *const [chain_key_length]u8,
+            ad: [suite.ad_length]u8,
+            remote_ratchet_pub: [key_length]u8,
+            io: std.Io,
+            out: *Self,
+        ) AgreementError!void {
+            return burn.run(burn.ratchet_burn, AgreementError!void, initReceiverBody, .{ rk, ck, ad, remote_ratchet_pub, io, out });
+        }
 
-    fn decryptBody(
-        self: *State,
-        allocator: std.mem.Allocator,
-        header: Header,
-        ciphertext: []const u8,
-        io: std.Io,
-    ) DecryptError![]u8 {
-        // 1. Already skipped? Try that stored key first (spec
-        //    TrySkippedMessageKeys). Only remove it on a successful open,
-        //    so a tampered replay does not consume a still-valid key.
-        if (self.mkskipped.get(.{ .dh = header.dh, .n = header.n })) |stored| {
-            var mk = stored;
+        fn initReceiverBody(
+            rk: *const [root_key_length]u8,
+            ck: *const [chain_key_length]u8,
+            ad: [suite.ad_length]u8,
+            remote_ratchet_pub: [key_length]u8,
+            io: std.Io,
+            out: *Self,
+        ) AgreementError!void {
+            var dhs: X25519.KeyPair = undefined;
+            generateKeyPair(io, &dhs);
+            const dh_out = X25519.scalarmult(dhs.secret_key, remote_ratchet_pub) catch {
+                std.crypto.secureZero(u8, &dhs.secret_key);
+                return error.KeyAgreementFailed;
+            };
+            const derived = kdfRkWithInfo(suite.kdf_rk_info, rk.*, dh_out);
+            out.* = .{
+                .dhs = dhs,
+                .dhr = remote_ratchet_pub,
+                .rk = derived.rk,
+                .cks = derived.ck,
+                .ckr = if (is_chains) null else ck.*,
+                .ns = 0,
+                .nr = 0,
+                .pn = 0,
+                .ad = ad,
+                .mkskipped = .empty,
+                .chains = emptyChains(),
+                .chain_count = 0,
+            };
+            if (is_chains) {
+                out.chains[0] = .{ .dh = remote_ratchet_pub, .ck = ck.*, .n = 0, .nkeys = 0, .keys = std.mem.zeroes([n_keys]ChainKey) };
+                out.chain_count = 1;
+            }
+        }
+
+        /// Frees the skipped-key store and zeroes all secret material.
+        pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
+            var it = self.mkskipped.valueIterator();
+            while (it.next()) |mk| std.crypto.secureZero(u8, mk);
+            self.mkskipped.deinit(allocator);
+            std.crypto.secureZero(u8, &self.rk);
+            if (self.cks) |*ck| std.crypto.secureZero(u8, ck);
+            if (self.ckr) |*ck| std.crypto.secureZero(u8, ck);
+            std.crypto.secureZero(u8, &self.dhs.secret_key);
+            std.crypto.secureZero(u8, std.mem.asBytes(&self.chains));
+            self.* = undefined;
+        }
+
+        /// Advance the sending chain and seal `plaintext` under the fresh
+        /// message key (spec `RatchetEncrypt`). The returned `Message.header`
+        /// carries our current ratchet public key + `PN` + `Ns`; `Ns` is then
+        /// incremented. `CKs` is advanced by `KDF_CK` (forward secrecy). The
+        /// message key is `secureZero`d before return. For a MAC suite
+        /// `Message.mac` is the truncated HMAC (the profile frames it).
+        pub fn encrypt(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            plaintext: []const u8,
+        ) EncryptError!Message {
+            return burn.run(burn.ratchet_burn, EncryptError!Message, encryptBody, .{ self, allocator, plaintext });
+        }
+
+        fn encryptBody(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            plaintext: []const u8,
+        ) EncryptError!Message {
+            const cks = self.cks orelse return error.NotInitializedForSending;
+            const step = kdfCk(cks);
+            var mk = step.mk;
             defer std.crypto.secureZero(u8, &mk);
-            const pt = aeadOpen(allocator, mk, header, ciphertext, self.ad) catch |e| return e;
-            self.removeSkipped(.{ .dh = header.dh, .n = header.n });
+
+            const header: Header = .{ .dh = self.dhs.public_key, .pn = self.pn, .n = self.ns };
+            const sealed = try seal(allocator, mk, header, plaintext, &self.ad);
+
+            // Commit only after the (infallible-past-alloc) seal succeeded.
+            self.cks = step.ck;
+            self.ns += 1;
+            return .{ .header = header, .ciphertext = sealed.ct, .mac = sealed.mac };
+        }
+
+        /// Decrypt a message (spec `RatchetDecrypt`), **transactionally**: all
+        /// ratchet advancement is computed on a working copy and committed to
+        /// `self` ONLY after authentication succeeds. A forged/tampered message
+        /// therefore never mutates, advances, or corrupts the session
+        /// (fail-closed) — it returns `error.MessageAuthenticationFailed` and
+        /// leaves `self` untouched. Returns heap-owned plaintext
+        /// (`allocator.free`).
+        ///
+        /// AEAD suites: `decrypt(allocator, header, ciphertext, io)`. MAC
+        /// suites: `decrypt(allocator, header, ciphertext, mac, io)`.
+        pub const decrypt = if (has_mac) decryptWithMac else decryptWithoutMac;
+
+        fn decryptWithoutMac(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            header: Header,
+            ciphertext: []const u8,
+            io: std.Io,
+        ) DecryptError![]u8 {
+            return burn.run(burn.decrypt_burn, DecryptError![]u8, decryptBody, .{ self, allocator, header, ciphertext, no_mac, io });
+        }
+
+        fn decryptWithMac(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            header: Header,
+            ciphertext: []const u8,
+            mac: []const u8,
+            io: std.Io,
+        ) DecryptError![]u8 {
+            return burn.run(burn.decrypt_burn, DecryptError![]u8, decryptBody, .{ self, allocator, header, ciphertext, mac, io });
+        }
+
+        fn decryptBody(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            header: Header,
+            ciphertext: []const u8,
+            mac: []const u8,
+            io: std.Io,
+        ) DecryptError![]u8 {
+            if (comptime is_chains) {
+                return decryptChains(self, allocator, header, ciphertext, mac, io);
+            } else {
+                return decryptSpec(self, allocator, header, ciphertext, mac, io);
+            }
+        }
+
+        /// The `.spec` receive model — Signal's `RatchetDecrypt` with MKSKIPPED.
+        fn decryptSpec(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            header: Header,
+            ciphertext: []const u8,
+            mac: []const u8,
+            io: std.Io,
+        ) DecryptError![]u8 {
+            const limits = suite.receive.spec;
+            // 1. Already skipped? Try that stored key first (spec
+            //    TrySkippedMessageKeys). Only remove it on a successful open,
+            //    so a tampered replay does not consume a still-valid key.
+            if (self.mkskipped.get(.{ .dh = header.dh, .n = header.n })) |stored| {
+                var mk = stored;
+                defer std.crypto.secureZero(u8, &mk);
+                const pt = open(allocator, mk, header, ciphertext, mac, &self.ad) catch |e| return e;
+                self.removeSkipped(.{ .dh = header.dh, .n = header.n });
+                return pt;
+            }
+
+            // Work on copies so nothing commits until the tag verifies. The
+            // working copy holds secret material (root/chain keys + any freshly
+            // ratcheted DH secret); zero it on exit — after a successful commit
+            // `self` holds its own independent copy, so this never clobbers
+            // committed state.
+            var work: Scalars = .from(self);
+            defer work.zeroize();
+            var pending: std.ArrayList(SkippedEntry) = .empty;
+            defer {
+                for (pending.items) |*e| std.crypto.secureZero(u8, &e.mk);
+                pending.deinit(allocator);
+            }
+
+            const need_ratchet = self.dhr == null or
+                !std.mem.eql(u8, &header.dh, &self.dhr.?);
+            if (need_ratchet) {
+                // Finish the current receiving chain (skip up to header.pn),
+                // then step the DH ratchet into the sender's new chain.
+                try skipMessageKeys(limits.max_skip, limits.max_skip_store, &work, allocator, &pending, self.mkskipped.count(), header.pn);
+                work.pn = work.ns;
+                try dhRatchet(suite.kdf_rk_info, &work, header.dh, io);
+            }
+            // Skip within the (possibly new) receiving chain up to header.n.
+            try skipMessageKeys(limits.max_skip, limits.max_skip_store, &work, allocator, &pending, self.mkskipped.count(), header.n);
+
+            const ckr = work.ckr orelse return error.MessageKeyNotAvailable;
+            const step = kdfCk(ckr);
+            var mk = step.mk;
+            defer std.crypto.secureZero(u8, &mk);
+
+            // Reserve store space BEFORE opening so the post-open commit of
+            // skipped keys cannot fail (keeps commit infallible/atomic).
+            try self.mkskipped.ensureUnusedCapacity(allocator, @intCast(pending.items.len));
+
+            const pt = open(allocator, mk, header, ciphertext, mac, &self.ad) catch |e| return e;
+
+            // Tag verified → commit everything atomically.
+            work.ckr = step.ck;
+            work.nr += 1;
+            work.commitTo(self);
+            for (pending.items) |e| self.mkskipped.putAssumeCapacity(e.key, e.mk);
             return pt;
         }
 
-        // Work on copies so nothing commits until the tag verifies. The
-        // working copy holds secret material (root/chain keys + any freshly
-        // ratcheted DH secret); zero it on exit — after a successful commit
-        // `self` holds its own independent copy, so this never clobbers
-        // committed state.
-        var work: Scalars = .from(self);
-        defer work.zeroize();
-        var pending: std.ArrayList(SkippedEntry) = .empty;
-        defer {
-            for (pending.items) |*e| std.crypto.secureZero(u8, &e.mk);
-            pending.deinit(allocator);
+        /// The `.chains` receive model — vodozemac 0.12.0 `Session::decrypt_decoded`
+        /// (session/mod.rs:487) over `ReceiverChain::decrypt`
+        /// (session/receiver_chain.rs `find_message_key`/`decrypt`):
+        ///
+        /// - the chain is looked up by the header's ratchet key; found → decrypt
+        ///   in it, otherwise one DH ratchet step creates a new chain, pushed
+        ///   at the back with the oldest evicted beyond `max_chains`
+        ///   (mod.rs `ChainStore::push`);
+        /// - `gap = n - chain.n` (saturating) above `max_gap` → rejected before
+        ///   any derivation (`TooBigMessageGap`); `n < chain.n` → only a stored
+        ///   key can open it, else `MissingMessageKey`; beyond that the chain
+        ///   advances, storing at most the last `max_keys_per_chain` keys
+        ///   before `n` (older ones are dropped unexpanded), oldest evicted
+        ///   from a full per-chain store;
+        /// - everything is committed only after the MAC verifies; the stored
+        ///   key of an out-of-order message is removed only on success.
+        ///
+        /// Deviations, all fail-closed: counters are `u32` (a header with
+        /// `n = 0xFFFFFFFF` is refused), and for a NEW chain the gap check
+        /// runs before the DH step instead of after it (the same rejection,
+        /// only the error that wins when both a gap and a low-order key are
+        /// present differs). No `pn`: it is ignored.
+        fn decryptChains(
+            self: *Self,
+            allocator: std.mem.Allocator,
+            header: Header,
+            ciphertext: []const u8,
+            mac: []const u8,
+            io: std.Io,
+        ) DecryptError![]u8 {
+            const max_gap = suite.receive.chains.max_gap;
+            if (header.n == std.math.maxInt(u32)) return error.MessageKeyNotAvailable;
+
+            var found: ?usize = null;
+            for (self.chains[0..self.chain_count], 0..) |*c, i| {
+                if (std.mem.eql(u8, &c.dh, &header.dh)) {
+                    found = i;
+                    break;
+                }
+            }
+
+            if (found) |ci| {
+                const c = &self.chains[ci];
+                if (header.n -| c.n > max_gap) return error.TooManySkippedMessages;
+                if (c.n > header.n) {
+                    const ki = c.findKey(header.n) orelse return error.MessageKeyNotAvailable;
+                    var mk = c.keys[ki].mk;
+                    defer std.crypto.secureZero(u8, &mk);
+                    const pt = try open(allocator, mk, header, ciphertext, mac, &self.ad);
+                    c.removeKeyAt(ki);
+                    return pt;
+                }
+                var w = c.*;
+                defer w.zeroize();
+                w.advanceTo(header.n);
+                const step = kdfCk(w.ck);
+                var mk = step.mk;
+                defer std.crypto.secureZero(u8, &mk);
+                w.ck = step.ck;
+                w.n += 1;
+                const pt = try open(allocator, mk, header, ciphertext, mac, &self.ad);
+                c.* = w;
+                return pt;
+            }
+
+            // A new remote ratchet key.
+            if (header.n > max_gap) return error.TooManySkippedMessages;
+            var work: Scalars = .from(self);
+            defer work.zeroize();
+            try dhRatchet(suite.kdf_rk_info, &work, header.dh, io);
+            var w: Chain = std.mem.zeroes(Chain);
+            defer w.zeroize();
+            w.dh = header.dh;
+            w.ck = work.ckr.?;
+            work.ckr = null;
+            w.advanceTo(header.n);
+            const step = kdfCk(w.ck);
+            var mk = step.mk;
+            defer std.crypto.secureZero(u8, &mk);
+            w.ck = step.ck;
+            w.n += 1;
+            const pt = try open(allocator, mk, header, ciphertext, mac, &self.ad);
+
+            // MAC verified → commit: the scalars and the new chain.
+            work.commitTo(self);
+            if (self.chain_count == n_chains) {
+                self.chains[0].zeroize();
+                std.mem.copyForwards(Chain, self.chains[0 .. n_chains - 1], self.chains[1..n_chains]);
+                self.chain_count -= 1;
+            }
+            self.chains[self.chain_count] = w;
+            self.chain_count += 1;
+            return pt;
         }
 
-        const need_ratchet = self.dhr == null or
-            !std.mem.eql(u8, &header.dh, &self.dhr.?);
-        if (need_ratchet) {
-            // Finish the current receiving chain (skip up to header.pn),
-            // then step the DH ratchet into the sender's new chain.
-            try skipMessageKeys(&work, allocator, &pending, self.mkskipped.count(), header.pn);
-            try dhRatchet(&work, header, io);
-        }
-        // Skip within the (possibly new) receiving chain up to header.n.
-        try skipMessageKeys(&work, allocator, &pending, self.mkskipped.count(), header.n);
+        // ── protection ──────────────────────────────────────────────────
 
-        const ckr = work.ckr orelse return error.MessageKeyNotAvailable;
-        const step = kdfCk(ckr);
-        var mk = step.mk;
-        defer std.crypto.secureZero(u8, &mk);
+        const Sealed = struct { ct: []u8, mac: []const u8 };
 
-        // Reserve store space BEFORE opening so the post-open commit of
-        // skipped keys cannot fail (keeps commit infallible/atomic).
-        try self.mkskipped.ensureUnusedCapacity(allocator, @intCast(pending.items.len));
-
-        const pt = aeadOpen(allocator, mk, header, ciphertext, self.ad) catch |e| return e;
-
-        // Tag verified → commit everything atomically.
-        work.ckr = step.ck;
-        work.nr += 1;
-        work.commitTo(self);
-        for (pending.items) |e| self.mkskipped.putAssumeCapacity(e.key, e.mk);
-        return pt;
-    }
-
-    // ── persistence (versioned byte format of this module) ──────────────
-
-    /// First octet of an encoded state. A decoder refuses any other value, so
-    /// a future layout change bumps this and old readers fail closed.
-    pub const format_version: u8 = 1;
-
-    /// One skipped-key entry: `dh(32) || n(4 LE) || mk(32)`.
-    const skipped_entry_length: usize = key_length + 4 + message_key_length; // 68
-
-    /// The fields every encoding has: `version(1) || flags(1) || dhs_secret(32)
-    /// || rk(32) || ad(64) || ns(4) || nr(4) || pn(4)`, then the optional
-    /// `dhr`/`cks`/`ckr` (32 each), then `skipped_count(4)` and the entries.
-    const fixed_length: usize = 2 + key_length + root_key_length + associated_data_length + 12 + 4; // 146
-
-    /// Largest possible encoding: all three optional keys present and a full
-    /// skipped-key store (`max_skip_store` entries). Size `toBytes`' buffer
-    /// with this, or with `encodedLength`.
-    pub const max_encoded_length: usize = fixed_length + 3 * key_length + max_skip_store * skipped_entry_length; // 136242
-
-    const flag_dhr: u8 = 1;
-    const flag_cks: u8 = 2;
-    const flag_ckr: u8 = 4;
-
-    pub const EncodeError = error{
-        /// `out` is shorter than `encodedLength()`.
-        NoSpaceLeft,
-    };
-
-    pub const DecodeError = error{
-        /// Not a state this version wrote: wrong version, reserved flag bits,
-        /// truncated, trailing bytes, a skipped-key count above
-        /// `max_skip_store` or not matching the length, a duplicate skipped
-        /// key, or a chain key without a remote ratchet key.
-        InvalidState,
-    } || std.mem.Allocator.Error;
-
-    /// Exact length `toBytes` writes for the current state.
-    pub fn encodedLength(self: *const State) usize {
-        var n = fixed_length + self.mkskipped.count() * skipped_entry_length;
-        if (self.dhr != null) n += key_length;
-        if (self.cks != null) n += chain_key_length;
-        if (self.ckr != null) n += chain_key_length;
-        return n;
-    }
-
-    /// Writes the state into `out` and returns the used prefix. The bytes are
-    /// SECRET (root key, chain keys, the DH secret, every skipped message
-    /// key): protect them like the state itself and `secureZero` the buffer
-    /// when done. Only the DH secret key is stored, the public half is
-    /// re-derived on load. The order of the skipped-key entries is
-    /// unspecified (two encodings of one state may differ); a decoder accepts
-    /// any order. No allocation.
-    pub fn toBytes(self: *const State, out: []u8) EncodeError![]u8 {
-        return burn.run(burn.ratchet_burn, EncodeError![]u8, toBytesBody, .{ self, out });
-    }
-
-    fn toBytesBody(self: *const State, out: []u8) EncodeError![]u8 {
-        const total = self.encodedLength();
-        if (out.len < total) return error.NoSpaceLeft;
-        var off: usize = 0;
-        out[0] = format_version;
-        out[1] = (if (self.dhr != null) flag_dhr else 0) |
-            (if (self.cks != null) flag_cks else 0) |
-            (if (self.ckr != null) flag_ckr else 0);
-        off = 2;
-        out[off..][0..key_length].* = self.dhs.secret_key;
-        off += key_length;
-        out[off..][0..root_key_length].* = self.rk;
-        off += root_key_length;
-        out[off..][0..associated_data_length].* = self.ad;
-        off += associated_data_length;
-        std.mem.writeInt(u32, out[off..][0..4], self.ns, .little);
-        std.mem.writeInt(u32, out[off + 4 ..][0..4], self.nr, .little);
-        std.mem.writeInt(u32, out[off + 8 ..][0..4], self.pn, .little);
-        off += 12;
-        if (self.dhr) |k| {
-            out[off..][0..key_length].* = k;
-            off += key_length;
-        }
-        if (self.cks) |k| {
-            out[off..][0..chain_key_length].* = k;
-            off += chain_key_length;
-        }
-        if (self.ckr) |k| {
-            out[off..][0..chain_key_length].* = k;
-            off += chain_key_length;
-        }
-        const count = self.mkskipped.count();
-        std.debug.assert(count <= max_skip_store);
-        std.mem.writeInt(u32, out[off..][0..4], @intCast(count), .little);
-        off += 4;
-        var it = self.mkskipped.iterator();
-        while (it.next()) |e| {
-            out[off..][0..key_length].* = e.key_ptr.dh;
-            std.mem.writeInt(u32, out[off + key_length ..][0..4], e.key_ptr.n, .little);
-            out[off + key_length + 4 ..][0..message_key_length].* = e.value_ptr.*;
-            off += skipped_entry_length;
-        }
-        std.debug.assert(off == total);
-        return out[0..total];
-    }
-
-    /// Rebuilds a state from `toBytes` output into `out` (written only on
-    /// success; the caller then owns it and calls `deinit`). Every length is
-    /// checked before anything is read or allocated; the allocation is the
-    /// skipped-key table sized from a count already proved to fit `bytes`
-    /// and `max_skip_store`. On every error path the partially built table is
-    /// zeroed and freed. The caller's `bytes` (secret) stay the caller's to
-    /// zero. The DH public key is re-derived from the stored secret.
-    pub fn fromBytes(allocator: std.mem.Allocator, bytes: []const u8, out: *State) DecodeError!void {
-        return burn.run(burn.ratchet_burn, DecodeError!void, fromBytesBody, .{ allocator, bytes, out });
-    }
-
-    fn take(bytes: []const u8, off: *usize, n: usize) error{InvalidState}![]const u8 {
-        if (bytes.len - off.* < n) return error.InvalidState;
-        const s = bytes[off.*..][0..n];
-        off.* += n;
-        return s;
-    }
-
-    fn fromBytesBody(allocator: std.mem.Allocator, bytes: []const u8, out: *State) DecodeError!void {
-        var off: usize = 0;
-        const head = try take(bytes, &off, 2);
-        if (head[0] != format_version) return error.InvalidState;
-        const flags = head[1];
-        if (flags & ~(flag_dhr | flag_cks | flag_ckr) != 0) return error.InvalidState;
-
-        var sk: [key_length]u8 = (try take(bytes, &off, key_length))[0..key_length].*;
-        var rk: [root_key_length]u8 = (try take(bytes, &off, root_key_length))[0..root_key_length].*;
-        const ad: [associated_data_length]u8 = (try take(bytes, &off, associated_data_length))[0..associated_data_length].*;
-        const counters = try take(bytes, &off, 12);
-        var dhr: ?[key_length]u8 = null;
-        var cks: ?[chain_key_length]u8 = null;
-        var ckr: ?[chain_key_length]u8 = null;
-        defer {
-            std.crypto.secureZero(u8, &sk);
-            std.crypto.secureZero(u8, &rk);
-            if (cks) |*k| std.crypto.secureZero(u8, k);
-            if (ckr) |*k| std.crypto.secureZero(u8, k);
-        }
-        if (flags & flag_dhr != 0) dhr = (try take(bytes, &off, key_length))[0..key_length].*;
-        if (flags & flag_cks != 0) cks = (try take(bytes, &off, chain_key_length))[0..chain_key_length].*;
-        if (flags & flag_ckr != 0) ckr = (try take(bytes, &off, chain_key_length))[0..chain_key_length].*;
-        // Every chain is keyed to a remote ratchet key; a state with a chain
-        // and no `DHr` is not one `encrypt`/`decrypt` can have produced.
-        if (dhr == null and (cks != null or ckr != null)) return error.InvalidState;
-
-        const count_raw = std.mem.readInt(u32, (try take(bytes, &off, 4))[0..4], .little);
-        if (count_raw > max_skip_store) return error.InvalidState;
-        const count: usize = count_raw;
-        // Exactly the entries and nothing after them (`count` <= 2000, no overflow).
-        if (bytes.len - off != count * skipped_entry_length) return error.InvalidState;
-
-        var map: std.AutoHashMapUnmanaged(SkippedKey, [message_key_length]u8) = .empty;
-        errdefer {
-            var it = map.valueIterator();
-            while (it.next()) |mk| std.crypto.secureZero(u8, mk);
-            map.deinit(allocator);
-        }
-        try map.ensureTotalCapacity(allocator, count_raw);
-        for (0..count) |_| {
-            const e = try take(bytes, &off, skipped_entry_length);
-            const key: SkippedKey = .{
-                .dh = e[0..key_length].*,
-                .n = std.mem.readInt(u32, e[key_length..][0..4], .little),
-            };
-            const gop = map.getOrPutAssumeCapacity(key);
-            if (gop.found_existing) return error.InvalidState;
-            gop.value_ptr.* = e[key_length + 4 ..][0..message_key_length].*;
+        fn seal(
+            allocator: std.mem.Allocator,
+            mk: [message_key_length]u8,
+            header: Header,
+            plaintext: []const u8,
+            ad: *const [suite.ad_length]u8,
+        ) std.mem.Allocator.Error!Sealed {
+            if (comptime !has_mac) {
+                const p = suite.protection.chacha20poly1305;
+                const ct = try aeadSealWith(p.info, suite.ad_length, allocator, mk, header, plaintext, ad.*);
+                return .{ .ct = ct, .mac = no_mac };
+            } else {
+                const p = suite.protection.aes256cbc_hmac_sha256;
+                var keys = cbcKeys(p.info, mk);
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&keys));
+                const ct = try allocator.alloc(u8, aescbc.paddedLenPkcs7(plaintext.len));
+                errdefer allocator.free(ct);
+                _ = aescbc.padPkcs7(plaintext, ct) catch unreachable;
+                // In place: `aescbc.encrypt` reads each block before it writes it.
+                _ = aescbc.encrypt(Aes256, &keys.enc, keys.iv, ct, ct) catch unreachable;
+                const tag = try allocator.alloc(u8, p.mac_length);
+                errdefer allocator.free(tag);
+                const full = try cbcMac(allocator, &keys.auth, ad, header, ct);
+                tag[0..p.mac_length].* = full[0..p.mac_length].*;
+                return .{ .ct = ct, .mac = tag };
+            }
         }
 
-        out.* = .{
-            .dhs = .{ .secret_key = sk, .public_key = X25519.recoverPublicKey(sk) },
-            .dhr = dhr,
-            .rk = rk,
-            .cks = cks,
-            .ckr = ckr,
-            .ns = std.mem.readInt(u32, counters[0..4], .little),
-            .nr = std.mem.readInt(u32, counters[4..8], .little),
-            .pn = std.mem.readInt(u32, counters[8..12], .little),
-            .ad = ad,
-            .mkskipped = map,
+        /// Fail-closed: a bad tag/MAC, wrong AD, or a too-short buffer all
+        /// return `error.MessageAuthenticationFailed` and leak no partial
+        /// plaintext. CBC: the MAC is checked (constant time) before the first
+        /// block is decrypted, so padding is never judged on unauthenticated
+        /// bytes.
+        fn open(
+            allocator: std.mem.Allocator,
+            mk: [message_key_length]u8,
+            header: Header,
+            ciphertext: []const u8,
+            mac: []const u8,
+            ad: *const [suite.ad_length]u8,
+        ) DecryptError![]u8 {
+            if (comptime !has_mac) {
+                const p = suite.protection.chacha20poly1305;
+                return aeadOpenWith(p.info, suite.ad_length, allocator, mk, header, ciphertext, ad.*);
+            } else {
+                const p = suite.protection.aes256cbc_hmac_sha256;
+                if (mac.len != p.mac_length) return error.MessageAuthenticationFailed;
+                var keys = cbcKeys(p.info, mk);
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&keys));
+                const full = try cbcMac(allocator, &keys.auth, ad, header, ciphertext);
+                const want: [p.mac_length]u8 = full[0..p.mac_length].*;
+                if (!std.crypto.timing_safe.eql([p.mac_length]u8, want, mac[0..p.mac_length].*))
+                    return error.MessageAuthenticationFailed;
+                if (ciphertext.len == 0 or ciphertext.len % aescbc.block_len != 0)
+                    return error.MessageAuthenticationFailed;
+                const buf = try allocator.alloc(u8, ciphertext.len);
+                defer {
+                    std.crypto.secureZero(u8, buf);
+                    allocator.free(buf);
+                }
+                _ = aescbc.decrypt(Aes256, &keys.enc, keys.iv, ciphertext, buf) catch unreachable;
+                const n = aescbc.unpadPkcs7(buf) catch return error.MessageAuthenticationFailed;
+                const pt = try allocator.alloc(u8, n);
+                @memcpy(pt, buf[0..n]);
+                return pt;
+            }
+        }
+
+        fn cbcMac(
+            allocator: std.mem.Allocator,
+            auth_key: *const [32]u8,
+            ad: *const [suite.ad_length]u8,
+            header: Header,
+            ciphertext: []const u8,
+        ) std.mem.Allocator.Error![HmacSha256.mac_length]u8 {
+            const input = try suite.mac_input.?(allocator, header, ciphertext);
+            defer allocator.free(input);
+            var h = HmacSha256.init(auth_key);
+            h.update(ad);
+            h.update(input);
+            var out: [HmacSha256.mac_length]u8 = undefined;
+            h.final(&out);
+            return out;
+        }
+
+        // ── persistence (versioned byte format of this module) ──────────
+
+        /// First octet of an encoded state. A decoder refuses any other value, so
+        /// a future layout change bumps this and old readers fail closed.
+        /// `1` for `default_suite` (the layout this module always had); `2` for
+        /// every other suite, which has the 8-octet name tag after it.
+        pub const format_version: u8 = if (legacy) 1 else 2;
+
+        /// One skipped-key entry: `dh(32) || n(4 LE) || mk(32)`.
+        const skipped_entry_length: usize = key_length + 4 + message_key_length; // 68
+
+        /// `.chains`: one chain's head `dh(32) || ck(32) || n(4) || nkeys(4)`,
+        /// then `nkeys` × `n(4) || mk(32)`.
+        const chain_head_length: usize = key_length + chain_key_length + 8;
+        const chain_key_entry_length: usize = 4 + message_key_length;
+
+        /// The fields every encoding has: `version(1) [|| suite_tag(8)] ||
+        /// flags(1) || dhs_secret(32) || rk(32) || ad || ns(4) || nr(4) || pn(4)`,
+        /// then the optional `dhr`/`cks`/`ckr` (32 each), then `count(4)` (the
+        /// skipped keys, or the receiver chains) and the entries. For the
+        /// default suite this is 146.
+        const fixed_length: usize = (if (legacy) 0 else 8) + 2 + key_length + root_key_length + suite.ad_length + 12 + 4;
+
+        /// Largest possible encoding: all three optional keys present and a full
+        /// skipped-key store / every chain full. Size `toBytes`' buffer
+        /// with this, or with `encodedLength`.
+        pub const max_encoded_length: usize = fixed_length + 3 * key_length + if (is_chains)
+            n_chains * (chain_head_length + n_keys * chain_key_entry_length)
+        else
+            store_cap * skipped_entry_length; // default suite: 136242
+
+        const flag_dhr: u8 = 1;
+        const flag_cks: u8 = 2;
+        const flag_ckr: u8 = 4;
+
+        pub const EncodeError = error{
+            /// `out` is shorter than `encodedLength()`.
+            NoSpaceLeft,
         };
-    }
 
-    fn removeSkipped(self: *State, key: SkippedKey) void {
-        if (self.mkskipped.fetchRemove(key)) |kv| {
-            var v = kv.value;
-            std.crypto.secureZero(u8, &v);
+        pub const DecodeError = error{
+            /// Not a state this suite wrote: wrong version or suite tag,
+            /// reserved flag bits, truncated, trailing bytes, a count above the
+            /// suite's limit or not matching the length, a duplicate skipped
+            /// key / chain, a chain key without a remote ratchet key, or a
+            /// `.chains` state that is internally inconsistent.
+            InvalidState,
+        } || std.mem.Allocator.Error;
+
+        /// Exact length `toBytes` writes for the current state.
+        pub fn encodedLength(self: *const Self) usize {
+            var n = fixed_length;
+            if (comptime is_chains) {
+                for (self.chains[0..self.chain_count]) |c| n += chain_head_length + c.nkeys * chain_key_entry_length;
+            } else {
+                n += self.mkskipped.count() * skipped_entry_length;
+            }
+            if (self.dhr != null) n += key_length;
+            if (self.cks != null) n += chain_key_length;
+            if (self.ckr != null) n += chain_key_length;
+            return n;
         }
-    }
-};
+
+        /// Writes the state into `out` and returns the used prefix. The bytes are
+        /// SECRET (root key, chain keys, the DH secret, every skipped message
+        /// key): protect them like the state itself and `secureZero` the buffer
+        /// when done. Only the DH secret key is stored, the public half is
+        /// re-derived on load. The order of the skipped-key entries is
+        /// unspecified (two encodings of one state may differ); a decoder accepts
+        /// any order. No allocation.
+        pub fn toBytes(self: *const Self, out: []u8) EncodeError![]u8 {
+            return burn.run(burn.ratchet_burn, EncodeError![]u8, toBytesBody, .{ self, out });
+        }
+
+        fn toBytesBody(self: *const Self, out: []u8) EncodeError![]u8 {
+            const total = self.encodedLength();
+            if (out.len < total) return error.NoSpaceLeft;
+            var off: usize = 0;
+            out[0] = format_version;
+            off = 1;
+            if (comptime !legacy) {
+                out[off..][0..8].* = name_tag;
+                off += 8;
+            }
+            out[off] = (if (self.dhr != null) flag_dhr else 0) |
+                (if (self.cks != null) flag_cks else 0) |
+                (if (self.ckr != null) flag_ckr else 0);
+            off += 1;
+            out[off..][0..key_length].* = self.dhs.secret_key;
+            off += key_length;
+            out[off..][0..root_key_length].* = self.rk;
+            off += root_key_length;
+            out[off..][0..suite.ad_length].* = self.ad;
+            off += suite.ad_length;
+            std.mem.writeInt(u32, out[off..][0..4], self.ns, .little);
+            std.mem.writeInt(u32, out[off + 4 ..][0..4], self.nr, .little);
+            std.mem.writeInt(u32, out[off + 8 ..][0..4], self.pn, .little);
+            off += 12;
+            if (self.dhr) |k| {
+                out[off..][0..key_length].* = k;
+                off += key_length;
+            }
+            if (self.cks) |k| {
+                out[off..][0..chain_key_length].* = k;
+                off += chain_key_length;
+            }
+            if (self.ckr) |k| {
+                out[off..][0..chain_key_length].* = k;
+                off += chain_key_length;
+            }
+            if (comptime is_chains) {
+                std.mem.writeInt(u32, out[off..][0..4], self.chain_count, .little);
+                off += 4;
+                for (self.chains[0..self.chain_count]) |*c| {
+                    out[off..][0..key_length].* = c.dh;
+                    out[off + key_length ..][0..chain_key_length].* = c.ck;
+                    std.mem.writeInt(u32, out[off + 64 ..][0..4], c.n, .little);
+                    std.mem.writeInt(u32, out[off + 68 ..][0..4], c.nkeys, .little);
+                    off += chain_head_length;
+                    for (c.keys[0..c.nkeys]) |k| {
+                        std.mem.writeInt(u32, out[off..][0..4], k.n, .little);
+                        out[off + 4 ..][0..message_key_length].* = k.mk;
+                        off += chain_key_entry_length;
+                    }
+                }
+            } else {
+                const count = self.mkskipped.count();
+                std.debug.assert(count <= store_cap);
+                std.mem.writeInt(u32, out[off..][0..4], @intCast(count), .little);
+                off += 4;
+                var it = self.mkskipped.iterator();
+                while (it.next()) |e| {
+                    out[off..][0..key_length].* = e.key_ptr.dh;
+                    std.mem.writeInt(u32, out[off + key_length ..][0..4], e.key_ptr.n, .little);
+                    out[off + key_length + 4 ..][0..message_key_length].* = e.value_ptr.*;
+                    off += skipped_entry_length;
+                }
+            }
+            std.debug.assert(off == total);
+            return out[0..total];
+        }
+
+        /// Rebuilds a state from `toBytes` output into `out` (written only on
+        /// success; the caller then owns it and calls `deinit`). Every length is
+        /// checked before anything is read or allocated; the allocation is the
+        /// skipped-key table sized from a count already proved to fit `bytes`
+        /// and the suite's limit (`.chains`: no allocation at all). On every error
+        /// path the partially built table is zeroed and freed. The caller's
+        /// `bytes` (secret) stay the caller's to zero. The DH public key is
+        /// re-derived from the stored secret.
+        pub fn fromBytes(allocator: std.mem.Allocator, bytes: []const u8, out: *Self) DecodeError!void {
+            return burn.run(burn.ratchet_burn, DecodeError!void, fromBytesBody, .{ allocator, bytes, out });
+        }
+
+        fn take(bytes: []const u8, off: *usize, n: usize) error{InvalidState}![]const u8 {
+            if (bytes.len - off.* < n) return error.InvalidState;
+            const s = bytes[off.*..][0..n];
+            off.* += n;
+            return s;
+        }
+
+        fn fromBytesBody(allocator: std.mem.Allocator, bytes: []const u8, out: *Self) DecodeError!void {
+            var off: usize = 0;
+            const head = try take(bytes, &off, 1);
+            if (head[0] != format_version) return error.InvalidState;
+            if (comptime !legacy) {
+                const t = try take(bytes, &off, 8);
+                if (!std.mem.eql(u8, t, &name_tag)) return error.InvalidState;
+            }
+            const flags = (try take(bytes, &off, 1))[0];
+            if (flags & ~(flag_dhr | flag_cks | flag_ckr) != 0) return error.InvalidState;
+
+            var sk: [key_length]u8 = (try take(bytes, &off, key_length))[0..key_length].*;
+            var rk: [root_key_length]u8 = (try take(bytes, &off, root_key_length))[0..root_key_length].*;
+            const ad: [suite.ad_length]u8 = (try take(bytes, &off, suite.ad_length))[0..suite.ad_length].*;
+            const counters = try take(bytes, &off, 12);
+            var dhr: ?[key_length]u8 = null;
+            var cks: ?[chain_key_length]u8 = null;
+            var ckr: ?[chain_key_length]u8 = null;
+            var chains_local: [n_chains]Chain = emptyChains();
+            defer {
+                std.crypto.secureZero(u8, &sk);
+                std.crypto.secureZero(u8, &rk);
+                if (cks) |*k| std.crypto.secureZero(u8, k);
+                if (ckr) |*k| std.crypto.secureZero(u8, k);
+                std.crypto.secureZero(u8, std.mem.asBytes(&chains_local));
+            }
+            if (flags & flag_dhr != 0) dhr = (try take(bytes, &off, key_length))[0..key_length].*;
+            if (flags & flag_cks != 0) cks = (try take(bytes, &off, chain_key_length))[0..chain_key_length].*;
+            if (flags & flag_ckr != 0) ckr = (try take(bytes, &off, chain_key_length))[0..chain_key_length].*;
+            // Every chain is keyed to a remote ratchet key; a state with a chain
+            // and no `DHr` is not one `encrypt`/`decrypt` can have produced.
+            if (dhr == null and (cks != null or ckr != null)) return error.InvalidState;
+
+            const count_raw = std.mem.readInt(u32, (try take(bytes, &off, 4))[0..4], .little);
+
+            if (comptime is_chains) {
+                // No `CKr` in this model, and the newest chain IS `DHr`.
+                if (ckr != null) return error.InvalidState;
+                if (count_raw > n_chains) return error.InvalidState;
+                const count: usize = count_raw;
+                for (0..count) |i| {
+                    const h = try take(bytes, &off, chain_head_length);
+                    const c = &chains_local[i];
+                    c.dh = h[0..key_length].*;
+                    c.ck = h[key_length..][0..chain_key_length].*;
+                    c.n = std.mem.readInt(u32, h[64..][0..4], .little);
+                    const nk = std.mem.readInt(u32, h[68..][0..4], .little);
+                    if (nk > n_keys) return error.InvalidState;
+                    c.nkeys = nk;
+                    for (0..nk) |j| {
+                        const e = try take(bytes, &off, chain_key_entry_length);
+                        const idx = std.mem.readInt(u32, e[0..4], .little);
+                        // A stored key is one that was skipped: it lies behind `n`.
+                        if (idx >= c.n) return error.InvalidState;
+                        for (c.keys[0..j]) |prev| if (prev.n == idx) return error.InvalidState;
+                        c.keys[j] = .{ .n = idx, .mk = e[4..][0..message_key_length].* };
+                    }
+                    for (chains_local[0..i]) |prev| if (std.mem.eql(u8, &prev.dh, &c.dh)) return error.InvalidState;
+                }
+                if (off != bytes.len) return error.InvalidState;
+                if (count > 0 and (dhr == null or !std.mem.eql(u8, &dhr.?, &chains_local[count - 1].dh)))
+                    return error.InvalidState;
+                out.* = .{
+                    .dhs = .{ .secret_key = sk, .public_key = X25519.recoverPublicKey(sk) },
+                    .dhr = dhr,
+                    .rk = rk,
+                    .cks = cks,
+                    .ckr = null,
+                    .ns = std.mem.readInt(u32, counters[0..4], .little),
+                    .nr = std.mem.readInt(u32, counters[4..8], .little),
+                    .pn = std.mem.readInt(u32, counters[8..12], .little),
+                    .ad = ad,
+                    .mkskipped = .empty,
+                    .chains = chains_local,
+                    .chain_count = count_raw,
+                };
+                return;
+            }
+
+            if (count_raw > store_cap) return error.InvalidState;
+            const count: usize = count_raw;
+            // Exactly the entries and nothing after them (`count` is capped, no overflow).
+            if (bytes.len - off != count * skipped_entry_length) return error.InvalidState;
+
+            var map: std.AutoHashMapUnmanaged(SkippedKey, [message_key_length]u8) = .empty;
+            errdefer {
+                var it = map.valueIterator();
+                while (it.next()) |mk| std.crypto.secureZero(u8, mk);
+                map.deinit(allocator);
+            }
+            try map.ensureTotalCapacity(allocator, count_raw);
+            for (0..count) |_| {
+                const e = try take(bytes, &off, skipped_entry_length);
+                const key: SkippedKey = .{
+                    .dh = e[0..key_length].*,
+                    .n = std.mem.readInt(u32, e[key_length..][0..4], .little),
+                };
+                const gop = map.getOrPutAssumeCapacity(key);
+                if (gop.found_existing) return error.InvalidState;
+                gop.value_ptr.* = e[key_length + 4 ..][0..message_key_length].*;
+            }
+
+            out.* = .{
+                .dhs = .{ .secret_key = sk, .public_key = X25519.recoverPublicKey(sk) },
+                .dhr = dhr,
+                .rk = rk,
+                .cks = cks,
+                .ckr = ckr,
+                .ns = std.mem.readInt(u32, counters[0..4], .little),
+                .nr = std.mem.readInt(u32, counters[4..8], .little),
+                .pn = std.mem.readInt(u32, counters[8..12], .little),
+                .ad = ad,
+                .mkskipped = map,
+                .chains = chains_local,
+                .chain_count = 0,
+            };
+        }
+
+        fn removeSkipped(self: *Self, key: SkippedKey) void {
+            if (self.mkskipped.fetchRemove(key)) |kv| {
+                var v = kv.value;
+                std.crypto.secureZero(u8, &v);
+            }
+        }
+    };
+}
+
+/// The default suite's session — this module's original API, unchanged.
+pub const State = Session(default_suite);
+
+const no_mac: []const u8 = &.{};
 
 // ── the mutable scalar state, copied for transactional decrypt ──────────
 
@@ -662,7 +1300,7 @@ const Scalars = struct {
     nr: u32,
     pn: u32,
 
-    fn from(s: *const State) Scalars {
+    fn from(s: anytype) Scalars {
         return .{
             .dhs = s.dhs,
             .dhr = s.dhr,
@@ -682,7 +1320,7 @@ const Scalars = struct {
         if (w.ckr) |*ck| std.crypto.secureZero(u8, ck);
     }
 
-    fn commitTo(w: *const Scalars, s: *State) void {
+    fn commitTo(w: *const Scalars, s: anytype) void {
         s.dhs = w.dhs;
         s.dhr = w.dhr;
         s.rk = w.rk;
@@ -696,10 +1334,12 @@ const Scalars = struct {
 
 /// Skip (and stash) message keys of the CURRENT receiving chain up to
 /// `until` (spec SkipMessageKeys). Fails closed if `until` is behind our
-/// position with no derivable key, if it would exceed `max_skip` in one
-/// step, or if the store would exceed `max_skip_store`. The DoS caps are
+/// position with no derivable key, if it would exceed `max_skip_v` in one
+/// step, or if the store would exceed `max_store`. The DoS caps are
 /// checked before any `KDF_CK`/allocation.
 fn skipMessageKeys(
+    comptime max_skip_v: u32,
+    comptime max_store: usize,
     work: *Scalars,
     allocator: std.mem.Allocator,
     pending: *std.ArrayList(SkippedEntry),
@@ -714,9 +1354,9 @@ fn skipMessageKeys(
         return error.MessageKeyNotAvailable;
     }
     if (until < work.nr) return error.MessageKeyNotAvailable; // replay / consumed
-    if (until - work.nr > max_skip) return error.TooManySkippedMessages;
+    if (until - work.nr > max_skip_v) return error.TooManySkippedMessages;
     while (work.nr < until) : (work.nr += 1) {
-        if (store_len + pending.items.len >= max_skip_store) return error.TooManySkippedMessages;
+        if (store_len + pending.items.len >= max_store) return error.TooManySkippedMessages;
         const step = kdfCk(work.ckr.?);
         try pending.append(allocator, .{
             .key = .{ .dh = work.dhr.?, .n = work.nr },
@@ -726,17 +1366,16 @@ fn skipMessageKeys(
     }
 }
 
-/// DH ratchet step (spec DHRatchet): rotate `PN`, reset counters, adopt
-/// the sender's new ratchet public key, derive the new RECEIVING chain
-/// from a DH with our current key, then generate a fresh sending keypair
-/// and derive the new SENDING chain.
-fn dhRatchet(work: *Scalars, header: Header, io: std.Io) DecryptError!void {
-    work.pn = work.ns;
+/// DH ratchet step (spec DHRatchet): reset counters, adopt the sender's new
+/// ratchet public key, derive the new RECEIVING chain from a DH with our
+/// current key, then generate a fresh sending keypair and derive the new
+/// SENDING chain. The caller rotates `PN` first where the model has one.
+fn dhRatchet(comptime info: []const u8, work: *Scalars, remote_dh: [key_length]u8, io: std.Io) DecryptError!void {
     work.ns = 0;
     work.nr = 0;
-    work.dhr = header.dh;
+    work.dhr = remote_dh;
 
-    const dh_recv = X25519.scalarmult(work.dhs.secret_key, header.dh) catch
+    const dh_recv = X25519.scalarmult(work.dhs.secret_key, remote_dh) catch
         return error.KeyAgreementFailed;
     // The post-compromise-security half of the ratchet: this is the key
     // whose freshness is supposed to lock an attacker who learned the old
@@ -744,10 +1383,10 @@ fn dhRatchet(work: *Scalars, header: Header, io: std.Io) DecryptError!void {
     var new_dhs: X25519.KeyPair = undefined;
     generateKeyPair(io, &new_dhs);
     defer std.crypto.secureZero(u8, &new_dhs.secret_key);
-    const dh_send = X25519.scalarmult(new_dhs.secret_key, header.dh) catch
+    const dh_send = X25519.scalarmult(new_dhs.secret_key, remote_dh) catch
         return error.KeyAgreementFailed;
 
-    const step = rootRatchet(work.rk, dh_recv, dh_send);
+    const step = rootRatchetWithInfo(info, work.rk, dh_recv, dh_send);
     work.dhs = new_dhs;
     work.rk = step.rk;
     work.ckr = step.ckr;
@@ -796,7 +1435,9 @@ const RootRatchetStep = struct {
 /// into the second call instead of the freshly derived one, leaves Alice and
 /// Bob agreeing with each other while diverging from every other
 /// implementation. `interop_vectors.zig` anchors it against libsignal's
-/// `RootKey::create_chain` pair.
+/// `RootKey::create_chain` pair. (For Olm the same two calls are what
+/// vodozemac's `RootKey::advance` on receive and `RemoteRootKey::advance` on
+/// the next send compute, one after the other.)
 fn rootRatchetWithInfo(
     comptime info: []const u8,
     rk: [root_key_length]u8,
@@ -833,9 +1474,9 @@ const KeyNonce = struct { key: [aead_key_length]u8, nonce: [aead_nonce_length]u8
 /// Expand `MK` into an AEAD key + nonce (never uses `MK` as a raw cipher
 /// key). `MK` is a uniform HMAC output, so it serves directly as the
 /// HKDF PRK for a single Expand.
-fn aeadKeyNonce(mk: [message_key_length]u8) KeyNonce {
+fn aeadKeyNonceWith(comptime info: []const u8, mk: [message_key_length]u8) KeyNonce {
     var okm: [aead_key_length + aead_nonce_length]u8 = undefined;
-    HkdfSha256.expand(&okm, aead_info, mk);
+    HkdfSha256.expand(&okm, info, mk);
     const result: KeyNonce = .{
         .key = okm[0..aead_key_length].*,
         .nonce = okm[aead_key_length..].*,
@@ -844,14 +1485,41 @@ fn aeadKeyNonce(mk: [message_key_length]u8) KeyNonce {
     return result;
 }
 
-fn aeadAad(header: Header, ad: [associated_data_length]u8) [associated_data_length + Header.encoded_length]u8 {
-    var aad: [associated_data_length + Header.encoded_length]u8 = undefined;
-    aad[0..associated_data_length].* = ad;
-    aad[associated_data_length..].* = header.toBytes();
+fn aeadKeyNonce(mk: [message_key_length]u8) KeyNonce {
+    return aeadKeyNonceWith(aead_info, mk);
+}
+
+fn aeadAadFor(comptime ad_len: usize, header: Header, ad: [ad_len]u8) [ad_len + Header.encoded_length]u8 {
+    var aad: [ad_len + Header.encoded_length]u8 = undefined;
+    aad[0..ad_len].* = ad;
+    aad[ad_len..].* = header.toBytes();
     return aad;
 }
 
+fn aeadAad(header: Header, ad: [associated_data_length]u8) [associated_data_length + Header.encoded_length]u8 {
+    return aeadAadFor(associated_data_length, header, ad);
+}
+
 /// Returns `ciphertext ‖ tag` (heap-owned).
+fn aeadSealWith(
+    comptime info: []const u8,
+    comptime ad_len: usize,
+    allocator: std.mem.Allocator,
+    mk: [message_key_length]u8,
+    header: Header,
+    plaintext: []const u8,
+    ad: [ad_len]u8,
+) std.mem.Allocator.Error![]u8 {
+    const out = try allocator.alloc(u8, plaintext.len + tag_length);
+    var kn = aeadKeyNonceWith(info, mk);
+    defer std.crypto.secureZero(u8, &kn.key);
+    const aad = aeadAadFor(ad_len, header, ad);
+    var tag: [tag_length]u8 = undefined;
+    ChaCha20Poly1305.encrypt(out[0..plaintext.len], &tag, plaintext, &aad, kn.nonce, kn.key);
+    out[plaintext.len..][0..tag_length].* = tag;
+    return out;
+}
+
 fn aeadSeal(
     allocator: std.mem.Allocator,
     mk: [message_key_length]u8,
@@ -859,33 +1527,28 @@ fn aeadSeal(
     plaintext: []const u8,
     ad: [associated_data_length]u8,
 ) std.mem.Allocator.Error![]u8 {
-    const out = try allocator.alloc(u8, plaintext.len + tag_length);
-    var kn = aeadKeyNonce(mk);
-    defer std.crypto.secureZero(u8, &kn.key);
-    const aad = aeadAad(header, ad);
-    var tag: [tag_length]u8 = undefined;
-    ChaCha20Poly1305.encrypt(out[0..plaintext.len], &tag, plaintext, &aad, kn.nonce, kn.key);
-    out[plaintext.len..][0..tag_length].* = tag;
-    return out;
+    return aeadSealWith(aead_info, associated_data_length, allocator, mk, header, plaintext, ad);
 }
 
 /// Opens `ciphertext ‖ tag`. Fail-closed: a bad tag, wrong AD, or a
 /// too-short buffer all return `error.MessageAuthenticationFailed` and
 /// leak no partial plaintext.
-fn aeadOpen(
+fn aeadOpenWith(
+    comptime info: []const u8,
+    comptime ad_len: usize,
     allocator: std.mem.Allocator,
     mk: [message_key_length]u8,
     header: Header,
     ciphertext: []const u8,
-    ad: [associated_data_length]u8,
+    ad: [ad_len]u8,
 ) DecryptError![]u8 {
     if (ciphertext.len < tag_length) return error.MessageAuthenticationFailed;
     const ct_len = ciphertext.len - tag_length;
     const tag: [tag_length]u8 = ciphertext[ct_len..][0..tag_length].*;
 
-    var kn = aeadKeyNonce(mk);
+    var kn = aeadKeyNonceWith(info, mk);
     defer std.crypto.secureZero(u8, &kn.key);
-    const aad = aeadAad(header, ad);
+    const aad = aeadAadFor(ad_len, header, ad);
 
     const pt = try allocator.alloc(u8, ct_len);
     ChaCha20Poly1305.decrypt(pt, ciphertext[0..ct_len], tag, &aad, kn.nonce, kn.key) catch {
@@ -893,6 +1556,33 @@ fn aeadOpen(
         return error.MessageAuthenticationFailed;
     };
     return pt;
+}
+
+fn aeadOpen(
+    allocator: std.mem.Allocator,
+    mk: [message_key_length]u8,
+    header: Header,
+    ciphertext: []const u8,
+    ad: [associated_data_length]u8,
+) DecryptError![]u8 {
+    return aeadOpenWith(aead_info, associated_data_length, allocator, mk, header, ciphertext, ad);
+}
+
+// ── AES-256-CBC + HMAC-SHA256 key material (Olm, OMEMO) ─────────────────
+
+/// `enc_key(32) ‖ auth_key(32) ‖ iv(16)` = HKDF-SHA256(salt = 32 zero bytes,
+/// ikm = MK, `info`, 80 bytes) — Olm spec "Message encryption" (`"OLM_KEYS"`),
+/// XEP-0384 `ENCRYPT` (`"OMEMO Message Key Material"`).
+const CbcKeys = struct { enc: [32]u8, auth: [32]u8, iv: [16]u8 };
+
+fn cbcKeys(comptime info: []const u8, mk: [message_key_length]u8) CbcKeys {
+    const zero_salt: [32]u8 = @splat(0);
+    var prk = HkdfSha256.extract(&zero_salt, &mk);
+    defer std.crypto.secureZero(u8, &prk);
+    var okm: [80]u8 = undefined;
+    defer std.crypto.secureZero(u8, &okm);
+    HkdfSha256.expand(&okm, info, prk);
+    return .{ .enc = okm[0..32].*, .auth = okm[32..64].*, .iv = okm[64..80].* };
 }
 
 // ═══════════════════════════════════════════════════════════════════════

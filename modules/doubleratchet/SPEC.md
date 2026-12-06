@@ -40,11 +40,54 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 
 **Out of scope (owner 2026-12-06):** compatibility with the Signal network; zig-libs targets open networks (Matrix `olm`/`megolm`, XMPP `omemo`).
 
+**Generic over a `Suite` (owner decision 2026-12-06).** The engine is `Session(comptime suite: Suite)`; `State` is
+`Session(default_suite)`, the instantiation documented in the rest of this file, byte for byte what the module did before
+(KATs, interop vectors, the version-1 state encoding). The suite exists so the coming profile modules `olm` (Matrix Olm,
+vodozemac-compatible) and `omemo` (XMPP OMEMO 2, XEP-0384) reuse ONE ratchet engine instead of copying it. A `Suite` fixes
+the `KDF_RK` `info`, the message protection (ChaCha20-Poly1305, or AES-256-CBC + HMAC-SHA256 with the MAC truncated to
+`mac_length`), the associated-data length, the receive model and, for the MAC protection, the profile's `mac_input`
+function. KDF_RK = HKDF-SHA256(salt = RK, ikm = DH) → `RK' ‖ CK` and KDF_CK = HMAC(CK, 0x01) → MK, HMAC(CK, 0x02) → CK'
+are common to all three instantiations (Olm spec, XEP-0384 "Double Ratchet", this module's default). The engine never
+frames wire messages: `Message` is `(header, ciphertext, mac)` and the profile serialises it.
+
 `ratchet.zig` is a full Double Ratchet (`State`, `initAlice`/`initBob`/`encrypt`/`decrypt`, `KDF_RK`/`KDF_CK`, the DH and
 symmetric-key ratchets, `max_skip`-bounded out-of-order handling, a transactional fail-closed `decrypt`, a versioned state
 codec). It takes `SK` (the initial root key) and `AD` as plain bytes and imports no key-agreement module: the usual source
 is the `x3dh` module (X3DH or PQXDH), used by this module's end-to-end test as a test-only dependency. The ratchet key draw
 is a private copy of `x3dh.generateKeyPair` (same fail-closed `entropy.fill` seed, same dead-stack burn).
+
+## Suites (`ratchet.Suite`)
+
+- **`.chacha20poly1305`** (default suite): see below. **`.aes256cbc_hmac_sha256`**: `enc_key(32) ‖ auth_key(32) ‖ iv(16)` =
+  HKDF-SHA256(salt = 32 zero bytes, ikm = MK, `info`, 80 bytes); ciphertext = AES-256-CBC (`aescbc`) with PKCS#7; tag =
+  HMAC-SHA256(`auth_key`, `AD ‖ suite.mac_input(header, ciphertext)`)`[0..mac_length]`. `decrypt` compares the tag in constant time
+  before the first block is decrypted, so padding is never examined on unauthenticated bytes; a wrong-length tag, a bad tag,
+  a ciphertext that is empty or not block-aligned and invalid padding behind a valid tag are all
+  `MessageAuthenticationFailed`, and nothing is mutated. The `mac_input` bytes are public and heap-owned by the callee's allocator
+  argument (the engine frees them).
+- **Receive model `.spec`** (default; OMEMO): Signal's MKSKIPPED logic exactly as documented in the next section.
+- **Receive model `.chains`** (Olm), mirroring vodozemac 0.12.0 `src/olm/session/{mod.rs, receiver_chain.rs}` (Apache-2.0,
+  read for behaviour): no `pn` on the wire (the engine writes 0 and ignores it); receiving chains are looked up by the
+  header's ratchet key; an unknown key performs one DH ratchet step and pushes a NEW chain (the old one is kept, the oldest
+  of `max_chains` is evicted; messages of an evicted chain are then refused after a discarded DH step); in a known chain
+  `n - chain.n > max_gap` is rejected before any derivation, `n < chain.n` needs a stored key (else
+  `MessageKeyNotAvailable`), `n >= chain.n` advances the chain storing only the last `max_keys_per_chain` keys before `n`
+  (older ones are dropped without expansion) and evicting the oldest stored key of a full chain; the stored key is removed
+  only after the tag verifies. Everything is committed after authentication only. Deviations, all fail-closed: counters are
+  `u32` (a header with `n = 0xFFFFFFFF` is refused) and for a new chain the gap check runs before the DH step (only which
+  error wins differs when both a gap and a low-order key are present).
+- **Init from chains** (`initSenderFromChain`, `initReceiverFromChain`) seed `RK`/`CK` directly from a key agreement that
+  yields them (Olm: `R0 ‖ C0` = HKDF(0, S, "OLM_ROOT", 64)). The receiver's sending half runs eagerly:
+  `KDF_RK(rk, DH(DHs, remote))` with a fresh `DHs`. vodozemac does the same derivation lazily at the first send
+  (`InactiveDoubleRatchet::activate`), and a DH step on receive is the same two chained `KDF_RK` calls in both
+  (`rootRatchetWithInfo`), so the derived bytes are identical; only when the new ratchet key is drawn differs.
+- **State encoding.** `default_suite`: version 1, unchanged (below). Any other suite: version 2 = `2 ‖ SHA-256(name)[0..8] ‖
+  flags ‖ dhs_secret ‖ rk ‖ ad(ad_length) ‖ ns ‖ nr ‖ pn ‖ [dhr] ‖ [cks] ‖ [ckr] ‖ count(4)` then, `.spec`: skipped entries
+  as below; `.chains`: `count` chains of `dh(32) ‖ ck(32) ‖ n(4) ‖ nkeys(4) ‖ nkeys × (index(4) ‖ mk(32))`, oldest first (no
+  allocation; at most `max_chains` and `max_keys_per_chain`). The decoder refuses a wrong version or name tag, a count over
+  the suite's limit, a stored index at or beyond the chain's `n`, duplicate indices or chain keys, a `CKr` in the chains
+  model, and `DHr` not equal to the newest chain's key. The name `default_suite.name` is reserved for the default parameters
+  (a compile error otherwise).
 
 ## Double Ratchet (`ratchet.zig`)
 
@@ -144,6 +187,18 @@ is a private copy of `x3dh.generateKeyPair` (same fail-closed `entropy.fill` see
 
 ## Verification
 
+- **Suites** (`src/suite_test.zig`): an Olm-shaped suite (`OLM_RATCHET`, `OLM_KEYS`, 8-byte MAC, empty AD, vodozemac's chain
+  limits) and an OMEMO-shaped one (16-byte MAC, 64-byte AD, `.spec`) with a test-local `mac_input`: round trips over many
+  ratchet turns from both constructors; out of order in any order; every reject path (each MAC byte, truncated / empty /
+  over-long MAC, flipped ciphertext, shortened ciphertext, rewritten `pn`/`n`/`dh`, a low-order key, `n = 0xFFFFFFFF`, replay,
+  `max_gap` for a known and a new chain, `max_keys_per_chain`, a sixth chain evicting the first) each leaving the state's
+  encoding byte-for-byte unchanged; a valid MAC over invalid padding / a ragged ciphertext refused; the message key,
+  CBC ciphertext and MAC recomputed independently with `std` HKDF/HMAC/AES (written separately from the engine) and the
+  receiver's `RK'`/`CKs` checked against `HKDF(salt = rk, DH)`; the version-2 codec (round trip, re-encoding, name tag, every
+  truncation, tag byte, version, cross-suite load, chain-structure damage, allocation failures) and the default state's
+  version-1 bytes assembled by hand. **No cross-implementation vector for these suites exists in this module yet**
+  (the `olm` module's vodozemac oracle is the next wave): the CBC-HMAC and chains paths are self-consistent and spec-derived
+  only.
 - **Run:** `scripts/modtest doubleratchet` (Debug, LLVM); `zig fmt --check modules/doubleratchet/`.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Double Ratchet** (`src/ratchet.zig`, `src/end_to_end_test.zig`): a full interleaved Alice<->Bob session forcing repeated DH ratchets, every message round-tripping (seeded from random `SK`/`AD` in the unit tests and from a live X3DH agreement in `end_to_end_test.zig`); out-of-order delivery within a chain and across a DH-ratchet boundary (the skipped-key store drains back to empty); `max_skip` giant-`N` rejection with the state untouched and no OOM; the store holding exactly `max_skip_store` keys and refusing the next; a tamper battery (flipped ciphertext, wrong `AD`, rewritten header `PN`, truncated buffer all fail closed and the genuine message still decrypts afterwards); replay of a consumed message refused; a message under a ratchet key with no receiving chain; header codec round trip and wrong-length rejection; the `KDF_CK` 0x01/0x02 constants; the state codec (mid-conversation round trip of both sides with skipped keys, byte-identical continuation, every truncation, bad version, oversize count, trailing byte, allocation failures).
@@ -183,6 +238,10 @@ body depth (ReleaseFast): 3-6 KiB; the burns are 8-16 KiB. Secret inputs (`sk`, 
 logs and derives each draw), so the new ratchet key is a needle, together with `SK`, the DH outputs, the root / chain /
 message / AEAD keys. Each set has a control needle. ReleaseFast only.
 
+The burns were sized on the default suite; a `.chains`/CBC-HMAC `decrypt` additionally holds a working copy of one
+receiver chain (about `max_keys_per_chain * 36` bytes) and the AES/HMAC contexts on its frame, and its residue is not probed
+by `stackprobe_test.zig` (default suite only) — not measured for the new suites.
+
 Not covered: the long-lived `ratchet.State` (root / chain keys, the DH secret and the skipped-key store live there by
 design, zeroed by `deinit`); a caller's own frames and the heap; registers and the red zone below the stack pointer.
 
@@ -192,6 +251,12 @@ design, zeroed by `deinit`); a caller's own frames and the heap; registers and t
   carries the ratchet key and counters in the clear), so a Signal-shaped session has no header keys to derive.
 - Compatibility with the Signal network, including interop of the persisted state with libsignal's `SessionStructure`:
   see Design.
+- **Wire framing and the profiles.** The engine never serialises a message: the Olm message / pre-key message formats,
+  the OMEMO `OMEMOMessage` / `OMEMOAuthenticatedMessage` protobufs, session ids and the Olm/OMEMO key agreements belong to
+  the `olm` / `omemo` profile modules (not written yet); a profile passes its serialiser as `Suite.mac_input`. Olm/OMEMO
+  byte-compatibility of the suites is therefore NOT claimed here until those modules' cross-implementation vectors exist.
+- Interop of the version-2 state encoding with vodozemac's pickles or any OMEMO library's storage (own layout, as version 1).
+- Header encryption also for the new suites (neither Olm nor OMEMO uses it).
 
 ## Backlog / deferred
 

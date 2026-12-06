@@ -312,3 +312,127 @@ test "fuzz driver: DOUBLERATCHET_FUZZ (state)" {
 test "fuzz harness: state, 200 seeds, reaches every outcome" {
     try StateMark.reach(fuzzState, "doubleratchet-state", 200);
 }
+
+// ── CBC-HMAC / chains sessions (Olm-shaped suite) ──────────────────────────
+
+const suite_t = @import("suite_test.zig");
+const Olm = suite_t.Olm;
+
+const OlmMark = Marker(enum { delivered, reversed, flipped_refused, replay_refused, bob_replied, mac_refused, chains_full, codec_round_trip, codec_refused });
+
+/// `header ‖ mac(8) ‖ ciphertext` — the harness's own wire (framing is a profile's job).
+fn deliverOlm(gpa: std.mem.Allocator, io: std.Io, rx: *Olm, wire: []const u8) ![]u8 {
+    if (wire.len < rat.Header.encoded_length + 8) return error.InvalidHeader;
+    const h = try rat.Header.fromBytes(wire[0..rat.Header.encoded_length]);
+    const mac = wire[rat.Header.encoded_length..][0..8];
+    return rx.decrypt(gpa, h, wire[rat.Header.encoded_length + 8 ..], mac, io);
+}
+
+fn fuzzOlm(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    var raw: [24]u8 = undefined;
+    const raw_len: usize = src.slice(&raw);
+    var knobs: Cursor = .{ .bytes = raw[0..raw_len] };
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var rk: [32]u8 = undefined;
+    var ck: [32]u8 = undefined;
+    expand(&knobs, &rk);
+    expand(&knobs, &ck);
+    const t0 = try keyPair(&knobs);
+    var alice: Olm = undefined;
+    Olm.initSenderFromChain(&rk, &ck, .{}, &t0, &alice);
+    defer alice.deinit(gpa);
+    var bob: Olm = undefined;
+    try Olm.initReceiverFromChain(&rk, &ck, .{}, t0.public_key, io, &bob);
+    defer bob.deinit(gpa);
+
+    // Many short turns, so the chain store overflows (5 chains) in the longer runs.
+    const turns = knobs.ranged(2, 9);
+    var turn: usize = 0;
+    while (turn < turns) : (turn += 1) {
+        const a_sends = turn % 2 == 0;
+        const tx = if (a_sends) &alice else &bob;
+        const rx = if (a_sends) &bob else &alice;
+        const count = knobs.ranged(1, 3);
+        var wires: [3][]u8 = undefined;
+        var pts: [3][24]u8 = undefined;
+        var plens: [3]usize = undefined;
+        for (0..count) |i| {
+            expand(&knobs, &pts[i]);
+            plens[i] = knobs.ranged(0, 24);
+            const m = try tx.encrypt(gpa, pts[i][0..plens[i]]);
+            defer m.deinit(gpa);
+            wires[i] = try gpa.alloc(u8, rat.Header.encoded_length + 8 + m.ciphertext.len);
+            wires[i][0..rat.Header.encoded_length].* = m.header.toBytes();
+            wires[i][rat.Header.encoded_length..][0..8].* = m.mac[0..8].*;
+            @memcpy(wires[i][rat.Header.encoded_length + 8 ..], m.ciphertext);
+        }
+        defer for (0..count) |i| gpa.free(wires[i]);
+        const reverse = knobs.byte() & 1 == 1;
+        if (reverse) OlmMark.mark(.reversed);
+        for (0..count) |k| {
+            const i = if (reverse) count - 1 - k else k;
+            {
+                const copy = try gpa.dupe(u8, wires[i]);
+                defer gpa.free(copy);
+                const at = flipBit(&knobs, copy);
+                if (deliverOlm(gpa, io, rx, copy)) |p| {
+                    gpa.free(p);
+                    return error.FlippedMessageAccepted;
+                } else |_| OlmMark.mark(.flipped_refused);
+                if (at >= rat.Header.encoded_length and at < rat.Header.encoded_length + 8) OlmMark.mark(.mac_refused);
+            }
+            const p = deliverOlm(gpa, io, rx, wires[i]) catch return error.GenuineMessageRefused;
+            defer gpa.free(p);
+            if (!std.mem.eql(u8, p, pts[i][0..plens[i]])) return error.PlaintextDiffers;
+            OlmMark.mark(.delivered);
+            if (deliverOlm(gpa, io, rx, wires[i])) |p2| {
+                gpa.free(p2);
+                return error.ReplayAccepted;
+            } else |_| OlmMark.mark(.replay_refused);
+        }
+        if (!a_sends) OlmMark.mark(.bob_replied);
+    }
+
+    // Only the longest runs fill the chain store (and evict the oldest chain).
+    if (bob.chain_count == 5) OlmMark.mark(.chains_full);
+
+    // The codec: round trip, then a damaged copy is a verdict, never a panic.
+    const subject = if (knobs.byte() & 1 == 1) &alice else &bob;
+    const buf = try gpa.alloc(u8, Olm.max_encoded_length + 1);
+    defer {
+        std.crypto.secureZero(u8, buf);
+        gpa.free(buf);
+    }
+    const scratch = try gpa.alloc(u8, Olm.max_encoded_length + 1);
+    defer {
+        std.crypto.secureZero(u8, scratch);
+        gpa.free(scratch);
+    }
+    const wire = try subject.toBytes(buf);
+    var back: Olm = undefined;
+    Olm.fromBytes(gpa, wire, &back) catch return error.GenuineStateRefused;
+    {
+        defer back.deinit(gpa);
+        const again = try back.toBytes(scratch);
+        if (!std.mem.eql(u8, wire, again)) return error.RoundTripDiffers;
+        OlmMark.mark(.codec_round_trip);
+    }
+    const n = damage(src, scratch, wire);
+    if (Olm.fromBytes(gpa, scratch[0..n], &back)) |_| {
+        defer back.deinit(gpa);
+        if (back.encodedLength() != n) return error.AcceptedLengthDiffers;
+    } else |_| OlmMark.mark(.codec_refused);
+}
+
+test "fuzz: doubleratchet CBC-HMAC / chains sessions, genuine accepted / damaged refused" {
+    try testing.fuzz({}, smithWrap(fuzzOlm), .{});
+}
+test "fuzz driver: DOUBLERATCHET_FUZZ (olm-shaped)" {
+    try fuzz_driver.run(fuzzOlm, .{ .prefix = "DOUBLERATCHET_FUZZ", .name = "doubleratchet-olm", .scale = 2 });
+}
+test "fuzz harness: olm-shaped, 200 seeds, reaches every outcome" {
+    try OlmMark.reach(fuzzOlm, "doubleratchet-olm", 200);
+}
