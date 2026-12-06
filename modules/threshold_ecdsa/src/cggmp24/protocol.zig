@@ -268,7 +268,10 @@ pub const CoreKeyShare = struct {
     /// The key's chain code (`DirtyKeyInfo::chain_code`), set when keygen ran with
     /// `KeygenOptions.hd_wallet = .on`; null: the key is not HD-capable. Public — with the
     /// shared public key it is the wallet's extended public key — but it is what links the
-    /// derived keys to one wallet, so keep it as private as the addresses.
+    /// derived keys to one wallet, so keep it as private as the addresses. Every keygen party
+    /// knows it. BIP-32 caveat: chain code + public key give every child's additive shift, so
+    /// anyone who also learns ONE full child private key (a leaked or reconstructed child key)
+    /// recovers the parent private key (`parent = child − shift`).
     chain_code: ?hd.ChainCode = null,
 
     /// `extended_public_key()`: `(shared_public_key, chain_code)`, null without a chain code.

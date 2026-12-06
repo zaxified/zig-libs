@@ -94,6 +94,8 @@ pub const HdWallet = enum {
 
 /// Run-time options of a keygen (all parties must agree).
 pub const KeygenOptions = struct {
+    /// `.on` gives the key a chain code (`CoreKeyShare.chain_code`; see the BIP-32 caveat
+    /// there). Every party must pass the same value.
     hd_wallet: HdWallet = .off,
 };
 
@@ -311,7 +313,8 @@ pub const Party = struct {
             }
             s.* = acc.toBytes(.big);
         }
-        // threshold.rs:194-201: the chain code after the polynomial, before the nonce
+        // threshold.rs:194-201: the chain code after the polynomial, before the nonce.
+        // Not secret: this contribution is revealed in round 2, so it is not wiped.
         var chain_code: ?[32]u8 = null;
         if (options.hd_wallet == .on) {
             chain_code = @as([32]u8, undefined);

@@ -949,6 +949,8 @@ GG20's "one-round" online signing is one round of messages, not one unit of work
 
 ## Backlog / deferred
 
+- **cggmp24 hd: path commitment (hardening beyond the crate).** A signer on another derivation path is blamed only when it is signer 0; otherwise the run fails with `InvalidPsi` against the honest signer 0 or `MismatchedDelta` with no blame (the crate behaves the same). Hashing the path into the sid or the echo would name the deviating signer, at the cost of byte-exactness with the crate's transcripts — decide when the module surface is settled.
+- **cggmp24 hd: SLIP-10 retry branch** (`I_L ≥ q` or an identity child) is implemented but no test reaches it (probability ~2^-127); a test hook that forces the branch would cover it.
 - *BOUNCED (owner):* **Independent cryptographic review** of the implemented constructions (GG18 Appendix A proofs, the Fiat-Shamir instantiations, `PdlProof`, the presigning composition) before production use: the questions A1–A9 are itemized in "Auditor brief". Signing inherits it, being built on `zkproofs.zig`'s checked MtA/MtAwc. The tests show self-consistency and the reject contract, not soundness against an unbounded malicious prover.
 
 ## Verification

@@ -21,8 +21,12 @@
 //!
 //! HD wallets (`signing.rs:746-758`): with a derivation path the signers sign for the child
 //! key `pk + δ·G`, δ the path's additive shift (`hd.zig`): signer 0's weighted public share
-//! becomes `X_0 + δ·G` and, at signer 0 only, `x_0 + δ`. Presignatures are bound to the
-//! child key of the path they were generated with.
+//! becomes `X_0 + δ·G` and, at signer 0 only, `x_0 + δ`. A presignature is only usable for
+//! the child key of the path it was generated with; nothing in it records that path, so the
+//! caller keeps the binding (as with the crate). A signer that uses another path than the
+//! rest is detected only through the proofs: blamed when it is signer 0, otherwise the run
+//! fails (`InvalidPsi` blaming signer 0, or `MismatchedDelta`) without naming it. All
+//! signers must agree on the path out of band (it is not in the sid or the echo).
 
 const std = @import("std");
 const common = @import("common.zig");
@@ -86,7 +90,8 @@ pub const SignOptions = struct {
     /// (`SigningBuilder::set_derivation_path`); null: the key itself. Needs a key share
     /// with a chain code (`keygen.KeygenOptions.hd_wallet = .on`). The signature verifies
     /// under `CoreKeyShare.deriveChildPublicKey(path)` (= `Signer.pk`). Borrowed during
-    /// `Signer.initWith` only.
+    /// `Signer.initWith` only. Cost: one HMAC-SHA512 and one point multiplication per index,
+    /// with no length limit — bound it before taking a path from an untrusted request.
     derivation_path: ?[]const u32 = null,
 };
 
