@@ -30,10 +30,10 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [mikelodder7/paillier-rs](https://github.com/mikelodder7/paillier-rs) | Rust | Apache-2.0 | 19 | pushed 2024-11 | Small Rust crate *(README not read)*. |
 | [taurusgroup/multi-party-sig `pkg/paillier`](https://github.com/taurusgroup/multi-party-sig) | Go | Apache-2.0 | 392 | pushed 2025-09 | Paillier as used by CGGMP, on constant-time `saferith` arithmetic; ships with safe-prime key generation and ZK proofs in the same repository (the README lists constant-time arithmetic as a feature). |
 | Zig `std.crypto.ff` | Zig | MIT | — | Zig 0.16.0 | Bigint primitives only; no Paillier. |
-| sibling [`threshold_ecdsa`](../threshold_ecdsa/README.md) | Zig | this repo | — | — | Where the proofs (Alice/Bob range, MtA, Πprm/Πmod) and safe-prime aux generation live; not in this module by design. |
+| sibling [`threshold_ecdsa`](../threshold_ecdsa/README.md) | Zig | this repo | — | — | CGGMP24 threshold ECDSA with its own Paillier arithmetic and proofs (Πenc, Πaff-g, Πmod, Πfac, Πprm) on `montint`; independent of this module since 2026-12-07. Proofs are not in this module by design. |
 
 
-**Where we are ahead:** the only Zig Paillier found (search "paillier", language Zig, 2026-09-30, returned nothing); constant-time ladder for the secret exponent (`montint`, ctgrind harness with recorded residuals); Paillier-CRT decrypt when the key carries its factors (~3.4x on top of the Montgomery speedup, per SPEC); `fromPrimes` validates primality and prime closeness and refuses `gcd(n, φ(n)) != 1`; `fromBytes` refuses moduli under 512 bits; value-exact cross-check against `phe` at toy size and a differential Python oracle at 512 bits (`tools/oracle_paillier.py`, 0 mismatches); `rerandomize` (`phe`'s `obfuscate`). **Where we are behind:** plaintexts are raw residues `Fe`, with the signed helpers (`negate`, `subCiphertexts`, `fromSigned`/`toSigned` in `phe`'s `n // 3 - 1` convention) but no fixed-point/float encoding as in `phe`; no packed encoding (rust-paillier, → Backlog); no JSON/structured key format (bytes codecs only, by design); no ZK proofs (deliberately in `threshold_ecdsa`).
+**Where we are ahead:** the only Zig Paillier found (search "paillier", language Zig, 2026-09-30, returned nothing); constant-time ladder for the secret exponent (`montint`, ctgrind harness with recorded residuals); Paillier-CRT decrypt when the key carries its factors (~3.4x on top of the Montgomery speedup, per SPEC); `fromPrimes` validates primality and prime closeness and refuses `gcd(n, φ(n)) != 1`; `fromBytes` refuses moduli under 512 bits; value-exact cross-check against `phe` at toy size and a differential Python oracle at 512 bits (`tools/oracle_paillier.py`, 0 mismatches); `rerandomize` (`phe`'s `obfuscate`). **Where we are behind:** plaintexts are raw residues `Fe`, with the signed helpers (`negate`, `subCiphertexts`, `fromSigned`/`toSigned` in `phe`'s `n // 3 - 1` convention) but no fixed-point/float encoding as in `phe`; no packed encoding (rust-paillier, → Backlog); no JSON/structured key format (bytes codecs only, by design); no ZK proofs (by design; `threshold_ecdsa` has its own).
 
 ## Design & invariants
 
@@ -241,8 +241,9 @@ rows are unchanged by it.
 GG20/CMP threshold-ECDSA does not use raw Paillier ciphertexts directly — it wraps every
 encryption/homomorphic-combination step in a zero-knowledge proof so a malicious co-signer
 can't inject a crafted ciphertext (out-of-range plaintext, wrong-key ciphertext, etc.) into
-the protocol. None of that is in this module; the sibling `threshold_ecdsa` module provides the
-range proofs and MtA (and `dkg` builds on both):
+the protocol. None of that is in this module. The sibling `threshold_ecdsa` (CGGMP24, as the crate cggmp24
+0.7.0) carries its own Paillier arithmetic and proofs and no longer depends on this module
+(2026-12-07; its GG18/GG20 range proofs and MtA, which did, are deleted):
 
 - **Proof of correct Paillier encryption** (that a given ciphertext really does encrypt a
   plaintext the prover knows, in-range).
@@ -297,8 +298,8 @@ range proofs and MtA (and `dkg` builds on both):
 
 ## What is deliberately not done
 
-- **Zero-knowledge proofs, range proofs and MtA** are not here: they live in the sibling
-  `threshold_ecdsa` module (see *Phase-2 boundary*).
+- **Zero-knowledge proofs, range proofs and MtA** are not here (see *Phase-2 boundary*); the
+  sibling `threshold_ecdsa` carries its own.
 - **No malicious-ciphertext robustness**: ciphertexts are malleable by design (see *Threat model*).
 
 ## Backlog / deferred

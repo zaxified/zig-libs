@@ -1479,7 +1479,7 @@ fn k256_verify(pk: &NonZero<Point<E>>, sig: &cggmp24::Signature<S>) -> Value {
 }
 
 // ---------------------------------------------------------------------------------------------
-// reverse: Zig-produced runs (src/cggmp24/zig_run_test.zig, CGGMP24_ZIG_TRANSCRIPT=<dir>)
+// reverse: Zig-produced runs (src/zig_run_test.zig, CGGMP24_ZIG_TRANSCRIPT=<dir>)
 // checked with the crate
 
 #[derive(udigest::Digestable)]

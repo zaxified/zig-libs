@@ -3,9 +3,9 @@
 //!
 //! * `refresh-fixtures <primes.json> <out.json>` runs the crate's
 //!   `threshold::run_threshold_key_refresh` for every shape and writes the Zig test data
-//!   (`modules/dkg/src/testdata/share_refresh.json`).
+//!   (`modules/threshold_ecdsa/src/testdata/share_refresh.json`).
 //! * `refresh-reverse <primes.json> <zig_run_dir>` checks a Zig-produced run
-//!   (`modules/dkg/src/share_refresh_test.zig`, `CGGMP24_ZIG_TRANSCRIPT=<dir>`) with the crate.
+//!   (`modules/threshold_ecdsa/src/share_refresh_test.zig`, `CGGMP24_ZIG_TRANSCRIPT=<dir>`) with the crate.
 //!
 //! Every party draws from `rand_hash::HashRng<Sha256, &str>` seeded with its own string, a
 //! plain byte stream. The crate's round 1 draws, in order: y_ij for every peer j
@@ -55,7 +55,7 @@ fn party_seed(prefix: &str, shape: &str, i: u16) -> &'static str {
 const CRATE_PREFIX: &str = "zig-libs dkg share_refresh oracle:";
 
 /// The trusted dealer (crate `spof`) with aux info from primes.json, on its own HashRng
-/// stream; the Zig dealer reproduces it byte for byte (`cggmp24.spof`, spof.json).
+/// stream; the Zig dealer reproduces it byte for byte (`threshold_ecdsa.spof`, spof.json).
 fn deal(shape_name: &str, n: u16, t: u16, seed: &'static str, primes: &[[Integer; 4]]) -> Vec<KeyShare<S>> {
     assert!(primes.len() >= usize::from(n), "{shape_name}: primes.json has {} parties, need {n}", primes.len());
     let mut rng = hash_rng(seed);
@@ -366,7 +366,7 @@ fn bump_hex(v: &mut Value) {
 
 pub fn cmd_refresh_reverse(primes_path: &Path, dir: &Path) {
     let primes = load_primes(primes_path);
-    let mut report = header("refresh-reverse: Zig-produced share refresh runs (modules/dkg share_refresh_test.zig) checked with the crate");
+    let mut report = header("refresh-reverse: Zig-produced share refresh runs (modules/threshold_ecdsa share_refresh_test.zig) checked with the crate");
     report["upstream"] = json!({ "crate": UPSTREAM, "rev": REV });
     let mut shape_reps = Vec::new();
     for (si, shape) in SHAPES.iter().enumerate() {

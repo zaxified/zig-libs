@@ -307,7 +307,7 @@ What the measurement established, and the design that follows from it:
 ## `prime` — the constant-time prime-candidate toolkit
 
 `montint.prime` (`src/prime.zig`) is the one copy of what a prime search needs besides Miller-Rabin
-(`DynModint.isProbablePrime`); `rsa.generate`, `paillier.generate` and `threshold_ecdsa`'s safe/Blum prime searches
+(`DynModint.isProbablePrime`); `rsa.generate`, `paillier.generate` and `threshold_ecdsa`'s safe-prime search
 call it (three private copies before 2026-12-04). Contents: the odd primes below 1024 (`sieve_primes`, built at comptime) with
 their reciprocals; `bytesModCt` (big-endian remainder by a reciprocal multiplication, `d < 2^32`, no division
 instruction); `sieveRejects` (early exit) and `sieveRejectsCt` (every remainder computed, zero flags OR-ed, one branch
@@ -319,8 +319,8 @@ exponent `gcd(e, p − 1) = 1`, then `isProbablePrime` with `mr_rounds` witnesse
 What each caller picks, as parameters: the modulus type (`generate(Mod, …)`: `rsa` `DynModint(max_modulus_bits)`,
 `paillier` `DynModint(max_bits)`), the Miller-Rabin rounds (64 in both: FIPS 186-5 Table B.1's largest requirement is 44
 at no companion Lucas test; 64 gives a worst-case 4^-64 = 2^-128), and `e` (`rsa`'s public exponent; `null` for
-`paillier`). `threshold_ecdsa` keeps its own candidate loops (safe prime `p̃ = 2p' + 1`, Blum prime `≡ 3 mod 4`: other
-low bits, a second candidate, no `e`) and uses `sieveRejectsCt`, `setBitBe`.
+`paillier`). `threshold_ecdsa` keeps its own candidate loop (safe prime `p = 2x + 1`: other low bits, a second candidate,
+no `e`) and uses `sieveRejectsCt` (its GG18/GG20 Blum-prime loop was deleted on 2026-12-07).
 
 Constant time: a prime search's loop is data-dependent (what it reveals is about REJECTED candidates). On the path of a
 kept candidate the sieve remainders and the `p mod e` residue are multiplications only (a `%`'s latency depends on its
@@ -581,8 +581,8 @@ Consumer build options (CONVENTIONS §4.2):
 - *Requested 2026-12-06 (threshold_ecdsa, cggmp24 layer):* **a safe-prime candidate drawer, `prime.generateSafe`.**
   `generate` draws one candidate; a safe prime needs a joint search: x of `bits − 1` bits (top bit set, odd), p = 2x + 1,
   both sieved (`x mod r ∉ {0, (r − 1)/2}` covers both at once, as fast-paillier's `sieve_generate_safe_primes` does), then
-  Miller-Rabin on x and p. Two private loops exist today: `threshold_ecdsa` `root.generateSafePrime` (GG18/GG20, to be
-  deleted with that layer) and `cggmp24` `aux_info.generateSafePrime` (the crate's shape). Ideal API:
+  Miller-Rabin on x and p. One private loop exists today: `threshold_ecdsa` `aux_info.generateSafePrime` (the cggmp24 crate's shape;
+  the GG18/GG20 `root.generateSafePrime` was deleted with that layer on 2026-12-07). Ideal API:
   `prime.generateSafe(Mod, bits, random, mr_rounds, out_be) void` with the same constant-time contract as `generate`.
   Effort S. Fits `prime`.
 

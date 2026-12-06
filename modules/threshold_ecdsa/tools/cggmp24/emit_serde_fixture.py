@@ -5,7 +5,7 @@
 fixtures/full/{keygen,presign,sign}.json hold every message the crate sent, as serde_json of
 the crate's own types (`Msg` enums, `IncompleteKeyShare`, `PresignaturePublicData`). The Zig
 tests cannot embed files outside `src/`, so this writes the messages and those outputs,
-minified and otherwise unchanged, to src/cggmp24/testdata/serde.json for
+minified and otherwise unchanged, to src/testdata/serde.json for
 `interop_test.zig` / `codec_test.zig` (reader -> Zig types -> binary codec -> writer).
 
     python3 -I tools/cggmp24/emit_serde_fixture.py     (from modules/threshold_ecdsa)
@@ -16,7 +16,7 @@ import sys
 
 here = os.path.dirname(os.path.abspath(__file__))
 full = os.path.join(here, "fixtures", "full")
-out_path = os.path.join(here, "..", "..", "src", "cggmp24", "testdata", "serde.json")
+out_path = os.path.join(here, "..", "..", "src", "testdata", "serde.json")
 
 
 def load(name):

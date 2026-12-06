@@ -178,7 +178,7 @@ The JSON conventions are the same in every file:
 | `fixtures/full/aux_info.json` | 2.2 MB | **no** (gitignored) | full aux-info transcript (15 messages; each Round 2 ≈ 206 KB with Πprm, each Round 3 ≈ 216 KB with Πmod + Πfac) + `AuxInfo` serde (contains the Paillier primes). Regenerate with the command above (deterministic) |
 
 All key material is throwaway test material, and it is secret on purpose (shares, Paillier and
-ring-Pedersen factors). P3 rebuilds key shares from it, as `tsslib/` does.
+ring-Pedersen factors). P3 rebuilds key shares from it.
 
 The message is ASCII `zig-libs threshold_ecdsa / cggmp24 interop v1`, and
 `DataToSign::digest = SHA-256(msg) mod q`. Both signatures (the presignature path and full
@@ -212,9 +212,9 @@ fails with probability ≥ 1 − 2⁻¹²⁸.
 
 ## P3: the protocols, verified in both directions
 
-### Crate → Zig (`src/cggmp24/protocol_test.zig`, `src/cggmp24/testdata/protocols.json`)
+### Crate → Zig (`src/protocol_test.zig`, `src/testdata/protocols.json`)
 
-`emit_zig_vectors.py` also writes `src/cggmp24/testdata/protocols.json` (716 KB): the 12
+`emit_zig_vectors.py` also writes `src/testdata/protocols.json` (716 KB): the 12
 primes, the aux-info summary, one party's view of the aux-info run, the full keygen,
 presign and sign runs, with integers as signed base64 to keep it small. It needs the
 gitignored `fixtures/full/aux_info.json` (regenerate it with the `fixtures` command above).
@@ -236,7 +236,7 @@ public shares and the key share, δ_i, S_i, Δ_i, the presignature public data, 
 signatures and both signatures. Tampered σ, decommitments, Schnorr proofs, echoes, ψ̂ and
 partial signatures are rejected with the right party blamed.
 
-### Zig → crate (`src/cggmp24/zig_run_test.zig` + `cggmp24-oracle reverse`)
+### Zig → crate (`src/zig_run_test.zig` + `cggmp24-oracle reverse`)
 
 The Zig test runs aux info (n = 3, with the primes of `primes.json`), keygen (t = 2),
 presigning with signers [0, 2] (+ partial signatures + `combine`) and full signing with
@@ -289,7 +289,7 @@ It writes `reverse_report.json` into the same directory and exits non-zero on an
   Hardened derivation needs the secret key, so a threshold key cannot use it.
   `derive_master_key` (from a seed) does not apply to a DKG key either. **The Zig layer
   implements the non-hardened SLIP-10 step, i.e. what a BIP-32 wallet derives from an xpub**
-  (`src/cggmp24/hd.zig`). The KATs are BIP-32/SLIP-10 test vector 1's public steps, taken
+  (`src/hd.zig`). The KATs are BIP-32/SLIP-10 test vector 1's public steps, taken
   from the vendored `hd-wallet/tests/slip10_test_vector.rs`.
 * **Keygen** (`cggmp24-keygen/src/threshold.rs`). The builder's `hd_wallet(bool)` defaults to
   **true** once the feature is on (`lib.rs:146-156`):
@@ -327,7 +327,7 @@ hw run --slots 1 --name hd-cargo --timeout 3600 -- cargo build --release --offli
 
 # fixtures/hd/ (gitignored, ~250 KB, ~15 s); needs fixtures/full/aux_info.json (regenerate with `fixtures`)
 hw run --slots 1 --name hd-fix --timeout 1200 -- ./target/hd/release/cggmp24-oracle hd-fixtures fixtures/full/aux_info.json fixtures/hd
-python3 -I emit_zig_vectors.py     # also writes src/cggmp24/testdata/hd.json (131 KB, committed)
+python3 -I emit_zig_vectors.py     # also writes src/testdata/hd.json (131 KB, committed)
 ```
 
 The default build refuses the hd modes, and the hd build refuses `primes`, `fixtures` and
@@ -364,10 +364,10 @@ c443c4333d7c48bb5c11180f435a3b9b5e77b7297a80255ee4263b25b4256d23  fixtures/hd/ke
 a8d1c229e15682d318613e53c06def106cf8176c1433986bb629253a2dcb5899  fixtures/hd/presign.json
 e1dea551888986d9ab2bb58a487f8a9b2050cadb310f93895bb47f62886cffc4  fixtures/hd/self_check.json
 6b16ab5be0a0e031d6d620278d78f0704bea19bd16debc46b38dae50bd82904f  fixtures/hd/sign.json
-b577f678c5237d5f43625ef3d9ba224e4c875d3e8dadc08cc022cde5970d4b0a  ../../src/cggmp24/testdata/hd.json
+b577f678c5237d5f43625ef3d9ba224e4c875d3e8dadc08cc022cde5970d4b0a  ../../src/testdata/hd.json
 ```
 
-### Crate → Zig (`src/cggmp24/hd_test.zig`)
+### Crate → Zig (`src/hd_test.zig`)
 
 * **Keygen `.on` and `.off_with_field`, every party's view.** HashCom is byte-exact over the
   field, and differs from the feature-off encoding. A fresh party samples c_i only in `.on`.
@@ -417,20 +417,20 @@ The result is `hd_reverse_report.json` and the line `hd-reverse: OK`.
 cggmp24 0.7.0 refuses to sign raw or prehashed data with a presignature (`signing.rs:30-196`):
 `issue_partial_signature` takes a `DataToSign`, built from the message by `DataToSign::digest`
 (SHA-256, read big-endian, reduced mod q) or from a digest state (`from_digest`). The
-`data-to-sign` mode writes `src/cggmp24/testdata/data_to_sign.json` (committed): six messages
+`data-to-sign` mode writes `src/testdata/data_to_sign.json` (committed): six messages
 of 0 to 1000 bytes with their SHA-256 and the crate's scalar. The mode also asserts that
 `from_digest` over chunks of 1, 7 and 64 bytes equals `digest`.
 
 ```sh
 # from modules/threshold_ecdsa/tools/cggmp24, default build
-hw run --slots 1 --name dts --timeout 600 -- ./target/release/cggmp24-oracle data-to-sign ../../src/cggmp24/testdata/data_to_sign.json
+hw run --slots 1 --name dts --timeout 600 -- ./target/release/cggmp24-oracle data-to-sign ../../src/testdata/data_to_sign.json
 ```
 
-`src/cggmp24/data_to_sign_test.zig` checks `DataToSign.digest`, the streaming `fromDigest`
+`src/data_to_sign_test.zig` checks `DataToSign.digest`, the streaming `fromDigest`
 and `AnyDataToSign` against every case. Two runs are byte-identical:
 
 ```
-ccaa08cd590aeb072b0c12ea0ccfa10c2712161045a35c1e5ebf7601b292aa4a  ../../src/cggmp24/testdata/data_to_sign.json
+ccaa08cd590aeb072b0c12ea0ccfa10c2712161045a35c1e5ebf7601b292aa4a  ../../src/testdata/data_to_sign.json
 ```
 
 ## Trusted dealer and key export (`spof-fixtures`, `--features spof`)
@@ -444,11 +444,11 @@ code.
 ```sh
 # from modules/threshold_ecdsa/tools/cggmp24
 hw run --slots 1 --name spof-cargo --timeout 3600 -- cargo build --release --offline --locked --features spof --target-dir target/spof
-hw run --slots 1 --name spof-fix --timeout 600 -- ./target/spof/release/cggmp24-oracle spof-fixtures primes.json ../../src/cggmp24/testdata/spof.json
+hw run --slots 1 --name spof-fix --timeout 600 -- ./target/spof/release/cggmp24-oracle spof-fixtures primes.json ../../src/testdata/spof.json
 ```
 
 Every dealer runs on `rand_hash::HashRng<Sha256, &str>` seeded with the case's
-`rng_seed_str`, a plain byte stream. The Zig dealer (`cggmp24.spof.TrustedDealer`) reads the
+`rng_seed_str`, a plain byte stream. The Zig dealer (`threshold_ecdsa.spof.TrustedDealer`) reads the
 same stream through `hashrng.HashRng`, so it must draw the same values in the same order:
 
 1. sk, 48 bytes, only when the key is not imported;
@@ -470,7 +470,7 @@ same stream through `hashrng.HashRng`, so it must draw the same values in the sa
 * too few shares, no shares, and a repeated share (the crate's interpolation error);
 * shares of two different keys (`DifferentKeyShares`).
 
-`src/cggmp24/spof_test.zig` compares byte for byte:
+`src/spof_test.zig` compares byte for byte:
 
 * every share, public share, shared key and chain code;
 * every N_i and (N̂_i, s_i, t_i);
@@ -480,7 +480,7 @@ same stream through `hashrng.HashRng`, so it must draw the same values in the sa
 Two runs are byte-identical:
 
 ```
-08dd88ddf7af5b2233888f08dc8b1b55e35571e8f59f93c07971a3e3562857ea  ../../src/cggmp24/testdata/spof.json
+08dd88ddf7af5b2233888f08dc8b1b55e35571e8f59f93c07971a3e3562857ea  ../../src/testdata/spof.json
 ```
 
 Prime generation (`PregeneratedPrimes::generate`) is not fixtured. The crate draws from its
@@ -540,7 +540,7 @@ python3 -I emit_zig_vectors.py   # testdata/shapes.json (committed) + fixtures/s
 | `fixtures/shapes/<shape>_{aux_info,keygen,presign,sign}.json` | 18 MB in all (aux info n = 6: 8.9 MB) | no | full transcripts + outputs, crate serde |
 | `fixtures/shapes/n5t3_hd_{keygen,presign,sign}.json` | ~0.6 MB | no | hd keygen (chain code) + signing with a path |
 | `fixtures/shapes/zig_full.json` | 3.8 MB | no | every signer view of every shape, party n−1's whole aux-info view per shape, the hd shape |
-| `src/cggmp24/testdata/shapes.json` | 385 KB | **yes** | primes 0..5, every keygen, the aux summaries, the signing records below |
+| `src/testdata/shapes.json` | 385 KB | **yes** | primes 0..5, every keygen, the aux summaries, the signing records below |
 
 The committed file holds what fits ≤ 400 KB of growth with `primes.json` (+5.3 KB). Measured
 in base64: one signer pair costs ~26 KB (Πenc-elg ψ⁰/ψ¹ + Round 2's ψ, ψ̂, ψ̃ and four
@@ -555,7 +555,7 @@ ciphertexts); one aux-info party view costs ~185 KB per peer (Πprm + Πmod).
   party 5. For a partial view the record keeps the messages *to* the viewers and, *from*
   them, only Round 2's Γ/F/F̂ (their own β, β̂).
 
-### Crate → Zig (`src/cggmp24/shapes_test.zig`)
+### Crate → Zig (`src/shapes_test.zig`)
 
 * Keygen: every party's view (`hd_test.keygenView`, now any n ≤ 8). It checks HashCom,
   echo, Feldman, Πsch, rid, x_i, the public shares, i and t.
@@ -630,7 +630,7 @@ a7e05afc78ff7dd4ca59915f9c97e56632a2a43e3f60f545a4a335ec007772f3  fixtures/shape
 2e45807684b763a8b1101b64bd6f7b68fa663fab43dd0dbe2a3a812d4be55f82  fixtures/shapes/n6t4_presign.json
 2f83dec4b7879d6cf2b05f5a00892c6e9fe71c08e3e57797c71fccafb1682d40  fixtures/shapes/n6t4_sign.json
 28efcb502b5c3106d6c3e777bcc3237a72c060b3caae32442ef27bc06e94a4b5  fixtures/shapes/zig_full.json
-70051c8ed76b13d14fb95d4989f1351b454cf9b03974416ccf67f26de608e67c  ../../src/cggmp24/testdata/shapes.json
+70051c8ed76b13d14fb95d4989f1351b454cf9b03974416ccf67f26de608e67c  ../../src/testdata/shapes.json
 ```
 
 ## P-B: share refresh (`--features refresh`, upstream WIP)
@@ -694,16 +694,16 @@ Verdict: benign. It is a pure protocol crate: `run_threshold_key_refresh` and
 ```sh
 # from this directory: build (offline, vendored, locked); the feature implies spof (+ hd)
 hw run --slots 1 --name pb-cargo --timeout 3600 -- cargo build --release --offline --locked --features refresh --target-dir target/refresh
-# crate -> Zig: writes the dkg module's committed test data (~36 s for both shapes)
-hw run --slots 1 --name pb-fix --timeout 1800 -- ./target/refresh/release/cggmp24-oracle refresh-fixtures primes.json ../../../dkg/src/testdata/share_refresh.json
+# crate -> Zig: writes threshold_ecdsa's committed share-refresh test data (~36 s for both shapes)
+hw run --slots 1 --name pb-fix --timeout 1800 -- ./target/refresh/release/cggmp24-oracle refresh-fixtures primes.json ../../src/testdata/share_refresh.json
 # Zig -> crate: from the repository root, then from this directory
 mkdir -p .zig-cache/pb-zig-run
-CGGMP24_ZIG_TRANSCRIPT=$PWD/.zig-cache/pb-zig-run hw run --slots 1 --name pb-zig -- scripts/modtest dkg -Dtest-filter=share_refresh --fresh
+CGGMP24_ZIG_TRANSCRIPT=$PWD/.zig-cache/pb-zig-run hw run --slots 1 --name pb-zig -- scripts/modtest threshold_ecdsa -Dtest-filter=share_refresh --fresh
 hw run --slots 1 --name pb-rev --timeout 1800 -- ./target/refresh/release/cggmp24-oracle refresh-reverse primes.json ../../../../.zig-cache/pb-zig-run
 ```
 
 **Byte streams.** Every dealer and every party uses `rand_hash::HashRng<Sha256, &str>` over
-its own seed string, the same byte stream `cggmp24.spof` uses.
+its own seed string, the same byte stream `threshold_ecdsa.spof` uses.
 - The crate's round 1 draws, in order: `y_ij` for every peer j (`SecretScalar::random`, 48
   bytes), `s_i1 … s_i,t−1` (`Scalar::random`), τ_i1 … τ_i,t−1
   (`prover_commits_ephemeral_secret`), `rid_i` (32 bytes) and `u_i` (32 bytes)
@@ -720,7 +720,9 @@ its own seed string, the same byte stream `cggmp24.spof` uses.
 
 Party seeds are `zig-libs dkg share_refresh oracle: <shape> party <i>`; the execution ids are
 `zig-libs dkg share_refresh oracle: <shape>`. The input keys come from the trusted dealer with
-aux info from `primes.json` (parties 0..4), `hd_wallet(false)`.
+aux info from `primes.json` (parties 0..4), `hd_wallet(false)`. The seed strings keep the
+name of the `dkg` module the fixture was made for (merged into `threshold_ecdsa` on
+2026-12-07); renaming them would mean regenerating the fixture for nothing.
 
 **`refresh-fixtures` asserts before it writes:**
 - the draws above;
@@ -732,18 +734,18 @@ aux info from `primes.json` (parties 0..4), `hd_wallet(false)`.
 - the crate signs with `KeyShare::from_parts(new core, unchanged aux)`, and the signature
   verifies (crate and k256).
 
-`modules/dkg/src/testdata/share_refresh.json` (70 KB, committed) carries:
+`modules/threshold_ecdsa/src/testdata/share_refresh.json` (70 KB, committed) carries:
 - the primes;
 - per shape: the seeds, the input shares, each party's draws, every message as hex and as
   crate serde (`transcript`), the outputs (x*_i, X*, rid) and the crate's signature.
 
 **`refresh-reverse <primes.json> <dir>`** reads `zig_refresh_{n3t2,n5t3}.json`, which the
-dkg test "share_refresh zig-only run" writes on its own streams
+test "share_refresh zig-only run" (`share_refresh_test.zig`) writes on its own streams
 (`zig-libs dkg share_refresh zig run: …`).
 
 | Check | How |
 |---|---|
-| wire format | every message deserialises into `cggmp24_key_refresh::threshold::Msg`; the outputs (written by `cggmp24.interop.writeSecret`) deserialise as validated `IncompleteKeyShare` |
+| wire format | every message deserialises into `cggmp24_key_refresh::threshold::Msg`; the outputs (written by `threshold_ecdsa.interop.writeSecret`) deserialise as validated `IncompleteKeyShare` |
 | every view | for each party i, the crate's own `run_threshold_key_refresh`, on party i's stream and fed the Zig peers' messages (the transcript, in order), sends exactly the Zig party i's messages and outputs its key share (serde-equal) and rid |
 | the key | the dealer's key (rebuilt from the seed) is the Zig input key; `reconstruct_secret_key` of the Zig shares is unchanged |
 | tampering | party 0's crate view of party 1's changed decommitment / echo / masked share / Schnorr proof aborts with `InvalidDecommitment` / `Round1NotReliable` / `InvalidMaskedShare` / `InvalidSchnorrProof`, `faulty_party: 1` |
@@ -755,7 +757,7 @@ Result 2026-12-06: `refresh-reverse: OK` (both shapes, 18 + 40 messages), report
 Hashes (two `refresh-fixtures` runs byte-identical; the Zig files from one run):
 
 ```
-e787f1f4a57acee5c0087a8e407136db7e2d18da2acb39504e53a1bce4c29b59  ../../../dkg/src/testdata/share_refresh.json
+e787f1f4a57acee5c0087a8e407136db7e2d18da2acb39504e53a1bce4c29b59  ../../src/testdata/share_refresh.json
 b3a8cf2a28564f65e353f9428835044cf784c71f6b4c2d84eea0cdfadf79226a  zig_refresh_n3t2.json
 8be7a9f88d11126034ae9cc8b4ff8a0c4bb4cca7b49add6e3eeb4808ea10ab2b  zig_refresh_n5t3.json
 ```

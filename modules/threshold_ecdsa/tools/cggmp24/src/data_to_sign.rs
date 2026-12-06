@@ -1,6 +1,6 @@
 //! `data-to-sign <out.json>` (default build): KATs for the crate's `DataToSign` hashing
 //! (cggmp24/src/signing.rs:46-79), written straight into the Zig test data
-//! (`src/cggmp24/testdata/data_to_sign.json`, see README.md § "DataToSign").
+//! (`src/testdata/data_to_sign.json`, see README.md § "DataToSign").
 //!
 //! For each message: `DataToSign::digest(message)` and `DataToSign::from_digest` of a
 //! SHA-256 state fed in chunks of 1, 7 and 64 bytes (asserted equal to `digest` before

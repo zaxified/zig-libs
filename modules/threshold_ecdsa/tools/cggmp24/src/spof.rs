@@ -1,7 +1,7 @@
 //! `spof-fixtures <primes.json> <out.json>` (the `--features spof` build, which also turns on
 //! `hd`): the crate's `spof` code paths — `trusted_dealer::builder` (key import) and
 //! `key_share::reconstruct_secret_key` (key export) — written straight into the Zig test
-//! data (`src/cggmp24/testdata/spof.json`, see README.md § "Trusted dealer").
+//! data (`src/testdata/spof.json`, see README.md § "Trusted dealer").
 //!
 //! Every dealer runs on `rand_hash::HashRng<Sha256, &str>` seeded with the case's string,
 //! so the Zig dealer, given the same stream (`hashrng.HashRng` over the same seed), must

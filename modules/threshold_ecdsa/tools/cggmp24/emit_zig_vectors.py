@@ -4,14 +4,14 @@
 
 Reads fixtures/{encoding,proofs,protocols}.json and fixtures/full/{keygen,presign,sign}.json
 (all committed, all produced by the oracle in this directory) and writes
-../../src/cggmp24/testdata/vectors.json: the same values under short, stable key
+../../src/testdata/vectors.json: the same values under short, stable key
 names, every point SEC1-compressed, every integer as the fixtures' signed hex.
 Deterministic (sorted keys, no timestamps): rerunning it on unchanged fixtures
 gives a byte-identical file.
 
     python3 -I emit_zig_vectors.py            # from this directory
 
-Also writes ../../src/cggmp24/testdata/protocols.json (P3): the keygen, presign and sign
+Also writes ../../src/testdata/protocols.json (P3): the keygen, presign and sign
 transcripts, one party's view of the aux-info run (needs the gitignored
 fixtures/full/aux_info.json, regenerated deterministically by the oracle), the primes and the
 aux-info summary.
@@ -23,7 +23,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIX = os.path.join(HERE, "fixtures")
-OUT = os.path.join(HERE, "..", "..", "src", "cggmp24", "testdata", "vectors.json")
+OUT = os.path.join(HERE, "..", "..", "src", "testdata", "vectors.json")
 
 
 def load(name):
@@ -315,7 +315,7 @@ def main():
 
 import base64
 
-OUT_P3 = os.path.join(HERE, "..", "..", "src", "cggmp24", "testdata", "protocols.json")
+OUT_P3 = os.path.join(HERE, "..", "..", "src", "testdata", "protocols.json")
 AUX_VIEW_PARTY = 1
 
 
@@ -512,7 +512,7 @@ def p3_main():
 # `hd-fixtures` mode regenerates it in ~15 s from fixtures/full/aux_info.json)
 
 FIX_HD = os.path.join(FIX, "hd")
-OUT_HD = os.path.join(HERE, "..", "..", "src", "cggmp24", "testdata", "hd.json")
+OUT_HD = os.path.join(HERE, "..", "..", "src", "testdata", "hd.json")
 
 
 def hd_main():
@@ -549,7 +549,7 @@ def hd_main():
 # fixtures/shapes/ (gitignored; regenerate with the commands in README § Coverage).
 
 FIX_SHAPES = os.path.join(FIX, "shapes")
-OUT_SHAPES = os.path.join(HERE, "..", "..", "src", "cggmp24", "testdata", "shapes.json")
+OUT_SHAPES = os.path.join(HERE, "..", "..", "src", "testdata", "shapes.json")
 OUT_SHAPES_FULL = os.path.join(FIX_SHAPES, "zig_full.json")
 SHAPES = [("n2t2", 2, 2), ("n5t3", 5, 3), ("n6t4", 6, 4)]
 # Signer POSITIONS whose views are exact in the committed file; the others need the full file.

@@ -19,9 +19,9 @@ vectors plus self-checking round-trip/homomorphic-property tests and real
 
 Paillier is the additively-homomorphic sub-primitive the GG20/CMP
 threshold-ECDSA protocol's MtA (multiplicative-to-additive) step builds on —
-this module is Phase 1 of that arc (core PKE only). The zero-knowledge
-proofs threshold-ECDSA needs around it (range proofs, MtA itself) live in
-the sibling `threshold_ecdsa` module — see SPEC.md "Phase-2 boundary".
+this module is the core PKE only. The zero-knowledge proofs threshold-ECDSA
+needs around it are not here — see SPEC.md "Phase-2 boundary"; the sibling
+`threshold_ecdsa` (CGGMP24) carries its own Paillier arithmetic and proofs.
 
 - **Model after:** P. Paillier, "Public-Key Cryptosystems Based on Composite
   Degree Residuosity Classes", EUROCRYPT 1999 — the standard `g = n+1`
@@ -105,6 +105,6 @@ all — see SPEC.md).
 ## Not provided
 
 The zero-knowledge proofs and MtA that GG20/CMP threshold-ECDSA builds on this
-core PKE are in the sibling `threshold_ecdsa` module, not here; no
+core PKE are not here (the sibling `threshold_ecdsa` carries its own); no
 malicious-ciphertext robustness, no fixed-point/float encoding. See
 SPEC *What is deliberately not done* and *Backlog / deferred*.

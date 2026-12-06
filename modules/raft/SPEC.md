@@ -225,7 +225,7 @@ rejects
   declaring 65535 entries would write past the caller's 8-element stack array,
   an out-of-bounds *write* from two attacker-chosen bytes);
 - a `PersistentState` log count the image cannot back, **before** `alloc` — the
-  same unbounded-count guard as `threshold_ecdsa.PublicKeys.fromBytesAlloc`: a
+  same unbounded-count guard the former `threshold_ecdsa.PublicKeys.fromBytesAlloc` had: a
   16-byte image claiming 1,000,000 entries would otherwise allocate 24 MB and
   read far past the buffer.
 
