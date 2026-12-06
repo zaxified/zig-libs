@@ -245,6 +245,11 @@ fn viewBlame(alloc: std.mem.Allocator, shape: Value, m: *const Msgs, tamper: Tam
         return error.TestUnexpectedResult;
     } else |e| try testing.expectEqual(want, e);
     try testing.expectEqual(protocol.bit(culprit), p.blame);
+    // an abort is final: secrets wiped, no step can be retried
+    try testing.expectEqual(sr.Stage.failed, p.stage);
+    try testing.expect(std.mem.allEqual(u8, &p.x, 0));
+    try testing.expect(std.mem.allEqual(u8, std.mem.sliceAsBytes(p.coefs), 0));
+    try testing.expectError(error.WrongStage, p.finish(&.{}, &.{}, &out));
 }
 
 fn scalarPlusOne(s: *const [32]u8) [32]u8 {

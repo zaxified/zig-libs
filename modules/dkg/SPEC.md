@@ -382,7 +382,12 @@ When upstream changes the protocol, the pin moves and this file follows.
   out) → rid`. This is the caller-driven shape of `threshold_ecdsa.cggmp24.keygen`:
   - every received slice is indexed by party, and the own slot is ignored;
   - a failed check returns the crate's abort reason as an error, with `Party.blame` naming
-    every failing sender;
+    every failing sender. Blame is a local accusation: a bad masked share can only be
+    checked by its recipient, as in the crate;
+  - an abort is final, as in the crate: the party wipes its secrets, goes to
+    `Stage.failed`, and every further call is `WrongStage`. A retry with other input would
+    leave it out of step with peers that already aborted. `InvalidInput`, `WrongStage` and
+    `OutOfMemory` are caller errors and leave the stage as it was;
   - the secret entry points (`init`, `round3`, `finish`) burn their stack;
   - the secrets are wiped in `finish` and in `deinit`;
   - after an `init` error, `out` is untouched.
@@ -397,11 +402,16 @@ and no second refresh. Presignatures made before the refresh belong to the old s
 the old and new shares do not combine (tested: a signing run with one old and one new share
 fails, and `reconstructSecretKey` refuses the mix). When every party holds its new share,
 erase the old share and its presignatures. If the refresh aborts, everyone keeps the old
-share. Transport:
+share. With `threshold_ecdsa.cggmp24.presignature_store`, bind presignatures to
+`keyEpoch(share)`. The epoch hashes the public shares, so it changes with the refresh, and
+the store refuses a presignature bound to the old epoch. A presignature kept outside the
+store carries no epoch: discarding it is up to the caller. Transport:
 - every broadcast must reach every party unchanged (the echo round detects a split but does
   not repair it);
 - `Round3Unicast` needs an authenticated channel; it need not be confidential, because the
-  DH mask hides it.
+  DH mask hides it while sender and recipient are honest. A dishonest recipient j can pick a
+  `Y_ji` of known discrete log and so expose its own pair's masks. That reveals nothing j
+  does not already know, and the crate does not check it either.
 
 **Deviations from the crate (all at the edges, none in the bytes).**
 

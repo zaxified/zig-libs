@@ -33,13 +33,24 @@
 //! and new shares do not mix. A signer set must use shares of one generation only.
 //!
 //! The masks ρ come from a Diffie–Hellman secret between i and j, so a `c` reveals nothing
-//! to a third party. A `Round3Unicast` needs an authenticated channel, not a private one.
+//! to a third party while i and j are honest. A `Round3Unicast` needs an authenticated
+//! channel, not a private one. (A dishonest j can pick a `Y_ji` of known discrete log and so
+//! expose its own pair's masks; the crate does not check it either, and it reveals nothing j
+//! does not already know.)
 //!
 //! **The caller's duty** (spec Remark, `main.tex:2306`, after CGGMP24 Remark 4.1): while
 //! a refresh of a key runs, no other operation on that key may run: no presigning, no
 //! signing, and no second refresh. Presignatures made before the refresh belong to the
 //! old shares. Once every party holds its new share, erase the old share and those
-//! presignatures. If the refresh aborts, everyone keeps the old shares.
+//! presignatures. If the refresh aborts, everyone keeps the old shares. With
+//! `threshold_ecdsa.cggmp24.presignature_store`, bind new presignatures to
+//! `keyEpoch(refreshed)`: the epoch hashes the public shares, so it changes with the
+//! refresh and the store refuses a presignature bound to the old epoch. A presignature
+//! kept outside the store carries no epoch, and only the caller can discard it.
+//!
+//! This is a share refresh only. The Paillier / ring-Pedersen aux info is not renewed, so a
+//! leaked aux secret survives it: a full proactive refresh also runs `aux_info` with new
+//! primes.
 
 const std = @import("std");
 const tecdsa = @import("threshold_ecdsa");
@@ -278,7 +289,9 @@ fn evalZeroConst(s: []const [33]u8, x: Fq) error{InvalidPoint}!Secp256k1 {
     return common.mulPublic(acc, &xb);
 }
 
-pub const Stage = enum { round1, echoed, decommitted, sent, done };
+/// `failed`: a round aborted (any error but `InvalidInput`, `WrongStage` and
+/// `OutOfMemory`); the secrets are wiped and every further call is `WrongStage`.
+pub const Stage = enum { round1, echoed, decommitted, sent, done, failed };
 
 /// One party of a share refresh. Drive it with `round1`, `echo`, `round2`, `round3`,
 /// `finish` in that order; received messages come as slices indexed by party (the own
@@ -314,7 +327,9 @@ pub const Party = struct {
     /// Y_ji for every j (own slot unused): what j sent for us.
     y_to_me: [][33]u8,
     rid: [32]u8,
-    /// Parties the last failed check blamed (bit j = party j).
+    /// Parties the last failed check blamed (bit j = party j). A local accusation: a bad
+    /// masked share (`InvalidMaskedShare`) can only be checked by its recipient, so other
+    /// parties cannot verify it (as in the crate).
     blame: Blame,
 
     /// Round 1 (`threshold.rs:219-271`): validates `share`, samples, in the crate's order,
@@ -429,6 +444,14 @@ pub const Party = struct {
         self.* = undefined;
     }
 
+    /// An abort is final, as in the crate: the committee stops, so retrying a step with
+    /// other input would only desynchronise this party from peers that already aborted.
+    fn abort(self: *Party, e: Error) Error {
+        self.wipeSecrets();
+        self.stage = .failed;
+        return e;
+    }
+
     fn wipeSecrets(self: *Party) void {
         std.crypto.secureZero(u8, &self.x);
         std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.y));
@@ -462,7 +485,7 @@ pub const Party = struct {
             if (j != self.i and !std.mem.eql(u8, &h.hash, &self.echo_hash)) blame |= protocol.bit(j);
         }
         self.blame = blame;
-        if (blame != 0) return error.Round1NotReliable;
+        if (blame != 0) return self.abort(error.Round1NotReliable);
         self.stage = .decommitted;
         return self.own;
     }
@@ -492,7 +515,7 @@ pub const Party = struct {
                 blame |= protocol.bit(j);
         }
         self.blame = blame;
-        if (blame != 0) return error.InvalidDecommitment;
+        if (blame != 0) return self.abort(error.InvalidDecommitment);
 
         self.rid = @splat(0);
         for (decommitments, 0..) |*d, j| protocol.xorInto(&self.rid, if (j == i) &self.own.rid else &d.rid);
@@ -591,7 +614,7 @@ pub const Party = struct {
             delta = delta.add(z);
         }
         self.blame = blame;
-        if (blame != 0) return error.InvalidMaskedShare;
+        if (blame != 0) return self.abort(error.InvalidMaskedShare);
 
         for (broadcasts, 0..) |*b, j| {
             if (j == i) continue;
@@ -608,13 +631,13 @@ pub const Party = struct {
             }
         }
         self.blame = blame;
-        if (blame != 0) return error.InvalidSchnorrProof;
+        if (blame != 0) return self.abort(error.InvalidSchnorrProof);
 
         // x*_i = x_i + Σ_j z_ji
         var x = protocol.scalar(&self.x) catch unreachable; // validated at init
         defer std.crypto.secureZero(u8, std.mem.asBytes(&x));
         x = x.add(delta);
-        if (x.isZero()) return error.ZeroShare;
+        if (x.isZero()) return self.abort(error.ZeroShare);
 
         // X*_k = X_k + Φ(I(k)), Φ = Σ_j Φ_j (coefficients summed first, as the crate)
         var summed: [protocol.max_parties][33]u8 = undefined;
@@ -628,7 +651,7 @@ pub const Party = struct {
         for (shares, self.public_shares, 0..) |*s, *old, k| {
             const d = evalZeroConst(summed[0..tm1], protocol.scalarFromU64(@as(u64, k) + 1)) catch unreachable;
             const p = (protocol.point(old) catch unreachable).add(d);
-            if (common.isIdentity(p)) return error.ZeroShare;
+            if (common.isIdentity(p)) return self.abort(error.ZeroShare);
             s.* = common.toSec1(p);
         }
         var refreshed: CoreKeyShare = .{
@@ -642,7 +665,7 @@ pub const Party = struct {
         };
         refreshed.validate() catch {
             std.crypto.secureZero(u8, &refreshed.x);
-            return error.InternalError;
+            return self.abort(error.InternalError);
         };
         out.* = refreshed;
         self.wipeSecrets();
