@@ -1,0 +1,4 @@
+/target/
+/vendor/
+/.cargo-home/
+/fixtures/full/aux_info.json

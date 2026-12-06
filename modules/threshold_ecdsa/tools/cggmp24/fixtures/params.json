@@ -1,0 +1,55 @@
+{
+  "crate": "cggmp24 0.7.0 (cggmp24-keygen 0.7.0, paillier-zk 0.7.0, fast-paillier 0.4.0, generic-ec 0.5.2, generic-ec-zkp 0.5.0, udigest 0.2.4, rand_hash 0.1.1, key-share 0.7.1, round-based 0.4.3), default features + suite-secp256k1, backend-num-bigint",
+  "generator": "modules/threshold_ecdsa/tools/cggmp24 (cggmp24-oracle)",
+  "integer_hex": "signed big-endian hex of the magnitude, '-' prefix if negative, zero = \"00\"",
+  "point_hex": "SEC1 compressed (33 bytes)",
+  "proof_security_params": {
+    "pi_aff_g": {
+      "epsilon": 512,
+      "l_x": 256,
+      "l_y": 1280
+    },
+    "pi_elog": "no parameters",
+    "pi_enc_elg": {
+      "epsilon": 512,
+      "l": 256
+    },
+    "pi_fac": {
+      "epsilon": 512,
+      "l": 256
+    },
+    "pi_mod": {
+      "m": 128
+    },
+    "pi_prm": {
+      "m": 128
+    },
+    "pi_sch": "no parameters"
+  },
+  "scalar_hex": "32-byte big-endian",
+  "security_level_128": {
+    "J_beta_range": "2^ell_prime = 2^1280 (beta, hat_beta sampled by from_rng_half_pm(rng, J))",
+    "ell": 256,
+    "ell_prime": 1280,
+    "epsilon": 512,
+    "kappa_bits": 256,
+    "kappa_bytes": 32,
+    "m": 128,
+    "max_exponents_size": {
+      "x_bits": 2304,
+      "y_bits": 3843
+    },
+    "paillier_N_accepted_bits": "3071..=3072 (validate_public_paillier_in_range; odd, positive)",
+    "rsa_prime_bitlen": 1536,
+    "rsa_pubkey_bitlen_min": 3071
+  },
+  "serde": "fields named *_serde are serde_json of the crate's own types (Integer = {radix:16,value:hex}, Point = uncompressed SEC1)",
+  "suite": {
+    "curve": "secp256k1 (generic_ec::curves::Secp256k1, CURVE_NAME = \"secp256k1\")",
+    "digest": "sha2::Sha256 (suite digest = security-level digest; used for udigest::hash, HashRng, DataToSign::digest)",
+    "hd": "hd_wallet::Slip10 when the `hd-wallet` feature is on (off in this harness)",
+    "name": "cggmp24::suite::Secp256k1",
+    "security_level": "SecurityLevel128"
+  },
+  "what": "(d) default security level of suite::Secp256k1"
+}

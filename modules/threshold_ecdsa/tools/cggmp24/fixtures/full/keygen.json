@@ -1,0 +1,531 @@
+{
+  "crate": "cggmp24 0.7.0 (cggmp24-keygen 0.7.0, paillier-zk 0.7.0, fast-paillier 0.4.0, generic-ec 0.5.2, generic-ec-zkp 0.5.0, udigest 0.2.4, rand_hash 0.1.1, key-share 0.7.1, round-based 0.4.3), default features + suite-secp256k1, backend-num-bigint",
+  "execution_id": "zig-libs threshold_ecdsa cggmp24 oracle: keygen",
+  "generator": "modules/threshold_ecdsa/tools/cggmp24 (cggmp24-oracle)",
+  "hd_wallet": false,
+  "integer_hex": "signed big-endian hex of the magnitude, '-' prefix if negative, zero = \"00\"",
+  "n": 3,
+  "outputs_secret_test_shares": [
+    {
+      "curve": "secp256k1",
+      "i": 0,
+      "public_shares": [
+        "035d76dc9e41002ef2f887106b6799bc74b1b6b9e804ca19d71e5a65c4514040c5",
+        "037ce7d0da757e297f6c5f4c1e2435bae2001c3a51161c497cb95c1ad69a404010",
+        "03b24fbf29f45412633a220575ccada1669174be7da9416edd614c39b02149a5dd"
+      ],
+      "shared_public_key": "03505d3306476a6129cb2bfdc8f20c6fbc9f8e18860ed58e13ec1d7ddfac3e7f9d",
+      "vss_setup": {
+        "I": [
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002",
+          "0000000000000000000000000000000000000000000000000000000000000003"
+        ],
+        "min_signers": 2
+      },
+      "x": "34ba6f344a4a1bab89d853c1af70a26a9fac1307e8a164475f9c72aa837c0221"
+    },
+    {
+      "curve": "secp256k1",
+      "i": 1,
+      "public_shares": [
+        "035d76dc9e41002ef2f887106b6799bc74b1b6b9e804ca19d71e5a65c4514040c5",
+        "037ce7d0da757e297f6c5f4c1e2435bae2001c3a51161c497cb95c1ad69a404010",
+        "03b24fbf29f45412633a220575ccada1669174be7da9416edd614c39b02149a5dd"
+      ],
+      "shared_public_key": "03505d3306476a6129cb2bfdc8f20c6fbc9f8e18860ed58e13ec1d7ddfac3e7f9d",
+      "vss_setup": {
+        "I": [
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002",
+          "0000000000000000000000000000000000000000000000000000000000000003"
+        ],
+        "min_signers": 2
+      },
+      "x": "d3c3e1d5ee9a9130f79327d0f14195d403394bd3337fd8c5ff852d25e4bd9922"
+    },
+    {
+      "curve": "secp256k1",
+      "i": 2,
+      "public_shares": [
+        "035d76dc9e41002ef2f887106b6799bc74b1b6b9e804ca19d71e5a65c4514040c5",
+        "037ce7d0da757e297f6c5f4c1e2435bae2001c3a51161c497cb95c1ad69a404010",
+        "03b24fbf29f45412633a220575ccada1669174be7da9416edd614c39b02149a5dd"
+      ],
+      "shared_public_key": "03505d3306476a6129cb2bfdc8f20c6fbc9f8e18860ed58e13ec1d7ddfac3e7f9d",
+      "vss_setup": {
+        "I": [
+          "0000000000000000000000000000000000000000000000000000000000000001",
+          "0000000000000000000000000000000000000000000000000000000000000002",
+          "0000000000000000000000000000000000000000000000000000000000000003"
+        ],
+        "min_signers": 2
+      },
+      "x": "72cd547792eb06b6654dfbe03312893eac17a7b7cf15ad08df9b891475c8eee2"
+    }
+  ],
+  "party_rng_seeds": [
+    "0x6367676d70240200",
+    "0x6367676d70240201",
+    "0x6367676d70240202"
+  ],
+  "point_hex": "SEC1 compressed (33 bytes)",
+  "public_shares": [
+    "035d76dc9e41002ef2f887106b6799bc74b1b6b9e804ca19d71e5a65c4514040c5",
+    "037ce7d0da757e297f6c5f4c1e2435bae2001c3a51161c497cb95c1ad69a404010",
+    "03b24fbf29f45412633a220575ccada1669174be7da9416edd614c39b02149a5dd"
+  ],
+  "reliable_broadcast_enforced": true,
+  "rid_xor": "f5cb8917ba88eb3c3d9dad7065a83918f66fe8b586d43e13d83f370eee9f8268",
+  "scalar_hex": "32-byte big-endian",
+  "serde": "fields named *_serde are serde_json of the crate's own types (Integer = {radix:16,value:hex}, Point = uncompressed SEC1)",
+  "shared_public_key": "03505d3306476a6129cb2bfdc8f20c6fbc9f8e18860ed58e13ec1d7ddfac3e7f9d",
+  "t": 2,
+  "transcript": [
+    {
+      "from": 0,
+      "msg": {
+        "Round1": {
+          "commitment": [
+            72,
+            208,
+            54,
+            164,
+            41,
+            185,
+            167,
+            183,
+            14,
+            57,
+            4,
+            99,
+            172,
+            38,
+            138,
+            216,
+            142,
+            175,
+            59,
+            23,
+            141,
+            2,
+            66,
+            165,
+            145,
+            114,
+            211,
+            203,
+            188,
+            62,
+            103,
+            73
+          ]
+        }
+      },
+      "seq": 0,
+      "to": "all"
+    },
+    {
+      "from": 1,
+      "msg": {
+        "Round1": {
+          "commitment": [
+            57,
+            164,
+            109,
+            225,
+            131,
+            192,
+            14,
+            20,
+            209,
+            245,
+            136,
+            170,
+            71,
+            46,
+            189,
+            239,
+            5,
+            193,
+            24,
+            208,
+            160,
+            133,
+            54,
+            122,
+            161,
+            119,
+            181,
+            152,
+            92,
+            65,
+            214,
+            141
+          ]
+        }
+      },
+      "seq": 1,
+      "to": "all"
+    },
+    {
+      "from": 2,
+      "msg": {
+        "Round1": {
+          "commitment": [
+            15,
+            139,
+            74,
+            37,
+            15,
+            132,
+            238,
+            249,
+            38,
+            203,
+            111,
+            71,
+            147,
+            154,
+            175,
+            14,
+            51,
+            187,
+            149,
+            229,
+            132,
+            29,
+            70,
+            168,
+            170,
+            246,
+            173,
+            191,
+            169,
+            235,
+            69,
+            6
+          ]
+        }
+      },
+      "seq": 2,
+      "to": "all"
+    },
+    {
+      "from": 2,
+      "msg": {
+        "ReliabilityCheck": [
+          250,
+          54,
+          39,
+          221,
+          73,
+          245,
+          48,
+          212,
+          149,
+          251,
+          163,
+          100,
+          7,
+          6,
+          102,
+          71,
+          76,
+          199,
+          238,
+          9,
+          154,
+          129,
+          237,
+          175,
+          14,
+          92,
+          150,
+          39,
+          39,
+          2,
+          142,
+          48
+        ]
+      },
+      "seq": 3,
+      "to": "all"
+    },
+    {
+      "from": 0,
+      "msg": {
+        "ReliabilityCheck": [
+          250,
+          54,
+          39,
+          221,
+          73,
+          245,
+          48,
+          212,
+          149,
+          251,
+          163,
+          100,
+          7,
+          6,
+          102,
+          71,
+          76,
+          199,
+          238,
+          9,
+          154,
+          129,
+          237,
+          175,
+          14,
+          92,
+          150,
+          39,
+          39,
+          2,
+          142,
+          48
+        ]
+      },
+      "seq": 4,
+      "to": "all"
+    },
+    {
+      "from": 1,
+      "msg": {
+        "ReliabilityCheck": [
+          250,
+          54,
+          39,
+          221,
+          73,
+          245,
+          48,
+          212,
+          149,
+          251,
+          163,
+          100,
+          7,
+          6,
+          102,
+          71,
+          76,
+          199,
+          238,
+          9,
+          154,
+          129,
+          237,
+          175,
+          14,
+          92,
+          150,
+          39,
+          39,
+          2,
+          142,
+          48
+        ]
+      },
+      "seq": 5,
+      "to": "all"
+    },
+    {
+      "from": 1,
+      "msg": {
+        "Round2Broad": {
+          "F": [
+            {
+              "curve": "secp256k1",
+              "point": "04f49c890d26b38d4c4bdbf84f270c48b1c0d61ef6327e75064dd3731503a39354d3979e907262d4bde3a1547f8388c5ffcaedeefa972951cec408d89d34cc866e"
+            },
+            {
+              "curve": "secp256k1",
+              "point": "047fc0ee86d873aa2d65684f1355157f3b77c60b3beab4fb144f4ee28ac36ab4423bd1dcaf8cd83e1959b2f4b496b67575c37250ca197fcb90d27b99b4a0b725b2"
+            }
+          ],
+          "decommit": "ddec0a1488be10e47303b3c4b20aca7588ab4bb0f1e1d3585a5e692d3ee69811",
+          "rid": "0fecd5724865c3f36b70dfa6039e35c87627218b22442c98a3e7a68224370192",
+          "sch_commit": {
+            "curve": "secp256k1",
+            "point": "048824b3e7b847ec19cb5f702f2eb8b550643ba30cf356249e25d42eb246b738d103fd2dd07484738469ba29b60a39bea2e6d64b5779375804ce11c8dac8a2b687"
+          }
+        }
+      },
+      "seq": 6,
+      "to": "all"
+    },
+    {
+      "from": 1,
+      "msg": {
+        "Round2Uni": {
+          "sigma": {
+            "curve": "secp256k1",
+            "scalar": "08447e880acd7d2110ec296c77c637d35e31013b7da633178ee7778435986be5"
+          }
+        }
+      },
+      "seq": 7,
+      "to": 0
+    },
+    {
+      "from": 1,
+      "msg": {
+        "Round2Uni": {
+          "sigma": {
+            "curve": "secp256k1",
+            "scalar": "0be6620bcefc2c156bcada5b84be3ef3028d1c8b01e67f1c86373e88cb71baa3"
+          }
+        }
+      },
+      "seq": 8,
+      "to": 2
+    },
+    {
+      "from": 2,
+      "msg": {
+        "Round2Broad": {
+          "F": [
+            {
+              "curve": "secp256k1",
+              "point": "048f0aec39095a04eeeec73033315ccba06a902aec250bc7a7d80101d2d344010d5b1c57a099f78344f02fcb5666966cb61bb3c4e136f3949fd55d5eb54c5adcdb"
+            },
+            {
+              "curve": "secp256k1",
+              "point": "041167bccb6e1d1418a1443bc4a5c4a39efce1a2c71de8131cade26119267b7dd3e0a7d1417c6f92bddb2a6e83e9913a87d8fb3805b6b2015d38d71b28ae0f010f"
+            }
+          ],
+          "decommit": "ada1f56bd407e90e757ccb353afb40136850336cbfcee9ce74cb21c07e07a9d7",
+          "rid": "889635b50d0ef999f500f6ee40860e91c27f9326e867c132253b22ee08c04484",
+          "sch_commit": {
+            "curve": "secp256k1",
+            "point": "0446deb05d12eba0c189d6b2c645d30010dd128d12a96100eaba851fc1c40a58570239c1ff5ed2078f38391b178688aa7dda41d9aaea00946e3eb731e636989dbe"
+          }
+        }
+      },
+      "seq": 9,
+      "to": "all"
+    },
+    {
+      "from": 2,
+      "msg": {
+        "Round2Uni": {
+          "sigma": {
+            "curve": "secp256k1",
+            "scalar": "b7a1f251e3c8f952f7038ce93627898e1dd69db3b9f9074f43fcbcee72cbacc7"
+          }
+        }
+      },
+      "seq": 10,
+      "to": 0
+    },
+    {
+      "from": 2,
+      "msg": {
+        "Round2Uni": {
+          "sigma": {
+            "curve": "secp256k1",
+            "scalar": "adcd3140dd98eab319ccc9c3e0d557237ce24202f827ccd116c05750d2ca7867"
+          }
+        }
+      },
+      "seq": 11,
+      "to": 1
+    },
+    {
+      "from": 0,
+      "msg": {
+        "Round2Broad": {
+          "F": [
+            {
+              "curve": "secp256k1",
+              "point": "04cc09c60c835f0336d441eb207d4604f90e444ddefec628472cf2624d95104f8af8a66c770c10353199886c3775b7af9de9b8c38e916ad6e60fe5b2828e295454"
+            },
+            {
+              "curve": "secp256k1",
+              "point": "04dbf31ee6462e6670fb978662f1c6057286cb094bad30c106d3e95033987ffd1106f5fec4da02b82dd085b3a25eca56a264916d7c98ad4a6dadd992c1ad1e070c"
+            }
+          ],
+          "decommit": "960efb44e6952012265edc549cf192aa53643f0b96f4a98ff91c23dd27c55dc3",
+          "rid": "72b169d0ffe3d156a3ed843826b0024142375a184cf7d3b95ee3b362c268c77e",
+          "sch_commit": {
+            "curve": "secp256k1",
+            "point": "04aa63d67b799836500619e2505bbd097c0522ba64d8c534628b6ede1ea34a37d2e409c7179e600497f75f34dd415c5de2a31b6eb82b2f5cfcc1a487ecda0f2692"
+          }
+        }
+      },
+      "seq": 12,
+      "to": "all"
+    },
+    {
+      "from": 0,
+      "msg": {
+        "Round2Uni": {
+          "sigma": {
+            "curve": "secp256k1",
+            "scalar": "1be1404b241cd1e29f6adc29122a034d55f7faecfb91b2dade357ace916e0d77"
+          }
+        }
+      },
+      "seq": 13,
+      "to": 1
+    },
+    {
+      "from": 0,
+      "msg": {
+        "Round2Uni": {
+          "sigma": {
+            "curve": "secp256k1",
+            "scalar": "c2ee823bec85fe8dbced1ae622d12591884b81c146213bd52fb2b76547c43179"
+          }
+        }
+      },
+      "seq": 14,
+      "to": 2
+    },
+    {
+      "from": 0,
+      "msg": {
+        "Round3": {
+          "sch_proof": {
+            "curve": "secp256k1",
+            "scalar": "400645b095266ada13868ddb7b9cd40f51524f3a951964e7df36ea274f99ff36"
+          }
+        }
+      },
+      "seq": 15,
+      "to": "all"
+    },
+    {
+      "from": 1,
+      "msg": {
+        "Round3": {
+          "sch_proof": {
+            "curve": "secp256k1",
+            "scalar": "ce3f65715c1534e958ef5f9204bbd8268e9d302ffef2e56838f565ace350ab72"
+          }
+        }
+      },
+      "seq": 16,
+      "to": "all"
+    },
+    {
+      "from": 2,
+      "msg": {
+        "Round3": {
+          "sch_proof": {
+            "curve": "secp256k1",
+            "scalar": "85fafa02555c4c249951c70a3dde5d4a3a5c53bf7d96c1ee1618d64eb3280a03"
+          }
+        }
+      },
+      "seq": 17,
+      "to": "all"
+    }
+  ],
+  "what": "(c) threshold key generation, n = 3, t = 2, secp256k1 (full transcript)"
+}

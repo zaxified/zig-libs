@@ -1,0 +1,318 @@
+{
+  "crate": "cggmp24 0.7.0 (cggmp24-keygen 0.7.0, paillier-zk 0.7.0, fast-paillier 0.4.0, generic-ec 0.5.2, generic-ec-zkp 0.5.0, udigest 0.2.4, rand_hash 0.1.1, key-share 0.7.1, round-based 0.4.3), default features + suite-secp256k1, backend-num-bigint",
+  "curve_order_q": "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+  "data_to_sign": {
+    "message_ascii": "zig-libs threshold_ecdsa / cggmp24 interop v1",
+    "rule": "DataToSign::digest = Scalar::from_be_bytes_mod_order(SHA-256(msg))",
+    "scalar": "cf3360a8497f71c19b1529f5f065bc55875cf865a6ccccea1d3eadd26290ce7e",
+    "sha256": "cf3360a8497f71c19b1529f5f065bc55875cf865a6ccccea1d3eadd26290ce7e"
+  },
+  "generator": "modules/threshold_ecdsa/tools/cggmp24 (cggmp24-oracle)",
+  "hash_to_scalar": [
+    {
+      "rng_first_48_bytes": "f3fb3e0db67f39b2146769faf4dc2c18c539a62dcb9f61737d40c7b9b55fa42624a1c774fb27d70ffad3003828176207",
+      "scalar": "fb44efe75097da80f4329deaec2f3ce86d1c16bca4b49f51b4aa896277b7d6ae",
+      "seed": "str \"foobar\""
+    },
+    {
+      "rng_first_48_bytes": "de2ce5f3b4e56d964a6bbda06526db887911a4d0077bf010e3a3f14b4b6172d0d84d3e2b853c6ebc87eec58ab6818bc0",
+      "scalar": "93670f694a1f6461ea35d9706954d440d350ed46a1b36cc8122aa0a48b0004f7",
+      "seed": "ExecutionId(b\"eid\")"
+    },
+    {
+      "rng_first_48_bytes": "9795ec1bb7ad235ac2cd6edc42f953e9e3f24e5ba676d88b11fb22b3e59b8246dd0bd30f37932f0abb6738fd867bf8fb",
+      "scalar": "a493ae5308220bb05f5d661e26e76be2b6f4b66659ca1a042a19a15163834091",
+      "seed": "PresignatureRerandomization { Gamma: 2G, message_to_sign: 7 } (NonZero<Scalar>::from_hash)"
+    }
+  ],
+  "integer_hex": "signed big-endian hex of the magnitude, '-' prefix if negative, zero = \"00\"",
+  "point_hex": "SEC1 compressed (33 bytes)",
+  "prg": [
+    {
+      "block_preimage_counter": 0,
+      "block_preimage_encoding": "636f756e74657200000007050300000000050373656564000000040503666f6f626172000000060503000000040564666e732e72616e645f686173680000000e0502",
+      "output_100_bytes": "f3fb3e0db67f39b2146769faf4dc2c18c539a62dcb9f61737d40c7b9b55fa42624a1c774fb27d70ffad3003828176207b21afb7b1edfcde37bd11305dd9d32bbdd3299b131fa08004a41c407e7384fb64deecf38b0b9847e75c59fb22c61eecf2317346e",
+      "seed": "str \"foobar\"",
+      "seed_encoding": "666f6f626172000000060503"
+    },
+    {
+      "block_preimage_counter": 1,
+      "block_preimage_encoding": "636f756e74657200000007050301000000010503736565640000000405036964000000020503656964000000030503000000020501000000040564666e732e72616e645f686173680000000e0502",
+      "output_100_bytes": "de2ce5f3b4e56d964a6bbda06526db887911a4d0077bf010e3a3f14b4b6172d0d84d3e2b853c6ebc87eec58ab6818bc09697bf892e1e6287b5419cce87b15c469b46e1c256aae0f06c59e183218315bda10964eaf9053c66391170cf117f3a56c6aca694",
+      "seed": "ExecutionId(b\"eid\")",
+      "seed_encoding": "6964000000020503656964000000030503000000020501"
+    },
+    {
+      "block_preimage_counter": 0,
+      "block_preimage_encoding": "636f756e74657200000007050300000000050373656564000000040503736964000000030503696400000002050365696400000003050300000002050170726f766572000000060503010000000105036e756d000000030503000000000503000000060564666e732e6367676d7032342e7369676e696e672e70726f6f665f656e630000001e0502000000040564666e732e72616e645f686173680000000e0502",
+      "output_100_bytes": "38316584086fc32319fe1fed44b747d6ee961f3c88c5d249e4658db0bfb70e92021a1f6d5da8a3ab88a3803d8837ed21ae19eba1203abdf3eac644d19696f5fde0a03f912364667d6fa989883a174659dc0a9c3eabd78327c41e3856dfc949b852bc361f",
+      "seed": "ProofEnc { sid: ExecutionId(b\"eid\"), prover: 1, num: 0 }",
+      "seed_encoding": "736964000000030503696400000002050365696400000003050300000002050170726f766572000000060503010000000105036e756d000000030503000000000503000000060564666e732e6367676d7032342e7369676e696e672e70726f6f665f656e630000001e0502"
+    }
+  ],
+  "sampling": [
+    {
+      "result": "-2c451d25e469de040538f5c4f7c591294f0f4b7420337978f9a534e3c30bba49",
+      "rng_first_96_bytes": "57660fa562fa43e6a4d67037ff22480ed66e3a083b0ac7fafb21961bdae2ba53b4efccc648c2743449351c52727312179f444f0f43171b7fa6a42fb19fbabbb38529a36aa71fe8e6aad4b9e83ce99d304630ae927f3273484f5efaeb4ef6d373",
+      "rule": "from_rng_half_pm(rng, q) (Πenc, Πenc-elg, Πaff-g challenge)",
+      "seed": "str \"challenge-0\""
+    },
+    {
+      "result": "-24da0d6e202e92012a282c821d10031fa93872f4edd05aa230b2cae9b6239baf",
+      "rng_first_96_bytes": "f184f7b15c6436af7bf5d3697efb1eb4dffcefe27dd3d7d5fe6dd1df91f2255b09aa5d77e9c52d2476e143f8c83a10f4a4daa3a8139d54090695ac1f550dad7f556bbd8a7ceccd17ed072e5619049e016eba81316fcf6f317659bb7882e17b46",
+      "rule": "from_rng_half_pm(rng, q) (Πenc, Πenc-elg, Πaff-g challenge)",
+      "seed": "str \"challenge-1\""
+    },
+    {
+      "result": "01796376ebd908d9c8ebc91e001f16121797b1fc61cbcf5200725eb7b017db87",
+      "rng_first_96_bytes": "27fc3218fe8d5be06f1f70b96f20ef7411161f001ec9ebc8d908d9eb76637981c22acca5d37d1d3c400cabbf98bd32d3c6a9ab962de533a2b19dcf8f69a36eb63e2d00114b344aada6a4a7827202a0d0e47c695e688a121adeefeb463a855d67",
+      "rule": "from_rng_half_pm(rng, q) (Πenc, Πenc-elg, Πaff-g challenge)",
+      "seed": "str \"challenge-2\""
+    },
+    {
+      "result": "-5908f2abaf11562d30b11cd453eea0a21523de34445c86bee78cab049d568d16",
+      "rng_first_96_bytes": "1fedc0eca8b51cb4c8599fb266a421fca9ba3c04491ad47d6479838d70ec55d3f1db9fe521b82c2d0c13d0e937f8f403e47a148d9dc156712a405faff76cdaff7871a2ff605f8abbea72a962fb5473184179a3bbcb21dcea5d5f11ac2be34ecf",
+      "rule": "from_rng_half_pm(rng, 2^ell) (Πfac challenge)",
+      "seed": "str \"fac-0\""
+    },
+    {
+      "result": "2f07c1bf78514a915459096d059cd8f49d99115a78aacee7cf8e2e35173876ec",
+      "rng_first_96_bytes": "ec763817352e8ecfe7ceaa785a11999df4d89c056d095954914a5178bfc107af2d0d1943d144caa6e930378135c312bf900878edfa7a03f24e870ae91e7bd9bc4bd7774dd841bca7b8fa607741d57ac95b9a9dda2182a85aebcf89cefc27942a",
+      "rule": "from_rng_half_pm(rng, 2^ell) (Πfac challenge)",
+      "seed": "str \"fac-1\""
+    },
+    {
+      "n": "e8d6ca6163",
+      "result": [
+        "c116b920b6",
+        "0470f22aac",
+        "54e8f583b8",
+        "da97230916"
+      ],
+      "rng_first_64_bytes": "b620b91698cd48c1ac2af2709d5f3404b883f5e89430ed5416092397b0390ddae6919689c7739ba84acdb45158e81971e355947516d11727ecc83ae41c7aa92e",
+      "rule": "sample_in_mult_group_of(rng, n) x4 (Πmod challenge y_i)",
+      "seed": "str \"mult-group\""
+    },
+    {
+      "result": "01110101001010100110011001010010001011011011110100011000100000101000001001001001101001101111101001001010011010111011101001000001",
+      "rng_first_16_bytes": "52662a758218bd2dfaa6498241ba6b4a",
+      "rule": "Πprm challenge bits: next_u32 words, MSB first, m = 128",
+      "seed": "str \"prm-bits\""
+    }
+  ],
+  "scalar_hex": "32-byte big-endian",
+  "serde": "fields named *_serde are serde_json of the crate's own types (Integer = {radix:16,value:hex}, Point = uncompressed SEC1)",
+  "udigest_cases": [
+    {
+      "encoding": "000000000503",
+      "name": "bytes_empty",
+      "sha256": "763a5a9e4c569ba12834c037a1115a837264020e78dad4b784c3566c4f4fcab1",
+      "value": "udigest::Bytes(b\"\")"
+    },
+    {
+      "encoding": "616263000000030503",
+      "name": "bytes_abc",
+      "sha256": "a98a1b793d05374fda05e67fb1fafa461043976552218bff54379d57cbc39476",
+      "value": "udigest::Bytes(b\"abc\")"
+    },
+    {
+      "encoding": "616263000000030503",
+      "name": "str_abc",
+      "sha256": "a98a1b793d05374fda05e67fb1fafa461043976552218bff54379d57cbc39476",
+      "value": "\"abc\" (str)"
+    },
+    {
+      "encoding": "000000000503",
+      "name": "u8_0",
+      "sha256": "763a5a9e4c569ba12834c037a1115a837264020e78dad4b784c3566c4f4fcab1",
+      "value": "0u8"
+    },
+    {
+      "encoding": "0102000000020503",
+      "name": "u16_0102",
+      "sha256": "939bcefce9533bd8b6d983107099e85b181d412873a75041dfb099063c13ec3a",
+      "value": "0x0102u16"
+    },
+    {
+      "encoding": "01000000010503",
+      "name": "u64_1",
+      "sha256": "4c25cd9ed3820e7ebc98f03a79661a25ef84f1e8ab2a2bd2e9a6381f2b6402fd",
+      "value": "1u64"
+    },
+    {
+      "encoding": "80000000010503",
+      "name": "usize_128",
+      "sha256": "60d0d53eed3c511b67514d77d0a1de13d612ca6998fed4756ddffe4b12b0eefb",
+      "value": "128usize"
+    },
+    {
+      "encoding": "000000000503",
+      "name": "i32_0",
+      "sha256": "763a5a9e4c569ba12834c037a1115a837264020e78dad4b784c3566c4f4fcab1",
+      "value": "0i32"
+    },
+    {
+      "encoding": "0005000000020503",
+      "name": "i32_m5",
+      "sha256": "9900545d050b863b47800914552cb299d84be31892473e007429056269a01e78",
+      "value": "-5i32"
+    },
+    {
+      "encoding": "0105000000020503",
+      "name": "i32_p5",
+      "sha256": "da801bc8c2f5c98fd05f230f6fe8d020bdbeca48287deed287c987161fe91462",
+      "value": "5i32"
+    },
+    {
+      "encoding": "01000000010503",
+      "name": "bool_true",
+      "sha256": "4c25cd9ed3820e7ebc98f03a79661a25ef84f1e8ab2a2bd2e9a6381f2b6402fd",
+      "value": "true"
+    },
+    {
+      "encoding": "000000000503",
+      "name": "bool_false",
+      "sha256": "763a5a9e4c569ba12834c037a1115a837264020e78dad4b784c3566c4f4fcab1",
+      "value": "false"
+    },
+    {
+      "encoding": "76617269616e740000000705034e6f6e65000000040503000000020501",
+      "name": "option_none",
+      "sha256": "ba9dda8d55c1358186a9e0ef3dfa9fabb61bee82e73618b6db8c6a53766e0691",
+      "value": "Option::<u8>::None"
+    },
+    {
+      "encoding": "76617269616e74000000070503536f6d650000000405033000000001050307000000010503000000040501",
+      "name": "option_some",
+      "sha256": "3c4c95138866d5214630a22030b19c9db8db9918339496ec41f94d9f649fb167",
+      "value": "Some(7u8)"
+    },
+    {
+      "encoding": "0100000001050378000000010503000000020501",
+      "name": "tuple",
+      "sha256": "f430579dae427534314d20ee48b35f0d2aefb0219cedb13466e63de5a1f9d013",
+      "value": "(1u8, \"x\")"
+    },
+    {
+      "encoding": "0100000001050302000000010503000000020501",
+      "name": "vec_u8",
+      "sha256": "d64a08cb0c9a6a373da5ace972ff9d618cea9b01fa127d3830cabe28d077052d",
+      "value": "vec![1u8, 2u8] (a LIST of two leaves, not a byte string)"
+    },
+    {
+      "encoding": "000000000501",
+      "name": "vec_empty",
+      "sha256": "fef322b1367028d118531953b6cf4828642a1c4d9219f5d996692abba204ad1e",
+      "value": "Vec::<u8>::new()"
+    },
+    {
+      "encoding": "6162630000000305746167000000030504",
+      "name": "tagged_leaf",
+      "sha256": "945f5132be491cecd18d0fe471631471d5437bdcf54f21c45a56fa66c9016b59",
+      "value": "leaf b\"abc\" with tag b\"tag\""
+    },
+    {
+      "encoding": "76617269616e74000000070503436972636c6500000006050372616469757300000006050305000000010503000000040501",
+      "name": "enum_struct_variant",
+      "sha256": "c6873ca70a65bc2c5d8364a038d4a71f097d47557e6de0d0d1b2c3f02f843b7a",
+      "value": "Shape::Circle { radius: 5 }"
+    },
+    {
+      "encoding": "76617269616e74000000070503556e6974000000040503000000020501",
+      "name": "enum_unit_variant",
+      "sha256": "e689abd22e0d9f98310a7d6b94e77d8e904608339801f4ce4c2b610a6e317735",
+      "value": "Shape::Unit"
+    },
+    {
+      "encoding": "6e616d65000000040503416c696365000000050503626c6f62000000040503dead0000000205036167650000000305031e0000000105037461677300000004050361000000010503626300000002050300000002050100000008056578616d706c652e706572736f6e0000000e0502",
+      "name": "struct_tagged",
+      "sha256": "4c625cb97be1bb0ae36daea08582261d108b9fc60ec2f16008ba5d8258073135",
+      "value": "#[udigest(tag=\"example.person\")] Person { name: \"Alice\", blob(as_bytes): [0xde,0xad], age: 30u32, tags: vec![\"a\",\"bc\"] }"
+    },
+    {
+      "encoding": "6964000000020503656964000000030503000000020501",
+      "name": "execution_id",
+      "sha256": "e9668902f6419934d7a75d92daf56985135ed1e8cdba2630366e22b3e3859080",
+      "value": "cggmp24::ExecutionId::new(b\"eid\")"
+    },
+    {
+      "encoding": "6375727665000000050503736563703235366b310000000905037363616c61720000000605030000000000000000000000000000000000000000000000000000000000000002000000200503000000040501",
+      "name": "scalar_2",
+      "sha256": "60f3c14421e35eb184e042120547f0e4103c707c5ec6c6514572feb4508a451a",
+      "value": "Scalar<secp256k1>(2)"
+    },
+    {
+      "encoding": "6375727665000000050503736563703235366b310000000905037363616c61720000000605030000000000000000000000000000000000000000000000000000000000000000000000200503000000040501",
+      "name": "scalar_0",
+      "sha256": "a4fb40d3af0634768c29508fcd01d06ace1b2c6e168f2157288f974692708389",
+      "value": "Scalar<secp256k1>(0)"
+    },
+    {
+      "encoding": "6375727665000000050503736563703235366b31000000090503706f696e740000000505030279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000210503000000040501",
+      "name": "point_G",
+      "sha256": "85f41b7e92981221bd171ebd7a218305896dd8e21f3fc82699d10775902f73a8",
+      "value": "Point<secp256k1> generator"
+    },
+    {
+      "encoding": "6375727665000000050503736563703235366b31000000090503706f696e74000000050503000000000000000000000000000000000000000000000000000000000000000000000000210503000000040501",
+      "name": "point_identity",
+      "sha256": "315b41500a13978a19926d4ecac995855698c37fad0343804d6f1e37382cd1f8",
+      "value": "Point<secp256k1> identity (to_bytes(true) of the identity)"
+    },
+    {
+      "encoding": "300000000105036375727665000000050503736563703235366b31000000090503706f696e7400000005050302c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5000000210503000000040501000000020501",
+      "name": "nonzero_point_2G",
+      "sha256": "c33ae2677ec3073d44dabf8d5ce35dee20c62dd4e799728245eefa52c8e4e8b8",
+      "value": "NonZero<Point<secp256k1>>(2G) (tuple struct: field \"0\")"
+    },
+    {
+      "encoding": "300000000105036375727665000000050503736563703235366b310000000905037363616c61720000000605030000000000000000000000000000000000000000000000000000000000000002000000200503000000040501000000020501",
+      "name": "nonzero_scalar_2",
+      "sha256": "620263d71e4bfec005b2c8726d7463767db6f695b32c37612fb23ba4ea94199a",
+      "value": "NonZero<Scalar<secp256k1>>(2)"
+    },
+    {
+      "encoding": "300000000105036375727665000000050503736563703235366b31000000090503706f696e740000000505030279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798000000210503000000040501000000020501",
+      "name": "schnorr_commit_G",
+      "sha256": "2d6ca83616f73224c25cfcc2b5fafd84513e1fd4b000c7c9e6ad74e972eabfe5",
+      "value": "generic_ec_zkp::schnorr_pok::Commit(G)"
+    },
+    {
+      "encoding": "010102000000030503",
+      "name": "integer_pos",
+      "sha256": "80864728c5f6a614926cd9af717bbd86d698e160e1fac57d346924e3bdd0ea2e",
+      "value": "Integer 0x0102 via IntEnc"
+    },
+    {
+      "encoding": "000102000000030503",
+      "name": "integer_neg",
+      "sha256": "4ea5511fd9c89f6f8210a398f4db62d2866e8596dbcd1b585054de2f32231083",
+      "value": "Integer -0x0102 via IntEnc"
+    },
+    {
+      "encoding": "0100000000020503",
+      "name": "integer_zero",
+      "sha256": "57f975004a602eef02482ce17268fc8404b0329dc109541b8e776c0a14ccafc0",
+      "value": "Integer 0 via IntEnc (magnitude bytes = [0x00])"
+    },
+    {
+      "encoding": "736964000000030503696400000002050365696400000003050300000002050170726f766572000000060503010000000105036e756d000000030503000000000503000000060564666e732e6367676d7032342e7369676e696e672e70726f6f665f656e630000001e0502",
+      "name": "proof_enc_shared_state",
+      "sha256": "f40f8598d661e6937ab0585efc5ffe72e6479b7edabee77da346205a5e228558",
+      "value": "signing shared state ProofEnc { sid: ExecutionId(b\"eid\"), prover: 1, num: 0 }"
+    },
+    {
+      "encoding": "736964000000030503696400000002050365696400000003050300000002050170726f7665720000000605030100000001050368617400000003050301000000010503000000060564666e732e6367676d7032342e7369676e696e672e70726f6f665f7073690000001e0502",
+      "name": "proof_psi_shared_state",
+      "sha256": "ca997998a4fc204dc88e86e1d98b06ebfce73136959e6ea97218b74194636c20",
+      "value": "signing shared state ProofPsi { sid: ExecutionId(b\"eid\"), prover: 1, hat: true }"
+    },
+    {
+      "encoding": "0100000001050302000000010503030000000105030000000305756469676573742e6c6973740000000c0502",
+      "name": "hash_iter_1_2_3",
+      "sha256": "3aa031a8beef18652979c17cc8ad52853187bd9ced21a5db1f4a1fc1809ea653",
+      "value": "udigest::hash_iter([1u32,2,3]) = hash of a list tagged \"udigest.list\""
+    }
+  ],
+  "what": "(a) udigest encodings, challenge PRG (rand_hash::HashRng<Sha256>), hash-to-scalar, sampling rules"
+}
