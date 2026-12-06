@@ -36,6 +36,11 @@ const first = try alice_session.encrypt(gpa, &km);     // first.key_exchange == 
 const km_bytes = try omemo.Session.initPassive(&bob, gpa, first.bytes, io, &bob_session);
 ```
 
+Caller duties after `initPassive`: compare `bob_session.exchange.ik` with the trusted identity key of
+that sender device before trusting the session (the module binds to whatever identity the key exchange
+carries), and check `matchesKeyExchange` on a stored session before replacing it (a replayed key exchange
+builds a fresh session while its one-time prekey is stored); call `deleteHiddenPreKeys` after the catch-up.
+
 `example/main.zig` is the whole conversation including an empty answer, a saved and restored
 session and a refused tampered message. Secrets cross the API by pointer and `out` parameter
 and every entry point zeroes the stack it used; encoded devices and sessions are plaintext

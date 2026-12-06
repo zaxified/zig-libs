@@ -173,7 +173,7 @@ pub const Account = struct {
         var removed: std.ArrayList([key_length]u8) = .empty;
         errdefer removed.deinit(allocator);
         // Reserve first: no allocation failure can leave the account half-grown.
-        try self.one_time_keys.ensureTotalCapacity(allocator, @min(self.one_time_keys.items.len + count, max_stored_one_time_keys));
+        try reserveWiping(&self.one_time_keys, allocator, @min(self.one_time_keys.items.len + count, max_stored_one_time_keys));
         try removed.ensureTotalCapacity(allocator, count);
         for (created) |*pubkey| {
             if (self.one_time_keys.items.len >= max_stored_one_time_keys) {
@@ -191,6 +191,19 @@ pub const Account = struct {
             pubkey.* = kp.public_key;
         }
         return .{ .created = created, .removed = try removed.toOwnedSlice(allocator) };
+    }
+
+    /// `ensureTotalCapacity` that zeroes the buffer it replaces: a plain `realloc` may free the old block
+    /// (holding the private one-time keys) unzeroed.
+    fn reserveWiping(list: *std.ArrayList(OneTimeKey), allocator: Allocator, total: usize) Allocator.Error!void {
+        if (total <= list.capacity) return;
+        const new = try allocator.alloc(OneTimeKey, @max(total, list.capacity + list.capacity / 2));
+        @memcpy(new[0..list.items.len], list.items);
+        const old = list.allocatedSlice();
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(old));
+        allocator.free(old);
+        list.items = new[0..list.items.len];
+        list.capacity = new.len;
     }
 
     /// The unpublished one-time public keys, ascending by id
@@ -331,8 +344,11 @@ pub const Account = struct {
     /// Strict inverse of `toBytes`: refuses a wrong version, truncation, a
     /// trailing byte, a count above `max_stored_one_time_keys` or not matching
     /// the length (checked before allocating), ids not strictly ascending,
-    /// ids at or beyond `next_key_id`, a published byte other than 0/1,
-    /// reserved flag bits, and duplicate public keys.
+    /// ids at or beyond `next_key_id`, fallback ids at or beyond `next_fallback_id`,
+    /// a published byte other than 0/1, reserved flag bits, and duplicate public
+    /// keys among the one-time keys. (vodozemac validates none of this on unpickling.
+    /// A fallback key equal to a one-time key is NOT refused: nothing in the reference
+    /// forbids it and `findOneTimeSecret` looks one-time keys up first.)
     pub fn fromBytes(allocator: Allocator, bytes: []const u8, out: *Account) DecodeError!void {
         return burn.run(burn.session_burn, DecodeError!void, fromBytesBody, .{ allocator, bytes, out });
     }
@@ -374,11 +390,13 @@ pub const Account = struct {
         p = after + 9;
         if (flags & 1 != 0) {
             const e = try readEntry(bytes[p..][0..otk_entry]);
+            if (e.id >= acc.next_fallback_id) return error.InvalidAccount;
             acc.fallback = .{ .id = e.id, .secret = e.secret, .public = e.public, .published = e.published };
             p += otk_entry;
         }
         if (flags & 2 != 0) {
             const e = try readEntry(bytes[p..][0..otk_entry]);
+            if (e.id >= acc.next_fallback_id) return error.InvalidAccount;
             acc.previous_fallback = .{ .id = e.id, .secret = e.secret, .public = e.public, .published = e.published };
         }
         out.* = acc;

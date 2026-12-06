@@ -92,6 +92,19 @@ no XML, not mutation-tested, no stack probe or ctgrind run.
   a resent key exchange can still be matched (`matchesKeyExchange`; a repeated key exchange with the same
   `(ik, ek, spk_id, pk_id)` only has its inner message processed), and the caller deletes hidden prekeys
   when it chooses (`deleteHiddenPreKeys`). A forged key exchange never burns a prekey.
+* **Caller duties around `initPassive`.** (1) The session binds to the identity key the key exchange
+  carries (`session.exchange.ik`); the module cannot know whom the message claims to come from. The caller
+  MUST compare `exchange.ik` with the trusted identity of that sender device before trusting the session
+  (olm's `createInbound` enforces `their_identity`; python-omemo leaves it to its manager). (2) Replaying a
+  captured key exchange builds a fresh session while its one-time prekey is stored (hidden prekeys stay
+  until `deleteHiddenPreKeys`; the same in the references). The caller MUST check `matchesKeyExchange`
+  against the stored session before replacing it (a match goes to `decryptKeyExchange`), and call
+  `deleteHiddenPreKeys` after the catch-up as the XEP asks.
+* **Secret hygiene of the stores.** `deletePreKey` / `deleteHiddenPreKeys` zero the removed key and the slot
+  `orderedRemove` leaves behind; growing the prekey list allocates, copies, zeroes the old buffer and frees
+  it (never a plain `realloc`). `payload.decrypt` returns an exactly sized copy and zeroes the padded buffer.
+  `Session.encrypt` checks the length limit (`max_plaintext_length`) before the ratchet moves and restores
+  the sending chain when a later allocation fails: an error never consumes a message key.
 * **Payload layer** (XEP-0384 §4.4, `payload.zig`): a random 32-byte key; HKDF-SHA-256 (salt 0^32,
   info `OMEMO Payload`, 80 bytes) → AES key, HMAC key, IV; AES-256-CBC; the 16-byte tag is
   HMAC-SHA-256 over the ciphertext; the ratchet carries `key ‖ tag` (48 bytes). An empty OMEMO message

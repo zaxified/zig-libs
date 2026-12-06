@@ -299,3 +299,42 @@ test "more than 1000 skipped messages in one chain are refused, nothing changes"
     const near = try sb.encrypt(gpa, "ok");
     gpa.free(near.bytes);
 }
+
+test "Session.encrypt: an over-long plaintext and an allocation failure leave the session state unchanged" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pair = undefined;
+    try setup(io, &p);
+    defer p.deinit();
+    const gpa = testing.allocator;
+    const before = try gpa.alloc(u8, p.sa.encodedLength());
+    defer {
+        std.crypto.secureZero(u8, before);
+        gpa.free(before);
+    }
+    _ = try p.sa.toBytes(before);
+
+    const big = try gpa.alloc(u8, omemo.session.max_plaintext_length + 1);
+    defer gpa.free(big);
+    @memset(big, 'x');
+    try testing.expectError(error.MessageTooLong, p.sa.encrypt(gpa, big));
+
+    var fail_index: usize = 0;
+    while (fail_index < 12) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        if (p.sa.encrypt(fa.allocator(), "hello")) |m| {
+            fa.allocator().free(m.bytes);
+            break; // past the last allocation: this one succeeded, the state moved legitimately
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            const after = try gpa.alloc(u8, p.sa.encodedLength());
+            defer {
+                std.crypto.secureZero(u8, after);
+                gpa.free(after);
+            }
+            try testing.expectEqualSlices(u8, before, try p.sa.toBytes(after));
+        }
+    }
+    try testing.expect(fail_index > 0 and fail_index < 12);
+}

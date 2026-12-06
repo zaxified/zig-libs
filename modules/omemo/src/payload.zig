@@ -140,7 +140,13 @@ fn decryptBody(allocator: Allocator, key_material: *const KeyMaterial, ciphertex
     }
     _ = aescbc.decrypt(Aes256, &keys.enc, keys.iv, ciphertext, buf) catch unreachable;
     const n = aescbc.unpadPkcs7(buf) catch return error.AuthenticationFailed;
-    return allocator.realloc(buf, n) catch buf[0..n];
+    // Exactly `n` bytes: a shrinking `realloc` may fail (the slice would then not match its
+    // allocation) or move the block (the old one, plaintext inside, freed unzeroed).
+    const out = try allocator.alloc(u8, n);
+    @memcpy(out, buf[0..n]);
+    std.crypto.secureZero(u8, buf);
+    allocator.free(buf);
+    return out;
 }
 
 // ── tests ────────────────────────────────────────────────────────────────
@@ -166,6 +172,20 @@ test "payload: round trip, lengths around a block, tag and ciphertext tampering"
         defer testing.allocator.free(ct2);
         ct2[ct2.len - 1] ^= 1;
         try testing.expectError(error.AuthenticationFailed, decrypt(testing.allocator, &e.key_material, ct2));
+    }
+}
+
+test "payload: decrypt under allocation failure returns OutOfMemory or a correctly sized slice" {
+    const key: [32]u8 = @splat(0x42);
+    const e = try encryptWithKey(testing.allocator, &key, "hello omemo, a plaintext that needs padding");
+    defer testing.allocator.free(e.ciphertext);
+    var fail_index: usize = 0;
+    while (fail_index < 4) : (fail_index += 1) {
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        if (decrypt(fa.allocator(), &e.key_material, e.ciphertext)) |pt| {
+            defer fa.allocator().free(pt); // a mis-sized slice would trip the testing allocator here
+            try testing.expectEqualStrings("hello omemo, a plaintext that needs padding", pt);
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
     }
 }
 

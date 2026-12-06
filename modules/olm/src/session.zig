@@ -182,6 +182,13 @@ pub const Session = struct {
     /// builds the session, decrypts the pre-key message's inner message and
     /// only then removes the one-time key (a fallback key stays). On any error
     /// nothing in the account changed. `pre` stays the caller's.
+    ///
+    /// CALLER DUTY: replaying a captured pre-key message builds a fresh session again whenever the key
+    /// it names is still usable: a one-time key is consumed only by the first success, but a FALLBACK key
+    /// is never consumed (vodozemac behaves the same). Before replacing a stored session for that peer,
+    /// check `matches(pre)` on it and, on a match, decrypt through the stored session
+    /// (`decrypt`) instead of calling this; and rotate fallback keys (`generateFallbackKey`,
+    /// `forgetFallbackKey`) so a replay window closes.
     pub fn createInbound(
         account: *Account,
         allocator: Allocator,
@@ -237,7 +244,8 @@ pub const Session = struct {
 
     /// Whether `pre` was made with this session's keys (libolm
     /// `matches_inbound_session`; vodozemac 0.12.0 has no such method, its
-    /// callers compare session ids, which is the same test).
+    /// callers compare session ids, which is the same test). Call it BEFORE `createInbound` replaces a
+    /// stored session: a replayed pre-key message would otherwise reset the conversation.
     pub fn matches(self: *const Session, pre: *const wire.PreKeyMessage) bool {
         const k: SessionKeys = .{ .identity_key = pre.identity_key, .base_key = pre.base_key, .one_time_key = pre.one_time_key };
         return self.keys.eql(&k);
@@ -300,6 +308,10 @@ pub const Session = struct {
     /// doubleratchet version-2 state of `olm_suite`. SECRET bytes (root and
     /// chain keys, skipped message keys): encrypt at rest, zero the buffer.
     pub fn toBytes(self: *const Session, out: []u8) Session.EncodeError![]u8 {
+        return burn.run(burn.session_burn, Session.EncodeError![]u8, toBytesBody, .{ self, out });
+    }
+
+    fn toBytesBody(self: *const Session, out: []u8) Session.EncodeError![]u8 {
         const total = self.encodedLength();
         if (out.len < total) return error.NoSpaceLeft;
         out[0] = format_version;
@@ -312,6 +324,10 @@ pub const Session = struct {
 
     /// Strict inverse of `toBytes`.
     pub fn fromBytes(allocator: Allocator, bytes: []const u8, out: *Session) Session.DecodeError!void {
+        return burn.run(burn.session_burn, Session.DecodeError!void, fromBytesBody, .{ allocator, bytes, out });
+    }
+
+    fn fromBytesBody(allocator: Allocator, bytes: []const u8, out: *Session) Session.DecodeError!void {
         if (bytes.len < 97 or bytes[0] != format_version) return error.InvalidSession;
         var r: Ratchet = undefined;
         Ratchet.fromBytes(allocator, bytes[97..], &r) catch |e| switch (e) {

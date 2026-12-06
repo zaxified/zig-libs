@@ -396,3 +396,61 @@ test "session id is SHA-256 of identity, base and one-time key" {
     try testing.expectEqualSlices(u8, &h.finalResult(), &p.sa.sessionId());
     try testing.expectEqualSlices(u8, &p.sa.sessionId(), &p.sb.sessionId());
 }
+
+test "account codec: a fallback id at or beyond next_fallback_id is refused" {
+    var th = testIo();
+    defer th.deinit();
+    const io = th.io();
+    var acc: Account = undefined;
+    Account.init(io, &acc);
+    defer acc.deinit(a);
+    const g = try acc.generateOneTimeKeys(a, io, 3);
+    defer g.deinit(a);
+    _ = acc.generateFallbackKey(io);
+    _ = acc.generateFallbackKey(io); // current id 1, previous id 0, next_fallback_id 2
+    const buf = try a.alloc(u8, acc.encodedLength());
+    defer {
+        std.crypto.secureZero(u8, buf);
+        a.free(buf);
+    }
+    const enc = try acc.toBytes(buf);
+    {
+        var ok: Account = undefined;
+        try Account.fromBytes(a, enc, &ok);
+        ok.deinit(a);
+    }
+    const after = 77 + 3 * 41; // next_fallback_id(8) | flags(1) | current entry | previous entry
+    try testing.expectEqual(@as(u64, 2), std.mem.readInt(u64, enc[after..][0..8], .little));
+    for ([_]usize{ after + 9, after + 9 + 41 }) |entry| {
+        for ([_]u64{ 2, 3, std.math.maxInt(u64) }) |bad| {
+            const dmg = try a.dupe(u8, enc);
+            defer a.free(dmg);
+            std.mem.writeInt(u64, dmg[entry..][0..8], bad, .little);
+            var r: Account = undefined;
+            if (Account.fromBytes(a, dmg, &r)) |_| {
+                r.deinit(a);
+                return error.BadFallbackIdAccepted;
+            } else |err| try testing.expectEqual(error.InvalidAccount, err);
+        }
+    }
+}
+
+test "account: repeated generateOneTimeKeys growth keeps every key and leaks nothing" {
+    // The wipe of the replaced buffer (`reserveWiping`) cannot be observed from a test: `Allocator.free`
+    // poisons the block (0xaa) before any allocator sees it. This checks the contract (keys preserved, no leak).
+    var th = testIo();
+    defer th.deinit();
+    const io = th.io();
+    var acc: Account = undefined;
+    Account.init(io, &acc);
+    defer acc.deinit(a);
+    var first: ?[32]u8 = null;
+    for ([_]usize{ 4, 20, 100, 400 }) |n| {
+        const g = try acc.generateOneTimeKeys(a, io, n);
+        if (first == null) first = g.created[0];
+        g.deinit(a);
+    }
+    try testing.expectEqual(@as(usize, 524), acc.storedOneTimeKeyCount());
+    try testing.expectEqualSlices(u8, &first.?, &acc.one_time_keys.items[0].public);
+    for (acc.one_time_keys.items, 0..) |k, i| try testing.expectEqual(@as(u64, i), k.id);
+}

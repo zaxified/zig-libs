@@ -91,6 +91,14 @@ Verdicts: **even** = same behaviour for the same inputs; **ahead** / **behind**;
   one-time keys then the fallback keys, the first message must decrypt, and
   only then the one-time key is removed (a forged pre-key message cannot burn
   it). A fallback key is never consumed.
+  **Caller duty:** a replayed pre-key message builds a fresh session whenever the key it names
+  is still usable (a fallback key always is; vodozemac behaves the same), so the caller checks
+  `Session.matches` against the stored session before replacing it and rotates fallback keys.
+* **Secret hygiene.** Growing the one-time key list allocates, copies, zeroes the old buffer and
+  frees it (never a plain `realloc`); a removed key's slot is zeroed. `Session.toBytes` / `fromBytes`
+  burn the stack they used. The account decoder refuses fallback ids at or beyond `next_fallback_id`
+  (vodozemac validates nothing on unpickling; a fallback key equal to a one-time key is not refused,
+  the reference allows it and one-time keys are looked up first).
 * **Account limits** (`one_time_keys.rs`, `fallback_keys.rs`): at most 5000
   stored one-time keys (the oldest, by id, falls off first), 50 advertised
   (`max_number_of_one_time_keys`); `generate_fallback_key` keeps the current and

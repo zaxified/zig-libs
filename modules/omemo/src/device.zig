@@ -214,13 +214,17 @@ pub const Device = struct {
         defer std.crypto.secureZero(u8, &seed);
         while (true) {
             entropy.fill(io, &seed);
-            if (initFromSeed(&seed, io, now, out)) return else |_| continue;
+            if (initFromSeedBody(&seed, io, now, out)) return else |_| continue;
         }
     }
 
     /// A device whose identity is the Ed25519 seed `seed` (a seed that is not a valid Ed25519
     /// seed for the DH conversion is refused).
     pub fn initFromSeed(seed: *const [32]u8, io: std.Io, now: i64, out: *Device) error{InvalidIdentityKey}!void {
+        return burn.run(burn.key_burn, error{InvalidIdentityKey}!void, initFromSeedBody, .{ seed, io, now, out });
+    }
+
+    fn initFromSeedBody(seed: *const [32]u8, io: std.Io, now: i64, out: *Device) error{InvalidIdentityKey}!void {
         const identity = try Protocol.Identity.fromSeed(seed.*);
         out.* = .{
             .identity = identity,
@@ -264,6 +268,10 @@ pub const Device = struct {
     /// Rotate the signed prekey: the current one becomes the old one (kept for one more
     /// period, the XEP's SHOULD) and the previous old one is dropped. Republish the bundle.
     pub fn rotateSignedPreKey(self: *Device, io: std.Io, now: i64) error{IdsExhausted}!void {
+        return burn.run(burn.key_burn, error{IdsExhausted}!void, rotateBody, .{ self, io, now });
+    }
+
+    fn rotateBody(self: *Device, io: std.Io, now: i64) error{IdsExhausted}!void {
         const fresh = try self.newSignedPreKey(io, now);
         if (self.old_spk) |*o| std.crypto.secureZero(u8, &o.key_pair.secret_key);
         self.old_spk = self.spk;
@@ -282,13 +290,37 @@ pub const Device = struct {
         return null;
     }
 
-    /// `n` new one-time prekeys (visible); returns their count.
+    /// `n` new one-time prekeys (visible). Capacity is reserved first (a failed allocation changes nothing);
+    /// growing the list wipes the old buffer (`reserveWiping`).
     pub fn generatePreKeys(self: *Device, allocator: Allocator, io: std.Io, n: usize) DeviceError!void {
         if (self.prekeys.items.len + n > max_stored_prekeys) return error.TooManyPreKeys;
         if (@as(u64, self.next_prekey_id) + n > @as(u64, max_id) + 1) return error.IdsExhausted;
-        try self.prekeys.ensureUnusedCapacity(allocator, n);
+        return burn.run(burn.key_burn, DeviceError!void, generateBody, .{ self, allocator, io, n });
+    }
+
+    /// `list.ensureTotalCapacity` that zeroes the replaced buffer: a plain `realloc` may free the old block
+    /// (holding private prekeys) unzeroed.
+    fn reserveWiping(list: *std.ArrayList(PreKey), allocator: Allocator, total: usize) Allocator.Error!void {
+        if (total <= list.capacity) return;
+        const new = try allocator.alloc(PreKey, @max(total, list.capacity + list.capacity / 2));
+        @memcpy(new[0..list.items.len], list.items);
+        const old = list.allocatedSlice();
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(old));
+        allocator.free(old);
+        list.items = new[0..list.items.len];
+        list.capacity = new.len;
+    }
+
+    /// Zero the slots past `len` (what `orderedRemove` leaves behind: a duplicate of the old last element).
+    fn wipeUnused(list: *std.ArrayList(PreKey)) void {
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(list.allocatedSlice()[list.items.len..]));
+    }
+
+    fn generateBody(self: *Device, allocator: Allocator, io: std.Io, n: usize) DeviceError!void {
+        try reserveWiping(&self.prekeys, allocator, self.prekeys.items.len + n);
         for (0..n) |_| {
             var kp: X25519.KeyPair = undefined;
+            defer std.crypto.secureZero(u8, &kp.secret_key);
             x3dh.x3dh.generateKeyPair(io, &kp);
             self.prekeys.appendAssumeCapacity(.{ .id = self.next_prekey_id, .key_pair = kp, .hidden = false });
             self.next_prekey_id += 1;
@@ -328,6 +360,7 @@ pub const Device = struct {
         for (self.prekeys.items, 0..) |*k, i| if (k.id == id) {
             std.crypto.secureZero(u8, &k.key_pair.secret_key);
             _ = self.prekeys.orderedRemove(i);
+            wipeUnused(&self.prekeys);
             return true;
         };
         return false;
@@ -342,6 +375,7 @@ pub const Device = struct {
                 _ = self.prekeys.orderedRemove(i);
             } else i += 1;
         }
+        wipeUnused(&self.prekeys);
     }
 
     /// The public bundle (heap-owned prekeys; `deinit`).
@@ -363,6 +397,10 @@ pub const Device = struct {
 
     /// `labelsig` of the device list (XEP-0384 5.3.1): Ed25519 over the UTF-8 label.
     pub fn signLabel(self: *const Device, label: []const u8) [signature_length]u8 {
+        return burn.run(burn.key_burn, [signature_length]u8, signLabelBody, .{ self, label });
+    }
+
+    fn signLabelBody(self: *const Device, label: []const u8) [signature_length]u8 {
         return (self.identity.ed25519.sign(label, null) catch unreachable).toBytes();
     }
 
@@ -387,6 +425,10 @@ pub const Device = struct {
     /// count(4) || { id(4) || secret(32) || hidden(1) }*` (all integers little-endian; an spk is
     /// `id(4) || secret(32) || signature(64) || created(8)`). SECRET bytes: encrypt at rest, zero the buffer.
     pub fn toBytes(self: *const Device, allocator: Allocator) Allocator.Error![]u8 {
+        return burn.run(burn.session_burn, Allocator.Error![]u8, toBytesBody, .{ self, allocator });
+    }
+
+    fn toBytesBody(self: *const Device, allocator: Allocator) Allocator.Error![]u8 {
         const out = try allocator.alloc(u8, self.encodedLength());
         var p: usize = 0;
         out[p] = format_version;
@@ -419,11 +461,13 @@ pub const Device = struct {
     fn getSpk(identity: *const Protocol.Identity, b: []const u8) error{InvalidDevice}!SignedPreKey {
         const id = std.mem.readInt(u32, b[0..4], .little);
         if (!validId(id)) return error.InvalidDevice;
-        const secret = b[4..36].*;
+        var secret = b[4..36].*;
+        defer std.crypto.secureZero(u8, &secret);
         var sig: [64]u8 = b[36..100].*;
-        const kp = X25519.KeyPair.generateDeterministic(secret);
+        var kp = X25519.KeyPair.generateDeterministic(secret);
         // A stored signature that does not verify means a corrupt or foreign state.
         if (!Protocol.verifyPreKey(identity.wire_public, &kp.public_key, sig)) {
+            std.crypto.secureZero(u8, &kp.secret_key);
             sig = undefined;
             return error.InvalidDevice;
         }
@@ -433,6 +477,10 @@ pub const Device = struct {
     /// Strict inverse of `toBytes`: ids in range and unique, the signed prekeys' signatures valid under the
     /// identity, counters beyond every id in use, at most `max_stored_prekeys` prekeys, no trailing bytes.
     pub fn fromBytes(allocator: Allocator, bytes: []const u8, out: *Device) DecodeError!void {
+        return burn.run(burn.session_burn, DecodeError!void, fromBytesBody, .{ allocator, bytes, out });
+    }
+
+    fn fromBytesBody(allocator: Allocator, bytes: []const u8, out: *Device) DecodeError!void {
         const fixed = 1 + 32 + 8 + spk_len + 1 + 4;
         if (bytes.len < fixed or bytes[0] != format_version) return error.InvalidDevice;
         var identity = Protocol.Identity.fromSeed(bytes[1..33].*) catch return error.InvalidDevice;
@@ -441,12 +489,14 @@ pub const Device = struct {
         const next_pk = std.mem.readInt(u32, bytes[37..41], .little);
         if (next_spk < 1 or next_spk > max_id + 1 or next_pk < 1 or next_pk > max_id + 1) return error.InvalidDevice;
         var p: usize = 41;
-        const spk = try getSpk(&identity, bytes[p..][0..spk_len]);
+        var spk = try getSpk(&identity, bytes[p..][0..spk_len]);
+        errdefer std.crypto.secureZero(u8, &spk.key_pair.secret_key);
         p += spk_len;
         const has_old = bytes[p];
         p += 1;
         if (has_old > 1) return error.InvalidDevice;
         var old: ?SignedPreKey = null;
+        errdefer if (old) |*o| std.crypto.secureZero(u8, &o.key_pair.secret_key);
         if (has_old == 1) {
             if (bytes.len < p + spk_len + 4) return error.InvalidDevice;
             old = try getSpk(&identity, bytes[p..][0..spk_len]);
@@ -596,4 +646,44 @@ test "Bundle: byte codec round trip and refusals" {
     try testing.expect(pb.prekey_id >= 1 and pb.prekey_id <= 3);
     var empty = try (Device.bundle(&d, testing.allocator));
     empty.deinit(testing.allocator);
+}
+
+test "Device: deletePreKey / deleteHiddenPreKeys leave no key bytes beyond len" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var d: Device = undefined;
+    Device.init(io, 0, &d);
+    defer d.deinit(testing.allocator);
+    try d.generatePreKeys(testing.allocator, io, 10);
+    try testing.expect(d.deletePreKey(2));
+    try testing.expect(d.deletePreKey(10));
+    _ = d.hidePreKey(3);
+    _ = d.hidePreKey(5);
+    _ = d.hidePreKey(9);
+    d.deleteHiddenPreKeys();
+    try testing.expectEqual(@as(usize, 5), d.prekeys.items.len);
+    const tail = std.mem.sliceAsBytes(d.prekeys.allocatedSlice()[d.prekeys.items.len..]);
+    try testing.expect(tail.len > 0);
+    for (tail) |b| try testing.expectEqual(@as(u8, 0), b);
+}
+
+test "Device: generatePreKeys growth keeps every key and leaks nothing" {
+    // The wipe of the replaced buffer (`reserveWiping`) cannot be observed from a test: `Allocator.free`
+    // poisons the block (0xaa) before any allocator sees it, so a dirty block never reaches a recording
+    // allocator. This checks the helper's contract (contents preserved, capacity grows, no leak).
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var d: Device = undefined;
+    Device.init(io, 0, &d);
+    defer d.deinit(testing.allocator);
+    try d.generatePreKeys(testing.allocator, io, 5);
+    const first = d.prekeys.items[0].key_pair.secret_key;
+    try d.generatePreKeys(testing.allocator, io, 40);
+    try d.generatePreKeys(testing.allocator, io, 200);
+    try testing.expectEqual(@as(usize, 245), d.prekeys.items.len);
+    try testing.expect(d.prekeys.capacity >= 245);
+    try testing.expectEqualSlices(u8, &first, &d.prekeys.items[0].key_pair.secret_key);
+    for (d.prekeys.items, 1..) |k, i| try testing.expectEqual(@as(u32, @intCast(i)), k.id);
 }

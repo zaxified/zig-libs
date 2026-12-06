@@ -33,6 +33,10 @@ const Protocol = device_mod.Protocol;
 
 pub const key_length: usize = 32;
 
+/// Longest `Session.encrypt` plaintext: `wire.max_message_length` less the CBC padding (16) and the
+/// framing of a key exchange (header fields, MAC, key-exchange fields: under 200 bytes) with a margin.
+pub const max_plaintext_length: usize = wire.max_message_length - 256 - 16;
+
 /// The doubleratchet suite of OMEMO 2 (see the file comment): `OMEMO Root Chain`,
 /// `OMEMO Message Key Material`, a 16-byte MAC over `AD || OMEMOMessage`, 64-byte `AD`.
 pub const omemo_suite: doubleratchet.Suite = .{
@@ -139,6 +143,17 @@ pub const Session = struct {
     /// Bob's side: build the session from the bytes of an `OMEMOKeyExchange` (the content of a
     /// `<key kex='true'>`), decrypt the message in it and return its plaintext (heap-owned). On
     /// success the one-time prekey is hidden in `device`; on any error nothing changed.
+    ///
+    /// CALLER DUTIES. (1) The session is bound to whatever identity key the key exchange carries
+    /// (`out.exchange.ik`); this function does not know whom the message claims to come from. Compare
+    /// `out.exchange.ik` with the trusted identity key of that sender device (its published bundle / your
+    /// trust store) BEFORE you trust the session or its plaintext, and drop the session when they differ
+    /// (olm's `createInbound` enforces `their_identity`; python-omemo leaves it to its manager).
+    /// (2) A captured key exchange replayed later builds a fresh session again, as long as its one-time
+    /// prekey is still stored (hidden prekeys stay until `Device.deleteHiddenPreKeys`; the references
+    /// behave the same). Before replacing a stored session for that sender, check
+    /// `matchesKeyExchange` on the stored one and, when it matches, use `decryptKeyExchange` instead;
+    /// and call `deleteHiddenPreKeys` after the catch-up, as the XEP asks.
     pub fn initPassive(device: *Device, allocator: Allocator, key_exchange: []const u8, io: std.Io, out: *Session) InitPassiveError![]u8 {
         return burn.run(burn.decrypt_burn, InitPassiveError![]u8, initPassiveBody, .{ device, allocator, key_exchange, io, out });
     }
@@ -171,6 +186,8 @@ pub const Session = struct {
 
     /// Whether `key_exchange` (an `OMEMOKeyExchange`) is the one that built this session:
     /// same identity key, ephemeral key and prekey ids (XEP 5.6: then only its message is processed).
+    /// Call it BEFORE `initPassive` replaces a stored session: a replayed key exchange would otherwise
+    /// silently reset the conversation (see `initPassive`, caller duties).
     pub fn matchesKeyExchange(self: *const Session, key_exchange: []const u8) bool {
         const kx = wire.KeyExchange.decode(key_exchange) catch return false;
         const e: Exchange = .{ .ik = kx.ik, .ek = kx.ek, .spk_id = kx.spk_id, .pk_id = kx.pk_id };
@@ -179,9 +196,22 @@ pub const Session = struct {
 
     /// Encrypt `plaintext` (the payload key material, see the file comment). Until the peer answered, an
     /// active session wraps the message in its `OMEMOKeyExchange`.
+    ///
+    /// Atomic: the length limit is checked BEFORE the ratchet moves (a `plaintext` above
+    /// `wire.max_message_length` minus the framing and padding margin is `MessageTooLong`), and when any
+    /// later allocation fails the sending chain is put back, so an error never consumes a message key.
     pub fn encrypt(self: *Session, allocator: Allocator, plaintext: []const u8) EncryptError!Encrypted {
+        if (plaintext.len > max_plaintext_length) return error.MessageTooLong;
+        var saved_cks = self.ratchet.cks;
+        defer if (saved_cks) |*c| std.crypto.secureZero(u8, c);
+        const saved_ns = self.ratchet.ns;
         const m = try self.ratchet.encrypt(allocator, plaintext);
         defer m.deinit(allocator);
+        // The message was never handed out: put the chain back (the key it used is not reused for anything sent).
+        errdefer {
+            self.ratchet.cks = saved_cks;
+            self.ratchet.ns = saved_ns;
+        }
         const inner: wire.Message = .{ .n = m.header.n, .pn = m.header.pn, .dh_pub = m.header.dh, .ciphertext = m.ciphertext };
         const inner_bytes = try inner.encode(allocator);
         defer allocator.free(inner_bytes);
@@ -246,6 +276,10 @@ pub const Session = struct {
     /// `version(1) || initiation(1) || confirmed(1) || ik(32) || ek(32) || spk_id(4 LE) || pk_id(4 LE) ||`
     /// the doubleratchet version-2 state of `omemo_suite`. SECRET bytes: encrypt at rest, zero the buffer.
     pub fn toBytes(self: *const Session, out: []u8) Session.EncodeError![]u8 {
+        return burn.run(burn.session_burn, Session.EncodeError![]u8, toBytesBody, .{ self, out });
+    }
+
+    fn toBytesBody(self: *const Session, out: []u8) Session.EncodeError![]u8 {
         const total = self.encodedLength();
         if (out.len < total) return error.NoSpaceLeft;
         out[0] = format_version;
@@ -261,6 +295,10 @@ pub const Session = struct {
 
     /// Strict inverse of `toBytes`.
     pub fn fromBytes(allocator: Allocator, bytes: []const u8, out: *Session) Session.DecodeError!void {
+        return burn.run(burn.session_burn, Session.DecodeError!void, fromBytesBody, .{ allocator, bytes, out });
+    }
+
+    fn fromBytesBody(allocator: Allocator, bytes: []const u8, out: *Session) Session.DecodeError!void {
         if (bytes.len < head_len or bytes[0] != format_version or bytes[1] > 1 or bytes[2] > 1) return error.InvalidSession;
         var r: Ratchet = undefined;
         Ratchet.fromBytes(allocator, bytes[head_len..], &r) catch |e| switch (e) {
