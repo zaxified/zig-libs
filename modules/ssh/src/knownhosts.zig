@@ -416,10 +416,18 @@ test "HostAuthorities: @cert-authority lines answer is_host_authority" {
     var rv: HostAuthorities = .{ .text = "@cert-authority * ssh-ed25519 " ++ hv.ed25519_enc_cbc_pub_b64 ++ "\n" ++
         "@revoked other.lan ssh-ed25519 " ++ hv.ed25519_enc_cbc_pub_b64 ++ "\n" };
     try tt.expect(!rv.isHostAuthority(ca, "box.lan", 22));
+    // A @revoked line for a different key does not revoke this CA.
+    var rv2: HostAuthorities = .{ .text = "@cert-authority * ssh-ed25519 " ++ hv.ed25519_enc_cbc_pub_b64 ++ "\n" ++
+        "@revoked * ssh-ed25519 " ++ hv.ed25519_enc_ctr_pub_b64 ++ "\n" };
+    try tt.expect(rv2.isHostAuthority(ca, "box.lan", 22));
+    try tt.expect(!rv2.isHostAuthority(other, "box.lan", 22));
     // Through the CertChecker hook shape.
     const h = ha.hostAuthority();
     try tt.expect(h.checkFn(h.ctx, ca, "box.lan", 22));
     try tt.expect(!h.checkFn(h.ctx, other, "box.lan", 22));
+    // The hook passes the port on (a port-qualified line only matches its port).
+    try tt.expect(h.checkFn(h.ctx, other, "gw.example", 2222));
+    try tt.expect(!h.checkFn(h.ctx, other, "gw.example", 22));
 }
 
 test "check: a host known only under another key type is unknown, not mismatched" {
