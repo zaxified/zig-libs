@@ -571,9 +571,9 @@ fn runSigning(
     var public: [t]signing.PresignaturePublicData = undefined;
     var presigned: usize = 0;
     defer for (public[0..presigned]) |*p| p.deinit();
-    defer for (presig[0..presigned]) |*p| p.wipe();
+    defer if (!full) for (presig[0..presigned]) |*p| p.wipe();
     for (&sg, 0..) |*s, k| {
-        try s.presign(&r3_p, &presig[k], &public[k]);
+        try s.presign(&r3_p, if (full) null else &presig[k], &public[k]);
         presigned += 1;
     }
     for (public[1..]) |*p| {
@@ -602,7 +602,7 @@ fn runSigning(
         }
     } else {
         for (&presig, &partials) |*p, *o| try signing.issuePartialSignature(p, data, o);
-        sig = signing.combine(&partials, &public[0], data) orelse return error.TestUnexpectedResult;
+        sig = signing.combine(&partials, &public[0], data, null) orelse return error.TestUnexpectedResult;
     }
     try testing.expect(signing.verify(&out.shares[0].shared_public_key, data, &sig));
 

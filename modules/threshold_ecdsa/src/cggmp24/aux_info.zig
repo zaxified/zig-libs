@@ -199,7 +199,12 @@ pub const Party = struct {
 
     /// Round 1: builds `N = p·q`, ring-Pedersen parameters `t = r² mod N̂`, `s = t^λ`,
     /// Πprm over them, ρ_i, the decommitment nonce and the hash commitment
-    /// (`aux_only.rs:176-236`). `random` must be a CSPRNG (CONVENTIONS §2.2).
+    /// (`aux_only.rs:176-236`). `random` must be a CSPRNG (CONVENTIONS §2.2). The four
+    /// primes must be odd and exactly 1536 bits with `p ≠ q`, `p̂ ≠ q̂` (the crate's
+    /// `PregeneratedPrimes::try_from`, `validate_secret_paillier_prime_size`,
+    /// `cggmp24/src/key_refresh.rs:43-55`, `suite.rs:263-268`; the size check is constant
+    /// time), else `error.InvalidInput`. Primality is not checked (Πmod/Πfac would fail).
+    /// On error `out` is untouched; do not `deinit` it.
     pub fn init(allocator: Allocator, i: u16, n: u16, sid: []const u8, primes: *const Primes, random: std.Random, out: *Party) Error!void {
         const r = initBody(allocator, i, n, sid, primes, random, out);
         burn.stack(common.prove_stack_burn);
@@ -208,6 +213,11 @@ pub const Party = struct {
 
     noinline fn initBody(allocator: Allocator, i: u16, n: u16, sid: []const u8, primes: *const Primes, random: std.Random, out: *Party) Error!void {
         if (n < 2 or n > protocol.max_parties or i >= n) return error.InvalidInput;
+        const sizes_ok = num.isSecretPrimeSize(&primes.p) and num.isSecretPrimeSize(&primes.q) and
+            num.isSecretPrimeSize(&primes.hat_p) and num.isSecretPrimeSize(&primes.hat_q);
+        // p ≠ q is not in the crate: N = p² would pass the size check and fail only at Πmod
+        const distinct = !primes.p.eql(&primes.q) and !primes.hat_p.eql(&primes.hat_q);
+        if (!(sizes_ok and distinct)) return error.InvalidInput;
         _ = encode.auxProofMod(sid, &@as([32]u8, @splat(0)), i) catch return error.InvalidInput;
         const own = try allocator.create(Round2);
         errdefer allocator.destroy(own);

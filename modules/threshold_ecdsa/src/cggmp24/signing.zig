@@ -64,6 +64,10 @@ pub const Error = error{
     SignatureInvalid,
     /// A zero Γ or δ, a failed decryption of a verified ciphertext (the crate's `Bug`).
     InternalError,
+    /// The key share fails `CoreKeyShare.validate` (the crate's `InvalidKeyShare`).
+    InvalidKeyShare,
+    /// The aux info fails `AuxInfo.validate`, or `N_i ≠ p·q` (the crate's `PrimesMul`).
+    InvalidAuxInfo,
 };
 
 // ── messages ─────────────────────────────────────────────────────────────────────────
@@ -150,14 +154,19 @@ pub const PresignaturePublicData = struct {
 };
 
 /// `Presignature` — secret, single use: signing two messages with it leaks the key.
+/// `issuePartialSignature` consumes it (the crate takes `self`, `signing.rs:1527`): it is
+/// wiped and marked used on every return, and a second call is refused.
 pub const Presignature = struct {
     gamma: [33]u8,
     tilde_k: [32]u8,
     tilde_chi: [32]u8,
+    used: bool = false,
 
+    /// Zeroes the secrets and marks the presignature used.
     pub fn wipe(self: *Presignature) void {
         std.crypto.secureZero(u8, &self.tilde_k);
         std.crypto.secureZero(u8, &self.tilde_chi);
+        self.used = true;
     }
 };
 
@@ -196,8 +205,12 @@ pub fn rerandomizer(gamma: *const [33]u8, msg: *const [32]u8) [32]u8 {
 }
 
 /// `Presignature::issue_partial_signature` (`signing.rs:1527-1546`):
-/// σ_i = μ⁻¹·(k̃_i·m + r·χ̃_i), r = x(μ·Γ). `msg` is the `DataToSign` scalar.
-pub fn issuePartialSignature(presig: *const Presignature, msg: *const [32]u8, out: *[32]u8) error{InvalidInput}!void {
+/// σ_i = μ⁻¹·(k̃_i·m + r·χ̃_i), r = x(μ·Γ). `msg` is the `DataToSign` scalar (canonical).
+/// Consumes `presig`: it is wiped and marked used on success and on error alike;
+/// `error.PresignatureUsed` if it already was.
+pub fn issuePartialSignature(presig: *Presignature, msg: *const [32]u8, out: *[32]u8) error{ InvalidInput, PresignatureUsed }!void {
+    if (presig.used) return error.PresignatureUsed;
+    defer presig.wipe();
     const r = issueBody(presig, msg, out);
     burn.stack(8 * 1024);
     return r;
@@ -217,25 +230,34 @@ noinline fn issueBody(presig: *const Presignature, msg: *const [32]u8, out: *[32
 }
 
 /// `PartialSignature::combine` (`signing.rs:1609-1640`): checks every σ_j against its
-/// commitment (σ_j·μΓ = m·Δ̃_j + r·S̃_j), sums, normalizes s. Null on any mismatch.
-pub fn combine(partials: []const [32]u8, public: *const PresignaturePublicData, msg: *const [32]u8) ?Signature {
-    if (partials.len == 0 or partials.len != public.commitments.len) return null;
+/// commitment (σ_j·μΓ = m·Δ̃_j + r·S̃_j), sums, normalizes s. Null on any mismatch, a
+/// non-canonical `msg` or σ_j, or a bad commitment point. When `blame` is given, bit j
+/// is set for every σ_j that fails its commitment (the crate reports no blame here).
+pub fn combine(partials: []const [32]u8, public: *const PresignaturePublicData, msg: *const [32]u8, blame: ?*Blame) ?Signature {
+    if (blame) |b| b.* = 0;
+    if (partials.len == 0 or partials.len != public.commitments.len or partials.len > protocol.max_parties) return null;
+    _ = protocol.scalar(msg) catch return null;
     const mu = rerandomizer(&public.gamma, msg);
     const g = protocol.point(&public.gamma) catch return null;
     const gamma2 = common.mulPublic(g, &mu);
     const r = protocol.xScalar(gamma2);
     if (std.mem.allEqual(u8, &r, 0)) return null;
     var sum = Fq.zero;
-    for (partials, public.commitments) |*s, *c| {
-        const sf = protocol.scalar(s) catch return null;
+    var bad: Blame = 0;
+    for (partials, public.commitments, 0..) |*s, *c, j| {
+        const sf = protocol.scalar(s) catch {
+            bad |= protocol.bit(j);
+            continue;
+        };
         const lhs = common.mulPublic(gamma2, s);
         const td = protocol.point(&c.tilde_delta) catch return null;
         const ts = protocol.point(&c.tilde_s) catch return null;
         const rhs = common.mulPublic(td, msg).add(common.mulPublic(ts, &r));
-        if (!common.pointEql(lhs, rhs)) return null;
+        if (!common.pointEql(lhs, rhs)) bad |= protocol.bit(j);
         sum = sum.add(sf);
     }
-    if (sum.isZero()) return null;
+    if (blame) |b| b.* = bad;
+    if (bad != 0 or sum.isZero()) return null;
     return .{ .r = r, .s = normalizeS(sum.toBytes(.big)) };
 }
 
@@ -245,12 +267,16 @@ pub fn normalizeS(s: [32]u8) [32]u8 {
     return if (std.mem.order(u8, &neg, &s) == .lt) neg else s;
 }
 
-/// `Signature::verify` (`signing.rs:1645-1658`): x((m·G + r·pk)·s⁻¹) = r.
+/// `Signature::verify` (`signing.rs:1645-1658`): x((m·G + r·pk)·s⁻¹) = r. The crate's
+/// types make `pk` and `r`, `s` non-zero and every scalar canonical; so does this.
 pub fn verify(pk: *const [33]u8, msg: *const [32]u8, sig: *const Signature) bool {
     const p = protocol.point(pk) catch return false;
+    if (common.isIdentity(p)) return false;
+    _ = protocol.scalar(msg) catch return false;
     const s = protocol.scalar(&sig.s) catch return false;
     if (s.isZero()) return false;
-    _ = protocol.scalar(&sig.r) catch return false;
+    const r = protocol.scalar(&sig.r) catch return false;
+    if (r.isZero()) return false;
     const sinv = s.invert().toBytes(.big);
     const pt = common.mulPublic(Secp256k1.basePoint, msg).add(common.mulPublic(p, &sig.r));
     const rr = common.mulPublic(pt, &sinv);
@@ -313,8 +339,10 @@ pub const Signer = struct {
 
     /// Round 1 (`signing.rs:659-958`). `signers[k]` is the keygen index of signer k, `i`
     /// this party's position in it; `message` is the `DataToSign` scalar for full signing
-    /// (null: presigning). Writes the broadcast into `out1a` and ψ⁰, ψ¹ for each peer j
-    /// into `out1b[j]`.
+    /// (null: presigning). Validates `key` and `aux` (`CoreKeyShare.validate`,
+    /// `AuxInfo.validate`, `N_{S_i} = p·q`) as the crate's `KeyShare` does. Writes the
+    /// broadcast into `out1a` and ψ⁰, ψ¹ for each peer j into `out1b[j]`. On error `out`
+    /// is invalid — its buffers are freed and its secrets wiped; do not `deinit` it.
     pub fn init(
         allocator: Allocator,
         i: u16,
@@ -358,6 +386,8 @@ pub const Signer = struct {
         if (signers[i] != key.i) return error.InvalidInput;
         _ = encode.proofEnc(sid, 0, 0) catch return error.InvalidInput;
         if (message) |m| _ = protocol.scalar(m) catch return error.InvalidInput;
+        key.validate() catch return error.InvalidKeyShare;
+        aux.validate() catch return error.InvalidAuxInfo;
 
         const keys = try allocator.alloc(PaillierKey, t);
         errdefer allocator.free(keys);
@@ -401,8 +431,8 @@ pub const Signer = struct {
             .k = undefined,
             .a = undefined,
             .b = undefined,
-            .v = undefined,
-            .rho = undefined,
+            .v = Int.fromU64(0),
+            .rho = Int.fromU64(0),
             .r1a = r1a,
             .echo_hash = undefined,
             .gamma_i = undefined,
@@ -412,12 +442,15 @@ pub const Signer = struct {
             .delta_i = undefined,
             .chi_i = undefined,
             .r3 = r3,
-            .presig = undefined,
+            .presig = .{ .gamma = undefined, .tilde_k = @splat(0), .tilde_chi = @splat(0), .used = true },
             .sigma_i = undefined,
             .blame = 0,
         };
-        protocol.PaillierSecret.init(&aux.p, &aux.q, &out.dec) catch return error.InvalidInput;
-        if (!out.dec.key.n_int.eql(&aux.n[signers[i]])) return error.InvalidInput;
+        // runs before the slices' errdefers: nothing secret is left behind in `out`
+        errdefer out.wipeSecrets();
+        protocol.PaillierSecret.init(&aux.p, &aux.q, &out.dec) catch return error.InvalidAuxInfo;
+        // KeyShare::is_valid: N_i = p·q (cggmp24/src/key_share.rs:291-294)
+        if (!out.dec.key.n_int.eql(&aux.n[signers[i]])) return error.InvalidAuxInfo;
 
         // signing.rs:845-874
         out.gamma = common.sampleScalar(random);
@@ -462,6 +495,9 @@ pub const Signer = struct {
             defer std.crypto.secureZero(u8, std.mem.asBytes(&s1));
             pi_enc_elg.prove(ss1.slice(), &auxes[j], &.{ .key = &out.dec.key, .ciphertext = m1.g, .a = m1.y, .b = m1.b1, .x = m1.b2 }, &sec, &s1, random, &o.psi1) catch return error.InternalError;
         }
+        // ν, ρ only open K and G inside ψ⁰/ψ¹: not needed after round 1
+        out.v.wipe();
+        out.rho.wipe();
     }
 
     pub fn deinit(self: *Signer) void {
@@ -702,16 +738,19 @@ pub const Signer = struct {
     }
 
     /// Presignature output (`signing.rs:1397-1467`): verifies every ψ′_j, checks
-    /// δ·G = Δ and δ·pk = S, writes the presignature (secret, single use) and its public
-    /// data. For full signing, continue with `round4`.
-    pub fn presign(self: *Signer, r3: []const *const Round3, out_presig: *Presignature, out_public: *PresignaturePublicData) Error!void {
+    /// δ·G = Δ and δ·pk = S, writes the public data and, when presigning (`message`
+    /// null at `init`), the presignature (secret, single use) into `out_presig`; the
+    /// signer keeps no copy. For full signing `out_presig` must be null — the signer keeps
+    /// the presignature and `round4` consumes it — else `error.InvalidInput`.
+    pub fn presign(self: *Signer, r3: []const *const Round3, out_presig: ?*Presignature, out_public: *PresignaturePublicData) Error!void {
         const r = self.presignBody(r3, out_presig, out_public);
         burn.stack(stack_burn);
         return r;
     }
 
-    noinline fn presignBody(self: *Signer, r3: []const *const Round3, out_presig: *Presignature, out_public: *PresignaturePublicData) Error!void {
+    noinline fn presignBody(self: *Signer, r3: []const *const Round3, out_presig: ?*Presignature, out_public: *PresignaturePublicData) Error!void {
         if (self.stage != .round3) return error.WrongStage;
+        if ((out_presig == null) != (self.message != null)) return error.InvalidInput;
         const t = self.t;
         const i = self.i;
         if (r3.len != t) return error.InvalidInput;
@@ -756,7 +795,10 @@ pub const Signer = struct {
         var cs = protocol.scalar(&self.chi_i) catch unreachable;
         defer std.crypto.secureZero(u8, std.mem.asBytes(&cs));
         self.presig = .{ .gamma = self.big_gamma, .tilde_k = ks.mul(dinv).toBytes(.big), .tilde_chi = cs.mul(dinv).toBytes(.big) };
-        out_presig.* = self.presig;
+        if (out_presig) |o| {
+            o.* = self.presig;
+            self.presig.wipe();
+        }
         out_public.* = .{ .allocator = self.allocator, .gamma = self.big_gamma, .commitments = commitments };
         self.stage = .presigned;
     }
@@ -766,19 +808,20 @@ pub const Signer = struct {
     pub fn round4(self: *Signer, out: *Round4) Error!void {
         if (self.stage != .presigned) return error.WrongStage;
         const m = self.message orelse return error.WrongStage;
+        // consumes (wipes) self.presig on every path
         issuePartialSignature(&self.presig, &m, &self.sigma_i) catch return error.InternalError;
-        self.presig.wipe();
         out.sigma = self.sigma_i;
         self.stage = .signed;
     }
 
-    /// Full signing output (`signing.rs:1493-1513`): combines every signer's σ.
+    /// Full signing output (`signing.rs:1493-1513`): combines every signer's σ. On
+    /// `error.SignatureInvalid`, `blame` names every signer whose σ fails its commitment.
     pub fn finishSign(self: *Signer, received: []const Round4, public: *const PresignaturePublicData) Error!Signature {
         if (self.stage != .signed) return error.WrongStage;
         if (received.len != self.t) return error.InvalidInput;
         var sigmas: [protocol.max_parties][32]u8 = undefined;
         for (received, 0..) |m, j| sigmas[j] = if (j == self.i) self.sigma_i else m.sigma;
-        return combine(sigmas[0..self.t], public, &self.message.?) orelse error.SignatureInvalid;
+        return combine(sigmas[0..self.t], public, &self.message.?, &self.blame) orelse error.SignatureInvalid;
     }
 };
 

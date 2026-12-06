@@ -268,6 +268,17 @@ pub fn inModulusRange(n: *const Int) bool {
     return !n.isNeg() and n.v[0] & 1 == 1 and params.modulusBitLenOk(n.bitLen());
 }
 
+/// The crate's `validate_secret_paillier_prime_size` (`cggmp24/src/suite.rs:263-268`) for a
+/// SECRET prime: odd, positive, exactly `params.prime_bits` bits. Constant time (no branch
+/// on the value until the verdict).
+pub fn isSecretPrimeSize(p: *const Int) bool {
+    const top = params.prime_bits / 64; // 1536 = 24 limbs exactly
+    var high: u64 = 0;
+    for (p.v[top..]) |w| high |= w;
+    const ok = (p.v[0] & 1) & (p.v[top - 1] >> 63) & @intFromBool(high == 0);
+    return ok == 1;
+}
+
 /// `⌊√n⌋` of a PUBLIC non-negative `n` of at most 4096 bits (num-bigint's `sqrt`), bit by
 /// bit. `error.Overflow` outside that domain (the aux-info moduli are 3072 bits). The
 /// caller computes it once per modulus (Πfac's `n_root` is trusted input, as in the crate).

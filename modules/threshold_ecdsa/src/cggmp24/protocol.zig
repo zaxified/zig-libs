@@ -90,6 +90,30 @@ pub fn lagrangeAtZero(j: usize, xs: []const Fq) ?Fq {
     return r;
 }
 
+/// `Π_{m≠j} (at − x_m) / (x_j − x_m)`: the Lagrange coefficient of `x_j` evaluated at
+/// `at`; null when two `xs` coincide. Public values.
+pub fn lagrangeAt(at: Fq, j: usize, xs: []const Fq) ?Fq {
+    var nom = Fq.one;
+    var den = Fq.one;
+    for (xs, 0..) |x, m| {
+        if (m == j) continue;
+        nom = nom.mul(at.sub(x));
+        den = den.mul(xs[j].sub(x));
+    }
+    if (den.isZero()) return null;
+    return nom.mul(den.invert());
+}
+
+/// `Σ_j λ_j(at)·ys[j]` over the share points `xs`. Public values.
+fn interpolate(ys: []const Secp256k1, xs: []const Fq, at: Fq) ?Secp256k1 {
+    var acc = Secp256k1.identityElement;
+    for (ys, 0..) |y, j| {
+        const l = lagrangeAt(at, j, xs) orelse return null;
+        acc = acc.add(common.mulPublic(y, &l.toBytes(.big)));
+    }
+    return acc;
+}
+
 /// The crate's `scalar_to_pm_bignumber` (`cggmp24/src/utils.rs:15-24`): the scalar as an
 /// integer in `[−(q−1)/2, (q−1)/2]`. Constant time.
 pub fn scalarToPm(s: *const [32]u8) Int {
@@ -201,6 +225,27 @@ pub const AuxInfo = struct {
     n: []Int,
     pedersen: []PedersenParams,
 
+    /// `DirtyAuxInfo::is_valid` (`cggmp24/src/key_share.rs:91-141`), plus `p ≠ q`: every
+    /// `s_j`, `t_j` a unit of `Z*_{N̂_j}` and `≠ ±1`, `p` and `q` odd 1536-bit (constant
+    /// time), every `N_j` and `N̂_j` odd 3071–3072-bit, `n.len == pedersen.len` in
+    /// `2..max_parties`. Run by `signing.Signer.init`; callers loading an `AuxInfo` from
+    /// storage can run it at load time. Cost: one gcd-class check per `s_j`, `t_j`.
+    /// `N_i = p·q` needs the party index and is checked by `Signer.init`.
+    pub fn validate(self: *const AuxInfo) error{InvalidAuxInfo}!void {
+        const n = self.n.len;
+        if (n != self.pedersen.len or n < 2 or n > max_parties) return error.InvalidAuxInfo;
+        const pq_ok = num.isSecretPrimeSize(&self.p) and num.isSecretPrimeSize(&self.q) and !self.p.eql(&self.q);
+        if (!pq_ok) return error.InvalidAuxInfo;
+        const one = Int.fromU64(1);
+        for (self.n, self.pedersen) |*nj, *pp| {
+            if (!num.inModulusRange(nj)) return error.InvalidAuxInfo;
+            const m = common.modulusDm(&pp.hat_n) orelse return error.InvalidAuxInfo;
+            if (!num.inMultGroup(&m, &pp.s) or !num.inMultGroup(&m, &pp.t)) return error.InvalidAuxInfo;
+            const minus_one = pp.hat_n.sub(&one);
+            if (pp.s.eql(&one) or pp.t.eql(&one) or pp.s.eql(&minus_one) or pp.t.eql(&minus_one)) return error.InvalidAuxInfo;
+        }
+    }
+
     pub fn deinit(self: *AuxInfo) void {
         self.p.wipe();
         self.q.wipe();
@@ -219,6 +264,39 @@ pub const CoreKeyShare = struct {
     public_shares: [][33]u8,
     /// The secret share `x_i` (`x_i·G = public_shares[i]`).
     x: [32]u8,
+
+    /// `DirtyCoreKeyShare::is_valid` with `validate_vss_key_info`
+    /// (`key-share/src/lib.rs:261-273, 313-370`, share points `x = 1..n`): `2 ≤ t ≤ n ≤
+    /// max_parties`, `i < n`, every public share and the key a non-identity point, `x ≠ 0`
+    /// with `x·G = X_i`, the key equal to the first `t` shares interpolated at 0 and the
+    /// other `n − t` shares equal to the first `t` interpolated at their points. Run by
+    /// `signing.Signer.init`. Cost: one secret scalar multiplication and `t·(n − t + 1)`
+    /// public ones (n = 3, t = 2: 5) — small next to round 1's Paillier work.
+    pub fn validate(self: *const CoreKeyShare) error{InvalidKeyShare}!void {
+        const n = self.public_shares.len;
+        const t: usize = self.t;
+        if (n < 2 or n > max_parties or t < 2 or t > n or self.i >= n) return error.InvalidKeyShare;
+        var ys: [max_parties]Secp256k1 = undefined;
+        for (self.public_shares, ys[0..n]) |*b, *y| {
+            y.* = point(b) catch return error.InvalidKeyShare;
+            if (common.isIdentity(y.*)) return error.InvalidKeyShare;
+        }
+        const pk = point(&self.shared_public_key) catch return error.InvalidKeyShare;
+        if (common.isIdentity(pk)) return error.InvalidKeyShare;
+        var x = scalar(&self.x) catch return error.InvalidKeyShare;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&x));
+        // NonZero<SecretScalar>: the verdict, not the value, is public
+        if (x.isZero()) return error.InvalidKeyShare;
+        if (!common.pointEql(gTimes(&self.x), ys[self.i])) return error.InvalidKeyShare;
+        var xs: [max_parties]Fq = undefined;
+        for (xs[0..t], 0..) |*xk, k| xk.* = scalarFromU64(k + 1);
+        const at0 = interpolate(ys[0..t], xs[0..t], Fq.zero) orelse return error.InvalidKeyShare;
+        if (!common.pointEql(at0, pk)) return error.InvalidKeyShare;
+        for (t..n) |m| {
+            const ym = interpolate(ys[0..t], xs[0..t], scalarFromU64(m + 1)) orelse return error.InvalidKeyShare;
+            if (!common.pointEql(ym, ys[m])) return error.InvalidKeyShare;
+        }
+    }
 
     pub fn deinit(self: *CoreKeyShare) void {
         std.crypto.secureZero(u8, &self.x);

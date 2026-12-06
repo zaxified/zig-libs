@@ -684,6 +684,23 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
   - *Prover randomness only:* round 2's Paillier nonces are drawn with `sampleUnit` (a unit of
     Z*_N) where the crate draws `random_below(N)` and then fails with a `Bug` on a non-unit
     (probability ≈ 2^−1535). Messages, checks and outputs are unaffected.
+  - *Contracts (review 2026-12-06).* A `Presignature` is consumed by
+    `issuePartialSignature` (wiped and marked `used` on success and on error; a second call
+    is `error.PresignatureUsed`), as the crate consumes `self` (`signing.rs:1527`); in
+    full-signing mode `presign` hands out no copy (`out_presig` must be null) and `round4`
+    consumes the signer's own. `Signer.init` validates its inputs like the crate's
+    `KeyShare`: `CoreKeyShare.validate` (2 ≤ t ≤ n, x ≠ 0, x·G = X_i, the key and the
+    shares beyond the first t interpolated from the first t; t·(n − t + 1) point
+    multiplications, cheap enough to run on every init) and `AuxInfo.validate` (p, q odd
+    1536-bit and distinct — constant time —, N_j, N̂_j in range, s_j, t_j units ≠ ±1), plus
+    N_{S_i} = p·q; both are `pub` for callers that load key material. On an init error
+    `out` is invalid (buffers freed, secrets wiped): never `deinit` it. ν and ρ are wiped
+    at the end of round 1. `verify` refuses an identity key, r = 0 or s = 0 and
+    non-canonical scalars; `combine` refuses a non-canonical message and, given a `blame`
+    pointer, names every σ_j that fails its commitment (the crate has no blame there).
+    σ_ij of keygen round 2 is secret: private channel, wipe after use. `aux_info` refuses
+    primes that are not odd 1536-bit or with p = q / p̂ = q̂ (`PregeneratedPrimes`; p ≠ q
+    is extra).
   - *Not here:* key refresh (0.7.0 has aux-info generation only), identifiable abort (not in
     the crate), hd-wallet derivation in keygen/signing, n-out-of-n keygen, trusted dealer.
   - **Verified in both directions.** Crate → Zig (`protocol_test.zig`, committed

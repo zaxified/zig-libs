@@ -618,9 +618,18 @@ fn signingView(label: []const u8, me: u16) !void {
 
     var presig: signing.Presignature = undefined;
     var public: signing.PresignaturePublicData = undefined;
-    try signer.presign(&r3_p, &presig, &public);
+    if (full) {
+        // full signing hands out no presignature copy (review F1)
+        try testing.expectError(error.InvalidInput, signer.presign(&r3_p, &presig, &public));
+        try signer.presign(&r3_p, null, &public);
+    } else {
+        try testing.expectError(error.InvalidInput, signer.presign(&r3_p, null, &public));
+        try signer.presign(&r3_p, &presig, &public);
+        // the signer keeps no copy
+        try testing.expect(signer.presig.used and std.mem.allEqual(u8, &signer.presig.tilde_k, 0));
+    }
     defer public.deinit();
-    defer presig.wipe();
+    defer if (!full) presig.wipe();
     const sig_want: signing.Signature = .{
         .r = hex32(tv.str(tr, &.{ "signature", "r" })),
         .s = hex32(tv.str(tr, &.{ "signature", "s" })),
@@ -634,14 +643,24 @@ fn signingView(label: []const u8, me: u16) !void {
         try testing.expectEqualSlices(u8, &hex32(tv.get(tr, &.{"mu"}).array.items[me].string), &signing.rerandomizer(&public.gamma, &msg));
         var sigma: [32]u8 = undefined;
         try signing.issuePartialSignature(&presig, &msg, &sigma);
+        // consumed: wiped, and a second issue is refused (review F1)
+        try testing.expect(presig.used and std.mem.allEqual(u8, &presig.tilde_k, 0) and std.mem.allEqual(u8, &presig.tilde_chi, 0));
+        var again: [32]u8 = undefined;
+        try testing.expectError(error.PresignatureUsed, signing.issuePartialSignature(&presig, &msg, &again));
         var partials: [t][32]u8 = undefined;
         for (tv.get(tr, &.{"partial_signatures"}).array.items, &partials) |p, *o| o.* = hex32(p.string);
         try testing.expectEqualSlices(u8, &partials[me], &sigma);
-        const sig = signing.combine(&partials, &public, &msg) orelse return error.TestUnexpectedResult;
+        var blame: protocol.Blame = undefined;
+        const sig = signing.combine(&partials, &public, &msg, &blame) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(protocol.Blame, 0), blame);
         try testing.expectEqualSlices(u8, &sig_want.r, &sig.r);
         try testing.expectEqualSlices(u8, &sig_want.s, &sig.s);
         partials[1 - me] = tv.scalarPlusOne(&partials[1 - me]);
-        try testing.expect(signing.combine(&partials, &public, &msg) == null);
+        try testing.expect(signing.combine(&partials, &public, &msg, &blame) == null);
+        try testing.expectEqual(protocol.bit(1 - me), blame);
+        // a non-canonical message is refused (review F3)
+        const q_msg = params.q_be;
+        try testing.expect(signing.combine(&partials, &public, &q_msg, null) == null);
     }
     if (full) {
         var r4: [t]signing.Round4 = undefined;
@@ -649,6 +668,9 @@ fn signingView(label: []const u8, me: u16) !void {
         var mine: signing.Round4 = undefined;
         try signer.round4(&mine);
         try testing.expectEqualSlices(u8, &r4[me].sigma, &mine.sigma);
+        // round 4 consumed the signer's presignature (review F1)
+        try testing.expect(signer.presig.used and std.mem.allEqual(u8, &signer.presig.tilde_k, 0));
+        try testing.expectError(error.WrongStage, signer.round4(&mine));
         const sig = try signer.finishSign(&r4, &public);
         try testing.expectEqualSlices(u8, &sig_want.r, &sig.r);
         try testing.expectEqualSlices(u8, &sig_want.s, &sig.s);
@@ -703,4 +725,135 @@ test "cggmp24 sign: a tampered ψ̂ and a tampered ψ′ are blamed" {
     r2[1].hat_psi.z1 = r2[1].hat_psi.z1.add(&Int.fromU64(1));
     try testing.expectError(error.InvalidPsi, signer.verifyRound2(&r2_p));
     try testing.expectEqual(protocol.bit(1), signer.blame);
+}
+
+// ── review 2026-12-06: key material validation, wipe on error, verify domain ─────────
+
+test "cggmp24 signing: key share and aux info are validated; a failed init leaves no secret in out (review F2, F4)" {
+    const alloc = testing.allocator;
+    var d = try Data.load(alloc);
+    defer d.deinit();
+    const tr = tv.get(d.root(), &.{"presign"});
+    const sid = tv.str(tr, &.{"sid"});
+    var signers: [2]u16 = undefined;
+    for (tv.get(tr, &.{"signers"}).array.items, &signers) |s, *o| o.* = @intCast(s.integer);
+    var key: protocol.CoreKeyShare = undefined;
+    try keyShare(alloc, d.root(), signers[0], &key);
+    defer key.deinit();
+    var aux: protocol.AuxInfo = undefined;
+    try auxInfo(alloc, d.root(), signers[0], &aux);
+    defer aux.deinit();
+    try key.validate();
+    try aux.validate();
+
+    // CoreKeyShare.validate: x·G ≠ X_i, a public share off the polynomial, t > n
+    {
+        const x0 = key.x;
+        key.x = tv.scalarPlusOne(&key.x);
+        try testing.expectError(error.InvalidKeyShare, key.validate());
+        key.x = x0;
+        const last = key.public_shares.len - 1;
+        const y0 = key.public_shares[last];
+        key.public_shares[last] = key.public_shares[(last + 1) % key.public_shares.len];
+        try testing.expectError(error.InvalidKeyShare, key.validate());
+        key.public_shares[last] = y0;
+        key.t = @intCast(key.public_shares.len + 1);
+        try testing.expectError(error.InvalidKeyShare, key.validate());
+        key.t = 2;
+        try key.validate();
+    }
+    // AuxInfo.validate: p = q, an even p, s = 1
+    {
+        const q0 = aux.q;
+        aux.q = aux.p;
+        try testing.expectError(error.InvalidAuxInfo, aux.validate());
+        aux.q = q0;
+        aux.p.v[0] ^= 1;
+        try testing.expectError(error.InvalidAuxInfo, aux.validate());
+        aux.p.v[0] ^= 1;
+        const s0 = aux.pedersen[1].s;
+        aux.pedersen[1].s = Int.fromU64(1);
+        try testing.expectError(error.InvalidAuxInfo, aux.validate());
+        aux.pedersen[1].s = s0;
+        try aux.validate();
+    }
+
+    var prng = std.Random.DefaultPrng.init(11);
+    var signer: signing.Signer = undefined;
+    var my1a: signing.Round1a = undefined;
+    const my1b = try alloc.alloc(signing.Round1b, 2);
+    defer alloc.free(my1b);
+    var my1b_p: [2]*signing.Round1b = .{ &my1b[0], &my1b[1] };
+
+    // a key share whose x does not match: refused before anything is built
+    {
+        const x0 = key.x;
+        key.x = tv.scalarPlusOne(&key.x);
+        defer key.x = x0;
+        try testing.expectError(error.InvalidKeyShare, signing.Signer.init(alloc, 0, &signers, &key, &aux, sid, null, prng.random(), &signer, &my1a, &my1b_p));
+    }
+    // another party's primes: valid sizes, but N_i ≠ p·q — found after `out` holds the
+    // Lagrange-weighted share and the Paillier secret; the error path must wipe them
+    {
+        const p0 = aux.p;
+        const q0 = aux.q;
+        defer {
+            aux.p = p0;
+            aux.q = q0;
+        }
+        const other = primes(d.root(), signers[1]);
+        aux.p = other.p;
+        aux.q = other.q;
+        try aux.validate();
+        @memset(std.mem.asBytes(&signer), 0xa5);
+        try testing.expectError(error.InvalidAuxInfo, signing.Signer.init(alloc, 0, &signers, &key, &aux, sid, null, prng.random(), &signer, &my1a, &my1b_p));
+        try testing.expect(std.mem.allEqual(u8, &signer.x_i, 0));
+        for ([_]*const [32]u8{ &signer.gamma, &signer.k, &signer.a, &signer.b, &signer.chi_i, &signer.presig.tilde_k }) |f| {
+            try testing.expect(std.mem.allEqual(u8, f, 0));
+        }
+        try testing.expect(signer.dec.phi.isZero() and signer.v.isZero() and signer.rho.isZero());
+        try testing.expect(std.mem.allEqual(u64, &signer.dec.mu, 0));
+    }
+    // and the restored key material signs: round 1 runs, ν and ρ are wiped at its end (F5)
+    try signing.Signer.init(alloc, 0, &signers, &key, &aux, sid, null, prng.random(), &signer, &my1a, &my1b_p);
+    defer signer.deinit();
+    try testing.expect(signer.v.isZero() and signer.rho.isZero());
+    try testing.expect(!std.mem.allEqual(u8, &signer.x_i, 0));
+}
+
+test "cggmp24 verify: identity key, r = 0, non-canonical scalars are refused (review F3)" {
+    const Secp = protocol.Secp256k1;
+    var msg: [32]u8 = @splat(0);
+    msg[31] = 7;
+    // with pk = identity, (m·G)·s⁻¹ with s = 1 has x = x(m·G): the old check accepted it
+    const one: [32]u8 = blk: {
+        var o: [32]u8 = @splat(0);
+        o[31] = 1;
+        break :blk o;
+    };
+    const forged: signing.Signature = .{ .r = protocol.xScalar(common.mulPublic(Secp.basePoint, &msg)), .s = one };
+    const identity: [33]u8 = @splat(0);
+    try testing.expect(!signing.verify(&identity, &msg, &forged));
+
+    // an honest signature over a key k·G: accepted; then r = 0, s = 0, m = q refused
+    var k: [32]u8 = @splat(0);
+    k[31] = 3;
+    var nonce: [32]u8 = @splat(0);
+    nonce[31] = 5;
+    const pk = common.toSec1(common.mulPublic(Secp.basePoint, &k));
+    const fq = struct {
+        fn s(b: *const [32]u8) protocol.Fq {
+            return protocol.scalar(b) catch unreachable;
+        }
+    }.s;
+    const r = protocol.xScalar(common.mulPublic(Secp.basePoint, &nonce));
+    // s = n⁻¹·(m + r·k)
+    const sv = fq(&nonce).invert().mul(fq(&msg).add(fq(&r).mul(fq(&k)))).toBytes(.big);
+    const good: signing.Signature = .{ .r = r, .s = sv };
+    try testing.expect(signing.verify(&pk, &msg, &good));
+    try testing.expect(!signing.verify(&pk, &msg, &.{ .r = @splat(0), .s = sv }));
+    try testing.expect(!signing.verify(&pk, &msg, &.{ .r = r, .s = @splat(0) }));
+    try testing.expect(!signing.verify(&pk, &params.q_be, &good));
+    // a non-canonical r (≥ q)
+    try testing.expect(!signing.verify(&pk, &msg, &.{ .r = params.q_be, .s = sv }));
 }

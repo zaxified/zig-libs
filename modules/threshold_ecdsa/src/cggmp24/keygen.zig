@@ -48,6 +48,9 @@ pub const Error = error{
     InvalidSchnorrProof,
     /// A zero public share or secret share (the crate's `Bug::ZeroShare`/`ZeroPk`).
     ZeroShare,
+    /// The own key share is inconsistent (x·G ≠ X_i) or the Schnorr prover refused it:
+    /// cannot happen after the checks above (the crate's `Bug`).
+    InternalError,
 };
 
 /// `MsgRound1` (tag `…keygen.threshold.round1`).
@@ -91,7 +94,9 @@ pub const Round2Broad = struct {
     }
 };
 
-/// `MsgRound2Uni` — σ_ij (a secret, sent over a private channel).
+/// `MsgRound2Uni` — σ_ij, a SECRET share of party j's key: the caller sends it only over a
+/// private, authenticated channel to party j and wipes every buffer that held it
+/// (`std.crypto.secureZero`) once sent or consumed.
 pub const Round2Uni = struct {
     sigma: [32]u8,
 };
@@ -175,6 +180,7 @@ pub const Party = struct {
 
     /// Round 1 (`threshold.rs:175-230`): samples rid_i, the Schnorr nonce, the degree
     /// t−1 polynomial f_i, derives F_i = f_i·G and the shares σ_ij, and commits.
+    /// On error `out` is untouched; do not `deinit` it.
     pub fn init(allocator: Allocator, i: u16, t: u16, n: u16, sid: []const u8, random: std.Random, out: *Party) Error!void {
         const r = initBody(allocator, i, t, n, sid, random, out);
         burn.stack(stack_burn);
@@ -278,7 +284,8 @@ pub const Party = struct {
     }
 
     /// Round 2: checks the echoes (`threshold.rs:269-277`), returns the own
-    /// decommitment to broadcast and writes σ_ij into `out_uni[j]` for each j ≠ i.
+    /// decommitment to broadcast and writes σ_ij into `out_uni[j]` for each j ≠ i —
+    /// secrets: see `Round2Uni` (private channel, wipe after use).
     pub fn round2(self: *Party, echoes: []const Echo, out_uni: []Round2Uni) Error!Round2Broad {
         if (self.stage != .echoed) return error.WrongStage;
         if (echoes.len != self.n or out_uni.len != self.n) return error.InvalidInput;
@@ -370,7 +377,7 @@ pub const Party = struct {
 
         const st: pi_sch.Statement = .{ .sid = self.sid, .prover = i, .rid = &self.rid, .x = self.ys[i] };
         var proof: pi_sch.Proof = undefined;
-        pi_sch.proveWithNonce(&st, &.{ .x = self.x }, &.{ .r = self.r }, &proof) catch return error.ZeroShare;
+        pi_sch.proveWithNonce(&st, &.{ .x = self.x }, &.{ .r = self.r }, &proof) catch return error.InternalError;
         std.crypto.secureZero(u8, &self.r);
         out.sch_proof = proof.z;
         self.stage = .proved;
@@ -396,7 +403,7 @@ pub const Party = struct {
         self.blame = blame;
         if (blame != 0) return error.InvalidSchnorrProof;
         // DirtyCoreKeyShare::validate (key-share/src/lib.rs:261-273): x·G = X_i
-        if (!common.pointEql(protocol.gTimes(&self.x), protocol.point(&self.ys[self.i]) catch unreachable)) return error.ZeroShare;
+        if (!common.pointEql(protocol.gTimes(&self.x), protocol.point(&self.ys[self.i]) catch unreachable)) return error.InternalError;
         const shares = try self.allocator.dupe([33]u8, self.ys);
         out.* = .{
             .allocator = self.allocator,
