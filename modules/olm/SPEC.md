@@ -172,14 +172,13 @@ Verdicts: **even** = same behaviour for the same inputs; **ahead** / **behind**;
 
 ## What was NOT verified
 
-Mutation testing, a stack probe for the burn sizes, ctgrind, a fuzz run beyond the
-reach tests and the short verdict run recorded in the changelog, performance.
+A stack probe for the burn sizes (the mutation run's stack-wipe mutants are UNOBSERVABLE without it), a fuzz run
+beyond the verdict run on the Hardening line, performance.
 vodozemac's experimental and libolm-compat features. libolm itself (only through
 vodozemac).
 
 ## Backlog / deferred
 
-- ctgrind harness for 3DH, session `encrypt`/`decrypt` and `Account.sign`.
 - Stack probe (`testkit.stackprobe`) to size the burns.
 - Mutation run over the module.
 - **Sealed (encrypted) `Account` / `Session` codecs under a caller key.** vodozemac encrypts every pickle (`encrypt(&[u8; 32])`), libolm requires a pickle key; `toBytes` here is a plaintext secret. The sibling `megolm` already does this (ChaCha20-Poly1305 via `chachapoly`, fresh nonce from `entropy`, header as AD): reuse its shape. Why it matters: a client persists the account to disk. Size: small (about 100 lines plus tests).
