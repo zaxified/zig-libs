@@ -23,6 +23,7 @@ pub const pi_prm = @import("cggmp24/pi_prm.zig");
 pub const protocol = @import("cggmp24/protocol.zig");
 pub const aux_info = @import("cggmp24/aux_info.zig");
 pub const keygen = @import("cggmp24/keygen.zig");
+pub const signing = @import("cggmp24/signing.zig");
 
 test {
     _ = params;
@@ -41,6 +42,7 @@ test {
     _ = protocol;
     _ = aux_info;
     _ = keygen;
+    _ = signing;
     _ = @import("cggmp24/encoding_test.zig");
     _ = @import("cggmp24/transcript_test.zig");
     _ = @import("cggmp24/protocol_test.zig");
