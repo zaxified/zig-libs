@@ -101,6 +101,7 @@ test {
     _ = @import("kat_test.zig");
     _ = @import("profile_test.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("mutation_e2e_test.zig");
     _ = @import("stackprobe_test.zig");
 }
 

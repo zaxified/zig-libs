@@ -690,6 +690,7 @@ test "edwardsFromMontgomery fail-closed edges: non-canonical u, pole u = p-1, tw
 test {
     _ = @import("kat_test.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("forgery_test.zig");
     _ = @import("stackprobe_test.zig");
 }
 
