@@ -1688,6 +1688,50 @@ test "derivePrmChallengeBits: deterministic, not degenerate (ungated)" {
     try testing.expect(!std.mem.eql(bool, &bits1, &bits3));
 }
 
+// Regression shape of cggmp24 GHSA-8rvc-c42h-gjmq (2026-12-03): a Πprm challenge expander whose
+// block counter never advanced, so a 128-bit challenge carried 32 random bits repeated — one
+// malicious party could forge Πprm and recover the key after one signing. The two tests below pin
+// the property directly, independent of the byte-layout KAT (which would pin such a bug too).
+test "expandChallenge: every output block is a fresh draw (cggmp24 GHSA-8rvc class)" {
+    const seed: [32]u8 = @splat(0x5A);
+    var out: [3 * 32 + 7]u8 = undefined;
+    expandChallenge(seed, 1, 0, &out);
+    try testing.expect(!std.mem.eql(u8, out[0..32], out[32..64]));
+    try testing.expect(!std.mem.eql(u8, out[32..64], out[64..96]));
+    try testing.expect(!std.mem.eql(u8, out[0..32], out[64..96]));
+    // The short tail block is the head of block 3, not a copy of an earlier block's head.
+    try testing.expect(!std.mem.eql(u8, out[96..], out[0..7]));
+    // A narrower expansion is a prefix of a wider one: blocks are positional, not length-keyed.
+    var short: [40]u8 = undefined;
+    expandChallenge(seed, 1, 0, &short);
+    try testing.expectEqualSlices(u8, out[0..40], &short);
+}
+
+test "derivePrmChallengeBits: no 32-bit period across the m-bit challenge (cggmp24 GHSA-8rvc class)" {
+    const nt = toyModulus();
+    const aux: root.AuxParams = .{ .n_tilde = nt, .h1 = toyFe(nt, 5), .h2 = toyFe(nt, 25) };
+    var commitments: [pi_prm_iterations]root.AuxFe = undefined;
+    for (&commitments, 0..) |*c, i| c.* = toyFe(nt, @intCast(2 + i % 90));
+    // Eight transcripts; a challenge that repeats with period 32 (or 64) in ANY of them fails.
+    var t: u8 = 0;
+    while (t < 8) : (t += 1) {
+        commitments[0] = toyFe(nt, 2 + t);
+        const seed = derivePrmSeed(aux, null, &commitments);
+        var bits: [pi_prm_iterations]bool = undefined;
+        derivePrmChallengeBits(seed, &bits);
+        inline for (.{ 32, 64 }) |period| {
+            var periodic = true;
+            for (0..pi_prm_iterations - period) |i| {
+                if (bits[i] != bits[i + period]) {
+                    periodic = false;
+                    break;
+                }
+            }
+            try testing.expect(!periodic);
+        }
+    }
+}
+
 // ── F1 soundness scenario (a): a 3-prime n_tilde ────────────────────────
 //
 // A composite `n_tilde` with THREE prime-ish factors instead of two still
