@@ -6,7 +6,7 @@
 
 **Scope:** mvp — libsignal v0.103.1 and the Signal specifications (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-11-17 (81/86, 5 eq) · src ae072e351aa27433
+**Audit:** review 2026-09-10 · mutation 2026-12-06 (175/188, 13 eq) · src 146bd4bdca2f90ec
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget, clean; `x3dh-agreement` at `.scale` 2 = 100,000 runs, X3DH_FUZZ) · ct none
 
