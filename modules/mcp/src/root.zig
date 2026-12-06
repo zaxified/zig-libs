@@ -14792,3 +14792,29 @@ test "mutation 2026-11-25: tombstones: forgetPeer purges only that peer's, an id
         \\
     , aw.written());
 }
+
+test "mutation 2026-12-06: the listen byte counter follows the table: a refused acknowledgment, a removal at a later index" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    var s = Server.init(testing.allocator, .{ .name = "t", .version = "0" });
+    defer s.deinit();
+    s.push = true;
+    // An acknowledgment that cannot be written drops the entry and its bytes.
+    var tiny: [8]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&tiny);
+    try testing.expectError(error.WriteFailed, s.handleMessage(
+        \\{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"notifications":{"toolsListChanged":true,"resourceSubscriptions":["a://x"]}}}
+    , &w));
+    try testing.expectEqual(@as(usize, 0), s.listens.items.len);
+    try testing.expectEqual(@as(usize, 0), s.listen_uri_bytes);
+    // Removing the entry at index 1 subtracts that entry's bytes, not the first's.
+    const ten: [10]u8 = @splat('p');
+    const twenty_five: [25]u8 = @splat('q');
+    const ack = "notifications/subscriptions/acknowledged";
+    try testing.expect(try answeredWith(&s, try listenLine(a, "x", &[_][]const u8{&ten}), 0, ack));
+    try testing.expect(try answeredWith(&s, try listenLine(a, "y", &[_][]const u8{&twenty_five}), 1, ack));
+    try testing.expectEqual(@as(usize, 35), s.listen_uri_bytes);
+    try testing.expect(s.cancelListen(1, .{ .string = "y" }));
+    try testing.expectEqual(@as(usize, 10), s.listen_uri_bytes);
+}
