@@ -40,21 +40,33 @@
 //! A process in both committees gets its own dealing and its own share from itself: its
 //! slots in the received slices are ignored.
 //!
-//! **Erase the old share only after `confirm`.** Every process — old-only ones included —
+//! **Erase the old share only at `.done`.** Every process — old-only ones included —
 //! reaches `.done` only when all `n'` new parties confirmed the digest it computed itself:
-//! the new committee holds shares that fit together, of the old key. On an abort the old
-//! shares still form the key. Presignatures of the old shares must not be used after
-//! (and cannot combine with new shares): with `threshold_ecdsa.cggmp24.presignature_store`,
-//! bind presignatures to `keyEpoch(new share)`.
+//! the new committee holds shares that fit together, of the old key. A confirmation that
+//! has not arrived yet is `ConfirmationMissing`, not an end: never treat a timeout as
+//! final, and never erase on it. On an abort the old shares still form the key.
+//!
+//! **The caller's duty** (as for `EcdsaRefresh`): while the resharing runs, nothing else
+//! uses the key — no presigning, no signing, no refresh. Presignatures of the old shares
+//! must not be used after (and cannot combine with new shares): discard them, or with
+//! `threshold_ecdsa.cggmp24.presignature_store` bind presignatures to
+//! `keyEpoch(new share)`. `NewSeat.primes` is borrowed by `init` only: the party copies
+//! `p` and `q` (and wipes its copies), not `hat_p` / `hat_q`, so the caller wipes its
+//! `Primes` (`Primes.wipe`) after `init`.
 //!
 //! **Abort.** Every protocol error is final: secrets wiped, `stage = .failed`,
 //! `failed_part` names the part, `blame_old` the dealers (old indices) and `blame_new` the
-//! new parties. `InvalidInput`, `WrongStage` and `OutOfMemory` are caller errors and leave
-//! the stage as it was (an `OutOfMemory` in `finish` can be retried).
+//! new parties. `InvalidInput`, `WrongStage` and `ConfirmationMissing` leave the stage as
+//! it was. `OutOfMemory` can come only from `init` (`out` untouched) and `finish` (what is
+//! done is kept; retry `finish`): the sub-protocols' `echo`, `round2`, `round3` and the
+//! dealer's `deal` do not allocate.
 //!
 //! **Binding.** The aux part runs under `aux_sid_label ++ paramsDigest ++ sid`, so its
 //! proofs bind the resharing's parameters; the confirmation hashes `sid` and the
-//! parameters. Transport: reliable broadcast, authenticated senders, a confidential
+//! parameters. `sid` must be unique per run. `Dealing` and `DealtShare` carry no session
+//! id: the transport must authenticate each sender AND bind each message to this session
+//! (a stale dealing from another run fails the checks and blames an honest dealer — a
+//! denial of service, not a key compromise). Transport: reliable broadcast, a confidential
 //! channel for the dealt shares (the aux p2p messages carry proofs, nothing secret).
 
 const std = @import("std");
@@ -86,10 +98,13 @@ pub const Error = reshare.Error || aux_info.Error || error{
     /// A new party's Paillier or ring-Pedersen modulus is one of the old committee's (this
     /// party's own at `init`, a peer's in `round3`, blamed in `blame_new`).
     ReusedModulus,
-    /// A new party's confirmation is missing or differs from this process's own digest
-    /// (blamed in `blame_new`; it names the disagreeing party, not necessarily the one
-    /// that equivocated).
+    /// A new party's confirmation differs from this process's own digest (blamed in
+    /// `blame_new`; it names the disagreeing party, not necessarily the one that
+    /// equivocated). Terminal.
     ConfirmationMismatch,
+    /// Some new party's confirmation has not arrived (named in `blame_new`). Not an abort:
+    /// the stage stays `.finished`; call `confirm` again when it arrives.
+    ConfirmationMissing,
 };
 
 /// Which part of the composition failed.
@@ -109,10 +124,14 @@ pub const Params = struct {
 };
 
 /// This process's seat in the new committee: its new index and its FRESH primes
-/// (borrowed for `init`).
+/// (borrowed for `init`; the caller wipes them after).
 pub const NewSeat = struct {
     index: u16,
     primes: *const Primes,
+    /// A process that is also an old party: its own old aux info, if it has one. Its old
+    /// Paillier primes `p`, `q` are then refused as new primes (`ReusedModulus`), as
+    /// `EcdsaRefresh` does. Borrowed for `init`.
+    old_aux: ?*const AuxInfo = null,
 };
 
 pub const Round1 = struct {
@@ -128,18 +147,20 @@ pub const Confirmation = struct {
 };
 
 /// SHA-256 over the parameters (the aux part's session binding and the confirmation's).
+/// Total over any `Params` (lengths are hashed as u64; nothing is indexed), so it is safe
+/// on unvalidated input; `init` validates before it uses it.
 pub fn paramsDigest(p: *const reshare.Params) [32]u8 {
     var h = Sha256.init(.{});
-    h.update("zig-libs dkg ecdsa_reshare params v1");
+    h.update("zig-libs dkg ecdsa_reshare params v2");
     putU16(&h, p.old_t);
-    putU16(&h, p.oldN());
+    putU64(&h, p.old_public_shares.len);
     for (p.old_public_shares) |*x| h.update(x);
     h.update(&p.shared_public_key);
     if (p.chain_code) |*c| {
         h.update(&.{1});
         h.update(c);
     } else h.update(&.{0});
-    putU16(&h, @intCast(p.dealers.len));
+    putU64(&h, p.dealers.len);
     for (p.dealers) |d| putU16(&h, d);
     putU16(&h, p.new_t);
     putU16(&h, p.new_n);
@@ -147,18 +168,23 @@ pub fn paramsDigest(p: *const reshare.Params) [32]u8 {
 }
 
 /// The confirmation digest: `sid`, the parameters, every dealer's commitments (in dealer
-/// order) and the new public-share table.
-pub fn confirmationDigest(sid: []const u8, p: *const reshare.Params, dealings: []const Dealing, new_public_shares: []const [33]u8) [32]u8 {
+/// order) and the new public-share table. Internal: `p` validated, `dealings.len == old_n`
+/// (`finish` checks both).
+fn confirmationDigest(sid: []const u8, p: *const reshare.Params, dealings: []const Dealing, new_public_shares: []const [33]u8) [32]u8 {
     var h = Sha256.init(.{});
     h.update("zig-libs dkg ecdsa_reshare confirm v1");
-    var len: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len, sid.len, .big);
-    h.update(&len);
+    putU64(&h, sid.len);
     h.update(sid);
     h.update(&paramsDigest(p));
     for (p.dealers) |d| for (dealings[d].commitments) |*c| h.update(c);
     for (new_public_shares) |*x| h.update(x);
     return h.finalResult();
+}
+
+fn putU64(h: *Sha256, x: u64) void {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, x, .big);
+    h.update(&b);
 }
 
 fn putU16(h: *Sha256, x: u16) void {
@@ -210,7 +236,9 @@ pub const EcdsaReshare = struct {
         errdefer allocator.free(old);
         if (seat) |s| {
             if (s.index >= rp.new_n) return error.InvalidInput;
-            if (refresh.ownReuse(s.primes, old, null, null)) return error.ReusedModulus;
+            const old_p: ?*const Int = if (s.old_aux) |a| &a.p else null;
+            const old_q: ?*const Int = if (s.old_aux) |a| &a.q else null;
+            if (refresh.ownReuse(s.primes, old, old_p, old_q)) return error.ReusedModulus;
         }
         const shares = try allocator.dupe([33]u8, rp.old_public_shares);
         errdefer allocator.free(shares);
@@ -433,21 +461,32 @@ pub const EcdsaReshare = struct {
     }
 
     /// Every process: `confirmations[j]` is what new party j sent (`new_n` slots, own slot
-    /// ignored; null: nothing arrived). All must equal this process's digest. After this,
-    /// an old party may erase its old share; a new party takes its outputs.
+    /// ignored; null: nothing arrived yet). A present confirmation that differs from this
+    /// process's digest is terminal (`ConfirmationMismatch`, abort). If none differs but
+    /// some are null, returns `ConfirmationMissing` (`blame_new` names them) and changes
+    /// nothing: call `confirm` again with the full set when they arrive. A timeout is NOT a
+    /// reason to treat the resharing as final. Only at `.done` (all `n'` confirmations
+    /// equal) may an old party erase its old share; a new party then takes its outputs.
     pub fn confirm(self: *EcdsaReshare, confirmations: []const ?Confirmation) Error!void {
         if (self.stage != .finished) return error.WrongStage;
         if (confirmations.len != self.params.new_n) return error.InvalidInput;
-        var blame: Blame = 0;
+        var bent: Blame = 0;
+        var missing: Blame = 0;
         for (confirmations, 0..) |c, j| {
             if (self.new_index != null and j == self.new_index.?) continue;
-            const ok = if (c) |x| std.mem.eql(u8, &x.digest, &self.expected) else false;
-            if (!ok) blame |= protocol.bit(j);
+            if (c) |x| {
+                if (!std.mem.eql(u8, &x.digest, &self.expected)) bent |= protocol.bit(j);
+            } else missing |= protocol.bit(j);
         }
-        if (blame != 0) {
-            self.blame_new = blame;
+        if (bent != 0) {
+            self.blame_new = bent;
             return self.abort(.confirmation, error.ConfirmationMismatch);
         }
+        if (missing != 0) {
+            self.blame_new = missing;
+            return error.ConfirmationMissing;
+        }
+        self.blame_new = 0;
         self.stage = .done;
     }
 

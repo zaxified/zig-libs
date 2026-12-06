@@ -285,11 +285,13 @@ test "EcdsaRefresh: a peer presenting an old modulus is blamed (ReusedModulus); 
 
     for ([_]usize{ 0, 2 }) |i| {
         const p = &run.parties[i];
-        var proofs: [1][32]u8 = undefined;
+        var proofs: [1][32]u8 = @splat(@splat(0xab));
         var unis: [3]sr.Round3Unicast = undefined;
         var outs: [3]aux_info.Round3 = undefined;
         const ptrs = [_]*aux_info.Round3{ &outs[0], &outs[1], &outs[2] };
         try testing.expectError(error.ReusedModulus, p.round3(run.r2[0..3], random, &proofs, &unis, &ptrs));
+        // checked before the share part's round 3: no proof was written
+        try testing.expect(std.mem.allEqual(u8, &proofs[0], 0xab));
         try testing.expectEqual(protocol.bit(m), p.blame);
         try testing.expectEqual(er.Part.reused_modulus, p.failed_part.?);
         try testing.expectEqual(er.Stage.failed, p.stage);
@@ -435,18 +437,39 @@ test "EcdsaReshare (3,5) → (2,3): old-only, both-role and new-only processes; 
     try run.auxRounds();
     try run.finish(prng.random());
 
-    // process 1 (old 2) misses new party 1's confirmation; process 0 (old 0) gets a bent one
+    // process 1 (old 2) misses new party 1's confirmation: retryable, then the full set
+    // confirms; process 0 (old 0) gets a bent one: terminal, even with a null beside it
     {
         var c = run.conf;
         c[1] = null;
-        try testing.expectError(error.ConfirmationMismatch, run.xs[1].confirm(c[0..3]));
+        try testing.expectError(error.ConfirmationMissing, run.xs[1].confirm(c[0..3]));
         try testing.expectEqual(protocol.bit(1), run.xs[1].blame_new);
-        try testing.expectEqual(ers.Part.confirmation, run.xs[1].failed_part.?);
+        try testing.expectEqual(ers.Stage.finished, run.xs[1].stage);
+        try testing.expect(run.xs[1].failed_part == null);
+        c[2] = null;
+        try testing.expectError(error.ConfirmationMissing, run.xs[1].confirm(c[0..3]));
+        try testing.expectEqual(protocol.bit(1) | protocol.bit(2), run.xs[1].blame_new);
+        try run.xs[1].confirm(run.conf[0..3]);
+        try testing.expectEqual(ers.Stage.done, run.xs[1].stage);
+        try testing.expectEqual(@as(protocol.Blame, 0), run.xs[1].blame_new);
         c = run.conf;
         c[2].?.digest[0] ^= 1;
+        c[1] = null;
         try testing.expectError(error.ConfirmationMismatch, run.xs[0].confirm(c[0..3]));
         try testing.expectEqual(protocol.bit(2), run.xs[0].blame_new);
+        try testing.expectEqual(ers.Part.confirmation, run.xs[0].failed_part.?);
+        try testing.expectEqual(ers.Stage.failed, run.xs[0].stage);
         try testing.expectError(error.WrongStage, run.xs[0].confirm(run.conf[0..3]));
+    }
+    // a new party missing a confirmation keeps its outputs until the full set arrives
+    {
+        var c = run.conf;
+        c[0] = null;
+        try testing.expectError(error.ConfirmationMissing, run.xs[3].confirm(c[0..3]));
+        try testing.expect(run.xs[3].new_share != null and run.xs[3].new_aux != null);
+        var s0: CoreKeyShare = undefined;
+        var a0: AuxInfo = undefined;
+        try testing.expectError(error.WrongStage, run.xs[3].takeKeyShare(&s0, &a0));
     }
     for (run.xs[2..5]) |*x| try x.confirm(run.conf[0..3]);
 
@@ -510,6 +533,16 @@ test "EcdsaReshare: a new party presenting an old modulus is refused (own at ini
     try testing.expectError(error.ReusedModulus, ers.EcdsaReshare.init(alloc, &params, "sid", null, .{ .index = 1, .primes = &key.primes[1] }, random, &x));
     try testing.expectError(error.InvalidInput, ers.EcdsaReshare.init(alloc, &params, "sid", null, null, random, &x));
     try testing.expectError(error.InvalidInput, ers.EcdsaReshare.init(alloc, &params, "sid", null, .{ .index = 2, .primes = &fresh[0] }, random, &x));
+    // a both-role process with its old aux info: one of its own old Paillier primes in a
+    // new modulus is refused, even when the committee's moduli are not configured
+    {
+        var no_moduli = params;
+        no_moduli.old_moduli = null;
+        var half = fresh[0];
+        half.q = key.primes[0].q;
+        const seat: ers.NewSeat = .{ .index = 0, .primes = &half, .old_aux = &key.aux[0] };
+        try testing.expectError(error.ReusedModulus, ers.EcdsaReshare.init(alloc, &no_moduli, "sid", &key.shares[0], seat, random, &x));
+    }
 
     // new party 1 cheats with the old party 1's primes, bypassing its own check
     const procs = [_]Proc{ .{ .old = 0 }, .{ .old = 1 }, .{ .new = 0 }, .{ .new = 1 } };

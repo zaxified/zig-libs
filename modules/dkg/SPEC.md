@@ -66,7 +66,8 @@ As the cggmp24 layer: caller-driven, one function per round, received messages a
 by party (own slot ignored), no I/O, the caller's allocator. A failed check returns the abort
 reason as an error with the blamed parties (a bitmask, bit j = party j) and is **final**: secrets
 wiped, stage `failed`, every further call `WrongStage`. `InvalidInput`, `WrongStage` and
-`OutOfMemory` are caller errors, checked before anything moves, and leave the stage as it was. The
+`OutOfMemory` are caller errors, checked before anything moves, and leave the stage as it was
+(so does `EcdsaReshare.confirm`'s `ConfirmationMissing`). The
 secret entry points burn their stack (`burn.zig`) and secrets cross the API by pointer.
 
 ## Share refresh (`share_refresh.zig`): UPSTREAM WIP
@@ -213,18 +214,27 @@ byte-exact on its own; the composition is not compared against anything.
 | `round3` | Schnorr proofs, masked shares | Πmod, Πfac | between the two: a peer's opened aux decommitment whose N or N̂ equals ANY old modulus → `ReusedModulus`, blamed |
 | `finish` | x*, X*, rid | `AuxInfo` | hands over the new `CoreKeyShare` and `AuxInfo` |
 
-- **Session ids.** Each part runs under its own id, `share_sid_label ++ sid` and
-  `aux_sid_label ++ sid`, so neither part's messages replay from or into a standalone run with the
-  same `sid`. A Rust party running the two crates side by side interoperates with the same ids.
+- **Session ids.** The caller's `sid` must be unique per run. Each part runs under its own id
+  derived from it: the share part under `share_sid_label ++ sid` (a Rust party running the crate
+  `cggmp24-key-refresh` with that execution id interoperates with that part), the aux part under
+  `aux_sid_label ++ keyDigest(share) ++ sid` (v2), which also binds the key being refreshed (`t`,
+  `n`, the key, the public-share table, the chain code), as `EcdsaReshare` binds its parameters. No
+  upstream driver composes the two parts, so no interop claim covers the aux id. Neither part's
+  messages replay from or into a standalone run with the same `sid`.
 - **Reused moduli.** The old moduli are every old party's `N_k` and `N̂_k` from this party's old
   `AuxInfo`. A party refuses its own new primes when a new modulus is old or a new prime is one of
   its old Paillier primes (`init`), and refuses a peer whose new `N` or `N̂` is old, blaming it
-  (`round3`, after the decommitment opens its commitment and before any proof is made for it). A
+  (`round3`, after the decommitment opens its commitment and before either part writes anything:
+  on any `round3` error every `out_*` is invalid). A
   peer reusing a single old prime in a new modulus is not detectable from public values without a
   gcd per pair; the Πmod / Πfac proofs bound only the new modulus.
 - **Abort.** Final for the whole refresh: both parts are wiped (`share_refresh.Party.abandon`, the
   aux primes), `failed_part` says which part (`share_refresh`, `aux_info`, `reused_modulus`),
-  `blame` whom. An `OutOfMemory` in `finish` keeps what is done and can be retried.
+  `blame` whom. `OutOfMemory` can come only from `init` (`out` untouched) and `finish` (what is
+  done is kept; retry): neither part allocates in `echo`, `round2` or `round3`, so OOM never
+  aborts (aux_info and share_refresh both leave their state untouched on OOM).
+- **Primes.** `init` borrows `primes`: the aux part copies `p` and `q` (wiped at the end or on
+  abort), not `hat_p` / `hat_q`; the caller wipes its `Primes` after `init`.
 - **No confirmation round.** The old `EcdsaRefresh` ended with one; the owner dropped it with the
   old layer. Each part's echo round makes every party see the same broadcasts; a party whose last
   messages are lost aborts while the others finish, as in either crate. Rerun to bring it in.
@@ -253,7 +263,9 @@ share points `I(i) = i + 1` as in every `CoreKeyShare`:
 Plain Feldman VSS suffices (no Pedersen phase): the dealt secrets are fixed, so there is no key to
 bias. `Params` carries the old table (`validate` checks it interpolates to the key, as the public
 half of `CoreKeyShare.validate`), the dealer list, `t'`, `n'` and the chain code, which every new
-share inherits. `newPublicShares` gives anyone the new table from the dealings.
+share inherits. `newPublicShares` gives anyone the new table from the dealings (it validates
+`params` itself). `Dealing` / `DealtShare` carry no session id: the transport binds them to the
+resharing (see `EcdsaReshare`, Binding).
 
 **Deviation from the old module and from tss-lib's details:** no complaint / defense round. A bad
 share (`InvalidShare`, a local accusation: only its recipient can check it) or a bad dealing
@@ -286,19 +298,37 @@ in the new committee with fresh primes, and a confirmation round.
   from itself.
 - **Confirmation.** SHA-256 over the session id, the parameters (`paramsDigest`), every dealer's
   commitments and the new public-share table. Every process, old-only ones included, reaches
-  `.done` only when all `n'` new parties sent its own digest — the point after which old shares may
-  be erased. A missing or different confirmation aborts with that party blamed (`blame_new`; the
-  disagreeing party, not necessarily the equivocator). A dealer that equivocates its broadcast
-  splits the digests and so aborts everyone.
+  `.done` only when all `n'` new parties sent its own digest — the only point after which old
+  dealers may erase their old shares. A present but different confirmation aborts (terminal) with
+  that party blamed (`blame_new`; the disagreeing party, not necessarily the equivocator). A
+  missing one is not an abort: `confirm` returns `ConfirmationMissing` (`blame_new` names the
+  missing parties), the stage stays `.finished` and the new party keeps its outputs; call `confirm`
+  again when it arrives. Never treat a timeout as final and never erase on it. A dealer that
+  equivocates its broadcast splits the digests and so aborts everyone.
 - **Reused moduli.** `Params.old_moduli` (`OldModuli.of(&old_aux)` at any old party; null when the
   old committee has none): a new party presenting one of them is refused, its own at `init`, a
-  peer's in `round3` with blame.
-- **Binding.** The aux part runs under `aux_sid_label ++ paramsDigest ++ sid`.
+  peer's in `round3` with blame. A process in both committees may pass its own old aux info
+  (`NewSeat.old_aux`): its old Paillier primes are then refused as new primes, as in
+  `EcdsaRefresh`. Equality only (the gcd check is in the backlog).
+- **Binding.** The aux part runs under `aux_sid_label ++ paramsDigest ++ sid`; `sid` must be
+  unique per run. `paramsDigest` is total (lengths hashed as u64, nothing indexed);
+  `confirmationDigest` is internal (validated inputs). `Dealing` and `DealtShare` carry no session
+  id: the transport must authenticate each sender AND bind each message to this session. A stale
+  dealing from another run fails the checks and blames an honest dealer — denial of service, not
+  a key compromise.
+- **Abort and OOM.** Every protocol error is terminal (secrets wiped); `InvalidInput`,
+  `WrongStage` and `ConfirmationMissing` leave the stage. `OutOfMemory` comes only from `init`
+  (`out` untouched) and `finish` (kept, retry): the dealer's `deal` and aux_info's `echo`,
+  `round2`, `round3` do not allocate.
+- **Caller's duty.** While the resharing runs nothing else uses the key (no presigning, signing or
+  refresh). `NewSeat.primes` is borrowed by `init`: the party copies `p`, `q` (and wipes them),
+  not `hat_p` / `hat_q`; the caller wipes its `Primes` after `init`.
 - **Ids and blame.** Dealings and dealt shares are indexed by OLD index, aux messages and
   confirmations by NEW index; `blame_old` names dealers, `blame_new` new parties; `failed_part` is
   `dealing`, `aux_info`, `reused_modulus` or `confirmation`.
-- **Presignatures** of the old shares cannot combine with new shares; bind new presignatures to
-  `presignature_store.keyEpoch(new share)` (tested: the epoch changes).
+- **Presignatures** of the old shares must not be used after and cannot combine with new shares:
+  discard them, or bind presignatures to `presignature_store.keyEpoch(new share)` (tested: the
+  epoch changes).
 
 ## Secret hygiene on the stack (`burn.zig`)
 
@@ -312,10 +342,11 @@ by value. Burns: `share_refresh` and `reshare` 64 KiB (scalar and point work), t
 ## Limits and residual risks
 
 - Transport: reliable broadcast with identical bytes to every receiver, authenticated senders,
-  confidential `DealtShare`s; `share_refresh`'s unicasts need only authentication.
+  every message bound to its session (resharing messages carry no session id), confidential
+  `DealtShare`s; `share_refresh`'s unicasts need only authentication.
 - Upstream status: `share_refresh` follows an unreleased crate (see above); the compositions are
   ours.
-- Resharing does not revoke old shares; old holders must erase them after `confirm`.
+- Resharing does not revoke old shares; old holders must erase them once `confirm` reaches `.done`.
 - A peer that reuses one old prime in a new modulus is not caught (equality of moduli only).
 - The module makes no constant-time claim (`src/ctgrind_harness.zig`; rows in
   `scripts/checks/ctgrind-expected.tsv`).
@@ -337,14 +368,16 @@ Run with `scripts/modtest dkg`.
   secret is unchanged, the new shares with the new aux info SIGN with `cggmp24.sim` and verify, an
   old share mixed in does not sign or reconstruct. Own reuse refused at `init` (the old primes,
   another party's moduli, one old prime); a peer whose aux part runs on its old primes is blamed
-  with `ReusedModulus` by every honest party, the abort final (secrets wiped, `WrongStage`
-  after); a bent aux echo aborts with the aux part blamed; caller errors keep the stage.
+  with `ReusedModulus` by every honest party before any proof is written, the abort final
+  (secrets wiped, `WrongStage` after); a bent aux echo aborts with the aux part blamed; caller errors keep the stage.
 - **EcdsaReshare** (`ecdsa_test.zig`): `(3,5) → (2,3)` with old-only dealers, a process in both
   committees and new-only processes: every process confirms, the new committee signs with
   `cggmp24.sim`, the secret is unchanged, an old share mixed in is refused, `keyEpoch` changes; a
-  missing and a bent confirmation abort an old-only process with that new party blamed; a second
-  `takeKeyShare` is refused. A new party whose aux part runs on old primes: refused at `init`, and
-  blamed in `round3` by the honest party. A bent dealt share aborts a both-role receiver with the
+  missing confirmation is retryable (`ConfirmationMissing`, stage kept, outputs kept, then the full
+  set reaches `.done`) while a bent one aborts an old-only process with that new party blamed, even
+  with a missing one beside it; a second `takeKeyShare` is refused. A new party whose aux part runs
+  on old primes: refused at `init`, and blamed in `round3` by the honest party; a both-role process
+  passing its old aux info is refused when a new prime is one of its old Paillier primes. A bent dealt share aborts a both-role receiver with the
   dealer blamed (its own dealing taken from itself even when the slot holds garbage).
 - **Dead-stack probe** (`src/stackprobe_test.zig`, ReleaseFast): every `ReshareDealer.init` /
   `deal` and `ReshareReceiver.finish` call, with negative and positive controls and the residue

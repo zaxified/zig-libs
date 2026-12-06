@@ -20,24 +20,31 @@
 //! round1    broadcast {share V_i, aux V_i}
 //! echo      broadcast {share echo, aux echo}
 //! round2    broadcast {share decommitment, aux decommitment}
-//! round3    share round 3; a peer's opened aux decommitment whose N or N̂ equals ANY old
-//!           modulus (N_k or N̂_k of any old party) → ReusedModulus, blame; aux round 3
+//! round3    a peer's opened aux decommitment whose N or N̂ equals ANY old modulus (N_k or
+//!           N̂_k of any old party) → ReusedModulus, blame; share round 3; aux round 3
 //!           broadcast  ψ̂ (share Schnorr proofs)
 //!           p2p        c_ji (share), {Πmod, Πfac} (aux)
 //! finish    share finish, aux finish → CoreKeyShare + AuxInfo (and the epoch id rid)
 //! ```
 //!
-//! Each part runs under its own session id, derived from the caller's `sid`
-//! (`share_sid_label ++ sid`, `aux_sid_label ++ sid`), so neither part's messages can be
-//! replayed from or into a standalone run of the same protocol with that `sid`. A Rust
-//! party running the two crates side by side interoperates when it uses the same
-//! derived ids.
+//! Each part runs under its own session id derived from the caller's `sid`, which must be
+//! unique per run: the share part under `share_sid_label ++ sid` (what a Rust party
+//! running the crate `cggmp24-key-refresh` uses as its execution id to interoperate with
+//! that part), the aux part under `aux_sid_label ++ keyDigest(share) ++ sid`, so its
+//! proofs also bind the key being refreshed (threshold, public-share table, key, chain
+//! code). No upstream driver composes the two, so no interop claim covers the aux id.
+//! Neither part's messages replay from or into a standalone run with that `sid`.
 //!
 //! **Abort.** Every protocol error is final for the whole refresh: both parts' secrets
 //! are wiped, `stage` is `failed`, `failed_part` names the part, `blame` the parties
-//! (bit j = party j; a local accusation where the crate's is). `InvalidInput`,
-//! `WrongStage` and `OutOfMemory` are caller errors checked before any part moves, and
-//! leave the stage as it was (an `OutOfMemory` in `finish` can be retried).
+//! (bit j = party j; a local accusation where the crate's is). `InvalidInput` and
+//! `WrongStage` are caller errors checked before any part moves, and leave the stage as
+//! it was. `OutOfMemory` can come only from `init` (`out` untouched) and `finish` (what is
+//! done is kept; retry `finish`): neither part allocates in `echo`, `round2` or `round3`.
+//!
+//! `primes` is borrowed by `init` only: the aux part copies `p` and `q` (wiped at the end
+//! or on abort), not `hat_p` / `hat_q`, so the caller wipes its `Primes` (`Primes.wipe`)
+//! after `init`.
 //!
 //! **The caller's duty** (as `share_refresh`): while the refresh runs, nothing else uses
 //! the key — no presigning, no signing, no second refresh. Presignatures made before it
@@ -71,7 +78,7 @@ pub const Primes = aux_info.Primes;
 pub const Blame = protocol.Blame;
 
 pub const share_sid_label = "zig-libs dkg ecdsa_refresh share_refresh v1|";
-pub const aux_sid_label = "zig-libs dkg ecdsa_refresh aux_info v1|";
+pub const aux_sid_label = "zig-libs dkg ecdsa_refresh aux_info v2|";
 
 /// The wrappers' own stack burn (their bodies hold the sub-protocols' frames).
 const stack_burn = common.prove_stack_burn;
@@ -127,6 +134,25 @@ pub const OldModuli = struct {
 pub fn isOld(old: []const Int, m: *const Int) bool {
     for (old) |*o| if (o.eql(m)) return true;
     return false;
+}
+
+/// SHA-256 over the public key data being refreshed — `t`, `n`, the key, the public-share
+/// table and the chain code — the same at every party (the aux part's session binding).
+pub fn keyDigest(share: *const CoreKeyShare) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("zig-libs dkg ecdsa_refresh key v1");
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, share.t, .big);
+    h.update(&b);
+    std.mem.writeInt(u64, &b, share.public_shares.len, .big);
+    h.update(&b);
+    h.update(&share.shared_public_key);
+    for (share.public_shares) |*x| h.update(x);
+    if (share.chain_code) |*c| {
+        h.update(&.{1});
+        h.update(c);
+    } else h.update(&.{0});
+    return h.finalResult();
 }
 
 /// `label ++ sid`, owned.
@@ -201,7 +227,7 @@ pub const EcdsaRefresh = struct {
         if (ownReuse(primes, old, &old_aux.p, &old_aux.q)) return error.ReusedModulus;
         const share_sid = try deriveSid(allocator, share_sid_label, sid);
         errdefer allocator.free(share_sid);
-        const aux_sid = try deriveSid(allocator, aux_sid_label, sid);
+        const aux_sid = try std.mem.concat(allocator, u8, &.{ aux_sid_label, &keyDigest(share), sid });
         errdefer allocator.free(aux_sid);
         out.* = .{
             .allocator = allocator,
@@ -292,10 +318,11 @@ pub const EcdsaRefresh = struct {
         return .{ .share = sd, .aux = ad };
     }
 
-    /// Round 3: the share part's round 3 (Schnorr proofs into `out_proofs`, `t − 1` of
-    /// them, masked shares into `out_uni[j]`), the reused-modulus check on every opened
-    /// aux decommitment, and the aux part's round 3 (`out_aux[j]`, the message to party
-    /// j). `random` is a CSPRNG (the aux proofs).
+    /// Round 3: the reused-modulus check on every opened aux decommitment (first, so
+    /// nothing is written when it fails), the share part's round 3 (Schnorr proofs into
+    /// `out_proofs`, `t − 1` of them, masked shares into `out_uni[j]`) and the aux part's
+    /// round 3 (`out_aux[j]`, the message to party j). `random` is a CSPRNG (the aux
+    /// proofs). On error every `out_*` is invalid: send nothing.
     pub fn round3(self: *EcdsaRefresh, decommitments: []const Round2, random: std.Random, out_proofs: [][32]u8, out_uni: []sr.Round3Unicast, out_aux: []const *aux_info.Round3) Error!void {
         const r = self.round3Body(decommitments, random, out_proofs, out_uni, out_aux);
         burn.stack(stack_burn);
@@ -312,9 +339,9 @@ pub const EcdsaRefresh = struct {
             x.* = r.share;
             y.* = r.aux;
         }
-        self.share.round3(s[0..n], out_proofs, out_uni) catch |e| return self.abort(.share_refresh, self.share.blame, e);
         const reused = peerReuse(&self.aux, a[0..n], self.old_moduli);
         if (reused != 0) return self.abort(.reused_modulus, reused, error.ReusedModulus);
+        self.share.round3(s[0..n], out_proofs, out_uni) catch |e| return self.abort(.share_refresh, self.share.blame, e);
         self.aux.round3(a[0..n], random, out_aux) catch |e| return self.abort(.aux_info, self.aux.blame, e);
         self.stage = .sent;
     }

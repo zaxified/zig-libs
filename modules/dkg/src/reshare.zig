@@ -102,6 +102,7 @@ pub const Params = struct {
     new_t: u16,
     new_n: u16,
 
+    /// The old `n`. Precondition: `validate` passed (≤ `max_parties`).
     pub fn oldN(self: *const Params) u16 {
         return @intCast(self.old_public_shares.len);
     }
@@ -154,12 +155,16 @@ pub const Params = struct {
 
 /// A dealer's broadcast: `B_i0 … B_i,t'−1` (compressed SEC1, 33 zero bytes = the
 /// identity), `B_i0 = X_i`. Borrows the dealer (own) or the caller's buffers (received).
+/// It carries no session id: the transport authenticates the sender AND binds the message
+/// to this resharing (a stale dealing from another run is refused and blames the honest
+/// dealer — a denial of service).
 pub const Dealing = struct {
     commitments: []const [33]u8,
 };
 
 /// A dealt share `s_ij = g_i(I'(j))` (big-endian scalar). SECRET: it needs a confidential,
-/// authenticated channel; wipe it once delivered.
+/// authenticated channel bound to this resharing (no session id inside, as `Dealing`);
+/// wipe it once delivered.
 pub const DealtShare = struct {
     s: [32]u8,
 };
@@ -264,8 +269,15 @@ fn evalSecret(coefs: []const [32]u8, x: Fq) Fq {
 /// broadcast (`dealings` indexed by old index, `old_n` slots, non-dealer slots ignored).
 /// Checks every dealing (`t'` commitments that decode, `B_i0 = X_i`); on failure returns
 /// `InvalidDealing` with `blame` naming the dealers. Public values: a dealer runs it to
-/// know the table the new committee must confirm. `params` must have passed `validate`.
+/// know the table the new committee must confirm. `params` is validated here
+/// (`InvalidInput`).
 pub fn newPublicShares(params: *const Params, dealings: []const Dealing, blame: *Blame, out: [][33]u8) Error!void {
+    try params.validate();
+    return publicShares(params, dealings, blame, out);
+}
+
+/// `newPublicShares` for `params` already validated (the receiver's, checked at `init`).
+fn publicShares(params: *const Params, dealings: []const Dealing, blame: *Blame, out: [][33]u8) Error!void {
     if (dealings.len != params.old_public_shares.len or out.len != params.new_n) return error.InvalidInput;
     var f: [max_parties][33]u8 = undefined;
     try jointCommitments(params, dealings, blame, f[0..params.new_t]);
@@ -390,7 +402,7 @@ pub const ReshareReceiver = struct {
         const p = self.toParams();
         const public_shares = try self.allocator.alloc([33]u8, self.new_n);
         errdefer self.allocator.free(public_shares);
-        newPublicShares(&p, dealings, &self.blame, public_shares) catch |e| return self.abort(e);
+        publicShares(&p, dealings, &self.blame, public_shares) catch |e| return self.abort(e);
 
         // s_ij·G = Σ_k B_ik·I'(j)^k for every dealer; x'_j = Σ λ_i·s_ij (secret)
         const xj = protocol.scalarFromU64(@as(u64, self.j) + 1);

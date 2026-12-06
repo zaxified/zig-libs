@@ -50,7 +50,11 @@ presignatures to `keyEpoch(new_share)`.
 (dealers deal: a broadcast `Dealing` and one confidential `DealtShare` per new party), the new
 committee's aux rounds (`echo`, `round2`, `round3`), `finish` (new parties broadcast a
 `Confirmation`), `confirm` (every process) and `takeKeyShare` (new parties). Old parties erase
-their shares only after `confirm`. `ReshareDealer` / `ReshareReceiver` are the share layer alone;
+their shares only when `confirm` reaches `.done` (all `n'` confirmations equal); a confirmation
+not yet arrived is `ConfirmationMissing` — call `confirm` again, never treat a timeout as final.
+`Dealing` / `DealtShare` carry no session id: the transport authenticates senders and binds
+messages to the session. While it runs nothing else may use the key; afterwards bind
+presignatures to `presignature_store.keyEpoch(new_share)`. Wipe your `Primes` after `init`. `ReshareDealer` / `ReshareReceiver` are the share layer alone;
 `example/main.zig` uses them to turn a 2-of-3 committee into a 3-of-5 one.
 
 Old shares are not revoked by resharing: `t` old shares still interpolate to the key among
