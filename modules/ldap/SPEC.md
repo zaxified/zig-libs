@@ -256,6 +256,7 @@ root DN unless noted:
 ## Backlog / deferred
 
 - RFC 4526 `(&)` / `(|)` if a consumer needs them.
+- **Whole-module mutation run due** (2026-12-06): production grew ~1166 lines (root +438, url +259 new, wire +215, controls +152 new, types +102; ~50 % of ~2315) since the 2026-12-05 run (446/453, 7 eq); a delta would exceed ~150 mutants, so the next audit is a whole-module run (estimated 900-1000 mutants).
 - `pg`'s service-entry parser (`config.parseLdapUrl`) is libpq's own manual reading (no
   percent-escapes, exactly one attribute, libpq's error texts), not `ldap_url_parse`, so it was
   not moved onto `ldap.url` (2026-12-05); revisit only if a consumer wants RFC 4516 semantics there.
