@@ -279,8 +279,9 @@ pub const Device = struct {
     }
 
     /// Seconds since the current signed prekey was created (the XEP: rotate every week to month).
+    /// Saturating: `created` can come from a stored state and `now` is the caller's, any `i64`.
     pub fn signedPreKeyAge(self: *const Device, now: i64) i64 {
-        return now - self.spk.created;
+        return now -| self.spk.created;
     }
 
     /// The current or the old signed prekey with this id.
@@ -293,7 +294,8 @@ pub const Device = struct {
     /// `n` new one-time prekeys (visible). Capacity is reserved first (a failed allocation changes nothing);
     /// growing the list wipes the old buffer (`reserveWiping`).
     pub fn generatePreKeys(self: *Device, allocator: Allocator, io: std.Io, n: usize) DeviceError!void {
-        if (self.prekeys.items.len + n > max_stored_prekeys) return error.TooManyPreKeys;
+        // `n` is the caller's: compare without summing, so a huge count cannot overflow.
+        if (n > max_stored_prekeys - self.prekeys.items.len) return error.TooManyPreKeys;
         if (@as(u64, self.next_prekey_id) + n > @as(u64, max_id) + 1) return error.IdsExhausted;
         return burn.run(burn.key_burn, DeviceError!void, generateBody, .{ self, allocator, io, n });
     }
@@ -575,6 +577,23 @@ test "Device: bundle signature verifies, prekey bookkeeping, rotation keeps one 
     try testing.expect(d.signedPreKeyById(first) == null);
     try testing.expect(d.signedPreKeyById(d.spk.id) != null);
     try testing.expectEqual(@as(u32, 3), d.spk.id);
+}
+
+test "Device: a huge prekey count is TooManyPreKeys, not an overflow; the key age saturates" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var d: Device = undefined;
+    Device.init(io, 0, &d);
+    defer d.deinit(testing.allocator);
+    try d.generatePreKeys(testing.allocator, io, 1);
+    try testing.expectError(error.TooManyPreKeys, d.generatePreKeys(testing.allocator, io, std.math.maxInt(usize)));
+    try testing.expectEqual(@as(usize, 1), d.prekeys.items.len);
+    // `created` read from a stored state may be any i64, `now` is the caller's.
+    d.spk.created = std.math.minInt(i64);
+    try testing.expectEqual(std.math.maxInt(i64), d.signedPreKeyAge(1));
+    d.spk.created = std.math.maxInt(i64);
+    try testing.expectEqual(std.math.minInt(i64), d.signedPreKeyAge(-1));
 }
 
 test "Device: prekey limits" {
