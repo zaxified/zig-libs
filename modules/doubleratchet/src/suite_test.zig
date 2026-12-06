@@ -1020,3 +1020,123 @@ test "evict_oldest: max_skip per call still refuses, and a refusal mutates nothi
     defer freeSecret(after);
     try testing.expectEqualSlices(u8, before, after);
 }
+
+// ── No message key survives in memory the session freed (review 2026-12-06) ──
+
+/// Debug and ReleaseSafe poison a removed hash-map slot and every freed block
+/// themselves (`undefined` = 0xAA, `Allocator.free` memsets before the vtable
+/// sees it); ReleaseFast does neither, so these tests bite there (CI's
+/// ReleaseFast lane) — checked 2026-12-06 by restoring the old `fetchRemove`.
+/// Wraps `testing.allocator`, keeps a copy of every block at the moment it is
+/// freed, and refuses in-place moves (`remap`) so every release passes `free`.
+const FreedCopies = struct {
+    copies: std.ArrayList([]u8) = .empty,
+
+    fn allocator(self: *FreedCopies) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(_: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        return testing.allocator.rawAlloc(len, a, ra);
+    }
+    fn resize(_: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        return n <= m.len and testing.allocator.rawResize(m, a, n, ra);
+    }
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *FreedCopies = @ptrCast(@alignCast(ctx));
+        const copy = testing.allocator.dupe(u8, m) catch @panic("test OOM");
+        self.copies.append(testing.allocator, copy) catch @panic("test OOM");
+        testing.allocator.rawFree(m, a, ra);
+    }
+    fn deinit(self: *FreedCopies) void {
+        for (self.copies.items) |c| testing.allocator.free(c);
+        self.copies.deinit(testing.allocator);
+    }
+    fn holds(self: *const FreedCopies, secret: *const [32]u8) bool {
+        for (self.copies.items) |c| if (std.mem.indexOf(u8, c, secret) != null) return true;
+        return false;
+    }
+};
+
+fn wipeCheck(comptime T: type) !void {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p = try seedSignal(T, io);
+    defer p.alice.deinit(testing.allocator);
+    var fc: FreedCopies = .{};
+    defer fc.deinit();
+    const fa = fc.allocator();
+    var seen: std.ArrayList([32]u8) = .empty;
+    defer seen.deinit(testing.allocator);
+
+    var ms: [40]rat.Message = undefined;
+    var made: usize = 0;
+    defer for (ms[0..made]) |m| m.deinit(testing.allocator);
+    while (made < ms.len) : (made += 1) ms[made] = try p.alice.encrypt(testing.allocator, "wipe");
+
+    // 10 keys stored, then 28 more: the pending buffer and the table both grow
+    // while live keys sit in them; then every stored key is consumed.
+    const order = [_]usize{ 10, 39 } ++ blk: {
+        var rest: [38]usize = undefined;
+        var j: usize = 0;
+        for (0..39) |i| if (i != 10) {
+            rest[j] = i;
+            j += 1;
+        };
+        break :blk rest;
+    };
+    for (order) |i| {
+        const m = ms[i];
+        const res = if (comptime T == rat.State)
+            p.bob.decrypt(fa, m.header, m.ciphertext, io)
+        else
+            p.bob.decrypt(fa, m.header, m.ciphertext, m.mac, io);
+        const pt = res catch |e| switch (e) {
+            error.MessageKeyNotAvailable => continue, // evicted (evict_oldest suite)
+            else => return e,
+        };
+        fa.free(pt);
+        var it = p.bob.mkskipped.valueIterator();
+        while (it.next()) |mk| try seen.append(testing.allocator, mk.*);
+    }
+    try testing.expectEqual(@as(usize, 0), p.bob.mkskipped.count());
+    p.bob.deinit(fa);
+    try testing.expect(seen.items.len >= 38);
+    for (seen.items) |*mk| try testing.expect(!fc.holds(mk));
+}
+
+test "no stored message key is left in freed memory (default suite: growth, consumption)" {
+    try wipeCheck(rat.State);
+}
+
+/// Room for the 28-key jump, a store of 20: the second batch evicts eight.
+const fifo_wide: rat.Suite = .{
+    .name = "test/omemo-shaped-fifo-wide/v1",
+    .kdf_rk_info = "OMEMO Root Chain",
+    .protection = .{ .aes256cbc_hmac_sha256 = .{ .info = "OMEMO Message Key Material", .mac_length = 16 } },
+    .ad_length = 64,
+    .receive = .{ .spec = .{ .max_skip = 64, .max_skip_store = 20, .evict_oldest = true } },
+    .mac_input = macInput,
+};
+
+test "no stored message key is left in freed memory (evict_oldest suite: eviction too)" {
+    try wipeCheck(rat.Session(fifo_wide));
+}
+
+test "encrypt refuses to send n = 0xFFFFFFFF (ChainExhausted), state unchanged" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p = try seedSignal(rat.State, io);
+    defer p.deinit();
+    p.alice.ns = std.math.maxInt(u32);
+    const before = try snapshot(&p.alice);
+    defer freeSecret(before);
+    try testing.expectError(error.ChainExhausted, p.alice.encrypt(testing.allocator, "x"));
+    const after = try snapshot(&p.alice);
+    defer freeSecret(after);
+    try testing.expectEqualSlices(u8, before, after);
+}

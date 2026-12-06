@@ -143,10 +143,11 @@ is a private copy of `x3dh.generateKeyPair` (same fail-closed `entropy.fill` see
   SHA-256, ChaCha20-Poly1305). `State.deinit` `secureZero`s the root key,
   both chain keys, the local DH secret key, and every stored message key;
   the transactional working copy is `secureZero`'d on every exit; consumed
-  skipped keys are zeroed on removal. Known limitation: std's `HashMap`
-  does not expose slot-zeroing, so a removed entry's backing bytes persist
-  in the map's buffer until it is reused or freed (the whole buffer's live
-  values are zeroed at `deinit`).
+  or evicted skipped keys are zeroed in their table slot (`getPtr`) before the
+  entry is removed, so no tombstone keeps a key; the table and the per-decrypt
+  pending buffer grow by copying into a new block and zeroing the old one before
+  it is freed. `suite_test.zig` "no stored message key is left in freed memory"
+  checks every freed block against every key the store ever held.
 - **`decrypt` errors** are a tight set — `MessageAuthenticationFailed`
   (tamper/truncation), `TooManySkippedMessages` (DoS cap),
   `MessageKeyNotAvailable` (replay of a consumed in-order message, or a

@@ -234,6 +234,10 @@ pub const EncryptError = error{
     /// correct session never hits this; it fails closed rather than
     /// sending under an undefined key.
     NotInitializedForSending,
+    /// The sending chain has carried 2^32 - 1 messages: the next `n` would be
+    /// 0xFFFFFFFF (which `.chains` receivers refuse), and the counter would wrap. A real
+    /// session performs a DH ratchet (the peer answers) long before this.
+    ChainExhausted,
 } || std.mem.Allocator.Error;
 
 pub const DecryptError = error{
@@ -700,6 +704,7 @@ pub fn Session(comptime suite: Suite) type {
             plaintext: []const u8,
         ) EncryptError!Message {
             const cks = self.cks orelse return error.NotInitializedForSending;
+            if (self.ns == std.math.maxInt(u32)) return error.ChainExhausted;
             const step = kdfCk(cks);
             var mk = step.mk;
             defer std.crypto.secureZero(u8, &mk);
@@ -816,7 +821,7 @@ pub fn Session(comptime suite: Suite) type {
 
             // Reserve store space BEFORE opening so the post-open commit of
             // skipped keys cannot fail (keeps commit infallible/atomic).
-            try self.mkskipped.ensureUnusedCapacity(allocator, @intCast(pending.items.len));
+            try self.reserveSkippedWiping(allocator, pending.items.len);
             if (evicts) try self.skip_order.ensureUnusedCapacity(allocator, pending.items.len);
 
             const pt = open(allocator, mk, header, ciphertext, mac, &self.ad) catch |e| return e;
@@ -1325,12 +1330,7 @@ pub fn Session(comptime suite: Suite) type {
             const start = pending.len -| store_cap;
             const fresh = pending[start..];
             const overflow = (self.mkskipped.count() + fresh.len) -| store_cap;
-            for (self.skip_order.items[0..overflow]) |old| {
-                if (self.mkskipped.fetchRemove(old)) |kv| {
-                    var mk = kv.value;
-                    std.crypto.secureZero(u8, &mk);
-                }
-            }
+            for (self.skip_order.items[0..overflow]) |old| self.dropSkipped(old);
             if (overflow > 0) self.skip_order.replaceRangeAssumeCapacity(0, overflow, &.{});
             for (fresh) |e| {
                 self.mkskipped.putAssumeCapacity(e.key, e.mk);
@@ -1338,11 +1338,33 @@ pub fn Session(comptime suite: Suite) type {
             }
         }
 
-        fn removeSkipped(self: *Self, key: SkippedKey) void {
-            if (self.mkskipped.fetchRemove(key)) |kv| {
-                var v = kv.value;
-                std.crypto.secureZero(u8, &v);
+        /// Removes a stored key and zeroes its slot IN the table first: the map's
+        /// own removal only marks the slot as a tombstone and leaves the bytes.
+        fn dropSkipped(self: *Self, key: SkippedKey) void {
+            if (self.mkskipped.getPtr(key)) |mk| {
+                std.crypto.secureZero(u8, mk);
+                _ = self.mkskipped.remove(key);
             }
+        }
+
+        /// `ensureUnusedCapacity` for the skipped-key table without leaving live
+        /// keys in a freed table: when the table must grow, the keys move into a
+        /// new one and the old one is zeroed before it is freed.
+        fn reserveSkippedWiping(self: *Self, allocator: std.mem.Allocator, additional: usize) std.mem.Allocator.Error!void {
+            if (additional <= self.mkskipped.available) return;
+            var bigger: std.AutoHashMapUnmanaged(SkippedKey, [message_key_length]u8) = .empty;
+            try bigger.ensureTotalCapacity(allocator, @intCast(self.mkskipped.count() + additional));
+            var it = self.mkskipped.iterator();
+            while (it.next()) |kv| {
+                bigger.putAssumeCapacity(kv.key_ptr.*, kv.value_ptr.*);
+                std.crypto.secureZero(u8, kv.value_ptr);
+            }
+            self.mkskipped.deinit(allocator);
+            self.mkskipped = bigger;
+        }
+
+        fn removeSkipped(self: *Self, key: SkippedKey) void {
+            self.dropSkipped(key);
             if (evicts) {
                 for (self.skip_order.items, 0..) |k, i| {
                     if (std.meta.eql(k, key)) {
@@ -1430,12 +1452,28 @@ fn skipMessageKeys(
     while (work.nr < until) : (work.nr += 1) {
         if (store_len + pending.items.len >= max_store) return error.TooManySkippedMessages;
         const step = kdfCk(work.ckr.?);
-        try pending.append(allocator, .{
+        try appendWiping(pending, allocator, .{
             .key = .{ .dh = work.dhr.?, .n = work.nr },
             .mk = step.mk,
         });
         work.ckr = step.ck;
     }
+}
+
+/// `pending.append` that never frees a buffer holding message keys unzeroed:
+/// on growth the entries move to a new buffer and the old one is zeroed first.
+fn appendWiping(pending: *std.ArrayList(SkippedEntry), allocator: std.mem.Allocator, e: SkippedEntry) std.mem.Allocator.Error!void {
+    if (pending.items.len == pending.capacity) {
+        const new_cap = @max(16, pending.capacity * 2);
+        const buf = try allocator.alloc(SkippedEntry, new_cap);
+        @memcpy(buf[0..pending.items.len], pending.items);
+        const old = pending.allocatedSlice();
+        std.crypto.secureZero(u8, std.mem.sliceAsBytes(old));
+        allocator.free(old);
+        pending.items = buf[0..pending.items.len];
+        pending.capacity = new_cap;
+    }
+    pending.appendAssumeCapacity(e);
 }
 
 /// DH ratchet step (spec DHRatchet): reset counters, adopt the sender's new
