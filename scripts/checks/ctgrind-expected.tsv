@@ -1803,7 +1803,7 @@ quic-crypto	ReleaseFast	chacha	1	4	3039aa194fe66232	d1cf9a5cadb2a284
 # (b64ct.zig, one branch at the end). pickle 26 = the AEAD verdict 2, std Ed25519 keygen/sign on
 # the decrypted seed, and parsing of the decrypted pickle (checkFrame,
 # counters, Ratchet.advanceTo to the stored index, the public-key compare).
-megolm	ReleaseFast	msg	1	16	4bcd2cc0b8d7321d	505eb3dc7b45f5cd
+megolm	ReleaseFast	msg	1	16	6c639f62153320ab	505eb3dc7b45f5cd
 # 2026-10-17 (dedupe wave 3): skey 26 -> 23 — the private b64ct.zig became the b64ct
 # module, whose verdict is declassified by contract (`public`); the 3 verdict contexts
 # (b64ct.zig) are gone, nothing else moved.
@@ -1813,8 +1813,13 @@ megolm	ReleaseFast	msg	1	16	4bcd2cc0b8d7321d	505eb3dc7b45f5cd
 # Ed25519 PUBLIC key -- tainted only because the harness derives it from the tainted signing key.
 # Same std change as ecvrf verify (CTFIX). One mulDoubleBasePublic context moved into its `add`
 # frame (inlining), net 0. megolm SPEC.md CT note.
-megolm	ReleaseFast	skey	1	25	4bcd2cc0b8d7321d	a22db1b8b5220a74
-megolm	ReleaseFast	pickle	1	26	4bcd2cc0b8d7321d	f06f4b1b938d2036
+# 2026-12-06 (strict Ed25519 like vodozemac 0.12.0): skey 25 -> 31, BENIGN (public input). +6 =
+# megolm src/edverify.zig `isSmallOrder` (Edwards25519.fromBytes, 2 contexts each over the session key's
+# Ed25519 public key and the signature's R) and `verifyStrict`'s verdict on them (2). Both points are
+# public; tainted only because the harness derives them from the tainted signing key. The std verify
+# contexts moved from `verify` to `verifyStrict` (cofactorless), same lines otherwise. msg/pickle counts unchanged.
+megolm	ReleaseFast	skey	1	31	6c639f62153320ab	a22db1b8b5220a74
+megolm	ReleaseFast	pickle	1	26	6c639f62153320ab	f06f4b1b938d2036
 # mls (2026-10-10, suite 0x0001) — ks: deriveEpoch with init/commit/PSK
 # secrets tainted; tree: every node secret, ratchet base, Ratchet and Window
 # under a tainted encryption secret; priv: protectPrivate with the content
@@ -2602,9 +2607,13 @@ jwe	ReleaseFast	content	1	488	35864c8111877550	5b95af95390d7044	cpu=x86_64 contr
 jwe	ReleaseFast	kw	1	332	a02cbfddfbc3edfb	29bdefbeeb697801	cpu=x86_64 control=55 trap=55
 jwe	ReleaseFast	ecdh	1	181	ca9623916c1b9c6b	0e8a78e319485b8a	cpu=x86_64 control=51 trap=51
 jwe	ReleaseFast	pbes2	1	182	a02cbfddfbc3edfb	45882587fad30673	cpu=x86_64 control=29 trap=29
-megolm	ReleaseFast	msg	1	138	4bcd2cc0b8d7321d	505eb3dc7b45f5cd	cpu=x86_64 control=1 trap=105
-megolm	ReleaseFast	skey	1	33	4bcd2cc0b8d7321d	a22db1b8b5220a74	cpu=x86_64
-megolm	ReleaseFast	pickle	1	28	4bcd2cc0b8d7321d	f06f4b1b938d2036	cpu=x86_64
+# 2026-12-06 portable (cpu=x86_64), strict Ed25519: skey 33 -> 42 = the same +6 as native (edverify
+# isSmallOrder + verdict) and +3 std mulDoubleBasePublic/add contexts (cofactorless verifyStrict inlines
+# differently from the cofactored verify) over the same public points. msg trap 105 -> 111 = the same
+# edverify +6 over the signature's points in the A2-undefined trap run. All public input, BENIGN.
+megolm	ReleaseFast	msg	1	138	6c639f62153320ab	505eb3dc7b45f5cd	cpu=x86_64 control=1 trap=111
+megolm	ReleaseFast	skey	1	42	6c639f62153320ab	a22db1b8b5220a74	cpu=x86_64
+megolm	ReleaseFast	pickle	1	28	6c639f62153320ab	f06f4b1b938d2036	cpu=x86_64
 xmlenc	ReleaseFast	cbc	1	72	d6941608df256e41	cb2ee56c03b2b7a6	cpu=x86_64 control=16 trap=16
 xmlenc	ReleaseFast	kw	1	182	d6941608df256e41	65e898b409f3bf26	cpu=x86_64 control=6 trap=6
 #
