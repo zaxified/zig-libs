@@ -346,6 +346,11 @@ fn dh(secret_key: [key_length]u8, public_key: [key_length]u8) AgreementError![ke
 /// `initiateUnverified` and `respond` so the two sides can never drift
 /// (one HKDF call site, not two independently-written ones).
 fn deriveSharedSecret(dh1: [key_length]u8, dh2: [key_length]u8, dh3: [key_length]u8, dh4: ?[key_length]u8) [shared_secret_length]u8 {
+    return deriveSharedSecretInfo(x3dh_info, dh1, dh2, dh3, dh4);
+}
+
+/// The one HKDF call site; `info` is the `Profile`'s (default: `x3dh_info`).
+fn deriveSharedSecretInfo(info: []const u8, dh1: [key_length]u8, dh2: [key_length]u8, dh3: [key_length]u8, dh4: ?[key_length]u8) [shared_secret_length]u8 {
     var km_buf: [f_constant.len + key_length * 4]u8 = undefined;
     defer std.crypto.secureZero(u8, &km_buf); // holds every DH output
     var len: usize = 0;
@@ -366,7 +371,7 @@ fn deriveSharedSecret(dh1: [key_length]u8, dh2: [key_length]u8, dh3: [key_length
     const salt = @as([HkdfSha256.prk_length]u8, @splat(0));
     const prk = HkdfSha256.extract(&salt, km);
     var sk: [shared_secret_length]u8 = undefined;
-    HkdfSha256.expand(&sk, x3dh_info, prk);
+    HkdfSha256.expand(&sk, info, prk);
     return sk;
 }
 
@@ -580,6 +585,210 @@ fn generateSignedPreKeyBody(bob_ik: *const IdentityKey, id: u32, z: xeddsa.Rando
     generateKeyPair(io, &kp);
     const sig = xeddsa.sign(&bob_ik.secret_key, &kp.public_key, z);
     out.* = .{ .key_pair = kp, .signature = sig, .id = id };
+}
+
+// ── profiles (OMEMO 2 and other deployments of X3DH) ────────────────────
+//
+// The functions above are the module's own instantiation (`default_profile`):
+// X25519 identity keys on the wire, XEdDSA signed prekeys, `x3dh_info`, an
+// optional one-time prekey, a sealed initial message. A deployment that fixes
+// other parameters (OMEMO 2, XEP-0384 4.2: info "OMEMO X3DH", one-time prekey
+// MANDATORY, identity key transferred in Ed25519 form, the signed prekey signed
+// with plain Ed25519, no initial ciphertext because the first Double Ratchet
+// message travels in the key exchange) picks them in a comptime `Profile` and
+// uses `Protocol(profile)`. The agreement itself (four DHs, `F`, HKDF-SHA256
+// with a zero salt, `AD = Encode(IK_A) || Encode(IK_B)`) is the same code the
+// default entry points run: `deriveSharedSecretInfo`.
+
+/// How identity public keys are encoded on the wire (X3DH `Encode(PK)`), which
+/// also fixes the signature scheme of the signed prekey.
+pub const IdentityEncoding = enum {
+    /// Raw Curve25519 `u` (32 bytes); the signed prekey carries an XEdDSA signature
+    /// (`xeddsa.sign`, the spec variant: sign bit forced to 0).
+    x25519,
+    /// RFC 8032 Ed25519 public key (32 bytes); the signed prekey carries a plain
+    /// Ed25519 signature. The Curve25519 key used for the DHs is the birational
+    /// image (RFC 7748 section 4.1; `std.crypto.dh.X25519.publicKeyFromEd25519`).
+    ed25519,
+};
+
+pub const Profile = struct {
+    /// HKDF `info` of the key derivation.
+    info: []const u8 = x3dh_info,
+    /// Refuse bundles and key exchanges without a one-time prekey.
+    require_one_time_prekey: bool = false,
+    identity_encoding: IdentityEncoding = .x25519,
+};
+
+/// The behaviour of the functions at the top of this file.
+pub const default_profile: Profile = .{};
+
+/// OMEMO 2 (XEP-0384 0.9.1, `urn:xmpp:omemo:2`).
+pub const omemo_profile: Profile = .{
+    .info = "OMEMO X3DH",
+    .require_one_time_prekey = true,
+    .identity_encoding = .ed25519,
+};
+
+pub const ProfileError = error{
+    /// The bundle or key exchange has no one-time prekey and the profile requires one.
+    OneTimePreKeyRequired,
+    /// A wire identity key that is not a valid point of the profile's curve encoding.
+    InvalidIdentityKey,
+};
+
+/// The key agreement of one party's side, without the sealed initial message: what a
+/// protocol that carries its first message itself (the Double Ratchet's) needs.
+pub const RawAgreement = struct {
+    agreement: Agreement,
+    /// Active side only: the ephemeral public key (`EK_A`) to send.
+    ephemeral_key: [key_length]u8 = @splat(0),
+};
+
+pub fn Protocol(comptime profile: Profile) type {
+    return struct {
+        pub const config: Profile = profile;
+
+        /// A party's identity: the Curve25519 keypair of the DHs, the public key as
+        /// it travels (`Encode(IK)`) and, for `.ed25519`, the signing keypair.
+        pub const Identity = struct {
+            dh: X25519.KeyPair,
+            wire_public: [key_length]u8,
+            ed25519: if (profile.identity_encoding == .ed25519) std.crypto.sign.Ed25519.KeyPair else void,
+
+            /// `.x25519` profiles: wrap a Curve25519 identity keypair.
+            pub const fromX25519 = if (profile.identity_encoding == .x25519) fromX25519Impl else @compileError("x3dh: fromX25519 needs an .x25519 profile");
+            /// `.ed25519` profiles: the identity of an Ed25519 seed (RFC 8032: the DH scalar
+            /// is the clamped first half of SHA-512(seed)).
+            pub const fromSeed = if (profile.identity_encoding == .ed25519) fromSeedImpl else @compileError("x3dh: fromSeed needs an .ed25519 profile");
+
+            fn fromX25519Impl(kp: X25519.KeyPair) Identity {
+                return .{ .dh = kp, .wire_public = kp.public_key, .ed25519 = {} };
+            }
+
+            fn fromSeedImpl(seed: [32]u8) error{InvalidIdentityKey}!Identity {
+                const ed = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed) catch return error.InvalidIdentityKey;
+                const dh_kp = X25519.KeyPair.fromEd25519(ed) catch return error.InvalidIdentityKey;
+                return .{ .dh = dh_kp, .wire_public = ed.public_key.toBytes(), .ed25519 = ed };
+            }
+
+            pub fn deinit(self: *Identity) void {
+                std.crypto.secureZero(u8, &self.dh.secret_key);
+                if (profile.identity_encoding == .ed25519) std.crypto.secureZero(u8, std.mem.asBytes(&self.ed25519));
+            }
+        };
+
+        /// The Curve25519 form of a wire identity key.
+        pub fn identityToX25519(wire: [key_length]u8) ProfileError![key_length]u8 {
+            switch (profile.identity_encoding) {
+                .x25519 => return wire,
+                .ed25519 => {
+                    const pk = std.crypto.sign.Ed25519.PublicKey.fromBytes(wire) catch return error.InvalidIdentityKey;
+                    return X25519.publicKeyFromEd25519(pk) catch error.InvalidIdentityKey;
+                },
+            }
+        }
+
+        /// `Sig(IK, spk_pub)`. `z` is XEdDSA's randomness (ignored for `.ed25519`, whose
+        /// signatures are deterministic, RFC 8032).
+        pub fn signPreKey(identity: *const Identity, spk_public: *const [key_length]u8, z: xeddsa.RandomData) xeddsa.Signature {
+            switch (profile.identity_encoding) {
+                .x25519 => return xeddsa.sign(&identity.dh.secret_key, spk_public, z),
+                .ed25519 => return (identity.ed25519.sign(spk_public, null) catch unreachable).toBytes(),
+            }
+        }
+
+        /// Verifies `sig` as `Sig(IK, spk_public)` under the wire identity key.
+        pub fn verifyPreKey(wire_identity: [key_length]u8, spk_public: *const [key_length]u8, sig: xeddsa.Signature) bool {
+            switch (profile.identity_encoding) {
+                .x25519 => return xeddsa.verify(wire_identity, spk_public, sig),
+                .ed25519 => {
+                    const pk = std.crypto.sign.Ed25519.PublicKey.fromBytes(wire_identity) catch return false;
+                    std.crypto.sign.Ed25519.Signature.fromBytes(sig).verify(spk_public, pk) catch return false;
+                    return true;
+                },
+            }
+        }
+
+        /// A fresh signed prekey under `identity` (see `generateSignedPreKey`).
+        pub fn generateSignedPreKey(identity: *const Identity, id: u32, z: xeddsa.RandomData, io: std.Io, out: *SignedPreKey) void {
+            var kp: X25519.KeyPair = undefined;
+            generateKeyPair(io, &kp);
+            out.* = .{ .key_pair = kp, .signature = signPreKey(identity, &kp.public_key, z), .id = id };
+        }
+
+        /// Alice's side, fail-closed: the profile's one-time prekey rule, the signed
+        /// prekey signature, then the four DHs. No initial message is sealed: the caller
+        /// sends `ephemeral_key`, `bob_bundle`'s prekey ids and its own first message.
+        pub fn initiate(
+            alice: *const Identity,
+            bob_bundle: PreKeyBundle,
+            io: std.Io,
+            out: *RawAgreement,
+        ) (AgreementError || ProfileError || error{SignedPreKeyVerificationFailed})!void {
+            return burn.run(burn.x3dh_burn, (AgreementError || ProfileError || error{SignedPreKeyVerificationFailed})!void, profileInitiateBody, .{ alice, bob_bundle, io, out });
+        }
+
+        fn profileInitiateBody(
+            alice: *const Identity,
+            bob_bundle: PreKeyBundle,
+            io: std.Io,
+            out: *RawAgreement,
+        ) (AgreementError || ProfileError || error{SignedPreKeyVerificationFailed})!void {
+            if (profile.require_one_time_prekey and bob_bundle.one_time_prekey == null) return error.OneTimePreKeyRequired;
+            if (!verifyPreKey(bob_bundle.identity_key, &bob_bundle.signed_prekey, bob_bundle.signed_prekey_signature))
+                return error.SignedPreKeyVerificationFailed;
+            const bob_ik_dh = try identityToX25519(bob_bundle.identity_key);
+            var ek: X25519.KeyPair = undefined;
+            defer std.crypto.secureZero(u8, &ek.secret_key);
+            generateKeyPair(io, &ek);
+            const dh1 = try dh(alice.dh.secret_key, bob_bundle.signed_prekey);
+            const dh2 = try dh(ek.secret_key, bob_ik_dh);
+            const dh3 = try dh(ek.secret_key, bob_bundle.signed_prekey);
+            const dh4: ?[key_length]u8 = if (bob_bundle.one_time_prekey) |opk| try dh(ek.secret_key, opk) else null;
+            out.* = .{
+                .agreement = .{
+                    .shared_secret = deriveSharedSecretInfo(profile.info, dh1, dh2, dh3, dh4),
+                    .associated_data = associatedData(alice.wire_public, bob_bundle.identity_key),
+                },
+                .ephemeral_key = ek.public_key,
+            };
+        }
+
+        /// Bob's side: the same DHs from his private keys and Alice's wire identity key
+        /// and ephemeral key. `bob_opk` must be non-null iff Alice used one; a profile that
+        /// requires one refuses `null`.
+        pub fn respond(
+            bob: *const Identity,
+            bob_spk: *const SignedPreKey,
+            bob_opk: ?*const OneTimePreKey,
+            alice_identity: [key_length]u8,
+            alice_ephemeral: [key_length]u8,
+            out: *Agreement,
+        ) (AgreementError || ProfileError)!void {
+            return burn.run(burn.x3dh_burn, (AgreementError || ProfileError)!void, profileRespondBody, .{ bob, bob_spk, bob_opk, alice_identity, alice_ephemeral, out });
+        }
+
+        fn profileRespondBody(
+            bob: *const Identity,
+            bob_spk: *const SignedPreKey,
+            bob_opk: ?*const OneTimePreKey,
+            alice_identity: [key_length]u8,
+            alice_ephemeral: [key_length]u8,
+            out: *Agreement,
+        ) (AgreementError || ProfileError)!void {
+            if (profile.require_one_time_prekey and bob_opk == null) return error.OneTimePreKeyRequired;
+            const alice_ik_dh = try identityToX25519(alice_identity);
+            const dh1 = try dh(bob_spk.key_pair.secret_key, alice_ik_dh);
+            const dh2 = try dh(bob.dh.secret_key, alice_ephemeral);
+            const dh3 = try dh(bob_spk.key_pair.secret_key, alice_ephemeral);
+            const dh4: ?[key_length]u8 = if (bob_opk) |opk| try dh(opk.key_pair.secret_key, alice_ephemeral) else null;
+            out.* = .{
+                .shared_secret = deriveSharedSecretInfo(profile.info, dh1, dh2, dh3, dh4),
+                .associated_data = associatedData(alice_identity, bob.wire_public),
+            };
+        }
+    };
 }
 
 // ── tests ────────────────────────────────────────────────────────────

@@ -86,6 +86,23 @@ that usually follows is the `doubleratchet` module, fed with `SK`/`AD` as plain 
   variable-length ciphertext) — REAL, no crypto judgment beyond `has_opk`
   flag validation and a declared-vs-actual ciphertext-length check.
 
+## Profiles (`Protocol(profile)`)
+
+`x3dh.Profile` is a comptime description of one deployment of X3DH: the HKDF `info`,
+whether a one-time prekey is mandatory, and how identity keys are encoded on the wire
+(`.x25519` with an XEdDSA signed prekey, or `.ed25519` with a plain RFC 8032 signature and the
+Ed25519 public key as `Encode(IK)`). `default_profile` is what the top-level functions do
+(`x3dh_info`, optional one-time prekey, X25519 wire keys, XEdDSA); they were not rewritten:
+`deriveSharedSecret` now calls `deriveSharedSecretInfo(x3dh_info, ...)`, the one HKDF call site
+that `Protocol(profile)` also uses, and `src/profile_test.zig` checks that
+`Protocol(default_profile)` and `initiate`/`respond` land on the same `SK`/`AD`. Every existing
+known answer and test is unchanged. `omemo_profile` is XEP-0384 4.2 (info "OMEMO X3DH", one-time
+prekey mandatory in both directions, Ed25519 identity on the wire, `AD = Encode(IK_A) ||
+Encode(IK_B)` with the Ed25519 forms). `Protocol(p)` returns the agreement WITHOUT a sealed initial
+message (`RawAgreement`: `SK`, `AD`, the ephemeral key): protocols such as OMEMO carry their first
+Double Ratchet message instead. The `.ed25519` identity holds the seed; the DH scalar is the clamped
+SHA-512 half (RFC 8032), the public key is converted by `X25519.publicKeyFromEd25519`.
+
 ## Threat model / limits
 
 - **X3DH gives mutual authentication of the FIRST message + forward
@@ -170,6 +187,7 @@ that usually follows is the `doubleratchet` module, fed with `SK`/`AD` as plain 
 - **X3DH / PQXDH** (`src/kat_test.zig`, `src/x3dh.zig`, `src/pqxdh.zig`): `generateSignedPreKey` -> `initiate` -> `respond` end to end; tampered-signature and substituted-prekey fail-closed cases; codec round trips and refusals (truncated header, ciphertext-length mismatch, a `has_opk` byte other than 0/1); a flipped, truncated or empty initial ciphertext refused; `DH4` reaching `SK`; PQXDH's associated data differing when only the KEM prekey differs; a substituted KEM prekey gives a different `SK` and `respond` refuses the initial message, never a `decaps` error.
 - **Anchors:** see *Anchoring*: the PQXDH KDF chain against an independent second implementation (`src/interop_vectors.zig`, producer `tools/pqxdh-kdf-check.py`).
 - **Fuzz:** `X3DH_FUZZ=<runs>[,<first seed>]` (testkit's deterministic driver; `_ONLY` selects a harness): `x3dh-agreement` (the codecs and the handshake) (`src/fuzz_test.zig`).
+- **Profiles** (`src/profile_test.zig`): default-profile agreement with `initiate`/`respond`; the OMEMO profile's agreement, its `AD`, the hand-derived key schedule, a mandatory one-time prekey refused on both sides, an altered or XEdDSA signature refused. Not covered by the dead-stack probe yet (the profile entry points run in the same `x3dh_burn` frame size).
 - **Dead-stack residue:** `src/stackprobe_test.zig` (next section).
 
 ## Secret residue on the dead stack

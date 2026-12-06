@@ -63,6 +63,13 @@ pub const initiate = x3dh.initiate;
 pub const initiateUnverified = x3dh.initiateUnverified;
 pub const respond = x3dh.respond;
 pub const generateSignedPreKey = x3dh.generateSignedPreKey;
+// Comptime profiles: `Protocol(omemo_profile)` is XEP-0384's X3DH (see x3dh.zig, "profiles").
+pub const Profile = x3dh.Profile;
+pub const IdentityEncoding = x3dh.IdentityEncoding;
+pub const RawAgreement = x3dh.RawAgreement;
+pub const Protocol = x3dh.Protocol;
+pub const default_profile = x3dh.default_profile;
+pub const omemo_profile = x3dh.omemo_profile;
 
 // Flat re-exports of the PQXDH surface (Part 3). Deliberately prefixed rather
 // than shadowing the X3DH names: the two protocols have DIFFERENT bundles,
@@ -90,6 +97,7 @@ test {
     _ = pqxdh;
     _ = @import("initial_message.zig");
     _ = @import("kat_test.zig");
+    _ = @import("profile_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("stackprobe_test.zig");
 }

@@ -23,6 +23,7 @@ See [SPEC.md](SPEC.md).
 | `src/initial_message.zig` | the sealed initial message shared by both |
 | `src/interop_vectors.zig` | PQXDH's KDF-chain vectors from `tools/pqxdh-kdf-check.py` |
 | `src/kat_test.zig` | X3DH agreement + codec tests; `initiate`/`respond` end-to-end |
+| `src/profile_test.zig` | `Protocol(profile)`: default profile = the top-level functions; the OMEMO 2 profile |
 
 ## Import
 
@@ -123,6 +124,13 @@ the round-3 variant this module explicitly does not implement, while
 `nist.MLKem1024` gets only a self round trip. A round trip cannot catch a misplaced KEM
 secret — Alice and Bob would agree on the wrong answer together — so the
 wrong answer is pinned as a value the code must never produce.
+
+## Profiles
+
+`x3dh.Protocol(x3dh.omemo_profile)` is XEP-0384's X3DH (info "OMEMO X3DH", mandatory one-time prekey,
+Ed25519 identity keys on the wire, plain Ed25519 prekey signatures) and returns `SK`/`AD`/the
+ephemeral key without a sealed initial message; `default_profile` is what the functions above do. The
+`omemo` module is built on it.
 
 ## Not provided
 
