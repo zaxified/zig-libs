@@ -262,7 +262,9 @@ lane_modules() {
 #
 # PUSH_DEFERRED: modules whose suite alone outlasts the budget (measured in
 # push run 37975285984: dkg 9-10 min, threshold_ecdsa 5-7 min, the crypto
-# shard's critical path). `changed` leaves them unproven -- no stamp -- and
+# shard's critical path). dkg lost its GJKR / old-layer suites on 2026-12-07
+# (about 2 min locally since); its place here is re-decided when the old
+# threshold_ecdsa layer is deleted. `changed` leaves them unproven -- no stamp -- and
 # says so; the full lanes (tag / workflow_dispatch) run them, and so does
 # `scripts/modtest <m>` when they are what you changed. ZIGLIBS_RUN_DEFERRED=1
 # puts them back.
@@ -566,8 +568,8 @@ EXTRA_ZIG_ARGS=()
 #
 # The margin is real all the same. Measured across the sixteen heaviest modules
 # under `-Dstrict-debug`, the slowest lane, exactly four single tests exceed a
-# minute and none reaches seventy seconds: dkg's end-to-end anchor, p256's
-# differential-vs-std, its comb oracle, and group's differential. Nothing else
+# minute and none reaches seventy seconds: dkg's end-to-end anchor (deleted
+# with GJKR on 2026-12-07), p256's differential-vs-std, its comb oracle, and group's differential. Nothing else
 # in 1279 tests comes close. Nor is CI slower where it matters — the 2026-08-15
 # strict-debug lane had `p256` at 119 s of module time where this host took
 # 182 s — so the same headroom holds there.

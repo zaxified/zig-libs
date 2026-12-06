@@ -572,7 +572,7 @@ to 37–105 minutes. What keeps `changed` inside it:
 re-keys nothing — `fingerprint-exempt.py`); whole-tree checks only with
 `ZIGLIBS_WIDE_CHECKS=1`; `scripts/checks/*.tsv` and `*-baseline.txt` are data,
 not harness; `PUSH_DEFERRED` modules (dkg, threshold_ecdsa: 9–10 and 5–7
-minutes) run on the full lanes, or with `ZIGLIBS_RUN_DEFERRED=1`; and
+minutes when measured; dkg about 2 since its 2026-12-07 rewrite) run on the full lanes, or with `ZIGLIBS_RUN_DEFERRED=1`; and
 `ZIGLIBS_SPLIT=k/n` lets CI spread one primary lib over several jobs
 (crypto and rest run as two each). A job over the 15-minute cap is a design
 regression to fix, not a cap to raise.

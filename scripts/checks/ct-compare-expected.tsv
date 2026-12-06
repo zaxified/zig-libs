@@ -21,8 +21,6 @@ modules/coap/src/echo.zig	1
 modules/cookies/src/secure.zig	1
 modules/ct25519/src/root.zig	4
 modules/ctap2pin/src/root.zig	3
-modules/dkg/src/core.zig	2
-modules/dkg/src/echo.zig	1
 # 2026-12-04: new row, dupcode #17 moved the XOR loop onto timing_safe.compare.
 modules/dnp3/src/sa.zig	1
 # dns 2026-10-16: tsig.verify compares the received MAC with the computed one (zero-padded to 64 bytes).

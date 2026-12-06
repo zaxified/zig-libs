@@ -1243,35 +1243,18 @@ tfhe	ReleaseFast	decrypt	1	0	8606c3d979962240	3d8c08984d3541f6
 tfhe	ReleaseFast	bootstrap	1	0	34dd87f02fc527de	88cf61492d6e15bc
 tfhe	ReleaseFast	noise	1	0	bf2fd88be74b1e41	57f844d8aeb1660a
 # dkg -- the module makes no constant-time claim (see its ctgrind_harness.zig);
-# these rows are measurements, kept so a change in them is seen. Re-measured
-# 2026-10-02 after the participant layer and GJKR step 4 (ba92d6fc, a528d9fa):
-# coeffs 98 -> 92 in-file, combine 0. The 92 are the classes the harness
-# names: `deal`'s 48-byte reductions (randomScalar, protocol.zig `deal`), the
-# Pedersen/Feldman commitment and share-check multiplications (commit.zig `evalPolyByValue` and friends
-# etc.), SEC1 decoding of secret-derived commitments (root.zig) and
-# the final `basePoint.mul` (protocol.zig `runUnburned`). Bound tightened to the
-# measurement. The `Participant` state machine is not measured by this harness.
-# Source pin moved 2026-10-02 (F7: `ReshareReceiver.handle` takes a role-tagged
-# `Sender`; frame routing only, no arithmetic). Both rows re-measured unchanged.
-# 2026-10-08 (dead-stack sweep): coeffs 92 -> 110 in-file, no new class. A
-# context-by-context diff against the base (worktree + --stacks) shows the
-# same four classes; the share checks and commitments now run behind
-# `noinline` burn wrappers (`…Unburned`/`…ByValue`), so calls that used to be
-# inlined into `Dkg.run` and merged into one call chain are now distinct call
-# chains (verifyFeldmanShare 3 -> 5, its SEC1 decoding 6 -> 11). Bound moved to
-# the measurement.
-dkg	ReleaseFast	coeffs	1	<=110	4b689ceb29a751d7	ace23d0e40b2c8f5
-dkg	ReleaseFast	combine	1	0	3f2f89360b5f4872	6407896882d3491c
-# dkg/reshare (2026-11-24) — `EcdsaReshare`: three old-only processes deal tainted old shares
-# with tainted randomness, three `ReshareReceiver`s combine. 103 in-file, 0 of them in
-# ecdsa_reshare.zig; by class (--stacks): std secp256k1 `rejectIdentity` at the end of the
-# secret-scalar `mul` (the dealer's `B_ik = g^{b_ik}` and `x_i·G`), the decoding
-# (`fromSec1`/`rejectNonCanonical`/`sqrt`) and `rejectIdentity` of public points the in-process
-# run derived from tainted values (commitments, `X_i`), and the reshare verdicts
-# (`x_i·G = X_i` reshare.zig:203, `B_0 = X_i` :553/556, a dealt share canonical :565, its
-# Feldman check :628, `F'_0 = Q` :693, `x'_j·G = X'_j` :698). No branch inside the arithmetic.
-# Bound as `coeffs` (same classes, std may move them).
-dkg	ReleaseFast	reshare	1	<=110	21020db42f2a9ca4	4c309a20403322dc
+# the row is a measurement, kept so a change in it is seen.
+# 2026-12-07 (dkg moved onto threshold_ecdsa.cggmp24; GJKR and its `coeffs` /
+# `combine` rows deleted): dkg/reshare = `ReshareDealer` / `ReshareReceiver` over
+# cggmp24 `CoreKeyShare`. A trusted-dealer (3,2) key's old x_i tainted; three
+# dealers deal to three receivers, which combine. 89 in-file (was 103), by class
+# (--stacks): std secp256k1 `rejectIdentity` after the secret-scalar `mul`
+# (common.zig `mulSecret`, protocol.zig `gTimes`), SEC1 decoding / `toSec1` /
+# `pointEql` of public points the in-process run derived from tainted values
+# (commitments, X_i), and the verdicts `CoreKeyShare.validate` (x_i·G = X_i,
+# protocol.zig:313; reshare.zig `init`/`finish`), `jointCommitments` and
+# `newPublicShares` (reshare.zig). No branch inside the arithmetic. Bound kept.
+dkg	ReleaseFast	reshare	1	<=110	45090a50bd61175d	2d7bccb3fa55f5a8
 # aescbc — the two padding strippers, the only place this module does its own
 # arithmetic over a secret. ⭐ The claim these rows test is NOT "zero": both
 # functions END in `if (invalid != 0) return error.InvalidPadding` and return

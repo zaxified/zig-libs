@@ -133,12 +133,3 @@ pub fn main(init: std.process.Init.Minimal) !void {
         },
     }
 }
-
-// ── suggested scripts/checks/ctgrind.sh config (for the coordinator to paste in; this
-// file does not and must not edit that script itself) ─────────────────────────────────
-//
-// TARGETS[dkg]="reshare"
-// PATTERN[dkg/reshare]='reshare[.]zig|protocol[.]zig|common[.]zig|keygen[.]zig|secp256k1[.]zig|scalar[.]zig'
-// LABEL[dkg/reshare]='dkg ReshareDealer/ReshareReceiver: old shares + dealer randomness -> new shares'
-//
-// Not measured yet: the row's counts and source digests are the coordinator's to pin.
