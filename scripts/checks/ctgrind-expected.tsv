@@ -1175,7 +1175,7 @@ hpke	ReleaseFast	mlkem768_p256_decap	1	1	9792528fc668b453	8138f7d1f156cb12
 hpke	ReleaseFast	mlkem1024_p384_decap	1	0	9792528fc668b453	7ed0df34eb9be0f8
 hpke	ReleaseFast	onestage	1	0	223b630a3d4335c6	98f6996d0d949c61
 # 2026-12-06 — signal split into xeddsa / x3dh / doubleratchet: same counts, same contexts (calculateKeyPair select; std X25519 ladder + chachapoly tag verdict); only paths changed -> digests re-pinned.
-xeddsa	ReleaseFast	sign	1	1	73663b7c595a0281	b2a0053066d93a75
+xeddsa	ReleaseFast	sign	1	1	61816f20065b086f	b2a0053066d93a75
 # 2026-12-06 — doubleratchet generic over Suite (default suite byte-identical): same counts, same contexts (std X25519 ladder + chachapoly tag verdict) -> digest re-pinned. CBC-HMAC / chains paths have no ctgrind target yet.
 # 2026-12-06 — fromBytes accepts a fresh init-from-chain sender (decoder only): same contexts, digest re-pinned.
 doubleratchet	ReleaseFast	ratchet	1	2	9bbe0fae4f4fa806	92ab00fad0ce5c41
