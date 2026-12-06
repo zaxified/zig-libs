@@ -1,0 +1,63 @@
+{
+ "/ikp/is_seed": true,
+ "/ikp/key": "HL3GbO6etws4AMcv_CYSpXWQib3MAq3M9S9MeIfBdIU=",
+ "/urn:xmpp:omemo:2/bare_jids": [
+  "bob@example.org"
+ ],
+ "/urn:xmpp:omemo:2/bob@example.org/1111/associated_data": "3k7g40kmNkmBHnitoB9zT4E5r9Hj95TplSY0UMouYNAfwWpByeT4otQnVSfkJkVjRmqAjpMOBimu9QUQFzBnQA==",
+ "/urn:xmpp:omemo:2/bob@example.org/1111/confirmed": true,
+ "/urn:xmpp:omemo:2/bob@example.org/1111/double_ratchet": {
+  "diffie_hellman_ratchet": {
+   "other_ratchet_pub": "\u0011\\\u008d\u00dd\u0004\u0097\u0000\u0011\u00f1\u00f7\u00e09\u0092\u0015\\\u00db{\u008dO8w#A\u001f\u0090\u0012\u0001\u00c4\u00cc@L\u0019",
+   "own_ratchet_priv": "\u00d0\u00e4\u0010MY:\u00ecKs\u00d4\u00b8\u0005\u00f2)\u009c5\u001bSL^\u00ae\u0018\u0006~a\u00be\u008e\u00f9\u00a41|C",
+   "root_chain": {
+    "key": "\u00ab\u00dc\u00ca\u00f7\u009f\r\u00ac\u0019(\u00e1l\u009fq\u0095\u00a0\u0000!&9\u0017\u00a8a\u00ee\u009e\u00e3\u00c6xT<\u000bH\u00db",
+    "length": 5,
+    "version": "1.0.0"
+   },
+   "symmetric_key_ratchet": {
+    "previous_sending_chain_length": 3,
+    "receiving_chain": {
+     "key": "\u00ca\u0013\u00e4~\u0092\u00fbL2{\"9(\u0084\u00e4\u00b7\u00f0>\u00c3%\u00fa\u00e2!KA\u0013Ph\u00e1\u008bL\u00a2\u00e3",
+     "length": 1,
+     "version": "1.0.0"
+    },
+    "sending_chain": {
+     "key": "\u0015c,\u00bb(fG1\u00dfp\u0001\u00fa4\u0003g\u0015k\u00f1\u001b\u001dm\u0001;<=\u00ae\u0080Ln\u00a4\u00b6l",
+     "length": 0,
+     "version": "1.0.0"
+    },
+    "version": "1.0.0"
+   },
+   "version": "1.0.0"
+  },
+  "skipped_message_keys": [],
+  "version": "1.0.0"
+ },
+ "/urn:xmpp:omemo:2/bob@example.org/1111/initiation": "ACTIVE",
+ "/urn:xmpp:omemo:2/bob@example.org/1111/key_exchange/ephemeral_key": "we9bpFRHUx--uw-uwezXIfkst4KdDIT9AcSCtQKW7GE=",
+ "/urn:xmpp:omemo:2/bob@example.org/1111/key_exchange/identity_key": "3k7g40kmNkmBHnitoB9zT4E5r9Hj95TplSY0UMouYNA=",
+ "/urn:xmpp:omemo:2/bob@example.org/1111/key_exchange/pre_key": "a0Lnt-JdAR5U8xadY-Wz2O8Dcrvq4zj4-LvabAT9khc=",
+ "/urn:xmpp:omemo:2/bob@example.org/1111/key_exchange/pre_key_id": 5,
+ "/urn:xmpp:omemo:2/bob@example.org/1111/key_exchange/signed_pre_key": "pTcjn1z-tfRaPrqI3N1jzpZF_fdDH7j_nG-wMP9kAFA=",
+ "/urn:xmpp:omemo:2/bob@example.org/1111/key_exchange/signed_pre_key_id": 1,
+ "/urn:xmpp:omemo:2/bob@example.org/device_ids": [
+  1111
+ ],
+ "/urn:xmpp:omemo:2/x3dh": {
+  "identity_key": {
+   "secret": "\u001c\u00bd\u00c6l\u00ee\u009e\u00b7\u000b8\u0000\u00c7/\u00fc&\u0012\u00a5u\u0090\u0089\u00bd\u00cc\u0002\u00ad\u00cc\u00f5/Lx\u0087\u00c1t\u0085",
+   "secret_type": "SEED",
+   "version": "1.0.0"
+  },
+  "old_signed_pre_key": null,
+  "pre_keys": [],
+  "signed_pre_key": {
+   "priv": "\u0012\u0000r\u009cv\u00dfGh1.\u00e5\u00ba\u00f6\u00d3\u00a7\u00a4\u00c4\u0083\u00ce\"\u00dej9j:cU%\u00eb\u001eD\u00cc",
+   "sig": "\u00ca\u0000\f7\u0098\t\u0007\u0007\u0001.\u00cbD*\u00e6&\u00d7\u009a\u00b2+;\u0011\u0007\u00a7~\u00a9V.\u00b3%\u00fa\r\u008b3|`\u00c7\u00ff\u00feN\u00a6\u00f8\u00d1$f\u00b5V\u00bb\u00dd0\u0017?i\u00d0tt\u0019\u00b9}\u0002\u00b1\u0083\u00ca\u0082\u0000",
+   "timestamp": 1796540267,
+   "version": "1.0.0"
+  },
+  "version": "1.0.0"
+ }
+}

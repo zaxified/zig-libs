@@ -1,0 +1,129 @@
+{
+ "/ikp/is_seed": true,
+ "/ikp/key": "F4EGKrxCBZwm9ib2Ulv7d_Zw3ZBXvSuGOd5fWkrdic0=",
+ "/urn:xmpp:omemo:2/alice@example.org/2222/associated_data": "qoZrn_lQtw_ymaiPOKi2gNok4dwZFBwvlErIz5Mj4S9zxdsmGsPyf5Ff5c8WHHN5wIlm8WK_FsMOKOv1Zrq0IQ==",
+ "/urn:xmpp:omemo:2/alice@example.org/2222/confirmed": true,
+ "/urn:xmpp:omemo:2/alice@example.org/2222/double_ratchet": {
+  "diffie_hellman_ratchet": {
+   "other_ratchet_pub": "\u00df\u00fb\u0006\u00f2\u0087\u00f9\u00a1\u00f19^\u0098\u00de\u00cd\u00ea\u009c\u00b8\u00d0\u0011\u00ce\u00a9I\u00dd\u00fd?\u00d6\u00b8\u00a7\u00ba\u0094\u00d1K{",
+   "own_ratchet_priv": "\u00b0i\u0093\u00efq\u0082\u009f\u0097\u00ecO)\u0001\u0018%6\u0099\u00bc\u0083\u0099*O\u0089\u00fa^\u00d5X\u00d0z\u00d2\u00ae\u0097T",
+   "root_chain": {
+    "key": "\u00a1J\u00be\u00a4\u00c2*\u00e4U\u00a0n\"\u008d\u00b7\u00bfuD'g\u0085O\u00c3\u0012\u00c3N\u0087\u00f1\u00a8\u0019BH4<",
+    "length": 4,
+    "version": "1.0.0"
+   },
+   "symmetric_key_ratchet": {
+    "previous_sending_chain_length": 3,
+    "receiving_chain": {
+     "key": "_3K\u00b7\u00a36\u00ab\u008eY\u00f9T\u0086I\u00ca\u009e\u008f\u00c9\u00c4\u001d\"\u0084\u00d3\u00e5\u00e2+\u00d8;\u0005\u009d\u00ce\u00e3'",
+     "length": 3,
+     "version": "1.0.0"
+    },
+    "sending_chain": {
+     "key": "|\u00fa\b\u000faW\u00a3\u00c3\u00c4\u00ab\u00ad5\u009f\u00f6/k-=\u00a2o\u00ab\u009aW\u00dc\u001a\u0091\u00d3f\u00c2\u009f\u00e95",
+     "length": 1,
+     "version": "1.0.0"
+    },
+    "version": "1.0.0"
+   },
+   "version": "1.0.0"
+  },
+  "skipped_message_keys": [],
+  "version": "1.0.0"
+ },
+ "/urn:xmpp:omemo:2/alice@example.org/2222/initiation": "PASSIVE",
+ "/urn:xmpp:omemo:2/alice@example.org/2222/key_exchange/ephemeral_key": "dUtKMNOPcywDBHm-Fokshdp3F6vAzLcckpoqo4L9s2c=",
+ "/urn:xmpp:omemo:2/alice@example.org/2222/key_exchange/identity_key": "qoZrn_lQtw_ymaiPOKi2gNok4dwZFBwvlErIz5Mj4S8=",
+ "/urn:xmpp:omemo:2/alice@example.org/2222/key_exchange/pre_key": "sxUYClx6ObZAMg8-yi3BPCzMxYXoJQQxhce6-o394Sw=",
+ "/urn:xmpp:omemo:2/alice@example.org/2222/key_exchange/pre_key_id": 3,
+ "/urn:xmpp:omemo:2/alice@example.org/2222/key_exchange/signed_pre_key": "YtznUmDnzalKu7-DkOnV3uvrx_faPeAd92sFgHqojyY=",
+ "/urn:xmpp:omemo:2/alice@example.org/2222/key_exchange/signed_pre_key_id": 1,
+ "/urn:xmpp:omemo:2/alice@example.org/device_ids": [
+  2222
+ ],
+ "/urn:xmpp:omemo:2/bare_jids": [
+  "alice@example.org"
+ ],
+ "/urn:xmpp:omemo:2/pre_key_id_counter": 30,
+ "/urn:xmpp:omemo:2/pre_key_ids": {
+  "+Ugy4OmIsKeXRDZdR+u4LjncEdo1dEmCr/M35QMSjnw=": 20,
+  "406E5YkW8vDT2+/GeCDSCfhKhVGEZM3kMlKROC7CBik=": 25,
+  "46163qUx0GPsE/WHnfg4UZJvI9ckA45daPtWY9VvZiE=": 26,
+  "4DntDxAHkh0/MutvjeIeDSLqUnmrv3c8sKp1NaTLbmw=": 19,
+  "JPN0T6yuZtYts2nJWGwbPjutg7ri4EUiedKFKZVjaXk=": 22,
+  "JqBBhbrUzADD0om0V6UbFa+p1YoLzpNF3wBaP5jP9X0=": 21,
+  "LP2WztX57wDW9cR6VcrOlhXb64f8R78iNF+8HDWwIjw=": 9,
+  "MDg8ZsweP59dO+6dC5tiA3AGWsY9lVRR4yXchar2HzQ=": 30,
+  "P1Y+4C1ROC5xRYai0bgIUL2iwtYkgvmh9IEwUdCjkmY=": 5,
+  "PTUJKir+ic0JcCbb4XGYIYRyanU4MxbatWG2Lr57uV4=": 6,
+  "Q5nPnlBcvWqJLDIYqo3xXSWF0+bxOa6EmAbZiDpLASA=": 2,
+  "RGYnJDO5Rr8mHTDc1HrTt1M9Qhy/kKpJQiqIBTZRPkY=": 16,
+  "RYMaNjzlF3kP4Tru0x7LXwbBrM1N103oeuMf7hAERno=": 28,
+  "Sy+/6kVyVovSoQlTVuwBD8qK4gZiUgUnSnUO/KgyAmQ=": 14,
+  "X60JpBsqPeHQM0m4kZKFu603EgTcmEDL7Hk/At+28XM=": 7,
+  "ZXHNyZ++1WtQIq4IIWwni7UH5CU9hSa9FCwhdiI4HRE=": 23,
+  "bqsX+TcdjpC/rNn7/2oY1Fjo28vda7O06ceO91UfPB4=": 18,
+  "cAjFbI0ZdzMnFAp9ZOhgyft7gQE3cEGE/DN9Z9eLb3A=": 8,
+  "cslSMtH9dUgmCKRWfO7gXxUFwXtVuUYyTXIEsNMvXnE=": 15,
+  "drgYmxyd3oxm1CzMe7o9KEaUdWepJpSAwTKZ1t0sdyg=": 13,
+  "e/rcA+BEsyrtkxda3FNdpaQslp8iFGOtAnRuGb4cfUo=": 4,
+  "eSb/WFUXeqeTj+g1fi1bjDHbsPdE8tBe3MkUgTdsNDM=": 1,
+  "fP4e1DoPisA6nVq9GaFvclYGipitSCIy61yztyuZ1g0=": 12,
+  "gacwLdqZgPzzS4rNjsSkVZSfSSnpMiC76aM6olzB+Fc=": 11,
+  "m6eW+VdB1CoUUwW4YTo/X//oX89vSmZBfgICPEc95Bg=": 10,
+  "sxUYClx6ObZAMg8+yi3BPCzMxYXoJQQxhce6+o394Sw=": 3,
+  "tzrpi4X3RYhTEnF+GZs/wvWoo6SkTb6Q51RHyspaLgQ=": 24,
+  "vMhIqB7esxA6vXpvGoDHmVi+7CJMoLXTdVOXQYPg720=": 27,
+  "zFMlI9Vqmgypy69KetMNRywtGQN3+OdxdAYY49Pmemg=": 17,
+  "zPvWlXlAhsv9TBPa7W+hrsVUGwV5Z2AF5mIpAXbEcX8=": 29
+ },
+ "/urn:xmpp:omemo:2/signed_pre_key_ids": {
+  "YtznUmDnzalKu7+DkOnV3uvrx/faPeAd92sFgHqojyY=": 1
+ },
+ "/urn:xmpp:omemo:2/x3dh": {
+  "identity_key": {
+   "secret": "\u0017\u0081\u0006*\u00bcB\u0005\u009c&\u00f6&\u00f6R[\u00fbw\u00f6p\u00dd\u0090W\u00bd+\u00869\u00de_ZJ\u00dd\u0089\u00cd",
+   "secret_type": "SEED",
+   "version": "1.0.0"
+  },
+  "old_signed_pre_key": null,
+  "pre_keys": [
+   ")\u00ac\u00a2le\u00d8<\u00ff\u009bFM\u0083\u00de\u00f7L\u00a7\u00bd\u000e73pd\u00f9\u0010ne\u00d5\u000b\u0012\u008a\u007f\u00a3",
+   "'O\u0012\u00a0\u00e1\\\u00cd\u00f7\u000f\u001dk`\u008f5\u00ae6*\u00c1\u00b6o\u00f5/\u00f4\u00c7\u00b7$\u0092\u00a1\u0097\u0090-\u00b4",
+   "\rE\u00a7:\u00c2\u00e8\u00a6\u00ad\u0083O\u0081B\u00d0\u00df\u00e84=\u00d6\f\u00f1\u008d\u0084}I\\\u00f6f\u00d3W\u009dJ\u00af",
+   "\u00fb\u00da\u0014O\u008a\u00c5\u00ee\u001e\u0084\u00f70\u00d3D\u00e6\u00fc\u0004\u00bf\u00f5\u00eaE\u00e5\u00e4<A\u000f\u0090\u00b7\u000bu\u008d\u001f\u0082",
+   "\u0080b\u00c7\u00f3Nf5\u001d.m,\u00cd\u00ad-\u008e\u0001)!\u0011H\u0094\u00b9\u00c2\u00e0\u00a0\u0087\u0089\u009a\u00e7\u00a8\u00a9\u0006",
+   "\u00a6m\u0094{\u00e2\u00b8x\u00de\u00f4\u00c6\u00a4\u00e5\u0093z\u0006\u00a8\u009c1\u00b1\u00d5`\u00f2\u00b4\u0007\u0082\bW~\u00b5f\u009a=",
+   "uN\u00f4C\u00dcI\u00e4(\u007f8\u0092\\\u001a\u00ea\u00e8\u0091\u00fd\u00b3\u00e6\u00a9\u001a8:c3R\u0094\u00c9?b\u00ef\b",
+   "1\u00f9B_\u00d5I\u00a2\u00a9\fb+0\u0080oC\u0014\u00a5\u00c5q\u00a4\u0005+\u00a0.N\u00b8\u00b7\u00fcdE\u00fd\u00b4",
+   "\u00c7\u008f\u00b7q=\u00b8aN\u009eieG\u00de\u00d9\u00e9\"\u00c5B\u0096\u00fb\u0005yO\u00ab?\u00b3rx\u00cd,\u0010J",
+   "saf\u00f9\u0015\u00ea\u00dc2y\u00fd\u00803\u00b91S[\u00cccI\u008e\u00ce}\u00a0Lg\u00c0\u009d\u000e\u00c1\u00c9\u0092\u0010",
+   "\u00bcTO\u0016\u00f1uW:\u00f0\u009aa\t\u0017\u00e9\u000e\u008aA;\u00ad\u00ed..\u00f39\u00c3\u00c2\u0004i\u0088i\u00b5\u00c7",
+   "\u00d05\u00cd\u0084\u00da&\u0083<\u00a7\t\u00c8\u0001w'\u00ffF\u0095+\u001f\u00actH<:v5\u00f5\u0000\u0098?\u00be\u0001",
+   "\u009bG\u0014\u00ea\b#\u0085\u00e8Yo\u00b3\u00b6l\u00d9\u0003\u00b5\u00fe2\u001e\u001e$\u009f?\u0094\u00899\u00b5\u00c8}\u007f\u0015R",
+   "?\u00f1F\u00eb\u000e\u001f\u00f0\u00bd+\u00b6\u00c5\u00e3<\u00150c\u00e5\u008aw\u0090&c_\u00d3#.\u0011\u00a9\u001f'\u00b5:",
+   "\u0007\u0089~\u00fb\u00ae\"\u0014\u008f\u00f8\u0016\u00dc\u009fC\u0080;\u0082\u00be\u0019\u00e1\u0017Y\u00be\u00e9\u00a3\u00ac\u0010\u00ae\u00fb\u00c1\u001c\u00b3E",
+   "R\njy\u00e1)\u00ebx\u0000{\u0096\u00b4\u001c\u00a8*]\u0018o\u00a1\u0016\u0012\u0016\u00be\u0000C\u00c9\u00b7Kb\u00b0aI",
+   "\u00f4UJ4y\u008d\u00d3\u0099\u00effq3\u00d3\u001e\u00cb\u0090\u008d\u00da\u00e3q\u00d3\u00e5\u00ef\u00c0'\u0097GLl\u0085\u00bf\u0004",
+   "\u008d+\u0013\u0085[r\u00c5\u00e7\u00e0LM\u00bb\u00bf\u00ce\u00de\u000fP\u009a\u00c1\u0098\u001b}Nc\u000f\u0083\u008a3\u00e6\u001b\u008a<",
+   "\u00d7\u00bd\u00cb\u00e0\u00ec\u00d2\u00c8Ih\u00a9\u00f0~\f\u00f4\u001a\u00fa\u00e6}i\u00dd+\u00f8\u00f87m\u00fe\u00d0\u001c\u00eb\u00e4)X",
+   "\u00d2i$\u00f8\u0019q\u00b5\u000eu\u00ed(\u00e91&Du[DYx\u00f7S\u00d2J\u00ce\u0096+s\u00b7\\\u00a2C",
+   "Wc\u009d\u001d[\u00aa\u00fc\bJ\u0091\u00e9;'#1\\R\u00a8}\u00df\u00c1\u0017d\u00e8W\u00cb]6ga\u00cbp",
+   "\u00847\u00fb3\u00f7\u00c8_\u00ab\u001c\u00ca\u0006\\-@\u00c6V\u008a\u00d1\u001f<\u001a\u00a0\u00cf\u00bb\u00a3\u00af\b\u00d5\u00b5\u00a7\u00e6\u0002",
+   "I)\u001e\u00f4}c_\u00bc)9\u0086\u008fJ\u00dfT\u00ddu\u0005k\u00a6\u0088\u00bc\u001f\u00da\u0019FFz4\u00ddG\u0086",
+   "u\u00b8^\u00e7\u00edhu\u008d\u0001\u0004\u00c4\u0084j\u00ad\u00a97h\u000bTa\u000f\u0090\u00f7\u00e0}a\u00c9\u0088\u00f8a\u00d6\u00ff",
+   "\u0094\u0083p\u001c\u00fc\u00dd\t\u00fa\u0012\u0002W!\u0087\u00c0\u001f\n\u00e3\u0004\u00f7\u00eaYV\u007f\u0002\u00c1R\u0087l\u00a1\u00f5TS",
+   "\u0007-\u00de\u001aP\u00abWX\u00f8\u0094\u00fdG\u00cb\u00d1rgNS\u008f\u00a0\b\u0087HI90=\u0011\u0086\u000e\u008d\t",
+   "\u0018\u0000\"|:\u00f0\u00ad\r0?Y\u007f\u0097)cV\\\u001e\u00d6\u00c2\u00e7<\u0096\u00d5Q\u00d3I\u00f9{+-!",
+   "\u00c4\u0011/\u00ee\u00e2\u00b5\u009b<\u0085\u00e5\u00f3\u00ba\u008f\f\u0004\u00af\u0003\u009f\u0084\b\u0098o\u00f3\u00ef\u008f7\u00b0\r\u00f5M\u009f\u00ef",
+   "\u00c2g\u0087m\u0097\u0014q(p\u00a1\u00c2\u00a672\u00c1\u00e3\u00ef\u00f8\u00b9l\u0086\u008aH\u00a4\u0090\u009fz\u00c5\u00e5\u00d7\u00db?"
+  ],
+  "signed_pre_key": {
+   "priv": "6\u0000\u00d6\u00edx\u00becS{\u000b\u0081\u00c6\u0017)\u00c5\u009e\"\u00fe\u0082q\u00b9\u00d83\u00dfp\u0087L\u0099E\u0016\u00d9y",
+   "sig": "\u00c1{\u00c5\u00e3\u00b4\u00b1\u0016\u008e\u0019\u0092\u000b>\u00f8\u00e0K\u008eO\u00c9]l8\u00d4\u008c\u00c32\u0095\u0004\u00a4+\u00a3\u00aa\u001e5`u\u00ed\u00c0\u00e1\u00e0\u00b3ga\u0091\u0081\u00f63\u00ed|\u0092V%\u00d3\u00d2\u0014\u00bfC$\u00fe\u00ff\u00c2f{\u00ec\u000b",
+   "timestamp": 1796540309,
+   "version": "1.0.0"
+  },
+  "version": "1.0.0"
+ }
+}

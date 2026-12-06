@@ -1,0 +1,27 @@
+{
+  "msgs": [
+    {
+      "kex": false,
+      "key": "ChDIPbAAlwWfU5GBmLiGR2avEmgIABADGiAn6o5wSiI6tBfJ1md+KSaTW4uGvONo8wud6VolhISFbCJAMXJEKl6Rspu/UJX7ZZq/jLU4EVe6tplIULII1XkMtTGBl2w++tkvY1ugAqQFmHxJVDAmQ/tQ1A5YfEWin4C69g==",
+      "payload": "O+NtdFJeIX0HVmk7iMs7sYQ4frlzV1a6pvHpQxdpwMY=",
+      "pt": "delta: voz, now normal"
+    },
+    {
+      "kex": false,
+      "key": "ChAO+amxU+pI/KQNxl74nSKsEmgIARADGiAn6o5wSiI6tBfJ1md+KSaTW4uGvONo8wud6VolhISFbCJAHkt1oBvrbcokhmUElM0HZ0BoJRmDp/TtwEOUFBTg32/TzANVy7NZO/jk8DkMiRH6gLMATjPEmK/urj4qEayc7w==",
+      "payload": "u/LkkNSAbbpEoC7lgI7KTw==",
+      "pt": "epsilon"
+    },
+    {
+      "kex": false,
+      "key": "ChDF1ZEQ++RKKBxU6U2TJpL6EmgIAhADGiAn6o5wSiI6tBfJ1md+KSaTW4uGvONo8wud6VolhISFbCJAlIFJdoQR8aXZrD3f4DGhU3Z6Zyk0zMK4EZeDJ0WbUG9Vd3iO9+MQ5LsY+6+wE27x2s9BInLVhqiFnYWSJWLG3g==",
+      "payload": "kaObNHa1BKvlvQ3VYTQTwg==",
+      "pt": "zeta"
+    }
+  ],
+  "order": [
+    2,
+    0,
+    1
+  ]
+}

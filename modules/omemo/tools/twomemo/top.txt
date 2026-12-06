@@ -1,0 +1,5 @@
+twomemo==2.1.0
+omemo==2.1.0
+doubleratchet==1.3.0
+x3dh==1.3.0
+xeddsa==1.2.0

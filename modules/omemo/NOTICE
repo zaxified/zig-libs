@@ -1,0 +1,11 @@
+omemo — provenance note
+
+Record only, no licence condition. This module is original Zig code. The OMEMO 2 behaviour was
+read from the XEP and from python-omemo / python-twomemo 2.1.0, python-x3dh 1.3.0 and
+python-doubleratchet 1.3.0 (Syndace, all MIT) for behaviour; no source was copied or ported.
+python-twomemo is run as a differential oracle from `tools/twomemo/` (pip wheels, git-ignored
+`dist/`, never committed). The JSON fixtures under `src/testdata/twomemo/` are the output of
+running it (and this module) on throwaway keys.
+
+**Copyleft:** NONE-SHIPPED — nothing in this module is copyleft; no GPL/LGPL/AGPL source was
+consulted or shipped.
