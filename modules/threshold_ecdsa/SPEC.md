@@ -420,7 +420,7 @@ When upstream changes the protocol, the pin moves and this file follows.
   Paillier/Pedersen regeneration. The crate and the spec agree, step by step: the draws,
   the commitment, echo, decommitment, masks, Schnorr PoK, the output formulas and the order
   of the checks. No FINDING.
-- **What it does.** All `n` parties of a `threshold_ecdsa.cggmp24` key take part, each with
+- **What it does.** All `n` parties of a `threshold_ecdsa` key take part, each with
   its keygen index. Each party adds a fresh zero-constant polynomial `φ_i` (degree `t − 1`,
   `φ_i(0) = 0`), and sends `φ_i(I(j))` to party j masked with a Diffie–Hellman-derived ρ.
   It proves knowledge of every non-constant coefficient with a Schnorr PoK. Each party

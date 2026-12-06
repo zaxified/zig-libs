@@ -206,7 +206,7 @@ const Run = struct {
 
     fn init(alloc: std.mem.Allocator, what: []const u8, eid: []const u8) !Run {
         var r: Run = .{ .aw = .init(alloc) };
-        try r.aw.writer.print("{{\"generator\":\"modules/threshold_ecdsa src/cggmp24/zig_run_test.zig\",\"what\":\"{s}\",\"execution_id\":\"{s}\",\"transcript\":[", .{ what, eid });
+        try r.aw.writer.print("{{\"generator\":\"modules/threshold_ecdsa src/zig_run_test.zig\",\"what\":\"{s}\",\"execution_id\":\"{s}\",\"transcript\":[", .{ what, eid });
         return r;
     }
 
