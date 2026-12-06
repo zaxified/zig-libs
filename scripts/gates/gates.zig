@@ -3686,7 +3686,7 @@ fn copyleftSelfDeclaration(src: []const u8) ?[]const u8 {
 /// whatever you could not read" is the reflex that put a hole in
 /// `check-changelog` (see its note on why claim 1 demands the file), and a gate
 /// about licences is the last place to repeat it.
-fn scanShippedForCopyleft(b: *Build, io: std.Io, dir_path: []const u8, depth: u8, failed: *bool) void {
+fn scanShippedForCopyleft(b: *Build, io: std.Io, dir_path: []const u8, skip: []const []const u8, depth: u8, failed: *bool) void {
     if (depth > 8) return;
     var dir = b.build_root.handle.openDir(io, dir_path, .{ .iterate = true }) catch |e| {
         std.log.err("check-copyleft cannot open {s}: {s}", .{ dir_path, @errorName(e) });
@@ -3695,6 +3695,30 @@ fn scanShippedForCopyleft(b: *Build, io: std.Io, dir_path: []const u8, depth: u8
     };
     defer dir.close(io);
 
+    // A differential oracle (a Cargo.toml dir under `tools/`) lists its own local output in
+    // its .gitignore: regenerated fixtures and transcripts (threshold_ecdsa's cggmp24 oracle
+    // writes 6-9 MB aux-info JSON there, past the read limit, 2026-12-06). Gitignored = never
+    // shipped, so the anchored literal entries (`/fixtures/shapes/`, `/fixtures/full/x.json`)
+    // are skipped like `target/` and `vendor/` below. Globs are not interpreted: an entry
+    // with one is simply scanned.
+    var local_skip = skip;
+    if (dir.access(io, "Cargo.toml", .{})) |_| {
+        if (b.build_root.handle.readFileAlloc(io, b.fmt("{s}/.gitignore", .{dir_path}), b.allocator, .limited(64 * 1024))) |gi| {
+            var list: std.ArrayList([]const u8) = .empty;
+            list.appendSlice(b.allocator, skip) catch @panic("OOM");
+            var lines = std.mem.splitScalar(u8, gi, '\n');
+            while (lines.next()) |raw| {
+                const line = std.mem.trim(u8, raw, " \t\r");
+                if (line.len < 2 or line[0] != '/') continue;
+                if (std.mem.indexOfAny(u8, line, "*?[!") != null) continue;
+                const rel = std.mem.trimEnd(u8, line[1..], "/");
+                if (rel.len == 0) continue;
+                list.append(b.allocator, b.fmt("{s}/{s}", .{ dir_path, rel })) catch @panic("OOM");
+            }
+            local_skip = list.items;
+        } else |_| {}
+    } else |_| {}
+
     var it = dir.iterate();
     while (it.next(io) catch |e| {
         std.log.err("check-copyleft cannot read {s}: {s}", .{ dir_path, @errorName(e) });
@@ -3702,6 +3726,7 @@ fn scanShippedForCopyleft(b: *Build, io: std.Io, dir_path: []const u8, depth: u8
         return;
     }) |entry| {
         const path = b.fmt("{s}/{s}", .{ dir_path, entry.name });
+        if (containsName(local_skip, path)) continue;
         switch (entry.kind) {
             .directory => {
                 if (containsName(&.{ "zig-out", ".zig-cache", "zig-pkg" }, entry.name)) continue;
@@ -3713,7 +3738,7 @@ fn scanShippedForCopyleft(b: *Build, io: std.Io, dir_path: []const u8, depth: u8
                 // (olm's vodozemac tree carries r-efi's LGPL-option AUTHORS file, 2026-12-06).
                 if (std.mem.eql(u8, entry.name, "target") or std.mem.eql(u8, entry.name, "vendor"))
                     if (dir.access(io, "Cargo.toml", .{})) |_| continue else |_| {};
-                scanShippedForCopyleft(b, io, path, depth + 1, failed);
+                scanShippedForCopyleft(b, io, path, local_skip, depth + 1, failed);
             },
             .file => {
                 if (std.mem.endsWith(u8, entry.name, ".md")) continue;
@@ -3885,7 +3910,7 @@ fn checkCopyleft(step: *Step, options: MakeOptions) anyerror!void {
 
     for (module_list) |m| {
         if (!inList(m.name, selected_modules)) continue;
-        scanShippedForCopyleft(b, io, b.fmt("modules/{s}", .{m.name}), 0, &failed);
+        scanShippedForCopyleft(b, io, b.fmt("modules/{s}", .{m.name}), &.{}, 0, &failed);
 
         const notice_path = b.fmt("modules/{s}/NOTICE", .{m.name});
         const notice = b.build_root.handle.readFileAlloc(io, notice_path, b.allocator, .limited(4 * 1024 * 1024)) catch continue;
