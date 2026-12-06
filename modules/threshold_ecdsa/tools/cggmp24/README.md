@@ -197,6 +197,64 @@ fails with probability ≥ 1 − 2⁻¹²⁸.
   The replicas are therefore confirmed byte-exact. `hat_psi` is not re-checked: it needs the
   Lagrange-weighted public share.
 
+## P3: the protocols, verified in both directions
+
+### Crate → Zig (`src/cggmp24/protocol_test.zig`, `src/cggmp24/testdata/protocols.json`)
+
+`emit_zig_vectors.py` also writes `src/cggmp24/testdata/protocols.json` (716 KB): the 12
+primes, the aux-info summary, one party's view of the aux-info run, the full keygen,
+presign and sign runs, with integers as signed base64 to keep it small. It needs the
+gitignored `fixtures/full/aux_info.json` (regenerate it with the `fixtures` command above).
+
+**Aux-info coverage choice.** The whole aux-info transcript is 2.2 MB, so the committed file
+holds **party 1's view** only: the Round 1 commitments and echoes of all three parties,
+every Round 2 decommitment (N, N̂, s, t, ρ, u and the Πprm proofs of parties 0 and 2), the
+two Round 3 messages *to* party 1 (Πmod + Πfac of parties 0 and 2), party 1's own state and
+output, and the four other Πfac proofs (to parties 0 and 2) for a direct Πfac check
+(588 KB of the 716 KB). Not in the committed tests: party 1's own Πprm and Πmod (and so
+party 1 as the sender of Round 2/3); they are in `fixtures/full/aux_info.json`, checked by
+this harness's replicas, and the reverse mode below checks Zig-produced ones.
+
+A Zig party is set to the crate party's state (aux: its decommitment and primes; keygen:
+its σ, nonce and polynomial; signing: k_i, γ_i, β, β̂ recovered by decrypting its own
+ciphertexts) and receives the crate's messages. It must accept every message and proof and
+reproduce the crate's outputs byte for byte: the echo hashes, ρ and the `AuxInfo`, rid, the
+public shares and the key share, δ_i, S_i, Δ_i, the presignature public data, μ, the partial
+signatures and both signatures. Tampered σ, decommitments, Schnorr proofs, echoes, ψ̂ and
+partial signatures are rejected with the right party blamed.
+
+### Zig → crate (`src/cggmp24/zig_run_test.zig` + `cggmp24-oracle reverse`)
+
+The Zig test runs aux info (n = 3, with the primes of `primes.json`), keygen (t = 2),
+presigning with signers [0, 2] (+ partial signatures + `combine`) and full signing with
+signers [1, 2] with Zig parties only, and serialises every message and output in the
+crate's serde format (the shape of `fixtures/full/*.json`). With `CGGMP24_ZIG_TRANSCRIPT`
+set to an existing directory it writes `zig_aux_info.json`, `zig_keygen.json`,
+`zig_presign.json`, `zig_sign.json` there (≈ 2.1 MB, aux info 1.9 MB of it; never committed):
+
+```sh
+# from the repository root; any existing directory works (big files: keep them out of /tmp)
+mkdir -p .zig-cache/cggmp24-zig-run
+CGGMP24_ZIG_TRANSCRIPT=$PWD/.zig-cache/cggmp24-zig-run \
+  hw run --slots 1 --name p3-zig-run -- scripts/modtest threshold_ecdsa -Dtest-filter=zig-only --fresh
+# from modules/threshold_ecdsa/tools/cggmp24
+hw run --slots 1 --name p3-reverse --timeout 3600 -- ./target/release/cggmp24-oracle reverse ../../../../.zig-cache/cggmp24-zig-run
+```
+
+`reverse` deserialises **every** Zig message into the crate's own message enums
+(`key_refresh::msg::Msg<SecurityLevel128>`, `keygen::msg::threshold::Msg`,
+`signing::msg::Msg`) — the wire format — and checks with the crate's verifiers and
+replica shared states:
+
+| Run | Checks |
+|---|---|
+| aux info | echo hash (`hash_iter` of replica `Echo`) in every ReliabilityCheck; HashCom ×3 (replica, over the crate's `MsgRound2`); Πprm ×3 (replica challenge) + a tampered copy rejected; Πmod ×6, Πfac ×6 (crate verifiers, recipient's ring-Pedersen parameters); the outputs deserialise as `AuxInfo` (validated) and match the decommitments, p·q = N_i |
+| keygen | echo hash; HashCom ×3; deg F = t − 1; Feldman σ_ij·G = F_j(i + 1) ×6; Πsch ×3 (replica challenge); the outputs deserialise as `IncompleteKeyShare` (validated) with the transcript's public key and shares; `KeyShare::from_parts` accepts (Zig share, Zig aux info) for all three parties |
+| presign, sign | echo hash; Πenc-elg ×4, Πelog ψ̃ ×2, Πaff-g ψ ×2, **Πaff-g ψ̂ ×2** (X_j = λ_j·X_{S_j}), Πelog ψ′ ×2; δ·G = Σ Δ_j; the Zig `PresignaturePublicData` has Γ = Σ Γ_j, and `PartialSignature::combine` of the Zig partial signatures (presign) or the Round 4 messages (sign) with it equals the Zig signature; `Signature::verify` and k256 `verify_prehash` accept it |
+| crate signing | the crate runs full signing (signers [1, 2]) with the key shares built from the Zig keygen and aux-info outputs; its signature verifies (crate + k256) |
+
+It writes `reverse_report.json` into the same directory and exits non-zero on any failure.
+
 ## What the spec leaves abstract and how the crate instantiates it
 
 Paths are relative to `vendor/`. `H` is SHA-256 everywhere for suite::Secp256k1
@@ -422,8 +480,9 @@ SecurityLevel192 (used for secp384r1) exists but is not exercised here.
   and signing gains an additive shift. This is open for P5.
 * **Non-threshold (n-out-of-n) keygen** (`cggmp24-keygen/src/non_threshold.rs`) and the
   trusted-dealer / `spof` paths. Not needed for t = 2 of 3.
-* **ψ̂ (`hat_psi`) re-verification from transcripts.** The crate itself verified it during the
-  run.
+* **ψ̂ (`hat_psi`) re-verification from the crate's transcripts.** The crate itself verified
+  it during the run, and the Zig signer verifies it in the direction-1 tests; the `reverse`
+  mode re-verifies the Zig-produced ψ̂ with the crate's verifier.
 
 ## Fixture hashes (two runs, identical)
 

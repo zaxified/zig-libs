@@ -657,6 +657,47 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
   The aux-info transcript (Πprm ×3, Πmod ×6, Πfac ×6) is in the uncommitted
   `fixtures/full/aux_info.json` (2.2 MB), so the committed tests cover one proof of each
   of those kinds, not the transcript.
+- **Protocols (P3)** (`protocol.zig`, `aux_info.zig`, `keygen.zig`, `signing.zig`):
+  caller-driven state machines. One party object per run, one function per round that takes
+  the round's received messages (a slice indexed by party, or by signer position in signing;
+  the own slot is ignored) and writes the messages to send; no I/O, no threads; allocation
+  through the caller's allocator, proof-heavy messages on the heap. A failed check returns
+  an error and leaves `blame` (`u64`, bit j = party j; `max_parties` = 64) naming every
+  failing party, as the crate's `collect_blame` does.
+  - *Aux info* (`cggmp24/src/key_refresh/aux_only.rs`): HashCom commitment, echo round,
+    decommitment (N, N̂, s, t, Πprm, ρ_i, u_i), then HashCom / moduli / Πprm checks, ρ = ⊕ρ_j,
+    Πmod once and Πfac per peer under the peer's N̂; `finish` verifies the received Πmod and
+    Πfac and returns `AuxInfo` (own p, q; every N_j and (N̂_j, s_j, t_j)). The four primes are
+    inputs (`Primes`, the crate's `PregeneratedPrimes`); prime generation is not in this layer.
+  - *Threshold keygen* (`cggmp24-keygen/src/threshold.rs`, no hd-wallet): HashCom of
+    (rid_i, F_i, A_i, u_i), echo, decommitment + σ_ij unicast, Feldman checks, Πsch with the
+    committed nonce; `CoreKeyShare` with share points x = 1..n and `min_signers` = t.
+  - *Signing* (`cggmp24/src/signing.rs`): t-out-of-n → t-out-of-t with Lagrange weights over
+    I = S + 1; round 1 (K, G, Y, A1/A2, B1/B2, Πenc-elg ψ⁰/ψ¹ per peer), echo, round 2 (Γ_i,
+    D/F/D̂/F̂, Πelog ψ̃, Πaff-g ψ/ψ̂ per peer), round 3 (δ_i, S_i, Δ_i, Πelog ψ′), the
+    presignature (δ·G = Σ Δ_j and the S check), then either `issuePartialSignature` +
+    `combine` (presigning; the crate's rerandomisation μ = H(Γ, m)) or round 4 + `finishSign`
+    (full signing). `verify` / `normalizeS` are standalone, as in the crate.
+  - *Reliable broadcast* is always enforced (the crate's default); its opt-out is not
+    implemented. Paillier decryption is `L(c^φ mod N²)·φ⁻¹ mod N` with the exact division by
+    N done as a multiplication by N⁻¹ mod 2^8192, centred like fast-paillier's `decrypt`.
+  - *Prover randomness only:* round 2's Paillier nonces are drawn with `sampleUnit` (a unit of
+    Z*_N) where the crate draws `random_below(N)` and then fails with a `Bug` on a non-unit
+    (probability ≈ 2^−1535). Messages, checks and outputs are unaffected.
+  - *Not here:* key refresh (0.7.0 has aux-info generation only), identifiable abort (not in
+    the crate), hd-wallet derivation in keygen/signing, n-out-of-n keygen, trusted dealer.
+  - **Verified in both directions.** Crate → Zig (`protocol_test.zig`, committed
+    `testdata/protocols.json`, 716 KB): a Zig party set to a crate party's state accepts the
+    crate's messages and reproduces its outputs byte for byte — keygen from every party's
+    view, aux info from party 1's view (party 1's own Πprm/Πmod stay in the uncommitted
+    fixture), presign and sign from both signers' views; tampered inputs are rejected with
+    the right blame. Zig → crate (`zig_run_test.zig` + the oracle's `reverse` mode): an
+    all-Zig run of the four protocols is serialised in the crate's serde format; every
+    message deserialises into the crate's types and passes its verifiers and replica checks
+    (HashCom, echo, Feldman, all proofs including ψ̂), the Zig outputs deserialise as
+    validated `AuxInfo` / `IncompleteKeyShare`, `KeyShare::from_parts` accepts them, the
+    crate's `combine` reproduces the Zig signature, and the crate signs with the Zig key
+    shares. Commands and the check table: `tools/cggmp24/README.md` § P3.
 
 ## Design notes by feature
 
@@ -704,7 +745,7 @@ Behaviour of the pieces added on top of the GG18/GG20 core, grouped by area. Eac
 - **Range proofs** (`zkproofs.zig`, with `mta.zig`'s `*Checked` functions): the GG18 Appendix A proofs (A.1/A.2/A.3) and the fail-closed checked-MtA wiring that upgrade the semi-honest MtA to malicious security; `PdlProof` for GG20 Phase 5.
 - **Aux proofs** (`aux_proofs.zig`, `fac_proof.zig`, `aux_info.zig`): Πprm/Πmod/Πfac and the announcement verification of the dealer-free aux half.
 - **Signing** (`presign.zig`, driven in-process by `signing.zig`; `ecproofs.zig` for the curve-only proofs): GG20 signing, one state machine per signer, Phases 1–7 with every check of the paper and identifiable abort for every GG20 fault type.
-- **cggmp24 instantiation** (`cggmp24.zig`, `src/cggmp24/`): the encoding, challenge PRG, sampling and ZK proofs of the Dfns crate `cggmp24` 0.7.0, byte-exact against its oracle (see "cggmp24 layer"). Not yet wired into keygen/aux/signing (campaign phase P3).
+- **cggmp24 instantiation** (`cggmp24.zig`, `src/cggmp24/`): the encoding, challenge PRG, sampling and ZK proofs of the Dfns crate `cggmp24` 0.7.0, byte-exact against its oracle, and its aux-info, threshold keygen, presigning and signing protocols, verified against the crate in both directions (see "cggmp24 layer").
 
 ## Auditor brief — what actually needs a human cryptographer
 

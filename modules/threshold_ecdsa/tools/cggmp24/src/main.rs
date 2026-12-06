@@ -1465,13 +1465,396 @@ fn k256_verify(pk: &NonZero<Point<E>>, sig: &cggmp24::Signature<S>) -> Value {
             "k256_verify_prehash_sha256": true })
 }
 
+// ---------------------------------------------------------------------------------------------
+// reverse: Zig-produced runs (src/cggmp24/zig_run_test.zig, CGGMP24_ZIG_TRANSCRIPT=<dir>)
+// checked with the crate
+
+#[derive(udigest::Digestable)]
+#[udigest(tag = "dfns.cggmp24.aux_gen.hash_commitment")]
+#[udigest(bound = "")]
+struct AuxHashCom<'a> {
+    sid: ExecutionId<'a>,
+    prover: u16,
+    decommitment: &'a cggmp24::key_refresh::msg::MsgRound2<L>,
+}
+
+#[derive(udigest::Digestable)]
+#[udigest(tag = "dfns.cggmp24.aux_gen.echo_round")]
+#[udigest(bound = "")]
+struct AuxEcho<'a> {
+    sid: ExecutionId<'a>,
+    commitment: &'a cggmp24::key_refresh::msg::MsgRound1<L>,
+}
+
+#[derive(udigest::Digestable)]
+#[udigest(tag = "dfns.cggmp24.keygen.threshold.hash_commitment")]
+#[udigest(bound = "")]
+struct KgHashCom<'a> {
+    sid: ExecutionId<'a>,
+    party_index: u16,
+    decommitment: &'a cggmp24_keygen::msg::threshold::MsgRound2Broad<S>,
+}
+
+#[derive(udigest::Digestable)]
+#[udigest(tag = "dfns.cggmp24.keygen.threshold.echo_round")]
+#[udigest(bound = "")]
+struct KgEcho<'a> {
+    sid: ExecutionId<'a>,
+    commitment: &'a cggmp24_keygen::msg::threshold::MsgRound1<S>,
+}
+
+#[derive(udigest::Digestable)]
+#[udigest(tag = "dfns.cggmp24.signing.echo_round")]
+#[udigest(bound = "")]
+struct SignEcho<'a> {
+    sid: ExecutionId<'a>,
+    ciphertexts: &'a cggmp24::signing::msg::MsgRound1a<S>,
+}
+
+/// Deserialises a Zig-written value into the crate's own type (serde = the wire format).
+fn de<T: serde::de::DeserializeOwned>(v: &Value, what: &str) -> T {
+    serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("{what}: the crate refuses the Zig-written value: {e}"))
+}
+
+fn read_run(dir: &Path, name: &str) -> (Value, ExecutionId<'static>, Vec<Recorded>) {
+    let path = dir.join(name);
+    let v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).expect("json");
+    let eid_bytes: &'static [u8] = Box::leak(v["execution_id"].as_str().expect("execution_id").as_bytes().to_vec().into_boxed_slice());
+    let log = v["transcript"]
+        .as_array()
+        .expect("transcript")
+        .iter()
+        .map(|r| Recorded {
+            seq: r["seq"].as_u64().unwrap() as usize,
+            sender: r["from"].as_u64().unwrap() as u16,
+            to: r["to"].as_u64().map(|x| x as u16),
+            msg: r["msg"].clone(),
+        })
+        .collect();
+    (v, ExecutionId::new(eid_bytes), log)
+}
+
+fn variant(r: &Recorded) -> &str {
+    r.msg.as_object().and_then(|o| o.keys().next()).map(String::as_str).unwrap_or("")
+}
+
+#[allow(non_snake_case)]
+fn reverse_aux(dir: &Path) -> (Vec<AuxInfo<L>>, Value) {
+    use cggmp24::key_refresh::msg::Msg;
+    let (v, eid, log) = read_run(dir, "zig_aux_info.json");
+    let n = usize::from(N_PARTIES);
+    let mut r1 = vec![None; n];
+    let mut r2 = vec![None; n];
+    let mut r2_json = vec![Value::Null; n];
+    let mut echoes = vec![None; n];
+    for r in &log {
+        let j = usize::from(r.sender);
+        match de::<Msg<L>>(&r.msg, "aux info message") {
+            Msg::Round1(m) => r1[j] = Some(m),
+            Msg::Round2(m) => {
+                r2[j] = Some(m);
+                r2_json[j] = r.msg["Round2"].clone();
+            }
+            Msg::Round3(_) => {}
+            Msg::ReliabilityCheck(h) => echoes[j] = Some(h),
+        }
+    }
+    let r1: Vec<_> = r1.into_iter().map(|x| x.expect("Round1 of every party")).collect();
+    let r2: Vec<_> = r2.into_iter().map(|x| x.expect("Round2 of every party")).collect();
+    // reliable broadcast (aux_only.rs:251-286)
+    let echo = udigest::hash_iter::<Sha256>(r1.iter().map(|commitment| AuxEcho { sid: eid, commitment }));
+    for e in &echoes {
+        assert_eq!(e.as_ref().expect("echo of every party").0, echo, "echo hash");
+    }
+    // hash commitments (aux_only.rs:309-321)
+    for j in 0..n {
+        let c = udigest::hash::<Sha256>(&AuxHashCom { sid: eid, prover: j as u16, decommitment: &r2[j] });
+        assert_eq!(c, r1[j].commitment, "aux HashCom of party {j}");
+    }
+    // Πprm (replica challenge, as in cmd_fixtures) and a tampered copy
+    for (j, m) in r2_json.iter().enumerate() {
+        let comm: Vec<Integer> = m["params_proof"]["commitment"].as_array().unwrap().iter().map(int_field).collect();
+        let zs: Vec<Integer> = m["params_proof"]["zs"].as_array().unwrap().iter().map(int_field).collect();
+        prm_check(eid, j as u16, &r2[j].hat_N, &r2[j].s, &r2[j].t, &comm, &zs).expect("Πprm of a Zig party");
+        let mut zt = zs.clone();
+        zt[0] = tamper(&zt[0]);
+        assert!(prm_check(eid, j as u16, &r2[j].hat_N, &r2[j].s, &r2[j].t, &comm, &zt).is_err());
+    }
+    let mut rho = vec![0u8; <L as KeygenSecurityLevel>::KAPPA_BYTES];
+    for m in &r2_json {
+        let b = hex::decode(m["rho_bytes"].as_str().unwrap()).unwrap();
+        rho.iter_mut().zip(&b).for_each(|(a, b)| *a ^= b);
+    }
+    // outputs: AuxInfo deserialisation validates (key-share Valid<DirtyAuxInfo>)
+    let aux: Vec<AuxInfo<L>> = v["outputs"].as_array().unwrap().iter().map(|o| de(o, "AuxInfo output")).collect();
+    for (i, a) in aux.iter().enumerate() {
+        assert_eq!(a.p.clone() * a.q.clone(), a.N[i], "p·q = N_i");
+        for j in 0..n {
+            assert_eq!(a.N[j], r2[j].N);
+            let pp = &a.pedersen_params[j];
+            assert!(pp.hat_N == r2[j].hat_N && pp.s == r2[j].s && pp.t == r2[j].t);
+        }
+    }
+    // Πmod, Πfac under the recipient's ring-Pedersen parameters
+    let mut mod_fac = 0;
+    for r in log.iter().filter(|r| variant(r) == "Round3") {
+        let m = &r.msg["Round3"];
+        let (j, to) = (r.sender, r.to.expect("Round3 is p2p"));
+        let mod_proof: pi_mod::NiProof = de(&m["mod_proof"], "Πmod");
+        let fac_proof: pi_fac::NiProof = de(&m["fac_proof"], "Πfac");
+        let n_j = r2[usize::from(j)].N.clone();
+        pi_mod::non_interactive::verify::<Sha256>(&pi_mod::SecurityParams { m: L::M }, &AuxProofMod { sid: eid, rho: &rho, prover: j }, pi_mod::Data { n: &n_j }, &mod_proof)
+            .expect("Πmod of a Zig party");
+        let verifier_aux: paillier_zk::paillier_encryption_in_range::Aux = (&aux[0].pedersen_params[usize::from(to)]).into();
+        let root = n_j.sqrt_ref().unwrap();
+        pi_fac::non_interactive::verify::<Sha256>(&AuxProofFac { sid: eid, rho: &rho, prover: j }, &verifier_aux, pi_fac::Data { n: &n_j, n_root: &root },
+            &pi_fac::SecurityParams { l: L::ELL, epsilon: L::EPSILON }, &fac_proof)
+            .expect("Πfac of a Zig party");
+        mod_fac += 1;
+    }
+    assert_eq!(mod_fac, n * (n - 1));
+    let report = json!({
+        "messages_deserialized": log.len(),
+        "echo_hash": "hash_iter(Echo{sid, commitment}) equal in every ReliabilityCheck",
+        "hash_commitments": n,
+        "pi_prm": n, "pi_prm_tampered_rejected": n,
+        "pi_mod": mod_fac, "pi_fac": mod_fac,
+        "outputs": "AuxInfo<SecurityLevel128> deserialised + validated, N_j / (hat_N, s, t) equal to the decommitments, p·q = N_i",
+    });
+    (aux, report)
+}
+
+fn horner(coefs: &[Point<E>], x: &Scalar<E>) -> Point<E> {
+    coefs.iter().rev().fold(Point::<E>::zero(), |acc, c| acc * x + c)
+}
+
+#[allow(non_snake_case)]
+fn reverse_keygen(dir: &Path) -> (Vec<IncompleteKeyShare<E>>, Value) {
+    use cggmp24_keygen::msg::threshold::Msg;
+    let (v, eid, log) = read_run(dir, "zig_keygen.json");
+    let n = usize::from(N_PARTIES);
+    let mut r1 = vec![None; n];
+    let mut bro = vec![None; n];
+    let mut echoes = vec![None; n];
+    let mut unis = Vec::new();
+    let mut r3 = vec![None; n];
+    for r in &log {
+        let j = usize::from(r.sender);
+        match de::<Msg<S>>(&r.msg, "keygen message") {
+            Msg::Round1(m) => r1[j] = Some(m),
+            Msg::Round2Broad(m) => bro[j] = Some(m),
+            Msg::Round2Uni(m) => unis.push((j, usize::from(r.to.expect("p2p")), m)),
+            Msg::Round3(m) => r3[j] = Some(m),
+            Msg::ReliabilityCheck(h) => echoes[j] = Some(h),
+        }
+    }
+    let r1: Vec<_> = r1.into_iter().map(|x| x.expect("Round1")).collect();
+    let bro: Vec<_> = bro.into_iter().map(|x| x.expect("Round2Broad")).collect();
+    let r3: Vec<_> = r3.into_iter().map(|x| x.expect("Round3")).collect();
+    let echo = udigest::hash_iter::<Sha256>(r1.iter().map(|commitment| KgEcho { sid: eid, commitment }));
+    for e in &echoes {
+        assert_eq!(e.as_ref().expect("echo").0, echo, "keygen echo hash");
+    }
+    for j in 0..n {
+        let c = udigest::hash::<Sha256>(&KgHashCom { sid: eid, party_index: j as u16, decommitment: &bro[j] });
+        assert_eq!(c, r1[j].commitment, "keygen HashCom of party {j}");
+    }
+    // F_j (from the JSON: Polynomial serialises as its coefficient list), Feldman (threshold.rs:330-350)
+    let fs: Vec<Vec<Point<E>>> = log
+        .iter()
+        .filter(|r| variant(r) == "Round2Broad")
+        .map(|r| de(&r.msg["Round2Broad"]["F"], "F"))
+        .collect();
+    for f in &fs {
+        assert_eq!(f.len(), usize::from(THRESHOLD), "deg F = t − 1");
+    }
+    let x_of = |i: usize| Scalar::<E>::from(i as u64 + 1);
+    for (j, i, m) in &unis {
+        assert_eq!(Point::<E>::generator() * &m.sigma, horner(&fs[*j], &x_of(*i)), "Feldman σ_{j}{i}");
+    }
+    assert_eq!(unis.len(), n * (n - 1));
+    let pk = fs.iter().fold(Point::<E>::zero(), |acc, f| acc + f[0]);
+    let ys: Vec<Point<E>> = (0..n).map(|i| fs.iter().fold(Point::<E>::zero(), |acc, f| acc + horner(f, &x_of(i)))).collect();
+    // Πsch with the replica challenge
+    let mut rid = vec![0u8; <L as KeygenSecurityLevel>::KAPPA_BYTES];
+    for b in &bro {
+        rid.iter_mut().zip(b.rid.as_ref()).for_each(|(a, b)| *a ^= b);
+    }
+    for j in 0..n {
+        let y = NonZero::from_point(ys[j]).expect("public share ≠ 0");
+        let commit = bro[j].sch_commit.clone();
+        let e = Scalar::<E>::from_hash::<Sha256>(&SchnorrPok { sid: eid, prover: j as u16, rid: &rid, y, h: commit.0 });
+        r3[j].sch_proof.verify(&commit, &schnorr_pok::Challenge { nonce: e }, &y).expect("Πsch of a Zig party");
+    }
+    let shares: Vec<IncompleteKeyShare<E>> = v["outputs_secret_test_shares"].as_array().unwrap().iter().map(|o| de(o, "IncompleteKeyShare output")).collect();
+    for s in &shares {
+        assert_eq!(s.shared_public_key.into_inner(), pk, "shared public key = Σ F_j(0)");
+        for (a, b) in s.public_shares.iter().zip(&ys) {
+            assert_eq!(a.into_inner(), *b, "public shares = Σ_j F_j(i + 1)");
+        }
+    }
+    let report = json!({
+        "messages_deserialized": log.len(),
+        "echo_hash": "equal in every ReliabilityCheck",
+        "hash_commitments": n,
+        "feldman_shares": unis.len(),
+        "pi_sch": n,
+        "shared_public_key": hp(&pk),
+        "outputs": "IncompleteKeyShare<Secp256k1> deserialised + validated, public key and shares equal to the transcript's Σ F_j",
+    });
+    (shares, report)
+}
+
+#[allow(non_snake_case)]
+fn reverse_signing(dir: &Path, name: &str, signers: &[u16], aux: &AuxInfo<L>, pk: &NonZero<Point<E>>, public_shares: &[NonZero<Point<E>>]) -> Value {
+    use cggmp24::signing::msg::Msg;
+    let (v, eid, log) = read_run(dir, name);
+    let t = signers.len();
+    let mut r1a = vec![None; t];
+    let mut echoes = vec![None; t];
+    let mut deltas = vec![Scalar::<E>::zero(); t];
+    let mut big_deltas = vec![Point::<E>::zero(); t];
+    let mut gammas = vec![Point::<E>::zero(); t];
+    let mut sigmas = vec![None; t];
+    for r in &log {
+        let j = usize::from(r.sender);
+        match de::<Msg<S>>(&r.msg, "signing message") {
+            Msg::Round1a(m) => r1a[j] = Some(m),
+            Msg::Round1b(_) => {}
+            Msg::Round2(m) => gammas[j] = m.Gamma,
+            Msg::Round3(m) => {
+                deltas[j] = m.delta;
+                big_deltas[j] = m.Delta;
+            }
+            Msg::Round4(m) => sigmas[j] = Some(m.partial_sig),
+            Msg::ReliabilityCheck(h) => echoes[j] = Some(h),
+        }
+    }
+    let r1a: Vec<_> = r1a.into_iter().map(|x| x.expect("Round1a")).collect();
+    let echo = udigest::hash_iter::<Sha256>(r1a.iter().map(|ciphertexts| SignEcho { sid: eid, ciphertexts }));
+    for e in &echoes {
+        assert_eq!(e.as_ref().expect("echo").0, echo, "signing echo hash");
+    }
+    // Πenc-elg ×2 per pair, Πelog ψ̃ and Πaff-g ψ per Round2, Πelog ψ′ per Round3
+    let checked = check_signing_transcript(&log, eid, signers, aux);
+    assert_eq!(checked, 4 * t * (t - 1) + t);
+    // Πaff-g ψ̂ with X_j = λ_j · X_{S_j} (signing.rs:723-735, 1295-1313)
+    let I: Vec<Scalar<E>> = signers.iter().map(|s| Scalar::from(u64::from(*s) + 1)).collect();
+    let aff_sec = pi_aff::SecurityParams { l_x: L::ELL, l_y: L::ELL_PRIME, epsilon: L::EPSILON };
+    let mut hat = 0;
+    for r in log.iter().filter(|r| variant(r) == "Round2") {
+        let m = &r.msg["Round2"];
+        let (j, i) = (usize::from(r.sender), usize::from(r.to.expect("p2p")));
+        let (kj, ki) = (usize::from(signers[j]), usize::from(signers[i]));
+        let lambda = generic_ec_zkp::polynomial::lagrange_coefficient_at_zero(j, &I).expect("λ_j");
+        let X_j = public_shares[kj].into_inner() * lambda;
+        let r_i: paillier_zk::paillier_encryption_in_range::Aux = (&aux.pedersen_params[ki]).into();
+        let n_i = fast_paillier::EncryptionKey::from_n(aux.N[ki].clone());
+        let n_j = fast_paillier::EncryptionKey::from_n(aux.N[kj].clone());
+        let proof: pi_aff::NiProof<E> = de(&m["hat_psi_j"], "ψ̂");
+        let (hd, hf) = (int_field(&m["hat_D"]), int_field(&m["hat_F"]));
+        pi_aff::non_interactive::verify::<E, Sha256>(
+            &ProofPsi { sid: eid, prover: j as u16, hat: true },
+            &r_i,
+            pi_aff::Data { key_j: &n_i, key_i: &n_j, c: &r1a[i].K, d: &hd, y: &hf, x: &X_j },
+            &aff_sec,
+            &proof,
+        )
+        .expect("Πaff-g ψ̂ of a Zig signer");
+        hat += 1;
+    }
+    assert_eq!(hat, t * (t - 1));
+    // δ·G = Σ Δ_j (signing.rs:1382-1395), Γ = Σ Γ_j
+    let delta = deltas.iter().fold(Scalar::<E>::zero(), |a, d| a + d);
+    let sum_delta = big_deltas.iter().fold(Point::<E>::zero(), |a, d| a + d);
+    assert_eq!(Point::<E>::generator() * delta, sum_delta, "δ·G = Σ Δ_j");
+    let gamma = gammas.iter().fold(Point::<E>::zero(), |a, g| a + g);
+    let data = DataToSign::<S>::digest(MESSAGE);
+    assert_eq!(hs(&data.to_scalar()), v["data_to_sign_scalar"].as_str().unwrap());
+    let sc = |h: &Value| json!({ "curve": "secp256k1", "scalar": h });
+    let zig_sig: cggmp24::Signature<S> = de(&json!({ "r": sc(&v["signature"]["r"]), "s": sc(&v["signature"]["s"]) }), "signature");
+    let mut report = json!({
+        "messages_deserialized": log.len(),
+        "echo_hash": "equal in every ReliabilityCheck",
+        "pi_enc_elg": 2 * t * (t - 1), "pi_elog_tilde": t * (t - 1), "pi_aff_psi": t * (t - 1), "pi_aff_hat_psi": hat, "pi_elog_prime": t,
+        "delta_check": "δ·G = Σ Δ_j",
+    });
+    // the presignature public data: Γ = Σ Γ_j from the transcript; combine (signing.rs:1609-1640)
+    // checks every σ_j·μΓ = m·Δ̃_j + r·S̃_j and returns the normalised signature
+    let public: cggmp24::signing::PresignaturePublicData<E> = de(&v["presignature_public_data_serde"], "PresignaturePublicData");
+    assert_eq!(public.Gamma.into_inner(), gamma, "Γ = Σ Γ_j");
+    let partials: Vec<PartialSignature<S>> = match v.get("partial_signatures") {
+        // presigning: the partial signatures issued from the Zig presignatures
+        Some(ps) => ps.as_array().unwrap().iter().map(|h| de(&json!({ "sigma": sc(h) }), "partial signature")).collect(),
+        // full signing: the Round4 messages
+        None => sigmas.into_iter().map(|x| x.expect("Round4")).collect(),
+    };
+    let sig = PartialSignature::combine(&partials, &public, data).expect("crate combine of the Zig partial signatures");
+    assert_eq!(sig, zig_sig, "crate combine = the Zig signature");
+    report["combine"] = json!(if v.get("partial_signatures").is_some() {
+        "PartialSignature::combine(Zig partial signatures, Zig PresignaturePublicData with Γ = Σ Γ_j) = the Zig signature"
+    } else {
+        "PartialSignature::combine(Round4 partial signatures, Zig PresignaturePublicData with Γ = Σ Γ_j) = the Zig signature"
+    });
+    zig_sig.verify(pk, &data).expect("cggmp24 verify of the Zig signature");
+    report["signature"] = k256_verify(pk, &zig_sig);
+    report
+}
+
+fn cmd_reverse(dir: &Path) {
+    eprintln!("reverse: aux info ...");
+    let (aux, aux_rep) = reverse_aux(dir);
+    eprintln!("reverse: keygen ...");
+    let (incomplete, kg_rep) = reverse_keygen(dir);
+    let pk = incomplete[0].shared_public_key;
+    let public_shares = incomplete[0].public_shares.clone();
+    let key_shares: Vec<KeyShare<S>> = incomplete
+        .iter()
+        .cloned()
+        .zip(aux.iter().cloned())
+        .map(|(c, a)| KeyShare::<S>::from_parts((c, a)).expect("crate KeyShare from the Zig keygen + aux outputs"))
+        .collect();
+    eprintln!("reverse: presign ...");
+    let ps_rep = reverse_signing(dir, "zig_presign.json", &PRESIGN_SIGNERS, &aux[0], &pk, &public_shares);
+    eprintln!("reverse: sign ...");
+    let sg_rep = reverse_signing(dir, "zig_sign.json", &SIGN_SIGNERS, &aux[0], &pk, &public_shares);
+    // the crate signs with the Zig-generated key shares
+    eprintln!("reverse: crate signing with the Zig key shares ...");
+    let eid = ExecutionId::new(b"zig-libs threshold_ecdsa cggmp24 oracle: reverse sign");
+    let data = DataToSign::<S>::digest(MESSAGE);
+    let data_ref = &data;
+    let sms: Vec<Box<dyn StateMachine<Output = Result<cggmp24::Signature<S>, cggmp24::SigningError>, Msg = SigningMsg<S>>>> = (0..SIGN_SIGNERS.len() as u16)
+        .map(|k| {
+            let mut rng = ChaCha20Rng::seed_from_u64(SEED_SIGN + 0x80 + u64::from(k));
+            let share = &key_shares[usize::from(SIGN_SIGNERS[usize::from(k)])];
+            Box::new(round_based::state_machine::wrap_protocol(move |party| async move {
+                cggmp24::signing(eid, k, &SIGN_SIGNERS, share).sign(&mut rng, party, data_ref).await
+            })) as Box<dyn StateMachine<Output = _, Msg = _>>
+        })
+        .collect();
+    let (out, _) = run_protocol(sms);
+    let sig = out.into_iter().next().unwrap().expect("crate signing with the Zig key shares");
+    sig.verify(&pk, &data).expect("verify");
+    let crate_sig = k256_verify(&pk, &sig);
+    let mut report = header("reverse: Zig-produced runs (zig_run_test.zig) checked with the crate");
+    report["aux_info"] = aux_rep;
+    report["keygen"] = kg_rep;
+    report["key_share"] = json!("KeyShare::from_parts((Zig IncompleteKeyShare, Zig AuxInfo)) accepted for all 3 parties");
+    report["presign"] = ps_rep;
+    report["sign"] = sg_rep;
+    report["crate_signing_with_zig_key_shares"] = json!({ "signers": SIGN_SIGNERS, "signature": crate_sig });
+    write_json(dir, "reverse_report.json", &report);
+    eprintln!("reverse: OK — every Zig message deserialised into the crate's types and every check passed");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("primes") if args.len() == 3 => cmd_primes(&PathBuf::from(&args[2])),
         Some("fixtures") if args.len() == 4 => cmd_fixtures(&PathBuf::from(&args[2]), &PathBuf::from(&args[3])),
+        Some("reverse") if args.len() == 3 => cmd_reverse(&PathBuf::from(&args[2])),
         _ => {
-            eprintln!("usage: cggmp24-oracle primes <out.json> | fixtures <primes.json> <out_dir>");
+            eprintln!("usage: cggmp24-oracle primes <out.json> | fixtures <primes.json> <out_dir> | reverse <zig_run_dir>");
             std::process::exit(2);
         }
     }

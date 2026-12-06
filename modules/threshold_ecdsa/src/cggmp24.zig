@@ -46,4 +46,5 @@ test {
     _ = @import("cggmp24/encoding_test.zig");
     _ = @import("cggmp24/transcript_test.zig");
     _ = @import("cggmp24/protocol_test.zig");
+    _ = @import("cggmp24/zig_run_test.zig");
 }

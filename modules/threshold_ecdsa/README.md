@@ -176,7 +176,10 @@ the in-process driver (`signWithShares`, `lagrangeCoefficient`) and
 `tecdsa.cggmp24` (in progress) is the CGGMP24 instantiation of the Dfns crate
 `cggmp24` 0.7.0 — its `udigest` encoding, challenge PRG, sampling and the ZK proofs
 Πsch, Πelog, Πenc, Πenc-elg, Πaff-g, Πmod, Πfac and Πprm, byte-for-byte against that
-crate. The keygen, aux-info and signing protocols do not run on it yet; see `SPEC.md`
+crate — and its aux-info generation, threshold keygen, presigning and signing as
+caller-driven state machines (`aux_info`, `keygen`, `signing`), checked against the crate
+in both directions (Zig accepts the crate's runs and reproduces their outputs; the crate
+accepts Zig's runs, key shares and signatures). The API is unreleased; see `SPEC.md`
 "cggmp24 layer".
 
 ## Not provided
