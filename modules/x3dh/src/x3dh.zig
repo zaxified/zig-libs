@@ -144,7 +144,7 @@ pub const OneTimePreKey = struct {
 /// This is the module's fail-closed key source and is deliberately NOT the
 /// seam the KAT tests drive. Those pass their randomness in as a value —
 /// `xeddsa.sign`'s `z` parameter — which is why `CONVENTIONS.md` §2.2 can
-/// name signal's KAT seam an `io.random` exception without that exception
+/// name xeddsa's KAT seam an `io.random` exception without that exception
 /// reaching any key minted here.
 ///
 /// The key pair goes through `out`, not a return value; the stack the draw

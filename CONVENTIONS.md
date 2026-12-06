@@ -204,7 +204,7 @@ Deliberate exceptions, which stay as they are:
 - `ssh` and `bulletproofs` hand-roll a `getrandom(2)` loop that panics on failure. Same
   fail-closed posture, reached before `entropy` existed, and both are deliberately
   `platform = .linux` for it. Not a defect; do not open a task to migrate them.
-- `sealedbox` and `signal`'s KAT seams use `io.random` **on purpose**: feeding a scripted stream
+- `sealedbox` and `xeddsa`'s KAT seams (`xeddsa.sign`'s `z`; formerly `signal`) use `io.random` **on purpose**: feeding a scripted stream
   into it is what makes their published vectors reproducible. A fail-closed draw there would
   delete the anchor.
 
