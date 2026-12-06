@@ -3708,7 +3708,11 @@ fn scanShippedForCopyleft(b: *Build, io: std.Io, dir_path: []const u8, depth: u8
                 // A cargo build tree beside its Cargo.toml (`tools/*/target/`,
                 // gitignored): local build output, never shipped; its .rlib
                 // files are past the read limit (rs_field benches, 2026-10-24).
-                if (std.mem.eql(u8, entry.name, "target")) if (dir.access(io, "Cargo.toml", .{})) |_| continue else |_| {};
+                // Same for `cargo vendor` output (`tools/*/vendor/`, gitignored, rebuilt
+                // from Cargo.lock): a differential oracle's foreign sources, never shipped
+                // (olm's vodozemac tree carries r-efi's LGPL-option AUTHORS file, 2026-12-06).
+                if (std.mem.eql(u8, entry.name, "target") or std.mem.eql(u8, entry.name, "vendor"))
+                    if (dir.access(io, "Cargo.toml", .{})) |_| continue else |_| {};
                 scanShippedForCopyleft(b, io, path, depth + 1, failed);
             },
             .file => {

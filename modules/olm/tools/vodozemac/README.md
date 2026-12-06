@@ -23,9 +23,9 @@ committed (79 registry crates, checksummed); builds use only the vendored
 sources (`.cargo/config.toml`: source replacement to `vendor/`, `net.offline`).
 `vendor/` and `target/` are git-ignored: recreate with
 `cargo vendor --locked vendor/` (temporarily move `.cargo/config.toml` away, it
-points at `vendor/`). `check-copyleft` scans files on disk and some
-vendored crates carry LGPL-mentioning metadata files (r-efi AUTHORS, a dual-licence
-notice), so delete `vendor/` after building; `target/` is skipped by the gate.
+points at `vendor/`). Some vendored crates carry LGPL-mentioning metadata files
+(r-efi AUTHORS, a dual-licence notice); `check-copyleft` skips `vendor/` and `target/`
+beside a `Cargo.toml`, so the tree may stay.
 
 * Licences: all MIT / Apache-2.0 / BSD-3-Clause / Unlicense / Unicode-3.0;
   r-efi lists LGPL-2.1-or-later as one option of an OR (UEFI targets only, not
