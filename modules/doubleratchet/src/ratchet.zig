@@ -1185,9 +1185,11 @@ pub fn Session(comptime suite: Suite) type {
             if (flags & flag_dhr != 0) dhr = (try take(bytes, &off, key_length))[0..key_length].*;
             if (flags & flag_cks != 0) cks = (try take(bytes, &off, chain_key_length))[0..chain_key_length].*;
             if (flags & flag_ckr != 0) ckr = (try take(bytes, &off, chain_key_length))[0..chain_key_length].*;
-            // Every chain is keyed to a remote ratchet key; a state with a chain
-            // and no `DHr` is not one `encrypt`/`decrypt` can have produced.
-            if (dhr == null and (cks != null or ckr != null)) return error.InvalidState;
+            // A RECEIVING chain is keyed to a remote ratchet key, so `CKr` without
+            // `DHr` is not a state `decrypt` can have produced. A sending chain
+            // without one is: `initSenderFromChain` (Olm's Alice before her first
+            // reply) has `CKs` and no `DHr`, and its encoding must load again.
+            if (dhr == null and ckr != null) return error.InvalidState;
 
             const count_raw = std.mem.readInt(u32, (try take(bytes, &off, 4))[0..4], .little);
 
@@ -2567,7 +2569,7 @@ test "persistence: fromBytes rejects every truncation, a bad version, reserved f
     sink.deinit(alloc);
 }
 
-test "persistence: fromBytes rejects a duplicate skipped key and a chain without a remote key" {
+test "persistence: fromBytes rejects a duplicate skipped key and a receiving chain without a remote key" {
     var threaded = testIo();
     defer threaded.deinit();
     const alloc = testing.allocator;
@@ -2584,14 +2586,19 @@ test "persistence: fromBytes rejects a duplicate skipped key and a chain without
     @memcpy(dup[entries_at + State.skipped_entry_length ..][0..State.skipped_entry_length], good[entries_at..][0..State.skipped_entry_length]);
     try testing.expectError(error.InvalidState, State.fromBytes(alloc, dup, &sink));
 
-    // Alice-before-first-reply has dhr, cks; clearing the dhr flag removes
-    // 32 bytes from the layout, so build it by hand: version, flags = cks only.
+    // A RECEIVING chain without a remote key is refused; build it by hand:
+    // version, flags = ckr only (one 32-byte chain key, no dhr).
     var raw: [State.fixed_length + 32]u8 = @splat(0x42);
     raw[0] = State.format_version;
-    raw[1] = State.flag_cks;
+    raw[1] = State.flag_ckr;
     std.mem.writeInt(u32, raw[State.fixed_length + 32 - 4 ..][0..4], 0, .little);
     // Not a curve concern: the secret key is any 32 bytes.
     try testing.expectError(error.InvalidState, State.fromBytes(alloc, &raw, &sink));
+    // A SENDING chain without one decodes: it is a fresh `initSenderFromChain`
+    // sender (2026-12-06; this test refused it before Olm needed it).
+    raw[1] = State.flag_cks;
+    try State.fromBytes(alloc, &raw, &sink);
+    sink.deinit(alloc);
     // The same bytes with dhr + cks (flags 3 and 32 more bytes) decode.
     var ok: [State.fixed_length + 64]u8 = @splat(0x42);
     ok[0] = State.format_version;

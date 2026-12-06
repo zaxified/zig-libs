@@ -86,7 +86,8 @@ is a private copy of `x3dh.generateKeyPair` (same fail-closed `entropy.fill` see
   as below; `.chains`: `count` chains of `dh(32) ‖ ck(32) ‖ n(4) ‖ nkeys(4) ‖ nkeys × (index(4) ‖ mk(32))`, oldest first (no
   allocation; at most `max_chains` and `max_keys_per_chain`). The decoder refuses a wrong version or name tag, a count over
   the suite's limit, a stored index at or beyond the chain's `n`, duplicate indices or chain keys, a `CKr` in the chains
-  model, and `DHr` not equal to the newest chain's key. The name `default_suite.name` is reserved for the default parameters
+  model, `DHr` not equal to the newest chain's key, and (every version) a `CKr` without `DHr`. A `CKs` without `DHr` is
+  valid: it is a fresh `initSenderFromChain` sender (Olm's Alice before her first reply). The name `default_suite.name` is reserved for the default parameters
   (a compile error otherwise).
 
 ## Double Ratchet (`ratchet.zig`)

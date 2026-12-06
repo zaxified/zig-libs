@@ -867,3 +867,62 @@ test "default_suite is what State is" {
     try testing.expectEqual(@as(usize, 0), m.mac.len);
     try testing.expectEqual(@as(usize, 1 + 16), m.ciphertext.len);
 }
+
+fn roundTripAndTalk(comptime T: type, io: std.Io) !void {
+    const a = testing.allocator;
+    var p = try seedChain(T, io);
+    defer p.deinit();
+    // Alice is a fresh chain-seeded sender: CKs, no DHr, no receiving chain.
+    try testing.expect(p.alice.cks != null and p.alice.dhr == null);
+    const before = try snapshot(&p.alice);
+    defer freeSecret(before);
+    var restored: T = undefined;
+    try T.fromBytes(a, before, &restored);
+    {
+        errdefer restored.deinit(a);
+        const again = try snapshot(&restored);
+        defer freeSecret(again);
+        try testing.expectEqualSlices(u8, before, again);
+    }
+    // The decoded session is the same session: it sends, receives the first
+    // reply (the DH ratchet step) and keeps going. `p` now owns it.
+    p.alice.deinit(a);
+    p.alice = restored;
+    const has_mac = T.config.protection == .aes256cbc_hmac_sha256;
+    for (0..3) |_| {
+        inline for (.{ true, false }) |a_to_b| {
+            const tx = if (a_to_b) &p.alice else &p.bob;
+            const rx = if (a_to_b) &p.bob else &p.alice;
+            var m = try tx.encrypt(a, "chain-seeded");
+            defer m.deinit(a);
+            const got = if (has_mac)
+                try rx.decrypt(a, m.header, m.ciphertext, m.mac, io)
+            else
+                try rx.decrypt(a, m.header, m.ciphertext, io);
+            defer a.free(got);
+            try testing.expectEqualStrings("chain-seeded", got);
+        }
+    }
+}
+
+test "codec: a fresh init-from-chain sender (CKs without DHr) round-trips and still converses (version 2 and default version 1)" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    try roundTripAndTalk(Olm, io);
+    try roundTripAndTalk(Omemo, io);
+    try roundTripAndTalk(rat.State, io);
+}
+
+test "codec: a receiving chain without DHr is still refused" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p = try seedSignal(rat.State, io);
+    defer p.deinit();
+    p.bob.ckr = @splat(7); // Bob after initBob has no DHr
+    const bytes = try snapshot(&p.bob);
+    defer freeSecret(bytes);
+    var out: rat.State = undefined;
+    try testing.expectError(error.InvalidState, rat.State.fromBytes(testing.allocator, bytes, &out));
+}
