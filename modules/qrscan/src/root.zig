@@ -3825,3 +3825,428 @@ test "a version 1 symbol at three pixels per module reads at every angle" {
         }
     }
 }
+
+/// Every text `qr.decode` reads out of `found`, as a bitmask over `texts` (a symbol whose
+/// text is not listed sets bit 63).
+fn textMask(found: []const Found, texts: []const []const u8) !u64 {
+    var mask: u64 = 0;
+    for (found) |*f| {
+        var fm = f.matrix;
+        var buf: [256]u8 = undefined;
+        const got = try qr.decode(&fm, &buf);
+        var hit = false;
+        for (texts, 0..) |want, i| {
+            if (std.mem.eql(u8, got, want)) {
+                mask |= @as(u64, 1) << @intCast(i);
+                hit = true;
+            }
+        }
+        if (!hit) mask |= @as(u64, 1) << 63;
+    }
+    return mask;
+}
+
+test "scanAll: mirrored and inverted-mirrored frames, and each retry switched off on its own" {
+    const t = std.testing;
+    const w = 250;
+    const h = 130;
+    var frame: [w * h]u8 = undefined;
+    var scratch: [scratchSize(w, h)]u8 = undefined;
+    var ma: qr.Matrix = undefined;
+    var mb: qr.Matrix = undefined;
+    try qr.encode(&ma, "LEFT", .{ .ecc = .quartile });
+    try qr.encode(&mb, "RIGHT", .{ .ecc = .quartile });
+    var pa: [128 * 128]u8 = undefined;
+    var pb: [128 * 128]u8 = undefined;
+    const ia = render(&ma, 4, &pa);
+    const ib = render(&mb, 4, &pb);
+    const img: Image = .{ .luma = &frame, .width = w, .height = h, .stride = w };
+    const texts = [_][]const u8{ "LEFT", "RIGHT" };
+    const Case = struct { inv: bool, mir: bool, opts: ScanOptions, want: ?Transform };
+    const cases = [_]Case{
+        .{ .inv = false, .mir = true, .opts = .{}, .want = .mirrored },
+        .{ .inv = true, .mir = true, .opts = .{}, .want = .inverted_mirrored },
+        .{ .inv = false, .mir = true, .opts = .{ .try_inverted = false }, .want = .mirrored },
+        .{ .inv = true, .mir = true, .opts = .{ .try_inverted = false }, .want = null },
+        .{ .inv = false, .mir = true, .opts = .{ .try_mirrored = false }, .want = null },
+        .{ .inv = true, .mir = false, .opts = .{ .try_mirrored = false }, .want = .inverted },
+        .{ .inv = true, .mir = false, .opts = .{ .try_inverted = false }, .want = null },
+        .{ .inv = false, .mir = true, .opts = .{ .try_inverted = false, .try_mirrored = false }, .want = null },
+    };
+    var out: [4]Found = undefined;
+    for (cases) |c| {
+        @memset(&frame, 255);
+        blit(&frame, w, ia, 4, 4);
+        blit(&frame, w, ib, 128, 4);
+        if (c.inv) invertLuma(&frame, img);
+        if (c.mir) mirrorLuma(&frame, img);
+        if (c.want) |want| {
+            const got = try scanAll(img, &scratch, &out, c.opts);
+            try t.expectEqual(want, got.transform);
+            try t.expectEqual(@as(usize, 2), got.found.len);
+            try t.expectEqual(@as(u64, 3), try textMask(got.found, &texts));
+        } else {
+            try t.expectError(Error.NotFound, scanAll(img, &scratch, &out, c.opts));
+        }
+    }
+}
+
+test "Region.contains: the extent along each axis, the margin, and the sign of both axes (rotated frame)" {
+    const t = std.testing;
+    const th: f32 = 30.0 * std.math.pi / 180.0;
+    const ux = @cos(th);
+    const uy = @sin(th);
+    const vx = -@sin(th);
+    const vy = @cos(th);
+    const tl: Finder = .{ .x = 200, .y = 200, .module = 3, .peak = 3 };
+    const tr: Finder = .{ .x = 200 + 60 * ux, .y = 200 + 60 * uy, .module = 3, .peak = 3 };
+    const bl: Finder = .{ .x = 200 + 40 * vx, .y = 200 + 40 * vy, .module = 3, .peak = 3 };
+    const r = Region.of(.{ .tl = tl, .tr = tr, .bl = bl, .dimension = 21, .module = 3 });
+    // margin = 4.5 * 3 = 13.5 modules' worth of pixels on every side.
+    const pts = [_][3]f32{
+        .{ 30, 20, 1 },
+        .{ -12, 20, 1 },
+        .{ -15, 20, 0 },
+        .{ 72, 20, 1 },
+        .{ 75, 20, 0 },
+        .{ 30, -12, 1 },
+        .{ 30, -15, 0 },
+        .{ 30, 52, 1 },
+        .{ 30, 55, 0 },
+        .{ 72, 52, 1 },
+        .{ -12, -12, 1 },
+    };
+    for (pts) |p| {
+        const f: Finder = .{ .x = 200 + p[0] * ux + p[1] * vx, .y = 200 + p[0] * uy + p[1] * vy, .module = 3, .peak = 3 };
+        try t.expectEqual(p[2] == 1, r.contains(f));
+    }
+}
+
+test "locateFinders: the finder centre is in pixel-edge coordinates, upright and rotated" {
+    const t = std.testing;
+    // Upright: a finder of 4-pixel modules at pixel (30, 30) spans [30, 58), centre 44.0 exactly.
+    {
+        const side = 120;
+        var pixels: [side * side]u8 = undefined;
+        var scratch: [scratchSize(side, side)]u8 = undefined;
+        var finders: [max_candidates]Finder = undefined;
+        const img: Image = .{ .luma = &pixels, .width = side, .height = side, .stride = side };
+        @memset(&pixels, 255);
+        paintFinder(&pixels, side, 30, 30, 4, 4);
+        var ws = Workspace.carve(img, &scratch);
+        binarize(img, &ws.bits, ws.means);
+        const got = locateFinders(&ws.bits, &finders, true, ws.runs);
+        try t.expectEqual(@as(usize, 1), got.len);
+        try t.expectApproxEqAbs(@as(f32, 44.0), got[0].x, 0.05);
+        try t.expectApproxEqAbs(@as(f32, 44.0), got[0].y, 0.05);
+    }
+    // Rotated 35 degrees: a counted mean over the rows that hit the finder lands on the geometric
+    // centre; a running halving of old and new drags it toward the last row by several pixels.
+    {
+        var m: qr.Matrix = undefined;
+        try qr.encode(&m, "HELLO", .{ .ecc = .quartile });
+        var pixels: [270 * 270]u8 = undefined;
+        var scratch: [scratchSize(270, 270)]u8 = undefined;
+        var side: u32 = 0;
+        const scale = 6;
+        const deg = 35.0;
+        const img = renderRotated(&m, scale, deg, &pixels, &side);
+        var ws = Workspace.carve(img, &scratch);
+        binarize(img, &ws.bits, ws.means);
+        var finders: [max_candidates]Finder = undefined;
+        const got = locateFinders(&ws.bits, &finders, true, ws.runs);
+        try t.expect(got.len >= 3);
+        const rad: f32 = deg * std.math.pi / 180.0;
+        const cs = @cos(rad);
+        const sn = @sin(rad);
+        const q: f32 = qr.quiet_zone;
+        const src_side: f32 = (@as(f32, @floatFromInt(m.size)) + 2 * q) * scale;
+        const cs_src: f32 = @floatFromInt(@as(u32, @intFromFloat(src_side)) / 2);
+        const cd: f32 = @floatFromInt(side / 2);
+        const sz: f32 = @floatFromInt(m.size);
+        for ([_][2]f32{ .{ 3.5, 3.5 }, .{ sz - 3.5, 3.5 }, .{ 3.5, sz - 3.5 } }) |mc| {
+            const sx = (q + mc[0]) * scale - cs_src;
+            const sy = (q + mc[1]) * scale - cs_src;
+            const ex = sx * cs - sy * sn + cd + 0.5;
+            const ey = sx * sn + sy * cs + cd + 0.5;
+            var best: f32 = 1e9;
+            var bx: f32 = 0;
+            var by: f32 = 0;
+            for (got) |f| {
+                const e = @max(@abs(f.x - ex), @abs(f.y - ey));
+                if (e < best) {
+                    best = e;
+                    bx = @abs(f.x - ex);
+                    by = @abs(f.y - ey);
+                }
+            }
+            try t.expect(bx < 0.6 and by < 0.6);
+        }
+    }
+}
+
+test "orient: the size window is exact at both ends and a sub-pixel module is no module" {
+    const t = std.testing;
+    const Tri = struct {
+        f: [3]Finder,
+        fn make(span: f32, peak: f32) @This() {
+            return .{ .f = .{
+                .{ .x = 1000, .y = 1000, .module = peak, .peak = peak },
+                .{ .x = 1000 + span, .y = 1000, .module = peak, .peak = peak },
+                .{ .x = 1000, .y = 1000 + span, .module = peak, .peak = peak },
+            } };
+        }
+    };
+    // dim_f = span / module + 7. Below 19: no symbol (it would otherwise be taken for version 1).
+    var tri = Tri.make(8 * 4, 4);
+    try t.expect(orient(&tri.f) == null);
+    // 21 is the smallest legal size.
+    tri = Tri.make(14 * 4, 4);
+    try t.expectEqual(@as(u32, 21), orient(&tri.f).?.dimension);
+    // 177 is the largest; 179 would snap to 181 and is refused.
+    tri = Tri.make(170 * 4, 4);
+    try t.expectEqual(@as(u32, 177), orient(&tri.f).?.dimension);
+    tri = Tri.make(172 * 4, 4);
+    try t.expect(orient(&tri.f) == null);
+    // Absurdly far apart: refused, not converted to an integer.
+    tri = Tri.make(1e11, 4);
+    try t.expect(orient(&tri.f) == null);
+    // A module under half a pixel cannot be a measurement, whatever the span says.
+    tri = Tri.make(20, 0.4);
+    try t.expect(orient(&tri.f) == null);
+    tri = Tri.make(20, 1);
+    try t.expectEqual(@as(u32, 29), orient(&tri.f).?.dimension);
+}
+
+fn paintAlignment(b: *Bitmap, x0: i32, y0: i32, s: i32, flips: []const [2]i32) void {
+    var j: i32 = -2;
+    while (j <= 2) : (j += 1) {
+        var i: i32 = -2;
+        while (i <= 2) : (i += 1) {
+            var dark = @max(@abs(i), @abs(j)) != 1;
+            for (flips) |fl| {
+                if (fl[0] == i and fl[1] == j) dark = !dark;
+            }
+            var dy: i32 = 0;
+            while (dy < s) : (dy += 1) {
+                var dx: i32 = 0;
+                while (dx < s) : (dx += 1) {
+                    const px = x0 + (i + 2) * s + dx;
+                    const py = y0 + (j + 2) * s + dy;
+                    if (px < 0 or py < 0 or px >= b.width or py >= b.height) continue;
+                    b.set(@intCast(px), @intCast(py), dark);
+                }
+            }
+        }
+    }
+}
+
+test "patternMatches: 22 of 25 cells pass, 21 do not, and cells outside the image are skipped" {
+    const t = std.testing;
+    var store: [64 * 64 / 8]u8 = undefined;
+    var b: Bitmap = .{ .bits = &store, .width = 64, .height = 64 };
+    const grid: Grid = .{ .ax = 4, .bx = 0, .cx = 0, .ay = 0, .by = 4, .cy = 0 };
+    const corners = [_][2]i32{ .{ -2, -2 }, .{ 2, -2 }, .{ -2, 2 }, .{ 2, 2 } };
+    // The pattern at pixel (20, 20), 4 pixels a module: the middle module is [28, 32), centre 30.
+    for (0..5) |k| {
+        @memset(&store, 0);
+        paintAlignment(&b, 20, 20, 4, corners[0..k]);
+        const want = k <= 3;
+        try t.expectEqual(want, patternMatches(&b, .{ 30, 30 }, grid, 10, 10));
+    }
+    // Half the pattern is off the left edge: the cells that are outside do not count, and the
+    // rest are too few. (Reading them would index outside the bitmap.)
+    @memset(&store, 0);
+    paintAlignment(&b, -8, 20, 4, &.{});
+    try t.expect(!patternMatches(&b, .{ 2, 30 }, grid, 10, 10));
+    // And off the right and bottom edges.
+    @memset(&store, 0);
+    paintAlignment(&b, 52, 52, 4, &.{});
+    try t.expect(!patternMatches(&b, .{ 62, 62 }, grid, 10, 10));
+}
+
+test "findAlignment: a clean pattern is found exactly, a point far outside the image is refused, a finder is no pattern" {
+    const t = std.testing;
+    var store: [64 * 64 / 8]u8 = undefined;
+    var b: Bitmap = .{ .bits = &store, .width = 64, .height = 64 };
+    const grid: Grid = .{ .ax = 4, .bx = 0, .cx = 0, .ay = 0, .by = 4, .cy = 0 };
+    @memset(&store, 0);
+    paintAlignment(&b, 20, 20, 4, &.{});
+    const hit = findAlignment(&b, .{ 31.3, 28.9 }, 4, 3.0, grid, 10, 10).?;
+    try t.expectApproxEqAbs(@as(f32, 30.0), hit[0], 0.01);
+    try t.expectApproxEqAbs(@as(f32, 30.0), hit[1], 0.01);
+    try t.expect(findAlignment(&b, .{ 1e12, 30 }, 4, 3.0, grid, 10, 10) == null);
+    try t.expect(findAlignment(&b, .{ -1e12, -1e12 }, 4, 3.0, grid, 10, 10) == null);
+    // A lone finder pattern (7x7 modules of 4 px) holds no alignment pattern at any search reach.
+    @memset(&store, 0);
+    var y: u32 = 0;
+    while (y < 28) : (y += 1) {
+        var x: u32 = 0;
+        while (x < 28) : (x += 1) {
+            const mx = x / 4;
+            const my = y / 4;
+            const ring = mx == 0 or mx == 6 or my == 0 or my == 6;
+            const core = mx >= 2 and mx <= 4 and my >= 2 and my <= 4;
+            b.set(x + 18, y + 18, ring or core);
+        }
+    }
+    for ([_]f32{ 1.5, 5.5, 9.5 }) |reach| {
+        try t.expect(findAlignment(&b, .{ 32, 32 }, 4, reach, grid, 10, 10) == null);
+    }
+}
+
+test "scanAll: a symbol whose finder rings are broken is read by the relaxed pass" {
+    const t = std.testing;
+    var m: qr.Matrix = undefined;
+    try qr.encode(&m, "HELLO", .{ .ecc = .quartile });
+    const sz = m.size;
+    for ([_][2]u16{ .{ 0, 0 }, .{ sz - 7, 0 }, .{ 0, sz - 7 } }) |o| {
+        for (0..7) |my| {
+            for (0..7) |mx| {
+                const ring = mx == 0 or mx == 6 or my == 0 or my == 6;
+                const corner = @min(mx, 6 - mx) + @min(my, 6 - my) <= 1;
+                if (ring and corner) m.setDark(o[0] + @as(u16, @intCast(mx)), o[1] + @as(u16, @intCast(my)), false);
+            }
+        }
+    }
+    var pixels: [200 * 200]u8 = undefined;
+    const img = render(&m, 6, &pixels);
+    var scratch: [scratchSize(200, 200)]u8 = undefined;
+    var ws = Workspace.carve(img, &scratch);
+    binarize(img, &ws.bits, ws.means);
+    var finders: [max_candidates]Finder = undefined;
+    try t.expect(locateFinders(&ws.bits, &finders, true, ws.runs).len < 3); // the strict pass sees no symbol
+    var out: [2]Found = undefined;
+    const got = try scanAll(img, &scratch, &out, .{});
+    try t.expectEqual(@as(usize, 1), got.found.len);
+    try expectText(&got.found[0], "HELLO");
+}
+
+test "scanAll: an unreadable symbol that scores best does not hide the readable ones" {
+    const t = std.testing;
+    const w = 400;
+    const h = 130;
+    var frame: [w * h]u8 = undefined;
+    var scratch: [scratchSize(w, h)]u8 = undefined;
+    var mw: qr.Matrix = undefined;
+    var m1: qr.Matrix = undefined;
+    var m2: qr.Matrix = undefined;
+    try qr.encode(&mw, "WRECKED", .{ .ecc = .quartile });
+    wreck(&mw);
+    try qr.encode(&m1, "ONE", .{ .ecc = .quartile });
+    try qr.encode(&m2, "TWO", .{ .ecc = .quartile });
+    var pw: [128 * 128]u8 = undefined;
+    var p1: [128 * 128]u8 = undefined;
+    var p2: [128 * 128]u8 = undefined;
+    // Every order of the three, and two scales for the wrecked one, so that in some of them its
+    // finder triple is the first one tried.
+    const scales = [_]u32{ 4, 3 };
+    const orders = [_][3]u8{ .{ 0, 1, 2 }, .{ 1, 0, 2 }, .{ 1, 2, 0 } };
+    for (scales) |sw| {
+        const iw = render(&mw, sw, &pw);
+        const ia1 = render(&m1, 4, &p1);
+        const ia2 = render(&m2, 4, &p2);
+        const imgs = [3]Image{ iw, ia1, ia2 };
+        for (orders) |ord| {
+            @memset(&frame, 255);
+            for (ord, 0..) |which, slot| blit(&frame, w, imgs[which], 4 + slot * 130, 4);
+            const img: Image = .{ .luma = &frame, .width = w, .height = h, .stride = w };
+            var out: [4]Found = undefined;
+            const got = try scanAll(img, &scratch, &out, .{});
+            try t.expectEqual(@as(usize, 2), got.found.len);
+            try t.expectEqual(@as(u64, 3), try textMask(got.found, &[_][]const u8{ "ONE", "TWO" }));
+        }
+    }
+}
+
+test "scanAll: a frame of many symbols stops at max_symbols, and one of many unreadable ones gives up cleanly" {
+    const t = std.testing;
+    // 25 readable symbols, 75 finders: more candidates than the list holds, more symbols than `out`.
+    {
+        const w = 435;
+        var frame: [w * w]u8 = undefined;
+        var scratch: [scratchSize(w, w)]u8 = undefined;
+        var m: qr.Matrix = undefined;
+        try qr.encode(&m, "TILE", .{ .ecc = .quartile });
+        var p: [128 * 128]u8 = undefined;
+        const tile = render(&m, 3, &p);
+        @memset(&frame, 255);
+        for (0..5) |r| {
+            for (0..5) |c| blit(&frame, w, tile, c * 87, r * 87);
+        }
+        const img: Image = .{ .luma = &frame, .width = w, .height = w, .stride = w };
+        var out: [20]Found = undefined;
+        const got = try scanAll(img, &scratch, &out, .{});
+        try t.expectEqual(@as(usize, max_symbols), got.found.len);
+    }
+    // 16 unreadable symbols: 48 finders, hundreds of plausible triples, none readable; the search
+    // stops after `tried.len` attempts.
+    {
+        const w = 348;
+        var frame: [w * w]u8 = undefined;
+        var scratch: [scratchSize(w, w)]u8 = undefined;
+        var m: qr.Matrix = undefined;
+        try qr.encode(&m, "TILE", .{ .ecc = .quartile });
+        wreck(&m);
+        var p: [128 * 128]u8 = undefined;
+        const tile = render(&m, 3, &p);
+        @memset(&frame, 255);
+        for (0..4) |r| {
+            for (0..4) |c| blit(&frame, w, tile, c * 87, r * 87);
+        }
+        const img: Image = .{ .luma = &frame, .width = w, .height = w, .stride = w };
+        var out: [4]Found = undefined;
+        try t.expectError(Error.NotFound, scanAll(img, &scratch, &out, .{}));
+    }
+}
+
+test "scanAll: one unreadable symbol, in any slot of a grid, does not hide the five readable ones" {
+    const t = std.testing;
+    const w = 360;
+    const h = 240;
+    var frame: [w * h]u8 = undefined;
+    var scratch: [scratchSize(w, h)]u8 = undefined;
+    var mats: [6]qr.Matrix = undefined;
+    var pix: [6][128 * 128]u8 = undefined;
+    var imgs: [6]Image = undefined;
+    const names = [_][]const u8{ "S0", "S1", "S2", "S3", "S4", "S5" };
+    for (&mats, 0..) |*m, i| try qr.encode(m, names[i], .{ .ecc = .quartile });
+    var wr: qr.Matrix = undefined;
+    try qr.encode(&wr, "WRECKED", .{ .ecc = .quartile });
+    wreck(&wr);
+    var pw: [128 * 128]u8 = undefined;
+    const iw = render(&wr, 4, &pw);
+    for (&imgs, 0..) |*im, i| im.* = render(&mats[i], 4, &pix[i]);
+    for (0..6) |bad| {
+        @memset(&frame, 255);
+        var next: usize = 0;
+        for (0..6) |slot| {
+            const im = if (slot == bad) iw else blk: {
+                next += 1;
+                break :blk imgs[next - 1];
+            };
+            blit(&frame, w, im, (slot % 3) * 120 + 2, (slot / 3) * 120 + 2);
+        }
+        const img: Image = .{ .luma = &frame, .width = w, .height = h, .stride = w };
+        var out: [8]Found = undefined;
+        const got = try scanAll(img, &scratch, &out, .{});
+        try t.expectEqual(@as(usize, 5), got.found.len);
+        try t.expectEqual(@as(u64, 0x1f), try textMask(got.found, &names));
+    }
+}
+
+test "a symbol tilted about the horizontal axis reads well past 25 degrees" {
+    var pixels: [900 * 900]u8 = undefined;
+    var scratch: [scratchSize(900, 900)]u8 = undefined;
+    var out: [512]u8 = undefined;
+    var m: qr.Matrix = undefined;
+    const text = "https://example.com/a-longer-url-that-needs-a-bigger-symbol/12345";
+    try qr.encode(&m, text, .{ .ecc = .quartile });
+    for ([_]f32{ 27, 29 }) |deg| {
+        var side: u32 = 0;
+        const img = renderProjective(&m, 6, deg, false, &pixels, &side);
+        const found = try scan(img, &scratch);
+        var fm = found.matrix;
+        try std.testing.expectEqualStrings(text, try qr.decode(&fm, &out));
+    }
+}
