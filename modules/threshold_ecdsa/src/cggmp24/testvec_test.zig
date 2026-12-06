@@ -53,3 +53,18 @@ pub fn fixed(comptime n: usize, v: std.json.Value, keys: []const []const u8) [n]
     _ = bytes(&out, h);
     return out;
 }
+
+/// `s + 1 mod q` (tamper helper).
+pub fn scalarPlusOne(s: *const [32]u8) [32]u8 {
+    const Fq = std.crypto.ecc.Secp256k1.scalar.Scalar;
+    var one: [32]u8 = @splat(0);
+    one[31] = 1;
+    const a = Fq.fromBytes(s.*, .big) catch @panic("non-canonical");
+    return a.add(Fq.fromBytes(one, .big) catch unreachable).toBytes(.big);
+}
+
+/// The ring-Pedersen parameters under `f.aux`.
+pub fn aux(f: std.json.Value) !@import("common.zig").Aux {
+    const Aux = @import("common.zig").Aux;
+    return Aux.init(&int(f, &.{ "aux", "hat_n" }), &int(f, &.{ "aux", "s" }), &int(f, &.{ "aux", "t" }));
+}

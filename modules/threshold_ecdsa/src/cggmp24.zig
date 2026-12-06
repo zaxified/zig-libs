@@ -11,11 +11,24 @@ pub const params = @import("cggmp24/params.zig");
 pub const num = @import("cggmp24/num.zig");
 pub const encode = @import("cggmp24/encode.zig");
 pub const hashrng = @import("cggmp24/hashrng.zig");
+pub const common = @import("cggmp24/common.zig");
+pub const pi_sch = @import("cggmp24/pi_sch.zig");
+pub const pi_elog = @import("cggmp24/pi_elog.zig");
+pub const pi_enc = @import("cggmp24/pi_enc.zig");
+pub const pi_enc_elg = @import("cggmp24/pi_enc_elg.zig");
+pub const pi_aff_g = @import("cggmp24/pi_aff_g.zig");
 
 test {
     _ = params;
     _ = num;
     _ = encode;
     _ = hashrng;
+    _ = common;
+    _ = pi_sch;
+    _ = pi_elog;
+    _ = pi_enc;
+    _ = pi_enc_elg;
+    _ = pi_aff_g;
     _ = @import("cggmp24/encoding_test.zig");
+    _ = @import("cggmp24/transcript_test.zig");
 }
