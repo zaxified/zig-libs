@@ -576,7 +576,7 @@ const Corpus = struct {
 
     fn of(k: Kind) ![]const []const u8 {
         if (frames == null) {
-            const pa = std.heap.page_allocator;
+            const pa = std.heap.page_allocator; // global-alloc-ok: process-lifetime fuzz corpus cached across driver runs, outlives testing.allocator
             var s = try Samples.build(pa);
             var f: [std.enums.values(Kind).len][1][]const u8 = undefined;
             for (std.enums.values(Kind), 0..) |kk, j| {

@@ -282,9 +282,9 @@ test "cggmp24 presig store: the pool takes a presignature once; put wipes it; a 
 
 fn taker(st: ps.PresignatureStore, id: ps.PresignatureId, wins: *std.atomic.Value(usize), go: *std.atomic.Value(bool)) void {
     while (!go.load(.acquire)) std.atomic.spinLoopHint();
-    const got = st.vtable.take(st.ptr, id, std.heap.page_allocator) catch return;
+    const got = st.vtable.take(st.ptr, id, std.heap.page_allocator) catch return; // global-alloc-ok: a thread entry point; testing.allocator is not thread-safe
     if (got) |b| {
-        std.heap.page_allocator.free(b);
+        std.heap.page_allocator.free(b); // global-alloc-ok: frees the record taken above with the same allocator
         _ = wins.fetchAdd(1, .acq_rel);
     }
 }
