@@ -434,7 +434,7 @@ pub const module_list = [_]Module{
     .{ .name = "dkg", .libs = &.{"crypto"}, .deps = &.{ "threshold_ecdsa", "paillier" }, .heavy = true, .test_deps = &.{"testkit"} },
     .{ .name = "vdf", .libs = &.{"crypto"}, .deps = &.{"montint"}, .test_deps = &.{"testkit"} },
     .{ .name = "xeddsa", .libs = &.{"crypto"}, .deps = &.{"ct25519"}, .test_deps = &.{"testkit"} },
-    .{ .name = "x3dh", .libs = &.{"crypto"}, .deps = &.{ "xeddsa", "chachapoly", "entropy" }, .test_deps = &.{"testkit"} },
+    .{ .name = "x3dh", .libs = &.{"crypto"}, .deps = &.{ "xeddsa", "chachapoly", "entropy", "ct25519" }, .test_deps = &.{"testkit"} },
     .{ .name = "doubleratchet", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "entropy", "aescbc" }, .test_deps = &.{ "testkit", "x3dh" } },
     .{ .name = "mls", .libs = &.{"crypto"}, .deps = &.{ "hpke", "aesgcm", "p256", "p384", "p521", "ed448", "ct25519" }, .test_deps = &.{"testkit"} },
     .{ .name = "megolm", .libs = &.{"crypto"}, .deps = &.{ "aescbc", "entropy", "chachapoly", "b64ct", "ct25519" }, .test_deps = &.{"testkit"} },

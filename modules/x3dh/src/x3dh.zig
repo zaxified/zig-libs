@@ -70,6 +70,7 @@
 const std = @import("std");
 const initial_message = @import("initial_message.zig");
 const xeddsa = @import("xeddsa");
+const ct25519 = @import("ct25519");
 const entropy = @import("entropy");
 const burn = @import("burn.zig");
 const X25519 = std.crypto.dh.X25519;
@@ -702,9 +703,11 @@ pub fn Protocol(comptime profile: Profile) type {
         pub fn verifyPreKey(wire_identity: [key_length]u8, spk_public: *const [key_length]u8, sig: xeddsa.Signature) bool {
             switch (profile.identity_encoding) {
                 .x25519 => return xeddsa.verify(wire_identity, spk_public, sig),
+                // Strict rule (cofactorless, small-order key or R refused, canonical key), as libsodium's
+                // crypto_sign_verify_detached and ed25519-dalek's verify_strict; honest signatures all pass.
                 .ed25519 => {
                     const pk = std.crypto.sign.Ed25519.PublicKey.fromBytes(wire_identity) catch return false;
-                    std.crypto.sign.Ed25519.Signature.fromBytes(sig).verify(spk_public, pk) catch return false;
+                    ct25519.verifyEd25519Dalek(sig, spk_public, pk.bytes) catch return false;
                     return true;
                 },
             }

@@ -55,6 +55,7 @@ modules/mlkem/src/kem.zig	1
 modules/mls/src/keyschedule.zig	2
 # mqtt 2026-10-17: acl.zig Passwords.verify compares the derived PBKDF2 hash with timing_safe.eql; the 15 plain compares are rule keywords, topics and usernames (public).
 modules/mqtt/src/acl.zig	1
+modules/omemo/src/payload.zig	1
 # opaque 2026-11-13: the protocol moved from root.zig into protocol.zig (comptime suite generic); same compares, same count.
 modules/opaque/src/protocol.zig	3
 # 2026-12-04: 1 -> 2, the gate now counts timing_safe.compare (already used here).

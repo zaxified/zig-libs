@@ -1178,7 +1178,7 @@ hpke	ReleaseFast	onestage	1	0	223b630a3d4335c6	98f6996d0d949c61
 xeddsa	ReleaseFast	sign	1	1	73663b7c595a0281	b2a0053066d93a75
 # 2026-12-06 — doubleratchet generic over Suite (default suite byte-identical): same counts, same contexts (std X25519 ladder + chachapoly tag verdict) -> digest re-pinned. CBC-HMAC / chains paths have no ctgrind target yet.
 # 2026-12-06 — fromBytes accepts a fresh init-from-chain sender (decoder only): same contexts, digest re-pinned.
-doubleratchet	ReleaseFast	ratchet	1	2	debc61145bc4df1b	92ab00fad0ce5c41
+doubleratchet	ReleaseFast	ratchet	1	2	aa3e40c83dbf3c35	92ab00fad0ce5c41
 # sphinx construct 10 -> 8 (re-pin 2026-09-15): its two ECDH `k256.mul` calls
 # (core.zig `deriveHopSecretsBody`) read 2 contexts each on the old ladder and 1 each now --
 # `rejectIdentity` at group.zig via `mulInner`, exactly k256/mul's 2 -> 1.

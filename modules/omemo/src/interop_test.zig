@@ -15,8 +15,10 @@
 //! generated.
 //!
 //! LIVE (`OMEMO_INTEROP_LIVE=<abs path of tools/twomemo>`, after `setup.sh`): runs both scenarios end
-//! to end, spawning `stage.sh` for twomemo's stages and (re)writing the fixtures. Needs `--fresh` with
-//! `scripts/modtest`.
+//! to end, spawning `stage.sh` for twomemo's stages. It writes its exchange into
+//! `OMEMO_INTEROP_OUT` (absolute; default `.zig-cache/omemo-live` of the repo), never into the source
+//! tree: to refresh the committed fixtures, point `OMEMO_INTEROP_OUT` at `src/testdata/twomemo`.
+//! Needs `--fresh` with `scripts/modtest`.
 
 const std = @import("std");
 const testing = std.testing;
@@ -415,24 +417,29 @@ test "replay: Zig Alice -> twomemo Bob" {
 fn harness(env: Env, live_root: []const u8, stage: []const u8) !void {
     const script = try std.fmt.allocPrint(a, "{s}/stage.sh", .{live_root});
     defer a.free(script);
-    const fixtures = try std.fmt.allocPrint(a, "{s}/../../src/testdata/twomemo", .{live_root});
-    defer a.free(fixtures);
-    const r = try std.process.run(a, env.io, .{ .argv = &.{ "bash", script, stage, env.scn, fixtures } });
+    const r = try std.process.run(a, env.io, .{ .argv = &.{ "bash", script, stage, env.scn, env.dir.? } });
     defer a.free(r.stdout);
     defer a.free(r.stderr);
     if (r.term != .exited or r.term.exited != 0) {
         std.debug.print("harness {s} {s} failed:\n{s}\n{s}\n", .{ stage, env.scn, r.stdout, r.stderr });
         return error.HarnessFailed;
     }
-    std.debug.print("{s}", .{r.stdout});
 }
 
 test "live: both scenarios against the twomemo harness (OMEMO_INTEROP_LIVE)" {
     const root = std.testing.environ.getPosix("OMEMO_INTEROP_LIVE") orelse return error.SkipZigTest;
     var th = std.Io.Threaded.init(a, .{});
     defer th.deinit();
-    const dir = try std.fmt.allocPrint(a, "{s}/../../src/testdata/twomemo", .{root});
+    const dir = if (std.testing.environ.getPosix("OMEMO_INTEROP_OUT")) |o|
+        try a.dupe(u8, o)
+    else
+        try std.fmt.allocPrint(a, "{s}/../../../../.zig-cache/omemo-live", .{root});
     defer a.free(dir);
+    inline for (.{ "a", "b" }) |scn| {
+        const sub_dir = try std.fmt.allocPrint(a, "{s}/" ++ scn, .{dir});
+        defer a.free(sub_dir);
+        try std.Io.Dir.cwd().createDirPath(th.io(), sub_dir);
+    }
     {
         const env: Env = .{ .io = th.io(), .scn = "a", .dir = dir };
         try stageA0(env);

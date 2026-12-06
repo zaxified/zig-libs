@@ -44,8 +44,10 @@ pub const meta = .{
     .model_after = "X3DH (signal.org/docs/specifications/x3dh) + PQXDH (signal.org/docs/specifications/pqxdh, over std.crypto.kem.ml_kem.MLKem1024 -- FIPS 203 final, NOT the round-3 Kyber the spec text still names); std.crypto.dh.X25519 supplies the DH, std.crypto.kdf.hkdf.HkdfSha256 the KDF, the xeddsa sibling the prekey signatures, the chachapoly sibling (byte-exact to std.crypto.aead.chacha_poly.ChaCha20Poly1305) the initial-message AEAD",
     // xeddsa: signs/verifies the signed prekeys. chachapoly: the initial-message
     // AEAD. entropy: the seed behind `generateKeyPair`, i.e. every private key
-    // this module mints. Everything else is std.
-    .deps = .{ "xeddsa", "chachapoly", "entropy" },
+    // this module mints. ct25519: the strict Ed25519 check of an Ed25519-encoded
+    // identity's prekey signature (`Profile.identity_encoding = .ed25519`, OMEMO 2).
+    // Everything else is std.
+    .deps = .{ "xeddsa", "chachapoly", "entropy", "ct25519" },
 };
 
 pub const x3dh = @import("x3dh.zig");
@@ -102,8 +104,9 @@ test {
     _ = @import("stackprobe_test.zig");
 }
 
-test "meta.deps is exactly {xeddsa, chachapoly, entropy}" {
-    try std.testing.expectEqual(@as(usize, 3), meta.deps.len);
+test "meta.deps is exactly {xeddsa, chachapoly, entropy, ct25519}" {
+    try std.testing.expectEqual(@as(usize, 4), meta.deps.len);
+    try std.testing.expectEqualStrings("ct25519", meta.deps[3]);
     try std.testing.expectEqualStrings("xeddsa", meta.deps[0]);
     try std.testing.expectEqualStrings("chachapoly", meta.deps[1]);
     try std.testing.expectEqualStrings("entropy", meta.deps[2]);

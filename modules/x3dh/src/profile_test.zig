@@ -137,3 +137,31 @@ test "OMEMO profile: no one-time prekey is refused on both sides; bad signature 
     bundle.signed_prekey_signature = xeddsa.sign(&x_ik.secret_key, &spk.key_pair.public_key, @splat(3));
     try std.testing.expectError(error.SignedPreKeyVerificationFailed, P.initiate(&alice, bundle, io, &raw));
 }
+
+test "OMEMO profile: verifyPreKey refuses a small-order-R signature that std's cofactored verify accepts" {
+    // s = H(R, A, spk) * a with R of order 4 (y = 0): 8sB = 8hA holds, sB = R + hA does not.
+    const Sha512 = std.crypto.hash.sha2.Sha512;
+    const scalar = std.crypto.ecc.Edwards25519.scalar;
+    const P = x3dh.Protocol(x3dh.omemo_profile);
+    const kp = try Ed25519.KeyPair.generateDeterministic(@splat(0x24));
+    const spk: [32]u8 = @splat(0x09);
+    const honest = (try kp.sign(&spk, null)).toBytes();
+    try std.testing.expect(P.verifyPreKey(kp.public_key.bytes, &spk, honest));
+    const r: [32]u8 = @splat(0);
+    var az: [64]u8 = undefined;
+    Sha512.hash(kp.secret_key.bytes[0..32], &az, .{});
+    var sk: [32]u8 = az[0..32].*;
+    scalar.clamp(&sk);
+    sk = scalar.reduce(sk);
+    var h = Sha512.init(.{});
+    h.update(&r);
+    h.update(&kp.public_key.bytes);
+    h.update(&spk);
+    var hram: [64]u8 = undefined;
+    h.final(&hram);
+    var sig: [64]u8 = undefined;
+    sig[0..32].* = r;
+    sig[32..64].* = scalar.mul(scalar.reduce64(hram), sk);
+    try Ed25519.Signature.fromBytes(sig).verify(&spk, kp.public_key); // precondition: the cofactored rule takes it
+    try std.testing.expect(!P.verifyPreKey(kp.public_key.bytes, &spk, sig));
+}

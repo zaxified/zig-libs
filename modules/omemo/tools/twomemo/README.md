@@ -44,5 +44,8 @@ All are wheels (cp314, manylinux x86_64 or pure); `top.txt` is the list of top-l
     # live run, regenerates the fixtures and checks both directions
     OMEMO_INTEROP_LIVE=$PWD/modules/omemo/tools/twomemo hw run --slots 1 --name e3-live -- scripts/modtest omemo --fresh
 
+The live run writes its exchange into `.zig-cache/omemo-live` (or `OMEMO_INTEROP_OUT`, absolute). To refresh the
+committed fixtures, add `OMEMO_INTEROP_OUT=$PWD/modules/omemo/src/testdata/twomemo` and review the diff.
+
 `stage.sh <stage> <scenario> <fixtures-dir>` runs one Python stage; the Zig side of the live
 test calls it between its own stages.
