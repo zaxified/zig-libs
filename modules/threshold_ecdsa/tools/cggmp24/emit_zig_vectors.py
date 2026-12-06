@@ -10,6 +10,11 @@ Deterministic (sorted keys, no timestamps): rerunning it on unchanged fixtures
 gives a byte-identical file.
 
     python3 -I emit_zig_vectors.py            # from this directory
+
+Also writes ../../src/cggmp24/testdata/protocols.json (P3): the keygen, presign and sign
+transcripts, one party's view of the aux-info run (needs the gitignored
+fixtures/full/aux_info.json, regenerated deterministically by the oracle), the primes and the
+aux-info summary.
 """
 
 import json
@@ -302,5 +307,196 @@ def main():
     print(f"wrote {os.path.relpath(OUT, HERE)}: {os.path.getsize(OUT)} bytes, transcript proofs {kinds}", file=sys.stderr)
 
 
+# ---------------------------------------------------------------------------------------------
+# P3: protocol transcripts for the Zig party tests (testdata/protocols.json)
+#
+# Integers here are signed BASE64 of the big-endian magnitude ("-" prefix when negative):
+# 4/3 of the raw size instead of hex's 2x, which keeps the aux-info view under budget.
+
+import base64
+
+OUT_P3 = os.path.join(HERE, "..", "..", "src", "cggmp24", "testdata", "protocols.json")
+AUX_VIEW_PARTY = 1
+
+
+def b64(hex_signed):
+    neg = hex_signed.startswith("-")
+    mag = norm_hex(hex_signed[1:] if neg else hex_signed)
+    return ("-" if neg else "") + base64.b64encode(bytes.fromhex(mag)).decode()
+
+
+def bi(v):
+    """crate serde Integer -> signed base64."""
+    return b64(it(v))
+
+
+def byts(v):
+    """crate serde byte array (list of ints) or hex string -> hex."""
+    if isinstance(v, list):
+        return bytes(v).hex()
+    return v
+
+
+def enc_elg_proof(pr):
+    c, z = pr["commitment"], pr["proof"]
+    return {"commitment": {"s": bi(c["s"]), "t": bi(c["t"]), "d": bi(c["d"]), "y": pt(c["y"]), "z": pt(c["z"])},
+            "proof": {"z1": bi(z["z1"]), "z2": bi(z["z2"]), "z3": bi(z["z3"]), "w": sc(z["w"])}}
+
+
+def elog_proof(pr):
+    c, z = pr["commitment"], pr["proof"]
+    return {"commitment": {"a": pt(c["a"]), "n": pt(c["n"]), "b": pt(c["b"])}, "proof": {"z": sc(z["z"]), "u": sc(z["u"])}}
+
+
+def aff_proof(pr):
+    c, z = pr["commitment"], pr["proof"]
+    out = {"commitment": {k: bi(c[k]) for k in ("a", "b_y", "e", "s", "f", "t")},
+           "proof": {k: bi(z[k]) for k in ("z1", "z2", "z3", "z4", "w", "w_y")}}
+    out["commitment"]["b_x"] = pt(c["b_x"])
+    return out
+
+
+def mod_proof(pr):
+    return {"w": bi(pr["commitment"]["w"]),
+            "points": [{"x": bi(q["x"]), "a": q["a"], "b": q["b"], "z": bi(q["z"])} for q in pr["proof"]["points"]]}
+
+
+def fac_proof(pr):
+    c, z = pr["commitment"], pr["proof"]
+    return {"commitment": {k: bi(c[k]) for k in ("p", "q", "a", "b", "t")},
+            "proof": {k: bi(z[k]) for k in ("z1", "z2", "w1", "w2", "v")}}
+
+
+def p3_keygen(kg):
+    log = kg["transcript"]
+    n = kg["n"]
+    out = {"sid": kg["execution_id"], "n": n, "t": kg["t"], "rid": kg["rid_xor"],
+           "round1": [None] * n, "echo": [None] * n, "round2": [None] * n, "round3": [None] * n, "uni": []}
+    for m in log:
+        k, v = next(iter(m["msg"].items()))
+        j = m["from"]
+        if k == "Round1":
+            out["round1"][j] = byts(v["commitment"])
+        elif k == "ReliabilityCheck":
+            out["echo"][j] = byts(v)
+        elif k == "Round2Broad":
+            out["round2"][j] = {"rid": byts(v["rid"]), "f": [pt(x) for x in v["F"]], "sch_commit": pt(v["sch_commit"]),
+                                "decommit": byts(v["decommit"])}
+        elif k == "Round2Uni":
+            out["uni"].append({"from": j, "to": m["to"], "sigma": sc(v["sigma"])})
+        elif k == "Round3":
+            out["round3"][j] = sc(v["sch_proof"])
+        else:
+            raise ValueError(k)
+    out["outputs"] = [{"i": o["i"], "x": o["x"], "shared_public_key": compress(o["shared_public_key"]),
+                       "public_shares": [compress(x) for x in o["public_shares"]],
+                       "min_signers": o["vss_setup"]["min_signers"]} for o in kg["outputs_secret_test_shares"]]
+    return out
+
+
+def p3_aux_view(aux, party):
+    """Everything party `party` receives in the aux-info run, plus its own public round-2
+    fields (its own Πprm is left out) and the remaining parties' Πfac proofs."""
+    log = aux["transcript"]
+    n = len(aux["outputs"])
+    out = {"sid": aux["execution_id"], "n": n, "party": party, "rho": aux["rho_xor"],
+           "round1": [None] * n, "echo": [None] * n, "round2": [None] * n, "round3": [None] * n, "other_fac": []}
+    for m in log:
+        k, v = next(iter(m["msg"].items()))
+        j = m["from"]
+        if k == "Round1":
+            out["round1"][j] = byts(v["commitment"])
+        elif k == "ReliabilityCheck":
+            out["echo"][j] = byts(v)
+        elif k == "Round2":
+            r = {"N": bi(v["N"]), "hat_N": bi(v["hat_N"]), "s": bi(v["s"]), "t": bi(v["t"]),
+                 "rho_bytes": byts(v["rho_bytes"]), "decommit": byts(v["decommit"])}
+            if j != party:
+                r["params_proof"] = {"commitment": [bi(x) for x in v["params_proof"]["commitment"]],
+                                     "zs": [bi(x) for x in v["params_proof"]["zs"]]}
+            out["round2"][j] = r
+        elif k == "Round3":
+            if m["to"] == party:
+                out["round3"][j] = {"mod_proof": mod_proof(v["mod_proof"]), "fac_proof": fac_proof(v["fac_proof"])}
+            else:
+                out["other_fac"].append({"from": j, "to": m["to"], "fac_proof": fac_proof(v["fac_proof"])})
+        else:
+            raise ValueError(k)
+    o = aux["outputs"][party]
+    out["output"] = {"N": [bi(x) for x in o["N"]],
+                     "pedersen": [{"hat_N": bi(q["hat_N"]), "s": bi(q["s"]), "t": bi(q["t"])} for q in o["pedersen_params"]]}
+    return out
+
+
+def p3_signing(full, prot_part):
+    log = full["transcript"]
+    t = len(full["signers_keygen_indices"])
+    out = {"sid": full["execution_id"], "signers": full["signers_keygen_indices"],
+           "data_to_sign": full["data_to_sign_scalar"],
+           "round1a": [None] * t, "round1b": [], "echo": [None] * t, "round2": [], "round3": [None] * t,
+           "round4": [None] * t}
+    for m in log:
+        k, v = next(iter(m["msg"].items()))
+        j = m["from"]
+        if k == "Round1a":
+            out["round1a"][j] = {"K": bi(v["K"]), "G": bi(v["G"]), **{x: pt(v[x]) for x in ("Y", "A1", "A2", "B1", "B2")}}
+        elif k == "Round1b":
+            out["round1b"].append({"from": j, "to": m["to"], "psi0": enc_elg_proof(v["psi0"]), "psi1": enc_elg_proof(v["psi1"])})
+        elif k == "ReliabilityCheck":
+            out["echo"][j] = byts(v)
+        elif k == "Round2":
+            out["round2"].append({"from": j, "to": m["to"], "Gamma": pt(v["Gamma"]),
+                                  **{x: bi(v[x]) for x in ("D", "F", "hat_D", "hat_F")},
+                                  "tilde_psi": elog_proof(v["tilde_psi"]), "psi_j": aff_proof(v["psi_j"]),
+                                  "hat_psi_j": aff_proof(v["hat_psi_j"])})
+        elif k == "Round3":
+            out["round3"][j] = {"delta": sc(v["delta"]), "S": pt(v["S"]), "Delta": pt(v["Delta"]),
+                                "psi_prime": elog_proof(v["psi_prime"])}
+        elif k == "Round4":
+            out["round4"][j] = sc(v["partial_sig"]["sigma"])
+        else:
+            raise ValueError(k)
+    if all(x is None for x in out["round4"]):
+        del out["round4"]
+    if "presignature_public_data_serde" in full:
+        pd = full["presignature_public_data_serde"]
+        out["public_data"] = {"Gamma": pt(pd["Gamma"]),
+                              "commitments": [{"tilde_Delta": pt(c["tilde_Delta"]), "tilde_S": pt(c["tilde_S"])} for c in pd["commitments"]]}
+        out["partial_signatures"] = full["partial_signatures"]
+        out["mu"] = full["rerandomization_mu"]
+    out["signature"] = {"r": full["signature"]["r"], "s": full["signature"]["s"]}
+    out["message_ascii"] = full["message_ascii"]
+    return out
+
+
+def p3_main():
+    aux_path = os.path.join(FIX, "full", "aux_info.json")
+    if not os.path.exists(aux_path):
+        sys.exit("fixtures/full/aux_info.json is missing (gitignored): regenerate it with the oracle first (README)")
+    aux = load(os.path.join("full", "aux_info.json"))
+    prot = load("protocols.json")
+    with open(os.path.join(HERE, "primes.json")) as f:
+        primes = json.load(f)
+    full = {k: load(os.path.join("full", k + ".json")) for k in ("keygen", "presign", "sign")}
+    vec = {
+        "what": "generated by tools/cggmp24/emit_zig_vectors.py from tools/cggmp24/fixtures + primes.json (cggmp24 0.7.0 oracle); "
+                "integers are signed base64 of the big-endian magnitude; do not edit",
+        "primes": [{k: b64(q[k]) for k in ("p", "q", "hat_p", "hat_q")} for q in primes["parties"]],
+        "aux": {"N": [b64(x) for x in prot["aux_info"]["N"]],
+                "pedersen": [{"hat_N": b64(r["hat_N"]), "s": b64(r["s"]), "t": b64(r["t"])} for r in prot["aux_info"]["ring_pedersen"]]},
+        "aux_view": p3_aux_view(aux, AUX_VIEW_PARTY),
+        "keygen": p3_keygen(full["keygen"]),
+        "presign": p3_signing(full["presign"], prot["presign"]),
+        "sign": p3_signing(full["sign"], prot["sign"]),
+    }
+    # the aux view's expected output equals the committed summary
+    assert vec["aux_view"]["output"]["N"] == vec["aux"]["N"]
+    with open(OUT_P3, "w") as f:
+        json.dump(vec, f, sort_keys=True, separators=(",", ":"))
+        f.write("\n")
+    print(f"wrote {os.path.relpath(OUT_P3, HERE)}: {os.path.getsize(OUT_P3)} bytes", file=sys.stderr)
+
+
 if __name__ == "__main__":
     main()
+    p3_main()

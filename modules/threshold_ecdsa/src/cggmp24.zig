@@ -20,6 +20,9 @@ pub const pi_aff_g = @import("cggmp24/pi_aff_g.zig");
 pub const pi_mod = @import("cggmp24/pi_mod.zig");
 pub const pi_fac = @import("cggmp24/pi_fac.zig");
 pub const pi_prm = @import("cggmp24/pi_prm.zig");
+pub const protocol = @import("cggmp24/protocol.zig");
+pub const aux_info = @import("cggmp24/aux_info.zig");
+pub const keygen = @import("cggmp24/keygen.zig");
 
 test {
     _ = params;
@@ -35,6 +38,10 @@ test {
     _ = pi_mod;
     _ = pi_fac;
     _ = pi_prm;
+    _ = protocol;
+    _ = aux_info;
+    _ = keygen;
     _ = @import("cggmp24/encoding_test.zig");
     _ = @import("cggmp24/transcript_test.zig");
+    _ = @import("cggmp24/protocol_test.zig");
 }

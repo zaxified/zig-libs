@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: MIT
+
+//! What the cggmp24 protocols (aux info, threshold keygen, signing) share: party
+//! indices and blame, the reliable-broadcast echo hash, Lagrange coefficients, the
+//! scalar ↔ signed-integer maps, Paillier decryption, the ring-Pedersen parameters
+//! and the key share / aux info outputs.
+//!
+//! The protocols are caller-driven state machines: a party object with one function per
+//! round that takes the round's received messages (a slice indexed by party, the own
+//! slot ignored) and writes the messages to send. No I/O, no threads; allocation through
+//! the caller's allocator.
+
+const std = @import("std");
+const common = @import("common.zig");
+const encode = @import("encode.zig");
+const num = @import("num.zig");
+const params = @import("params.zig");
+const Int = num.Int;
+const Elem = num.Elem;
+const Dm = num.Dm;
+const Encoder = encode.Encoder;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+pub const Secp256k1 = common.Secp256k1;
+pub const Fq = common.Fq;
+
+/// Party count bound of this layer: blame is a `u64` bitmask.
+pub const max_parties: u16 = 64;
+
+/// Parties a failed check blames (bit `j` = party `j`), as the crate's `collect_blame`
+/// lists every failing party, not only the first.
+pub const Blame = u64;
+
+pub fn bit(j: usize) Blame {
+    return @as(Blame, 1) << @intCast(j);
+}
+
+pub fn xorInto(acc: *[32]u8, b: *const [32]u8) void {
+    for (acc, b) |*a, x| a.* ^= x;
+}
+
+/// `udigest::hash_iter::<Sha256>(items.map(|m| Echo { sid, <field>: m }))` — the reliable
+/// broadcast check of every protocol (`echo_round` structs). `encodeItem` writes one
+/// message's udigest encoding.
+pub fn echoHash(
+    sid: []const u8,
+    comptime echo_tag: []const u8,
+    comptime field: []const u8,
+    ctx: anytype,
+    n: usize,
+    comptime encodeItem: fn (@TypeOf(ctx), usize, Encoder) void,
+) [32]u8 {
+    var h = Sha256.init(.{});
+    const e = Encoder.hashing(&h);
+    for (0..n) |j| {
+        e.leaf("sid");
+        e.executionId(sid);
+        e.leaf(field);
+        encodeItem(ctx, j, e);
+        e.structEnd(2, echo_tag);
+    }
+    e.listEndTagged(n, "udigest.list");
+    return h.finalResult();
+}
+
+// ── scalars ──────────────────────────────────────────────────────────────────────────
+
+pub fn scalar(b: *const [32]u8) error{InvalidScalar}!Fq {
+    return Fq.fromBytes(b.*, .big) catch error.InvalidScalar;
+}
+
+pub fn scalarFromU64(x: u64) Fq {
+    var b: [32]u8 = @splat(0);
+    std.mem.writeInt(u64, b[24..32], x, .big);
+    return Fq.fromBytes(b, .big) catch unreachable;
+}
+
+/// `lagrange_coefficient_at_zero(j, xs)` (`generic-ec-zkp/src/polynomial.rs:369-385`):
+/// `Π_{m≠j} x_m / Π_{m≠j} (x_m − x_j)`; null when two `xs` coincide. Public values.
+pub fn lagrangeAtZero(j: usize, xs: []const Fq) ?Fq {
+    var nom = Fq.one;
+    var den = Fq.one;
+    for (xs, 0..) |x, m| {
+        if (m == j) continue;
+        nom = nom.mul(x);
+        den = den.mul(x.sub(xs[j]));
+    }
+    if (den.isZero()) return null;
+    const r = nom.mul(den.invert());
+    if (r.isZero()) return null;
+    return r;
+}
+
+/// The crate's `scalar_to_pm_bignumber` (`cggmp24/src/utils.rs:15-24`): the scalar as an
+/// integer in `[−(q−1)/2, (q−1)/2]`. Constant time.
+pub fn scalarToPm(s: *const [32]u8) Int {
+    const x = Int.fromMagnitudeBE(false, s) catch unreachable;
+    const q = Int.fromMagnitudeBE(false, &params.q_be) catch unreachable;
+    const half = q.shr1(); // (q − 1)/2, q odd
+    var neg = x.sub(&q);
+    defer neg.wipe();
+    return Int.select(half.lessThan(&x), &neg, &x);
+}
+
+/// The x coordinate of a non-identity point reduced mod q (`Point::x().to_scalar()`).
+pub fn xScalar(p: Secp256k1) [32]u8 {
+    const x = p.affineCoordinates().x.toBytes(.big);
+    var wide: [64]u8 = @splat(0);
+    wide[32..].* = x;
+    return Secp256k1.scalar.reduce64(wide, .big);
+}
+
+pub fn point(b: *const [33]u8) error{InvalidPoint}!Secp256k1 {
+    return common.pointFromSec1(b);
+}
+
+pub fn gTimes(s: *const [32]u8) Secp256k1 {
+    return common.mulSecret(Secp256k1.basePoint, s);
+}
+
+// ── Paillier decryption ──────────────────────────────────────────────────────────────
+
+/// A Paillier secret key from the primes `p`, `q` (the party's own aux info).
+/// Decryption is `m = L(c^φ mod N²) · φ⁻¹ mod N`, the exact division `L(a) = (a−1)/N`
+/// done as a multiplication by `N⁻¹ mod 2^3072` (exact because `a ≡ 1 mod N`), and the
+/// result centred like fast-paillier's `decrypt` (`2m ≥ N → m − N`,
+/// `fast-paillier/src/decryption_key.rs:75-97`). Constant time in `c`'s plaintext.
+pub const PaillierSecret = struct {
+    key: num.PaillierKey,
+    phi: Int,
+    mu: Elem,
+    n_inv: Int,
+
+    pub const Error = error{InvalidInput};
+
+    pub fn init(p: *const Int, q: *const Int, out: *PaillierSecret) Error!void {
+        const n = p.mul(q);
+        out.key = num.PaillierKey.fromInt(&n) catch return error.InvalidInput;
+        const one = Int.fromU64(1);
+        out.phi = p.sub(&one).mul(&q.sub(&one));
+        const pe = num.reduce(&out.key.n, &out.phi);
+        if (!out.key.n.inverse(&pe, &out.mu)) {
+            out.wipe();
+            return error.InvalidInput;
+        }
+        // N⁻¹ mod 2^8192 by Newton (public): x ← x·(2 − N·x), 3 → 6 → … ≥ 3072 bits.
+        var x = n;
+        const two = Int.fromU64(2);
+        for (0..11) |_| x = x.mul(&two.sub(&n.mul(&x)));
+        out.n_inv = x;
+    }
+
+    pub fn wipe(self: *PaillierSecret) void {
+        self.phi.wipe();
+        std.crypto.secureZero(u64, &self.mu);
+    }
+
+    /// Decrypts a PUBLIC ciphertext into `out` (a secret, `|out| ≤ N/2`).
+    /// `error.InvalidInput` if `c ∉ Z*_{N²}` (fast-paillier's check).
+    pub fn decrypt(self: *const PaillierSecret, c: *const Int, out: *Int) Error!void {
+        if (!num.inMultGroup(&self.key.nn, c)) return error.InvalidInput;
+        const ce = c.toElem() catch unreachable;
+        var a = num.powSecret(&self.key.nn, &ce, &self.phi, params.modulus_bits_max) catch return error.InvalidInput;
+        defer std.crypto.secureZero(u64, &a);
+        var a1 = Int.fromElem(&a).sub(&Int.fromU64(1));
+        defer a1.wipe();
+        var l = a1.mul(&self.n_inv);
+        defer l.wipe();
+        for (l.v[params.modulus_bits_max / 64 ..]) |*w| w.* = 0;
+        var le = l.toElem() catch unreachable;
+        defer std.crypto.secureZero(u64, &le);
+        var m = self.key.n.mul(&le, &self.mu);
+        defer std.crypto.secureZero(u64, &m);
+        var mi = Int.fromElem(&m);
+        defer mi.wipe();
+        var neg = mi.sub(&self.key.n_int);
+        defer neg.wipe();
+        const twice = mi.add(&mi);
+        out.* = Int.select(!twice.lessThan(&self.key.n_int), &neg, &mi);
+    }
+};
+
+// ── outputs ──────────────────────────────────────────────────────────────────────────
+
+/// A party's ring-Pedersen parameters `(N̂, s, t)` (crate `PedersenParams`).
+pub const PedersenParams = struct {
+    hat_n: Int,
+    s: Int,
+    t: Int,
+
+    pub fn aux(self: *const PedersenParams) common.ProveError!common.Aux {
+        return common.Aux.init(&self.hat_n, &self.s, &self.t);
+    }
+};
+
+/// The aux-info output (crate `AuxInfo`): the party's own Paillier primes `p`, `q`
+/// (secret) and every party's `N_j` and ring-Pedersen parameters.
+pub const AuxInfo = struct {
+    allocator: std.mem.Allocator,
+    p: Int,
+    q: Int,
+    n: []Int,
+    pedersen: []PedersenParams,
+
+    pub fn deinit(self: *AuxInfo) void {
+        self.p.wipe();
+        self.q.wipe();
+        self.allocator.free(self.n);
+        self.allocator.free(self.pedersen);
+        self.* = undefined;
+    }
+};
+
+/// The keygen output (crate `CoreKeyShare` with `vss_setup = {min_signers: t, I: 1..n}`).
+pub const CoreKeyShare = struct {
+    allocator: std.mem.Allocator,
+    i: u16,
+    t: u16,
+    shared_public_key: [33]u8,
+    public_shares: [][33]u8,
+    /// The secret share `x_i` (`x_i·G = public_shares[i]`).
+    x: [32]u8,
+
+    pub fn deinit(self: *CoreKeyShare) void {
+        std.crypto.secureZero(u8, &self.x);
+        self.allocator.free(self.public_shares);
+        self.* = undefined;
+    }
+};
+
+const testing = std.testing;
+
+test "Lagrange at zero interpolates a line" {
+    // f(x) = 5 + 3x at x = 1, 3 → f(0) = 5
+    const xs = [_]Fq{ scalarFromU64(1), scalarFromU64(3) };
+    const ys = [_]Fq{ scalarFromU64(8), scalarFromU64(14) };
+    const l0 = lagrangeAtZero(0, &xs).?;
+    const l1 = lagrangeAtZero(1, &xs).?;
+    try testing.expect(l0.mul(ys[0]).add(l1.mul(ys[1])).equivalent(scalarFromU64(5)));
+    try testing.expect(lagrangeAtZero(0, &.{ xs[0], xs[0] }) == null);
+}
+
+test "scalarToPm centres around zero" {
+    var minus_one = params.q_be;
+    minus_one[31] -= 1;
+    try testing.expect(scalarToPm(&minus_one).eql(&(try Int.fromHex("-1"))));
+    var five: [32]u8 = @splat(0);
+    five[31] = 5;
+    try testing.expect(scalarToPm(&five).eql(&Int.fromU64(5)));
+}
