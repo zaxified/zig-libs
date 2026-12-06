@@ -128,6 +128,11 @@ pub const EcdsaKeygenPhase = ecdsa_keygen.Phase;
 pub const ecdsa_refresh = @import("ecdsa_refresh.zig");
 pub const EcdsaRefresh = ecdsa_refresh.EcdsaRefresh;
 pub const EcdsaRefreshPhase = ecdsa_refresh.Phase;
+/// Threshold share refresh over `threshold_ecdsa.cggmp24` key shares, byte-exact against
+/// the UPSTREAM WORK-IN-PROGRESS crate `cggmp24-key-refresh` 0.7.0-alpha.4 at a pinned
+/// commit (`share_refresh.upstream_rev`). Upstream says not to use that crate in
+/// production yet; see the file's doc and SPEC.md § "Share refresh".
+pub const share_refresh = @import("share_refresh.zig");
 
 /// Redistribution of a `threshold_ecdsa` key to a new committee (`n'`, `t'`):
 /// the old committee deals its shares, the new one runs keygen's proven aux
@@ -386,6 +391,8 @@ test {
     _ = reshare;
     _ = echo;
     _ = snapshot;
+    _ = share_refresh;
+    _ = @import("share_refresh_test.zig");
     _ = @import("stackprobe_test.zig");
 }
 

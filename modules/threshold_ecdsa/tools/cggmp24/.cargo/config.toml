@@ -7,3 +7,9 @@ directory = "vendor"
 
 [net]
 offline = true
+
+# P-B (2026-12-06): the pinned upstream WIP crate cggmp24-key-refresh, vendored like the rest.
+[source."git+https://github.com/LFDT-Lockness/cggmp21?rev=04e1dd42afe3aad5d72348db730b0937411f7f66"]
+git = "https://github.com/LFDT-Lockness/cggmp21"
+rev = "04e1dd42afe3aad5d72348db730b0937411f7f66"
+replace-with = "vendored-sources"

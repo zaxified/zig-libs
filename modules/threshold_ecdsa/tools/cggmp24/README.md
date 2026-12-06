@@ -9,7 +9,10 @@ deterministic JSON fixtures. Later phases need these fixtures for three things:
 * every ZK proof with fixed prover randomness (P2);
 * complete protocol transcripts: aux info, threshold keygen, presigning and signing, for
   n = 3, t = 2 on secp256k1 (P3), and for (n, t) = (2, 2), (5, 3), (6, 4) (A5, see
-  [Coverage beyond n = 3, t = 2](#a5-coverage-beyond-n--3-t--2)).
+  [Coverage beyond n = 3, t = 2](#a5-coverage-beyond-n--3-t--2));
+* threshold share refresh (P-B) against the upstream WIP crate `cggmp24-key-refresh` at a
+  pinned git commit, in a separate build (`--features refresh`): see
+  [P-B: share refresh](#p-b-share-refresh---features-refresh-upstream-wip).
 
 The spec (`spec/main.tex` of the upstream repository) fixes the protocols but leaves
 `Encode[tag]`, `H` and the sampling from the PRG `G` abstract. The crate source turns them into
@@ -630,6 +633,133 @@ a7e05afc78ff7dd4ca59915f9c97e56632a2a43e3f60f545a4a335ec007772f3  fixtures/shape
 70051c8ed76b13d14fb95d4989f1351b454cf9b03974416ccf67f26de608e67c  ../../src/cggmp24/testdata/shapes.json
 ```
 
+## P-B: share refresh (`--features refresh`, upstream WIP)
+
+### The pin
+
+cggmp24 0.7.0 has no key refresh (`lib.rs:28-30`). Upstream develops it in the crate
+`cggmp24-key-refresh` **0.7.0-alpha.4**. That crate is not on crates.io, and its README
+says: "Key refresh crate is Work In Progress! Its security was not yet properly validated.
+Do not use it in production." It comes from the same repository, LFDT-Lockness/cggmp21
+(MIT OR Apache-2.0, Dfns). It is pinned as a git dependency to the full commit hash:
+
+| | |
+|---|---|
+| branch | `cggmp24/m` |
+| commit | `04e1dd42afe3aad5d72348db730b0937411f7f66` (2026-12-03, "Merge pull request #251 from LFDT-Lockness/private-fix-aug26-alpha4"), resolved on 2026-12-06 with `git ls-remote` |
+| crate | `cggmp24-key-refresh/` (threshold.rs, non_threshold.rs, utils.rs, errors.rs, lib.rs) |
+| spec | `spec/main.tex` § Key Refresh (lines 2300-2526 at that commit): §t-of-n refresh, Remark on concurrent operations (line 2306) |
+
+**Versions.** In the upstream workspace, the crate's path dependencies are cggmp24-keygen
+0.7.0 and key-share 0.7.1. At the pinned commit, their `src/` trees (and those of cggmp24
+and paillier-zk) are identical to the crates.io releases already vendored here
+(`diff -r`, 2026-12-06). `Cargo.toml` therefore patches the git source
+(`[patch."https://github.com/LFDT-Lockness/cggmp21"]`) back to those crates.io releases. The
+graph has one key-share and one cggmp24-keygen (`cargo tree --offline --locked -i
+key-share`), so a refreshed `IncompleteKeyShare` is the type that cggmp24 0.7.0 signs with.
+The upstream workspace's own `[patch.crates-io.fast-paillier]` (a git branch) applies only
+to the upstream workspace root, so it does not apply here.
+
+**Lockfile and vendor tree.** The procedure was:
+
+1. `cargo fetch --config net.offline=false` (with `CARGO_HOME=.cargo-home`). It added one
+   package to `Cargo.lock`: `cggmp24-key-refresh 0.7.0-alpha.4
+   (git+…?rev=04e1dd42…#04e1dd42…)`, plus its edge from the oracle.
+2. `cargo vendor --locked --respect-source-config` into a scratch directory.
+3. Only `vendor/cggmp24-key-refresh` was copied from that scratch directory. The other 119
+   crates stay as reviewed in P0.
+4. `.cargo/config.toml` gained the source replacement for the git source.
+
+Every other dependency of the crate was already vendored and locked: digest, displaydoc,
+futures-util, generic-ec(-zkp), hd-wallet, hex, rand_core 0.6.4, round-based, serde,
+serde_with 2.3.3, sha2, thiserror 1.0.69, udigest.
+
+### Foreign-code review of the new crate (2026-12-06, before the first build)
+
+The only new crate is `cggmp24-key-refresh` (Lockness/Dfns, the same project as cggmp24).
+
+| Check | Result |
+|---|---|
+| build script | none (`build = false` in the normalised manifest, no `build.rs`) |
+| proc-macro | no; it uses the derives of crates already reviewed in P0 (udigest-derive, round-based-derive, serde_derive, serde_with_macros, displaydoc, thiserror-impl 1.x) |
+| `unsafe` | none (`#![no_std]` crate, no `unsafe` block) |
+| fs / net / process / env | none (`rg 'std::(fs\|net\|process\|env)\|include_\|env!\|Command'` empty) |
+| new dependencies | none (the list above) |
+
+Verdict: benign. It is a pure protocol crate: `run_threshold_key_refresh` and
+`run_non_threshold_key_refresh` over round-based `Mpc`, plus message types and errors.
+
+### Build, fixtures and the reverse check
+
+```sh
+# from this directory: build (offline, vendored, locked); the feature implies spof (+ hd)
+hw run --slots 1 --name pb-cargo --timeout 3600 -- cargo build --release --offline --locked --features refresh --target-dir target/refresh
+# crate -> Zig: writes the dkg module's committed test data (~36 s for both shapes)
+hw run --slots 1 --name pb-fix --timeout 1800 -- ./target/refresh/release/cggmp24-oracle refresh-fixtures primes.json ../../../dkg/src/testdata/share_refresh.json
+# Zig -> crate: from the repository root, then from this directory
+mkdir -p .zig-cache/pb-zig-run
+CGGMP24_ZIG_TRANSCRIPT=$PWD/.zig-cache/pb-zig-run hw run --slots 1 --name pb-zig -- scripts/modtest dkg -Dtest-filter=share_refresh --fresh
+hw run --slots 1 --name pb-rev --timeout 1800 -- ./target/refresh/release/cggmp24-oracle refresh-reverse primes.json ../../../../.zig-cache/pb-zig-run
+```
+
+**Byte streams.** Every dealer and every party uses `rand_hash::HashRng<Sha256, &str>` over
+its own seed string, the same byte stream `cggmp24.spof` uses.
+- The crate's round 1 draws, in order: `y_ij` for every peer j (`SecretScalar::random`, 48
+  bytes), `s_i1 … s_i,t−1` (`Scalar::random`), τ_i1 … τ_i,t−1
+  (`prover_commits_ephemeral_secret`), `rid_i` (32 bytes) and `u_i` (32 bytes)
+  (`threshold.rs:222-249`).
+- The oracle replays each stream in that order and asserts that every Round2 equals the
+  replayed values.
+- A Zig `share_refresh.Party` on the same stream draws the same values, so the test drives
+  the real `init`, with no KAT-only entry point.
+
+| Shape | n | t | Dealer seed | Crate signing with the refreshed shares |
+|---|---|---|---|---|
+| `n3t2` | 3 | 2 | `zig-libs dkg share_refresh oracle: dealer n3t2` | signers [2, 0] |
+| `n5t3` | 5 | 3 | `… dealer n5t3` | signers [1, 3, 4] (A5's shape) |
+
+Party seeds are `zig-libs dkg share_refresh oracle: <shape> party <i>`; the execution ids are
+`zig-libs dkg share_refresh oracle: <shape>`. The input keys come from the trusted dealer with
+aux info from `primes.json` (parties 0..4), `hd_wallet(false)`.
+
+**`refresh-fixtures` asserts before it writes:**
+- the draws above;
+- every party's rid and public shares agree;
+- the shared key is unchanged;
+- `reconstruct_secret_key` of the new shares equals that of the dealt ones;
+- every x_i and X_i changed;
+- an old share with a new one interpolates to a wrong key;
+- the crate signs with `KeyShare::from_parts(new core, unchanged aux)`, and the signature
+  verifies (crate and k256).
+
+`modules/dkg/src/testdata/share_refresh.json` (70 KB, committed) carries:
+- the primes;
+- per shape: the seeds, the input shares, each party's draws, every message as hex and as
+  crate serde (`transcript`), the outputs (x*_i, X*, rid) and the crate's signature.
+
+**`refresh-reverse <primes.json> <dir>`** reads `zig_refresh_{n3t2,n5t3}.json`, which the
+dkg test "share_refresh zig-only run" writes on its own streams
+(`zig-libs dkg share_refresh zig run: …`).
+
+| Check | How |
+|---|---|
+| wire format | every message deserialises into `cggmp24_key_refresh::threshold::Msg`; the outputs (written by `cggmp24.interop.writeSecret`) deserialise as validated `IncompleteKeyShare` |
+| every view | for each party i, the crate's own `run_threshold_key_refresh`, on party i's stream and fed the Zig peers' messages (the transcript, in order), sends exactly the Zig party i's messages and outputs its key share (serde-equal) and rid |
+| the key | the dealer's key (rebuilt from the seed) is the Zig input key; `reconstruct_secret_key` of the Zig shares is unchanged |
+| tampering | party 0's crate view of party 1's changed decommitment / echo / masked share / Schnorr proof aborts with `InvalidDecommitment` / `Round1NotReliable` / `InvalidMaskedShare` / `InvalidSchnorrProof`, `faulty_party: 1` |
+| signing | the crate signs with `from_parts(Zig refreshed share, unchanged aux)` (signers [2, 0] and [1, 3, 4]); crate + k256 verify |
+
+Result 2026-12-06: `refresh-reverse: OK` (both shapes, 18 + 40 messages), report
+`refresh_reverse_report.json` in the run directory.
+
+Hashes (two `refresh-fixtures` runs byte-identical; the Zig files from one run):
+
+```
+e787f1f4a57acee5c0087a8e407136db7e2d18da2acb39504e53a1bce4c29b59  ../../../dkg/src/testdata/share_refresh.json
+b3a8cf2a28564f65e353f9428835044cf784c71f6b4c2d84eea0cdfadf79226a  zig_refresh_n3t2.json
+8be7a9f88d11126034ae9cc8b4ff8a0c4bb4cca7b49add6e3eeb4808ea10ab2b  zig_refresh_n5t3.json
+```
+
 ## What the spec leaves abstract and how the crate instantiates it
 
 Paths are relative to `vendor/`. `H` is SHA-256 everywhere for suite::Secp256k1
@@ -846,9 +976,11 @@ SecurityLevel192 (used for secp384r1) exists but is not exercised here.
 
 ## Not covered (and why)
 
-* **Key refresh.** `cggmp24/src/key_refresh.rs` in 0.7.0 implements only aux-info generation;
-  the crate README says key refresh is not supported. No `cggmp24-key-refresh` crate is part of
-  0.7.0's dependency tree. Nothing is fixtured yet.
+* **Key refresh in 0.7.0.** `cggmp24/src/key_refresh.rs` in 0.7.0 implements only aux-info
+  generation, and the crate README says that key refresh is not supported. Share refresh comes
+  from the separate upstream WIP crate: see [P-B](#p-b-share-refresh---features-refresh-upstream-wip).
+  The crate's non-threshold (n-out-of-n) refresh is not fixtured, because `CoreKeyShare` has no
+  additive form.
 * **Identifiable abort.** Not implemented by the crate.
 * **HD wallets** in the default build. They have their own build and modes: see
   [P5: HD wallets](#p5-hd-wallets).

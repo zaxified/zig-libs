@@ -1922,6 +1922,10 @@ mod data_to_sign;
 // reconstruction, src/spof.rs.
 #[cfg(feature = "spof")]
 mod spof;
+// P-B: threshold share refresh with the pinned upstream WIP crate cggmp24-key-refresh
+// (`--features refresh`, implies `spof`), src/refresh.rs.
+#[cfg(feature = "refresh")]
+mod refresh;
 
 // A5: shapes beyond n = 3, t = 2 (both builds; `hd-shape` only in the hd build).
 mod shapes;
@@ -1935,9 +1939,14 @@ fn main() {
         #[cfg(feature = "spof")]
         Some("spof-fixtures") if args.len() == 4 => spof::cmd_spof_fixtures(&PathBuf::from(&args[2]), &PathBuf::from(&args[3])),
         Some("hd-shape") if args.len() == 3 => shapes::cmd_hd_shape(&PathBuf::from(&args[2])),
+        #[cfg(feature = "refresh")]
+        Some("refresh-fixtures") if args.len() == 4 => refresh::cmd_refresh_fixtures(&PathBuf::from(&args[2]), &PathBuf::from(&args[3])),
+        #[cfg(feature = "refresh")]
+        Some("refresh-reverse") if args.len() == 4 => refresh::cmd_refresh_reverse(&PathBuf::from(&args[2]), &PathBuf::from(&args[3])),
         _ => {
             eprintln!("usage (hd build): cggmp24-oracle hd-fixtures <aux_info.json> <out_dir> | hd-reverse <zig_run_dir> <aux_info.json>");
             eprintln!("       | hd-shape <shapes_dir>");
+            eprintln!("       | refresh-fixtures <primes.json> <out.json> | refresh-reverse <primes.json> <zig_run_dir>   (--features refresh)");
             eprintln!("(primes / fixtures / reverse need the default build, see README.md)");
             std::process::exit(2);
         }

@@ -73,6 +73,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "cggmp24-key-refresh"
+version = "0.7.0-alpha.4"
+source = "git+https://github.com/LFDT-Lockness/cggmp21?rev=04e1dd42afe3aad5d72348db730b0937411f7f66#04e1dd42afe3aad5d72348db730b0937411f7f66"
+dependencies = [
+ "cggmp24-keygen",
+ "digest",
+ "displaydoc",
+ "futures-util",
+ "generic-ec",
+ "generic-ec-zkp",
+ "hd-wallet",
+ "hex",
+ "key-share",
+ "rand_core 0.6.4",
+ "round-based",
+ "serde",
+ "serde_with",
+ "sha2",
+ "thiserror 1.0.69",
+ "udigest",
+]
+
+[[package]]
 name = "cggmp24-keygen"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -100,6 +123,7 @@ name = "cggmp24-oracle"
 version = "0.1.0"
 dependencies = [
  "cggmp24",
+ "cggmp24-key-refresh",
  "cggmp24-keygen",
  "digest",
  "fast-paillier",

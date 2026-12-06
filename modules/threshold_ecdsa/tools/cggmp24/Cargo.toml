@@ -26,6 +26,12 @@ digest = { version = "0.10", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"
+# Threshold share refresh (P-B): the upstream WIP crate `cggmp24-key-refresh` 0.7.0-alpha.4, not
+# on crates.io, pinned to a full git commit of branch `cggmp24/m` (resolved 2026-12-06). Its
+# workspace path dependencies cggmp24-keygen 0.7.0 and key-share 0.7.1 have the same `src/` as the
+# crates.io releases vendored here; the [patch] below points them at those releases, so the
+# refreshed `CoreKeyShare` is the same type cggmp24 0.7.0 signs with. See README.md.
+cggmp24-key-refresh = { git = "https://github.com/LFDT-Lockness/cggmp21", rev = "04e1dd42afe3aad5d72348db730b0937411f7f66", optional = true, default-features = false, features = ["std", "hd-wallet"] }
 # Independent ECDSA verification of the threshold signature (RustCrypto).
 k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 
@@ -40,6 +46,15 @@ hd = ["cggmp24/hd-wallet"]
 # implies `hd`, so one binary covers the dealer with and without a chain code (src/spof.rs):
 #   cargo build --release --offline --locked --features spof --target-dir target/spof
 spof = ["cggmp24/spof", "hd"]
+# Share refresh (src/refresh.rs). Implies `spof`: the input keys come from the trusted dealer
+# with aux info from primes.json, which the Zig dealer reproduces byte for byte. key-refresh's
+# `hd-wallet` feature only carries `chain_code` through (key-share has the field with `hd`):
+#   cargo build --release --offline --locked --features refresh --target-dir target/refresh
+refresh = ["dep:cggmp24-key-refresh", "spof"]
+
+[patch."https://github.com/LFDT-Lockness/cggmp21"]
+cggmp24-keygen = { version = "=0.7.0" }
+key-share = { version = "=0.7.1" }
 
 [profile.release]
 debug = false
