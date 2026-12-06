@@ -402,3 +402,64 @@ test "fast path agrees with the general decode on random byte soup (upper, lower
         }
     }
 }
+
+test "flat tables and flagsOf equal the three-stage lookup across the flat boundary" {
+    var cp: u21 = 0;
+    while (cp < flat_n + 0x180) : (cp += 1) {
+        try std.testing.expectEqual(ucd.look(t.lower, cp), flatOrLook(.lower, cp));
+        try std.testing.expectEqual(ucd.look(t.upper, cp), flatOrLook(.upper, cp));
+        try std.testing.expectEqual(ucd.look(t.fold, cp), flatOrLook(.fold, cp));
+        try std.testing.expectEqual(ucd.look(t.title, cp), flatOrLook(.title, cp));
+        try std.testing.expectEqual(ucd.flags(cp), flagsOf(cp));
+    }
+    for ([_]u21{ 0x1E9E, 0xFFFF, 0x10400, 0x10FFFF }) |c| {
+        try std.testing.expectEqual(ucd.look(t.lower, c), flatOrLook(.lower, c));
+        try std.testing.expectEqual(ucd.look(t.upper, c), flatOrLook(.upper, c));
+        try std.testing.expectEqual(ucd.look(t.fold, c), flatOrLook(.fold, c));
+        try std.testing.expectEqual(ucd.flags(c), flagsOf(c));
+    }
+}
+
+test "fast path crosses the 256-byte emit buffer at every offset (ASCII runs and 2/3-byte units)" {
+    const a = std.testing.allocator;
+    const Unit = struct { in: []const u8, up: []const u8, lo: []const u8 };
+    const units = [_]Unit{
+        .{ .in = "a", .up = "A", .lo = "a" },
+        .{ .in = "Q", .up = "Q", .lo = "q" },
+        .{ .in = "7", .up = "7", .lo = "7" },
+        .{ .in = "\u{e9}", .up = "\u{c9}", .lo = "\u{e9}" },
+        .{ .in = "\u{c9}", .up = "\u{c9}", .lo = "\u{e9}" },
+        .{ .in = "\u{20ac}", .up = "\u{20ac}", .lo = "\u{20ac}" },
+        .{ .in = "\u{1d79}", .up = "\u{a77d}", .lo = "\u{1d79}" }, // 3-byte, maps to a 3-byte letter
+        .{ .in = "\u{1c4}", .up = "\u{1c4}", .lo = "\u{1c6}" },
+    };
+    var prng = std.Random.DefaultPrng.init(0x256);
+    const r = prng.random();
+    var in: std.ArrayList(u8) = .empty;
+    defer in.deinit(a);
+    var up: std.ArrayList(u8) = .empty;
+    defer up.deinit(a);
+    var lo: std.ArrayList(u8) = .empty;
+    defer lo.deinit(a);
+    for (0..6) |round| {
+        in.clearRetainingCapacity();
+        up.clearRetainingCapacity();
+        lo.clearRetainingCapacity();
+        // round 0: pure ASCII run; others: random mixes, long enough to cross the buffer many times
+        for (0..1500) |_| {
+            const u = if (round == 0) units[r.uintLessThan(usize, 3)] else units[r.uintLessThan(usize, units.len)];
+            try in.appendSlice(a, u.in);
+            try up.appendSlice(a, u.up);
+            try lo.appendSlice(a, u.lo);
+        }
+        const gu = try upper(a, in.items, .{});
+        defer a.free(gu);
+        try std.testing.expectEqualSlices(u8, up.items, gu);
+        const gl = try lower(a, in.items, .{});
+        defer a.free(gl);
+        try std.testing.expectEqualSlices(u8, lo.items, gl);
+        const gf = try casefold(a, in.items, .{});
+        defer a.free(gf);
+        try std.testing.expectEqualSlices(u8, lo.items, gf);
+    }
+}
