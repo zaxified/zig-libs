@@ -35,6 +35,13 @@ pub const sim = @import("cggmp24/sim.zig");
 /// `dangerous_to_wire` / `dangerous_from_wire`) bound to key, signer, path and key epoch,
 /// and a take-once `PresignaturePool` over a caller's `PresignatureStore`.
 pub const presignature_store = @import("cggmp24/presig_store.zig");
+/// The layer's own wire format: strict, versioned binary encodings of every protocol
+/// message, the presignature public data and the key material (secrets only through
+/// `encodeSecret` / `decodeSecret`), each with a documented maximum length.
+pub const codec = @import("cggmp24/codec.zig");
+/// The crate's serde JSON, written and read (interoperability with Rust parties and key
+/// material moved between the implementations).
+pub const interop = @import("cggmp24/interop.zig");
 
 test {
     _ = params;
@@ -58,6 +65,8 @@ test {
     _ = spof;
     _ = sim;
     _ = presignature_store;
+    _ = codec;
+    _ = interop;
     _ = @import("cggmp24/encoding_test.zig");
     _ = @import("cggmp24/transcript_test.zig");
     _ = @import("cggmp24/protocol_test.zig");
@@ -67,5 +76,7 @@ test {
     _ = @import("cggmp24/spof_test.zig");
     _ = @import("cggmp24/sim_test.zig");
     _ = @import("cggmp24/presig_store_test.zig");
+    _ = @import("cggmp24/codec_test.zig");
+    _ = @import("cggmp24/interop_test.zig");
     _ = @import("cggmp24/shapes_test.zig");
 }

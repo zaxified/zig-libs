@@ -195,7 +195,12 @@ process, for tests and examples. `cggmp24.presignature_store` persists presignat
 crate's `dangerous_to_wire`): `dangerousToBytes` consumes the in-memory presignature,
 `dangerousFromBytes` refuses a record of another key, signer, signer set, derivation path or
 key epoch and a damaged one, and `PresignaturePool` over a caller's `PresignatureStore` hands
-each stored presignature out once. The API is unreleased; see
+each stored presignature out once. `cggmp24.codec` is the layer's own wire format: a strict,
+versioned binary encoding of every message, the presignature public data and the key
+material (`encode` / `decode`, secrets only through `encodeSecret` / `decodeSecret`), each
+kind with a documented maximum length (`codec.maxLen`). `cggmp24.interop` writes and reads
+the crate's own serde JSON, for sessions with Rust parties and for moving key shares between
+the two implementations. The API is unreleased; see
 `SPEC.md` "cggmp24 layer".
 
 ## Not provided

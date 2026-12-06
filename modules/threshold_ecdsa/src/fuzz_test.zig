@@ -12,7 +12,9 @@
 //! `tecdsa-aux-params`, `tecdsa-key-share`, `tecdsa-element`,
 //! `tecdsa-ec-proofs`, `tecdsa-range-proof`, `tecdsa-mta-proof`,
 //! `tecdsa-mta-proof-wc`, `tecdsa-mod-proof`, `tecdsa-prm-proof`,
-//! `tecdsa-pdl-proof`, `tecdsa-fac-proof`, `tecdsa-presig`, `tecdsa-combine`.
+//! `tecdsa-pdl-proof`, `tecdsa-fac-proof`, `tecdsa-presig`, `tecdsa-combine`;
+//! the cggmp24 layer's binary decoders are `tecdsa-cggmp24-<kind>`
+//! (`cggmp24/codec_test.zig`).
 
 const std = @import("std");
 const testing = std.testing;

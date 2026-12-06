@@ -821,6 +821,57 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
     data, every seventh byte of the secret part, Γ, the header, truncation, a trailing byte,
     t = 1 and a repeated signer are refused; the pool takes once, wipes on a failed `put`,
     and a record taken under a wrong binding is gone.
+  - *Binary codec* (`codec.zig`, `cggmp24.codec`): the layer's own wire format, chosen
+    over the crate's serde as primary (owner, 2026-12-06). `version (1) ‖ kind ‖ fields`,
+    the fields in the crate's declaration order (one field list, `schema.zig`, drives this
+    codec and the JSON one); integers fixed width big-endian, a signed field with a sign
+    octet (negative zero refused), every width and power-of-two bound taken from the bound
+    the crate's verifier applies (residues 384 bytes, ciphertexts 768, primes 192, Πenc-elg
+    z1 ≤ 2^767, Πaff-g z2 ≤ 2^1791, …: `schema.Class`); points 33-byte compressed SEC1 (the
+    identity 33 zeros, refused where the crate's type is `NonZero`); scalars canonical;
+    bools and option flags 0/1; lists a u16 count within `max_parties`. Decoders check the
+    length against `maxLen(T)` first and every count against the remaining bytes before
+    they allocate, and refuse trailing bytes, another version or kind. They do not verify
+    proofs or check a value against a peer's modulus (the protocol does on receipt). The
+    secret types go only through `encodeSecret` / `decodeSecret` (compile error through
+    `encode`; `decodeSecret` validates — `CoreKeyShare.validate`, `AuxInfo.validate`, the
+    primes' size, oddness and distinctness — and zeroes its output on any error); their
+    public halves have kinds of their own (`KeyInfo`, `PublicAuxInfo`, `.of` views).
+    `Round2Uni` (σ_ij) is a message but a secret share: private channel, wipe the bytes.
+    Maximum lengths (bytes; fixed-size kinds are always exactly this): aux info Round1 34,
+    Echo 34, Round2 99 906, Round3 103 271; keygen Round1 34, Echo 34, Round2Broad 2 246
+    (64 parties, with a chain code), Round2Uni 34, Round3 34; signing Round1a 1 703,
+    Round1b 5 194, Echo 34, Round2 13 584, Round3 263, Round4 34; PresignaturePublicData
+    4 261; KeyInfo 2 184; PublicAuxInfo 98 310; CoreKeyShare (secret) 2 218; AuxInfo
+    (secret) 98 694; Primes (secret) 770. No sibling module fits (`keycodec` is DER/PEM key
+    files, `cbor`/`protobuf` self-describing). Tests (`codec_test.zig`): every kind from
+    the committed fixtures round-trips byte for byte, the size table, and each malformed
+    shape refused for every kind (trailing byte, truncation, version, kind, oversize) plus
+    per-field cases (sign octet 2, −0, the 2^767 bound inclusive, a non-canonical scalar,
+    a bad prefix, x ≥ p, the identity in a `NonZero`, bool 2, list counts 0/1/3/65/65535,
+    an option flag 2 or a missing option value, unequal aux lists, a key share whose x
+    does not match X_i, equal or even primes, a short N_j); the encoder refuses what the
+    decoder would (`InvalidValue`) and a short buffer (`BufferTooSmall`).
+  - *Crate-serde JSON* (`interop.zig`, `cggmp24.interop`): the crate's own `serde_json`
+    shapes, written and read, for a mixed session with Rust parties or moving key
+    material between the implementations — every message (`writeMessage`/`readMessage`,
+    the externally tagged `{"Round1a": …}`), `PresignaturePublicData`, and through
+    `writeSecret`/`readSecret` only `CoreKeyShare` (the crate's `IncompleteKeyShare`),
+    `AuxInfo` and the complete `KeyShare` (`{"core", "aux"}`, with `N_i = p·q` checked as
+    `KeyShare::from_parts` does). Written in the crate's field order with its encodings
+    (`{"radix":16,"value":…}` integers, uncompressed points, `Compact` key-share fields,
+    `null` multiexp/crt). Read with serde's leniencies (unknown fields ignored, a missing
+    `Option` is `None`, either SEC1 form, leading zeros) and otherwise the binary codec's
+    bounds, so whatever `read` accepts `codec.encode` can encode; radix other than 16,
+    another curve, `vss_setup.I` other than 1..n, duplicate keys and more than
+    `max_json_len` (1 MiB) are refused. Tests (`interop_test.zig`, the crate's transcripts
+    in `testdata/serde.json` written by `tools/cggmp24/emit_serde_fixture.py` from the
+    oracle's serde output): all 18 keygen messages, every presigning and signing message,
+    the three key shares and the presignature public data go crate JSON → Zig → binary →
+    Zig → JSON and equal the crate's text after sorting keys; the aux-info messages,
+    `AuxInfo` and `KeyShare` go Zig → JSON → Zig (no crate-serde aux transcript is
+    committed); the malformed shapes above. `zig_run_test.zig` still uses its own reader
+    (another work item edits that file; switching it over is open).
   - *Not here:* key refresh (0.7.0 has aux-info generation only), identifiable abort (not in
     the crate), hardened derivation (impossible without a secret key), n-out-of-n keygen.
   - **Verified in both directions.** Crate → Zig (`protocol_test.zig`, committed
@@ -1046,7 +1097,7 @@ GG20's "one-round" online signing is one round of messages, not one unit of work
 
 - **Hardened BIP-32 derivation.** It needs the private key; `childTweak` returns `error.HardenedIndex` for `index >= 2^31`, as multi-party-sig and cggmp24 do. Also not provided: SLIP-10 or other derivation schemes, multi-level path helpers (call `childTweak` per level with the previous chain code and `deriveChild`'s output key), additive (non-Shamir) share layouts.
 - **A "next index" after an invalid BIP-32 child.** `IL >= n` or an identity child key or share is `error.InvalidChildKey`, the verdict of the sibling `bip32` module; the case has probability about 2^-127.
-- **A claimed interop wire format.** The codecs are this module's own internal serialization; the proofs use a SHA-256 Fiat-Shamir transcript that is not byte-compatible with tss-lib's (SHA512/256 over Go big.Int bytes) or anyone else's, so a mixed signing session is impossible and no cross-implementation KAT for the proofs can exist. Key material and final signatures do interoperate with tss-lib (see Anchoring).
+- **A claimed interop wire format (the GG18/GG20 layer).** Its codecs are this module's own internal serialization (the cggmp24 layer has the crate's serde JSON as well, `cggmp24.interop`); the proofs use a SHA-256 Fiat-Shamir transcript that is not byte-compatible with tss-lib's (SHA512/256 over Go big.Int bytes) or anyone else's, so a mixed signing session is impossible and no cross-implementation KAT for the proofs can exist. Key material and final signatures do interoperate with tss-lib (see Anchoring).
 - **The `N > q⁷` floor on generic codec paths.** The `AuxParams`/`PublicKeys`/`KeyShare`/`paillier` `fromBytes*` codecs parse generic wire values, including the small toy moduli the serialization tests round-trip, and deliberately do not floor. The floor is a checked-path precondition applied where the parameters are consumed by a range proof (`root.paillierNMeetsFloor` / `nTildeMeetsFloor`, fail-closed at prove and verify entry points); `paillier` stays a general-purpose module and does not impose this threshold-ECDSA-specific floor.
 - **Retaining `lambda` in `generateAuxParams`.** The tuple's owner is a verifier of its own tuple, not a prover under its `N_tilde`; a party that needs to prove it well-formed uses `generateAuxParamsWithTrapdoor`.
 - **Opening `σ_i`, `w_i` or the Bob masks `ν'` in the §4.3 opening.** They stay closed; the opening proves what it must by DLEQ and by derived points (see "Design notes by feature").
@@ -1065,7 +1116,7 @@ GG20's "one-round" online signing is one round of messages, not one unit of work
 - **Run:** `scripts/modtest threshold_ecdsa` (Debug request; the module is `heavy` in the root `build.zig`, so a Debug request builds it at ReleaseSafe, where the `builtin.mode == .debug` guards on the 2048-bit fixtures do not fire; `-Dstrict-debug` forces genuine Debug and does skip them). The security-critical reject tests of the received-parameter validation are fast and run in every mode.
 - **Test classes by file.** `zkproofs.zig`: honest prove → verify, codec round trips that re-verify, the reject paths (out-of-range `a`/`b`/`β'` driven through the byte-level inner provers, tampered `c_A`/`c_B`, wrong witnesses, wrong public point, every mangled proof field, sub-floor `N`/`Ñ`, non-standard `Γ`), layout KATs for every Fiat-Shamir challenge (`rangeProofChallenge`, `mtaProofChallenge`, `mtaProofWcChallenge`, `pdlProofChallenge`, `Transcript.appendAuxParams`/`appendPaillierPublicKey`), the `Γ`-binding test, the Miller-Rabin table (Carmichael numbers, strong pseudoprimes). `aux_proofs.zig`: struct/codec/transcript determinism, the two crafted-parameter scenarios (a 3-prime `Ñ`, an `h2 ∉ ⟨h1⟩` pair: `validate` accepts, the proofs refuse), a tamper suite, completeness over a trapdoor-retaining tuple, the Πprm direction test, strict codec tests. `fac_proof.zig` / `aux_info.zig`: tss-lib's 2048-bit Paillier primes and aux tuples drive Πfac and Πmod(N) at full size (honest, codec round trip, context and verifier binding, every field tampered); the BitForge shape `N0 = 3·X` passes all three Πfac equations and is refused by the range check alone; a non-Blum two-prime `N` is refused by Πmod; a below-floor `N` by `verifyAnnouncement`; three tss-lib parties announce, cross-verify, prove factors pairwise and assemble shares. `mta.zig`: `α + β ≡ a·b` over random and edge inputs, the end-to-end checked round, a tampered `c_B` refused before decryption, the β'-blind regression. `presign.zig`: honest 2-of-3 (signers out of order) and 3-of-3, over bytes and prehashed messages; a presignature signs once; every deviation by one signer (each injected into its outgoing bytes or, for consistent-liar cases, its state) aborts every honest signer with the expected fault and culprit and secrets wiped; the `equivocate` and `noise` cases; `combine` naming a wrong share and refusing missing, duplicate and foreign ones; `init` refusing bad signer sets; the §4.3 openings (a lie in the last signer's opening, truncated openings, no mask in any opening, the echo round); the presignature codec and pool. `signing.zig`: the driver end to end, every subset, a signing set larger than `t`, bad inputs, the threaded path giving the same signature. `root.zig`: Shamir/Feldman self-consistency, `AuxParams.validate` cases, the BIP-32 vectors. Tests named `mut <id>: …` were written to kill specific mutants of the whole-module mutation run.
 - **Interop and anchors:** `src/tsslib_interop.zig` over `src/tsslib_vectors.zig`, produced by `tools/tsslib` (see its README for the field mapping); see Anchoring.
-- **Fuzz:** the deterministic driver, `TECDSA_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `_ONLY` selects a harness by name, `_MS`, `_SEEDFILE`, `_INPUT` as documented there), never `zig build --fuzz`. The harness bodies live beside their corpora in `root.zig`, `zkproofs.zig`, `aux_proofs.zig`, `ecproofs.zig` and `presign.zig`; the shared plumbing is `src/fuzz_test.zig`. Harness names: `tecdsa-feldman`, `tecdsa-public-keys`, `tecdsa-aux-params`, `tecdsa-key-share`, `tecdsa-element`, `tecdsa-ec-proofs`, `tecdsa-range-proof`, `tecdsa-mta-proof`, `tecdsa-mta-proof-wc`, `tecdsa-mod-proof`, `tecdsa-prm-proof`, `tecdsa-pdl-proof`, `tecdsa-fac-proof`, `tecdsa-presig`, `tecdsa-combine` — every wire decoder.
+- **Fuzz:** the deterministic driver, `TECDSA_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `_ONLY` selects a harness by name, `_MS`, `_SEEDFILE`, `_INPUT` as documented there), never `zig build --fuzz`. The harness bodies live beside their corpora in `root.zig`, `zkproofs.zig`, `aux_proofs.zig`, `ecproofs.zig` and `presign.zig`; the shared plumbing is `src/fuzz_test.zig`. Harness names: `tecdsa-feldman`, `tecdsa-public-keys`, `tecdsa-aux-params`, `tecdsa-key-share`, `tecdsa-element`, `tecdsa-ec-proofs`, `tecdsa-range-proof`, `tecdsa-mta-proof`, `tecdsa-mta-proof-wc`, `tecdsa-mod-proof`, `tecdsa-prm-proof`, `tecdsa-pdl-proof`, `tecdsa-fac-proof`, `tecdsa-presig`, `tecdsa-combine` — every wire decoder of the GG18/GG20 layer; and `tecdsa-cggmp24-<kind>` (`cggmp24/codec_test.zig`, one per binary decoder, the kind with dashes: `aux-round1` … `primes-secret`, 21), whose oracle is also canonicality — whatever decodes re-encodes to the same bytes. Verdict 2026-12-06: `TECDSA_FUZZ=20000 TECDSA_FUZZ_ONLY=tecdsa-cggmp24`, ReleaseSafe test binary, one job, 21 × 20 000 runs clean in 40.3 s; reach measured first (1 000 runs per harness: 21–42 % decode, the rest refused, every harness both).
 - **ctgrind:** `src/ctgrind_harness.zig`, targets `share`, `nonce`, `betaprime`, `fac`, `pimod`, `piprm`, `prime`, `auxgen`, `open7`; pinned rows (counts, digests) in `scripts/checks/ctgrind-expected.tsv`. `fac` taints `p`, `q` through `fac_proof.prove`.
 - **Dead-stack residue:** `src/stackprobe_test.zig` (see Threat model).
 - **Mutation:** schemata, one build, in a detached copy, per `scripts/mutation/README.md`; the whole module was covered (one mutant per condition × class, protocol checks first: proof verification, range and floor checks, abort paths, party and index validation, codecs, the Fiat-Shamir layout). Survivors are killing tests, or argued equivalent or unobservable (an input no key generator emits, or a value drawn with probability at most 2^-128), and the card counts those as equivalent.
