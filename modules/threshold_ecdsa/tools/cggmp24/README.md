@@ -427,6 +427,61 @@ and `AnyDataToSign` against every case. Two runs are byte-identical:
 ccaa08cd590aeb072b0c12ea0ccfa10c2712161045a35c1e5ebf7601b292aa4a  ../../src/cggmp24/testdata/data_to_sign.json
 ```
 
+## Trusted dealer and key export (`spof-fixtures`, `--features spof`)
+
+The crate's `spof` feature adds `trusted_dealer` (key import, or a dealer-made key) and
+`key_share::reconstruct_secret_key` (key export). Enabling it pulls in key-share's optional
+`rand_core` 0.6.4 edge. That crate was already vendored and locked; `Cargo.lock` only gained
+the edge. The feature implies `hd`, so one binary covers the dealer with and without a chain
+code.
+
+```sh
+# from modules/threshold_ecdsa/tools/cggmp24
+hw run --slots 1 --name spof-cargo --timeout 3600 -- cargo build --release --offline --locked --features spof --target-dir target/spof
+hw run --slots 1 --name spof-fix --timeout 600 -- ./target/spof/release/cggmp24-oracle spof-fixtures primes.json ../../src/cggmp24/testdata/spof.json
+```
+
+Every dealer runs on `rand_hash::HashRng<Sha256, &str>` seeded with the case's
+`rng_seed_str`, a plain byte stream. The Zig dealer (`cggmp24.spof.TrustedDealer`) reads the
+same stream through `hashrng.HashRng`, so it must draw the same values in the same order:
+
+1. sk, 48 bytes, only when the key is not imported;
+2. t − 1 coefficients, 48 bytes each;
+3. the chain code, 32 bytes, with hd;
+4. per party, the ring-Pedersen r (`sample_in_mult_group_of(N̂)`) and λ
+   (`random_below(φ/4)`), with aux info.
+
+| Case | n | t | Key | Aux info (primes.json) | Chain code |
+|---|---|---|---|---|---|
+| `import t2 n3 aux` | 3 | 2 | imported: SHA-256("zig-libs threshold_ecdsa cggmp24 oracle: imported secret key") mod q | yes | no |
+| `random t3 n3 aux hd` | 3 | 3 | random | yes | yes |
+| `random t3 n5 core` | 5 | 3 | random | no (`generate_core_shares`) | no |
+| `import t2 n4 core hd` | 4 | 2 | imported | no | yes |
+
+`reconstruct` holds eleven `reconstruct_secret_key` calls:
+
+* subsets and orders of t or more shares;
+* too few shares, no shares, and a repeated share (the crate's interpolation error);
+* shares of two different keys (`DifferentKeyShares`).
+
+`src/cggmp24/spof_test.zig` compares byte for byte:
+
+* every share, public share, shared key and chain code;
+* every N_i and (N̂_i, s_i, t_i);
+* every reconstructed key or error (the crate's `Interpolation`/`Subset` errors map to
+  `InvalidShareIndex`).
+
+Two runs are byte-identical:
+
+```
+08dd88ddf7af5b2233888f08dc8b1b55e35571e8f59f93c07971a3e3562857ea  ../../src/cggmp24/testdata/spof.json
+```
+
+Prime generation (`PregeneratedPrimes::generate`) is not fixtured. The crate draws from its
+RNG with a different primality test (BPSW), so the Zig search (`aux_info.Primes.generate`) can
+only match its shape: x of 1535 bits with the top bit set, p = 2x + 1, both prime. The Zig
+test checks that shape at 256 bits, and checks the committed `primes.json` primes against it.
+
 ## What the spec leaves abstract and how the crate instantiates it
 
 Paths are relative to `vendor/`. `H` is SHA-256 everywhere for suite::Secp256k1
@@ -649,8 +704,9 @@ SecurityLevel192 (used for secp384r1) exists but is not exercised here.
 * **Identifiable abort.** Not implemented by the crate.
 * **HD wallets** in the default build. They have their own build and modes: see
   [P5: HD wallets](#p5-hd-wallets).
-* **Non-threshold (n-out-of-n) keygen** (`cggmp24-keygen/src/non_threshold.rs`) and the
-  trusted-dealer / `spof` paths. Not needed for t = 2 of 3.
+* **Non-threshold (n-out-of-n) keygen** (`cggmp24-keygen/src/non_threshold.rs`). Not needed
+  for t = 2 of 3. The trusted-dealer / `spof` paths have their own build and mode: see
+  [Trusted dealer and key export](#trusted-dealer-and-key-export-spof-fixtures---features-spof).
 * **ψ̂ (`hat_psi`) re-verification from the crate's transcripts.** The crate itself verified
   it during the run, and the Zig signer verifies it in the direction-1 tests; the `reverse`
   mode re-verifies the Zig-produced ψ̂ with the crate's verifier.

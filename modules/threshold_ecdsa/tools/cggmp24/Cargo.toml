@@ -35,6 +35,11 @@ k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"]
 # `hd_wallet(false)`, so it is a separate build with its own modes (src/hd.rs):
 #   cargo build --release --offline --locked --features hd --target-dir target/hd
 hd = ["cggmp24/hd-wallet"]
+# The crate's `spof` feature (trusted dealer = key import, reconstruct_secret_key = key export;
+# key-share's `spof` adds its optional `rand_core` 0.6.4 edge, already vendored and locked). It
+# implies `hd`, so one binary covers the dealer with and without a chain code (src/spof.rs):
+#   cargo build --release --offline --locked --features spof --target-dir target/spof
+spof = ["cggmp24/spof", "hd"]
 
 [profile.release]
 debug = false

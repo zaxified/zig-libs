@@ -186,7 +186,11 @@ signs for the BIP-32 non-hardened child key at that path (`CoreKeyShare.deriveCh
 gives the key to verify under; `cggmp24.hd` the derivation). As in cggmp24 0.7.0, a
 presignature signs only a `signing.DataToSign` (`DataToSign.digest(message)`: the library
 hashes the message itself), never a raw or externally computed hash; full signing also
-takes a `PrehashedDataToSign` (`signing.AnyDataToSign`). The API is unreleased; see
+takes a `PrehashedDataToSign` (`signing.AnyDataToSign`). `aux_info.Primes.generate` draws
+the four safe primes aux info needs (minutes; pregenerate them). `cggmp24.spof` is the crate's
+`spof` feature: `TrustedDealer` deals key shares and aux info from one secret key (key
+import) and `reconstructSecretKey` recombines it (key export), both single points of failure
+by design. The API is unreleased; see
 `SPEC.md` "cggmp24 layer".
 
 ## Not provided

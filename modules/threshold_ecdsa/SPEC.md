@@ -668,7 +668,7 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
     decommitment (N, N̂, s, t, Πprm, ρ_i, u_i), then HashCom / moduli / Πprm checks, ρ = ⊕ρ_j,
     Πmod once and Πfac per peer under the peer's N̂; `finish` verifies the received Πmod and
     Πfac and returns `AuxInfo` (own p, q; every N_j and (N̂_j, s_j, t_j)). The four primes are
-    inputs (`Primes`, the crate's `PregeneratedPrimes`); prime generation is not in this layer.
+    inputs (`Primes`, the crate's `PregeneratedPrimes`); `Primes.generate` draws them (below).
   - *Threshold keygen* (`cggmp24-keygen/src/threshold.rs`): HashCom of
     (rid_i, F_i, A_i, [c_i,] u_i), echo, decommitment + σ_ij unicast, Feldman checks, Πsch with
     the committed nonce; `CoreKeyShare` with share points x = 1..n and `min_signers` = t (and
@@ -741,9 +741,46 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
       generated with. `HdDisabled` without a chain code, `InvalidDerivationPath` for an
       index ≥ 2^31, both before anything is allocated. The shift and derivation are public;
       x_0 + δ is computed in constant time.
+  - *Primes* (`aux_info.zig`; the crate's `PregeneratedPrimes::generate`, fast-paillier
+    0.1's `sieve_generate_safe_primes`). `Primes.generate(random, out)` draws four 1536-bit
+    safe primes p, q, p̂, q̂ (p ≠ q, p̂ ≠ q̂) — minutes of CPU, so callers pregenerate them
+    as the crate's users do. Each candidate has the crate's shape: x of 1535 bits with its
+    top bit set, odd, p = 2x + 1 (so p is a 1536-bit prime ≡ 3 mod 4); x and p are sieved
+    with `montint.prime.sieveRejectsCt` (odd primes < 1024, constant time over the
+    candidate — the crate's sieve branches per small prime) and then tested with 64
+    Miller-Rabin rounds each (`DynModint.isProbablePrime`) where the crate runs BPSW: the
+    accepted values have the same distribution up to the ≤ 4^−64 error, the search is not
+    byte-reproducible against the crate (different RNG use, different test), and a
+    rejected candidate's timing is public (as in the crate; a rejected candidate is never
+    used). `RingPedersen.generate(p̂, q̂, random, out)` is the crate's
+    `generate_pedersen_params` (N̂, r ∈ Z*_N̂, λ < φ(N̂)/4, t = r², s = t^λ), used by
+    `Party.init` and the trusted dealer. Tests use the committed `primes.json` primes; the
+    1536-bit search runs only with `CGGMP24_PRIMES_GEN=1` (`spof_test.zig`), and the
+    default suite checks the same search at 256 bits.
+  - *Trusted dealer and key export* (`spof.zig`; the crate's `spof` feature,
+    `trusted_dealer.rs` and `key_share::reconstruct_secret_key`). A separate namespace,
+    `cggmp24.spof`, because both handle the whole secret key in one place — a single point
+    of failure, which threshold keygen exists to avoid; for importing an existing key,
+    tests and recovery. `TrustedDealer{ n, t, shared_secret_key, hd_wallet }` (run-time
+    fields, the builder's `set_threshold`, `set_shared_secret_key`, `hd_wallet`):
+    `generateCoreShares` deals `CoreKeyShare`s (a random degree-(t − 1) polynomial with
+    the key as f(0), shares at x = 1..n, an optional 32-byte chain code);
+    `generateKeyShares` also builds every party's `AuxInfo` from caller-supplied `Primes`
+    (the crate's `set_pregenerated_primes`; every N_i, and N̂_i, s_i, t_i from
+    `RingPedersen.generate`). Randomness is drawn in the crate's order — sk (when not
+    imported, 48 bytes reduced), t − 1 coefficients (48 bytes each), the chain code, then
+    per party r and λ —, so the dealer is byte-exact against the crate given the same byte
+    stream. `reconstructSecretKey(shares, out)` interpolates at 0 over all given shares
+    (≥ t, of one key, distinct indices) and checks sk·G against the shared key, the
+    crate's errors (`NoKeyShares`, `DifferentKeyShares`, `TooFewKeyShares`,
+    `InvalidShareIndex` for the crate's interpolation/subset errors, `SkDoesntMatchPk`).
+    KATs: `spof_test.zig` against `testdata/spof.json` from the oracle's `spof-fixtures`
+    mode (`--features spof`): four dealer cases (imported and random key, t < n and
+    t = n, with and without aux info and chain code; both sides on the same
+    `rand_hash::HashRng` stream) compare every share, public share, chain code and the
+    aux info byte for byte, and eleven reconstruct cases compare keys and errors.
   - *Not here:* key refresh (0.7.0 has aux-info generation only), identifiable abort (not in
-    the crate), hardened derivation (impossible without a secret key), n-out-of-n keygen,
-    trusted dealer.
+    the crate), hardened derivation (impossible without a secret key), n-out-of-n keygen.
   - **Verified in both directions.** Crate → Zig (`protocol_test.zig`, committed
     `testdata/protocols.json`, 716 KB): a Zig party set to a crate party's state accepts the
     crate's messages and reproduces its outputs byte for byte — keygen from every party's

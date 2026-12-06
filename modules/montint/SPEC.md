@@ -578,6 +578,13 @@ Consumer build options (CONVENTIONS §4.2):
 - *Measured 2026-12-05, not done:* **Large-size SOS + Karatsuba modmul path.** Best of 7 timing rounds, pinned core in the shield, ReleaseFast, full-width random modulus, ns per operation: `montMul` (asm CIOS, reduce included) vs the portable `limbs.mulSchoolbook` full product alone vs `limbs.mulKaratsuba` (one level, schoolbook sub-products): 1024 bit 233.7 / 166.2 / 319.0; 2048 bit 830.5 / 938.4 / 926.9; 4096 bit 3172 / 4144 / 3209; 8192 bit 12452 / 16169 / 12862; 16384 bit 49330 / 67319 / 50605. The product alone, before any Montgomery reduce, is no faster than the whole asm `montMul` at any size from 2048 to 16384 bits (the asm limb multiply-add runs at about 1.2 cycles, the portable `u128` one at about 2.6), so an SOS path built on the portable Karatsuba cannot win, however the crossover is tuned; two more Karatsuba levels would reach about 38 us at 16384 bits for the product plus a portable n^2 reduce (about 33 us) against 49 us. A win needs an asm full-product kernel (a different project: the `MULX/ADX` schoolbook with Karatsuba above it), so the item is closed as no-gain. `karatsuba_threshold` stays descriptive.
 - *BOUNCED (hardware):* **Per-µarch tuning of the small-L cutoffs** (`asm_min_limbs`, `sqr_min_limbs`, `fixed_min_limbs` are single-host
   measurements).
+- *Requested 2026-12-06 (threshold_ecdsa, cggmp24 layer):* **a safe-prime candidate drawer, `prime.generateSafe`.**
+  `generate` draws one candidate; a safe prime needs a joint search: x of `bits − 1` bits (top bit set, odd), p = 2x + 1,
+  both sieved (`x mod r ∉ {0, (r − 1)/2}` covers both at once, as fast-paillier's `sieve_generate_safe_primes` does), then
+  Miller-Rabin on x and p. Two private loops exist today: `threshold_ecdsa` `root.generateSafePrime` (GG18/GG20, to be
+  deleted with that layer) and `cggmp24` `aux_info.generateSafePrime` (the crate's shape). Ideal API:
+  `prime.generateSafe(Mod, bits, random, mr_rounds, out_be) void` with the same constant-time contract as `generate`.
+  Effort S. Fits `prime`.
 
 ## Provenance
 

@@ -25,6 +25,9 @@ pub const aux_info = @import("cggmp24/aux_info.zig");
 pub const keygen = @import("cggmp24/keygen.zig");
 pub const signing = @import("cggmp24/signing.zig");
 pub const hd = @import("cggmp24/hd.zig");
+/// SINGLE POINT OF FAILURE: trusted dealer (key import) and secret-key reconstruction (key
+/// export), the crate's `spof` feature. Read `spof.zig`'s doc before calling anything here.
+pub const spof = @import("cggmp24/spof.zig");
 
 test {
     _ = params;
@@ -45,10 +48,12 @@ test {
     _ = keygen;
     _ = signing;
     _ = hd;
+    _ = spof;
     _ = @import("cggmp24/encoding_test.zig");
     _ = @import("cggmp24/transcript_test.zig");
     _ = @import("cggmp24/protocol_test.zig");
     _ = @import("cggmp24/zig_run_test.zig");
     _ = @import("cggmp24/hd_test.zig");
     _ = @import("cggmp24/data_to_sign_test.zig");
+    _ = @import("cggmp24/spof_test.zig");
 }

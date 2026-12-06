@@ -1891,6 +1891,10 @@ fn main() {
 #[cfg(feature = "hd")]
 mod hd;
 mod data_to_sign;
+// The `spof` build (the crate's `spof` feature; implies `hd`): trusted dealer and key
+// reconstruction, src/spof.rs.
+#[cfg(feature = "spof")]
+mod spof;
 
 #[cfg(feature = "hd")]
 fn main() {
@@ -1898,6 +1902,8 @@ fn main() {
     match args.get(1).map(String::as_str) {
         Some("hd-fixtures") if args.len() == 4 => hd::cmd_hd_fixtures(&PathBuf::from(&args[2]), &PathBuf::from(&args[3])),
         Some("hd-reverse") if args.len() == 4 => hd::cmd_hd_reverse(&PathBuf::from(&args[2]), &PathBuf::from(&args[3])),
+        #[cfg(feature = "spof")]
+        Some("spof-fixtures") if args.len() == 4 => spof::cmd_spof_fixtures(&PathBuf::from(&args[2]), &PathBuf::from(&args[3])),
         _ => {
             eprintln!("usage (hd build): cggmp24-oracle hd-fixtures <aux_info.json> <out_dir> | hd-reverse <zig_run_dir> <aux_info.json>");
             eprintln!("(primes / fixtures / reverse need the default build, see README.md)");

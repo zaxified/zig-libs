@@ -28,6 +28,7 @@ const pi_prm = @import("pi_prm.zig");
 const pi_mod = @import("pi_mod.zig");
 const pi_fac = @import("pi_fac.zig");
 const burn = @import("../burn.zig");
+const montint = @import("montint");
 const Int = num.Int;
 const Dm = num.Dm;
 const Encoder = encode.Encoder;
@@ -58,11 +59,152 @@ pub const Error = error{
 };
 
 /// The party's pregenerated primes (caller-owned secrets: wipe them when done).
+/// The crate's `PregeneratedPrimes` (`cggmp24/src/key_refresh.rs:27-109`).
 pub const Primes = struct {
     p: Int,
     q: Int,
     hat_p: Int,
     hat_q: Int,
+
+    /// `PregeneratedPrimes::generate`: four independent safe primes of `params.prime_bits`
+    /// (1536) bits each, the shape of fast-paillier's `generate_safe_prime`
+    /// (`fast-paillier/src/backend.rs:122-180`): `p = 2x + 1` with `x` drawn as a
+    /// 1535-bit odd number whose top bit is set (so `p` has exactly 1536 bits and
+    /// `p ≡ 3 mod 4`), `x` and `p` both free of small factors, then both probable primes.
+    ///
+    /// Takes minutes (a 1536-bit safe prime is one in roughly 10^5 odd candidates; the
+    /// crate says "takes some time"): generate ahead of time, as the crate's name says.
+    /// `random` must be a CSPRNG (CONVENTIONS §2.2). Constant time along the path of the
+    /// kept candidate: the sieve is `montint.prime.sieveRejectsCt` on `x` and on `p` (every
+    /// remainder computed, one branch on the joint verdict) and Miller-Rabin is the
+    /// constant-time `DynModint.isProbablePrime` (64 rounds each, worst case 4^-64; the
+    /// crate runs Baillie-PSW, which montint does not have — its SPEC, "What is
+    /// deliberately not done"). What a timing observer learns is about REJECTED
+    /// candidates only. Retries the (2^-1500) case `p = q` or `p̂ = q̂`, which `Party.init`
+    /// refuses. The result in `out` is the caller's secret: `wipe` it. The stack is burned
+    /// on return.
+    pub fn generate(random: std.Random, out: *Primes) void {
+        generateBody(random, out);
+        burn.stack(common.prove_stack_burn);
+    }
+
+    noinline fn generateBody(random: std.Random, out: *Primes) void {
+        generateSafePrime(params.prime_bits, random, &out.p);
+        while (true) {
+            generateSafePrime(params.prime_bits, random, &out.q);
+            if (!out.q.eql(&out.p)) break;
+        }
+        generateSafePrime(params.prime_bits, random, &out.hat_p);
+        while (true) {
+            generateSafePrime(params.prime_bits, random, &out.hat_q);
+            if (!out.hat_q.eql(&out.hat_p)) break;
+        }
+    }
+
+    /// Zeroes the four primes.
+    pub fn wipe(self: *Primes) void {
+        self.p.wipe();
+        self.q.wipe();
+        self.hat_p.wipe();
+        self.hat_q.wipe();
+    }
+};
+
+/// Miller-Rabin rounds per safe-prime half (`x` and `p`): FIPS 186-5 Table B.1's largest
+/// requirement without a Lucas test is 44; 64 as the module's other prime searches.
+const safe_prime_mr_rounds = 64;
+
+/// One safe prime `p = 2x + 1` of exactly `bits` bits into `out` (see `Primes.generate`).
+/// `bits` a multiple of 8, at least 128 (every candidate then exceeds the sieve's largest
+/// prime, so a zero remainder is a proper factor). Composed from `montint.prime`
+/// (`sieveRejectsCt`) and `DynModint.isProbablePrime`; montint has no safe-prime drawer of
+/// its own (montint SPEC § "Backlog / deferred").
+pub fn generateSafePrime(comptime bits: usize, random: std.Random, out: *Int) void {
+    comptime std.debug.assert(bits % 8 == 0 and bits >= 128);
+    const len = bits / 8;
+    const D = montint.DynModint(bits);
+    var x: [len]u8 = undefined;
+    var p: [len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &x);
+    defer std.crypto.secureZero(u8, &p);
+    while (true) {
+        // x: bits − 1 bits, top bit (bits − 2) set, odd (`assign_random_bits(bits − 1)`,
+        // `set_bit(bits − 2)`, `|= 1`)
+        random.bytes(&x);
+        x[0] &= 0x7f;
+        x[0] |= 0x40;
+        x[len - 1] |= 1;
+        // p = 2x + 1 (x < 2^(bits−1): no carry out)
+        var carry: u8 = 1;
+        var k: usize = len;
+        while (k > 0) {
+            k -= 1;
+            p[k] = (x[k] << 1) | carry;
+            carry = x[k] >> 7;
+        }
+        // the crate's sieve: x mod r ∉ {0, (r − 1)/2} ⇔ r ∤ x and r ∤ 2x + 1
+        const sx = montint.prime.sieveRejectsCt(&x);
+        const sp = montint.prime.sieveRejectsCt(&p);
+        if (sx or sp) continue;
+        if (!isProbablePrimeBE(D, &x, bits - 1, random)) continue;
+        if (!isProbablePrimeBE(D, &p, bits, random)) continue;
+        out.* = Int.fromMagnitudeBE(false, &p) catch unreachable;
+        return;
+    }
+}
+
+/// Miller-Rabin on a big-endian candidate of exactly `nbits` bits (odd), constant time in
+/// its value along a prime's path (`DynModint.isProbablePrime`).
+fn isProbablePrimeBE(comptime D: type, be: []const u8, nbits: usize, random: std.Random) bool {
+    var v = D.loadBE(be) catch return false;
+    defer std.crypto.secureZero(u64, &v);
+    var m = D.fromLimbsBits(&v, nbits) catch return false;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&m));
+    return m.isProbablePrime(random, safe_prime_mr_rounds);
+}
+
+/// Ring-Pedersen parameters from the secret primes `p̂`, `q̂`, as the crate's
+/// `generate_pedersen_params` (`cggmp24/src/utils.rs:179-210`) draws them:
+/// `r ← Z*_N̂` (`sample_in_mult_group_of`), `λ ← [0, φ/4)` (`random_below(φ >> 2)`),
+/// `t = r² mod N̂`, `s = t^λ mod N̂`. `phi` and `lambda` are the Πprm witness (secret):
+/// `wipe` when done. `error.InvalidInput` if `N̂` is not an odd 3071..3072-bit modulus.
+/// Written through `out` (secrets never travel in a return value); callers run it inside
+/// a burned frame.
+pub const RingPedersen = struct {
+    params: PedersenParams,
+    phi: Int,
+    lambda: Int,
+
+    /// On error `out` holds no secret.
+    pub fn generate(hat_p: *const Int, hat_q: *const Int, random: std.Random, out: *RingPedersen) error{InvalidInput}!void {
+        out.params.hat_n = hat_p.mul(hat_q);
+        const dn = common.modulusDm(&out.params.hat_n) orelse return error.InvalidInput;
+        const one = Int.fromU64(1);
+        out.phi = hat_p.sub(&one).mul(&hat_q.sub(&one));
+        errdefer out.phi.wipe();
+        var rr = common.sampleUnit(random, &dn);
+        defer rr.wipe();
+        out.lambda = blk: {
+            var src: hashrng.RandomSource = .{ .random = random };
+            var quarter = out.phi.shr1().shr1();
+            defer quarter.wipe();
+            break :blk hashrng.randomBelow(&src, &quarter);
+        };
+        errdefer out.lambda.wipe();
+        var re = rr.toElem() catch unreachable;
+        defer std.crypto.secureZero(u64, &re);
+        var te = dn.mul(&re, &re);
+        defer std.crypto.secureZero(u64, &te);
+        var se = num.powSecret(&dn, &te, &out.lambda, params.modulus_bits_max) catch return error.InvalidInput;
+        defer std.crypto.secureZero(u64, &se);
+        out.params.t = Int.fromElem(&te);
+        out.params.s = Int.fromElem(&se);
+    }
+
+    pub fn wipe(self: *RingPedersen) void {
+        self.phi.wipe();
+        self.lambda.wipe();
+    }
 };
 
 /// `MsgRound1` — `{commitment}` (tag `…aux_gen.round1`).
@@ -230,34 +372,18 @@ pub const Party = struct {
 
         own.n = primes.p.mul(&primes.q);
         if (!num.inModulusRange(&own.n)) return error.InvalidInput;
-        own.hat_n = primes.hat_p.mul(&primes.hat_q);
-        const dn = common.modulusDm(&own.hat_n) orelse return error.InvalidInput;
 
         // generate_pedersen_params (cggmp24/src/utils.rs:179-207)
-        const one = Int.fromU64(1);
-        var phi = primes.hat_p.sub(&one).mul(&primes.hat_q.sub(&one));
-        defer phi.wipe();
-        var rr = common.sampleUnit(random, &dn);
-        defer rr.wipe();
-        var lambda = blk: {
-            var src: hashrng.RandomSource = .{ .random = random };
-            var quarter = phi.shr1().shr1();
-            defer quarter.wipe();
-            break :blk hashrng.randomBelow(&src, &quarter);
-        };
-        defer lambda.wipe();
-        var re = rr.toElem() catch unreachable;
-        defer std.crypto.secureZero(u64, &re);
-        var te = dn.mul(&re, &re);
-        defer std.crypto.secureZero(u64, &te);
-        var se = num.powSecret(&dn, &te, &lambda, params.modulus_bits_max) catch return error.InvalidInput;
-        defer std.crypto.secureZero(u64, &se);
-        own.t = Int.fromElem(&te);
-        own.s = Int.fromElem(&se);
+        var rp: RingPedersen = undefined;
+        try RingPedersen.generate(&primes.hat_p, &primes.hat_q, random, &rp);
+        defer rp.wipe();
+        own.hat_n = rp.params.hat_n;
+        own.t = rp.params.t;
+        own.s = rp.params.s;
 
         const ss = encode.auxProofPrm(sid, i) catch return error.InvalidInput;
         const data: pi_prm.Data = .{ .hat_n = own.hat_n, .s = own.s, .t = own.t };
-        var secret: pi_prm.Secret = .{ .phi = phi, .lambda = lambda };
+        var secret: pi_prm.Secret = .{ .phi = rp.phi, .lambda = rp.lambda };
         defer std.crypto.secureZero(u8, std.mem.asBytes(&secret));
         pi_prm.prove(ss.slice(), &data, &.{}, &secret, random, &own.params_proof) catch return error.InvalidInput;
         random.bytes(&own.rho_bytes);
