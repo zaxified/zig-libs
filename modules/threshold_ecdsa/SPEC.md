@@ -633,6 +633,24 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
   Provers take secrets by `*const`, write through `out`, and burn the stack at each
   public entry (`noinline` bodies). Public helpers that branch (`num.isqrt`,
   `num.inMultGroup`, `num.powPublic`) see public values only.
+- **Contracts at the entry points (review fixes, 2026-12-06).**
+  *Shared state:* the `encode` builders (`proofEnc`, `proofPsi`, `proofElog`, `auxProofPrm`,
+  `auxProofMod`, `auxProofFac`) return `error.SharedStateTooLong` when the execution id does
+  not fit `SharedState` (512 bytes, ids of at least 256 bytes); `Buffer` never truncates
+  silently (`slice()` traps, `finish()` errors). `Encoder.len` traps on a length above `u32`
+  (the sink interface is infallible). *Moduli:* every `N` or `N̂` taken from a peer must be
+  odd and 3071–3072 bits, the crate's `validate_public_paillier_in_range`
+  (`cggmp24/src/suite.rs:249-257`, applied at `key_share.rs:122,134`); one predicate,
+  `num.inModulusRange` over `params.modulusBitLenOk`, gates `PaillierKey.fromInt`,
+  `Aux.init`, Πmod and Πprm (`common.modulusDm`) and Πfac (`Data.init`, prover and verifier,
+  before any range is built). *Πfac `n_root`:* trusted input as in the crate; `Data.init`
+  computes it once with `num.isqrt` (domain ≤ 4096 bits, `error.Overflow` above) and
+  `verify` does not recompute it. *Units:* `num.powSecret` returns `error.NotInvertible` for
+  a non-unit (public) base; Πaff-g's prover refuses a `C` that is not a unit mod `N_j²`
+  (the crate's `omul`, fast-paillier `encryption_key.rs:126`). *Security structs* are
+  runtime values: each proof's `Security.valid()` (ℓ, ε, ℓ′ and their sums ≤ 2048 bits,
+  ℓ+ε ≤ 1024 for Πfac) is checked at its prove and verify entries (`InvalidParams` /
+  `false`). The `*WithNonce(s)` / `proveWithCommitment` entry points are KAT only.
 - **Coverage.** Byte-exact prove + challenge + verify + tamper-reject for Πsch, Πelog,
   Πenc, Πenc-elg, Πaff-g, Πmod, Πfac; Πprm as above; and the 23 Πsch/Πelog/Πenc-elg/Πaff-g
   proofs out of the committed keygen, presign and sign transcripts (`transcript_test.zig`).

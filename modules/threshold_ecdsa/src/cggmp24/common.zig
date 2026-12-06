@@ -45,9 +45,7 @@ pub const Aux = struct {
     /// (the crate's Πprm verifier checks the latter; every other proof exponentiates by
     /// negative values, which needs units).
     pub fn init(hat_n: *const Int, s: *const Int, t: *const Int) ProveError!Aux {
-        const bl = hat_n.bitLen();
-        if (hat_n.isNeg() or bl < params.modulus_bits_min or bl > params.modulus_bits_max or hat_n.v[0] & 1 == 0)
-            return error.InvalidParams;
+        if (!num.inModulusRange(hat_n)) return error.InvalidParams;
         const ne = hat_n.toElem() catch return error.InvalidParams;
         const m = Dm.fromLimbsPublic(&ne) catch return error.InvalidParams;
         if (!num.inMultGroup(&m, s) or !num.inMultGroup(&m, t)) return error.InvalidParams;
@@ -81,10 +79,11 @@ pub const Aux = struct {
 
     /// `s^x · t^y mod N̂` for SECRET signed exponents, `|x| < 2^xbits`, `|y| < 2^ybits`
     /// (public bounds). Constant time.
-    pub fn combineSecret(self: *const Aux, x: *const Int, xbits: usize, y: *const Int, ybits: usize) Elem {
-        var a = num.powSecret(&self.hat_n, &self.s, x, xbits);
+    /// `error.InvalidParams` if `s` or `t` is not a unit (`init` guarantees they are).
+    pub fn combineSecret(self: *const Aux, x: *const Int, xbits: usize, y: *const Int, ybits: usize) ProveError!Elem {
+        var a = num.powSecret(&self.hat_n, &self.s, x, xbits) catch return error.InvalidParams;
         defer std.crypto.secureZero(u64, &a);
-        var b = num.powSecret(&self.hat_n, &self.t, y, ybits);
+        var b = num.powSecret(&self.hat_n, &self.t, y, ybits) catch return error.InvalidParams;
         defer std.crypto.secureZero(u64, &b);
         return self.hat_n.mul(&a, &b);
     }
@@ -94,6 +93,31 @@ pub const Aux = struct {
         return num.inMultGroup(&self.hat_n, x);
     }
 };
+
+/// The modulus `n` (a peer's `N` or `N̂`) as a `Dm`, or null unless `num.inModulusRange(n)`
+/// (odd, 3071..3072 bits; the crate's `validate_public_paillier_in_range`). The one gate of
+/// Πmod and Πprm.
+pub fn modulusDm(n: *const Int) ?Dm {
+    if (!num.inModulusRange(n)) return null;
+    const ne = n.toElem() catch return null;
+    return Dm.fromLimbsPublic(&ne) catch null;
+}
+
+/// Largest `ℓ`, `ε`, `ℓ'` (and their sums with ε) the proofs accept: keeps every `2^k`
+/// below `Int`'s width (`Int.pow2`) and every product of a range with a 3072-bit modulus
+/// inside it. The `Security` structs are runtime values, so each proof checks its own at
+/// its prove/verify entry. The defaults (ℓ 256, ε 512, ℓ' 1280) are far below.
+pub const max_security_bits: usize = 2048;
+
+/// Whether every part and their sum is at most `max_sum`.
+pub fn securityOk(parts: []const usize, max_sum: usize) bool {
+    var sum: usize = 0;
+    for (parts) |p| {
+        if (p > max_sum) return false;
+        sum += p;
+    }
+    return sum <= max_sum;
+}
 
 // ── secp256k1 as generic-ec encodes it ─────────────────────────────────────────────
 
@@ -216,4 +240,15 @@ test "intToScalar reduces signed values like to_scalar" {
     const big = try Int.fromHex("1" ++ @as([128]u8, @splat('0')));
     const r = intToScalar(&big);
     try std.testing.expect(!std.mem.allEqual(u8, &r, 0));
+}
+
+test "Aux.init: N̂ must be odd and 3071..3072 bits (M2)" {
+    const one = Int.fromU64(1);
+    _ = try Aux.init(&Int.pow2(params.modulus_bits_min - 1).add(&one), &one, &one);
+    _ = try Aux.init(&Int.pow2(params.modulus_bits_max - 1).add(&one), &one, &one);
+    try std.testing.expectError(error.InvalidParams, Aux.init(&Int.pow2(params.modulus_bits_min - 2).add(&one), &one, &one));
+    try std.testing.expectError(error.InvalidParams, Aux.init(&Int.pow2(params.modulus_bits_max).add(&one), &one, &one));
+    try std.testing.expectError(error.InvalidParams, Aux.init(&Int.pow2(params.modulus_bits_max - 1), &one, &one));
+    try std.testing.expect(!securityOk(&.{ 1500, 600 }, max_security_bits));
+    try std.testing.expect(securityOk(&.{ params.ell, params.epsilon }, max_security_bits));
 }

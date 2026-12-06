@@ -47,8 +47,12 @@ pub const Encoder = struct {
         self.writeFn(self.ctx, bytes);
     }
 
+    /// `len(n)`. A length above `u32` cannot be encoded and is never truncated: the sink
+    /// interface is infallible (it streams into SHA-256), so this traps in every build mode
+    /// instead of wrapping. Only a caller-supplied slice (`shared_state`, `sid`) can be that
+    /// long; every other length here is a protocol constant or an `Int` below 2^8192.
     fn len(self: Encoder, n: usize) void {
-        std.debug.assert(n <= std.math.maxInt(u32));
+        if (n > std.math.maxInt(u32)) @panic("udigest: length does not fit u32");
         var b: [5]u8 = undefined;
         std.mem.writeInt(u32, b[0..4], @intCast(n), .big);
         b[4] = kind_len;
@@ -187,8 +191,16 @@ pub fn Buffer(comptime cap: usize) type {
             self.len += bytes.len;
         }
 
+        /// The bytes written. Traps (every build mode) if a write was dropped: a truncated
+        /// encoding must never be used.
         pub fn slice(self: *const Self) []const u8 {
-            std.debug.assert(!self.overflow);
+            if (self.overflow) @panic("encode.Buffer: overflow");
+            return self.buf[0..self.len];
+        }
+
+        /// `slice()` as an error, for callers that size the buffer from untrusted input.
+        pub fn finish(self: *const Self) error{SharedStateTooLong}![]const u8 {
+            if (self.overflow) return error.SharedStateTooLong;
             return self.buf[0..self.len];
         }
     };
@@ -208,8 +220,19 @@ pub fn hash(ctx: anytype, comptime f: fn (@TypeOf(ctx), Encoder) void) [32]u8 {
 /// uses. Capacity covers an execution id of up to 256 bytes.
 pub const SharedState = Buffer(512);
 
+pub const SharedStateError = error{
+    /// The execution id does not fit `SharedState`: the encoding would be truncated and
+    /// two different ids could then hash to the same challenge.
+    SharedStateTooLong,
+};
+
+fn sealed(b: SharedState) SharedStateError!SharedState {
+    if (b.overflow) return error.SharedStateTooLong;
+    return b;
+}
+
 /// `dfns.cggmp24.signing.proof_enc {sid, prover: u16, num: u8}` (ψ⁰: num 0, ψ¹: num 1).
-pub fn proofEnc(sid: []const u8, prover: u16, num_: u8) SharedState {
+pub fn proofEnc(sid: []const u8, prover: u16, num_: u8) SharedStateError!SharedState {
     var b: SharedState = .{};
     const e = b.encoder();
     e.leaf("sid");
@@ -219,11 +242,11 @@ pub fn proofEnc(sid: []const u8, prover: u16, num_: u8) SharedState {
     e.leaf("num");
     e.uint(num_);
     e.structEnd(3, "dfns.cggmp24.signing.proof_enc");
-    return b;
+    return sealed(b);
 }
 
 /// `dfns.cggmp24.signing.proof_psi {sid, prover, hat: bool}`.
-pub fn proofPsi(sid: []const u8, prover: u16, hat: bool) SharedState {
+pub fn proofPsi(sid: []const u8, prover: u16, hat: bool) SharedStateError!SharedState {
     var b: SharedState = .{};
     const e = b.encoder();
     e.leaf("sid");
@@ -233,11 +256,11 @@ pub fn proofPsi(sid: []const u8, prover: u16, hat: bool) SharedState {
     e.leaf("hat");
     e.boolean(hat);
     e.structEnd(3, "dfns.cggmp24.signing.proof_psi");
-    return b;
+    return sealed(b);
 }
 
 /// `dfns.cggmp24.signing.proof_elog {sid, prover, prime: bool}`.
-pub fn proofElog(sid: []const u8, prover: u16, prime: bool) SharedState {
+pub fn proofElog(sid: []const u8, prover: u16, prime: bool) SharedStateError!SharedState {
     var b: SharedState = .{};
     const e = b.encoder();
     e.leaf("sid");
@@ -247,11 +270,11 @@ pub fn proofElog(sid: []const u8, prover: u16, prime: bool) SharedState {
     e.leaf("prime");
     e.boolean(prime);
     e.structEnd(3, "dfns.cggmp24.signing.proof_elog");
-    return b;
+    return sealed(b);
 }
 
 /// `dfns.cggmp24.aux_gen.proof_prm {sid, prover}`.
-pub fn auxProofPrm(sid: []const u8, prover: u16) SharedState {
+pub fn auxProofPrm(sid: []const u8, prover: u16) SharedStateError!SharedState {
     var b: SharedState = .{};
     const e = b.encoder();
     e.leaf("sid");
@@ -259,10 +282,10 @@ pub fn auxProofPrm(sid: []const u8, prover: u16) SharedState {
     e.leaf("prover");
     e.uint(prover);
     e.structEnd(2, "dfns.cggmp24.aux_gen.proof_prm");
-    return b;
+    return sealed(b);
 }
 
-fn auxProofRho(sid: []const u8, rho: *const [32]u8, prover: u16, tag: []const u8) SharedState {
+fn auxProofRho(sid: []const u8, rho: *const [32]u8, prover: u16, tag: []const u8) SharedStateError!SharedState {
     var b: SharedState = .{};
     const e = b.encoder();
     e.leaf("sid");
@@ -272,15 +295,15 @@ fn auxProofRho(sid: []const u8, rho: *const [32]u8, prover: u16, tag: []const u8
     e.leaf("prover");
     e.uint(prover);
     e.structEnd(3, tag);
-    return b;
+    return sealed(b);
 }
 
 /// `dfns.cggmp24.aux_gen.proof_mod {sid, rho (bytes), prover}`.
-pub fn auxProofMod(sid: []const u8, rho: *const [32]u8, prover: u16) SharedState {
+pub fn auxProofMod(sid: []const u8, rho: *const [32]u8, prover: u16) SharedStateError!SharedState {
     return auxProofRho(sid, rho, prover, "dfns.cggmp24.aux_gen.proof_mod");
 }
 
 /// `dfns.cggmp24.aux_gen.proof_fac {sid, rho (bytes), prover}`.
-pub fn auxProofFac(sid: []const u8, rho: *const [32]u8, prover: u16) SharedState {
+pub fn auxProofFac(sid: []const u8, rho: *const [32]u8, prover: u16) SharedStateError!SharedState {
     return auxProofRho(sid, rho, prover, "dfns.cggmp24.aux_gen.proof_fac");
 }

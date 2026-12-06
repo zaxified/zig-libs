@@ -34,6 +34,12 @@ pub const Security = struct {
     l: usize = params.ell,
     epsilon: usize = params.epsilon,
 
+    /// `ℓ`, `ε` and `ℓ + ε` at most `common.max_security_bits` (`Int.pow2` and the range
+    /// products must fit the fixed-width integer).
+    pub fn valid(self: *const Security) bool {
+        return common.securityOk(&.{ self.l, self.epsilon }, common.max_security_bits);
+    }
+
     fn encode(self: *const Security, e: Encoder) void {
         e.leaf("l");
         e.uint(self.l);
@@ -137,6 +143,7 @@ pub fn challenge(shared_state: []const u8, aux: *const Aux, data: *const Data, s
     return common.challengeQ(Seed, &seed);
 }
 
+/// KAT only: fixed or reused nonces break zero-knowledge; use `prove()`.
 pub fn proveWithNonces(shared_state: []const u8, aux: *const Aux, data: *const Data, security: *const Security, secret: *const Secret, nonces: *const NonceSecret, out: *Proof) common.ProveError!void {
     const r = proveWithNoncesUnburned(shared_state, aux, data, security, secret, nonces, out);
     burn.stack(common.prove_stack_burn);
@@ -144,6 +151,7 @@ pub fn proveWithNonces(shared_state: []const u8, aux: *const Aux, data: *const D
 }
 
 noinline fn proveWithNoncesUnburned(shared_state: []const u8, aux: *const Aux, data: *const Data, security: *const Security, secret: *const Secret, nonces: *const NonceSecret, out: *Proof) common.ProveError!void {
+    if (!security.valid()) return error.InvalidParams;
     const n0 = data.key;
     const l_eps = security.l + security.epsilon;
     const hat_bits = aux.hat_n.bits();
@@ -162,8 +170,8 @@ noinline fn proveWithNoncesUnburned(shared_state: []const u8, aux: *const Aux, d
     var beta = common.scalarFromBytes(&nonces.beta) catch return error.InvalidInput;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&beta));
 
-    out.commitment.s = Int.fromElem(&aux.combineSecret(&secret.plaintext, security.l + 1, &nonces.mu, security.l + hat_bits));
-    out.commitment.t = Int.fromElem(&aux.combineSecret(&nonces.alpha, l_eps + 1, &nonces.gamma, l_eps + hat_bits));
+    out.commitment.s = Int.fromElem(&(try aux.combineSecret(&secret.plaintext, security.l + 1, &nonces.mu, security.l + hat_bits)));
+    out.commitment.t = Int.fromElem(&(try aux.combineSecret(&nonces.alpha, l_eps + 1, &nonces.gamma, l_eps + hat_bits)));
     out.commitment.d = Int.fromElem(&n0.encrypt(&nonces.alpha, &r));
     var alpha_s = common.intToScalar(&nonces.alpha);
     defer std.crypto.secureZero(u8, &alpha_s);
@@ -190,6 +198,7 @@ pub fn prove(shared_state: []const u8, aux: *const Aux, data: *const Data, secur
 }
 
 noinline fn proveUnburned(shared_state: []const u8, aux: *const Aux, data: *const Data, security: *const Security, secret: *const Secret, random: std.Random, out: *Proof) common.ProveError!void {
+    if (!security.valid()) return error.InvalidParams;
     const l_eps = security.l + security.epsilon;
     var n: NonceSecret = .{
         .alpha = common.sampleHalfPm(random, &Int.pow2(l_eps)),
@@ -203,6 +212,7 @@ noinline fn proveUnburned(shared_state: []const u8, aux: *const Aux, data: *cons
 }
 
 pub fn verify(shared_state: []const u8, aux: *const Aux, data: *const Data, security: *const Security, proof: *const Proof) bool {
+    if (!security.valid()) return false;
     const n0 = data.key;
     const c = &proof.commitment;
     if (!num.inMultGroup(&n0.nn, &data.ciphertext) or !aux.inMultGroup(&c.s) or
@@ -246,7 +256,7 @@ test "cggmp24 Πenc-elg: KAT prove, challenge, verify, tamper" {
     const f = tv.get(v.root(), &.{ "proofs", "enc_elg" });
     var ssb: [512]u8 = undefined;
     const ss = tv.bytes(&ssb, tv.str(f, &.{"shared_state_encoding"}));
-    const own = encode.proofEnc("zig-libs threshold_ecdsa cggmp24 oracle: proofs", 0, 0);
+    const own = try encode.proofEnc("zig-libs threshold_ecdsa cggmp24 oracle: proofs", 0, 0);
     try testing.expectEqualSlices(u8, ss, own.slice());
     const aux = try tv.aux(f);
     const key = try PaillierKey.fromInt(&tv.int(f, &.{ "public", "n0" }));

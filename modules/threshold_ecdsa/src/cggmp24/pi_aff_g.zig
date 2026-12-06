@@ -40,6 +40,13 @@ pub const Security = struct {
     l_y: usize = params.ell_prime,
     epsilon: usize = params.epsilon,
 
+    /// `ℓx + ε` and `ℓy + ε` at most `common.max_security_bits` (`Int.pow2` and the range
+    /// products must fit the fixed-width integer).
+    pub fn valid(self: *const Security) bool {
+        return common.securityOk(&.{ self.l_x, self.epsilon }, common.max_security_bits) and
+            common.securityOk(&.{ self.l_y, self.epsilon }, common.max_security_bits);
+    }
+
     fn encode(self: *const Security, e: Encoder) void {
         e.leaf("l_x");
         e.uint(self.l_x);
@@ -163,6 +170,7 @@ pub fn challenge(shared_state: []const u8, aux: *const Aux, data: *const Data, s
     return common.challengeQ(Seed, &seed);
 }
 
+/// KAT only: fixed or reused nonces break zero-knowledge; use `prove()`.
 pub fn proveWithNonces(shared_state: []const u8, aux: *const Aux, data: *const Data, security: *const Security, secret: *const Secret, nonces: *const NonceSecret, out: *Proof) common.ProveError!void {
     const r = proveWithNoncesUnburned(shared_state, aux, data, security, secret, nonces, out);
     burn.stack(common.prove_stack_burn);
@@ -170,6 +178,7 @@ pub fn proveWithNonces(shared_state: []const u8, aux: *const Aux, data: *const D
 }
 
 noinline fn proveWithNoncesUnburned(shared_state: []const u8, aux: *const Aux, data: *const Data, security: *const Security, secret: *const Secret, nonces: *const NonceSecret, out: *Proof) common.ProveError!void {
+    if (!security.valid()) return error.InvalidParams;
     const kj = data.key_j;
     const ki = data.key_i;
     const lx_eps = security.l_x + security.epsilon;
@@ -194,10 +203,13 @@ noinline fn proveWithNoncesUnburned(shared_state: []const u8, aux: *const Aux, d
     defer std.crypto.secureZero(u64, &r);
     var r_y = try common.elemBelow(&ki.n, &nonces.r_y);
     defer std.crypto.secureZero(u64, &r_y);
-    const c = common.elemBelow(&kj.nn, &data.c) catch return error.InvalidInput;
+    // `C` must be a unit of Z_{N_j²}, as the crate's `omul` requires (fast-paillier
+    // `encryption_key.rs:126`): a non-unit base is refused, not exponentiated.
+    if (!num.inMultGroup(&kj.nn, &data.c)) return error.InvalidInput;
+    const c = data.c.toElem() catch return error.InvalidInput;
 
     // A = C^α · enc_j(β; r)
-    var c_alpha = num.powSecret(&kj.nn, &c, &nonces.alpha, lx_eps + 1);
+    var c_alpha = num.powSecret(&kj.nn, &c, &nonces.alpha, lx_eps + 1) catch return error.InvalidInput;
     defer std.crypto.secureZero(u64, &c_alpha);
     var enc_beta = kj.encrypt(&nonces.beta, &r);
     defer std.crypto.secureZero(u64, &enc_beta);
@@ -206,10 +218,10 @@ noinline fn proveWithNoncesUnburned(shared_state: []const u8, aux: *const Aux, d
     defer std.crypto.secureZero(u8, &alpha_s);
     out.commitment.b_x = common.toSec1(common.mulSecret(Secp256k1.basePoint, &alpha_s));
     out.commitment.b_y = Int.fromElem(&ki.encrypt(&nonces.beta, &r_y));
-    out.commitment.e = Int.fromElem(&aux.combineSecret(&nonces.alpha, lx_eps + 1, &nonces.gamma, lx_eps + hat_bits));
-    out.commitment.s = Int.fromElem(&aux.combineSecret(&secret.x, security.l_x + 1, &nonces.m, security.l_x + hat_bits));
-    out.commitment.f = Int.fromElem(&aux.combineSecret(&nonces.beta, ly_eps + 1, &nonces.delta, lx_eps + hat_bits));
-    out.commitment.t = Int.fromElem(&aux.combineSecret(&secret.y, security.l_y + 1, &nonces.mu, security.l_x + hat_bits));
+    out.commitment.e = Int.fromElem(&(try aux.combineSecret(&nonces.alpha, lx_eps + 1, &nonces.gamma, lx_eps + hat_bits)));
+    out.commitment.s = Int.fromElem(&(try aux.combineSecret(&secret.x, security.l_x + 1, &nonces.m, security.l_x + hat_bits)));
+    out.commitment.f = Int.fromElem(&(try aux.combineSecret(&nonces.beta, ly_eps + 1, &nonces.delta, lx_eps + hat_bits)));
+    out.commitment.t = Int.fromElem(&(try aux.combineSecret(&secret.y, security.l_y + 1, &nonces.mu, security.l_x + hat_bits)));
 
     const e = challenge(shared_state, aux, data, security, &out.commitment);
     var t = e.mul(&secret.x);
@@ -235,6 +247,7 @@ pub fn prove(shared_state: []const u8, aux: *const Aux, data: *const Data, secur
 }
 
 noinline fn proveUnburned(shared_state: []const u8, aux: *const Aux, data: *const Data, security: *const Security, secret: *const Secret, random: std.Random, out: *Proof) common.ProveError!void {
+    if (!security.valid()) return error.InvalidParams;
     const lx_eps = security.l_x + security.epsilon;
     const hat_lx = common.pow2Times(security.l_x, &aux.hat_n_int);
     const hat_lx_eps = common.pow2Times(lx_eps, &aux.hat_n_int);
@@ -253,6 +266,7 @@ noinline fn proveUnburned(shared_state: []const u8, aux: *const Aux, data: *cons
 }
 
 pub fn verify(shared_state: []const u8, aux: *const Aux, data: *const Data, security: *const Security, proof: *const Proof) bool {
+    if (!security.valid()) return false;
     const kj = data.key_j;
     const ki = data.key_i;
     const cm = &proof.commitment;
@@ -307,7 +321,7 @@ test "cggmp24 Πaff-g: KAT prove, challenge, verify, tamper" {
     const f = tv.get(v.root(), &.{ "proofs", "aff_g" });
     var ssb: [512]u8 = undefined;
     const ss = tv.bytes(&ssb, tv.str(f, &.{"shared_state_encoding"}));
-    const own = encode.proofPsi("zig-libs threshold_ecdsa cggmp24 oracle: proofs", 0, false);
+    const own = try encode.proofPsi("zig-libs threshold_ecdsa cggmp24 oracle: proofs", 0, false);
     try testing.expectEqualSlices(u8, ss, own.slice());
     const aux = try tv.aux(f);
     const kj = try PaillierKey.fromInt(&tv.int(f, &.{ "public", "n_j" }));
@@ -360,4 +374,13 @@ test "cggmp24 Πaff-g: KAT prove, challenge, verify, tamper" {
     var prng = std.Random.DefaultPrng.init(0xaff);
     try prove(ss, &aux, &data, &sec, &sk, prng.random(), bad);
     try testing.expect(verify(ss, &aux, &data, &sec, bad));
+    // L2: a non-unit base C (N_j is not a unit mod N_j²) is refused by the prover
+    var non_unit = data;
+    non_unit.c = kj.n_int;
+    try testing.expectError(error.InvalidInput, prove(ss, &aux, &non_unit, &sec, &sk, prng.random(), bad));
+    try testing.expectError(error.InvalidInput, proveWithNonces(ss, &aux, &non_unit, &sec, &sk, &nonces, bad));
+    // L3: security parameters that would overflow `Int` are refused at the entry
+    const wide: Security = .{ .l_x = 3000 };
+    try testing.expectError(error.InvalidParams, prove(ss, &aux, &data, &wide, &sk, prng.random(), bad));
+    try testing.expect(!verify(ss, &aux, &data, &wide, p));
 }

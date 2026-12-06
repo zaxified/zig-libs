@@ -122,10 +122,10 @@ fn encodeCase(name: []const u8, e: Encoder) bool {
     } else if (eq(u8, name, "integer_zero")) {
         e.int(&Int.zero);
     } else if (eq(u8, name, "proof_enc_shared_state")) {
-        const s = enc.proofEnc("eid", 1, 0);
+        const s = enc.proofEnc("eid", 1, 0) catch unreachable;
         e.raw(s.slice());
     } else if (eq(u8, name, "proof_psi_shared_state")) {
-        const s = enc.proofPsi("eid", 1, true);
+        const s = enc.proofPsi("eid", 1, true) catch unreachable;
         e.raw(s.slice());
     } else if (eq(u8, name, "hash_iter_1_2_3")) {
         e.uint(1);
@@ -175,7 +175,7 @@ const SidSeed = struct {
 
 const ProofEncSeed = struct {
     pub fn encode(_: *const ProofEncSeed, e: Encoder) void {
-        const s = enc.proofEnc("eid", 1, 0);
+        const s = enc.proofEnc("eid", 1, 0) catch unreachable;
         e.raw(s.slice());
     }
 };
@@ -275,4 +275,43 @@ test "cggmp24 P1: sampling rules (±q/2 challenge, Πfac ±2^ℓ, mult group, Π
             for (bits, want) |b, c| try testing.expectEqual(c == '1', b);
         }
     }
+}
+
+fn fits(sid: []const u8) bool {
+    _ = enc.proofEnc(sid, 1, 0) catch return false;
+    return true;
+}
+
+test "shared-state builders: an execution id that does not fit is an error, never truncated" {
+    const sid: [600]u8 = @splat('s');
+    const rho: [32]u8 = @splat(7);
+    try testing.expectError(error.SharedStateTooLong, enc.proofEnc(&sid, 1, 0));
+    try testing.expectError(error.SharedStateTooLong, enc.proofPsi(&sid, 1, true));
+    try testing.expectError(error.SharedStateTooLong, enc.proofElog(&sid, 1, false));
+    try testing.expectError(error.SharedStateTooLong, enc.auxProofPrm(&sid, 1));
+    try testing.expectError(error.SharedStateTooLong, enc.auxProofMod(&sid, &rho, 1));
+    try testing.expectError(error.SharedStateTooLong, enc.auxProofFac(&sid, &rho, 1));
+
+    // The longest id that fits is accepted, covers the documented 256 bytes, and encodes the
+    // same bytes as an unbounded buffer; one byte more is refused.
+    var max_len: usize = 0;
+    while (max_len < sid.len and fits(sid[0 .. max_len + 1])) max_len += 1;
+    try testing.expect(max_len >= 256 and max_len < sid.len);
+    const ok = try enc.proofEnc(sid[0..max_len], 1, 0);
+    var big: enc.Buffer(2048) = .{};
+    const e = big.encoder();
+    e.leaf("sid");
+    e.executionId(sid[0..max_len]);
+    e.leaf("prover");
+    e.uint(1);
+    e.leaf("num");
+    e.uint(0);
+    e.structEnd(3, "dfns.cggmp24.signing.proof_enc");
+    try testing.expectEqualSlices(u8, big.slice(), try ok.finish());
+    try testing.expectError(error.SharedStateTooLong, enc.proofEnc(sid[0 .. max_len + 1], 1, 0));
+
+    // a raw Buffer remembers a dropped write
+    var tiny: enc.Buffer(4) = .{};
+    tiny.encoder().raw("abcdef");
+    try testing.expectError(error.SharedStateTooLong, tiny.finish());
 }

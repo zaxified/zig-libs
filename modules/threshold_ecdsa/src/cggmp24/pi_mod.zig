@@ -121,10 +121,9 @@ pub const Challenge = struct {
     }
 };
 
+/// `N` as a modulus: odd and 3071..3072 bits (`common.modulusDm`).
 fn modulusOf(n: *const Int) ?Dm {
-    if (n.isNeg()) return null;
-    const ne = n.toElem() catch return null;
-    return Dm.fromLimbsPublic(&ne) catch null;
+    return common.modulusDm(n);
 }
 
 /// The prover's per-prime state: the prime as a modulus and `(p − 1)/2`, for Euler's
@@ -160,6 +159,7 @@ const PrimeCtx = struct {
 
 /// The proof with the commitment `w` given (the KAT path). `w` must be a unit of
 /// `Z_N` with Jacobi symbol −1, `secret` Blum primes with `p·q = N`.
+/// KAT only: a fixed or reused commitment `w` breaks zero-knowledge; use `prove()`.
 pub fn proveWithCommitment(shared_state: []const u8, data: *const Data, security: *const Security, secret: *const Secret, w: *const Int, out: *Proof) common.ProveError!void {
     const r = proveWithCommitmentUnburned(shared_state, data, security, secret, w, out);
     burn.stack(common.prove_stack_burn);
@@ -286,7 +286,7 @@ test "cggmp24 Πmod: KAT challenge, prove, verify, tamper" {
     const f = tv.get(v.root(), &.{ "proofs", "mod" });
     var ssb: [512]u8 = undefined;
     const ss = tv.bytes(&ssb, tv.str(f, &.{"shared_state_encoding"}));
-    const own = encode.auxProofMod("zig-libs threshold_ecdsa cggmp24 oracle: proofs", &@as([32]u8, @splat('Z')), 0);
+    const own = try encode.auxProofMod("zig-libs threshold_ecdsa cggmp24 oracle: proofs", &@as([32]u8, @splat('Z')), 0);
     try testing.expectEqualSlices(u8, ss, own.slice());
     const data: Data = .{ .n = tv.int(f, &.{ "public", "n" }) };
     const sec: Security = .{};
@@ -343,4 +343,15 @@ test "cggmp24 Πmod: KAT challenge, prove, verify, tamper" {
     try testing.expect(verify(ss, &data, &sec, bad));
     const wrong: Secret = .{ .p = sk.q, .q = sk.q };
     try testing.expectError(error.InvalidInput, proveWithCommitment(ss, &data, &sec, &wrong, &w, bad));
+    // M2: a modulus outside 3071..3072 bits (or even) is refused by prover and verifier
+    const too_small: Data = .{ .n = Int.pow2(params.modulus_bits_min - 2).add(&Int.fromU64(1)) };
+    const too_large: Data = .{ .n = Int.pow2(params.modulus_bits_max).add(&Int.fromU64(1)) };
+    for ([_]*const Data{ &too_small, &too_large }) |d| {
+        try testing.expect(!verify(ss, d, &sec, p));
+        try testing.expectError(error.InvalidInput, proveWithCommitment(ss, d, &sec, &sk, &w, bad));
+        try testing.expectError(error.InvalidInput, prove(ss, d, &sec, &sk, prng.random(), bad));
+    }
+    try testing.expect(modulusOf(&data.n) != null);
+    try testing.expect(modulusOf(&too_small.n) == null);
+    try testing.expect(modulusOf(&too_large.n) == null);
 }

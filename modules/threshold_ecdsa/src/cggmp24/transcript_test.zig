@@ -55,7 +55,7 @@ fn elog(t: std.json.Value) !void {
         }
         data.h = common.toSec1(sum);
     } else data.h = tv.fixed(33, t, &.{ "public", "h" });
-    const ss = encode.proofElog(tv.str(t, &.{"sid"}), @intCast(tv.get(t, &.{"prover"}).integer), prime);
+    const ss = try encode.proofElog(tv.str(t, &.{"sid"}), @intCast(tv.get(t, &.{"prover"}).integer), prime);
     const p: pi_elog.Proof = .{
         .commitment = .{
             .a = tv.fixed(33, t, &.{ "commitment", "a" }),
@@ -81,7 +81,7 @@ fn encElg(t: std.json.Value) !void {
         .b = tv.fixed(33, t, &.{ "public", "b" }),
         .x = tv.fixed(33, t, &.{ "public", "x" }),
     };
-    const ss = encode.proofEnc(tv.str(t, &.{"sid"}), @intCast(tv.get(t, &.{"prover"}).integer), @intCast(tv.get(t, &.{"flag"}).integer));
+    const ss = try encode.proofEnc(tv.str(t, &.{"sid"}), @intCast(tv.get(t, &.{"prover"}).integer), @intCast(tv.get(t, &.{"flag"}).integer));
     const p = try testing.allocator.create(pi_enc_elg.Proof);
     defer testing.allocator.destroy(p);
     p.* = .{
@@ -115,7 +115,7 @@ fn affG(t: std.json.Value) !void {
         .y = tv.int(t, &.{ "public", "y" }),
         .x = tv.fixed(33, t, &.{ "public", "x" }),
     };
-    const ss = encode.proofPsi(tv.str(t, &.{"sid"}), @intCast(tv.get(t, &.{"prover"}).integer), false);
+    const ss = try encode.proofPsi(tv.str(t, &.{"sid"}), @intCast(tv.get(t, &.{"prover"}).integer), false);
     const p = try testing.allocator.create(pi_aff_g.Proof);
     defer testing.allocator.destroy(p);
     p.commitment.b_x = tv.fixed(33, t, &.{ "commitment", "b_x" });

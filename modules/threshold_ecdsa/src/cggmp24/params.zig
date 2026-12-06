@@ -23,6 +23,15 @@ pub const prime_bits: usize = 1536;
 pub const modulus_bits_min: usize = 2 * prime_bits - 1;
 pub const modulus_bits_max: usize = 2 * prime_bits;
 pub const modulus_bytes: usize = modulus_bits_max / 8;
+
+/// Whether a modulus of `bit_len` bits is acceptable. The crate's
+/// `validate_public_paillier_in_range` (`cggmp24/src/suite.rs:249-257`, applied to `N` at
+/// `key_share.rs:122` and to `N̂` at `key_share.rs:134`): `RSA_PUBKEY_BITLEN <= bits(N) <=
+/// RSA_PUBKEY_BITLEN + 1`, i.e. 3071..3072 for `SecurityLevel128`. The oddness and sign
+/// half of that predicate is `num.inModulusRange`.
+pub fn modulusBitLenOk(bit_len: usize) bool {
+    return bit_len >= modulus_bits_min and bit_len <= modulus_bits_max;
+}
 /// The crate's `multiexp` table bound on `s^x t^y` exponents (bits of x, y). An
 /// optimisation in the crate, recorded for P3/P4; every value a verifier exponentiates by
 /// is already bounded tighter by the proof's own range checks.

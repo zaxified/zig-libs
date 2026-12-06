@@ -102,6 +102,7 @@ pub fn challenge(shared_state: []const u8, data: *const Data, commitment: *const
 }
 
 /// The prover with given nonces (KAT path). `shared_state` is the encoded udigest value.
+/// KAT only: fixed or reused nonces break zero-knowledge; use `prove()`.
 pub fn proveWithNonces(shared_state: []const u8, data: *const Data, secret: *const Secret, nonces: *const NonceSecret, out: *Proof) common.ProveError!void {
     const r = proveWithNoncesUnburned(shared_state, data, secret, nonces, out);
     burn.stack(common.prove_stack_burn);
@@ -179,7 +180,7 @@ test "cggmp24 Πelog: KAT prove, challenge, verify, tamper" {
     const f = tv.get(v.root(), &.{ "proofs", "elog" });
     var ssb: [512]u8 = undefined;
     const ss = tv.bytes(&ssb, tv.str(f, &.{"shared_state_encoding"}));
-    const own = encode.proofElog("zig-libs threshold_ecdsa cggmp24 oracle: proofs", 0, false);
+    const own = try encode.proofElog("zig-libs threshold_ecdsa cggmp24 oracle: proofs", 0, false);
     try testing.expectEqualSlices(u8, ss, own.slice());
     const data = dataOf(f);
     const sk: Secret = .{ .y = tv.fixed(32, f, &.{ "witness", "y" }), .lambda = tv.fixed(32, f, &.{ "witness", "lambda" }) };

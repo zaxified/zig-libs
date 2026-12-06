@@ -87,10 +87,9 @@ pub fn challenge(shared_state: []const u8, data: *const Data, security: *const S
     hashrng.prmBits(&g, out);
 }
 
+/// `N̂` as a modulus: odd and 3071..3072 bits (`common.modulusDm`).
 fn modulusOf(n: *const Int) ?Dm {
-    if (n.isNeg()) return null;
-    const ne = n.toElem() catch return null;
-    return Dm.fromLimbsPublic(&ne) catch null;
+    return common.modulusDm(n);
 }
 
 /// The prover. `secret.phi` must be `φ(N̂)` and `s = t^λ`; neither is checked beyond
@@ -114,7 +113,7 @@ noinline fn proveUnburned(shared_state: []const u8, data: *const Data, security:
     var src: hashrng.RandomSource = .{ .random = random };
     for (&out.zs, &out.commitment) |*a, *big_a| {
         a.* = hashrng.randomBelow(&src, &secret.phi);
-        big_a.* = Int.fromElem(&num.powSecret(&dn, &te, a, phi_bits));
+        big_a.* = Int.fromElem(&(num.powSecret(&dn, &te, a, phi_bits) catch return error.InvalidParams));
     }
     var es: [params.m]bool = undefined;
     challenge(shared_state, data, security, &out.commitment, &es);
@@ -161,7 +160,7 @@ test "cggmp24 Πprm: KAT challenge bits, verify, tamper; prove round trip" {
     const f = tv.get(v.root(), &.{ "proofs", "prm" });
     var ssb: [512]u8 = undefined;
     const ss = tv.bytes(&ssb, tv.str(f, &.{"shared_state_encoding"}));
-    const own = encode.auxProofPrm("zig-libs threshold_ecdsa cggmp24 oracle: aux info", 0);
+    const own = try encode.auxProofPrm("zig-libs threshold_ecdsa cggmp24 oracle: aux info", 0);
     try testing.expectEqualSlices(u8, ss, own.slice());
     const data: Data = .{
         .hat_n = tv.int(f, &.{ "public", "hat_n" }),
@@ -213,7 +212,7 @@ test "cggmp24 Πprm: KAT challenge bits, verify, tamper; prove round trip" {
     const te = dn.sq(&re);
     var src: hashrng.RandomSource = .{ .random = prng.random() };
     const lambda = hashrng.randomBelow(&src, &phi);
-    const s_el = num.powSecret(&dn, &te, &lambda, hat_n.bitLen());
+    const s_el = try num.powSecret(&dn, &te, &lambda, hat_n.bitLen());
     const mine: Data = .{ .hat_n = hat_n, .s = Int.fromElem(&s_el), .t = Int.fromElem(&te) };
     const sk: Secret = .{ .phi = phi, .lambda = lambda };
     try prove(ss, &mine, &sec, &sk, prng.random(), bad);
@@ -221,4 +220,13 @@ test "cggmp24 Πprm: KAT challenge bits, verify, tamper; prove round trip" {
     try testing.expect(!verify(ss, &data, &sec, bad));
     const wrong: Secret = .{ .phi = phi, .lambda = phi };
     try testing.expectError(error.InvalidInput, prove(ss, &mine, &sec, &wrong, prng.random(), bad));
+    // M2: an N̂ outside 3071..3072 bits is refused by prover and verifier
+    var small = mine;
+    small.hat_n = Int.pow2(params.modulus_bits_min - 2).add(&Int.fromU64(1));
+    var large = mine;
+    large.hat_n = Int.pow2(params.modulus_bits_max).add(&Int.fromU64(1));
+    for ([_]*const Data{ &small, &large }) |d| {
+        try testing.expect(!verify(ss, d, &sec, bad));
+        try testing.expectError(error.InvalidParams, prove(ss, d, &sec, &sk, prng.random(), bad));
+    }
 }

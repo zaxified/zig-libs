@@ -71,6 +71,7 @@ pub fn challenge(st: *const Statement, a: *const [33]u8) [32]u8 {
 }
 
 /// The prover with a given nonce (the fixtures' KAT path; `prove` samples it).
+/// KAT only: fixed or reused nonces break zero-knowledge; use `prove()`.
 pub fn proveWithNonce(st: *const Statement, secret: *const Secret, nonce: *const NonceSecret, out: *Proof) common.ProveError!void {
     const r = proveWithNonceUnburned(st, secret, nonce, out);
     burn.stack(common.prove_stack_burn);

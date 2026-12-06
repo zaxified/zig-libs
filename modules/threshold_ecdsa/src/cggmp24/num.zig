@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const montint = @import("montint");
+const params = @import("params.zig");
 
 pub const limbs: usize = 128;
 pub const bits: usize = 64 * limbs;
@@ -260,9 +261,18 @@ pub const Int = struct {
     }
 };
 
-/// `⌊√n⌋` of a PUBLIC non-negative `n` below `2^4096` (num-bigint's `sqrt`), bit by bit.
-pub fn isqrt(n: *const Int) Int {
-    std.debug.assert(!n.isNeg());
+/// The crate's `validate_public_paillier_in_range` for `SecurityLevel128`
+/// (`cggmp24/src/suite.rs:249-257`): odd, positive, 3071..3072 bits. Public values only.
+/// Every entry point that takes a peer's `N` or `N̂` runs it before anything else.
+pub fn inModulusRange(n: *const Int) bool {
+    return !n.isNeg() and n.v[0] & 1 == 1 and params.modulusBitLenOk(n.bitLen());
+}
+
+/// `⌊√n⌋` of a PUBLIC non-negative `n` of at most 4096 bits (num-bigint's `sqrt`), bit by
+/// bit. `error.Overflow` outside that domain (the aux-info moduli are 3072 bits). The
+/// caller computes it once per modulus (Πfac's `n_root` is trusted input, as in the crate).
+pub fn isqrt(n: *const Int) Error!Int {
+    if (n.isNeg() or n.bitLen() > 4096) return error.Overflow;
     var r = Int.zero;
     var k: usize = (n.bitLen() + 1) / 2 + 1;
     while (k > 0) {
@@ -337,17 +347,20 @@ fn powMagnitude(m: *const Dm, base: *const Elem, mag: *const Int, nbits: usize) 
     return acc;
 }
 
-/// `base^e mod m` for a SECRET signed exponent, `|e| < 2^nbits`. Constant time; the
-/// inverse is computed and selected by the sign without a branch. `base` must be
-/// invertible (a ring-Pedersen generator, a commitment checked by the caller).
-pub fn powSecret(m: *const Dm, base: *const Elem, e: *const Int, nbits: usize) Elem {
+/// `base^e mod m` for a SECRET signed exponent, `|e| < 2^nbits`. Constant time in `e`; the
+/// inverse is computed and selected by the sign without a branch. `base` must be a unit
+/// (a ring-Pedersen generator, a commitment): `error.NotInvertible` otherwise, a verdict on
+/// the PUBLIC base only.
+pub fn powSecret(m: *const Dm, base: *const Elem, e: *const Int, nbits: usize) Error!Elem {
     var mag = e.abs();
     defer mag.wipe();
     var r = powMagnitude(m, base, &mag, nbits);
     defer std.crypto.secureZero(u64, &r);
     var inv: Elem = Dm.zero;
     defer std.crypto.secureZero(u64, &inv);
-    _ = m.inverse(&r, &inv);
+    // `base` is public (or its unit-ness may be revealed): a non-unit base is refused
+    // instead of selecting the garbage `inv`. `r` is a unit iff `base` is (or `e` is 0).
+    if (!m.inverse(&r, &inv)) return error.NotInvertible;
     return Dm.select(e.isNeg(), &inv, &r);
 }
 
@@ -357,11 +370,12 @@ pub const PaillierKey = struct {
     nn: Dm,
     n_int: Int,
 
-    /// From `N` (public). Requires an odd `N` of 3 bits or more whose square fits `Dm`.
+    /// From `N` (public). Requires `inModulusRange(N)`: odd, 3071..3072 bits (the crate's
+    /// bound on every Paillier modulus, `cggmp24/src/suite.rs:249-257`); `error.Overflow`
+    /// otherwise.
     pub fn fromInt(n: *const Int) Error!PaillierKey {
-        if (n.isNeg()) return error.Overflow;
+        if (!inModulusRange(n)) return error.Overflow;
         const ne = try n.toElem();
-        if (n.bitLen() > 3072) return error.Overflow;
         const dn = Dm.fromLimbsPublic(&ne) catch return error.Overflow;
         const sq = n.mul(n);
         const se = try sq.toElem();
@@ -440,7 +454,29 @@ test "powSecret equals powPublic, both signs, multi-chunk exponent" {
     for ([_][]const u8{ "abcdef0123456789abcdef0123456789abcdef", "-abcdef0123456789abcdef0123456789abcdef", "0", "-1" }) |h| {
         const e = try Int.fromHex(h);
         const want = try powPublic(&m, &base, &e);
-        const got = powSecret(&m, &base, &e, 160);
+        const got = try powSecret(&m, &base, &e, 160);
         try testing.expectEqualSlices(u64, &want, &got);
     }
+}
+
+test "powSecret refuses a non-unit base" {
+    const mod = try Int.fromHex("e8d6ca6163");
+    const m = try Dm.fromLimbsPublic(&(try mod.toElem()));
+    const base: Elem = @splat(0); // gcd(0, m) = m
+    try testing.expectError(error.NotInvertible, powSecret(&m, &base, &Int.fromU64(5), 8));
+    try testing.expectError(error.NotInvertible, powSecret(&m, &base, &(try Int.fromHex("-5")), 8));
+}
+
+test "inModulusRange: odd, positive, 3071..3072 bits; isqrt domain" {
+    const one = Int.fromU64(1);
+    try testing.expect(inModulusRange(&Int.pow2(3070).add(&one))); // 3071 bits
+    try testing.expect(inModulusRange(&Int.pow2(3071).add(&one))); // 3072 bits
+    try testing.expect(!inModulusRange(&Int.pow2(3069).add(&one))); // 3070 bits: too small
+    try testing.expect(!inModulusRange(&Int.pow2(3072).add(&one))); // 3073 bits: too large
+    try testing.expect(!inModulusRange(&Int.pow2(3071))); // even
+    try testing.expect(!inModulusRange(&Int.pow2(3071).add(&one).negate())); // negative
+    try testing.expectError(error.Overflow, PaillierKey.fromInt(&Int.pow2(3069).add(&one)));
+    try testing.expectError(error.Overflow, PaillierKey.fromInt(&Int.pow2(3072).add(&one)));
+    try testing.expectError(error.Overflow, isqrt(&Int.pow2(4096)));
+    try testing.expect((try isqrt(&Int.fromU64(99))).eql(&Int.fromU64(9)));
 }

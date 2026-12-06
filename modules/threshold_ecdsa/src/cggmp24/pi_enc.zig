@@ -32,6 +32,12 @@ pub const Security = struct {
     l: usize = params.ell,
     epsilon: usize = params.epsilon,
 
+    /// `ℓ`, `ε` and `ℓ + ε` at most `common.max_security_bits` (`Int.pow2` and the range
+    /// products must fit the fixed-width integer).
+    pub fn valid(self: *const Security) bool {
+        return common.securityOk(&.{ self.l, self.epsilon }, common.max_security_bits);
+    }
+
     fn encode(self: *const Security, e: Encoder) void {
         const q = Int.fromMagnitudeBE(false, &params.q_be) catch unreachable;
         e.leaf("l");
@@ -121,6 +127,7 @@ pub fn challenge(shared_state: []const u8, aux: *const Aux, data: *const Data, s
     return common.challengeQ(Seed, &seed);
 }
 
+/// KAT only: fixed or reused nonces break zero-knowledge; use `prove()`.
 pub fn proveWithNonces(shared_state: []const u8, aux: *const Aux, data: *const Data, security: *const Security, secret: *const Secret, nonces: *const NonceSecret, out: *Proof) common.ProveError!void {
     const r = proveWithNoncesUnburned(shared_state, aux, data, security, secret, nonces, out);
     burn.stack(common.prove_stack_burn);
@@ -128,6 +135,7 @@ pub fn proveWithNonces(shared_state: []const u8, aux: *const Aux, data: *const D
 }
 
 noinline fn proveWithNoncesUnburned(shared_state: []const u8, aux: *const Aux, data: *const Data, security: *const Security, secret: *const Secret, nonces: *const NonceSecret, out: *Proof) common.ProveError!void {
+    if (!security.valid()) return error.InvalidParams;
     const n0 = data.key;
     const l_eps = security.l + security.epsilon;
     const hat_bits = aux.hat_n.bits();
@@ -141,9 +149,9 @@ noinline fn proveWithNoncesUnburned(shared_state: []const u8, aux: *const Aux, d
         !common.absAtMost(&nonces.gamma, &common.pow2Times(l_eps, &aux.hat_n_int)))
         return error.InvalidInput;
 
-    out.commitment.s = Int.fromElem(&aux.combineSecret(&secret.plaintext, security.l + 1, &nonces.mu, security.l + hat_bits));
+    out.commitment.s = Int.fromElem(&(try aux.combineSecret(&secret.plaintext, security.l + 1, &nonces.mu, security.l + hat_bits)));
     out.commitment.a = Int.fromElem(&n0.encrypt(&nonces.alpha, &r));
-    out.commitment.c = Int.fromElem(&aux.combineSecret(&nonces.alpha, l_eps + 1, &nonces.gamma, l_eps + hat_bits));
+    out.commitment.c = Int.fromElem(&(try aux.combineSecret(&nonces.alpha, l_eps + 1, &nonces.gamma, l_eps + hat_bits)));
 
     const e = challenge(shared_state, aux, data, security, &out.commitment);
     var t = e.mul(&secret.plaintext);
@@ -164,6 +172,7 @@ pub fn prove(shared_state: []const u8, aux: *const Aux, data: *const Data, secur
 }
 
 noinline fn proveUnburned(shared_state: []const u8, aux: *const Aux, data: *const Data, security: *const Security, secret: *const Secret, random: std.Random, out: *Proof) common.ProveError!void {
+    if (!security.valid()) return error.InvalidParams;
     const l_eps = security.l + security.epsilon;
     var n: NonceSecret = .{
         .alpha = common.sampleHalfPm(random, &Int.pow2(l_eps)),
@@ -178,6 +187,7 @@ noinline fn proveUnburned(shared_state: []const u8, aux: *const Aux, data: *cons
 /// The verifier, with the crate's domain checks and the spec's upper bounds on `z1`,
 /// `z3` before any exponentiation.
 pub fn verify(shared_state: []const u8, aux: *const Aux, data: *const Data, security: *const Security, proof: *const Proof) bool {
+    if (!security.valid()) return false;
     const n0 = data.key;
     const c = &proof.commitment;
     if (!num.inMultGroup(&n0.nn, &data.k) or !aux.inMultGroup(&c.s) or
@@ -243,4 +253,8 @@ test "cggmp24 Πenc: KAT prove, challenge, verify, tamper" {
     var prng = std.Random.DefaultPrng.init(0xe4c);
     try prove(ss, &aux, &data, &sec, &sk, prng.random(), bad);
     try testing.expect(verify(ss, &aux, &data, &sec, bad));
+    // L3: security parameters that would overflow `Int` are refused at the entry
+    const wide: Security = .{ .epsilon = 1 << 20 };
+    try testing.expectError(error.InvalidParams, prove(ss, &aux, &data, &wide, &sk, prng.random(), bad));
+    try testing.expect(!verify(ss, &aux, &data, &wide, bad));
 }
