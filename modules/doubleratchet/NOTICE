@@ -1,0 +1,80 @@
+doubleratchet — provenance note
+=========================
+
+Kept as a module-local NOTICE (same placement as the sibling `bip340`/
+`adaptor`/`frost`/`bolt8`/`dtls`/`falcon`/`slhdsa`/`oscore`/`spake2plus`
+modules — self-contained protocol/crypto modules not folded into the root
+`NOTICE`). Split out of the former `signal` module on 2026-12-06; the
+provenance below is that module's, restricted to what concerns this one.
+
+Provenance
+----------
+
+doubleratchet — clean-room implementation from public specifications published by the
+Signal Foundation / Trevor Perrin:
+
+  - Double Ratchet: "The Double Ratchet Algorithm", https://signal.org/docs/specifications/doubleratchet/
+
+A public spec's text is not copyrightable expression (merger doctrine,
+CONVENTIONS.md §5); implementing it, however closely, is not "derived from" any
+third party's code. `std.crypto` (MIT, part of Zig itself) supplies the
+DH, curve, hash, KDF, MAC and AEAD primitives through its public APIs; the
+specification's own composition of them is this module's contribution.
+
+Test vectors
+------------
+
+The Double Ratchet (`src/ratchet.zig`) is likewise covered by a
+SELF-CONSISTENCY harness: the specification publishes no numeric worked
+example, and no off-the-shelf byte-exact known-answer vector exists for a
+clean spec-adherent instantiation (the reference implementations that ship
+deterministic ratchet vectors — matrix's Olm/vodozemac, libsignal — use
+their own protocol-specific AEAD/KDF instantiations, so matching them
+byte-for-byte would mean re-implementing THEIR protocol, not the Double
+Ratchet spec's own composition). No third-party Double Ratchet / Olm /
+libsignal implementation was read, ported, or consulted as a design
+reference for `ratchet.zig`; it was written directly from the Double
+Ratchet specification text, choosing ChaCha20-Poly1305 as the AEAD
+(the spec permits any AEAD; its own example is AES-256-CBC + HMAC-SHA256)
+and the spec's exact `KDF_RK` (HKDF) / `KDF_CK` (HMAC, 0x01/0x02) shapes.
+Verification is Alice-and-Bob independently-advanced-ratchets agreement
+across many DH ratchets, out-of-order delivery, `MAX_SKIP` DoS rejection,
+and a tamper battery — see `SPEC.md`'s "Test-vector honesty".
+
+That paragraph remains true of a whole MESSAGE, but it overstated the case
+for the ratchet's KDF core, and `src/interop_vectors.zig` now closes that
+gap. The Double Ratchet's `KDF_CK` is NOT application-defined: the spec
+fixes it as `HMAC-SHA256(CK, 0x01) -> MK` and `HMAC-SHA256(CK, 0x02) -> CK'`,
+so any faithful implementation agrees byte-for-byte, and libsignal does.
+`KDF_RK`'s `info` string IS application-defined, but the rest of it (root
+key as the HKDF-Extract salt with the DH output as IKM, a 64-byte Expand,
+and the `RK' || CK` split order) is fixed too, and is checked against
+libsignal by driving the production code path with libsignal's own `info`.
+Both classes of divergence are invisible to an Alice-and-Bob harness —
+demonstrated, not assumed: swapping `KDF_CK`'s 0x01/0x02, and inverting
+HKDF-Extract's salt/IKM, each leave the ENTIRE pre-existing self-consistency
+suite green and are caught only by these vectors.
+
+Provenance and licence for those bytes: signalapp/libsignal at commit
+`857c4dc`, crate `libsignal-protocol` 0.1.0, captured 2026-08-09 by
+appending our own `#[cfg(test)]` driver (`tools/libsignal_dump.rs`, MIT) to a
+throwaway checkout kept outside this repository (libsignal's `ChainKey`/`RootKey` are
+`pub(crate)`) and printing the results — see `src/interop_vectors.zig` for
+the exact command. libsignal is **AGPL-3.0**. No libsignal source is copied,
+translated or vendored into this repository, `build.zig.zon` gains no
+dependency, and the modified checkout is never redistributed; what is
+recorded are numeric HMAC/HKDF outputs of a PUBLIC specification for fixed
+inputs, each equally derivable from the spec text plus any HMAC/HKDF
+implementation: libsignal's output over our inputs, the root `NOTICE` §0
+oracle case.
+
+Behaviour taken from libsignal (never code): its application-defined `KDF_RK` info string,
+used only by the interop tests (this module's own constant is different), and numeric test
+vectors (the KDF outputs in `src/interop_vectors.zig`, produced by our own driver
+`tools/libsignal_dump.rs`, which calls libsignal and prints what it returns).
+
+The "written from the specification" claim was checked independently on 2026-09-17 (a
+reviewer who read libsignal reported verdicts only): no structural match in any region of
+`src/`; one cosmetic overlap, the number 2000 used (with a different meaning) as a
+skipped-key limit, is harmless.
+

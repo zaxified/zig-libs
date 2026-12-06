@@ -1173,8 +1173,8 @@ hpke	ReleaseFast	xwing_decap	1	0	9792528fc668b453	a1bdb379c24261c4
 hpke	ReleaseFast	mlkem768_p256_decap	1	1	9792528fc668b453	8138f7d1f156cb12
 hpke	ReleaseFast	mlkem1024_p384_decap	1	0	9792528fc668b453	7ed0df34eb9be0f8
 hpke	ReleaseFast	onestage	1	0	223b630a3d4335c6	98f6996d0d949c61
-signal	ReleaseFast	sign	1	1	dd2088e7502ace42	b2a0053066d93a75
-signal	ReleaseFast	ratchet	1	2	2b3a57cfc5374b2a	92ab00fad0ce5c41
+xeddsa	ReleaseFast	sign	1	1	dd2088e7502ace42	b2a0053066d93a75
+doubleratchet	ReleaseFast	ratchet	1	2	2b3a57cfc5374b2a	92ab00fad0ce5c41
 # sphinx construct 10 -> 8 (re-pin 2026-09-15): its two ECDH `k256.mul` calls
 # (core.zig `deriveHopSecretsBody`) read 2 contexts each on the old ladder and 1 each now --
 # `rejectIdentity` at group.zig via `mulInner`, exactly k256/mul's 2 -> 1.

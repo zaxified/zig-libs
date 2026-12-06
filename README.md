@@ -17,7 +17,7 @@ cross-project-reusable capability — a production-grade implementation of a pro
 or a fill for a genuine gap in the Zig ecosystem. zig-libs is the canonical home for these; the
 authors' other projects depend on it, not the reverse.
 
-**Status:** 278 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
+**Status:** 280 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
 · **MIT** (see `LICENSE`). `NOTICE` answers one question —
 whether consuming zig-libs obliges you to anything beyond MIT — and lists the modules that
 carry their own attribution; it does not catalogue provenance.
@@ -303,7 +303,7 @@ Every module is imported by its `name` (`@import("http")`); hyphenated names wor
 <!-- BEGIN GENERATED: check-portable-table (source: build.zig; regenerate with `zig build gen-portable-table`; do not hand-edit) -->
 ### Portability — claimed vs. verified
 
-Every one of the 278 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 278 modules — a linux64-only module has nothing further to show here.
+Every one of the 280 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 280 modules — a linux64-only module has nothing further to show here.
 
 50 of them additionally claim a cross-compile target in `meta.targets` (CONVENTIONS.md §4). `zig build check-portable` *compiles* (never runs — none of these targets has a host to run on here) each declared pair TWICE — the test binary, and a second root that takes a reference to every non-generic public declaration, because Zig analyses a body only when something references it and a `pub fn` no test reaches would otherwise never meet this target at all — and checks the result against [`scripts/checks/portable-known-failures.tsv`](scripts/checks/portable-known-failures.tsv): of 68 declared pairs, 67 currently compile clean and 1 are known-failing, tracked there with the real compiler error rather than silently dropped.
 
@@ -594,6 +594,7 @@ Every one of the 278 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`decaf448`](modules/decaf448/README.md) | 3 (S,H,P) | decaf448 prime-order group (RFC 9496) over `ed448` — eliminates cofactor-4 pitfalls for threshold signing, VRFs, anonymous credentials. | any | ed448, sha2 |
 | [`des`](modules/des/README.md) | 3 (S) | DES (FIPS 46-3) and three-key Triple DES EDE (SP 800-67 Rev. 2), constant-time, with CBC decryption; LEGACY, for reading old OpenSSL DES-EDE3-CBC encrypted keys | any | — |
 | [`dkg`](modules/dkg/README.md) | 4 (S,E) | Dealer-free Distributed Key Generation (GJKR) for `threshold_ecdsa` — bias-resistant secp256k1 key sharing feeding threshold signing. | any | threshold_ecdsa, paillier |
+| [`doubleratchet`](modules/doubleratchet/README.md) | 4 (S) | Double Ratchet — forward-secret, post-compromise-secure per-message keys for end-to-end encrypted messengers, seeded from any 32-byte shared secret (e.g. X3DH). A building block; no Signal network. | any | chachapoly, entropy |
 | [`drand`](modules/drand/README.md) | 3 (S,H,P) | drand randomness-beacon client — chain-info and round codec, BLS-verifies a round signature against the chain public key. Transport-agnostic. | any | bls12_381, tlock |
 | [`dtls`](modules/dtls/README.md) | 3 (S,H,P) | DTLS 1.3 (RFC 9147), PSK mode — key schedule, AEAD record layer, handshake fragmentation/reassembly, anti-replay window. | any | rsa, x509, chachapoly, aesgcm, aesccm, tls13, mlkem, tlsresume |
 | [`ecvrf`](modules/ecvrf/README.md) | 3 (S,H,P) | ECVRF (RFC 9381 Verifiable Random Function: edwards25519 TAI/ELL2, P-256 TAI/SSWU) — prove/verify a deterministic, unbiasable output under a public key. | any | ct25519, sha2, p256, voprf |
@@ -638,7 +639,6 @@ Every one of the 278 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`sasl`](modules/sasl/README.md) | 2 (S) | SASL mechanisms, client and server, raw messages and no I/O: SCRAM-SHA-1/-256/-512 and -PLUS (RFC 5802/7677; tls-server-end-point, tls-exporter, tls-unique), RFC 5803 stored credentials, SASLprep (RFC 4013 and PostgreSQL's), PLAIN, LOGIN, EXTERNAL, ANONYMOUS, OAUTHBEARER (RFC 7628) and XOAUTH2. | any | x509, unitext, b64ct, wipealloc |
 | [`sealedbox`](modules/sealedbox/README.md) | 2 (S,E,P) | NaCl `crypto_box_seal` — anonymous-sender X25519 public-key encryption, plus base64/hex key serialization. | any | ct25519, b64ct, chachapoly |
 | [`sha2`](modules/sha2/README.md) | 2 (S,P) | SHA-224/256/384/512 and SHA-512/224, /256 (FIPS 180-4) — drop-in for std.crypto.hash.sha2 (also under std's Hmac/Hkdf); on x86-64 without SHA-NI, CRYPTOGAMS' AVX2 assembly chosen at run time (0.40–0.99× OpenSSL, 1.4–1.6× std), std's own SHA-NI/ARMv8 path where the target has it. | any (CRYPTOGAMS AVX2 on x86-64 ELF, run-time CPUID; Zig AVX2 SIMD schedule elsewhere on x86-64; portable scalar fallback) | — |
-| [`signal`](modules/signal/README.md) | 4 (S) | Signal Protocol — X3DH and PQXDH key agreement, XEdDSA signing, and the Double Ratchet: E2EE sessions with forward secrecy, post-compromise security and a post-quantum initial handshake. | any | chachapoly, ct25519, entropy |
 | [`slhdsa`](modules/slhdsa/README.md) | 2 (S,E,P) | SLH-DSA (FIPS 205, standardized SPHINCS+) — post-quantum stateless hash-based signatures, all twelve parameter sets, NIST-KAT-verified. | any | — |
 | [`spake2plus`](modules/spake2plus/README.md) | 3 (S,H,P) | SPAKE2+ — an augmented PAKE (RFC 9383), P-256/SHA-256 (the Matter/Thread commissioning PAKE); resists server-compromise. | any | p256 |
 | [`sphinx`](modules/sphinx/README.md) | 4 (S) | Lightning BOLT#4 Sphinx onion routing — forward ECDH blinding chain, layered packet construction, constant-time layer peeling. | any | k256 |
@@ -656,7 +656,9 @@ Every one of the 278 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`voprf`](modules/voprf/README.md) | 2 (S,E,P) | (V)OPRF — Oblivious Pseudorandom Functions (RFC 9497), all five ciphersuites (ristretto255, decaf448, P-256, P-384, P-521): OPRF, verifiable, and partially-oblivious modes with batched DLEQ proofs. | any | ct25519, decaf448, p256, p384, p521, sha2 |
 | [`webauthn`](modules/webauthn/README.md) | 3 (S,H,P) | WebAuthn / FIDO2 Relying-Party **verifier** (W3C Level 3) — assertion + registration ceremony checks, plus attestation verification. Verification only. | any | cbor, rsa, p256, p384, p521, x509 |
 | [`wipealloc`](modules/wipealloc/README.md) | 3 (S,A,P) | Allocator adapter that zeroes every block before it is freed and refuses resize/remap, so a growing secret-holding buffer never leaves an unwiped copy in the child allocator. | any (portable) | — |
+| [`x3dh`](modules/x3dh/README.md) | 4 (S,H) | X3DH and PQXDH — the asynchronous initial key agreement of end-to-end encrypted messengers (prekey bundles, forward secrecy, ML-KEM-1024 post-quantum variant), signed with XEdDSA. A building block; no Signal network. | any | xeddsa, chachapoly, entropy |
 | [`x509`](modules/x509/README.md) | 1 | X.509 certificate-chain / path validation (RFC 5280 §6) — trust-store chain building, extension, name, and signature checks, including post-quantum ML-DSA (RFC 9881) and SLH-DSA (RFC 9882) certificates, plus CRL revocation checking (RFC 5280 §6.3). | any | rsa, slhdsa, p521, p256, netaddr |
+| [`xeddsa`](modules/xeddsa/README.md) | 4 (S) | XEdDSA — signatures made with an X25519 (Montgomery) identity key, the signature scheme X3DH uses to sign prekeys: the signal.org spec variant and the deployed-libsignal variant, chosen explicitly. A building block; no Signal network. | any | ct25519 |
 | [`xmss`](modules/xmss/README.md) | 4 (S) | XMSS (RFC 8391, NIST SP 800-208), single-tree, every SHA-2 / SHAKE set — **stateful** hash-based signatures. Index reuse breaks the scheme; `sign` advances the index first. | any | — |
 
 **Also worth reaching for from `crypto`** — these are filed under another library (in brackets), and appear here because a consumer working in `crypto` has a use for them:

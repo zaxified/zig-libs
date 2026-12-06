@@ -1,0 +1,2045 @@
+// SPDX-License-Identifier: MIT
+//! Double Ratchet (signal.org/docs/specifications/doubleratchet). Where a
+//! key agreement such as the `x3dh` module produces a single shared secret
+//! `SK` (+ associated data `AD`) from an asynchronous prekey handshake,
+//! the Double Ratchet turns that ONE secret into an endless stream of
+//! per-message keys with **forward secrecy** (a compromise of current
+//! state does not expose past messages) and **post-compromise security**
+//! (the session heals after a compromise as soon as one fresh DH ratchet
+//! from each side goes through). `SK` seeds the ratchet's initial root
+//! key `RK`; `AD` is mixed into every message's AEAD associated data.
+//!
+//! **Status: COMPLETE.** State, both `KDF_RK`/`KDF_CK`, the symmetric-key
+//! and DH ratchets, `MAX_SKIP`-bounded skipped-message handling, a
+//! transactional (fail-closed) `decrypt`, and the header codec are all
+//! real and tested. The spec, like X3DH/XEdDSA, publishes no numeric worked
+//! example, and no whole-MESSAGE interop vector can exist for this
+//! instantiation (see the AEAD note below) — but the ratchet's KDF core is
+//! externally anchored: `interop_vectors.zig` freezes chain-ratchet ladders
+//! and root-ratchet steps captured from **libsignal**, and the tests at the
+//! foot of this file assert `kdfCk` and `KDF_RK`'s spec-fixed part
+//! byte-for-byte against them. See "Test vectors" in `../NOTICE`.
+//!
+//! ## The two ratchets (spec §3)
+//!
+//! - **Symmetric-key ratchet** — each sending/receiving *chain* is a
+//!   sequence of chain keys advanced by `KDF_CK` (HMAC-SHA256), each step
+//!   also emitting a single-use *message key* `MK`. This alone gives
+//!   forward secrecy WITHIN a chain but not healing.
+//! - **DH ratchet** — every time a party observes a NEW remote ratchet
+//!   public key in a message header, both sides perform an X25519 DH and
+//!   feed it through `KDF_RK` (HKDF-SHA256) to re-key the root and start a
+//!   fresh chain. This is what heals the session (post-compromise
+//!   security): new DH entropy the attacker never saw re-randomizes `RK`.
+//!
+//! ## Instantiation chosen by this module (the spec leaves these to the
+//! application — see SPEC.md for the full rationale):
+//!
+//! - `KDF_RK(RK, dh_out)` = HKDF-SHA256, `salt = RK`, `ikm = dh_out`,
+//!   `info = kdf_rk_info`, 64-byte output split `RK' ‖ CK` (spec §5.2).
+//! - `KDF_CK(CK)` = HMAC-SHA256 keyed by `CK`; `HMAC(CK, 0x01) -> MK`,
+//!   `HMAC(CK, 0x02) -> CK'` (spec §5.2, the exact recommended constants).
+//! - **AEAD = ChaCha20-Poly1305** (the `chachapoly` sibling; byte-exact to
+//!   `std.crypto.aead.chacha_poly.ChaCha20Poly1305`). The
+//!   spec's OWN example is AES-256-CBC + HMAC-SHA256 (encrypt-then-MAC),
+//!   but it explicitly permits "an AEAD encryption scheme"; a real AEAD is
+//!   simpler and less error-prone than hand-rolled EtM, and ChaCha20-
+//!   Poly1305's 32-byte key lines up with our `MK`. The per-message AEAD
+//!   key+nonce are HKDF-Expand'd from `MK` (`aead_info`), so `MK` itself is
+//!   never used as a raw cipher key. Nonce reuse is structurally
+//!   impossible: every `MK` is derived once and used for exactly one
+//!   message, so a per-message fixed-derived nonce is safe. AEAD
+//!   associated data = `AD ‖ serialize(header)` (spec §3.4), binding the
+//!   ciphertext to the sender's ratchet key + message counters.
+//!
+//! ## Out of scope (deferred — see README.md / SPEC.md)
+//!
+//! - **Header encryption (HE, spec §4)** — headers here are sent in the
+//!   clear (the DH pub + counters are visible). The HE variant (encrypting
+//!   the header under a separate header key so the ratchet public key is
+//!   not observable) is NOT implemented.
+//! - **Post-quantum ratcheting (SPQR)** — the ratchet is classical (X25519);
+//!   a post-quantum initial agreement (PQXDH) protects only the seed.
+//! - **Interop of the persisted state** — `State.toBytes`/`fromBytes` is a
+//!   versioned format of THIS module (see `State.format_version`); it is not
+//!   libsignal's `SessionStructure` protobuf and does not read or write it.
+//!
+//! Provenance: clean-room from the public Double Ratchet specification
+//! (Signal Foundation / Trevor Perrin, Moxie Marlinspike). See `../NOTICE`.
+
+const std = @import("std");
+const chachapoly = @import("chachapoly");
+const entropy = @import("entropy");
+const burn = @import("burn.zig");
+
+const X25519 = std.crypto.dh.X25519;
+const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
+const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+/// The ratchet AEAD — the SIMD `chachapoly` sibling, byte-exact to
+/// `StdChaCha20Poly1305` below. A Double Ratchet message is one AEAD call over
+/// a chat-sized payload, so this is uniformity with the rest of the repo far
+/// more than it is a throughput win here (see README); the reason to do it
+/// anyway is that there is then exactly ONE ChaCha20-Poly1305 implementation
+/// that consumers audit, fuzz and keep constant-time.
+const ChaCha20Poly1305 = chachapoly.ChaCha20Poly1305;
+/// `std`'s AEAD. Not used on any production path — kept reachable so the
+/// tests can assert the swap moved no ciphertext byte.
+const StdChaCha20Poly1305 = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+
+pub const key_length: usize = 32; // an X25519 key
+pub const chain_key_length: usize = 32;
+pub const root_key_length: usize = 32;
+pub const message_key_length: usize = 32;
+pub const shared_secret_length: usize = 32; // `SK` of the key agreement that seeds the ratchet
+pub const associated_data_length: usize = 64; // `AD`: IK_A || IK_B in X3DH
+pub const tag_length: usize = ChaCha20Poly1305.tag_length; // 16
+const aead_key_length: usize = ChaCha20Poly1305.key_length; // 32
+const aead_nonce_length: usize = ChaCha20Poly1305.nonce_length; // 12
+
+/// A fresh X25519 ratchet keypair. Byte-identical to the `x3dh` module's
+/// `generateKeyPair` (the two modules do not depend on each other, so each
+/// carries its own copy): the seed comes from `entropy.fill` rather than
+/// `io.random`, whose contract permits a silent degrade (CONVENTIONS.md
+/// §2.2). For X25519 the seed IS the secret key, so a weak draw here is a
+/// weak ratchet key with nothing to report it. The key pair goes through
+/// `out`; the stack the draw used is burned before the call returns.
+fn generateKeyPair(io: std.Io, out: *X25519.KeyPair) void {
+    burn.run(burn.key_burn, void, generateKeyPairBody, .{ io, out });
+}
+
+fn generateKeyPairBody(io: std.Io, out: *X25519.KeyPair) void {
+    var seed: [X25519.seed_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
+    entropy.fill(io, &seed);
+    // zig 0.17: std's generateDeterministic is infallible (no IdentityElementError).
+    out.* = X25519.KeyPair.generateDeterministic(seed);
+}
+
+/// Max message keys skippable within a SINGLE receiving chain in one
+/// `decrypt` call — spec §6's DoS mitigation ("reasonable per-session
+/// limits ... e.g. 1000"). A header claiming a message number this far
+/// ahead of our position is rejected (`error.TooManySkippedMessages`)
+/// BEFORE any key derivation or allocation, so a forged giant `N` cannot
+/// cause CPU/OOM blowup.
+pub const max_skip: u32 = 1000;
+
+/// Upper bound on the total number of skipped message keys retained in a
+/// `State`'s store across all chains (spec §6's second limit). Refuses to
+/// grow the store past this (`error.TooManySkippedMessages`) rather than
+/// silently evicting — a bounded store cannot be pumped to exhaust memory.
+pub const max_skip_store: usize = 2000;
+
+/// `info` for `KDF_RK`'s HKDF-Expand (spec §5.2 leaves it
+/// application-defined — this is zig-libs' choice, matching the `x3dh`
+/// module's own `x3dh_info` practice).
+pub const kdf_rk_info = "zig-libs/signal/ratchet/rk/v1";
+
+/// `info` for expanding a message key `MK` into the AEAD key+nonce.
+pub const aead_info = "zig-libs/signal/ratchet/aead/v1";
+
+// ── message header (spec §3.4) ──────────────────────────────────────────
+
+/// The cleartext header prepended to every ciphertext: the sender's
+/// CURRENT ratchet public key, the length of the sender's PREVIOUS sending
+/// chain (`pn`, so the receiver knows how many trailing keys of the old
+/// chain to skip before ratcheting), and this message's number within the
+/// current sending chain (`n`). Header encryption (spec §4) is out of
+/// scope — these three fields travel in the clear.
+pub const Header = struct {
+    dh: [key_length]u8,
+    pn: u32,
+    n: u32,
+
+    /// `dh(32) ‖ pn(4 LE) ‖ n(4 LE)`.
+    pub const encoded_length: usize = key_length + 4 + 4; // 40
+
+    pub const DecodeError = error{InvalidHeader};
+
+    pub fn toBytes(h: Header) [encoded_length]u8 {
+        var out: [encoded_length]u8 = undefined;
+        out[0..key_length].* = h.dh;
+        std.mem.writeInt(u32, out[key_length..][0..4], h.pn, .little);
+        std.mem.writeInt(u32, out[key_length + 4 ..][0..4], h.n, .little);
+        return out;
+    }
+
+    /// Fail-closed on any length other than exactly `encoded_length`
+    /// (truncated/oversized headers are rejected, never partially parsed).
+    pub fn fromBytes(bytes: []const u8) DecodeError!Header {
+        if (bytes.len != encoded_length) return error.InvalidHeader;
+        return .{
+            .dh = bytes[0..key_length].*,
+            .pn = std.mem.readInt(u32, bytes[key_length..][0..4], .little),
+            .n = std.mem.readInt(u32, bytes[key_length + 4 ..][0..4], .little),
+        };
+    }
+};
+
+/// What `encrypt` produces / `decrypt` consumes: a cleartext `header` plus
+/// the AEAD `ciphertext` (raw ciphertext followed by the 16-byte Poly1305
+/// tag). `ciphertext` is heap-owned by the caller (`deinit`).
+pub const Message = struct {
+    header: Header,
+    ciphertext: []u8,
+
+    pub fn deinit(m: Message, allocator: std.mem.Allocator) void {
+        allocator.free(m.ciphertext);
+    }
+};
+
+// ── skipped-message-key store (spec §2.6 MKSKIPPED) ─────────────────────
+
+/// Keyed by the sender's ratchet public key + message number, per spec —
+/// a message key skipped over (received out of order) is retained here so
+/// the delayed message can still be decrypted later.
+const SkippedKey = struct {
+    dh: [key_length]u8,
+    n: u32,
+};
+
+const SkippedEntry = struct {
+    key: SkippedKey,
+    mk: [message_key_length]u8,
+};
+
+// ── State ───────────────────────────────────────────────────────────────
+
+pub const AgreementError = error{
+    /// An `X25519.scalarmult` in the DH ratchet landed on the identity
+    /// element (only possible with a pathological low-order remote
+    /// ratchet key). Mirrors the `x3dh` module's `AgreementError.KeyAgreementFailed`.
+    KeyAgreementFailed,
+};
+
+pub const EncryptError = error{
+    /// `encrypt` was called before this party has a sending chain. Bob's
+    /// `State` has no `CKs` until his first `decrypt` performs the DH
+    /// ratchet — in the normal Signal flow Alice always sends first, so a
+    /// correct session never hits this; it fails closed rather than
+    /// sending under an undefined key.
+    NotInitializedForSending,
+} || std.mem.Allocator.Error;
+
+pub const DecryptError = error{
+    /// The header asks us to skip more than `max_skip` keys in one chain,
+    /// or would grow the skipped-key store past `max_skip_store`. Rejected
+    /// before any derivation/allocation (DoS guard).
+    TooManySkippedMessages,
+    /// AEAD authentication failed (tampered ciphertext / wrong associated
+    /// data / truncated ciphertext). Fail-closed; no state is mutated.
+    MessageAuthenticationFailed,
+    /// The message names a position whose key is no longer derivable (a
+    /// replayed/duplicate message whose one-time key was already consumed,
+    /// or a message that arrived before its chain could be established).
+    MessageKeyNotAvailable,
+} || AgreementError || std.mem.Allocator.Error;
+
+/// A live Double Ratchet session (one party's view). Owns a heap-backed
+/// skipped-key store — **the caller MUST call `deinit` exactly once**,
+/// which frees that store AND `secureZero`s every secret the state holds
+/// (root key, both chain keys, the local DH secret key, and every stored
+/// message key).
+pub const State = struct {
+    /// `DHs` — our current ratchet keypair.
+    dhs: X25519.KeyPair,
+    /// `DHr` — the remote party's current ratchet public key (`null` for
+    /// Bob until his first `decrypt`).
+    dhr: ?[key_length]u8,
+    /// `RK` — root key.
+    rk: [root_key_length]u8,
+    /// `CKs` — sending chain key (`null` until a sending chain exists).
+    cks: ?[chain_key_length]u8,
+    /// `CKr` — receiving chain key (`null` until a receiving chain exists).
+    ckr: ?[chain_key_length]u8,
+    /// `Ns`/`Nr` — message numbers in the current sending/receiving chain.
+    ns: u32,
+    nr: u32,
+    /// `PN` — length of the previous sending chain (for the receiver's
+    /// skip-before-ratchet bookkeeping).
+    pn: u32,
+    /// `AD` from X3DH — mixed into every message's AEAD associated data.
+    ad: [associated_data_length]u8,
+    /// `MKSKIPPED` — out-of-order message keys awaiting their message.
+    mkskipped: std.AutoHashMapUnmanaged(SkippedKey, [message_key_length]u8),
+
+    /// Alice's side (spec `RatchetInitAlice`): she already knows Bob's
+    /// initial ratchet public key (his signed prekey's public half from
+    /// the X3DH bundle), so she immediately performs the first DH + root
+    /// KDF and can send right away. `sk`/`ad` come from the key agreement (e.g. `x3dh.initiate`).
+    ///
+    /// `sk` by pointer, the state through `out` (written only on success);
+    /// stack burned before return.
+    pub fn initAlice(
+        sk: *const [shared_secret_length]u8,
+        ad: [associated_data_length]u8,
+        bob_ratchet_pub: [key_length]u8,
+        io: std.Io,
+        out: *State,
+    ) AgreementError!void {
+        return burn.run(burn.ratchet_burn, AgreementError!void, initAliceBody, .{ sk, ad, bob_ratchet_pub, io, out });
+    }
+
+    fn initAliceBody(
+        sk: *const [shared_secret_length]u8,
+        ad: [associated_data_length]u8,
+        bob_ratchet_pub: [key_length]u8,
+        io: std.Io,
+        out: *State,
+    ) AgreementError!void {
+        // Alice's first sending ratchet key. Everything after it is derived
+        // from a chain this DH seeds, so a weak draw here is not recovered
+        // by any later ratchet step.
+        var dhs: X25519.KeyPair = undefined;
+        generateKeyPair(io, &dhs);
+        const dh_out = X25519.scalarmult(dhs.secret_key, bob_ratchet_pub) catch
+            return error.KeyAgreementFailed;
+        const derived = kdfRk(sk.*, dh_out);
+        out.* = .{
+            .dhs = dhs,
+            .dhr = bob_ratchet_pub,
+            .rk = derived.rk,
+            .cks = derived.ck,
+            .ckr = null,
+            .ns = 0,
+            .nr = 0,
+            .pn = 0,
+            .ad = ad,
+            .mkskipped = .empty,
+        };
+    }
+
+    /// Bob's side (spec `RatchetInitBob`): his ratchet keypair IS his
+    /// signed-prekey keypair (the DH key Alice already mixed into X3DH),
+    /// the root key starts as `SK`, and he has NO sending chain yet — his
+    /// first `decrypt` triggers the DH ratchet that gives him one. `sk`/
+    /// `ad` come from the key agreement (e.g. `x3dh.respond`; identical to Alice's).
+    ///
+    /// `sk` and the ratchet key pair by pointer, the state through `out`.
+    pub fn initBob(
+        sk: *const [shared_secret_length]u8,
+        ad: [associated_data_length]u8,
+        bob_ratchet_keypair: *const X25519.KeyPair,
+        out: *State,
+    ) void {
+        out.* = .{
+            .dhs = bob_ratchet_keypair.*,
+            .dhr = null,
+            .rk = sk.*,
+            .cks = null,
+            .ckr = null,
+            .ns = 0,
+            .nr = 0,
+            .pn = 0,
+            .ad = ad,
+            .mkskipped = .empty,
+        };
+    }
+
+    /// Frees the skipped-key store and zeroes all secret material.
+    pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
+        var it = self.mkskipped.valueIterator();
+        while (it.next()) |mk| std.crypto.secureZero(u8, mk);
+        self.mkskipped.deinit(allocator);
+        std.crypto.secureZero(u8, &self.rk);
+        if (self.cks) |*ck| std.crypto.secureZero(u8, ck);
+        if (self.ckr) |*ck| std.crypto.secureZero(u8, ck);
+        std.crypto.secureZero(u8, &self.dhs.secret_key);
+        self.* = undefined;
+    }
+
+    /// Advance the sending chain and seal `plaintext` under the fresh
+    /// message key (spec `RatchetEncrypt`). The returned `Message.header`
+    /// carries our current ratchet public key + `PN` + `Ns`; `Ns` is then
+    /// incremented. `CKs` is advanced by `KDF_CK` (forward secrecy). The
+    /// message key is `secureZero`d before return.
+    pub fn encrypt(
+        self: *State,
+        allocator: std.mem.Allocator,
+        plaintext: []const u8,
+    ) EncryptError!Message {
+        return burn.run(burn.ratchet_burn, EncryptError!Message, encryptBody, .{ self, allocator, plaintext });
+    }
+
+    fn encryptBody(
+        self: *State,
+        allocator: std.mem.Allocator,
+        plaintext: []const u8,
+    ) EncryptError!Message {
+        const cks = self.cks orelse return error.NotInitializedForSending;
+        const step = kdfCk(cks);
+        var mk = step.mk;
+        defer std.crypto.secureZero(u8, &mk);
+
+        const header: Header = .{ .dh = self.dhs.public_key, .pn = self.pn, .n = self.ns };
+        const ciphertext = try aeadSeal(allocator, mk, header, plaintext, self.ad);
+
+        // Commit only after the (infallible-past-alloc) seal succeeded.
+        self.cks = step.ck;
+        self.ns += 1;
+        return .{ .header = header, .ciphertext = ciphertext };
+    }
+
+    /// Decrypt `message.ciphertext` under `message.header` (spec
+    /// `RatchetDecrypt`), **transactionally**: all ratchet advancement is
+    /// computed on a working copy and committed to `self` ONLY after the
+    /// AEAD tag verifies. A forged/tampered message therefore never
+    /// mutates, advances, or corrupts the session (fail-closed) — it
+    /// returns `error.MessageAuthenticationFailed` and leaves `self`
+    /// untouched. Returns heap-owned plaintext (`allocator.free`).
+    pub fn decrypt(
+        self: *State,
+        allocator: std.mem.Allocator,
+        header: Header,
+        ciphertext: []const u8,
+        io: std.Io,
+    ) DecryptError![]u8 {
+        return burn.run(burn.decrypt_burn, DecryptError![]u8, decryptBody, .{ self, allocator, header, ciphertext, io });
+    }
+
+    fn decryptBody(
+        self: *State,
+        allocator: std.mem.Allocator,
+        header: Header,
+        ciphertext: []const u8,
+        io: std.Io,
+    ) DecryptError![]u8 {
+        // 1. Already skipped? Try that stored key first (spec
+        //    TrySkippedMessageKeys). Only remove it on a successful open,
+        //    so a tampered replay does not consume a still-valid key.
+        if (self.mkskipped.get(.{ .dh = header.dh, .n = header.n })) |stored| {
+            var mk = stored;
+            defer std.crypto.secureZero(u8, &mk);
+            const pt = aeadOpen(allocator, mk, header, ciphertext, self.ad) catch |e| return e;
+            self.removeSkipped(.{ .dh = header.dh, .n = header.n });
+            return pt;
+        }
+
+        // Work on copies so nothing commits until the tag verifies. The
+        // working copy holds secret material (root/chain keys + any freshly
+        // ratcheted DH secret); zero it on exit — after a successful commit
+        // `self` holds its own independent copy, so this never clobbers
+        // committed state.
+        var work: Scalars = .from(self);
+        defer work.zeroize();
+        var pending: std.ArrayList(SkippedEntry) = .empty;
+        defer {
+            for (pending.items) |*e| std.crypto.secureZero(u8, &e.mk);
+            pending.deinit(allocator);
+        }
+
+        const need_ratchet = self.dhr == null or
+            !std.mem.eql(u8, &header.dh, &self.dhr.?);
+        if (need_ratchet) {
+            // Finish the current receiving chain (skip up to header.pn),
+            // then step the DH ratchet into the sender's new chain.
+            try skipMessageKeys(&work, allocator, &pending, self.mkskipped.count(), header.pn);
+            try dhRatchet(&work, header, io);
+        }
+        // Skip within the (possibly new) receiving chain up to header.n.
+        try skipMessageKeys(&work, allocator, &pending, self.mkskipped.count(), header.n);
+
+        const ckr = work.ckr orelse return error.MessageKeyNotAvailable;
+        const step = kdfCk(ckr);
+        var mk = step.mk;
+        defer std.crypto.secureZero(u8, &mk);
+
+        // Reserve store space BEFORE opening so the post-open commit of
+        // skipped keys cannot fail (keeps commit infallible/atomic).
+        try self.mkskipped.ensureUnusedCapacity(allocator, @intCast(pending.items.len));
+
+        const pt = aeadOpen(allocator, mk, header, ciphertext, self.ad) catch |e| return e;
+
+        // Tag verified → commit everything atomically.
+        work.ckr = step.ck;
+        work.nr += 1;
+        work.commitTo(self);
+        for (pending.items) |e| self.mkskipped.putAssumeCapacity(e.key, e.mk);
+        return pt;
+    }
+
+    // ── persistence (versioned byte format of this module) ──────────────
+
+    /// First octet of an encoded state. A decoder refuses any other value, so
+    /// a future layout change bumps this and old readers fail closed.
+    pub const format_version: u8 = 1;
+
+    /// One skipped-key entry: `dh(32) || n(4 LE) || mk(32)`.
+    const skipped_entry_length: usize = key_length + 4 + message_key_length; // 68
+
+    /// The fields every encoding has: `version(1) || flags(1) || dhs_secret(32)
+    /// || rk(32) || ad(64) || ns(4) || nr(4) || pn(4)`, then the optional
+    /// `dhr`/`cks`/`ckr` (32 each), then `skipped_count(4)` and the entries.
+    const fixed_length: usize = 2 + key_length + root_key_length + associated_data_length + 12 + 4; // 146
+
+    /// Largest possible encoding: all three optional keys present and a full
+    /// skipped-key store (`max_skip_store` entries). Size `toBytes`' buffer
+    /// with this, or with `encodedLength`.
+    pub const max_encoded_length: usize = fixed_length + 3 * key_length + max_skip_store * skipped_entry_length; // 136242
+
+    const flag_dhr: u8 = 1;
+    const flag_cks: u8 = 2;
+    const flag_ckr: u8 = 4;
+
+    pub const EncodeError = error{
+        /// `out` is shorter than `encodedLength()`.
+        NoSpaceLeft,
+    };
+
+    pub const DecodeError = error{
+        /// Not a state this version wrote: wrong version, reserved flag bits,
+        /// truncated, trailing bytes, a skipped-key count above
+        /// `max_skip_store` or not matching the length, a duplicate skipped
+        /// key, or a chain key without a remote ratchet key.
+        InvalidState,
+    } || std.mem.Allocator.Error;
+
+    /// Exact length `toBytes` writes for the current state.
+    pub fn encodedLength(self: *const State) usize {
+        var n = fixed_length + self.mkskipped.count() * skipped_entry_length;
+        if (self.dhr != null) n += key_length;
+        if (self.cks != null) n += chain_key_length;
+        if (self.ckr != null) n += chain_key_length;
+        return n;
+    }
+
+    /// Writes the state into `out` and returns the used prefix. The bytes are
+    /// SECRET (root key, chain keys, the DH secret, every skipped message
+    /// key): protect them like the state itself and `secureZero` the buffer
+    /// when done. Only the DH secret key is stored, the public half is
+    /// re-derived on load. The order of the skipped-key entries is
+    /// unspecified (two encodings of one state may differ); a decoder accepts
+    /// any order. No allocation.
+    pub fn toBytes(self: *const State, out: []u8) EncodeError![]u8 {
+        return burn.run(burn.ratchet_burn, EncodeError![]u8, toBytesBody, .{ self, out });
+    }
+
+    fn toBytesBody(self: *const State, out: []u8) EncodeError![]u8 {
+        const total = self.encodedLength();
+        if (out.len < total) return error.NoSpaceLeft;
+        var off: usize = 0;
+        out[0] = format_version;
+        out[1] = (if (self.dhr != null) flag_dhr else 0) |
+            (if (self.cks != null) flag_cks else 0) |
+            (if (self.ckr != null) flag_ckr else 0);
+        off = 2;
+        out[off..][0..key_length].* = self.dhs.secret_key;
+        off += key_length;
+        out[off..][0..root_key_length].* = self.rk;
+        off += root_key_length;
+        out[off..][0..associated_data_length].* = self.ad;
+        off += associated_data_length;
+        std.mem.writeInt(u32, out[off..][0..4], self.ns, .little);
+        std.mem.writeInt(u32, out[off + 4 ..][0..4], self.nr, .little);
+        std.mem.writeInt(u32, out[off + 8 ..][0..4], self.pn, .little);
+        off += 12;
+        if (self.dhr) |k| {
+            out[off..][0..key_length].* = k;
+            off += key_length;
+        }
+        if (self.cks) |k| {
+            out[off..][0..chain_key_length].* = k;
+            off += chain_key_length;
+        }
+        if (self.ckr) |k| {
+            out[off..][0..chain_key_length].* = k;
+            off += chain_key_length;
+        }
+        const count = self.mkskipped.count();
+        std.debug.assert(count <= max_skip_store);
+        std.mem.writeInt(u32, out[off..][0..4], @intCast(count), .little);
+        off += 4;
+        var it = self.mkskipped.iterator();
+        while (it.next()) |e| {
+            out[off..][0..key_length].* = e.key_ptr.dh;
+            std.mem.writeInt(u32, out[off + key_length ..][0..4], e.key_ptr.n, .little);
+            out[off + key_length + 4 ..][0..message_key_length].* = e.value_ptr.*;
+            off += skipped_entry_length;
+        }
+        std.debug.assert(off == total);
+        return out[0..total];
+    }
+
+    /// Rebuilds a state from `toBytes` output into `out` (written only on
+    /// success; the caller then owns it and calls `deinit`). Every length is
+    /// checked before anything is read or allocated; the allocation is the
+    /// skipped-key table sized from a count already proved to fit `bytes`
+    /// and `max_skip_store`. On every error path the partially built table is
+    /// zeroed and freed. The caller's `bytes` (secret) stay the caller's to
+    /// zero. The DH public key is re-derived from the stored secret.
+    pub fn fromBytes(allocator: std.mem.Allocator, bytes: []const u8, out: *State) DecodeError!void {
+        return burn.run(burn.ratchet_burn, DecodeError!void, fromBytesBody, .{ allocator, bytes, out });
+    }
+
+    fn take(bytes: []const u8, off: *usize, n: usize) error{InvalidState}![]const u8 {
+        if (bytes.len - off.* < n) return error.InvalidState;
+        const s = bytes[off.*..][0..n];
+        off.* += n;
+        return s;
+    }
+
+    fn fromBytesBody(allocator: std.mem.Allocator, bytes: []const u8, out: *State) DecodeError!void {
+        var off: usize = 0;
+        const head = try take(bytes, &off, 2);
+        if (head[0] != format_version) return error.InvalidState;
+        const flags = head[1];
+        if (flags & ~(flag_dhr | flag_cks | flag_ckr) != 0) return error.InvalidState;
+
+        var sk: [key_length]u8 = (try take(bytes, &off, key_length))[0..key_length].*;
+        var rk: [root_key_length]u8 = (try take(bytes, &off, root_key_length))[0..root_key_length].*;
+        const ad: [associated_data_length]u8 = (try take(bytes, &off, associated_data_length))[0..associated_data_length].*;
+        const counters = try take(bytes, &off, 12);
+        var dhr: ?[key_length]u8 = null;
+        var cks: ?[chain_key_length]u8 = null;
+        var ckr: ?[chain_key_length]u8 = null;
+        defer {
+            std.crypto.secureZero(u8, &sk);
+            std.crypto.secureZero(u8, &rk);
+            if (cks) |*k| std.crypto.secureZero(u8, k);
+            if (ckr) |*k| std.crypto.secureZero(u8, k);
+        }
+        if (flags & flag_dhr != 0) dhr = (try take(bytes, &off, key_length))[0..key_length].*;
+        if (flags & flag_cks != 0) cks = (try take(bytes, &off, chain_key_length))[0..chain_key_length].*;
+        if (flags & flag_ckr != 0) ckr = (try take(bytes, &off, chain_key_length))[0..chain_key_length].*;
+        // Every chain is keyed to a remote ratchet key; a state with a chain
+        // and no `DHr` is not one `encrypt`/`decrypt` can have produced.
+        if (dhr == null and (cks != null or ckr != null)) return error.InvalidState;
+
+        const count_raw = std.mem.readInt(u32, (try take(bytes, &off, 4))[0..4], .little);
+        if (count_raw > max_skip_store) return error.InvalidState;
+        const count: usize = count_raw;
+        // Exactly the entries and nothing after them (`count` <= 2000, no overflow).
+        if (bytes.len - off != count * skipped_entry_length) return error.InvalidState;
+
+        var map: std.AutoHashMapUnmanaged(SkippedKey, [message_key_length]u8) = .empty;
+        errdefer {
+            var it = map.valueIterator();
+            while (it.next()) |mk| std.crypto.secureZero(u8, mk);
+            map.deinit(allocator);
+        }
+        try map.ensureTotalCapacity(allocator, count_raw);
+        for (0..count) |_| {
+            const e = try take(bytes, &off, skipped_entry_length);
+            const key: SkippedKey = .{
+                .dh = e[0..key_length].*,
+                .n = std.mem.readInt(u32, e[key_length..][0..4], .little),
+            };
+            const gop = map.getOrPutAssumeCapacity(key);
+            if (gop.found_existing) return error.InvalidState;
+            gop.value_ptr.* = e[key_length + 4 ..][0..message_key_length].*;
+        }
+
+        out.* = .{
+            .dhs = .{ .secret_key = sk, .public_key = X25519.recoverPublicKey(sk) },
+            .dhr = dhr,
+            .rk = rk,
+            .cks = cks,
+            .ckr = ckr,
+            .ns = std.mem.readInt(u32, counters[0..4], .little),
+            .nr = std.mem.readInt(u32, counters[4..8], .little),
+            .pn = std.mem.readInt(u32, counters[8..12], .little),
+            .ad = ad,
+            .mkskipped = map,
+        };
+    }
+
+    fn removeSkipped(self: *State, key: SkippedKey) void {
+        if (self.mkskipped.fetchRemove(key)) |kv| {
+            var v = kv.value;
+            std.crypto.secureZero(u8, &v);
+        }
+    }
+};
+
+// ── the mutable scalar state, copied for transactional decrypt ──────────
+
+const Scalars = struct {
+    dhs: X25519.KeyPair,
+    dhr: ?[key_length]u8,
+    rk: [root_key_length]u8,
+    cks: ?[chain_key_length]u8,
+    ckr: ?[chain_key_length]u8,
+    ns: u32,
+    nr: u32,
+    pn: u32,
+
+    fn from(s: *const State) Scalars {
+        return .{
+            .dhs = s.dhs,
+            .dhr = s.dhr,
+            .rk = s.rk,
+            .cks = s.cks,
+            .ckr = s.ckr,
+            .ns = s.ns,
+            .nr = s.nr,
+            .pn = s.pn,
+        };
+    }
+
+    fn zeroize(w: *Scalars) void {
+        std.crypto.secureZero(u8, &w.rk);
+        std.crypto.secureZero(u8, &w.dhs.secret_key);
+        if (w.cks) |*ck| std.crypto.secureZero(u8, ck);
+        if (w.ckr) |*ck| std.crypto.secureZero(u8, ck);
+    }
+
+    fn commitTo(w: *const Scalars, s: *State) void {
+        s.dhs = w.dhs;
+        s.dhr = w.dhr;
+        s.rk = w.rk;
+        s.cks = w.cks;
+        s.ckr = w.ckr;
+        s.ns = w.ns;
+        s.nr = w.nr;
+        s.pn = w.pn;
+    }
+};
+
+/// Skip (and stash) message keys of the CURRENT receiving chain up to
+/// `until` (spec SkipMessageKeys). Fails closed if `until` is behind our
+/// position with no derivable key, if it would exceed `max_skip` in one
+/// step, or if the store would exceed `max_skip_store`. The DoS caps are
+/// checked before any `KDF_CK`/allocation.
+fn skipMessageKeys(
+    work: *Scalars,
+    allocator: std.mem.Allocator,
+    pending: *std.ArrayList(SkippedEntry),
+    store_len: usize,
+    until: u32,
+) DecryptError!void {
+    if (work.ckr == null) {
+        // No receiving chain yet: the only non-skip case is "nothing to
+        // skip" (until == nr, e.g. header.pn == 0 on the very first
+        // receive). Anything else means the key is unavailable.
+        if (until == work.nr) return;
+        return error.MessageKeyNotAvailable;
+    }
+    if (until < work.nr) return error.MessageKeyNotAvailable; // replay / consumed
+    if (until - work.nr > max_skip) return error.TooManySkippedMessages;
+    while (work.nr < until) : (work.nr += 1) {
+        if (store_len + pending.items.len >= max_skip_store) return error.TooManySkippedMessages;
+        const step = kdfCk(work.ckr.?);
+        try pending.append(allocator, .{
+            .key = .{ .dh = work.dhr.?, .n = work.nr },
+            .mk = step.mk,
+        });
+        work.ckr = step.ck;
+    }
+}
+
+/// DH ratchet step (spec DHRatchet): rotate `PN`, reset counters, adopt
+/// the sender's new ratchet public key, derive the new RECEIVING chain
+/// from a DH with our current key, then generate a fresh sending keypair
+/// and derive the new SENDING chain.
+fn dhRatchet(work: *Scalars, header: Header, io: std.Io) DecryptError!void {
+    work.pn = work.ns;
+    work.ns = 0;
+    work.nr = 0;
+    work.dhr = header.dh;
+
+    const dh_recv = X25519.scalarmult(work.dhs.secret_key, header.dh) catch
+        return error.KeyAgreementFailed;
+    // The post-compromise-security half of the ratchet: this is the key
+    // whose freshness is supposed to lock an attacker who learned the old
+    // state back out. Drawn from a degraded seed it locks nobody out.
+    var new_dhs: X25519.KeyPair = undefined;
+    generateKeyPair(io, &new_dhs);
+    defer std.crypto.secureZero(u8, &new_dhs.secret_key);
+    const dh_send = X25519.scalarmult(new_dhs.secret_key, header.dh) catch
+        return error.KeyAgreementFailed;
+
+    const step = rootRatchet(work.rk, dh_recv, dh_send);
+    work.dhs = new_dhs;
+    work.rk = step.rk;
+    work.ckr = step.ckr;
+    work.cks = step.cks;
+}
+
+// ── KDFs (spec §5.2) ────────────────────────────────────────────────────
+
+const RkStep = struct { rk: [root_key_length]u8, ck: [chain_key_length]u8 };
+const CkStep = struct { ck: [chain_key_length]u8, mk: [message_key_length]u8 };
+
+/// `KDF_RK` with the HKDF `info` left open. The spec makes `info`
+/// application-defined, so it is the ONE part of `KDF_RK` on which two
+/// correct implementations legitimately differ — everything else (root key as
+/// the Extract SALT and the DH output as the IKM, **not** the reverse; a
+/// 64-byte Expand; the `RK' ‖ CK` split in that order) is fixed by §5.2 and is
+/// exactly where a self-consistent implementation can diverge invisibly.
+/// Parameterising `info` is what lets `interop_vectors.zig`'s libsignal bytes
+/// check that fixed part byte-for-byte against the real production code path;
+/// `kdfRk` below pins this module's own constant.
+fn kdfRkWithInfo(comptime info: []const u8, rk: [root_key_length]u8, dh_out: [key_length]u8) RkStep {
+    const prk = HkdfSha256.extract(&rk, &dh_out);
+    var okm: [root_key_length + chain_key_length]u8 = undefined;
+    HkdfSha256.expand(&okm, info, prk);
+    const result: RkStep = .{ .rk = okm[0..root_key_length].*, .ck = okm[root_key_length..].* };
+    std.crypto.secureZero(u8, &okm);
+    return result;
+}
+
+/// `KDF_RK(RK, dh_out)` = HKDF-SHA256(salt = RK, ikm = dh_out,
+/// info = kdf_rk_info) -> 64 bytes -> `RK' ‖ CK`.
+fn kdfRk(rk: [root_key_length]u8, dh_out: [key_length]u8) RkStep {
+    return kdfRkWithInfo(kdf_rk_info, rk, dh_out);
+}
+
+const RootRatchetStep = struct {
+    rk: [root_key_length]u8,
+    ckr: [chain_key_length]u8,
+    cks: [chain_key_length]u8,
+};
+
+/// The ROOT half of a DH ratchet step: two chained `KDF_RK` calls, the
+/// receiving chain first, with the root key threaded from the first into the
+/// second. The ORDER matters and is not observable from a self-consistent
+/// round trip — swapping the two DH outputs, or feeding the original `RK`
+/// into the second call instead of the freshly derived one, leaves Alice and
+/// Bob agreeing with each other while diverging from every other
+/// implementation. `interop_vectors.zig` anchors it against libsignal's
+/// `RootKey::create_chain` pair.
+fn rootRatchetWithInfo(
+    comptime info: []const u8,
+    rk: [root_key_length]u8,
+    dh_recv: [key_length]u8,
+    dh_send: [key_length]u8,
+) RootRatchetStep {
+    const recv = kdfRkWithInfo(info, rk, dh_recv);
+    const send = kdfRkWithInfo(info, recv.rk, dh_send);
+    return .{ .rk = send.rk, .ckr = recv.ck, .cks = send.ck };
+}
+
+fn rootRatchet(
+    rk: [root_key_length]u8,
+    dh_recv: [key_length]u8,
+    dh_send: [key_length]u8,
+) RootRatchetStep {
+    return rootRatchetWithInfo(kdf_rk_info, rk, dh_recv, dh_send);
+}
+
+/// `KDF_CK(CK)` = HMAC-SHA256 keyed by `CK`: `HMAC(CK, 0x01) -> MK`,
+/// `HMAC(CK, 0x02) -> CK'` (spec's exact recommended constants).
+fn kdfCk(ck: [chain_key_length]u8) CkStep {
+    var mk: [message_key_length]u8 = undefined;
+    var next: [chain_key_length]u8 = undefined;
+    HmacSha256.create(&mk, &[_]u8{0x01}, &ck);
+    HmacSha256.create(&next, &[_]u8{0x02}, &ck);
+    return .{ .ck = next, .mk = mk };
+}
+
+// ── AEAD (ChaCha20-Poly1305 over an MK-derived key/nonce) ───────────────
+
+const KeyNonce = struct { key: [aead_key_length]u8, nonce: [aead_nonce_length]u8 };
+
+/// Expand `MK` into an AEAD key + nonce (never uses `MK` as a raw cipher
+/// key). `MK` is a uniform HMAC output, so it serves directly as the
+/// HKDF PRK for a single Expand.
+fn aeadKeyNonce(mk: [message_key_length]u8) KeyNonce {
+    var okm: [aead_key_length + aead_nonce_length]u8 = undefined;
+    HkdfSha256.expand(&okm, aead_info, mk);
+    const result: KeyNonce = .{
+        .key = okm[0..aead_key_length].*,
+        .nonce = okm[aead_key_length..].*,
+    };
+    std.crypto.secureZero(u8, &okm);
+    return result;
+}
+
+fn aeadAad(header: Header, ad: [associated_data_length]u8) [associated_data_length + Header.encoded_length]u8 {
+    var aad: [associated_data_length + Header.encoded_length]u8 = undefined;
+    aad[0..associated_data_length].* = ad;
+    aad[associated_data_length..].* = header.toBytes();
+    return aad;
+}
+
+/// Returns `ciphertext ‖ tag` (heap-owned).
+fn aeadSeal(
+    allocator: std.mem.Allocator,
+    mk: [message_key_length]u8,
+    header: Header,
+    plaintext: []const u8,
+    ad: [associated_data_length]u8,
+) std.mem.Allocator.Error![]u8 {
+    const out = try allocator.alloc(u8, plaintext.len + tag_length);
+    var kn = aeadKeyNonce(mk);
+    defer std.crypto.secureZero(u8, &kn.key);
+    const aad = aeadAad(header, ad);
+    var tag: [tag_length]u8 = undefined;
+    ChaCha20Poly1305.encrypt(out[0..plaintext.len], &tag, plaintext, &aad, kn.nonce, kn.key);
+    out[plaintext.len..][0..tag_length].* = tag;
+    return out;
+}
+
+/// Opens `ciphertext ‖ tag`. Fail-closed: a bad tag, wrong AD, or a
+/// too-short buffer all return `error.MessageAuthenticationFailed` and
+/// leak no partial plaintext.
+fn aeadOpen(
+    allocator: std.mem.Allocator,
+    mk: [message_key_length]u8,
+    header: Header,
+    ciphertext: []const u8,
+    ad: [associated_data_length]u8,
+) DecryptError![]u8 {
+    if (ciphertext.len < tag_length) return error.MessageAuthenticationFailed;
+    const ct_len = ciphertext.len - tag_length;
+    const tag: [tag_length]u8 = ciphertext[ct_len..][0..tag_length].*;
+
+    var kn = aeadKeyNonce(mk);
+    defer std.crypto.secureZero(u8, &kn.key);
+    const aad = aeadAad(header, ad);
+
+    const pt = try allocator.alloc(u8, ct_len);
+    ChaCha20Poly1305.decrypt(pt, ciphertext[0..ct_len], tag, &aad, kn.nonce, kn.key) catch {
+        allocator.free(pt);
+        return error.MessageAuthenticationFailed;
+    };
+    return pt;
+}
+
+// ═══════════════════════════════════════════════════════════════════════
+// tests
+// ═══════════════════════════════════════════════════════════════════════
+
+const testing = std.testing;
+const shim = @import("test_shim.zig");
+
+fn testIo() std.Io.Threaded {
+    return std.Io.Threaded.init(testing.allocator, .{});
+}
+
+/// Seed a fresh Alice/Bob ratchet pair from a shared secret and associated
+/// data, as a key agreement would hand them over. Bob's ratchet keypair is
+/// his signed-prekey keypair (the standard Signal binding: the Double
+/// Ratchet's initial DH key is the X3DH signed prekey). The tests here use
+/// plain random bytes for `SK`/`AD`; `end_to_end_test.zig` drives the same
+/// ratchet from a live X3DH agreement.
+fn seedSession(io: std.Io) !struct { alice: State, bob: State } {
+    var sk: [shared_secret_length]u8 = undefined;
+    var ad: [associated_data_length]u8 = undefined;
+    io.random(&sk);
+    io.random(&ad);
+    const bob_spk_kp = X25519.KeyPair.generate(io);
+
+    const alice = try shim.State.initAlice(sk, ad, bob_spk_kp.public_key, io);
+    const bob = shim.State.initBob(sk, ad, bob_spk_kp);
+    return .{ .alice = alice, .bob = bob };
+}
+
+/// Send `plaintext` from `sender` to `receiver`, asserting round-trip.
+fn sendRecv(sender: *State, receiver: *State, plaintext: []const u8, io: std.Io) !void {
+    const alloc = testing.allocator;
+    var msg = try sender.encrypt(alloc, plaintext);
+    defer msg.deinit(alloc);
+    const pt = try receiver.decrypt(alloc, msg.header, msg.ciphertext, io);
+    defer alloc.free(pt);
+    try testing.expectEqualSlices(u8, plaintext, pt);
+}
+
+// ── differential: swapping std's AEAD for `chachapoly` moved nothing ─────
+//
+// The ratchet's ciphertext format is `AEAD(k, n, plaintext, AD ‖ header)`
+// with the key/nonce HKDF-expanded from the message key. There is no
+// published vector for it (the Double Ratchet spec leaves the AEAD to the
+// application), so the anchor for the swap has to be the OTHER implementation
+// of the same function: recompute `aeadSeal`'s exact output with std's AEAD
+// and require byte-identity, over every length that crosses a ChaCha block
+// boundary and over the associated data the header actually contributes.
+test "differential: aeadSeal/aeadOpen are byte-identical under chachapoly and std" {
+    try testing.expectEqual(StdChaCha20Poly1305.key_length, ChaCha20Poly1305.key_length);
+    try testing.expectEqual(StdChaCha20Poly1305.nonce_length, ChaCha20Poly1305.nonce_length);
+    try testing.expectEqual(StdChaCha20Poly1305.tag_length, ChaCha20Poly1305.tag_length);
+
+    const mk: [message_key_length]u8 = @splat(0x5A);
+    const ad: [associated_data_length]u8 = @splat(0x3C);
+    const header: Header = .{ .dh = @splat(0x77), .pn = 4321, .n = 1234 };
+
+    var plaintext: [600]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x516E_A100);
+    prng.random().bytes(&plaintext);
+
+    var theirs: [600 + tag_length]u8 = undefined;
+
+    for ([_]usize{ 0, 1, 15, 63, 64, 65, 127, 128, 511, 512, 513, 600 }) |len| {
+        const ours = try aeadSeal(testing.allocator, mk, header, plaintext[0..len], ad);
+        defer testing.allocator.free(ours);
+
+        // The std-side recomputation mirrors `aeadSeal` exactly: same derived
+        // key/nonce, same AAD assembly, tag appended after the ciphertext.
+        var kn = aeadKeyNonce(mk);
+        defer std.crypto.secureZero(u8, &kn.key);
+        const aad = aeadAad(header, ad);
+        var tag: [tag_length]u8 = undefined;
+        StdChaCha20Poly1305.encrypt(theirs[0..len], &tag, plaintext[0..len], &aad, kn.nonce, kn.key);
+        theirs[len..][0..tag_length].* = tag;
+
+        try testing.expectEqualSlices(u8, theirs[0 .. len + tag_length], ours);
+
+        // …and `aeadOpen` (chachapoly) accepts the ciphertext std produced.
+        const back = try aeadOpen(testing.allocator, mk, header, theirs[0 .. len + tag_length], ad);
+        defer testing.allocator.free(back);
+        try testing.expectEqualSlices(u8, plaintext[0..len], back);
+    }
+}
+
+test "header codec round-trips; fromBytes rejects wrong length" {
+    const h: Header = .{ .dh = @as([32]u8, @splat(0xAB)), .pn = 7, .n = 42 };
+    const bytes = h.toBytes();
+    try testing.expectEqual(@as(usize, 40), bytes.len);
+    const back = try Header.fromBytes(&bytes);
+    try testing.expectEqual(h.pn, back.pn);
+    try testing.expectEqual(h.n, back.n);
+    try testing.expectEqualSlices(u8, &h.dh, &back.dh);
+    // Truncated / oversized headers fail closed (parse error).
+    try testing.expectError(error.InvalidHeader, Header.fromBytes(bytes[0..39]));
+    try testing.expectError(error.InvalidHeader, Header.fromBytes(&(@as([41]u8, @splat(0)))));
+}
+
+test "KDF_CK uses distinct 0x01/0x02 constants (MK != CK', both != input)" {
+    const ck: [32]u8 = @as([32]u8, @splat(0x11));
+    const step = kdfCk(ck);
+    try testing.expect(!std.mem.eql(u8, &step.mk, &step.ck));
+    try testing.expect(!std.mem.eql(u8, &step.mk, &ck));
+    try testing.expect(!std.mem.eql(u8, &step.ck, &ck));
+}
+
+test "full interleaved session seeded from X3DH forces repeated DH ratchets" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const s = try seedSession(io);
+    var alice = s.alice;
+    var bob = s.bob;
+    defer alice.deinit(testing.allocator);
+    defer bob.deinit(testing.allocator);
+
+    // Alice must send first (Bob has no sending chain until he receives).
+    try testing.expectError(error.NotInitializedForSending, bob.encrypt(testing.allocator, "nope"));
+
+    // Alternate directions repeatedly — every direction switch is a fresh
+    // DH ratchet on both sides, plus several messages within each chain.
+    try sendRecv(&alice, &bob, "a0", io);
+    try sendRecv(&alice, &bob, "a1", io);
+    try sendRecv(&bob, &alice, "b0", io); // Bob ratchets in, then sends
+    try sendRecv(&bob, &alice, "b1", io);
+    try sendRecv(&alice, &bob, "a2", io); // Alice ratchets
+    try sendRecv(&bob, &alice, "b2", io); // Bob ratchets
+    try sendRecv(&alice, &bob, "a3", io);
+    try sendRecv(&alice, &bob, "a4", io);
+    try sendRecv(&bob, &alice, "b3", io);
+
+    // Both stores should have drained back to empty (all in-order).
+    try testing.expectEqual(@as(usize, 0), alice.mkskipped.count());
+    try testing.expectEqual(@as(usize, 0), bob.mkskipped.count());
+}
+
+test "out-of-order within a chain: later message decrypts, earlier ones from store" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const alloc = testing.allocator;
+
+    const s = try seedSession(io);
+    var alice = s.alice;
+    var bob = s.bob;
+    defer alice.deinit(alloc);
+    defer bob.deinit(alloc);
+
+    // Alice produces three messages in one chain.
+    var m0 = try alice.encrypt(alloc, "m0");
+    defer m0.deinit(alloc);
+    var m1 = try alice.encrypt(alloc, "m1");
+    defer m1.deinit(alloc);
+    var m2 = try alice.encrypt(alloc, "m2");
+    defer m2.deinit(alloc);
+
+    // Deliver 2, 0, 1.
+    const p2 = try bob.decrypt(alloc, m2.header, m2.ciphertext, io);
+    defer alloc.free(p2);
+    try testing.expectEqualSlices(u8, "m2", p2);
+    try testing.expectEqual(@as(usize, 2), bob.mkskipped.count()); // m0, m1 stashed
+
+    const p0 = try bob.decrypt(alloc, m0.header, m0.ciphertext, io);
+    defer alloc.free(p0);
+    try testing.expectEqualSlices(u8, "m0", p0);
+
+    const p1 = try bob.decrypt(alloc, m1.header, m1.ciphertext, io);
+    defer alloc.free(p1);
+    try testing.expectEqualSlices(u8, "m1", p1);
+    try testing.expectEqual(@as(usize, 0), bob.mkskipped.count()); // drained
+}
+
+test "out-of-order across a DH-ratchet boundary" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const alloc = testing.allocator;
+
+    const s = try seedSession(io);
+    var alice = s.alice;
+    var bob = s.bob;
+    defer alice.deinit(alloc);
+    defer bob.deinit(alloc);
+
+    try sendRecv(&alice, &bob, "a0", io); // chain 1
+    try sendRecv(&bob, &alice, "b0", io); // Bob ratchets & replies; Alice ratchets
+
+    // Alice's NEW chain (chain 2): two messages n=0, n=1.
+    var a1 = try alice.encrypt(alloc, "a1");
+    defer a1.deinit(alloc);
+    var a2 = try alice.encrypt(alloc, "a2");
+    defer a2.deinit(alloc);
+
+    // Deliver a2 (n=1) first: Bob must DH-ratchet into chain 2 AND skip
+    // n=0 within it, stashing a1's key across the ratchet boundary.
+    const p2 = try bob.decrypt(alloc, a2.header, a2.ciphertext, io);
+    defer alloc.free(p2);
+    try testing.expectEqualSlices(u8, "a2", p2);
+    try testing.expectEqual(@as(usize, 1), bob.mkskipped.count());
+
+    const p1 = try bob.decrypt(alloc, a1.header, a1.ciphertext, io);
+    defer alloc.free(p1);
+    try testing.expectEqualSlices(u8, "a1", p1);
+    try testing.expectEqual(@as(usize, 0), bob.mkskipped.count());
+}
+
+test "MAX_SKIP: a header claiming a huge N is rejected without OOM" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const alloc = testing.allocator;
+
+    const s = try seedSession(io);
+    var alice = s.alice;
+    var bob = s.bob;
+    defer alice.deinit(alloc);
+    defer bob.deinit(alloc);
+
+    // Establish Bob's receiving chain (dhr + ckr set, nr = 1).
+    try sendRecv(&alice, &bob, "a0", io);
+
+    // Forge a header in the SAME chain but far beyond max_skip.
+    const forged: Header = .{ .dh = bob.dhr.?, .pn = 0, .n = max_skip + 2 };
+    var dummy_ct: [tag_length + 4]u8 = @as([tag_length + 4]u8, @splat(0));
+    try testing.expectError(
+        error.TooManySkippedMessages,
+        bob.decrypt(alloc, forged, &dummy_ct, io),
+    );
+    // State untouched: still no skipped keys, nr unchanged.
+    try testing.expectEqual(@as(usize, 0), bob.mkskipped.count());
+    try testing.expectEqual(@as(u32, 1), bob.nr);
+}
+
+/// Encrypt `count` messages from `sender` and return only the last one.
+fn sendMany(sender: *State, count: usize) !Message {
+    const alloc = testing.allocator;
+    for (0..count - 1) |_| (try sender.encrypt(alloc, "x")).deinit(alloc);
+    return sender.encrypt(alloc, "x");
+}
+
+test "MAX_SKIP: the skipped-key store holds exactly max_skip_store keys, not one more" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const alloc = testing.allocator;
+
+    const s = try seedSession(io);
+    var alice = s.alice;
+    var bob = s.bob;
+    defer alice.deinit(alloc);
+    defer bob.deinit(alloc);
+
+    // Two chains, each delivering only message n = max_skip: 2 * 1000 keys
+    // stored, which is exactly the cap.
+    for (0..2) |_| {
+        const last = try sendMany(&alice, max_skip + 1);
+        defer last.deinit(alloc);
+        alloc.free(try bob.decrypt(alloc, last.header, last.ciphertext, io));
+        try sendRecv(&bob, &alice, "turn", io);
+    }
+    try testing.expectEqual(max_skip_store, bob.mkskipped.count());
+
+    // One more skipped key would be key number 2001.
+    const over = try sendMany(&alice, 2);
+    defer over.deinit(alloc);
+    try testing.expectError(error.TooManySkippedMessages, bob.decrypt(alloc, over.header, over.ciphertext, io));
+}
+
+test "a receiving chain that does not exist yet is MessageKeyNotAvailable, not a zero key" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const alloc = testing.allocator;
+
+    const s = try seedSession(io);
+    var alice = s.alice;
+    var bob = s.bob;
+    defer alice.deinit(alloc);
+    defer bob.deinit(alloc);
+
+    // Alice already knows Bob's ratchet key but has no receiving chain under
+    // it: a message claiming to come from that key has nothing to decrypt it.
+    const header: Header = .{ .dh = alice.dhr.?, .pn = 0, .n = 0 };
+    var ct: [tag_length + 4]u8 = @splat(0);
+    try testing.expectError(error.MessageKeyNotAvailable, alice.decrypt(alloc, header, &ct, io));
+}
+
+test "tamper: flipped ciphertext, wrong AD, and truncated buffer all fail closed" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const alloc = testing.allocator;
+
+    const s = try seedSession(io);
+    var alice = s.alice;
+    var bob = s.bob;
+    defer alice.deinit(alloc);
+    defer bob.deinit(alloc);
+
+    var msg = try alice.encrypt(alloc, "secret payload");
+    defer msg.deinit(alloc);
+
+    // (a) Flipped ciphertext byte → auth fails, Bob's state untouched.
+    {
+        var tampered = try alloc.dupe(u8, msg.ciphertext);
+        defer alloc.free(tampered);
+        tampered[0] ^= 0x01;
+        try testing.expectError(
+            error.MessageAuthenticationFailed,
+            bob.decrypt(alloc, msg.header, tampered, io),
+        );
+        try testing.expectEqual(@as(u32, 0), bob.nr); // no advance
+        try testing.expectEqual(@as(?[key_length]u8, null), bob.dhr); // no ratchet
+    }
+
+    // (b) Wrong associated data (AD mixed into the AEAD tag).
+    {
+        var bob_bad_ad = bob;
+        bob_bad_ad.ad[0] ^= 0xFF;
+        // (bob and bob_bad_ad share the same mkskipped map handle; the
+        // decrypt fails before touching it, so no double-free — bob.deinit
+        // frees it once.)
+        try testing.expectError(
+            error.MessageAuthenticationFailed,
+            bob_bad_ad.decrypt(alloc, msg.header, msg.ciphertext, io),
+        );
+    }
+
+    // (c) Truncated ciphertext (shorter than the AEAD tag).
+    {
+        try testing.expectError(
+            error.MessageAuthenticationFailed,
+            bob.decrypt(alloc, msg.header, msg.ciphertext[0 .. tag_length - 1], io),
+        );
+    }
+
+    // After all tampering, the genuine message still decrypts (state was
+    // never corrupted by the failed attempts).
+    const pt = try bob.decrypt(alloc, msg.header, msg.ciphertext, io);
+    defer alloc.free(pt);
+    try testing.expectEqualSlices(u8, "secret payload", pt);
+
+    // (d) The header is authenticated too: in the same chain PN selects no
+    // key, so only the AEAD's associated data can notice it was rewritten.
+    {
+        const msg2 = try alice.encrypt(alloc, "second");
+        defer msg2.deinit(alloc);
+        var header = msg2.header;
+        header.pn +%= 1;
+        try testing.expectError(
+            error.MessageAuthenticationFailed,
+            bob.decrypt(alloc, header, msg2.ciphertext, io),
+        );
+    }
+}
+
+test "replay of a consumed in-order message is not decryptable" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const alloc = testing.allocator;
+
+    const s = try seedSession(io);
+    var alice = s.alice;
+    var bob = s.bob;
+    defer alice.deinit(alloc);
+    defer bob.deinit(alloc);
+
+    var msg = try alice.encrypt(alloc, "once");
+    defer msg.deinit(alloc);
+    const pt = try bob.decrypt(alloc, msg.header, msg.ciphertext, io);
+    defer alloc.free(pt);
+    try testing.expectEqualSlices(u8, "once", pt);
+
+    // Re-delivering the same message: its key was consumed (not stashed),
+    // n is now behind nr with nothing in the store → not available.
+    try testing.expectError(
+        error.MessageKeyNotAvailable,
+        bob.decrypt(alloc, msg.header, msg.ciphertext, io),
+    );
+}
+
+const fuzzseed = @import("testkit").fuzz;
+
+/// `Header.fromBytes` is an EXACT-length gate at `encoded_length` (40), so a
+/// corpus of short strings only ever reaches `error.InvalidHeader`. These
+/// seeds are 40 octets unless they are deliberately testing the gate itself.
+const header_seeds = [_][]const u8{
+    fuzzseed.seedHex(""), // the empty slice: exactly what the collapsed draw ran, for ever
+    fuzzseed.seedHex(strRepeat("00", 40)), // all zeroes: a valid header naming dh = 0, pn = 0, n = 0
+    fuzzseed.seedHex(strRepeat("ff", 40)), // ⭐ pn and n both 0xffffffff — the far end of `skipMessageKeys`'s arithmetic
+    fuzzseed.seedHex(strRepeat("00", 32) ++ "00000000" ++ "01000000"), // n = 1, little-endian
+    fuzzseed.seedHex(strRepeat("00", 32) ++ "01000000" ++ "00000000"), // pn = 1, n = 0
+    fuzzseed.seedHex(strRepeat("00", 32) ++ "e8030000" ++ "e8030000"), // ⭐ pn = n = 1000 = `max_skip` exactly
+    fuzzseed.seedHex(strRepeat("00", 32) ++ "e9030000" ++ "e9030000"), // ⭐ 1001: one past `max_skip`
+    fuzzseed.seedHex(strRepeat("09", 32) ++ "ffffffff" ++ "00000000"), // pn saturated, n zero
+    fuzzseed.seedHex(strRepeat("00", 39)), // 39 octets: one short of the gate
+    fuzzseed.seedHex(strRepeat("00", 41)), // 41 octets: one over
+    fuzzseed.seedHex(strRepeat("00", 48)), // the whole buffer, well over the gate
+    fuzzseed.seedHex("2a"), // a single octet
+};
+
+test "fuzz: Header.fromBytes never panics on arbitrary bytes" {
+    try testing.fuzz({}, fuzzHeaderFromBytes, .{ .corpus = &header_seeds });
+}
+
+fn fuzzHeaderFromBytes(_: void, smith: *std.testing.Smith) !void {
+    var buf: [Header.encoded_length + 8]u8 = undefined;
+    // ⚠ One `smith.slice`, never `bytes` then a ranged draw. `bytes` consumes
+    // `@min(buf.len, in.len)` octets, so the ranged length that followed found
+    // fewer than the eight it reads as a little-endian `u64` and returned the
+    // range MINIMUM: `len` was 0 for every input this lane can carry, and
+    // `fromBytes` refused it on the `bytes.len != encoded_length` line without
+    // reading an octet. Measured over the corpus: 0 of 12 seeds
+    // arrived non-empty and 0 headers decoded before; 11 and 8 after.
+    const len: usize = smith.slice(&buf);
+    const h = Header.fromBytes(buf[0..len]) catch return;
+    _ = h;
+}
+
+test "corpus: every header seed reaches fromBytes, and the fields decoded are pinned" {
+    // ⭐ `accepted > 0` would be a weak guard here and a pinned count is not
+    // much better on its own: an all-zero 40-octet buffer is a perfectly legal
+    // header, so a corpus that decoded nothing but zeroes would still score
+    // full marks. The number the degenerate input cannot produce is the sum of
+    // the `pn`/`n` counters actually read out of the octets.
+    var nonempty: usize = 0;
+    var decoded: usize = 0;
+    var counter_sum: u64 = 0;
+    var over_max_skip: usize = 0;
+    for (header_seeds) |sd| {
+        var smith: std.testing.Smith = .{ .in = sd };
+        var buf: [Header.encoded_length + 8]u8 = undefined;
+        const len: usize = smith.slice(&buf);
+        if (len != 0) nonempty += 1;
+        const h = Header.fromBytes(buf[0..len]) catch continue;
+        decoded += 1;
+        counter_sum += @as(u64, h.pn) + @as(u64, h.n);
+        if (h.n > max_skip) over_max_skip += 1;
+    }
+    // One seed is deliberately the empty slice.
+    try testing.expectEqual(header_seeds.len - 1, nonempty);
+    // Measured. Before the draw was restructured all four were 0 —
+    // the only input this target ever handed `fromBytes` was the empty slice.
+    try testing.expectEqual(@as(usize, 7), decoded);
+    try testing.expectEqual(@as(u64, 12884905889), counter_sum);
+    try testing.expectEqual(@as(usize, 2), over_max_skip);
+}
+
+/// The whole wire message: the 40-octet header followed by the ciphertext.
+/// One draw covers both, because two `smith.bytes` calls plus a ranged length
+/// meant the ciphertext length was always 0 (see `fuzzDecrypt`).
+const decrypt_buf_len = Header.encoded_length + 256;
+
+/// `header ‖ ciphertext`. `Smith.slice` memsets the tail of the buffer to
+/// zero, so a seed shorter than 40 octets still yields a well-formed header —
+/// which is what makes the short seeds here about `decrypt` and not about
+/// `Header.fromBytes`.
+/// ⭐ The X25519 base point. An all-zero `dh` is a low-order point, so
+/// `dhRatchet` refuses it with `error.IdentityElement` before the skip
+/// counters are ever consulted — a corpus of zero headers cannot reach
+/// `skipMessageKeys` at all, which is exactly what the measurement showed.
+const base_point_hex = "09" ++ strRepeat("00", 31);
+
+const decrypt_seeds = [_][]const u8{
+    fuzzseed.seedHex(""), // exactly what the collapsed draws ran: a zero header and an empty ciphertext
+    fuzzseed.seedHex(strRepeat("00", 40) ++ strRepeat("00", 16)), // a bare 16-octet Poly1305 tag, zero plaintext length
+    fuzzseed.seedHex(strRepeat("00", 40) ++ strRepeat("ff", 16)), // the same length, all-ones tag
+    fuzzseed.seedHex(strRepeat("00", 40) ++ strRepeat("00", 15)), // ⭐ one octet SHORT of a tag: the truncation branch of `aeadOpen`
+    fuzzseed.seedHex(strRepeat("00", 32) ++ "00000000" ++ "01000000" ++ strRepeat("41", 32)), // n = 1: one key skipped before the open
+    fuzzseed.seedHex(base_point_hex ++ "00000000" ++ "e8030000" ++ strRepeat("41", 32)), // ⭐ n = 1000 = `max_skip`: the largest skip that is allowed
+    fuzzseed.seedHex(base_point_hex ++ "00000000" ++ "e9030000" ++ strRepeat("41", 32)), // ⭐ n = 1001: one past `max_skip` → `TooManySkippedMessages`
+    fuzzseed.seedHex(strRepeat("00", 32) ++ "ffffffff" ++ "ffffffff" ++ strRepeat("41", 32)), // both counters saturated
+    fuzzseed.seedHex(base_point_hex ++ "00000000" ++ "00000000" ++ strRepeat("41", 32)), // ⭐ a usable `dh`: the DH ratchet actually steps, instead of failing on an identity element
+    fuzzseed.seedHex(base_point_hex ++ "01000000" ++ "02000000" ++ strRepeat("41", 32)), // a ratchet step that also skips in the previous chain
+    fuzzseed.seedHex(strRepeat("00", 40) ++ strRepeat("41", 256)), // the ciphertext filling the buffer
+    fuzzseed.seedHex(strRepeat("00", 40)), // header only: a zero-length ciphertext, which cannot even hold a tag
+    fuzzseed.seedHex(strRepeat("ff", 40) ++ strRepeat("00", 16)), // an all-ones header
+};
+
+test "fuzz: decrypt (wire header+ciphertext) never panics on arbitrary bytes" {
+    try testing.fuzz({}, fuzzDecrypt, .{ .corpus = &decrypt_seeds });
+}
+
+fn fuzzDecrypt(_: void, smith: *std.testing.Smith) !void {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const alloc = testing.allocator;
+
+    // A live, X3DH-seeded receiver session — `decrypt`'s untrusted-wire
+    // surface is `header`/`ciphertext`, not the session setup itself.
+    const s = try seedSession(io);
+    var alice = s.alice;
+    var bob = s.bob;
+    defer alice.deinit(alloc);
+    defer bob.deinit(alloc);
+
+    // ⚠ ONE draw for the whole wire message. It used to be three:
+    // `smith.bytes(&header_bytes)`, then `smith.bytes(&ct_buf)`, then
+    // `ct_len = smith.valueRangeAtMost(u16, 0, ct_buf.len)`. `bytes` consumes
+    // `@min(buf.len, in.len)` octets, so by the time the ranged draw ran the
+    // input was gone and it returned the range MINIMUM: **`ct_len` was 0 for
+    // every input this lane can carry**, and `aeadOpen` — named in the comment
+    // this replaces as the thing arbitrary ciphertext drives — was handed an
+    // empty slice on every round, which it refuses for being shorter than the
+    // 16-octet tag. `Smith.slice` memsets the tail, so the leading 40 octets
+    // are always a well-formed header and the remainder is the ciphertext.
+    // Measured over the corpus: 0 of 13 seeds carried a ciphertext
+    // octet before, 11 after, and the `TooManySkippedMessages` guard had never
+    // been reached.
+    var raw: [decrypt_buf_len]u8 = undefined;
+    const n: usize = smith.slice(&raw);
+    const header = Header.fromBytes(raw[0..Header.encoded_length]) catch return;
+    const ct = raw[Header.encoded_length..@max(n, Header.encoded_length)];
+
+    // Arbitrary header.pn/header.n drive `skipMessageKeys`/`dhRatchet`;
+    // arbitrary ciphertext drives `aeadOpen`. Every failure mode here must
+    // be a typed `DecryptError`, never a panic/OOB — `self` (bob) is left
+    // untouched on any error per `decrypt`'s transactional-commit doc.
+    const pt = bob.decrypt(alloc, header, ct, io) catch return;
+    alloc.free(pt);
+}
+
+test "corpus: every decrypt seed reaches decrypt, and the refusals it draws are pinned" {
+    // ⭐ There is no accepting path to pin here and that is not a gap: a
+    // frozen seed CANNOT produce a decryptable message, because `seedSession`
+    // generates fresh X25519 keypairs on every round, so no ciphertext
+    // written down today authenticates against tomorrow's session. What the
+    // guard pins instead is that the corpus reaches distinct REFUSALS — the
+    // empty-ciphertext round the collapsed harness ran could only ever produce
+    // `MessageAuthenticationFailed`, so a second error kind is proof the
+    // harness walked somewhere new.
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const alloc = testing.allocator;
+
+    const s = try seedSession(io);
+    var alice = s.alice;
+    var bob = s.bob;
+    defer alice.deinit(alloc);
+    defer bob.deinit(alloc);
+
+    var nonempty: usize = 0;
+    var ct_octets: usize = 0;
+    var too_many_skipped: usize = 0;
+    var auth_failed: usize = 0;
+    var accepted: usize = 0;
+    for (decrypt_seeds) |sd| {
+        var smith: std.testing.Smith = .{ .in = sd };
+        var raw: [decrypt_buf_len]u8 = undefined;
+        const n: usize = smith.slice(&raw);
+        if (n != 0) nonempty += 1;
+        const header = try Header.fromBytes(raw[0..Header.encoded_length]);
+        const ct = raw[Header.encoded_length..@max(n, Header.encoded_length)];
+        ct_octets += ct.len;
+        if (bob.decrypt(alloc, header, ct, io)) |pt| {
+            accepted += 1;
+            alloc.free(pt);
+        } else |e| switch (e) {
+            error.TooManySkippedMessages => too_many_skipped += 1,
+            error.MessageAuthenticationFailed => auth_failed += 1,
+            else => {},
+        }
+    }
+    // One seed is deliberately empty.
+    try testing.expectEqual(decrypt_seeds.len - 1, nonempty);
+    // Measured. Before the draws were restructured `ct_octets` was
+    // 0 across the whole corpus, `TooManySkippedMessages` had never fired, and
+    // `aeadOpen` was handed an empty slice every round — so the only refusal
+    // this target had ever produced was the "shorter than the 16-octet tag"
+    // one.
+    try testing.expectEqual(@as(usize, 511), ct_octets);
+    try testing.expectEqual(@as(usize, 1), too_many_skipped);
+    try testing.expectEqual(@as(usize, 2), auth_failed);
+    // No frozen seed can authenticate against a freshly generated session.
+    try testing.expectEqual(@as(usize, 0), accepted);
+}
+
+// ── EXTERNAL interop: libsignal-captured KDF vectors ────────────────────
+//
+// Everything above this line is anchored by self-consistency and spec
+// adherence: Alice and Bob agreeing with each other. That proves they share a
+// convention, not that the convention is the Double Ratchet's (audit finding
+// `signal` F1). The tests below are the first oracle in this file that fails
+// INDEPENDENTLY of its author — the bytes come from libsignal. See
+// `interop_vectors.zig` for provenance, licence reasoning, and why full
+// per-message interop is deliberately out of scope.
+//
+// Frozen bytes: these run offline, need no Rust toolchain, and never skip.
+
+const interop = @import("interop_vectors.zig");
+
+fn hex32(hex_str: []const u8) [32]u8 {
+    var out: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, hex_str) catch unreachable;
+    return out;
+}
+
+test "interop corpus is present and non-degenerate" {
+    // A corpus that quietly shrank to nothing would leave every assertion
+    // below vacuously green.
+    try testing.expect(interop.chain_ladders.len >= 3);
+    try testing.expect(interop.root_ratchets.len >= 3);
+    for (interop.chain_ladders) |ladder| {
+        try testing.expect(ladder.steps.len >= 5);
+        // The ladder really is a chain: step 0 starts at the declared key and
+        // each step's `ck` is the previous step's `next_ck`.
+        try testing.expectEqualStrings(ladder.start_ck, ladder.steps[0].ck);
+        for (ladder.steps[1..], ladder.steps[0 .. ladder.steps.len - 1]) |cur, prev| {
+            try testing.expectEqualStrings(prev.next_ck, cur.ck);
+        }
+    }
+}
+
+test "interop (libsignal): kdfCk reproduces libsignal's chain ratchet BYTE-EXACTLY" {
+    // `KDF_CK` is spec-FIXED, not application-defined, so this is a true
+    // byte-exact cross-implementation anchor. It pins the two things a
+    // self-consistent ratchet can get wrong without ever noticing: which
+    // constant yields the message key vs the next chain key (0x01/0x02), and
+    // which operand of the HMAC the chain key is (key, not message).
+    for (interop.chain_ladders) |ladder| {
+        var ck = hex32(ladder.start_ck);
+        for (ladder.steps) |st| {
+            try testing.expectEqualSlices(u8, &hex32(st.ck), &ck);
+            const step = kdfCk(ck);
+            try testing.expectEqualSlices(u8, &hex32(st.mk), &step.mk);
+            try testing.expectEqualSlices(u8, &hex32(st.next_ck), &step.ck);
+            ck = step.ck;
+        }
+    }
+}
+
+test "interop (libsignal): KDF_RK's fixed part matches RootKey::create_chain BYTE-EXACTLY" {
+    // Driven with libsignal's own `info`, since that one field is
+    // application-defined by the spec (ours is pinned by literal below).
+    // Everything this asserts IS fixed by §5.2: root key as Extract salt and
+    // DH output as IKM (swapping them is the classic HKDF inversion, and it
+    // round-trips perfectly between two copies of the same bug), the 64-byte
+    // Expand, and the `RK' ‖ CK` split order.
+    for (interop.root_ratchets) |rr| {
+        const first = kdfRkWithInfo(interop.libsignal_kdf_rk_info, hex32(rr.rk), hex32(rr.dh_recv));
+        try testing.expectEqualSlices(u8, &hex32(rr.rk1), &first.rk);
+        try testing.expectEqualSlices(u8, &hex32(rr.ckr), &first.ck);
+    }
+}
+
+test "interop (libsignal): the two-step DH-ratchet root composition matches libsignal" {
+    // `rootRatchetWithInfo` is the exact function `dhRatchet` calls in
+    // production. This pins the COMPOSITION as well as each step: receiving
+    // chain first, then the sending chain re-keyed from the root the first
+    // call produced (not from the original root, and not in the other order).
+    for (interop.root_ratchets) |rr| {
+        const step = rootRatchetWithInfo(
+            interop.libsignal_kdf_rk_info,
+            hex32(rr.rk),
+            hex32(rr.dh_recv),
+            hex32(rr.dh_send),
+        );
+        try testing.expectEqualSlices(u8, &hex32(rr.ckr), &step.ckr);
+        try testing.expectEqualSlices(u8, &hex32(rr.cks), &step.cks);
+        try testing.expectEqualSlices(u8, &hex32(rr.rk2), &step.rk);
+    }
+}
+
+test "interop: this module's own KDF_RK info is a pinned literal, and is NOT libsignal's" {
+    // Two separate jobs. (1) Pin the CONSTANT by literal: the test above is
+    // written in terms of `interop.libsignal_kdf_rk_info`, so on its own it
+    // would survive someone editing `kdf_rk_info` — it checks the mechanism,
+    // not the value. (2) Prove the `info` parameter is genuinely wired
+    // through: if `kdfRkWithInfo` ignored its argument and hardcoded
+    // `kdf_rk_info`, or if `kdfRk` were changed to libsignal's string, the
+    // inequality below would fail.
+    try testing.expectEqualStrings("zig-libs/signal/ratchet/rk/v1", kdf_rk_info);
+    try testing.expectEqualStrings("zig-libs/signal/ratchet/aead/v1", aead_info);
+    try testing.expect(!std.mem.eql(u8, kdf_rk_info, interop.libsignal_kdf_rk_info));
+
+    const rr = interop.root_ratchets[0];
+    const ours = kdfRk(hex32(rr.rk), hex32(rr.dh_recv));
+    try testing.expect(!std.mem.eql(u8, &ours.rk, &hex32(rr.rk1)));
+    try testing.expect(!std.mem.eql(u8, &ours.ck, &hex32(rr.ckr)));
+}
+
+/// Comptime string repetition; replaces the `**` operator removed in Zig 0.17.
+inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
+    // One @splat + @bitCast, not a loop: a comptime loop writing into an
+    // array var costs O(n^2) in Sema (40 000 bytes: 8.7 s; http's test
+    // binary spent ~5 min in Sema on these).
+    const rep_result = comptime blk: {
+        const unit: [s.len]u8 = s[0..s.len].*;
+        const grid: [n][s.len]u8 = @splat(unit);
+        const flat: [s.len * n]u8 = @bitCast(grid);
+        break :blk (flat ++ [_:0]u8{})[0 .. s.len * n :0].*;
+    };
+    return &rep_result;
+}
+
+// ── persistence: State.toBytes / fromBytes ─────────────────────────────────
+
+/// Alice and Bob mid-conversation with a skipped key on each side: Alice sent
+/// a0..a2 and Bob took only a2 (a0, a1 skipped), Bob replied b0, b1 and Alice
+/// took only b1 (b0 skipped). The undelivered messages are returned.
+const MidConversation = struct {
+    alice: State,
+    bob: State,
+    a0: Message,
+    a1: Message,
+    b0: Message,
+
+    fn deinit(m: *MidConversation) void {
+        m.alice.deinit(testing.allocator);
+        m.bob.deinit(testing.allocator);
+        m.a0.deinit(testing.allocator);
+        m.a1.deinit(testing.allocator);
+        m.b0.deinit(testing.allocator);
+    }
+};
+
+fn midConversation(io: std.Io) !MidConversation {
+    const alloc = testing.allocator;
+    const s = try seedSession(io);
+    var alice = s.alice;
+    var bob = s.bob;
+    errdefer alice.deinit(alloc);
+    errdefer bob.deinit(alloc);
+    const a0 = try alice.encrypt(alloc, "a0");
+    errdefer a0.deinit(alloc);
+    const a1 = try alice.encrypt(alloc, "a1");
+    errdefer a1.deinit(alloc);
+    const a2 = try alice.encrypt(alloc, "a2");
+    defer a2.deinit(alloc);
+    alloc.free(try bob.decrypt(alloc, a2.header, a2.ciphertext, io));
+    const b0 = try bob.encrypt(alloc, "b0");
+    errdefer b0.deinit(alloc);
+    const b1 = try bob.encrypt(alloc, "b1");
+    defer b1.deinit(alloc);
+    alloc.free(try alice.decrypt(alloc, b1.header, b1.ciphertext, io));
+    try testing.expectEqual(@as(usize, 2), bob.mkskipped.count());
+    try testing.expectEqual(@as(usize, 1), alice.mkskipped.count());
+    return .{ .alice = alice, .bob = bob, .a0 = a0, .a1 = a1, .b0 = b0 };
+}
+
+fn encodeAlloc(state: *const State) ![]u8 {
+    const buf = try testing.allocator.alloc(u8, state.encodedLength());
+    errdefer testing.allocator.free(buf);
+    const got = try state.toBytes(buf);
+    try testing.expectEqual(buf.len, got.len);
+    return buf;
+}
+
+fn freeSecret(buf: []u8) void {
+    std.crypto.secureZero(u8, buf);
+    testing.allocator.free(buf);
+}
+
+test "persistence: a mid-conversation round trip continues the conversation identically" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const alloc = testing.allocator;
+
+    var m = try midConversation(io);
+    defer m.deinit();
+
+    const alice_bytes = try encodeAlloc(&m.alice);
+    defer freeSecret(alice_bytes);
+    const bob_bytes = try encodeAlloc(&m.bob);
+    defer freeSecret(bob_bytes);
+    try testing.expect(alice_bytes.len <= State.max_encoded_length);
+    try testing.expectEqual(State.format_version, alice_bytes[0]);
+
+    var alice2: State = undefined;
+    try State.fromBytes(alloc, alice_bytes, &alice2);
+    defer alice2.deinit(alloc);
+    var bob2: State = undefined;
+    try State.fromBytes(alloc, bob_bytes, &bob2);
+    defer bob2.deinit(alloc);
+
+    // Every field survived, including the re-derived public key.
+    try testing.expectEqualSlices(u8, &m.alice.dhs.secret_key, &alice2.dhs.secret_key);
+    try testing.expectEqualSlices(u8, &m.alice.dhs.public_key, &alice2.dhs.public_key);
+    try testing.expectEqualSlices(u8, &m.bob.rk, &bob2.rk);
+    try testing.expectEqualSlices(u8, &m.bob.dhr.?, &bob2.dhr.?);
+    try testing.expectEqualSlices(u8, &m.bob.cks.?, &bob2.cks.?);
+    try testing.expectEqualSlices(u8, &m.bob.ckr.?, &bob2.ckr.?);
+    try testing.expectEqualSlices(u8, &m.bob.ad, &bob2.ad);
+    try testing.expectEqual(m.bob.ns, bob2.ns);
+    try testing.expectEqual(m.bob.nr, bob2.nr);
+    try testing.expectEqual(m.bob.pn, bob2.pn);
+    try testing.expectEqual(m.alice.ns, alice2.ns);
+    try testing.expectEqual(m.alice.nr, alice2.nr);
+    try testing.expectEqual(m.alice.pn, alice2.pn);
+    try testing.expectEqualSlices(u8, &m.alice.rk, &alice2.rk);
+    try testing.expectEqualSlices(u8, &m.alice.ad, &alice2.ad);
+    try testing.expectEqualSlices(u8, &m.alice.cks.?, &alice2.cks.?);
+    try testing.expectEqualSlices(u8, &m.alice.ckr.?, &alice2.ckr.?);
+    try testing.expectEqualSlices(u8, &m.alice.dhr.?, &alice2.dhr.?);
+    try testing.expectEqual(m.bob.mkskipped.count(), bob2.mkskipped.count());
+    var it = m.bob.mkskipped.iterator();
+    while (it.next()) |e| try testing.expectEqualSlices(u8, e.value_ptr, bob2.mkskipped.getPtr(e.key_ptr.*).?);
+
+    // The original and the restored state seal the same bytes.
+    const o = try m.alice.encrypt(alloc, "same");
+    defer o.deinit(alloc);
+    const r = try alice2.encrypt(alloc, "same");
+    defer r.deinit(alloc);
+    try testing.expectEqualSlices(u8, &o.header.toBytes(), &r.header.toBytes());
+    try testing.expectEqualSlices(u8, o.ciphertext, r.ciphertext);
+
+    // The restored sides take the delayed messages from the stored keys ...
+    inline for (.{ &m.a0, &m.a1 }, .{ "a0", "a1" }) |msg, want| {
+        const p = try bob2.decrypt(alloc, msg.header, msg.ciphertext, io);
+        defer alloc.free(p);
+        try testing.expectEqualSlices(u8, want, p);
+    }
+    {
+        const p = try alice2.decrypt(alloc, m.b0.header, m.b0.ciphertext, io);
+        defer alloc.free(p);
+        try testing.expectEqualSlices(u8, "b0", p);
+    }
+    try testing.expectEqual(@as(usize, 0), bob2.mkskipped.count());
+    try testing.expectEqual(@as(usize, 0), alice2.mkskipped.count());
+    // ... and keep ratcheting together, with each other (r was a restored-side
+    // message, so Bob2 can read it; o is the same bytes).
+    {
+        const p = try bob2.decrypt(alloc, r.header, r.ciphertext, io);
+        defer alloc.free(p);
+        try testing.expectEqualSlices(u8, "same", p);
+    }
+    for (0..4) |i| {
+        try sendRecv(&bob2, &alice2, "ping", io);
+        try sendRecv(&alice2, &bob2, "pong", io);
+        _ = i;
+    }
+    // The restored state re-encodes to a state of the same length.
+    try testing.expectEqual(@as(usize, State.fixed_length + 3 * 32), alice2.encodedLength());
+}
+
+test "persistence: states with absent keys round trip (Bob before his first receive, Alice before a reply)" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const alloc = testing.allocator;
+
+    const s = try seedSession(io);
+    var alice = s.alice;
+    var bob = s.bob;
+    defer alice.deinit(alloc);
+    defer bob.deinit(alloc);
+    try testing.expect(bob.dhr == null and bob.cks == null and bob.ckr == null);
+    try testing.expect(alice.dhr != null and alice.cks != null and alice.ckr == null);
+
+    for ([_]*const State{ &alice, &bob }) |st| {
+        const bytes = try encodeAlloc(st);
+        defer freeSecret(bytes);
+        var back: State = undefined;
+        try State.fromBytes(alloc, bytes, &back);
+        defer back.deinit(alloc);
+        try testing.expectEqual(st.dhr == null, back.dhr == null);
+        try testing.expectEqual(st.cks == null, back.cks == null);
+        try testing.expectEqual(st.ckr == null, back.ckr == null);
+        const again = try encodeAlloc(&back);
+        defer freeSecret(again);
+        try testing.expectEqualSlices(u8, bytes, again);
+    }
+    // Bob (restored) takes Alice's first message.
+    const bytes = try encodeAlloc(&bob);
+    defer freeSecret(bytes);
+    var bob2: State = undefined;
+    try State.fromBytes(alloc, bytes, &bob2);
+    defer bob2.deinit(alloc);
+    try sendRecv(&alice, &bob2, "first", io);
+    try sendRecv(&bob2, &alice, "reply", io);
+}
+
+test "persistence: a full skipped-key store is exactly max_encoded_length" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const alloc = testing.allocator;
+
+    const s = try seedSession(io);
+    var alice = s.alice;
+    var bob = s.bob;
+    defer alice.deinit(alloc);
+    defer bob.deinit(alloc);
+    for (0..2) |_| {
+        const last = try sendMany(&alice, max_skip + 1);
+        defer last.deinit(alloc);
+        alloc.free(try bob.decrypt(alloc, last.header, last.ciphertext, io));
+        try sendRecv(&bob, &alice, "turn", io);
+    }
+    try testing.expectEqual(max_skip_store, bob.mkskipped.count());
+    try testing.expectEqual(State.max_encoded_length, bob.encodedLength());
+
+    const bytes = try encodeAlloc(&bob);
+    defer freeSecret(bytes);
+    var back: State = undefined;
+    try State.fromBytes(alloc, bytes, &back);
+    defer back.deinit(alloc);
+    try testing.expectEqual(max_skip_store, back.mkskipped.count());
+    var it = bob.mkskipped.iterator();
+    while (it.next()) |e| try testing.expectEqualSlices(u8, e.value_ptr, back.mkskipped.getPtr(e.key_ptr.*).?);
+    // One entry more than the cap is refused (count and length both updated).
+    const bigger = try alloc.alloc(u8, bytes.len + State.skipped_entry_length);
+    defer freeSecret(bigger);
+    @memcpy(bigger[0..bytes.len], bytes);
+    @memset(bigger[bytes.len..], 0x11);
+    const count_at = State.fixed_length - 4 + 3 * 32;
+    std.mem.writeInt(u32, bigger[count_at..][0..4], max_skip_store + 1, .little);
+    var sink: State = undefined;
+    try testing.expectError(error.InvalidState, State.fromBytes(alloc, bigger, &sink));
+}
+
+test "persistence: toBytes refuses a short buffer at every length" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    var m = try midConversation(threaded.io());
+    defer m.deinit();
+    const need = m.bob.encodedLength();
+    var buf: [State.max_encoded_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    for (0..need) |len| try testing.expectError(error.NoSpaceLeft, m.bob.toBytes(buf[0..len]));
+    try testing.expectEqual(need, (try m.bob.toBytes(buf[0..need])).len);
+    // A larger buffer: the returned slice is still exactly the encoding.
+    try testing.expectEqual(need, (try m.bob.toBytes(&buf)).len);
+}
+
+test "persistence: fromBytes rejects every truncation, a bad version, reserved flags, trailing bytes, a wrong count" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const alloc = testing.allocator;
+    var m = try midConversation(threaded.io());
+    defer m.deinit();
+    const good = try encodeAlloc(&m.bob);
+    defer freeSecret(good);
+    var sink: State = undefined;
+
+    for (0..good.len) |len| {
+        try testing.expectError(error.InvalidState, State.fromBytes(alloc, good[0..len], &sink));
+    }
+    // Every version byte but the right one.
+    const bad = try alloc.dupe(u8, good);
+    defer freeSecret(bad);
+    for (0..256) |v| {
+        if (v == State.format_version) continue;
+        bad[0] = @intCast(v);
+        try testing.expectError(error.InvalidState, State.fromBytes(alloc, bad, &sink));
+    }
+    bad[0] = State.format_version;
+    // Reserved flag bits.
+    const flags = good[1];
+    for (3..8) |bit| {
+        bad[1] = flags | (@as(u8, 1) << @intCast(bit));
+        try testing.expectError(error.InvalidState, State.fromBytes(alloc, bad, &sink));
+    }
+    // Dropping an optional key flag shifts the layout: never a valid state.
+    bad[1] = flags & ~State.flag_ckr;
+    try testing.expectError(error.InvalidState, State.fromBytes(alloc, bad, &sink));
+    bad[1] = flags;
+    // A trailing byte.
+    const longer = try alloc.alloc(u8, good.len + 1);
+    defer freeSecret(longer);
+    @memcpy(longer[0..good.len], good);
+    longer[good.len] = 0;
+    try testing.expectError(error.InvalidState, State.fromBytes(alloc, longer, &sink));
+    // The count off by one either way.
+    const count_at = State.fixed_length - 4 + 3 * 32;
+    const count = std.mem.readInt(u32, bad[count_at..][0..4], .little);
+    try testing.expectEqual(@as(u32, 2), count);
+    for ([_]u32{ 0, 1, 3, 0xffff_ffff, max_skip_store + 1 }) |c| {
+        std.mem.writeInt(u32, bad[count_at..][0..4], c, .little);
+        try testing.expectError(error.InvalidState, State.fromBytes(alloc, bad, &sink));
+    }
+    std.mem.writeInt(u32, bad[count_at..][0..4], count, .little);
+    // The unmodified copy still decodes (the above all failed for their own reason).
+    try State.fromBytes(alloc, bad, &sink);
+    sink.deinit(alloc);
+}
+
+test "persistence: fromBytes rejects a duplicate skipped key and a chain without a remote key" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const alloc = testing.allocator;
+    var m = try midConversation(threaded.io());
+    defer m.deinit();
+    const good = try encodeAlloc(&m.bob);
+    defer freeSecret(good);
+    var sink: State = undefined;
+
+    // Entry 1 := entry 0.
+    const entries_at = good.len - 2 * State.skipped_entry_length;
+    const dup = try alloc.dupe(u8, good);
+    defer freeSecret(dup);
+    @memcpy(dup[entries_at + State.skipped_entry_length ..][0..State.skipped_entry_length], good[entries_at..][0..State.skipped_entry_length]);
+    try testing.expectError(error.InvalidState, State.fromBytes(alloc, dup, &sink));
+
+    // Alice-before-first-reply has dhr, cks; clearing the dhr flag removes
+    // 32 bytes from the layout, so build it by hand: version, flags = cks only.
+    var raw: [State.fixed_length + 32]u8 = @splat(0x42);
+    raw[0] = State.format_version;
+    raw[1] = State.flag_cks;
+    std.mem.writeInt(u32, raw[State.fixed_length + 32 - 4 ..][0..4], 0, .little);
+    // Not a curve concern: the secret key is any 32 bytes.
+    try testing.expectError(error.InvalidState, State.fromBytes(alloc, &raw, &sink));
+    // The same bytes with dhr + cks (flags 3 and 32 more bytes) decode.
+    var ok: [State.fixed_length + 64]u8 = @splat(0x42);
+    ok[0] = State.format_version;
+    ok[1] = State.flag_dhr | State.flag_cks;
+    std.mem.writeInt(u32, ok[State.fixed_length + 64 - 4 ..][0..4], 0, .little);
+    try State.fromBytes(alloc, &ok, &sink);
+    sink.deinit(alloc);
+}
+
+test "persistence: fromBytes frees everything on an allocation failure and on a late rejection" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    var m = try midConversation(threaded.io());
+    defer m.deinit();
+    const good = try encodeAlloc(&m.bob);
+    defer freeSecret(good);
+    const Probe = struct {
+        fn run(a: std.mem.Allocator, bytes: []const u8) !void {
+            var st: State = undefined;
+            try State.fromBytes(a, bytes, &st);
+            st.deinit(a);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Probe.run, .{good});
+
+    // A duplicate in the LAST entry: the table is built, then thrown away.
+    const dup = try testing.allocator.dupe(u8, good);
+    defer freeSecret(dup);
+    const e = State.skipped_entry_length;
+    @memcpy(dup[good.len - e ..][0..e], good[good.len - 2 * e ..][0..e]);
+    try testing.expectError(error.InvalidState, Probe.run(testing.allocator, dup));
+}
+
+test "persistence: a restored state refuses the messages a replay of the original would (consumed keys stay consumed)" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const alloc = testing.allocator;
+    var m = try midConversation(io);
+    defer m.deinit();
+
+    // Consume a0 on the original, THEN persist: the restored state must not
+    // resurrect a0's key.
+    alloc.free(try m.bob.decrypt(alloc, m.a0.header, m.a0.ciphertext, io));
+    const bytes = try encodeAlloc(&m.bob);
+    defer freeSecret(bytes);
+    var back: State = undefined;
+    try State.fromBytes(alloc, bytes, &back);
+    defer back.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), back.mkskipped.count());
+    try testing.expectError(error.MessageKeyNotAvailable, back.decrypt(alloc, m.a0.header, m.a0.ciphertext, io));
+    alloc.free(try back.decrypt(alloc, m.a1.header, m.a1.ciphertext, io));
+}
+
+/// Passes everything to `backing` and records whether any freed block still
+/// held `needle` (a secret that should have been wiped before the free).
+const ScanAllocator = struct {
+    backing: std.mem.Allocator,
+    needle: []const u8,
+    saw_needle_on_free: bool = false,
+
+    fn allocator(self: *ScanAllocator) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *ScanAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawAlloc(len, a, ra);
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const self: *ScanAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawResize(m, a, n, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const self: *ScanAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawRemap(m, a, n, ra);
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *ScanAllocator = @ptrCast(@alignCast(ctx));
+        if (std.mem.indexOf(u8, m, self.needle) != null) self.saw_needle_on_free = true;
+        self.backing.rawFree(m, a, ra);
+    }
+};
+
+test "persistence: a decode that fails after building the table wipes the message keys before freeing it" {
+    // `Allocator.free` overwrites the block with 0xaa in the safe modes before
+    // the allocator sees it, so a scan on free is only meaningful (and its
+    // positive control only passes) in the unchecked modes.
+    if (@import("builtin").mode == .debug or @import("builtin").mode == .safe) return error.SkipZigTest;
+    var threaded = testIo();
+    defer threaded.deinit();
+    var m = try midConversation(threaded.io());
+    defer m.deinit();
+    const good = try encodeAlloc(&m.bob);
+    defer freeSecret(good);
+    const e = State.skipped_entry_length;
+    // The last entry repeats the first one: the table holds entry 0's key
+    // (mk at +36) when the duplicate is found.
+    const dup = try testing.allocator.dupe(u8, good);
+    defer freeSecret(dup);
+    @memcpy(dup[good.len - e ..][0..e], good[good.len - 2 * e ..][0..e]);
+    const mk0 = good[good.len - 2 * e + key_length + 4 ..][0..message_key_length];
+
+    var scan: ScanAllocator = .{ .backing = testing.allocator, .needle = mk0 };
+    var st: State = undefined;
+    try testing.expectError(error.InvalidState, State.fromBytes(scan.allocator(), dup, &st));
+    try testing.expect(!scan.saw_needle_on_free);
+
+    // Positive control: the scanner does see an unwiped secret.
+    var ctl: ScanAllocator = .{ .backing = testing.allocator, .needle = mk0 };
+    const block = try ctl.allocator().alloc(u8, 80);
+    @memset(block, 0);
+    @memcpy(block[7..][0..message_key_length], mk0);
+    ctl.allocator().free(block);
+    try testing.expect(ctl.saw_needle_on_free);
+}
+
+test "persistence: the skipped count is checked against the input before anything is allocated" {
+    // A header that claims a full store but carries no entries: refused as
+    // InvalidState even from an allocator that never succeeds.
+    var raw: [State.fixed_length]u8 = @splat(0x42);
+    raw[0] = State.format_version;
+    raw[1] = 0;
+    std.mem.writeInt(u32, raw[State.fixed_length - 4 ..][0..4], max_skip_store, .little);
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var st: State = undefined;
+    try testing.expectError(error.InvalidState, State.fromBytes(failing.allocator(), &raw, &st));
+    // The same header with a count the input does carry would need the allocation.
+    std.mem.writeInt(u32, raw[State.fixed_length - 4 ..][0..4], 0, .little);
+    try testing.expectEqual(@as(usize, 0), failing.allocations);
+    try State.fromBytes(failing.allocator(), &raw, &st); // count 0: the empty table never allocates
+    st.deinit(failing.allocator());
+}
+
+test "persistence: a receiving chain key without a remote ratchet key is refused too" {
+    var raw: [State.fixed_length + 32]u8 = @splat(0x42);
+    raw[0] = State.format_version;
+    raw[1] = State.flag_ckr;
+    std.mem.writeInt(u32, raw[State.fixed_length + 32 - 4 ..][0..4], 0, .little);
+    var st: State = undefined;
+    try testing.expectError(error.InvalidState, State.fromBytes(testing.allocator, &raw, &st));
+}
