@@ -1140,3 +1140,343 @@ test "encrypt refuses to send n = 0xFFFFFFFF (ChainExhausted), state unchanged" 
     defer freeSecret(after);
     try testing.expectEqualSlices(u8, before, after);
 }
+
+// ── mutation audit 2026-12-06: behaviour the earlier suite left unobserved ──
+
+test "chains: a later jump pushes onto a FULL per-chain store and evicts the oldest key, not the newest" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = testing.allocator;
+    var p = try seedChain(Olm, io);
+    defer p.deinit();
+
+    var msgs: [43]rat.Message = undefined;
+    for (&msgs) |*m| m.* = try p.alice.encrypt(a, "x");
+    defer for (msgs) |m| m.deinit(a);
+
+    // message 40: keys 0..39 are stored (a full store of 40), the chain is at 41
+    a.free(try p.bob.decrypt(a, msgs[40].header, msgs[40].ciphertext, msgs[40].mac, io));
+    try testing.expectEqual(@as(u32, 40), p.bob.chains[0].nkeys);
+    // message 42 pushes key 41 into the full store: key 0 goes, 1..39 and 41 stay
+    a.free(try p.bob.decrypt(a, msgs[42].header, msgs[42].ciphertext, msgs[42].mac, io));
+    try testing.expectEqual(@as(u32, 40), p.bob.chains[0].nkeys);
+    try expectRefusedUnchanged(error.MessageKeyNotAvailable, &p.bob, msgs[0], msgs[0].mac, io);
+    for ([_]usize{ 1, 39, 41 }) |i| {
+        const pt = try p.bob.decrypt(a, msgs[i].header, msgs[i].ciphertext, msgs[i].mac, io);
+        a.free(pt);
+    }
+}
+
+test "chains: a saved state keeps every chain's key, counter and stored message keys (decrypts after a reload)" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = testing.allocator;
+    var p = try seedChain(Olm, io);
+    defer p.deinit();
+
+    var msgs: [6]rat.Message = undefined;
+    for (&msgs, 0..) |*m, i| m.* = try p.alice.encrypt(a, &[_]u8{@intCast('a' + i)});
+    defer for (msgs) |m| m.deinit(a);
+    a.free(try p.bob.decrypt(a, msgs[3].header, msgs[3].ciphertext, msgs[3].mac, io));
+
+    // the buffer is pre-filled with a pattern so an unwritten field cannot read as zero
+    const buf = try a.alloc(u8, p.bob.encodedLength());
+    defer freeSecret(buf);
+    @memset(buf, 0xCC);
+    _ = try p.bob.toBytes(buf);
+    var loaded: Olm = undefined;
+    try Olm.fromBytes(a, buf, &loaded);
+    defer loaded.deinit(a);
+
+    const next = try loaded.decrypt(a, msgs[4].header, msgs[4].ciphertext, msgs[4].mac, io);
+    defer a.free(next);
+    try testing.expectEqualStrings("e", next);
+    const old = try loaded.decrypt(a, msgs[1].header, msgs[1].ciphertext, msgs[1].mac, io);
+    defer a.free(old);
+    try testing.expectEqualStrings("b", old);
+}
+
+test "codec (.chains): hostile encodings are refused (a CKr, too many chains, too many keys, a repeated key index)" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = testing.allocator;
+    var p = try seedChain(Olm, io);
+    defer p.deinit();
+    const enc = try snapshot(&p.bob);
+    defer freeSecret(enc);
+
+    // The single chain (no stored keys) is the tail: count(4) || head(72).
+    const head_len: usize = 32 + 32 + 4 + 4;
+    const count_off = enc.len - 4 - head_len;
+    try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, enc[count_off..][0..4], .little));
+    const flags_off: usize = 1 + 8;
+
+    var out: Olm = undefined;
+    // (a) a receiving chain key in a model whose chains carry their own
+    var with_ckr = try a.alloc(u8, enc.len + 32);
+    defer a.free(with_ckr);
+    @memcpy(with_ckr[0..count_off], enc[0..count_off]);
+    @memset(with_ckr[count_off..][0..32], 0x77);
+    @memcpy(with_ckr[count_off + 32 ..], enc[count_off..]);
+    with_ckr[flags_off] |= 4;
+    try testing.expectError(error.InvalidState, Olm.fromBytes(a, with_ckr, &out));
+
+    // (b) six chains where the suite allows five (all well formed otherwise)
+    var six = try a.alloc(u8, enc.len + 5 * head_len);
+    defer a.free(six);
+    @memcpy(six[0..enc.len], enc);
+    std.mem.writeInt(u32, six[count_off..][0..4], 6, .little);
+    for (0..5) |i| {
+        const h = six[enc.len + i * head_len ..][0..head_len];
+        @memset(h, 0);
+        @memset(h[0..32], @intCast(0x40 + i)); // distinct remote keys
+    }
+    try testing.expectError(error.InvalidState, Olm.fromBytes(a, six, &out));
+
+    // (c) 41 stored keys where the suite keeps 40 (chain at n = 100, indices 0..40)
+    const entry_len: usize = 4 + 32;
+    var many = try a.alloc(u8, enc.len + 41 * entry_len);
+    defer a.free(many);
+    @memcpy(many[0..enc.len], enc);
+    const head_off = count_off + 4;
+    std.mem.writeInt(u32, many[head_off + 64 ..][0..4], 100, .little);
+    std.mem.writeInt(u32, many[head_off + 68 ..][0..4], 41, .little);
+    for (0..41) |i| {
+        const e = many[enc.len + i * entry_len ..][0..entry_len];
+        std.mem.writeInt(u32, e[0..4], @intCast(i), .little);
+        @memset(e[4..], 0x11);
+    }
+    try testing.expectError(error.InvalidState, Olm.fromBytes(a, many, &out));
+
+    // (d) two stored keys with the same index
+    var dup = try a.alloc(u8, enc.len + 2 * entry_len);
+    defer a.free(dup);
+    @memcpy(dup[0..enc.len], enc);
+    std.mem.writeInt(u32, dup[head_off + 64 ..][0..4], 5, .little);
+    std.mem.writeInt(u32, dup[head_off + 68 ..][0..4], 2, .little);
+    for (0..2) |i| {
+        const e = dup[enc.len + i * entry_len ..][0..entry_len];
+        std.mem.writeInt(u32, e[0..4], 1, .little);
+        @memset(e[4..], 0x22);
+    }
+    try testing.expectError(error.InvalidState, Olm.fromBytes(a, dup, &out));
+
+    // control: the same edits with consistent values load (the layout above is right)
+    std.mem.writeInt(u32, dup[enc.len + entry_len ..][0..4], 2, .little);
+    try Olm.fromBytes(a, dup, &out);
+    out.deinit(a);
+}
+
+const small_store: rat.Suite = .{
+    .name = "test/small-store/v1",
+    .kdf_rk_info = "SMALL RK",
+    .protection = .{ .chacha20poly1305 = .{ .info = "SMALL AEAD" } },
+    .ad_length = 64,
+    .receive = .{ .spec = .{ .max_skip = 10, .max_skip_store = 4 } },
+};
+
+test "spec model: the tail of the old chain counts against the keys already stored (store of 4, 3 held, 2 more refused)" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = testing.allocator;
+    const S = rat.Session(small_store);
+    var p = try seedSignal(S, io);
+    defer p.deinit();
+
+    var first: [6]rat.Message = undefined;
+    for (&first) |*m| m.* = try p.alice.encrypt(a, "x");
+    defer for (first) |m| m.deinit(a);
+    // Bob sees message 3: keys 0..2 stored (3 of 4), his chain is at 4
+    a.free(try p.bob.decrypt(a, first[3].header, first[3].ciphertext, io));
+    // a round trip so that Alice starts a new chain with pn = 6
+    var reply = try p.bob.encrypt(a, "r");
+    defer reply.deinit(a);
+    a.free(try p.alice.decrypt(a, reply.header, reply.ciphertext, io));
+    var again = try p.alice.encrypt(a, "y");
+    defer again.deinit(a);
+    try testing.expectEqual(@as(u32, 6), again.header.pn);
+    // keys 4 and 5 of the old chain would make 5 stored: refused, nothing changes
+    const before = try snapshot(&p.bob);
+    defer freeSecret(before);
+    try testing.expectError(error.TooManySkippedMessages, p.bob.decrypt(a, again.header, again.ciphertext, io));
+    const after = try snapshot(&p.bob);
+    defer freeSecret(after);
+    try testing.expectEqual(before.len, after.len);
+}
+
+test "chains: a message n = max_gap on a NEW chain is accepted (only n > max_gap is refused)" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = testing.allocator;
+    var p = try seedChain(Olm, io);
+    defer p.deinit();
+    try sendRecv(&p.alice, &p.bob, "a", io);
+    try sendRecv(&p.bob, &p.alice, "b", io);
+    var last: rat.Message = undefined;
+    for (0..2001) |i| {
+        if (i == 2000) {
+            last = try p.alice.encrypt(a, "z");
+        } else (try p.alice.encrypt(a, "x")).deinit(a);
+    }
+    defer last.deinit(a);
+    try testing.expectEqual(@as(u32, 2000), last.header.n);
+    const pt = try p.bob.decrypt(a, last.header, last.ciphertext, last.mac, io);
+    defer a.free(pt);
+    try testing.expectEqualStrings("z", pt);
+}
+
+test "default suite: the AEAD key and nonce are HKDF-Expand(MK, info)[0..32] and [32..44] (independent std computation)" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = testing.allocator;
+    var p = try seedSignal(rat.State, io);
+    defer p.deinit();
+    const cks = p.alice.cks.?;
+    var mk: [32]u8 = undefined;
+    Hmac.create(&mk, &[_]u8{0x01}, &cks);
+    var okm: [44]u8 = undefined;
+    Hkdf.expand(&okm, "zig-libs/signal/ratchet/aead/v1", mk);
+
+    const m = try p.alice.encrypt(a, "independent");
+    defer m.deinit(a);
+    var aad: [64 + 40]u8 = undefined;
+    aad[0..64].* = p.alice.ad;
+    aad[64..][0..32].* = m.header.dh;
+    std.mem.writeInt(u32, aad[96..][0..4], m.header.pn, .little);
+    std.mem.writeInt(u32, aad[100..][0..4], m.header.n, .little);
+    var want: [11 + 16]u8 = undefined;
+    var tag: [16]u8 = undefined;
+    std.crypto.aead.chacha_poly.ChaCha20Poly1305.encrypt(want[0..11], &tag, "independent", &aad, okm[32..44].*, okm[0..32].*);
+    want[11..].* = tag;
+    try testing.expectEqualSlices(u8, &want, m.ciphertext);
+}
+
+fn sendRecvAead(tx: *rat.State, rx: *rat.State, pt: []const u8, io: std.Io) !void {
+    const a = testing.allocator;
+    var m = try tx.encrypt(a, pt);
+    defer m.deinit(a);
+    const got = try rx.decrypt(a, m.header, m.ciphertext, io);
+    defer a.free(got);
+    try testing.expectEqualSlices(u8, pt, got);
+}
+
+fn holdsAny(bytes: []const u8, secrets: []const [32]u8) bool {
+    for (secrets) |s| if (std.mem.indexOf(u8, bytes, &s) != null) return true;
+    return false;
+}
+
+test "deinit leaves no key in the state's own memory (default suite)" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p = try seedSignal(rat.State, io);
+    try sendRecvAead(&p.alice, &p.bob, "a", io);
+    try sendRecvAead(&p.bob, &p.alice, "b", io);
+    try sendRecvAead(&p.alice, &p.bob, "c", io);
+    var secrets: [8][32]u8 = undefined;
+    var n: usize = 0;
+    for ([_]*rat.State{ &p.alice, &p.bob }) |s| {
+        secrets[n] = s.rk;
+        secrets[n + 1] = s.dhs.secret_key;
+        n += 2;
+        if (s.cks) |k| {
+            secrets[n] = k;
+            n += 1;
+        }
+        if (s.ckr) |k| {
+            secrets[n] = k;
+            n += 1;
+        }
+    }
+    try testing.expect(n >= 6);
+    p.alice.deinit(testing.allocator);
+    p.bob.deinit(testing.allocator);
+    try testing.expect(!holdsAny(std.mem.asBytes(&p.alice), secrets[0..n]));
+    try testing.expect(!holdsAny(std.mem.asBytes(&p.bob), secrets[0..n]));
+}
+
+test "deinit leaves no chain key or stored message key in the state's own memory (.chains)" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = testing.allocator;
+    var p = try seedChain(Olm, io);
+    var msgs: [4]rat.Message = undefined;
+    for (&msgs) |*m| m.* = try p.alice.encrypt(a, "x");
+    defer for (msgs) |m| m.deinit(a);
+    a.free(try p.bob.decrypt(a, msgs[3].header, msgs[3].ciphertext, msgs[3].mac, io));
+    try testing.expectEqual(@as(u32, 3), p.bob.chains[0].nkeys);
+    var secrets: [8][32]u8 = undefined;
+    secrets[0] = p.bob.chains[0].ck;
+    for (0..3) |i| secrets[1 + i] = p.bob.chains[0].keys[i].mk;
+    secrets[4] = p.bob.rk;
+    secrets[5] = p.bob.dhs.secret_key;
+    secrets[6] = p.bob.cks.?;
+    p.alice.deinit(a);
+    p.bob.deinit(a);
+    try testing.expect(!holdsAny(std.mem.asBytes(&p.bob), secrets[0..7]));
+}
+
+test "deinit wipes the skipped-key table (with live keys in it) before freeing it" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p = try seedSignal(rat.State, io);
+    defer p.alice.deinit(testing.allocator);
+    var fc: FreedCopies = .{};
+    defer fc.deinit();
+    const fa = fc.allocator();
+    var ms: [6]rat.Message = undefined;
+    for (&ms) |*m| m.* = try p.alice.encrypt(testing.allocator, "x");
+    defer for (ms) |m| m.deinit(testing.allocator);
+    fa.free(try p.bob.decrypt(fa, ms[5].header, ms[5].ciphertext, io));
+    var seen: [5][32]u8 = undefined;
+    var it = p.bob.mkskipped.valueIterator();
+    var k: usize = 0;
+    while (it.next()) |mk| : (k += 1) seen[k] = mk.*;
+    try testing.expectEqual(@as(usize, 5), k);
+    p.bob.deinit(fa);
+    for (&seen) |*mk| try testing.expect(!fc.holds(mk));
+}
+
+test "chains: consuming a stored key leaves the vacated slot zeroed (no stale copy beyond the count)" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = testing.allocator;
+    var p = try seedChain(Olm, io);
+    defer p.deinit();
+    var msgs: [4]rat.Message = undefined;
+    for (&msgs) |*m| m.* = try p.alice.encrypt(a, "x");
+    defer for (msgs) |m| m.deinit(a);
+    a.free(try p.bob.decrypt(a, msgs[3].header, msgs[3].ciphertext, msgs[3].mac, io));
+    a.free(try p.bob.decrypt(a, msgs[0].header, msgs[0].ciphertext, msgs[0].mac, io));
+    const c = &p.bob.chains[0];
+    try testing.expectEqual(@as(u32, 2), c.nkeys);
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&c.keys[2]), 0));
+}
+
+test "cbc-hmac: the intermediate decrypted buffer is wiped before it is freed" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = testing.allocator;
+    var p = try seedChain(Olm, io);
+    defer p.deinit();
+    const marker = "PLAINTEXT-MARKER-0123456789-abcd";
+    const m = try p.alice.encrypt(a, marker);
+    defer m.deinit(a);
+    var fc: FreedCopies = .{};
+    defer fc.deinit();
+    const pt = try p.bob.decrypt(fc.allocator(), m.header, m.ciphertext, m.mac, io);
+    try testing.expectEqualStrings(marker, pt);
+    a.free(pt); // straight to the backing allocator: only the engine's own frees are recorded
+    try testing.expect(fc.copies.items.len > 0);
+    for (fc.copies.items) |c| try testing.expect(std.mem.indexOf(u8, c, marker) == null);
+}
