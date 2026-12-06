@@ -65,6 +65,32 @@ fn send(from: *Session, to: *Session, text: []const u8, want_type: u8, io: std.I
     try testing.expectEqualStrings(text, pt);
 }
 
+test "Account.verify refuses a small-order-R signature that std's cofactored verify accepts (vodozemac verify_strict)" {
+    // s = H(R, A, m) * a with R of order 4: 8sB = 8hA holds, sB = R + hA does not.
+    const Ed = std.crypto.sign.Ed25519;
+    const Sha512 = std.crypto.hash.sha2.Sha512;
+    const scalar = std.crypto.ecc.Edwards25519.scalar;
+    const kp = try Ed.KeyPair.generateDeterministic(@splat(0x42));
+    const r: [32]u8 = @splat(0); // y = 0: a point of order 4
+    var az: [64]u8 = undefined;
+    Sha512.hash(kp.secret_key.bytes[0..32], &az, .{});
+    var sk: [32]u8 = az[0..32].*;
+    scalar.clamp(&sk);
+    sk = scalar.reduce(sk);
+    const msg = "{\"a\":1}";
+    var h = Sha512.init(.{});
+    h.update(&r);
+    h.update(&kp.public_key.bytes);
+    h.update(msg);
+    var hram: [64]u8 = undefined;
+    h.final(&hram);
+    var sig: [64]u8 = undefined;
+    sig[0..32].* = r;
+    sig[32..64].* = scalar.mul(scalar.reduce64(hram), sk);
+    try Ed.Signature.fromBytes(sig).verify(msg, kp.public_key); // precondition: the old check took it
+    try testing.expectError(error.InvalidSignature, Account.verify(&kp.public_key.bytes, msg, &sig));
+}
+
 test "conversation: pre-key until the first reply, then normal; many turns" {
     var th = testIo();
     defer th.deinit();

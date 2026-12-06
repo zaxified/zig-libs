@@ -57,7 +57,7 @@ const session_key_mod = @import("session_key.zig");
 const pickle_mod = @import("pickle.zig");
 
 const Ed25519 = std.crypto.sign.Ed25519;
-const edverify = @import("edverify.zig");
+const ct25519 = @import("ct25519");
 const Ratchet = ratchet_mod.Ratchet;
 const Message = message_mod.Message;
 const SessionKey = session_key_mod.SessionKey;
@@ -347,7 +347,7 @@ pub const InboundGroupSession = struct {
         const sig_bytes = try msg.signatureBytes(allocator);
         defer allocator.free(sig_bytes);
         const sig = Ed25519.Signature.fromBytes(msg.signature);
-        edverify.verifyStrict(sig, sig_bytes, self.signing_key) catch return error.InvalidSignature;
+        ct25519.verifyEd25519Dalek(sig.toBytes(), sig_bytes, self.signing_key.bytes) catch return error.InvalidSignature;
 
         const ratchet = self.findRatchet(msg.message_index) orelse return error.MessageIndexTooOld;
 

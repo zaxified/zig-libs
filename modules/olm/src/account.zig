@@ -23,6 +23,7 @@
 const std = @import("std");
 const entropy = @import("entropy");
 const b64 = @import("b64ct");
+const ct25519 = @import("ct25519");
 const burn = @import("burn.zig");
 
 const Allocator = std.mem.Allocator;
@@ -141,10 +142,12 @@ pub const Account = struct {
         out.* = sig.toBytes();
     }
 
-    /// Verify an Ed25519 signature made by `Account.sign` (or by vodozemac).
+    /// Verify an Ed25519 signature made by `Account.sign` (or by vodozemac), with
+    /// vodozemac's rule (ed25519-dalek `verify_strict`): cofactorless equation,
+    /// small-order key or R refused, non-canonical key encoding refused.
     pub fn verify(public: *const [key_length]u8, message: []const u8, sig: *const [signature_length]u8) error{InvalidSignature}!void {
         const pk = Ed25519.PublicKey.fromBytes(public.*) catch return error.InvalidSignature;
-        Ed25519.Signature.fromBytes(sig.*).verify(message, pk) catch return error.InvalidSignature;
+        ct25519.verifyEd25519Dalek(sig.*, message, pk.bytes) catch return error.InvalidSignature;
     }
 
     pub fn maxNumberOfOneTimeKeys(self: *const Account) usize {

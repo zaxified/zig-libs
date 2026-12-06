@@ -1915,6 +1915,21 @@ pub fn verifyEd25519Strict(sig: [64]u8, msg: []const u8, pk: [32]u8) Ed25519Veri
     return if (comptime fe64.adx) verifyTailFast(true, a, r, s, hram) else verifyTailFast(false, a, r, s, hram);
 }
 
+/// `verifyEd25519Strict` plus the one refusal ed25519-dalek's
+/// `VerifyingKey::verify_strict` (2.x) adds: a signature whose `R` is of
+/// small order (in the 8-torsion) is `SignatureVerificationFailed`. That is
+/// the verifier vodozemac uses for every Matrix signature (Olm, Megolm). A
+/// small-order `A` is already refused by the strict check (`WeakPublicKey`);
+/// with a prime-order `A` a small-order `R` cannot satisfy the cofactorless
+/// equation, so the extra refusal only bites when `A` carries a torsion
+/// component. Variable time — every input is public.
+pub fn verifyEd25519Dalek(sig: [64]u8, msg: []const u8, pk: [32]u8) Ed25519VerifyError!void {
+    try verifyEd25519Strict(sig, msg, pk);
+    // `R` decoded and was not the identity inside the strict check.
+    const r = Edwards25519.fromBytes(sig[0..32].*) catch return error.SignatureVerificationFailed;
+    r.clearCofactor().rejectIdentity() catch return error.SignatureVerificationFailed;
+}
+
 /// The part of `verifyStrict` after the hash — std's own arithmetic.
 fn verifyTailStd(a: Edwards25519, r: [32]u8, s: [32]u8, hram: [32]u8) Ed25519VerifyError!void {
     const expected_r = try Edwards25519.fromBytes(r);
@@ -3672,6 +3687,67 @@ test "verifyEd25519Strict agrees with std verifyStrict on 12000 valid, mutated a
         try expectSameVerdict(sig, mm, pk);
     }
     try testing.expect(accepted > 1000);
+}
+
+test "verifyEd25519Dalek: a small-order R that the cofactorless equation accepts is refused" {
+    // A = a·B + T with T of order 8 (low_order_encodings[4]); R = [k]T with
+    // k + h ≡ 0 (mod 8) makes R + [h]A = [h]·a·B exactly, so s = h·a passes
+    // the cofactorless check. ed25519-dalek's verify_strict refuses R anyway.
+    const Sha512 = std.crypto.hash.sha2.Sha512;
+    const t = try Edwards25519.fromBytes(low_order_encodings[4]);
+    var multiples: [8]Edwards25519 = undefined;
+    multiples[0] = Edwards25519.identityElement;
+    for (1..8) |k| multiples[k] = multiples[k - 1].add(t);
+    try testing.expect(!t.dbl().x.isZero()); // order 8: [2]T has order 4 (x ≠ 0); for order 4 it is (0,-1)
+    const a = nthScalar(200);
+    const pk = mulBase(a).add(t).toBytes();
+    var hits: usize = 0;
+    for (0..256) |i| {
+        const msg = [_]u8{@intCast(i)};
+        for (multiples, 0..) |rk, k| {
+            if (rk.x.isZero()) continue; // identity and (0,-1): IdentityElement, covered elsewhere
+            const r = rk.toBytes();
+            var h = Sha512.init(.{});
+            h.update(&r);
+            h.update(&pk);
+            h.update(&msg);
+            var wide: [64]u8 = undefined;
+            h.final(&wide);
+            const hram = scalar.reduce64(wide);
+            if ((hram[0] + k) % 8 != 0) continue;
+            var sig: [64]u8 = undefined;
+            sig[0..32].* = r;
+            sig[32..64].* = scalar.mul(hram, a);
+            try verifyEd25519Strict(sig, &msg, pk); // precondition: std's strict rule takes it
+            try testing.expectError(error.SignatureVerificationFailed, verifyEd25519Dalek(sig, &msg, pk));
+            hits += 1;
+        }
+    }
+    try testing.expect(hits > 8);
+}
+
+test "verifyEd25519Dalek agrees with verifyEd25519Strict on honest, mutated and degenerate signatures" {
+    const Ed = std.crypto.sign.Ed25519;
+    var prng = std.Random.DefaultPrng.init(0xda1ec);
+    const rnd = prng.random();
+    for (0..400) |i| {
+        var seed: [32]u8 = undefined;
+        rnd.bytes(&seed);
+        const kp = try Ed.KeyPair.generateDeterministic(seed);
+        var msg: [24]u8 = undefined;
+        rnd.bytes(&msg);
+        var sig = (try kp.sign(&msg, null)).toBytes();
+        var pk = kp.public_key.bytes;
+        switch (i % 4) {
+            0 => {},
+            1 => sig[rnd.uintLessThan(usize, 64)] ^= @as(u8, 1) << rnd.int(u3),
+            2 => sig[0..32].* = low_order_encodings[rnd.uintLessThan(usize, low_order_encodings.len)],
+            else => pk = low_order_encodings[rnd.uintLessThan(usize, low_order_encodings.len)],
+        }
+        const want: anyerror!void = verifyEd25519Strict(sig, &msg, pk);
+        const got: anyerror!void = verifyEd25519Dalek(sig, &msg, pk);
+        if (want) |_| try got else |we| try testing.expectError(we, got);
+    }
 }
 
 test "verifyEd25519Strict accepts the RFC 8032 section 7.1 vectors" {

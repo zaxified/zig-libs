@@ -40,7 +40,8 @@ pub const meta = .{
     // doubleratchet: the ratchet engine; aescbc: pulled by the engine's CBC-HMAC
     // protection; b64ct: the unpadded base64 of keys and messages; entropy: the
     // fail-closed key draws.
-    .deps = .{ "doubleratchet", "aescbc", "b64ct", "entropy" },
+    // ct25519: `verifyEd25519Dalek`, vodozemac's verify_strict for `Account.verify`.
+    .deps = .{ "doubleratchet", "aescbc", "b64ct", "entropy", "ct25519" },
 };
 
 pub const account = @import("account.zig");
@@ -65,6 +66,7 @@ test {
     _ = @import("fuzz_test.zig");
 }
 
-test "meta.deps is exactly {doubleratchet, aescbc, b64ct, entropy}" {
-    try std.testing.expectEqual(@as(usize, 4), meta.deps.len);
+test "meta.deps is exactly {doubleratchet, aescbc, b64ct, entropy, ct25519}" {
+    try std.testing.expectEqual(@as(usize, 5), meta.deps.len);
+    try std.testing.expectEqualStrings("ct25519", meta.deps[4]);
 }

@@ -324,7 +324,7 @@ ssh	ReleaseFast	pemstd	1	>=1	NO-OWN-SRC	2ba7559fa99a2188
 # "one witness context, zero in-file", never as "one expected context in
 # ct25519's own code" — that reading would describe the fragile
 # single-context pin this module deliberately does not have.
-ct25519	ReleaseFast	ct25519	1	0	113d79dace0dd4c5	4e5e08fafcda58f8
+ct25519	ReleaseFast	ct25519	1	0	db3776ae3b2f7845	4e5e08fafcda58f8
 ct25519	ReleaseFast	std	1	>=1	NO-OWN-SRC	4e5e08fafcda58f8
 # ct25519 targets added 2026-09-16, first pinned 2026-09-15 (A1 ct25519 C3/C4,
 # bulletproofs B9). All four claim zero in-file contexts, 2 witness each
@@ -336,10 +336,10 @@ ct25519	ReleaseFast	std	1	>=1	NO-OWN-SRC	4e5e08fafcda58f8
 #               the same point as the `ct25519` row, so its output pin equals
 #               that row's.
 #   msm         `mulMultiRistretto` over 9 terms (B9).
-ct25519	ReleaseFast	comb	1	0	113d79dace0dd4c5	60c9dcf57e8f3e1f
-ct25519	ReleaseFast	ladderbase	1	0	113d79dace0dd4c5	60c9dcf57e8f3e1f
-ct25519	ReleaseFast	ladder	1	0	113d79dace0dd4c5	4e5e08fafcda58f8
-ct25519	ReleaseFast	msm	1	0	113d79dace0dd4c5	09aa32de83cec03a
+ct25519	ReleaseFast	comb	1	0	db3776ae3b2f7845	60c9dcf57e8f3e1f
+ct25519	ReleaseFast	ladderbase	1	0	db3776ae3b2f7845	60c9dcf57e8f3e1f
+ct25519	ReleaseFast	ladder	1	0	db3776ae3b2f7845	4e5e08fafcda58f8
+ct25519	ReleaseFast	msm	1	0	db3776ae3b2f7845	09aa32de83cec03a
 # x25519 (added 2026-09-28, pinned 2026-09-29 with P6): `X25519.recoverPublicKey`
 # (comb + Edwards->Montgomery map) and then `X25519.scalarmult` of the same
 # tainted key against RFC 7748 §6.1 Bob's public key -- the shared-secret
@@ -349,10 +349,10 @@ ct25519	ReleaseFast	msm	1	0	113d79dace0dd4c5	09aa32de83cec03a
 # shape is declassified (a function of the public point only, SPEC.md § P6);
 # positive controls in SPEC.md § P6: without the declassify 1 in-file at that
 # line, a branching cswap 1 in-file at the swap (native and -mcpu=x86_64_v3).
-ct25519	ReleaseFast	x25519	1	0	08bf36575654180c	8af2fe8213b778aa
+ct25519	ReleaseFast	x25519	1	0	c5bb790a67df4d91	8af2fe8213b778aa
 # ct25519 sign (2026-11-25): signEd25519 with the seed tainted; 0 in-file (the R = O verdict is declassified, R is the
 # returned signature's public half; without the declassify that branch is 1 in-file context, measured).
-ct25519	ReleaseFast	sign	1	0	113d79dace0dd4c5	d582fbce54fcf8d1
+ct25519	ReleaseFast	sign	1	0	db3776ae3b2f7845	d582fbce54fcf8d1
 decaf448	ReleaseFast	scalarmul	1	0	89ee227f5f43c8f1	77a1bd1038ca1053
 decaf448	ReleaseFast	invert	1	0	28dac2687f0a4b4a	3108a171dc3725b6
 # ecvrf prove 3 -> 0 (4db1e627): the three contexts were try-and-increment
@@ -1803,7 +1803,7 @@ quic-crypto	ReleaseFast	chacha	1	4	3039aa194fe66232	d1cf9a5cadb2a284
 # (b64ct.zig, one branch at the end). pickle 26 = the AEAD verdict 2, std Ed25519 keygen/sign on
 # the decrypted seed, and parsing of the decrypted pickle (checkFrame,
 # counters, Ratchet.advanceTo to the stored index, the public-key compare).
-megolm	ReleaseFast	msg	1	16	6c639f62153320ab	505eb3dc7b45f5cd
+megolm	ReleaseFast	msg	1	16	67b4b2fe1c2def3c	505eb3dc7b45f5cd
 # 2026-10-17 (dedupe wave 3): skey 26 -> 23 — the private b64ct.zig became the b64ct
 # module, whose verdict is declassified by contract (`public`); the 3 verdict contexts
 # (b64ct.zig) are gone, nothing else moved.
@@ -1818,8 +1818,11 @@ megolm	ReleaseFast	msg	1	16	6c639f62153320ab	505eb3dc7b45f5cd
 # Ed25519 public key and the signature's R) and `verifyStrict`'s verdict on them (2). Both points are
 # public; tainted only because the harness derives them from the tainted signing key. The std verify
 # contexts moved from `verify` to `verifyStrict` (cofactorless), same lines otherwise. msg/pickle counts unchanged.
-megolm	ReleaseFast	skey	1	31	6c639f62153320ab	a22db1b8b5220a74
-megolm	ReleaseFast	pickle	1	26	6c639f62153320ab	f06f4b1b938d2036
+# 2026-12-06 (later): the strict check moved to ct25519.verifyEd25519Dalek (shared with olm): skey 31 -> 32.
+# The verify contexts are now ct25519's verifyTailFast (wNAF digits, table loads, the 4A small-order
+# test), its fromBytes of A and R and the verdicts -- all over the session key's public key and R. BENIGN.
+megolm	ReleaseFast	skey	1	32	67b4b2fe1c2def3c	a22db1b8b5220a74
+megolm	ReleaseFast	pickle	1	26	67b4b2fe1c2def3c	f06f4b1b938d2036
 # mls (2026-10-10, suite 0x0001) — ks: deriveEpoch with init/commit/PSK
 # secrets tainted; tree: every node secret, ratchet base, Ratchet and Window
 # under a tainted encryption secret; priv: protectPrivate with the content
@@ -2611,9 +2614,11 @@ jwe	ReleaseFast	pbes2	1	182	a02cbfddfbc3edfb	45882587fad30673	cpu=x86_64 control
 # isSmallOrder + verdict) and +3 std mulDoubleBasePublic/add contexts (cofactorless verifyStrict inlines
 # differently from the cofactored verify) over the same public points. msg trap 105 -> 111 = the same
 # edverify +6 over the signature's points in the A2-undefined trap run. All public input, BENIGN.
-megolm	ReleaseFast	msg	1	138	6c639f62153320ab	505eb3dc7b45f5cd	cpu=x86_64 control=1 trap=111
-megolm	ReleaseFast	skey	1	42	6c639f62153320ab	a22db1b8b5220a74	cpu=x86_64
-megolm	ReleaseFast	pickle	1	28	6c639f62153320ab	f06f4b1b938d2036	cpu=x86_64
+megolm	ReleaseFast	msg	1	138	67b4b2fe1c2def3c	505eb3dc7b45f5cd	cpu=x86_64 control=1 trap=108
+# 2026-12-06 (later), portable: ct25519.verifyEd25519Dalek (std tail without MULX): skey 42 -> 36, msg trap
+# 111 -> 108 -- fewer std mulDoubleBasePublic contexts than megolm's former edverify + std verifyStrict. BENIGN.
+megolm	ReleaseFast	skey	1	36	67b4b2fe1c2def3c	a22db1b8b5220a74	cpu=x86_64
+megolm	ReleaseFast	pickle	1	28	67b4b2fe1c2def3c	f06f4b1b938d2036	cpu=x86_64
 xmlenc	ReleaseFast	cbc	1	72	d6941608df256e41	cb2ee56c03b2b7a6	cpu=x86_64 control=16 trap=16
 xmlenc	ReleaseFast	kw	1	182	d6941608df256e41	65e898b409f3bf26	cpu=x86_64 control=6 trap=6
 #
@@ -2633,7 +2638,7 @@ opaque	ReleaseFast	serverke2_x25519	1	4	7e60eaec41dce5e4	28c4b4c908b2e302	cpu=x8
 # variable-time addAffineVt (mulPublic on the PUBLIC composite scalars) reads 6 contexts without the
 # amd64 MULX field core (4 with it); nothing outside the documented classes.
 voprf	ReleaseFast	p521-server	1	26	e56eaa26a6b25de4	5a0178ab968c5fe9	cpu=x86_64
-ct25519	ReleaseFast	x25519	1	1	08bf36575654180c	8af2fe8213b778aa	cpu=x86_64
+ct25519	ReleaseFast	x25519	1	1	c5bb790a67df4d91	8af2fe8213b778aa	cpu=x86_64
 hpke	ReleaseFast	x25519_decap	1	1	dd2c9585ba4f7a67	c0cee0a8c6bf72c3	cpu=x86_64
 hpke	ReleaseFast	x25519_authdecap	1	2	dd2c9585ba4f7a67	05af25d1d0e3943d	cpu=x86_64
 hpke	ReleaseFast	xwing_decap	1	1	9792528fc668b453	a1bdb379c24261c4	cpu=x86_64

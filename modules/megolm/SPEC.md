@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-08-06 · mutation 2026-11-17 (324/364, 40 eq) · src b169b87f456b3d87
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, MEGOLM_FUZZ) · ct 2026-10-17 (ctgrind: ratchet + signing key through encrypt/decrypt, session-key base64, sealed pickles; `msg` 16 / `skey` 23 / `pickle` 26 in-file, none a megolm branch on a key; `skey` was 40 before the private b64ct copy (2026-10-10), 26 with it, 23 with the `b64ct` module; 25 on Zig 0.17.0 (2026-10-18): std `Edwards25519.fromBytes` added RFC 8032 §5.1.3's `x = 0` + sign-bit refusal, 2 contexts over the session key's Ed25519 public key inside signature verification, public input; 31 with strict verification (2026-12-06): `edverify.verifyStrict`'s small-order refusal decodes the public key and R and branches on the verdict, 6 contexts over public input)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, MEGOLM_FUZZ) · ct 2026-10-17 (ctgrind: ratchet + signing key through encrypt/decrypt, session-key base64, sealed pickles; `msg` 16 / `skey` 23 / `pickle` 26 in-file, none a megolm branch on a key; `skey` was 40 before the private b64ct copy (2026-10-10), 26 with it, 23 with the `b64ct` module; 25 on Zig 0.17.0 (2026-10-18): std `Edwards25519.fromBytes` added RFC 8032 §5.1.3's `x = 0` + sign-bit refusal, 2 contexts over the session key's Ed25519 public key inside signature verification, public input; 31 with strict verification (2026-12-06), 32 since it runs in `ct25519.verifyEd25519Dalek` (its fast verify over the public key and R, public input))
 **Performance:** not measured
 
 **Known defects:** none recorded
@@ -49,12 +49,12 @@ never parses a bare Ed25519 key from base64; `SessionKey.fromBase64` checks the 
 straight into the heap box so no copy stays on the stack (this module burns the dead stack and probes it, see *Secret residue*), and the
 fuzzing-only MAC stub is now confined to `experimental-session-config`. The rest is Olm, HPKE, ECIES and tooling.
 
-**Changed here:** signatures are verified like vodozemac's `verify_strict` (`src/edverify.zig`): the cofactorless equation plus a refusal of a
+**Changed here:** signatures are verified like vodozemac's `verify_strict` (`ct25519.verifyEd25519Dalek`): the cofactorless equation plus a refusal of a
 small-order public key or R. Before, `std.crypto.sign.Ed25519.Signature.verify` (cofactored) was used: it accepts a signature whose R
 is a small-order point when the key holder builds it (`s = H(R,A,m)*a`, 8sB = 8hA), so one message had several valid signatures.
 Tests: `audit_test.zig` "SessionKey.decode refuses a signature with a small-order R" and "decrypt refuses a small-order-R signature
-before it looks at the MAC" (both preconditioned on std `verify` accepting the forged signature, so they fail against the old code),
-`edverify.zig` unit tests.
+before it looks at the MAC" (both preconditioned on std `verify` accepting the forged signature, so they fail against the old code);
+the small-order-R refusal itself is tested in ct25519 (a mixed-order key whose signature the cofactorless equation accepts).
 
 | Soatok finding | Applies to Megolm? | vodozemac 0.12.0 | This module |
 |---|---|---|---|
