@@ -17,6 +17,9 @@ pub const pi_elog = @import("cggmp24/pi_elog.zig");
 pub const pi_enc = @import("cggmp24/pi_enc.zig");
 pub const pi_enc_elg = @import("cggmp24/pi_enc_elg.zig");
 pub const pi_aff_g = @import("cggmp24/pi_aff_g.zig");
+pub const pi_mod = @import("cggmp24/pi_mod.zig");
+pub const pi_fac = @import("cggmp24/pi_fac.zig");
+pub const pi_prm = @import("cggmp24/pi_prm.zig");
 
 test {
     _ = params;
@@ -29,6 +32,9 @@ test {
     _ = pi_enc;
     _ = pi_enc_elg;
     _ = pi_aff_g;
+    _ = pi_mod;
+    _ = pi_fac;
+    _ = pi_prm;
     _ = @import("cggmp24/encoding_test.zig");
     _ = @import("cggmp24/transcript_test.zig");
 }

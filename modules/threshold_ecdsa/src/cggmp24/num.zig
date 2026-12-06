@@ -141,6 +141,14 @@ pub const Int = struct {
         return r;
     }
 
+    /// `on ? a : b`, without a branch on `on`.
+    pub fn select(on: bool, a: *const Int, b: *const Int) Int {
+        const msk = montint.nt.blackBox(mask(on));
+        var r: Int = undefined;
+        for (&r.v, a.v, b.v) |*o, x, y| o.* = (x & msk) | (y & ~msk);
+        return r;
+    }
+
     pub fn abs(self: *const Int) Int {
         return self.condNegate(self.isNeg());
     }
@@ -251,6 +259,21 @@ pub const Int = struct {
         std.crypto.secureZero(u64, &self.v);
     }
 };
+
+/// `⌊√n⌋` of a PUBLIC non-negative `n` below `2^4096` (num-bigint's `sqrt`), bit by bit.
+pub fn isqrt(n: *const Int) Int {
+    std.debug.assert(!n.isNeg());
+    var r = Int.zero;
+    var k: usize = (n.bitLen() + 1) / 2 + 1;
+    while (k > 0) {
+        k -= 1;
+        var cand = r;
+        cand.v[k / 64] |= @as(u64, 1) << @intCast(k % 64);
+        const sq = cand.mul(&cand);
+        if (!n.lessThan(&sq)) r = cand;
+    }
+    return r;
+}
 
 /// `x mod m` (the least non-negative residue) of a signed `x`, constant time.
 pub fn reduce(m: *const Dm, x: *const Int) Elem {
