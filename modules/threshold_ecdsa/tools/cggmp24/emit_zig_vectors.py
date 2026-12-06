@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Emit the Zig KAT file for the cggmp24 layer from the committed P0 fixtures.
+
+Reads fixtures/{encoding,proofs,protocols}.json and fixtures/full/{keygen,presign,sign}.json
+(all committed, all produced by the oracle in this directory) and writes
+../../src/cggmp24/testdata/vectors.json: the same values under short, stable key
+names, every point SEC1-compressed, every integer as the fixtures' signed hex.
+Deterministic (sorted keys, no timestamps): rerunning it on unchanged fixtures
+gives a byte-identical file.
+
+    python3 -I emit_zig_vectors.py            # from this directory
+"""
+
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIX = os.path.join(HERE, "fixtures")
+OUT = os.path.join(HERE, "..", "..", "src", "cggmp24", "testdata", "vectors.json")
+
+
+def load(name):
+    with open(os.path.join(FIX, name)) as f:
+        return json.load(f)
+
+
+def compress(sec1_hex):
+    """Uncompressed (04||x||y) or compressed SEC1 hex -> compressed hex."""
+    b = bytes.fromhex(sec1_hex)
+    if b[0] in (2, 3) and len(b) == 33:
+        return sec1_hex
+    if len(b) == 1 and b[0] == 0:
+        return "00" * 33
+    assert b[0] == 4 and len(b) == 65, sec1_hex
+    x, y = b[1:33], b[33:]
+    return ("03" if y[-1] & 1 else "02") + x.hex()
+
+
+def pt(v):
+    """A crate serde point {"curve","point"} -> compressed hex."""
+    return compress(v["point"])
+
+
+def sc(v):
+    """A crate serde scalar {"curve","scalar"} -> 32-byte hex."""
+    return v["scalar"]
+
+
+def it(v):
+    """A crate serde Integer {"radix":16,"value"} -> signed hex (fixtures' convention)."""
+    assert v["radix"] == 16
+    s = v["value"].lower()
+    neg = s.startswith("-")
+    mag = s[1:] if neg else s
+    mag = mag.lstrip("0") or "0"
+    if len(mag) % 2:
+        mag = "0" + mag
+    return ("-" if neg else "") + mag
+
+
+def norm_hex(s):
+    neg = s.startswith("-")
+    mag = (s[1:] if neg else s).lstrip("0") or "0"
+    if len(mag) % 2:
+        mag = "0" + mag
+    return ("-" if neg else "") + mag
+
+
+def proofs_section(p):
+    out = {}
+    a = p["pi_aff_g"]
+    out["aff_g"] = {
+        "shared_state_encoding": a["shared_state_encoding"],
+        "aux": {"hat_n": a["aux"]["hat_N (party 1)"], "s": a["aux"]["s"], "t": a["aux"]["t"]},
+        "public": {
+            "c": a["public"]["C = K_j"], "d": a["public"]["D"], "n_i": a["public"]["N_i (key_i, prover)"],
+            "n_j": a["public"]["N_j (key_j, verifier)"], "x": a["public"]["X"], "y": a["public"]["Y = F"],
+        },
+        "witness": {
+            "nonce": a["witness"]["nonce = s (mod N_j)"], "nonce_y": a["witness"]["nonce_y = r (mod N_i)"],
+            "x": a["witness"]["x = gamma_pm"], "y": a["witness"]["y = -beta"],
+        },
+        "private_commitment": a["private_commitment"],
+        "commitment": a["commitment"],
+        "challenge": a["challenge"],
+        "proof": a["proof_z"],
+    }
+    e = p["pi_elog"]
+    out["elog"] = {
+        "shared_state_encoding": e["shared_state_encoding"],
+        "public": {
+            "l": e["public"]["L = B1 = b*G"], "m": e["public"]["M = B2 = b*Y + gamma*G"],
+            "x": e["public"]["X = Y"], "y": e["public"]["Y = Gamma = gamma*h"], "h": e["public"]["h"],
+        },
+        "witness": {"lambda": e["witness"]["lambda = b"], "y": e["witness"]["y = gamma"]},
+        "private_commitment": e["private_commitment"],
+        "commitment": e["commitment"],
+        "challenge": e["challenge"],
+        "proof": e["proof_z"],
+    }
+    n = p["pi_enc"]
+    out["enc"] = {
+        "shared_state_encoding": n["shared_state_encoding"],
+        "aux": {"hat_n": n["aux"]["hat_N (party 1)"], "s": n["aux"]["s"], "t": n["aux"]["t"]},
+        "public": {"k": n["public"]["K"], "n0": n["public"]["N0"]},
+        "witness": {"k": n["witness"]["k_pm"], "rho": n["witness"]["rho"]},
+        "private_commitment": n["private_commitment"],
+        "commitment": n["commitment"],
+        "challenge": n["challenge"],
+        "proof": n["proof_z"],
+    }
+    g = p["pi_enc_elg"]
+    out["enc_elg"] = {
+        "shared_state_encoding": g["shared_state_encoding"],
+        "aux": {"hat_n": g["aux"]["hat_N (party 1)"], "s": g["aux"]["s"], "t": g["aux"]["t"]},
+        # crate Data { key: N0, ciphertext: K, a: Y, b: A1, x: A2 }
+        "public": {"n0": g["public"]["N0"], "k": g["public"]["K"], "a": g["public"]["Y"],
+                   "b": g["public"]["A1"], "x": g["public"]["A2"]},
+        # crate PrivateData { plaintext: k_pm, nonce: rho, b: a }
+        "witness": {"k": g["witness"]["k_pm"], "rho": g["witness"]["rho"], "b": g["witness"]["a"]},
+        "private_commitment": g["private_commitment"],
+        "commitment": g["commitment"],
+        "challenge": g["challenge"],
+        "proof": g["proof_z"],
+    }
+    f = p["pi_fac"]
+    out["fac"] = {
+        "shared_state_encoding": f["shared_state_encoding"],
+        "aux": {"hat_n": f["aux"]["hat_N (party 1)"], "s": f["aux"]["s"], "t": f["aux"]["t"]},
+        "public": {"n": f["public"]["N"], "n_root": f["public"]["sqrt_N (floor)"]},
+        "witness": f["witness"],
+        "private_commitment": f["private_commitment"],
+        "commitment": f["commitment"],
+        "challenge": f["challenge"],
+        "proof": f["proof_z"],
+    }
+    m = p["pi_mod"]
+    out["mod"] = {
+        "shared_state_encoding": m["shared_state_encoding"],
+        "public": {"n": m["public"]["N"]},
+        "witness": m["witness"],
+        "commitment": m["commitment"],
+        "challenge_first_4_ys": m["challenge_first_4_ys"],
+        "challenge_ys_sha256": m["challenge_ys_sha256_of_concat_magnitudes"],
+        "points": [{"x": q["x"], "a": q["a"], "b": q["b"], "z": q["z"]} for q in m["proof_points"]],
+    }
+    r = p["pi_prm"]
+    out["prm"] = {
+        "shared_state_encoding": r["shared_state_encoding"],
+        "public": {"hat_n": r["public"]["hat_N"], "s": r["public"]["s"], "t": r["public"]["t"]},
+        "challenge_bits": r["challenge_bits"],
+        "commitment": r["commitment_A"],
+        "proof": r["proof_z"],
+    }
+    s = p["pi_sch"]
+    out["sch"] = {
+        "challenge_preimage_encoding": s["challenge_preimage_encoding"],
+        "public": {"x": s["public"]["X"]},
+        "witness": s["witness"],
+        "private_commitment": s["private_commitment"],
+        "commitment": {"a": s["commitment"]["A"]},
+        "challenge": s["challenge"],
+        "proof": s["proof_z"],
+    }
+    return out
+
+
+def rp(prot, k):
+    r = prot["aux_info"]["ring_pedersen"][k]
+    return {"hat_n": r["hat_N"], "s": r["s"], "t": r["t"]}
+
+
+def signing_transcript(prot, full, label):
+    """The signing proofs of one presign/sign transcript, with the statement each one
+    proves, as the harness's check_signing_transcript re-verifies them."""
+    signers = full["signers_keygen_indices"] if "signers_keygen_indices" in full else prot[label]["signers_keygen_indices"]
+    sid = full["execution_id"]
+    ns = prot["aux_info"]["N"]
+    log = full["transcript"]
+    r1a = {}
+    gammas = {}
+    for m in log:
+        if "Round1a" in m["msg"]:
+            r1a[m["from"]] = m["msg"]["Round1a"]
+        if "Round2" in m["msg"]:
+            gammas[m["from"]] = m["msg"]["Round2"]["Gamma"]
+    out = []
+    for m in log:
+        j = m["from"]
+        c = r1a[j]
+        kj = signers[j]
+        if "Round1b" in m["msg"]:
+            i = m["to"]
+            ki = signers[i]
+            for num, ct, b, x, key in [(0, "K", "A1", "A2", "psi0"), (1, "G", "B1", "B2", "psi1")]:
+                pr = m["msg"]["Round1b"][key]
+                out.append({
+                    "kind": "enc_elg", "label": label, "sid": sid, "prover": j, "flag": num,
+                    "aux": rp(prot, ki),
+                    "public": {"n0": ns[kj], "k": it(c[ct]), "a": pt(c["Y"]), "b": pt(c[b]), "x": pt(c[x])},
+                    "commitment": {"s": it(pr["commitment"]["s"]), "t": it(pr["commitment"]["t"]),
+                                   "d": it(pr["commitment"]["d"]), "y": pt(pr["commitment"]["y"]),
+                                   "z": pt(pr["commitment"]["z"])},
+                    "proof": {"z1": it(pr["proof"]["z1"]), "z2": it(pr["proof"]["z2"]),
+                              "z3": it(pr["proof"]["z3"]), "w": sc(pr["proof"]["w"])},
+                })
+        if "Round2" in m["msg"]:
+            r2 = m["msg"]["Round2"]
+            i = m["to"]
+            ki = signers[i]
+            g = "02" + "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+            tl = r2["tilde_psi"]
+            out.append({
+                "kind": "elog", "label": label, "sid": sid, "prover": j, "flag": 0,
+                "public": {"l": pt(c["B1"]), "m": pt(c["B2"]), "x": pt(c["Y"]), "y": pt(r2["Gamma"]), "h": g},
+                "commitment": {"a": pt(tl["commitment"]["a"]), "n": pt(tl["commitment"]["n"]),
+                               "b": pt(tl["commitment"]["b"])},
+                "proof": {"z": sc(tl["proof"]["z"]), "u": sc(tl["proof"]["u"])},
+            })
+            ps = r2["psi_j"]
+            cm = ps["commitment"]
+            pf = ps["proof"]
+            out.append({
+                "kind": "aff_g", "label": label, "sid": sid, "prover": j, "flag": 0,
+                "aux": rp(prot, ki),
+                # crate Data { key_j: N_i (receiver), key_i: N_j (sender), c: K_i, d: D, y: F, x: Gamma_j }
+                "public": {"n_j": ns[ki], "n_i": ns[kj], "c": it(r1a[i]["K"]), "d": it(r2["D"]),
+                           "y": it(r2["F"]), "x": pt(r2["Gamma"])},
+                "commitment": {"a": it(cm["a"]), "b_x": pt(cm["b_x"]), "b_y": it(cm["b_y"]), "e": it(cm["e"]),
+                               "s": it(cm["s"]), "f": it(cm["f"]), "t": it(cm["t"])},
+                "proof": {"z1": it(pf["z1"]), "z2": it(pf["z2"]), "z3": it(pf["z3"]), "z4": it(pf["z4"]),
+                          "w": it(pf["w"]), "w_y": it(pf["w_y"])},
+            })
+        if "Round3" in m["msg"] and "psi_prime" in m["msg"]["Round3"]:
+            r3 = m["msg"]["Round3"]
+            # Gamma = sum of all signers' Gamma_j: computed in Zig from the listed Gamma_j.
+            pp = r3["psi_prime"]
+            out.append({
+                "kind": "elog", "label": label, "sid": sid, "prover": j, "flag": 1,
+                "gammas": [pt(gammas[k]) for k in sorted(gammas)],
+                "public": {"l": pt(c["A1"]), "m": pt(c["A2"]), "x": pt(c["Y"]), "y": pt(r3["Delta"])},
+                "commitment": {"a": pt(pp["commitment"]["a"]), "n": pt(pp["commitment"]["n"]),
+                               "b": pt(pp["commitment"]["b"])},
+                "proof": {"z": sc(pp["proof"]["z"]), "u": sc(pp["proof"]["u"])},
+            })
+    return out
+
+
+def keygen_transcript(kg):
+    sid = kg["execution_id"]
+    rid = kg["rid_xor"]
+    commits = {}
+    for m in kg["transcript"]:
+        if "Round2Broad" in m["msg"]:
+            commits[m["from"]] = pt(m["msg"]["Round2Broad"]["sch_commit"])
+    out = []
+    for m in kg["transcript"]:
+        if "Round3" in m["msg"]:
+            j = m["from"]
+            out.append({
+                "kind": "sch", "label": "keygen", "sid": sid, "prover": j, "rid": rid,
+                "public": {"x": compress(kg["public_shares"][j])},
+                "commitment": {"a": commits[j]},
+                "proof": {"z": sc(m["msg"]["Round3"]["sch_proof"])},
+            })
+    return out
+
+
+def main():
+    enc = load("encoding.json")
+    proofs = load("proofs.json")
+    prot = load("protocols.json")
+    full = {k: load(os.path.join("full", k + ".json")) for k in ("keygen", "presign", "sign")}
+
+    vec = {
+        "what": "generated by tools/cggmp24/emit_zig_vectors.py from tools/cggmp24/fixtures (cggmp24 0.7.0 oracle); do not edit",
+        "q": enc["curve_order_q"],
+        "encoding": {
+            "cases": [{"name": c["name"], "encoding": c["encoding"], "sha256": c["sha256"]} for c in enc["udigest_cases"]],
+            "prg": [{"seed_encoding": x["seed_encoding"], "counter": x["block_preimage_counter"],
+                     "block_preimage_encoding": x["block_preimage_encoding"], "output_100_bytes": x["output_100_bytes"]}
+                    for x in enc["prg"]],
+            "hash_to_scalar": [{"rng_first_48_bytes": x["rng_first_48_bytes"], "scalar": x["scalar"]}
+                               for x in enc["hash_to_scalar"]],
+            "sampling": enc["sampling"],
+            "data_to_sign": enc["data_to_sign"],
+        },
+        "proofs": proofs_section(proofs["proofs"]),
+        "transcripts": keygen_transcript(full["keygen"])
+        + signing_transcript(prot, full["presign"], "presign")
+        + signing_transcript(prot, full["sign"], "sign"),
+    }
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    with open(OUT, "w") as f:
+        json.dump(vec, f, sort_keys=True, separators=(",", ":"))
+        f.write("\n")
+    kinds = {}
+    for t in vec["transcripts"]:
+        kinds[t["kind"]] = kinds.get(t["kind"], 0) + 1
+    print(f"wrote {os.path.relpath(OUT, HERE)}: {os.path.getsize(OUT)} bytes, transcript proofs {kinds}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

@@ -149,6 +149,10 @@ pub const aux_info = @import("aux_info.zig");
 /// Module-local feature gate — see `gate.zig`'s own doc comment.
 pub const gate = @import("gate.zig");
 
+/// The cggmp24 0.7.0 instantiation layer (encoding, challenge PRG, sampling) and its
+/// zero-knowledge proofs, byte-exact against the Dfns crate — see `cggmp24.zig`.
+pub const cggmp24 = @import("cggmp24.zig");
+
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
@@ -2686,6 +2690,10 @@ test {
 
 test {
     _ = aux_info;
+}
+
+test {
+    _ = cggmp24;
 }
 
 test "generateAuxParamsWithTrapdoor: retains p̃/q̃/lambda; p̃*q̃ == n_tilde and h1 == h2^lambda" {
