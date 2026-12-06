@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-06** — **NO CONSUMER-VISIBLE CHANGE:** tests: killing tests from the 2026-12-06 delta mutation run.
 - **2026-12-05** — **NEW (additive, consumer-visible), BEHAVIOURAL for window quantile:** (1) `Rolling`, `RollingTime`, `expanding` and `transform` take `interpolation: Interpolation` for `quantile`; the default is polars' `rolling_quantile` default `nearest` (was `linear` implicitly, pandas' default; ask `.linear` for the old answer; a quantile that lands on an order statistic, such as the median of an odd window, is unchanged). (2) New build option `-Ddataframe-tz-history` (default false): every zone lookup uses `tz.full`, the history before 1970 (+79 KB); `knobs.tzFind`. SPEC § Build options.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE** (selection result identical; performance pending A/B): `keys.selectKth` (median, quantiles, rolling and describe percentiles) delegates to `sort.selectNth` with the NaN-last order instead of its own Hoare quickselect; `sort` is a new dependency. Duplicate-code finding #19.
 - **2026-11-29** — **Fix (consumer-visible):** `pivotMany` (and `pivotKeys` through it) kept the null row key's cells only in the first value block: the blocks were joined on the row key with null keys unequal, so the second and later blocks left that row null. They are joined with `nulls_equal` now (each block holds every row key once). Test: `src/nan_option2_test.zig`.

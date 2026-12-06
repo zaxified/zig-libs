@@ -411,3 +411,70 @@ test "an expression DAG is refused by the compiler before the static helpers wal
     try testing.expectError(error.ExprTooLarge, eval(a, f, .{ .replace_time_zone = .{ .x = &nodes[45], .zone = "UTC" } }));
     try testing.expectError(error.ExprTooLarge, eval(a, f, .{ .strftime = .{ .x = &nodes[45], .format = "%Y" } }));
 }
+
+test "every zoned lookup of the module follows the build's zone table (a 1960 New York instant)" {
+    const knobs = @import("knobs.zig");
+    const tz = @import("tz");
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ny = "America/New_York";
+    // The table the build is meant to use, looked up without `knobs.tzFind`.
+    const table_zone = (if (knobs.tz_history) tz.full.find(ny) else tz.find(ny)).?;
+    const i_us = stamp("1960-06-15T12:00:00Z");
+    const off: i64 = tz.offsetAt(table_zone, @divFloor(i_us, s_us)).off;
+    const hist = knobs.tz_history;
+    const f = try one(a, ny, &.{i_us});
+
+    try expectInt(off * s_us, cellOf(try eval(a, f, .{ .tz_offset = .{ .x = &X, .zone = ny } }), 0));
+    try expectInt(i_us + off * s_us, cellOf(try eval(a, f, .{ .to_local = .{ .x = &X, .zone = ny } }), 0));
+    try expectInt(i_us - off * s_us, cellOf(try eval(a, f, .{ .from_local = .{ .x = &X, .zone = ny } }), 0));
+    // the old zone through `to_local`, the new one through `from_local`
+    try expectInt(i_us + off * s_us, cellOf(try eval(a, f, .{ .replace_time_zone = .{ .x = &X, .zone = "UTC" } }), 0));
+    const to_ny = try one(a, "UTC", &.{i_us});
+    try expectInt(i_us - off * s_us, cellOf(try eval(a, to_ny, .{ .replace_time_zone = .{ .x = &X, .zone = ny } }), 0));
+    // the wall clock through strftime, with and without a per-cell fraction
+    const hh: []const u8 = if (hist) "08:00" else "07:00";
+    const plain = cellOf(try eval(a, f, .{ .strftime = .{ .x = &X, .format = "%H:%M" } }), 0);
+    try expectText(hh, plain);
+    const frac = cellOf(try eval(a, f, .{ .strftime = .{ .x = &X, .format = "%H:%M%.f" } }), 0);
+    try testing.expect(frac == .text and std.mem.startsWith(u8, frac.text, hh));
+    // dt_replace: ten o'clock on that wall clock
+    const ten: Expr = .{ .lit = .{ .int = 10 } };
+    try expectInt(stamp("1960-06-15T10:00:00Z") - off * s_us, cellOf(try eval(a, f, .{ .dt_replace = .{ .x = &X, .hour = &ten } }), 0));
+    // truncate to the local day
+    try expectInt(stamp("1960-06-15T00:00:00Z") - off * s_us, cellOf(try eval(a, f, .{ .truncate = .{ .x = &X, .every = "1d" } }), 0));
+    // a calendar day added across the 1960 spring change (24 April 02:00): 23 hours with the history, 24 without
+    const j = try one(a, ny, &.{stamp("1960-04-23T20:00:00Z")});
+    const day = cellOf(try eval(a, j, .{ .offset_by = .{ .x = &X, .by = "1d" } }), 0);
+    try expectInt(stamp("1960-04-23T20:00:00Z") + (if (hist) @as(i64, 23) else 24) * 3600 * s_us, day);
+    // the local weekday: Saturday 18 June 04:30Z is Friday 23:30 EST, but Saturday 00:30 EDT
+    const sat = try one(a, ny, &.{stamp("1960-06-18T04:30:00Z")});
+    const bd = cellOf(try eval(a, sat, .{ .is_business_day = .{ .x = &X } }), 0);
+    try testing.expect(bd == .bool and bd.bool == !hist);
+    const next: Expr = .{ .offset_by = .{ .x = &X, .by = "1d" } };
+    const cnt = cellOf(try eval(a, sat, .{ .business_day_count = .{ .start = &X, .end = &next } }), 0);
+    try expectInt(if (hist) 0 else 1, cnt);
+    // groupByDynamic: the window labels are local midnights, on the general path (1d) and the plain one (1mo)
+    const gv = try a.dupe(Value, &.{.{ .int = 1 }});
+    const gcols = try a.dupe(Column, &.{ f.columns[0], .{ .name = "v", .type = .int } });
+    const gdata = try a.dupe(df.ColumnData, &.{ f.data[0], try df.columnFromCells(a, gv) });
+    const gf: Frame = .{ .columns = gcols, .data = gdata, .len = 1 };
+    const g1 = try df.groupByDynamic(a, gf, .{ .index = "ts", .rule = "D", .aggs = &.{.{ .src = "v", .out = "n", .func = .count }} });
+    try expectInt(stamp("1960-06-15T00:00:00Z") - off * s_us, g1.cell(0, "ts").?);
+    const g2 = try df.groupByDynamic(a, gf, .{ .index = "ts", .every = "1mo", .aggs = &.{.{ .src = "v", .out = "n", .func = .count }} });
+    try expectInt(stamp("1960-06-01T00:00:00Z") - off * s_us, g2.cell(0, "ts").?);
+    // the writers
+    var w: std.Io.Writer.Allocating = .init(a);
+    try df.writeCsv(a, &w.writer, f, .{});
+    try testing.expectEqualStrings(if (hist) "ts\n1960-06-15 08:00:00-04:00\n" else "ts\n1960-06-15 07:00:00-05:00\n", w.written());
+    var jw: std.Io.Writer.Allocating = .init(a);
+    try df.writeJson(&jw.writer, f, .records);
+    try testing.expect(std.mem.find(u8, jw.written(), if (hist) "08:00:00-04:00" else "07:00:00-05:00") != null);
+}
+
+test "the default zone table and tz.full list the same zone names, so a validity check cannot tell them apart" {
+    const tz = @import("tz");
+    for (tz.zones) |z| try testing.expect(tz.full.find(z.name) != null);
+    for (tz.full.zones) |z| try testing.expect(tz.find(z.name) != null);
+}

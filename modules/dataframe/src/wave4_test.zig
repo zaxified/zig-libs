@@ -299,3 +299,30 @@ test "window quantile interpolation: rolling, expanding and transform (polars de
     const rt = df.RollingTime{ .time_col = "t", .period = 10, .func = .quantile, .q = 0.6, .interpolation = .linear };
     try testing.expectEqual(t0.Interpolation.linear, rt.interpolation);
 }
+
+test "window quantile interpolation: rolling over time, the forward window and the cell paths" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Sorted [1 2 4 8], q = 0.6 (see the test above for the values of the six methods).
+    const cases = [_]struct { m: df.Interpolation, want: f64 }{
+        .{ .m = .linear, .want = 3.6 }, .{ .m = .lower, .want = 2 },   .{ .m = .higher, .want = 4 },
+        .{ .m = .midpoint, .want = 3 }, .{ .m = .nearest, .want = 4 }, .{ .m = .equiprobable, .want = 4 },
+    };
+    const cols = [_]df.Column{ .{ .name = "t", .type = .int }, .{ .name = "x", .type = .float } };
+    const ft = try mk(a, &cols, &.{ &.{ i(0), fl(1) }, &.{ i(1), fl(2) }, &.{ i(2), fl(4) }, &.{ i(3), fl(8) } });
+    const f = try col1(a, "x", .int, &.{ i(1), i(2), i(4), i(8) });
+    for (cases) |c| {
+        const g = try df.window(a, ft, .{ .value_col = "x", .out = "o", .op = .{ .rolling_time = .{ .time_col = "t", .period = 10, .func = .quantile, .q = 0.6, .interpolation = c.m } } });
+        try testing.expectApproxEqAbs(c.want, g.cell(3, "o").?.float, 1e-12);
+        // `forward` leaves the plain rolling path: row 0 sees all four values.
+        const h = try win(a, f, .{ .rolling = .{ .window = 4, .func = .quantile, .q = 0.6, .interpolation = c.m, .forward = true } });
+        try testing.expectApproxEqAbs(c.want, h.cell(0, "r").?.float, 1e-12);
+        // An integer-width column has no typed kernel: the same two paths over cells.
+        const w = try col1(a, "x", .int32, &.{ i(1), i(2), i(4), i(8) });
+        const plain = try win(a, w, .{ .rolling = .{ .window = 4, .func = .quantile, .q = 0.6, .interpolation = c.m } });
+        try testing.expectApproxEqAbs(c.want, plain.cell(3, "r").?.float, 1e-12);
+        const fwd = try win(a, w, .{ .rolling = .{ .window = 4, .func = .quantile, .q = 0.6, .interpolation = c.m, .forward = true } });
+        try testing.expectApproxEqAbs(c.want, fwd.cell(0, "r").?.float, 1e-12);
+    }
+}
