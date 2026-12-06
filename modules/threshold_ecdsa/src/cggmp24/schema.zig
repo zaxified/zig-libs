@@ -291,7 +291,7 @@ pub fn visit(v: anytype, comptime T: type, x: *T, hd: keygen.HdWallet) !void {
         },
         signing.PresignaturePublicData => {
             try v.point(&x.gamma, .{ .nonzero = true }, "Gamma");
-            const cs = try v.list(signing.PresignatureCommitment, &x.commitments, "commitments", 1, max_parties, 2 * point_len);
+            const cs = try v.list(signing.PresignatureCommitment, &x.commitments, "commitments", 2, max_parties, 2 * point_len);
             for (cs) |*c| {
                 try v.begin(null);
                 try v.point(&c.tilde_delta, .{}, "tilde_Delta");

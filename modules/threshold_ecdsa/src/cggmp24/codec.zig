@@ -23,7 +23,9 @@
 //! trailing bytes, a wrong version or kind, an integer wider than its field or above its
 //! power-of-two bound, a non-canonical scalar, a point off the curve, a bool other than
 //! 0/1. They do not verify proofs or check a value against a peer's modulus: that is the
-//! protocol's job (it does, on receipt). The largest encoding of each kind is
+//! protocol's job (it does, on receipt). `KeyInfo`, `PublicAuxInfo` and
+//! `PresignaturePublicData` are validated after parsing (their `validate` functions). The
+//! encoders refuse whatever the decoders would. The largest encoding of each kind is
 //! `maxLen(T)` (the `max_*` constants below).
 //!
 //! The secret types — `protocol.CoreKeyShare` (x), `protocol.AuxInfo` (p, q) and
@@ -89,6 +91,32 @@ pub const KeyInfo = struct {
         return .{ .allocator = share.allocator, .t = share.t, .shared_public_key = share.shared_public_key, .public_shares = share.public_shares, .chain_code = share.chain_code };
     }
 
+    /// `CoreKeyShare.validate` without the secret part (the crate's
+    /// `validate_vss_key_info`): `2 ≤ t ≤ n ≤ max_parties`, the key and every share a
+    /// non-identity point, the key equal to the first t shares interpolated at 0 and the
+    /// other n − t shares on the same polynomial (`t·(n − t + 1)` public point
+    /// multiplications). `decode` runs it.
+    pub fn validate(self: *const KeyInfo) error{InvalidValue}!void {
+        const n = self.public_shares.len;
+        const t: usize = self.t;
+        if (n < 2 or n > protocol.max_parties or t < 2 or t > n) return error.InvalidValue;
+        var ys: [protocol.max_parties]common.Secp256k1 = undefined;
+        for (self.public_shares, ys[0..n]) |*b, *y| {
+            y.* = protocol.point(b) catch return error.InvalidValue;
+            if (common.isIdentity(y.*)) return error.InvalidValue;
+        }
+        const pk = protocol.point(&self.shared_public_key) catch return error.InvalidValue;
+        if (common.isIdentity(pk)) return error.InvalidValue;
+        var xs: [protocol.max_parties]common.Fq = undefined;
+        for (xs[0..t], 0..) |*xk, k| xk.* = protocol.scalarFromU64(k + 1);
+        const at0 = protocol.interpolate(ys[0..t], xs[0..t], common.Fq.zero) orelse return error.InvalidValue;
+        if (!common.pointEql(at0, pk)) return error.InvalidValue;
+        for (t..n) |m| {
+            const ym = protocol.interpolate(ys[0..t], xs[0..t], protocol.scalarFromU64(m + 1)) orelse return error.InvalidValue;
+            if (!common.pointEql(ym, ys[m])) return error.InvalidValue;
+        }
+    }
+
     pub fn deinit(self: *KeyInfo) void {
         self.allocator.free(self.public_shares);
         self.* = undefined;
@@ -106,12 +134,58 @@ pub const PublicAuxInfo = struct {
         return .{ .allocator = aux.allocator, .n = aux.n, .pedersen = aux.pedersen };
     }
 
+    /// `AuxInfo.validate` without the secret part: `n.len == pedersen.len` in
+    /// `2..max_parties`, every `N_j` and `N̂_j` odd 3071–3072-bit, every `s_j`, `t_j` a
+    /// unit of `Z*_{N̂_j}` and `≠ ±1` (one gcd-class check each). `decode` runs it. What
+    /// it cannot check — that `N̂_j`, `s_j`, `t_j` are well formed — is Πprm's and Πmod's
+    /// job, verified once when aux info is generated.
+    pub fn validate(self: *const PublicAuxInfo) error{InvalidValue}!void {
+        const n = self.n.len;
+        if (n != self.pedersen.len or n < 2 or n > protocol.max_parties) return error.InvalidValue;
+        const one = Int.fromU64(1);
+        for (self.n, self.pedersen) |*nj, *pp| {
+            if (!num.inModulusRange(nj)) return error.InvalidValue;
+            const m = common.modulusDm(&pp.hat_n) orelse return error.InvalidValue;
+            if (!num.inMultGroup(&m, &pp.s) or !num.inMultGroup(&m, &pp.t)) return error.InvalidValue;
+            const minus_one = pp.hat_n.sub(&one);
+            if (pp.s.eql(&one) or pp.t.eql(&one) or pp.s.eql(&minus_one) or pp.t.eql(&minus_one)) return error.InvalidValue;
+        }
+    }
+
     pub fn deinit(self: *PublicAuxInfo) void {
         self.allocator.free(self.n);
         self.allocator.free(self.pedersen);
         self.* = undefined;
     }
 };
+
+/// The checks a `signing.PresignaturePublicData` can carry on its own: 2..max_parties
+/// commitments, Γ and every `Δ̃_j`, `S̃_j` a non-identity point. `decode` and
+/// `interop.read` run it. That the count equals the signer count, and each commitment
+/// matches its signer's secret part, needs the signer set and the presignature: that is
+/// `signing.combine`'s and `presignature_store.dangerousFromBytes`'s job.
+pub fn validatePresignaturePublicData(pd: *const signing.PresignaturePublicData) error{InvalidValue}!void {
+    if (pd.commitments.len < 2 or pd.commitments.len > protocol.max_parties) return error.InvalidValue;
+    try nonIdentity(&pd.gamma);
+    for (pd.commitments) |*c| {
+        try nonIdentity(&c.tilde_delta);
+        try nonIdentity(&c.tilde_s);
+    }
+}
+
+fn nonIdentity(b: *const [33]u8) error{InvalidValue}!void {
+    const p = common.pointFromSec1(b) catch return error.InvalidValue;
+    if (common.isIdentity(p)) return error.InvalidValue;
+}
+
+/// The semantic check `decode` runs after parsing, for the types that have one.
+fn validateDecoded(comptime T: type, x: *const T) error{InvalidValue}!void {
+    switch (T) {
+        KeyInfo, PublicAuxInfo => try x.validate(),
+        signing.PresignaturePublicData => try validatePresignaturePublicData(x),
+        else => {},
+    }
+}
 
 const hdr = 2;
 const res = schema.res.encodedLen();
@@ -207,7 +281,9 @@ pub const EncodeError = error{
     BufferTooSmall,
     /// A field does not fit its encoding: an integer wider than its field or above its
     /// bound, a negative value in an unsigned field, a list count out of range, lists of
-    /// different lengths that must match.
+    /// different lengths that must match, a point off the curve or not SEC1 (or the
+    /// identity where the crate's type is `NonZero`), a non-canonical (or, for `NonZero`,
+    /// zero) scalar — whatever `decode` would refuse.
     InvalidValue,
 };
 
@@ -215,8 +291,9 @@ pub const DecodeError = error{
     /// Anything but a well-formed version-1 encoding of the requested kind (see the file
     /// comment for the rules). On this error `out` is invalid and holds no allocation.
     InvalidEncoding,
-    /// A secret type's value fails its validation (`CoreKeyShare.validate`,
-    /// `AuxInfo.validate`, or primes that are not odd 1536-bit and pairwise distinct).
+    /// The value parses but fails its validation: `CoreKeyShare.validate`,
+    /// `AuxInfo.validate`, primes that are not odd 1536-bit and pairwise distinct,
+    /// `KeyInfo.validate`, `PublicAuxInfo.validate`, `validatePresignaturePublicData`.
     InvalidValue,
     OutOfMemory,
 };
@@ -258,6 +335,8 @@ pub fn encodedLen(value: anytype) usize {
 pub fn encode(value: anytype, out: []u8) EncodeError![]u8 {
     const T = Child(@TypeOf(value));
     if (comptime schema.isSecret(T)) @compileError("cggmp24 codec: " ++ @typeName(T) ++ " holds a secret: use encodeSecret");
+    // what `decode` validates is refused here too
+    try validateDecoded(T, value);
     return encodeAny(T, value, out);
 }
 
@@ -271,7 +350,8 @@ pub fn encodeAlloc(allocator: Allocator, value: anytype) (EncodeError || error{O
 /// Encodes a SECRET value — `*const protocol.CoreKeyShare` (with x), `*const
 /// protocol.AuxInfo` (with p, q) or `*const aux_info.Primes` — into `out`. The bytes are
 /// secret: keep them encrypted at rest and wipe the buffer (`std.crypto.secureZero`) when
-/// done. On error `out` is zeroed.
+/// done. The value must pass the validation `decodeSecret` applies (`error.InvalidValue`
+/// otherwise). On error `out` is zeroed.
 pub fn encodeSecret(value: anytype, out: []u8) EncodeError![]u8 {
     const T = Child(@TypeOf(value));
     if (comptime !schema.isSecret(T)) @compileError("cggmp24 codec: encodeSecret is for CoreKeyShare, AuxInfo, Primes");
@@ -281,6 +361,10 @@ pub fn encodeSecret(value: anytype, out: []u8) EncodeError![]u8 {
 }
 
 noinline fn encodeSecretBody(comptime T: type, value: *const T, out: []u8) EncodeError![]u8 {
+    if (!secretValid(T, value)) {
+        std.crypto.secureZero(u8, out);
+        return error.InvalidValue;
+    }
     return encodeAny(T, value, out) catch |e| {
         std.crypto.secureZero(u8, out);
         return e;
@@ -316,11 +400,18 @@ fn encodeAny(comptime T: type, value: *const T, out: []u8) EncodeError![]u8 {
 /// Decodes `bytes` as a `T` into `out` (`T` a message, `PresignaturePublicData`, `KeyInfo`
 /// or `PublicAuxInfo`). Slices (`Round2Broad.f`, the public data's commitments, the key
 /// info's shares, the aux info's lists) are allocated with `allocator`: `deinit` the
-/// types that have it; free `Round2Broad.f` with `allocator`. On error nothing is left
-/// allocated.
+/// types that have it; free `Round2Broad.f` with `allocator`. `KeyInfo`, `PublicAuxInfo`
+/// and `PresignaturePublicData` are then validated (`KeyInfo.validate`,
+/// `PublicAuxInfo.validate`, `validatePresignaturePublicData`; `error.InvalidValue`).
+/// Messages are not: their proofs and the values a peer's modulus bounds are the
+/// protocol's to check on receipt. On error nothing is left allocated.
 pub fn decode(comptime T: type, allocator: Allocator, bytes: []const u8, out: *T) DecodeError!void {
     if (comptime schema.isSecret(T)) @compileError("cggmp24 codec: " ++ @typeName(T) ++ " holds a secret: use decodeSecret");
-    return decodeAny(T, allocator, bytes, out);
+    try decodeAny(T, allocator, bytes, out);
+    validateDecoded(T, out) catch |e| {
+        schema.releaseSlices(T, allocator, out);
+        return e;
+    };
 }
 
 /// Decodes a SECRET value (`protocol.CoreKeyShare`, `protocol.AuxInfo`, `aux_info.Primes`)
@@ -340,18 +431,23 @@ noinline fn decodeSecretBody(comptime T: type, allocator: Allocator, bytes: []co
         std.crypto.secureZero(u8, std.mem.asBytes(out));
         return e;
     };
-    const ok = switch (T) {
-        protocol.CoreKeyShare => if (out.validate()) |_| true else |_| false,
-        protocol.AuxInfo => if (out.validate()) |_| true else |_| false,
-        aux_info.Primes => num.isSecretPrimeSize(&out.p) and num.isSecretPrimeSize(&out.q) and
-            num.isSecretPrimeSize(&out.hat_p) and num.isSecretPrimeSize(&out.hat_q) and
-            !out.p.eql(&out.q) and !out.hat_p.eql(&out.hat_q),
-        else => unreachable,
-    };
-    if (!ok) {
+    if (!secretValid(T, out)) {
         wipeSecret(T, out);
         return error.InvalidValue;
     }
+}
+
+/// The validation of a secret value, the same on both sides of the codec (only the
+/// verdict is public).
+fn secretValid(comptime T: type, x: *const T) bool {
+    return switch (T) {
+        protocol.CoreKeyShare => if (x.validate()) |_| true else |_| false,
+        protocol.AuxInfo => if (x.validate()) |_| true else |_| false,
+        aux_info.Primes => num.isSecretPrimeSize(&x.p) and num.isSecretPrimeSize(&x.q) and
+            num.isSecretPrimeSize(&x.hat_p) and num.isSecretPrimeSize(&x.hat_q) and
+            !x.p.eql(&x.q) and !x.hat_p.eql(&x.hat_q),
+        else => unreachable,
+    };
 }
 
 fn wipeSecret(comptime T: type, x: *T) void {
@@ -453,10 +549,15 @@ const Writer = struct {
         x.toBytesBE(w.buf[w.pos..][0..class.bytes]) catch return error.InvalidValue;
         w.pos += class.bytes;
     }
-    pub fn point(w: *Writer, p: *[33]u8, comptime _: schema.PointOpts, comptime _: ?[]const u8) WriteErr!void {
+    // the encoder refuses what the decoder would (as the JSON writer does)
+    pub fn point(w: *Writer, p: *[33]u8, comptime opts: schema.PointOpts, comptime _: ?[]const u8) WriteErr!void {
+        const q = common.pointFromSec1(p) catch return error.InvalidValue;
+        if (opts.nonzero and common.isIdentity(q)) return error.InvalidValue;
         w.put(p);
     }
-    pub fn scalar(w: *Writer, s: *[32]u8, comptime _: schema.ScalarOpts, comptime _: ?[]const u8) WriteErr!void {
+    pub fn scalar(w: *Writer, s: *[32]u8, comptime opts: schema.ScalarOpts, comptime _: ?[]const u8) WriteErr!void {
+        const f = protocol.scalar(s) catch return error.InvalidValue;
+        if (opts.nonzero and f.isZero()) return error.InvalidValue;
         w.put(s);
     }
     pub fn bytes32(w: *Writer, b: *[32]u8, comptime _: schema.BytesStyle, comptime _: ?[]const u8) WriteErr!void {

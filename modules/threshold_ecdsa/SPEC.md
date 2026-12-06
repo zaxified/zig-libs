@@ -797,7 +797,9 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
     the derivation path (depth ≤ 255, BIP-32's depth byte) —, then Γ, k̃_i, χ̃_i; at most
     `max_record_len` = 1317 bytes) and consumes the presignature (wiped, `used`; a used one
     is `PresignatureUsed`, a malformed binding `InvalidBinding`, both before anything is
-    written). `dangerousFromBytes(bytes, public, expected, out)` refuses any other length,
+    written; so are an identity or invalid shared key, an invalid or identity Γ and a
+    non-canonical k̃_i/χ̃_i — `InvalidBinding` / `InvalidPresignature` —, whatever a restore
+    would refuse). `dangerousFromBytes(bytes, public, expected, out)` refuses any other length,
     tag, version, field range, point or non-canonical scalar (`InvalidEncoding`), a binding
     that differs from `expected` in any field (`BindingMismatch`), and a record that does not
     belong to `public` (`PublicDataMismatch`: Γ, the signer count, and k̃_i·Γ = Δ̃_i,
@@ -806,21 +808,33 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
     generation (anything that changes when a refresh or reshare replaces the shares;
     `keyEpoch(share)` = SHA-256 over t, n, the shared key, the public shares and the chain
     code): a presignature of old shares must not be combined with partial signatures of new
-    ones. `PresignatureStore` (vtable `put`/`take`) keeps the old contract: `take` removes the
-    record durably BEFORE returning it. `PresignaturePool.put` encodes, files under
-    `presignatureId(public)` (SHA-256 over Γ and the commitments: one id per presigning
-    session, so one store per signer) and wipes the presignature on every return;
+    ones. `PresignatureStore` (vtable `put`/`take`) keeps the old contract and states the
+    caller's duties for a store it writes: `take` atomic (two concurrent takes of one id
+    never both get the record), the record removed durably BEFORE it is returned, and the
+    store never rolled back — there is no tombstone, so restoring a backup or snapshot
+    resurrects records already taken and signed with. `PresignaturePool.put` first checks
+    what a restore would (the record checks above and that the presignature belongs to
+    `public`: `PublicDataMismatch`, two point multiplications), then encodes, files under
+    `presignatureId(public, binding)` (SHA-256 over Γ, the commitments, the key epoch and
+    the signer position i: one id per signer and session, so the signers of one session can
+    share a store) and wipes the presignature on every return;
     `PresignaturePool.take` takes the record out, then restores it through
     `dangerousFromBytes` — a record that fails a check is gone all the same. Not
     authenticated encryption: whoever can write the store can write a coherent record; the
     bytes are secret and belong encrypted at rest. `MemoryPresignatureStore` is the
-    in-process store for tests (not synchronised). Tests (`presig_store_test.zig`): a 2-of-3
+    in-process store (tests, single-process pools): `put`/`take`/`count` under a spin lock
+    (`std.atomic.Value`; `std.Io.Mutex` needs an `Io` and does not spin), so its `take` is
+    atomic; its allocator must then be thread-safe. `keyEpoch` and `presignatureId` hash the
+    list counts as u64, so no input narrows. Tests (`presig_store_test.zig`): a 2-of-3
     presigning under a derivation path from trusted-dealer keys; the round trip consumes the
     presignature, the restored ones sign once (then `PresignatureUsed` for signing and for
     writing out again); each binding field, another signer's record, another session's public
     data, every seventh byte of the secret part, Γ, the header, truncation, a trailing byte,
-    t = 1 and a repeated signer are refused; the pool takes once, wipes on a failed `put`,
-    and a record taken under a wrong binding is gone.
+    t = 1 and a repeated signer are refused, and so are (at encoding) an identity or non-SEC1
+    key, an identity or invalid Γ and non-canonical scalars; the pool refuses a foreign or
+    position-swapped presignature at `put` and wipes it, keeps both signers of one session
+    in one store, takes each once (the restored pair signs), and a record taken under a
+    wrong binding is gone; eight threads taking one id, 64 rounds: exactly one gets it.
   - *Binary codec* (`codec.zig`, `cggmp24.codec`): the layer's own wire format, chosen
     over the crate's serde as primary (owner, 2026-12-06). `version (1) ‖ kind ‖ fields`,
     the fields in the crate's declaration order (one field list, `schema.zig`, drives this
@@ -832,11 +846,19 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
     bools and option flags 0/1; lists a u16 count within `max_parties`. Decoders check the
     length against `maxLen(T)` first and every count against the remaining bytes before
     they allocate, and refuse trailing bytes, another version or kind. They do not verify
-    proofs or check a value against a peer's modulus (the protocol does on receipt). The
-    secret types go only through `encodeSecret` / `decodeSecret` (compile error through
-    `encode`; `decodeSecret` validates — `CoreKeyShare.validate`, `AuxInfo.validate`, the
-    primes' size, oddness and distinctness — and zeroes its output on any error); their
-    public halves have kinds of their own (`KeyInfo`, `PublicAuxInfo`, `.of` views).
+    proofs or check a message value against a peer's modulus (the protocol does on
+    receipt). The public non-message kinds are validated after parsing: `KeyInfo.validate`
+    (2 ≤ t ≤ n ≤ 64, non-identity points, the shares on one polynomial through the key),
+    `PublicAuxInfo.validate` (equal list lengths, N_j and N̂_j in range, s_j, t_j units
+    ≠ ±1; their well-formedness is Πprm/Πmod's), `validatePresignaturePublicData` (2..64
+    commitments, Γ, Δ̃_j, S̃_j non-identity; the count against the signer set and each
+    commitment against its signer's secret are `combine`'s and `dangerousFromBytes`'s).
+    The encoders refuse whatever the decoders would: invalid or (for `NonZero`) identity
+    points, non-canonical scalars, the validations above. The secret types go only through
+    `encodeSecret` / `decodeSecret` (compile error through `encode`; both validate —
+    `CoreKeyShare.validate`, `AuxInfo.validate`, the primes' size, oddness and
+    distinctness — and zero their output on any error); their public halves have kinds of
+    their own (`KeyInfo`, `PublicAuxInfo`, `.of` views).
     `Round2Uni` (σ_ij) is a message but a secret share: private channel, wipe the bytes.
     Maximum lengths (bytes; fixed-size kinds are always exactly this): aux info Round1 34,
     Echo 34, Round2 99 906, Round3 103 271; keygen Round1 34, Echo 34, Round2Broad 2 246
@@ -850,8 +872,11 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
     per-field cases (sign octet 2, −0, the 2^767 bound inclusive, a non-canonical scalar,
     a bad prefix, x ≥ p, the identity in a `NonZero`, bool 2, list counts 0/1/3/65/65535,
     an option flag 2 or a missing option value, unequal aux lists, a key share whose x
-    does not match X_i, equal or even primes, a short N_j); the encoder refuses what the
-    decoder would (`InvalidValue`) and a short buffer (`BufferTooSmall`).
+    does not match X_i, equal or even primes, a short N_j, t ∉ 2..n, swapped key shares,
+    s_0 = 1, an identity Δ̃_0, one commitment); the encoder refuses what the decoder would
+    (`InvalidValue`: off-curve or bad-prefix points, x ≥ p, scalar = q, identity Γ or Δ̃_0,
+    t = 1, a key share whose x does not match, with `out` zeroed) and a short buffer
+    (`BufferTooSmall`).
   - *Crate-serde JSON* (`interop.zig`, `cggmp24.interop`): the crate's own `serde_json`
     shapes, written and read, for a mixed session with Rust parties or moving key
     material between the implementations — every message (`writeMessage`/`readMessage`,
@@ -862,9 +887,12 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
     (`{"radix":16,"value":…}` integers, uncompressed points, `Compact` key-share fields,
     `null` multiexp/crt). Read with serde's leniencies (unknown fields ignored, a missing
     `Option` is `None`, either SEC1 form, leading zeros) and otherwise the binary codec's
-    bounds, so whatever `read` accepts `codec.encode` can encode; radix other than 16,
-    another curve, `vss_setup.I` other than 1..n, duplicate keys and more than
-    `max_json_len` (1 MiB) are refused. Tests (`interop_test.zig`, the crate's transcripts
+    bounds and validations, so whatever `read` accepts `codec.encode` can encode; radix
+    other than 16, `"-0"` (the binary codec refuses −0; the crate's serde, GMP's radix
+    printing, never writes it), another curve, `vss_setup.I` other than 1..n, duplicate keys
+    and more than `max_json_len` (1 MiB) are refused. `parse` copies every string into its
+    arena, which `deinit` frees without wiping: after reading key material, free the tree
+    with `deinitSecret`, which wipes every string first (the input text is the caller's). Tests (`interop_test.zig`, the crate's transcripts
     in `testdata/serde.json` written by `tools/cggmp24/emit_serde_fixture.py` from the
     oracle's serde output): all 18 keygen messages, every presigning and signing message,
     the three key shares and the presignature public data go crate JSON → Zig → binary →
@@ -1116,7 +1144,7 @@ GG20's "one-round" online signing is one round of messages, not one unit of work
 - **Run:** `scripts/modtest threshold_ecdsa` (Debug request; the module is `heavy` in the root `build.zig`, so a Debug request builds it at ReleaseSafe, where the `builtin.mode == .debug` guards on the 2048-bit fixtures do not fire; `-Dstrict-debug` forces genuine Debug and does skip them). The security-critical reject tests of the received-parameter validation are fast and run in every mode.
 - **Test classes by file.** `zkproofs.zig`: honest prove → verify, codec round trips that re-verify, the reject paths (out-of-range `a`/`b`/`β'` driven through the byte-level inner provers, tampered `c_A`/`c_B`, wrong witnesses, wrong public point, every mangled proof field, sub-floor `N`/`Ñ`, non-standard `Γ`), layout KATs for every Fiat-Shamir challenge (`rangeProofChallenge`, `mtaProofChallenge`, `mtaProofWcChallenge`, `pdlProofChallenge`, `Transcript.appendAuxParams`/`appendPaillierPublicKey`), the `Γ`-binding test, the Miller-Rabin table (Carmichael numbers, strong pseudoprimes). `aux_proofs.zig`: struct/codec/transcript determinism, the two crafted-parameter scenarios (a 3-prime `Ñ`, an `h2 ∉ ⟨h1⟩` pair: `validate` accepts, the proofs refuse), a tamper suite, completeness over a trapdoor-retaining tuple, the Πprm direction test, strict codec tests. `fac_proof.zig` / `aux_info.zig`: tss-lib's 2048-bit Paillier primes and aux tuples drive Πfac and Πmod(N) at full size (honest, codec round trip, context and verifier binding, every field tampered); the BitForge shape `N0 = 3·X` passes all three Πfac equations and is refused by the range check alone; a non-Blum two-prime `N` is refused by Πmod; a below-floor `N` by `verifyAnnouncement`; three tss-lib parties announce, cross-verify, prove factors pairwise and assemble shares. `mta.zig`: `α + β ≡ a·b` over random and edge inputs, the end-to-end checked round, a tampered `c_B` refused before decryption, the β'-blind regression. `presign.zig`: honest 2-of-3 (signers out of order) and 3-of-3, over bytes and prehashed messages; a presignature signs once; every deviation by one signer (each injected into its outgoing bytes or, for consistent-liar cases, its state) aborts every honest signer with the expected fault and culprit and secrets wiped; the `equivocate` and `noise` cases; `combine` naming a wrong share and refusing missing, duplicate and foreign ones; `init` refusing bad signer sets; the §4.3 openings (a lie in the last signer's opening, truncated openings, no mask in any opening, the echo round); the presignature codec and pool. `signing.zig`: the driver end to end, every subset, a signing set larger than `t`, bad inputs, the threaded path giving the same signature. `root.zig`: Shamir/Feldman self-consistency, `AuxParams.validate` cases, the BIP-32 vectors. Tests named `mut <id>: …` were written to kill specific mutants of the whole-module mutation run.
 - **Interop and anchors:** `src/tsslib_interop.zig` over `src/tsslib_vectors.zig`, produced by `tools/tsslib` (see its README for the field mapping); see Anchoring.
-- **Fuzz:** the deterministic driver, `TECDSA_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `_ONLY` selects a harness by name, `_MS`, `_SEEDFILE`, `_INPUT` as documented there), never `zig build --fuzz`. The harness bodies live beside their corpora in `root.zig`, `zkproofs.zig`, `aux_proofs.zig`, `ecproofs.zig` and `presign.zig`; the shared plumbing is `src/fuzz_test.zig`. Harness names: `tecdsa-feldman`, `tecdsa-public-keys`, `tecdsa-aux-params`, `tecdsa-key-share`, `tecdsa-element`, `tecdsa-ec-proofs`, `tecdsa-range-proof`, `tecdsa-mta-proof`, `tecdsa-mta-proof-wc`, `tecdsa-mod-proof`, `tecdsa-prm-proof`, `tecdsa-pdl-proof`, `tecdsa-fac-proof`, `tecdsa-presig`, `tecdsa-combine` — every wire decoder of the GG18/GG20 layer; and `tecdsa-cggmp24-<kind>` (`cggmp24/codec_test.zig`, one per binary decoder, the kind with dashes: `aux-round1` … `primes-secret`, 21), whose oracle is also canonicality — whatever decodes re-encodes to the same bytes. Verdict 2026-12-06: `TECDSA_FUZZ=20000 TECDSA_FUZZ_ONLY=tecdsa-cggmp24`, ReleaseSafe test binary, one job, 21 × 20 000 runs clean in 40.3 s; reach measured first (1 000 runs per harness: 21–42 % decode, the rest refused, every harness both).
+- **Fuzz:** the deterministic driver, `TECDSA_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `_ONLY` selects a harness by name, `_MS`, `_SEEDFILE`, `_INPUT` as documented there), never `zig build --fuzz`. The harness bodies live beside their corpora in `root.zig`, `zkproofs.zig`, `aux_proofs.zig`, `ecproofs.zig` and `presign.zig`; the shared plumbing is `src/fuzz_test.zig`. Harness names: `tecdsa-feldman`, `tecdsa-public-keys`, `tecdsa-aux-params`, `tecdsa-key-share`, `tecdsa-element`, `tecdsa-ec-proofs`, `tecdsa-range-proof`, `tecdsa-mta-proof`, `tecdsa-mta-proof-wc`, `tecdsa-mod-proof`, `tecdsa-prm-proof`, `tecdsa-pdl-proof`, `tecdsa-fac-proof`, `tecdsa-presig`, `tecdsa-combine` — every wire decoder of the GG18/GG20 layer; and `tecdsa-cggmp24-<kind>` (`cggmp24/codec_test.zig`, one per binary decoder, the kind with dashes: `aux-round1` … `primes-secret`, 21), whose oracle is also canonicality — whatever decodes re-encodes to the same bytes. Verdict 2026-12-06: `TECDSA_FUZZ=20000 TECDSA_FUZZ_ONLY=tecdsa-cggmp24`, ReleaseSafe test binary, one job, 21 × 20 000 runs clean in 40.3 s; reach measured first (1 000 runs per harness: 21–42 % decode, the rest refused, every harness both). Rerun after the review fixes (encoder checks, `KeyInfo`/`PublicAuxInfo`/public-data validation on decode): 21 × 20 000 clean in 75.7 s, over the 60 s target because decoding now validates (public-aux-info 1.6k runs/s, aux-info-secret 1.5k/s); every harness still decodes and refuses (key-info 20 % decoded, public-aux-info 38 %).
 - **ctgrind:** `src/ctgrind_harness.zig`, targets `share`, `nonce`, `betaprime`, `fac`, `pimod`, `piprm`, `prime`, `auxgen`, `open7`; pinned rows (counts, digests) in `scripts/checks/ctgrind-expected.tsv`. `fac` taints `p`, `q` through `fac_proof.prove`.
 - **Dead-stack residue:** `src/stackprobe_test.zig` (see Threat model).
 - **Mutation:** schemata, one build, in a detached copy, per `scripts/mutation/README.md`; the whole module was covered (one mutant per condition × class, protocol checks first: proof verification, range and floor checks, abort paths, party and index validation, codecs, the Fiat-Shamir layout). Survivors are killing tests, or argued equivalent or unobservable (an input no key generator emits, or a value drawn with probability at most 2^-128), and the card counts those as equivalent.

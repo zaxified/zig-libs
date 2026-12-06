@@ -472,6 +472,100 @@ test "cggmp24 codec: secret kinds are validated after parsing" {
     }
 }
 
+test "cggmp24 codec: the encoders refuse what the decoders refuse; public kinds are validated" {
+    const alloc = testing.allocator;
+    var s = try Samples.build(alloc);
+    defer s.deinit(alloc);
+    // points and scalars: off-curve, bad prefix, x ≥ p, a non-canonical scalar
+    {
+        var m: signing.Round1a = undefined;
+        try codec.decode(signing.Round1a, alloc, s.get(.signing_round1a), &m);
+        var out: [codec.max_signing_round1a]u8 = undefined;
+        m.y[0] = 0x05;
+        try testing.expectError(error.InvalidValue, codec.encode(&m, &out));
+        m.y[0] = 0x02;
+        @memset(m.y[1..], 0xff);
+        try testing.expectError(error.InvalidValue, codec.encode(&m, &out));
+        m.y = @splat(0); // the identity is a valid `Point`
+        _ = try codec.encode(&m, &out);
+        var r4: signing.Round4 = undefined;
+        try codec.decode(signing.Round4, alloc, s.get(.signing_round4), &r4);
+        r4.sigma = params.q_be;
+        var o4: [codec.max_signing_round4]u8 = undefined;
+        try testing.expectError(error.InvalidValue, codec.encode(&r4, &o4));
+    }
+    // the presignature public data: Γ and the commitments non-identity, ≥ 2 commitments
+    {
+        var pd: signing.PresignaturePublicData = undefined;
+        try codec.decode(signing.PresignaturePublicData, alloc, s.get(.presignature_public_data), &pd);
+        defer pd.deinit();
+        var out: [codec.max_presignature_public_data]u8 = undefined;
+        const keep_g = pd.gamma;
+        pd.gamma = @splat(0);
+        try testing.expectError(error.InvalidValue, codec.encode(&pd, &out));
+        pd.gamma = keep_g;
+        const keep_d = pd.commitments[0].tilde_delta;
+        pd.commitments[0].tilde_delta = @splat(0);
+        try testing.expectError(error.InvalidValue, codec.encode(&pd, &out));
+        pd.commitments[0].tilde_delta = keep_d;
+        _ = try codec.encode(&pd, &out);
+        const b = try alloc.dupe(u8, s.get(.presignature_public_data));
+        defer alloc.free(b);
+        @memset(b[37..70], 0); // Δ̃_0
+        try expectRefused(.presignature_public_data, b);
+        @memcpy(b, s.get(.presignature_public_data));
+        std.mem.writeInt(u16, b[35..37], 1, .big);
+        try expectRefused(.presignature_public_data, b[0 .. 37 + 66]);
+    }
+    // the key info: 2 ≤ t ≤ n, the shares on one polynomial through the key
+    {
+        const b = try alloc.dupe(u8, s.get(.key_info));
+        defer alloc.free(b);
+        const n = std.mem.readInt(u16, b[35..37], .big);
+        const t_at = 37 + @as(usize, n) * 33;
+        try testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, b[t_at..][0..2], .big));
+        for ([_]u16{ 0, 1, n + 1 }) |t| {
+            std.mem.writeInt(u16, b[t_at..][0..2], t, .big);
+            try expectRefused(.key_info, b);
+        }
+        std.mem.writeInt(u16, b[t_at..][0..2], n, .big); // t = n: no consistency check left, valid
+        try expectAccepted(.key_info, b);
+        std.mem.writeInt(u16, b[t_at..][0..2], 2, .big);
+        const s0 = b[37..70].*;
+        b[37..70].* = b[70..103].*;
+        b[70..103].* = s0;
+        try expectRefused(.key_info, b);
+        var ki: codec.KeyInfo = undefined;
+        try codec.decode(codec.KeyInfo, alloc, s.get(.key_info), &ki);
+        defer ki.deinit();
+        ki.t = 1;
+        var out: [codec.max_key_info]u8 = undefined;
+        try testing.expectError(error.InvalidValue, codec.encode(&ki, &out));
+    }
+    // the public aux info: s_0 = 1
+    {
+        const b = try alloc.dupe(u8, s.get(.public_aux_info));
+        defer alloc.free(b);
+        const n = std.mem.readInt(u16, b[2..4], .big);
+        const s0 = 4 + @as(usize, n) * 384 + 2 + 384;
+        @memset(b[s0..][0..384], 0);
+        b[s0 + 383] = 1;
+        try expectRefused(.public_aux_info, b);
+    }
+    // a secret value that `decodeSecret` would refuse is not encoded; `out` is zeroed
+    {
+        var share: protocol.CoreKeyShare = undefined;
+        try codec.decodeSecret(protocol.CoreKeyShare, alloc, s.get(.core_key_share_secret), &share);
+        defer share.deinit();
+        share.x = tv.scalarPlusOne(&share.x);
+        const buf = try alloc.alloc(u8, codec.encodedSecretLen(&share));
+        defer alloc.free(buf);
+        @memset(buf, 0xaa);
+        try testing.expectError(error.InvalidValue, codec.encodeSecret(&share, buf));
+        try testing.expect(std.mem.allEqual(u8, buf, 0));
+    }
+}
+
 // ── fuzz ─────────────────────────────────────────────────────────────────────────────
 
 /// The fuzz corpus: every sample framed for `fz.drawInput` (u32 little-endian length

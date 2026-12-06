@@ -209,7 +209,7 @@ test "cggmp24 interop: aux-info messages, AuxInfo and the complete KeyShare roun
     defer aw.deinit();
     try interop.writeSecret(&aw.writer, &interop.KeyShare{ .core = &core, .aux = &aux });
     var parsed = try interop.parse(alloc, aw.written());
-    defer parsed.deinit();
+    defer interop.deinitSecret(&parsed);
     // the crate's field names, null precomputations
     const pp0 = tv.get(parsed.value, &.{ "aux", "pedersen_params" }).array.items[0];
     try testing.expect(pp0.object.get("multiexp").? == .null and pp0.object.get("crt").? == .null);
@@ -341,6 +341,29 @@ test "cggmp24 interop: malformed JSON is refused, serde's leniencies are kept" {
         try y.object.put(a, "curve", .{ .string = "secp256k1" });
         try y.object.put(a, "point", .{ .string = "05" ++ comptime rep("00", 32) });
         try expectReadFails(signing.Round1a, p.value);
+    }
+    // Round1b: "-0" is refused (as the binary codec refuses −0), "0" read
+    {
+        var p = try editable("sign", "Round1b");
+        defer p.deinit();
+        const a = p.arena.allocator();
+        const z1 = body(&p).getPtr("psi0").?.object.getPtr("proof").?.object.getPtr("z1").?;
+        try z1.object.put(a, "value", .{ .string = "-0" });
+        try expectReadFails(signing.Round1b, p.value);
+        try z1.object.put(a, "value", .{ .string = "-000" });
+        try expectReadFails(signing.Round1b, p.value);
+        try z1.object.put(a, "value", .{ .string = "0" });
+        try expectReads(signing.Round1b, p.value);
+    }
+    // the presignature public data: an identity commitment is refused (validated)
+    {
+        var serde = try interop.parse(alloc, ct.serde_json);
+        defer serde.deinit();
+        const pd = tv.get(serde.value, &.{ "presign", "public_data" });
+        const c0 = pd.object.getPtr("commitments").?.array.items[0].object.getPtr("tilde_Delta").?;
+        try c0.object.put(serde.arena.allocator(), "point", .{ .string = "00" });
+        var public: signing.PresignaturePublicData = undefined;
+        try testing.expectError(error.InvalidValue, interop.read(signing.PresignaturePublicData, alloc, pd, &public));
     }
     // Round4: a non-canonical scalar
     {

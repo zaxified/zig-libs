@@ -24,7 +24,10 @@
 //! within `protocol.max_parties`, and `vss_setup.I` must be 1..n (the only share indices
 //! this layer has). So whatever `read` accepts, `codec.encode` can encode. `parse` refuses
 //! more than `max_json_len` bytes before parsing. Reading is not constant time (neither is
-//! `serde_json`): parse secret key material on a machine that owns it.
+//! `serde_json`): parse secret key material on a machine that owns it, and free the
+//! parsed tree with `deinitSecret`, which wipes its strings first.
+//! A negative zero (`"-0"`) is refused, as the binary codec refuses it; the crate's
+//! serde (`fast-paillier`, GMP's `to_string_radix`) never writes one.
 //!
 //! The secret types (`CoreKeyShare` with x, `AuxInfo` with p, q, and the crate's complete
 //! `KeyShare` = `{"core", "aux"}`) go only through `writeSecret` / `readSecret`.
@@ -73,19 +76,42 @@ pub const ReadError = error{
     /// Not JSON, longer than `max_json_len`, or not the crate's shape of the requested
     /// type (a missing field, a wrong type, a value out of range — see the file comment).
     InvalidJson,
-    /// A secret type that parses but fails validation (`readSecret`).
+    /// A value that parses but fails validation: a secret type (`readSecret`), or the
+    /// presignature public data (`read`).
     InvalidValue,
     OutOfMemory,
 };
 
 /// Parses `json` (at most `max_json_len` bytes) into a `std.json.Value` tree owned by the
-/// result (`deinit` it). Duplicate object keys are refused.
+/// result. Duplicate object keys are refused. Every string of the tree is a copy in the
+/// result's arena (std's `Value` parser always copies), which `deinit` frees WITHOUT
+/// wiping: after reading key material (`readSecret`), free it with `deinitSecret`.
 pub fn parse(allocator: Allocator, json: []const u8) ReadError!std.json.Parsed(Value) {
     if (json.len > max_json_len) return error.InvalidJson;
     return std.json.parseFromSlice(Value, allocator, json, .{ .duplicate_field_behavior = .@"error" }) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidJson,
     };
+}
+
+/// Wipes every string of a `parse` result (keys and values: the hex of x, p, q sits in
+/// them), then frees it. Numbers are not wiped (no secret field of the crate's types is a
+/// JSON number). The text passed to `parse` is the caller's to wipe.
+pub fn deinitSecret(parsed: *std.json.Parsed(Value)) void {
+    wipeStrings(&parsed.value);
+    parsed.deinit();
+}
+
+fn wipeStrings(v: *Value) void {
+    switch (v.*) {
+        .string, .number_string => |str| std.crypto.secureZero(u8, @constCast(str)),
+        .array => |*a| for (a.items) |*x| wipeStrings(x),
+        .object => |*o| {
+            for (o.keys()) |k| std.crypto.secureZero(u8, @constCast(k));
+            for (o.values()) |*x| wipeStrings(x);
+        },
+        else => {},
+    }
 }
 
 fn Child(comptime P: type) type {
@@ -168,10 +194,18 @@ pub fn messageVariant(v: Value) ?[]const u8 {
 
 /// Reads the serde JSON of a `T` (a message body or `signing.PresignaturePublicData`) from
 /// `v` into `out`. Slices are allocated with `allocator` (`deinit` the public data; free
-/// `keygen.Round2Broad.f` with `allocator`). On error nothing is left allocated.
+/// `keygen.Round2Broad.f` with `allocator`). The public data is then validated
+/// (`codec.validatePresignaturePublicData`, `error.InvalidValue`). On error nothing is
+/// left allocated.
 pub fn read(comptime T: type, allocator: Allocator, v: Value, out: *T) ReadError!void {
     comptime checkPublic(T);
-    return readBody(T, allocator, v, out);
+    try readBody(T, allocator, v, out);
+    if (T == signing.PresignaturePublicData) {
+        codec.validatePresignaturePublicData(out) catch |e| {
+            out.deinit();
+            return e;
+        };
+    }
 }
 
 /// Reads a protocol message envelope `{"<variant>": <body>}` whose variant must be `T`'s.
@@ -490,6 +524,8 @@ const In = struct {
             m[class.bytes - 1 - k / 2] |= @as(u8, d) << @intCast(4 * (k % 2));
         }
         x.* = Int.fromMagnitudeBE(neg, m) catch return error.Malformed;
+        // "-0": refused, as the binary codec refuses a negative zero
+        if (neg and x.isZero()) return error.Malformed;
         if (!codec.intFits(x, class)) return error.Malformed;
     }
 
@@ -622,3 +658,17 @@ const In = struct {
 
     pub fn ignored(_: *In, comptime _: []const u8) E!void {}
 };
+
+test "cggmp24 interop: deinitSecret wipes every parsed string" {
+    const json = "{\"x\":\"00ab\",\"l\":[\"cd\",{\"y\":\"ef\"}]}";
+    var p = try parse(std.testing.allocator, json);
+    const x = p.value.object.get("x").?.string;
+    const y = p.value.object.get("l").?.array.items[1].object.get("y").?.string;
+    // copies, not slices of the (read-only) input
+    try std.testing.expect(@intFromPtr(x.ptr) < @intFromPtr(json.ptr) or @intFromPtr(x.ptr) >= @intFromPtr(json.ptr) + json.len);
+    wipeStrings(&p.value);
+    try std.testing.expect(std.mem.allEqual(u8, x, 0) and std.mem.allEqual(u8, y, 0));
+    p.deinit();
+    var q = try parse(std.testing.allocator, json);
+    deinitSecret(&q);
+}

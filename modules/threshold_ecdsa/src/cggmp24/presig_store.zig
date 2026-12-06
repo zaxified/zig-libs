@@ -23,6 +23,10 @@
 //!
 //! None of this is authenticated encryption: whoever can write the store can write a
 //! coherent record. The bytes are SECRET (`k̃_i`, `χ̃_i`): keep them encrypted at rest.
+//! Nor is there a tombstone: a taken record leaves no trace, so rolling a durable store
+//! back (a backup or snapshot restore) resurrects records that were already consumed and
+//! signed with. Never restore a presignature store from a backup — that, and an atomic
+//! `take`, are the caller's duties (`PresignatureStore`).
 //!
 //! Record layout (version 1, big-endian integers):
 //!
@@ -74,9 +78,11 @@ pub const Binding = struct {
     /// value; a counter or a hash of the caller's own key-share record is another.
     key_epoch: [32]u8,
 
-    /// Signer count 2..64, `i < t`, distinct signers below 64, path depth ≤ 255 with
-    /// every index < 2^31.
+    /// The shared public key a non-identity point, signer count 2..64, `i < t`, distinct
+    /// signers below 64, path depth ≤ 255 with every index < 2^31.
     pub fn valid(self: *const Binding) bool {
+        const pk = protocol.point(&self.shared_public_key) catch return false;
+        if (common.isIdentity(pk)) return false;
         const t = self.signers.len;
         if (t < 2 or t > protocol.max_parties or self.i >= t) return false;
         for (self.signers, 0..) |s, j| {
@@ -105,8 +111,10 @@ pub fn keyEpoch(share: *const protocol.CoreKeyShare) [32]u8 {
     var u: [2]u8 = undefined;
     std.mem.writeInt(u16, &u, share.t, .big);
     h.update(&u);
-    std.mem.writeInt(u16, &u, @intCast(share.public_shares.len), .big);
-    h.update(&u);
+    // the count as a u64: no narrowing, whatever the (unvalidated) share holds
+    var n: [8]u8 = undefined;
+    std.mem.writeInt(u64, &n, share.public_shares.len, .big);
+    h.update(&n);
     h.update(&share.shared_public_key);
     for (share.public_shares) |*x| h.update(x);
     if (share.chain_code) |*c| {
@@ -116,22 +124,28 @@ pub fn keyEpoch(share: *const protocol.CoreKeyShare) [32]u8 {
     return h.finalResult();
 }
 
-/// The id a store files a presignature under: SHA-256 over a domain label and the
-/// session's public data (Γ and every `(Δ̃_j, S̃_j)`), so every signer of one presigning
-/// session computes the same id.
+/// The id a store files a presignature under.
 pub const PresignatureId = [32]u8;
 
-pub fn presignatureId(public: *const PresignaturePublicData) PresignatureId {
+/// SHA-256 over a domain label, the session's public data (Γ and every `(Δ̃_j, S̃_j)`), the
+/// key epoch and the signer's position `binding.i`: one id per signer and session, so the
+/// signers of one session can share a store without colliding (`error.DuplicateId`).
+pub fn presignatureId(public: *const PresignaturePublicData, binding: *const Binding) PresignatureId {
     var h = Sha256.init(.{});
-    h.update("zig-libs cggmp24 presignature id v1");
+    h.update("zig-libs cggmp24 presignature id v2");
     h.update(&public.gamma);
-    var u: [2]u8 = undefined;
-    std.mem.writeInt(u16, &u, @intCast(public.commitments.len), .big);
-    h.update(&u);
+    // the count as a u64: no narrowing, whatever the (unvalidated) public data holds
+    var n: [8]u8 = undefined;
+    std.mem.writeInt(u64, &n, public.commitments.len, .big);
+    h.update(&n);
     for (public.commitments) |*c| {
         h.update(&c.tilde_delta);
         h.update(&c.tilde_s);
     }
+    h.update(&binding.key_epoch);
+    var u: [2]u8 = undefined;
+    std.mem.writeInt(u16, &u, binding.i, .big);
+    h.update(&u);
     return h.finalResult();
 }
 
@@ -145,6 +159,9 @@ pub const EncodeError = error{
     PresignatureUsed,
     /// `binding.valid()` is false.
     InvalidBinding,
+    /// The presignature itself is not one `dangerousFromBytes` would restore: Γ invalid or
+    /// the identity, `k̃_i` or `χ̃_i` non-canonical.
+    InvalidPresignature,
     /// `out` is shorter than `recordLen(binding)`.
     BufferTooSmall,
 };
@@ -164,7 +181,10 @@ pub const DecodeError = error{
 /// `Presignature::dangerous_to_wire`, serialised: writes the record of `presig` bound to
 /// `binding` into `out` and returns the written part. CONSUMES `presig`: on success it is
 /// wiped and marked used, so the bytes are the only copy (a used one is refused with
-/// `error.PresignatureUsed`). On error nothing is written and `presig` is unchanged. The
+/// `error.PresignatureUsed`). Whatever `dangerousFromBytes` would refuse on its own — an
+/// invalid binding, an invalid or identity Γ, a non-canonical scalar — is refused here,
+/// before anything is written, instead of losing the record at restore time. On error
+/// nothing is written and `presig` is unchanged. The
 /// bytes are SECRET: the caller wipes them (`std.crypto.secureZero`) once stored, and keeps
 /// them encrypted at rest. Restoring the same bytes twice is exactly the reuse this file
 /// exists to prevent: go through `PresignaturePool`.
@@ -177,6 +197,10 @@ pub fn dangerousToBytes(presig: *Presignature, binding: *const Binding, out: []u
 noinline fn toBytesBody(presig: *Presignature, binding: *const Binding, out: []u8) EncodeError![]u8 {
     if (presig.used) return error.PresignatureUsed;
     if (!binding.valid()) return error.InvalidBinding;
+    const g = protocol.point(&presig.gamma) catch return error.InvalidPresignature;
+    if (common.isIdentity(g)) return error.InvalidPresignature;
+    _ = protocol.scalar(&presig.tilde_k) catch return error.InvalidPresignature;
+    _ = protocol.scalar(&presig.tilde_chi) catch return error.InvalidPresignature;
     const len = recordLen(binding);
     if (out.len < len) return error.BufferTooSmall;
     var w: Out = .{ .buf = out[0..len] };
@@ -245,7 +269,8 @@ noinline fn fromBytesBody(bytes: []const u8, public: *const PresignaturePublicDa
 
     const g = protocol.point(&gamma) catch return error.InvalidEncoding;
     if (common.isIdentity(g)) return error.InvalidEncoding;
-    _ = protocol.point(&pk) catch return error.InvalidEncoding;
+    const pk_point = protocol.point(&pk) catch return error.InvalidEncoding;
+    if (common.isIdentity(pk_point)) return error.InvalidEncoding;
     _ = protocol.scalar(&tilde_k) catch return error.InvalidEncoding;
     _ = protocol.scalar(&tilde_chi) catch return error.InvalidEncoding;
 
@@ -258,22 +283,34 @@ noinline fn fromBytesBody(bytes: []const u8, public: *const PresignaturePublicDa
     };
     if (!got.eql(expected)) return error.BindingMismatch;
 
-    if (public.commitments.len != t or !std.mem.eql(u8, &public.gamma, &gamma)) return error.PublicDataMismatch;
+    try belongsTo(&gamma, g, &tilde_k, &tilde_chi, i, t, public);
+    out.* = .{ .gamma = gamma, .tilde_k = tilde_k, .tilde_chi = tilde_chi, .used = false };
+}
+
+/// Γ, the signer count, and `k̃_i·Γ = Δ̃_i`, `χ̃_i·Γ = S̃_i` (two constant-time point
+/// multiplications): the presignature belongs to `public`.
+fn belongsTo(gamma: *const [33]u8, g: common.Secp256k1, tilde_k: *const [32]u8, tilde_chi: *const [32]u8, i: u16, t: usize, public: *const PresignaturePublicData) error{PublicDataMismatch}!void {
+    if (public.commitments.len != t or i >= t or !std.mem.eql(u8, &public.gamma, gamma)) return error.PublicDataMismatch;
     const c = &public.commitments[i];
     const td = protocol.point(&c.tilde_delta) catch return error.PublicDataMismatch;
     const ts = protocol.point(&c.tilde_s) catch return error.PublicDataMismatch;
-    if (!common.pointEql(common.mulSecret(g, &tilde_k), td) or
-        !common.pointEql(common.mulSecret(g, &tilde_chi), ts)) return error.PublicDataMismatch;
-
-    out.* = .{ .gamma = gamma, .tilde_k = tilde_k, .tilde_chi = tilde_chi, .used = false };
+    if (!common.pointEql(common.mulSecret(g, tilde_k), td) or
+        !common.pointEql(common.mulSecret(g, tilde_chi), ts)) return error.PublicDataMismatch;
 }
 
 // ── store and pool ───────────────────────────────────────────────────────────────────
 
 /// Where a `PresignaturePool` keeps records (SECRET bytes: encrypt at rest). The contract
-/// that makes a pool safe across restarts is `take`'s: it hands a record out at most once,
-/// ever — it must remove the record durably (and atomically) BEFORE returning it, so a
-/// crash after `take` loses the presignature instead of letting it be taken again.
+/// that makes a pool safe is `take`'s: it hands a record out at most once, ever. A store
+/// the caller writes must therefore
+///
+/// - make `take` ATOMIC: two concurrent `take`s of one id (threads, processes, hosts) must
+///   not both get the record — one gets it, the other null (a lock, a transaction, a
+///   delete-returning statement);
+/// - remove the record durably BEFORE returning it, so a crash after `take` loses the
+///   presignature instead of letting it be taken again;
+/// - never be rolled back: there is no tombstone, so restoring a backup or snapshot
+///   resurrects records that were already taken and signed with.
 pub const PresignatureStore = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -293,11 +330,14 @@ pub const PresignatureStore = struct {
 pub const PresignaturePool = struct {
     store: PresignatureStore,
 
-    /// Encodes `presig` bound to `binding`, files it under `presignatureId(public)` and
-    /// returns that id. `presig` is wiped and marked used on every return, also on failure:
-    /// a presignature that may have reached the store must not live on in memory. The
-    /// record buffer is wiped before returning. `error.PresignatureUsed`,
-    /// `error.InvalidBinding`, or the store's error.
+    /// Encodes `presig` bound to `binding`, files it under `presignatureId(public, binding)`
+    /// and returns that id. Before anything reaches the store it checks what `take` would:
+    /// `dangerousToBytes`'s checks and that `presig` belongs to `public`
+    /// (`error.PublicDataMismatch`), so a record is never lost only at restore time.
+    /// `presig` is wiped and marked used on every return, also on failure: a presignature
+    /// that may have reached the store must not live on in memory. The record buffer is
+    /// wiped before returning. `error.PresignatureUsed`, `error.InvalidBinding`,
+    /// `error.InvalidPresignature`, `error.PublicDataMismatch`, or the store's error.
     pub fn put(self: PresignaturePool, presig: *Presignature, public: *const PresignaturePublicData, binding: *const Binding) anyerror!PresignatureId {
         const r = putBody(self, presig, public, binding);
         burn.stack(stack_burn);
@@ -308,13 +348,19 @@ pub const PresignaturePool = struct {
         defer presig.wipe();
         var buf: [max_record_len]u8 = undefined;
         defer std.crypto.secureZero(u8, &buf);
-        const id = presignatureId(public);
+        if (presig.used) return error.PresignatureUsed;
+        if (!binding.valid()) return error.InvalidBinding;
+        const g = protocol.point(&presig.gamma) catch return error.InvalidPresignature;
+        _ = protocol.scalar(&presig.tilde_k) catch return error.InvalidPresignature;
+        _ = protocol.scalar(&presig.tilde_chi) catch return error.InvalidPresignature;
+        try belongsTo(&presig.gamma, g, &presig.tilde_k, &presig.tilde_chi, binding.i, binding.signers.len, public);
+        const id = presignatureId(public, binding);
         const bytes = try dangerousToBytes(presig, binding, &buf);
         try self.store.vtable.put(self.store.ptr, id, bytes);
         return id;
     }
 
-    /// Takes the record filed under `presignatureId(public)` out of the store (removed
+    /// Takes the record filed under `presignatureId(public, expected)` out of the store (removed
     /// before it is read) and restores it into `out` through `dangerousFromBytes` with
     /// `expected`. False (and `out` untouched) when there is none: never stored, or taken
     /// before. A record that fails a check is gone from the store all the same (it can
@@ -326,7 +372,7 @@ pub const PresignaturePool = struct {
     }
 
     noinline fn takeBody(self: PresignaturePool, allocator: std.mem.Allocator, public: *const PresignaturePublicData, expected: *const Binding, out: *Presignature) anyerror!bool {
-        const bytes = (try self.store.vtable.take(self.store.ptr, presignatureId(public), allocator)) orelse return false;
+        const bytes = (try self.store.vtable.take(self.store.ptr, presignatureId(public, expected), allocator)) orelse return false;
         defer {
             std.crypto.secureZero(u8, bytes);
             allocator.free(bytes);
@@ -338,12 +384,26 @@ pub const PresignaturePool = struct {
 
 /// An in-memory `PresignatureStore` (one process, nothing survives a restart): for tests
 /// and for a pool that never needs to outlive its process. Wipes what it holds on `deinit`.
-/// Not synchronised: one thread only, or the caller's lock around every `put`/`take` — two
-/// concurrent `take`s of one id could both get the record, and a presignature used twice
-/// reveals the key share.
+/// `put`, `take` and `count` are atomic with respect to each other (a spin lock: the
+/// critical sections are a map operation and a copy), so two threads taking one id get
+/// the record once; `allocator` must then be thread-safe too. `init`/`deinit` are not
+/// synchronised.
 pub const MemoryPresignatureStore = struct {
     allocator: std.mem.Allocator,
     map: std.AutoHashMapUnmanaged(PresignatureId, []u8) = .empty,
+    /// Held while the map is read or changed (`std.Io.Mutex` would need an `Io` and does
+    /// not spin; these sections are short).
+    locked: std.atomic.Value(bool) = .init(false),
+
+    fn lock(self: *MemoryPresignatureStore) void {
+        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlock(self: *MemoryPresignatureStore) void {
+        self.locked.store(false, .release);
+    }
 
     pub fn init(allocator: std.mem.Allocator) MemoryPresignatureStore {
         return .{ .allocator = allocator };
@@ -360,7 +420,9 @@ pub const MemoryPresignatureStore = struct {
     }
 
     /// Records held.
-    pub fn count(self: *const MemoryPresignatureStore) usize {
+    pub fn count(self: *MemoryPresignatureStore) usize {
+        self.lock();
+        defer self.unlock();
         return self.map.count();
     }
 
@@ -370,6 +432,8 @@ pub const MemoryPresignatureStore = struct {
 
     fn putFn(ptr: *anyopaque, id: PresignatureId, bytes: []const u8) anyerror!void {
         const self: *MemoryPresignatureStore = @ptrCast(@alignCast(ptr));
+        self.lock();
+        defer self.unlock();
         if (self.map.contains(id)) return error.DuplicateId;
         const copy = try self.allocator.dupe(u8, bytes);
         errdefer {
@@ -381,6 +445,8 @@ pub const MemoryPresignatureStore = struct {
 
     fn takeFn(ptr: *anyopaque, id: PresignatureId, allocator: std.mem.Allocator) anyerror!?[]u8 {
         const self: *MemoryPresignatureStore = @ptrCast(@alignCast(ptr));
+        self.lock();
+        defer self.unlock();
         const kv = self.map.fetchRemove(id) orelse return null;
         defer {
             std.crypto.secureZero(u8, kv.value);

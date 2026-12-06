@@ -111,7 +111,28 @@ test "cggmp24 presig store: record round trip consumes the presignature; restore
         bad = f.binding(0);
         bad.signers = &.{ 1, 1 };
         try testing.expectError(error.InvalidBinding, ps.dangerousToBytes(&dummy, &bad, &rec[0]));
+        bad = f.binding(0);
+        bad.shared_public_key = @splat(0); // the identity: not a key
+        try testing.expectError(error.InvalidBinding, ps.dangerousToBytes(&dummy, &bad, &rec[0]));
+        bad.shared_public_key[0] = 0x05; // not SEC1
+        try testing.expectError(error.InvalidBinding, ps.dangerousToBytes(&dummy, &bad, &rec[0]));
         try testing.expect(!dummy.used);
+        // a presignature restore would refuse: Γ invalid or the identity, a non-canonical scalar
+        const b0 = f.binding(0);
+        var p = dummy;
+        p.gamma = @splat(0);
+        try testing.expectError(error.InvalidPresignature, ps.dangerousToBytes(&p, &b0, &rec[0]));
+        p = dummy;
+        p.gamma[0] = 0x07;
+        try testing.expectError(error.InvalidPresignature, ps.dangerousToBytes(&p, &b0, &rec[0]));
+        p = dummy;
+        @memset(&p.tilde_k, 0xff);
+        try testing.expectError(error.InvalidPresignature, ps.dangerousToBytes(&p, &b0, &rec[0]));
+        p = dummy;
+        @memset(&p.tilde_chi, 0xff);
+        try testing.expectError(error.InvalidPresignature, ps.dangerousToBytes(&p, &b0, &rec[0]));
+        try testing.expect(!p.used);
+        p.wipe();
     }
 
     // wrong binding: each field
@@ -209,34 +230,93 @@ test "cggmp24 presig store: the pool takes a presignature once; put wipes it; a 
 
     const b0 = f.binding(0);
     const b1 = f.binding(1);
+    // a presignature of another session is refused before it reaches the store, and wiped
+    var foreign = f.other_presigs[0];
+    try testing.expectError(error.PublicDataMismatch, pool.put(&foreign, &f.public, &b0));
+    try expectWiped(&foreign);
+    // signer 1's presignature under signer 0's position: refused the same way
+    var swapped = f.other_presigs[1];
+    try testing.expectError(error.PublicDataMismatch, pool.put(&swapped, &f.other_public, &b0));
+    try testing.expectEqual(@as(usize, 0), mem.count());
+
     const id = try pool.put(&f.presigs[0], &f.public, &b0);
-    try testing.expectEqualSlices(u8, &ps.presignatureId(&f.public), &id);
+    try testing.expectEqualSlices(u8, &ps.presignatureId(&f.public, &b0), &id);
     try expectWiped(&f.presigs[0]);
     try testing.expectEqual(@as(usize, 1), mem.count());
     // put of a used presignature fails and stores nothing
     try testing.expectError(error.PresignatureUsed, pool.put(&f.presigs[0], &f.public, &b0));
-    // the same id twice (signer 1's presignature of the same session) is the store's refusal
-    var copy1 = f.presigs[1];
-    try testing.expectError(error.DuplicateId, pool.put(&copy1, &f.public, &b1));
-    try expectWiped(&copy1); // wiped on failure too
+    // both signers of one session share the store: signer 1 has an id of its own
+    const id1 = try pool.put(&f.presigs[1], &f.public, &b1);
+    try testing.expect(!std.mem.eql(u8, &id, &id1));
+    try testing.expectEqual(@as(usize, 2), mem.count());
+    // the same id twice is the store's refusal
+    const st = mem.store();
+    try testing.expectError(error.DuplicateId, st.vtable.put(st.ptr, id, "x"));
 
     // nothing under another session's id
-    var out: signing.Presignature = undefined;
-    try testing.expect(!try pool.take(alloc, &f.other_public, &b0, &out));
-    try testing.expectEqual(@as(usize, 1), mem.count());
-    // taken once
-    try testing.expect(try pool.take(alloc, &f.public, &b0, &out));
-    try testing.expect(!out.used);
+    var out: [2]signing.Presignature = undefined;
+    try testing.expect(!try pool.take(alloc, &f.other_public, &b0, &out[0]));
+    try testing.expectEqual(@as(usize, 2), mem.count());
+    // taken once each; the restored pair signs
+    try testing.expect(try pool.take(alloc, &f.public, &b0, &out[0]));
+    try testing.expect(try pool.take(alloc, &f.public, &b1, &out[1]));
+    try testing.expect(!out[0].used and !out[1].used);
     try testing.expectEqual(@as(usize, 0), mem.count());
-    try testing.expect(!try pool.take(alloc, &f.public, &b0, &out));
-    out.wipe();
+    var again: signing.Presignature = undefined;
+    try testing.expect(!try pool.take(alloc, &f.public, &b0, &again));
+    const data = signing.DataToSign.digest("zig-libs cggmp24 presig store: pool");
+    const child = try f.shares[0].deriveChildPublicKey(&path);
+    const sig = try sim.signWithPresignatures(&out, &f.public, data, null);
+    try testing.expect(signing.verify(&child.public_key, .{ .data = data }, &sig));
 
-    // a record taken under a wrong binding is refused and gone
+    // a record taken under a wrong binding (same position and epoch, another path) is
+    // refused and gone
     var other0 = f.other_presigs[0];
     _ = try pool.put(&other0, &f.other_public, &b0);
-    try testing.expectError(error.BindingMismatch, pool.take(alloc, &f.other_public, &b1, &out));
-    try testing.expect(!try pool.take(alloc, &f.other_public, &b0, &out));
+    var wrong = b0;
+    wrong.derivation_path = &.{3};
+    try testing.expectError(error.BindingMismatch, pool.take(alloc, &f.other_public, &wrong, &again));
+    try testing.expect(!try pool.take(alloc, &f.other_public, &b0, &again));
     try testing.expectEqual(@as(usize, 0), mem.count());
+}
+
+fn taker(st: ps.PresignatureStore, id: ps.PresignatureId, wins: *std.atomic.Value(usize), go: *std.atomic.Value(bool)) void {
+    while (!go.load(.acquire)) std.atomic.spinLoopHint();
+    const got = st.vtable.take(st.ptr, id, std.heap.page_allocator) catch return;
+    if (got) |b| {
+        std.heap.page_allocator.free(b);
+        _ = wins.fetchAdd(1, .acq_rel);
+    }
+}
+
+test "cggmp24 presig store: concurrent takes of one id hand the record out exactly once" {
+    // page_allocator: the store's allocator must be thread-safe
+    var mem = ps.MemoryPresignatureStore.init(std.heap.page_allocator);
+    defer mem.deinit();
+    const st = mem.store();
+    const n_threads = 8;
+    for (0..64) |round| {
+        const id: ps.PresignatureId = @splat(@intCast(round));
+        try st.vtable.put(st.ptr, id, "record");
+        var wins: std.atomic.Value(usize) = .init(0);
+        var go: std.atomic.Value(bool) = .init(false);
+        var threads: [n_threads]std.Thread = undefined;
+        var spawned: usize = 0;
+        // a failed spawn must not leave the spawned ones spinning
+        defer {
+            go.store(true, .release);
+            for (threads[0..spawned]) |t| t.join();
+        }
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, taker, .{ st, id, &wins, &go });
+            spawned += 1;
+        }
+        go.store(true, .release);
+        for (threads[0..spawned]) |t| t.join();
+        spawned = 0;
+        try testing.expectEqual(@as(usize, 1), wins.load(.acquire));
+        try testing.expectEqual(@as(usize, 0), mem.count());
+    }
 }
 
 test "cggmp24 presig store: record sizes" {

@@ -106,7 +106,7 @@ pub fn lagrangeAt(at: Fq, j: usize, xs: []const Fq) ?Fq {
 }
 
 /// `Σ_j λ_j(at)·ys[j]` over the share points `xs`. Public values.
-fn interpolate(ys: []const Secp256k1, xs: []const Fq, at: Fq) ?Secp256k1 {
+pub fn interpolate(ys: []const Secp256k1, xs: []const Fq, at: Fq) ?Secp256k1 {
     var acc = Secp256k1.identityElement;
     for (ys, 0..) |y, j| {
         const l = lagrangeAt(at, j, xs) orelse return null;
