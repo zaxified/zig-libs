@@ -47,18 +47,22 @@ fn path(alloc: std.mem.Allocator, v: Value) ![]u32 {
     return out;
 }
 
-/// Every party's view of a crate keygen transcript in the given shape (the P3 keygen test
-/// with `KeygenOptions`).
-fn keygenView(kg: Value, mode: keygen.HdWallet) !void {
+/// Most parties `keygenView` handles (A5 shapes: n ≤ 6).
+pub const max_view_parties = 8;
+
+/// Every party's view of a crate keygen transcript, any n ≤ `max_view_parties`, with the
+/// given `KeygenOptions.hd_wallet` (the P3 keygen test with options; A5 shapes use `.off`).
+pub fn keygenView(kg: Value, mode: keygen.HdWallet) !void {
     const sid = tv.str(kg, &.{"sid"});
     const n: u16 = @intCast(pt.idx(kg, "n"));
     const t: u16 = @intCast(pt.idx(kg, "t"));
-    try testing.expectEqual(@as(u16, 3), n);
-    var f_store: [3][4][33]u8 = undefined;
-    var r1: [3]keygen.Round1 = undefined;
-    var ech: [3]keygen.Echo = undefined;
-    var r2: [3]keygen.Round2Broad = undefined;
-    var r3: [3]keygen.Round3 = undefined;
+    const m = max_view_parties;
+    if (n > m) return error.TestUnexpectedResult;
+    var f_store: [m][m][33]u8 = undefined;
+    var r1: [m]keygen.Round1 = undefined;
+    var ech: [m]keygen.Echo = undefined;
+    var r2: [m]keygen.Round2Broad = undefined;
+    var r3: [m]keygen.Round3 = undefined;
     for (0..n) |j| {
         r1[j] = .{ .commitment = pt.hex32(tv.get(kg, &.{"round1"}).array.items[j].string) };
         ech[j] = .{ .hash = pt.hex32(tv.get(kg, &.{"echo"}).array.items[j].string) };
@@ -70,11 +74,16 @@ fn keygenView(kg: Value, mode: keygen.HdWallet) !void {
         // the hash commitment over the decommitment with the `chain_code` field, byte-exact;
         // the feature-off encoding differs
         try testing.expectEqualSlices(u8, &r1[j].commitment, &keygen.hashCommitmentHd(sid, @intCast(j), &r2[j], mode));
-        try testing.expect(!std.mem.eql(u8, &r1[j].commitment, &keygen.hashCommitment(sid, @intCast(j), &r2[j])));
-        try testing.expectEqualSlices(u8, &ech[j].hash, &keygen.echoHash(sid, &r1));
+        if (mode != .off) try testing.expect(!std.mem.eql(u8, &r1[j].commitment, &keygen.hashCommitment(sid, @intCast(j), &r2[j])));
+        try testing.expectEqualSlices(u8, &ech[j].hash, &keygen.echoHash(sid, r1[0..n]));
     }
-    var sigma: [3][3][32]u8 = undefined;
-    for (tv.get(kg, &.{"uni"}).array.items) |u| sigma[pt.idx(u, "from")][pt.idx(u, "to")] = pt.hex32(tv.str(u, &.{"sigma"}));
+    var sigma: [m][m][32]u8 = undefined;
+    var n_uni: usize = 0;
+    for (tv.get(kg, &.{"uni"}).array.items) |u| {
+        sigma[pt.idx(u, "from")][pt.idx(u, "to")] = pt.hex32(tv.str(u, &.{"sigma"}));
+        n_uni += 1;
+    }
+    try testing.expectEqual(@as(usize, n) * (n - 1), n_uni);
 
     var prng = std.Random.DefaultPrng.init(0x6864);
     for (0..n) |ii| {
@@ -97,19 +106,21 @@ fn keygenView(kg: Value, mode: keygen.HdWallet) !void {
         party.commitments[ii] = r1[ii];
         party.sigmas[ii] = own.toBytes(.big);
 
-        const e = try party.echo(&r1);
+        const e = try party.echo(r1[0..n]);
         try testing.expectEqualSlices(u8, &ech[ii].hash, &e.hash);
-        var uni_out: [3]keygen.Round2Uni = undefined;
-        _ = try party.round2(&ech, &uni_out);
-        var unis: [3]keygen.Round2Uni = undefined;
+        var uni_out: [m]keygen.Round2Uni = undefined;
+        _ = try party.round2(ech[0..n], uni_out[0..n]);
+        var unis: [m]keygen.Round2Uni = undefined;
         for (0..n) |j| unis[j] = .{ .sigma = sigma[j][ii] };
         var mine: keygen.Round3 = undefined;
-        try party.round3(&r2, &unis, &mine);
+        try party.round3(r2[0..n], unis[0..n], &mine);
         try testing.expectEqualSlices(u8, &pt.hex32(tv.str(kg, &.{"rid"})), &party.rid);
         var share: protocol.CoreKeyShare = undefined;
-        try party.finish(&r3, &share);
+        try party.finish(r3[0..n], &share);
         defer share.deinit();
         try testing.expectEqualSlices(u8, &x_want, &share.x);
+        try testing.expectEqual(i, share.i);
+        try testing.expectEqual(@as(usize, pt.idx(want, "min_signers")), share.t);
         try testing.expectEqualSlices(u8, &pt.hex33(tv.str(want, &.{"shared_public_key"})), &share.shared_public_key);
         for (tv.get(want, &.{"public_shares"}).array.items, share.public_shares) |w, got| {
             try testing.expectEqualSlices(u8, &pt.hex33(w.string), &got);

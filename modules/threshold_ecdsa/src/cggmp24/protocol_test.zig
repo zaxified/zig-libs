@@ -223,7 +223,7 @@ test "cggmp24 keygen: tampered σ, decommitment, Schnorr proof and echo are blam
 
 // ── aux info ─────────────────────────────────────────────────────────────────────────
 
-fn auxRound2(v: Value, out: *aux_info.Round2) void {
+pub fn auxRound2(v: Value, out: *aux_info.Round2) void {
     out.n = int(v, &.{"N"});
     out.hat_n = int(v, &.{"hat_N"});
     out.s = int(v, &.{"s"});
@@ -255,7 +255,7 @@ pub fn facProof(v: Value) pi_fac.Proof {
     };
 }
 
-fn auxRound3(v: Value, out: *aux_info.Round3) void {
+pub fn auxRound3(v: Value, out: *aux_info.Round3) void {
     const m = tv.get(v, &.{"mod_proof"});
     out.mod_proof.commitment = .{ .w = int(m, &.{"w"}) };
     for (tv.get(m, &.{"points"}).array.items, &out.mod_proof.points) |x, *pt| {
@@ -265,8 +265,13 @@ fn auxRound3(v: Value, out: *aux_info.Round3) void {
 }
 
 /// A Zig aux-info party in the crate party's state after round 1, built from the view.
-fn auxParty(alloc: std.mem.Allocator, view: Value, root: Value) !aux_info.Party {
-    const i: u16 = @intCast(idx(view, "party"));
+pub fn auxParty(alloc: std.mem.Allocator, view: Value, root: Value) !aux_info.Party {
+    return auxPartyAt(alloc, view, root, @intCast(idx(view, "party")));
+}
+
+/// `auxParty` for party `i` of any record with `sid`, `n`, `round1` and `round2` (a view,
+/// or an A5 shape's aux summary); primes from `root.primes[i]`.
+pub fn auxPartyAt(alloc: std.mem.Allocator, view: Value, root: Value, i: u16) !aux_info.Party {
     const n: u16 = @intCast(idx(view, "n"));
     const own = try alloc.create(aux_info.Round2);
     errdefer alloc.destroy(own);
@@ -434,16 +439,24 @@ pub fn keyShare(alloc: std.mem.Allocator, root: Value, s: usize, out: *protocol.
 }
 
 pub fn auxInfo(alloc: std.mem.Allocator, root: Value, s: usize, out: *protocol.AuxInfo) !void {
-    const a = tv.get(root, &.{"aux"});
-    const ns = tv.get(a, &.{"N"}).array.items;
+    return auxInfoIn(alloc, tv.get(root, &.{"aux"}), root, s, out);
+}
+
+/// Party `s`'s `AuxInfo` from `aux` — either `{N: [..], pedersen: [..]}` (`protocols.json`)
+/// or a shape's aux summary `{round2: [{N, hat_N, s, t, ..}]}` (`shapes.json`) — with the
+/// primes of `primes_root.primes[s]`.
+pub fn auxInfoIn(alloc: std.mem.Allocator, a: Value, primes_root: Value, s: usize, out: *protocol.AuxInfo) !void {
+    const from_round2 = a.object.get("round2");
+    const ns = if (from_round2) |r| r.array.items else tv.get(a, &.{"N"}).array.items;
     const n_list = try alloc.alloc(Int, ns.len);
     errdefer alloc.free(n_list);
-    for (ns, n_list) |x, *d| d.* = b64(x.string);
+    for (ns, n_list) |x, *d| d.* = if (from_round2 != null) int(x, &.{"N"}) else b64(x.string);
     const ped = try alloc.alloc(protocol.PedersenParams, ns.len);
-    for (tv.get(a, &.{"pedersen"}).array.items, ped) |x, *d| {
+    const ps = if (from_round2) |r| r.array.items else tv.get(a, &.{"pedersen"}).array.items;
+    for (ps, ped) |x, *d| {
         d.* = .{ .hat_n = int(x, &.{"hat_N"}), .s = int(x, &.{"s"}), .t = int(x, &.{"t"}) };
     }
-    const pr = primes(root, s);
+    const pr = primes(primes_root, s);
     out.* = .{ .allocator = alloc, .p = pr.p, .q = pr.q, .n = n_list, .pedersen = ped };
 }
 
@@ -519,7 +532,7 @@ pub fn decryptScalar(dec: *const protocol.PaillierSecret, c: *const Int) ![32]u8
     return common.intToScalar(&m);
 }
 
-/// One signer's view of a crate presign/sign transcript (2 signers).
+/// One signer's view of a crate presign/sign transcript.
 fn signingView(label: []const u8, me: u16) !void {
     var d = try Data.load(testing.allocator);
     defer d.deinit();
@@ -530,53 +543,84 @@ fn signingView(label: []const u8, me: u16) !void {
 /// the aux info from `aux_root` (`protocols.json`); `options` are the signers' options
 /// (a derivation path: the signature verifies under `tr.derivation.child_public_key`).
 pub fn signingViewIn(key_root: Value, aux_root: Value, tr: Value, me: u16, options: signing.SignOptions) !void {
+    const mode: ViewMode = if (tr.object.get("round4") != null) .full else .presign;
+    return signingViewAt(key_root, tv.get(aux_root, &.{"aux"}), aux_root, tr, me, options, mode);
+}
+
+/// Most signers a view handles (A5 shapes: t ≤ 4).
+pub const max_view_signers = 8;
+
+/// `.presign`: presignature + `issuePartialSignature` + `combine` against the transcript's
+/// public data and partial signatures; `.full`: round 4 + `finishSign` against `round4`.
+/// A5 shape records carry both (one transcript: the oracle asserted that full signing's
+/// rounds 1–3 equal presigning's and Round4 = the issued partials).
+pub const ViewMode = enum { presign, full };
+
+/// Signer position `me`'s view of `tr` (any t ≤ `max_view_signers`): key shares from
+/// `key_root.keygen.outputs`, aux info from `aux` (see `auxInfoIn`) with the primes of
+/// `primes_root`. `tr` needs the messages *to* `me` and, from `me`, Round2's Gamma/F/hat_F.
+pub fn signingViewAt(key_root: Value, aux: Value, primes_root: Value, tr: Value, me: u16, options: signing.SignOptions, mode: ViewMode) !void {
     const alloc = testing.allocator;
     const sid = tv.str(tr, &.{"sid"});
-    const t = 2;
-    var signers: [t]u16 = undefined;
-    for (tv.get(tr, &.{"signers"}).array.items, &signers) |s, *o| o.* = @intCast(s.integer);
+    const signers_v = tv.get(tr, &.{"signers"}).array.items;
+    const t = signers_v.len;
+    if (t > max_view_signers or me >= t) return error.TestUnexpectedResult;
+    var signers_buf: [max_view_signers]u16 = undefined;
+    for (signers_v, signers_buf[0..t]) |s, *o| o.* = @intCast(s.integer);
+    const signers = signers_buf[0..t];
     const msg = hex32(tv.str(tr, &.{"data_to_sign"}));
     // the crate's DataToSign::digest of the message, byte for byte
     const data = signing.DataToSign.digest(fixture_message);
     try testing.expectEqualSlices(u8, &msg, &data.scalar);
-    const full = tr.object.get("round4") != null;
+    const full = mode == .full;
 
-    var r1a: [t]signing.Round1a = undefined;
-    var r1a_p: [t]*const signing.Round1a = undefined;
-    var ech: [t]signing.Echo = undefined;
+    var r1a: [max_view_signers]signing.Round1a = undefined;
+    var r1a_p: [max_view_signers]*const signing.Round1a = undefined;
+    var ech: [max_view_signers]signing.Echo = undefined;
     for (0..t) |j| {
         r1a[j] = round1a(tv.get(tr, &.{"round1a"}).array.items[j]);
         r1a_p[j] = &r1a[j];
         ech[j] = .{ .hash = hex32(tv.get(tr, &.{"echo"}).array.items[j].string) };
     }
-    for (0..t) |j| try testing.expectEqualSlices(u8, &ech[j].hash, &signing.echoHash(sid, &r1a_p));
+    for (0..t) |j| try testing.expectEqualSlices(u8, &ech[j].hash, &signing.echoHash(sid, r1a_p[0..t]));
 
     const r1b = try alloc.alloc(signing.Round1b, t);
     defer alloc.free(r1b);
-    var r1b_p: [t]*const signing.Round1b = undefined;
+    var r1b_p: [max_view_signers]*const signing.Round1b = undefined;
+    var got_r1b: usize = 0;
     for (tv.get(tr, &.{"round1b"}).array.items) |m| {
         if (idx(m, "to") != me) continue;
         const j = idx(m, "from");
         r1b[j] = .{ .psi0 = encElgProof(tv.get(m, &.{"psi0"})), .psi1 = encElgProof(tv.get(m, &.{"psi1"})) };
+        got_r1b += 1;
     }
+    try testing.expectEqual(t - 1, got_r1b);
     const r2 = try alloc.alloc(signing.Round2, t);
     defer alloc.free(r2);
-    var r2_p: [t]*const signing.Round2 = undefined;
-    var own_f: [t]Int = undefined; // F_ji, F̂_ji this signer sent
-    var own_hat_f: [t]Int = undefined;
+    var r2_p: [max_view_signers]*const signing.Round2 = undefined;
+    var own_f: [max_view_signers]Int = undefined; // F_ji, F̂_ji this signer sent
+    var own_hat_f: [max_view_signers]Int = undefined;
     var own_gamma: [33]u8 = undefined;
+    var got_r2: usize = 0;
+    var sent_r2: usize = 0;
     for (tv.get(tr, &.{"round2"}).array.items) |m| {
         const j = idx(m, "from");
         const to = idx(m, "to");
-        if (to == me) round2Msg(m, &r2[j]);
+        if (to == me) {
+            round2Msg(m, &r2[j]);
+            got_r2 += 1;
+        }
         if (j == me) {
             own_f[to] = int(m, &.{"F"});
             own_hat_f[to] = int(m, &.{"hat_F"});
             own_gamma = hex33(tv.str(m, &.{"Gamma"}));
+            sent_r2 += 1;
         }
     }
-    var r3: [t]signing.Round3 = undefined;
-    var r3_p: [t]*const signing.Round3 = undefined;
+    try testing.expectEqual(t - 1, got_r2);
+    try testing.expectEqual(t - 1, sent_r2);
+    var r3: [max_view_signers]signing.Round3 = undefined;
+    var r3_p: [max_view_signers]*const signing.Round3 = undefined;
     for (0..t) |j| {
         r1b_p[j] = &r1b[j];
         r2_p[j] = &r2[j];
@@ -587,17 +631,18 @@ pub fn signingViewIn(key_root: Value, aux_root: Value, tr: Value, me: u16, optio
     var key: protocol.CoreKeyShare = undefined;
     try keyShare(alloc, key_root, signers[me], &key);
     defer key.deinit();
-    var aux: protocol.AuxInfo = undefined;
-    try auxInfo(alloc, aux_root, signers[me], &aux);
-    defer aux.deinit();
+    var aux_info_me: protocol.AuxInfo = undefined;
+    try auxInfoIn(alloc, aux, primes_root, signers[me], &aux_info_me);
+    defer aux_info_me.deinit();
 
     var prng = std.Random.DefaultPrng.init(0x7369 + me);
     var signer: signing.Signer = undefined;
     var my1a: signing.Round1a = undefined;
     const my1b = try alloc.alloc(signing.Round1b, t);
     defer alloc.free(my1b);
-    var my1b_p: [t]*signing.Round1b = .{ &my1b[0], &my1b[1] };
-    try signing.Signer.initWith(alloc, me, &signers, &key, &aux, sid, if (full) signing.AnyDataToSign{ .data = data } else null, options, prng.random(), &signer, &my1a, &my1b_p);
+    var my1b_p: [max_view_signers]*signing.Round1b = undefined;
+    for (0..t) |j| my1b_p[j] = &my1b[j];
+    try signing.Signer.initWith(alloc, me, signers, &key, &aux_info_me, sid, if (full) signing.AnyDataToSign{ .data = data } else null, options, prng.random(), &signer, &my1a, my1b_p[0..t]);
     defer signer.deinit();
     // the crate signer's state after round 1: its own round-1a message, k_i and γ_i
     // recovered by decrypting its own K_i, G_i
@@ -605,12 +650,13 @@ pub fn signingViewIn(key_root: Value, aux_root: Value, tr: Value, me: u16, optio
     signer.k = try decryptScalar(&signer.dec, &r1a[me].k);
     signer.gamma = try decryptScalar(&signer.dec, &r1a[me].g);
 
-    const e = try signer.echo(&r1a_p);
+    const e = try signer.echo(r1a_p[0..t]);
     try testing.expectEqualSlices(u8, &ech[me].hash, &e.hash);
     const my2 = try alloc.alloc(signing.Round2, t);
     defer alloc.free(my2);
-    var my2_p: [t]*signing.Round2 = .{ &my2[0], &my2[1] };
-    try signer.round2(&r1b_p, &ech, prng.random(), &my2_p);
+    var my2_p: [max_view_signers]*signing.Round2 = undefined;
+    for (0..t) |j| my2_p[j] = &my2[j];
+    try signer.round2(r1b_p[0..t], ech[0..t], prng.random(), my2_p[0..t]);
     try testing.expectEqualSlices(u8, &own_gamma, &signer.gamma_i);
     // the crate signer's β, β̂: −Dec(F_ji), −Dec(F̂_ji) of what it sent
     var beta_sum = protocol.Fq.zero;
@@ -625,7 +671,7 @@ pub fn signingViewIn(key_root: Value, aux_root: Value, tr: Value, me: u16, optio
 
     const my3 = try alloc.create(signing.Round3);
     defer alloc.destroy(my3);
-    try signer.round3(&r2_p, prng.random(), my3);
+    try signer.round3(r2_p[0..t], prng.random(), my3);
     // δ_i, S_i, Δ_i: the deterministic part of the crate signer's round-3 message
     try testing.expectEqualSlices(u8, &r3[me].delta, &my3.delta);
     try testing.expectEqualSlices(u8, &r3[me].s, &my3.s);
@@ -635,11 +681,11 @@ pub fn signingViewIn(key_root: Value, aux_root: Value, tr: Value, me: u16, optio
     var public: signing.PresignaturePublicData = undefined;
     if (full) {
         // full signing hands out no presignature copy (review F1)
-        try testing.expectError(error.InvalidInput, signer.presign(&r3_p, &presig, &public));
-        try signer.presign(&r3_p, null, &public);
+        try testing.expectError(error.InvalidInput, signer.presign(r3_p[0..t], &presig, &public));
+        try signer.presign(r3_p[0..t], null, &public);
     } else {
-        try testing.expectError(error.InvalidInput, signer.presign(&r3_p, null, &public));
-        try signer.presign(&r3_p, &presig, &public);
+        try testing.expectError(error.InvalidInput, signer.presign(r3_p[0..t], null, &public));
+        try signer.presign(r3_p[0..t], &presig, &public);
         // the signer keeps no copy
         try testing.expect(signer.presig.used and std.mem.allEqual(u8, &signer.presig.tilde_k, 0));
     }
@@ -649,9 +695,12 @@ pub fn signingViewIn(key_root: Value, aux_root: Value, tr: Value, me: u16, optio
         .r = hex32(tv.str(tr, &.{ "signature", "r" })),
         .s = hex32(tv.str(tr, &.{ "signature", "s" })),
     };
-    if (tr.object.get("public_data")) |pd| {
+    if (!full) {
+        const pd = tv.get(tr, &.{"public_data"});
         try testing.expectEqualSlices(u8, &hex33(tv.str(pd, &.{"Gamma"})), &public.gamma);
-        for (tv.get(pd, &.{"commitments"}).array.items, public.commitments) |w, got| {
+        const want_commitments = tv.get(pd, &.{"commitments"}).array.items;
+        try testing.expectEqual(t, want_commitments.len);
+        for (want_commitments, public.commitments) |w, got| {
             try testing.expectEqualSlices(u8, &hex33(tv.str(w, &.{"tilde_Delta"})), &got.tilde_delta);
             try testing.expectEqualSlices(u8, &hex33(tv.str(w, &.{"tilde_S"})), &got.tilde_s);
         }
@@ -662,30 +711,32 @@ pub fn signingViewIn(key_root: Value, aux_root: Value, tr: Value, me: u16, optio
         try testing.expect(presig.used and std.mem.allEqual(u8, &presig.tilde_k, 0) and std.mem.allEqual(u8, &presig.tilde_chi, 0));
         var again: [32]u8 = undefined;
         try testing.expectError(error.PresignatureUsed, signing.issuePartialSignature(&presig, data, &again));
-        var partials: [t][32]u8 = undefined;
-        for (tv.get(tr, &.{"partial_signatures"}).array.items, &partials) |p, *o| o.* = hex32(p.string);
+        var partials: [max_view_signers][32]u8 = undefined;
+        for (tv.get(tr, &.{"partial_signatures"}).array.items, partials[0..t]) |p, *o| o.* = hex32(p.string);
         try testing.expectEqualSlices(u8, &partials[me], &sigma);
         var blame: protocol.Blame = undefined;
-        const sig = signing.combine(&partials, &public, data, &blame) orelse return error.TestUnexpectedResult;
+        const sig = signing.combine(partials[0..t], &public, data, &blame) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(protocol.Blame, 0), blame);
         try testing.expectEqualSlices(u8, &sig_want.r, &sig.r);
         try testing.expectEqualSlices(u8, &sig_want.s, &sig.s);
-        partials[1 - me] = tv.scalarPlusOne(&partials[1 - me]);
-        try testing.expect(signing.combine(&partials, &public, data, &blame) == null);
-        try testing.expectEqual(protocol.bit(1 - me), blame);
+        // a wrong partial signature of the next position is blamed on that position
+        const other = (me + 1) % t;
+        partials[other] = tv.scalarPlusOne(&partials[other]);
+        try testing.expect(signing.combine(partials[0..t], &public, data, &blame) == null);
+        try testing.expectEqual(protocol.bit(@intCast(other)), blame);
         // a non-canonical message (only a hand-written DataToSign can be one) is refused (review F3)
-        try testing.expect(signing.combine(&partials, &public, .{ .scalar = params.q_be }, null) == null);
+        try testing.expect(signing.combine(partials[0..t], &public, .{ .scalar = params.q_be }, null) == null);
     }
     if (full) {
-        var r4: [t]signing.Round4 = undefined;
-        for (tv.get(tr, &.{"round4"}).array.items, &r4) |p, *o| o.* = .{ .sigma = hex32(p.string) };
+        var r4: [max_view_signers]signing.Round4 = undefined;
+        for (tv.get(tr, &.{"round4"}).array.items, r4[0..t]) |p, *o| o.* = .{ .sigma = hex32(p.string) };
         var mine: signing.Round4 = undefined;
         try signer.round4(&mine);
         try testing.expectEqualSlices(u8, &r4[me].sigma, &mine.sigma);
         // round 4 consumed the signer's presignature (review F1)
         try testing.expect(signer.presig.used and std.mem.allEqual(u8, &signer.presig.tilde_k, 0));
         try testing.expectError(error.WrongStage, signer.round4(&mine));
-        const sig = try signer.finishSign(&r4, &public);
+        const sig = try signer.finishSign(r4[0..t], &public);
         try testing.expectEqualSlices(u8, &sig_want.r, &sig.r);
         try testing.expectEqualSlices(u8, &sig_want.s, &sig.s);
     }

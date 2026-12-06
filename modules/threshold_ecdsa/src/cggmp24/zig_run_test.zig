@@ -262,9 +262,12 @@ fn commitmentMsg(r: *Run, from: usize, c: *const [32]u8) !void {
 
 // ── the runs ─────────────────────────────────────────────────────────────────────────
 
+/// Most parties a run handles (A5 shapes: n ≤ 6).
+const max_run_parties = 8;
+
 const Outputs = struct {
-    aux: [n_parties]protocol.AuxInfo = undefined,
-    shares: [n_parties]protocol.CoreKeyShare = undefined,
+    aux: [max_run_parties]protocol.AuxInfo = undefined,
+    shares: [max_run_parties]protocol.CoreKeyShare = undefined,
     aux_done: usize = 0,
     shares_done: usize = 0,
 
@@ -274,29 +277,31 @@ const Outputs = struct {
     }
 };
 
-fn runAux(alloc: std.mem.Allocator, root: std.json.Value, rnd: std.Random, out: *Outputs, file: *Run) !void {
-    const n = n_parties;
-    var parties: [n]aux_info.Party = undefined;
+/// Aux info with `n` Zig parties and the primes of `root.primes[0..n]`.
+fn runAux(alloc: std.mem.Allocator, root: std.json.Value, n: u16, eid: []const u8, rnd: std.Random, out: *Outputs, file: *Run) !void {
+    const mx = max_run_parties;
+    var parties_buf: [mx]aux_info.Party = undefined;
+    const parties = parties_buf[0..n];
     var inited: usize = 0;
     defer for (parties[0..inited]) |*p| p.deinit();
     for (0..n) |i| {
         const pr = pt.primes(root, i);
-        try aux_info.Party.init(alloc, @intCast(i), n, eid_aux, &pr, rnd, &parties[i]);
+        try aux_info.Party.init(alloc, @intCast(i), n, eid, &pr, rnd, &parties[i]);
         inited += 1;
     }
-    var r1: [n]aux_info.Round1 = undefined;
-    for (&parties, 0..) |*p, i| {
+    var r1: [mx]aux_info.Round1 = undefined;
+    for (parties, 0..) |*p, i| {
         r1[i] = p.round1();
         try commitmentMsg(file, i, &r1[i].commitment);
     }
-    var ec: [n]aux_info.Echo = undefined;
-    for (&parties, 0..) |*p, i| {
-        ec[i] = try p.echo(&r1);
+    var ec: [mx]aux_info.Echo = undefined;
+    for (parties, 0..) |*p, i| {
+        ec[i] = try p.echo(r1[0..n]);
         try echoMsg(file, i, &ec[i].hash);
     }
-    var r2: [n]*const aux_info.Round2 = undefined;
-    for (&parties, 0..) |*p, i| {
-        r2[i] = try p.round2(&ec);
+    var r2: [mx]*const aux_info.Round2 = undefined;
+    for (parties, 0..) |*p, i| {
+        r2[i] = try p.round2(ec[0..n]);
         const m = r2[i];
         const j = try file.msg(i, null);
         try j.raw("{\"Round2\":{");
@@ -317,12 +322,12 @@ fn runAux(alloc: std.mem.Allocator, root: std.json.Value, rnd: std.Random, out: 
         try j.raw("}}");
         try file.end();
     }
-    const r3 = try alloc.alloc(aux_info.Round3, n * n);
+    const r3 = try alloc.alloc(aux_info.Round3, @as(usize, n) * n);
     defer alloc.free(r3);
-    for (&parties, 0..) |*p, i| {
-        var outs: [n]*aux_info.Round3 = undefined;
-        for (&outs, 0..) |*o, k| o.* = &r3[i * n + k];
-        try p.round3(&r2, rnd, &outs);
+    for (parties, 0..) |*p, i| {
+        var outs: [mx]*aux_info.Round3 = undefined;
+        for (outs[0..n], 0..) |*o, k| o.* = &r3[i * n + k];
+        try p.round3(r2[0..n], rnd, outs[0..n]);
         for (0..n) |k| {
             if (k == i) continue;
             const m = &r3[i * n + k];
@@ -335,14 +340,14 @@ fn runAux(alloc: std.mem.Allocator, root: std.json.Value, rnd: std.Random, out: 
             try file.end();
         }
     }
-    for (&parties, 0..) |*p, i| {
-        var recv: [n]*const aux_info.Round3 = undefined;
-        for (&recv, 0..) |*o, k| o.* = &r3[k * n + i];
-        try p.finish(&recv, &out.aux[i]);
+    for (parties, 0..) |*p, i| {
+        var recv: [mx]*const aux_info.Round3 = undefined;
+        for (recv[0..n], 0..) |*o, k| o.* = &r3[k * n + i];
+        try p.finish(recv[0..n], &out.aux[i]);
         out.aux_done += 1;
     }
     // every party holds the same public part
-    for (out.aux[1..]) |*a| {
+    for (out.aux[1..n]) |*a| {
         for (a.n, a.pedersen, out.aux[0].n, out.aux[0].pedersen) |*x, *pp, *x0, *pp0| {
             try testing.expect(x.eql(x0));
             try testing.expect(pp.hat_n.eql(&pp0.hat_n) and pp.s.eql(&pp0.s) and pp.t.eql(&pp0.t));
@@ -352,7 +357,7 @@ fn runAux(alloc: std.mem.Allocator, root: std.json.Value, rnd: std.Random, out: 
     try file.closeTranscript();
     const j = file.j();
     try j.raw(",\"outputs\":[");
-    for (&out.aux, 0..) |*a, i| {
+    for (out.aux[0..n], 0..) |*a, i| {
         if (i > 0) try j.raw(",");
         try j.raw("{\"p\":");
         try j.int(&a.p);
@@ -370,29 +375,30 @@ fn runAux(alloc: std.mem.Allocator, root: std.json.Value, rnd: std.Random, out: 
     try j.raw("]");
 }
 
-fn runKeygen(alloc: std.mem.Allocator, eid: []const u8, mode: keygen.HdWallet, rnd: std.Random, out: *Outputs, file: *Run) !void {
-    const n = n_parties;
-    var parties: [n]keygen.Party = undefined;
+fn runKeygen(alloc: std.mem.Allocator, n: u16, t: u16, eid: []const u8, mode: keygen.HdWallet, rnd: std.Random, out: *Outputs, file: *Run) !void {
+    const mx = max_run_parties;
+    var parties_buf: [mx]keygen.Party = undefined;
+    const parties = parties_buf[0..n];
     var inited: usize = 0;
     defer for (parties[0..inited]) |*p| p.deinit();
     for (0..n) |i| {
-        try keygen.Party.initWith(alloc, @intCast(i), threshold, n, eid, .{ .hd_wallet = mode }, rnd, &parties[i]);
+        try keygen.Party.initWith(alloc, @intCast(i), t, n, eid, .{ .hd_wallet = mode }, rnd, &parties[i]);
         inited += 1;
     }
-    var r1: [n]keygen.Round1 = undefined;
-    for (&parties, 0..) |*p, i| {
+    var r1: [mx]keygen.Round1 = undefined;
+    for (parties, 0..) |*p, i| {
         r1[i] = p.round1();
         try commitmentMsg(file, i, &r1[i].commitment);
     }
-    var ec: [n]keygen.Echo = undefined;
-    for (&parties, 0..) |*p, i| {
-        ec[i] = try p.echo(&r1);
+    var ec: [mx]keygen.Echo = undefined;
+    for (parties, 0..) |*p, i| {
+        ec[i] = try p.echo(r1[0..n]);
         try echoMsg(file, i, &ec[i].hash);
     }
-    var bro: [n]keygen.Round2Broad = undefined;
-    var unis: [n][n]keygen.Round2Uni = undefined;
-    for (&parties, 0..) |*p, i| {
-        bro[i] = try p.round2(&ec, &unis[i]);
+    var bro: [mx]keygen.Round2Broad = undefined;
+    var unis: [mx][mx]keygen.Round2Uni = undefined;
+    for (parties, 0..) |*p, i| {
+        bro[i] = try p.round2(ec[0..n], unis[i][0..n]);
         const m = &bro[i];
         const j = try file.msg(i, null);
         try j.raw("{\"Round2Broad\":{\"rid\":");
@@ -422,22 +428,22 @@ fn runKeygen(alloc: std.mem.Allocator, eid: []const u8, mode: keygen.HdWallet, r
             try file.end();
         }
     }
-    var r3: [n]keygen.Round3 = undefined;
-    for (&parties, 0..) |*p, i| {
-        var recv: [n]keygen.Round2Uni = undefined;
-        for (&recv, 0..) |*u, k| u.* = unis[k][i];
-        try p.round3(&bro, &recv, &r3[i]);
+    var r3: [mx]keygen.Round3 = undefined;
+    for (parties, 0..) |*p, i| {
+        var recv: [mx]keygen.Round2Uni = undefined;
+        for (recv[0..n], 0..) |*u, k| u.* = unis[k][i];
+        try p.round3(bro[0..n], recv[0..n], &r3[i]);
         const j = try file.msg(i, null);
         try j.raw("{\"Round3\":");
         try j.obj(.{.{ "sch_proof", &r3[i].sch_proof }});
         try j.raw("}");
         try file.end();
     }
-    for (&parties, 0..) |*p, i| {
-        try p.finish(&r3, &out.shares[i]);
+    for (parties, 0..) |*p, i| {
+        try p.finish(r3[0..n], &out.shares[i]);
         out.shares_done += 1;
     }
-    for (out.shares[1..]) |*s| {
+    for (out.shares[1..n]) |*s| {
         try testing.expectEqualSlices(u8, &out.shares[0].shared_public_key, &s.shared_public_key);
         for (s.public_shares, out.shares[0].public_shares) |*a, *b| try testing.expectEqualSlices(u8, b, a);
     }
@@ -445,7 +451,7 @@ fn runKeygen(alloc: std.mem.Allocator, eid: []const u8, mode: keygen.HdWallet, r
     try file.closeTranscript();
     const j = file.j();
     try j.raw(",\"outputs_secret_test_shares\":[");
-    for (&out.shares, 0..) |*s, i| {
+    for (out.shares[0..n], 0..) |*s, i| {
         if (i > 0) try j.raw(",");
         try j.w.print("{{\"curve\":\"secp256k1\",\"i\":{d},\"shared_public_key\":", .{s.i});
         try j.hexStr(&s.shared_public_key);
@@ -473,7 +479,7 @@ fn runKeygen(alloc: std.mem.Allocator, eid: []const u8, mode: keygen.HdWallet, r
 /// Presigning (`data == null`: then partial signatures + `combine`) or full signing.
 fn runSigning(
     alloc: std.mem.Allocator,
-    signers: *const [threshold]u16,
+    signers: []const u16,
     data: signing.DataToSign,
     full: bool,
     eid: []const u8,
@@ -482,8 +488,10 @@ fn runSigning(
     out: *const Outputs,
     file: *Run,
 ) !signing.Signature {
-    const t = threshold;
-    var sg: [t]signing.Signer = undefined;
+    const t = signers.len;
+    const mx = max_run_parties;
+    var sg_buf: [mx]signing.Signer = undefined;
+    const sg = sg_buf[0..t];
     var inited: usize = 0;
     defer for (sg[0..inited]) |*s| s.deinit();
     const r1a = try alloc.alloc(signing.Round1a, t);
@@ -492,13 +500,13 @@ fn runSigning(
     defer alloc.free(r1b);
     const r2 = try alloc.alloc(signing.Round2, t * t);
     defer alloc.free(r2);
-    var r3: [t]signing.Round3 = undefined;
+    var r3: [mx]signing.Round3 = undefined;
 
     for (0..t) |k| {
-        var outs: [t]*signing.Round1b = undefined;
-        for (&outs, 0..) |*o, m| o.* = &r1b[k * t + m];
+        var outs: [mx]*signing.Round1b = undefined;
+        for (outs[0..t], 0..) |*o, x| o.* = &r1b[k * t + x];
         const s = signers[k];
-        try signing.Signer.initWith(alloc, @intCast(k), signers, &out.shares[s], &out.aux[s], eid, if (full) signing.AnyDataToSign{ .data = data } else null, options, rnd, &sg[k], &r1a[k], &outs);
+        try signing.Signer.initWith(alloc, @intCast(k), signers, &out.shares[s], &out.aux[s], eid, if (full) signing.AnyDataToSign{ .data = data } else null, options, rnd, &sg[k], &r1a[k], outs[0..t]);
         inited += 1;
         const m = &r1a[k];
         const j = try file.msg(k, null);
@@ -518,21 +526,21 @@ fn runSigning(
             try file.end();
         }
     }
-    var r1a_p: [t]*const signing.Round1a = undefined;
-    for (&r1a_p, 0..) |*p, k| p.* = &r1a[k];
-    var ec: [t]signing.Echo = undefined;
-    for (&sg, 0..) |*s, k| {
-        ec[k] = try s.echo(&r1a_p);
+    var r1a_p: [mx]*const signing.Round1a = undefined;
+    for (r1a_p[0..t], 0..) |*p, k| p.* = &r1a[k];
+    var ec: [mx]signing.Echo = undefined;
+    for (sg, 0..) |*s, k| {
+        ec[k] = try s.echo(r1a_p[0..t]);
         try echoMsg(file, k, &ec[k].hash);
     }
-    for (&sg, 0..) |*s, k| {
-        var recv: [t]*const signing.Round1b = undefined;
-        var outs: [t]*signing.Round2 = undefined;
-        for (0..t) |m| {
-            recv[m] = &r1b[m * t + k];
-            outs[m] = &r2[k * t + m];
+    for (sg, 0..) |*s, k| {
+        var recv: [mx]*const signing.Round1b = undefined;
+        var outs: [mx]*signing.Round2 = undefined;
+        for (0..t) |x| {
+            recv[x] = &r1b[x * t + k];
+            outs[x] = &r2[k * t + x];
         }
-        try s.round2(&recv, &ec, rnd, &outs);
+        try s.round2(recv[0..t], ec[0..t], rnd, outs[0..t]);
         for (0..t) |to| {
             if (to == k) continue;
             const m = &r2[k * t + to];
@@ -558,36 +566,36 @@ fn runSigning(
             try file.end();
         }
     }
-    for (&sg, 0..) |*s, k| {
-        var recv: [t]*const signing.Round2 = undefined;
-        for (&recv, 0..) |*p, m| p.* = &r2[m * t + k];
-        try s.round3(&recv, rnd, &r3[k]);
-        const m = &r3[k];
+    for (sg, 0..) |*s, k| {
+        var recv: [mx]*const signing.Round2 = undefined;
+        for (recv[0..t], 0..) |*p, x| p.* = &r2[x * t + k];
+        try s.round3(recv[0..t], rnd, &r3[k]);
+        const r = &r3[k];
         const j = try file.msg(k, null);
         try j.raw("{\"Round3\":{");
         try j.raw("\"delta\":");
-        try j.scalar(&m.delta);
+        try j.scalar(&r.delta);
         try j.raw(",\"S\":");
-        try j.point(&m.s);
+        try j.point(&r.s);
         try j.raw(",\"Delta\":");
-        try j.point(&m.big_delta);
+        try j.point(&r.big_delta);
         try j.raw(",\"psi_prime\":");
-        try j.elog(&m.psi_prime);
+        try j.elog(&r.psi_prime);
         try j.raw("}}");
         try file.end();
     }
-    var r3_p: [t]*const signing.Round3 = undefined;
-    for (&r3_p, 0..) |*p, k| p.* = &r3[k];
-    var presig: [t]signing.Presignature = undefined;
-    var public: [t]signing.PresignaturePublicData = undefined;
+    var r3_p: [mx]*const signing.Round3 = undefined;
+    for (r3_p[0..t], 0..) |*p, k| p.* = &r3[k];
+    var presig: [mx]signing.Presignature = undefined;
+    var public: [mx]signing.PresignaturePublicData = undefined;
     var presigned: usize = 0;
     defer for (public[0..presigned]) |*p| p.deinit();
     defer if (!full) for (presig[0..presigned]) |*p| p.wipe();
-    for (&sg, 0..) |*s, k| {
-        try s.presign(&r3_p, if (full) null else &presig[k], &public[k]);
+    for (sg, 0..) |*s, k| {
+        try s.presign(r3_p[0..t], if (full) null else &presig[k], &public[k]);
         presigned += 1;
     }
-    for (public[1..]) |*p| {
+    for (public[1..t]) |*p| {
         try testing.expectEqualSlices(u8, &public[0].gamma, &p.gamma);
         for (p.commitments, public[0].commitments) |a, b| {
             try testing.expectEqualSlices(u8, &b.tilde_delta, &a.tilde_delta);
@@ -596,10 +604,10 @@ fn runSigning(
     }
 
     var sig: signing.Signature = undefined;
-    var partials: [t][32]u8 = undefined;
+    var partials: [mx][32]u8 = undefined;
     if (full) {
-        var r4: [t]signing.Round4 = undefined;
-        for (&sg, 0..) |*s, k| {
+        var r4: [mx]signing.Round4 = undefined;
+        for (sg, 0..) |*s, k| {
             try s.round4(&r4[k]);
             const j = try file.msg(k, null);
             try j.raw("{\"Round4\":{\"partial_sig\":");
@@ -607,13 +615,13 @@ fn runSigning(
             try j.raw("}}");
             try file.end();
         }
-        for (&sg, 0..) |*s, k| {
-            const got = try s.finishSign(&r4, &public[k]);
+        for (sg, 0..) |*s, k| {
+            const got = try s.finishSign(r4[0..t], &public[k]);
             if (k == 0) sig = got else try testing.expect(std.meta.eql(sig, got));
         }
     } else {
-        for (&presig, &partials) |*p, *o| try signing.issuePartialSignature(p, data, o);
-        sig = signing.combine(&partials, &public[0], data, null) orelse return error.TestUnexpectedResult;
+        for (presig[0..t], partials[0..t]) |*p, *o| try signing.issuePartialSignature(p, data, o);
+        sig = signing.combine(partials[0..t], &public[0], data, null) orelse return error.TestUnexpectedResult;
     }
     var derived: ?hd.DerivedShift = null;
     if (options.derivation_path) |p| {
@@ -653,7 +661,7 @@ fn runSigning(
     try j.raw("]}");
     if (!full) {
         try j.raw(",\"partial_signatures\":[");
-        for (&partials, 0..) |*p, k| {
+        for (partials[0..t], 0..) |*p, k| {
             if (k > 0) try j.raw(",");
             try j.hexStr(p);
         }
@@ -698,13 +706,13 @@ test "cggmp24 zig-only run: aux info, keygen, presign, sign (crate serde transcr
     {
         var f = try Run.init(alloc, "aux info generation, n = 3 (Zig parties)", eid_aux);
         defer f.deinit();
-        try runAux(alloc, root, rnd, &out, &f);
+        try runAux(alloc, root, n_parties, eid_aux, rnd, &out, &f);
         try writeOut(dir, "zig_aux_info.json", try f.finish());
     }
     {
         var f = try Run.init(alloc, "threshold keygen, n = 3, t = 2 (Zig parties)", eid_keygen);
         defer f.deinit();
-        try runKeygen(alloc, eid_keygen, .off, rnd, &out, &f);
+        try runKeygen(alloc, n_parties, threshold, eid_keygen, .off, rnd, &out, &f);
         try writeOut(dir, "zig_keygen.json", try f.finish());
     }
     {
@@ -761,15 +769,15 @@ test "cggmp24 zig-only hd run: keygen with chain code (and feature-on hd off), p
         defer off.deinit();
         var f = try Run.init(alloc, "threshold keygen, hd-wallet feature on, hd off: chain_code None (Zig parties)", eid_hd_off_keygen);
         defer f.deinit();
-        try runKeygen(alloc, eid_hd_off_keygen, .off_with_field, rnd, &off, &f);
-        for (&off.shares) |*s| try testing.expect(s.chain_code == null);
+        try runKeygen(alloc, n_parties, threshold, eid_hd_off_keygen, .off_with_field, rnd, &off, &f);
+        for (off.shares[0..n_parties]) |*s| try testing.expect(s.chain_code == null);
         try writeOut(dir, "zig_hd_off_keygen.json", try f.finish());
     }
     {
         var f = try Run.init(alloc, "threshold keygen with chain code, n = 3, t = 2 (Zig parties)", eid_hd_keygen);
         defer f.deinit();
-        try runKeygen(alloc, eid_hd_keygen, .on, rnd, &out, &f);
-        for (&out.shares) |*s| try testing.expectEqualSlices(u8, &out.shares[0].chain_code.?, &s.chain_code.?);
+        try runKeygen(alloc, n_parties, threshold, eid_hd_keygen, .on, rnd, &out, &f);
+        for (out.shares[0..n_parties]) |*s| try testing.expectEqualSlices(u8, &out.shares[0].chain_code.?, &s.chain_code.?);
         try writeOut(dir, "zig_hd_keygen.json", try f.finish());
     }
     {
@@ -784,4 +792,62 @@ test "cggmp24 zig-only hd run: keygen with chain code (and feature-on hd off), p
         _ = try runSigning(alloc, &sign_signers, data, true, eid_hd_sign, .{ .derivation_path = &hd_path_sign }, rnd, &out, &f);
         try writeOut(dir, "zig_hd_sign.json", try f.finish());
     }
+}
+
+// ── A5 shapes ────────────────────────────────────────────────────────────────────────
+
+const st = @import("shapes_test.zig");
+
+test "cggmp24 zig-only shapes run: (2,2) always; (5,3), (6,4) with CGGMP24_ZIG_TRANSCRIPT or CGGMP24_SHAPES_FULL (for the oracle's reverse-shapes mode)" {
+    const alloc = testing.allocator;
+    var d = try st.Shapes.committed(alloc);
+    defer d.deinit();
+    const root = d.root();
+
+    const transcript = testkit.getEnv("CGGMP24_ZIG_TRANSCRIPT");
+    // aux info with 5 and 6 Zig parties costs ~5x the n = 3 run: only on request
+    const heavy = transcript != null or testkit.getEnv(st.full_env) != null;
+    var dir: ?std.Io.Dir = null;
+    defer if (dir) |x| x.close(testing.io);
+    if (transcript) |path| dir = try std.Io.Dir.cwd().openDir(testing.io, path, .{});
+
+    var prng = std.Random.DefaultPrng.init(seed + 0x5348);
+    const rnd = prng.random();
+    const data = signing.DataToSign.digest(message);
+    var ran: usize = 0;
+    for (d.list()) |sh| {
+        const label = tv.str(sh, &.{"label"});
+        const n: u16 = @intCast(pt.idx(sh, "n"));
+        const t: u16 = @intCast(pt.idx(sh, "t"));
+        if (n > 2 and !heavy) continue;
+        const sv = tv.get(sh, &.{ "signing", "signers" }).array.items;
+        var signers_buf: [max_run_parties]u16 = undefined;
+        for (sv, signers_buf[0..sv.len]) |x, *o| o.* = @intCast(x.integer);
+        const signers = signers_buf[0..sv.len];
+        try testing.expectEqual(@as(usize, t), signers.len);
+
+        var out: Outputs = .{};
+        defer out.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const Step = enum { aux_info, keygen, presign, sign };
+        inline for (comptime std.enums.values(Step)) |step| {
+            const what = @tagName(step);
+            const eid = try std.fmt.allocPrint(arena, "zig-libs threshold_ecdsa cggmp24 zig run: shape {s} {s}", .{ label, what });
+            const desc = try std.fmt.allocPrint(arena, "A5 shape {s} (n = {d}, t = {d}), {s} (Zig parties)", .{ label, n, t, what });
+            var f = try Run.init(alloc, desc, eid);
+            defer f.deinit();
+            switch (step) {
+                .aux_info => try runAux(alloc, root, n, eid, rnd, &out, &f),
+                .keygen => try runKeygen(alloc, n, t, eid, .off, rnd, &out, &f),
+                .presign => _ = try runSigning(alloc, signers, data, false, eid, .{}, rnd, &out, &f),
+                .sign => _ = try runSigning(alloc, signers, data, true, eid, .{}, rnd, &out, &f),
+            }
+            const name = try std.fmt.allocPrint(arena, "zig_{s}_{s}.json", .{ label, what });
+            try writeOut(dir, name, try f.finish());
+        }
+        ran += 1;
+    }
+    try testing.expect(ran == if (heavy) @as(usize, 3) else 1);
 }

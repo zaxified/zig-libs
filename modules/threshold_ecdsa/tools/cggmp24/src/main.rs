@@ -2,13 +2,16 @@
 //! MIT OR Apache-2.0) with seeded RNGs and writes deterministic JSON fixtures.
 //!
 //! Subcommands (see README.md):
-//!   primes   <out.json>                 4 safe primes (1536 bits) per party, n = 3
+//!   primes   <out.json> [n]             4 safe primes (1536 bits) per party, n = 3 (A5: 6)
 //!   fixtures <primes.json> <out_dir>    encoding / params / proofs / protocol transcripts
 //!   reverse  <zig_run_dir>              Zig-produced runs checked with the crate
+//!   shapes   <primes.json> <out_dir>    A5: (n, t) = (2, 2), (5, 3), (6, 4) transcripts (`shapes.rs`)
+//!   reverse-shapes <zig_run_dir>        A5: Zig-produced shape runs checked with the crate
 //!
 //! Built with `--features hd` (the crate's `hd-wallet` feature, a separate binary; `hd.rs`):
 //!   hd-fixtures <aux_info.json> <out_dir>       hd keygen + signing with derivation paths
 //!   hd-reverse  <zig_run_dir> <aux_info.json>   Zig-produced hd runs checked with the crate
+//!   hd-shape    <shapes_dir>                    A5: hd keygen + signing for the (5, 3) shape
 //!
 //! Every RNG is a `ChaCha20Rng::seed_from_u64(seed)`; seeds are constants below and are
 //! recorded in every output file. The protocol driver schedules parties round-robin, so
@@ -461,9 +464,11 @@ fn header(what: &str) -> Value {
 // ---------------------------------------------------------------------------------------------
 // primes
 
-fn cmd_primes(out: &Path) {
+/// `n` parties (default 3; A5 uses 6). Party i's primes depend only on `SEED_PRIMES + 4i + k`,
+/// so parties 0..2 are byte-identical whatever `n` is.
+fn cmd_primes(out: &Path, n: u16) {
     let bits = L::RSA_PRIME_BITLEN;
-    let handles: Vec<_> = (0..(4 * N_PARTIES as u64))
+    let handles: Vec<_> = (0..(4 * u64::from(n)))
         .map(|k| {
             std::thread::spawn(move || {
                 let mut rng = ChaCha20Rng::seed_from_u64(SEED_PRIMES + k);
@@ -474,7 +479,7 @@ fn cmd_primes(out: &Path) {
         })
         .collect();
     let primes: Vec<Integer> = handles.into_iter().map(|t| t.join().unwrap()).collect();
-    let parties: Vec<Value> = (0..N_PARTIES as usize)
+    let parties: Vec<Value> = (0..usize::from(n))
         .map(|i| {
             let p = &primes[4 * i..4 * i + 4];
             json!({ "party": i, "seeds": (0..4).map(|k| format!("{:#x}", SEED_PRIMES + 4 * i as u64 + k)).collect::<Vec<_>>(),
@@ -1140,7 +1145,8 @@ fn cmd_fixtures(primes_path: &Path, out: &Path) {
     let full = out.join("full");
     std::fs::create_dir_all(&full).expect("mkdir");
     let primes = load_primes(primes_path);
-    assert_eq!(primes.len(), N_PARTIES as usize);
+    assert!(primes.len() >= usize::from(N_PARTIES));
+    let primes = &primes[..usize::from(N_PARTIES)];
 
     write_json(out, "encoding.json", &fixture_encoding());
     write_json(out, "params.json", &fixture_params());
@@ -1547,9 +1553,16 @@ fn variant(r: &Recorded) -> &str {
 
 #[allow(non_snake_case)]
 fn reverse_aux(dir: &Path) -> (Vec<AuxInfo<L>>, Value) {
+    reverse_aux_file(dir, "zig_aux_info.json", N_PARTIES)
+}
+
+/// `reverse_aux` for any file and party count `n` (A5 shapes; the crate's own shape
+/// transcripts are self-checked with it too).
+#[allow(non_snake_case)]
+fn reverse_aux_file(dir: &Path, name: &str, n: u16) -> (Vec<AuxInfo<L>>, Value) {
     use cggmp24::key_refresh::msg::Msg;
-    let (v, eid, log) = read_run(dir, "zig_aux_info.json");
-    let n = usize::from(N_PARTIES);
+    let (v, eid, log) = read_run(dir, name);
+    let n = usize::from(n);
     let mut r1 = vec![None; n];
     let mut r2 = vec![None; n];
     let mut r2_json = vec![Value::Null; n];
@@ -1594,6 +1607,7 @@ fn reverse_aux(dir: &Path) -> (Vec<AuxInfo<L>>, Value) {
     }
     // outputs: AuxInfo deserialisation validates (key-share Valid<DirtyAuxInfo>)
     let aux: Vec<AuxInfo<L>> = v["outputs"].as_array().unwrap().iter().map(|o| de(o, "AuxInfo output")).collect();
+    assert_eq!(aux.len(), n, "one AuxInfo per party");
     for (i, a) in aux.iter().enumerate() {
         assert_eq!(a.p.clone() * a.q.clone(), a.N[i], "p·q = N_i");
         for j in 0..n {
@@ -1642,9 +1656,15 @@ fn reverse_keygen(dir: &Path) -> (Vec<IncompleteKeyShare<E>>, Value) {
 
 #[allow(non_snake_case)]
 fn reverse_keygen_file(dir: &Path, name: &str) -> (Vec<IncompleteKeyShare<E>>, Value) {
+    reverse_keygen_nt(dir, name, N_PARTIES, THRESHOLD)
+}
+
+/// `reverse_keygen_file` for any (n, t) (A5 shapes).
+#[allow(non_snake_case)]
+fn reverse_keygen_nt(dir: &Path, name: &str, n: u16, t: u16) -> (Vec<IncompleteKeyShare<E>>, Value) {
     use cggmp24_keygen::msg::threshold::Msg;
     let (v, eid, log) = read_run(dir, name);
-    let n = usize::from(N_PARTIES);
+    let n = usize::from(n);
     let mut r1 = vec![None; n];
     let mut bro = vec![None; n];
     let mut echoes = vec![None; n];
@@ -1678,7 +1698,7 @@ fn reverse_keygen_file(dir: &Path, name: &str) -> (Vec<IncompleteKeyShare<E>>, V
         fs[usize::from(r.sender)] = de(&r.msg["Round2Broad"]["F"], "F");
     }
     for f in &fs {
-        assert_eq!(f.len(), usize::from(THRESHOLD), "deg F = t − 1");
+        assert_eq!(f.len(), usize::from(t), "deg F = t − 1");
     }
     let x_of = |i: usize| Scalar::<E>::from(i as u64 + 1);
     for (j, i, m) in &unis {
@@ -1699,7 +1719,10 @@ fn reverse_keygen_file(dir: &Path, name: &str) -> (Vec<IncompleteKeyShare<E>>, V
         r3[j].sch_proof.verify(&commit, &schnorr_pok::Challenge { nonce: e }, &y).expect("Πsch of a Zig party");
     }
     let shares: Vec<IncompleteKeyShare<E>> = v["outputs_secret_test_shares"].as_array().unwrap().iter().map(|o| de(o, "IncompleteKeyShare output")).collect();
-    for s in &shares {
+    assert_eq!(shares.len(), n, "one key share per party");
+    for (i, s) in shares.iter().enumerate() {
+        assert_eq!(s.i as usize, i, "key share index");
+        assert_eq!(s.vss_setup.as_ref().expect("threshold key").min_signers, t, "min_signers = t");
         assert_eq!(s.shared_public_key.into_inner(), pk, "shared public key = Σ F_j(0)");
         for (a, b) in s.public_shares.iter().zip(&ys) {
             assert_eq!(a.into_inner(), *b, "public shares = Σ_j F_j(i + 1)");
@@ -1873,12 +1896,16 @@ fn cmd_reverse(dir: &Path) {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("primes") if args.len() == 3 => cmd_primes(&PathBuf::from(&args[2])),
+        Some("primes") if args.len() == 3 => cmd_primes(&PathBuf::from(&args[2]), N_PARTIES),
+        Some("primes") if args.len() == 4 => cmd_primes(&PathBuf::from(&args[2]), args[3].parse().expect("party count")),
         Some("fixtures") if args.len() == 4 => cmd_fixtures(&PathBuf::from(&args[2]), &PathBuf::from(&args[3])),
         Some("reverse") if args.len() == 3 => cmd_reverse(&PathBuf::from(&args[2])),
         Some("data-to-sign") if args.len() == 3 => data_to_sign::cmd_data_to_sign(&PathBuf::from(&args[2])),
+        Some("shapes") if args.len() == 4 => shapes::cmd_shapes(&PathBuf::from(&args[2]), &PathBuf::from(&args[3])),
+        Some("reverse-shapes") if args.len() == 3 => shapes::cmd_reverse_shapes(&PathBuf::from(&args[2])),
         _ => {
-            eprintln!("usage: cggmp24-oracle primes <out.json> | fixtures <primes.json> <out_dir> | reverse <zig_run_dir>");
+            eprintln!("usage: cggmp24-oracle primes <out.json> [n] | fixtures <primes.json> <out_dir> | reverse <zig_run_dir>");
+            eprintln!("       | shapes <primes.json> <out_dir> | reverse-shapes <zig_run_dir>");
             eprintln!("(the hd-wallet modes need the `--features hd` build, see README.md)");
             std::process::exit(2);
         }
@@ -1896,6 +1923,9 @@ mod data_to_sign;
 #[cfg(feature = "spof")]
 mod spof;
 
+// A5: shapes beyond n = 3, t = 2 (both builds; `hd-shape` only in the hd build).
+mod shapes;
+
 #[cfg(feature = "hd")]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -1904,8 +1934,10 @@ fn main() {
         Some("hd-reverse") if args.len() == 4 => hd::cmd_hd_reverse(&PathBuf::from(&args[2]), &PathBuf::from(&args[3])),
         #[cfg(feature = "spof")]
         Some("spof-fixtures") if args.len() == 4 => spof::cmd_spof_fixtures(&PathBuf::from(&args[2]), &PathBuf::from(&args[3])),
+        Some("hd-shape") if args.len() == 3 => shapes::cmd_hd_shape(&PathBuf::from(&args[2])),
         _ => {
             eprintln!("usage (hd build): cggmp24-oracle hd-fixtures <aux_info.json> <out_dir> | hd-reverse <zig_run_dir> <aux_info.json>");
+            eprintln!("       | hd-shape <shapes_dir>");
             eprintln!("(primes / fixtures / reverse need the default build, see README.md)");
             std::process::exit(2);
         }

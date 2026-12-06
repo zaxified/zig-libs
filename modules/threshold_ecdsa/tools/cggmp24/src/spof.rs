@@ -50,8 +50,10 @@ fn reconstruct<T: AsRef<IncompleteKeyShare<E>>>(shares: &[T]) -> Value {
 }
 
 pub fn cmd_spof_fixtures(primes_path: &Path, out: &Path) {
+    // primes.json holds 6 parties since A5; the dealer cases use parties 0..2 (unchanged)
     let primes = load_primes(primes_path);
-    assert_eq!(primes.len(), 3, "primes.json: 3 parties");
+    assert!(primes.len() >= 3, "primes.json: at least 3 parties");
+    let primes = &primes[..3];
     let sk = import_key();
     let mut cases = Vec::new();
     let mut all_cores: Vec<Vec<IncompleteKeyShare<E>>> = Vec::new();

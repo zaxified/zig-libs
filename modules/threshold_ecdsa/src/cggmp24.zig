@@ -61,4 +61,5 @@ test {
     _ = @import("cggmp24/data_to_sign_test.zig");
     _ = @import("cggmp24/spof_test.zig");
     _ = @import("cggmp24/sim_test.zig");
+    _ = @import("cggmp24/shapes_test.zig");
 }

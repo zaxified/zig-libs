@@ -8,7 +8,8 @@ deterministic JSON fixtures. Later phases need these fixtures for three things:
 * the encoding layer (`udigest`), the challenge PRG and hash-to-scalar (P1);
 * every ZK proof with fixed prover randomness (P2);
 * complete protocol transcripts: aux info, threshold keygen, presigning and signing, for
-  n = 3, t = 2 on secp256k1 (P3).
+  n = 3, t = 2 on secp256k1 (P3), and for (n, t) = (2, 2), (5, 3), (6, 4) (A5, see
+  [Coverage beyond n = 3, t = 2](#a5-coverage-beyond-n--3-t--2)).
 
 The spec (`spec/main.tex` of the upstream repository) fixes the protocols but leaves
 `Encode[tag]`, `H` and the sampling from the PRG `G` abstract. The crate source turns them into
@@ -116,8 +117,10 @@ cargo generate-lockfile && cargo vendor --locked vendor/
 # build (offline, vendored, locked)
 hw run --slots 1 --name t2-cargo --timeout 3600 -- cargo build --release --offline --locked
 
-# 12 safe primes of 1536 bits (4 per party), one ChaCha20Rng per prime, ~2 min; committed
-hw run --slots 1 --name t2-primes --timeout 3600 -- ./target/release/cggmp24-oracle primes primes.json
+# 24 safe primes of 1536 bits (4 per party, 6 parties), one ChaCha20Rng per prime, ~7 min;
+# committed. Party i depends only on its own seeds, so parties 0..2 are the same with n = 3
+# (`primes primes.json` alone writes those 12)
+hw run --slots 1 --name t2-primes --timeout 3600 -- ./target/release/cggmp24-oracle primes primes.json 6
 
 # all fixtures, ~100 s (aux info dominates)
 hw run --slots 1 --name t2-fix --timeout 3600 -- ./target/release/cggmp24-oracle fixtures primes.json fixtures
@@ -161,7 +164,7 @@ The JSON conventions are the same in every file:
 
 | File | Size | Committed | Content |
 |---|---|---|---|
-| `primes.json` | 6.1 KB | yes | p, q, p̂, q̂ (1536-bit safe primes) for parties 0..2, with their seeds |
+| `primes.json` | 11.5 KB | yes | p, q, p̂, q̂ (1536-bit safe primes) for parties 0..5 (0..2 until A5), with their seeds |
 | `fixtures/encoding.json` | 16.6 KB | yes | (a) 35 udigest cases (encoding + SHA-256), `hash_iter`, PRG blocks and 100 output bytes for 3 seeds, hash-to-scalar (3), sampling rules (challenge ±q, Πfac ±2^ℓ, mult-group, Πprm bits), `DataToSign::digest` |
 | `fixtures/params.json` | 2.0 KB | yes | (d) SecurityLevel128 + suite::Secp256k1 parameters, per-proof security params, `max_exponents_size` |
 | `fixtures/proofs.json` | 506 KB | yes | (b) Πenc-elg, Πaff-g, Πelog, Πmod (m = 128), Πfac, Πprm (from the aux transcript), Πsch, Πenc. For each proof: public input, witness, prover seed, private commitment, commitment, challenge, proof, `verify: true`, one tampered copy with `verify: false`. Πmod and Πprm (~200 KB each) dominate |
@@ -482,6 +485,148 @@ RNG with a different primality test (BPSW), so the Zig search (`aux_info.Primes.
 only match its shape: x of 1535 bits with the top bit set, p = 2x + 1, both prime. The Zig
 test checks that shape at 256 bits, and checks the committed `primes.json` primes against it.
 
+## A5: coverage beyond n = 3, t = 2
+
+Every P3/P5 fixture is n = 3, t = 2 with fixed signer sets, so an off-by-one in the Lagrange
+weights, the signer-position ↔ keygen-index mapping or Feldman would not show. The oracle's
+`shapes` mode (`src/shapes.rs`) runs three more shapes with the crate:
+
+| Shape | n | t | Signers (keygen index per position) | Why |
+|---|---|---|---|---|
+| `n2t2` | 2 | 2 | [0, 1] | t = n |
+| `n5t3` | 5 | 3 | [1, 3, 4] | does not start at 0, not contiguous |
+| `n6t4` | 6 | 4 | [5, 2, 0, 3] | out of order (the crate allows any injective list, `signing.rs:695-717`) |
+| `n5t3` hd | 5 | 3 | [4, 0, 2], path [3, 2^31 − 2] | the hd shift lands at position 0 = keygen party 4 |
+
+Each shape runs aux info (n parties, the primes of parties 0..n−1), threshold keygen, then
+presigning **and** full signing with the same execution id, signers and per-signer seeds.
+
+**One transcript covers presign + issue + combine and full signing.** In the crate, rounds
+1–3 do not depend on the message (`signing.rs:1465`: the message is first read after the
+presignature is built), and full signing's Round4 σ is `presig.issue_partial_signature(m)`
+(`signing.rs:1481`), the same rerandomized value the presignature path issues. The oracle
+**asserts** both before it writes anything (`run_signing` in `src/shapes.rs`):
+* the two transcripts are byte-identical apart from the Round4 messages;
+* each Round4 σ_k equals the partial signature issued from presignature k;
+* the full-signing signature equals `combine` of those partials.
+
+`emit_zig_vectors.py` checks the identity again when it merges the two files into one record.
+
+Before writing, every file is self-checked with the `reverse` replicas
+(`fixtures/shapes/self_check.json`):
+
+| Shape | Πprm | Πmod / Πfac | Feldman σ | Πsch | Πenc-elg | Πelog ψ̃ / ψ′ | Πaff-g ψ / ψ̂ |
+|---|---|---|---|---|---|---|---|
+| n2t2 | 2 | 2 / 2 | 2 | 2 | 4 | 2 / 2 | 2 / 2 |
+| n5t3 | 5 | 20 / 20 | 20 | 5 | 12 | 6 / 3 | 6 / 6 |
+| n6t4 | 6 | 30 / 30 | 30 | 6 | 24 | 12 / 4 | 12 / 12 |
+
+The table counts each presign/sign file once; ψ̂ is checked with X_j = λ_j·X_{S_j}.
+
+```sh
+# from this directory; needs the 6-party primes.json (committed)
+hw run --slots 1 --name a5-shapes --timeout 3600 -- ./target/release/cggmp24-oracle shapes primes.json fixtures/shapes   # ~15 min
+hw run --slots 1 --name a5-hd --timeout 1200 -- ./target/hd/release/cggmp24-oracle hd-shape fixtures/shapes                # ~40 s, hd build
+python3 -I emit_zig_vectors.py   # testdata/shapes.json (committed) + fixtures/shapes/zig_full.json (gitignored)
+```
+
+### Files and the size budget
+
+| File | Size | Committed | Content |
+|---|---|---|---|
+| `fixtures/shapes/<shape>_{aux_info,keygen,presign,sign}.json` | 18 MB in all (aux info n = 6: 8.9 MB) | no | full transcripts + outputs, crate serde |
+| `fixtures/shapes/n5t3_hd_{keygen,presign,sign}.json` | ~0.6 MB | no | hd keygen (chain code) + signing with a path |
+| `fixtures/shapes/zig_full.json` | 3.8 MB | no | every signer view of every shape, party n−1's whole aux-info view per shape, the hd shape |
+| `src/cggmp24/testdata/shapes.json` | 385 KB | **yes** | primes 0..5, every keygen, the aux summaries, the signing records below |
+
+The committed file holds what fits ≤ 400 KB of growth with `primes.json` (+5.3 KB). Measured
+in base64: one signer pair costs ~26 KB (Πenc-elg ψ⁰/ψ¹ + Round 2's ψ, ψ̂, ψ̃ and four
+ciphertexts); one aux-info party view costs ~185 KB per peer (Πprm + Πmod).
+* **Keygen:** every shape, every party's view.
+* **Aux info:** a summary per shape: round-1 commitments, echoes, ρ, and each decommitment
+  without its Πprm (N, N̂, s, t, rho_bytes). The Zig test checks the echo hash, ρ, the
+  parameters, and a party that accepts the echoes and blames a bad one. The proofs are
+  checked only from `zig_full.json` (party n−1's view: HashCom, Πprm, Πmod, Πfac, output)
+  and in the Zig → crate direction.
+* **Signing:** every view of (2, 2) and (5, 3), and position 0 of (6, 4), i.e. keygen
+  party 5. For a partial view the record keeps the messages *to* the viewers and, *from*
+  them, only Round 2's Γ/F/F̂ (their own β, β̂).
+
+### Crate → Zig (`src/cggmp24/shapes_test.zig`)
+
+* Keygen: every party's view (`hd_test.keygenView`, now any n ≤ 8). It checks HashCom,
+  echo, Feldman, Πsch, rid, x_i, the public shares, i and t.
+* Signing: for each committed view, both paths over the one record (`signingViewAt`, now
+  any t ≤ 8):
+  * presign + `issuePartialSignature` + `combine` against the crate's public data, μ and
+    partials;
+  * round 4 + `finishSign` against the crate's Round4.
+* Blame:
+  * keygen: a tampered σ_{n−1,0}, decommitment or echo of party n − 1 → bit n − 1;
+  * aux info: a bad echo of party n − 2 → bit n − 2;
+  * signing: a tampered ψ̂ or ψ̃ of the last other position → that position's bit.
+* With `CGGMP24_SHAPES_FULL=<abs path of fixtures/shapes/zig_full.json>` (and `--fresh`),
+  the test "shapes FULL" runs the same checks over every signer view. It also checks party
+  n−1's whole aux-info view per shape (including the Πfac proof of every Round 3 not
+  addressed to it, and a tampered Πprm blamed on its sender), and the hd shape: keygen
+  `.on` views, and
+  presign/sign with the path from every view. Without the variable it is skipped.
+
+### Zig → crate (`zig_run_test.zig` "zig-only shapes run" + `reverse-shapes`)
+
+The (2, 2) run is part of every suite. The (5, 3) and (6, 4) runs (aux info with 5 and 6
+Zig parties) run only when `CGGMP24_ZIG_TRANSCRIPT` or `CGGMP24_SHAPES_FULL` is set.
+
+```sh
+# from the repository root
+mkdir -p .zig-cache/a5-run
+CGGMP24_ZIG_TRANSCRIPT=$PWD/.zig-cache/a5-run CGGMP24_SHAPES_FULL=$PWD/modules/threshold_ecdsa/tools/cggmp24/fixtures/shapes/zig_full.json \
+  ZIGLIBS_MODTEST_TIMEOUT=2400 hw run --slots 1 --name a5-zig --timeout 2700 -- scripts/modtest threshold_ecdsa -Dtest-filter=shapes --fresh
+# from modules/threshold_ecdsa/tools/cggmp24
+hw run --slots 1 --name a5-rev --timeout 3600 -- ./target/release/cggmp24-oracle reverse-shapes ../../../../.zig-cache/a5-run
+```
+
+`reverse-shapes` reads `zig_<shape>_{aux_info,keygen,presign,sign}.json` and runs the `reverse`
+checks for each shape:
+* aux info: echo, HashCom, Πprm + a tampered copy, Πmod and Πfac for all n(n−1) pairs, and
+  the outputs as validated `AuxInfo`;
+* keygen: echo, HashCom, deg F = t − 1, Feldman, Πsch, and the outputs as validated
+  `IncompleteKeyShare` with i and min_signers;
+* `KeyShare::from_parts` for all n parties;
+* presign and sign: every Πenc-elg, Πelog and Πaff-g, ψ̂ with λ_j over the shape's signer
+  list, δ·G = Σ Δ_j, Γ = Σ Γ_j, crate `combine` = the Zig signature, crate and k256 verify;
+* the crate signs with the Zig key shares and the shape's signer list, both paths (rounds
+  1–3 again asserted identical).
+
+It writes `shapes_reverse_report.json` and prints `reverse-shapes: OK`.
+
+### Hashes (one run)
+
+Determinism: each of these files depends only on seeds and on `primes.json`, as the P0 files
+do. A second byte-identical run was **not** repeated for A5.
+
+```
+72461b551d67cf663a9f181604404edeff6c2bd2afb743dd1493a7c1955b4132  primes.json
+69fb932526b9164d6d7a3c40227c7c245688b7e69926d2ef56cac5a61417ab86  fixtures/shapes/n2t2_aux_info.json
+246c6eb91fcdd410f467d50891bfb03b1ad9039212c0168b6ce2689e7d602df0  fixtures/shapes/n2t2_keygen.json
+2d75d8556b5cbf13b975b6230b8fb6ede906dfef2fd5833384732ff72813ec06  fixtures/shapes/n2t2_presign.json
+28b010f475bcac4b01ab5d045e52be3f9d33e12dfbd663a2bf431aa661ca6dc3  fixtures/shapes/n2t2_sign.json
+398fc0a1c7792f0868fa8dd6a6e5f6af39327f7fc8f68de42b15db2c2d71c9a3  fixtures/shapes/n5t3_aux_info.json
+1396b7c260e9af6cea86f4fe98cf6c735a8f9f543c8d46547540ee10c49b58dc  fixtures/shapes/n5t3_hd_keygen.json
+c1252409a307d6ac4d3cab0b5cfd019e5cc6b22a9dae8080fc1e4cf2c8a83942  fixtures/shapes/n5t3_hd_presign.json
+bf5335cf6a9eff2fc70ba0b2556f74dc793defe7d0044bfeb7c2042a57c3520d  fixtures/shapes/n5t3_hd_self_check.json
+a7e05afc78ff7dd4ca59915f9c97e56632a2a43e3f60f545a4a335ec007772f3  fixtures/shapes/n5t3_hd_sign.json
+07cb6b4e55a1ff4f277ae8d9cb5c00ef2f833a02f05fd4e9bf4621c1cc53990d  fixtures/shapes/n5t3_keygen.json
+1c80f85a7448ebec8469c5a63d5c2aae1409d2ffab086859eb244aa856ffdc52  fixtures/shapes/n5t3_presign.json
+2f0c6f704a15517a6a52a5fb9e1aef2c6c605b4758f04149b9c698d88c516c10  fixtures/shapes/n5t3_sign.json
+3aa05555fd7e3a3e8e4c422a5988ebee4f57f02c9ca6036a6e99982d0c684762  fixtures/shapes/n6t4_aux_info.json
+56cfbf29176a3ac63fd3e1dbf02c48e509efe9ee56a2e89aba48e99d5e52adf3  fixtures/shapes/n6t4_keygen.json
+2e45807684b763a8b1101b64bd6f7b68fa663fab43dd0dbe2a3a812d4be55f82  fixtures/shapes/n6t4_presign.json
+2f83dec4b7879d6cf2b05f5a00892c6e9fe71c08e3e57797c71fccafb1682d40  fixtures/shapes/n6t4_sign.json
+28efcb502b5c3106d6c3e777bcc3237a72c060b3caae32442ef27bc06e94a4b5  fixtures/shapes/zig_full.json
+70051c8ed76b13d14fb95d4989f1351b454cf9b03974416ccf67f26de608e67c  ../../src/cggmp24/testdata/shapes.json
+```
+
 ## What the spec leaves abstract and how the crate instantiates it
 
 Paths are relative to `vendor/`. `H` is SHA-256 everywhere for suite::Secp256k1
@@ -704,8 +849,9 @@ SecurityLevel192 (used for secp384r1) exists but is not exercised here.
 * **Identifiable abort.** Not implemented by the crate.
 * **HD wallets** in the default build. They have their own build and modes: see
   [P5: HD wallets](#p5-hd-wallets).
-* **Non-threshold (n-out-of-n) keygen** (`cggmp24-keygen/src/non_threshold.rs`). Not needed
-  for t = 2 of 3. The trusted-dealer / `spof` paths have their own build and mode: see
+* **Non-threshold (n-out-of-n) keygen** (`cggmp24-keygen/src/non_threshold.rs`). The A5
+  shape (2, 2) is t = n *threshold* keygen, not the n-out-of-n protocol. The trusted-dealer /
+  `spof` paths have their own build and mode: see
   [Trusted dealer and key export](#trusted-dealer-and-key-export-spof-fixtures---features-spof).
 * **ψ̂ (`hat_psi`) re-verification from the crate's transcripts.** The crate itself verified
   it during the run, and the Zig signer verifies it in the direction-1 tests; the `reverse`
