@@ -173,6 +173,12 @@ comment for why a real deployment never calls it. See `src/signing.zig` for
 the in-process driver (`signWithShares`, `lagrangeCoefficient`) and
 `src/presign.zig` for the per-signer state machine.
 
+`tecdsa.cggmp24` (in progress) is the CGGMP24 instantiation of the Dfns crate
+`cggmp24` 0.7.0 — its `udigest` encoding, challenge PRG, sampling and the ZK proofs
+Πsch, Πelog, Πenc, Πenc-elg, Πaff-g, Πmod, Πfac and Πprm, byte-for-byte against that
+crate. The keygen, aux-info and signing protocols do not run on it yet; see `SPEC.md`
+"cggmp24 layer".
+
 ## Not provided
 
-Redistribution to a different committee (no wrapper here; `dkg`'s reshare takes the new `n'`, `t'`), hardened BIP-32 derivation, and interoperability of the proofs and wire formats with other implementations are not provided, and the module has had no independent cryptographic audit. See `SPEC.md` "What is deliberately not done" and "Backlog / deferred".
+Redistribution to a different committee (no wrapper here; `dkg`'s reshare takes the new `n'`, `t'`), hardened BIP-32 derivation, and interoperability of the GG18/GG20 proofs and wire formats with other implementations are not provided, and the module has had no independent cryptographic audit. See `SPEC.md` "What is deliberately not done" and "Backlog / deferred".

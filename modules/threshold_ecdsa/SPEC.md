@@ -597,6 +597,49 @@ std's constant-time `Secp256k1.mul`, `paillier`'s and `montint`'s
 constant-time modexp. Verification uses `mulPublic` over public values only.
 Measured by `ctgrind_harness.zig` (targets `share`, `nonce` — every 48-byte secret-scalar draw of every party — and `betaprime`, plus `open7` for Alice's decryption proof in a type-7 opening); the pinned rows are in `scripts/checks/ctgrind-expected.tsv`. Most of what the first three rows still count sits under the verifiers (`verifySt`/`verifyPedersen`/`verifySchnorr`) and `combine`: `std`'s `mulPublic` is a generic n-base wNAF (`mulMultiPublic`) with many variable-time branch sites, run over values the single-process harness derives from the tainted secrets but the protocol publishes. `std`'s ff pow still branches on a secret exponent (`cmov` per window entry); no production path here passes a secret exponent to it (`powSecret` on montint; the ff `pow` with `λ` is test-only).
 
+## cggmp24 layer (`cggmp24.zig`, `src/cggmp24/`)
+
+A second instantiation, alongside the GG18/GG20 code and sharing none of its proof
+code: CGGMP24 exactly as the Dfns crate `cggmp24` 0.7.0 (with `paillier-zk` 0.7.0,
+`udigest` 0.2.4, `rand_hash`) builds it, so a transcript of one verifies on the other.
+The P0 oracle (`tools/cggmp24/`, README there) is the reference; `tools/cggmp24/emit_zig_vectors.py`
+turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which every KAT reads.
+
+- **Parameters** (`params.zig`): the crate's `SecurityLevel128` — κ = 256, ε = 512, ℓ = 256,
+  ℓ′ = 1280, m = 128, 1536-bit primes (Paillier and ring-Pedersen moduli of 3071–3072 bits),
+  SHA-256.
+- **Encoding and challenges** (`encode.zig`, `hashrng.zig`): `udigest`'s post-order encoding
+  streamed into SHA-256, the shared-state structs of each protocol step, the `rand_hash`
+  PRG, and `num-bigint`-exact sampling (`random_below`, `from_rng_half_pm`,
+  `sample_in_mult_group_of`, Πprm's MSB-first bits, hash-to-scalar). The challenge seed's
+  field order and tag differ per proof; each proof file states its own.
+- **Proofs**: Πsch, Πelog, Πenc, Πenc-elg, Πaff-g (`pi_*.zig`, P2a) and Πmod, Πfac, Πprm
+  (P2b). Each has `verify`, a `prove` drawing its nonces from a `std.Random`, and a
+  deterministic entry (`proveWithNonces`, Πmod's `proveWithCommitment`) the KATs drive
+  with the oracle's nonces. Πprm's fixture records no prover nonces, so its prover is
+  tested for completeness only; its challenge bits and verifier are byte-exact.
+- **Bounds before work.** Every verifier checks the domain of each untrusted value
+  (units of `Z*_N`, `Z*_N²`, `Z*_N̂`, `[0, N̂)`, the `is_in_half_pm` ranges of the spec's
+  "upper bounds on proof values") before any exponentiation by it. Πmod also rejects a
+  probable-prime or even `N` (32 Miller-Rabin rounds from a fixed-seed witness stream: a
+  prime `N` is always rejected; an honest composite `N` is wrongly rejected with
+  probability ≤ 4^−32, and an `N` crafted against the fixed witnesses gains nothing,
+  since that error only rejects).
+- **Secrets.** Signed integers are a fixed-width two's-complement `num.Int` (8192 bits);
+  modular arithmetic is `montint.DynModint(6144)`. Secret exponents go through
+  `num.powSecret` (constant time, bounded by a public bit width); Πmod's Legendre symbols
+  (Euler's criterion modulo each secret prime), `N⁻¹ mod φ` (`inverseOfModulus`) and
+  fourth roots are constant time; Πprm's `(a + λ) mod φ` selects without a branch.
+  Provers take secrets by `*const`, write through `out`, and burn the stack at each
+  public entry (`noinline` bodies). Public helpers that branch (`num.isqrt`,
+  `num.inMultGroup`, `num.powPublic`) see public values only.
+- **Coverage.** Byte-exact prove + challenge + verify + tamper-reject for Πsch, Πelog,
+  Πenc, Πenc-elg, Πaff-g, Πmod, Πfac; Πprm as above; and the 23 Πsch/Πelog/Πenc-elg/Πaff-g
+  proofs out of the committed keygen, presign and sign transcripts (`transcript_test.zig`).
+  The aux-info transcript (Πprm ×3, Πmod ×6, Πfac ×6) is in the uncommitted
+  `fixtures/full/aux_info.json` (2.2 MB), so the committed tests cover one proof of each
+  of those kinds, not the transcript.
+
 ## Design notes by feature
 
 Behaviour of the pieces added on top of the GG18/GG20 core, grouped by area. Each names the code a reader can check.
@@ -643,6 +686,7 @@ Behaviour of the pieces added on top of the GG18/GG20 core, grouped by area. Eac
 - **Range proofs** (`zkproofs.zig`, with `mta.zig`'s `*Checked` functions): the GG18 Appendix A proofs (A.1/A.2/A.3) and the fail-closed checked-MtA wiring that upgrade the semi-honest MtA to malicious security; `PdlProof` for GG20 Phase 5.
 - **Aux proofs** (`aux_proofs.zig`, `fac_proof.zig`, `aux_info.zig`): Πprm/Πmod/Πfac and the announcement verification of the dealer-free aux half.
 - **Signing** (`presign.zig`, driven in-process by `signing.zig`; `ecproofs.zig` for the curve-only proofs): GG20 signing, one state machine per signer, Phases 1–7 with every check of the paper and identifiable abort for every GG20 fault type.
+- **cggmp24 instantiation** (`cggmp24.zig`, `src/cggmp24/`): the encoding, challenge PRG, sampling and ZK proofs of the Dfns crate `cggmp24` 0.7.0, byte-exact against its oracle (see "cggmp24 layer"). Not yet wired into keygen/aux/signing (campaign phase P3).
 
 ## Auditor brief — what actually needs a human cryptographer
 
