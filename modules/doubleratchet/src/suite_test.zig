@@ -926,3 +926,97 @@ test "codec: a receiving chain without DHr is still refused" {
     var out: rat.State = undefined;
     try testing.expectError(error.InvalidState, rat.State.fromBytes(testing.allocator, bytes, &out));
 }
+
+// ── `.spec` with `evict_oldest` (XEP-0384 §4.3 FIFO; python-doubleratchet) ──
+
+/// OMEMO-shaped with a tiny FIFO store, so eviction is reachable in a test.
+const fifo_like: rat.Suite = .{
+    .name = "test/omemo-shaped-fifo/v1",
+    .kdf_rk_info = "OMEMO Root Chain",
+    .protection = .{ .aes256cbc_hmac_sha256 = .{ .info = "OMEMO Message Key Material", .mac_length = 16 } },
+    .ad_length = 64,
+    .receive = .{ .spec = .{ .max_skip = 10, .max_skip_store = 4, .evict_oldest = true } },
+    .mac_input = macInput,
+};
+const Fifo = rat.Session(fifo_like);
+
+fn sendN(tx: *Fifo, comptime n: usize) ![n]rat.Message {
+    var out: [n]rat.Message = undefined;
+    var made: usize = 0;
+    errdefer for (out[0..made]) |m| m.deinit(testing.allocator);
+    while (made < n) : (made += 1) out[made] = try tx.encrypt(testing.allocator, "fifo");
+    return out;
+}
+
+fn opens(rx: *Fifo, m: rat.Message, io: std.Io) bool {
+    const got = rx.decrypt(testing.allocator, m.header, m.ciphertext, m.mac, io) catch return false;
+    testing.allocator.free(got);
+    return true;
+}
+
+test "evict_oldest: one jump past the store keeps only the newest max_skip_store keys" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p = try seedSignal(Fifo, io);
+    defer p.deinit();
+    const ms = try sendN(&p.alice, 7);
+    defer for (ms) |m| m.deinit(testing.allocator);
+    try testing.expect(opens(&p.bob, ms[6], io)); // skips m0..m5: six keys, store holds four
+    try testing.expectEqual(@as(usize, 4), p.bob.mkskipped.count());
+    try testing.expect(!opens(&p.bob, ms[0], io));
+    try testing.expect(!opens(&p.bob, ms[1], io));
+    for (ms[2..6]) |m| try testing.expect(opens(&p.bob, m, io));
+    try testing.expectEqual(@as(usize, 0), p.bob.mkskipped.count());
+}
+
+test "evict_oldest: eviction follows insertion order across calls, and survives the codec" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p = try seedSignal(Fifo, io);
+    defer p.deinit();
+    const ms = try sendN(&p.alice, 10);
+    defer for (ms) |m| m.deinit(testing.allocator);
+    try testing.expect(opens(&p.bob, ms[3], io)); // stores m0, m1, m2
+    try testing.expect(opens(&p.bob, ms[1], io)); // consumes m1 → order m0, m2
+    try testing.expect(opens(&p.bob, ms[7], io)); // adds m4, m5, m6 → five: evicts m0
+    try testing.expectEqual(@as(usize, 4), p.bob.mkskipped.count());
+
+    // The order is part of the encoding: a restored session evicts the same key next.
+    const bytes = try snapshot(&p.bob);
+    defer freeSecret(bytes);
+    var back: Fifo = undefined;
+    try Fifo.fromBytes(testing.allocator, bytes, &back);
+    defer back.deinit(testing.allocator);
+    const again = try snapshot(&back);
+    defer freeSecret(again);
+    try testing.expectEqualSlices(u8, bytes, again);
+
+    // m9 adds m8: the oldest is now m2, in both the original and the restored state.
+    try testing.expect(opens(&p.bob, ms[9], io));
+    try testing.expect(opens(&back, ms[9], io));
+    for ([_]*Fifo{ &p.bob, &back }) |s| {
+        try testing.expect(!opens(s, ms[0], io));
+        try testing.expect(!opens(s, ms[2], io));
+        for ([_]usize{ 4, 5, 6, 8 }) |i| try testing.expect(opens(s, ms[i], io));
+        try testing.expectEqual(@as(usize, 0), s.mkskipped.count());
+        try testing.expectEqual(@as(usize, 0), s.skip_order.items.len);
+    }
+}
+
+test "evict_oldest: max_skip per call still refuses, and a refusal mutates nothing" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p = try seedSignal(Fifo, io);
+    defer p.deinit();
+    const ms = try sendN(&p.alice, 12);
+    defer for (ms) |m| m.deinit(testing.allocator);
+    const before = try snapshot(&p.bob);
+    defer freeSecret(before);
+    try testing.expectError(error.TooManySkippedMessages, p.bob.decrypt(testing.allocator, ms[11].header, ms[11].ciphertext, ms[11].mac, io));
+    const after = try snapshot(&p.bob);
+    defer freeSecret(after);
+    try testing.expectEqualSlices(u8, before, after);
+}

@@ -288,8 +288,12 @@ pub const Receive = union(enum) {
     /// Signal's model (spec §2.6/§3.5): `pn` on the wire; on a new remote
     /// ratchet key the tail of the old receiving chain (up to `pn`) is
     /// skipped into one store of at most `max_skip_store` keys, at most
-    /// `max_skip` per call; a full store REFUSES, it never evicts.
-    spec: struct { max_skip: u32, max_skip_store: usize },
+    /// `max_skip` per call. A full store REFUSES (`evict_oldest = false`, the
+    /// default) or, with `evict_oldest = true`, discards its oldest keys in
+    /// insertion order to make room (XEP-0384 §4.3 "discarded on a FIFO basis";
+    /// python-doubleratchet `max_num_per_session_skipped_keys`). `max_skip`
+    /// per call refuses either way.
+    spec: struct { max_skip: u32, max_skip_store: usize, evict_oldest: bool = false },
     /// vodozemac's Olm model: no `pn`; the old receiving chain is KEPT (the
     /// oldest of `max_chains` is evicted), each chain keeps at most
     /// `max_keys_per_chain` skipped keys (the oldest is dropped), and a
@@ -364,7 +368,8 @@ fn checkSuite(comptime suite: Suite) void {
             std.mem.eql(u8, suite.protection.chacha20poly1305.info, aead_info) and
             suite.receive == .spec and
             suite.receive.spec.max_skip == max_skip and
-            suite.receive.spec.max_skip_store == max_skip_store;
+            suite.receive.spec.max_skip_store == max_skip_store and
+            !suite.receive.spec.evict_oldest;
         if (!same) @compileError("doubleratchet: the name of default_suite is reserved for its parameters");
     }
 }
@@ -391,6 +396,8 @@ pub fn Session(comptime suite: Suite) type {
         const n_chains: usize = if (is_chains) suite.receive.chains.max_chains else 0;
         const n_keys: usize = if (is_chains) suite.receive.chains.max_keys_per_chain else 0;
         const store_cap: usize = if (is_chains) 0 else suite.receive.spec.max_skip_store;
+        /// `.spec` with `evict_oldest`: `skip_order` tracks insertion order.
+        const evicts = !is_chains and suite.receive.spec.evict_oldest;
         const name_tag = suiteTag(suite.name);
 
         const ChainKey = struct { n: u32, mk: [message_key_length]u8 };
@@ -481,6 +488,9 @@ pub fn Session(comptime suite: Suite) type {
         /// `MKSKIPPED` — out-of-order message keys awaiting their message
         /// (`.spec` model; stays empty in `.chains`).
         mkskipped: std.AutoHashMapUnmanaged(SkippedKey, [message_key_length]u8),
+        /// The keys of `mkskipped`, oldest first (`.spec` with `evict_oldest`
+        /// only; stays empty otherwise). Public data: ratchet key + index.
+        skip_order: std.ArrayListUnmanaged(SkippedKey),
         /// Receiving chains, oldest first (`.chains` model; zero-length else).
         chains: [n_chains]Chain,
         chain_count: u32,
@@ -532,6 +542,7 @@ pub fn Session(comptime suite: Suite) type {
                 .pn = 0,
                 .ad = ad,
                 .mkskipped = .empty,
+                .skip_order = .empty,
                 .chains = emptyChains(),
                 .chain_count = 0,
             };
@@ -561,6 +572,7 @@ pub fn Session(comptime suite: Suite) type {
                 .pn = 0,
                 .ad = ad,
                 .mkskipped = .empty,
+                .skip_order = .empty,
                 .chains = emptyChains(),
                 .chain_count = 0,
             };
@@ -591,6 +603,7 @@ pub fn Session(comptime suite: Suite) type {
                 .pn = 0,
                 .ad = ad,
                 .mkskipped = .empty,
+                .skip_order = .empty,
                 .chains = emptyChains(),
                 .chain_count = 0,
             };
@@ -643,6 +656,7 @@ pub fn Session(comptime suite: Suite) type {
                 .pn = 0,
                 .ad = ad,
                 .mkskipped = .empty,
+                .skip_order = .empty,
                 .chains = emptyChains(),
                 .chain_count = 0,
             };
@@ -657,6 +671,7 @@ pub fn Session(comptime suite: Suite) type {
             var it = self.mkskipped.valueIterator();
             while (it.next()) |mk| std.crypto.secureZero(u8, mk);
             self.mkskipped.deinit(allocator);
+            self.skip_order.deinit(allocator);
             std.crypto.secureZero(u8, &self.rk);
             if (self.cks) |*ck| std.crypto.secureZero(u8, ck);
             if (self.ckr) |*ck| std.crypto.secureZero(u8, ck);
@@ -756,6 +771,8 @@ pub fn Session(comptime suite: Suite) type {
             io: std.Io,
         ) DecryptError![]u8 {
             const limits = suite.receive.spec;
+            // With `evict_oldest` a full store makes room at commit instead of refusing.
+            const store_limit: usize = if (evicts) std.math.maxInt(usize) else limits.max_skip_store;
             // 1. Already skipped? Try that stored key first (spec
             //    TrySkippedMessageKeys). Only remove it on a successful open,
             //    so a tampered replay does not consume a still-valid key.
@@ -785,12 +802,12 @@ pub fn Session(comptime suite: Suite) type {
             if (need_ratchet) {
                 // Finish the current receiving chain (skip up to header.pn),
                 // then step the DH ratchet into the sender's new chain.
-                try skipMessageKeys(limits.max_skip, limits.max_skip_store, &work, allocator, &pending, self.mkskipped.count(), header.pn);
+                try skipMessageKeys(limits.max_skip, store_limit, &work, allocator, &pending, self.mkskipped.count(), header.pn);
                 work.pn = work.ns;
                 try dhRatchet(suite.kdf_rk_info, &work, header.dh, io);
             }
             // Skip within the (possibly new) receiving chain up to header.n.
-            try skipMessageKeys(limits.max_skip, limits.max_skip_store, &work, allocator, &pending, self.mkskipped.count(), header.n);
+            try skipMessageKeys(limits.max_skip, store_limit, &work, allocator, &pending, self.mkskipped.count(), header.n);
 
             const ckr = work.ckr orelse return error.MessageKeyNotAvailable;
             const step = kdfCk(ckr);
@@ -800,6 +817,7 @@ pub fn Session(comptime suite: Suite) type {
             // Reserve store space BEFORE opening so the post-open commit of
             // skipped keys cannot fail (keeps commit infallible/atomic).
             try self.mkskipped.ensureUnusedCapacity(allocator, @intCast(pending.items.len));
+            if (evicts) try self.skip_order.ensureUnusedCapacity(allocator, pending.items.len);
 
             const pt = open(allocator, mk, header, ciphertext, mac, &self.ad) catch |e| return e;
 
@@ -807,7 +825,11 @@ pub fn Session(comptime suite: Suite) type {
             work.ckr = step.ck;
             work.nr += 1;
             work.commitTo(self);
-            for (pending.items) |e| self.mkskipped.putAssumeCapacity(e.key, e.mk);
+            if (evicts) {
+                self.commitEvicting(pending.items);
+            } else {
+                for (pending.items) |e| self.mkskipped.putAssumeCapacity(e.key, e.mk);
+            }
             return pt;
         }
 
@@ -1125,12 +1147,23 @@ pub fn Session(comptime suite: Suite) type {
                 std.debug.assert(count <= store_cap);
                 std.mem.writeInt(u32, out[off..][0..4], @intCast(count), .little);
                 off += 4;
-                var it = self.mkskipped.iterator();
-                while (it.next()) |e| {
-                    out[off..][0..key_length].* = e.key_ptr.dh;
-                    std.mem.writeInt(u32, out[off + key_length ..][0..4], e.key_ptr.n, .little);
-                    out[off + key_length + 4 ..][0..message_key_length].* = e.value_ptr.*;
-                    off += skipped_entry_length;
+                if (evicts) {
+                    // Oldest first: the order is state (it decides what is evicted next).
+                    std.debug.assert(self.skip_order.items.len == count);
+                    for (self.skip_order.items) |k| {
+                        out[off..][0..key_length].* = k.dh;
+                        std.mem.writeInt(u32, out[off + key_length ..][0..4], k.n, .little);
+                        out[off + key_length + 4 ..][0..message_key_length].* = self.mkskipped.get(k).?;
+                        off += skipped_entry_length;
+                    }
+                } else {
+                    var it = self.mkskipped.iterator();
+                    while (it.next()) |e| {
+                        out[off..][0..key_length].* = e.key_ptr.dh;
+                        std.mem.writeInt(u32, out[off + key_length ..][0..4], e.key_ptr.n, .little);
+                        out[off + key_length + 4 ..][0..message_key_length].* = e.value_ptr.*;
+                        off += skipped_entry_length;
+                    }
                 }
             }
             std.debug.assert(off == total);
@@ -1231,6 +1264,7 @@ pub fn Session(comptime suite: Suite) type {
                     .pn = std.mem.readInt(u32, counters[8..12], .little),
                     .ad = ad,
                     .mkskipped = .empty,
+                    .skip_order = .empty,
                     .chains = chains_local,
                     .chain_count = count_raw,
                 };
@@ -1249,6 +1283,9 @@ pub fn Session(comptime suite: Suite) type {
                 map.deinit(allocator);
             }
             try map.ensureTotalCapacity(allocator, count_raw);
+            var order: std.ArrayListUnmanaged(SkippedKey) = .empty;
+            errdefer order.deinit(allocator);
+            if (evicts) try order.ensureTotalCapacity(allocator, count);
             for (0..count) |_| {
                 const e = try take(bytes, &off, skipped_entry_length);
                 const key: SkippedKey = .{
@@ -1258,6 +1295,7 @@ pub fn Session(comptime suite: Suite) type {
                 const gop = map.getOrPutAssumeCapacity(key);
                 if (gop.found_existing) return error.InvalidState;
                 gop.value_ptr.* = e[key_length + 4 ..][0..message_key_length].*;
+                if (evicts) order.appendAssumeCapacity(key);
             }
 
             out.* = .{
@@ -1271,15 +1309,47 @@ pub fn Session(comptime suite: Suite) type {
                 .pn = std.mem.readInt(u32, counters[8..12], .little),
                 .ad = ad,
                 .mkskipped = map,
+                .skip_order = order,
                 .chains = chains_local,
                 .chain_count = 0,
             };
+        }
+
+        /// `evict_oldest` commit: the newest `store_cap` of the old and new keys
+        /// survive, the rest are zeroed and dropped oldest first — the same end
+        /// state as python-doubleratchet adding the keys one by one and
+        /// discarding its oldest on overflow. Infallible: capacity was reserved.
+        fn commitEvicting(self: *Self, pending: []const SkippedEntry) void {
+            // More new keys than the store holds: only the newest `store_cap` stay
+            // (the older pending ones are zeroed by the caller's defer).
+            const start = pending.len -| store_cap;
+            const fresh = pending[start..];
+            const overflow = (self.mkskipped.count() + fresh.len) -| store_cap;
+            for (self.skip_order.items[0..overflow]) |old| {
+                if (self.mkskipped.fetchRemove(old)) |kv| {
+                    var mk = kv.value;
+                    std.crypto.secureZero(u8, &mk);
+                }
+            }
+            if (overflow > 0) self.skip_order.replaceRangeAssumeCapacity(0, overflow, &.{});
+            for (fresh) |e| {
+                self.mkskipped.putAssumeCapacity(e.key, e.mk);
+                self.skip_order.appendAssumeCapacity(e.key);
+            }
         }
 
         fn removeSkipped(self: *Self, key: SkippedKey) void {
             if (self.mkskipped.fetchRemove(key)) |kv| {
                 var v = kv.value;
                 std.crypto.secureZero(u8, &v);
+            }
+            if (evicts) {
+                for (self.skip_order.items, 0..) |k, i| {
+                    if (std.meta.eql(k, key)) {
+                        _ = self.skip_order.orderedRemove(i);
+                        break;
+                    }
+                }
             }
         }
     };

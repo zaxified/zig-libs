@@ -66,6 +66,12 @@ is a private copy of `x3dh.generateKeyPair` (same fail-closed `entropy.fill` see
   `MessageAuthenticationFailed`, and nothing is mutated. The `mac_input` bytes are public and heap-owned by the callee's allocator
   argument (the engine frees them).
 - **Receive model `.spec`** (default; OMEMO): Signal's MKSKIPPED logic exactly as documented in the next section.
+- **`.spec` with `evict_oldest = true`** (OMEMO 2, XEP-0384 0.9.1 §4.3; python-doubleratchet behaviour): a store that
+  would exceed `max_skip_store` discards its oldest keys in insertion order instead of refusing the message; when one
+  call skips more than the store holds, only the newest `max_skip_store` keys of that call are kept. The per-call
+  `max_skip` limit still refuses before any derivation. Eviction is committed only after the tag verifies; evicted keys are
+  zeroed. The insertion order is part of the state: version 2 writes the skipped entries oldest first and the decoder
+  rebuilds the order from them. `default_suite` never evicts (refusal, as in the Signal document).
 - **Receive model `.chains`** (Olm), mirroring vodozemac 0.12.0 `src/olm/session/{mod.rs, receiver_chain.rs}` (Apache-2.0,
   read for behaviour): no `pn` on the wire (the engine writes 0 and ignores it); receiving chains are looked up by the
   header's ratchet key; an unknown key performs one DH ratchet step and pushes a NEW chain (the old one is kept, the oldest
