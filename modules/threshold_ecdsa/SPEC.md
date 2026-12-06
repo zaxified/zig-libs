@@ -779,6 +779,16 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
     t = n, with and without aux info and chain code; both sides on the same
     `rand_hash::HashRng` stream) compare every share, public share, chain code and the
     aux info byte for byte, and eleven reconstruct cases compare keys and errors.
+  - *Lockstep driver* (`sim.zig`; the crate's tests use `round_based::sim`). `Sim{
+    allocator, random }` runs every party of a protocol in one process, round by round:
+    `auxInfo` (from `Primes` per party), `keygen`, `presign` (presignatures +
+    `PresignaturePublicData`, then `signWithPresignatures` issues and combines over a
+    `DataToSign`) and `sign` (full signing of an `AnyDataToSign`, with `SignOptions`, e.g. a
+    derivation path). The caller's `std.Random` is drawn party by party in index order, so
+    a seeded run reproduces; on an error `Sim.failure` names the failing party and its
+    blame and no output is left. All secrets sit in one process: tests, examples,
+    simulations, never deployment. Tested for (n, t) = (3, 2) and (2, 2) and with
+    trusted-dealer keys under a derivation path (`sim_test.zig`).
   - *Not here:* key refresh (0.7.0 has aux-info generation only), identifiable abort (not in
     the crate), hardened derivation (impossible without a secret key), n-out-of-n keygen.
   - **Verified in both directions.** Crate → Zig (`protocol_test.zig`, committed

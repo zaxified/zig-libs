@@ -190,7 +190,8 @@ takes a `PrehashedDataToSign` (`signing.AnyDataToSign`). `aux_info.Primes.genera
 the four safe primes aux info needs (minutes; pregenerate them). `cggmp24.spof` is the crate's
 `spof` feature: `TrustedDealer` deals key shares and aux info from one secret key (key
 import) and `reconstructSecretKey` recombines it (key export), both single points of failure
-by design. The API is unreleased; see
+by design. `cggmp24.sim` runs every party of aux info, keygen, presigning and signing in one
+process, for tests and examples. The API is unreleased; see
 `SPEC.md` "cggmp24 layer".
 
 ## Not provided

@@ -28,6 +28,9 @@ pub const hd = @import("cggmp24/hd.zig");
 /// SINGLE POINT OF FAILURE: trusted dealer (key import) and secret-key reconstruction (key
 /// export), the crate's `spof` feature. Read `spof.zig`'s doc before calling anything here.
 pub const spof = @import("cggmp24/spof.zig");
+/// In-process lockstep driver (all parties in one process; tests, examples), the crate's
+/// `round_based::sim` analogue.
+pub const sim = @import("cggmp24/sim.zig");
 
 test {
     _ = params;
@@ -49,6 +52,7 @@ test {
     _ = signing;
     _ = hd;
     _ = spof;
+    _ = sim;
     _ = @import("cggmp24/encoding_test.zig");
     _ = @import("cggmp24/transcript_test.zig");
     _ = @import("cggmp24/protocol_test.zig");
@@ -56,4 +60,5 @@ test {
     _ = @import("cggmp24/hd_test.zig");
     _ = @import("cggmp24/data_to_sign_test.zig");
     _ = @import("cggmp24/spof_test.zig");
+    _ = @import("cggmp24/sim_test.zig");
 }
