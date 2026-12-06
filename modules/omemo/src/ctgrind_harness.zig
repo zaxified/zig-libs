@@ -49,6 +49,39 @@ const payload = omemo.payload;
 const Target = enum { session, device, codec };
 const Taint = enum { yes, no };
 
+/// A `std.Io` whose `randomSecure` hands back DETERMINISTIC bytes (and delegates
+/// the rest to a real inner `std.Io`, same construction as `entropy`'s own
+/// `CountingIo` and bfv's harness): every key the module draws is reproducible,
+/// so the harness's printed output has a stable digest. The bytes are NOT
+/// tainted at the draw (that would taint the public keys derived from them);
+/// the secret fields are tainted in place instead (`taint*` below).
+const SyntheticIo = struct {
+    inner: std.Io,
+    vtable: std.Io.VTable = undefined,
+    counter: u64 = 0,
+
+    fn io(self: *SyntheticIo) std.Io {
+        self.vtable = self.inner.vtable.*;
+        self.vtable.randomSecure = onRandomSecure;
+        self.vtable.swapCancelProtection = onSwapCancelProtection;
+        return .{ .userdata = self, .vtable = &self.vtable };
+    }
+
+    fn onRandomSecure(userdata: ?*anyopaque, buffer: []u8) std.Io.RandomSecureError!void {
+        const self: *SyntheticIo = @ptrCast(@alignCast(userdata.?));
+        self.counter += 1;
+        var st = std.crypto.hash.sha3.Shake256.init(.{});
+        st.update("ctgrind-omemo-harness-entropy-v1");
+        st.update(std.mem.asBytes(&self.counter));
+        st.squeeze(buffer);
+    }
+
+    fn onSwapCancelProtection(userdata: ?*anyopaque, new: std.Io.CancelProtection) std.Io.CancelProtection {
+        const self: *SyntheticIo = @ptrCast(@alignCast(userdata.?));
+        return self.inner.swapCancelProtection(new);
+    }
+};
+
 fn taintBytes(t: Taint, bytes: []u8) void {
     if (t == .yes) std.valgrind.memcheck.makeMemUndefined(bytes);
 }
@@ -106,7 +139,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{}); // global-alloc-ok: one-shot ctgrind diagnostic binary, no caller to take one from
     defer threaded.deinit();
-    const io = threaded.io();
+    var synth: SyntheticIo = .{ .inner = threaded.io() };
+    const io = synth.io();
 
     switch (target) {
         .session => {

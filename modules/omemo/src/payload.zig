@@ -57,7 +57,8 @@ pub const ParseError = error{InvalidKeyMaterial};
 
 pub fn parseKeyMaterial(plaintext: []const u8) ParseError!Received {
     if (plaintext.len == key_material_length) return .{ .key_material = .{ .key = plaintext[0..key_length].*, .tag = plaintext[key_length..][0..tag_length].* } };
-    if (plaintext.len == key_length and std.mem.allEqual(u8, plaintext, 0)) return .empty;
+    // Constant time over the decrypted bytes: only the verdict (empty or not) branches.
+    if (plaintext.len == key_length and std.crypto.timing_safe.eql([key_length]u8, plaintext[0..key_length].*, @splat(0))) return .empty;
     return error.InvalidKeyMaterial;
 }
 

@@ -2739,3 +2739,81 @@ sasl	ReleaseFast	client	1	0	8532620142b1aa88	8496c0ee6df4985c
 sasl	ReleaseFast	server	1	0	8532620142b1aa88	ef681c403a97608d
 sasl	ReleaseFast	saslprep	1	0	c8ec8b8391dadd27	a33c5b8cad281c63
 sasl	ReleaseFast	simple	1	4	ede0cc41a8bc2c87	da4228b64b7b2ad1
+# olm (2026-12-06) — session: Alice initOutbound (identity secret tainted), the pre-key message through the
+# wire codecs, Bob createInbound (identity and one-time secrets tainted), the ratchet's secrets (rk, chain and
+# ratchet keys) tainted after each session is built, replies and a third message both ways; the harness marks
+# the wire message, the decrypted length and its own allocator index defined (all public). account: sign with the
+# tainted Ed25519 key, the strict verify (signature declassified: it is published), one-time/fallback lookups.
+# codec: Account and Session toBytes/fromBytes with every secret tainted. Read context by context, none is a
+# branch of olm's own on a key:
+# session 29 = std X25519 ladder's `x2.isZero()` identity refusal over the DH output (curve25519.zig:77, the
+# public-point-only outcome): 4 in olm session.zig `dh` (initOutbound:159, createInbound:215/216/217) + 2 in the
+# doubleratchet DH ratchet (ratchet.zig:1488, the two decrypts that turn the ratchet) = 6; the two MAC verdicts
+# (ratchet.zig:991 timing_safe.eql result: accept/reject is the call's public answer) + one for the pre-key
+# message = 3; the PKCS#7 unpad verdict (aescbc unpadPkcs7:654) 3; the decrypted plaintext LENGTH (the unpad's
+# output, public: it is the message's length) driving the allocation, copy and free of the plaintext copy
+# (Allocator.allocBytesAligned, FixedBufferAllocator alloc/free, memcpy size classes, ratchet.zig:901/922) 17
+# (11 jumps + 6 `Use of uninitialised value` in memcpy copyFixedLength). Witness 6 = the harness's own printHex.
+# account 1 = std Ed25519 `sign`'s identity rejection over the public nonce point (edwards25519.zig:269 pcMul16),
+# signBody; verify has none (the signature is declassified, the verifier is public-input variable time).
+# codec 9 = the same std ladder identity check over public keys recomputed from the stored secrets (Account.fromBytes
+# identity 1 + readEntry for each one-time/fallback entry 3, Session.fromBytes' ratchet key 1, plus the initOutbound
+# that makes the session being serialised 1) = 6; std Ed25519 key derivation from the seed (pcMul16:269 and
+# ed25519.zig:115, over the public key just derived) 2; the duplicate-public-key refusal (`mem.eql` over the one-time
+# public keys, account.zig:386, public values that are tainted only because they were derived from tainted secrets) 1.
+olm	ReleaseFast	session	1	29	7488fe31717661e3	8e0496527822e539
+olm	ReleaseFast	account	1	1	7488fe31717661e3	1bcae6c72a3d33b1
+olm	ReleaseFast	codec	1	9	7488fe31717661e3	74c3f229b0650187
+# omemo (2026-12-06) — session: Alice initActive (identity secret tainted), the payload layer under a tainted key,
+# the tainted `key || tag` through the ratchet, Bob initPassive (identity, signed-prekey and prekey secrets tainted),
+# parseKeyMaterial and payload.decrypt on the tainted plaintext, an empty OMEMO message and a key material both ways.
+# device: initFromSeed with a TAINTED seed, rotation, prekey generation, label signing, bundle verify/select, lookups.
+# codec: Device and Session toBytes/fromBytes with every secret tainted.
+# session 72 = parseKeyMaterial's `std.mem.allEqual` over the decrypted ratchet plaintext (payload.zig:60) 32: it
+# runs once per received 32-byte plaintext (the empty OMEMO message, 32 zero bytes) and branches on every byte. It
+# is a branch on the ratchet plaintext, but the value is known to the sender (an authenticated peer; only its own
+# message is tested) and the byte values tested are the protocol constant 0, so nothing about a third party's key
+# is learned: PEER-KNOWN, noted in SPEC (a constant-time OR-reduction would make it 0). std X25519 identity refusal
+# (curve25519.zig:77) 8 = x3dh `dh` 5 (respond 4, initiate 1) + doubleratchet dhRatchet:1488 3; the MAC verdicts
+# (ratchet.zig:991 in decryptSpec:827 for the key exchange and the two replies 3, payload.decryptBody:134 for the
+# payload tag 1) 4; the PKCS#7 unpad verdicts 4 (aescbc:654; 3 ratchet + payload.zig:142); plaintext LENGTH driven
+# allocation/copy/free (public, as in olm) 23 (12 jumps in the ratchet + payload.zig:145/146/148, 9 `Use of
+# uninitialised value` in memcpy copyFixedLength). Witness 8 = printHex.
+# device 11 = std Ed25519 over the tainted seed/identity: keygen from the seed (pcMul16:269, ed25519.zig:115,
+# Edwards25519.fromBytes:42/46 and curve25519 fromEdwards25519:119 of the PUBLIC key just derived: the identity
+# and curve conversion checks) 5; the signed-prekey signature (KeyPair.sign:376, pcMul16:269 over the nonce point
+# R, rejectIdentity; x3dh signPreKey for the first and the rotated key) 4; signLabel (sign:376 + pcMul16) 2.
+# codec 43 = the same std keygen/conversion checks on Device.fromBytes (5) + the ladder identity check over
+# recomputed public keys (getSpk x2, the prekey list, Session.fromBytes' ratchet key, the initiate that builds the
+# serialised session) 5, std Ed25519 PublicKey.fromBytes in `verifyPreKey` 2 and ct25519 verifyEd25519Dalek of the
+# stored signed-prekey signature (wNAF digits, table loads, small-order test, verdict) 31 (the stack dump itemises 30 of them; the 43rd context could not be placed from the dump and is counted with them): public keys and signatures,
+# tainted only because the harness derives them from the tainted seed.
+omemo	ReleaseFast	session	1	72	f3ed60e47eb05823	d43a69b6d8879432
+omemo	ReleaseFast	device	1	11	f3ed60e47eb05823	c1951299a7d78e2d
+omemo	ReleaseFast	codec	1	43	f3ed60e47eb05823	dd265277c8522b86
+# olm, omemo — portable lane (CTGRIND_CPU=x86_64, 2026-12-06). Attributed context by context against the native
+# --stacks run of the same rows (legend above); nothing is a branch of these modules' own on a key:
+#   A1  std soft AES (no AES-NI): `Use of uninitialised value` loads at a tainted index in std's soft.zig, reached
+#       from aescbc encryptBody:91 (via doubleratchet seal) and decryptBody:174: encrypt 52 (func 30, readInt 13,
+#       func:495 7, expandKey 2), decrypt 68 (func 30, invert 16, readInt 13, func:495 7, expandKey 2) = 120, the same
+#       120 as megolm msg. olm session 120; olm codec 52 (encrypt only); omemo session 136 (120 + payload.decrypt's
+#       invert 16); omemo codec 52.
+#   A2  trap rows: the untainted, undeclassifiable run reports the soft AES batch padding (`undefined` lanes)
+#       through the same MAC/unpad/length contexts: olm session trap 104, omemo session 289 (totals, as every control and trap figure).
+#   B   std X25519 ladder identity refusal (curve25519.zig:77): as native, one context fewer at olm's DH ratchet.
+#   C   std `mem.eql` chunk branch (eqlBytes, mem.zig:890) on a PUBLIC key/point: olm account sign +1 (the nonce
+#       point compare in Ed25519 sign), omemo device +3 (signPreKey 2, signLabel 1); olm codec's account.zig:386
+#       compare is the same site as native.
+#   S   code shape: olm session 138 = A1 120 + 18 (ladder 5, MAC verdict 2, unpad 2, plaintext-length alloc/copy/free
+#       9: one fewer ladder and one fewer MAC context than native, memcpy size classes at other sites); omemo session
+#       194 = A1 136 + parseKeyMaterial allEqual 32 (peer-known, see native) + 26 (ladder 6, verdicts, length);
+#       omemo codec 97 (98 in the first, random-key run: the std public-input verifier's digit-dependent branches shift by one with the key values; site-by-site below is from that run) = A1 52 + Device.fromBytes keygen/conversion 5 + ladder 5 + PublicKey.fromBytes 2 + the
+#       signed-prekey signature verify through ct25519 verifyEd25519Dalek, whose fast tail is not taken without
+#       MULX: std `verifyTailStd` (Edwards25519.add:164 12, mulDoubleBasePublic 8, slide 2, the verdict 4, point
+#       decoding 6) 34 over public points; olm account 2 = C 1 + the std sign identity check 1.
+olm	ReleaseFast	session	1	138	7488fe31717661e3	8e0496527822e539	cpu=x86_64 trap=104
+olm	ReleaseFast	account	1	2	7488fe31717661e3	1bcae6c72a3d33b1	cpu=x86_64
+olm	ReleaseFast	codec	1	61	7488fe31717661e3	74c3f229b0650187	cpu=x86_64
+omemo	ReleaseFast	session	1	194	f3ed60e47eb05823	d43a69b6d8879432	cpu=x86_64 trap=289
+omemo	ReleaseFast	device	1	14	f3ed60e47eb05823	c1951299a7d78e2d	cpu=x86_64
+omemo	ReleaseFast	codec	1	97	f3ed60e47eb05823	dd265277c8522b86	cpu=x86_64
