@@ -252,6 +252,42 @@ test "decrypt reports InvalidPadding for an authentic message with badly padded 
     try testing.expectError(error.InvalidPadding, in.decrypt(testing.allocator, &msg));
 }
 
+// ── strict signature verification (vodozemac 0.12.0 `verify_strict`) ────
+
+test "SessionKey.decode refuses a signature with a small-order R" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    var out = shim.outboundInit(threaded.io());
+    defer out.deinit();
+    var raw = shim.encodeShared(&try shim.sessionKey(&out));
+    const sig = shim.smallOrderRSignature(&out.signing_key, raw[0..165]);
+    // std's cofactored verify takes this signature; the strict check must not.
+    try sig.verify(raw[0..165], out.signing_key.public_key);
+    raw[165..229].* = sig.toBytes();
+    try testing.expectError(error.InvalidSignature, shim.decodeShared(&raw));
+}
+
+test "decrypt refuses a small-order-R signature before it looks at the MAC" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    var out = shim.outboundInit(threaded.io());
+    defer out.deinit();
+    var in = try shim.fromSessionKey(try shim.sessionKey(&out));
+    defer in.deinit();
+
+    var msg: message.Message = .{
+        .message_index = 0,
+        .ciphertext = try testing.allocator.dupe(u8, &@as([16]u8, @splat(1))),
+        .mac = @splat(0), // wrong on purpose: only the signature check can refuse first
+        .signature = undefined,
+    };
+    defer msg.deinit(testing.allocator);
+    const sig_input = try msg.signatureBytes(testing.allocator);
+    defer testing.allocator.free(sig_input);
+    msg.signature = shim.smallOrderRSignature(&out.signing_key, sig_input).toBytes();
+    try testing.expectError(error.InvalidSignature, in.decrypt(testing.allocator, &msg));
+}
+
 // ── pickles ─────────────────────────────────────────────────────────────
 
 test "a bare six-byte header is judged by magic, then kind, before its length" {

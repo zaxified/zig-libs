@@ -35,6 +35,7 @@ const b64ct = @import("b64ct").standard_no_pad;
 const burn = @import("burn.zig");
 
 const Ed25519 = std.crypto.sign.Ed25519;
+const edverify = @import("edverify.zig");
 
 pub const share_version: u8 = 0x02;
 pub const export_version: u8 = 0x01;
@@ -152,7 +153,7 @@ pub const SessionKey = struct {
 
         const pk = Ed25519.PublicKey.fromBytes(signing_key.*) catch return error.InvalidPublicKey;
         const sig = Ed25519.Signature.fromBytes(sig_bytes);
-        sig.verify(signed_part, pk) catch return error.InvalidSignature;
+        edverify.verifyStrict(sig, signed_part, pk) catch return error.InvalidSignature;
 
         decodeSignedPartUnchecked(signed_part, &out.inner);
         out.signature = sig_bytes;
