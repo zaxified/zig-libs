@@ -212,9 +212,13 @@ noinline fn generateKeySharesBody(
     var done: usize = 0;
     errdefer for (out_aux[0..done]) |*a| a.deinit();
     for (out_aux, primes) |*a, *pr| {
+        // From the assignment on, `a.deinit()` (the errdefer above) owns both buffers: no
+        // loop-level errdefer may free them too (a failing `validate` was a double free).
         const nd = try allocator.dupe(Int, n_list);
-        errdefer allocator.free(nd);
-        const pd = try allocator.dupe(protocol.PedersenParams, ped);
+        const pd = allocator.dupe(protocol.PedersenParams, ped) catch |e| {
+            allocator.free(nd);
+            return e;
+        };
         a.* = .{ .allocator = allocator, .p = pr.p, .q = pr.q, .n = nd, .pedersen = pd };
         done += 1;
         // DirtyAuxInfo::validate, as KeyShare::from_parts runs it

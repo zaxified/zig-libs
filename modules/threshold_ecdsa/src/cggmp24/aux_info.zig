@@ -79,8 +79,11 @@ pub const Primes = struct {
     /// remainder computed, one branch on the joint verdict) and Miller-Rabin is the
     /// constant-time `DynModint.isProbablePrime` (64 rounds each, worst case 4^-64; the
     /// crate runs Baillie-PSW, which montint does not have — its SPEC, "What is
-    /// deliberately not done"). What a timing observer learns is about REJECTED
-    /// candidates only. Retries the (2^-1500) case `p = q` or `p̂ = q̂`, which `Party.init`
+    /// deliberately not done"). The sieve is constant time and the kept candidate's
+    /// Miller-Rabin runs leak only what `isProbablePrime` documents (montint `dyn.zig`): the
+    /// number of squarings, i.e. the 2-adic valuation of `x − 1` and `p − 1` (a couple of
+    /// bits, e.g. `p mod 8`); everything else a timing observer learns concerns REJECTED
+    /// candidates. Retries the (2^-1500) case `p = q` or `p̂ = q̂`, which `Party.init`
     /// refuses. The result in `out` is the caller's secret: `wipe` it. The stack is burned
     /// on return.
     pub fn generate(random: std.Random, out: *Primes) void {
@@ -118,7 +121,9 @@ const safe_prime_mr_rounds = 64;
 /// `bits` a multiple of 8, at least 128 (every candidate then exceeds the sieve's largest
 /// prime, so a zero remainder is a proper factor). Composed from `montint.prime`
 /// (`sieveRejectsCt`) and `DynModint.isProbablePrime`; montint has no safe-prime drawer of
-/// its own (montint SPEC § "Backlog / deferred").
+/// its own (montint SPEC § "Backlog / deferred"). Does NOT burn the stack: Montgomery
+/// temporaries of the kept prime stay there — call `Primes.generate`, or `burn.stack`
+/// after it.
 pub fn generateSafePrime(comptime bits: usize, random: std.Random, out: *Int) void {
     comptime std.debug.assert(bits % 8 == 0 and bits >= 128);
     const len = bits / 8;

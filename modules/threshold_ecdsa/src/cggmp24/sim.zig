@@ -167,6 +167,7 @@ pub const Sim = struct {
         out_presigs: []signing.Presignature,
         out_public: *signing.PresignaturePublicData,
     ) Error!void {
+        self.failure = null;
         if (out_presigs.len != signers.len) return error.InvalidInput;
         errdefer for (out_presigs) |*p| p.wipe();
         _ = try self.runSigning(sid, signers, shares, aux, null, options, out_presigs, out_public);
