@@ -26,6 +26,13 @@ directory.
 
 ### Collection-wide notes (belong to no single module)
 
+- **`dkg` is merged into [`threshold_ecdsa`](modules/threshold_ecdsa) (2026-12-07) — BREAKING for its consumers.**
+  `threshold_ecdsa` is now CGGMP24 as the Rust crate cggmp24 0.7.0 builds it (its GG18/GG20 layer is
+  removed, its `cggmp24` namespace is the module root), and `dkg`'s key maintenance lives there:
+  `dkg.share_refresh` → `threshold_ecdsa.refresh.shares`, `dkg.EcdsaRefresh` → `threshold_ecdsa.refresh.Party`,
+  `dkg.EcdsaReshare` → `threshold_ecdsa.reshare.Party`, `dkg.ReshareParams` / `ReshareDealer` /
+  `ReshareReceiver` → `threshold_ecdsa.reshare.feldman.Params` / `Dealer` / `Receiver`. The full mapping is
+  in `threshold_ecdsa`'s CHANGELOG. `dkg`'s own history is in git; its CHANGELOG is removed with the module.
 - **`NEW-MODULES.md` (2026-11-15):** accepted ideas for modules that do not exist yet (`arrow`, `parquet`, `proxyproto`) have a file of their own instead of being parked in an unrelated module's Backlog.
 - **Zig 0.17.1 or newer is required (2026-11-10) — BREAKING for consumers still on 0.17.0.** Zig 0.17.0
   lowers a signed → narrower-unsigned `@intCast`/`std.math.cast` as LLVM `trunc nsw`

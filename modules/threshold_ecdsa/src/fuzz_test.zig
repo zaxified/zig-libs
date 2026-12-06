@@ -1,20 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-//! Shared plumbing for threshold_ecdsa's deterministic fuzz driver (added, the jwt pattern). The harness BODIES stay beside their corpora in
-//! `root.zig`, `zkproofs.zig`, `aux_proofs.zig`, `ecproofs.zig` and
-//! `presign.zig`; each is generic over its source of choices
-//! (`fn(comptime S, *S, gpa)`), `testing.fuzz` hands it a `std.testing.Smith`
-//! (one `slice` first, so corpus seeds replay as before), the driver a PRNG.
+//! Shared plumbing for threshold_ecdsa's deterministic fuzz driver (the jwt pattern). The
+//! harness bodies stay beside their corpora; each is generic over its source of choices
+//! (`fn(comptime S, *S, gpa)`), `testing.fuzz` hands it a `std.testing.Smith` (one `slice`
+//! first, so corpus seeds replay as before), the driver a PRNG.
 //!
-//! Driver: `TECDSA_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `_ONLY`
-//! selects a harness by name, `_MS`, `_SEEDFILE`, `_INPUT` as documented
-//! there). Harness names: `tecdsa-feldman`, `tecdsa-public-keys`,
-//! `tecdsa-aux-params`, `tecdsa-key-share`, `tecdsa-element`,
-//! `tecdsa-ec-proofs`, `tecdsa-range-proof`, `tecdsa-mta-proof`,
-//! `tecdsa-mta-proof-wc`, `tecdsa-mod-proof`, `tecdsa-prm-proof`,
-//! `tecdsa-pdl-proof`, `tecdsa-fac-proof`, `tecdsa-presig`, `tecdsa-combine`;
-//! the cggmp24 layer's binary decoders are `tecdsa-cggmp24-<kind>`
-//! (`cggmp24/codec_test.zig`).
+//! Driver: `TECDSA_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `_ONLY` selects a
+//! harness by name, `_MS`, `_SEEDFILE`, `_INPUT` as documented there). Harness names: the
+//! binary decoders of `codec.zig` are `tecdsa-cggmp24-<kind>` (`codec_test.zig`); the
+//! resharing receiver is `tecdsa-reshare-receive` (`reshare_fuzz_test.zig`).
 
 const std = @import("std");
 const testing = std.testing;

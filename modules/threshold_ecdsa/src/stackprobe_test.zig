@@ -1,39 +1,33 @@
 // SPDX-License-Identifier: MIT
 
-//! Dead-stack residue probe for the signing path (`presign.Party` rounds,
-//! `finish`, `signShare`), kept in the module per `CONVENTIONS.md` §9.
+//! Dead-stack residue probe for the `threshold_ecdsa` entry points that touch a secret,
+//! kept in the module per `CONVENTIONS.md` §9. Covered: the Feldman resharing layer
+//! (`reshare.feldman.Dealer.init` / `deal`, `reshare.feldman.Receiver.finish`). NOT yet
+//! covered (the cggmp24 campaign's grade-evidence phase): the keygen / aux-info / signing
+//! parties, `refresh.shares.Party.init` / `round3` / `finish` and the composed drivers
+//! `refresh.Party` / `reshare.Party`, whose aux-info parts run on 3072-bit primes. Their
+//! burns (`common.prove_stack_burn` and the per-file constants) are sized, not yet probed.
 //!
-//! Method as `p256`'s `stackprobe_test.zig`(the
-//! earlier "scan a local buffer at the call's depth" form was blind to the top
-//! few hundred bytes of the measured call): paint a stack region below the
-//! probe, run one call under a `PAD`-deep shim, snapshot the region and look for
-//! secrets in the snapshot. ReleaseFast/ReleaseSmall only — Debug and
-//! ReleaseSafe fill `undefined` with 0xaa, so the scan cannot see a dead frame
-//! there.
+//! Method as `p256`'s `stackprobe_test.zig` (direct region): paint a stack region below
+//! the probe, run one call under a `PAD`-deep shim, snapshot the region and look for
+//! secrets in the snapshot — every 16-byte window of every secret's big-endian,
+//! little-endian and in-memory image, and of every byte the call drew from its
+//! `std.Random`. ReleaseFast/ReleaseSmall only — Debug and ReleaseSafe fill `undefined`
+//! with 0xaa.
 //!
-//! The needles differ from bip340's fixed list: a party draws dozens of
-//! secrets per round (nonces, Paillier randomness, proof masks), too many to
-//! re-derive by hand. So every byte the party's `std.Random` hands out is
-//! recorded, and every 16-byte window of that stream is a needle, beside the
-//! long-lived secrets read from the party after the call (key share, Paillier
-//! secret key, the round's `Secrets`) in their big-endian, little-endian and
-//! in-memory images. A 16-byte window of random data on the dead stack is a
-//! verbatim copy of a secret; windows with fewer than 10 distinct bytes
-//! (zero padding of wide integers) are not needles.
-//!
-//! ⛔ A zero is only readable next to the two controls in the same binary: a
-//! NEGATIVE control (a call that never sees a secret, must find 0) and a
-//! POSITIVE control (a call that parks a secret in a local, must find it).
+//! ⛔ A zero is only readable next to the two controls in the same binary: a NEGATIVE
+//! control (a call that never sees a secret, must find 0) and a POSITIVE control (a call
+//! that parks a secret in a local, must find it).
 
 const std = @import("std");
+const protocol = @import("protocol.zig");
+const spof = @import("spof.zig");
 const builtin = @import("builtin");
-const paillier = @import("paillier");
-const root = @import("root.zig");
-const presign = @import("presign.zig");
-const signing = @import("signing.zig");
-const Scalar = root.Scalar;
+const feldman = @import("reshare_feldman.zig");
+const Fq = protocol.Fq;
+const CoreKeyShare = protocol.CoreKeyShare;
 
-const WINDOW = 2 * 1024 * 1024;
+const WINDOW = 4 * 1024 * 1024;
 
 /// true: print every call's copies and dirty depth (to size a burn). A
 /// passing test must print nothing: the lane counts stderr as a FAIL.
@@ -160,49 +154,18 @@ const Needles = struct {
         }
     }
 
-    fn addScalar(self: *Needles, name: []const u8, s: Scalar) void {
-        const be = s.toBytes(.big);
+    fn addSecret(self: *Needles, name: []const u8, be: *const [32]u8) void {
         var le: [32]u8 = undefined;
         for (be, 0..) |b, i| le[31 - i] = b;
+        const s = Fq.fromBytes(be.*, .big) catch Fq.zero;
         const a = self.arena.allocator();
-        self.add(a.print("{s} BE", .{name}) catch @panic("probe OOM"), &be);
+        self.add(a.print("{s} BE", .{name}) catch @panic("probe OOM"), a.dupe(u8, be) catch @panic("probe OOM"));
         self.add(a.print("{s} LE", .{name}) catch @panic("probe OOM"), a.dupe(u8, &le) catch @panic("probe OOM"));
         self.add(a.print("{s} mem", .{name}) catch @panic("probe OOM"), a.dupe(u8, std.mem.asBytes(&s)) catch @panic("probe OOM"));
     }
 
     fn addRaw(self: *Needles, name: []const u8, bytes: []const u8) void {
         self.add(name, self.arena.allocator().dupe(u8, bytes) catch @panic("probe OOM"));
-    }
-
-    fn addKeyShare(self: *Needles, share: *const root.KeyShare) void {
-        self.addScalar("x_i (key share)", share.secret_share);
-        self.addRaw("message seed", &share.message_seed);
-        // Ed25519's expanded key: the clamped scalar and the nonce prefix.
-        // (The second half of a 64-byte `SecretKey` is the PUBLIC key.)
-        var az: [64]u8 = undefined;
-        std.crypto.hash.sha2.Sha512.hash(&share.message_seed, &az, .{});
-        self.addRaw("message key az (unclamped)", &az);
-        az[0] &= 248;
-        az[31] &= 127;
-        az[31] |= 64;
-        self.addRaw("message key a (clamped)", az[0..32]);
-        const sk = &share.paillier_secret;
-        self.addRaw("paillier lambda", std.mem.asBytes(&sk.lambda));
-        self.addRaw("paillier mu", std.mem.asBytes(&sk.mu));
-        if (sk.crt) |*crt| self.addRaw("paillier crt (p,q-derived)", std.mem.asBytes(crt));
-    }
-
-    fn addParty(self: *Needles, p: *const presign.Party) void {
-        self.addKeyShare(&p.share);
-        const s = &p.secrets;
-        self.addScalar("k_i", s.k);
-        self.addScalar("gamma_i", s.gamma);
-        self.addScalar("w_i", s.w);
-        self.addScalar("ell_i", s.ell);
-        self.addScalar("delta_i", s.delta);
-        self.addScalar("sigma_i", s.sigma);
-        self.addRaw("gamma blind", &s.gamma_blind);
-        self.addRaw("r_k (Paillier randomness of c_k)", std.mem.asBytes(&s.r_k));
     }
 
     /// Drops every needle window that also occurs in `public` — bytes the
@@ -290,771 +253,129 @@ noinline fn callLeaky() void {
     std.mem.doNotOptimizeAway(&local);
 }
 
-// ── the signing session ──────────────────────────────────────────────────
+// ── resharing (Feldman layer), one dealer or receiver call at a time ─────────────────────
 
-const t = 2;
-var parties: [t]presign.Party = undefined;
-var outs: [t]?presign.Outbox = @splat(null);
-var inboxes: [t]std.ArrayList([]const u8) = @splat(.empty);
-var presigs: [t]presign.Presignature = undefined;
-var share_bytes: [t][]u8 = undefined;
-const probe_msg = "threshold_ecdsa dead-stack probe";
+const Rs = struct {
+    const old_n = 3;
+    const new_n = 3;
+    const dealer_ids = [_]u16{ 0, 2 };
+    var old: [old_n]CoreKeyShare = undefined;
+    var params: feldman.Params = undefined;
+    var dealers: [dealer_ids.len]feldman.Dealer = undefined;
+    /// Copies of every dealer's coefficients, taken before `deal` wipes them.
+    var coefs: [dealer_ids.len][2][32]u8 = undefined;
+    /// shares[old][new]
+    var shares: [old_n][new_n]feldman.DealtShare = undefined;
+    var dealings: [old_n]feldman.Dealing = @splat(.{ .commitments = &.{} });
+    var mine: [old_n]feldman.DealtShare = undefined;
+    var receiver: feldman.Receiver = undefined;
+    var new: [new_n]CoreKeyShare = undefined;
+    var cur: usize = 0;
 
-var probe_shares: []root.KeyShare = undefined;
-var probe_indices: [t]u32 = undefined;
+    noinline fn dealerInit() void {
+        feldman.Dealer.init(std.testing.allocator, &old[dealer_ids[cur]], &params, recorder.random(), &dealers[cur]) catch @panic("Dealer.init");
+    }
+    noinline fn deal() void {
+        const i = dealer_ids[cur];
+        dealings[i] = dealers[cur].deal(&shares[i]) catch @panic("Dealer.deal");
+    }
+    noinline fn finish() void {
+        receiver.finish(&dealings, &mine, &new[cur]) catch @panic("Receiver.finish");
+    }
 
-/// The party index of the next `callX()` (the measured calls take no argument).
-var cur_i: usize = 0;
+    fn fill(n: *Needles) void {
+        for (&old) |*s| n.addSecret("old x_i", &s.x);
+        for (&coefs) |*cs| for (cs) |*c| n.addSecret("dealer coefficient", c);
+        for (&shares) |*row| for (row) |*s| n.addSecret("dealt share", &s.s);
+    }
 
-noinline fn callInit() void {
-    const i = cur_i;
-    presign.Party.init(std.testing.allocator, &probe_shares[i], &probe_indices, @splat(0x33), &parties[i]) catch @panic("init");
-}
+    fn fillNew(n: *Needles) void {
+        fill(n);
+        for (new[0 .. cur + 1]) |*s| n.addSecret("new x'_j", &s.x);
+    }
+};
 
-noinline fn callAdvance() void {
-    const i = cur_i;
-    outs[i] = parties[i].advance(inboxes[i].items, recorder.random()) catch @panic("advance");
-}
-
-noinline fn callFinish() void {
-    const i = cur_i;
-    parties[i].finish(inboxes[i].items, &presigs[i]) catch @panic("finish");
-}
-
-var presig_bytes: []u8 = undefined;
-var pool: presign.PresignaturePool = undefined;
-var pool_id: [32]u8 = undefined;
-
-noinline fn callPresigToBytes() void {
-    presig_bytes = presigs[0].toBytesAlloc(std.testing.allocator) catch @panic("toBytesAlloc");
-    presigs[0].deinit();
-}
-noinline fn callPresigFromBytes() void {
-    presign.Presignature.fromBytesAlloc(std.testing.allocator, presig_bytes, &presigs[0]) catch @panic("fromBytesAlloc");
-}
-noinline fn callPoolPut() void {
-    pool_id = pool.put(std.testing.allocator, &presigs[1]) catch @panic("pool.put"); // deinits it
-}
-noinline fn callPoolTake() void {
-    if (!(pool.take(std.testing.allocator, pool_id, &presigs[1]) catch @panic("pool.take"))) @panic("pool.take: missing");
-}
-
-noinline fn callSignShare() void {
-    const i = cur_i;
-    share_bytes[i] = presigs[i].signShare(.{ .bytes = probe_msg }) catch @panic("signShare");
-}
-
-test "STACKPROBE: no secret on the dead stack after presign rounds, finish and signShare" {
+test "STACKPROBE: no secret on the dead stack after any reshare dealer or receiver call" {
     if (builtin.mode == .debug or builtin.mode == .safe) return error.SkipZigTest;
     const allocator = std.testing.allocator;
-
-    var prng = std.Random.DefaultPrng.init(0x737461636b70726f); // "stackpro"
-    const kg = try signing.testKeygen(allocator, prng.random(), 2, 3);
-    defer kg.deinit(allocator);
-
-    recorder = .{ .csprng = .init(@splat(0x5a)) };
+    recorder = .{ .csprng = .init(@splat(0x3d)) };
     defer {
         recorder.log.deinit(std.heap.page_allocator);
         recorder.draws.deinit(std.heap.page_allocator);
     }
-
-    probe_shares = kg.key_shares;
-    probe_indices = .{ kg.key_shares[0].index, kg.key_shares[1].index };
-    defer for (&inboxes) |*b| b.deinit(allocator);
+    {
+        var prng = std.Random.DefaultCsprng.init(@splat(0x3e));
+        const dealer: spof.TrustedDealer = .{ .n = Rs.old_n, .t = 2 };
+        try dealer.generateCoreShares(allocator, prng.random(), &Rs.old);
+    }
+    defer for (&Rs.old) |*s| s.deinit();
+    Rs.params = .{
+        .old_t = 2,
+        .old_public_shares = Rs.old[0].public_shares,
+        .shared_public_key = Rs.old[0].shared_public_key,
+        .dealers = &Rs.dealer_ids,
+        .new_t = 2,
+        .new_n = Rs.new_n,
+    };
+    @memset(std.mem.asBytes(&Rs.coefs), 0);
+    @memset(std.mem.asBytes(&Rs.shares), 0);
 
     var total: usize = 0;
     var label_buf: [64]u8 = undefined;
-    for (0..t) |i| {
-        var n = Needles.init();
-        defer n.deinit();
-        n.addKeyShare(&kg.key_shares[i]);
-        cur_i = i;
-        region_lo = stackHere() - PAD - WINDOW;
-        measure(callInit);
-        total += analyse(try std.mem.print(&label_buf, "init party {d}", .{i}), &n).copies;
+    var built: usize = 0;
+    defer for (Rs.dealers[0..built]) |*d| d.deinit();
+    for (0..Rs.dealer_ids.len) |k| {
+        Rs.cur = k;
+        total += probePlain(try std.mem.print(&label_buf, "Dealer.init {d}", .{k}), Rs.dealerInit, Rs.fill);
+        built += 1;
+        for (Rs.dealers[k].coefs, &Rs.coefs[k]) |*c, *o| o.* = c.*;
     }
-    defer for (&parties) |*p| p.deinit();
 
-    // Controls.
+    // Controls (after init: the needles are the old shares and the coefficients).
     {
         var n = Needles.init();
         defer n.deinit();
-        n.addParty(&parties[0]);
+        Rs.fill(&n);
         region_lo = stackHere() - PAD - WINDOW;
         measure(callInnocent);
         try std.testing.expectEqual(@as(usize, 0), analyse("NEG control", &n).copies);
-        leak_src = parties[0].share.secret_share.toBytes(.big);
+        leak_src = Rs.coefs[0][1];
         measure(callLeaky);
         quiet = true;
         defer quiet = false;
         try std.testing.expect(analyse("POS control", &n).copies >= 1);
     }
 
-    for (1..7) |round| {
-        for (0..t) |i| {
-            cur_i = i;
-            region_lo = stackHere() - PAD - WINDOW;
-            measure(callAdvance);
-            var n = Needles.init();
-            defer n.deinit();
-            n.addParty(&parties[i]);
-            n.addRng();
-            total += analyse(try std.mem.print(&label_buf, "round {d} party {d}", .{ round, i }), &n).copies;
-        }
-        for (&inboxes) |*b| b.clearRetainingCapacity();
-        for (0..t) |from| {
-            for (outs[from].?.messages) |m| {
-                for (0..t) |to| {
-                    if (to == from) continue;
-                    if (m.to == null or m.to.? == parties[to].share.index) try inboxes[to].append(allocator, m.bytes);
-                }
-            }
-        }
-        // The inboxes point into these outboxes: kept until the end.
-        if (round == 6) break;
-        held_rounds[round - 1] = outs;
+    for (0..Rs.dealer_ids.len) |k| {
+        Rs.cur = k;
+        total += probePlain(try std.mem.print(&label_buf, "Dealer.deal {d}", .{k}), Rs.deal, Rs.fill);
     }
-    for (0..t) |i| {
-        var n = Needles.init();
-        defer n.deinit();
-        n.addParty(&parties[i]);
-        n.addRng();
-        cur_i = i;
-        region_lo = stackHere() - PAD - WINDOW;
-        measure(callFinish);
-        n.addScalar("presig k_i", presigs[i].k);
-        n.addScalar("presig sigma_i", presigs[i].sigma);
-        total += analyse(try std.mem.print(&label_buf, "finish party {d}", .{i}), &n).copies;
+    var finished: usize = 0;
+    defer for (Rs.new[0..finished]) |*s| s.deinit();
+    for (0..Rs.new_n) |j| {
+        Rs.cur = j;
+        try feldman.Receiver.init(allocator, &Rs.params, @intCast(j), &Rs.receiver);
+        defer Rs.receiver.deinit();
+        for (0..Rs.old_n) |i| Rs.mine[i] = Rs.shares[i][j];
+        total += probePlain(try std.mem.print(&label_buf, "Receiver.finish {d}", .{j}), Rs.finish, Rs.fillNew);
+        finished += 1;
     }
-    // The codec (party 0) and the pool (party 1): encoding consumes the
-    // presignature, so its secrets are taken as needles before the call and
-    // decoding/taking restores it for `signShare` below.
-    var mem = presign.MemoryPresignatureStore.init(allocator);
-    defer mem.deinit();
-    pool = .{ .store = mem.store() };
-    for (0..t) |i| {
-        var n = Needles.init();
-        defer n.deinit();
-        n.addScalar("presig k_i", presigs[i].k);
-        n.addScalar("presig sigma_i", presigs[i].sigma);
-        n.addRaw("presig message seed", &presigs[i].message_seed);
-        n.addRng();
-        const steps = if (i == 0)
-            [2]struct { []const u8, *const fn () void }{ .{ "Presignature.toBytesAlloc", callPresigToBytes }, .{ "Presignature.fromBytesAlloc", callPresigFromBytes } }
-        else
-            [2]struct { []const u8, *const fn () void }{ .{ "PresignaturePool.put", callPoolPut }, .{ "PresignaturePool.take", callPoolTake } };
-        for (steps) |step| {
-            region_lo = stackHere() - PAD - WINDOW;
-            measure(step[1]);
-            total += analyse(step[0], &n).copies;
-        }
-    }
-    allocator.free(presig_bytes);
-
-    for (0..t) |i| {
-        var n = Needles.init();
-        defer n.deinit();
-        n.addKeyShare(&parties[i].share);
-        n.addScalar("presig k_i", presigs[i].k);
-        n.addScalar("presig sigma_i", presigs[i].sigma);
-        n.addRng();
-        cur_i = i;
-        region_lo = stackHere() - PAD - WINDOW;
-        measure(callSignShare);
-        total += analyse(try std.mem.print(&label_buf, "signShare party {d}", .{i}), &n).copies;
-    }
-    for (held_rounds) |r| for (r) |o| if (o) |b| b.deinit(allocator);
-    for (outs) |o| if (o) |b| b.deinit(allocator);
-    for (&presigs, share_bytes) |*p, b| {
-        p.public.allocator.free(b);
-        p.deinit();
-    }
-    if (verbose or total != 0) std.debug.print("TOTAL residue copies: {d}\n", .{total});
+    std.crypto.secureZero(u8, std.mem.asBytes(&Rs.mine));
+    if (verbose or total != 0) std.debug.print("TOTAL residue copies (reshare): {d}\n", .{total});
     try std.testing.expectEqual(@as(usize, 0), total);
 }
 
-var held_rounds: [5][t]?presign.Outbox = @splat(@splat(null));
-
-// ── the building blocks and the key material ─────────────────────────────
-
-const mta = root.mta;
-const zkproofs = root.zkproofs;
-const ecproofs = root.ecproofs;
-const aux_proofs = root.aux_proofs;
-const fac_proof = root.fac_proof;
-const vectors = @import("tsslib_vectors.zig");
-
-var arena_state: std.heap.ArenaAllocator = undefined;
-fn arena() std.mem.Allocator {
-    return arena_state.allocator();
-}
-
-/// Inputs and outputs of the probed calls, in static memory the scan never
-/// reads, so what the scan finds is what the call itself left behind.
-const Io = struct {
-    share_a: *const root.KeyShare = undefined,
-    share_b: *const root.KeyShare = undefined,
-    pk_a: paillier.PublicKey = undefined,
-    aux_b: root.AuxParams = undefined,
-    a: Scalar = undefined,
-    b: Scalar = undefined,
-    coeffs: [2]Scalar = undefined,
-    alice: mta.AliceInitChecked = undefined,
-    bob: mta.BobResponseChecked = undefined,
-    alice_plain: mta.AliceInit = undefined,
-    bob_plain: mta.BobResponse = undefined,
-    alpha: Scalar = undefined,
-    opened: mta.DecryptionWithRandomness = undefined,
-    mta_proof: zkproofs.MtaProof = undefined,
-    split: root.SplitResult = undefined,
-    reconstructed: Scalar = undefined,
-    key_shares: []root.KeyShare = undefined,
-    ks_bytes: []u8 = undefined,
-    ks_back: root.KeyShare = undefined,
-    child: root.KeyShare = undefined,
-    tweak: Scalar = undefined,
-    p: [128]u8 = undefined,
-    q: [128]u8 = undefined,
-    tp: [128]u8 = undefined,
-    tq: [128]u8 = undefined,
-    blum: root.PaillierBlumKey = undefined,
-    aux_gen: root.AuxParamsWithTrapdoor = undefined,
-    aux_plain: root.AuxParams = undefined,
-    lambda_in: root.AuxFe = undefined,
-    lambda: root.AuxFe = undefined,
-    seed: [32]u8 = undefined,
-    local: root.aux_info.LocalAux = undefined,
-    seed_move: [32]u8 = undefined,
-    g_point: root.Element = undefined,
-    x_point: root.Element = undefined,
-    b_point: root.Element = undefined,
-    r_point: root.Element = undefined,
-    s_point: root.Element = undefined,
-    t_point: root.Element = undefined,
-    dealer_paillier: [2]paillier.KeyPair = undefined,
-    dealer_aux: [2]root.AuxParams = undefined,
-    dealer_seeds: [2][32]u8 = undefined,
-    fac: fac_proof.FacProof = undefined,
-    sink: usize = 0,
-};
-var io: Io = .{};
-
-fn ctx() []const u8 {
-    return "stackprobe ctx";
-}
-
-noinline fn callMtaAliceInit() void {
-    io.alice_plain = mta.mtaAliceInit(&io.a, io.pk_a, recorder.random()) catch @panic("mtaAliceInit");
-}
-noinline fn callMtaAliceInitChecked() void {
-    mta.mtaAliceInitChecked(&io.a, io.pk_a, recorder.random(), &io.alice) catch @panic("mtaAliceInitChecked");
-}
-noinline fn callMtaBobResponse() void {
-    mta.mtaBobResponse(&io.b, io.alice.c_a, io.pk_a, recorder.random(), &io.bob_plain) catch @panic("mtaBobResponse");
-}
-noinline fn callMtaBobResponseChecked() void {
-    mta.mtaBobResponseChecked(&io.b, io.alice.c_a, io.pk_a, recorder.random(), &io.bob) catch @panic("mtaBobResponseChecked");
-}
-noinline fn callMtaAliceFinalize() void {
-    mta.mtaAliceFinalize(io.bob.c_b, &io.share_a.paillier_secret, &io.alpha) catch @panic("mtaAliceFinalize");
-}
-noinline fn callMtaAliceFinalizeVerified() void {
-    mta.mtaAliceFinalizeVerified(io.bob.c_b, &io.share_a.paillier_secret, &io.alpha) catch @panic("mtaAliceFinalizeVerified");
-}
-noinline fn callMtaAliceFinalizeChecked() void {
-    mta.mtaAliceFinalizeChecked(io.alice.c_a, io.bob.c_b, io.mta_proof, &io.share_a.paillier_secret, io.pk_a, io.aux_b, ctx(), &io.alpha) catch @panic("mtaAliceFinalizeChecked");
-}
-noinline fn callDecryptWithRandomness() void {
-    mta.decryptWithRandomness(&io.share_a.paillier_secret, io.pk_a, io.alice.c_a, &io.opened) catch @panic("decryptWithRandomness");
-}
-noinline fn callProveAliceRange() void {
-    const proof = zkproofs.proveAliceRange(arena(), &io.a, &io.alice.r_a, io.pk_a, io.aux_b, ctx(), recorder.random()) catch @panic("proveAliceRange");
-    io.sink +%= proof.s1.len;
-}
-noinline fn callProvePdl() void {
-    const proof = zkproofs.provePdl(arena(), &io.a, &io.alice.r_a, io.pk_a, io.aux_b, io.g_point, io.x_point, ctx(), recorder.random()) catch @panic("provePdl");
-    io.sink +%= @intFromPtr(&proof);
-}
-noinline fn callProveBobMta() void {
-    io.mta_proof = zkproofs.proveBobMta(arena(), &io.b, &io.bob.beta_prime, &io.bob.r_b, io.alice.c_a, io.bob.c_b, io.pk_a, io.aux_b, ctx(), recorder.random()) catch @panic("proveBobMta");
-}
-noinline fn callProveBobMtaWc() void {
-    const proof = zkproofs.proveBobMtaWc(arena(), &io.b, &io.bob.beta_prime, &io.bob.r_b, io.alice.c_a, io.bob.c_b, io.pk_a, io.aux_b, io.b_point, ctx(), recorder.random()) catch @panic("proveBobMtaWc");
-    io.sink +%= @intFromPtr(&proof);
-}
-noinline fn callProveSchnorr() void {
-    const proof = ecproofs.proveSchnorr(&io.a, io.x_point, ctx(), recorder.random());
-    io.sink +%= @intFromPtr(&proof);
-}
-noinline fn callPedersenCommit() void {
-    io.t_point = ecproofs.pedersenCommit(&io.a, &io.b) catch @panic("pedersenCommit");
-}
-noinline fn callProvePedersen() void {
-    const proof = ecproofs.provePedersen(&io.a, &io.b, io.t_point, ctx(), recorder.random());
-    io.sink +%= @intFromPtr(&proof);
-}
-noinline fn callProveSt() void {
-    const proof = ecproofs.proveSt(&io.a, &io.b, io.r_point, io.s_point, io.t_point, ctx(), recorder.random()) catch @panic("proveSt");
-    io.sink +%= @intFromPtr(&proof);
-}
-noinline fn callProveDleq() void {
-    const proof = ecproofs.proveDleq(&io.a, io.r_point, io.s_point, io.x_point, ctx(), recorder.random()) catch @panic("proveDleq");
-    io.sink +%= @intFromPtr(&proof);
-}
-noinline fn callSplit() void {
-    io.split = root.splitSecretKey(arena(), &io.a, 3, 5, &io.coeffs) catch @panic("splitSecretKey");
-}
-noinline fn callReconstruct() void {
-    root.reconstructSecret(io.split.shares[0..3], &io.reconstructed) catch @panic("reconstructSecret");
-}
-noinline fn callKeyShareToBytes() void {
-    io.ks_bytes = io.share_a.toBytesAlloc(arena()) catch @panic("KeyShare.toBytesAlloc");
-}
-noinline fn callKeyShareFromBytes() void {
-    root.KeyShare.fromBytesAlloc(arena(), io.ks_bytes, &io.ks_back) catch @panic("KeyShare.fromBytesAlloc");
-}
-noinline fn callDeriveChild() void {
-    root.deriveChild(&io.child, io.share_a, arena(), io.tweak) catch @panic("deriveChild");
-}
-noinline fn callPaillierBlumFromPrimes() void {
-    root.paillierBlumFromPrimes(&io.p, &io.q, &io.blum) catch @panic("paillierBlumFromPrimes");
-}
-noinline fn callGeneratePaillierBlum() void {
-    root.generatePaillierBlum(recorder.random(), paillier.modulus_bits, &io.blum) catch @panic("generatePaillierBlum");
-}
-noinline fn callAuxFromSafePrimes() void {
-    root.auxParamsWithTrapdoorFromSafePrimes(arena(), &io.tp, &io.tq, recorder.random(), &io.aux_gen) catch @panic("auxParamsWithTrapdoorFromSafePrimes");
-}
-noinline fn callAuxLogInverse() void {
-    root.auxLogInverse(io.aux_gen.params.n_tilde, &io.tp, &io.tq, &io.lambda_in, &io.lambda) catch @panic("auxLogInverse");
-}
-noinline fn callGenerateAuxParams() void {
-    io.aux_plain = root.generateAuxParams(recorder.random(), root.min_aux_generate_bits);
-}
-noinline fn callGenerateAuxWithTrapdoor() void {
-    root.generateAuxParamsWithTrapdoor(arena(), recorder.random(), root.min_aux_generate_bits, &io.aux_gen) catch @panic("generateAuxParamsWithTrapdoor");
-}
-noinline fn callMessagePublicKey() void {
-    const pk = root.messagePublicKey(&io.seed) catch @panic("messagePublicKey");
-    io.sink +%= pk[0];
-}
-noinline fn callAnnounce() void {
-    const ann = io.local.announce(arena(), ctx(), recorder.random()) catch @panic("announce");
-    io.sink +%= @intFromPtr(&ann);
-}
-noinline fn callProveFactors() void {
-    io.fac = io.local.proveFactors(io.aux_b, ctx(), recorder.random()) catch @panic("proveFactors");
-}
-noinline fn callPimodPaillier() void {
-    const proof = aux_proofs.Pimod.provePaillier(arena(), io.blum.modulus(), io.blum.p(), io.blum.q(), ctx(), recorder.random()) catch @panic("provePaillier");
-    io.sink +%= @intFromPtr(&proof);
-}
-noinline fn callProveWellFormed() void {
-    const proof = aux_proofs.proveWellFormedBound(arena(), io.aux_gen.params, &io.aux_gen.trapdoor, ctx(), recorder.random()) catch @panic("proveWellFormedBound");
-    io.sink +%= @intFromPtr(&proof);
-}
-noinline fn callProveWellFormedUnbound() void {
-    const proof = aux_proofs.proveWellFormed(arena(), io.aux_gen.params, &io.aux_gen.trapdoor, recorder.random()) catch @panic("proveWellFormed");
-    io.sink +%= @intFromPtr(&proof);
-}
-noinline fn callPiprmProve() void {
-    const proof = aux_proofs.Piprm.prove(arena(), io.aux_gen.params, &io.aux_gen.trapdoor, recorder.random()) catch @panic("Piprm.prove");
-    io.sink +%= @intFromPtr(&proof);
-}
-noinline fn callPiprmProveBound() void {
-    const proof = aux_proofs.Piprm.proveBound(arena(), io.aux_gen.params, &io.aux_gen.trapdoor, ctx(), recorder.random()) catch @panic("Piprm.proveBound");
-    io.sink +%= @intFromPtr(&proof);
-}
-noinline fn callPimodProve() void {
-    const proof = aux_proofs.Pimod.prove(arena(), io.aux_gen.params, &io.aux_gen.trapdoor, recorder.random()) catch @panic("Pimod.prove");
-    io.sink +%= @intFromPtr(&proof);
-}
-noinline fn callPimodProveBound() void {
-    const proof = aux_proofs.Pimod.proveBound(arena(), io.aux_gen.params, &io.aux_gen.trapdoor, ctx(), recorder.random()) catch @panic("Pimod.proveBound");
-    io.sink +%= @intFromPtr(&proof);
-}
-noinline fn callKeygenTrustedDealer() void {
-    io.key_shares = root.keygenTrustedDealer(arena(), 2, 2, &io.a, io.coeffs[0..1], &io.dealer_paillier, &io.dealer_aux, &io.dealer_seeds) catch @panic("keygenTrustedDealer");
-}
-noinline fn callLocalAuxFromParts() void {
-    root.aux_info.LocalAux.fromParts(&io.blum, io.aux_gen.params, &io.aux_gen.trapdoor, &io.seed_move, &io.local);
-}
-
-fn addPaillierSecret(n: *Needles, name: []const u8, sk: *const paillier.SecretKey) void {
-    _ = name;
-    n.addRaw("paillier lambda", std.mem.asBytes(&sk.lambda));
-    n.addRaw("paillier mu", std.mem.asBytes(&sk.mu));
-    if (sk.crt) |*crt| n.addRaw("paillier crt (p,q-derived)", std.mem.asBytes(crt));
-}
-
-fn addAuxTrapdoor(n: *Needles, t_: *const root.AuxTrapdoor) void {
-    n.addRaw("aux p~", t_.p);
-    n.addRaw("aux q~", t_.q);
-    n.addRaw("aux lambda", std.mem.asBytes(&t_.lambda));
-}
-
-/// Paint, call, scan; `needles` is filled by `fill` AFTER the call, so it
-/// can read the call's outputs. Returns the copies found.
-fn probeCall(label: []const u8, comptime call: fn () void, comptime fill: fn (*Needles) void) usize {
-    return probeCallPublic(label, call, fill, null);
-}
-
-/// `probeCall` for a call whose output is published: `public` returns its
-/// encoding, whose windows are not needles (see `Needles.dropPublic`).
-fn probeCallPublic(label: []const u8, comptime call: fn () void, comptime fill: fn (*Needles) void, comptime public: ?fn () []const u8) usize {
-    const start = recorder.log.items.len;
+fn probePlain(label: []const u8, comptime call: fn () void, comptime fill: fn (*Needles) void) usize {
+    const start_at = recorder.log.items.len;
     region_lo = stackHere() - PAD - WINDOW;
     measure(call);
     var n = Needles.init();
     defer n.deinit();
     fill(&n);
-    n.add("RNG stream (this call)", recorder.log.items[start..]);
-    if (public) |f| n.dropPublic(f());
-    rng_base = start;
+    n.add("RNG stream (this call)", recorder.log.items[start_at..]);
+    rng_base = start_at;
     defer rng_base = 0;
     return analyse(label, &n).copies;
-}
-
-test "STACKPROBE: no secret on the dead stack after the MtA, proof, keygen and codec entry points" {
-    if (builtin.mode == .debug or builtin.mode == .safe) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-    arena_state = .init(std.heap.page_allocator);
-    defer arena_state.deinit();
-
-    var prng = std.Random.DefaultPrng.init(0x737461636b707232); // "stackpr2"
-    const kg = try signing.testKeygen(allocator, prng.random(), 2, 3);
-    defer kg.deinit(allocator);
-
-    recorder = .{ .csprng = .init(@splat(0x6b)) };
-    defer {
-        recorder.log.deinit(std.heap.page_allocator);
-        recorder.draws.deinit(std.heap.page_allocator);
-    }
-
-    io = .{};
-    io.share_a = &kg.key_shares[0];
-    io.share_b = &kg.key_shares[1];
-    io.pk_a = kg.key_shares[0].public_keys.get(kg.key_shares[0].index).?.paillier_pk;
-    io.aux_b = kg.key_shares[0].public_keys.get(kg.key_shares[1].index).?.aux;
-    io.a = Scalar.fromBytes48(@splat(0x3c), .big);
-    io.b = Scalar.fromBytes48(@splat(0x95), .big);
-    io.coeffs = .{ Scalar.fromBytes48(@splat(0x17), .big), Scalar.fromBytes48(@splat(0xd2), .big) };
-    io.seed = @splat(0x4e);
-    const pv = vectors.tsslib_keygen.parties[0];
-    _ = try std.fmt.hexToBytes(&io.p, pv.paillier_p);
-    _ = try std.fmt.hexToBytes(&io.q, pv.paillier_q);
-    _ = try std.fmt.hexToBytes(&io.tp, pv.aux_p_safe);
-    _ = try std.fmt.hexToBytes(&io.tq, pv.aux_q_safe);
-    io.sink = 0;
-    // Public points the proofs take, computed here, outside the measured calls.
-    const G = root.Secp256k1.basePoint;
-    io.g_point = try root.Element.fromPoint(G);
-    io.x_point = try root.Element.fromPoint(try G.mulPublic(io.a.toBytes(.big), .big));
-    io.b_point = try root.Element.fromPoint(try G.mulPublic(io.b.toBytes(.big), .big));
-    const r_pt = try G.mulPublic(@splat(0x21), .big);
-    io.r_point = try root.Element.fromPoint(r_pt);
-    io.s_point = try root.Element.fromPoint(try r_pt.mulPublic(io.a.toBytes(.big), .big));
-    for (&io.dealer_paillier, 0..) |*kp, i| {
-        var pp: [128]u8 = undefined;
-        var pq: [128]u8 = undefined;
-        _ = try std.fmt.hexToBytes(&pp, vectors.tsslib_keygen.parties[i].paillier_p);
-        _ = try std.fmt.hexToBytes(&pq, vectors.tsslib_keygen.parties[i].paillier_q);
-        try paillier.fromPrimes(&pp, &pq, kp);
-        io.dealer_aux[i] = kg.key_shares[i].public_keys.get(kg.key_shares[i].index).?.aux;
-        io.dealer_seeds[i] = @splat(@intCast(0x60 + i));
-    }
-
-    const F = struct {
-        fn ab(n: *Needles) void {
-            n.addScalar("a", io.a);
-            n.addScalar("b", io.b);
-        }
-        fn mta_(n: *Needles) void {
-            ab(n);
-            addPaillierSecret(n, "alice", &io.share_a.paillier_secret);
-            n.addRaw("r_a", std.mem.asBytes(&io.alice.r_a));
-            n.addRaw("r_b", std.mem.asBytes(&io.bob.r_b));
-            n.addRaw("beta'", &io.bob.beta_prime);
-            n.addScalar("beta", io.bob.beta);
-            n.addScalar("beta (plain)", io.bob_plain.beta);
-            n.addScalar("alpha", io.alpha);
-        }
-        fn opened(n: *Needles) void {
-            mta_(n);
-            n.addRaw("opened m", std.mem.asBytes(&io.opened.m));
-            n.addRaw("opened rho", std.mem.asBytes(&io.opened.rho));
-        }
-        fn split(n: *Needles) void {
-            n.addScalar("secret", io.a);
-            n.addScalar("coeff 1", io.coeffs[0]);
-            n.addScalar("coeff 2", io.coeffs[1]);
-            for (io.split.shares) |s| n.addScalar("share", s.scalar);
-        }
-        fn keyShare(n: *Needles) void {
-            n.addScalar("x_i", io.share_a.secret_share);
-            n.addRaw("message seed", &io.share_a.message_seed);
-            addPaillierSecret(n, "share", &io.share_a.paillier_secret);
-        }
-        fn child(n: *Needles) void {
-            keyShare(n);
-            n.addScalar("child x_i", io.share_a.secret_share.add(io.tweak));
-        }
-        fn blum(n: *Needles) void {
-            n.addRaw("paillier p", &io.p);
-            n.addRaw("paillier q", &io.q);
-            addPaillierSecret(n, "blum", &io.blum.key.secret);
-        }
-        fn blumGen(n: *Needles) void {
-            n.addRaw("generated p", io.blum.p());
-            n.addRaw("generated q", io.blum.q());
-            addPaillierSecret(n, "generated", &io.blum.key.secret);
-        }
-        fn auxGen(n: *Needles) void {
-            n.addRaw("aux p~ (input)", &io.tp);
-            n.addRaw("aux q~ (input)", &io.tq);
-            addAuxTrapdoor(n, &io.aux_gen.trapdoor);
-            n.addRaw("aux lambda (log inverse)", std.mem.asBytes(&io.lambda));
-        }
-        fn auxGenOnly(n: *Needles) void {
-            addAuxTrapdoor(n, &io.aux_gen.trapdoor);
-        }
-        fn seed(n: *Needles) void {
-            n.addRaw("seed", &io.seed);
-            var az: [64]u8 = undefined;
-            std.crypto.hash.sha2.Sha512.hash(&io.seed, &az, .{});
-            n.addRaw("az", &az);
-        }
-        fn dealer(n: *Needles) void {
-            n.addScalar("secret", io.a);
-            n.addScalar("coeff 1", io.coeffs[0]);
-            for (&io.dealer_paillier) |*kp| addPaillierSecret(n, "dealt", &kp.secret);
-            for (&io.dealer_seeds) |*sd| n.addRaw("dealt seed", sd);
-            for (io.key_shares) |*ks| n.addScalar("dealt x_i", ks.secret_share);
-        }
-        fn local(n: *Needles) void {
-            n.addRaw("paillier p", io.local.paillier.p());
-            n.addRaw("paillier q", io.local.paillier.q());
-            addPaillierSecret(n, "local", &io.local.paillier.key.secret);
-            addAuxTrapdoor(n, &io.local.trapdoor);
-            n.addRaw("message seed", &io.local.message_seed);
-        }
-        fn facBytes() []const u8 {
-            return io.fac.toBytesAlloc(arena()) catch @panic("FacProof.toBytesAlloc");
-        }
-        fn none(n: *Needles) void {
-            _ = n;
-        }
-    };
-
-    var total: usize = 0;
-    total += probeCall("mtaAliceInit", callMtaAliceInit, F.ab);
-    total += probeCall("mtaAliceInitChecked", callMtaAliceInitChecked, F.mta_);
-    total += probeCall("mtaBobResponse", callMtaBobResponse, F.mta_);
-    total += probeCall("mtaBobResponseChecked", callMtaBobResponseChecked, F.mta_);
-    total += probeCall("mtaAliceFinalize", callMtaAliceFinalize, F.mta_);
-    total += probeCall("mtaAliceFinalizeVerified", callMtaAliceFinalizeVerified, F.mta_);
-    total += probeCall("decryptWithRandomness", callDecryptWithRandomness, F.opened);
-    total += probeCall("proveAliceRange", callProveAliceRange, F.mta_);
-    total += probeCall("provePdl", callProvePdl, F.mta_);
-    total += probeCall("proveBobMta", callProveBobMta, F.mta_);
-    total += probeCall("mtaAliceFinalizeChecked", callMtaAliceFinalizeChecked, F.mta_);
-    total += probeCall("proveBobMtaWc", callProveBobMtaWc, F.mta_);
-    total += probeCall("proveSchnorr", callProveSchnorr, F.ab);
-    total += probeCall("pedersenCommit", callPedersenCommit, F.ab);
-    total += probeCall("provePedersen", callProvePedersen, F.ab);
-    total += probeCall("proveSt", callProveSt, F.ab);
-    total += probeCall("proveDleq", callProveDleq, F.ab);
-    total += probeCall("splitSecretKey", callSplit, F.split);
-    total += probeCall("keygenTrustedDealer", callKeygenTrustedDealer, F.dealer);
-    total += probeCall("reconstructSecret", callReconstruct, F.split);
-    total += probeCall("KeyShare.toBytesAlloc", callKeyShareToBytes, F.keyShare);
-    total += probeCall("KeyShare.fromBytesAlloc", callKeyShareFromBytes, F.keyShare);
-    // `deriveChild` (2026-11-27 coverage sweep): copies the whole share by value.
-    {
-        var il: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash("threshold_ecdsa probe child tweak", &il, .{});
-        io.tweak = Scalar.fromBytes(il, .big) catch unreachable;
-    }
-    total += probeCall("deriveChild", callDeriveChild, F.child);
-    total += probeCall("paillierBlumFromPrimes", callPaillierBlumFromPrimes, F.blum);
-    total += probeCall("Pimod.provePaillier", callPimodPaillier, F.blum);
-    total += probeCall("auxParamsWithTrapdoorFromSafePrimes", callAuxFromSafePrimes, F.auxGen);
-    io.lambda_in = io.aux_gen.trapdoor.lambda;
-    total += probeCall("auxLogInverse", callAuxLogInverse, F.auxGen);
-    total += probeCall("proveWellFormedBound", callProveWellFormed, F.auxGen);
-    total += probeCall("proveWellFormed", callProveWellFormedUnbound, F.auxGen);
-    total += probeCall("Piprm.prove", callPiprmProve, F.auxGen);
-    total += probeCall("Piprm.proveBound", callPiprmProveBound, F.auxGen);
-    total += probeCall("Pimod.prove", callPimodProve, F.auxGen);
-    total += probeCall("Pimod.proveBound", callPimodProveBound, F.auxGen);
-    total += probeCall("messagePublicKey", callMessagePublicKey, F.seed);
-    total += probeCall("generateAuxParams (512)", callGenerateAuxParams, F.none);
-    total += probeCall("generateAuxParamsWithTrapdoor (512)", callGenerateAuxWithTrapdoor, F.auxGenOnly);
-
-    // Before LocalAux takes `io.blum` over: a real 2048-bit Blum prime search.
-    {
-        const tss = io.blum;
-        total += probeCall("generatePaillierBlum (2048)", callGeneratePaillierBlum, F.blumGen);
-        io.blum.wipe();
-        io.blum = tss;
-    }
-    // LocalAux from the tss-lib material (no minutes-long prime search).
-    io.seed_move = io.seed;
-    total += probeCall("LocalAux.fromParts", callLocalAuxFromParts, F.local);
-    total += probeCall("LocalAux.announce", callAnnounce, F.local);
-    total += probeCallPublic("LocalAux.proveFactors", callProveFactors, F.local, F.facBytes);
-
-    if (verbose or total != 0) std.debug.print("TOTAL residue copies (building blocks): {d}\n", .{total});
-    try std.testing.expectEqual(@as(usize, 0), total);
-}
-
-// ── the §4.3 opening (abort path) and the in-process driver ──────────────
-
-var abort_outs: [t]?presign.Outbox = @splat(null);
-var abort_inboxes: [t]std.ArrayList([]const u8) = @splat(.empty);
-var verdicts: [t]presign.Abort = undefined;
-
-noinline fn callOpenAbort() void {
-    const i = cur_i;
-    abort_outs[i] = parties[i].openAbort(recorder.random()) catch @panic("openAbort");
-}
-noinline fn callEchoOpenings() void {
-    const i = cur_i;
-    abort_outs[i] = parties[i].echoOpenings(abort_inboxes[i].items) catch @panic("echoOpenings");
-}
-noinline fn callIdentify() void {
-    const i = cur_i;
-    verdicts[i] = parties[i].identify(abort_inboxes[i].items) catch @panic("identify");
-}
-
-var sws_shares: [t]root.KeyShare = undefined;
-var sws_sig: signing.Signature = undefined;
-noinline fn callSignWithShares() void {
-    sws_sig = signing.signWithShares(std.testing.allocator, &sws_shares, probe_msg, recorder.random()) catch @panic("signWithShares");
-}
-
-/// Routes every party's outbox of the step just run into the others'
-/// inboxes (broadcasts only — the opening rounds have no p2p messages).
-fn routeBroadcasts(allocator: std.mem.Allocator, boxes: *[t]?presign.Outbox, held: *std.ArrayList(presign.Outbox)) !void {
-    for (&abort_inboxes) |*b| b.clearRetainingCapacity();
-    for (boxes, 0..) |*box, from| {
-        const o = box.* orelse continue;
-        for (o.messages) |m| for (0..t) |to| if (to != from) try abort_inboxes[to].append(allocator, m.bytes);
-        try held.append(allocator, o);
-        box.* = null;
-    }
-}
-
-test "STACKPROBE: no secret on the dead stack after the abort opening rounds and signWithShares" {
-    if (builtin.mode == .debug or builtin.mode == .safe) return error.SkipZigTest;
-    const allocator = std.testing.allocator;
-
-    var prng = std.Random.DefaultPrng.init(0x737461636b707233); // "stackpr3"
-    const kg = try signing.testKeygen(allocator, prng.random(), 2, 3);
-    defer kg.deinit(allocator);
-    recorder = .{ .csprng = .init(@splat(0x71)) };
-    defer {
-        recorder.log.deinit(std.heap.page_allocator);
-        recorder.draws.deinit(std.heap.page_allocator);
-    }
-
-    probe_shares = kg.key_shares;
-    probe_indices = .{ kg.key_shares[0].index, kg.key_shares[1].index };
-    inboxes = @splat(.empty);
-    outs = @splat(null);
-    for (0..t) |i| {
-        cur_i = i;
-        callInit();
-    }
-    defer for (&parties) |*p| p.deinit();
-    defer for (&inboxes) |*b| b.deinit(allocator);
-    defer for (&abort_inboxes) |*b| b.deinit(allocator);
-    var held: std.ArrayList(presign.Outbox) = .empty;
-    defer {
-        for (held.items) |o| o.deinit(allocator);
-        held.deinit(allocator);
-    }
-
-    // Phases 1-6 unprobed, with party 1's σ shifted before round 3: every
-    // signer's `finish` sees Σ S_j ≠ X and asks for the type-7 opening.
-    var opening = false;
-    for (1..7) |round| {
-        if (round == 3) parties[1].secrets.sigma = parties[1].secrets.sigma.add(Scalar.one);
-        for (0..t) |i| {
-            outs[i] = parties[i].advance(inboxes[i].items, recorder.random()) catch |e| switch (e) {
-                error.ProtocolAbort => null,
-                else => return e,
-            };
-            if (outs[i] == null) {
-                try std.testing.expectEqual(.opening, parties[i].state);
-                opening = true;
-            }
-        }
-        if (opening) break;
-        for (&inboxes) |*b| b.clearRetainingCapacity();
-        for (0..t) |from| {
-            for (outs[from].?.messages) |m| for (0..t) |to| {
-                if (to == from) continue;
-                if (m.to == null or m.to.? == parties[to].share.index) try inboxes[to].append(allocator, m.bytes);
-            };
-        }
-        for (&outs) |*o| {
-            try held.append(allocator, o.*.?);
-            o.* = null;
-        }
-    }
-    if (!opening) for (0..t) |i| {
-        var scratch: presign.Presignature = undefined;
-        try std.testing.expectError(error.ProtocolAbort, parties[i].finish(inboxes[i].items, &scratch));
-    };
-    for (&outs) |*o| if (o.*) |b| {
-        try held.append(allocator, b);
-        o.* = null;
-    };
-
-    var total: usize = 0;
-    const steps = [_]struct { []const u8, *const fn () void }{
-        .{ "openAbort", callOpenAbort },
-        .{ "echoOpenings", callEchoOpenings },
-        .{ "identify", callIdentify },
-    };
-    var label_buf: [64]u8 = undefined;
-    for (steps) |step| {
-        for (0..t) |i| {
-            var n = Needles.init();
-            defer n.deinit();
-            n.addParty(&parties[i]); // before: identify wipes the secrets
-            n.addRng();
-            cur_i = i;
-            region_lo = stackHere() - PAD - WINDOW;
-            measure(step[1]);
-            total += analyse(try std.mem.print(&label_buf, "{s} party {d}", .{ step[0], i }), &n).copies;
-        }
-        try routeBroadcasts(allocator, &abort_outs, &held);
-    }
-    for (verdicts) |v| try std.testing.expectEqual(@as(?u32, parties[1].share.index), v.culprit);
-
-    // The driver: every party's CSPRNG is seeded from `random`, so the RNG
-    // needles cover the seeds only; the parties' own secrets are found by
-    // their images (key shares, Paillier keys) and by the session's nonces
-    // not being reproducible here — the per-call probes above cover those.
-    sws_shares = .{ kg.key_shares[0], kg.key_shares[1] };
-    {
-        var n = Needles.init();
-        defer n.deinit();
-        for (&sws_shares) |*sh| n.addKeyShare(sh);
-        const start = recorder.log.items.len;
-        region_lo = stackHere() - PAD - WINDOW;
-        measure(callSignWithShares);
-        // The first 32 bytes drawn are the session id, which is public.
-        n.add("RNG stream (seeds)", recorder.log.items[start + @sizeOf(presign.SessionId) ..]);
-        rng_base = start + @sizeOf(presign.SessionId);
-        defer rng_base = 0;
-        total += analyse("signWithShares", &n).copies;
-    }
-
-    if (verbose or total != 0) std.debug.print("TOTAL residue copies (opening, driver): {d}\n", .{total});
-    try std.testing.expectEqual(@as(usize, 0), total);
 }
 
 // ── residue rule (`testkit.stackprobe.residueOf`, 2026-11-23) ───────────────
@@ -1070,7 +391,7 @@ test "STACKPROBE: no secret on the dead stack after the abort opening rounds and
 // and are asserted by the last test in this file.
 var residue_failures: usize = 0;
 /// Measured calls that are plain copies or wipes with no burn by design (burn-presence survey 2026-11-26).
-const no_burn_calls = [_]*const fn () void{&callLocalAuxFromParts};
+const no_burn_calls = [_]*const fn () void{};
 var burn_expected = true;
 fn burnsByDesign(call: *const fn () void) bool {
     for (no_burn_calls) |c| if (c == call) return false;
