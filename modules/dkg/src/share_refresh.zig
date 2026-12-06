@@ -452,6 +452,13 @@ pub const Party = struct {
         return e;
     }
 
+    /// Ends the party as an abort does (secrets wiped, `Stage.failed`), for a composition
+    /// that stops for a reason outside this protocol (`EcdsaRefresh`: its aux info failed).
+    pub fn abandon(self: *Party) void {
+        self.wipeSecrets();
+        self.stage = .failed;
+    }
+
     fn wipeSecrets(self: *Party) void {
         std.crypto.secureZero(u8, &self.x);
         std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.y));

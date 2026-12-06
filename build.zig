@@ -431,7 +431,7 @@ pub const module_list = [_]Module{
     .{ .name = "decaf448", .libs = &.{"crypto"}, .deps = &.{ "ed448", "sha2" }, .test_deps = &.{"testkit"} },
     .{ .name = "paillier", .libs = &.{"crypto"}, .deps = &.{"montint"}, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "threshold_ecdsa", .libs = &.{"crypto"}, .deps = &.{ "paillier", "montint" }, .heavy = true, .test_deps = &.{"testkit"} },
-    .{ .name = "dkg", .libs = &.{"crypto"}, .deps = &.{ "threshold_ecdsa", "paillier" }, .heavy = true, .test_deps = &.{"testkit"} },
+    .{ .name = "dkg", .libs = &.{"crypto"}, .deps = &.{"threshold_ecdsa"}, .heavy = true, .test_deps = &.{"testkit"} },
     .{ .name = "vdf", .libs = &.{"crypto"}, .deps = &.{"montint"}, .test_deps = &.{"testkit"} },
     .{ .name = "xeddsa", .libs = &.{"crypto"}, .deps = &.{"ct25519"}, .test_deps = &.{"testkit"} },
     .{ .name = "x3dh", .libs = &.{"crypto"}, .deps = &.{ "xeddsa", "chachapoly", "entropy", "ct25519" }, .test_deps = &.{"testkit"} },
