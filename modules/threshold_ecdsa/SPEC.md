@@ -789,6 +789,38 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
     blame and no output is left. All secrets sit in one process: tests, examples,
     simulations, never deployment. Tested for (n, t) = (3, 2) and (2, 2) and with
     trusted-dealer keys under a derivation path (`sim_test.zig`).
+  - *Presignature persistence* (`presig_store.zig`, `cggmp24.presignature_store`; the crate's
+    `dangerous_to_wire` / `dangerous_from_wire`, `signing.rs:1551-1577`, behind its
+    `insecure-possible-presignature-reuse` feature, with the GG20 layer's store/pool contract
+    re-hosted). `dangerousToBytes(presig, binding, out)` writes a version-1 record (tag 0x50,
+    version, the `Binding` — shared public key, key epoch, signer position i, the signer set,
+    the derivation path (depth ≤ 255, BIP-32's depth byte) —, then Γ, k̃_i, χ̃_i; at most
+    `max_record_len` = 1317 bytes) and consumes the presignature (wiped, `used`; a used one
+    is `PresignatureUsed`, a malformed binding `InvalidBinding`, both before anything is
+    written). `dangerousFromBytes(bytes, public, expected, out)` refuses any other length,
+    tag, version, field range, point or non-canonical scalar (`InvalidEncoding`), a binding
+    that differs from `expected` in any field (`BindingMismatch`), and a record that does not
+    belong to `public` (`PublicDataMismatch`: Γ, the signer count, and k̃_i·Γ = Δ̃_i,
+    χ̃_i·Γ = S̃_i for this signer — two constant-time point multiplications that catch a
+    damaged or forged secret part). The key epoch is the caller's identifier of the shares'
+    generation (anything that changes when a refresh or reshare replaces the shares;
+    `keyEpoch(share)` = SHA-256 over t, n, the shared key, the public shares and the chain
+    code): a presignature of old shares must not be combined with partial signatures of new
+    ones. `PresignatureStore` (vtable `put`/`take`) keeps the old contract: `take` removes the
+    record durably BEFORE returning it. `PresignaturePool.put` encodes, files under
+    `presignatureId(public)` (SHA-256 over Γ and the commitments: one id per presigning
+    session, so one store per signer) and wipes the presignature on every return;
+    `PresignaturePool.take` takes the record out, then restores it through
+    `dangerousFromBytes` — a record that fails a check is gone all the same. Not
+    authenticated encryption: whoever can write the store can write a coherent record; the
+    bytes are secret and belong encrypted at rest. `MemoryPresignatureStore` is the
+    in-process store for tests (not synchronised). Tests (`presig_store_test.zig`): a 2-of-3
+    presigning under a derivation path from trusted-dealer keys; the round trip consumes the
+    presignature, the restored ones sign once (then `PresignatureUsed` for signing and for
+    writing out again); each binding field, another signer's record, another session's public
+    data, every seventh byte of the secret part, Γ, the header, truncation, a trailing byte,
+    t = 1 and a repeated signer are refused; the pool takes once, wipes on a failed `put`,
+    and a record taken under a wrong binding is gone.
   - *Not here:* key refresh (0.7.0 has aux-info generation only), identifiable abort (not in
     the crate), hardened derivation (impossible without a secret key), n-out-of-n keygen.
   - **Verified in both directions.** Crate → Zig (`protocol_test.zig`, committed

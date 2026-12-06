@@ -31,6 +31,10 @@ pub const spof = @import("cggmp24/spof.zig");
 /// In-process lockstep driver (all parties in one process; tests, examples), the crate's
 /// `round_based::sim` analogue.
 pub const sim = @import("cggmp24/sim.zig");
+/// Presignature persistence: `dangerousToBytes` / `dangerousFromBytes` (the crate's
+/// `dangerous_to_wire` / `dangerous_from_wire`) bound to key, signer, path and key epoch,
+/// and a take-once `PresignaturePool` over a caller's `PresignatureStore`.
+pub const presignature_store = @import("cggmp24/presig_store.zig");
 
 test {
     _ = params;
@@ -53,6 +57,7 @@ test {
     _ = hd;
     _ = spof;
     _ = sim;
+    _ = presignature_store;
     _ = @import("cggmp24/encoding_test.zig");
     _ = @import("cggmp24/transcript_test.zig");
     _ = @import("cggmp24/protocol_test.zig");
@@ -61,5 +66,6 @@ test {
     _ = @import("cggmp24/data_to_sign_test.zig");
     _ = @import("cggmp24/spof_test.zig");
     _ = @import("cggmp24/sim_test.zig");
+    _ = @import("cggmp24/presig_store_test.zig");
     _ = @import("cggmp24/shapes_test.zig");
 }

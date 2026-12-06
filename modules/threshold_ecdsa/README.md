@@ -191,7 +191,11 @@ the four safe primes aux info needs (minutes; pregenerate them). `cggmp24.spof` 
 `spof` feature: `TrustedDealer` deals key shares and aux info from one secret key (key
 import) and `reconstructSecretKey` recombines it (key export), both single points of failure
 by design. `cggmp24.sim` runs every party of aux info, keygen, presigning and signing in one
-process, for tests and examples. The API is unreleased; see
+process, for tests and examples. `cggmp24.presignature_store` persists presignatures (the
+crate's `dangerous_to_wire`): `dangerousToBytes` consumes the in-memory presignature,
+`dangerousFromBytes` refuses a record of another key, signer, signer set, derivation path or
+key epoch and a damaged one, and `PresignaturePool` over a caller's `PresignatureStore` hands
+each stored presignature out once. The API is unreleased; see
 `SPEC.md` "cggmp24 layer".
 
 ## Not provided
