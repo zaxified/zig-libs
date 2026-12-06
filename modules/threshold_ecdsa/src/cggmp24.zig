@@ -24,6 +24,7 @@ pub const protocol = @import("cggmp24/protocol.zig");
 pub const aux_info = @import("cggmp24/aux_info.zig");
 pub const keygen = @import("cggmp24/keygen.zig");
 pub const signing = @import("cggmp24/signing.zig");
+pub const hd = @import("cggmp24/hd.zig");
 
 test {
     _ = params;
@@ -43,8 +44,10 @@ test {
     _ = aux_info;
     _ = keygen;
     _ = signing;
+    _ = hd;
     _ = @import("cggmp24/encoding_test.zig");
     _ = @import("cggmp24/transcript_test.zig");
     _ = @import("cggmp24/protocol_test.zig");
     _ = @import("cggmp24/zig_run_test.zig");
+    _ = @import("cggmp24/hd_test.zig");
 }

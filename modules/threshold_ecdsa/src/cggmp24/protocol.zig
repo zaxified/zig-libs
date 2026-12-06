@@ -15,6 +15,7 @@ const common = @import("common.zig");
 const encode = @import("encode.zig");
 const num = @import("num.zig");
 const params = @import("params.zig");
+const hd = @import("hd.zig");
 const Int = num.Int;
 const Elem = num.Elem;
 const Dm = num.Dm;
@@ -264,6 +265,25 @@ pub const CoreKeyShare = struct {
     public_shares: [][33]u8,
     /// The secret share `x_i` (`x_i·G = public_shares[i]`).
     x: [32]u8,
+    /// The key's chain code (`DirtyKeyInfo::chain_code`), set when keygen ran with
+    /// `KeygenOptions.hd_wallet = .on`; null: the key is not HD-capable. Public — with the
+    /// shared public key it is the wallet's extended public key — but it is what links the
+    /// derived keys to one wallet, so keep it as private as the addresses.
+    chain_code: ?hd.ChainCode = null,
+
+    /// `extended_public_key()`: `(shared_public_key, chain_code)`, null without a chain code.
+    pub fn extendedPublicKey(self: *const CoreKeyShare) ?hd.ExtendedPublicKey {
+        const c = self.chain_code orelse return null;
+        return .{ .public_key = self.shared_public_key, .chain_code = c };
+    }
+
+    /// `derive_child_public_key::<Slip10>(path)`: the extended public key at `path` (all
+    /// indices non-hardened) — the key a signature with `SignOptions.derivation_path =
+    /// path` verifies under. `error.HdDisabled` without a chain code (`HdError::DisabledHd`).
+    pub fn deriveChildPublicKey(self: *const CoreKeyShare, path: []const u32) (hd.Error || error{HdDisabled})!hd.ExtendedPublicKey {
+        const epub = self.extendedPublicKey() orelse return error.HdDisabled;
+        return (try hd.deriveShift(&epub, path)).child;
+    }
 
     /// `DirtyCoreKeyShare::is_valid` with `validate_vss_key_info`
     /// (`key-share/src/lib.rs:261-273, 313-370`, share points `x = 1..n`): `2 ≤ t ≤ n ≤

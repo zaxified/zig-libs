@@ -179,8 +179,12 @@ the in-process driver (`signWithShares`, `lagrangeCoefficient`) and
 crate — and its aux-info generation, threshold keygen, presigning and signing as
 caller-driven state machines (`aux_info`, `keygen`, `signing`), checked against the crate
 in both directions (Zig accepts the crate's runs and reproduces their outputs; the crate
-accepts Zig's runs, key shares and signatures). The API is unreleased; see `SPEC.md`
-"cggmp24 layer".
+accepts Zig's runs, key shares and signatures). HD wallets work as in the crate's
+`hd-wallet` feature, chosen at run time: `keygen.KeygenOptions.hd_wallet = .on` adds a
+jointly generated chain code to the key share, and `signing.SignOptions.derivation_path`
+signs for the BIP-32 non-hardened child key at that path (`CoreKeyShare.deriveChildPublicKey`
+gives the key to verify under; `cggmp24.hd` the derivation). The API is unreleased; see
+`SPEC.md` "cggmp24 layer".
 
 ## Not provided
 

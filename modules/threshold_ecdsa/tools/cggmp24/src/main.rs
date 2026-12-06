@@ -4,10 +4,17 @@
 //! Subcommands (see README.md):
 //!   primes   <out.json>                 4 safe primes (1536 bits) per party, n = 3
 //!   fixtures <primes.json> <out_dir>    encoding / params / proofs / protocol transcripts
+//!   reverse  <zig_run_dir>              Zig-produced runs checked with the crate
+//!
+//! Built with `--features hd` (the crate's `hd-wallet` feature, a separate binary; `hd.rs`):
+//!   hd-fixtures <aux_info.json> <out_dir>       hd keygen + signing with derivation paths
+//!   hd-reverse  <zig_run_dir> <aux_info.json>   Zig-produced hd runs checked with the crate
 //!
 //! Every RNG is a `ChaCha20Rng::seed_from_u64(seed)`; seeds are constants below and are
 //! recorded in every output file. The protocol driver schedules parties round-robin, so
 //! the transcripts are byte-identical run to run.
+
+#![cfg_attr(feature = "hd", allow(dead_code))]
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -1630,8 +1637,13 @@ fn horner(coefs: &[Point<E>], x: &Scalar<E>) -> Point<E> {
 
 #[allow(non_snake_case)]
 fn reverse_keygen(dir: &Path) -> (Vec<IncompleteKeyShare<E>>, Value) {
+    reverse_keygen_file(dir, "zig_keygen.json")
+}
+
+#[allow(non_snake_case)]
+fn reverse_keygen_file(dir: &Path, name: &str) -> (Vec<IncompleteKeyShare<E>>, Value) {
     use cggmp24_keygen::msg::threshold::Msg;
-    let (v, eid, log) = read_run(dir, "zig_keygen.json");
+    let (v, eid, log) = read_run(dir, name);
     let n = usize::from(N_PARTIES);
     let mut r1 = vec![None; n];
     let mut bro = vec![None; n];
@@ -1659,12 +1671,12 @@ fn reverse_keygen(dir: &Path) -> (Vec<IncompleteKeyShare<E>>, Value) {
         let c = udigest::hash::<Sha256>(&KgHashCom { sid: eid, party_index: j as u16, decommitment: &bro[j] });
         assert_eq!(c, r1[j].commitment, "keygen HashCom of party {j}");
     }
-    // F_j (from the JSON: Polynomial serialises as its coefficient list), Feldman (threshold.rs:330-350)
-    let fs: Vec<Vec<Point<E>>> = log
-        .iter()
-        .filter(|r| variant(r) == "Round2Broad")
-        .map(|r| de(&r.msg["Round2Broad"]["F"], "F"))
-        .collect();
+    // F_j (from the JSON: Polynomial serialises as its coefficient list), Feldman (threshold.rs:330-350);
+    // indexed by sender (the crate's own runs do not send round 2 in party order)
+    let mut fs: Vec<Vec<Point<E>>> = vec![Vec::new(); n];
+    for r in log.iter().filter(|r| variant(r) == "Round2Broad") {
+        fs[usize::from(r.sender)] = de(&r.msg["Round2Broad"]["F"], "F");
+    }
     for f in &fs {
         assert_eq!(f.len(), usize::from(THRESHOLD), "deg F = t − 1");
     }
@@ -1706,7 +1718,10 @@ fn reverse_keygen(dir: &Path) -> (Vec<IncompleteKeyShare<E>>, Value) {
 }
 
 #[allow(non_snake_case)]
-fn reverse_signing(dir: &Path, name: &str, signers: &[u16], aux: &AuxInfo<L>, pk: &NonZero<Point<E>>, public_shares: &[NonZero<Point<E>>]) -> Value {
+/// `pk` is the key the signature must verify under; `shift` the hd-wallet additive shift
+/// (zero without a derivation path), added to signer 0's X_0 as `signing_t_out_of_n` does
+/// (`signing.rs:746-758`).
+fn reverse_signing(dir: &Path, name: &str, signers: &[u16], aux: &AuxInfo<L>, pk: &NonZero<Point<E>>, public_shares: &[NonZero<Point<E>>], shift: &Scalar<E>) -> Value {
     use cggmp24::signing::msg::Msg;
     let (v, eid, log) = read_run(dir, name);
     let t = signers.len();
@@ -1747,7 +1762,7 @@ fn reverse_signing(dir: &Path, name: &str, signers: &[u16], aux: &AuxInfo<L>, pk
         let (j, i) = (usize::from(r.sender), usize::from(r.to.expect("p2p")));
         let (kj, ki) = (usize::from(signers[j]), usize::from(signers[i]));
         let lambda = generic_ec_zkp::polynomial::lagrange_coefficient_at_zero(j, &I).expect("λ_j");
-        let X_j = public_shares[kj].into_inner() * lambda;
+        let X_j = public_shares[kj].into_inner() * lambda + if j == 0 { Point::<E>::generator() * shift } else { Point::<E>::zero() };
         let r_i: paillier_zk::paillier_encryption_in_range::Aux = (&aux.pedersen_params[ki]).into();
         let n_i = fast_paillier::EncryptionKey::from_n(aux.N[ki].clone());
         let n_j = fast_paillier::EncryptionKey::from_n(aux.N[kj].clone());
@@ -1780,7 +1795,14 @@ fn reverse_signing(dir: &Path, name: &str, signers: &[u16], aux: &AuxInfo<L>, pk
         "delta_check": "δ·G = Σ Δ_j",
     });
     // the presignature public data: Γ = Σ Γ_j from the transcript; combine (signing.rs:1609-1640)
-    // checks every σ_j·μΓ = m·Δ̃_j + r·S̃_j and returns the normalised signature
+    // checks every σ_j·μΓ = m·Δ̃_j + r·S̃_j and returns the normalised signature. (The crate's
+    // own full-signing fixtures, re-checked by `hd-fixtures`, have no public data: then only
+    // the signature is checked.)
+    if v.get("presignature_public_data_serde").is_none() {
+        zig_sig.verify(pk, &data).expect("cggmp24 verify of the signature");
+        report["signature"] = k256_verify(pk, &zig_sig);
+        return report;
+    }
     let public: cggmp24::signing::PresignaturePublicData<E> = de(&v["presignature_public_data_serde"], "PresignaturePublicData");
     assert_eq!(public.Gamma.into_inner(), gamma, "Γ = Σ Γ_j");
     let partials: Vec<PartialSignature<S>> = match v.get("partial_signatures") {
@@ -1815,9 +1837,9 @@ fn cmd_reverse(dir: &Path) {
         .map(|(c, a)| KeyShare::<S>::from_parts((c, a)).expect("crate KeyShare from the Zig keygen + aux outputs"))
         .collect();
     eprintln!("reverse: presign ...");
-    let ps_rep = reverse_signing(dir, "zig_presign.json", &PRESIGN_SIGNERS, &aux[0], &pk, &public_shares);
+    let ps_rep = reverse_signing(dir, "zig_presign.json", &PRESIGN_SIGNERS, &aux[0], &pk, &public_shares, &Scalar::zero());
     eprintln!("reverse: sign ...");
-    let sg_rep = reverse_signing(dir, "zig_sign.json", &SIGN_SIGNERS, &aux[0], &pk, &public_shares);
+    let sg_rep = reverse_signing(dir, "zig_sign.json", &SIGN_SIGNERS, &aux[0], &pk, &public_shares, &Scalar::zero());
     // the crate signs with the Zig-generated key shares
     eprintln!("reverse: crate signing with the Zig key shares ...");
     let eid = ExecutionId::new(b"zig-libs threshold_ecdsa cggmp24 oracle: reverse sign");
@@ -1847,6 +1869,7 @@ fn cmd_reverse(dir: &Path) {
     eprintln!("reverse: OK — every Zig message deserialised into the crate's types and every check passed");
 }
 
+#[cfg(not(feature = "hd"))]
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -1855,6 +1878,27 @@ fn main() {
         Some("reverse") if args.len() == 3 => cmd_reverse(&PathBuf::from(&args[2])),
         _ => {
             eprintln!("usage: cggmp24-oracle primes <out.json> | fixtures <primes.json> <out_dir> | reverse <zig_run_dir>");
+            eprintln!("(the hd-wallet modes need the `--features hd` build, see README.md)");
+            std::process::exit(2);
+        }
+    }
+}
+
+// The `hd` build turns on the crate's `hd-wallet` feature, which changes keygen's Round2Broad
+// (an extra `chain_code` field in its udigest encoding) even with `hd_wallet(false)`. Its
+// binary runs only the hd modes; the P0/P3 modes above stay in the default build.
+#[cfg(feature = "hd")]
+mod hd;
+
+#[cfg(feature = "hd")]
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("hd-fixtures") if args.len() == 4 => hd::cmd_hd_fixtures(&PathBuf::from(&args[2]), &PathBuf::from(&args[3])),
+        Some("hd-reverse") if args.len() == 4 => hd::cmd_hd_reverse(&PathBuf::from(&args[2]), &PathBuf::from(&args[3])),
+        _ => {
+            eprintln!("usage (hd build): cggmp24-oracle hd-fixtures <aux_info.json> <out_dir> | hd-reverse <zig_run_dir> <aux_info.json>");
+            eprintln!("(primes / fixtures / reverse need the default build, see README.md)");
             std::process::exit(2);
         }
     }

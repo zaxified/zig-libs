@@ -25,6 +25,13 @@ rand_hash 0.1, rand_chacha 0.3, sha2 0.10, serde_json, hex, and k256 0.13 (`ecds
 independent signature check. `Cargo.lock` is committed. Builds use only the vendored sources
 (`.cargo/config.toml`: source replacement to `vendor/`, `net.offline = true`).
 
+The oracle's own feature `hd` turns on the crate's `hd-wallet` feature (hd-wallet 0.7.1). That
+crate was already vendored and in `Cargo.lock` as an optional dependency of cggmp24; the only
+lockfile change (P5, 2026-12-06, resolved with `cargo update --offline`) is the
+`key-share → hd-wallet` dependency edge. hd-wallet is `no_std`, `forbid(unsafe_code)`, has no
+build script and no proc macro, and depends on hmac, sha2, subtle and generic-array, all of
+which were already in the tree. See [HD wallets](#p5-hd-wallets) for its separate binary.
+
 * **Never** enable `backend-rug`. It pulls in `rug`/GMP (LGPL). The crate is not in the tree:
   it is only an optional dependency of paillier-zk and fast-paillier.
 * No crate in the resolved tree has a copyleft licence. Most are MIT OR Apache-2.0. The
@@ -255,6 +262,150 @@ replica shared states:
 
 It writes `reverse_report.json` into the same directory and exits non-zero on any failure.
 
+## P5: HD wallets
+
+### What the crate does (`hd-wallet` feature)
+
+* **One scheme per suite.** `suite::Secp256k1` sets `Hd = hd_wallet::Slip10`
+  (`cggmp24-keygen/src/suite.rs:94-100`). The hd-wallet crate also has `Edwards` (ed25519) and
+  `Stark`, which other suites use; secp256k1 has no other choice. For secp256k1, SLIP-10's
+  non-hardened step is BIP-32 CKDpub (`hd-wallet/src/slip10.rs`):
+
+  ```text
+  I = HMAC-SHA512(key = c_par, data = ser_P(K_par) ‖ ser32(i)),  i < 2^31
+  shift = I_L (must be < q),  K_child = K_par + I_L·G,  c_child = I_R
+  ```
+
+  It differs from BIP-32 in only one place. When I_L ≥ q or K_child is the identity (both
+  below 2^-127), BIP-32 skips to index i + 1, but SLIP-10 recomputes
+  `I = HMAC-SHA512(c_par, 0x01 ‖ I_R ‖ ser32(i))`.
+
+  Hardened derivation needs the secret key, so a threshold key cannot use it.
+  `derive_master_key` (from a seed) does not apply to a DKG key either. **The Zig layer
+  implements the non-hardened SLIP-10 step, i.e. what a BIP-32 wallet derives from an xpub**
+  (`src/cggmp24/hd.zig`). The KATs are BIP-32/SLIP-10 test vector 1's public steps, taken
+  from the vendored `hd-wallet/tests/slip10_test_vector.rs`.
+* **Keygen** (`cggmp24-keygen/src/threshold.rs`). The builder's `hd_wallet(bool)` defaults to
+  **true** once the feature is on (`lib.rs:146-156`):
+  * Each party samples a 32-byte chain code contribution right after its polynomial and
+    before the decommitment nonce (`threshold.rs:194-201`).
+  * The decommitment `MsgRound2Broad` gains the field `chain_code: Option<ChainCode>` between
+    `sch_commit` and `decommit`. It is encoded as udigest `Option<Bytes>`: `["variant","None"]`
+    or `["variant","Some","0",<32 bytes>]`. Serde writes a hex string or `null`.
+  * The key's chain code is the XOR of every party's contribution. A party that sent `None`
+    is blamed with `KeygenAborted::MissingChainCode` (`threshold.rs:355-374`). The check runs
+    after Feldman and rid.
+
+  With the feature on and `hd_wallet(false)`, the field is still there, as `None`. A peer's
+  `Some` is hashed but not used. Without the feature the field does not exist, and serde
+  ignores it when it arrives. So the crate *with* and *without* the feature cannot run keygen
+  together. The Zig layer has all three shapes: `KeygenOptions.hd_wallet = .off | .on |
+  .off_with_field`.
+* **Signing** (`cggmp24/src/signing.rs`):
+  * `SigningBuilder::set_derivation_path(path)` derives the additive shift
+    δ = Σ I_L with `Slip10::derive_public_shift` (`derive_additive_shift`, `:1580-1599`).
+  * The path is refused with `HdError::DisabledHd` when the key has no chain code, and with
+    `HdError::InvalidPath` for an index ≥ 2^31.
+  * `signing_t_out_of_n` (`:746-758`) sets `X_0 += δ·G` (the Lagrange-weighted share of
+    signer *position* 0, in every signer's view) and `x_0 += δ` at signer 0 only. It runs the
+    protocol for `pk + δ·G`.
+  * Nothing else changes: no new message field and no new hash input. The shift is visible
+    only through ψ̂ of signer 0 (Πaff-g with `X_0`), the S check `δ·pk = S` and the final
+    signature. A presignature is bound to its path.
+
+### Oracle build and fixtures
+
+```sh
+# build (a separate binary: the feature changes keygen's encoding even with hd_wallet(false))
+hw run --slots 1 --name hd-cargo --timeout 3600 -- cargo build --release --offline --locked --features hd --target-dir target/hd
+
+# fixtures/hd/ (gitignored, ~250 KB, ~15 s); needs fixtures/full/aux_info.json (regenerate with `fixtures`)
+hw run --slots 1 --name hd-fix --timeout 1200 -- ./target/hd/release/cggmp24-oracle hd-fixtures fixtures/full/aux_info.json fixtures/hd
+python3 -I emit_zig_vectors.py     # also writes src/cggmp24/testdata/hd.json (131 KB, committed)
+```
+
+The default build refuses the hd modes, and the hd build refuses `primes`, `fixtures` and
+`reverse`. The hd run reuses the aux info of `fixtures/full/aux_info.json`, because the feature
+does not touch aux info.
+
+| Seed / id | Value |
+|---|---|
+| hd keygen (`hd_wallet(true)`) | `0x…0600` + i, eid `…oracle: hd keygen` |
+| keygen with `hd_wallet(false)` | `0x…0610` + i, eid `…oracle: hd-off keygen` |
+| hd presign, signers [0, 2], path **[7]** (depth 1) | `0x…0700` + k |
+| hd sign, signers [1, 2], path **[1, 999, 2^31 − 1]** (depth 3) | `0x…0800` + k |
+
+`fixtures/hd/` contains:
+
+* `keygen.json`, `keygen_off.json`: full transcripts and outputs. These include the
+  contributions, the key chain code and the `IncompleteKeyShare` serde with `chain_code`.
+* `derivations.json`: paths [7], [1, 999, 2^31 − 1], [], [0], [2^31 − 1, 0], step by step,
+  checked against key-share's own `derive_child_public_key::<Slip10>`. It also records the
+  refusals `InvalidPath(OutOfRange)` for index 2^31 and `DisabledHd` for a key without chain
+  code.
+* `presign.json`, `sign.json`: full transcripts, the derivation, and the signature. The
+  signature verifies under the child key (crate + k256) and **not** under the parent key.
+* `self_check.json`: before writing, the harness runs the `reverse` replicas over the crate's
+  own hd transcripts: HashCom over the feature-on struct, echo, Feldman, Πsch, every
+  signing proof including ψ̂ with the shifted `X_0`, and `combine` for presigning.
+
+Two runs are byte-identical:
+
+```
+131bd59907c6f4fb75782576ef255a2850edcd6192c71fb084c7c1777df37627  fixtures/hd/derivations.json
+7dd1e2b734106f06ce672bd76983387c9d6a20a2ce6ee13a8179d8ae5af69afa  fixtures/hd/keygen.json
+c443c4333d7c48bb5c11180f435a3b9b5e77b7297a80255ee4263b25b4256d23  fixtures/hd/keygen_off.json
+a8d1c229e15682d318613e53c06def106cf8176c1433986bb629253a2dcb5899  fixtures/hd/presign.json
+e1dea551888986d9ab2bb58a487f8a9b2050cadb310f93895bb47f62886cffc4  fixtures/hd/self_check.json
+6b16ab5be0a0e031d6d620278d78f0704bea19bd16debc46b38dae50bd82904f  fixtures/hd/sign.json
+b577f678c5237d5f43625ef3d9ba224e4c875d3e8dadc08cc022cde5970d4b0a  ../../src/cggmp24/testdata/hd.json
+```
+
+### Crate → Zig (`src/cggmp24/hd_test.zig`)
+
+* **Keygen `.on` and `.off_with_field`, every party's view.** HashCom is byte-exact over the
+  field, and differs from the feature-off encoding. A fresh party samples c_i only in `.on`.
+  rid, x_i, the public shares and the key chain code are byte-exact. `validate` accepts the
+  share.
+* **Blame.** A missing c_2 that was committed consistently gives `MissingChainCode`, bit 2. An
+  altered c_1 gives `InvalidDecommitment`, bit 1. A `.off` party cannot open any peer
+  (`InvalidDecommitment`, bits 1 and 2). A `.off_with_field` party accepts the peers' codes
+  and ignores them, as the crate does.
+* **Derivations.** Every path and every step of `derivations.json`: shift, child key and chain
+  code. `CoreKeyShare.deriveChildPublicKey` agrees. A hardened index and a missing chain code
+  are refused.
+* **Presign [7] and sign [1, 999, 2^31 − 1], both signers' views** (the P3 `signingView` with
+  `SignOptions`). Every proof is accepted. δ_i, S_i, Δ_i, the public data, μ, the partial
+  signatures and the signature are byte-exact. `Signer.pk` is the oracle's child key, and the
+  signature does not verify under the parent key.
+* **A signer on a different path** ([8], [7, 0], or none) rejects signer 0's ψ̂ with
+  `InvalidPsi`, blame bit 0. `X_0`/`x_0` carry the shift only at signer 0. `initWith`
+  refuses `InvalidDerivationPath` and `HdDisabled` before it allocates anything.
+
+### Zig → crate (`zig_run_test.zig` "zig-only hd run" + `hd-reverse`)
+
+```sh
+mkdir -p .zig-cache/cggmp24-hd-run      # from the repository root
+CGGMP24_ZIG_TRANSCRIPT=$PWD/.zig-cache/cggmp24-hd-run \
+  hw run --slots 1 --name hd-zig-run -- scripts/modtest threshold_ecdsa -Dtest-filter="zig-only hd" --fresh
+# from modules/threshold_ecdsa/tools/cggmp24
+hw run --slots 1 --name hd-rev --timeout 1200 -- ./target/hd/release/cggmp24-oracle hd-reverse ../../../../.zig-cache/cggmp24-hd-run fixtures/full/aux_info.json
+```
+
+The Zig run uses the crate's aux info (`protocols.json`). It writes `zig_hd_keygen.json`
+(`.on`), `zig_hd_off_keygen.json` (`.off_with_field`, `chain_code: null`), and
+`zig_hd_presign.json` / `zig_hd_sign.json`, which carry `derivation_path`,
+`child_public_key` and `additive_shift`. `hd-reverse` checks:
+
+| Run | Checks |
+|---|---|
+| keygen `.on` | every message deserialises into the feature-on `keygen::msg::threshold::Msg`; echo; HashCom ×3 over the struct with `Some(c_j)`; Feldman ×6; Πsch ×3; the outputs deserialise as `IncompleteKeyShare` with `chain_code` = ⊕ c_j |
+| keygen `.off_with_field` | the same, with `chain_code: None` committed and no chain code in the outputs |
+| presign [7], sign [1, 999, 2^31 − 1] | the Zig path, child key and shift equal the crate's (`derive_child_public_key::<Slip10>` and the replica); echo; Πenc-elg ×4; Πelog ψ̃ ×2; Πaff-g ψ ×2; **ψ̂ ×2 with X_0 + δ·G**; Πelog ψ′ ×2; δ·G = Σ Δ_j; `combine` = the Zig signature; crate + k256 verify under the child key |
+| crate signing | `KeyShare::from_parts(Zig hd share, crate aux)` for all 3 parties; the crate signs with path [1, 999, 2^31 − 1]; the signature verifies under the child key |
+
+The result is `hd_reverse_report.json` and the line `hd-reverse: OK`.
+
 ## What the spec leaves abstract and how the crate instantiates it
 
 Paths are relative to `vendor/`. `H` is SHA-256 everywhere for suite::Secp256k1
@@ -475,9 +626,8 @@ SecurityLevel192 (used for secp384r1) exists but is not exercised here.
   the crate README says key refresh is not supported. No `cggmp24-key-refresh` crate is part of
   0.7.0's dependency tree. Nothing is fixtured yet.
 * **Identifiable abort.** Not implemented by the crate.
-* **HD wallets.** The `hd-wallet` feature is off. With it on, keygen Round2Broad carries an extra
-  `chain_code: Option<Bytes>` field, which changes its udigest encoding and the hash commitment,
-  and signing gains an additive shift. This is open for P5.
+* **HD wallets** in the default build. They have their own build and modes: see
+  [P5: HD wallets](#p5-hd-wallets).
 * **Non-threshold (n-out-of-n) keygen** (`cggmp24-keygen/src/non_threshold.rs`) and the
   trusted-dealer / `spof` paths. Not needed for t = 2 of 3.
 * **ψ̂ (`hat_psi`) re-verification from the crate's transcripts.** The crate itself verified

@@ -29,5 +29,12 @@ hex = "0.4"
 # Independent ECDSA verification of the threshold signature (RustCrypto).
 k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 
+[features]
+# The crate's `hd-wallet` feature (hd-wallet 0.7.1, already vendored and in Cargo.lock as an
+# optional dependency of cggmp24). It changes keygen's Round2Broad encoding even with
+# `hd_wallet(false)`, so it is a separate build with its own modes (src/hd.rs):
+#   cargo build --release --offline --locked --features hd --target-dir target/hd
+hd = ["cggmp24/hd-wallet"]
+
 [profile.release]
 debug = false

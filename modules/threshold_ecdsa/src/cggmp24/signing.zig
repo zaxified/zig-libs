@@ -3,8 +3,8 @@
 //! Presigning and signing, as cggmp24 0.7.0 runs them (`cggmp24/src/signing.rs`):
 //! t-out-of-n mapped onto t-out-of-t with Lagrange-weighted shares
 //! (`signing_t_out_of_n`, `signing.rs:659-789`), then the CGGMP24 rounds
-//! (`signing_n_out_of_n`, `signing.rs:795-1514`), reliable broadcast enforced, no
-//! `hd-wallet` shift:
+//! (`signing_n_out_of_n`, `signing.rs:795-1514`), reliable broadcast enforced, with the
+//! `hd-wallet` additive shift when `SignOptions.derivation_path` is set:
 //!
 //! ```text
 //! round 1   broadcast  K_i, G_i, Y_i, A_i1, A_i2, B_i1, B_i2
@@ -18,6 +18,11 @@
 //!
 //! Signer indices are positions in `signers` (0..t−1), as in the crate; `signers[k]` is the
 //! keygen index of signer k.
+//!
+//! HD wallets (`signing.rs:746-758`): with a derivation path the signers sign for the child
+//! key `pk + δ·G`, δ the path's additive shift (`hd.zig`): signer 0's weighted public share
+//! becomes `X_0 + δ·G` and, at signer 0 only, `x_0 + δ`. Presignatures are bound to the
+//! child key of the path they were generated with.
 
 const std = @import("std");
 const common = @import("common.zig");
@@ -29,6 +34,7 @@ const protocol = @import("protocol.zig");
 const pi_enc_elg = @import("pi_enc_elg.zig");
 const pi_elog = @import("pi_elog.zig");
 const pi_aff_g = @import("pi_aff_g.zig");
+const hd = @import("hd.zig");
 const burn = @import("../burn.zig");
 const Int = num.Int;
 const Elem = num.Elem;
@@ -68,6 +74,20 @@ pub const Error = error{
     InvalidKeyShare,
     /// The aux info fails `AuxInfo.validate`, or `N_i ≠ p·q` (the crate's `PrimesMul`).
     InvalidAuxInfo,
+    /// A derivation path for a key without chain code (`HdError::DisabledHd`).
+    HdDisabled,
+    /// A hardened index (≥ 2^31) in the derivation path (`HdError::InvalidPath`).
+    InvalidDerivationPath,
+};
+
+/// Run-time options of a signing or presigning session (all signers must agree).
+pub const SignOptions = struct {
+    /// Non-hardened BIP-32 path (every index < 2^31) to sign for the child key at
+    /// (`SigningBuilder::set_derivation_path`); null: the key itself. Needs a key share
+    /// with a chain code (`keygen.KeygenOptions.hd_wallet = .on`). The signature verifies
+    /// under `CoreKeyShare.deriveChildPublicKey(path)` (= `Signer.pk`). Borrowed during
+    /// `Signer.initWith` only.
+    derivation_path: ?[]const u32 = null,
 };
 
 // ── messages ─────────────────────────────────────────────────────────────────────────
@@ -312,9 +332,12 @@ pub const Signer = struct {
     /// Every signer's Paillier key and ring-Pedersen parameters.
     keys: []PaillierKey,
     auxes: []common.Aux,
-    /// Lagrange-weighted share x_i (secret) and every signer's X_j = λ_j·X_{S_j}.
+    /// Lagrange-weighted share x_i (secret) and every signer's X_j = λ_j·X_{S_j}; with a
+    /// derivation path, x_0 and X_0 carry the additive shift.
     x_i: [32]u8,
     big_x: [][33]u8,
+    /// The key the signature verifies under: the shared public key, or the child key of
+    /// the derivation path.
     pk: [33]u8,
     // round-1 secrets
     gamma: [32]u8,
@@ -337,12 +360,7 @@ pub const Signer = struct {
     sigma_i: [32]u8,
     blame: Blame,
 
-    /// Round 1 (`signing.rs:659-958`). `signers[k]` is the keygen index of signer k, `i`
-    /// this party's position in it; `message` is the `DataToSign` scalar for full signing
-    /// (null: presigning). Validates `key` and `aux` (`CoreKeyShare.validate`,
-    /// `AuxInfo.validate`, `N_{S_i} = p·q`) as the crate's `KeyShare` does. Writes the
-    /// broadcast into `out1a` and ψ⁰, ψ¹ for each peer j into `out1b[j]`. On error `out`
-    /// is invalid — its buffers are freed and its secrets wiped; do not `deinit` it.
+    /// Round 1 with the default options (no derivation path): see `initWith`.
     pub fn init(
         allocator: Allocator,
         i: u16,
@@ -356,7 +374,31 @@ pub const Signer = struct {
         out1a: *Round1a,
         out1b: []const *Round1b,
     ) Error!void {
-        const r = initBody(allocator, i, signers, key, aux, sid, message, random, out, out1a, out1b);
+        return initWith(allocator, i, signers, key, aux, sid, message, .{}, random, out, out1a, out1b);
+    }
+
+    /// Round 1 (`signing.rs:659-958`). `signers[k]` is the keygen index of signer k, `i`
+    /// this party's position in it; `message` is the `DataToSign` scalar for full signing
+    /// (null: presigning); `options.derivation_path` signs for a child key. Validates
+    /// `key` and `aux` (`CoreKeyShare.validate`, `AuxInfo.validate`, `N_{S_i} = p·q`) as
+    /// the crate's `KeyShare` does. Writes the broadcast into `out1a` and ψ⁰, ψ¹ for each
+    /// peer j into `out1b[j]`. On error `out` is invalid — its buffers are freed and its
+    /// secrets wiped; do not `deinit` it.
+    pub fn initWith(
+        allocator: Allocator,
+        i: u16,
+        signers: []const u16,
+        key: *const protocol.CoreKeyShare,
+        aux: *const protocol.AuxInfo,
+        sid: []const u8,
+        message: ?*const [32]u8,
+        options: SignOptions,
+        random: std.Random,
+        out: *Signer,
+        out1a: *Round1a,
+        out1b: []const *Round1b,
+    ) Error!void {
+        const r = initBody(allocator, i, signers, key, aux, sid, message, options, random, out, out1a, out1b);
         burn.stack(stack_burn);
         return r;
     }
@@ -369,6 +411,7 @@ pub const Signer = struct {
         aux: *const protocol.AuxInfo,
         sid: []const u8,
         message: ?*const [32]u8,
+        options: SignOptions,
         random: std.Random,
         out: *Signer,
         out1a: *Round1a,
@@ -388,6 +431,16 @@ pub const Signer = struct {
         if (message) |m| _ = protocol.scalar(m) catch return error.InvalidInput;
         key.validate() catch return error.InvalidKeyShare;
         aux.validate() catch return error.InvalidAuxInfo;
+        // SigningBuilder::set_derivation_path (signing.rs:518-540)
+        var shift: ?[32]u8 = null;
+        if (options.derivation_path) |path| {
+            const epub = key.extendedPublicKey() orelse return error.HdDisabled;
+            const d = hd.deriveShift(&epub, path) catch |e| return switch (e) {
+                error.InvalidDerivationPath => error.InvalidDerivationPath,
+                error.InvalidPublicKey => error.InvalidKeyShare,
+            };
+            shift = d.shift;
+        }
 
         const keys = try allocator.alloc(PaillierKey, t);
         errdefer allocator.free(keys);
@@ -413,6 +466,23 @@ pub const Signer = struct {
         const lambda_i = protocol.lagrangeAtZero(i, xs[0..t]).?;
         var x = protocol.scalar(&key.x) catch return error.InvalidInput;
         defer std.crypto.secureZero(u8, std.mem.asBytes(&x));
+        var x_i = x.mul(lambda_i);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&x_i));
+        var pk = key.shared_public_key;
+        // signing.rs:746-758: X_0 += δ·G, x_0 += δ (signer 0 only), pk += δ·G
+        if (shift) |*delta| {
+            const shift_g = common.mulPublic(Secp256k1.basePoint, delta);
+            const x0 = (protocol.point(&big_x[0]) catch return error.InvalidInput).add(shift_g);
+            if (common.isIdentity(x0)) return error.InternalError; // Bug::DerivedChildKeyZero
+            big_x[0] = common.toSec1(x0);
+            if (i == 0) {
+                x_i = x_i.add(protocol.scalar(delta) catch unreachable);
+                if (x_i.isZero()) return error.InternalError; // Bug::DerivedChildShareZero
+            }
+            const child = (protocol.point(&key.shared_public_key) catch return error.InvalidKeyShare).add(shift_g);
+            if (common.isIdentity(child)) return error.InternalError;
+            pk = common.toSec1(child);
+        }
 
         out.* = .{
             .allocator = allocator,
@@ -424,9 +494,9 @@ pub const Signer = struct {
             .dec = undefined,
             .keys = keys,
             .auxes = auxes,
-            .x_i = x.mul(lambda_i).toBytes(.big),
+            .x_i = x_i.toBytes(.big),
             .big_x = big_x,
-            .pk = key.shared_public_key,
+            .pk = pk,
             .gamma = undefined,
             .k = undefined,
             .a = undefined,

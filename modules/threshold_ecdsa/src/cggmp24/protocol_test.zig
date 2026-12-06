@@ -88,13 +88,15 @@ pub fn primes(root: Value, j: usize) aux_info.Primes {
 
 // ── keygen ───────────────────────────────────────────────────────────────────────────
 
-fn kgRound2(v: Value, f_buf: [][33]u8) keygen.Round2Broad {
+pub fn kgRound2(v: Value, f_buf: [][33]u8) keygen.Round2Broad {
     const f = tv.get(v, &.{"f"}).array.items;
     for (f, 0..) |x, k| f_buf[k] = hex33(x.string);
     return .{
         .rid = hex32(tv.str(v, &.{"rid"})),
         .f = f_buf[0..f.len],
         .sch_commit = hex33(tv.str(v, &.{"sch_commit"})),
+        // hd-wallet transcripts (testdata/hd.json): hex or null
+        .chain_code = if (v.object.get("chain_code")) |c| (if (c == .string) hex32(c.string) else null) else null,
         .decommit = hex32(tv.str(v, &.{"decommit"})),
     };
 }
@@ -424,6 +426,7 @@ pub fn keyShare(alloc: std.mem.Allocator, root: Value, s: usize, out: *protocol.
         .shared_public_key = hex33(tv.str(o, &.{"shared_public_key"})),
         .public_shares = shares,
         .x = hex32(tv.str(o, &.{"x"})),
+        .chain_code = if (o.object.get("chain_code")) |c| hex32(c.string) else null,
     };
 }
 
@@ -441,7 +444,7 @@ pub fn auxInfo(alloc: std.mem.Allocator, root: Value, s: usize, out: *protocol.A
     out.* = .{ .allocator = alloc, .p = pr.p, .q = pr.q, .n = n_list, .pedersen = ped };
 }
 
-fn encElgProof(v: Value) pi_enc_elg.Proof {
+pub fn encElgProof(v: Value) pi_enc_elg.Proof {
     return .{
         .commitment = .{
             .s = int(v, &.{ "commitment", "s" }),
@@ -457,7 +460,7 @@ fn encElgProof(v: Value) pi_enc_elg.Proof {
     };
 }
 
-fn elogProof(v: Value) pi_elog.Proof {
+pub fn elogProof(v: Value) pi_elog.Proof {
     return .{
         .commitment = .{
             .a = hex33(tv.str(v, &.{ "commitment", "a" })),
@@ -469,13 +472,13 @@ fn elogProof(v: Value) pi_elog.Proof {
     };
 }
 
-fn affProof(v: Value, p: *pi_aff_g.Proof) void {
+pub fn affProof(v: Value, p: *pi_aff_g.Proof) void {
     p.commitment.b_x = hex33(tv.str(v, &.{ "commitment", "b_x" }));
     inline for (.{ "a", "b_y", "e", "s", "f", "t" }) |name| @field(p.commitment, name) = int(v, &.{ "commitment", name });
     inline for (.{ "z1", "z2", "z3", "z4", "w", "w_y" }) |name| @field(p, name) = int(v, &.{ "proof", name });
 }
 
-fn round1a(v: Value) signing.Round1a {
+pub fn round1a(v: Value) signing.Round1a {
     return .{
         .k = int(v, &.{"K"}),
         .g = int(v, &.{"G"}),
@@ -487,7 +490,7 @@ fn round1a(v: Value) signing.Round1a {
     };
 }
 
-fn round2Msg(v: Value, out: *signing.Round2) void {
+pub fn round2Msg(v: Value, out: *signing.Round2) void {
     out.gamma = hex33(tv.str(v, &.{"Gamma"}));
     out.d = int(v, &.{"D"});
     out.f = int(v, &.{"F"});
@@ -498,7 +501,7 @@ fn round2Msg(v: Value, out: *signing.Round2) void {
     affProof(tv.get(v, &.{"hat_psi_j"}), &out.hat_psi);
 }
 
-fn round3Msg(v: Value) signing.Round3 {
+pub fn round3Msg(v: Value) signing.Round3 {
     return .{
         .delta = hex32(tv.str(v, &.{"delta"})),
         .s = hex33(tv.str(v, &.{"S"})),
@@ -507,7 +510,7 @@ fn round3Msg(v: Value) signing.Round3 {
     };
 }
 
-fn decryptScalar(dec: *const protocol.PaillierSecret, c: *const Int) ![32]u8 {
+pub fn decryptScalar(dec: *const protocol.PaillierSecret, c: *const Int) ![32]u8 {
     var m: Int = undefined;
     try dec.decrypt(c, &m);
     return common.intToScalar(&m);
@@ -515,10 +518,16 @@ fn decryptScalar(dec: *const protocol.PaillierSecret, c: *const Int) ![32]u8 {
 
 /// One signer's view of a crate presign/sign transcript (2 signers).
 fn signingView(label: []const u8, me: u16) !void {
-    const alloc = testing.allocator;
-    var d = try Data.load(alloc);
+    var d = try Data.load(testing.allocator);
     defer d.deinit();
-    const tr = tv.get(d.root(), &.{label});
+    try signingViewIn(d.root(), d.root(), tv.get(d.root(), &.{label}), me, .{});
+}
+
+/// `signingView` over any transcript `tr`: the key shares come from `key_root.keygen`,
+/// the aux info from `aux_root` (`protocols.json`); `options` are the signers' options
+/// (a derivation path: the signature verifies under `tr.derivation.child_public_key`).
+pub fn signingViewIn(key_root: Value, aux_root: Value, tr: Value, me: u16, options: signing.SignOptions) !void {
+    const alloc = testing.allocator;
     const sid = tv.str(tr, &.{"sid"});
     const t = 2;
     var signers: [t]u16 = undefined;
@@ -570,10 +579,10 @@ fn signingView(label: []const u8, me: u16) !void {
     }
 
     var key: protocol.CoreKeyShare = undefined;
-    try keyShare(alloc, d.root(), signers[me], &key);
+    try keyShare(alloc, key_root, signers[me], &key);
     defer key.deinit();
     var aux: protocol.AuxInfo = undefined;
-    try auxInfo(alloc, d.root(), signers[me], &aux);
+    try auxInfo(alloc, aux_root, signers[me], &aux);
     defer aux.deinit();
 
     var prng = std.Random.DefaultPrng.init(0x7369 + me);
@@ -582,7 +591,7 @@ fn signingView(label: []const u8, me: u16) !void {
     const my1b = try alloc.alloc(signing.Round1b, t);
     defer alloc.free(my1b);
     var my1b_p: [t]*signing.Round1b = .{ &my1b[0], &my1b[1] };
-    try signing.Signer.init(alloc, me, &signers, &key, &aux, sid, if (full) &msg else null, prng.random(), &signer, &my1a, &my1b_p);
+    try signing.Signer.initWith(alloc, me, &signers, &key, &aux, sid, if (full) &msg else null, options, prng.random(), &signer, &my1a, &my1b_p);
     defer signer.deinit();
     // the crate signer's state after round 1: its own round-1a message, k_i and γ_i
     // recovered by decrypting its own K_i, G_i
@@ -675,10 +684,19 @@ fn signingView(label: []const u8, me: u16) !void {
         try testing.expectEqualSlices(u8, &sig_want.r, &sig.r);
         try testing.expectEqualSlices(u8, &sig_want.s, &sig.s);
     }
-    try testing.expect(signing.verify(&key.shared_public_key, &msg, &sig_want));
+    var verify_pk = key.shared_public_key;
+    if (options.derivation_path) |path| {
+        // the signature verifies under the derived key only
+        const child = try key.deriveChildPublicKey(path);
+        try testing.expectEqualSlices(u8, &hex33(tv.str(tr, &.{ "derivation", "child_public_key" })), &child.public_key);
+        try testing.expectEqualSlices(u8, &child.public_key, &signer.pk);
+        try testing.expect(!signing.verify(&key.shared_public_key, &msg, &sig_want));
+        verify_pk = child.public_key;
+    }
+    try testing.expect(signing.verify(&verify_pk, &msg, &sig_want));
     var bad = sig_want;
     bad.s = tv.scalarPlusOne(&bad.s);
-    try testing.expect(!signing.verify(&key.shared_public_key, &msg, &bad));
+    try testing.expect(!signing.verify(&verify_pk, &msg, &bad));
 }
 
 test "cggmp24 presign: both signers' views of the crate transcript (proofs, δ/S/Δ, presignature data, partial signatures, signature)" {

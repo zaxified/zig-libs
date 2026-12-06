@@ -669,9 +669,10 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
     Πmod once and Πfac per peer under the peer's N̂; `finish` verifies the received Πmod and
     Πfac and returns `AuxInfo` (own p, q; every N_j and (N̂_j, s_j, t_j)). The four primes are
     inputs (`Primes`, the crate's `PregeneratedPrimes`); prime generation is not in this layer.
-  - *Threshold keygen* (`cggmp24-keygen/src/threshold.rs`, no hd-wallet): HashCom of
-    (rid_i, F_i, A_i, u_i), echo, decommitment + σ_ij unicast, Feldman checks, Πsch with the
-    committed nonce; `CoreKeyShare` with share points x = 1..n and `min_signers` = t.
+  - *Threshold keygen* (`cggmp24-keygen/src/threshold.rs`): HashCom of
+    (rid_i, F_i, A_i, [c_i,] u_i), echo, decommitment + σ_ij unicast, Feldman checks, Πsch with
+    the committed nonce; `CoreKeyShare` with share points x = 1..n and `min_signers` = t (and
+    the chain code ⊕ c_j with hd wallets, below).
   - *Signing* (`cggmp24/src/signing.rs`): t-out-of-n → t-out-of-t with Lagrange weights over
     I = S + 1; round 1 (K, G, Y, A1/A2, B1/B2, Πenc-elg ψ⁰/ψ¹ per peer), echo, round 2 (Γ_i,
     D/F/D̂/F̂, Πelog ψ̃, Πaff-g ψ/ψ̂ per peer), round 3 (δ_i, S_i, Δ_i, Πelog ψ′), the
@@ -701,8 +702,34 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
     σ_ij of keygen round 2 is secret: private channel, wipe after use. `aux_info` refuses
     primes that are not odd 1536-bit or with p = q / p̂ = q̂ (`PregeneratedPrimes`; p ≠ q
     is extra).
+  - *HD wallets (P5)* (`hd.zig`; the crate's `hd-wallet` feature, hd-wallet 0.7.1). The
+    crate offers one scheme per suite; for secp256k1 it is `hd_wallet::Slip10`, whose
+    non-hardened step is BIP-32 CKDpub (`I = HMAC-SHA512(c, ser_P(K) ‖ ser32(i))`, shift
+    `I_L`, child `K + I_L·G`, chain code `I_R`). The two negligible cases where BIP-32 skips
+    to i + 1 (I_L ≥ q, identity child) are retried SLIP-10 style (`HMAC(c, 0x01 ‖ I_R ‖
+    ser32(i))`), as the crate does. Only non-hardened paths exist (no party holds the secret
+    key); BIP-32 test vector 1's public steps are KATs. Both sides are run-time choices:
+    - keygen: `KeygenOptions.hd_wallet` picks one of the crate's three shapes, and every
+      party of a run must use the same one. `.off` (default) is the crate built without the
+      feature, byte-identical to P3. `.on` is the feature with `hd_wallet(true)`, the
+      builder's default once the feature is on: each party samples a 32-byte c_i after its
+      polynomial (the crate's RNG order) and commits to it as
+      `chain_code: Option<Bytes> = Some(c_i)` in the decommitment, and the key's chain code
+      is ⊕ c_j. A peer without c_j is blamed with `MissingChainCode`. `.off_with_field` is
+      the feature with `hd_wallet(false)`: `chain_code: None` is committed, peers' codes are
+      hashed but ignored. The crate with and without the feature cannot run keygen
+      together (the decommitment encodings differ) — nor can the Zig modes.
+    - signing: `SignOptions.derivation_path` (`Signer.initWith`, as `set_derivation_path`).
+      δ = Σ I_L over the path; signer 0's weighted share becomes `X_0 + δ·G` (every signer's
+      view, so ψ̂ of signer 0 is checked against it) and `x_0 + δ` at signer 0, and the key
+      checked in `presign` and verified against is `pk + δ·G` (`Signer.pk`,
+      `CoreKeyShare.deriveChildPublicKey(path)`). A presignature is bound to the path it was
+      generated with. `HdDisabled` without a chain code, `InvalidDerivationPath` for an
+      index ≥ 2^31, both before anything is allocated. The shift and derivation are public;
+      x_0 + δ is computed in constant time.
   - *Not here:* key refresh (0.7.0 has aux-info generation only), identifiable abort (not in
-    the crate), hd-wallet derivation in keygen/signing, n-out-of-n keygen, trusted dealer.
+    the crate), hardened derivation (impossible without a secret key), n-out-of-n keygen,
+    trusted dealer.
   - **Verified in both directions.** Crate → Zig (`protocol_test.zig`, committed
     `testdata/protocols.json`, 716 KB): a Zig party set to a crate party's state accepts the
     crate's messages and reproduces its outputs byte for byte — keygen from every party's
@@ -715,6 +742,14 @@ turns its committed fixtures into `src/cggmp24/testdata/vectors.json`, which eve
     validated `AuxInfo` / `IncompleteKeyShare`, `KeyShare::from_parts` accepts them, the
     crate's `combine` reproduces the Zig signature, and the crate signs with the Zig key
     shares. Commands and the check table: `tools/cggmp24/README.md` § P3.
+    HD wallets the same way (`hd_test.zig`, committed `testdata/hd.json`, 131 KB, from the
+    oracle's `--features hd` build; `zig_run_test.zig` + `hd-reverse`): keygen `.on` and
+    `.off_with_field` from every party's view (HashCom over the `chain_code` field, the key
+    chain code byte-exact), the SLIP-10 derivations step by step (depths 0–3), presigning
+    with path [7] and full signing with path [1, 999, 2^31 − 1] from both signers' views;
+    blame for a missing or altered c_j, for a feature-off party, and for a signer on another
+    path (signer 0's ψ̂ fails). The crate accepts the Zig hd runs and signs with the Zig hd
+    key shares under a derivation path: `tools/cggmp24/README.md` § HD wallets.
 
 ## Design notes by feature
 

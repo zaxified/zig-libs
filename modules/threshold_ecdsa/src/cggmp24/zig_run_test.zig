@@ -25,6 +25,7 @@ const pi_enc_elg = @import("pi_enc_elg.zig");
 const pi_elog = @import("pi_elog.zig");
 const pi_aff_g = @import("pi_aff_g.zig");
 const pt = @import("protocol_test.zig");
+const hd = @import("hd.zig");
 const tv = @import("testvec_test.zig");
 const Int = num.Int;
 const Writer = std.Io.Writer;
@@ -369,13 +370,13 @@ fn runAux(alloc: std.mem.Allocator, root: std.json.Value, rnd: std.Random, out: 
     try j.raw("]");
 }
 
-fn runKeygen(alloc: std.mem.Allocator, rnd: std.Random, out: *Outputs, file: *Run) !void {
+fn runKeygen(alloc: std.mem.Allocator, eid: []const u8, mode: keygen.HdWallet, rnd: std.Random, out: *Outputs, file: *Run) !void {
     const n = n_parties;
     var parties: [n]keygen.Party = undefined;
     var inited: usize = 0;
     defer for (parties[0..inited]) |*p| p.deinit();
     for (0..n) |i| {
-        try keygen.Party.init(alloc, @intCast(i), threshold, n, eid_keygen, rnd, &parties[i]);
+        try keygen.Party.initWith(alloc, @intCast(i), threshold, n, eid, .{ .hd_wallet = mode }, rnd, &parties[i]);
         inited += 1;
     }
     var r1: [n]keygen.Round1 = undefined;
@@ -403,6 +404,11 @@ fn runKeygen(alloc: std.mem.Allocator, rnd: std.Random, out: *Outputs, file: *Ru
         }
         try j.raw("],\"sch_commit\":");
         try j.point(&m.sch_commit);
+        // the hd-wallet build's `Option<HexOrBin>` field (serialised even when None)
+        if (mode != .off) {
+            try j.raw(",\"chain_code\":");
+            if (m.chain_code) |*c| try j.hexStr(c) else try j.raw("null");
+        }
         try j.raw(",\"decommit\":");
         try j.hexStr(&m.decommit);
         try j.raw("}}");
@@ -455,6 +461,10 @@ fn runKeygen(alloc: std.mem.Allocator, rnd: std.Random, out: *Outputs, file: *Ru
         }
         try j.w.print("],\"min_signers\":{d}}},\"x\":", .{s.t});
         try j.hexStr(&s.x);
+        if (s.chain_code) |*c| {
+            try j.raw(",\"chain_code\":");
+            try j.hexStr(c);
+        }
         try j.raw("}");
     }
     try j.raw("]");
@@ -467,6 +477,7 @@ fn runSigning(
     data: *const [32]u8,
     full: bool,
     eid: []const u8,
+    options: signing.SignOptions,
     rnd: std.Random,
     out: *const Outputs,
     file: *Run,
@@ -487,7 +498,7 @@ fn runSigning(
         var outs: [t]*signing.Round1b = undefined;
         for (&outs, 0..) |*o, m| o.* = &r1b[k * t + m];
         const s = signers[k];
-        try signing.Signer.init(alloc, @intCast(k), signers, &out.shares[s], &out.aux[s], eid, if (full) data else null, rnd, &sg[k], &r1a[k], &outs);
+        try signing.Signer.initWith(alloc, @intCast(k), signers, &out.shares[s], &out.aux[s], eid, if (full) data else null, options, rnd, &sg[k], &r1a[k], &outs);
         inited += 1;
         const m = &r1a[k];
         const j = try file.msg(k, null);
@@ -604,10 +615,27 @@ fn runSigning(
         for (&presig, &partials) |*p, *o| try signing.issuePartialSignature(p, data, o);
         sig = signing.combine(&partials, &public[0], data, null) orelse return error.TestUnexpectedResult;
     }
-    try testing.expect(signing.verify(&out.shares[0].shared_public_key, data, &sig));
+    var derived: ?hd.DerivedShift = null;
+    if (options.derivation_path) |p| {
+        derived = try hd.deriveShift(&out.shares[0].extendedPublicKey().?, p);
+        try testing.expectEqualSlices(u8, &derived.?.child.public_key, &sg[0].pk);
+        try testing.expect(signing.verify(&derived.?.child.public_key, data, &sig));
+        try testing.expect(!signing.verify(&out.shares[0].shared_public_key, data, &sig));
+    } else try testing.expect(signing.verify(&out.shares[0].shared_public_key, data, &sig));
 
     try file.closeTranscript();
     const j = file.j();
+    if (derived) |dv| {
+        try j.raw(",\"derivation_path\":[");
+        for (options.derivation_path.?, 0..) |x, k| {
+            if (k > 0) try j.raw(",");
+            try j.w.print("{d}", .{x});
+        }
+        try j.raw("],\"child_public_key\":");
+        try j.hexStr(&dv.child.public_key);
+        try j.raw(",\"additive_shift\":");
+        try j.hexStr(&dv.shift);
+    }
     try j.raw(",\"signers_keygen_indices\":[");
     for (signers, 0..) |s, k| {
         if (k > 0) try j.raw(",");
@@ -681,19 +709,89 @@ test "cggmp24 zig-only run: aux info, keygen, presign, sign (crate serde transcr
     {
         var f = try Run.init(alloc, "threshold keygen, n = 3, t = 2 (Zig parties)", eid_keygen);
         defer f.deinit();
-        try runKeygen(alloc, rnd, &out, &f);
+        try runKeygen(alloc, eid_keygen, .off, rnd, &out, &f);
         try writeOut(dir, "zig_keygen.json", try f.finish());
     }
     {
         var f = try Run.init(alloc, "presigning with signers [0, 2], partial signatures, combine (Zig parties)", eid_presign);
         defer f.deinit();
-        _ = try runSigning(alloc, &presign_signers, &data, false, eid_presign, rnd, &out, &f);
+        _ = try runSigning(alloc, &presign_signers, &data, false, eid_presign, .{}, rnd, &out, &f);
         try writeOut(dir, "zig_presign.json", try f.finish());
     }
     {
         var f = try Run.init(alloc, "full 4-round signing with signers [1, 2] (Zig parties)", eid_sign);
         defer f.deinit();
-        _ = try runSigning(alloc, &sign_signers, &data, true, eid_sign, rnd, &out, &f);
+        _ = try runSigning(alloc, &sign_signers, &data, true, eid_sign, .{}, rnd, &out, &f);
         try writeOut(dir, "zig_sign.json", try f.finish());
+    }
+}
+
+// ── hd wallet (P5) ───────────────────────────────────────────────────────────────────
+
+const eid_hd_keygen = "zig-libs threshold_ecdsa cggmp24 zig run: hd keygen";
+const eid_hd_off_keygen = "zig-libs threshold_ecdsa cggmp24 zig run: hd-off keygen";
+const eid_hd_presign = "zig-libs threshold_ecdsa cggmp24 zig run: hd presign";
+const eid_hd_sign = "zig-libs threshold_ecdsa cggmp24 zig run: hd sign";
+/// The oracle's `PATH_PRESIGN` / `PATH_SIGN` (`tools/cggmp24/src/hd.rs`).
+const hd_path_presign = [_]u32{7};
+const hd_path_sign = [_]u32{ 1, 999, 0x7fff_ffff };
+
+test "cggmp24 zig-only hd run: keygen with chain code (and feature-on hd off), presign and sign with derivation paths (for the oracle's hd-reverse mode)" {
+    const alloc = testing.allocator;
+    var d = try pt.Data.load(alloc);
+    defer d.deinit();
+    const root = d.root();
+
+    var dir: ?std.Io.Dir = null;
+    defer if (dir) |x| x.close(testing.io);
+    if (testkit.getEnv("CGGMP24_ZIG_TRANSCRIPT")) |path| {
+        dir = try std.Io.Dir.cwd().openDir(testing.io, path, .{});
+    }
+
+    var prng = std.Random.DefaultPrng.init(seed + 0x4844);
+    const rnd = prng.random();
+    // the crate's aux info (`protocols.json`): the hd-wallet feature does not touch aux info,
+    // and `hd-reverse` builds the crate's key shares from it
+    var out: Outputs = .{};
+    defer out.deinit();
+    for (0..n_parties) |i| {
+        try pt.auxInfo(alloc, root, i, &out.aux[i]);
+        out.aux_done += 1;
+    }
+    var data: [32]u8 = undefined;
+    {
+        var wide: [64]u8 = @splat(0);
+        Sha256.hash(message, wide[32..], .{});
+        data = Secp256k1.scalar.reduce64(wide, .big);
+    }
+
+    {
+        // HdWallet.off_with_field: a separate key set, only for the transcript
+        var off: Outputs = .{};
+        defer off.deinit();
+        var f = try Run.init(alloc, "threshold keygen, hd-wallet feature on, hd off: chain_code None (Zig parties)", eid_hd_off_keygen);
+        defer f.deinit();
+        try runKeygen(alloc, eid_hd_off_keygen, .off_with_field, rnd, &off, &f);
+        for (&off.shares) |*s| try testing.expect(s.chain_code == null);
+        try writeOut(dir, "zig_hd_off_keygen.json", try f.finish());
+    }
+    {
+        var f = try Run.init(alloc, "threshold keygen with chain code, n = 3, t = 2 (Zig parties)", eid_hd_keygen);
+        defer f.deinit();
+        try runKeygen(alloc, eid_hd_keygen, .on, rnd, &out, &f);
+        for (&out.shares) |*s| try testing.expectEqualSlices(u8, &out.shares[0].chain_code.?, &s.chain_code.?);
+        try writeOut(dir, "zig_hd_keygen.json", try f.finish());
+    }
+    {
+        var f = try Run.init(alloc, "hd presigning with signers [0, 2], path [7], partial signatures, combine (Zig parties)", eid_hd_presign);
+        defer f.deinit();
+        _ = try runSigning(alloc, &presign_signers, &data, false, eid_hd_presign, .{ .derivation_path = &hd_path_presign }, rnd, &out, &f);
+        try writeOut(dir, "zig_hd_presign.json", try f.finish());
+    }
+    {
+        var f = try Run.init(alloc, "hd full signing with signers [1, 2], path [1, 999, 2^31-1] (Zig parties)", eid_hd_sign);
+        defer f.deinit();
+        _ = try runSigning(alloc, &sign_signers, &data, true, eid_hd_sign, .{ .derivation_path = &hd_path_sign }, rnd, &out, &f);
+        try writeOut(dir, "zig_hd_sign.json", try f.finish());
     }
 }
