@@ -886,14 +886,15 @@ threshold_ecdsa	ReleaseFast	fac	1	5	fa5f0b1e57b25c89	9f67f62d291aa5c7
 # of p, q, φ and the extended Euclid (451 + 84 + 4). Left: fromLimbsBits's
 # length verdict, once per factor (2), and the `if (b_bit)`/`if (a_bit)`
 # blends of y' (aux_proofs.zig, 2) — a_i, b_i are published in the proof.
-threshold_ecdsa	ReleaseFast	pimod	1	4	df6c04296fc49ccb	97edec9453ab2d0b
+# 2026-12-06 — aux_proofs.zig gained test-only regressions (cggmp24 GHSA-8rvc class): pimod/piprm counts unchanged, digests re-pinned.
+threshold_ecdsa	ReleaseFast	pimod	1	4	7357e675ed5d9d94	97edec9453ab2d0b
 # threshold_ecdsa piprm (2026-10-03) — Πprm prover (proveBound) over tss-lib's
 # 2048-bit Ñ, p̃, q̃ and λ tainted. φ is a limb product, z_i = a_i + e_i·λ mod φ
 # one masked subtraction (was big-int divFloor on φ, λ). Left: fromLimbsBits's
 # length verdict for p̃ and q̃ (2) and the nonce draw's accept verdict a_i < φ
 # (aux_proofs.zig, 1 — its count depends on φ/2^bits only). The witness folds
 # every z_i (z_i = a_i alone when e_i = 0).
-threshold_ecdsa	ReleaseFast	piprm	1	3	df6c04296fc49ccb	dba9d0e9fdb30553
+threshold_ecdsa	ReleaseFast	piprm	1	3	7357e675ed5d9d94	dba9d0e9fdb30553
 # threshold_ecdsa prime (2026-10-03) — root.isProbablePrime on tss-lib's
 # 1024-bit Blum prime, tainted, its length (1024) given by the caller as the
 # prime searches do. 4 in-file: fromLimbsBits's verdict (1), the `s` scan over
@@ -1175,7 +1176,8 @@ hpke	ReleaseFast	mlkem1024_p384_decap	1	0	9792528fc668b453	7ed0df34eb9be0f8
 hpke	ReleaseFast	onestage	1	0	223b630a3d4335c6	98f6996d0d949c61
 # 2026-12-06 — signal split into xeddsa / x3dh / doubleratchet: same counts, same contexts (calculateKeyPair select; std X25519 ladder + chachapoly tag verdict); only paths changed -> digests re-pinned.
 xeddsa	ReleaseFast	sign	1	1	73663b7c595a0281	b2a0053066d93a75
-doubleratchet	ReleaseFast	ratchet	1	2	f638ec014edc1734	92ab00fad0ce5c41
+# 2026-12-06 — doubleratchet generic over Suite (default suite byte-identical): same counts, same contexts (std X25519 ladder + chachapoly tag verdict) -> digest re-pinned. CBC-HMAC / chains paths have no ctgrind target yet.
+doubleratchet	ReleaseFast	ratchet	1	2	358ef9f07e036296	92ab00fad0ce5c41
 # sphinx construct 10 -> 8 (re-pin 2026-09-15): its two ECDH `k256.mul` calls
 # (core.zig `deriveHopSecretsBody`) read 2 contexts each on the old ladder and 1 each now --
 # `rejectIdentity` at group.zig via `mulInner`, exactly k256/mul's 2 -> 1.

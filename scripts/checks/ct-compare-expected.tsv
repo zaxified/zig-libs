@@ -28,6 +28,7 @@ modules/dnp3/src/sa.zig	1
 # dns 2026-10-16: tsig.verify compares the received MAC with the computed one (zero-padded to 64 bytes).
 modules/dns/src/tsig.zig	1
 modules/dnssec/src/ds.zig	1
+modules/doubleratchet/src/ratchet.zig	1
 # dtls 2026-11-13: TLS_AES_256_GCM_SHA384 — the PSK binder and both Finished MAC compares moved from Connection.zig into suitehash.macEql (one timing_safe.eql over the suite hash's length, inline-else SHA-256/384); Connection.zig keeps the cookie MAC compare.
 modules/dtls/src/Connection.zig	1
 # dtls 2026-11-21: Connection12 +1 — the server's check of the client Finished in an abbreviated (RFC 5077 resumed) handshake.
