@@ -1,0 +1,9 @@
+# Build only from the reviewed, vendored sources (see README.md "Security review").
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+
+[net]
+offline = true

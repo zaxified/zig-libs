@@ -1,0 +1,35 @@
+{
+  "alice": {
+    "curve25519": "PGZ7CZSMaPw7rnipJsCEV+GStlwmytRK92rDxQ4/6WY",
+    "ed25519": "hcx+skFpqLpLjs62AVJKr2x0qgXhfxN7ln56IejVl3c",
+    "sign": {
+      "msg": "{\"algorithms\":[\"m.olm.v1.curve25519-aes-sha2\"],\"device_id\":\"ORACLE\"}",
+      "sig": "5+IewQIkRQFDnLtxLr/AqswSAuUre3PCxNYar0CTbBXNzI5zd7peRO9e0cP/MC3g37cn3vVi/x11cyQssVIeAg"
+    }
+  },
+  "session_id": "UFdOKUIQODQUnPrSu4AQdmkQZ8wr4qAbsEU2ckdRJaA",
+  "key": "fallback",
+  "msgs": [
+    {
+      "type": 0,
+      "body": "AwogNk0FCXiIi3MugFWMtIQU9AZdhauMuO209xX6Fa1TUkISIJtNFCNnBSnHhRvTVVqAmlMidCkoukYC5D7gD99uD2VpGiA8ZnsJlIxo/DuueKkmwIRX4ZK2XCbK1Er3asPFDj/pZiJfAwogPS7P1eaZox0wTW50KDS/Y5D88Rd58H0lTyIXUgsTXw8QACIwmwlSPWeqxRtatPohcj4l1qlOKMmxohkPREKEH4wm9mBBNh9N/Tz+0mJe142l4VW28NKjiQnkZTA",
+      "pt": "alpha: zig first pre-key message"
+    },
+    {
+      "type": 0,
+      "body": "AwogNk0FCXiIi3MugFWMtIQU9AZdhauMuO209xX6Fa1TUkISIJtNFCNnBSnHhRvTVVqAmlMidCkoukYC5D7gD99uD2VpGiA8ZnsJlIxo/DuueKkmwIRX4ZK2XCbK1Er3asPFDj/pZiI/AwogPS7P1eaZox0wTW50KDS/Y5D88Rd58H0lTyIXUgsTXw8QASIQ+MFGuP2DU8CAQFlXbbbDRDyLz6QNvMuY",
+      "pt": "beta: second"
+    },
+    {
+      "type": 0,
+      "body": "AwogNk0FCXiIi3MugFWMtIQU9AZdhauMuO209xX6Fa1TUkISIJtNFCNnBSnHhRvTVVqAmlMidCkoukYC5D7gD99uD2VpGiA8ZnsJlIxo/DuueKkmwIRX4ZK2XCbK1Er3asPFDj/pZiI/AwogPS7P1eaZox0wTW50KDS/Y5D88Rd58H0lTyIXUgsTXw8QAiIQXX0jNPEXsw1UgnR36gnXmABXnFyS8pwN",
+      "pt": "gamma: third"
+    }
+  ],
+  "order": [
+    2,
+    0,
+    1
+  ],
+  "state": "VgAAAAEZ+qawW/FFp5lb/0bx9/jo1sk4VFDwz6AyEAbCKD3gv3E9x3IRGy5vGVPkDWxUAhfnuw82nXpF44aPUeCtqmoCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQE8ZnsJlIxo/DuueKkmwIRX4ZK2XCbK1Er3asPFDj/pZptNFCNnBSnHhRvTVVqAmlMidCkoukYC5D7gD99uD2VpNk0FCXiIi3MugFWMtIQU9AZdhauMuO209xX6Fa1TUkIChbF6jvKm+ZsCxP07+3GMZEWs0Y1Jn9XwtRxNkC0CHJalmJMzoqsKB1GtemU7GmRIYIotFST6N7E6mphmDJXUjJc4h3TMI7CvIQMAAAAAAAAAAAAAANyIWNGbBbTFhhGwNltnNSfUXV1dCsoDsXtzO611juN2AAAAAA"
+}

@@ -1,0 +1,24 @@
+{
+  "msgs": [
+    {
+      "body": "AwogxkQ+MF3zLKc2iesiPCdk4aRLh+0F7mU9r4Gw9bkYUFkQACIw5E1EcvJ7ZMXp43G95eFPv38lqRjBaFaNciOaHyFD6fiVBnlSEQTNpnqaK8uCMtxnzsFXYq7p6bE",
+      "pt": "delta: reply received, now a normal message",
+      "type": 1
+    },
+    {
+      "body": "AwogxkQ+MF3zLKc2iesiPCdk4aRLh+0F7mU9r4Gw9bkYUFkQASIQN5yahnI07zmr9bqcGFaBdSm6+0IH0VTK",
+      "pt": "epsilon",
+      "type": 1
+    },
+    {
+      "body": "AwogxkQ+MF3zLKc2iesiPCdk4aRLh+0F7mU9r4Gw9bkYUFkQAiIQVIwfVfKweCBh651okxCgPJ0O+A4W6m8+",
+      "pt": "zeta",
+      "type": 1
+    }
+  ],
+  "order": [
+    2,
+    0,
+    1
+  ]
+}

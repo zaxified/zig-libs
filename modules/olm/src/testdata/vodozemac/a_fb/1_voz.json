@@ -1,0 +1,34 @@
+{
+  "alice": {
+    "curve25519": "llGgUdWbAHRDapU53GeTn/+qkbMKylepu2AnMB9MBDE",
+    "ed25519": "c1WXK10zncfbvXD2/YtwpXoqkjtFxOUeb+Bo0V4r0EQ",
+    "sign": {
+      "msg": "{\"algorithms\":[\"m.olm.v1.curve25519-aes-sha2\"],\"device_id\":\"ORACLE\"}",
+      "sig": "4SwXJS5iNKBy7b3dLyQ0VF03iYl3zMXMr3AL6lPMTBuLP70ngYCMDmvSAOWZ+shZ66fPVlrckkRolKfI4vXRAw"
+    }
+  },
+  "key": "fallback",
+  "msgs": [
+    {
+      "body": "AwogvfzXk0530DD1U4el7UibS3R12RLW8knVXxZt+hgKsRASIHFCBjQyZSCCeOHsLJ/UmESsE6JE9+MV4HtOA71OyAIWGiCWUaBR1ZsAdENqlTncZ5Of/6qRswrKV6m7YCcwH0wEMSJPAwogYD9o0RJmQV8uDyfePPtosn60sD76D0uy54i8mR60A1EQACIg5Ywkloh0HagMCAQwUP+oDm8wMWPXrKj1HZMrPEAORo/FKn9W6SyeVw",
+      "pt": "alpha: first pre-key message",
+      "type": 0
+    },
+    {
+      "body": "AwogvfzXk0530DD1U4el7UibS3R12RLW8knVXxZt+hgKsRASIHFCBjQyZSCCeOHsLJ/UmESsE6JE9+MV4HtOA71OyAIWGiCWUaBR1ZsAdENqlTncZ5Of/6qRswrKV6m7YCcwH0wEMSI/AwogYD9o0RJmQV8uDyfePPtosn60sD76D0uy54i8mR60A1EQASIQQN2w5lWmOyaH/pgysuqX/a4352k113KR",
+      "pt": "beta: second",
+      "type": 0
+    },
+    {
+      "body": "AwogvfzXk0530DD1U4el7UibS3R12RLW8knVXxZt+hgKsRASIHFCBjQyZSCCeOHsLJ/UmESsE6JE9+MV4HtOA71OyAIWGiCWUaBR1ZsAdENqlTncZ5Of/6qRswrKV6m7YCcwH0wEMSI/AwogYD9o0RJmQV8uDyfePPtosn60sD76D0uy54i8mR60A1EQAiIQ/X7+W9ZP90XtR4TJzs99IJDIpCjDxpXA",
+      "pt": "gamma: third",
+      "type": 0
+    }
+  ],
+  "order": [
+    2,
+    0,
+    1
+  ],
+  "session_id": "J3BuJkozE/8fQoyojIFEeAvMwxLSsRVhbFTbStYbGoE"
+}

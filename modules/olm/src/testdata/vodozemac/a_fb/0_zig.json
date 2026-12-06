@@ -1,0 +1,18 @@
+{
+  "bob": {
+    "curve25519": "M8IFcVFdc/FVZ7W7haYKtM6td72WOBJRQymgBCNgE2c",
+    "ed25519": "ZQSFlo3CQKeIsfRzHd/iXWizTR3INIgTalSU5DXuR/M",
+    "otks": [
+      "rdKfGrLR4e4Rk4TaCQ+Gge5oalRsWNQY6iLPgQaRdC0",
+      "TW3XX4KsYmUhmmvZvLX/6oc6gO9fxxJiAZPUBwhO3k4"
+    ],
+    "fallback": "vfzXk0530DD1U4el7UibS3R12RLW8knVXxZt+hgKsRA",
+    "sign": {
+      "msg": "{\"algorithms\":[\"m.olm.v1.curve25519-aes-sha2\"],\"device_id\":\"ORACLE\"}",
+      "sig": "4sxz57SMkXP52XH15NE9a+0d3ebdmhh4a8lwsHOq5g8kZV5lSPd6vEii8/KHSJLQ2QbMzDsPYGpVJ7Nq78PCDg"
+    }
+  },
+  "msgs": [],
+  "order": [],
+  "state": "0QAAAAHj5XnZHI4UtuFw4ZaAhHvAu9kMpXzmHQcgv1Bi0WI9X9ZceESbznvoQXo/P7boQv5cBtOgOqvVeSI1mROSj2SYAgAAAAAAAAACAAAAAAAAAAAAAABWmHh1KEykVN8VvxeO5v0fGGLgtJr2K53fUWQQzPi2FQEBAAAAAAAAALTSU8Jzh03ID7Eb4edRvS//DmYKQ0/tF7MuRYu7Ist9AQEAAAAAAAAAAQAAAAAAAAAAweo+vXZjohyTYyv72JTi6wtEvDW/5wNUV8fuPprn6kIBAA"
+}

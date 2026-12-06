@@ -1,0 +1,15 @@
+{
+  "bob": {
+    "curve25519": "GnQAEZybWxe5Pz0F1uHky/HXBNE25Em+RTFHkNEpYi0",
+    "ed25519": "jCpbXFbTtWQdlg/H38puyAruRW3ALKJJNmb+oYimBgo",
+    "fallback": "NE4oVY6BZNnduRGak6VWNvg3vPGulcnFLEcODj70ylo",
+    "otks": [
+      "5J0iudQeuDx73weWRmwcamsukAFNN2/Ly3kJ0T/bhyU",
+      "AtgSsqMioCbjMD5/6D1Trvc6StP5b+QXcal8C6huIQg"
+    ],
+    "sign": {
+      "msg": "{\"algorithms\":[\"m.olm.v1.curve25519-aes-sha2\"],\"device_id\":\"ORACLE\"}",
+      "sig": "QNfMjZaiEba0Qg7JU0WgJvDcs309vsYuG1IwIgAt+cqMvyzgC7GltyhzRqZSI0RTEwzYbD4eTSra00k1nzGuBA"
+    }
+  }
+}

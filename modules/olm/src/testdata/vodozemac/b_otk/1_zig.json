@@ -1,0 +1,35 @@
+{
+  "alice": {
+    "curve25519": "6RqMw6bva1dYxnnHzmTRDeX2ek0m6PfiMpxE2YbMdBU",
+    "ed25519": "ln6wwzJZdmjtkntilL/yF4pJDrqwODwQnPkj2OgaObc",
+    "sign": {
+      "msg": "{\"algorithms\":[\"m.olm.v1.curve25519-aes-sha2\"],\"device_id\":\"ORACLE\"}",
+      "sig": "zb+5LLmFlr7H2gmG+zvuwWzj1KC88PmmzXPDgoYbb+ktRKIW2c86+CaCiP3IxA7A/efJPRjEJ6Mr8OvLyu0CCg"
+    }
+  },
+  "session_id": "xLtov7/gX4riIjP7i1tul9TWwuw4d+TX+WIJONwbPSs",
+  "key": "otk",
+  "msgs": [
+    {
+      "type": 0,
+      "body": "Awog5J0iudQeuDx73weWRmwcamsukAFNN2/Ly3kJ0T/bhyUSIEzmuOQN3TIJxkceHnN+MpXoesp/dRFQM1LqGnheoucPGiDpGozDpu9rV1jGecfOZNEN5fZ6TSbo9+IynETZhsx0FSJfAwogHckXX725yox2QxRPbz+JKFE15MZXDxD+2AeFjeY1unMQACIwZTZSMuOu5YOKWlqP0d3AbtbS1MdLuB1QVxGtQUFAaIDhdnrHNFhGquoOyW0gagNSJA/nVznmf94",
+      "pt": "alpha: zig first pre-key message"
+    },
+    {
+      "type": 0,
+      "body": "Awog5J0iudQeuDx73weWRmwcamsukAFNN2/Ly3kJ0T/bhyUSIEzmuOQN3TIJxkceHnN+MpXoesp/dRFQM1LqGnheoucPGiDpGozDpu9rV1jGecfOZNEN5fZ6TSbo9+IynETZhsx0FSI/AwogHckXX725yox2QxRPbz+JKFE15MZXDxD+2AeFjeY1unMQASIQ7cghTAvz0X+pwJka7XLPBMFNb/ENvBhl",
+      "pt": "beta: second"
+    },
+    {
+      "type": 0,
+      "body": "Awog5J0iudQeuDx73weWRmwcamsukAFNN2/Ly3kJ0T/bhyUSIEzmuOQN3TIJxkceHnN+MpXoesp/dRFQM1LqGnheoucPGiDpGozDpu9rV1jGecfOZNEN5fZ6TSbo9+IynETZhsx0FSI/AwogHckXX725yox2QxRPbz+JKFE15MZXDxD+2AeFjeY1unMQAiIQIvy3ndzjfadxLF2B51GbALKgTSi2aaDh",
+      "pt": "gamma: third"
+    }
+  ],
+  "order": [
+    2,
+    0,
+    1
+  ],
+  "state": "VgAAAAE/CcCFLhhw48/XlVWrOyxRY6I7SH0GsaIWsN9EQbaMCVi64351zjUC9TKyQcywfJTrvhBUO6zSfECqsLFgxluoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQHpGozDpu9rV1jGecfOZNEN5fZ6TSbo9+IynETZhsx0FUzmuOQN3TIJxkceHnN+MpXoesp/dRFQM1LqGnheoucP5J0iudQeuDx73weWRmwcamsukAFNN2/Ly3kJ0T/bhyUChbF6jvKm+ZsCdbo2ImYCbVfgjI5J2I/ZTbm8booZgJf9JoCHBWRSJawjVfxY//W+//vcfJSFvu2cVlWGja7HTIteB0OU7/qwcAMAAAAAAAAAAAAAAPNyisNTf6t6EwLIk8kWLLOxI/ZqyaGhLmh+he7Z9JmoAAAAAA"
+}
