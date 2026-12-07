@@ -202,15 +202,9 @@ declare -A TARGETS=(
     [bls12_381]="field g1_scalarmul g2_scalarmul"
     [bip340]="sign"
     [blindrsa]="blind sign"
-    # ⚠ COST: each threshold_ecdsa row runs the full t=n=2 GG20 protocol with
-    # two real 2048-bit Paillier keys -- ~5 s native, ~3 MINUTES under
-    # memcheck. Nine rows. It is by far the heaviest entry in this table; know
-    # that before putting `--check` on a timer.
-    # `betaprime` added 2026-09-15 (A1 threshold_ecdsa R1): since F5, Bob's MtA
-    # blind β' is a 160-byte draw that `nonce` never tainted.
-    # `fac` added 2026-10-02 (dealer-free keygen): Πfac's prover over the
-    # Paillier factors p, q -- one proof, no protocol run, seconds.
-    [threshold_ecdsa]="share nonce betaprime fac pimod piprm prime auxgen open7"
+    # 2026-12-07: the GG20 targets went with the old layer; `reshare` is the former dkg
+    # target (reshare.feldman Dealer/Receiver over cggmp24 types).
+    [threshold_ecdsa]="reshare"
     # ── round 3, 2026-09-09 ────────────────────────────────────────────────
     [bulletproofs]="rangeproof ipa party"
     [paillier]="crt noncrt mul addm keygen"
@@ -243,7 +237,6 @@ declare -A TARGETS=(
     [fss]="gen eval"
     [bfv]="keygen encrypt decrypt"
     [tfhe]="keygen encrypt decrypt bootstrap noise"
-    [dkg]="reshare"
     # ── writeback round, 2026-09-09: the sealedbox contradiction ───────────
     # An early audit said the secret-key codecs light up; the coverage
     # pass filed the module as a thin std wrapper with nothing to measure. Both
@@ -413,7 +406,6 @@ declare -A MODES=(
     [fss]="ReleaseFast"
     [bfv]="ReleaseFast"
     [tfhe]="ReleaseFast"
-    [dkg]="ReleaseFast"
     [sealedbox]="ReleaseFast"
     [cookies]="ReleaseFast"
     [rescue]="ReleaseFast"
@@ -640,7 +632,6 @@ declare -A PATTERN=(
     [blindrsa/sign]='root[.]zig|ff[.]zig'
     # `root[.]zig` here matches this module's own AND paillier's, deliberately
     # -- every hit was traced individually by the harness's author.
-    [threshold_ecdsa/share]='signing[.]zig|presign[.]zig|ecproofs[.]zig|root[.]zig|mta[.]zig|zkproofs[.]zig|montint[.]zig|asm_core[.]zig|limbs[.]zig|ff[.]zig|secp256k1[.]zig|secp256k1_64[.]zig|secp256k1_scalar_64[.]zig|common[.]zig|ecdsa[.]zig|scalar[.]zig|mem[.]zig|int[.]zig|math[.]zig|memcpy[.]zig|memmove[.]zig|compiler_rt[.]zig'
     # ── round 3, 2026-09-09 ────────────────────────────────────────────────
     [bulletproofs/rangeproof]='rangeproof[.]zig|ipa[.]zig|scalarvec[.]zig|generators[.]zig|transcript[.]zig|root[.]zig'
     [bulletproofs/ipa]='ipa[.]zig|scalarvec[.]zig|transcript[.]zig|root[.]zig'
@@ -737,7 +728,7 @@ declare -A PATTERN=(
     [tfhe/decrypt]='tfhe[.]zig|torus[.]zig|poly[.]zig|ntt[.]zig'
     [tfhe/bootstrap]='tfhe[.]zig|gadget[.]zig|poly[.]zig|torus[.]zig|ntt[.]zig'
     [tfhe/noise]='noise[.]zig|tfhe[.]zig'
-    [dkg/reshare]='reshare[.]zig|protocol[.]zig|common[.]zig|keygen[.]zig|secp256k1[.]zig|scalar[.]zig'
+    [threshold_ecdsa/reshare]='reshare_feldman[.]zig|protocol[.]zig|common[.]zig|keygen[.]zig|secp256k1[.]zig|scalar[.]zig'
     # ⛔ `fmt[.]zig` is DELIBERATELY ABSENT even though `bytesToHex`/`hexToBytes`
     # live there and ARE the subject of the hex rows. It is also in WITNESS, and
     # PATTERN is tested first against the WHOLE paragraph, so listing it would
@@ -810,14 +801,6 @@ declare -A PATTERN=(
     [aesgcm/ctx]='root[.]zig'
     [aesgcm/stateless]='root[.]zig'
     [aesgcm/generic]='root[.]zig|aes[.]zig|aesni[.]zig|soft[.]zig|ghash_polyval[.]zig|modes[.]zig|aes_gcm[.]zig|timing_safe[.]zig'
-    [threshold_ecdsa/nonce]='signing[.]zig|presign[.]zig|ecproofs[.]zig|root[.]zig|mta[.]zig|zkproofs[.]zig|montint[.]zig|asm_core[.]zig|limbs[.]zig|ff[.]zig|secp256k1[.]zig|secp256k1_64[.]zig|secp256k1_scalar_64[.]zig|common[.]zig|ecdsa[.]zig|scalar[.]zig|mem[.]zig|int[.]zig|math[.]zig|memcpy[.]zig|memmove[.]zig|compiler_rt[.]zig'
-    [threshold_ecdsa/fac]='fac_proof[.]zig|root[.]zig|zkproofs[.]zig|ff[.]zig|mem[.]zig|int[.]zig|math[.]zig|memcpy[.]zig|memmove[.]zig|compiler_rt[.]zig'
-    [threshold_ecdsa/pimod]='aux_proofs[.]zig|root[.]zig|zkproofs[.]zig|dyn[.]zig|nt[.]zig|montint[.]zig|limbs[.]zig|asm_core[.]zig|ff[.]zig|mem[.]zig|int[.]zig|math[.]zig|memcpy[.]zig|memmove[.]zig|compiler_rt[.]zig'
-    [threshold_ecdsa/piprm]='aux_proofs[.]zig|root[.]zig|zkproofs[.]zig|dyn[.]zig|nt[.]zig|montint[.]zig|limbs[.]zig|asm_core[.]zig|ff[.]zig|mem[.]zig|int[.]zig|math[.]zig|memcpy[.]zig|memmove[.]zig|compiler_rt[.]zig'
-    [threshold_ecdsa/prime]='root[.]zig|dyn[.]zig|nt[.]zig|montint[.]zig|limbs[.]zig|asm_core[.]zig|ff[.]zig'
-    [threshold_ecdsa/auxgen]='root[.]zig|zkproofs[.]zig|dyn[.]zig|nt[.]zig|montint[.]zig|limbs[.]zig|asm_core[.]zig|ff[.]zig'
-    [threshold_ecdsa/open7]='mta[.]zig|dyn[.]zig|nt[.]zig|montint[.]zig|limbs[.]zig|asm_core[.]zig|ff[.]zig'
-    [threshold_ecdsa/betaprime]='signing[.]zig|presign[.]zig|ecproofs[.]zig|root[.]zig|mta[.]zig|zkproofs[.]zig|montint[.]zig|asm_core[.]zig|limbs[.]zig|ff[.]zig|secp256k1[.]zig|secp256k1_64[.]zig|secp256k1_scalar_64[.]zig|common[.]zig|ecdsa[.]zig|scalar[.]zig|mem[.]zig|int[.]zig|math[.]zig|memcpy[.]zig|memmove[.]zig|compiler_rt[.]zig'
     [ripemd160/hash]='root[.]zig'
     [ripemd160/hash160]='root[.]zig|sha2[.]zig'
     [b64ct/encode]='root[.]zig'
@@ -1078,15 +1061,6 @@ declare -A LABEL=(
     [bip340/sign]='bip340 sign+k256+std'
     [blindrsa/blind]='blindrsa blind (r, masked inv)+rsa'
     [blindrsa/sign]='blindrsa blindSign (sk)+rsa+std ff'
-    [threshold_ecdsa/share]='thr_ecdsa share x_i+paillier'
-    [threshold_ecdsa/nonce]='thr_ecdsa nonce k_i/gamma+paillier'
-    [threshold_ecdsa/betaprime]='thr_ecdsa MtA blind beta_prime (q^5)+paillier'
-    [threshold_ecdsa/fac]='thr_ecdsa Pi_fac prover, Paillier p,q'
-    [threshold_ecdsa/pimod]='thr_ecdsa Pi_mod prover, Paillier p,q'
-    [threshold_ecdsa/piprm]='thr_ecdsa Pi_prm prover, aux p~,q~,lambda'
-    [threshold_ecdsa/prime]='thr_ecdsa sieve + Miller-Rabin on a secret prime'
-    [threshold_ecdsa/auxgen]='thr_ecdsa ring-Pedersen setup, safe p~,q~'
-    [threshold_ecdsa/open7]='thr_ecdsa type-7 opening: rho under secret lambda'
     [p256/comb]='p256 combMulBase'
     [p256/sign]='p256 sign+std ecdsa'
     [p256/secpt]='p256 mulInto, SECRET POINT (isBasePointRepr)'
@@ -1220,7 +1194,7 @@ declare -A LABEL=(
     [tfhe/decrypt]='tfhe decrypt (key)'
     [tfhe/bootstrap]='tfhe blindRotate/cmux/keySwitch'
     [tfhe/noise]='tfhe Gaussian sampler (encryption entropy)'
-    [dkg/reshare]='dkg ReshareDealer/ReshareReceiver: old shares + dealer randomness -> new shares'
+    [threshold_ecdsa/reshare]='threshold_ecdsa reshare.feldman Dealer/Receiver: old shares + dealer randomness -> new shares'
     # ⭐ Were 8/7/43/47 with std's tables; now table-free. The parsers keep ONE
     # context each and a pin of 0 would be WRONG there -- see the .tsv rows.
     [pir/query]='pir Pir.query (SECRET index) + fss DPF Gen'

@@ -262,13 +262,13 @@ lane_modules() {
 #
 # PUSH_DEFERRED: modules whose suite alone outlasts the budget (measured in
 # push run 37975285984: dkg 9-10 min, threshold_ecdsa 5-7 min, the crypto
-# shard's critical path). dkg lost its GJKR / old-layer suites on 2026-12-07
-# (about 2 min locally since); its place here is re-decided when the old
-# threshold_ecdsa layer is deleted. `changed` leaves them unproven -- no stamp -- and
+# shard's critical path). 2026-12-07: dkg merged into threshold_ecdsa and the
+# old GG20 layer deleted; threshold_ecdsa alone is about 7 min locally (407 s),
+# so it stays deferred. `changed` leaves them unproven -- no stamp -- and
 # says so; the full lanes (tag / workflow_dispatch) run them, and so does
 # `scripts/modtest <m>` when they are what you changed. ZIGLIBS_RUN_DEFERRED=1
 # puts them back.
-PUSH_DEFERRED="dkg threshold_ecdsa"
+PUSH_DEFERRED="threshold_ecdsa"
 
 defer_slow() {
     local m out="" deferred=""
@@ -1883,7 +1883,8 @@ cmd_changed() {
 #     passed by luck, `f88a102`).
 #   * tests in this repo that run ONLY in Debug: zero.
 #   * tests that SKIP in Debug: fifteen, all in `threshold_ecdsa`, gated on
-#     `builtin.mode == .debug` because they are too slow there. Measured:
+#     `builtin.mode == .debug` because they are too slow there (most went with
+#     the old layer on 2026-12-07; recount before relying on the number). Measured:
 #     `-Dstrict-debug` gives 48/63 with 15 skipped where every other lane gives
 #     63/63. The lane proved LESS than its siblings, not more.
 #   * no finding in the audit corpus is attributed to this lane.

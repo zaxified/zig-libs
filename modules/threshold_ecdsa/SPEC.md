@@ -569,8 +569,8 @@ byte-exact on its own; the composition is not compared against anything.
   aborts (aux_info and share_refresh both leave their state untouched on OOM).
 - **Primes.** `init` borrows `primes`: the aux part copies `p` and `q` (wiped at the end or on
   abort), not `hat_p` / `hat_q`; the caller wipes its `Primes` after `init`.
-- **No confirmation round.** The GG18/GG20-era `dkg.EcdsaRefresh` ended with one; the owner dropped it
-  with that layer. Each part's echo round makes every party see the same broadcasts; a party whose last
+- **No confirmation round.** The former `dkg.EcdsaRefresh` (a Feldman re-deal over the old
+  GG18/GG20 key shares, before 2026-12-07) ended with one; it was dropped with that design. Each part's echo round makes every party see the same broadcasts; a party whose last
   messages are lost aborts while the others finish, as in either crate. Rerun to bring it in.
 - **Presignatures.** Presignatures of the old shares must not be used after the refresh: with
   `presignature_store`, bind presignatures to `keyEpoch(new share)` (it
