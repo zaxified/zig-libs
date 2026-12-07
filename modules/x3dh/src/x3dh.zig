@@ -658,10 +658,13 @@ pub fn Protocol(comptime profile: Profile) type {
             ed25519: if (profile.identity_encoding == .ed25519) std.crypto.sign.Ed25519.KeyPair else void,
 
             /// `.x25519` profiles: wrap a Curve25519 identity keypair.
-            pub const fromX25519 = if (profile.identity_encoding == .x25519) fromX25519Impl else @compileError("x3dh: fromX25519 needs an .x25519 profile");
+            /// On the other profile the decl is `{}` (void), not a @compileError: the
+            /// check-testonly probe analyzes every pub decl, so a @compileError there (in
+            /// the value or in a fn body) breaks it; calling the void is still a compile error.
+            pub const fromX25519 = if (profile.identity_encoding == .x25519) fromX25519Impl else {};
             /// `.ed25519` profiles: the identity of an Ed25519 seed (RFC 8032: the DH scalar
             /// is the clamped first half of SHA-512(seed)).
-            pub const fromSeed = if (profile.identity_encoding == .ed25519) fromSeedImpl else @compileError("x3dh: fromSeed needs an .ed25519 profile");
+            pub const fromSeed = if (profile.identity_encoding == .ed25519) fromSeedImpl else {};
 
             fn fromX25519Impl(kp: X25519.KeyPair) Identity {
                 return .{ .dh = kp, .wire_public = kp.public_key, .ed25519 = {} };
