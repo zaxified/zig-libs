@@ -1864,16 +1864,16 @@ snmp	ReleaseFast	des	1	0	8dcfbd3436b75eab	f7e7b8e6152d7073
 # code): 0 in-file. 2026-12-08: the software key expansion's SubWord /
 # InvMixColumns are aesct's table-free ones (they were std's masked S-box via
 # subWord); see modules/aes192/SPEC.md and the note above the cpu=x86_64 rows.
-aes192	ReleaseFast	enc	1	0	a3f24e57536e924a	0c5f76d6ab016242
-aes192	ReleaseFast	dec	1	0	a3f24e57536e924a	68602ef849690825
-aes192	ReleaseFast	bitsliced	1	0	e89c90673dd06722	5ea64f081b0ffcbb
+aes192	ReleaseFast	enc	1	0	d1be9a83374c1a4d	0c5f76d6ab016242
+aes192	ReleaseFast	dec	1	0	d1be9a83374c1a4d	68602ef849690825
+aes192	ReleaseFast	bitsliced	1	0	1d84e8041ee2ab7a	5ea64f081b0ffcbb
 # aesct (2026-12-08) — std's Aes128/Aes256 contexts built from a constant-time schedule (Boyar-Peralta
 # SubWord circuit, shift/XOR InvMixColumns). schedule: the module's own subWord/invMixColumn/expandKey
 # (nk = 4, 6, 8), key tainted: 0 in-file. enc / dec: key + blocks tainted through initEnc(Into) /
 # initDec(Into) and std's encrypt/decrypt(Wide): 0 in-file (AES-NI here: std's own init).
-aesct	ReleaseFast	schedule	1	0	04c666756089b401	39bb92e068c4deb3
-aesct	ReleaseFast	enc	1	0	c8c784c43904848b	594c955dafc5c288
-aesct	ReleaseFast	dec	1	0	c8c784c43904848b	adecbfd3117d1289
+aesct	ReleaseFast	schedule	1	0	d6f72859ff1b8a9c	39bb92e068c4deb3
+aesct	ReleaseFast	enc	1	0	bc5f31d895d3dda0	594c955dafc5c288
+aesct	ReleaseFast	dec	1	0	bc5f31d895d3dda0	adecbfd3117d1289
 # p521 (2026-10-10) — NIST P-521, new module. mul / keygen / sign / ecdh: the
 # secret (scalar, d, seed, ECDH secret) tainted end to end: 0 in-file on all
 # four. The branches the API reveals (range and identity verdicts, r = 0 /
@@ -2369,8 +2369,8 @@ snmp	ReleaseFast	aes	1	312	14bb7aff58fe62a7	07f7c9867f83b17e	cpu=x86_64 control=
 # control/trap = the witness contexts of std's soft bitslicedOperation, whose partial batch pads with
 # `undefined` lanes that memcheck carries into the printed block (the dnp3 keys5 cause above); all in the
 # witness column, none in-file. `schedule` has no variant (no std AES reached, control 0).
-aesct	ReleaseFast	enc	1	0	c8c784c43904848b	594c955dafc5c288	cpu=x86_64 control=8 trap=8
-aesct	ReleaseFast	dec	1	0	c8c784c43904848b	adecbfd3117d1289	cpu=x86_64 control=6 trap=6
+aesct	ReleaseFast	enc	1	0	bc5f31d895d3dda0	594c955dafc5c288	cpu=x86_64 control=8 trap=8
+aesct	ReleaseFast	dec	1	0	bc5f31d895d3dda0	adecbfd3117d1289	cpu=x86_64 control=6 trap=6
 # jwe, megolm, xmlenc (joined the portable lane 2026-11-18, wave 6). Attributed context by context
 # against a native --stacks run of the same rows; nothing is a branch of these modules' own on a key:
 #   A1  every claim context with a std/crypto/aes/soft.zig frame among its innermost four is a

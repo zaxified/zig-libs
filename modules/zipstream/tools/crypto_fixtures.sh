@@ -31,7 +31,8 @@ for f in 7z_*.zip zc_*.zip; do cp "$f" "$root/$out/$f"; done
 cd "$root"
 zig run -fllvm --dep zipstream -Mroot=$mod/tools/aes_golden.zig \
   --dep zstd --dep aes192 -Mzipstream=$mod/src/root.zig \
-  -Mzstd=modules/zstd/src/root.zig -Maes192=modules/aes192/src/root.zig \
+  -Mzstd=modules/zstd/src/root.zig --dep aesct -Maes192=modules/aes192/src/root.zig \
+  -Maesct=modules/aesct/src/root.zig \
   --cache-dir .zig-cache -- "$work/ours_aes.zip"
 7z t -psecret "$work/ours_aes.zip"
 rm -f "$work"/aes*.txt

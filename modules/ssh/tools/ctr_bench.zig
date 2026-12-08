@@ -9,11 +9,12 @@
 //! (worst − best) / best per side.
 //!
 //! THIS IS A PROGRAM, NOT A TEST, and not wired into build.zig. Build and run it
-//! from the repository root (it needs only `std` and the `aes192` module):
+//! from the repository root (it needs only `std` and the `aes192` module, with its dependency `aesct`):
 //!
 //!     zig build-exe -OReleaseFast -femit-bin=.zig-cache/ssh-ctr-bench \
 //!         --dep aes192 -Mroot=modules/ssh/tools/ctr_bench.zig \
-//!         -Maes192=modules/aes192/src/root.zig --name ssh-ctr-bench
+//!         --dep aesct -Maes192=modules/aes192/src/root.zig \
+//!         -Maesct=modules/aesct/src/root.zig --name ssh-ctr-bench
 //!     .zig-cache/ssh-ctr-bench
 //!
 //! An optional argument, `BENCH_ROUNDS` in the environment (default 5), sets the
