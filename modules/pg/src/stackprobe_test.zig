@@ -21,6 +21,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const startup = @import("startup.zig");
+const connmod = @import("conn.zig");
 const wire = @import("wire.zig");
 const Md5 = std.crypto.hash.Md5;
 const Sha512 = std.crypto.hash.sha2.Sha512;
@@ -313,6 +314,16 @@ noinline fn callMd5Secret() void {
     startup.md5Secret(&out35, &pw_buf, user_name);
 }
 
+/// `Conn.encryptPassword(.md5)` with an explicit algorithm never touches the
+/// connection (no round trip), so a pointer that is never read stands in for
+/// it: the call's own `[35]u8` local holds the stored secret (its hex is a
+/// needle) and must be wiped before the frame dies.
+noinline fn callEncryptPasswordMd5() void {
+    const c: *connmod.Conn = undefined;
+    const secret = connmod.Conn.encryptPassword(c, std.heap.page_allocator, &pw_buf, user_name, .md5) catch unreachable; // global-alloc-ok: probe fixture
+    std.heap.page_allocator.free(secret); // global-alloc-ok: probe fixture
+}
+
 var step_msg: wire.Backend = undefined;
 
 fn setUp(ci: u8) void {
@@ -352,6 +363,9 @@ test "STACKPROBE: no password or MD5 digest on the dead stack (pg)" {
         n.addBytes("control", &leak_src);
         n.sort();
         bad += try runProbe("md5Secret", callMd5Secret, &n);
+
+        // Conn.encryptPassword(.md5): the wrapper's own [35]u8 holds the stored secret.
+        bad += try runProbe("Conn.encryptPassword md5", callEncryptPasswordMd5, &n);
 
         // Startup.handle, AuthenticationMD5Password. The inner hex is what the
         // second MD5 hashes; the outer response is on the wire (public).
