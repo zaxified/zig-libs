@@ -168,19 +168,40 @@ Verdicts: **even** = same behaviour for the same inputs; **ahead** / **behind**;
   `olm-wire`, `olm-session` (a live conversation with damaged, reordered, dropped
   and replayed messages and persistence round trips), `olm-codec`.
 * **ctgrind** (`src/ctgrind_harness.zig`, rows `olm` in `scripts/checks/ctgrind-expected.tsv`, native and `scripts/test.sh ctgrind-portable`): the harness builds real objects through the real API on a deterministic `Io` and taints the secret fields in place; every in-file context is itemised in the tsv (std X25519 ladder identity check, MAC/unpad verdicts, plaintext length, std Ed25519 internals over public points).
+* **Dead-stack residue:** `src/stackprobe_test.zig` (`testkit.stackprobe`, ReleaseFast): every secret entry point,
+  residue rule plus needles; see "Secret residue on the dead stack" below.
 * **Run:** `scripts/modtest olm`; `zig fmt --check modules/olm/`.
+
+## Secret residue on the dead stack
+
+Every public entry point that touches a secret (`Account.init` / `sign` / `generateOneTimeKeys` /
+`generateFallbackKey` / `toBytes` / `fromBytes`, `Session.initOutbound` / `createInbound` / `toBytes` / `fromBytes`)
+runs its body one frame down (`burn.run`) and then zeroes the stack that body dirtied (`src/burn.zig`); `Session.encrypt`
+and `decrypt` run under the `doubleratchet` burns. Secret inputs are `*const`, results go through `out`.
+
+`src/stackprobe_test.zig` drives every one of them, plus both `decrypt` shapes (with and without a DH ratchet step),
+with a RECORDING `std.Io` (a copy of `Threaded`'s vtable whose `randomSecure` logs and derives each draw), so the keys a
+call mints are needles together with the identity secrets, the DH outputs, the root / chain / message keys and the
+plaintext; the engine's residue rule needs no needles. Negative, positive and residue controls run before every call.
+Measured body depth (ReleaseFast, burns shrunk to 1 KiB so the body shows): `Account.init` 4.3 KiB, `sign` 4.5 KiB,
+`generateOneTimeKeys` 2.8 KiB, `generateFallbackKey` 2.5 KiB, `Account.fromBytes` 4.9 KiB, `initOutbound` 3.0 KiB, the
+encoders about 1.2 KiB, `createInbound` (a `Session`-sized local, 8 KiB of frame; 27 needle hits at a 6 KiB burn)
+secrets down to 8.3 KiB. Burns (2026-12-08): `key_burn` 8 KiB, `session_burn` 12 KiB (was 24), `decrypt_burn` 16 KiB
+(was 32).
+
+Not covered: the long-lived `Account` / `Session` (identity, one-time and chain keys live there by design, zeroed by
+`deinit`); a caller's own frames and the heap; registers and the red zone; the wire codecs (public data); the
+frames the `doubleratchet` burns cover (probed there); targets without AES instructions (CONVENTIONS.md 2.1.1).
 
 ## What was NOT verified
 
-A stack probe for the burn sizes (the mutation run's stack-wipe mutants are UNOBSERVABLE without it), a fuzz run
+A fuzz run
 beyond the verdict run on the Hardening line, performance.
 vodozemac's experimental and libolm-compat features. libolm itself (only through
 vodozemac).
 
 ## Backlog / deferred
 
-- Stack probe (`testkit.stackprobe`) to size the burns.
-- Mutation run over the module.
 - **Sealed (encrypted) `Account` / `Session` codecs under a caller key.** vodozemac encrypts every pickle (`encrypt(&[u8; 32])`), libolm requires a pickle key; `toBytes` here is a plaintext secret. The sibling `megolm` already does this (ChaCha20-Poly1305 via `chachapoly`, fresh nonce from `entropy`, header as AD): reuse its shape. Why it matters: a client persists the account to disk. Size: small (about 100 lines plus tests).
 - **libolm and vodozemac pickle import (and export).** `from_libolm_pickle` is vodozemac's default feature and the migration path of every libolm client; here a migrating client re-creates sessions and loses its one-time keys. The owner excluded it (see *Not provided*); the survey records it as the largest behavioural gap against the reference. The libolm layout has to be implemented from a published description, not from the Apache-2.0 source (same bounce as `megolm`). Size: medium (account + session, AES-256-CBC + HMAC-SHA-256 envelope, base64; vodozemac's JSON form is easier).
 - **Dehydrated devices (MSC3814).** `to_dehydrated_device` / `from_dehydrated_device` store a fresh account under a 32-byte key (ChaCha20-Poly1305 over a matrix-pickle encoding). Only after the pickle codec above. Size: small on top of it.

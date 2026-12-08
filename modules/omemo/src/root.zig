@@ -65,6 +65,7 @@ test {
     _ = @import("interop_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("audit_test.zig");
+    _ = @import("stackprobe_test.zig");
 }
 
 test "meta.deps is exactly {x3dh, doubleratchet, aescbc, entropy}" {

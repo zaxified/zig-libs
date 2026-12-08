@@ -36,8 +36,11 @@ pub fn main() !void {
 
     // The content (an SCE envelope in a real client) is encrypted once; `key || tag` goes through the ratchet.
     const envelope = "<envelope xmlns='urn:xmpp:sce:1'><content><body xmlns='jabber:client'>hi</body></content></envelope>";
-    const sealed = try omemo.payload.encrypt(gpa, io, envelope);
+    // `encryptInto`: the result holds the payload key, so it is written through `out`, never returned by value.
+    var sealed: omemo.payload.Encrypted = undefined;
+    try omemo.payload.encryptInto(gpa, io, envelope, &sealed);
     defer gpa.free(sealed.ciphertext);
+    defer sealed.key_material.deinit();
     const key_material = sealed.key_material.toBytes();
     const first = try alice_session.encrypt(gpa, &key_material);
     defer gpa.free(first.bytes);

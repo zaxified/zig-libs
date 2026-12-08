@@ -156,18 +156,45 @@ no XML, no stack probe or ctgrind run (its wipe mutants are UNOBSERVABLE without
   (a live conversation with damaged, reordered, dropped and replayed messages and persistence round
   trips), `omemo-codec`. Verdict run 2026-12-06: 1500 runs per harness, no failure, no hang.
 * **ctgrind** (`src/ctgrind_harness.zig`, rows `omemo` in `scripts/checks/ctgrind-expected.tsv`, native and `scripts/test.sh ctgrind-portable`): the harness builds real objects through the real API on a deterministic `Io` and taints the secret fields in place; every in-file context is itemised in the tsv (std X25519 ladder identity check, MAC/unpad verdicts, plaintext length, std Ed25519 internals over public points). `payload.parseKeyMaterial` compares a 32-byte decrypted plaintext with 32 zero bytes in constant time (`std.crypto.timing_safe.eql`); only the verdict (empty OMEMO message or not) branches. The first measurement found an early-exit `std.mem.allEqual` there (32 contexts on the ratchet plaintext), replaced the same day.
+* **Dead-stack residue:** `src/stackprobe_test.zig` (`testkit.stackprobe`, ReleaseFast): every secret entry point,
+  residue rule plus needles; see "Secret residue on the dead stack" below.
 * **Run:** `scripts/modtest omemo`; `zig fmt --check modules/omemo/`.
 * **Delta audit 2026-12-08 (`payload.parseKeyMaterialInto`, constant-time empty-message check, side wave 2026-12-08):** own review of the production diff: `parseKeyMaterial` became a wrapper over the out-parameter `parseKeyMaterialInto` (no by-value copy of the payload key returned from the inner function); the empty-message test `allEqual` is now `timing_safe.eql` over the 32 decrypted bytes (only the verdict branches). Behaviour identical on every input; no consumer-reachable panic (the 32-byte slice is taken only after `len == key_length`); `out` is untouched on error. The other changed files (`device.zig`, `session.zig`) only gained `secret-api-ok` comments. 15 mutants (kit schemata, ReleaseSafe, native; no AES in the changed code): each length guard (`!=`, `>=`, `or`), the key and tag slice offsets, each `return`, the zero compare (negated, against ones, `allEqual`), the `out` writes, `out` clobbered on error, the wrapper swallowing the error. First run 12 killed, 3 survived: `len >= 48` and `len >= 32` accepted longer payloads (real gaps; the new cases at the end of `key material: 48 bytes, ...` in `payload.zig` (49-byte payload, zero runs of 0/1/31/33/47/49 bytes) kill both) and `allEqual`, which returns the same value (only ctgrind sees it: with `allEqual` the `session` row reads 72 in-file contexts, expected 41, `--check` red). 15 killed, 0 equivalent, 0 open. ctgrind: `--check omemo` counts unchanged, source digests re-pinned (`--update-digests`).
 
+## Secret residue on the dead stack
+
+Every public entry point that touches a secret (`Device.init` / `initFromSeed` / `rotateSignedPreKey` /
+`generatePreKeys` / `signLabel` / `toBytes` / `fromBytes`, `Session.initActive` / `initPassive` / `toBytes` /
+`fromBytes`, `payload.encryptWithKeyInto` / `encryptInto` / `decrypt`) runs its body one frame down (`burn.run`) and
+then zeroes the stack that body dirtied (`src/burn.zig`); `Session.encrypt` / `decrypt` / `decryptKeyExchange` run under
+the `doubleratchet` burns. `payload.parseKeyMaterialInto` is a plain copy into `out` (no burn by design; needles only).
+
+`src/stackprobe_test.zig` drives every one of them with a RECORDING `std.Io` (a copy of `Threaded`'s vtable whose
+`randomSecure` logs and derives each draw), so the keys a call mints are needles together with the identity and
+prekey secrets, the four X3DH DH outputs, the root / chain / message keys, the payload key schedule and the plaintext;
+the engine's residue rule needs no needles. Negative, positive and residue controls run before every call.
+Measured body depth (ReleaseFast, burns shrunk to 1 KiB): `Device.signLabel` 5.0 KiB, `Device.fromBytes` secrets down
+to 4.3 KiB, `payload.decrypt` 2.1 KiB, `payload.encrypt` 1.4 KiB, `Session.initActive` / `initPassive` and the codecs
+about 1.4 KiB (below that the x3dh and ratchet burns cover the rest). Burns (2026-12-08): `key_burn` 8 KiB,
+`session_burn` 12 KiB (was 24), `decrypt_burn` 12 KiB (was 32).
+
+**Finding (fixed 2026-12-08):** `payload.encrypt` / `encryptWithKey` returned `Encrypted` (with the payload key) by
+value: the probe found the key 119..319 B below the region top, in the caller's result slot, above the burn (D2).
+`encryptInto` / `encryptWithKeyInto` write through `out`; the by-value forms remain as compatibility twins.
+
+Not covered: the long-lived `Device` / `Session` (identity, prekey and chain keys live there by design, zeroed by
+`deinit`); a caller's own frames and the heap; registers and the red zone; the wire codecs and `Bundle` (public data);
+the by-value `payload.encrypt` / `encryptWithKey` twins (their result is the caller's copy by construction); targets
+without AES instructions (CONVENTIONS.md 2.1.1).
+
 ## What was NOT verified
 
-A stack probe for the burn sizes (the mutation run's stack-wipe mutants are UNOBSERVABLE without it), fuzzing beyond
+Fuzzing beyond
 the verdict run above (Debug build only), performance; the prebuilt native wheels of the oracle (not source-reviewed,
 `tools/twomemo/README.md`); an oracle case for eviction of skipped keys beyond 1000.
 
 ## Backlog / deferred
 
-- Stack probe (`testkit.stackprobe`) to size the burns.
 - Oracle case: skipped-key eviction past 1000 stored keys.
 - XEdDSA verification for legacy peers, only if legacy 0.3 is ever taken on.
 - **XML and base64 codecs for the three XEP-0384 payloads** (device list with `labelsig`, bundle with `ik`/`spk`/`spks`/`prekeys`, the `<encrypted>` element with `<header sid>`, `<keys jid>`, `<key rid kex>`, `<payload>`): python-twomemo ships exactly this as `etree.py` (about 380 lines), and every consumer writes it again. Needs a writer for the `xml` module (a parser today) or plain string building, plus `b64ct`. Why it matters: it is the line between "bytes" and "usable by an XMPP library". Size: medium (about 400 lines plus golden XML from the XEP's examples and the oracle).

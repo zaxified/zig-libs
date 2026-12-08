@@ -5,7 +5,7 @@
 //! point runs its body one frame down (`run`, a `never_inline` call), then
 //! zeroes the bytes that body dirtied at that depth. The body is a separate
 //! frame on purpose: inlined into the entry point, the burn would land above
-//! the body's locals. (No stack probe for this module yet; see SPEC.)
+//! the body's locals. (Sized by `stackprobe_test.zig`; see SPEC.)
 
 /// Zero `n` bytes of stack below the caller.
 pub noinline fn stack(comptime n: usize) void {
@@ -32,15 +32,20 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
     return r;
 }
 
-// The sizes below follow doubleratchet's measured burns plus the 3DH / account
-// work on top; they were NOT measured for this module (no stack probe yet, see
-// SPEC "Verification"), so they carry a margin.
+// Sizes measured by `stackprobe_test.zig` (ReleaseFast, burns shrunk to 1 KiB
+// so the body's own depth shows as residue or needles; 2026-12-08) and rounded
+// up with margin (never below measured + 2 KiB). Body depth per entry point:
+// Device.signLabel 5.0 KiB, the key draws below it (x3dh / ratchet burns) are
+// covered by those (key_burn); Device.fromBytes secrets down to 4.3 KiB,
+// payload.encrypt 1.4 KiB, Session.initActive / initPassive and the codecs
+// about 1.4 KiB (session_burn); payload.decrypt 2.1 KiB, Session.initPassive
+// 1.4 KiB (decrypt_burn). The ratchet's own burns sit below these.
 
-/// Key draws and the Ed25519 key schedule.
+/// Key draws and the Ed25519 key schedule (5.0 KiB measured).
 pub const key_burn = 8 * 1024;
 
-/// 3DH + HKDF + the ratchet seeding, session `encrypt`, the codecs.
-pub const session_burn = 24 * 1024;
+/// 3DH + HKDF + the ratchet seeding, the codecs, the payload seal (4.3 KiB measured).
+pub const session_burn = 12 * 1024;
 
-/// `Session.decrypt` and the inbound session creation (3DH + a decrypt).
-pub const decrypt_burn = 32 * 1024;
+/// The passive session creation (3DH + a decrypt) and the payload open (2.1 KiB measured).
+pub const decrypt_burn = 12 * 1024;

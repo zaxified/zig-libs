@@ -5,7 +5,7 @@
 //! point runs its body one frame down (`run`, a `never_inline` call), then
 //! zeroes the bytes that body dirtied at that depth. The body is a separate
 //! frame on purpose: inlined into the entry point, the burn would land above
-//! the body's locals. (No stack probe for this module yet; see SPEC.)
+//! the body's locals. (Sized by `stackprobe_test.zig`; see SPEC.)
 
 /// Zero `n` bytes of stack below the caller.
 pub noinline fn stack(comptime n: usize) void {
@@ -32,15 +32,20 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
     return r;
 }
 
-// The sizes below follow doubleratchet's measured burns plus the 3DH / account
-// work on top; they were NOT measured for this module (no stack probe yet, see
-// SPEC "Verification"), so they carry a margin.
+// Sizes measured by `stackprobe_test.zig` (ReleaseFast, burns shrunk to 1 KiB
+// so the body's own depth shows as residue; 2026-12-08) and rounded up with
+// margin (2-3x, never below measured + 2 KiB). Body depth per entry point:
+// Account.init 4.3 KiB, sign 4.5 KiB, generateOneTimeKeys 2.8 KiB,
+// generateFallbackKey 2.5 KiB (key_burn); Account.fromBytes 4.9 KiB,
+// Session.initOutbound 3.0 KiB, the encoders about 1.2 KiB (session_burn);
+// Session.createInbound: a Session-sized local, secrets seen down to 8.3 KiB
+// (decrypt_burn; a 6 KiB burn leaves 27 needle hits, 12 KiB passes).
 
-/// Key draws and the Ed25519 key schedule.
+/// Key draws and the Ed25519 key schedule (4.5 KiB measured).
 pub const key_burn = 8 * 1024;
 
-/// 3DH + HKDF + the ratchet seeding, session `encrypt`, the codecs.
-pub const session_burn = 24 * 1024;
+/// 3DH + HKDF + the ratchet seeding, the codecs (4.9 KiB measured).
+pub const session_burn = 12 * 1024;
 
-/// `Session.decrypt` and the inbound session creation (3DH + a decrypt).
-pub const decrypt_burn = 32 * 1024;
+/// The inbound session creation (3DH + a decrypt; 8.3 KiB measured).
+pub const decrypt_burn = 16 * 1024;

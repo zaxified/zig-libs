@@ -29,7 +29,8 @@ var bundle = try bob.bundle(gpa);                      // publish it (the caller
 const peer = try bundle.pick(io);                      // random prekey; refuses a bad signature
 var alice_session: omemo.Session = undefined;
 try omemo.Session.initActive(&alice, &peer, io, &alice_session);
-const sealed = try omemo.payload.encrypt(gpa, io, sce_envelope);
+var sealed: omemo.payload.Encrypted = undefined;               // holds the payload key: through `out`
+try omemo.payload.encryptInto(gpa, io, sce_envelope, &sealed);
 const km = sealed.key_material.toBytes();
 const first = try alice_session.encrypt(gpa, &km);     // first.key_exchange == true until Bob answers
 // Bob, from <key kex='true'>:

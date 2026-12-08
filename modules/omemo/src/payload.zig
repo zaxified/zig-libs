@@ -111,20 +111,38 @@ pub const Encrypted = struct {
     key_material: KeyMaterial,
 };
 
-/// Encrypt `plaintext` under a fresh random key (XEP 4.4).
-pub fn encrypt(allocator: Allocator, io: std.Io, plaintext: []const u8) EncryptError!Encrypted {
+/// Encrypt `plaintext` under a fresh random key (XEP 4.4); the result (it holds the key) goes
+/// through `out`, written only on success.
+pub fn encryptInto(allocator: Allocator, io: std.Io, plaintext: []const u8, out: *Encrypted) EncryptError!void {
     var key: [key_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &key);
     entropy.fill(io, &key);
-    return encryptWithKey(allocator, &key, plaintext);
+    return encryptWithKeyInto(allocator, &key, plaintext, out);
 }
 
-/// `encrypt` with the caller's key (known-answer tests; the key must be random in production).
+/// By-value twin of `encryptInto`: the returned `key_material.key` is a copy in the caller's frames
+/// (the stack probe finds it there); prefer `encryptInto`.
+// secret-api-ok: by-value compatibility form; delegates to `encryptInto`, the out-parameter twin.
+pub fn encrypt(allocator: Allocator, io: std.Io, plaintext: []const u8) EncryptError!Encrypted {
+    var out: Encrypted = undefined;
+    try encryptInto(allocator, io, plaintext, &out);
+    return out;
+}
+
+/// `encryptInto` with the caller's key (known-answer tests; the key must be random in production).
+pub fn encryptWithKeyInto(allocator: Allocator, key: *const [key_length]u8, plaintext: []const u8, out: *Encrypted) EncryptError!void {
+    return burn.run(burn.session_burn, EncryptError!void, encryptBody, .{ allocator, key, plaintext, out });
+}
+
+/// By-value twin of `encryptWithKeyInto` (see `encrypt`).
+// secret-api-ok: by-value compatibility form; delegates to `encryptWithKeyInto`, the out-parameter twin.
 pub fn encryptWithKey(allocator: Allocator, key: *const [key_length]u8, plaintext: []const u8) EncryptError!Encrypted {
-    return burn.run(burn.session_burn, EncryptError!Encrypted, encryptBody, .{ allocator, key, plaintext });
+    var out: Encrypted = undefined;
+    try encryptWithKeyInto(allocator, key, plaintext, &out);
+    return out;
 }
 
-fn encryptBody(allocator: Allocator, key: *const [key_length]u8, plaintext: []const u8) EncryptError!Encrypted {
+fn encryptBody(allocator: Allocator, key: *const [key_length]u8, plaintext: []const u8, out: *Encrypted) EncryptError!void {
     if (plaintext.len > max_payload_length) return error.PayloadTooLong;
     var keys = Keys.derive(key);
     defer keys.wipe();
@@ -134,7 +152,7 @@ fn encryptBody(allocator: Allocator, key: *const [key_length]u8, plaintext: []co
     _ = aescbc.encrypt(Aes256, &keys.enc, keys.iv, ct, ct) catch unreachable;
     var mac: [HmacSha256.mac_length]u8 = undefined;
     HmacSha256.create(&mac, ct, &keys.auth);
-    return .{ .ciphertext = ct, .key_material = .{ .key = key.*, .tag = mac[0..tag_length].* } };
+    out.* = .{ .ciphertext = ct, .key_material = .{ .key = key.*, .tag = mac[0..tag_length].* } };
 }
 
 /// Verify the tag (constant time, before any decryption), then decrypt (XEP 4.5). Heap-owned plaintext.
