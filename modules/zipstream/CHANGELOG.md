@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-08** — **NO CONSUMER-VISIBLE CHANGE:** the WinZip AES-128/256 key schedule is built with `aesct` (new dependency) instead of std's `initEnc`, which on std's software AES backend (x86-64 without AES-NI/AVX, arm64 without the Crypto Extensions) indexes an S-box by the secret key bytes. Same contexts, same bytes.
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** killing tests from the 2026-11-25 delta mutation run.
 - **2026-11-21** — **CONSUMER-VISIBLE (additive):** Deflate64 (ZIP method 9) can be read: `deflate64_codec` and a built-in decoder (`src/deflate64.zig`, a 64 KiB window, distance codes 30-31, length code 285 = 3 + 16 extra bits), part of the default decoder set. An archive with such an entry used to list it and refuse it with `UnsupportedCompressionMethod`; it now opens (`-Dzipstream-builtin-decoders=false` keeps the old behaviour). Anchored by 7-Zip's output; no encoder.
 

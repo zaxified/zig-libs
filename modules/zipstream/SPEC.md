@@ -70,6 +70,8 @@ of the reader and writer), `zstd`, `bzip2`, `lzma` (methods 93, 12, 14, 95), `ae
 CP437) and `datefmt` (DOS dates) — the `.deps` list in `src/root.zig` (`meta`) is authoritative. Original work of the
 zig-libs authors (MIT); wire format is the public PKWARE ZIP spec (APPNOTE.TXT) — no third-party source.
 
+Constant time: the WinZip AES-128/256 key schedule is `aesct`'s (table-free on std's software AES backend), the AES-192 one `aes192`'s.
+
 ### Writer
 
 `ArchiveWriter.addEntry(name, data, options)` per member, then `finish()`. Each `addEntry` writes that member's local

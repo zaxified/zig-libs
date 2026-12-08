@@ -353,7 +353,7 @@ pub const module_list = [_]Module{
     .{ .name = "protobuf", .libs = &.{ "format", "web" }, .test_deps = &.{"testkit"} },
     .{ .name = "grpc", .libs = &.{"web"}, .deps = &.{ "http", "protobuf", "b64ct", "clock", "workerpool" }, .test_deps = &.{"testkit"} },
     .{ .name = "webauthn", .libs = &.{"crypto"}, .deps = &.{ "cbor", "rsa", "p256", "p384", "p521", "x509" }, .test_deps = &.{"testkit"} },
-    .{ .name = "zipstream", .libs = &.{"format"}, .deps = &.{ "zstd", "bzip2", "lzma", "aes192", "encoding", "crc32", "datefmt" }, .test_deps = &.{"testkit"} },
+    .{ .name = "zipstream", .libs = &.{"format"}, .deps = &.{ "zstd", "bzip2", "lzma", "aes192", "encoding", "crc32", "datefmt", "aesct" }, .test_deps = &.{"testkit"} }, // aesct: the WinZip AES-128/256 key schedule (table-free on std's software AES backend)
     .{ .name = "qr", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
     .{ .name = "qrscan", .libs = &.{"format"}, .deps = &.{"qr"}, .test_deps = &.{"testkit"} },
     .{ .name = "tz", .libs = &.{"format"}, .deps = &.{"datefmt"}, .test_deps = &.{"testkit"} },

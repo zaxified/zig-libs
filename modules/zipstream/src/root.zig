@@ -74,7 +74,8 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "APPNOTE.TXT ZIP central-directory streaming reader",
-    .deps = .{ "zstd", "bzip2", "lzma", "aes192", "encoding", "crc32", "datefmt" },
+    // aesct: the WinZip AES-128/256 key schedule (table-free on std's software AES backend).
+    .deps = .{ "zstd", "bzip2", "lzma", "aes192", "encoding", "crc32", "datefmt", "aesct" },
 };
 
 /// Buffer the file reader uses for compressed bytes pulled from disk.
