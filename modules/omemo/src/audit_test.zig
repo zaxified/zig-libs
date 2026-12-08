@@ -966,3 +966,37 @@ test "heartbeat: survives toBytes/fromBytes, cleared by the next encrypt, not by
     const enc2 = try back.toBytes(buf);
     try testing.expectEqual(@as(u8, 1), enc2[2]);
 }
+
+test "heartbeat: a fresh active session owes none" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pair = undefined;
+    try setup(io, &p);
+    defer p.deinit();
+    try testing.expect(!p.sa.heartbeatDue());
+}
+
+test "heartbeat: fromBytes reads the flags byte as bit 0 confirmed, bit 1 heartbeat_due" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var h: HeartbeatPair = undefined;
+    try heartbeatSetup(io, &h);
+    defer h.deinit();
+    const buf = try gpa.alloc(u8, h.sb.encodedLength());
+    defer {
+        std.crypto.secureZero(u8, buf);
+        gpa.free(buf);
+    }
+    const enc = try h.sb.toBytes(buf);
+    // flags byte (layout documented on `Session.toBytes`): every value 0..3 reads back bit by bit
+    for ([_]u8{ 0, 1, 2, 3 }) |flags| {
+        enc[2] = flags;
+        var back: Session = undefined;
+        try Session.fromBytes(gpa, enc, &back);
+        defer back.deinit(gpa);
+        try testing.expectEqual(flags & 1 != 0, back.confirmed);
+        try testing.expectEqual(flags & 2 != 0, back.heartbeatDue());
+    }
+}
