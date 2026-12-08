@@ -74,6 +74,9 @@ fn RekeyProbe(comptime Ch: type) type {
             epoch +%= 1;
             return o.rekeyOverlapInto(k, epoch);
         }
+        fn bumpW() !void {
+            return o.bumpEpochOverlap();
+        }
     };
 }
 
@@ -91,6 +94,20 @@ test "STACKPROBE: Opener.rekeyOverlap / rekeyOverlapInto leave no key on the dea
         // the residue rule is the check for it.
         _ = try P.run("Opener.rekeyOverlap", R.overlapW, .{&new_key}, &.{}, .{});
         _ = try P.run("Opener.rekeyOverlapInto", R.overlapIntoW, .{&new_key}, &.{ &key, &new_key }, .{});
+        R.o.wipe();
+    }
+}
+
+// Delta audit 2026-12-08: `bumpEpochOverlap` runs under `burn.frame_burn` since the aesct wave
+// (the retained-epoch literal copies the key on the stack); no probe called it, so dropping that
+// burn went unnoticed.
+test "STACKPROBE: Opener.bumpEpochOverlap leaves no key on the dead stack" {
+    try sp.skipUnlessOptimized();
+    std.crypto.hash.sha2.Sha256.hash("aeadframe probe bump overlap", &key, .{});
+    inline for (.{ channel.ChaChaChannel, channel.AesGcmChannel }) |Ch| {
+        const R = RekeyProbe(Ch);
+        Ch.Opener.initInto(&R.o, &key, 0);
+        _ = try P.run("Opener.bumpEpochOverlap", R.bumpW, .{}, &.{&key}, .{});
         R.o.wipe();
     }
 }
