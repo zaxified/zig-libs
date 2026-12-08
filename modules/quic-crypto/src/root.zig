@@ -131,7 +131,8 @@ pub const meta = .{
     // nonce construction is re-expressed, not shared.
     // aesgcm: the §5.3 AES-128/256-GCM AEADs (Initial + TLS_AES_*_GCM suites;
     // std's are 2.6x slower on Zig 0.17, #36256) — the tests/examples bind it.
-    .deps = .{ "chachapoly", "aesgcm" },
+    // aesct: the header-protection AES key schedule (table-free on std's software AES backend).
+    .deps = .{ "chachapoly", "aesgcm", "aesct" },
 };
 
 // ── dark-tests aggregator (CONVENTIONS.md §6 step 3) ────────────────────
@@ -151,10 +152,11 @@ test {
     _ = @import("stackprobe_test.zig");
 }
 
-test "meta.deps is exactly {chachapoly, aesgcm} — quic-crypto still does not import dtls" {
-    try std.testing.expectEqual(@as(usize, 2), meta.deps.len);
+test "meta.deps is exactly {chachapoly, aesgcm, aesct} — quic-crypto still does not import dtls" {
+    try std.testing.expectEqual(@as(usize, 3), meta.deps.len);
     try std.testing.expectEqualStrings("chachapoly", meta.deps[0]);
     try std.testing.expectEqualStrings("aesgcm", meta.deps[1]);
+    try std.testing.expectEqualStrings("aesct", meta.deps[2]);
 }
 
 test "the AEAD swap is inert: chachapoly matches std on every RFC 9001 §5.3 width" {

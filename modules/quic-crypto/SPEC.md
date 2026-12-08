@@ -243,6 +243,7 @@ never `zig build --fuzz`); constant time: `scripts/checks/ctgrind.sh quic-crypto
   a sealed packet opens, any flipped bit, other packet number, key, iv, truncation or random bytes is refused),
   `quic-initial-retry` (both versions' Initial secrets and packet keys, the key-update chain, the Retry tag).
 - **Constant time:** `src/ctgrind_harness.zig` (targets `aes`, `chacha`); verdicts on the card's Hardening line.
+  The header-protection AES key schedule is `aesct`'s (table-free on std's software AES backend).
   Initial secrets and the Retry key are public by construction and not measured.
 - **Dead stack:** `src/stackprobe_test.zig` over every entry point.
 - **Not tested:** a live wire interop run (ngtcp2 / quiche / msquic Initial packets): it belongs to the eventual
