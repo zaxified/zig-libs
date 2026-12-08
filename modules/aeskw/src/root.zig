@@ -39,6 +39,7 @@
 const std = @import("std");
 const aes = std.crypto.core.aes;
 const aes192 = @import("aes192");
+const aesct = @import("aesct");
 const burn = @import("burn.zig");
 
 // Had no `pub const meta` block at all before this line (checkCatalog's deps
@@ -58,7 +59,7 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "RFC 3394 AES Key Wrap",
-    .deps = .{"aes192"}, // the AES-192 block cipher for 24-byte KEKs (std 0.16 has none)
+    .deps = .{ "aes192", "aesct" }, // aes192: the AES-192 block cipher for 24-byte KEKs (std 0.16 has none); aesct: the AES-128/256 key schedule, table-free on std's software AES backend
 };
 
 /// RFC 3394 §2.2.3.1 default initial value — the integrity-check register's
@@ -292,18 +293,18 @@ fn unwrapPadBody(kek: []const u8, ciphertext: []const u8, out: []u8) Error![]u8 
 
 fn encBlock(kek: []const u8, block: *[16]u8) error{UnsupportedKeyLength}!void {
     switch (kek.len) {
-        16 => aes.Aes128.initEnc(kek[0..16].*).encrypt(block, block),
+        16 => aesct.Aes128.initEnc(kek[0..16].*).encrypt(block, block),
         24 => aes192.Aes192.initEnc(kek[0..24].*).encrypt(block, block),
-        32 => aes.Aes256.initEnc(kek[0..32].*).encrypt(block, block),
+        32 => aesct.Aes256.initEnc(kek[0..32].*).encrypt(block, block),
         else => return error.UnsupportedKeyLength,
     }
 }
 
 fn decBlock(kek: []const u8, block: *[16]u8) error{UnsupportedKeyLength}!void {
     switch (kek.len) {
-        16 => aes.Aes128.initDec(kek[0..16].*).decrypt(block, block),
+        16 => aesct.Aes128.initDec(kek[0..16].*).decrypt(block, block),
         24 => aes192.Aes192.initDec(kek[0..24].*).decrypt(block, block),
-        32 => aes.Aes256.initDec(kek[0..32].*).decrypt(block, block),
+        32 => aesct.Aes256.initDec(kek[0..32].*).decrypt(block, block),
         else => return error.UnsupportedKeyLength,
     }
 }
@@ -859,4 +860,26 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
         break :blk (flat ++ [_:0]u8{})[0 .. s.len * n :0].*;
     };
     return &rep_result;
+}
+
+test "key schedule via aesct: encBlock/decBlock agree with std's AES (independent oracle), 128 and 256" {
+    // The AES-128/256 schedule is `aesct`'s (table-free on std's software backend); the
+    // constant-time claim is machine-checked by ctgrind (cpu=x86_64 rows), not here. The RFC 3394
+    // KATs above pin the end-to-end behaviour.
+    var kek: [32]u8 = undefined;
+    for (&kek, 0..) |*b, i| b.* = @intCast(i * 7 + 1);
+    var pt: [16]u8 = undefined;
+    for (&pt, 0..) |*b, i| b.* = @intCast(i * 11 + 3);
+    var got = pt;
+    try encBlock(kek[0..16], &got);
+    var want = pt;
+    aes.Aes128.initEnc(kek[0..16].*).encrypt(&want, &want);
+    try std.testing.expectEqualSlices(u8, &want, &got);
+    try decBlock(kek[0..16], &got);
+    try std.testing.expectEqualSlices(u8, &pt, &got);
+    try encBlock(&kek, &got);
+    aes.Aes256.initEnc(kek).encrypt(&want, &pt);
+    try std.testing.expectEqualSlices(u8, &want, &got);
+    try decBlock(&kek, &got);
+    try std.testing.expectEqualSlices(u8, &pt, &got);
 }

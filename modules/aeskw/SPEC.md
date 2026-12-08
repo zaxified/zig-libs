@@ -147,7 +147,7 @@ the README), each byte-exact in both directions.
 - **Fuzz:** testkit's deterministic driver, `AESKW_FUZZ` (`aeskw-unwrap`: round trip, flipped bit, other KEK,
   truncation, damage, all with a zeroed `out` on refusal) and `AESKW_PAD_FUZZ` (`aeskw-unwrap-pad`), in
   `src/fuzz_test.zig`, with reach checks in the ordinary test run.
-- **Constant time:** `src/ctgrind_harness.zig` through `scripts/checks/ctgrind.sh aeskw`: KEK and wrapped key
+- **Constant time:** the AES-128/256 key schedule is `aesct`'s (table-free on std's software AES backend, std's own `initEnc`/`initDec` otherwise); AES-192's is `aes192`'s. `src/ctgrind_harness.zig` through `scripts/checks/ctgrind.sh aeskw`: KEK and wrapped key
   tainted through `wrap`, `unwrap`, a tampered `unwrap` and the same three for `wrapPad`/`unwrapPad`, AES-128,
   AES-192 and AES-256; every integrity verdict is taken after the constant-time compare.
 - **Dead stack:** `src/stackprobe_test.zig` (ReleaseFast only): no KEK or key-data residue after the four
