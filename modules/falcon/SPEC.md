@@ -298,11 +298,23 @@ publishes only hashes of its padded KAT responses.
   this module goes stale: expect a header-byte / domain-separation / pre-hash
   revision, not an NTT/math revision. Moderate, pure Zig. No
   Initial Public Draft as of 2026-11-21.
-- *BOUNCED (quiet-host):* **Expanded (precomputed-tree) signing key.** The reference offers it for
-  repeated signing under one key; here every signature rebuilds the Gram matrix
-  and LDL tree, and the integer-emulated FP is already about 5x slower than
-  native. Moderate, pure Zig; worth it only for a signing-heavy consumer.
-  A performance item, to be measured A/B on a quiet host.
+- **Expanded (precomputed-tree) signing key.** The reference offers it for
+  repeated signing under one key; here `SigningKey.tree` only holds the basis
+  (f, g, F, G) and every signature rebuilds the basis FFTs (twice), the Gram
+  matrix and the LDL tree inside `ffSamplingDyntree`, and the integer-emulated FP
+  is already about 5x slower than native. Moderate, pure Zig; worth it only for a
+  signing-heavy consumer. **Measured 2026-12-08 (bench shield, one pinned core,
+  ReleaseFast, Falcon-512, 3 invocations x 9 batches of 2000 signatures, other `hw`
+  jobs running beside it):** `signRandomized` median 3.98-4.06 ms per signature
+  (batch min-max spread 2 %, 4 % and 25 %; the 25 % is one slow batch in the first run),
+  `verify` 20 us. `perf record -e cycles:u` of the same run: `fpr.add` 38.9 %
+  (the emulated FP), `fft.fftRaw` 20.2 % (eight forward FFTs per signature, of which
+  the basis rebuild is the avoidable part), `ffSamplingDyntree` 13.6 % (LDL
+  inlined), `gaussian.samplerZ` 7.7 %, `ifftRaw` 4.5 %. The share the precomputed
+  tree would save is not measurable without writing it (the LDL part is inlined
+  into the sampler and its `fpr.add` calls); the visible bound is the basis-FFT
+  part of the 20 % plus the Gram product. No second implementation was run (the
+  reference C is not on this host), so there is no ratio.
 
 ## Anchoring
 
