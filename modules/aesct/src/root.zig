@@ -391,6 +391,17 @@ pub const Aes128 = Cipher(aes.Aes128);
 /// AES-256 with std's shape; contexts are std's, built in constant time.
 pub const Aes256 = Cipher(aes.Aes256);
 
+/// The constant-time twin of a std-shaped AES type, for a mode generic over
+/// its block cipher: `std.crypto.core.aes.Aes128` → `Aes128`, `Aes256` →
+/// `Aes256`; any other type (this module's own, `aes192.Aes192`, a caller's
+/// cipher) is returned unchanged — it owns its key schedule. `initEnc`/
+/// `initDec` on the result return the same context types as on `Aes`.
+pub fn For(comptime Aes: type) type {
+    if (Aes == aes.Aes128) return Aes128;
+    if (Aes == aes.Aes256) return Aes256;
+    return Aes;
+}
+
 // ── tests ──────────────────────────────────────────────────────────────────
 
 test {
@@ -637,4 +648,16 @@ test "the contexts work through std's CTR mode (generic over the context type)" 
     std.crypto.core.modes.ctr(Aes128.EncryptCtx, Aes128.initEnc(key), &out, &pt, iv, .big);
     // NIST SP 800-38A F.5.1, CTR-AES128.Encrypt block 1.
     try testing.expectEqual(hex("874d6191b620e3261bef6864990db6ce"), out);
+}
+
+test "For maps std's AES-128/256 to the constant-time twins and leaves other ciphers alone" {
+    try testing.expect(For(aes.Aes128) == Aes128);
+    try testing.expect(For(aes.Aes256) == Aes256);
+    try testing.expect(For(Aes128) == Aes128);
+    // A type that owns its schedule passes through (aes192's case).
+    const Own = struct {};
+    try testing.expect(For(Own) == Own);
+    // Same context types as std's, so a generic mode's field types do not move.
+    try testing.expect(@TypeOf(For(aes.Aes128).initEnc(undefined)) == @TypeOf(aes.Aes128.initEnc(undefined)));
+    try testing.expect(@TypeOf(For(aes.Aes256).initDec(undefined)) == @TypeOf(aes.Aes256.initDec(undefined)));
 }
