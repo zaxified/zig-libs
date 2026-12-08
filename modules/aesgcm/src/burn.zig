@@ -35,4 +35,12 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 
 /// Per-message entry points on the data path (key schedule + one seal/open):
 /// a first guess, the coordinator measures the real depth in ReleaseFast.
-pub const msg_burn = 4 * 1024;
+pub const msg_burn = if (soft) 24 * 1024 else 4 * 1024;
+
+/// std's software AES backend (the same test as `aesct.soft_backend`): the
+/// contexts carry the bitsliced packed keys (15 x 256 B for AES-256) and the
+/// generic backend's bodies run std's bitsliced batches, so the bodies are
+/// deep there: `Aes256Gcm.initInto` measured 12 863 B dirtied (ReleaseFast
+/// `-Dcpu=x86_64`, 2026-12-08; the probe was red at 4 KiB). 24 KiB, as
+/// `aescbc`/`aeskw`/`aesccm` on that backend; AES hardware keeps 4 KiB.
+const soft = @hasField(@import("std").crypto.core.aes.AesEncryptCtx(@import("std").crypto.core.aes.Aes128), "packed_keys");

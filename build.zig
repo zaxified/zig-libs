@@ -461,7 +461,7 @@ pub const module_list = [_]Module{
     .{ .name = "tfhe", .libs = &.{"crypto"}, .deps = &.{"entropy"}, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "montint", .libs = &.{"crypto"}, .heavy = true, .test_deps = &.{"testkit"} },
     .{ .name = "chachapoly", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
-    .{ .name = "aesgcm", .libs = &.{ "crypto", "net" }, .deps = &.{"aes192"}, .test_deps = &.{"testkit"} }, // aes192: Aes192Gcm's generic backend
+    .{ .name = "aesgcm", .libs = &.{ "crypto", "net" }, .deps = &.{ "aes192", "aesct" }, .test_deps = &.{"testkit"} }, // aes192: Aes192Gcm's generic backend; aesct: the generic backend's AES-128/256 key schedule (constant time on std's software AES)
     .{ .name = "aesccm", .libs = &.{"crypto"}, .deps = &.{"aes192"}, .test_deps = &.{"testkit"} },
     .{ .name = "k256", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
     .{ .name = "p256", .libs = &.{ "crypto", "web" }, .test_deps = &.{"testkit"} },

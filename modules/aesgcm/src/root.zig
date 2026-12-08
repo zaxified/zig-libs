@@ -39,6 +39,7 @@ const mem = std.mem;
 const assert = std.debug.assert;
 const Ghash = crypto.onetimeauth.Ghash;
 const aes192 = @import("aes192");
+const aesct = @import("aesct");
 
 pub const meta = .{
     .doc = "AES-GCM (AES-128/192/256; any nonce length, SP 800-38D tag lengths) — stateful context caching the key schedule and GHASH powers, x86-64 AES-NI+PCLMULQDQ stitched one-pass kernel picked at run time, std fallback; std-shaped stateless API.",
@@ -48,7 +49,7 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "OpenSSL/BoringSSL aesni-gcm (stitched CTR+GHASH); Gueron–Kounavis Intel CLMUL GCM white paper; std.crypto.aead.aes_gcm API",
-    .deps = .{"aes192"}, // the AES-192 block cipher for Aes192Gcm's generic backend (std 0.16 has none)
+    .deps = .{ "aes192", "aesct" }, // aes192: the AES-192 block cipher for Aes192Gcm's generic backend (std 0.16 has none); aesct: the generic backend's AES-128/256 key schedule in constant time on std's software AES
 };
 
 // ── public API ──────────────────────────────────────────────────────────────
@@ -129,7 +130,10 @@ fn AesGcmImpl(comptime key_bits: u16, comptime nl: usize, comptime tl: usize) ty
 
         /// std's AEAD for the stateless generic path: only the default shape
         /// with a 128- or 256-bit key has one.
-        const StdGcm = if (nl == 12 and tl == 16) switch (key_bits) {
+        /// Not on std's software AES backend: std's `Aes*Gcm.init` expands
+        /// the key there with S-box loads indexed by key bytes; the generic
+        /// path below builds its context through `aesct` instead.
+        const StdGcm = if (nl == 12 and tl == 16 and !aesct.soft_backend) switch (key_bits) {
             128 => crypto.aead.aes_gcm.Aes128Gcm,
             256 => crypto.aead.aes_gcm.Aes256Gcm,
             else => void,
@@ -143,6 +147,11 @@ fn AesGcmImpl(comptime key_bits: u16, comptime nl: usize, comptime tl: usize) ty
             else => unreachable,
         };
         const EncCtx = @typeInfo(@TypeOf(BlockCipher.initEnc)).@"fn".return_type.?;
+        /// Where the generic backend's key schedule comes from: `aesct`'s
+        /// constant-time twin of std's AES-128/256 (table-free on std's
+        /// software backend, std's own `init` on AES hardware); `aes192`
+        /// owns its schedule. Same context type as `BlockCipher`'s.
+        const KeyCipher = aesct.For(BlockCipher);
         const Ni = NiKey(key_bits);
 
         /// Everything derived from one key: the AES round keys and the GHASH
@@ -344,9 +353,13 @@ fn AesGcmImpl(comptime key_bits: u16, comptime nl: usize, comptime tl: usize) ty
             h: [16]u8,
 
             fn init(key: [key_length]u8) Generic {
-                const aes = BlockCipher.initEnc(key);
-                var g: Generic = .{ .aes = aes, .h = undefined };
-                aes.encrypt(&g.h, &@as([16]u8, @splat(0)));
+                var g: Generic = .{ .aes = undefined, .h = undefined };
+                if (comptime @hasDecl(KeyCipher, "initEncInto")) {
+                    KeyCipher.initEncInto(&g.aes, &key);
+                } else {
+                    g.aes = KeyCipher.initEnc(key);
+                }
+                g.aes.encrypt(&g.h, &@as([16]u8, @splat(0)));
                 return g;
             }
 

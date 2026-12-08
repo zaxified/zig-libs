@@ -180,7 +180,11 @@ tag, and whether the tag verified.
   the time that takes depends on the length only.
 - `.generic` inherits std's properties: hardware AES/GHASH where std has them
   (x86-64 with `aes`+`avx` in the target, arm64 with `aes`); on other targets
-  std's software AES and GHASH, whose side-channel posture is std's.
+  std's software AES and GHASH, whose side-channel posture is std's — except the
+  AES-128/256 key schedule, which comes from `aesct` (table-free on std's software
+  backend, where std's own `expandKey` indexes its S-box by key bytes); on that
+  backend the stateless API also takes the generic path instead of std's
+  `Aes*Gcm` (since 2026-12-08). AES-192's schedule is `aes192`'s (already CT).
 
 **Measured** with valgrind/memcheck (`scripts/checks/ctgrind.sh aesgcm`, harness `src/ctgrind_harness.zig`,
 ReleaseFast). The key AND the plaintext are marked undefined, so round keys, H
