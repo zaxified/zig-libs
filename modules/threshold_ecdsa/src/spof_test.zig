@@ -241,6 +241,34 @@ test "cggmp24 Primes: the safe-prime search's shape (256-bit instance), and prim
     }
 }
 
+/// A `std.Random` that logs the length of every `bytes` request.
+const DrawLog = struct {
+    prng: std.Random.DefaultPrng,
+    n: usize = 0,
+
+    const cap = 100_000;
+    var lens: [cap]u16 = undefined;
+
+    fn fill(self: *DrawLog, buf: []u8) void {
+        self.prng.random().bytes(buf);
+        lens[self.n] = @intCast(buf.len);
+        self.n += 1;
+    }
+};
+
+test "cggmp24 generateSafePrime: the kept pair is tested with 64 Miller-Rabin rounds each, after the draw of x" {
+    // bits 128: x is 16 bytes; a Miller-Rabin witness for a 127- or 128-bit modulus is
+    // (bits + 64 + 7) / 8 = 24 bytes. The last x draw is the kept one: x's rounds, then p's.
+    var log: DrawLog = .{ .prng = std.Random.DefaultPrng.init(0x64d5) };
+    var p: Int = undefined;
+    aux_info.generateSafePrime(128, std.Random.init(&log, DrawLog.fill), &p);
+    try testing.expectEqual(@as(usize, 128), p.bitLen());
+    var tail: usize = 0;
+    while (tail < log.n and DrawLog.lens[log.n - 1 - tail] == 24) tail += 1;
+    try testing.expectEqual(@as(usize, 2 * 64), tail);
+    try testing.expectEqual(@as(u16, 16), DrawLog.lens[log.n - 1 - tail]);
+}
+
 /// `p` has exactly `bits` bits, `p ≡ 3 mod 4`, and `p` and `(p − 1)/2` pass Miller-Rabin.
 fn expectSafePrime(comptime D: type, p: *const Int, bits: usize, rnd: std.Random) !void {
     try testing.expectEqual(bits, p.bitLen());
