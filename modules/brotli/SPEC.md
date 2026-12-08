@@ -448,7 +448,7 @@ ordinary stream.
   the CPU and −0.03…+0.03 % of size; 1 MiB jobs 1.09–1.25× and −0.07…+0.08 %. Inserting only the
   last quarter of the window made 1 MiB jobs up to 6.6 % larger — the whole window it is. Wall
   time with 8 workers measured only on a loaded host (load 12 on 8 cores): 1.3–2.4× one pass —
-  **a quiet-host measurement is open** (Backlog R18).
+  measured 2026-12-08, see Backlog R18 (the speed-up flattens at 2.3–2.6×, an open gap).
 
 ## Streaming encoder (`StreamWriter`)
 
@@ -626,8 +626,8 @@ runs the live comparison against google/brotli (see below); `zig build bench-bro
 `zig build bench-brotli` (`BENCH_ROUNDS`, default 3, user-mode cycles) pairs every effort (`c_q0_*` … `c_q11_*`)
 and every decoder form (`d_*`, with `d_*_alloc` for the allocating `decompress`) with google/brotli built
 from source on the same payloads; the reference decode is the preallocated-buffer one, matching
-`decompressInto`. The card's `**Performance:**` line is authoritative for the ratios. Rows outside the bench
-(small inputs, dictionaries, allocator effects) are Backlog R19.
+`decompressInto`. The card's `**Performance:**` line is authoritative for the ratios. Rows outside the card
+(small inputs: `-- --sizes`; parallel: `-- --parallel`; dictionaries, allocator effects) are Backlog R18/R19.
 
 ## What is deliberately not done
 
@@ -684,13 +684,10 @@ from source on the same payloads; the reference decode is the preallocated-buffe
 
 ## Backlog / deferred
 
-- *BOUNCED (quiet-host):* **R18 Parallel compression on a quiet host:** `parallel.compress`'s wall time with 1–8 workers on 5–8 MB
-  inputs, measured only under load (1.3–2.4× one pass with 8 workers). Expected near the job count, less
-  the cuts' 0–9 % CPU. Needs an idle machine; the host is shared.
-- *BOUNCED (quiet-host):* **R19 Speed rows outside the bench** (owner: S2 = feature parity + the bench within 1.1×; these rows are
-  Backlog, not a condition): `.q0`/`.q1` on 4 KiB inputs 1.08–1.62× (a fixed cost per call; 0.44–0.89× from
-  16 KiB up); one-shot `compressWith` `.q6` on 4–64 KiB under `smp_allocator` 1.10–1.83× (the allocator maps
-  the 256 KiB table afresh per call; `Compressor` 0.89–1.11×, glibc 0.87–1.10×); `Compressor` `.q4` up to
-  1.23×; a raw dictionary prepared per call up to 1.22× (prepared once: in the band); `.q6`/`.q9` on inputs
-  of 1 MiB and more up to 1.11×/1.12× (`langtag`); `.q1` with a dictionary 1.17–1.44× (exempt: google's q1
-  ignores the dictionary, ours is 14–21 % smaller). *Needs a quiet host: a measured claim needs a spread below the effect, and this host is shared.*
+- **R18 Parallel compression, measured 2026-12-08 (bench shield, 6 logical CPUs; the host never gets quieter, so this is the measurement):** `bench-brotli -- --parallel` (`BENCH_ROUNDS=7`; one compression per cell per round, thread counts alternating; inputs `json` 5.8 MB, `html` 8 MB, `font` 6 MB from fixed seeds; each stream round-tripped; `BENCH_JOB_SIZE` sets `job_size`). Wall time, median of 7 [min-max]; speed-up over one `compressWith` pass.
+  *Default `job_size`* (twice the window, so these inputs are two or three jobs): the speed-up stops at the job count, whatever the workers: `html` (8 MB) 1.79–1.93× from 2 to 8 workers (`.q4` 82 → 42 ms, `.q6` 180 → 95 ms, `.q9` 433 → 238 ms); `json` (5.8 MB: one big job and a small one) 1.34–1.42× (`.q6` 206 → 149 ms at 2 workers, 150 ms at 8); `font` 1.09–1.21× at `.q4`/`.q6`, 1.64–1.69× at `.q9` (950 → 571 ms). One worker through `parallel.compress` costs 0.85–1.00× of one pass on `html`/`json` (`font .q9` 1.09× faster: smaller tables per job).
+  *`job_size` 1 MiB* (5–8 jobs): 2 workers 1.12–1.92× a pass (`json .q6` 1.44×), 4 workers 1.53–2.29×, 8 workers 1.58–2.58× (`json .q4` 2.00×, `html .q6` 2.01×, `font .q9` 2.58×; `.q6` 1.67–2.01×); over its own one-worker run 1.92–2.60×. One worker at 1 MiB jobs costs 0.74–0.95× of a pass (the cuts' CPU, 5–35 %, above the 0–9 % measured for 4 MiB jobs).
+  **Gap (open):** "near the worker count, less the cuts' CPU" does not hold: the curve flattens at 2.3–2.6× over one worker from 4 workers on, on 6 logical CPUs (hyper-thread pairs of a 4-core part) with 8 jobs that each re-insert a 4 MiB window. Where the time goes (window inserts per job, SMT sharing, allocation under `smp_allocator`) is not measured; a profile of one 1 MiB-job run is the next step. Sizes: +0.01 % at 1 MiB jobs on `json`/`html`, `font` −1.0 % at `.q6`. Command: `<bench shield> -- env BENCH_ROUNDS=7 [BENCH_JOB_SIZE=1048576] zig-out/bench/bench-brotli --parallel` (shield default CPUs, no `taskset`).
+- **R19 Speed rows outside the card, measured 2026-12-08 (bench shield, one core, 5 runs x 3 rounds, user-mode cycles; median [min-max] of ours/google-brotli 1.2.0 C one-shot; `bench-brotli -- --sizes c_q0_json c_q1_json c_q4_json c_q6_json c_q9_json`; payloads: json prefixes of 4/16/64 KiB, the 128 KiB `json`, a 1 MiB json; everything under `smp_allocator`; against rust-brotli every row is 0.31–0.76):** (owner: S2 = feature parity + the bench within 1.1×; these rows are Backlog, not a condition)
+  `.q0`: 4 KiB 1.02 [1.02-1.03], 16 KiB 0.95, 64 KiB 0.91, 128 KiB 0.95, 1 MiB 0.92. `.q1`: 4 KiB **1.30** [1.30-1.31], 16 KiB 1.06, 64 KiB 0.98, 128 KiB 0.90, 1 MiB 0.97. `.q4`: 4 KiB 0.78, 16 KiB 0.93, 64 KiB 1.00, 1 MiB 0.92. `.q6` one-shot `compressWith` under `smp_allocator`: 4 KiB 1.01, 16 KiB 0.98, 64 KiB 1.05 [1.03-1.06], 128 KiB 1.05, 1 MiB 1.00 (the 1.10–1.83× of the earlier loaded-host runs is gone). `.q9`: 4/16/64 KiB 0.35/0.44/0.65, 1 MiB 1.01 [1.00-1.01] (before: 1.12×). Every row is inside 1.1× except **`.q1` on 4 KiB, 1.30×** (18.8 vs 14.5 µs, the fixed cost per call the earlier note recorded as 1.08–1.62×); that stays open.
+  **Still not measured (need new code paths in the bench):** `Compressor` (streaming object) `.q4`; a raw dictionary prepared per call; `.q1` with a dictionary (exempt: google's q1 ignores the dictionary, ours is 14–21 % smaller); `.q6`/`.q9` on the `langtag` input of 1 MiB and more (the 1 MiB json row above is only the same shape).
