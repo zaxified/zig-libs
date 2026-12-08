@@ -199,8 +199,9 @@ secret-dependent arithmetic. (GCM tag comparison is std's inside `aesgcm`; AES-K
     `alloc(plain_len)` / `memcpy(plain_len)` — the plaintext LENGTH, which the API returns to the caller by contract.
   - `rsa15`: rsa's F3 verdict, `rsaPkcs1v15Unwrap`'s `if (good == 0)`, the aesgcm tag verdict.
   - `kw`: the aeskw integrity-check verdict and the aesgcm tag verdict (accept and reject).
-  - The portable lane (`scripts/test.sh ctgrind-portable`, `cpu=x86_64` variant rows) adds the std soft-AES key schedule
-    (loads at tainted indices) and the memcpy size classes of the documented plaintext-length copy; no xmlenc branch on a
+  - The portable lane (`scripts/test.sh ctgrind-portable`, `cpu=x86_64` variant rows) adds std soft AES's `undefined` batch
+    padding (A2) and the memcpy size classes of the documented plaintext-length copy (portable in-file cbc 16, kw 4 since
+    2026-12-08; the key-schedule loads at tainted indices are gone with `aesct`); no xmlenc branch on a
     key. Itemised in `ctgrind-expected.tsv`.
 - *Still NOT verified:* that the emitted machine code is branch-free **on other targets, Zig versions and optimize
   modes**. No unit test in this repo measures timing, and none can: a unit test cannot see a conditional move, cannot time
