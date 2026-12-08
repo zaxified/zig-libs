@@ -428,7 +428,7 @@ pub const meta = .{
     // OpenSSL-anchored differential oracle.
     // The PSK-only flight engine itself still needs no sibling modules,
     // see the "meta.deps" test below.
-    .deps = .{ "rsa", "x509", "chachapoly", "aesgcm", "aesccm", "tls13", "mlkem", "tlsresume" }, // tlsresume: the STEK ring (`StekTicketer`), the NewSessionTicket codecs and the strike register; aesccm: the CCM suites of both engines (12-byte-nonce CCM, std has none); mlkem: only the tests name it (Connection.zig's PQ-share canonical check, stackprobe); the runtime ML-KEM is tls13.kex's; tls13: the key schedule (keyschedule.zig is a shim since 2026-10-20), certverify and kex; aesgcm: Connection.zig's AES-128-GCM and AES-256-GCM suites (std AES-GCM is 2.6x slower on Zig 0.17, #36256)
+    .deps = .{ "rsa", "x509", "chachapoly", "aesgcm", "aesccm", "tls13", "mlkem", "tlsresume", "aesct" }, // aesct: the sequence-number mask key's AES context (table-free key schedule); tlsresume: the STEK ring (`StekTicketer`), the NewSessionTicket codecs and the strike register; aesccm: the CCM suites of both engines (12-byte-nonce CCM, std has none); mlkem: only the tests name it (Connection.zig's PQ-share canonical check, stackprobe); the runtime ML-KEM is tls13.kex's; tls13: the key schedule (keyschedule.zig is a shim since 2026-10-20), certverify and kex; aesgcm: Connection.zig's AES-128-GCM and AES-256-GCM suites (std AES-GCM is 2.6x slower on Zig 0.17, #36256)
 };
 
 // ── dark-tests aggregator (CONVENTIONS.md §6 step 3) ────────────────────
@@ -470,8 +470,8 @@ test {
     _ = @import("fuzz12_test.zig");
 }
 
-test "meta.deps is {\"rsa\", \"x509\", \"chachapoly\", \"aesgcm\", \"aesccm\", \"tls13\", \"mlkem\", \"tlsresume\"} (certauth.zig's RSA SPKI + cert parsing + the ChaCha20-Poly1305, AES-GCM and AES-CCM suites + the shared key schedule, certverify and kex + the session-ticket pieces; the PSK flight engine itself needs no other sibling modules)" {
-    try std.testing.expectEqual(@as(usize, 8), meta.deps.len);
+test "meta.deps is {\"rsa\", \"x509\", \"chachapoly\", \"aesgcm\", \"aesccm\", \"tls13\", \"mlkem\", \"tlsresume\", \"aesct\"} (certauth.zig's RSA SPKI + cert parsing + the ChaCha20-Poly1305, AES-GCM and AES-CCM suites + the shared key schedule, certverify and kex + the session-ticket pieces + the sequence-number mask's AES context; the PSK flight engine itself needs no other sibling modules)" {
+    try std.testing.expectEqual(@as(usize, 9), meta.deps.len);
     try std.testing.expectEqualStrings("rsa", meta.deps[0]);
     try std.testing.expectEqualStrings("x509", meta.deps[1]);
     try std.testing.expectEqualStrings("chachapoly", meta.deps[2]);
@@ -480,6 +480,7 @@ test "meta.deps is {\"rsa\", \"x509\", \"chachapoly\", \"aesgcm\", \"aesccm\", \
     try std.testing.expectEqualStrings("tls13", meta.deps[5]);
     try std.testing.expectEqualStrings("mlkem", meta.deps[6]);
     try std.testing.expectEqualStrings("tlsresume", meta.deps[7]);
+    try std.testing.expectEqualStrings("aesct", meta.deps[8]);
 }
 
 test "keyschedule.hkdfExpandLabel: uses the DTLS \"dtls13\" prefix (RFC 9147 §5.9)" {

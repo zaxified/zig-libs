@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const burn = @import("burn.zig");
+const aesct = @import("aesct");
 
 pub const RecordProtectionError = error{
     DecryptionFailed,
@@ -218,7 +219,33 @@ pub fn encryptSequenceNumberAes(
     ciphertext_sample: []const u8,
     seq_bytes: []u8,
 ) RecordProtectionError!void {
-    return burn.run(burn.aead_burn, RecordProtectionError!void, encryptSequenceNumberAesBody, .{ sn_key, ciphertext_sample, seq_bytes });
+    return burn.run(burn.sn_burn, RecordProtectionError!void, encryptSequenceNumberAesBody, .{ sn_key, ciphertext_sample, seq_bytes });
+}
+
+/// The AES sequence-number mask with a context expanded once per epoch
+/// (`Connection`'s `DirKeys.sn_aes`): the record skips the key expansion.
+/// `Ctx` is std's `AesEncryptCtx` (built by `aesct`). Same result as
+/// `encryptSequenceNumberAes` over the key the context was built from.
+pub fn encryptSequenceNumberAesCtx(
+    comptime Ctx: type,
+    ctx: *const Ctx,
+    ciphertext_sample: []const u8,
+    seq_bytes: []u8,
+) RecordProtectionError!void {
+    return burn.run(burn.sn_burn, RecordProtectionError!void, encryptSequenceNumberAesCtxBody, .{ Ctx, ctx, ciphertext_sample, seq_bytes });
+}
+
+fn encryptSequenceNumberAesCtxBody(
+    comptime Ctx: type,
+    ctx: *const Ctx,
+    ciphertext_sample: []const u8,
+    seq_bytes: []u8,
+) RecordProtectionError!void {
+    if (ciphertext_sample.len < 16) return error.RecordTooShort;
+    std.debug.assert(seq_bytes.len <= 16);
+    var mask: [16]u8 = undefined;
+    ctx.encrypt(&mask, ciphertext_sample[0..16]);
+    for (seq_bytes, 0..) |*b, i| b.* ^= mask[i];
 }
 
 fn encryptSequenceNumberAesBody(
@@ -230,9 +257,21 @@ fn encryptSequenceNumberAesBody(
     std.debug.assert(seq_bytes.len <= 16);
     var mask: [16]u8 = undefined;
     const src: *const [16]u8 = ciphertext_sample[0..16];
+    // `aesct`, not std's `initEnc`: std's software key expansion indexes its
+    // S-box table by key bytes (no AES hardware: x86-64 without AES-NI/AVX,
+    // arm64 without the Crypto Extensions); aesct builds the same context
+    // from a table-free schedule.
     switch (sn_key.len) {
-        16 => std.crypto.core.aes.Aes128.initEnc(sn_key[0..16].*).encrypt(&mask, src),
-        32 => std.crypto.core.aes.Aes256.initEnc(sn_key[0..32].*).encrypt(&mask, src),
+        16 => {
+            var ctx: aesct.Aes128.EncryptCtx = undefined;
+            aesct.Aes128.initEncInto(&ctx, sn_key[0..16]);
+            ctx.encrypt(&mask, src);
+        },
+        32 => {
+            var ctx: aesct.Aes256.EncryptCtx = undefined;
+            aesct.Aes256.initEncInto(&ctx, sn_key[0..32]);
+            ctx.encrypt(&mask, src);
+        },
         else => unreachable, // sn_key length is fixed by the negotiated suite
     }
     for (seq_bytes, 0..) |*b, i| b.* ^= mask[i];

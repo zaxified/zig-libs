@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-08** — The AES sequence-number mask (RFC 9147 §4.2.3) runs on a context built once per epoch
+  (`DirKeys.sn_aes`, expanded in `installDir`, wiped with the epoch's keys) instead of expanding `sn_key` per record,
+  and every AES expansion of `sn_key` (the per-epoch context and the stateless `aead.encryptSequenceNumberAes`) now
+  goes through the new `aesct` module: std's software key expansion loads its S-box at addresses taken from key
+  bytes (targets without AES-NI+AVX / ARMv8 Crypto), aesct's is table-free. New `aead.encryptSequenceNumberAesCtx`;
+  new burn `sn_burn`. Closes the backlog item "AES sequence-number mask key per epoch".
 - **2026-12-05** — NO CONSUMER-VISIBLE CHANGE: delta audit of the PRF move to `tls13.prf12` (no production line left to mutate, the moved code is covered in `tls13`); card `src` refreshed, counts unchanged.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** `prf12.zig` moved to `tls13` (`tls13.prf12`, so `tlsclient` shares the TLS 1.2 PRF without depending on dtls; duplicate-code pass #6). `dtls.prf12` re-exports it, and `suitehash.HashAlg` (`dtls.HashAlg`) is now `tls13.prf12.HashAlg` — the same enum (`sha256`, `sha384`, `len()`).
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** whole-module mutation run closed (2009/2223, 214 eq, card written): `src/stackprobe4_test.zig` probes every public entry point of both engines with `testkit.stackprobe` (the entry burn must exist — the older 1.3 probe could not see a removed one), state-wipe and replay/decrypt-failure wipe tests in `src/mutation_test.zig`. No production defect. Test only.

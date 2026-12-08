@@ -49,11 +49,19 @@ pub const start_burn = 128 * 1024;
 pub const flight_burn = 224 * 1024;
 
 /// `send` / `recv`: AEAD, the sequence-number mask and the 1500-byte inner
-/// plaintext buffer (4.3 KiB at most, ChaCha20-Poly1305).
-pub const record_burn = 8 * 1024;
+/// plaintext buffer (4.3 KiB at most, ChaCha20-Poly1305). On std's software
+/// AES backend the AES suites go deeper (bitsliced batches; 12831 B at most,
+/// AES-128-CCM_8 send, ReleaseFast `-Dcpu=x86_64`, 2026-12-08 — 8 KiB had left
+/// up to 2.8 KiB of residue there, a combination no CI lane runs), so 16 KiB.
+pub const record_burn = if (soft_aes) 16 * 1024 else 8 * 1024;
 
-/// `installApplicationKeys`: two HKDF expansions per direction (2.1 KiB).
-pub const install_burn = 8 * 1024;
+/// `installApplicationKeys`: two HKDF expansions per direction (2.1 KiB), and
+/// on the software AES backend the GCM context set-up (up to 512 B of residue
+/// below 8 KiB, AES-256-GCM, same measurement), so 12 KiB there.
+pub const install_burn = if (soft_aes) 12 * 1024 else 8 * 1024;
+
+/// std compiled its software AES backend (bitsliced rounds, packed keys).
+const soft_aes = @import("aesct").soft_backend;
 
 // Public `keyschedule` building blocks: one HKDF-Expand / Extract / HMAC with
 // a handful of 32..48-byte locals, one-shot per handshake step. Generous
@@ -67,3 +75,10 @@ pub const ks_burn = 8 * 1024;
 /// masks: on the data path, so tight (AES-GCM / ChaCha20-Poly1305 plus a
 /// 16-byte block). Margin, not a measured depth.
 pub const aead_burn = 4 * 1024;
+
+/// `aead.encryptSequenceNumberAes` (the stateless form holds one AES context:
+/// 240 B on AES hardware, ~4 KiB with the bitsliced packed keys on the
+/// software backend) and `encryptSequenceNumberAesCtx` (std's bitsliced batch
+/// buffers on the software backend). Sized by `stackprobe2_test.zig`.
+pub const sn_burn = if (!@import("std").crypto.core.aes.has_hardware_support and
+    @import("std").options.side_channels_mitigations != .none) 8 * 1024 else 1024;

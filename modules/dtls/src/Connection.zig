@@ -51,6 +51,7 @@ const std = @import("std");
 const messages = @import("messages.zig");
 const keyschedule = @import("keyschedule.zig");
 const aead = @import("aead.zig");
+const aesct = @import("aesct");
 const record = @import("record.zig");
 const burn = @import("burn.zig");
 const handshake = @import("handshake.zig");
@@ -1303,6 +1304,17 @@ const DirKeys = struct {
     /// key setup. `.none` for the other suites and for `DirKeys` built by
     /// hand: the dispatch then takes the stateless per-record call.
     gcm: GcmCtx = .none,
+    /// The sequence-number mask key's AES context (RFC 9147 §4.2.3), built
+    /// once per epoch by `installDir` with `aesct` (a table-free key
+    /// schedule), so a record skips the expansion. `.none` for ChaCha20 and
+    /// for hand-built `DirKeys`: the stateless call then expands per record.
+    sn_aes: SnAesCtx = .none,
+};
+
+const SnAesCtx = union(enum) {
+    none,
+    a128: aesct.Aes128.EncryptCtx,
+    a256: aesct.Aes256.EncryptCtx,
 };
 
 const GcmCtx = union(enum) {
@@ -6135,6 +6147,8 @@ fn secureZeroDirKeys(d: *DirKeys) void {
     std.crypto.secureZero(u8, &d.sn_key);
     std.crypto.secureZero(u8, std.mem.asBytes(&d.gcm));
     d.gcm = .none;
+    std.crypto.secureZero(u8, std.mem.asBytes(&d.sn_aes));
+    d.sn_aes = .none;
 }
 
 /// `dst.* = deriveDir(...)`, wiping what `dst` held first (an old epoch's
@@ -6154,6 +6168,17 @@ fn installDir(dst: *DirKeys, alg: HashAlg, params: SuiteParams, secret: *const S
         },
         else => {},
     }
+    if (!params.is_chacha) switch (params.sn_len) {
+        16 => {
+            dst.sn_aes = .{ .a128 = undefined };
+            aesct.Aes128.initEncInto(&dst.sn_aes.a128, dst.sn_key[0..16]);
+        },
+        32 => {
+            dst.sn_aes = .{ .a256 = undefined };
+            aesct.Aes256.initEncInto(&dst.sn_aes.a256, dst.sn_key[0..32]);
+        },
+        else => {},
+    };
 }
 
 fn deriveDir(alg: HashAlg, params: SuiteParams, secret: *const Secret) DirKeys {
@@ -6202,8 +6227,14 @@ fn unprotectDispatch(
 
 fn snMaskDispatch(suite: CipherSuite, keys: *const DirKeys, sample: []const u8, seq_bytes: []u8) !void {
     return switch (suite) {
-        .aes_128_gcm_sha256, .aes_128_ccm_sha256, .aes_128_ccm_8_sha256 => aead.encryptSequenceNumberAes(keys.sn_key[0..16], sample, seq_bytes),
-        .aes_256_gcm_sha384 => aead.encryptSequenceNumberAes(keys.sn_key[0..32], sample, seq_bytes),
+        .aes_128_gcm_sha256, .aes_128_ccm_sha256, .aes_128_ccm_8_sha256 => if (keys.sn_aes == .a128)
+            aead.encryptSequenceNumberAesCtx(aesct.Aes128.EncryptCtx, &keys.sn_aes.a128, sample, seq_bytes)
+        else
+            aead.encryptSequenceNumberAes(keys.sn_key[0..16], sample, seq_bytes),
+        .aes_256_gcm_sha384 => if (keys.sn_aes == .a256)
+            aead.encryptSequenceNumberAesCtx(aesct.Aes256.EncryptCtx, &keys.sn_aes.a256, sample, seq_bytes)
+        else
+            aead.encryptSequenceNumberAes(keys.sn_key[0..32], sample, seq_bytes),
         .chacha20_poly1305_sha256 => aead.encryptSequenceNumberChaCha20(keys.sn_key[0..32], sample, seq_bytes),
     };
 }
@@ -6285,6 +6316,47 @@ test "installDir: the cached AES-GCM key schedule seals and opens byte for byte 
         // `.none` is tag 0, so the wiped payload and the tag are all zero bytes.
         try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&keys.gcm), 0));
     }
+}
+
+test "installDir: the cached sequence-number AES context masks like the stateless call for every AES suite, across key updates; the wipe clears it" {
+    inline for (.{ CipherSuite.aes_128_gcm_sha256, CipherSuite.aes_256_gcm_sha384, CipherSuite.aes_128_ccm_sha256, CipherSuite.aes_128_ccm_8_sha256 }) |suite| {
+        const params = suiteParams(suite).?;
+        const alg = suite.hash();
+        var secret: Secret = undefined;
+        for (&secret, 0..) |*b, i| b.* = @intCast((i * 11 + 5) & 0xff);
+        var keys: DirKeys = .{};
+        for (0..3) |update| {
+            installDir(&keys, alg, params, &secret);
+            try std.testing.expect(keys.sn_aes == (if (params.sn_len == 16) SnAesCtx.a128 else SnAesCtx.a256));
+            const stateless = deriveDir(alg, params, &secret);
+            try std.testing.expect(stateless.sn_aes == .none);
+            for (0..8) |k| {
+                var sample: [16]u8 = undefined;
+                for (&sample, 0..) |*b, i| b.* = @truncate(i *% 13 +% k *% 7 +% update);
+                var a = [2]u8{ 0x12, @truncate(k) };
+                var b = a;
+                try snMaskDispatch(suite, &keys, &sample, &a);
+                try snMaskDispatch(suite, &stateless, &sample, &b);
+                try std.testing.expectEqualSlices(u8, &b, &a);
+                // Independent of both: std's AES over the same key.
+                var mask: [16]u8 = undefined;
+                if (params.sn_len == 16)
+                    std.crypto.core.aes.Aes128.initEnc(stateless.sn_key[0..16].*).encrypt(&mask, &sample)
+                else
+                    std.crypto.core.aes.Aes256.initEnc(stateless.sn_key[0..32].*).encrypt(&mask, &sample);
+                try std.testing.expectEqual([2]u8{ 0x12 ^ mask[0], @as(u8, @truncate(k)) ^ mask[1] }, a);
+            }
+            suitehash.nextApplicationTrafficSecret(alg, &secret);
+        }
+        secureZeroDirKeys(&keys);
+        try std.testing.expect(keys.sn_aes == .none);
+        try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&keys.sn_aes), 0));
+    }
+    // ChaCha20 suites keep no AES context.
+    var ck: DirKeys = .{};
+    var secret: Secret = @splat(9);
+    installDir(&ck, CipherSuite.chacha20_poly1305_sha256.hash(), suiteParams(.chacha20_poly1305_sha256).?, &secret);
+    try std.testing.expect(ck.sn_aes == .none);
 }
 
 /// RFC 9147 §4.5.1 sliding anti-replay window check-and-update, shared by

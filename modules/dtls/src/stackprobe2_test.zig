@@ -14,6 +14,7 @@ const std = @import("std");
 const sp = @import("testkit").stackprobe;
 const keyschedule = @import("keyschedule.zig");
 const aead = @import("aead.zig");
+const aesct = @import("aesct");
 
 const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
 const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
@@ -147,6 +148,11 @@ test "STACKPROBE: record protection and sequence-number masks leave no key resid
 
     _ = try P.run("encryptSequenceNumberAes 128", aead.encryptSequenceNumberAes, .{ @as([]const u8, &key16), @as([]const u8, &sample), @as([]u8, &seq) }, &.{&key16}, .{});
     _ = try P.run("encryptSequenceNumberAes 256", aead.encryptSequenceNumberAes, .{ @as([]const u8, &key32), @as([]const u8, &sample), @as([]u8, &seq) }, &.{&key32}, .{});
+    {
+        var c128: aesct.Aes128.EncryptCtx = undefined;
+        aesct.Aes128.initEncInto(&c128, &key16);
+        _ = try P.run("encryptSequenceNumberAesCtx 128", snCtx128, .{ &c128, @as([]const u8, &sample), @as([]u8, &seq) }, &.{ &key16, std.mem.asBytes(&c128) }, .{});
+    }
     _ = try P.run("encryptSequenceNumberChaCha20", aead.encryptSequenceNumberChaCha20, .{ @as([]const u8, &key32), @as([]const u8, &sample), @as([]u8, &seq) }, &.{&key32}, .{});
     _ = try P.run("decryptSequenceNumberAes", aead.decryptSequenceNumberAes, .{ @as([]const u8, &key16), @as([]const u8, &sample), @as([]u8, &seq) }, &.{&key16}, .{});
     _ = try P.run("decryptSequenceNumberChaCha20", aead.decryptSequenceNumberChaCha20, .{ @as([]const u8, &key32), @as([]const u8, &sample), @as([]u8, &seq) }, &.{&key32}, .{});
@@ -267,4 +273,8 @@ test "mutation 2026-11-25: STACKPROBE: the per-epoch AES-GCM context entry point
     }
     rk128.wipe();
     rk256.wipe();
+}
+
+fn snCtx128(ctx: *const aesct.Aes128.EncryptCtx, smp: []const u8, sq: []u8) !void {
+    return aead.encryptSequenceNumberAesCtx(aesct.Aes128.EncryptCtx, ctx, smp, sq);
 }
