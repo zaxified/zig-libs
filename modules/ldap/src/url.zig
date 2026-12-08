@@ -39,7 +39,8 @@ pub const Scheme = enum {
 pub const Error = error{
     /// The scheme is not `ldap`, `ldaps` or `ldapi`, or `://` is missing.
     InvalidScheme,
-    /// A bracketed host that is not closed, or text after `]` that is not `:port`.
+    /// A bracketed host that is not closed, text after `]` that is not `:port`,
+    /// or an unbracketed host with more than one `:`.
     InvalidHost,
     /// A port that is empty, not digits or above 65535.
     InvalidPort,
@@ -124,7 +125,9 @@ fn parseAuthority(u: *Url, authority: []const u8) Error!void {
             if (tail[0] != ':') return error.InvalidHost;
             port_text = tail[1..];
         }
-    } else if (std.mem.lastIndexOfScalar(u8, authority, ':')) |c| {
+    } else if (std.mem.indexOfScalar(u8, authority, ':')) |c| {
+        // A reg-name holds no ':' (RFC 3986 §3.2.2), and the port follows the only ':' of the authority (§3.2.3).
+        if (std.mem.lastIndexOfScalar(u8, authority, ':').? != c) return error.InvalidHost;
         u.host = authority[0..c];
         port_text = authority[c + 1 ..];
     } else {

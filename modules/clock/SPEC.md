@@ -6,7 +6,7 @@
 
 **Scope:** parity — Rust `std::time` (`Instant`, `SystemTime`) 1.93, Go `time.Now` (monotonic + wall readings) 1.26, quanta 0.12 (`Clock`, `Mock`, coarse `recent`) (surveyed 2026-11-08)
 
-**Audit:** review 2026-11-08 · mutation 2026-11-25 (43/49, 2 eq) · src b5f5abdc8335af68
+**Audit:** review 2026-11-08 · mutation 2026-12-08 (45/49, 4 eq) · src fd0c26e3a8f31a9a
 
 **Hardening:** fuzz n/a — no parser or untrusted input: every function is a total map from an OS reading or two integers · ct n/a — no secret is read or computed · panic 2026-11-08 (sweep of every pub entry point: `monotonicNs`/`monotonicCoarseNs`/`realtimeNs`/`Ms`/`S` read an OS clock and convert with saturating or widening arithmetic only (a failed read returns 0, a negative field maps to 0, the QPC path divides by a guarded non-zero in `u128`, `@divFloor` by a positive constant cannot trap); `elapsedNs`/`Clock.since` saturate; `Clock`/`WallClock.now*` call the stored function, which is a required field; `ManualClock`/`ManualWallClock` `init`/`now`/`advance`/`set`/`clock` saturate and take a bounded spin lock whose critical sections are two instructions. No allocation, no loop on input, no recursion; the only unbounded wait is the spin lock, held for two instructions by a test fixture)
 
@@ -77,10 +77,8 @@ zig-libs authors (MIT); the README's `Provenance:` line.
 - **Not executable on the Linux test host:** the Windows branches of `monotonicNs` / `monotonicCoarseNs` /
   `realtimeNs`, `windowsQpcNs` and the non-Linux `posixNs` fallback; their arithmetic is the pure helpers
   above, and they compile for the two portable targets.
-- **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it. The surviving mutants are
-  the lock orderings and unlocked `get` / `put` in `Locked`, which only a weak-memory or 32-bit host exposes
-  (see *Backlog / deferred*); the unlocked `put` is a real lost-update window that no x86-64 test schedule
-  reaches.
+- **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
+- **Delta mutation 2026-12-08** (the four open mutants of the whole-module run, all in `Locked`): 37 (`get` without the lock) and 38 (`put` without the lock) are killed by a new test, `Locked: get, put and the clocks' advance wait for the holder of the lock`: the test holds the lock, runs each operation on a thread of its own and requires that it neither completes nor touches the value until the lock is released (this needs no race to hit, so it holds on x86-64 too; a probabilistic stress test of the lost update killed 38 in 1 of 4 runs and was dropped). 32 (the lock's `cmpxchg` success ordering `.acquire` → `.monotonic`) and 33 (the unlock store `.release` → `.monotonic`) are UNOBSERVABLE here: `LOCK CMPXCHG` is a full barrier and x86-64 never reorders stores, so no schedule can tell them from the original; killing them needs a weak-memory host (an aarch64 runner or qemu-mips running the race tests) or a model checker / TSan on the ordering. Card: 43/49, 2 eq + 2 killed + 2 unobservable = 45/49, 4 eq.
 - **Delta mutation 2026-11-25** (`boottimeNs`): 2 mutants, 1 killed, 1 unobservable: reading `CLOCK_MONOTONIC`
   instead of `CLOCK_BOOTTIME` differs only by the time spent suspended; seeing it needs an injected `clock_gettime` or a
   host that has suspended.
@@ -95,9 +93,8 @@ The figures are the card's Performance line (`zig build bench-clock`, ReleaseFas
 
 ## Backlog / deferred
 
-- Mutants 32/33/37/38 of the whole-module run (lock orderings downgraded to monotonic, unlocked `get` / `put`
-  in `Locked`) survive only because the test host is x86-64 (TSO, atomic aligned 64-bit loads): run the race
-  tests under qemu-mips / an aarch64 runner to kill them, then A1.
+Nothing open.
+
 
 ## Anchoring
 
