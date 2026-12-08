@@ -614,7 +614,11 @@ ZL_RUN_EXAMPLES=1
 # verdict is about the binary). Detected from source rather than listed, so a
 # probe added tomorrow is covered without anyone remembering this function.
 # Skipped where the lane already builds ReleaseFast or ReleaseSmall.
-RF_ONLY_RE='mode != \.fast\) return error\.SkipZigTest|mode == \.debug or [A-Za-z_.@"()]*mode == \.safe\) return error\.SkipZigTest'
+# Three spellings: `testkit.stackprobe.skipUnlessOptimized()` (the runtime skip
+# most probes use since 2026-11) and the two comptime-mode ones. Until
+# 2026-12-08 only the latter two were listed, and 41 modules' probes (the
+# whole AES family among them) were invisible to this detector.
+RF_ONLY_RE='skipUnlessOptimized\(\)|mode != \.fast\) return error\.SkipZigTest|mode == \.debug or [A-Za-z_.@"()]*mode == \.safe\) return error\.SkipZigTest'
 
 rf_only_modules() {
     local m out=""
