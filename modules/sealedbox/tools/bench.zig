@@ -10,6 +10,10 @@
 //! libsodium (`libsodium.so.23`, path below or `SODIUM_SO`; no headers needed).
 //! Run from the repository root.
 //!
+//! `-- --vs=go` swaps the foreign side for `tools/go_bench` (Go's
+//! `golang.org/x/crypto/nacl/box` `SealAnonymous`/`OpenAnonymous`, built offline
+//! from the module cache) and writes the interop box to `go_sealed64.bin`.
+//!
 //! Workloads: seal and open of a 64-byte and a 64 KiB message under one key
 //! pair, both written into `.zig-cache/bench-sealedbox/` from fixed seeds.
 //! Both sides double the batch until it takes over 100 ms and keep the best of
@@ -79,13 +83,41 @@ pub fn main(init: std.process.Init) !u8 {
     try dir.writeFile(io, .{ .sub_path = "msg64.bin", .data = m64 });
     try dir.writeFile(io, .{ .sub_path = "msg64k.bin", .data = m64k });
 
+    const args = try init.minimal.args.toSlice(arena);
+    var vs_go = false;
+    for (args[1..]) |a| {
+        if (std.mem.eql(u8, a, "--vs=go")) vs_go = true else {
+            std.debug.print("bench-sealedbox: unknown argument {s} (only --vs=go)\n", .{a});
+            return 2;
+        }
+    }
+    const who = if (vs_go) "Go" else "sodium";
     const so = init.environ_map.get("SODIUM_SO") orelse default_so;
-    const exe = try arena.print("{s}/sodium_bench", .{abs});
-    std.debug.print("bench-sealedbox: building the libsodium side against {s} ...\n", .{so});
-    const cc = try std.process.run(arena, io, .{ .argv = &.{ "zig", "cc", "-O3", "-march=native", "modules/sealedbox/tools/c_bench/sodium_bench.c", so, "-o", exe } });
-    if (cc.term != .exited or cc.term.exited != 0) {
-        std.debug.print("bench-sealedbox: zig cc failed:\n{s}\n", .{cc.stderr});
-        return 1;
+    const exe = try arena.print("{s}/{s}", .{ abs, if (vs_go) "go_bench" else "sodium_bench" });
+    if (vs_go) {
+        // `tools/go_bench`: golang.org/x/crypto nacl/box, built offline from the
+        // module cache (`go mod download` first on a fresh host).
+        var env = try init.environ_map.clone(arena);
+        try env.put("GOFLAGS", "-mod=mod -buildvcs=false");
+        try env.put("GOTOOLCHAIN", "local");
+        try env.put("GOPROXY", "off");
+        std.debug.print("bench-sealedbox: building the Go side ...\n", .{});
+        const gb = try std.process.run(arena, io, .{
+            .argv = &.{ "go", "build", "-o", exe, "." },
+            .cwd = .{ .path = "modules/sealedbox/tools/go_bench" },
+            .environ_map = &env,
+        });
+        if (gb.term != .exited or gb.term.exited != 0) {
+            std.debug.print("bench-sealedbox: go build failed:\n{s}\n", .{gb.stderr});
+            return 1;
+        }
+    } else {
+        std.debug.print("bench-sealedbox: building the libsodium side against {s} ...\n", .{so});
+        const cc = try std.process.run(arena, io, .{ .argv = &.{ "zig", "cc", "-O3", "-march=native", "modules/sealedbox/tools/c_bench/sodium_bench.c", so, "-o", exe } });
+        if (cc.term != .exited or cc.term.exited != 0) {
+            std.debug.print("bench-sealedbox: zig cc failed:\n{s}\n", .{cc.stderr});
+            return 1;
+        }
     }
     const res = try std.process.run(arena, io, .{ .argv = &.{ exe, abs } });
     if (res.term != .exited or res.term.exited != 0) {
@@ -103,14 +135,14 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     // Interop before timing.
-    const theirs = try dir.readFileAlloc(io, "sodium_sealed64.bin", arena, .limited(4096));
+    const theirs = try dir.readFileAlloc(io, if (vs_go) "go_sealed64.bin" else "sodium_sealed64.bin", arena, .limited(4096));
     var opened: [64]u8 = undefined;
     sealedbox.open(&opened, theirs, &kp) catch {
-        std.debug.print("bench-sealedbox: FAILED -- a box libsodium sealed does not open here\n", .{});
+        std.debug.print("bench-sealedbox: FAILED -- a box {s} sealed does not open here\n", .{who});
         return 1;
     };
     if (!std.mem.eql(u8, &opened, m64)) {
-        std.debug.print("bench-sealedbox: FAILED -- a box libsodium sealed opens to a different message\n", .{});
+        std.debug.print("bench-sealedbox: FAILED -- a box {s} sealed opens to a different message\n", .{who});
         return 1;
     }
 
@@ -132,7 +164,7 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &stdout.interface;
     try w.print("reference: {s}", .{res.stderr});
-    try w.print("{s:<9} {s:>12} {s:>14} {s:>12}  bytes\n", .{ "workload", "ours ns/op", "sodium ns/op", "ours/sodium" });
+    try w.print("{s:<9} {s:>12} {s:>14} {s:>12}  bytes\n", .{ "workload", "ours ns/op", if (vs_go) "go ns/op" else "sodium ns/op", if (vs_go) "ours/go" else "ours/sodium" });
     var worst: f64 = 0;
     var best: f64 = std.math.inf(f64);
     var mismatch = false;
@@ -148,8 +180,8 @@ pub fn main(init: std.process.Init) !u8 {
         try w.flush();
     }
     if (mismatch) return 1;
-    try w.print("\nworst ours/sodium = {d:.2} (best {d:.2})\n", .{ worst, best });
-    try w.print("card: **Performance:** ref {d:.2}–{d:.2}× libsodium <version> crypto_box_seal · fastest ? (measured <today>)\n", .{ best, worst });
+    try w.print("\nworst ours/{s} = {d:.2} (best {d:.2})\n", .{ who, worst, best });
+    if (vs_go) try w.print("card: fastest candidate Go nacl/box: ours/Go {d:.2}–{d:.2}× (measured <today>)\n", .{ best, worst }) else try w.print("card: **Performance:** ref {d:.2}–{d:.2}× libsodium <version> crypto_box_seal · fastest ? (measured <today>)\n", .{ best, worst });
     try w.flush();
     return 0;
 }

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-08** — **NO CONSUMER-VISIBLE CHANGE:** bench tooling: `bench-sealedbox -- --vs=go` measures against Go's `x/crypto` `nacl/box` `SealAnonymous`/`OpenAnonymous` (`tools/go_bench`). Ours/Go 0.22–0.32; libsodium (0.49–0.72×) is the fastest measured, so the card's `fastest` is filled in. Tool only.
 - **2026-12-05** — **NO CONSUMER-VISIBLE CHANGE:** performance re-measured against libsodium 1.0.18 (7 runs): seal 0.50/0.60x, open 0.64/0.72x at 64 B / 64 KiB, every row below 1x; the card's Performance line and the "fuse Poly1305" backlog item are retired. No code change.
 - **2026-11-23** — **NO CONSUMER-VISIBLE CHANGE:** the hand-written dead-stack probe (`src/stackprobe_test.zig`) also applies the residue rule (`testkit.stackprobe.residueOf`) to its snapshots: a non-zero byte below a measured call's burn now fails it, whatever secret the needle model names or misses. Clean. Test only.
 - **2026-11-21** — **Dependency change; no behaviour change:** the module's own `src/poly1305.zig` (4-way, 26-bit limbs) is gone; `xsalsa20poly1305.zig` uses `chachapoly`'s lane-parallel Poly1305 (same output, API-identical to std's), which is now a dependency. The 330-line duplicate is about 9.5 KB less in a consumer's binary. Poly1305's own tests live in `chachapoly`.
