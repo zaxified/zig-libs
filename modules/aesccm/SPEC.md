@@ -6,7 +6,7 @@
 
 **Scope:** core — NIST SP 800-38C / RFC 3610 AES-CCM as OpenSSL and Python `cryptography` (`AESCCM`) offer it (surveyed 2026-11-21)
 
-**Audit:** review none · mutation 2026-11-25 (53/67, 14 eq) · src 03f7aaec78dc5227
+**Audit:** review none · mutation 2026-12-08 (62/78, 16 eq) · src 7766e5cc5a0980d1
 
 **Hardening:** fuzz none · ct 2026-11-21 (ctgrind `aead`: key and plaintext tainted through seal / open / tampered open, AES-128 and AES-256, tags 8 and 16; AES-192 is not in the harness)
 
