@@ -89,7 +89,9 @@ output). Decryption has no such chain through the cipher, so `decrypt`, `Decrypt
 current x86-64) through `decryptWide` per step — the pipelining OpenSSL's `aesni_cbc_encrypt`
 does, and the reason Go's per-block decrypt is 4.7× slower (*Performance*). The keyed one-shot
 entry points (`encrypt`, `decrypt`, the CTS pair) run under a measured dead-stack burn (1 KiB,
-CTS 1.5 KiB); `initInto` under 512 B and `update` under 1 KiB (`src/burn.zig`, `stackprobe_test.zig`). Code
+CTS 1.5 KiB); `initInto` under 512 B and `update` under 1 KiB (`src/burn.zig`, `stackprobe_test.zig`); on
+std's software AES backend every burn is 24 KiB (packed keys and bitsliced batches: bodies measured to 20.8 KiB,
+ReleaseFast `-Dcpu=x86_64`, 2026-12-08). Code
 that encrypts many messages under one key keeps an `Encryptor`/`Decryptor` (key schedule once,
 `setIv` per message): that is what the bench's `enc_N`/`dec_N` rows time.
 

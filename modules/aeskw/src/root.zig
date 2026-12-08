@@ -107,6 +107,9 @@ fn wrapInPlace(kek: []const u8, iv: [8]u8, buf: []u8) error{UnsupportedKeyLength
     const n = buf.len / 8 - 1;
     var a: [8]u8 = iv;
     const r = buf[8..];
+    var k: KekCtx(.enc) = undefined;
+    try k.init(kek);
+    defer wipeKey(&k);
     var j: usize = 0;
     while (j < 6) : (j += 1) {
         var i: usize = 0;
@@ -114,7 +117,7 @@ fn wrapInPlace(kek: []const u8, iv: [8]u8, buf: []u8) error{UnsupportedKeyLength
             var block: [16]u8 = undefined;
             @memcpy(block[0..8], &a);
             @memcpy(block[8..16], r[i * 8 ..][0..8]);
-            try encBlock(kek, &block);
+            k.block(&block);
             // t = n*j + (i+1), XORed big-endian into the MSB half (§2.2.1
             // step 2: A = MSB(64, B) ^ t).
             const t: u64 = @as(u64, n) * @as(u64, j) + @as(u64, i) + 1;
@@ -228,6 +231,12 @@ fn unwrapInto(kek: []const u8, ciphertext: []const u8, r: []u8) error{Unsupporte
         return a;
     }
 
+    var k: KekCtx(.dec) = undefined;
+    k.init(kek) catch |err| {
+        std.crypto.secureZero(u8, r);
+        return err;
+    };
+    defer wipeKey(&k);
     var j: usize = 6;
     while (j > 0) {
         j -= 1;
@@ -239,10 +248,7 @@ fn unwrapInto(kek: []const u8, ciphertext: []const u8, r: []u8) error{Unsupporte
             @memcpy(block[0..8], &a);
             xorCounter(block[0..8], t);
             @memcpy(block[8..16], r[i * 8 ..][0..8]);
-            decBlock(kek, &block) catch |err| {
-                std.crypto.secureZero(u8, r);
-                return err;
-            };
+            k.block(&block);
             @memcpy(&a, block[0..8]);
             @memcpy(r[i * 8 ..][0..8], block[8..16]);
         }
@@ -291,22 +297,62 @@ fn unwrapPadBody(kek: []const u8, ciphertext: []const u8, out: []u8) Error![]u8 
     return r[0..@intCast(mli)];
 }
 
+/// The KEK's AES context, expanded ONCE per wrap/unwrap call (the RFC 3394
+/// recurrence runs 6·n block operations under one key). The caller wipes it
+/// (`wipeKey`) before returning. AES-128/256 schedules are `aesct`'s
+/// (table-free on std's software backend), AES-192's is `aes192`'s.
+fn KekCtx(comptime dir: enum { enc, dec }) type {
+    const C128 = if (dir == .enc) aes.AesEncryptCtx(aes.Aes128) else aes.AesDecryptCtx(aes.Aes128);
+    const C256 = if (dir == .enc) aes.AesEncryptCtx(aes.Aes256) else aes.AesDecryptCtx(aes.Aes256);
+    const C192 = @TypeOf(if (dir == .enc) aes192.Aes192.initEnc(undefined) else aes192.Aes192.initDec(undefined));
+    return union(enum) {
+        a128: C128,
+        a192: C192,
+        a256: C256,
+
+        const Self = @This();
+
+        fn init(out: *Self, kek: []const u8) error{UnsupportedKeyLength}!void {
+            switch (kek.len) {
+                16 => {
+                    out.* = .{ .a128 = undefined };
+                    if (dir == .enc) aesct.Aes128.initEncInto(&out.a128, kek[0..16]) else aesct.Aes128.initDecInto(&out.a128, kek[0..16]);
+                },
+                24 => out.* = .{ .a192 = if (dir == .enc) aes192.Aes192.initEnc(kek[0..24].*) else aes192.Aes192.initDec(kek[0..24].*) },
+                32 => {
+                    out.* = .{ .a256 = undefined };
+                    if (dir == .enc) aesct.Aes256.initEncInto(&out.a256, kek[0..32]) else aesct.Aes256.initDecInto(&out.a256, kek[0..32]);
+                },
+                else => return error.UnsupportedKeyLength,
+            }
+        }
+
+        fn block(k: *const Self, b: *[16]u8) void {
+            switch (k.*) {
+                inline else => |*c| if (dir == .enc) c.encrypt(b, b) else c.decrypt(b, b),
+            }
+        }
+    };
+}
+
+fn wipeKey(k: anytype) void {
+    std.crypto.secureZero(u8, std.mem.asBytes(k));
+}
+
+/// One block under a KEK expanded for this block only (tests and single-block
+/// paths; the recurrences hold a `KekCtx` instead).
 fn encBlock(kek: []const u8, block: *[16]u8) error{UnsupportedKeyLength}!void {
-    switch (kek.len) {
-        16 => aesct.Aes128.initEnc(kek[0..16].*).encrypt(block, block),
-        24 => aes192.Aes192.initEnc(kek[0..24].*).encrypt(block, block),
-        32 => aesct.Aes256.initEnc(kek[0..32].*).encrypt(block, block),
-        else => return error.UnsupportedKeyLength,
-    }
+    var k: KekCtx(.enc) = undefined;
+    try k.init(kek);
+    defer wipeKey(&k);
+    k.block(block);
 }
 
 fn decBlock(kek: []const u8, block: *[16]u8) error{UnsupportedKeyLength}!void {
-    switch (kek.len) {
-        16 => aesct.Aes128.initDec(kek[0..16].*).decrypt(block, block),
-        24 => aes192.Aes192.initDec(kek[0..24].*).decrypt(block, block),
-        32 => aesct.Aes256.initDec(kek[0..32].*).decrypt(block, block),
-        else => return error.UnsupportedKeyLength,
-    }
+    var k: KekCtx(.dec) = undefined;
+    try k.init(kek);
+    defer wipeKey(&k);
+    k.block(block);
 }
 
 fn xorCounter(a: *[8]u8, t: u64) void {

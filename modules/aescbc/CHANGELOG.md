@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-08** — Dead stack on std's software AES backend: every burn is 24 KiB there (bodies measured to 20 847 B deep in ReleaseFast `-Dcpu=x86_64`, where three stack probes were red — pre-existing); AES hardware keeps the tight sizes.
 - **2026-12-08** — **CONSUMER-VISIBLE (hardening only):** the AES-128/256 key schedule now comes from the sibling module `aesct` instead of std's `initEnc`/`initDec`. On Zig 0.17 std's SOFTWARE AES backend (x86-64 without AES-NI/AVX, arm64 without the crypto extension, other arches) expands the key with S-box lookups indexed by the secret key bytes (cache-timing leak); `aesct` builds the byte-identical context table-free there and calls std's init on AES hardware. Output unchanged; new dependency `aesct`.
 
 - **2026-11-25** — **NO CONSUMER-VISIBLE CHANGE:** `encryptCts` runs its CBC head through the `encryptChain` function (`never_inline`) instead of folding the loop into the body; output byte-identical. Bench `cts_enc_1000` 1.22× -> 1.02× OpenSSL 3.5.5 (ABAB in the shield: 1360/1401 ns -> 1151/1157 ns).

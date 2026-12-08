@@ -37,19 +37,28 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 /// Measured in ReleaseFast (`stackprobe_test.zig`): the one-shot
 /// AES-256 decrypt dirties 959 B (512 left residue to 959 B); was 4 KiB, a
 /// first guess that cost ~80 ns per call.
-pub const cbc_burn = 1024;
+pub const cbc_burn = if (soft) soft_burn else 1024;
 
 /// `Encryptor`/`Decryptor` `initInto`: the key schedule alone (measured clean
 /// at 512 B).
-pub const schedule_burn = 512;
+pub const schedule_burn = if (soft) soft_burn else 512;
 
 /// `Encryptor`/`Decryptor` `update`: the block loop over round keys held in
 /// the caller's struct (no key bytes in this frame, only plaintext blocks;
 /// measured clean at 512 B,, on the native CPU; at CI's
 /// `-Dcpu=x86_64_v3+aes+pclmul+adx` `Decryptor(Aes256).update` reaches 719 B
 /// from a burn top of 175 B, -- hence 1 KiB).
-pub const update_burn = 1024;
+pub const update_burn = if (soft) soft_burn else 1024;
 
 /// `encryptCts`/`decryptCts`: the one-shot body plus the stolen tail's two
 /// blocks (decryptCts measured 1359 B deep at a 1024 B burn).
-pub const cts_burn = 1536;
+pub const cts_burn = if (soft) soft_burn else 1536;
+
+/// std's software AES backend (bitsliced rounds, packed keys in the context:
+/// 15 x 256 B for AES-256), the same test as `aesct.soft_backend`. There the
+/// contexts and std's bitsliced batches make every body ~20 KiB deep
+/// (measured 2026-12-08, ReleaseFast `-Dcpu=x86_64`, `stackprobe_test.zig`:
+/// dirtied to 20 895 B at most), so each burn below is 24 KiB on it. AES
+/// hardware keeps the tight sizes.
+const soft = @hasField(@import("std").crypto.core.aes.AesEncryptCtx(@import("std").crypto.core.aes.Aes128), "packed_keys");
+const soft_burn = 24 * 1024;
