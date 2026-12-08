@@ -544,8 +544,13 @@ pub const StoredCredentials = struct {
     /// answers a wrong password (`invalid-proof`), so the user list cannot be
     /// probed. `server_secret` is the server's own, constant, secret value.
     pub fn fake(hash: Hash, server_secret: []const u8, user: []const u8, iterations: u32) StoredCredentials {
-        const Mac = std.crypto.auth.hmac.sha2.HmacSha512;
         var s: StoredCredentials = .{ .hash = hash, .iterations = iterations, .salt_len = 16 };
+        burn.run(derive_burn, void, fakeStored, .{ &s, server_secret, user });
+        return s;
+    }
+
+    fn fakeStored(s: *StoredCredentials, server_secret: []const u8, user: []const u8) void {
+        const Mac = std.crypto.auth.hmac.sha2.HmacSha512;
         var out: [Mac.mac_length]u8 = undefined;
         defer std.crypto.secureZero(u8, &out);
         inline for (.{ "salt", "stored", "server" }) |label| {
@@ -560,7 +565,6 @@ pub const StoredCredentials = struct {
                 s.stored_key = out;
             } else s.server_key = out;
         }
-        return s;
     }
 
     /// The longest text `format` writes.

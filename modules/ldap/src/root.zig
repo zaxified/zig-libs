@@ -229,6 +229,7 @@ pub const Client = struct {
     /// each) and stay valid until the next call on this `Client`; the call
     /// itself does not allocate for the result. `gpa` is only used for the
     /// response buffer.
+    // secret-api-ok: the password is a caller-owned slice written to the connection writer; no stack copy, no computation (the writer's own buffer is the caller's stream).
     pub fn bindSimple(c: *Client, gpa: std.mem.Allocator, name: []const u8, password: []const u8) Error!LdapResult {
         if (name.len != 0 and password.len == 0) return error.EmptyPassword;
         const id = c.takeId();
@@ -286,6 +287,7 @@ pub const Client = struct {
     /// step. The password crosses the wire as it is, so use it only over TLS
     /// (`startTls` or LDAPS). The credentials buffer is wiped before it is
     /// freed. A server's refusal comes back as the value.
+    // secret-api-ok: the password is a caller-owned slice; the only copy is the heap credentials buffer, wiped before free; no stack copy.
     pub fn bindPlain(c: *Client, gpa: std.mem.Allocator, authzid: []const u8, user: []const u8, password: []const u8) SaslError!LdapResult {
         const len = sasl.plain.responseLen(authzid, user, password);
         const buf = try gpa.alloc(u8, len);

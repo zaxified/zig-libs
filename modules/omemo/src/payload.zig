@@ -55,11 +55,27 @@ pub const Received = union(enum) {
 
 pub const ParseError = error{InvalidKeyMaterial};
 
-pub fn parseKeyMaterial(plaintext: []const u8) ParseError!Received {
-    if (plaintext.len == key_material_length) return .{ .key_material = .{ .key = plaintext[0..key_length].*, .tag = plaintext[key_length..][0..tag_length].* } };
+/// `parseKeyMaterial` writing into `out`, so no by-value copy of the payload
+/// key is returned. On error `out` is left untouched.
+// secret-api-ok: a copy plus one constant-time compare, no intermediates; the result goes straight into the caller's `out`.
+pub fn parseKeyMaterialInto(out: *Received, plaintext: []const u8) ParseError!void {
+    if (plaintext.len == key_material_length) {
+        out.* = .{ .key_material = .{ .key = plaintext[0..key_length].*, .tag = plaintext[key_length..][0..tag_length].* } };
+        return;
+    }
     // Constant time over the decrypted bytes: only the verdict (empty or not) branches.
-    if (plaintext.len == key_length and std.crypto.timing_safe.eql([key_length]u8, plaintext[0..key_length].*, @splat(0))) return .empty;
+    if (plaintext.len == key_length and std.crypto.timing_safe.eql([key_length]u8, plaintext[0..key_length].*, @splat(0))) {
+        out.* = .empty;
+        return;
+    }
     return error.InvalidKeyMaterial;
+}
+
+// secret-api-ok: by-value compatibility form; delegates to `parseKeyMaterialInto`, the out-parameter twin (a copy plus one constant-time compare, no intermediates).
+pub fn parseKeyMaterial(plaintext: []const u8) ParseError!Received {
+    var r: Received = undefined;
+    try parseKeyMaterialInto(&r, plaintext);
+    return r;
 }
 
 pub const EncryptError = error{PayloadTooLong} || Allocator.Error;

@@ -35,6 +35,7 @@
 //! fault-injection margin.
 
 const std = @import("std");
+const burn = @import("burn.zig");
 
 pub const MlDsa44 = std.crypto.sign.mldsa.MLDSA44;
 const Ed25519 = std.crypto.sign.Ed25519;
@@ -133,6 +134,7 @@ pub const KeyPair = struct {
 
     /// Derive the pair from the 64-byte private field (FIPS 204
     /// `ML-DSA.KeyGen_internal(xi)` and RFC 8032 key generation).
+    // secret-api-ok: by-value compatibility form; `setFromSeed` is the out-parameter twin and the burned entry (the seed is a pointer here, only the result is by value).
     pub fn fromSeed(seed: *const [seed_length]u8) FromSeedError!KeyPair {
         var out: KeyPair = undefined;
         try out.setFromSeed(seed);
@@ -140,8 +142,14 @@ pub const KeyPair = struct {
     }
 
     /// `fromSeed` into `self`, so no copy of the seed is returned by value.
-    /// On error `self` is zeroed.
+    /// On error `self` is zeroed. Runs under `burn.load_mldsa_burn` (needs
+    /// about 512 KiB of free stack, as `parseMldsa44Ed25519OpenSSH`).
     pub fn setFromSeed(self: *KeyPair, seed: *const [seed_length]u8) FromSeedError!void {
+        return burn.run(burn.load_mldsa_burn, FromSeedError!void, setFromSeedBody, .{ self, seed });
+    }
+
+    /// The body of `setFromSeed`, one frame below its burn.
+    fn setFromSeedBody(self: *KeyPair, seed: *const [seed_length]u8) FromSeedError!void {
         errdefer std.crypto.secureZero(u8, std.mem.asBytes(self));
         @memcpy(&self.seed, seed);
         {

@@ -559,6 +559,7 @@ pub fn Session(comptime suite: Suite) type {
         /// `ad` come from the key agreement (e.g. `x3dh.respond`; identical to Alice's).
         ///
         /// `sk` and the ratchet key pair by pointer, the state through `out`.
+        // secret-api-ok: struct copy of the pointer arguments into `out`, no computation; listed in no_burn_by_design (stackprobe_test.zig).
         pub fn initBob(
             sk: *const [shared_secret_length]u8,
             ad: [suite.ad_length]u8,
@@ -589,6 +590,7 @@ pub fn Session(comptime suite: Suite) type {
         /// yet (`dhr = null`), no receiving chain. Her first `decrypt`
         /// (a reply under Bob's new ratchet key) performs the DH ratchet with
         /// `T0` against `R0`, exactly as libolm/vodozemac do.
+        // secret-api-ok: struct copy of the pointer arguments into `out`, no computation (same shape as initBob, which stackprobe_test.zig lists in no_burn_by_design).
         pub fn initSenderFromChain(
             rk: *const [root_key_length]u8,
             ck: *const [chain_key_length]u8,

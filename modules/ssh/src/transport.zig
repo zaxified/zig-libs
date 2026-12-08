@@ -2302,6 +2302,7 @@ pub const KexDigest = enum {
 /// RFC 4253 §8 `H = HASH(V_C || V_S || I_C || I_S || K_S || e || f || K)`
 /// for a fixed-group method into `res` (`exchange_hash`, `hash_len`); both
 /// roles call it. `e`, `f`, `k` are minimal magnitudes, hashed as mpints.
+// secret-api-ok: a KEX step, called only from the DH KEX bodies (client dhGroupKexInto, server dhGroupKexServerInto), which run under burn.kex_dh_burn; pub for server.zig and the tests.
 pub fn dhGroupExchangeHash(
     res: *KexResult,
     d: KexDigest,
@@ -2629,6 +2630,7 @@ pub fn gexRejectsPeerValue(p: []const u8, v: []const u8) bool {
 
 /// `H = SHA256(V_C || V_S || I_C || I_S || K_S || min || n || max || p || g
 /// || e || f || K)` (RFC 4419 §3), and `K`'s mpint into `res.k_enc`.
+// secret-api-ok: the SHA-256 form of `gexFinishDigest`, whose KEX callers (dhGexKexBody, dhGexKexServerBody) run under burn.kex_gex_burn; this entry itself is called only by tests.
 pub fn gexFinish(
     res: *KexResult,
     client_id: []const u8,

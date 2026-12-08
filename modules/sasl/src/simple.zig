@@ -90,6 +90,7 @@ pub const login = struct {
         password: []const u8,
         step: u2 = 0,
 
+        // secret-api-ok: stores the caller's password slice; no copy, no computation.
         pub fn init(user: []const u8, password: []const u8) Error!Client {
             try checkNoNul(user);
             try checkNoNul(password);

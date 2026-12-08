@@ -417,6 +417,15 @@ noinline fn callSign() void {
     std.mem.doNotOptimizeAway(out_sink.ptr);
 }
 
+var kp_sink: mldsa_ed25519.KeyPair = undefined;
+var kp_seed: [mldsa_ed25519.seed_length]u8 = undefined;
+
+/// `KeyPair.setFromSeed` called directly (not through the container parser).
+noinline fn callSetFromSeed() void {
+    kp_sink.setFromSeed(&kp_seed) catch unreachable;
+    std.mem.doNotOptimizeAway(&kp_sink);
+}
+
 noinline fn callFromOpenSSH() void {
     HostKey.fromOpenSSH(&hk_sink, cur_text, null) catch unreachable;
     std.mem.doNotOptimizeAway(&hk_sink);
@@ -670,6 +679,14 @@ test "STACKPROBE: no key, nonce or CRT residue on the dead stack after host-key 
             n.sort();
             cur_text = vectors.mldsa44_ed25519_key;
             bad += try runProbe("HostKey.fromOpenSSH ssh-mldsa44-ed25519", callFromOpenSSH, &n);
+        }
+        {
+            // The public `setFromSeed` runs under `burn.load_mldsa_burn` itself.
+            var n: Needles = .{};
+            try hybridNeedles(&n, kp, null);
+            n.sort();
+            kp_seed = kp.seed;
+            bad += try runProbe("mldsa_ed25519.KeyPair.setFromSeed", callSetFromSeed, &n);
         }
     }
 

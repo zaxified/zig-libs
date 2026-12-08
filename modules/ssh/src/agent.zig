@@ -103,6 +103,7 @@ pub const Client = struct {
     /// §4.5 SSH_AGENTC_SIGN_REQUEST: the agent signs `data` with the key
     /// whose public blob is `key_blob`. Returns the signature blob
     /// (`string algorithm || string signature`), allocated with `gpa`.
+    // secret-api-ok: key_blob is the agent identity's PUBLIC key blob.
     pub fn sign(self: *Client, gpa: std.mem.Allocator, key_blob: []const u8, data: []const u8, flags: u32) Error![]u8 {
         const body_len = 1 + 4 + key_blob.len + 4 + data.len + 4;
         if (body_len > max_message_len) return error.MessageTooLarge;

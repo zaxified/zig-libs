@@ -74,6 +74,7 @@ pub const SessionKeys = struct {
         return h.finalResult();
     }
 
+    // secret-api-ok: SessionKeys holds the three PUBLIC keys that identify a session; the lint reads the field names as secret.
     pub fn eql(a: *const SessionKeys, b: *const SessionKeys) bool {
         return std.mem.eql(u8, &a.identity_key, &b.identity_key) and
             std.mem.eql(u8, &a.base_key, &b.base_key) and
@@ -246,6 +247,7 @@ pub const Session = struct {
     /// `matches_inbound_session`; vodozemac 0.12.0 has no such method, its
     /// callers compare session ids, which is the same test). Call it BEFORE `createInbound` replaces a
     /// stored session: a replayed pre-key message would otherwise reset the conversation.
+    // secret-api-ok: compares PUBLIC keys only; the secret fields of self are never read.
     pub fn matches(self: *const Session, pre: *const wire.PreKeyMessage) bool {
         const k: SessionKeys = .{ .identity_key = pre.identity_key, .base_key = pre.base_key, .one_time_key = pre.one_time_key };
         return self.keys.eql(&k);
@@ -259,6 +261,7 @@ pub const Session = struct {
 
     /// `Session::encrypt`: a pre-key message until the first message from the
     /// other side was decrypted, then a normal one. Heap-owned (`deinit`).
+    // secret-api-ok: Ratchet.encrypt runs under burn.ratchet_burn (doubleratchet ratchet.zig); the rest copies public header fields into the wire message, which holds nothing secret.
     pub fn encrypt(self: *Session, allocator: Allocator, plaintext: []const u8) EncryptError!wire.OlmMessage {
         if (plaintext.len > wire.max_message_length - 256) return error.MessageTooLong;
         const m = try self.ratchet.encrypt(allocator, plaintext);
@@ -281,6 +284,7 @@ pub const Session = struct {
     /// `Session::decrypt`: authenticates, then decrypts; a pre-key message is
     /// decrypted through its inner message. Returns heap-owned plaintext. On
     /// any error the session is unchanged.
+    // secret-api-ok: thin wrapper of Ratchet.decrypt, which runs under burn.decrypt_burn (doubleratchet ratchet.zig); the message is wire data.
     pub fn decrypt(self: *Session, allocator: Allocator, message: *const wire.OlmMessage, io: std.Io) doubleratchet.DecryptError![]u8 {
         return switch (message.*) {
             .prekey => |*p| self.decryptNormal(allocator, &p.message, io),

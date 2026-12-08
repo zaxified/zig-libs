@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-08** — **NO CONSUMER-VISIBLE CHANGE:** `StoredCredentials.fake` now runs its HMAC derivation under `derive_burn` like `derive` (the dead stack no longer keeps the server secret's pads); the stack probe expects the burn.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the test-only wipe-spy allocator in sasl's tests is `testkit.WipeSpy` (duplicate-code pass #23).
 - **2026-12-04** — **ADDITIVE:** `oauthbearer.initialResponseLen(Response)`, the length `initialResponse` writes (smtp had its own copy).
 - **2026-12-04** — `tlsServerEndPoint` reads its DER headers through `x509.extensions.parseElement` instead of a private reader (same results, the indefinite form `0x80` still refused).

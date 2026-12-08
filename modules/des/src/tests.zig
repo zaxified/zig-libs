@@ -258,6 +258,7 @@ test "isWeakKey: the 4 weak and 12 semi-weak keys, parity bits ignored; defined 
     k[3] ^= 0x02;
     try testing.expect(!des.isWeakKey(k));
     try testing.expect(!des.isWeakKey(hex(8, "133457799BBCDFF1")));
+    try testing.expect(des.isWeakKeyInto(&hex(8, weak_hex[1])) and !des.isWeakKeyInto(&k)); // pointer twin agrees
     try testing.expect(des.isWeakKey(@splat(0x00))); // parity bits ignored: 00.. is the weak key 0101..01
     for (0..2000) |_| {
         var rk: [8]u8 = undefined;

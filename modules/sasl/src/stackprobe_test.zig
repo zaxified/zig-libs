@@ -138,10 +138,10 @@ test "STACKPROBE: no password or key residue after the SCRAM client, server and 
         creds_out.wipe();
 
         // fake: the server's secret and the HMAC's outer pad keyed with it
-        // (std's Hmac keeps `key ^ 0x5c`); its keys are the caller's result.
+        // (std's Hmac keeps `key ^ 0x5c`); its keys are the caller's result; the body runs under `derive_burn`.
         var opad: [server_secret.len]u8 = undefined;
         for (&opad, server_secret) |*o, k| o.* = k ^ 0x5c;
-        _ = try P.run("StoredCredentials.fake", fakeInto, .{h}, &[_][]const u8{ server_secret, &opad }, .{ .burn = false, .residue = false });
+        _ = try P.run("StoredCredentials.fake", fakeInto, .{h}, &[_][]const u8{ server_secret, &opad }, .{});
         creds_out.wipe();
 
         // parse, refused after the StoredKey was decoded: that key is not

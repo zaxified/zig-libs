@@ -208,6 +208,7 @@ pub const Account = struct {
 
     /// The unpublished one-time public keys, ascending by id
     /// (`one_time_keys()`); heap-owned.
+    // secret-api-ok: copies the PUBLIC one-time keys only; the secret fields of self are never read.
     pub fn unpublishedOneTimeKeys(self: *const Account, allocator: Allocator) Allocator.Error![][key_length]u8 {
         var n: usize = 0;
         for (self.one_time_keys.items) |k| n += @intFromBool(!k.published);
@@ -267,6 +268,7 @@ pub const Account = struct {
     /// The secret behind a one-time or fallback public key (`find_one_time_key_impl`:
     /// one-time keys first, then the current and the previous fallback key).
     /// The pointer is into the account: do not keep it across a mutation.
+    // secret-api-ok: returns a pointer to the matching secret inside the account (no copy, no computation); the lookup compares PUBLIC keys only.
     pub fn findOneTimeSecret(self: *const Account, public: *const [key_length]u8) ?*const [key_length]u8 {
         for (self.one_time_keys.items) |*k| if (std.mem.eql(u8, &k.public, public)) return &k.secret;
         if (self.fallback) |*f| if (std.mem.eql(u8, &f.public, public)) return &f.secret;
@@ -276,6 +278,7 @@ pub const Account = struct {
 
     /// Removes (and zeroes) one one-time key; false if it is not a one-time key
     /// (a fallback key is never removed this way).
+    // secret-api-ok: compares PUBLIC keys, then removes the entry and zeroes the vacated slot (the secret is only wiped, never read).
     pub fn removeOneTimeKey(self: *Account, public: *const [key_length]u8) bool {
         for (self.one_time_keys.items, 0..) |*k, i| if (std.mem.eql(u8, &k.public, public)) {
             _ = self.one_time_keys.orderedRemove(i);
@@ -416,6 +419,7 @@ pub const Account = struct {
 
 /// Unpadded standard base64 of a 32-byte key (43 characters): the form
 /// `identity_keys` / `one_time_keys` have in Matrix.
+// secret-api-ok: base64 of a PUBLIC key (Matrix identity_keys / one_time_keys).
 pub fn keyToBase64(key: *const [key_length]u8, out: *[base64_key_length]u8) void {
     _ = b64.standard_no_pad.encode(out, key);
 }

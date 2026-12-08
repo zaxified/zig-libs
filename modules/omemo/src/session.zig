@@ -188,6 +188,7 @@ pub const Session = struct {
     /// same identity key, ephemeral key and prekey ids (XEP 5.6: then only its message is processed).
     /// Call it BEFORE `initPassive` replaces a stored session: a replayed key exchange would otherwise
     /// silently reset the conversation (see `initPassive`, caller duties).
+    // secret-api-ok: key_exchange is the public OMEMOKeyExchange wire message; only ik/ek/ids are compared.
     pub fn matchesKeyExchange(self: *const Session, key_exchange: []const u8) bool {
         const kx = wire.KeyExchange.decode(key_exchange) catch return false;
         const e: Exchange = .{ .ik = kx.ik, .ek = kx.ek, .spk_id = kx.spk_id, .pk_id = kx.pk_id };
@@ -239,6 +240,7 @@ pub const Session = struct {
 
     /// Decrypt an `OMEMOKeyExchange` for which this session already exists
     /// (`matchesKeyExchange`): only the message inside is processed.
+    // secret-api-ok: thin wrapper of Ratchet.decrypt, which runs under burn.decrypt_burn (doubleratchet ratchet.zig); the key exchange is wire data.
     pub fn decryptKeyExchange(self: *Session, allocator: Allocator, key_exchange: []const u8, io: std.Io) DecryptError![]u8 {
         const kx = wire.KeyExchange.decode(key_exchange) catch return error.MalformedMessage;
         const inner = kx.message.inner() catch return error.MalformedMessage;

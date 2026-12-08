@@ -201,6 +201,7 @@ pub const Des = struct {
     /// Parity bits (the low bit of every key byte) are ignored, as FIPS 46-3
     /// allows: PC-1 never selects them. `key` is taken by value: the copy is
     /// the caller's and is not wiped here; `initInto` takes it by pointer.
+    // secret-api-ok: no burn by design: locals are zeroed by hand and stackprobe_test.zig probes this entry with .burn=false and finds no key/round-key residue; the by-value form wraps the Into twin.
     pub fn init(key: [8]u8) Des {
         var d: Des = undefined;
         initInto(&d, &key);
@@ -210,6 +211,7 @@ pub const Des = struct {
     /// `init` writing the round keys straight into `out`, with no local copy
     /// of the schedule left on the stack (`src/stackprobe_test.zig`: the by-value
     /// form's local array left round-key bytes on the dead stack).
+    // secret-api-ok: no burn by design: locals are zeroed by hand and stackprobe_test.zig probes this entry with .burn=false and finds no key/round-key residue; the by-value form wraps the Into twin.
     pub fn initInto(out: *Des, key: *const [8]u8) void {
         var k = permute(pc1_table, 64, std.mem.readInt(u64, key, .big));
         var c: u64 = k >> 28;
@@ -262,6 +264,7 @@ pub const TripleDes = struct {
     k2: Des,
     k3: Des,
 
+    // secret-api-ok: no burn by design: locals are zeroed by hand and stackprobe_test.zig probes this entry with .burn=false and finds no key/round-key residue; the by-value form wraps the Into twin.
     pub fn init(key: [24]u8) TripleDes {
         var t: TripleDes = undefined;
         initInto(&t, &key);
@@ -270,6 +273,7 @@ pub const TripleDes = struct {
 
     /// `init` by pointer, writing into `out`: no by-value copy of the key and
     /// no local round-key array (see `Des.initInto`).
+    // secret-api-ok: no burn by design: locals are zeroed by hand and stackprobe_test.zig probes this entry with .burn=false and finds no key/round-key residue; the by-value form wraps the Into twin.
     pub fn initInto(out: *TripleDes, key: *const [24]u8) void {
         Des.initInto(&out.k1, key[0..8]);
         Des.initInto(&out.k2, key[8..16]);
@@ -279,6 +283,7 @@ pub const TripleDes = struct {
     /// Two-key TDEA (EDE2): `key = k1 || k2`, `k3 = k1`. SP 800-67 Rev. 2
     /// disallows it for encryption (80 bits of strength); it exists to read
     /// old data, as OpenSSL's `DES-EDE-CBC` does.
+    // secret-api-ok: no burn by design: locals are zeroed by hand and stackprobe_test.zig probes this entry with .burn=false and finds no key/round-key residue; the by-value form wraps the Into twin.
     pub fn init2(key: [16]u8) TripleDes {
         var t: TripleDes = undefined;
         init2Into(&t, &key);
@@ -286,6 +291,7 @@ pub const TripleDes = struct {
     }
 
     /// `init2` by pointer, writing into `out`.
+    // secret-api-ok: no burn by design: locals are zeroed by hand and stackprobe_test.zig probes this entry with .burn=false and finds no key/round-key residue; the by-value form wraps the Into twin.
     pub fn init2Into(out: *TripleDes, key: *const [16]u8) void {
         Des.initInto(&out.k1, key[0..8]);
         Des.initInto(&out.k2, key[8..16]);
@@ -335,8 +341,15 @@ const parity_mask: u64 = 0xFEFEFEFEFEFEFEFE;
 /// inverse (weak) or equals the decryption of the partner key (semi-weak).
 /// Constant time: every table entry is compared, none is skipped. Only the
 /// `Des` key is checked; a `TripleDes` caller checks each of its 8-byte parts.
+// secret-api-ok: pure constant-time compare against a public table; no intermediates beyond one u64; delegates to the pointer twin `isWeakKeyInto`.
 pub fn isWeakKey(key: [8]u8) bool {
-    const k = std.mem.readInt(u64, &key, .big) & parity_mask;
+    return isWeakKeyInto(&key);
+}
+
+/// `isWeakKey` by pointer: the key is not copied by value into the call.
+// secret-api-ok: pure constant-time compare against a public table; no intermediates beyond one u64.
+pub fn isWeakKeyInto(key: *const [8]u8) bool {
+    const k = std.mem.readInt(u64, key, .big) & parity_mask;
     var hit: u64 = 0;
     inline for (weak_keys) |w| {
         const diff = k ^ w;

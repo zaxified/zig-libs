@@ -195,6 +195,7 @@ pub const PreKeyMessage = struct {
         self.message.deinit(allocator);
     }
 
+    // secret-api-ok: Olm wire message (ratchet public key, index, ciphertext, MAC, public identity/base/one-time keys); nothing secret.
     pub fn encode(self: *const PreKeyMessage, allocator: Allocator) EncodeError![]u8 {
         const inner_len = self.message.encodedLength();
         const total = 1 + 3 * (2 + key_length) + 1 + varintLen(inner_len) + inner_len;
@@ -219,6 +220,7 @@ pub const PreKeyMessage = struct {
         return out;
     }
 
+    // secret-api-ok: Olm wire message (ratchet public key, index, ciphertext, MAC, public identity/base/one-time keys); nothing secret.
     pub fn decode(allocator: Allocator, bytes: []const u8) DecodeError!PreKeyMessage {
         if (bytes.len == 0) return error.InvalidMessage;
         if (bytes[0] != prekey_version) return error.UnsupportedVersion;
@@ -240,6 +242,7 @@ pub const OlmMessage = union(enum) {
     prekey: PreKeyMessage,
     normal: Message,
 
+    // secret-api-ok: Olm wire message (ratchet public key, index, ciphertext, MAC, public identity/base/one-time keys); nothing secret.
     pub fn deinit(self: OlmMessage, allocator: Allocator) void {
         switch (self) {
             inline else => |m| m.deinit(allocator),
@@ -262,6 +265,7 @@ pub const OlmMessage = union(enum) {
     }
 
     /// `type` 0 or 1 and the wire bytes, as Matrix carries them.
+    // secret-api-ok: Olm wire message (ratchet public key, index, ciphertext, MAC, public identity/base/one-time keys); nothing secret.
     pub fn fromParts(allocator: Allocator, message_type: u8, bytes: []const u8) DecodeError!OlmMessage {
         return switch (message_type) {
             0 => .{ .prekey = try PreKeyMessage.decode(allocator, bytes) },
@@ -278,6 +282,7 @@ pub const OlmMessage = union(enum) {
     }
 
     /// Base64 with or without trailing `=` (vodozemac accepts both).
+    // secret-api-ok: Olm wire message (ratchet public key, index, ciphertext, MAC, public identity/base/one-time keys); nothing secret.
     pub fn fromBase64(allocator: Allocator, message_type: u8, text: []const u8) DecodeError!OlmMessage {
         var t = text;
         var pad: usize = 0;

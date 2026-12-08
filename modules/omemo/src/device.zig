@@ -96,6 +96,7 @@ pub const Bundle = struct {
     }
 
     /// The signed prekey's signature under the identity key (what a sender checks first).
+    // secret-api-ok: Bundle/PeerBundle is Bob's PUBLISHED bundle (public keys, ids, public signature); the lint reads the field name identity_key as secret.
     pub fn verify(self: *const Bundle) bool {
         return Protocol.verifyPreKey(self.identity_key, &self.signed_prekey, self.signed_prekey_signature);
     }
@@ -108,6 +109,7 @@ pub const Bundle = struct {
     pub const SelectError = error{ NoPreKey, InvalidBundle };
 
     /// The `index`-th prekey. Refuses (`InvalidBundle`) a bundle whose signature does not verify.
+    // secret-api-ok: Bundle/PeerBundle is Bob's PUBLISHED bundle (public keys, ids, public signature); the lint reads the field name identity_key as secret.
     pub fn select(self: *const Bundle, index: usize) SelectError!PeerBundle {
         if (self.prekeys.len == 0 or index >= self.prekeys.len) return error.NoPreKey;
         if (!self.verify()) return error.InvalidBundle;
@@ -123,6 +125,7 @@ pub const Bundle = struct {
     }
 
     /// A uniformly random prekey (the XEP: "A random pk entry is selected").
+    // secret-api-ok: Bundle/PeerBundle is Bob's PUBLISHED bundle (public keys, ids, public signature); the lint reads the field name identity_key as secret.
     pub fn pick(self: *const Bundle, io: std.Io) SelectError!PeerBundle {
         if (self.prekeys.len == 0) return error.NoPreKey;
         return self.select(randomBelow(io, self.prekeys.len));
@@ -133,6 +136,7 @@ pub const Bundle = struct {
 
     /// `ik(32) || spk_id(4 LE) || spk(32) || spks(64) || count(4 LE) || { id(4 LE) || pk(32) }*`.
     /// A local encoding for caches; XEP-0384's XML (base64 of these fields) is the caller's.
+    // secret-api-ok: Bundle/PeerBundle is Bob's PUBLISHED bundle (public keys, ids, public signature); the lint reads the field name identity_key as secret.
     pub fn toBytes(self: *const Bundle, allocator: Allocator) Allocator.Error![]u8 {
         const out = try allocator.alloc(u8, 32 + 4 + 32 + 64 + 4 + self.prekeys.len * 36);
         var p: usize = 0;
@@ -156,6 +160,7 @@ pub const Bundle = struct {
 
     /// Strict inverse of `toBytes` (ids in `1..2^31-1`, at most `max_stored_prekeys` prekeys, no
     /// trailing bytes). Does NOT verify the signature: call `verify`.
+    // secret-api-ok: Bundle/PeerBundle is Bob's PUBLISHED bundle (public keys, ids, public signature); the lint reads the field name identity_key as secret.
     pub fn fromBytes(allocator: Allocator, bytes: []const u8) DecodeError!Bundle {
         if (bytes.len < 136) return error.InvalidBundle;
         const spk_id = std.mem.readInt(u32, bytes[32..36], .little);
@@ -358,6 +363,7 @@ pub const Device = struct {
     }
 
     /// Delete a prekey (visible or hidden). Returns whether it existed.
+    // secret-api-ok: only wipes the prekey secret and removes the entry; no secret computation.
     pub fn deletePreKey(self: *Device, id: u32) bool {
         for (self.prekeys.items, 0..) |*k, i| if (k.id == id) {
             std.crypto.secureZero(u8, &k.key_pair.secret_key);
@@ -369,6 +375,7 @@ pub const Device = struct {
     }
 
     /// Delete every hidden prekey (after a catch-up).
+    // secret-api-ok: only wipes the prekey secrets and removes the entries; no secret computation.
     pub fn deleteHiddenPreKeys(self: *Device) void {
         var i: usize = 0;
         while (i < self.prekeys.items.len) {
@@ -381,6 +388,7 @@ pub const Device = struct {
     }
 
     /// The public bundle (heap-owned prekeys; `deinit`).
+    // secret-api-ok: reads only the public_key fields of the prekeys and spk, and the public wire form of the identity; no secret field is touched. Bundle/PeerBundle is Bob's PUBLISHED bundle (public keys, ids, public signature); the lint reads the field name identity_key as secret.
     pub fn bundle(self: *const Device, allocator: Allocator) Allocator.Error!Bundle {
         const keys = try allocator.alloc(PublicPreKey, self.visiblePreKeyCount());
         var i: usize = 0;

@@ -67,7 +67,11 @@ test "conversation: key exchange, payload, empty answer, confirmation" {
     defer gpa.free(pt);
     try testing.expectEqualSlices(u8, &km, pt);
     try testing.expectEqual(visible_before - 1, p.bob.visiblePreKeyCount()); // hidden, not deleted
-    const got = (try payload.parseKeyMaterial(pt)).key_material;
+    var recv: payload.Received = undefined;
+    try payload.parseKeyMaterialInto(&recv, pt);
+    defer if (recv == .key_material) recv.key_material.deinit();
+    try testing.expectError(error.InvalidKeyMaterial, payload.parseKeyMaterialInto(&recv, pt[1..]));
+    const got = recv.key_material;
     const plain = try payload.decrypt(gpa, &got, enc.ciphertext);
     defer gpa.free(plain);
     try testing.expectEqualStrings(envelope, plain);

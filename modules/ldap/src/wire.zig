@@ -49,6 +49,7 @@ pub const notice_of_disconnection_oid = "1.3.6.1.4.1.1466.20036";
 
 // ---- requests --------------------------------------------------------------
 
+// secret-api-ok: the password is a caller-owned slice written to the writer; no stack copy, no computation.
 pub fn writeBindRequest(w: *Writer, id: i32, name: []const u8, password: []const u8) Writer.Error!void {
     // BindRequest ::= [APPLICATION 0] SEQUENCE { version INTEGER, name LDAPDN,
     //   authentication CHOICE { simple [0] OCTET STRING, ... } }
