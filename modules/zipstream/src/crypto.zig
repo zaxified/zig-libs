@@ -28,6 +28,7 @@ const HmacSha1 = std.crypto.auth.hmac.HmacSha1;
 const aes = std.crypto.core.aes;
 /// std has AES-128/256 only; AES-192 is the sibling module.
 const aes192 = @import("aes192");
+const aesct = @import("aesct");
 
 pub const extra_id_aes: u16 = 0x9901;
 /// The method id an AES entry carries in its headers; the real one is in
@@ -92,9 +93,9 @@ pub const mac_len = 10;
 /// AES-CTR with WinZip's little-endian counter.
 const Ctr = struct {
     ctx: union(enum) {
-        a128: aes.AesEncryptCtx(aes.Aes128),
+        a128: aesct.Aes128.EncryptCtx,
         a192: aes192.Aes192EncryptCtx,
-        a256: aes.AesEncryptCtx(aes.Aes256),
+        a256: aesct.Aes256.EncryptCtx,
     },
     counter: u128 = 0,
     stream: [16]u8 = undefined,
@@ -102,9 +103,9 @@ const Ctr = struct {
 
     fn init(strength: Strength, key: []const u8) Ctr {
         return .{ .ctx = switch (strength) {
-            .aes128 => .{ .a128 = aes.Aes128.initEnc(key[0..16].*) },
+            .aes128 => .{ .a128 = aesct.Aes128.initEnc(key[0..16].*) },
             .aes192 => .{ .a192 = aes192.Aes192EncryptCtx.init(key[0..24].*) },
-            .aes256 => .{ .a256 = aes.Aes256.initEnc(key[0..32].*) },
+            .aes256 => .{ .a256 = aesct.Aes256.initEnc(key[0..32].*) },
         } };
     }
 

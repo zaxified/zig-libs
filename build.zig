@@ -247,7 +247,7 @@ pub const module_list = [_]Module{
     .{ .name = "isis-flood", .libs = &.{"net"}, .deps = &.{ "isis", "isis-lsdb" } },
     .{ .name = "isis-spf", .libs = &.{"net"}, .deps = &.{ "isis", "isis-lsdb", "spf-ect" }, .test_deps = &.{"testkit"} },
     .{ .name = "isis-sim", .libs = &.{"net"}, .deps = &.{ "netsim", "isis", "isis-lsdb", "isis-flood", "isis-spf", "isis-dis", "isis-adj" } },
-    .{ .name = "aeadframe", .libs = &.{"crypto"}, .deps = &.{"chachapoly"}, .test_deps = &.{"testkit"} },
+    .{ .name = "aeadframe", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm" }, .test_deps = &.{"testkit"} }, // aesgcm: AesGcmChannel's AES-256-GCM (its key schedule is table-free on std's software AES backend)
     .{ .name = "tenantkex", .libs = &.{"crypto"}, .deps = &.{"noise"}, .test_deps = &.{"testkit"} },
     .{ .name = "netsim", .libs = &.{"net"} },
     .{ .name = "simio", .libs = &.{"net"}, .deps = &.{ "netsim", "clock", "icmp" }, .test_deps = &.{ "testkit", "sntp", "dns", "netaddr", "mqtt", "ssh", "kv", "http", "modbus", "whois", "stun", "ocspcache", "llmclient", "staticfiles", "iec104", "iec61850", "s7comm", "opcua", "probe" }, .loopback = true },
@@ -270,7 +270,7 @@ pub const module_list = [_]Module{
     .{ .name = "wipealloc", .libs = &.{"crypto"} },
     .{ .name = "hashdigest", .libs = &.{ "crypto", "storage" }, .deps = &.{"sha2"}, .test_deps = &.{"testkit"} },
     .{ .name = "sealedbox", .libs = &.{"crypto"}, .deps = &.{ "ct25519", "b64ct", "chachapoly" }, .test_deps = &.{"testkit"} },
-    .{ .name = "rsa", .libs = &.{ "crypto", "net", "web" }, .deps = &.{ "asn1ber", "montint", "aescbc", "aes192", "b64ct", "keycodec" }, .test_deps = &.{"testkit"}, .heavy = true },
+    .{ .name = "rsa", .libs = &.{ "crypto", "net", "web" }, .deps = &.{ "asn1ber", "montint", "aescbc", "aes192", "b64ct", "keycodec", "aesct" }, .test_deps = &.{"testkit"}, .heavy = true }, // aesct: the OpenSSH aes256-ctr/cbc key schedule (table-free on std's software AES backend)
     .{ .name = "blindrsa", .libs = &.{"crypto"}, .deps = &.{"rsa"}, .test_deps = &.{"testkit"} },
     .{ .name = "ssh", .libs = &.{"net"}, .deps = &.{ "rsa", "montint", "aes192", "p521", "keycodec", "aesgcm", "mlkem", "netaddr", "des" }, .test_deps = &.{"testkit"}, .heavy = true, .live = true },
     .{ .name = "netconf", .libs = &.{"net"}, .deps = &.{ "ssh", "xml" }, .test_deps = &.{"testkit"} },
@@ -353,7 +353,7 @@ pub const module_list = [_]Module{
     .{ .name = "protobuf", .libs = &.{ "format", "web" }, .test_deps = &.{"testkit"} },
     .{ .name = "grpc", .libs = &.{"web"}, .deps = &.{ "http", "protobuf", "b64ct", "clock", "workerpool" }, .test_deps = &.{"testkit"} },
     .{ .name = "webauthn", .libs = &.{"crypto"}, .deps = &.{ "cbor", "rsa", "p256", "p384", "p521", "x509" }, .test_deps = &.{"testkit"} },
-    .{ .name = "zipstream", .libs = &.{"format"}, .deps = &.{ "zstd", "bzip2", "lzma", "aes192", "encoding", "crc32", "datefmt" }, .test_deps = &.{"testkit"} },
+    .{ .name = "zipstream", .libs = &.{"format"}, .deps = &.{ "zstd", "bzip2", "lzma", "aes192", "encoding", "crc32", "datefmt", "aesct" }, .test_deps = &.{"testkit"} }, // aesct: the WinZip AES-128/256 key schedule (table-free on std's software AES backend)
     .{ .name = "qr", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
     .{ .name = "qrscan", .libs = &.{"format"}, .deps = &.{"qr"}, .test_deps = &.{"testkit"} },
     .{ .name = "tz", .libs = &.{"format"}, .deps = &.{"datefmt"}, .test_deps = &.{"testkit"} },
@@ -388,7 +388,7 @@ pub const module_list = [_]Module{
     .{ .name = "tls13", .libs = &.{"crypto"}, .deps = &.{ "x509", "rsa", "ct25519", "p256", "p384", "p521", "mlkem", "montint" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"} }, // shared TLS 1.3 core of dtls and (planned) tlsserver
     .{ .name = "tlsserver", .libs = &.{ "crypto", "net" }, .deps = &.{ "tls13", "aesgcm", "chachapoly", "netaddr", "x509", "rsa", "keycodec", "tlsresume", "p521", "hpke" }, .test_deps = &.{ "testkit", "tlsclient" }, .bench_deps = &.{"tlsclient"} }, // TLS 1.3 server (rustls scope incl. QUIC mode)
     .{ .name = "tlsresume", .libs = &.{"crypto"}, .deps = &.{"aesgcm"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"tlsserver"} },
-    .{ .name = "quic-crypto", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm" }, .test_deps = &.{"testkit"} },
+    .{ .name = "quic-crypto", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm", "aesct" }, .test_deps = &.{"testkit"} }, // aesct: the header-protection AES key schedule (table-free on std's software AES backend)
     .{ .name = "sandbox", .libs = &.{"os"} },
     .{ .name = "bip340", .libs = &.{"crypto"}, .deps = &.{"k256"}, .test_deps = &.{"testkit"} },
     .{ .name = "taproot", .libs = &.{"crypto"}, .deps = &.{ "bip340", "k256", "bitcointx" }, .test_deps = &.{"testkit"} },

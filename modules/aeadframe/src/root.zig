@@ -44,7 +44,8 @@ pub const meta = .{
     .role = .codec, // pure computation over caller buffers, no I/O
     .concurrency = .single_owner, // one owner per Sealer/Opener; lock-free
     .model_after = "IPsec ESP / DTLS 1.3 record layer (seq nonce + replay window + epoch rekey)",
-    .deps = .{"chachapoly"},
+    // aesgcm: AesGcmChannel's AES-256-GCM (its key schedule is table-free on std's software AES backend).
+    .deps = .{ "chachapoly", "aesgcm" },
 };
 
 // ── public API ────────────────────────────────────────────────────────────────

@@ -36,6 +36,7 @@
 
 const std = @import("std");
 const burn = @import("burn.zig");
+const aesct = @import("aesct");
 
 /// The sample is a `[16]u8` parameter of `computeMaskAes`/`computeMaskChaCha20`,
 /// taken by the caller, so a too-short sample cannot reach `apply`/`remove`.
@@ -73,13 +74,21 @@ pub fn computeMaskAes(hp_key: []const u8, sample: [16]u8) Mask {
 
 fn maskAes128Body(key: *const [16]u8, sample: *const [16]u8) Mask {
     var block: [16]u8 = undefined;
-    std.crypto.core.aes.Aes128.initEnc(key.*).encrypt(&block, sample);
+    // `aesct`, not std's `initEnc`: std's software key expansion indexes its
+    // S-box by key bytes; aesct builds the same context table-free.
+    var ctx: aesct.Aes128.EncryptCtx = undefined;
+    aesct.Aes128.initEncInto(&ctx, key);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&ctx));
+    ctx.encrypt(&block, sample);
     return block[0..5].*;
 }
 
 fn maskAes256Body(key: *const [32]u8, sample: *const [16]u8) Mask {
     var block: [16]u8 = undefined;
-    std.crypto.core.aes.Aes256.initEnc(key.*).encrypt(&block, sample);
+    var ctx: aesct.Aes256.EncryptCtx = undefined;
+    aesct.Aes256.initEncInto(&ctx, key);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&ctx));
+    ctx.encrypt(&block, sample);
     return block[0..5].*;
 }
 

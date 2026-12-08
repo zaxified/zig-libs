@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-08** — `packet_burn` is 28 KiB on std's software AES backend (the AES-256 header-protection mask reached 25.0 KiB there, ReleaseFast `-Dcpu=x86_64`; the stack probe was red at 4 KiB); AES hardware unchanged.
+- **2026-12-08** — **NO CONSUMER-VISIBLE CHANGE:** the AES header-protection mask builds its key schedule with `aesct` (new dependency) instead of std's `initEnc`, which on std's software AES backend (x86-64 without AES-NI/AVX, arm64 without the Crypto Extensions) indexes an S-box by the secret key bytes. Same bytes; the context is wiped after use.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep: a `testkit.stackprobe` probe of the public secret entry points no probe called — `Keyed.initInto` (appended to `src/stackprobe_test.zig`). Clean. Test only.
 - **2026-11-25** — New `Protection(Aead).Keyed` (`initInto`, `seal`, `open`, `wipe`): packet protection with the AEAD key schedule kept per key epoch, so an `aesgcm` `Context` is expanded once, not on every packet (keyed/stateless 0.48 at 64 B, 0.71-0.74 at 1200-1400 B; ChaCha20-Poly1305 has no per-key state, ratio 1.00). Same bytes and errors as `seal`/`open`; additive, `Protection.seal`/`open` unchanged. New `tools/bench.zig`; the ctgrind receiver opens through `Keyed`.
 

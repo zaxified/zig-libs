@@ -42,5 +42,13 @@ pub const kdf_burn = 8 * 1024;
 
 /// Per-packet work (`Protection.seal` / `open`, the header-protection masks):
 /// on the data path, so tight (one AES-GCM / ChaCha20-Poly1305 pass, one AES
-/// block or ChaCha20 block). Margin, not a measured depth.
-pub const packet_burn = 4 * 1024;
+/// block or ChaCha20 block). Margin, not a measured depth. On std's software
+/// AES backend the AES-256 header-protection mask (context built by `aesct`,
+/// packed keys, its own schedule burn inside) dirties 24 991 B and left the
+/// key 4.5 KiB deep under 4 KiB (ReleaseFast `-Dcpu=x86_64`, 2026-12-08), so
+/// 28 KiB there.
+pub const packet_burn = if (soft_aes) 28 * 1024 else 4 * 1024;
+
+/// std compiled its software AES backend (bitsliced rounds, packed keys in the
+/// context; the same test as `aesct.soft_backend`).
+const soft_aes = @hasField(@import("std").crypto.core.aes.AesEncryptCtx(@import("std").crypto.core.aes.Aes128), "packed_keys");

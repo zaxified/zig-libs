@@ -91,6 +91,7 @@
 const std = @import("std");
 const keycodec = @import("keycodec");
 const aes192 = @import("aes192");
+const aesct = @import("aesct");
 
 /// Fast constant-time Montgomery modexp backend for the RSA hot path
 /// (private CRT op, non-CRT private op, public op). See `montint`'s SPEC.md.
@@ -123,7 +124,7 @@ pub const meta = .{
     .role = .util, // pure computation (no I/O, no wire framing of its own) -> util, not .codec
     .concurrency = .reentrant, // no shared/global state; PublicKey/SecretKey are plain value types
     .model_after = "RFC 8017 (PKCS#1 v2.2); std.crypto internal RSA (Certificate/rsa)",
-    .deps = .{ "asn1ber", "montint", "aescbc", "aes192", "b64ct", "keycodec" }, // b64ct: PEM base64 of private keys written, constant time; keycodec: the PEM block walk, PKCS#8 and SPKI readers; std.crypto.ff carrier + montint modexp hot path; aescbc/aes192: PBES2 encrypted PKCS#8
+    .deps = .{ "asn1ber", "montint", "aescbc", "aes192", "b64ct", "keycodec", "aesct" }, // b64ct: PEM base64 of private keys written, constant time; keycodec: the PEM block walk, PKCS#8 and SPKI readers; std.crypto.ff carrier + montint modexp hot path; aescbc/aes192: PBES2 encrypted PKCS#8; aesct: the OpenSSH aes256-ctr/cbc key schedule (table-free on std's software AES backend)
 };
 
 /// Largest RSA modulus this module supports, in bits: 8192 since 2026-10-14
@@ -3239,14 +3240,17 @@ noinline fn opensshDecryptSectionUnburned(
     switch (cipher) {
         .none => unreachable,
         .aes256_ctr => {
-            const ctx = aes.Aes256.initEnc(aes_key.*);
+            // `aesct`, not std's `initEnc`: its software key expansion indexes an S-box by key bytes.
+            var ctx = aesct.Aes256.initEnc(aes_key.*);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&ctx));
             // `aes192.ctrXor`, not `modes.ctr`: std's per-block counter store is
             // lowered byte by byte on Zig 0.17 (#36256).
             var counter = iv.*;
             aes192.ctrXor(aes.AesEncryptCtx(aes.Aes256), ctx, dec, section, &counter);
         },
         .aes256_cbc => {
-            const ctx = aes.Aes256.initDec(aes_key.*);
+            var ctx = aesct.Aes256.initDec(aes_key.*);
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&ctx));
             var prev: [16]u8 = iv.*;
             var off: usize = 0;
             while (off < section.len) : (off += 16) {

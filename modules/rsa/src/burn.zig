@@ -72,5 +72,12 @@ pub const kdf_burn = 32 * 1024;
 /// `fromOpenSSH`): the AES-256 key schedule, the CTR keystream and the derived
 /// key || IV sat 655..1167 B deep with no burn (2026-11-27 coverage sweep,
 /// `stackprobe4_test.zig`: 63 needle hits); bcrypt below burns its own frames.
-/// 4 KiB leaves 3.5× headroom.
-pub const section_burn = 4 * 1024;
+/// 4 KiB leaves 3.5× headroom. On std's software AES backend the AES-256
+/// contexts (packed keys) and the bitsliced CTR/CBC batches left needles
+/// 13.2..25.7 KiB deep (ReleaseFast `-Dcpu=x86_64`, 2026-12-08, after the
+/// schedule moved to `aesct`), so 32 KiB there.
+pub const section_burn = if (soft_aes) 32 * 1024 else 4 * 1024;
+
+/// std compiled its software AES backend (bitsliced rounds, packed keys in the
+/// context; the same test as `aesct.soft_backend`).
+const soft_aes = @hasField(@import("std").crypto.core.aes.AesEncryptCtx(@import("std").crypto.core.aes.Aes128), "packed_keys");
