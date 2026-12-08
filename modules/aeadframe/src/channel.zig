@@ -6,7 +6,7 @@
 //! std/`chachapoly` shape — 32-byte key, 12-byte nonce, 16-byte tag, and the
 //! `encrypt(c, tag, m, ad, npub, k)` / `decrypt(m, c, tag, ad, npub, k)`
 //! signature. Ready instantiations `ChaChaChannel` (ChaCha20-Poly1305 via the
-//! `chachapoly` sibling) and `AesGcmChannel` (AES-256-GCM via std) are exposed
+//! `chachapoly` sibling) and `AesGcmChannel` (AES-256-GCM via the `aesgcm` sibling) are exposed
 //! at the bottom.
 //!
 //! A `Sealer` owns a key + epoch + monotonic sequence counter and turns a
@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const chachapoly = @import("chachapoly");
+const aesgcm = @import("aesgcm");
 const burn = @import("burn.zig");
 const record = @import("record.zig");
 const replay = @import("replay.zig");
@@ -488,8 +489,10 @@ pub fn Channel(comptime Aead: type) type {
 
 /// ChaCha20-Poly1305 record channel (via the `chachapoly` sibling).
 pub const ChaChaChannel = Channel(chachapoly.ChaCha20Poly1305);
-/// AES-256-GCM record channel (via std) — the FIPS/compliance instantiation.
-pub const AesGcmChannel = Channel(std.crypto.aead.aes_gcm.Aes256Gcm);
+/// AES-256-GCM record channel (via the `aesgcm` sibling, same stateless shape as
+/// std's) — the FIPS/compliance instantiation. `aesgcm`, not std's `Aes256Gcm`:
+/// std's software AES backend expands the key with S-box loads indexed by key bytes.
+pub const AesGcmChannel = Channel(aesgcm.Aes256Gcm);
 
 pub const ChaChaSealer = ChaChaChannel.Sealer;
 pub const ChaChaOpener = ChaChaChannel.Opener;

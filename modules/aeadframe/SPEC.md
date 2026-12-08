@@ -47,7 +47,7 @@ space across rekeys. Unlike ESP/DTLS this layer is transport-agnostic and does
 **no key agreement** — the key is an input (§6).
 
 It is a *composition* module: it calls existing, already-KAT'd AEADs
-(`chachapoly.ChaCha20Poly1305`, `std.crypto.aead.aes_gcm.Aes256Gcm`) and
+(`chachapoly.ChaCha20Poly1305`, `aesgcm.Aes256Gcm`) and
 implements no cipher or MAC. `Channel(Aead)` is comptime-generic over any AEAD
 presenting the 32/12/16 shape and the `encrypt(c,tag,m,ad,npub,k)` /
 `decrypt(m,c,tag,ad,npub,k)` signature (a comptime assertion enforces the
@@ -339,7 +339,8 @@ Run with `scripts/modtest aeadframe`.
 - **Constant time.** `src/ctgrind_harness.zig` (targets `chacha` and `aes`,
   `scripts/checks/ctgrind.sh aeadframe`) taints the channel keys and the
   plaintext through `seal`, `rekeyInto` and `open`, including a tampered record;
-  the rows are in `scripts/checks/ctgrind-expected.tsv`.
+  the rows are in `scripts/checks/ctgrind-expected.tsv`. `AesGcmChannel` runs over `aesgcm`, so its key schedule is
+  `aesct`'s (table-free on std's software AES backend).
 - **Key residue.** `src/stackprobe_test.zig` checks that no channel key is left
   on the stack after any entry point, for both instantiations.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over

@@ -247,7 +247,7 @@ pub const module_list = [_]Module{
     .{ .name = "isis-flood", .libs = &.{"net"}, .deps = &.{ "isis", "isis-lsdb" } },
     .{ .name = "isis-spf", .libs = &.{"net"}, .deps = &.{ "isis", "isis-lsdb", "spf-ect" }, .test_deps = &.{"testkit"} },
     .{ .name = "isis-sim", .libs = &.{"net"}, .deps = &.{ "netsim", "isis", "isis-lsdb", "isis-flood", "isis-spf", "isis-dis", "isis-adj" } },
-    .{ .name = "aeadframe", .libs = &.{"crypto"}, .deps = &.{"chachapoly"}, .test_deps = &.{"testkit"} },
+    .{ .name = "aeadframe", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm" }, .test_deps = &.{"testkit"} }, // aesgcm: AesGcmChannel's AES-256-GCM (its key schedule is table-free on std's software AES backend)
     .{ .name = "tenantkex", .libs = &.{"crypto"}, .deps = &.{"noise"}, .test_deps = &.{"testkit"} },
     .{ .name = "netsim", .libs = &.{"net"} },
     .{ .name = "simio", .libs = &.{"net"}, .deps = &.{ "netsim", "clock", "icmp" }, .test_deps = &.{ "testkit", "sntp", "dns", "netaddr", "mqtt", "ssh", "kv", "http", "modbus", "whois", "stun", "ocspcache", "llmclient", "staticfiles", "iec104", "iec61850", "s7comm", "opcua", "probe" }, .loopback = true },
