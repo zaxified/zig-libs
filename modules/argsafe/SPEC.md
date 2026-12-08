@@ -6,7 +6,7 @@
 
 **Scope:** parity — no direct equivalent (an allow-list argv builder that refuses instead of quoting); yardsticks: go-playground/validator v10.30.5 for the shapes it shares (hostname, port), Python `shlex` / Rust `shlex` for argument safety, the Linux kernel for interface names; every gap of the survey closed or rejected with a reason (surveyed 2026-11-02)
 
-**Audit:** review 2026-07-19 · mutation 2026-10-04 (40/40) · src ?
+**Audit:** review 2026-07-19 · mutation 2026-12-08 (198/205, 7 eq) · src 753835c33ef17fac
 
 **Hardening:** fuzz 2026-11-21 (300,000-run budget clean, ARGSAFE_FUZZ) · ct n/a — argv quoting only (keyword review, 2026-10-07) · panic 2026-10-30 (shapes added 2026-11-02, oversized/hostile sweep in `src/sweep_test.zig`; sweep + blind review: Argv poisoned on OOM, isSafeCidrList separator bounds, empty base64 refused, unparsed Template.fill checked panic; no injection found; delta audit 13/14 + 1 eq)
 
@@ -143,6 +143,19 @@ Run: `scripts/modtest argsafe`; the foreign verdicts are re-taken with `tools/or
 - **Constant time, fuzz:** n/a (argv quoting only; no fuzz obligation).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it.
+- **Mutation run 2026-12-08 (whole module, 205 schemata mutants, strict, ReleaseSafe).** Replaces the 2026-10-04 run
+  (40), which predated `isSafeHostname`, `isSafeUint`, `isSafePort`, `isSafeIfname` and `Template`. One mutant per guard and
+  operator class over every production function of `src/root.zig` (drop / flip / off by one / skipped assignment /
+  swapped `Reason`). 171 died on the first pass; the 34 survivors ended as 27 killed by three new tests (the length and
+  byte-set edges of the older predicates, `{{`/`}}` without a hole and a multi-hole template, an allocation failure
+  part-way through `fill` with values larger than the arena's first node), and 7 equivalent: the empty-string guards of
+  `isSafeBase64` (second check) and `isSafeHostname` (the final `label_len > 0` refuses the empty string anyway),
+  `isSafeUint` `min > max` (the final comparison is already false) and `s.len > 20` (21 digits without a leading zero
+  overflow `u64`, the checked arithmetic refuses), the initial `prev` of `isSafeHostname` (read only after a `.`, which a
+  first-byte `.` refuses first), `Template.parse` re-scanning `tokens[0]` with holes allowed (already accepted with
+  holes forbidden) and `renderToken`'s `findScalarPos` start (`tok[i]` is `{`, never `}`). Production lines with no
+  mutant: `CharClass.predicate`'s wrapper body beyond the negation, the `Argv.items.append` calls themselves (an
+  allocation failure is covered by the poison tests), `Filled`/`Refusal` field plumbing, and the doc comments.
 
 ## What is deliberately not done
 
@@ -157,9 +170,7 @@ Run: `scripts/modtest argsafe`; the foreign verdicts are re-taken with `tools/or
 
 ## Backlog / deferred
 
-- **Mutation run over the shape predicates.** The recorded run (40/40) predates `isSafeHostname`, `isSafeUint`,
-  `isSafePort` and `isSafeIfname`; the model tests are exhaustive to a short length, but no mutants were run against
-  them, and the card's `src` hash does not cover them.
+None.
 
 ## Anchoring
 
