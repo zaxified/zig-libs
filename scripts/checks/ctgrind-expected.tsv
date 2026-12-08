@@ -543,6 +543,15 @@ montint	ReleaseFast	ffcontrol	1	>=1	NO-OWN-SRC	e5fa1af501069bfb
 # the success path runs (results = Python pow(x, -1, m)); still 2 in-file —
 # the divsteps and the Hensel step add no context, their verdicts are witness.
 montint	ReleaseFast	dyn	1	2	d7efcc8a3def5808	94e445ba261b2dab
+# montint safeprime (2026-12-08): the kept prime's path of `prime.generateSafe` on
+# a tainted safe-prime pair (Oakley group 2, p = 2x + 1): `sieveRejectsSafeCt(x)`
+# and Miller-Rabin on x (1023 bits) and p (1024 bits) through DynModint(1024).
+# The 7 in-file are verdicts only: fromLimbsBits' one `bad != 0` (dyn.zig:233,
+# 3 inlined copies), isProbablePrime's round verdict `pass == 0` (dyn.zig:723,
+# x2) and its squaring loop `j < split.t` (dyn.zig:719, x2; s = v2(m-1) is
+# documented as observable). The sieve adds none (its bool reaches only the
+# printing). Outputs: sieve_rejects=false x_prime=true p_prime=true.
+montint	ReleaseFast	safeprime	1	7	a14ff9eee3b4bc0b	b093cf7657492911
 # 2026-10-13: p256 `rejectIdentity` launders its verdict (one `je`, was two) -> every row whose count included the p256 comb/windowed identity check drops by 1 (--stacks diff vs the base: the second jump of `rejectIdentity` gone, no other context moved).
 # 2026-10-14: p256 point formulas as generated asm (point_asm.zig; pattern gains it). Counts unchanged (comb 1 = rejectIdentity in group.zig per --stacks, sign <=12); comb output re-pinned because the harness prints raw projective coordinates and the CT mixed addition is now madd-2004-hmv (another representative of the same point; sign pk+sig digest unchanged). ctap2 digests re-pinned too: stale since 9fc3c70d (root.zig fuzz test only), counts 0/0.
 p256	ReleaseFast	comb	1	1	ce264cc565eba31c	e3c458c38b8cf4a8
@@ -1779,7 +1788,7 @@ smtp	ReleaseFast	auth	1	3	acdb919e4eba8ba4	58737f369d111669
 # mcp-http (2026-10-10) — sid: the 16 CSPRNG bytes of an Mcp-Session-Id
 # through sidhex.encode (what Sessions.create runs). FIX: it used std.fmt
 # "{x}", a digit table indexed by the secret nibble. 0.
-mcp-http	ReleaseFast	sid	1	0	1e3620b26a1ac524	693d310c7437c6ed
+mcp-http	ReleaseFast	sid	1	0	57f9edbf21d931f3	693d310c7437c6ed
 # dnp3 (2026-10-10) — mac: SA session key through mac.compute/verify (all
 # HMAC truncations + AES-GMAC) and computeReplyMac/verifyReplyMac: 0.
 # keys: update + session keys through wrapSessionKeys/unwrapSessionKeys

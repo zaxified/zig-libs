@@ -6,10 +6,12 @@
 //! (`skipUnlessOptimized`, a runtime skip, so the body is type-checked in every
 //! mode). The live client path (`SecureChannel.open`, `Session.create` /
 //! `activate` / `readAttribute` / `close`, `SecureChannel.close`) is probed in
-//! the last test against `server_interop.Driver` over a loopback socket. Not
-//! probed: `Connection.tick` (the server loop runs on the driver's own thread,
-//! whose stack the probe does not read) and the `Subscription` methods (same
-//! `req_burn` as the probed `Session` ones).
+//! a live test against `server_interop.Driver` over a loopback socket, with the
+//! client's `Subscription` methods (create / modify / setPublishingMode /
+//! publish / delete). The server side (`Connection.tick`, which runs every
+//! service handler) is probed in the last test with the roles swapped: the
+//! driver's serve loop runs on the probed thread and the client on a thread of
+//! its own.
 
 const std = @import("std");
 const security = @import("security.zig");
@@ -231,6 +233,32 @@ fn createSessionW(ch: *root.SecureChannel, out: *root.Session) !void {
     });
 }
 
+var live_sub: root.Subscription = undefined;
+
+/// Short intervals: `publish` long-polls until the keep-alive
+/// (`max_keep_alive_count` x the publishing interval) when nothing changes.
+const sub_opts: root.Subscription.CreateOptions = .{
+    .requested_publishing_interval_ms = 50,
+    .requested_max_keep_alive_count = 3,
+};
+
+fn subCreateW(s: *root.Session, out: *root.Subscription) !void {
+    out.* = try root.Subscription.create(s, gpa, sub_opts);
+}
+
+fn subModifyW(sub: *root.Subscription) !void {
+    try sub.modify(.{
+        .requested_publishing_interval_ms = 60,
+        .requested_lifetime_count = 1000,
+        .requested_max_keep_alive_count = 3,
+    });
+}
+
+fn subPublishW(sub: *root.Subscription) !void {
+    const r = try sub.publish(.{ .timeout_hint_ms = 10_000 });
+    root.freePublishResult(gpa, r);
+}
+
 fn readW(s: *root.Session) !void {
     const dv = try s.readAttribute(server_interop.answer_node, @import("services.zig").attribute_id.value);
     std.mem.doNotOptimizeAway(&dv);
@@ -280,6 +308,128 @@ test "STACKPROBE: live Basic256Sha256 SignAndEncrypt client path leaves no chann
     _ = try Live.run("Session.create", createSessionW, .{ &live_channel, &live_session }, &[_][]const u8{chan}, .{});
     _ = try Live.run("Session.activate", root.Session.activate, .{ &live_session, null }, &[_][]const u8{chan}, .{});
     _ = try Live.run("Session.readAttribute", readW, .{&live_session}, &[_][]const u8{chan}, .{});
+    _ = try Live.run("Subscription.create", subCreateW, .{ &live_session, &live_sub }, &[_][]const u8{chan}, .{});
+    _ = try Live.run("Subscription.modify", subModifyW, .{&live_sub}, &[_][]const u8{chan}, .{});
+    _ = try Live.run("Subscription.setPublishingMode", root.Subscription.setPublishingMode, .{ &live_sub, true }, &[_][]const u8{chan}, .{});
+    _ = try Live.run("Subscription.publish", subPublishW, .{&live_sub}, &[_][]const u8{chan}, .{});
+    _ = try Live.run("Subscription.delete", root.Subscription.delete, .{&live_sub}, &[_][]const u8{chan}, .{});
+    live_sub.deinit();
     _ = try Live.run("Session.close", root.Session.close, .{ &live_session, true }, &[_][]const u8{chan}, .{});
     _ = try Live.run("SecureChannel.close", root.SecureChannel.close, .{&live_channel}, &[_][]const u8{chan}, .{});
+}
+
+// ── the server side: `Connection.tick` on the probed thread ─────────────────
+
+const server_port: u16 = 4843;
+const server_url = "opc.tcp://localhost:4843";
+
+const ServerSide = struct {
+    var done: std.atomic.Value(bool) = .init(false);
+    var client_err: ?anyerror = null;
+    var key_img: [@sizeOf(security.ChannelKeys)]u8 = undefined;
+
+    fn stop(ctx: *anyopaque) bool {
+        _ = ctx;
+        return done.load(.acquire);
+    }
+
+    /// The probed call: the driver's serve loop, which drives
+    /// `server.Connection.tick` (every service handler) until the client
+    /// thread has run its whole session and closed.
+    fn serveW(d: *server_interop.Driver) !void {
+        var dummy: u8 = 0;
+        try d.serve(.{
+            .deadline_ms = 120_000,
+            .vary_value = false,
+            .stop_when = .{ .ctx = &dummy, .call = stop, .every_ms = 20 },
+        });
+    }
+
+    fn clientThread(io: std.Io, host: []const u8, creds: *security.ClientCredentials, server_cert: []const u8) void {
+        defer done.store(true, .release);
+        clientRun(io, host, creds, server_cert) catch |err| {
+            client_err = err;
+        };
+    }
+
+    fn clientRun(io: std.Io, host: []const u8, creds: *security.ClientCredentials, server_cert: []const u8) !void {
+        const addr = try std.Io.net.IpAddress.parse(host, server_port);
+        var attempt: usize = 0;
+        const stream = while (true) : (attempt += 1) {
+            if (addr.connect(io, .{ .mode = .stream })) |st| break st else |err| if (attempt >= 40) return err;
+            server_interop.sleepMs(50);
+        };
+        defer stream.close(io);
+        var rbuf: [64 * 1024]u8 = undefined;
+        var wbuf: [64 * 1024]u8 = undefined;
+        var reader = stream.reader(io, &rbuf);
+        var writer = stream.writer(io, &wbuf);
+        var conn = transport.Connection.init(&reader.interface, &writer.interface);
+        _ = try conn.hello(.{
+            .protocol_version = 0,
+            .receive_buffer_size = 65536,
+            .send_buffer_size = 65536,
+            .max_message_size = 0,
+            .max_chunk_count = 0,
+            .endpoint_url = server_url,
+        });
+        var channel: root.SecureChannel = undefined;
+        try root.SecureChannel.open(&conn, gpa, .{ .security = .{
+            .policy = .basic256sha256,
+            .mode = .sign_and_encrypt,
+            .credentials = creds,
+            .server_certificate = server_cert,
+            .random = prng.random(),
+        } }, &channel);
+        key_img = std.mem.asBytes(&channel.io.security.?.keys.?).*;
+        var session: root.Session = undefined;
+        try createSessionW(&channel, &session);
+        try session.activate(null);
+        try readW(&session);
+        var sub: root.Subscription = undefined;
+        try subCreateW(&session, &sub);
+        try subModifyW(&sub);
+        try sub.setPublishingMode(true);
+        try subPublishW(&sub);
+        try sub.delete();
+        sub.deinit();
+        try session.close(true);
+        try channel.close();
+    }
+};
+
+test "STACKPROBE: server-side Connection.tick leaves no channel key or server RSA key on the dead stack" {
+    try sp.skipUnlessOptimized();
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    try setup();
+
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var driver: server_interop.Driver = undefined;
+    driver.initWith(gpa, io, .{ .secure = true, .port = server_port, .endpoint_url = server_url }) catch return error.SkipZigTest;
+    defer driver.deinit();
+
+    var client_creds: security.ClientCredentials = undefined;
+    try security.ClientCredentials.generateSelfSigned(gpa, prng.random(), .{
+        .modulus_bits = 2048,
+        .common_name = "opcua-probe-server-side-client",
+        .not_before = "260101000000Z",
+        .not_after = "270101000000Z",
+        .application_uri = "urn:zig-libs:opcua:probe-client",
+    }, &client_creds);
+
+    ServerSide.done.store(false, .release);
+    ServerSide.client_err = null;
+    @memset(&ServerSide.key_img, 0);
+    const thread = std.Thread.spawn(.{}, ServerSide.clientThread, .{ io, driver.bound_host, &client_creds, driver.creds.?.certificate_der }) catch return error.SkipZigTest;
+    defer thread.join();
+    defer ServerSide.done.store(true, .release); // an early return must not leave the client waiting
+
+    // Needles: the channel keys (the server derives the same `ChannelKeys`;
+    // filled by the client thread before it signals done, read after
+    // `serveW` returns) and the server's RSA private key (OPN, user tokens).
+    _ = try Live.run("server.Connection.tick (whole session)", ServerSide.serveW, .{&driver}, &[_][]const u8{ &ServerSide.key_img, std.mem.asBytes(&driver.creds.?.private_key) }, .{});
+    if (ServerSide.client_err) |err| return err;
 }

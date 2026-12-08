@@ -169,7 +169,7 @@ fn printElem(comptime M: type, name: []const u8, m: *const M, v: *const M.Elem) 
     std.debug.print("{s}={x}\n", .{ name, out });
 }
 
-const Target = enum { small, portable, asmcore, field, ffcontrol, dyn };
+const Target = enum { small, portable, asmcore, field, ffcontrol, dyn, safeprime };
 const Taint = enum { yes, no };
 
 fn parseTarget(s: []const u8) !Target {
@@ -179,6 +179,7 @@ fn parseTarget(s: []const u8) !Target {
     if (std.mem.eql(u8, s, "field")) return .field;
     if (std.mem.eql(u8, s, "ffcontrol")) return .ffcontrol;
     if (std.mem.eql(u8, s, "dyn")) return .dyn;
+    if (std.mem.eql(u8, s, "safeprime")) return .safeprime;
     return error.UnknownTarget;
 }
 
@@ -423,6 +424,61 @@ fn runDyn(comptime nbits: usize, comptime tag: []const u8, tainted: bool) !void 
     std.debug.print("sqrt={} {x}\n", .{ sqrt_ok, out[0..pmod.byteLen()] });
 }
 
+/// RFC 2409 §6.2 Oakley group 2, a 1024-bit SAFE prime (`(p − 1)/2` is prime):
+/// the size of the primes `threshold_ecdsa`'s aux-info draws (Paillier-2048).
+const oakley2_hex =
+    "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE65381FFFFFFFFFFFFFFFF";
+
+/// The kept prime's path of `prime.generateSafe` (wave 3 delta audit,
+/// 2026-12-08: argued, not measured): on a SECRET safe-prime pair `p = 2x + 1`
+/// (Oakley group 2, tainted after it is decoded) the one sieve pass
+/// `sieveRejectsSafeCt(x)` and Miller-Rabin on `x` (1023 bits) and on `p`
+/// (1024 bits) through `DynModint(1024)`, exactly as `isProbablePrimeBe` builds
+/// them (`loadBE`, `fromLimbsBits` from the known length). The draw loop
+/// itself is not driven: what it reveals is about REJECTED candidates
+/// (`generateSafe`'s doc comment). Expected in-module contexts are the
+/// verdicts only: Miller-Rabin's round verdict `pass == 0` and its squaring
+/// loop's `j < split.t` (`s = v2(m − 1)` is documented as observable; it is 1
+/// for both halves of this pair, both ≡ 3 mod 4). The sieve's verdict is a
+/// bool with no branch inside `prime.zig` (its caller branches on it); here
+/// only the printing reads it (the witness). Witnesses come from a fixed
+/// public PRNG (they are random, not secret, in the search).
+fn runSafePrime(tainted: bool) !void {
+    const D = root.DynModint(1024);
+    var p: [128]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&p, oakley2_hex);
+    // x = (p − 1) / 2 = p >> 1 (p odd), computed before the taint.
+    var x: [128]u8 = undefined;
+    var carry: u8 = 0;
+    for (&x, p) |*o, b| {
+        o.* = (b >> 1) | carry;
+        carry = b << 7;
+    }
+    const pt = taintedCopy([128]u8, &p, tainted);
+    const xt = taintedCopy([128]u8, &x, tainted);
+
+    const rejected = root.prime.sieveRejectsSafeCt(&xt);
+    std.debug.print("sieve_rejects={}\n", .{rejected});
+
+    var prng = std.Random.DefaultPrng.init(0x6d6f6e74696e7421);
+    var xv = try D.loadBE(&xt);
+    const xm = try D.fromLimbsBits(&xv, 1023);
+    const x_prime = xm.isProbablePrime(prng.random(), 2);
+    var pv = try D.loadBE(&pt);
+    const pm = try D.fromLimbsBits(&pv, 1024);
+    const p_prime = pm.isProbablePrime(prng.random(), 2);
+    std.debug.print("x_prime={} p_prime={}\n", .{ x_prime, p_prime });
+    // The output pin: both moduli as `fromLimbsBits` stored them (the secret,
+    // through the code under test) and the three verdicts.
+    var res: [2 * 128 + 3]u8 = undefined;
+    @memcpy(res[0..128], std.mem.asBytes(&xm.m)[0..128]);
+    @memcpy(res[128..256], std.mem.asBytes(&pm.m)[0..128]);
+    res[256] = @intFromBool(rejected);
+    res[257] = @intFromBool(x_prime);
+    res[258] = @intFromBool(p_prime);
+    std.debug.print("ctgrind_result={x}\n", .{&res});
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     var it = init.args.iterate();
     _ = it.next(); // argv[0]
@@ -466,5 +522,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
             try runDyn(1024, "portable", tainted); // L = 16: rsa-2048's CRT primes
             try runDyn(2048, "asm", tainted); // L = 32: paillier-2048's p²/q²
         },
+        .safeprime => try runSafePrime(tainted),
     }
 }

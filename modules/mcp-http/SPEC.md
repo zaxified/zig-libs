@@ -366,8 +366,6 @@ tools that reach the transport or wait for a cancellation).
 ## Backlog / deferred
 
 From the 2026-11-25 no-panic sweep (bounded today, cheaper with these):
-- A `create` that evicts and then fails with OOM loses the evicted tag, so `forgetPeer` is never
-  called for it (OOM only).
 - The `Value` parse of a body costs about 16–32× `max_body` (`classify` and `mcp` alike): a consumer
   for whom 4 MiB is too much lowers `max_body`.
 - `scope_for` is consulted for POSTed JSON-RPC requests only; GET streams and DELETE are gated by the

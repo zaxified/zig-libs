@@ -64,6 +64,14 @@ pub fn derivePublicShift(parent: *const ExtendedPublicKey, index: u32) Error!Der
     h.update(&parent.public_key);
     h.update(&ib);
     h.final(&i);
+    return fromHmac(p, &parent.chain_code, &ib, i);
+}
+
+/// The step from the first `I` on: accept `I_L` if it is canonical and the child is not
+/// the identity, else retry SLIP-10 style. Split out so a test can hand it an `I` that
+/// takes the retry branch (probability below 2^-127 from a real HMAC).
+fn fromHmac(p: Secp256k1, chain_code: *const ChainCode, ib: *const [4]u8, first: [HmacSha512.mac_length]u8) DerivedShift {
+    var i = first;
     while (true) {
         const il = i[0..32].*;
         const ir = i[32..64].*;
@@ -74,10 +82,10 @@ pub fn derivePublicShift(parent: *const ExtendedPublicKey, index: u32) Error!Der
                 return .{ .shift = il, .child = .{ .public_key = common.toSec1(child), .chain_code = ir } };
             }
         } else |_| {}
-        var h2 = HmacSha512.init(&parent.chain_code);
+        var h2 = HmacSha512.init(chain_code);
         h2.update(&.{0x01});
         h2.update(&ir);
-        h2.update(&ib);
+        h2.update(ib);
         h2.final(&i);
     }
 }
@@ -159,4 +167,62 @@ test "hd: hardened indices and bad parents are refused; the empty path is the pa
     try testing.expectError(error.InvalidPublicKey, deriveShift(&bad, &.{}));
     bad.public_key[0] = 5;
     try testing.expectError(error.InvalidPublicKey, deriveShift(&bad, &.{1}));
+}
+
+// The retry branch, reached through `fromHmac` with a chosen first `I` (a real HMAC
+// lands there with probability below 2^-127). Expected values are computed here from
+// the SLIP-10 rule itself: I' = HMAC-SHA512(c_par, 0x01 ‖ I_R ‖ ser32(i)),
+// child = K_par + I'_L·G, chain = I'_R — with K_par = G (secret key 1), so the child
+// is (1 + I'_L)·G by std's own base-point multiplication.
+fn expectRetry(first: [64]u8) !void {
+    const c_par: ChainCode = @splat(0x5a);
+    var ib: [4]u8 = undefined;
+    std.mem.writeInt(u32, &ib, 7, .big);
+    const got = fromHmac(Secp256k1.basePoint, &c_par, &ib, first);
+
+    var want_i: [64]u8 = undefined;
+    var h = HmacSha512.init(&c_par);
+    h.update(&.{0x01});
+    h.update(first[32..64]);
+    h.update(&ib);
+    h.final(&want_i);
+    const il = try Fq.fromBytes(want_i[0..32].*, .big); // canonical for these inputs
+    var one_be: [32]u8 = @splat(0);
+    one_be[31] = 1;
+    const sk = (try Fq.fromBytes(one_be, .big)).add(il);
+    const child = try Secp256k1.basePoint.mul(sk.toBytes(.big), .big);
+    try testing.expectEqualSlices(u8, want_i[0..32], &got.shift);
+    try testing.expectEqualSlices(u8, want_i[32..64], &got.child.chain_code);
+    try testing.expectEqualSlices(u8, &child.toCompressedSec1(), &got.child.public_key);
+}
+
+test "hd: I_L >= q and an identity child take the SLIP-10 retry" {
+    const q_be = hexTo(32, "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
+    var first: [64]u8 = undefined;
+    // I_L = q: not canonical.
+    first[0..32].* = q_be;
+    first[32..64].* = @splat(0x11);
+    try expectRetry(first);
+    // I_L = 2^256 - 1: not canonical either.
+    first[0..32].* = @splat(0xff);
+    first[32..64].* = @splat(0x22);
+    try expectRetry(first);
+    // I_L = q - 1 on K_par = G: the child G + (q-1)·G is the identity.
+    var qm1 = q_be;
+    qm1[31] -= 1;
+    first[0..32].* = qm1;
+    first[32..64].* = @splat(0x33);
+    try expectRetry(first);
+}
+
+test "hd: I_L = 0 is a valid shift (no retry): the child is the parent" {
+    const c_par: ChainCode = @splat(0x5a);
+    var ib: [4]u8 = undefined;
+    std.mem.writeInt(u32, &ib, 7, .big);
+    var first: [64]u8 = @splat(0);
+    first[32..64].* = @splat(0x44);
+    const got = fromHmac(Secp256k1.basePoint, &c_par, &ib, first);
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), &got.shift);
+    try testing.expectEqualSlices(u8, first[32..64], &got.child.chain_code);
+    try testing.expectEqualSlices(u8, &Secp256k1.basePoint.toCompressedSec1(), &got.child.public_key);
 }

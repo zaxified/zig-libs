@@ -318,15 +318,10 @@ pub const Sessions = struct {
     fn create(self: *Sessions) error{ OutOfMemory, TooManySessions }!Created {
         lockSpin(&self.lock);
         defer self.lock.unlock();
-        var evicted: ?u64 = null;
-        if (self.map.count() >= self.max_sessions) {
-            // A full table used to be permanent: nothing but an explicit
-            // DELETE ever freed a session, so `max_sessions` abandoned
-            // `initialize`s locked every later client out forever. The cap
-            // bounded memory and the quantity it bounded never fell on its own
-            // (W2 re-audit 2026-09-02, `mcp-http` F2).
-            evicted = self.evictIdle() orelse return error.TooManySessions;
-        }
+        // A full table refuses before any work (no id, no allocation); the
+        // eviction itself happens only after every allocation below succeeded.
+        if (self.map.count() >= self.max_sessions and !self.canEvictIdle())
+            return error.TooManySessions;
         self.seq += 1;
         // ⚠ 128 bits from the CSPRNG, and it has to be: possession of this id
         // is the ENTIRE gate on GET/POST/DELETE for a session, so the module's
@@ -363,11 +358,33 @@ pub const Sessions = struct {
         // seq is allocated under the lock and never reused, so it is a unique
         // peer handle for this session's lifetime.
         s.* = .{ .id = id, .tag = self.seq, .last_seen_ns = monoNs() };
-        try self.by_tag.put(self.gpa, s.tag, s);
-        errdefer _ = self.by_tag.remove(s.tag);
-        try self.map.put(self.gpa, id, s);
+        try self.by_tag.ensureUnusedCapacity(self.gpa, 1);
+        try self.map.ensureUnusedCapacity(self.gpa, 1);
+        // Nothing below can fail. Evicting only now keeps an OOM above from
+        // freeing a session whose peer handle nobody would then see, so
+        // `forgetPeer` would never run for it (2026-11-25 no-panic sweep).
+        var evicted: ?u64 = null;
+        if (self.map.count() >= self.max_sessions) {
+            // A full table used to be permanent: nothing but an explicit
+            // DELETE ever freed a session, so `max_sessions` abandoned
+            // `initialize`s locked every later client out forever. The cap
+            // bounded memory and the quantity it bounded never fell on its own
+            // (W2 re-audit 2026-09-02, `mcp-http` F2).
+            // canEvictIdle held above under the same lock and the clock is
+            // monotonic, so this finds the session; the errdefers stay honest
+            // if it ever does not.
+            evicted = self.evictIdle() orelse return error.TooManySessions;
+        }
+        self.by_tag.putAssumeCapacityNoClobber(s.tag, s);
+        self.map.putAssumeCapacityNoClobber(id, s);
         self.touch(s);
         return .{ .id = id, .tag = s.tag, .evicted = evicted };
+    }
+
+    /// Whether `evictIdle` would free a session now. Caller holds the lock.
+    fn canEvictIdle(self: *const Sessions) bool {
+        const oldest = self.lru_oldest orelse return false;
+        return monoNs() -| oldest.last_seen_ns >= self.max_idle_ns;
     }
 
     /// Drop the least-recently-touched session **if** it has been idle longer
@@ -381,12 +398,11 @@ pub const Sessions = struct {
     /// cross-client denial instead of an outage, which is worse. An abandoned
     /// flood self-heals; a busy server still refuses.
     fn evictIdle(self: *Sessions) ?u64 {
-        const now = monoNs();
         // The list head is the least recently touched session: O(1) instead of
-        // a scan of the table. The idle test below is what keeps this from
-        // being a plain LRU.
-        const oldest = self.lru_oldest orelse return null;
-        if (now -| oldest.last_seen_ns < self.max_idle_ns) return null;
+        // a scan of the table. The idle test (`canEvictIdle`) is what keeps
+        // this from being a plain LRU.
+        if (!self.canEvictIdle()) return null;
+        const oldest = self.lru_oldest.?;
         const key = oldest.id;
         const kv = self.map.fetchRemove(key) orelse return null;
         const tag = kv.value.tag;
@@ -3348,6 +3364,45 @@ test "a table filled by an abandoned flood heals; a busy one still refuses" {
     const fresh = try s.create();
     try testing.expect(s.exists(fresh.id));
     try testing.expectEqual(@as(usize, 3), s.map.count());
+}
+
+test "a create that runs out of memory on a full table evicts nothing" {
+    // The eviction used to happen before the allocations: an OOM after it
+    // freed a session whose peer handle no caller ever saw, so
+    // `mcp.Server.forgetPeer` never ran for it (2026-11-25 no-panic sweep).
+    // Fail every allocation index in turn; on each error the table must be
+    // exactly as before, and the success must report the eviction.
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        var fa: std.testing.FailingAllocator = .init(testing.allocator, .{});
+        var s = Sessions.init(fa.allocator());
+        defer s.deinit();
+        s.max_sessions = 2;
+        const a = try s.create();
+        const b = try s.create();
+        // `a.id` is store-owned and freed by the eviction: keep a copy.
+        var a_id: [32]u8 = undefined;
+        @memcpy(&a_id, a.id);
+        s.max_idle_ns = 0; // `a` is the least recently touched, and idle
+        fa.fail_index = fa.alloc_index + k;
+        if (s.create()) |c| {
+            try testing.expectEqual(@as(?u64, a.tag), c.evicted);
+            try testing.expect(!s.map.contains(&a_id));
+            try testing.expect(s.by_tag.get(a.tag) == null);
+            try testing.expect(s.map.contains(b.id));
+            try testing.expect(s.map.contains(c.id));
+            try testing.expect(k > 0); // at least one allocation was exercised
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expectEqual(@as(usize, 2), s.map.count());
+            try testing.expectEqual(@as(usize, 2), s.by_tag.count());
+            try testing.expect(s.map.contains(&a_id));
+            try testing.expect(s.by_tag.get(a.tag) != null);
+            try testing.expect(s.map.contains(b.id));
+            try testing.expect(s.lru_oldest == s.map.get(&a_id).?);
+        }
+    }
 }
 
 test "evictIdle takes the least recently TOUCHED session, not the oldest created" {

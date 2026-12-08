@@ -187,7 +187,7 @@ declare -A TARGETS=(
     [ecvrf]="prove verify p256_tai p256_sswu"
     [ed448]="full ladder"
     [k256]="field mul comb sign ecdsa combblind signblind ecdsablind"
-    [montint]="small portable asmcore field ffcontrol dyn"
+    [montint]="small portable asmcore field ffcontrol dyn safeprime"
     # ── added 2026-09-09, A1 R2's first four ────────────────────────────────
     [p256]="comb sign secpt ecdh"
     [rsa]="crt crtbl crtcache noncrt keygen oaepnf pemenc pemdec"
@@ -594,6 +594,9 @@ declare -A PATTERN=(
     [montint/field]='field[.]zig|montint[.]zig|limbs[.]zig|asm_core[.]zig'
     [montint/ffcontrol]='ff[.]zig'
     [montint/dyn]='dyn[.]zig|nt[.]zig|montint[.]zig|limbs[.]zig|asm_core[.]zig'
+    # `safeprime` (2026-12-08): the kept prime's path of `prime.generateSafe` on a
+    # tainted safe-prime pair (sieve pass + Miller-Rabin on both halves).
+    [montint/safeprime]='prime[.]zig|dyn[.]zig|nt[.]zig|montint[.]zig|limbs[.]zig|asm_core[.]zig'
     # ── added 2026-09-09 ───────────────────────────────────────────────────
     [p256/comb]='group[.]zig|field[.]zig|fast_core[.]zig|point_asm[.]zig'
     # `sign` names std's ecdsa/common/scalar for the same reason chachapoly's
@@ -1149,6 +1152,7 @@ declare -A LABEL=(
     [montint/field]='montint Field(r) (Fr backend)'
     [montint/ffcontrol]='montint ffcontrol (std.crypto.ff, positive control)'
     [montint/dyn]='montint DynModint (secret modulus)'
+    [montint/safeprime]='montint generateSafe kept path (sieve + MR, safe prime)'
     # ── rounds 5-7, 2026-09-09 ─────────────────────────────────────────────
     [spake2plus/w0w1]='spake2plus computeW0W1+std wide-reduce'
     [spake2plus/computel]='spake2plus computeL (w1*P)+p256 comb'
