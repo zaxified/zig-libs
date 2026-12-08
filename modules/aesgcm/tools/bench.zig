@@ -23,7 +23,8 @@
 //! are ours/theirs by user-mode cycles when both sides count them (they do not
 //! move with the clock), else by wall time. Before timing anything OpenSSL's
 //! AES-256-GCM ciphertext and tag of the 16 KiB message must equal ours byte
-//! for byte. Arguments filter workloads by substring (no card line then).
+//! for byte. `--vs=go` swaps the foreign side for `tools/go_bench` (Go's
+//! `crypto/cipher` AES-GCM, standard library only). Arguments filter workloads by substring (no card line then).
 
 const std = @import("std");
 const bench = @import("benchkit");
@@ -93,6 +94,30 @@ fn buildAwslc(init: std.process.Init, abs: []const u8) ![]const u8 {
     return try arena.print("{s}/release/rust_bench", .{target});
 }
 
+/// `--vs=go`: build `tools/go_bench` (Go's standard library only: crypto/cipher AES-GCM, no module downloads) with the system `go`. Returns the program's path.
+fn buildGo(init: std.process.Init, abs: []const u8) ![]const u8 {
+    const arena = init.arena.allocator();
+    var env = try init.environ_map.clone(arena);
+    try env.put("GOFLAGS", "-mod=mod -buildvcs=false");
+    try env.put("GOTOOLCHAIN", "local");
+    try env.put("GOPROXY", "off");
+    const out = try arena.print("{s}/go_bench", .{abs});
+    std.debug.print("{s}: building the Go side ...\n", .{bench_name});
+    const res = std.process.run(arena, init.io, .{
+        .argv = &.{ "go", "build", "-o", out, "." },
+        .cwd = .{ .path = "modules/aesgcm/tools/go_bench" },
+        .environ_map = &env,
+    }) catch |e| {
+        std.debug.print("{s}: could not run go ({t}) -- --vs=go needs it\n", .{ bench_name, e });
+        return error.GoFailed;
+    };
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("{s}: go build failed:\n{s}\n", .{ bench_name, res.stderr });
+        return error.GoFailed;
+    }
+    return out;
+}
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -103,9 +128,10 @@ pub fn main(init: std.process.Init) !u8 {
     const abs = try cwd.realPathFileAlloc(io, work_dir, arena);
     const args = try init.minimal.args.toSlice(arena);
     var vs_awslc = false;
+    var vs_go = false;
     var filter_list: std.ArrayList([:0]const u8) = .empty;
     for (args[1..]) |a| {
-        if (std.mem.eql(u8, a, "--vs=awslc")) vs_awslc = true else try filter_list.append(arena, a);
+        if (std.mem.eql(u8, a, "--vs=awslc")) vs_awslc = true else if (std.mem.eql(u8, a, "--vs=go")) vs_go = true else try filter_list.append(arena, a);
     }
     const filters = filter_list.items;
     const rounds: usize = if (init.environ_map.get("BENCH_ROUNDS")) |r| try std.fmt.parseInt(usize, r, 10) else 3;
@@ -133,12 +159,12 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     const so = init.environ_map.get("LIBCRYPTO_SO") orelse default_so;
-    const exe = if (vs_awslc) try buildAwslc(init, abs) else try bench.buildForeign(arena, io, bench_name, &.{ "zig", "cc" }, abs, "modules/aesgcm/tools/c_bench/foreign_bench.c", &.{so});
-    const who = if (vs_awslc) "AWS-LC" else "OpenSSL";
+    const exe = if (vs_go) try buildGo(init, abs) else if (vs_awslc) try buildAwslc(init, abs) else try bench.buildForeign(arena, io, bench_name, &.{ "zig", "cc" }, abs, "modules/aesgcm/tools/c_bench/foreign_bench.c", &.{so});
+    const who = if (vs_go) "Go" else if (vs_awslc) "AWS-LC" else "OpenSSL";
 
     // Interop before timing.
     try bench.foreignOnce(arena, io, bench_name, exe, abs, "interop");
-    const theirs = try dir.readFileAlloc(io, if (vs_awslc) "awslc_ct.bin" else "ossl_ct.bin", arena, .limited(1 << 20));
+    const theirs = try dir.readFileAlloc(io, if (vs_go) "go_ct.bin" else if (vs_awslc) "awslc_ct.bin" else "ossl_ct.bin", arena, .limited(1 << 20));
     const i16k = sizeIndex(16384);
     if (theirs.len != 16384 + 16 or !std.mem.eql(u8, theirs[0..16384], ctx.cts[1][i16k]) or !std.mem.eql(u8, theirs[16384..], &ctx.tags[1][i16k])) {
         std.debug.print("bench-aesgcm: FAILED -- {s}'s AES-256-GCM output differs from ours\n", .{who});
@@ -156,7 +182,9 @@ pub fn main(init: std.process.Init) !u8 {
     const w = &stdout.interface;
     const s = try bench.drive(io, arena, .{ .name = bench_name, .exes = &.{exe}, .abs = abs, .filters = filters, .rounds = rounds }, &ctx, once, ws.items, w);
     try w.print("reference: {s}\nworst ours/{s} = {d:.3} (best {d:.3})\n", .{ std.mem.trimEnd(u8, s.banner, "\n"), who, s.worst_ref, s.best_ref });
-    if (filters.len == 0 and vs_awslc)
+    if (filters.len == 0 and vs_go)
+        try w.print("card: ours/Go worst row {d:.2}× (best {d:.2}×) (measured <today>)\n", .{ s.worst_ref, s.best_ref })
+    else if (filters.len == 0 and vs_awslc)
         try w.print("card: fastest {d:.2}× AWS-LC (worst row; best {d:.2}×) (measured <today>)\n", .{ s.worst_ref, s.best_ref })
     else if (filters.len == 0)
         try w.print("card: **Performance:** ref {d:.2}–{d:.2}× OpenSSL <version> EVP AES-GCM · fastest ? (measured <today>)\n", .{ s.best_ref, s.worst_ref });

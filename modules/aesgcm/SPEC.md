@@ -357,14 +357,13 @@ encrypt and decrypt of 64 B, 1420 B and 16 KiB with 13 bytes of AD, key set up o
 
 Reading: at 16 KiB both sides run the same class of stitched AES-NI/PCLMULQDQ kernel and meet at about
 1.0×; below that OpenSSL's per-call EVP overhead (nonce re-init, AD update, tag ctrl) dominates and this
-module's context path is faster. P1 on the ratio: against AWS-LC 5.5.0 (`bench-aesgcm -- --vs=awslc`, `tools/rust_bench`, aws-lc-sys 0.44.0 `EVP_aes_*_gcm`, same workloads, interop gate first; median of 7 interleaved runs, one core of the bench shield, 2026-12-05) ours/theirs is 0.41–0.46 at 64 B, 0.78–0.83 at 1420 B, 1.06 (AES-128 enc), 1.04 (AES-128 dec), 1.00 (AES-256 both) at 16 KiB; worst row 1.06, run-to-run spread under 4 % except the 64 B rows (6–14 %, 40 ns ops) and aes256_dec_1420 (16 %, one outlier run). Go's `crypto/cipher` is not measured. On Zig 0.17 the `load`/`store` between a 16-byte block and
+module's context path is faster. P1 on the ratio: against AWS-LC 5.5.0 (`bench-aesgcm -- --vs=awslc`, `tools/rust_bench`, aws-lc-sys 0.44.0 `EVP_aes_*_gcm`, same workloads, interop gate first; median of 7 interleaved runs, one core of the bench shield, 2026-12-05) ours/theirs is 0.41–0.46 at 64 B, 0.78–0.83 at 1420 B, 1.06 (AES-128 enc), 1.04 (AES-128 dec), 1.00 (AES-256 both) at 16 KiB; worst row 1.06, run-to-run spread under 4 % except the 64 B rows (6–14 %, 40 ns ops) and aes256_dec_1420 (16 %, one outlier run). **Go 1.26.8 `crypto/cipher` (`bench-aesgcm -- --vs=go`, `tools/go_bench`: `cipher.NewGCM` over `crypto/aes`, standard library only, keyed once, `Seal`/`Open` into a preallocated buffer, interop gate first; median of 7 runs, 3 rounds each, one shielded core, user-mode cycles, 2026-12-08):** ours/Go 0.41–0.53 at 64 B (aes128 enc 0.412 [0.412–0.416], dec 0.528 [0.522–0.565]; aes256 enc 0.448 [0.446–0.459], dec 0.535 [0.531–0.570]), 0.84–0.90 at 1420 B (0.893, 0.835 [0.763–0.838], 0.886, 0.899), 0.996 (AES-128 enc, [0.994–0.999]), 0.908, 0.955, 0.961 at 16 KiB; worst row 0.996, spread under 6 % except aes128_dec_1420 (one run 0.763). Go is behind us on every row, and level with us only at AES-128 encrypt 16 KiB; AWS-LC (above) remains the fastest candidate, so the `fastest` figure is unchanged. On Zig 0.17 the `load`/`store` between a 16-byte block and
 the vector go through `@Vector(16, u8)` and a vector-to-vector `@bitCast`, because LLVM lowers a
 byte-array to wider-lane vector `@bitCast` byte by byte.
 
 ## Backlog / deferred
 
-- **Go `crypto/cipher` AES-GCM is not measured** (AWS-LC, measured 2026-12-05, is at most 1.06× ahead of us; Go's is the other candidate for the
-  fastest in the field). `tools/bench.zig` takes AWS-LC as a mode (`--vs=awslc`), the way hpke does.
+- *(done 2026-12-08, moved to Performance)* Go `crypto/cipher` AES-GCM: measured, see Performance; AWS-LC stays the fastest candidate.
 
 ## Roadmap
 
