@@ -193,9 +193,10 @@ phase names below (P1 … P5, A5) are those of the campaign that built the port;
     0.1's `sieve_generate_safe_primes`). `Primes.generate(random, out)` draws four 1536-bit
     safe primes p, q, p̂, q̂ (p ≠ q, p̂ ≠ q̂) — minutes of CPU, so callers pregenerate them
     as the crate's users do. Each candidate has the crate's shape: x of 1535 bits with its
-    top bit set, odd, p = 2x + 1 (so p is a 1536-bit prime ≡ 3 mod 4); x and p are sieved
-    with `montint.prime.sieveRejectsCt` (odd primes < 1024, constant time over the
-    candidate — the crate's sieve branches per small prime) and then tested with 64
+    top bit set, odd, p = 2x + 1 (so p is a 1536-bit prime ≡ 3 mod 4), drawn by
+    `montint.prime.generateSafe` (since 2026-12-08; before, a private loop here with the same
+    draws); x and p are sieved in one pass, `montint.prime.sieveRejectsSafeCt` (odd primes
+    < 1024, constant time over the candidate — the crate's sieve branches per small prime) and then tested with 64
     Miller-Rabin rounds each (`DynModint.isProbablePrime`) where the crate runs BPSW: the
     accepted values have the same distribution up to the ≤ 4^−64 error, the search is not
     byte-reproducible against the crate (different RNG use, different test), and a
@@ -694,7 +695,7 @@ by value. Burns: `share_refresh` and `reshare` 64 KiB (scalar and point work), t
 
 ## Backlog / deferred
 
-- **Grade evidence (P-E of the cggmp24 campaign):** whole-module mutation (the old cards are void), dead-stack probe rows for the protocol parties, `refresh.shares.Party.init` / `round3` / `finish` and the composed drivers' secret entry points, ctgrind rows (the `reshare` target re-measured; targets for the provers and `refresh.shares`), fuzz harnesses over the composed drivers' and `refresh.shares`'s received slices (the Feldman receiver and the 21 codec decoders have them), and a review of the merged module.
+- **Grade evidence (P-E of the cggmp24 campaign; the whole-module mutation run is done, 2026-12-08, see the card):** dead-stack probe rows for the protocol parties, `refresh.shares.Party.init` / `round3` / `finish` and the composed drivers' secret entry points, ctgrind rows (the `reshare` target re-measured; targets for the provers and `refresh.shares`), fuzz harnesses over the composed drivers' and `refresh.shares`'s received slices (the Feldman receiver and the 21 codec decoders have them), and a review of the merged module.
 - **n-out-of-n variants** (keygen, refresh; see "What is deliberately not done"): only with a consumer, as a second key type.
 - **hd: path commitment (hardening beyond the crate).** A signer on another derivation path is blamed only when it is signer 0; otherwise the run fails with `InvalidPsi` against the honest signer 0 or `MismatchedDelta` with no blame (the crate behaves the same). Hashing the path into the sid or the echo would name the deviating signer, at the cost of byte-exactness with the crate's transcripts.
 - **shapes: what CI does not run** (A5). The committed fixture holds one of the four (6, 4) signer views and no aux-info proofs for n ≠ 3 (budget ≤ 400 KB); the Zig-only (5, 3) and (6, 4) runs (aux info with 5 and 6 parties) are opt-in for CI time. All of it runs with `CGGMP24_SHAPES_FULL` / `CGGMP24_ZIG_TRANSCRIPT` (`tools/cggmp24/README.md` § A5); a scheduled lane could set them once the fixture is regenerated there (≈ 15 min of oracle time).
