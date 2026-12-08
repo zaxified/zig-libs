@@ -40,7 +40,7 @@ pub const meta = .{
     .model_after = "XEP-0384 0.9.1 (OMEMO Encryption, urn:xmpp:omemo:2); python-twomemo 2.1.0 / python-omemo 2.1.0 (MIT) as the behavioural reference and oracle; Signal X3DH and Double Ratchet specifications",
     // x3dh: the key agreement (omemo_profile); doubleratchet: the ratchet engine (omemo_suite);
     // aescbc: the payload layer's AES-256-CBC (the engine pulls it too); entropy: the fail-closed draws.
-    .deps = .{ "x3dh", "doubleratchet", "aescbc", "entropy" },
+    .deps = .{ "x3dh", "doubleratchet", "aescbc", "ct25519", "entropy" },
 };
 
 pub const device = @import("device.zig");
@@ -68,6 +68,6 @@ test {
     _ = @import("stackprobe_test.zig");
 }
 
-test "meta.deps is exactly {x3dh, doubleratchet, aescbc, entropy}" {
-    try std.testing.expectEqual(@as(usize, 4), meta.deps.len);
+test "meta.deps is exactly {x3dh, doubleratchet, aescbc, ct25519, entropy}" {
+    try std.testing.expectEqual(@as(usize, 5), meta.deps.len);
 }
