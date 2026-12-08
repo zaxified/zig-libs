@@ -7,8 +7,9 @@ owns the connection; the module only reads and writes through a `*std.Io.Reader`
 
 - **Model after:** RFC 4511, RFC 4515, X.690. **Platform:** any. **Role:** client.
   **Concurrency:** reentrant (one `Client` per connection, one request at a time).
-  **Deps:** none (std only).
-- **Not included:** TLS/StartTLS, SASL, controls, paging, following referrals (their URLs are reported), write operations.
+  **Deps:** `asn1ber`, `sasl`.
+- **Also here:** controls and paged search, Add/Modify/Delete/ModifyDN/Compare, Extended (Password Modify, WhoAmI), SASL binds (`bindSasl`, `bindExternal`, `bindPlain`, `bindScram`), StartTLS as a transport hook (the TLS handshake is the caller's).
+- **Not included:** the TLS handshake itself, following referrals (their URLs are reported), Abandon/Cancel, transactions, DIGEST-MD5 and GSSAPI.
 
 ## Usage
 
