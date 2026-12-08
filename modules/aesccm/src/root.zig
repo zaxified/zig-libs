@@ -28,6 +28,8 @@ const hex = @import("testkit").hex.literal;
 const crypto = std.crypto;
 const mem = std.mem;
 const aes192 = @import("aes192");
+const aesct = @import("aesct");
+const burn = @import("burn.zig");
 
 pub const meta = .{
     .doc = "AES-CCM AEAD (NIST SP 800-38C / RFC 3610) with any nonce length 7..13 and tag 4..16 — the 12-byte-nonce TLS/DTLS 1.3 CCM and CCM_8 profile std lacks, plus COSE/OSCORE's 13-byte one",
@@ -37,7 +39,7 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "NIST SP 800-38C / RFC 3610 AES-CCM (OpenSSL / Python cryptography AESCCM)",
-    .deps = .{"aes192"}, // the AES-192 block cipher for Aes192Ccm (std ships none)
+    .deps = .{ "aes192", "aesct" }, // aes192: the AES-192 block cipher for Aes192Ccm (std ships none); aesct: the AES-128/256 key schedule, table-free on std's software AES backend
 };
 
 pub const Error = error{ BufferSizeMismatch, MessageTooLong };
@@ -74,9 +76,13 @@ pub fn Ccm(comptime Aes: type, comptime tag_len: usize, comptime nonce_len: usiz
 
         ctx: @TypeOf(Aes.initEnc(@as([Aes.key_bits / 8]u8, undefined))),
 
-        // secret-api-ok: std's AEAD shape (key by value, no burn), on purpose: the schedule lands in the returned/owned context, and stackprobe_test.zig finds no round key or plaintext on the dead stack for AES-128/192/256.
+        // secret-api-ok: std's AEAD shape (key by value; burned only on std's software AES backend, `burn.zig`), on purpose: the schedule lands in the returned/owned context, and stackprobe_test.zig finds no round key or plaintext on the dead stack for AES-128/192/256 on both backends.
         pub fn init(key: [key_length]u8) Self {
-            return .{ .ctx = Aes.initEnc(key) };
+            return burn.run(burn.ccm_burn, Self, initBody, .{&key});
+        }
+
+        fn initBody(key: *const [key_length]u8) Self {
+            return .{ .ctx = aesct.For(Aes).initEnc(key.*) };
         }
 
         /// Wipes the expanded key.
@@ -86,6 +92,10 @@ pub fn Ccm(comptime Aes: type, comptime tag_len: usize, comptime nonce_len: usiz
 
         /// Encrypts `m` into `c` (same length) and writes the tag.
         pub fn seal(self: *const Self, c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8) Error!void {
+            return burn.run(burn.ccm_burn, Error!void, sealBody, .{ self, c, tag, m, ad, npub });
+        }
+
+        fn sealBody(self: *const Self, c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8) Error!void {
             if (c.len != m.len) return error.BufferSizeMismatch;
             if (m.len > max_message_len) return error.MessageTooLong;
             var mac: [16]u8 = undefined;
@@ -101,6 +111,10 @@ pub fn Ccm(comptime Aes: type, comptime tag_len: usize, comptime nonce_len: usiz
         /// Decrypts `c` into `m` (same length) when `tag` verifies; on
         /// `error.AuthenticationFailed` `m` is zeroed.
         pub fn open(self: *const Self, m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8) OpenError!void {
+            return burn.run(burn.ccm_burn, OpenError!void, openBody, .{ self, m, c, tag, ad, npub });
+        }
+
+        fn openBody(self: *const Self, m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8) OpenError!void {
             if (c.len != m.len) return error.BufferSizeMismatch;
             if (c.len > max_message_len) return error.MessageTooLong;
             self.ctr(m, c, npub);
@@ -121,19 +135,27 @@ pub fn Ccm(comptime Aes: type, comptime tag_len: usize, comptime nonce_len: usiz
         }
 
         /// One-shot `init` + `seal` + `deinit`.
-        // secret-api-ok: std's AEAD shape (key by value, no burn), on purpose: the schedule lands in the returned/owned context, and stackprobe_test.zig finds no round key or plaintext on the dead stack for AES-128/192/256.
+        // secret-api-ok: std's AEAD shape (key by value; burned only on std's software AES backend, `burn.zig`), on purpose: the schedule lands in the returned/owned context, and stackprobe_test.zig finds no round key or plaintext on the dead stack for AES-128/192/256 on both backends.
         pub fn encrypt(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8, key: [key_length]u8) Error!void {
-            var s = init(key);
+            return burn.run(burn.ccm_burn, Error!void, encryptBody, .{ c, tag, m, ad, npub, key });
+        }
+
+        fn encryptBody(c: []u8, tag: *[tag_length]u8, m: []const u8, ad: []const u8, npub: [nonce_length]u8, key: [key_length]u8) Error!void {
+            var s = initBody(&key);
             defer s.deinit();
-            return s.seal(c, tag, m, ad, npub);
+            return s.sealBody(c, tag, m, ad, npub);
         }
 
         /// One-shot `init` + `open` + `deinit`.
-        // secret-api-ok: std's AEAD shape (key by value, no burn), on purpose: the schedule lands in the returned/owned context, and stackprobe_test.zig finds no round key or plaintext on the dead stack for AES-128/192/256.
+        // secret-api-ok: std's AEAD shape (key by value; burned only on std's software AES backend, `burn.zig`), on purpose: the schedule lands in the returned/owned context, and stackprobe_test.zig finds no round key or plaintext on the dead stack for AES-128/192/256 on both backends.
         pub fn decrypt(m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8, key: [key_length]u8) OpenError!void {
-            var s = init(key);
+            return burn.run(burn.ccm_burn, OpenError!void, decryptBody, .{ m, c, tag, ad, npub, key });
+        }
+
+        fn decryptBody(m: []u8, c: []const u8, tag: [tag_length]u8, ad: []const u8, npub: [nonce_length]u8, key: [key_length]u8) OpenError!void {
+            var s = initBody(&key);
             defer s.deinit();
-            return s.open(m, c, tag, ad, npub);
+            return s.openBody(m, c, tag, ad, npub);
         }
 
         /// RFC 3610 §2.3 A_i: flags = L - 1, the nonce, then the counter in
@@ -453,4 +475,17 @@ test "AD length encodings switch at 0xff00 (2 bytes) and use 0xfffe + 4 bytes ab
     var m: [3]u8 = undefined;
     try Aes128Ccm.decrypt(&m, &c, t2, ad, nonce, key);
     try testing.expectEqualStrings("xyz", &m);
+}
+
+test "key schedule via aesct: context equals std's and the SP 800-38C KAT holds (AES-256 context)" {
+    // The schedule is `aesct`'s (table-free on std's software backend); the constant-time
+    // claim is machine-checked by ctgrind (cpu=x86_64 rows), not here.
+    const k128 = hex("404142434445464748494a4b4c4d4e4f");
+    const k256 = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    const a = Aes128Ccm8.init(k128);
+    const sa = std.crypto.core.aes.Aes128.initEnc(k128);
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&sa), std.mem.asBytes(&a.ctx));
+    const b = Ccm(std.crypto.core.aes.Aes256, 8, 12).init(k256);
+    const sb = std.crypto.core.aes.Aes256.initEnc(k256);
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&sb), std.mem.asBytes(&b.ctx));
 }

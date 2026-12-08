@@ -89,7 +89,9 @@ output). Decryption has no such chain through the cipher, so `decrypt`, `Decrypt
 current x86-64) through `decryptWide` per step — the pipelining OpenSSL's `aesni_cbc_encrypt`
 does, and the reason Go's per-block decrypt is 4.7× slower (*Performance*). The keyed one-shot
 entry points (`encrypt`, `decrypt`, the CTS pair) run under a measured dead-stack burn (1 KiB,
-CTS 1.5 KiB); `initInto` under 512 B and `update` under 1 KiB (`src/burn.zig`, `stackprobe_test.zig`). Code
+CTS 1.5 KiB); `initInto` under 512 B and `update` under 1 KiB (`src/burn.zig`, `stackprobe_test.zig`); on
+std's software AES backend every burn is 24 KiB (packed keys and bitsliced batches: bodies measured to 20.8 KiB,
+ReleaseFast `-Dcpu=x86_64`, 2026-12-08). Code
 that encrypts many messages under one key keeps an `Encryptor`/`Decryptor` (key schedule once,
 `setIv` per message): that is what the bench's `enc_N`/`dec_N` rows time.
 
@@ -210,7 +212,7 @@ Run with `scripts/modtest aescbc`; the deterministic fuzz drivers run as `AESCBC
   unpadders), an in-place copy in either direction, the zero fill of a byte that is overwritten right after (X9.23
   and ISO 10126), and four boundary variants that only route a block through the tail buffer or the single-block loop
   (streaming `update`, the wide decrypt loop). Wipes and burns belong to the stack probe.
-- **Constant time:** ctgrind harness `src/ctgrind_harness.zig` over the five unpadders (one in-file context each, the accept/reject verdict the API returns anyway; 0 for `unpadZero`); rows in the card's Hardening line.
+- **Constant time:** the key schedule is `aesct`'s (table-free on std's software AES backend, std's own otherwise; AES-192 is `aes192`'s). ctgrind harness `src/ctgrind_harness.zig` over the five unpadders (one in-file context each, the accept/reject verdict the API returns anyway; 0 for `unpadZero`); rows in the card's Hardening line.
 - **Bench:** `zig build bench-aescbc` (`tools/bench.zig`, Go `crypto/cipher` and OpenSSL as foreign sides).
 
 - **Byte-exact vs. NIST SP800-38A**, both directions:

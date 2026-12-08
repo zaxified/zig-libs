@@ -318,8 +318,8 @@ pub const module_list = [_]Module{
     .{ .name = "xmldsig", .libs = &.{"web"}, .deps = &.{ "xml", "rsa", "p256", "p384", "p521", "wipealloc" }, .test_deps = &.{"testkit"} },
     .{ .name = "saml", .libs = &.{"web"}, .deps = &.{ "xmldsig", "xml", "xmlenc", "rsa", "p256", "x509", "datefmt" }, .heavy = true, .test_deps = &.{"testkit"} },
     .{ .name = "xmlenc", .libs = &.{"web"}, .deps = &.{ "xml", "rsa", "aescbc", "aeskw", "aes192", "aesgcm", "wipealloc", "jwe" }, .heavy = true, .test_deps = &.{"testkit"} },
-    .{ .name = "aescbc", .libs = &.{ "web", "crypto" }, .test_deps = &.{ "testkit", "aes192" } }, // aes192: the AES-192 KAT/fuzz cases (the API is generic over the cipher type)
-    .{ .name = "aeskw", .libs = &.{"web"}, .deps = &.{"aes192"}, .test_deps = &.{"testkit"} }, // aes192: the 24-byte KEK arm
+    .{ .name = "aescbc", .libs = &.{ "web", "crypto" }, .deps = &.{"aesct"}, .test_deps = &.{ "testkit", "aes192" } }, // aesct: the key schedule (table-free on std's software AES backend); aes192: the AES-192 KAT/fuzz cases (the API is generic over the cipher type)
+    .{ .name = "aeskw", .libs = &.{"web"}, .deps = &.{ "aes192", "aesct" }, .test_deps = &.{"testkit"} }, // aes192: the 24-byte KEK arm; aesct: the AES-128/256 key schedule (table-free on the software backend)
     .{ .name = "aes192", .libs = &.{"crypto"}, .deps = &.{"aesct"}, .test_deps = &.{"testkit"} }, // aesct: the bitsliced core and the constant-time SubWord / InvMixColumns of the schedule
     .{ .name = "aesct", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
     .{ .name = "des", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} }, // legacy DES / 3DES-EDE3 + CBC decrypt, for old OpenSSL encrypted keys
@@ -462,7 +462,7 @@ pub const module_list = [_]Module{
     .{ .name = "montint", .libs = &.{"crypto"}, .heavy = true, .test_deps = &.{"testkit"} },
     .{ .name = "chachapoly", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
     .{ .name = "aesgcm", .libs = &.{ "crypto", "net" }, .deps = &.{ "aes192", "aesct" }, .test_deps = &.{"testkit"} }, // aes192: Aes192Gcm's generic backend; aesct: the generic backend's AES-128/256 key schedule (constant time on std's software AES)
-    .{ .name = "aesccm", .libs = &.{"crypto"}, .deps = &.{"aes192"}, .test_deps = &.{"testkit"} },
+    .{ .name = "aesccm", .libs = &.{"crypto"}, .deps = &.{ "aes192", "aesct" }, .test_deps = &.{"testkit"} }, // aesct: the AES-128/256 key schedule (table-free on the software backend)
     .{ .name = "k256", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
     .{ .name = "p256", .libs = &.{ "crypto", "web" }, .test_deps = &.{"testkit"} },
     .{ .name = "ripemd160", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },

@@ -37,4 +37,13 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 /// `wrap` / `unwrap`: per-message path (one AES key schedule plus 6n block
 /// calls), so a tight burn. Sized generously until the coordinator measures
 /// the real depth in ReleaseFast (`stackprobe_test.zig`).
-pub const wrap_burn = 4 * 1024;
+pub const wrap_burn = if (soft) soft_burn else 4 * 1024;
+
+/// std's software AES backend (bitsliced rounds, packed keys in the context:
+/// 15 x 256 B for AES-256), the same test as `aesct.soft_backend`. There the
+/// contexts and std's bitsliced batches make every body ~20 KiB deep
+/// (measured 2026-12-08, ReleaseFast `-Dcpu=x86_64`, `stackprobe_test.zig`:
+/// dirtied to 20 895 B at most), so each burn below is 24 KiB on it. AES
+/// hardware keeps the tight sizes.
+const soft = @hasField(@import("std").crypto.core.aes.AesEncryptCtx(@import("std").crypto.core.aes.Aes128), "packed_keys");
+const soft_burn = 24 * 1024;

@@ -50,7 +50,11 @@ fn Suite(comptime C: type, comptime Aes: type, comptime name: []const u8) type {
             for (&m, 0..) |*b, i| b.* = h[i % 64] ^ @as(u8, @truncate(i / 64));
             const ctx = Aes.initEnc(key);
             rks = std.mem.toBytes(ctx);
-            const schedule = rks[16..]; // round keys 1..Nr
+            // Round keys 1..Nr; for AES-256 from round key 2: round key 1 IS
+            // the key's second half, and the key by value (std's AEAD shape)
+            // is the caller's copy — `encW`'s own `k.*` showed up as a needle
+            // 127 B deep once the software-backend burn moved the call shape.
+            const schedule = rks[if (C.key_length == 32) 32 else 16..];
             const no_burn: sp.Expect = .{ .burn = false };
 
             // `init` returns the context by value: its round keys land in the probe's

@@ -147,11 +147,12 @@ the README), each byte-exact in both directions.
 - **Fuzz:** testkit's deterministic driver, `AESKW_FUZZ` (`aeskw-unwrap`: round trip, flipped bit, other KEK,
   truncation, damage, all with a zeroed `out` on refusal) and `AESKW_PAD_FUZZ` (`aeskw-unwrap-pad`), in
   `src/fuzz_test.zig`, with reach checks in the ordinary test run.
-- **Constant time:** `src/ctgrind_harness.zig` through `scripts/checks/ctgrind.sh aeskw`: KEK and wrapped key
+- **Constant time:** the AES-128/256 key schedule is `aesct`'s (table-free on std's software AES backend, std's own `initEnc`/`initDec` otherwise); AES-192's is `aes192`'s. `src/ctgrind_harness.zig` through `scripts/checks/ctgrind.sh aeskw`: KEK and wrapped key
   tainted through `wrap`, `unwrap`, a tampered `unwrap` and the same three for `wrapPad`/`unwrapPad`, AES-128,
   AES-192 and AES-256; every integrity verdict is taken after the constant-time compare.
 - **Dead stack:** `src/stackprobe_test.zig` (ReleaseFast only): no KEK or key-data residue after the four
-  functions (`burn.run` around each body).
+  functions (`burn.run` around each body); 4 KiB burn on AES hardware, 24 KiB on std's software backend (bodies
+  measured to 20.9 KiB, ReleaseFast `-Dcpu=x86_64`, 2026-12-08). The KEK is expanded once per call (`KekCtx`, wiped).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it. Delta run 2026-11-21 over `wrapPad`/`unwrapPad`, the single-block (n = 1) branch of the shared unwrap recurrence and the AES-192 arms of `encBlock`/`decBlock`: 53 mutants (51 in one ReleaseSafe schemata build, 2 burn-site mutants in a ReleaseFast build), 52 killed, 1 equivalent (the wipe of `out` when the KEK width is refused inside `unwrapInto`: `out` then holds only a copy of the ciphertext). The first suite let 8 live (the `u32` length cap, each of the four AIV-prefix bytes compared alone, a padding mask keeping only bit 0, a padding accumulator that is overwritten instead of OR-ed); tests for them are `unwrapPad §4.2 checks one by one` and `wrapPad length cap`.
 - **Speed:** not measured; see the card's Performance line.
 
