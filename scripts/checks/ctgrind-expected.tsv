@@ -2582,9 +2582,9 @@ olm	ReleaseFast	codec	1	9	5ba2ee6dedb9b85d	74c3f229b0650187
 # stored signed-prekey signature (wNAF digits, table loads, small-order test, verdict) 30, plus std
 # curve25519.zig:119 (fromEdwards25519 of the public key just derived, x3dh.zig:672) 1: public keys and signatures,
 # tainted only because the harness derives them from the tainted seed.
-omemo	ReleaseFast	session	1	41	5516c0c66e3f0ad6	d43a69b6d8879432
-omemo	ReleaseFast	device	1	11	5516c0c66e3f0ad6	c1951299a7d78e2d
-omemo	ReleaseFast	codec	1	43	5516c0c66e3f0ad6	dd265277c8522b86
+omemo	ReleaseFast	session	1	41	a3ddda402a1593c0	d43a69b6d8879432
+omemo	ReleaseFast	device	1	11	a3ddda402a1593c0	c1951299a7d78e2d
+omemo	ReleaseFast	codec	1	43	a3ddda402a1593c0	dd265277c8522b86
 # olm, omemo — portable lane (CTGRIND_CPU=x86_64, 2026-12-06). Attributed context by context against the native
 # --stacks run of the same rows (legend above); nothing is a branch of these modules' own on a key:
 #   A1  std soft AES (no AES-NI): `Use of uninitialised value` loads at a tainted index in std's soft.zig, reached
@@ -2608,6 +2608,6 @@ omemo	ReleaseFast	codec	1	43	5516c0c66e3f0ad6	dd265277c8522b86
 olm	ReleaseFast	session	1	138	5ba2ee6dedb9b85d	8e0496527822e539	cpu=x86_64 trap=104
 olm	ReleaseFast	account	1	2	5ba2ee6dedb9b85d	1bcae6c72a3d33b1	cpu=x86_64
 olm	ReleaseFast	codec	1	61	5ba2ee6dedb9b85d	74c3f229b0650187	cpu=x86_64
-omemo	ReleaseFast	session	1	163	5516c0c66e3f0ad6	d43a69b6d8879432	cpu=x86_64 trap=227
-omemo	ReleaseFast	device	1	14	5516c0c66e3f0ad6	c1951299a7d78e2d	cpu=x86_64
-omemo	ReleaseFast	codec	1	97	5516c0c66e3f0ad6	dd265277c8522b86	cpu=x86_64
+omemo	ReleaseFast	session	1	163	a3ddda402a1593c0	d43a69b6d8879432	cpu=x86_64 trap=227
+omemo	ReleaseFast	device	1	14	a3ddda402a1593c0	c1951299a7d78e2d	cpu=x86_64
+omemo	ReleaseFast	codec	1	97	a3ddda402a1593c0	dd265277c8522b86	cpu=x86_64
