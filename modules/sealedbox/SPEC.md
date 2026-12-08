@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-10-07 (200,000 runs clean per harness, SEALEDBOX_FUZZ) · ct 2026-10-07 (ctgrind) · panic 2026-10-30 (sweep + blind review: sealedLen saturates; delta audit 2/2)
 
-**Performance:** ref 0.49–0.72× libsodium 1.0.18 crypto_box_seal · fastest 0.49–0.72× libsodium (the fastest of libsodium and Go `x/crypto` `nacl/box` measured: Go is 3.3–4.5× slower than ours; RustCrypto `crypto_box` not measured) (measured 2026-12-08, median of 7 runs per workload, shielded core)
+**Performance:** ref 0.49–0.72× libsodium 1.0.18 crypto_box_seal · fastest 0.49–0.72× libsodium (the fastest of libsodium, Go `x/crypto` `nacl/box` and RustCrypto `crypto_box` 0.9.1 measured: Go is 3.3–4.5× and Rust 2.4–3.7× slower than ours) (measured 2026-12-08, median of 7 runs per workload, shielded core)
 
 **Known defects:** none recorded
 
@@ -217,7 +217,16 @@ Every row is below 1x, so the 2026-10 figures (up to 1.04x) are obsolete: they p
 that was on the backlog was therefore not needed and not built; `open` still reads the ciphertext twice
 (tag first, then keystream, which is what keeps the tag check before any plaintext is released).
 
-**Field comparison (2026-12-08).** `bench-sealedbox -- --vs=go` runs the same four workloads against Go 1.26.8's `golang.org/x/crypto` v0.59.0 `nacl/box` `SealAnonymous`/`OpenAnonymous` (`tools/go_bench`; same construction and wire format; a box Go sealed must open here first; built offline from the module cache, no build scripts). Median [min-max] of 7 runs, one shielded core, wall time, ours/Go: `seal_64` 0.22 [0.21-0.24] (34.4 vs 156.6 µs), `seal_64k` 0.30 [0.28-0.31] (69.4 vs 233.6 µs), `open_64` 0.23 [0.22-0.23] (23.6 vs 104.6 µs), `open_64k` 0.32 [0.31-0.32] (57.8 vs 181.7 µs). Re-measured libsodium the same day (7 runs): `seal_64` 0.49 [0.49-0.51], `seal_64k` 0.61 [0.58-0.62], `open_64` 0.64 [0.61-0.66], `open_64k` 0.72 [0.68-0.77]. So libsodium is the fastest of the two measured implementations (Go is 2.2× slower than libsodium on `seal_64`) and the card's `fastest` is the libsodium figure. Command: `taskset -c 3 zig-out/bench/bench-sealedbox [--vs=go]` inside the bench shield (`zig build install-bench-sealedbox -Doptimize=ReleaseFast`).
+**Field comparison (2026-12-08).** `bench-sealedbox -- --vs=go` runs the same four workloads against Go 1.26.8's `golang.org/x/crypto` v0.59.0 `nacl/box` `SealAnonymous`/`OpenAnonymous` (`tools/go_bench`; same construction and wire format; a box Go sealed must open here first; built offline from the module cache, no build scripts). Median [min-max] of 7 runs, one shielded core, wall time, ours/Go: `seal_64` 0.22 [0.21-0.24] (34.4 vs 156.6 µs), `seal_64k` 0.30 [0.28-0.31] (69.4 vs 233.6 µs), `open_64` 0.23 [0.22-0.23] (23.6 vs 104.6 µs), `open_64k` 0.32 [0.31-0.32] (57.8 vs 181.7 µs). Re-measured libsodium the same day (7 runs): `seal_64` 0.49 [0.49-0.51], `seal_64k` 0.61 [0.58-0.62], `open_64` 0.64 [0.61-0.66], `open_64k` 0.72 [0.68-0.77]. So libsodium is the fastest of the two measured implementations (Go is 2.2× slower than libsodium on `seal_64`) and the card's `fastest` is the libsodium figure. Command: `taskset -c 3 zig-out/bench/bench-sealedbox [--vs=go|--vs=rust]` inside the bench shield (`zig build install-bench-sealedbox -Doptimize=ReleaseFast`).
+
+**Rust side (2026-12-08).** `bench-sealedbox -- --vs=rust` runs the same workloads against RustCrypto
+`crypto_box` 0.9.1 (`seal` feature: `PublicKey::seal` / `SecretKey::unseal`; pure Rust, salsa20 + curve25519-dalek
+4.1.3 + blake2; `tools/rust_bench`, release profile with fat LTO, built `--offline` from the fetched registry cache
+after a review of its 5 build scripts and 1 proc-macro: compiler-version probes and cfg output only). A box Rust
+sealed must open here first. Its API returns a fresh `Vec` per call, so one allocation sits in its timed region (the
+Go and C sides reuse a buffer). Median [min-max] of 7 runs, one shielded core, ours/Rust: `seal_64` 0.41
+[0.39-0.42] (35.0 vs 84.4 µs), `seal_64k` 0.32 [0.31-0.32] (69.9 vs 218.7 µs), `open_64` 0.28 [0.28-0.29] (23.6 vs
+82.1 µs), `open_64k` 0.27 [0.26-0.27] (57.7 vs 216.8 µs). libsodium stays the fastest measured implementation.
 
 ## Backlog / deferred
 

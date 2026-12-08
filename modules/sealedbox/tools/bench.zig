@@ -13,6 +13,9 @@
 //! `-- --vs=go` swaps the foreign side for `tools/go_bench` (Go's
 //! `golang.org/x/crypto/nacl/box` `SealAnonymous`/`OpenAnonymous`, built offline
 //! from the module cache) and writes the interop box to `go_sealed64.bin`.
+//! `-- --vs=rust` swaps it for `tools/rust_bench` (RustCrypto `crypto_box`
+//! 0.9.1 `seal`/`unseal`, `cargo build --release --offline` from the reviewed,
+//! fetched registry cache) and its interop box `rust_sealed64.bin`.
 //!
 //! Workloads: seal and open of a 64-byte and a 64 KiB message under one key
 //! pair, both written into `.zig-cache/bench-sealedbox/` from fixed seeds.
@@ -84,17 +87,39 @@ pub fn main(init: std.process.Init) !u8 {
     try dir.writeFile(io, .{ .sub_path = "msg64k.bin", .data = m64k });
 
     const args = try init.minimal.args.toSlice(arena);
-    var vs_go = false;
+    const Side = enum { sodium, go, rust };
+    var side: Side = .sodium;
     for (args[1..]) |a| {
-        if (std.mem.eql(u8, a, "--vs=go")) vs_go = true else {
-            std.debug.print("bench-sealedbox: unknown argument {s} (only --vs=go)\n", .{a});
+        if (std.mem.eql(u8, a, "--vs=go")) side = .go else if (std.mem.eql(u8, a, "--vs=rust")) side = .rust else {
+            std.debug.print("bench-sealedbox: unknown argument {s} (only --vs=go, --vs=rust)\n", .{a});
             return 2;
         }
     }
-    const who = if (vs_go) "Go" else "sodium";
+    const vs_go = side == .go;
+    const who = switch (side) {
+        .sodium => "sodium",
+        .go => "Go",
+        .rust => "Rust",
+    };
     const so = init.environ_map.get("SODIUM_SO") orelse default_so;
-    const exe = try arena.print("{s}/{s}", .{ abs, if (vs_go) "go_bench" else "sodium_bench" });
-    if (vs_go) {
+    const exe = switch (side) {
+        .rust => "modules/sealedbox/tools/rust_bench/target/release/rust_bench",
+        else => try arena.print("{s}/{s}", .{ abs, if (vs_go) "go_bench" else "sodium_bench" }),
+    };
+    if (side == .rust) {
+        // `tools/rust_bench`: RustCrypto crypto_box, offline from the registry
+        // cache (`cargo fetch` first on a fresh host; review its build scripts
+        // before the first build — see tools/README.md).
+        std.debug.print("bench-sealedbox: building the Rust side ...\n", .{});
+        const cb = try std.process.run(arena, io, .{
+            .argv = &.{ "cargo", "build", "--release", "--offline", "--quiet" },
+            .cwd = .{ .path = "modules/sealedbox/tools/rust_bench" },
+        });
+        if (cb.term != .exited or cb.term.exited != 0) {
+            std.debug.print("bench-sealedbox: cargo build failed:\n{s}\n", .{cb.stderr});
+            return 1;
+        }
+    } else if (vs_go) {
         // `tools/go_bench`: golang.org/x/crypto nacl/box, built offline from the
         // module cache (`go mod download` first on a fresh host).
         var env = try init.environ_map.clone(arena);
@@ -121,7 +146,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     const res = try std.process.run(arena, io, .{ .argv = &.{ exe, abs } });
     if (res.term != .exited or res.term.exited != 0) {
-        std.debug.print("bench-sealedbox: libsodium side failed:\n{s}\n", .{res.stderr});
+        std.debug.print("bench-sealedbox: {s} side failed:\n{s}\n", .{ who, res.stderr });
         return 1;
     }
     var rows: std.StringHashMapUnmanaged(Row) = .empty;
@@ -135,7 +160,11 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     // Interop before timing.
-    const theirs = try dir.readFileAlloc(io, if (vs_go) "go_sealed64.bin" else "sodium_sealed64.bin", arena, .limited(4096));
+    const theirs = try dir.readFileAlloc(io, switch (side) {
+        .sodium => "sodium_sealed64.bin",
+        .go => "go_sealed64.bin",
+        .rust => "rust_sealed64.bin",
+    }, arena, .limited(4096));
     var opened: [64]u8 = undefined;
     sealedbox.open(&opened, theirs, &kp) catch {
         std.debug.print("bench-sealedbox: FAILED -- a box {s} sealed does not open here\n", .{who});
@@ -164,7 +193,15 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &stdout.interface;
     try w.print("reference: {s}", .{res.stderr});
-    try w.print("{s:<9} {s:>12} {s:>14} {s:>12}  bytes\n", .{ "workload", "ours ns/op", if (vs_go) "go ns/op" else "sodium ns/op", if (vs_go) "ours/go" else "ours/sodium" });
+    try w.print("{s:<9} {s:>12} {s:>14} {s:>12}  bytes\n", .{ "workload", "ours ns/op", switch (side) {
+        .sodium => "sodium ns/op",
+        .go => "go ns/op",
+        .rust => "rust ns/op",
+    }, switch (side) {
+        .sodium => "ours/sodium",
+        .go => "ours/go",
+        .rust => "ours/rust",
+    } });
     var worst: f64 = 0;
     var best: f64 = std.math.inf(f64);
     var mismatch = false;
@@ -181,7 +218,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (mismatch) return 1;
     try w.print("\nworst ours/{s} = {d:.2} (best {d:.2})\n", .{ who, worst, best });
-    if (vs_go) try w.print("card: fastest candidate Go nacl/box: ours/Go {d:.2}–{d:.2}× (measured <today>)\n", .{ best, worst }) else try w.print("card: **Performance:** ref {d:.2}–{d:.2}× libsodium <version> crypto_box_seal · fastest ? (measured <today>)\n", .{ best, worst });
+    if (side == .rust) try w.print("card: fastest candidate RustCrypto crypto_box 0.9.1: ours/Rust {d:.2}–{d:.2}× (measured <today>)\n", .{ best, worst }) else if (vs_go) try w.print("card: fastest candidate Go nacl/box: ours/Go {d:.2}–{d:.2}× (measured <today>)\n", .{ best, worst }) else try w.print("card: **Performance:** ref {d:.2}–{d:.2}× libsodium <version> crypto_box_seal · fastest ? (measured <today>)\n", .{ best, worst });
     try w.flush();
     return 0;
 }

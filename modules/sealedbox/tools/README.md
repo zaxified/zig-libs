@@ -44,3 +44,22 @@ correctly diverges — the comparison has teeth.
 **Licence, checked at the source:** PyNaCl 1.5.0 is Apache License 2.0
 (`License: Apache License 2.0` in its installed dist-info `METADATA`). Not
 copyleft; fetched/installed only, never vendored into this tree.
+
+## Rust side of the benchmark (`rust_bench/`)
+
+`rust_bench` times RustCrypto nacl-compat `crypto_box` 0.9.1 (`seal` feature,
+`PublicKey::seal` / `SecretKey::unseal`, the libsodium `crypto_box_seal`
+construction) on the same key pair and messages as the C and Go sides, and prints
+the same `name<TAB>ns/op<TAB>length` lines (banner on stderr). It also seals one
+64-byte message to `rust_sealed64.bin` for the Zig side to open. Pure Rust, no
+C dependency; the versions are pinned with `=` and `Cargo.lock` is committed.
+Debug builds are refused (`compile_error!`): build with `--release`.
+
+```bash
+# the lock file is already resolved; sources come from the offline registry cache
+cd modules/sealedbox/tools/rust_bench
+cargo fetch                                  # downloads only, runs nothing
+# review build.rs / proc-macro crates before the first build (foreign-code rule), then:
+cargo build --release --offline
+./target/release/rust_bench <work dir>       # <work dir> holds pk.bin sk.bin msg64.bin msg64k.bin
+```
