@@ -182,7 +182,9 @@ Surveyed 2026-11-25 per `SURVEY-PLAYBOOK.md` (replaces the 2026-09-30 survey); s
   a live session to admit a new one would turn a flood into a cross-client denial, which is worse
   than the outage an abandoned flood causes and then heals. The idle test is separate from the order: sessions
   sit on a touch-ordered list, so the candidate is the list head (O(1), no scan of the table).
-  A session minted for an `initialize` that fails (JSON path) is released at once and announces no id.
+  A session minted for an `initialize` that fails is released at once: on the JSON path it announces no id;
+  on the SSE path (headers committed before the answer) the announced id is unknown from then on (404, the
+  client re-initializes; since 2026-12-08).
 - **Hostile bodies.** The body is capped (`max_body`, default 4 MiB, exactly that many bytes
   accepted, one more is **413**). The pre-parse scanners (`isInitialize`, `correlatableResponse`)
   run on unauthenticated bytes and are fuzzed: a member with no value (`{"a":}`) is "not a body",
@@ -363,8 +365,6 @@ tools that reach the transport or wait for a cancellation).
 ## Backlog / deferred
 
 From the 2026-11-25 no-panic sweep (bounded today, cheaper with these):
-- A session minted for an `initialize` that fails on the **SSE** POST path (headers are committed before
-  the answer is known) still stays until idle eviction; the JSON path releases it.
 - A `create` that evicts and then fails with OOM loses the evicted tag, so `forgetPeer` is never
   called for it (OOM only).
 - The `Value` parse of a body costs about 16–32× `max_body` (`classify` and `mcp` alike): a consumer

@@ -1269,6 +1269,7 @@ fn handlePost(t: *const Transport, ctx: *router.Ctx) anyerror!void {
     var sid: ?[]const u8 = null;
     var peer: u64 = 0;
     var minted = false; // `sid` was created for this `initialize` (JSON path)
+    var minted_stream = false; // the same on the SSE path (the id is already announced)
     if (t.sessions) |sessions| {
         if (isInitialize(t.gpa, body)) {
             const created = sessions.create() catch |err| switch (err) {
@@ -1295,6 +1296,7 @@ fn handlePost(t: *const Transport, ctx: *router.Ctx) anyerror!void {
             const streaming = t.stream == .auto and acceptsSse(ctx.req);
             if (streaming) try ctx.res.setHeader("Mcp-Session-Id", created.id);
             minted = !streaming;
+            minted_stream = streaming;
             sid = created.id;
             // The tag comes back from `create` itself: there is no second
             // lookup that could fail, so no failure to answer inconsistently
@@ -1318,7 +1320,7 @@ fn handlePost(t: *const Transport, ctx: *router.Ctx) anyerror!void {
         return;
     }
 
-    if (t.stream == .auto and acceptsSse(ctx.req)) return streamResponse(t, ctx, body, peer);
+    if (t.stream == .auto and acceptsSse(ctx.req)) return streamResponse(t, ctx, body, peer, if (minted_stream) sid else null);
     return jsonResponse(t, ctx, body, sid, peer, minted);
 }
 
@@ -1398,16 +1400,27 @@ fn jsonResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8, sid: ?[
 /// JSON-RPC line the server writes (progress notifications, then the response)
 /// as an SSE `data:` event, flushed live. If the message was a notification
 /// (the server wrote nothing), no stream is started and we answer 202.
-fn streamResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8, peer: u64) anyerror!void {
+///
+/// `minted`: the session id created for this very `initialize` (already sent
+/// in the stream's headers). When the handshake fails (an error response, no
+/// response, or OOM) the session is released at once, as `jsonResponse` does:
+/// the client's next request with that id is a 404 and it re-initializes,
+/// instead of the dead session holding a `max_sessions` slot until idle
+/// eviction.
+fn streamResponse(t: *const Transport, ctx: *router.Ctx, body: []const u8, peer: u64, minted: ?[]const u8) anyerror!void {
     var buf: [4096]u8 = undefined;
     var adapter = SseAdapter.init(t.gpa, ctx.res, &buf);
     defer adapter.deinit();
+    adapter.track_ok_response = minted != null;
 
     t.lock.acquire();
     const rc = t.server.handleMessageAs(body, &adapter.writer, peer, ctx.getTyped(mcp.AuthInfo));
     t.lock.release();
     adapter.writer.flush() catch {}; // drain any bytes still buffered
     adapter.finish(); // emit a trailing partial line (defensive; mcp ends with \n)
+    if (minted) |sid| {
+        if (std.meta.isError(rc) or !adapter.saw_ok_response) releaseMinted(t, sid);
+    }
     rc catch |err| return err;
 
     if (!adapter.started) ctx.res.setStatus(202); // notification: no stream, no body
@@ -1701,6 +1714,11 @@ const SseAdapter = struct {
     /// `subscriptions/listen` still open has written none.
     track_response: bool = false,
     saw_response: bool = false,
+    /// Note whether a JSON-RPC response WITHOUT an `error` member went out
+    /// (`saw_ok_response`): a minted `initialize` on the SSE path keeps its
+    /// session only then (`streamResponse`).
+    track_ok_response: bool = false,
+    saw_ok_response: bool = false,
 
     fn init(gpa: std.mem.Allocator, rw: *http.Server.ResponseWriter, buffer: []u8) SseAdapter {
         return .{
@@ -1760,6 +1778,7 @@ const SseAdapter = struct {
         }
         if (!self.started) try self.startStream();
         if (self.track_response and isResponse(self.gpa, trimmed)) self.saw_response = true;
+        if (self.track_ok_response and isResponse(self.gpa, trimmed) and !responseIsError(self.gpa, trimmed)) self.saw_ok_response = true;
         self.es.send(.{ .data = trimmed }) catch return error.WriteFailed;
     }
 
@@ -3383,6 +3402,42 @@ test "a failed initialize releases its session and announces no id (JSON path)" 
 
     // A good one still gets its session.
     const good = runWire(&r, postWithSession(&rbuf, "", init_body), &out);
+    try testing.expect(headerValue(good, "Mcp-Session-Id") != null);
+    try testing.expectEqual(@as(usize, 1), sessions.map.count());
+}
+
+test "a failed initialize on the SSE path releases its session; the announced id is then unknown (404)" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var sessions = Sessions.init(gpa);
+    defer sessions.deinit();
+    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+
+    var rbuf: [1024]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    // `initialize` with a non-conforming id over SSE: the stream commits its
+    // headers (with the id) before the JSON-RPC error is known.
+    const bad = runWire(&r, postAccept("application/json, text/event-stream", "{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"initialize\"}"), &out);
+    try testing.expect(std.mem.find(u8, bad, "\"error\"") != null);
+    const sid_h = headerValue(bad, "Mcp-Session-Id").?;
+    var sidbuf: [64]u8 = undefined;
+    @memcpy(sidbuf[0..sid_h.len], sid_h);
+    const sid = sidbuf[0..sid_h.len];
+    try testing.expectEqual(@as(usize, 0), sessions.map.count());
+    try testing.expectEqual(@as(usize, 0), sessions.by_tag.count());
+    try testing.expect(!sessions.exists(sid));
+    var out2: [4096]u8 = undefined;
+    const later = runWire(&r, getWithSession(&rbuf, sid, null), &out2);
+    try testing.expect(std.mem.startsWith(u8, later, "HTTP/1.1 404"));
+
+    // A good one over SSE keeps its session.
+    var out3: [4096]u8 = undefined;
+    const good = runWire(&r, postAccept("application/json, text/event-stream", init_body), &out3);
+    try testing.expect(std.mem.find(u8, good, "\"result\"") != null);
     try testing.expect(headerValue(good, "Mcp-Session-Id") != null);
     try testing.expectEqual(@as(usize, 1), sessions.map.count());
 }
