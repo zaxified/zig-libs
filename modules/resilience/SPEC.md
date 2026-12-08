@@ -158,10 +158,6 @@ card's Performance line carries the figures and is authoritative.
 
 ## Backlog / deferred
 
-- **Whole-module mutation run over the current code** — the card's mutation entry is the run over the 2026-10-04
-  code (34 mutants) with `src` not recorded; the code has since gained the rate breaker, the listener and the
-  sweep fixes, which only the model harnesses (8 planted mutants) and a 13-mutant delta cover. A schemata run
-  over the whole module is due.
 - *BOUNCED (waits-external):* **Hedging / preemptive time limiter on top of `Io.Group`** — waits on `Io` cancellation; the module stays `Io`-free until then (see *What is deliberately not done*).
 
 ## Anchoring
