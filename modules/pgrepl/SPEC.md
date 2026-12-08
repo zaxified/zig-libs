@@ -171,6 +171,7 @@ decodes what travels inside the stream.
 
 `scripts/modtest pgrepl` (unit tests and the replay); `zig build interop-pgrepl` (needs podman,
 pulls the pinned image).
+- **Delta audit 2026-12-03 (the parity work: `HistoryIterator`, `timelineHistory`, `uploadManifest`, `backupText`, `Backup`, `baseBackup`, `parseBackupMessage`, the reply readers, `typed`, `Lsn.format`):** 63 mutants, 62 killed (2 of them hangs), 1 UNOBSERVABLE: `SlotOptions.timeout` reaching `simpleQuery` (the in-memory server answers at once, so a deadline never passes; killing it needs a server that holds its reply, i.e. a socket fake with a pause). The first run left four alive in the reply readers (a tablespace or start result set of another shape refused only because the reply ended right after it); the shape tests now put each wrong part inside an otherwise whole reply. Counted in the card's 313/330.
 - **Delta audit 2026-12-04 (pgoutput decoder on the shared `pg.wire.Reader`):** own review of the production diff: the decoder reads through `pg.wire.Reader(Error, error.MalformedMessage)`; every column count, relation count and string is bounds-checked before slicing, `raw_columns` and `raw_relations` are slices of the message, a trailing byte after a message is `MalformedMessage`. No consumer-reachable panic. 8 mutants: the `it.rest` hand-back dropped in the two iterators, the consumed-length arithmetic of `raw_columns` and of the second raw slice, the `/ 4` bound of the truncate relation count, the end-of-message check inverted and removed, the LSN shift. 6 killed, 2 equivalent, 0 open; no new test needed. Equivalent: `raw_columns = start[0 .. start.len - remaining]` as `start` (the relation message ends with its last column, trailing bytes are refused by the end-of-message check, so nothing remains); the `n > remaining / 4` bound of the truncate list (an early out only, the following `take(n * 4)` fails with the same `MalformedMessage`, and `n * 4` cannot overflow `usize`).
 
 ## What is deliberately not done
@@ -179,13 +180,5 @@ See *What this module is, and what it is not*.
 
 ## Backlog / deferred
 
-- Mutation delta 2026-12-03 (the parity work: `HistoryIterator`, `timelineHistory`,
-  `uploadManifest`, `backupText`, `Backup`, `baseBackup`, `parseBackupMessage`, the reply
-  readers, `typed`, `Lsn.format`; 63 mutants): 62 killed (2 of them hangs), 1 unobservable —
-  `SlotOptions.timeout` reaching `simpleQuery`: the in-memory server answers at once, so a
-  deadline never passes; it needs a server that holds its reply (a socket fake with a pause).
-  The first run left four alive in the reply readers (a tablespace or start result set of
-  another shape refused only because the reply ended right after it): the shape tests now put
-  each wrong part inside an otherwise whole reply.
 - `RelationCache` grows with every distinct relation OID the server describes (bounded by the
   publication in practice).

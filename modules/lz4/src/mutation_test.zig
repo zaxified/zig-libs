@@ -1263,3 +1263,62 @@ test "mutation 2026-11-25: decoding a block with an empty dictionary allocates n
     try testing.expectEqual(@as(usize, 1), try lz4.decompressBlockDict(failing.allocator(), "\x10a", "", &out));
     try testing.expectEqualStrings("a", out[0..1]);
 }
+
+/// A query that starts with a match of exactly `len` bytes (copy 1 continues
+/// with a different byte), while one byte further in a longer one starts
+/// (`len - 1` bytes of copy 2 plus the 12 bytes `tt` the query repeats).
+/// Weighed, one literal and the longer match is the cheaper parse; returns
+/// whether the encoder instead took the `len`-byte match unweighed.
+fn forcedAtQuery(level: u8, comptime len: usize) !bool {
+    var prng = std.Random.DefaultPrng.init(0xabc);
+    const r = prng.random();
+    var x: [len]u8 = undefined;
+    r.bytes(&x);
+    var tt: [12]u8 = undefined;
+    r.bytes(&tt);
+    var gap1: [9]u8 = undefined;
+    r.bytes(&gap1);
+    var gap2: [9]u8 = undefined;
+    r.bytes(&gap2);
+    var tail: [16]u8 = undefined;
+    r.bytes(&tail);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.appendSlice(gpa, &x); // copy 1: x, then a byte that is not tt[0]
+    try buf.append(gpa, ~tt[0]);
+    try buf.appendSlice(gpa, &gap1);
+    try buf.append(gpa, ~x[0]); // copy 2: x[1..] then tt
+    try buf.appendSlice(gpa, x[1..]);
+    try buf.appendSlice(gpa, &tt);
+    try buf.appendSlice(gpa, &gap2);
+    const query_start = buf.items.len;
+    try buf.appendSlice(gpa, &x); // the query: x then tt
+    try buf.appendSlice(gpa, &tt);
+    try buf.appendSlice(gpa, &tail);
+    const z = try compressAlloc(buf.items, .{ .hc_level = level });
+    defer gpa.free(z);
+    try expectRoundTrip(buf.items, z);
+    const w = try walk(z);
+    var out_pos: usize = 0;
+    var forced = false;
+    var weighed = false;
+    for (w.seqs[0..w.n]) |q| {
+        out_pos += q.lits;
+        if (out_pos == query_start and q.ml == len) forced = true;
+        if (out_pos == query_start + 1 and q.ml == len - 1 + tt.len) weighed = true;
+        out_pos += q.ml;
+    }
+    try testing.expect(forced != weighed);
+    return forced;
+}
+
+test "mutation 2026-12-08: a match of exactly the level's target is weighed, not taken at once" {
+    // liblz4 takes a match unweighed only when it is LONGER than `sufficientLen`
+    // (`firstMatch.len > sufficientLen`, `MIN(targetLength, LZ4_OPT_NUM - 1)`):
+    // 64 at level 10, 128 at level 11, 4095 at level 12.
+    try testing.expect(!try forcedAtQuery(10, 64));
+    try testing.expect(try forcedAtQuery(10, 65));
+    try testing.expect(!try forcedAtQuery(11, 128));
+    try testing.expect(try forcedAtQuery(11, 129));
+    try testing.expect(try forcedAtQuery(12, 4096));
+}

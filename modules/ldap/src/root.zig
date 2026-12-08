@@ -667,4 +667,5 @@ test {
     _ = @import("sasl_bind_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("slapd_replay_test.zig");
+    _ = @import("mutation_test.zig");
 }

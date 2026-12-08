@@ -564,6 +564,48 @@ test "ManualWallClock: concurrent signed advances are not lost" {
     try testing.expectEqual(@as(i64, -1_000_000 + 5 * per_thread), w.now());
 }
 
+test "Locked: get, put and the clocks' advance wait for the holder of the lock" {
+    // The lock is taken by the test; each operation runs on a thread of its
+    // own and must not complete (nor touch the value) while the lock is held,
+    // and must complete once it is released. A get or put that skipped the lock
+    // would finish at once, whatever the host's memory model.
+    const Op = enum { get, put, advance_u64, advance_i64 };
+    const Probe = struct {
+        u: ManualClock = ManualClock.init(7),
+        i: ManualWallClock = ManualWallClock.init(-7),
+        done: std.atomic.Value(u32) = .init(0),
+        got: u64 = 0,
+
+        fn run(p: *@This(), op: Op) void {
+            switch (op) {
+                .get => p.got = p.u.cell.get(),
+                .put => p.u.cell.put(9),
+                .advance_u64 => p.u.advance(5),
+                .advance_i64 => p.i.advance(-5),
+            }
+            p.done.store(1, .release);
+        }
+    };
+    for ([_]Op{ .get, .put, .advance_u64, .advance_i64 }) |op| {
+        var p: Probe = .{};
+        const wall = op == .advance_i64;
+        if (wall) p.i.cell.lock() else p.u.cell.lock();
+        const t = try std.Thread.spawn(.{}, Probe.run, .{ &p, op });
+        try std.Io.sleep(testing.io, .fromMilliseconds(30), .awake);
+        try testing.expectEqual(@as(u32, 0), p.done.load(.acquire));
+        try testing.expectEqual(@as(u64, 7), p.u.cell.value);
+        try testing.expectEqual(@as(i64, -7), p.i.cell.value);
+        if (wall) p.i.cell.unlock() else p.u.cell.unlock();
+        t.join();
+        switch (op) {
+            .get => try testing.expectEqual(@as(u64, 7), p.got),
+            .put => try testing.expectEqual(@as(u64, 9), p.u.now()),
+            .advance_u64 => try testing.expectEqual(@as(u64, 12), p.u.now()),
+            .advance_i64 => try testing.expectEqual(@as(i64, -12), p.i.now()),
+        }
+    }
+}
+
 test "ManualWallClock: signed advance, units, saturation" {
     var w = ManualWallClock.init(1_700_000_000 * std.time.ns_per_s + 999_999_999);
     const c = w.clock();

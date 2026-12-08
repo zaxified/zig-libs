@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-08** — **NO CONSUMER-VISIBLE CHANGE:** a test that `Locked`'s `get` / `put` and the manual clocks' `advance` wait for the holder of the lock (kills the last survivors of the 2026-11-25 audit that a test can reach).
 - **2026-11-20** — Added `boottimeNs()`: the monotonic clock that counts suspended time (Linux `CLOCK_BOOTTIME`; `monotonicNs()` elsewhere).
 - **2026-11-09** — **NO CONSUMER-VISIBLE CHANGE:** `example/main.zig` (an idle timer on `Clock`, driven by `ManualClock`;
   timing and Unix stamps) — CONVENTIONS §7.2 requires one (`init` + 8 methods); push CI was red on `check-example-rule`.

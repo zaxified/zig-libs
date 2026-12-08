@@ -868,13 +868,15 @@ pub fn encodeHc(
 pub const opt_min_level = 10;
 /// How far the parse looks ahead before it commits what it has.
 const opt_window = 2048;
-/// A match this long is taken without weighing it (liblz4's `targetLength` of
-/// the level: 64, 128 and its `LZ4_OPT_NUM` of 4096).
+/// A match LONGER than this is taken without weighing it: liblz4's
+/// `sufficientLen = MIN(targetLength, LZ4_OPT_NUM - 1)` of the level (64, 128,
+/// and 4095 for the 4096 of level 12), compared with `>` as
+/// `LZ4HC_compress_optimal` does (`firstMatch.len > sufficientLen`).
 fn optTarget(level: u8) usize {
     return switch (level) {
         10 => 64,
         11 => 128,
-        else => 4096,
+        else => 4095,
     };
 }
 /// Chain links followed per position: liblz4's 96, 512 and 16384 at levels
@@ -934,7 +936,7 @@ fn emitOptSeq(s: *Sink, buf: []const u8, anchor: *usize, history_start: usize, s
 /// from the previous position, or a match of any length from an earlier one)
 /// in the bytes the format spends, and commits the cheapest path. The match
 /// finder is the chain search of `encodeHc` (`optAttempts` links); a match at
-/// least `optTarget` long is taken at once. Offsets all cost two bytes, so one
+/// longer than `optTarget` is taken at once. Offsets all cost two bytes, so one
 /// longest match per position stands for every shorter length at it.
 fn encodeOpt(
     buf: []const u8,
@@ -981,7 +983,7 @@ fn encodeOpt(
                 }
                 const n = nodes[cur];
                 if (m) |mm| {
-                    if (mm.len >= target) {
+                    if (mm.len > target) {
                         forced = .{ .start = @intCast(p), .len = @intCast(mm.len), .off = @intCast(p - mm.cand) };
                         end_pos = cur;
                         break;
