@@ -320,7 +320,8 @@ pub const module_list = [_]Module{
     .{ .name = "xmlenc", .libs = &.{"web"}, .deps = &.{ "xml", "rsa", "aescbc", "aeskw", "aes192", "aesgcm", "wipealloc", "jwe" }, .heavy = true, .test_deps = &.{"testkit"} },
     .{ .name = "aescbc", .libs = &.{ "web", "crypto" }, .test_deps = &.{ "testkit", "aes192" } }, // aes192: the AES-192 KAT/fuzz cases (the API is generic over the cipher type)
     .{ .name = "aeskw", .libs = &.{"web"}, .deps = &.{"aes192"}, .test_deps = &.{"testkit"} }, // aes192: the 24-byte KEK arm
-    .{ .name = "aes192", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
+    .{ .name = "aes192", .libs = &.{"crypto"}, .deps = &.{"aesct"}, .test_deps = &.{"testkit"} }, // aesct: the bitsliced core and the constant-time SubWord / InvMixColumns of the schedule
+    .{ .name = "aesct", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
     .{ .name = "des", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} }, // legacy DES / 3DES-EDE3 + CBC decrypt, for old OpenSSL encrypted keys
     .{ .name = "p521", .libs = &.{"crypto"}, .deps = &.{"entropy"}, .test_deps = &.{"testkit"} },
     .{ .name = "p384", .libs = &.{"crypto"}, .deps = &.{"entropy"}, .test_deps = &.{"testkit"} },

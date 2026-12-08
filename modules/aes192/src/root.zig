@@ -8,18 +8,20 @@
 //! Only the key expansion is new. The rounds are std's own: the block
 //! primitive `std.crypto.core.aes.Block` on AES-NI (amd64) and the ARMv8
 //! Crypto Extensions (arm64), and without AES hardware std 0.17's bitsliced
-//! core (`bitsliced.zig`, a copy — std does not export it) whenever
+//! core (`aesct.bitsliced`, the collection's copy — std does not export it) whenever
 //! `std.options.side_channels_mitigations != .none`, exactly as std's own
 //! `Aes128`/`Aes256` contexts choose. So the per-block code and its
 //! constant-time posture are std's for every backend.
 //!
 //! The key expansion (FIPS-197 §5.2) needs SubWord on secret words. It owns
-//! no S-box: `subWord` runs the word through std's `Block.encryptLast` with a
-//! zero round key, on a state whose four columns are the same word. ShiftRows
-//! is the identity on such a state (each row holds one repeated byte), so the
-//! last round reduces to SubBytes, and SubWord inherits the backend's
-//! constant-time property instead of adding a lookup of its own. Pinned
-//! against the FIPS-197 S-box for all 256 inputs (`model_test.zig`).
+//! no S-box. On AES hardware `subWord` runs the word through std's
+//! `Block.encryptLast` with a zero round key, on a state whose four columns are
+//! the same word (ShiftRows is the identity there, so the last round reduces
+//! to SubBytes). On the software backend std's `encryptLast` is a table lookup
+//! at a secret-indexed address, so there SubWord (and the decryption
+//! schedule's InvMixColumns) come from `aesct`, which computes them without a
+//! table. Pinned against the FIPS-197 S-box for all 256 inputs
+//! (`model_test.zig`).
 //!
 //! What it is not: a mode. CBC, CTR, GCM, KW live in the modules that already
 //! implement them for AES-128/256; wiring this cipher into them is separate
@@ -29,7 +31,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const aes = std.crypto.core.aes;
 const burn = @import("burn.zig");
-const bitsliced = @import("bitsliced.zig");
+const aesct = @import("aesct");
+const bitsliced = aesct.bitsliced;
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
@@ -42,7 +45,7 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "FIPS-197 §5.2 + std.crypto.core.aes (Aes128/Aes256 shape)",
-    .deps = .{},
+    .deps = .{"aesct"}, // the bitsliced core; SubWord / InvMixColumns of the schedule in constant time on the software backend
 };
 
 /// One AES block and its round operations: std's, for the backend this
@@ -58,7 +61,7 @@ pub const has_hardware_support = aes.has_hardware_support;
 /// The rounds run on the bitsliced core: no AES hardware and side-channel
 /// mitigations on — the same condition as std 0.17's soft `AesEncryptCtx`
 /// (`protected` in `lib/std/crypto/aes/soft.zig`).
-const bitsliced_rounds = !has_hardware_support and std.options.side_channels_mitigations != .none;
+const bitsliced_rounds = aesct.soft_backend and std.options.side_channels_mitigations != .none;
 
 /// The key length in bytes.
 pub const key_length = 24;
@@ -84,9 +87,17 @@ pub const KeySchedule = struct {
 
 const zero_block: [16]u8 = @splat(0);
 
-/// SubWord (FIPS-197 §5.2) through std's last-round primitive: the word in
-/// all four columns, a zero round key, the first column back out.
+/// SubWord (FIPS-197 §5.2). On AES hardware through std's last-round
+/// primitive: the word in all four columns, a zero round key, the first
+/// column back out. On the software backend std's `encryptLast` is a table
+/// lookup indexed by the (secret) byte, so there it is `aesct.subWord`, the
+/// S-box circuit (no table).
 inline fn subWord(w: [4]u8) [4]u8 {
+    if (comptime aesct.soft_backend) {
+        var out: [4]u8 = undefined;
+        std.mem.writeInt(u32, &out, aesct.subWord(std.mem.readInt(u32, &w, .little)), .little);
+        return out;
+    }
     const state: [16]u8 = w ++ w ++ w ++ w;
     const out = Block.fromBytes(&state).encryptLast(Block.fromBytes(&zero_block)).toBytes();
     return out[0..4].*;
@@ -103,6 +114,16 @@ inline fn subWord(w: [4]u8) [4]u8 {
 /// the posture of every other round. On AES-NI / ARMv8 it costs one extra
 /// instruction per round key, once per key.
 inline fn invMixColumns(x: Block) Block {
+    // Software backend: the round primitives are table lookups there, so
+    // `aesct.invMixColumn` (shifts and XOR) per column instead.
+    if (comptime aesct.soft_backend) {
+        var b = x.toBytes();
+        inline for (0..4) |c| {
+            const w = std.mem.readInt(u32, b[4 * c ..][0..4], .little);
+            std.mem.writeInt(u32, b[4 * c ..][0..4], aesct.invMixColumn(w), .little);
+        }
+        return Block.fromBytes(&b);
+    }
     const z = Block.fromBytes(&zero_block);
     return x.encryptLast(z).decrypt(z);
 }

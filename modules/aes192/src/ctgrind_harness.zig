@@ -27,10 +27,10 @@
 //! Which backend `enc`/`dec` measure is the build's CPU: `ctgrind.sh` pins
 //! `-Dcpu=skylake` (AES-NI). The bitsliced core is plain integer code, so the
 //! `bitsliced` row measures it on that same pinned CPU; that is why it is a
-//! target of its own rather than an `enc`/`dec` run under
-//! `CTGRIND_CPU=x86_64`, where the key expansion (std's masked S-box
-//! through `subWord`, level with std's own soft `expandKey`) adds loads the
-//! rounds no longer have (SPEC.md, *Constant-time contract*).
+//! target of its own. Under `CTGRIND_CPU=x86_64` `enc`/`dec` measure the
+//! software backend end to end; since 2026-12-08 its key expansion takes
+//! SubWord / InvMixColumns from `aesct` (no table) and all three rows read 0
+//! in-file there too (SPEC.md, *Constant-time contract*).
 //!
 //! ## The propagation witness
 //!
@@ -41,7 +41,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const aes192 = @import("root.zig");
-const bitsliced = @import("bitsliced.zig");
+const bitsliced = @import("aesct").bitsliced;
 
 const Target = enum { enc, dec, bitsliced };
 const Taint = enum { yes, no };

@@ -1,14 +1,11 @@
 aes192 — third-party attribution
 
-`src/bitsliced.zig` is a copy of the Zig standard library's
-`lib/std/crypto/aes/bitsliced.zig` from Zig 0.17.0 (sha256
-bb5d3155c98ad07f0fcc4f301b3d6f9fb62cfebf24c709c4a4605fcd90e3b011), SOURCE,
-modified by this collection only in its `@import` of std. std does not export
-the file, so the AES-192 contexts cannot reach it through `std.crypto`.
-`bitslicedBlocks` in `src/root.zig` follows the shape of std's
-`bitslicedOperation` (`lib/std/crypto/aes/soft.zig`, same release). Everything
-else in the module is this collection's own. The license follows and must
-travel with these files.
+`bitslicedBlocks` in `src/root.zig` follows the shape of the Zig standard
+library's `bitslicedOperation` (`lib/std/crypto/aes/soft.zig`, Zig 0.17.0),
+SOURCE. The bitsliced core itself (`bitsliced.zig`, a copy of std's) lived in
+this module until 2026-12-08 and is now the `aesct` module's (its NOTICE carries
+that file's terms). Everything else in the module is this collection's own. The
+license follows and must travel with these files.
 
 The MIT License (Expat)
 

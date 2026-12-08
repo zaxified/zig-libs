@@ -334,6 +334,7 @@ declare -A TARGETS=(
     # ── 2026-10-10: ct-wave: SNMPv3 USM password, auth + priv keys ──
     [snmp]="kdf auth aes des"
     [aes192]="enc dec bitsliced"
+    [aesct]="schedule enc dec"
     # ── 2026-12-02: des (legacy DES / 3DES-EDE3, masked S-box scan) ──
     [des]="des tdes"
     # ── 2026-10-10: p521 (NIST P-521): mul/keygen/sign/ecdh claims + the vartime positive control ──
@@ -453,6 +454,7 @@ declare -A MODES=(
     [dnp3]="ReleaseFast"
     [snmp]="ReleaseFast"
     [aes192]="ReleaseFast"
+    [aesct]="ReleaseFast"
     [des]="ReleaseFast"
     [p521]="ReleaseFast"
     [p384]="ReleaseFast"
@@ -915,6 +917,11 @@ declare -A PATTERN=(
     [aes192/enc]='root[.]zig|burn[.]zig|bitsliced[.]zig|aes[.]zig|aesni[.]zig|soft[.]zig|armcrypto[.]zig|modes[.]zig'
     [aes192/dec]='root[.]zig|burn[.]zig|bitsliced[.]zig|aes[.]zig|aesni[.]zig|soft[.]zig|armcrypto[.]zig'
     [aes192/bitsliced]='root[.]zig|bitsliced[.]zig|aes[.]zig|aesni[.]zig|soft[.]zig'
+    # aesct (2026-12-08): `schedule` is the module's own code alone; enc/dec
+    # name std's AES files because the contexts' rounds are std's.
+    [aesct/schedule]='root[.]zig|burn[.]zig'
+    [aesct/enc]='root[.]zig|burn[.]zig|bitsliced[.]zig|aes[.]zig|aesni[.]zig|soft[.]zig|armcrypto[.]zig'
+    [aesct/dec]='root[.]zig|burn[.]zig|bitsliced[.]zig|aes[.]zig|aesni[.]zig|soft[.]zig|armcrypto[.]zig'
     # des (2026-12-02): the module's one source file.
     [des/des]='root[.]zig'
     [des/tdes]='root[.]zig'
@@ -1349,6 +1356,9 @@ declare -A LABEL=(
     [aes192/enc]='aes192 init/encrypt/wide/xor/modes.ctr (key+plaintext tainted)'
     [aes192/dec]='aes192 initDec/initFromEnc/decrypt/wide (key+ciphertext tainted)'
     [aes192/bitsliced]='aes192 bitsliced packKeys/encrypt/decrypt, 12 rounds (key+batch tainted)'
+    [aesct/schedule]='aesct subWord/invMixColumn/expandKey nk=4,6,8 (key tainted)'
+    [aesct/enc]='aesct Aes128/Aes256 initEnc(Into) + encrypt/wide (key+plaintext tainted)'
+    [aesct/dec]='aesct Aes128/Aes256 initDec(Into) + decrypt/wide (key+ciphertext tainted)'
     [des/des]='des Des init/encryptBlock/decryptBlock/decryptCbc (key+blocks tainted)'
     [des/tdes]='des TripleDes init/encryptBlock/decryptBlock/decryptCbc (key+blocks tainted)'
     [p521/mul]='p521 mulInto, non-base point (scalar tainted)'

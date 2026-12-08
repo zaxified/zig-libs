@@ -8,15 +8,15 @@ contexts with `encrypt`/`xor`/`encryptWide`/`xorWide`/`decrypt`/`decryptWide` �
 generically over std's `Aes128`/`Aes256` (including `std.crypto.core.modes.ctr`) takes
 `Aes192` unchanged. Only the key expansion (FIPS-197 §5.2, Nk = 6, Nr = 12) is new; every round
 runs on std's own code for the target: AES-NI on amd64, ARMv8 Crypto on arm64, and elsewhere
-std 0.17's bitsliced (constant-time) core, copied in because std does not export it.
+std 0.17's bitsliced (constant-time) core (the copy in `aesct`, because std does not export it).
 
 - **Model after:** FIPS-197 §5.2, and std's `Aes128`/`Aes256` API shape.
 - **Platform:** any (hardware AES via std where the target has it, software otherwise).
-  **Role:** crypto primitive. **Concurrency:** reentrant. **Deps:** none (`std.crypto.core.aes`).
+  **Role:** crypto primitive. **Concurrency:** reentrant. **Deps:** `aesct` (the bitsliced core; the constant-time SubWord/InvMixColumns of the software key expansion).
 
 Provenance: original work of the zig-libs authors (MIT), written from FIPS-197 — a public
-standard, not a copyrightable work — except `src/bitsliced.zig`, a copy of Zig 0.17.0's
-`lib/std/crypto/aes/bitsliced.zig` (MIT, Zig contributors; terms in `NOTICE`). The test vectors are NIST's (FIPS-197 appendices, CAVP
+standard, not a copyrightable work — except `bitslicedBlocks`, shaped after std's `bitslicedOperation` (MIT, Zig
+contributors; terms in `NOTICE`). The bitsliced core is `aesct`'s copy of std's. The test vectors are NIST's (FIPS-197 appendices, CAVP
 AESAVS, SP 800-38A; US Government works). See `SPEC.md`.
 
 ## Usage
@@ -98,8 +98,8 @@ unless `side_channels_mitigations == .none` (then std's unmasked tables, as std)
 to software on x86-64 without AES-NI *or without AVX* (Atom-class router CPUs,
 `-Dcpu=baseline`), arm64 without the Crypto Extensions (e.g. Cortex-A72), and every other
 architecture. One context then also carries the 13 packed round keys (3.3 KiB on 64-bit), and a
-single-block call costs a whole bitsliced batch, as in std. The key expansion keeps std's
-masked S-box (std's own software key expansion does the same). See `SPEC.md`, *Constant-time
+single-block call costs a whole bitsliced batch, as in std. The key expansion takes SubWord
+and InvMixColumns from `aesct` there (table-free, unlike std's own software key expansion). See `SPEC.md`, *Constant-time
 contract*.
 
 ## Tests

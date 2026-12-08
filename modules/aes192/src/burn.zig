@@ -40,6 +40,10 @@ const std = @import("std");
 /// tight burn. On the bitsliced backend (`root.zig`, `bitsliced_rounds`) the
 /// body also packs the 13 round keys (3328 B on 64-bit, built by value in
 /// `bitsliced.zig`'s `packKeys`): 7071 B dirtied, ReleaseFast `-Dcpu=x86_64`,
-/// 2026-10-20. `stackprobe_test.zig` measures both in ReleaseFast.
-pub const schedule_burn = if (!std.crypto.core.aes.has_hardware_support and
-    std.options.side_channels_mitigations != .none) 8192 else 512;
+/// 2026-10-20. The by-value `Aes192EncryptCtx.init` goes deeper: 10496 B
+/// dirtied below its entry frame (2026-12-08; 8 KiB left 3234 B of schedule
+/// residue, red on `-Doptimize=ReleaseFast -Dcpu=x86_64` since the 11-26 probe
+/// sweep added the case — no CI lane runs that combination), so 12 KiB.
+/// `stackprobe_test.zig` measures both in ReleaseFast.
+pub const schedule_burn = if (@import("aesct").soft_backend and
+    std.options.side_channels_mitigations != .none) 12 * 1024 else 512;
