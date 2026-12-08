@@ -1263,3 +1263,52 @@ test "mutation 2026-11-25: decoding a block with an empty dictionary allocates n
     try testing.expectEqual(@as(usize, 1), try lz4.decompressBlockDict(failing.allocator(), "\x10a", "", &out));
     try testing.expectEqualStrings("a", out[0..1]);
 }
+
+test "mutation 2026-12-08: a match of exactly the level's target is taken without weighing it" {
+    // `optTarget(10)` is 64: a match of that length is taken as it is. Here the
+    // match at the query's start is exactly 64 bytes (copy 1 continues with a
+    // different byte), but one byte further in a longer one starts: 63 bytes of
+    // copy 2 plus the 12 bytes `tt` the query repeats, 75 in all. Weighed, one
+    // literal and the 75-byte match would be the cheaper parse; taken as the
+    // rule says, the query starts with the 64-byte match.
+    var prng = std.Random.DefaultPrng.init(0xabc);
+    const r = prng.random();
+    var x: [64]u8 = undefined;
+    r.bytes(&x);
+    var tt: [12]u8 = undefined;
+    r.bytes(&tt);
+    var gap1: [9]u8 = undefined;
+    r.bytes(&gap1);
+    var gap2: [9]u8 = undefined;
+    r.bytes(&gap2);
+    var tail: [16]u8 = undefined;
+    r.bytes(&tail);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.appendSlice(gpa, &x); // copy 1: x, then a byte that is not tt[0]
+    try buf.append(gpa, ~tt[0]);
+    try buf.appendSlice(gpa, &gap1);
+    try buf.append(gpa, ~x[0]); // copy 2: x[1..] then tt
+    try buf.appendSlice(gpa, x[1..]);
+    try buf.appendSlice(gpa, &tt);
+    try buf.appendSlice(gpa, &gap2);
+    const query_start = buf.items.len;
+    try buf.appendSlice(gpa, &x); // the query: x then tt
+    try buf.appendSlice(gpa, &tt);
+    try buf.appendSlice(gpa, &tail);
+    const z = try compressAlloc(buf.items, .{ .hc_level = 10 });
+    defer gpa.free(z);
+    try expectRoundTrip(buf.items, z);
+    const w = try walk(z);
+    var out_pos: usize = 0;
+    var forced = false;
+    var weighed = false;
+    for (w.seqs[0..w.n]) |q| {
+        out_pos += q.lits;
+        if (out_pos == query_start and q.ml == 64) forced = true;
+        if (out_pos == query_start + 1 and q.ml == 75) weighed = true;
+        out_pos += q.ml;
+    }
+    try testing.expect(forced);
+    try testing.expect(!weighed);
+}
