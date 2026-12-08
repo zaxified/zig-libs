@@ -50,7 +50,7 @@ additional data is prefixed by its length in 2 bytes below `2^16 - 2^8`, `0xfffe
 ## Constant-time contract
 
 Secret: the key and the plaintext. The block cipher is std's AES (AES-NI / ARMv8 Crypto Extensions where present,
-otherwise its table-free software path), or the `aes192` module's AES-192 (std's round primitive under its own key schedule). The tag comparison is `std.crypto.timing_safe.eql`; the only data-dependent
+otherwise its table-free software path; the AES-128/256 key schedule is `aesct`'s, table-free on the software backend, where std's own schedule indexes the S-box by key bytes), or the `aes192` module's AES-192 (std's round primitive under its own key schedule). The tag comparison is `std.crypto.timing_safe.eql`; the only data-dependent
 branch is that one verdict (accept / reject), after which a rejected plaintext buffer is zeroed. Lengths (message,
 additional data) are public. Machine-checked by `scripts/checks/ctgrind.sh aesccm` (row in
 `scripts/checks/ctgrind-expected.tsv`).

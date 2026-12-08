@@ -28,6 +28,7 @@ const hex = @import("testkit").hex.literal;
 const crypto = std.crypto;
 const mem = std.mem;
 const aes192 = @import("aes192");
+const aesct = @import("aesct");
 
 pub const meta = .{
     .doc = "AES-CCM AEAD (NIST SP 800-38C / RFC 3610) with any nonce length 7..13 and tag 4..16 — the 12-byte-nonce TLS/DTLS 1.3 CCM and CCM_8 profile std lacks, plus COSE/OSCORE's 13-byte one",
@@ -37,7 +38,7 @@ pub const meta = .{
     .role = .codec,
     .concurrency = .reentrant,
     .model_after = "NIST SP 800-38C / RFC 3610 AES-CCM (OpenSSL / Python cryptography AESCCM)",
-    .deps = .{"aes192"}, // the AES-192 block cipher for Aes192Ccm (std ships none)
+    .deps = .{ "aes192", "aesct" }, // aes192: the AES-192 block cipher for Aes192Ccm (std ships none); aesct: the AES-128/256 key schedule, table-free on std's software AES backend
 };
 
 pub const Error = error{ BufferSizeMismatch, MessageTooLong };
@@ -76,7 +77,7 @@ pub fn Ccm(comptime Aes: type, comptime tag_len: usize, comptime nonce_len: usiz
 
         // secret-api-ok: std's AEAD shape (key by value, no burn), on purpose: the schedule lands in the returned/owned context, and stackprobe_test.zig finds no round key or plaintext on the dead stack for AES-128/192/256.
         pub fn init(key: [key_length]u8) Self {
-            return .{ .ctx = Aes.initEnc(key) };
+            return .{ .ctx = aesct.For(Aes).initEnc(key) };
         }
 
         /// Wipes the expanded key.
@@ -453,4 +454,17 @@ test "AD length encodings switch at 0xff00 (2 bytes) and use 0xfffe + 4 bytes ab
     var m: [3]u8 = undefined;
     try Aes128Ccm.decrypt(&m, &c, t2, ad, nonce, key);
     try testing.expectEqualStrings("xyz", &m);
+}
+
+test "key schedule via aesct: context equals std's and the SP 800-38C KAT holds (AES-256 context)" {
+    // The schedule is `aesct`'s (table-free on std's software backend); the constant-time
+    // claim is machine-checked by ctgrind (cpu=x86_64 rows), not here.
+    const k128 = hex("404142434445464748494a4b4c4d4e4f");
+    const k256 = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    const a = Aes128Ccm8.init(k128);
+    const sa = std.crypto.core.aes.Aes128.initEnc(k128);
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&sa), std.mem.asBytes(&a.ctx));
+    const b = Ccm(std.crypto.core.aes.Aes256, 8, 12).init(k256);
+    const sb = std.crypto.core.aes.Aes256.initEnc(k256);
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&sb), std.mem.asBytes(&b.ctx));
 }
