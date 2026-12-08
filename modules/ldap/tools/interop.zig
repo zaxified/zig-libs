@@ -45,7 +45,7 @@
 //!     packages from the snapshot of the pinned base image; nothing is
 //!     compiled) -- this program builds it when it is missing:
 //!
-//!         podman build -t localhost/zig-libs-ldap-slapd:13.7-20261027 \
+//!         podman build -t localhost/zig-libs-ldap-slapd:13.7-20261027-sasl \
 //!             -f modules/ldap/tools/slapd.Containerfile modules/ldap/tools
 //!
 //!   The container runs with `--network host` on 127.0.0.1 ports chosen here;
@@ -59,7 +59,7 @@ const ldap = @import("ldap");
 const Alloc = std.mem.Allocator;
 const net = std.Io.net;
 
-const image = "localhost/zig-libs-ldap-slapd:13.7-20261027";
+const image = "localhost/zig-libs-ldap-slapd:13.7-20261027-sasl";
 const containerfile = "modules/ldap/tools/slapd.Containerfile";
 const containerdir = "modules/ldap/tools";
 /// `slapd -VV` must say this: an image from another snapshot is refused.
@@ -154,6 +154,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer rec.stop(io);
     try writeFile(io, work_dir ++ "/slapd.conf", try slapdConf(a));
     try writeFile(io, work_dir ++ "/seed.ldif", try seedLdif(a));
+    try writeFile(io, work_dir ++ "/sasl-slapd.conf", sasl_conf);
     try writeFile(io, work_dir ++ "/requests.sh", try searchScript(a, cases.items, rec.port(), false));
     try writeFile(io, work_dir ++ "/results.sh", try searchScript(a, cases.items, slapd_port, true));
     try writeFile(io, work_dir ++ "/binds.sh", try bindScript(a, slapd_port, rec.port()));
@@ -161,7 +162,7 @@ pub fn main(init: std.process.Init) !u8 {
     const mount = try std.fmt.allocPrint(a, "{s}:/cfg:ro", .{work_abs});
 
     std.debug.print("interop-ldap: step slapd on 127.0.0.1:{d}\n", .{slapd_port});
-    const start = try std.fmt.allocPrint(a, "mkdir -p /tmp/db && slapadd -q -f /cfg/slapd.conf -l /cfg/seed.ldif && exec slapd -f /cfg/slapd.conf -h ldap://127.0.0.1:{d}/ -d 0", .{slapd_port});
+    const start = try std.fmt.allocPrint(a, "mkdir -p /tmp/db /etc/sasl2 /etc/ldap/sasl2 && cp /cfg/sasl-slapd.conf /etc/sasl2/slapd.conf && cp /cfg/sasl-slapd.conf /etc/ldap/sasl2/slapd.conf && slapadd -q -f /cfg/slapd.conf -l /cfg/seed.ldif && exec slapd -f /cfg/slapd.conf -h ldap://127.0.0.1:{d}/ -d 0", .{slapd_port});
     const raw_id = try run(a, io, env, &.{ "podman", "run", "-d", "--rm", "--network", "host", "--security-opt", "label=disable", "-v", mount, image, "sh", "-c", start });
     const id = std.mem.trim(u8, raw_id, " \n");
     defer kill(gpa, io, env, id);
@@ -1129,6 +1130,17 @@ fn tableLine(w: *std.Io.Writer, c: Case, theirs: ?[]const u8) !void {
 
 // ── the directory ────────────────────────────────────────────────────────────
 
+/// Cyrus SASL's configuration for the application `slapd`: the passwords
+/// are read from the directory itself (the `slapd` auxprop plugin: a
+/// plaintext `userPassword` of a user the program adds), which is what lets SCRAM work; the `sasldb`
+/// plugin stores no SCRAM secret (measured with this image).
+const sasl_conf =
+    \\pwcheck_method: auxprop
+    \\auxprop_plugin: slapd
+    \\mech_list: PLAIN SCRAM-SHA-256 SCRAM-SHA-1
+    \\
+;
+
 fn slapdConf(a: Alloc) ![]const u8 {
     return std.fmt.allocPrint(a,
         \\include /etc/ldap/schema/core.schema
@@ -1138,6 +1150,9 @@ fn slapdConf(a: Alloc) ![]const u8 {
         \\moduleload back_mdb
         \\pidfile /tmp/slapd.pid
         \\sizelimit {d}
+        \\sasl-secprops none
+        \\authz-regexp uid=([^,]*),cn=[^,]*,cn=[^,]*,cn=auth uid=$1,{s}
+        \\authz-regexp uid=([^,]*),cn=[^,]*,cn=auth uid=$1,{s}
         \\database mdb
         \\suffix "{s}"
         \\rootdn "{s}"
@@ -1147,7 +1162,7 @@ fn slapdConf(a: Alloc) ![]const u8 {
         \\access to attrs=userPassword by anonymous auth by * none
         \\access to * by * read
         \\
-    , .{ server_size_limit, suffix, admin_dn, admin_pw });
+    , .{ server_size_limit, people, people, suffix, admin_dn, admin_pw });
 }
 
 fn b64(a: Alloc, v: []const u8) ![]const u8 {
@@ -1556,6 +1571,121 @@ fn extChecks(gpa: Alloc, a: Alloc, io: std.Io, env: *const std.process.Environ.M
         defer who.deinit();
         ck.code("whoami after refused SASL binds", who.response.result.code, .success);
     }
+
+    // ── SASL PLAIN and SCRAM against Cyrus SASL, and the filter-value escaper ─
+    try saslChecks(gpa, a, io, env, id, port, url, ck);
+    try escapeChecks(gpa, a, io, env, id, port, url, ck);
+}
+
+/// The SASL user's DN as slapd reports it for a SASL bind: the `authz-regexp` rules in
+/// `slapdConf` map `uid=<name>,cn=<mech>,cn=auth` onto the entry.
+const sasl_user = "sam";
+const sasl_pw = "sam-pass-1";
+const sasl_dn = "uid=" ++ sasl_user ++ "," ++ people;
+const sasl_whoami = "dn:" ++ sasl_dn;
+
+fn saslChecks(gpa: Alloc, a: Alloc, io: std.Io, env: *const std.process.Environ.Map, id: []const u8, port: u16, url: []const u8, ck: *Chk) !void {
+    // A user whose userPassword is stored in the clear (the password the SCRAM
+    // secrets are derived from; Password Modify above hashed alice's). Added
+    // here, after every check that counts the people.
+    {
+        const t = try LiveConn.open(io, port);
+        defer t.close(io);
+        ck.code("admin bind for the SASL user", (try t.cl.bindSimple(gpa, admin_dn, admin_pw)).code, .success);
+        const attrs = [_]ldap.Attribute{
+            .{ .type = "objectClass", .values = &.{"inetOrgPerson"} },
+            .{ .type = "uid", .values = &.{sasl_user} },
+            .{ .type = "cn", .values = &.{"Sam Sasl"} },
+            .{ .type = "sn", .values = &.{"Sasl"} },
+            .{ .type = "userPassword", .values = &.{sasl_pw} },
+        };
+        ck.code("add the SASL user", (try t.cl.add(gpa, .{ .dn = sasl_dn, .attributes = &attrs })).code, .success);
+    }
+
+    // ldapwhoami (libldap + Cyrus SASL client) as the second oracle: the same
+    // identity, and the refusal of a wrong password, for each mechanism.
+    for ([_][]const u8{ "PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-1" }) |mech| {
+        const good = try execSh(a, io, env, id, try std.fmt.allocPrint(a, "ldapwhoami -H {s} -O none -Y {s} -U {s} -w {s} -N 2>&1; true", .{ url, mech, sasl_user, sasl_pw }));
+        ck.expect(std.mem.find(u8, good, sasl_whoami) != null, "ldapwhoami -Y {s} did not give {s}: {s}", .{ mech, sasl_whoami, good });
+        const bad = try execSh(a, io, env, id, try std.fmt.allocPrint(a, "ldapwhoami -H {s} -O none -Y {s} -U {s} -w nope -N 2>&1; true", .{ url, mech, sasl_user }));
+        ck.expect(std.mem.find(u8, bad, "Invalid credentials (49)") != null, "ldapwhoami -Y {s} with a wrong password: {s}", .{ mech, bad });
+        // An unknown user: slapd answers "other" (80) with the SASL layer's text, to libldap and to us alike.
+        const nobody = try execSh(a, io, env, id, try std.fmt.allocPrint(a, "ldapwhoami -H {s} -O none -Y {s} -U nobody -w x -N 2>&1; true", .{ url, mech }));
+        ck.expect(std.mem.find(u8, nobody, "(80)") != null, "ldapwhoami -Y {s} with an unknown user: {s}", .{ mech, nobody });
+    }
+
+    // PLAIN: one step, then WhoAmI on the same connection.
+    {
+        const t = try LiveConn.open(io, port);
+        defer t.close(io);
+        const r = try t.cl.bindPlain(gpa, "", sasl_user, sasl_pw);
+        ck.code("SASL PLAIN, right password", r.code, .success);
+        var who = try t.cl.whoAmI(gpa);
+        defer who.deinit();
+        ck.expect(std.mem.eql(u8, who.authz_id, sasl_whoami), "whoami after PLAIN: '{s}'", .{who.authz_id});
+    }
+    {
+        const t = try LiveConn.open(io, port);
+        defer t.close(io);
+        ck.code("SASL PLAIN, wrong password", (try t.cl.bindPlain(gpa, "", sasl_user, "nope")).code, .invalid_credentials);
+        ck.code("SASL PLAIN, unknown user", (try t.cl.bindPlain(gpa, "", "nobody", "x")).code, .other);
+    }
+
+    // SCRAM: the server signature is verified inside bindScram, so a success is
+    // a mutual authentication against Cyrus SASL's implementation.
+    for ([_]struct { hash: @TypeOf(@as(ldap.Client.ScramOptions, undefined).hash), name: []const u8 }{
+        .{ .hash = .sha256, .name = "SCRAM-SHA-256" },
+        .{ .hash = .sha1, .name = "SCRAM-SHA-1" },
+    }) |m| {
+        var raw: [18]u8 = undefined;
+        io.random(&raw);
+        var nonce: [24]u8 = undefined;
+        _ = std.base64.standard.Encoder.encode(&nonce, &raw);
+        {
+            const t = try LiveConn.open(io, port);
+            defer t.close(io);
+            const r = t.cl.bindScram(gpa, .{ .hash = m.hash, .user = sasl_user, .password = sasl_pw, .nonce = &nonce }) catch |e| {
+                ck.expect(false, "{s}, right password: {t}", .{ m.name, e });
+                continue;
+            };
+            ck.code(m.name, r.code, .success);
+            var who = try t.cl.whoAmI(gpa);
+            defer who.deinit();
+            ck.expect(std.mem.eql(u8, who.authz_id, sasl_whoami), "whoami after {s}: '{s}'", .{ m.name, who.authz_id });
+        }
+        {
+            const t = try LiveConn.open(io, port);
+            defer t.close(io);
+            if (t.cl.bindScram(gpa, .{ .hash = m.hash, .user = sasl_user, .password = "nope", .nonce = &nonce })) |r| {
+                ck.code(try std.fmt.allocPrint(a, "{s}, wrong password", .{m.name}), r.code, .invalid_credentials);
+            } else |e| ck.expect(false, "{s}, wrong password: {t}", .{ m.name, e });
+        }
+        {
+            const t = try LiveConn.open(io, port);
+            defer t.close(io);
+            if (t.cl.bindScram(gpa, .{ .hash = m.hash, .user = "nobody", .password = "x", .nonce = &nonce })) |r| {
+                ck.code(try std.fmt.allocPrint(a, "{s}, unknown user", .{m.name}), r.code, .other);
+            } else |e| ck.expect(false, "{s}, unknown user: {t}", .{ m.name, e });
+        }
+    }
+    std.debug.print("interop-ldap: ext: SASL PLAIN, SCRAM-SHA-256 and SCRAM-SHA-1 binds against Cyrus SASL checked\n", .{});
+}
+
+/// A value with `(`, `*`, `)` and `\` (carol's description) escaped by the
+/// library finds exactly her entry, through `Client` and through ldapsearch.
+fn escapeChecks(gpa: Alloc, a: Alloc, io: std.Io, env: *const std.process.Environ.Map, id: []const u8, port: u16, url: []const u8, ck: *Chk) !void {
+    const raw = "(a*b)\\";
+    const esc = try ldap.allocEscapedFilterValue(a, raw);
+    ck.expect(std.mem.eql(u8, esc, "\\28a\\2ab\\29\\5c"), "escaped value is {s}", .{esc});
+    const filter = try std.fmt.allocPrint(a, "(description={s})", .{esc});
+    const t = try LiveConn.open(io, port);
+    defer t.close(io);
+    var r = try t.cl.search(gpa, .{ .base = people, .scope = .single_level, .filter = filter, .attributes = &.{"uid"} });
+    defer r.deinit();
+    ck.code("escaped-value search", r.done.code, .success);
+    ck.expect(r.entries.len == 1 and std.mem.eql(u8, r.entries[0].dn, "uid=carol," ++ people), "escaped-value search found {d} entries", .{r.entries.len});
+    const lo = try execSh(a, io, env, id, try std.fmt.allocPrint(a, "ldapsearch -x -LLL -H {s} -b '{s}' -s one '{s}' 1.1 | grep -c '^dn:'; true", .{ url, people, filter }));
+    ck.expect(std.mem.eql(u8, std.mem.trim(u8, lo, " \n"), "1"), "ldapsearch with the escaped filter found {s} entries", .{std.mem.trim(u8, lo, " \n")});
 }
 
 // ── plumbing ─────────────────────────────────────────────────────────────────
