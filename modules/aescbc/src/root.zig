@@ -21,6 +21,7 @@
 
 const std = @import("std");
 const burn = @import("burn.zig");
+const aesct = @import("aesct");
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
@@ -35,7 +36,7 @@ pub const meta = .{
     .role = .util,
     .concurrency = .reentrant,
     .model_after = "NIST SP800-38A §6.2 (CBC mode); RFC 5652 §6.3 (PKCS#7 padding); W3C XML-Encryption Syntax and Processing 1.1 §5.2 (xmlenc padding)",
-    .deps = .{},
+    .deps = .{"aesct"}, // the AES key schedule (table-free on std's software AES backend; std's own schedule indexes the S-box by key bytes)
 };
 
 /// AES block size in bytes (fixed at 128 bits regardless of key length).
@@ -88,7 +89,7 @@ fn encryptBody(
     out: []u8,
 ) Error!usize {
     try checkLens(plaintext.len, out.len);
-    const ctx = Aes.initEnc(key.*);
+    const ctx = aesct.For(Aes).initEnc(key.*);
     var chain = iv;
     encryptChain(&ctx, &chain, plaintext, out);
     return plaintext.len;
@@ -171,7 +172,7 @@ fn decryptBody(
     out: []u8,
 ) Error!usize {
     try checkLens(ciphertext.len, out.len);
-    const ctx = Aes.initDec(key.*);
+    const ctx = aesct.For(Aes).initDec(key.*);
     var chain = iv;
     decryptChain(&ctx, &chain, ciphertext, out);
     return ciphertext.len;
@@ -222,7 +223,7 @@ fn encryptCtsBody(
 ) CtsError!usize {
     if (in.len < block_len) return error.TooShort;
     if (out.len < in.len) return error.BufferTooSmall;
-    const ctx = Aes.initEnc(key.*);
+    const ctx = aesct.For(Aes).initEnc(key.*);
     var chain = iv;
     if (in.len == block_len) {
         encryptChain(&ctx, &chain, in, out);
@@ -283,7 +284,7 @@ fn decryptCtsBody(
 ) CtsError!usize {
     if (in.len < block_len) return error.TooShort;
     if (out.len < in.len) return error.BufferTooSmall;
-    const ctx = Aes.initDec(key.*);
+    const ctx = aesct.For(Aes).initDec(key.*);
     var chain = iv;
     if (in.len == block_len) {
         decryptChain(&ctx, &chain, in, out);
@@ -347,7 +348,7 @@ pub fn Encryptor(comptime Aes: type) type {
             burn.run(burn.schedule_burn, void, initBody, .{ out, key, iv });
         }
         fn initBody(out: *Self, key: *const [Aes.key_bits / 8]u8, iv: [block_len]u8) void {
-            out.* = .{ .ctx = Aes.initEnc(key.*), .chain = iv };
+            out.* = .{ .ctx = aesct.For(Aes).initEnc(key.*), .chain = iv };
         }
 
         /// Start a new message under the same key.
@@ -395,7 +396,7 @@ pub fn Decryptor(comptime Aes: type) type {
             burn.run(burn.schedule_burn, void, initBody, .{ out, key, iv });
         }
         fn initBody(out: *Self, key: *const [Aes.key_bits / 8]u8, iv: [block_len]u8) void {
-            out.* = .{ .ctx = Aes.initDec(key.*), .chain = iv };
+            out.* = .{ .ctx = aesct.For(Aes).initDec(key.*), .chain = iv };
         }
 
         pub fn setIv(self: *Self, iv: [block_len]u8) void {
@@ -1589,4 +1590,22 @@ fn arrRepeat(comptime T: type, comptime unit: []const T, comptime n: usize) [uni
     var buf: [unit.len * n]T = undefined;
     for (0..n) |i| @memcpy(buf[i * unit.len ..][0..unit.len], unit);
     return buf;
+}
+
+test "key schedule via aesct: NIST SP800-38A F.2.5 CBC-AES256 and a context equal to std's" {
+    // The schedule is `aesct`'s (table-free on std's software backend); the claim "no S-box
+    // index by key bytes" is machine-checked by ctgrind (cpu=x86_64 rows), not here.
+    const key = hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4");
+    const iv = hex("000102030405060708090a0b0c0d0e0f");
+    const pt = hex("6bc1bee22e409f96e93d7e117393172a");
+    const want = hex("f58c4c04d6e5f1ba779eabfb5f7bfbd6");
+    var out: [16]u8 = undefined;
+    _ = try encrypt(Aes256, &key, iv, &pt, &out);
+    try testing.expectEqualSlices(u8, &want, &out);
+    var back: [16]u8 = undefined;
+    _ = try decrypt(Aes256, &key, iv, &out, &back);
+    try testing.expectEqualSlices(u8, &pt, &back);
+    const e = Encryptor(Aes256).init(&key, iv);
+    const std_ctx = Aes256.initEnc(key);
+    try testing.expectEqualSlices(u8, std.mem.asBytes(&std_ctx), std.mem.asBytes(&e.ctx));
 }

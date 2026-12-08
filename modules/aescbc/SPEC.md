@@ -210,7 +210,7 @@ Run with `scripts/modtest aescbc`; the deterministic fuzz drivers run as `AESCBC
   unpadders), an in-place copy in either direction, the zero fill of a byte that is overwritten right after (X9.23
   and ISO 10126), and four boundary variants that only route a block through the tail buffer or the single-block loop
   (streaming `update`, the wide decrypt loop). Wipes and burns belong to the stack probe.
-- **Constant time:** ctgrind harness `src/ctgrind_harness.zig` over the five unpadders (one in-file context each, the accept/reject verdict the API returns anyway; 0 for `unpadZero`); rows in the card's Hardening line.
+- **Constant time:** the key schedule is `aesct`'s (table-free on std's software AES backend, std's own otherwise; AES-192 is `aes192`'s). ctgrind harness `src/ctgrind_harness.zig` over the five unpadders (one in-file context each, the accept/reject verdict the API returns anyway; 0 for `unpadZero`); rows in the card's Hardening line.
 - **Bench:** `zig build bench-aescbc` (`tools/bench.zig`, Go `crypto/cipher` and OpenSSL as foreign sides).
 
 - **Byte-exact vs. NIST SP800-38A**, both directions:
