@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-08** — `section_burn` (`opensshDecryptSection`) is 32 KiB on std's software AES backend (AES-256 contexts and bitsliced batches left key needles 13.2–25.7 KiB deep, ReleaseFast `-Dcpu=x86_64`); AES hardware unchanged.
 - **2026-12-08** — **NO CONSUMER-VISIBLE CHANGE:** the OpenSSH private-key reader (`aes256-ctr`/`aes256-cbc`) builds its AES-256 key schedule with `aesct` (new dependency) instead of std's `initEnc`/`initDec`, which on std's software AES backend (x86-64 without AES-NI/AVX, arm64 without the Crypto Extensions) indexes an S-box by the secret key bytes. Same bytes; the context is wiped after use.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** `generate`'s prime search (sieve table and reciprocals, `bytesModCt`, candidate drawer, `topBitsMatch`, `setBitBe`) and `bitLenBe`/`limbsToBe` moved into `montint.prime`, shared with `paillier` and `threshold_ecdsa`. A fixed seed yields bit-identical primes (golden test `generatePrime` pinned before the move); ctgrind counts unchanged.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** `der_writer.Builder.tlv` writes its identifier and minimal length through the new `asn1ber` module (`HeaderBytes`) instead of a private `encodeHeader`; every TLV is byte-identical. New dependency `asn1ber`.
