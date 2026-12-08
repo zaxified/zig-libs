@@ -1264,13 +1264,14 @@ test "mutation 2026-11-25: decoding a block with an empty dictionary allocates n
     try testing.expectEqualStrings("a", out[0..1]);
 }
 
-test "mutation 2026-12-08: a match of exactly the level's target is taken without weighing it" {
-    // `optTarget(10)` is 64: a match of that length is taken as it is. Here the
+test "mutation 2026-12-08: a match of exactly the level's target is weighed, not taken at once" {
+    // liblz4 takes a match without weighing it only when it is LONGER than
+    // `sufficientLen` (`firstMatch.len > sufficientLen`, 64 at level 10). Here the
     // match at the query's start is exactly 64 bytes (copy 1 continues with a
     // different byte), but one byte further in a longer one starts: 63 bytes of
     // copy 2 plus the 12 bytes `tt` the query repeats, 75 in all. Weighed, one
-    // literal and the 75-byte match would be the cheaper parse; taken as the
-    // rule says, the query starts with the 64-byte match.
+    // literal and the 75-byte match is the cheaper parse, and that is what a
+    // weighed 64-byte match gives (a `>=` rule would force the 64-byte one).
     var prng = std.Random.DefaultPrng.init(0xabc);
     const r = prng.random();
     var x: [64]u8 = undefined;
@@ -1309,6 +1310,6 @@ test "mutation 2026-12-08: a match of exactly the level's target is taken withou
         if (out_pos == query_start + 1 and q.ml == 75) weighed = true;
         out_pos += q.ml;
     }
-    try testing.expect(forced);
-    try testing.expect(!weighed);
+    try testing.expect(!forced);
+    try testing.expect(weighed);
 }
