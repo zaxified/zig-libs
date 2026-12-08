@@ -6,7 +6,7 @@
 
 **Scope:** mvp — libsignal v0.103.1 and the Signal specifications (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-12-06 (212/248, 36 eq) · src fc27477007325841
+**Audit:** review 2026-09-10 · mutation 2026-12-06 (212/248, 36 eq) · src 603be50b30e64edc
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget, clean; `doubleratchet-session` at `.scale` 2 = 100,000 runs, `doubleratchet-state` (state codec) 10,000 runs at `.scale` 2 on 2026-11-17, DOUBLERATCHET_FUZZ) · ct 2026-09-09 (ctgrind)
 
@@ -234,6 +234,7 @@ adherence to the spec's stated KDF constants and algorithm, exactly as
 X3DH's agreement is verified in the `x3dh` module. The AEAD/KDF choice is documented above so
 a caller who needs libsignal/Olm wire-compatibility knows it is NOT
 provided.
+- **Source re-pin 2026-12-08 (no run):** the only change under `src/` since the audit's src hash is a comment, `// secret-api-ok:` above `State.initBob` and `initSenderFromChain` (the dead-stack gate `check-secret-api`, back in CI that day). No code line changed, so no mutant was run; the counts and their date are unchanged, the src hash moved.
 
 ## Secret residue on the dead stack
 
