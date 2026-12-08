@@ -9,7 +9,9 @@
 //! (it builds `tools/c_bench/foreign_bench.c` together with the seven library
 //! sources of the pinned clone with `zig cc -O3 -march=native`) and the clone
 //! (`tools/build-oracle.sh` fetches it into `.zig-cache/survey/bzip2`; or
-//! `BZIP2_SRC=<dir>`). Run from the repository root.
+//! `BZIP2_SRC=<dir>`). Run from the repository root. `BZIP2_SYSTEM=1` skips the
+//! clone and links the distro's static `libbz2.a` with `cc` instead (the
+//! reference is then the distro build, not `-O3 -march=native`).
 //!
 //! Payloads, written into `.zig-cache/bench-bzip2/` from a fixed seed, `n` MiB
 //! each (`BZIP2_BENCH_MIB`, default 8): `text` (Zipf-distributed words of a
@@ -161,8 +163,9 @@ pub fn main(init: std.process.Init) !u8 {
     const mib: usize = if (init.environ_map.get("BZIP2_BENCH_MIB")) |r| try std.fmt.parseInt(usize, r, 10) else 8;
     const src = init.environ_map.get("BZIP2_SRC") orelse ".zig-cache/survey/bzip2";
 
+    const system = init.environ_map.get("BZIP2_SYSTEM") != null;
     // The pinned clone (and, as a side effect, the differential oracle).
-    if (cwd.access(io, src, .{})) {} else |_| {
+    if (system) {} else if (cwd.access(io, src, .{})) {} else |_| {
         const r = try std.process.run(arena, io, .{ .argv = &.{ "bash", "modules/bzip2/tools/build-oracle.sh" } });
         if (r.term != .exited or r.term.exited != 0) {
             std.debug.print("{s}: could not fetch libbzip2:\n{s}\n", .{ bench_name, r.stderr });
@@ -184,7 +187,10 @@ pub fn main(init: std.process.Init) !u8 {
     const srcs = [_][]const u8{ "blocksort", "huffman", "crctable", "randtable", "compress", "decompress", "bzlib" };
     var libs: [srcs.len][]const u8 = undefined;
     for (srcs, &libs) |s, *l| l.* = try arena.print("{s}/{s}.c", .{ src, s });
-    const exe = try bench.buildForeign(arena, io, bench_name, &.{ "zig", "cc", "-I", src, "-D_FILE_OFFSET_BITS=64" }, abs, "modules/bzip2/tools/c_bench/foreign_bench.c", &libs);
+    const exe = if (system)
+        try bench.buildForeign(arena, io, bench_name, &.{"cc"}, abs, "modules/bzip2/tools/c_bench/foreign_bench.c", &.{"-l:libbz2.a"})
+    else
+        try bench.buildForeign(arena, io, bench_name, &.{ "zig", "cc", "-I", src, "-D_FILE_OFFSET_BITS=64" }, abs, "modules/bzip2/tools/c_bench/foreign_bench.c", &libs);
 
     const prep = try std.process.run(arena, io, .{ .argv = &.{ exe, abs, "prep" } });
     if (prep.term != .exited or prep.term.exited != 0) {

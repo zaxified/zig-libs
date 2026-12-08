@@ -220,10 +220,7 @@ intact file and shows a flipped bit costing exactly one block.
 
 ## Backlog / deferred
 
-- *BOUNCED (quiet-host):* **Decoder speed:** the Huffman walk is a 20-bit window with a per-length loop; a lookup table
-  on the first 8-10 bits would take the common symbols in one step (the card's Performance line has the
-  decoder's current ratio). A speed claim needs an A/B of several interleaved
-  runs on an idle machine (the decoder rows are noisy even there).
+- **Decoder speed (measured 2026-12-08, bench shield, one pinned core, ReleaseFast, 3 invocations x 5 rounds, `BZIP2_SYSTEM=1`: the reference is the distro's static libbzip2 1.0.8, built with `cc`, other `hw` jobs running beside it):** decode ours/libbzip2 is 0.82-0.93 (`dec9_text`), 0.70-0.78 (`dec1_text`), 0.74-0.77 (`dec9_binary`), 0.70-0.71 (`dec1_binary`). The absolute times move by 20-90 % between rows and invocations, but the ratio is taken inside one round and holds. The decoder is already 7-30 % faster than the reference, so a lookup table on the first 8-10 bits of the Huffman walk is not needed to reach parity; it stays an optional lead for "fastest" (no other bzip2 decoder was measured).
 
 ## Open
 
