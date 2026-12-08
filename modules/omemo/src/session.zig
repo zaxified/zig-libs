@@ -101,6 +101,12 @@ pub const Session = struct {
     /// Active sessions: a message from the peer was decrypted (key-exchange wrapping stops).
     /// Passive sessions: always true.
     confirmed: bool,
+    /// XEP-0384 6: the last decrypted message was the FIRST one received for a new ratchet key and
+    /// carried a counter of 53 or more, so this device MUST send a heartbeat (an empty OMEMO message:
+    /// `payload.empty_key_material` through `encrypt`). Set by `decrypt`, `decryptKeyExchange` and
+    /// `initPassive`; cleared by the next successful `encrypt` (any message sent forwards the ratchet).
+    /// Persisted by `toBytes`. Read it with `heartbeatDue`.
+    heartbeat_due: bool,
     exchange: Exchange,
     ratchet: Ratchet,
 
@@ -135,6 +141,7 @@ pub const Session = struct {
         out.* = .{
             .initiation = .active,
             .confirmed = false,
+            .heartbeat_due = false,
             .exchange = .{ .ik = device.identity.wire_public, .ek = raw.ephemeral_key, .spk_id = peer.signed_prekey_id, .pk_id = peer.prekey_id },
             .ratchet = r,
         };
@@ -176,6 +183,7 @@ pub const Session = struct {
         errdefer sess.ratchet.deinit(allocator);
         sess.initiation = .passive;
         sess.confirmed = true;
+        sess.heartbeat_due = false;
         sess.exchange = .{ .ik = kx.ik, .ek = kx.ek, .spk_id = kx.spk_id, .pk_id = kx.pk_id };
         const plaintext = try sess.decryptInner(allocator, &kx.message, &inner, io);
         // The one-time prekey leaves the bundle only now: a forged key exchange cannot burn it.
@@ -217,7 +225,7 @@ pub const Session = struct {
         const inner_bytes = try inner.encode(allocator);
         defer allocator.free(inner_bytes);
         const am: wire.AuthenticatedMessage = .{ .mac = m.mac[0..wire.mac_length].*, .message = inner_bytes };
-        if (self.initiation == .active and !self.confirmed) {
+        const out: Encrypted = if (self.initiation == .active and !self.confirmed) blk: {
             const kx: wire.KeyExchange = .{
                 .pk_id = self.exchange.pk_id,
                 .spk_id = self.exchange.spk_id,
@@ -225,9 +233,10 @@ pub const Session = struct {
                 .ek = self.exchange.ek,
                 .message = am,
             };
-            return .{ .bytes = try kx.encode(allocator), .key_exchange = true };
-        }
-        return .{ .bytes = try am.encode(allocator), .key_exchange = false };
+            break :blk .{ .bytes = try kx.encode(allocator), .key_exchange = true };
+        } else .{ .bytes = try am.encode(allocator), .key_exchange = false };
+        self.heartbeat_due = false;
+        return out;
     }
 
     /// Decrypt the bytes of an `OMEMOAuthenticatedMessage` (a `<key>` without `kex`). Heap-owned
@@ -248,9 +257,25 @@ pub const Session = struct {
     }
 
     fn decryptInner(self: *Session, allocator: Allocator, am: *const wire.AuthenticatedMessage, inner: *const wire.Message, io: std.Io) doubleratchet.DecryptError![]u8 {
-        const pt = try self.ratchet.decrypt(allocator, inner.header(), inner.ciphertext, &am.mac, io);
+        const header = inner.header();
+        // The first message for a ratchet key is the one that makes the ratchet step: its key is not
+        // the current receiving key yet (a skipped message of an older chain never is).
+        const new_key = self.ratchet.dhr == null or !std.mem.eql(u8, &header.dh, &self.ratchet.dhr.?);
+        const pt = try self.ratchet.decrypt(allocator, header, inner.ciphertext, &am.mac, io);
         self.confirmed = true;
+        if (new_key and header.n >= heartbeat_counter) self.heartbeat_due = true;
         return pt;
+    }
+
+    /// XEP-0384 6: "When a client receives the first message for a given ratchet key with a counter of
+    /// 53 or higher, it MUST send a heartbeat message."
+    pub const heartbeat_counter: u32 = 53;
+
+    /// Whether this device MUST now send a heartbeat to the peer (see `heartbeat_due`): encrypt
+    /// `payload.empty_key_material` and send it as an empty OMEMO message. Unrelated to the
+    /// XEP's SHOULD to answer a fresh key exchange with an empty message, which stays the caller's.
+    pub fn heartbeatDue(self: *const Session) bool {
+        return self.heartbeat_due;
     }
 
     /// Messages sent / received in the current chains (XEP 6: "a counter of 53 or higher" on a first
@@ -275,7 +300,7 @@ pub const Session = struct {
         return head_len + self.ratchet.encodedLength();
     }
 
-    /// `version(1) || initiation(1) || confirmed(1) || ik(32) || ek(32) || spk_id(4 LE) || pk_id(4 LE) ||`
+    /// `version(1) || initiation(1) || flags(1: bit 0 confirmed, bit 1 heartbeat_due) || ik(32) || ek(32) || spk_id(4 LE) || pk_id(4 LE) ||`
     /// the doubleratchet version-2 state of `omemo_suite`. SECRET bytes: encrypt at rest, zero the buffer.
     pub fn toBytes(self: *const Session, out: []u8) Session.EncodeError![]u8 {
         return burn.run(burn.session_burn, Session.EncodeError![]u8, toBytesBody, .{ self, out });
@@ -286,7 +311,7 @@ pub const Session = struct {
         if (out.len < total) return error.NoSpaceLeft;
         out[0] = format_version;
         out[1] = @backingInt(self.initiation);
-        out[2] = @intFromBool(self.confirmed);
+        out[2] = @as(u8, @intFromBool(self.confirmed)) | (@as(u8, @intFromBool(self.heartbeat_due)) << 1);
         out[3..35].* = self.exchange.ik;
         out[35..67].* = self.exchange.ek;
         std.mem.writeInt(u32, out[67..71], self.exchange.spk_id, .little);
@@ -301,7 +326,7 @@ pub const Session = struct {
     }
 
     fn fromBytesBody(allocator: Allocator, bytes: []const u8, out: *Session) Session.DecodeError!void {
-        if (bytes.len < head_len or bytes[0] != format_version or bytes[1] > 1 or bytes[2] > 1) return error.InvalidSession;
+        if (bytes.len < head_len or bytes[0] != format_version or bytes[1] > 1 or bytes[2] > 3) return error.InvalidSession;
         var r: Ratchet = undefined;
         Ratchet.fromBytes(allocator, bytes[head_len..], &r) catch |e| switch (e) {
             error.InvalidState => return error.InvalidSession,
@@ -309,7 +334,8 @@ pub const Session = struct {
         };
         out.* = .{
             .initiation = @fromBackingInt(@intCast(bytes[1])),
-            .confirmed = bytes[2] == 1,
+            .confirmed = bytes[2] & 1 != 0,
+            .heartbeat_due = bytes[2] & 2 != 0,
             .exchange = .{
                 .ik = bytes[3..35].*,
                 .ek = bytes[35..67].*,

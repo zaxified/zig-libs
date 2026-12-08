@@ -47,9 +47,9 @@ Surveyed 2026-12-06 from public sources only (source and the XEP text read, noth
 | Skipped keys: 1000 per message, 1000 per session, FIFO eviction | fixed in the comptime suite (`max_skip` = `max_skip_store` = 1000) | configurable, both default 1000 (`max_num_per_message_skipped_keys`) | — | even at the default; the knob is not exposed (the XEP fixes 1000 as MAX_SKIP, so no gap) |
 | Payload layer (XEP 4.4): random key, HKDF, AES-256-CBC, HMAC tag, `key ‖ tag` in the ratchet message | `payload.zig` | `encrypt_plaintext`, `decrypt_plaintext` | — | even |
 | Empty OMEMO message (heartbeat / key-exchange confirmation) | `payload` empty form, `Received.empty` | `encrypt_empty`, `make_empty` | — | even |
-| Heartbeat rule (XEP MUST: first message for a ratchet key with counter >= 53) | counters exposed (`sendingChainLength`, `receivingChainLength`); no predicate, no "first message for this ratchet key" flag | the manager implements it | — | **behind**, tiny: Backlog |
+| Heartbeat rule (XEP MUST: first message for a ratchet key with counter >= 53) | `Session.heartbeatDue()` (set by a decrypt whose message is the first for a new ratchet key and has `n >= heartbeat_counter` = 53, cleared by the next `encrypt`, persisted in the session codec's flags byte) | the manager implements it | — | even (since 2026-12-08); sending the empty message stays the caller's |
 | Automatic empty reply after a key exchange (XEP SHOULD) | the caller sends it; `confirmed` tells when | the manager does it | not verified for clients | excluded (policy/IO; the primitive is there) |
-| Device label signature (`labelsig`) | `Device.signLabel`; no verifier | `sign_own_label`, `verify_label_signature` | — | **behind**, tiny: Backlog (the XEP MUST: ignore a label without a valid signature) |
+| Device label signature (`labelsig`) | `Device.signLabel`, `Device.verifyLabel` (strict Ed25519 as `Bundle.verify`) | `sign_own_label`, `verify_label_signature` | — | even (since 2026-12-08) |
 | Device list, PEP publish / subscribe, bundle fetch, device id uniqueness check | none | the manager (callbacks for the PEP I/O) | Smack, Dino | excluded: I/O and XMPP stack |
 | XML serialisation of device list, bundle, `<encrypted>` (`<keys jid>`, `<key rid kex>`, `<payload>`) and base64 | none (bytes in, bytes out) | `twomemo.etree` (ElementTree) | Smack, Dino do their own | **behind**: Backlog |
 | SCE envelope (XEP-0420: rpad, from, to, time) | none | not found in python-omemo / twomemo (inferred; SCE is done by the XMPP library on top) | — | excluded here; separate XEP |
@@ -168,12 +168,9 @@ the verdict run above (Debug build only), performance; the prebuilt native wheel
 ## Backlog / deferred
 
 - Stack probe (`testkit.stackprobe`) to size the burns.
-- Mutation run over the module.
 - Oracle case: skipped-key eviction past 1000 stored keys.
 - XEdDSA verification for legacy peers, only if legacy 0.3 is ever taken on.
 - **XML and base64 codecs for the three XEP-0384 payloads** (device list with `labelsig`, bundle with `ik`/`spk`/`spks`/`prekeys`, the `<encrypted>` element with `<header sid>`, `<keys jid>`, `<key rid kex>`, `<payload>`): python-twomemo ships exactly this as `etree.py` (about 380 lines), and every consumer writes it again. Needs a writer for the `xml` module (a parser today) or plain string building, plus `b64ct`. Why it matters: it is the line between "bytes" and "usable by an XMPP library". Size: medium (about 400 lines plus golden XML from the XEP's examples and the oracle).
-- **`needsHeartbeat`-style helper for the XEP's heartbeat MUST** (counter 53 on the first message of a ratchet key): `Session` exposes the chain counters but not a first-message-of-this-ratchet-key flag, and a consumer that gets this wrong never forwards the ratchet. Size: tiny (a flag plus a constant, one test, a paragraph in the README).
-- **`Device.verifyLabel(identity_key, label, signature)`**: XEP-0384 5.3.1 says a label without a valid `labelsig` MUST be ignored; python-twomemo has `verify_label_signature`, this module can only sign. Size: tiny (Ed25519 verify over the UTF-8 label, strict as in `Bundle.verify`).
 - **A second oracle against a non-Python implementation** (Dino's libomemo-c, GPL-3.0: run as a foreign oracle only, never read into the module, per the licence policy; its signing path is XEd25519 and its identity form differs, which the python oracle cannot exercise). Not byte-compared in this survey. Size: medium.
 - XEP-0420 SCE envelope helpers (rpad, `from`, `to`, `time`): a separate XEP, probably its own small module; recorded so it is not forgotten. Size: small.
 

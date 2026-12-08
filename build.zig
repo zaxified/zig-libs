@@ -439,7 +439,7 @@ pub const module_list = [_]Module{
     .{ .name = "mls", .libs = &.{"crypto"}, .deps = &.{ "hpke", "aesgcm", "p256", "p384", "p521", "ed448", "ct25519" }, .test_deps = &.{"testkit"} },
     .{ .name = "megolm", .libs = &.{"crypto"}, .deps = &.{ "aescbc", "entropy", "chachapoly", "b64ct", "ct25519" }, .test_deps = &.{"testkit"} },
     .{ .name = "olm", .libs = &.{"crypto"}, .deps = &.{ "doubleratchet", "aescbc", "b64ct", "entropy", "ct25519" }, .test_deps = &.{"testkit"} },
-    .{ .name = "omemo", .libs = &.{"crypto"}, .deps = &.{ "x3dh", "doubleratchet", "aescbc", "entropy" }, .test_deps = &.{"testkit"} },
+    .{ .name = "omemo", .libs = &.{"crypto"}, .deps = &.{ "x3dh", "doubleratchet", "aescbc", "ct25519", "entropy" }, .test_deps = &.{"testkit"} },
     .{ .name = "ebpf", .libs = &.{"net"}, .deps = &.{"netlink"}, .test_deps = &.{"testkit"} },
     .{ .name = "xdp-classifier", .libs = &.{"net"}, .deps = &.{"ebpf"}, .test_deps = &.{"testkit"} },
     .{ .name = "ecvrf", .libs = &.{"crypto"}, .deps = &.{ "ct25519", "sha2", "p256", "voprf" }, .test_deps = &.{"testkit"} },
