@@ -346,11 +346,7 @@ current figures, with their date, are the card's `**Performance:**` line; they a
 
 ## Backlog / deferred
 
-- *BOUNCED (quiet-host):* **Performance leftovers** (every counted row of the card's Performance line is <= 0.86x CIRCL):
-  `powC1` in `sqrt_ratio` is a plain square-and-multiply (an addition chain
-  would cut it), and the composite sums use one `mulPublic` per term instead
-  of a multi-scalar multiply. "fastest" is unmeasured: facebook/voprf (Rust)
-  would be the second implementation. Both are micro-optimisations (an addition chain for `powC1`, a multi-scalar multiply for the composite sums) whose effect on a row already at 0.18-0.86x the reference needs a quiet-machine A/B; the "fastest" figure needs facebook/voprf's API driven through a Rust harness with the same interop pre-checks as `tools/bench.zig`.
+- **Performance leftovers (measured 2026-12-08, bench shield, one pinned core, ReleaseFast, 3 full runs of `bench-voprf`, other `hw` jobs running beside it):** ours/CIRCL v1.6.1, worst row per suite: ristretto255 0.69-0.79, P-256 0.85-1.00 (the 1.00 was one run of `p256_oprf_finalize`; the other two runs 0.85 and 0.86), P-384 0.49-0.58, P-521 0.20-0.21; best row 0.17-0.18. So every counted row is at or below CIRCL, and the worst row (P-256 OPRF finalize / blindEval) moves 0.84-1.00 between runs. Open levers, none needed for P2: `powC1` in `sqrt_ratio` is a plain square-and-multiply (an addition chain would cut it), and the composite sums use one `mulPublic` per term instead of a multi-scalar multiply (the VOPRF/POPRF finalize and blindEval rows, 0.69-0.78 on P-256, are where it would show). "fastest" is unmeasured: facebook/voprf (Rust, crate `voprf` 0.5.0) would be the second implementation and needs a Rust harness with the same interop pre-checks as `tools/bench.zig`.
 
 ## Anchoring
 
