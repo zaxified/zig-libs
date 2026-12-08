@@ -690,6 +690,7 @@ test {
     _ = @import("oracle_ext_test.zig");
     _ = @import("value.zig");
     _ = @import("write.zig");
+    _ = @import("mutation_test.zig");
 }
 
 test "an mc skin: sections, later lines win, `;` inside values" {

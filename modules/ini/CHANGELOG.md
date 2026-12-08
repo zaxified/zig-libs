@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-08** — **Tests:** whole-module mutation run (555 mutants: 509 killed, 46 equivalent or unobservable). New `src/mutation_test.zig` pins the documented edges the run found untested (list tab trimming, locale lookup at 500 bytes, interpolation limits, `quote`, `Document.write` refusals, BOM, skipped bare-key tail, CRLF edges, anchor repair, indentation guard). No code change.
+
 - **2026-11-21** — **Faster:** `Document.write` checks a plain one-line entry (plain key, plain value, a blank-padded separator from `Options.separators`) with byte classes instead of copying the line and reading it back through the classifier; every other entry goes the long way as before. Output and refusals are unchanged. Interleaved A/B on a 6000-entry document, ReleaseFast: 1.9x faster (spread under 10 %).
 
 - **2026-11-21** — **Added:** `Editor.compact` (frees the memory replaced lines and failed edits left in the arena by re-reading the edited text into a fresh one; unchanged on `error.OutOfMemory`; slices from `get` taken before it dangle) and `Editor.memoryUsed`. Additive; nothing existing changes.
