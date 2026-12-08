@@ -57,8 +57,11 @@ pub const record_burn = if (soft_aes) 16 * 1024 else 8 * 1024;
 
 /// `installApplicationKeys`: two HKDF expansions per direction (2.1 KiB), and
 /// on the software AES backend the GCM context set-up (up to 512 B of residue
-/// below 8 KiB, AES-256-GCM, same measurement), so 12 KiB there.
-pub const install_burn = if (soft_aes) 12 * 1024 else 8 * 1024;
+/// below 8 KiB, AES-256-GCM, same measurement). Re-measured 2026-12-08 after
+/// aesgcm/aesccm moved their key schedules to `aesct`: the client's
+/// `installApplicationSecrets` reaches 25 215 B (10 B of residue below a
+/// 12 KiB burn, every suite), so 28 KiB there.
+pub const install_burn = if (soft_aes) 28 * 1024 else 8 * 1024;
 
 /// std compiled its software AES backend (bitsliced rounds, packed keys).
 const soft_aes = @import("aesct").soft_backend;
@@ -79,6 +82,10 @@ pub const aead_burn = 4 * 1024;
 /// `aead.encryptSequenceNumberAes` (the stateless form holds one AES context:
 /// 240 B on AES hardware, ~4 KiB with the bitsliced packed keys on the
 /// software backend) and `encryptSequenceNumberAesCtx` (std's bitsliced batch
-/// buffers on the software backend). Sized by `stackprobe2_test.zig`.
+/// buffers on the software backend). Sized by `stackprobe2_test.zig`: on the
+/// software backend the stateless AES-256 form (the context now built by
+/// `aesct`, whose own schedule burn runs inside) dirties 24 991 B and left
+/// the key 8.4 KiB deep under an 8 KiB burn (ReleaseFast `-Dcpu=x86_64`,
+/// 2026-12-08), so 28 KiB there.
 pub const sn_burn = if (!@import("std").crypto.core.aes.has_hardware_support and
-    @import("std").options.side_channels_mitigations != .none) 8 * 1024 else 1024;
+    @import("std").options.side_channels_mitigations != .none) 28 * 1024 else 1024;

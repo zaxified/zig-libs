@@ -993,12 +993,6 @@ into a duplicate of the no-retry test if the exchange stops taking effect.
 
 ## Backlog / deferred
 
-- **Dead stack on the software AES backend (found 2026-12-08, pre-existing).** `scripts/modtest dtls
-  -Doptimize=ReleaseFast -Dcpu=x86_64` (std's software AES: bitsliced batches, packed keys; no CI lane runs this
-  combination) is red in the stack probes: on `main` at 627214543 6 tests (`stackprobe_test` full-handshake and
-  residue rule, `stackprobe2` `Protection(Aes128Gcm).unprotect` 7871 B dirtied vs a 4 KiB `aead_burn`,
-  `stackprobe4` PSK/KeyUpdate, `installApplicationKeys` 13823 B vs 8671 B, certificate/tickets). The 2026-12-08
-  change sized `record_burn`/`install_burn` for that backend (send/recv rows clean now) and leaves 5: `aead_burn`
-  for the soft AES-GCM paths and the `installApplicationKeys`/KeyUpdate entry burns, whose body there runs the
-  aesgcm/aesct context set-up (~25 KiB deep). Needs: each burn sized from the soft measurement (as `aes192`/`aesct`
-  key theirs on `aesct.soft_backend`), then a portable stack-probe lane or at least a recorded local run.
+- **Software-AES stack-probe lane.** The dead-stack burns are sized for std's software AES backend since
+  2026-12-08 (see CHANGELOG); `scripts/modtest dtls -Doptimize=ReleaseFast -Dcpu=x86_64` is green locally (553
+  pass) but no CI lane runs that combination — a portable stack-probe lane would keep it green.

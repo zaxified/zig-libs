@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-08** — Dead stack on std's software AES backend: `install_burn` and `sn_burn` are 28 KiB there (`installApplicationSecrets` reached 25.2 KiB, the stateless AES-256 sequence-number mask 25.0 KiB, ReleaseFast `-Dcpu=x86_64`); with the aesgcm/aesccm burns sized the same day, the 5 stack probes that were red on that backend pass (553/553). AES hardware unchanged.
 - **2026-12-08** — The AES sequence-number mask (RFC 9147 §4.2.3) runs on a context built once per epoch
   (`DirKeys.sn_aes`, expanded in `installDir`, wiped with the epoch's keys) instead of expanding `sn_key` per record,
   and every AES expansion of `sn_key` (the per-epoch context and the stateless `aead.encryptSequenceNumberAes`) now
