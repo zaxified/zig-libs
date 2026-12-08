@@ -131,9 +131,11 @@ card's `**Audit:**` line is the current review/mutation state.
 
 - **Scope survey** (SURVEY-PLAYBOOK.md): RustCrypto `aes` (fixsliced software backend, runtime AES-NI
   detection), BearSSL `aes_ct64`, Go `crypto/aes`. Needs one survey session.
-- **Adopt in the AES consumers that expand keys per message** on the software backend (`aesgcm`'s generic
-  backend and stateless paths, `aescbc`, `aeskw`, `aesccm`, `dtls`'s sequence-number mask): each moves from
-  std's `initEnc` to `aesct.Aes*.initEnc*`; their ctgrind `cpu=x86_64` rows then lose the `soft.zig`
-  `sbox_lookup` contexts. `dtls` first (its backlog item 994).
+- **Adoption: done 2026-12-08.** `aesgcm` (generic backend + the stateless API on the software backend),
+  `aescbc`, `aeskw` (KEK now expanded once per call), `aesccm`, `dtls`, `quic-crypto` (header protection),
+  `zipstream`, `rsa` (openssh section), `aeadframe` (`AesGcmChannel` on `aesgcm`). Their dead-stack burns are sized
+  for the software backend (bodies ~20–26 KiB deep there; the probes were red before). The remaining direct std AES
+  key expansions in the collection are test oracles. Every module that takes `aesgcm` (tls*, hpke, noise, mls, ssh,
+  …) inherits the CT schedule. Open: a CI lane running the stack probes with `-Dcpu=x86_64` (none does today).
 - **Performance row** for `initEnc` against std's soft `initEnc` (the circuit costs more than a masked load
   per byte; once per key).

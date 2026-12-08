@@ -1594,7 +1594,8 @@ fn arrRepeat(comptime T: type, comptime unit: []const T, comptime n: usize) [uni
 
 test "key schedule via aesct: NIST SP800-38A F.2.5 CBC-AES256 and a context equal to std's" {
     // The schedule is `aesct`'s (table-free on std's software backend); the claim "no S-box
-    // index by key bytes" is machine-checked by ctgrind (cpu=x86_64 rows), not here.
+    // index by key bytes" is machine-checked by aesct's own ctgrind rows (schedule/enc/dec,
+    // also with CTGRIND_CPU=x86_64), not here: aescbc's harness covers only the unpadders.
     const key = hex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4");
     const iv = hex("000102030405060708090a0b0c0d0e0f");
     const pt = hex("6bc1bee22e409f96e93d7e117393172a");
