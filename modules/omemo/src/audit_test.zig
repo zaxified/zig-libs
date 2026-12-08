@@ -4,7 +4,8 @@
 //! first schemata run (id boundaries, the strict state decoders, the size limits of the three
 //! protobuf messages, the payload limits, the session accessors). Expected values come from the
 //! XEP-0384 rules, the layouts documented in the file comments and the limits named in the
-//! sources, never from running the code under test.
+//! sources, never from running the code under test. The wave-3 section at the end (2026-12-08) adds
+//! `Device.verifyLabel` and the heartbeat rule, from the same sources.
 
 const std = @import("std");
 const omemo = @import("root.zig");
@@ -522,12 +523,12 @@ test "audit: chain length accessors and the key-exchange wrapping rules" {
     const out = try s2.encrypt(gpa, "from a passive session");
     defer gpa.free(out.bytes);
     try testing.expect(!out.key_exchange);
-    // codec refusals: version, initiation byte, confirmed byte
+    // codec refusals: version, initiation byte, flags byte (bits 0-1 only)
     var r: Session = undefined;
-    for ([_]usize{ 0, 1, 2 }) |at| {
+    for ([_]usize{ 0, 1, 2 }, [_]u8{ 2, 2, 4 }) |at, v| {
         const dmg = try gpa.dupe(u8, enc);
         defer gpa.free(dmg);
-        dmg[at] = 2;
+        dmg[at] = v;
         try testing.expectError(error.InvalidSession, Session.fromBytes(gpa, dmg, &r));
     }
 
@@ -798,4 +799,170 @@ test "audit: deinit leaves none of the device's signed-prekey secrets in the str
     for ([_]*const [32]u8{ &cur, &old }) |secret| {
         try testing.expect(std.mem.indexOf(u8, &after, secret) == null);
     }
+}
+
+// ── wave 3 (2026-12-08): label signatures and the heartbeat rule ────────
+// Expected values from XEP-0384 5.3.1 (labelsig) and 6 (heartbeat at counter 53).
+
+test "verifyLabel: honest signature passes; other label, key, signature or a non-point key fails" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var d: Device = undefined;
+    Device.init(io, 0, &d);
+    defer d.deinit(gpa);
+    var other: Device = undefined;
+    Device.init(io, 1, &other);
+    defer other.deinit(gpa);
+    const label = "Laptop \u{1F4BB} kitchen";
+    const sig = d.signLabel(label);
+    try testing.expect(Device.verifyLabel(d.identityKey(), label, sig));
+    try testing.expect(Device.verifyLabel(d.identityKey(), "", d.signLabel("")));
+    try testing.expect(!Device.verifyLabel(d.identityKey(), "Laptop \u{1F4BB} kitcheN", sig));
+    try testing.expect(!Device.verifyLabel(other.identityKey(), label, sig));
+    try testing.expect(!Device.verifyLabel(d.identityKey(), label, other.signLabel(label)));
+    for (0..64) |i| {
+        var bad = sig;
+        bad[i] ^= 0x01;
+        try testing.expect(!Device.verifyLabel(d.identityKey(), label, bad));
+    }
+    // y = p - 1 = 2^255 - 20 (sign bit clear) is the point (0, -1) of order 2: a small-order key.
+    var small: [32]u8 = @splat(0xff);
+    small[0] = 0xec;
+    small[31] = 0x7f;
+    try testing.expect(!Device.verifyLabel(small, label, sig));
+    // The all-zero signature (R = 0, s = 0) never verifies.
+    try testing.expect(!Device.verifyLabel(d.identityKey(), label, @splat(0)));
+}
+
+test "verifyLabel: a signature whose R is the identity point is refused" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var d: Device = undefined;
+    Device.init(io, 0, &d);
+    defer d.deinit(gpa);
+    // R = the identity (y = 1), s = 0: the strict rules refuse a small-order R whatever the key.
+    var sig: [64]u8 = @splat(0);
+    sig[0] = 1;
+    try testing.expect(!Device.verifyLabel(d.identityKey(), "x", sig));
+}
+
+const HeartbeatPair = struct {
+    p: Pair,
+    sb: Session,
+
+    fn deinit(h: *HeartbeatPair) void {
+        h.sb.deinit(gpa);
+        h.p.deinit();
+    }
+};
+
+/// Alice -> Bob key exchange (counter 0), Bob builds his passive session from it.
+fn heartbeatSetup(io: std.Io, out: *HeartbeatPair) !void {
+    try setup(io, &out.p);
+    errdefer out.p.deinit();
+    const kx = try out.p.sa.encrypt(gpa, "hello");
+    defer gpa.free(kx.bytes);
+    try testing.expect(kx.key_exchange);
+    gpa.free(try Session.initPassive(&out.p.bob, gpa, kx.bytes, io, &out.sb));
+}
+
+test "heartbeat: none for a key exchange at counter 0 or for counters >= 53 on a known chain" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var h: HeartbeatPair = undefined;
+    try heartbeatSetup(io, &h);
+    defer h.deinit();
+    try testing.expect(!h.sb.heartbeatDue());
+    try testing.expect(!h.p.sa.heartbeatDue());
+    // Alice's counters 1..60 on the chain Bob already knows: not the first message for that key.
+    for (1..61) |_| {
+        const m = try h.p.sa.encrypt(gpa, "more");
+        defer gpa.free(m.bytes);
+        gpa.free(try Session.decryptKeyExchange(&h.sb, gpa, m.bytes, io));
+        try testing.expect(!h.sb.heartbeatDue());
+    }
+    try testing.expectEqual(@as(?u32, 61), h.sb.receivingChainLength());
+}
+
+/// Bob sends `count` messages on a fresh sending chain (counters 0..count-1); the caller frees them.
+fn bobSends(h: *HeartbeatPair, count: usize, out: [][]u8) !void {
+    for (out[0..count]) |*slot| {
+        const m = try h.sb.encrypt(gpa, "from bob");
+        try testing.expect(!m.key_exchange);
+        slot.* = m.bytes;
+    }
+}
+
+test "heartbeat: first message of a new ratchet key at counter 53 sets it, 52 does not" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    inline for (.{ 52, 53 }) |first| {
+        var h: HeartbeatPair = undefined;
+        try heartbeatSetup(io, &h);
+        defer h.deinit();
+        var msgs: [first + 1][]u8 = undefined;
+        try bobSends(&h, first + 1, &msgs);
+        defer for (msgs) |m| gpa.free(m);
+        // Alice receives Bob's chain out of order: counter `first` arrives first.
+        gpa.free(try h.p.sa.decrypt(gpa, msgs[first], io));
+        try testing.expectEqual(first >= Session.heartbeat_counter, h.p.sa.heartbeatDue());
+        // The skipped messages of the same key follow; they never set nor clear the flag.
+        for (msgs[0..first]) |m| {
+            gpa.free(try h.p.sa.decrypt(gpa, m, io));
+            try testing.expectEqual(first >= Session.heartbeat_counter, h.p.sa.heartbeatDue());
+        }
+    }
+}
+
+test "heartbeat: survives toBytes/fromBytes, cleared by the next encrypt, not by a failed decrypt" {
+    var threaded = testIo();
+    defer threaded.deinit();
+    const io = threaded.io();
+    var h: HeartbeatPair = undefined;
+    try heartbeatSetup(io, &h);
+    defer h.deinit();
+    var msgs: [60][]u8 = undefined;
+    try bobSends(&h, 60, &msgs);
+    defer for (msgs) |m| gpa.free(m);
+    gpa.free(try h.p.sa.decrypt(gpa, msgs[59], io));
+    try testing.expect(h.p.sa.heartbeatDue());
+    // a damaged message changes nothing
+    {
+        const dmg = try gpa.dupe(u8, msgs[10]);
+        defer gpa.free(dmg);
+        dmg[dmg.len - 1] ^= 1;
+        if (h.p.sa.decrypt(gpa, dmg, io)) |pt| {
+            gpa.free(pt);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        try testing.expect(h.p.sa.heartbeatDue());
+    }
+    // persisted in bit 1 of the flags byte, next to `confirmed` (bit 0)
+    const buf = try gpa.alloc(u8, h.p.sa.encodedLength());
+    defer {
+        std.crypto.secureZero(u8, buf);
+        gpa.free(buf);
+    }
+    const enc = try h.p.sa.toBytes(buf);
+    try testing.expectEqual(@as(u8, 3), enc[2]);
+    var back: Session = undefined;
+    try Session.fromBytes(gpa, enc, &back);
+    defer back.deinit(gpa);
+    try testing.expect(back.heartbeatDue());
+    try testing.expect(back.confirmed);
+    // the heartbeat itself: an empty OMEMO message; Bob reads it as such and owes nothing
+    const hb = try back.encrypt(gpa, &payload.empty_key_material);
+    defer gpa.free(hb.bytes);
+    try testing.expect(!back.heartbeatDue());
+    try testing.expect(!hb.key_exchange);
+    const got = try h.sb.decrypt(gpa, hb.bytes, io);
+    defer gpa.free(got);
+    try testing.expectEqualSlices(u8, &payload.empty_key_material, got);
+    try testing.expect(!h.sb.heartbeatDue());
+    const enc2 = try back.toBytes(buf);
+    try testing.expectEqual(@as(u8, 1), enc2[2]);
 }

@@ -29,7 +29,8 @@ var bundle = try bob.bundle(gpa);                      // publish it (the caller
 const peer = try bundle.pick(io);                      // random prekey; refuses a bad signature
 var alice_session: omemo.Session = undefined;
 try omemo.Session.initActive(&alice, &peer, io, &alice_session);
-const sealed = try omemo.payload.encrypt(gpa, io, sce_envelope);
+var sealed: omemo.payload.Encrypted = undefined;               // holds the payload key: through `out`
+try omemo.payload.encryptInto(gpa, io, sce_envelope, &sealed);
 const km = sealed.key_material.toBytes();
 const first = try alice_session.encrypt(gpa, &km);     // first.key_exchange == true until Bob answers
 // Bob, from <key kex='true'>:
@@ -41,6 +42,11 @@ that sender device before trusting the session (the module binds to whatever ide
 carries), and check `matchesKeyExchange` on a stored session before replacing it (a replayed key exchange
 builds a fresh session while its one-time prekey is stored); call `deleteHiddenPreKeys` after the catch-up.
 
+After every successful decrypt, check `session.heartbeatDue()`: when it is true the XEP requires a
+heartbeat, so encrypt `omemo.payload.empty_key_material` and send it as an empty OMEMO message (the
+flag clears on the next `encrypt`, and survives `toBytes`/`fromBytes`). A peer's device-list label is
+shown only when `omemo.Device.verifyLabel(identity_key, label, labelsig)` holds (XEP-0384 5.3.1).
+
 `example/main.zig` is the whole conversation including an empty answer, a saved and restored
 session and a refused tampered message. Secrets cross the API by pointer and `out` parameter
 and every entry point zeroes the stack it used; encoded devices and sessions are plaintext
@@ -51,7 +57,7 @@ secret material, encrypting them at rest is the caller's job.
 ```
 omemo → x3dh (omemo_profile: "OMEMO X3DH", mandatory one-time prekey, Ed25519 identity)
       → doubleratchet (omemo_suite: "OMEMO Root Chain", AES-256-CBC + HMAC-SHA-256/16, 1000 skipped keys)
-      → aescbc, entropy
+      → aescbc, ct25519 (strict Ed25519 for verifyLabel), entropy
 ```
 
 ## Verify

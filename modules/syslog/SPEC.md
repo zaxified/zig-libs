@@ -234,8 +234,7 @@ Run `scripts/modtest syslog`; the interop oracles are `zig build interop-syslog`
 
 ## Backlog / deferred
 
-- **A mutation run over `parse.zig`, `logger.zig`, `ReconnectingEmitter` and `sendThroughMemfd`:** the card's
-  mutation score predates this surface (swept, fuzzed and blind-reviewed, not mutation-tested).
+None open.
 
 ## Anchoring
 

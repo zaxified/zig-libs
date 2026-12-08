@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const x3dh = @import("x3dh");
+const ct25519 = @import("ct25519");
 const entropy = @import("entropy");
 const burn = @import("burn.zig");
 
@@ -412,6 +413,19 @@ pub const Device = struct {
 
     fn signLabelBody(self: *const Device, label: []const u8) [signature_length]u8 {
         return (self.identity.ed25519.sign(label, null) catch unreachable).toBytes();
+    }
+
+    /// Check a peer's `labelsig` (XEP-0384 5.3.1): Ed25519 under the device's identity key (Ed25519
+    /// form, as published in its bundle) over the UTF-8 bytes of `label`. The XEP: "The label attribute
+    /// MUST be ignored if no labelsig attribute is present or the signature does not pass validation" —
+    /// show the label only when this returns true. Strict as `Bundle.verify` (canonical key, no
+    /// small-order key or `R`, cofactorless; ed25519-dalek's `verify_strict`): every honest
+    /// `signLabel` output passes.
+    // secret-api-ok: identity_key is the peer's PUBLISHED Ed25519 identity key, label and signature are public wire data.
+    pub fn verifyLabel(identity_key: [key_length]u8, label: []const u8, signature: [signature_length]u8) bool {
+        const pk = Ed25519.PublicKey.fromBytes(identity_key) catch return false;
+        ct25519.verifyEd25519Dalek(signature, label, pk.bytes) catch return false;
+        return true;
     }
 
     // ── persistence ───────────────────────────────────────────────────────

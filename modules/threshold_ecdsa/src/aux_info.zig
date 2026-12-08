@@ -117,55 +117,17 @@ pub const Primes = struct {
 /// requirement without a Lucas test is 44; 64 as the module's other prime searches.
 const safe_prime_mr_rounds = 64;
 
-/// One safe prime `p = 2x + 1` of exactly `bits` bits into `out` (see `Primes.generate`).
-/// `bits` a multiple of 8, at least 128 (every candidate then exceeds the sieve's largest
-/// prime, so a zero remainder is a proper factor). Composed from `montint.prime`
-/// (`sieveRejectsCt`) and `DynModint.isProbablePrime`; montint has no safe-prime drawer of
-/// its own (montint SPEC § "Backlog / deferred"). Does NOT burn the stack: Montgomery
-/// temporaries of the kept prime stay there — call `Primes.generate`, or `burn.stack`
-/// after it.
+/// One safe prime `p = 2x + 1` of exactly `bits` bits into `out` (see `Primes.generate`):
+/// `montint.prime.generateSafe` (fast-paillier's `generate_safe_prime` shape: x of `bits − 1`
+/// bits, top bit set, odd; one sieve pass over x and p; Miller-Rabin on x, then p). `bits` a
+/// multiple of 8, at least 128. Does NOT burn the stack: Montgomery temporaries of the kept
+/// prime stay there — call `Primes.generate`, or `burn.stack` after it.
 pub fn generateSafePrime(comptime bits: usize, random: std.Random, out: *Int) void {
     comptime std.debug.assert(bits % 8 == 0 and bits >= 128);
-    const len = bits / 8;
-    const D = montint.DynModint(bits);
-    var x: [len]u8 = undefined;
-    var p: [len]u8 = undefined;
-    defer std.crypto.secureZero(u8, &x);
+    var p: [bits / 8]u8 = undefined;
     defer std.crypto.secureZero(u8, &p);
-    while (true) {
-        // x: bits − 1 bits, top bit (bits − 2) set, odd (`assign_random_bits(bits − 1)`,
-        // `set_bit(bits − 2)`, `|= 1`)
-        random.bytes(&x);
-        x[0] &= 0x7f;
-        x[0] |= 0x40;
-        x[len - 1] |= 1;
-        // p = 2x + 1 (x < 2^(bits−1): no carry out)
-        var carry: u8 = 1;
-        var k: usize = len;
-        while (k > 0) {
-            k -= 1;
-            p[k] = (x[k] << 1) | carry;
-            carry = x[k] >> 7;
-        }
-        // the crate's sieve: x mod r ∉ {0, (r − 1)/2} ⇔ r ∤ x and r ∤ 2x + 1
-        const sx = montint.prime.sieveRejectsCt(&x);
-        const sp = montint.prime.sieveRejectsCt(&p);
-        if (sx or sp) continue;
-        if (!isProbablePrimeBE(D, &x, bits - 1, random)) continue;
-        if (!isProbablePrimeBE(D, &p, bits, random)) continue;
-        out.* = Int.fromMagnitudeBE(false, &p) catch unreachable;
-        return;
-    }
-}
-
-/// Miller-Rabin on a big-endian candidate of exactly `nbits` bits (odd), constant time in
-/// its value along a prime's path (`DynModint.isProbablePrime`).
-fn isProbablePrimeBE(comptime D: type, be: []const u8, nbits: usize, random: std.Random) bool {
-    var v = D.loadBE(be) catch return false;
-    defer std.crypto.secureZero(u64, &v);
-    var m = D.fromLimbsBits(&v, nbits) catch return false;
-    defer std.crypto.secureZero(u8, std.mem.asBytes(&m));
-    return m.isProbablePrime(random, safe_prime_mr_rounds);
+    montint.prime.generateSafe(montint.DynModint(bits), random, bits, &p, safe_prime_mr_rounds);
+    out.* = Int.fromMagnitudeBE(false, &p) catch unreachable;
 }
 
 /// Ring-Pedersen parameters from the secret primes `p̂`, `q̂`, as the crate's
