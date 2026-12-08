@@ -510,7 +510,7 @@ pub fn endpointOffers(config: Config, policy_uri: []const u8, mode: services.Mes
 /// The `UserTokenPolicy` an endpoint list advertises under `policy_id`, or
 /// `null` if no endpoint offers it. Used to decide whether an inbound
 /// identity token was allowed to be plaintext.
-fn userTokenPolicy(config: Config, policy_id: []const u8) ?services.UserTokenPolicy {
+fn userTokenPolicy(config: *const Config, policy_id: []const u8) ?services.UserTokenPolicy {
     for (config.endpoints) |ep| {
         for (ep.user_identity_tokens orelse continue) |p| {
             const id = p.policy_id orelse continue;
@@ -1501,7 +1501,9 @@ pub const Connection = struct {
             return .failed;
         };
 
-        const sec = c.server.config.security orelse {
+        // By pointer: a by-value copy would put the server's RSA private key
+        // (`SecurityConfig.credentials`) in this frame, above any burn.
+        const sec: *const SecurityConfig = if (c.server.config.security) |*s| s else {
             // No key pair configured: say so plainly rather than pretend.
             try c.fail(out, status.bad_security_policy_rejected, "this server is configured for SecurityPolicy#None only");
             return .failed;
@@ -1661,7 +1663,7 @@ pub const Connection = struct {
 
     /// Structure + validity period + the caller's trust policy, in that
     /// order. Returns `status.good` or the `Bad…` code to answer with.
-    fn checkPeerCertificate(c: *Connection, sec: SecurityConfig, certificate_der: []const u8, now_ms: i64) encoding.StatusCode {
+    fn checkPeerCertificate(c: *Connection, sec: *const SecurityConfig, certificate_der: []const u8, now_ms: i64) encoding.StatusCode {
         // OPC 10000-7 key-length band (2048..4096 bits for every secured
         // policy here: Basic256Sha256, Aes128_Sha256_RsaOaep, Aes256_Sha256_RsaPss);
         // open62541's `rsaNewChannelContext` answers the same status. Checked
@@ -1833,7 +1835,7 @@ pub const Connection = struct {
         // thumbprint says whose key we encrypted to, and everything from the
         // SequenceHeader on is signed with our private key and encrypted to
         // the client's certificate — the mirror of `openAsymmetricChunk`.
-        const sec = c.server.config.security.?;
+        const sec = &c.server.config.security.?; // by pointer: holds the RSA private key
         const client_cert = c.client_certificate.?;
         const thumbprint = security.certificateThumbprint(client_cert);
 
@@ -2152,7 +2154,7 @@ pub const Connection = struct {
                     if (c.prev_keys) |*k| k.wipe();
                     c.prev_token_id = c.token_id;
                     c.prev_keys = c.keys;
-                    const sec = ctx.srv.config.security.?;
+                    const sec = &ctx.srv.config.security.?; // by pointer: holds the RSA private key
                     const own_expiry = c.token_created_ms +| @as(i64, c.token_lifetime_ms);
                     const overlap_end = ctx.now_ms +| @as(i64, sec.token_renewal_overlap_ms);
                     c.prev_token_valid_until_ms = @min(own_expiry, overlap_end);
@@ -2164,7 +2166,7 @@ pub const Connection = struct {
         c.server.next_token_id +%= 1;
         if (c.server.next_token_id == 0) c.server.next_token_id = 1;
         c.token_created_ms = ctx.now_ms;
-        c.token_lifetime_ms = if (ctx.srv.config.security) |sec|
+        c.token_lifetime_ms = if (ctx.srv.config.security) |*sec|
             clampLifetimeBand(request.requested_lifetime, sec.min_token_lifetime_ms, sec.max_token_lifetime_ms)
         else
             clampLifetime(request.requested_lifetime);
@@ -2332,7 +2334,7 @@ pub const Connection = struct {
         var server_signature: services.SignatureData = .{ .algorithm = null, .signature = null };
         var server_certificate: ?[]const u8 = null;
         if (c.sec_mode != .none) {
-            const sec = ctx.srv.config.security.?;
+            const sec = &ctx.srv.config.security.?; // by pointer: holds the RSA private key
             server_certificate = sec.credentials.certificate_der;
             const client_cert = session_certificate.?;
             const client_nonce = request.client_nonce.?;
@@ -2382,7 +2384,7 @@ pub const Connection = struct {
         // credential unusable by anyone who merely *saw* it: they would also
         // have to hold the client's private key.
         if (c.sec_mode != .none) {
-            const sec = ctx.srv.config.security.?;
+            const sec = &ctx.srv.config.security.?; // by pointer: holds the RSA private key
             const client_cert = session.client_certificate orelse {
                 try sendFault(ctx, status.bad_certificate_invalid);
                 return;
@@ -2451,7 +2453,7 @@ pub const Connection = struct {
     /// Either way the recovered password is compared in constant time.
     fn checkIdentity(c: *Connection, ctx: *Ctx, session: *Session, token: encoding.ExtensionObject) encoding.StatusCode {
         _ = c;
-        const cfg = ctx.srv.config;
+        const cfg = &ctx.srv.config; // by pointer: `security` holds the RSA private key
         if (token.encoding == .no_body or token.body.len == 0) {
             // An absent token means Anonymous (several clients send one).
             return if (cfg.allow_anonymous) status.good else status.bad_identity_token_rejected;
@@ -2494,7 +2496,7 @@ pub const Connection = struct {
             } else if (std.mem.eql(u8, algo, security.encryption_algorithm_rsa_oaep) or
                 std.mem.eql(u8, algo, security.encryption_algorithm_rsa_oaep_sha256))
             {
-                const sec = cfg.security orelse return status.bad_identity_token_invalid;
+                const sec: *const SecurityConfig = if (cfg.security) |*s| s else return status.bad_identity_token_invalid;
                 // RSA-OAEP over SHA-1 or SHA-256, as the token says.
                 const token_policy: security.SecurityPolicy = if (std.mem.eql(u8, algo, security.encryption_algorithm_rsa_oaep_sha256)) .aes256_sha256_rsapss else .basic256sha256;
                 password = security.decryptUserTokenSecret(
@@ -3173,9 +3175,9 @@ pub const Connection = struct {
             return;
         }
 
-        const interval = reviseInterval(ctx.srv.config, request.requested_publishing_interval);
+        const interval = reviseInterval(&ctx.srv.config, request.requested_publishing_interval);
         const keep_alive = reviseKeepAlive(request.requested_max_keep_alive_count);
-        const lifetime = reviseLifetime(ctx.srv.config, request.requested_lifetime_count, keep_alive);
+        const lifetime = reviseLifetime(&ctx.srv.config, request.requested_lifetime_count, keep_alive);
 
         const sub = try ctx.srv.allocator.create(Subscription);
         errdefer ctx.srv.allocator.destroy(sub);
@@ -3205,7 +3207,7 @@ pub const Connection = struct {
         }, services.encodeCreateSubscriptionResponse);
     }
 
-    fn reviseInterval(cfg: Config, requested: f64) f64 {
+    fn reviseInterval(cfg: *const Config, requested: f64) f64 {
         if (!(requested > 0)) return cfg.min_publishing_interval_ms; // covers NaN
         return std.math.clamp(requested, cfg.min_publishing_interval_ms, cfg.max_publishing_interval_ms);
     }
@@ -3218,7 +3220,7 @@ pub const Connection = struct {
     /// §5.13.2: the lifetime count must be at least three keep-alive counts.
     /// Ceiling added alongside the floor — see `Config.max_lifetime_count`'s
     /// doc comment for why an unbounded top half defeated the whole cap.
-    fn reviseLifetime(cfg: Config, requested: u32, keep_alive: u32) u32 {
+    fn reviseLifetime(cfg: *const Config, requested: u32, keep_alive: u32) u32 {
         const floor = keep_alive *| 3;
         const raw = @max(if (requested == 0) floor else requested, floor);
         return @min(raw, cfg.max_lifetime_count);
@@ -3233,9 +3235,9 @@ pub const Connection = struct {
             try sendFault(ctx, status.bad_subscription_id_invalid);
             return;
         };
-        const interval = reviseInterval(ctx.srv.config, request.requested_publishing_interval);
+        const interval = reviseInterval(&ctx.srv.config, request.requested_publishing_interval);
         const keep_alive = reviseKeepAlive(request.requested_max_keep_alive_count);
-        const lifetime = reviseLifetime(ctx.srv.config, request.requested_lifetime_count, keep_alive);
+        const lifetime = reviseLifetime(&ctx.srv.config, request.requested_lifetime_count, keep_alive);
         sub.publishing_interval_ms = interval;
         sub.max_keep_alive_count = keep_alive;
         sub.lifetime_count = lifetime;
@@ -3398,7 +3400,7 @@ pub const Connection = struct {
             },
         };
 
-        const sampling = reviseSampling(ctx.srv.config, sub, spec.requested_parameters.sampling_interval);
+        const sampling = reviseSampling(&ctx.srv.config, sub, spec.requested_parameters.sampling_interval);
         const queue_size = @max(@as(u32, 1), @min(spec.requested_parameters.queue_size, 1000));
         var item: MonitoredItem = .{
             .id = ctx.srv.next_monitored_item_id,
@@ -3452,7 +3454,7 @@ pub const Connection = struct {
         };
     }
 
-    fn reviseSampling(cfg: Config, sub: *const Subscription, requested: f64) f64 {
+    fn reviseSampling(cfg: *const Config, sub: *const Subscription, requested: f64) f64 {
         // -1 = "the publishing interval", 0 = "as fast as you can".
         // Clamped at BOTH ends, like `reviseInterval` and `reviseKeepAlive`
         // beside it. This was the one reviser with a floor and no ceiling, and
@@ -3508,7 +3510,7 @@ pub const Connection = struct {
             };
             item.trigger = parsed.trigger;
             item.deadband = parsed.deadband;
-            const sampling = reviseSampling(ctx.srv.config, sub, mod.requested_parameters.sampling_interval);
+            const sampling = reviseSampling(&ctx.srv.config, sub, mod.requested_parameters.sampling_interval);
             item.sampling_interval_ms = sampling;
             item.queue_size = @max(@as(u32, 1), @min(mod.requested_parameters.queue_size, 1000));
             item.discard_oldest = mod.requested_parameters.discard_oldest;
@@ -7587,14 +7589,14 @@ test "secure: peer certificate key length must fit the policy band (BadCertifica
     for (cases) |cs| {
         const der = test_cert.withModulusBits(&buf, cs.bits);
         const want = if (cs.ok) status.good else status.bad_certificate_use_not_allowed;
-        try testing.expectEqual(want, rig.conn.checkPeerCertificate(strict, der, 0));
+        try testing.expectEqual(want, rig.conn.checkPeerCertificate(&strict, der, 0));
         // The testing escape lets every size through that this build's RSA
         // can hold (profile=small: 4096); a longer key cannot be used at all.
         const lax_want = if (cs.bits <= @import("rsa").max_modulus_bits) status.good else status.bad_certificate_invalid;
-        try testing.expectEqual(lax_want, rig.conn.checkPeerCertificate(lax, der, 0));
+        try testing.expectEqual(lax_want, rig.conn.checkPeerCertificate(&lax, der, 0));
     }
     // Garbage is still BadCertificateInvalid, not a key-length verdict.
-    try testing.expectEqual(status.bad_certificate_invalid, rig.conn.checkPeerCertificate(strict, "junk", 0));
+    try testing.expectEqual(status.bad_certificate_invalid, rig.conn.checkPeerCertificate(&strict, "junk", 0));
 }
 
 test "secure: a server whose own key is outside the policy band refuses the OPN (BadSecurityPolicyRejected)" {
@@ -9208,18 +9210,18 @@ test "revision helpers: zero means the default, NaN and out-of-range requests ar
     try t.expectEqual(@as(u32, 20), Connection.clampLifetimeBand(30, 10, 20));
     try t.expectEqual(@as(u32, 20), Connection.clampLifetimeBand(7, 50, 20));
     // subscription revisions
-    try t.expectEqual(cfg.min_publishing_interval_ms, Connection.reviseInterval(cfg, std.math.nan(f64)));
-    try t.expectEqual(cfg.min_publishing_interval_ms, Connection.reviseInterval(cfg, 0));
-    try t.expectEqual(cfg.min_publishing_interval_ms, Connection.reviseInterval(cfg, -5));
-    try t.expectEqual(@as(f64, 1000), Connection.reviseInterval(cfg, 1000));
-    try t.expectEqual(cfg.max_publishing_interval_ms, Connection.reviseInterval(cfg, 1e12));
+    try t.expectEqual(cfg.min_publishing_interval_ms, Connection.reviseInterval(&cfg, std.math.nan(f64)));
+    try t.expectEqual(cfg.min_publishing_interval_ms, Connection.reviseInterval(&cfg, 0));
+    try t.expectEqual(cfg.min_publishing_interval_ms, Connection.reviseInterval(&cfg, -5));
+    try t.expectEqual(@as(f64, 1000), Connection.reviseInterval(&cfg, 1000));
+    try t.expectEqual(cfg.max_publishing_interval_ms, Connection.reviseInterval(&cfg, 1e12));
     try t.expectEqual(@as(u32, 10), Connection.reviseKeepAlive(0));
     try t.expectEqual(@as(u32, 5), Connection.reviseKeepAlive(5));
     try t.expectEqual(@as(u32, 1000), Connection.reviseKeepAlive(5000));
-    try t.expectEqual(@as(u32, 30), Connection.reviseLifetime(cfg, 0, 10));
-    try t.expectEqual(@as(u32, 30), Connection.reviseLifetime(cfg, 5, 10));
-    try t.expectEqual(@as(u32, 100), Connection.reviseLifetime(cfg, 100, 10));
-    try t.expectEqual(cfg.max_lifetime_count, Connection.reviseLifetime(cfg, std.math.maxInt(u32), 10));
+    try t.expectEqual(@as(u32, 30), Connection.reviseLifetime(&cfg, 0, 10));
+    try t.expectEqual(@as(u32, 30), Connection.reviseLifetime(&cfg, 5, 10));
+    try t.expectEqual(@as(u32, 100), Connection.reviseLifetime(&cfg, 100, 10));
+    try t.expectEqual(cfg.max_lifetime_count, Connection.reviseLifetime(&cfg, std.math.maxInt(u32), 10));
 }
 
 test "limits: sessions, subscriptions, monitored items and continuation points stop exactly at their configured number" {
@@ -10995,13 +10997,13 @@ test "reviseSampling: negative and NaN follow the publishing interval, zero is a
     const cfg = TestRig.defaultConfig();
     var sub: Subscription = undefined;
     sub.publishing_interval_ms = 400;
-    try testing.expectEqual(@as(f64, 400), Connection.reviseSampling(cfg, &sub, -1));
-    try testing.expectEqual(@as(f64, 400), Connection.reviseSampling(cfg, &sub, std.math.nan(f64)));
-    try testing.expectEqual(@as(f64, 400), Connection.reviseSampling(cfg, &sub, 0));
-    try testing.expectEqual(cfg.min_sampling_interval_ms, Connection.reviseSampling(cfg, &sub, 1));
-    try testing.expectEqual(@as(f64, 1000), Connection.reviseSampling(cfg, &sub, 1000));
+    try testing.expectEqual(@as(f64, 400), Connection.reviseSampling(&cfg, &sub, -1));
+    try testing.expectEqual(@as(f64, 400), Connection.reviseSampling(&cfg, &sub, std.math.nan(f64)));
+    try testing.expectEqual(@as(f64, 400), Connection.reviseSampling(&cfg, &sub, 0));
+    try testing.expectEqual(cfg.min_sampling_interval_ms, Connection.reviseSampling(&cfg, &sub, 1));
+    try testing.expectEqual(@as(f64, 1000), Connection.reviseSampling(&cfg, &sub, 1000));
     sub.publishing_interval_ms = 10;
-    try testing.expectEqual(cfg.min_sampling_interval_ms, Connection.reviseSampling(cfg, &sub, 0));
+    try testing.expectEqual(cfg.min_sampling_interval_ms, Connection.reviseSampling(&cfg, &sub, 0));
 }
 
 // ── opcua2: the root.zig client over an in-memory pipe to this server ───────

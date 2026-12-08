@@ -443,8 +443,14 @@ run at once finds the port taken and skips loudly instead of failing.
   `rawshark -d proto:opcua`; none was `_ws.malformed`, and the dissector read this server's own fields correctly.
 - **Stack probe** (`stackprobe_test.zig`, ReleaseFast only) and **ctgrind** (`ctgrind_harness.zig`, not in the test
   lane): channel nonces through `deriveKeys` leave 0 contexts, keys and body through sign/encrypt and decrypt/verify
-  leave the HMAC verdict and the post-MAC padding/length handling (see the card's `**Hardening:**` line). The probe does
-  not reach the paths that need a live peer (Backlog).
+  leave the HMAC verdict and the post-MAC padding/length handling (see the card's `**Hardening:**` line). Over a
+  loopback socket the probe also drives the live client path with the `Subscription` methods (create / modify /
+  setPublishingMode / publish / delete) and, roles swapped, the server side: the driver's serve loop (every
+  `Connection.tick` of a whole Basic256Sha256 SignAndEncrypt session) on the probed thread, the client on its own,
+  needles = the channel keys and the server's RSA private key. 2026-12-08: that probe found 616 needle windows
+  (2.9–64 KB deep, above every burn) — `server.zig` bound `config.security` by value (`const sec = …security.?`,
+  `const cfg = ctx.srv.config`, `checkPeerCertificate(sec: SecurityConfig)`, `revise*(cfg: Config)`), each a copy of
+  the server's RSA key in a frame `tick` leaves behind; all now pointers, 0 windows.
 - **Mutation:** the optimised-build probes alone see the wipes of freed key material (`Allocator.free` poisons the block
   in Debug and ReleaseSafe); those mutants are argued UNOBSERVABLE, not tested.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
@@ -515,7 +521,6 @@ Server side, deliberately out of scope for this part — each is a Bad status, n
 
 ## Backlog / deferred
 
-- **Server-side `Connection.tick` and the `Subscription` methods are not stack-probed** (2026-12-05): tick runs on the driver thread, whose stack the probe cannot read; the Subscription methods carry the same `req_burn`. The client path through `SecureChannel.open`, `Session.*` and `close` is probed with the channel keys and the client RSA key as needles (0 windows).
 
 ## Roadmap
 
