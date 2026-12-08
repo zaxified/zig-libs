@@ -2921,6 +2921,7 @@ test {
     _ = @import("iregexp.zig");
     _ = @import("cts_test.zig");
     _ = @import("query_test.zig");
+    _ = @import("mutation_test.zig");
     _ = @import("fuzz_test.zig");
 }
 

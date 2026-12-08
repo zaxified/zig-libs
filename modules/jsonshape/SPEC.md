@@ -6,7 +6,7 @@
 
 **Scope:** parity — RFC 9535 JSONPath complete (official compliance suite 715/715) with the query surface of theory/jsonpath v0.12.2 and serde_json_path 0.7.2: strict compile with the failure's offset, compile once and query many, Normalized Paths, `match()`/`search()` over RFC 9485 I-Regexp; jq's JSON-to-JSON language is another tool, refused below (surveyed 2026-11-02, gaps closed 2026-11-02)
 
-**Audit:** review 2026-10-04 · mutation 2026-11-25 (126/133, 6 eq) · src ebacb1b3fb41b374
+**Audit:** review 2026-10-04 · mutation 2026-12-08 (348/384, 36 eq) · src 71fb2786b15b68f7
 
 **Hardening:** fuzz 2026-11-02 (`JSONSHAPE_FUZZ=3000000`, 3M seeds clean after the review fixes, ReleaseSafe, every reach label hit) · ct n/a — JSON shape checks (keyword review, 2026-10-07) · panic 2026-11-02 (sweep tests over `compile`, `query`, `queryFirst`, `queryLocated`, `parseDocument`, hostile paths and patterns, OOM at every allocation; before it 2026-10-31, sweep + blind review: `max_work` budget over every step, comparison, conversion and output cell (`WorkLimit`), `max_depth` 512 pre-scan and path depth 64 → `DepthLimit`, iterative `||`/`&&`; delta audit 62/62)
 
@@ -230,6 +230,21 @@ Residual risks a caller owns (not fixable here, or bounded by the caller's limit
 - **Constant time:** n/a, JSON shape checks over public data.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
+- **Whole-module mutation 2026-12-08:** 384 mutants over `root.zig` (the query engine, parser, evaluator, `shape`,
+  value conversions; ReleaseSafe schemata): 347 killed, 1 hang, 36 eq (27 equivalent, 9 unobservable), 0 open.
+  The first run left 62 survivors (the earlier "one unexplained survivor" is gone: the table now names every id);
+  `mutation_test.zig` (18 tests) killed 26 of them, pinning the limits at their exact boundary (64 path segments,
+  a filter one level past the depth, values compared 64/65 deep, 65536 matches, 64/65 `match()` calls, 29/30 nested
+  calls), the surrogate-pair edges of a path string, `\u000b` in a Normalized Path, a literal on the left of a
+  comparison, and the permissive dialect's corners (stray and trailing dots, a bare `*`, `?` in a plain path, `_`
+  and `-` and blanks in a filter name). Equivalent, with the invariant: `utf8Encode` refuses surrogates (4), a
+  text that ends after four hex digits is unterminated either way, `parseInt` rejects `.`/`e`, the walk loops
+  check `done()` before every call, slice clamps (`@min(.., len - 1)`), `number_string` only holds integers past
+  i64, cost-only fast paths (6). Unobservable: the six comptime constants (`MAX_PATH_DEPTH`, `MAX_EXPR_DEPTH`,
+  `MAX_MATCHES`, `MAX_PATH_REGEXES`; the switch is inert at comptime, the boundary tests pin them), the two
+  slot resets in `dynamicRegex` (they need an allocation failure inside the slot arena), and the `segs.len > 0`
+  guard. NOT mutated: `iregexp.zig` (translator, 396 lines), the work-charge arguments (`charge(...)` sizes),
+  the `Trail.normalized` cost estimate, the OutOfMemory arms, and the declarations of the types.
 - **Delta mutation 2026-11-25:** 78 mutants, 74 killed, 3 equivalent (cost-only), 1 unobservable (the `segs.len > 0`
   guard over a pointer to a dead local that stays intact in practice), 0 open; four new tests incl. `decodeNested`.
 - **Bench:** `zig build bench-jsonshape` (`tools/bench.zig`, `tools/README.md`) against theory/jsonpath,
@@ -270,8 +285,7 @@ pattern precompiled here against a compile per node on the foreign sides, a desi
 
 ## Backlog / deferred
 
-- **The card's one unexplained mutation survivor** (from the first whole-module run, which did not record which
-  mutant it was): decide it as equivalent or kill it with a test at the next whole-module run.
+None.
 
 ## Anchoring
 

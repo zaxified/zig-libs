@@ -6,7 +6,7 @@
 
 **Scope:** parity — go-ini v1.67.3, CPython `configparser` 3.14, GLib `GKeyFile` 2.88, rust-ini 0.21: reading in their dialects, typed and list getters, `[DEFAULT]` and interpolation as an opt-in layer, a writer, an editor that keeps comments and layout byte for byte, pull readers; every other gap has a verdict in § Compared with (surveyed 2026-11-02)
 
-**Audit:** review 2026-10-03 · mutation 2026-10-03 (77/77) · src ?
+**Audit:** review 2026-10-03 · mutation 2026-12-08 (509/555, 46 eq) · src 5f08ce303328b85d
 
 **Hardening:** fuzz 2026-11-02 (`INI_FUZZ=400000` on 4 disjoint seed ranges, 1.6M seeds per harness clean, ReleaseSafe, 10/10 reach labels, incl. the new `ini-edit`: readers agree, writers round-trip, an edit means what it says; found 3 Editor defects, fixed) · ct n/a — INI parsing (keyword review, 2026-10-07) · panic 2026-11-02 (the writer's API added to `sweep_test.zig`: every new pub input over hostile text, an edit does not scan the file (amortized, see § Limits), interpolation bounded in depth, bytes and steps, a failed edit changes nothing under any failing allocation, `edit_fail_test.zig`; before that 2026-10-31, sweep + blind review: lookups via a flat seeded hash index instead of a scan per call, peak memory 1.007×; delta audit 24/27, 1 NA, 2 accepted)
 

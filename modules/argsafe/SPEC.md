@@ -6,7 +6,7 @@
 
 **Scope:** parity — no direct equivalent (an allow-list argv builder that refuses instead of quoting); yardsticks: go-playground/validator v10.30.5 for the shapes it shares (hostname, port), Python `shlex` / Rust `shlex` for argument safety, the Linux kernel for interface names; every gap of the survey closed or rejected with a reason (surveyed 2026-11-02)
 
-**Audit:** review 2026-07-19 · mutation 2026-10-04 (40/40) · src ?
+**Audit:** review 2026-07-19 · mutation 2026-12-08 (198/205, 7 eq) · src 753835c33ef17fac
 
 **Hardening:** fuzz 2026-11-21 (300,000-run budget clean, ARGSAFE_FUZZ) · ct n/a — argv quoting only (keyword review, 2026-10-07) · panic 2026-10-30 (shapes added 2026-11-02, oversized/hostile sweep in `src/sweep_test.zig`; sweep + blind review: Argv poisoned on OOM, isSafeCidrList separator bounds, empty base64 refused, unparsed Template.fill checked panic; no injection found; delta audit 13/14 + 1 eq)
 
