@@ -738,6 +738,103 @@ test "documented edges of every predicate (mutation 2026-10-04)" {
     try testing.expect(!isSafeKvValue("a\x7f", true));
 }
 
+test "documented edges of the length bounds and byte sets (mutation 2026-12-08)" {
+    // reject_substrings: an empty entry is a no-op, not "matches everywhere".
+    const empty_sub: CharClass = .{ .reject_substrings = &.{ "", "ab" } };
+    try testing.expect(empty_sub.check("xay"));
+    try testing.expect(!empty_sub.check("xaby"));
+    // Control bytes are `< 0x20` and 0x7f: space is not one, 0x1f is.
+    const sp: CharClass = .{ .extra = " " };
+    try testing.expect(sp.check("a b"));
+    const us: CharClass = .{ .extra = "\x1f" };
+    try testing.expectEqual(@as(?CharClass.Reason, .control_byte), us.explain("a\x1f"));
+    // isSafeIdentifier: 1..128 bytes.
+    try testing.expect(isSafeIdentifier(strRepeat("a", 128)));
+    try testing.expect(!isSafeIdentifier(strRepeat("a", 129)));
+    // isSafePath: a space is not a control byte.
+    try testing.expect(isSafePath("/a b"));
+    // isSafeUrl: 8..1024 bytes; DEL and a backslash are refused.
+    try testing.expect(isSafeUrl("http://a"));
+    try testing.expect(isSafeUrl("http://" ++ strRepeat("a", 1017)));
+    try testing.expect(!isSafeUrl("http://" ++ strRepeat("a", 1018)));
+    try testing.expect(!isSafeUrl("http://a\x7f"));
+    try testing.expect(!isSafeUrl("http://a\\b"));
+    // isSafeBase64: the whole alphabet `[A-Za-z0-9+/=]`.
+    try testing.expect(isSafeBase64("A+/=", null));
+    try testing.expect(isSafeBase64("A+", null));
+    try testing.expect(isSafeBase64("A/", null));
+    // isSafeCidrList: 1..256 bytes; every hex digit, and nothing next to the ranges.
+    try testing.expect(isSafeCidrList(strRepeat("a", 256), ','));
+    try testing.expect(!isSafeCidrList(strRepeat("a", 257), ','));
+    for ("0123456789abcdefABCDEF") |c| {
+        const one = [1]u8{c};
+        try testing.expect(isSafeCidrList(&one, ','));
+    }
+    for ("@`gG") |c| {
+        const one = [1]u8{c};
+        try testing.expect(!isSafeCidrList(&one, ','));
+    }
+    // isSafeKvValue: 1..128 bytes in both shapes; `~` is printable; the token set.
+    try testing.expect(isSafeKvValue(strRepeat("a", 128), true));
+    try testing.expect(!isSafeKvValue(strRepeat("a", 129), true));
+    try testing.expect(isSafeKvValue(strRepeat("a", 128), false));
+    try testing.expect(!isSafeKvValue(strRepeat("a", 129), false));
+    try testing.expect(isSafeKvValue("a~", true));
+    try testing.expect(isSafeKvValue("a_b", false));
+    try testing.expect(isSafeKvValue("a-b", false));
+    try testing.expect(isSafeKvValue("a:b", false));
+}
+
+test "Template: escaped braces without a hole, and several holes in any order (mutation 2026-12-08)" {
+    const gpa = testing.allocator;
+    // `{{` and `}}` alone are literal braces: no closing brace needed for `{{`.
+    const lit = try Template.parse(&.{ "prog", "a{{b", "c}}d" }, &.{});
+    var out = try lit.fill(gpa, &.{});
+    switch (out) {
+        .ok => |*filled| {
+            defer filled.deinit();
+            try testing.expectEqualStrings("a{b", filled.argv[1]);
+            try testing.expectEqualStrings("c}d", filled.argv[2]);
+        },
+        .refused => return error.TestUnexpectedResult,
+    }
+    // values are positional per declared hole; tokens may use them in any order.
+    const holes = [_]Hole{ .{ .name = "a", .class = .{} }, .{ .name = "b", .class = .{} } };
+    const t = try Template.parse(&.{ "prog", "--b={b}", "{a}", "{b}{a}" }, &holes);
+    out = try t.fill(gpa, &.{ "1", "2" });
+    switch (out) {
+        .ok => |*filled| {
+            defer filled.deinit();
+            try testing.expectEqualStrings("--b=2", filled.argv[1]);
+            try testing.expectEqualStrings("1", filled.argv[2]);
+            try testing.expectEqualStrings("21", filled.argv[3]);
+        },
+        .refused => return error.TestUnexpectedResult,
+    }
+}
+
+test "Template.fill: an allocation failure part-way frees everything already built (mutation 2026-12-08)" {
+    // Values larger than the arena's first node, so later tokens reach the
+    // backing allocator again and a failure can come after earlier allocations.
+    const holes = [_]Hole{.{ .name = "u", .class = .{ .max_len = 8192 } }};
+    const t = try Template.parse(&.{ "prog", "a{u}", "{u}b", "--x={u}" }, &holes);
+    const big = strRepeat("v", 6000);
+    var fail_at: usize = 0;
+    while (fail_at < 64) : (fail_at += 1) {
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_at });
+        var out = t.fill(fa.allocator(), &.{big}) catch |e| {
+            if (e != error.OutOfMemory) return e;
+            continue; // the testing allocator reports anything the failed fill leaked
+        };
+        switch (out) {
+            .ok => |*filled| filled.deinit(),
+            .refused => return error.TestUnexpectedResult,
+        }
+        break;
+    }
+    try testing.expect(fail_at > 0 and fail_at < 64);
+}
+
 test "CharClass reconstructs ubusNameSafe" {
     // ubus: alnum + `_-.*`, first alnum, ≤128, `..` allowed (a ubus glob).
     const c: CharClass = .{ .extra = "_-.*", .first_char = .alnum, .reject_substrings = &.{} };
