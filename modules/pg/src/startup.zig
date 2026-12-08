@@ -24,6 +24,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const wire = @import("wire.zig");
+const burn = @import("burn.zig");
 const scram = @import("scram.zig");
 const gss = @import("gss.zig");
 const oauth = @import("oauth.zig");
@@ -210,7 +211,7 @@ pub const Startup = struct {
     /// Handles one backend message. Anything the protocol does not allow
     /// here is `ProtocolViolation`, and the machine stays failed.
     pub fn handle(s: *Startup, msg: wire.Backend, w: *Writer) Error!Event {
-        const ev = s.step(msg, w) catch |e| {
+        const ev = burn.run(burn.step_burn, Error!Event, step, .{ s, msg, w }) catch |e| {
             s.state = .failed;
             return e;
         };
@@ -559,6 +560,10 @@ fn freeServerError(gpa: std.mem.Allocator, e: ServerError) void {
 /// The MD5 password secret the server stores: "md5" ++ hex(md5(password ++
 /// user)), as PQencryptPasswordConn builds it.
 pub fn md5Secret(out: *[35]u8, password: []const u8, user_name: []const u8) void {
+    burn.run(burn.md5_burn, void, md5SecretBody, .{ out, password, user_name });
+}
+
+fn md5SecretBody(out: *[35]u8, password: []const u8, user_name: []const u8) void {
     const Md5 = std.crypto.hash.Md5;
     var digest: [Md5.digest_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &digest);

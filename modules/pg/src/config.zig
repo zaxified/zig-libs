@@ -227,6 +227,7 @@ pub const Resolved = struct {
 
     /// The password for host `i`: from the password file, else the
     /// `password` option, else empty (libpq's PQpass).
+    // secret-api-ok: accessor: returns a slice of the resolved password (or ""), no copy and no computation; `Resolved.deinit` wipes the password-file entries.
     pub fn password(r: *const Resolved, i: usize) []const u8 {
         if (i < r.hosts.len) if (r.hosts[i].password) |p| return p;
         return r.values[idx("password")] orelse "";

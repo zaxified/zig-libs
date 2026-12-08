@@ -116,6 +116,7 @@ pub fn writeGssEncRequest(w: *Writer) Writer.Error!void {
 
 /// CancelRequest, sent on a NEW connection: the target backend's process id
 /// and its secret key from BackendKeyData (4..256 bytes).
+// secret-api-ok: copies the BackendKeyData cancel key into the Writer, no computation; the key is wiped in `Startup.deinit` / `Conn.close`.
 pub fn writeCancelRequest(w: *Writer, pid: i32, key: []const u8) EncodeError!void {
     if (key.len < min_cancel_key_len or key.len > max_cancel_key_len) return error.InvalidArgument;
     try w.writeInt(u32, @intCast(12 + key.len), .big);
@@ -289,6 +290,7 @@ pub fn writeCopyDone(w: *Writer) Writer.Error!void {
 }
 
 /// PasswordMessage carrying a cleartext or MD5-hashed password.
+// secret-api-ok: copy-only: scans the password for NUL and copies it into the Writer buffer, no computation; the buffer is wiped with the connection (`Conn.close`).
 pub fn writePassword(w: *Writer, password: []const u8) EncodeError!void {
     try checkCString(password);
     try header(w, 'p', password.len + 1);

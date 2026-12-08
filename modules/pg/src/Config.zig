@@ -364,6 +364,7 @@ pub fn deinit(cfg: *Config) void {
 /// `env` is the environment it was resolved in; libpq sends its
 /// PGDATESTYLE, PGTZ and PGGEQO as startup parameters, and reads the TLS
 /// files through it.
+// secret-api-ok: copies the resolved strings (password included) into the Config arena with no computation; the arena is wiped in `Config.deinit`.
 pub fn fromResolved(gpa: Allocator, r: *const config.Resolved, env: config.Environment) FromError!Config {
     var cfg: Config = .{ .arena = .init(gpa), .env = env };
     errdefer cfg.arena.?.deinit();

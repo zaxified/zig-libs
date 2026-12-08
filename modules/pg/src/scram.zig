@@ -118,6 +118,7 @@ pub const Client = struct {
 
     /// Takes the server-first-message and writes the client-final-message.
     /// `password` is prepared (`preparePassword`).
+    // secret-api-ok: delegates to `sasl` core `Client.clientFinal`, which runs the PBKDF2 under `burn.run(derive_burn)` (sasl/src/scram.zig); this wrapper only maps the error.
     pub fn clientFinal(c: *Client, server_first: []const u8, password: []const u8, limits: Limits, out: []u8) Error![]const u8 {
         return c.inner.clientFinal(server_first, password, limits.core_(), out) catch |e| mapError(e);
     }

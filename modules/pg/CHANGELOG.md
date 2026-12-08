@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-08** — **NO CONSUMER-VISIBLE CHANGE (hardening):** the password paths that compute here run under a dead-stack burn (`src/burn.zig`, as `x3dh`): `startup.md5Secret` (also behind `Conn.encryptPassword(.md5)`, whose local copy is now wiped) and `Startup.handle` (the MD5 response, the cleartext password write, the SCRAM password preparation). New `src/stackprobe_test.zig` (ReleaseFast/Small) finds no password, MD5 digest or digest hex below them; before, the password, `md5(password ++ user)` and its hex stayed on the dead stack. The static gate `check-secret-api` accepts the module: `secret-api-ok` reasons on the copy-only password/key functions.
 - **2026-12-05** — **NO CONSUMER-VISIBLE CHANGE:** `zig build interop-pg` fails while an entry of the libpq sync ledger (`libpq_sync.entries`) is `open` (exempt under `--capture`, the bump's own step); SPEC: two test names the CVE/limits tables quoted for the SCRAM iteration cap did not exist and now name the real tests.
 - **2026-12-05** — **NO CONSUMER-VISIBLE CHANGE:** the live requirepeer verdicts (`src/testdata/peer_libpq.txt`) record libpq's "local user with ID N does not exist" with the host user's ID masked as `N`, so the file is the same on every machine (it held 1000 and failed on a CI runner whose user is another ID).
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the test-only wipe-spy allocator in pg's tests is `testkit.WipeSpy` (duplicate-code pass #23).

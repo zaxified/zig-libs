@@ -108,6 +108,7 @@ pub const Session = struct {
     }
 
     /// Asks the hook for a token (the discovery URI must be known).
+    // secret-api-ok: forwards the client_secret slice to the caller's token hook and stores the returned token on the heap (wiped on replacement and in `deinit`); no computation here.
     pub fn requestToken(s: *Session) (Error || Allocator.Error)!void {
         const hook = s.hook orelse return error.OAuthNoToken;
         const t = try hook.token(hook.ctx, s.gpa, .{

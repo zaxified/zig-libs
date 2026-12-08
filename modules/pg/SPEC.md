@@ -1180,6 +1180,14 @@ sessions to come.
     none;
   - a revoking CRL in memory;
   - the key-log writer receives the four traffic secrets.
+- **Dead stack** (2026-12-08, ReleaseFast/ReleaseSmall only): `src/stackprobe_test.zig` finds no
+  password, MD5 digest or digest hex on the dead stack after `startup.md5Secret` (which
+  `Conn.encryptPassword(.md5)` calls) and after `Startup.handle` answers an
+  AuthenticationMD5Password and an AuthenticationCleartextPassword request, with a negative and a
+  positive control. Burns (`src/burn.zig`): `md5_burn` 2 KiB (0.4 KiB measured), `step_burn`
+  16 KiB (4.3 KiB measured; the SCRAM arm is not probed here, its PBKDF2 burns inside `sasl`).
+  `Conn.encryptPassword(.md5)` itself needs a live connection (it can ask the server), so it is
+  covered through `md5Secret`.
 
 `zig build interop-pg` is the live oracle (needs podman and the pinned image, see the header of
 `tools/interop.zig`). It fails when the committed `src/gen/` tables differ from what the pinned

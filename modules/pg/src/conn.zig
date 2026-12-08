@@ -1677,6 +1677,7 @@ pub const Conn = struct {
         switch (alg) {
             .md5 => {
                 var out: [35]u8 = undefined;
+                defer std.crypto.secureZero(u8, &out);
                 startup.md5Secret(&out, password, user);
                 return gpa.dupe(u8, &out);
             },
