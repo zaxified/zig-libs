@@ -2632,9 +2632,9 @@ olm	ReleaseFast	codec	1	9	707344077ccd2805	74c3f229b0650187
 # stored signed-prekey signature (wNAF digits, table loads, small-order test, verdict) 30, plus std
 # curve25519.zig:119 (fromEdwards25519 of the public key just derived, x3dh.zig:672) 1: public keys and signatures,
 # tainted only because the harness derives them from the tainted seed.
-omemo	ReleaseFast	session	1	41	a3e7dab9e4b3d9d7	d43a69b6d8879432
-omemo	ReleaseFast	device	1	11	a3e7dab9e4b3d9d7	c1951299a7d78e2d
-omemo	ReleaseFast	codec	1	43	a3e7dab9e4b3d9d7	dd265277c8522b86
+omemo	ReleaseFast	session	1	41	8e81653c4907c286	d43a69b6d8879432
+omemo	ReleaseFast	device	1	11	8e81653c4907c286	c1951299a7d78e2d
+omemo	ReleaseFast	codec	1	43	8e81653c4907c286	dd265277c8522b86
 # olm, omemo — portable lane (CTGRIND_CPU=x86_64, 2026-12-06). Attributed context by context against the native
 # --stacks run of the same rows (legend above); nothing is a branch of these modules' own on a key:
 #   A1  std soft AES (no AES-NI): `Use of uninitialised value` loads at a tainted index in std's soft.zig, reached
@@ -2684,6 +2684,6 @@ olm	ReleaseFast	codec	1	9	707344077ccd2805	74c3f229b0650187	cpu=x86_64
 # codec 45 = the std Ed25519/X25519 internals over PUBLIC points only, as native 43 + 2: verifyTailStd through ct25519
 # verifyEd25519Dalek (Edwards25519.add / mulDoubleBasePublic / slide / fromBytes, ct25519 root.zig:1904-1939) 34, Device
 # keygen / x3dh Identity.fromSeedBody + verifyPreKey conversions, ladder x5 (device.zig:477/530, x3dh.zig:343, ratchet.zig:1309).
-omemo	ReleaseFast	session	1	41	a3e7dab9e4b3d9d7	d43a69b6d8879432	cpu=x86_64 control=38 trap=161
-omemo	ReleaseFast	device	1	14	a3e7dab9e4b3d9d7	c1951299a7d78e2d	cpu=x86_64
-omemo	ReleaseFast	codec	1	45	a3e7dab9e4b3d9d7	dd265277c8522b86	cpu=x86_64
+omemo	ReleaseFast	session	1	41	8e81653c4907c286	d43a69b6d8879432	cpu=x86_64 control=38 trap=161
+omemo	ReleaseFast	device	1	14	8e81653c4907c286	c1951299a7d78e2d	cpu=x86_64
+omemo	ReleaseFast	codec	1	45	8e81653c4907c286	dd265277c8522b86	cpu=x86_64
