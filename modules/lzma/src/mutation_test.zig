@@ -1023,3 +1023,110 @@ test "survivor triage: parser edges and a price tie match xz 5.8.3 byte for byte
         try testing.expectEqualSlices(u8, data, back);
     }
 }
+
+// ── survivor triage 2026-12-08: DRAFTS, not yet run (written without a build; the coordinator verifies) ──
+
+// Mutant 243 (`optimumFast`, `buf_avail <= 2` -> `< 2`). With exactly two bytes left, the fast parser must
+// answer "literal" before it looks ahead: liblzma's lookahead would read the byte past the end. Only a
+// 2-byte hash (mf=bt2) can report a length-2 match with two bytes left (hc3/hc4/bt3/bt4 need 3 or 4), and
+// only the fast parser has this line, so the default presets never reach it. Without the check the encoder
+// emits a length-2 match for the last two bytes instead of two literals.
+//
+// Independent expectation 1 (differential, by construction): hc4 cannot see a 2-byte match, so its output is
+// the all-literal stream; bt2 must give the same bytes on these inputs (the only 2-byte repeat is at the end).
+// Independent expectation 2 (xz 5.8.3, recorded 2026-12-08), lengths 28 and 35:
+//   printf 'xyzxy' | xz --format=lzma --lzma1=preset=0,mf=bt2,mode=fast -c | sha256sum
+//   printf 'qwertyuiopqw' | xz --format=lzma --lzma1=preset=0,mf=bt2,mode=fast -c | sha256sum
+// (.lzma, not .xz: a 5-byte LZMA2 chunk would be stored and hide the parse.)
+test "survivor 243: a length-2 match two bytes before the end is not taken by the fast parser (bt2 == hc4)" {
+    const cases = [_]struct { input: []const u8, len: usize, sha: []const u8 }{
+        .{ .input = "xyzxy", .len = 28, .sha = "f86d0aa8c80cfe73aaf78eaea0257b7cc5cf46f13a13c66d9c076ef309aaedd6" },
+        .{ .input = "qwertyuiopqw", .len = 35, .sha = "a1db660622959e2fa2f2ab250d953752f5835ad108671e8a32b2b9419ceb2f60" },
+    };
+    for (cases) |cs| {
+        var o = lzma.preset(0, false);
+        o.mode = .fast;
+        o.mf = .bt2;
+        const z2 = try lzma.compress(gpa, cs.input, .lzma_alone, .{ .lzma = o });
+        defer gpa.free(z2);
+        o.mf = .hc4;
+        const z4 = try lzma.compress(gpa, cs.input, .lzma_alone, .{ .lzma = o });
+        defer gpa.free(z4);
+        try testing.expectEqualSlices(u8, z4, z2);
+        const back = try lzma.decompress(gpa, z2, .lzma_alone, .{});
+        defer gpa.free(back);
+        try testing.expectEqualSlices(u8, cs.input, back);
+        try testing.expectEqual(cs.len, z2.len);
+        const hex = sha256Hex(z2);
+        try testing.expectEqualStrings(cs.sha, &hex);
+    }
+}
+
+// Mutant 197 (LZMA2: `co.state = 0` skipped in `reset`, the reset that follows a stored chunk). The stored
+// chunk's symbols were encoded and thrown away, so the coder still holds their last state. If the chunk
+// ended in a match (state 7+) or in one of the first two literals after one (states 4, 1), the next chunk
+// starts in that state, but the decoder resets it to 0: the stream decodes to garbage or errors. A random
+// chunk ends in a literal run (state 0) almost always, which is why random inputs never saw it; here
+// 3-byte copies from far back (a fast-parser match that costs about as much as the literals it replaces,
+// so the chunk stays incompressible) are planted every `gap` bytes on average (gap 40 and up keeps the chunk stored; at 24 and below it is LZMA). The oracle is the round
+// trip (the decoder follows the spec, and is checked against xz elsewhere), no encoder output is assumed.
+fn plantedData(a: std.mem.Allocator, seed: u32, gap: u32) ![]u8 {
+    const n = 70_000 + 8000;
+    const d = try a.alloc(u8, n);
+    var r = std.Random.DefaultPrng.init(0x197 +% seed *% 7919);
+    const rnd = r.random();
+    rnd.bytes(d);
+    // A compressible tail, so the chunk after the stored one is an LZMA chunk, not a second stored one.
+    for (d[70_000..], 0..) |*b, k| b.* = 'a' + @as(u8, @intCast(k % 13));
+    var i: usize = 1000;
+    while (i + 3 < 70_000) {
+        if (rnd.uintLessThan(u32, gap) == 0) {
+            const dist = 200 + rnd.uintLessThan(usize, i - 200);
+            @memcpy(d[i..][0..3], d[i - dist ..][0..3]);
+            i += 3;
+        } else i += 1;
+    }
+    return d;
+}
+
+/// True when a raw LZMA2 stream has a stored chunk directly followed by an LZMA chunk with a state reset.
+fn storedThenStateReset(z: []const u8) bool {
+    var i: usize = 0;
+    var prev_stored = false;
+    while (i + 5 <= z.len and z[i] != 0) {
+        const ctl = z[i];
+        if (ctl < 0x80) {
+            if (ctl > 2) return false;
+            i += 3 + ((@as(usize, z[i + 1]) << 8) | z[i + 2]) + 1;
+            prev_stored = true;
+        } else {
+            if (prev_stored and ctl >= 0xA0) return true;
+            i += 5 + ((@as(usize, z[i + 3]) << 8) | z[i + 4]) + 1 + @as(usize, if (ctl >= 0xC0) 1 else 0);
+            prev_stored = false;
+        }
+    }
+    return false;
+}
+
+test "survivor 197: the coder state is reset after a stored LZMA2 chunk that ended in a match (round trip)" {
+    const o = lzma.preset(0, false);
+    var shaped: u32 = 0;
+    var seed: u32 = 0;
+    while (seed < 300) : (seed += 1) {
+        const gap_tab = [6]u32{ 40, 48, 56, 64, 80, 96 };
+        const data = try plantedData(gpa, seed, gap_tab[seed % 6]);
+        defer gpa.free(data);
+        const raw = try lzma.compress(gpa, data, .lzma2, .{ .lzma = o });
+        defer gpa.free(raw);
+        if (storedThenStateReset(raw)) {
+            shaped += 1;
+        }
+        const z = try lzma.compress(gpa, data, .xz, .{ .lzma = o });
+        defer gpa.free(z);
+        const back = try lzma.decompress(gpa, z, .xz, .{});
+        defer gpa.free(back);
+        try testing.expectEqualSlices(u8, data, back);
+    }
+    // The shape this test needs (a stored chunk, then an LZMA chunk) actually occurred.
+    try testing.expect(shaped >= 1);
+}
