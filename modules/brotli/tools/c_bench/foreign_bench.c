@@ -112,7 +112,8 @@ static size_t decomp(void) {
     return n;
 }
 
-static const char *payloads[] = {"json", "html", "text", "font"};
+// The last four are the `--sizes` payloads of bench.zig (R19): json prefixes of 4/16/64 KiB and a 1 MiB json.
+static const char *payloads[] = {"json", "html", "text", "font", "json4k", "json16k", "json64k", "json1m"};
 
 int main(int argc, char **argv) {
     if (argc != 3) { fprintf(stderr, "usage: foreign_bench <work dir> <workload>\n"); return 2; }
