@@ -2012,6 +2012,14 @@ phase_checks_fast_tail() {
     # It still FAILS on a malformed or stale exemption.
     step "check-fuzz-reach" ./scripts/checks/check-fuzz-reach.py --ratchet
 
+    # The static half of the dead-stack rule, over the whole tree (~2.5 min,
+    # no build). Until 2026-12-08 it ran only in `changed`, which is no longer
+    # run anywhere (local module work closes with `modtest`, CI runs
+    # `checks-fast`/`checks`): 158 findings had piled up unseen in nine modules
+    # written after that, among them unburned Ed25519 signing in x3dh's OMEMO
+    # profile and pg's whole password path.
+    step "check-secret-api" ./scripts/checks/check-secret-api.py --ratchet
+
     # `run-examples` builds and runs each example in the LANE's optimize mode,
     # so in a ReleaseFast lane every `std.debug.assert` in one is compiled out
     # and the example prints its success lines having checked nothing. Three

@@ -383,8 +383,13 @@ def derive_secret_types(files, crypto=False):
             for fname, ftype in flds:
                 indirect = bool(re.search(r"[*]|\[\]|ArrayList|HashMap|\[\*", ftype))
                 tns = set(re.findall(r"\b([A-Z]\w*)\b", ftype))
-                by_type_inline = any((SECRET_TYPE.match(t) and not NOT_SECRET_TYPE.match(t)) or t in inline for t in tns)
-                by_type_ref = any(t in ref for t in tns)
+                # A `std.`-qualified type is std's, never this module's
+                # namesake: pg's `largeobject.Writer` made every
+                # `*std.Io.Writer` field and parameter a secret holder
+                # (2026-12-08: ~40 false pg findings).
+                local = set(re.findall(r"(?<![\w.])([A-Z]\w*)\b", re.sub(r"\bstd(?:\.\w+)+", "", ftype)))
+                by_type_inline = any((SECRET_TYPE.match(t) and not NOT_SECRET_TYPE.match(t)) for t in tns) or any(t in inline for t in local)
+                by_type_ref = any(t in ref for t in local)
                 by_name = (bool(SECRET_NAME.match(fname)) or (crypto and fname in ("key", "keys"))) and not NOT_SECRET_NAME.search(fname) and "u8" in ftype
                 if by_type_inline or by_type_ref or by_name:
                     SECRET_FIELDS.setdefault(name, set()).add(fname)
@@ -431,9 +436,10 @@ def secret_param(pname, ptype, fi, pos, crypto=False):
         tn = resolve_self(type_name(t), fi, pos) if type_name(t) in ("Self",) else type_name(t)
     if tn and tn in ALL_INDIRECT and tn not in DERIVED and SECRET_TYPE.match(tn):
         return "&" + tn
-    if tn and ((SECRET_TYPE.match(tn) and not NOT_SECRET_TYPE.match(tn)) or tn in DERIVED):
+    std_t = bool(re.match(r"^\??\s*std\.", t.strip()))  # std's type, not a module namesake
+    if tn and ((SECRET_TYPE.match(tn) and not NOT_SECRET_TYPE.match(tn)) or (tn in DERIVED and not std_t)):
         return tn
-    if tn and tn in DERIVED_REF:
+    if tn and tn in DERIVED_REF and not std_t:
         return "&" + tn  # touches a secret; a by-value copy copies only pointers
     if secret_name(pname, crypto) and is_byte_array(t):
         return pname
