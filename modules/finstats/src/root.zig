@@ -285,4 +285,5 @@ test {
     _ = @import("overfit_test.zig");
     _ = @import("factor_test.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("mutation_test.zig");
 }
