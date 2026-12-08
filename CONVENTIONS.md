@@ -182,16 +182,19 @@ violations on the public surface by name and type, and D4 in every function of t
 `burnframe`) and `testkit.stackprobe` (dynamic, ReleaseFast: a burn deep enough, no secret
 input/output left in a frame above it).
 
-**Scope: CPUs with AES instructions (owner, 2026-12-08).** The constant-time and dead-stack
-claims of this section and of the ctgrind rows hold for targets with AES instructions (x86-64
-`+aes`, ARMv8 crypto extensions) — what every CI lane compiles. Std's software AES backend
-(a `-Dcpu=baseline` build, a VM hiding `aes`, MIPS, ARM without crypto extensions) is out of
-scope: no lane runs it and its findings are not backlog items. Measured on 2026-12-08 so the
-question need not be reopened: with `-Dcpu=x86_64` the stack probes of ctap2pin, fss, hpke,
-megolm, mls, noise, oscore, sntp and a dtls CCM_8 KeyUpdate step are red (burns sized for the
-hardware path, needle sets too small for the bitsliced context); no consumer runs zig-libs AES
-on such a CPU. What was already done for that backend (`aesct`, the soft burns of the AES
-family) stays. Reopen only as a decision, when a consumer ships AES to such a target.
+**Scope: the dead stack on CPUs with AES instructions (owner, 2026-12-08).** The burns and
+stack probes of this section are sized and checked for targets with AES instructions (x86-64
+`+aes`, ARMv8 crypto extensions) — what every module lane compiles. On std's software AES
+backend (a `-Dcpu=baseline` build, a VM hiding `aes`, MIPS, ARM without crypto extensions) the
+dead stack is out of scope: no lane runs the probes there and their findings are not backlog
+items. Measured on 2026-12-08 so the question need not be reopened: with `-Dcpu=x86_64` the
+probes of ctap2pin, fss, hpke, megolm, mls, noise, oscore, sntp and a dtls CCM_8 KeyUpdate step
+are red (burns sized for the hardware path, needle sets too small for the bitsliced context); no
+consumer runs zig-libs AES on such a CPU. What was already done for that backend (`aesct`, the
+soft burns of the AES family) stays. Reopen only as a decision, when a consumer ships AES to
+such a target. **Not affected:** the constant-time measurement of the portable code path (the
+`ctgrind portable` lane, owner 2026-11-18, `test.sh ctgrind-portable`) keeps measuring every
+harness at `-mcpu=x86_64`, its `cpu=x86_64` rows of software AES included.
 
 ### 2.2 Where secret-bearing randomness comes from
 
