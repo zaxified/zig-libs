@@ -39,6 +39,28 @@ test "STACKPROBE: TripleDes.initInto and Des.initInto leave no key or round-key 
     // local array is copied into the result).
     _ = try P.run("TripleDes.initInto", initTdes, .{&key}, &.{ &key, std.mem.asBytes(&tdes) }, .{ .burn = false, .residue = false });
     _ = try P.run("Des.initInto", initDes, .{key[0..8]}, &.{std.mem.asBytes(&des_sink)}, .{ .burn = false, .residue = false });
+    // `k`, the key after PC-1 (FIPS 46-3 table, 56 bits in a u64), is a local of `initInto` that is wiped.
+    var k56 = pc1Key(key[0..8]);
+    const r = try P8.run("Des.initInto PC-1 value", initDes, .{key[0..8]}, &.{std.mem.asBytes(&k56)}, .{ .burn = false, .residue = false });
+    try std.testing.expectEqual(@as(usize, 0), r.unprobed_secrets);
+}
+
+const pc1 = [56]u8{
+    57, 49, 41, 33, 25, 17, 9,  1,  58, 50, 42, 34, 26, 18,
+    10, 2,  59, 51, 43, 35, 27, 19, 11, 3,  60, 52, 44, 36,
+    63, 55, 47, 39, 31, 23, 15, 7,  62, 54, 46, 38, 30, 22,
+    14, 6,  61, 53, 45, 37, 29, 21, 13, 5,  28, 20, 12, 4,
+};
+
+/// PC-1 of an 8-byte key, bit 1 = the MSB of the big-endian key.
+fn pc1Key(k: *const [8]u8) u64 {
+    const x = std.mem.readInt(u64, k, .big);
+    var out: u64 = 0;
+    for (pc1) |pos| {
+        const sh: u6 = @intCast(64 - @as(u8, pos));
+        out = (out << 1) | ((x >> sh) & 1);
+    }
+    return out;
 }
 
 // ── the EDE middle block ─────────────────────────────────────────────────────
