@@ -233,4 +233,12 @@ test "key material: 48 bytes, or the 32 zero bytes of an empty message; nothing 
     try testing.expectError(error.InvalidKeyMaterial, parseKeyMaterial(&(@as([32]u8, @splat(1)))));
     try testing.expectError(error.InvalidKeyMaterial, parseKeyMaterial(b[0..47]));
     try testing.expectError(error.InvalidKeyMaterial, parseKeyMaterial(&.{}));
+    // Exact lengths only: a longer payload is no key material, and a zero run of any other length is no empty message.
+    var longer: [49]u8 = @splat(0);
+    @memcpy(longer[0..48], &b);
+    try testing.expectError(error.InvalidKeyMaterial, parseKeyMaterial(&longer));
+    const zeros: [49]u8 = @splat(0);
+    for ([_]usize{ 0, 1, 31, 33, 47, 49 }) |len| {
+        try testing.expectError(error.InvalidKeyMaterial, parseKeyMaterial(zeros[0..len]));
+    }
 }
