@@ -3442,6 +3442,119 @@ test "a failed initialize on the SSE path releases its session; the announced id
     try testing.expectEqual(@as(usize, 1), sessions.map.count());
 }
 
+test "Sessions.push: replay_max_bytes = 0 is no byte cap; an event of exactly the cap is stored" {
+    const gpa = testing.allocator;
+    var s = Sessions.init(gpa);
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+
+    // 0 = no byte cap (the field's contract): everything is buffered, nothing is dropped.
+    s.replay_max_bytes = 0;
+    const a = (try s.create()).id;
+    _ = try s.push(a, "aaaa");
+    _ = try s.push(a, "a much longer second event");
+    var batch: std.ArrayList(Sessions.StoredEvent) = .empty;
+    _ = (try s.drainAfter(a, 0, arena_state.allocator(), &batch)).?;
+    try testing.expectEqual(@as(usize, 2), batch.items.len);
+
+    // An event of exactly `replay_max_bytes` bytes is not oversized: it is stored; the next
+    // one makes the buffer exceed the cap, so the oldest goes.
+    s.replay_max_bytes = 6;
+    const b = (try s.create()).id;
+    _ = try s.push(b, "abcdef");
+    var batch_b: std.ArrayList(Sessions.StoredEvent) = .empty;
+    _ = (try s.drainAfter(b, 0, arena_state.allocator(), &batch_b)).?;
+    try testing.expectEqual(@as(usize, 1), batch_b.items.len);
+    try testing.expectEqualStrings("abcdef", batch_b.items[0].data);
+    _ = try s.push(b, "gh");
+    var batch_c: std.ArrayList(Sessions.StoredEvent) = .empty;
+    _ = (try s.drainAfter(b, 0, arena_state.allocator(), &batch_c)).?;
+    try testing.expectEqual(@as(usize, 1), batch_c.items.len);
+    try testing.expectEqualStrings("gh", batch_c.items[0].data);
+}
+
+test "evictIdle: naming a session refreshes its idle clock; an idle time of exactly zero evicts" {
+    const gpa = testing.allocator;
+    var s = Sessions.init(gpa);
+    defer s.deinit();
+    s.max_sessions = 1;
+    const a = try s.create();
+    // Last seen "at boot", then named by a request: the clock is the request's, so with 5 s of
+    // allowed idle time the table is busy and refuses.
+    s.map.get(a.id).?.last_seen_ns = 0;
+    _ = s.tagOf(a.id).?;
+    s.max_idle_ns = 5 * std.time.ns_per_s;
+    try testing.expectError(error.TooManySessions, s.create());
+    // A session seen "in the future" is idle for exactly 0 ns (saturating): not below an idle
+    // limit of 0, so it is evicted, not protected.
+    s.map.get(a.id).?.last_seen_ns = std.math.maxInt(u64);
+    s.max_idle_ns = 0;
+    const b = try s.create();
+    try testing.expectEqual(@as(?u64, a.tag), b.evicted);
+}
+
+test "releaseMinted drops the session and the server's handshake state for it" {
+    const gpa = testing.allocator;
+    var server = try buildServer(gpa);
+    defer server.deinit();
+    var sessions = Sessions.init(gpa);
+    defer sessions.deinit();
+    var transport = Transport{ .gpa = gpa, .server = &server, .sessions = &sessions };
+    var r = router.Router.init(gpa);
+    defer r.deinit();
+    try r.use(transport.middleware());
+
+    var rbuf: [1024]u8 = undefined;
+    var out: [4096]u8 = undefined;
+    const res = runWire(&r, postWithSession(&rbuf, "", init_body), &out);
+    const sid_h = headerValue(res, "Mcp-Session-Id").?;
+    var sidbuf: [64]u8 = undefined;
+    @memcpy(sidbuf[0..sid_h.len], sid_h);
+    const sid = sidbuf[0..sid_h.len];
+    try testing.expectEqual(@as(usize, 1), sessions.map.count());
+    try testing.expectEqual(@as(usize, 1), server.peers.items.len);
+
+    releaseMinted(&transport, sid);
+    try testing.expectEqual(@as(usize, 0), sessions.map.count());
+    try testing.expectEqual(@as(usize, 0), server.peers.items.len);
+    releaseMinted(&transport, sid); // an id already gone: nothing happens
+}
+
+test "a JSON initialize that runs out of memory releases the session it minted" {
+    // The transport's allocator fails at every index in turn: whenever the answer is the 500 of an
+    // out-of-memory `handleMessage`, the session minted for that `initialize` must not stay behind.
+    const gpa = testing.allocator;
+    var saw_oom = false;
+    for (0..48) |k| {
+        var fa: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = k });
+        var server = try buildServer(gpa);
+        defer server.deinit();
+        var sessions = Sessions.init(gpa);
+        defer sessions.deinit();
+        var transport = Transport{ .gpa = fa.allocator(), .server = &server, .sessions = &sessions };
+        var r = router.Router.init(gpa);
+        defer r.deinit();
+        try r.use(transport.middleware());
+        var rbuf: [1024]u8 = undefined;
+        var out: [4096]u8 = undefined;
+        const res = runWire(&r, postWithSession(&rbuf, "", init_body), &out);
+        if (std.mem.startsWith(u8, res, "HTTP/1.1 500")) {
+            saw_oom = true;
+            try testing.expectEqual(@as(usize, 0), sessions.map.count());
+        }
+    }
+    try testing.expect(saw_oom);
+}
+
+test "responseIsError: a JSON-RPC error response, anything unparseable; not a result" {
+    const gpa = testing.allocator;
+    try testing.expect(responseIsError(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"x\"}}"));
+    try testing.expect(!responseIsError(gpa, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"));
+    try testing.expect(responseIsError(gpa, "not json"));
+    try testing.expect(responseIsError(gpa, ""));
+}
+
 test "close() actually ends the session it marks" {
     const gpa = testing.allocator;
     var server = try buildServer(gpa);

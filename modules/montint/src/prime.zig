@@ -613,3 +613,58 @@ test "generateSafe: deterministic for a seed (callers pin outputs on the draw or
     try testing.expectEqualSlices(u8, &a, &b);
     try testing.expectEqual(pa.random().int(u64), pb.random().int(u64));
 }
+
+/// A `std.Random` that logs the length of every `bytes` request (and the first bytes it gave out).
+const DrawLog = struct {
+    prng: std.Random.DefaultPrng,
+    n: usize = 0,
+
+    const cap = 40000;
+    var lens: [cap]u16 = undefined;
+    var data: [cap][16]u8 = undefined;
+
+    fn fill(self: *DrawLog, buf: []u8) void {
+        self.prng.random().bytes(buf);
+        lens[self.n] = @intCast(buf.len);
+        @memcpy(data[self.n][0..@min(16, buf.len)], buf[0..@min(16, buf.len)]);
+        self.n += 1;
+    }
+};
+
+test "generateSafe: draw order x, x's witnesses, p's witnesses; a sieved x draws no witness" {
+    // prime_bits 128: x is 16 bytes, a Miller-Rabin witness for 127 or 128 bits is (bits + 64 + 7) / 8 = 24 bytes.
+    const bits = 128;
+    const rounds = 7;
+    var log: DrawLog = .{ .prng = std.Random.DefaultPrng.init(0xd4a3) };
+    for (0..2) |_| {
+        log.n = 0;
+        var out: [16]u8 = undefined;
+        generateSafe(D256, std.Random.init(&log, DrawLog.fill), bits, &out, rounds);
+        var sieved: usize = 0;
+        var i: usize = 0;
+        while (i < log.n) {
+            // each x draw is 16 bytes, followed by witnesses (24 bytes) only if the sieve let it through
+            try testing.expectEqual(@as(u16, 16), DrawLog.lens[i]);
+            // the documented shape of the candidate: 127 bits, top bit set, odd
+            var x: [16]u8 = DrawLog.data[i];
+            x[0] &= 0x7f;
+            x[0] |= 0x40;
+            x[15] |= 1;
+            var p_buf: [17]u8 = undefined;
+            const p = doubledPlusOne(&x, &p_buf);
+            const rejected = sieveRejects(&x) or sieveRejects(p);
+            i += 1;
+            var w: usize = 0;
+            while (i < log.n and DrawLog.lens[i] == 24) : (i += 1) w += 1;
+            if (rejected) {
+                try testing.expectEqual(@as(usize, 0), w);
+                sieved += 1;
+            } else if (i < log.n) {
+                try testing.expect(w >= 1 and w <= 2 * rounds); // a failed round ends the run of witnesses
+            } else {
+                try testing.expectEqual(@as(usize, 2 * rounds), w); // the kept pair: both runs in full
+            }
+        }
+        try testing.expect(sieved > 0);
+    }
+}

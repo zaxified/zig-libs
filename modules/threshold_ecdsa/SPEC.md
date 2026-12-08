@@ -6,7 +6,7 @@
 
 **Scope:** core — LFDT-Lockness cggmp24 0.7.0 (re-scoped 2026-12-07: the GG18/GG20 layer and its tss-lib reference were deleted, `cggmp24` became the module root and the `dkg` module's share refresh and resharing were merged in; the gaps a user can hit are under Backlog) (surveyed 2026-09-30)
 
-**Audit:** review none · mutation 2026-12-08 (601/715, 82 eq) · src e2502835747b189b
+**Audit:** review none · mutation 2026-12-08 (605/720, 83 eq) · src f358c070befee1fe
 
 **Hardening:** fuzz 2026-12-06 (21 `tecdsa-cggmp24-<kind>` codec harnesses × 15,000 runs and `tecdsa-reshare-receive` × 50,000 runs clean, re-run 2026-12-07 under the new name: 9,500 clean) · ct none
 
@@ -717,6 +717,7 @@ by value. Burns: `share_refresh` and `reshare` 64 KiB (scalar and point work), t
   - **Result:** 601 killed and 82 equivalent, which includes 25 that change only a secret wipe and cannot be observed. The other 32 are open residuals. No defect was found.
   - **How they were killed:** 271 by the existing suites. The other 330 by the `audit_*` negative tests, each confirmed by a re-run against the final test files.
   - **The 32 residuals:** 22 are canonical-range checks that refuse a commitment outside `Z*_N` (`inMultGroup` on proof commitments). Killing them needs a forger that re-derives the challenge over a commitment outside the canonical range. That is a malleability guard, not a soundness gap, so the test was not written. 9 are guards that only a 2^-80 to 2^-1500 event reaches: hash-derived HD shifts (including the SLIP-10 identity-child retry), `r = 0` at verification, a zero Γ or δ aggregate, equal aux primes, and a Πmod `w` outside the unit group, which passes only with an all-zero challenge. The last one is mutant 496: it changes only the error kind of a refresh abort (`InternalError` instead of `ZeroShare`).
+- **Delta audit 2026-12-08 (wave 3: `aux_info.generateSafePrime` now delegates to `montint.prime.generateSafe`):** own review of the production diff: the body shrank to one call, the candidate shape (x of `bits - 1` bits, top bit set, odd), the single sieve pass over x and p, the draw order (x, x's witnesses, p's witnesses) and the 64 rounds are unchanged by construction (montint's own delta audit pins the draw order); x now lives in the output buffer and is wiped with it; `bits % 8 == 0` makes `out.len == (bits + 7) / 8` hold; no panic path beyond the comptime assert. No defect. 5 mutants (kit schemata, ReleaseSafe, native): the round count passed on (1 round), the bit length passed on (`bits - 1`), the wipe of the output buffer, the `out` write, the sign argument of `fromMagnitudeBE`. 4 killed, 1 UNOBSERVABLE: the wipe needs a ReleaseFast dead-stack probe over `generateSafePrime`, and the module has no stack probe (the function documents that the caller burns). The round count had no test before: new test `cggmp24 generateSafePrime: the kept pair is tested with 64 Miller-Rabin rounds each, after the draw of x` logs the `random.bytes` requests of a 128-bit search and expects exactly 2 * 64 witness requests after the last x draw. 4 killed, 1 unobservable, 0 open (cumulative: the 32 residuals of the whole-module run stay as recorded). ctgrind: `--check threshold_ecdsa` OK native and `CTGRIND_CPU=x86_64`, counts and digests unchanged.
 
 ## Anchoring
 
