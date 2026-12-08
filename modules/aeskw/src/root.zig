@@ -929,3 +929,15 @@ test "key schedule via aesct: encBlock/decBlock agree with std's AES (independen
     try decBlock(&kek, &got);
     try std.testing.expectEqualSlices(u8, &pt, &got);
 }
+
+// Delta audit 2026-12-08 (mutant: the `secureZero(r)` on a failed KEK expansion dropped): the
+// documented failure discipline of `unwrap` is "no ciphertext-derived bytes left in `out`" -- the
+// scratch copy of the ciphertext made before the KEK width is known must be wiped on
+// `UnsupportedKeyLength` too, in the multi-block path (which expands the KEK once, after the copy).
+test "unwrap: an unsupported KEK width leaves `out` zeroed, not holding the ciphertext copy" {
+    const kek20 = @as([20]u8, @splat(0x33));
+    const ct = @as([24]u8, @splat(0xC7)); // n = 2 blocks of key data
+    var out = @as([16]u8, @splat(0xEE));
+    try std.testing.expectError(error.UnsupportedKeyLength, unwrap(&kek20, &ct, &out));
+    try std.testing.expectEqualSlices(u8, &@as([16]u8, @splat(0)), &out);
+}
