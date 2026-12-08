@@ -209,7 +209,7 @@ before timing, OpenSSL's ECB, CBC and CTR outputs of the 16 KiB message must equ
 decryption must invert it. The card's Performance line holds the current figures; the grade is P2 (worst row within
 `p2_ref_tolerance`, fastest in the field 1.01×, see the next paragraph).
 
-`zig build bench-aes192 -- --vs=awslc` runs the same workloads against AWS-LC 5.5.0 (`tools/rust_bench`, aws-lc-sys 0.44.0 EVP AES-192, built offline with cargo; interop gate first: its ECB/CBC/CTR outputs must equal ours). Median of 7 interleaved runs (3 rounds each, pinned to one shielded core, user-mode cycles), 2026-12-05: ecb_enc 1.001, ecb_dec 1.011, cbc_enc 1.006, ctr 0.995 (run-to-run spread under 2 %), key_enc 1.03 (30 vs 29 ns; runs 1.026–1.034, one outlier 1.12), key_dec 0.87 (31 vs 36 ns). So every row is level with the fastest in the field or ahead of it. Before the vector expansion (below) key setup was 2.88× / 2.32× (79 / 78 ns): the burn of the 512-byte schedule frame was about 10 ns of that (a build with the burn cut to 16 bytes: 38–39 ns against 48), the rest the expansion, whose key load and word-to-byte round trip dominated.
+`zig build bench-aes192 -- --vs=awslc` runs the same workloads against AWS-LC 5.5.0 (`tools/rust_bench`, aws-lc-sys 0.44.0 EVP AES-192, built offline with cargo; interop gate first: its ECB/CBC/CTR outputs must equal ours). Median of 7 interleaved runs (3 rounds each, pinned to one shielded core, user-mode cycles), 2026-12-05: ecb_enc 1.001, ecb_dec 1.011, cbc_enc 1.006, ctr 0.995 (run-to-run spread under 2 %), key_enc 1.03 (30 vs 29 ns; runs 1.026–1.034, one outlier 1.12), key_dec 0.87 (31 vs 36 ns). So every row is level with the fastest in the field or ahead of it. Before the vector expansion (below) key setup was 2.88× / 2.32× (79 / 78 ns): the burn of the 512-byte schedule frame was about 10 ns of that (a build with the burn cut to 16 bytes: 38–39 ns against 48), the rest the expansion, whose key load and word-to-byte round trip dominated. **Go (`--vs=go`, 2026-12-08):** `bench-aes192 -- --vs=go` runs the same workloads against Go 1.26.8's standard library (`tools/go_bench`: `crypto/aes` `NewCipher`, `crypto/cipher` CBC and CTR; Go has no ECB, so its ECB rows loop `Block.Encrypt`/`Decrypt` per 16-byte block, which is what a Go program does; `key_enc`/`key_dec` are both `aes.NewCipher(key)`, one call building both schedules and allocating the cipher; interop gate first). Median of 7 runs (3 rounds each, one shielded core, user-mode cycles), ours/Go: key_enc 0.224 (26 vs 119 ns; runs 0.222–0.239), key_dec 0.237 (28 vs 119 ns; 0.236–0.258), ecb_enc 0.275 (0.275–0.276), ecb_dec 0.270 (0.270–0.271), cbc_enc 0.82 (0.816–0.822), ctr 0.786 (0.785–0.786). Go is the slowest of the sides measured on every row, so it does not change the `fastest` figure (AWS-LC). Command: `taskset -c 3 zig-out/bench/bench-aes192 --vs=go` inside the bench shield (built by `zig build install-bench-aes192 -Doptimize=ReleaseFast`).
 
 The rounds are the same AES-NI instructions on both sides, so bulk work meets at 1.00x within noise. Key setup is ahead
 of EVP because the expansion runs in vector registers (*Design*) and the burn is 512 bytes. The `ctr` row times
@@ -229,7 +229,7 @@ of EVP because the expansion runs in vector registers (*Design*) and the burn is
 
 ## Backlog / deferred
 
-- Go `crypto/aes` key setup is not measured.
+- *(done 2026-12-08, moved to Performance)* Go `crypto/aes` key setup: measured, see Performance.
 
 ## Open
 
