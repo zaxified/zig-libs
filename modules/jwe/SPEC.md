@@ -183,7 +183,8 @@ accept and a flipped-octet reject per algorithm. The plaintext length is public 
 verified: the harness's own copy / print / free use the length of the plaintext it sent, checked
 against the returned (declassified) one; the module's own branches on it stay counted. On baseline
 x86-64 (`scripts/test.sh ctgrind-portable`) the counts are `cpu=x86_64` variant rows: std's soft-AES
-key schedule (A1) and its `undefined` batch padding (A2) add contexts, none a jwe branch on a key.
+`undefined` batch padding (A2) adds contexts (content 95, kw 53, ecdh 52, pbes2 27 in-file since 2026-12-08), none a jwe
+branch on a key. The key-schedule group (A1) is gone since the AES family expands keys through `aesct`.
 
 - **content 16** — GCM tag verdict `aesgcm` root.zig x3 (one per key size); CBC-HMAC tag
   verdict `enc.zig` x3 (`timing_safe.eql` result, one per enc: accept and reject reach it on one

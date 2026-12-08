@@ -319,8 +319,8 @@ independent implementation, (3) self round-trip only.
 - **Stack residue:** `src/stackprobe_test.zig` (ReleaseFast only), see *Secret residue on the dead stack*.
 - **ctgrind:** rows `msg` (encrypt/decrypt with the ratchet and signing key tainted), `skey` (session-key base64 round trip) and
   `pickle` (sealed pickle round trip) in `scripts/checks/ctgrind-expected.tsv`, native and, in `scripts/test.sh ctgrind-portable`,
-  `cpu=x86_64` variant rows. No megolm branch on a key; the residual contexts are std soft AES key schedule and std Ed25519
-  sign/verify (public input), itemised in that file. The `msg` harness prints the length of the plaintext it sent (`src/ctgrind_harness.zig`), checked against the returned
+  `cpu=x86_64` variant rows. No megolm branch on a key; the residual contexts are std soft AES's `undefined` batch padding (A2) and std Ed25519
+  sign/verify (public input), itemised in that file (portable `msg` 18 in-file, control 14, trap 108 since 2026-12-08: the AES key-schedule group is gone with `aesct`). The `msg` harness prints the length of the plaintext it sent (`src/ctgrind_harness.zig`), checked against the returned
   one under `-fvalgrind`, so it does not print the decrypted plaintext over a length that std soft AES's `undefined` padding leaves undefined.
 - **Mutation:** whole-module schemata run over `ratchet.zig`, `cipher.zig`, `message.zig`, `session_key.zig`, `session.zig` and `pickle.zig`
   (functional set in ReleaseSafe; the stack-burn and wipe set in ReleaseFast against the stack probes). No MAC, signature, replay or

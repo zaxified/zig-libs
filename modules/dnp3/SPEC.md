@@ -429,8 +429,10 @@ The keys stay tainted. Native (skylake):
 - control 0; trap 0.
 
 x86_64 portable:
-- tainted in-file 121, identical to `keys`.
-- control 4: printing, Writer.zig–1945.
+- tainted in-file 6 (since 2026-12-08, when `aeskw` moved its key schedule to `aesct`; 121 before), the same six
+  `aeskw` root.zig:207 integrity-verdict contexts as native.
+- control 14: those same six verdict contexts (std soft AES's `undefined` batch padding, nothing tainted) + 8 printing
+  (Writer.zig:1944/1945).
 - trap 57 (61 until 2026-12-05: the status `ctEql` is now std `timing_safe.compare`, 89d59db4b), histogram:
   - sa.zig ×16 (length checks and status);
   - timing_safe.zig ×12 (the status `ctEql`);
