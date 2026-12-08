@@ -203,6 +203,8 @@ measured call depth at every key size); key loading burns `burn.key_burn` (384 K
 
 ## Threat model / out of scope
 
+The AES-256 key schedule of the OpenSSH key reader is `aesct`'s (table-free on std's software AES backend).
+
 Constant-time requirements on every secret-dependent operation (`rsadp`/`rsadpCrt`/`rsasp1`/CRT
 parameter handling — routes through `montint`/`Modulus.pow`, never a public-exponent path, and
 never branches on secret data); signature-verification failure is a clean typed error, never a
