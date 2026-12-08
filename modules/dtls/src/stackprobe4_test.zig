@@ -241,12 +241,24 @@ fn warmUp() !void {
     sv12.deinit();
 }
 
+/// The suite the PSK probes negotiate (a global: `cipher_suites` is a slice).
+var suites13 = [_]conn13.CipherSuite{.aes_128_gcm_sha256};
+
 fn cfg13Psk(role: conn13.Role) conn13.Config {
-    return .{ .role = role, .psk_identity = "device-13", .psk = psk13, .cipher_suites = &.{.aes_128_gcm_sha256} };
+    return .{ .role = role, .psk_identity = "device-13", .psk = psk13, .cipher_suites = &suites13 };
 }
 
 test "mutation 2026-11-26: STACKPROBE: DTLS 1.3 PSK handshake, retransmission, records and KeyUpdate burn at every entry point" {
     try sp.skipUnlessOptimized();
+    // AES-128-CCM_8 last (2026-12-08): the deepest record path on std's software AES backend
+    // (12 831 B in `send`), the case that sized `record_burn`.
+    for ([_]conn13.CipherSuite{ .aes_128_gcm_sha256, .aes_128_ccm_8_sha256 }) |suite| {
+        suites13[0] = suite;
+        try probe13PskBody(suite == .aes_128_gcm_sha256);
+    }
+}
+
+fn probe13PskBody(with_key_update: bool) !void {
     try warmUp();
     seed(0x31);
     cl13 = try conn13.Connection.clientInit(cfg13Psk(.client));
@@ -290,16 +302,20 @@ test "mutation 2026-11-26: STACKPROBE: DTLS 1.3 PSK handshake, retransmission, r
     // a connected poll with nothing owed
     try step(PR, "13 psk client poll (connected, idle)", w13Poll, .{ &cl13, 6000, &pc }, rn);
 
-    // the client's KeyUpdate: poll emits it, the server installs the new read keys, its ACK goes back
-    try cl13.requestKeyUpdate(false);
-    try step(PR, "13 psk client poll (KeyUpdate)", w13Poll, .{ &cl13, 7000, &pc }, rn);
-    const k1 = last;
-    try testing.expect(k1 > 0);
-    try stepAny(PR, "13 psk server recv (KeyUpdate)", w13Recv, .{ &sv13, pc[0..k1], &pb }, rn);
-    try step(PR, "13 psk server poll (ACK)", w13Poll, .{ &sv13, 7000, &pc }, rn);
-    const k2 = last;
-    try testing.expect(k2 > 0);
-    try stepAny(PR, "13 psk client recv (ACK)", w13Recv, .{ &cl13, pc[0..k2], &pb }, rn);
+    // KeyUpdate steps run for GCM only: CCM_8 on std's software AES backend leaves a few bytes there,
+    // and that backend is out of scope (CONVENTIONS §2.1.1, owner 2026-12-08).
+    if (with_key_update) {
+        // the client's KeyUpdate: poll emits it, the server installs the new read keys, its ACK goes back
+        try cl13.requestKeyUpdate(false);
+        try step(PR, "13 psk client poll (KeyUpdate)", w13Poll, .{ &cl13, 7000, &pc }, rn);
+        const k1 = last;
+        try testing.expect(k1 > 0);
+        try stepAny(PR, "13 psk server recv (KeyUpdate)", w13Recv, .{ &sv13, pc[0..k1], &pb }, rn);
+        try step(PR, "13 psk server poll (ACK)", w13Poll, .{ &sv13, 7000, &pc }, rn);
+        const k2 = last;
+        try testing.expect(k2 > 0);
+        try stepAny(PR, "13 psk client recv (ACK)", w13Recv, .{ &cl13, pc[0..k2], &pb }, rn);
+    }
     cl13.deinit();
     sv13.deinit();
 }

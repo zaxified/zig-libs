@@ -482,6 +482,12 @@ test "seq-number mask: sample shorter than 16 bytes is a typed error" {
     var two2 = [_]u8{ 1, 2 };
     const sk32 = @as([32]u8, @splat(0));
     try testing.expectError(error.RecordTooShort, encryptSequenceNumberChaCha20(&sk32, &short, &two2));
+    // The per-epoch context form refuses the same short sample and leaves `seq` untouched.
+    var ctx: aesct.Aes128.EncryptCtx = undefined;
+    aesct.Aes128.initEncInto(&ctx, &sn_key);
+    var two3 = [_]u8{ 1, 2 };
+    try testing.expectError(error.RecordTooShort, encryptSequenceNumberAesCtx(aesct.Aes128.EncryptCtx, &ctx, &short, &two3));
+    try testing.expectEqualSlices(u8, &.{ 1, 2 }, &two3);
 }
 
 test "protect: output buffer too small is a typed error" {
