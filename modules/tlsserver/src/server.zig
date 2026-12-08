@@ -2382,6 +2382,7 @@ pub const Server = struct {
     /// consumed) up to the next event. On an error the connection is dead:
     /// the alert it calls for (if any) is already in `pendingOutput` —
     /// send it, then close.
+    // burn-arms-ok: the app_data arm hands out an already-decrypted record (the record layer burns with record_burn); it computes nothing secret.
     pub fn feed(self: *Server, buf: []u8) Error!Result {
         if (self.config.quic != null) return error.WrongTransport;
         if (self.state == .failed) return error.Closed;

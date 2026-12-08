@@ -407,6 +407,23 @@ noinline fn callPInitiate() void {
 noinline fn callPRespond() void {
     pqxdh.respond(alloc(), &bob_ik, &bob_spk, &bob_opk, &bob_kem, pq_init.message, &pr_sink) catch unreachable;
 }
+// `Protocol(omemo_profile)`: the Ed25519 identity (2026-12-08, the check-secret-api
+// per-arm rule found `signPreKey`'s `.ed25519` arm unburned).
+const OmP = x3dh.Protocol(x3dh_root.omemo_profile);
+var om_seed: [32]u8 = undefined;
+var om_ik: OmP.Identity = undefined;
+var om_sig_sink: xeddsa.Signature = undefined;
+var om_ik_sink: OmP.Identity = undefined;
+noinline fn callOmSign() void {
+    om_sig_sink = OmP.signPreKey(&om_ik, &bob_spk.key_pair.public_key, z);
+}
+noinline fn callOmGenSpk() void {
+    rewind();
+    OmP.generateSignedPreKey(&om_ik, 1, z, rec_io, &spk_sink);
+}
+noinline fn callOmFromSeed() void {
+    om_ik_sink = OmP.Identity.fromSeed(om_seed) catch unreachable;
+}
 // END ADAPTER
 
 fn setUp(ci: u8) !void {
@@ -443,7 +460,31 @@ fn setUp(ci: u8) !void {
     x_init = try compat.x3dh.initiate(keep(), alice_ik, bundle, initial_pt, rec_io);
     rewind();
     pq_init = try compat.pqxdh.initiate(keep(), alice_ik, pq_bundle, initial_pt, rec_io);
+    om_seed = seedBytes(32, "signal-omemo-seed", ci);
+    om_ik = try OmP.Identity.fromSeed(om_seed);
     leak_src = bob_ik.secret_key;
+}
+
+/// RFC 8032 signing secrets of an Ed25519 seed over `m`: the expanded key
+/// halves (scalar `a`, `prefix`) and the nonce `r`. With `with_seed` false only
+/// what never leaves the call (a by-value result legitimately holds the seed).
+fn ed25519Secrets(n: *Needles, seed: [32]u8, m: ?[]const u8, with_seed: bool) void {
+    var az: [64]u8 = undefined;
+    Sha512.hash(&seed, &az, .{});
+    if (with_seed) {
+        n.addBytes("ed seed", &seed);
+        n.addBytes("ed a", az[0..32]);
+    }
+    n.addBytes("ed prefix", az[32..64]);
+    if (m) |mm| {
+        var s = Sha512.init(.{});
+        s.update(az[32..64]);
+        s.update(mm);
+        var r64: [64]u8 = undefined;
+        s.final(&r64);
+        n.addBytes("ed r64", &r64);
+        n.addBytes("ed r", &sc.reduce64(r64));
+    }
 }
 
 // ── needle helpers (an independent recomputation of the intermediates) ─────
@@ -551,6 +592,28 @@ test "STACKPROBE: no key, DH or KEM residue on the dead stack (x3dh)" {
         n.addBytes("control", &leak_src);
         n.sort();
         bad += try runProbe("generateSignedPreKey", callGenSpk, &n);
+
+        // Protocol(omemo_profile): signPreKey / generateSignedPreKey with the
+        // Ed25519 identity, and Identity.fromSeed (its result holds the seed and
+        // the DH scalar by value, so only the prefix is a needle there).
+        n = .{};
+        ed25519Secrets(&n, om_seed, &bob_spk.key_pair.public_key, true);
+        n.addBytes("control", &leak_src);
+        n.sort();
+        bad += try runProbe("omemo signPreKey", callOmSign, &n);
+        rewind();
+        OmP.generateSignedPreKey(&om_ik, 1, z, rec_io, &spk_sink);
+        n = .{};
+        ed25519Secrets(&n, om_seed, &spk_sink.key_pair.public_key, true);
+        n.addBytes("spk sk", &spk_sink.key_pair.secret_key);
+        n.addBytes("control", &leak_src);
+        n.sort();
+        bad += try runProbe("omemo generateSignedPreKey", callOmGenSpk, &n);
+        n = .{};
+        ed25519Secrets(&n, om_seed, null, false);
+        n.addBytes("control", &leak_src);
+        n.sort();
+        bad += try runProbe("omemo Identity.fromSeed", callOmFromSeed, &n);
 
         // generateKemPreKey: identity key, the 64-byte KEM seed, dk fragments.
         rewind();

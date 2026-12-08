@@ -646,6 +646,7 @@ pub const Tunnel = struct {
 
     /// One UDP datagram. It is not kept, and must not overlap `out`
     /// (`error.BufferOverlap`).
+    // burn-arms-ok: the transport_data arm goes to consumeData → RecvSession.open, which by design has no burn (SPEC § Transport data plane: the session key reaches the AEAD by pointer, the stack probe finds no residue).
     pub fn decapsulate(t: *Tunnel, io: std.Io, clock: Clock, datagram: []const u8, out: []u8) DecapsulateError!Decapsulated {
         if (out.len < min_out_len) return error.BufferTooSmall;
         const d0 = @intFromPtr(datagram.ptr);

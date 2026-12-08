@@ -1178,6 +1178,7 @@ fn fixedFlags(p: Packet) u4 {
 /// see `EncodeError`. A 5.0 PUBACK/PUBREC/PUBREL/PUBCOMP, DISCONNECT or AUTH
 /// with reason success and no properties takes the short form the spec
 /// allows (no reason code, no property length).
+// burn-arms-ok: the data-path packets (PUBLISH and the rest) carry no credential; only CONNECT/AUTH run under cred_burn, by design (see the comment in the body).
 pub fn encodePacket(buf: []u8, version: Version, p: Packet) EncodeError![]const u8 {
     // Only the packets that carry a credential (CONNECT's password, AUTH's
     // authentication data) run under a dead-stack burn; PUBLISH and the rest

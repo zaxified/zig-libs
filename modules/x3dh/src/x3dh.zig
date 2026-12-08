@@ -671,7 +671,11 @@ pub fn Protocol(comptime profile: Profile) type {
             }
 
             fn fromSeedImpl(seed: [32]u8) error{InvalidIdentityKey}!Identity {
-                const ed = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed) catch return error.InvalidIdentityKey;
+                return burn.run(burn.key_burn, error{InvalidIdentityKey}!Identity, fromSeedBody, .{&seed});
+            }
+
+            fn fromSeedBody(seed: *const [32]u8) error{InvalidIdentityKey}!Identity {
+                const ed = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed.*) catch return error.InvalidIdentityKey;
                 const dh_kp = X25519.KeyPair.fromEd25519(ed) catch return error.InvalidIdentityKey;
                 return .{ .dh = dh_kp, .wire_public = ed.public_key.toBytes(), .ed25519 = ed };
             }
@@ -695,9 +699,15 @@ pub fn Protocol(comptime profile: Profile) type {
 
         /// `Sig(IK, spk_pub)`. `z` is XEdDSA's randomness (ignored for `.ed25519`, whose
         /// signatures are deterministic, RFC 8032).
+        /// Stack burned before the call returns (the `.ed25519` arm runs std's
+        /// Ed25519 signing, whose expanded key and nonce stay on the stack).
         pub fn signPreKey(identity: *const Identity, spk_public: *const [key_length]u8, z: xeddsa.RandomData) xeddsa.Signature {
+            return burn.run(burn.sign_burn, xeddsa.Signature, signPreKeyBody, .{ identity, spk_public, &z });
+        }
+
+        fn signPreKeyBody(identity: *const Identity, spk_public: *const [key_length]u8, z: *const xeddsa.RandomData) xeddsa.Signature {
             switch (profile.identity_encoding) {
-                .x25519 => return xeddsa.sign(&identity.dh.secret_key, spk_public, z),
+                .x25519 => return xeddsa.sign(&identity.dh.secret_key, spk_public, z.*),
                 .ed25519 => return (identity.ed25519.sign(spk_public, null) catch unreachable).toBytes(),
             }
         }
@@ -717,15 +727,21 @@ pub fn Protocol(comptime profile: Profile) type {
         }
 
         /// A fresh signed prekey under `identity` (see `generateSignedPreKey`).
+        /// Stack burned before the call returns.
         pub fn generateSignedPreKey(identity: *const Identity, id: u32, z: xeddsa.RandomData, io: std.Io, out: *SignedPreKey) void {
+            burn.run(burn.sign_burn, void, profileGenerateSignedPreKeyBody, .{ identity, id, &z, io, out });
+        }
+
+        fn profileGenerateSignedPreKeyBody(identity: *const Identity, id: u32, z: *const xeddsa.RandomData, io: std.Io, out: *SignedPreKey) void {
             var kp: X25519.KeyPair = undefined;
             generateKeyPair(io, &kp);
-            out.* = .{ .key_pair = kp, .signature = signPreKey(identity, &kp.public_key, z), .id = id };
+            out.* = .{ .key_pair = kp, .signature = signPreKeyBody(identity, &kp.public_key, z), .id = id };
         }
 
         /// Alice's side, fail-closed: the profile's one-time prekey rule, the signed
         /// prekey signature, then the four DHs. No initial message is sealed: the caller
         /// sends `ephemeral_key`, `bob_bundle`'s prekey ids and its own first message.
+        // secret-api-ok: PreKeyBundle is Bob's PUBLISHED bundle (public keys, ids, public signature); the lint reads the field name identity_key as secret.
         pub fn initiate(
             alice: *const Identity,
             bob_bundle: PreKeyBundle,

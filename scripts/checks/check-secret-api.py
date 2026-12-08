@@ -52,6 +52,13 @@ ACCEPTED SHAPES
     (suffix `Into`). The twin is what direct callers are pointed to.
   * Wipes (`deinit`, `wipe`, `zeroize`, `clear`, `destroy`) and trivial
     bodies (no call other than builtins) need no burn.
+  * Per-arm burns (kind `noburn-arm`, 2026-12-08): when a body's burn comes
+    only from SOME arms of a `switch` (dnssec `signRrset`), every arm that
+    does work must burn too. An arm that touches no secret (a protocol
+    dispatcher's data path) is exempted for the whole function by
+        // burn-arms-ok: <reason>
+    in the comment block above the `pub fn` (only this kind; byval/ret/noburn
+    still apply).
   * Anything else is exempted only by a marker in the doc/comment lines
     directly above the `pub fn`:
         // secret-api-ok: <reason>
@@ -115,6 +122,7 @@ ACCESSOR = re.compile(r"^(public\w*|\w*[Ll]en|\w*[Ll]ength|position|remaining|le
 
 WIPE_FNS = {"deinit", "wipe", "zeroize", "clear", "destroy", "secureZero"}
 MARKER = re.compile(r"secret-api-ok:\s*(\S.*)?$")
+ARMS_MARKER = re.compile(r"burn-arms-ok:\s*(\S.*)?$")
 
 
 def strip_comments(src):
@@ -253,14 +261,15 @@ class FileInfo:
     def line_of(self, pos):
         return self.src.count("\n", 0, pos) + 1
 
-    def marker_above(self, line):
-        """`secret-api-ok:` in the comment block directly above line `line`."""
+    def marker_above(self, line, marker=None):
+        """`secret-api-ok:` (or `marker`) in the comment block directly above line `line`."""
+        marker = marker or MARKER
         i = line - 2
         while i >= 0:
             t = self.raw_lines[i].strip()
             if not t.startswith("//"):
                 return None
-            m = MARKER.search(t)
+            m = marker.search(t)
             if m:
                 return m.group(1) or ""
             i -= 1
@@ -463,7 +472,40 @@ def is_trivial(body):
 
 
 BURN = re.compile(r"(?i)burn")
-_CALL = re.compile(r"(?<![\w@])(\w+)\s*\(|@call\(\s*\.\w+\s*,\s*(?:\w+\.)*(\w+)\s*,")
+SWITCH = re.compile(r"(?<![\w.@])switch\s*\(")
+CAPTURE = re.compile(r"=>\s*\|\s*\*?(\w+)")
+
+
+def switch_arms(body):
+    """[(outside text, [arm, ...]) ...]: every `switch (...) { ... }` of `body`
+    with its arms (`pattern => expr`, the patterns of a multi-pattern arm kept
+    with their expression), and the body text with every switch blanked."""
+    out, outside, i = [], [], 0
+    for m in SWITCH.finditer(body):
+        if m.start() < i:
+            continue  # nested in a switch already taken
+        pe = match_close(body, m.end() - 1)
+        k = pe
+        while k < len(body) and body[k] in " \t\n":
+            k += 1
+        if k >= len(body) or body[k] != "{":
+            continue
+        be = match_close(body, k)
+        arms, pend = [], ""
+        for part in split_top(body[k + 1 : be - 1]):
+            if "=>" not in part:
+                pend += part + ", "
+                continue
+            arms.append(pend + part)
+            pend = ""
+        out.append(arms)
+        outside.append(body[i : m.start()])
+        i = be
+    outside.append(body[i:])
+    return " ".join(outside), out
+
+
+_CALL =re.compile(r"(?<![\w@])(\w+)\s*\(|@call\(\s*\.\w+\s*,\s*(?:\w+\.)*(\w+)\s*,")
 
 
 class CALL:
@@ -763,6 +805,35 @@ def scan_module(module, want_burned=False):
             findings.append((module, rel, line, qual, "ret", rs))
         if name in WIPE_FNS or not body:
             continue
+        # Per ARM of a `switch` (2026-12-08): a body is not burned because SOME
+        # arms burn. dnssec's `signRrset` signed RSA/Ed448 through burned
+        # dependency calls and P-256/P-384/Ed25519 through std's `kp.sign`,
+        # which matched the module's burned `sign` BY NAME; the whole function
+        # read as burned and shipped with no burn (2026-11-27). Unless the text
+        # outside the switches burns, an arm that does work must burn on its
+        # own, and a call through the arm's capture (`|kp| kp.sign(`) is a
+        # method of the captured value's type, never a burn by name.
+        outside, sws = switch_arms(body)
+        if not BURN.search(outside):
+            def arm_burned(arm):
+                if BURN.search(arm) or (dep_call and dep_call.search(arm)):
+                    return True
+                cap = CAPTURE.search(arm)
+                cs = eff_calls(arm) - {name}
+                if cap:
+                    cs -= set(re.findall(r"(?<![\w.])" + re.escape(cap.group(1)) + r"\.(\w+)\s*\(", arm))
+                return not cs.isdisjoint(burned)
+            bad = []
+            for arms in sws:
+                verdicts = [(a, arm_burned(a)) for a in arms if not is_trivial(a.split("=>", 1)[1])]
+                if any(v for _, v in verdicts):
+                    bad += [a.split("=>", 1)[0].strip() for a, v in verdicts if not v]
+            arms_ok = fi.marker_above(line, ARMS_MARKER) if bad else None
+            if bad and arms_ok is not None and not arms_ok.strip():
+                findings.append((module, rel, line, qual, "marker-without-reason", "burn-arms-ok"))
+            elif bad and arms_ok is None:
+                findings.append((module, rel, line, qual, "noburn-arm", ";".join(bad)))
+                continue
         if BURN.search(body) or is_trivial(body):
             continue
         if touches == ["self"] and not rs and ACCESSOR.match(name):
@@ -965,7 +1036,7 @@ HEADER = """\
 # Never add a row by hand to get a new module past the gate: fix the shape,
 # or put `secret-api-ok: <reason>` above the function.
 #
-# module<TAB>file:function<TAB>kind (byval | ret | noburn | burnframe)
+# module<TAB>file:function<TAB>kind (byval | ret | noburn | noburn-arm | burnframe)
 """
 
 

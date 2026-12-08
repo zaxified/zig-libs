@@ -2065,6 +2065,7 @@ pub const AuthResult = struct {
 ///
 /// Call after `server.serverHandshake`/`accept` (which already answered the
 /// client's SSH_MSG_SERVICE_REQUEST for `ssh-userauth`).
+// burn-arms-ok: a message/method dispatcher: the password arm burns through PasswordCheck/PasswordCallback (password_burn), publickey verification and the other arms handle public data only.
 pub fn serveUserauth(
     t: *transport.Transport,
     gpa: std.mem.Allocator,

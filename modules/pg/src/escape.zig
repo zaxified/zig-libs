@@ -210,6 +210,7 @@ pub const InterpolateError = Error || Writer.Error || error{
 /// comment, nor as part of an identifier (`a$1`). Multibyte characters
 /// are stepped over whole, so a trail byte that looks like a quote or a
 /// backslash (Shift JIS, GBK…) stays inside its character.
+// burn-arms-ok: a lexer switch over SQL characters; the parameter values are written out, nothing secret is computed in any arm.
 pub fn interpolate(w: *Writer, enc: Encoding, std_strings: bool, sql: []const u8, values: []const ?[]const u8) InterpolateError!void {
     var used_buf: [64]u64 = @splat(0);
     if (values.len > used_buf.len * 64) return error.BadPlaceholder;
