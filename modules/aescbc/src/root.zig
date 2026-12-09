@@ -221,9 +221,7 @@ fn encryptCtsBody(
     in: []const u8,
     out: []u8,
 ) CtsError!usize {
-    if (in.len < block_len) return error.TooShort;
-    if (out.len < in.len) return error.BufferTooSmall;
-    const ctx = aesct.For(Aes).initEnc(key.*);
+    const ctx = aesct.For(Aes).initEnc(key.*); // lengths checked in the shared body
     return encryptCtsWith(&ctx, variant, iv, in, out);
 }
 
@@ -296,9 +294,7 @@ fn decryptCtsBody(
     in: []const u8,
     out: []u8,
 ) CtsError!usize {
-    if (in.len < block_len) return error.TooShort;
-    if (out.len < in.len) return error.BufferTooSmall;
-    const ctx = aesct.For(Aes).initDec(key.*);
+    const ctx = aesct.For(Aes).initDec(key.*); // lengths checked in the shared body
     return decryptCtsWith(&ctx, variant, iv, in, out);
 }
 
