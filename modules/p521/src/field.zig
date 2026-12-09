@@ -290,14 +290,26 @@ pub const Fe = struct {
     /// canonical value. About 4x cheaper than the 520-squaring Fermat chain,
     /// which stays as `invertFermat`, the differential oracle.
     pub fn invert(a: Fe) Fe {
+        return fromWords(SafegcdP.invert(a.toWords()));
+    }
+
+    /// The canonical value as nine little-endian 64-bit words (the
+    /// saturated form of `modinv` and s2n-bignum). Constant time.
+    pub fn toWords(a: Fe) [9]u64 {
         const c = a.canonical();
         var x: u576 = 0;
         inline for (0..9) |i| x |= @as(u576, c[i]) << (58 * i);
-        var w: SafegcdP.Word = undefined;
+        var w: [9]u64 = undefined;
         inline for (0..9) |i| w[i] = @truncate(x >> (64 * i));
-        const inv = SafegcdP.invert(w);
+        return w;
+    }
+
+    /// An element from nine little-endian 64-bit words holding a value
+    /// below 2^521 (bits above 520 are dropped). Tight, not necessarily
+    /// canonical (p itself stays p). Constant time.
+    pub fn fromWords(w: [9]u64) Fe {
         var y: u576 = 0;
-        inline for (0..9) |i| y |= @as(u576, inv[i]) << (64 * i);
+        inline for (0..9) |i| y |= @as(u576, w[i]) << (64 * i);
         var r: Fe = undefined;
         inline for (0..8) |i| r.l[i] = @as(u64, @truncate(y >> (58 * i))) & M58;
         r.l[8] = @as(u64, @truncate(y >> (58 * 8))) & M57;

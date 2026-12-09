@@ -96,6 +96,9 @@
 #       branch than at 32): every such site compares a public value.
 #   S   code shape: the same verdicts at one more or one fewer site (parsers,
 #       range checks, memcpy) -- listed per row.
+#   D   the module's own backend choice by CPU feature: the same value, printed in
+#       another representation (p521 `mul`: s2n-bignum's `p521_jscalarmul` on
+#       BMI2+ADX, the module's own Jacobian road without; raw projective limbs).
 #
 #   chachapoly ReleaseSafe: the poly1305 POSITIVE control (>=1) only exists on
 #       the AVX2 lane path; without AVX2 the MAC is scalar and the checked
@@ -1912,12 +1915,18 @@ aesct	ReleaseFast	dec	1	0	069fdedbd6db8470	adecbfd3117d1289
 # limbs and the product now comes back as (X·Z : Y : Z³) of the Jacobian
 # point — the same point (tests compare SEC1 bytes against the old RCB
 # ladder); `ecdh`/`keygen`/`sign` print affine bytes and did not move.
-p521	ReleaseFast	mul	1	0	90c461f77dd882ee	7bcb91b4acac23e9
-p521	ReleaseFast	keygen	1	0	dfd0da73bc57bacd	b44de7eb8b02a855
-p521	ReleaseFast	sign	1	0	a7d5351277b62a35	b620c1c667ef0084
-p521	ReleaseFast	ecdh	1	0	90c461f77dd882ee	a348bd01a2bccfcc
-p521	ReleaseFast	vartime	1	>=1	2fa7781742d461d4	11557f4b46d4c2af
-p521	ReleaseFast	cmov	1	0	31e733f136355cd3	d38ed19668c79445
+p521	ReleaseFast	mul	1	0	8cbb333acb3c3a41	494a8da0c60ec3db
+p521	ReleaseFast	keygen	1	0	dfbffe125d387d5f	b44de7eb8b02a855
+p521	ReleaseFast	sign	1	0	046b2adc7d62120f	b620c1c667ef0084
+p521	ReleaseFast	ecdh	1	0	8cbb333acb3c3a41	a348bd01a2bccfcc
+p521	ReleaseFast	vartime	1	>=1	5cd08694165728bd	11557f4b46d4c2af
+p521	ReleaseFast	cmov	1	0	44d1a60a3632462b	d38ed19668c79445
+# 2026-12-09: on BMI2+ADX `mul`/`ecdh` run s2n-bignum's `p521_jscalarmul` (SPEC § s2n-bignum scalar
+# multiplication): 0 in-file on all rows, the table selects and the sign are cmovs memcheck carries
+# through without a context. The `mul` output pin moved again for the same reason as on 2026-10-11 (raw
+# projective limbs, another Z for the same point; `ecdh` prints the shared secret and did not move).
+# cpu=x86_64 (D): no ADX, so the module's own road, whose limbs are the previous pin.
+p521	ReleaseFast	mul	1	0	8cbb333acb3c3a41	7bcb91b4acac23e9	cpu=x86_64
 # p384 (2026-10-13) — NIST P-384, new module (p521's algorithms over a Montgomery
 # field with an amd64 MULX/ADX core, fast_core.zig — CPU skylake has ADX, so the
 # asm path is the one measured). mul / keygen / sign / ecdh: secret tainted end to

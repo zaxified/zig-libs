@@ -23,7 +23,9 @@
 //! coordinates, so code generic over std's curves reads the same.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const field = @import("field.zig");
+const s2n_p521 = @import("s2n_p521.zig");
 const ct = @import("ct.zig");
 const burn = @import("burn.zig");
 const scalar_mod = @import("scalar.zig");
@@ -347,6 +349,41 @@ pub const P521 = struct {
     /// take the table entry). Both are masked blends on a secret flag, never
     /// a branch.
     fn mulCt(p: P521, s_raw: *const [66]u8) P521 {
+        const b: MulBackend = if (builtin.is_test) (test_hooks.forced orelse mul_backend) else mul_backend;
+        return switch (b) {
+            .zig => mulCtZig(p, s_raw),
+            .s2n => if (comptime s2n_core) mulCtS2n(p, s_raw) else unreachable,
+        };
+    }
+
+    /// `mulCt` on s2n-bignum's verified `p521_jscalarmul` (`s2n_p521.zig`,
+    /// MIT-0; SPEC.md § s2n-bignum scalar multiplication). The projective
+    /// (X : Y : Z) goes in as the Jacobian (XZ, YZ², Z) on canonical 64-bit
+    /// words; s2n reduces the scalar mod n itself and returns a Jacobian
+    /// result whose z is 0 exactly for the identity, which is mapped to
+    /// `identityElement` by a blend, as `mulCtZig` does. Constant time: the
+    /// routine's only jumps are its loop counter and its calls; the table
+    /// lookups and the sign are `cmov`s.
+    fn mulCtS2n(p: P521, s_raw: *const [66]u8) P521 {
+        var pt: [27]u64 = undefined;
+        const z2 = p.z.sq();
+        pt[0..9].* = p.x.mul(p.z).toWords();
+        pt[9..18].* = p.y.mul(z2).toWords();
+        pt[18..27].* = p.z.toWords();
+        var sc: [9]u64 = undefined;
+        defer std.crypto.secureZero(u64, &sc);
+        for (0..8) |k| sc[k] = std.mem.readInt(u64, s_raw[8 * k ..][0..8], .little);
+        sc[8] = @as(u64, s_raw[64]) | @as(u64, s_raw[65]) << 8;
+        var res: [27]u64 = undefined;
+        defer std.crypto.secureZero(u64, &res);
+        s2nJscalarmul(&res, &sc, &pt);
+        const q: Jac = .{ .x = Fe.fromWords(res[0..9].*), .y = Fe.fromWords(res[9..18].*), .z = Fe.fromWords(res[18..27].*) };
+        var out = q.toProjective();
+        out.blendFrom(identityElement, blackBox(0 -% @as(u64, out.isIdentityCt())));
+        return out;
+    }
+
+    fn mulCtZig(p: P521, s_raw: *const [66]u8) P521 {
         const sc = scalar_mod.Scalar.fromBytesReduce(s_raw.*, .little);
         var s = sc.toBytes(.little);
         defer std.crypto.secureZero(u8, &s);
@@ -779,6 +816,53 @@ pub const use_base_table: bool = zl_options.p521_base_table orelse switch (zl_op
 };
 const zl_options = @import("zl_options");
 
+/// s2n-bignum's `p521_jscalarmul` needs BMI2 and ADX, and inline asm only
+/// where LLVM emits it (the self-hosted backend is for the edit loop only).
+const s2n_core = builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .bmi2) and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .adx);
+
+/// The two roads of the secret-scalar multiply (`P521.mulCt`).
+const MulBackend = enum {
+    /// The module's own signed-window ladder over the Jacobian formulas.
+    zig,
+    /// s2n-bignum's verified `p521_jscalarmul` (`s2n_p521.zig`).
+    s2n,
+};
+
+/// The backend `mulCt` takes in this build, fixed at compile time.
+const mul_backend: MulBackend = if (s2n_core) .s2n else .zig;
+
+/// Test-only: force a backend so one test run holds every compiled path to
+/// the same expectations (ct25519's `test_hooks`).
+const test_hooks = if (builtin.is_test) struct {
+    pub var forced: ?MulBackend = null;
+    pub const default = mul_backend;
+    pub fn available(b: MulBackend) bool {
+        return switch (b) {
+            .zig => true,
+            .s2n => s2n_core,
+        };
+    }
+} else struct {};
+
+/// One `p521_jscalarmul` call (`s2n_p521.zig`): `res` = scalar·point, both
+/// Jacobian on nine 64-bit words per coordinate. `noinline`, so the ~2,700
+/// instructions are emitted once. The routine keeps ≈ 4.4 KiB below rsp (the
+/// 128-byte red zone it steps over, 24 B of saved inputs, its 4,032-byte frame,
+/// six saved registers and the subroutines' return addresses) unseen by LLVM;
+/// the callers' burns (`burn.mul_burn`, `burn.sign_burn`) cover it. Contract
+/// test: "s2n: the p521_jscalarmul block restores ...".
+noinline fn s2nJscalarmul(res: *[27]u64, sc: *const [9]u64, pt: *const [27]u64) void {
+    if (comptime !s2n_core) unreachable;
+    asm volatile (s2n_p521.jscalarmul
+        :
+        : [res] "{rdi}" (res),
+          [sc] "{rsi}" (sc),
+          [pt] "{rdx}" (pt),
+        : .{ .rax = true, .rcx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .cc = true, .memory = true });
+}
+
 /// Optimization barrier: launder a value through an empty inline asm so LLVM
 /// loses what it knows about it (p256's `blackBox`, montint `b199192`).
 const blackBox = ct.blackBox;
@@ -1071,6 +1155,111 @@ test "jacobian: mulCt == RCB reference on edge and random scalars, G and another
             try expectSamePoint(mulRcbReference(p, s), P521.mulCt(p, &s));
         }
     }
+}
+
+test "s2n: every mulCt backend == RCB reference on edge scalars, n − 18 and its neighbours, random scalars, a point with Z ≠ 1" {
+    defer test_hooks.forced = null;
+    var prng = std.Random.DefaultPrng.init(0x521_52e0);
+    const r = prng.random();
+    var t: [66]u8 = undefined;
+    r.bytes(&t);
+    t[65] &= 1;
+    const p2 = mulRcbReference(P521.basePoint, t);
+    // The same point with Z ≠ 1 (λ = 3): the projective-to-Jacobian entry
+    // conversion must not assume an affine input.
+    const l3 = field.Fe.fromInt(3) catch unreachable;
+    const p3: P521 = .{ .x = p2.x.mul(l3), .y = p2.y.mul(l3), .z = p2.z.mul(l3) };
+    // s2n's own comment names s = n − 18 (a degenerate doubling it excludes
+    // by negating scalars with bit 520 set); probe n − 32 .. n − 1 around it.
+    var near_n: [32][66]u8 = undefined;
+    var n = nBytes();
+    std.mem.reverse(u8, &n);
+    const nv = std.mem.readInt(u528, &n, .little);
+    for (&near_n, 0..) |*s, k| std.mem.writeInt(u528, s, nv - 1 - k, .little);
+    var ran = false;
+    for ([_]MulBackend{ .zig, .s2n }) |b| {
+        if (!test_hooks.available(b)) continue;
+        ran = true;
+        test_hooks.forced = b;
+        for ([_]P521{ P521.basePoint, p2, p3 }) |p| {
+            for (edgeScalars()) |s| try expectSamePoint(mulRcbReference(p, s), P521.mulCt(p, &s));
+            for (near_n) |s| try expectSamePoint(mulRcbReference(p, s), P521.mulCt(p, &s));
+            const iters: usize = if (builtin.mode == .debug) 8 else 64;
+            for (0..iters) |_| {
+                var s: [66]u8 = undefined;
+                r.bytes(&s);
+                if (r.boolean()) @memset(s[r.uintLessThan(usize, 66)..], 0);
+                try expectSamePoint(mulRcbReference(p, s), P521.mulCt(p, &s));
+            }
+        }
+    }
+    try testing.expect(ran);
+}
+
+test "s2n: the p521_jscalarmul block restores rbx, rbp, r12-r15, rdi/rsi/rdx and rsp, and leaves the red zone alone" {
+    // The wrapper contract `s2nJscalarmul` relies on (`tools/port_s2n_p521.py`,
+    // ct25519's P12 test): LLVM may keep values in callee-saved registers, in
+    // the three input registers and below rsp (red zone) across the block. A
+    // result check alone cannot see a broken wrapper; this one runs the body
+    // inside an asm block that plants canaries first and checks them after.
+    if (comptime !s2n_core) return error.SkipZigTest;
+    const g = P521.basePoint;
+    var pt: [27]u64 = undefined;
+    pt[0..9].* = g.x.toWords();
+    pt[9..18].* = g.y.toWords();
+    pt[18..27].* = field.Fe.one.toWords();
+    var sc: [9]u64 = .{ 0x1234_5678_9abc_def1, 0x0fed_cba9_8765_4321, 7, 0, 0, 0, 0, 0, 0 };
+    var out: [27]u64 = undefined;
+    const bad = asm volatile (".intel_syntax noprefix\n" ++
+            \\lea rsp, [rsp-512]
+            \\mov [rsp], rbp
+            \\mov rbx, rsp
+            \\mov r12, 0x5a5ac3c35a5ac3c3
+            \\mov r13, rdi
+            \\mov r14, rsi
+            \\mov r15, rdx
+            \\mov [rsp-8], r12
+            \\mov [rsp-128], r12
+            \\
+        ++ "\n.att_syntax prefix\n" ++ s2n_p521.jscalarmul ++ "\n.intel_syntax noprefix\n" ++
+            \\xor eax, eax
+            \\mov rcx, rsp
+            \\xor rcx, rbx
+            \\or rax, rcx
+            \\mov rcx, 0x5a5ac3c35a5ac3c3
+            \\xor rcx, r12
+            \\or rax, rcx
+            \\mov rcx, [rsp-8]
+            \\xor rcx, r12
+            \\or rax, rcx
+            \\mov rcx, [rsp-128]
+            \\xor rcx, r12
+            \\or rax, rcx
+            \\mov rcx, rdi
+            \\xor rcx, r13
+            \\or rax, rcx
+            \\mov rcx, rsi
+            \\xor rcx, r14
+            \\or rax, rcx
+            \\mov rcx, rdx
+            \\xor rcx, r15
+            \\or rax, rcx
+            \\mov rcx, [rsp]
+            \\xor rcx, rbp
+            \\or rax, rcx
+            \\lea rsp, [rsp+512]
+            \\
+        ++ "\n.att_syntax prefix\n"
+        : [bad] "={rax}" (-> u64),
+        : [res] "{rdi}" (&out),
+          [sc] "{rsi}" (&sc),
+          [pt] "{rdx}" (&pt),
+        : .{ .rbx = true, .rcx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .r12 = true, .r13 = true, .r14 = true, .r15 = true, .cc = true, .memory = true });
+    try testing.expectEqual(@as(u64, 0), bad);
+    var s66: [66]u8 = @splat(0);
+    for (0..8) |k| std.mem.writeInt(u64, s66[8 * k ..][0..8], sc[k], .little);
+    const q: Jac = .{ .x = field.Fe.fromWords(out[0..9].*), .y = field.Fe.fromWords(out[9..18].*), .z = field.Fe.fromWords(out[18..27].*) };
+    try expectSamePoint(mulRcbReference(g, s66), q.toProjective());
 }
 
 test "jacobian: mulPublic and mulDoubleBasePublic == RCB reference, incl. doubling and cancelling sums" {
