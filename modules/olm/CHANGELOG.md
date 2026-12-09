@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-09** — Sealed pickles: `Account` / `Session` gain `sealedLength`, `toSealedBytes(io, &key, out)` and `fromSealedBytes(gpa, bytes, &key, out)` — the plain codec wrapped in ChaCha20-Poly1305 under a caller's 32-byte key (header as AD, fresh nonce, layout in `src/pickle.zig`, `olm.PickleKey`). New `olm.dehydrated` (MSC3814 dehydrated devices): `dehydrate` / `rehydrate`, byte-compatible with vodozemac 0.12.0 in both directions (new oracle stages `d0`/`d2`, fixtures `testdata/vodozemac/dehydr`). `meta.deps` gains `chachapoly`. New fuzz harness `olm-sealed`; stack-probe rows for the six new entry points.
+
 - **2026-12-08** — Dead-stack stack probe (`src/stackprobe_test.zig`, `testkit.stackprobe`, ReleaseFast) over every secret entry point; burns sized from the measured depths: `session_burn` 24 -> 12 KiB, `decrypt_burn` 32 -> 16 KiB, `key_burn` stays 8 KiB. No API change.
 - **2026-12-06** — No-panic sweep of every pub entry point: no defect found, nothing changed. Added the constant-time harness (`src/ctgrind_harness.zig`; ctgrind rows recorded 2026-12-06).
 - **2026-12-06** — Review fixes (secret hygiene): `generateOneTimeKeys` grows the stored key list with a wiping copy (the replaced buffer, private keys inside, is zeroed before it is freed); `Session.toBytes` / `fromBytes` burn the stack; `Account.fromBytes` refuses a fallback key id at or beyond `next_fallback_id`; documented the caller duty to check `Session.matches` before replacing a stored session with `createInbound` (replayed pre-key messages, fallback keys are never consumed).

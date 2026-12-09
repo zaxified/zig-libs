@@ -9,6 +9,11 @@ the Zig module is Alice, vodozemac is Bob. Each scenario (`a_otk`, `a_fb`,
     a_*   0_zig  1_voz  2_zig  3_voz  4_zig      (Zig makes Bob's account first)
     b_*   0_voz  1_zig  2_voz  3_zig  4_voz      (vodozemac makes Bob's account first)
 
+Scenario `dehydr` (MSC3814 dehydrated devices): `d0` (vodozemac dehydrates a device and a
+vodozemac Alice sends it three pre-key messages), Zig stage 1 (rehydrates it, compares the keys,
+decrypts; dehydrates a Zig device that a Zig Alice writes to), `d2` (vodozemac rehydrates the Zig
+device, compares the keys, decrypts, and opens a session to its fallback key too).
+
 Messages are pre-key messages until the first reply; delivery is out of order
 in both directions; both sides verify the other's Ed25519 signature; session ids
 and the one-time key accounting are compared. Fixtures go to

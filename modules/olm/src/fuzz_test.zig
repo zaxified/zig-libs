@@ -11,6 +11,11 @@
 //!                  session still takes the genuine one), a replay is refused.
 //!   `olm-codec`    `Account` / `Session` `fromBytes` over round trips, truncations,
 //!                  trailing bytes, damaged and random bytes.
+//!   `olm-sealed`   the sealed pickles (`fromSealedBytes`) and MSC3814
+//!                  `rehydrate` / `decodePickle`: genuine ones open to the same
+//!                  account/session; any real change, truncation or random input
+//!                  is refused by the AEAD; the plaintext dehydration decoder gets
+//!                  damaged and random pickles directly (a verdict, never a panic).
 //! Damage is applied to normal messages only: the three key fields of a pre-key
 //! message wrapper are not authenticated by a session that already exists
 //! (vodozemac ignores them as well).
@@ -22,6 +27,8 @@ const fuzz_driver = testkit.fuzz.driver;
 const wire = @import("wire.zig");
 const account_mod = @import("account.zig");
 const session_mod = @import("session.zig");
+const pickle = @import("pickle.zig");
+const dehydrated = @import("dehydrated.zig");
 
 const Account = account_mod.Account;
 const Session = session_mod.Session;
@@ -400,4 +407,142 @@ test "fuzz driver: OLM_FUZZ (codec)" {
 }
 test "fuzz harness: codec, 150 seeds, reaches every outcome" {
     try CodecMark.reach(fuzzCodec, "olm-codec", 150);
+}
+
+// ── olm-sealed ─────────────────────────────────────────────────────────────
+
+const SealMark = Marker(enum { account_opened, session_opened, rehydrated, sealed_damage_refused, sealed_truncated_refused, sealed_random_refused, dehyd_damage_refused, dehyd_random_refused, plain_damaged_accepted, plain_damaged_refused, plain_random_refused });
+
+const seal_key: pickle.PickleKey = @splat(0x17);
+
+fn openAny(gpa: std.mem.Allocator, which: usize, bytes: []const u8) bool {
+    if (which == 0) {
+        var acc: Account = undefined;
+        Account.fromSealedBytes(gpa, bytes, &seal_key, &acc) catch return false;
+        acc.deinit(gpa);
+    } else {
+        var s: Session = undefined;
+        Session.fromSealedBytes(gpa, bytes, &seal_key, &s) catch return false;
+        s.deinit(gpa);
+    }
+    return true;
+}
+
+fn rehydrateAny(gpa: std.mem.Allocator, ct: []const u8, nonce: []const u8) bool {
+    var acc: Account = undefined;
+    dehydrated.rehydrate(gpa, ct, nonce, &seal_key, &acc) catch return false;
+    acc.deinit(gpa);
+    return true;
+}
+
+fn fuzzSealed(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var alice: Account = undefined;
+    Account.init(io, &alice);
+    defer alice.deinit(gpa);
+    const g = try alice.generateOneTimeKeys(gpa, io, src.valueRangeAtMost(u8, 0, 5));
+    g.deinit(gpa);
+    if (src.valueRangeAtMost(u8, 0, 1) == 1) _ = alice.generateFallbackKey(io);
+    var bob: Account = undefined;
+    Account.init(io, &bob);
+    defer bob.deinit(gpa);
+    const bg = try bob.generateOneTimeKeys(gpa, io, 1);
+    defer bg.deinit(gpa);
+    var sa: Session = undefined;
+    try Session.initOutbound(&alice, &bob.identity.public_key, &bg.created[0], io, &sa);
+    defer sa.deinit(gpa);
+
+    const abuf = try gpa.alloc(u8, alice.sealedLength());
+    defer gpa.free(abuf);
+    const sbuf = try gpa.alloc(u8, sa.sealedLength());
+    defer gpa.free(sbuf);
+    const aw = try alice.toSealedBytes(io, &seal_key, abuf);
+    const sw = try sa.toSealedBytes(io, &seal_key, sbuf);
+    {
+        var back: Account = undefined;
+        Account.fromSealedBytes(gpa, aw, &seal_key, &back) catch return error.GenuineAccountRefused;
+        defer back.deinit(gpa);
+        if (!std.mem.eql(u8, &back.identity.secret_key, &alice.identity.secret_key)) return error.AccountDiffers;
+        SealMark.mark(.account_opened);
+        var sback: Session = undefined;
+        Session.fromSealedBytes(gpa, sw, &seal_key, &sback) catch return error.GenuineSessionRefused;
+        defer sback.deinit(gpa);
+        if (!std.mem.eql(u8, &sback.sessionId(), &sa.sessionId())) return error.SessionDiffers;
+        SealMark.mark(.session_opened);
+    }
+    const scratch = try gpa.alloc(u8, @max(abuf.len, sbuf.len) + 8);
+    defer gpa.free(scratch);
+    inline for (.{ aw, sw }, 0..) |w, which| {
+        const n = damage(src, scratch, w);
+        if (openAny(gpa, which, scratch[0..n])) {
+            if (n != w.len or !std.mem.eql(u8, scratch[0..n], w)) return error.DamagedSealedAccepted;
+        } else SealMark.mark(.sealed_damage_refused);
+        if (openAny(gpa, which, w[0..src.index(w.len)])) return error.TruncatedSealedAccepted;
+        SealMark.mark(.sealed_truncated_refused);
+        const rn = src.index(scratch.len);
+        src.bytes(scratch[0..rn]);
+        if (src.valueRangeAtMost(u8, 0, 1) == 1 and rn >= pickle.header_len) {
+            scratch[0..4].* = pickle.magic;
+            scratch[4] = pickle.version;
+            scratch[5] = if (which == 0) 0x81 else 0x82;
+        }
+        if (openAny(gpa, which, scratch[0..rn])) return error.RandomSealedAccepted;
+        SealMark.mark(.sealed_random_refused);
+    }
+
+    // MSC3814: the base64 strings.
+    var d = try dehydrated.dehydrate(gpa, io, &alice, &seal_key);
+    defer d.deinit(gpa);
+    if (!rehydrateAny(gpa, d.ciphertext, &d.nonce)) return error.GenuineDehydratedRefused;
+    SealMark.mark(.rehydrated);
+    const tbuf = try gpa.alloc(u8, d.ciphertext.len + 8);
+    defer gpa.free(tbuf);
+    if (src.valueRangeAtMost(u8, 0, 1) == 0) {
+        const n = damage(src, tbuf, d.ciphertext);
+        if (rehydrateAny(gpa, tbuf[0..n], &d.nonce)) {
+            if (n != d.ciphertext.len or !std.mem.eql(u8, tbuf[0..n], d.ciphertext)) return error.DamagedDehydratedAccepted;
+        } else SealMark.mark(.dehyd_damage_refused);
+    } else {
+        var nb: [24]u8 = undefined;
+        const n = damage(src, &nb, &d.nonce);
+        if (rehydrateAny(gpa, d.ciphertext, nb[0..n])) {
+            if (n != d.nonce.len or !std.mem.eql(u8, nb[0..n], &d.nonce)) return error.DamagedNonceAccepted;
+        } else SealMark.mark(.dehyd_damage_refused);
+    }
+    const rn = src.index(tbuf.len);
+    src.bytes(tbuf[0..rn]);
+    if (rehydrateAny(gpa, tbuf[0..rn], &d.nonce)) return error.RandomDehydratedAccepted;
+    SealMark.mark(.dehyd_random_refused);
+
+    // The plaintext decoder directly (behind the AEAD in real use).
+    const plen = dehydrated.pickleLength(&alice);
+    const plain = try gpa.alloc(u8, plen);
+    defer gpa.free(plain);
+    dehydrated.encodePickle(&alice, plain);
+    const pbuf = try gpa.alloc(u8, plen + 8);
+    defer gpa.free(pbuf);
+    const n = damage(src, pbuf, plain);
+    var acc: Account = undefined;
+    if (dehydrated.decodePickle(gpa, pbuf[0..n], &acc)) {
+        acc.deinit(gpa);
+        SealMark.mark(.plain_damaged_accepted);
+    } else |_| SealMark.mark(.plain_damaged_refused);
+    const pn = src.index(pbuf.len);
+    src.bytes(pbuf[0..pn]);
+    if (pn >= 4) std.mem.writeInt(u32, pbuf[0..4], dehydrated.pickle_version, .big);
+    if (dehydrated.decodePickle(gpa, pbuf[0..pn], &acc)) |_| {
+        acc.deinit(gpa);
+    } else |_| SealMark.mark(.plain_random_refused);
+}
+
+test "fuzz: olm sealed pickles and dehydration" {
+    try testing.fuzz({}, smithWrap(fuzzSealed), .{});
+}
+test "fuzz driver: OLM_FUZZ (sealed)" {
+    try fuzz_driver.run(fuzzSealed, .{ .prefix = "OLM_FUZZ", .name = "olm-sealed" });
+}
+test "fuzz harness: sealed, 150 seeds, reaches every outcome" {
+    try SealMark.reach(fuzzSealed, "olm-sealed", 150);
 }

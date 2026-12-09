@@ -383,6 +383,158 @@ test "account codec: round trip and strictness" {
     }
 }
 
+const pickle = @import("pickle.zig");
+const pickle_key: pickle.PickleKey = @splat(0x6b);
+
+test "sealed account pickle: round trip, the plain codec inside, kind binding, wrong key, every tamper and truncation" {
+    var th = testIo();
+    defer th.deinit();
+    const io = th.io();
+    var acc: Account = undefined;
+    Account.init(io, &acc);
+    defer acc.deinit(a);
+    const g = try acc.generateOneTimeKeys(a, io, 3);
+    g.deinit(a);
+    _ = acc.generateFallbackKey(io);
+
+    const buf = try a.alloc(u8, acc.sealedLength());
+    defer a.free(buf);
+    const sealed = try acc.toSealedBytes(io, &pickle_key, buf);
+    try testing.expectEqual(acc.encodedLength() + pickle.overhead, sealed.len);
+    try testing.expectError(error.NoSpaceLeft, acc.toSealedBytes(io, &pickle_key, buf[0 .. buf.len - 1]));
+    // The plaintext is not visible in the sealed form.
+    try testing.expect(std.mem.find(u8, sealed, &acc.identity.secret_key) == null);
+
+    var back: Account = undefined;
+    try Account.fromSealedBytes(a, sealed, &pickle_key, &back);
+    defer back.deinit(a);
+    const p1 = try a.alloc(u8, acc.encodedLength());
+    defer {
+        std.crypto.secureZero(u8, p1);
+        a.free(p1);
+    }
+    const p2 = try a.alloc(u8, back.encodedLength());
+    defer {
+        std.crypto.secureZero(u8, p2);
+        a.free(p2);
+    }
+    try testing.expectEqualSlices(u8, try acc.toBytes(p1), try back.toBytes(p2));
+
+    // Two seals differ (fresh nonce); both open.
+    const buf2 = try a.alloc(u8, acc.sealedLength());
+    defer a.free(buf2);
+    const sealed2 = try acc.toSealedBytes(io, &pickle_key, buf2);
+    try testing.expect(!std.mem.eql(u8, sealed, sealed2));
+
+    var r: Account = undefined;
+    var wrong = pickle_key;
+    wrong[5] ^= 1;
+    try testing.expectError(error.AuthenticationFailed, Account.fromSealedBytes(a, sealed, &wrong, &r));
+    // The plain decoder does not take a sealed pickle, the session opener not an account one.
+    try testing.expectError(error.InvalidAccount, Account.fromBytes(a, sealed, &r));
+    var rs: Session = undefined;
+    try testing.expectError(error.WrongKind, Session.fromSealedBytes(a, sealed, &pickle_key, &rs));
+    // Rewriting the kind byte is caught by the AEAD (the header is the AD).
+    const t = try a.dupe(u8, sealed);
+    defer a.free(t);
+    t[5] = @backingInt(pickle.Kind.session);
+    try testing.expectError(error.AuthenticationFailed, Session.fromSealedBytes(a, t, &pickle_key, &rs));
+
+    for (0..sealed.len) |i| {
+        @memcpy(t, sealed);
+        t[i] ^= 0x01;
+        if (Account.fromSealedBytes(a, t, &pickle_key, &r)) |_| {
+            r.deinit(a);
+            return error.TamperAccepted;
+        } else |e| switch (e) {
+            error.BadMagic, error.UnsupportedVersion, error.WrongKind, error.AuthenticationFailed => {},
+            else => return e,
+        }
+    }
+    for (0..sealed.len) |n| {
+        if (Account.fromSealedBytes(a, sealed[0..n], &pickle_key, &r)) |_| {
+            r.deinit(a);
+            return error.TruncationAccepted;
+        } else |e| switch (e) {
+            error.Truncated, error.AuthenticationFailed => {},
+            else => return e,
+        }
+    }
+    try testing.expectError(error.BadMagic, Account.fromSealedBytes(a, "XLPK\x01\x81", &pickle_key, &r));
+    try testing.expectError(error.UnsupportedVersion, Account.fromSealedBytes(a, "OLPK\x02\x81", &pickle_key, &r));
+    try testing.expectError(error.Truncated, Account.fromSealedBytes(a, "OLPK\x01\x81", &pickle_key, &r));
+}
+
+test "sealed account pickle: a sealed body that is not a valid plain codec is refused after the tag" {
+    var th = testIo();
+    defer th.deinit();
+    const io = th.io();
+    var buf: [pickle.overhead + 3]u8 = undefined;
+    buf[pickle.body_offset..][0..3].* = .{ 9, 9, 9 };
+    pickle.sealInPlace(io, &pickle_key, .account, &buf);
+    var r: Account = undefined;
+    try testing.expectError(error.InvalidAccount, Account.fromSealedBytes(a, &buf, &pickle_key, &r));
+}
+
+test "sealed session pickle: round trip mid-conversation, wrong key, tamper, kind" {
+    var th = testIo();
+    defer th.deinit();
+    const io = th.io();
+    var p = try establish(io, false);
+    defer p.deinit();
+    try send(&p.sb, &p.sa, "r", 1, io);
+    var m = try p.sb.encrypt(a, "in flight");
+    defer m.deinit(a);
+
+    const buf = try a.alloc(u8, p.sa.sealedLength());
+    defer a.free(buf);
+    const sealed = try p.sa.toSealedBytes(io, &pickle_key, buf);
+    try testing.expectError(error.NoSpaceLeft, p.sa.toSealedBytes(io, &pickle_key, buf[0 .. buf.len - 1]));
+    var restored: Session = undefined;
+    try Session.fromSealedBytes(a, sealed, &pickle_key, &restored);
+    defer restored.deinit(a);
+    const pt = try restored.decrypt(a, &m, io);
+    defer a.free(pt);
+    try testing.expectEqualStrings("in flight", pt);
+    try testing.expectEqualSlices(u8, &p.sa.sessionId(), &restored.sessionId());
+
+    var r: Session = undefined;
+    var wrong = pickle_key;
+    wrong[0] ^= 0x80;
+    try testing.expectError(error.AuthenticationFailed, Session.fromSealedBytes(a, sealed, &wrong, &r));
+    var ra: Account = undefined;
+    try testing.expectError(error.WrongKind, Account.fromSealedBytes(a, sealed, &pickle_key, &ra));
+    const t = try a.dupe(u8, sealed);
+    defer a.free(t);
+    for ([_]usize{ 6, pickle.body_offset, sealed.len / 2, sealed.len - 1 }) |i| {
+        @memcpy(t, sealed);
+        t[i] ^= 0x20;
+        try testing.expectError(error.AuthenticationFailed, Session.fromSealedBytes(a, t, &pickle_key, &r));
+    }
+}
+
+test "sealed pickles: allocation failures leave nothing behind" {
+    var th = testIo();
+    defer th.deinit();
+    const io = th.io();
+    var acc: Account = undefined;
+    Account.init(io, &acc);
+    defer acc.deinit(a);
+    const g = try acc.generateOneTimeKeys(a, io, 4);
+    g.deinit(a);
+    const buf = try a.alloc(u8, acc.sealedLength());
+    defer a.free(buf);
+    const sealed = try acc.toSealedBytes(io, &pickle_key, buf);
+    const Ctx = struct {
+        fn run(al: std.mem.Allocator, bytes: []const u8) !void {
+            var r: Account = undefined;
+            try Account.fromSealedBytes(al, bytes, &pickle_key, &r);
+            r.deinit(al);
+        }
+    };
+    try testing.checkAllAllocationFailures(a, Ctx.run, .{sealed});
+}
+
 test "session id is SHA-256 of identity, base and one-time key" {
     var th = testIo();
     defer th.deinit();

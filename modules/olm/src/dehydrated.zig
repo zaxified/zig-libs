@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: MIT
+
+//! Dehydrated devices (MSC3814): an `Account` stored on the homeserver,
+//! encrypted under a 32-byte key, so to-device messages sent while the user
+//! has no device logged in can be decrypted once a client rehydrates it.
+//! Byte-compatible with vodozemac 0.12.0 `Account::{to,from}_dehydrated_device`
+//! (Apache-2.0, read for behaviour; anchored by the `d*` oracle stages in
+//! `tools/vodozemac`), so a device dehydrated by Element can be rehydrated
+//! here and the other way round.
+//!
+//! ## Format (MSC3814, pickle version 1)
+//!
+//! The plaintext is a matrix-pickle encoding (integers big-endian u32,
+//! arrays as a u32 count then the items, a bool as one byte):
+//!
+//! ```
+//! version u32 = 1 ‖ curve25519 secret(32) ‖ ed25519 seed(32)
+//!   ‖ count u32 ‖ count × one-time key secret(32)
+//!   ‖ fallback present(1) ‖ [fallback secret(32)]
+//! ```
+//!
+//! sealed with ChaCha20-Poly1305 under the caller's key, a random 96-bit
+//! nonce and NO associated data; the ciphertext (with its 16-byte tag) and
+//! the nonce travel as unpadded standard base64 strings.
+//!
+//! What it does not keep (as in the reference): key ids, the published
+//! flags, the previous fallback key. On rehydration one-time key `i` gets id
+//! `i` and every key is marked published (it was uploaded with the device);
+//! the fallback key gets id 0 and the next fallback id is 1. Sessions are
+//! not part of the format: dehydrate a fresh account.
+//!
+//! ## Stricter than the reference
+//!
+//! vodozemac reads any non-zero fallback byte as true and ignores bytes
+//! after the pickle; here a fallback byte other than 0/1, a trailing byte, a
+//! count above `max_stored_one_time_keys` and a duplicated one-time key are
+//! `error.InvalidPickle`. vodozemac never writes any of them.
+
+const std = @import("std");
+const entropy = @import("entropy");
+const chachapoly = @import("chachapoly");
+const b64 = @import("b64ct");
+const account_mod = @import("account.zig");
+const burn = @import("burn.zig");
+
+const Allocator = std.mem.Allocator;
+const Aead = chachapoly.ChaCha20Poly1305;
+const Account = account_mod.Account;
+const X25519 = std.crypto.dh.X25519;
+const Ed25519 = std.crypto.sign.Ed25519;
+const codec = b64.standard_no_pad;
+const key_len = account_mod.key_length;
+
+/// MSC3814's dehydrated-device pickle version (vodozemac `PICKLE_VERSION`).
+pub const pickle_version: u32 = 1;
+pub const key_length = Aead.key_length;
+pub const nonce_length = Aead.nonce_length;
+/// Length of the base64 nonce string (12 bytes, unpadded).
+pub const nonce_base64_length = 16;
+
+pub const DehydrateError = Allocator.Error;
+
+pub const RehydrateError = error{
+    /// Not canonical unpadded standard base64.
+    InvalidBase64,
+    /// The nonce is not 12 bytes.
+    InvalidNonce,
+    /// Wrong key, or the ciphertext, tag or nonce was altered.
+    AuthenticationFailed,
+    /// The plaintext is shorter than its version field.
+    MissingVersion,
+    /// A version other than `pickle_version`.
+    UnsupportedVersion,
+    /// The pickle is malformed (see the module doc).
+    InvalidPickle,
+} || Allocator.Error;
+
+/// What `dehydrate` returns: the strings MSC3814's `device_data` carries.
+pub const Dehydrated = struct {
+    /// Unpadded base64 of ciphertext ‖ tag; heap-owned.
+    ciphertext: []u8,
+    /// Unpadded base64 of the 12-byte nonce.
+    nonce: [nonce_base64_length]u8,
+
+    pub fn deinit(self: *Dehydrated, allocator: Allocator) void {
+        allocator.free(self.ciphertext);
+        self.* = undefined;
+    }
+};
+
+const fixed_len = 4 + 2 * key_len + 4 + 1;
+
+/// Length of the plaintext pickle of `account`.
+pub fn pickleLength(account: *const Account) usize {
+    return fixed_len + account.one_time_keys.items.len * key_len + @as(usize, if (account.fallback != null) key_len else 0);
+}
+
+/// `to_dehydrated_device(key)`: every stored one-time key (published or not,
+/// ascending id) and the current fallback key, sealed under `key`.
+pub fn dehydrate(allocator: Allocator, io: std.Io, account: *const Account, key: *const [key_length]u8) DehydrateError!Dehydrated {
+    return burn.run(burn.session_burn, DehydrateError!Dehydrated, dehydrateBody, .{ allocator, io, account, key });
+}
+
+fn dehydrateBody(allocator: Allocator, io: std.Io, account: *const Account, key: *const [key_length]u8) DehydrateError!Dehydrated {
+    const n = pickleLength(account);
+    const buf = try allocator.alloc(u8, n + Aead.tag_length);
+    defer {
+        std.crypto.secureZero(u8, buf);
+        allocator.free(buf);
+    }
+    encodePickleBody(account, buf[0..n]);
+    var nonce: [nonce_length]u8 = undefined;
+    entropy.fill(io, &nonce);
+    Aead.encryptInto(buf[0..n], buf[n..][0..Aead.tag_length], buf[0..n], "", nonce, key);
+
+    const text = try allocator.alloc(u8, codec.encodedLen(buf.len));
+    _ = codec.encode(text, buf);
+    var out: Dehydrated = .{ .ciphertext = text, .nonce = undefined };
+    _ = codec.encode(&out.nonce, &nonce);
+    return out;
+}
+
+/// The plaintext encoder, `out.len == pickleLength(account)`: public for the
+/// fuzz harness; callers use `dehydrate`.
+pub fn encodePickle(account: *const Account, out: []u8) void {
+    burn.run(burn.session_burn, void, encodePickleBody, .{ account, out });
+}
+
+fn encodePickleBody(account: *const Account, out: []u8) void {
+    var p: usize = 0;
+    std.mem.writeInt(u32, out[p..][0..4], pickle_version, .big);
+    p += 4;
+    out[p..][0..key_len].* = account.identity.secret_key;
+    p += key_len;
+    out[p..][0..key_len].* = account.signing.secret_key.seed();
+    p += key_len;
+    std.mem.writeInt(u32, out[p..][0..4], @intCast(account.one_time_keys.items.len), .big);
+    p += 4;
+    for (account.one_time_keys.items) |*k| {
+        out[p..][0..key_len].* = k.secret;
+        p += key_len;
+    }
+    if (account.fallback) |*f| {
+        out[p] = 1;
+        out[p + 1 ..][0..key_len].* = f.secret;
+        p += 1 + key_len;
+    } else {
+        out[p] = 0;
+        p += 1;
+    }
+    std.debug.assert(p == out.len);
+}
+
+/// `from_dehydrated_device(ciphertext, nonce, key)`: decrypts and decodes
+/// into `out` (written only on success). Checks in the reference's order:
+/// base64 of both strings, the nonce length, the tag, the version, then the
+/// pickle.
+pub fn rehydrate(allocator: Allocator, ciphertext: []const u8, nonce_text: []const u8, key: *const [key_length]u8, out: *Account) RehydrateError!void {
+    return burn.run(burn.session_burn, RehydrateError!void, rehydrateBody, .{ allocator, ciphertext, nonce_text, key, out });
+}
+
+fn rehydrateBody(allocator: Allocator, ciphertext: []const u8, nonce_text: []const u8, key: *const [key_length]u8, out: *Account) RehydrateError!void {
+    const ct_len = codec.decodedLen(ciphertext) catch return error.InvalidBase64;
+    const ct = try allocator.alloc(u8, ct_len);
+    defer {
+        std.crypto.secureZero(u8, ct);
+        allocator.free(ct);
+    }
+    _ = codec.decode(ct, ciphertext) catch return error.InvalidBase64;
+
+    var nonce_buf: [nonce_base64_length]u8 = undefined;
+    const nonce_len = codec.decodedLen(nonce_text) catch return error.InvalidBase64;
+    if (nonce_len > nonce_buf.len) {
+        // Still a base64 check first, as the reference decodes before it measures.
+        const tmp = try allocator.alloc(u8, nonce_len);
+        defer allocator.free(tmp);
+        _ = codec.decode(tmp, nonce_text) catch return error.InvalidBase64;
+        return error.InvalidNonce;
+    }
+    const nonce_bytes = codec.decode(&nonce_buf, nonce_text) catch return error.InvalidBase64;
+    if (nonce_bytes.len != nonce_length) return error.InvalidNonce;
+
+    if (ct.len < Aead.tag_length) return error.AuthenticationFailed;
+    const n = ct.len - Aead.tag_length;
+    // In place: `m` == `c` is chachapoly's documented contract; zeroed on failure.
+    Aead.decryptInto(ct[0..n], ct[0..n], ct[n..][0..Aead.tag_length].*, "", nonce_bytes[0..nonce_length].*, key) catch return error.AuthenticationFailed;
+    return decodePickleBody(allocator, ct[0..n], out);
+}
+
+/// The plaintext decoder (vodozemac's `from_decrypted_dehydrated_device`):
+/// public for the fuzz harness; callers use `rehydrate`.
+pub fn decodePickle(allocator: Allocator, bytes: []const u8, out: *Account) RehydrateError!void {
+    return burn.run(burn.session_burn, RehydrateError!void, decodePickleBody, .{ allocator, bytes, out });
+}
+
+fn decodePickleBody(allocator: Allocator, bytes: []const u8, out: *Account) RehydrateError!void {
+    if (bytes.len < 4) return error.MissingVersion;
+    if (std.mem.readInt(u32, bytes[0..4], .big) != pickle_version) return error.UnsupportedVersion;
+    if (bytes.len < fixed_len) return error.InvalidPickle;
+    const count = std.mem.readInt(u32, bytes[4 + 2 * key_len ..][0..4], .big);
+    if (count > account_mod.max_stored_one_time_keys) return error.InvalidPickle;
+    const after = 4 + 2 * key_len + 4 + @as(usize, count) * key_len;
+    if (bytes.len < after + 1) return error.InvalidPickle;
+    const present = bytes[after];
+    if (present > 1) return error.InvalidPickle;
+    if (bytes.len != after + 1 + @as(usize, present) * key_len) return error.InvalidPickle;
+
+    var acc: Account = .{
+        .signing = Ed25519.KeyPair.generateDeterministic(bytes[4 + key_len ..][0..key_len].*) catch return error.InvalidPickle,
+        .identity = X25519.KeyPair.generateDeterministic(bytes[4..][0..key_len].*),
+        .one_time_keys = .empty,
+        .next_key_id = count,
+        .fallback = null,
+        .previous_fallback = null,
+        .next_fallback_id = 1,
+    };
+    errdefer acc.deinit(allocator);
+    try acc.one_time_keys.ensureTotalCapacity(allocator, count);
+    var p: usize = 4 + 2 * key_len + 4;
+    for (0..count) |i| {
+        const secret = bytes[p..][0..key_len].*;
+        const public = X25519.recoverPublicKey(secret);
+        for (acc.one_time_keys.items) |o| if (std.mem.eql(u8, &o.public, &public)) return error.InvalidPickle;
+        acc.one_time_keys.appendAssumeCapacity(.{ .id = i, .secret = secret, .public = public, .published = true });
+        p += key_len;
+    }
+    if (present == 1) {
+        const secret = bytes[after + 1 ..][0..key_len].*;
+        const public = X25519.recoverPublicKey(secret);
+        acc.fallback = .{ .id = 0, .secret = secret, .public = public, .published = true };
+    }
+    out.* = acc;
+}
+
+// ── tests ────────────────────────────────────────────────────────────────
+//
+// Anchor: the format is vodozemac's; byte compatibility is proved by the
+// committed `d*` oracle fixtures (`interop_test.zig`). These tests pin the
+// round trip, the rehydrated bookkeeping and every refusal.
+
+const testing = std.testing;
+
+fn testAccount(io: std.Io, otks: usize, fallbacks: usize) !Account {
+    var acc: Account = undefined;
+    Account.init(io, &acc);
+    errdefer acc.deinit(testing.allocator);
+    var r = try acc.generateOneTimeKeys(testing.allocator, io, otks);
+    r.deinit(testing.allocator);
+    for (0..fallbacks) |_| _ = acc.generateFallbackKey(io);
+    return acc;
+}
+
+const test_key: [key_length]u8 = @splat(0x24);
+
+test "dehydrate → rehydrate keeps the identity, the one-time keys and the current fallback key" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = testing.allocator;
+
+    var acc = try testAccount(io, 7, 2); // two fallbacks: the previous one is NOT carried
+    defer acc.deinit(a);
+    // Drop one so the ids are not 0..n-1 any more; rehydration renumbers.
+    try testing.expect(acc.removeOneTimeKey(&acc.one_time_keys.items[2].public));
+
+    var d = try dehydrate(a, io, &acc, &test_key);
+    defer d.deinit(a);
+    try testing.expectEqual(codec.encodedLen(pickleLength(&acc) + 16), d.ciphertext.len);
+
+    var back: Account = undefined;
+    try rehydrate(a, d.ciphertext, &d.nonce, &test_key, &back);
+    defer back.deinit(a);
+    try testing.expectEqualSlices(u8, &acc.ed25519Key(), &back.ed25519Key());
+    try testing.expectEqualSlices(u8, &acc.curve25519Key(), &back.curve25519Key());
+    try testing.expectEqual(@as(usize, 6), back.storedOneTimeKeyCount());
+    for (acc.one_time_keys.items, back.one_time_keys.items, 0..) |x, y, i| {
+        try testing.expectEqualSlices(u8, &x.public, &y.public);
+        try testing.expectEqualSlices(u8, &x.secret, &y.secret);
+        try testing.expectEqual(@as(u64, i), y.id);
+        try testing.expect(y.published);
+    }
+    try testing.expectEqual(@as(u64, 6), back.next_key_id);
+    try testing.expectEqualSlices(u8, &acc.fallback.?.public, &back.fallback.?.public);
+    try testing.expectEqual(@as(u64, 0), back.fallback.?.id);
+    try testing.expect(back.previous_fallback == null);
+    try testing.expectEqual(@as(u64, 1), back.next_fallback_id);
+    try testing.expect(back.unpublishedFallbackKey() == null);
+    const unpub = try back.unpublishedOneTimeKeys(a);
+    defer a.free(unpub);
+    try testing.expectEqual(@as(usize, 0), unpub.len);
+
+    // New keys continue after the rehydrated ones, and signing is the same key.
+    var r = try back.generateOneTimeKeys(a, io, 1);
+    r.deinit(a);
+    try testing.expectEqual(@as(u64, 6), back.one_time_keys.items[6].id);
+    var s1: [64]u8 = undefined;
+    var s2: [64]u8 = undefined;
+    acc.sign("msg", &s1);
+    back.sign("msg", &s2);
+    try testing.expectEqualSlices(u8, &s1, &s2);
+
+    // Two dehydrations of one account differ (fresh nonce).
+    var d2 = try dehydrate(a, io, &acc, &test_key);
+    defer d2.deinit(a);
+    try testing.expect(!std.mem.eql(u8, &d.nonce, &d2.nonce));
+}
+
+test "dehydrate: an account without one-time or fallback keys" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = testing.allocator;
+    var acc = try testAccount(io, 0, 0);
+    defer acc.deinit(a);
+    try testing.expectEqual(@as(usize, fixed_len), pickleLength(&acc));
+    var d = try dehydrate(a, io, &acc, &test_key);
+    defer d.deinit(a);
+    var back: Account = undefined;
+    try rehydrate(a, d.ciphertext, &d.nonce, &test_key, &back);
+    defer back.deinit(a);
+    try testing.expect(back.fallback == null);
+    try testing.expectEqual(@as(usize, 0), back.storedOneTimeKeyCount());
+    try testing.expectEqual(@as(u64, 0), back.next_key_id);
+}
+
+test "rehydrate refusals: base64, nonce, key, tamper, truncation" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = testing.allocator;
+    var acc = try testAccount(io, 2, 1);
+    defer acc.deinit(a);
+    var d = try dehydrate(a, io, &acc, &test_key);
+    defer d.deinit(a);
+    var back: Account = undefined;
+
+    var wrong = test_key;
+    wrong[0] ^= 1;
+    try testing.expectError(error.AuthenticationFailed, rehydrate(a, d.ciphertext, &d.nonce, &wrong, &back));
+    try testing.expectError(error.InvalidBase64, rehydrate(a, "####", &d.nonce, &test_key, &back));
+    try testing.expectError(error.InvalidBase64, rehydrate(a, d.ciphertext, "AAAA=", &test_key, &back));
+    try testing.expectError(error.InvalidBase64, rehydrate(a, d.ciphertext, "*AAAAAAAAAAAAAAAAAAAAAAA", &test_key, &back));
+    try testing.expectError(error.InvalidNonce, rehydrate(a, d.ciphertext, "AAAA", &test_key, &back));
+    try testing.expectError(error.InvalidNonce, rehydrate(a, d.ciphertext, "AAAAAAAAAAAAAAAAAAAAAAAA", &test_key, &back));
+    try testing.expectError(error.AuthenticationFailed, rehydrate(a, "AAAA", &d.nonce, &test_key, &back));
+    try testing.expectError(error.AuthenticationFailed, rehydrate(a, "", &d.nonce, &test_key, &back));
+
+    // Every single-character change of either string is refused.
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ct = try a.dupe(u8, d.ciphertext);
+    defer a.free(ct);
+    for (0..ct.len) |i| {
+        const orig = ct[i];
+        ct[i] = alphabet[(std.mem.findScalar(u8, alphabet, orig).? + 1) % 64];
+        if (rehydrate(a, ct, &d.nonce, &test_key, &back)) {
+            back.deinit(a);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        ct[i] = orig;
+    }
+    var nonce = d.nonce;
+    for (0..nonce.len) |i| {
+        const orig = nonce[i];
+        nonce[i] = alphabet[(std.mem.findScalar(u8, alphabet, orig).? + 1) % 64];
+        if (rehydrate(a, d.ciphertext, &nonce, &test_key, &back)) {
+            back.deinit(a);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        nonce[i] = orig;
+    }
+    // Original still opens.
+    try rehydrate(a, d.ciphertext, &d.nonce, &test_key, &back);
+    back.deinit(a);
+}
+
+test "decodePickle refusals: version, length, count, flag, duplicate, trailing" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = testing.allocator;
+    var acc = try testAccount(io, 2, 1);
+    defer acc.deinit(a);
+    const n = pickleLength(&acc);
+    const buf = try a.alloc(u8, n + 1);
+    defer a.free(buf);
+    encodePickle(&acc, buf[0..n]);
+    const good = buf[0..n];
+    var back: Account = undefined;
+    try decodePickle(a, good, &back);
+    back.deinit(a);
+
+    try testing.expectError(error.MissingVersion, decodePickle(a, good[0..3], &back));
+    try testing.expectError(error.InvalidPickle, decodePickle(a, good[0 .. fixed_len - 1], &back));
+    for (4..n) |len| try testing.expectError(error.InvalidPickle, decodePickle(a, good[0..len], &back));
+    buf[n] = 0;
+    try testing.expectError(error.InvalidPickle, decodePickle(a, buf[0 .. n + 1], &back));
+
+    const t = try a.dupe(u8, good);
+    defer a.free(t);
+    std.mem.writeInt(u32, t[0..4], 2, .big);
+    try testing.expectError(error.UnsupportedVersion, decodePickle(a, t, &back));
+    @memcpy(t, good);
+    const count_at = 4 + 2 * key_len;
+    std.mem.writeInt(u32, t[count_at..][0..4], account_mod.max_stored_one_time_keys + 1, .big);
+    try testing.expectError(error.InvalidPickle, decodePickle(a, t, &back));
+    @memcpy(t, good);
+    std.mem.writeInt(u32, t[count_at..][0..4], 1, .big); // count lies: lengths disagree
+    try testing.expectError(error.InvalidPickle, decodePickle(a, t, &back));
+    @memcpy(t, good);
+    const flag_at = count_at + 4 + 2 * key_len;
+    t[flag_at] = 2;
+    try testing.expectError(error.InvalidPickle, decodePickle(a, t, &back));
+    @memcpy(t, good);
+    @memcpy(t[count_at + 4 + key_len ..][0..key_len], t[count_at + 4 ..][0..key_len]); // otk 1 = otk 0
+    try testing.expectError(error.InvalidPickle, decodePickle(a, t, &back));
+    // A fallback key equal to a one-time key is accepted (as in `fromBytes`).
+    @memcpy(t, good);
+    @memcpy(t[flag_at + 1 ..][0..key_len], t[count_at + 4 ..][0..key_len]);
+    try decodePickle(a, t, &back);
+    back.deinit(a);
+    // No fallback: the present byte 0 and nothing after it.
+    @memcpy(t, good);
+    t[flag_at] = 0;
+    try testing.expectError(error.InvalidPickle, decodePickle(a, t, &back));
+    try decodePickle(a, t[0 .. flag_at + 1], &back);
+    try testing.expect(back.fallback == null);
+    back.deinit(a);
+}
+
+test "rehydrate: allocation failures leave nothing behind" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var acc = try testAccount(io, 3, 1);
+    defer acc.deinit(testing.allocator);
+    var d = try dehydrate(testing.allocator, io, &acc, &test_key);
+    defer d.deinit(testing.allocator);
+    const Ctx = struct {
+        fn run(al: Allocator, dd: *const Dehydrated) !void {
+            var back: Account = undefined;
+            try rehydrate(al, dd.ciphertext, &dd.nonce, &test_key, &back);
+            back.deinit(al);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Ctx.run, .{&d});
+}

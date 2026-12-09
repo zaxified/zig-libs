@@ -14,6 +14,11 @@
 //!     decrypt, a versioned codec.
 //!   - `wire.zig` — the version-3 message and pre-key message codecs (strict,
 //!     bounded) and the MAC input (`macInput`).
+//!   - `pickle.zig` — the sealed form of the two codecs (`Account` /
+//!     `Session` `toSealedBytes`, `fromSealedBytes`): ChaCha20-Poly1305 under
+//!     a caller key.
+//!   - `dehydrated.zig` — MSC3814 dehydrated devices (`dehydrate`,
+//!     `rehydrate`), byte-compatible with vodozemac.
 //!
 //! A conversation: Bob makes an `Account`, generates one-time keys and
 //! publishes them; Alice calls `Session.initOutbound` with Bob's identity key
@@ -41,12 +46,15 @@ pub const meta = .{
     // protection; b64ct: the unpadded base64 of keys and messages; entropy: the
     // fail-closed key draws.
     // ct25519: `verifyEd25519Dalek`, vodozemac's verify_strict for `Account.verify`.
-    .deps = .{ "doubleratchet", "aescbc", "b64ct", "entropy", "ct25519" },
+    // chachapoly: the sealed pickles and MSC3814 dehydrated devices.
+    .deps = .{ "doubleratchet", "aescbc", "b64ct", "entropy", "ct25519", "chachapoly" },
 };
 
 pub const account = @import("account.zig");
 pub const session = @import("session.zig");
 pub const wire = @import("wire.zig");
+pub const pickle = @import("pickle.zig");
+pub const dehydrated = @import("dehydrated.zig");
 
 pub const Account = account.Account;
 pub const Session = session.Session;
@@ -55,12 +63,15 @@ pub const OlmMessage = wire.OlmMessage;
 pub const Message = wire.Message;
 pub const PreKeyMessage = wire.PreKeyMessage;
 pub const olm_suite = session.olm_suite;
+pub const PickleKey = pickle.PickleKey;
 
 // ── dark-tests aggregator (CONVENTIONS.md §6 step 3) ────────────────────
 test {
     _ = account;
     _ = session;
     _ = wire;
+    _ = pickle;
+    _ = dehydrated;
     _ = @import("olm_test.zig");
     _ = @import("interop_test.zig");
     _ = @import("fuzz_test.zig");
@@ -68,7 +79,7 @@ test {
     _ = @import("stackprobe_test.zig");
 }
 
-test "meta.deps is exactly {doubleratchet, aescbc, b64ct, entropy, ct25519}" {
-    try std.testing.expectEqual(@as(usize, 5), meta.deps.len);
-    try std.testing.expectEqualStrings("ct25519", meta.deps[4]);
+test "meta.deps is exactly {doubleratchet, aescbc, b64ct, entropy, ct25519, chachapoly}" {
+    try std.testing.expectEqual(@as(usize, 6), meta.deps.len);
+    try std.testing.expectEqualStrings("chachapoly", meta.deps[5]);
 }

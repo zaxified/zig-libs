@@ -36,6 +36,7 @@ const b64 = @import("b64ct");
 const wire = @import("wire.zig");
 const account_mod = @import("account.zig");
 const burn = @import("burn.zig");
+const pickle = @import("pickle.zig");
 
 const Allocator = std.mem.Allocator;
 const X25519 = std.crypto.dh.X25519;
@@ -324,6 +325,36 @@ pub const Session = struct {
         out[65..97].* = self.keys.one_time_key;
         const r = self.ratchet.toBytes(out[97..]) catch return error.NoSpaceLeft;
         return out[0 .. 97 + r.len];
+    }
+
+    pub const SealedDecodeError = pickle.OpenError || Session.DecodeError;
+
+    /// Exact length of `toSealedBytes`' output.
+    pub fn sealedLength(self: *const Session) usize {
+        return pickle.overhead + self.encodedLength();
+    }
+
+    /// `toBytes` sealed under `key` (ChaCha20-Poly1305, fresh random nonce,
+    /// layout in `pickle.zig`), encrypted in place in `out`.
+    pub fn toSealedBytes(self: *const Session, io: std.Io, key: *const pickle.PickleKey, out: []u8) Session.EncodeError![]u8 {
+        const total = self.sealedLength();
+        if (out.len < total) return error.NoSpaceLeft;
+        _ = try self.toBytes(out[pickle.body_offset..][0..self.encodedLength()]);
+        pickle.sealInPlace(io, key, .session, out[0..total]);
+        return out[0..total];
+    }
+
+    /// Opens a `toSealedBytes` pickle: frame and tag first, then `fromBytes`.
+    /// The plaintext lives in a heap buffer of the input's size, wiped before free.
+    pub fn fromSealedBytes(allocator: Allocator, bytes: []const u8, key: *const pickle.PickleKey, out: *Session) Session.SealedDecodeError!void {
+        const n = try pickle.plainLength(bytes, .session);
+        const plain = try allocator.alloc(u8, n);
+        defer {
+            std.crypto.secureZero(u8, plain);
+            allocator.free(plain);
+        }
+        try pickle.open(bytes, key, .session, plain);
+        return fromBytes(allocator, plain, out);
     }
 
     /// Strict inverse of `toBytes`.

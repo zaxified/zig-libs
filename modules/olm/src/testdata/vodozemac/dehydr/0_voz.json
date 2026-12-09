@@ -1,0 +1,45 @@
+{
+  "alice": {
+    "curve25519": "ixcwrmTsZydDFJImb4xj2rZxbTd1qAo8Dd5mtqV0dSI",
+    "ed25519": "l4Xy0QqBGLe0ASmjriIywHOsYWQhuZMDNRmSmKQeZJw"
+  },
+  "bob": {
+    "curve25519": "PlRSmtuFRSw9vuFgqsB/eaZySRykKdxo3WhnsdiOhAY",
+    "ed25519": "qZp6tv/Oulr6ae6Ig6s1HNPKfa/BzIzn67CqGTaPMDE",
+    "fallback": "9MUvOiWruIpgzdGYd5507qgEjdgC00Vv2xonX5LTHDM",
+    "otks": [
+      "/1zOcu+EytCunj29tLg+kchCx2NimYK3xIUbwAaJUU4",
+      "IO+UCjg9a8MRRByx5WIsZ/5BtdQIYz5UNx+qjpEz/FQ",
+      "cKW2/4Aj+ZzJk1AorVlw8gcShwDktSNhdVLy125hp3c"
+    ]
+  },
+  "dehydrated": {
+    "ciphertext": "4EIkPFFGiL5/7tn7Ry+obC6DQLreyPLPiWF+TLJzFAQn75Uf70Po7XPNgVKTq3BTlAxX8dhclqdW7S8jaq3cWzYCCrZ2XsCAO2afXXgxJaeMKLNJz9h+3Pvu9jEPd67FWyI6GgoKLlgwXJnQS/hZPXrm7/Aj3TRwa0LaPbAdraNBvF4cYLOFCjPZ1Q7TlP2vQ7RiZLAy+KySW5aO7FSLovt0Y6Z53wi72qGwMzhxk8nc8DzE3z6pQh3iHOAne3rAJy2H5jlYxxDUNkJKbt0X98fgwGZ7U+et6w",
+    "key": "paSnpqGgo6KtrK+uqairqrW0t7axsLOyvby/vrm4u7o",
+    "nonce": "BQQGRM10NpRi+NUq"
+  },
+  "key": "otk",
+  "msgs": [
+    {
+      "body": "AwogIO+UCjg9a8MRRByx5WIsZ/5BtdQIYz5UNx+qjpEz/FQSIM2Kws7R/W2s09GbiVDNvzIXtDxnKRq97GMGd3XUm/g7GiCLFzCuZOxnJ0MUkiZvjGPatnFtN3WoCjwN3ma2pXR1IiJPAwogI5Mxx+0KEphgtI1xsaWaIUn9FQJt3zoJX5UDexvUJGkQACIgFPro6HOu69ZJKuP9OQWsSusz9mCXdWPbpkj4xj6s69Os//WHHZXfaA",
+      "pt": "alpha: to the dehydrated device",
+      "type": 0
+    },
+    {
+      "body": "AwogIO+UCjg9a8MRRByx5WIsZ/5BtdQIYz5UNx+qjpEz/FQSIM2Kws7R/W2s09GbiVDNvzIXtDxnKRq97GMGd3XUm/g7GiCLFzCuZOxnJ0MUkiZvjGPatnFtN3WoCjwN3ma2pXR1IiI/AwogI5Mxx+0KEphgtI1xsaWaIUn9FQJt3zoJX5UDexvUJGkQASIQ9jxAqycHeUZEXmKwByzv4hOY3woNmUm2",
+      "pt": "beta",
+      "type": 0
+    },
+    {
+      "body": "AwogIO+UCjg9a8MRRByx5WIsZ/5BtdQIYz5UNx+qjpEz/FQSIM2Kws7R/W2s09GbiVDNvzIXtDxnKRq97GMGd3XUm/g7GiCLFzCuZOxnJ0MUkiZvjGPatnFtN3WoCjwN3ma2pXR1IiI/AwogI5Mxx+0KEphgtI1xsaWaIUn9FQJt3zoJX5UDexvUJGkQAiIQOiuorGMVIGzOcqXNQw4l40JIg7QJT0D/",
+      "pt": "gamma",
+      "type": 0
+    }
+  ],
+  "order": [
+    1,
+    0,
+    2
+  ],
+  "session_id": "LwOkVYmfamlMSLWu0tgNja217w47tLwctyPpl1LSah0"
+}

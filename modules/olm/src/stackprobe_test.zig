@@ -4,7 +4,9 @@
 //! (`testkit.stackprobe`, CONVENTIONS.md §2.1.1): `Account.init` / `sign` /
 //! `generateOneTimeKeys` / `generateFallbackKey` / `toBytes` / `fromBytes` and
 //! `Session.initOutbound` / `createInbound` / `encrypt` / `decrypt` (with and
-//! without a DH ratchet step) / `toBytes` / `fromBytes`. The wire codecs
+//! without a DH ratchet step) / `toBytes` / `fromBytes`, the sealed codecs
+//! (`toSealedBytes` / `fromSealedBytes` of both) and MSC3814's
+//! `dehydrated.dehydrate` / `rehydrate`. The wire codecs
 //! (`wire.zig`) hold public data only and are not probed.
 //!
 //! Residue rule (needle-free) plus needles for what a caller hands over: the
@@ -26,6 +28,8 @@ const sp = @import("testkit").stackprobe;
 const account_mod = @import("account.zig");
 const session_mod = @import("session.zig");
 const wire = @import("wire.zig");
+const pickle = @import("pickle.zig");
+const dehydrated = @import("dehydrated.zig");
 
 const Account = account_mod.Account;
 const Session = session_mod.Session;
@@ -128,6 +132,17 @@ var acct_ser: [512]u8 = undefined;
 var acct_ser_len: usize = 0;
 var sess_ser: [Session.max_encoded_length]u8 = undefined;
 var sess_ser_len: usize = 0;
+/// Irregular bytes: a needle needs a 16-byte window that does not repeat.
+const pickle_key: pickle.PickleKey = blk: {
+    var k: pickle.PickleKey = undefined;
+    for (&k, 0..) |*b, i| b.* = @truncate((i * i * 113 + i * 29 + 0x5e) ^ (i << 3));
+    break :blk k;
+};
+var acct_sealed: [512 + pickle.overhead]u8 = undefined;
+var acct_sealed_len: usize = 0;
+var sess_sealed: [Session.max_encoded_length + pickle.overhead]u8 = undefined;
+var sess_sealed_len: usize = 0;
+var dehyd: dehydrated.Dehydrated = undefined;
 
 /// `dst` = `src` with its own one-time key list (the originals live in `keep`).
 fn cloneAccount(dst: *Account, src: *const Account) void {
@@ -215,6 +230,27 @@ noinline fn callSessionToBytes() Session.EncodeError![]u8 {
 }
 noinline fn callSessionFromBytes() Session.DecodeError!void {
     return Session.fromBytes(work(), sess_ser[0..sess_ser_len], &sess_out);
+}
+noinline fn callAccountToSealed() Account.EncodeError![]u8 {
+    rewind();
+    return bob_pristine.toSealedBytes(rec_io, &pickle_key, &acct_sealed);
+}
+noinline fn callAccountFromSealed() Account.SealedDecodeError!void {
+    return Account.fromSealedBytes(work(), acct_sealed[0..acct_sealed_len], &pickle_key, &acct_out);
+}
+noinline fn callSessionToSealed() Session.EncodeError![]u8 {
+    rewind();
+    return sa0.toSealedBytes(rec_io, &pickle_key, &sess_sealed);
+}
+noinline fn callSessionFromSealed() Session.SealedDecodeError!void {
+    return Session.fromSealedBytes(work(), sess_sealed[0..sess_sealed_len], &pickle_key, &sess_out);
+}
+noinline fn callDehydrate() dehydrated.DehydrateError!dehydrated.Dehydrated {
+    rewind();
+    return dehydrated.dehydrate(work(), rec_io, &bob_pristine, &pickle_key);
+}
+noinline fn callRehydrate() dehydrated.RehydrateError!void {
+    return dehydrated.rehydrate(work(), dehyd.ciphertext, &dehyd.nonce, &pickle_key, &acct_out);
 }
 // END ADAPTERS
 
@@ -314,5 +350,21 @@ test "STACKPROBE: no key, DH or ratchet residue on the dead stack (olm)" {
         sess_ser_len = sser.len;
         _ = try P.run("Session.toBytes", callSessionToBytes, .{}, &.{ sser[97..], &sa0.ratchet.rk }, .{});
         _ = try P.run("Session.fromBytes", callSessionFromBytes, .{}, &.{ sser[97..], &sa0.ratchet.rk }, .{});
+
+        // Sealed codecs: the plaintext serialisation, the secrets in it and the pickle key.
+        const otk0 = b.one_time_keys.items[0].secret;
+        const seed_b = b.signing.secret_key.seed();
+        acct_sealed_len = (try b.toSealedBytes(rec_io, &pickle_key, &acct_sealed)).len;
+        _ = try P.run("Account.toSealedBytes", callAccountToSealed, .{}, &.{ ser, &b.identity.secret_key, &otk0, &pickle_key }, .{});
+        _ = try P.run("Account.fromSealedBytes", callAccountFromSealed, .{}, &.{ ser, &b.identity.secret_key, &otk0, &pickle_key }, .{});
+        sess_sealed_len = (try sa0.toSealedBytes(rec_io, &pickle_key, &sess_sealed)).len;
+        _ = try P.run("Session.toSealedBytes", callSessionToSealed, .{}, &.{ sser[97..], &sa0.ratchet.rk, &pickle_key }, .{});
+        _ = try P.run("Session.fromSealedBytes", callSessionFromSealed, .{}, &.{ sser[97..], &sa0.ratchet.rk, &pickle_key }, .{});
+
+        // MSC3814 dehydration: identity, signing seed, one-time and fallback secrets, the key.
+        const fb_sk = b.fallback.?.secret;
+        _ = try P.run("dehydrated.dehydrate", callDehydrate, .{}, &.{ &b.identity.secret_key, &seed_b, &otk0, &fb_sk, &pickle_key }, .{});
+        dehyd = try dehydrated.dehydrate(keep(), rec_io, b, &pickle_key);
+        _ = try P.run("dehydrated.rehydrate", callRehydrate, .{}, &.{ &b.identity.secret_key, &seed_b, &otk0, &fb_sk, &pickle_key }, .{});
     }
 }

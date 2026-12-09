@@ -18,13 +18,17 @@
 //!   consumed (fallback_keys.rs:`generate_fallback_key`, `get_secret_key`).
 //!
 //! Persistence is this module's own versioned layout (`toBytes`/`fromBytes`),
-//! not vodozemac's pickle (see SPEC "Not provided").
+//! not vodozemac's pickle (see SPEC "Not provided"); `toSealedBytes` /
+//! `fromSealedBytes` wrap it in ChaCha20-Poly1305 under a caller key
+//! (`pickle.zig`). `dehydrated.zig` speaks MSC3814's dehydrated-device format,
+//! which IS vodozemac's.
 
 const std = @import("std");
 const entropy = @import("entropy");
 const b64 = @import("b64ct");
 const ct25519 = @import("ct25519");
 const burn = @import("burn.zig");
+const pickle = @import("pickle.zig");
 
 const Allocator = std.mem.Allocator;
 const X25519 = std.crypto.dh.X25519;
@@ -403,6 +407,38 @@ pub const Account = struct {
             acc.previous_fallback = .{ .id = e.id, .secret = e.secret, .public = e.public, .published = e.published };
         }
         out.* = acc;
+    }
+
+    pub const SealedDecodeError = pickle.OpenError || DecodeError;
+
+    /// Exact length of `toSealedBytes`' output.
+    pub fn sealedLength(self: *const Account) usize {
+        return pickle.overhead + self.encodedLength();
+    }
+
+    /// `toBytes` sealed under `key` (ChaCha20-Poly1305, fresh random nonce,
+    /// layout in `pickle.zig`). The plaintext is written into `out` and
+    /// encrypted in place there: no secret copy is left anywhere else.
+    pub fn toSealedBytes(self: *const Account, io: std.Io, key: *const pickle.PickleKey, out: []u8) EncodeError![]u8 {
+        const total = self.sealedLength();
+        if (out.len < total) return error.NoSpaceLeft;
+        _ = try self.toBytes(out[pickle.body_offset..][0..self.encodedLength()]);
+        pickle.sealInPlace(io, key, .account, out[0..total]);
+        return out[0..total];
+    }
+
+    /// Opens a `toSealedBytes` pickle: frame and tag checks first
+    /// (`pickle.OpenError`), then `fromBytes`' strict checks. The decrypted
+    /// plaintext lives in a heap buffer of the input's size, wiped before free.
+    pub fn fromSealedBytes(allocator: Allocator, bytes: []const u8, key: *const pickle.PickleKey, out: *Account) SealedDecodeError!void {
+        const n = try pickle.plainLength(bytes, .account);
+        const plain = try allocator.alloc(u8, n);
+        defer {
+            std.crypto.secureZero(u8, plain);
+            allocator.free(plain);
+        }
+        try pickle.open(bytes, key, .account, plain);
+        return fromBytes(allocator, plain, out);
     }
 
     fn readEntry(b: *const [otk_entry]u8) error{InvalidAccount}!OneTimeKey {

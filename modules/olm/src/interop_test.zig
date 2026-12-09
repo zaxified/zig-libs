@@ -22,6 +22,7 @@
 const std = @import("std");
 const testing = std.testing;
 const account_mod = @import("account.zig");
+const dehydrated = @import("dehydrated.zig");
 const session_mod = @import("session.zig");
 const wire = @import("wire.zig");
 const b64 = @import("b64ct");
@@ -39,8 +40,10 @@ const JKeys = struct {
     fallback: ?[]const u8 = null,
     sign: ?JSign = null,
 };
+const JDehyd = struct { key: []const u8, ciphertext: []const u8, nonce: []const u8 };
 const Doc = struct {
     bob: ?JKeys = null,
+    dehydrated: ?JDehyd = null,
     alice: ?JKeys = null,
     session_id: ?[]const u8 = null,
     key: ?[]const u8 = null,
@@ -68,9 +71,9 @@ fn rawFixture(env: Env, file: []const u8) ![]u8 {
         defer a.free(path);
         return std.Io.Dir.cwd().readFileAlloc(env.io, path, a, .limited(1 << 22));
     }
-    inline for (.{ "a_otk", "a_fb", "b_otk", "b_fb" }) |s| {
+    inline for (.{ "a_otk", "a_fb", "b_otk", "b_fb", "dehydr" }) |s| {
         if (std.mem.eql(u8, s, env.scn)) {
-            const names = comptime if (s[0] == 'a') .{ "0_zig", "1_voz", "2_zig", "3_voz", "4_zig" } else .{ "0_voz", "1_zig", "2_voz", "3_zig", "4_voz" };
+            const names = comptime if (s[0] == 'a') .{ "0_zig", "1_voz", "2_zig", "3_voz", "4_zig" } else if (s[0] == 'd') .{ "0_voz", "1_zig", "2_voz" } else .{ "0_voz", "1_zig", "2_voz", "3_zig", "4_voz" };
             inline for (names) |f| {
                 if (std.mem.eql(u8, f ++ ".json", file)) return a.dupe(u8, embedded(s, f ++ ".json"));
             }
@@ -362,6 +365,138 @@ fn stageB5(env: Env) !void {
     _ = try decryptAll(&st.sess.?, env.io, v4.value, 1);
 }
 
+// ── dehydrated devices (MSC3814), scenario `dehydr` ───────────────────────
+
+fn decodeKey32(text: []const u8) ![32]u8 {
+    var k: [32]u8 = undefined;
+    const r = try b64.standard_no_pad.decode(&k, text);
+    if (r.len != 32) return error.BadKey;
+    return k;
+}
+
+fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+    return std.mem.order(u8, x, y) == .lt;
+}
+
+/// Rehydrates `d` and checks it is the device `dev` describes (identity, the
+/// one-time keys as a set, the fallback key); the account goes to `out`.
+fn rehydrateChecked(d: JDehyd, dev: JKeys, out: *Account) !void {
+    const key = try decodeKey32(d.key);
+    try dehydrated.rehydrate(a, d.ciphertext, d.nonce, &key, out);
+    errdefer out.deinit(a);
+    try testing.expectEqualSlices(u8, &(try account_mod.keyFromBase64(dev.curve25519)), &out.curve25519Key());
+    try testing.expectEqualSlices(u8, &(try account_mod.keyFromBase64(dev.ed25519)), &out.ed25519Key());
+    const want = dev.otks.?;
+    try testing.expectEqual(want.len, out.storedOneTimeKeyCount());
+    const got = try a.alloc([]u8, want.len);
+    defer {
+        for (got) |g| a.free(g);
+        a.free(got);
+    }
+    for (out.one_time_keys.items, got) |k, *g| g.* = try b64key(&k.public);
+    std.mem.sort([]u8, got, {}, lessThan);
+    for (want, got) |w, g| try testing.expectEqualStrings(w, g);
+    const fb = try b64key(&out.fallback.?.public);
+    defer a.free(fb);
+    try testing.expectEqualStrings(dev.fallback.?, fb);
+    try testing.expect(out.previous_fallback == null);
+}
+
+/// D: rehydrates vodozemac's device, opens Alice's session on it and decrypts
+/// her messages (0_voz); then dehydrates a Zig device and has a Zig Alice
+/// write to it (1_zig). In replay the committed 1_zig is rehydrated as well.
+fn stageD1(env: Env, write: bool) !void {
+    const v0 = try load(env, "0_voz.json");
+    defer v0.deinit();
+    var dev: Account = undefined;
+    try rehydrateChecked(v0.value.dehydrated.?, v0.value.bob.?, &dev);
+    defer dev.deinit(a);
+    const first = v0.value.msgs[v0.value.order[0]];
+    var pk = try decodeMsg(first);
+    defer pk.deinit(a);
+    const their = try account_mod.keyFromBase64(v0.value.alice.?.curve25519);
+    var sess: Session = undefined;
+    const before = dev.storedOneTimeKeyCount();
+    const r = try Session.createInbound(&dev, a, &their, &pk.prekey, env.io, &sess);
+    defer a.free(r.plaintext);
+    defer sess.deinit(a);
+    try testing.expectEqualStrings(first.pt, r.plaintext);
+    try testing.expectEqual(before - 1, dev.storedOneTimeKeyCount());
+    var id: [43]u8 = undefined;
+    sess.sessionIdBase64(&id);
+    try testing.expectEqualStrings(v0.value.session_id.?, &id);
+    var rest = v0.value;
+    rest.order = rest.order[1..];
+    _ = try decryptAll(&sess, env.io, rest, 0);
+
+    if (!write) {
+        const z1 = try load(env, "1_zig.json");
+        defer z1.deinit();
+        var own: Account = undefined;
+        try rehydrateChecked(z1.value.dehydrated.?, z1.value.bob.?, &own);
+        own.deinit(a);
+        const v2 = try load(env, "2_voz.json");
+        defer v2.deinit();
+        try testing.expectEqualStrings(z1.value.session_id.?, v2.value.session_id.?);
+        return;
+    }
+
+    var zdev: Account = undefined;
+    Account.init(env.io, &zdev);
+    defer zdev.deinit(a);
+    const g = try zdev.generateOneTimeKeys(a, env.io, 3);
+    defer g.deinit(a);
+    _ = zdev.generateFallbackKey(env.io);
+    zdev.markKeysAsPublished();
+    _ = zdev.generateFallbackKey(env.io); // the previous one is not part of the format
+    const key: [32]u8 = @splat(0x3c);
+    var d = try dehydrated.dehydrate(a, env.io, &zdev, &key);
+    defer d.deinit(a);
+
+    var alice: Account = undefined;
+    Account.init(env.io, &alice);
+    defer alice.deinit(a);
+    var out_sess: Session = undefined;
+    try Session.initOutbound(&alice, &zdev.identity.public_key, &g.created[2], env.io, &out_sess);
+    defer out_sess.deinit(a);
+    const msgs = try encryptN(&out_sess, &.{ "alpha: zig to the dehydrated zig device", "beta", "gamma" }, 0);
+    defer freeMsgs(msgs);
+    var oid: [43]u8 = undefined;
+    out_sess.sessionIdBase64(&oid);
+
+    var otks: [3][]u8 = undefined;
+    for (&otks, g.created) |*o, k| o.* = try b64key(&k);
+    defer for (otks) |o| a.free(o);
+    std.mem.sort([]u8, &otks, {}, lessThan);
+    const curve = try b64key(&zdev.curve25519Key());
+    defer a.free(curve);
+    const ed = try b64key(&zdev.ed25519Key());
+    defer a.free(ed);
+    const fb = try b64key(&zdev.fallback.?.public);
+    defer a.free(fb);
+    const acurve = try b64key(&alice.curve25519Key());
+    defer a.free(acurve);
+    const aed = try b64key(&alice.ed25519Key());
+    defer a.free(aed);
+    const key64 = try b64.standard_no_pad.encodeAlloc(a, &key);
+    defer a.free(key64);
+    try store(env, "1_zig.json", .{
+        .bob = .{ .curve25519 = curve, .ed25519 = ed, .otks = &.{ otks[0], otks[1], otks[2] }, .fallback = fb },
+        .dehydrated = .{ .key = key64, .ciphertext = d.ciphertext, .nonce = &d.nonce },
+        .alice = .{ .curve25519 = acurve, .ed25519 = aed },
+        .session_id = &oid,
+        .key = "otk",
+        .msgs = msgs,
+        .order = &.{ 2, 0, 1 },
+    });
+}
+
+test "replay: dehydrated devices both ways (vodozemac device rehydrated here; ours accepted by vodozemac)" {
+    var th = std.Io.Threaded.init(a, .{});
+    defer th.deinit();
+    try stageD1(.{ .io = th.io(), .scn = "dehydr", .dir = null }, false);
+}
+
 fn replay(scn: []const u8) !void {
     var th = std.Io.Threaded.init(a, .{});
     defer th.deinit();
@@ -408,7 +543,7 @@ fn harness(env: Env, live_root: []const u8, stage: []const u8, key: ?[]const u8)
     std.debug.print("{s}", .{r.stdout});
 }
 
-test "live: all four scenarios against the vodozemac harness (OLM_INTEROP_LIVE)" {
+test "live: all four scenarios and dehydration against the vodozemac harness (OLM_INTEROP_LIVE)" {
     const root = std.testing.environ.getPosix("OLM_INTEROP_LIVE") orelse return error.SkipZigTest;
     var th = std.Io.Threaded.init(a, .{});
     defer th.deinit();
@@ -433,4 +568,9 @@ test "live: all four scenarios against the vodozemac harness (OLM_INTEROP_LIVE)"
             try stageB5(env);
         }
     }
+    const env: Env = .{ .io = th.io(), .scn = "dehydr", .dir = dir };
+    try harness(env, root, "d0", null);
+    try stageD1(env, true);
+    try harness(env, root, "d2", null);
+    try stageD1(env, false); // the fresh fixtures replay too
 }

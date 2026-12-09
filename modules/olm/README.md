@@ -13,12 +13,15 @@ In scope: an `Account` (Curve25519 identity key, Ed25519 signing key, one-time
 keys with vodozemac's limits, fallback keys, `sign`, a versioned codec); the 3DH
 key agreement; `Session` (outbound from a one-time or fallback key, inbound
 from a pre-key message, `session_id`, `matches`, `encrypt` / `decrypt`, a
-versioned codec); the version-3 message and pre-key message wire formats with
-strict, bounded decoders; unpadded base64 of keys and bodies.
+versioned codec); sealed (ChaCha20-Poly1305) forms of both codecs under a
+caller key; MSC3814 dehydrated devices byte-compatible with vodozemac; the
+version-3 message and pre-key message wire formats with strict, bounded
+decoders; unpadded base64 of keys and bodies.
 
 Out of scope: Megolm (the sibling `megolm` module), Matrix event JSON and
 to-device framing, key backup, cross-signing, SAS, and the pickle formats of
-libolm and vodozemac (this module has its own versioned layouts). See SPEC
+libolm and vodozemac (this module has its own versioned layouts, plain and
+sealed). See SPEC
 "Not provided".
 
 ## Use
@@ -39,15 +42,19 @@ const r = try olm.Session.createInbound(&bob, gpa, &alice_identity, &received.pr
 
 `example/main.zig` is the whole conversation including a saved and restored
 session and a refused tampered message. Secrets cross the API by pointer and
-by `out` parameter and every entry point zeroes the stack it used; encoded
-accounts and sessions are plaintext secret material, encrypting them at rest
-is the caller's job.
+by `out` parameter and every entry point zeroes the stack it used. `toBytes`
+is plaintext secret material; store `toSealedBytes(io, &pickle_key, buf)`
+instead (open with `fromSealedBytes`). A dehydrated device for the homeserver:
+`olm.dehydrated.dehydrate(gpa, io, &account, &key)` gives the `ciphertext` and
+`nonce` strings of MSC3814's `device_data`; `rehydrate` turns them back into an
+`Account`.
 
 ## Import graph
 
 ```
 olm → doubleratchet (Suite: OLM_RATCHET / OLM_KEYS, 8-byte MAC, 5 chains) → aescbc, chachapoly, entropy
     → b64ct (unpadded base64) / entropy (fail-closed key draws)
+    → chachapoly (sealed pickles, MSC3814 dehydrated devices)
     → std.crypto.dh.X25519 / sign.Ed25519 / kdf.hkdf / auth.hmac / hash.sha2
 ```
 
