@@ -1349,7 +1349,21 @@ mqtt	ReleaseFast	pwverify	1	0	59f0f38ee60f886c	bcc95d04fa79c847
 # (curve25519.zig `ladder`; 2 ephemeral keygens + 4 DH) + 2 x the AEAD tag-verify
 # outcome (std chacha20.zig `decrypt` via chachapoly); transport 6 = the tag-verify
 # outcome of the 6 decryptions.
-noise	ReleaseFast	hs	1	8	61d2a13bb9d4d077	95912b58e70d0846
+# noise hfs (2026-12-09): one full XXhfs (HybridSuite, X25519 + ML-KEM-768, ChaChaPoly, SHA-256) handshake, both
+# roles; statics + every random draw tainted -- the X25519 ephemeral seeds, the `e1` ML-KEM key-generation seed
+# d||z and the encapsulation randomness m -- so mlkem keygen / encaps / decaps and the MixKey of the decapsulated
+# secret run on secret ck/k/h. hfs 12 = 6 x X25519 `ladder` identity-point check (curve25519.zig:77; 2 ephemeral
+# keygens + 4 DH) + 4 x mlkem's FIPS 203 §7.2 modulus check `PublicKey.fromBytes` (kem.zig:74, `if (!ok) return
+# error.NonCanonical`, 2 return addresses x the two callers kemCheckBody/kemEncapBody: a verdict on a public
+# outcome; the e1 key is tainted here only because the harness derives it from a tainted seed) + 2 x the AEAD
+# tag-verify outcome (chachapoly root.zig:1207 `timing_safe.eql` verdict; root.zig:1452 the xchacha/asm open's
+# `& 0xff != 1` verdict). No context inside the KEM keygen/encaps/decaps arithmetic or the HFS MixKey: they are
+# clean on tainted input, as mlkem's own rows (keygen/encaps/decaps 0). Adding the hfs instantiation to the
+# binary changes the ReleaseFast layout of the XXpsk3 `hs` run: its two AEAD tag-verify contexts (same
+# chachapoly root.zig:1207 verdict, valgrind identifies a context by return addresses) now collapse to one, so
+# hs reads 7 (6 ladder + 1 verdict), not 8 -- the same attribution, not a new or lost class.
+noise	ReleaseFast	hs	1	7	61d2a13bb9d4d077	95912b58e70d0846
+noise	ReleaseFast	hfs	1	12	61d2a13bb9d4d077	ef725c1b0cd5a7fc
 noise	ReleaseFast	transport	1	6	86ab0e0b5902cb24	b4443cf65f6c3849
 # tlsclient (2026-10-10) — kex: Client.initInto on a canned ServerHello with
 # the key-share secrets (entropy[64..240]) tainted; cv: signCertificateVerify

@@ -274,7 +274,7 @@ declare -A TARGETS=(
     [sessions]="csrf newid idhash"
     [mqtt]="encode decode pwverify"
     # ── 2026-10-10: ct-wave: Noise statics, ephemerals, PSK, transport keys ──
-    [noise]="hs transport"
+    [noise]="hs hfs transport"
     # ── 2026-10-10: ct-wave: TLS 1.3 client ephemerals/key schedule, client-auth key ──
     [tlsclient]="kex cv"
     # ── 2026-11-30: pg (the password: SCRAM-SHA-256 keys and proof, MD5) ──
@@ -827,6 +827,7 @@ declare -A PATTERN=(
     [mqtt/decode]='packet[.]zig'
     [mqtt/pwverify]='acl[.]zig'
     [noise/hs]='state[.]zig|root[.]zig|patterns[.]zig|token[.]zig|burn[.]zig'
+    [noise/hfs]='state[.]zig|root[.]zig|patterns[.]zig|token[.]zig|burn[.]zig'
     [noise/transport]='state[.]zig|root[.]zig|burn[.]zig'
     [tlsclient/kex]='Client[.]zig|verify[.]zig|burn[.]zig|keygen[.]zig'
     [tlsclient/cv]='Client[.]zig|burn[.]zig'
@@ -1273,6 +1274,7 @@ declare -A LABEL=(
     [mqtt/decode]='mqtt decode CONNECT/AUTH (credential bytes tainted)'
     [mqtt/pwverify]='mqtt acl.Passwords.verify (password tainted)'
     [noise/hs]='noise XXpsk3 handshake (statics+ephemerals+psk tainted)'
+    [noise/hfs]='noise XXhfs (ML-KEM-768) handshake (statics+ephemerals+e1 seed+encaps tainted)'
     [noise/transport]='noise transport encrypt/decrypt+rekey (keys tainted)'
     [tlsclient/kex]='tlsclient ECDHE+key schedule on a ServerHello (ephemeral secrets tainted)'
     [tlsclient/cv]='tlsclient signCertificateVerify P-256/P-384/Ed25519 (key tainted)'

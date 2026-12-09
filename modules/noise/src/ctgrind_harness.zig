@@ -18,6 +18,12 @@
 //!    `writeMessage`/`readMessage`, `mixKey`, `mixKeyAndHash`,
 //!    `encryptAndHash`/`decryptAndHash` and `split`. Message lengths and the
 //!    pattern are public.
+//!  * `hfs` — a full `Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256` handshake
+//!    (`HybridSuite`), both roles. Tainted: both static private keys and every
+//!    random draw — the ephemeral X25519 seeds, the `e1` ML-KEM key-generation
+//!    seed `d || z` and the encapsulation randomness `m` — so the KEM
+//!    keygen, encapsulation, decapsulation and the `MixKey` of the decapsulated
+//!    secret run on secret `ck`, `k`, `h`. There is no PSK in this pattern.
 //!  * `transport` — the split pair after an UNTAINTED handshake: both
 //!    transport keys tainted, then `encryptWithAd`/`decryptWithAd` both ways
 //!    and `rekey`.
@@ -38,7 +44,7 @@ const builtin = @import("builtin");
 const noise = @import("root.zig");
 
 const S = noise.DefaultSuite;
-const Target = enum { hs, transport };
+const Target = enum { hs, hfs, transport };
 const Taint = enum { yes, no };
 
 var taint_on = false;
@@ -72,6 +78,8 @@ const TaintRng = struct {
 };
 
 const XXpsk3 = noise.withPsk(noise.patterns.XX, &.{3});
+const XXhfs = noise.withHfs(noise.patterns.XX);
+const H = noise.HybridSuite(std.crypto.dh.X25519, noise.MLKem768, noise.ChaCha20Poly1305, std.crypto.hash.sha2.Sha256);
 
 /// One full XXpsk3 handshake; returns both sides' split pairs.
 fn handshake(
@@ -91,6 +99,32 @@ fn handshake(
         const writer = if (i % 2 == 0) &ini else &rsp;
         const reader = if (i % 2 == 0) &rsp else &ini;
         var wire: [512]u8 = undefined;
+        var plain: [64]u8 = undefined;
+        const wt = if (i % 2 == 0) ti else tr;
+        const rt = if (i % 2 == 0) tr else ti;
+        const wr = try writer.writeMessage(rng, "handshake payload", &wire, wt);
+        const rr = try reader.readMessage(wire[0..wr.len], &plain, rt);
+        std.debug.print("ctgrind_result={x}\n", .{plain[0..rr.len]});
+    }
+    return ini.symmetric_state.getHandshakeHash();
+}
+
+/// One full XXhfs handshake (ML-KEM-768); returns the handshake hash.
+fn hfsHandshake(
+    rng: std.Random,
+    is: *const H.KeyPair,
+    rs: *const H.KeyPair,
+    ti: *[2]H.CipherState,
+    tr: *[2]H.CipherState,
+) ![H.HASHLEN]u8 {
+    var ini: H.HandshakeState = .{};
+    var rsp: H.HandshakeState = .{};
+    try ini.init(XXhfs, true, "ctgrind", &.{ .s = is });
+    try rsp.init(XXhfs, false, "ctgrind", &.{ .s = rs });
+    inline for (0..XXhfs.message_patterns.len) |i| {
+        const writer = if (i % 2 == 0) &ini else &rsp;
+        const reader = if (i % 2 == 0) &rsp else &ini;
+        var wire: [2048]u8 = undefined;
         var plain: [64]u8 = undefined;
         const wt = if (i % 2 == 0) ti else tr;
         const rt = if (i % 2 == 0) tr else ti;
@@ -136,6 +170,22 @@ pub fn main(init: std.process.Init.Minimal) !void {
             const h = try handshake(trng.random(), &is, &rs, &p, &ti, &tr);
             std.debug.print("ctgrind_result={x}\n", .{h});
             std.debug.print("ctgrind_result={x}\n", .{ti[0].k ++ tr[1].k});
+        },
+        .hfs => {
+            taint_on = taint == .yes;
+            var is = try @as(anyerror!H.KeyPair, H.KeyPair.generateDeterministic(secretBytes(32, "ctgrind-noise-static-i-v1")));
+            var rs = try @as(anyerror!H.KeyPair, H.KeyPair.generateDeterministic(secretBytes(32, "ctgrind-noise-static-r-v1")));
+            if (taint_on) {
+                std.valgrind.memcheck.makeMemUndefined(&is.secret_key);
+                std.valgrind.memcheck.makeMemUndefined(&rs.secret_key);
+            }
+            is.secret_key = reloadVolatile(32, &is.secret_key);
+            rs.secret_key = reloadVolatile(32, &rs.secret_key);
+            var hi: [2]H.CipherState = undefined;
+            var hr: [2]H.CipherState = undefined;
+            const h = try hfsHandshake(trng.random(), &is, &rs, &hi, &hr);
+            std.debug.print("ctgrind_result={x}\n", .{h});
+            std.debug.print("ctgrind_result={x}\n", .{hi[0].k ++ hr[1].k});
         },
         .transport => {
             const is = try @as(anyerror!S.KeyPair, S.KeyPair.generateDeterministic(secretBytes(32, "ctgrind-noise-static-i-v1")));

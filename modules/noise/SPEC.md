@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-10-04 · mutation 2026-12-09 (271/282, 11 eq) · src df47b367213e11a4
 
-**Hardening:** fuzz 2026-10-10 (`noise-transport` 200,000-run budget clean; `noise-handshake` at `.scale` 3 = 66,666 runs over every catalog pattern + XXpsk3 + IKpsk2 with one message damaged; NOISE_FUZZ) · ct 2026-10-10 (ctgrind: XXpsk3 statics/ephemerals/PSK + transport keys tainted, `hs` 8 / `transport` 6 in-file, all std verdicts — X25519 identity check, AEAD tag outcome — none a noise branch)
+**Hardening:** fuzz 2026-10-10 (`noise-transport` 200,000-run budget clean; `noise-handshake` at `.scale` 3 = 66,666 runs over every catalog pattern + XXpsk3 + IKpsk2 with one message damaged; NOISE_FUZZ) · ct 2026-10-10 (ctgrind: XXpsk3 statics/ephemerals/PSK + transport keys tainted, `hs` 8 / `transport` 6 in-file, all std verdicts — X25519 identity check, AEAD tag outcome — none a noise branch) · ct 2026-12-09 (`hfs`: XXhfs ML-KEM-768, e1 seed + encaps randomness tainted, 12 in-file, all public-outcome verdicts)
 **Performance:** not measured
 
 **Known defects:** none recorded
@@ -230,8 +230,13 @@ ciphertext with `EncryptAndHash`, both sides `MixKey` the KEM output), and the `
   Beside them: every interactive catalog pattern with `hfs` round-trips under ML-KEM-512/768/1024 with the checked
   `init`; the refusals; a non-canonical `e1` key; a flipped `ekem1` bit; the early wipe.
 - **Constant time:** the KEM is `mlkem`'s (its own ctgrind rows); the HFS steps add no branch on a secret
-  (decapsulation is implicit-rejection, then `MixKey`). The ctgrind harness here still taints only the classical
-  `XXpsk3` handshake.
+  (decapsulation is implicit-rejection, then `MixKey`). Measured 2026-12-09 (`ctgrind.sh noise`, row `hfs`): one full
+  `XXhfs` ML-KEM-768 handshake, both roles, statics and every random draw tainted (X25519 seeds, the `e1` key-generation
+  seed d||z, the encapsulation randomness m): 12 in-file contexts, all verdicts on public outcomes — 6 X25519 identity
+  checks, 4 x mlkem's FIPS 203 modulus check `PublicKey.fromBytes` (`NonCanonical`; the `e1` key is tainted only because
+  the harness derives it from a tainted seed), 2 AEAD tag verdicts — and none inside the KEM keygen/encaps/decaps or
+  the `MixKey` of the decapsulated secret. The `hs` row moved 8 -> 7 with the same attribution (two tag-verify contexts
+  merged by the new binary layout).
 - **Not done:** KEM-only PQNoise patterns (`pqXX` etc., no specification beyond the paper and Clatter); `e1` /
   `ekem1` in a protocol name other than through `hfs`; the libp2p wire protocol itself (multistream id, payload) —
   that is the consumer's; an interop run against a live libp2p peer (the vectors fix every byte instead).
@@ -248,8 +253,6 @@ ciphertext with `EncryptAndHash`, both sides `MixKey` the KEM output), and the `
 
 ## Backlog / deferred
 
-- **ctgrind context for the HFS path**: taint the `e1` seed and the encapsulation randomness in `ctgrind_harness.zig`
-  (an `XXhfs` row), so the decapsulation-then-`MixKey` path is measured here, not only argued.
 - **KEM-only PQNoise patterns** (`Noise_pqXX_MLKEM768_…`, Clatter / go-clatter naming) if a consumer or a
   specification asks; the HFS hybrid covers the deployed use (libp2p).
 

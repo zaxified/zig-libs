@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-09** — **NO CONSUMER-VISIBLE CHANGE:** ctgrind harness: new `hfs` mode (one `XXhfs` ML-KEM-768 handshake, both roles, e1 seed and encapsulation randomness tainted) — 12 in-file contexts, all verdicts on public outcomes, none in the KEM or the HFS `MixKey`. The `hs` row now reads 7 (was 8: two AEAD tag-verify contexts merged by binary layout). Harness and gate rows only.
+
 - **2026-12-09** — `HandshakeState.writeMessage` checks the whole message's size before changing any state, so `BufferTooSmall` is now retryable (before, a buffer too small for a later token left earlier tokens mixed in, and a retry produced a message the peer rejects). New `HandshakeState.abort()`: zeroes an abandoned or failed handshake, ephemeral DH and KEM keys included. Both from the independent review of the HFS work.
 
 - **2026-12-09** — **Noise HFS hybrid handshake (post-quantum forward secrecy).** New tokens `Token.e1`/`.ekem1`, the `hfs` pattern modifier (`withHfs`, `Storage.applyHfs`, `parse("XXhfs")`, combinable with `psk`), `HybridSuite(DH, Kem, Cipher, Hash)` and `DefaultHfsSuite` (`Noise_*hfs_25519+MLKEM768_ChaChaPoly_SHA256`), re-exported `MLKem512/768/1024`; new dependency `mlkem`. Byte-exact to the five libp2p PQ Noise vectors (`XXhfs`). **Consumer-visible:** `Token` has two more tags (an exhaustive `switch` over it needs them); `Suite` is now `HybridSuite(DH, void, …)` — same type shape, same wire bytes, same burns; `HandshakeState`/`Keys` have `e1`/`re1` fields that are `void` on a classical suite. A peer's `e1` key failing FIPS 203's check is `DhFailed`.
