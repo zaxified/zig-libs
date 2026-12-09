@@ -1429,7 +1429,7 @@ noise	ReleaseFast	transport	1	6	86ab0e0b5902cb24	b4443cf65f6c3849
 # comb frame, Writer witness -- none in tlsclient/src, none from ML-DSA. kex output pins (both
 # CPUs) moved with the ClientHello (ML-DSA schemes offered first). The cv row does not sign
 # with ML-DSA (std's signer, measured by no row yet; harness comment).
-tlsclient	ReleaseFast	kex	1	3	8dbc24768ee17d40	f8f35ced2b3dfa6f
+tlsclient	ReleaseFast	kex	1	3	7715ec9f3f51f162	f8f35ced2b3dfa6f
 # 2026-10-13 (S2 R6) — cv 18 -> 32: the harness also signs a TLS 1.2
 # handshake-messages digest (`.digest` input) with the P-256 and P-384 keys
 # under ECDSA+SHA384. The 14 new contexts are std's Ecdsa(P256, Sha384)
@@ -1442,7 +1442,7 @@ tlsclient	ReleaseFast	kex	1	3	8dbc24768ee17d40	f8f35ced2b3dfa6f
 # its two contexts (`fromBytes`/`sign` in ed25519.zig under generateDeterministic/sign); the ECDSA
 # P-256/P-384 contexts are the same sites with `pcMul16 < mul` now the top frame (attribution).
 # No new site (normalised --stacks diff vs B0).
-tlsclient	ReleaseFast	cv	1	30	a6ae0dccc04de0a1	a92e71f50313cf2b
+tlsclient	ReleaseFast	cv	1	30	3e3575934d3b327e	a92e71f50313cf2b
 # dtls (2026-10-10) — hs: in-memory PSK handshake (AES-128-GCM), the PSK
 # tainted on both sides; app: after an untainted handshake both directions'
 # record keys (key, IV, sn mask key) tainted, send/recv both ways under
@@ -2535,8 +2535,8 @@ ct25519	ReleaseFast	x25519	1	1	f3648fece5a6a4c9	8af2fe8213b778aa	cpu=x86_64
 hpke	ReleaseFast	x25519_decap	1	1	dd2c9585ba4f7a67	c0cee0a8c6bf72c3	cpu=x86_64
 hpke	ReleaseFast	x25519_authdecap	1	2	dd2c9585ba4f7a67	05af25d1d0e3943d	cpu=x86_64
 hpke	ReleaseFast	xwing_decap	1	1	bfd69803acd20391	a1bdb379c24261c4	cpu=x86_64
-tlsclient	ReleaseFast	kex	1	5	8dbc24768ee17d40	d66180e191a6dbb9	cpu=x86_64 control=1 trap=1
-tlsclient	ReleaseFast	cv	1	33	a6ae0dccc04de0a1	a92e71f50313cf2b	cpu=x86_64
+tlsclient	ReleaseFast	kex	1	5	7715ec9f3f51f162	d66180e191a6dbb9	cpu=x86_64 control=1 trap=1
+tlsclient	ReleaseFast	cv	1	33	3e3575934d3b327e	a92e71f50313cf2b	cpu=x86_64
 tlsserver	ReleaseFast	hs	1	22	7b0694c728e759a0	18b712e147be54c3	cpu=x86_64
 tlsserver	ReleaseFast	ech	1	442	7b0694c728e759a0	c257fcbb1b68d8df	cpu=x86_64
 wireguard	ReleaseFast	handshake	1	13	0185e28fb8e0c272	40f18e84501394fa	cpu=x86_64
@@ -2646,9 +2646,9 @@ sasl	ReleaseFast	simple	1	4	97d65eab979cb0a3	da4228b64b7b2ad1
 # that makes the session being serialised 1) = 6; std Ed25519 key derivation from the seed (pcMul16:269 and
 # ed25519.zig:115, over the public key just derived) 2; the duplicate-public-key refusal (`mem.eql` over the one-time
 # public keys, account.zig:386, public values that are tainted only because they were derived from tainted secrets) 1.
-olm	ReleaseFast	session	1	29	b29bdfa1fb25d0a3	8e0496527822e539
-olm	ReleaseFast	account	1	1	b29bdfa1fb25d0a3	1bcae6c72a3d33b1
-olm	ReleaseFast	codec	1	9	b29bdfa1fb25d0a3	74c3f229b0650187
+olm	ReleaseFast	session	1	29	d574a93d4621ba69	8e0496527822e539
+olm	ReleaseFast	account	1	1	d574a93d4621ba69	1bcae6c72a3d33b1
+olm	ReleaseFast	codec	1	9	d574a93d4621ba69	74c3f229b0650187
 # omemo (2026-12-06) — session: Alice initActive (identity secret tainted), the payload layer under a tainted key,
 # the tainted `key || tag` through the ratchet, Bob initPassive (identity, signed-prekey and prekey secrets tainted),
 # parseKeyMaterial and payload.decrypt on the tainted plaintext, an empty OMEMO message and a key material both ways.
@@ -2672,9 +2672,9 @@ olm	ReleaseFast	codec	1	9	b29bdfa1fb25d0a3	74c3f229b0650187
 # stored signed-prekey signature (wNAF digits, table loads, small-order test, verdict) 30, plus std
 # curve25519.zig:119 (fromEdwards25519 of the public key just derived, x3dh.zig:672) 1: public keys and signatures,
 # tainted only because the harness derives them from the tainted seed.
-omemo	ReleaseFast	session	1	41	8e81653c4907c286	d43a69b6d8879432
-omemo	ReleaseFast	device	1	11	8e81653c4907c286	c1951299a7d78e2d
-omemo	ReleaseFast	codec	1	43	8e81653c4907c286	dd265277c8522b86
+omemo	ReleaseFast	session	1	41	a395739c76e7134f	d43a69b6d8879432
+omemo	ReleaseFast	device	1	11	a395739c76e7134f	c1951299a7d78e2d
+omemo	ReleaseFast	codec	1	43	a395739c76e7134f	dd265277c8522b86
 # olm, omemo — portable lane (CTGRIND_CPU=x86_64, 2026-12-06). Attributed context by context against the native
 # --stacks run of the same rows (legend above); nothing is a branch of these modules' own on a key:
 #   A1  std soft AES (no AES-NI): `Use of uninitialised value` loads at a tainted index in std's soft.zig, reached
@@ -2705,9 +2705,9 @@ omemo	ReleaseFast	codec	1	43	8e81653c4907c286	dd265277c8522b86
 #       free of doubleratchet `open` (std Allocator.zig:320, FixedBufferAllocator.zig:69/125, memcpy.zig size classes) x17.
 # control 0 -> 26 (20 in-file + 6 printHex): exactly the A2 group above, in the run with nothing tainted; the cause of the
 # rise (no declassified-run report before) was not traced with --track-origins. codec 9 has no control/trap run.
-olm	ReleaseFast	session	1	29	b29bdfa1fb25d0a3	8e0496527822e539	cpu=x86_64 control=26 trap=104
-olm	ReleaseFast	account	1	2	b29bdfa1fb25d0a3	1bcae6c72a3d33b1	cpu=x86_64
-olm	ReleaseFast	codec	1	9	b29bdfa1fb25d0a3	74c3f229b0650187	cpu=x86_64
+olm	ReleaseFast	session	1	29	d574a93d4621ba69	8e0496527822e539	cpu=x86_64 control=26 trap=104
+olm	ReleaseFast	account	1	2	d574a93d4621ba69	1bcae6c72a3d33b1	cpu=x86_64
+olm	ReleaseFast	codec	1	9	d574a93d4621ba69	74c3f229b0650187	cpu=x86_64
 # 2026-12-08 (aesct adoption in the AES family, wave 2b): omemo portable in-file session 163 -> 41, codec 97 -> 45, device 14
 # unchanged; session control 0 -> 38, trap total 227 -> 161. A1 is gone (0 soft.zig frames); session equals the native row (41).
 # Per --stacks, session 41 (+ 8 printHex witness) =
@@ -2724,6 +2724,6 @@ olm	ReleaseFast	codec	1	9	b29bdfa1fb25d0a3	74c3f229b0650187	cpu=x86_64
 # codec 45 = the std Ed25519/X25519 internals over PUBLIC points only, as native 43 + 2: verifyTailStd through ct25519
 # verifyEd25519Dalek (Edwards25519.add / mulDoubleBasePublic / slide / fromBytes, ct25519 root.zig:1904-1939) 34, Device
 # keygen / x3dh Identity.fromSeedBody + verifyPreKey conversions, ladder x5 (device.zig:477/530, x3dh.zig:343, ratchet.zig:1309).
-omemo	ReleaseFast	session	1	41	8e81653c4907c286	d43a69b6d8879432	cpu=x86_64 control=38 trap=161
-omemo	ReleaseFast	device	1	14	8e81653c4907c286	c1951299a7d78e2d	cpu=x86_64
-omemo	ReleaseFast	codec	1	45	8e81653c4907c286	dd265277c8522b86	cpu=x86_64
+omemo	ReleaseFast	session	1	41	a395739c76e7134f	d43a69b6d8879432	cpu=x86_64 control=38 trap=161
+omemo	ReleaseFast	device	1	14	a395739c76e7134f	c1951299a7d78e2d	cpu=x86_64
+omemo	ReleaseFast	codec	1	45	a395739c76e7134f	dd265277c8522b86	cpu=x86_64
