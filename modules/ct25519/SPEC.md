@@ -37,7 +37,7 @@ after the Edwards multiscalar landed; rows unchanged, verdict below.
 | Zig `std.crypto.ecc` (`Edwards25519`, `Ristretto255`, `dh.X25519`) | Zig | MIT | — | Zig 0.16.0 | Same ladder this module started from, but `mul` ends in `rejectIdentity` (an error union that branches on a scalar-derived value); has `mulPublic`, `mulMulti`, `mulDoubleBasePublic`, `fromUniform`, `elligator2` and `Ed25519.verifyBatch` (checked in 0.16.0's `lib/std/crypto/25519/`). |
 | [Go `crypto/ecdh`](https://pkg.go.dev/crypto/ecdh) / OpenSSL / [ring](https://github.com/briansmith/ring) (X25519 only) | Go / C / Rust | BSD-3-Clause / Apache-2.0 / ISC-style | — | — | Expose X25519 and Ed25519 as protocol primitives, not a group API; a consumer building OPRF, VRF, bulletproofs or Signal-style XEdDSA on top cannot use them. |
 
-**Where we are ahead:** the only pure-Zig secret-scalar Edwards/Ristretto multiplication with no error path; comb base-point multiplication 2.6× `std`'s ladder; X25519 key generation 2.36× and an x86-64 MULX/ADX shared-secret ladder faster than `std`'s (the card's Performance line carries the ratios against libsodium and OpenSSL); ctgrind-checked with positive controls; scalar wiped from the callee's frame; a Straus multi-scalar for Ristretto. **Secret-scalar surface against dalek's, item by item:** `EdwardsPoint * Scalar` = `mul`; `EdwardsPoint::mul_base` = `mulBase` (comb, as dalek's table); `RistrettoPoint * Scalar` / `mul_base` = `mulRistretto` / `mulRistrettoBase`; `MontgomeryPoint * Scalar`, `mul_clamped`, `mul_base_clamped` = `X25519.scalarmult` / `recoverPublicKey` (clamping per RFC 7748); constant-time `MultiscalarMul` on Ristretto = `mulMultiRistretto` and on Edwards = `mulMulti`; `Scalar::invert` = std's `scalar.Scalar.invert` (a fixed addition chain, constant-time). Every one present. **Where we are behind, and why it is not a gap a user hits:** `Scalar::batch_invert` (a speed-up over n `invert` calls, not a missing operation); `EdwardsBasepointTable::create` for a caller's own fixed point (a speed-up for repeated `mul` by the same point; `mul` gives the same result); variable-time MSM, hash-to-curve, Elligator and the point types themselves (public-data operations `std` provides — outside this module's secret-scalar scope by design); no vectorised (AVX2/AVX-512) backend and no arm64 field core (speed on other hardware: P axis and Backlog).
+**Where we are ahead:** the only pure-Zig secret-scalar Edwards/Ristretto multiplication with no error path; comb base-point multiplication 2.6× `std`'s ladder; X25519 key generation 2.36× and an x86-64 MULX/ADX shared-secret ladder faster than `std`'s (the card's Performance line carries the ratios against libsodium and OpenSSL); ctgrind-checked with positive controls; scalar wiped from the callee's frame; a Straus multi-scalar for Ristretto. **Secret-scalar surface against dalek's, item by item:** `EdwardsPoint * Scalar` = `mul`; `EdwardsPoint::mul_base` = `mulBase` (comb, as dalek's table); `RistrettoPoint * Scalar` / `mul_base` = `mulRistretto` / `mulRistrettoBase`; `MontgomeryPoint * Scalar`, `mul_clamped`, `mul_base_clamped` = `X25519.scalarmult` / `recoverPublicKey` (clamping per RFC 7748); constant-time `MultiscalarMul` on Ristretto = `mulMultiRistretto` and on Edwards = `mulMulti`; `Scalar::invert` = std's `scalar.Scalar.invert` (a fixed addition chain, constant-time). Every one present. **Where we are behind, and why it is not a gap a user hits:** `Scalar::batch_invert` (a speed-up over n `invert` calls, not a missing operation); `EdwardsBasepointTable::create` for a caller's own fixed point (a speed-up for repeated `mul` by the same point; `mul` gives the same result); variable-time MSM, hash-to-curve, Elligator and the point types themselves (public-data operations `std` provides — outside this module's secret-scalar scope by design); no vectorised (AVX2/AVX-512) backend, and on arm64 only the X25519 shared secret is fast (§ P14; the comb and verify run std's field there: P axis and Backlog).
 
 ## Design
 
@@ -697,6 +697,45 @@ spread ≤ 0.3 %. The `tls13` `cli_x25519` row in the shield: **1.006× aws-lc-r
 
 **Cost.** In-process A/B (`CT25519_BENCH`, ReleaseFast): `mulRistretto` of a runtime point 38.4 µs against std's `Ristretto255.mul` 59.9 µs (1.56×; before the change the two were equal, 56.2 vs 54.6). Not done, by measurement order: signed radix-16 digits (8-entry table) and a 4×64 `mulMulti`; the card's goal (opaque ≤ 1.1×) was reached without them. **Constant time.** ctgrind rows unchanged for `ct25519`, `voprf` and `opaque` (the `ladder` row, a point decoded at run time, now measures `fastMulVar`: 2 contexts, the same two out-of-file witnesses); only the source digests moved (`--update-digests ct25519`).
 
+## P14 — X25519 shared secret on aarch64: s2n-bignum's scalar+NEON ladder (2026-12-09)
+
+**Why.** Every target but x86-64 with BMI2 ran `std`'s 5×51 ladder, so an ARM server (Graviton, Ampere, Apple) got none of
+§ P6–P12. The owner fixed the source on 2026-12-04 (Backlog): s2n-bignum, whose aarch64 `curve25519_x25519` is proved in
+HOL Light like the x86-64 one. Upstream it is Emil Lenngren's X25519-AArch64 as re-engineered with SLOTHY (Abdulrahman,
+Becker, Kannwischer, Klein, eprint 2022/1303): the two ladder halves run interleaved on the scalar unit and on Advanced SIMD
+(25.5-bit limbs in `v` registers), the inversion is a divstep loop. AWS-LC dispatches to the same code on aarch64.
+
+**What changed.**
+1. `src/s2n_x25519_arm64.zig` is `arm/curve25519/curve25519_x25519.S` at the commit pinned in § P12 (NOTICE has the
+   SHA-256), generated by `tools/port_s2n_x25519_arm64.py`, which checks the hash. Same recipe as the x86-64 port: `cpp`,
+   the BTI property note, symbol/CFI directives and `ret` dropped, the three local labels renumbered (`1`, `2`, `3`); the
+   wrapper saves x0..x2 below sp (inputs the block overwrites). AAPCS64 on Linux has no red zone, so nothing is stepped
+   over. The block saves x19..x30 and d8..d15 itself; the asm statement declares x3..x17, v0..v31 whole (s2n saves only
+   the low halves of v8..v15, as a function may), `nzcv` and memory. The generator refuses x18, `bl`, `adrp`/`adr` and
+   any directive left in the body: the code uses no literal pool and no platform register.
+2. `.s2n` is the default backend on aarch64 (little-endian) with Advanced SIMD on an LLVM build (`arm64_neon`,
+   `s2n_x25519_ok`); `.mulx`/`.stdlib` and the x86-64 path are unchanged. `_alt` (scalar-only, for cores with a weak
+   SIMD unit) is not taken: without an arm64 host the choice cannot be measured, and the SIMD variant is the one AWS-LC
+   ships as its default.
+
+**Tests (qemu-aarch64, `zig build test-ct25519 -Dtarget=aarch64-linux -fqemu`).** Debug 48/64 and ReleaseFast 55/64
+(the skips are the x86-only rows): the RFC 7748 §5.2 vectors and the 1 / 1,000-iteration chains, §6.1, edge and low-order
+u, the randomized differential against `std` over raw scalars and raw u, the dispatch row (`default == .s2n`), and the
+ReleaseFast stack probes (the block's 416 B frame + 32 B of saved inputs lie inside `x25519_burn`). Opt-in, same day: RFC 7748
+§5.2's 1,000,000-iteration chain (`CT25519_RFC7748_MILLION=1`, ReleaseFast, 4 min under qemu) passes; the fuzz driver
+(`CT25519_FUZZ=20000`, ReleaseSafe) 20,000 runs clean, every reach label hit. **Wrapper contract:** "P14 X25519: the aarch64 s2n block restores
+x0-x2, x19-x29, d8-d15 and sp, and leaves the frame above sp alone" plants canaries (x19..x29, d8..d15, two stack words,
+sp in x28) around the body and checks them in every mode. Positive controls 2026-12-09: the generated file with the
+final `ldr x2` dropped, and with `ldp d8, d9` dropped, each fails it; the regenerated file is byte-identical again.
+
+**Constant time.** Not measured on aarch64 (ctgrind runs on the amd64 host only). Read, not measured: the only branches
+are on loop counters (`bcs` on the bit index, `b`/`b.ne` in the inversion's fixed count); the scalar bit goes through
+`cmp` into `csel`/`csetm` masks; the scalar word's address is `sp + 8·(i >> 6)`, a public index. s2n-bignum states the
+same of the routine. The amd64 ctgrind rows are untouched (no x86 code changed).
+
+**Speed.** Not measured: there is no arm64 host here, and qemu timings say nothing. The CI's arm64 lane runs the tests on
+real hardware; a bench row against AWS-LC on an arm64 machine is in the Backlog.
+
 ## Performance — `bench-ct25519`
 
 `zig build bench-ct25519` (`tools/bench.zig` driving `tools/c_bench/foreign_bench.c`) is the comparative benchmark behind the card's `**Performance:**` line, which carries the figures and is authoritative. **Reference: libsodium 1.0.18** (system `libsodium.so.23`) as a stand-in: the scope's reference, curve25519-dalek 5.0, is a Rust crate that is not measured here. The X25519 rows also run OpenSSL 3.5.5 (`libcrypto.so.3`, the `x25519-x86_64` MULX/ADX assembly), the faster of the two there and the card's `fastest`. The foreign side is built with `zig cc -O3 -march=native`.
@@ -738,8 +777,7 @@ Consumer build options (CONVENTIONS §4.2), added at the router-tool consumer's 
 
 ## Backlog / deferred
 
-- **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `curve25519_x25519` (full ladder, x86-64 and aarch64), `edwards25519_*` and the 4×64 field ops. Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here). The x86-64 shared secret has been on s2n-bignum since 2026-12-04 (§ P12); the aarch64 `curve25519_x25519` would go in through the same generator (`tools/port_s2n_x25519.py`).
-- **aarch64 field core for the X25519 shared secret and the comb:** the field core is x86-64 MULX/ADX inline assembly and other targets run `std`'s ladder unchanged, so an ARM server gets none of the win. Effort: medium (a 4×64 core with `umulh`, reusing the field differential of § P6). Fits CONVENTIONS §2 (inline asm is native Zig).
+- **arm64 fast path, what is left after § P14 (2026-12-09):** the X25519 shared secret is on s2n-bignum's aarch64 code. Still on `std`'s field on aarch64: the comb (`mulBase`, X25519 key generation, signing), `verifyEd25519Strict` and `mul`'s window ladder; the source stays s2n-bignum (owner, 2026-12-04: `edwards25519_*` and the 4×64 field ops, MIT-0). Effort: medium per routine (the generator is there). Also open: the speed row of § P14 against AWS-LC on an arm64 machine (no host here; CI runners are shared and noisy), and `_alt` vs the SIMD variant per core.
 
 ## Anchoring
 
