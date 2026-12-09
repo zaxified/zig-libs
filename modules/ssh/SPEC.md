@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenSSH 10.x (client/server), Go `x/crypto/ssh` as library yardstick (surveyed 2026-09-30; re-assessed 2026-12-04: every row of the Go parity table below is done, or omitted or deferred with a stated reason)
 
-**Audit:** review 2026-10-06 · mutation 2026-12-08 (1263/1414, 151 eq) · src 5e90be8899937932
+**Audit:** review 2026-10-06 · mutation 2026-12-09 (1302/1454, 152 eq) · src 33f5f4a9a689aba0
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, SSH_FUZZ; ssh-pubkey added 2026-10-10) · ct 2026-10-18 (ctgrind; host-key PEM target `pem` added 2026-10-18) · panic 2026-12-04 (sweep of every pub entry point of `messages`, `transport`, `server`, `userauth`, `connection`, `keys`, `knownhosts`, `mldsa_ed25519`: every `@intCast` / `.?` / `unreachable` / `assert` / `@panic` / unchecked slice outside tests read against what reaches it. Peer bytes: none reaches one — every decoder is `messages.Cursor`, a message's body is sliced only after its type byte dispatched it, enum conversions are over non-exhaustive `MessageType`, copied peer strings are `@min`-clamped, channel windows are checked before they are subtracted, every peer string and count is capped (`max_*`), the pending queue by `max_pending_bytes`, auth by `max_attempts` / `max_auth_requests` / `max_kbd_rounds`, the client by `max_client_auth_steps`. Caller contracts, three findings fixed: `writePacket` cast a payload's length to `u32` before its frame check (a 4 GiB payload: UB in ReleaseFast), now `PacketTooLarge` first; `Transport.installCipher` before the first exchange unwrapped a null session id, now `KexFailed`; `messages.writeString` / `writeMpint` / `writeNameList` of 4 GiB or more and `SessionId.from` over 64 bytes are checked panics with a message instead of `@intCast`. Kept as checked panics: a host-key signature failing on a key validated at load (`server.zig`, the delta audit 2026-12-04's verdict) and the OS entropy source failing. Delta sweep, same day, of the S2 additions (`serverconn`, streamlocal, the legacy CBC/3DES/SHA-1 paths, `gssapi-with-mic`): no peer value reaches a panic — `serverconn` decodes through `Cursor`, its window arithmetic is checked before subtraction, an open-failure reason is a non-exhaustive enum, message text is `@min`-clamped; a streamlocal path is capped at `max_socket_path_len` before its `@intCast`; `cbcRun`'s block-multiple assert holds because every caller checked `% blockLen()` first or padded to it; the GSS exchange caps OIDs (32), tokens (`max_gss_token_len`), rounds (`gssapi.max_rounds`) and builds the MIC field in a buffer sized for the longest user and service, failing with `NameTooLong` otherwise)
 
@@ -44,7 +44,7 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
 | Host-based auth | `userauth` (`hostbased`) | done (2026-11-24; podman lane both roles) |
 | `Signer`, `NewCertSigner`, `Certificate`, `CertChecker` (`CheckCert`, `CheckHostKey`, `Authenticate`) | `userauth.Signer`/`KeySigner`, `certs` | done (2026-12-04) |
 | `agent.Client` `List` / `Sign` / `SignWithFlags`, agent keys as signers | `agent` | done (2026-12-04) |
-| `agent` key management (`Add`, `Remove`, `Lock`), `ForwardToAgent` / `RequestAgentForwarding` | — | Backlog: a library client signing with the user's running agent needs neither |
+| `agent` key management (`Add` with lifetime/confirm and certificates, `Remove`, `RemoveAll`, `Lock`, `Unlock`, `Extension`), `ForwardToAgent` / `RequestAgentForwarding` | `agent.Client`, `agent.relay`, `Session.requestAgentForwarding`, `Connection.acceptAgent` | done (2026-12-09); plus OpenSSH `session-bind@openssh.com` (Go has none) |
 | `knownhosts` (`New`, `Line`, hashed hosts, `@revoked`) | `knownhosts` | done, `@cert-authority` as a `CertChecker` trust source too (`HostAuthorities`, 2026-12-05) |
 | Sessions: exec, shell, subsystem, pty, env, signals, exit status, several channels | `connection` | done |
 | `direct-tcpip` / `tcpip-forward` | `connection` (client), `serverconn` (server: handed to the application, which owns the sockets) | done |
@@ -54,7 +54,7 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
 | `Insecure*` algorithms (DSA, CBC, 3DES, RC4, SHA-1 DH, `ssh-rsa`) as explicit opt-in | `transport.insecure_*`: `diffie-hellman-group1-sha1` / `-group14-sha1` / `-group-exchange-sha1`, `aes128/192/256-cbc`, `3des-cbc`, `hmac-sha1`, `hmac-sha1-96` (both roles), `ssh-rsa` host keys (client verifies) | done 2026-12-04; never default. DSA, RC4 (`arcfour*`) and server-side `ssh-rsa` omitted, reasons in *What is deliberately not done* |
 | SFTP | — | its own module (Go: `pkg/sftp`, not `x/crypto/ssh`), see Roadmap |
 
-**Where we are ahead:** against the Zig implementations whose READMEs we read: the ML-KEM-768/X25519 hybrid KEX plus curve25519, NIST ECDH P-256/P-384/P-521, DH group-exchange and DH group14/16, rsa-sha2 and P-256/P-384/P-521 host keys, ChaCha20-Poly1305 and AES-GCM ciphers, RFC 8308 `server-sig-algs`, server role included (misshod: one algorithm of each kind; sshz README states no algorithm list, so its algorithm set is unchecked) · **Where we are behind:** no SFTP, no certificates or `ssh-agent`, no X11/agent forwarding, no server-side TCP/IP forwarding (the server owns no sockets by design), no DSA or RC4 (removed upstream; SHA-1/CBC/3DES legacy opt-ins exist, off by default), and server handlers that are one-shot callbacks (a "shell" served here is batch, not a pty driving a process) (see *What is deliberately not done* and *Backlog / deferred*); sshz advertises agent forwarding and Dropbear/libssh interop besides.
+**Where we are ahead:** against the Zig implementations whose READMEs we read: the ML-KEM-768/X25519 hybrid KEX plus curve25519, NIST ECDH P-256/P-384/P-521, DH group-exchange and DH group14/16, rsa-sha2 and P-256/P-384/P-521 host keys, ChaCha20-Poly1305 and AES-GCM ciphers, RFC 8308 `server-sig-algs`, server role included (misshod: one algorithm of each kind; sshz README states no algorithm list, so its algorithm set is unchecked) · **Where we are behind:** no SFTP, no X11 forwarding and no agent forwarding on the server side (the client forwards one), no server-side TCP/IP forwarding (the server owns no sockets by design), no DSA or RC4 (removed upstream; SHA-1/CBC/3DES legacy opt-ins exist, off by default), and server handlers that are one-shot callbacks (a "shell" served here is batch, not a pty driving a process) (see *What is deliberately not done* and *Backlog / deferred*); sshz advertises Dropbear/libssh interop besides.
 
 ## Design & invariants
 
@@ -393,8 +393,30 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
   `SIGN_REQUEST` over a reader/writer pair the caller connects (Go's `agent.NewClient(conn)` shape);
   `AgentSigner` plugs an identity into `ClientMethod.signers`. The rsa hash is asked for with the §5.3
   flags, and a reply signed under any other name is refused, so an old agent can never put SHA-1
-  `ssh-rsa` on the wire. Only the client's two requests are implemented: key management (`add`,
-  `remove`, `lock`) and agent forwarding are Backlog.
+  `ssh-rsa` on the wire.
+- **ssh-agent key management, session-bind, forwarding (2026-12-09).** `Client.add` sends §4.2
+  `ADD_IDENTITY` (or `ADD_ID_CONSTRAINED` with §5.2 lifetime/confirm) in OpenSSH's encoding of each key
+  (`sshkey_private_serialize`): ed25519 `pk, sk(64)`; ecdsa `curve, Q, mpint d`; rsa `mpint n, e, d,
+  iqmp, p, q`; for a certificate the certificate's type and blob replace the public fields (ed25519
+  keeps `pk`), checked live against OpenSSH 10.2's `ssh-agent` for every key type and for ed25519 and
+  rsa certificates. The request is sized first (a counting writer), built in one exact allocation
+  under `burn.sign_burn` and wiped after the write; the caller's writer buffer is wiped once a flush
+  drained it (`wipeDrained`; a fixed in-memory writer keeps its bytes). `ssh-mldsa44-ed25519` is
+  refused (`UnsupportedKeyType`): no agent defines its encoding. mpints strip leading zero bytes as
+  OpenSSH's `BN_bn2bin` does, so the encoder's length depends on the key; a one-shot local write to
+  the user's own agent, not a remote oracle. `remove`, `removeAll`, `lock`, `unlock`, `extension` and
+  `roundTrip` (a raw frame) complete Go's `Client`. `sessionBind` sends OpenSSH's
+  `session-bind@openssh.com` (host key, session id, the server's signature over it, `is_forwarding`):
+  the agent verifies the signature, so the values must be the first exchange's — kept only on request
+  (`Transport.keep_session_bind`, heap copies recorded in `gateHostKey` after the signature verified,
+  freed by `deinit`; off, a transport that never re-keys still needs no `deinit`).
+  Forwarding: `Session.requestAgentForwarding` sends `auth-agent-req@openssh.com` and the `Connection`
+  accepts `auth-agent@openssh.com` opens only from then on (refused before, at most
+  `max_unaccepted_forwards` queued); `acceptAgent` (blocking) / `takeAgent` (polling) hand them out,
+  `agent.relay` serves one from an upstream agent connection: whole frames, one request at a time,
+  `max_message_len` checked before anything goes upstream, relayed request bytes wiped from the
+  channel buffer, EOF/CLOSE answered. OpenSSH's `ssh` opens a fresh agent connection per forwarded
+  channel and binds it with `is_forwarding = 1`; the live test does the same.
   Size bound: a certificate travels inside one packet. A hybrid key certified by a hybrid CA (two
   1.3 KiB key blobs plus a 2.4 KiB signature) fits a publickey request (`max_key_blob_len`, 7 KiB), but
   not a KEX reply next to a hybrid signature and the ML-KEM share inside the 8 KiB write frame: such a
@@ -635,6 +657,20 @@ proves interop). `zig build interop-ssh` drives the Go `x/crypto/ssh` oracle (`t
   equivalent/unobservable verdict. No defect was found in a MAC, signature, host-key, strict-KEX, userauth
   or `known_hosts` check.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
+- **Delta mutation 2026-12-09 (ssh-agent key management, `session-bind@openssh.com`, agent forwarding):** 41
+  mutants over `agent.zig` (`add` with its refusals, constraints and private-key encodings, certificates,
+  `remove`/`extension`/`sessionBind`, `roundTrip`, `relay` and the buffer wipes), `connection.zig`
+  (`requestAgentForwarding`, the `auth-agent@openssh.com` acceptance and cap, unregistering, the `Session.deinit`
+  wipe) and `transport.zig` (`keep_session_bind`: the record on the plain and certificate paths), one ReleaseFast
+  schemata build (the wipe sites need it, kit README section 5) run once per mutant over the agent, connection,
+  keep-session-bind and live OpenSSH tests. The first run left 4 survivors: an ecdsa key under a certificate that
+  still sent the curve and Q (new assertion in the certificate test), the `Session.deinit` output wipe (new
+  `WipeSpy` test), `consumeFront`'s wipe of the consumed bytes (removed from the source: the move writes the kept
+  bytes over the front and the vacated tail is wiped, so every consumed byte is overwritten; the consumeFront test
+  now also consumes more than it keeps), and `relay`'s zero-length guard (EQUIVALENT: `roundTrip` refuses an empty
+  body with the same `ProtocolError` before a byte is sent). Of the 40 that remain, 39 killed (one as a hang), 1
+  equivalent, 0 open. ctgrind: `--check ssh` OK on skylake and `cpu=x86_64`, every in-file count unchanged; the
+  `dh`/`gex`/`ecdh`/`pem` source pins re-pinned.
 - **Delta audit 2026-12-08 (`ssh-mldsa44-ed25519` `KeyPair.setFromSeed` under its own burn, side wave 2026-12-08):** own review of the production diff: `setFromSeed` now runs `setFromSeedBody` one frame down under `burn.load_mldsa_burn` (320 KiB), so a direct caller (not only the container parser) gets the dead-stack burn; the `errdefer` that zeroes `self` on error stays in the body; the nested burn when called from `parseMldsa44Ed25519OpenSSH` is cost only. The other changed lines are `secret-api-ok` / `burn-arms-ok` comments in `agent.zig`, `transport.zig`, `userauth.zig`. No behaviour change, no consumer-reachable panic. 3 mutants (ReleaseFast schemata with the switch inside the callee, kit README section 5; the changed code uses no AES, one backend): the burn removed, cut to a quarter and to a sixteenth. All killed by the new `STACKPROBE` case `mldsa_ed25519.KeyPair.setFromSeed` (body reaches 214 KB, residue 100-130 KB below the cut burns). 3 killed, 0 equivalent, 0 open; no new test needed. ctgrind: `--check ssh` OK, counts and source pins unchanged.
   mutation run and the delta runs after it.
 - **Delta mutation 2026-11-27 (hostbased in both roles, client password change, the server hooks, source-address
@@ -789,10 +825,11 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
 - **`sntrup761x25519-sha512`**, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers,
   which also speak curve25519. (`ssh-mldsa44-ed25519` keys, the 2026-12-04 NEXT item here, are done — see
   Design, with their certificate form.)
-- **ssh-agent: key management and forwarding.** `ADD_IDENTITY`/`REMOVE_IDENTITY`/`LOCK`, the
-  `session-bind@openssh.com` extension, and `auth-agent@openssh.com` forwarding (a channel type the
-  server would open back to the client). Go has all of them; a library client signing with an agent the
-  user already runs needs none, so they wait for a consumer.
+- *(done 2026-12-09, Design § ssh-agent key management)* ssh-agent key management, `session-bind@openssh.com`
+  and client-side agent forwarding. Left: `ssh-mldsa44-ed25519` in `agent.Client.add` (no agent defines
+  its encoding yet), smartcard add/remove (§4.2.7, needs a PKCS#11 provider on the agent's side) and
+  the `restrict-destination-v00@openssh.com` constraint (`ssh-add -h`), which only matters to an agent
+  that also gets `session-bind`.
 
 ## Roadmap
 
@@ -835,6 +872,8 @@ can reach is named below it.
 | `hostbased`, both roles | OpenSSH portable in podman as root: our client against `sshd` (`.shosts` + `known_hosts`), its `ssh` through `ssh-keysign` against our server, each with a refused case | `tools/interop.zig` (since 2026-12-04) |
 | Certificates (user and host, every key type, options, validity, RSA CA) | `ssh-keygen -s` certificates parsed field by field and verified; `sshd` with `HostCertificate` + `TrustedUserCAKeys` against our client; OpenSSH `ssh` with `@cert-authority` known_hosts + `CertificateFile` against our server (host certificate made by `certs.sign`) | `src/interop_test.zig` |
 | ssh-agent client: list, sign (ed25519; rsa with the rsa-sha2-512 flag), FAILURE for a key it lacks | OpenSSH `ssh-agent` + `ssh-add` live, signatures used for publickey auth against `sshd` | `src/interop_test.zig` |
+| ssh-agent key management: add (ed25519, ecdsa P-256/384/521, rsa, ed25519 and rsa certificates, lifetime + confirm), remove, lock/unlock (wrong passphrase refused), removeAll, unknown extension | OpenSSH `ssh-agent` live; `ssh-add -L` lists what we added; the agent's signatures verify under each blob | `src/interop_test.zig` |
+| `session-bind@openssh.com`, agent forwarding | OpenSSH `ssh-agent` verifies our first-exchange host key and signature (a damaged one refused); `sshd` with forwarding: the remote `ssh-add -L` reaches our agent through `auth-agent@openssh.com` and `agent.relay`; without the request `sshd` sets no `SSH_AUTH_SOCK` | `src/interop_test.zig` |
 | Banners, `source-address` | OpenSSH `ssh` against our server | `src/interop_test.zig` |
 | Channels: session, exec, shell, pty-req, window-change, env, signal/exit-signal, flow control, several channels per connection, `direct-tcpip`, `tcpip-forward` | OpenSSH live, both roles (ControlMaster for the server's multiplexing) | `src/interop_test.zig` |
 | Server API (`serverconn`): channel open accept/reject, channel and global requests, streamed data, `exit-status`, server-opened `forwarded-tcpip` | OpenSSH portable `ssh` in podman: `SetEnv` + `exec`, `-W` (accepted and refused), `-R` | `tools/interop.zig` |

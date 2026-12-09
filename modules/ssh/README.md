@@ -342,8 +342,9 @@ deferred.
 
 ## Not provided
 
-SFTP, compression, SSH certificates, `ssh-agent`, X11/agent forwarding, server-side TCP/IP forwarding
-(the server never opens or listens on sockets), serving a password change (the client answers one), legacy
+SFTP, compression, X11 forwarding, agent forwarding and TCP/IP forwarding on the server side (the
+server never opens or listens on sockets; the client forwards an agent, `agent.relay`), an ssh-agent
+server of our own, serving a password change (the client answers one), legacy
 algorithms (`ssh-rsa`/SHA-1, CBC, HMAC-SHA1), and a server that streams a handler's stdin/stdout (a served
 `"shell"` is batch input to output). Requests for them are answered `SSH_MSG_CHANNEL_FAILURE` /
 `SSH_MSG_CHANNEL_OPEN_FAILURE` / `SSH_MSG_REQUEST_FAILURE`, never mishandled. SPEC.md has the reasons

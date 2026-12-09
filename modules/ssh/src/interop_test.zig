@@ -105,6 +105,8 @@ pub const SshdOptions = struct {
     /// `PasswordAuthentication=yes` (the base options say no; `sshd` keeps
     /// the first value it reads, so an `extra` entry could not turn it on).
     password_auth: bool = false,
+    /// `Transport.keep_session_bind` for our client.
+    session_bind: bool = false,
 };
 
 /// A real `sshd` on a random loopback port and our client connected to it.
@@ -239,6 +241,7 @@ pub const Sshd = struct {
         self.sw = self.stream.writer(io, &self.wbuf);
         self.t = transport.Transport.init(&self.sr.interface, &self.sw.interface);
         self.t.offer_strict_kex = opts.strict;
+        self.t.keep_session_bind = opts.session_bind;
         errdefer self.t.deinit();
         try self.t.clientHandshake(gpa, accept_any_host_key);
         if (opts.authenticate) try userauth.authenticate(&self.t, gpa, user, &client_key);
@@ -2329,11 +2332,22 @@ test "live: our client — sshd with a host certificate and TrustedUserCAKeys, a
     var t = transport.Transport.init(&sr.interface, &sw.interface);
     defer t.deinit();
     t.algorithms.host_keys = &(certs.algorithm_names ++ transport.server_host_key_algorithms);
+    t.keep_session_bind = true;
     t.clientHandshake(gpa, .{ .verifier = checker.hostKeyVerifier(), .host = "127.0.0.1", .port = port }) catch |e| {
         std.debug.print("host cert: {t} ({any})\n", .{ e, checker.last_error });
         return e;
     };
     try std.testing.expectEqualStrings("ecdsa-sha2-nistp384-cert-v01@openssh.com", t.negotiated.?.host_key);
+    // session-bind keeps the certificate as the host key; the signature is
+    // the certified key's over the session id.
+    {
+        const bind = t.sessionBind() orelse return error.TestUnexpectedResult;
+        var cert: certs.Certificate = undefined;
+        try cert.parse(bind.host_key);
+        try std.testing.expectEqualStrings("ecdsa-sha2-nistp384-cert-v01@openssh.com", cert.type_name);
+        const certified = cert.key();
+        try (try ssh_keys.PublicKey.parse(certified.blob)).verify(bind.signature, bind.session_id);
+    }
     try std.testing.expect(trust.host_asked);
     var ks = try userauth.KeySigner.init(gpa, &client_key, ck_cert);
     const signers = [_]userauth.Signer{ks.signer()};
@@ -2491,6 +2505,242 @@ test "live: ssh-agent lists the key ssh-add loaded, signs for publickey auth aga
 
 test "live: ssh-agent signs rsa-sha2-512 on the flag (rsa key, sshd with server-sig-algs)" {
     try agentLogin("rsa");
+}
+
+/// An agent connection over a fresh socket to `sock` (heap: the client
+/// borrows the reader/writer inside).
+const AgentConn = struct {
+    stream: std.Io.net.Stream,
+    rbuf: [4096]u8 = undefined,
+    wbuf: [4096]u8 = undefined,
+    sr: std.Io.net.Stream.Reader = undefined,
+    sw: std.Io.net.Stream.Writer = undefined,
+    client: agent.Client = undefined,
+
+    fn open(gpa: std.mem.Allocator, io: std.Io, sock: []const u8) !*AgentConn {
+        const ua = try std.Io.net.UnixAddress.init(sock);
+        const self = try gpa.create(AgentConn);
+        errdefer gpa.destroy(self);
+        self.* = .{ .stream = try ua.connect(io) };
+        self.sr = self.stream.reader(io, &self.rbuf);
+        self.sw = self.stream.writer(io, &self.wbuf);
+        self.client = agent.Client.init(&self.sr.interface, &self.sw.interface);
+        return self;
+    }
+
+    fn close(self: *AgentConn, gpa: std.mem.Allocator, io: std.Io) void {
+        self.stream.close(io);
+        gpa.destroy(self);
+    }
+};
+
+/// `ssh-add -L` through `SSH_AUTH_SOCK=sock`: the public keys the agent lists.
+fn sshAddList(gpa: std.mem.Allocator, io: std.Io, sock: []const u8) ![]u8 {
+    const cmd = try gpa.print("SSH_AUTH_SOCK='{s}' exec /usr/bin/ssh-add -L", .{sock});
+    defer gpa.free(cmd);
+    const r = std.process.run(gpa, io, .{ .argv = &.{ "/bin/sh", "-c", cmd } }) catch return error.SkipZigTest;
+    gpa.free(r.stderr);
+    return r.stdout;
+}
+
+test "live: agent add (ed25519, ecdsa p256/p384/p521, rsa, ed25519 and rsa certificates) / remove / lock / unlock / removeAll against OpenSSH ssh-agent" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const dir = try makeWorkDir(gpa, io, "agent");
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+        gpa.free(dir);
+    }
+    var ag = try startAgent(gpa, io, dir);
+    defer {
+        ag.child.kill(io);
+        gpa.free(ag.sock);
+    }
+    const conn = try AgentConn.open(gpa, io, ag.sock);
+    defer conn.close(gpa, io);
+    const c = &conn.client;
+
+    var rsa_key: userauth.AuthKey = undefined;
+    try userauth.AuthKey.fromOpenSSH(&rsa_key, @import("hostkey_vectors.zig").rsa_key, null);
+    const keyset = [_]userauth.AuthKey{
+        testHostKey(0x61),
+        .{ .ecdsa_p256 = try std.crypto.sign.ecdsa.EcdsaP256Sha256.KeyPair.generateDeterministic(@splat(0x62)) },
+        .{ .ecdsa_p384 = try std.crypto.sign.ecdsa.EcdsaP384Sha384.KeyPair.generateDeterministic(@splat(0x63)) },
+        .{ .ecdsa_p521 = try @import("p521").EcdsaP521Sha512.KeyPair.generateDeterministic(@splat(0x64)) },
+        rsa_key,
+    };
+    const names = [_][]const u8{ "k-ed25519", "k-p256", "k-p384", "k-p521", "k-rsa" };
+    for (&keyset, names) |*k, nm| try c.add(gpa, k, .{ .comment = nm });
+
+    // Certificates of the ed25519 and the rsa key under an ed25519 CA.
+    const ca = testHostKey(0x65);
+    var cert_blobs: [2][]u8 = undefined;
+    for ([_]usize{ 0, 4 }, 0..) |ki, j| {
+        const pb = try keyset[ki].publicBlob(gpa);
+        defer gpa.free(pb);
+        cert_blobs[j] = try certs.sign(gpa, try ssh_keys.PublicKey.parse(pb), .{ .nonce = "n", .cert_type = .user, .key_id = "agent-test" }, &ca, null);
+    }
+    defer for (cert_blobs) |b| gpa.free(b);
+    try c.add(gpa, &keyset[0], .{ .certificate = cert_blobs[0], .comment = "k-ed25519-cert" });
+    try c.add(gpa, &keyset[4], .{ .certificate = cert_blobs[1], .comment = "k-rsa-cert" });
+    // A key with a lifetime and confirmation: accepted (never used to sign
+    // here, confirmation would ask a user).
+    const timed = testHostKey(0x66);
+    try c.add(gpa, &timed, .{ .comment = "k-timed", .lifetime_secs = 600, .confirm = true });
+
+    {
+        var ids = try c.list(gpa);
+        defer ids.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 8), ids.items.len);
+        // Every plain key is listed under its own blob and comment, and the
+        // agent's signature with it verifies under that blob.
+        for (&keyset, names) |*k, nm| {
+            const pb = try k.publicBlob(gpa);
+            defer gpa.free(pb);
+            var found = false;
+            for (ids.items) |it| if (std.mem.eql(u8, it.blob, pb)) {
+                try std.testing.expectEqualStrings(nm, it.comment);
+                found = true;
+            };
+            try std.testing.expect(found);
+            const alg: []const u8 = if (k.* == .rsa) "rsa-sha2-512" else k.algorithmName();
+            const sig = try c.sign(gpa, pb, "agent data", agent.flagsFor(alg));
+            defer gpa.free(sig);
+            const pk = try ssh_keys.PublicKey.parse(pb);
+            try pk.verify(sig, "agent data");
+        }
+        for (cert_blobs) |cb| {
+            var found = false;
+            for (ids.items) |it| found = found or std.mem.eql(u8, it.blob, cb);
+            try std.testing.expect(found);
+        }
+        // ssh-add, OpenSSH's own client, sees them too.
+        const listing = try sshAddList(gpa, io, ag.sock);
+        defer gpa.free(listing);
+        try std.testing.expect(std.mem.indexOf(u8, listing, "k-p521") != null);
+        try std.testing.expect(std.mem.indexOf(u8, listing, "ssh-ed25519-cert-v01@openssh.com") != null);
+        try std.testing.expect(std.mem.indexOf(u8, listing, "ssh-rsa-cert-v01@openssh.com") != null);
+    }
+
+    // Remove one; removing it again fails.
+    const p256_blob = try keyset[1].publicBlob(gpa);
+    defer gpa.free(p256_blob);
+    try c.remove(gpa, p256_blob);
+    try std.testing.expectError(error.AgentFailure, c.remove(gpa, p256_blob));
+    {
+        var ids = try c.list(gpa);
+        defer ids.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 7), ids.items.len);
+    }
+
+    // Locked: nothing is listed, nothing signs; a wrong passphrase does not unlock.
+    try c.lock(gpa, "s3cret");
+    {
+        var ids = try c.list(gpa);
+        defer ids.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), ids.items.len);
+    }
+    const ed_blob = try keyset[0].publicBlob(gpa);
+    defer gpa.free(ed_blob);
+    try std.testing.expectError(error.AgentFailure, c.sign(gpa, ed_blob, "x", 0));
+    try std.testing.expectError(error.AgentFailure, c.unlock(gpa, "wrong"));
+    try c.unlock(gpa, "s3cret");
+    {
+        const sig = try c.sign(gpa, ed_blob, "x", 0);
+        gpa.free(sig);
+    }
+
+    // An extension the agent does not know is AgentFailure; the connection stays usable.
+    try std.testing.expectError(error.AgentFailure, c.extension(gpa, "no-such-extension@zig-libs", ""));
+    try c.removeAll(gpa);
+    {
+        var ids = try c.list(gpa);
+        defer ids.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), ids.items.len);
+    }
+}
+
+test "live: session-bind accepted by OpenSSH ssh-agent; agent forwarding through sshd serves the remote ssh-add from our agent" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var fx = try Sshd.start(gpa, io, .{ .session_bind = true });
+    defer fx.deinit();
+    var ag = try startAgent(gpa, io, fx.dir_path);
+    defer {
+        ag.child.kill(io);
+        gpa.free(ag.sock);
+    }
+    const bind = fx.t.sessionBind() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(u8, fx.t.session_id.?.slice(), bind.session_id);
+
+    // ssh-agent verifies the host key's signature over the session id: a
+    // bind with a damaged signature is refused, the real one accepted.
+    {
+        const conn = try AgentConn.open(gpa, io, ag.sock);
+        defer conn.close(gpa, io);
+        const bad = try gpa.dupe(u8, bind.signature);
+        defer gpa.free(bad);
+        bad[bad.len - 1] ^= 1;
+        try std.testing.expectError(error.AgentFailure, conn.client.sessionBind(gpa, .{ .host_key = bind.host_key, .session_id = bind.session_id, .signature = bad }, false));
+    }
+    const own = try AgentConn.open(gpa, io, ag.sock);
+    defer own.close(gpa, io);
+    try own.client.sessionBind(gpa, bind, false);
+    const marker = testHostKey(0x67);
+    try own.client.add(gpa, &marker, .{ .comment = "forwarded-marker" });
+
+    var conn = try connection.Connection.init(&fx.t, gpa);
+    defer conn.deinit();
+    const s = try conn.openSession(.{});
+    defer s.deinit();
+    try s.requestAgentForwarding();
+    // `sh -c`: the remote user's login shell may not be a POSIX one.
+    try s.exec("/bin/sh -c '/usr/bin/ssh-add -L; echo rc=$?'");
+    // The remote ssh-add connects to sshd's forwarded socket: one agent
+    // channel, served from a fresh connection to our agent bound with
+    // is_forwarding = true. Pump the session until it arrives (or the
+    // command ends without one, which fails below).
+    var served: usize = 0;
+    while (!s.ch.got_close) {
+        if (conn.takeAgent()) |ch| {
+            defer ch.deinit();
+            const up = try AgentConn.open(gpa, io, ag.sock);
+            defer up.close(gpa, io);
+            try up.client.sessionBind(gpa, bind, true);
+            agent.relay(gpa, ch, &up.client) catch |e| {
+                fx.dumpLog();
+                return e;
+            };
+            served += 1;
+            continue;
+        }
+        _ = try s.pumpOnce();
+    }
+    try s.drain();
+    if (served != 1 or std.mem.indexOf(u8, s.stdout.items, "forwarded-marker") == null) {
+        std.debug.print("served={d} stdout={s} stderr={s}\n", .{ served, s.stdout.items, s.stderr.items });
+        fx.dumpLog();
+    }
+    try std.testing.expectEqual(@as(usize, 1), served);
+    try std.testing.expect(std.mem.indexOf(u8, s.stdout.items, "forwarded-marker") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s.stdout.items, "rc=0") != null);
+}
+
+test "live: without requestAgentForwarding an auth-agent channel never reaches us (sshd sets no socket)" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var fx = try Sshd.start(gpa, io, .{});
+    defer fx.deinit();
+    try std.testing.expect(fx.t.sessionBind() == null); // not kept unless asked
+    var res = try connection.exec(&fx.t, gpa, "/bin/sh -c 'test -n \"$SSH_AUTH_SOCK\"; echo rc=$?'", .{});
+    defer res.deinit(gpa);
+    try std.testing.expectEqualStrings("rc=1\n", res.stdout);
 }
 
 // ── buffered channel sends: the flushes that keep a burst moving ───────────

@@ -1482,6 +1482,44 @@ pub const HostKeyPolicy = struct {
     /// failures (a dead socket, a KEX failure), so a caller must not read it
     /// unless the handshake failed.
     failure: ?*HostKeyFailure = null,
+    /// Internal: set by `Transport` on the first exchange when
+    /// `keep_session_bind` is on; a caller leaves it `null`.
+    record: ?*HostKeyRecord = null,
+};
+
+/// What the client's host-key gate keeps of an accepted first exchange for
+/// `session-bind@openssh.com` (`Transport.keep_session_bind`): copies of the
+/// host-key blob `K_S` and of the server's signature over `H`.
+pub const HostKeyRecord = struct {
+    gpa: std.mem.Allocator,
+    host_key: ?[]u8 = null,
+    signature: ?[]u8 = null,
+
+    fn keep(self: *HostKeyRecord, k_s: []const u8, sig: []const u8) std.mem.Allocator.Error!void {
+        const hk = try self.gpa.dupe(u8, k_s);
+        errdefer self.gpa.free(hk);
+        const sg = try self.gpa.dupe(u8, sig);
+        self.free();
+        self.host_key = hk;
+        self.signature = sg;
+    }
+
+    fn free(self: *HostKeyRecord) void {
+        if (self.host_key) |b| self.gpa.free(b);
+        if (self.signature) |b| self.gpa.free(b);
+        self.host_key = null;
+        self.signature = null;
+    }
+};
+
+/// The three values OpenSSH's `session-bind@openssh.com` agent extension
+/// carries (`PROTOCOL.agent` § 1): the server's host-key blob, the session
+/// identifier, and the server's signature over it from the first exchange.
+/// Borrowed from the `Transport` (`Transport.sessionBind`).
+pub const SessionBind = struct {
+    host_key: []const u8,
+    session_id: []const u8,
+    signature: []const u8,
 };
 
 /// Largest `K`-as-hashed encoding: mpint of a 4096-bit (512-byte) DH shared
@@ -1762,7 +1800,9 @@ fn gateHostKey(
     // the certificate itself is good (CA, validity, principal) was the
     // verifier's question above (`certs.CertChecker`).
     if (certs.algorithmFor(negotiated_host_key_algorithm)) |ca| {
-        return verifyCertHostSignature(policy, ca, key_type, k_s, sig, h);
+        try verifyCertHostSignature(policy, ca, key_type, k_s, sig, h);
+        if (policy.record) |r| try r.keep(k_s, sig);
+        return;
     }
     checkHostKeyAlgorithmAgreement(negotiated_host_key_algorithm, key_type, sig) catch |e| {
         if (policy.failure) |out| switch (e) {
@@ -1780,6 +1820,7 @@ fn gateHostKey(
         };
         return e;
     };
+    if (policy.record) |r| try r.keep(k_s, sig);
 }
 
 /// `gateHostKey` for a negotiated certificate algorithm `ca`: `K_S` must be
@@ -3397,6 +3438,17 @@ pub const Transport = struct {
     /// Client: SHA-256 of the server's host-key blob from the first exchange;
     /// a re-exchange presenting another key is refused.
     host_key_digest: ?[32]u8 = null,
+    /// Client, set before the handshake: keep the first exchange's host-key
+    /// blob and the server's signature over `H` (heap copies, `deinit` frees
+    /// them) so `sessionBind` can hand them to an agent
+    /// (`agent.Client.sessionBind`, OpenSSH's `session-bind@openssh.com`).
+    /// Off by default: a transport that never re-keys then needs no `deinit`.
+    /// On, `deinit` is required after any `clientHandshake`, whether it
+    /// succeeded or failed (the copies are made once the host key verified).
+    keep_session_bind: bool = false,
+    /// The first exchange's `K_S` and signature when `keep_session_bind`.
+    initial_host_key: ?[]u8 = null,
+    initial_signature: ?[]u8 = null,
     /// Server: the host keys a re-exchange signs with (the caller's
     /// `ServerConfig.host_keys`, which must outlive the transport).
     server_host_keys: []const srv.HostKey = &.{},
@@ -3434,11 +3486,26 @@ pub const Transport = struct {
         t.read_cipher = .plaintext;
         t.write_cipher = .plaintext;
         const gpa = t.gpa orelse return;
+        if (t.initial_host_key) |b| gpa.free(b);
+        if (t.initial_signature) |b| gpa.free(b);
+        t.initial_host_key = null;
+        t.initial_signature = null;
         for (t.pending.items[t.pending_head..]) |p| gpa.free(p.payload);
         t.pending.deinit(gpa);
         t.pending = .empty;
         t.pending_head = 0;
         t.pending_bytes = 0;
+    }
+
+    /// The `session-bind@openssh.com` values of this connection: the first
+    /// exchange's host-key blob and signature, and the session id. `null`
+    /// unless `keep_session_bind` was set before a completed client handshake.
+    /// Borrowed; valid until `deinit`.
+    pub fn sessionBind(t: *const Transport) ?SessionBind {
+        const hk = t.initial_host_key orelse return null;
+        const sig = t.initial_signature orelse return null;
+        const sid = if (t.session_id) |*id| id.slice() else return null;
+        return .{ .host_key = hk, .session_id = sid, .signature = sig };
     }
 
     /// Full client handshake, in order: version exchange → KEXINIT exchange →
@@ -3921,9 +3988,12 @@ fn clientKexRoundBody(
         }
     }
 
-    const policy: HostKeyPolicy = initial_policy orelse .{
+    var policy: HostKeyPolicy = initial_policy orelse .{
         .verifier = .{ .ctx = t, .verifyFn = sameHostKey },
     };
+    var record: HostKeyRecord = .{ .gpa = gpa };
+    defer record.free();
+    policy.record = if (round == .initial and t.keep_session_bind) &record else null;
     var v_c_copy = t.v_c;
     var v_s_copy = t.v_s;
     const v_c = v_c_copy.slice();
@@ -3943,6 +4013,14 @@ fn clientKexRoundBody(
 
     if (t.session_id == null) t.session_id = SessionId.from(kex_result.hash());
     if (round == .initial) t.host_key_digest = kex_result.host_key_digest;
+    if (policy.record) |r| {
+        if (t.initial_host_key) |b| gpa.free(b);
+        if (t.initial_signature) |b| gpa.free(b);
+        t.initial_host_key = r.host_key;
+        t.initial_signature = r.signature;
+        r.host_key = null;
+        r.signature = null;
+    }
 
     // NEWKEYS: ours under the old write keys, then switch writing; theirs
     // under the old read keys, then switch reading.

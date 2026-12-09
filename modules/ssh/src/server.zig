@@ -2666,6 +2666,11 @@ const SelfTestClient = struct {
     err: ?anyerror = null,
     session_id: ?transport.SessionId = null,
     negotiated: ?transport.NegotiatedAlgorithms = null,
+    /// `Transport.keep_session_bind`; the kept values are copied out here
+    /// (testing allocator, freed by the test).
+    keep_bind: bool = false,
+    bind_host_key: ?[]u8 = null,
+    bind_signature: ?[]u8 = null,
 
     fn run(self: *SelfTestClient) void {
         self.runInner() catch |e| {
@@ -2696,9 +2701,15 @@ const SelfTestClient = struct {
         var sr = stream.reader(io, &rbuf);
         var sw = stream.writer(io, &wbuf);
         var t = transport.Transport.init(&sr.interface, &sw.interface);
+        defer t.deinit();
         t.algorithms = self.algs;
+        t.keep_session_bind = self.keep_bind;
         try t.clientHandshake(gpa, accept_any_host_key);
         self.negotiated = t.negotiated;
+        if (t.sessionBind()) |b| {
+            self.bind_host_key = try gpa.dupe(u8, b.host_key);
+            self.bind_signature = try gpa.dupe(u8, b.signature);
+        }
 
         var pbuf: [8192]u8 = undefined;
         try t.requestService("ssh-userauth", &pbuf);
@@ -2721,6 +2732,56 @@ const SelfTestClient = struct {
         self.session_id = t.session_id;
     }
 };
+
+test "Transport.keep_session_bind: the client keeps the server's host-key blob and its signature over the session id (ed25519, P-256); off, nothing" {
+    const gpa = std.testing.allocator;
+    const keys_mod = @import("keys.zig");
+    const hks = [_]HostKey{
+        .{ .ed25519 = try Ed25519.KeyPair.generateDeterministic(@splat(0x71)) },
+        .{ .ecdsa_p256 = try EcdsaP256.KeyPair.generateDeterministic(@splat(0x72)) },
+    };
+    for (&hks) |*hk| for ([_]bool{ true, false }) |keep| {
+        var threaded = std.Io.Threaded.init(gpa, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+        var port: u16 = 0;
+        var listener = try listenLoopback(io, &port);
+        defer listener.deinit(io);
+        var client = SelfTestClient{ .port = port, .keep_bind = keep };
+        const th = try std.Thread.spawn(.{}, SelfTestClient.run, .{&client});
+        var joined = false;
+        defer if (!joined) th.join();
+        defer if (client.bind_host_key) |b| gpa.free(b);
+        defer if (client.bind_signature) |b| gpa.free(b);
+        var stream = try acceptBounded(io, &listener, accept_timeout_ms);
+        defer stream.close(io);
+        var rbuf: [32 * 1024]u8 = undefined;
+        var wbuf: [32 * 1024]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var sw = stream.writer(io, &wbuf);
+        var t = try accept(&sr.interface, &sw.interface, gpa, .{ .host_keys = hk[0..1] });
+        var pbuf: [8192]u8 = undefined;
+        _ = try t.recvPacket(&pbuf);
+        var mb: [64]u8 = undefined;
+        var mw: std.Io.Writer = .fixed(&mb);
+        try mw.writeByte(@backingInt(messages.MessageType.SSH_MSG_GLOBAL_REQUEST));
+        try messages.writeString(&mw, "probe-s2c");
+        try mw.writeByte(0);
+        try t.sendPacket(mw.buffered());
+        th.join();
+        joined = true;
+        if (client.err) |e| return e;
+        if (!keep) {
+            try std.testing.expect(client.bind_host_key == null and client.bind_signature == null);
+            continue;
+        }
+        const blob = try hk.publicBlob(gpa);
+        defer gpa.free(blob);
+        try std.testing.expectEqualSlices(u8, blob, client.bind_host_key.?);
+        const pk = try keys_mod.PublicKey.parse(blob);
+        try pk.verify(client.bind_signature.?, t.session_id.?.slice());
+    };
+}
 
 fn selfConsistency(host_key: *const HostKey) !void {
     _ = try selfConsistencyWith(host_key, .{}, .{});

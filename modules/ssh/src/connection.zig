@@ -295,6 +295,9 @@ pub const Session = struct {
     /// also unregisters it and frees the `Session` itself (it was allocated
     /// by the `Connection`); close it first if the peer is still talking.
     pub fn deinit(self: *Session) void {
+        // A channel may carry secrets (a forwarded agent's requests).
+        std.crypto.secureZero(u8, self.stdout.allocatedSlice());
+        std.crypto.secureZero(u8, self.stderr.allocatedSlice());
         self.stdout.deinit(self.gpa);
         self.stderr.deinit(self.gpa);
         if (self.conn) |c| {
@@ -425,6 +428,33 @@ pub const Session = struct {
                 else => continue,
             }
         }
+    }
+
+    /// OpenSSH `auth-agent-req@openssh.com` (`PROTOCOL` § 1.1, Go
+    /// `agent.RequestAgentForwarding`): ask the server to offer the remote
+    /// side an agent socket whose connections come back to us as
+    /// `auth-agent@openssh.com` channels; take each with
+    /// `Connection.acceptAgent` and serve it with `agent.relay` (or an agent
+    /// of your own). Before the request the `Connection` accepts such
+    /// channels; a refused request stops that again. Only on a `Connection`:
+    /// a standalone `Session` has nowhere to put the channels and returns
+    /// `error.ChannelRequestFailed` without sending anything.
+    // secret-api-ok: channel layer; it reaches the Transport only through sendPacket/recvPacket, which run under record_burn (writePacket/readPacket), and holds no key material itself.
+    ///
+    /// Acceptance stays on for the rest of the connection once a request
+    /// succeeded (as in OpenSSH: the server may open agent channels for any
+    /// later connection to its socket). A refused request turns it off again
+    /// unless an earlier one had succeeded, and closes the agent channels
+    /// that arrived while waiting for the answer.
+    pub fn requestAgentForwarding(self: *Session) ChannelError!void {
+        const c = self.conn orelse return error.ChannelRequestFailed;
+        const was = c.agent_forwarding;
+        c.agent_forwarding = true;
+        self.requestRaw("auth-agent-req@openssh.com", true, &.{}) catch |e| {
+            c.agent_forwarding = was;
+            if (!was) while (c.takeAgent()) |ch| ch.deinit();
+            return e;
+        };
     }
 
     /// Send channel data (stdin), honouring the peer's window and maximum
@@ -719,6 +749,12 @@ pub const Connection = struct {
     /// (`forwarded-streamlocal@openssh.com` is accepted only while this is
     /// non-zero).
     streamlocal_forwards: u32 = 0,
+    /// Agent forwarding was requested (`Session.requestAgentForwarding`):
+    /// `auth-agent@openssh.com` opens are accepted only while this is set.
+    agent_forwarding: bool = false,
+    /// `auth-agent@openssh.com` channels waiting for `acceptAgent` (at most
+    /// `max_unaccepted_forwards`).
+    agent_channels: std.ArrayList(*Session) = .empty,
     /// Replies to our global requests (§4), in order.
     global_reply: ?GlobalReply = null,
     /// Local ids of channels freed by `Session.deinit` before the peer's
@@ -742,6 +778,7 @@ pub const Connection = struct {
         self.zombies.deinit(self.gpa);
         self.forwarded.deinit(self.gpa);
         self.forwarded_origin.deinit(self.gpa);
+        self.agent_channels.deinit(self.gpa);
         self.gpa.free(self.scratch);
         self.* = undefined;
     }
@@ -782,6 +819,10 @@ pub const Connection = struct {
         for (self.forwarded.items, 0..) |x, i| if (x == s) {
             _ = self.forwarded.orderedRemove(i);
             _ = self.forwarded_origin.orderedRemove(i);
+            break;
+        };
+        for (self.agent_channels.items, 0..) |x, i| if (x == s) {
+            _ = self.agent_channels.orderedRemove(i);
             break;
         };
     }
@@ -897,6 +938,24 @@ pub const Connection = struct {
         return .{ .session = s, .origin = o };
     }
 
+    /// The next `auth-agent@openssh.com` channel the server opened after
+    /// `Session.requestAgentForwarding` (pumping until one arrives): one
+    /// connection of a remote process to the forwarded agent socket. Serve
+    /// it (`agent.relay`) and `deinit` it when done.
+    // secret-api-ok: channel layer; it reaches the Transport only through sendPacket/recvPacket, which run under record_burn (writePacket/readPacket), and holds no key material itself.
+    pub fn acceptAgent(self: *Connection) ChannelError!*Session {
+        while (self.agent_channels.items.len == 0) _ = try self.pumpFor(null);
+        return self.agent_channels.orderedRemove(0);
+    }
+
+    /// `acceptAgent` without waiting: a queued `auth-agent@openssh.com`
+    /// channel, or `null`. For a caller that pumps its own channels (an
+    /// interactive session) and serves agent channels as they arrive.
+    pub fn takeAgent(self: *Connection) ?*Session {
+        if (self.agent_channels.items.len == 0) return null;
+        return self.agent_channels.orderedRemove(0);
+    }
+
     /// Read and apply one message; the event is reported only if it
     /// concerns `target` (`.other` otherwise).
     fn pumpFor(self: *Connection, target: ?*Session) ChannelError!Session.Event {
@@ -977,10 +1036,26 @@ pub const Connection = struct {
         const max_packet = try c.uint32();
         const tcpip = std.mem.eql(u8, kind, "forwarded-tcpip") and self.remote_forwards > 0;
         const unix = std.mem.eql(u8, kind, "forwarded-streamlocal@openssh.com") and self.streamlocal_forwards > 0;
-        if (!tcpip and !unix) {
+        const agent = std.mem.eql(u8, kind, "auth-agent@openssh.com") and self.agent_forwarding;
+        if (!tcpip and !unix and !agent) {
             return sendOpenFailure(self.t, sender, .administratively_prohibited, "not accepted by this client");
         }
         if (max_packet == 0) return sendOpenFailure(self.t, sender, .connect_failed, "zero maximum packet size");
+        if (agent) {
+            // `PROTOCOL` § 1.1: no type-specific data.
+            if (self.agent_channels.items.len >= max_unaccepted_forwards) {
+                return sendOpenFailure(self.t, sender, .resource_shortage, "too many unaccepted agent channels");
+            }
+            try self.agent_channels.ensureUnusedCapacity(self.gpa, 1);
+            const s = try self.newChannel(.{ .window_size = self.window_size, .max_packet_size = self.max_packet_size });
+            errdefer s.deinit();
+            s.ch.remote_id = sender;
+            s.ch.remote_window = window;
+            s.ch.remote_max_packet = max_packet;
+            s.ch.open = true;
+            self.agent_channels.appendAssumeCapacity(s);
+            return self.confirmPeerOpen(s, sender);
+        }
         var origin: ForwardedOrigin = .{ .connected_port = 0, .originator_port = 0 };
         if (tcpip) {
             _ = try c.string(); // address that was connected
@@ -1011,7 +1086,11 @@ pub const Connection = struct {
         s.ch.open = true;
         self.forwarded.appendAssumeCapacity(s);
         self.forwarded_origin.appendAssumeCapacity(origin);
+        return self.confirmPeerOpen(s, sender);
+    }
 
+    /// §5.1 SSH_MSG_CHANNEL_OPEN_CONFIRMATION for a channel the peer opened.
+    fn confirmPeerOpen(self: *Connection, s: *Session, sender: u32) ChannelError!void {
         var buf: [32]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         try writeChannelHeader(&w, .SSH_MSG_CHANNEL_OPEN_CONFIRMATION, sender);
@@ -3505,6 +3584,21 @@ test "Session: requests and data on a channel that is closed in any way are Chan
     }
 }
 
+test "Session.deinit: the output buffers are zeroed before they are freed (a forwarded agent's requests)" {
+    const t = std.testing;
+    try testkit.wipespy.optimizedOnly(); // free poisons a block first in debug/safe
+    const secret = "agent-request-secret-0123456789";
+    var spy: testkit.WipeSpy = .{ .child = t.allocator, .needle = secret };
+    var c: Canned = .{};
+    var s = try c.open(1024, &.{});
+    s.gpa = spy.allocator();
+    try s.stdout.appendSlice(s.gpa, secret);
+    try s.stderr.appendSlice(s.gpa, secret);
+    s.deinit();
+    try t.expectEqual(@as(usize, 0), spy.dirty_frees);
+    try t.expect(spy.zero_frees >= 2);
+}
+
 test "Session.writeData: never more than the peer's window in flight; a close while waiting is ChannelClosed" {
     const t = std.testing;
     const gpa = t.allocator;
@@ -3821,6 +3915,237 @@ test "Connection: which peer-opened channels are accepted, and at most max_unacc
         for (pk) |_| _ = try conn.pumpFor(null);
         try t.expectEqual(@as(usize, max_unaccepted_forwards), conn.forwarded.items.len);
         try t.expectEqual(@as(usize, 1), try countPackets(cc.sink.buffered(), failure, null, t.allocator));
+    }
+}
+
+fn agentOpenMsg(buf: []u8, sender: u8, max_packet: u8) ![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    try w.writeByte(@backingInt(messages.MessageType.SSH_MSG_CHANNEL_OPEN));
+    try messages.writeString(&w, "auth-agent@openssh.com");
+    try w.writeAll(&[_]u8{ 0, 0, 0, sender, 0, 0, 4, 0, 0, 0, 0, max_packet });
+    return w.buffered();
+}
+
+test "Connection: auth-agent channels are accepted only after agent forwarding was requested, at most max_unaccepted_forwards" {
+    const t = std.testing;
+    const failure = @backingInt(messages.MessageType.SSH_MSG_CHANNEL_OPEN_FAILURE);
+    const confirm = @backingInt(messages.MessageType.SSH_MSG_CHANNEL_OPEN_CONFIRMATION);
+    var b: [2][64]u8 = undefined;
+    {
+        // Not requested: refused, nothing queued.
+        var cc: CannedConn = .{};
+        var conn = try cc.init(&.{try agentOpenMsg(&b[0], 1, 64)});
+        defer conn.deinit();
+        _ = try conn.pumpFor(null);
+        try t.expect(conn.takeAgent() == null);
+        try t.expectEqual(@as(usize, 1), try countPackets(cc.sink.buffered(), failure, null, t.allocator));
+    }
+    {
+        // Requested: queued and confirmed; a zero maximum packet size is refused.
+        var cc: CannedConn = .{};
+        var conn = try cc.init(&.{ try agentOpenMsg(&b[0], 1, 0), try agentOpenMsg(&b[1], 2, 64) });
+        defer conn.deinit();
+        conn.agent_forwarding = true;
+        _ = try conn.pumpFor(null);
+        _ = try conn.pumpFor(null);
+        try t.expectEqual(@as(usize, 1), try countPackets(cc.sink.buffered(), failure, null, t.allocator));
+        try t.expectEqual(@as(usize, 1), try countPackets(cc.sink.buffered(), confirm, null, t.allocator));
+        const ch = conn.takeAgent() orelse return error.TestUnexpectedResult;
+        try t.expect(conn.takeAgent() == null);
+        try t.expectEqual(@as(u32, 2), ch.ch.remote_id);
+        try t.expectEqual(@as(u32, 64), ch.ch.remote_max_packet);
+        ch.deinit();
+    }
+    {
+        // A queued channel dropped before it was taken leaves the queue.
+        var cc: CannedConn = .{};
+        var conn = try cc.init(&.{try agentOpenMsg(&b[0], 1, 64)});
+        defer conn.deinit();
+        conn.agent_forwarding = true;
+        _ = try conn.pumpFor(null);
+        try t.expectEqual(@as(usize, 1), conn.agent_channels.items.len);
+        conn.agent_channels.items[0].deinit();
+        try t.expectEqual(@as(usize, 0), conn.agent_channels.items.len);
+    }
+    {
+        var pk: [max_unaccepted_forwards + 1][]const u8 = undefined;
+        var bufs: [max_unaccepted_forwards + 1][64]u8 = undefined;
+        for (&pk, &bufs, 0..) |*p, *bb, i| p.* = try agentOpenMsg(bb, @intCast(i), 64);
+        var cc: CannedConn = .{};
+        var conn = try cc.init(&pk);
+        defer conn.deinit();
+        conn.agent_forwarding = true;
+        for (pk) |_| _ = try conn.pumpFor(null);
+        try t.expectEqual(@as(usize, max_unaccepted_forwards), conn.agent_channels.items.len);
+        try t.expectEqual(@as(usize, 1), try countPackets(cc.sink.buffered(), failure, null, t.allocator));
+    }
+}
+
+test "Session.requestAgentForwarding: SUCCESS turns acceptance on, FAILURE leaves it off; a standalone Session sends nothing" {
+    const t = std.testing;
+    const ok = [_]u8{ @backingInt(messages.MessageType.SSH_MSG_CHANNEL_SUCCESS), 0, 0, 0, 0 };
+    const no = [_]u8{ @backingInt(messages.MessageType.SSH_MSG_CHANNEL_FAILURE), 0, 0, 0, 0 };
+    {
+        var cc: CannedConn = .{};
+        var conn = try cc.init(&.{ &no, &ok });
+        defer conn.deinit();
+        const s = try conn.newChannel(.{});
+        defer s.deinit();
+        s.ch.open = true;
+        s.ch.remote_id = 7;
+        try t.expectError(error.ChannelRequestFailed, s.requestAgentForwarding());
+        try t.expect(!conn.agent_forwarding);
+        try s.requestAgentForwarding();
+        try t.expect(conn.agent_forwarding);
+        // The request: CHANNEL_REQUEST to 7, "auth-agent-req@openssh.com", want_reply.
+        var r: std.Io.Reader = .fixed(cc.sink.buffered());
+        var c: transport.CipherState = .plaintext;
+        var buf: [256]u8 = undefined;
+        const p = try transport.readPacket(&r, &c, &buf);
+        var want: [64]u8 = undefined;
+        var ww: std.Io.Writer = .fixed(&want);
+        try ww.writeByte(@backingInt(messages.MessageType.SSH_MSG_CHANNEL_REQUEST));
+        try ww.writeAll(&.{ 0, 0, 0, 7 });
+        try messages.writeString(&ww, "auth-agent-req@openssh.com");
+        try ww.writeByte(1);
+        try t.expectEqualSlices(u8, ww.buffered(), p.payload);
+    }
+    {
+        var cc: CannedConn = .{};
+        var conn = try cc.init(&.{});
+        defer conn.deinit();
+        var s: Session = .{
+            .t = &cc.t,
+            .gpa = t.allocator,
+            .scratch = conn.scratch,
+            .max_output = 1024,
+            .ch = .{ .local_id = 0, .local_window = 1024, .local_window_initial = 1024, .local_max_packet = 1024, .open = true },
+        };
+        try t.expectError(error.ChannelRequestFailed, s.requestAgentForwarding());
+        try t.expectEqual(@as(usize, 0), cc.sink.buffered().len);
+    }
+}
+
+fn dataMsg(buf: []u8, recipient: u8, data: []const u8) ![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    try w.writeByte(@backingInt(messages.MessageType.SSH_MSG_CHANNEL_DATA));
+    try w.writeAll(&.{ 0, 0, 0, recipient });
+    try messages.writeString(&w, data);
+    return w.buffered();
+}
+
+test "agent.relay: whole frames go upstream one at a time (split and coalesced), replies come back framed; EOF ends it" {
+    const t = std.testing;
+    const agent = @import("agent.zig");
+    var b: [6][64]u8 = undefined;
+    const eof = [_]u8{ @backingInt(messages.MessageType.SSH_MSG_CHANNEL_EOF), 0, 0, 0, 0 };
+    const close_msg = [_]u8{ @backingInt(messages.MessageType.SSH_MSG_CHANNEL_CLOSE), 0, 0, 0, 0 };
+    var cc: CannedConn = .{};
+    var conn = try cc.init(&.{
+        // Two frames in one packet, then one split over two.
+        try dataMsg(&b[0], 0, &.{ 0, 0, 0, 1, 11, 0, 0, 0, 2, 19, 0xaa }),
+        try dataMsg(&b[1], 0, &.{ 0, 0, 0, 3, 13 }),
+        try dataMsg(&b[2], 0, &.{ 1, 2 }),
+        &eof,
+        &close_msg,
+    });
+    defer conn.deinit();
+    const ch = try conn.newChannel(.{});
+    defer ch.deinit();
+    ch.ch.open = true;
+    ch.ch.remote_id = 5;
+    ch.ch.remote_window = 1 << 20;
+    ch.ch.remote_max_packet = 1 << 15;
+    // The upstream agent answers each of the three requests.
+    var ur: std.Io.Reader = .fixed(&.{ 0, 0, 0, 1, 12, 0, 0, 0, 1, 6, 0, 0, 0, 2, 14, 9 });
+    var usent: [64]u8 = undefined;
+    var uw: std.Io.Writer = .fixed(&usent);
+    var up = agent.Client.init(&ur, &uw);
+    try agent.relay(t.allocator, ch, &up);
+    try t.expectEqualSlices(u8, &.{ 0, 0, 0, 1, 11, 0, 0, 0, 2, 19, 0xaa, 0, 0, 0, 3, 13, 1, 2 }, uw.buffered());
+    // The replies went back as channel data to the peer's id, in order;
+    // the consumed request bytes are gone from the channel buffer.
+    try t.expectEqual(@as(usize, 0), ch.stdout.items.len);
+    var r: std.Io.Reader = .fixed(cc.sink.buffered());
+    var c: transport.CipherState = .plaintext;
+    var pbuf: [256]u8 = undefined;
+    var got: [64]u8 = undefined;
+    var gw: std.Io.Writer = .fixed(&got);
+    while (true) {
+        const p = transport.readPacket(&r, &c, &pbuf) catch break;
+        if (p.payload[0] != @backingInt(messages.MessageType.SSH_MSG_CHANNEL_DATA)) continue;
+        try t.expectEqual(@as(u32, 5), std.mem.readInt(u32, p.payload[1..5], .big));
+        var cur = messages.Cursor{ .b = p.payload[5..] };
+        try gw.writeAll(try cur.string());
+    }
+    try t.expectEqualSlices(u8, &.{ 0, 0, 0, 1, 12, 0, 0, 0, 1, 6, 0, 0, 0, 2, 14, 9 }, gw.buffered());
+    try t.expect(ch.ch.sent_close);
+}
+
+test "agent.relay: a request still buffered when the peer's CLOSE arrives is dropped, nothing goes upstream" {
+    const t = std.testing;
+    const agent = @import("agent.zig");
+    const close_msg = [_]u8{ @backingInt(messages.MessageType.SSH_MSG_CHANNEL_CLOSE), 0, 0, 0, 0 };
+    var cc: CannedConn = .{};
+    var conn = try cc.init(&.{&close_msg});
+    defer conn.deinit();
+    const ch = try conn.newChannel(.{});
+    defer ch.deinit();
+    ch.ch.open = true;
+    ch.ch.remote_id = 5;
+    ch.ch.remote_window = 1 << 20;
+    ch.ch.remote_max_packet = 1 << 15;
+    _ = try ch.pumpOnce(); // CLOSE first
+    try ch.stdout.appendSlice(t.allocator, &.{ 0, 0, 0, 2, 17, 0x77 });
+    var ur: std.Io.Reader = .fixed("");
+    var usent: [16]u8 = undefined;
+    var uw: std.Io.Writer = .fixed(&usent);
+    var up = agent.Client.init(&ur, &uw);
+    try agent.relay(t.allocator, ch, &up);
+    try t.expectEqual(@as(usize, 0), uw.buffered().len);
+    try t.expect(std.mem.allEqual(u8, ch.stdout.allocatedSlice(), 0));
+    try t.expect(ch.ch.sent_close);
+}
+
+test "Session.requestAgentForwarding refused: agent channels that arrived meanwhile are closed, not handed out" {
+    const t = std.testing;
+    var ob: [64]u8 = undefined;
+    const no = [_]u8{ @backingInt(messages.MessageType.SSH_MSG_CHANNEL_FAILURE), 0, 0, 0, 0 };
+    var cc: CannedConn = .{};
+    var conn = try cc.init(&.{ try agentOpenMsg(&ob, 3, 64), &no });
+    defer conn.deinit();
+    const s = try conn.newChannel(.{});
+    defer s.deinit();
+    s.ch.open = true;
+    s.ch.remote_id = 7;
+    try t.expectError(error.ChannelRequestFailed, s.requestAgentForwarding());
+    try t.expect(!conn.agent_forwarding);
+    try t.expect(conn.takeAgent() == null);
+    // It was confirmed, then closed towards the peer's id 3.
+    try t.expectEqual(@as(usize, 1), try countPackets(cc.sink.buffered(), @backingInt(messages.MessageType.SSH_MSG_CHANNEL_CLOSE), null, t.allocator));
+}
+
+test "agent.relay: a frame over max_message_len or of length 0 closes the channel with an error, nothing goes upstream" {
+    const t = std.testing;
+    const agent = @import("agent.zig");
+    for ([_][4]u8{ .{ 0, 4, 0, 1 }, .{ 0, 0, 0, 0 } }, [_]anyerror{ error.MessageTooLarge, error.ProtocolError }) |hdr, want| {
+        var b: [64]u8 = undefined;
+        var cc: CannedConn = .{};
+        var conn = try cc.init(&.{try dataMsg(&b, 0, &hdr)});
+        defer conn.deinit();
+        const ch = try conn.newChannel(.{});
+        defer ch.deinit();
+        ch.ch.open = true;
+        ch.ch.remote_id = 5;
+        ch.ch.remote_window = 1 << 20;
+        ch.ch.remote_max_packet = 1 << 15;
+        var ur: std.Io.Reader = .fixed("");
+        var usent: [16]u8 = undefined;
+        var uw: std.Io.Writer = .fixed(&usent);
+        var up = agent.Client.init(&ur, &uw);
+        try t.expectError(want, agent.relay(t.allocator, ch, &up));
+        try t.expectEqual(@as(usize, 0), uw.buffered().len);
+        try t.expect(ch.ch.sent_close);
     }
 }
 

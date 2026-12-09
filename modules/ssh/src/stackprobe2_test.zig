@@ -357,3 +357,46 @@ test "client KEX round: a peer's out-of-order CHANNEL_DATA read into the round's
     try std.testing.expectError(error.EndOfStream, cli_t.recvPacket(&buf));
     try std.testing.expect(std.mem.find(u8, &rp_heap, &s_data) == null);
 }
+
+// ── agent.Client.add ────────────────────────────────────────────────────────
+//
+// `add` encodes a private key into a request buffer: the key's secret bytes
+// (an ed25519 seed, the RSA private exponent and primes) pass through the
+// encoder's frames, which run under `burn.sign_burn`.
+
+const agent = @import("agent.zig");
+
+var agent_sent: [8192]u8 = undefined;
+var agent_heap: [64 * 1024]u8 = undefined;
+
+fn agentAdd(key: *const userauth.AuthKey) !void {
+    var r: std.Io.Reader = .fixed(&.{ 0, 0, 0, 1, agent.msg.success });
+    var w: std.Io.Writer = .fixed(&agent_sent);
+    var c = agent.Client.init(&r, &w);
+    var fba = std.heap.FixedBufferAllocator.init(&agent_heap);
+    try c.add(fba.allocator(), key, .{ .comment = "probe" });
+}
+
+test "STACKPROBE: no private key residue after agent.Client.add (ed25519, rsa)" {
+    try sp.skipUnlessOptimized();
+    {
+        var seed_in: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash("ssh agent probe seed", &seed_in, .{});
+        const key: userauth.AuthKey = .{ .ed25519 = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed_in) };
+        const seed = key.ed25519.secret_key.seed();
+        const secrets = [_][]const u8{&seed};
+        _ = try P.run("agent.Client.add(ed25519)", agentAdd, .{&key}, &secrets, .{});
+    }
+    {
+        var key: userauth.AuthKey = undefined;
+        try userauth.AuthKey.fromOpenSSH(&key, vectors.rsa_key, null);
+        const rsa = @import("rsa");
+        var d: [rsa.max_modulus_len]u8 = undefined;
+        try key.rsa.secret_key.d.toBytes(&d, .big);
+        var p: [rsa.max_modulus_len]u8 = undefined;
+        try key.rsa.secret_key.p.toBytes(&p, .big);
+        // Needles: 32-byte windows from the significant ends of d and p.
+        const secrets = [_][]const u8{ d[d.len - 32 ..], p[p.len - 32 ..] };
+        _ = try P.run("agent.Client.add(rsa)", agentAdd, .{&key}, &secrets, .{});
+    }
+}
