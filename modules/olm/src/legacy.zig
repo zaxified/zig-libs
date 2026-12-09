@@ -79,6 +79,11 @@ const max_u32 = std.math.maxInt(u32);
 const Signing = union(enum) {
     seed: [32]u8,
     /// libolm / vodozemac `Expanded`: 64 bytes, `a` (clamped here) then `prefix`.
+    /// Clamping is what vodozemac does on load too: its `ExpandedSecretKey::from_bytes`
+    /// (ed25519-dalek hazmat) reads `Scalar::from_bytes_mod_order(clamp_integer(bytes[0..32]))`
+    /// and its serde form writes the 64 bytes it was given, verbatim (never the reduced
+    /// scalar), so the stored bytes are the unreduced input and the clamp is idempotent
+    /// on libolm's already clamped `a`.
     expanded: [64]u8,
 };
 
@@ -101,7 +106,9 @@ fn assemble(
     out: *Account,
 ) ImportError!void {
     if (otks.len > account_mod.max_stored_one_time_keys) return error.InvalidPickle;
-    std.mem.sort(account_mod.OneTimeKey, otks, {}, lessById);
+    // In place, no scratch buffer: `std.mem.sort` (block sort) copies items into a 512-element
+    // stack cache (about 40 KiB of one-time secrets, far below any burn).
+    std.sort.heap(account_mod.OneTimeKey, otks, {}, lessById);
     for (otks, 0..) |k, i| {
         if (k.id >= next_key_id) return error.InvalidPickle;
         for (otks[0..i]) |prior| {
@@ -111,6 +118,8 @@ fn assemble(
     inline for (.{ fallback, previous }) |f| if (f) |fb| {
         if (fb.id >= next_fallback_id) return error.InvalidPickle;
     };
+    // The previous fallback key is an older draw than the current one: the same id twice is no state either library writes.
+    if (fallback != null and previous != null and fallback.?.id == previous.?.id) return error.InvalidPickle;
     var acc: Account = .{
         .signing = undefined,
         .identity = X25519.KeyPair.generateDeterministic(identity_secret.*),
@@ -215,7 +224,8 @@ fn buildRatchet(spec: *const RatchetSpec, io: std.Io, out: *Ratchet) ImportError
 
 /// Sorts a chain's keys ascending by index (oldest first, the engine's eviction order).
 fn sortKeys(c: *ChainSpec) void {
-    std.mem.sort(KeyEntry, c.keys[0..c.nkeys], {}, struct {
+    // `insertion`: in place (block sort would copy the message keys into a stack cache), at most 40 entries.
+    std.sort.insertion(KeyEntry, c.keys[0..c.nkeys], {}, struct {
         fn lt(_: void, a: KeyEntry, b: KeyEntry) bool {
             return a.n < b.n;
         }
@@ -291,6 +301,7 @@ fn accountFromLibolmBody(allocator: Allocator, plain: []const u8, out: *Account)
     defer wipe(u8, &cv_priv);
 
     const n_otk = try r.count(4 + 1 + 32 + 32);
+    if (n_otk > account_mod.max_stored_one_time_keys) return error.InvalidPickle; // before the allocation below
     const otks = try allocator.alloc(account_mod.OneTimeKey, n_otk);
     defer {
         wipe(u8, std.mem.sliceAsBytes(otks));
@@ -397,6 +408,12 @@ fn sessionFromLibolmBody(allocator: Allocator, io: std.Io, plain: []const u8, ou
 
 // ── vodozemac JSON ──────────────────────────────────────────────────────
 
+/// An unsigned decimal as serde_json reads it: no sign at all (`parseInt` alone takes `-0`).
+fn parseUnsigned(comptime T: type, s: []const u8) ImportError!T {
+    if (s.len == 0 or s[0] == '-' or s[0] == '+') return error.InvalidPickle;
+    return std.fmt.parseInt(T, s, 10) catch error.InvalidPickle;
+}
+
 const Json = struct {
     sc: std.json.Scanner,
 
@@ -428,7 +445,7 @@ const Json = struct {
     }
     fn uint(self: *Json, comptime T: type) ImportError!T {
         return switch (try self.tok()) {
-            .number => |s| std.fmt.parseInt(T, s, 10) catch error.InvalidPickle,
+            .number => |s| parseUnsigned(T, s),
             else => error.InvalidPickle,
         };
     }
@@ -437,7 +454,7 @@ const Json = struct {
         if (try self.tok() != .array_begin) return error.InvalidPickle;
         for (out) |*b| {
             switch (try self.tok()) {
-                .number => |s| b.* = std.fmt.parseInt(u8, s, 10) catch return error.InvalidPickle,
+                .number => |s| b.* = try parseUnsigned(u8, s),
                 else => return error.InvalidPickle,
             }
         }
@@ -493,13 +510,18 @@ fn accountFromJsonBody(allocator: Allocator, json: []const u8, out: *Account) Im
     var next_fb_id: u64 = 0;
     var fb: ?Fb = null;
     var prev: ?Fb = null;
+    // Armed before the first error path: every `return error` below goes through it.
+    defer {
+        if (fb) |*f| wipe(u8, &f.secret);
+        if (prev) |*f| wipe(u8, &f.secret);
+    }
     var seen: u32 = 0;
     var otks: std.ArrayList(account_mod.OneTimeKey) = .empty;
     defer {
         wipe(u8, std.mem.sliceAsBytes(otks.allocatedSlice()));
         otks.deinit(allocator);
     }
-    var unpublished: std.ArrayList(u64) = .empty;
+    var unpublished: std.ArrayList(struct { id: u64, public: [32]u8 }) = .empty;
     defer unpublished.deinit(allocator);
 
     try j.objBegin();
@@ -530,14 +552,14 @@ fn accountFromJsonBody(allocator: Allocator, json: []const u8, out: *Account) Im
                     try once(&inner, 1);
                     try j.objBegin();
                     while (try j.key()) |idk| {
-                        try unpublished.append(allocator, std.fmt.parseInt(u64, idk, 10) catch return error.InvalidPickle);
-                        try j.skip(); // the public key: re-derived from the secret
+                        const id = parseUnsigned(u64, idk) catch return error.InvalidPickle;
+                        try unpublished.append(allocator, .{ .id = id, .public = try j.k32() });
                     }
                 } else if (std.mem.eql(u8, ik, "private_keys")) {
                     try once(&inner, 2);
                     try j.objBegin();
                     while (try j.key()) |idk| {
-                        const id = std.fmt.parseInt(u64, idk, 10) catch return error.InvalidPickle;
+                        const id = parseUnsigned(u64, idk) catch return error.InvalidPickle;
                         if (otks.items.len >= account_mod.max_stored_one_time_keys) return error.InvalidPickle;
                         try wipingAppend(allocator, &otks, otkOf(id, try j.k32(), true));
                     }
@@ -560,18 +582,17 @@ fn accountFromJsonBody(allocator: Allocator, json: []const u8, out: *Account) Im
                     prev = try jsonFallback(&j);
                 } else return error.InvalidPickle;
             }
-            if (inner != 7) return error.InvalidPickle;
+            // `key_id` is required; the two keys are `Option`s, which serde reads as `None` when absent.
+            if (inner & 1 == 0) return error.InvalidPickle;
         } else return error.InvalidPickle;
     }
     try j.end();
     if (seen != 15) return error.InvalidPickle;
-    defer {
-        if (fb) |*f| wipe(u8, &f.secret);
-        if (prev) |*f| wipe(u8, &f.secret);
-    }
-    for (unpublished.items) |id| {
+    for (unpublished.items) |u| {
         var found = false;
-        for (otks.items) |*o| if (o.id == id) {
+        for (otks.items) |*o| if (o.id == u.id) {
+            // The stored public key is checked, not trusted.
+            if (!std.mem.eql(u8, &o.public, &u.public)) return error.InvalidPickle;
             o.published = false;
             found = true;
         };
@@ -598,6 +619,7 @@ fn jsonFallback(j: *Json) ImportError!?Fb {
     if (try j.isNull()) return null;
     try j.objBegin();
     var f: Fb = .{ .id = 0, .secret = undefined, .published = false };
+    errdefer wipe(u8, &f.secret);
     var seen: u32 = 0;
     while (try j.key()) |k| {
         if (std.mem.eql(u8, k, "key_id")) {

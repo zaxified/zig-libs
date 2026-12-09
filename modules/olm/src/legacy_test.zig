@@ -535,3 +535,137 @@ test "arbitrary bytes never panic any importer" {
         if (legacy.sessionFromJson(a, io, buf[0..n], &s)) |_| s.deinit(a) else |_| {}
     }
 }
+
+// ── review fixes (A2) ───────────────────────────────────────────────────
+
+fn field(v: *std.json.Value, name: []const u8) *std.json.Value {
+    return v.object.getPtr(name).?;
+}
+
+test "vodozemac JSON: the optional fallback keys may be absent (serde Option), key_id may not" {
+    var p = try parseFx(VFx, @embedFile("testdata/vodozemac/pickles/fixtures.json"));
+    defer p.deinit();
+    var acc: Account = undefined;
+    const fk = field(&p.value.accounts.bob.json, "fallback_keys");
+    _ = fk.object.orderedRemove("fallback_key");
+    _ = fk.object.orderedRemove("previous_fallback_key");
+    const js = try jsonText(p.value.accounts.bob.json);
+    defer a.free(js);
+    try legacy.accountFromJson(a, js, &acc);
+    defer acc.deinit(a);
+    try testing.expect(acc.fallback == null and acc.previous_fallback == null);
+    try testing.expectEqual(@as(u64, 2), acc.next_fallback_id);
+    _ = fk.object.orderedRemove("key_id");
+    const js2 = try jsonText(p.value.accounts.bob.json);
+    defer a.free(js2);
+    var acc2: Account = undefined;
+    try testing.expectError(error.InvalidPickle, legacy.accountFromJson(a, js2, &acc2));
+}
+
+test "vodozemac JSON: previous fallback id equal to the current one is refused" {
+    var p = try parseFx(VFx, @embedFile("testdata/vodozemac/pickles/fixtures.json"));
+    defer p.deinit();
+    const fk = field(&p.value.accounts.bob.json, "fallback_keys");
+    field(field(fk, "previous_fallback_key"), "key_id").* = field(field(fk, "fallback_key"), "key_id").*;
+    const js = try jsonText(p.value.accounts.bob.json);
+    defer a.free(js);
+    var acc: Account = undefined;
+    try testing.expectError(error.InvalidPickle, legacy.accountFromJson(a, js, &acc));
+}
+
+test "vodozemac JSON: `-0`, a wrong public key and a short public key are refused" {
+    var p = try parseFx(VFx, @embedFile("testdata/vodozemac/pickles/fixtures.json"));
+    defer p.deinit();
+    var acc: Account = undefined;
+    const bob = &p.value.accounts.bob.json;
+    // `-0` as an id, as a byte
+    field(field(bob, "one_time_keys"), "next_key_id").* = .{ .number_string = "-0" };
+    {
+        const js = try jsonText(bob.*);
+        defer a.free(js);
+        try testing.expectError(error.InvalidPickle, legacy.accountFromJson(a, js, &acc));
+    }
+    field(field(bob, "one_time_keys"), "next_key_id").* = .{ .integer = 5 };
+    const pk = field(field(bob, "one_time_keys"), "public_keys");
+    const k3 = field(pk, "3");
+    const orig = k3.array.items[0];
+    k3.array.items[0] = .{ .number_string = "-0" };
+    {
+        const js = try jsonText(bob.*);
+        defer a.free(js);
+        try testing.expectError(error.InvalidPickle, legacy.accountFromJson(a, js, &acc));
+    }
+    // a public key that is not the secret's
+    k3.array.items[0] = .{ .integer = (orig.integer ^ 1) };
+    {
+        const js = try jsonText(bob.*);
+        defer a.free(js);
+        try testing.expectError(error.InvalidPickle, legacy.accountFromJson(a, js, &acc));
+    }
+    // not a 32 byte array
+    _ = k3.array.pop();
+    k3.array.items[0] = orig;
+    {
+        const js = try jsonText(bob.*);
+        defer a.free(js);
+        try testing.expectError(error.InvalidPickle, legacy.accountFromJson(a, js, &acc));
+    }
+    // and the untouched fixture still imports
+    var p2 = try parseFx(VFx, @embedFile("testdata/vodozemac/pickles/fixtures.json"));
+    defer p2.deinit();
+    const js = try jsonText(p2.value.accounts.bob.json);
+    defer a.free(js);
+    try legacy.accountFromJson(a, js, &acc);
+    acc.deinit(a);
+}
+
+test "vodozemac JSON: an Expanded signing key is the stored bytes, clamped as ed25519-dalek does (same key as the seed)" {
+    var p = try parseFx(VFx, @embedFile("testdata/vodozemac/pickles/fixtures.json"));
+    defer p.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const alice = &p.value.accounts.alice.json;
+    const sk = field(alice, "signing_key");
+    const normal = sk.object.get("Normal").?;
+    var seed: [32]u8 = undefined;
+    for (&seed, normal.array.items) |*b, v| b.* = @intCast(v.integer);
+    const js_seed = try jsonText(alice.*);
+    defer a.free(js_seed);
+    var from_seed: Account = undefined;
+    try legacy.accountFromJson(a, js_seed, &from_seed);
+    defer from_seed.deinit(a);
+    // The RAW SHA-512 of the seed, as vodozemac stores `Expanded` (no clamp applied here).
+    var h: [64]u8 = undefined;
+    std.crypto.hash.sha2.Sha512.hash(&seed, &h, .{});
+    var arr = std.json.Array.init(aa);
+    for (h) |b| try arr.append(.{ .integer = b });
+    var ex = std.json.ObjectMap.empty;
+    try ex.put(aa, "Expanded", .{ .array = arr });
+    sk.* = .{ .object = ex };
+    const js_ex = try jsonText(alice.*);
+    defer a.free(js_ex);
+    var from_ex: Account = undefined;
+    try legacy.accountFromJson(a, js_ex, &from_ex);
+    defer from_ex.deinit(a);
+    try testing.expect(from_ex.expanded != null);
+    try testing.expectEqualSlices(u8, &from_seed.ed25519Key(), &from_ex.ed25519Key());
+    var s1: [64]u8 = undefined;
+    var s2: [64]u8 = undefined;
+    from_seed.sign("expanded vs seed", &s1);
+    from_ex.sign("expanded vs seed", &s2);
+    try testing.expectEqualSlices(u8, &s1, &s2);
+}
+
+test "libolm: more one-time keys than the account stores are refused before anything is allocated for them" {
+    const n = account_mod.max_stored_one_time_keys + 1;
+    const plain = try a.alloc(u8, 4 + 32 + 64 + 32 + 32 + 4 + n * (4 + 1 + 32 + 32));
+    defer a.free(plain);
+    @memset(plain, 0);
+    std.mem.writeInt(u32, plain[0..4], legacy.libolm_account_version, .big);
+    std.mem.writeInt(u32, plain[4 + 32 + 64 + 32 + 32 ..][0..4], @intCast(n), .big);
+    // A failing allocator would turn an early allocation into OutOfMemory.
+    var fa = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var acc: Account = undefined;
+    try testing.expectError(error.InvalidPickle, legacy.accountFromLibolmPlain(fa.allocator(), plain, &acc));
+}

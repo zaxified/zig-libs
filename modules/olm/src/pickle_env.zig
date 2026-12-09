@@ -24,6 +24,7 @@
 const std = @import("std");
 const b64 = @import("b64ct");
 const aescbc = @import("aescbc");
+const burn = @import("burn.zig");
 
 const Allocator = std.mem.Allocator;
 const Aes256 = std.crypto.core.aes.Aes256;
@@ -80,8 +81,14 @@ fn decodeText(out: []u8, text: []const u8) error{InvalidBase64}![]u8 {
 }
 
 /// Verifies and decrypts `text` under `key`. The plaintext (SECRET) is
-/// heap-owned: wipe it (`std.crypto.secureZero`) and free it.
+/// heap-owned and exactly as long as the plaintext: wipe it
+/// (`std.crypto.secureZero`) and free it. Runs under `burn` (the key goes
+/// through HKDF, HMAC and AES on the stack).
 pub fn open(allocator: Allocator, text: []const u8, key: []const u8) OpenError![]u8 {
+    return burn.run(burn.decrypt_burn, OpenError![]u8, openBody, .{ allocator, text, key });
+}
+
+fn openBody(allocator: Allocator, text: []const u8, key: []const u8) OpenError![]u8 {
     const n = try decodedLen(text);
     const raw = try allocator.alloc(u8, n);
     defer allocator.free(raw); // ciphertext and MAC only: nothing secret
@@ -103,13 +110,23 @@ pub fn open(allocator: Allocator, text: []const u8, key: []const u8) OpenError![
     }
     _ = aescbc.decrypt(Aes256, &keys.aes, keys.iv, ct, plain) catch unreachable; // lengths checked above
     const len = aescbc.unpadPkcs7(plain) catch return error.InvalidPadding;
-    // Shrink without leaving the pad bytes (or a larger block) behind.
-    std.crypto.secureZero(u8, plain[len..]);
-    return allocator.realloc(plain, len) catch plain[0..len];
+    // An exact-size copy, then the full-size buffer is wiped and freed: a
+    // `realloc` that cannot shrink in place would move the whole plaintext and
+    // free the old block unwiped, and a failed one would hand back a slice
+    // shorter than the allocation (the caller's `free` would get a wrong size).
+    const out = try allocator.alloc(u8, len);
+    @memcpy(out, plain[0..len]);
+    std.crypto.secureZero(u8, plain);
+    allocator.free(plain);
+    return out;
 }
 
 /// The inverse: `plain` under `key`, as unpadded base64; heap-owned (public).
 pub fn seal(allocator: Allocator, plain: []const u8, key: []const u8) Allocator.Error![]u8 {
+    return burn.run(burn.decrypt_burn, Allocator.Error![]u8, sealBody, .{ allocator, plain, key });
+}
+
+fn sealBody(allocator: Allocator, plain: []const u8, key: []const u8) Allocator.Error![]u8 {
     var keys = Keys.derive(key);
     defer keys.wipe();
     const padded = aescbc.paddedLenPkcs7(plain.len);
@@ -155,4 +172,54 @@ test "open refuses a wrong key, a flipped byte, truncation, bad base64" {
     try std.testing.expectError(error.Truncated, open(a, text[0..8], "key"));
     try std.testing.expectError(error.Truncated, open(a, "", "key"));
     try std.testing.expectError(error.InvalidBase64, open(a, "!!!!", "key"));
+}
+
+/// Never resizes or remaps in place (every `realloc` moves, as with a size-class
+/// allocator) and records whether any freed block still held `marker`.
+const MovingSpy = struct {
+    backing: Allocator,
+    marker: []const u8,
+    leaked: bool = false,
+    reallocs: usize = 0,
+
+    const vtable: Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn allocator(self: *MovingSpy) Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *MovingSpy = @ptrCast(@alignCast(ctx));
+        return self.backing.rawAlloc(len, alignment, ra);
+    }
+    fn resize(ctx: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        const self: *MovingSpy = @ptrCast(@alignCast(ctx));
+        self.reallocs += 1;
+        return false;
+    }
+    fn remap(ctx: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        const self: *MovingSpy = @ptrCast(@alignCast(ctx));
+        self.reallocs += 1;
+        return null;
+    }
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *MovingSpy = @ptrCast(@alignCast(ctx));
+        if (std.mem.indexOf(u8, memory, self.marker) != null) self.leaked = true;
+        self.backing.rawFree(memory, alignment, ra);
+    }
+};
+
+test "open: exact-size result, no plaintext left in a freed block, even when every realloc would move" {
+    const marker = "plaintext-marker-0123456789abcdef";
+    var spy: MovingSpy = .{ .backing = std.testing.allocator, .marker = marker };
+    const a = spy.allocator();
+    // 33 bytes of plaintext pad to 48: the buffer is bigger than the result.
+    const text = try seal(std.testing.allocator, marker, "passphrase");
+    defer std.testing.allocator.free(text);
+    const back = try open(a, text, "passphrase");
+    // `free` with the wrong size would trip the testing allocator below.
+    defer a.free(back);
+    try std.testing.expectEqualSlices(u8, marker, back);
+    try std.testing.expectEqual(marker.len, back.len);
+    try std.testing.expect(!spy.leaked);
+    try std.testing.expectEqual(@as(usize, 0), spy.reallocs);
 }

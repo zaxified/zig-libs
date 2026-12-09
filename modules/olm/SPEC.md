@@ -192,9 +192,44 @@ Verdicts: **even** = same behaviour for the same inputs; **ahead** / **behind**;
   key that is not the secret's, more than five receiving chains or 40 skipped keys on one, a
   chain counter at `u32` max, an inactive ratchet key that is not the newest chain's.
   vodozemac validates none of these.
-* **Secrets:** the decrypted plaintext lives in one heap buffer wiped before it is freed; the
-  JSON is scanned token by token (no tree, secrets never copied into allocator-owned
-  structures); the decoded ratchet is heap-built and wiped; entry points run under `burn`.
+* **Secrets:** the decrypted plaintext lives in one heap buffer, exactly as long as the
+  plaintext (`pickle_env.open` copies into an exact-size buffer, wipes and frees the padded
+  one: a `realloc` that moves would leave the whole plaintext in the old block), wiped before
+  it is freed; the JSON is scanned token by token (no tree, secrets never copied into
+  allocator-owned structures); the decoded ratchet is heap-built and wiped. Every stage runs
+  under `burn`: the parsers (`*FromLibolmPlain`, `*FromJson`) and, in their own burn frames,
+  `pickle_env.open` / `seal` (passphrase or key through HKDF, the HMAC key pads and the AES
+  state; `decrypt_burn`, 16 KiB). The text entry points call `open`, then the parser, so each
+  step's dead stack is zeroed before the next one starts; the entry points' own frames hold
+  pointers only. `stackprobe_test.zig` probes `accountFromLibolm` and `pickle_env.seal`
+  (ReleaseFast/ReleaseSmall).
+* **Expanded signing key from JSON** (`{"Expanded": 64 bytes}`): vodozemac 0.12.0 stores the 64
+  bytes it was given verbatim (`ExpandedSecretKey::source`, serde `SerdeBytes`) and loads them
+  through ed25519-dalek's `hazmat::ExpandedSecretKey::from_bytes`, which clamps the first 32 and
+  reduces mod l. Clamping the stored bytes (as this module does) is therefore the reference
+  behaviour, not a re-clamp of a reduced scalar; the test derives `Expanded` from a seed's raw
+  SHA-512 and checks the key and signature against the `Normal` import. The vodozemac oracle is
+  built without `libolm-compat` and has no way to produce an `Expanded` account (only
+  `from_libolm_pickle` does), so no oracle fixture exists for it.
+* **Optional fields:** the JSON `fallback_key` / `previous_fallback_key` are `Option`s in
+  vodozemac and may be absent (serde reads absent as `None`); `key_id` is required. A
+  previous fallback key with the same id as the current one, more than
+  `max_stored_one_time_keys` libolm one-time keys (refused before allocating), `-0` / signed
+  numbers, and a JSON `public_keys` entry that is not 32 bytes or not the secret's public key
+  are `InvalidPickle`.
+* **`Account.signing` of a libolm import** has an all-zero seed (only its `public_key` is
+  meaningful); use `Account.sign`, never `signing.sign`. Documented on the field.
+* **Compatibility:** an account with an expanded signing key encodes as format version 2, which
+  builds before this change refuse with `InvalidAccount` (fail closed, no downgrade); and
+  `dehydrated.DehydrateError` gained `ExpandedSigningKey` (callers with an exhaustive `switch` on
+  the former `Allocator.Error` set must add the case).
+* **Unverified (libolm receiver-chain order):** the newest-first order of libolm's receiver
+  chains is inferred from vodozemac's use of element 0 and from fixtures with at most two
+  chains; chain lookup is by ratchet key, so a wrong order would pass those tests. It matters
+  for the active ratchet key (`chains[nc-1]`), the inactive remote-key check and which chain is
+  evicted when a sixth arrives. Closing it needs a real libolm fixture with at least six
+  receiver-chain changes (so five chains are held, then a sixth evicts the oldest) in
+  `tools/libolm/gen_fixtures.py`, plus a test that the sixth eviction drops the oldest chain.
 
 **Verification.** vodozemac pickles: `tools/vodozemac` stage `e0` (accounts and five session
 states, JSON and encrypted, the peer's next messages, deterministic next messages), replayed by

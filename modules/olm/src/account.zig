@@ -88,6 +88,12 @@ pub const ExpandedSigning = struct {
 
 pub const Account = struct {
     /// The Ed25519 signing key (seed ‖ public).
+    ///
+    /// WARNING: when `expanded` is set (an account imported from a libolm
+    /// pickle) the seed half of this pair is ALL ZERO and only `public_key` is
+    /// meaningful. Never sign with `signing.sign(...)` or read
+    /// `signing.secret_key.seed()` directly: use `Account.sign` (which honours
+    /// `expanded`) and `ed25519Key` / `identityKeys` for the public key.
     signing: Ed25519.KeyPair,
     /// The Curve25519 identity key pair.
     identity: X25519.KeyPair,
