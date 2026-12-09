@@ -304,5 +304,5 @@ rate; where the rest goes (base64url, copies) was not profiled.
 
 ## Backlog / deferred
 
-- **ML-KEM key management** (PQ audit 2026-12-03): no post-quantum `alg`; draft-ietf-jose-pqc-kem defines ML-KEM (and hybrid) key agreement for JWE, and `hpke`/`mlkem` have the parts. Waits for registered `alg` names (and a go-jose or panva/jose release to interoperate with).
+- **ML-KEM key management** (PQ audit 2026-12-03): no post-quantum `alg`; draft-ietf-jose-pqc-kem defines ML-KEM (and hybrid) key agreement for JWE, and `hpke`/`mlkem` have the parts. Waits for registered `alg` names (and a go-jose or panva/jose release to interoperate with). *Re-checked 2026-12-09:* draft-ietf-jose-pqc-kem-06 now covers COSE only; post-quantum JOSE key management moved to the HPKE-based drafts (draft-ietf-jose-hpke-encrypt-22 defines no PQ `alg`; the PQ/T hybrid HPKE `alg` names are still in flux), so there is still nothing stable to implement. Re-check when hpke-encrypt is published with PQ KEMs or a JOSE library ships one.
 
