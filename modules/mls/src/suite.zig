@@ -491,6 +491,13 @@ pub fn PqKem(comptime K: type) type {
             }
         }
 
+        /// `hpke`'s admission check (a non-canonical ML-KEM half, an
+        /// off-curve or low-order curve half): what `group.zig`'s
+        /// `isUnusableHpkeKey` refuses at every admission point.
+        pub fn validatePublicKey(pk: *const PublicKey) error{DeserializeError}!void {
+            return K.validatePublicKey(pk);
+        }
+
         pub fn generateEphemeral(out: *Ephemeral, io: std.Io) void {
             K.generateEphemeral(out, io);
         }

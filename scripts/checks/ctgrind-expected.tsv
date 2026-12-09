@@ -974,11 +974,11 @@ hpke	ReleaseFast	x448_authdecap	1	4	e45ea3968a385eb3	da63850068c269fd
 #   mlkem1024_p384 1: that verdict (the P-384 half is the p384 module: declassified, 0).
 #   onestage 0: SHAKE256 labeledDerive over the tainted shared secret, 4 witness contexts.
 # 2026-11-01 — hpke on the `mlkem` module (0b84d2aa): std ml_kem.zig `ctneq` FO verdict gone (mlkem's verdict is declassified in-module) -> mlkem768/1024/xwing/mlkem1024_p384 0, mlkem768_p256 1 (p256 mulCtWindowed). Re-pinned from full CI 41323098008.
-hpke	ReleaseFast	mlkem768_decap	1	0	9792528fc668b453	48572d2832a0c066
-hpke	ReleaseFast	mlkem1024_decap	1	0	9792528fc668b453	7987e730d9990e8a
-hpke	ReleaseFast	xwing_decap	1	0	9792528fc668b453	a1bdb379c24261c4
-hpke	ReleaseFast	mlkem768_p256_decap	1	1	9792528fc668b453	8138f7d1f156cb12
-hpke	ReleaseFast	mlkem1024_p384_decap	1	0	9792528fc668b453	7ed0df34eb9be0f8
+hpke	ReleaseFast	mlkem768_decap	1	0	bfd69803acd20391	48572d2832a0c066
+hpke	ReleaseFast	mlkem1024_decap	1	0	bfd69803acd20391	7987e730d9990e8a
+hpke	ReleaseFast	xwing_decap	1	0	bfd69803acd20391	a1bdb379c24261c4
+hpke	ReleaseFast	mlkem768_p256_decap	1	1	bfd69803acd20391	8138f7d1f156cb12
+hpke	ReleaseFast	mlkem1024_p384_decap	1	0	bfd69803acd20391	7ed0df34eb9be0f8
 hpke	ReleaseFast	onestage	1	0	223b630a3d4335c6	98f6996d0d949c61
 # 2026-12-06 — signal split into xeddsa / x3dh / doubleratchet: same counts, same contexts (calculateKeyPair select; std X25519 ladder + chachapoly tag verdict); only paths changed -> digests re-pinned.
 xeddsa	ReleaseFast	sign	1	1	61816f20065b086f	b2a0053066d93a75
@@ -1629,10 +1629,10 @@ megolm	ReleaseFast	pickle	1	26	67b4b2fe1c2def3c	f06f4b1b938d2036
 # contexts (sign's KeyMismatch compare, pcMul16 rejectIdentity) are gone from
 # priv (4 -> 2) and group (2 -> 0); the cpu=x86_64 rows (5, 3: std's portable
 # field added one) now equal native and were dropped.
-mls	ReleaseFast	ks	1	0	8000d6a15ec3712a	cbdae823f31fa99e
-mls	ReleaseFast	tree	1	0	8000d6a15ec3712a	22ea84b82599122e
-mls	ReleaseFast	priv	1	2	8000d6a15ec3712a	616cb338b933af50
-mls	ReleaseFast	group	1	0	91e3be19cf190dcc	f4c3dc710c6be88a
+mls	ReleaseFast	ks	1	0	3dd5e7d60ac5491a	cbdae823f31fa99e
+mls	ReleaseFast	tree	1	0	3dd5e7d60ac5491a	22ea84b82599122e
+mls	ReleaseFast	priv	1	2	3dd5e7d60ac5491a	616cb338b933af50
+mls	ReleaseFast	group	1	0	9f22897cbb8791f7	f4c3dc710c6be88a
 # otp (2026-10-10) — code: the shared secret through hotp/totp/hotpFmt/
 # totpVerify for SHA-1/256/512. FIX: the RFC 4226 dynamic truncation read
 # mac[offset..][0..4] with offset = the MAC's low nibble, a load address
@@ -2503,7 +2503,7 @@ voprf	ReleaseFast	p521-server	1	26	e56eaa26a6b25de4	5a0178ab968c5fe9	cpu=x86_64
 ct25519	ReleaseFast	x25519	1	1	c5bb790a67df4d91	8af2fe8213b778aa	cpu=x86_64
 hpke	ReleaseFast	x25519_decap	1	1	dd2c9585ba4f7a67	c0cee0a8c6bf72c3	cpu=x86_64
 hpke	ReleaseFast	x25519_authdecap	1	2	dd2c9585ba4f7a67	05af25d1d0e3943d	cpu=x86_64
-hpke	ReleaseFast	xwing_decap	1	1	9792528fc668b453	a1bdb379c24261c4	cpu=x86_64
+hpke	ReleaseFast	xwing_decap	1	1	bfd69803acd20391	a1bdb379c24261c4	cpu=x86_64
 tlsclient	ReleaseFast	kex	1	5	8dbc24768ee17d40	d66180e191a6dbb9	cpu=x86_64 control=1 trap=1
 tlsclient	ReleaseFast	cv	1	33	a6ae0dccc04de0a1	a92e71f50313cf2b	cpu=x86_64
 tlsserver	ReleaseFast	hs	1	22	7b0694c728e759a0	18b712e147be54c3	cpu=x86_64

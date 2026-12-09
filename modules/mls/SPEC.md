@@ -1280,6 +1280,29 @@ struct literal and never wiped the node private key it derived — it now
 goes through `kemKeyPairFromParts` and `wipeKemKeyPair`, and the derived
 pair and node secret are wiped on every exit.
 
+**Review R2 (2026-12-09), fixed before merge.** (1) The admission check
+(`isUnusableHpkeKey`) accepted every post-quantum key, since `hpke`'s PQ KEMs
+had no `validatePublicKey`. A member could publish a non-canonical ML-KEM
+`init_key`/`encryption_key` (or an off-curve hybrid half), and every Commit
+whose path reached it then failed with `DeserializeError`. `hpke` now has
+the check, `PqKem` forwards it, and a test refuses such a key at Add for all
+eight suites. (2) `keyschedule.externalInitSenderDeterministic` took a
+`KeyPair` as the ephemeral, which does not compile for a PQ KEM (its
+ephemeral is the encapsulation randomness). It now takes
+`hpke.schedule.Ephemeral(S.Kem)`, which is the same type for the DHKEMs,
+and is tested under X-Wing. (3) Key pairs that were held on the stack and
+never wiped are now wiped. For a DHKEM they hold 32..66 bytes; for ML-KEM
+they also hold the expanded decapsulation key. The affected places are
+`create`'s and `fromWelcome`'s `enc_kp`/`init_kp`, `createCommit`'s fresh
+`leaf_kp`, the path-secret check's `kp`/`node_secret`, and TreeKEM's
+`decryptPath`/`stageUpdatePath` loop secrets (`node_secret`, the node
+pair, `next`, the running path secret). (4) The PQ stack probe's needles
+now include the whole expanded key pair, not only the seed. Left as is:
+in `processUpdatePath` a receiver key that does not match its leaf is
+reported as `WrongKeyLength` (tree.Error has no better member; DH suites
+never detect it), and `PqKem.KeyPair` keeps the seed both in `secret_key`
+and in `inner.seed` (every constructor fills both through `fill`).
+
 **Anchoring.** No vectors exist, so: the component KEMs are `hpke`'s,
 KAT'd there against draft-ietf-hpke-pq; Table 2's rows (KEM id, `Nh`,
 `Nk`) and the widths are pinned by a test; every suite runs a whole

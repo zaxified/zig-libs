@@ -8,7 +8,8 @@
 //! (§8), both halves of the external init (§8.3), `DecryptWithLabel` /
 //! `EncryptWithLabel` (§5.1.3) and a whole `Group.fromWelcome`. The
 //! private keys (the KEM seeds), the plaintext and the derived secrets are
-//! the needles. ReleaseFast/ReleaseSmall only. 2026-12-09.
+//! the needles, and so is the whole expanded key pair (`PqKem.KeyPair.inner`,
+//! review R2). ReleaseFast/ReleaseSmall only. 2026-12-09.
 
 const std = @import("std");
 const mls = @import("root.zig");
@@ -20,7 +21,7 @@ const keypackage = mls.keypackage;
 const framing = mls.framing;
 const gpa = std.heap.page_allocator; // global-alloc-ok: heap buffers are not on the stack under measurement; page_allocator keeps the probe's allocations out of the leak check's bookkeeping frames
 
-const P = sp.Probe(.{ .window = 512 * 1024 });
+const P = sp.Probe(.{ .window = 512 * 1024, .max_windows = 1 << 18 });
 
 /// The smallest and the largest of each KEM family.
 const probed = .{
@@ -102,15 +103,15 @@ fn Fixture(comptime S: type) type {
             @memcpy(pt[32..], pt[0..16]);
             const name = @tagName(S.id);
 
-            _ = try P.run(name ++ " externalKeyPair", extKpW, .{ &secret, &ext_kp }, &.{ &secret, &ext_kp.secret_key }, .{});
+            _ = try P.run(name ++ " externalKeyPair", extKpW, .{ &secret, &ext_kp }, &.{ &secret, &ext_kp.secret_key, std.mem.asBytes(&ext_kp.inner) }, .{});
             ks.externalKeyPair(S, &secret, &ext_kp);
             _ = try P.run(name ++ " externalInitSender", extSendW, .{ &ext_kp.public_key, &ei }, &.{}, .{});
             try ks.externalInitSender(S, ext_kp.public_key, io, &ei);
-            _ = try P.run(name ++ " externalInitReceiver", extRecvW, .{ &ext_kp, &out }, &.{ &ext_kp.secret_key, &ei.init_secret }, .{});
+            _ = try P.run(name ++ " externalInitReceiver", extRecvW, .{ &ext_kp, &out }, &.{ &ext_kp.secret_key, &ei.init_secret, std.mem.asBytes(&ext_kp.inner) }, .{});
             try std.testing.expectEqualSlices(u8, &ei.init_secret, &out);
 
             enc = try crypto.EncryptWithLabel(S, ext_kp.public_key, io, "probe label", "probe ctx", &pt, &ct);
-            _ = try P.run(name ++ " DecryptWithLabel", decW, .{&ext_kp}, &.{ &ext_kp.secret_key, &pt }, .{});
+            _ = try P.run(name ++ " DecryptWithLabel", decW, .{&ext_kp}, &.{ &ext_kp.secret_key, &pt, std.mem.asBytes(&ext_kp.inner) }, .{});
             try std.testing.expectEqualSlices(u8, &pt, &dec);
             _ = try P.run(name ++ " EncryptWithLabel", encW, .{&ext_kp.public_key}, &.{&pt}, .{});
 
