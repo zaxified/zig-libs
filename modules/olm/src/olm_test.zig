@@ -621,3 +621,32 @@ test "account: repeated generateOneTimeKeys growth keeps every key and leaks not
     try testing.expectEqualSlices(u8, &first.?, &acc.one_time_keys.items[0].public);
     for (acc.one_time_keys.items, 0..) |k, i| try testing.expectEqual(@as(u64, i), k.id);
 }
+
+test "sealed pickles: an empty body opens through pickle.open; a larger out is sealed to the exact length (mutation 10, 32, 44)" {
+    var th = testIo();
+    defer th.deinit();
+    const io = th.io();
+    var empty: [pickle.overhead]u8 = undefined;
+    pickle.sealInPlace(io, &pickle_key, .session, &empty);
+    try testing.expectEqual(@as(usize, 0), try pickle.plainLength(&empty, .session));
+    try pickle.open(&empty, &pickle_key, .session, &.{});
+
+    var p = try establish(io, false);
+    defer p.deinit();
+    for ([_]bool{ false, true }) |use_session| {
+        const need = if (use_session) p.sa.sealedLength() else p.bob.sealedLength();
+        const big = try a.alloc(u8, need + 40);
+        defer a.free(big);
+        const sealed = if (use_session) try p.sa.toSealedBytes(io, &pickle_key, big) else try p.bob.toSealedBytes(io, &pickle_key, big);
+        try testing.expectEqual(need, sealed.len);
+        if (use_session) {
+            var r: Session = undefined;
+            try Session.fromSealedBytes(a, sealed, &pickle_key, &r);
+            r.deinit(a);
+        } else {
+            var r: Account = undefined;
+            try Account.fromSealedBytes(a, sealed, &pickle_key, &r);
+            r.deinit(a);
+        }
+    }
+}

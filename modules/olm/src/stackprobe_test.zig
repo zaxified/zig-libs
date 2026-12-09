@@ -249,6 +249,14 @@ noinline fn callDehydrate() dehydrated.DehydrateError!dehydrated.Dehydrated {
     rewind();
     return dehydrated.dehydrate(work(), rec_io, &bob_pristine, &pickle_key);
 }
+var plain_pickle: [512]u8 = undefined;
+var plain_pickle_len: usize = 0;
+noinline fn callEncodePickle() void {
+    dehydrated.encodePickle(&bob_pristine, plain_pickle[0..plain_pickle_len]);
+}
+noinline fn callDecodePickle() dehydrated.RehydrateError!void {
+    return dehydrated.decodePickle(work(), plain_pickle[0..plain_pickle_len], &acct_out);
+}
 noinline fn callRehydrate() dehydrated.RehydrateError!void {
     return dehydrated.rehydrate(work(), dehyd.ciphertext, &dehyd.nonce, &pickle_key, &acct_out);
 }
@@ -365,6 +373,10 @@ test "STACKPROBE: no key, DH or ratchet residue on the dead stack (olm)" {
         const fb_sk = b.fallback.?.secret;
         _ = try P.run("dehydrated.dehydrate", callDehydrate, .{}, &.{ &b.identity.secret_key, &seed_b, &otk0, &fb_sk, &pickle_key }, .{});
         dehyd = try dehydrated.dehydrate(keep(), rec_io, b, &pickle_key);
+        plain_pickle_len = dehydrated.pickleLength(b);
+        dehydrated.encodePickle(b, plain_pickle[0..plain_pickle_len]);
+        _ = try P.run("dehydrated.encodePickle", callEncodePickle, .{}, &.{ &b.identity.secret_key, &seed_b, &otk0, &fb_sk }, .{});
+        _ = try P.run("dehydrated.decodePickle", callDecodePickle, .{}, &.{ &b.identity.secret_key, &seed_b, &otk0, &fb_sk }, .{});
         _ = try P.run("dehydrated.rehydrate", callRehydrate, .{}, &.{ &b.identity.secret_key, &seed_b, &otk0, &fb_sk, &pickle_key }, .{});
     }
 }

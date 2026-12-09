@@ -470,3 +470,76 @@ test "rehydrate: allocation failures leave nothing behind" {
     };
     try testing.checkAllAllocationFailures(testing.allocator, Ctx.run, .{&d});
 }
+
+test "rehydrate: base64 and nonce refusals each by their own check (mutation 76, 81, 104, 106)" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const a = testing.allocator;
+    var acc = try testAccount(io, 1, 0);
+    defer acc.deinit(a);
+    var d = try dehydrate(a, io, &acc, &test_key);
+    defer d.deinit(a);
+    var back: Account = undefined;
+    // A ciphertext whose length no base64 string can have.
+    try testing.expectError(error.InvalidBase64, rehydrate(a, "A", &d.nonce, &test_key, &back));
+    // A 16-character nonce with a character outside the alphabet.
+    var bad_nonce = d.nonce;
+    bad_nonce[3] = '*';
+    try testing.expectError(error.InvalidBase64, rehydrate(a, d.ciphertext, &bad_nonce, &test_key, &back));
+    // 15 nonce bytes whose first 12 are the real nonce: still the wrong length.
+    var long_nonce: [15]u8 = undefined;
+    _ = try codec.decode(long_nonce[0..12], &d.nonce);
+    long_nonce[12..].* = .{ 1, 2, 3 };
+    var long_text: [20]u8 = undefined;
+    _ = codec.encode(&long_text, &long_nonce);
+    try testing.expectError(error.InvalidNonce, rehydrate(a, d.ciphertext, &long_text, &test_key, &back));
+    // A genuine seal of an EMPTY plaintext (tag only): opens, then has no version.
+    var tag: [Aead.tag_length]u8 = undefined;
+    var nonce: [nonce_length]u8 = undefined;
+    _ = try codec.decode(&nonce, &d.nonce);
+    Aead.encryptInto(&.{}, &tag, &.{}, "", nonce, &test_key);
+    var tag_text: [codec.encodedLen(Aead.tag_length)]u8 = undefined;
+    _ = codec.encode(&tag_text, &tag);
+    try testing.expectError(error.MissingVersion, rehydrate(a, &tag_text, &d.nonce, &test_key, &back));
+}
+
+/// A plaintext pickle of `n` distinct one-time keys (secret `i`), no fallback.
+fn bigPickle(a: Allocator, n: u32) ![]u8 {
+    const buf = try a.alloc(u8, fixed_len + @as(usize, n) * key_len);
+    @memset(buf, 0);
+    std.mem.writeInt(u32, buf[0..4], pickle_version, .big);
+    buf[4] = 9; // curve secret
+    buf[4 + key_len] = 7; // ed25519 seed
+    std.mem.writeInt(u32, buf[4 + 2 * key_len ..][0..4], n, .big);
+    // The counter sits in bytes 8..16: X25519 clamping only touches bytes 0 and 31.
+    for (0..n) |i| std.mem.writeInt(u64, buf[4 + 2 * key_len + 4 + i * key_len + 8 ..][0..8], i + 1, .little);
+    return buf;
+}
+
+test "decodePickle: exactly max_stored one-time keys are taken, one more is refused by the count check (mutation 113, 114)" {
+    const a = testing.allocator;
+    const max: u32 = account_mod.max_stored_one_time_keys;
+    const ok = try bigPickle(a, max);
+    defer a.free(ok);
+    var back: Account = undefined;
+    try decodePickle(a, ok, &back);
+    try testing.expectEqual(@as(usize, max), back.storedOneTimeKeyCount());
+    back.deinit(a);
+    const over = try bigPickle(a, max + 1);
+    defer a.free(over);
+    try testing.expectError(error.InvalidPickle, decodePickle(a, over, &back));
+}
+
+test "decodePickle: a fallback byte of 2 with room for two keys is refused by the flag check (mutation 117)" {
+    const a = testing.allocator;
+    const base = try bigPickle(a, 0);
+    defer a.free(base);
+    const t = try a.alloc(u8, base.len + 2 * key_len);
+    defer a.free(t);
+    @memset(t, 0x11);
+    @memcpy(t[0..base.len], base);
+    t[base.len - 1] = 2;
+    var back: Account = undefined;
+    try testing.expectError(error.InvalidPickle, decodePickle(a, t, &back));
+}
