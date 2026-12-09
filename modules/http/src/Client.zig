@@ -10508,6 +10508,9 @@ const RstOrigin = struct {
     stop: std.atomic.Value(u32) = .init(0),
     accepted: std.atomic.Value(u32) = .init(0),
     rst_seen: std.atomic.Value(bool) = .init(false),
+    /// How many leading request HEADERS get no answer at all (an `Upload`
+    /// whose body the peer is still waiting for).
+    silent: u32 = 0,
 
     fn run(p: *RstOrigin) void {
         p.serve() catch {};
@@ -10552,6 +10555,7 @@ const RstOrigin = struct {
         try flush(w, &wire);
         const ok = [_]hpack.Field{.{ .name = ":status", .value = "200" }};
         const big: [8000]u8 = @splat('x'); // one DATA frame, larger than the reader's buffer
+        var silent = p.silent;
         while (true) {
             _ = try r.peekGreedy(1);
             const bytes = r.buffered();
@@ -10559,7 +10563,9 @@ const RstOrigin = struct {
             r.toss(bytes.len);
             for (events.items) |*ev| {
                 switch (ev.*) {
-                    .headers => |hd| {
+                    .headers => |hd| if (silent > 0) {
+                        silent -= 1;
+                    } else {
                         try conn.sendHeaders(&wire, hd.stream_id, &ok, false);
                         try conn.sendData(&wire, hd.stream_id, &big, true);
                     },
@@ -10652,4 +10658,114 @@ test "mutation 2026-11-28: http2: the pool keeps the server's SETTINGS_MAX_CONCU
     try testing.expectEqual(@as(u32, 7), h.limit.load(.acquire));
     try testing.expect(h.accepting.load(.acquire));
     try testing.expectEqual(@as(u32, 0), h.streams.load(.acquire));
+}
+
+test "wave6: http2: an Upload aborted before finish resets its stream, leaks nothing, and the connection serves the next request" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = addr.listen(io, .{ .reuse_address = true }) catch |err| return testkit.loopbackSkip("loopback listen failed ({t})", .{err});
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    // The first request (the Upload) is never answered: the peer waits for its body.
+    var origin: RstOrigin = .{ .io = io, .listener = &listener, .silent = 1 };
+    const th = try std.Thread.spawn(.{}, RstOrigin.run, .{&origin});
+    defer th.join();
+    defer origin.release(port);
+    var client = Client.init(io, gpa, .{ .http2 = .alpn(), .total_timeout_ms = 5000 });
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{port});
+    try primeH2c(&client, url);
+    const h = client.pool.idle.items[0].conn.h2.?;
+
+    var up = try client.requestStreaming(.post, url, .{}, null);
+    try up.writer().writeAll("half a body");
+    try testing.expectEqual(@as(u32, 1), h.streams.load(.acquire));
+    up.abort();
+
+    // RFC 9113 §8.1: a request ended early is cancelled with RST_STREAM(CANCEL).
+    if (!awaitRstSeen(&origin)) return error.NoResetForAbortedUpload;
+    try testing.expectEqual(@as(u32, 0), h.streams.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), h.session.streams.count());
+    // The connection is still good: the next request is a stream on it.
+    var res = try client.request(.get, url, .{});
+    defer res.deinit();
+    try testing.expectEqual(Proto.http2, res.proto());
+    const body = try res.readAllAlloc(gpa, 10_000);
+    defer gpa.free(body);
+    try testing.expectEqual(@as(usize, 8000), body.len);
+    try testing.expectEqual(@as(usize, 1), client.dialCount());
+}
+
+/// `dialConn`'s h2 half over h2c prior knowledge, for `checkoutConn`.
+fn dialH2cForTest(c: *Client, url: http.Url, h1_only: bool) Error!*Conn {
+    const conn = try dialPlain(c, url, h1_only);
+    errdefer conn.destroy();
+    try h2glue.start(conn);
+    return conn;
+}
+
+test "wave6: http2: open_stream failing on a freshly dialed connection tears the connection down, whichever allocation it was" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var lb: H2ClientLoopback = undefined;
+    try lb.start(io);
+    defer lb.finish();
+    const url = try http.Url.parse(lb.url("/"));
+
+    var failures: usize = 0;
+    var idx: usize = 0;
+    while (idx < 64) : (idx += 1) {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = idx });
+        var client = Client.init(io, fa.allocator(), .{ .http2 = .alpn(), .total_timeout_ms = 5000 });
+        defer client.deinit();
+        var reused = true;
+        if (client.checkoutConn(url, &reused, null, true, false, dialH2cForTest)) |ex| {
+            defer ex.destroy();
+            try testing.expect(ex.h2_stream != null);
+            // Some allocation failures are absorbed (a fallback), so success
+            // alone does not end the sweep: only an index past the last allocation.
+            if (!fa.has_induced_failure) break;
+        } else |err| {
+            // `testing.allocator` fails this test when the dialed connection leaked.
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expect(fa.has_induced_failure);
+            failures += 1;
+        }
+    } else return error.SweepNeverSucceeded;
+    // dial (Conn, slab, ...), session start, then the exchange's three allocations.
+    try testing.expect(failures >= 6);
+}
+
+/// `dialH2cForTest`, then the session sees a GOAWAY before the first stream
+/// opens: `open_stream` declines on the fresh connection.
+fn dialH2cGoawayForTest(c: *Client, url: http.Url, h1_only: bool) Error!*Conn {
+    const conn = try dialH2cForTest(c, url, h1_only);
+    conn.h2.?.session.goaway = .{ .last_stream_id = 0, .code = .no_error };
+    return conn;
+}
+
+test "wave6: http2: open_stream declining on a freshly dialed connection is ConnectionClosed, and the connection is torn down" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var lb: H2ClientLoopback = undefined;
+    try lb.start(io);
+    defer lb.finish();
+    const url = try http.Url.parse(lb.url("/"));
+    var client = Client.init(io, gpa, .{ .http2 = .alpn(), .total_timeout_ms = 5000 });
+    defer client.deinit();
+    var reused = true;
+    try testing.expectError(error.ConnectionClosed, client.checkoutConn(url, &reused, null, true, false, dialH2cGoawayForTest));
+    try testing.expect(!reused);
+    // The declined connection was not parked, and `testing.allocator` fails the
+    // test if it was not freed.
+    try testing.expectEqual(@as(usize, 0), client.pool.idle.items.len);
+    try testing.expectEqual(@as(usize, 1), client.dialCount());
 }

@@ -1711,7 +1711,6 @@ Gaps that are unverified rather than unbuilt:
 - **Post-quantum cipher suites** (PQ audit 2026-12-03): ✅ 2026-12-09 the KEM half — `0x0010`-`0x0017` (§ Post-quantum cipher suites). Still open: (a) the ML-DSA suites `0x0020`-`0x0022` (ML-DSA-44/65/87, raw pkEncode, empty context) — std's `std.crypto.mldsa` (`MLDSA44`/`65`/`87`) has the right shape, but its secret handling (dead-stack burns, CT) has not been audited the way `ct25519`/`p256` were, so it needs that decision first; (b) interop against an implementation once one ships these code points (OpenMLS #2348); (c) moving them into `suite.supported` once IANA assigns the values.
 
 - *Closed 2026-12-09:* the heap wipes before `free` (2026-11-25 delta mutants 22-24, 69, 87, 105, 108) are observed by
-  `src/wipespy_test.zig` (`testkit.WipeSpy`, ReleaseFast/ReleaseSmall only). Deleting all seven wipes fails all four tests.
-  Limit: the `EpochTree` test walks its three views (node array, application ratchet secret, handshake ratchet secret)
-  in one loop, so the ReleaseFast bite run showed the first one (mutant 22) failing; 23/24 are covered by the same
-  loop but were not shown failing on their own.
+  `src/wipespy_test.zig` (`testkit.WipeSpy`, ReleaseFast/ReleaseSmall only). Deleting all seven wipes fails the tests of all seven.
+  2026-12-09: the `EpochTree` view is three tests (node array 22, application ratchet 23, handshake ratchet 24); deleting
+  each wipe alone fails exactly its own test in ReleaseFast.

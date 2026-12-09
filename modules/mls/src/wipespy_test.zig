@@ -8,7 +8,7 @@
 //!
 //! | test | wipe | mutants |
 //! |---|---|---|
-//! | `EpochTree.deinit` | node array, both ratchets of a leaf | 22, 23, 24 |
+//! | `EpochTree.deinit` (3 tests) | node array / application ratchet / handshake ratchet | 22 / 23 / 24 |
 //! | sent-private record | `freeSentPrivate`'s `authenticated_content` | 69 |
 //! | application data | `ApplicationMessage.deinit` | 87 |
 //! | epoch history | the history array when it grows / at `deinit` | 105, 108 |
@@ -99,17 +99,26 @@ fn epochTreeVariant(variant: usize) !WipeSpy {
     return spy;
 }
 
-test "WIPESPY EpochTree.deinit: the node array and both ratchet secrets of a leaf are wiped before they are freed (mutants 22, 23, 24)" {
+fn expectEpochTreeWiped(variant: usize, name: []const u8) !void {
     try testkit.wipespy.optimizedOnly();
-    const names = [_][]const u8{ "nodes", "application ratchet", "handshake ratchet" };
-    for (names, 0..) |name, v| {
-        const spy = try epochTreeVariant(v);
-        errdefer report(name, &spy);
-        try testing.expectEqual(@as(usize, 0), spy.dirty_frees);
-        // Something was seen: the node array (watched by length), or every
-        // block of the tree for a needle.
-        try testing.expect(spy.zero_frees >= 1);
-    }
+    const spy = try epochTreeVariant(variant);
+    errdefer report(name, &spy);
+    try testing.expectEqual(@as(usize, 0), spy.dirty_frees);
+    // Something was seen: the node array (watched by length), or every block of
+    // the tree for a needle.
+    try testing.expect(spy.zero_frees >= 1);
+}
+
+test "WIPESPY EpochTree.deinit: the node array is wiped before it is freed (mutant 22)" {
+    try expectEpochTreeWiped(0, "nodes");
+}
+
+test "WIPESPY EpochTree.deinit: a leaf's application ratchet secret is wiped before it is freed (mutant 23)" {
+    try expectEpochTreeWiped(1, "application ratchet");
+}
+
+test "WIPESPY EpochTree.deinit: a leaf's handshake ratchet secret is wiped before it is freed (mutant 24)" {
+    try expectEpochTreeWiped(2, "handshake ratchet");
 }
 
 test "WIPESPY sent-private record: the AuthenticatedContent a member kept is zero when freed (mutant 69)" {
