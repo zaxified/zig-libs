@@ -320,6 +320,64 @@ test "dehydrate → rehydrate keeps the identity, the one-time keys and the curr
     try testing.expect(!std.mem.eql(u8, &d.nonce, &d2.nonce));
 }
 
+// A fixed-entropy `Io` for the nonce test: every `randomSecure` draw is
+// filled with a known pattern and recorded. The base `userdata` is kept, so
+// every other slot (cancel protection included) is std's own.
+var fixed_draws: usize = 0;
+var fixed_last_len: usize = 0;
+
+fn fixedPattern(i: usize) u8 {
+    return @truncate(0x31 +% 7 *% i);
+}
+
+fn fixedRandomSecure(userdata: ?*anyopaque, buffer: []u8) std.Io.RandomSecureError!void {
+    _ = userdata;
+    fixed_draws += 1;
+    fixed_last_len = buffer.len;
+    for (buffer, 0..) |*b, i| b.* = fixedPattern(i);
+}
+
+test "dehydrate: the nonce is the entropy draw, carried and used as drawn (mutation 55)" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const a = testing.allocator;
+    var acc = try testAccount(threaded.io(), 3, 1);
+    defer acc.deinit(a);
+
+    var vt = threaded.io().vtable.*;
+    vt.randomSecure = fixedRandomSecure;
+    const fixed_io: std.Io = .{ .userdata = threaded.io().userdata, .vtable = &vt };
+    fixed_draws = 0;
+    var d = try dehydrate(a, fixed_io, &acc, &test_key);
+    defer d.deinit(a);
+
+    // Exactly one draw, of the nonce, and the nonce carried is that draw.
+    try testing.expectEqual(@as(usize, 1), fixed_draws);
+    try testing.expectEqual(@as(usize, nonce_length), fixed_last_len);
+    var want: [nonce_length]u8 = undefined;
+    for (&want, 0..) |*b, i| b.* = fixedPattern(i);
+    var got: [nonce_length]u8 = undefined;
+    try testing.expectEqual(@as(usize, nonce_length), (try codec.decode(&got, &d.nonce)).len);
+    try testing.expectEqualSlices(u8, &want, &got);
+
+    // The ciphertext is the AEAD under that nonce: sealing the same plaintext
+    // here gives the same bytes.
+    const n = pickleLength(&acc);
+    const pt = try a.alloc(u8, n);
+    defer {
+        std.crypto.secureZero(u8, pt);
+        a.free(pt);
+    }
+    encodePickle(&acc, pt);
+    const sealed = try a.alloc(u8, n + Aead.tag_length);
+    defer a.free(sealed);
+    Aead.encryptInto(sealed[0..n], sealed[n..][0..Aead.tag_length], pt, "", want, &test_key);
+    const text = try a.alloc(u8, codec.encodedLen(sealed.len));
+    defer a.free(text);
+    _ = codec.encode(text, sealed);
+    try testing.expectEqualStrings(text, d.ciphertext);
+}
+
 test "dehydrate: an account without one-time or fallback keys" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
