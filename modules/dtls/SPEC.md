@@ -994,6 +994,6 @@ into a duplicate of the no-retry test if the exchange stops taking effect.
 
 ## Backlog / deferred
 
-- **Software-AES stack-probe lane.** The dead-stack burns are sized for std's software AES backend since
-  2026-12-08 (see CHANGELOG); `scripts/modtest dtls -Doptimize=ReleaseFast -Dcpu=x86_64` is green locally (553
-  pass) but no CI lane runs that combination — a portable stack-probe lane would keep it green.
+None open. (2026-12-09: the former "software-AES stack-probe lane" item is closed as out of scope — CPUs
+without AES instructions are outside the dead-stack claims, CONVENTIONS §2.1.1 "Scope: CPUs with AES
+instructions"; the soft-AES burn sizing of 2026-12-08 stays.)
