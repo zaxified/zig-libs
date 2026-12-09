@@ -69,7 +69,8 @@ on:
           - examples ReleaseSafe amd64
           - examples ReleaseFast amd64
           - examples ReleaseSafe arm64
-          - interop ReleaseSafe amd64
+          - interop ReleaseSafe amd64 [1/2]
+          - interop ReleaseSafe amd64 [2/2]
           - ctgrind amd64
           - ctgrind portable amd64
           - count amd64
@@ -639,11 +640,11 @@ jobs:
           bash scripts/test.sh build -Dcpu=x86_64_v3+aes+pclmul ${{ matrix.groups }}
       - name: Decide whether the build tree grew
         id: zsave
-        # `!cancelled()` as in the full lanes: what a red lane compiled is kept.
-        if: ${{ !cancelled() && env.ZIGLIBS_DRY_RUN != '1' && steps.zcache.outputs.cache-hit != 'true' }}
+        # `always()` as in the full lanes: what a red or timed-out lane compiled is kept.
+        if: ${{ always() && env.ZIGLIBS_DRY_RUN != '1' && steps.zcache.outputs.cache-hit != 'true' }}
         run: bash scripts/lib/ci-cache-decide.sh "$GITHUB_WORKSPACE/.zig-cache" "$RUNNER_TEMP/zig-cache-restored"
       - name: Save the build tree if it grew
-        if: ${{ !cancelled() && steps.zsave.outputs.save == 'true' }}
+        if: ${{ always() && steps.zsave.outputs.save == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: ${{ github.workspace }}/.zig-cache
@@ -965,7 +966,15 @@ jobs:
           # ⭐ Peers installed only for the anchors this run re-takes, the built
           # ones restored from a cache (`Which anchors this run re-takes`).
           # ⭐ Takes 3 at a time (ZIGLIBS_INTEROP_JOBS on the Test step).
-          lanes+=('{"name":"interop ReleaseSafe amd64","args":"-Dcpu=x86_64_v3+aes+pclmul+adx -Doptimize=ReleaseSafe","cmd":"interop","cachekey":"interop","cache":false,"runner":"ubuntu-26.04","peers":"interop","tc":false,"timeout":90,"skip_live":""}')
+          # ⭐ TWO JOBS since 2026-12-09 (ZIGLIBS_SPLIT by module-name hash, own
+          # stamps each, the small lane's pattern). After waves that touched
+          # shared crypto/http the one job compiled the tools of 113 modules in
+          # 69 minutes and was cancelled at the cap inside the takes (full CI
+          # 48229667700): `check-interop` is one LLVM compilation per program,
+          # so a build cache saves nothing a stamp does not -- the work has to
+          # spread over runners. Each half installs only its anchors' peers.
+          lanes+=('{"name":"interop ReleaseSafe amd64 [1/2]","args":"-Dcpu=x86_64_v3+aes+pclmul+adx -Doptimize=ReleaseSafe","cmd":"interop","split":"1/2","cachekey":"interop-1","cache":false,"runner":"ubuntu-26.04","peers":"interop","tc":false,"timeout":90,"skip_live":""}')
+          lanes+=('{"name":"interop ReleaseSafe amd64 [2/2]","args":"-Dcpu=x86_64_v3+aes+pclmul+adx -Doptimize=ReleaseSafe","cmd":"interop","split":"2/2","cachekey":"interop-2","cache":false,"runner":"ubuntu-26.04","peers":"interop","tc":false,"timeout":90,"skip_live":""}')
 
           # ⭐ THE CONSTANT-TIME MEASUREMENT, added 2026-09-08 (audit R14/1).
           # `check-ctgrind` in the `checks` lane only COMPILES the harnesses --
@@ -1263,6 +1272,12 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/stamps"
           bash scripts/lib/ci-stamps.sh fetch ${{ env.ZIGLIBS_DRY_RUN == '1' && 'dry-' || '' }}stamps-full-${{ matrix.cachekey }}-${{ runner.arch }} "$RUNNER_TEMP/stamps/stamps.tsv"
+          # The interop halves (2026-12-09) start from the one-job lane's stamps
+          # until each has its own: a stamp names its module, so the other
+          # half's rows are inert here. Remove once both artifacts exist.
+          if [[ "${{ matrix.cmd }}" == interop && ! -f "$RUNNER_TEMP/stamps/stamps.tsv" && "${{ env.ZIGLIBS_DRY_RUN }}" != 1 ]]; then
+            bash scripts/lib/ci-stamps.sh fetch stamps-full-interop-${{ runner.arch }} "$RUNNER_TEMP/stamps/stamps.tsv"
+          fi
       # ⭐ ONLY THE PEERS THIS RUN TAKES AGAINST (2026-11-25). The interop lane
       # installed all of them on every run, 15 minutes of a 90-minute lane, for
       # a run that re-took two programs (full CI 45488535147). This asks
@@ -1275,6 +1290,7 @@ jobs:
         continue-on-error: true
         env:
           ZIGLIBS_STAMPS: ${{ runner.temp }}/stamps/stamps.tsv
+          ZIGLIBS_SPLIT: ${{ matrix.split || '' }}
         run: bash scripts/test.sh interop-pending "$RUNNER_TEMP/interop-takes.txt" ${{ matrix.args }}
       # ⭐ THE PEERS WE BUILD, KEPT BETWEEN RUNS (2026-11-25). The mqttz driver
       # took 9-12.5 minutes on every interop run; it, TA-Lib, Pebble and h2spec
@@ -1460,10 +1476,16 @@ jobs:
         id: zsave
         # `!cancelled()`, not `success()` (2026-11-02): what a red lane compiled is
         # as good as a green one's, and losing it made the next run pay for it again.
-        if: ${{ !cancelled() && matrix.cache && env.ZIGLIBS_DRY_RUN != '1' && steps.zcache.outputs.cache-hit != 'true' }}
+        # ⭐ `always()` since 2026-12-09: a lane that hits `timeout-minutes` is
+        # CANCELLED, so `!cancelled()` skipped this exactly when it mattered --
+        # `small [1/2]` was cut at 90 min on full CI 47537281079 with
+        # `build (all modules)` at 4543 s and saved nothing, so its rerun was
+        # cold again. Zig's cache is content-addressed and writes by rename:
+        # a tree cut mid-build holds only finished entries (and tmp/ debris).
+        if: ${{ always() && matrix.cache && env.ZIGLIBS_DRY_RUN != '1' && steps.zcache.outputs.cache-hit != 'true' }}
         run: bash scripts/lib/ci-cache-decide.sh "$GITHUB_WORKSPACE/.zig-cache" "$RUNNER_TEMP/zig-cache-restored"
       - name: Save the build tree if it grew
-        if: ${{ !cancelled() && steps.zsave.outputs.save == 'true' }}
+        if: ${{ always() && steps.zsave.outputs.save == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: ${{ github.workspace }}/.zig-cache
@@ -1879,7 +1901,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          bash scripts/lib/ci-stamps.sh fetch stamps-full-interop-X64 "$RUNNER_TEMP/interop-stamps.tsv"
+          # Both interop halves (2026-12-09), plus the one-job lane's artifact
+          # while it has not expired: every row is a real green take.
+          : > "$RUNNER_TEMP/interop-stamps.tsv"
+          for a in stamps-full-interop-1-X64 stamps-full-interop-2-X64 stamps-full-interop-X64; do
+            bash scripts/lib/ci-stamps.sh fetch "$a" "$RUNNER_TEMP/one.tsv"
+            if [[ -f "$RUNNER_TEMP/one.tsv" ]]; then cat "$RUNNER_TEMP/one.tsv" >> "$RUNNER_TEMP/interop-stamps.tsv"; fi
+          done
           zig build maturity-report > "$RUNNER_TEMP/maturity.tsv"
           python3 -I scripts/checks/check-e1-takes.py --stamps "$RUNNER_TEMP/interop-stamps.tsv" \
             --report "$RUNNER_TEMP/maturity.tsv"

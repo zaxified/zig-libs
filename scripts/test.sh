@@ -2395,6 +2395,18 @@ interop_take_plan() {
         echo "interop: no modules/*/tools/interop.zig in the tree — nothing to re-take" >&2
         exit 1
     fi
+    # ZIGLIBS_SPLIT (2026-12-09): the interop lane runs as two jobs, each taking
+    # the anchors whose module name hashes to it -- the same split as the
+    # compile below, so a job takes exactly the programs it compiled.
+    if [[ -n "${ZIGLIBS_SPLIT:-}" ]]; then
+        read -ra progs <<< "$(split_modules "${progs[*]}")"
+        if (( ${#progs[@]} == 0 )); then
+            echo "interop: split ${ZIGLIBS_SPLIT} holds no anchor -- nothing to re-take"
+            take_lane="interop (split ${ZIGLIBS_SPLIT}, empty)"
+            take_todo=""
+            return 0
+        fi
+    fi
     # The peers' pins live in ci-environment.sh (CI audit A8, 2026-11-14): a
     # bumped pin is a moved oracle, so its digest is in the key too -- before,
     # a bump waited up to a week to be judged against.
@@ -2488,7 +2500,11 @@ cmd_interop() {
     local compile_lane compile_mods compile_todo
     compile_lane="$(stamps_lane_key check-interop)"
     compile_mods="$(lane_modules)"
-    compile_todo="$(stamps_pending "$compile_mods" "$compile_lane")"
+    # Split like the takes (ZIGLIBS_SPLIT, 2026-12-09): one job compiled the
+    # tools of 113 modules for 69 of a 90-minute lane after a wide change (full
+    # CI 48229667700), and the takes that followed were cut off. `compile_mods`
+    # stays the WHOLE lane for stamps_narrow.
+    compile_todo="$(split_modules "$(stamps_pending "$compile_mods" "$compile_lane")")"
     local take_lane take_todo
     interop_take_plan
     read -ra progs <<< "$take_todo"

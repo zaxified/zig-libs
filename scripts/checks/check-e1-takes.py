@@ -11,8 +11,10 @@ independent implementation's verdicts were RE-TAKEN within 30 days; between
 takes the module replays the committed transcript. The repository cannot know
 when a take last passed: that is in the interop lane's stamps (lane key
 `interop week=<ISO week> ...`, column 4 = the time the take went green), which
-CI carries from run to run as the `stamps-full-interop-<arch>` artifact. So
-this runs where a release is cut, over that artifact.
+CI carries from run to run as the `stamps-full-interop-<k>-<arch>` artifacts
+(one per half of the lane since 2026-12-09; before, `stamps-full-interop-<arch>`).
+So this runs where a release is cut, over those artifacts concatenated; a
+module's newest row wins.
 
 USAGE
 -----
