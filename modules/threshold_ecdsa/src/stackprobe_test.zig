@@ -552,8 +552,8 @@ fn Run(comptime composed: bool) type {
             const allocator = std.testing.allocator;
             recorder = .{ .csprng = .init(@splat(0x3d)) };
             defer {
-                recorder.log.deinit(std.heap.page_allocator);
-                recorder.draws.deinit(std.heap.page_allocator);
+                recorder.log.deinit(std.heap.page_allocator); // global-alloc-ok: the probe's recorder and needle index must not allocate from the allocator of the call it measures (testing.allocator), and live outside any test block
+                recorder.draws.deinit(std.heap.page_allocator); // global-alloc-ok: the probe's recorder and needle index must not allocate from the allocator of the call it measures (testing.allocator), and live outside any test block
             }
             var d = try Shapes.committed(allocator);
             defer d.deinit();

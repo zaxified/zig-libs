@@ -1895,9 +1895,9 @@ aes192	ReleaseFast	bitsliced	1	0	1d84e8041ee2ab7a	5ea64f081b0ffcbb
 # SubWord circuit, shift/XOR InvMixColumns). schedule: the module's own subWord/invMixColumn/expandKey
 # (nk = 4, 6, 8), key tainted: 0 in-file. enc / dec: key + blocks tainted through initEnc(Into) /
 # initDec(Into) and std's encrypt/decrypt(Wide): 0 in-file (AES-NI here: std's own init).
-aesct	ReleaseFast	schedule	1	0	7398a3235052f1f3	39bb92e068c4deb3
-aesct	ReleaseFast	enc	1	0	a2e5b4c103c375be	594c955dafc5c288
-aesct	ReleaseFast	dec	1	0	a2e5b4c103c375be	adecbfd3117d1289
+aesct	ReleaseFast	schedule	1	0	98d73019d1150373	39bb92e068c4deb3
+aesct	ReleaseFast	enc	1	0	069fdedbd6db8470	594c955dafc5c288
+aesct	ReleaseFast	dec	1	0	069fdedbd6db8470	adecbfd3117d1289
 # p521 (2026-10-10) — NIST P-521, new module. mul / keygen / sign / ecdh: the
 # secret (scalar, d, seed, ECDH secret) tainted end to end: 0 in-file on all
 # four. The branches the API reveals (range and identity verdicts, r = 0 /
@@ -2411,8 +2411,8 @@ snmp	ReleaseFast	aes	1	184	14bb7aff58fe62a7	07f7c9867f83b17e	cpu=x86_64 control=
 # control/trap = the witness contexts of std's soft bitslicedOperation, whose partial batch pads with
 # `undefined` lanes that memcheck carries into the printed block (the dnp3 keys5 cause above); all in the
 # witness column, none in-file. `schedule` has no variant (no std AES reached, control 0).
-aesct	ReleaseFast	enc	1	0	a2e5b4c103c375be	594c955dafc5c288	cpu=x86_64 control=8 trap=8
-aesct	ReleaseFast	dec	1	0	a2e5b4c103c375be	adecbfd3117d1289	cpu=x86_64 control=6 trap=6
+aesct	ReleaseFast	enc	1	0	069fdedbd6db8470	594c955dafc5c288	cpu=x86_64 control=8 trap=8
+aesct	ReleaseFast	dec	1	0	069fdedbd6db8470	adecbfd3117d1289	cpu=x86_64 control=6 trap=6
 # jwe, megolm, xmlenc (joined the portable lane 2026-11-18, wave 6). Attributed context by context
 # against a native --stacks run of the same rows; nothing is a branch of these modules' own on a key:
 #   A1  every claim context with a std/crypto/aes/soft.zig frame among its innermost four is a
