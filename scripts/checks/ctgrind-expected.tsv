@@ -327,7 +327,7 @@ ssh	ReleaseFast	pemstd	1	>=1	NO-OWN-SRC	2ba7559fa99a2188
 # "one witness context, zero in-file", never as "one expected context in
 # ct25519's own code" — that reading would describe the fragile
 # single-context pin this module deliberately does not have.
-ct25519	ReleaseFast	ct25519	1	0	8f3b66fc283eb67e	4e5e08fafcda58f8
+ct25519	ReleaseFast	ct25519	1	0	9e034a0b2943693c	4e5e08fafcda58f8
 ct25519	ReleaseFast	std	1	>=1	NO-OWN-SRC	4e5e08fafcda58f8
 # ct25519 targets added 2026-09-16, first pinned 2026-09-15 (A1 ct25519 C3/C4,
 # bulletproofs B9). All four claim zero in-file contexts, 2 witness each
@@ -339,10 +339,10 @@ ct25519	ReleaseFast	std	1	>=1	NO-OWN-SRC	4e5e08fafcda58f8
 #               the same point as the `ct25519` row, so its output pin equals
 #               that row's.
 #   msm         `mulMultiRistretto` over 9 terms (B9).
-ct25519	ReleaseFast	comb	1	0	8f3b66fc283eb67e	60c9dcf57e8f3e1f
-ct25519	ReleaseFast	ladderbase	1	0	8f3b66fc283eb67e	60c9dcf57e8f3e1f
-ct25519	ReleaseFast	ladder	1	0	8f3b66fc283eb67e	4e5e08fafcda58f8
-ct25519	ReleaseFast	msm	1	0	8f3b66fc283eb67e	09aa32de83cec03a
+ct25519	ReleaseFast	comb	1	0	9e034a0b2943693c	60c9dcf57e8f3e1f
+ct25519	ReleaseFast	ladderbase	1	0	9e034a0b2943693c	60c9dcf57e8f3e1f
+ct25519	ReleaseFast	ladder	1	0	9e034a0b2943693c	4e5e08fafcda58f8
+ct25519	ReleaseFast	msm	1	0	9e034a0b2943693c	09aa32de83cec03a
 # x25519 (added 2026-09-28, pinned 2026-09-29 with P6): `X25519.recoverPublicKey`
 # (comb + Edwards->Montgomery map) and then `X25519.scalarmult` of the same
 # tainted key against RFC 7748 §6.1 Bob's public key -- the shared-secret
@@ -352,10 +352,10 @@ ct25519	ReleaseFast	msm	1	0	8f3b66fc283eb67e	09aa32de83cec03a
 # shape is declassified (a function of the public point only, SPEC.md § P6);
 # positive controls in SPEC.md § P6: without the declassify 1 in-file at that
 # line, a branching cswap 1 in-file at the swap (native and -mcpu=x86_64_v3).
-ct25519	ReleaseFast	x25519	1	0	a3590e6311c48a70	8af2fe8213b778aa
+ct25519	ReleaseFast	x25519	1	0	f3648fece5a6a4c9	8af2fe8213b778aa
 # ct25519 sign (2026-11-25): signEd25519 with the seed tainted; 0 in-file (the R = O verdict is declassified, R is the
 # returned signature's public half; without the declassify that branch is 1 in-file context, measured).
-ct25519	ReleaseFast	sign	1	0	8f3b66fc283eb67e	d582fbce54fcf8d1
+ct25519	ReleaseFast	sign	1	0	9e034a0b2943693c	d582fbce54fcf8d1
 decaf448	ReleaseFast	scalarmul	1	0	89ee227f5f43c8f1	77a1bd1038ca1053
 decaf448	ReleaseFast	invert	1	0	28dac2687f0a4b4a	3108a171dc3725b6
 # ecvrf prove 3 -> 0 (4db1e627): the three contexts were try-and-increment
@@ -557,9 +557,9 @@ montint	ReleaseFast	dyn	1	2	d7efcc8a3def5808	94e445ba261b2dab
 montint	ReleaseFast	safeprime	1	7	a14ff9eee3b4bc0b	b093cf7657492911
 # 2026-10-13: p256 `rejectIdentity` launders its verdict (one `je`, was two) -> every row whose count included the p256 comb/windowed identity check drops by 1 (--stacks diff vs the base: the second jump of `rejectIdentity` gone, no other context moved).
 # 2026-10-14: p256 point formulas as generated asm (point_asm.zig; pattern gains it). Counts unchanged (comb 1 = rejectIdentity in group.zig per --stacks, sign <=12); comb output re-pinned because the harness prints raw projective coordinates and the CT mixed addition is now madd-2004-hmv (another representative of the same point; sign pk+sig digest unchanged). ctap2 digests re-pinned too: stale since 9fc3c70d (root.zig fuzz test only), counts 0/0.
-p256	ReleaseFast	comb	1	1	ce264cc565eba31c	e3c458c38b8cf4a8
-p256	ReleaseFast	sign	1	<=12	5962f75d06ae9ec9	af4baed5c5134f3f
-p256	ReleaseFast	secpt	1	1	ce264cc565eba31c	0202b342b562adc1
+p256	ReleaseFast	comb	1	1	13b57795982288dc	e3c458c38b8cf4a8
+p256	ReleaseFast	sign	1	<=12	af376ddea78f5a71	af4baed5c5134f3f
+p256	ReleaseFast	secpt	1	1	13b57795982288dc	0202b342b562adc1
 # p256 ecdh (2026-11-18) — `p256.ecdh` with the secret scalar tainted, peer 3G public:
 # the variable-base windowed multiply `mulCtWindowed` (recoding, `gatherSigned`,
 # the `started` blend) and the affine conversion of the secret product. Before
@@ -571,7 +571,7 @@ p256	ReleaseFast	secpt	1	1	ce264cc565eba31c	0202b342b562adc1
 # shared secret. Mutation 2026-11-18: dropping `gatherSigned`'s match-mask
 # barrier adds 4 contexts here (group.zig `mulCtWindowed` branches, 2 secret-indexed
 # loads); see the p256 SPEC audit paragraph.
-p256	ReleaseFast	ecdh	1	3	da3a49b9da38a504	7746c55c1426e84a
+p256	ReleaseFast	ecdh	1	3	17bed83ffeab4568	7746c55c1426e84a
 # rsa 2026-10-02 — the private path moved onto montint.DynModint (reduce of c
 # mod p/q, Garner, unblinding, F3). crt 213 -> 1: the 212 were std.crypto.ff's
 # reduce (shiftIn, compare-and-subtract) and montgomeryMul over the secret
@@ -1077,8 +1077,8 @@ threshold_ecdsa	ReleaseFast	reshare	1	<=110	bbaa63dda3d4a744	2d7bccb3fa55f5a8
 # failure reason, and the scan loop contributes 0 contexts, so there is neither.
 # ⚠ The same `u1`-flag idiom did NOT survive the compiler in fss
 # (`dpf.zig` xorMasked), which is why this is measured rather than reviewed.
-aescbc	ReleaseFast	pkcs7	1	1	b4ca2bf752d33645	c4046968725e140d
-aescbc	ReleaseFast	xmlenc	1	1	b4ca2bf752d33645	c4046968725e140d
+aescbc	ReleaseFast	pkcs7	1	1	5fb57bc9fd9832f3	c4046968725e140d
+aescbc	ReleaseFast	xmlenc	1	1	5fb57bc9fd9832f3	c4046968725e140d
 # 2026-10-16: the three strippers added for RustCrypto parity, same shape. x923
 # and iso7816 end in the same accept/reject branch (1); unpadZero never
 # rejects an aligned buffer, so it has no decision to disclose and measures 0
@@ -1091,9 +1091,9 @@ aescbc	ReleaseFast	xmlenc	1	1	b4ca2bf752d33645	c4046968725e140d
 # stripper). iso7816: LLVM split `if (scan | ~seen)` into two jumps, a path per failure reason --
 # fixed in the source (`rejectIf` asm barrier, all four rejecting strippers; old harness + barrier
 # measured 5/1). All five rows back at 5/1 (zero 4/0), same out_sha.
-aescbc	ReleaseFast	x923	1	1	b4ca2bf752d33645	c4046968725e140d
-aescbc	ReleaseFast	iso7816	1	1	b4ca2bf752d33645	c4046968725e140d
-aescbc	ReleaseFast	zero	1	0	b4ca2bf752d33645	c4046968725e140d
+aescbc	ReleaseFast	x923	1	1	5fb57bc9fd9832f3	c4046968725e140d
+aescbc	ReleaseFast	iso7816	1	1	5fb57bc9fd9832f3	c4046968725e140d
+aescbc	ReleaseFast	zero	1	0	5fb57bc9fd9832f3	c4046968725e140d
 # ── sealedbox: the secret-key text codecs ──────────────────────────────────
 # ⭐ These four were 8 / 7 / 43 / 47 until 2026-09-09, all of it std's
 # table-driven base64 and hex reached with a SECRET argument: 95 of the 105
@@ -2524,7 +2524,7 @@ opaque	ReleaseFast	serverke2_x25519	1	4	7e60eaec41dce5e4	28c4b4c908b2e302	cpu=x8
 # variable-time addAffineVt (mulPublic on the PUBLIC composite scalars) reads 6 contexts without the
 # amd64 MULX field core (4 with it); nothing outside the documented classes.
 voprf	ReleaseFast	p521-server	1	26	e56eaa26a6b25de4	5a0178ab968c5fe9	cpu=x86_64
-ct25519	ReleaseFast	x25519	1	1	a3590e6311c48a70	8af2fe8213b778aa	cpu=x86_64
+ct25519	ReleaseFast	x25519	1	1	f3648fece5a6a4c9	8af2fe8213b778aa	cpu=x86_64
 hpke	ReleaseFast	x25519_decap	1	1	dd2c9585ba4f7a67	c0cee0a8c6bf72c3	cpu=x86_64
 hpke	ReleaseFast	x25519_authdecap	1	2	dd2c9585ba4f7a67	05af25d1d0e3943d	cpu=x86_64
 hpke	ReleaseFast	xwing_decap	1	1	bfd69803acd20391	a1bdb379c24261c4	cpu=x86_64
