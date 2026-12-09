@@ -450,7 +450,7 @@ pub const Account = struct {
         errdefer acc.deinit(allocator);
         if (is_expanded) {
             acc.expanded = .{ .a = bytes[1..33].*, .prefix = bytes[33..65].* };
-            acc.signing = expandedKeyPair(&acc.expanded.?) catch return error.InvalidAccount;
+            expandedKeyPairInto(&acc.expanded.?, &acc.signing) catch return error.InvalidAccount;
         } else {
             acc.signing = Ed25519.KeyPair.generateDeterministic(bytes[1..33].*) catch return error.InvalidAccount;
         }
@@ -515,12 +515,14 @@ pub const Account = struct {
 
     /// The `signing` field of an account with an expanded key: the public key
     /// `[a]B` and an all-zero seed (never used: `expanded` signs).
-    pub fn expandedKeyPair(e: *const ExpandedSigning) error{InvalidKey}!Ed25519.KeyPair {
+    /// Written through `out` (the secret-API rule: a `KeyPair` type is never
+    /// returned by value), although its seed half is all zero.
+    pub fn expandedKeyPairInto(e: *const ExpandedSigning, out: *Ed25519.KeyPair) error{InvalidKey}!void {
         const pk = ct25519.mulBaseEncode(e.a);
         const public = Ed25519.PublicKey.fromBytes(pk) catch return error.InvalidKey;
         var sk: [64]u8 = @splat(0);
         sk[32..64].* = pk;
-        return .{ .public_key = public, .secret_key = Ed25519.SecretKey.fromBytes(sk) catch return error.InvalidKey };
+        out.* = .{ .public_key = public, .secret_key = Ed25519.SecretKey.fromBytes(sk) catch return error.InvalidKey };
     }
 
     fn readEntry(b: *const [otk_entry]u8) error{InvalidAccount}!OneTimeKey {

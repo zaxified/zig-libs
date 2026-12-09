@@ -137,7 +137,7 @@ fn assemble(
             Edwards25519.scalar.clamp(&a);
             acc.expanded = .{ .a = a, .prefix = e[32..64].* };
             wipe(u8, &a);
-            acc.signing = Account.expandedKeyPair(&acc.expanded.?) catch return error.InvalidPickle;
+            Account.expandedKeyPairInto(&acc.expanded.?, &acc.signing) catch return error.InvalidPickle;
         },
     }
     try acc.one_time_keys.ensureTotalCapacity(allocator, otks.len);
