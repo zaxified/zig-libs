@@ -182,6 +182,15 @@ test "suite names: the DH section carries the KEM (HFS §5); a classical suite d
 }
 
 fn roundTrip(comptime S: type, pattern: patterns.HandshakePattern, io: std.Io) !void {
+    try roundTripPsk(S, pattern, io, &.{}, false);
+}
+
+/// The round trip of `pattern`; `tight` first learns each message's length
+/// from a COPY of the state, then demands that one byte less is
+/// `BufferTooSmall` (state untouched) and the exact length completes the
+/// message, which the peer must read (length and no-change are judged by the
+/// peer's decryption, not by the module's own length function).
+fn roundTripPsk(comptime S: type, pattern: patterns.HandshakePattern, io: std.Io, psks: []const [32]u8, tight: bool) !void {
     const random = std.Random.IoSource{ .io = io };
     const r = random.interface();
     const si = X25519.KeyPair.generate(io);
@@ -197,10 +206,12 @@ fn roundTrip(comptime S: type, pattern: patterns.HandshakePattern, io: std.Io) !
     try ini.init(pattern, true, "prologue", &.{
         .s = if (ini_has_s) &si else null,
         .rs = if (pattern.pre_message_responder.len != 0) sr.public_key else null,
+        .psks = psks,
     });
     try res.init(pattern, false, "prologue", &.{
         .s = if (res_has_s) &sr else null,
         .rs = if (pattern.pre_message_initiator.len != 0) si.public_key else null,
+        .psks = psks,
     });
     var buf: [4096]u8 = undefined;
     var pl: [16]u8 = undefined;
@@ -209,7 +220,15 @@ fn roundTrip(comptime S: type, pattern: patterns.HandshakePattern, io: std.Io) !
     var m: usize = 0;
     while (true) : (m += 1) {
         const w, const rd, const tw, const trd = if (m % 2 == 0) .{ &ini, &res, &ti, &tr } else .{ &res, &ini, &tr, &ti };
-        const out = try w.writeMessage(r, "payload", &buf, tw);
+        var out: S.HandshakeState.Step = undefined;
+        if (tight) {
+            var probe = w.*;
+            var scratch: [2]S.CipherState = undefined;
+            const want = (try probe.writeMessage(r, "payload", &buf, &scratch)).len;
+            try testing.expectError(error.BufferTooSmall, w.writeMessage(r, "payload", buf[0 .. want - 1], tw));
+            out = try w.writeMessage(r, "payload", buf[0..want], tw);
+            try testing.expectEqual(want, out.len);
+        } else out = try w.writeMessage(r, "payload", &buf, tw);
         const in = try rd.readMessage(buf[0..out.len], &pl, trd);
         try testing.expectEqualStrings("payload", pl[0..in.len]);
         try testing.expectEqual(out.complete, in.complete);
@@ -366,4 +385,176 @@ test "BufferTooSmall anywhere in a message leaves the state unchanged: a retry w
     try testing.expectEqual(@as(usize, 64), c.len);
     try testing.expect((try res.readMessage(buf[0..c.len], &pl, &tr)).complete);
     try testing.expectEqual(ti[0].k, tr[0].k);
+}
+
+test "every hfs pattern, with and without psk tokens, fits a message exactly: one byte less is BufferTooSmall and changes nothing" {
+    const psks = [_][32]u8{ @splat(0x11), @splat(0x22) };
+    for (patterns.catalog) |base| {
+        if (base.message_patterns.len < 2) continue;
+        var st: patterns.Storage = .{};
+        const plain = try st.applyHfs(base);
+        try roundTripPsk(Hfs512, plain, testing.io, &.{}, true);
+        // One psk at the end (a `psk` after the keys, `e` mixes in: has_psk) and psk0 + end.
+        const last: u8 = @intCast(base.message_patterns.len);
+        var st2: patterns.Storage = .{};
+        try roundTripPsk(Hfs512, try st2.applyPsk(plain, &.{last}), testing.io, psks[0..1], true);
+        var st3: patterns.Storage = .{};
+        try roundTripPsk(Hfs512, try st3.applyPsk(plain, &.{ 0, last }), testing.io, psks[0..2], true);
+    }
+    // `ekem1` is the first thing to key a handshake that has no DH at all: the
+    // ciphertext travels in the clear, the payload after it is encrypted.
+    const no_dh: patterns.HandshakePattern = .{ .name = "NN", .message_patterns = &.{ &.{ .e, .e1 }, &.{ .e, .ekem1 } } };
+    try roundTripPsk(Hfs512, no_dh, testing.io, &.{}, true);
+}
+
+test "e1 is generated from the random source as the ML-KEM key seed (d || z) and is the public key the message carries" {
+    const io = testing.io;
+    const si = X25519.KeyPair.generate(io);
+    const sr = X25519.KeyPair.generate(io);
+    var ini: Hfs768.HandshakeState = undefined;
+    var res: Hfs768.HandshakeState = undefined;
+    try startXX(&ini, &res, &si, &sr);
+    var buf: [2048]u8 = undefined;
+    var t: [2]Hfs768.CipherState = undefined;
+    var fill = Fill{ .byte = 0x5a };
+    const a = try ini.writeMessage(fill.random(), "", &buf, &t);
+    const want = mlkem.MLKem768.KeyPair.generateDeterministic(@splat(0x5a));
+    // Message A of XXhfs: `e` (32 bytes), then `e1` in the clear (no key yet).
+    try testing.expectEqualSlices(u8, &want.public_key.toBytes(), buf[32..a.len]);
+}
+
+test "ekem1 against a stored peer e1 that fails the key check is DhFailed (a corrupted state: readMessage already refuses such a key)" {
+    const io = testing.io;
+    const src = std.Random.IoSource{ .io = io };
+    const si = X25519.KeyPair.generate(io);
+    const sr = X25519.KeyPair.generate(io);
+    var ini: Hfs768.HandshakeState = undefined;
+    var res: Hfs768.HandshakeState = undefined;
+    try startXX(&ini, &res, &si, &sr);
+    var buf: [2048]u8 = undefined;
+    var pl: [16]u8 = undefined;
+    var t: [2]Hfs768.CipherState = undefined;
+    const a = try ini.writeMessage(src.interface(), "", &buf, &t);
+    _ = try res.readMessage(buf[0..a.len], &pl, &t);
+    res.re1.?[0] = 0xff;
+    res.re1.?[1] |= 0x0f;
+    try testing.expectError(error.DhFailed, res.writeMessage(src.interface(), "", &buf, &t));
+}
+
+test "a message B cut inside ekem1 is MessageTooShort" {
+    const io = testing.io;
+    const src = std.Random.IoSource{ .io = io };
+    const si = X25519.KeyPair.generate(io);
+    const sr = X25519.KeyPair.generate(io);
+    var ini: Hfs768.HandshakeState = undefined;
+    var res: Hfs768.HandshakeState = undefined;
+    try startXX(&ini, &res, &si, &sr);
+    var buf: [2048]u8 = undefined;
+    var pl: [16]u8 = undefined;
+    var t: [2]Hfs768.CipherState = undefined;
+    const a = try ini.writeMessage(src.interface(), "", &buf, &t);
+    _ = try res.readMessage(buf[0..a.len], &pl, &t);
+    _ = try res.writeMessage(src.interface(), "", &buf, &t);
+    try testing.expectError(error.MessageTooShort, ini.readMessage(buf[0 .. 32 + 1000], &pl, &t));
+}
+
+test "a pattern with e1 but no ekem1 still wipes the KEM secret key when the handshake completes" {
+    const io = testing.io;
+    const src = std.Random.IoSource{ .io = io };
+    const p: patterns.HandshakePattern = .{ .name = "NN", .message_patterns = &.{ &.{ .e, .e1 }, &.{ .e, .ee } } };
+    var ini: Hfs512.HandshakeState = undefined;
+    var res: Hfs512.HandshakeState = undefined;
+    try ini.init(p, true, "", &.{});
+    try res.init(p, false, "", &.{});
+    var buf: [2048]u8 = undefined;
+    var pl: [16]u8 = undefined;
+    var ti: [2]Hfs512.CipherState = undefined;
+    var tr: [2]Hfs512.CipherState = undefined;
+    const a = try ini.writeMessage(src.interface(), "", &buf, &ti);
+    _ = try res.readMessage(buf[0..a.len], &pl, &tr);
+    try testing.expect(ini.e1 != null);
+    const kp_bytes = std.mem.asBytes(&ini.e1.?);
+    const b = try res.writeMessage(src.interface(), "", &buf, &tr);
+    const r = try ini.readMessage(buf[0..b.len], &pl, &ti);
+    try testing.expect(r.complete);
+    try testing.expect(ini.e1 == null);
+    try testing.expect(std.mem.allEqual(u8, kp_bytes[0..@sizeOf(mlkem.MLKem512.KeyPair)], 0));
+}
+
+test "applyHfs and applyPsk at run time: names join with '+', a base inside the same Storage survives, custom patterns are refused where HFS cannot place a token" {
+    var st: patterns.Storage = .{};
+    // `a` lives in `st`; applyPsk rewrites `st` while reading it.
+    const a = try st.applyHfs(patterns.XX);
+    try testing.expectEqualStrings("XXhfs", a.name);
+    const b = try st.applyPsk(a, &.{3});
+    try testing.expectEqualStrings("XXhfs+psk3", b.name);
+    try testing.expectEqualSlices(Token, &.{ .e, .e1 }, b.message_patterns[0]);
+    try testing.expectEqualSlices(Token, &.{ .e, .ee, .ekem1, .s, .es }, b.message_patterns[1]);
+    try testing.expectEqualSlices(Token, &.{ .s, .se, .psk }, b.message_patterns[2]);
+    var st2: patterns.Storage = .{};
+    const c = try st2.applyPsk(patterns.XX, &.{3});
+    try testing.expectEqualStrings("XXpsk3", c.name);
+    const d = try st2.applyHfs(c);
+    try testing.expectEqualStrings("XXpsk3+hfs", d.name);
+    try testing.expectEqualSlices(Token, &.{ .s, .se, .psk }, d.message_patterns[2]);
+    try testing.expectError(error.InvalidModifier, st2.applyPsk(d, &.{ 3, 1 }));
+
+    // HFS needs an `e`, an `ee` and two messages.
+    const one_msg: patterns.HandshakePattern = .{ .name = "X1", .message_patterns = &.{&.{ .e, .ee }} };
+    const no_e: patterns.HandshakePattern = .{ .name = "X2", .message_patterns = &.{ &.{.s}, &.{.ee} } };
+    const no_ee: patterns.HandshakePattern = .{ .name = "X3", .message_patterns = &.{ &.{.e}, &.{.e} } };
+    try testing.expectError(error.InvalidModifier, st.applyHfs(one_msg));
+    try testing.expectError(error.InvalidModifier, st.applyHfs(no_e));
+    try testing.expectError(error.InvalidModifier, st.applyHfs(no_ee));
+
+    // What a Storage cannot hold: 5 messages, a 33-byte name, a 9-token message; 8 tokens fit.
+    const five: patterns.HandshakePattern = .{ .name = "F", .message_patterns = &.{ &.{.e}, &.{ .e, .ee }, &.{.s}, &.{.s}, &.{.s} } };
+    const long: patterns.HandshakePattern = .{ .name = "LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL", .message_patterns = &.{ &.{.e}, &.{ .e, .ee } } };
+    const nine: patterns.HandshakePattern = .{ .name = "T", .message_patterns = &.{ &.{ .e, .e, .e, .e, .e, .e, .e, .e, .e }, &.{ .e, .ee } } };
+    const eight: patterns.HandshakePattern = .{ .name = "T", .message_patterns = &.{ &.{ .e, .e, .e, .e, .e, .e, .e, .e }, &.{ .e, .ee } } };
+    for ([_]patterns.HandshakePattern{ five, long, nine }) |bad| {
+        try testing.expectError(error.InvalidModifier, st.applyPsk(bad, &.{}));
+        try testing.expectError(error.InvalidModifier, st.applyHfs(bad));
+    }
+    try testing.expectEqual(@as(usize, 8), (try st.applyPsk(eight, &.{})).message_patterns[0].len);
+}
+
+test "hfs placement for patterns outside the catalog: e1 follows the first DH of any kind, ekem1 the first ee only, and a full message is refused" {
+    var st: patterns.Storage = .{};
+    // The rule of HFS §5 puts `e1` after the first DH of the first message that
+    // sends `e`, whichever DH that is (pre-message keys make `ss`, `se`, `ee`
+    // first legal); the DH itself must stay in front of it.
+    const first_dh = [_]Token{ .ee, .se, .ss };
+    inline for (first_dh) |dh| {
+        const p: patterns.HandshakePattern = .{ .name = "Z", .message_patterns = &.{ &.{ .e, dh, .s }, &.{ .e, .ee } } };
+        const q = try st.applyHfs(p);
+        const dh_at = std.mem.findScalar(Token, q.message_patterns[0], dh).?;
+        const e1_at = std.mem.findScalar(Token, q.message_patterns[0], .e1).?;
+        try testing.expect(e1_at > dh_at);
+    }
+    // `ekem1` goes after the FIRST `ee`, not a later one.
+    const two_ee: patterns.HandshakePattern = .{ .name = "Z", .message_patterns = &.{ &.{.e}, &.{ .e, .ee }, &.{.ee} } };
+    const q = try st.applyHfs(two_ee);
+    try testing.expectEqualSlices(Token, &.{ .e, .ee, .ekem1 }, q.message_patterns[1]);
+    try testing.expectEqualSlices(Token, &.{.ee}, q.message_patterns[2]);
+    // A message that would hold nine tokens: refused wherever the new token lands
+    // (before an existing one, between two inserts, at the end).
+    const full_mid: patterns.HandshakePattern = .{ .name = "Z", .message_patterns = &.{ &.{ .e, .s, .s, .s, .s, .s, .s, .s }, &.{ .e, .ee } } };
+    const full_end: patterns.HandshakePattern = .{ .name = "Z", .message_patterns = &.{ &.{ .s, .s, .s, .s, .s, .s, .s, .e }, &.{ .e, .ee } } };
+    const full_two: patterns.HandshakePattern = .{ .name = "Z", .message_patterns = &.{ &.{ .s, .s, .s, .s, .s, .e, .ee, .s }, &.{.e} } };
+    for ([_]patterns.HandshakePattern{ full_mid, full_end, full_two }) |bad|
+        try testing.expectError(error.InvalidModifier, st.applyHfs(bad));
+}
+
+test "a classical suite refuses an e1 token with no ekem1 as well, and abort leaves a valid default state (no null slice)" {
+    var hs: Classic.HandshakeState = undefined;
+    const e1_only: patterns.HandshakePattern = .{ .name = "NN", .message_patterns = &.{ &.{ .e, .e1 }, &.{ .e, .ee } } };
+    try testing.expectError(error.InvalidPattern, hs.init(e1_only, true, "", &.{}));
+
+    var hy: Hfs512.HandshakeState = undefined;
+    try hy.init(XXhfs, true, "", &.{ .s = &X25519.KeyPair.generate(testing.io) });
+    hy.abort();
+    try testing.expect(@intFromPtr(hy.psks.ptr) != 0);
+    try testing.expect(@intFromPtr(hy.pattern.message_patterns.ptr) != 0);
+    try testing.expectEqual(@as(usize, 0), hy.message_index);
 }
