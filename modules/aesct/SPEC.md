@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz n/a — fixed-size inputs only: `subWord` is checked over every byte value in every lane, and the contexts byte for byte against std's on 300 random keys per size · ct 2026-12-08 (ctgrind schedule / enc / dec, 0 in-file on AES-NI and on `CTGRIND_CPU=x86_64`) · panic 2026-12-08 (no length or index check is reachable from the API: every parameter is a fixed-size array)
 
-**Performance:** not measured
+**Performance:** key expansion on the software backend (`-Dcpu=x86_64`), aesct / std soft: AES-128 `initEnc` 1.97× (1114 vs 565 ns), `initDec` 1.08×; AES-256 `initEnc` 1.91× (1433 vs 748 ns), `initDec` 1.00× — slower by design (no table lookup keyed by the secret; once per key); on AES hardware both sides are std's `init` (measured 2026-12-09, in-process `AESCT_BENCH`, median of 7 interleaved rounds)
 
 **Known defects:** none recorded
 
@@ -127,6 +127,34 @@ card's `**Audit:**` line is the current review/mutation state.
   `soft_backend` (LOW: Darwin arm64's C backend reports hardware support with std's software impl); stale `aes192`
   text (LOW).
 
+## Performance
+
+Measured 2026-12-09, Intel i7-7920HQ @ 3.10 GHz, ReleaseFast, in the bench shield (`qap/bench/shield.sh`: the
+test binary on the bench cores, the desktop confined to core 2), Zig 0.17.1, build `-Dcpu=x86_64` so that std takes
+its software path (this host has AES-NI, where both sides would be std's `init`). Opt-in in-process test
+`bench key expansion` in `src/root.zig` (`AESCT_BENCH=1`): 7 interleaved rounds of 20 000 expansions of ours and of
+std's `Aes{128,256}.initEnc`/`initDec`, key changed every call from the previous context, ns per expansion, median
+with [min..max]. Run it with `AESCT_BENCH=1 scripts/modtest aesct -Doptimize=ReleaseFast -Dcpu=x86_64 --fresh`
+(the shield cannot nest inside modtest's scope: copy the test binary out of the cache and run it under
+`shield.sh -- <binary>`).
+
+| Context | aesct | std soft | ratio |
+|---|---|---|---|
+| AES-128 `initEnc` | 1113.7 [1097.3..1121.6] | 564.8 [557.1..584.9] | 1.97 |
+| AES-128 `initDec` | 1243.3 [1213.7..1288.3] | 1146.1 [1102.7..1179.6] | 1.08 |
+| AES-256 `initEnc` | 1432.8 [1426.2..1588.4] | 748.4 [738.0..820.8] | 1.91 |
+| AES-256 `initDec` | 1572.0 [1554.8..1587.3] | 1579.7 [1569.0..1601.4] | 1.00 |
+
+Both contexts include the schedule packing for the bitsliced rounds, and ours the dead-stack burn. The circuit costs
+about twice a table lookup for the forward schedule; the decryption schedule is dominated by the inverse-MixColumns
+pass in both, so the gap nearly closes. A key is expanded once per key or per message, against microseconds of
+bulk work, so this is the price of the constant-time contract, not a throughput limit.
+
+On AES hardware both sides call std's `init` (hardware key generation). Unshielded, an earlier build
+(sink on one byte of the context, so std's `initEnc` was partly dead-code-eliminated and is not comparable):
+ours 78 ns (AES-128 `initEnc`) / 96 ns (AES-256), the difference to std's hardware `init` being the dead-stack
+burn. Not a card figure.
+
 ## Backlog / deferred
 
 - **Scope survey** (SURVEY-PLAYBOOK.md): RustCrypto `aes` (fixsliced software backend, runtime AES-NI
@@ -137,5 +165,3 @@ card's `**Audit:**` line is the current review/mutation state.
   for the software backend (bodies ~20–26 KiB deep there; the probes were red before). The remaining direct std AES
   key expansions in the collection are test oracles. Every module that takes `aesgcm` (tls*, hpke, noise, mls, ssh,
   …) inherits the CT schedule. Open: a CI lane running the stack probes with `-Dcpu=x86_64` (none does today).
-- **Performance row** for `initEnc` against std's soft `initEnc` (the circuit costs more than a masked load
-  per byte; once per key).
