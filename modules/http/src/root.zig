@@ -616,6 +616,7 @@ test {
     _ = @import("audit_test.zig");
     _ = @import("client_mut_test.zig");
     _ = @import("stackprobe_test.zig");
+    _ = @import("wipespy_test.zig");
     _ = @import("mutation_b_test.zig");
     _ = @import("interceptor_test.zig");
     _ = @import("roundtrip_test.zig");
