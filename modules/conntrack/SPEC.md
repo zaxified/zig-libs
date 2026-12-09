@@ -322,7 +322,7 @@ conntrack-tools adds. The delete path is additionally proven end-to-end by the l
 
 ## Backlog / deferred
 
-- *BOUNCED (quiet-host):* **A live-dump comparison row** against ti-mo and florianl in a netns — a kernel tie; needs thousands of inserted flows; not measured. *Needs a quiet host: a measured claim needs a spread below the effect, and this host is shared.*
+- **A live-dump comparison row** against ti-mo (and florianl) in a netns -- a kernel tie, so the expected ratio is about 1; not measured, because no runner exists (checked 2026-12-08: `tools/` holds the pure-decode `bench.zig` and `go_bench`, whose header excludes a live dump). What is missing: `tools/livedump.zig` (inside `unshare -rn`, which needs no root: insert N = a few thousand flows through our `insert`, then time our `dump`), a second mode of `tools/go_bench` doing the same with ti-mo's `Conn.Dump`, and the same flows on both sides; florianl/go-conntrack is not in the offline Go module cache, so ti-mo is the only second side available. Effort: small (two programs, no `src/` change).
 
 ## Roadmap
 

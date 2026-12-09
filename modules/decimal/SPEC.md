@@ -186,6 +186,7 @@ in constant time instead of attempting an astronomical allocation. Round-trippin
   mutants (the 11-27 ones of `power`, plus 3 on the new `down` check), 33 killed (1 by hang), 7 with the 11-27
   verdicts unchanged (4 unobservable error-bound slack, 2 cost-only, the `abs_y == 0` guard).
 - **Bench:** `zig build bench-decimal` (`tools/bench.zig`, against libmpdec in `tools/mpdec_bench` and rust_decimal in `tools/rust_bench`); the figures are the card's `**Performance:**` line.
+- **`normalize` of `10^z` (measured 2026-12-08, bench shield, ReleaseFast, one pinned core, median of 7 per size, 3 invocations; other `hw` jobs were running beside it):** z = 12 500 / 25 000 / 50 000 / 100 000 / 200 000 zeros take 0.05 / 0.17-0.19 / 0.63-0.69 / 2.5-2.7 / 10.0-10.4 ms. The spread between invocations is 5-10 %, far below the 4x per doubling, so it is still quadratic in the zero count (`stripZeros` bisects with `std.math.big.int` divisions) -- but `max_coeff_digits` (200 000) bounds the worst case at about 10 ms, so a sub-quadratic division is not worth building for this (the earlier 15 ms for 50 000 zeros was Debug).
 - **Delta audit 2026-12-04 (src since the 2026-11-28 delta, base d797f7db0):** test-only. `sweep_test.zig` uses `testkit.fuzz.OnceFailing` in place of its hand-written fail-once allocators; no production line changed, so no mutants were generated. The card's counts are carried and its `src` refreshed.
 
 ## What is deliberately not done
@@ -199,7 +200,6 @@ in constant time instead of attempting an astronomical allocation. Round-trippin
 ## Backlog / deferred
 
 
-- *BOUNCED (quiet-host):* **`normalize` division is schoolbook:** 50,000 zeros take 15 ms in Debug and 4x zeros costs about 11x; a divide-and-conquer or Hensel exact division would make it linear. It is a timing claim (the A/B needs a quiet machine) and needs a sub-quadratic division that `std.math.big.int` does not have.
 
 ## Roadmap
 
