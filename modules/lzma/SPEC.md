@@ -178,10 +178,10 @@ None claimed: the data is public. There is no secret in this module.
   of them reaches.
 - The encoder of liblzma 5.8.1 is the reference; releases 5.8.2-5.8.4 were not compared (the
   system `xz` 5.8.3 gave identical bytes in the spot checks).
-- 2 mutation survivors are open: 283 and 288 (`helper2` limits). They differ only where the match finder misses a
-  match the rep0 chain finds (a depth-limited finder with a small `nice`), a shape no generated input has reached. The
-  2026-12-08 pass closed the other four of the six left by the 2026-12-04 triage (see *Survivor pass 2026-12-08*); the
-  card's counts move at the next mutation run, which re-scores these ids.
+- No encoder mutation survivor is open since 2026-12-09: 283 and 288 (`helper2` limits) were the last two and are killed
+  by `src/mutation_test.zig` (see *Survivor pass 2026-12-09*). They differ only where a depth-1 match finder misses a
+  rep0 chain that is longer than `nice`. The 2026-12-08 pass closed the other four of the six left by the 2026-12-04
+  triage (see *Survivor pass 2026-12-08*); the card's counts move at the next mutation run, which re-scores these ids.
 - Big-endian and 32-bit targets are not run; `meta.targets` is `linux64`.
 
 ## Verification
@@ -211,6 +211,7 @@ None claimed: the data is public. There is no secret in this module.
   decoder resets to 0, the encoder does not. 283/288 differ only if a rep0 chain longer than `nice_len` is not found by the finder at the
   following position (the parse loop breaks there when `find` reports >= `nice_len`), needing `depth` of 1 to 4, `nice` 5 to 12 and
   shadowing decoys; unreached by generated inputs at default depth.
+- **Survivor pass 2026-12-09:** 283 and 288 KILLED, each by a new test in `src/mutation_test.zig` with two inputs of 24 to 43 bytes, verified by applying the mutant by hand (the unmutated suite passes; 283 fails only `survivor 283`, 288 only `survivor 288`, each with a one-byte longer stream). The constructive attempt (a decoy younger than the rep0 source) was not needed: a seeded search (60000 inputs over 2 to 7 letters, copies at the previous distance with rare single-byte changes, `nice` 5 to 12, `depth` 1 to 4, hc3/hc4/bt3/bt4, levels 4 and 6, the mutant switched on in the same process) gave 127 differing inputs for 283 and 61 for 288, almost all of the printed ones at `depth` 1 (a few at 2 and 3). The difference needs a finder that misses the chain, in practice `depth` 1: the finder's one candidate is a younger decoy, so it does not report the rep0 chain and the parse does not stop at the next position; `literal + rep0` is then the only way to reach `cur + 1 + nice` along that chain, and the mutant stops one byte short. 288 is the same shape one rep earlier. Each input was shrunk to the shortest that still separates the mutant, and the expected stream is the digest of the xz 5.8.3 command line (`xz --format=lzma --lzma1=preset=P,mf=M,nice=N,depth=1,dict=65536`) on the same bytes; the unmutated encoder equals it. The earlier searches (2026-12-04) found nothing because they used the default depth and larger `nice`.
 - **Source re-pin 2026-12-04 (no run):** since the 2026-11-27 mutation run the only change under `src/` is `mutation_filters_test.zig`: its local one-failure allocator is replaced by `testkit.fuzz.OnceFailing` (same behaviour: fail exactly one allocation, serve the rest). No production line changed, so no mutant was run; the counts and their date are unchanged, the src hash moved.
 - **Delta mutation 2026-11-27 (`filters.zig` and the functions it touched; the LZMA coding core unchanged):**
   399 mutants, 376 killed (18 by hang), 23 equivalent. Expected values from the xz format spec and hand-worked
