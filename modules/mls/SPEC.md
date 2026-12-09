@@ -1639,7 +1639,8 @@ Gaps that are unverified rather than unbuilt:
 
 - **Post-quantum cipher suites** (PQ audit 2026-12-03): only RFC 9420's classical suites (0x0002/0x0003/0x0005/0x0007). draft-ietf-mls-pq-ciphersuites defines ML-KEM / X-Wing suites (with ML-DSA signatures); `hpke` already implements ML-KEM and X-Wing and std has ML-DSA, so the suites are mostly wiring plus the draft's test vectors. Waits for the draft's code points to settle (or an OpenMLS release that ships them, as the interop reference).
 
-- **Heap wipes before free are unobserved** (2026-11-25 delta mutation, mutants 22-24, 69, 87, 105, 108: the
-  secret tree's nodes and ratchets, sent-private records, application data, epoch history). In safe builds
-  `Allocator.free` overwrites the bytes first, so no test can see the wipe; a ReleaseFast test with a spy allocator
-  that checks the bytes at `free` would.
+- *Closed 2026-12-09:* the heap wipes before `free` (2026-11-25 delta mutants 22-24, 69, 87, 105, 108) are observed by
+  `src/wipespy_test.zig` (`testkit.WipeSpy`, ReleaseFast/ReleaseSmall only). Deleting all seven wipes fails all four tests.
+  Limit: the `EpochTree` test walks its three views (node array, application ratchet secret, handshake ratchet secret)
+  in one loop, so the ReleaseFast bite run showed the first one (mutant 22) failing; 23/24 are covered by the same
+  loop but were not shown failing on their own.

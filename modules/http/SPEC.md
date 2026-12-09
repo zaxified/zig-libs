@@ -767,10 +767,13 @@ Consumer build options (CONVENTIONS §4.2), for a server that never terminates T
 
 - **Test gaps the 2026-11-28 delta left as unobservable** (ids in that run's verdict table), still open: an h2
   `Upload` dropped before `finish`; `open_stream` failing or declining on a freshly dialed connection (a failing
-  allocator in the h2 glue, or a server advertising zero streams); the wipe of `tls_listener.Session.joiner` in
-  `destroy` — observable only with `testkit.WipeSpy` in an optimized build (`optimizedOnly`: Debug/Safe poison the
-  block before the spy sees it, so the gate's Debug run would skip it) and it needs a full `Options.config`; the
-  `seed` wipe in `create` is a dead-stack residue, a `testkit.stackprobe` case, not an allocator one.
+  allocator in the h2 glue, or a server advertising zero streams) — neither was attempted on 2026-12-09 (no run
+  budget). The wipe of `tls_listener.Session.joiner` in `destroy` is closed 2026-12-09 (`src/wipespy_test.zig`,
+  `testkit.WipeSpy`, ReleaseFast only; deleting the wipe fails it). The `seed` wipe in `create` is NOT: a ReleaseFast
+  `testkit.stackprobe` of `Session.create` with the seed as needle finds it (2 needle runs at 1119..1135 B) WITH the
+  wipe in place, because `DefaultCsprng.init`'s callee frames keep copies the function does not own, so the probe
+  cannot tell the wipe from them. Needed: a probe that burns below `create`'s own frame first, or a depth-resolved
+  needle report.
 
 ## Anchoring
 
