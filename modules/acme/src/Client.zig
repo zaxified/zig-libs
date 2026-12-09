@@ -4565,10 +4565,10 @@ test "integration: full issuance against a mock ACME CA (dogfood, JWS-verified)"
 
     const ca_thread = try std.Thread.spawn(.{}, serveWrap, .{&ca_server});
     defer ca_thread.join();
-    defer ca_server.shutdown();
+    defer ca_server.close(); // not shutdown(): it waits read_timeout_ms (10 s) on the idle keep-alive
     const ch_thread = try std.Thread.spawn(.{}, serveWrap, .{&challenge_server});
     defer ch_thread.join();
-    defer challenge_server.shutdown();
+    defer challenge_server.close(); // not shutdown(): it waits read_timeout_ms (10 s) on the idle keep-alive
 
     // ── the whole flow ──
     var cert = try client.obtain(&.{MockCa.domain});
@@ -4662,7 +4662,7 @@ test "integration: a wildcard certificate over DNS-01 against the mock CA" {
 
     const ca_thread = try std.Thread.spawn(.{}, serveWrap, .{&ca_server});
     defer ca_thread.join();
-    defer ca_server.shutdown();
+    defer ca_server.close(); // not shutdown(): it waits read_timeout_ms (10 s) on the idle keep-alive
 
     var cert = try client.obtain(&.{"*." ++ MockCa.domain});
     defer cert.deinit(testing.allocator);
@@ -5359,10 +5359,10 @@ test "integration: ES384 account key and ES384 certificate key through the whole
 
     const ca_thread = try std.Thread.spawn(.{}, serveWrap, .{&ca_server});
     defer ca_thread.join();
-    defer ca_server.shutdown();
+    defer ca_server.close(); // not shutdown(): it waits read_timeout_ms (10 s) on the idle keep-alive
     const ch_thread = try std.Thread.spawn(.{}, serveWrap, .{&challenge_server});
     defer ch_thread.join();
-    defer challenge_server.shutdown();
+    defer challenge_server.close(); // not shutdown(): it waits read_timeout_ms (10 s) on the idle keep-alive
 
     var cert = try client.obtainWith(&.{MockCa.domain}, .{ .replaces = "aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE" });
     defer cert.deinit(testing.allocator);
@@ -5739,7 +5739,7 @@ test "W2: an IPv6 identifier over HTTP-01 against the mock CA, typed ip with an 
     c.options.directory_url = lab.mock.dir_url;
     const ch_thread = try std.Thread.spawn(.{}, serveWrap, .{&challenge_server});
     defer ch_thread.join();
-    defer challenge_server.shutdown();
+    defer challenge_server.close(); // not shutdown(): it waits read_timeout_ms (10 s) on the idle keep-alive
 
     var cert = try c.obtain(&.{"2001:db8::7"});
     defer cert.deinit(testing.allocator);
@@ -5884,10 +5884,10 @@ test "W5: AcmeIssuer through the mock CA, HTTP-01 answered by the Manager's solv
     defer mock.deinitUrls();
     const ca_thread = try std.Thread.spawn(.{}, serveWrap, .{&ca_server});
     defer ca_thread.join();
-    defer ca_server.shutdown();
+    defer ca_server.close(); // not shutdown(): it waits read_timeout_ms (10 s) on the idle keep-alive
     const ch_thread = try std.Thread.spawn(.{}, serveWrap, .{&challenge_server});
     defer ch_thread.join();
-    defer challenge_server.shutdown();
+    defer challenge_server.close(); // not shutdown(): it waits read_timeout_ms (10 s) on the idle keep-alive
 
     var transport = http.Client.init(io, testing.allocator, .{});
     defer transport.deinit();

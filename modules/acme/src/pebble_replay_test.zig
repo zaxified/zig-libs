@@ -113,7 +113,7 @@ fn replayScenario(name: []const u8, domains: []const []const u8, challenge: acme
     const dir_url = try std.mem.print(&dir_buf, "{s}/dir", .{replay.base});
     const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
     defer thread.join();
-    defer server.shutdown();
+    defer server.close(); // not shutdown(): it waits read_timeout_ms (10 s) on the idle keep-alive
 
     var transport = http.Client.init(io, testing.allocator, .{});
     defer transport.deinit();
@@ -182,7 +182,7 @@ fn replayLifecycle() !void {
     const dir_url = try std.mem.print(&dir_buf, "{s}/dir", .{replay.base});
     const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
     defer thread.join();
-    defer server.shutdown();
+    defer server.close(); // not shutdown(): it waits read_timeout_ms (10 s) on the idle keep-alive
 
     var transport = http.Client.init(io, gpa, .{});
     defer transport.deinit();
@@ -280,7 +280,7 @@ fn replaySteps() !void {
     const dir_url = try std.mem.print(&dir_buf, "{s}/dir", .{replay.base});
     const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
     defer thread.join();
-    defer server.shutdown();
+    defer server.close(); // not shutdown(): it waits read_timeout_ms (10 s) on the idle keep-alive
 
     var transport = http.Client.init(io, gpa, .{});
     defer transport.deinit();
