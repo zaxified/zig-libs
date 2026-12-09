@@ -36,6 +36,16 @@
 //!    at 159 in-file contexts, every one downstream of the two AES-GCM tag
 //!    verdicts.
 //!
+//!  * `mldsa` — the ML-DSA signature adapter (`suite.MlDsa`, suite
+//!    `0x0020`, ML-DSA-44): keygen from a tainted seed through
+//!    `CipherSuite.signatureKeyPair`, then `SignWithLabel` under the tainted
+//!    secret key. The public key and the signature are marked defined (both
+//!    are public) before `VerifyWithLabel` checks them. The ML-DSA arithmetic
+//!    is std's; its contexts (ExpandA from rho, which the seed taints; the
+//!    FIPS 204 rejection loops; `sampleInBall` on c~; the hint packing) are
+//!    the reference's own and land outside the in-file pattern. The row
+//!    pins that the adapter and the module's signing path add none.
+//!
 //! Not measured here: TreeKEM path secrets and HPKE (`treekem`, `welcome`)
 //! — their KEM is the `hpke` module's, which carries its own rows.
 //!
@@ -51,7 +61,7 @@ const mls = @import("root.zig");
 
 const S = mls.suite.default;
 const KN = mls.secrettree.KeyNonce(S);
-const Target = enum { ks, tree, priv, group };
+const Target = enum { ks, tree, priv, group, mldsa };
 const G = mls.group.Group(S);
 const Taint = enum { yes, no };
 
@@ -264,6 +274,22 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 if (got.sender != 0 or !std.mem.eql(u8, got.authenticated_data, "aad")) return error.WrongMessage;
                 std.debug.print("ctgrind_result={x}\n", .{got.data});
             }
+        },
+        .mldsa => {
+            const M = mls.suite.Mls128XWingChaCha20Poly1305Sha384MlDsa44;
+            const pa = std.heap.page_allocator; // global-alloc-ok: one-shot ctgrind diagnostic binary, the ML-DSA key pair outgrows the 64 KiB buffer
+            var seed = secretBytes(32, "ctgrind-mls-mldsa-seed-v1");
+            taintBytes(taint, &seed);
+            const kp = try pa.create(M.Sig.KeyPair);
+            defer pa.destroy(kp);
+            try M.signatureKeyPair(&seed, kp);
+            // The public key is published.
+            std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(&kp.public_key));
+            var sig = try mls.crypto.SignWithLabel(M, kp, "ctgrind label", "ctgrind content under a tainted ML-DSA key");
+            std.debug.print("ctgrind_result={x}\n", .{sig.bytes});
+            std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(&sig));
+            try mls.crypto.VerifyWithLabel(M, kp.public_key, "ctgrind label", "ctgrind content under a tainted ML-DSA key", sig);
+            std.crypto.secureZero(u8, std.mem.asBytes(kp));
         },
     }
 }

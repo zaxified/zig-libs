@@ -432,6 +432,7 @@ test {
     _ = @import("stackprobe_test.zig");
     _ = @import("stackprobe2_test.zig");
     _ = @import("stackprobe_pq_test.zig");
+    _ = @import("stackprobe_mldsa_test.zig");
     _ = @import("wipespy_test.zig");
 }
 

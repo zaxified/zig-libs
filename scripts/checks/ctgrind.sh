@@ -292,7 +292,7 @@ declare -A TARGETS=(
     [olm]="session account codec"
     [omemo]="session device codec"
     # ── 2026-10-10: ct-wave: MLS key schedule, secret tree, PrivateMessage ──
-    [mls]="ks tree priv group"
+    [mls]="ks tree priv group mldsa"
     # ── 2026-10-10: ct-wave: OTP shared secret, codes, otpauth URI ──
     [otp]="code uri"
     # ── 2026-10-10: ct-wave: AES Key Wrap KEK + wrapped key ──
@@ -855,6 +855,7 @@ declare -A PATTERN=(
     [mls/tree]='keyschedule[.]zig|secrettree[.]zig|framing[.]zig|crypto[.]zig|codec[.]zig|content[.]zig|suite[.]zig|burn[.]zig|root[.]zig'
     [mls/priv]='keyschedule[.]zig|secrettree[.]zig|framing[.]zig|crypto[.]zig|codec[.]zig|content[.]zig|suite[.]zig|burn[.]zig|root[.]zig'
     [mls/group]='group[.]zig|keyschedule[.]zig|secrettree[.]zig|framing[.]zig|crypto[.]zig|codec[.]zig|content[.]zig|suite[.]zig|burn[.]zig|root[.]zig'
+    [mls/mldsa]='crypto[.]zig|codec[.]zig|suite[.]zig|burn[.]zig|root[.]zig'
     [otp/code]='root[.]zig|burn[.]zig'
     [otp/uri]='root[.]zig|otpauth[.]zig|burn[.]zig'
     [aeskw/wrap]='root[.]zig|burn[.]zig'
@@ -1302,6 +1303,7 @@ declare -A LABEL=(
     [mls/tree]='mls secret tree + ratchets (encryption secret tainted)'
     [mls/priv]='mls protectPrivate + decrypt (keys, sd secret, sig key tainted)'
     [mls/group]='mls Group.protectApplication (epoch secrets, sig key tainted) + untainted open'
+    [mls/mldsa]='mls ML-DSA-44 keygen + SignWithLabel (seed tainted), adapter over std'
     [otp/code]='otp hotp/totp/fmt/verify SHA-1/256/512 (secret tainted)'
     [otp/uri]='otp otpauth.format + totpCode (secret tainted)'
     [aeskw/wrap]='aeskw wrap/unwrap/tampered AES-128/192/256 (KEK+key tainted)'

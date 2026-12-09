@@ -226,6 +226,10 @@ pub fn CipherSuite(
         }
 
         fn signatureKeyPairBody(priv: *const [Nssk]u8, out: *Sig.KeyPair) !void {
+            // A pair too large for a by-value result under `kem_burn` (ML-DSA:
+            // up to ~105 KiB) is built in place.
+            if (comptime @hasDecl(Sig.KeyPair, "generateDeterministicInto") and !sig_is_ecdsa)
+                return Sig.KeyPair.generateDeterministicInto(out, priv);
             out.* = if (sig_is_ecdsa)
                 try Sig.KeyPair.fromSecretKey(try Sig.SecretKey.fromBytes(priv.*))
             else
@@ -410,6 +414,139 @@ pub const Mls256X448ChaCha20Poly1305Sha512Ed448 = CipherSuite(
     .mls_256_dhkemx448_chacha20poly1305_sha512_ed448,
 );
 
+/// FIPS 204 ML-DSA (pure, empty context — draft-ietf-mls-pq-ciphersuites-08
+/// §3.2) in the `std.crypto.sign.Ed25519` shape `CipherSuite` expects, over
+/// std's `std.crypto.sign.mldsa` (owner 2026-12-09: no fork, no vendoring).
+/// Public keys travel as `pkEncode` and signatures as `sigEncode` output,
+/// raw. The private key the interop shape carries (`seed_length`) is the
+/// 32-byte FIPS 204 seed ξ; the draft does not fix a private-key format and
+/// the seed is what draft-ietf-lamps-dilithium-certificates and
+/// draft-ietf-hpke-pq (for ML-KEM) serialize.
+///
+/// **Why a wrapper and not std's types directly.** std's ML-DSA is at the
+/// FIPS 204 reference level for constant time (valgrind 2026-12-09: every
+/// context public or an accepted rejection), but has no wipe and no burn:
+/// keygen leaves more than a whole secret key on the dead stack, and every
+/// signature leaves the whole rho' (the mask seed; with the public signature
+/// it gives s1). So keygen and signing run one frame down and are followed
+/// by `burn.stack` deep enough for std's frames (`keygen_burn`,
+/// `sign_burn`, measured by `stackprobe_mldsa_test.zig`), and signing goes
+/// through `SecretKey.signer()` (by pointer), never `KeyPair.sign` (which
+/// copies the whole key pair by value). Verification is public but reaches
+/// deeper than the module's `group_burn`; it is burned too (`verify_burn`)
+/// so the residue rule of the group-level probes still reads every frame.
+///
+/// Signing is DETERMINISTIC (FIPS 204's `rnd = {0}^32` variant), as every
+/// other suite's signing in this module is (`SignWithLabel` passes no
+/// noise). `PublicKey` and `Signature` hold the encodings only: std's
+/// `PublicKey` caches the expanded matrix A (up to 57 KiB for ML-DSA-87),
+/// which would make every by-value public key in the group code that large.
+///
+/// Stack: std's keygen touches 336/571/900 KiB (44/65/87), so an ML-DSA
+/// suite needs a thread stack of at least ~1.2 MiB.
+pub fn MlDsa(comptime M: type, comptime keygen_burn: usize, comptime sign_burn: usize, comptime verify_burn: usize) type {
+    return struct {
+        pub const Std = M;
+
+        pub const PublicKey = struct {
+            bytes: [encoded_length]u8,
+
+            pub const encoded_length = M.PublicKey.encoded_length;
+
+            /// Every byte string of this length is a `pkEncode` output
+            /// (FIPS 204 `pkDecode` cannot fail), so this only copies; the
+            /// error union is the `std.crypto.sign` shape.
+            pub fn fromBytes(b: [encoded_length]u8) error{}!PublicKey {
+                return .{ .bytes = b };
+            }
+
+            pub fn toBytes(pk: PublicKey) [encoded_length]u8 {
+                return pk.bytes;
+            }
+        };
+
+        pub const Signature = struct {
+            bytes: [encoded_length]u8,
+
+            pub const encoded_length = M.Signature.encoded_length;
+
+            /// The encoding is checked at `verify` (a malformed hint fails
+            /// verification there, FIPS 204 `sigDecode`).
+            pub fn fromBytes(b: [encoded_length]u8) Signature {
+                return .{ .bytes = b };
+            }
+
+            pub fn toBytes(sig: Signature) [encoded_length]u8 {
+                return sig.bytes;
+            }
+
+            pub fn verify(sig: Signature, msg: []const u8, pk: PublicKey) error{SignatureVerificationFailed}!void {
+                return burn.run(verify_burn, error{SignatureVerificationFailed}!void, verifyBody, .{ &sig.bytes, msg, &pk.bytes });
+            }
+
+            fn verifyBody(sig: *const [encoded_length]u8, msg: []const u8, pk: *const [PublicKey.encoded_length]u8) error{SignatureVerificationFailed}!void {
+                const s = M.Signature.fromBytes(sig.*) catch return error.SignatureVerificationFailed;
+                const k = M.PublicKey.fromBytes(pk.*) catch return error.SignatureVerificationFailed;
+                s.verify(msg, k) catch return error.SignatureVerificationFailed;
+            }
+        };
+
+        pub const KeyPair = struct {
+            public_key: PublicKey,
+            /// std's expanded secret key (with its NTT caches and A). The
+            /// owner wipes it (`std.crypto.secureZero` over the pair).
+            secret_key: M.SecretKey,
+
+            pub const seed_length = M.seed_length;
+
+            /// FIPS 204 `ML-DSA.KeyGen_internal(ξ)`. Error union for the
+            /// `std.crypto.sign` shape; it never fails. The result is
+            /// copied out of this frame: a caller that must not hold a
+            /// second copy uses `generateDeterministicInto`.
+            pub fn generateDeterministic(seed: [seed_length]u8) error{}!KeyPair {
+                var kp: KeyPair = undefined;
+                generateDeterministicInto(&kp, &seed);
+                return kp;
+            }
+
+            /// `generateDeterministic` with the seed by pointer and the pair
+            /// through `out` only, std's frames burned.
+            pub fn generateDeterministicInto(out: *KeyPair, seed: *const [seed_length]u8) void {
+                burn.run(keygen_burn, void, keygenBody, .{ out, seed });
+            }
+
+            fn keygenBody(out: *KeyPair, seed: *const [seed_length]u8) void {
+                const keys = M.newKeyFromSeed(seed);
+                out.secret_key = keys.sk;
+                out.public_key = .{ .bytes = keys.pk.toBytes() };
+            }
+
+            /// `ML-DSA.Sign` with the empty context, deterministic when
+            /// `noise` is null, hedged with it.
+            pub fn sign(kp: *const KeyPair, msg: []const u8, noise: ?[M.noise_length]u8) error{}!Signature {
+                var out: Signature = undefined;
+                burn.run(sign_burn, void, signBody, .{ &out, kp, msg, if (noise) |*n| n else null });
+                return out;
+            }
+
+            fn signBody(out: *Signature, kp: *const KeyPair, msg: []const u8, noise: ?*const [M.noise_length]u8) void {
+                // `signer` fails only on a context over 255 bytes; this one is empty.
+                var s = kp.secret_key.signer(if (noise) |n| n.* else null) catch unreachable;
+                s.update(msg);
+                out.* = .{ .bytes = s.finalize().toBytes() };
+            }
+        };
+    };
+}
+
+/// ML-DSA-44/65/87 for the `0x0020`-`0x0022` suites. Burn sizes: the stack
+/// std's calls touched (2026-12-09, Zig 0.17.1 ReleaseFast: keygen
+/// 336/571/900 KiB, `signer()+finalize` 111/157/251 KiB, `verify`
+/// 132/217/372 KiB) rounded up, checked by `stackprobe_mldsa_test.zig`.
+pub const MlDsa44 = MlDsa(std.crypto.sign.mldsa.MLDSA44, 384 * 1024, 128 * 1024, 160 * 1024);
+pub const MlDsa65 = MlDsa(std.crypto.sign.mldsa.MLDSA65, 640 * 1024, 192 * 1024, 240 * 1024);
+pub const MlDsa87 = MlDsa(std.crypto.sign.mldsa.MLDSA87, 1024 * 1024, 288 * 1024, 400 * 1024);
+
 // ── post-quantum KEM suites (draft-ietf-mls-pq-ciphersuites-08) ─────────
 
 /// One of `hpke`'s post-quantum KEMs (draft-ietf-hpke-pq: ML-KEM-768/1024
@@ -541,10 +678,21 @@ pub const Mls128MlKem768Aes256GcmSha384P256 = CipherSuite(PqKem(hpke.MlKem768Kem
 /// `0x0017` = `MLS_192_MLKEM1024_AES256GCM_SHA384_P384` (KEM `0x0042`).
 pub const Mls192MlKem1024Aes256GcmSha384P384 = CipherSuite(PqKem(hpke.MlKem1024Kem), aesgcm.Aes256Gcm, HkdfSha384, Sha384, p384.EcdsaP384Sha384, .mls_192_mlkem1024_aes256gcm_sha384_p384);
 
-/// The post-quantum KEM suites of draft-ietf-mls-pq-ciphersuites-08 this
-/// module instantiates (the ML-DSA ones, `0x0020`-`0x0022`, are not yet).
-/// Kept apart from `supported`: RFC 9420's interop vectors cover none of
-/// them, and their code points are requested, not assigned.
+// ── post-quantum signature suites (draft-ietf-mls-pq-ciphersuites-08) ───
+
+/// `0x0020` = `MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44`:
+/// X-Wing (KEM `0x647a`) + HKDF-SHA384 + ChaCha20-Poly1305 + SHA-384 +
+/// ML-DSA-44.
+pub const Mls128XWingChaCha20Poly1305Sha384MlDsa44 = CipherSuite(PqKem(hpke.MlKem768X25519Kem), hpke.ChaCha20Poly1305, HkdfSha384, Sha384, MlDsa44, .mls_128_mlkem768x25519_chacha20poly1305_sha384_mldsa44);
+/// `0x0021` = `MLS_192_MLKEM768_AES256GCM_SHA384_MLDSA65` (KEM `0x0041`).
+pub const Mls192MlKem768Aes256GcmSha384MlDsa65 = CipherSuite(PqKem(hpke.MlKem768Kem), aesgcm.Aes256Gcm, HkdfSha384, Sha384, MlDsa65, .mls_192_mlkem768_aes256gcm_sha384_mldsa65);
+/// `0x0022` = `MLS_256_MLKEM1024_AES256GCM_SHA384_MLDSA87` (KEM `0x0042`).
+pub const Mls256MlKem1024Aes256GcmSha384MlDsa87 = CipherSuite(PqKem(hpke.MlKem1024Kem), aesgcm.Aes256Gcm, HkdfSha384, Sha384, MlDsa87, .mls_256_mlkem1024_aes256gcm_sha384_mldsa87);
+
+/// The post-quantum suites of draft-ietf-mls-pq-ciphersuites-08, all eleven
+/// (`0x0010`-`0x0017` with classical signatures, `0x0020`-`0x0022` with
+/// ML-DSA). Kept apart from `supported`: RFC 9420's interop vectors cover
+/// none of them, and their code points are requested, not assigned.
 pub const pq_supported = .{
     Mls128XWingAes128GcmSha256Ed25519,
     Mls128XWingAes256GcmSha384Ed25519,
@@ -554,6 +702,9 @@ pub const pq_supported = .{
     Mls128MlKem768Aes256GcmSha384Ed25519,
     Mls128MlKem768Aes256GcmSha384P256,
     Mls192MlKem1024Aes256GcmSha384P384,
+    Mls128XWingChaCha20Poly1305Sha384MlDsa44,
+    Mls192MlKem768Aes256GcmSha384MlDsa65,
+    Mls256MlKem1024Aes256GcmSha384MlDsa87,
 };
 
 /// The suite a caller with no suite-negotiation needs of its own should
@@ -729,6 +880,9 @@ test "PQ suites: draft-ietf-mls-pq-ciphersuites-08 Table 2 (KEM, KDF, AEAD, hash
         .{ Mls128MlKem768Aes256GcmSha384Ed25519, 0x0015, 0x0041, 48, 32 },
         .{ Mls128MlKem768Aes256GcmSha384P256, 0x0016, 0x0041, 48, 32 },
         .{ Mls192MlKem1024Aes256GcmSha384P384, 0x0017, 0x0042, 48, 32 },
+        .{ Mls128XWingChaCha20Poly1305Sha384MlDsa44, 0x0020, 0x647a, 48, 32 },
+        .{ Mls192MlKem768Aes256GcmSha384MlDsa65, 0x0021, 0x0041, 48, 32 },
+        .{ Mls256MlKem1024Aes256GcmSha384MlDsa87, 0x0022, 0x0042, 48, 32 },
     };
     inline for (rows) |r| {
         const S = r[0];
@@ -760,4 +914,60 @@ test "PqKem: the seed is the serialized private key; fromParts refuses a key tha
     other[0] ^= 1;
     try testing.expectError(error.PrivateKeyMismatch, K.fromParts(&c, &a.secret_key, &other));
     try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&c), 0));
+}
+
+test "ML-DSA suites: widths are FIPS 204's, signing is std's deterministic ML-DSA byte for byte, verify refuses what it must" {
+    // FIPS 204 Table 2: public key / signature bytes for ML-DSA-44/65/87.
+    const rows = .{
+        .{ Mls128XWingChaCha20Poly1305Sha384MlDsa44, 1312, 2420 },
+        .{ Mls192MlKem768Aes256GcmSha384MlDsa65, 1952, 3309 },
+        .{ Mls256MlKem1024Aes256GcmSha384MlDsa87, 2592, 4627 },
+    };
+    inline for (rows) |r| {
+        const S = r[0];
+        const M = S.Sig.Std;
+        try testing.expect(!S.sig_is_ecdsa);
+        try testing.expectEqual(@as(usize, r[1]), S.Nspk);
+        try testing.expectEqual(@as(usize, r[2]), S.Nx);
+        try testing.expectEqual(@as(usize, 32), S.Nssk);
+        try testing.expect(S.Hash == Sha384);
+
+        const seed: [32]u8 = @splat(0x5a);
+        const kp = try std.heap.page_allocator.create(S.Sig.KeyPair); // global-alloc-ok: a large test value off the stack
+        defer std.heap.page_allocator.destroy(kp); // global-alloc-ok: see above
+        try S.signatureKeyPair(&seed, kp);
+        const ref = try std.heap.page_allocator.create(M.KeyPair); // global-alloc-ok: see above
+        defer std.heap.page_allocator.destroy(ref); // global-alloc-ok: see above
+        ref.* = try M.KeyPair.generateDeterministic(seed);
+        try testing.expectEqualSlices(u8, &ref.public_key.toBytes(), &S.encodePublicKey(kp.public_key));
+        // The by-value path gives the same pair.
+        const kp2 = try S.Sig.KeyPair.generateDeterministic(seed);
+        try testing.expectEqualSlices(u8, &kp.public_key.bytes, &kp2.public_key.bytes);
+
+        const msg = "MLS 1.0 sign content";
+        const sig = try kp.sign(msg, null);
+        const want = try ref.sign(msg, null);
+        try testing.expectEqualSlices(u8, &want.toBytes(), S.encodeSignature(sig).slice());
+        const pk = try S.decodePublicKey(&S.encodePublicKey(kp.public_key));
+        const back = try S.decodeSignature(S.encodeSignature(sig).slice());
+        try back.verify(msg, pk);
+        // Hedged signing differs and still verifies.
+        const hedged = try kp.sign(msg, @splat(7));
+        try testing.expect(!std.mem.eql(u8, &hedged.bytes, &sig.bytes));
+        try hedged.verify(msg, pk);
+
+        try testing.expectError(error.SignatureVerificationFailed, back.verify("MLS 1.0 sign contenu", pk));
+        var flipped = sig;
+        flipped.bytes[5] ^= 1;
+        try testing.expectError(error.SignatureVerificationFailed, flipped.verify(msg, pk));
+        const other = try S.Sig.KeyPair.generateDeterministic(@splat(0xa5));
+        try testing.expectError(error.SignatureVerificationFailed, sig.verify(msg, other.public_key));
+        // A hint field that is not a valid encoding (FIPS 204 sigDecode:
+        // the last k bytes are non-decreasing indices) fails, not panics.
+        var bad = sig;
+        @memset(bad.bytes[bad.bytes.len - 8 ..], 0xff);
+        try testing.expectError(error.SignatureVerificationFailed, bad.verify(msg, pk));
+        try testing.expectError(error.WrongKeyLength, S.decodeSignature(S.encodeSignature(sig).slice()[0 .. S.Nx - 1]));
+        try testing.expectError(error.WrongKeyLength, S.decodePublicKey(S.encodePublicKey(kp.public_key)[1..]));
+    }
 }

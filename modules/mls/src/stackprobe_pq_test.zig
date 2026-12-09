@@ -29,6 +29,10 @@ const probed = .{
     suite.Mls128MlKem768P256Aes128GcmSha256P256,
     suite.Mls192MlKem1024P384Aes256GcmSha384P384,
     suite.Mls192MlKem1024Aes256GcmSha384P384,
+    // The ML-DSA suites: fromWelcome verifies ML-DSA signatures, whose
+    // frames reach below `group_burn` (`suite.MlDsa.verify_burn`).
+    suite.Mls128XWingChaCha20Poly1305Sha384MlDsa44,
+    suite.Mls256MlKem1024Aes256GcmSha384MlDsa87,
 };
 
 fn Fixture(comptime S: type) type {

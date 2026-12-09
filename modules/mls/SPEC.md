@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-08-11 · mutation 2026-12-05 (213/239, 26 eq) · src 7fa3628e520246e4
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean at `.scale` 8 = 25,000 runs each — a run is a whole group exchange, MLS_FUZZ) · ct 2026-10-10 (ctgrind: key schedule, secret tree + ratchets, PrivateMessage protect/decrypt, since 2026-11-21 `Group.protectApplication` from a real group; `ks` 0 / `tree` 0 / `priv` 2 / `group` 0 in-file — AEAD tag verdicts; signing on `ct25519.signEd25519` since 2026-11-25; TreeKEM/HPKE via hpke)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean at `.scale` 8 = 25,000 runs each — a run is a whole group exchange, MLS_FUZZ) · ct 2026-10-10 (ctgrind: key schedule, secret tree + ratchets, PrivateMessage protect/decrypt, since 2026-11-21 `Group.protectApplication` from a real group; `ks` 0 / `tree` 0 / `priv` 2 / `group` 0 in-file — AEAD tag verdicts; `mldsa` ≤ 57, all std ML-DSA reference-level rejection/public contexts (2026-12-09); signing on `ct25519.signEd25519` since 2026-11-25; TreeKEM/HPKE via hpke)
 **Performance:** ref 0.49–0.72× OpenMLS 0.9.0 (openmls_rust_crypto 0.6.0) · fastest ? (measured 2026-11-25 in the bench shield, 5 rounds, wall time; suite 0x0001 application messages: protect+open 64 B 0.64×, 1 KiB 0.67×, 16 KiB 0.72×, protect alone 64 B 0.49×, 16 KiB 0.68×; Ed25519 on `ct25519` since 2026-11-25)
 
 **Known defects:** none recorded
@@ -1258,8 +1258,8 @@ ML-KEM-1024 (`0x0042`) with ECDSA-P384; KDF/AEAD/hash exactly per the
 table (HKDF-SHA256 + AES-128-GCM for `0x0010`/`0x0012`, HKDF-SHA384 +
 AES-256-GCM for the rest). They live in `suite.pq_supported`, NOT in
 `suite.supported`: RFC 9420's interop vectors cover none of them and the
-draft publishes none. The ML-DSA suites (`0x0020`-`0x0022`) are named in
-`CipherSuiteId` but not instantiated (→ Backlog).
+draft publishes none. The ML-DSA suites (`0x0020`-`0x0022`) followed the
+same day (§ Post-quantum signature suites).
 
 **The KEM adapter.** `suite.PqKem(K)` puts an `hpke` PQ KEM in the shape
 the module uses: `KeyPair.secret_key` is the serialized private key, which
@@ -1314,6 +1314,69 @@ pair, both halves of the external init, `DecryptWithLabel`/
 `EncryptWithLabel` and `Group.fromWelcome` under four PQ suites — clean,
 no needle and no residue; these calls reach 91..212 KiB deep, the deepest
 burns being `hpke`'s/`mlkem`'s own below `mls`'s.
+
+## Post-quantum signature suites 0x0020 to 0x0022 (2026-12-09)
+
+draft-ietf-mls-pq-ciphersuites-08 Table 2: `0x0020` X-Wing (`0x647a`) +
+HKDF-SHA384 + ChaCha20-Poly1305 + SHA-384 + ML-DSA-44; `0x0021` ML-KEM-768
+(`0x0041`) + HKDF-SHA384 + AES-256-GCM + SHA-384 + ML-DSA-65; `0x0022`
+ML-KEM-1024 (`0x0042`) with the same + ML-DSA-87. The signature public key is
+FIPS 204 `pkEncode`, the signature `sigEncode`, the context empty (the MLS
+label in `SignContent` separates domains). They are in `suite.pq_supported`
+with the eight KEM suites, so every whole-group test of those runs them too.
+
+**The adapter, `suite.MlDsa(M, keygen_burn, sign_burn, verify_burn)`,** puts
+std's `std.crypto.sign.mldsa` in the shape `CipherSuite` expects (the way
+`Ed448` does for the `ed448` module). The owner's decision (2026-12-09): no
+fork and no vendoring of std's ML-DSA; mls calls it through wrappers. Why
+wrappers are needed was measured first (2026-12-09, a valgrind and dead-stack probe of std alone): std is at
+the FIPS 204 reference level for constant time, but wipes nothing. Keygen
+leaves more than a whole secret key on the dead stack, `KeyPair.sign` (key
+pair by value) a large copy, and every signature the whole rho' (the mask
+seed: with the public signature it gives s1, so one dead-stack read is a key
+recovery). The adapter therefore:
+
+- runs keygen (`newKeyFromSeed`), signing and verification one frame down
+  and burns below them: keygen 384/640/1024 KiB, sign 128/192/288 KiB, verify
+  160/240/400 KiB for 44/65/87. std touched 336/571/900, 111/157/251 and
+  132/217/372 KiB. Verification is public, but it reaches below `group_burn`,
+  and without its own burn the group-level probes could not apply the residue
+  rule;
+- signs through `SecretKey.signer()` (by pointer), never `KeyPair.sign`;
+- keeps `PublicKey` and `Signature` as their encodings. std's `PublicKey`
+  caches the matrix A (up to 57 KiB for ML-DSA-87), and the group code passes
+  public keys by value. Decoding happens inside `verify`; FIPS 204
+  `pkDecode` cannot fail, and a malformed signature (a bad hint encoding)
+  is `SignatureVerificationFailed`;
+- builds the pair in place in `CipherSuite.signatureKeyPair`
+  (`generateDeterministicInto`). An ML-DSA-87 `KeyPair` is about 105 KiB, too
+  large to return by value under `kem_burn`.
+
+Choices the draft leaves open: the private key in the `Nssk` shape is the
+32-byte seed ξ. That is the form draft-ietf-lamps-dilithium-certificates
+prefers, and draft-ietf-hpke-pq uses it for ML-KEM. Signing is
+DETERMINISTIC (FIPS 204's `rnd = {0}^32`), like every other suite's signing
+here: `SignWithLabel` passes no noise. The adapter accepts noise (hedged), so
+a caller signing directly can hedge. Stack: keygen alone needs about 900 KiB
+for ML-DSA-87, so these suites need a thread stack of at least ~1.2 MiB.
+
+**Anchoring.** No MLS vectors exist for these suites. Signing is pinned byte
+for byte to std's deterministic ML-DSA (KAT'd in std against FIPS 204 / ACVP),
+and the public key byte for byte to std's `newKeyFromSeed`. The widths are
+FIPS 204 Table 2's. Negative tests cover a changed message, a flipped
+signature bit, another key, a malformed hint field and wrong lengths. Every
+suite runs a whole group's life (Welcome, a path Commit, an external join,
+application data) and the admission test. Dead stack:
+`src/stackprobe_mldsa_test.zig` probes keygen through `signatureKeyPair`, the
+adapter's `sign` (deterministic and hedged), `SignWithLabel` and `verify`
+for all three levels. The needles are the seed, the secret key's own fields,
+and rho' and mu, recomputed from FIPS 204 Algorithm 7. Result: clean, no
+needle and no residue. `stackprobe_pq_test.zig` adds `Group.fromWelcome`
+under `0x0020`/`0x0022`, also clean. The hedged probe found the caller's
+`noise` argument above the burn: the by-value `?[32]u8` of the
+`std.crypto.sign` shape. That is not key material (rnd without K gives
+nothing), so it is not a needle, and mls passes no noise. Constant time: the
+`mldsa` ctgrind row (§ Verification).
 
 ## Threat model
 
@@ -1562,7 +1625,17 @@ content (ratchet selection by leaf index and generation, parsing, signature
 verification), 159 in-file contexts measured, each downstream of the two tag
 verdicts — data, not key. Expected counts are in
 `scripts/checks/ctgrind-expected.tsv` (native and `cpu=x86_64` rows). TreeKEM
-path secrets and HPKE are the `hpke` module's rows.
+path secrets and HPKE are the `hpke` module's rows. `mldsa` (suite `0x0020`,
+2026-12-09) taints the ML-DSA-44 seed through `signatureKeyPair` and
+`SignWithLabel`: 57 in-file contexts (pinned `<=57`), every one with its top
+frame in std's `ml_dsa.zig` and counted in-file only because the adapter's
+`suite.zig` frame is on its stack. By top frame: `expandS` 24 (`rej_eta` on
+the secret stream), `exceeds` 9 and `finalize`'s four `continue` tests (the
+FIPS 204 rejection checks, the same per-polynomial early exit as pq-crystals'
+`polyvecl_chknorm`), `packHint` 17 and `sampleInBall` 2 (the public
+signature and c~), `sampleUniformRejection` 1 (ExpandA from rho, public, the
+seed taints it). None is in mls's own code; the probe report of 2026-12-09
+(std ML-DSA at the reference level) has the same attribution.
 
 **Dead-stack probes** — `src/stackprobe_test.zig` (ReleaseFast) probes every
 public entry point that handles secrets for residue on the dead stack
@@ -1708,7 +1781,7 @@ Gaps that are unverified rather than unbuilt:
 
 ## Backlog / deferred
 
-- **Post-quantum cipher suites** (PQ audit 2026-12-03): ✅ 2026-12-09 the KEM half — `0x0010`-`0x0017` (§ Post-quantum cipher suites). Still open: (a) the ML-DSA suites `0x0020`-`0x0022` (ML-DSA-44/65/87, raw pkEncode, empty context) — std's `std.crypto.sign.mldsa` (`MLDSA44`/`65`/`87`) has the right shape. **Measured 2026-12-09 (Zig 0.17.1, ReleaseFast):** constant time is at the FIPS 204 reference level (every valgrind context is public: ExpandA from rho, c~, the packed signature; or an accepted rejection, `rej_eta` and the per-polynomial `chknorm` early exit as in pq-crystals). The dead stack is NOT clean: no wipe anywhere, so keygen leaves more than one whole secret key, `KeyPair.sign` (kp by value) a large copy, and EVERY signature leaves the whole rho' (the seed of the mask y, so key recovery from one read plus one signature). **Owner decision 2026-12-09: no fork, no vendoring.** mls calls std through `noinline` wrappers followed by `burn.stack(N)`, signs through `SecretKey.signer()` (pointer), never `KeyPair.sign`. Touched stack, the size N must cover: keygen 336/571/900 KB, `signer()+finalize` 111/157/251 KB (44/65/87). A stack probe in mls proves the burn; (b) interop against an implementation once one ships these code points (OpenMLS #2348); (c) moving them into `suite.supported` once IANA assigns the values.
+- **Post-quantum cipher suites** (PQ audit 2026-12-03): ✅ 2026-12-09 all eleven — the KEM half `0x0010`-`0x0017` and the ML-DSA suites `0x0020`-`0x0022` (§ Post-quantum cipher suites, § Post-quantum signature suites; std's ML-DSA behind burn wrappers, owner 2026-12-09: no fork). Still open: (a) interop against an implementation once one ships these code points (OpenMLS #2348); (b) moving them into `suite.supported` once IANA assigns the values; (c) hedged signing through `SignWithLabel` (needs an `Io` on the signing path; deterministic today, as for every suite).
 
 - *Closed 2026-12-09:* the heap wipes before `free` (2026-11-25 delta mutants 22-24, 69, 87, 105, 108) are observed by
   `src/wipespy_test.zig` (`testkit.WipeSpy`, ReleaseFast/ReleaseSmall only). Deleting all seven wipes fails the tests of all seven.
