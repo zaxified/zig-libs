@@ -66,6 +66,24 @@ test "TripleDes with k1 = k2 = k3 is single DES (SP 800-67 backward compatibilit
     }
 }
 
+// NIST "Block Cipher Modes of Operation - Electronic Codebook (ECB)", ECB-TDES
+// example, first case (Key1, Key2, Key3 all different = SP 800-67 Rev. 2 keying
+// option 1), page 1: https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Standards-and-Guidelines/documents/examples/TDES_ECB.pdf
+// SP 800-67 Rev. 2 itself has no worked example (Appendix B points to these
+// NIST example values). Independently confirmed with `openssl enc -des-ede3`.
+test "NIST ECB-TDES example (SP 800-67 Rev. 2 keying option 1), both directions" {
+    const t = des.TripleDes.init(hex(8, "0123456789ABCDEF") ++ hex(8, "23456789ABCDEF01") ++ hex(8, "456789ABCDEF0123"));
+    const pt = hex(32, "6BC1BEE22E409F96E93D7E117393172AAE2D8A571E03AC9C9EB76FAC45AF8E51");
+    const ct = hex(32, "714772F339841D34267FCC4BD2949CC3EE11C22A576A303876183F99C0B6DE87");
+    var out: [32]u8 = undefined;
+    var i: usize = 0;
+    while (i < 32) : (i += 8) t.encryptBlock(out[i..][0..8], pt[i..][0..8]);
+    try testing.expectEqualSlices(u8, &ct, &out);
+    i = 0;
+    while (i < 32) : (i += 8) t.decryptBlock(out[i..][0..8], ct[i..][0..8]);
+    try testing.expectEqualSlices(u8, &pt, &out);
+}
+
 test "TripleDes round trip over random keys and blocks" {
     var prng = std.Random.DefaultPrng.init(0xde5);
     const r = prng.random();

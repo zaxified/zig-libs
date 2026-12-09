@@ -71,7 +71,7 @@ with it.
   directions checked.
 - Round trips over random keys/blocks, in-place use, `wipe`, `decryptCbc` length errors.
 - S-box rows are permutations of 0..15.
-- No SP 800-67 worked TDEA example is included (the standard's text was not at hand).
+- NIST ECB-TDES example (three distinct keys, 4 blocks, both directions; SP 800-67 Rev. 2 has no example of its own and App. B points to NIST's example values: csrc.nist.gov `TDES_ECB.pdf`, first case), cross-checked with `openssl enc -des-ede3`.
 - `snmp`'s DES-CBC runs on this module since 2026-12-03 (its own table-driven DES, which
   ctgrind measured as not constant-time, is gone); `snmp` adds CBC encryption on top.
 - Review 2026-12-03 (Sonnet, independent): no high or medium finding. Low: `TripleDes.init`
@@ -98,7 +98,6 @@ with it.
 
 ## Backlog / deferred
 
-- SP 800-67 Rev. 2 TDEA example vector, if the text is available.
 - From the scope survey: encryption in CBC/ECB (M) stays out while no consumer writes DES.
 
 ## Open
