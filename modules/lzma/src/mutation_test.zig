@@ -1130,3 +1130,51 @@ test "survivor 197: the coder state is reset after a stored LZMA2 chunk that end
     // The shape this test needs (a stored chunk, then an LZMA chunk) actually occurred.
     try testing.expect(shaped >= 1);
 }
+
+// Mutants 283 and 288 (`helper2` limits, survivor pass 2026-12-09). Both bound how far the optimal parser
+// looks along the rep0 chain after one literal: `nice_len + 1` (a literal, then rep0) and
+// `len_test_2 + nice_len` (a rep, a literal, then rep0 again). The chain only matters beyond `nice_len`,
+// and the parse loop stops as soon as the match finder reports `nice_len` at the next position, so the two
+// limits are reached only when the finder does NOT see the chain: a depth-1 finder whose single candidate
+// is a younger decoy that shares a few bytes (and, with a small `nice`, a longer chain than `nice`).
+// Generated inputs at the default depth never get there. These four inputs were found by a seeded search
+// (small alphabets, copies at the previous distance, depth 1, nice 6 to 12), shrunk to the shortest that
+// still separates the mutant, and the digests are those of the xz 5.8.3 command line on the same bytes:
+//   xz --format=lzma --lzma1=preset=<p>,mf=<mf>,nice=<n>,depth=1,dict=65536 -c <input> | sha256sum
+// (`.lzma`, not `.xz`: a stored LZMA2 chunk would hide the parse). The unmutated encoder equals xz; the
+// mutant gives other bytes (283: 24 and 30 byte inputs; 288: 41 and 43 byte inputs).
+const DepthCase = struct { input: []const u8, spec: []const u8, len: usize, sha: []const u8 };
+
+fn expectXzBytes(cases: []const DepthCase) !void {
+    for (cases) |cs| {
+        const o = try lzma.interop_spec.parse(cs.spec);
+        const z = try lzma.compress(gpa, cs.input, .lzma_alone, .{ .lzma = o });
+        defer gpa.free(z);
+        testing.expectEqual(cs.len, z.len) catch |e| {
+            std.debug.print("{s} {s}\n", .{ cs.input, cs.spec });
+            return e;
+        };
+        const hex = sha256Hex(z);
+        testing.expectEqualStrings(cs.sha, &hex) catch |e| {
+            std.debug.print("{s} {s}\n", .{ cs.input, cs.spec });
+            return e;
+        };
+        const back = try lzma.decompress(gpa, z, .lzma_alone, .{});
+        defer gpa.free(back);
+        try testing.expectEqualSlices(u8, cs.input, back);
+    }
+}
+
+test "survivor 283: a literal then a rep0 chain longer than nice_len, with a depth-1 finder that misses it (xz 5.8.3)" {
+    try expectXzBytes(&.{
+        .{ .input = "abbbbbbbbabbbabbbbabbbab", .spec = "6,mf=hc3,nice=10,depth=1,dict=65536", .len = 30, .sha = "e7d0c836c3e81c92e12ca0ce9803baa1db1abf348ad72831eb658f92070375d6" },
+        .{ .input = "bbabababababaabbaaababababaaab", .spec = "6,mf=bt4,nice=9,depth=1,dict=65536", .len = 34, .sha = "46899be9f74dc0f47f68ba3f385a30cea8d06b93652bce2383170be96a1f81d7" },
+    });
+}
+
+test "survivor 288: a rep, a literal, then a rep0 chain longer than nice_len, with a depth-1 finder that misses it (xz 5.8.3)" {
+    try expectXzBytes(&.{
+        .{ .input = "ebbabcaccadcadcaabebaccadcadcccbbaecadcad", .spec = "6,mf=bt3,nice=6,depth=1,dict=65536", .len = 45, .sha = "215e4fa740b85b761824012cf4e4ffc022e921c2faf409ef50ea848ccc12fe3c" },
+        .{ .input = "eaaaaaaaaebaabeaabaaaabaaaaabaabbaaabaaaaab", .spec = "4,mf=bt4,nice=10,depth=1,dict=65536", .len = 41, .sha = "4a2988fb141312ec2f277e6908c7a78d3eedb83d7236dfbe24e96df36284d8e8" },
+    });
+}
