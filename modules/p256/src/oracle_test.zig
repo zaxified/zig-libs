@@ -343,6 +343,60 @@ test "GATED differential: mulCtWindowed edge scalars == portable CT ladder" {
     }
 }
 
+// s2n-bignum's aarch64 `p256_montjscalarmul` (SPEC.md § s2n-bignum on aarch64):
+// the same edges as the windowed core (s2n reduces the scalar mod n and negates
+// it past n/2 itself, so n − 1, n, n + 1 and 2^256 − 1 are its own edges), a
+// point with Z ≠ 1 (the projective → Jacobian entry and the way back), the
+// identity, and random points and scalars; `mul` must dispatch to it for a
+// point other than G. Outcome (point or `IdentityElement`) must match the ladder.
+test "s2n aarch64: mulCtS2n == portable CT ladder on edge and random scalars, Z != 1, identity" {
+    if (!group.s2n_arm64_active) return error.SkipZigTest;
+    const n: u256 = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551;
+    const edges = [_]u256{
+        0,                     1,                          2,                                                                  3,               15,          16,    17,    31, 32,    33,
+        (1 << 255),            (1 << 255) - 1,             (n - 1) / 2,                                                        (n - 1) / 2 + 1, (n + 1) / 2, n - 1, n - 2, n,  n + 1, n + 2,
+        std.math.maxInt(u256), std.math.maxInt(u256) - 16, 0x8421084210842108421084210842108421084210842108421084210842108421,
+    };
+    const g2 = P256.basePoint.dbl();
+    // Z != 1: an RCB sum keeps a projective Z; checked below that it is not 1.
+    const g3 = g2.add(P256.basePoint);
+    try std.testing.expect(!g3.z.equivalent(field.Fe.one));
+    const bases = [_]P256{ g2, g3 };
+    for (bases) |p| {
+        for (edges) |e| {
+            var sb: [32]u8 = undefined;
+            inline for (.{ std.builtin.Endian.big, std.builtin.Endian.little }) |endian| {
+                std.mem.writeInt(u256, &sb, e, endian);
+                const want = p.mulDoubleAddCt(sb, endian);
+                const got = P256.mulCtS2n(p, sb, endian);
+                const via_mul = p.mul(sb, endian);
+                if (want) |w| {
+                    try std.testing.expect(w.equivalent(try got));
+                    try std.testing.expect(w.equivalent(try via_mul));
+                } else |err| {
+                    try std.testing.expectError(err, got);
+                    try std.testing.expectError(err, via_mul);
+                }
+            }
+        }
+    }
+    var one: [32]u8 = @splat(0);
+    one[31] = 1;
+    try std.testing.expectError(error.IdentityElement, P256.mulCtS2n(P256.identityElement, one, .big));
+
+    var prng = std.Random.DefaultPrng.init(0x52E_9256_A64);
+    const rand = prng.random();
+    for (0..200) |_| {
+        var kb: [32]u8 = undefined;
+        var sb: [32]u8 = undefined;
+        rand.bytes(&kb);
+        rand.bytes(&sb);
+        const p = (P256.combMulBase(kb, .big) catch continue).add(P256.basePoint);
+        const want = p.mulDoubleAddCt(sb, .big) catch continue;
+        try std.testing.expect(want.equivalent(try P256.mulCtS2n(p, sb, .big)));
+    }
+}
+
 // Debug: 6.5 s for 256 draws isolated, again std's Debug `basePoint.mul`.
 // Only claim 2 below (the redirect changes no answer) is sampled; claims 1
 // and 3 are asserted unconditionally in every mode, and claim 3 is what a

@@ -3313,6 +3313,24 @@ test "P14 X25519: the aarch64 s2n block restores x0-x2, x19-x30, d8-d15 and sp, 
     try testing.expectEqualSlices(u8, &want, &out);
 }
 
+test "P12/P14 X25519: the s2n block clamps the scalar itself (bits 0-2, 254, 255), as its header says" {
+    // `sharedSecret` clamps before the block, so the block's own clamp is
+    // invisible through `scalarmult`; this calls it directly with scalars whose
+    // bit 254 is clear, low bits set and bit 255 set, against std (which
+    // clamps). Kills the "clamp dropped" mutants of both ports.
+    if (comptime !s2n_x25519_ok) return error.SkipZigTest;
+    const u = hex32("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+    var prng = std.Random.DefaultPrng.init(0x2554_5141);
+    for (0..16) |i| {
+        var k: [32]u8 = undefined;
+        prng.random().bytes(&k);
+        k[31] = (k[31] & 0x3f) | 0x80; // bit 254 clear, bit 255 set
+        k[0] |= @as(u8, @intCast(i % 7 + 1)); // some of bits 0-2 set
+        const want = try std.crypto.dh.X25519.scalarmult(k, u);
+        try testing.expectEqualSlices(u8, &want, &s2nLadder(&k, &u));
+    }
+}
+
 /// The P14 contract test's block: the s2n block's clobbers plus the
 /// callee-saved registers it plants canaries in (x29/x30 it restores itself).
 const arm64_contract_clobbers = blk: {

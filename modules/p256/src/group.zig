@@ -35,6 +35,7 @@ const field = @import("field.zig");
 const scalarmod = @import("scalar.zig");
 const burn = @import("burn.zig");
 const point_asm = @import("point_asm.zig");
+const s2n_p256_arm64 = @import("s2n_p256_arm64.zig");
 
 /// The point formulas run as one generated asm block each (`point_asm.zig`)
 /// wherever the Montgomery field core runs as asm; the Zig formulas below
@@ -58,6 +59,42 @@ pub var comb_calls_for_testing: if (builtin.is_test) usize else void = if (built
 /// detail: construct points with `fromSec1`, `fromAffineCoordinates` or the
 /// scalar multiplications, not by filling `x`, `y`, `z` with unvalidated field
 /// elements.
+/// s2n-bignum's aarch64 `p256_montjscalarmul` serves `mul` of a non-G point:
+/// little-endian aarch64 with Advanced SIMD, inline asm only where LLVM emits
+/// it (the self-hosted backends are for the edit loop only).
+const s2n_arm64 = builtin.cpu.arch == .aarch64 and builtin.zig_backend == .stage2_llvm and
+    std.Target.aarch64.featureSetHas(builtin.cpu.features, .neon);
+
+/// Whether `mul` runs `P256.mulCtS2n` in this build (tests and the harness).
+pub const s2n_arm64_active = s2n_arm64;
+
+/// What the aarch64 s2n block does not restore: x3..x17, every vector
+/// register, the flags and memory (it saves x19..x27 and x30 itself).
+const s2n_arm64_clobbers = blk: {
+    @setEvalBranchQuota(20_000);
+    var c: std.builtin.assembly.Clobbers = .{ .memory = true };
+    if (builtin.cpu.arch == .aarch64) {
+        c.nzcv = true;
+        for (3..18) |i| @field(c, std.fmt.comptimePrint("x{d}", .{i})) = true;
+        for (0..32) |i| @field(c, std.fmt.comptimePrint("v{d}", .{i})) = true;
+    }
+    break :blk c;
+};
+
+/// One `p256_montjscalarmul` call (`s2n_p256_arm64.zig`): `res` = scalar·point,
+/// Jacobian Montgomery words. ≈ 1.3 KiB below sp (the function's 992 B frame,
+/// a subroutine's frame and saved registers); `mul`'s `burn.mul_burn` covers
+/// it. Contract test: "s2n aarch64: the p256_montjscalarmul block restores ...".
+noinline fn s2nMontjscalarmul(res: *[12]u64, sc: *const [4]u64, pt: *const [12]u64) void {
+    if (comptime !s2n_arm64) unreachable;
+    asm volatile (s2n_p256_arm64.montjscalarmul
+        :
+        : [res] "{x0}" (res),
+          [sc] "{x1}" (sc),
+          [pt] "{x2}" (pt),
+        : s2n_arm64_clobbers);
+}
+
 pub const P256 = struct {
     x: Fe,
     y: Fe,
@@ -421,10 +458,45 @@ pub const P256 = struct {
         var is_g = p.isBasePointRepr();
         std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(&is_g));
         if (is_g) return combMulBaseUnburned(s_, endian);
+        if (comptime s2n_arm64) return mulCtS2n(p, s_, endian);
         if (comptime gate.fast_scalarmul_implemented) {
             return mulCtWindowed(p, s_, endian);
         }
         return mulDoubleAddCt(p, s_, endian);
+    }
+
+    /// CONSTANT-TIME variable-base multiply on s2n-bignum's formally verified
+    /// aarch64 `p256_montjscalarmul` (`s2n_p256_arm64.zig`, MIT-0; SPEC.md
+    /// § s2n-bignum on aarch64). The projective (X : Y : Z) goes in as the
+    /// Jacobian (XZ, YZ², Z) — the field is already in s2n's Montgomery domain
+    /// (R = 2^256) and canonical; s2n reduces the scalar mod n itself, keeps
+    /// every coordinate below p and returns a Jacobian (X, Y, Z) with Z = 0
+    /// exactly for the identity, mapped back to the projective (XZ, Y, Z³).
+    /// Constant time (s2n's own statement, read here): the only jumps are the
+    /// loop counter and the calls to its two local subroutines; the table
+    /// lookups and the sign are `csel` masks. Only on aarch64 LLVM builds
+    /// with Advanced SIMD (`s2n_arm64`); `pub` for the harness.
+    pub fn mulCtS2n(p: P256, s_: [32]u8, endian: std.builtin.Endian) IdentityElementError!P256 {
+        if (comptime !s2n_arm64) unreachable;
+        var sc: [4]u64 = undefined;
+        defer std.crypto.secureZero(u64, &sc);
+        for (&sc, 0..) |*w, i| w.* = std.mem.readInt(u64, s_[if (endian == .little) 8 * i else 24 - 8 * i..][0..8], endian);
+        var pt: [12]u64 = undefined;
+        const z2 = p.z.sq();
+        pt[0..4].* = p.x.mul(p.z).limbs;
+        pt[4..8].* = p.y.mul(z2).limbs;
+        pt[8..12].* = p.z.limbs;
+        var res: [12]u64 = undefined;
+        defer std.crypto.secureZero(u64, &res);
+        s2nMontjscalarmul(&res, &sc, &pt);
+        const z: Fe = .{ .limbs = res[8..12].* };
+        const q: P256 = .{
+            .x = (Fe{ .limbs = res[0..4].* }).mul(z),
+            .y = .{ .limbs = res[4..8].* },
+            .z = z.sq().mul(z),
+        };
+        try q.rejectIdentity();
+        return q;
     }
 
     /// Structural test for "this *is* the `basePoint` constant" -- three field
@@ -1902,3 +1974,166 @@ test "mulInto zeroes its output on error (mutation 2026-11-18)" {
     try std.testing.expectError(error.IdentityElement, P256.identityElement.mulInto(&out, &k, .big));
     try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&out), 0));
 }
+
+test "s2n aarch64: the p256_montjscalarmul block restores x0-x2, x19-x30, d8-d15 and sp, and leaves the frame above sp alone" {
+    // The wrapper contract `s2nMontjscalarmul` relies on
+    // (`tools/port_s2n_p256_arm64.py`; the ct25519 § P14 test's twin): LLVM may
+    // keep values in callee-saved registers (x19..x30 — x30 is also the link
+    // register of the block's local `bl` calls — the low halves of v8..v15), in
+    // the three input registers and in its frame across the block. Canaries
+    // are planted first and checked after, in any mode; the result is then
+    // held to the portable ladder.
+    if (comptime !s2n_arm64) return error.SkipZigTest;
+    const p = P256.basePoint.dbl().add(P256.basePoint);
+    var pt: [12]u64 = undefined;
+    pt[0..4].* = p.x.mul(p.z).limbs;
+    pt[4..8].* = p.y.mul(p.z.sq()).limbs;
+    pt[8..12].* = p.z.limbs;
+    const sc = [4]u64{ 0x0123456789abcdef, 0xfedcba9876543210, 0x0f1e2d3c4b5a6978, 0x7766554433221100 };
+    var res: [12]u64 = undefined;
+    const out = &res;
+    const k = &sc;
+    const u = &pt;
+    // Own 64-byte frame: [sp] canary, [sp+8] x29, [sp+16..40) x0..x2,
+    // [sp+40] x30, [sp+56] canary. x28 = sp, x19..x27, x29 and x30 =
+    // canary + 1..11, d8..d15 = x19..x26. x29/x30 are restored by hand.
+    const bad = asm volatile (
+        \\sub sp, sp, #64
+        \\movz x9, #0xc3c3
+        \\movk x9, #0x5a5a, lsl #16
+        \\movk x9, #0xc3c3, lsl #32
+        \\movk x9, #0x5a5a, lsl #48
+        \\str x9, [sp]
+        \\str x9, [sp, #56]
+        \\str x29, [sp, #8]
+        \\str x30, [sp, #40]
+        \\stp x0, x1, [sp, #16]
+        \\str x2, [sp, #32]
+        \\mov x28, sp
+        \\add x19, x9, #1
+        \\add x20, x9, #2
+        \\add x21, x9, #3
+        \\add x22, x9, #4
+        \\add x23, x9, #5
+        \\add x24, x9, #6
+        \\add x25, x9, #7
+        \\add x26, x9, #8
+        \\add x27, x9, #9
+        \\add x29, x9, #10
+        \\add x30, x9, #11
+        \\fmov d8, x19
+        \\fmov d9, x20
+        \\fmov d10, x21
+        \\fmov d11, x22
+        \\fmov d12, x23
+        \\fmov d13, x24
+        \\fmov d14, x25
+        \\fmov d15, x26
+        \\
+    ++ s2n_p256_arm64.montjscalarmul ++ "\n" ++
+        \\mov x10, #0
+        \\mov x11, sp
+        \\eor x11, x11, x28
+        \\orr x10, x10, x11
+        \\ldr x9, [sp]
+        \\ldr x11, [sp, #56]
+        \\eor x11, x11, x9
+        \\orr x10, x10, x11
+        \\movz x12, #0xc3c3
+        \\movk x12, #0x5a5a, lsl #16
+        \\movk x12, #0xc3c3, lsl #32
+        \\movk x12, #0x5a5a, lsl #48
+        \\eor x11, x9, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #1
+        \\eor x11, x19, x12
+        \\orr x10, x10, x11
+        \\fmov x11, d8
+        \\eor x11, x11, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #2
+        \\eor x11, x20, x12
+        \\orr x10, x10, x11
+        \\fmov x11, d9
+        \\eor x11, x11, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #3
+        \\eor x11, x21, x12
+        \\orr x10, x10, x11
+        \\fmov x11, d10
+        \\eor x11, x11, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #4
+        \\eor x11, x22, x12
+        \\orr x10, x10, x11
+        \\fmov x11, d11
+        \\eor x11, x11, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #5
+        \\eor x11, x23, x12
+        \\orr x10, x10, x11
+        \\fmov x11, d12
+        \\eor x11, x11, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #6
+        \\eor x11, x24, x12
+        \\orr x10, x10, x11
+        \\fmov x11, d13
+        \\eor x11, x11, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #7
+        \\eor x11, x25, x12
+        \\orr x10, x10, x11
+        \\fmov x11, d14
+        \\eor x11, x11, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #8
+        \\eor x11, x26, x12
+        \\orr x10, x10, x11
+        \\fmov x11, d15
+        \\eor x11, x11, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #9
+        \\eor x11, x27, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #10
+        \\eor x11, x29, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #11
+        \\eor x11, x30, x12
+        \\orr x10, x10, x11
+        \\ldp x11, x12, [sp, #16]
+        \\eor x11, x11, x0
+        \\orr x10, x10, x11
+        \\eor x12, x12, x1
+        \\orr x10, x10, x12
+        \\ldr x11, [sp, #32]
+        \\eor x11, x11, x2
+        \\orr x10, x10, x11
+        \\ldr x29, [sp, #8]
+        \\ldr x30, [sp, #40]
+        \\add sp, sp, #64
+        : [bad] "={x10}" (-> u64),
+        : [res] "{x0}" (out),
+          [k] "{x1}" (k),
+          [u] "{x2}" (u),
+        : s2n_arm64_contract_clobbers);
+    try std.testing.expectEqual(@as(u64, 0), bad);
+    const z: field.Fe = .{ .limbs = res[8..12].* };
+    const got: P256 = .{ .x = (field.Fe{ .limbs = res[0..4].* }).mul(z), .y = .{ .limbs = res[4..8].* }, .z = z.sq().mul(z) };
+    var sb: [32]u8 = undefined;
+    for (sc, 0..) |w, i| std.mem.writeInt(u64, sb[8 * i ..][0..8], w, .little);
+    try std.testing.expect(got.equivalent(try p.mulDoubleAddCt(sb, .little)));
+}
+
+/// The contract test's block: the s2n block's clobbers plus the callee-saved
+/// registers it plants canaries in (x29/x30 it restores itself).
+const s2n_arm64_contract_clobbers = blk: {
+    @setEvalBranchQuota(20_000);
+    var c = s2n_arm64_clobbers;
+    if (builtin.cpu.arch == .aarch64) {
+        for (19..29) |i| @field(c, std.fmt.comptimePrint("x{d}", .{i})) = true;
+        c.x10 = false; // the output register
+    }
+    break :blk c;
+};
