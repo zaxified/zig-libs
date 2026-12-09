@@ -12,22 +12,14 @@
 
 const std = @import("std");
 const testkit = @import("testkit");
-const common = @import("common.zig");
-const num = @import("num.zig");
 const protocol = @import("protocol.zig");
 const aux_info = @import("aux_info.zig");
 const keygen = @import("keygen.zig");
 const signing = @import("signing.zig");
-const pi_prm = @import("pi_prm.zig");
-const pi_mod = @import("pi_mod.zig");
-const pi_fac = @import("pi_fac.zig");
-const pi_enc_elg = @import("pi_enc_elg.zig");
-const pi_elog = @import("pi_elog.zig");
-const pi_aff_g = @import("pi_aff_g.zig");
 const pt = @import("protocol_test.zig");
 const hd = @import("hd.zig");
+const interop = @import("interop.zig");
 const tv = @import("testvec_test.zig");
-const Int = num.Int;
 const Writer = std.Io.Writer;
 const Secp256k1 = protocol.Secp256k1;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -45,11 +37,10 @@ const presign_signers = [_]u16{ 0, 2 };
 const sign_signers = [_]u16{ 1, 2 };
 const seed: u64 = 0x6367_676d_7024_5a00;
 
-// ── crate serde JSON ─────────────────────────────────────────────────────────────────
+// ── the run files ────────────────────────────────────────────────────────────────────
 
-/// Writes values the way the crate's serde derives do: `Integer` as
-/// `{"radix":16,"value":"<hex>"}`, `Point` as uncompressed SEC1 hex, `Scalar` as 32-byte
-/// hex, digests as arrays of numbers, `rid`/`decommit`/`rho_bytes` as hex strings.
+/// The few raw JSON pieces the run files need around the values `interop` writes (the
+/// crate's serde shapes live there, not here): literal text and lowercase hex strings.
 const Json = struct {
     w: *Writer,
 
@@ -70,131 +61,6 @@ const Json = struct {
         try j.w.writeByte('"');
         try j.hex(b);
         try j.w.writeByte('"');
-    }
-
-    fn bytesArray(j: Json, b: []const u8) !void {
-        try j.w.writeByte('[');
-        for (b, 0..) |x, k| {
-            if (k > 0) try j.w.writeByte(',');
-            try j.w.print("{d}", .{x});
-        }
-        try j.w.writeByte(']');
-    }
-
-    fn int(j: Json, x: *const Int) !void {
-        var buf: [num.bits / 8]u8 = undefined;
-        const mag = x.magnitudeBE(&buf);
-        try j.raw("{\"radix\":16,\"value\":\"");
-        if (x.isNeg()) try j.w.writeByte('-');
-        if (mag[0] < 16) {
-            try j.w.writeByte(digits[mag[0]]);
-        } else try j.hex(mag[0..1]);
-        try j.hex(mag[1..]);
-        try j.raw("\"}");
-    }
-
-    fn point(j: Json, p: *const [33]u8) !void {
-        const q = common.pointFromSec1(p) catch unreachable;
-        try j.raw("{\"curve\":\"secp256k1\",\"point\":\"");
-        try j.hex(&q.toUncompressedSec1());
-        try j.raw("\"}");
-    }
-
-    fn scalar(j: Json, s: *const [32]u8) !void {
-        try j.raw("{\"curve\":\"secp256k1\",\"scalar\":\"");
-        try j.hex(s);
-        try j.raw("\"}");
-    }
-
-    /// One value by pointer type: `*const Int`, `*const [33]u8` (point), `*const [32]u8`
-    /// (scalar), `bool`.
-    fn any(j: Json, v: anytype) !void {
-        const P = @TypeOf(v);
-        if (P == bool) {
-            try j.raw(if (v) "true" else "false");
-        } else switch (std.meta.Child(P)) {
-            Int => try j.int(v),
-            [33]u8 => try j.point(v),
-            [32]u8 => try j.scalar(v),
-            else => @compileError("Json.any: " ++ @typeName(P)),
-        }
-    }
-
-    /// `{"name": value, ...}` from a tuple of `.{ name, value }` pairs.
-    fn obj(j: Json, fields: anytype) !void {
-        try j.w.writeByte('{');
-        inline for (fields, 0..) |f, k| {
-            if (k > 0) try j.w.writeByte(',');
-            try j.w.print("\"{s}\":", .{f[0]});
-            try j.any(f[1]);
-        }
-        try j.w.writeByte('}');
-    }
-
-    fn ints(j: Json, xs: []const Int) !void {
-        try j.w.writeByte('[');
-        for (xs, 0..) |*x, k| {
-            if (k > 0) try j.w.writeByte(',');
-            try j.int(x);
-        }
-        try j.w.writeByte(']');
-    }
-
-    // paillier-zk `NiProof { commitment, proof }` and the bare Πprm proof.
-
-    fn prm(j: Json, p: *const pi_prm.Proof) !void {
-        try j.raw("{\"commitment\":");
-        try j.ints(&p.commitment);
-        try j.raw(",\"zs\":");
-        try j.ints(&p.zs);
-        try j.raw("}");
-    }
-
-    fn mod(j: Json, p: *const pi_mod.Proof) !void {
-        try j.raw("{\"commitment\":");
-        try j.obj(.{.{ "w", &p.commitment.w }});
-        try j.raw(",\"proof\":{\"points\":[");
-        for (&p.points, 0..) |*x, k| {
-            if (k > 0) try j.w.writeByte(',');
-            try j.obj(.{ .{ "x", &x.x }, .{ "a", x.a }, .{ "b", x.b }, .{ "z", &x.z } });
-        }
-        try j.raw("]}}");
-    }
-
-    fn fac(j: Json, p: *const pi_fac.Proof) !void {
-        const c = &p.commitment;
-        try j.raw("{\"commitment\":");
-        try j.obj(.{ .{ "p", &c.p }, .{ "q", &c.q }, .{ "a", &c.a }, .{ "b", &c.b }, .{ "t", &c.t } });
-        try j.raw(",\"proof\":");
-        try j.obj(.{ .{ "z1", &p.z1 }, .{ "z2", &p.z2 }, .{ "w1", &p.w1 }, .{ "w2", &p.w2 }, .{ "v", &p.v } });
-        try j.raw("}");
-    }
-
-    fn encElg(j: Json, p: *const pi_enc_elg.Proof) !void {
-        const c = &p.commitment;
-        try j.raw("{\"commitment\":");
-        try j.obj(.{ .{ "s", &c.s }, .{ "t", &c.t }, .{ "d", &c.d }, .{ "y", &c.y }, .{ "z", &c.z } });
-        try j.raw(",\"proof\":");
-        try j.obj(.{ .{ "z1", &p.z1 }, .{ "z2", &p.z2 }, .{ "z3", &p.z3 }, .{ "w", &p.w } });
-        try j.raw("}");
-    }
-
-    fn elog(j: Json, p: *const pi_elog.Proof) !void {
-        const c = &p.commitment;
-        try j.raw("{\"commitment\":");
-        try j.obj(.{ .{ "a", &c.a }, .{ "n", &c.n }, .{ "b", &c.b } });
-        try j.raw(",\"proof\":");
-        try j.obj(.{ .{ "z", &p.z }, .{ "u", &p.u } });
-        try j.raw("}");
-    }
-
-    fn affG(j: Json, p: *const pi_aff_g.Proof) !void {
-        const c = &p.commitment;
-        try j.raw("{\"commitment\":");
-        try j.obj(.{ .{ "a", &c.a }, .{ "b_x", &c.b_x }, .{ "b_y", &c.b_y }, .{ "e", &c.e }, .{ "s", &c.s }, .{ "f", &c.f }, .{ "t", &c.t } });
-        try j.raw(",\"proof\":");
-        try j.obj(.{ .{ "z1", &p.z1 }, .{ "z2", &p.z2 }, .{ "z3", &p.z3 }, .{ "z4", &p.z4 }, .{ "w", &p.w }, .{ "w_y", &p.w_y } });
-        try j.raw("}");
     }
 };
 
@@ -218,19 +84,17 @@ const Run = struct {
         return .{ .w = &r.aw.writer };
     }
 
-    /// Opens one transcript entry; the caller writes `{"<Variant>": ...}` and calls `end`.
-    fn msg(r: *Run, from: usize, to: ?usize) !Json {
+    /// One transcript entry: `{seq, from, to, msg}` with `msg` the crate's `{"<Variant>": ...}`
+    /// envelope as `interop` writes it.
+    fn message(r: *Run, from: usize, to: ?usize, value: anytype, options: interop.Options) !void {
         const w = &r.aw.writer;
         if (r.seq > 0) try w.writeByte(',');
         try w.print("{{\"seq\":{d},\"from\":{d},\"to\":", .{ r.seq, from });
         if (to) |t| try w.print("{d}", .{t}) else try w.writeAll("\"all\"");
         try w.writeAll(",\"msg\":");
         r.seq += 1;
-        return r.j();
-    }
-
-    fn end(r: *Run) !void {
-        try r.aw.writer.writeByte('}');
+        try interop.writeMessage(w, value, options);
+        try w.writeByte('}');
     }
 
     /// Closes the transcript array; the caller continues with `,"key": value` pairs.
@@ -243,22 +107,6 @@ const Run = struct {
         return r.aw.written();
     }
 };
-
-fn echoMsg(r: *Run, from: usize, hash: *const [32]u8) !void {
-    const j = try r.msg(from, null);
-    try j.raw("{\"ReliabilityCheck\":");
-    try j.bytesArray(hash);
-    try j.raw("}");
-    try r.end();
-}
-
-fn commitmentMsg(r: *Run, from: usize, c: *const [32]u8) !void {
-    const j = try r.msg(from, null);
-    try j.raw("{\"Round1\":{\"commitment\":");
-    try j.bytesArray(c);
-    try j.raw("}}");
-    try r.end();
-}
 
 // ── the runs ─────────────────────────────────────────────────────────────────────────
 
@@ -292,35 +140,17 @@ fn runAux(alloc: std.mem.Allocator, root: std.json.Value, n: u16, eid: []const u
     var r1: [mx]aux_info.Round1 = undefined;
     for (parties, 0..) |*p, i| {
         r1[i] = p.round1();
-        try commitmentMsg(file, i, &r1[i].commitment);
+        try file.message(i, null, &r1[i], .{});
     }
     var ec: [mx]aux_info.Echo = undefined;
     for (parties, 0..) |*p, i| {
         ec[i] = try p.echo(r1[0..n]);
-        try echoMsg(file, i, &ec[i].hash);
+        try file.message(i, null, &ec[i], .{});
     }
     var r2: [mx]*const aux_info.Round2 = undefined;
     for (parties, 0..) |*p, i| {
         r2[i] = try p.round2(ec[0..n]);
-        const m = r2[i];
-        const j = try file.msg(i, null);
-        try j.raw("{\"Round2\":{");
-        try j.raw("\"N\":");
-        try j.int(&m.n);
-        try j.raw(",\"hat_N\":");
-        try j.int(&m.hat_n);
-        try j.raw(",\"s\":");
-        try j.int(&m.s);
-        try j.raw(",\"t\":");
-        try j.int(&m.t);
-        try j.raw(",\"params_proof\":");
-        try j.prm(&m.params_proof);
-        try j.raw(",\"rho_bytes\":");
-        try j.hexStr(&m.rho_bytes);
-        try j.raw(",\"decommit\":");
-        try j.hexStr(&m.decommit);
-        try j.raw("}}");
-        try file.end();
+        try file.message(i, null, r2[i], .{});
     }
     const r3 = try alloc.alloc(aux_info.Round3, @as(usize, n) * n);
     defer alloc.free(r3);
@@ -330,14 +160,7 @@ fn runAux(alloc: std.mem.Allocator, root: std.json.Value, n: u16, eid: []const u
         try p.round3(r2[0..n], rnd, outs[0..n]);
         for (0..n) |k| {
             if (k == i) continue;
-            const m = &r3[i * n + k];
-            const j = try file.msg(i, k);
-            try j.raw("{\"Round3\":{\"mod_proof\":");
-            try j.mod(&m.mod_proof);
-            try j.raw(",\"fac_proof\":");
-            try j.fac(&m.fac_proof);
-            try j.raw("}}");
-            try file.end();
+            try file.message(i, k, &r3[i * n + k], .{});
         }
     }
     for (parties, 0..) |*p, i| {
@@ -359,18 +182,7 @@ fn runAux(alloc: std.mem.Allocator, root: std.json.Value, n: u16, eid: []const u
     try j.raw(",\"outputs\":[");
     for (out.aux[0..n], 0..) |*a, i| {
         if (i > 0) try j.raw(",");
-        try j.raw("{\"p\":");
-        try j.int(&a.p);
-        try j.raw(",\"q\":");
-        try j.int(&a.q);
-        try j.raw(",\"N\":");
-        try j.ints(a.n);
-        try j.raw(",\"pedersen_params\":[");
-        for (a.pedersen, 0..) |*pp, k| {
-            if (k > 0) try j.raw(",");
-            try j.obj(.{ .{ "hat_N", &pp.hat_n }, .{ "s", &pp.s }, .{ "t", &pp.t } });
-        }
-        try j.raw("]}");
+        try interop.writeSecret(j.w, a);
     }
     try j.raw("]");
 }
@@ -388,44 +200,21 @@ fn runKeygen(alloc: std.mem.Allocator, n: u16, t: u16, eid: []const u8, mode: ke
     var r1: [mx]keygen.Round1 = undefined;
     for (parties, 0..) |*p, i| {
         r1[i] = p.round1();
-        try commitmentMsg(file, i, &r1[i].commitment);
+        try file.message(i, null, &r1[i], .{});
     }
     var ec: [mx]keygen.Echo = undefined;
     for (parties, 0..) |*p, i| {
         ec[i] = try p.echo(r1[0..n]);
-        try echoMsg(file, i, &ec[i].hash);
+        try file.message(i, null, &ec[i], .{});
     }
     var bro: [mx]keygen.Round2Broad = undefined;
     var unis: [mx][mx]keygen.Round2Uni = undefined;
     for (parties, 0..) |*p, i| {
         bro[i] = try p.round2(ec[0..n], unis[i][0..n]);
-        const m = &bro[i];
-        const j = try file.msg(i, null);
-        try j.raw("{\"Round2Broad\":{\"rid\":");
-        try j.hexStr(&m.rid);
-        try j.raw(",\"F\":[");
-        for (m.f, 0..) |*c, k| {
-            if (k > 0) try j.raw(",");
-            try j.point(c);
-        }
-        try j.raw("],\"sch_commit\":");
-        try j.point(&m.sch_commit);
-        // the hd-wallet build's `Option<HexOrBin>` field (serialised even when None)
-        if (mode != .off) {
-            try j.raw(",\"chain_code\":");
-            if (m.chain_code) |*c| try j.hexStr(c) else try j.raw("null");
-        }
-        try j.raw(",\"decommit\":");
-        try j.hexStr(&m.decommit);
-        try j.raw("}}");
-        try file.end();
+        try file.message(i, null, &bro[i], .{ .hd_wallet = mode });
         for (0..n) |k| {
             if (k == i) continue;
-            const ju = try file.msg(i, k);
-            try ju.raw("{\"Round2Uni\":");
-            try ju.obj(.{.{ "sigma", &unis[i][k].sigma }});
-            try ju.raw("}");
-            try file.end();
+            try file.message(i, k, &unis[i][k], .{});
         }
     }
     var r3: [mx]keygen.Round3 = undefined;
@@ -433,11 +222,7 @@ fn runKeygen(alloc: std.mem.Allocator, n: u16, t: u16, eid: []const u8, mode: ke
         var recv: [mx]keygen.Round2Uni = undefined;
         for (recv[0..n], 0..) |*u, k| u.* = unis[k][i];
         try p.round3(bro[0..n], recv[0..n], &r3[i]);
-        const j = try file.msg(i, null);
-        try j.raw("{\"Round3\":");
-        try j.obj(.{.{ "sch_proof", &r3[i].sch_proof }});
-        try j.raw("}");
-        try file.end();
+        try file.message(i, null, &r3[i], .{});
     }
     for (parties, 0..) |*p, i| {
         try p.finish(r3[0..n], &out.shares[i]);
@@ -453,25 +238,7 @@ fn runKeygen(alloc: std.mem.Allocator, n: u16, t: u16, eid: []const u8, mode: ke
     try j.raw(",\"outputs_secret_test_shares\":[");
     for (out.shares[0..n], 0..) |*s, i| {
         if (i > 0) try j.raw(",");
-        try j.w.print("{{\"curve\":\"secp256k1\",\"i\":{d},\"shared_public_key\":", .{s.i});
-        try j.hexStr(&s.shared_public_key);
-        try j.raw(",\"public_shares\":[");
-        for (s.public_shares, 0..) |*x, k| {
-            if (k > 0) try j.raw(",");
-            try j.hexStr(x);
-        }
-        try j.raw("],\"vss_setup\":{\"I\":[");
-        for (0..n) |k| {
-            if (k > 0) try j.raw(",");
-            try j.hexStr(&protocol.scalarFromU64(k + 1).toBytes(.big));
-        }
-        try j.w.print("],\"min_signers\":{d}}},\"x\":", .{s.t});
-        try j.hexStr(&s.x);
-        if (s.chain_code) |*c| {
-            try j.raw(",\"chain_code\":");
-            try j.hexStr(c);
-        }
-        try j.raw("}");
+        try interop.writeSecret(j.w, s);
     }
     try j.raw("]");
 }
@@ -508,22 +275,10 @@ fn runSigning(
         const s = signers[k];
         try signing.Signer.initWith(alloc, @intCast(k), signers, &out.shares[s], &out.aux[s], eid, if (full) signing.AnyDataToSign{ .data = data } else null, options, rnd, &sg[k], &r1a[k], outs[0..t]);
         inited += 1;
-        const m = &r1a[k];
-        const j = try file.msg(k, null);
-        try j.raw("{\"Round1a\":");
-        try j.obj(.{ .{ "K", &m.k }, .{ "G", &m.g }, .{ "Y", &m.y }, .{ "A1", &m.a1 }, .{ "A2", &m.a2 }, .{ "B1", &m.b1 }, .{ "B2", &m.b2 } });
-        try j.raw("}");
-        try file.end();
+        try file.message(k, null, &r1a[k], .{});
         for (0..t) |to| {
             if (to == k) continue;
-            const b = &r1b[k * t + to];
-            const jb = try file.msg(k, to);
-            try jb.raw("{\"Round1b\":{\"psi0\":");
-            try jb.encElg(&b.psi0);
-            try jb.raw(",\"psi1\":");
-            try jb.encElg(&b.psi1);
-            try jb.raw("}}");
-            try file.end();
+            try file.message(k, to, &r1b[k * t + to], .{});
         }
     }
     var r1a_p: [mx]*const signing.Round1a = undefined;
@@ -531,7 +286,7 @@ fn runSigning(
     var ec: [mx]signing.Echo = undefined;
     for (sg, 0..) |*s, k| {
         ec[k] = try s.echo(r1a_p[0..t]);
-        try echoMsg(file, k, &ec[k].hash);
+        try file.message(k, null, &ec[k], .{});
     }
     for (sg, 0..) |*s, k| {
         var recv: [mx]*const signing.Round1b = undefined;
@@ -543,46 +298,14 @@ fn runSigning(
         try s.round2(recv[0..t], ec[0..t], rnd, outs[0..t]);
         for (0..t) |to| {
             if (to == k) continue;
-            const m = &r2[k * t + to];
-            const j = try file.msg(k, to);
-            try j.raw("{\"Round2\":{");
-            try j.raw("\"Gamma\":");
-            try j.point(&m.gamma);
-            try j.raw(",\"D\":");
-            try j.int(&m.d);
-            try j.raw(",\"F\":");
-            try j.int(&m.f);
-            try j.raw(",\"hat_D\":");
-            try j.int(&m.hat_d);
-            try j.raw(",\"hat_F\":");
-            try j.int(&m.hat_f);
-            try j.raw(",\"tilde_psi\":");
-            try j.elog(&m.tilde_psi);
-            try j.raw(",\"psi_j\":");
-            try j.affG(&m.psi);
-            try j.raw(",\"hat_psi_j\":");
-            try j.affG(&m.hat_psi);
-            try j.raw("}}");
-            try file.end();
+            try file.message(k, to, &r2[k * t + to], .{});
         }
     }
     for (sg, 0..) |*s, k| {
         var recv: [mx]*const signing.Round2 = undefined;
         for (recv[0..t], 0..) |*p, x| p.* = &r2[x * t + k];
         try s.round3(recv[0..t], rnd, &r3[k]);
-        const r = &r3[k];
-        const j = try file.msg(k, null);
-        try j.raw("{\"Round3\":{");
-        try j.raw("\"delta\":");
-        try j.scalar(&r.delta);
-        try j.raw(",\"S\":");
-        try j.point(&r.s);
-        try j.raw(",\"Delta\":");
-        try j.point(&r.big_delta);
-        try j.raw(",\"psi_prime\":");
-        try j.elog(&r.psi_prime);
-        try j.raw("}}");
-        try file.end();
+        try file.message(k, null, &r3[k], .{});
     }
     var r3_p: [mx]*const signing.Round3 = undefined;
     for (r3_p[0..t], 0..) |*p, k| p.* = &r3[k];
@@ -609,11 +332,7 @@ fn runSigning(
         var r4: [mx]signing.Round4 = undefined;
         for (sg, 0..) |*s, k| {
             try s.round4(&r4[k]);
-            const j = try file.msg(k, null);
-            try j.raw("{\"Round4\":{\"partial_sig\":");
-            try j.obj(.{.{ "sigma", &r4[k].sigma }});
-            try j.raw("}}");
-            try file.end();
+            try file.message(k, null, &r4[k], .{});
         }
         for (sg, 0..) |*s, k| {
             const got = try s.finishSign(r4[0..t], &public[k]);
@@ -651,14 +370,8 @@ fn runSigning(
     }
     try j.raw("],\"data_to_sign_scalar\":");
     try j.hexStr(&data.scalar);
-    try j.raw(",\"presignature_public_data_serde\":{\"Gamma\":");
-    try j.point(&public[0].gamma);
-    try j.raw(",\"commitments\":[");
-    for (public[0].commitments, 0..) |*c, k| {
-        if (k > 0) try j.raw(",");
-        try j.obj(.{ .{ "tilde_Delta", &c.tilde_delta }, .{ "tilde_S", &c.tilde_s } });
-    }
-    try j.raw("]}");
+    try j.raw(",\"presignature_public_data_serde\":");
+    try interop.write(j.w, &public[0], .{});
     if (!full) {
         try j.raw(",\"partial_signatures\":[");
         for (partials[0..t], 0..) |*p, k| {

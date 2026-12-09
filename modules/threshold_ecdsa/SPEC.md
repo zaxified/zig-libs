@@ -347,8 +347,8 @@ phase names below (P1 … P5, A5) are those of the campaign that built the port;
     the three key shares and the presignature public data go crate JSON → Zig → binary →
     Zig → JSON and equal the crate's text after sorting keys; the aux-info messages,
     `AuxInfo` and `KeyShare` go Zig → JSON → Zig (no crate-serde aux transcript is
-    committed); the malformed shapes above. `zig_run_test.zig` still uses its own reader
-    (another work item edits that file; switching it over is open).
+    committed); the malformed shapes above. `zig_run_test.zig` writes its run files (Zig → crate) through
+    `interop` as well (`writeMessage`, `writeSecret`, `write`), with no private serde writer.
   - *Not here:* identifiable abort (not in the crate), hardened derivation (impossible without
     a secret key), n-out-of-n keygen. Key refresh (0.7.0 has aux-info generation only) is in
     "Key maintenance" below.
@@ -701,7 +701,6 @@ by value. Burns: `share_refresh` and `reshare` 64 KiB (scalar and point work), t
 - **shapes: what CI does not run** (A5). The committed fixture holds one of the four (6, 4) signer views and no aux-info proofs for n ≠ 3 (budget ≤ 400 KB); the Zig-only (5, 3) and (6, 4) runs (aux info with 5 and 6 parties) are opt-in for CI time. All of it runs with `CGGMP24_SHAPES_FULL` / `CGGMP24_ZIG_TRANSCRIPT` (`tools/cggmp24/README.md` § A5); a scheduled lane could set them once the fixture is regenerated there (≈ 15 min of oracle time).
 - **`refresh.shares` upstream pin:** `cggmp24-key-refresh` is upstream WIP. When upstream releases it or changes `threshold.rs`, move the pin (oracle `Cargo.toml` `rev`, `refresh.shares.upstream_rev`), regenerate `src/testdata/share_refresh.json` and rerun `refresh-reverse`.
 - **Reused single primes:** a pairwise gcd of new and old moduli would also catch a peer that reuses one old prime in `refresh.Party` / `reshare.Party`; not done (equality only, as decided).
-- `zig_run_test.zig` still uses its own serde reader; switching it to `interop` is open.
 
 ## Verification
 
