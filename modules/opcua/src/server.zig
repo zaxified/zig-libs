@@ -10161,6 +10161,45 @@ fn noopMethod(
     return status.good;
 }
 
+test "checkIdentity: an RSA-OAEP password on a server with no key pair is BadIdentityTokenInvalid, never accepted" {
+    // The server cannot decrypt without a private key: the only honest answer is
+    // `BadIdentityTokenInvalid` (OPC 10000-4 §7.36), for either OAEP algorithm.
+    const gpa = testing.allocator;
+    var rig: TestRig = undefined;
+    try rig.init(gpa, TestRig.defaultConfig());
+    defer rig.deinit();
+    try rig.connect();
+    try testing.expect(rig.srv.config.security == null);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var ctx: Connection.Ctx = .{
+        .conn = &rig.conn,
+        .srv = &rig.srv,
+        .arena = arena.allocator(),
+        .out = &rig.server_out.writer,
+        .now_ms = 0,
+        .request_id = 0,
+        .message_type = .message,
+    };
+    for ([_][]const u8{ security.encryption_algorithm_rsa_oaep, security.encryption_algorithm_rsa_oaep_sha256 }) |algo| {
+        var buf: [256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        var e = encoding.Encoder.init(&w);
+        try services.encodeUserNameIdentityToken(&e, .{
+            .policy_id = "any",
+            .user_name = "operator",
+            .password = "not really encrypted",
+            .encryption_algorithm = algo,
+        });
+        const token: encoding.ExtensionObject = .{
+            .type_id = services.type_id.user_name_identity_token,
+            .encoding = .byte_string,
+            .body = w.buffered(),
+        };
+        try testing.expectEqual(status.bad_identity_token_invalid, rig.conn.checkIdentity(&ctx, rig.srv.sessions.items[0], token));
+    }
+}
+
 test "read/write: the attribute id is checked before the node, malformed index ranges and data encodings are refused by name" {
     const gpa = testing.allocator;
     var rig: TestRig = undefined;

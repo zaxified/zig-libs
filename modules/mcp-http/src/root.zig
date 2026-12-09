@@ -3366,6 +3366,47 @@ test "a table filled by an abandoned flood heals; a busy one still refuses" {
     try testing.expectEqual(@as(usize, 3), s.map.count());
 }
 
+test "a full table of live sessions refuses before any work: no id, no allocation, no tag" {
+    // Contract (the comment in `create`): the refusal comes first. Fail the very
+    // next allocation; the answer must still be `TooManySessions`, not
+    // `OutOfMemory`, and the tag counter must not have moved.
+    var fa: std.testing.FailingAllocator = .init(testing.allocator, .{});
+    var s = Sessions.init(fa.allocator());
+    defer s.deinit();
+    s.max_sessions = 2;
+    _ = try s.create();
+    _ = try s.create();
+    fa.fail_index = fa.alloc_index;
+    const seq = s.seq;
+    try testing.expectError(error.TooManySessions, s.create());
+    try testing.expectEqual(seq, s.seq);
+    try testing.expectEqual(@as(usize, 2), s.map.count());
+    try testing.expectEqual(@as(usize, 2), s.by_tag.count());
+}
+
+test "a table that can hold no session at all refuses (nothing to evict, no head)" {
+    var s = Sessions.init(testing.allocator);
+    defer s.deinit();
+    s.max_sessions = 0;
+    try testing.expectError(error.TooManySessions, s.create());
+    try testing.expectEqual(@as(usize, 0), s.map.count());
+}
+
+test "idle time saturates: a session stamped in the future is not idle" {
+    // `now - last_seen` must not wrap when the stamp is ahead of the clock
+    // (a clock step, or a stamp from another source): a wrapped difference is
+    // enormous and would evict a live session.
+    var s = Sessions.init(testing.allocator);
+    defer s.deinit();
+    s.max_sessions = 1;
+    s.max_idle_ns = std.time.ns_per_s;
+    _ = try s.create();
+    s.lru_oldest.?.last_seen_ns = monoNs() + std.time.ns_per_hour;
+    try testing.expect(!s.canEvictIdle());
+    try testing.expectError(error.TooManySessions, s.create());
+    try testing.expectEqual(@as(usize, 1), s.map.count());
+}
+
 test "a create that runs out of memory on a full table evicts nothing" {
     // The eviction used to happen before the allocations: an OOM after it
     // freed a session whose peer handle no caller ever saw, so
