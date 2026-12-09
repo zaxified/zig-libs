@@ -62,7 +62,8 @@ bundle, they are the whole store). Client certificates sign with ML-DSA-44/65/87
 (`ClientAuth.PrivateKey.mldsa*`, by pointer to std's expanded key; `ClientKeyPair` reads RFC 9881
 PKCS#8 in the seed or seed-and-expanded form, refuses the expanded-only one as `jwt` and
 `tlsserver` do), TLS 1.3 only, signed through `tls13.certverify` under its burn. Not
-post-quantum: `.self_signed` (std's parser, so an ML-DSA self-signed certificate is refused).
+post-quantum: `.self_signed` for the key types std reads; a self-signed ML-DSA certificate is checked against
+its own key by `x509.chain.verifyMlDsaLink` (2026-12-09), RSASSA-PSS and SLH-DSA ones are refused.
 
 **Defaults are Go's `crypto/tls` client's** (owner decision). The ClientHello is built at run
 time (`hello.zig`): Go 1.26's groups (X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024,
@@ -328,7 +329,7 @@ marked `zig-libs tlsclient` in `Client.zig`:
   handshake bodies are tolerated; 1024-bit RSA server keys pass the size gate (`x509` judges strength);
   `ConnectionInfo` fails the handshake instead of truncating when the server staples more than it holds.
 - **Not verified, as in Go:** a stapled OCSP response and SCTs are requested and exposed, never verified;
-  `.ca = .self_signed` and `.no_verification` behave as in std.
+  `.ca = .self_signed` and `.no_verification` behave as in std (`.self_signed` also takes an ML-DSA leaf, 2026-12-09).
 
 ## Updating the copy
 
@@ -597,9 +598,6 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
 **Anchor grade:** class A · oracle EXTERNAL
 
 ## Backlog / deferred
-
-- **`.self_signed` with an ML-DSA certificate** (2026-12-03): refused, std's parser does not read it.
-  `anchors = &.{the certificate}` under `ca = .bundle` with an empty bundle trusts it instead.
 
 - *BOUNCED (waits-external):* **Stack requirement checked at run time**: `init` documents about 400 KiB; a caller on a small fibre stack
   overflows. A check needs the thread's stack bounds (no std API); revisit if a consumer runs clients on

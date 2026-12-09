@@ -35,6 +35,14 @@ const files = .{
     .{ "pss-leaf.key.pem", @embedFile("testdata/pss-leaf.key.pem") },
     .{ "pss-rsa-leaf.pem", @embedFile("testdata/pss-rsa-leaf.pem") },
     .{ "pss-rsa-leaf.key.pem", @embedFile("testdata/pss-rsa-leaf.key.pem") },
+    // ML-DSA self-signed leaves for `.self_signed` (2026-12-09): an honest one,
+    // an expired one and one signed by another key under the same name.
+    .{ "pq-selfsigned.pem", @embedFile("testdata/pq-selfsigned.pem") },
+    .{ "pq-selfsigned.key.pem", @embedFile("testdata/pq-selfsigned.key.pem") },
+    .{ "pq-selfsigned-expired.pem", @embedFile("testdata/pq-selfsigned-expired.pem") },
+    .{ "pq-selfsigned-expired.key.pem", @embedFile("testdata/pq-selfsigned-expired.key.pem") },
+    .{ "pq-selfsigned-forged.pem", @embedFile("testdata/pq-selfsigned-forged.pem") },
+    .{ "pq-selfsigned-forged.key.pem", @embedFile("testdata/pq-selfsigned-forged.key.pem") },
 };
 
 const Server = struct {
@@ -1599,6 +1607,37 @@ test "interop (2026-12-03): ML-DSA-44/65/87 server certificates under an ML-DSA 
     var srv = try Server.startProto(io, tmp.dir, "-tls1_3", "pq65.pem", "pq65.key", "pq-root.pem", &.{"-rev"});
     defer srv.stop(io);
     try testing.expectError(error.TlsCertificateNotVerified, session(io, srv.port, &std_bundle, .{}));
+}
+
+test "interop (2026-12-09): ca = .self_signed trusts a self-signed ML-DSA-65 leaf; wrong host, expired and signed-by-another-key are refused" {
+    const io = testing.io;
+    var tmp = try setUp(io);
+    defer tmp.cleanup();
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(testing.allocator);
+    {
+        var srv = try Server.startWith(io, tmp.dir, "pq-selfsigned.pem", "pq-selfsigned.key.pem", "pq-selfsigned.pem", &.{"-rev"});
+        defer srv.stop(io);
+        const s = try session(io, srv.port, &bundle, .{ .self_signed = true });
+        try testing.expectEqualStrings("olleh", s.echo[0..s.echo_len]);
+    }
+    {
+        var srv = try Server.startWith(io, tmp.dir, "pq-selfsigned.pem", "pq-selfsigned.key.pem", "pq-selfsigned.pem", &.{"-rev"});
+        defer srv.stop(io);
+        try testing.expectError(error.CertificateHostMismatch, session(io, srv.port, &bundle, .{ .self_signed = true, .host = "other.example.test" }));
+    }
+    {
+        // Expired in 2020 (the key signed itself, so only the window fails).
+        var srv = try Server.startWith(io, tmp.dir, "pq-selfsigned-expired.pem", "pq-selfsigned-expired.key.pem", "pq-selfsigned-expired.pem", &.{"-rev"});
+        defer srv.stop(io);
+        try testing.expectError(error.CertificateExpired, session(io, srv.port, &bundle, .{ .self_signed = true }));
+    }
+    {
+        // Issuer name equals the subject, the signature is another key's.
+        var srv = try Server.startWith(io, tmp.dir, "pq-selfsigned-forged.pem", "pq-selfsigned-forged.key.pem", "pq-selfsigned-forged.pem", &.{"-rev"});
+        defer srv.stop(io);
+        try testing.expectError(error.TlsCertificateNotVerified, session(io, srv.port, &bundle, .{ .self_signed = true }));
+    }
 }
 
 test "interop (2026-12-03): signature_algorithms = ML-DSA only refuses an ECDSA server (handshake_failure from OpenSSL), in TLS 1.3 and TLS 1.2" {

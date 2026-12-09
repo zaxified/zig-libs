@@ -93,3 +93,25 @@ openssl x509 -req -in l.csr -CA pss-root.pem -CAkey r.key -CAcreateserial -days 
 `pss-rsa-leaf.pem` (RSA 2048, same root, same PSS signing, key `pss-rsa-leaf.key.pem`):
 the same recipe with `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048` for the
 leaf key; the client must take the key's algorithm from its SPKI.
+
+ML-DSA self-signed leaves (2026-12-09, OpenSSL 3.5, for `ca = .self_signed`; throwaway keys kept
+for `openssl s_server`): `pq-selfsigned.pem` (ML-DSA-65, SAN `DNS:good.example.test`, 100 years),
+`pq-selfsigned-expired.pem` (ML-DSA-44, valid 2020-01-01 for one day) and `pq-selfsigned-forged.pem`
+(ML-DSA-65 key, signed by another ML-DSA-65 key whose certificate has the same subject `CN=pq-self`).
+
+```sh
+X="basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:good.example.test"
+printf "$X\n" > leaf.cnf
+openssl req -x509 -newkey mldsa65 -nodes -keyout pq-selfsigned.key.pem -out pq-selfsigned.pem -days 36500 \
+  -subj "/CN=pq-self" -addext "basicConstraints=critical,CA:FALSE" -addext "keyUsage=critical,digitalSignature" \
+  -addext "extendedKeyUsage=serverAuth" -addext "subjectAltName=DNS:good.example.test"
+openssl genpkey -algorithm mldsa44 -out pq-selfsigned-expired.key.pem
+openssl req -new -key pq-selfsigned-expired.key.pem -subj "/CN=pq-self" -out e.csr
+openssl x509 -req -in e.csr -signkey pq-selfsigned-expired.key.pem -not_before 20200101000000Z \
+  -not_after 20200102000000Z -extfile leaf.cnf -out pq-selfsigned-expired.pem
+openssl req -x509 -newkey mldsa65 -nodes -keyout other.key -out other.pem -days 36500 -subj "/CN=pq-self"
+openssl genpkey -algorithm mldsa65 -out pq-selfsigned-forged.key.pem
+openssl req -new -key pq-selfsigned-forged.key.pem -subj "/CN=pq-self" -out f.csr
+openssl x509 -req -in f.csr -CA other.pem -CAkey other.key -set_serial 7 -days 36500 -extfile leaf.cnf -out pq-selfsigned-forged.pem
+rm e.csr f.csr other.pem other.key leaf.cnf
+```
