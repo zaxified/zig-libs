@@ -145,6 +145,13 @@ no XML, no stack probe or ctgrind run (its wipe mutants are UNOBSERVABLE without
   answer, payload messages and plain messages out of order, in both directions. Frozen fixtures in
   `src/testdata/twomemo`; the default tests replay them with the committed Zig state. The live run
   (`OMEMO_INTEROP_LIVE=<abs path of tools/twomemo>`) regenerates them.
+* **Skipped-key eviction past 1000 stored keys** (oracle scenarios c and d, 2026-12-09): after a confirmed
+  session the sender makes 1801 messages of one chain and keeps eight; the receiver gets k=900 (900 keys
+  skipped), then k=1800 (899 more: 1799 > 1000, the 799 oldest are evicted FIFO), then k=0 and 798 (must
+  be refused), 799, 899, 901, 1799 (must be accepted) and k=900 again (consumed, refused). Observed
+  boundary, both sides: **k <= 798 refused, k >= 799 accepted** (Zig Bob against twomemo's messages,
+  scenario c, replayed by default; twomemo Bob against Zig's messages, scenario d, live only: its
+  fixtures would be Zig's own output; twomemo's store after the run held 996 = 1000 - 4 consumed keys).
 * **Behaviour** (`src/omemo_test.zig`, `src/wire.zig`, `src/device.zig`, `src/payload.zig`): a conversation
   with key exchange, payload, empty answer and confirmation; out-of-order delivery and replay; refusals
   that leave device and session untouched (forged key exchange, unknown ids, deleted prekey, bad bundle);
@@ -192,11 +199,11 @@ without AES instructions (CONVENTIONS.md 2.1.1).
 
 Fuzzing beyond
 the verdict run above (Debug build only), performance; the prebuilt native wheels of the oracle (not source-reviewed,
-`tools/twomemo/README.md`); an oracle case for eviction of skipped keys beyond 1000.
+`tools/twomemo/README.md`); the eviction oracle covers one chain and the two jumps above (not eviction across
+several chains, nor the per-message limit exactly at 1000).
 
 ## Backlog / deferred
 
-- Oracle case: skipped-key eviction past 1000 stored keys.
 - XEdDSA verification for legacy peers, only if legacy 0.3 is ever taken on.
 - **XML and base64 codecs for the three XEP-0384 payloads** (device list with `labelsig`, bundle with `ik`/`spk`/`spks`/`prekeys`, the `<encrypted>` element with `<header sid>`, `<keys jid>`, `<key rid kex>`, `<payload>`): python-twomemo ships exactly this as `etree.py` (about 380 lines), and every consumer writes it again. Needs a writer for the `xml` module (a parser today) or plain string building, plus `b64ct`. Why it matters: it is the line between "bytes" and "usable by an XMPP library". Size: medium (about 400 lines plus golden XML from the XEP's examples and the oracle).
 - **A second oracle against a non-Python implementation** (Dino's libomemo-c, GPL-3.0: run as a foreign oracle only, never read into the module, per the licence policy; its signing path is XEd25519 and its identity form differs, which the python oracle cannot exercise). Not byte-compared in this survey. Size: medium.

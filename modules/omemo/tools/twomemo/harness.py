@@ -4,6 +4,8 @@ module).  Usage: harness.py <stage> <scenario-dir>; run it offline through stage
 
 Direction A (twomemo = Alice, Zig = Bob):  a1  a3  a5
 Direction B (twomemo = Bob, Zig = Alice):  b0  b2  b4
+Eviction C (twomemo sends, Zig receives):  c1 (= a1)  c3        (Zig stages 0, 2, 4)
+Eviction D (Zig sends, twomemo receives):  d0 (= b0)  d2 (= b2)  d4   (Zig stages 1, 3)
 
 The files <N>_zig.json / <N>_voz.json in the scenario directory are the conversation's fixtures;
 voz_state.json is twomemo's own storage between stages.  Messages are
@@ -120,6 +122,64 @@ async def receive_all(backend: Twomemo, session: Any, doc: Dict[str, Any], who: 
     return session
 
 
+# Skipped-key eviction past 1000 stored keys (scenarios c and d).  The sender makes EVICT_LAST + 1
+# messages k = 0..EVICT_LAST of ONE sending chain and keeps only the EVICT_SEL ones; the receiver gets
+# them in the order EVICT_ORDER.  Model (both implementations have max_skip = max_skip_store = 1000,
+# FIFO eviction): k=900 skips 0..899 (900 stored); k=1800 skips 901..1799 (899 more: 1799 stored, the
+# 799 oldest = k 0..798 are evicted, 1000 stay: 799..899 and 901..1799).  So k=0 and k=798 must FAIL,
+# k=799, 899, 901, 1799 must be accepted, and k=900 (already consumed) must fail as a duplicate.
+EVICT_LAST = 1800
+EVICT_SEL = [900, 1800, 0, 798, 799, 899, 901, 1799]
+EVICT_ORDER = [0, 1, 2, 3, 4, 5, 6, 7, 0]
+EVICT_FAIL = [False, False, True, True, False, False, False, False, True]
+
+
+async def evict_flood(backend: Twomemo, session: Any, who: Any) -> Dict[str, Any]:
+    keep: Dict[int, Dict[str, Any]] = {}
+    for k in range(EVICT_LAST + 1):
+        m = await send(backend, session, f"k{k}", who)
+        if k in EVICT_SEL:
+            keep[k] = m
+    return {"msgs": [keep[k] for k in EVICT_SEL], "order": EVICT_ORDER, "fail": EVICT_FAIL}
+
+
+async def receive_expect(backend: Twomemo, session: Any, doc: Dict[str, Any], who: Any) -> Any:
+    """Deliver doc["order"], where doc["fail"][i] says whether that delivery MUST be refused."""
+    assert len(doc["fail"]) == len(doc["order"])
+    for i, must_fail in zip(doc["order"], doc["fail"]):
+        try:
+            session = await receive(backend, session, doc["msgs"][i], who)
+        except AssertionError:
+            raise
+        except Exception as e:  # the oracle's refusal of an evicted / consumed key
+            assert must_fail, f"message {i} refused unexpectedly: {type(e).__name__}: {e}"
+            print(f"  refused as expected: msgs[{i}] ({type(e).__name__})")
+        else:
+            assert not must_fail, f"message {i} was accepted but its key must have been evicted"
+    return session
+
+
+async def stage_c3(d: Path) -> None:
+    """twomemo Alice (confirmed by Zig Bob's answer) sends 1801 messages of one chain; keeps 8."""
+    z2 = read(d, "2_zig.json")
+    backend = Twomemo(FileStorage(d / "voz_state.json"))
+    session = await backend.load_session(*BOB)
+    session = await receive_all(backend, session, z2, BOB)
+    assert session.confirmed
+    doc = await evict_flood(backend, session, BOB)
+    assert not any(m["kex"] for m in doc["msgs"])
+    await backend.store_session(session)
+    write(d, "3_voz.json", doc)
+
+
+async def stage_d4(d: Path) -> None:
+    """twomemo Bob receives Zig Alice's eviction round and must refuse exactly the evicted keys."""
+    z3 = read(d, "3_zig.json")
+    backend = Twomemo(FileStorage(d / "voz_state.json"))
+    session = await backend.load_session(*ALICE)
+    await receive_expect(backend, session, z3, ALICE)
+
+
 def bundle_json(bundle: BundleImpl) -> Dict[str, Any]:
     b = bundle.bundle
     ids = bundle.pre_key_ids
@@ -213,7 +273,10 @@ async def stage_b4(d: Path) -> None:
     write(d, "4_voz.json", {"msgs": [msg], "order": [0]})
 
 
-STAGES = {"a1": stage_a1, "a3": stage_a3, "a5": stage_a5, "b0": stage_b0, "b2": stage_b2, "b4": stage_b4}
+STAGES = {
+    "a1": stage_a1, "a3": stage_a3, "a5": stage_a5, "b0": stage_b0, "b2": stage_b2, "b4": stage_b4,
+    "c1": stage_a1, "c3": stage_c3, "d0": stage_b0, "d2": stage_b2, "d4": stage_d4,
+}
 
 
 def main() -> None:

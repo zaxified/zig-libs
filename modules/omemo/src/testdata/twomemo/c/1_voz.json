@@ -1,0 +1,29 @@
+{
+  "alice_ik": "GHtxQJoX7ulbr+agq271wu6Ipupm/xs1hBzFntMjbV8=",
+  "pk_id": 23,
+  "msgs": [
+    {
+      "kex": true,
+      "key": "CBcQARogGHtxQJoX7ulbr+agq271wu6Ipupm/xs1hBzFntMjbV8iIDcqwyqldkzH4xX9YY4CgKeq+JpMA6ZOmCD92Jze3qAmKnwKED9nYyfT83UkYwfLBVTAZMESaAgAEAAaIK2msjbVQRpHCWv7PDB7L7911cGrLrgtz03ljrb5ToodIkCI+4S/D45Wg6NltYnvtt4ivxK3ob5E+oNpdVZfv8pyes36k+nBlawio4JUEx7QMppE4WFPThZ1YbuGPIWwTPHw",
+      "payload": "TqvNNE+buEr85Z5K/TzjDQXECb+eGPoZczX4huBntOk=",
+      "pt": "alpha: voz first key exchange"
+    },
+    {
+      "kex": true,
+      "key": "CBcQARogGHtxQJoX7ulbr+agq271wu6Ipupm/xs1hBzFntMjbV8iIDcqwyqldkzH4xX9YY4CgKeq+JpMA6ZOmCD92Jze3qAmKnwKEEFOhR5rMhb/h3SKfpsizi0SaAgBEAAaIK2msjbVQRpHCWv7PDB7L7911cGrLrgtz03ljrb5ToodIkAbEltctWFNxhqWUi/+uvnfbbRB6F5gWuJyQzq6y99E3oI7MXO5lXf3f44D2p4PdSAKE0UcyCMdx6cZHIjgSxeD",
+      "payload": "Lr9GuLscYzw7bN2p8aG7hA==",
+      "pt": "beta: second"
+    },
+    {
+      "kex": true,
+      "key": "CBcQARogGHtxQJoX7ulbr+agq271wu6Ipupm/xs1hBzFntMjbV8iIDcqwyqldkzH4xX9YY4CgKeq+JpMA6ZOmCD92Jze3qAmKnwKENV1detIMSxYo7XwME0KQnkSaAgCEAAaIK2msjbVQRpHCWv7PDB7L7911cGrLrgtz03ljrb5ToodIkAtg2iehAErSWP5ffrn38E6uxAkf2TjtvvZBjpu66Ipew4rwFXaHiD4BLaH31ydeyioPKA/NZlS60AKD+c1rsTs",
+      "payload": "XjckwG1XDsQBxZXg2GNxMw==",
+      "pt": "gamma: third"
+    }
+  ],
+  "order": [
+    2,
+    0,
+    1
+  ]
+}

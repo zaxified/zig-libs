@@ -2,12 +2,21 @@
 
 A Python harness (`harness.py`) around [python-twomemo](https://github.com/Syndace/python-twomemo)
 **2.1.0** (MIT), the OMEMO 2 backend of python-omemo, that plays one side of an OMEMO 2
-conversation against this module. Two scenarios, six stages:
+conversation against this module. Two conversation scenarios, six stages each, plus two eviction scenarios:
 
     a   twomemo = Alice, Zig = Bob      0_zig 1_voz(a1) 2_zig 3_voz(a3) 4_zig 5_voz(a5)
     b   Zig = Alice, twomemo = Bob      0_voz(b0) 1_zig 2_voz(b2) 3_zig 4_voz(b4)
 
-Content: a key exchange with a one-time prekey (three key exchanges delivered out of order),
+    c   twomemo = Alice, Zig = Bob      0_zig 1_voz(c1) 2_zig 3_voz(c3)   skipped-key eviction, replayed by default
+    d   Zig = Alice, twomemo = Bob      0_voz(d0) 1_zig 2_voz(d2) 3_zig 4_voz(d4)   same, the other way round (live only)
+
+c and d: the sender makes 1801 messages of one chain and keeps eight (k = 900, 1800, 0, 798, 799, 899, 901,
+1799); the receiver gets 900 and 1800 first (1799 skipped keys against a store of 1000, so k 0..798 are
+evicted FIFO), then the rest: 0 and 798 and a second 900 must be refused, 799, 899, 901, 1799 accepted
+(`fail` in the fixture, parallel to `order`). Both implementations agree on the boundary 798 / 799. d's
+twomemo state holds the 1000 keys (350 KB), so d has no committed fixtures.
+
+Content of a and b: a key exchange with a one-time prekey (three key exchanges delivered out of order),
 an empty OMEMO message as the answer, payload messages (key material through the ratchet and
 the XEP-0384 payload layer), plain messages out of order, both directions of the ratchet.
 Fixtures go to `../../src/testdata/twomemo/<scenario>/` (throwaway keys; random, so a

@@ -6,6 +6,8 @@
 //!
 //!   a  (twomemo = Alice, Zig = Bob)    0_zig 1_voz 2_zig 3_voz 4_zig
 //!   b  (Zig = Alice, twomemo = Bob)    0_voz 1_zig 2_voz 3_zig 4_voz
+//!   c  (twomemo = Alice, Zig = Bob)    0_zig 1_voz 2_zig 3_voz          skipped-key eviction
+//!   d  (Zig = Alice, twomemo = Bob)    0_voz 1_zig 2_voz 3_zig          skipped-key eviction (live only)
 //!
 //! Alice's first three messages are key exchanges delivered out of order (the LAST sent arrives first
 //! and builds the session); Bob answers with an empty OMEMO message and two payload messages
@@ -13,6 +15,13 @@
 //! replay takes the state it committed (device, session) and decrypts what twomemo made: known-answer
 //! tests with fixed keys. The Zig-made messages in the fixtures were accepted by twomemo when they were
 //! generated.
+//!
+//! c and d: after a confirmed session the sender makes 1801 messages of one sending chain and keeps
+//! eight. The receiver gets k=900 (900 keys skipped), k=1800 (899 more: 1799 > 1000 stored, so the 799
+//! oldest, k 0..798, are evicted FIFO), then k=0 and 798 (must be REFUSED), 799, 899, 901, 1799 (must
+//! be accepted: the 1000 newest) and k=900 again (consumed: refused). The refusals are in the fixture
+//! (`fail`, parallel to `order`). c replays by default (Zig receiver against twomemo's messages); d
+//! (twomemo receiver, Zig sender) needs the live run: its fixtures would only be Zig's own output.
 //!
 //! LIVE (`OMEMO_INTEROP_LIVE=<abs path of tools/twomemo>`, after `setup.sh`): runs both scenarios end
 //! to end, spawning `stage.sh` for twomemo's stages. It writes its exchange into
@@ -34,6 +43,8 @@ const JMsg = struct { kex: bool, key: []const u8, payload: ?[]const u8 = null, p
 const JKey = struct { id: u32, key: []const u8 };
 const JBundle = struct { ik: []const u8, spk: JKey, spks: []const u8, prekeys: []const JKey };
 const Doc = struct {
+    /// parallel to `order`: the delivery must be refused (an evicted or consumed skipped key)
+    fail: ?[]const bool = null,
     bundle: ?JBundle = null,
     alice_ik: ?[]const u8 = null,
     pk_id: ?u32 = null,
@@ -59,9 +70,13 @@ fn rawFixture(env: Env, file: []const u8) ![]u8 {
         defer a.free(path);
         return std.Io.Dir.cwd().readFileAlloc(env.io, path, a, .limited(1 << 22));
     }
-    inline for (.{ "a", "b" }) |s| {
+    inline for (.{ "a", "b", "c" }) |s| {
         if (std.mem.eql(u8, s, env.scn)) {
-            const names = comptime if (s[0] == 'a') .{ "0_zig", "1_voz", "2_zig", "3_voz", "4_zig" } else .{ "0_voz", "1_zig", "2_voz", "3_zig", "4_voz" };
+            const names = comptime switch (s[0]) {
+                'a' => .{ "0_zig", "1_voz", "2_zig", "3_voz", "4_zig" },
+                'b' => .{ "0_voz", "1_zig", "2_voz", "3_zig", "4_voz" },
+                else => .{ "0_zig", "1_voz", "2_zig", "3_voz" },
+            };
             inline for (names) |f| {
                 if (std.mem.eql(u8, f ++ ".json", file)) return a.dupe(u8, embedded(s, f ++ ".json"));
             }
@@ -237,6 +252,27 @@ fn recvMsg(dev: *Device, sess: *?Session, io: std.Io, m: JMsg) !void {
     }
 }
 
+/// Deliver `doc.order`; `doc.fail[i]` says the i-th delivery must be refused by the ratchet.
+fn recvExpect(dev: *Device, sess: *?Session, io: std.Io, doc: Doc) !void {
+    const fail = doc.fail.?;
+    try testing.expectEqual(doc.order.len, fail.len);
+    for (doc.order, fail) |i, must_fail| {
+        if (recvMsg(dev, sess, io, doc.msgs[i])) |_| {
+            if (must_fail) {
+                std.debug.print("msgs[{d}] was accepted but its key must have been evicted\n", .{i});
+                return error.EvictedKeyAccepted;
+            }
+        } else |e| {
+            // An evicted or consumed key is the ratchet's MessageKeyNotAvailable;
+            // any other error (a parse or authentication failure) is not an eviction.
+            if (!must_fail or e != error.MessageKeyNotAvailable) {
+                std.debug.print("msgs[{d}] refused unexpectedly: {s}\n", .{ i, @errorName(e) });
+                return e;
+            }
+        }
+    }
+}
+
 fn recvAll(dev: *Device, sess: *?Session, io: std.Io, doc: Doc) !void {
     for (doc.order) |i| try recvMsg(dev, sess, io, doc.msgs[i]);
 }
@@ -316,6 +352,69 @@ fn stageA4(env: Env, write: bool) !void {
     const state = try packState(&st.dev, &sess.?);
     defer a.free(state);
     try store(env, "4_zig.json", .{ .msgs = fin, .order = &.{0}, .state = state });
+}
+
+/// C: reads 2_zig (state), 3_voz: twomemo's 1801-message flood, delivered with the evictions.
+fn stageC4(env: Env) !void {
+    const z2 = try load(env, "2_zig.json");
+    defer z2.deinit();
+    const v3 = try load(env, "3_voz.json");
+    defer v3.deinit();
+    var st = try unpackState(z2.value.state.?);
+    defer st.deinit();
+    var sess: ?Session = st.sess;
+    st.sess = null;
+    defer if (sess) |*s| s.deinit(a);
+    try recvExpect(&st.dev, &sess, env.io, v3.value);
+    // the 1000 stored keys: 799..899 and 901..1799 were taken, k=900 was consumed by its own delivery
+}
+
+/// The messages kept from the flood, the delivery order and the refusals: see the file comment.
+const evict_last: usize = 1800;
+const evict_sel = [_]usize{ 900, 1800, 0, 798, 799, 899, 901, 1799 };
+const evict_order = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 0 };
+const evict_fail = [_]bool{ false, false, true, true, false, false, false, false, true };
+
+/// D: reads 1_zig (state), 2_voz; Zig Alice (confirmed) sends 1801 messages, keeps eight. Writes 3_zig.
+fn stageD3(env: Env) !void {
+    const z1 = try load(env, "1_zig.json");
+    defer z1.deinit();
+    const v2 = try load(env, "2_voz.json");
+    defer v2.deinit();
+    var st = try unpackState(z1.value.state.?);
+    defer st.deinit();
+    var sess: ?Session = st.sess;
+    st.sess = null;
+    defer if (sess) |*s| s.deinit(a);
+    try recvAll(&st.dev, &sess, env.io, v2.value);
+    try testing.expect(sess.?.confirmed);
+    var texts: [evict_sel.len][16]u8 = undefined;
+    var kept: [evict_sel.len]?JMsg = @splat(null);
+    defer for (kept) |mo| if (mo) |m| {
+        a.free(m.key);
+        if (m.payload) |p| a.free(p);
+    };
+    for (0..evict_last + 1) |k| {
+        var buf: [16]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "k{d}", .{k});
+        var m = try sendMsg(&sess.?, env.io, text);
+        const slot: ?usize = for (evict_sel, 0..) |want, idx| {
+            if (want == k) break idx;
+        } else null;
+        if (slot) |idx| {
+            @memcpy(texts[idx][0..text.len], text);
+            m.pt = texts[idx][0..text.len];
+            kept[idx] = m;
+        } else {
+            a.free(m.key);
+            if (m.payload) |p| a.free(p);
+        }
+    }
+    var msgs: [evict_sel.len]JMsg = undefined;
+    for (&msgs, kept) |*out, mo| out.* = mo.?;
+    const state = try packState(&st.dev, &sess.?);
+    defer a.free(state);
+    try store(env, "3_zig.json", .{ .msgs = &msgs, .order = &evict_order, .fail = &evict_fail, .state = state });
 }
 
 /// B: Zig = Alice builds a session to twomemo Bob's bundle and sends three key exchanges.
@@ -401,6 +500,9 @@ fn replay(scn: []const u8) !void {
     if (scn[0] == 'a') {
         try stageA2(env, false);
         try stageA4(env, false);
+    } else if (scn[0] == 'c') {
+        try stageA2(env, false);
+        try stageC4(env);
     } else {
         try stageB3(env, false);
         try stageB5(env);
@@ -412,6 +514,9 @@ test "replay: twomemo Alice -> Zig Bob (key exchanges out of order, empty answer
 }
 test "replay: Zig Alice -> twomemo Bob" {
     try replay("b");
+}
+test "replay: skipped-key eviction past 1000 stored keys (twomemo flood -> Zig Bob)" {
+    try replay("c");
 }
 
 fn harness(env: Env, live_root: []const u8, stage: []const u8) !void {
@@ -426,7 +531,7 @@ fn harness(env: Env, live_root: []const u8, stage: []const u8) !void {
     }
 }
 
-test "live: both scenarios against the twomemo harness (OMEMO_INTEROP_LIVE)" {
+test "live: all scenarios against the twomemo harness (OMEMO_INTEROP_LIVE)" {
     const root = std.testing.environ.getPosix("OMEMO_INTEROP_LIVE") orelse return error.SkipZigTest;
     var th = std.Io.Threaded.init(a, .{});
     defer th.deinit();
@@ -435,7 +540,7 @@ test "live: both scenarios against the twomemo harness (OMEMO_INTEROP_LIVE)" {
     else
         try std.fmt.allocPrint(a, "{s}/../../../../.zig-cache/omemo-live", .{root});
     defer a.free(dir);
-    inline for (.{ "a", "b" }) |scn| {
+    inline for (.{ "a", "b", "c", "d" }) |scn| {
         const sub_dir = try std.fmt.allocPrint(a, "{s}/" ++ scn, .{dir});
         defer a.free(sub_dir);
         try std.Io.Dir.cwd().createDirPath(th.io(), sub_dir);
@@ -457,5 +562,23 @@ test "live: both scenarios against the twomemo harness (OMEMO_INTEROP_LIVE)" {
         try stageB3(env, true);
         try harness(env, root, "b4");
         try stageB5(env);
+    }
+    {
+        // c: the flood is twomemo's; Zig Bob must evict the same keys
+        const env: Env = .{ .io = th.io(), .scn = "c", .dir = dir };
+        try stageA0(env);
+        try harness(env, root, "c1");
+        try stageA2(env, true);
+        try harness(env, root, "c3");
+        try stageC4(env);
+    }
+    {
+        // d: the flood is Zig's; twomemo Bob must evict the same keys
+        const env: Env = .{ .io = th.io(), .scn = "d", .dir = dir };
+        try harness(env, root, "d0");
+        try stageB1(env);
+        try harness(env, root, "d2");
+        try stageD3(env);
+        try harness(env, root, "d4");
     }
 }
