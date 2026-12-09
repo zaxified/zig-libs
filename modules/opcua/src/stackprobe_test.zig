@@ -11,7 +11,12 @@
 //! publish / delete). The server side (`Connection.tick`, which runs every
 //! service handler) is probed in the last test with the roles swapped: the
 //! driver's serve loop runs on the probed thread and the client on a thread of
-//! its own.
+//! its own (one scan after the whole session), and again with the dead stack
+//! scanned after EACH `Connection.feed` / `tick` call (needles only): a by-value
+//! copy of `SecurityConfig` / `Config` in a handler frame is overwritten by the
+//! next handler, so only a per-call scan sees it. The probed session drives an
+//! OPN renewal, ActivateSession with an anonymous, an RSA-OAEP user-name and a
+//! plaintext user-name token, and CreateMonitoredItems.
 
 const std = @import("std");
 const security = @import("security.zig");
@@ -22,6 +27,8 @@ const transport = @import("transport.zig");
 const root = @import("root.zig");
 const burn = @import("burn.zig");
 const server_interop = @import("server_interop.zig");
+const opcua_server = @import("server.zig");
+const services = @import("services.zig");
 
 const P = sp.Probe(.{ .window = 512 * 1024 }); // must exceed rsa_burn (256 KiB) plus the burn top
 const gpa = std.heap.page_allocator; // global-alloc-ok: leaks the probed calls' result slices on purpose; file-scope fixtures outlive the test block
@@ -322,11 +329,91 @@ test "STACKPROBE: live Basic256Sha256 SignAndEncrypt client path leaves no chann
 
 const server_port: u16 = 4843;
 const server_url = "opc.tcp://localhost:4843";
+const per_call_port: u16 = 4844;
+const per_call_url = "opc.tcp://localhost:4844";
+
+/// An ActivateSession with the identity `who`, over a secured session. The
+/// module's `Session.activate` is anonymous only and does not keep the fresh
+/// `ServerNonce` the response carries (a later activation signs and
+/// encrypts over it), so the probed session activates through this.
+const Identity = enum { anonymous, user_oaep, user_plain };
+
+fn activateAs(session: *root.Session, who: Identity) !void {
+    const alloc = session.allocator;
+    const sec = &session.channel.io.security.?;
+    const server_cert = sec.server_certificate.?;
+    const server_nonce = session.server_nonce.?;
+
+    var token_buf = std.Io.Writer.Allocating.init(alloc);
+    defer token_buf.deinit();
+    var token_e = encoding.Encoder.init(&token_buf.writer);
+    var blob: ?[]u8 = null;
+    defer if (blob) |b| alloc.free(b);
+    var type_id = services.type_id.anonymous_identity_token;
+    switch (who) {
+        .anonymous => try services.encodeAnonymousIdentityToken(&token_e, .{ .policy_id = opcua_server.anonymous_policy_id }),
+        .user_oaep => {
+            type_id = services.type_id.user_name_identity_token;
+            const pk = try security.certificatePublicKey(server_cert);
+            blob = try security.encryptUserTokenSecret(alloc, .basic256sha256, "password", server_nonce, pk, prng.random());
+            try services.encodeUserNameIdentityToken(&token_e, .{
+                .policy_id = opcua_server.user_name_policy_id,
+                .user_name = "user1",
+                .password = blob,
+                .encryption_algorithm = security.encryption_algorithm_rsa_oaep,
+            });
+        },
+        .user_plain => {
+            type_id = services.type_id.user_name_identity_token;
+            try services.encodeUserNameIdentityToken(&token_e, .{
+                .policy_id = opcua_server.user_name_policy_id,
+                .user_name = "user1",
+                .password = "password",
+                .encryption_algorithm = null,
+            });
+        },
+    }
+
+    const to_sign = try alloc.alloc(u8, server_cert.len + server_nonce.len);
+    defer alloc.free(to_sign);
+    @memcpy(to_sign[0..server_cert.len], server_cert);
+    @memcpy(to_sign[server_cert.len..], server_nonce);
+    const sig = try security.asymmetricSign(alloc, sec.policy, to_sign, &sec.credentials.?.private_key, sec.random.?);
+    defer alloc.free(sig);
+
+    const request: services.ActivateSessionRequest = .{
+        .request_header = session.channel.io.nextRequestHeader(session.authentication_token, 10_000),
+        .client_signature = .{ .algorithm = sec.policy.asymmetricSignatureAlgorithm(), .signature = sig },
+        .client_software_certificates = null,
+        .locale_ids = null,
+        .user_identity_token = .{ .type_id = type_id, .encoding = .byte_string, .body = token_buf.writer.buffered() },
+        .user_token_signature = .{ .algorithm = null, .signature = null },
+    };
+    const response = try services.Channel.call(
+        &session.channel.io,
+        .message,
+        services.type_id.activate_session_request,
+        services.ActivateSessionRequest,
+        request,
+        services.encodeActivateSessionRequest,
+        services.ActivateSessionResponse,
+        services.type_id.activate_session_response,
+        services.decodeActivateSessionResponse,
+        services.result_fns.activate_session,
+    );
+    defer services.freeActivateSessionResponse(alloc, response);
+    if (response.server_nonce) |n| {
+        const fresh = try alloc.dupe(u8, n);
+        if (session.server_nonce) |old| alloc.free(old);
+        session.server_nonce = fresh;
+    }
+}
 
 const ServerSide = struct {
     var done: std.atomic.Value(bool) = .init(false);
     var client_err: ?anyerror = null;
     var key_img: [@sizeOf(security.ChannelKeys)]u8 = undefined;
+    var key_img_renewed: [@sizeOf(security.ChannelKeys)]u8 = undefined;
 
     fn stop(ctx: *anyopaque) bool {
         _ = ctx;
@@ -345,15 +432,15 @@ const ServerSide = struct {
         });
     }
 
-    fn clientThread(io: std.Io, host: []const u8, creds: *security.ClientCredentials, server_cert: []const u8) void {
+    fn clientThread(io: std.Io, host: []const u8, port: u16, url: []const u8, creds: *security.ClientCredentials, server_cert: []const u8) void {
         defer done.store(true, .release);
-        clientRun(io, host, creds, server_cert) catch |err| {
+        clientRun(io, host, port, url, creds, server_cert) catch |err| {
             client_err = err;
         };
     }
 
-    fn clientRun(io: std.Io, host: []const u8, creds: *security.ClientCredentials, server_cert: []const u8) !void {
-        const addr = try std.Io.net.IpAddress.parse(host, server_port);
+    fn clientRun(io: std.Io, host: []const u8, port: u16, url: []const u8, creds: *security.ClientCredentials, server_cert: []const u8) !void {
+        const addr = try std.Io.net.IpAddress.parse(host, port);
         var attempt: usize = 0;
         const stream = while (true) : (attempt += 1) {
             if (addr.connect(io, .{ .mode = .stream })) |st| break st else |err| if (attempt >= 40) return err;
@@ -371,7 +458,7 @@ const ServerSide = struct {
             .send_buffer_size = 65536,
             .max_message_size = 0,
             .max_chunk_count = 0,
-            .endpoint_url = server_url,
+            .endpoint_url = url,
         });
         var channel: root.SecureChannel = undefined;
         try root.SecureChannel.open(&conn, gpa, .{ .security = .{
@@ -384,11 +471,22 @@ const ServerSide = struct {
         key_img = std.mem.asBytes(&channel.io.security.?.keys.?).*;
         var session: root.Session = undefined;
         try createSessionW(&channel, &session);
-        try session.activate(null);
+        try activateAs(&session, .anonymous);
         try readW(&session);
+        // An OPN renewal: a fresh token and keys on the live channel.
+        try channel.renew(1_000, .{});
+        key_img_renewed = std.mem.asBytes(&channel.io.security.?.keys.?).*;
+        try readW(&session);
+        // The RSA-OAEP user-name token (`checkIdentity`'s decrypt branch) and
+        // the plaintext one (its policy lookup, `userTokenPolicy`).
+        try activateAs(&session, .user_oaep);
+        try activateAs(&session, .user_plain);
         var sub: root.Subscription = undefined;
         try subCreateW(&session, &sub);
         try subModifyW(&sub);
+        // CreateMonitoredItems (`reviseSampling`).
+        const created = try sub.createMonitoredItems(&.{.{ .node_id = server_interop.answer_node, .client_handle = 1, .sampling_interval_ms = 100 }}, .both);
+        services.freeCreateMonitoredItemsResponse(gpa, created);
         try sub.setPublishingMode(true);
         try subPublishW(&sub);
         try sub.delete();
@@ -423,13 +521,180 @@ test "STACKPROBE: server-side Connection.tick leaves no channel key or server RS
     ServerSide.done.store(false, .release);
     ServerSide.client_err = null;
     @memset(&ServerSide.key_img, 0);
-    const thread = std.Thread.spawn(.{}, ServerSide.clientThread, .{ io, driver.bound_host, &client_creds, driver.creds.?.certificate_der }) catch return error.SkipZigTest;
+    @memset(&ServerSide.key_img_renewed, 0);
+    const thread = std.Thread.spawn(.{}, ServerSide.clientThread, .{ io, driver.bound_host, server_port, @as([]const u8, server_url), &client_creds, driver.creds.?.certificate_der }) catch return error.SkipZigTest;
     defer thread.join();
     defer ServerSide.done.store(true, .release); // an early return must not leave the client waiting
 
     // Needles: the channel keys (the server derives the same `ChannelKeys`;
     // filled by the client thread before it signals done, read after
     // `serveW` returns) and the server's RSA private key (OPN, user tokens).
-    _ = try Live.run("server.Connection.tick (whole session)", ServerSide.serveW, .{&driver}, &[_][]const u8{ &ServerSide.key_img, std.mem.asBytes(&driver.creds.?.private_key) }, .{});
+    _ = try Live.run("server.Connection.tick (whole session)", ServerSide.serveW, .{&driver}, &[_][]const u8{ &ServerSide.key_img, &ServerSide.key_img_renewed, std.mem.asBytes(&driver.creds.?.private_key) }, .{});
     if (ServerSide.client_err) |err| return err;
+}
+
+// ── the server side again, scanned after EACH service call ──────────────────
+
+/// The driver's serve loop, one connection, with every `feed` and `tick` of
+/// the probed connection run as a probed call of its own (`Live.run`: paint,
+/// call, scan). A by-value copy of the server's `SecurityConfig` / `Config`
+/// left in a handler's frame is dead stack only until the NEXT call
+/// overwrites it, so the whole-session scan above cannot see it; this one
+/// scans right after the call that wrote it. Needles only: a single `feed`
+/// is not a burn site.
+const PerCall = struct {
+    var n_calls: usize = 0;
+    var call_err: ?anyerror = null;
+
+    const no_burn: sp.Expect = .{ .burn = false, .residue = false };
+
+    fn nowMs() i64 {
+        var ts: std.posix.timespec = undefined;
+        _ = std.posix.system.clock_gettime(.MONOTONIC, &ts);
+        return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+    }
+
+    fn feedW(c: *opcua_server.Connection, input: []const u8, out: *std.Io.Writer, now_ms: i64) void {
+        c.feed(input, out, now_ms) catch |err| {
+            call_err = err;
+        };
+    }
+
+    fn tickW(c: *opcua_server.Connection, out: *std.Io.Writer, now_ms: i64) void {
+        c.tick(out, now_ms) catch |err| {
+            call_err = err;
+        };
+    }
+
+    /// Every channel key set the connection has held so far, as images in
+    /// static storage (a needle is read AFTER the call that is probed, so the
+    /// set a call derives is a needle from the next call on).
+    var key_images: [6][@sizeOf(security.ChannelKeys)]u8 = undefined;
+    var n_images: usize = 0;
+
+    fn remember(c: *const opcua_server.Connection) void {
+        for ([_]?security.ChannelKeys{ c.keys, c.prev_keys }) |maybe| {
+            const k = maybe orelse continue;
+            const img = std.mem.asBytes(&k);
+            for (key_images[0..n_images]) |known| {
+                if (std.mem.eql(u8, &known, img)) break;
+            } else if (n_images < key_images.len) {
+                key_images[n_images] = img.*;
+                n_images += 1;
+            }
+        }
+    }
+
+    /// The needle images of a call: the server's RSA private key and every
+    /// channel key set seen so far.
+    fn needles(rsa_sk: []const u8, buf: *[1 + key_images.len][]const u8) []const []const u8 {
+        buf[0] = rsa_sk;
+        for (key_images[0..n_images], 1..) |*img, i| buf[i] = img;
+        return buf[0 .. 1 + n_images];
+    }
+
+    fn flush(d: *server_interop.Driver, w: *std.Io.Writer) void {
+        const bytes = d.out.written();
+        if (bytes.len == 0) return;
+        w.writeAll(bytes) catch {};
+        w.flush() catch {};
+        d.out.clearRetainingCapacity();
+    }
+
+    fn fail(what: []const u8, err: anyerror) anyerror {
+        std.debug.print("\n=== STACKPROBE per-call: {s} of probed call #{d} failed: {s}\n", .{ what, n_calls, @errorName(err) });
+        return err;
+    }
+
+    fn serve(d: *server_interop.Driver) !void {
+        var conn: ?opcua_server.Connection = null;
+        var stream: ?std.Io.net.Stream = null;
+        var write_buf: [64 * 1024]u8 = undefined;
+        var swriter: std.Io.net.Stream.Writer = undefined;
+        defer if (stream) |s| s.close(d.io);
+        defer if (conn) |*c| c.deinit();
+        const rsa_sk = std.mem.asBytes(&d.creds.?.private_key);
+        var nbuf: [1 + PerCall.key_images.len][]const u8 = undefined;
+
+        const started = nowMs();
+        while (nowMs() - started < 120_000) {
+            if (stream == null and ServerSide.done.load(.acquire)) break;
+            var fds: [2]std.posix.pollfd = undefined;
+            var nfds: usize = 1;
+            fds[0] = .{ .fd = d.listener.socket.handle, .events = std.posix.POLL.IN, .revents = 0 };
+            if (stream) |s| {
+                fds[1] = .{ .fd = s.socket.handle, .events = std.posix.POLL.IN, .revents = 0 };
+                nfds = 2;
+            }
+            _ = std.posix.poll(fds[0..nfds], 20) catch break;
+
+            if (nfds == 2 and fds[1].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR) != 0) {
+                var buf: [16 * 1024]u8 = undefined;
+                const n = std.posix.read(stream.?.socket.handle, &buf) catch 0;
+                if (n == 0) break; // the client hung up: the session is over
+                const c = &conn.?;
+                call_err = null;
+                n_calls += 1;
+                _ = Live.run("server.Connection.feed", feedW, .{ c, @as([]const u8, buf[0..n]), &d.out.writer, nowMs() - started }, needles(rsa_sk, &nbuf), no_burn) catch |err| return fail("feed", err);
+                remember(c);
+                if (call_err) |err| return fail("feed (service error)", err);
+                flush(d, &swriter.interface);
+                if (c.isClosed()) break;
+            }
+            if (fds[0].revents & std.posix.POLL.IN != 0 and stream == null) {
+                const accepted = d.listener.accept(d.io) catch continue;
+                stream = accepted;
+                swriter = accepted.writer(d.io, &write_buf);
+                conn = try opcua_server.Connection.init(&d.srv, d.recv_buf, d.msg_buf);
+            }
+            if (conn) |*c| {
+                call_err = null;
+                n_calls += 1;
+                _ = Live.run("server.Connection.tick", tickW, .{ c, &d.out.writer, nowMs() - started }, needles(rsa_sk, &nbuf), no_burn) catch |err| return fail("tick", err);
+                remember(c);
+                if (call_err) |err| return fail("tick (service error)", err);
+                flush(d, &swriter.interface);
+                if (c.isClosed()) break;
+            }
+        }
+    }
+};
+
+test "STACKPROBE: server-side Connection.feed / tick leave no channel key or server RSA key on the dead stack, scanned after each service call" {
+    try sp.skipUnlessOptimized();
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    try setup();
+
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var driver: server_interop.Driver = undefined;
+    driver.initWith(gpa, io, .{ .secure = true, .port = per_call_port, .endpoint_url = per_call_url }) catch return error.SkipZigTest;
+    defer driver.deinit();
+    // The session's ActivateSession needs the server's endpoint user-token
+    // policies: `Driver` offers `anonymous` + `username` (None) at SignAndEncrypt.
+
+    var client_creds: security.ClientCredentials = undefined;
+    try security.ClientCredentials.generateSelfSigned(gpa, prng.random(), .{
+        .modulus_bits = 2048,
+        .common_name = "opcua-probe-per-call-client",
+        .not_before = "260101000000Z",
+        .not_after = "270101000000Z",
+        .application_uri = "urn:zig-libs:opcua:probe-client",
+    }, &client_creds);
+
+    ServerSide.done.store(false, .release);
+    ServerSide.client_err = null;
+    PerCall.n_calls = 0;
+    PerCall.n_images = 0;
+    const thread = std.Thread.spawn(.{}, ServerSide.clientThread, .{ io, driver.bound_host, per_call_port, @as([]const u8, per_call_url), &client_creds, driver.creds.?.certificate_der }) catch return error.SkipZigTest;
+    defer thread.join();
+    defer ServerSide.done.store(true, .release);
+
+    try PerCall.serve(&driver);
+    if (ServerSide.client_err) |err| return err;
+    // The loop must have driven the whole session (HEL .. CloseSecureChannel
+    // is dozens of calls), not given up at the first quiet poll.
+    try std.testing.expect(PerCall.n_calls > 30);
 }
