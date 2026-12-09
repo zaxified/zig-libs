@@ -27,6 +27,14 @@ const rest = bytes[e.raw.len..];
 const n = try asn1ber.encodeHeader(out, 0x04, payload.len);
 const h: asn1ber.HeaderBytes = .init(0x04, payload.len);   // h.slice()
 try asn1ber.writeHeader(&writer, 0x04, payload.len);
+
+// Writing forward without computing lengths: `end` fixes each one up.
+var b: asn1ber.Builder = .init(&buf);
+try b.begin(0x30);                  // SEQUENCE
+try b.tlv(0x02, &.{5});             // INTEGER 5
+try b.tlv(0x04, payload);           // OCTET STRING
+try b.end();
+const der = try b.finish();
 ```
 
 Every error is a distinct variant of `asn1ber.Error` (`Truncated`, `HighTagNumber`,

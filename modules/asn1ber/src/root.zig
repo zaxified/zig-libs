@@ -382,6 +382,123 @@ pub fn writeHeader(w: *std.Io.Writer, identifier: u8, n: usize) std.Io.Writer.Er
     try w.writeAll(h.slice());
 }
 
+// ── forward builder ─────────────────────────────────────────────────────────
+
+/// A forward DER writer into a caller's buffer whose nested lengths are fixed
+/// up when the element closes (Go cryptobyte `Builder.AddASN1`, Rust `der`'s
+/// nested encoders): `begin` writes the identifier and reserves one length
+/// octet, the content follows, and `end` writes the minimal length (§10.1),
+/// moving the content right when the length needs the long form. The caller
+/// never computes a length. No allocation; nesting up to `max_depth` open
+/// elements.
+///
+/// ```zig
+/// var b: asn1ber.Builder = .init(&buf);
+/// try b.begin(0x30); // SEQUENCE
+/// try b.tlv(0x02, &.{5}); // INTEGER 5
+/// try b.tlv(0x04, payload); // OCTET STRING
+/// try b.end();
+/// const der = try b.finish();
+/// ```
+///
+/// Every method either succeeds or leaves the builder as it was (written
+/// bytes, open elements), so a caller may retry into a larger buffer by
+/// starting over. Cost: closing an element whose content is 128 octets or
+/// more moves that content once; deep nesting of long content moves it once
+/// per level (as cryptobyte does).
+pub const Builder = struct {
+    buf: []u8,
+    len: usize = 0,
+    /// Offsets of the reserved length octet of each open element.
+    open: [max_depth]usize = undefined,
+    depth: u8 = 0,
+
+    pub const max_depth = 32;
+
+    pub const BuildError = error{
+        /// `buf` cannot hold what this call would write.
+        NoSpaceLeft,
+        /// `begin` with `max_depth` elements already open.
+        TooDeep,
+        /// `end` with no element open.
+        NothingOpen,
+        /// `finish` with an element still open.
+        StillOpen,
+        /// `begin` / `tlv` with an identifier octet whose number bits are
+        /// 0x1f: that announces a high tag number, which needs `beginTag`.
+        InvalidTag,
+    };
+
+    pub fn init(buf: []u8) Builder {
+        return .{ .buf = buf };
+    }
+
+    /// Open a constructed (or any) element with a single identifier octet.
+    pub fn begin(b: *Builder, identifier: u8) BuildError!void {
+        if (identifier & 0x1f == 0x1f) return error.InvalidTag;
+        var id: [1]u8 = .{identifier};
+        return b.beginRaw(&id);
+    }
+
+    /// Open an element with any tag, the high-tag-number form included.
+    pub fn beginTag(b: *Builder, tag: Tag) BuildError!void {
+        var id: [max_tag_len]u8 = undefined;
+        const n = tag.encode(&id) catch unreachable; // `id` fits any u32 number
+        return b.beginRaw(id[0..n]);
+    }
+
+    fn beginRaw(b: *Builder, id: []const u8) BuildError!void {
+        if (b.depth == max_depth) return error.TooDeep;
+        if (b.buf.len - b.len < id.len + 1) return error.NoSpaceLeft;
+        @memcpy(b.buf[b.len..][0..id.len], id);
+        b.open[b.depth] = b.len + id.len;
+        b.depth += 1;
+        b.buf[b.len + id.len] = 0; // the reserved length octet
+        b.len += id.len + 1;
+    }
+
+    /// Close the innermost open element: write its minimal length.
+    pub fn end(b: *Builder) BuildError!void {
+        if (b.depth == 0) return error.NothingOpen;
+        const at = b.open[b.depth - 1];
+        const n = b.len - (at + 1);
+        const extra = lengthSize(n) - 1;
+        if (b.buf.len - b.len < extra) return error.NoSpaceLeft;
+        if (extra != 0) std.mem.copyBackwards(u8, b.buf[at + 1 + extra ..][0..n], b.buf[at + 1 ..][0..n]);
+        _ = encodeLength(b.buf[at..], n) catch unreachable; // room made above
+        b.len += extra;
+        b.depth -= 1;
+    }
+
+    /// Append raw content octets (an already-encoded element, or the content
+    /// of the open primitive element). They are copied as given, not checked.
+    pub fn bytes(b: *Builder, data: []const u8) BuildError!void {
+        if (b.buf.len - b.len < data.len) return error.NoSpaceLeft;
+        @memcpy(b.buf[b.len..][0..data.len], data);
+        b.len += data.len;
+    }
+
+    /// Append one whole element: identifier, minimal length, `content`.
+    pub fn tlv(b: *Builder, identifier: u8, content: []const u8) BuildError!void {
+        if (identifier & 0x1f == 0x1f) return error.InvalidTag;
+        if (b.buf.len - b.len < tlvSize(content.len)) return error.NoSpaceLeft;
+        b.len += encodeHeader(b.buf[b.len..], identifier, content.len) catch unreachable; // checked above
+        @memcpy(b.buf[b.len..][0..content.len], content);
+        b.len += content.len;
+    }
+
+    /// The octets written so far (open elements still carry a placeholder length).
+    pub fn written(b: *const Builder) []const u8 {
+        return b.buf[0..b.len];
+    }
+
+    /// The finished encoding; every element must be closed.
+    pub fn finish(b: *const Builder) BuildError![]const u8 {
+        if (b.depth != 0) return error.StillOpen;
+        return b.buf[0..b.len];
+    }
+};
+
 // ── tests ───────────────────────────────────────────────────────────────────
 
 test {
@@ -599,4 +716,265 @@ test "Tag.fromOctet: class, constructed, number" {
     try testing.expectEqual(Tag{ .class = .application, .constructed = false, .number = 1 }, Tag.fromOctet(0x41));
     try testing.expectEqual(Tag{ .class = .context, .constructed = true, .number = 3 }, Tag.fromOctet(0xa3));
     try testing.expectEqual(Tag{ .class = .private, .constructed = false, .number = 30 }, Tag.fromOctet(0xde));
+}
+
+test "Builder: deferred lengths at every form boundary, nested, read back under .der" {
+    // Each content size crosses a length-form boundary (§10.1): the inner
+    // element grows, the outer one has to grow with it on `end`.
+    const sizes = [_]usize{ 0, 1, 0x7d, 0x7e, 0x7f, 0x80, 0xff, 0x100, 0xfffb, 0xfffc, 0xffff, 0x10000 };
+    const content = try testing.allocator.alloc(u8, 0x10000);
+    defer testing.allocator.free(content);
+    for (content, 0..) |*c, i| c.* = @truncate(i *% 7 +% 3);
+    const buf = try testing.allocator.alloc(u8, 0x10000 + 64);
+    defer testing.allocator.free(buf);
+    for (sizes) |n| {
+        var b: Builder = .init(buf);
+        try b.begin(0x30);
+        try b.begin(0xa0);
+        try b.tlv(0x04, content[0..n]);
+        try b.end();
+        try b.end();
+        const out = try b.finish();
+        try testing.expectEqual(tlvSize(tlvSize(tlvSize(n))), out.len);
+        const outer = try readTlv(der, out);
+        try testing.expectEqual(out.len, outer.raw.len);
+        try testing.expectEqual(@as(u8, 0x30), outer.identifier());
+        const mid = try readTlv(der, outer.content);
+        try testing.expectEqual(outer.content.len, mid.raw.len);
+        try testing.expectEqual(@as(u8, 0xa0), mid.identifier());
+        const inner = try readTlv(der, mid.content);
+        try testing.expectEqual(mid.content.len, inner.raw.len);
+        try testing.expectEqualSlices(u8, content[0..n], inner.content);
+    }
+}
+
+test "Builder: the same octets as begin/bytes/end spelled with tlv, raw content, empty elements" {
+    var b1buf: [64]u8 = undefined;
+    var b2buf: [64]u8 = undefined;
+    var b1: Builder = .init(&b1buf);
+    try b1.begin(0x30);
+    try b1.begin(0x02);
+    try b1.bytes(&.{5});
+    try b1.end();
+    try b1.begin(0x30);
+    try b1.end();
+    try b1.bytes(&.{ 0x05, 0x00 }); // an already-encoded NULL
+    try b1.end();
+    var b2: Builder = .init(&b2buf);
+    try b2.begin(0x30);
+    try b2.tlv(0x02, &.{5});
+    try b2.tlv(0x30, &.{});
+    try b2.tlv(0x05, &.{});
+    try b2.end();
+    const want = [_]u8{ 0x30, 0x07, 0x02, 0x01, 0x05, 0x30, 0x00, 0x05, 0x00 };
+    try testing.expectEqualSlices(u8, &want, try b1.finish());
+    try testing.expectEqualSlices(u8, &want, try b2.finish());
+}
+
+test "Builder: high tag numbers via beginTag, read back under .ber" {
+    var buf: [600]u8 = undefined;
+    const nums = [_]u32{ 30, 31, 0x7f, 0x80, 0x3fff, 0x4000, std.math.maxInt(u32) };
+    for (nums) |num| {
+        const tag: Tag = .{ .class = .context, .constructed = true, .number = num };
+        var b: Builder = .init(&buf);
+        try b.beginTag(tag);
+        try b.tlv(0x04, &(@as([200]u8, @splat(0xaa))));
+        try b.end();
+        const out = try b.finish();
+        try testing.expectEqual(tag.encodedLen() + lengthSize(tlvSize(200)) + tlvSize(200), out.len);
+        const e = try readTlv(.{ .policy = .ber }, out);
+        try testing.expectEqual(tag, e.tag);
+        try testing.expectEqual(out.len, e.raw.len);
+        try testing.expectEqual(tlvSize(200), e.content.len);
+    }
+}
+
+test "Builder: misuse errors, depth limit, written() shows the placeholder" {
+    var buf: [256]u8 = undefined;
+    var b: Builder = .init(&buf);
+    try testing.expectError(error.NothingOpen, b.end());
+    try b.begin(0x30);
+    try testing.expectEqualSlices(u8, &.{ 0x30, 0x00 }, b.written());
+    try testing.expectError(error.StillOpen, b.finish());
+    try b.end();
+    try testing.expectError(error.NothingOpen, b.end());
+    try testing.expectEqualSlices(u8, &.{ 0x30, 0x00 }, try b.finish());
+
+    b = .init(&buf);
+    for (0..Builder.max_depth) |_| try b.begin(0x30);
+    try testing.expectError(error.TooDeep, b.begin(0x30));
+    try testing.expectError(error.TooDeep, b.beginTag(.{ .class = .context, .constructed = true, .number = 99 }));
+    try testing.expectEqual(@as(usize, 2 * Builder.max_depth), b.written().len);
+    for (0..Builder.max_depth) |_| try b.end();
+    const out = try b.finish();
+    // Innermost is 30 00; every level wraps the previous 2*k octets.
+    var e = try readTlv(der, out);
+    var level: usize = 1;
+    while (e.content.len != 0) : (level += 1) e = try readTlv(der, e.content);
+    try testing.expectEqual(@as(usize, Builder.max_depth), level);
+
+    var empty: [0]u8 = .{};
+    b = .init(&empty);
+    try testing.expectEqualSlices(u8, &.{}, try b.finish());
+    try testing.expectError(error.NoSpaceLeft, b.begin(0x30));
+    try testing.expectError(error.NoSpaceLeft, b.bytes(&.{0}));
+    try b.bytes(&.{});
+}
+
+/// A random tree of elements, encoded bottom-up by the reference (lengths
+/// known first, via `HeaderBytes`) and forward by `Builder`.
+const BuilderOracle = struct {
+    rand: std.Random,
+    content: []const u8,
+
+    const Op = union(enum) { begin: u8, end, tlv: struct { id: u8, n: usize }, raw: usize };
+
+    fn genTree(o: BuilderOracle, ops: *std.ArrayList(Op), gpa: std.mem.Allocator, depth: u8) !void {
+        const kids = o.rand.uintLessThan(u8, if (depth >= 6) 1 else 5);
+        for (0..kids) |_| switch (o.rand.uintLessThan(u8, 4)) {
+            0, 1 => {
+                // Any class, constructed, a low tag number.
+                const id = (o.rand.int(u8) & 0xc0) | 0x20 | o.rand.uintLessThan(u8, 31);
+                try ops.append(gpa, .{ .begin = id });
+                try o.genTree(ops, gpa, depth + 1);
+                try ops.append(gpa, .end);
+            },
+            2 => try ops.append(gpa, .{ .tlv = .{ .id = o.rand.uintLessThan(u8, 31), .n = o.size() } }),
+            else => try ops.append(gpa, .{ .raw = o.size() }),
+        };
+    }
+
+    fn size(o: BuilderOracle) usize {
+        return switch (o.rand.uintLessThan(u8, 4)) {
+            0 => o.rand.uintAtMost(usize, 4),
+            1 => 0x7c + o.rand.uintAtMost(usize, 8),
+            2 => o.rand.uintAtMost(usize, 300),
+            else => 0xfff0 + o.rand.uintAtMost(usize, 0x20),
+        };
+    }
+
+    /// Reference encoding of `ops[i..]` up to the matching `end`; returns the next index.
+    fn reference(o: BuilderOracle, ops: []const Op, start: usize, out: *std.ArrayList(u8), gpa: std.mem.Allocator) !usize {
+        var i = start;
+        while (i < ops.len) : (i += 1) switch (ops[i]) {
+            .end => return i,
+            .raw => |n| try out.appendSlice(gpa, o.content[0..n]),
+            .tlv => |t| {
+                try out.appendSlice(gpa, HeaderBytes.init(t.id, t.n).slice());
+                try out.appendSlice(gpa, o.content[0..t.n]);
+            },
+            .begin => |id| {
+                var inner: std.ArrayList(u8) = .empty;
+                defer inner.deinit(gpa);
+                i = try o.reference(ops, i + 1, &inner, gpa);
+                try out.appendSlice(gpa, HeaderBytes.init(id, inner.items.len).slice());
+                try out.appendSlice(gpa, inner.items);
+            },
+        };
+        return i;
+    }
+
+    fn apply(o: BuilderOracle, b: *Builder, op: Op) Builder.BuildError!void {
+        return switch (op) {
+            .begin => |id| b.begin(id),
+            .end => b.end(),
+            .tlv => |t| b.tlv(t.id, o.content[0..t.n]),
+            .raw => |n| b.bytes(o.content[0..n]),
+        };
+    }
+};
+
+test "Builder: random trees equal a bottom-up reference; a failed call changes nothing" {
+    const gpa = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x5eed_a5_1be7);
+    const content = try gpa.alloc(u8, 0x10010);
+    defer gpa.free(content);
+    prng.random().bytes(content);
+    const o: BuilderOracle = .{ .rand = prng.random(), .content = content };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    var snap: std.ArrayList(u8) = .empty;
+    defer snap.deinit(gpa);
+
+    for (0..200) |round| {
+        var ops: std.ArrayList(BuilderOracle.Op) = .empty;
+        defer ops.deinit(gpa);
+        try o.genTree(&ops, gpa, 0);
+        var want: std.ArrayList(u8) = .empty;
+        defer want.deinit(gpa);
+        try testing.expectEqual(ops.items.len, try o.reference(ops.items, 0, &want, gpa));
+
+        // Exact fit: the forward build equals the reference (raw content is
+        // random octets, so the output is not read back here).
+        try buf.resize(gpa, want.items.len);
+        var b: Builder = .init(buf.items);
+        for (ops.items) |op| try o.apply(&b, op);
+        try testing.expectEqualSlices(u8, want.items, try b.finish());
+
+        // One octet short (a few cut points per round): some call fails with
+        // NoSpaceLeft and leaves the builder as it was.
+        if (want.items.len == 0) continue;
+        const cut = if (round % 2 == 0) want.items.len - 1 else o.rand.uintLessThan(usize, want.items.len);
+        b = .init(buf.items[0..cut]);
+        for (ops.items) |op| {
+            const len = b.len;
+            const depth = b.depth;
+            try snap.resize(gpa, len);
+            @memcpy(snap.items, b.written());
+            o.apply(&b, op) catch |err| {
+                try testing.expectEqual(error.NoSpaceLeft, err);
+                try testing.expectEqual(len, b.len);
+                try testing.expectEqual(depth, b.depth);
+                try testing.expectEqualSlices(u8, snap.items, b.written());
+                break;
+            };
+        } else return error.TestUnexpectedResult;
+    }
+}
+
+test "Builder: directed edges — 0x1f identifiers, a failed end one octet short, beginTag and TooDeep leave the state" {
+    var buf: [300]u8 = undefined;
+    var b: Builder = .init(&buf);
+    try testing.expectError(error.InvalidTag, b.begin(0x1f));
+    try testing.expectError(error.InvalidTag, b.begin(0xbf));
+    try testing.expectError(error.InvalidTag, b.tlv(0x3f, &.{}));
+    try testing.expectEqual(@as(usize, 0), b.len);
+    try b.begin(0x1e); // number 30 is still the low form
+    try b.end();
+
+    // n = 0x80 needs one more length octet than reserved; a buffer one short
+    // must fail in `end` and keep the open element and its content.
+    const n = 0x80;
+    b = .init(buf[0 .. tlvSize(n) - 1]);
+    try b.begin(0x04);
+    try b.bytes(&(@as([n]u8, @splat(0x11))));
+    try testing.expectEqual(tlvSize(n) - 1, b.len);
+    try testing.expectError(error.NoSpaceLeft, b.end());
+    try testing.expectEqual(tlvSize(n) - 1, b.len);
+    try testing.expectEqual(@as(u8, 1), b.depth);
+    try testing.expectEqual(@as(u8, 0), b.written()[1]);
+    b = .init(buf[0..tlvSize(n)]);
+    try b.begin(0x04);
+    try b.bytes(&(@as([n]u8, @splat(0x11))));
+    try b.end();
+    try testing.expectEqualSlices(u8, &.{ 0x04, 0x81, 0x80 }, (try b.finish())[0..3]);
+
+    // A six-octet identifier into five free octets (plus the length octet).
+    const big: Tag = .{ .class = .private, .constructed = true, .number = std.math.maxInt(u32) };
+    b = .init(buf[0..7]);
+    try b.bytes(&.{0xee});
+    try testing.expectError(error.NoSpaceLeft, b.beginTag(big));
+    try testing.expectEqual(@as(usize, 1), b.len);
+    try testing.expectEqual(@as(u8, 0), b.depth);
+    b = .init(buf[0..8]);
+    try b.bytes(&.{0xee});
+    try b.beginTag(big);
+    try testing.expectEqual(@as(usize, 8), b.len);
+
+    b = .init(&buf);
+    for (0..Builder.max_depth) |_| try b.begin(0x30);
+    const len = b.len;
+    try testing.expectError(error.TooDeep, b.begin(0x30));
+    try testing.expectEqual(len, b.len);
+    try testing.expectEqual(@as(u8, Builder.max_depth), b.depth);
 }

@@ -3,7 +3,8 @@
 //! What a consumer of `asn1ber` does: it writes a small DER structure with
 //! minimal headers, walks it back element by element under the strict policy,
 //! reads the same value from a peer that sent it as indefinite-length BER, and
-//! tells a refusal apart by its error. Checks only what the module documents.
+//! tells a refusal apart by its error, and writes the record forward with
+//! `Builder`. Checks only what the module documents.
 //!
 //! This is an example in the gate sense — it is built by
 //! `zig build check-examples` against the PUBLISHED module (`deps` only, no
@@ -95,4 +96,25 @@ pub fn main() !void {
     const l: asn1ber.LengthBytes = .init(0x80);
     must(std.mem.eql(u8, l.slice(), &.{ 0x81, 0x80 }), @src());
     must(asn1ber.lengthSize(0x80) == 2, @src());
+
+    // 7. The same record written forward: no length is computed by hand, the
+    //    builder fixes each one up when its element closes (here the long form).
+    var long: [200]u8 = undefined;
+    @memset(&long, 0x5a);
+    var by_hand: [256]u8 = undefined;
+    const want = try writeRecord(&by_hand, &long);
+    var fwd: [256]u8 = undefined;
+    var b: asn1ber.Builder = .init(&fwd);
+    try b.begin(0x30);
+    try b.tlv(0x02, &.{5});
+    try b.tlv(0x04, &long);
+    try b.end();
+    const got = try b.finish();
+    must(std.mem.eql(u8, got, want), @src());
+    must(std.mem.eql(u8, try readRecord(der, got), &long), @src());
+    var small: [16]u8 = undefined;
+    var tight: asn1ber.Builder = .init(&small);
+    try tight.begin(0x30);
+    must(tight.tlv(0x04, &long) == error.NoSpaceLeft, @src());
+    must(tight.finish() == error.StillOpen, @src());
 }
