@@ -710,20 +710,13 @@ pub fn ecdsaVerifyDigest(pubkey_sec1: []const u8, digest: []const u8, sig_rs: [6
     // divergence in a rejection rule is exactly what such an anchor is for.
     if (e.isZero()) return false;
 
-    const sinv = s.invert();
+    const sinv = s.invertPublic(); // public: vartime is fine
     const u1v = e.mul(sinv);
     const u2v = r.mul(sinv);
 
-    const R = P256.mulDoubleBasePublic(
-        P256.basePoint,
-        u1v.toBytes(.big),
-        Q,
-        u2v.toBytes(.big),
-        .big,
-    ) catch return false;
-    // v = x(R) mod n; accept iff v == r.
-    const v = reduceToScalar(R.affineCoordinates().x.toBytes(.big));
-    return v.equivalent(r);
+    // x(u1·G + u2·Q) mod n == r, compared in Jacobian coordinates (no field
+    // inversion; `mulDoubleBaseXEqualsPublic`). The identity result rejects.
+    return P256.mulDoubleBaseXEqualsPublic(Q, u1v.toBytes(.big), u2v.toBytes(.big), sig_rs[0..32].*) catch false;
 }
 
 // A minimal round-trip smoke test (the deep anchors live in oracle_test.zig +

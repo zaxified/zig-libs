@@ -37,6 +37,7 @@ const burn = @import("burn.zig");
 const point_asm = @import("point_asm.zig");
 const s2n_p256_arm64 = @import("s2n_p256_arm64.zig");
 const s2n_p256_x86 = @import("s2n_p256_x86.zig");
+const s2n_p256_x86_point = @import("s2n_p256_x86_point.zig");
 
 /// The point formulas run as one generated asm block each (`point_asm.zig`)
 /// wherever the Montgomery field core runs as asm; the Zig formulas below
@@ -113,6 +114,50 @@ noinline fn s2nMontjscalarmul(res: *[12]u64, sc: *const [4]u64, pt: *const [12]u
               [pt] "{rdx}" (pt),
             : .{ .rax = true, .rcx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .cc = true, .memory = true });
     } else unreachable;
+}
+
+/// What every `s2n_p256_x86_point` block leaves changed (it restores rbx, rbp,
+/// r12..r15 and, through the wrapper, rdi/rsi/rdx itself).
+const s2n_x86_point_clobbers: std.builtin.assembly.Clobbers = if (builtin.cpu.arch == .x86_64)
+    .{ .rax = true, .rcx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .cc = true, .memory = true }
+else
+    .{ .memory = true };
+
+/// s2n-bignum `p256_montjdouble`: `res = 2·p` (Jacobian Montgomery words).
+/// One out-of-line copy, called from the vartime verify loop: the point is
+/// that the hot loop's code is a call, not an inlined straight-line program
+/// (SPEC.md § Verify on s2n-bignum point routines).
+noinline fn s2nJacDouble(res: *[12]u64, p: *const [12]u64) void {
+    if (comptime !s2n_x86) unreachable;
+    asm volatile (s2n_p256_x86_point.montjdouble
+        :
+        : [res] "{rdi}" (res),
+          [p] "{rsi}" (p),
+        : s2n_x86_point_clobbers);
+}
+
+/// s2n-bignum `p256_montjmixadd`: `res = p + (q, 1)`; `p = O` gives `q`;
+/// `p = ±q` gives a result with `z = 0` (the caller re-does that case).
+noinline fn s2nJacMixAdd(res: *[12]u64, p: *const [12]u64, q: *const [8]u64) void {
+    if (comptime !s2n_x86) unreachable;
+    asm volatile (s2n_p256_x86_point.montjmixadd
+        :
+        : [res] "{rdi}" (res),
+          [p] "{rsi}" (p),
+          [q] "{rdx}" (q),
+        : s2n_x86_point_clobbers);
+}
+
+/// s2n-bignum `p256_montjadd`: `res = p + q`; either input `O` gives the
+/// other; `p = ±q` gives `z = 0` (the caller re-does that case).
+noinline fn s2nJacAdd(res: *[12]u64, p: *const [12]u64, q: *const [12]u64) void {
+    if (comptime !s2n_x86) unreachable;
+    asm volatile (s2n_p256_x86_point.montjadd
+        :
+        : [res] "{rdi}" (res),
+          [p] "{rsi}" (p),
+          [q] "{rdx}" (q),
+        : s2n_x86_point_clobbers);
 }
 
 pub const P256 = struct {
@@ -858,6 +903,34 @@ pub const P256 = struct {
         return r;
     }
 
+    /// The ECDSA verifier's last step without an inversion: whether
+    /// `x(u1·G + u2·q) mod n` equals `r_be` (big-endian, `0 < r < n`).
+    /// VARIABLE-TIME, all inputs public. Instead of `X/Z²` (a field
+    /// inversion), it compares `r·Z² == X` in Jacobian coordinates and, when
+    /// `r + n < p` (the affine `x` may be `r + n`, as `x < p` and `n < p`),
+    /// also `(r + n)·Z² == X` — the trick of OpenSSL's and libsecp256k1's
+    /// verifiers. `error.IdentityElement` for an identity input or result,
+    /// as `mulDoubleBasePublic`.
+    pub fn mulDoubleBaseXEqualsPublic(q: P256, u1_be: [32]u8, u2_be: [32]u8, r_be: [32]u8) IdentityElementError!bool {
+        try q.rejectIdentity();
+        const s1 = scalarValue(u1_be, .big);
+        const s2 = scalarValue(u2_be, .big);
+        const j = mulBasePublicJac(s1).add(mulPublicJac(q, s2));
+        if (j.isIdentity()) return error.IdentityElement;
+        const z2 = j.z.sq();
+        const r_fe = Fe.fromBytes(r_be, .big) catch return false; // r < n < p for any valid r
+        if (r_fe.mul(z2).equivalent(j.x)) return true;
+        const n: u256 = scalarmod.field_order;
+        const r_int = std.mem.readInt(u256, &r_be, .big);
+        if (r_int < @as(u256, Fe.field_order) - n) {
+            var rn_be: [32]u8 = undefined;
+            std.mem.writeInt(u256, &rn_be, r_int + n, .big);
+            const rn = Fe.fromBytes(rn_be, .big) catch unreachable;
+            if (rn.mul(z2).equivalent(j.x)) return true;
+        }
+        return false;
+    }
+
     /// `s·G` from the fixed-base affine table, vartime: skips zero digits.
     fn mulBasePublicJac(s: u256) Jac {
         var acc = Jac.identity;
@@ -888,7 +961,7 @@ pub const P256 = struct {
         var i: usize = l;
         while (i > 0) {
             i -= 1;
-            q = q.dbl();
+            q = q.dblPublic();
             if (naf[i] != 0) q = q.addMixed(wnafPoint(&tab, naf[i]));
         }
         return q;
@@ -907,7 +980,7 @@ pub const P256 = struct {
         var i: usize = l;
         while (i > 0) {
             i -= 1;
-            q = q.dbl();
+            q = q.dblPublic();
             if (naf1[i] != 0) q = q.addMixed(wnafPoint(&t1, naf1[i]));
             if (naf2[i] != 0) q = q.addMixed(wnafPoint(&t2, naf2[i]));
         }
@@ -987,6 +1060,33 @@ const Jac = struct {
         return q;
     }
 
+    /// Doubling for the VARIABLE-TIME public paths: s2n-bignum's
+    /// `p256_montjdouble` called out of line where `s2n_x86`, else `dbl`.
+    /// Same point; another Jacobian representative than `dbl`'s.
+    fn dblPublic(p: Jac) Jac {
+        if (comptime s2n_x86) {
+            if (!@inComptime()) {
+                var res: [12]u64 = undefined;
+                const in = p.words();
+                s2nJacDouble(&res, &in);
+                return fromWords(res);
+            }
+        }
+        return p.dbl();
+    }
+
+    fn words(p: Jac) [12]u64 {
+        var w: [12]u64 = undefined;
+        w[0..4].* = p.x.limbs;
+        w[4..8].* = p.y.limbs;
+        w[8..12].* = p.z.limbs;
+        return w;
+    }
+
+    fn fromWords(w: [12]u64) Jac {
+        return .{ .x = .{ .limbs = w[0..4].* }, .y = .{ .limbs = w[4..8].* }, .z = .{ .limbs = w[8..12].* } };
+    }
+
     /// The Zig formula behind `dbl` (and its oracle).
     fn dblFormula(p: Jac) Jac {
         const delta = p.z.sq();
@@ -1005,6 +1105,28 @@ const Jac = struct {
     /// Mixed addition, `Q` affine (EFD madd-2007-bl): 7M + 4S, plus the
     /// exceptional cases (`P = O`, `P = Q`, `P = −Q`) as vartime branches.
     fn addMixed(p: Jac, q: AffineCoordinates) Jac {
+        if (p.isIdentity()) return fromAffine(q);
+        if (comptime s2n_x86) {
+            if (!@inComptime()) {
+                // s2n's `p256_montjmixadd` (out of line). Its `z3 = z1·H`, so
+                // with `z1 ≠ 0` a zero `z3` means `H = 0`: `P = ±Q`, which it
+                // does not handle — the formula below re-does exactly that case.
+                var res: [12]u64 = undefined;
+                const in = p.words();
+                var qa: [8]u64 = undefined;
+                qa[0..4].* = q.x.limbs;
+                qa[4..8].* = q.y.limbs;
+                s2nJacMixAdd(&res, &in, &qa);
+                const r = fromWords(res);
+                if (!r.isIdentity()) return r;
+                return p.addMixedFormula(q);
+            }
+        }
+        return p.addMixedFormula(q);
+    }
+
+    /// The Zig formula behind `addMixed` (its oracle, and its `P = ±Q` path).
+    fn addMixedFormula(p: Jac, q: AffineCoordinates) Jac {
         if (p.isIdentity()) return fromAffine(q);
         const z1z1 = p.z.sq();
         const uu2 = q.x.mul(z1z1);
@@ -1070,6 +1192,25 @@ const Jac = struct {
     fn add(p: Jac, q: Jac) Jac {
         if (p.isIdentity()) return q;
         if (q.isIdentity()) return p;
+        if (comptime s2n_x86) {
+            if (!@inComptime()) {
+                // s2n's `p256_montjadd`; `z3 = z1·z2·H`, so with both inputs
+                // non-identity a zero `z3` means `P = ±Q` (re-done below).
+                var res: [12]u64 = undefined;
+                const a = p.words();
+                const b = q.words();
+                s2nJacAdd(&res, &a, &b);
+                const r = fromWords(res);
+                if (!r.isIdentity()) return r;
+            }
+        }
+        return p.addFormula(q);
+    }
+
+    /// The Zig formula behind `add` (its oracle, and its `P = ±Q` path).
+    fn addFormula(p: Jac, q: Jac) Jac {
+        if (p.isIdentity()) return q;
+        if (q.isIdentity()) return p;
         const z1z1 = p.z.sq();
         const z2z2 = q.z.sq();
         const uu1 = p.x.mul(z2z2);
@@ -1100,7 +1241,7 @@ fn batchToAffine(comptime n: usize, pts: [n]Jac) [n]AffineCoordinates {
     prefix[0] = pts[0].z;
     var i: usize = 1;
     while (i < n) : (i += 1) prefix[i] = prefix[i - 1].mul(pts[i].z);
-    var inv = prefix[n - 1].invert(); // (z_0 ⋯ z_{n−1})⁻¹
+    var inv = prefix[n - 1].invertPublic(); // (z_0 ⋯ z_{n−1})⁻¹, public points
     var out: [n]AffineCoordinates = undefined;
     i = n;
     while (i > 0) {
@@ -1177,7 +1318,7 @@ fn computeWnaf(s: u256, out: *[wnaf_len]i8) usize {
 fn oddMultiplesAffine(p: P256) [wnaf_tab_len]AffineCoordinates {
     var jac: [wnaf_tab_len]Jac = undefined;
     jac[0] = Jac.fromProjective(p);
-    const p2 = jac[0].dbl();
+    const p2 = jac[0].dblPublic();
     var i: usize = 1;
     while (i < wnaf_tab_len) : (i += 1) jac[i] = jac[i - 1].add(p2); // (2i+1)·p
     return batchToAffine(wnaf_tab_len, jac);
@@ -1985,6 +2126,91 @@ test "vartime paths at the exceptional additions: P = Q, P = −Q, a zero scalar
     try eqAffine(try P256.mulDoubleBasePublic(P256.basePoint, zero, Q, kb, .big), try SQ.mulPublic(kb, .big));
     try eqAffine(try P256.mulDoubleBasePublic(P256.basePoint, kb, Q, zero, .big), try Std.basePoint.mulPublic(kb, .big));
     try eqAffine(try P256.mulDoubleBasePublic(P, zero, Q, kb, .big), try SQ.mulPublic(kb, .big));
+}
+
+test "Jac.add / addMixed / dblPublic at P = Q and P = −Q with Z ≠ 1 (the s2n z3 = 0 fallback, wave 14)" {
+    var kb: [32]u8 = @splat(0);
+    kb[31] = 7;
+    const P = try P256.combMulBase(kb, .big);
+    const pj = Jac.fromProjective(P); // Z ≠ 1
+    const pa = P.affineCoordinates();
+    const two = pj.dblFormula();
+    // P + P = 2P through both additions; P + (−P) = O.
+    try std.testing.expect(eqJacAffine(pj.add(pj), two));
+    try std.testing.expect(eqJacAffine(pj.addMixed(pa), two));
+    var negj = pj;
+    negj.y = negj.y.neg();
+    try std.testing.expect(pj.add(negj).isIdentity());
+    try std.testing.expect(pj.addMixed(pa.neg()).isIdentity());
+    // Identity operands, and the doubling against the formula.
+    try std.testing.expect(eqJacAffine(Jac.identity.add(pj), pj));
+    try std.testing.expect(eqJacAffine(pj.add(Jac.identity), pj));
+    try std.testing.expect(eqJacAffine(Jac.identity.addMixed(pa), pj));
+    try std.testing.expect(eqJacAffine(pj.dblPublic(), two));
+    try std.testing.expect(Jac.identity.dblPublic().isIdentity());
+    // A generic sum against the formulas.
+    const qj = two.dblFormula(); // 4P
+    try std.testing.expect(eqJacAffine(pj.add(qj), pj.addFormula(qj)));
+    try std.testing.expect(eqJacAffine(qj.addMixed(pa), qj.addMixedFormula(pa)));
+}
+
+fn eqJacAffine(a: Jac, b: Jac) bool {
+    if (a.isIdentity() or b.isIdentity()) return a.isIdentity() and b.isIdentity();
+    // X1·Z2² == X2·Z1² and Y1·Z2³ == Y2·Z1³.
+    const za2 = a.z.sq();
+    const zb2 = b.z.sq();
+    return a.x.mul(zb2).equivalent(b.x.mul(za2)) and
+        a.y.mul(zb2.mul(b.z)).equivalent(b.y.mul(za2.mul(a.z)));
+}
+
+test "mulDoubleBaseXEqualsPublic == x(mulDoubleBasePublic) mod n, including x ≥ n (the r + n branch)" {
+    const n: u256 = Std.scalar.field_order;
+    const p: u256 = field.Fe.field_order;
+    var prng = std.Random.DefaultPrng.init(0x14_0259);
+    const rnd = prng.random();
+    // Random pairs: true for the right r, false for r ± 1.
+    for (0..64) |_| {
+        var qk: [32]u8 = undefined;
+        rnd.bytes(&qk);
+        qk[0] &= 0x7f;
+        const Q = P256.combMulBase(qk, .big) catch continue;
+        var u_1: [32]u8 = undefined;
+        var u_2: [32]u8 = undefined;
+        rnd.bytes(&u_1);
+        rnd.bytes(&u_2);
+        u_1[0] &= 0x7f;
+        u_2[0] &= 0x7f;
+        const R = P256.mulDoubleBasePublic(P256.basePoint, u_1, Q, u_2, .big) catch continue;
+        const x = std.mem.readInt(u256, &R.affineCoordinates().x.toBytes(.big), .big);
+        const r = x % n;
+        var rb: [32]u8 = undefined;
+        std.mem.writeInt(u256, &rb, r, .big);
+        try std.testing.expect(try P256.mulDoubleBaseXEqualsPublic(Q, u_1, u_2, rb));
+        std.mem.writeInt(u256, &rb, (r + 1) % n, .big);
+        try std.testing.expect(!try P256.mulDoubleBaseXEqualsPublic(Q, u_1, u_2, rb));
+    }
+    // A point whose affine x lies in [n, p): found by scanning x upward from
+    // n for a square right-hand side. With u1 = 0 and u2 = 1 the sum is that
+    // point, so r = x − n must match (only through the r + n branch), and
+    // r = x − n + 1 must not.
+    var xv: u256 = n;
+    const R = while (xv < p) : (xv += 1) {
+        var enc: [33]u8 = undefined;
+        enc[0] = 2;
+        std.mem.writeInt(u256, enc[1..33], xv, .big);
+        break P256.fromSec1(&enc) catch continue;
+    } else unreachable;
+    const zero: [32]u8 = @splat(0);
+    var one: [32]u8 = @splat(0);
+    one[31] = 1;
+    var rb: [32]u8 = undefined;
+    std.mem.writeInt(u256, &rb, xv - n, .big);
+    try std.testing.expect(try P256.mulDoubleBaseXEqualsPublic(R, zero, one, rb));
+    std.mem.writeInt(u256, &rb, xv - n + 1, .big);
+    try std.testing.expect(!try P256.mulDoubleBaseXEqualsPublic(R, zero, one, rb));
+    // The identity input and an identity result are refused.
+    try std.testing.expectError(error.IdentityElement, P256.mulDoubleBaseXEqualsPublic(P256.identityElement, one, one, rb));
+    try std.testing.expectError(error.IdentityElement, P256.mulDoubleBaseXEqualsPublic(R, zero, zero, rb));
 }
 
 test "mulInto zeroes its output on error (mutation 2026-11-18)" {

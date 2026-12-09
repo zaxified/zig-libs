@@ -549,6 +549,16 @@ pub const Fe = struct {
         return a.invertFermat();
     }
 
+    /// `invert` for a PUBLIC element (the verifier's table normalisation):
+    /// VARIABLE-TIME (`modinv.invertVar`, early exit), the same value.
+    pub fn invertPublic(a: Fe) Fe {
+        if (comptime gate.fast_invert_implemented) {
+            const inv = Fe{ .limbs = modinv.invertVar(a.limbs, field_modinfo) };
+            return inv.mul(.{ .limbs = fromU256(r3_mod_p) });
+        }
+        return a.invert();
+    }
+
     /// The inverse via Fermat's little theorem, `a^(p−2) mod p`: a public
     /// fixed-exponent square-and-multiply, constant-time in `a`. This is the
     /// correctness ORACLE the safegcd inverse is pinned to (and the fallback

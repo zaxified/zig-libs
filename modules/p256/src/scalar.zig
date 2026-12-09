@@ -171,6 +171,21 @@ pub const Scalar = struct {
         return .{ .inner = n.inner.invert() };
     }
 
+    /// `invert` for a PUBLIC scalar (the verifier's `s⁻¹`): VARIABLE-TIME
+    /// (`modinv.invertVar`, early exit), the same value as `invert`.
+    pub fn invertPublic(n: Scalar) Scalar {
+        if (comptime gate.fast_invert_implemented) {
+            const bytes = n.inner.toBytes(.little);
+            var limbs: [4]u64 = undefined;
+            inline for (0..4) |i| limbs[i] = std.mem.readInt(u64, bytes[8 * i ..][0..8], .little);
+            const inv = modinv.invertVar(limbs, scalar_modinfo);
+            var out: CompressedScalar = undefined;
+            inline for (0..4) |i| std.mem.writeInt(u64, out[8 * i ..][0..8], inv[i], .little);
+            return .{ .inner = StdScalar.fromBytes(out, .little) catch unreachable };
+        }
+        return n.invert();
+    }
+
     /// std's inverse (fiat Bernstein–Yang), the ORACLE the gated inverse is
     /// pinned to. `pub` for the differential + bench.
     pub fn invertStd(n: Scalar) Scalar {
