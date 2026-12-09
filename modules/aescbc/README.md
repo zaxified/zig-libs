@@ -63,6 +63,10 @@ w += try s.finish(out[w..]); // needs block_len octets of room
 
 // Ciphertext stealing: no padding, ciphertext as long as the plaintext (>= 16).
 _ = try aescbc.encryptCts(Aes256, .cs3, &key, iv, msg, ct);
+
+// Many CTS messages under one key: schedule expanded once, one whole message + IV per call.
+const ce = aescbc.CtsEncryptor(Aes256).init(&key);
+_ = try ce.encrypt(.cs3, iv, msg, ct);
 ```
 
 None of it allocates — caller supplies `out`. The cipher is a

@@ -93,3 +93,30 @@ test "STACKPROBE: no AES-CBC key residue after encrypt or decrypt" {
     _ = try P.run("decrypt Aes128", dec(Aes128), .{ k128, iv, &ct, &pt }, &.{k128}, .{});
     try std.testing.expectEqualSlices(u8, &msg, &pt);
 }
+
+var cenc256: root.CtsEncryptor(Aes256) = undefined;
+var cdec256: root.CtsDecryptor(Aes256) = undefined;
+
+fn initCEnc256(k: *const [32]u8) void {
+    root.CtsEncryptor(Aes256).initInto(&cenc256, k);
+}
+fn initCDec256(k: *const [32]u8) void {
+    root.CtsDecryptor(Aes256).initInto(&cdec256, k);
+}
+fn ctsKeyedEnc(v: [16]u8, in: []const u8, out: []u8) root.CtsError!usize {
+    return cenc256.encrypt(.cs3, v, in, out);
+}
+fn ctsKeyedDec(v: [16]u8, in: []const u8, out: []u8) root.CtsError!usize {
+    return cdec256.decrypt(.cs3, v, in, out);
+}
+
+test "STACKPROBE: CtsEncryptor/CtsDecryptor init (key schedule) and encrypt/decrypt (CTS body)" {
+    try sp.skipUnlessOptimized();
+    std.crypto.hash.sha2.Sha256.hash("aescbc probe key", &key, .{});
+    _ = try P.run("CtsEncryptor(Aes256).initInto", initCEnc256, .{&key}, &.{&key}, .{});
+    _ = try P.run("CtsDecryptor(Aes256).initInto", initCDec256, .{&key}, &.{&key}, .{});
+    // 1000 octets: a partial last block, so the stealing path runs.
+    _ = try P.run("CtsEncryptor(Aes256).encrypt", ctsKeyedEnc, .{ iv, msg[0..1000], &ct }, &.{&key}, .{});
+    _ = try P.run("CtsDecryptor(Aes256).decrypt", ctsKeyedDec, .{ iv, ct[0..1000], &pt }, &.{&key}, .{});
+    try std.testing.expectEqualSlices(u8, msg[0..1000], pt[0..1000]);
+}
