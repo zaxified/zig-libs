@@ -557,9 +557,9 @@ montint	ReleaseFast	dyn	1	2	d7efcc8a3def5808	94e445ba261b2dab
 montint	ReleaseFast	safeprime	1	7	a14ff9eee3b4bc0b	b093cf7657492911
 # 2026-10-13: p256 `rejectIdentity` launders its verdict (one `je`, was two) -> every row whose count included the p256 comb/windowed identity check drops by 1 (--stacks diff vs the base: the second jump of `rejectIdentity` gone, no other context moved).
 # 2026-10-14: p256 point formulas as generated asm (point_asm.zig; pattern gains it). Counts unchanged (comb 1 = rejectIdentity in group.zig per --stacks, sign <=12); comb output re-pinned because the harness prints raw projective coordinates and the CT mixed addition is now madd-2004-hmv (another representative of the same point; sign pk+sig digest unchanged). ctap2 digests re-pinned too: stale since 9fc3c70d (root.zig fuzz test only), counts 0/0.
-p256	ReleaseFast	comb	1	1	13b57795982288dc	e3c458c38b8cf4a8
-p256	ReleaseFast	sign	1	<=12	af376ddea78f5a71	af4baed5c5134f3f
-p256	ReleaseFast	secpt	1	1	13b57795982288dc	0202b342b562adc1
+p256	ReleaseFast	comb	1	1	a032ac3d0c20996f	e3c458c38b8cf4a8
+p256	ReleaseFast	sign	1	<=12	c4abd6f6a93dc4db	af4baed5c5134f3f
+p256	ReleaseFast	secpt	1	1	a032ac3d0c20996f	411b7e7b1b60cb61
 # p256 ecdh (2026-11-18) — `p256.ecdh` with the secret scalar tainted, peer 3G public:
 # the variable-base windowed multiply `mulCtWindowed` (recoding, `gatherSigned`,
 # the `started` blend) and the affine conversion of the secret product. Before
@@ -571,7 +571,13 @@ p256	ReleaseFast	secpt	1	1	13b57795982288dc	0202b342b562adc1
 # shared secret. Mutation 2026-11-18: dropping `gatherSigned`'s match-mask
 # barrier adds 4 contexts here (group.zig `mulCtWindowed` branches, 2 secret-indexed
 # loads); see the p256 SPEC audit paragraph.
-p256	ReleaseFast	ecdh	1	3	17bed83ffeab4568	7746c55c1426e84a
+p256	ReleaseFast	ecdh	1	3	505e909e6c290a9e	7746c55c1426e84a
+# 2026-12-09: on BMI2+ADX the variable-base `mul` (secpt, ecdh) runs s2n-bignum's x86-64
+# `p256_montjscalarmul` (SPEC § s2n-bignum on x86-64): counts unchanged on every row (the table selects and
+# the sign are cmovs memcheck carries through without a context). The `secpt` output pin moved (raw
+# projective limbs, another Z for the same point; `ecdh` prints the shared secret and did not move).
+# cpu=x86_64 (D): no ADX, so the module's own ladder, whose limbs are the previous pin.
+p256	ReleaseFast	secpt	1	1	a032ac3d0c20996f	0202b342b562adc1	cpu=x86_64
 # rsa 2026-10-02 — the private path moved onto montint.DynModint (reduce of c
 # mod p/q, Garner, unblinding, F3). crt 213 -> 1: the 212 were std.crypto.ff's
 # reduce (shiftIn, compare-and-subtract) and montgomeryMul over the secret

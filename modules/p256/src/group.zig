@@ -36,6 +36,7 @@ const scalarmod = @import("scalar.zig");
 const burn = @import("burn.zig");
 const point_asm = @import("point_asm.zig");
 const s2n_p256_arm64 = @import("s2n_p256_arm64.zig");
+const s2n_p256_x86 = @import("s2n_p256_x86.zig");
 
 /// The point formulas run as one generated asm block each (`point_asm.zig`)
 /// wherever the Montgomery field core runs as asm; the Zig formulas below
@@ -65,8 +66,19 @@ pub var comb_calls_for_testing: if (builtin.is_test) usize else void = if (built
 const s2n_arm64 = builtin.cpu.arch == .aarch64 and builtin.zig_backend == .stage2_llvm and
     std.Target.aarch64.featureSetHas(builtin.cpu.features, .neon);
 
+/// s2n-bignum's x86-64 `p256_montjscalarmul` (MULX/ADX) serves the same role
+/// on amd64 LLVM builds with BMI2 and ADX (SPEC.md § s2n-bignum on x86-64).
+const s2n_x86 = builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .bmi2) and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .adx);
+
+/// Either s2n block is compiled in.
+const s2n_any = s2n_arm64 or s2n_x86;
+
 /// Whether `mul` runs `P256.mulCtS2n` in this build (tests and the harness).
+pub const s2n_active = s2n_any;
 pub const s2n_arm64_active = s2n_arm64;
+pub const s2n_x86_active = s2n_x86;
 
 /// What the aarch64 s2n block does not restore: x3..x17, every vector
 /// register, the flags and memory (it saves x19..x27 and x30 itself).
@@ -86,13 +98,21 @@ const s2n_arm64_clobbers = blk: {
 /// a subroutine's frame and saved registers); `mul`'s `burn.mul_burn` covers
 /// it. Contract test: "s2n aarch64: the p256_montjscalarmul block restores ...".
 noinline fn s2nMontjscalarmul(res: *[12]u64, sc: *const [4]u64, pt: *const [12]u64) void {
-    if (comptime !s2n_arm64) unreachable;
-    asm volatile (s2n_p256_arm64.montjscalarmul
-        :
-        : [res] "{x0}" (res),
-          [sc] "{x1}" (sc),
-          [pt] "{x2}" (pt),
-        : s2n_arm64_clobbers);
+    if (comptime s2n_arm64) {
+        asm volatile (s2n_p256_arm64.montjscalarmul
+            :
+            : [res] "{x0}" (res),
+              [sc] "{x1}" (sc),
+              [pt] "{x2}" (pt),
+            : s2n_arm64_clobbers);
+    } else if (comptime s2n_x86) {
+        asm volatile (s2n_p256_x86.montjscalarmul
+            :
+            : [res] "{rdi}" (res),
+              [sc] "{rsi}" (sc),
+              [pt] "{rdx}" (pt),
+            : .{ .rax = true, .rcx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .cc = true, .memory = true });
+    } else unreachable;
 }
 
 pub const P256 = struct {
@@ -458,7 +478,7 @@ pub const P256 = struct {
         var is_g = p.isBasePointRepr();
         std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(&is_g));
         if (is_g) return combMulBaseUnburned(s_, endian);
-        if (comptime s2n_arm64) return mulCtS2n(p, s_, endian);
+        if (comptime s2n_any) return mulCtS2n(p, s_, endian);
         if (comptime gate.fast_scalarmul_implemented) {
             return mulCtWindowed(p, s_, endian);
         }
@@ -477,7 +497,7 @@ pub const P256 = struct {
     /// lookups and the sign are `csel` masks. Only on aarch64 LLVM builds
     /// with Advanced SIMD (`s2n_arm64`); `pub` for the harness.
     pub fn mulCtS2n(p: P256, s_: [32]u8, endian: std.builtin.Endian) IdentityElementError!P256 {
-        if (comptime !s2n_arm64) unreachable;
+        if (comptime !s2n_any) unreachable;
         var sc: [4]u64 = undefined;
         defer std.crypto.secureZero(u64, &sc);
         for (&sc, 0..) |*w, i| w.* = std.mem.readInt(u64, s_[if (endian == .little) 8 * i else 24 - 8 * i..][0..8], endian);
@@ -2137,3 +2157,70 @@ const s2n_arm64_contract_clobbers = blk: {
     }
     break :blk c;
 };
+
+test "s2n x86-64: the p256_montjscalarmul block restores rbx, rbp, r12-r15, rdi/rsi/rdx and rsp, and leaves the red zone alone" {
+    // The wrapper contract `s2nMontjscalarmul` relies on
+    // (`tools/port_s2n_p256_x86.py`; p521's and ct25519's P12 test's twin):
+    // LLVM may keep values in callee-saved registers, in the three input
+    // registers and below rsp (red zone) across the block. Canaries are planted
+    // first and checked after; the result is then held to the portable ladder.
+    if (comptime !s2n_x86) return error.SkipZigTest;
+    const p = P256.basePoint.dbl().add(P256.basePoint);
+    var pt: [12]u64 = undefined;
+    pt[0..4].* = p.x.mul(p.z).limbs;
+    pt[4..8].* = p.y.mul(p.z.sq()).limbs;
+    pt[8..12].* = p.z.limbs;
+    var sc = [4]u64{ 0x0123456789abcdef, 0xfedcba9876543210, 0x0f1e2d3c4b5a6978, 0x7766554433221100 };
+    var res: [12]u64 = undefined;
+    const bad = asm volatile (".intel_syntax noprefix\n" ++
+            \\lea rsp, [rsp-512]
+            \\mov [rsp], rbp
+            \\mov rbx, rsp
+            \\mov r12, 0x5a5ac3c35a5ac3c3
+            \\mov r13, rdi
+            \\mov r14, rsi
+            \\mov r15, rdx
+            \\mov [rsp-8], r12
+            \\mov [rsp-128], r12
+            \\
+        ++ "\n.att_syntax prefix\n" ++ s2n_p256_x86.montjscalarmul ++ "\n.intel_syntax noprefix\n" ++
+            \\xor eax, eax
+            \\mov rcx, rsp
+            \\xor rcx, rbx
+            \\or rax, rcx
+            \\mov rcx, 0x5a5ac3c35a5ac3c3
+            \\xor rcx, r12
+            \\or rax, rcx
+            \\mov rcx, [rsp-8]
+            \\xor rcx, r12
+            \\or rax, rcx
+            \\mov rcx, [rsp-128]
+            \\xor rcx, r12
+            \\or rax, rcx
+            \\mov rcx, rdi
+            \\xor rcx, r13
+            \\or rax, rcx
+            \\mov rcx, rsi
+            \\xor rcx, r14
+            \\or rax, rcx
+            \\mov rcx, rdx
+            \\xor rcx, r15
+            \\or rax, rcx
+            \\mov rcx, [rsp]
+            \\xor rcx, rbp
+            \\or rax, rcx
+            \\lea rsp, [rsp+512]
+            \\
+        ++ "\n.att_syntax prefix\n"
+        : [bad] "={rax}" (-> u64),
+        : [res] "{rdi}" (&res),
+          [sc] "{rsi}" (&sc),
+          [pt] "{rdx}" (&pt),
+        : .{ .rbx = true, .rcx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .r12 = true, .r13 = true, .r14 = true, .r15 = true, .cc = true, .memory = true });
+    try std.testing.expectEqual(@as(u64, 0), bad);
+    const z: field.Fe = .{ .limbs = res[8..12].* };
+    const got: P256 = .{ .x = (field.Fe{ .limbs = res[0..4].* }).mul(z), .y = .{ .limbs = res[4..8].* }, .z = z.sq().mul(z) };
+    var sb: [32]u8 = undefined;
+    for (sc, 0..) |w, i| std.mem.writeInt(u64, sb[8 * i ..][0..8], w, .little);
+    try std.testing.expect(got.equivalent(try p.mulDoubleAddCt(sb, .little)));
+}

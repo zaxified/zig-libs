@@ -84,7 +84,7 @@ pub const meta = .{
     // The catalog's Platform cell. Prose, because it carries nuance the
     // `platform` enum below cannot -- "any (packer: linux)", "amd64 asm +
     // portable fallback". Rendered by `gen-catalog` alongside `doc`.
-    .platform_note = "amd64 asm, aarch64 s2n-bignum (variable-base mul) + portable fallback",
+    .platform_note = "amd64 asm + s2n-bignum (variable-base mul, BMI2/ADX), aarch64 s2n-bignum (variable-base mul) + portable fallback",
     .targets = .{.linux64},
     .platform = .any, // portable Solinas everywhere; amd64 MULX/ADX is an accel path
     .role = .util, // pure computation — no I/O

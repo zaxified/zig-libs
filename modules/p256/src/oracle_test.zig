@@ -350,7 +350,7 @@ test "GATED differential: mulCtWindowed edge scalars == portable CT ladder" {
 // identity, and random points and scalars; `mul` must dispatch to it for a
 // point other than G. Outcome (point or `IdentityElement`) must match the ladder.
 test "s2n aarch64: mulCtS2n == portable CT ladder on edge and random scalars, Z != 1, identity" {
-    if (!group.s2n_arm64_active) return error.SkipZigTest;
+    if (!group.s2n_active) return error.SkipZigTest;
     const n: u256 = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551;
     const edges = [_]u256{
         0,                     1,                          2,                                                                  3,               15,          16,    17,    31, 32,    33,
