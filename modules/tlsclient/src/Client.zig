@@ -1855,10 +1855,10 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
                         switch (options.ca) {
                             .no_verification => handshake_state = .trust_chain_established,
                             .self_signed => {
-                                // A self-signed certificate std cannot read
-                                // (RSASSA-PSS) is not checked against itself.
-                                const self = prev_cert orelse return error.TlsCertificateNotVerified;
-                                try self.verify(self, now_sec);
+                                // The leaf against its own key. A certificate
+                                // std cannot read is checked by x509 when it
+                                // is ML-DSA, and refused otherwise (RSASSA-PSS).
+                                try verify.verifySelfSigned(peer_chain[0], prev_cert, now_sec);
                                 handshake_state = .trust_chain_established;
                             },
                             .bundle => |ca| {
@@ -2762,8 +2762,11 @@ fn storedChainValid(e: *const ClientSession, options: *const Options, host: []co
     switch (options.ca) {
         .no_verification => unreachable,
         .self_signed => {
-            const parsed = (Certificate{ .buffer = chain[0], .index = 0 }).parse() catch return false;
-            parsed.verify(parsed, now_s) catch return false;
+            const parsed: ?Certificate.Parsed = (Certificate{ .buffer = chain[0], .index = 0 }).parse() catch |perr| switch (perr) {
+                error.CertificateHasUnrecognizedObjectId => null,
+                else => return false,
+            };
+            verify.verifySelfSigned(chain[0], parsed, now_s) catch return false;
             return true;
         },
         .bundle => |ca| {

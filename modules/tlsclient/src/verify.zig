@@ -55,6 +55,22 @@ pub fn verifyAgainstBundle(chain: []const []const u8, bundle: *const Certificate
     _ = try verifyPath(chain, bundle, now_sec, null);
 }
 
+/// `.ca = .self_signed`: the leaf `der` is signed by its own key and valid at
+/// `now_sec`. `parsed` is std's reading of it, null when std's parser does not
+/// know it. std checks issuer name, validity window and signature
+/// (`Parsed.verify` against itself); a leaf std cannot read is checked the
+/// same way by `x509` when it is ML-DSA (RFC 9881, 2026-12-09; std's parser
+/// refuses the OID), and refused otherwise (RSASSA-PSS, SLH-DSA).
+/// `noinline`: ML-DSA verification needs a large frame (see `Client.init`).
+pub noinline fn verifySelfSigned(der: []const u8, parsed: ?Certificate.Parsed, now_sec: i64) !void {
+    if (parsed) |p| return p.verify(p, now_sec);
+    x509.chain.verifyMlDsaLink(der, der, now_sec) catch |e| return switch (e) {
+        error.CertificateExpired => error.CertificateExpired,
+        error.CertificateNotYetValid => error.CertificateNotYetValid,
+        else => error.TlsCertificateNotVerified,
+    };
+}
+
 /// The most certificates a verified path holds: the chain and an anchor.
 pub const max_path_len = max_chain_len + 1;
 
