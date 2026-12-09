@@ -163,6 +163,12 @@ pub fn CipherSuite(
             std.crypto.secureZero(u8, std.mem.asBytes(kp));
         }
 
+        /// Zero a signature key pair (all of it: an ML-DSA pair also holds
+        /// the expanded secret key and its NTT caches, ~105 KiB at ML-DSA-87).
+        pub fn wipeSignatureKeyPair(kp: *Sig.KeyPair) void {
+            std.crypto.secureZero(u8, std.mem.asBytes(kp));
+        }
+
         /// One encoded signature: `Nx` bytes of room, `len` of them used.
         pub const SignatureBytes = struct {
             buf: [Nx]u8,
@@ -544,8 +550,8 @@ pub fn MlDsa(comptime M: type, comptime keygen_burn: usize, comptime sign_burn: 
 /// 336/571/900 KiB, `signer()+finalize` 111/157/251 KiB, `verify`
 /// 132/217/372 KiB) rounded up, checked by `stackprobe_mldsa_test.zig`.
 pub const MlDsa44 = MlDsa(std.crypto.sign.mldsa.MLDSA44, 384 * 1024, 128 * 1024, 160 * 1024);
-pub const MlDsa65 = MlDsa(std.crypto.sign.mldsa.MLDSA65, 640 * 1024, 192 * 1024, 240 * 1024);
-pub const MlDsa87 = MlDsa(std.crypto.sign.mldsa.MLDSA87, 1024 * 1024, 288 * 1024, 400 * 1024);
+pub const MlDsa65 = MlDsa(std.crypto.sign.mldsa.MLDSA65, 640 * 1024, 192 * 1024, 256 * 1024);
+pub const MlDsa87 = MlDsa(std.crypto.sign.mldsa.MLDSA87, 1024 * 1024, 288 * 1024, 432 * 1024);
 
 // ── post-quantum KEM suites (draft-ietf-mls-pq-ciphersuites-08) ─────────
 

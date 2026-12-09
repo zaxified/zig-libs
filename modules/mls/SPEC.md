@@ -1338,7 +1338,7 @@ recovery). The adapter therefore:
 
 - runs keygen (`newKeyFromSeed`), signing and verification one frame down
   and burns below them: keygen 384/640/1024 KiB, sign 128/192/288 KiB, verify
-  160/240/400 KiB for 44/65/87. std touched 336/571/900, 111/157/251 and
+  160/256/432 KiB for 44/65/87. std touched 336/571/900, 111/157/251 and
   132/217/372 KiB. Verification is public, but it reaches below `group_burn`,
   and without its own burn the group-level probes could not apply the residue
   rule;
@@ -1348,6 +1348,9 @@ recovery). The adapter therefore:
   public keys by value. Decoding happens inside `verify`; FIPS 204
   `pkDecode` cannot fail, and a malformed signature (a bad hint encoding)
   is `SignatureVerificationFailed`;
+- gives the owner `CipherSuite.wipeSignatureKeyPair` (the whole pair; review
+  2026-12-09: an ML-DSA pair is ~105 KiB of secret, and only the KEM pair had
+  a wipe helper);
 - builds the pair in place in `CipherSuite.signatureKeyPair`
   (`generateDeterministicInto`). An ML-DSA-87 `KeyPair` is about 105 KiB, too
   large to return by value under `kem_burn`.
@@ -1370,7 +1373,10 @@ application data) and the admission test. Dead stack:
 `src/stackprobe_mldsa_test.zig` probes keygen through `signatureKeyPair`, the
 adapter's `sign` (deterministic and hedged), `SignWithLabel` and `verify`
 for all three levels. The needles are the seed, the secret key's own fields,
-and rho' and mu, recomputed from FIPS 204 Algorithm 7. Result: clean, no
+and rho' and mu, recomputed from FIPS 204 Algorithm 7 (for `SignWithLabel`
+over the encoded `SignContent`, checked by verifying the signature over it).
+The ctgrind row covers ML-DSA-44 only (65/87 use eta = 4 and another gamma1;
+the same std code, other constants). Result: clean, no
 needle and no residue. `stackprobe_pq_test.zig` adds `Group.fromWelcome`
 under `0x0020`/`0x0022`, also clean. The hedged probe found the caller's
 `noise` argument above the burn: the by-value `?[32]u8` of the

@@ -94,12 +94,22 @@ fn Fixture(comptime S: type) type {
             // without K gives nothing, and with it the hedged signature is
             // as strong as the deterministic one. mls passes none.
             _ = try P.run(name ++ " KeyPair.sign (hedged)", signW, .{ kp, &noise }, &(key_needles ++ [_][]const u8{ &rho_hedged, &mu }), .{});
-            _ = try P.run(name ++ " SignWithLabel", signLabelW, .{kp}, &key_needles, .{});
+            // SignWithLabel signs SignContent (RFC 9420 §5.1.2): the label
+            // "MLS 1.0 " ++ label and the content, each with a one-byte
+            // varint length (both under 64 bytes).
+            const label = "MLS 1.0 probe label";
+            const content = "probe content";
+            const sign_content = [_]u8{label.len} ++ label.* ++ [_]u8{content.len} ++ content.*;
+            const mu_l = shake(64, &.{ &sk.tr, &.{ 0, 0 }, &sign_content });
+            const rho_l = shake(64, &.{ &sk.key, &zero, &mu_l });
+            _ = try P.run(name ++ " SignWithLabel", signLabelW, .{kp}, &(key_needles ++ [_][]const u8{ &rho_l, &mu_l }), .{});
+            // The needles are the ones the signature used: it verifies.
+            try sig.verify(&sign_content, kp.public_key);
 
             sig = try kp.sign(msg, null);
             _ = try P.run(name ++ " Signature.verify", verifyW, .{&kp.public_key}, &.{}, .{});
             try std.testing.expect(ok);
-            std.crypto.secureZero(u8, std.mem.asBytes(kp));
+            S.wipeSignatureKeyPair(kp);
         }
     };
 }
