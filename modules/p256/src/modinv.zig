@@ -290,7 +290,103 @@ pub fn invert(x: [4]u64, comptime mi: ModInfo) [4]u64 {
     return toLimbs(d);
 }
 
+/// 62 divsteps on the low words of `f` and `g`, VARIABLE-TIME: the `eta`
+/// (`= −delta`) form of libsecp256k1's `modinv64_divsteps_62_var` (MIT),
+/// which skips runs of zero bits of `g` with one count-trailing-zeros and
+/// cancels up to 4 or 6 low bits of `g` per odd step with a small
+/// multiplier. Returns the new `eta` and `t` with `t·(f0, g0) = 2^62·(f', g')`
+/// — the same scale as `divsteps59`, so `updateDE`/`updateFG` apply as is.
+fn divsteps62Var(eta_in: i64, f0: u64, g0: u64) struct { eta: i64, t: Trans } {
+    var u: u64 = 1;
+    var v: u64 = 0;
+    var q: u64 = 0;
+    var r: u64 = 1;
+    var f = f0;
+    var g = g0;
+    var eta = eta_in;
+    var i: u7 = 62;
+    while (true) {
+        const zeros: u7 = @ctz(g | (~@as(u64, 0) << @intCast(i)));
+        g >>= @intCast(zeros);
+        u <<= @intCast(zeros);
+        v <<= @intCast(zeros);
+        eta -= zeros;
+        i -= zeros;
+        if (i == 0) break;
+        // f and g are odd here.
+        var w: u64 = undefined;
+        if (eta < 0) {
+            eta = -eta;
+            const tf = f;
+            f = g;
+            g = 0 -% tf;
+            const tu = u;
+            u = q;
+            q = 0 -% tu;
+            const tv = v;
+            v = r;
+            r = 0 -% tv;
+            const limit: u7 = @intCast(@min(@as(i64, i), eta + 1));
+            const m: u64 = (~@as(u64, 0) >> @intCast(64 - @as(u8, limit))) & 63;
+            w = (f *% g *% (f *% f -% 2)) & m;
+        } else {
+            const limit: u7 = @intCast(@min(@as(i64, i), eta + 1));
+            const m: u64 = (~@as(u64, 0) >> @intCast(64 - @as(u8, limit))) & 15;
+            w = f +% (((f +% 1) & 4) << 1);
+            w = (0 -% w *% g) & m;
+        }
+        g +%= f *% w;
+        q +%= u *% w;
+        r +%= v *% w;
+    }
+    return .{ .eta = eta, .t = .{
+        .u = @bitCast(u),
+        .v = @bitCast(v),
+        .q = @bitCast(q),
+        .r = @bitCast(r),
+    } };
+}
+
+/// `invert` for a PUBLIC `x` (signature verification): VARIABLE-TIME.
+/// Batches of `divsteps62Var` until `g = 0` (libsecp256k1's
+/// `modinv64_var` without its length reduction: the vectors stay five limbs).
+/// Same result as `invert` (`normalize` maps `±x⁻¹` in `(−2m, m)` to
+/// `[0, m)`); `invertVar(0) == 0`.
+pub fn invertVar(x: [4]u64, comptime mi: ModInfo) [4]u64 {
+    var d = Signed62{ .v = .{ 0, 0, 0, 0, 0 } };
+    var e = Signed62{ .v = .{ 1, 0, 0, 0, 0 } };
+    var f = mi.modulus;
+    var g = fromLimbs(x);
+    var eta: i64 = -1;
+    var n: usize = 0;
+    while ((g.v[0] | g.v[1] | g.v[2] | g.v[3] | g.v[4]) != 0) : (n += 1) {
+        std.debug.assert(n < 12); // 590 divsteps bound the eta form too (< 10 batches of 62)
+        const step = divsteps62Var(eta, @bitCast(f.v[0]), @bitCast(g.v[0]));
+        eta = step.eta;
+        updateDE(&d, &e, step.t, mi);
+        updateFG(&f, &g, step.t);
+    }
+    normalize(&d, f.v[4], mi);
+    return toLimbs(d);
+}
+
 // ── tests ───────────────────────────────────────────────────────────────────
+
+test "invertVar == invert (field and scalar moduli, edge and random inputs)" {
+    const field_mi = comptime ModInfo.init(0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff);
+    const scalar_mi = comptime ModInfo.init(0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551);
+    var prng = std.Random.DefaultPrng.init(0x14_0256);
+    const rnd = prng.random();
+    inline for (.{ field_mi, scalar_mi }) |mi| {
+        const m: u256 = comptime toU256(toLimbs(mi.modulus));
+        const edges = [_]u256{ 0, 1, 2, 3, m - 1, m - 2, m >> 1, (m >> 1) + 1, 1 << 255, (1 << 128) - 1 };
+        for (edges) |v| try std.testing.expectEqual(invert(fromU256(v), mi), invertVar(fromU256(v), mi));
+        for (0..2000) |_| {
+            const v = rnd.int(u256) % m;
+            try std.testing.expectEqual(invert(fromU256(v), mi), invertVar(fromU256(v), mi));
+        }
+    }
+}
 
 fn toU256(l: [4]u64) u256 {
     return @as(u256, l[0]) | (@as(u256, l[1]) << 64) | (@as(u256, l[2]) << 128) | (@as(u256, l[3]) << 192);
