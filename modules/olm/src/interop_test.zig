@@ -50,6 +50,8 @@ const Doc = struct {
     msgs: []const JMsg = &.{},
     order: []const usize = &.{},
     state: ?[]const u8 = null,
+    fb_alice: ?[]const u8 = null,
+    fb_msg: ?JMsg = null,
 };
 
 const sign_msg = "{\"algorithms\":[\"m.olm.v1.curve25519-aes-sha2\"],\"device_id\":\"ORACLE\"}";
@@ -428,6 +430,21 @@ fn stageD1(env: Env, write: bool) !void {
     var rest = v0.value;
     rest.order = rest.order[1..];
     _ = try decryptAll(&sess, env.io, rest, 0);
+    // The fallback key survived rehydration: a session to it opens and is not consumed.
+    {
+        const fm = v0.value.fb_msg.?;
+        var fpk = try decodeMsg(fm);
+        defer fpk.deinit(a);
+        const fa = try account_mod.keyFromBase64(v0.value.fb_alice.?);
+        var fs: Session = undefined;
+        const left = dev.storedOneTimeKeyCount();
+        const fr = try Session.createInbound(&dev, a, &fa, &fpk.prekey, env.io, &fs);
+        defer a.free(fr.plaintext);
+        defer fs.deinit(a);
+        try testing.expectEqualStrings(fm.pt, fr.plaintext);
+        try testing.expectEqual(left, dev.storedOneTimeKeyCount());
+        try testing.expect(dev.fallback != null);
+    }
 
     if (!write) {
         const z1 = try load(env, "1_zig.json");

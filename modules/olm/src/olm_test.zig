@@ -401,7 +401,12 @@ test "sealed account pickle: round trip, the plain codec inside, kind binding, w
     defer a.free(buf);
     const sealed = try acc.toSealedBytes(io, &pickle_key, buf);
     try testing.expectEqual(acc.encodedLength() + pickle.overhead, sealed.len);
-    try testing.expectError(error.NoSpaceLeft, acc.toSealedBytes(io, &pickle_key, buf[0 .. buf.len - 1]));
+    // A short `out` is refused before a byte of it is written (no secret left behind).
+    const short = try a.alloc(u8, buf.len - 1);
+    defer a.free(short);
+    @memset(short, 0xaa);
+    try testing.expectError(error.NoSpaceLeft, acc.toSealedBytes(io, &pickle_key, short));
+    for (short) |b| try testing.expectEqual(@as(u8, 0xaa), b);
     // The plaintext is not visible in the sealed form.
     try testing.expect(std.mem.find(u8, sealed, &acc.identity.secret_key) == null);
 
@@ -426,6 +431,16 @@ test "sealed account pickle: round trip, the plain codec inside, kind binding, w
     const sealed2 = try acc.toSealedBytes(io, &pickle_key, buf2);
     try testing.expect(!std.mem.eql(u8, sealed, sealed2));
 
+    // `pickle.open` leaves nothing derived from the input in `plain` on a tag failure.
+    {
+        const plain = try a.alloc(u8, sealed.len - pickle.overhead);
+        defer a.free(plain);
+        @memset(plain, 0xaa);
+        var bad = pickle_key;
+        bad[0] ^= 1;
+        try testing.expectError(error.AuthenticationFailed, pickle.open(sealed, &bad, .account, plain));
+        for (plain) |b| try testing.expectEqual(@as(u8, 0), b);
+    }
     var r: Account = undefined;
     var wrong = pickle_key;
     wrong[5] ^= 1;

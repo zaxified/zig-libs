@@ -21,7 +21,8 @@
 //!
 //! sealed with ChaCha20-Poly1305 under the caller's key, a random 96-bit
 //! nonce and NO associated data; the ciphertext (with its 16-byte tag) and
-//! the nonce travel as unpadded standard base64 strings.
+//! the nonce travel as unpadded standard base64 strings (`rehydrate` also
+//! takes them with canonical `=` padding, as vodozemac does).
 //!
 //! What it does not keep (as in the reference): key ids, the published
 //! flags, the previous fallback key. On rehydration one-time key `i` gets id
@@ -49,6 +50,19 @@ const Account = account_mod.Account;
 const X25519 = std.crypto.dh.X25519;
 const Ed25519 = std.crypto.sign.Ed25519;
 const codec = b64.standard_no_pad;
+/// vodozemac decodes with `DecodePaddingMode::Indifferent`: unpadded, or with
+/// the canonical `=` padding. A string that ends in `=` goes to the padded codec.
+const padded = b64.standard;
+
+fn decodedLen(text: []const u8) error{InvalidBase64}!usize {
+    const r = if (text.len > 0 and text[text.len - 1] == '=') padded.decodedLen(text) else codec.decodedLen(text);
+    return r catch error.InvalidBase64;
+}
+
+fn decodeText(out: []u8, text: []const u8) error{InvalidBase64}![]u8 {
+    const r = if (text.len > 0 and text[text.len - 1] == '=') padded.decode(out, text) else codec.decode(out, text);
+    return r catch error.InvalidBase64;
+}
 const key_len = account_mod.key_length;
 
 /// MSC3814's dehydrated-device pickle version (vodozemac `PICKLE_VERSION`).
@@ -61,7 +75,7 @@ pub const nonce_base64_length = 16;
 pub const DehydrateError = Allocator.Error;
 
 pub const RehydrateError = error{
-    /// Not canonical unpadded standard base64.
+    /// Not canonical standard base64 (unpadded, or with canonical padding).
     InvalidBase64,
     /// The nonce is not 12 bytes.
     InvalidNonce,
@@ -123,6 +137,7 @@ fn dehydrateBody(allocator: Allocator, io: std.Io, account: *const Account, key:
 /// The plaintext encoder, `out.len == pickleLength(account)`: public for the
 /// fuzz harness; callers use `dehydrate`.
 pub fn encodePickle(account: *const Account, out: []u8) void {
+    if (out.len != pickleLength(account)) @panic("dehydrated.encodePickle: out.len != pickleLength(account)");
     burn.run(burn.session_burn, void, encodePickleBody, .{ account, out });
 }
 
@@ -160,24 +175,24 @@ pub fn rehydrate(allocator: Allocator, ciphertext: []const u8, nonce_text: []con
 }
 
 fn rehydrateBody(allocator: Allocator, ciphertext: []const u8, nonce_text: []const u8, key: *const [key_length]u8, out: *Account) RehydrateError!void {
-    const ct_len = codec.decodedLen(ciphertext) catch return error.InvalidBase64;
+    const ct_len = try decodedLen(ciphertext);
     const ct = try allocator.alloc(u8, ct_len);
     defer {
         std.crypto.secureZero(u8, ct);
         allocator.free(ct);
     }
-    _ = codec.decode(ct, ciphertext) catch return error.InvalidBase64;
+    _ = try decodeText(ct, ciphertext);
 
     var nonce_buf: [nonce_base64_length]u8 = undefined;
-    const nonce_len = codec.decodedLen(nonce_text) catch return error.InvalidBase64;
+    const nonce_len = try decodedLen(nonce_text);
     if (nonce_len > nonce_buf.len) {
         // Still a base64 check first, as the reference decodes before it measures.
         const tmp = try allocator.alloc(u8, nonce_len);
         defer allocator.free(tmp);
-        _ = codec.decode(tmp, nonce_text) catch return error.InvalidBase64;
+        _ = try decodeText(tmp, nonce_text);
         return error.InvalidNonce;
     }
-    const nonce_bytes = codec.decode(&nonce_buf, nonce_text) catch return error.InvalidBase64;
+    const nonce_bytes = try decodeText(&nonce_buf, nonce_text);
     if (nonce_bytes.len != nonce_length) return error.InvalidNonce;
 
     if (ct.len < Aead.tag_length) return error.AuthenticationFailed;
@@ -345,28 +360,39 @@ test "rehydrate refusals: base64, nonce, key, tamper, truncation" {
     try testing.expectError(error.AuthenticationFailed, rehydrate(a, "AAAA", &d.nonce, &test_key, &back));
     try testing.expectError(error.AuthenticationFailed, rehydrate(a, "", &d.nonce, &test_key, &back));
 
-    // Every single-character change of either string is refused.
-    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const ct = try a.dupe(u8, d.ciphertext);
-    defer a.free(ct);
-    for (0..ct.len) |i| {
-        const orig = ct[i];
-        ct[i] = alphabet[(std.mem.findScalar(u8, alphabet, orig).? + 1) % 64];
-        if (rehydrate(a, ct, &d.nonce, &test_key, &back)) {
-            back.deinit(a);
-            return error.TestUnexpectedResult;
-        } else |_| {}
-        ct[i] = orig;
+    // Every bit position of the decoded ciphertext ‖ tag and nonce: re-encoded
+    // canonically, so it is the AEAD that refuses, not the base64 decoder.
+    const raw = try codec.decodeAlloc(a, d.ciphertext);
+    defer a.free(raw);
+    const text = try a.alloc(u8, d.ciphertext.len);
+    defer a.free(text);
+    for (0..raw.len) |i| {
+        raw[i] ^= 0x01;
+        _ = codec.encode(text, raw);
+        try testing.expectError(error.AuthenticationFailed, rehydrate(a, text, &d.nonce, &test_key, &back));
+        raw[i] ^= 0x01;
     }
-    var nonce = d.nonce;
-    for (0..nonce.len) |i| {
-        const orig = nonce[i];
-        nonce[i] = alphabet[(std.mem.findScalar(u8, alphabet, orig).? + 1) % 64];
-        if (rehydrate(a, d.ciphertext, &nonce, &test_key, &back)) {
-            back.deinit(a);
-            return error.TestUnexpectedResult;
-        } else |_| {}
-        nonce[i] = orig;
+    var nraw: [nonce_length]u8 = undefined;
+    _ = try codec.decode(&nraw, &d.nonce);
+    var ntext: [nonce_base64_length]u8 = undefined;
+    for (0..nonce_length) |i| {
+        nraw[i] ^= 0x80;
+        _ = codec.encode(&ntext, &nraw);
+        try testing.expectError(error.AuthenticationFailed, rehydrate(a, d.ciphertext, &ntext, &test_key, &back));
+        nraw[i] ^= 0x80;
+    }
+    // Canonical `=` padding is accepted (vodozemac's `Indifferent` mode), a
+    // wrong amount of it is not.
+    const padded_ct = try padded.encodeAlloc(a, raw);
+    defer a.free(padded_ct);
+    var padded_nonce: [16]u8 = undefined;
+    _ = padded.encode(&padded_nonce, &nraw);
+    try rehydrate(a, padded_ct, &padded_nonce, &test_key, &back);
+    back.deinit(a);
+    if (raw.len % 3 != 0) {
+        const extra = try std.mem.concat(a, u8, &.{ padded_ct, "=" });
+        defer a.free(extra);
+        try testing.expectError(error.InvalidBase64, rehydrate(a, extra, &d.nonce, &test_key, &back));
     }
     // Original still opens.
     try rehydrate(a, d.ciphertext, &d.nonce, &test_key, &back);

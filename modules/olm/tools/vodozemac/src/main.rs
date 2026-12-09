@@ -13,7 +13,8 @@
 //!   b4 <dir>                  read 3_zig.json, write 4_voz.json
 //! Dehydrated devices (MSC3814), scenario `dehydr`; Zig writes `1_zig.json`:
 //!   d0 <dir>                  dehydrate a vodozemac device, a vodozemac Alice sends it
-//!                             three pre-key messages; write 0_voz.json
+//!                             three pre-key messages, a second one a message to its
+//!                             fallback key; write 0_voz.json
 //!   d2 <dir>                  read 1_zig.json, rehydrate Zig's device, compare its keys,
 //!                             decrypt Zig Alice's messages; write 2_voz.json
 //! vodozemac's own state between stages is `voz_state.json` (its serde pickles, plaintext;
@@ -236,6 +237,10 @@ fn main() -> R<()> {
             let otk = Curve25519PublicKey::from_base64(&otks[1])?;
             let mut session = alice.create_outbound_session(cfg, dev.curve25519_key(), otk)?;
             let msgs = enc_msgs(&mut session, &["alpha: to the dehydrated device", "beta", "gamma"], 0)?;
+            // A second sender to the current fallback key (the rehydrated side must keep it).
+            let alice2 = Account::new();
+            let mut s2 = alice2.create_outbound_session(cfg, dev.curve25519_key(), Curve25519PublicKey::from_base64(&fb)?)?;
+            let fb_msg = enc_msgs(&mut s2, &["to the dehydrated fallback key"], 0)?;
             write(&dir, "0_voz.json", &json!({
                 "bob": {"curve25519": dev.curve25519_key().to_base64(),
                         "ed25519": dev.ed25519_key().to_base64(),
@@ -247,6 +252,8 @@ fn main() -> R<()> {
                 "key": "otk",
                 "msgs": msgs,
                 "order": [1, 0, 2],
+                "fb_alice": alice2.curve25519_key().to_base64(),
+                "fb_msg": fb_msg[0],
             }))?;
             println!("d0: dehydrated a vodozemac device ({} one-time keys)", otks.len());
         }

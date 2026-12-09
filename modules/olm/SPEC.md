@@ -145,7 +145,9 @@ Verdicts: **even** = same behaviour for the same inputs; **ahead** / **behind**;
   with no AD and a random nonce, ciphertext ‖ tag and nonce as unpadded base64.
   Rehydration (as vodozemac): one-time key `i` gets id `i`, every key is published,
   the fallback key gets id 0, the next fallback id is 1, no previous fallback key.
-  Refusal order as vodozemac: base64, nonce length, tag, version, pickle.
+  Refusal order as vodozemac: base64, nonce length, tag, version, pickle. Both
+  strings may carry canonical `=` padding (vodozemac decodes in
+  `DecodePaddingMode::Indifferent`); the encoder writes them unpadded.
 
 ## Not provided
 
@@ -171,7 +173,8 @@ Verdicts: **even** = same behaviour for the same inputs; **ahead** / **behind**;
   dehydrates a device (3 one-time keys, a current and a previous fallback key) and
   a vodozemac Alice sends three pre-key messages to one of its keys; the Zig side
   rehydrates it (identity, one-time key set, fallback key compared), opens the
-  session and decrypts them. Then a Zig device is dehydrated and a Zig Alice writes
+  session and decrypts them, and opens a second vodozemac sender's session to the
+  rehydrated fallback key (not consumed). Then a Zig device is dehydrated and a Zig Alice writes
   to it; vodozemac rehydrates it, compares the keys, opens the session, decrypts,
   and also opens a session to the fallback key. Replayed from the fixtures.
 * **Differential oracle** (`tools/vodozemac`, see its README): vodozemac 0.12.0

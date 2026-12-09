@@ -83,7 +83,7 @@ pub fn plainLength(bytes: []const u8, kind: Kind) OpenError!usize {
 /// already wrote at `out[body_offset..][0..n]`; writes the header, a fresh
 /// nonce, the ciphertext over the plaintext, and the tag.
 pub fn sealInPlace(io: std.Io, key: *const PickleKey, kind: Kind, out: []u8) void {
-    std.debug.assert(out.len >= overhead);
+    if (out.len < overhead) @panic("olm pickle.sealInPlace: out shorter than the overhead");
     const n = out.len - overhead;
     const header = out[0..header_len];
     header[0..magic.len].* = magic;
@@ -101,7 +101,7 @@ pub fn sealInPlace(io: std.Io, key: *const PickleKey, kind: Kind, out: []u8) voi
 /// nothing derived from `bytes` (the AEAD zeroes it on a tag mismatch).
 pub fn open(bytes: []const u8, key: *const PickleKey, kind: Kind, plain: []u8) OpenError!void {
     const n = try plainLength(bytes, kind);
-    std.debug.assert(plain.len == n);
+    if (plain.len != n) @panic("olm pickle.open: plain.len != plainLength(bytes, kind)");
     const header = bytes[0..header_len];
     const nonce = bytes[header_len..][0..Aead.nonce_length];
     const ct = bytes[body_offset..][0..n];
