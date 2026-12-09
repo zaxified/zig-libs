@@ -1446,6 +1446,12 @@ test "CtsEncryptor/CtsDecryptor: keyed == one-shot, all variants, 16..80 and lon
         CtsEncryptor(Aes).initInto(&w, key);
         w.wipe();
         try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&w), 0));
+        // The decrypting context wipes too (a non-zero schedule first, so the
+        // check cannot pass on an untouched zero struct).
+        var wd = CtsDecryptor(Aes).init(key);
+        try testing.expect(!std.mem.allEqual(u8, std.mem.asBytes(&wd), 0));
+        wd.wipe();
+        try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&wd), 0));
     }
 }
 
