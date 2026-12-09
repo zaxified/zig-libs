@@ -19,10 +19,16 @@ version-3 message and pre-key message wire formats with strict, bounded
 decoders; unpadded base64 of keys and bodies.
 
 Out of scope: Megolm (the sibling `megolm` module), Matrix event JSON and
-to-device framing, key backup, cross-signing, SAS, and the pickle formats of
-libolm and vodozemac (this module has its own versioned layouts, plain and
-sealed). See SPEC
-"Not provided".
+to-device framing, key backup, cross-signing, SAS, and writing the pickle
+formats of libolm and vodozemac (this module has its own versioned layouts,
+plain and sealed; `olm.legacy` only READS theirs). See SPEC "Not provided".
+
+Migration: `olm.legacy.accountFromLibolm` / `sessionFromLibolm` (passphrase),
+`accountFromVodozemac` / `sessionFromVodozemac` (32-byte key) and
+`accountFromJson` / `sessionFromJson` import accounts (identity, one-time and
+fallback keys) and sessions (ratchet, skipped message keys) from those
+libraries' pickles. Checked against real libolm 3.2.16 output and vodozemac
+0.12.0; SPEC "Pickle import".
 
 ## Use
 

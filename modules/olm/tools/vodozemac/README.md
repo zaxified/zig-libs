@@ -14,6 +14,13 @@ vodozemac Alice sends it three pre-key messages), Zig stage 1 (rehydrates it, co
 decrypts; dehydrates a Zig device that a Zig Alice writes to), `d2` (vodozemac rehydrates the Zig
 device, compares the keys, decrypts, and opens a session to its fallback key too).
 
+Pickle import (scenario `pickles`, one `fixtures.json`): `e0` builds accounts and five
+session states (sending chain only, inactive, skipped keys, active with two chains, inactive
+with two chains), writes each as serde JSON and as `encrypt(&key)` text with the peer's
+continuation messages, the deterministic next message and the peer's pickle; `e1` restores the
+peers and decrypts `zig_out.json`, the messages the Zig sessions imported from those pickles made
+(`OLM_PICKLE_OUT=<fixture dir> scripts/modtest olm --fresh` writes it, then `stage.sh e1 pickles`).
+
 Messages are pre-key messages until the first reply; delivery is out of order
 in both directions; both sides verify the other's Ed25519 signature; session ids
 and the one-time key accounting are compared. Fixtures go to

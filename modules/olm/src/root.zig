@@ -17,6 +17,8 @@
 //!   - `pickle.zig` — the sealed form of the two codecs (`Account` /
 //!     `Session` `toSealedBytes`, `fromSealedBytes`): ChaCha20-Poly1305 under
 //!     a caller key.
+//!   - `legacy.zig`, `pickle_env.zig` — import of libolm's legacy pickle and of vodozemac's
+//!     encrypted pickle and JSON form (`legacy.accountFromLibolm`, `sessionFromVodozemac`, ...).
 //!   - `dehydrated.zig` — MSC3814 dehydrated devices (`dehydrate`,
 //!     `rehydrate`), byte-compatible with vodozemac.
 //!
@@ -55,6 +57,8 @@ pub const session = @import("session.zig");
 pub const wire = @import("wire.zig");
 pub const pickle = @import("pickle.zig");
 pub const dehydrated = @import("dehydrated.zig");
+pub const legacy = @import("legacy.zig");
+pub const pickle_env = @import("pickle_env.zig");
 
 pub const Account = account.Account;
 pub const Session = session.Session;
@@ -72,6 +76,9 @@ test {
     _ = wire;
     _ = pickle;
     _ = dehydrated;
+    _ = legacy;
+    _ = @import("legacy_test.zig");
+    _ = pickle_env;
     _ = @import("olm_test.zig");
     _ = @import("interop_test.zig");
     _ = @import("fuzz_test.zig");

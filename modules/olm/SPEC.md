@@ -50,8 +50,8 @@ Verdicts: **even** = same behaviour for the same inputs; **ahead** / **behind**;
 | Session config v2 (full MAC, version-4 messages) | refused (`UnsupportedVersion`) | behind the non-default `experimental-session-config` feature | absent | excluded: experimental in the reference, not in the Matrix spec's `olm.md` |
 | Pickle, own format, plaintext | `toBytes`/`fromBytes`, strict decoders | JSON (`AccountPickle`, `SessionPickle`, serde) | libolm binary pickle | even in function, different bytes |
 | Pickle encrypted at rest | `Account` / `Session` `toSealedBytes` / `fromSealedBytes` (ChaCha20-Poly1305 under a 32-byte key, header as AD; own bytes) | `encrypt(&[u8; 32])` / `from_encrypted` | `olm_pickle_account(key)` | even in function, different bytes |
-| Import of libolm pickles (migration) | none | `from_libolm_pickle`, `from_decrypted_libolm_pickle` (default feature `libolm-compat`) | native | **behind**, medium: Backlog |
-| Export to libolm pickle | none | `to_libolm_pickle` | native | behind; only needed for rollback to libolm: Backlog (with the import) |
+| Import of libolm pickles (migration) | `legacy.accountFromLibolm` / `sessionFromLibolm` (2026-12-09) | `from_libolm_pickle` (default feature `libolm-compat`) | native | even; stricter validation, anchored on real libolm output |
+| Export to libolm pickle | none | `to_libolm_pickle` (account only) | native | behind; only needed for rollback to libolm: Backlog |
 | Dehydrated devices (MSC3814) | `dehydrated.dehydrate` / `rehydrate`, byte-compatible (oracle stages `d0`/`d1`/`d2`: each side rehydrates the other's device and decrypts pre-key messages sent to it) | `to_dehydrated_device`, `from_dehydrated_device` | absent | even; stricter decoder (fallback byte 0/1, no trailing bytes, duplicate keys refused) |
 | Low-level API (`from_root_key_material`, `next_message_key`, `find_one_time_key`, ...) | none | behind the `low-level-api` feature (extended in 0.12.0) | absent | excluded: hazmat, off by default in the reference |
 | Constant-time / zeroization | dead-stack burns, `deinit` zeroes; ctgrind not run | `zeroize` on keys (0.11.2 fixed leaks of root/chain keys in the ratchet) | no | even on intent; ctgrind open |
@@ -59,7 +59,7 @@ Verdicts: **even** = same behaviour for the same inputs; **ahead** / **behind**;
 | SAS, ECIES (`pk`), key backup | none | `sas`, `ecies` modules | `olm_sas_*`, `olm_pk_*` | excluded here: separate protocols, not Olm (candidates for sibling modules) |
 | Group sessions | module `megolm` | in-crate | `olm_*_group_session` | even (sibling module) |
 
-**Where we are ahead:** the only Zig Olm; decoders that accept only the canonical encoding (vodozemac's `prost` decoder skips unknown fields and accepts any order, non-minimal varints and missing fields); a transactional `decrypt` that never advances on a forged message; a bounded message size; dead-stack burns. **Where we are behind:** no pickles in the libolm or vodozemac formats, no experimental full-MAC sessions, not yet fuzzed at scale (Hardening line), no stack probe (Audit line: its wipe mutants are UNOBSERVABLE without one).
+**Where we are ahead:** the only Zig Olm; decoders that accept only the canonical encoding (vodozemac's `prost` decoder skips unknown fields and accepts any order, non-minimal varints and missing fields); a transactional `decrypt` that never advances on a forged message; a bounded message size; dead-stack burns. **Where we are behind:** no export to the libolm or vodozemac pickle formats (import is provided), no experimental full-MAC sessions, not yet fuzzed at scale (Hardening line), no stack probe (Audit line: its wipe mutants are UNOBSERVABLE without one).
 
 ## Design
 
@@ -149,14 +149,71 @@ Verdicts: **even** = same behaviour for the same inputs; **ahead** / **behind**;
   strings may carry canonical `=` padding (vodozemac decodes in
   `DecodePaddingMode::Indifferent`); the encoder writes them unpadded.
 
+## Pickle import
+
+`olm.legacy` reads the pickles of the two libraries a client migrates from, into `Account` /
+`Session`; nothing is written in those formats.
+
+| Function | Input |
+|---|---|
+| `accountFromVodozemac` / `sessionFromVodozemac(…, key: *const [32]u8)` | `AccountPickle::encrypt` / `SessionPickle::encrypt` text |
+| `accountFromJson` / `sessionFromJson` | the plaintext serde JSON of `AccountPickle` / `SessionPickle` |
+| `accountFromLibolm` / `sessionFromLibolm(…, passphrase)` | `olm_pickle_account` / `olm_pickle_session` text, any passphrase length |
+
+* **Envelope** (`pickle_env.zig`, shared): unpadded base64 (canonical `=` padding also read) of
+  `AES-256-CBC-PKCS7(plain) ‖ HMAC-SHA-256(ciphertext)[0..8]`; `(aes key 32 ‖ mac key 32 ‖ iv 16) =
+  HKDF-SHA-256(salt = 0x00, ikm = key, info = "Pickle", 80)`. The MAC is checked in constant time
+  before the ciphertext is touched; a padding failure is the single `InvalidPadding`.
+* **libolm layouts** (big-endian integers, `Vec` = u32 count): account version 4, session
+  version 1 (anything else `UnsupportedVersion`). Account: `version ‖ ed25519 public(32) ‖
+  ed25519 expanded secret(64) ‖ curve25519 public ‖ secret ‖ one-time keys (id u32, published
+  u8, public, secret) ‖ fallback count u8 (0-2) × the same entry ‖ next_key_id u32`. Session:
+  `version ‖ received_message u8 ‖ identity ‖ base ‖ one-time key ‖ root key ‖ sender chains
+  (public, secret, chain key, index) ‖ receiver chains (ratchet key, chain key, index) ‖ skipped
+  keys (ratchet key, key, index)`. Mapping as vodozemac's: the next one-time key id is the stored
+  one plus one; a skipped key whose chain is gone is dropped.
+* **vodozemac JSON**: the `serde_json` shape of 0.12.0 (`signing_key` `{"Normal": seed}` or
+  `{"Expanded": 64 bytes}`, keys as arrays of 32 byte values, id maps with decimal-string keys,
+  `sending_ratchet` tagged `active` / `inactive`, `receiving_chains.inner`, `config.version`
+  `V1`; `V2` is `UnsupportedVersion`).
+* **Expanded signing key.** libolm keeps the SHA-512 expansion of the Ed25519 seed, never the
+  seed. An account imported from libolm therefore carries `Account.expanded` (`a`, `prefix`) and
+  signs through it (RFC 8032 §5.1.6, byte-equal to the seed route); its own codec is
+  `Account.format_version_expanded` (2); `dehydrated.dehydrate` returns `ExpandedSigningKey`
+  (vodozemac refuses the same: no seed to write).
+* **Sessions with no sending chain** (libolm without a sender chain, vodozemac `inactive`) are
+  activated at import with a fresh ratchet key, so those imports take an `io`; the derived
+  bytes are those vodozemac derives at the first send. libolm lists receiver chains newest
+  first (assumption taken from vodozemac's use of element 0 as the remote key of an inactive
+  session; the fixtures hold one-chain and two-chain sessions only); they are reversed for the
+  engine.
+* **Stricter than the reference** (all `InvalidPickle`): trailing bytes, an unknown or duplicate
+  JSON key, ids at or beyond the stored next id, duplicate ids or public keys, a stored public
+  key that is not the secret's, more than five receiving chains or 40 skipped keys on one, a
+  chain counter at `u32` max, an inactive ratchet key that is not the newest chain's.
+  vodozemac validates none of these.
+* **Secrets:** the decrypted plaintext lives in one heap buffer wiped before it is freed; the
+  JSON is scanned token by token (no tree, secrets never copied into allocator-owned
+  structures); the decoded ratchet is heap-built and wiped; entry points run under `burn`.
+
+**Verification.** vodozemac pickles: `tools/vodozemac` stage `e0` (accounts and five session
+states, JSON and encrypted, the peer's next messages, deterministic next messages), replayed by
+`legacy_test.zig`; stage `e1` decrypted in vodozemac the 8 messages the imported sessions made
+(`zig_out.json`). libolm: real libolm 3.2.16 output (`tools/libolm`, the distro `libolm3`
+3.2.16+dfsg-5 driven through ctypes): account keys, one-time and fallback keys and the Ed25519
+signature byte for byte, five session states (pre-key sender, inbound-only, skipped keys, two
+chains), the session ids, libolm's following messages decrypted, libolm's deterministic next
+pre-key message reproduced byte for byte. NOT checked live: messages from an imported libolm
+session decrypted by libolm itself (no committed peer state), and mutation/fuzz/ctgrind runs.
+
 ## Not provided
 
-* **Pickles in the libolm or vodozemac formats.** vodozemac's JSON pickle, its
-  encrypted pickle (`AccountPickle::encrypt`) and libolm's legacy pickle
-  (`from_libolm_pickle`): out of scope by owner decision; a client migrating from
-  libolm/vodozemac storage re-creates sessions. This module's own codecs (plain and
-  sealed) are not readable by them either. (The owner reversed the exclusion for
-  MSC3814 dehydrated devices and for sealing the own codecs on 2026-12-09.)
+* **Export to the libolm or vodozemac pickle formats.** Import is provided (`olm.legacy`,
+  see *Pickle import*); a client that must roll back to libolm or vodozemac storage cannot
+  write their formats from here (vodozemac's `to_libolm_pickle`, `AccountPickle::encrypt`).
+  This module's own codecs (plain and sealed) are not readable by them. (The earlier
+  exclusion of pickles in this section had no recorded owner decision; the owner-approved
+  plan of 2026-12-06 included "pickle per vodozemac".)
 * **The experimental session config** (`SessionConfig::version_2`, version-4 messages
   with a full 32-byte MAC; behind vodozemac's `experimental-session-config`
   feature, not its default): the `Suite` has one MAC length; refused at decode.
@@ -249,7 +306,8 @@ vodozemac).
 
 ## Backlog / deferred
 
-- **libolm and vodozemac pickle import (and export).** `from_libolm_pickle` is vodozemac's default feature and the migration path of every libolm client; here a migrating client re-creates sessions and loses its one-time keys. The owner excluded it (see *Not provided*); the survey records it as the largest behavioural gap against the reference. The libolm layout has to be implemented from a published description, not from the Apache-2.0 source (same bounce as `megolm`). Size: medium (account + session, AES-256-CBC + HMAC-SHA-256 envelope, base64; vodozemac's JSON form is easier).
+- **Export to libolm / vodozemac pickles** (the import is done, 2026-12-09). Only needed for a rollback to those libraries; vodozemac writes the libolm account layout (`to_libolm_pickle`) but no session. Size: small for the JSON form and the encrypted envelope (`pickle_env.seal` exists), medium for libolm sessions (the engine state has to be turned back into libolm's sender chain / newest-first receiver chains).
+- **libolm pickles older than account version 4 / session version 1** (libolm 2.x and the `0x80000001` session pickles) are refused with `UnsupportedVersion`, as in vodozemac. Add only if a real migration needs them.
 - Candidate sibling modules, not part of `olm`: Matrix SAS verification and the `pk`/ECIES scheme (both are in vodozemac and libolm; neither is Olm).
 
 ### Deliberately excluded (survey 2026-12-06)

@@ -17,6 +17,12 @@
 //!                             fallback key; write 0_voz.json
 //!   d2 <dir>                  read 1_zig.json, rehydrate Zig's device, compare its keys,
 //!                             decrypt Zig Alice's messages; write 2_voz.json
+//! Pickle import (scenario `pickles`, one file `fixtures.json`, throwaway keys):
+//!   e0 <dir>                  build accounts and sessions in several states, write
+//!                             their plaintext JSON pickles AND `encrypt(&key)` pickles,
+//!                             the peer's continuation messages and deterministic next messages
+//!   e1 <dir>                  read `zig_out.json` (messages the Zig import produced from each
+//!                             snapshot), restore the peer and decrypt them
 //! vodozemac's own state between stages is `voz_state.json` (its serde pickles, plaintext;
 //! fixtures only, throwaway keys). Every JSON string that carries bytes is unpadded base64.
 
@@ -298,7 +304,134 @@ fn main() -> R<()> {
             write(&dir, "2_voz.json", &json!({"session_id": session.session_id()}))?;
             println!("d2: rehydrated the Zig device, {} messages + fallback key ok", order.len());
         }
+        "e0" => e0(&dir)?,
+        "e1" => e1(&dir)?,
         _ => return Err(format!("unknown stage {stage}").into()),
     }
+    Ok(())
+}
+
+// ── pickle import fixtures ──────────────────────────────────────────────
+
+const PICKLE_KEY: [u8; 32] = [
+    0x5a, 0x4b, 0x3c, 0x2d, 0x1e, 0x0f, 0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69,
+    0x5a, 0x4b, 0x3c, 0x2d, 0x1e, 0x0f, 0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69,
+];
+
+fn msg_json(m: &OlmMessage, pt: &str) -> Value {
+    let (t, body) = m.to_parts();
+    json!({"type": t, "body": base64_encode(body), "pt": pt})
+}
+
+fn send(s: &mut Session, pt: &str) -> R<Value> {
+    let m = s.encrypt(pt)?;
+    Ok(msg_json(&m, pt))
+}
+
+fn recv(s: &mut Session, m: &Value) -> R<()> {
+    let pt = s.decrypt(&msg_of(m)?)?;
+    assert_eq!(String::from_utf8(pt)?, s_of(m)?, "plaintext mismatch");
+    Ok(())
+}
+
+fn s_of(m: &Value) -> R<&str> {
+    s(m, "pt")
+}
+
+fn snap(sess: &Session, from_peer: Value, next: Value, peer: Option<&Session>) -> R<Value> {
+    Ok(json!({
+        "session_id": sess.session_id(),
+        "json": serde_json::to_value(sess.pickle())?,
+        "enc": sess.pickle().encrypt(&PICKLE_KEY),
+        "from_peer": from_peer,
+        "next": next,
+        "peer_json": match peer { Some(p) => serde_json::to_value(p.pickle())?, None => Value::Null },
+    }))
+}
+
+fn acct_snap(acc: &Account) -> R<Value> {
+    let mut otks: Vec<String> = acc.one_time_keys().values().map(|k| k.to_base64()).collect();
+    otks.sort();
+    Ok(json!({
+        "curve25519": acc.curve25519_key().to_base64(),
+        "ed25519": acc.ed25519_key().to_base64(),
+        "json": serde_json::to_value(acc.pickle())?,
+        "enc": acc.pickle().encrypt(&PICKLE_KEY),
+        "unpublished_otks": otks,
+        "stored_otks": acc.stored_one_time_key_count(),
+        "unpublished_fallback": acc.fallback_key().values().next().map(|k| k.to_base64()),
+        "sign": {"msg": SIGN_MSG, "sig": acc.sign(SIGN_MSG).to_base64()},
+    }))
+}
+
+fn e0(dir: &PathBuf) -> R<()> {
+    let cfg = SessionConfig::version_1();
+    let mut alice = Account::new();
+    alice.generate_one_time_keys(2);
+    alice.generate_fallback_key();
+    let mut bob = Account::new();
+    bob.generate_one_time_keys(3);
+    bob.generate_fallback_key();
+    bob.mark_keys_as_published();
+    bob.generate_one_time_keys(2);
+    bob.generate_fallback_key(); // current unpublished, previous published
+    let mut bob_unpub: Vec<String> = bob.one_time_keys().values().map(|k| k.to_base64()).collect();
+    bob_unpub.sort();
+    let accounts = json!({"alice": acct_snap(&alice)?, "bob": acct_snap(&bob)?});
+    let mut sa = alice.create_outbound_session(cfg, bob.curve25519_key(), Curve25519PublicKey::from_base64(&bob_unpub[0])?)?;
+    let pre = [send(&mut sa, "one: first pre-key")?, send(&mut sa, "two")?];
+    // 1. alice: sending chain, no receiving chain; `next` is deterministic from this state.
+    let mut sa_copy = Session::from_pickle(sa.pickle());
+    let next1 = send(&mut sa_copy, "next: after the pickle")?;
+    let mut snaps = serde_json::Map::new();
+    snaps.insert("alice_active_nochain".into(), snap(&sa, json!([]), next1, None)?);
+    // 2. bob: inbound, inactive until he sends.
+    let OlmMessage::PreKey(pk) = msg_of(&pre[0])? else { return Err("not pre-key".into()) };
+    let res = bob.create_inbound_session(cfg, alice.curve25519_key(), &pk)?;
+    let mut sb = res.session;
+    recv(&mut sb, &pre[1])?;
+    let three = send(&mut sa, "three: still pre-key")?;
+    snaps.insert("bob_inactive".into(), snap(&sb, json!([three.clone()]), Value::Null, Some(&sa))?);
+    recv(&mut sb, &three)?;
+    // 3. bob replies five times; alice takes #4 then #0: skipped keys 1..=3.
+    let mut replies = vec![];
+    for i in 0..5 {
+        replies.push(send(&mut sb, &format!("r{i}: bob reply"))?);
+    }
+    recv(&mut sa, &replies[4])?;
+    recv(&mut sa, &replies[0])?;
+    snaps.insert("alice_skipped".into(), snap(&sa, json!([replies[1], replies[2], replies[3]]), Value::Null, Some(&sb))?);
+    for i in 1..4 {
+        recv(&mut sa, &replies[i])?;
+    }
+    // 4. a second round trip: both sides hold two receiving chains.
+    let a1 = send(&mut sa, "six: alice, new chain")?;
+    recv(&mut sb, &a1)?;
+    let b1 = send(&mut sb, "seven: bob, new chain")?;
+    // bob is active here: `next` is deterministic.
+    let mut sb_copy = Session::from_pickle(sb.pickle());
+    let next4 = send(&mut sb_copy, "next: bob after the pickle")?;
+    snaps.insert("bob_active_two_chains".into(), snap(&sb, json!([]), next4, Some(&sa))?);
+    recv(&mut sa, &b1)?;
+    let b2 = send(&mut sb, "eight: bob again")?;
+    snaps.insert("alice_inactive_two_chains".into(), snap(&sa, json!([b2.clone()]), Value::Null, Some(&sb))?);
+    write(dir, "fixtures.json", &json!({"key": base64_encode(PICKLE_KEY), "accounts": accounts, "sessions": snaps}))?;
+    println!("e0: wrote accounts and {} session snapshots", snaps.len());
+    Ok(())
+}
+
+fn e1(dir: &PathBuf) -> R<()> {
+    let fx = read(dir, "fixtures.json")?;
+    let z = read(dir, "zig_out.json")?;
+    let mut n = 0;
+    for (name, msgs) in z.as_object().ok_or("zig_out")? {
+        let peer_v = &fx["sessions"][name]["peer_json"];
+        let mut peer = Session::from_pickle(serde_json::from_value::<SessionPickle>(peer_v.clone())?);
+        for m in msgs.as_array().ok_or("msgs")? {
+            recv(&mut peer, m)?;
+            n += 1;
+        }
+    }
+    println!("e1: vodozemac decrypted {n} messages made by Zig sessions imported from vodozemac pickles");
     Ok(())
 }
