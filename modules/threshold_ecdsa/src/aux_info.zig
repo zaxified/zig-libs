@@ -87,22 +87,31 @@ pub const Primes = struct {
     /// refuses. The result in `out` is the caller's secret: `wipe` it. The stack is burned
     /// on return.
     pub fn generate(random: std.Random, out: *Primes) void {
-        generateBody(random, out);
+        generateBits(params.prime_bits, random, out);
+    }
+
+    /// `generate` at `bits` per prime: the stack probe runs the same body and burn
+    /// at 256 bits (`stackprobe_test.zig`), where 1536 takes minutes.
+    fn generateBits(comptime bits: usize, random: std.Random, out: *Primes) void {
+        generateBody(bits, random, out);
         burn.stack(common.prove_stack_burn);
     }
 
-    noinline fn generateBody(random: std.Random, out: *Primes) void {
-        generateSafePrime(params.prime_bits, random, &out.p);
+    noinline fn generateBody(comptime bits: usize, random: std.Random, out: *Primes) void {
+        generateSafePrime(bits, random, &out.p);
         while (true) {
-            generateSafePrime(params.prime_bits, random, &out.q);
+            generateSafePrime(bits, random, &out.q);
             if (!out.q.eql(&out.p)) break;
         }
-        generateSafePrime(params.prime_bits, random, &out.hat_p);
+        generateSafePrime(bits, random, &out.hat_p);
         while (true) {
-            generateSafePrime(params.prime_bits, random, &out.hat_q);
+            generateSafePrime(bits, random, &out.hat_q);
             if (!out.hat_q.eql(&out.hat_p)) break;
         }
     }
+
+    /// Test hook for `generateBits` (the stack probe); not part of the API.
+    pub const testing_generate_bits = if (@import("builtin").is_test) generateBits else {};
 
     /// Zeroes the four primes.
     pub fn wipe(self: *Primes) void {
