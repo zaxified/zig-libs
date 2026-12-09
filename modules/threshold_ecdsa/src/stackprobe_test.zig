@@ -2,12 +2,14 @@
 
 //! Dead-stack residue probe for the `threshold_ecdsa` entry points that touch a secret,
 //! kept in the module per `CONVENTIONS.md` §9. Covered: the Feldman resharing layer
-//! (`reshare.feldman.Dealer.init` / `deal`, `reshare.feldman.Receiver.finish`); the
-//! aux-info safe primes (`Primes.generate`) in `primes_stackprobe_test.zig`. NOT yet
-//! covered (the cggmp24 campaign's grade-evidence phase): the keygen / aux-info / signing
-//! parties, `refresh.shares.Party.init` / `round3` / `finish` and the composed drivers
-//! `refresh.Party` / `reshare.Party`, whose aux-info parts run on 3072-bit primes. Their
-//! burns (`common.prove_stack_burn` and the per-file constants) are sized, not yet probed.
+//! (`reshare.feldman.Dealer.init` / `deal`, `reshare.feldman.Receiver.finish`);
+//! `refresh.shares.Party.init` / `round3` / `finish` and the composed `refresh.Party`
+//! (`init` / `round3` / `finish`) and `reshare.Party` (`init` / `round1` / `round3` /
+//! `finish` / `takeKeyShare`), each for every party of a three-party run; the aux-info
+//! safe primes (`Primes.generate`) in `primes_stackprobe_test.zig`. NOT yet covered (the
+//! cggmp24 campaign's grade-evidence phase): the keygen / aux-info / signing parties.
+//! `echo`, `round2` and `confirm` of the refresh / reshare parties hold only public data
+//! and are not measured.
 //!
 //! Method as `p256`'s `stackprobe_test.zig` (direct region): paint a stack region below
 //! the probe, run one call under a `PAD`-deep shim, snapshot the region and look for
@@ -377,6 +379,441 @@ fn probePlain(label: []const u8, comptime call: fn () void, comptime fill: fn (*
     rng_base = start_at;
     defer rng_base = 0;
     return analyse(label, &n).copies;
+}
+
+// ── share refresh: refresh.shares.Party and the composed refresh.Party ──────────────────
+//
+// One three-party (t = 2) run in lockstep, every secret-handling entry point of party i
+// measured on its own: `init`, `round3`, `finish`. `echo` and `round2` hold only public
+// data (commitments, echo hashes, the decommitment of points) and are not measured. The
+// same driver runs `refresh.shares.Party` (needles: the old x_i, y_ij, s_ik, tau_ik, the DH
+// points, the masks rho, the shares z_ji, the refreshed x'_i, the call's RNG stream) and
+// `refresh.Party` (adds the fresh and the old Paillier / ring-Pedersen primes; its aux-info
+// part runs on 1536-bit primes). Each call runs under the BIGGER of the two burns.
+
+const sr = @import("share_refresh.zig");
+const er = @import("refresh.zig");
+const common = @import("common.zig");
+const aux_info = @import("aux_info.zig");
+const Int = @import("num.zig").Int;
+const Shapes = @import("shapes_test.zig").Shapes;
+const pt = @import("protocol_test.zig");
+const AuxInfo = protocol.AuxInfo;
+const Primes = aux_info.Primes;
+
+const prime_bytes = 192;
+
+/// A prime's in-memory limb image and big-endian bytes (as `primes_stackprobe_test.zig`).
+fn addInt(nd: *Needles, name: []const u8, x: *const Int) void {
+    const a = nd.arena.allocator();
+    const le = a.dupe(u8, std.mem.asBytes(&x.v)[0..prime_bytes]) catch @panic("probe OOM");
+    const be = a.alloc(u8, prime_bytes) catch @panic("probe OOM");
+    for (be, 0..) |*b, j| b.* = le[prime_bytes - 1 - j];
+    nd.add(name, le);
+    nd.add(name, be);
+}
+
+fn Run(comptime composed: bool) type {
+    return struct {
+        const n = 3;
+        const t = 2;
+        const M = if (composed) er else sr;
+        const Party = M.Party;
+        const sid = "zig-libs stackprobe: refresh";
+
+        var old: [n]CoreKeyShare = undefined;
+        var old_aux: [n]AuxInfo = undefined;
+        var old_primes: [n]Primes = undefined;
+        var fresh: [n]Primes = undefined;
+        var parties: [n]Party = undefined;
+        var r1: [n]M.Round1 = undefined;
+        var ec: [n]M.Echo = undefined;
+        var r2: [n]M.Round2 = undefined;
+        var proofs: [n][t - 1][32]u8 = undefined;
+        var unis: [n][n]sr.Round3Unicast = undefined;
+        var aux3: []aux_info.Round3 = &.{};
+        var aux_ptrs: [n][n]*aux_info.Round3 = undefined;
+        var recv: [n]*const aux_info.Round3 = undefined;
+        var fin_b: [n]sr.Round3Broadcast = undefined;
+        var fin_u: [n]sr.Round3Unicast = undefined;
+        var new_s: [n]CoreKeyShare = undefined;
+        var new_a: [n]AuxInfo = undefined;
+        var rid: [32]u8 = undefined;
+        var cur: usize = 0;
+        /// Copies of the secrets, taken after `init` (round 3 wipes tau, finish y / coefs / x).
+        var x_old: [n][32]u8 = @splat(@splat(0));
+        var y: [n][n][32]u8 = @splat(@splat(@splat(0)));
+        var coefs: [n][t][32]u8 = @splat(@splat(@splat(0)));
+        var tau: [n][t - 1][32]u8 = @splat(@splat(@splat(0)));
+        /// Derived after round 3: DH point y_ij*Y_ji, rho for i -> j and j -> i, z_ij = phi_i(I(j)).
+        var dh: [n][n][33]u8 = @splat(@splat(@splat(0)));
+        var rho_out: [n][n][32]u8 = @splat(@splat(@splat(0)));
+        var rho_in: [n][n][32]u8 = @splat(@splat(@splat(0)));
+        var z_out: [n][n][32]u8 = @splat(@splat(@splat(0)));
+
+        fn shareOf(p: *Party) *sr.Party {
+            return if (composed) &p.share else p;
+        }
+
+        noinline fn initCall() void {
+            const rnd = recorder.random();
+            if (composed) {
+                Party.init(std.testing.allocator, &old[cur], &old_aux[cur], &fresh[cur], sid, rnd, &parties[cur]) catch @panic("Party.init");
+            } else {
+                Party.init(std.testing.allocator, &old[cur], sid, rnd, &parties[cur]) catch @panic("Party.init");
+            }
+        }
+
+        noinline fn round3Call() void {
+            const p = &parties[cur];
+            if (composed) {
+                p.round3(&r2, recorder.random(), &proofs[cur], &unis[cur], &aux_ptrs[cur]) catch @panic("Party.round3");
+            } else {
+                p.round3(&r2, &proofs[cur], &unis[cur]) catch @panic("Party.round3");
+            }
+        }
+
+        noinline fn finishCall() void {
+            const p = &parties[cur];
+            if (composed) {
+                rid = p.finish(&fin_b, &fin_u, &recv, &new_s[cur], &new_a[cur]) catch @panic("Party.finish");
+            } else {
+                rid = p.finish(&fin_b, &fin_u, &new_s[cur]) catch @panic("Party.finish");
+            }
+        }
+
+        fn capture(i: usize) void {
+            const s = shareOf(&parties[i]);
+            for (s.y, 0..) |yj, j| y[i][j] = yj;
+            for (s.coefs, 0..) |c, k| coefs[i][k] = c;
+            for (s.tau, 0..) |c, k| tau[i][k] = c;
+        }
+
+        /// Needs the round-3 state of party `i` (y_to_me, rid) and its y.
+        fn derive(i: usize) void {
+            const s = shareOf(&parties[i]);
+            for (0..n) |j| {
+                if (j == i) continue;
+                const yj = protocol.point(&s.y_to_me[j]) catch unreachable;
+                dh[i][j] = common.toSec1(common.mulSecret(yj, &s.y[j]));
+                rho_out[i][j] = sr.mask(s.sid, &s.rid, @intCast(i), @intCast(j), &dh[i][j]);
+                rho_in[i][j] = sr.mask(s.sid, &s.rid, @intCast(j), @intCast(i), &dh[i][j]);
+                const c = Fq.fromBytes(unis[i][j].c, .big) catch unreachable;
+                z_out[i][j] = c.sub(Fq.fromBytes(rho_out[i][j], .big) catch unreachable).toBytes(.big);
+            }
+        }
+
+        fn fillAll(nd: *Needles) void {
+            for (&x_old) |*s| nd.addSecret("old x_i", s);
+            for (&y) |*row| for (row) |*s| nd.addSecret("y_ij", s);
+            for (&coefs) |*row| for (row[1..]) |*s| nd.addSecret("s_ik", s);
+            for (&tau) |*row| for (row) |*s| nd.addSecret("tau_ik", s);
+            for (&dh) |*row| for (row) |*s| nd.addRaw("DH point", s);
+            for (&rho_out) |*row| for (row) |*s| nd.addSecret("rho out", s);
+            for (&rho_in) |*row| for (row) |*s| nd.addSecret("rho in", s);
+            for (&z_out) |*row| for (row) |*s| nd.addSecret("z_ij", s);
+            if (composed) {
+                for (&fresh) |*pr| {
+                    addInt(nd, "fresh p", &pr.p);
+                    addInt(nd, "fresh q", &pr.q);
+                    addInt(nd, "fresh hat_p", &pr.hat_p);
+                    addInt(nd, "fresh hat_q", &pr.hat_q);
+                }
+                for (&old_aux) |*a| {
+                    addInt(nd, "old p", &a.p);
+                    addInt(nd, "old q", &a.q);
+                }
+            }
+        }
+
+        fn fillInit(nd: *Needles) void {
+            fillAll(nd);
+        }
+
+        fn fillRound3(nd: *Needles) void {
+            derive(cur);
+            fillAll(nd);
+        }
+
+        fn fillFinish(nd: *Needles) void {
+            fillAll(nd);
+            for (new_s[0 .. cur + 1]) |*s| nd.addSecret("new x'_i", &s.x);
+        }
+
+        fn prepareFinish(i: usize) void {
+            for (0..n) |j| {
+                fin_b[j] = .{ .sch_proofs = &proofs[j] };
+                fin_u[j] = unis[j][i];
+                recv[j] = &aux3[j * n + i];
+            }
+        }
+
+        fn run(label_prefix: []const u8) !void {
+            const allocator = std.testing.allocator;
+            recorder = .{ .csprng = .init(@splat(0x3d)) };
+            defer {
+                recorder.log.deinit(std.heap.page_allocator);
+                recorder.draws.deinit(std.heap.page_allocator);
+            }
+            var d = try Shapes.committed(allocator);
+            defer d.deinit();
+            for (&old_primes, 0..) |*p, k| p.* = pt.primes(d.root(), k);
+            for (&fresh, 0..) |*p, k| p.* = pt.primes(d.root(), n + k);
+            defer for (&fresh) |*p| p.wipe();
+            {
+                var prng = std.Random.DefaultPrng.init(0x7e_f0_5a);
+                const dealer: spof.TrustedDealer = .{ .n = n, .t = t, .hd_wallet = true };
+                try dealer.generateKeyShares(allocator, &old_primes, prng.random(), &old, &old_aux);
+            }
+            for (&old_primes) |*p| p.wipe();
+            defer for (&old, &old_aux) |*s, *a| {
+                s.deinit();
+                a.deinit();
+            };
+            for (&old, 0..) |*s, i| x_old[i] = s.x;
+            aux3 = try allocator.alloc(aux_info.Round3, n * n);
+            defer allocator.free(aux3);
+            for (&aux_ptrs, 0..) |*row, i| for (row, 0..) |*o, k| {
+                o.* = &aux3[i * n + k];
+            };
+
+            var total: usize = 0;
+            var label_buf: [64]u8 = undefined;
+            var built: usize = 0;
+            defer for (parties[0..built]) |*p| p.deinit();
+            for (0..n) |i| {
+                cur = i;
+                total += probePlain(try std.mem.print(&label_buf, "{s} init {d}", .{ label_prefix, i }), initCall, fillInit);
+                built += 1;
+                capture(i);
+                r1[i] = parties[i].round1();
+            }
+
+            // Controls (after init: the needles are the shares and the samples).
+            {
+                var nd = Needles.init();
+                defer nd.deinit();
+                fillAll(&nd);
+                region_lo = stackHere() - PAD - WINDOW;
+                measure(callInnocent);
+                try std.testing.expectEqual(@as(usize, 0), analyse("NEG control", &nd).copies);
+                leak_src = y[0][1];
+                measure(callLeaky);
+                quiet = true;
+                defer quiet = false;
+                try std.testing.expect(analyse("POS control", &nd).copies >= 1);
+            }
+
+            // echo / round2: public data only, not measured
+            for (&parties, &ec) |*p, *e| e.* = try p.echo(&r1);
+            for (&parties, &r2) |*p, *m| m.* = try p.round2(&ec);
+
+            for (0..n) |i| {
+                cur = i;
+                total += probePlain(try std.mem.print(&label_buf, "{s} round3 {d}", .{ label_prefix, i }), round3Call, fillRound3);
+            }
+            for (0..n) |i| derive(i);
+            var finished: usize = 0;
+            defer for (new_s[0..finished], new_a[0..finished]) |*s, *a| {
+                s.deinit();
+                if (composed) a.deinit();
+            };
+            for (0..n) |i| {
+                cur = i;
+                prepareFinish(i);
+                total += probePlain(try std.mem.print(&label_buf, "{s} finish {d}", .{ label_prefix, i }), finishCall, fillFinish);
+                finished += 1;
+            }
+            // the run really refreshed: the new shares differ from the old and validate
+            for (&new_s, &old) |*s, *o| {
+                try s.validate();
+                try std.testing.expect(!std.mem.eql(u8, &s.x, &o.x));
+            }
+            if (verbose or total != 0) std.debug.print("TOTAL residue copies ({s}): {d}\n", .{ label_prefix, total });
+            try std.testing.expectEqual(@as(usize, 0), total);
+        }
+    };
+}
+
+test "STACKPROBE: no secret on the dead stack after any refresh.shares party call" {
+    if (builtin.mode == .debug or builtin.mode == .safe) return error.SkipZigTest;
+    try Run(false).run("refresh.shares");
+}
+
+test "STACKPROBE: no secret on the dead stack after any composed refresh.Party call" {
+    if (builtin.mode == .debug or builtin.mode == .safe) return error.SkipZigTest;
+    try Run(true).run("refresh");
+}
+
+// ── composed reshare.Party: all five secret-handling entry points ──────────────────────────
+//
+// Three processes (old (2, 3) -> new (2, 3), dealers 0 and 1): P0 and P1 are both old
+// dealers and new parties, P2 is new only. `init`, `round1` (deals / commits), `round3`
+// (aux proofs), `finish` (receiver + aux) and `takeKeyShare` of every process are measured.
+// `echo`, `round2` and `confirm` hold only public data and are not measured.
+
+const ers = @import("reshare.zig");
+
+const Rsh = struct {
+    const old_n = 3;
+    const new_n = 3;
+    const dealer_ids = [_]u16{ 0, 1 };
+    const sid = "zig-libs stackprobe: reshare";
+    const Proc = struct { old: ?u16, new: u16 };
+    const procs = [_]Proc{ .{ .old = 0, .new = 0 }, .{ .old = 1, .new = 1 }, .{ .old = null, .new = 2 } };
+
+    var old: [old_n]CoreKeyShare = undefined;
+    var fresh: [new_n]Primes = undefined;
+    var params: ers.Params = undefined;
+    var parties: [procs.len]ers.Party = undefined;
+    var shares: [old_n][new_n]feldman.DealtShare = undefined;
+    var dealings: [old_n]feldman.Dealing = @splat(.{ .commitments = &.{} });
+    var round1_msg: ers.Round1 = undefined;
+    var aux_r1: [new_n]aux_info.Round1 = undefined;
+    var ec: [new_n]aux_info.Echo = undefined;
+    var r2: [new_n]*const aux_info.Round2 = undefined;
+    var aux3: []aux_info.Round3 = &.{};
+    var aux_ptrs: [new_n][new_n]*aux_info.Round3 = undefined;
+    var recv: [new_n]*const aux_info.Round3 = undefined;
+    var mine: [old_n]feldman.DealtShare = undefined;
+    var conf: [new_n]?ers.Confirmation = @splat(null);
+    var take_s: [new_n]CoreKeyShare = undefined;
+    var take_a: [new_n]AuxInfo = undefined;
+    var cur: usize = 0;
+    var x_old: [old_n][32]u8 = @splat(@splat(0));
+    var coefs: [dealer_ids.len][2][32]u8 = @splat(@splat(@splat(0)));
+    var new_x: [new_n][32]u8 = @splat(@splat(0));
+
+    noinline fn initCall() void {
+        const pr = procs[cur];
+        const seat: ers.NewSeat = .{ .index = pr.new, .primes = &fresh[cur] };
+        ers.Party.init(std.testing.allocator, &params, sid, if (pr.old) |i| &old[i] else null, seat, recorder.random(), &parties[cur]) catch @panic("reshare.Party.init");
+    }
+
+    noinline fn round1Call() void {
+        const out: []feldman.DealtShare = if (procs[cur].old) |i| &shares[i] else &.{};
+        round1_msg = parties[cur].round1(out) catch @panic("reshare.Party.round1");
+    }
+
+    noinline fn round3Call() void {
+        parties[cur].round3(&r2, recorder.random(), &aux_ptrs[cur]) catch @panic("reshare.Party.round3");
+    }
+
+    noinline fn finishCall() void {
+        const c = parties[cur].finish(&dealings, &mine, &recv) catch @panic("reshare.Party.finish");
+        conf[cur] = c.?;
+    }
+
+    noinline fn takeCall() void {
+        parties[cur].takeKeyShare(&take_s[cur], &take_a[cur]) catch @panic("reshare.Party.takeKeyShare");
+    }
+
+    fn fillAll(nd: *Needles) void {
+        for (&x_old) |*s| nd.addSecret("old x_i", s);
+        for (&coefs) |*cs| for (cs) |*c| nd.addSecret("dealer coefficient", c);
+        for (&shares) |*row| for (row) |*s| nd.addSecret("dealt share", &s.s);
+        for (&new_x) |*s| nd.addSecret("new x'_j", s);
+        for (&fresh) |*pr| {
+            addInt(nd, "fresh p", &pr.p);
+            addInt(nd, "fresh q", &pr.q);
+            addInt(nd, "fresh hat_p", &pr.hat_p);
+            addInt(nd, "fresh hat_q", &pr.hat_q);
+        }
+    }
+
+    fn fillNoop(nd: *Needles) void {
+        fillAll(nd);
+    }
+};
+
+test "STACKPROBE: no secret on the dead stack after any composed reshare.Party call" {
+    if (builtin.mode == .debug or builtin.mode == .safe) return error.SkipZigTest;
+    const R = Rsh;
+    const allocator = std.testing.allocator;
+    recorder = .{ .csprng = .init(@splat(0x3d)) };
+    defer {
+        recorder.log.deinit(std.heap.page_allocator);
+        recorder.draws.deinit(std.heap.page_allocator);
+    }
+    var d = try Shapes.committed(allocator);
+    defer d.deinit();
+    for (&R.fresh, 0..) |*p, k| p.* = pt.primes(d.root(), k);
+    defer for (&R.fresh) |*p| p.wipe();
+    {
+        var prng = std.Random.DefaultPrng.init(0x7e_5a_01);
+        const dealer: spof.TrustedDealer = .{ .n = R.old_n, .t = 2, .hd_wallet = true };
+        try dealer.generateCoreShares(allocator, prng.random(), &R.old);
+    }
+    defer for (&R.old) |*s| s.deinit();
+    R.params = .{ .feldman = .{
+        .old_t = 2,
+        .old_public_shares = R.old[0].public_shares,
+        .shared_public_key = R.old[0].shared_public_key,
+        .chain_code = R.old[0].chain_code,
+        .dealers = &R.dealer_ids,
+        .new_t = 2,
+        .new_n = R.new_n,
+    } };
+    @memset(std.mem.asBytes(&R.shares), 0);
+    for (&R.old, 0..) |*s, i| R.x_old[i] = s.x;
+    R.aux3 = try allocator.alloc(aux_info.Round3, R.new_n * R.new_n);
+    defer allocator.free(R.aux3);
+    for (&R.aux_ptrs, 0..) |*row, i| for (row, 0..) |*o, k| {
+        o.* = &R.aux3[i * R.new_n + k];
+    };
+
+    var total: usize = 0;
+    var label_buf: [64]u8 = undefined;
+    var built: usize = 0;
+    defer for (R.parties[0..built]) |*p| p.deinit();
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&R.mine));
+    for (0..R.procs.len) |i| {
+        R.cur = i;
+        total += probePlain(try std.mem.print(&label_buf, "reshare init {d}", .{i}), R.initCall, R.fillNoop);
+        built += 1;
+        if (R.parties[i].dealer) |*dl| for (dl.coefs, &R.coefs[R.procs[i].old.?]) |*c, *o| {
+            o.* = c.*;
+        };
+    }
+    for (0..R.procs.len) |i| {
+        R.cur = i;
+        total += probePlain(try std.mem.print(&label_buf, "reshare round1 {d}", .{i}), R.round1Call, R.fillNoop);
+        if (R.procs[i].old) |o| R.dealings[o] = R.round1_msg.dealing.?;
+        R.aux_r1[R.procs[i].new] = R.round1_msg.aux.?;
+    }
+    // echo / round2: public data only, not measured
+    for (&R.parties, &R.ec) |*p, *e| e.* = try p.echo(&R.aux_r1);
+    for (&R.parties, &R.r2) |*p, *m| m.* = try p.round2(&R.ec);
+    for (0..R.procs.len) |i| {
+        R.cur = i;
+        total += probePlain(try std.mem.print(&label_buf, "reshare round3 {d}", .{i}), R.round3Call, R.fillNoop);
+    }
+    for (0..R.procs.len) |i| {
+        R.cur = i;
+        const j = R.procs[i].new;
+        for (0..R.old_n) |o| R.mine[o] = R.shares[o][j];
+        for (0..R.new_n) |k| R.recv[k] = &R.aux3[k * R.new_n + j];
+        total += probePlain(try std.mem.print(&label_buf, "reshare finish {d}", .{i}), R.finishCall, R.fillNoop);
+        R.new_x[j] = R.parties[i].new_share.?.x;
+    }
+    for (&R.parties) |*p| try p.confirm(&R.conf);
+    var taken: usize = 0;
+    defer for (R.take_s[0..taken], R.take_a[0..taken]) |*s, *a| {
+        s.deinit();
+        a.deinit();
+    };
+    for (0..R.procs.len) |i| {
+        R.cur = i;
+        total += probePlain(try std.mem.print(&label_buf, "reshare takeKeyShare {d}", .{i}), R.takeCall, R.fillNoop);
+        taken += 1;
+    }
+    for (&R.take_s, &R.take_a, 0..) |*s, *a, j| {
+        try s.validate();
+        try a.validate();
+        try std.testing.expectEqualSlices(u8, &R.new_x[j], &s.x);
+    }
+    if (verbose or total != 0) std.debug.print("TOTAL residue copies (reshare.Party): {d}\n", .{total});
+    try std.testing.expectEqual(@as(usize, 0), total);
 }
 
 // ── residue rule (`testkit.stackprobe.residueOf`, 2026-11-23) ───────────────
