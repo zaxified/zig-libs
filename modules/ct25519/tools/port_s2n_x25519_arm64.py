@@ -8,13 +8,13 @@ Lenngren / SLOTHY, formally verified in HOL Light) into one Zig inline-asm
 string, changing the instructions in no way. Usage:
 
     python3 -I tools/port_s2n_x25519_arm64.py <dir with curve25519_x25519.S and
-        _internal_s2n_bignum_arm.h at the pinned commit> > src/s2n_x25519_arm64.zig
+        _internal_s2n_bignum_arm.h at the pinned commit, both hash-checked> > src/s2n_x25519_arm64.zig
 
 What the port does, and nothing else:
   1. expands the C preprocessor macros (`cpp -P -undef -D__linux__ -D__ELF__`);
   2. drops what only a stand-alone function needs: the BTI property note
      (`.pushsection` .. `.popsection`), the symbol and section directives, CFI
-     annotations and the final `ret`;
+     annotations and the final `ret` (refused unless it is the only one);
   3. renames the three local labels to numeric ones (1, 2, 3) so the block can
      be emitted more than once in a binary;
   4. wraps the body: save x0..x2 below sp first (inputs the block overwrites;
@@ -31,12 +31,15 @@ import sys
 
 COMMIT = "67f472f3217d5b734e1e7a05d4cbc1477e7eec38"
 SHA256 = "ad7bff4496bf394c3612757d22dc839cde861265a702c9c246fc8ea870b55cba"
+# The header defines the prologue/epilogue macros (CFI_DEC_SP, CFI_STACKSAVE2,
+# __LF, the BTI note): the frame the wrapper contract relies on. Pinned too.
+SHA256_H = "12af7a50912e69337e4ab2debce0a09a9b335d197ab36ea234c97ae09d1d5036"
 LABELS = {
     "Lcurve25519_x25519_scalarloop": "1",
     "Lcurve25519_x25519_invloop": "2",
     "Lcurve25519_x25519_invmidloop": "3",
 }
-DROP = re.compile(r"^(\.globl|\.type|\.text|\.balign|\.cfi_|\.size|\.section|ret$|curve25519_x25519:$)")
+DROP = re.compile(r"^(\.globl|\.type|\.text|\.balign|\.cfi_|\.size|\.section|curve25519_x25519:$)")
 
 
 def main() -> None:
@@ -46,6 +49,11 @@ def main() -> None:
         digest = hashlib.sha256(f.read()).hexdigest()
     if digest != SHA256:
         sys.exit(f"{path}: sha256 {digest}, expected {SHA256} (commit {COMMIT})")
+    hpath = os.path.join(src_dir, "_internal_s2n_bignum_arm.h")
+    with open(hpath, "rb") as f:
+        hdigest = hashlib.sha256(f.read()).hexdigest()
+    if hdigest != SHA256_H:
+        sys.exit(f"{hpath}: sha256 {hdigest}, expected {SHA256_H} (commit {COMMIT})")
     pre = subprocess.run(
         ["cpp", "-P", "-undef", "-D__linux__", "-D__ELF__", "-x", "assembler-with-cpp", path],
         check=True, capture_output=True, text=True,
@@ -66,6 +74,12 @@ def main() -> None:
                 continue
             if not DROP.match(s):
                 stmts.append(s)
+
+    # Exactly one `ret`, the function's last statement (CFI_RET): an early
+    # return elsewhere would become a fall-through in an asm block.
+    if stmts.count("ret") != 1 or stmts[-1] != "ret":
+        sys.exit(f"expected exactly one ret, as the last statement; found {stmts.count('ret')}")
+    stmts.pop()
 
     defined_at = {}
     for i, s in enumerate(stmts):

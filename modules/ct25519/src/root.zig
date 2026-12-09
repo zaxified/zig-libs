@@ -3174,7 +3174,7 @@ test "P12 X25519: the s2n block restores rbx, rbp, r12-r15, rdi/rsi/rdx and rsp,
     try testing.expectEqualSlices(u8, &want, &out);
 }
 
-test "P14 X25519: the aarch64 s2n block restores x0-x2, x19-x29, d8-d15 and sp, and leaves the frame above sp alone" {
+test "P14 X25519: the aarch64 s2n block restores x0-x2, x19-x30, d8-d15 and sp, and leaves the frame above sp alone" {
     // The wrapper contract `s2nLadder` relies on on aarch64
     // (`tools/port_s2n_x25519_arm64.py`): LLVM may keep values in callee-saved
     // registers (x19..x29, the low halves of v8..v15), in the three input
@@ -3186,8 +3186,8 @@ test "P14 X25519: the aarch64 s2n block restores x0-x2, x19-x29, d8-d15 and sp, 
     const want = hex32("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
     var out: [32]u8 = undefined;
     // Own 64-byte frame: [sp] canary, [sp+8] x29, [sp+16..40) x0..x2,
-    // [sp+56] canary. x28 = sp, x19..x27 and x29 = canary + 1..10, d8..d15 =
-    // x19..x26.
+    // [sp+40] x30, [sp+56] canary. x28 = sp, x19..x27, x29 and x30 =
+    // canary + 1..11, d8..d15 = x19..x26. x29/x30 are restored by hand.
     const bad = asm volatile (
         \\sub sp, sp, #64
         \\movz x9, #0xc3c3
@@ -3197,6 +3197,7 @@ test "P14 X25519: the aarch64 s2n block restores x0-x2, x19-x29, d8-d15 and sp, 
         \\str x9, [sp]
         \\str x9, [sp, #56]
         \\str x29, [sp, #8]
+        \\str x30, [sp, #40]
         \\stp x0, x1, [sp, #16]
         \\str x2, [sp, #32]
         \\mov x28, sp
@@ -3210,6 +3211,7 @@ test "P14 X25519: the aarch64 s2n block restores x0-x2, x19-x29, d8-d15 and sp, 
         \\add x26, x9, #8
         \\add x27, x9, #9
         \\add x29, x9, #10
+        \\add x30, x9, #11
         \\fmov d8, x19
         \\fmov d9, x20
         \\fmov d10, x21
@@ -3288,6 +3290,9 @@ test "P14 X25519: the aarch64 s2n block restores x0-x2, x19-x29, d8-d15 and sp, 
         \\add x12, x9, #10
         \\eor x11, x29, x12
         \\orr x10, x10, x11
+        \\add x12, x9, #11
+        \\eor x11, x30, x12
+        \\orr x10, x10, x11
         \\ldp x11, x12, [sp, #16]
         \\eor x11, x11, x0
         \\orr x10, x10, x11
@@ -3297,6 +3302,7 @@ test "P14 X25519: the aarch64 s2n block restores x0-x2, x19-x29, d8-d15 and sp, 
         \\eor x11, x11, x2
         \\orr x10, x10, x11
         \\ldr x29, [sp, #8]
+        \\ldr x30, [sp, #40]
         \\add sp, sp, #64
         : [bad] "={x10}" (-> u64),
         : [res] "{x0}" (&out),
@@ -3308,7 +3314,7 @@ test "P14 X25519: the aarch64 s2n block restores x0-x2, x19-x29, d8-d15 and sp, 
 }
 
 /// The P14 contract test's block: the s2n block's clobbers plus the
-/// callee-saved registers it plants canaries in (x29 it restores itself).
+/// callee-saved registers it plants canaries in (x29/x30 it restores itself).
 const arm64_contract_clobbers = blk: {
     @setEvalBranchQuota(20_000);
     var c = arm64_s2n_clobbers;
