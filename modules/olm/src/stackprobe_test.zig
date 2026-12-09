@@ -30,6 +30,8 @@ const session_mod = @import("session.zig");
 const wire = @import("wire.zig");
 const pickle = @import("pickle.zig");
 const dehydrated = @import("dehydrated.zig");
+const legacy = @import("legacy.zig");
+const pickle_env = @import("pickle_env.zig");
 
 const Account = account_mod.Account;
 const Session = session_mod.Session;
@@ -260,7 +262,56 @@ noinline fn callDecodePickle() dehydrated.RehydrateError!void {
 noinline fn callRehydrate() dehydrated.RehydrateError!void {
     return dehydrated.rehydrate(work(), dehyd.ciphertext, &dehyd.nonce, &pickle_key, &acct_out);
 }
+const libolm_pass = "olm probe libolm passphrase, irregular \x07\x91\xc3 bytes";
+var libolm_text: []u8 = undefined;
+var libolm_plain_buf: [512]u8 = undefined;
+var libolm_prk: [32]u8 = undefined;
+var libolm_h: [64]u8 = undefined;
+var libolm_okm: [80]u8 = undefined;
+noinline fn callLibolmAccount() legacy.ImportError!void {
+    return legacy.accountFromLibolm(work(), libolm_text, libolm_pass, &acct_out);
+}
+noinline fn callSealLibolm() std.mem.Allocator.Error![]u8 {
+    return pickle_env.seal(work(), plain_pickle[0..plain_pickle_len], libolm_pass);
+}
 // END ADAPTERS
+
+/// libolm's account layout (version 4) for `acc` (expanded Ed25519 secret: SHA-512 of the seed, clamped).
+fn libolmAccountPlain(acc: *const Account, out: []u8) []u8 {
+    var o: usize = 0;
+    const put = struct {
+        fn f(buf: []u8, at: *usize, bytes: []const u8) void {
+            @memcpy(buf[at.*..][0..bytes.len], bytes);
+            at.* += bytes.len;
+        }
+        fn u32be(buf: []u8, at: *usize, v: u32) void {
+            std.mem.writeInt(u32, buf[at.*..][0..4], v, .big);
+            at.* += 4;
+        }
+    };
+    put.u32be(out, &o, legacy.libolm_account_version);
+    put.f(out, &o, &acc.signing.public_key.bytes);
+    Sha512.hash(&acc.signing.secret_key.seed(), &libolm_h, .{});
+    std.crypto.ecc.Edwards25519.scalar.clamp(libolm_h[0..32]);
+    put.f(out, &o, &libolm_h);
+    put.f(out, &o, &acc.identity.public_key);
+    put.f(out, &o, &acc.identity.secret_key);
+    put.u32be(out, &o, @intCast(acc.one_time_keys.items.len));
+    for (acc.one_time_keys.items) |k| {
+        put.u32be(out, &o, @intCast(k.id));
+        put.f(out, &o, &[_]u8{@intFromBool(k.published)});
+        put.f(out, &o, &k.public);
+        put.f(out, &o, &k.secret);
+    }
+    put.f(out, &o, &[_]u8{1});
+    const f = acc.fallback.?;
+    put.u32be(out, &o, @intCast(f.id));
+    put.f(out, &o, &[_]u8{@intFromBool(f.published)});
+    put.f(out, &o, &f.public);
+    put.f(out, &o, &f.secret);
+    put.u32be(out, &o, @intCast(acc.next_key_id - 1));
+    return out[0..o];
+}
 
 fn dhOut(sk: *const [32]u8, pk: *const [32]u8) [32]u8 {
     return X25519.scalarmult(sk.*, pk.*) catch unreachable;
@@ -378,5 +429,22 @@ test "STACKPROBE: no key, DH or ratchet residue on the dead stack (olm)" {
         _ = try P.run("dehydrated.encodePickle", callEncodePickle, .{}, &.{ &b.identity.secret_key, &seed_b, &otk0, &fb_sk }, .{});
         _ = try P.run("dehydrated.decodePickle", callDecodePickle, .{}, &.{ &b.identity.secret_key, &seed_b, &otk0, &fb_sk }, .{});
         _ = try P.run("dehydrated.rehydrate", callRehydrate, .{}, &.{ &b.identity.secret_key, &seed_b, &otk0, &fb_sk, &pickle_key }, .{});
+
+        // libolm text import and the envelope's seal: the passphrase, the HKDF output (AES and MAC keys),
+        // the secrets inside.
+        {
+            // Static buffers: a needle held in the test's own frame would be found as residue.
+            const plain = libolmAccountPlain(b, &libolm_plain_buf);
+            @memcpy(plain_pickle[0..plain.len], plain);
+            plain_pickle_len = plain.len;
+            libolm_text = try pickle_env.seal(keep(), plain, libolm_pass);
+            const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
+            libolm_prk = Hkdf.extract(&[_]u8{0}, libolm_pass);
+            Hkdf.expand(&libolm_okm, pickle_env.info, libolm_prk);
+            const ed_a = plain[4 + 32 ..][0..32];
+            const ed_prefix = plain[4 + 32 + 32 ..][0..32];
+            _ = try P.run("legacy.accountFromLibolm", callLibolmAccount, .{}, &.{ libolm_pass, libolm_okm[0..32], libolm_okm[32..64], &b.identity.secret_key, &otk0, ed_a, ed_prefix, &fb_sk }, .{});
+            _ = try P.run("pickle_env.seal", callSealLibolm, .{}, &.{ libolm_pass, libolm_okm[0..32], libolm_okm[32..64], &b.identity.secret_key, &otk0, ed_a }, .{});
+        }
     }
 }

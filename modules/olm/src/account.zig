@@ -76,8 +76,24 @@ pub const PublicIdentity = struct {
 
 pub const AccountError = error{TooManyKeys} || Allocator.Error;
 
+/// An Ed25519 signing key held as its SHA-512 expansion (RFC 8032 §5.1.5):
+/// the clamped scalar `a` and the nonce prefix. libolm stores this form, never
+/// the seed, so an account imported from a libolm pickle can sign (and be
+/// re-encoded, `Account.format_version_expanded`) but has no seed to give out:
+/// it cannot be dehydrated (vodozemac refuses the same).
+pub const ExpandedSigning = struct {
+    a: [key_length]u8,
+    prefix: [key_length]u8,
+};
+
 pub const Account = struct {
     /// The Ed25519 signing key (seed ‖ public).
+    ///
+    /// WARNING: when `expanded` is set (an account imported from a libolm
+    /// pickle) the seed half of this pair is ALL ZERO and only `public_key` is
+    /// meaningful. Never sign with `signing.sign(...)` or read
+    /// `signing.secret_key.seed()` directly: use `Account.sign` (which honours
+    /// `expanded`) and `ed25519Key` / `identityKeys` for the public key.
     signing: Ed25519.KeyPair,
     /// The Curve25519 identity key pair.
     identity: X25519.KeyPair,
@@ -87,6 +103,9 @@ pub const Account = struct {
     fallback: ?FallbackKey,
     previous_fallback: ?FallbackKey,
     next_fallback_id: u64,
+    /// Set only for an account imported from a libolm pickle: then `signing`
+    /// carries the (valid) public key and an all-zero seed, and `sign` uses this.
+    expanded: ?ExpandedSigning = null,
 
     /// New random account (`Account::new`): fail-closed draws.
     pub fn init(io: std.Io, out: *Account) void {
@@ -116,6 +135,7 @@ pub const Account = struct {
     pub fn deinit(self: *Account, allocator: Allocator) void {
         std.crypto.secureZero(u8, &self.signing.secret_key.bytes);
         std.crypto.secureZero(u8, &self.identity.secret_key);
+        if (self.expanded) |*e| std.crypto.secureZero(u8, std.mem.asBytes(e));
         std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.one_time_keys.items));
         self.one_time_keys.deinit(allocator);
         if (self.fallback) |*f| std.crypto.secureZero(u8, &f.secret);
@@ -142,8 +162,37 @@ pub const Account = struct {
     }
 
     fn signBody(self: *const Account, message: []const u8, out: *[signature_length]u8) void {
+        if (self.expanded) |*e| return signExpanded(e, &self.signing.public_key.bytes, message, out);
         const sig = self.signing.sign(message, null) catch unreachable; // own key pair: no mismatch, no weak key
         out.* = sig.toBytes();
+    }
+
+    /// RFC 8032 §5.1.6 from the expanded key (`r = H(prefix ‖ M)`, `R = rB`,
+    /// `S = r + H(R ‖ A ‖ M)·a`): the bytes `Ed25519.KeyPair.sign` gives for the seed behind it.
+    fn signExpanded(e: *const ExpandedSigning, public: *const [key_length]u8, message: []const u8, out: *[signature_length]u8) void {
+        const Sha512 = std.crypto.hash.sha2.Sha512;
+        const sc = std.crypto.ecc.Edwards25519.scalar;
+        var h = Sha512.init(.{});
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&h));
+        h.update(&e.prefix);
+        h.update(message);
+        var r64: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &r64);
+        h.final(&r64);
+        var r = sc.reduce64(r64);
+        defer std.crypto.secureZero(u8, &r);
+        const big_r = ct25519.mulBaseEncode(r);
+        var kh = Sha512.init(.{});
+        kh.update(&big_r);
+        kh.update(public);
+        kh.update(message);
+        var k64: [64]u8 = undefined;
+        kh.final(&k64);
+        const k = sc.reduce64(k64);
+        var s_bytes = sc.mulAdd(k, e.a, r);
+        defer std.crypto.secureZero(u8, &s_bytes);
+        out[0..32].* = big_r;
+        out[32..64].* = s_bytes;
     }
 
     /// Verify an Ed25519 signature made by `Account.sign` (or by vodozemac), with
@@ -296,15 +345,19 @@ pub const Account = struct {
     // ── persistence ───────────────────────────────────────────────────────
 
     pub const format_version: u8 = 1;
+    /// Same layout with a 64-byte signing field (`a ‖ prefix`) in place of the
+    /// 32-byte seed: what an account with an expanded key (libolm import) encodes as.
+    pub const format_version_expanded: u8 = 2;
     pub const DecodeError = error{InvalidAccount} || Allocator.Error;
     pub const EncodeError = error{NoSpaceLeft};
 
     const otk_entry: usize = 8 + key_length + 1;
     const fixed: usize = 1 + 32 + 32 + 8 + 4 + 8 + 1;
+    const fixed_expanded: usize = fixed + 32;
 
     /// Exact length of `toBytes`' output.
     pub fn encodedLength(self: *const Account) usize {
-        return fixed + self.one_time_keys.items.len * otk_entry +
+        return (if (self.expanded != null) fixed_expanded else fixed) + self.one_time_keys.items.len * otk_entry +
             (if (self.fallback != null) otk_entry else 0) + (if (self.previous_fallback != null) otk_entry else 0);
     }
 
@@ -314,6 +367,7 @@ pub const Account = struct {
         out[8 + key_length] = @intFromBool(published);
     }
 
+    /// (An account with an expanded signing key writes `format_version_expanded` and `a(32) ‖ prefix(32)` for the seed.)
     /// `version(1) ‖ ed25519_seed(32) ‖ curve_secret(32) ‖ next_key_id(8) ‖
     /// count(4) ‖ count × (id(8) ‖ secret(32) ‖ published(1)) ‖ next_fallback_id(8) ‖
     /// flags(1: 1 current, 2 previous) ‖ the fallback entries (same layout)`,
@@ -327,12 +381,20 @@ pub const Account = struct {
         const total = self.encodedLength();
         if (out.len < total) return error.NoSpaceLeft;
         var p: usize = 0;
-        out[0] = format_version;
-        out[1..33].* = self.signing.secret_key.seed();
-        out[33..65].* = self.identity.secret_key;
-        std.mem.writeInt(u64, out[65..73], self.next_key_id, .little);
-        std.mem.writeInt(u32, out[73..77], @intCast(self.one_time_keys.items.len), .little);
-        p = 77;
+        var o: usize = 33; // end of the signing field
+        if (self.expanded) |*e| {
+            out[0] = format_version_expanded;
+            out[1..33].* = e.a;
+            out[33..65].* = e.prefix;
+            o = 65;
+        } else {
+            out[0] = format_version;
+            out[1..33].* = self.signing.secret_key.seed();
+        }
+        out[o..][0..32].* = self.identity.secret_key;
+        std.mem.writeInt(u64, out[o + 32 ..][0..8], self.next_key_id, .little);
+        std.mem.writeInt(u32, out[o + 40 ..][0..4], @intCast(self.one_time_keys.items.len), .little);
+        p = o + 44;
         for (self.one_time_keys.items) |*k| {
             putEntry(out[p..], k.id, &k.secret, k.published);
             p += otk_entry;
@@ -361,11 +423,15 @@ pub const Account = struct {
     }
 
     fn fromBytesBody(allocator: Allocator, bytes: []const u8, out: *Account) DecodeError!void {
-        if (bytes.len < fixed or bytes[0] != format_version) return error.InvalidAccount;
-        const count = std.mem.readInt(u32, bytes[73..77], .little);
+        if (bytes.len < 1 or (bytes[0] != format_version and bytes[0] != format_version_expanded)) return error.InvalidAccount;
+        const is_expanded = bytes[0] == format_version_expanded;
+        const o: usize = if (is_expanded) 65 else 33; // end of the signing field
+        if (bytes.len < (if (is_expanded) fixed_expanded else fixed)) return error.InvalidAccount;
+        const count = std.mem.readInt(u32, bytes[o + 40 ..][0..4], .little);
         if (count > max_stored_one_time_keys) return error.InvalidAccount;
-        const next_id = std.mem.readInt(u64, bytes[65..73], .little);
-        const after = 77 + @as(usize, count) * otk_entry;
+        const next_id = std.mem.readInt(u64, bytes[o + 32 ..][0..8], .little);
+        const first = o + 44;
+        const after = first + @as(usize, count) * otk_entry;
         if (bytes.len < after + 9) return error.InvalidAccount;
         const flags = bytes[after + 8];
         if (flags & 0xfc != 0) return error.InvalidAccount;
@@ -373,8 +439,8 @@ pub const Account = struct {
         if (bytes.len != after + 9 + nfb * otk_entry) return error.InvalidAccount;
 
         var acc: Account = .{
-            .signing = Ed25519.KeyPair.generateDeterministic(bytes[1..33].*) catch return error.InvalidAccount,
-            .identity = X25519.KeyPair.generateDeterministic(bytes[33..65].*),
+            .signing = undefined,
+            .identity = X25519.KeyPair.generateDeterministic(bytes[o..][0..32].*),
             .one_time_keys = .empty,
             .next_key_id = next_id,
             .fallback = null,
@@ -382,15 +448,21 @@ pub const Account = struct {
             .next_fallback_id = std.mem.readInt(u64, bytes[after..][0..8], .little),
         };
         errdefer acc.deinit(allocator);
+        if (is_expanded) {
+            acc.expanded = .{ .a = bytes[1..33].*, .prefix = bytes[33..65].* };
+            acc.signing = expandedKeyPair(&acc.expanded.?) catch return error.InvalidAccount;
+        } else {
+            acc.signing = Ed25519.KeyPair.generateDeterministic(bytes[1..33].*) catch return error.InvalidAccount;
+        }
         try acc.one_time_keys.ensureTotalCapacity(allocator, count);
-        var p: usize = 77;
+        var p: usize = first;
         var prev: ?u64 = null;
         for (0..count) |_| {
             const e = try readEntry(bytes[p..][0..otk_entry]);
             if (prev) |q| if (e.id <= q) return error.InvalidAccount;
             if (e.id >= next_id) return error.InvalidAccount;
             prev = e.id;
-            for (acc.one_time_keys.items) |o| if (std.mem.eql(u8, &o.public, &e.public)) return error.InvalidAccount;
+            for (acc.one_time_keys.items) |prior| if (std.mem.eql(u8, &prior.public, &e.public)) return error.InvalidAccount;
             acc.one_time_keys.appendAssumeCapacity(.{ .id = e.id, .secret = e.secret, .public = e.public, .published = e.published });
             p += otk_entry;
         }
@@ -439,6 +511,16 @@ pub const Account = struct {
         }
         try pickle.open(bytes, key, .account, plain);
         return fromBytes(allocator, plain, out);
+    }
+
+    /// The `signing` field of an account with an expanded key: the public key
+    /// `[a]B` and an all-zero seed (never used: `expanded` signs).
+    pub fn expandedKeyPair(e: *const ExpandedSigning) error{InvalidKey}!Ed25519.KeyPair {
+        const pk = ct25519.mulBaseEncode(e.a);
+        const public = Ed25519.PublicKey.fromBytes(pk) catch return error.InvalidKey;
+        var sk: [64]u8 = @splat(0);
+        sk[32..64].* = pk;
+        return .{ .public_key = public, .secret_key = Ed25519.SecretKey.fromBytes(sk) catch return error.InvalidKey };
     }
 
     fn readEntry(b: *const [otk_entry]u8) error{InvalidAccount}!OneTimeKey {

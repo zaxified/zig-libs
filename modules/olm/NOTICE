@@ -31,7 +31,26 @@ WHAT WAS TAKEN
     program on our input, per the root NOTICE §0. vodozemac itself is neither
     vendored nor committed (`vendor/` and `target/` are ignored).
 
-libolm (the archived C implementation, Apache License 2.0) was consulted only
+PICKLE IMPORT (2026-12-09, `src/legacy.zig`, `src/pickle_env.zig`): the byte layouts
+of libolm's legacy pickle (account version 4, session version 1), of vodozemac's
+JSON pickles and of the shared encrypted envelope (HKDF info "Pickle", AES-256-CBC,
+8-byte HMAC-SHA-256) were READ from vodozemac 0.12.0 (`src/olm/account/mod.rs`
+`mod libolm`, `src/olm/session/mod.rs` `mod libolm_compat`, `src/utilities/*`,
+`src/cipher/*`, the serde derives of the pickle structs) and from the matrix-pickle
+0.2.3 decoder rules; Apache-2.0, "Copyright 2021 Damir Jelić". The decoders are
+written in Zig from those layouts and field mappings (next-id +1, newest-first libolm
+chains, skipped-key attachment); the mapping comments name the Rust file they follow.
+No Rust code was copied.
+
+  - `src/testdata/libolm/fixtures.json` is the OUTPUT of the distro's libolm 3.2.16
+    (`libolm3` 3.2.16+dfsg-5, Apache-2.0, Copyright Matrix.org Foundation C.I.C.),
+    driven as a black box by `tools/libolm/gen_fixtures.py` on throwaway random keys
+    and the passphrase `DEFAULT_PICKLE_KEY`: captured observable behaviour, not a
+    copy of libolm source. libolm itself is not shipped, vendored or built here.
+  - `src/testdata/vodozemac/pickles/*` is the output of `tools/vodozemac` stages
+    `e0`/`e1` (vodozemac 0.12.0) on throwaway keys.
+
+libolm (the archived C implementation, Apache License 2.0) was otherwise consulted only
 through vodozemac's comments and the Olm specification.
 
 

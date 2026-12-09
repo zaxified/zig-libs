@@ -72,7 +72,10 @@ pub const nonce_length = Aead.nonce_length;
 /// Length of the base64 nonce string (12 bytes, unpadded).
 pub const nonce_base64_length = 16;
 
-pub const DehydrateError = Allocator.Error;
+pub const DehydrateError = error{
+    /// The account's signing key is an expanded key (imported from a libolm pickle): there is no seed to write.
+    ExpandedSigningKey,
+} || Allocator.Error;
 
 pub const RehydrateError = error{
     /// Not canonical standard base64 (unpadded, or with canonical padding).
@@ -116,6 +119,7 @@ pub fn dehydrate(allocator: Allocator, io: std.Io, account: *const Account, key:
 }
 
 fn dehydrateBody(allocator: Allocator, io: std.Io, account: *const Account, key: *const [key_length]u8) DehydrateError!Dehydrated {
+    if (account.expanded != null) return error.ExpandedSigningKey;
     const n = pickleLength(account);
     const buf = try allocator.alloc(u8, n + Aead.tag_length);
     defer {
