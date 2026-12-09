@@ -94,6 +94,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const burn = @import("burn.zig");
 const s2n_x25519 = @import("s2n_x25519.zig");
+const s2n_x25519_arm64 = @import("s2n_x25519_arm64.zig");
 const entropy = @import("entropy");
 
 /// Re-exported so callers can name the types without a second std path.
@@ -105,7 +106,7 @@ const Fe = Edwards25519.Fe;
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "Constant-time-on-secrets scalar multiplication for Edwards25519/Ristretto255 (ladder `mul`/`mulRistretto`, fixed-base comb `mulBase`/`mulRistrettoBase`, Straus `mulMulti`/`mulMultiRistretto`) — drops std's secret-dependent `rejectIdentity` branch. Caller must validate points. `X25519` (key generation on the comb, 2.4× std; x86-64 shared secret on s2n-bignum's verified MULX/ADX ladder), `verifyEd25519Strict`, `signEd25519` (std's `KeyPair.sign` bytes on the comb), `mulBaseEncode` encoders.",
+    .doc = "Constant-time-on-secrets scalar multiplication for Edwards25519/Ristretto255 (ladder `mul`/`mulRistretto`, fixed-base comb `mulBase`/`mulRistrettoBase`, Straus `mulMulti`/`mulMultiRistretto`) — drops std's secret-dependent `rejectIdentity` branch. Caller must validate points. `X25519` (key generation on the comb, 2.4× std; shared secret on s2n-bignum's verified ladders: x86-64 MULX/ADX, aarch64 scalar+NEON), `verifyEd25519Strict`, `signEd25519` (std's `KeyPair.sign` bytes on the comb), `mulBaseEncode` encoders.",
     // The catalog's Platform cell. Prose, because it carries nuance the
     // `platform` enum below cannot -- "any (packer: linux)", "amd64 asm +
     // portable fallback". Rendered by `gen-catalog` alongside `doc`.
@@ -576,7 +577,7 @@ pub const X25519 = struct {
         switch (b) {
             .stdlib => return Std.scalarmult(secret_key, public_key),
             .mulx => if (comptime fe64.bmi2) return sharedSecret(.mulx, secret_key, public_key) else unreachable,
-            .s2n => if (comptime fe64.adx) return sharedSecret(.s2n, secret_key, public_key) else unreachable,
+            .s2n => if (comptime s2n_x25519_ok) return sharedSecret(.s2n, secret_key, public_key) else unreachable,
         }
     }
 };
@@ -618,19 +619,29 @@ const X25519Backend = enum {
     stdlib,
     /// 4×64-bit field, `mulx` with single `adc` carry chains (BMI2).
     mulx,
-    /// s2n-bignum's formally verified `curve25519_x25519` (BMI2+ADX): lazy
-    /// reduction below 2p, a mux instead of the swap, divstep inversion
-    /// (§ P12, `s2n_x25519.zig`).
+    /// s2n-bignum's formally verified `curve25519_x25519`: on x86-64 the
+    /// BMI2+ADX code (lazy reduction below 2p, a mux instead of the swap,
+    /// divstep inversion; § P12, `s2n_x25519.zig`), on aarch64 the scalar+NEON
+    /// code (§ P14, `s2n_x25519_arm64.zig`).
     s2n,
 };
 
 /// The backend `X25519.scalarmult` uses in this build (tests read it as
 /// `test_hooks.default`): fixed at compile
 /// time from the target's CPU features, and only where the LLVM backend
-/// emits the code (the self-hosted x86 backend is for the edit loop only,
+/// emits the code (the self-hosted backends are for the edit loop only,
 /// `.claude/rules/zig-pitfalls.md`). A baseline `x86_64` target — or any
-/// other architecture — gets std's ladder.
-const x25519_backend: X25519Backend = if (fe64.adx) .s2n else if (fe64.bmi2) .mulx else .stdlib;
+/// architecture other than x86-64 and little-endian aarch64 — gets std's ladder.
+const x25519_backend: X25519Backend = if (s2n_x25519_ok) .s2n else if (fe64.bmi2) .mulx else .stdlib;
+
+/// Whether s2n-bignum's X25519 is compiled in: x86-64 with BMI2+ADX, or
+/// aarch64 (little-endian) with Advanced SIMD, on an LLVM build.
+const s2n_x25519_ok = fe64.adx or arm64_neon;
+
+/// aarch64 inline asm only where LLVM emits it (§ P14); Advanced SIMD is part
+/// of every Linux aarch64 baseline but a bare-metal target may drop it.
+const arm64_neon = builtin.cpu.arch == .aarch64 and builtin.zig_backend == .stage2_llvm and
+    std.Target.aarch64.featureSetHas(builtin.cpu.features, .neon);
 
 /// Test-only: force a backend so one test run holds every compiled path to
 /// std. Empty outside `zig test`, so no production path can read it.
@@ -645,7 +656,7 @@ pub const test_hooks = if (builtin.is_test) struct {
         return switch (b) {
             .stdlib => true,
             .mulx => fe64.bmi2,
-            .s2n => fe64.adx,
+            .s2n => s2n_x25519_ok,
         };
     }
 } else struct {};
@@ -732,9 +743,22 @@ fn ladder(k: *const [32]u8, u: *const [32]u8) [32]u8 {
 /// ≈ 0.6 KiB below rsp (the 128-byte red zone it steps over, 72 B of saved
 /// registers, 416 B of temporaries) unseen by LLVM; the caller's
 /// `x25519_burn` covers them. Contract test: "P12 X25519: the s2n block
-/// restores ...". `asm volatile` is only reached when `fe64.adx`.
+/// restores ...". `asm volatile` is only reached when `s2n_x25519_ok`.
+/// On aarch64 (§ P14): one block that saves x0..x2, then s2n's own
+/// save/restore of x19..x30 and d8..d15, its 384-byte frame below sp (AAPCS64
+/// on Linux has no red zone), covered by `x25519_burn` the same way. Contract
+/// test: "P14 X25519: the aarch64 s2n block restores ...".
 fn s2nLadder(k: *const [32]u8, u: *const [32]u8) [32]u8 {
     var out: [32]u8 = undefined;
+    if (comptime arm64_neon) {
+        asm volatile (s2n_x25519_arm64.x25519
+            :
+            : [res] "{x0}" (&out),
+              [k] "{x1}" (k),
+              [u] "{x2}" (u),
+            : arm64_s2n_clobbers);
+        return out;
+    }
     asm volatile (s2n_x25519.x25519
         :
         : [res] "{rdi}" (&out),
@@ -743,6 +767,21 @@ fn s2nLadder(k: *const [32]u8, u: *const [32]u8) [32]u8 {
         : .{ .rax = true, .rcx = true, .r8 = true, .r9 = true, .r10 = true, .r11 = true, .cc = true, .memory = true });
     return out;
 }
+
+/// What the aarch64 s2n block does not restore: x3..x17, every vector
+/// register (it saves only the low halves of v8..v15, as AAPCS64 asks of a
+/// function; an asm block must declare the upper halves too), the flags and
+/// memory.
+const arm64_s2n_clobbers = blk: {
+    @setEvalBranchQuota(20_000);
+    var c: std.builtin.assembly.Clobbers = .{ .memory = true };
+    if (builtin.cpu.arch == .aarch64) {
+        c.nzcv = true;
+        for (3..18) |i| @field(c, std.fmt.comptimePrint("x{d}", .{i})) = true;
+        for (0..32) |i| @field(c, std.fmt.comptimePrint("v{d}", .{i})) = true;
+    }
+    break :blk c;
+};
 
 /// GF(2^255 − 19) on four 64-bit limbs; see the section comment above.
 const fe64 = struct {
@@ -3063,7 +3102,7 @@ fn x25519BackendCount() usize {
 }
 
 test "P6 X25519: the dispatch follows the target's CPU features" {
-    const want: X25519Backend = if (fe64.adx) .s2n else if (fe64.bmi2) .mulx else .stdlib;
+    const want: X25519Backend = if (s2n_x25519_ok) .s2n else if (fe64.bmi2) .mulx else .stdlib;
     try testing.expectEqual(want, test_hooks.default);
     if (builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm) {
         const f = builtin.cpu.features;
@@ -3134,6 +3173,157 @@ test "P12 X25519: the s2n block restores rbx, rbp, r12-r15, rdi/rsi/rdx and rsp,
     try testing.expectEqual(@as(u64, 0), bad);
     try testing.expectEqualSlices(u8, &want, &out);
 }
+
+test "P14 X25519: the aarch64 s2n block restores x0-x2, x19-x30, d8-d15 and sp, and leaves the frame above sp alone" {
+    // The wrapper contract `s2nLadder` relies on on aarch64
+    // (`tools/port_s2n_x25519_arm64.py`): LLVM may keep values in callee-saved
+    // registers (x19..x29, the low halves of v8..v15), in the three input
+    // registers and in its frame across the block. The body runs inside an asm
+    // block that plants canaries first and checks them after, in any mode.
+    if (comptime !arm64_neon) return error.SkipZigTest;
+    const k = hex32("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4");
+    const u = hex32("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c");
+    const want = hex32("c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552");
+    var out: [32]u8 = undefined;
+    // Own 64-byte frame: [sp] canary, [sp+8] x29, [sp+16..40) x0..x2,
+    // [sp+40] x30, [sp+56] canary. x28 = sp, x19..x27, x29 and x30 =
+    // canary + 1..11, d8..d15 = x19..x26. x29/x30 are restored by hand.
+    const bad = asm volatile (
+        \\sub sp, sp, #64
+        \\movz x9, #0xc3c3
+        \\movk x9, #0x5a5a, lsl #16
+        \\movk x9, #0xc3c3, lsl #32
+        \\movk x9, #0x5a5a, lsl #48
+        \\str x9, [sp]
+        \\str x9, [sp, #56]
+        \\str x29, [sp, #8]
+        \\str x30, [sp, #40]
+        \\stp x0, x1, [sp, #16]
+        \\str x2, [sp, #32]
+        \\mov x28, sp
+        \\add x19, x9, #1
+        \\add x20, x9, #2
+        \\add x21, x9, #3
+        \\add x22, x9, #4
+        \\add x23, x9, #5
+        \\add x24, x9, #6
+        \\add x25, x9, #7
+        \\add x26, x9, #8
+        \\add x27, x9, #9
+        \\add x29, x9, #10
+        \\add x30, x9, #11
+        \\fmov d8, x19
+        \\fmov d9, x20
+        \\fmov d10, x21
+        \\fmov d11, x22
+        \\fmov d12, x23
+        \\fmov d13, x24
+        \\fmov d14, x25
+        \\fmov d15, x26
+        \\
+    ++ s2n_x25519_arm64.x25519 ++ "\n" ++
+        \\mov x10, #0
+        \\mov x11, sp
+        \\eor x11, x11, x28
+        \\orr x10, x10, x11
+        \\ldr x9, [sp]
+        \\ldr x11, [sp, #56]
+        \\eor x11, x11, x9
+        \\orr x10, x10, x11
+        \\movz x12, #0xc3c3
+        \\movk x12, #0x5a5a, lsl #16
+        \\movk x12, #0xc3c3, lsl #32
+        \\movk x12, #0x5a5a, lsl #48
+        \\eor x11, x9, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #1
+        \\eor x11, x19, x12
+        \\orr x10, x10, x11
+        \\fmov x11, d8
+        \\eor x11, x11, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #2
+        \\eor x11, x20, x12
+        \\orr x10, x10, x11
+        \\fmov x11, d9
+        \\eor x11, x11, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #3
+        \\eor x11, x21, x12
+        \\orr x10, x10, x11
+        \\fmov x11, d10
+        \\eor x11, x11, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #4
+        \\eor x11, x22, x12
+        \\orr x10, x10, x11
+        \\fmov x11, d11
+        \\eor x11, x11, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #5
+        \\eor x11, x23, x12
+        \\orr x10, x10, x11
+        \\fmov x11, d12
+        \\eor x11, x11, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #6
+        \\eor x11, x24, x12
+        \\orr x10, x10, x11
+        \\fmov x11, d13
+        \\eor x11, x11, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #7
+        \\eor x11, x25, x12
+        \\orr x10, x10, x11
+        \\fmov x11, d14
+        \\eor x11, x11, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #8
+        \\eor x11, x26, x12
+        \\orr x10, x10, x11
+        \\fmov x11, d15
+        \\eor x11, x11, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #9
+        \\eor x11, x27, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #10
+        \\eor x11, x29, x12
+        \\orr x10, x10, x11
+        \\add x12, x9, #11
+        \\eor x11, x30, x12
+        \\orr x10, x10, x11
+        \\ldp x11, x12, [sp, #16]
+        \\eor x11, x11, x0
+        \\orr x10, x10, x11
+        \\eor x12, x12, x1
+        \\orr x10, x10, x12
+        \\ldr x11, [sp, #32]
+        \\eor x11, x11, x2
+        \\orr x10, x10, x11
+        \\ldr x29, [sp, #8]
+        \\ldr x30, [sp, #40]
+        \\add sp, sp, #64
+        : [bad] "={x10}" (-> u64),
+        : [res] "{x0}" (&out),
+          [k] "{x1}" (&k),
+          [u] "{x2}" (&u),
+        : arm64_contract_clobbers);
+    try testing.expectEqual(@as(u64, 0), bad);
+    try testing.expectEqualSlices(u8, &want, &out);
+}
+
+/// The P14 contract test's block: the s2n block's clobbers plus the
+/// callee-saved registers it plants canaries in (x29/x30 it restores itself).
+const arm64_contract_clobbers = blk: {
+    @setEvalBranchQuota(20_000);
+    var c = arm64_s2n_clobbers;
+    if (builtin.cpu.arch == .aarch64) {
+        for (19..29) |i| @field(c, std.fmt.comptimePrint("x{d}", .{i})) = true;
+        c.x10 = false; // the output register
+    }
+    break :blk c;
+};
 
 test "P6 X25519: RFC 7748 §5.2 vectors and the 1 / 1,000 iteration chains, every backend" {
     defer test_hooks.forced = null;
