@@ -769,11 +769,7 @@ Consumer build options (CONVENTIONS §4.2), for a server that never terminates T
   `Upload` dropped before `finish`; `open_stream` failing or declining on a freshly dialed connection (a failing
   allocator in the h2 glue, or a server advertising zero streams) — neither was attempted on 2026-12-09 (no run
   budget). The wipe of `tls_listener.Session.joiner` in `destroy` is closed 2026-12-09 (`src/wipespy_test.zig`,
-  `testkit.WipeSpy`, ReleaseFast only; deleting the wipe fails it). The `seed` wipe in `create` is NOT: a ReleaseFast
-  `testkit.stackprobe` of `Session.create` with the seed as needle finds it (2 needle runs at 1119..1135 B) WITH the
-  wipe in place, because `DefaultCsprng.init`'s callee frames keep copies the function does not own, so the probe
-  cannot tell the wipe from them. Needed: a probe that burns below `create`'s own frame first, or a depth-resolved
-  needle report.
+  `testkit.WipeSpy`, ReleaseFast only; deleting the wipe fails it). The `seed` in `create` is closed 2026-12-09 by a FIX, not a wipe test: `create` burned no stack and `DefaultCsprng.init`'s frames kept the CSPRNG's keystream; the body now runs under a 4 KiB burn (`src/burn.zig`) with the seed wiped by `defer`, and `src/stackprobe_test.zig` probes `create` (CSPRNG state as the needle, the residue rule for the seed; removing the burn fails it). The seed's own wipe sits inside the burned body and is equivalent under it.
 
 ## Anchoring
 

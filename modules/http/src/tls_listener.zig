@@ -13,6 +13,7 @@
 
 const std = @import("std");
 const tlsserver = @import("tlsserver");
+const burn = @import("burn.zig");
 
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
@@ -87,10 +88,27 @@ pub const Session = struct {
     app_out: AppWriter = undefined,
     started: bool = false,
 
+    /// The connection's CSPRNG is seeded here: the seed and the keystream
+    /// `ChaCha.init` derives from it are wiped from the stack before return
+    /// (on every path), as the session keys they decide.
     pub fn create(gpa: std.mem.Allocator, io: std.Io, o: Options) !*Session {
+        const s = createBody(gpa, io, o) catch |e| {
+            burn.stack(create_stack_burn);
+            return e;
+        };
+        burn.stack(create_stack_burn);
+        return s;
+    }
+
+    /// Deeper than `createBody`'s frames reach (`stackprobe_test.zig` measures
+    /// them: under 1 KiB on x86-64 ReleaseFast).
+    const create_stack_burn = 4096;
+
+    noinline fn createBody(gpa: std.mem.Allocator, io: std.Io, o: Options) !*Session {
         const s = try gpa.create(Session);
         errdefer gpa.destroy(s);
         var seed: [std.Random.DefaultCsprng.secret_seed_length]u8 = undefined;
+        defer std.crypto.secureZero(u8, &seed);
         try io.randomSecure(&seed);
         const out_len = if (o.output_buffer_len != 0) o.output_buffer_len else switch (o.config.certificate) {
             .fixed => |ck| @max(tlsserver.server.full_record_output_len, tlsserver.server.minOutputLen(o.config, ck)),
@@ -110,7 +128,6 @@ pub const Session = struct {
             .out_buf = out_buf,
             .joiner = joiner,
         };
-        std.crypto.secureZero(u8, seed[0..]);
         s.cfg.random = s.csprng.random();
         return s;
     }
@@ -122,6 +139,9 @@ pub const Session = struct {
         s.gpa.free(s.in_buf);
         s.gpa.free(s.out_buf);
         const gpa = s.gpa;
+        // The CSPRNG's state decides the connection's handshake randomness;
+        // `s.* = undefined` writes nothing in an optimized build.
+        std.crypto.secureZero(u8, std.mem.asBytes(&s.csprng));
         s.* = undefined;
         gpa.destroy(s);
     }
