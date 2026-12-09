@@ -1,18 +1,26 @@
 // SPDX-License-Identifier: MIT
 
 //! Comparative benchmark: `p256` against OpenSSL's P-256 (EVP over the x86-64
-//! nistz256 assembly; the reference), the program behind the
+//! nistz256 assembly; the reference) and AWS-LC's (`aws-lc-sys` 0.44.0, AWS-LC
+//! 5.5.0; the fastest candidate in the field), the program behind the
 //! `**Performance:**` line of the maturity card (CONVENTIONS.md §9, kept
-//! instrument kind 3).
+//! instrument kind 3): `ref` is ours/OpenSSL, `fastest` ours/min(OpenSSL,
+//! AWS-LC).
 //!
 //! THIS IS A PROGRAM, NOT A TEST. `zig build bench-p256` runs it (always
 //! ReleaseFast); `zig build check-interop` compiles it. Needs `zig` on PATH (it
 //! builds `tools/c_bench/foreign_bench.c` with `zig cc -O3 -march=native`) and
 //! the system OpenSSL 3 (`libcrypto.so.3`, or `LIBCRYPTO_SO`; no headers
-//! needed). Run from the repository root.
+//! needed), and `cargo` (offline: it builds `tools/rust_bench`, the AWS-LC
+//! side, with `cargo build --release --locked --offline`; the crates are the
+//! pins of hpke's `tools/rust_bench`, in the local registry) with a C toolchain
+//! and cmake for aws-lc-sys. `CARGO_TARGET_DIR` from the environment is
+//! honoured, else `.zig-cache/bench-p256/target`. Run from the repository root.
 //!
 //! Workloads, one operation each over a 32-byte message (OpenSSL side:
-//! `SHA256` + `EVP_PKEY_sign`/`_verify` on contexts set up once):
+//! `SHA256` + `EVP_PKEY_sign`/`_verify` on contexts set up once; AWS-LC side:
+//! `SHA256` + `ECDSA_do_sign`/`_verify`, `ECDH_compute_key` against a peer
+//! parsed once, `EC_KEY_generate_key`):
 //!   sign        `EcdsaP256Sha256.KeyPair.sign(msg, null)` (std-shaped API,
 //!               RFC 6979 deterministic nonce) vs OpenSSL sign (random nonce)
 //!   sign_raw    `ecdsaSignDeterministic` (raw-bytes API) vs the same
@@ -30,8 +38,9 @@
 //! alternate for `BENCH_ROUNDS` (default 3) rounds, each keeping its best; the
 //! spread printed is (worst round − best round) / best round per side. Ratios
 //! are ours/theirs by user-mode cycles when both sides count them, else by
-//! wall time. Before timing anything OpenSSL must verify our signature and we
-//! must verify OpenSSL's. Arguments filter workloads by substring.
+//! wall time. Before timing anything OpenSSL and AWS-LC must verify our
+//! signature, we must verify theirs, and AWS-LC's ECDH secret must equal ours.
+//! Arguments filter workloads by substring.
 
 const std = @import("std");
 const bench = @import("benchkit");
@@ -55,6 +64,26 @@ const Ctx = struct {
     sig: [64]u8,
     op: Op = undefined,
 };
+
+fn buildAwslc(init: std.process.Init, abs: []const u8) ![]const u8 {
+    const arena = init.arena.allocator();
+    var env = try init.environ_map.clone(arena);
+    const target = init.environ_map.get("CARGO_TARGET_DIR") orelse try arena.print("{s}/target", .{abs});
+    try env.put("CARGO_TARGET_DIR", target);
+    std.debug.print("{s}: building the AWS-LC side ...\n", .{bench_name});
+    const cargo = std.process.run(arena, init.io, .{
+        .argv = &.{ "cargo", "build", "--release", "--locked", "--offline", "--quiet", "--manifest-path", "modules/p256/tools/rust_bench/Cargo.toml" },
+        .environ_map = &env,
+    }) catch |e| {
+        std.debug.print("{s}: could not run cargo ({t})\n", .{ bench_name, e });
+        return error.CargoFailed;
+    };
+    if (cargo.term != .exited or cargo.term.exited != 0) {
+        std.debug.print("{s}: cargo build failed:\n{s}\n", .{ bench_name, cargo.stderr });
+        return error.CargoFailed;
+    }
+    return try arena.print("{s}/release/rust_bench", .{target});
+}
 
 fn once(x: *Ctx) usize {
     switch (x.op) {
@@ -120,6 +149,12 @@ pub fn main(init: std.process.Init) !u8 {
     try dir.writeFile(io, .{ .sub_path = "msg.bin", .data = &ctx.msg });
     try dir.writeFile(io, .{ .sub_path = "ours_pub.bin", .data = &ctx.pub_sec1 });
     try dir.writeFile(io, .{ .sub_path = "ours_sig.der", .data = p256.sign.rawToDer(ctx.sig, &der_buf) });
+    // The AWS-LC side's inputs (raw scalar, SEC1 points, r || s).
+    const peer_sec1 = peer_kp.public_key.toUncompressedSec1();
+    try dir.writeFile(io, .{ .sub_path = "sk.bin", .data = &ctx.sk });
+    try dir.writeFile(io, .{ .sub_path = "pk.bin", .data = &ctx.pub_sec1 });
+    try dir.writeFile(io, .{ .sub_path = "peer_pk.bin", .data = &peer_sec1 });
+    try dir.writeFile(io, .{ .sub_path = "sig.bin", .data = &ctx.sig });
 
     const so = init.environ_map.get("LIBCRYPTO_SO") orelse default_so;
     const exe = try bench.buildForeign(arena, io, bench_name, &.{ "zig", "cc" }, abs, "modules/p256/tools/c_bench/foreign_bench.c", &.{so});
@@ -138,22 +173,41 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     }
 
+    // The same gate for AWS-LC: it verified ours inside `interop`; ours
+    // verifies its signature and its ECDH secret equals ours.
+    const awslc = try buildAwslc(init, abs);
+    try bench.foreignOnce(arena, io, bench_name, awslc, abs, "interop");
+    const aws_sig = try dir.readFileAlloc(io, "awslc_sig.bin", arena, .limited(4096));
+    if (aws_sig.len != 64 or !p256.sign.ecdsaVerify(&ctx.pub_sec1, &ctx.msg, aws_sig[0..64].*)) {
+        std.debug.print("bench-p256: FAILED -- AWS-LC's signature does not verify here\n", .{});
+        return 1;
+    }
+    const aws_z = try dir.readFileAlloc(io, "awslc_z.bin", arena, .limited(4096));
+    const our_z = (try ctx.peer.mul(ctx.sk, .big)).affineCoordinates().x.toBytes(.big);
+    if (!std.mem.eql(u8, aws_z, &our_z)) {
+        std.debug.print("bench-p256: FAILED -- the ECDH secret differs from AWS-LC's\n", .{});
+        return 1;
+    }
+    std.debug.print("bench-p256: interop OK (OpenSSL and AWS-LC signatures both ways, AWS-LC ECDH secret)\n", .{});
+
     const ws = [_]Work{
-        .{ .name = "sign", .op = .sign, .ref = "ossl.sign" },
-        .{ .name = "sign_raw", .op = .sign_raw, .ref = "ossl.sign" },
-        .{ .name = "verify", .op = .verify, .ref = "ossl.verify" },
-        .{ .name = "verify_std", .op = .verify_std, .ref = "ossl.verify" },
-        .{ .name = "ecdh", .op = .ecdh, .ref = "ossl.ecdh" },
-        .{ .name = "keygen", .op = .keygen, .ref = "ossl.keygen" },
+        .{ .name = "sign", .op = .sign, .ref = "ossl.sign", .alt = "sign", .alt_exe = 1 },
+        .{ .name = "sign_raw", .op = .sign_raw, .ref = "ossl.sign", .alt = "sign", .alt_exe = 1 },
+        .{ .name = "verify", .op = .verify, .ref = "ossl.verify", .alt = "verify", .alt_exe = 1 },
+        .{ .name = "verify_std", .op = .verify_std, .ref = "ossl.verify", .alt = "verify", .alt_exe = 1 },
+        .{ .name = "ecdh", .op = .ecdh, .ref = "ossl.ecdh", .alt = "ecdh", .alt_exe = 1 },
+        .{ .name = "keygen", .op = .keygen, .ref = "ossl.keygen", .alt = "keygen", .alt_exe = 1 },
     };
 
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &stdout.interface;
-    const s = try bench.drive(io, arena, .{ .name = bench_name, .exes = &.{exe}, .abs = abs, .filters = filters, .rounds = rounds }, &ctx, once, &ws, w);
-    try w.print("reference: {s}\nworst ours/OpenSSL = {d:.3} (best {d:.3})\n", .{ std.mem.trimEnd(u8, s.banner, "\n"), s.worst_ref, s.best_ref });
+    const s = try bench.drive(io, arena, .{ .name = bench_name, .exes = &.{ exe, awslc }, .abs = abs, .filters = filters, .rounds = rounds }, &ctx, once, &ws, w);
+    try w.print("reference: {s}\nfastest candidate: {s}\nworst ours/OpenSSL = {d:.3} (best {d:.3}); worst ours/fastest = {d:.3}\n", .{
+        std.mem.trimEnd(u8, s.banner, "\n"), std.mem.trimEnd(u8, s.alt_banner, "\n"), s.worst_ref, s.best_ref, s.worst_fast orelse 0,
+    });
     if (filters.len == 0)
-        try w.print("card: **Performance:** ref {d:.2}–{d:.2}× OpenSSL <version> · fastest ? (measured <today>)\n", .{ s.best_ref, s.worst_ref });
+        try w.print("card: **Performance:** ref {d:.2}–{d:.2}× OpenSSL <version> · fastest {d:.2}× min(OpenSSL, AWS-LC 5.5.0) (measured <today>)\n", .{ s.best_ref, s.worst_ref, s.worst_fast orelse 0 });
     try w.flush();
     return 0;
 }
