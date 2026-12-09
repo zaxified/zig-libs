@@ -544,6 +544,30 @@ is the larger of the two sides' best-to-worst over the rounds). Ratios under 1.0
 
 **Vector `log` / `exp` / `tanh`.** FRAMA, FISHER, PSO and CHOP / CHOPTR take their `exp`, `log`, `tanh` and `log10` from `vmath.zig` for a block of 64 bars at a time: four-lane versions of Zig's own scalar functions (compiler-rt's table-driven `log`, its fdlibm-style `exp` and `log10`, `xmath.tanh` over `expm1`), the same operations in the same order, so the bits are the scalar functions' and the tests compare them over a million random arguments each (a lane the fast formula does not cover is answered by the scalar function). This is possible where the argument does not depend on the previous bar's result: the block's arguments are collected first. The fast lanes hard-code compiler-rt's algorithms, so they rely on `@log` / `@exp` / `@log10` binding compiler-rt: checked on Zig 0.17.1 x86_64-linux with `-lc` and with `-lc -lm` (the test binary binds compiler-rt's own `log` / `exp` / `log10`, no libm symbol, and the bitwise tests pass), to be re-checked after a Zig upgrade.
 
+**`-Djcc-safe`: does it pay for a consumer? (measured 2026-12-09).** The card is the default build. `-Djcc-safe` pads
+branches so none crosses or ends on a 32-byte boundary (the Skylake-family JCC erratum microcode makes such a branch
+miss the uop cache). Both builds were run as above (ReleaseFast, native, bench shield, 3 rounds; the six rows over 5 %
+spread were repeated at 5 rounds). Over all 119 rows:
+
+| | default | `-Djcc-safe` |
+|---|---|---|
+| geometric mean ours / TA-Lib | 0.895 | 0.887 |
+| worst row | 1.131 (STOCH 1e3) | 1.117 (BBANDS 1e3) |
+| rows over 1.1× | 5 (STOCH, BBANDS, WMA at 1e3; CDLHAMMER, ULTOSC at 1e5) | 1 (BBANDS at 1e3) |
+| `-Djcc-safe` / default, geometric mean | | 0.991 |
+| bench binary `.text` | 1 038 814 B | 1 056 750 B (+1.7 %) |
+
+Rows faster by more than 3 % with `-Djcc-safe` (21): CDLDOJI 1.06 → 0.92, KDJ 1.01 → 0.88, CDLHIKKAKE 1.03 → 0.92,
+MEDIAN 0.62 → 0.57, SAR 1.10 → 1.01, WMA 1.10 → 1.02 (1e3), CDLHAMMER 1.11 → 1.03, STOCH 1.13 → 1.06 (1e3) and
+1.04 → 0.96 (1e5), FRAMA 1.06 → 1.00, RSI 1.04 → 1.00 (all sizes), and smaller gains on DONCHIAN, STOCHRSI, KVO, STC,
+WAVETREND, AROONOSC, PERCENTILE. Rows slower by more than 3 % (5): the ATR stream 0.31 → 0.35, KC 0.43 → 0.46,
+CDL3WHITESOLDIERS 0.76 → 0.80, CKSP 0.98 → 1.02, ATR 0.95 → 0.98. The rest moves within ±3 %.
+
+For a consumer: on an Intel Skylake-family CPU (Skylake to Comet Lake, incl. this Kaby Lake) `-Djcc-safe` is about 1 %
+faster on average and removes the layout-driven outliers over 1.1×, for 1.7 % more code. It is not a win row by row
+(ATR / KC / the ATR stream lose 3–15 %), and nothing in the module needs it for correctness. On CPUs without the
+erratum (AMD, Ice Lake and later) it only pads; that was not measured here.
+
 **Caveats.** f64 only (the module's f32 path converts to f64 and back; not timed); no NaN inputs; one parameter set per function (the defaults
 of TA-Lib where it has them); STOCH, STOCHF, STOCHRSI, MACDEXT, KDJ, MEDIAN, PERCENTILE, STC, ALMA, CRSI, WAVETREND take a `gpa` in this
 module's API for scratch (smp_allocator here, per call), which TA-Lib pays too (its internal `TA_Malloc`) but on a different allocator.
