@@ -66,6 +66,24 @@ pub const Sizes = struct {
         };
     }
 
+    /// A hybrid (HFS) suite's sizes: `kem` is the burn of its KEM steps
+    /// (`kemBurn`), nested under `writeMessage`/`readMessage`.
+    pub fn withKem(self: Sizes, kem: usize) Sizes {
+        var out = self;
+        // writeMessage/readMessage and the KEM step's caller frames sit
+        // above `kem`: 8 x 512 B (the probe measured ~1.6 KiB, 2026-12-09).
+        out.hs = @max(self.hs, 8 * own_frame + kem);
+        return out;
+    }
+
+    /// The burn of one KEM step (`e1` check, `ekem1` encapsulate or
+    /// decapsulate): `frame` is what that step keeps in its own frame (the
+    /// parsed public key, the ciphertext and shared secret) plus what the KEM
+    /// dirties below it (0 for the `mlkem` types, which burn their own tree).
+    pub fn kemBurn(frame: usize) usize {
+        return sized(4 * 1024, own_frame + frame);
+    }
+
     /// This module's frames above a primitive call.
     const own_frame = 512;
 

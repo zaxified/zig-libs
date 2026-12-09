@@ -30,7 +30,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [spiral-ladder/noiz](https://github.com/spiral-ladder/noiz) | Zig | MIT | 11 | pushed 2025-06-19 | The Zig peer: work-in-progress; README: every rev-34 primitive except Curve448, cacophony vectors. Zig 0.14, stale. |
 | Zig `std.crypto` | Zig | MIT | — | Zig 0.16.0 | Provides the primitives (X25519, ChaCha20-Poly1305, AES-GCM, SHA-2, BLAKE2) but no Noise framework. |
 
-**Where we are ahead:** current (Zig 0.17), no dependency beyond std and the sibling AEAD modules `chachapoly` and `aesgcm`, comptime suite with no vtable, and 87 snow cacophony vectors (every catalog pattern) plus six noise-c vectors checked byte-exact including the handshake hash. **Where we are behind** (re-checked 2026-10-04): no `fallback` modifier (snow lacks it too), no X448 bound by default (std has none; a caller plugs the `ed448` sibling's X448 in by `noise_name`), no runtime-selected suite (types are comptime; `Suite.matches` checks a parsed name against the binding), no hybrid/PQ handshakes. Built since the survey: all 38 patterns, PSK modifiers, protocol-name parsing, pluggable DH/AEAD/hash naming, the checked `init`.
+**Where we are ahead:** current (Zig 0.17), no dependency beyond std and the sibling AEAD modules `chachapoly` and `aesgcm`, comptime suite with no vtable, and 87 snow cacophony vectors (every catalog pattern) plus six noise-c vectors checked byte-exact including the handshake hash. **Where we are behind** (re-checked 2026-10-04): no `fallback` modifier (snow lacks it too), no X448 bound by default (std has none; a caller plugs the `ed448` sibling's X448 in by `noise_name`), no runtime-selected suite (types are comptime; `Suite.matches` checks a parsed name against the binding), no KEM-only PQNoise patterns (`pqXX`, Clatter/go-clatter). Built since the survey: the Noise HFS hybrid handshake (`hfs` modifier, `HybridSuite` with ML-KEM-512/768/1024, 2026-12-09, byte-exact to the libp2p PQ Noise vectors), all 38 patterns, PSK modifiers, protocol-name parsing, pluggable DH/AEAD/hash naming, the checked `init`.
 
 ## Design
 
@@ -170,6 +170,45 @@ NOT covered, honestly:
 - `getHandshakeHash`, `mixHash`, `encryptAndHash`/`decryptAndHash` (the keyed work happens in the
   already burned `CipherState` calls; the transcript hash is public).
 
+## Hybrid forward secrecy (Noise HFS, 2026-12-09)
+
+Spec: the Noise HFS extension (`noise_hfs` rev 1, github.com/noiseprotocol/noise_hfs_spec): KEM functions, the tokens
+`e1` (send a fresh KEM public key, `EncryptAndHash` like a static key) and `ekem1` (encapsulate to it, send the
+ciphertext with `EncryptAndHash`, both sides `MixKey` the KEM output), and the `hfs` modifier that places them.
+
+- **Placement** (`patterns.Storage.applyHfs`, `withHfs`, `parse("XXhfs")`): `e1` directly after the first DH of the
+  first message that sends `e`, or after that `e` when the message has no DH; `ekem1` directly after the first `ee`.
+  This is HFS §5's text and snow's `apply_hfs_modifier`. HFS's own example table contradicts the text in two rows
+  (`KKhfs` written `e, e1, es, ss`; `INhfs` drops `ee`); those rows are not followed. One-way patterns and a second
+  `hfs` are `InvalidModifier`. With PSK modifiers either order gives the same tokens (a `psk` is not a DH); the
+  name is kept as written (`XXhfs+psk3` and `XXpsk3+hfs` hash differently).
+- **Suite** (`HybridSuite(DH, Kem, Cipher, Hash)`; `Suite` is `HybridSuite(DH, void, …)`): the DH section of the
+  name is `25519+MLKEM768` (the libp2p draft's spelling); `DefaultHfsSuite` binds X25519, the `mlkem` module's
+  ML-KEM-768, `chachapoly`, SHA-256. Any KEM of `mlkem`'s shape plugs in with `noise_name` and `noise_stack_bytes`.
+- **Checks:** `init` refuses an HFS token in a classical suite, `e1` twice from one side, `ekem1` without the
+  peer's earlier `e1` or twice. A received `e1` key goes through FIPS 203's encapsulation-key check (§7.2) on the
+  message that carries it (`DhFailed`, no new error so consumers' error switches stay exhaustive).
+- **Secrets:** the `e1` key pair lives in `HandshakeState.e1` (an `mlkem` `KeyPair`, ~14 KiB for ML-KEM-768,
+  so a hybrid `HandshakeState` is that much larger) and is zeroed and dropped right after `ekem1` is decapsulated,
+  not at the end of the handshake. The encapsulation's `m` and both KEM outputs are wiped in their frames; each KEM
+  step runs one frame down under its own burn, and the handshake burn reaches past `mlkem`'s self-burned band
+  (`stack_bytes.kem`: 24/28/32 KiB; 2026-12-09 the probe found the first sizing — 0, "it burns its own tree" — too
+  shallow on every size: the zeroed band sits below this module's frames).
+- **Interop anchor:** `src/hfs_test.zig` runs the five vectors of the libp2p PQ Noise working draft
+  (`Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256`, libp2p/specs PR 727; js-libp2p-noise over @noble/post-quantum,
+  `vectors/pqc-test-vectors.json` of github.com/paschal533/pq-noise-artifacts, fetched 2026-12-09; the draft reports
+  the Rust and Python implementations matching them). That repository declares no licence, so no file of it is
+  copied: its keys are byte fills of a per-vector base, and the test keeps only the bases and the expected outputs
+  (SHA-256 of messages A and B, message C, the handshake hash, both transport keys). All five match byte-exact.
+  Beside them: every interactive catalog pattern with `hfs` round-trips under ML-KEM-512/768/1024 with the checked
+  `init`; the refusals; a non-canonical `e1` key; a flipped `ekem1` bit; the early wipe.
+- **Constant time:** the KEM is `mlkem`'s (its own ctgrind rows); the HFS steps add no branch on a secret
+  (decapsulation is implicit-rejection, then `MixKey`). The ctgrind harness here still taints only the classical
+  `XXpsk3` handshake.
+- **Not done:** KEM-only PQNoise patterns (`pqXX` etc., no specification beyond the paper and Clatter); `e1` /
+  `ekem1` in a protocol name other than through `hfs`; the libp2p wire protocol itself (multistream id, payload) —
+  that is the consumer's; an interop run against a live libp2p peer (the vectors fix every byte instead).
+
 ## What is deliberately not done
 
 - **A runtime-chosen suite** — Zig binds primitives at comptime; dispatching over a closed set of suites is a few
@@ -182,7 +221,12 @@ NOT covered, honestly:
 
 ## Backlog / deferred
 
-- **Post-quantum handshake** (PQ audit 2026-12-03): every pattern here is X25519/X448 only, so a recorded handshake falls to a future quantum attacker. The candidates are KEM-based patterns (PQNoise) or the `hfs` hybrid-forward-secrecy modifier with ML-KEM (Nyquist advertises post-quantum extensions); neither is in the Noise specification proper. `hpke`/`mlkem` already have the KEMs. Revisit when one of them settles into a spec revision or a widely deployed protocol (e.g. a WireGuard successor) uses it.
+- **ctgrind context for the HFS path**: taint the `e1` seed and the encapsulation randomness in `ctgrind_harness.zig`
+  (an `XXhfs` row), so the decapsulation-then-`MixKey` path is measured here, not only argued.
+- **KEM-only PQNoise patterns** (`Noise_pqXX_MLKEM768_…`, Clatter / go-clatter naming) if a consumer or a
+  specification asks; the HFS hybrid covers the deployed use (libp2p).
+
+- *(done 2026-12-09, see § Hybrid forward secrecy)* **Post-quantum handshake** (PQ audit 2026-12-03): the `hfs` modifier with ML-KEM, anchored on the libp2p PQ Noise vectors.
 
 ## Anchoring
 

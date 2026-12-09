@@ -1349,8 +1349,8 @@ mqtt	ReleaseFast	pwverify	1	0	59f0f38ee60f886c	bcc95d04fa79c847
 # (curve25519.zig `ladder`; 2 ephemeral keygens + 4 DH) + 2 x the AEAD tag-verify
 # outcome (std chacha20.zig `decrypt` via chachapoly); transport 6 = the tag-verify
 # outcome of the 6 decryptions.
-noise	ReleaseFast	hs	1	8	139ff36d96c41b8c	95912b58e70d0846
-noise	ReleaseFast	transport	1	6	aed909e5ba5a6d9d	b4443cf65f6c3849
+noise	ReleaseFast	hs	1	8	f355d5c6d2dbfed3	95912b58e70d0846
+noise	ReleaseFast	transport	1	6	b2e1dc622fcdaf4d	b4443cf65f6c3849
 # tlsclient (2026-10-10) — kex: Client.initInto on a canned ServerHello with
 # the key-share secrets (entropy[64..240]) tainted; cv: signCertificateVerify
 # with the client key tainted (P-256, P-384, Ed25519). No context is a branch

@@ -473,6 +473,7 @@ test "STACKPROBE noise (wave 9): no key, DH or HKDF residue on the dead stack af
 // below its end — the entry point's own frame sits between the two.
 
 const aesgcm = @import("aesgcm");
+const mlkem = @import("mlkem");
 const state = @import("state.zig");
 const burn_mod = @import("burn.zig");
 const Aes256Gcm = aesgcm.Aes256Gcm;
@@ -561,7 +562,7 @@ fn Coverage(comptime S: type) type {
         var hr: HSs = undefined;
         var ri: std.Random.DefaultPrng = undefined;
         var rr: std.Random.DefaultPrng = undefined;
-        var w: [512]u8 = undefined;
+        var w: [4096]u8 = undefined;
         var wl: usize = 0;
         var p: [128]u8 = undefined;
         var ti: [2]CSs = undefined;
@@ -577,11 +578,15 @@ fn Coverage(comptime S: type) type {
             return out;
         }
 
+        /// A hybrid suite runs `XXhfs+psk3`: the KEM steps (`e1` in
+        /// message 1, `ekem1` in message 2) under the same burns.
+        const pat = if (S.has_kem) noise.withPsk(noise.withHfs(noise.patterns.XX), &.{3}) else pattern;
+
         noinline fn initI() void {
-            hi.init(pattern, true, "", &.{ .s = &si, .psks = &psks }) catch unreachable;
+            hi.init(pat, true, "", &.{ .s = &si, .psks = &psks }) catch unreachable;
         }
         noinline fn initR() void {
-            hr.init(pattern, false, "", &.{ .s = &sr, .psks = &psks }) catch unreachable;
+            hr.init(pat, false, "", &.{ .s = &sr, .psks = &psks }) catch unreachable;
         }
         noinline fn writeI() void {
             wl = (hi.writeMessage(ri.random(), "", &w, &ti) catch unreachable).len;
@@ -641,7 +646,26 @@ fn Coverage(comptime S: type) type {
             rr = .init(0x7015_0012);
             ssx = .{};
             var over: usize = 0;
-            const name = "Noise_XXpsk3" ++ S.name_suffix;
+            // HFS: the KEM secrets, from the two PRNG streams (message 1
+            // draws the X25519 seed then the ML-KEM seed d || z; message 2
+            // the X25519 seed then the encapsulation's m).
+            var kem_needles: Needles = .{};
+            if (S.has_kem) {
+                var a = ri;
+                var drawn: [32 + 64]u8 = undefined;
+                a.random().bytes(&drawn);
+                var b2 = rr;
+                var drawn_r: [64]u8 = undefined;
+                b2.random().bytes(&drawn_r);
+                kem_needles.add("KEM seed d", drawn[32..64].*);
+                kem_needles.add("KEM seed z", drawn[64..96].*);
+                kem_needles.add("KEM encaps m", drawn_r[32..64].*);
+                const kp = S.KemFn.KeyPair.generateDeterministic(drawn[32..96].*);
+                const es = kp.public_key.encapsDeterministic(drawn_r[32..64]);
+                kem_needles.add("KEM shared secret", es.shared_secret);
+            }
+            var kem_hits: usize = 0;
+            const name = "Noise_" ++ pat.name ++ S.name_suffix;
             if (verbose) std.debug.print("  {s}: burns cipher {d} hkdf {d} init {d} hs {d}\n", .{ name, B.cipher, B.hkdf, B.init, B.hs });
             for (cov_steps) |st| {
                 measure(st.call);
@@ -653,8 +677,14 @@ fn Coverage(comptime S: type) type {
                 const limit = cal_offset + own + burn_slack;
                 if (verbose or d > limit) std.debug.print("    {s:<22} dirty {d} B, burn {d} B, limit {d} B{s}\n", .{ st.name, d, st.burn, limit, if (d > limit) "  OUTGROWN" else "" });
                 if (d > limit) over += 1;
+                for (kem_needles.slice()) |nd| {
+                    const h = countIn(&nd.bytes);
+                    if (h != 0) std.debug.print("    {s:<22} RESIDUE {s} x{d}\n", .{ st.name, nd.name, h });
+                    kem_hits += h;
+                }
             }
-            return over;
+            // A KEM needle on the dead stack counts as an outgrown burn.
+            return over + kem_hits;
         }
     };
 }
@@ -749,7 +779,7 @@ test "STACKPROBE noise: std primitives dirty no more stack than state.stack_byte
     try std.testing.expectEqual(@as(usize, 0), over_claims);
 }
 
-test "STACKPROBE noise: every burned entry point stays within its burn, on every std suite and a P-384 DH" {
+test "STACKPROBE noise: every burned entry point stays within its burn, on every std suite, a P-384 DH and the HFS suites (with KEM-secret needles)" {
     try skipUnlessOptimized();
     calibrate();
     chachapoly_depth = primitiveDepth(AeadDepth(noise.ChaCha20Poly1305).dec);
@@ -761,6 +791,10 @@ test "STACKPROBE noise: every burned entry point stays within its burn, on every
         }
     }
     over += try Coverage(state.Suite(P384Dh(16 * 1024), Aes256Gcm, sha2.Sha512)).check();
+    // Noise HFS: the three ML-KEM sizes on the default primitives.
+    inline for (.{ mlkem.MLKem512, mlkem.MLKem768, mlkem.MLKem1024 }) |K| {
+        over += try Coverage(state.HybridSuite(X25519, K, chachapolyType(), sha2.Sha256)).check();
+    }
     over += try Coverage(state.Suite(P384Undeclared, AesUndeclared, sha2.Sha512)).check();
     try std.testing.expectEqual(@as(usize, 0), over);
 }
