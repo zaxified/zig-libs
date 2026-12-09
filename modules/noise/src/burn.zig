@@ -79,7 +79,8 @@ pub const Sizes = struct {
     /// The burn of one KEM step (`e1` check, `ekem1` encapsulate or
     /// decapsulate): `frame` is what that step keeps in its own frame (the
     /// parsed public key, the ciphertext and shared secret) plus what the KEM
-    /// dirties below it (0 for the `mlkem` types, which burn their own tree).
+    /// dirties below it (`state.stack_bytes.kem`: for the `mlkem` types the
+    /// band their own self-burn zeroes, which this burn must reach past).
     pub fn kemBurn(frame: usize) usize {
         return sized(4 * 1024, own_frame + frame);
     }

@@ -294,6 +294,13 @@ test "a flipped bit in the encrypted ekem1 ciphertext is DecryptionFailed, and t
         const b = try res.writeMessage(src.interface(), "", &buf, &t);
         buf[32 + 100] ^= 1; // inside ekem1 (bytes 32..1136)
         try testing.expectError(error.DecryptionFailed, ini.readMessage(buf[0..b.len], &pl, &t));
+        // The failed handshake still holds the KEM secret key until `abort`.
+        try testing.expect(ini.e1 != null);
+        const held = std.mem.asBytes(&ini.e1.?);
+        ini.abort();
+        try testing.expect(ini.e1 == null and ini.e == null);
+        try testing.expect(std.mem.allEqual(u8, held[0..@sizeOf(mlkem.MLKem768.KeyPair)], 0));
+        try testing.expect(std.mem.allEqual(u8, &ini.symmetric_state.ck, 0));
     }
     {
         var ini: Hfs768.HandshakeState = undefined;
@@ -330,4 +337,33 @@ test "buffer sizes: message A of XXhfs is exactly e + e1, a short buffer or a sh
     try testing.expectError(error.MessageTooShort, res.readMessage(buf[0 .. a.len - 1], &pl, &t));
     _ = try res.readMessage(buf[0..a.len], &pl, &t);
     try testing.expectError(error.BufferTooSmall, res.writeMessage(src.interface(), "", buf[0 .. 32 + 1088], &t));
+}
+
+test "BufferTooSmall anywhere in a message leaves the state unchanged: a retry with a larger buffer completes the handshake" {
+    const io = testing.io;
+    const src = std.Random.IoSource{ .io = io };
+    const si = X25519.KeyPair.generate(io);
+    const sr = X25519.KeyPair.generate(io);
+    var ini: Hfs768.HandshakeState = undefined;
+    var res: Hfs768.HandshakeState = undefined;
+    try startXX(&ini, &res, &si, &sr);
+    var buf: [2048]u8 = undefined;
+    var pl: [16]u8 = undefined;
+    var ti: [2]Hfs768.CipherState = undefined;
+    var tr: [2]Hfs768.CipherState = undefined;
+    // 40 bytes hold `e` but not `e1` (review 2026-12-09: `e` was mixed in,
+    // then `e1` refused, and the retry mixed `e` again).
+    try testing.expectError(error.BufferTooSmall, ini.writeMessage(src.interface(), "", buf[0..40], &ti));
+    const a = try ini.writeMessage(src.interface(), "", &buf, &ti);
+    _ = try res.readMessage(buf[0..a.len], &pl, &tr);
+    // Message B: `e, ee` fit, `ekem1` does not.
+    try testing.expectError(error.BufferTooSmall, res.writeMessage(src.interface(), "", buf[0..100], &tr));
+    try testing.expectError(error.BufferTooSmall, res.writeMessage(src.interface(), "hi", buf[0..1201], &tr));
+    const b = try res.writeMessage(src.interface(), "hi", &buf, &tr);
+    try testing.expectEqual(@as(usize, 1202), b.len);
+    _ = try ini.readMessage(buf[0..b.len], &pl, &ti);
+    const c = try ini.writeMessage(src.interface(), "", &buf, &ti);
+    try testing.expectEqual(@as(usize, 64), c.len);
+    try testing.expect((try res.readMessage(buf[0..c.len], &pl, &tr)).complete);
+    try testing.expectEqual(ti[0].k, tr[0].k);
 }

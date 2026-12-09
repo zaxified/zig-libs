@@ -615,7 +615,9 @@ pub fn HybridSuite(comptime DH: type, comptime Kem: type, comptime Cipher: type,
             /// patterns additionally `MixKey` every `e` public key).
             has_psk: bool = false,
 
-            /// Errors `writeMessage` can produce.
+            /// Errors `writeMessage` can produce. After `BufferTooSmall` the
+            /// state is unchanged (retry with a larger `out`); after any
+            /// other error the handshake is over: `abort` it.
             pub const WriteError = error{
                 /// The handshake already returned its transport states.
                 HandshakeComplete,
@@ -933,6 +935,40 @@ pub fn HybridSuite(comptime DH: type, comptime Kem: type, comptime Cipher: type,
                 _ = Kem.PublicKey.fromBytes(pk_bytes) catch return error.DhFailed;
             }
 
+            /// The length of the next message with a `payload_len`-byte
+            /// payload: each key is sent encrypted (tag included) once a key
+            /// exists, which a DH, a `psk`, an `ekem1` or, in a PSK pattern,
+            /// an `e` brings about.
+            fn messageLen(self: *const HandshakeState, payload_len: usize) usize {
+                var keyed = self.symmetric_state.cipher_state.hasKey();
+                const tag: usize = TAGLEN;
+                var n: usize = 0;
+                for (self.pattern.message_patterns[self.message_index]) |token| switch (token) {
+                    .e => {
+                        n += DHLEN;
+                        if (self.has_psk) keyed = true;
+                    },
+                    .s => n += DHLEN + if (keyed) tag else 0,
+                    .ee, .es, .se, .ss, .psk => keyed = true,
+                    .e1 => n += KEMPUBLEN + if (keyed) tag else 0,
+                    .ekem1 => {
+                        n += KEMCTLEN + if (keyed) tag else 0;
+                        keyed = true;
+                    },
+                };
+                return n + payload_len + if (keyed) tag else 0;
+            }
+
+            /// Abandon a handshake: zero the whole state, the ephemeral DH
+            /// and KEM key pairs and the chaining key included. Call it after
+            /// any `writeMessage`/`readMessage` error (the state is not
+            /// usable afterwards, spec §5.3) or to drop an unfinished
+            /// handshake; a completed one already wiped its key material.
+            pub fn abort(self: *HandshakeState) void {
+                std.crypto.secureZero(u8, std.mem.asBytes(self));
+                self.* = .{};
+            }
+
             /// §5.3 `WriteMessage(payload)`: processes the next message
             /// pattern's tokens — `e` generates (from `random`; 32 bytes
             /// per attempt) or reuses a pre-set ephemeral, appends it and
@@ -966,6 +1002,11 @@ pub fn HybridSuite(comptime DH: type, comptime Kem: type, comptime Cipher: type,
             ) WriteError!Step {
                 if (self.message_index >= self.pattern.message_patterns.len)
                     return error.HandshakeComplete;
+                // The whole message's size first, so `BufferTooSmall` leaves
+                // the state untouched and a retry with a larger `out` is the
+                // same message (review 2026-12-09: a token-by-token check
+                // mixed `e` into `h` twice on a retry).
+                if (out.len < self.messageLen(payload.len)) return error.BufferTooSmall;
                 var w: usize = 0;
                 for (self.pattern.message_patterns[self.message_index]) |token| {
                     switch (token) {
@@ -1089,10 +1130,11 @@ pub fn HybridSuite(comptime DH: type, comptime Kem: type, comptime Cipher: type,
                         .e1 => if (has_kem) {
                             const n = KEMPUBLEN + self.symmetric_state.cipher_state.overhead();
                             if (message.len < r + n) return error.MessageTooShort;
-                            self.re1 = @as([KEMPUBLEN]u8, undefined);
-                            try self.symmetric_state.decryptAndHash(message[r..][0..n], &self.re1.?);
+                            var pk: [KEMPUBLEN]u8 = undefined;
+                            try self.symmetric_state.decryptAndHash(message[r..][0..n], &pk);
                             r += n;
-                            try burn.run(kem_burn, error{DhFailed}!void, kemCheckBody, .{&self.re1.?});
+                            try burn.run(kem_burn, error{DhFailed}!void, kemCheckBody, .{&pk});
+                            self.re1 = pk;
                         } else unreachable,
                         .ekem1 => if (has_kem) {
                             const n = KEMCTLEN + self.symmetric_state.cipher_state.overhead();

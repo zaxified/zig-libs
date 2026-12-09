@@ -181,10 +181,16 @@ ciphertext with `EncryptAndHash`, both sides `MixKey` the KEM output), and the `
   This is HFS §5's text and snow's `apply_hfs_modifier`. HFS's own example table contradicts the text in two rows
   (`KKhfs` written `e, e1, es, ss`; `INhfs` drops `ee`); those rows are not followed. One-way patterns and a second
   `hfs` are `InvalidModifier`. With PSK modifiers either order gives the same tokens (a `psk` is not a DH); the
-  name is kept as written (`XXhfs+psk3` and `XXpsk3+hfs` hash differently).
+  name is kept as written (`XXhfs+psk3` and `XXpsk3+hfs` hash differently). Only `XXhfs` has a foreign oracle (the libp2p
+  vectors, where rule and table agree); the other patterns are checked by placement tests and round trips, so an
+  implementation that copied the table's KK/IN rows would fail interop on those two only.
 - **Suite** (`HybridSuite(DH, Kem, Cipher, Hash)`; `Suite` is `HybridSuite(DH, void, …)`): the DH section of the
   name is `25519+MLKEM768` (the libp2p draft's spelling); `DefaultHfsSuite` binds X25519, the `mlkem` module's
   ML-KEM-768, `chachapoly`, SHA-256. Any KEM of `mlkem`'s shape plugs in with `noise_name` and `noise_stack_bytes`.
+- **Errors:** `writeMessage` sizes the whole message before touching the state, so `BufferTooSmall` is retryable
+  (review 2026-12-09: a per-token check had mixed `e` in twice on a retry). Any other error ends the handshake;
+  `HandshakeState.abort()` zeroes it, the `e1` KEM secret key included. A hybrid suite also accepts a pattern without
+  KEM tokens (the name then carries a KEM nothing uses); that is the caller's choice of pattern.
 - **Checks:** `init` refuses an HFS token in a classical suite, `e1` twice from one side, `ekem1` without the
   peer's earlier `e1` or twice. A received `e1` key goes through FIPS 203's encapsulation-key check (§7.2) on the
   message that carries it (`DhFailed`, no new error so consumers' error switches stay exhaustive).
