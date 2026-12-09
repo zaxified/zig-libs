@@ -30,6 +30,7 @@
 //! export it), shared with `aes192`, which needs the rounds themselves.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const aes = std.crypto.core.aes;
 const burn = @import("burn.zig");
 
@@ -660,4 +661,60 @@ test "For maps std's AES-128/256 to the constant-time twins and leaves other cip
     // Same context types as std's, so a generic mode's field types do not move.
     try testing.expect(@TypeOf(For(aes.Aes128).initEnc(undefined)) == @TypeOf(aes.Aes128.initEnc(undefined)));
     try testing.expect(@TypeOf(For(aes.Aes256).initDec(undefined)) == @TypeOf(aes.Aes256.initDec(undefined)));
+}
+
+// Opt-in measurement (AESCT_BENCH=1; ReleaseFast, in the bench shield): ours
+// against std's own `initEnc`/`initDec`, interleaved rounds, ns per expansion.
+// Only on a software build (`-Dcpu=x86_64`) is std's side the table-driven
+// software expansion; on AES hardware both sides are std's `init`.
+test "bench key expansion: aesct vs std, interleaved (opt-in via AESCT_BENCH)" {
+    if (builtin.target.os.tag != .linux or std.testing.environ.getPosix("AESCT_BENCH") == null) return error.SkipZigTest;
+    const rounds_n = 7;
+    const n = 20000;
+    std.debug.print("\naesct bench: soft_backend={} protected={} (ns per expansion, median of {d} rounds x {d}, [min..max])\n", .{ soft_backend, protected, rounds_n, n });
+    inline for (.{ .{ "AES-128", Aes128, aes.Aes128 }, .{ "AES-256", Aes256, aes.Aes256 } }) |c| {
+        inline for (.{ "initEnc", "initDec" }) |fname| {
+            var ours: [rounds_n]u64 = undefined;
+            var theirs: [rounds_n]u64 = undefined;
+            var key: [c[1].key_bits / 8]u8 = undefined;
+            for (&key, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+            var sink: u8 = 0;
+            for (0..rounds_n) |r| {
+                const t0 = nowNs();
+                for (0..n) |_| {
+                    const ctx = @field(c[1], fname)(key);
+                    key[0] ^= @as([*]const u8, @ptrCast(&ctx))[3] ^ @as([*]const u8, @ptrCast(&ctx))[@sizeOf(@TypeOf(ctx)) - 1];
+                    sink +%= key[0];
+                }
+                const t1 = nowNs();
+                for (0..n) |_| {
+                    const ctx = @field(c[2], fname)(key);
+                    key[0] ^= @as([*]const u8, @ptrCast(&ctx))[3] ^ @as([*]const u8, @ptrCast(&ctx))[@sizeOf(@TypeOf(ctx)) - 1];
+                    sink +%= key[0];
+                }
+                const t2 = nowNs();
+                ours[r] = t1 - t0;
+                theirs[r] = t2 - t1;
+            }
+            std.mem.doNotOptimizeAway(&sink);
+            std.mem.sort(u64, &ours, {}, std.sort.asc(u64));
+            std.mem.sort(u64, &theirs, {}, std.sort.asc(u64));
+            const f: f64 = @floatFromInt(n);
+            const mo = @as(f64, @floatFromInt(ours[rounds_n / 2])) / f;
+            const mt = @as(f64, @floatFromInt(theirs[rounds_n / 2])) / f;
+            std.debug.print("{s} {s}: aesct {d:.1} [{d:.1}..{d:.1}], std {d:.1} [{d:.1}..{d:.1}], ratio {d:.2}\n", .{
+                c[0],                                            fname,
+                mo,                                              @as(f64, @floatFromInt(ours[0])) / f,
+                @as(f64, @floatFromInt(ours[rounds_n - 1])) / f, mt,
+                @as(f64, @floatFromInt(theirs[0])) / f,          @as(f64, @floatFromInt(theirs[rounds_n - 1])) / f,
+                mo / mt,
+            });
+        }
+    }
+}
+
+fn nowNs() u64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }

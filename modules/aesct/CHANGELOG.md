@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-09** — Performance row: opt-in in-process bench (`AESCT_BENCH=1`) of `initEnc`/`initDec` against std's
+  software expansion; on the software backend ours is 1.9–2.0× on the forward schedule and 1.0–1.1× on the
+  decryption schedule (SPEC § Performance).
+
 - **2026-12-08** — `For(Aes)`: the constant-time twin of a std AES type (`std…Aes128` → `Aes128`, `Aes256` →
   `Aes256`, any other cipher unchanged), so a mode generic over its block cipher adopts the CT schedule in one line.
 
