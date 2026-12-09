@@ -11,6 +11,7 @@
 const std = @import("std");
 const chachapoly = @import("chachapoly");
 const aesgcm = @import("aesgcm");
+const mlkem = @import("mlkem");
 const patterns = @import("patterns.zig");
 const Token = @import("token.zig").Token;
 
@@ -43,6 +44,17 @@ fn cipherName(comptime T: type) []const u8 {
     @compileError("noise: no spec §8 protocol name for AEAD type " ++ @typeName(T) ++ " (declare `pub const noise_name`)");
 }
 
+/// The KEM-name fragment of a hybrid suite (Noise HFS §5: `25519+<KEM>`).
+/// The `mlkem` types are spelled `MLKEM512`/`MLKEM768`/`MLKEM1024`, the
+/// spelling of the libp2p HFS specification and its interop vectors.
+fn kemName(comptime T: type) []const u8 {
+    if (@hasDecl(T, "noise_name")) return T.noise_name;
+    if (T == mlkem.MLKem512) return "MLKEM512";
+    if (T == mlkem.MLKem768) return "MLKEM768";
+    if (T == mlkem.MLKem1024) return "MLKEM1024";
+    @compileError("noise: no HFS protocol name for KEM type " ++ @typeName(T) ++ " (declare `pub const noise_name`)");
+}
+
 fn hashName(comptime T: type) []const u8 {
     if (@hasDecl(T, "noise_name")) return T.noise_name;
     if (T == std.crypto.hash.sha2.Sha256) return "SHA256";
@@ -73,6 +85,10 @@ const unknown_dh_stack = 40 * 1024;
 const unknown_cipher_stack = 4 * 1024;
 /// Assumed for a hash that declares none: twice std's deepest HMAC.
 const unknown_hash_stack = 4 * 1024;
+/// Assumed for a KEM that declares none and does not burn its own stack:
+/// over twice `mlkem`'s deepest entry point (decapsulation of ML-KEM-1024,
+/// 28 KiB burn).
+const unknown_kem_stack = 64 * 1024;
 
 pub const stack_bytes = struct {
     pub fn dh(comptime T: type) usize {
@@ -89,6 +105,20 @@ pub const stack_bytes = struct {
         if (T == std.crypto.aead.chacha_poly.ChaCha20Poly1305) return 1024;
         if (T == aesgcm.Aes256Gcm or T == std.crypto.aead.aes_gcm.Aes256Gcm) return 2048;
         return unknown_cipher_stack;
+    }
+
+    /// What a KEM's calls dirty below the caller's frame. The `mlkem` types
+    /// zero their own tree, but that zeroed band still lies below this
+    /// module's frame and the handshake burn must reach past it (else the
+    /// frames between the two are left; stack probe 2026-12-09): their
+    /// deepest self-burn (`mlkem` `burn.zig`: decapsulation 20/24/28 KiB for
+    /// k = 2/3/4) plus 4 KiB for their entry frames.
+    pub fn kem(comptime T: type) usize {
+        if (@hasDecl(T, "noise_stack_bytes")) return T.noise_stack_bytes;
+        if (T == mlkem.MLKem512) return 24 * 1024;
+        if (T == mlkem.MLKem768) return 28 * 1024;
+        if (T == mlkem.MLKem1024) return 32 * 1024;
+        return unknown_kem_stack;
     }
 
     pub fn hash(comptime T: type) usize {
@@ -122,9 +152,36 @@ const burn = @import("burn.zig");
 /// `pub const noise_stack_bytes` (the stack its calls dirty, ReleaseFast) so
 /// the dead-stack burns fit it; without it they assume `unknown_*_stack`.
 pub fn Suite(comptime DH: type, comptime Cipher: type, comptime Hash: type) type {
+    return HybridSuite(DH, void, Cipher, Hash);
+}
+
+/// A suite for the Noise HFS extension (hybrid forward secrecy, `noise_hfs`
+/// rev 1): `Suite` plus a KEM for the `e1`/`ekem1` tokens that the `hfs`
+/// pattern modifier adds (`patterns.withHfs`). The protocol name's DH section
+/// becomes `25519+MLKEM768` (HFS §5). `Kem` has the `mlkem` module's shape:
+/// `PublicKey.encoded_length`/`fromBytes`/`toBytes`/`encapsDeterministicInto`,
+/// `ciphertext_length`, `shared_length`, `seed_length`, `EncapsulatedSecret`,
+/// `KeyPair.generateDeterministicInto` and `SecretKey.decapsInto`.
+/// `Kem = void` is the classical `Suite`; its patterns must not carry the
+/// KEM tokens (`init` refuses them).
+///
+/// The session is as strong as the stronger of the DH and the KEM for
+/// forward secrecy: a recorded handshake needs both broken. Authentication
+/// stays classical (the static keys are DH keys).
+pub fn HybridSuite(comptime DH: type, comptime Kem: type, comptime Cipher: type, comptime Hash: type) type {
     return struct {
         /// The DH function type this suite was bound with (spec §4.1).
         pub const Dh = DH;
+        /// The KEM type of a hybrid suite (`void` for a classical one).
+        pub const KemFn = Kem;
+        /// Whether this suite carries a KEM (Noise HFS).
+        pub const has_kem = Kem != void;
+        /// HFS §3 `KEMPUBLICKEYLEN` (0 without a KEM).
+        pub const KEMPUBLEN = if (has_kem) Kem.PublicKey.encoded_length else 0;
+        /// HFS §3 `KEMCIPHERTEXTLEN` (0 without a KEM).
+        pub const KEMCTLEN = if (has_kem) Kem.ciphertext_length else 0;
+        /// The ephemeral KEM key pair type (`void` without a KEM).
+        pub const KemKeyPair = if (has_kem) Kem.KeyPair else void;
         /// The AEAD cipher type this suite was bound with (spec §4.2).
         pub const AeadCipher = Cipher;
         /// The hash function type this suite was bound with (spec §4.3).
@@ -139,12 +196,14 @@ pub fn Suite(comptime DH: type, comptime Cipher: type, comptime Hash: type) type
         pub const TAGLEN = Cipher.tag_length;
         /// The spec §8 name suffix this suite contributes:
         /// `"_25519_ChaChaPoly_SHA256"`.
-        pub const name_suffix = "_" ++ dhName(DH) ++ "_" ++ cipherName(Cipher) ++ "_" ++ hashName(Hash);
+        pub const name_suffix = "_" ++ dh_section ++ "_" ++ cipherName(Cipher) ++ "_" ++ hashName(Hash);
+        /// The DH section of the name: `25519`, or `25519+MLKEM768` (HFS §5).
+        const dh_section = if (has_kem) dhName(DH) ++ "+" ++ kemName(Kem) else dhName(DH);
 
         /// Whether a parsed protocol name (`patterns.parseProtocolName`)
-        /// names this suite's three algorithms.
+        /// names this suite's algorithms.
         pub fn matches(p: patterns.ProtocolName) bool {
-            return std.mem.eql(u8, p.dh, dhName(DH)) and
+            return std.mem.eql(u8, p.dh, dh_section) and
                 std.mem.eql(u8, p.cipher, cipherName(Cipher)) and
                 std.mem.eql(u8, p.hash, hashName(Hash));
         }
@@ -171,7 +230,14 @@ pub fn Suite(comptime DH: type, comptime Cipher: type, comptime Hash: type) type
 
         /// This suite's dead-stack burn sizes (`burn.Sizes`), from the stack
         /// its three primitives dirty (`stack_bytes`).
-        pub const burns = burn.Sizes.of(stack_bytes.dh(DH), stack_bytes.cipher(Cipher), stack_bytes.hash(Hash));
+        pub const burns = if (has_kem)
+            burn.Sizes.of(stack_bytes.dh(DH), stack_bytes.cipher(Cipher), stack_bytes.hash(Hash)).withKem(kem_burn)
+        else
+            burn.Sizes.of(stack_bytes.dh(DH), stack_bytes.cipher(Cipher), stack_bytes.hash(Hash));
+        /// The burn of one KEM step: the parsed public key, the
+        /// encapsulation result and the ciphertext live in that step's frame.
+        const kem_burn = if (has_kem) burn.Sizes.kemBurn(@sizeOf(Kem.PublicKey) +
+            @sizeOf(Kem.EncapsulatedSecret) + Kem.ciphertext_length + stack_bytes.kem(Kem)) else 0;
 
         /// Review 2026-10-08 (found through `bolt8`'s transport probe).
         /// `Cipher`'s encrypt/decrypt take the key BY VALUE (std's AEAD
@@ -525,6 +591,12 @@ pub fn Suite(comptime DH: type, comptime Cipher: type, comptime Hash: type) type
             rs: ?[DHLEN]u8 = null,
             /// The remote party's ephemeral public key, once known.
             re: ?[DHLEN]u8 = null,
+            /// HFS: this party's ephemeral KEM key pair (`e1`). Like `e`,
+            /// normally generated by `writeMessage` and pre-set only by the
+            /// vectors (`Keys.e1`). Wiped as soon as `ekem1` is decapsulated.
+            e1: if (has_kem) ?Kem.KeyPair else void = if (has_kem) null else {},
+            /// HFS: the remote party's ephemeral KEM public key, once known.
+            re1: if (has_kem) ?[KEMPUBLEN]u8 else void = if (has_kem) null else {},
             /// The embedded `SymmetricState` (spec §5.2).
             symmetric_state: SymmetricState = .{},
             /// `true` if this `HandshakeState` is the pattern's initiator.
@@ -543,14 +615,17 @@ pub fn Suite(comptime DH: type, comptime Cipher: type, comptime Hash: type) type
             /// patterns additionally `MixKey` every `e` public key).
             has_psk: bool = false,
 
-            /// Errors `writeMessage` can produce.
+            /// Errors `writeMessage` can produce. After `BufferTooSmall` the
+            /// state is unchanged (retry with a larger `out`); after any
+            /// other error the handshake is over: `abort` it.
             pub const WriteError = error{
                 /// The handshake already returned its transport states.
                 HandshakeComplete,
                 /// `out` cannot hold this handshake message.
                 BufferTooSmall,
                 /// A DH produced an all-zero/identity output (spec §4.1
-                /// allows rejecting these).
+                /// allows rejecting these); in a hybrid suite also: the
+                /// peer's `e1` key fails the KEM's key check (FIPS 203 §7.2).
                 DhFailed,
                 /// A `CipherState` nonce counter hit 2^64-1.
                 NonceExhausted,
@@ -594,6 +669,8 @@ pub fn Suite(comptime DH: type, comptime Cipher: type, comptime Hash: type) type
             pub const Keys = struct {
                 s: ?*const KeyPair = null,
                 e: ?*const KeyPair = null,
+                /// HFS: the ephemeral KEM key pair, the testing hook like `e`.
+                e1: if (has_kem) ?*const Kem.KeyPair else void = if (has_kem) null else {},
                 rs: ?[DHLEN]u8 = null,
                 re: ?[DHLEN]u8 = null,
                 psks: []const [32]u8 = &.{},
@@ -608,7 +685,9 @@ pub fn Suite(comptime DH: type, comptime Cipher: type, comptime Hash: type) type
                 /// The pattern breaks spec §7.3: a key sent twice, a DH
                 /// before both of its keys exist, no messages, a pre-message
                 /// token other than `e`/`s`, or a name too long for the
-                /// protocol-name buffer.
+                /// protocol-name buffer. Also: an HFS token in a suite
+                /// without a KEM, `e1` sent twice by one side, or `ekem1`
+                /// without the peer's `e1` before it (or twice).
                 InvalidPattern,
             };
 
@@ -658,9 +737,19 @@ pub fn Suite(comptime DH: type, comptime Cipher: type, comptime Hash: type) type
                     else => return error.InvalidPattern,
                 };
                 var psk_count: usize = 0;
+                var has_e1 = [2]bool{ false, false };
+                var has_ekem1 = false;
                 for (pattern.message_patterns, 0..) |mp, m| {
                     const sender: usize = m % 2;
                     for (mp) |t| switch (t) {
+                        .e1 => {
+                            if (!has_kem or has_e1[sender]) return error.InvalidPattern;
+                            has_e1[sender] = true;
+                        },
+                        .ekem1 => {
+                            if (!has_kem or has_ekem1 or !has_e1[1 - sender]) return error.InvalidPattern;
+                            has_ekem1 = true;
+                        },
                         .e => {
                             if (has_e[sender]) return error.InvalidPattern;
                             has_e[sender] = true;
@@ -725,6 +814,12 @@ pub fn Suite(comptime DH: type, comptime Cipher: type, comptime Hash: type) type
                     .initiator = initiator,
                     .pattern = pattern,
                     .psks = keys.psks,
+                };
+                if (has_kem) if (keys.e1) |p| {
+                    // Byte copy into place: no temporary of the secret key
+                    // in this frame.
+                    self.e1 = @as(Kem.KeyPair, undefined);
+                    @memcpy(std.mem.asBytes(&self.e1.?), std.mem.asBytes(p));
                 };
                 outer: for (pattern.message_patterns) |mp| for (mp) |t| {
                     if (t == .psk) {
@@ -794,8 +889,84 @@ pub fn Suite(comptime DH: type, comptime Cipher: type, comptime Hash: type) type
             /// for `getHandshakeHash`).
             fn wipe(self: *HandshakeState) void {
                 if (self.e != null) std.crypto.secureZero(u8, &self.e.?.secret_key);
+                if (has_kem) self.wipeE1();
                 std.crypto.secureZero(u8, &self.symmetric_state.ck);
                 self.symmetric_state.cipher_state.wipe();
+            }
+
+            fn wipeE1(self: *HandshakeState) void {
+                if (self.e1 != null) {
+                    std.crypto.secureZero(u8, std.mem.asBytes(&self.e1.?));
+                    self.e1 = null;
+                }
+            }
+
+            /// HFS §4 `ekem1` (sender): encapsulate to the peer's `e1` key
+            /// with 32 bytes of `random` (FIPS 203's `m`), send the
+            /// ciphertext with `EncryptAndHash`, then `MixKey` the KEM output.
+            fn kemEncapBody(self: *HandshakeState, random: std.Random, out: []u8) WriteError!void {
+                const pk = Kem.PublicKey.fromBytes(&self.re1.?) catch return error.DhFailed;
+                var m: [Kem.encaps_seed_length]u8 = undefined;
+                defer std.crypto.secureZero(u8, &m);
+                random.bytes(&m);
+                var es: Kem.EncapsulatedSecret = undefined;
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&es));
+                pk.encapsDeterministicInto(&m, &es);
+                try self.symmetric_state.encryptAndHash(&es.ciphertext, out);
+                self.symmetric_state.mixKey(&es.shared_secret);
+            }
+
+            /// HFS §4 `ekem1` (recipient): `DecryptAndHash` the ciphertext,
+            /// decapsulate with this party's `e1` key, `MixKey` the output;
+            /// the `e1` secret key is no longer needed and is wiped.
+            fn kemDecapBody(self: *HandshakeState, in: []const u8) ReadError!void {
+                var ct: [KEMCTLEN]u8 = undefined;
+                try self.symmetric_state.decryptAndHash(in, &ct);
+                var ss: [Kem.shared_length]u8 = undefined;
+                defer std.crypto.secureZero(u8, &ss);
+                self.e1.?.secret_key.decapsInto(&ct, &ss);
+                self.symmetric_state.mixKey(&ss);
+                self.wipeE1();
+            }
+
+            /// The FIPS 203 §7.2 check of a received `e1` key, so a bad key
+            /// fails the message that carried it.
+            fn kemCheckBody(pk_bytes: *const [KEMPUBLEN]u8) error{DhFailed}!void {
+                _ = Kem.PublicKey.fromBytes(pk_bytes) catch return error.DhFailed;
+            }
+
+            /// The length of the next message with a `payload_len`-byte
+            /// payload: each key is sent encrypted (tag included) once a key
+            /// exists, which a DH, a `psk`, an `ekem1` or, in a PSK pattern,
+            /// an `e` brings about.
+            fn messageLen(self: *const HandshakeState, payload_len: usize) usize {
+                var keyed = self.symmetric_state.cipher_state.hasKey();
+                const tag: usize = TAGLEN;
+                var n: usize = 0;
+                for (self.pattern.message_patterns[self.message_index]) |token| switch (token) {
+                    .e => {
+                        n += DHLEN;
+                        if (self.has_psk) keyed = true;
+                    },
+                    .s => n += DHLEN + if (keyed) tag else 0,
+                    .ee, .es, .se, .ss, .psk => keyed = true,
+                    .e1 => n += KEMPUBLEN + if (keyed) tag else 0,
+                    .ekem1 => {
+                        n += KEMCTLEN + if (keyed) tag else 0;
+                        keyed = true;
+                    },
+                };
+                return n + payload_len + if (keyed) tag else 0;
+            }
+
+            /// Abandon a handshake: zero the whole state, the ephemeral DH
+            /// and KEM key pairs and the chaining key included. Call it after
+            /// any `writeMessage`/`readMessage` error (the state is not
+            /// usable afterwards, spec §5.3) or to drop an unfinished
+            /// handshake; a completed one already wiped its key material.
+            pub fn abort(self: *HandshakeState) void {
+                std.crypto.secureZero(u8, std.mem.asBytes(self));
+                self.* = .{};
             }
 
             /// §5.3 `WriteMessage(payload)`: processes the next message
@@ -831,6 +1002,11 @@ pub fn Suite(comptime DH: type, comptime Cipher: type, comptime Hash: type) type
             ) WriteError!Step {
                 if (self.message_index >= self.pattern.message_patterns.len)
                     return error.HandshakeComplete;
+                // The whole message's size first, so `BufferTooSmall` leaves
+                // the state untouched and a retry with a larger `out` is the
+                // same message (review 2026-12-09: a token-by-token check
+                // mixed `e` into `h` twice on a retry).
+                if (out.len < self.messageLen(payload.len)) return error.BufferTooSmall;
                 var w: usize = 0;
                 for (self.pattern.message_patterns[self.message_index]) |token| {
                     switch (token) {
@@ -864,6 +1040,26 @@ pub fn Suite(comptime DH: type, comptime Cipher: type, comptime Hash: type) type
                             self.symmetric_state.mixKeyAndHash(&self.psks[self.psk_index]);
                             self.psk_index += 1;
                         },
+                        .e1 => if (has_kem) {
+                            if (self.e1 == null) {
+                                var seed: [Kem.seed_length]u8 = undefined;
+                                defer std.crypto.secureZero(u8, &seed);
+                                random.bytes(&seed);
+                                self.e1 = @as(Kem.KeyPair, undefined);
+                                Kem.KeyPair.generateDeterministicInto(&self.e1.?, &seed);
+                            }
+                            const n = KEMPUBLEN + self.symmetric_state.cipher_state.overhead();
+                            if (out.len < w + n) return error.BufferTooSmall;
+                            const pk = self.e1.?.public_key.toBytes();
+                            try self.symmetric_state.encryptAndHash(&pk, out[w..][0..n]);
+                            w += n;
+                        } else unreachable,
+                        .ekem1 => if (has_kem) {
+                            const n = KEMCTLEN + self.symmetric_state.cipher_state.overhead();
+                            if (out.len < w + n) return error.BufferTooSmall;
+                            try burn.run(kem_burn, WriteError!void, kemEncapBody, .{ self, random, out[w..][0..n] });
+                            w += n;
+                        } else unreachable,
                     }
                 }
                 const n = payload.len + self.symmetric_state.cipher_state.overhead();
@@ -931,6 +1127,21 @@ pub fn Suite(comptime DH: type, comptime Cipher: type, comptime Hash: type) type
                             self.symmetric_state.mixKeyAndHash(&self.psks[self.psk_index]);
                             self.psk_index += 1;
                         },
+                        .e1 => if (has_kem) {
+                            const n = KEMPUBLEN + self.symmetric_state.cipher_state.overhead();
+                            if (message.len < r + n) return error.MessageTooShort;
+                            var pk: [KEMPUBLEN]u8 = undefined;
+                            try self.symmetric_state.decryptAndHash(message[r..][0..n], &pk);
+                            r += n;
+                            try burn.run(kem_burn, error{DhFailed}!void, kemCheckBody, .{&pk});
+                            self.re1 = pk;
+                        } else unreachable,
+                        .ekem1 => if (has_kem) {
+                            const n = KEMCTLEN + self.symmetric_state.cipher_state.overhead();
+                            if (message.len < r + n) return error.MessageTooShort;
+                            try burn.run(kem_burn, ReadError!void, kemDecapBody, .{ self, message[r..][0..n] });
+                            r += n;
+                        } else unreachable,
                     }
                 }
                 const rest = message[r..];

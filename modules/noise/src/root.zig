@@ -17,7 +17,10 @@
 //! handshake-pattern *data* is the whole rev-34 catalog (one-way, fundamental
 //! and deferred patterns, spec §7), with PSK modifiers (§9) and protocol-name
 //! parsing (§8); `HandshakeState.init` validates a pattern against the keys a
-//! party holds (§7.3). 87 cacophony vectors run byte-exact. See `SPEC.md`.
+//! party holds (§7.3). 87 cacophony vectors run byte-exact. The Noise HFS
+//! extension (hybrid forward secrecy, `noise_hfs` rev 1) adds the `hfs`
+//! modifier and `HybridSuite` with ML-KEM; the libp2p PQ Noise vectors run
+//! byte-exact. See `SPEC.md`.
 //!
 //! Provenance: clean-room from the Noise Protocol Framework spec rev 34
 //! (noiseprotocol.org) — a public spec, not copyrightable expression, so no
@@ -29,11 +32,12 @@
 
 const std = @import("std");
 const chachapoly = @import("chachapoly");
+const mlkem = @import("mlkem");
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "Generic Noise Protocol Framework (spec rev 34) — all 38 one-way/fundamental/deferred patterns, PSK modifiers, protocol-name parsing, checked init, pluggable DH/AEAD/hash suite; cacophony vectors byte-exact.",
+    .doc = "Generic Noise Protocol Framework (spec rev 34) — all 38 one-way/fundamental/deferred patterns, PSK modifiers, Noise HFS hybrid (ML-KEM) handshakes, protocol-name parsing, checked init, pluggable DH/AEAD/hash suite; cacophony and libp2p PQ vectors byte-exact.",
     // The catalog's Platform cell. Prose, because it carries nuance the
     // `platform` enum below cannot -- "any (packer: linux)", "amd64 asm +
     // portable fallback". Rendered by `gen-catalog` alongside `doc`.
@@ -50,7 +54,8 @@ pub const meta = .{
     // official noise-c vectors are run under BOTH (see state.zig).
     // aesgcm: the spec §4.2 `AESGCM` cipher (std's is 2.6x slower on Zig 0.17,
     // #36256); std's `Aes256Gcm` is still accepted by `Suite`.
-    .deps = .{ "chachapoly", "aesgcm" },
+    // mlkem: the KEM of the hybrid (Noise HFS) suites, `HybridSuite`.
+    .deps = .{ "chachapoly", "aesgcm", "mlkem" },
 };
 
 pub const token = @import("token.zig");
@@ -65,9 +70,18 @@ pub const ProtocolName = patterns.ProtocolName;
 pub const PatternStorage = patterns.Storage;
 /// A catalog pattern with PSK modifiers, at comptime: `withPsk(patterns.XX, &.{3})`.
 pub const withPsk = patterns.withPsk;
+/// A catalog pattern with the Noise HFS `hfs` modifier, at comptime:
+/// `withHfs(patterns.XX)` is `XXhfs` (`-> e, e1` `<- e, ee, ekem1, s, es` `-> s, se`).
+pub const withHfs = patterns.withHfs;
 
 pub const state = @import("state.zig");
 pub const Suite = state.Suite;
+/// A Noise HFS (hybrid forward secrecy) suite: `Suite` plus a KEM.
+pub const HybridSuite = state.HybridSuite;
+/// The `mlkem` module's ML-KEM types, for binding a `HybridSuite`.
+pub const MLKem512 = mlkem.MLKem512;
+pub const MLKem768 = mlkem.MLKem768;
+pub const MLKem1024 = mlkem.MLKem1024;
 
 // ── convenience suite alias ──────────────────────────────────────────────
 //
@@ -103,6 +117,16 @@ pub const DefaultSuite = Suite(
     std.crypto.hash.sha2.Sha256,
 );
 
+/// `Noise_*hfs_25519+MLKEM768_ChaChaPoly_SHA256`: the default suite plus
+/// ML-KEM-768 for the `hfs` patterns (the libp2p PQ Noise handshake is
+/// `Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256` on this suite).
+pub const DefaultHfsSuite = HybridSuite(
+    std.crypto.dh.X25519,
+    mlkem.MLKem768,
+    ChaCha20Poly1305,
+    std.crypto.hash.sha2.Sha256,
+);
+
 // ── dark-tests aggregator (CONVENTIONS.md §6 step 3) ────────────────────
 //
 // A bare `pub const x = @import("x.zig")` re-export does NOT pull `x`'s
@@ -117,16 +141,18 @@ test {
     _ = @import("fuzz_test.zig");
     _ = @import("stackprobe_test.zig");
     _ = @import("stackprobe2_test.zig");
+    _ = @import("hfs_test.zig");
 }
 
-test "meta.deps is exactly {chachapoly, aesgcm} (the AEADs; NOT wireguard)" {
+test "meta.deps is exactly {chachapoly, aesgcm, mlkem} (the AEADs and the HFS KEM; NOT wireguard)" {
     // The point of the assertion has always been that `noise` does not depend
     // on `wireguard` (they are the framework and one hard-wired instantiation
-    // of it, not layers). `chachapoly` is the one permitted edge: the spec
-    // §4.2 AEAD implementation.
-    try std.testing.expectEqual(@as(usize, 2), meta.deps.len);
+    // of it, not layers). The permitted edges are primitives: the spec §4.2
+    // AEADs and the Noise HFS KEM.
+    try std.testing.expectEqual(@as(usize, 3), meta.deps.len);
     try std.testing.expectEqualStrings("chachapoly", meta.deps[0]);
     try std.testing.expectEqualStrings("aesgcm", meta.deps[1]);
+    try std.testing.expectEqualStrings("mlkem", meta.deps[2]);
 }
 
 test "DefaultSuite binds the chachapoly sibling, and the spec §8 name is unchanged by that" {

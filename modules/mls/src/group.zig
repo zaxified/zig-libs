@@ -1225,6 +1225,7 @@ pub fn Group(comptime S: type) type {
             try verifyLeafSignature(S, gpa, my_kp.leaf_node, .key_package, null, null);
 
             var enc_kp: S.Kem.KeyPair = undefined;
+            defer S.wipeKemKeyPair(&enc_kp);
             S.Kem.keyPairFromSecret(&enc_kp, params.encryption_priv) catch return error.PrivateKeyMismatch;
             if (!std.mem.eql(u8, my_kp.leaf_node.encryption_key, &enc_kp.public_key)) return error.PrivateKeyMismatch;
 
@@ -1405,6 +1406,7 @@ pub fn Group(comptime S: type) type {
             const slot = w.findSecret(&kp_ref) orelse return error.NoMatchingKeyPackage;
 
             var init_kp: S.Kem.KeyPair = undefined;
+            defer S.wipeKemKeyPair(&init_kp);
             S.Kem.keyPairFromSecret(&init_kp, params.init_priv) catch return error.PrivateKeyMismatch;
             if (!std.mem.eql(u8, my_kp.init_key, &init_kp.public_key)) return error.PrivateKeyMismatch;
 
@@ -1473,6 +1475,7 @@ pub fn Group(comptime S: type) type {
             // ── our own leaf, and the private keys that must match it.
             const my_index = try findOwnLeaf(gpa, &rt, my_leaf_encoded);
             var enc_kp: S.Kem.KeyPair = undefined;
+            defer S.wipeKemKeyPair(&enc_kp);
             S.Kem.keyPairFromSecret(&enc_kp, params.encryption_priv) catch return error.PrivateKeyMismatch;
             {
                 const leaf = (rt.nodes[my_index * 2].?).leaf;
@@ -2156,12 +2159,12 @@ pub fn Group(comptime S: type) type {
         /// i.e. the CURRENT one, which is why this is a method and not a
         /// free function.
         fn externalInitSecret(self: *const Self, kem_output: []const u8) ![S.Nh]u8 {
-            if (kem_output.len != S.Kem.Npk) return error.WrongKeyLength;
+            if (kem_output.len != S.Nenc) return error.WrongKeyLength;
             var kp: S.Kem.KeyPair = undefined;
-            defer std.crypto.secureZero(u8, &kp.secret_key);
+            defer S.wipeKemKeyPair(&kp);
             keyschedule.externalKeyPair(S, &self.secrets.external_secret, &kp);
             var out: [S.Nh]u8 = undefined;
-            try keyschedule.externalInitReceiver(S, kem_output[0..S.Kem.Npk].*, &kp, &out);
+            try keyschedule.externalInitReceiver(S, kem_output[0..S.Nenc].*, &kp, &out);
             return out;
         }
 
@@ -2618,6 +2621,7 @@ pub fn Group(comptime S: type) type {
                 // fail closed rather than accept `random`'s silent fallback.
                 try params.io.randomSecure(&path_secret_0);
                 var leaf_kp: S.Kem.KeyPair = undefined;
+                defer S.wipeKemKeyPair(&leaf_kp);
                 S.Kem.generateKeyPair(&leaf_kp, params.io);
 
                 staged = @as(treekem.Staged(S), undefined);
@@ -2779,13 +2783,15 @@ pub fn Group(comptime S: type) type {
                     .extension_data = tree_ext_bytes.?,
                 });
             }
-            var ext_pub_buf: [1 + S.Kem.Npk]u8 = undefined;
+            // An `opaque<V>`: a 1-, 2- or 4-byte varint length (an ML-KEM
+            // key, 1184+ bytes, needs 2).
+            var ext_pub_buf: [4 + S.Kem.Npk]u8 = undefined;
             if (params.include_external_pub) {
                 // §12.4.3.2's `ExternalPub` is a struct with one
                 // `HPKEPublicKey` field, i.e. an `opaque<V>` — so the
                 // extension body is length-prefixed, not a bare key.
                 var ext_kp: S.Kem.KeyPair = undefined;
-                defer std.crypto.secureZero(u8, &ext_kp.secret_key);
+                defer S.wipeKemKeyPair(&ext_kp);
                 keyschedule.externalKeyPair(S, &secrets.external_secret, &ext_kp);
                 var ext_w = codec.Writer.init(&ext_pub_buf);
                 try ext_w.writeVector(&ext_kp.public_key);
@@ -4085,8 +4091,10 @@ pub fn Group(comptime S: type) type {
                 .leaf => |l| l.encryption_key,
             };
             var node_secret: [S.Nh]u8 = undefined;
+            defer std.crypto.secureZero(u8, &node_secret);
             crypto.DeriveSecret(S, e.path_secret[0..S.Nh], "node", &node_secret) catch return false;
             var kp: S.Kem.KeyPair = undefined;
+            defer S.wipeKemKeyPair(&kp);
             S.Kem.deriveKeyPair(&kp, &node_secret);
             return std.mem.eql(u8, pub_key, &kp.public_key);
         }
@@ -9465,7 +9473,7 @@ fn SuiteClient(comptime P: type) type {
 
         /// A validly signed KeyPackage whose `init_key` or leaf
         /// `encryption_key` is not a point on the curve (the last byte of y
-        /// flipped).
+        /// flipped), or for a post-quantum suite not a canonical ML-KEM key.
         fn offCurve(arena: std.mem.Allocator, name: []const u8, seed: u8, which: enum { init, encryption }) !@This() {
             var c = try init(arena, name, seed);
             var init_kp: P.Kem.KeyPair = undefined;
@@ -9473,7 +9481,12 @@ fn SuiteClient(comptime P: type) type {
             var enc_kp: P.Kem.KeyPair = undefined;
             P.Kem.deriveKeyPair(&enc_kp, &@as([P.Kem.Nsk]u8, @splat(seed +% 128)));
             const kp_ptr = if (which == .init) &init_kp else &enc_kp;
-            kp_ptr.public_key[P.Kem.Npk - 1] ^= 1;
+            if (comptime @hasDecl(P.Kem, "Inner")) {
+                // A post-quantum key (`suite.PqKem`): the ML-KEM half's first
+                // 12-bit coefficient set to 0xfff >= q (FIPS 203 §7.2).
+                kp_ptr.public_key[0] = 0xff;
+                kp_ptr.public_key[1] |= 0x0f;
+            } else kp_ptr.public_key[P.Kem.Npk - 1] ^= 1;
             c.kp = try keypackage_mod.create(P, arena, .{
                 .signature_key_pair = &c.sig,
                 .init_key = init_kp.public_key,
@@ -10128,5 +10141,107 @@ test "mutation 2026-11-25: receivers apply §7.3 to joined trees, Commits, KeyPa
         try p.b.processCommit(.{ .commit_msg = c.commit });
         const leaf = p.b.ratchet_tree.leafNode(p.a.my_leaf_index).?;
         try testing.expectEqualStrings("alice-renamed", leaf.credential.basic);
+    }
+}
+
+test "PQ suites (draft-ietf-mls-pq-ciphersuites-08): Welcome, application data, a path Commit and an external join agree, every suite" {
+    // No published vectors exist for these suites; this pins that the KEM
+    // shape the module was written for (DH, Nenc = Npk, a literal key pair)
+    // is not assumed anywhere a group's life goes through: HPKE to an
+    // init_key (Welcome), to a leaf/parent key (UpdatePath, decryptPath),
+    // and the export-based external init (§8.3, kem_output of Nenc bytes).
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+    inline for (suite.pq_supported) |P| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const G = Group(P);
+        const C = SuiteClient(P);
+        const alice = try C.init(aa, "alice", 51);
+        const bob = try C.init(aa, "bob", 52);
+        const carol = try C.init(aa, "carol", 53);
+        const dave = try C.init(aa, "dave", 54);
+
+        var a: G = undefined;
+        try G.create(gpa, .{ .io = io, .group_id = "pq", .key_package_msg = alice.kp_msg, .encryption_priv = &alice.enc_priv }, &a);
+        defer a.deinit();
+        const c1 = try a.createCommit(gpa, .{ .io = io, .signature_key_pair = &alice.sig, .proposals = &.{
+            .{ .by_value = .{ .add = bob.kp } },
+            .{ .by_value = .{ .add = carol.kp } },
+        } });
+        defer c1.deinit(gpa);
+        var b: G = undefined;
+        try G.fromWelcome(gpa, .{ .welcome_msg = c1.welcome.?, .key_package_msg = bob.kp_msg, .init_priv = &bob.init_priv, .encryption_priv = &bob.enc_priv }, &b);
+        defer b.deinit();
+        var c: G = undefined;
+        try G.fromWelcome(gpa, .{ .welcome_msg = c1.welcome.?, .key_package_msg = carol.kp_msg, .init_priv = &carol.init_priv, .encryption_priv = &carol.enc_priv }, &c);
+        defer c.deinit();
+
+        // Bob commits with a path: alice and carol decrypt it (HPKE to
+        // their leaf or a parent key, kem_output of Nenc bytes).
+        const c2 = try b.createCommit(gpa, .{ .io = io, .signature_key_pair = &bob.sig, .include_external_pub = true });
+        defer c2.deinit(gpa);
+        try a.processCommit(.{ .commit_msg = c2.commit });
+        try c.processCommit(.{ .commit_msg = c2.commit });
+
+        // Dave joins from the published GroupInfo's external_pub.
+        var joined: G.ExternalJoin = undefined;
+        try G.joinByExternalCommit(gpa, gpa, .{ .io = io, .group_info_msg = c2.group_info, .key_package_msg = dave.kp_msg, .signature_key_pair = &dave.sig }, &joined);
+        defer joined.group.deinit();
+        defer joined.messages.deinit(gpa);
+        for ([_]*G{ &a, &b, &c }) |g| try g.processCommit(.{ .commit_msg = joined.messages.commit });
+
+        var want: [P.Nh]u8 = undefined;
+        joined.group.epochAuthenticator(&want);
+        for ([_]*G{ &a, &b, &c }) |g| {
+            try testing.expectEqual(joined.group.epoch, g.epoch);
+            var got: [P.Nh]u8 = undefined;
+            g.epochAuthenticator(&got);
+            try testing.expectEqualSlices(u8, &want, &got);
+        }
+        const m = try c.protectApplication(gpa, .{ .io = io, .signature_key_pair = &carol.sig, .data = "post-quantum" });
+        defer gpa.free(m);
+        const got = try joined.group.unprotectApplication(gpa, m);
+        defer got.deinit(gpa);
+        try testing.expectEqualSlices(u8, "post-quantum", got.data);
+    }
+}
+
+test "PQ suites: a non-canonical ML-KEM init_key or encryption_key is refused at admission (review R2 2026-12-09)" {
+    // Before hpke's PQ KEMs had `validatePublicKey`, `isUnusableHpkeKey`
+    // accepted every PQ key: a member could publish one no encapsulation
+    // accepts and block every Commit whose path reached it.
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+    inline for (suite.pq_supported) |P| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const G = Group(P);
+        const alice = try SuiteClient(P).init(aa, "alice", 71);
+        const good = try SuiteClient(P).init(aa, "good", 72);
+        const bad_init = try SuiteClient(P).offCurve(aa, "bad-init", 73, .init);
+        const bad_enc = try SuiteClient(P).offCurve(aa, "bad-enc", 74, .encryption);
+        try testing.expect(!isUnusableHpkeKey(P, good.kp.init_key));
+        try testing.expect(isUnusableHpkeKey(P, bad_init.kp.init_key));
+        try testing.expect(isUnusableHpkeKey(P, bad_enc.kp.leaf_node.encryption_key));
+
+        var a: G = undefined;
+        try G.create(gpa, .{ .io = io, .group_id = "pq-admit", .key_package_msg = alice.kp_msg, .encryption_priv = &alice.enc_priv }, &a);
+        defer a.deinit();
+        for ([_]keypackage_mod.KeyPackage{ bad_init.kp, bad_enc.kp }) |kp| {
+            const r = a.createCommit(gpa, .{ .io = io, .signature_key_pair = &alice.sig, .proposals = &.{.{ .by_value = .{ .add = kp } }} });
+            if (r) |c| {
+                c.deinit(gpa);
+                return error.TestUnexpectedResult;
+            } else |e| try testing.expectEqual(error.LeafNodeInvalid, e);
+        }
+        const c = try a.createCommit(gpa, .{ .io = io, .signature_key_pair = &alice.sig, .proposals = &.{.{ .by_value = .{ .add = good.kp } }} });
+        c.deinit(gpa);
     }
 }

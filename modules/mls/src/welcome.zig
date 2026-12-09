@@ -713,7 +713,7 @@ pub fn decryptGroupSecrets(
 ) ![]u8 {
     const tag_len = S.Aead.tag_length;
     if (ct.ciphertext.len < tag_len) return error.CiphertextTooShort;
-    if (ct.kem_output.len != S.Kem.Npk) return error.WrongKeyLength;
+    if (ct.kem_output.len != S.Nenc) return error.WrongKeyLength;
     var enc: S.Kem.EncappedKey = undefined;
     @memcpy(&enc, ct.kem_output);
 

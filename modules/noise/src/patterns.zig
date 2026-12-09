@@ -11,6 +11,15 @@
 //! run time; `parseProtocolName` splits a full `Noise_XXpsk3_25519_…` name.
 //! Every pattern is checked byte-exact against the cacophony vectors (see
 //! `state.zig`). The `fallback` modifier (§10.2) is not implemented.
+//!
+//! The `hfs` modifier (Noise HFS extension, rev 1, §5) adds the KEM tokens:
+//! `e1` directly after the first DH of the first message that sends `e` (or
+//! after that `e` when the message has no DH, so the KEM key is encrypted
+//! whenever a key exists), `ekem1` directly after the first `ee`. This is the
+//! rule's text, which snow implements the same way; the spec's example table
+//! disagrees with its own rule for `KKhfs` (`e, e1, es, ss`) and drops `ee`
+//! from `INhfs`, and those two rows are not followed. `withHfs` at comptime,
+//! `parse` at run time (`XXhfs`, `XXhfs+psk3`); one-way patterns refuse it.
 
 const std = @import("std");
 const Token = @import("token.zig").Token;
@@ -38,6 +47,13 @@ pub const HandshakePattern = struct {
 };
 
 // ── the catalog (spec §7.4–§7.6) ────────────────────────────────────────
+
+/// Whether a pattern name already carries a modifier (a lower-case letter
+/// after the catalog name: `XXpsk3`, `NNhfs`).
+fn hasModifier(name: []const u8) bool {
+    for (name) |c| if (std.ascii.isLower(c)) return true;
+    return false;
+}
 
 fn hp(comptime name: []const u8, comptime pre_i: []const Token, comptime pre_r: []const Token, comptime msgs: []const []const Token) HandshakePattern {
     return .{ .name = name, .pre_message_initiator = pre_i, .pre_message_responder = pre_r, .message_patterns = msgs };
@@ -135,14 +151,15 @@ pub fn byName(name: []const u8) ?HandshakePattern {
 /// four), and most tokens one message can carry once PSKs are added.
 pub const max_messages = 4;
 pub const max_tokens = 8;
-/// Longest pattern name a `Storage` holds (`X1X1psk0+psk1+psk2+psk3+psk4`).
+/// Longest pattern name a `Storage` holds (`X1X1hfs+psk0+psk1+psk2+psk3+psk4`).
 pub const max_name_len = 32;
 
 pub const ParseError = error{
-    /// Not a catalog name, or the modifier list is not `psk<n>[+psk<n>…]`.
+    /// Not a catalog name, or the modifier list is not `psk<n>`/`hfs`
+    /// joined by `+`.
     UnknownPattern,
-    /// `psk<n>` with `n` beyond the pattern's message count, or the same
-    /// position twice.
+    /// `psk<n>` with `n` beyond the pattern's message count, the same
+    /// position twice, `hfs` twice or on a one-way pattern.
     InvalidModifier,
     /// `fallback` (spec §10.2) and other modifiers this module does not
     /// implement.
@@ -160,15 +177,20 @@ pub const Storage = struct {
     /// `base` with a `psk` token at each of `positions` (spec §9.2:
     /// `psk0` first in the first message, `pskN` last in message N),
     /// named `base.name ++ "psk<n>+…"`.
-    pub fn applyPsk(self: *Storage, base: HandshakePattern, positions: []const u8) ParseError!HandshakePattern {
+    /// `base` may already carry modifiers (`XXhfs`); the new ones are joined
+    /// with `+` then (`XXhfs+psk3`). `base` may point into this `Storage`.
+    pub fn applyPsk(self: *Storage, base_in: HandshakePattern, positions: []const u8) ParseError!HandshakePattern {
+        var copy: Storage = undefined;
+        const base = copy.hold(base_in) orelse return error.InvalidModifier;
         const n = base.message_patterns.len;
-        if (n > max_messages) return error.InvalidModifier;
         var w: std.Io.Writer = .fixed(&self.name_buf);
         w.writeAll(base.name) catch return error.InvalidModifier;
+        const joined = hasModifier(base.name);
         for (positions, 0..) |pos, i| {
             if (pos > n) return error.InvalidModifier;
             for (positions[0..i]) |prev| if (prev == pos) return error.InvalidModifier;
-            w.print("{s}psk{d}", .{ if (i == 0) "" else "+", pos }) catch return error.InvalidModifier;
+            for (base.message_patterns) |mp| for (mp) |t| if (t == .psk) return error.InvalidModifier;
+            w.print("{s}psk{d}", .{ if (i == 0 and !joined) "" else "+", pos }) catch return error.InvalidModifier;
         }
         for (base.message_patterns, 0..) |mp, m| {
             var len: usize = 0;
@@ -195,8 +217,90 @@ pub const Storage = struct {
         };
     }
 
+    /// `base` with the `hfs` modifier (Noise HFS §5, placement in the file
+    /// header). `base` may already carry PSK modifiers and may point into
+    /// this `Storage`. One-way patterns and a second `hfs` are refused.
+    pub fn applyHfs(self: *Storage, base_in: HandshakePattern) ParseError!HandshakePattern {
+        var copy: Storage = undefined;
+        const base = copy.hold(base_in) orelse return error.InvalidModifier;
+        const n = base.message_patterns.len;
+        if (n < 2) return error.InvalidModifier;
+        for (base.message_patterns) |mp| for (mp) |t| if (t == .e1 or t == .ekem1) return error.InvalidModifier;
+        // Where each token goes: (message, index to insert before).
+        var e1_at: ?[2]usize = null;
+        for (base.message_patterns, 0..) |mp, m| {
+            const e_idx = std.mem.findScalar(Token, mp, .e) orelse continue;
+            const dh_idx: ?usize = for (mp, 0..) |t, i| {
+                if (t == .ee or t == .es or t == .se or t == .ss) break i;
+            } else null;
+            e1_at = .{ m, (dh_idx orelse e_idx) + 1 };
+            break;
+        }
+        var ekem1_at: ?[2]usize = null;
+        for (base.message_patterns, 0..) |mp, m| {
+            const ee_idx = std.mem.findScalar(Token, mp, .ee) orelse continue;
+            ekem1_at = .{ m, ee_idx + 1 };
+            break;
+        }
+        const at_e1 = e1_at orelse return error.InvalidModifier;
+        const at_ekem1 = ekem1_at orelse return error.InvalidModifier;
+
+        var w: std.Io.Writer = .fixed(&self.name_buf);
+        w.print("{s}{s}hfs", .{ base.name, if (hasModifier(base.name)) "+" else "" }) catch return error.InvalidModifier;
+        for (base.message_patterns, 0..) |mp, m| {
+            var len: usize = 0;
+            for (mp, 0..) |t, i| {
+                for ([_][2]usize{ at_e1, at_ekem1 }, [_]Token{ .e1, .ekem1 }) |at, kt| {
+                    if (at[0] == m and at[1] == i) {
+                        if (len == max_tokens) return error.InvalidModifier;
+                        self.tokens[m][len] = kt;
+                        len += 1;
+                    }
+                }
+                if (len == max_tokens) return error.InvalidModifier;
+                self.tokens[m][len] = t;
+                len += 1;
+            }
+            for ([_][2]usize{ at_e1, at_ekem1 }, [_]Token{ .e1, .ekem1 }) |at, kt| {
+                if (at[0] == m and at[1] == mp.len) {
+                    if (len == max_tokens) return error.InvalidModifier;
+                    self.tokens[m][len] = kt;
+                    len += 1;
+                }
+            }
+            self.slices[m] = self.tokens[m][0..len];
+        }
+        return .{
+            .name = w.buffered(),
+            .pre_message_initiator = base.pre_message_initiator,
+            .pre_message_responder = base.pre_message_responder,
+            .message_patterns = self.slices[0..n],
+        };
+    }
+
+    /// A copy of `p` backed by this `Storage` (so `p` may point into the
+    /// `Storage` being written); null if it does not fit.
+    fn hold(self: *Storage, p: HandshakePattern) ?HandshakePattern {
+        if (p.message_patterns.len > max_messages or p.name.len > max_name_len) return null;
+        @memcpy(self.name_buf[0..p.name.len], p.name);
+        for (p.message_patterns, 0..) |mp, m| {
+            if (mp.len > max_tokens) return null;
+            @memcpy(self.tokens[m][0..mp.len], mp);
+            self.slices[m] = self.tokens[m][0..mp.len];
+        }
+        return .{
+            .name = self.name_buf[0..p.name.len],
+            .pre_message_initiator = p.pre_message_initiator,
+            .pre_message_responder = p.pre_message_responder,
+            .message_patterns = self.slices[0..p.message_patterns.len],
+        };
+    }
+
     /// The pattern a spec name denotes: a catalog name optionally followed
-    /// by PSK modifiers, `"XX"`, `"XXpsk3"`, `"NNpsk0+psk2"`.
+    /// by modifiers joined with `+`: `"XX"`, `"XXpsk3"`, `"NNpsk0+psk2"`,
+    /// `"XXhfs"`, `"XXhfs+psk3"`. The name is kept as written (it is hashed
+    /// into the handshake, so `XXpsk3+hfs` and `XXhfs+psk3` are different
+    /// protocols with the same tokens).
     pub fn parse(self: *Storage, name: []const u8) ParseError!HandshakePattern {
         // The base name is the catalog name followed by nothing or by a
         // modifier (which starts lower-case). At most one catalog name
@@ -211,8 +315,14 @@ pub const Storage = struct {
         if (mods.len == 0) return base;
         var positions: [max_messages + 1]u8 = undefined;
         var np: usize = 0;
+        var hfs = false;
         var it = std.mem.splitScalar(u8, mods, '+');
         while (it.next()) |m| {
+            if (std.mem.eql(u8, m, "hfs")) {
+                if (hfs) return error.InvalidModifier;
+                hfs = true;
+                continue;
+            }
             // Any other lower-case modifier (`fallback`, §10.2) is
             // UnsupportedModifier.
             if (!std.mem.startsWith(u8, m, "psk") or m.len != 4 or !std.ascii.isDigit(m[3]))
@@ -221,7 +331,15 @@ pub const Storage = struct {
             positions[np] = m[3] - '0';
             np += 1;
         }
-        return self.applyPsk(base, positions[0..np]);
+        if (name.len > max_name_len) return error.InvalidModifier;
+        // A `psk` token is not a DH, so `hfs` places `e1`/`ekem1` the same
+        // whichever modifier is applied first: apply the PSKs, then `hfs`,
+        // then keep the name as written.
+        var p = if (np == 0) base else try self.applyPsk(base, positions[0..np]);
+        if (hfs) p = try self.applyHfs(p);
+        @memcpy(self.name_buf[0..name.len], name);
+        p.name = self.name_buf[0..name.len];
+        return p;
     }
 };
 
@@ -231,9 +349,25 @@ pub fn withPsk(comptime base: HandshakePattern, comptime positions: []const u8) 
     return comptime buildWithPsk(base, positions);
 }
 
+/// `base` with the `hfs` modifier, built at comptime: `withHfs(XX)` is
+/// `XXhfs`, `withPsk(withHfs(XX), &.{3})` is `XXhfs+psk3`.
+pub fn withHfs(comptime base: HandshakePattern) HandshakePattern {
+    return comptime freeze(blk: {
+        var st: Storage = .{};
+        break :blk .{ st.applyHfs(base) catch |e| @compileError("noise.withHfs: " ++ @errorName(e)), base };
+    });
+}
+
 fn buildWithPsk(comptime base: HandshakePattern, comptime positions: []const u8) HandshakePattern {
     var st: Storage = .{};
     const p = st.applyPsk(base, positions) catch |e| @compileError("noise.withPsk: " ++ @errorName(e));
+    return freeze(.{ p, base });
+}
+
+/// A comptime pattern copied out of the `Storage` it was built in.
+fn freeze(comptime pb: struct { HandshakePattern, HandshakePattern }) HandshakePattern {
+    const p = pb[0];
+    const base = pb[1];
     var msgs: [p.message_patterns.len][]const Token = undefined;
     for (p.message_patterns, 0..) |mp, i| {
         const frozen = mp[0..mp.len].*;

@@ -431,6 +431,7 @@ test {
     _ = @import("kat_commit_test.zig");
     _ = @import("stackprobe_test.zig");
     _ = @import("stackprobe2_test.zig");
+    _ = @import("stackprobe_pq_test.zig");
     _ = @import("wipespy_test.zig");
 }
 

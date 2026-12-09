@@ -528,13 +528,13 @@ fn externalInitSenderBody(comptime S: type, external_pub: S.Kem.PublicKey, io: s
 pub fn externalInitSenderDeterministic(
     comptime S: type,
     external_pub: S.Kem.PublicKey,
-    ephemeral: *const S.Kem.KeyPair,
+    ephemeral: *const hpke.schedule.Ephemeral(S.Kem),
     out: *ExternalInit(S),
 ) @TypeOf(externalInitSenderDetBody(S, external_pub, ephemeral, out)) {
     return burn.run(burn.kem_burn, @TypeOf(externalInitSenderDetBody(S, external_pub, ephemeral, out)), externalInitSenderDetBody, .{ S, external_pub, ephemeral, out });
 }
 
-fn externalInitSenderDetBody(comptime S: type, external_pub: S.Kem.PublicKey, ephemeral: *const S.Kem.KeyPair, out: *ExternalInit(S)) !void {
+fn externalInitSenderDetBody(comptime S: type, external_pub: S.Kem.PublicKey, ephemeral: *const hpke.schedule.Ephemeral(S.Kem), out: *ExternalInit(S)) !void {
     var setup: hpke.Setup(S.Kem, S.Aead, S.Nh) = undefined;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&setup.context));
     try hpke.schedule.setupBaseSDeterministic(S.Kem, S.Aead, S.Nh, &setup, external_pub, ephemeral, "");
@@ -1187,4 +1187,17 @@ test "§8.3: sender and receiver derive the same init_secret, and it is bound to
     var wrong: [TestSuite.Nh]u8 = undefined;
     try externalInitReceiver(TestSuite, sent.kem_output, &other_group, &wrong);
     try testing.expect(!std.mem.eql(u8, &sent.init_secret, &wrong));
+}
+
+test "§8.3 external init under a post-quantum suite: the deterministic sender takes the KEM's encapsulation randomness and the receiver agrees" {
+    const PS = suite.Mls128XWingAes128GcmSha256Ed25519;
+    var group_key: PS.Kem.KeyPair = undefined;
+    externalKeyPair(PS, &@as([PS.Nh]u8, @splat(3)), &group_key);
+    const eph: hpke.schedule.Ephemeral(PS.Kem) = @splat(0x44);
+    var sent: ExternalInit(PS) = undefined;
+    try externalInitSenderDeterministic(PS, group_key.public_key, &eph, &sent);
+    try testing.expectEqual(@as(usize, 1120), sent.kem_output.len);
+    var got: [PS.Nh]u8 = undefined;
+    try externalInitReceiver(PS, sent.kem_output, &group_key, &got);
+    try testing.expectEqualSlices(u8, &sent.init_secret, &got);
 }

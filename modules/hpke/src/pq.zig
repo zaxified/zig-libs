@@ -117,6 +117,15 @@ fn MlKemKem(comptime K: type, comptime id: suite.KemId, comptime burn_bytes: usi
             return encapDeterministic(out, pkR, &eph);
         }
 
+        /// Admission check of a public key someone else published: refuses
+        /// exactly the keys `encap` would (FIPS 203 §7.2's modulus check), so
+        /// a consumer can turn such a key away where it arrives instead of at
+        /// the first encapsulation to it — `dhkem`'s `validatePublicKey`
+        /// shape. Public data: not constant time.
+        pub fn validatePublicKey(pk: *const PublicKey) error{DeserializeError}!void {
+            _ = K.PublicKey.fromBytes(pk) catch return error.DeserializeError;
+        }
+
         /// A non-canonical encapsulation key (a coefficient >= q, FIPS 203
         /// §7.2's modulus check) is `DeserializeError`.
         pub fn encapDeterministic(out: *Encapped, pkR: PublicKey, eph: *const Ephemeral) EncapError!void {
@@ -163,6 +172,11 @@ const X25519Group = struct {
     fn dh(sk: *const [Nscalar]u8, point: *const [Npoint]u8, out: *[Nscalar]u8) error{ DhFailed, DeserializeError }!void {
         out.* = X25519.scalarmult(sk.*, point.*) catch return error.DhFailed;
     }
+    /// A low-order point makes every DH the identity (`dh`'s `DhFailed`);
+    /// a fixed public scalar finds it.
+    fn validatePoint(point: *const [Npoint]u8) error{DeserializeError}!void {
+        _ = X25519.scalarmult(@splat(0x5a), point.*) catch return error.DeserializeError;
+    }
 };
 
 fn NistGroup(comptime Curve: type, comptime n_candidates: usize) type {
@@ -193,6 +207,9 @@ fn NistGroup(comptime Curve: type, comptime n_candidates: usize) type {
             const q = Curve.fromSec1(point) catch return error.DeserializeError;
             const s = q.mul(sk.*, .big) catch return error.DhFailed;
             out.* = s.affineCoordinates().x.toBytes(.big);
+        }
+        fn validatePoint(point: *const [Npoint]u8) error{DeserializeError}!void {
+            _ = Curve.fromSec1(point) catch return error.DeserializeError;
         }
     };
 }
@@ -298,6 +315,16 @@ fn HybridKem(
             return encapDeterministic(out, pkR, &eph);
         }
 
+        /// Admission check of a public key someone else published: refuses
+        /// exactly the keys `encap` would — a non-canonical ML-KEM half, a
+        /// curve point off the curve (or not SEC1 uncompressed), an X25519
+        /// point of low order — all as `DeserializeError`. Public data: not
+        /// constant time.
+        pub fn validatePublicKey(pk: *const PublicKey) error{DeserializeError}!void {
+            _ = K.PublicKey.fromBytes(pk[0..K.PublicKey.encoded_length]) catch return error.DeserializeError;
+            try G.validatePoint(pk[K.PublicKey.encoded_length..][0..G.Npoint]);
+        }
+
         /// `DeserializeError`: a non-canonical ML-KEM key or a curve point off
         /// the curve; `DhFailed`: a low-order X25519 point, the identity, or an
         /// `eph` none of whose curve candidates is a valid scalar
@@ -396,4 +423,42 @@ test "hybrid encapDeterministic: an ephemeral with no valid curve candidate is D
     var ss: [32]u8 = undefined;
     try K.decap(&ss, out.enc, &kp);
     try testing.expectEqualSlices(u8, &out.shared_secret, &ss);
+}
+
+test "PQ validatePublicKey: refuses exactly what encap refuses (non-canonical ML-KEM half, off-curve point, low-order X25519)" {
+    inline for (.{ MlKem512Kem, MlKem768Kem, MlKem1024Kem, MlKem768P256Kem, MlKem1024P384Kem, MlKem768X25519Kem }) |K| {
+        var kp: K.KeyPair = undefined;
+        K.deriveKeyPair(&kp, "validate");
+        try K.validatePublicKey(&kp.public_key);
+        var out: K.Encapped = undefined;
+        var eph: K.Ephemeral = @splat(0x11);
+        // ML-KEM half: the first 12-bit coefficient set to 0xfff >= q.
+        var bad = kp.public_key;
+        bad[0] = 0xff;
+        bad[1] |= 0x0f;
+        try testing.expectError(error.DeserializeError, K.validatePublicKey(&bad));
+        try testing.expectError(error.DeserializeError, K.encapDeterministic(&out, bad, &eph));
+        if (comptime K.Npk != mlkem_pk_len(K)) {
+            // The curve half.
+            bad = kp.public_key;
+            const t = bad[mlkem_pk_len(K)..];
+            if (comptime K.kem_id == @backingInt(suite.KemId.mlkem768_x25519)) {
+                @memset(t, 0); // the identity: low order
+                try testing.expectError(error.DeserializeError, K.validatePublicKey(&bad));
+                try testing.expectError(error.DhFailed, K.encapDeterministic(&out, bad, &eph));
+            } else {
+                t[t.len - 1] ^= 1; // y no longer on the curve
+                try testing.expectError(error.DeserializeError, K.validatePublicKey(&bad));
+                try testing.expectError(error.DeserializeError, K.encapDeterministic(&out, bad, &eph));
+            }
+        }
+    }
+}
+
+fn mlkem_pk_len(comptime K: type) usize {
+    return switch (K.kem_id) {
+        @backingInt(suite.KemId.ml_kem_512) => mlkem.MLKem512.PublicKey.encoded_length,
+        @backingInt(suite.KemId.ml_kem_768), @backingInt(suite.KemId.mlkem768_p256), @backingInt(suite.KemId.mlkem768_x25519) => mlkem.MLKem768.PublicKey.encoded_length,
+        else => mlkem.MLKem1024.PublicKey.encoded_length,
+    };
 }
