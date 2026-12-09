@@ -54,6 +54,11 @@ pub const update_burn = if (soft) soft_burn else 1024;
 /// blocks (decryptCts measured 1359 B deep at a 1024 B burn).
 pub const cts_burn = if (soft) soft_burn else 1536;
 
+/// `CtsEncryptor`/`CtsDecryptor` `encrypt`/`decrypt`: `cts_burn` minus the key
+/// schedule (the schedule lives in the caller's struct): the body plus the
+/// stolen tail's two blocks; sized by `stackprobe_test.zig`.
+pub const cts_keyed_burn = if (soft) soft_burn else 1024;
+
 /// std's software AES backend (bitsliced rounds, packed keys in the context:
 /// 15 x 256 B for AES-256), the same test as `aesct.soft_backend`. There the
 /// contexts and std's bitsliced batches make every body ~20 KiB deep

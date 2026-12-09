@@ -221,12 +221,24 @@ fn encryptCtsBody(
     in: []const u8,
     out: []u8,
 ) CtsError!usize {
+    const ctx = aesct.For(Aes).initEnc(key.*); // lengths checked in the shared body
+    return encryptCtsWith(&ctx, variant, iv, in, out);
+}
+
+/// The CTS encrypt body over an expanded schedule: shared by the one-shot
+/// `encryptCts` and `CtsEncryptor`.
+fn encryptCtsWith(
+    ctx: anytype,
+    variant: CtsVariant,
+    iv: [block_len]u8,
+    in: []const u8,
+    out: []u8,
+) CtsError!usize {
     if (in.len < block_len) return error.TooShort;
     if (out.len < in.len) return error.BufferTooSmall;
-    const ctx = aesct.For(Aes).initEnc(key.*);
     var chain = iv;
     if (in.len == block_len) {
-        encryptChain(&ctx, &chain, in, out);
+        encryptChain(ctx, &chain, in, out);
         return in.len;
     }
     // n blocks, the last one d octets long; the first n-2 are plain CBC.
@@ -236,7 +248,7 @@ fn encryptCtsBody(
     // Not inlined: with the chain loop folded into this body the same 61 blocks
     // ran ~18% slower (1.22x OpenSSL, perf: 94% of the body's samples in that
     // loop; 1.02x as its own function). Code layout, no change in what runs.
-    @call(.never_inline, encryptChain, .{ &ctx, &chain, in[0..head], out[0..head] });
+    @call(.never_inline, encryptChain, .{ ctx, &chain, in[0..head], out[0..head] });
     var p_last: [block_len]u8 = @splat(0);
     @memcpy(p_last[0..d], in[head + block_len ..][0..d]);
     var c_prev: [block_len]u8 = @as(V, in[head..][0..block_len].*) ^ @as(V, chain);
@@ -282,12 +294,24 @@ fn decryptCtsBody(
     in: []const u8,
     out: []u8,
 ) CtsError!usize {
+    const ctx = aesct.For(Aes).initDec(key.*); // lengths checked in the shared body
+    return decryptCtsWith(&ctx, variant, iv, in, out);
+}
+
+/// The CTS decrypt body over an expanded schedule: shared by the one-shot
+/// `decryptCts` and `CtsDecryptor`.
+fn decryptCtsWith(
+    ctx: anytype,
+    variant: CtsVariant,
+    iv: [block_len]u8,
+    in: []const u8,
+    out: []u8,
+) CtsError!usize {
     if (in.len < block_len) return error.TooShort;
     if (out.len < in.len) return error.BufferTooSmall;
-    const ctx = aesct.For(Aes).initDec(key.*);
     var chain = iv;
     if (in.len == block_len) {
-        decryptChain(&ctx, &chain, in, out);
+        decryptChain(ctx, &chain, in, out);
         return in.len;
     }
     const n = (in.len + block_len - 1) / block_len;
@@ -308,7 +332,7 @@ fn decryptCtsBody(
         @memcpy(c_prev[0..d], in[head..][0..d]);
         c_last = in[head + d ..][0..block_len].*;
     }
-    decryptChain(&ctx, &chain, in[0..head], out[0..head]);
+    decryptChain(ctx, &chain, in[0..head], out[0..head]);
     // D(C_n) = C_{n-1} ^ (P_n* || 0...): its tail IS the stolen tail of C_{n-1}.
     var z: [block_len]u8 = undefined;
     ctx.decrypt(&z, &c_last);
@@ -318,6 +342,82 @@ fn decryptCtsBody(
     out[head..][0..block_len].* = @as(V, p_prev) ^ @as(V, chain);
     for (out[head + block_len ..][0..d], z[0..d], c_prev[0..d]) |*o, a, b| o.* = a ^ b;
     return in.len;
+}
+
+/// Keyed CTS encryption: the key schedule is expanded once and reused for any
+/// number of messages (Go/RustCrypto-style keyed object; the one-shot
+/// `encryptCts` expands the key on every call). One WHOLE message per `encrypt`
+/// call with its own IV: ciphertext stealing is not streamable (the last two
+/// blocks are only known at the end), so there is no `update` and no chain kept
+/// between calls. The struct holds the AES round keys (Z3, CONVENTIONS §2.1:
+/// not wiped by `encrypt`); `wipe()` zeroes them when done.
+pub fn CtsEncryptor(comptime Aes: type) type {
+    return struct {
+        const Self = @This();
+        ctx: @TypeOf(Aes.initEnc(undefined)),
+
+        /// The schedule by value. Its first round keys ARE key bytes, so the
+        /// returned copy can outlive the burn in this frame; where that
+        /// matters, `initInto` writes it straight into the caller's struct.
+        pub fn init(key: *const [Aes.key_bits / 8]u8) Self {
+            var self: Self = undefined;
+            initInto(&self, key);
+            return self;
+        }
+
+        pub fn initInto(out: *Self, key: *const [Aes.key_bits / 8]u8) void {
+            burn.run(burn.schedule_burn, void, initBody, .{ out, key });
+        }
+        fn initBody(out: *Self, key: *const [Aes.key_bits / 8]u8) void {
+            out.* = .{ .ctx = aesct.For(Aes).initEnc(key.*) };
+        }
+
+        /// Encrypt one whole message `in` (any length >= `block_len`) under
+        /// `iv` into `out` (at least as long; may be `in` itself, not a partial
+        /// overlap). Returns `in.len`. Same result as `encryptCts` with the key.
+        pub fn encrypt(self: *const Self, variant: CtsVariant, iv: [block_len]u8, in: []const u8, out: []u8) CtsError!usize {
+            return burn.run(burn.cts_keyed_burn, CtsError!usize, encryptCtsWith, .{ &self.ctx, variant, iv, in, out });
+        }
+
+        /// Zero the round keys (opt-in, see the type's doc).
+        pub fn wipe(self: *Self) void {
+            std.crypto.secureZero(u8, std.mem.asBytes(self));
+        }
+    };
+}
+
+/// Keyed CTS decryption, the mirror of `CtsEncryptor` (same `init`/`initInto`/
+/// `encrypt`-shaped `decrypt`/`wipe` contract; one whole message per call).
+pub fn CtsDecryptor(comptime Aes: type) type {
+    return struct {
+        const Self = @This();
+        ctx: @TypeOf(Aes.initDec(undefined)),
+
+        /// The schedule by value; see `CtsEncryptor.init` for the caveat.
+        pub fn init(key: *const [Aes.key_bits / 8]u8) Self {
+            var self: Self = undefined;
+            initInto(&self, key);
+            return self;
+        }
+
+        pub fn initInto(out: *Self, key: *const [Aes.key_bits / 8]u8) void {
+            burn.run(burn.schedule_burn, void, initBody, .{ out, key });
+        }
+        fn initBody(out: *Self, key: *const [Aes.key_bits / 8]u8) void {
+            out.* = .{ .ctx = aesct.For(Aes).initDec(key.*) };
+        }
+
+        /// Decrypt one whole message `in` (any length >= `block_len`) produced
+        /// with the same `variant` and `iv`; `out` may be `in` itself.
+        /// Unauthenticated, like all of CBC (see `decryptCts`).
+        pub fn decrypt(self: *const Self, variant: CtsVariant, iv: [block_len]u8, in: []const u8, out: []u8) CtsError!usize {
+            return burn.run(burn.cts_keyed_burn, CtsError!usize, decryptCtsWith, .{ &self.ctx, variant, iv, in, out });
+        }
+
+        pub fn wipe(self: *Self) void {
+            std.crypto.secureZero(u8, std.mem.asBytes(self));
+        }
+    };
 }
 
 // ── Incremental CBC (Go `cipher.BlockMode`, RustCrypto `cbc::Encryptor`) ────
@@ -1299,6 +1399,54 @@ test "CTS: RFC 3962 (CS3) and OpenSSL (CS1) vectors, CS2 between them, both dire
     var cbc: [16]u8 = undefined;
     _ = try encrypt(Aes128, &cts_key, zero_iv, cts_msg[0..16], &cbc);
     try testing.expectEqualSlices(u8, &cbc, &out);
+}
+
+test "CtsEncryptor/CtsDecryptor: keyed == one-shot, all variants, 16..80 and long, in place, context reuse" {
+    var key256: [32]u8 = undefined;
+    for (&key256, 0..) |*b, i| b.* = @truncate(i *% 7 +% 3);
+    var msg: [2100]u8 = undefined;
+    for (&msg, 0..) |*b, i| b.* = @truncate(i *% 31 +% 5);
+    inline for (.{ Aes128, Aes256 }) |Aes| {
+        const key: *const [Aes.key_bits / 8]u8 = key256[0 .. Aes.key_bits / 8];
+        const ke = CtsEncryptor(Aes).init(key);
+        const kd = CtsDecryptor(Aes).init(key);
+        var lens: [65 + 5]usize = undefined;
+        for (0..65) |i| lens[i] = 16 + i;
+        lens[65..].* = .{ 255, 256, 257, 1000, 2100 };
+        inline for (.{ CtsVariant.cs1, CtsVariant.cs2, CtsVariant.cs3 }) |variant| {
+            // One context, many messages, a different IV each.
+            for (lens, 0..) |len, k| {
+                var iv: [16]u8 = undefined;
+                for (&iv, 0..) |*b, i| b.* = @truncate(i +% k *% 11);
+                var want: [2100]u8 = undefined;
+                var got: [2100]u8 = undefined;
+                _ = try encryptCts(Aes, variant, key, iv, msg[0..len], &want);
+                try testing.expectEqual(len, try ke.encrypt(variant, iv, msg[0..len], &got));
+                try testing.expectEqualSlices(u8, want[0..len], got[0..len]);
+                // In place.
+                @memcpy(got[0..len], msg[0..len]);
+                _ = try ke.encrypt(variant, iv, got[0..len], got[0..len]);
+                try testing.expectEqualSlices(u8, want[0..len], got[0..len]);
+                // Decrypt: separate buffer, then in place.
+                var pt: [2100]u8 = undefined;
+                try testing.expectEqual(len, try kd.decrypt(variant, iv, want[0..len], &pt));
+                try testing.expectEqualSlices(u8, msg[0..len], pt[0..len]);
+                _ = try kd.decrypt(variant, iv, want[0..len], want[0..len]);
+                try testing.expectEqualSlices(u8, msg[0..len], want[0..len]);
+            }
+        }
+        var out: [16]u8 = undefined;
+        const iv: [16]u8 = @splat(0);
+        try testing.expectError(error.TooShort, ke.encrypt(.cs3, iv, msg[0..15], &out));
+        try testing.expectError(error.TooShort, kd.decrypt(.cs1, iv, "", &out));
+        try testing.expectError(error.BufferTooSmall, ke.encrypt(.cs1, iv, msg[0..17], &out));
+        try testing.expectError(error.BufferTooSmall, kd.decrypt(.cs2, iv, msg[0..17], &out));
+        // initInto + wipe.
+        var w: CtsEncryptor(Aes) = undefined;
+        CtsEncryptor(Aes).initInto(&w, key);
+        w.wipe();
+        try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&w), 0));
+    }
 }
 
 test "ANSI X9.23: pad layout, round trip, refusals" {

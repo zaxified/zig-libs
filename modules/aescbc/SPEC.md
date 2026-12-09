@@ -73,6 +73,9 @@ pub fn StreamDecryptor(comptime Aes: type, comptime padding: Padding) type; // h
 pub const CtsVariant = enum { cs1, cs2, cs3 };
 pub fn encryptCts(comptime Aes: type, variant: CtsVariant, key, iv, plaintext, out) CtsError!usize;
 pub fn decryptCts(comptime Aes: type, variant: CtsVariant, key, iv, ciphertext, out) CtsError!usize;
+// Keyed (2026-12-09): key schedule once, one whole message + IV per call (CTS is not streamable).
+pub fn CtsEncryptor(comptime Aes: type) type; // init(key) / initInto(out, key) / encrypt(self, variant, iv, in, out) CtsError!usize / wipe()
+pub fn CtsDecryptor(comptime Aes: type) type; // same, decrypt(self, variant, iv, in, out)
 
 // The other schemes RustCrypto's block-padding ships.
 pub const paddedLen = paddedLenPkcs7; // PKCS#7, X9.23, ISO 10126, ISO 7816: always 1..16 more
@@ -277,4 +280,5 @@ Run with `scripts/modtest aescbc`; the deterministic fuzz drivers run as `AESCBC
 
 ## Backlog / deferred
 
-- **Keyed CTS context** (key schedule once, like `Encryptor`): the one-shot `encryptCts`/`decryptCts` expand the key and burn 1.5 KiB per call; at 1.02× / 1.02× OpenSSL on 1000 B (2026-11-25) there is no measured gap left to close.
+None open. Done 2026-12-09: the keyed CTS context (`CtsEncryptor`/`CtsDecryptor`, key schedule once, one message + IV per call).
+
