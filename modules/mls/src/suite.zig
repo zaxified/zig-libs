@@ -47,6 +47,20 @@ pub const CipherSuiteId = enum(u16) {
     mls_256_dhkemp521_aes256gcm_sha512_p521 = 0x0005,
     mls_256_dhkemx448_chacha20poly1305_sha512_ed448 = 0x0006,
     mls_256_dhkemp384_aes256gcm_sha384_p384 = 0x0007,
+    // draft-ietf-mls-pq-ciphersuites-08 §3.1: values REQUESTED from IANA,
+    // not yet assigned (OpenMLS 0.10 still uses private ones, its issue
+    // #2348). They may move before the RFC.
+    mls_128_mlkem768x25519_aes128gcm_sha256_ed25519 = 0x0010,
+    mls_128_mlkem768x25519_aes256gcm_sha384_ed25519 = 0x0011,
+    mls_128_mlkem768p256_aes128gcm_sha256_p256 = 0x0012,
+    mls_128_mlkem768p256_aes256gcm_sha384_p256 = 0x0013,
+    mls_192_mlkem1024p384_aes256gcm_sha384_p384 = 0x0014,
+    mls_128_mlkem768_aes256gcm_sha384_ed25519 = 0x0015,
+    mls_128_mlkem768_aes256gcm_sha384_p256 = 0x0016,
+    mls_192_mlkem1024_aes256gcm_sha384_p384 = 0x0017,
+    mls_128_mlkem768x25519_chacha20poly1305_sha384_mldsa44 = 0x0020,
+    mls_192_mlkem768_aes256gcm_sha384_mldsa65 = 0x0021,
+    mls_256_mlkem1024_aes256gcm_sha384_mldsa87 = 0x0022,
     _,
 };
 
@@ -125,6 +139,29 @@ pub fn CipherSuite(
         /// The signature private key width as the interop vectors carry it:
         /// the RFC 8032 seed for EdDSA, the big-endian scalar for ECDSA.
         pub const Nssk = if (sig_is_ecdsa) Sig.SecretKey.encoded_length else Sig.KeyPair.seed_length;
+        /// The KEM's encapsulated-key width (`kem_output`): `Npk` for a
+        /// DHKEM, the ciphertext (plus the curve point) for ML-KEM and the
+        /// hybrids, which is NOT `Npk`.
+        pub const Nenc = @typeInfo(Kem_.EncappedKey).array.len;
+
+        /// A KEM key pair from its serialized private key and its public
+        /// key (a receiver's own leaf): the two fields of a DHKEM pair; a
+        /// KEM whose pair holds more (the ML-KEM expansion, `PqKem`) builds
+        /// it from the private key.
+        pub fn kemKeyPairFromParts(out: *Kem_.KeyPair, sk: *const [Kem_.Nsk]u8, pk: *const [Kem_.Npk]u8) @TypeOf(kemKeyPairFromPartsBody(out, sk, pk)) {
+            return burn.run(burn.kem_burn, @TypeOf(kemKeyPairFromPartsBody(out, sk, pk)), kemKeyPairFromPartsBody, .{ out, sk, pk });
+        }
+
+        fn kemKeyPairFromPartsBody(out: *Kem_.KeyPair, sk: *const [Kem_.Nsk]u8, pk: *const [Kem_.Npk]u8) !void {
+            if (@hasDecl(Kem_, "fromParts")) return Kem_.fromParts(out, sk, pk);
+            out.* = .{ .secret_key = sk.*, .public_key = pk.* };
+        }
+
+        /// Zero a KEM key pair (all of it: an ML-KEM pair also holds the
+        /// expanded secret key).
+        pub fn wipeKemKeyPair(kp: *Kem_.KeyPair) void {
+            std.crypto.secureZero(u8, std.mem.asBytes(kp));
+        }
 
         /// One encoded signature: `Nx` bytes of room, `len` of them used.
         pub const SignatureBytes = struct {
@@ -373,6 +410,145 @@ pub const Mls256X448ChaCha20Poly1305Sha512Ed448 = CipherSuite(
     .mls_256_dhkemx448_chacha20poly1305_sha512_ed448,
 );
 
+// ── post-quantum KEM suites (draft-ietf-mls-pq-ciphersuites-08) ─────────
+
+/// One of `hpke`'s post-quantum KEMs (draft-ietf-hpke-pq: ML-KEM-768/1024
+/// and the hybrids MLKEM768-X25519 = X-Wing, MLKEM768-P256, MLKEM1024-P384)
+/// in the KEM shape the rest of this module uses: a `KeyPair` with the
+/// serialized private key in `secret_key` (the KEM's seed, which is what
+/// draft-ietf-hpke-pq serializes) next to the expanded key `decap` needs,
+/// `keyPairFromSecret`, `fromParts`. Everything else is `hpke`'s.
+pub fn PqKem(comptime K: type) type {
+    return struct {
+        pub const Inner = K;
+        pub const kem_id = K.kem_id;
+        pub const Nsecret = K.Nsecret;
+        pub const Npk = K.Npk;
+        pub const Nsk = K.Nsk;
+        pub const Nenc = K.Nenc;
+        pub const PublicKey = K.PublicKey;
+        pub const EncappedKey = K.EncappedKey;
+        pub const Ephemeral = K.Ephemeral;
+        pub const Encapped = K.Encapped;
+
+        pub const KeyPair = struct {
+            /// The serialized private key (draft-ietf-hpke-pq: the seed).
+            secret_key: [Nsk]u8,
+            public_key: PublicKey,
+            inner: K.KeyPair,
+        };
+
+        fn fill(out: *KeyPair) void {
+            out.secret_key = out.inner.seed;
+            out.public_key = out.inner.public_key;
+        }
+
+        // Every secret-touching entry below runs one frame down under
+        // `burn.kem_burn` (the module's secret-API rule); `hpke`/`mlkem`
+        // burn their own, deeper frames.
+
+        pub fn generateKeyPair(out: *KeyPair, io: std.Io) void {
+            burn.run(burn.kem_burn, void, generateKeyPairBody, .{ out, io });
+        }
+
+        fn generateKeyPairBody(out: *KeyPair, io: std.Io) void {
+            K.generateKeyPair(&out.inner, io);
+            fill(out);
+        }
+
+        pub fn deriveKeyPair(out: *KeyPair, ikm: []const u8) void {
+            burn.run(burn.kem_burn, void, deriveKeyPairBody, .{ out, ikm });
+        }
+
+        fn deriveKeyPairBody(out: *KeyPair, ikm: []const u8) void {
+            K.deriveKeyPair(&out.inner, ikm);
+            fill(out);
+        }
+
+        /// Any `Nsk` bytes are a seed, so this cannot fail (the error union
+        /// is the DHKEMs' shape).
+        pub fn keyPairFromSecret(out: *KeyPair, sk: *const [Nsk]u8) error{}!void {
+            burn.run(burn.kem_burn, void, keyPairFromSecretBody, .{ out, sk });
+        }
+
+        fn keyPairFromSecretBody(out: *KeyPair, sk: *const [Nsk]u8) void {
+            K.fromSeed(&out.inner, sk);
+            fill(out);
+        }
+
+        /// The pair of a receiver's private key, checked against the public
+        /// key it is supposed to belong to.
+        pub fn fromParts(out: *KeyPair, sk: *const [Nsk]u8, pk: *const [Npk]u8) error{PrivateKeyMismatch}!void {
+            return burn.run(burn.kem_burn, error{PrivateKeyMismatch}!void, fromPartsBody, .{ out, sk, pk });
+        }
+
+        fn fromPartsBody(out: *KeyPair, sk: *const [Nsk]u8, pk: *const [Npk]u8) error{PrivateKeyMismatch}!void {
+            K.fromSeed(&out.inner, sk);
+            fill(out);
+            if (!std.mem.eql(u8, &out.public_key, pk)) {
+                std.crypto.secureZero(u8, std.mem.asBytes(out));
+                return error.PrivateKeyMismatch;
+            }
+        }
+
+        pub fn generateEphemeral(out: *Ephemeral, io: std.Io) void {
+            K.generateEphemeral(out, io);
+        }
+
+        pub fn encap(out: *Encapped, pkR: PublicKey, io: std.Io) @TypeOf(K.encap(out, pkR, io)) {
+            return K.encap(out, pkR, io);
+        }
+
+        pub fn encapDeterministic(out: *Encapped, pkR: PublicKey, eph: *const Ephemeral) @TypeOf(K.encapDeterministic(out, pkR, eph)) {
+            return K.encapDeterministic(out, pkR, eph);
+        }
+
+        pub fn decap(out: *[Nsecret]u8, enc: EncappedKey, skR: *const KeyPair) @TypeOf(K.decap(out, enc, &skR.inner)) {
+            return burn.run(burn.kem_burn, @TypeOf(K.decap(out, enc, &skR.inner)), decapBody, .{ out, enc, skR });
+        }
+
+        fn decapBody(out: *[Nsecret]u8, enc: EncappedKey, skR: *const KeyPair) @TypeOf(K.decap(out, enc, &skR.inner)) {
+            return K.decap(out, enc, &skR.inner);
+        }
+    };
+}
+
+const HkdfSha384 = std.crypto.kdf.hkdf.Hkdf(std.crypto.auth.hmac.sha2.HmacSha384);
+const Sha384 = std.crypto.hash.sha2.Sha384;
+
+/// `0x0010` = `MLS_128_MLKEM768X25519_AES128GCM_SHA256_Ed25519`: X-Wing
+/// (KEM `0x647a`) + HKDF-SHA256 + AES-128-GCM + SHA-256 + Ed25519.
+pub const Mls128XWingAes128GcmSha256Ed25519 = CipherSuite(PqKem(hpke.MlKem768X25519Kem), aesgcm.Aes128Gcm, std.crypto.kdf.hkdf.HkdfSha256, std.crypto.hash.sha2.Sha256, std.crypto.sign.Ed25519, .mls_128_mlkem768x25519_aes128gcm_sha256_ed25519);
+/// `0x0011` = `MLS_128_MLKEM768X25519_AES256GCM_SHA384_Ed25519`.
+pub const Mls128XWingAes256GcmSha384Ed25519 = CipherSuite(PqKem(hpke.MlKem768X25519Kem), aesgcm.Aes256Gcm, HkdfSha384, Sha384, std.crypto.sign.Ed25519, .mls_128_mlkem768x25519_aes256gcm_sha384_ed25519);
+/// `0x0012` = `MLS_128_MLKEM768P256_AES128GCM_SHA256_P256` (KEM `0x0050`).
+pub const Mls128MlKem768P256Aes128GcmSha256P256 = CipherSuite(PqKem(hpke.MlKem768P256Kem), aesgcm.Aes128Gcm, std.crypto.kdf.hkdf.HkdfSha256, std.crypto.hash.sha2.Sha256, p256.EcdsaP256Sha256, .mls_128_mlkem768p256_aes128gcm_sha256_p256);
+/// `0x0013` = `MLS_128_MLKEM768P256_AES256GCM_SHA384_P256`.
+pub const Mls128MlKem768P256Aes256GcmSha384P256 = CipherSuite(PqKem(hpke.MlKem768P256Kem), aesgcm.Aes256Gcm, HkdfSha384, Sha384, p256.EcdsaP256Sha256, .mls_128_mlkem768p256_aes256gcm_sha384_p256);
+/// `0x0014` = `MLS_192_MLKEM1024P384_AES256GCM_SHA384_P384` (KEM `0x0051`).
+pub const Mls192MlKem1024P384Aes256GcmSha384P384 = CipherSuite(PqKem(hpke.MlKem1024P384Kem), aesgcm.Aes256Gcm, HkdfSha384, Sha384, p384.EcdsaP384Sha384, .mls_192_mlkem1024p384_aes256gcm_sha384_p384);
+/// `0x0015` = `MLS_128_MLKEM768_AES256GCM_SHA384_Ed25519` (KEM `0x0041`).
+pub const Mls128MlKem768Aes256GcmSha384Ed25519 = CipherSuite(PqKem(hpke.MlKem768Kem), aesgcm.Aes256Gcm, HkdfSha384, Sha384, std.crypto.sign.Ed25519, .mls_128_mlkem768_aes256gcm_sha384_ed25519);
+/// `0x0016` = `MLS_128_MLKEM768_AES256GCM_SHA384_P256`.
+pub const Mls128MlKem768Aes256GcmSha384P256 = CipherSuite(PqKem(hpke.MlKem768Kem), aesgcm.Aes256Gcm, HkdfSha384, Sha384, p256.EcdsaP256Sha256, .mls_128_mlkem768_aes256gcm_sha384_p256);
+/// `0x0017` = `MLS_192_MLKEM1024_AES256GCM_SHA384_P384` (KEM `0x0042`).
+pub const Mls192MlKem1024Aes256GcmSha384P384 = CipherSuite(PqKem(hpke.MlKem1024Kem), aesgcm.Aes256Gcm, HkdfSha384, Sha384, p384.EcdsaP384Sha384, .mls_192_mlkem1024_aes256gcm_sha384_p384);
+
+/// The post-quantum KEM suites of draft-ietf-mls-pq-ciphersuites-08 this
+/// module instantiates (the ML-DSA ones, `0x0020`-`0x0022`, are not yet).
+/// Kept apart from `supported`: RFC 9420's interop vectors cover none of
+/// them, and their code points are requested, not assigned.
+pub const pq_supported = .{
+    Mls128XWingAes128GcmSha256Ed25519,
+    Mls128XWingAes256GcmSha384Ed25519,
+    Mls128MlKem768P256Aes128GcmSha256P256,
+    Mls128MlKem768P256Aes256GcmSha384P256,
+    Mls192MlKem1024P384Aes256GcmSha384P384,
+    Mls128MlKem768Aes256GcmSha384Ed25519,
+    Mls128MlKem768Aes256GcmSha384P256,
+    Mls192MlKem1024Aes256GcmSha384P384,
+};
+
 /// The suite a caller with no suite-negotiation needs of its own should
 /// reach for first — RFC 9420 §16.1's mandatory-to-implement `0x0001`.
 pub const default = Mls128X25519Aes128GcmSha256Ed25519;
@@ -534,4 +710,47 @@ test "default suite: hash() is plain SHA-256" {
 test "mutation 2026-11-25: Ed448 PublicKey.fromBytes refuses a 57-byte string that is not a curve point" {
     const bad: [57]u8 = @splat(0xff);
     if (Ed448.PublicKey.fromBytes(bad)) |_| return error.TestUnexpectedResult else |_| {}
+}
+
+test "PQ suites: draft-ietf-mls-pq-ciphersuites-08 Table 2 (KEM, KDF, AEAD, hash per value) and the widths" {
+    const rows = .{
+        .{ Mls128XWingAes128GcmSha256Ed25519, 0x0010, 0x647a, 32, 16 },
+        .{ Mls128XWingAes256GcmSha384Ed25519, 0x0011, 0x647a, 48, 32 },
+        .{ Mls128MlKem768P256Aes128GcmSha256P256, 0x0012, 0x0050, 32, 16 },
+        .{ Mls128MlKem768P256Aes256GcmSha384P256, 0x0013, 0x0050, 48, 32 },
+        .{ Mls192MlKem1024P384Aes256GcmSha384P384, 0x0014, 0x0051, 48, 32 },
+        .{ Mls128MlKem768Aes256GcmSha384Ed25519, 0x0015, 0x0041, 48, 32 },
+        .{ Mls128MlKem768Aes256GcmSha384P256, 0x0016, 0x0041, 48, 32 },
+        .{ Mls192MlKem1024Aes256GcmSha384P384, 0x0017, 0x0042, 48, 32 },
+    };
+    inline for (rows) |r| {
+        const S = r[0];
+        try testing.expectEqual(@as(u16, r[1]), @backingInt(S.id));
+        try testing.expectEqual(@as(u16, r[2]), S.Kem.kem_id);
+        try testing.expectEqual(@as(usize, r[3]), S.Nh);
+        try testing.expectEqual(@as(usize, r[4]), S.Nk);
+        // The 768 KEMs' encapsulation is not the public key's width (the
+        // 1024 ones happen to match: 1568 = 1568, +97 for P-384).
+        try testing.expectEqual(r[2] == 0x0051 or r[2] == 0x0042, S.Nenc == S.Kem.Npk);
+    }
+    // X-Wing: 1216-byte public key, 1120-byte encapsulation, 32-byte seed.
+    try testing.expectEqual(@as(usize, 1216), Mls128XWingAes128GcmSha256Ed25519.Kem.Npk);
+    try testing.expectEqual(@as(usize, 1120), Mls128XWingAes128GcmSha256Ed25519.Nenc);
+    try testing.expectEqual(@as(usize, 32), Mls128XWingAes128GcmSha256Ed25519.Kem.Nsk);
+    try testing.expectEqual(@as(usize, 64), Mls128MlKem768Aes256GcmSha384Ed25519.Kem.Nsk);
+}
+
+test "PqKem: the seed is the serialized private key; fromParts refuses a key that is not the public key's" {
+    const K = PqKem(hpke.MlKem768X25519Kem);
+    var a: K.KeyPair = undefined;
+    K.deriveKeyPair(&a, "ikm");
+    var b: K.KeyPair = undefined;
+    try K.keyPairFromSecret(&b, &a.secret_key);
+    try testing.expectEqualSlices(u8, &a.public_key, &b.public_key);
+    var c: K.KeyPair = undefined;
+    try K.fromParts(&c, &a.secret_key, &a.public_key);
+    var other = a.public_key;
+    other[0] ^= 1;
+    try testing.expectError(error.PrivateKeyMismatch, K.fromParts(&c, &a.secret_key, &other));
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&c), 0));
 }

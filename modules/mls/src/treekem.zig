@@ -762,10 +762,8 @@ fn processUpdatePathBody(
                 .parent => return error.Malformed,
             };
             if (pk.len != S.Kem.Npk) return error.WrongKeyLength;
-            key_pair = .{
-                .secret_key = receiver.encryption_priv[0..S.Kem.Nsk].*,
-                .public_key = pk[0..S.Kem.Npk].*,
-            };
+            key_pair = @as(S.Kem.KeyPair, undefined);
+            S.kemKeyPairFromParts(&key_pair.?, receiver.encryption_priv[0..S.Kem.Nsk], pk[0..S.Kem.Npk]) catch return error.WrongKeyLength;
             ct_pos = i;
             break :outer;
         }
@@ -776,20 +774,24 @@ fn processUpdatePathBody(
             if (kps.path_secret.len != S.Nh) return error.WrongKeyLength;
             var node_secret: [S.Nh]u8 = undefined;
             try crypto.DeriveSecret(S, kps.path_secret[0..S.Nh], "node", &node_secret);
-            var derived_kp: S.Kem.KeyPair = undefined;
-            S.Kem.deriveKeyPair(&derived_kp, &node_secret);
-            key_pair = derived_kp;
+            defer std.crypto.secureZero(u8, &node_secret);
+            key_pair = @as(S.Kem.KeyPair, undefined);
+            S.Kem.deriveKeyPair(&key_pair.?, &node_secret);
             ct_pos = i;
             break :outer;
         }
     }
-    const kp = key_pair orelse return error.Malformed; // no resolution entry we can decrypt
+    // The node's private key (a leaf's own, or one derived from a path
+    // secret): wiped on every way out (it was not before 2026-12-09).
+    defer if (key_pair) |*k| S.wipeKemKeyPair(k);
+    if (key_pair == null) return error.Malformed; // no resolution entry we can decrypt
+    const kp = &key_pair.?;
 
     // §7.5 (decrypt) step 3: DecryptWithLabel the selected ciphertext.
     const ct = update_path.nodes[overlap].encrypted_path_secret[ct_pos];
-    if (ct.kem_output.len != S.Kem.Npk) return error.Malformed;
+    if (ct.kem_output.len != S.Nenc) return error.Malformed;
     if (ct.ciphertext.len != S.Nh + S.Aead.tag_length) return error.Malformed;
-    const enc: S.Kem.EncappedKey = ct.kem_output[0..S.Kem.Npk].*;
+    const enc: S.Kem.EncappedKey = ct.kem_output[0..S.Nenc].*;
     var path_secret: [S.Nh]u8 = undefined;
     // Exactly-sized heap scratch rather than `crypto.DecryptWithLabel`'s
     // fixed stack buffer: the context here is a serialized `GroupContext`,
@@ -798,7 +800,7 @@ fn processUpdatePathBody(
     // below cannot swallow a buffer-size error as a decryption failure.
     const ctx_scratch = try allocator.alloc(u8, try crypto.encryptContextLen("UpdatePathNode", group_context));
     defer allocator.free(ctx_scratch);
-    crypto.DecryptWithLabelScratch(S, enc, &kp, "UpdatePathNode", group_context, ct.ciphertext, &path_secret, ctx_scratch) catch
+    crypto.DecryptWithLabelScratch(S, enc, kp, "UpdatePathNode", group_context, ct.ciphertext, &path_secret, ctx_scratch) catch
         return error.Malformed; // AEAD/decap failure = reject (Error has no HPKE-specific member)
 
     // §7.4/§7.5 steps 4-6: walk the chain up the filtered direct path,
