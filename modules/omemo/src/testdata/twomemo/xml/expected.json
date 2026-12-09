@@ -1,0 +1,171 @@
+{
+ "bundle": {
+  "ik": "H8FqQcnk+KLUJ1Un5CZFY0ZqgI6TDgYprvUFEBcwZ0A=",
+  "prekeys": [
+   {
+    "id": 1,
+    "key": "DyxUse1v7rW/k1qFWDu4xhuJGOqy00vi8/cFoghCYmo="
+   },
+   {
+    "id": 2,
+    "key": "f0bam4PbLfpvZA6m3FYqt2SfEjokjy5jMpdGgRTG3xE="
+   },
+   {
+    "id": 3,
+    "key": "qXQx1+AfMCBm1DWji/NaSh3QmpTn1jfpG/JwEj+KBEU="
+   },
+   {
+    "id": 4,
+    "key": "BisNhink1RCQ2nPfm/FdJ4MIvh6ycYk8J1+aoOH/PVo="
+   },
+   {
+    "id": 5,
+    "key": "a0Lnt+JdAR5U8xadY+Wz2O8Dcrvq4zj4+LvabAT9khc="
+   },
+   {
+    "id": 6,
+    "key": "kUGVIwT4s0o5n+0Fqpd0Kw7boRX0rJy3NicQvqe2u20="
+   },
+   {
+    "id": 7,
+    "key": "Y1s42iEMgDY97i/s4OS4OZJvCsLZCfecRebJIf6q+kM="
+   },
+   {
+    "id": 8,
+    "key": "SCIelsShsjft5rbZyxf764oz+mhZ2R+CTINqsX7C0zM="
+   },
+   {
+    "id": 9,
+    "key": "VXbz0xNQGwke33oz4sTGLZTDNmgF0rxbT7TkUREUvAc="
+   },
+   {
+    "id": 10,
+    "key": "K9KtUYvjKbqgQDoaVZbwmQNdO7k7ngO5KRL+Dynuwz4="
+   },
+   {
+    "id": 11,
+    "key": "Cewtz7leWlRvfelyEVSKHrOqLpznYY8z1jIvIblnVC8="
+   },
+   {
+    "id": 12,
+    "key": "pR2hQHrhhUzojO/vhdESzuxaa7POk795Uy+c5sofuT0="
+   },
+   {
+    "id": 13,
+    "key": "lLQG4LeQcl18IJgdXkZ4bm5r/07qvrlHnls311J5xWg="
+   },
+   {
+    "id": 14,
+    "key": "K64ahr+FPpdbsTKzoxcQ7sqGrpNtbnfobrHG4GgyYCE="
+   },
+   {
+    "id": 15,
+    "key": "PwJZxRLturKRD8J3NFOShFnCLcp6FL+Yq0EmR8Jox3E="
+   },
+   {
+    "id": 16,
+    "key": "GHgHUYrR/FM9hkM2+rHvYmGgzv+6xCKuOY7+i0FgBlg="
+   },
+   {
+    "id": 17,
+    "key": "SExHOfleR7QCxfqHem4hs3xvflL8NdB7pd37TUZYZBM="
+   },
+   {
+    "id": 18,
+    "key": "T/SZl9QskH2Mgk92TSmYrKPMBtEQRDIE6Zzuv1IzNzU="
+   },
+   {
+    "id": 19,
+    "key": "+A9V3rowZbrl63DiR3juVzuExCpA2wj9RSuvMn98OQU="
+   },
+   {
+    "id": 20,
+    "key": "6jnz7JFn6tOb6aGuDZ/yZnoVjYKR8SAouGhFaoE3WhQ="
+   },
+   {
+    "id": 21,
+    "key": "pFfnp7mGl3QBSOihi0r2v2kl1o4+w9yyR0/Qq7efNlI="
+   },
+   {
+    "id": 22,
+    "key": "SjzO/Q9vhLmjL9sr/W2Drx+OUgIYOkt6x8wY9pdi8nY="
+   },
+   {
+    "id": 23,
+    "key": "O03SaaHCWse3J8jA7nfgbvUXrhXLvdIxlwWZZ5seTDY="
+   },
+   {
+    "id": 24,
+    "key": "Rb/DkqpBo5LhfQs2tZF194Nvxkgj9dhmOQwLBNrAOF0="
+   },
+   {
+    "id": 25,
+    "key": "4ZMLAbqH4Zae3qauNlO98ZPjUBAJNkQAJna/8cBIyk0="
+   },
+   {
+    "id": 26,
+    "key": "pA8Yhhu7kkL4y5Zw0RbZ+AP/aqWnNcC/EUNkzgrYHTc="
+   },
+   {
+    "id": 27,
+    "key": "o+Ik8YkRUI9RBW/IOqGgrArqVmmLoK9E1XaeOjz+iGE="
+   },
+   {
+    "id": 28,
+    "key": "zdiH0UW80jq29rMcXYRIOSFY4TDig7lXlhyrBVbuUBo="
+   },
+   {
+    "id": 29,
+    "key": "aFVnoE0z6nKo097HyQwUyMNWoh2hOgHvFrBrrGLFKyE="
+   },
+   {
+    "id": 30,
+    "key": "1Njp6cZ5NHhOQU3EDrsGn/7sGb9OZ6BlODbFYMf1Gxw="
+   }
+  ],
+  "spk": "pTcjn1z+tfRaPrqI3N1jzpZF/fdDH7j/nG+wMP9kAFA=",
+  "spk_id": 1,
+  "spks": "B3+cQbLY/c4zr4fdEMwcEmm/DHM2+yuzRvYvYsI90EobssmsGFLRBXEH32O4n6EvT8Bz4aX5WhneINTpHwqgCw=="
+ },
+ "devices": [
+  {
+   "id": 4223,
+   "label": null,
+   "labelsig": null
+  },
+  {
+   "id": 12345,
+   "label": "Gajim on <Ubuntu> & \"Linux\"",
+   "labelsig": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw=="
+  },
+  {
+   "id": 31415,
+   "label": "Gajim on Android",
+   "labelsig": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+fw=="
+  }
+ ],
+ "message": {
+  "keys": [
+   {
+    "jid": "juliet@capulet.lit",
+    "kex": false,
+    "key": "ChDIPbAAlwWfU5GBmLiGR2avEmgIABADGiAn6o5wSiI6tBfJ1md+KSaTW4uGvONo8wud6VolhISFbCJAMXJEKl6Rspu/UJX7ZZq/jLU4EVe6tplIULII1XkMtTGBl2w++tkvY1ugAqQFmHxJVDAmQ/tQ1A5YfEWin4C69g==",
+    "rid": 12321
+   },
+   {
+    "jid": "juliet@capulet.lit",
+    "kex": true,
+    "key": "CAUQARog3k7g40kmNkmBHnitoB9zT4E5r9Hj95TplSY0UMouYNAiIMHvW6RUR1MfvrsPrsHs1yH5LLeCnQyE/QHEgrUCluxhKnwKEJEXzTppHAagEGTNxYddc9QSaAgAEAAaIH6CRG3ADLBKpNM84WryQTUTx74dZZLWk1xORi0Hv+IHIkAp9cP5kQ0H6a6PyyoMQxKqfwF5EeVrvx1DqvKBr2Xvnow1X6Jp3x+/wl0dTZv5z7Lz2ZtzVmC8L+udEsG9ncyS",
+    "rid": 31415
+   },
+   {
+    "jid": "romeo@montague.lit",
+    "kex": false,
+    "key": "ChDIPbAAlwWfU5GBmLiGR2avEmgIABADGiAn6o5wSiI6tBfJ1md+KSaTW4uGvONo8wud6VolhISFbCJAMXJEKl6Rspu/UJX7ZZq/jLU4EVe6tplIULII1XkMtTGBl2w++tkvY1ugAqQFmHxJVDAmQ/tQ1A5YfEWin4C69g==",
+    "rid": 1337
+   }
+  ],
+  "payload": "vMCRMiIvEDLUG+HzGn7Qr0mpU9MBxil8tfwuwVa3aGk=",
+  "sid": 27183
+ }
+}
