@@ -27,6 +27,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const ct = @import("ct.zig");
+/// The safegcd inverse mod p (see `modinv.zig`).
+const SafegcdP = @import("modinv.zig").Safegcd(std.math.maxInt(u521));
 const NonCanonicalError = std.crypto.errors.NonCanonicalError;
 const NotSquareError = std.crypto.errors.NotSquareError;
 
@@ -283,9 +285,29 @@ pub const Fe = struct {
         return r;
     }
 
-    /// a^(p−2) = a⁻¹ (0 for 0), by a fixed addition chain: constant time.
-    /// p − 2 = 2^521 − 3: bits 520..2 set, bit 1 clear, bit 0 set.
+    /// a⁻¹ (0 for 0), constant time in `a`: the safegcd inverse
+    /// (`modinv.zig`, the routine the scalar field already uses) of the
+    /// canonical value. About 4x cheaper than the 520-squaring Fermat chain,
+    /// which stays as `invertFermat`, the differential oracle.
     pub fn invert(a: Fe) Fe {
+        const c = a.canonical();
+        var x: u576 = 0;
+        inline for (0..9) |i| x |= @as(u576, c[i]) << (58 * i);
+        var w: SafegcdP.Word = undefined;
+        inline for (0..9) |i| w[i] = @truncate(x >> (64 * i));
+        const inv = SafegcdP.invert(w);
+        var y: u576 = 0;
+        inline for (0..9) |i| y |= @as(u576, inv[i]) << (64 * i);
+        var r: Fe = undefined;
+        inline for (0..8) |i| r.l[i] = @as(u64, @truncate(y >> (58 * i))) & M58;
+        r.l[8] = @as(u64, @truncate(y >> (58 * 8))) & M57;
+        return r;
+    }
+
+    /// a^(p−2) = a⁻¹ (0 for 0), by a fixed addition chain: constant time.
+    /// p − 2 = 2^521 − 3: bits 520..2 set, bit 1 clear, bit 0 set. The
+    /// differential oracle for `invert`.
+    fn invertFermat(a: Fe) Fe {
         const x2 = a.sq().mul(a); // 2^2 − 1
         const x3 = x2.sq().mul(a); // 2^3 − 1
         const x4 = x2.sqn(2).mul(x2);
@@ -645,6 +667,69 @@ test "field: invert and sqrt" {
     }
     // −1 is a non-residue when p ≡ 3 (mod 4).
     try testing.expectError(error.NotSquare, Fe.one.neg().sqrt());
+}
+
+test "field: safegcd invert == Fermat on edges, non-canonical tight limbs and random values" {
+    // Expected values come from the independent Fermat chain, never from
+    // `invert` itself.
+    const edges = [_]Fe{
+        Fe.zero,
+        Fe.one,
+        try Fe.fromInt(2),
+        try Fe.fromInt(3),
+        Fe.one.neg(), // p − 1
+        try Fe.fromInt(1 << 520),
+        try Fe.fromInt((1 << 520) - 1),
+        try Fe.fromInt(1 << 58),
+        try Fe.fromInt((1 << 64) - 1),
+        // Tight but non-canonical: all limbs at their mask is the value p
+        // (≡ 0), one more in limb 0 is p + 1 (≡ 1); limb 1 above 2^58 as
+        // `add` may leave it; limb 8 at the top of the tight range.
+        .{ .l = .{ M58, M58, M58, M58, M58, M58, M58, M58, M57 } },
+        .{ .l = .{ M58 + 1, M58, M58, M58, M58, M58, M58, M58, M57 } },
+        .{ .l = .{ 5, (1 << 58) + (1 << 9) - 1, 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .l = .{ 0, 0, 0, 0, 0, 0, 0, 0, M57 } },
+    };
+    for (edges) |a| {
+        try testing.expectEqualSlices(u64, &a.invertFermat().canonical(), &a.invert().canonical());
+        // The result is tight and canonical (every limb within its mask).
+        const inv = a.invert();
+        try testing.expectEqualSlices(u64, &inv.canonical(), &inv.l);
+    }
+    try testing.expect(Fe.zero.invert().isZero());
+    try testing.expect((Fe{ .l = .{ M58, M58, M58, M58, M58, M58, M58, M58, M57 } }).invert().isZero());
+    var prng = std.Random.DefaultPrng.init(0x5211);
+    const r = prng.random();
+    for (0..200) |_| {
+        const a = randFe(r);
+        try testing.expectEqualSlices(u64, &a.invertFermat().canonical(), &a.invert().canonical());
+    }
+}
+
+test "bench field invert: safegcd vs Fermat, interleaved (opt-in via P521_BENCH)" {
+    if (builtin.target.os.tag != .linux or std.testing.environ.getPosix("P521_BENCH") == null) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(0x5212);
+    var a = randFe(prng.random());
+    const n = 2000;
+    var best_g: u64 = std.math.maxInt(u64);
+    var best_f: u64 = std.math.maxInt(u64);
+    for (0..7) |_| {
+        const t0 = nowNs();
+        for (0..n) |_| a = a.invert();
+        const t1 = nowNs();
+        for (0..n) |_| a = a.invertFermat();
+        const t2 = nowNs();
+        best_g = @min(best_g, t1 - t0);
+        best_f = @min(best_f, t2 - t1);
+    }
+    std.mem.doNotOptimizeAway(&a);
+    std.debug.print("\nfield invert: safegcd {d:.2} us, Fermat {d:.2} us (best of 7 x {d})\n", .{ @as(f64, @floatFromInt(best_g)) / n / 1000.0, @as(f64, @floatFromInt(best_f)) / n / 1000.0, n });
+}
+
+fn nowNs() u64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
 test "field: fromBytes rejects p and anything at or above 2^521" {
