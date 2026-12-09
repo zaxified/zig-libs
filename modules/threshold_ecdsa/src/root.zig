@@ -158,6 +158,7 @@ test {
     _ = @import("hd_test.zig");
     _ = @import("data_to_sign_test.zig");
     _ = @import("spof_test.zig");
+    _ = @import("primes_stackprobe_test.zig");
     _ = @import("sim_test.zig");
     _ = @import("presig_store_test.zig");
     _ = @import("codec_test.zig");

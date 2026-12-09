@@ -2,7 +2,8 @@
 
 //! Dead-stack residue probe for the `threshold_ecdsa` entry points that touch a secret,
 //! kept in the module per `CONVENTIONS.md` §9. Covered: the Feldman resharing layer
-//! (`reshare.feldman.Dealer.init` / `deal`, `reshare.feldman.Receiver.finish`). NOT yet
+//! (`reshare.feldman.Dealer.init` / `deal`, `reshare.feldman.Receiver.finish`); the
+//! aux-info safe primes (`Primes.generate`) in `primes_stackprobe_test.zig`. NOT yet
 //! covered (the cggmp24 campaign's grade-evidence phase): the keygen / aux-info / signing
 //! parties, `refresh.shares.Party.init` / `round3` / `finish` and the composed drivers
 //! `refresh.Party` / `reshare.Party`, whose aux-info parts run on 3072-bit primes. Their
