@@ -11,9 +11,16 @@
 //! root is `{urn:xmpp:sce:1}envelope`, `<content>` is present exactly once, each affix element is
 //! absent or present exactly once with its required attribute, unknown children are ignored.
 //!
-//! `content` is raw XML (the serialized child elements of the stanza) and must be self-contained:
-//! it is spliced in verbatim, so a namespace it uses must be declared inside it (`<body
-//! xmlns='jabber:client'>`, as the XEP's examples do).
+//! `content` is raw XML (the serialized child elements of the stanza) and must be SELF-CONTAINED: it is
+//! spliced in verbatim, so every top-level element declares its own default namespace (`<body
+//! xmlns='jabber:client'>`, as the XEP's examples do) and every prefix it uses is declared inside it.
+//! `write` and `parse` both check this by parsing the content on its own, with no inherited namespace:
+//! a child relying on the envelope's default (`urn:xmpp:sce:1`) or on a prefix declared on `<envelope>` /
+//! `<content>` is refused (`InvalidContent` / `NotSelfContained`, `InvalidXml` for an unbound prefix).
+//! Why refuse instead of returning the raw slice: the slice leaves its namespace context behind, so the
+//! same bytes would mean one thing in the envelope (SCE default or the outer prefix) and another when the
+//! receiver re-parses them in its stanza context, which an attacker could exploit. This is stricter than
+//! the XEP asks (its examples are self-contained, nothing requires inheritance).
 
 const std = @import("std");
 const xml = @import("xml");
@@ -32,7 +39,10 @@ pub const max_rpad_len: usize = 4096;
 pub const max_jid_len: usize = stanza.max_jid_len;
 pub const max_stamp_len: usize = 64;
 
-pub const Error = stanza.Error;
+pub const Error = stanza.Error || error{
+    /// A top-level `<content>` child declares no namespace of its own (it would inherit the envelope's).
+    NotSelfContained,
+};
 pub const WriteError = stanza.WriteError || error{InvalidContent};
 
 pub const Envelope = struct {
@@ -59,7 +69,19 @@ const rpad_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234
 
 /// `<envelope xmlns='urn:xmpp:sce:1'><content>…</content><rpad>…</rpad><time stamp/><to jid/><from jid/></envelope>`.
 pub fn write(gpa: Allocator, io: Io, w: *Io.Writer, env: Envelope, options: Options) WriteError!void {
-    try checkContent(gpa, env.content);
+    // everything is checked before the first byte is written
+    validateContent(gpa, env.content) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidContent,
+    };
+    if (env.time) |t| {
+        if (t.len > max_stamp_len) return error.TooLong;
+        _ = parseStamp(t) catch return error.InvalidValue;
+    }
+    inline for (.{ env.to, env.from }) |j| if (j) |v| {
+        if (v.len == 0) return error.InvalidValue;
+        if (v.len > max_jid_len) return error.TooLong;
+    };
     var x = xml.Writer.init(gpa, w);
     defer x.deinit();
     try x.startElement("envelope");
@@ -99,19 +121,19 @@ pub fn write(gpa: Allocator, io: Io, w: *Io.Writer, env: Envelope, options: Opti
     try x.end();
 }
 
-/// `content` must be well-formed XML (a sequence of elements and text), within the parser's limits.
-fn checkContent(gpa: Allocator, content: []const u8) WriteError!void {
-    if (content.len > max_document_len) return error.InvalidContent;
+/// `content` is a sequence of elements and text that parses on its own (no inherited namespace, so an
+/// unbound prefix fails) within the parser's limits, and whose top-level elements all carry a namespace.
+fn validateContent(gpa: Allocator, content: []const u8) Error!void {
+    if (content.len > max_document_len) return error.TooLong;
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(gpa);
-    try buf.appendSlice(gpa, "<content xmlns='" ++ namespace ++ "'>");
+    try buf.appendSlice(gpa, "<c>");
     try buf.appendSlice(gpa, content);
-    try buf.appendSlice(gpa, "</content>");
-    var doc = parseDoc(gpa, buf.items) catch |e| switch (e) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidContent,
-    };
-    doc.deinit();
+    try buf.appendSlice(gpa, "</c>");
+    var doc = try parseDoc(gpa, buf.items);
+    defer doc.deinit();
+    var it = doc.root.elementIterator();
+    while (it.next()) |el| if (el.uri.len == 0) return error.NotSelfContained;
 }
 
 fn parseDoc(gpa: Allocator, bytes: []const u8) Error!xml.Document {
@@ -169,7 +191,9 @@ pub fn parse(gpa: Allocator, bytes: []const u8) Error!stanza.Owned(Parsed) {
     if (c.children.len != 0) {
         const s = c.children[0].span.start;
         const e = c.children[c.children.len - 1].span.end;
-        out.envelope.content = try a.dupe(u8, doc.source[s..e]);
+        const raw = doc.source[s..e];
+        try validateContent(gpa, raw);
+        out.envelope.content = try a.dupe(u8, raw);
     }
     if (rpad) |r| {
         var t: std.ArrayList(u8) = .empty;
@@ -181,7 +205,11 @@ pub fn parse(gpa: Allocator, bytes: []const u8) Error!stanza.Owned(Parsed) {
         if (t.items.len > max_rpad_len) return error.TooLong;
         out.rpad = t.items;
     }
-    if (time) |t| out.envelope.time = try a.dupe(u8, try attrOf(t, "stamp", max_stamp_len));
+    if (time) |t| {
+        const st = try attrOf(t, "stamp", max_stamp_len);
+        _ = parseStamp(st) catch return error.BadAttribute;
+        out.envelope.time = try a.dupe(u8, st);
+    }
     if (to) |t| out.envelope.to = try a.dupe(u8, try attrOf(t, "jid", max_jid_len));
     if (from) |t| out.envelope.from = try a.dupe(u8, try attrOf(t, "jid", max_jid_len));
     return .{ .value = out, .arena = arena };
@@ -198,4 +226,63 @@ pub fn formatStamp(buf: *[20]u8, unix_seconds: i64) error{OutOfRange}![]const u8
         yd.year,              md.month.numeric(),      md.day_index + 1,
         ds.getHoursIntoDay(), ds.getMinutesIntoHour(), ds.getSecondsIntoMinute(),
     }) catch unreachable;
+}
+
+fn isLeap(y: i64) bool {
+    return (@mod(y, 4) == 0 and @mod(y, 100) != 0) or @mod(y, 400) == 0;
+}
+
+fn digits(s: []const u8, comptime n: usize) ?u32 {
+    if (s.len < n) return null;
+    var v: u32 = 0;
+    for (s[0..n]) |c| {
+        if (c < '0' or c > '9') return null;
+        v = v * 10 + (c - '0');
+    }
+    return v;
+}
+
+/// Strict XEP-0082 DateTime, `YYYY-MM-DDTHH:MM:SS[.f+](Z|+HH:MM|-HH:MM)`, to unix seconds (UTC; the
+/// fraction is dropped). Refuses an impossible date (month 13, 30 February), hour 24, a leap second,
+/// a missing zone and anything after the zone. The caller does the replay-window check.
+pub fn parseStamp(s: []const u8) error{InvalidStamp}!i64 {
+    if (s.len < 20 or s.len > max_stamp_len) return error.InvalidStamp;
+    const y = digits(s[0..], 4) orelse return error.InvalidStamp;
+    const mo = digits(s[5..], 2) orelse return error.InvalidStamp;
+    const d = digits(s[8..], 2) orelse return error.InvalidStamp;
+    const h = digits(s[11..], 2) orelse return error.InvalidStamp;
+    const mi = digits(s[14..], 2) orelse return error.InvalidStamp;
+    const se = digits(s[17..], 2) orelse return error.InvalidStamp;
+    if (s[4] != '-' or s[7] != '-' or s[10] != 'T' or s[13] != ':' or s[16] != ':') return error.InvalidStamp;
+    if (mo < 1 or mo > 12 or d < 1 or h > 23 or mi > 59 or se > 59) return error.InvalidStamp;
+    const mdays = [_]u32{ 31, if (isLeap(y)) 29 else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (d > mdays[mo - 1]) return error.InvalidStamp;
+    var i: usize = 19;
+    if (s[i] == '.') {
+        i += 1;
+        const start = i;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') i += 1;
+        if (i == start) return error.InvalidStamp;
+    }
+    if (i >= s.len) return error.InvalidStamp;
+    var offset: i64 = 0;
+    if (s[i] == 'Z') {
+        if (i + 1 != s.len) return error.InvalidStamp;
+    } else if (s[i] == '+' or s[i] == '-') {
+        if (s.len != i + 6 or s[i + 3] != ':') return error.InvalidStamp;
+        const oh = digits(s[i + 1 ..], 2) orelse return error.InvalidStamp;
+        const om = digits(s[i + 4 ..], 2) orelse return error.InvalidStamp;
+        if (oh > 23 or om > 59) return error.InvalidStamp;
+        offset = (@as(i64, oh) * 60 + om) * 60;
+        if (s[i] == '-') offset = -offset;
+    } else return error.InvalidStamp;
+    // days from civil (H. Hinnant)
+    const yy: i64 = @as(i64, y) - @intFromBool(mo <= 2);
+    const era = @divFloor(yy, 400);
+    const yoe = yy - era * 400;
+    const mp: i64 = @mod(@as(i64, mo) + 9, 12);
+    const doy = @divFloor(153 * mp + 2, 5) + d - 1;
+    const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+    const days = era * 146097 + doe - 719468;
+    return days * 86400 + @as(i64, h) * 3600 + @as(i64, mi) * 60 + se - offset;
 }

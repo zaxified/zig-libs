@@ -150,21 +150,31 @@ from, to, time}`. The `<key>` bytes are `Session.Encrypted.bytes` and `key_excha
 `{urn:xmpp:omemo:2}devices|bundle|encrypted` (a prefix is fine) or `{urn:xmpp:sce:1}envelope`. Unknown
 attributes and unknown child elements are ignored. Refused: a missing required element
 (`spk`, `spks`, `ik`, `prekeys` with at least one `pk`; `header` with at least one `keys` holding at least one
-`key`; `content`) or attribute (`id`, `sid`, `rid`, `jid`, `stamp`), a repeated singleton element, text
-elements with child elements, an `id` / `sid` / `rid` that is not an unsigned 32-bit decimal, a `kex` other than
+`key`; `content`) or attribute (`id`, `sid`, `rid`, `jid`, `stamp`), a repeated singleton element, a repeated
+`rid` inside one `<keys>` and a repeated `<keys jid>` (XEP: one per JID / device), text
+elements with child elements, an `id` / `sid` / `rid` outside 1..2^31-1 (`device.max_id`) or not in canonical decimal (no sign, no leading zero), a `kex` other than
 `true`/`false`/`1`/`0`, base64 that is not canonical (stray character, bad padding, non-zero trailing bits),
 a wrong size (32-byte keys, 64-byte signatures and `labelsig`, non-empty `key` / `payload`), a DOCTYPE,
 non-UTF-8 input. `label` without `labelsig` parses (both are optional) but the XEP says to ignore it: show
-it only if `Device.verifyLabel` holds. `parseDeviceList` does not de-duplicate ids.
+it only if `Device.verifyLabel` holds. `parseDeviceList` does not de-duplicate ids (a consumer keying a map by id must). python-omemo only RECOMMENDS a label under 53 code points, so 1024 bytes is a memory bound, not a protocol rule.
 
 **Bounds** (documented constants in `stanza` / `sce`): document 1 MiB; 4096 devices; 1000 prekeys; 1024
-recipients and 8192 keys per message; `jid` 3071 bytes; label 1024 bytes; decoded `key` / `payload` 512 KiB;
+recipients and 8192 keys per message; `jid` 3071 bytes; label 1024 bytes; decoded `key` / `payload` 512 KiB (base64 text may carry whitespace: `len + len/76*2 + 64` characters, so 76-column wrapped data of any allowed size parses);
 parser depth 8 (SCE 64, because `content` is arbitrary stanza children), 32768 elements, 16 attributes per
 element; SCE `rpad` 4096, `stamp` 64. Errors, never panics; every limit has a test.
 
-**SCE.** `write` validates `content` (well-formed, within the parser limits, else `InvalidContent`) and
-splices it in verbatim, so it must declare its own namespaces (`<body xmlns='jabber:client'>`, as the XEP's
-examples do). `rpad` is `0..=rpad_max` (default 200) alphanumeric characters, the length and characters
+**SCE.** `content` must be SELF-CONTAINED: `write` and `parse` both parse it on its own (no inherited namespace) within the
+parser limits and require every top-level element to declare its own namespace (`<body xmlns='jabber:client'>`,
+as the XEP's examples do) and every prefix it uses to be declared inside it; otherwise `InvalidContent` (write) /
+`NotSelfContained` or `InvalidXml` (parse). Reason: the raw slice `parse` returns leaves its namespace context
+behind, so a child relying on the envelope's default or on a prefix declared on `<envelope>` would mean one thing
+here and another when re-parsed in the stanza; refusing is stricter than the XEP needs (its examples are
+self-contained) and closes that confusion. `time` must be an XEP-0082 date-time (`sce.parseStamp`, the pair of
+`formatStamp`; unix seconds, fraction dropped); the replay window is the caller's. The writers (`stanza.write*`,
+`sce.write`) refuse everything the parsers refuse (id 0 / above 2^31-1, empty or too long `jid`, no prekey /
+recipient / key, empty key or payload, duplicates, counts and sizes above the limits, empty `to` / `from`,
+bad `time`) with `InvalidValue` / `TooMany` / `TooLong` before the first byte; a character XML cannot carry
+(`InvalidCharacter`) is found while writing and may leave partial output. `rpad` is `0..=rpad_max` (default 200) alphanumeric characters, the length and characters
 from `entropy.fill(io, ..)`. `parse` returns the raw source of the `<content>` children plus `rpad`, `time`,
 `to`, `from` (each absent or present once with its attribute). Which affix elements a receiver requires and
 whether `to` / `from` match the stanza is the profile's and the caller's decision (XEP-0420 section 5).
