@@ -14,9 +14,13 @@ prekey choice); `Session` (active from a bundle, passive from an `OMEMOKeyExchan
 `decrypt`, a versioned codec); strict bounded decoders for the three protobuf messages; the
 XEP-0384 payload layer (`payload`: bytes in, bytes out); the `omemo_suite` for `doubleratchet`.
 
-Out of scope: legacy OMEMO 0.3 (`eu.siacs.conversations.axolotl`), all XML (`<encrypted>`,
-`<keys>`, `<bundle>`), the device list and PEP, SCE envelopes, trust decisions, and the
-network. The caller does base64 and XML; this module takes and returns bytes. See SPEC "Not provided".
+The XML layer (`stanza.zig`): `writeDeviceList` / `parseDeviceList`, `writeBundle` / `parseBundle`,
+`writeMessage` / `parseMessage` for `<devices>`, `<bundle>` and `<encrypted>` (base64 of the key
+material through `b64ct`, output through `xml.Writer`, bounded parsing through `xml.parse`), and
+`sce.zig`: XEP-0420 `<envelope>` `write` (random `rpad`) / `parse` / `formatStamp`.
+
+Out of scope: legacy OMEMO 0.3 (`eu.siacs.conversations.axolotl`), PEP publish / fetch, trust
+decisions and the network. See SPEC "Not provided".
 
 ## Use
 
@@ -24,7 +28,7 @@ network. The caller does base64 and XML; this module takes and returns bytes. Se
 var bob: omemo.Device = undefined;
 omemo.Device.init(io, now, &bob);
 try bob.generatePreKeys(gpa, io, omemo.device.recommended_bundle_prekeys);
-var bundle = try bob.bundle(gpa);                      // publish it (the caller's XML)
+var bundle = try bob.bundle(gpa);                      // stanza.writeBundle(gpa, w, &bundle) makes the XML to publish
 // Alice, with Bob's bundle:
 const peer = try bundle.pick(io);                      // random prekey; refuses a bad signature
 var alice_session: omemo.Session = undefined;

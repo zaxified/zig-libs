@@ -40,7 +40,7 @@ Surveyed 2026-12-06 from public sources only (source and the XEP text read, noth
 | Identity: Ed25519, Curve25519 derived, fingerprint | `Device`, `identityKey`, `fingerprint` | `StateImpl` (python-x3dh) | libomemo-c: Ed25519 and Curve25519 forms | even |
 | Signed prekey: signature, rotation, keep the old one one more period (XEP SHOULD), age query | `rotateSignedPreKey`, `signedPreKeyAge`; scheduling is the caller's | `rotate_signed_pre_key`, `signed_pre_key_age`; the manager rotates on a schedule | Smack rotates by configured hours | even on the primitive; scheduling excluded (caller) |
 | Prekeys: generate, hide, delete, delete hidden, visible count, minimum 25 / around 100 | `generatePreKeys`, `hidePreKey`, `deletePreKey`, `deleteHiddenPreKeys`, `visiblePreKeyCount`, `needsPreKeys`, `min_bundle_prekeys`=25, `recommended_bundle_prekeys`=100 | same API (`hide_pre_key`, `delete_hidden_pre_keys`, `get_num_visible_pre_keys`, `generate_pre_keys`) | Smack refills to 100 | even |
-| Own bundle | `Device.bundle` (byte fields) | `get_bundle` (+ `etree.serialize_bundle`, XML) | — | even on fields; XML behind (Backlog) |
+| Own bundle | `Device.bundle` (byte fields) | `get_bundle` (+ `etree.serialize_bundle`, XML) | — | even on fields; XML: `stanza.writeBundle` |
 | Peer bundle: signature check, random prekey (XEP: "a random pk entry is selected") | `Bundle.verify`, `select`, `pick`, `hasEnoughPreKeys` | `build_session_active` | — | even |
 | Session: active / passive, key exchange wrapping until confirmed, repeated key exchange matched, one-time prekey hidden not deleted | yes | yes (`confirmed`, `builds_same_session`, hide) | — | even; ahead: transactional, a forged key exchange never burns a prekey |
 | Message layer: OMEMOMessage / Authenticated / KeyExchange (proto2, required fields), MAC over `AD ‖ message`, 16-byte truncation | yes, canonical decoders | yes (protobuf, lenient) | libomemo-c: same wire (protocol v4) | even on the wire (oracle); ahead (stricter) |
@@ -51,8 +51,8 @@ Surveyed 2026-12-06 from public sources only (source and the XEP text read, noth
 | Automatic empty reply after a key exchange (XEP SHOULD) | the caller sends it; `confirmed` tells when | the manager does it | not verified for clients | excluded (policy/IO; the primitive is there) |
 | Device label signature (`labelsig`) | `Device.signLabel`, `Device.verifyLabel` (strict Ed25519 as `Bundle.verify`) | `sign_own_label`, `verify_label_signature` | — | even (since 2026-12-08) |
 | Device list, PEP publish / subscribe, bundle fetch, device id uniqueness check | none | the manager (callbacks for the PEP I/O) | Smack, Dino | excluded: I/O and XMPP stack |
-| XML serialisation of device list, bundle, `<encrypted>` (`<keys jid>`, `<key rid kex>`, `<payload>`) and base64 | none (bytes in, bytes out) | `twomemo.etree` (ElementTree) | Smack, Dino do their own | **behind**: Backlog |
-| SCE envelope (XEP-0420: rpad, from, to, time) | none | not found in python-omemo / twomemo (inferred; SCE is done by the XMPP library on top) | — | excluded here; separate XEP |
+| XML serialisation of device list, bundle, `<encrypted>` (`<keys jid>`, `<key rid kex>`, `<payload>`) and base64 | `stanza.zig`: `write*` / `parse*` for all three, both directions (2026-12-09) | `twomemo.etree` (ElementTree, schema-validated) | Smack, Dino do their own | even (oracle: etree output parses here, ours parses there); bounded and stricter on counts/lengths |
+| SCE envelope (XEP-0420: rpad, from, to, time) | `sce.zig`: `write` (random `rpad`), `parse`, `formatStamp` (2026-12-09) | not found in python-omemo / twomemo (inferred; SCE is done by the XMPP library on top) | — | ahead (helpers the reference leaves to the caller); no oracle for SCE |
 | Trust decisions (BTBV, manual), fingerprint display | `fingerprint` bytes only | callbacks to the application | clients | excluded: the XEP makes it the client's MUST |
 | Stale device / session replacement after restore, "manually replace broken sessions" | `Session` is replaceable by building a new one; no policy | manager | clients | excluded: policy |
 | MUC (members list, fan-out) | none | manager | Dino, Smack | excluded: XMPP stack |
@@ -65,8 +65,8 @@ Curve25519 identities): a different protocol, not a mode of this one.
 
 **Where we are ahead:** the only Zig OMEMO; decoders that accept only the canonical protobuf
 encoding; a transactional `decrypt` that never advances on a forged message; bounded sizes;
-dead-stack burns. **Where we are behind:** no session manager (device lists, trust, fan-out),
-no XML, no stack probe or ctgrind run (its wipe mutants are UNOBSERVABLE without a probe).
+dead-stack burns; XML codecs with enforced bounds. **Where we are behind:** no session manager (device lists, trust, fan-out),
+no stack probe or ctgrind run (its wipe mutants are UNOBSERVABLE without a probe).
 
 ## Design
 
@@ -128,11 +128,61 @@ no XML, no stack probe or ctgrind run (its wipe mutants are UNOBSERVABLE without
 * **Persistence.** `Device.toBytes` and `Session.toBytes`: format version 1, strict decoders (wrong
   version, truncation, trailing bytes, counts over limits before allocation, duplicate ids refused).
 
+## XML layer (`stanza.zig`, `sce.zig`; 2026-12-09)
+
+**Placement.** SCE lives inside `omemo` as `sce.zig` (about 200 lines) rather than as its own module:
+its only consumer in this repository is the OMEMO payload (`payload.encrypt` takes the envelope bytes),
+it needs the same two dependencies (`xml`, plus `entropy` the module already has), and a module of its own
+would be a third catalog entry with one importer. It is independent of the OMEMO crypto, so it can be
+split out unchanged if another XEP-0420 profile (e.g. OpenPGP for XMPP) ever needs it.
+
+**Dependencies.** `xml` (parser with DOCTYPE refused, and its `Writer` for output: escaping and name
+checks are the writer's, no hand-rolled escaping here) and `b64ct` (constant-time base64; strict canonical
+padded decoding, whitespace skipped as `xs:base64Binary` allows).
+
+**Shape.** `write*` takes an `*std.Io.Writer`; `parse*` takes the bytes of the single element
+(`<devices>`, `<bundle>`, `<encrypted>`, `<envelope>`) and returns either a `Bundle` (own `deinit`) or
+`stanza.Owned(T)` (an arena; `deinit`). Types: `DeviceEntry{id, label, label_signature}`, `KeyEntry{rid,
+key_exchange, data}`, `Recipient{jid, keys}`, `Message{sid, recipients, payload}`, `sce.Envelope{content,
+from, to, time}`. The `<key>` bytes are `Session.Encrypted.bytes` and `key_exchange` is `kex`.
+
+**Parsing rules** (the XEP's schema, as `etree.py` embeds it, plus the XEP's extension rule). Root must be
+`{urn:xmpp:omemo:2}devices|bundle|encrypted` (a prefix is fine) or `{urn:xmpp:sce:1}envelope`. Unknown
+attributes and unknown child elements are ignored. Refused: a missing required element
+(`spk`, `spks`, `ik`, `prekeys` with at least one `pk`; `header` with at least one `keys` holding at least one
+`key`; `content`) or attribute (`id`, `sid`, `rid`, `jid`, `stamp`), a repeated singleton element, text
+elements with child elements, an `id` / `sid` / `rid` that is not an unsigned 32-bit decimal, a `kex` other than
+`true`/`false`/`1`/`0`, base64 that is not canonical (stray character, bad padding, non-zero trailing bits),
+a wrong size (32-byte keys, 64-byte signatures and `labelsig`, non-empty `key` / `payload`), a DOCTYPE,
+non-UTF-8 input. `label` without `labelsig` parses (both are optional) but the XEP says to ignore it: show
+it only if `Device.verifyLabel` holds. `parseDeviceList` does not de-duplicate ids.
+
+**Bounds** (documented constants in `stanza` / `sce`): document 1 MiB; 4096 devices; 1000 prekeys; 1024
+recipients and 8192 keys per message; `jid` 3071 bytes; label 1024 bytes; decoded `key` / `payload` 512 KiB;
+parser depth 8 (SCE 64, because `content` is arbitrary stanza children), 32768 elements, 16 attributes per
+element; SCE `rpad` 4096, `stamp` 64. Errors, never panics; every limit has a test.
+
+**SCE.** `write` validates `content` (well-formed, within the parser limits, else `InvalidContent`) and
+splices it in verbatim, so it must declare its own namespaces (`<body xmlns='jabber:client'>`, as the XEP's
+examples do). `rpad` is `0..=rpad_max` (default 200) alphanumeric characters, the length and characters
+from `entropy.fill(io, ..)`. `parse` returns the raw source of the `<content>` children plus `rpad`, `time`,
+`to`, `from` (each absent or present once with its attribute). Which affix elements a receiver requires and
+whether `to` / `from` match the stanza is the profile's and the caller's decision (XEP-0420 section 5).
+
+**Anchoring.** Golden: XEP-shaped examples (the XEPs give placeholders instead of key material, so
+structure is the XEP's and the base64 is ours); frozen output of python-twomemo's `etree.serialize_*`
+(`src/testdata/twomemo/xml/`, recipe `tools/twomemo/xml_oracle.py gen`; `etree.py` needs `xmlschema`, which is
+not in the pinned set, so the oracle script installs a no-op stand-in: python-twomemo's extraction code is
+the oracle, its schema validation is not); and the reverse direction: `OMEMO_XML_OUT=<dir>` makes the
+`oracle fixtures` test write OUR XML, `xml_oracle.py check <dir>` has `etree.parse_*` read it and compare
+(run 2026-12-09: devices, bundle, message all equal). SCE has no external oracle (python-omemo does not
+implement it); it is self-checked and checked against the XEP-0420 example.
+
 ## Not provided
 
-* **XML and the XMPP side:** `<encrypted>`, `<keys jid=...>`, `<key rid kex>`, `<bundle>`, base64, the
-  device list (`urn:xmpp:omemo:2:devices`), PEP publish/fetch, SCE envelopes (XEP-0420), MUC,
-  trust decisions (BTBV, fingerprints display beyond `Device.fingerprint`), message fan-out and
+* **The XMPP side:** PEP publish/fetch, MUC, JID validation (a `jid` is only length-checked), the
+  XMPP stanza itself (`<message>`; the codecs take and give the `<encrypted>` / `<bundle>` /
+  `<devices>` element), which affix elements an SCE receiver requires, trust decisions (BTBV, fingerprints display beyond `Device.fingerprint`), message fan-out and
   stale-device handling. The caller supplies bytes.
 * **Legacy OMEMO 0.3** and the libsignal wire formats; the XEdDSA signature variants.
 * Pickles/storage formats of python-omemo.
@@ -206,9 +256,8 @@ several chains, nor the per-message limit exactly at 1000).
 ## Backlog / deferred
 
 - XEdDSA verification for legacy peers, only if legacy 0.3 is ever taken on.
-- **XML and base64 codecs for the three XEP-0384 payloads** (device list with `labelsig`, bundle with `ik`/`spk`/`spks`/`prekeys`, the `<encrypted>` element with `<header sid>`, `<keys jid>`, `<key rid kex>`, `<payload>`): python-twomemo ships exactly this as `etree.py` (about 380 lines), and every consumer writes it again. Needs a writer for the `xml` module (a parser today) or plain string building, plus `b64ct`. Why it matters: it is the line between "bytes" and "usable by an XMPP library". Size: medium (about 400 lines plus golden XML from the XEP's examples and the oracle).
 - **A second oracle against a non-Python implementation** (Dino's libomemo-c, GPL-3.0: run as a foreign oracle only, never read into the module, per the licence policy; its signing path is XEd25519 and its identity form differs, which the python oracle cannot exercise). Not byte-compared in this survey. Size: medium.
-- XEP-0420 SCE envelope helpers (rpad, `from`, `to`, `time`): a separate XEP, probably its own small module; recorded so it is not forgotten. Size: small.
+- **Done 2026-12-09** (kept here as a pointer): XML + base64 codecs of the three payloads (`stanza.zig`) and the XEP-0420 envelope helpers (`sce.zig`); see "XML layer".
 
 ### Deliberately excluded (survey 2026-12-06)
 

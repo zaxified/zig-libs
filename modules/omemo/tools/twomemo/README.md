@@ -58,3 +58,15 @@ committed fixtures, add `OMEMO_INTEROP_OUT=$PWD/modules/omemo/src/testdata/twome
 
 `stage.sh <stage> <scenario> <fixtures-dir>` runs one Python stage; the Zig side of the live
 test calls it between its own stages.
+
+## XML oracle (`xml_oracle.py`)
+
+python-twomemo's `etree.py` (XML of the device list, bundle and `<encrypted>`) imports `xmlschema`, which
+is not in the pinned set; the script installs a no-op stand-in, so only the schema validation is skipped.
+
+    V=$PWD/.zig-cache/twomemo-venv/bin/python; X=modules/omemo/tools/twomemo/xml_oracle.py
+    # frozen output of etree.serialize_* from the scenario-a fixtures (committed in src/testdata/twomemo/xml)
+    hw run --name xml-gen -- unshare -rn $V -I $X gen modules/omemo/src/testdata/twomemo .zig-cache/xmlorc/gen
+    # our XML parsed by etree.parse_*: the `oracle fixtures` test writes it, the script compares
+    OMEMO_XML_OUT=$PWD/.zig-cache/xmlorc/ours <the omemo test binary, run through hw run>
+    hw run --name xml-check -- unshare -rn $V -I $X check .zig-cache/xmlorc/ours
