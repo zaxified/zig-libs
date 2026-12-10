@@ -288,6 +288,108 @@ fn clmulKar(comptime len: usize, r: *[2 * len]u64, a: *const [len]u64, b: *const
     }
 }
 
+/// Whether the ring multiply's top level is Toom-3 (`clmulToom3`) instead of
+/// Karatsuba.
+const toom3_on = true;
+
+/// GF(2)[X] product r[0..2·len] = a ⊗ b by ONE level of Toom-3 over
+/// Karatsuba (O3 step 4, 2026-12-10), the top level of the authors'
+/// `x86_64/avx256` `toom_3_mult`: five products of ~len/3 words instead of
+/// Karatsuba's three of ~len/2, about a fifth fewer `pclmulqdq` for the
+/// ring sizes here. The split variable is y = X^(64k), k = ceil(len/3),
+/// a = a0 + a1·y + a2·y²; the evaluation points are 0, 1, w, w+1 and ∞ with
+/// w = X^64, so every evaluation is word XORs and one- and two-word shifts,
+/// and the interpolation (Bodrato's sequence for GF(2)[x], as the authors
+/// run it) divides only by w (drop a word) and by w+1 (a running XOR over
+/// words), both exact. Fixed trip counts from the public `len`; nothing
+/// branches or indexes on operand values.
+fn clmulToom3(comptime len: usize, r: *[2 * len]u64, a: *const [len]u64, b: *const [len]u64) void {
+    const k = (len + 2) / 3;
+    const top = len - 2 * k; // a2's length, 1..k
+    comptime std.debug.assert(top >= 1 and top <= k);
+    const m = k + 2; // the w and w+1 evaluations carry a2·w², two words more
+    const pw = 2 * m; // every product padded to this many words
+
+    // Evaluations, zero-extended to m words.
+    var ea: [5][m]u64 = @splat(@splat(0));
+    var eb: [5][m]u64 = @splat(@splat(0));
+    evalToom3(len, k, m, a, &ea);
+    evalToom3(len, k, m, b, &eb);
+
+    // r0 = a0·b0, r1 = a(1)·b(1), r4 = a2·b2 at k words; r2 = a(w)·b(w),
+    // r3 = a(w+1)·b(w+1) at m words. Every product zero-padded to pw.
+    var p: [5][pw]u64 = @splat(@splat(0));
+    var scratch: [karScratch(m)]u64 = undefined;
+    inline for (.{ 0, 1, 4 }) |j| clmulKar(k, p[j][0 .. 2 * k], ea[j][0..k], eb[j][0..k], &scratch);
+    inline for (.{ 2, 3 }) |j| clmulKar(m, &p[j], &ea[j], &eb[j], &scratch);
+
+    // Interpolation (Bodrato, GF(2)[x], points 0, 1, w, w+1, ∞).
+    const r0 = &p[0];
+    const r1 = &p[1];
+    const r2 = &p[2];
+    const r3 = &p[3];
+    const r4 = &p[4];
+    for (0..pw) |i| r3[i] ^= r2[i]; // r3 = r3 + r2
+    for (0..pw) |i| r1[i] ^= r0[i]; // r1 = r1 + r0
+    // r2 = (r2 + r0) / w
+    for (0..pw - 1) |i| r2[i] = r2[i + 1] ^ r0[i + 1];
+    r2[pw - 1] = 0;
+    // r2 = (r2 + r3 + r4·(w³ + 1)) / (w + 1)
+    {
+        var acc: u64 = 0;
+        for (0..pw) |i| {
+            const t = r2[i] ^ r3[i] ^ r4[i] ^ (if (i >= 3) r4[i - 3] else 0);
+            acc ^= t;
+            r2[i] = acc;
+        }
+    }
+    // r3 = (r3 + r1) / (w·(w + 1))
+    {
+        var acc: u64 = 0;
+        for (0..pw - 1) |i| {
+            acc ^= r3[i + 1] ^ r1[i + 1];
+            r3[i] = acc;
+        }
+        r3[pw - 1] = 0;
+    }
+    for (0..pw) |i| r1[i] ^= r4[i] ^ r2[i]; // r1 = r1 + r4 + r2
+    for (0..pw) |i| r2[i] ^= r3[i]; // r2 = r2 + r3
+
+    // Recomposition: r = r0 + r1·y + r2·y² + r3·y³ + r4·y⁴ (y = k words).
+    // The exact product has 2·len words; every coefficient's padding past
+    // that is zero, so the sum is cut at 2·len.
+    @memset(r, 0);
+    inline for (0..5) |j| {
+        const off = j * k;
+        const n_w = @min(pw, 2 * len - off);
+        for (0..n_w) |i| r[off + i] ^= p[j][i];
+    }
+}
+
+/// The five Toom-3 evaluations of `x` (len words, split at k): [0] = x0,
+/// [1] = x0+x1+x2, [2] = x0 + x1·w + x2·w², [3] = x(w+1) = [2] + x1 + x2,
+/// [4] = x2; w = X^64, so ·w is a one-word shift. `out` is zero on entry.
+fn evalToom3(comptime len: usize, comptime k: usize, comptime m: usize, x: *const [len]u64, out: *[5][m]u64) void {
+    const top = len - 2 * k;
+    const x0 = x[0..k];
+    const x1 = x[k .. 2 * k];
+    const x2 = x[2 * k .. len];
+    for (0..k) |i| {
+        out[0][i] = x0[i];
+        out[1][i] = x0[i] ^ x1[i];
+        out[2][i] = x0[i];
+    }
+    for (0..top) |i| {
+        out[1][i] ^= x2[i];
+        out[4][i] = x2[i];
+    }
+    for (0..k) |i| out[2][i + 1] ^= x1[i];
+    for (0..top) |i| out[2][i + 2] ^= x2[i];
+    for (0..m) |i| out[3][i] = out[2][i];
+    for (0..k) |i| out[3][i] ^= x1[i];
+    for (0..top) |i| out[3][i] ^= x2[i];
+}
+
 /// The ring R = F2[X]/(X^n-1), specialized to one HQC parameter set's n.
 /// `Elem` is a fixed-size bit-packed vector: `words = ceil(n/64)` u64s,
 /// LSB-first within each word (bit i of the vector = bit (i mod 64) of
@@ -499,9 +601,13 @@ pub fn Ring(comptime n: u32) type {
         /// `pclmulqdq` asm is never analyzed on a non-x86 target. The caller
         /// must have checked `clmulAvailable()`.
         pub fn mulClmul(a: Elem, b: Elem) Elem {
-            var acc: [ext_words]u64 = undefined; // fully written by clmulKar
-            var scratch: [scratch_words]u64 = undefined;
-            clmulKar(words, &acc, &a, &b, &scratch);
+            var acc: [ext_words]u64 = undefined; // fully written by the multiply
+            if (comptime toom3_on) {
+                clmulToom3(words, &acc, &a, &b);
+            } else {
+                var scratch: [scratch_words]u64 = undefined;
+                clmulKar(words, &acc, &a, &b, &scratch);
+            }
             return reduceProduct(&acc);
         }
 
@@ -689,6 +795,45 @@ test "hqc ring: Karatsuba+CLMUL limb product == bit-at-a-time reference at every
     try testKaratsubaLength(R128.words, random, 6);
     try testKaratsubaLength(R192.words, random, 5);
     try testKaratsubaLength(R256.words, random, 5);
+}
+
+fn testToom3Length(comptime len: usize, random: std.Random, trials: usize) !void {
+    if (comptime !clmul_emittable) return;
+    if (!clmulAvailable()) return;
+    var a: [len]u64 = undefined;
+    var b: [len]u64 = undefined;
+    var want: [2 * len]u64 = undefined;
+    var got: [2 * len]u64 = undefined;
+    for (0..trials) |trial| {
+        for (&a, &b, 0..) |*x, *y, i| switch (trial) {
+            0 => {
+                x.* = ~@as(u64, 0);
+                y.* = ~@as(u64, 0);
+            },
+            // only the top word: the a2·b2 corner and the w² shift
+            1 => {
+                x.* = if (i == len - 1) 1 << 63 else 0;
+                y.* = if (i == len - 1) ~@as(u64, 0) else 0;
+            },
+            else => {
+                x.* = random.int(u64);
+                y.* = random.int(u64);
+            },
+        };
+        for (&got) |*w| w.* = random.int(u64);
+        clmulToom3(len, &got, &a, &b);
+        clmulBitwiseRef(&want, &a, &b);
+        try std.testing.expectEqualSlices(u64, &want, &got);
+    }
+}
+
+test "hqc ring: Toom-3 over Karatsuba == bit-at-a-time reference, every len mod 3 and the ring sizes" {
+    var rng = std.Random.DefaultPrng.init(0x7003);
+    const random = rng.random();
+    inline for (5..61) |len| try testToom3Length(len, random, 6); // 4 has no third piece
+    try testToom3Length(R128.words, random, 4);
+    try testToom3Length(R192.words, random, 3);
+    try testToom3Length(R256.words, random, 3);
 }
 
 test "hqc ring: CLMUL+Karatsuba multiply == schoolbook oracle (differential)" {
