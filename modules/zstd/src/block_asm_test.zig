@@ -110,3 +110,101 @@ test "block_asm: lengths past u16 (the long-length flag), runs, literals at the 
         try expectSame(s, .{ .level = 3 });
     }
 }
+
+/// Fills `out` with the start of the de Bruijn sequence B(16, 4) over
+/// 'a'..'p': no 4-byte string repeats within 65536 bytes, so the match
+/// finders find nothing in it, yet Huffman halves it -- the block stays
+/// compressed (a random filler makes it a raw block, which hides every
+/// sequence the finder got wrong).
+fn deBruijn(out: []u8) void {
+    var a: [5]u8 = @splat(0);
+    var n: usize = 0;
+    db(&a, 1, 1, out, &n);
+}
+fn db(a: *[5]u8, t: usize, p: usize, out: []u8, n: *usize) void {
+    if (t > 4) {
+        if (4 % p == 0) for (a[1 .. p + 1]) |x| {
+            if (n.* == out.len) return;
+            out[n.*] = 'a' + x;
+            n.* += 1;
+        };
+        return;
+    }
+    a[t] = a[t - p];
+    db(a, t + 1, p, out, n);
+    var j = a[t - p] + 1;
+    while (j < 16) : (j += 1) {
+        a[t] = j;
+        db(a, t + 1, t, out, n);
+    }
+}
+
+// `fast` reads `dummyAddr()`'s bytes, `dfast` its context's first eight
+// (`prime_s`) in place of a candidate below the window, so the test stays
+// branch-free; a second index check rejects a match on them. Input that
+// holds those very bytes at positions whose table slots are still empty
+// would take a match at index 0 without that check (mutants 5, 6, 34 of
+// the 2026-12-10 delta).
+test "block_asm: input holding the invalid-candidate stand-in bytes" {
+    if (!match.block_asm_supported) return error.SkipZigTest;
+    defer match.setBlockAsmForTest(true);
+    const fast_dummy = [8]u8{ 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0 };
+    for ([_]u32{ 4, 5, 6, 7 }) |mm| {
+        // dfast's `prime_s` for this `mls`, as `match.zig` pre-shifts it
+        const prime_s: u64 = switch (mm) {
+            5 => @as(u64, 889523592379) << 24,
+            6 => @as(u64, 227718039650203) << 16,
+            7 => @as(u64, 58295818150454627) << 8,
+            else => @as(u64, 2654435761) << 32,
+        };
+        var dfast_dummy: [8]u8 = undefined;
+        std.mem.writeInt(u64, &dfast_dummy, prime_s, .little);
+        // Early in a block (the step still 1-2), at every shift, each in a
+        // frame of its own (empty tables): both positions of a turn.
+        for (0..16) |shift| {
+            var src: [4096]u8 = undefined;
+            deBruijn(&src);
+            @memcpy(src[20 + shift ..][0..8], &fast_dummy);
+            @memcpy(src[60 + shift ..][0..8], &dfast_dummy);
+            @memcpy(src[100 + shift ..][0..8], &fast_dummy);
+            for ([_]zstd.Strategy{ .fast, .dfast }) |st| {
+                try expectSame(&src, .{ .level = 1, .advanced = .{ .strategy = st, .min_match = mm } });
+            }
+        }
+    }
+}
+
+// A literal run and a match length on each side of the `u16` limit: the
+// long-length flag's comparisons (`> 0xFFFF` on the literal length and on
+// `mLength - 3`; mutants 19, 20 of the 2026-12-10 delta).
+test "block_asm: literal runs and match lengths at the u16 boundary" {
+    if (!match.block_asm_supported) return error.SkipZigTest;
+    defer match.setBlockAsmForTest(true);
+    var prng: std.Random.DefaultPrng = .init(0x1_ffff);
+    const rnd = prng.random();
+    const levels = [_]i32{ 1, 3 };
+    // Literals: a 4 KiB block seen twice, `n` bytes of de Bruijn text
+    // ('a'..'p': compressible, no repeats), the block again. The block is
+    // bytes 0x80.. so no match extends into the run, and long enough that
+    // the search, its step grown over the run, still lands in it.
+    const k = 4096;
+    for (65520..65552) |n| {
+        const src = try gpa.alloc(u8, 2 * k + n + k + 64);
+        defer gpa.free(src);
+        rnd.bytes(src);
+        for (src) |*b| b.* |= 0x80;
+        @memcpy(src[k .. 2 * k], src[0..k]);
+        deBruijn(src[2 * k ..][0..n]);
+        @memcpy(src[2 * k + n ..][0..k], src[0..k]);
+        for (levels) |level| try expectSame(src, .{ .level = level });
+    }
+    // Matches: a period-1000 run whose one match spans `1000 + len` bytes.
+    for (65537..65543) |len| {
+        const src = try gpa.alloc(u8, 1000 + len + 64);
+        defer gpa.free(src);
+        rnd.bytes(src);
+        for (1000..1000 + len) |i| src[i] = src[i - 1000];
+        src[1000 + len] = src[len] +% 1;
+        for (levels) |level| try expectSame(src, .{ .level = level });
+    }
+}
