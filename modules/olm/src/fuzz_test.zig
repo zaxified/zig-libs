@@ -16,6 +16,12 @@
 //!                  account/session; any real change, truncation or random input
 //!                  is refused by the AEAD; the plaintext dehydration decoder gets
 //!                  damaged and random pickles directly (a verdict, never a panic).
+//!   `olm-import`   the importers of other libraries' pickles (`legacy.zig`, `pickle_env.zig`):
+//!                  genuine libolm / vodozemac fixtures (`testdata/`) import to the account /
+//!                  session id the fixture names; the encrypted forms refuse every real
+//!                  change, truncation and random text (MAC); the plaintext layouts (libolm
+//!                  binary, vodozemac JSON) get damaged bytes, damaged digits and random input
+//!                  directly: a verdict, never a panic, no leak.
 //! Damage is applied to normal messages only: the three key fields of a pre-key
 //! message wrapper are not authenticated by a session that already exists
 //! (vodozemac ignores them as well).
@@ -23,12 +29,15 @@
 const std = @import("std");
 const testing = std.testing;
 const testkit = @import("testkit");
+const b64 = @import("b64ct");
 const fuzz_driver = testkit.fuzz.driver;
 const wire = @import("wire.zig");
 const account_mod = @import("account.zig");
 const session_mod = @import("session.zig");
 const pickle = @import("pickle.zig");
 const dehydrated = @import("dehydrated.zig");
+const legacy = @import("legacy.zig");
+const pickle_env = @import("pickle_env.zig");
 
 const Account = account_mod.Account;
 const Session = session_mod.Session;
@@ -545,4 +554,216 @@ test "fuzz driver: OLM_FUZZ (sealed)" {
 }
 test "fuzz harness: sealed, 150 seeds, reaches every outcome" {
     try SealMark.reach(fuzzSealed, "olm-sealed", 150);
+}
+
+// ── olm-import ─────────────────────────────────────────────────────────────
+
+const ImportMark = Marker(enum { libolm_account_ok, libolm_session_ok, voz_account_ok, voz_session_ok, enc_damage_refused, enc_truncated_refused, enc_random_refused, enc_b64_random_refused, plain_accepted, plain_refused, plain_random_refused, digit_accepted, digit_refused });
+
+const AcctFx = struct { curve25519: []const u8, ed25519: []const u8, enc: []const u8 = "", pickle: []const u8 = "" };
+const SessFx = struct { session_id: []const u8, enc: []const u8 = "", pickle: []const u8 = "" };
+const VozFx = struct {
+    key: []const u8,
+    accounts: struct { alice: AcctFx, bob: AcctFx },
+    sessions: struct { alice_active_nochain: SessFx, bob_inactive: SessFx, alice_skipped: SessFx, bob_active_two_chains: SessFx, alice_inactive_two_chains: SessFx },
+};
+const LibFx = struct {
+    passphrase: []const u8,
+    alice_account: AcctFx,
+    bob_account: AcctFx,
+    sessions: struct { alice_sent_prekeys: SessFx, bob_inbound_only: SessFx, alice_with_skipped: SessFx, bob_two_chains: SessFx, alice_two_chains: SessFx },
+};
+
+const ImportKind = enum { libolm_account, libolm_session, voz_account, voz_session };
+
+/// One genuine pickle: its text, the key it opens under, what it must import to.
+const ImportCase = struct {
+    kind: ImportKind,
+    text: []const u8,
+    key: []const u8,
+    /// Accounts: the curve25519 key; sessions: the session id (base64).
+    want_a: []const u8,
+    /// Accounts: the ed25519 key.
+    want_b: []const u8 = "",
+};
+
+fn importAccount(gpa: std.mem.Allocator, c: ImportCase, text: []const u8) !bool {
+    var acc: Account = undefined;
+    switch (c.kind) {
+        .libolm_account => legacy.accountFromLibolm(gpa, text, c.key, &acc) catch return false,
+        .voz_account => legacy.accountFromVodozemac(gpa, text, c.key[0..32], &acc) catch return false,
+        else => unreachable,
+    }
+    defer acc.deinit(gpa);
+    var k: [43]u8 = undefined;
+    account_mod.keyToBase64(&acc.curve25519Key(), &k);
+    if (!std.mem.eql(u8, &k, c.want_a)) return error.ImportedAccountDiffers;
+    account_mod.keyToBase64(&acc.ed25519Key(), &k);
+    if (!std.mem.eql(u8, &k, c.want_b)) return error.ImportedAccountDiffers;
+    return true;
+}
+
+fn importSession(gpa: std.mem.Allocator, io: std.Io, c: ImportCase, text: []const u8) !bool {
+    var s: Session = undefined;
+    switch (c.kind) {
+        .libolm_session => legacy.sessionFromLibolm(gpa, io, text, c.key, &s) catch return false,
+        .voz_session => legacy.sessionFromVodozemac(gpa, io, text, c.key[0..32], &s) catch return false,
+        else => unreachable,
+    }
+    defer s.deinit(gpa);
+    var id: [43]u8 = undefined;
+    s.sessionIdBase64(&id);
+    if (!std.mem.eql(u8, &id, c.want_a)) return error.ImportedSessionDiffers;
+    return true;
+}
+
+/// An encrypted pickle text: true = imported (and to the state the fixture names), false = refused.
+fn importEnc(gpa: std.mem.Allocator, io: std.Io, c: ImportCase, text: []const u8) !bool {
+    return switch (c.kind) {
+        .libolm_account, .voz_account => importAccount(gpa, c, text),
+        .libolm_session, .voz_session => importSession(gpa, io, c, text),
+    };
+}
+
+/// The decrypted layout (libolm binary / vodozemac JSON) straight into its importer: true = imported.
+fn importPlain(gpa: std.mem.Allocator, io: std.Io, kind: ImportKind, plain: []const u8) bool {
+    switch (kind) {
+        .libolm_account, .voz_account => {
+            var acc: Account = undefined;
+            (if (kind == .libolm_account) legacy.accountFromLibolmPlain(gpa, plain, &acc) else legacy.accountFromJson(gpa, plain, &acc)) catch return false;
+            acc.deinit(gpa);
+        },
+        .libolm_session, .voz_session => {
+            var s: Session = undefined;
+            (if (kind == .libolm_session) legacy.sessionFromLibolmPlain(gpa, io, plain, &s) else legacy.sessionFromJson(gpa, io, plain, &s)) catch return false;
+            s.deinit(gpa);
+        },
+    }
+    return true;
+}
+
+const b64_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn fuzzImport(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var vp = try std.json.parseFromSlice(VozFx, gpa, @embedFile("testdata/vodozemac/pickles/fixtures.json"), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    defer vp.deinit();
+    var lp = try std.json.parseFromSlice(LibFx, gpa, @embedFile("testdata/libolm/fixtures.json"), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+    defer lp.deinit();
+    var vkey: [32]u8 = undefined;
+    _ = b64.standard_no_pad.decode(&vkey, vp.value.key) catch return error.BadFixtureKey;
+    const v = vp.value;
+    const l = lp.value;
+
+    const kind: ImportKind = @fromBackingInt(@intCast(src.index(4)));
+    const pick = src.index(5);
+    const c: ImportCase = switch (kind) {
+        .libolm_account => blk: {
+            const a = if (pick & 1 == 0) l.alice_account else l.bob_account;
+            break :blk .{ .kind = kind, .text = a.pickle, .key = l.passphrase, .want_a = a.curve25519, .want_b = a.ed25519 };
+        },
+        .voz_account => blk: {
+            const a = if (pick & 1 == 0) v.accounts.alice else v.accounts.bob;
+            break :blk .{ .kind = kind, .text = a.enc, .key = &vkey, .want_a = a.curve25519, .want_b = a.ed25519 };
+        },
+        .libolm_session => blk: {
+            const ss = l.sessions;
+            const s = switch (pick) {
+                0 => ss.alice_sent_prekeys,
+                1 => ss.bob_inbound_only,
+                2 => ss.alice_with_skipped,
+                3 => ss.bob_two_chains,
+                else => ss.alice_two_chains,
+            };
+            break :blk .{ .kind = kind, .text = s.pickle, .key = l.passphrase, .want_a = s.session_id };
+        },
+        .voz_session => blk: {
+            const ss = v.sessions;
+            const s = switch (pick) {
+                0 => ss.alice_active_nochain,
+                1 => ss.bob_inactive,
+                2 => ss.alice_skipped,
+                3 => ss.bob_active_two_chains,
+                else => ss.alice_inactive_two_chains,
+            };
+            break :blk .{ .kind = kind, .text = s.enc, .key = &vkey, .want_a = s.session_id };
+        },
+    };
+
+    // The genuine pickle imports to the state the fixture names, through the text and through its plaintext.
+    if (!try importEnc(gpa, io, c, c.text)) return error.GenuinePickleRefused;
+    switch (kind) {
+        .libolm_account => ImportMark.mark(.libolm_account_ok),
+        .libolm_session => ImportMark.mark(.libolm_session_ok),
+        .voz_account => ImportMark.mark(.voz_account_ok),
+        .voz_session => ImportMark.mark(.voz_session_ok),
+    }
+
+    const plain = try pickle_env.open(gpa, c.text, c.key);
+    defer {
+        std.crypto.secureZero(u8, plain);
+        gpa.free(plain);
+    }
+    if (!importPlain(gpa, io, kind, plain)) return error.GenuinePlaintextRefused;
+
+    // The MAC refuses every real change of the text, every truncation, random text.
+    const tbuf = try gpa.alloc(u8, c.text.len + 8);
+    defer gpa.free(tbuf);
+    {
+        const n = damage(src, tbuf, c.text);
+        if (!try importEnc(gpa, io, c, tbuf[0..n])) ImportMark.mark(.enc_damage_refused);
+        if (try importEnc(gpa, io, c, c.text[0..src.index(c.text.len)])) return error.TruncatedPickleAccepted;
+        ImportMark.mark(.enc_truncated_refused);
+        const rn = src.index(tbuf.len);
+        src.bytes(tbuf[0..rn]);
+        if (try importEnc(gpa, io, c, tbuf[0..rn])) return error.RandomPickleAccepted;
+        ImportMark.mark(.enc_random_refused);
+        // Text that is valid base64 (reaches the MAC check), at the genuine length or a random one.
+        const bn = if (src.valueRangeAtMost(u8, 0, 1) == 0) c.text.len else src.index(c.text.len);
+        for (tbuf[0..bn]) |*ch| ch.* = b64_alphabet[src.index(b64_alphabet.len)];
+        if (try importEnc(gpa, io, c, tbuf[0..bn])) return error.RandomBase64PickleAccepted;
+        ImportMark.mark(.enc_b64_random_refused);
+    }
+
+    // The plaintext layouts, behind the MAC in real use: damaged bytes, damaged digits, random input.
+    const pbuf = try gpa.alloc(u8, plain.len + 8);
+    defer {
+        std.crypto.secureZero(u8, pbuf);
+        gpa.free(pbuf);
+    }
+    {
+        const n = damage(src, pbuf, plain);
+        if (importPlain(gpa, io, kind, pbuf[0..n])) ImportMark.mark(.plain_accepted) else ImportMark.mark(.plain_refused);
+    }
+    if (kind == .voz_account or kind == .voz_session) {
+        // One digit of the JSON becomes another digit: still JSON, so the structural and semantic checks run.
+        @memcpy(pbuf[0..plain.len], plain);
+        for (0..1 + src.index(3)) |_| {
+            var at = src.index(plain.len);
+            while (!std.ascii.isDigit(plain[at])) at = (at + 1) % plain.len;
+            pbuf[at] = '0' + src.valueRangeAtMost(u8, 0, 9);
+        }
+        if (importPlain(gpa, io, kind, pbuf[0..plain.len])) ImportMark.mark(.digit_accepted) else ImportMark.mark(.digit_refused);
+    }
+    {
+        const rn = src.index(pbuf.len);
+        src.bytes(pbuf[0..rn]);
+        // A random body behind the right front: libolm's version word, vodozemac's opening brace.
+        if (kind == .libolm_account or kind == .libolm_session) {
+            if (rn >= 4) std.mem.writeInt(u32, pbuf[0..4], if (kind == .libolm_account) legacy.libolm_account_version else legacy.libolm_session_version, .big);
+        } else if (rn >= 1) pbuf[0] = '{';
+        if (!importPlain(gpa, io, kind, pbuf[0..rn])) ImportMark.mark(.plain_random_refused);
+    }
+}
+
+test "fuzz: olm importers" {
+    try testing.fuzz({}, smithWrap(fuzzImport), .{});
+}
+test "fuzz driver: OLM_FUZZ (import)" {
+    try fuzz_driver.run(fuzzImport, .{ .prefix = "OLM_FUZZ", .name = "olm-import" });
+}
+test "fuzz harness: import, 150 seeds, reaches every outcome" {
+    try ImportMark.reach(fuzzImport, "olm-import", 150);
 }
