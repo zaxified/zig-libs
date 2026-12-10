@@ -6,11 +6,11 @@
 
 **Scope:** core — Apache Arrow C++ / pyarrow (apache/arrow 26.0.1; arrow-rs `arrow-ipc` 60.1.0 as the closest-shaped permissive one) (surveyed 2026-11-17)
 
-**Audit:** review 2026-11-17 · mutation 2026-12-10 (547/601, 50 eq) · src 8170d5a25186d99a
+**Audit:** review 2026-11-17 · mutation 2026-12-10 (570/625, 51 eq) · src 02e79e3be763f8d3
 
 **Hardening:** fuzz 2026-11-17 (ARROW_FUZZ, harness `read`: 350k seeds, clean, re-run after the review fixes; again after the metadata / projection / Decimal32-256 / RunEndEncoded / view-type wave: 200k seeds in 24 s ReleaseSafe, clean; again after Map on read and the run-end metadata fold: 200k seeds in 35 s ReleaseSafe, clean, the Map golden reached; again after dictionary replacement and nested dictionaries: 200k seeds in 28 s ReleaseSafe, clean, the nested and shared dictionary goldens and a replacement stream reached; again after LZ4_FRAME and the dictionary-before-batch rule: 200k seeds in 19 s ReleaseSafe, clean, both LZ4 goldens and lz4-written streams in the corpus, the LZ4 stream and file goldens reached; again after the LZ4 level mapping and the ZSTD declared-0 rule: 200k seeds in 20 s ReleaseSafe, clean; reach: frames, files, batches, every error kind incl. InvalidUtf8 and UnknownColumn, frames from compressed inputs, projected frames, metadata reads, frames from the custom_metadata, Decimal32, Decimal256, RunEndEncoded, BinaryView/Utf8View, ListView, Map, nested and shared dictionary goldens, a dictionary replacement stream, LZ4 stream and file goldens; resource shapes the driver cannot make are in `src/hostile_test.zig`) · panic 2026-11-21 (sweep of the IPC reader and writer, then read again from scratch the same day by a second agent that had not written it, scope `fb`, `ipc`, `schema` in full and the whole reader and the writer's size and offset arithmetic of `stream`, nothing further found: every `unreachable` / `assert` / `.?` / `@intCast` / unchecked slice on attacker bytes or a caller-supplied frame in `fb`, `ipc`, `schema`, `stream`; the reader's offsets, vtables, lengths, counts and buffer ranges were already checked before use; `fb.Builder` and `ipc.writeMessage` contract asserts are now checked panics with a message, a `pushOffset` and `writeMessage` size edge is `OutOfMemory`, two length sums saturate; no other finding) · ct n/a — parses and writes data files, holds no secret
 
-**Performance:** ref 1.30–1.32× pyarrow 26.0.0 (`zig build bench-arrow`, 1 M rows Int64/Float64/Utf8, IPC stream of 65 536-row batches, wall time, single-threaded pyarrow, both sides on a warm allocator (our arena reset between operations, pyarrow's mimalloc pool), bench shield, 3 rounds; `write` 1.30×, `read` into contiguous columns 1.32×: slower; cold allocator (`ARROW_BENCH_COLD=1`, fresh pages every operation) 3.8× / 5.3×) · fastest ? (measured 2026-12-10)
+**Performance:** ref 1.06–1.33× pyarrow 26.0.0 (`zig build bench-arrow`, 1 M rows Int64/Float64/Utf8, IPC stream of 65 536-row batches, wall time, single-threaded pyarrow, both sides on a warm allocator (our arena reset between operations, pyarrow's mimalloc pool), bench shield, 3 rounds; `write` 1.06×, `read` into contiguous columns 1.33×: slower; cold allocator (`ARROW_BENCH_COLD=1`, fresh pages every operation) 2.9× / 5.5×) · fastest ? (measured 2026-12-10)
 
 **Known defects:** none recorded
 
@@ -58,7 +58,7 @@ read but never written; LZ4_FRAME is written only at LZ4's fast levels (liblz4's
 levels 3..12, LZ4 HC, are refused: the `lz4` module has no HC); there is no
 zero-copy or memory-mapped read (the incremental `StreamReader` / `StreamWriter` over `std.Io` exist, for the
 stream format only: no incremental file); the writer's output is read by pyarrow (`tools/interop.zig`, 12 files agree) and it is
-1.3x slower than pyarrow on a 1 M-row table, both sides on a warm allocator (`tools/bench.zig`).
+1.06x (write) and 1.33x (read) slower than pyarrow on a 1 M-row table, both sides on a warm allocator (`tools/bench.zig`).
 
 ## What this module is, and what it is not
 
@@ -432,6 +432,13 @@ reads one batch on its own.
   backward offsets, `.nulls` under a declared type; the LargeUtf8 threshold counted exactly; values and bytes under
   nulls in a stream not carried into the frame; a code point split between two cells and a decreasing offset refused
   both ways; a non-ASCII byte deep in a long run checked; batch bodies not carrying the previous batch.
+- **Delta mutation 2026-12-10, body straight into the output** (`emit` / `emitDirect`, `LayoutCounts`,
+  `ipc.headLen` / `putHead` / `writeMessage`, `ipc.BodyBuilder.base` in `addSlot` / `addEmpty`): 24 mutants, 23 killed,
+  1 equivalent (`emitDirect`'s errdefer that drops a half-written message: every caller discards the output on an
+  error), 0 open. New tests in `src/blockpath_test.zig`: every column kind of `sampleFrame` plus an Arrow Null child,
+  written by `writeStream`, `writeFile` and `StreamWriter` both ways, with no body moved (`test_head_moves`); a
+  mispredicted head (`test_guess_skew` -8, +8, +64) moves the body and the bytes stay the cell paths'; a refused
+  batch leaves the `StreamWriter`'s next message whole.
 - **Delta mutation 2026-11-25:** 51 mutants, 45 killed (one as a hang), 6 equivalent (`swapBuf` / `swapField` guards
   `checkBatch` makes unreachable; two operands that are themselves checked panics; `padded` is a multiple of 8 and
   `maxInt(u32)` is odd), 0 open. New tests: builder and `writeMessage` contract panics (forked child), a builder at
@@ -489,10 +496,11 @@ reads one batch on its own.
 - **Interval (YEAR_MONTH, DAY_TIME, MONTH_DAY_NANO).** No `dataframe` column; reading as an int or a struct would lose
   the type. Needs a column kind first.
 - **Performance, the P line (measured 2026-12-10, bench shield, ReleaseFast, warm allocator both sides, pyarrow 26.0.0):**
-  `write` 7.3 ms against 5.6 ms (1.30x), `read` 4.0 ms against 3.1 ms (1.32x); was 13.6x / 9.3x (2026-12-10 baseline,
-  cold, 74.7 / 27.6 ms) before the block paths. Left, by `perf record -e cycles:u` share of our side: `write` -- the
-  batch body is built in a buffer and copied into the output (`ipc.writeMessage`, ~25 %); writing the buffers straight
-  into the output needs their sizes before the metadata (a sizing pass for the block-path columns) -- the next lever;
-  `read` -- memcpy of the columns and the Utf8 offsets widened to `usize` (dataframe's layout, 8 MB against pyarrow's
+  `write` 6.0 ms against 5.7 ms (1.06x), `read` 4.1 ms against 3.0 ms (1.33x); was 13.6x / 9.3x (2026-12-10 baseline,
+  cold, 74.7 / 27.6 ms) before the block paths, and `write` 7.3 ms (1.30x) before the body was built straight into the
+  output (the head reserved from the node and buffer counts; A/B in one shield session: 7.29 / 7.32 ms against 6.04 /
+  6.04 ms). Left, by `perf record -e cycles:u` share of our side: `write` -- the column copies themselves (`memcpy`),
+  the Utf8 offset rebase and ASCII check, and the offsets' ordering check in `textBytes` and `writeRange` (twice over
+  the same offsets, ~5 % of write); nothing structural; `read` -- memcpy of the columns and the Utf8 offsets widened to `usize` (dataframe's layout, 8 MB against pyarrow's
   4 MB), i.e. memory bandwidth; no lever found short of a zero-copy read, which is not a goal while `dataframe.Frame`
   owns contiguous columns.

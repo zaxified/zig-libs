@@ -329,6 +329,16 @@ test "block paths: every column kind's batch head is sized before its body, whic
     const sw = try both(wholeViaStreamWriter, .{ gpa, f });
     defer for (sw) |b| gpa.free(b);
     try testing.expectEqualSlices(u8, sw[1], sw[0]);
+
+    // A list declared without its item type over all-null items: the child is planned as
+    // Arrow Null, the one kind with a node and no buffer.
+    const items = try arena_state.allocator().create(ColumnData);
+    items.* = .nulls;
+    const lcols = [_]Column{.{ .name = "l", .type = .list }};
+    const ldata = [_]ColumnData{.{ .list = .{ .offsets = &.{ 0, 2, 2, 3 }, .items = items } }};
+    const nl = try both(stream.writeStream, .{ gpa, df.Frame{ .columns = &lcols, .data = &ldata, .len = 3 }, stream.WriteOptions{} });
+    defer for (nl) |b| gpa.free(b);
+    try testing.expectEqualSlices(u8, nl[1], nl[0]);
     try testing.expectEqual(@as(usize, 0), stream.test_head_moves);
 }
 
