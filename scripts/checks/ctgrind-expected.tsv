@@ -2646,9 +2646,24 @@ sasl	ReleaseFast	simple	1	4	97d65eab979cb0a3	da4228b64b7b2ad1
 # that makes the session being serialised 1) = 6; std Ed25519 key derivation from the seed (pcMul16:269 and
 # ed25519.zig:115, over the public key just derived) 2; the duplicate-public-key refusal (`mem.eql` over the one-time
 # public keys, account.zig:386, public values that are tainted only because they were derived from tainted secrets) 1.
-olm	ReleaseFast	session	1	29	e63eeb5bed99a861	8e0496527822e539
-olm	ReleaseFast	account	1	1	e63eeb5bed99a861	1bcae6c72a3d33b1
-olm	ReleaseFast	codec	1	9	e63eeb5bed99a861	74c3f229b0650187
+olm	ReleaseFast	session	1	28	84fa0e7dfc15883c	8e0496527822e539
+olm	ReleaseFast	account	1	1	84fa0e7dfc15883c	1bcae6c72a3d33b1
+olm	ReleaseFast	codec	1	9	84fa0e7dfc15883c	74c3f229b0650187
+# 2026-12-10 (wave 15): olm session native 29 -> 28 (one of the three aescbc `unpadPkcs7` verdict contexts, root.zig:755, is
+# gone: same site class, a public verdict; it appeared when the harness's main grew an arm (the new target now lives in a
+# noinline function, which did not restore it); the cause is not traced to a line). New row import: libolm pickle import,
+# 26 in-file + 10 witness (printHex), 0 unattributed. The envelope under a TAINTED passphrase (own allocator) and the
+# layouts with every secret field tainted in place (identity, Ed25519 expanded, one-time and fallback secrets, root, chain
+# and skipped keys), none a branch of olm's on a key, read context by context: MAC verdict openBody:104 1; PKCS#7 verdict
+# unpadPkcs7:755 1; the plaintext LENGTH (public) driving alloc/copy/free (Allocator.zig:320, FixedBufferAllocator alloc:69 /
+# free:125, memcpy copyBlocks:136, copyFixedLength:162, copySmallLength:47, copy16ToSmallLimit:84) 12; std X25519 ladder
+# identity check over the public keys recomputed from the secrets (curve25519.zig:77 via recoverPublicKey) 6; the stored-vs-
+# derived public key verdicts (legacy.zig:316 one-time, :327 fallback, :333 identity, :340 Ed25519; public accept/reject) 4;
+# the duplicate-public-key refusal (assemble:115, `mem.eql` over public values tainted only by derivation) 1; std Ed25519
+# PublicKey.fromBytes of the key just derived (ed25519.zig:115 via expandedKeyPairInto) 1. vodozemac's JSON form is not
+# measured: its secrets are decimal text read digit by digit (a property of the format; SPEC Hardening line). The portable
+# lane (CTGRIND_CPU=x86_64) falls back to this plain row; it was NOT measured in wave 15.
+olm	ReleaseFast	import	1	26	e958555f31383114	0f077aff30bc5272
 # omemo (2026-12-06) — session: Alice initActive (identity secret tainted), the payload layer under a tainted key,
 # the tainted `key || tag` through the ratchet, Bob initPassive (identity, signed-prekey and prekey secrets tainted),
 # parseKeyMaterial and payload.decrypt on the tainted plaintext, an empty OMEMO message and a key material both ways.
@@ -2705,9 +2720,9 @@ omemo	ReleaseFast	codec	1	43	a395739c76e7134f	dd265277c8522b86
 #       free of doubleratchet `open` (std Allocator.zig:320, FixedBufferAllocator.zig:69/125, memcpy.zig size classes) x17.
 # control 0 -> 26 (20 in-file + 6 printHex): exactly the A2 group above, in the run with nothing tainted; the cause of the
 # rise (no declassified-run report before) was not traced with --track-origins. codec 9 has no control/trap run.
-olm	ReleaseFast	session	1	29	e63eeb5bed99a861	8e0496527822e539	cpu=x86_64 control=26 trap=104
-olm	ReleaseFast	account	1	2	e63eeb5bed99a861	1bcae6c72a3d33b1	cpu=x86_64
-olm	ReleaseFast	codec	1	9	e63eeb5bed99a861	74c3f229b0650187	cpu=x86_64
+olm	ReleaseFast	session	1	29	84fa0e7dfc15883c	8e0496527822e539	cpu=x86_64 control=26 trap=104
+olm	ReleaseFast	account	1	2	84fa0e7dfc15883c	1bcae6c72a3d33b1	cpu=x86_64
+olm	ReleaseFast	codec	1	9	84fa0e7dfc15883c	74c3f229b0650187	cpu=x86_64
 # 2026-12-08 (aesct adoption in the AES family, wave 2b): omemo portable in-file session 163 -> 41, codec 97 -> 45, device 14
 # unchanged; session control 0 -> 38, trap total 227 -> 161. A1 is gone (0 soft.zig frames); session equals the native row (41).
 # Per --stacks, session 41 (+ 8 printHex witness) =

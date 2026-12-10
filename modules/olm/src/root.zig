@@ -78,6 +78,7 @@ test {
     _ = dehydrated;
     _ = legacy;
     _ = @import("legacy_test.zig");
+    _ = @import("legacy_audit_test.zig");
     _ = pickle_env;
     _ = @import("olm_test.zig");
     _ = @import("interop_test.zig");

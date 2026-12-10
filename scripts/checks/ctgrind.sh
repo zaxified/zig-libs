@@ -289,7 +289,7 @@ declare -A TARGETS=(
     [quic-crypto]="aes chacha"
     # ── 2026-10-10: ct-wave: Megolm ratchet + signing key, session export, sealed pickle ──
     [megolm]="msg skey pickle"
-    [olm]="session account codec"
+    [olm]="session account codec import"
     [omemo]="session device codec"
     # ── 2026-10-10: ct-wave: MLS key schedule, secret tree, PrivateMessage ──
     [mls]="ks tree priv group mldsa"
@@ -848,6 +848,7 @@ declare -A PATTERN=(
     [olm/session]='account[.]zig|session[.]zig|wire[.]zig|burn[.]zig|root[.]zig'
     [olm/account]='account[.]zig|session[.]zig|wire[.]zig|burn[.]zig|root[.]zig'
     [olm/codec]='account[.]zig|session[.]zig|wire[.]zig|burn[.]zig|root[.]zig'
+    [olm/import]='legacy[.]zig|pickle_env[.]zig|account[.]zig|session[.]zig|burn[.]zig|root[.]zig'
     [omemo/session]='device[.]zig|session[.]zig|payload[.]zig|wire[.]zig|burn[.]zig|root[.]zig'
     [omemo/device]='device[.]zig|session[.]zig|payload[.]zig|wire[.]zig|burn[.]zig|root[.]zig'
     [omemo/codec]='device[.]zig|session[.]zig|payload[.]zig|wire[.]zig|burn[.]zig|root[.]zig'
@@ -1296,6 +1297,7 @@ declare -A LABEL=(
     [olm/session]='olm 3DH + ratchet both ways, pre-key and normal messages (identity, one-time, ratchet secrets tainted)'
     [olm/account]='olm Account sign/verify, key generation, one-time key lookup/removal (secrets tainted)'
     [olm/codec]='olm Account/Session toBytes/fromBytes (every secret tainted)'
+    [olm/import]='olm libolm pickle import: envelope under a tainted passphrase, account/session layouts with every secret field tainted'
     [omemo/session]='omemo X3DH + ratchet + payload both ways (identity, prekey, ratchet, payload secrets tainted)'
     [omemo/device]='omemo Device initFromSeed, signed-prekey rotation, prekey generation, bundle sign/verify, prekey lookups (seed and prekey secrets tainted)'
     [omemo/codec]='omemo Device/Session toBytes/fromBytes (every secret tainted)'

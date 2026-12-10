@@ -28,6 +28,16 @@
 //!    (`findOneTimeSecret`, `removeOneTimeKey`) with the secrets tainted.
 //!  * `codec` — `Account.toBytes`/`fromBytes` and `Session.toBytes`/`fromBytes`
 //!    with every secret tainted.
+//!  * `import` — the importers of libolm's legacy pickles (`legacy.zig`,
+//!    `pickle_env.zig`), on REAL libolm output (`testdata/libolm`): the envelope
+//!    (`pickle_env.open` and `seal`) with the passphrase tainted (HKDF, HMAC, AES-CBC,
+//!    the MAC verdict, the unpad), then `accountFromLibolmPlain` and
+//!    `sessionFromLibolmPlain` on the decrypted layouts with every secret field
+//!    tainted in place (identity and signing secrets, one-time and fallback secrets,
+//!    root, chain and skipped message keys). The structure (version, counts, flags,
+//!    public keys) stays defined: it is public. vodozemac's JSON form is NOT
+//!    measured: its secrets are decimal text, which `std.json`/`parseInt` read digit
+//!    by digit, a format property of a one-off migration path (SPEC Hardening line).
 //!
 //! ## The propagation witness
 //!
@@ -39,7 +49,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const olm = @import("root.zig");
 
-const Target = enum { session, account, codec };
+const Target = enum { session, account, codec, import };
 const Taint = enum { yes, no };
 
 /// A `std.Io` whose `randomSecure` hands back DETERMINISTIC bytes (and delegates
@@ -123,6 +133,96 @@ fn declassifyLen(pt: *[]u8, fba: *std.heap.FixedBufferAllocator) void {
 fn show(pt: []u8, sent: []const u8) !void {
     if (builtin.valgrind_support and pt.len != sent.len) return error.PlaintextLength;
     std.debug.print("ctgrind_result={x}\n", .{pt.ptr[0..sent.len]});
+}
+
+const LibolmFx = struct {
+    passphrase: []const u8,
+    bob_account: struct { pickle: []const u8 },
+    sessions: struct { alice_with_skipped: struct { pickle: []const u8 }, bob_two_chains: struct { pickle: []const u8 } },
+};
+
+/// Marks the secret fields of libolm's account layout (version 4) tainted, in place.
+fn taintLibolmAccount(t: Taint, plain: []u8) void {
+    std.valgrind.memcheck.makeMemDefined(plain); // the layout was decrypted under a PUBLIC passphrase
+    taintBytes(t, plain[36..100]); // Ed25519 expanded secret
+    taintBytes(t, plain[132..164]); // Curve25519 secret
+    const n_otk = std.mem.readInt(u32, plain[164..168], .big);
+    var p: usize = 168;
+    for (0..n_otk) |_| {
+        taintBytes(t, plain[p + 4 + 1 + 32 ..][0..32]);
+        p += 4 + 1 + 32 + 32;
+    }
+    const n_fb = plain[p];
+    p += 1;
+    for (0..n_fb) |_| {
+        taintBytes(t, plain[p + 4 + 1 + 32 ..][0..32]);
+        p += 4 + 1 + 32 + 32;
+    }
+}
+
+/// Same for libolm's session layout (version 1): root key, the sending chain's secret and
+/// chain key, every receiving chain key, every skipped message key.
+fn taintLibolmSession(t: Taint, plain: []u8) void {
+    std.valgrind.memcheck.makeMemDefined(plain);
+    taintBytes(t, plain[101..133]);
+    var p: usize = 133;
+    const n_send = std.mem.readInt(u32, plain[p..][0..4], .big);
+    p += 4;
+    for (0..n_send) |_| {
+        taintBytes(t, plain[p + 32 ..][0..64]); // secret, chain key
+        p += 32 * 3 + 4;
+    }
+    const n_recv = std.mem.readInt(u32, plain[p..][0..4], .big);
+    p += 4;
+    for (0..n_recv) |_| {
+        taintBytes(t, plain[p + 32 ..][0..32]);
+        p += 32 * 2 + 4;
+    }
+    const n_mk = std.mem.readInt(u32, plain[p..][0..4], .big);
+    p += 4;
+    for (0..n_mk) |_| {
+        taintBytes(t, plain[p + 32 ..][0..32]);
+        p += 32 * 2 + 4;
+    }
+}
+
+/// The `import` target, out of `main` so that the other targets' code is not reshuffled by it.
+noinline fn runImport(taint: Taint, io: std.Io, gpa: std.mem.Allocator) !void {
+    var parsed = try std.json.parseFromSlice(LibolmFx, std.heap.page_allocator, @embedFile("testdata/libolm/fixtures.json"), .{ .ignore_unknown_fields = true }); // global-alloc-ok: one-shot diagnostic binary; public fixture text
+    defer parsed.deinit();
+    const fx = parsed.value;
+    // The envelope under a TAINTED passphrase: HKDF, HMAC, AES-CBC, the MAC verdict, the unpad. Its own
+    // allocator: the plaintext length (the unpad's output, the pickle's public length) drives the
+    // allocation, so the bump index of THIS allocator is tainted and must not reach the other one.
+    var heap2: [1 << 14]u8 = undefined;
+    var fba2 = std.heap.FixedBufferAllocator.init(&heap2);
+    var pass: [64]u8 = undefined;
+    @memcpy(pass[0..fx.passphrase.len], fx.passphrase);
+    const key = pass[0..fx.passphrase.len];
+    taintBytes(taint, key);
+    const opened = try olm.pickle_env.open(fba2.allocator(), fx.bob_account.pickle, key);
+    std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(&opened.len));
+    std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(&fba2.end_index));
+    std.valgrind.memcheck.makeMemDefined(opened);
+    std.debug.print("ctgrind_result={x}\n", .{opened[0..8]});
+
+    // The layouts, with the secret fields tainted in place (the structure is public).
+    const apub = try olm.pickle_env.open(gpa, fx.bob_account.pickle, fx.passphrase);
+    taintLibolmAccount(taint, apub);
+    var acc: olm.Account = undefined;
+    try olm.legacy.accountFromLibolmPlain(gpa, apub, &acc);
+    std.debug.print("ctgrind_result={x}\n", .{acc.identity.secret_key});
+    std.debug.print("ctgrind_result={x}\n", .{acc.one_time_keys.items[0].secret});
+    std.debug.print("ctgrind_result={x}\n", .{acc.expanded.?.a});
+    acc.deinit(gpa);
+    inline for (.{ fx.sessions.alice_with_skipped.pickle, fx.sessions.bob_two_chains.pickle }) |text| {
+        const splain = try olm.pickle_env.open(gpa, text, fx.passphrase);
+        taintLibolmSession(taint, splain);
+        var sess: olm.Session = undefined;
+        try olm.legacy.sessionFromLibolmPlain(gpa, io, splain, &sess);
+        std.debug.print("ctgrind_result={x}\n", .{sess.ratchet.rk});
+        sess.deinit(gpa);
+    }
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {
@@ -209,6 +309,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             _ = bob.forgetFallbackKey();
             std.debug.print("ctgrind_result={x}\n", .{bob.one_time_keys.items[0].secret});
         },
+        .import => try runImport(taint, io, gpa),
         .codec => {
             taintAccount(taint, &alice);
             taintAccount(taint, &bob);

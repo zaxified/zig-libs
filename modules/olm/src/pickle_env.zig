@@ -223,3 +223,63 @@ test "open: exact-size result, no plaintext left in a freed block, even when eve
     try std.testing.expect(!spy.leaked);
     try std.testing.expectEqual(@as(usize, 0), spy.reallocs);
 }
+
+/// A pickle whose MAC verifies (the maker holds the key): the padding and the length checks run on it.
+fn forge(allocator: Allocator, key: []const u8, ct: []const u8) ![]u8 {
+    var keys = Keys.derive(key);
+    defer keys.wipe();
+    const raw = try allocator.alloc(u8, ct.len + mac_length);
+    defer allocator.free(raw);
+    @memcpy(raw[0..ct.len], ct);
+    raw[ct.len..][0..mac_length].* = keys.mac8(ct);
+    const text = try allocator.alloc(u8, b64.standard_no_pad.encodedLen(raw.len));
+    _ = b64.standard_no_pad.encode(text, raw);
+    return text;
+}
+
+test "open: a valid MAC over an unaligned ciphertext is Truncated, over bad padding is InvalidPadding" {
+    const a = std.testing.allocator;
+    // 17 bytes: the MAC is right, the length is not a block multiple (a decrypt would trip `unreachable`).
+    const odd_ct: [17]u8 = @splat(7);
+    const odd = try forge(a, "key", &odd_ct);
+    defer a.free(odd);
+    try std.testing.expectError(error.Truncated, open(a, odd, "key"));
+    // One block that decrypts to something with no PKCS#7 padding: encrypt a block ending in 0.
+    var keys = Keys.derive("key");
+    defer keys.wipe();
+    var block: [16]u8 = @splat(0);
+    var ct: [16]u8 = undefined;
+    _ = aescbc.encrypt(Aes256, &keys.aes, keys.iv, &block, &ct) catch unreachable;
+    const bad = try forge(a, "key", &ct);
+    defer a.free(bad);
+    try std.testing.expectError(error.InvalidPadding, open(a, bad, "key"));
+}
+
+test "open: canonically padded base64 is read as well as the unpadded form (vodozemac's Indifferent mode)" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "a", "ab", "abcdefghijklmnopq", "0123456789abcdef" }) |plain| {
+        const text = try seal(a, plain, "key");
+        defer a.free(text);
+        const pad = (4 - text.len % 4) % 4;
+        const padded = try a.alloc(u8, text.len + pad);
+        defer a.free(padded);
+        @memcpy(padded[0..text.len], text);
+        @memset(padded[text.len..], '=');
+        const back = try open(a, padded, "key");
+        defer a.free(back);
+        try std.testing.expectEqualSlices(u8, plain, back);
+    }
+}
+
+test "open: an allocation failure after the decrypt leaves no plaintext in the freed block" {
+    const testkit = @import("testkit");
+    try testkit.wipespy.optimizedOnly();
+    const marker = "plaintext-marker-0123456789abcdef";
+    const text = try seal(std.testing.allocator, marker, "passphrase");
+    defer std.testing.allocator.free(text);
+    // Allocations: the ciphertext copy (0), the full-size plaintext (1), the exact-size result (2: fails).
+    var spy: testkit.wipespy.WipeSpy = .{ .child = std.testing.allocator, .needle = marker[0..16], .fail_at = 2 };
+    try std.testing.expectError(error.OutOfMemory, open(spy.allocator(), text, "passphrase"));
+    try std.testing.expect(spy.frees() >= 2);
+    try std.testing.expectEqual(@as(usize, 0), spy.dirty_frees);
+}
